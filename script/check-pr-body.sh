@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The pr-body-gate check, run locally before a PR opens (#1676), so a builder fixes the body
 # before review instead of at review time. Same rules as fleet-watch and ship.sh (script/pr-body-gate.py).
-# Usage: check-pr-body.sh [--issue <n>] [--title "<PR title>"] [--repo <owner/name>] [--diff <file>] [--asked yes|no] [--repo-dir <dir>] <body file>
+# Usage: check-pr-body.sh [--issue <n>] [--title "<PR title>"] [--repo <owner/name>] [--diff <file>] [--asked yes|no] [--repo-dir <dir>] [--branch <name>] <body file>
+# --branch <name> (#2106): a <user>/issue-<N> branch needs Closes #<N> (or Closes <owner>/<repo>#<N>) in the body; any other branch is not checked.
 # Exit 0: the body may open. Exit 1: refused; the message names the missing section. Exit 2: usage.
 # Required: ## Self-check with a command and a line of its output, a Builder: line, the issue closing
 # line (Closes #<n> when --issue is given), and no unchecked Acceptance box. With --title it also runs
@@ -12,9 +13,9 @@
 # Decisions: rule applies).
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-usage() { echo "usage: check-pr-body.sh [--issue <n>] [--title <PR title>] [--repo <owner/name>] [--diff <file>] [--asked yes|no] [--repo-dir <dir>] <body file>" >&2; exit 2; }
+usage() { echo "usage: check-pr-body.sh [--issue <n>] [--title <PR title>] [--repo <owner/name>] [--diff <file>] [--asked yes|no] [--repo-dir <dir>] [--branch <name>] <body file>" >&2; exit 2; }
 
-issue="" file="" title="" repo="" diff="" asked="" repo_dir=.
+issue="" file="" title="" repo="" diff="" asked="" repo_dir=. branch=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) usage ;;
@@ -23,6 +24,7 @@ while [ $# -gt 0 ]; do
     --repo) [ $# -ge 2 ] || usage; repo=$2; shift 2 ;;
     --diff) [ $# -ge 2 ] && [ -f "$2" ] || usage; diff=$2; shift 2 ;;
     --asked) [ $# -ge 2 ] || usage; asked=$2; shift 2 ;;
+    --branch) [ $# -ge 2 ] || usage; branch=$2; shift 2 ;;
     --repo-dir) [ $# -ge 2 ] && [ -d "$2" ] || usage; repo_dir=$2; shift 2 ;;
     *) [ -z "$file" ] || usage; file=$1; shift ;;
   esac
@@ -41,7 +43,7 @@ if [ -z "$diff" ]; then
   fi
 fi
 
-if reason=$(python3 "$here/pr-body-gate.py" ${issue:+--issue "$issue"} ${diff:+--diff "$diff"} ${asked:+--asked "$asked"} --repo-dir "$repo_dir" <"$file"); then
+if reason=$(python3 "$here/pr-body-gate.py" ${issue:+--issue "$issue"} ${diff:+--diff "$diff"} ${asked:+--asked "$asked"} ${branch:+--branch "$branch"} --repo-dir "$repo_dir" <"$file"); then
   if [ -n "$title" ]; then
     bash "$here/check-pr-body-issues.sh" --title "$title" --body-file "$file" ${repo:+--repo "$repo"} || {
       echo "check-pr-body: refused: the body does not match the title's issues" >&2
