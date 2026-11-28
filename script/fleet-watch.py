@@ -6280,15 +6280,34 @@ def issue_has_live_dispatch(workers, number):
                for w in workers or [])
 
 
-def issue_brief_refs(row):
-    """Same repo issue numbers on the Issues or Refs lines of the issue's brief: worker-startup holds every one of them (#1839)."""
-    lines = ' '.join(_SPEC_REFS_LINE_RE.findall(issue_scan_brief_text(row)))
-    return {int(n) for n in re.findall(r'(?<![\w/.-])#(\d+)', lines)}
+_ISSUES_LINE_RE = re.compile(r'^(?:#{1,6}[ \t]*)?Issues(?::|(?=[ \t]+#))(.*)$')
+_ISSUES_HEADING_RE = re.compile(r'^#{1,6}[ \t]*Issues[ \t]*:?[ \t]*$')
+
+
+def issue_bundle_numbers(row):
+    """Same repo issue numbers a bundle brief lists on its Issues line or under its ## Issues heading (#2104).
+
+    A Refs line is not read: sibling tickets all ref their parent, which must not hold them."""
+    listed = []
+    in_section = False
+    for line in issue_scan_brief_text(row).splitlines():
+        line = line.strip()
+        if _ISSUES_HEADING_RE.match(line):
+            in_section = True
+            continue
+        if _ANY_HEADING_RE.match(line):
+            in_section = False
+        match = _ISSUES_LINE_RE.match(line)
+        if match:
+            listed.append(match.group(1))
+        elif in_section:
+            listed.append(line)
+    return {int(n) for n in re.findall(r'(?<![\w/.-])#(\d+)', ' '.join(listed))}
 
 
 def issue_live_ref(workers, row):
     """The issue number a live worker holds for this start (its own, or one its brief bundles), else None (#2062)."""
-    for number in [row['number']] + sorted(issue_brief_refs(row) - {row['number']}):
+    for number in [row['number']] + sorted(issue_bundle_numbers(row) - {row['number']}):
         if issue_has_live_dispatch(workers, number):
             return number
     return None
@@ -10793,6 +10812,8 @@ def _issue_scan_pass(
             live_ref = issue_live_ref(workers, row)
             if live_ref is not None:
                 log_bits.append('issue_live=%d' % row['number'] + ('' if live_ref == row['number'] else ':ref=%d' % live_ref))
+                if live_ref != row['number'] and issue_scan_eligible(row) and not at_max_workers(config, workers):
+                    deferred.append('live_ref')  # only the fill gap line: a bundle waiting is not a stuck start (#2104)
                 continue
             if not issue_scan_eligible(row):
                 continue

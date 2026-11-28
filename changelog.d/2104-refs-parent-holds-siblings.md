@@ -1,0 +1,1 @@
+- fleet-watch: a parent named on a ready ticket's `Refs` line no longer holds it, so sibling tickets start side by side. A bundle skipped for a live issue now shows in the `fill gap:` line (#2104).
