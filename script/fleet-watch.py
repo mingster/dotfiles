@@ -8009,6 +8009,32 @@ def start_allowed(cost):
     return time.time() - _PASS_BEGAN + cost <= START_FINISH_BY
 
 
+BUDGET_SKIP_ALERT = 3  # the same PR held for budget on this many passes in a row prints a `fill gap:` line (#2108)
+
+
+def budget_skip(state, kind, repo, number, head):
+    """Record a start held for budget on a PR head. Returns the passes in a row it was held (#2108)."""
+    entry = state.setdefault('budget_skips', {}).setdefault(kind, {}).get('%s#%s' % (repo, number))
+    count = entry['count'] + 1 if entry and entry.get('head') == head else 1
+    state['budget_skips'][kind]['%s#%s' % (repo, number)] = {'head': head, 'count': count}
+    return count
+
+
+def budget_skip_clear(state, kind, repo, number):
+    (state.get('budget_skips') or {}).get(kind, {}).pop('%s#%s' % (repo, number), None)
+
+
+def budget_carried(state, kind, repo, number, head):
+    """True when the last pass held this PR head for budget: it goes ahead of other starts now (#2108)."""
+    entry = ((state.get('budget_skips') or {}).get(kind) or {}).get('%s#%s' % (repo, number))
+    return bool(entry) and entry.get('head') == head
+
+
+def budget_gap_line(kind, repo, number, count):
+    reason = {'ship': 'ship_budget', 'verifier': 'start_deadline'}[kind]
+    return 'fill gap: %s#%s held for %s on %d passes in a row, elon starts it by hand' % (repo, number, reason, count)
+
+
 def with_coordinator_handle(config, start):
     """Wrap a worker start so worker-startup sees the coordinator's ORCA_TERMINAL_HANDLE.
 
@@ -10055,7 +10081,11 @@ def babysit_pass(
             unknown_builder_prune(state, repo, open_numbers)
             grok_fallback_prune(state, repo, open_numbers)
     # Tier 1 verifiers start before the rest (#1730).
-    rows.sort(key=lambda item: (0 if pr_tier(item[3]) == 1 else 1, item[0], item[1]))
+    # A verifier held for the pass end last pass goes first, after tier 1 (#2108).
+    rows.sort(key=lambda item: (
+        0 if pr_tier(item[3]) == 1 else 1,
+        0 if budget_carried(state, 'verifier', item[2], item[3].get('number'), item[3].get('headRefOid') or '') else 1,
+        item[0], item[1]))
 
     standing_cfg = standing_settings(config)
     if standing_io is None:
@@ -10246,7 +10276,13 @@ def babysit_pass(
         if not start_fits_pass(agent_start_cost(agent)):
             lines.append(_babysit_line(repo, number, head, 'skip', 'deadline'))
             log_bits.append('start_deadline=%s' % number)
+            held = budget_skip(state, 'verifier', repo, number, head)
+            if held >= BUDGET_SKIP_ALERT:
+                notices.append(budget_gap_line('verifier', repo, number, held))
+            if persist_state:
+                persist_state()
             continue
+        budget_skip_clear(state, 'verifier', repo, number)
         if kind == 'verifier':
             # The pass list can be minutes old and may be cached, so read the open list again just before the start (#1706).
             live_state = pr_open_now(repo, number, pr_state_fetch or pr_fetch)
@@ -10634,9 +10670,18 @@ def _issue_scan_pass(
                     log_bits.append('ship_wait=%d' % pr_num)
                     continue
                 command = build_ship_command(repo, pr_row, root)
-                if not start_allowed(start_cost(command)):
+                # A ship held last pass goes first: it uses the hard end, not the 140 s start line (#2108).
+                carried = budget_carried(state, 'ship', repo, pr_num, head)
+                fits = start_fits_pass(start_cost(command)) if carried else start_allowed(start_cost(command))
+                if not fits:
                     log_bits.append('ship_budget=%d' % pr_num)
+                    held = budget_skip(state, 'ship', repo, pr_num, head)
+                    if held >= BUDGET_SKIP_ALERT:
+                        notices.append(budget_gap_line('ship', repo, pr_num, held))
+                    if persist_state:
+                        persist_state()
                     continue
+                budget_skip_clear(state, 'ship', repo, pr_num)
                 shipped[head] = True
                 if persist_state:
                     persist_state()

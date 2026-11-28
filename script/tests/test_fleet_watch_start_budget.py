@@ -37,8 +37,8 @@ def spent():
 def norm(value):
     """State without its empty containers: a pass creates empty maps with setdefault, which is not a state change."""
     if isinstance(value, dict):
-        # A status notice marker, the short pass count (#1876) and the last ready count (#1904) are not starts.
-        out = {k: norm(v) for k, v in value.items() if k not in ('work_order_no_work_day', 'work_order_short_passes', 'work_order_last_supply')}
+        # A status notice marker, the short pass count (#1876), the last ready count (#1904) and the budget hold record (#2108) are not starts.
+        out = {k: norm(v) for k, v in value.items() if k not in ('work_order_no_work_day', 'work_order_short_passes', 'work_order_last_supply', 'budget_skips')}
         return {k: v for k, v in out.items() if v not in ({}, [], None)}
     if isinstance(value, list):
         return [norm(v) for v in value]
