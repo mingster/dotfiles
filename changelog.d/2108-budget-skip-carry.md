@@ -1,0 +1,1 @@
+- fleet-watch: a tier 0 ship held for `ship_budget` now uses the pass hard end on the next pass, a verifier held for `start_deadline` starts first next pass, and a third hold in a row prints a `fill gap:` line (#2108).
