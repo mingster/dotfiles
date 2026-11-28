@@ -55,9 +55,9 @@ class SkipKnownRefusals(unittest.TestCase):
         self.assertIn(11, starts)
         self.assertIn('issue_live=10', bits)
 
-    def test_issue_whose_brief_refs_a_live_issue_is_skipped_and_logged(self):
+    def test_issue_whose_bundle_lists_a_live_issue_is_skipped_and_logged(self):
         bundled = row(12)
-        bundled['body'] = 'Do the thing.\n\nRefs #10\n\n## Acceptance\n- [ ] done\n'
+        bundled['body'] = 'Do the thing.\n\nIssues: #12 #10\n\n## Acceptance\n- [ ] done\n'
         starts, bits, _s = run_pass([bundled, row(13)], workers=[live_worker('#10|fullstack-dev')])
         self.assertEqual(starts, [13])
         self.assertIn('issue_live=12:ref=10', bits)
