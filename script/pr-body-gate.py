@@ -120,6 +120,24 @@ def has_issue_link(body, issue_number):
     return bool(re.search(_ISSUE_LINK_FMT % int(issue_number), body or '', re.I))
 
 
+_BRANCH_ISSUE = re.compile(r'^[^/]+/issue-([0-9]+)$')
+_CLOSES_LINE = re.compile(r'\b(?:Closes|Closed|Close)\s+(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#([0-9]+)\b', re.I)
+
+
+def branch_closes_reason(body, branch):
+    """#2106: a <user>/issue-<N> branch must close #N. None for any other branch or a body that does."""
+    match = _BRANCH_ISSUE.match((branch or '').strip())
+    if not match:
+        return None
+    want = int(match.group(1))
+    closed = [int(n) for n in _CLOSES_LINE.findall(body or '')]
+    if want in closed:
+        return None
+    if closed:
+        return 'branch %s is for issue #%d but the body closes #%s' % (branch, want, ', #'.join(str(n) for n in dict.fromkeys(closed)))
+    return 'branch %s is for issue #%d: the body needs Closes #%d' % (branch, want, want)
+
+
 def unlinked_acceptance_issue(body):
     for match in _ACCEPT_ISSUE.finditer(body or ''):
         num = match.group(1) or match.group(2)
@@ -247,7 +265,7 @@ def perf_block_reason(body, diff, repo_dir=None, conf_path=None):
     return None
 
 
-def finish_block_reason(body, issue=None, diff=None, asked=None, repo_dir=None, conf_path=None):
+def finish_block_reason(body, issue=None, diff=None, asked=None, repo_dir=None, conf_path=None, branch=None):
     """None when the body may finish. Otherwise the one-line reason.
 
     diff (unified diff text) turns on the Readers: and Perf: rules; asked=False turns on the Decisions: rule."""
@@ -258,6 +276,9 @@ def finish_block_reason(body, issue=None, diff=None, asked=None, repo_dir=None, 
     missing = int(issue) if (issue and not has_issue_link(body, issue)) else unlinked_acceptance_issue(body)
     if missing:
         return 'PR body needs Closes #%d or Refs #%d' % (missing, missing)
+    reason = branch_closes_reason(body, branch)
+    if reason:
+        return reason
     if not has_valid_builder_line(body):
         return "PR body needs a 'Builder: agent=<provider> model=<model>' line (provider claude, antigravity, grok or cursor, never a role or host)"
     if diff is not None:
@@ -270,8 +291,8 @@ def finish_block_reason(body, issue=None, diff=None, asked=None, repo_dir=None, 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     opts = dict(zip(argv[::2], argv[1::2])) if len(argv) % 2 == 0 else {}
-    if len(argv) % 2 or set(opts) - {'--issue', '--diff', '--asked', '--repo-dir', '--conf'} or opts.get('--asked', 'no') not in ('yes', 'no'):
-        print('usage: pr-body-gate.py [--issue <n>] [--diff <file>] [--asked yes|no] [--repo-dir <dir>] [--conf <file>] < body')
+    if len(argv) % 2 or set(opts) - {'--issue', '--diff', '--asked', '--repo-dir', '--conf', '--branch'} or opts.get('--asked', 'no') not in ('yes', 'no'):
+        print('usage: pr-body-gate.py [--issue <n>] [--diff <file>] [--asked yes|no] [--repo-dir <dir>] [--conf <file>] [--branch <name>] < body')
         return 2
     issue = opts['--issue'] if opts.get('--issue', '').isdigit() else None
     diff = None
@@ -281,7 +302,7 @@ def main(argv=None):
     asked = {'yes': True, 'no': False}.get(opts.get('--asked'))
     text = sys.stdin.read()
     reason = finish_block_reason(text, issue, diff=diff, asked=asked,
-                                 repo_dir=opts.get('--repo-dir'), conf_path=opts.get('--conf'))
+                                 repo_dir=opts.get('--repo-dir'), conf_path=opts.get('--conf'), branch=opts.get('--branch'))
     if reason:
         print(reason)
         return 1
