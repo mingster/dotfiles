@@ -1,0 +1,1 @@
+worker-startup: the agent `pre-push` guard now checks `git rev-list "$rsha..$lsha" --not --remotes`, so fast-forwarding a stage branch over commits already on a remote that carry an `Owner-approved:` trailer passes while new local commits with that trailer are still refused (#2125).
