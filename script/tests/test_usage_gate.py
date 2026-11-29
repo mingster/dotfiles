@@ -2009,6 +2009,28 @@ class Banner(unittest.TestCase):
             self.assertEqual(self.exhausted("gemini-3.8-flash quota reached. Resets in 2h", t + "/banner.json"),
                              (0, {"gemini-flash": NOW + 7200}))
 
+    def test_other_pool_banner_blocks_that_pool_and_exits_1(self):
+        text = "gemini-2.5-pro quota reached. Resets in 2h"
+        with tempfile.TemporaryDirectory() as t:
+            path = t + "/banner.json"
+            err = io.StringIO()
+            with mock.patch.object(ug, "BANNER_FILE", path), \
+                    mock.patch.object(ug.sys, "stdin", io.StringIO(text)), \
+                    mock.patch.object(ug.time, "time", return_value=NOW), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                rc = ug.main(["exhausted", "--model", "gemini-3.8-flash"])
+            self.assertEqual(rc, 1)
+            self.assertEqual(ug.read_banners(NOW, path), {"gemini-pro": NOW + 7200})
+            self.assertEqual(err.getvalue().strip(), "gemini-pro")
+
+    def test_other_pool_banner_and_exhaustion_sentence_block_both_pools(self):
+        for sentence in ("credits balance is too low", "RESOURCE_EXHAUSTED"):
+            with self.subTest(sentence=sentence), tempfile.TemporaryDirectory() as t:
+                text = "gemini-2.5-pro quota reached. Resets in 2h\n" + sentence
+                self.assertEqual(self.exhausted(text, t + "/banner.json"),
+                                 (0, {"gemini-pro": NOW + 7200,
+                                      "gemini-flash": NOW + ug.EXHAUSTED_COOLDOWN}))
+
     def test_exhausted_reports_an_error_when_it_cannot_block(self):
         text = "RESOURCE_EXHAUSTED"
         with tempfile.TemporaryDirectory() as t:

@@ -846,6 +846,7 @@ if [ "$2" = gemini-3.8-flash ]; then
     stdout) echo "$low"; exit 0 ;;
     stderr) echo "$low" >&2; exit 1 ;;
     talk) printf 'Review: PASS\nThe retry reads 429 and RESOURCE_EXHAUSTED.\n'; exit 0 ;;
+    other) echo "gemini-2.5-pro quota reached. Resets in 2h"; exit 1 ;;
     dual) if [ "$(wc -l < "$FAKE/agy-calls")" -eq 1 ]; then printf 'Review: FAIL\nrace.\n'; else echo "$low"; fi; exit 0 ;;
   esac
 fi
@@ -875,6 +876,13 @@ for mode in stdout stderr; do
   picked=$(gate_env "$real/script/usage-gate.py" pick --role reviewer --avoid-family claude 2>/dev/null)
   [[ "$picked" == *"--model gemini-4-argon-high"* ]] || fail "a later pick skips the blocked pool (got $picked)"
 done
+
+rm -f "$banner"
+if run_real other; then fail "a banner for another pool keeps agy's own failure"; fi
+grep -q "re-picking once" "$tmp/real.out" && { cat "$tmp/real.out"; fail "a banner for another pool does not re-pick"; }
+[ "$(agy_calls)" = "gemini-3.8-flash" ] || fail "a banner for another pool makes no second agy call (got $(agy_calls))"
+jq -e 'has("gemini-pro") and (has("gemini-flash") | not)' "$banner" >/dev/null \
+  || fail "a banner for another pool blocks that pool only ($(cat "$banner" 2>/dev/null))"
 
 rm -f "$banner"
 if run_real both; then fail "a second exhausted pool exits non-zero"; fi
