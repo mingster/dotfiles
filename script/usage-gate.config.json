@@ -1,5 +1,5 @@
 {
-  "ceilings": {"claude": 95, "cursor": 100, "antigravity": 95},
+  "ceilings": {"claude": 99, "cursor": 100, "antigravity": 95},
   "default_ceiling": 95,
   "reserve_points": {"strong": 2, "other": 1},
   "strong_models": ["opus", "argon", "pro"],

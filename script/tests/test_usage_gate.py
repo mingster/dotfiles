@@ -361,8 +361,22 @@ def orca_accounts(active_pct, others=(), managed=True, active_id="aaaaaaaa-1", a
                        "inactiveClaudeAccounts": [{"accountId": i, "rateLimits": week(p, other_status)} for i, p in others]}}})
 
 
+def claude_ceiling_95():
+    """Patch the gate config to the old Claude ceiling for fixtures built around 95 (the shipped value is 99)."""
+    with open(os.path.join(HERE, "..", "usage-gate.config.json")) as f:
+        config = json.load(f)
+    config["ceilings"]["claude"] = 95
+    handle = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+    json.dump(config, handle)
+    handle.close()
+    os.chmod(handle.name, 0o600)
+    patcher = mock.patch.object(ug, "CONFIG", handle.name)
+    patcher.stop = (lambda stop=patcher.stop, name=handle.name: (stop(), os.unlink(name))[0])
+    return patcher
+
+
 class OrcaAccounts(unittest.TestCase):
-    """Issue 1103: the Claude reading follows the Orca active account. Issue 1529: it switches only when that account has run out."""
+    """Issue 1103: the Claude reading follows the Orca active account. Issue 1529: it switches only when that account has run out. Owner 2026-11-29: or when it reaches the Claude ceiling (99)."""
     def gate(self, listing, select_code=0):
         calls = []
 
@@ -391,11 +405,42 @@ class OrcaAccounts(unittest.TestCase):
         self.gate(orca_accounts(42, [("bbbbbbbb-2", 5)]))
         self.assertEqual(ug.claude_reading()["pct"], 42)
 
-    def test_active_at_97_percent_does_not_switch(self):
+    def selects(self, calls):
+        return [c for c in calls if c[1:3] == ["account", "select"]]
+
+    def test_active_at_98_percent_does_not_switch(self):
+        calls = self.gate(orca_accounts(98, [("bbbbbbbb-2", 10)]))
+        result = ug.run("claude", 100, 99, now=NOW)
+        self.assertFalse(self.selects(calls))
+        self.assertEqual((result["verdict"], result["weekly_used"]), ("allowed", 98))
+
+    def test_active_at_99_percent_switches_to_the_other_account(self):
+        calls = self.gate(orca_accounts(99, [("bbbbbbbb-2", 10)]))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            result = ug.run("claude", 100, None, now=NOW)  # the 99 comes from the config
+        self.assertIn(["orca", "account", "select", "--agent", "claude", "--account", "bbbbbbbb-2"], calls)
+        self.assertEqual((result["verdict"], result["weekly_used"]), ("allowed", 10))
+        self.assertIn("aaaaaaaa reached the ceiling", err.getvalue())
+
+    def test_switch_picks_the_least_used_account_under_the_ceiling(self):
+        calls = self.gate(orca_accounts(99, [("bbbbbbbb-2", 99), ("cccccccc-3", 30), ("dddddddd-4", 10)]))
+        with contextlib.redirect_stderr(io.StringIO()):
+            ug.run("claude", 100, None, now=NOW)
+        self.assertEqual(self.selects(calls), [["orca", "account", "select", "--agent", "claude", "--account", "dddddddd-4"]])
+
+    def test_both_accounts_at_99_percent_block_without_switching(self):
+        calls = self.gate(orca_accounts(99, [("bbbbbbbb-2", 99)]))
+        result = ug.run("claude", 100, None, now=NOW)
+        self.assertEqual(result["verdict"], "blocked")
+        self.assertFalse(self.selects(calls))
+
+    def test_the_reserve_never_switches(self):
         calls = self.gate(orca_accounts(97, [("bbbbbbbb-2", 10)]))
-        result = ug.run("claude", 100, 95, now=NOW)
-        self.assertFalse([c for c in calls if c[1:3] == ["account", "select"]])
-        self.assertEqual((result["verdict"], result["weekly_used"]), ("blocked", 97))
+        with mock.patch.object(ug, "live_workers", return_value=rows(2)):
+            result = ug.run("claude", 100, None, now=NOW)
+        self.assertFalse(self.selects(calls))
+        self.assertEqual(result["verdict"], "blocked")  # 97 plus the reserve of 2 reaches 99
 
     def test_active_at_100_percent_switches_to_an_account_not_run_out(self):
         calls = self.gate(orca_accounts(100, [("bbbbbbbb-2", 100), ("cccccccc-3", 30), ("dddddddd-4", 10)]))
@@ -404,7 +449,7 @@ class OrcaAccounts(unittest.TestCase):
             result = ug.run("claude", 100, 95, now=NOW)
         self.assertIn(["orca", "account", "select", "--agent", "claude", "--account", "dddddddd-4"], calls)
         self.assertEqual((result["verdict"], result["weekly_used"]), ("allowed", 10))
-        self.assertIn("aaaaaaaa ran out", err.getvalue())
+        self.assertIn("aaaaaaaa reached the ceiling or ran out", err.getvalue())
 
     def test_active_rate_limited_below_100_switches(self):
         calls = self.gate(orca_accounts(60, [("bbbbbbbb-2", 10)], active_status="rate_limited"))
@@ -692,7 +737,7 @@ class ClaudeWeekly1275(OrcaAccounts):
         self.gate(orca_accounts(60, [("bbbbbbbb-2", 40)]))
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(ug.main(["show", "--provider", "claude"]), 0)
-        self.assertIn("claude combined headroom: 90 points across 2 accounts", out.getvalue())
+        self.assertIn("claude combined headroom: 98 points across 2 accounts", out.getvalue())
 
     def rate_limited(self, retry_at):
         """A listing whose inactive account failed: status error, no weekly, a retryAtMs."""
@@ -1116,6 +1161,9 @@ class Pick(unittest.TestCase):
         patcher = mock.patch.object(ug, "grok_result", return_value=GROK_BUSY)
         patcher.start()
         self.addCleanup(patcher.stop)
+        pinned = claude_ceiling_95()  # fixtures below sit around 95
+        pinned.start()
+        self.addCleanup(pinned.stop)
 
     def invoke(self, chain=None, role="dev", claude=44, other=41, extra=(), pin=False,
                running=0, default=False, cap=12, other_baseline=40):
@@ -1322,6 +1370,11 @@ class CursorComposerOnly(unittest.TestCase):
 
 
 class PickOrder(unittest.TestCase):
+    def setUp(self):
+        pinned = claude_ceiling_95()  # fixtures below sit around 95
+        pinned.start()
+        self.addCleanup(pinned.stop)
+
     def test_show_orders_by_fraction_with_unknown_providers_last(self):
         with tempfile.TemporaryDirectory() as t, mock.patch.object(ug, "STATE", t), \
                 mock.patch.dict(ug.READERS, {"claude": lambda: {"pct": 31.0, "resets_at": FUT, "observed_at": NOW}}), \
@@ -1725,9 +1778,9 @@ class Ceilings987(unittest.TestCase):
     """Owner decision 3 (#987): one committed config, per provider ceilings."""
 
     def test_config_holds_the_owner_ceilings(self):
-        self.assertEqual([ug.ceiling_for(p) for p in ("claude", "cursor", "antigravity")], [95, 100, 95])
+        self.assertEqual([ug.ceiling_for(p) for p in ("claude", "cursor", "antigravity")], [99, 100, 95])
         with open(os.path.join(HERE, "..", "usage-gate.config.json")) as f:
-            self.assertEqual(json.load(f)["ceilings"], {"claude": 95, "cursor": 100, "antigravity": 95})
+            self.assertEqual(json.load(f)["ceilings"], {"claude": 99, "cursor": 100, "antigravity": 95})
 
     def test_cursor_runs_to_100_and_never_shows_negative_headroom(self):
         row = {"verdict": "blocked", "weekly_used": 100, "ceiling": ug.ceiling_for("cursor"), "reserve": 2}
@@ -1739,7 +1792,7 @@ class Ceilings987(unittest.TestCase):
             self.assertEqual(ug.run("claude", 99, None)["verdict"], "unknown")  # claude has its own ceiling, no reading
 
     def test_check_uses_each_providers_ceiling_and_the_flag_overrides_it(self):
-        for provider, pct, ceiling_flag, expected in (("claude", 96, [], 3), ("cursor", 96, [], 0),
+        for provider, pct, ceiling_flag, expected in (("claude", 99, [], 3), ("claude", 98, [], 0), ("cursor", 96, [], 0),
                                                        ("cursor", 96, ["--ceiling", "95"], 3)):
             with self.subTest(provider=provider, flag=ceiling_flag), tempfile.TemporaryDirectory() as t, \
                     mock.patch.object(ug, "STATE", t), mock.patch.object(ug.time, "time", return_value=NOW), \
@@ -1765,6 +1818,11 @@ class Ceilings987(unittest.TestCase):
 
 class MissingReading987(unittest.TestCase):
     """Owner decision 1 (#987): last good reading under 2 hours old and 10 points under the ceiling, else block."""
+
+    def setUp(self):
+        pinned = claude_ceiling_95()  # fixtures below sit around 95
+        pinned.start()
+        self.addCleanup(pinned.stop)
 
     def check(self, last_pct, age_min, ceiling_flag=()):
         with tempfile.TemporaryDirectory() as t, mock.patch.object(ug, "STATE", t), \
