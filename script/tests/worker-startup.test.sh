@@ -1082,6 +1082,14 @@ printf 'host-primary cores=8 load=15.0 15.0 15.0\n'
 printf 'host-overflow cores=8 load=9.0 9.0 9.0\n'
 EOS
 chmod +x "$tmp/load-all-over.sh"
+# Primary busier than overflow: the local host ranks on share then load per core (#2086), so overflow wins on load, not on order.
+cat >"$tmp/load-primary-busy.sh" <<'EOS'
+#!/usr/bin/env bash
+printf 'host-primary cores=8 load=3.0 3.0 3.0\n'
+printf 'host-overflow cores=8 load=1.0 1.0 1.0\n'
+printf 'host-skip cores=8 load=1.0 1.0 unreachable\n'
+EOS
+chmod +x "$tmp/load-primary-busy.sh"
 set +e
 out_overflow=$(FLEET_LOAD_SCRIPT="$tmp/load-overflow.sh" FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" \
   "$python3_real" "$placement_py" pick --spec "$spec_file" 2>"$tmp/placement1.err")
@@ -1099,15 +1107,15 @@ set -e
 grep -q 'refused host-overflow=9.0 host-primary=15.0' <<<"$out_refuse" && ok || bad "refuse lists loads ($out_refuse)"
 
 set +e
-out_skip=$(FLEET_LOAD_SCRIPT="$tmp/fleet-load.sh" FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" \
+out_skip=$(FLEET_LOAD_SCRIPT="$tmp/load-primary-busy.sh" FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" \
   "$python3_real" "$placement_py" pick --spec "$spec_file" 2>"$tmp/placement3.err")
 ec_skip=$?
 set -e
 [ "$ec_skip" = 0 ] && ok || bad "placement skips unreadable host ($ec_skip)"
-grep -q 'host=host-overflow' <<<"$out_skip" && ok || bad "skipped unreadable host, coordinator host last, chose overflow ($out_skip)"
+grep -q 'host=host-overflow' <<<"$out_skip" && ok || bad "skipped unreadable host, busier primary loses to overflow ($out_skip)"
 
 set +e
-out_pickonly=$(FLEET_LOAD_SCRIPT="$tmp/fleet-load.sh" FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" \
+out_pickonly=$(FLEET_LOAD_SCRIPT="$tmp/load-primary-busy.sh" FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" \
   bash "$script" --pick-host-only --spec "$spec_file" 2>"$tmp/pickonly.err")
 ec_pickonly=$?
 set -e
@@ -1148,7 +1156,7 @@ grep -q 'host=host-overflow load_1m=2.0' <<<"$out_percore" && ok || bad "per-cor
 secrets_spec="$tmp/secrets-spec.txt"
 printf 'Never record secrets in the brief.\nDo code work.\n' >"$secrets_spec"
 set +e
-out_secrets=$(FLEET_LOAD_SCRIPT="$tmp/fleet-load.sh" FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" \
+out_secrets=$(FLEET_LOAD_SCRIPT="$tmp/load-primary-busy.sh" FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" \
   "$python3_real" "$placement_py" pick --spec "$secrets_spec" 2>"$tmp/placement-secrets.err")
 ec_secrets=$?
 set -e

@@ -1315,6 +1315,20 @@ class Pick(unittest.TestCase):
                           ("grok", "grok-4.7")])
         self.assertEqual({ug.family(e) for e in chain}, {"gemini", "claude", "grok"})
 
+    def test_light_preset_picks_antigravity_model_the_cli_lists(self):
+        # #2120: the Light chain named a model id agy does not list, so Antigravity was never picked.
+        path = os.path.join(os.path.dirname(__file__), "..", "..", ".orca", "presets.json")
+        listed = {"gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low"}
+        def fake_run(provider, *a, **k):
+            verdict = "blocked" if provider == "claude" else "allowed"
+            return {"provider": provider, "verdict": verdict, "ceiling": 95, "weekly_used": 10}
+        with mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": path}), \
+                mock.patch.object(ug, "run", side_effect=fake_run), \
+                mock.patch.object(ug, "antigravity_models", return_value=listed):
+            result = ug.pick("fullstack-dev-small", "claude", None, 95, 1)
+        self.assertEqual((result["selected"]["provider"], result["selected"]["model"]),
+                         ("antigravity", "gemini-3.8-flash-medium"))
+
     def test_claude_authored_pr_reviewer_pick_offers_grok(self):
         path = os.path.join(os.path.dirname(__file__), "..", "..", ".orca", "presets.json")
         def fake_run(provider, *a, **k):
