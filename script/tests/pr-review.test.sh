@@ -840,6 +840,7 @@ cat > "$real/bin/agy" <<'F'
 if [ "$1" = models ]; then printf 'gemini-3.8-flash\ngemini-4-argon-high\n'; exit 0; fi
 echo "$2" >> "$FAKE/agy-calls"
 low="Your AI credits balance is too low to continue."
+if [ "$AGY_MODE" = both ]; then echo "$low"; exit 0; fi
 if [ "$2" = gemini-3.8-flash ]; then
   case "$AGY_MODE" in
     stdout) echo "$low"; exit 0 ;;
@@ -874,6 +875,12 @@ for mode in stdout stderr; do
   picked=$(gate_env "$real/script/usage-gate.py" pick --role reviewer --avoid-family claude 2>/dev/null)
   [[ "$picked" == *"--model gemini-4-argon-high"* ]] || fail "a later pick skips the blocked pool (got $picked)"
 done
+
+rm -f "$banner"
+if run_real both; then fail "a second exhausted pool exits non-zero"; fi
+grep -q "exhausted twice" "$tmp/real.out" || { cat "$tmp/real.out"; fail "a second exhausted pool names the reason"; }
+[ "$(agy_calls)" = "gemini-3.8-flash,gemini-4-argon-high" ] || fail "only one re-pick (got $(agy_calls))"
+[ ! -e "$tmp/posted" ] || fail "a second exhausted pool posts no Review"
 
 rm -f "$banner"
 run_real talk || { cat "$tmp/real.out"; fail "a verdict that quotes 429 still posts"; }
