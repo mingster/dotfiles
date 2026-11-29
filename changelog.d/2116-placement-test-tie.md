@@ -1,0 +1,1 @@
+worker-startup tests: the three placement cases (skipped unreadable host, pick-host-only, code host for secrets prose) now use a load fake where the primary host is busier. Since #2086 the local host ranks on worker share then load, so they failed on an equal-load tie (#2116).
