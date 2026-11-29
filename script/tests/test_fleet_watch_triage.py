@@ -202,10 +202,10 @@ class SupplyWorker(unittest.TestCase):
     """Free seats under target_workers above the ready-for-agent supply start one architect-pm (#1689)."""
     ORDER = {'min_active': 3, 'target_workers': 10}
 
-    def supply(self, issues, workers=(), state=None, occupied=0, backlog=3, order=ORDER):
+    def supply(self, issues, workers=(), state=None, occupied=0, backlog=3, order=ORDER, supply_recent=False):
         starts, notices = [], []
         _t, bits, state = run(issues, backlog=backlog, state=state, order=order, workers=list(workers),
-                              occupied=occupied, supply_recent=False, starts_out=starts, notices_out=notices)
+                              occupied=occupied, supply_recent=supply_recent, starts_out=starts, notices_out=notices)
         supply = [c for c in starts if 'supply-architect-pm' in c]
         triage = [c for c in starts if 'triage-architect-pm' in c]
         return supply, triage, bits, state, notices
@@ -269,6 +269,85 @@ class SupplyWorker(unittest.TestCase):
         result = subprocess.run(['bash', str(repo / 'script/brief-lint.sh'), str(spec), str(repo)],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_chain_blocked_ready_issues_do_not_trigger_supply_and_log_why(self):
+        repo = scan_config('/work/app')['issue_scan']['repos'][0]
+        chain = [
+            dict(row(11204), body='Blocked by #11203\n\n## Acceptance\n- [ ] x\n\n## Out of scope\nn\n\n## Verify\nv\n\n## Finish\nf\n'),
+            dict(row(11205), body='Blocked by #11204\n\n## Acceptance\n- [ ] x\n\n## Out of scope\nn\n\n## Verify\nv\n\n## Finish\nf\n'),
+            dict(row(11206), body='Blocked by #11205\n\n## Acceptance\n- [ ] x\n\n## Out of scope\nn\n\n## Verify\nv\n\n## Finish\nf\n'),
+        ]
+        # Head #11203 is ready, live, or in an open PR;order target is 4 (1 live + 3 chained = 4, so no shortfall).
+        order = {'min_active': 3, 'target_workers': 4}
+        live_11203 = TriageWorker.live(self, 1, title='#11203|fullstack-dev')
+        for mode, head_issues, workers, prs in (
+            ('ready', [row(11203)], live_11203, []),
+            ('live', [], live_11203, []),
+            ('pr', [], TriageWorker.live(self, 1, title='#99|fullstack-dev'),
+             [{'number': 11300, 'state': 'OPEN', 'isDraft': False, 'body': 'Closes #11203', 'headRefName': 'b11203'}]),
+        ):
+            config = scan_config('/work/app')
+            config['work_order'] = dict(order)
+            state = {'issue_scan_backlog_sweep_at': NOW}
+            starts = []
+            with patch.object(fw, 'rpc', side_effect=fake_rpc):
+                _n, bits = fw.issue_scan_pass(
+                    config, state, NOW, list(workers), pr_fetch=lambda _r, p=prs: list(p),
+                    list_issues=lambda _r, h=head_issues: list(h) + list(chain),
+                    gate_check=lambda _c: True, admit_fn=lambda *_a: {'admitted': True, 'occupied': 1},
+                    start_worker=lambda cmd: (starts.append(cmd), 0)[1], act=lambda _c: 0,
+                    repo_id_lookup=lambda _h, _r: 'repo-id', pick_fn=pick, list_backlog=lambda _r: 0,
+                    issue_state=lambda r, n: 'OPEN' if r == repo and n in (11203, 11204, 11205, 11206) else 'CLOSED',
+                )
+            supply = [c for c in starts if 'supply-architect-pm' in c]
+            self.assertEqual(supply, [], (mode, bits))
+            self.assertTrue(any('chain' in b or 'supply_enough' in b for b in bits), (mode, bits))
+            self.assertTrue(any('chain' in b for b in bits), (mode, bits))
+            # Next pass early forced-supply check also sees the chain supply and starts nothing.
+            state['work_order_short_passes'] = fw.SUPPLY_FORCE_PASSES
+            early_starts = []
+            with patch.object(fw, 'rpc', side_effect=fake_rpc):
+                early_bits = fw.issue_scan_supply_first(
+                    config, state, NOW + 60, list(workers), gate_check=lambda _c: True,
+                    admit_fn=lambda *_a: {'admitted': True, 'occupied': 1},
+                    start_worker=lambda cmd: (early_starts.append(cmd), 0)[1], act=lambda _c: 0,
+                    pick_fn=pick, count_open=lambda _r: 5, list_blocked=lambda _r: [],
+                    ref_state=lambda *_a: 'OPEN', list_claimed=lambda _r: [], pr_fetch=lambda _r, p=prs: list(p),
+                )
+            self.assertEqual(early_starts, [], (mode, early_bits))
+            self.assertTrue(any('chain' in b or b.startswith('supply_enough=') for b in early_bits), (mode, early_bits))
+            self.assertTrue(any('chain' in b for b in early_bits), (mode, early_bits))
+
+    def test_forced_supply_pass_still_respects_triage_interval_hours(self):
+        state = {
+            'issue_scan_backlog_sweep_at': NOW,
+            'work_order_supply_at': NOW - 600,
+            'work_order_short_passes': fw.SUPPLY_FORCE_PASSES - 1,
+        }
+        supply, _triage, bits, state, _n = self.supply([], state=state)
+        self.assertEqual(supply, [], bits)
+        self.assertIn('supply_skip_recent', bits)
+        # Early forced supply pass also respects triage_interval_hours.
+        config = scan_config('/work/app')
+        config['work_order'] = dict(self.ORDER)
+        early_starts = []
+        with patch.object(fw, 'rpc', side_effect=fake_rpc):
+            early_bits = fw.issue_scan_supply_first(
+                config, state, NOW, [], gate_check=lambda _c: True,
+                admit_fn=lambda *_a: {'admitted': True, 'occupied': 0},
+                start_worker=lambda cmd: (early_starts.append(cmd), 0)[1], act=lambda _c: 0,
+                pick_fn=pick, count_open=lambda _r: 5, list_blocked=lambda _r: [],
+                ref_state=lambda *_a: None, list_claimed=lambda _r: [], pr_fetch=lambda _r: [],
+            )
+        self.assertEqual(early_starts, [], early_bits)
+        self.assertIn('supply_skip_recent', early_bits)
+        # Once triage_interval_hours (2h = 7200s) has elapsed, the forced pass starts one supply worker.
+        state['work_order_supply_at'] = NOW - 7201
+        state['work_order_short_passes'] = fw.SUPPLY_FORCE_PASSES - 1
+        state.pop('work_order_supply_first_at', None)
+        supply, _triage, bits, state, _n = self.supply([], state=state)
+        self.assertEqual(len(supply), 1, bits)
+        self.assertEqual(state['work_order_supply_at'], NOW)
 
 
 class CoordinatorHandle(unittest.TestCase):

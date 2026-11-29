@@ -76,14 +76,19 @@ class ShortPassCount(unittest.TestCase):
         run_pass(state)
         run_pass(state)
         supply, bits = run_pass(state)
-        self.assertEqual(len(supply), 1, bits)
+        self.assertEqual(supply, [], bits)
         self.assertIn('supply_force=3', bits)
-        self.assertNotIn('supply_skip_recent', bits)
+        self.assertIn('supply_skip_recent', bits)
+        self.assertEqual(state['work_order_short_passes'], 3)
+        state['work_order_supply_at'] = NOW - 7201
+        supply, bits = run_pass(state)
+        self.assertEqual(len(supply), 1, bits)
+        self.assertIn('supply_force=4', bits)
         self.assertEqual(state['work_order_supply_at'], NOW)
         self.assertEqual(state['work_order_short_passes'], 0)
 
     def test_forced_pass_still_respects_a_live_supply_worker(self):
-        state = dict(recent_state(), work_order_short_passes=2)
+        state = {'issue_scan_backlog_sweep_at': NOW, 'work_order_supply_at': NOW - 7201, 'work_order_short_passes': 2}
         supply, bits = run_pass(state, workers=live(1, title='#0|architect-pm|supply'))
         self.assertEqual(supply, [])
         self.assertEqual(bits.count('supply_skip_live'), 1)

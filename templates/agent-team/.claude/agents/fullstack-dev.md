@@ -33,6 +33,7 @@ Before `worker_done`, shut down any simulator, emulator or dev server you starte
 
 ## Standing authority
 Never:
+- Run a build, simulator or test on another host over ssh; a host that cannot run the heavy step asks the coordinator.
 - Run raw `gh pr merge`, force push, push red checks, push an empty commit to retrigger CI, or merge any way but `~/dotfiles/script/ship.sh` on a passing non-author Verdict.
 - Review your own PR, edit `CHANGELOG.md` directly, or edit files outside the allowlist, intents, accepted specs, or ADRs.
 - Edit anything outside your own worktree, such as `~/dotfiles` from a project worker. Report the needed change to the coordinator as an issue instead.
