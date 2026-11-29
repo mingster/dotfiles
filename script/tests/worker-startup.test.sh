@@ -2864,6 +2864,31 @@ CLOSE_FAIL=1 PATH="$close_gh:$run_path" bash "$script" --close-after-fails --rep
 grep -q '^issue edit' "$GH_STUB_LOG" && bad "1839: a failed close relabels nothing" || ok
 printf '%s\n' "$dup_spec_saved" >"$spec_file"
 
+# 2125: pre-push guard allows fast-forwarding a stage branch over a merged commit on origin/main that carries
+# an Owner-approved trailer, while still refusing a new local commit with that trailer.
+hook_bare="$tmp/hook-origin.git"
+hook_repo="$tmp/hook-repo"
+hook_wt="$tmp/hook-wt"
+make_repo "$hook_repo" "$hook_bare"
+git -C "$hook_repo" push -q origin main:refs/heads/stage
+git -C "$hook_repo" commit -q --allow-empty -m $'merged change\n\nOwner-approved: reviewer 2026-11-29'
+git -C "$hook_repo" push -q origin main
+git -C "$hook_repo" worktree add -q -b stage-ff "$hook_wt" origin/main
+bash "$script" --install-agent-hooks "$hook_wt" 2>/dev/null && ok || bad "2125: install-agent-hooks exits 0"
+if out=$(git -C "$hook_wt" push -q origin HEAD:refs/heads/stage 2>&1); then
+  ok
+else
+  bad "2125: stage fast-forward over already-on-main Owner-approved commit passes ($out)"
+fi
+git -C "$hook_wt" commit -q --allow-empty --no-verify -m $'local unmerged\n\nOwner-approved: reviewer 2026-11-29'
+if out=$(git -C "$hook_wt" push -q origin HEAD:refs/heads/stage 2>&1); then
+  bad "2125: new local commit with Owner-approved trailer is refused on pre-push"
+elif grep -q 'Owner-approved' <<<"$out"; then
+  ok
+else
+  bad "2125: pre-push refusal names Owner-approved ($out)"
+fi
+
 rm -f "$bin/hostname"
 
 echo "worker-startup: $pass passed, $fail failed"
