@@ -195,6 +195,45 @@ class RoleRouting(unittest.TestCase):
         self.assertEqual([c[c.index('--title') + 1] for c in starts], ['#5|fullstack-dev', '#6|release-manager'])
         self.assertEqual(starts[0][starts[0].index('--model') + 1], 'm-fullstack-dev')
 
+    def test_sensitive_issues_pass_sensitive_flag_to_pick(self):
+        for idx, text in enumerate((
+            'Fix payment callback retry',
+            'Update customer wallet balance check',
+            'Reconcile StoreLedger postings',
+            'Fix Better Auth sign-in redirect',
+            'Tighten store admin permissions',
+            'Add column to web/prisma/schema.prisma',
+        ), start=1):
+            with self.subTest(text=text):
+                issue = row(idx)
+                issue['title'] = text
+                self.assertTrue(fw.issue_scan_sensitive(issue))
+                seen = []
+
+                def pick(role, tier=None, sensitive=False):
+                    seen.append((role, tier, sensitive))
+                    return {'selected': {'provider': 'claude', 'model': 'sonnet'}, 'candidates': []}
+
+                starts, *_ = run_pass([issue], pick=pick)
+                self.assertEqual(seen, [('fullstack-dev', None, True)])
+                self.assertEqual(starts[0][starts[0].index('--agent') + 1], 'claude')
+                self.assertEqual(starts[0][starts[0].index('--model') + 1], 'sonnet')
+        self.assertFalse(fw.issue_scan_sensitive(row(99)))
+
+    def test_sensitive_issue_falls_back_to_builder_route_when_pick_errors_or_queues(self):
+        for label, result in (
+            ('gate_error', None),
+            ('queued', {'selected': None, 'action': 'queue', 'candidates': []}),
+        ):
+            with self.subTest(case=label):
+                issue = row(7)
+                issue['title'] = 'Ask for permission before editing'
+                self.assertTrue(fw.issue_scan_sensitive(issue))
+                starts, _edits, bits, _st = run_pass([issue], pick=lambda *_a, **_k: result)
+                self.assertEqual(len(starts), 1)
+                self.assertNotIn('issue_route_blocked=7:fullstack-dev', bits)
+                self.assertEqual(starts[0][starts[0].index('--model') + 1], 'm1')
+
 
 class StrongRework(unittest.TestCase):
     """#1396 owner Q3: the first rework of an M PR stays Workhorse; Strong from the second round, or round 1 on size:L."""
