@@ -2683,11 +2683,19 @@ case " \$* " in
       printf '%s\n' '{"ok":true,"result":{"tasks":[{"id":"task_h1","status":"dispatched","title":"hand start","spec":"Refs acme/app#1810\n"},{"id":"task_h2","status":"dispatched","title":""}]}}'
       exit 0
     fi
+    if [ -n "\${DUP_SIB:-}" ]; then
+      printf '%s\n' '{"ok":true,"result":{"tasks":[{"id":"task_s","status":"dispatched","task_title":"#1749|fullstack-dev","spec":"Refs acme/app#1745\n"},{"id":"task_sec","status":"dispatched","task_title":"#1850|fullstack-dev|bundle","spec":"Refs acme/app#1850\n## Issues\n- #1851\n## Notes\n#1852 is only mentioned here\n## Issues: #1860\n"}]}}'
+      exit 0
+    fi
     printf '%s\n' '{"ok":true,"result":{"tasks":[{"id":"task_a","status":"dispatched","task_title":"#1745|fullstack-dev|bundle","spec":"Refs acme/app#1745\nIssues: #1745 #1746\n"},{"id":"task_old","status":"ready","task_title":"#1800|fullstack-dev"}]}}'
     exit 0 ;;
   *" orchestration worker-list "*)
     if [ -n "\${DUP_HAND:-}" ]; then
       printf '%s\n' '{"ok":true,"result":{"workers":[{"dispatchId":"ctx_hand1","taskId":"task_h1","state":"ready","liveness":"live","terminalState":"active","workspace":"ws_1::/workspaces/app/hand"},{"dispatchId":"ctx_hand2","taskId":"task_h2","state":"ready","liveness":"live","terminalState":"active","workspace":"ws_2::/workspaces/app/b1820"}]}}'
+      exit 0
+    fi
+    if [ -n "\${DUP_SIB:-}" ]; then
+      printf '%s\n' '{"ok":true,"result":{"workers":[{"dispatchId":"ctx_s1","taskId":"task_s","state":"ready","liveness":"live","terminalState":"active"},{"dispatchId":"ctx_sec1","taskId":"task_sec","state":"ready","liveness":"live","terminalState":"active"}]}}'
       exit 0
     fi
     printf '%s\n' '{"ok":true,"result":{"workers":[{"dispatchId":"ctx_dup1","taskId":"task_a","state":"ready","liveness":"live","terminalState":"active"},{"dispatchId":"ctx_gone","taskId":"task_old","state":"failed","liveness":"exited","terminalState":"released"}]}}'
@@ -2741,6 +2749,30 @@ DUP_HAND=1 dup_run "#1821|fullstack-dev"
 [ "$route_ec" = 0 ] && ok || bad "1960: an unrelated issue still starts beside untitled workers (ec=$route_ec) $(cat "$tmp/route.err")"
 DUP_HAND=1 dup_run "#1820|qa-sdet"
 [ "$route_ec" = 0 ] && ok || bad "1960: an untitled worker counts as a builder, so qa-sdet starts (ec=$route_ec) $(cat "$tmp/route.err")"
+# #2104: a titled worker covers its title issue and its bundle (Issues: line or ## Issues section), never a Refs-only number.
+spec_refs_only() { printf 'Refs acme/app#%s\n\n# %s\n\n%s\n' "$1" "$2" "$dup_spec_saved" >"$spec_file"; }
+sib_run() { # <title> [extra args...] (the brief is already in $spec_file)
+  : >"$GH_STUB_LOG"
+  orca_stub="$tmp/orca-dup" PICK_STUB_MODE=sonnet route_run "$@"
+}
+# A child #1749 whose brief refs its parent #1745 starts beside the live #1745 bundle, which does not bundle #1749.
+spec_refs_only 1745 "child 1749"
+sib_run "#1749|fullstack-dev" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 0 ] && ok || bad "2104: a child whose brief refs its parent starts (ec=$route_ec) $(cat "$tmp/route.err")"
+# A parent #1745 starts beside a live #1749 whose brief refs #1745: a Refs line does not hold the parent.
+DUP_SIB=1 spec_refs_only 1745 "parent 1745"
+DUP_SIB=1 sib_run "#1745|fullstack-dev" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 0 ] && ok || bad "2104: a parent whose child refs it starts (ec=$route_ec) $(cat "$tmp/route.err")"
+# A live bundle's ## Issues section and its Issues: heading line hold their numbers; a number under a later heading does not.
+DUP_SIB=1 spec_refs_only 1852 "notes 1852"
+DUP_SIB=1 sib_run "#1852|fullstack-dev" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 0 ] && ok || bad "2104: a number under a later heading starts (ec=$route_ec) $(cat "$tmp/route.err")"
+DUP_SIB=1 spec_refs_only 1851 "section 1851"
+DUP_SIB=1 sib_run "#1851|fullstack-dev" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 2 ] && grep -Fq 'refused: acme/app#1851 already has live fullstack-dev worker ctx_sec1' "$tmp/route.err" && ok || bad "2104: a ## Issues section number is refused (ec=$route_ec) $(cat "$tmp/route.err")"
+DUP_SIB=1 spec_refs_only 1860 "issues line 1860"
+DUP_SIB=1 sib_run "#1860|fullstack-dev" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 2 ] && grep -Fq 'refused: acme/app#1860 already has live fullstack-dev worker ctx_sec1' "$tmp/route.err" && ok || bad "2104: a ## Issues: line number is refused (ec=$route_ec) $(cat "$tmp/route.err")"
 # (d) an unreadable task list fails closed: FLEET_WATCH=1 exits 2 even with --allow-overlap; a hand start needs --allow-overlap.
 DUP_LIST_FAIL=1 FLEET_WATCH=1 dup_run "#1748|fullstack-dev"
 [ "$route_ec" = 2 ] && grep -q 'refused: cannot read the live task list' "$tmp/route.err" && ok || bad "1839d: fleet-watch start exits 2 on an unreadable list (ec=$route_ec) $(cat "$tmp/route.err")"
