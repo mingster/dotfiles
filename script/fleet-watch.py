@@ -5510,19 +5510,21 @@ ISSUE_ROLE_ROUTES = (
 STRONG_TIER_ROLES = ('fullstack-dev', 'release-manager')  # size:L raises these to --tier strong (#1396)
 
 _SENSITIVE_ISSUE_RE = re.compile(
-    r'(?i)(?:\b(?:payments?|auth|authn|authz|oauth|authentication|authorization|sign[- ]?in|permissions?|schema)\b'
-    r'|wallets?\b|ledgers?\b|prisma/schema)'
+    r'(?i)(?:\b(?:payments?|auth|authn|authz|oauth|authentication|authorization|sign[- ]?in|permissions?)\b'
+    r'|wallets?\b|ledgers?\b|prisma/schema|\bdatabase schema\b)'
 )
+_OUT_OF_SCOPE_SECTION_RE = re.compile(r'^## Out of scope\b.*?(?=^## |\Z)', re.I | re.M | re.S)
 
 
 def issue_scan_sensitive(issue):
-    """True when an issue touches payments, wallet, ledger, auth, permissions or prisma/schema (#2117)."""
+    """True when an issue touches payments, wallet, ledger, auth, permissions or prisma/schema (#2117).
+    An `## Out of scope` section names what the unit must not touch, so it does not count (#2123)."""
     if not isinstance(issue, dict):
         return False
     text = '\n'.join((
         str(issue.get('title') or ''),
-        str(issue.get('body') or ''),
-        str(issue_scan_brief_text(issue) or ''),
+        _OUT_OF_SCOPE_SECTION_RE.sub('', str(issue.get('body') or '')),
+        _OUT_OF_SCOPE_SECTION_RE.sub('', str(issue_scan_brief_text(issue) or '')),
         ' '.join(sorted(str(name) for name in _issue_label_names(issue) if name)),
     ))
     return bool(_SENSITIVE_ISSUE_RE.search(text))

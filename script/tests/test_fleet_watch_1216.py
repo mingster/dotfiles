@@ -235,6 +235,50 @@ class RoleRouting(unittest.TestCase):
                 self.assertEqual(starts[0][starts[0].index('--model') + 1], 'm1')
 
 
+class SensitiveScope(unittest.TestCase):
+    """#2123: an Out of scope section names what the unit must not touch, so it never routes to Claude."""
+
+    def issue(self, body, comments=()):
+        out = row(1)
+        out['title'] = 'Add retry to the export job'
+        out['body'] = body
+        out['comments'] = [{'body': text} for text in comments]
+        return out
+
+    def test_sensitive_word_only_under_out_of_scope_is_not_sensitive(self):
+        body = '## Summary\nAdd retry.\n\n## Out of scope\n- Pass purchase data through.\n- no payment changes\n'
+        self.assertFalse(fw.issue_scan_sensitive(self.issue(body)))
+
+    def test_out_of_scope_ends_at_the_next_section(self):
+        body = '## Out of scope\n- no ledger changes\n\n## Notes\nTouches the wallet table.\n'
+        self.assertTrue(fw.issue_scan_sensitive(self.issue(body)))
+
+    def test_out_of_scope_in_the_brief_comment_is_not_sensitive(self):
+        brief = '## Acceptance criteria\n- [ ] retry works\n\n## Out of scope\n- sign-in pages\n'
+        self.assertFalse(fw.issue_scan_sensitive(self.issue('Plain body.', comments=[brief])))
+
+    def test_json_schema_is_not_sensitive(self):
+        self.assertFalse(fw.issue_scan_sensitive(self.issue('Emit a JSON schema for the export.')))
+
+    def test_prisma_schema_and_database_schema_are_sensitive(self):
+        self.assertTrue(fw.issue_scan_sensitive(self.issue('Edit web/prisma/schema.prisma.')))
+        self.assertTrue(fw.issue_scan_sensitive(self.issue('Change the database schema for exports.')))
+
+    def test_sensitive_words_outside_out_of_scope_stay_sensitive(self):
+        for body in (
+            'Fix the payments webhook.',
+            'Reconcile the wallet balance.',
+            'Post the ledger entry.',
+            'Fix the sign-in redirect.',
+            'Tighten admin permissions.',
+        ):
+            with self.subTest(body=body):
+                self.assertTrue(fw.issue_scan_sensitive(self.issue(body)))
+        labelled = self.issue('Plain body.')
+        labelled['labels'] = [{'name': 'permissions'}]
+        self.assertTrue(fw.issue_scan_sensitive(labelled))
+
+
 class StrongRework(unittest.TestCase):
     """#1396 owner Q3: the first rework of an M PR stays Workhorse; Strong from the second round, or round 1 on size:L."""
 
