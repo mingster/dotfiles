@@ -32,8 +32,9 @@ blocked, pick returns a different Claude model with same_family_fallback. Any ot
 family with every verifier blocked queues (exit 3).
 Claude has no daily cap (owner 2026-11-21): its headroom is the weekly percent left against the
 time to the weekly reset, summed over every managed Orca account (show prints the combined figure).
-The active account switches to another one that has not run out only when it has run out itself
-(weekly 100% or Orca reports it rate limited, owner 2026-11-23), never at the ceiling, and an account whose reading
+The active account switches to the least used other one under the ceiling when its own weekly percent
+reaches the Claude ceiling (99, owner 2026-11-29) or Orca reports it rate limited (owner 2026-11-23); the reserve
+never switches. With every account at the ceiling nothing switches and starts block. An account whose reading
 fails keeps its last good reading (under last_good_max_age_min old).
 Claude reads statusline seven_day and refreshes via the authenticated OAuth usage
 endpoint; Cursor reads included usage from GetCurrentPeriodUsage, which names
@@ -207,17 +208,21 @@ def orca_claude_accounts():
         return None
 
 
-def claude_switch():
-    """Select another managed Claude account only when the active one has run out: weekly percent at 100,
-    or Orca reports it rate limited (owner 2026-11-23). The ceiling and the reserve never switch.
-    The new account is the least used one that has not run out. This runs before any block.
+def claude_switch(ceiling=None):
+    """Select another managed Claude account when the active one is at the Claude ceiling (weekly percent
+    at or over it, 99 since owner 2026-11-29) or Orca reports it rate limited (owner 2026-11-23). The reserve
+    never switches. The new account is the least used one under the ceiling that has not run out.
+    This runs before any block.
 
     Returns the new account's reading, or None when nothing changed. Running workers keep their account.
     """
+    if ceiling is None:
+        ceiling = ceiling_for("claude")
     accounts = orca_claude_accounts()
-    if not accounts or (accounts["active_id"] or "system") not in accounts["out"]:
+    if not accounts or ((accounts["active_id"] or "system") not in accounts["out"]
+                        and accounts["active"]["pct"] < ceiling):
         return None
-    free = [o for o in accounts["others"] if o["id"] not in accounts["out"]]
+    free = [o for o in accounts["others"] if o["id"] not in accounts["out"] and o["pct"] < ceiling]
     if not free:
         return None
     best = min(free, key=lambda o: o["pct"])
@@ -228,7 +233,7 @@ def claude_switch():
         return None
     if done.returncode:
         return None
-    print(f"usage-gate: claude account {str(accounts['active_id'] or 'system')[:8]} ran out "
+    print(f"usage-gate: claude account {str(accounts['active_id'] or 'system')[:8]} reached the ceiling or ran out "
           f"({accounts['active']['pct']:g}%), switched to {best['id'][:8]} at {best['pct']:g}%",
           file=sys.stderr)
     return {k: v for k, v in best.items() if k != "id"}
@@ -999,7 +1004,7 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
     except (OSError, ValueError):
         state = None
     reader = READERS.get(provider)
-    switched = claude_switch() if provider == "claude" else None
+    switched = claude_switch(ceiling) if provider == "claude" else None
     try:
         raw = switched or (reader() if reader else None)
     except Exception:

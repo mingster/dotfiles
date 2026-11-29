@@ -26,3 +26,5 @@ A fix to a team skill is made once here and reaches every machine through its li
 Amended 2026-11-13 (issue 987): points 3 to 8 replace the earlier text, which said a missing reading was allowed with a warning, that the daily cap denied every start, and that the reserve was 1 point per worker.
 
 Amended 2026-11-21 (owner): this replaces points 4 and 5. There is no fixed daily cap. Headroom is the percent left of the weekly limit against the time until the weekly reset. Claude has several subscriptions; the gate reads every account (`orca account list --json`, active and inactive) and adds their percent left before placing any limit, and switches account before blocking Claude. A failed reading of one account keeps its last good reading. Code follows in dotfiles#1275.
+
+Amended 2026-11-29 (owner, issue 2112): the Claude ceiling in point 4 is 99, not 95. The gate switches the active Claude account to the least used other account under 99 when the active one reaches 99 or is rate limited. Cursor and Antigravity ceilings are unchanged.

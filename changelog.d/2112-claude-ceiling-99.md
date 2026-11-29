@@ -1,0 +1,1 @@
+- usage-gate: the Claude weekly ceiling is 99 (was 95, owner 2026-11-29). The active Claude account switches to the least used other account under 99 when it reaches 99 or is rate limited; starts block only when every managed account is at 99 plus the reserve.

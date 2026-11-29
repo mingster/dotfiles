@@ -393,7 +393,7 @@ class Hook(unittest.TestCase):
         cmd = cmd.replace("--agent cursor", "--agent claude")
         self.claude(80, baseline=40)
         self.assertIsNone(self.run_hook(cmd)[0])
-        self.claude(95)
+        self.claude(99)
         self.assertIn("weekly ceiling", self.run_hook(cmd)[0] or "")
 
     def test_override_only_applies_to_its_command_and_not_spec_text(self):
