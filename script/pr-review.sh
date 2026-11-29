@@ -91,8 +91,20 @@ review_run_invoke() {
         --allowedTools "Read,Grep,Glob" --disallowedTools "Bash,Edit,Write,WebFetch,WebSearch")
       ;;
     antigravity)
-      (cd "$REVIEW_RUN_WORKDIR" && "$PR_REVIEW_DIR/../bin/agy" --model "$REVIEW_RUN_MODEL" --dangerously-skip-permissions \
-        -p "$REVIEW_RUN_PROMPT")
+      local out status=0
+      out=$(cd "$REVIEW_RUN_WORKDIR" && "$PR_REVIEW_DIR/../bin/agy" --model "$REVIEW_RUN_MODEL" --dangerously-skip-permissions \
+        -p "$REVIEW_RUN_PROMPT") || status=$?
+      printf '%s\n' "$out"
+      if ! grep -qE '^Review: (PASS|FAIL)$' <<<"$out" && grep -qE '429|RESOURCE_EXHAUSTED' <<<"$out"; then
+        "${gate:-$HOME/dotfiles/script/usage-gate.py}" exhausted --model "$REVIEW_RUN_MODEL" >/dev/null 2>&1 || true
+        return 75
+      fi
+      return "$status"
+      ;;
+    grok)
+      (cd "$REVIEW_RUN_WORKDIR" && grok -p "$REVIEW_RUN_PROMPT" -m "$REVIEW_RUN_MODEL" \
+        "${effort[@]+"${effort[@]}"}" --permission-mode dontAsk \
+        --tools "Read,Grep,Glob" --disallowed-tools "Bash,Edit,Write,WebFetch,WebSearch")
       ;;
     cursor)
       local agent_cmd=agent
@@ -396,15 +408,16 @@ review_model_pick
 
 author_family=$(review_author_family "$repo" "$pr")
 gate=${REVIEW_USAGE_GATE:-$HOME/dotfiles/script/usage-gate.py}
-pick_flags=""
-if [ -x "$gate" ] || [ -f "$gate" ]; then
-  pick_flags=$("$gate" pick --role reviewer --avoid-family "$author_family" 2>/dev/null) || pick_flags=""
-fi
-if [ -z "$pick_flags" ]; then
-  echo "cross-family reviewer unavailable" >&2
-  exit 1
-fi
-read -r review_agent review_model review_effort < <(python3 - "$pick_flags" <<'PY'
+pick_reviewer() {
+  local pick_flags=""
+  if [ -x "$gate" ] || [ -f "$gate" ]; then
+    pick_flags=$("$gate" pick --role reviewer --avoid-family "$author_family" 2>/dev/null) || pick_flags=""
+  fi
+  if [ -z "$pick_flags" ]; then
+    echo "cross-family reviewer unavailable" >&2
+    exit 1
+  fi
+  read -r review_agent review_model review_effort < <(python3 - "$pick_flags" <<'PY'
 import shlex, sys
 tokens = shlex.split(sys.argv[1])
 agent = model = effort = ""
@@ -425,16 +438,18 @@ while i < len(tokens):
     i += 1
 print(f"{agent} {model} {effort}")
 PY
-)
-[ -n "$review_agent" ] && [ -n "$review_model" ] || {
-  echo "usage gate returned no reviewer" >&2
-  exit 1
+  )
+  [ -n "$review_agent" ] && [ -n "$review_model" ] || {
+    echo "usage gate returned no reviewer" >&2
+    exit 1
+  }
+  if [ "$review_agent" = claude ] && { [ "$REVIEW_MODEL" = opus ] || [ "$has_review_strong" -eq 1 ]; }; then
+    review_model=opus
+    review_effort=${review_effort:-medium}
+  fi
+  model=$review_model
 }
-if [ "$review_agent" = claude ] && { [ "$REVIEW_MODEL" = opus ] || [ "$has_review_strong" -eq 1 ]; }; then
-  review_model=opus
-  review_effort=${review_effort:-medium}
-fi
-model=$review_model
+pick_reviewer
 
 REVIEW_PROMPT_PR="$pr"
 review_prompt_build
@@ -449,14 +464,34 @@ run_cold_review() {
   review_run_invoke
 }
 
-answer=$(run_cold_review)
+# A 429 from agy marks its pool exhausted (usage-gate exhausted), then the reviewer is re-picked once.
+cold_review() {
+  local rc=0 attempts=0
+  while :; do
+    rc=0
+    answer=$(run_cold_review) || rc=$?
+    [ "$rc" -eq 75 ] || return "$rc"
+    attempts=$((attempts + 1))
+    if [ "$attempts" -ge 2 ]; then
+      echo "reviewer pool exhausted twice ($review_agent $review_model); no cold review" >&2
+      return 1
+    fi
+    echo "reviewer pool exhausted ($review_agent $review_model); re-picking once" >&2
+    pick_reviewer
+  done
+}
+
+cold_review || exit $?
 verdict=$(grep -m1 -E '^Review: (PASS|FAIL)$' <<<"$answer") || {
   echo "malformed review answer" >&2
   exit 1
 }
 
 if [ "${REVIEW_MODEL_DUAL:-0}" -eq 1 ]; then
-  answer2=$(run_cold_review)
+  first_answer=$answer
+  cold_review || exit $?
+  answer2=$answer
+  answer=$first_answer
   verdict2=$(grep -m1 -E '^Review: (PASS|FAIL)$' <<<"$answer2") || {
     echo "malformed second review answer" >&2
     exit 1

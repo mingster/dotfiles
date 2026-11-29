@@ -1,0 +1,1 @@
+- `pr-review.sh`: the cold reviewer runs grok when the usage gate picks it (headless, read only, same `Review:` line). An agy 429 `RESOURCE_EXHAUSTED` now blocks that pool in the gate for an hour and re-picks the reviewer once; a second 429 fails with the reason (#2134).

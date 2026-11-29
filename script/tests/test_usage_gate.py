@@ -1959,6 +1959,19 @@ if __name__ == "__main__":
 class Banner(unittest.TestCase):
     TEXT = "Individual quota reached for claude-sonnet-5-5-high. Resets in 94h29m"
 
+    def test_429_exhausts_the_model_pool_for_one_cooldown(self):
+        with tempfile.TemporaryDirectory() as t:
+            path = t + "/banner.json"
+            self.assertEqual(ug.record_quota_exhausted("claude-sonnet-5-5", NOW, path), "claude")
+            self.assertIsNone(ug.record_quota_exhausted("cursor-composer", NOW, path))
+            with mock.patch.object(ug, "BANNER_FILE", path), \
+                    mock.patch.object(ug, "antigravity_pools", return_value=None), \
+                    mock.patch.object(ug.time, "time", return_value=NOW + 60):
+                pools = ug.antigravity_reading()
+                self.assertEqual(set(pools), {"claude"})
+                row = ug.antigravity_result(pools, 95, NOW + 60, model="claude-sonnet-5-5")
+                self.assertEqual((row["verdict"], row["blocked_until"]), ("blocked", NOW + ug.EXHAUSTED_COOLDOWN))
+
     def test_flash_banner_does_not_exhaust_pro_and_legacy_gemini_is_ignored(self):
         with tempfile.TemporaryDirectory() as t:
             path = t + "/banner.json"

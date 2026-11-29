@@ -787,4 +787,73 @@ err=$(FAKE="$tmp" PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o bash "$root/script/
 [ "$rc" -eq 2 ] && [[ "$err" == *Usage:* ]] || fail "a non numeric pr exits 2 with usage (rc=$rc)"
 [ ! -e "$tmp/calls" ] || fail "usage paths make no gh call"
 
+# #2134: the gate can pick grok for a cold review. The grok branch runs headless with the picked model and
+# effort, read only, and posts the same Review line as the other agents.
+printf '#!/usr/bin/env bash\necho "--agent grok --model grok-build-1 --effort high"\n' > "$tmp/grok-usage-gate"
+chmod +x "$tmp/grok-usage-gate"
+cat > "$tmp/grok" <<'F'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE/grok-args"
+cat "$FAKE/answer"
+F
+chmod +x "$tmp/grok"
+rm -f "$tmp/grok-args" "$tmp/posted"
+issue_comments_set
+printf 'Review: PASS\nok\n' > "$tmp/answer"
+FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o REVIEW_USAGE_GATE="$tmp/grok-usage-gate" AUTHOR_FAMILY=claude \
+  bash "$root/script/pr-review.sh" 7 "$sha" >"$tmp/grok.out" 2>&1 || { cat "$tmp/grok.out"; fail "grok review exits 0"; }
+grep -q -- "-m grok-build-1" "$tmp/grok-args" || fail "grok runs headless with the picked model"
+grep -q -- "--effort high" "$tmp/grok-args" || fail "grok runs with the picked effort"
+grep -q -- "--tools Read,Grep,Glob" "$tmp/grok-args" || fail "grok allows only Read, Grep and Glob"
+grep -q -- "--disallowed-tools Bash,Edit,Write,WebFetch,WebSearch" "$tmp/grok-args" || fail "grok denies shell, edit, write and web tools"
+grep -qE "^Review: PASS head=$sha model=grok-build-1( patch=[^ ]+)?\$" "$tmp/posted" || fail "grok review posts the Review line with head and model"
+
+# #2134: agy answers 429 RESOURCE_EXHAUSTED. That marks the pool exhausted in the gate, and the reviewer is re-picked once.
+rel429="$tmp/rel429"
+mkdir -p "$rel429/script" "$rel429/bin"
+cp "$root/script/pr-review.sh" "$root/script/pr-body-gate.py" "$root/script/check-pr-body-issues.sh" "$root/script/review-prompt.txt" "$rel429/script/"
+cat > "$rel429/bin/agy" <<'F'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE/agy-args"
+if [[ "$*" == *"--model claude-sonnet-5-5"* ]]; then
+  echo "Error: 429 RESOURCE_EXHAUSTED: AI credits balance is too low"
+  exit 1
+fi
+cat "$FAKE/answer"
+F
+chmod +x "$rel429/bin/agy"
+cat > "$tmp/quota-gate" <<'F'
+#!/usr/bin/env bash
+case "$1" in
+  exhausted) echo "$3" >> "$FAKE/exhausted" ;;
+  pick)
+    if [ -s "$FAKE/exhausted" ] && [ -z "${FAKE_NO_REPICK:-}" ]; then
+      echo "--agent antigravity --model gemini-4-argon-low"
+    else
+      echo "--agent antigravity --model claude-sonnet-5-5"
+    fi
+    ;;
+esac
+F
+chmod +x "$tmp/quota-gate"
+
+rm -f "$tmp/exhausted" "$tmp/agy-args" "$tmp/posted"
+issue_comments_set
+printf 'Review: PASS\nok\n' > "$tmp/answer"
+FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o REVIEW_USAGE_GATE="$tmp/quota-gate" AUTHOR_FAMILY=claude \
+  bash "$rel429/script/pr-review.sh" 7 "$sha" >"$tmp/429.out" 2>&1 || { cat "$tmp/429.out"; fail "a 429 re-picks once and the second reviewer answers"; }
+grep -qx "claude-sonnet-5-5" "$tmp/exhausted" || fail "a 429 marks the agy model's pool exhausted in the gate"
+[ "$(grep -c -- "--model claude-sonnet-5-5" "$tmp/agy-args")" -eq 1 ] || fail "the 429 pool is not tried again"
+[ "$(grep -c -- "--model gemini-4-argon-low" "$tmp/agy-args")" -eq 1 ] || fail "the re-pick runs once on the new pool"
+grep -qE "^Review: PASS head=$sha model=gemini-4-argon-low( patch=[^ ]+)?\$" "$tmp/posted" || fail "the re-picked review posts with its model"
+
+# #2134: a second 429 fails with the reason and posts nothing.
+rm -f "$tmp/exhausted" "$tmp/agy-args" "$tmp/posted"
+if FAKE_NO_REPICK=1 FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o REVIEW_USAGE_GATE="$tmp/quota-gate" AUTHOR_FAMILY=claude \
+  bash "$rel429/script/pr-review.sh" 7 "$sha" >"$tmp/429b.out" 2>&1; then
+  fail "a second 429 exits non-zero"
+fi
+grep -q "exhausted twice" "$tmp/429b.out" || fail "a second 429 names the reason"
+[ ! -e "$tmp/posted" ] || fail "a second 429 posts no Review"
+
 echo "pr-review tests passed"

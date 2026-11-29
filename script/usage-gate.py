@@ -553,13 +553,30 @@ def record_quota_banner(text, now=None, path=None):
     parsed = parse_quota_banner(text, now)
     if not parsed:
         return None
+    return _block_pool(parsed[0], parsed[1], now, path)
+
+
+# A 429 "AI credits balance is too low" names no reset time, so the pool is blocked for one cooldown.
+EXHAUSTED_COOLDOWN = 3600
+
+
+def record_quota_exhausted(model, now=None, path=None):
+    """Block the pool of an Antigravity model that answered 429 RESOURCE_EXHAUSTED. Returns the pool or None."""
+    now = time.time() if now is None else now
+    pool = antigravity_pool(model or "")
+    if pool is None:
+        return None
+    return _block_pool(pool, now + EXHAUSTED_COOLDOWN, now, path)
+
+
+def _block_pool(pool, until, now, path=None):
     path = path or BANNER_FILE
     banners = read_banners(now, path)
-    banners[parsed[0]] = parsed[1]
+    banners[pool] = until
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         json.dump(banners, f)
-    return parsed[0]
+    return pool
 
 
 def read_banners(now, path=None):
@@ -1473,7 +1490,7 @@ def candidate_reason(candidate):
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["check", "show", "pick", "banner", "publish", "link", "family"])
+    ap.add_argument("cmd", choices=["check", "show", "pick", "banner", "exhausted", "publish", "link", "family"])
     ap.add_argument("--agent")
     ap.add_argument("--host", action="append", default=[])
     ap.add_argument("--provider")
@@ -1509,6 +1526,12 @@ def main(argv=None):
     if a.cmd == "banner":
         pool = record_quota_banner(sys.stdin.read())
         print(pool or "no quota banner found")
+        return 0 if pool else 1
+    if a.cmd == "exhausted":
+        if not a.model:
+            ap.error("exhausted requires --model")
+        pool = record_quota_exhausted(a.model)
+        print(pool or "not an antigravity model")
         return 0 if pool else 1
     if a.cmd == "pick":
         if not a.role:
