@@ -1914,7 +1914,7 @@ case "$hook" in
     while read -r _lref lsha _rref rsha; do
       [ -n "$lsha" ] && [ "$lsha" != "$zero" ] || continue
       if [ "$rsha" != "$zero" ] && git cat-file -e "$rsha^{commit}" 2>/dev/null; then
-        commits=$(git rev-list "$rsha..$lsha")
+        commits=$(git rev-list "$rsha..$lsha" --not --remotes)
       else
         commits=$(git rev-list "$lsha" --not --remotes)
       fi
