@@ -563,19 +563,32 @@ EXHAUSTED_COOLDOWN = 3600
 
 
 def record_quota_exhausted(model, text, now=None, path=None):
-    """Block model's pool when its agy output shows exhaustion. Returns the pool, or None when it does not.
+    """Block each pool the text exhausts. Returns the model's pool when that pool was blocked, else None.
 
-    A quota banner in the text gives the reset time. Raises ValueError for a model with no pool and
-    OSError when the block cannot be written.
+    A banner blocks the pool it names until the banner's reset. The exhaustion sentence blocks the
+    model's pool for EXHAUSTED_COOLDOWN, unless a banner already set that same pool's reset. A banner
+    for another pool, alone, does not block the model's pool and prints that pool on stderr.
+    Raises ValueError when the model's pool must be blocked and the model has none, and OSError when
+    a block cannot be written.
     """
     now = time.time() if now is None else now
     banner = parse_quota_banner(text, now)
-    if not banner and not EXHAUSTED_RE.search(text):
+    sentence = bool(EXHAUSTED_RE.search(text or ""))
+    if not banner and not sentence:
         return None
-    pool = antigravity_pool(model)
-    if pool is None:
+    model_pool = antigravity_pool(model)
+    banner_pool, until = banner if banner else (None, None)
+    block_model = sentence or banner_pool == model_pool
+    if block_model and model_pool is None:
         raise ValueError(f"no quota pool for model {model}")
-    return _block_pool(pool, banner[1] if banner else now + EXHAUSTED_COOLDOWN, now, path)
+    if banner:
+        _block_pool(banner_pool, until, now, path)
+    if sentence and banner_pool != model_pool:
+        _block_pool(model_pool, now + EXHAUSTED_COOLDOWN, now, path)
+    if not block_model:
+        print(banner_pool, file=sys.stderr)
+        return None
+    return model_pool
 
 
 def _block_pool(pool, until, now, path=None):
@@ -1542,7 +1555,8 @@ def main(argv=None):
         print(pool or "no quota banner found")
         return 0 if pool else 1
     if a.cmd == "exhausted":
-        # stdin: the agy output. 0 blocked the pool, 1 no exhaustion in it, 2 could not read it or block.
+        # stdin: the agy output. 0 blocked the --model pool, 1 did not
+        # (another pool's banner may still be recorded), 2 could not read it or block.
         if not a.model:
             ap.error("exhausted requires --model")
         try:
