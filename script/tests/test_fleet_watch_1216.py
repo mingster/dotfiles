@@ -220,6 +220,20 @@ class RoleRouting(unittest.TestCase):
                 self.assertEqual(starts[0][starts[0].index('--model') + 1], 'sonnet')
         self.assertFalse(fw.issue_scan_sensitive(row(99)))
 
+    def test_sensitive_issue_falls_back_to_builder_route_when_pick_errors_or_queues(self):
+        for label, result in (
+            ('gate_error', None),
+            ('queued', {'selected': None, 'action': 'queue', 'candidates': []}),
+        ):
+            with self.subTest(case=label):
+                issue = row(7)
+                issue['title'] = 'Ask for permission before editing'
+                self.assertTrue(fw.issue_scan_sensitive(issue))
+                starts, _edits, bits, _st = run_pass([issue], pick=lambda *_a, **_k: result)
+                self.assertEqual(len(starts), 1)
+                self.assertNotIn('issue_route_blocked=7:fullstack-dev', bits)
+                self.assertEqual(starts[0][starts[0].index('--model') + 1], 'm1')
+
 
 class StrongRework(unittest.TestCase):
     """#1396 owner Q3: the first rework of an M PR stays Workhorse; Strong from the second round, or round 1 on size:L."""

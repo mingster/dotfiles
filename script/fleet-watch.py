@@ -11062,10 +11062,8 @@ def _issue_scan_pass(
         elif sensitive:
             role_name = scan.get('role') or 'fullstack-dev'
             chosen = choose_pick(_call_pick(role_name, is_sensitive=True))
-            if not chosen:
-                log_bits.append('issue_route_blocked=%d:%s' % (row['number'], role_name))
-                continue
-            route = (role_name, chosen[0], chosen[1], chosen[2])
+            if chosen:
+                route = (role_name, chosen[0], chosen[1], chosen[2])
         start_agent = route[1] if route else scan.get('agent') or 'claude'
         if remote_hosts or local_full:
             placed = False
