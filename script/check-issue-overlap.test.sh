@@ -143,6 +143,24 @@ run 47
 [ "$rc" -eq 1 ] && ok "a bad config file ignores no path" || bad "bad config (rc=$rc, $out)"
 unset FLEET_WATCH_CONFIG
 
+# literal <issue> placeholder in changelog fragment does not overlap (#2126)
+echo '[]' >"$FAKE/inflight.json"; echo '[]' >"$FAKE/prs.json"
+printf 'x\n\n## Allowed files\n- script/alpha.sh\n- changelog.d/<issue>-*.md\n' >"$FAKE/issue-50.md"
+jq -n '[{number: 51, body: "## Allowed files\n- script/beta.sh\n- changelog.d/<issue>-*.md\n"}]' >"$FAKE/inflight.json"
+run 50
+[ "$rc" -eq 0 ] && ok "two specs whose only shared entry is changelog.d/<issue>-*.md do not overlap" || bad "placeholder overlap (rc=$rc, $out)"
+
+jq -n '[{number: 52, body: "## Allowed files\n- script/alpha.sh\n- changelog.d/<issue>-*.md\n"}]' >"$FAKE/inflight.json"
+run 50
+[ "$rc" -eq 1 ] && grep -qF "overlap: script/alpha.sh" <<<"$out" && ok "two specs that share a real path are still refused" || bad "shared real path still refused (rc=$rc, $out)"
+
+echo '[]' >"$FAKE/inflight.json"; echo '[]' >"$FAKE/prs.json"
+printf 'x\n\n## Allowed files\n- script/gamma.sh\n- changelog.d/<issue>-*.md\n' >"$FAKE/issue-53.md"
+jq -n '[{number: 54, body: "## Allowed files\n- changelog.d/<issue>-*.md\n"}]' >"$FAKE/inflight.json"
+jq -n '[{number: 55, body: "x", files: [{path: "changelog.d/<issue>-*.md"}]}]' >"$FAKE/prs.json"
+run 53
+if [ "$rc" -eq 0 ] && ! grep -qF "changelog.d/<issue>" <<<"$out"; then ok "in-progress issue and open PR fixture carrying only placeholder print no changelog.d/<issue> overlap line"; else bad "placeholder only in-flight and PR (rc=$rc, $out)"; fi
+
 run
 [ "$rc" -eq 2 ] && ok "no arguments is a usage error" || bad "usage (rc=$rc)"
 

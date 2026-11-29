@@ -1,0 +1,1 @@
+check-issue-overlap: drop any Allowed files entry containing the literal <issue> placeholder before comparing in-progress issues and open PRs, preventing false builder start refusals on changelog fragment paths (#2126).
