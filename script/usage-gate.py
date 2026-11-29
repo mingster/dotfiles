@@ -553,13 +553,39 @@ def record_quota_banner(text, now=None, path=None):
     parsed = parse_quota_banner(text, now)
     if not parsed:
         return None
+    return _block_pool(parsed[0], parsed[1], now, path)
+
+
+# agy output that means the pool is out of quota. A bare 429 is not one: any number in an error text matches it.
+EXHAUSTED_RE = re.compile(r"credits balance is too low|\bRESOURCE_EXHAUSTED\b", re.I)
+# That output names no reset time, so the pool is blocked for one cooldown.
+EXHAUSTED_COOLDOWN = 3600
+
+
+def record_quota_exhausted(model, text, now=None, path=None):
+    """Block model's pool when its agy output shows exhaustion. Returns the pool, or None when it does not.
+
+    A quota banner in the text gives the reset time. Raises ValueError for a model with no pool and
+    OSError when the block cannot be written.
+    """
+    now = time.time() if now is None else now
+    banner = parse_quota_banner(text, now)
+    if not banner and not EXHAUSTED_RE.search(text):
+        return None
+    pool = antigravity_pool(model)
+    if pool is None:
+        raise ValueError(f"no quota pool for model {model}")
+    return _block_pool(pool, banner[1] if banner else now + EXHAUSTED_COOLDOWN, now, path)
+
+
+def _block_pool(pool, until, now, path=None):
     path = path or BANNER_FILE
     banners = read_banners(now, path)
-    banners[parsed[0]] = parsed[1]
+    banners[pool] = until
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         json.dump(banners, f)
-    return parsed[0]
+    return pool
 
 
 def read_banners(now, path=None):
@@ -1473,7 +1499,7 @@ def candidate_reason(candidate):
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["check", "show", "pick", "banner", "publish", "link", "family"])
+    ap.add_argument("cmd", choices=["check", "show", "pick", "banner", "exhausted", "publish", "link", "family"])
     ap.add_argument("--agent")
     ap.add_argument("--host", action="append", default=[])
     ap.add_argument("--provider")
@@ -1509,6 +1535,17 @@ def main(argv=None):
     if a.cmd == "banner":
         pool = record_quota_banner(sys.stdin.read())
         print(pool or "no quota banner found")
+        return 0 if pool else 1
+    if a.cmd == "exhausted":
+        # stdin: the agy output. 0 blocked the pool, 1 no exhaustion in it, 2 could not read it or block.
+        if not a.model:
+            ap.error("exhausted requires --model")
+        try:
+            pool = record_quota_exhausted(a.model, sys.stdin.read())
+        except (OSError, ValueError) as exc:
+            print(exc, file=sys.stderr)
+            return 2
+        print(pool or "no exhaustion found")
         return 0 if pool else 1
     if a.cmd == "pick":
         if not a.role:

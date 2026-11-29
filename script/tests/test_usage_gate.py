@@ -1959,6 +1959,36 @@ if __name__ == "__main__":
 class Banner(unittest.TestCase):
     TEXT = "Individual quota reached for claude-sonnet-5-5-high. Resets in 94h29m"
 
+    def exhausted(self, text, path, model="gemini-3.8-flash"):
+        with mock.patch.object(ug, "BANNER_FILE", path), \
+                mock.patch.object(ug.sys, "stdin", io.StringIO(text)), \
+                mock.patch.object(ug.time, "time", return_value=NOW), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return ug.main(["exhausted", "--model", model]), ug.read_banners(NOW, path)
+
+    def test_exhausted_blocks_on_the_agy_sentence_and_the_status_token(self):
+        for text in ("Your AI credits balance is too low to continue.", "error: resource_exhausted (code 8)"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as t:
+                self.assertEqual(self.exhausted(text, t + "/banner.json"),
+                                 (0, {"gemini-flash": NOW + ug.EXHAUSTED_COOLDOWN}))
+
+    def test_exhausted_leaves_the_pool_open_without_a_match(self):
+        with tempfile.TemporaryDirectory() as t:
+            self.assertEqual(self.exhausted("Review: PASS\nline 429 is fine", t + "/banner.json"), (1, {}))
+
+    def test_exhausted_uses_the_banner_reset_time(self):
+        with tempfile.TemporaryDirectory() as t:
+            self.assertEqual(self.exhausted("gemini-3.8-flash quota reached. Resets in 2h", t + "/banner.json"),
+                             (0, {"gemini-flash": NOW + 7200}))
+
+    def test_exhausted_reports_an_error_when_it_cannot_block(self):
+        text = "RESOURCE_EXHAUSTED"
+        with tempfile.TemporaryDirectory() as t:
+            with open(t + "/file", "w"):
+                pass
+            self.assertEqual(self.exhausted(text, t + "/file/banner.json")[0], 2)
+            self.assertEqual(self.exhausted(text, t + "/banner.json", model="no-pool-model"), (2, {}))
+
     def test_flash_banner_does_not_exhaust_pro_and_legacy_gemini_is_ignored(self):
         with tempfile.TemporaryDirectory() as t:
             path = t + "/banner.json"

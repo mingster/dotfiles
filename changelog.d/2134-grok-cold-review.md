@@ -1,0 +1,1 @@
+- `pr-review.sh`: the cold reviewer runs Grok when the usage gate picks it, with only file read and search tools, and posts the same `Review:` line. When Antigravity says it is out of quota or credits, the gate now blocks that pool and the reviewer is picked again once. A second time, or a block that cannot be written, fails with the reason (#2134).
