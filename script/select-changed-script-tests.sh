@@ -193,6 +193,11 @@ map_file() {
       map_tests_referencing "lib/$(basename "$path")"
       map_tests_referencing "$(basename "$path")"
       ;;
+    script/agent-hooks/*.sh)
+      add_if_exists "script/tests/non-claude-commit-guard.test.sh"
+      add_if_exists "script/tests/protected-paths.test.sh"
+      add_if_exists "script/tests/worker-startup.test.sh"
+      ;;
     script/pr-body-gate.py)
       add_if_exists "script/tests/test_fleet_watch_routing.py"
       add_if_exists "script/tests/ship.test.sh"
