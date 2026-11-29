@@ -1,1 +1,1 @@
-usage-gate: builder roles (`fullstack-dev` and Light) walk Antigravity, then Grok `grok-4.7`, then Claude, and `--sensitive` puts Claude first (`fleet-watch` passes it for payments, wallet, ledger, auth, permissions and schema issues, owner 2026-11-29, #2117).
+usage-gate: builder roles (`fullstack-dev` and Light `gemini-3.8-flash-medium`) walk Antigravity, then Grok `grok-4.7`, then Claude, and `--sensitive` puts Claude first (`fleet-watch` passes it for payments, wallet, ledger, auth, permissions and schema issues, owner 2026-11-29, #2117, #2120).
