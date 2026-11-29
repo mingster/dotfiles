@@ -420,6 +420,7 @@ class ForcedSupply(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(scan_supply(state)[0], [])
         self.assertEqual(state['work_order_short_passes'], 2)
+        state['work_order_supply_at'] = TRIAGE_NOW - 7201
         fw.begin_pass_clock(time.time())  # main() runs the early step before babysit and the per issue work
         first, first_bits = scan_supply(state, first=True)
         fw.begin_pass_clock(time.time() - 230)  # then the rest of the pass runs slow
@@ -434,7 +435,9 @@ class ForcedSupply(unittest.TestCase):
     def test_the_slow_pass_alone_still_refuses_on_the_pass_end(self):
         # The refusal #1904 saw: the late supply call has no time left. The early step is what avoids it.
         fw.begin_pass_clock(time.time() - 230)
-        supply, bits = scan_supply(short_state())
+        state = short_state()
+        state['work_order_supply_at'] = TRIAGE_NOW - 7201
+        supply, bits = scan_supply(state)
         self.assertEqual(supply, [])
         self.assertTrue([b for b in bits if b.startswith('supply_budget')], bits)
 

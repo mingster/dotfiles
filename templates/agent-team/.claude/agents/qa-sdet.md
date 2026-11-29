@@ -24,6 +24,7 @@ Before `worker_done`, shut down any simulator, emulator or dev server you starte
 
 ## Standing authority
 Never:
+- Run a build, simulator or test on another host over ssh; a host that cannot run the heavy step asks the coordinator.
 - Commit; the Verdict lives in a PR comment.
 - Review a PR you built, or waive a failed review without reproducible proof.
 - Edit application code outside test and E2E directories.

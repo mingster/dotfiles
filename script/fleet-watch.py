@@ -1022,8 +1022,9 @@ def fetch_workers(config):
         for result in list_pages('orchestration', 'worker-list', '--run', run_id, '--include-remote', '--full'):
             for w in result.get('workers', []):
                 task = tasks.get(worker_task_id(w)) if isinstance(w, dict) else None
-                if task and task.get('title'):
-                    w['_task_title'] = task['title']
+                title = (task.get('title') or task.get('task_title') or task.get('display_name')) if task else None
+                if title:
+                    w['_task_title'] = title
                 if task and isinstance(task.get('spec'), str):
                     w['_task_spec'] = task['spec']
                 if isinstance(w, dict) and not worker_run_id(w):
@@ -6743,22 +6744,34 @@ SUPPLY_FORCE_PASSES = 3
 def work_order_try_supply(
     config, state, now, repos, supply, host, admission, extra_starts, reserved, workers,
     start_worker, pick_fn=None, persist_state=None, count_open=None, clear_blocked=None, stale_claimed=None,
+    chained=0,
 ):
     """Free capacity under target_workers above the ready-for-agent supply: start one architect-pm to make work (#1689).
 
     At most one runs: a live #0|architect-pm worker blocks it, and it starts at most once per
     triage_interval_hours. `reserved` local seats stay free for the ready issues of this pass.
-    From the SUPPLY_FORCE_PASSES-th short pass in a row, while the repos still have an open issue, the interval
-    is skipped and `clear_blocked(repos)` runs. supply_enough or a supply start resets the count (#1876)."""
+    While any ready issue waits only on a moving chain (`chained`, else the last pass's work_order_last_chain),
+    none starts however many seats are free (supply_skip_chain, #2132).
+    From the SUPPLY_FORCE_PASSES-th short pass in a row, while the repos still have an open issue,
+    `clear_blocked(repos)` runs; the triage_interval_hours wait still holds (#2132). supply_enough,
+    supply_skip_chain or a supply start resets the count (#1876)."""
     order = work_order_settings(config, now)
     if order is None:
         return [], 0
     if at_max_workers(config, workers):
         return ['supply_max_workers'], 0
     free = order[1] - working_worker_count(workers, state) - extra_starts
+    if not chained:
+        try:
+            chained = max(0, int(state.get('work_order_last_chain') or 0))
+        except (TypeError, ValueError):
+            chained = 0
     if free <= supply:
         state['work_order_short_passes'] = 0
         return ['supply_enough=%d:%d' % (free, supply)], 0
+    if chained > 0:
+        state['work_order_short_passes'] = 0
+        return ['supply_skip_chain=%d:%d:%d' % (free, supply, chained)], 0
     try:
         short = int(state.get('work_order_short_passes') or 0) + 1
     except (TypeError, ValueError):
@@ -6768,7 +6781,6 @@ def work_order_try_supply(
         # Checked before the forced pass, so its gh reads wait until the live supply worker ends.
         return ['supply_skip_live'], 0
     bits = []
-    forced = False
     if short >= SUPPLY_FORCE_PASSES:
         opened = sum_open_issues(repos, count_open or fetch_open_issue_count)
         if opened is None:
@@ -6776,7 +6788,6 @@ def work_order_try_supply(
         elif opened == 0:
             bits.append('supply_force_no_issues')
         else:
-            forced = True
             bits.append('supply_force=%d' % short)
             swept = (clear_blocked or clear_stale_blocked)(repos)
             bits.extend(swept)
@@ -6785,7 +6796,7 @@ def work_order_try_supply(
     scan = config.get('issue_scan') or {}
     interval = float(scan.get('triage_interval_hours', _TRIAGE_INTERVAL_HOURS)) * 3600
     try:
-        if not forced and now - float(state.get('work_order_supply_at')) < interval:
+        if now - float(state.get('work_order_supply_at')) < interval:
             return bits + ['supply_skip_recent'], 0
     except (TypeError, ValueError):
         pass
@@ -8196,6 +8207,19 @@ def _verifier_row_dead(worker):
     return status != 'completed' and worker_liveness_verdict(worker) == 'exited'
 
 
+def _verifier_dispatch_active(state, by_id, repo, number, head):
+    """True when another recorded verifier dispatch for this PR head is still live or queued in the worker list."""
+    for did, row in (state.get('own_dispatches') or {}).items():
+        if not isinstance(row, dict) or row.get('startup_handled') or row.get('parked'):
+            continue
+        if (row.get('repo'), row.get('pr'), row.get('head')) != (repo, number, head):
+            continue
+        worker = by_id.get(did)
+        if worker is not None and not _verifier_row_dead(worker) and worker_settled_kind(worker) != 'succeeded':
+            return True
+    return False
+
+
 def dead_verifier(state, workers, repo, number, head):
     """(dispatch id, worker row or None) of the verifier recorded for this head that was stopped, failed or
     is gone from the list, else ('', None). The caller checks that no Verdict is posted.
@@ -8204,6 +8228,8 @@ def dead_verifier(state, workers, repo, number, head):
     the stall pass restarted, still owes a restart or parked is its business. A done hold keeps the dispatch
     unreleased (#1849), except after a startup failure, where no worker_done is in play."""
     by_id = {w.get('dispatchId'): w for w in workers or []}
+    if _verifier_dispatch_active(state, by_id, repo, number, head):
+        return '', None
     for did, row in (state.get('own_dispatches') or {}).items():
         if not isinstance(row, dict) or row.get('startup_handled') or row.get('restarted') or row.get('parked'):
             continue
@@ -8267,14 +8293,16 @@ _VERIFY_TITLE_RE = re.compile(r'^qa-sdet\b.*?\bverify\b(.*)$', re.I)
 _NEW_VERIFY_TITLE_RE = re.compile(r'^#(\d+)\|qa-sdet(?:\|(.*))?$')
 _TITLE_PR_RE = re.compile(r'#(\d+)|\bPRs?\s+#?(\d+)', re.I)
 _VERIFY_WORKTREE_RE = re.compile(r'^(?:verify|vd|v)-?(\d+)(?:-[a-z0-9]+)?$')
-_VERIFIER_TITLE_KEYS = ('_task_title', 'title', 'name')
+_VERIFIER_TITLE_KEYS = ('_task_title', 'task_title', 'display_name', 'title', 'name')
+_SPEC_VERIFY_ROLE_RE = re.compile(r'(?:^Worker role:\s*qa-sdet\b|^##\s*Role\s*\n+qa-sdet\b)', re.I | re.M)
+_SPEC_VERIFY_PR_RE = re.compile(r'\bverify\s+(?:PRs?\s+)?(?:[\w.-]+/[\w.-]+)?#?(\d{1,6})\b|\bRefs\s+[\w.-]+/[\w.-]+#(\d{1,6})\b', re.I)
 
 
-_BARE_NUMBER_RE = re.compile(r'(?<![\w/#.-])(\d{1,6})(?![\w.-])')
+_BARE_NUMBER_RE = re.compile(r'(?<![\w/#.-])(\d{1,6})[a-z]?(?![\w.-])')
 
 
 def _title_prs(text):
-    """PR numbers in a title segment: "#7", "PR 7", and bare numbers such as "verify 1263" (#1271)."""
+    """PR numbers in a title segment: "#7", "PR 7", and bare numbers such as "verify 1263" or "verify 11321b" (#1271, #2132)."""
     prs = [int(a or b) for a, b in _TITLE_PR_RE.findall(text)]
     prs += [int(n) for n in _BARE_NUMBER_RE.findall(text)]
     return list(dict.fromkeys(prs))
@@ -8290,6 +8318,13 @@ def _verifier_text_prs(text):
     if not match:
         return []
     return _title_prs(match.group(1))
+
+
+def _verifier_spec_prs(worker):
+    spec = str((worker or {}).get('_task_spec') or '')
+    if not spec or not (_worker_titled_verifier(worker) or _SPEC_VERIFY_ROLE_RE.search(spec)):
+        return []
+    return list(dict.fromkeys(int(a or b) for a, b in _SPEC_VERIFY_PR_RE.findall(spec)))
 
 
 def _launch_record_worktree(dispatch_id):
@@ -8310,7 +8345,9 @@ def _launch_record_worktree(dispatch_id):
 def _verifier_worktree_pr(worker):
     """PR number from a verifier worktree basename (verify-7, v7, verify-7-b), else None."""
     selector = worker_worktree_selector(worker)
+    host_ws = (worker or {}).get('_host_workspace')
     for raw in (worker_checkout_path(worker), selector.split('::', 1)[-1] if isinstance(selector, str) else '',
+                host_ws.split('::', 1)[-1] if isinstance(host_ws, str) else '',
                 _launch_record_worktree(worker.get('dispatchId'))):
         base = os.path.basename(str(raw or '').rstrip('/'))
         found = _VERIFY_WORKTREE_RE.match(base)
@@ -8321,14 +8358,15 @@ def _verifier_worktree_pr(worker):
 
 def verifier_title_prs(worker):
     """PR numbers a verifier worker is on, from its task title ("qa-sdet - verify PR #7", "qa-sdet verify o/r#7",
-    a batch "qa-sdet - verify PRs #7, #8 and o/r#9" or "#4|qa-sdet|verify PR 7", which names the issue and the PR)
-    or its worktree basename (verify-7, v7, verify-7-b), else an empty list.
+    a batch "qa-sdet - verify PRs #7, #8 and o/r#9" or "#4|qa-sdet|verify PR 7", which names the issue and the PR),
+    its task spec, or its worktree basename (verify-7, v7, verify-7-b), else an empty list.
 
     Real worker-list rows carry no role, PR number or branch, only a taskId; fetch_workers joins the task title.
     """
     prs = []
     for key in _VERIFIER_TITLE_KEYS:
         prs += _verifier_text_prs(str(worker.get(key) or '').strip())
+    prs += _verifier_spec_prs(worker)
     from_tree = _verifier_worktree_pr(worker)
     if from_tree is not None:
         prs.append(from_tree)
@@ -8342,6 +8380,8 @@ def _worker_titled_verifier(worker):
         text = str(worker.get(key) or '').strip()
         if re.match(r'^(?:#\d+\|)?qa-sdet\b', text):
             return True
+    if _SPEC_VERIFY_ROLE_RE.search(str((worker or {}).get('_task_spec') or '')):
+        return True
     return False
 
 
@@ -8349,15 +8389,22 @@ def live_verifier_worker(pr, workers, state=None, repo=None):
     """The live verifier worker on this PR, hand dispatched or not, else None."""
     number = pr.get('number')
     head = pr.get('headRefName')
+    head_oid = pr.get('headRefOid')
     for rec in ((state or {}).get('standing_verifiers') or {}).values():
         if isinstance(rec, dict) and number is not None and rec.get('current_pr') == number \
                 and (repo is None or rec.get('repo') == repo):
             worker = _standing_worker(rec, workers)
             if worker is not None and worker_row_is_live(worker):
                 return worker
+    own = (state or {}).get('own_dispatches') or {}
     for worker in workers or []:
         if not isinstance(worker, dict) or not worker_row_is_live(worker):
             continue
+        rec = own.get(worker.get('dispatchId')) if isinstance(own, dict) else None
+        if (isinstance(rec, dict) and rec.get('kind') == 'verifier' and number is not None
+                and rec.get('pr') == number and (repo is None or rec.get('repo') == repo)
+                and (not head_oid or not rec.get('head') or rec.get('head') == head_oid)):
+            return worker
         if number is not None and number in verifier_title_prs(worker):
             return worker
         if not _worker_titled_verifier(worker):
@@ -9683,7 +9730,10 @@ def standing_retire(state, host, rec, reason, rows, release_worker, now, log_bit
         log_bits.append('standing_retire_held=%s:%s' % (did, reason))
         return
     if did:
-        release_worker(row_for_dispatch(rows, did, '' if rec.get('local') else host))
+        row = row_for_dispatch(rows, did, '' if rec.get('local') else host)
+        release_worker(row)
+        # This pass still holds the pre-release list row, so a later live-verifier check would see it (#2132).
+        _mark_worker_released(row)
     standing_records(state).pop(host, None)
     trial_event(
         event, 'standing', host, now, dispatch_id=did, repo=rec.get('repo', ''), prs_done=len(rec.get('prs_assigned') or []),
@@ -10127,6 +10177,12 @@ def babysit_pass(
         head = pr_row.get('headRefOid') or ''
         if pr_row.get('isDraft'):
             lines.append(_babysit_line(repo, number, head, 'skip', 'draft'))
+            continue
+        needs_elon = (config.get('worker_stall') or {}).get('needs_elon_label', 'needs-elon')
+        needs_redesign = (config.get('worker_stall') or {}).get('needs_redesign_label', 'needs-redesign')
+        hold_label = next((lbl for lbl in (needs_redesign, needs_elon) if pr_has_label(pr_row, lbl)), None)
+        if hold_label:
+            lines.append(_babysit_line(repo, number, head, 'skip', hold_label))
             continue
         if not re.fullmatch(r'[0-9a-f]{40}', head):
             lines.append(_babysit_line(repo, number, head, 'skip', 'bad-head'))
@@ -10866,6 +10922,9 @@ def _issue_scan_pass(
     candidates = []
     ready_queue_count = 0
     list_failed = False
+    ready_by_repo = {}
+    blocked_ready = []
+    in_flight_refs = set()
     for repo in repos:
         if deadline_hit(log_bits, 'issue_scan_deadline'):
             break
@@ -10874,10 +10933,12 @@ def _issue_scan_pass(
             log_bits.append('issue_scan_list_failed')
             list_failed = True
             continue
+        ready_by_repo[repo] = {r['number'] for r in issues if isinstance(r, dict) and issue_scan_eligible(r)}
         ready_queue_count += len(issues)
         for row in issues:
             live_ref = issue_live_ref(workers, row)
             if live_ref is not None:
+                in_flight_refs.add((repo, row['number']))
                 log_bits.append('issue_live=%d' % row['number'] + ('' if live_ref == row['number'] else ':ref=%d' % live_ref))
                 if live_ref != row['number'] and issue_scan_eligible(row) and not at_max_workers(config, workers):
                     deferred.append('live_ref')  # only the fill gap line: a bundle waiting is not a stuck start (#2104)
@@ -10885,10 +10946,12 @@ def _issue_scan_pass(
             if not issue_scan_eligible(row):
                 continue
             if issue_already_claimed(repo, row['number']):
+                in_flight_refs.add((repo, row['number']))
                 continue
             if repo not in listed:
                 listed[repo] = pr_fetch(repo)
             if open_pr_for_issue(listed[repo], row['number']):
+                in_flight_refs.add((repo, row['number']))
                 log_bits.append('issue_open_pr=%d' % row['number'])
                 continue
             restart = row['number'] in started.get(repo, [])
@@ -10897,11 +10960,14 @@ def _issue_scan_pass(
                 log_bits.append('issue_restart_skipped=%d:pr_list' % row['number'])
                 continue
             if restart and not started_is_stale(repo, row['number']):
+                in_flight_refs.add((repo, row['number']))
                 continue
             open_blockers, unknown_blockers = issue_open_blockers(row, repo, issue_state, blocker_states)
             if open_blockers or unknown_blockers:
-                # Not ready work, so it does not count as supply either (#1788).
+                # Not startable, so it leaves the ready count (#1788). A moving chain of these blocks supply below (#2132).
                 ready_queue_count -= 1
+                if open_blockers and not unknown_blockers:
+                    blocked_ready.append((repo, row['number'], open_blockers))
                 if open_blockers:
                     log_bits.append('issue_blocked=%d:by=%s' % (
                         row['number'], ','.join(_blocker_label(ref, repo) for ref in open_blockers)))
@@ -10950,6 +11016,36 @@ def _issue_scan_pass(
             listed[repo] = pr_fetch(repo)
         return listed[repo]
 
+    chain_active = {(r, row['number']) for r, row in candidates} | set(in_flight_refs)
+    for repo in repos:
+        for num in ready_by_repo.get(repo, ()):
+            if issue_has_live_dispatch(workers, num) or open_pr_for_issue(pr_list_for(repo), num):
+                chain_active.add((repo, num))
+    # Any open blocker ref that is itself live or in an open PR counts as the active head of a chain (#2132).
+    for _r, _num, blockers in blocked_ready:
+        for ref_repo, ref_num in blockers:
+            if (ref_repo, ref_num) in chain_active:
+                continue
+            if issue_has_live_dispatch(workers, ref_num) or (ref_repo in repos and open_pr_for_issue(pr_list_for(ref_repo), ref_num)):
+                chain_active.add((ref_repo, ref_num))
+    chained_refs = set()
+    changed = True
+    while changed:
+        changed = False
+        for r, num, blockers in blocked_ready:
+            if (r, num) in chained_refs:
+                continue
+            if all(ref in chain_active or ref in chained_refs or ref[1] in ready_by_repo.get(ref[0], ()) for ref in blockers) \
+                    and any(ref in chain_active or ref in chained_refs for ref in blockers):
+                chained_refs.add((r, num))
+                changed = True
+    if not list_failed:
+        # Saved here, not in try_supply: early returns below skip it and the next pass's early step reads this (#2132).
+        if chained_refs:
+            state['work_order_last_chain'] = len(chained_refs)
+        else:
+            state.pop('work_order_last_chain', None)
+
     def try_supply(reserved):
         if list_failed:
             return 0
@@ -10963,6 +11059,7 @@ def _issue_scan_pass(
             start_worker, pick_fn, persist_state, count_open,
             lambda rs: clear_stale_blocked(rs, list_blocked, ref_state, act),
             lambda rs: stale_claimed_issues(state, now, workers, list_claimed, rs, pr_list_for),
+            chained=len(chained_refs),
         )
         log_bits.extend(bits)
         return used

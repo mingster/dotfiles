@@ -849,5 +849,112 @@ else
   bad "unknown builder: 3 refusals, one notice, skipped until the head changes"
 fi
 
+# --- #2132: duplicate verifiers and hold labels in babysit_pass ---
+if python3 - "$root/script/fleet-watch.py" "$HEAD_A" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("fw", sys.argv[1])
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+head = sys.argv[2]
+
+def make_pr(number=11321, labels=()):
+    return {
+        "number": number, "state": "OPEN", "isDraft": False, "headRefOid": head,
+        "headRefName": "feature/pr-%d" % number,
+        "body": "Why\n\n## Self-check\n$ bash script/checks-local.sh\nexit 0\n\nBuilder: agent=antigravity model=gemini-4-argon-high\n",
+        "files": [{"path": "script/fleet-watch.py"}],
+        "labels": [{"name": name} for name in labels],
+        "comments": [{"body": "Review: PASS head=%s\n" % head}],
+        "statusCheckRollup": [{"name": "head-checks", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+    }
+
+config = {
+    "issue_scan": {"run": "run_t", "from_terminal": "term_t", "repo_roots": {"owner/app": "/tmp"}},
+    "babysit": {"repos": ["owner/app"], "startup": "/bin/true"},
+}
+pick_ok = lambda role, **_k: {"selected": {"provider": "claude", "model": "opus", "eligible": True}}
+
+# 1. Recorded verifier dispatch missing from a non-empty worker list while another live remote verifier
+# (--include-remote --full shape, or task-list --full task_title / spec / worktree) is on the same PR:
+# no restart and no grok_fallback.
+tasks_full = {"tasks": [{
+    "id": "task_rem_v", "title": None, "task_title": "#11203|qa-sdet|verify 11321b",
+    "display_name": "#11203|qa-sdet|verify 11321b",
+    "spec": "Worker role: qa-sdet\n\nRefs #11203\n## Context\nVerify PR #11321 (head %s).\n" % head,
+}]}
+remote_verifier = {
+    "dispatchId": "ctx_rem_live", "taskId": "task_rem_v", "runId": "run_t",
+    "workerState": "ready", "dispatchStatus": "dispatched",
+    "agentTerminalHandle": None, "terminalState": None, "resource": None,
+    "server": {"environmentId": "env-bd", "name": "blueDevil", "asOf": "2026-11-29T12:45:00Z"},
+}
+orig_rpc, orig_pages = fw.rpc, fw.list_pages
+try:
+    fw.rpc = lambda *a: tasks_full if a[1] == "task-list" else {}
+    fw.list_pages = lambda *a: iter([{"workers": [dict(remote_verifier)]}])
+    joined = fw.fetch_workers({"runs": [{"id": "run_t"}]})
+finally:
+    fw.rpc, fw.list_pages = orig_rpc, orig_pages
+assert fw.live_verifier_for_pr(make_pr(), joined), joined
+
+for extra in (
+    {"_task_title": "#11203|qa-sdet|verify 11321b"},
+    {"_task_spec": "Worker role: qa-sdet\nVerify PR #11321\n"},
+    {"_host_workspace": "ws::/Users/x/orca/workspaces/app/verify-11321"},
+):
+    state = {
+        "babysit": {"owner/app": {"11321": {"head": head, "action": "verifier"}}},
+        "own_dispatches": {
+            "ctx_missing_grok": {"kind": "verifier", "repo": "owner/app", "pr": 11321, "head": head, "agent": "grok"},
+        },
+    }
+    starts, issues = [], []
+    _n, lines, bits = fw.babysit_pass(
+        config, state, [dict(remote_verifier, **extra)], pr_fetch=lambda _r: [make_pr()],
+        closed_fetch=lambda _r: None, start_worker=lambda c: starts.append(c) or 0,
+        pick=pick_ok, owner_check=lambda _pr, **_k: None, file_issue=issues.append, now=1_700_000_000,
+    )
+    assert not starts, (extra, starts, bits, lines)
+    assert not any(b.startswith(("grok_fallback", "verifier_startup_retry", "verifier=")) for b in bits), (extra, bits)
+    assert not state.get("grok_fallback"), (extra, state)
+    assert not issues, (extra, issues)
+
+# Also when the recorded verifier dispatch itself is on a remote host whose worker-list is missing it,
+# while another recorded verifier dispatch on the same PR head is still live or queued.
+state = {
+    "babysit": {"owner/app": {"11321": {"head": head, "action": "verifier"}}},
+    "own_dispatches": {
+        "ctx_dead": {"kind": "verifier", "repo": "owner/app", "pr": 11321, "head": head, "agent": "claude"},
+        "ctx_other_live": {"kind": "verifier", "repo": "owner/app", "pr": 11321, "head": head, "agent": "claude"},
+    },
+}
+dead_row = {"dispatchId": "ctx_dead", "workerState": "stopped", "dispatchStatus": "failed", "terminalState": "released"}
+queued_row = dict(remote_verifier, dispatchId="ctx_other_live", workerState="starting", dispatchStatus="pending")
+starts = []
+_n, lines, bits = fw.babysit_pass(
+    config, state, [dead_row, queued_row], pr_fetch=lambda _r: [make_pr()],
+    closed_fetch=lambda _r: None, start_worker=lambda c: starts.append(c) or 0,
+    pick=pick_ok, owner_check=lambda _pr, **_k: None, release_worker=lambda _r: "closed", now=1_700_000_000,
+)
+assert not starts, (starts, bits, lines)
+assert "verifier_startup_retry=11321" not in bits, bits
+
+# 3. PR labeled needs-redesign or needs-elon starts no verifier and logs a skip babysit line naming the label.
+for label in ("needs-redesign", "needs-elon"):
+    starts = []
+    _n, lines, bits = fw.babysit_pass(
+        config, {}, [], pr_fetch=lambda _r, l=label: [make_pr(labels=(l,))],
+        closed_fetch=lambda _r: None, start_worker=lambda c: starts.append(c) or 0,
+        pick=pick_ok, owner_check=lambda _pr, **_k: None, now=1_700_000_000,
+    )
+    assert not starts, (label, starts)
+    assert any("action=skip" in line and label in line for line in lines), (label, lines)
+PY
+then
+  ok "duplicate verifier guards and needs-redesign/needs-elon skip in babysit_pass"
+else
+  bad "duplicate verifier guards and needs-redesign/needs-elon skip in babysit_pass"
+fi
+
 echo "babysit-dispatch: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
