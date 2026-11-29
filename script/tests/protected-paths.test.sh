@@ -275,13 +275,36 @@ for p in .claude/hooks/guard-bash.py .claude/settings.json script/lib/protected-
   expect_waiver "a plain Owner-approved trailer passes $p under the pre go-live waiver" allow "$(git -C "$repo" rev-parse HEAD)" "$p"
 done
 
-for p in .claude/hooks/guard-bash.py templates/agent-team/.claude/hooks/guard-bash.py script/lib/protected-paths.sh docs/intent/a/intent.md; do
+for p in .claude/hooks/guard-bash.py templates/agent-team/.claude/hooks/guard-bash.py script/lib/protected-paths.sh script/agent-hooks/guard.sh docs/intent/a/intent.md; do
   if owner_only_path "$p" || protected_path "$p"; then ok "$p is owner-gated"; else bad "$p is owner-gated" "not matched"; fi
 done
 for p in .claude/model-routing.md templates/agent-team/.claude/model-routing.md model-routing.md web/AGENTS.md AGENTS.md \
-  .claude/agents/elon.md docs/agents/team.md docs/agents/elon-dispatch.md docs/agents/issue-tracker.md templates/agent-team/docs/agents/team.md; do
+  .claude/agents/elon.md docs/agents/team.md docs/agents/elon-dispatch.md docs/agents/issue-tracker.md templates/agent-team/docs/agents/team.md \
+  script/worker-startup.sh; do
   if owner_only_path "$p" || protected_path "$p"; then bad "$p is not owner-gated" "matched"; else ok "$p is not owner-gated"; fi
 done
+
+reset_branch
+printf 'touch guard\n' > "$tmp/msg"
+commit_path script/agent-hooks/guard.sh
+guard_diff_path=$(git -C "$repo" diff --name-only "$base..HEAD")
+if owner_only_path "$guard_diff_path"; then
+  ok "diff touching script/agent-hooks/guard.sh makes owner_only_path return 0"
+else
+  bad "diff touching script/agent-hooks/guard.sh makes owner_only_path return 0" "returned $?"
+fi
+expect_refuse "diff touching script/agent-hooks/guard.sh with no trailer is refused" "$(git -C "$repo" rev-parse HEAD)" "$guard_diff_path" "" "waits for the owner"
+
+reset_branch
+printf 'touch worker-startup\n' > "$tmp/msg"
+commit_path script/worker-startup.sh
+startup_diff_path=$(git -C "$repo" diff --name-only "$base..HEAD")
+if owner_only_path "$startup_diff_path"; then
+  bad "diff touching only script/worker-startup.sh makes owner_only_path return 1" "returned 0"
+else
+  ok "diff touching only script/worker-startup.sh makes owner_only_path return 1"
+fi
+expect_allow "diff touching only script/worker-startup.sh passes with no trailer" "$(git -C "$repo" rev-parse HEAD)" "$startup_diff_path" ""
 
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]
