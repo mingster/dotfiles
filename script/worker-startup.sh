@@ -926,8 +926,9 @@ refuse_overlapping_issue() { # <spec_file> <title> <allow_reason>
   die "refused: $ref overlaps other work in flight; bundle it into one issue, or pass --allow-overlap REASON"
 }
 
-# One live worker per (repo, issue, role class) (#1839, owner Q4 A). A start covers its "#<n>|" title issue plus every #N on
-# its brief's Issues: and Refs: lines, so a bundle covers each issue in it. It is refused (exit 2) when a live task of the run
+# One live worker per (repo, issue, role class) (#1839, owner Q4 A). A titled start covers its "#<n>|" title issue plus the #N on
+# its brief's Issues: line or under its ## Issues section; its Refs: lines only name the repo (#2104). An untitled hand start
+# covers every #N on its Issues: and Refs: lines (#1960). It is refused (exit 2) when a live task of the run
 # (worker-list joined to task-list by taskId) has the same role class and either side's title issue is in the other's set.
 # The role class is builder for every builder role, else the role name. Fails closed: an unreadable task or worker list
 # refuses; a hand start may pass --allow-overlap REASON, a FLEET_WATCH=1 start cannot. --allow-overlap also starts a duplicate.
@@ -951,8 +952,28 @@ def klass(r):
         return "builder" if r == "builder" or mod.is_builder_role(r) else r
     except Exception:
         return r
+ISSUES_LINE = re.compile(r'^(?:#{1,6}[ \t]*)?Issues(?::|(?=[ \t]+#))(.*)$')
+ISSUES_HEADING = re.compile(r'^#{1,6}[ \t]*Issues[ \t]*:?[ \t]*$')
+def bundle_text(text):
+    """The text on a brief's Issues: lines and under its ## Issues heading, as fleet-watch issue_bundle_numbers reads it (#2104)."""
+    listed, in_section = [], False
+    for line in (text or '').splitlines():
+        line = line.strip()
+        if ISSUES_HEADING.match(line):
+            in_section = True
+            continue
+        if re.match(r'^#{1,6}\s', line):
+            in_section = False
+        match = ISSUES_LINE.match(line)
+        if match:
+            listed.append(match.group(1))
+        elif in_section:
+            listed.append(line)
+    return listed
 def parse(t, text):
-    """(title issue, its repo, set of (repo, n)) from a title and brief text."""
+    """(title issue, its repo, set of (repo, n)) from a title and brief text.
+
+    A titled brief covers its title issue and its bundle only. Refs lines give it the repo fallback, not an issue (#2104)."""
     m = re.match(r'^#([0-9]+)\|', t or '')
     lines = [l for l in (text or '').splitlines() if re.match(r'^(Issues|Refs):?\s', l)]
     pairs = [(r or '', n) for l in lines for r, n in REF.findall(l)]
@@ -962,7 +983,8 @@ def parse(t, text):
         return None, '', refs
     n = m.group(1)
     repo = next((r for r, x in pairs if x == n and r), first)
-    return n, repo, refs | {(repo, n)}
+    bundle = {(r or first, x) for item in bundle_text(text) for r, x in REF.findall(item)}
+    return n, repo, bundle | {(repo, n)}
 def covers(refs, repo, n):
     return any(x == n and (not r or not repo or r.lower() == repo.lower()) for r, x in refs)
 def load(fd, key):
