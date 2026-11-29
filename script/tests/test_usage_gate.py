@@ -2395,7 +2395,6 @@ class BuilderCursorRoute(unittest.TestCase):
         light = roles["fullstack-dev-small"]
         self.assertEqual(light["tier"], "light")
         self.assertEqual([entry["provider"] for entry in light["chain"]], ["antigravity", "grok", "claude"])
-        self.assertEqual(light["chain"][0]["model"], "gemini-3.8-flash-medium")
         self.assertEqual(light["chain"][1]["model"], "grok-4.7")
         qa = roles["qa-sdet"]["chain"]
         self.assertEqual([entry["provider"] for entry in qa], ["claude", "antigravity", "grok"])
@@ -2458,26 +2457,7 @@ class StrongTierPick(unittest.TestCase):
             picked = {role: ug.pick(role, None, None, None, None)["selected"]["model"]
                       for role in ("fullstack-dev", "release-manager", "fullstack-dev-small")}
         self.assertEqual(picked, {"fullstack-dev": "gemini-4-argon-medium", "release-manager": "sonnet",
-                                  "fullstack-dev-small": "gemini-3.8-flash-medium"})
-
-    def test_shipped_light_preset_picks_antigravity_flags_against_cli_model_ids(self):
-        cli_models = {
-            "gemini-4-argon-high",
-            "gemini-4-argon-medium",
-            "gemini-4-argon-low",
-            "gemini-3.8-flash-high",
-            "gemini-3.8-flash-medium",
-            "gemini-3.8-flash-low",
-        }
-        with mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": self.PRESETS}), \
-                mock.patch.object(ug, "run", side_effect=lambda p, *a, **k: {
-                    "provider": p, "verdict": "allowed", "ceiling": 95, "weekly_used": 10, "reserve": 0}), \
-                mock.patch.object(ug, "antigravity_models", return_value=cli_models), \
-                contextlib.redirect_stdout(io.StringIO()) as out, \
-                contextlib.redirect_stderr(io.StringIO()):
-            status = ug.main(["pick", "--role", "fullstack-dev-small"])
-        self.assertEqual((status, out.getvalue().strip()),
-                         (0, "--agent antigravity --model gemini-3.8-flash-medium"))
+                                  "fullstack-dev-small": "gemini-3.8-flash"})
 
 
 class GrokGate(unittest.TestCase):

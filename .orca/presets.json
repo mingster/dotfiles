@@ -175,7 +175,7 @@
       "chain": [
         {
           "provider": "antigravity",
-          "model": "gemini-3.8-flash-medium"
+          "model": "gemini-3.8-flash"
         },
         {
           "provider": "grok",
@@ -225,7 +225,7 @@
         "model": "haiku"
       },
       "antigravity": {
-        "model": "gemini-3.8-flash-medium"
+        "model": "gemini-3.8-flash"
       }
     }
   }

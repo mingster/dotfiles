@@ -1247,25 +1247,8 @@ def _merge_role_entry(base_entry, override_entry):
     return merged
 
 
-def _default_presets_path():
-    dest = HOME + "/.orca/presets.json"
-    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    repo_presets = os.path.join(repo_root, ".orca", "presets.json")
-    git_path = os.path.join(repo_root, ".git")
-    if os.path.isfile(repo_presets) and os.path.isfile(git_path):
-        try:
-            with open(git_path) as f:
-                gitdir = f.read().strip()
-            dotfiles_git = os.path.realpath(HOME + "/dotfiles") + "/.git/"
-            if gitdir.startswith("gitdir: ") and os.path.realpath(gitdir[8:].strip()).startswith(dotfiles_git):
-                return repo_presets
-        except OSError:
-            pass
-    return dest
-
-
 def load_presets(cwd=None):
-    path = os.environ.get("USAGE_GATE_PRESETS") or _default_presets_path()
+    path = os.environ.get("USAGE_GATE_PRESETS", HOME + "/.orca/presets.json")
     with open(path) as f:
         presets = json.load(f)
     proj_path = project_presets_path(cwd=cwd)
