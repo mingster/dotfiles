@@ -1,0 +1,1 @@
+- The Light builder preset names `gemini-3.8-flash-medium`, a model id the Antigravity CLI lists, so the usage gate can pick Antigravity for Light units (Refs #2120).
