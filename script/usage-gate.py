@@ -12,8 +12,9 @@ the worker stops at its first quota or sign-in error.
 automatic start is blocked by the daily cap; manual and coordinator starts never are, they
 get the note "pacing: prefer a lighter model".
 show [--json] includes the exact source and reading age; pick --role ROLE retains
-its existing flags. every role takes the first allowed entry of the provider priority
-(owner 2026-11-20): Claude, then Antigravity, then Grok grok-4.7, nothing after
+its existing flags. Builder roles (fullstack-dev and Light, owner 2026-11-29) walk
+Antigravity, then Grok grok-4.7, then Claude (--sensitive puts Claude first); every other
+role walks Claude, then Antigravity, then Grok grok-4.7, nothing after
 (Cursor is no longer a provider). When all three are blocked, pick reports queue.
 The verifier of a PR (qa-sdet, reviewer) comes from VERIFIERS, one table of builder family to
 ordered verifier families (owner 2026-11-21, #1305; ADR 0003, qa-sdet only; owner 2026-11-28, #2051: the cold reviewer
@@ -1312,11 +1313,12 @@ def grok_entry(chain):
     return found[0] if found else {"provider": "grok", "model": GROK_MODEL}
 
 
-def order_builder_chain(chain):
-    """Claude, then Antigravity, then Grok grok-4.7, nothing after (owner 2026-11-20: Grok replaced Cursor)."""
+def order_builder_chain(chain, sensitive=False):
+    """Antigravity, then Grok grok-4.7, then Claude (owner 2026-11-29); sensitive units put Claude first."""
     claude = [entry for entry in chain if entry.get("provider") == "claude"]
     antigravity = [entry for entry in chain if entry.get("provider") == "antigravity"]
-    return [*claude, *antigravity, grok_entry(chain)]
+    grok = grok_entry(chain)
+    return [*claude, *antigravity, grok] if sensitive else [*antigravity, grok, *claude]
 
 
 def family(entry):
@@ -1399,7 +1401,7 @@ def _gated_model(entry):
     return None
 
 
-def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False, tier=None, hosts=()):
+def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False, tier=None, hosts=(), sensitive=False):
     reported = role
     if tier == "strong":
         role = STRONG_TIER_ROLE
@@ -1407,7 +1409,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     builder = is_builder_role(role)
     verifiers = {"qa-sdet": VERIFIERS, "reviewer": REVIEWERS}.get(role, {}).get(avoid)
     if builder:
-        chain = order_builder_chain(chain)
+        chain = order_builder_chain(chain, sensitive=sensitive or role == STRONG_TIER_ROLE)
     elif role in ("qa-sdet", "reviewer") and not any(entry["provider"] == "grok" for entry in chain):
         chain = [*chain, grok_entry(chain)]
     chain = [entry for entry in chain
@@ -1479,6 +1481,8 @@ def main(argv=None):
     ap.add_argument("--role")
     ap.add_argument("--tier", choices=["strong"],
                     help="a complex (size:L) unit: walk the Strong chain, opus high then gemini-4-argon-high, never Grok")
+    ap.add_argument("--sensitive", action="store_true",
+                    help="a sensitive builder unit (payments, wallet, ledger, auth, permissions, schema, or two Antigravity failures): put Claude first")
     ap.add_argument("--avoid-family", choices=["claude", "gpt", "gemini", "composer", "grok"])
     ap.add_argument("--avoid-provider", choices=["claude", "cursor", "antigravity", "grok"])
     ap.add_argument("--cap", type=float, default=None,
@@ -1510,7 +1514,7 @@ def main(argv=None):
         if not a.role:
             ap.error("pick requires --role")
         try:
-            result = pick(a.role, a.avoid_family, a.cap, a.ceiling, a.reserve, a.avoid_provider, a.auto, a.tier, a.host)
+            result = pick(a.role, a.avoid_family, a.cap, a.ceiling, a.reserve, a.avoid_provider, a.auto, a.tier, a.host, a.sensitive)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"cannot read role presets: {type(exc).__name__}", file=sys.stderr)
             return 4

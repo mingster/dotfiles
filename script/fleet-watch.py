@@ -5509,6 +5509,24 @@ ISSUE_ROLE_ROUTES = (
 
 STRONG_TIER_ROLES = ('fullstack-dev', 'release-manager')  # size:L raises these to --tier strong (#1396)
 
+_SENSITIVE_ISSUE_RE = re.compile(
+    r'(?i)(?:\b(?:payments?|auth|authn|authz|oauth|authentication|authorization|sign[- ]?in|permissions?|schema)\b'
+    r'|wallets?\b|ledgers?\b|prisma/schema)'
+)
+
+
+def issue_scan_sensitive(issue):
+    """True when an issue touches payments, wallet, ledger, auth, permissions or prisma/schema (#2117)."""
+    if not isinstance(issue, dict):
+        return False
+    text = '\n'.join((
+        str(issue.get('title') or ''),
+        str(issue.get('body') or ''),
+        str(issue_scan_brief_text(issue) or ''),
+        ' '.join(sorted(str(name) for name in _issue_label_names(issue) if name)),
+    ))
+    return bool(_SENSITIVE_ISSUE_RE.search(text))
+
 
 def issue_scan_route(issue):
     """(title_role, pick_role, tier) for an issue, or None for the default fullstack-dev route."""
@@ -8622,7 +8640,7 @@ def _usage_gate_argv():
     return [cli]
 
 
-def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_provider=None):
+def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_provider=None, sensitive=False):
     command = _usage_gate_argv() + ['pick', '--role', role, '--json', '--auto']
     if avoid_family:
         command += ['--avoid-family', avoid_family]
@@ -8630,6 +8648,8 @@ def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_prov
         command += ['--avoid-provider', avoid_provider]
     if tier:
         command += ['--tier', tier]
+    if sensitive:
+        command += ['--sensitive']
     USAGE_GATE_CALLS[0] += 1
     try:
         proc = run(command, capture_output=True, text=True, timeout=60, check=False)
@@ -11019,15 +11039,33 @@ def _issue_scan_pass(
         # The route comes first so placement knows the agent and skips a host signed out of agy (#1966).
         route = None
         labelled = issue_scan_route(row)
+        sensitive = issue_scan_sensitive(row)
+        picker = pick_fn or pick_role
+
+        def _call_pick(role_name, tier_name=None, is_sensitive=False):
+            if not is_sensitive:
+                return picker(role_name, tier=tier_name)
+            try:
+                return picker(role_name, tier=tier_name, sensitive=True)
+            except TypeError:
+                return picker(role_name, tier=tier_name)
+
         if labelled:
             if labelled[1] == 'qa-sdet' and (row.get('title') or '').startswith(TIER0_AUDIT_PREFIX):
-                chosen = tier0_audit_pick(row, pick_fn or pick_role)
+                chosen = tier0_audit_pick(row, picker)
             else:
-                chosen = choose_pick((pick_fn or pick_role)(labelled[1], tier=labelled[2]))
+                chosen = choose_pick(_call_pick(labelled[1], tier_name=labelled[2], is_sensitive=sensitive))
             if not chosen:
                 log_bits.append('issue_route_blocked=%d:%s' % (row['number'], labelled[1]))
                 continue
             route = (labelled[0], chosen[0], chosen[1], chosen[2])
+        elif sensitive:
+            role_name = scan.get('role') or 'fullstack-dev'
+            chosen = choose_pick(_call_pick(role_name, is_sensitive=True))
+            if not chosen:
+                log_bits.append('issue_route_blocked=%d:%s' % (row['number'], role_name))
+                continue
+            route = (role_name, chosen[0], chosen[1], chosen[2])
         start_agent = route[1] if route else scan.get('agent') or 'claude'
         if remote_hosts or local_full:
             placed = False
