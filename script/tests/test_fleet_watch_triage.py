@@ -270,53 +270,76 @@ class SupplyWorker(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_chain_blocked_ready_issues_do_not_trigger_supply_and_log_why(self):
-        repo = scan_config('/work/app')['issue_scan']['repos'][0]
-        chain = [
-            dict(row(11204), body='Blocked by #11203\n\n## Acceptance\n- [ ] x\n\n## Out of scope\nn\n\n## Verify\nv\n\n## Finish\nf\n'),
-            dict(row(11205), body='Blocked by #11204\n\n## Acceptance\n- [ ] x\n\n## Out of scope\nn\n\n## Verify\nv\n\n## Finish\nf\n'),
-            dict(row(11206), body='Blocked by #11205\n\n## Acceptance\n- [ ] x\n\n## Out of scope\nn\n\n## Verify\nv\n\n## Finish\nf\n'),
-        ]
-        # Head #11203 is ready, live, or in an open PR;order target is 4 (1 live + 3 chained = 4, so no shortfall).
-        order = {'min_active': 3, 'target_workers': 4}
-        live_11203 = TriageWorker.live(self, 1, title='#11203|fullstack-dev')
-        for mode, head_issues, workers, prs in (
-            ('ready', [row(11203)], live_11203, []),
-            ('live', [], live_11203, []),
-            ('pr', [], TriageWorker.live(self, 1, title='#99|fullstack-dev'),
-             [{'number': 11300, 'state': 'OPEN', 'isDraft': False, 'body': 'Closes #11203', 'headRefName': 'b11203'}]),
-        ):
-            config = scan_config('/work/app')
-            config['work_order'] = dict(order)
-            state = {'issue_scan_backlog_sweep_at': NOW}
-            starts = []
-            with patch.object(fw, 'rpc', side_effect=fake_rpc):
-                _n, bits = fw.issue_scan_pass(
-                    config, state, NOW, list(workers), pr_fetch=lambda _r, p=prs: list(p),
-                    list_issues=lambda _r, h=head_issues: list(h) + list(chain),
-                    gate_check=lambda _c: True, admit_fn=lambda *_a: {'admitted': True, 'occupied': 1},
-                    start_worker=lambda cmd: (starts.append(cmd), 0)[1], act=lambda _c: 0,
-                    repo_id_lookup=lambda _h, _r: 'repo-id', pick_fn=pick, list_backlog=lambda _r: 0,
-                    issue_state=lambda r, n: 'OPEN' if r == repo and n in (11203, 11204, 11205, 11206) else 'CLOSED',
-                )
-            supply = [c for c in starts if 'supply-architect-pm' in c]
-            self.assertEqual(supply, [], (mode, bits))
-            self.assertTrue(any('chain' in b or 'supply_enough' in b for b in bits), (mode, bits))
-            self.assertTrue(any('chain' in b for b in bits), (mode, bits))
-            # Next pass early forced-supply check also sees the chain supply and starts nothing.
+    def chain_passes(self, length, head_ready=False, head_live=False, head_pr=False, order=None):
+        """Issues chained behind #11203, 1 live worker: the issue scan pass, then a due early forced supply."""
+        def blocked(n):
+            body = 'Blocked by #%d\n\n## Acceptance\n- [ ] x\n\n## Out of scope\nn\n\n## Verify\nv\n\n## Finish\nf\n'
+            return dict(row(n), body=body % (n - 1))
+
+        issues = ([row(11203)] if head_ready else []) + [blocked(11204 + i) for i in range(length)]
+        title = '#11203|fullstack-dev' if head_live else '#99|fullstack-dev'
+        workers = TriageWorker.live(self, 1, title=title)
+        prs = [{'number': 11300, 'state': 'OPEN', 'isDraft': False, 'body': 'Closes #11203',
+                'headRefName': 'b11203'}] if head_pr else []
+        config = scan_config('/work/app')
+        config['work_order'] = dict(order or {'min_active': 3, 'target_workers': 8})
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        admit_fn = lambda *_a: {'admitted': True, 'occupied': 1}
+        starts, early_starts = [], []
+        with patch.object(fw, 'rpc', side_effect=fake_rpc):
+            _n, bits = fw.issue_scan_pass(
+                config, state, NOW, list(workers), pr_fetch=lambda _r: list(prs), list_issues=lambda _r: list(issues),
+                gate_check=lambda _c: True, admit_fn=admit_fn,
+                start_worker=lambda cmd: (starts.append(cmd), 0)[1], act=lambda _c: 0,
+                repo_id_lookup=lambda _h, _r: 'repo-id', pick_fn=pick, list_backlog=lambda _r: 0,
+                issue_state=lambda _r, _n: 'OPEN',
+            )
+            after_pass = dict(state)
+            # The early step of the next pass, due and outside the interval, so only the chain can block it.
             state['work_order_short_passes'] = fw.SUPPLY_FORCE_PASSES
-            early_starts = []
-            with patch.object(fw, 'rpc', side_effect=fake_rpc):
-                early_bits = fw.issue_scan_supply_first(
-                    config, state, NOW + 60, list(workers), gate_check=lambda _c: True,
-                    admit_fn=lambda *_a: {'admitted': True, 'occupied': 1},
-                    start_worker=lambda cmd: (early_starts.append(cmd), 0)[1], act=lambda _c: 0,
-                    pick_fn=pick, count_open=lambda _r: 5, list_blocked=lambda _r: [],
-                    ref_state=lambda *_a: 'OPEN', list_claimed=lambda _r: [], pr_fetch=lambda _r, p=prs: list(p),
-                )
-            self.assertEqual(early_starts, [], (mode, early_bits))
-            self.assertTrue(any('chain' in b or b.startswith('supply_enough=') for b in early_bits), (mode, early_bits))
-            self.assertTrue(any('chain' in b for b in early_bits), (mode, early_bits))
+            state.pop('work_order_supply_at', None)
+            early_bits = fw.issue_scan_supply_first(
+                config, state, NOW + 60, list(workers), gate_check=lambda _c: True, admit_fn=admit_fn,
+                start_worker=lambda cmd: (early_starts.append(cmd), 0)[1], act=lambda _c: 0,
+                pick_fn=pick, count_open=lambda _r: 5, list_blocked=lambda _r: [],
+                ref_state=lambda *_a: 'OPEN', list_claimed=lambda _r: [], pr_fetch=lambda _r: list(prs),
+            )
+        return {
+            'starts': starts, 'bits': bits, 'early_starts': early_starts, 'early_bits': early_bits,
+            'supply': [c for c in starts + early_starts if 'supply-architect-pm' in c],
+            'after_pass': after_pass, 'state': state,
+        }
+
+    def assert_chain_skip(self, got, line):
+        self.assertEqual(got['supply'], [], (got['bits'], got['early_bits']))
+        self.assertIn(line, got['bits'])
+        self.assertIn(line, got['early_bits'])
+        self.assertEqual(got['state']['work_order_short_passes'], 0)
+
+    def test_chain_behind_a_live_head_blocks_supply_with_seats_to_spare(self):
+        got = self.chain_passes(6, head_live=True)
+        self.assert_chain_skip(got, 'supply_skip_chain=7:0:6')
+
+    def test_chain_behind_a_head_in_an_open_pr_blocks_supply(self):
+        self.assert_chain_skip(self.chain_passes(6, head_pr=True), 'supply_skip_chain=7:0:6')
+
+    def test_chain_behind_a_ready_head_starts_the_head_and_no_supply(self):
+        got = self.chain_passes(6, head_ready=True)
+        self.assertIn('issue_start=11203', got['bits'])
+        self.assert_chain_skip(got, 'supply_skip_chain=7:1:6')
+
+    def test_chain_of_one_blocks_supply(self):
+        self.assert_chain_skip(self.chain_passes(1, head_live=True), 'supply_skip_chain=7:0:1')
+
+    def test_chain_on_a_stuck_root_blocker_still_starts_supply(self):
+        got = self.chain_passes(6)  # #11203 is open but not ready, live or in a PR
+        self.assertEqual(len([c for c in got['starts'] if 'supply-architect-pm' in c]), 1, got['bits'])
+        self.assertIn('supply_start=7:0', got['bits'])
+
+    def test_chain_is_saved_when_the_pass_returns_before_supply(self):
+        order = {'min_active': 1, 'target_workers': 8, 'max_workers': 1}
+        got = self.chain_passes(6, head_ready=True, order=order)
+        self.assertEqual(got['after_pass'].get('work_order_last_chain'), 6, got['bits'])
 
     def test_forced_supply_pass_still_respects_triage_interval_hours(self):
         state = {

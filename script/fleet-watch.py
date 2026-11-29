@@ -6750,9 +6750,11 @@ def work_order_try_supply(
 
     At most one runs: a live #0|architect-pm worker blocks it, and it starts at most once per
     triage_interval_hours. `reserved` local seats stay free for the ready issues of this pass.
+    While any ready issue waits only on a moving chain (`chained`, else the last pass's work_order_last_chain),
+    none starts however many seats are free (supply_skip_chain, #2132).
     From the SUPPLY_FORCE_PASSES-th short pass in a row, while the repos still have an open issue,
-    `clear_blocked(repos)` runs; the triage_interval_hours wait still holds (#2132). supply_enough or a supply
-    start resets the count (#1876)."""
+    `clear_blocked(repos)` runs; the triage_interval_hours wait still holds (#2132). supply_enough,
+    supply_skip_chain or a supply start resets the count (#1876)."""
     order = work_order_settings(config, now)
     if order is None:
         return [], 0
@@ -6764,11 +6766,12 @@ def work_order_try_supply(
             chained = max(0, int(state.get('work_order_last_chain') or 0))
         except (TypeError, ValueError):
             chained = 0
-    if free <= supply + chained:
+    if free <= supply:
         state['work_order_short_passes'] = 0
-        if chained and free > supply:
-            return ['supply_skip_chain=%d:%d:%d' % (free, supply, chained)], 0
         return ['supply_enough=%d:%d' % (free, supply)], 0
+    if chained > 0:
+        state['work_order_short_passes'] = 0
+        return ['supply_skip_chain=%d:%d:%d' % (free, supply, chained)], 0
     try:
         short = int(state.get('work_order_short_passes') or 0) + 1
     except (TypeError, ValueError):
@@ -10961,7 +10964,7 @@ def _issue_scan_pass(
                 continue
             open_blockers, unknown_blockers = issue_open_blockers(row, repo, issue_state, blocker_states)
             if open_blockers or unknown_blockers:
-                # Not startable, so it leaves the ready count (#1788). A chain of these counts as supply below (#2132).
+                # Not startable, so it leaves the ready count (#1788). A moving chain of these blocks supply below (#2132).
                 ready_queue_count -= 1
                 if open_blockers and not unknown_blockers:
                     blocked_ready.append((repo, row['number'], open_blockers))
@@ -11036,15 +11039,17 @@ def _issue_scan_pass(
                     and any(ref in chain_active or ref in chained_refs for ref in blockers):
                 chained_refs.add((r, num))
                 changed = True
+    if not list_failed:
+        # Saved here, not in try_supply: early returns below skip it and the next pass's early step reads this (#2132).
+        if chained_refs:
+            state['work_order_last_chain'] = len(chained_refs)
+        else:
+            state.pop('work_order_last_chain', None)
 
     def try_supply(reserved):
         if list_failed:
             return 0
         state['work_order_last_supply'] = len(candidates)  # the next pass's early supply step reads it (#1904)
-        if chained_refs:
-            state['work_order_last_chain'] = len(chained_refs)
-        else:
-            state.pop('work_order_last_chain', None)
         if state.get('work_order_supply_first_at') == now:
             # The early step of this pass already tried supply (#1904); a start there still takes a seat here.
             log_bits.append('supply_ran_first')
