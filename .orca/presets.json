@@ -179,7 +179,7 @@
         },
         {
           "provider": "antigravity",
-          "model": "gemini-3.8-flash"
+          "model": "gemini-3.8-flash-medium"
         },
         {
           "provider": "grok",
@@ -225,7 +225,7 @@
         "model": "haiku"
       },
       "antigravity": {
-        "model": "gemini-3.8-flash"
+        "model": "gemini-3.8-flash-medium"
       }
     }
   }
