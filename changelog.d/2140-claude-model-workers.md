@@ -1,0 +1,1 @@
+- usage-gate: a worker row whose agent is `family/model` (for example `claude/sonnet`) counts as that family, so the running reserve applies (#2140).
