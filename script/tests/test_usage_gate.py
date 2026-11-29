@@ -2471,7 +2471,7 @@ class StrongTierPick(unittest.TestCase):
             picked = {role: ug.pick(role, None, None, None, None)["selected"]["model"]
                       for role in ("fullstack-dev", "release-manager", "fullstack-dev-small")}
         self.assertEqual(picked, {"fullstack-dev": "gemini-4-argon-medium", "release-manager": "sonnet",
-                                  "fullstack-dev-small": "gemini-3.8-flash"})
+                                  "fullstack-dev-small": "gemini-3.8-flash-medium"})
 
 
 class GrokGate(unittest.TestCase):
