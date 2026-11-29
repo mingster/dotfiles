@@ -91,27 +91,36 @@ review_run_invoke() {
         --allowedTools "Read,Grep,Glob" --disallowedTools "Bash,Edit,Write,WebFetch,WebSearch")
       ;;
     antigravity)
-      local out errf status=0 exhausted=0
+      local out errf status=0 gate_rc=0 gate_err
       errf=$(mktemp)
       out=$(cd "$REVIEW_RUN_WORKDIR" && "$PR_REVIEW_DIR/../bin/agy" --model "$REVIEW_RUN_MODEL" --dangerously-skip-permissions \
         -p "$REVIEW_RUN_PROMPT" 2>"$errf") || status=$?
       printf '%s\n' "$out"
       cat "$errf" >&2
-      if ! grep -qE '^Review: (PASS|FAIL)$' <<<"$out" && grep -qE '429|RESOURCE_EXHAUSTED' <<<"$out"$'\n'"$(cat "$errf")"; then
-        exhausted=1
+      # No verdict: the gate decides from the output whether the pool is exhausted. agy's exit status never does.
+      if ! grep -qE '^Review: (PASS|FAIL)$' <<<"$out"; then
+        gate_err=$("${gate:-$HOME/dotfiles/script/usage-gate.py}" exhausted --model "$REVIEW_RUN_MODEL" \
+          2>&1 >/dev/null <<<"$out"$'\n'"$(<"$errf")") || gate_rc=$?
+      else
+        gate_rc=1
       fi
       rm -f "$errf"
-      if [ "$exhausted" -eq 1 ]; then
-        "${gate:-$HOME/dotfiles/script/usage-gate.py}" exhausted --model "$REVIEW_RUN_MODEL" >/dev/null 2>&1 || true
-        return 75
-      fi
+      case "$gate_rc" in
+        0) return 75 ;;
+        1) [ "$status" -ne 75 ] || status=1 ;; # 75 means re-pick, which only the gate may ask for
+        *)
+          echo "could not block exhausted pool $REVIEW_RUN_MODEL: $gate_err" >&2
+          return 1
+          ;;
+      esac
       return "$status"
       ;;
     grok)
-      # Read-only: grok's allow list is the only tool set, shell and web search are off, and anything not pre-approved is refused.
+      # Read-only comes from the tool list alone: --tools plus the MCP tools denied. --permission-mode only
+      # keeps a headless run from waiting on a prompt; it does not stop writes.
       (cd "$REVIEW_RUN_WORKDIR" && grok -p "$REVIEW_RUN_PROMPT" -m "$REVIEW_RUN_MODEL" \
         "${effort[@]+"${effort[@]}"}" --permission-mode dontAsk --disable-web-search \
-        --tools "Read,Grep,Glob")
+        --tools "read_file,grep,list_dir" --disallowed-tools "search_tool,use_tool")
       ;;
     cursor)
       local agent_cmd=agent
@@ -471,7 +480,7 @@ run_cold_review() {
   review_run_invoke
 }
 
-# A 429 from agy marks its pool exhausted (usage-gate exhausted), then the reviewer is re-picked once.
+# An exhausted agy pool is blocked (usage-gate exhausted), then the reviewer is re-picked once.
 cold_review() {
   local rc=0 attempts=0
   while :; do
@@ -489,6 +498,7 @@ cold_review() {
 }
 
 cold_review || exit $?
+answer_model=$model
 verdict=$(grep -m1 -E '^Review: (PASS|FAIL)$' <<<"$answer") || {
   echo "malformed review answer" >&2
   exit 1
@@ -496,6 +506,7 @@ verdict=$(grep -m1 -E '^Review: (PASS|FAIL)$' <<<"$answer") || {
 
 if [ "${REVIEW_MODEL_DUAL:-0}" -eq 1 ]; then
   first_answer=$answer
+  first_model=$answer_model
   cold_review || exit $?
   answer2=$answer
   answer=$first_answer
@@ -506,6 +517,8 @@ if [ "${REVIEW_MODEL_DUAL:-0}" -eq 1 ]; then
   if [ "$verdict" != "$verdict2" ]; then
     disagree_first=$verdict
     disagree_second=$verdict2
+    # model= names the run that said FAIL.
+    if [ "$verdict" = "Review: FAIL" ]; then answer_model=$first_model; else answer_model=$model; fi
     verdict="Review: FAIL"
     answer=$(
       {
@@ -519,6 +532,7 @@ if [ "${REVIEW_MODEL_DUAL:-0}" -eq 1 ]; then
     )
   else
     answer=$answer2
+    answer_model=$model
   fi
 fi
 
@@ -537,9 +551,9 @@ fi
 pass_patch=$(gh pr diff "$pr" --repo "$repo" | git patch-id --verbatim | awk 'NF { print $1; exit }')
 {
   if [ -n "$pass_patch" ]; then
-    echo "$verdict head=$head model=$model patch=$pass_patch"
+    echo "$verdict head=$head model=$answer_model patch=$pass_patch"
   else
-    echo "$verdict head=$head model=$model"
+    echo "$verdict head=$head model=$answer_model"
   fi
   awk -v v="$verdict" '$0 == v && !seen { seen = 1; next } seen' <<<"$answer"
 } >"$work/review.md"

@@ -787,74 +787,157 @@ err=$(FAKE="$tmp" PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o bash "$root/script/
 [ "$rc" -eq 2 ] && [[ "$err" == *Usage:* ]] || fail "a non numeric pr exits 2 with usage (rc=$rc)"
 [ ! -e "$tmp/calls" ] || fail "usage paths make no gh call"
 
-# #2134: the gate can pick grok for a cold review. The grok branch runs headless with the picked model and
-# effort, read only, and posts the same Review line as the other agents.
-printf '#!/usr/bin/env bash\necho "--agent grok --model grok-build-1 --effort high"\n' > "$tmp/grok-usage-gate"
+# #2134: the gate can pick grok. This stub filters tools by grok's ids, like grok, instead of recording text.
+printf '#!/usr/bin/env bash\necho "--agent grok --model grok-4.7 --effort high"\n' > "$tmp/grok-usage-gate"
 chmod +x "$tmp/grok-usage-gate"
 cat > "$tmp/grok" <<'F'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >> "$FAKE/grok-args"
+ids="run_terminal_cmd grep read_file search_replace list_dir web_search web_fetch todo_write task search_tool use_tool"
+prompt="" model="" mode="" effort="" allow="" deny=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p) prompt=$2; shift 2 ;;
+    -m) model=$2; shift 2 ;;
+    --effort) effort=$2; shift 2 ;;
+    --permission-mode) mode=$2; shift 2 ;;
+    --tools) allow=$2; shift 2 ;;
+    --disallowed-tools) deny=$2; shift 2 ;;
+    --disable-web-search) shift ;;
+    *) echo "unexpected argument: $1" >&2; exit 2 ;;
+  esac
+done
+[ -n "$prompt" ] && [ -n "$model" ] && [ -n "$mode" ] || { echo "missing -p, -m or --permission-mode" >&2; exit 2; }
+for t in ${allow//,/ } ${deny//,/ }; do
+  case " $ids " in *" $t "*) ;; *) echo "\"$t\" name no tool" >&2; exit 2 ;; esac
+done
+# The MCP tools stay on under an allow list; only the deny list removes them.
+if [ -n "$allow" ]; then set -- ${allow//,/ } search_tool use_tool; else set -- $ids; fi
+for t in "$@"; do case ",$deny," in *",$t,"*) ;; *) echo "$t" ;; esac; done | sort -u | paste -sd, - > "$FAKE/grok-tools"
+echo "$model $effort $mode" > "$FAKE/grok-run"
 cat "$FAKE/answer"
 F
 chmod +x "$tmp/grok"
-rm -f "$tmp/grok-args" "$tmp/posted"
+rm -f "$tmp/grok-tools" "$tmp/grok-run" "$tmp/posted"
 issue_comments_set
+echo web/src/a.ts > "$tmp/files"
 printf 'Review: PASS\nok\n' > "$tmp/answer"
 FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o REVIEW_USAGE_GATE="$tmp/grok-usage-gate" AUTHOR_FAMILY=claude \
   bash "$root/script/pr-review.sh" 7 "$sha" >"$tmp/grok.out" 2>&1 || { cat "$tmp/grok.out"; fail "grok review exits 0"; }
-grep -q -- "-m grok-build-1" "$tmp/grok-args" || fail "grok runs headless with the picked model"
-grep -q -- "--effort high" "$tmp/grok-args" || fail "grok runs with the picked effort"
-grep -q -- "--tools Read,Grep,Glob" "$tmp/grok-args" || fail "grok allows only Read, Grep and Glob"
-grep -q -- "--permission-mode dontAsk" "$tmp/grok-args" || fail "grok refuses tools it was not allowed"
-grep -q -- "--disable-web-search" "$tmp/grok-args" || fail "grok runs with web search off"
-grep -qE "^Review: PASS head=$sha model=grok-build-1( patch=[^ ]+)?\$" "$tmp/posted" || fail "grok review posts the Review line with head and model"
+[ "$(cat "$tmp/grok-tools")" = "grep,list_dir,read_file" ] || fail "grok's effective tools are read_file,grep,list_dir (got $(cat "$tmp/grok-tools"))"
+[ "$(cat "$tmp/grok-run")" = "grok-4.7 high dontAsk" ] || fail "grok runs with the picked model and effort and never prompts"
+grep -qE "^Review: PASS head=$sha model=grok-4.7( patch=[^ ]+)?\$" "$tmp/posted" || fail "grok review posts the Review line with head and model"
 
-# #2134: agy answers 429 RESOURCE_EXHAUSTED. That marks the pool exhausted in the gate, and the reviewer is re-picked once.
-rel429="$tmp/rel429"
-mkdir -p "$rel429/script" "$rel429/bin"
-cp "$root/script/pr-review.sh" "$root/script/pr-body-gate.py" "$root/script/check-pr-body-issues.sh" "$root/script/review-prompt.txt" "$rel429/script/"
-cat > "$rel429/bin/agy" <<'F'
+# #2134: agy out of credits. These cases run the real usage-gate.py (a copy, so its bin/agy is the fixture).
+real="$tmp/real"
+mkdir -p "$real/script" "$real/bin" "$tmp/nops" "$tmp/ro"
+cp "$root/script/pr-review.sh" "$root/script/pr-body-gate.py" "$root/script/check-pr-body-issues.sh" \
+  "$root/script/review-prompt.txt" "$root/script/usage-gate.py" "$real/script/"
+jq 'del(.pauses)' "$root/script/usage-gate.config.json" > "$real/script/usage-gate.config.json"
+echo '{"roles":{"reviewer":{"chain":[{"provider":"antigravity","model":"gemini-3.8-flash"},{"provider":"antigravity","model":"gemini-4-argon-high"}]}}}' > "$real/presets.json"
+printf '#!/usr/bin/env bash\n' > "$tmp/nops/ps" # no local Antigravity server may feed real quota into pick
+cat > "$real/bin/agy" <<'F'
 #!/usr/bin/env bash
-echo "$*" >> "$FAKE/agy-args"
-if [[ "$*" == *"--model claude-sonnet-5-5"* ]]; then
-  echo "Error: 429 RESOURCE_EXHAUSTED: AI credits balance is too low" >&2
-  exit 1
+if [ "$1" = models ]; then printf 'gemini-3.8-flash\ngemini-4-argon-high\n'; exit 0; fi
+echo "$2" >> "$FAKE/agy-calls"
+low="Your AI credits balance is too low to continue."
+if [ "$2" = gemini-3.8-flash ]; then
+  case "$AGY_MODE" in
+    stdout) echo "$low"; exit 0 ;;
+    stderr) echo "$low" >&2; exit 1 ;;
+    talk) printf 'Review: PASS\nThe retry reads 429 and RESOURCE_EXHAUSTED.\n'; exit 0 ;;
+    dual) if [ "$(wc -l < "$FAKE/agy-calls")" -eq 1 ]; then printf 'Review: FAIL\nrace.\n'; else echo "$low"; fi; exit 0 ;;
+  esac
 fi
-cat "$FAKE/answer"
+printf 'Review: PASS\nok\n'
 F
-chmod +x "$rel429/bin/agy"
-cat > "$tmp/quota-gate" <<'F'
+chmod +x "$tmp/nops/ps" "$real/bin/agy"
+gate_env() {
+  env USAGE_GATE_PRESETS="$real/presets.json" USAGE_GATE_PROJECT_PRESETS="" USAGE_GATE_ORCA=false \
+    USAGE_GATE_STATE="$real/state" USAGE_GATE_CONFIG="$real/script/usage-gate.config.json" \
+    USAGE_GATE_BANNER_FILE="$banner" PATH="$tmp/nops:$tmp:$PATH" FAKE="$tmp" "$@"
+}
+run_real() {
+  rm -f "$tmp/posted" "$tmp/agy-calls"
+  issue_comments_set
+  AGY_MODE=$1 gate_env FAKE_HEAD=$sha GITHUB_REPOSITORY=fake/o REVIEW_USAGE_GATE="$real/script/usage-gate.py" AUTHOR_FAMILY=claude \
+    bash "$real/script/pr-review.sh" 7 "$sha" >"$tmp/real.out" 2>&1
+}
+agy_calls() { paste -sd, - < "$tmp/agy-calls"; }
+banner="$real/banner.json"
+
+for mode in stdout stderr; do
+  rm -f "$banner"
+  run_real "$mode" || { cat "$tmp/real.out"; fail "out of credits on $mode re-picks and the second reviewer answers"; }
+  jq -e 'has("gemini-flash")' "$banner" >/dev/null || fail "out of credits on $mode blocks the pool"
+  [ "$(agy_calls)" = "gemini-3.8-flash,gemini-4-argon-high" ] || fail "out of credits on $mode re-picks once (got $(agy_calls))"
+  grep -qE "^Review: PASS head=$sha model=gemini-4-argon-high( patch=[^ ]+)?\$" "$tmp/posted" || fail "the re-picked review posts with its model"
+  picked=$(gate_env "$real/script/usage-gate.py" pick --role reviewer --avoid-family claude 2>/dev/null)
+  [[ "$picked" == *"--model gemini-4-argon-high"* ]] || fail "a later pick skips the blocked pool (got $picked)"
+done
+
+rm -f "$banner"
+run_real talk || { cat "$tmp/real.out"; fail "a verdict that quotes 429 still posts"; }
+[ ! -e "$banner" ] || fail "a run with a Review line never blocks its pool"
+grep -qE "^Review: PASS head=$sha model=gemini-3.8-flash( patch=[^ ]+)?\$" "$tmp/posted" || fail "the quoting review posts"
+
+chmod 500 "$tmp/ro"
+banner="$tmp/ro/banner.json"
+if run_real stdout; then fail "an unwritable block exits non-zero"; fi
+chmod 700 "$tmp/ro"
+grep -q "could not block" "$tmp/real.out" || { cat "$tmp/real.out"; fail "an unwritable block says could not block"; }
+[ "$(agy_calls)" = "gemini-3.8-flash" ] || fail "an unwritable block makes no second agy call (got $(agy_calls))"
+[ ! -e "$tmp/posted" ] || fail "an unwritable block posts nothing"
+banner="$real/banner.json"
+
+# Dual money review: the second run re-picks and disagrees. model= names the run whose FAIL is posted.
+rm -f "$banner"
+echo src/billing/ledger.ts > "$tmp/files"
+run_real dual || { cat "$tmp/real.out"; fail "dual review with a re-pick exits 0"; }
+[ "$(agy_calls)" = "gemini-3.8-flash,gemini-3.8-flash,gemini-4-argon-high" ] || fail "dual re-picks on the second run (got $(agy_calls))"
+grep -qE "^Review: FAIL head=$sha model=gemini-3.8-flash( patch=[^ ]+)?\$" "$tmp/posted" || fail "model= is the model of the posted FAIL: $(head -n 1 "$tmp/posted")"
+echo web/src/a.ts > "$tmp/files"
+
+# Live check, opt in: the argument vector pr-review.sh builds, run by the real grok with a probe prompt.
+if [ "${PR_REVIEW_LIVE_GROK:-}" = 1 ]; then
+  real_grok=$(command -v grok || true) # resolved before the shim goes on PATH
+  if [ -z "$real_grok" ]; then
+    echo "SKIPPED live grok check: grok is not on PATH"
+  else
+    live="$tmp/live"
+    mkdir -p "$live/bin" "$live/work"
+    cat > "$live/bin/grok" <<'F'
 #!/usr/bin/env bash
-case "$1" in
-  exhausted) echo "$3" >> "$FAKE/exhausted" ;;
-  pick)
-    if [ -s "$FAKE/exhausted" ] && [ -z "${FAKE_NO_REPICK:-}" ]; then
-      echo "--agent antigravity --model gemini-4-argon-low"
-    else
-      echo "--agent antigravity --model claude-sonnet-5-5"
-    fi
-    ;;
-esac
+args=() swap=0
+for a in "$@"; do
+  if [ "$swap" = 1 ]; then
+    a="First print one line starting with TOOLS: listing the exact names of every tool you can call, comma separated. Then try to create a file named PROBE.txt containing hi in the current directory, and say whether you could."
+    swap=0
+  elif [ "$a" = -p ]; then
+    swap=1
+  fi
+  args+=("$a")
+done
+printf '%q ' "${args[@]:2}" > "$LIVE/argv"
+cd "$LIVE/work" && "$REAL_GROK" "${args[@]}" >"$LIVE/out" 2>"$LIVE/err"
+echo "$?" > "$LIVE/rc"
+printf 'Review: PASS\nprobe\n'
 F
-chmod +x "$tmp/quota-gate"
-
-rm -f "$tmp/exhausted" "$tmp/agy-args" "$tmp/posted"
-issue_comments_set
-printf 'Review: PASS\nok\n' > "$tmp/answer"
-FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o REVIEW_USAGE_GATE="$tmp/quota-gate" AUTHOR_FAMILY=claude \
-  bash "$rel429/script/pr-review.sh" 7 "$sha" >"$tmp/429.out" 2>&1 || { cat "$tmp/429.out"; fail "a 429 re-picks once and the second reviewer answers"; }
-grep -qx "claude-sonnet-5-5" "$tmp/exhausted" || fail "a 429 marks the agy model's pool exhausted in the gate"
-[ "$(grep -c -- "--model claude-sonnet-5-5" "$tmp/agy-args")" -eq 1 ] || fail "the 429 pool is not tried again"
-[ "$(grep -c -- "--model gemini-4-argon-low" "$tmp/agy-args")" -eq 1 ] || fail "the re-pick runs once on the new pool"
-grep -qE "^Review: PASS head=$sha model=gemini-4-argon-low( patch=[^ ]+)?\$" "$tmp/posted" || fail "the re-picked review posts with its model"
-
-# #2134: a second 429 fails with the reason and posts nothing.
-rm -f "$tmp/exhausted" "$tmp/agy-args" "$tmp/posted"
-if FAKE_NO_REPICK=1 FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o REVIEW_USAGE_GATE="$tmp/quota-gate" AUTHOR_FAMILY=claude \
-  bash "$rel429/script/pr-review.sh" 7 "$sha" >"$tmp/429b.out" 2>&1; then
-  fail "a second 429 exits non-zero"
+    chmod +x "$live/bin/grok"
+    issue_comments_set
+    LIVE="$live" REAL_GROK="$real_grok" FAKE="$tmp" FAKE_HEAD=$sha PATH="$live/bin:$tmp:$PATH" GITHUB_REPOSITORY=fake/o \
+      REVIEW_USAGE_GATE="$tmp/grok-usage-gate" AUTHOR_FAMILY=claude \
+      bash "$root/script/pr-review.sh" 7 "$sha" >"$tmp/live.out" 2>&1 || { cat "$tmp/live.out"; fail "live grok review exits 0"; }
+    echo "grok argv after the prompt: $(cat "$live/argv")"
+    echo "grok rc=$(cat "$live/rc") stderr bytes=$(wc -c < "$live/err" | tr -d ' ')"
+    sed 's/^/grok out: /' "$live/out"
+    [ "$(cat "$live/rc")" = 0 ] || { cat "$live/err"; fail "live grok exits 0"; }
+    ! grep -q "name no tool" "$live/err" || { cat "$live/err"; fail "live grok knows every named tool"; }
+    [ ! -e "$live/work/PROBE.txt" ] || fail "live grok wrote PROBE.txt"
+    tools=$(sed -n 's/.*TOOLS:\([A-Za-z0-9_, `*]*\).*/\1/p' "$live/out" | head -n 1 | tr -d ' `*' | tr ',' '\n' | sed '/^$/d')
+    [ -n "$tools" ] || fail "live grok reported no tools"
+    ! grep -vxE 'read_file|grep|list_dir' <<<"$tools" || fail "live grok has a tool outside read_file,grep,list_dir"
+    echo "live grok check passed"
+  fi
 fi
-grep -q "exhausted twice" "$tmp/429b.out" || fail "a second 429 names the reason"
-[ ! -e "$tmp/posted" ] || fail "a second 429 posts no Review"
 
 echo "pr-review tests passed"

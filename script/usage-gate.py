@@ -556,17 +556,26 @@ def record_quota_banner(text, now=None, path=None):
     return _block_pool(parsed[0], parsed[1], now, path)
 
 
-# A 429 "AI credits balance is too low" names no reset time, so the pool is blocked for one cooldown.
+# agy output that means the pool is out of quota. A bare 429 is not one: any number in an error text matches it.
+EXHAUSTED_RE = re.compile(r"credits balance is too low|\bRESOURCE_EXHAUSTED\b", re.I)
+# That output names no reset time, so the pool is blocked for one cooldown.
 EXHAUSTED_COOLDOWN = 3600
 
 
-def record_quota_exhausted(model, now=None, path=None):
-    """Block the pool of an Antigravity model that answered 429 RESOURCE_EXHAUSTED. Returns the pool or None."""
+def record_quota_exhausted(model, text, now=None, path=None):
+    """Block model's pool when its agy output shows exhaustion. Returns the pool, or None when it does not.
+
+    A quota banner in the text gives the reset time. Raises ValueError for a model with no pool and
+    OSError when the block cannot be written.
+    """
     now = time.time() if now is None else now
-    pool = antigravity_pool(model or "")
-    if pool is None:
+    banner = parse_quota_banner(text, now)
+    if not banner and not EXHAUSTED_RE.search(text):
         return None
-    return _block_pool(pool, now + EXHAUSTED_COOLDOWN, now, path)
+    pool = antigravity_pool(model)
+    if pool is None:
+        raise ValueError(f"no quota pool for model {model}")
+    return _block_pool(pool, banner[1] if banner else now + EXHAUSTED_COOLDOWN, now, path)
 
 
 def _block_pool(pool, until, now, path=None):
@@ -1528,10 +1537,15 @@ def main(argv=None):
         print(pool or "no quota banner found")
         return 0 if pool else 1
     if a.cmd == "exhausted":
+        # stdin: the agy output. 0 blocked the pool, 1 no exhaustion in it, 2 could not read it or block.
         if not a.model:
             ap.error("exhausted requires --model")
-        pool = record_quota_exhausted(a.model)
-        print(pool or "not an antigravity model")
+        try:
+            pool = record_quota_exhausted(a.model, sys.stdin.read())
+        except (OSError, ValueError) as exc:
+            print(exc, file=sys.stderr)
+            return 2
+        print(pool or "no exhaustion found")
         return 0 if pool else 1
     if a.cmd == "pick":
         if not a.role:
