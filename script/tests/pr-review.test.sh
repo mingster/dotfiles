@@ -28,7 +28,7 @@ case "$1" in
             ;;
           *headRefOid*)
             if [[ "$*" == *state* ]]; then
-              printf '{"headRefOid":"%s","state":"%s"}' "$FAKE_HEAD" "${FAKE_PR_STATE:-OPEN}"
+              printf '{"headRefOid":"%s","headRefName":"%s","state":"%s"}' "$FAKE_HEAD" "${FAKE_HEAD_REF:-feat-x}" "${FAKE_PR_STATE:-OPEN}"
             else
               echo "$FAKE_HEAD"
             fi
@@ -159,6 +159,7 @@ run_pr() {
     FAKE_PATCH_ID="${FAKE_PATCH_ID:-}" \
     FAKE_DUAL_DISAGREE="${FAKE_DUAL_DISAGREE:-}" \
     FAKE_PR_STATE="${FAKE_PR_STATE:-}" \
+    FAKE_HEAD_REF="${FAKE_HEAD_REF:-}" \
     bash "$root/script/pr-review.sh" "$pr_num" "$pr_head" >/dev/null
 }
 fail() { echo "FAIL: $1"; exit 1; }
@@ -270,6 +271,27 @@ if run >"$tmp/readers.out" 2>&1; then fail "a shared function change without Rea
 grep -qF "Readers:" "$tmp/readers.out" || fail "the Readers: refusal names the section"
 [ ! -e "$tmp/posted" ] && [ ! -e "$tmp/claude-args" ] || fail "a body without Readers: runs no review agent and posts nothing"
 rm -f "$tmp/diff-patch"
+
+# #2106: a <user>/issue-<N> PR whose body closes another issue is refused at the gate, before any review agent runs.
+printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #99\nBuilder: agent=claude model=sonnet\n' > "$tmp/pr-body"
+if FAKE_HEAD_REF=mingster/issue-41 run >"$tmp/branch-mismatch.out" 2>&1; then
+  fail "a mingster/issue-41 PR that closes #99 must fail the review run"
+fi
+grep -qF 'branch mingster/issue-41 is for issue #41 but the body closes #99' "$tmp/branch-mismatch.out" \
+  || fail "the branch refusal names the branch and both issue numbers"
+[ ! -e "$tmp/posted" ] && [ ! -e "$tmp/claude-args" ] || fail "a branch mismatch runs no review agent and posts nothing"
+rm -f "$tmp/pr-body"
+# A matching Closes #41 passes the branch check, and a non-issue branch is not checked against the number.
+issue_comments_set
+printf 'Review: PASS\nok\n' > "$tmp/answer"
+FAKE_HEAD_REF=mingster/issue-41 run
+grep -qE "^Review: PASS head=$sha model=sonnet( patch=[^ ]+)?\$" "$tmp/posted" \
+  || fail "a mingster/issue-41 PR that closes #41 is reviewed"
+printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #99\nBuilder: agent=claude model=sonnet\n' > "$tmp/pr-body"
+FAKE_HEAD_REF=feat-other run
+grep -qE "^Review: PASS head=$sha model=sonnet( patch=[^ ]+)?\$" "$tmp/posted" \
+  || fail "a non-issue branch is not checked against the issue number in the body"
+rm -f "$tmp/pr-body"
 
 if FAKE_GH_DOWN=1 run; then fail "a GitHub failure fails the run"; fi
 
