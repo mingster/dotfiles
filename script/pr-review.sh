@@ -91,20 +91,27 @@ review_run_invoke() {
         --allowedTools "Read,Grep,Glob" --disallowedTools "Bash,Edit,Write,WebFetch,WebSearch")
       ;;
     antigravity)
-      local out status=0
+      local out errf status=0 exhausted=0
+      errf=$(mktemp)
       out=$(cd "$REVIEW_RUN_WORKDIR" && "$PR_REVIEW_DIR/../bin/agy" --model "$REVIEW_RUN_MODEL" --dangerously-skip-permissions \
-        -p "$REVIEW_RUN_PROMPT") || status=$?
+        -p "$REVIEW_RUN_PROMPT" 2>"$errf") || status=$?
       printf '%s\n' "$out"
-      if ! grep -qE '^Review: (PASS|FAIL)$' <<<"$out" && grep -qE '429|RESOURCE_EXHAUSTED' <<<"$out"; then
+      cat "$errf" >&2
+      if ! grep -qE '^Review: (PASS|FAIL)$' <<<"$out" && grep -qE '429|RESOURCE_EXHAUSTED' <<<"$out"$'\n'"$(cat "$errf")"; then
+        exhausted=1
+      fi
+      rm -f "$errf"
+      if [ "$exhausted" -eq 1 ]; then
         "${gate:-$HOME/dotfiles/script/usage-gate.py}" exhausted --model "$REVIEW_RUN_MODEL" >/dev/null 2>&1 || true
         return 75
       fi
       return "$status"
       ;;
     grok)
+      # Read-only: grok's allow list is the only tool set, shell and web search are off, and anything not pre-approved is refused.
       (cd "$REVIEW_RUN_WORKDIR" && grok -p "$REVIEW_RUN_PROMPT" -m "$REVIEW_RUN_MODEL" \
-        "${effort[@]+"${effort[@]}"}" --permission-mode dontAsk \
-        --tools "Read,Grep,Glob" --disallowed-tools "Bash,Edit,Write,WebFetch,WebSearch")
+        "${effort[@]+"${effort[@]}"}" --permission-mode dontAsk --disable-web-search \
+        --tools "Read,Grep,Glob")
       ;;
     cursor)
       local agent_cmd=agent

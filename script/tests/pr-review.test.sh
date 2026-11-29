@@ -805,7 +805,8 @@ FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o REVIEW_USA
 grep -q -- "-m grok-build-1" "$tmp/grok-args" || fail "grok runs headless with the picked model"
 grep -q -- "--effort high" "$tmp/grok-args" || fail "grok runs with the picked effort"
 grep -q -- "--tools Read,Grep,Glob" "$tmp/grok-args" || fail "grok allows only Read, Grep and Glob"
-grep -q -- "--disallowed-tools Bash,Edit,Write,WebFetch,WebSearch" "$tmp/grok-args" || fail "grok denies shell, edit, write and web tools"
+grep -q -- "--permission-mode dontAsk" "$tmp/grok-args" || fail "grok refuses tools it was not allowed"
+grep -q -- "--disable-web-search" "$tmp/grok-args" || fail "grok runs with web search off"
 grep -qE "^Review: PASS head=$sha model=grok-build-1( patch=[^ ]+)?\$" "$tmp/posted" || fail "grok review posts the Review line with head and model"
 
 # #2134: agy answers 429 RESOURCE_EXHAUSTED. That marks the pool exhausted in the gate, and the reviewer is re-picked once.
@@ -816,7 +817,7 @@ cat > "$rel429/bin/agy" <<'F'
 #!/usr/bin/env bash
 echo "$*" >> "$FAKE/agy-args"
 if [[ "$*" == *"--model claude-sonnet-5-5"* ]]; then
-  echo "Error: 429 RESOURCE_EXHAUSTED: AI credits balance is too low"
+  echo "Error: 429 RESOURCE_EXHAUSTED: AI credits balance is too low" >&2
   exit 1
 fi
 cat "$FAKE/answer"
