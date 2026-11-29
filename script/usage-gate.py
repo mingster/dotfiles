@@ -860,11 +860,16 @@ def active_workers():
     return rows
 
 
+def on_provider(agent, provider):
+    """True when the row's agent is this family, including Orca's `family/model` form (`claude/sonnet`)."""
+    return agent == provider or (isinstance(agent, str) and agent.startswith(provider + "/"))
+
+
 def live_workers(provider):
     """Live worker rows on provider in every Run and on every page; None when any Run or page cannot be read.
 
-    Today's rows carry agent, liveness, state and terminalState at the top level; older Orca nested provider
-    and liveness under projection.
+    Today's rows carry agent, liveness, state and terminalState at the top level. agent is the family
+    (`claude`) or `family/model` (`claude/sonnet`). Older Orca nested provider and liveness under projection.
     """
     try:
         live = []
@@ -872,7 +877,7 @@ def live_workers(provider):
             projection = worker.get("projection") or {}
             agent = worker.get("agent") or (projection.get("provider") or {}).get("id")
             liveness = worker.get("liveness") or (projection.get("liveness") or {}).get("verdict")
-            if (agent == provider and liveness != "exited"
+            if (on_provider(agent, provider) and liveness != "exited"
                     and worker.get("terminalState") not in ("released", "reclaimable")
                     and worker.get("dispatchStatus") not in FINAL_STATES
                     and worker.get("state") not in FINAL_STATES):

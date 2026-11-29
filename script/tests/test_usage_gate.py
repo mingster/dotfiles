@@ -562,6 +562,34 @@ class Reserve(unittest.TestCase):
                 mock.patch.object(ug.subprocess, "run", side_effect=FileNotFoundError):
             self.assertIsNone(ug.running_workers("claude"))
 
+    def workers(self, listed):
+        def out(args, **kwargs):
+            if "worker-list" not in args:
+                raise FileNotFoundError("not a worker list")
+            result = {"workers": listed, "scope": {"source": "all"}}
+            return mock.Mock(stdout=json.dumps({"ok": True, "result": result}), returncode=0)
+        return mock.patch.object(ug.subprocess, "run", side_effect=out)
+
+    def test_a_claude_sonnet_row_shows_one_running_claude_worker(self):
+        listed = [{"agent": "claude/sonnet", "liveness": "live"}]
+        with tempfile.TemporaryDirectory() as state, \
+                mock.patch.object(ug, "STATE", state), \
+                mock.patch.dict(ug.READERS, {"claude": lambda: {"pct": 10.0, "resets_at": FUT, "observed_at": NOW}}), \
+                mock.patch.object(ug, "live_workers", real_live_workers), \
+                self.workers(listed), \
+                mock.patch.object(ug.time, "time", return_value=NOW), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(ug.main(["show", "--provider", "claude", "--json"]), 0)
+        self.assertEqual(json.loads(out.getvalue())["running"], 1)
+
+    def test_a_family_slash_model_row_counts_only_for_that_family(self):
+        listed = [{"agent": "grok/grok-4.7", "liveness": "live"},
+                  {"agent": "cursor/composer-2.5", "liveness": "live"},
+                  {"agent": "antigravity/gemini-3.8-flash", "liveness": "live"}]
+        with mock.patch.object(ug, "live_workers", real_live_workers), self.workers(listed):
+            self.assertEqual((ug.running_workers("grok"), ug.running_workers("cursor"),
+                              ug.running_workers("antigravity"), ug.running_workers("claude")), (1, 1, 1, 0))
+
 
 class ActiveWorkers1199(unittest.TestCase):
     """One --terminal-state active list call serves every provider in the process."""
