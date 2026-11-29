@@ -410,7 +410,7 @@ class OrcaAccounts(unittest.TestCase):
 
     def test_active_at_98_percent_does_not_switch(self):
         calls = self.gate(orca_accounts(98, [("bbbbbbbb-2", 10)]))
-        result = ug.run("claude", 100, 99, now=NOW)
+        result = ug.run("claude", 100, None, now=NOW)
         self.assertFalse(self.selects(calls))
         self.assertEqual((result["verdict"], result["weekly_used"]), ("allowed", 98))
 
