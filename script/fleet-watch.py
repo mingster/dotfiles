@@ -9729,11 +9729,8 @@ def standing_retire(state, host, rec, reason, rows, release_worker, now, log_bit
     if did:
         row = row_for_dispatch(rows, did, '' if rec.get('local') else host)
         release_worker(row)
+        # This pass still holds the pre-release list row, so a later live-verifier check would see it (#2132).
         _mark_worker_released(row)
-        if reason != 'gone':
-            own = _own_row(state, did)
-            if own is not None:
-                own['startup_handled'] = True
     standing_records(state).pop(host, None)
     trial_event(
         event, 'standing', host, now, dispatch_id=did, repo=rec.get('repo', ''), prs_done=len(rec.get('prs_assigned') or []),
@@ -10964,7 +10961,7 @@ def _issue_scan_pass(
                 continue
             open_blockers, unknown_blockers = issue_open_blockers(row, repo, issue_state, blocker_states)
             if open_blockers or unknown_blockers:
-                # Not ready work, so it does not count as supply either (#1788).
+                # Not startable, so it leaves the ready count (#1788). A chain of these counts as supply below (#2132).
                 ready_queue_count -= 1
                 if open_blockers and not unknown_blockers:
                     blocked_ready.append((repo, row['number'], open_blockers))
