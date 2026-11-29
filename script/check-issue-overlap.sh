@@ -99,8 +99,10 @@ while IFS= read -r num; do
   theirs=$(jq -r --argjson n "$num" '.[] | select(.number == $n) | .body // ""' <<<"$inflight" | allowed_files)
   while IFS= read -r a; do
     [ -n "$a" ] || continue
+    case "$a" in *'<issue>'*) continue ;; esac
     while IFS= read -r b; do
       [ -n "$b" ] || continue
+      case "$b" in *'<issue>'*) continue ;; esac
       if covers "$a" "$b"; then
         if is_shared "$a"; then ignore "$a" "in-progress issue #$num"; continue; fi
         if is_shared "$b"; then ignore "$b" "in-progress issue #$num"; continue; fi
@@ -118,8 +120,10 @@ while IFS= read -r num; do
   files=$(jq -r --argjson n "$num" '.[] | select(.number == $n) | .files[]?.path' <<<"$prs")
   while IFS= read -r a; do
     [ -n "$a" ] || continue
+    case "$a" in *'<issue>'*) continue ;; esac
     while IFS= read -r b; do
       [ -n "$b" ] || continue
+      case "$b" in *'<issue>'*) continue ;; esac
       if covers "$a" "$b"; then
         if is_shared "$a"; then ignore "$a" "open PR #$num"; continue; fi
         if is_shared "$b"; then ignore "$b" "open PR #$num"; continue; fi
