@@ -172,8 +172,9 @@ post_review_status() {
   gh api --method POST "repos/$repo/statuses/$head" -f state="$state" -f context=review -f description="Independent PR review"
 }
 
-pr_head_json=$(gh pr view "$pr" --repo "$repo" --json headRefOid,state)
+pr_head_json=$(gh pr view "$pr" --repo "$repo" --json headRefOid,headRefName,state)
 pr_state=$(jq -r .state <<<"$pr_head_json")
+pr_branch=$(jq -r '.headRefName // empty' <<<"$pr_head_json")
 case "$pr_state" in
   MERGED | CLOSED) skip_merged_or_closed_pr ;;
 esac
@@ -203,7 +204,7 @@ fi
 shopt -u nocasematch
 gate_diff=$(mktemp)
 gh pr diff "$pr" --repo "$repo" >"$gate_diff"
-if ! body_reason=$(gh pr view "$pr" --repo "$repo" --json body --jq .body | python3 "$PR_REVIEW_DIR/pr-body-gate.py" --diff "$gate_diff" "${gate_target[@]}"); then
+if ! body_reason=$(gh pr view "$pr" --repo "$repo" --json body --jq .body | python3 "$PR_REVIEW_DIR/pr-body-gate.py" --diff "$gate_diff" "${gate_target[@]}" ${pr_branch:+--branch "$pr_branch"}); then
   rm -f "$gate_diff" ${gate_conf:+"$gate_conf"}
   echo "PR body fails pr-body-gate: ${body_reason:-no reason given}. Fix the PR body, then rerun." >&2
   exit 1

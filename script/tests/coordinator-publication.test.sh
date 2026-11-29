@@ -274,6 +274,7 @@ export COORDINATOR_PUBLICATION_ON_WORKER_DONE="$MF_BIN/post-push-noop"
 make_feature() {
   local b=$1
   "$MF_TEST_GIT" -C "$MF_REPO" checkout -q -B "$b" origin/main
+  mkdir -p "$(dirname "$MF_REPO/$b.txt")"
   echo "$b" > "$MF_REPO/$b.txt"
   "$MF_TEST_GIT" -C "$MF_REPO" add "$b.txt"
   "$MF_TEST_GIT" -C "$MF_REPO" commit -q -m "$b"
@@ -974,6 +975,27 @@ make_feature feat-relative-body
 clear_receipt
 out=$(cd "$MF_DIR" && PUB_BODY_REL=1 bash "$PUB" --repo "$REPO_SLUG" --branch feat-relative-body --body-file body.md --worktree "$MF_REPO" 2>&1); code=$?
 say "$code" "relative --body-file is resolved before the body check runs in the worktree" "$out"
+
+# #2106: a <user>/issue-<N> branch whose body closes another issue is refused before publication; a matching Closes passes.
+good_body
+make_feature mingster/issue-6676
+sed -i.bak 's/^Closes #6676$/Closes #9999/' "$BODY"; rm -f "$BODY.bak"
+out=$(pub mingster/issue-6676); code=$?
+say "$([ "$code" -ne 0 ] && echo 0 || echo 1)" "refuses a mingster/issue-<N> branch whose body closes another issue (#2106)" "$out"
+grep -qF 'branch mingster/issue-6676 is for issue #6676 but the body closes #9999' <<<"$out" \
+  && ok "branch refusal names the branch and both issue numbers" || bad "branch refusal should name the branch and both issue numbers ($out)"
+
+good_body
+sed -i.bak 's/^Closes #6676$/Closes #6677/' "$BODY"; rm -f "$BODY.bak"
+make_feature mingster/issue-6677
+out=$(pub mingster/issue-6677); code=$?
+say "$code" "publishes a mingster/issue-<N> branch whose body closes #<N>" "$out"
+
+good_body
+sed -i.bak 's/^Closes #6676$/Closes #9999/' "$BODY"; rm -f "$BODY.bak"
+make_feature feat-branch-closes-other
+out=$(pub feat-branch-closes-other); code=$?
+say "$code" "a non-issue branch is not checked against the issue number in the body" "$out"
 
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

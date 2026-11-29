@@ -259,7 +259,7 @@ worktree=$(cd -P "$worktree" && pwd) || die "worktree not found: $worktree"
 # Run it inside the worktree being published: its Readers rule reads that checkout's diff, not the caller's.
 body_check=$(cd "$(dirname "$lib")/.." && pwd)/check-pr-body.sh
 body_abs=$(cd "$(dirname "$body_file")" && pwd)/$(basename "$body_file")
-(cd "$worktree" && bash "$body_check" ${title:+--title "$title"} --repo "$repo" "$body_abs") || exit 1
+(cd "$worktree" && bash "$body_check" ${title:+--title "$title"} --repo "$repo" --branch "$branch" "$body_abs") || exit 1
 
 cur_branch=$(git -C "$worktree" rev-parse --abbrev-ref HEAD 2>/dev/null) || die "cannot read branch in $worktree"
 [ "$cur_branch" = "$branch" ] || die "worktree is on $cur_branch but --branch $branch was given (never derive from upstream)"

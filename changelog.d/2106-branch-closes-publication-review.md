@@ -1,0 +1,1 @@
+- `coordinator-publication.sh` and `pr-review.sh` now pass the branch to the PR body gate. A `<user>/issue-<N>` branch whose PR body closes another issue (or omits `Closes #<N>`) is refused before publication or review (#2106).
