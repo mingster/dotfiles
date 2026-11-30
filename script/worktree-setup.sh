@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Orca repo setup hook for a new worker worktree: bring it to a fresh origin/main, then install
-# dependencies where a package.json has no node_modules beside it. Runs in the new worktree only; the main checkout
-# (clean, stale or dirty) is never touched.
+# Orca repo setup hook for a new worker worktree: bring it to a fresh origin/main, then clone node_modules from the
+# host's shared store entry where a package.json has no node_modules beside it (lib/node-modules-store.sh, #2217).
+# Runs in the new worktree only; the main checkout (clean, stale or dirty) is never touched.
 # Wire it as the repo's setup hook, and start workers with `--base-branch origin/main --setup run`.
 set -euo pipefail
-# --git-only: fetch and fast-forward only, skip the install loop (briefs with `Setup: none`).
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=lib/node-modules-store.sh
+. "$here/lib/node-modules-store.sh"
+# --git-only: fetch and fast-forward only, skip the clone loop (briefs with `Setup: none`).
 git_only=0
 case "${1:-}" in
   '') ;;
@@ -24,8 +27,6 @@ fi
 # The project may sit in the root or one folder down (for example web/).
 for pkg in package.json */package.json; do
   [ -f "$pkg" ] || continue
-  dir=$(dirname "$pkg")
-  if [ ! -d "$dir/node_modules" ]; then
-    (cd "$dir" && bun install)
-  fi
+  # A real folder stays; a missing one or a link to another key is linked to this key's entry.
+  nm_store_link "$(dirname "$pkg")" || exit 1
 done
