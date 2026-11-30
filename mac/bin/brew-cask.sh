@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 
 fetch(){
     echo "Removing brew cache"
@@ -27,7 +27,7 @@ update_cask(){
     esac
     done
   for i in $var; do
-    echo "Uninstalling $c"; brew uninstall --cask --force "$i"; echo "Re-installing $i"; brew install --cask "$i"
+    echo "Uninstalling $i"; brew uninstall --cask --force "$i"; echo "Re-installing $i"; brew install --cask "$i"
   done
 else
   echo "all casks are up to date"
