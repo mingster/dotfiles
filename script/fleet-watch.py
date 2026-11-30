@@ -5599,6 +5599,17 @@ def checks_receipt_at_head(pr):
     return newest_checks_kind(pr.get('comments'), pr.get('headRefOid') or '') in ('PASS', 'FAIL')
 
 
+def checks_skipped_at_head(pr):
+    """True when the newest Checks receipt at this head is SKIPPED: a light-only host refused a heavy step (#2148).
+
+    It is no verdict and no FAIL, so no rework; rerunning on the same host would only refuse again."""
+    comment = newest_checks_comment(pr.get('comments'), pr.get('headRefOid') or '')
+    if not comment:
+        return False
+    match = rs.HEAD_RECEIPT_RE.match(_receipt_first_line(comment.get('body')))
+    return bool(match and match.group('status') == 'SKIPPED')
+
+
 HEAD_CHECKS_INFRA_RERUNS = 2
 
 
@@ -10693,6 +10704,7 @@ def _issue_scan_pass(
                 bool(root)
                 and not checks_receipt_at_head(pr_row)
                 and not checks_pass_at_head(pr_row)
+                and not checks_skipped_at_head(pr_row)
                 and not review_failed_at_head(pr_row)
                 and not pr_checks_all_success(pr_row)
             )

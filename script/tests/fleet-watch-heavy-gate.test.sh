@@ -63,6 +63,23 @@ def write_wait_log(path, host, seconds_list, stamp=None):
     path.write_text('\n'.join(lines) + '\n')
 
 
+class ChecksSkippedHostTests(unittest.TestCase):
+    HEAD = 'a' * 40
+
+    def pr(self, first_line):
+        return {'headRefOid': self.HEAD, 'comments': [{'body': first_line + '\n\nResult: host refused', 'createdAt': '2026-11-30T00:00:00Z'}]}
+
+    def test_skipped_receipt_is_not_a_failure_and_stops_reruns(self):
+        pr = self.pr('Checks: SKIPPED head=%s (host)' % self.HEAD)
+        self.assertTrue(watch.checks_skipped_at_head(pr))
+        self.assertNotEqual(watch.newest_checks_kind(pr['comments'], self.HEAD), 'FAIL')
+        self.assertNotEqual(watch.head_checks_status(pr), 'FAILURE')
+
+    def test_other_receipts_are_not_skipped(self):
+        for status in ('FAIL', 'INFRA', 'PASS'):
+            self.assertFalse(watch.checks_skipped_at_head(self.pr('Checks: %s head=%s' % (status, self.HEAD))))
+
+
 class HeavyGateWatch(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
