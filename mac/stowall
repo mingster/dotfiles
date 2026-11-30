@@ -9,9 +9,6 @@ SCRIPT_DEBUG=true
 #SCRIPT_DEBUG=false
 
 clrstandout=$(tput smso 2>/dev/null || true) # Inverse - marks beginning end of this script
-clrcommand=$(tput bold 2>/dev/null || true) # bold - marks calling other functions or scripts
-clrunder=$(tput smul 2>/dev/null || true) # underline - marks comments
-clrwarning=$(tput setaf 3 2>/dev/null || true) # yellow - marks warnings
 clrerror=$(tput setaf 1 2>/dev/null || true) # red - marks errors
 clrreset=$(tput sgr0 2>/dev/null || true) #normal - resets all
 
@@ -35,7 +32,6 @@ for files in "$CONFIG_DIR"/*; do
     fi
   fi
 done
-cd - > /dev/null
 
 if [ "${#failed[@]}" -gt 0 ]; then
   echo "${clrerror}Failed packages: ${failed[*]}${clrreset}" >&2
