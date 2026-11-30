@@ -1,3 +1,4 @@
+#!/bin/bash
 sudo apt remove realvnc_vnc-server
 
 echo '--remove configurations--'

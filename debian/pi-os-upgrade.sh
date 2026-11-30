@@ -1,3 +1,4 @@
+#!/bin/bash
 ### WARNING: READ CAREFULLY BEFORE ATTEMPTING ###
 #
 # Credit to anfractuosity and fgimenezm for figuring out additional details for kernels
