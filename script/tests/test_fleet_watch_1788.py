@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import re
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -124,12 +125,12 @@ class BlockedByBodyIsWaitedOn(unittest.TestCase):
         self.assertIn('issue_blocker_unknown=10079:by=#10077', log)
 
     def test_blocked_issue_is_not_ready_supply(self):
-        # target_workers 1 and one blocked ready issue: counted as supply, the work order would start nothing.
+        # One blocked ready issue: it is not counted as startable in the work order line.
         h = Harness([issue(10079, ['ready-for-agent'], blocked_body('Blocked by #10077'))],
                     {(REPO, 10077): 'OPEN'})
         config = dict(CONFIG, work_order={'min_active': 0, 'target_workers': 1})
-        _, log = h.run(config)
-        self.assertIn('supply_start=1:0', log)
+        notices, _log = h.run(config)
+        self.assertRegex(' '.join(notices), r'supply 0\b')
 
 
 class SkippedIssuesAreNotSupply(unittest.TestCase):
@@ -141,7 +142,7 @@ class SkippedIssuesAreNotSupply(unittest.TestCase):
         starts = []
         state = state if state is not None else {}
         state.setdefault('issue_scan_backlog_sweep_at', NOW)
-        _, log = fw.issue_scan_pass(
+        notices, log = fw.issue_scan_pass(
             self.CONFIG, state, NOW, workers or [],
             list_issues=lambda repo: rows if repo == REPO else [], pr_fetch=lambda _repo: list(prs),
             gate_check=lambda _cfg: True,
@@ -152,35 +153,42 @@ class SkippedIssuesAreNotSupply(unittest.TestCase):
             inventory_ok=True, persist_state=lambda: None,
             pick_fn=lambda role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus'}},
         )
+        self.notices = notices
         return starts, ','.join(log)
+
+    def ready_count(self, notices):
+        # The work order line counts the ready issues this pass could start: `supply N`.
+        match = re.search(r'\bsupply (\d+)\b', ' '.join(notices))
+        self.assertIsNotNone(match, notices)
+        return int(match.group(1))
 
     def test_started_issue_is_not_supply(self):
         state = {'issue_scan_started': {REPO: [1]}, 'issue_scan_started_at': {REPO: {'1': NOW}}}
         starts, log = self.scan([issue(1, ['ready-for-agent'], BRIEF)], state=state)
-        self.assertIn('supply_start=4:0', log)
-        self.assertEqual(len(starts), 1)
+        self.assertEqual(self.ready_count(self.notices), 0)
+        self.assertEqual(starts, [])  # the started issue is not started again, and no planner fills the seats (#2212)
 
     def test_open_pr_issue_is_not_supply(self):
         pr = {'number': 50, 'state': 'OPEN', 'body': 'Closes #1', 'headRefName': 'x', 'isDraft': False}
         starts, log = self.scan([issue(1, ['ready-for-agent'], BRIEF)], prs=[pr])
-        self.assertIn('supply_start=4:0', log)
+        self.assertEqual(self.ready_count(self.notices), 0)
 
     def test_parked_issue_is_not_supply(self):
         row = issue(1, ['ready-for-agent'], BRIEF)
         key = fw.park_id('issue', REPO, 1, row.get('updatedAt') or '')
         starts, log = self.scan([row], state={'parked': {key: {}}})
         self.assertIn('issue_parked=1', log)
-        self.assertIn('supply_start=4:0', log)
+        self.assertEqual(self.ready_count(self.notices), 0)
 
     def test_live_worker_issue_is_not_supply(self):
         worker = {'_task_title': '#1|fullstack-dev', 'status': 'working'}
         starts, log = self.scan([issue(1, ['ready-for-agent'], BRIEF)], workers=[worker])
         self.assertIn('issue_live=1', log)
-        self.assertRegex(log, r'supply_start=\d+:0')
+        self.assertEqual(self.ready_count(self.notices), 0)
 
     def test_startable_issue_still_counts_as_supply(self):
         starts, log = self.scan([issue(1, ['ready-for-agent'], BRIEF)])
-        self.assertIn('supply_start=4:1', log)
+        self.assertEqual(self.ready_count(self.notices), 1)
 
 
 class NoFalseBlocks(unittest.TestCase):
@@ -203,7 +211,7 @@ class NoFalseBlocks(unittest.TestCase):
 
 
 class DefaultLookupReadsPullRequests(unittest.TestCase):
-    """#2027: a Blocked by ref may be a PR. The default lookup reads it through the REST issues route, as clear_stale_blocked does."""
+    """#2027: a Blocked by ref may be a PR. The default lookup reads it through the REST issues route, as fetch_ref_state does."""
 
     CONFIG = dict(CONFIG, work_order={'min_active': 0, 'target_workers': 4})
 

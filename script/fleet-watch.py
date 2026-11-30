@@ -6655,69 +6655,6 @@ def build_triage_command(config, repo, agent, model):
     return [part for part in command if part]
 
 
-_SUPPLY_BRIEF = Path(__file__).resolve().parent.parent / 'docs/agents/supply-worker-brief.md'
-_SUPPLY_TITLE = '#0|architect-pm|supply'
-
-
-def build_supply_command(config, repos, agent, model, claimed=(), free=0):
-    """One supply worker for all watched repos, started in the first repo that has a local root (#1689).
-
-    `claimed` is (repo, number) for open issues labeled ISSUE_CLAIM_LABEL with no live worker (#1876).
-    `free` is the free seats: the brief asks for that many ready issues (#1904)."""
-    scan = config['issue_scan']
-    root = next((r for r in (_issue_scan_repo_root(config, repo) for repo in repos) if r), None)
-    if not root:
-        return None
-    text = _SUPPLY_BRIEF.read_text(encoding='utf-8') + ''.join('- %s\n' % repo for repo in repos)
-    text += '\nFree seats: %d\n' % free
-    if claimed:
-        text += '\n## Claimed with no live worker\n\n' + ''.join('- %s#%d\n' % pair for pair in claimed)
-    spec_path = _write_issue_scan_spec(_with_preamble(text, 'architect-pm'))
-    command = [
-        'bash', _issue_scan_startup_script(config),
-        '--run', scan['run'],
-        '--spec', spec_path,
-        '--title', _SUPPLY_TITLE,
-        '--agent', agent,
-        '--model', model,
-        '--name', 'supply-architect-pm',
-        '--repo', local_repo_selector(root),
-    ]
-    return [part for part in command if part]
-
-
-_SUPPLY_DONE_RE = re.compile(r'\bsupply ready=(\d+) reasons=(\d+)\b')
-
-
-def supply_done_notices(messages, workers, state):
-    """A supply worker_done that made no ready issue and gave no reason is a failure in the digest (#1904).
-
-    The brief asks for the subject `supply ready=<n> reasons=<k>`. A missing line counts as nothing made.
-    Each message is reported once; the first pass only records the messages already in the inbox."""
-    titles = {w.get('dispatchId'): str(w.get('_task_title') or w.get('title') or '')
-              for w in workers or [] if isinstance(w, dict)}
-    first = 'supply_done_seen' not in state
-    seen = state.setdefault('supply_done_seen', [])
-    notices = []
-    for m in messages or []:
-        if not isinstance(m, dict) or m.get('type') != 'worker_done' or not m.get('id') or m['id'] in seen:
-            continue
-        if worker_done_rejected(m):
-            continue
-        payload = _message_payload(m)
-        dispatch = payload.get('dispatchId') or payload.get('dispatch_id') or ''
-        if not titles.get(dispatch, '').startswith(_SUPPLY_TITLE):
-            continue
-        seen.append(m['id'])
-        match = _SUPPLY_DONE_RE.search(str(m.get('subject') or ''))
-        if first or (match and (int(match.group(1)) or int(match.group(2)))):
-            continue
-        notices.append('supply run failed: %s made no ready issue and gave no reason (subject: %s)'
-                       % (dispatch, str(m.get('subject') or '')[:80]))
-    del seen[:-200]
-    return notices
-
-
 def work_order_supply_line(config, now, workers, supply, host=None, admission=None, waiting=()):
     """`work order: N live, supply S[, host load L cap C]`, S the ready-for-agent issues this pass could start, or None without a work_order block.
 
@@ -6741,222 +6678,6 @@ def work_order_supply_line(config, now, workers, supply, host=None, admission=No
     return line
 
 
-def _architect_pm_making_work(workers):
-    """A live supply, triage or backlog sweep architect-pm: all of them carry the #0|architect-pm title."""
-    return any(
-        isinstance(w, dict) and str(w.get('_task_title') or '').startswith('#0|architect-pm') and worker_row_is_live(w)
-        for w in workers or []
-    )
-
-
-SUPPLY_FORCE_PASSES = 3
-
-
-def work_order_try_supply(
-    config, state, now, repos, supply, host, admission, extra_starts, reserved, workers,
-    start_worker, pick_fn=None, persist_state=None, count_open=None, clear_blocked=None, stale_claimed=None,
-    chained=0,
-):
-    """Free capacity under target_workers above the ready-for-agent supply: start one architect-pm to make work (#1689).
-
-    At most one runs: a live #0|architect-pm worker blocks it, and it starts at most once per
-    triage_interval_hours. `reserved` local seats stay free for the ready issues of this pass.
-    While any ready issue waits only on a moving chain (`chained`, else the last pass's work_order_last_chain),
-    none starts however many seats are free (supply_skip_chain, #2132).
-    From the SUPPLY_FORCE_PASSES-th short pass in a row, while the repos still have an open issue,
-    `clear_blocked(repos)` runs; the triage_interval_hours wait still holds (#2132). supply_enough,
-    supply_skip_chain or a supply start resets the count (#1876)."""
-    order = work_order_settings(config, now)
-    if order is None:
-        return [], 0
-    if at_max_workers(config, workers):
-        return ['supply_max_workers'], 0
-    free = order[1] - working_worker_count(workers, state) - extra_starts
-    if not chained:
-        try:
-            chained = max(0, int(state.get('work_order_last_chain') or 0))
-        except (TypeError, ValueError):
-            chained = 0
-    if free <= supply:
-        state['work_order_short_passes'] = 0
-        return ['supply_enough=%d:%d' % (free, supply)], 0
-    if chained > 0:
-        state['work_order_short_passes'] = 0
-        return ['supply_skip_chain=%d:%d:%d' % (free, supply, chained)], 0
-    try:
-        short = int(state.get('work_order_short_passes') or 0) + 1
-    except (TypeError, ValueError):
-        short = 1
-    state['work_order_short_passes'] = short
-    if _architect_pm_making_work(workers):
-        # Checked before the forced pass, so its gh reads wait until the live supply worker ends.
-        return ['supply_skip_live'], 0
-    bits = []
-    if short >= SUPPLY_FORCE_PASSES:
-        opened = sum_open_issues(repos, count_open or fetch_open_issue_count)
-        if opened is None:
-            bits.append('supply_force_unknown')
-        elif opened == 0:
-            bits.append('supply_force_no_issues')
-        else:
-            bits.append('supply_force=%d' % short)
-            swept = (clear_blocked or clear_stale_blocked)(repos)
-            bits.extend(swept)
-            # How many stale blocked labels the sweep cleared, also when none (#1904).
-            bits.append('unblock_cleared=%d' % sum(1 for b in swept if b.startswith('unblock=')))
-    scan = config.get('issue_scan') or {}
-    interval = float(scan.get('triage_interval_hours', _TRIAGE_INTERVAL_HOURS)) * 3600
-    try:
-        if now - float(state.get('work_order_supply_at')) < interval:
-            return bits + ['supply_skip_recent'], 0
-    except (TypeError, ValueError):
-        pass
-    if not admission.get('admitted') or not _issue_scan_has_slot(host, config, admission, extra_starts + reserved):
-        return bits + ['supply_skip_no_seat'], 0
-    builder = (scan.get('agent') or 'claude', scan.get('model') or '')
-    chosen = choose_pick((pick_fn or pick_role)('architect-pm', avoid_family=_avoid_family(builder)), builder)
-    if not chosen:
-        return bits + ['supply_pick_blocked'], 0
-    claimed = list(stale_claimed(repos)) if stale_claimed else []
-    command = build_supply_command(config, repos, chosen[0], chosen[1], claimed, free)
-    if command is None:
-        return bits + ['supply_skip_root'], 0
-    # PASS_HARD_END, not START_FINISH_BY: supply runs late in the pass, so an agy pick never fit 140 s (#1889).
-    if not start_fits_pass(start_cost(command)):
-        return bits + ['supply_budget=%d:%d' % (free, supply)], 0
-    if start_worker(command) != 0:
-        count_failed()
-        return bits + ['supply_fail'], 0
-    state['work_order_supply_at'] = now
-    state['work_order_short_passes'] = 0
-    if persist_state:
-        persist_state()
-    count_worker_started()
-    if claimed:
-        bits.append('supply_claimed=%s' % ','.join(_blocker_label(pair, repos[0]) for pair in claimed))
-    return bits + ['supply_start=%d:%d' % (free, supply)], 1
-
-
-def working_worker_count(workers, state):
-    """Live workers minus the ones the idle seat pass flagged as finished or idle: only these fill a seat (#1904)."""
-    idle = idle_seat_dispatches(state)
-    return sum(1 for w in workers or [] if isinstance(w, dict) and worker_row_is_live(w) and w.get('dispatchId') not in idle)
-
-
-STALE_CLAIM_HOLD_LABELS = frozenset(('blocked', 'deferred', 'tracking', 'owner'))
-
-
-def stale_claimed_issues(state, now, workers, list_claimed, repos, pr_fetch=None):
-    """(repo, number) of claimed issues with no live worker, past the start grace: the supply worker gets them (#1876).
-
-    A claim with an open PR is not stale (its PR is in review or ship), and neither is one under a hold label (#1915).
-    Without a readable PR list (``pr_fetch`` returns None) the claim is left out, as the restart loop does."""
-    issue_pending = state.get('issue_scan_pending') or {}
-    started_at = state.get('issue_scan_started_at') or {}
-    out = []
-    prs_by_repo = {}
-    for repo in repos:
-        for claimed in list_claimed(repo) or []:
-            number = claimed.get('number')
-            if not isinstance(number, int) or issue_has_live_dispatch(workers, number):
-                continue
-            if _claim_hold_labels(claimed):
-                continue
-            # A start this recent may not show in the inventory or the label yet (#1216); no time counts as stale (#1811).
-            at = (started_at.get(repo) or {}).get(str(number))
-            if number in issue_pending.get(repo, []) or (at is not None and now - float(at) < ISSUE_RESTART_GRACE_SECONDS):
-                continue
-            if pr_fetch is not None:
-                if repo not in prs_by_repo:
-                    prs_by_repo[repo] = pr_fetch(repo)
-                prs = prs_by_repo[repo]
-                if prs is None or open_pr_for_issue(prs, number):
-                    continue
-            out.append((repo, number))
-    return out
-
-
-def _claim_hold_labels(claimed):
-    names = set()
-    for entry in claimed.get('labels') or []:
-        names.add(entry.get('name') if isinstance(entry, dict) else entry)
-    return names & STALE_CLAIM_HOLD_LABELS
-
-
-def forced_supply_due(state):
-    """True when this pass, if it is short, is the forced supply pass (#1876)."""
-    try:
-        return int(state.get('work_order_short_passes') or 0) + 1 >= SUPPLY_FORCE_PASSES
-    except (TypeError, ValueError):
-        return False
-
-
-def issue_scan_supply_first(
-    config, state, now, workers, gate_check=None, admit_fn=None, start_worker=None, act=None, pick_fn=None,
-    persist_state=None, count_open=None, list_blocked=None, ref_state=None, list_claimed=None, pr_fetch=None,
-):
-    """A due forced supply runs at the start of the pass, before babysit and the per issue work (#1904).
-
-    Run late in a slow pass the start never fit PASS_HARD_END (supply_budget). The ready count is the last
-    pass's. Once this ran, the issue scan of the same pass does not try supply again."""
-    scan = config.get('issue_scan') or {}
-    if not scan.get('enabled') or work_order_settings(config, now) is None or not forced_supply_due(state):
-        return []
-    if not (gate_check or default_issue_scan_gate)(config):
-        return ['supply_first_gate']
-    host = scan.get('host') or 'local'
-    admission = (admit_fn or admit)(host, config, workers)
-    if not admission.get('admitted'):
-        return ['supply_first_refused']
-    act = act or run_gh
-    try:
-        supply = int(state.get('work_order_last_supply') or 0)
-    except (TypeError, ValueError):
-        supply = 0
-    bits, _used = work_order_try_supply(
-        config, state, now, scan.get('repos') or [], supply, host, admission, 0, supply, workers,
-        with_coordinator_handle(config, start_worker or default_issue_scan_start), pick_fn, persist_state, count_open,
-        lambda rs: clear_stale_blocked(rs, list_blocked, ref_state, act),
-        lambda rs: stale_claimed_issues(state, now, workers, list_claimed or fetch_claimed_issues, rs, pr_fetch or fetch_prs),
-    )
-    state['work_order_supply_first_at'] = now
-    return ['supply_first'] + bits
-
-
-def fetch_open_issue_count(repo, run=subprocess.run):
-    """Open issues in the repo, read up to 1 since the gate only needs zero or not (#1876), or None when gh fails."""
-    try:
-        proc = run(['gh', 'issue', 'list', '--repo', repo, '--state', 'open', '--limit', '1', '--json', 'number'],
-                   capture_output=True, text=True, timeout=30, check=True)
-        return len(json.loads(proc.stdout))
-    except (subprocess.SubprocessError, OSError, ValueError, TypeError):
-        return None
-
-
-def sum_open_issues(repos, count_open):
-    """Open issues across the repos, or None when any count failed (a failure never reads as zero)."""
-    total = 0
-    for repo in repos:
-        count = count_open(repo)
-        if count is None:
-            return None
-        total += count
-    return total
-
-
-_STALE_BLOCKED_KEEP_LABELS = (ISSUE_HOLD_LABELS - {'blocked'}) | {'ready-for-human', 'ready-for-agent', 'status:進行中'}
-
-
-def fetch_blocked_issues(repo, run=subprocess.run):
-    """Open issues labeled blocked, with the body, the native blockedBy, labels and comments, or None when gh fails."""
-    try:
-        proc = run(['gh', 'issue', 'list', '--repo', repo, '--label', 'blocked', '--state', 'open', '--limit', '100',
-                    '--json', 'number,body,blockedBy,labels,comments'], capture_output=True, text=True, timeout=30, check=True)
-        return json.loads(proc.stdout)
-    except (subprocess.SubprocessError, OSError, ValueError, TypeError):
-        return None
-
-
 def fetch_ref_state(repo, number, run=subprocess.run):
     """OPEN or CLOSED for an issue or a PR (merged reads CLOSED), or None when gh fails. The REST issues route serves both."""
     try:
@@ -6966,55 +6687,6 @@ def fetch_ref_state(repo, number, run=subprocess.run):
         return None
     state = proc.stdout.strip().upper() if proc.returncode == 0 else ''
     return state if state in ('OPEN', 'CLOSED') else None
-
-
-def _blocked_by_line_unparseable(issue):
-    """True when a Blocked by line has text but names no issue or PR."""
-    for line in (issue.get('body') or '').splitlines():
-        match = _BLOCKED_BY_LINE_RE.match(line) or _BLOCKED_BY_HEADING_RE.match(line.strip())
-        if match and match.group(1).strip(' :') and not _ISSUE_REF_RE.search(match.group(1)):
-            return True
-    return False
-
-
-def clear_stale_blocked(repos, list_blocked=None, ref_state=None, act=None):
-    """Take blocked off each open issue whose Blocked by refs are all closed or merged, and comment which (#1876).
-
-    Left alone: no Blocked by ref, a Blocked by line with no ref, an open or unreadable blocker, an open native blocker."""
-    list_blocked = list_blocked or fetch_blocked_issues
-    ref_state = ref_state or fetch_ref_state
-    act = act or run_gh
-    bits = []
-    cache = {}
-    for repo in repos:
-        rows = list_blocked(repo)
-        if rows is None:
-            bits.append('unblock_list_failed')
-            continue
-        for row in rows:
-            number = row.get('number')
-            refs = issue_blocker_refs(row, repo)
-            if not refs or _blocked_by_line_unparseable(row) or issue_scan_blocked(row):
-                continue
-            open_refs, unknown = issue_open_blockers(row, repo, ref_state, cache)
-            if open_refs or unknown:
-                continue
-            edit = ['gh', 'issue', 'edit', str(number), '--repo', repo, '--remove-label', 'blocked']
-            if not (_issue_label_names(row) - {'blocked'}) & _STALE_BLOCKED_KEEP_LABELS:
-                # No hold, state or claim label is left, so restore a state label or the issue is never scanned (#2087).
-                texts = [row.get('body') or '']
-                texts += [entry.get('body') or '' for entry in (row.get('comments') or []) if isinstance(entry, dict)]
-                state = 'ready-for-agent' if any(issue_scan_has_acceptance(text) for text in texts) else 'needs-triage'
-                edit += ['--add-label', state]
-            # Comment only after the label came off, so a failing edit does not comment every pass.
-            if act(edit) != 0:
-                bits.append('unblock_fail=%s' % number)
-                continue
-            names = ', '.join(_blocker_label(ref, repo) for ref in refs)
-            act(['gh', 'issue', 'comment', str(number), '--repo', repo, '--body',
-                 'fleet-watch removed the blocked label: every blocker is closed or merged (%s) (#1876).' % names])
-            bits.append('unblock=%s' % number)
-    return bits
 
 
 def work_order_settings(config, now=None):
@@ -8436,12 +8108,6 @@ IDLE_SEAT_QUIET_SECONDS = 20 * 60
 IDLE_SEAT_GRACE_SECONDS = 15 * 60
 IDLE_SEAT_STOP_QUIET_SECONDS = 5 * 60
 IDLE_SEAT_TEXT = 'fleet-watch: you look idle. Read your inbox (orca orchestration check), finish, then send worker_done.'
-
-
-def idle_seat_dispatches(state):
-    """Dispatch ids the idle seat pass flagged as finished or idle and not back at work (#1904, #1905)."""
-    book = (state or {}).get('idle_seat') or {}
-    return {did for did, rec in book.items() if isinstance(rec, dict) and not rec.get('busy')}
 
 
 def _idle_seat_ref(worker, repo_of, ref_state):
@@ -10583,7 +10249,7 @@ def fill_gap_notice(config, now, workers, log_bits, deferred):
     if cap is not None and MAX_WORKERS_REASON in deferred:
         return 'fill gap: %d of %d live, %d ready issue(s) not started (%s), at max_workers %d' % (
             fleet_live_count(workers), order[1], len(deferred), _deferred_reasons(deferred), cap)
-    started = sum(1 for bit in log_bits if bit.startswith(('issue_start=', 'rework_start=', 'supply_start=')))
+    started = sum(1 for bit in log_bits if bit.startswith(('issue_start=', 'rework_start=')))
     live = active_worker_count(workers) + started
     if live >= order[1]:
         return None
@@ -10615,7 +10281,7 @@ def _issue_scan_pass(
     start_detached=None, checks_lock_live=None, workflow_watch_prior=None,
     babysit_repos=None, repo_id_lookup=None, pick_fn=None, list_backlog=None, red_gates=None,
     issue_state=None,
-    deferred=None, list_claimed=None, count_open=None, list_blocked=None, ref_state=None,
+    deferred=None, list_claimed=None,
 ):
     """Start every eligible ready issue the host caps and the usage gate allow, and one rework worker per new failing review head."""
     notices = []
@@ -10905,10 +10571,6 @@ def _issue_scan_pass(
     if list_claimed is None:
         # A caller that injects the ready list (tests) gets no claimed list unless it injects one too.
         list_claimed = fetch_claimed_issues if list_issues is None else (lambda _repo: [])
-    if list_issues is not None:
-        # A caller that injects the ready list (tests) sees no open issue and no blocked issue unless it injects them (#1876).
-        count_open = count_open or (lambda _repo: 0)
-        list_blocked = list_blocked or (lambda _repo: [])
     if list_issues is None:
         list_issues = fetch_ready_issues
     if issue_state is None:
@@ -10942,9 +10604,6 @@ def _issue_scan_pass(
     candidates = []
     ready_queue_count = 0
     list_failed = False
-    ready_by_repo = {}
-    blocked_ready = []
-    in_flight_refs = set()
     for repo in repos:
         if deadline_hit(log_bits, 'issue_scan_deadline'):
             break
@@ -10953,12 +10612,10 @@ def _issue_scan_pass(
             log_bits.append('issue_scan_list_failed')
             list_failed = True
             continue
-        ready_by_repo[repo] = {r['number'] for r in issues if isinstance(r, dict) and issue_scan_eligible(r)}
         ready_queue_count += len(issues)
         for row in issues:
             live_ref = issue_live_ref(workers, row)
             if live_ref is not None:
-                in_flight_refs.add((repo, row['number']))
                 log_bits.append('issue_live=%d' % row['number'] + ('' if live_ref == row['number'] else ':ref=%d' % live_ref))
                 if live_ref != row['number'] and issue_scan_eligible(row) and not at_max_workers(config, workers):
                     deferred.append('live_ref')  # only the fill gap line: a bundle waiting is not a stuck start (#2104)
@@ -10966,12 +10623,10 @@ def _issue_scan_pass(
             if not issue_scan_eligible(row):
                 continue
             if issue_already_claimed(repo, row['number']):
-                in_flight_refs.add((repo, row['number']))
                 continue
             if repo not in listed:
                 listed[repo] = pr_fetch(repo)
             if open_pr_for_issue(listed[repo], row['number']):
-                in_flight_refs.add((repo, row['number']))
                 log_bits.append('issue_open_pr=%d' % row['number'])
                 continue
             restart = row['number'] in started.get(repo, [])
@@ -10980,14 +10635,11 @@ def _issue_scan_pass(
                 log_bits.append('issue_restart_skipped=%d:pr_list' % row['number'])
                 continue
             if restart and not started_is_stale(repo, row['number']):
-                in_flight_refs.add((repo, row['number']))
                 continue
             open_blockers, unknown_blockers = issue_open_blockers(row, repo, issue_state, blocker_states)
             if open_blockers or unknown_blockers:
-                # Not startable, so it leaves the ready count (#1788). A moving chain of these blocks supply below (#2132).
+                # Not startable, so it leaves the ready count (#1788).
                 ready_queue_count -= 1
-                if open_blockers and not unknown_blockers:
-                    blocked_ready.append((repo, row['number'], open_blockers))
                 if open_blockers:
                     log_bits.append('issue_blocked=%d:by=%s' % (
                         row['number'], ','.join(_blocker_label(ref, repo) for ref in open_blockers)))
@@ -11031,59 +10683,6 @@ def _issue_scan_pass(
     if supply_line:
         notices.append(supply_line)
 
-    def pr_list_for(repo):
-        if repo not in listed:
-            listed[repo] = pr_fetch(repo)
-        return listed[repo]
-
-    chain_active = {(r, row['number']) for r, row in candidates} | set(in_flight_refs)
-    for repo in repos:
-        for num in ready_by_repo.get(repo, ()):
-            if issue_has_live_dispatch(workers, num) or open_pr_for_issue(pr_list_for(repo), num):
-                chain_active.add((repo, num))
-    # Any open blocker ref that is itself live or in an open PR counts as the active head of a chain (#2132).
-    for _r, _num, blockers in blocked_ready:
-        for ref_repo, ref_num in blockers:
-            if (ref_repo, ref_num) in chain_active:
-                continue
-            if issue_has_live_dispatch(workers, ref_num) or (ref_repo in repos and open_pr_for_issue(pr_list_for(ref_repo), ref_num)):
-                chain_active.add((ref_repo, ref_num))
-    chained_refs = set()
-    changed = True
-    while changed:
-        changed = False
-        for r, num, blockers in blocked_ready:
-            if (r, num) in chained_refs:
-                continue
-            if all(ref in chain_active or ref in chained_refs or ref[1] in ready_by_repo.get(ref[0], ()) for ref in blockers) \
-                    and any(ref in chain_active or ref in chained_refs for ref in blockers):
-                chained_refs.add((r, num))
-                changed = True
-    if not list_failed:
-        # Saved here, not in try_supply: early returns below skip it and the next pass's early step reads this (#2132).
-        if chained_refs:
-            state['work_order_last_chain'] = len(chained_refs)
-        else:
-            state.pop('work_order_last_chain', None)
-
-    def try_supply(reserved):
-        if list_failed:
-            return 0
-        state['work_order_last_supply'] = len(candidates)  # the next pass's early supply step reads it (#1904)
-        if state.get('work_order_supply_first_at') == now:
-            # The early step of this pass already tried supply (#1904); a start there still takes a seat here.
-            log_bits.append('supply_ran_first')
-            return 1 if state.get('work_order_supply_at') == now else 0
-        bits, used = work_order_try_supply(
-            config, state, now, repos, len(candidates), host, admission, extra_starts, reserved, workers,
-            start_worker, pick_fn, persist_state, count_open,
-            lambda rs: clear_stale_blocked(rs, list_blocked, ref_state, act),
-            lambda rs: stale_claimed_issues(state, now, workers, list_claimed, rs, pr_list_for),
-            chained=len(chained_refs),
-        )
-        log_bits.extend(bits)
-        return used
-
     if refused and not remote_hosts:
         # Local admission refused and no other host exists: every ready issue is deferred, and elon hears the gap (#1778).
         for repo, row in candidates:
@@ -11094,15 +10693,10 @@ def _issue_scan_pass(
         log_bits.append('issue_scan_none')
         return notices, log_bits
     if not candidates:
-        supply_used = try_supply(0)
-        extra_starts += supply_used
-        if supply_used:
-            triage_bits, triage_used = ['triage_skip_supply'], 0  # the supply brief triages too (#1689)
-        else:
-            triage_bits, triage_used = ([], 0) if list_failed else issue_scan_try_triage(
-                config, state, now, repos, host, admission, extra_starts, workers,
-                start_worker, list_backlog, pick_fn, persist_state, notices,
-            )
+        triage_bits, triage_used = ([], 0) if list_failed else issue_scan_try_triage(
+            config, state, now, repos, host, admission, extra_starts, workers,
+            start_worker, list_backlog, pick_fn, persist_state, notices,
+        )
         log_bits.extend(triage_bits)
         no_work = None if list_failed else work_order_no_work_notice(config, state, now, workers, ready_queue_count)
         if no_work:
@@ -11130,8 +10724,6 @@ def _issue_scan_pass(
             defer_issue(state, now, repo, row['number'], 'host_cap', deferred, notices, log_bits, persist_state)
         return notices, log_bits
 
-    if not remote_hosts:
-        extra_starts += try_supply(len(candidates))
     lookup = repo_id_lookup or default_repo_id_lookup
     # The workers inventory is a snapshot from before this pass, so count this pass's starts per host.
     pass_starts = {}
@@ -13138,18 +12730,6 @@ def _main():
         swept = run_phase('sweep', lambda: orphan_terminal_sweep(config, now, rpc, sweep_hosts(config), workers), [])
         if swept:
             print('fleet-watch: closed %d orphan terminal(s): %s' % (len(swept), ' '.join(swept)))
-        notices += supply_done_notices(inv['messages'], workers, state)
-
-    def supply_first():
-        if not inventory_ok:
-            return []
-        try:
-            return issue_scan_supply_first(config, state, now, workers, persist_state=persist_scan_state, pr_fetch=fetch_once)
-        except Exception as error:
-            print('fleet-watch: early supply skipped: %s' % (repr(error),), file=sys.stderr)
-            return []
-
-    supply_first_log = run_phase('supply_first', supply_first, [])
 
     pass_phase('babysit')
     babysit_notices, babysit_lines, babysit_log = babysit_pass(
@@ -13271,8 +12851,6 @@ def _main():
         parts.append('nudge ' + ','.join(nudge_log))
     if idle_log:
         parts.append('idle ' + ','.join(idle_log))
-    if supply_first_log:
-        parts.append('supply ' + ','.join(supply_first_log))
     if babysit_log:
         parts.append('babysit ' + ','.join(babysit_log))
     if scan_log:

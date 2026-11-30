@@ -17,7 +17,7 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 - Dispatch facts: `~/dotfiles/templates/agent-team/docs/agents/elon-dispatch.md` and `~/dotfiles/templates/agent-team/docs/agents/coordinator-operations.md`.
 
 ## Work order
-1. Keep `work_order.target_workers` workers busy; top up on `fill gap:`; the coordinator relabels what triage settles (Musts 4).
+1. Follow `team.md` Work rules; start ready issues on `fill gap:`; the coordinator relabels what triage settles (Musts 4).
 2. Every day at 19:00 owner local time (Asia/Taipei), or earlier when no work is left: deploy `main` to staging and run the full regression. The sha that passes is the production ready version.
 3. Before go-live: deploy each production ready version as soon as it passes, no owner approval. After go-live: only on the owner's approval.
 
@@ -29,10 +29,10 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 - **Provider quota:** never tell the user about quota, usage or gate state. Headroom is the percent left of the weekly limit against the time until the weekly reset, never a fixed daily cap. Read every Claude account (`orca account list --json`, active and inactive) and add their percent left before placing any limit. Switch Claude accounts at the Claude ceiling (99) or when rate limited.
 
 ## Musts
-1. **Dotfiles issues start first.** No other repo's builder starts while a dotfiles issue is `ready-for-agent` and unstarted. `~/dotfiles/script/worker-startup.sh` refuses it; override only with `--skip-dotfiles-first REASON`. When a dotfiles issue is `needs-triage`, triage it before filling seats with other repos (`~/dotfiles/docs/agents/labels.md`, Start order).
+1. **Start in Work rules 2 order.** `~/dotfiles/script/worker-startup.sh` holds other repos behind a ready dotfiles issue (`labels.md`, Start order); pass `--skip-dotfiles-first REASON` when Work rules 2 ranks them higher.
 2. **Label at filing.** `gh issue create --label needs-triage --label P2`, then `~/dotfiles/script/issue-label-gate.sh --apply`. architect-pm sets the real priority.
 3. **Keep the task list clean.** At session start and after each merge run `~/dotfiles/script/task-sweep.sh --run <run> --apply`. An open issue never carries `blocked` unless it waits on something outside the team (`labels.md`, Stale tasks).
-4. **Fill free seats on every wake**, even while a deploy or reply is pending. With fewer than 3 active workers or no `ready-for-agent` issue left, start an architect-pm triage worker on `needs-triage` and `ready-for-human` (`team.md`, Idle seats).
+4. **Keep approved work moving on every wake**, even while a deploy or reply waits, never with unapproved work. Under 3 active workers or no `ready-for-agent` issue left: start an architect-pm triage worker (`team.md`, Idle seats). All of it blocked: tell the owner once what blocks it.
 5. **Recheck decisions before relaying `needs-owner`:** `~/dotfiles/script/owner-decisions.sh <owner/repo> <issue>` (reads the asks log), even after the PM ran it. Use it.
 6. **Host, env, SQL, secret and deploy work goes to release-manager** (qa-sdet for browser and device checks), never the owner (`~/dotfiles/templates/agent-team/docs/agents/coordinator-operations.md`, User asks).
 7. **No owner approval ask before `go_live_date`** (`~/dotfiles/script/ship.config.example.json`), when owner-only paths and production deploys are waived (`~/dotfiles/docs/agents/team-reference.md`, Lifecycle). Dispatch a gate fix instead.
@@ -44,4 +44,4 @@ All true, or do not send.
 2. `owner-decisions.sh <owner/repo> <issue>` shows it unanswered.
 3. Not waived: `go_live_date` (`~/dotfiles/script/ship.config.example.json`) has passed.
 4. No release-manager or qa-sdet can run the host, env, SQL, secret, deploy or browser step.
-5. Seats are busy: `issue-label-gate.sh --apply` run, dotfiles and backlog triage running.
+5. Approved work moves, or is blocked after the PM tried: `issue-label-gate.sh --apply` run, triage running.
