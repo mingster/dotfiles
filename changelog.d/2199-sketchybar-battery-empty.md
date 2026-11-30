@@ -1,0 +1,1 @@
+- `sketchybar/plugins/battery.sh`: a computer with no battery reading now exits quietly instead of erroring and showing a bare `%`. The empty check is quoted, the AC test uses POSIX `[ ]`, and the digit match uses `[0-9]` so it also works on Linux (#2199).
