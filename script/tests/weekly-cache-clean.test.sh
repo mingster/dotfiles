@@ -176,6 +176,42 @@ check 'dry run lists even when not due' has "would remove $pw/chromium-1200"
 setup; age_stamp 8; rc=0; bash "$script" > "$tmp/output" 2>&1 || rc=$?
 check 'no argument previews and removes nothing' test -d "$pw/chromium-1200" -a -d "$HOME/.npm/_npx/abc" -a ! -s "$tmp/npm.log"
 
+# remove() guard, called alone. A path that climbs out of _npx or the browser cache, a browser the scan did not choose,
+# and a link on the way down must all be refused, and the target must survive.
+rm_call() { rc=0; ( p=$1; set +e; set --; source "$script" >/dev/null; dry=0; stale_browsers=(${STALE:-}); remove "$p" ) > "$tmp/output" 2>&1 || rc=$?; }
+refused() { [ "$rc" -ne 0 ] && test -e "$1"; }
+setup; mkdir -p "$HOME/.npm/_npx/e"
+rm_call "$HOME/.npm/_npx/../_cacache"
+check 'G1 a .. path out of _npx is refused' refused "$HOME/.npm/_cacache"
+rm_call "$HOME/.npm/_npx/e/../../_cacache"
+check 'G1 a .. path inside _npx is refused' refused "$HOME/.npm/_cacache"
+rm_call "$pw/../ms-playwright/b"
+check 'G1 a .. path in the browser cache is refused' refused "$pw/b"
+mkdir -p "$tmp/outside2/x"; ln -s "$tmp/outside2" "$HOME/.npm/_npx/lnk"
+rm_call "$HOME/.npm/_npx/lnk/x"
+check 'G1 a link on the way down is refused' refused "$tmp/outside2/x"
+rm_call "$HOME/.npm/_npx/e"
+check 'G1 a plain _npx entry is still removed' test ! -e "$HOME/.npm/_npx/e"
+
+setup
+rm_call "$pw/chromium-1255"
+check 'G2 a browser the scan did not choose is refused' refused "$pw/chromium-1255"
+rm_call "$pw/ffmpeg-1000"
+check 'G2 a non browser folder is refused' refused "$pw/ffmpeg-1000"
+STALE="$pw/chromium-1200" rm_call "$pw/chromium-1200"
+check 'G2 a chosen stale browser is removed' test ! -e "$pw/chromium-1200"
+
+setup; mv "$pw" "$tmp/realpw0"; ln -s "$tmp/realpw0" "$pw"
+STALE="$pw/chromium-1200" rm_call "$pw/chromium-1200"
+check 'G3 remove() refuses inside a linked root' refused "$tmp/realpw0/chromium-1200"
+setup; age_stamp 8; mv "$HOME/.npm" "$tmp/realnpm"; ln -s "$tmp/realnpm" "$HOME/.npm"; clean
+check 'G3 a linked npm cache is not cleaned' test -d "$tmp/realnpm/_npx/abc" -a ! -s "$tmp/npm.log"
+check 'G3 a linked npm cache is reported' has "$HOME/.npm is a link"
+check 'G3 a linked npm cache keeps the stamp' old_stamp
+setup; age_stamp 8; mv "$pw" "$tmp/realpw"; ln -s "$tmp/realpw" "$pw"; clean
+check 'G3 a linked browser cache is not cleaned' test -d "$tmp/realpw/chromium-1200"
+check 'G3 a linked browser cache is reported' has "$pw is a link"
+
 clean --bogus
 check 'an unknown argument exits 2' test "$rc" -eq 2
 

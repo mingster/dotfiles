@@ -29,3 +29,7 @@ The bun cache is not part of this step. The daily round already handles it.
 
 Preview (the default), which removes nothing and ignores the stamp: `bash script/weekly-cache-clean.sh`.
 Only `--apply` removes.
+
+Delete guard: a removal is allowed only for `_npx` or something inside it, or for a stale browser folder the scan chose.
+A path with a `..` segment or a link on the way down is refused, and a cache folder that is itself a link is reported and
+skipped, not cleaned.

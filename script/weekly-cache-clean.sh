@@ -95,9 +95,32 @@ playwright_busy() {
 skipped=''
 failed=0
 skip() { echo "Skip $1: $2"; skipped="${skipped:+$skipped, }$1 skipped"; }
-remove() { # <path>: a real folder inside one of the two caches, never a link
-  case "$1" in "$npm_cache/_npx"|"$npm_cache/_npx"/?*|"$pw_cache"/?*) ;; *) return 1 ;; esac
-  if [ -L "$1" ]; then echo "kept link $1"; return 0; fi
+stale_browsers=() # full paths of the browser folders clean_playwright chose to remove: the only ones remove() accepts there
+# <path>: _npx or something strictly inside it, or a stale browser folder the scan chose. No "." or ".." segment, no link
+# on the way down from the cache root, never a linked root.
+remove() {
+  local root rel cur seg last s ok=0
+  case "$1" in */../*|*/..|*/./*|*/.|*//*) return 1 ;; esac
+  case "$1" in
+    "$npm_cache/_npx"|"$npm_cache/_npx"/?*) root=$npm_cache ;;
+    "$pw_cache"/?*)
+      for s in ${stale_browsers[@]+"${stale_browsers[@]}"}; do [ "$s" = "$1" ] && ok=1; done
+      [ "$ok" = 1 ] || return 1
+      root=$pw_cache ;;
+    *) return 1 ;;
+  esac
+  [ -L "$root" ] && return 1
+  rel=${1#"$root"/}; cur=$root
+  while [ -n "$rel" ]; do
+    seg=${rel%%/*}; cur=$cur/$seg
+    [ "$seg" = "$rel" ] && last=1 || last=0
+    if [ -L "$cur" ]; then
+      [ "$last" = 1 ] || return 1
+      echo "kept link $1"; return 0
+    fi
+    [ "$last" = 1 ] && break
+    rel=${rel#*/}
+  done
   [ -d "$1" ] || return 0
   if [ "$dry" = 1 ]; then echo "would remove $1 ($(du -sk "$1" 2>/dev/null | cut -f1) KB)"; return 0; fi
   echo "remove $1"
@@ -107,6 +130,7 @@ remove() { # <path>: a real folder inside one of the two caches, never a link
 clean_npm() {
   local who
   [ -d "$npm_cache" ] || return 0
+  [ ! -L "$npm_cache" ] || { skip npm "$npm_cache is a link"; return; }
   [ "$ps_ok" = 1 ] || { skip npm 'cannot list processes'; return; }
   if who=$(npm_busy); then skip npm "a process is running: $who"; return; fi
   if [ "$dry" = 1 ]; then
@@ -166,6 +190,7 @@ wanted_browsers() {
 clean_playwright() {
   local who wanted entry name
   [ -d "$pw_cache" ] || return 0
+  [ ! -L "$pw_cache" ] || { skip Playwright "$pw_cache is a link"; return; }
   [ "$ps_ok" = 1 ] || { skip Playwright 'cannot list processes'; return; }
   if who=$(playwright_busy); then skip Playwright "a process is running: $who"; return; fi
   wanted=$(wanted_browsers) || { skip Playwright "$(printf '%s\n' "$wanted" | tail -n 1)"; return; }
@@ -174,10 +199,13 @@ clean_playwright() {
     # Browser revision folders only. ffmpeg, MCP profiles and Playwright's own bookkeeping stay.
     [[ $name =~ ^(chromium|chromium_headless_shell|chromium_tip_of_tree|chromium_tip_of_tree_headless_shell|firefox|firefox_beta|webkit)(_[a-z0-9_.]+_special)?-[0-9]+$ ]] || continue
     if grep -qxF "$name" <<< "$wanted"; then echo "keep $entry"
-    else remove "$entry" || { echo "could not remove $entry"; failed=1; }
+    else stale_browsers+=("$entry"); remove "$entry" || { echo "could not remove $entry"; failed=1; }
     fi
   done
 }
+
+# Sourced by the tests to call remove() alone.
+[ "${BASH_SOURCE[0]}" = "$0" ] || return 0
 
 clean_npm
 clean_playwright
