@@ -4371,20 +4371,26 @@ def quiet_ready_reaper(config, state, now, rows, term_times, messages, rpc_call,
             mailed.add(_message_payload(m).get('dispatchId'))
     seen, notices = set(), []
     for w in rows or []:
-        if not isinstance(w, dict) or not w.get('dispatchId') or w.get('_host_read') is False:
+        if not isinstance(w, dict) or not w.get('dispatchId'):
             continue
         did = w['dispatchId']
+        if w.get('_host_read') is False:
+            if did in book:
+                seen.add(did)
+            continue
         if (w.get('_state') or _worker_state(w)) != 'ready' or not worker_row_is_live(w):
             continue
+        seen.add(did)
         handle = w.get('_host_terminal') or worker_terminal_handle(w)
         last = _normalize_terminal_time_ms((term_times or {}).get(handle)) if handle else None
         if last is None or release_held(state, did):
             continue
-        seen.add(did)
         entry = book.setdefault(did, {'at': now, 'last': last})
         if entry.get('reaped'):
             continue
-        if entry.get('started') or last != entry['last'] or did in mailed or handle in mailed:
+        # The resend's own typing moves the output time, so only output a minute after it counts.
+        moved = last > entry['resent_at'] + 60 if entry.get('resent_at') else last != entry['last']
+        if entry.get('started') or moved or did in mailed or handle in mailed:
             entry['started'] = True
             continue
         if not entry.get('resent_at'):
@@ -4402,7 +4408,7 @@ def quiet_ready_reaper(config, state, now, rows, term_times, messages, rpc_call,
             continue
         entry['reaped'] = True
         line = 'quiet_ready %s showed no output or mail in %d minutes after a resent brief: released, terminal %s%s' % (
-            did, (now - entry['at']) // 60, closed, _start_unknown_relabel(w, act))
+            did, (now - entry['resent_at']) // 60, closed, _start_unknown_relabel(w, act))
         log_fleet_watch(line)
         notices.append(Urgent(line))
     for did in list(book):

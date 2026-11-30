@@ -11,7 +11,7 @@ class QuietReadyReaper(Base):
         super().setUp()
         self.fleet = Fleet(briefs={'task_ctx_q': 'BRIEF TEXT'})
         self.released, self.edits, self.state = [], [], {}
-        self.last = {'term_q': NOW * 1000}
+        self.last = {'term_q': NOW}
 
     def reap(self, t, rows=None, messages=None):
         rows = rows if rows is not None else [local_row('ctx_q', state='ready', terminal='term_q',
@@ -43,26 +43,38 @@ class QuietReadyReaper(Base):
 
     def test_output_change_means_it_started_and_it_is_never_resent(self):
         self.reap(NOW)
-        self.last['term_q'] = (NOW + 60) * 1000
+        self.last['term_q'] = (NOW + 60)
         self.reap(NOW + 61)
         self.reap(NOW + 4000)
         self.assertEqual(self.fleet.sends(), [])
         self.assertEqual(self.released, [])
 
-    def test_output_after_the_resend_cancels_the_release(self):
+    def test_output_a_minute_after_the_resend_cancels_the_release(self):
         self.reap(NOW)
         self.reap(NOW + 300)
-        self.last['term_q'] = (NOW + 400) * 1000
+        self.last['term_q'] = (NOW + 361)
         self.assertEqual(self.reap(NOW + 4000), [])
         self.assertEqual(self.released, [])
+
+    def test_the_resends_own_typing_does_not_count_as_started(self):
+        self.reap(NOW)
+        self.reap(NOW + 300)
+        self.last['term_q'] = (NOW + 301)  # the brief and Enter echoed, nothing more
+        self.assertEqual(self.reap(NOW + 310), [])
+        notices = self.reap(NOW + 300 + 900)
+        self.assertEqual(self.released, ['ctx_q'])
+        self.assertIn('15 minutes after a resent brief', notices[0])
 
     def test_a_message_from_the_worker_means_it_started(self):
         mail = [{'type': 'status', 'from': 'term_q', 'payload': {}}]
         self.reap(NOW, messages=mail)
         self.reap(NOW + 4000, messages=mail)
         self.assertEqual(self.fleet.sends(), [])
+
+    def test_a_message_naming_the_dispatch_means_it_started(self):
         by_dispatch = [{'type': 'ask', 'from': 'x', 'payload': {'dispatchId': 'ctx_q'}}]
-        self.reap(NOW + 5000, messages=by_dispatch)
+        self.reap(NOW, messages=by_dispatch)
+        self.reap(NOW + 4000, messages=by_dispatch)
         self.assertEqual(self.fleet.sends(), [])
 
     def test_only_a_ready_live_row_is_watched(self):
@@ -87,6 +99,15 @@ class QuietReadyReaper(Base):
         self.assertEqual(self.fleet.sends(), [])
         self.fleet.fail.clear()
         self.reap(NOW + 360)
+        self.assertEqual(len(self.fleet.sends()), 1)
+
+    def test_a_pass_without_an_output_time_keeps_the_countdown(self):
+        self.reap(NOW)
+        saved = dict(self.last)
+        self.last.clear()
+        self.reap(NOW + 120)
+        self.last.update(saved)
+        self.reap(NOW + 300)
         self.assertEqual(len(self.fleet.sends()), 1)
 
     def test_a_row_that_left_the_list_is_forgotten(self):
