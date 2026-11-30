@@ -490,7 +490,6 @@ case15_statusline
 case25_mac_scripts_select_their_tests() {
   local out pair path test
   for pair in mac/bin/emptyTrash.sh:script/tests/empty-trash.test.sh \
-    mac/install_mongodb.sh:script/tests/install-mongodb.test.sh \
     mac/stowall:script/stowall.test.sh \
     script/secrets-pack.sh:script/tests/secrets-pack-unpack.test.sh; do
     path=${pair%%:*}; test=${pair#*:}

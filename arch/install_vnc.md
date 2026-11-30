@@ -14,7 +14,7 @@ sudo ufw allow 4000
 
 # install vnc on Wayland
 
-如果您在 Mac 上習慣使用 VNC Viewer（例如 RealVNC Viewer），在 KDE Plasma Wayland 環境下，最穩定且原生的解決方案是 Krfb。
+如果您在 Mac 上習慣使用 VNC Viewer，在 KDE Plasma Wayland 環境下，最穩定且原生的解決方案是 Krfb。
 Krfb 是 KDE 官方開發的桌面共享伺服器，它能解決您之前遇到的協定相容性問題。
 
 1. 安裝 Krfb
@@ -60,9 +60,9 @@ Wayland 權限：在連線時，KDE 可能會跳出一個視窗問你「是否�
 
 ```bash
 # to solve: Protocol error: bad desktop size 0x0
-#4. 調整 RealVNC 客戶端設定
+#4. 調整 VNC 客戶端設定
 #在某些情況下，客戶端的請求方式可能導致伺服器報錯：
-#在 RealVNC Viewer 中，進入連線的 Properties (內容) > Options。
+#在 VNC Viewer 中，進入連線的 Properties (內容) > Options。
 #確保將 Scaling 設定為 「Automatic」 或 「100%」。
 #嘗試將 Encryption 設定為 「Prefer off」，以排除加密握手導致的解析度回報異常。
 

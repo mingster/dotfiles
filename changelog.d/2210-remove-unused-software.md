@@ -1,0 +1,1 @@
+Removed unused software configs and installers (alacritty, wezterm, bspwm and the Linux desktop stack, lf, ranger, micro, nvim, gtk, zathura, and the mongodb, mysql, nginx, scriptisto, mullvad, qmk, r, singularity, texlive, zotero, vnc, dwm and KDE scripts) with their references in setup scripts, package lists and tests (#2210).

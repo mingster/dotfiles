@@ -144,18 +144,6 @@ sh "$HOME/dotfiles/script/install_java_dev.sh"
 bash "$HOME/dotfiles/script/install_claude.sh"
 bash "$HOME/dotfiles/script/install_zed.sh"
 
-echo ""
-echo -e "\033[1;35m alacritty \033[0m"
-echo ""
-
-#brew install --cask alacritty
-#if [ ! -d ${HOME}/.config/alacritty ]; then
-#    rm -rf ${HOME}/.config/alacritty
-#fi
-#ln -s $HOME/dotfiles/.config/alacritty $HOME/.config/
-#git clone https://github.com/catppuccin/alacritty.git $HOME/dotfiles/.config/alacritty/catppuccin
-
-
 # neovim — download pre-built tarball on x86_64; brew on arm64
 if [ "$(uname -m)" = "x86_64" ]; then
   if ! command -v nvim >/dev/null 2>&1; then
@@ -166,20 +154,6 @@ if [ "$(uname -m)" = "x86_64" ]; then
   fi
 else
   brew list nvim >/dev/null 2>&1 || brew install nvim
-fi
-ln -sfn $HOME/dotfiles/.config/nvim $HOME/.config/nvim
-
-# optional but recommended
-if [ ! -d ${HOME}/.local/share/nvim ]; then
-    mkdir -p ${HOME}/.local/share/nvim
-fi
-
-if [ ! -d ${HOME}/.local/state/nvim ]; then
-    mkdir -p ${HOME}/.local/state/nvim
-fi
-
-if [ ! -d ${HOME}/.cache/nvim ]; then
-    mkdir -p ${HOME}/.cache/nvim
 fi
 
 brew list tmux >/dev/null 2>&1 || brew install tmux  # https://www.joshmedeski.com/posts/manage-terminal-sessions-with-tmux/
@@ -211,7 +185,6 @@ fi
 mkdir -p "$HOME/Library/Application Support/lazygit"
 ln -sfn "$HOME/dotfiles/.config/lazygit/config.yml" "$HOME/Library/Application Support/lazygit/config.yml"
 ln -sfn $HOME/dotfiles/.config/tmux $HOME/.config/tmux
-ln -sfn $HOME/dotfiles/.config/lf $HOME/.config/lf
 ln -sfn $HOME/dotfiles/.config/lazygit $HOME/.config/lazygit
 
 # nano
@@ -228,7 +201,6 @@ fi
 # Install Skhd
 #brew install koekeishiya/formulae/skhd
 #ln -s $HOME/dotfiles/.config/yabai $HOME/.config/
-#ln -s $HOME/dotfiles/.config/sxhkd/skhdrc.mac $HOME/.skhdrc
 
 
 #brew install font-sf-pro

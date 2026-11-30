@@ -1,4 +1,3 @@
-alacritty
 ark
 base
 base-devel
@@ -46,7 +45,6 @@ plasma-workspace
 pnpm
 powertop
 qbittorrent
-rofi
 rsync
 smartmontools
 telegram-desktop

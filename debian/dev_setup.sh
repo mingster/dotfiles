@@ -115,21 +115,12 @@ simple() {
     echo -e "\033[1;35mSetting up directories and configs...\033[0m"
     echo ""
     
-    # create config directories
-    mkdir -p $HOME/.config/{nvim,ranger}
-    
     # append to .bashrc
     cat $HOME/dotfiles/config/bash/bashrc_additions >> $HOME/.bashrc
     
     # copy ranger config
     python3 $HOME/.local/bin/ranger-1.9.3/ranger.py --copy-config=all
 
-    # symlink configs
-    ln -s -f $HOME/dotfiles/config/nvim/* ~/.config/nvim/
-    ln -s -f $HOME/dotfiles/config/ranger/rifle.conf ~/.config/ranger/rifle.conf
-    ln -s -f $HOME/dotfiles/config/ranger/rc.conf ~/.config/ranger/rc.conf
-    ln -s -f $HOME/dotfiles/config/ranger/commands.py ~/.config/ranger/commands.py
-    
     # install neovim plugins
     # (it's necessary to do this three times to ensure everything installs correctly)
     $HOME/.local/bin/nvim.appimage --headless +PlugInstall +qall

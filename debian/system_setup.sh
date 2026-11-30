@@ -22,11 +22,11 @@ simple() {
     echo ""
 
     sudo apt install -y
-        xorg bspwm picom build-essential apt-transport-https software-properties-common \
-        make cmake polybar suckless-tools rofi pass lua5.4 \
-        network-manager xinput feh arandr zathura scrot \
+        xorg build-essential apt-transport-https software-properties-common \
+        make cmake suckless-tools pass lua5.4 \
+        network-manager xinput feh arandr scrot \
         syncthing htop alsa-utils pulseaudio libavcodec-extra qpdfview inkscape \
-        exfat-fuse libreoffice udiskie mpv lightdm xsecurelock psmisc brightnessctl \
+        exfat-fuse libreoffice udiskie mpv xsecurelock psmisc brightnessctl \
         zram-tools
 
     sudo apt install -y git ufw rsync unzip curl wget wput postgresql-client
@@ -45,12 +45,6 @@ simple() {
     sudo apt install -y micro
     micro -plugin install editorconfig
     micro -plugin install fzf
-
-    if [ ! -d ${HOME}/.config/micro ];
-    then
-        mkdir -p ${HOME}/.config/micro
-    fi
-    ln -s ~/dotfiles/.config/micro/bindings.json $HOME/.config/micro/
 
 
     # lazygit
@@ -108,56 +102,6 @@ simple() {
         echo ""
     fi
 
-    # rofi-pass
-    if ! command -v rofi-pass &> /dev/null; then
-        cd /tmp
-        wget https://github.com/carnager/rofi-pass/archive/master.zip
-        unzip master.zip
-        rm master.zip
-        cd rofi-pass-master
-        sudo make
-        mkdir -p ~/.config/rofi-pass
-        mv config.example ~/.config/rofi-pass/config
-        cd ..
-        sudo rm -rf rofi-pass-master
-        cd
-    else
-        echo ""
-        echo -e "\033[0;35mrofi-pass is already installed, skipping...\033[0m"
-        echo ""
-    fi
-
-    # rofi-power-menu
-    if ! command -v rofi-power-menu &> /dev/null; then
-        cd /tmp
-        wget https://raw.githubusercontent.com/jluttine/rofi-power-menu/master/rofi-power-menu
-        sudo mv rofi-power-menu /usr/local/bin
-        sudo chmod +x /usr/local/bin/rofi-power-menu
-        cd
-    else
-        echo ""
-        echo -e "\033[0;35mrofi-power-menu is already installed, skipping...\033[0m"
-        echo ""
-    fi
-
-    # wezterm
-    if ! command -v c &> /dev/null; then
-        curl -LO https://github.com/wez/wezterm/releases/download/20240203-110809-5046fc22/wezterm-20240203-110809-5046fc22.Ubuntu22.04.deb
-        sudo apt install -y ./wezterm-20240203-110809-5046fc22.Ubuntu22.04.deb
-
-        # Wez's Terminal Emulator
-        #curl -fsSL https://apt.fury.io/wez/gpg.key | sudo gpg --yes --dearmor -o /usr/share/keyrings/wezterm-fury.gpg
-        #echo 'deb [signed-by=/usr/share/keyrings/wezterm-fury.gpg] https://apt.fury.io/wez/ * *' | sudo tee /etc/apt/sources.list.d/wezterm.list
-
-        #curl -LO https://github.com/wez/wezterm/releases/download/20230408-112425-69ae8472/WezTerm-20230408-112425-69ae8472-Ubuntu20.04.AppImage
-        #chmod +x WezTerm-20230408-112425-69ae8472-Ubuntu20.04.AppImage
-        #mkdir -p $HOME/.local/bin
-        #mv ./WezTerm-20230408-112425-69ae8472-Ubuntu20.04.AppImage $HOME/.local/bin/wezterm
-    else
-        echo ""
-        echo -e "\033[0;35mWezTerm is already installed, skipping...\033[0m"
-        echo ""
-    fi
 
 
     # ----------------------------------------------------------------------------------------------
@@ -222,7 +166,6 @@ simple() {
     echo -e "\033[1;35mMaking sure configs and scripts are executable...\033[0m"
     echo ""
 
-    sudo chmod +x ~/dotfiles/.config/bspwm/bspwmrc
     sudo chmod +x ~/dotfiles/install_deb/*.sh
     sudo chmod +x ~/dotfiles/script/*.sh
 
@@ -241,28 +184,17 @@ simple() {
     echo ""
 
     # create missing directories and files
-    mkdir -p ~/.config/{bspwm,sxhkd,rofi,rofi-pass,gtkrc-2.0,gtk-3.0,zathura,lightdm}
-
-    ## index.theme
+        ## index.theme
     mkdir -p ~/.icons/default
     rm -rf ~/.icons/default/index.theme && cp ~/dotfiles/install_deb/index.theme ~/.icons/default/
 
     # symlinks
     ln -s -f ~/dotfiles/.config/.inputrc ~/.inputrc
-    ln -s -f ~/dotfiles/.config/gtk/.gtkrc-2.0 ~/.config/.gtkrc-2.0
-    cp ~/dotfiles/.config/gtk/settings.ini.sample ~/.config/gtk-3.0/settings.ini
     ln -s -f ~/dotfiles/.config/mimeapps.list ~/.config/mimeapps.list
-    ln -s -f ~/dotfiles/.config/bspwm/bspwmrc ~/.config/bspwm/bspwmrc
-    ln -s -f ~/dotfiles/.config/sxhkd/sxhkdrc ~/.config/sxhkd/sxhkdrc
-    ln -s -f ~/dotfiles/.config/wezterm ~/.config/wezterm
     ln -s -f ~/dotfiles/.config/kitty ~/.config/kitty
 
-    ln -s -f ~/dotfiles/config/rofi/oner.rasi ~/.config/rofi/oner.rasi
-    ln -s -f ~/dotfiles/config/rofi-pass/config ~/.config/rofi-pass/config
-    ln -s -f ~/dotfiles/config/zathura/zathurarc ~/.config/zathura/zathurarc
     ln -s -f ~/dotfiles/config/index.theme ~/.icons/default/index.theme
     sudo ln -s -f ~/dotfiles/config/index.theme /usr/share/icons/default/index.theme
-    sudo ln -s -f ~/dotfiles/config/lightdm/lightdm-gtk-greeter.conf /etc/lightdm/lightdm-gtk-greeter.conf
 
     case "$SHELL" in
         */zsh) ;;
@@ -273,8 +205,6 @@ simple() {
     esac
 
     ln -s -f ~/dotfiles/.config/tmux $HOME/.config/tmux
-    ln -s -f ~/dotfiles/.config/nvim $HOME/.config/nvim
-    ln -s -f ~/dotfiles/.config/lf $HOME/.config/lf
     ln -s -f ~/dotfiles/.config/lazygit $HOME/.config/lazygit
 
     bash "$HOME/dotfiles/script/setup-agent-skills.sh"

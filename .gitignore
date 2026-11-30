@@ -63,10 +63,6 @@ Temporary Items
 .apdisk
 *.rar
 *.tar
-.config/alacritty/catppuccin
-
-.config/nvim/lazy-lock.json
-
 .env
 
 ### AI / MCP — do not commit secrets ###
