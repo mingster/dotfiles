@@ -16,7 +16,7 @@ if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != --vendor-install ]; }; then
   exit 2
 fi
 DOTFILES="${DOTFILES:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)}"
-export PATH="$HOME/.local/bin:$HOME/.grok/bin:$PATH:${ASDF_DATA_DIR:-$HOME/.asdf}/shims"
+export PATH="$HOME/.local/bin:$HOME/.grok/bin:$HOME/.antigravity/antigravity/bin:$PATH:${ASDF_DATA_DIR:-$HOME/.asdf}/shims"
 # Keep vendor shell-profile edits out of tracked dotfiles, including symlinked
 # rc files. Snapshot the working copy, preserving any existing local changes.
 if [ "${1:-}" != --vendor-install ]; then
@@ -84,10 +84,10 @@ real_agy() { # prints the first agy on PATH that is not the repo wrapper dir
   return 1
 }
 if [ -z "$(real_agy || true)" ]; then
-  curl -fsSL https://antigravity.google/cli/install.sh | bash
+  curl -fsSL https://antigravity.google/cli/install.sh | bash || echo "install-agent-clis: agy installer failed" >&2
 fi
 if ! command -v grok >/dev/null 2>&1; then
-  curl -fsSL https://x.ai/cli/install.sh | bash
+  curl -fsSL https://x.ai/cli/install.sh | bash || echo "install-agent-clis: grok installer failed" >&2
 fi
 # Each CLI must run. Sign-in stays an owner action.
 failed=
@@ -95,8 +95,8 @@ agy_bin=$(real_agy || true)
 for tool in claude agy grok; do
   bin=$tool
   [ "$tool" = agy ] && bin=${agy_bin:-agy-not-found}
-  if "$bin" --version >/dev/null 2>&1; then
-    echo "install-agent-clis: $tool ok ($("$bin" --version 2>/dev/null | head -n 1))"
+  if version=$("$bin" --version 2>/dev/null); then
+    echo "install-agent-clis: $tool ok (${version%%$'\n'*})"
   else
     failed="$failed $tool"
   fi

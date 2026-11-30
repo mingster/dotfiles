@@ -197,6 +197,18 @@ check "present: no agy installer" "$(! grep -q 'antigravity.google' "$work/prese
 check "present: no grok installer for ~/.grok/bin grok" "$(! grep -q 'x.ai' "$work/present/calls"; echo $?)"
 check "present: grok version line" "$(grep -q 'grok ok (grok 2.0)' "$work/out"; echo $?)"
 
+# agy in ~/.antigravity/antigravity/bin (where its installer puts it) counts as present, and a
+# multi-line --version does not abort the script.
+new_cli_case "$work/agydir"
+mkdir -p "$work/agydir/home/.antigravity/antigravity/bin"
+printf '#!/usr/bin/env bash\nprintf "agy 3.0\\nbuild 9\\n"\n' > "$work/agydir/home/.antigravity/antigravity/bin/agy"
+chmod +x "$work/agydir/home/.antigravity/antigravity/bin/agy"
+run_cli "$work/agydir"
+check "agy dir: exits 0" "$ec"
+check "agy dir: no agy installer" "$(! grep -q 'antigravity.google' "$work/agydir/calls"; echo $?)"
+check "agy dir: first version line only" "$(grep -q '^install-agent-clis: agy ok (agy 3.0)$' "$work/out"; echo $?)"
+check "agy dir: grok line still printed" "$(grep -q 'grok ok' "$work/out"; echo $?)"
+
 # An installer leaves a tool that cannot run: exit non-zero and name it.
 new_cli_case "$work/brokengrok"
 mk_payload "$work/brokengrok" grok '$HOME/.grok/bin' 'exit 1'
