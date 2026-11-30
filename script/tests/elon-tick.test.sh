@@ -326,10 +326,18 @@ echo 2 > "$FX/real"
 expect 'W3 prints the real count' '[W3] 2 of 3 workers live (Orca lists 1) and 1 ready issue(s)'
 
 reset; echo 0 > "$FX/real"
-expect 'W3 real count below Orca rows' '[W3] 0 of 1 workers live (Orca lists 1) and no ready-for-agent issue'
+echo '[{"number":44,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]' > "$FX/gh-issue-o_proj.json"
+expect 'W3 real count below Orca rows' '[W3] 0 of 1 workers live (Orca lists 1) and 1 ready issue(s)'
 
 reset; touch "$FX/real.fail"; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
-expect 'W3 falls back to Orca rows when the real count is unreadable' '[W3] 1 of 3 workers live and no ready-for-agent issue'
+echo '[{"number":44,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]' > "$FX/gh-issue-o_proj.json"
+expect 'W3 falls back to Orca rows when the real count is unreadable' '[W3] 1 of 3 workers live and 1 ready issue(s)'
+
+# #2212: only approved work fills a seat. Free seats and no ready issue is not an action, and nothing asks for a planner.
+reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
+tick; [[ $out == "OK nothing to do" && $rc -eq 0 ]] || fail 'W3 free seats with no ready issue ask for nothing'
+[[ $out != *supply* ]] || fail 'W3 never asks for a supply planner'
+tests=$((tests + 1))
 
 reset; echo '[{"number":40,"title":"bug","body":"","labels":[{"name":"needs-triage"}]}]' > "$FX/gh-issue-o_proj.json"
 expect 'W4 triage queue' '[W4] o/proj has 1 needs-triage issue(s)'

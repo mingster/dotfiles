@@ -35,12 +35,12 @@ Every `ready-for-agent` issue carries one of these. fleet-watch ranks them in `i
 
 | Label | Meaning | Set by and when | What happens next |
 | ----- | ------- | --------------- | ----------------- |
-| `P0` | Outage, security hole, money loss, broken trunk, or any bug. Replaces `hotfix` and `incident`. | architect-pm at triage. `script/issue-labels-migrate.py` gives it to an issue that had `bug`, `hotfix` or `incident`, and drops its other P labels. | Starts first. `script/team-audit-metrics.ts` counts the P0 issues filed this month, and counts a PR titled or labeled `hotfix` as a bad merge. |
+| `P0` | Production down, security hole, wrong money amount, or broken trunk. Replaces `hotfix` and `incident`. | architect-pm at triage. `script/issue-labels-migrate.py` gives it to an issue that had `bug`, `hotfix` or `incident`, and drops its other P labels. | Starts first. `script/team-audit-metrics.ts` counts the P0 issues filed this month, and counts a PR titled or labeled `hotfix` as a bad merge. |
 | `P1` | Core workflow broken without a workaround, or a release blocking slice. | architect-pm at triage. | Starts after every `P0`. Counted by `script/team-audit-metrics.ts`. |
 | `P2` | Standard unit of work. The default. | architect-pm at triage. | Starts after `P1`. |
 | `P3` | Minor polish or cleanup. | architect-pm at triage. | Starts last. |
 
-A bug is always `P0`. There are no `bug` or `enhancement` labels. An issue with several P labels keeps the highest when `script/issue-labels-migrate.py` runs.
+A bug gets the P label of its impact, not `P0` by default (owner 2026-11-30, #2212). There are no `bug` or `enhancement` labels. An issue with several P labels keeps the highest when `script/issue-labels-migrate.py` runs.
 
 ## Routing (8)
 
@@ -91,7 +91,7 @@ Three labels show the state on the board in plain words. They are views of the s
 
 ## Start order
 
-Every dotfiles issue starts before any other repo's, except that `P0` and `bug` issues and red main or red gate fixers in any repo start first. Two places enforce it:
+The owner's order is Work rules 2 in `templates/agent-team/docs/agents/team.md`: the urgent exception, dotfiles `P0`, the project web go-live list (`P0` then `P1`), the project iOS go-live list, then the rest by priority, with other dotfiles issues ranked by their own P level (owner 2026-11-30, #2212). The scripts below do not read the go-live lists yet and still put dotfiles first in each tier; the coordinator passes `--skip-dotfiles-first REASON` when Work rules 2 ranks another issue higher. Two places enforce the script order:
 
 - fleet-watch orders its issue scan (`issue_scan_queue_key` in `script/fleet-watch.py`): a red main or red gate fix, then `P0` or `bug` issues in any repo, then the rest, dotfiles first in each group, then priority (`P0` first, no P label counts as `P2`), then size (`size:S`, no size label, `size:L`), then oldest first, then lowest number.
 - The coordinator's hand dispatch path enforces it too. A hand start claims its issue (`ready-for-agent` off, `status:進行中` on) before the worker starts. A brief that says `Refs: #n` with no repo claims in the repo of the start (its `--repo` or worktree), not in the directory the script runs from. `script/worker-startup.sh` (`refuse_before_dotfiles`) refuses a builder start whose brief `Refs` another repo while a dotfiles issue is `ready-for-agent` with no hold label and not in flight. A `ready-for-agent` dotfiles issue counts only when it has acceptance criteria in its body or a comment (`issue_scan_has_acceptance` in `script/fleet-watch.py`, #2047). One without them is dropped before the count, so it never holds other repos back. It follows the three tiers of the issue scan above (#1818): a start whose referenced issue sits in an earlier tier than the best waiting dotfiles issue (a main red or red gate fix, then a `P0` or `bug` issue, then the rest) is not refused. Rework briefs, verify briefs, non-builder roles and a brief with no explicit repo are not refused. A start takes the free seat, so a ready dotfiles issue plus a start request is the whole seat test. A dotfiles issue that cannot start does not hold the other repos back (#1778): when fleet-watch refused it on placement or a host cap in the last 15 minutes it is in `dotfiles_deferred` in the fleet-watch state file (`FLEET_WATCH_STATE`), and `refuse_before_dotfiles` does not count it as waiting. It counts again once a pass starts it or the record is older than 15 minutes. `--skip-dotfiles-first REASON` overrides it and logs the reason. A failed `gh` call lets the start go on with a warning. `script/tests/worker-startup.test.sh` covers it.

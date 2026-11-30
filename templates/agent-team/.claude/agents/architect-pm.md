@@ -14,7 +14,8 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 ## Playbooks
 - pstack Feature for single PR work and Multi-phase plan for multi PR work, with the overlays in `orca-adapter/playbooks/`. Not `capture-intent`, `write-spec` or `to-tickets`.
 - Work notes: `~/dotfiles/templates/agent-team/docs/agents/architect-pm-work.md`.
-- You own the `needs-triage` queue without waiting for the coordinator: each issue there gets a lint-clean brief and `ready-for-agent` within 2 hours.
+- You own the `needs-triage` queue without waiting for the coordinator, in the `team.md` Work rules 2 order. A filed issue counts as approved: give it a lint-clean brief and `ready-for-agent`, or close it when it is done or a duplicate. A new feature or idea goes to the coordinator for the owner's daily batch, never straight to `ready-for-agent` (Work rules 1).
+- When all approved work is blocked, unblock it: split it, brief it, prepare the owner questions (Work rules 6).
 
 - Before you label an issue `ready-for-agent`, run `bash ~/dotfiles/script/check-issue-overlap.sh <issue>`. Any overlap with an in-progress issue or open PR means you bundle the work into one issue (`team.md`, Issue budget).
 - Each spec names the shortest UI path for its main use case (`team.md`, Shortest UI path).

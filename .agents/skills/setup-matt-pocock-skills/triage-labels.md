@@ -31,12 +31,12 @@ Every `ready-for-agent` issue carries one of these. The default is `P2`.
 
 | Label | Meaning                                                                                   |
 | ----- | ----------------------------------------------------------------------------------------- |
-| `P0`  | Outage, security hole, money loss, broken trunk, or any bug. Replaces `hotfix` and `incident`. |
+| `P0`  | Production down, security hole, wrong money amount, or broken trunk. Replaces `hotfix` and `incident`. |
 | `P1`  | Core workflow broken without a workaround, or a release blocking slice.                   |
 | `P2`  | Standard unit of work.                                                                    |
 | `P3`  | Minor polish or cleanup.                                                                  |
 
-A bug is always `P0`. Triage gives every bug `P0`, and there are no `bug` or `enhancement` labels.
+A bug gets the P label of its impact, not `P0` by default. There are no `bug` or `enhancement` labels.
 
 ## Routing (8)
 

@@ -74,9 +74,8 @@ class IdleSeat(unittest.TestCase):
         self.assertIn('idle_stop=ctx_idle', bits)
         self.assertTrue(any('ctx_idle' in n and 'stopped' in n for n in notices), notices)
         self.assertFalse(fw.worker_row_is_live(fleet.w))
-        # Next pass: Orca may still list the row as live for a while; it no longer counts as a working seat.
-        self.assertEqual(fw.working_worker_count([worker()], fleet.state), 0)
-        self.assertEqual(fw.working_worker_count([worker(dispatch='ctx_other')], fleet.state), 1)
+        # Next pass: Orca may still list the row as live for a while; the book still marks it not busy.
+        self.assertFalse(fleet.state['idle_seat']['ctx_idle'].get('busy'))
         fleet.run(T + GRACE + 600, T + 5)
         self.assertEqual((len(fleet.sent()), len(fleet.stops())), (1, 1))
 
@@ -97,9 +96,9 @@ class IdleSeat(unittest.TestCase):
         fleet = Fleet('OPEN', unread=True)
         fleet.run(T, T - QUIET - 60)
         fleet.run(T + GRACE + 60, T + 5)
-        self.assertEqual(fw.working_worker_count([fleet.w], fleet.state), 0)
+        self.assertFalse(fleet.state['idle_seat']['ctx_idle'].get('busy'))
         fleet.run(T + GRACE + 600, T + GRACE + 590)  # it read its inbox and is working
-        self.assertEqual(fw.working_worker_count([fleet.w], fleet.state), 1)
+        self.assertTrue(fleet.state['idle_seat']['ctx_idle'].get('busy'))
         self.assertEqual(fleet.stops(), [])
 
     def test_idle_worker_with_open_issue_and_nothing_unread_is_left_alone(self):
@@ -114,7 +113,6 @@ class IdleSeat(unittest.TestCase):
             notices, bits = fleet.run(now, now - 30)  # its output keeps changing
             self.assertEqual((notices, bits), ([], []))
         self.assertEqual((fleet.calls, fleet.state.get('idle_seat')), ([], {}))
-        self.assertEqual(fw.working_worker_count([fleet.w], fleet.state), 1)
 
     def test_unknown_issue_state_or_no_output_time_is_not_finished(self):
         fleet = Fleet(None)
@@ -150,7 +148,7 @@ class IdleSeat(unittest.TestCase):
 
 
 class MainPass(unittest.TestCase):
-    def test_a_good_inventory_pass_runs_the_idle_seat_and_early_supply_steps(self):
+    def test_a_good_inventory_pass_runs_the_idle_seat_step(self):
         inventory = {'messages': [], 'workers': [worker()], 'alive': {'run_fixture': True}, 'leads': {}}
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / 'config.json'
@@ -165,14 +163,11 @@ class MainPass(unittest.TestCase):
                     patch.object(fw, 'pr_notices', return_value=[]), \
                     patch.object(fw, 'usage_notices', return_value=[]), \
                     patch.object(fw, 'deliver_notices', return_value=None), \
-                    patch.object(fw, 'idle_seat_pass', wraps=fw.idle_seat_pass) as idle, \
-                    patch.object(fw, 'issue_scan_supply_first', wraps=fw.issue_scan_supply_first) as early, \
-                    patch.object(fw, 'supply_done_notices', wraps=fw.supply_done_notices) as done:
+                    patch.object(fw, 'idle_seat_pass', wraps=fw.idle_seat_pass) as idle:
                 self.assertEqual(fw.main(), 0)
                 saved = json.loads(state.read_text())
-        self.assertEqual((idle.call_count, early.call_count, done.call_count), (1, 1, 1))
+        self.assertEqual(idle.call_count, 1)
         self.assertEqual(saved.get('idle_seat'), {})
-        self.assertEqual(saved.get('supply_done_seen'), [])
 
 
 if __name__ == '__main__':
