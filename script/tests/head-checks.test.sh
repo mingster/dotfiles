@@ -168,6 +168,18 @@ esac
         passed+=1; print('ok   tsc exit 137 twice reports Checks: INFRA (not a code FAIL)')
     else:
         failed+=1; print('FAIL tsc exit 137 twice',res_infra.returncode,attempts.read_text() if attempts.exists() else '',infra_receipt)
+    # #2148: a light-only host refusing a heavy step (heavy-gate exit 3) is Checks: SKIPPED (host), never FAIL.
+    comments.unlink(missing_ok=True)
+    refuse="printf '%s\\n' 'heavy-gate: refused: light-host is a light-only host and takes no heavy step (bun run build); push and let a heavy host run it' >&2; exit 3"
+    conf.write_text(refuse+'\n'); (repo/'code.txt').write_text('light host refusal\n'); git('add','.'); git('commit','-qm','light host refusal')
+    skip_head=git('rev-parse','HEAD'); env['GH_HEAD']=skip_head
+    res_skip=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+    skip_receipt=comments.read_text() if comments.exists() else ''
+    if (res_skip.returncode!=0 and skip_receipt.startswith('Checks: SKIPPED head='+skip_head) and skip_receipt.split(chr(10))[0].endswith(' (host)')
+            and 'Checks: FAIL' not in skip_receipt and 'Result: host refused' in skip_receipt):
+        passed+=1; print('ok   a light-only host refusal reports Checks: SKIPPED (host), not FAIL')
+    else:
+        failed+=1; print('FAIL light-only refusal',res_skip.returncode,skip_receipt)
     run('ref checks do not post',line('ref'),0,False)
     train_heads=base+','+env['GH_HEAD']
     train=subprocess.run(['bash',runner,'--repo',str(repo),'--ref',env['GH_HEAD'],'--base',base,'--config',str(conf),'--train-heads',train_heads],env=env,text=True,capture_output=True)

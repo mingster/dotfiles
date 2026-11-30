@@ -64,7 +64,7 @@ orphan_check_worktree() {
 # A non-login ssh run has a bare PATH; keep this line the same as in remote-heavy.sh.
 export PATH="$HOME/.bun/bin:$HOME/.asdf/shims:$PATH"
 repo="" pr="" ref="" sha="" worktree="" lock="" db_lock="" refused="" train_heads=""
-override="" changed="" explicit_base="" main_sha="" check_result="" gate_tool="" gate_text=""
+override="" changed="" explicit_base="" main_sha="" check_result="" gate_tool="" gate_text="" result_note=""
 usage() { echo "head-checks: $*" >&2; exit 1; }
 need_value() { echo "head-checks: $1 needs a value" >&2; exit 2; }
 # lock_acquire <dir>: take a lock directory. Returns 1 when held (a live pid, or no pid yet and younger than
@@ -142,7 +142,7 @@ finish() {
     gate_issue=$(cd "$repo" && printf '%s\n' "$gate_text" | python3 "$script_dir/red-gate.py" file --tool "$gate_tool" 2>/dev/null) || gate_issue=""
   fi
   {
-    printf 'Checks: %s head=%s%s%s\n\n' "$result" "$sha" "${main_sha:+ main=$main_sha}" "${train_heads:+ train-heads=$train_heads}"
+    printf 'Checks: %s head=%s%s%s%s\n\n' "$result" "$sha" "${main_sha:+ main=$main_sha}" "${train_heads:+ train-heads=$train_heads}" "$result_note"
     [ -z "$gate_issue" ] || printf 'blocked by red gate #%s (%s)\n\n' "$gate_issue" "$gate_tool"
     if [ -n "$changed" ]; then
       unchecked_paths=$(logsed -n 's/^UNCHECKED: //p' "$changed.unchecked" 2>/dev/null | sort -u | paste -sd ',' - | sed 's/,/, /g')
@@ -686,6 +686,13 @@ while IFS= read -r command || [ -n "$command" ]; do
           rm -f "$output"
           exit 1
         fi
+      fi
+      # A light-only host refuses a heavy step (heavy-gate exit 3): the step never ran, so this host gave no verdict (#2148).
+      if [ "$status" -eq 3 ] && grep -q '^heavy-gate: refused: .* is a light-only host' "$output"; then
+        check_result=SKIPPED; result_note=" (host)"
+        printf 'Result: host refused; this host is light-only and took no heavy step, so the step did not run. Not a verdict on the code; the CI head-checks job or a heavy host decides.\nDuration: %ss\n' "$((SECONDS - started))" >> "$log"
+        rm -f "$output"
+        exit 1
       fi
       # A gate tool that says `infra: <tool>: <reason>` (or the database preflight's `infra: <reason>`) broke
       # on its own: not a verdict on the code, and every worker meets it until one fixer repairs it.
