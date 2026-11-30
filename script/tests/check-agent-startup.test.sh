@@ -13,7 +13,8 @@ mkdir -p "$HOME/.gemini/config/rules" "$tmp/bin"
 export OSTYPE=linux-gnu
 printf '#!/bin/sh\nexit 0\n' >"$tmp/bin/agy"
 chmod +x "$tmp/bin/agy"
-export PATH="$tmp/bin:$(dirname "$python_bin"):/usr/bin:/bin"
+python_dir="$(dirname "$python_bin")"
+export PATH="$tmp/bin:$python_dir:/usr/bin:/bin"
 export DOTFILES="$root"
 
 if bash "$root/script/check-agent-startup.sh" >"$tmp/out" 2>&1; then
@@ -57,7 +58,8 @@ printf '#!/bin/sh\nexit 0\n' >"$home2/bin/agy"
 chmod +x "$home2/bin/agy"
 (
   export HOME="$home2" OSTYPE=linux-gnu
-  export PATH="$home2/bin:$(dirname "$python_bin"):/usr/bin:/bin"
+  python_dir="$(dirname "$python_bin")"
+  export PATH="$home2/bin:$python_dir:/usr/bin:/bin"
   unset DOTFILES
   bash "$root/script/setup-antigravity.sh" >/dev/null
   bash "$root/script/check-agent-startup.sh"
@@ -88,7 +90,8 @@ printf '#!/bin/sh\nexit 0\n' >"$home4/bin/agy"
 chmod +x "$home4/bin/agy"
 if (
   export HOME="$home4" OSTYPE=linux-gnu
-  export PATH="$home4/bin:$(dirname "$python_bin"):/usr/bin:/bin"
+  python_dir="$(dirname "$python_bin")"
+  export PATH="$home4/bin:$python_dir:/usr/bin:/bin"
   unset DOTFILES
   bash "$root/script/check-agent-startup.sh"
 ) >"$tmp/miss-out" 2>&1; then
