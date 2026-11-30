@@ -77,5 +77,21 @@ grep -q 'template-managed file drifted: docs/agents/team.md' "$TMP/out" && ok "f
 git -C "$DF" checkout -q "$X"
 rc=0; check --pinned || rc=$?; expect "no pin falls back to the current check (passes at X)" 0 "$rc"
 
+# The pinned child gets the repo as its history repo and the extracted copy as DOTFILES (#2192).
+git -C "$DF" checkout -q main
+# shellcheck disable=SC2016
+printf '%s\n' '#!/usr/bin/env bash' 'echo "HISTORY_REPO=$AGENT_TEAM_HISTORY_REPO"' 'echo "HISTORY_REV=$AGENT_TEAM_HISTORY_REV"' \
+  'echo "CHILD_DOTFILES=$DOTFILES"' 'echo "CHILD_SCRIPT=$0"' >"$DF/script/agent-team.sh"
+git_q "$DF" commit -qam stub
+Z=$(git -C "$DF" rev-parse HEAD)
+cp "$ROOT/script/agent-team.sh" "$DF/script/agent-team.sh"
+printf '%s\n' "$Z" >"$PROJ/.claude/agent-team-pin"
+rc=0; check --pinned || rc=$?; expect "pinned check runs the child at the pin" 0 "$rc"
+child=$(sed -n 's/^CHILD_DOTFILES=//p' "$TMP/out")
+grep -qxF "HISTORY_REPO=$DF" "$TMP/out" && ok "child history repo is the repo path" || { bad "child history repo is the repo path"; cat "$TMP/out"; }
+grep -qxF "HISTORY_REV=$Z" "$TMP/out" && ok "child history rev is the pin" || bad "child history rev is the pin"
+[ -n "$child" ] && [ "$child" != "$DF" ] && grep -qxF "CHILD_SCRIPT=$child/script/agent-team.sh" "$TMP/out" \
+  && ok "child DOTFILES is the extracted copy" || { bad "child DOTFILES is the extracted copy"; cat "$TMP/out"; }
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
