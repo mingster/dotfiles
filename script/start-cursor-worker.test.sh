@@ -12,7 +12,8 @@ python_bin=$(PATH="$path_no_asdf" type -P python3)
 [ -x "$python_bin" ] || { echo "missing python3" >&2; exit 1; }
 mkdir -p "$tmp/home" "$tmp/bin"
 export HOME="$tmp/home" DOTFILES="$root" CURSOR_TEST_LOG="$tmp/calls" ORCA_CLI_COMMAND="$tmp/bin/orca"
-export PATH="$tmp/bin:$(dirname "$python_bin"):/usr/bin:/bin"
+PATH="$tmp/bin:$(dirname "$python_bin"):/usr/bin:/bin"
+export PATH
 export USAGE_GATE_CLI="$tmp/gate.py"
 printf 'import sys\nsys.exit(0)\n' > "$USAGE_GATE_CLI"
 cat > "$ORCA_CLI_COMMAND" <<'STUB'

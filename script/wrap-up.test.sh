@@ -209,10 +209,10 @@ bash "$here/wrap-up.sh" --dry-run > "$tmp/output"
 test ! -e "$HOME/.orca/presets.json"
 bash "$here/wrap-up.sh" --apply > "$tmp/output"
 cmp "$HOME/.orca/presets.json" .orca/presets.json
-if ls "$HOME/.orca" | grep -q 'presets.json.bak'; then echo 'unexpected backup on first install'; exit 1; fi
+if compgen -G "$HOME/.orca/presets.json.bak*" >/dev/null; then echo 'unexpected backup on first install'; exit 1; fi
 echo 'ok clean main update installs the merged preset'
 bash "$here/wrap-up.sh" --apply > "$tmp/output"
-if ls "$HOME/.orca" | grep -q 'presets.json.bak'; then echo 'unexpected backup on rerun'; exit 1; fi
+if compgen -G "$HOME/.orca/presets.json.bak*" >/dev/null; then echo 'unexpected backup on rerun'; exit 1; fi
 echo 'ok rerun leaves an identical preset alone'
 rm -f "$HOME/.orca/presets.json" # the install is a symlink; writing through it would change the source too
 echo '{"local":true}' > "$HOME/.orca/presets.json"
@@ -352,6 +352,7 @@ chmod +x "$tmp/bin/orca-real"
 export ORCA_CLI_COMMAND="$tmp/bin/orca-real"
 rt() { printf '{"handle":"%s","title":"%s","worktreePath":"/nowhere/%s","connected":true,"writable":true,"agentIdentity":%s,"lastOutputAt":1}' "$1" "$3" "$2" "${4:-null}"; }
 rw() { printf '{"agentTerminalHandle":null,"dispatchId":"d-%s-%s","dispatchStatus":"%s","projection":{"workspace":{"id":"repo-1::/nowhere/%s"}}}' "$1" "$3" "$2" "$1"; }
+# shellcheck disable=SC2088 # the quoted tilde is literal terminal cwd text that wrap-up must parse, not a path to expand
 echo "[$(rt t-own p-own x),$(rt t-shell p-rel '~/p-rel'),$(rt t-pane p-rel 'worker-pane.sh d-p-rel-a'),$(rt t-agent p-rel claude '"claude"'),$(rt t-mixed p-mix '~/p-mix'),$(rt t-none p-none '~/p-none'),$(rt t-lead lead-x '~/lead-x'),$(rt t-late p-late '~/p-late')]" > "$fake/terminals"
 echo "[$(rw p-own released a),$(rw p-rel released a),$(rw p-rel failed b),$(rw p-mix released a)]" > "$fake/workers1"
 echo "[$(rw p-mix dispatched b),$(rw lead-x completed a)]" > "$fake/workers2"
@@ -454,7 +455,8 @@ export WRAP_UP_STATE_DIR="${WRAP_UP_STATE_DIR:-$HOME/.local/state/agent-team}-re
 exec sh -c "$*"
 FAKE
 chmod +x "$tmp/bin/fake-ssh"
-export WRAP_UP_FLEET_SSH="$tmp/bin/fake-ssh" FAKE_SSH_LOG="$tmp/ssh.log" DOTFILES_DIR="$(cd "$here/.." && pwd)"
+DOTFILES_DIR="$(cd "$here/.." && pwd)"
+export WRAP_UP_FLEET_SSH="$tmp/bin/fake-ssh" FAKE_SSH_LOG="$tmp/ssh.log" DOTFILES_DIR
 : > "$FAKE_SSH_LOG"
 printf '{"hosts":[{"host":"down","repo_dir":"~/nowhere"},{"host":"alpha","repo_dir":"%s"}]}\n' "$tmp/rrepo" > "$tmp/fleet.json"
 export WRAP_UP_FLEET_CONFIG="$tmp/fleet.json"
