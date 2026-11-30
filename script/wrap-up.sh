@@ -211,10 +211,13 @@ daily_extras() {
   done
   # Node versions outside the keep set (#2218): one line per version kept or uninstalled; skipped when asdf is missing.
   local node_args=() node_out node_rc=0 r
+  limit=$((left - (SECONDS - t0) - 10)); [ "$limit" -le "${WRAP_UP_DAILY_TOOL_TIMEOUT:-120}" ] || limit=${WRAP_UP_DAILY_TOOL_TIMEOUT:-120}
   for r in ${daily_repos[@]+"${daily_repos[@]}"}; do node_args+=(--repo "$r"); done
   [ "${scheduled_dry:-0}" != 1 ] || node_args+=(--dry-run)
-  if [ -x "$here/prune-node-versions.sh" ]; then
-    node_out=$(run_limited "${WRAP_UP_DAILY_TOOL_TIMEOUT:-120}" "$here/prune-node-versions.sh" ${node_args[@]+"${node_args[@]}"} 2>&1) || node_rc=$?
+  if [ ! -x "$here/prune-node-versions.sh" ]; then :
+  elif [ "$limit" -lt 10 ]; then daily_say 'Skip node prune: round budget spent'
+  else
+    node_out=$(run_limited "$limit" "$here/prune-node-versions.sh" ${node_args[@]+"${node_args[@]}"} 2>&1) || node_rc=$?
     while IFS= read -r f; do [ -z "$f" ] || daily_say "node: $f"; done <<< "$node_out"
     [ "$node_rc" -eq 0 ] || fail="${fail:+$fail, }prune-node-versions exit $node_rc"
   fi

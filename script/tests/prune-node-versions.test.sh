@@ -49,5 +49,14 @@ echo 'nodejs 22' > "$tmp/b/.tool-versions"
 [ "$(run --keep-set --repo "$tmp/b" | paste -sd' ' -)" = '22.11.0 22.12.0' ]; check 'prefix pin 22 resolves to 22.12.0 and its previous' $?
 mkdir "$tmp/empty"; mk "$tmp/empty/r"; : > "$tmp/log"
 out=$(run --repo "$tmp/empty/r"); { [ ! -s "$tmp/log" ] && printf '%s\n' "$out" | grep -q 'no node pin'; }; check 'no pin anywhere: nothing is uninstalled' $?
+# A pin committed before its install keeps the highest installed version below it (the pin-bump window).
+FAKE_NODES='26.13.0 26.13.1'; echo 'nodejs 26.13.2' > "$tmp/b/.tool-versions"; : > "$tmp/log"
+run --repo "$tmp/b" >/dev/null; [ ! -s "$tmp/log" ] || [ "$(cat "$tmp/log")" = 26.13.0 ]; check 'uninstalled pin keeps the highest version below it' $?
+[ "$(run --keep-set --repo "$tmp/b")" = 26.13.1 ]; check 'uninstalled pin: keep set is 26.13.1' $?
+# The daily automation PATH has the stock macOS sort, which rejects -V: a fake sort that does so must not matter.
+printf '#!/usr/bin/env bash\nfor a in "$@"; do case "$a" in *V*) echo "sort: illegal option -V" >&2; exit 2;; esac; done\nexec /usr/bin/sort "$@"\n' > "$tmp/bin/sort"; chmod +x "$tmp/bin/sort"
+FAKE_NODES='16.0.0 18.20.0 20.18.0'; echo 'nodejs 20.18.0' > "$tmp/b/.tool-versions"; : > "$tmp/log"; run --repo "$tmp/b" >/dev/null
+[ "$(cat "$tmp/log")" = 16.0.0 ]; check 'works when sort rejects -V' $?
+rm -f "$tmp/bin/sort"
 [ "$fail" = 0 ] || { echo "$fail failed"; exit 1; }
 echo "all $pass passed"

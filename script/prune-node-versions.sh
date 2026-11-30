@@ -5,6 +5,8 @@
 # touched, so a system or brew node is never removed.
 # Usage: prune-node-versions.sh [--dry-run] [--keep-set] [--repo <path>]...   (no --repo: the repo of the current directory)
 set -euo pipefail
+# Version order without sort -V, which the stock macOS sort lacks (the daily automation PATH uses it).
+vsort() { sort -t. -k1,1n -k2,2n -k3,3n -u; }
 dry=0; list_only=0; repos=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -17,7 +19,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 if ! command -v asdf >/dev/null 2>&1; then echo 'prune-node-versions: skipped, asdf is not installed'; exit 0; fi
-installed=$(asdf list nodejs 2>/dev/null | sed 's/^[ *]*//; s/[ ]*$//' | grep -E '^[0-9]+(\.[0-9]+)*$' | sort -V || true)
+installed=$(asdf list nodejs 2>/dev/null | sed 's/^[ *]*//; s/[ ]*$//' | grep -E '^[0-9]+(\.[0-9]+)*$' | vsort || true)
 if [ -z "$installed" ]; then echo 'prune-node-versions: skipped, no asdf node versions installed'; exit 0; fi
 [ "${#repos[@]}" -gt 0 ] || repos=("$(git rev-parse --show-toplevel 2>/dev/null || pwd)")
 
@@ -29,7 +31,7 @@ for r in "${repos[@]}"; do
 done
 pins=$(for f in "${files[@]}"; do
   [ -f "$f" ] && awk '$1 == "nodejs" { for (i = 2; i <= NF; i++) print $i }' "$f"
-done | sort -uV || true)
+done | grep -E '^[0-9]+(\.[0-9]+)*$' | vsort || true)
 
 # No pin found anywhere means the repo list is wrong or empty: removing everything would be a mistake.
 if [ -z "$pins" ]; then echo 'prune-node-versions: skipped, no node pin found in any project'; exit 0; fi
@@ -39,9 +41,9 @@ while IFS= read -r p; do
   [ -n "$p" ] || continue
   # A pin may be a prefix such as 22: it means the highest installed 22.x.
   pin=$(printf '%s\n' "$installed" | awk -v p="$p" '$0 == p || index($0, p ".") == 1' | tail -n 1)
-  [ -n "$pin" ] || continue
-  mark "$pin" pinned
-  prev=$({ printf '%s\n' "$installed"; printf '%s\n' "$pin"; } | sort -uV | awk -v p="$pin" '$0 == p { print last; exit } { last = $0 }')
+  # A pin committed before its install (a pin bump) still keeps the highest installed version below it.
+  if [ -n "$pin" ]; then mark "$pin" pinned; else pin=$p; fi
+  prev=$({ printf '%s\n' "$installed"; printf '%s\n' "$pin"; } | vsort | awk -v p="$pin" '$0 == p { print last; exit } { last = $0 }')
   [ -z "$prev" ] || mark "$prev" "previous pin of $pin"
 done <<< "$pins"
 procs=$(ps -axo command= 2>/dev/null || true)
@@ -49,7 +51,7 @@ while IFS= read -r v; do
   if printf '%s\n' "$procs" | grep -qF "/installs/nodejs/$v/"; then mark "$v" 'used by a running process'; fi
 done <<< "$installed"
 
-if [ "$list_only" = 1 ]; then cut -f1 "$keep" | sort -uV; exit 0; fi
+if [ "$list_only" = 1 ]; then cut -f1 "$keep" | vsort; exit 0; fi
 rc=0
 while IFS= read -r v; do
   if why=$(awk -F'\t' -v v="$v" '$1 == v { print $2 }' "$keep" | paste -sd, - | grep .); then

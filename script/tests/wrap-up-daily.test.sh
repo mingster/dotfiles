@@ -484,6 +484,11 @@ bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1 || true
 check 'daily round uninstalls the node version outside the keep set' grep -Fxq 18.20.0 "$tmp/asdf-uninstalled.log"
 check 'daily round uninstalls only that version' test "$(wc -l < "$tmp/asdf-uninstalled.log" | tr -d ' ')" = 1
 check 'daily round logs the kept node version' grep -Fq 'node: keep 22.12.0 (pinned)' "$tmp/round-detail.log"
+# The prune honors the round budget like the cleaners: no time left, no uninstall.
+rm -f "$tmp/asdf-uninstalled.log"
+WRAP_UP_SCHEDULED_ROUND_LIMIT=5 bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1 || true
+check 'node prune is skipped when the round budget is spent' grep -Fq 'Skip node prune: round budget spent' "$tmp/round-detail.log"
+check 'node prune skipped on budget uninstalls nothing' bash -c '! test -e "$1"' _ "$tmp/asdf-uninstalled.log"
 rm -f "$tmp/asdf-nodes" "$tmp/p/.tool-versions" "$tmp/asdf-uninstalled.log"
 
 printf '%s tests passed; %s failed\n' "$passed" "$failed"
