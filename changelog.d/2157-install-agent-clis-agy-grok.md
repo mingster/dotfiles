@@ -1,1 +1,1 @@
-- `install-agent-clis.sh` now installs a real `agy` when only the `bin/agy` wrapper exists, installs `grok`, and exits 1 naming any CLI that fails `--version`. (#2157)
+- `install-agent-clis.sh` installs `claude`, `agy` and `grok` independently (a failed installer no longer stops the others), restores a real `agy` when only the `bin/agy` wrapper is left, checks `agy` without the SSH variables, and exits 1 naming every CLI that still fails `--version`. (#2157)

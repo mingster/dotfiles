@@ -2,8 +2,8 @@
 # install-agent-clis.sh tests. Usage (#1588): --help and bad arguments install nothing and touch no rc file.
 # Rc handling (#1542): a tracked rc is restored after a vendor append, an unexpected tracked edit fails,
 # an untracked rc is reported, and install_claude.sh skips the installer when claude is already on PATH.
-# Real agy detection, grok install and the final --version check (#2157) use new_cli_case below.
-# Each case has a temp HOME, a temp git checkout as DOTFILES and stub curl/agy/grok (claude is added by
+# Real agy detection, grok install, independent installs and the final --version check (#2157)
+# use new_cli_case below.
 # the installer payload, or put on PATH only for the already-installed case). No network.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
@@ -56,8 +56,9 @@ check "--help with more arguments exits 2" "$([[ $ec == 2 ]]; echo $?)"
 # the installer runs as the vendor installer.
 new_case() { # <case dir>
   local d=$1
-  mkdir -p "$d/bin" "$d/home" "$d/dotfiles/script"
+  mkdir -p "$d/bin" "$d/home" "$d/dotfiles/script" "$d/dotfiles/bin"
   cp "$root/script/install_claude.sh" "$d/dotfiles/script/"
+  cp "$root/bin/agy" "$d/dotfiles/bin/agy"
   printf 'original\n' > "$d/dotfiles/.zshrc"
   git -C "$d/dotfiles" init -q
   git -C "$d/dotfiles" add .zshrc
@@ -222,5 +223,47 @@ run_cli "$work/brokenagy"
 check "broken agy: exits non-zero" "$([[ $ec != 0 ]]; echo $?)"
 check "broken agy: names agy only" \
   "$(grep -q '^install-agent-clis: not runnable after install: agy$' "$work/err"; echo $?)"
+
+# The claude installer fails: agy and grok still install and print a version; claude is named.
+new_cli_case "$work/brokenclaude"
+printf 'exit 1\n' > "$work/brokenclaude/payload.claude"
+run_cli "$work/brokenclaude"
+check "broken claude: exits non-zero" "$([[ $ec != 0 ]]; echo $?)"
+check "broken claude: agy installer ran" "$(grep -q 'antigravity.google' "$work/brokenclaude/calls"; echo $?)"
+check "broken claude: grok installer ran" "$(grep -q 'x.ai/cli/install.sh' "$work/brokenclaude/calls"; echo $?)"
+for tool in agy grok; do
+  check "broken claude: $tool version line" "$(grep -q "^install-agent-clis: $tool ok ($tool 1.0)" "$work/out"; echo $?)"
+done
+check "broken claude: names claude only" \
+  "$(grep -q '^install-agent-clis: not runnable after install: claude$' "$work/err"; echo $?)"
+
+# The agy download fails (curl exits non-zero) and grok's installed tool cannot run: grok is still
+# installed and both are named.
+new_cli_case "$work/twofail"
+sed -i.bak 's|\*antigravity.google\*) cat .*|*antigravity.google*) exit 22 ;;|' "$work/twofail/bin/curl"
+mk_payload "$work/twofail" grok '$HOME/.grok/bin' 'exit 1'
+run_cli "$work/twofail"
+check "two fail: exits non-zero" "$([[ $ec != 0 ]]; echo $?)"
+check "two fail: reports the agy installer failure" \
+  "$(grep -q '^install-agent-clis: agy installer failed$' "$work/err"; echo $?)"
+check "two fail: grok installer ran" "$(grep -q 'x.ai/cli/install.sh' "$work/twofail/calls"; echo $?)"
+check "two fail: claude version line" "$(grep -q '^install-agent-clis: claude ok (claude 1.0)' "$work/out"; echo $?)"
+check "two fail: names agy and grok" \
+  "$(grep -q '^install-agent-clis: not runnable after install: agy grok$' "$work/err"; echo $?)"
+
+# Run with the SSH variables set: agy (its version check and its installer) never sees them.
+# The installed stub agy fails when any is set, and the installer payload records what it saw.
+new_cli_case "$work/ssh"
+cat > "$work/ssh/payload.agy" <<'PAYLOAD'
+echo "installer ssh=${SSH_CONNECTION-unset},${SSH_TTY-unset},${SSH_CLIENT-unset}" >> "$HOME/ssh-seen"
+mkdir -p "$HOME/.local/bin"
+printf '#!/usr/bin/env bash\necho "agy ssh=${SSH_CONNECTION-unset},${SSH_TTY-unset},${SSH_CLIENT-unset}" >> "$HOME/ssh-seen"\n[ -z "${SSH_CONNECTION-}${SSH_TTY-}${SSH_CLIENT-}" ] || exit 1\necho agy 1.0\n' > "$HOME/.local/bin/agy"
+chmod +x "$HOME/.local/bin/agy"
+PAYLOAD
+SSH_CONNECTION='10.0.0.1 1 10.0.0.2 22' SSH_TTY=/dev/ttys009 SSH_CLIENT='10.0.0.1 1 22' run_cli "$work/ssh"
+check "ssh: exits 0" "$ec"
+check "ssh: agy version line" "$(grep -q '^install-agent-clis: agy ok (agy 1.0)' "$work/out"; echo $?)"
+check "ssh: installer and agy saw no SSH variables" \
+  "$([[ $(sort -u "$work/ssh/home/ssh-seen") == $'agy ssh=unset,unset,unset\ninstaller ssh=unset,unset,unset' ]]; echo $?)"
 
 printf 'PASS: %s tests\n' "$tests"

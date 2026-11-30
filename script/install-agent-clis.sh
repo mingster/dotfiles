@@ -3,7 +3,9 @@
 # Official installers: code.claude.com/docs/en/setup,
 # antigravity.google/docs/cli/install/, docs.x.ai/build/overview (grok:
 # curl -fsSL https://x.ai/cli/install.sh | bash, installs to ~/.grok/bin).
-# Afterwards each of claude, agy and grok must run --version, or the script exits 1 naming it.
+# Each of claude, agy and grok is handled on its own: a CLI whose --version fails is installed, then
+# checked again. A failed installer never stops the others. Any CLI still not running is named at
+# the end and the script exits 1.
 # Usage: install-agent-clis.sh [-h|--help]   (--vendor-install is the internal re-entry flag)
 set -euo pipefail
 usage() { echo "Usage: install-agent-clis.sh [-h|--help]"; }
@@ -65,41 +67,34 @@ finally:
 sys.exit(status)
 PY
 fi
-bash "$DOTFILES/script/install_claude.sh"
-# bin/agy in this repo is a wrapper around the real agy, so it never counts as installed.
-real_agy() { # prints the first agy on PATH that is not the repo wrapper dir
-  local dir old_ifs=$IFS self
-  self=$(cd "$DOTFILES/bin" 2>/dev/null && pwd -P) || self=
-  IFS=:
-  for dir in $PATH; do
-    [ -n "$dir" ] || continue
-    [ -n "$self" ] && [ "$(cd "$dir" 2>/dev/null && pwd -P)" = "$self" ] && continue
-    if [ -x "$dir/agy" ] && [ ! -d "$dir/agy" ]; then
-      IFS=$old_ifs
-      printf '%s\n' "$dir/agy"
-      return 0
-    fi
-  done
-  IFS=$old_ifs
-  return 1
+# agy runs through the repo wrapper bin/agy, which fails when only wrappers are on PATH. With
+# SSH_CONNECTION, SSH_TTY or SSH_CLIENT set, agy loses the keychain sign-in, so they are dropped for
+# the version check and for the installer (it starts the new binary).
+no_ssh=(env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT)
+version_of() { # <tool>: prints its --version output, fails when it does not run
+  case $1 in
+    agy) "${no_ssh[@]}" "$DOTFILES/bin/agy" --version ;;
+    *) "$1" --version ;;
+  esac 2>/dev/null
 }
-if [ -z "$(real_agy || true)" ]; then
-  curl -fsSL https://antigravity.google/cli/install.sh | bash || echo "install-agent-clis: agy installer failed" >&2
-fi
-if ! command -v grok >/dev/null 2>&1; then
-  curl -fsSL https://x.ai/cli/install.sh | bash || echo "install-agent-clis: grok installer failed" >&2
-fi
-# Each CLI must run. Sign-in stays an owner action.
+install_tool() { # <tool>: runs the vendor installer
+  case $1 in
+    claude) bash "$DOTFILES/script/install_claude.sh" ;;
+    agy) curl -fsSL https://antigravity.google/cli/install.sh | "${no_ssh[@]}" bash ;;
+    grok) curl -fsSL https://x.ai/cli/install.sh | bash ;;
+  esac
+}
 failed=
-agy_bin=$(real_agy || true)
 for tool in claude agy grok; do
-  bin=$tool
-  [ "$tool" = agy ] && bin=${agy_bin:-agy-not-found}
-  if version=$("$bin" --version 2>/dev/null); then
-    echo "install-agent-clis: $tool ok (${version%%$'\n'*})"
-  else
-    failed="$failed $tool"
+  if ! version=$(version_of "$tool"); then
+    echo "install-agent-clis: installing $tool"
+    install_tool "$tool" || echo "install-agent-clis: $tool installer failed" >&2
+    if ! version=$(version_of "$tool"); then
+      failed="$failed $tool"
+      continue
+    fi
   fi
+  echo "install-agent-clis: $tool ok (${version%%$'\n'*})"
 done
 if [ -n "$failed" ]; then
   echo "install-agent-clis: not runnable after install:$failed" >&2
