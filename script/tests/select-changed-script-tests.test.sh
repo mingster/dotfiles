@@ -577,3 +577,15 @@ case29_release_worker_and_agy_fixtures_stay_scoped() {
 }
 
 case29_release_worker_and_agy_fixtures_stay_scoped
+
+# #2136: script/sim-stall-list.sh must reach its own case, not the generic script/*.sh base map.
+case30_sim_stall_list_selects_stall_test() {
+  local out
+  out=$(list_selector_output script/sim-stall-list.sh)
+  grep -Fxq 'Selected: script/tests/test_fleet_watch_stall.py' <<<"$out" \
+    || fail "case30 sim-stall-list.sh must select test_fleet_watch_stall.py: $out"
+  grep -Fq 'Fallback:' <<<"$out" && fail "case30 sim-stall-list.sh must not fall back to the full suite: $out"
+  ok "case30 sim-stall-list.sh selects the stall test"
+}
+
+case30_sim_stall_list_selects_stall_test

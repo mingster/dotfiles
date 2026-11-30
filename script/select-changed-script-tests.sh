@@ -217,6 +217,13 @@ map_file() {
       map_script_sh_base "start-remote-worker"
       add_if_exists "script/tests/test_remote_worker.py"
       ;;
+    script/sim-stall-list.sh)
+      add_if_exists "script/tests/test_fleet_watch_stall.py"
+      PATH_MAP_HITS=$((PATH_MAP_HITS + 1))
+      ;;
+    script/agy-signin-host.sh|script/tests/fixtures/agy/*)
+      add_if_exists "script/tests/agy-signin.test.sh"
+      ;;
     script/*.sh)
       base=${path#script/}
       base=${base%.sh}
@@ -242,13 +249,6 @@ map_file() {
       ;;
     script/tests/fixtures/agy-signin-*.json)
       map_script_py_base "fleet-watch"
-      ;;
-    script/sim-stall-list.sh)
-      add_selected script/tests/test_fleet_watch_stall.py
-      PATH_MAP_HITS=$((PATH_MAP_HITS + 1))
-      ;;
-    script/agy-signin-host.sh|script/tests/fixtures/agy/*)
-      add_if_exists "script/tests/agy-signin.test.sh"
       ;;
     script/tests/fixtures/fleet-watch/*)
       map_script_py_base "fleet-watch"
@@ -379,6 +379,7 @@ else
   pool_list=()
   serial_glob=${SELECT_SCRIPT_TESTS_SERIAL:-}
   for test_path in "${run_list[@]}"; do
+    # shellcheck disable=SC2053 # $serial_glob is meant to be a glob, so it stays unquoted.
     if [ -n "$serial_glob" ] && [[ "$test_path" == $serial_glob ]]; then
       run_one "$test_path"
     else
