@@ -605,8 +605,10 @@ def _pick_host(
     if needs_simulator(spec_path):
         # #2139: a simulator start waits for its ios host. It never falls back to another host, nor to a light-only one.
         listed = ios_hosts(config)
+        if listed is None:
+            return {'ok': False, 'reason': 'no ios_hosts key in the fleet config, a simulator start is held'}
         light = light_only_hosts(config)
-        hosts = [h for h in hosts if h.lower() not in light and (listed is None or h.lower() in listed)]
+        hosts = [h for h in hosts if h.lower() not in light and h.lower() in listed]
         if not hosts:
             return {'ok': False, 'reason': 'no eligible fleet host is listed under ios_hosts (light-only hosts never take a simulator)'}
     if not hosts:
@@ -749,7 +751,9 @@ def check_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
         return {'ok': False, 'host': host, 'reason': 'not listed under browser_hosts, a browser test gate cannot run there'}
     if needs_simulator(spec_path):
         listed = ios_hosts(config)
-        if host.lower() in light_only_hosts(config) or (listed is not None and host.lower() not in listed):
+        if listed is None:
+            return {'ok': False, 'host': host, 'reason': 'no ios_hosts key in the fleet config, a simulator start is held'}
+        if host.lower() in light_only_hosts(config) or host.lower() not in listed:
             return {'ok': False, 'host': host, 'reason': 'not an ios_hosts host, a simulator run cannot start there'}
     known = {h.lower(): h for h in (config.get('host_caps') or {})}
     name = known.get(host.lower())

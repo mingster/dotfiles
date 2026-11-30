@@ -591,7 +591,16 @@ out=$(ios_pick "$tmp/load-ios-free.sh" "$tmp/ios.json" "$tmp/ios-brief.md" 2>/de
 ec=0; out=$(ios_pick "$tmp/load-ios-busy.sh" "$tmp/ios.json" "$tmp/ios-brief.md" 2>"$tmp/ios.err") || ec=$?
 [ "$ec" = 1 ] || fail "a simulator brief with the ios host busy must place nothing (ec=$ec): $out"
 ec=0; out=$(ios_pick "$tmp/load-ios-free.sh" "$tmp/ios-nokey.json" "$tmp/ios-brief.md" 2>/dev/null) || ec=$?
-[ "$ec" = 0 ] && [ "$(jq -r '.host' <<<"$out")" != host-light ] || fail "a simulator brief never lands on a light-only host (ec=$ec): $out"
+[ "$ec" = 1 ] && [ "$(jq -r '.ok' <<<"$out")" = false ] && grep -Fq 'no ios_hosts key' <<<"$out" \
+  || fail "a simulator brief with no ios_hosts key is held with a reason (ec=$ec): $out"
+ios_check() { # <config> <host>
+  FLEET_LOAD_SCRIPT="$tmp/load-ios-free.sh" FLEET_WATCH_CONFIG="$1" python3 "$py" check-host --host "$2" --spec "$tmp/ios-brief.md" 2>/dev/null
+}
+ec=0; out=$(ios_check "$tmp/ios-nokey.json" host-other) || ec=$?
+[ "$ec" = 1 ] && grep -Fq 'no ios_hosts key' <<<"$out" || fail "check-host --on with no ios_hosts key must refuse (ec=$ec): $out"
+ec=0; out=$(ios_check "$tmp/ios.json" host-light) || ec=$?
+[ "$ec" = 1 ] && grep -Fq 'not an ios_hosts host' <<<"$out" || fail "check-host --on a light-only host must refuse (ec=$ec): $out"
+ios_check "$tmp/ios.json" host-ios >/dev/null || fail "check-host --on the ios host must pass"
 
 # The local host competes on the same keys as a remote host: an idle local host beats a busy remote one.
 cat >"$tmp/load-local-idle.sh" <<'EOS'
