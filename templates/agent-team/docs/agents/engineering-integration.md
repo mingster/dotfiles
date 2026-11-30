@@ -26,7 +26,7 @@ Read before every merge.
 
 - **Review tier (ADR 0088):** the Review judge above. No checks rerun after a clean merge of trunk.
 - Screenshots only when the brief asks for the owner's look before production; the coordinator shows them.
-- Merge trunk in; never rebase, force push or `--admin`. `origin/main` failures get a follow-up issue, not a block. Release-manager may rerun named failing specs only, even a new spec no worker could run.
+- Merge trunk in; never rebase, force push or `--admin`. A failure already on `origin/main` is a real bug with its own issue, not a block. Release-manager may rerun named failing specs only, even a new spec no worker could run.
 - **One writer per branch:** findings go back to its author; you and the verifier never push to it.
 - **Review notes:** on PASS+NOTES, write one line per note in the merge comment, `verified safe: <evidence>` or the fix issue number, before you merge.
 - **Spec-linked PR (#5834):** check `architect-pm-work.md`, Shared input rule and State matrix rule (states: signed out, signed in not bound, bound, failure).

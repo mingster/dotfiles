@@ -5242,7 +5242,7 @@ def worker_duration_pass(config, state, now, workers, messages, repo_of=None, la
         label = 'worker %s (%s)' % (did, title or role)
         if level == 'hard':
             text = ('%s: past the hard limit, %d of %d min. Tell it to push and report what is left, then release it. '
-                    'File the rest as a new issue.' % (label, age, hard))
+                    'Keep the rest on the same issue.' % (label, age, hard))
         else:
             text = '%s: past the soft limit, %d of %d min. Hard limit at %d min.' % (label, age, soft, hard)
         notices.append(Urgent(text))
@@ -8733,7 +8733,7 @@ def tier0_audit_issue_body(prs, repo):
         '`Audit: FAIL merged=<merge commit>`, then the findings and the exact command run. Never a `Verdict:` line.\n'
         '- [ ] PASS only when the tests prove real behavior (no tautology, nothing skipped) and changed docs match the code.\n\n'
         '## Out of scope\n'
-        'Merging, reverting, editing code. A FAIL goes to the weekly report and the coordinator files the follow up.\n\n'
+        'Merging, reverting, editing code. A FAIL goes to the weekly report and the coordinator files an issue only for a real bug.\n\n'
         '## Verify\n'
         '`python3 ~/dotfiles/script/tier0-audit.py report --repo %s` lists each PR above as PASS or FAIL.\n'
     ) % (rows, repo)

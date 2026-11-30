@@ -80,7 +80,7 @@ For a rule or guide change, add this line to the brief:
 Type: rule/guide change
 ```
 
-Under Acceptance or Verify, name one search command. The builder and the verifier both run it. Fix every hit. A contradiction found later is a new issue.
+Under Acceptance or Verify, name one search command. The builder and the verifier both run it. Fix every hit. A contradiction found later reopens this issue; file a new one only for a real bug.
 
 ```
 - [ ] Builder and verifier both run `rg -n 'the old wording'`.

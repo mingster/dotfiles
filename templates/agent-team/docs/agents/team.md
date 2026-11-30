@@ -108,7 +108,7 @@ Enforcer "none" means only the agent's reading holds the rule.
 
 ## Worker time limits
 
-fleet-watch times each worker from start to `worker_done` or release (#1978). Past the soft limit it flags the worker to the coordinator. Past the hard limit the coordinator tells the worker to push and report what is left, releases it, and files the rest as a new issue. Exempt: the coordinator, support workers, release deploys and regression runs (a title containing `regression`).
+fleet-watch times each worker from start to `worker_done` or release (#1978). Past the soft limit it flags the worker to the coordinator. Past the hard limit the coordinator tells the worker to push and report what is left, releases it, and keeps the rest on the same issue (Work rules 5). Exempt: the coordinator, support workers, release deploys and regression runs (a title containing `regression`).
 
 | Role and size | Soft | Hard |
 | --- | --- | --- |
