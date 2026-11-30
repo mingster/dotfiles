@@ -4398,7 +4398,7 @@ def _quiet_ready_mailed(messages, did, handle):
 
 def quiet_ready_reaper(config, state, now, rows, rpc_call, release, act=None, messages=None):
     """A live `ready` worker that sits on an empty prompt with a still output time for 5 minutes gets its brief
-    once more; still on an empty prompt 15 minutes after the real send time, it is released, its issue put back
+    once more; with no output past the echo window 15 minutes after the real send time, it is released, its issue put back
     to ready-for-agent, with one Urgent (#2137). Orca lists such a worker as started, so start_unknown_reaper
     never sees it. The book is state['quiet_ready']: {at, out0, resent_at, reaped} by dispatch. A gap (host
     unread, no output time, failed screen read) keeps an entry; it leaves only when the dispatch is gone from
@@ -4434,9 +4434,8 @@ def quiet_ready_reaper(config, state, now, rows, rpc_call, release, act=None, me
                 book[did] = {'at': now, 'out0': last}
             continue
         resent_at = entry.get('resent_at')
-        if not empty:
-            if not resent_at or last > resent_at + QUIET_READY_ECHO_SECONDS:
-                book.pop(did, None)
+        if not empty and (not resent_at or last > resent_at + QUIET_READY_ECHO_SECONDS):
+            book.pop(did, None)
             continue
         if not resent_at:
             if last != entry.get('out0'):
@@ -4456,7 +4455,7 @@ def quiet_ready_reaper(config, state, now, rows, rpc_call, release, act=None, me
             log_fleet_watch('quiet_ready %s: release %s, retry next pass' % (did, closed))
             continue
         entry['reaped'] = True
-        line = 'quiet_ready %s still on an empty prompt %d minutes after a resent brief: released, terminal %s%s' % (
+        line = 'quiet_ready %s not started %d minutes after a resent brief: released, terminal %s%s' % (
             did, waited // 60, closed, _start_unknown_relabel(w, act))
         log_fleet_watch(line)
         notices.append(Urgent(line))

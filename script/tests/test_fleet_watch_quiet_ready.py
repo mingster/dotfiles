@@ -151,7 +151,7 @@ class QuietReadyReaper(Base):
         self.assertEqual(self.released, ['ctx_q'])
         self.assertEqual(len(notices), 1)
         self.assertIsInstance(notices[0], fw.Urgent)
-        self.assertIn('quiet_ready ctx_q still on an empty prompt 15 minutes after a resent brief: released', notices[0])
+        self.assertIn('quiet_ready ctx_q not started 15 minutes after a resent brief: released', notices[0])
         self.assertIn('o/r#77 back to ready-for-agent', notices[0])
         self.assertEqual(self.edits, [['gh', 'issue', 'edit', '77', '--repo', 'o/r', '--add-label', 'ready-for-agent',
                                        '--remove-label', fw.ISSUE_CLAIM_LABEL]])
@@ -180,6 +180,21 @@ class QuietReadyReaper(Base):
         notices = self.reap(sent_at + 900)
         self.assertEqual(self.released, ['ctx_q'])
         self.assertIn('15 minutes after a resent brief', notices[0])
+
+    def test_a_resent_brief_left_on_screen_with_no_newer_output_is_released(self):
+        sent_at = NOW + 300
+
+        def echo_only():
+            self.fleet.out = ms(sent_at)
+            self.fleet.screen = ECHO
+        self.fleet.on_send = echo_only
+        self.reap(NOW)
+        self.reap(NOW + 300)
+        self.reap(sent_at + 899)
+        self.assertEqual(self.released, [])
+        notices = self.reap(sent_at + 900)
+        self.assertEqual(self.released, ['ctx_q'])
+        self.assertEqual(len(notices), 1)
 
     def test_output_after_the_resend_with_a_busy_screen_means_started(self):
         self.reap(NOW)
