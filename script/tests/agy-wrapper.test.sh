@@ -23,13 +23,28 @@ check "wrapper found through a symlinked PATH entry is skipped, no loop" "$([ "$
 out=$(PATH="$tmp/wrap:/usr/bin:/bin" "$tmp/wrap/agy" 2>&1); rc=$?
 check "no real agy exits 127" "$([ "$rc" = 127 ] && echo "$out" | grep -q 'no agy found'; echo $?)"
 
+# Run a wrapper in the background and kill it after 5s, setting out and rc (124 = timed out).
+# macOS has no timeout(1), and an alarm does not stop a script that keeps exec'ing.
+bounded() { # <PATH> <wrapper> [args...]
+  local path=$1 pid i=0; shift
+  PATH="$path" "$@" >"$tmp/out" 2>&1 &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid"; wait "$pid" 2>/dev/null; rc=124
+  else
+    wait "$pid"; rc=$?
+  fi
+  out=$(cat "$tmp/out")
+}
+
 # Two wrapper copies on PATH, no real agy: must end fast with a non-zero exit, not loop.
 mkdir -p "$tmp/wrap2"; cp "$here/agy" "$tmp/wrap2/agy"
-out=$(PATH="$tmp/wrap:$tmp/wrap2:/usr/bin:/bin" perl -e 'alarm 5; exec @ARGV' "$tmp/wrap/agy" 2>&1); rc=$?
+bounded "$tmp/wrap:$tmp/wrap2:/usr/bin:/bin" "$tmp/wrap/agy"
 check "two wrappers and no real agy exits 127 without looping" "$([ "$rc" = 127 ] && echo "$out" | grep -q 'real agy not found'; echo $?)"
 
 # A real agy behind two wrappers is still found.
-out=$(PATH="$tmp/wrap:$tmp/wrap2:$tmp/real:/usr/bin:/bin" perl -e 'alarm 5; exec @ARGV' "$tmp/wrap/agy" z 2>&1)
+bounded "$tmp/wrap:$tmp/wrap2:$tmp/real:/usr/bin:/bin" "$tmp/wrap/agy" z
 check "real agy behind two wrappers is found" "$([ "$out" = 'conn=unset tty=unset client=unset args=z' ]; echo $?)"
 
 # No script in the repo starts agy except through bin/agy.
