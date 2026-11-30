@@ -27,7 +27,7 @@ fi
 gh_args=(pr view)
 [ -z "$pr" ] || gh_args+=("$pr")
 [ -z "$repo" ] || gh_args+=(--repo "$repo")
-gh_args+=(--json number,headRefOid,comments)
+gh_args+=(--json "number,headRefOid,comments")
 if [ -n "$worktree" ]; then
   json=$(cd "$worktree" && gh "${gh_args[@]}" 2>/dev/null) || exit 0
 else
