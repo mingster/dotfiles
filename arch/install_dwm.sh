@@ -3,7 +3,7 @@
 sudo pacman -S base-devel libx11 libxft libxinerama freetype2 fontconfig
 
 mkdir ~/.suckless
-cd ~/.suckless
+cd ~/.suckless || exit 1
 git clone https://git.suckless.org/dwm
 git clone https://git.suckless.org/st
 git clone https://git.suckless.org/dmenu
