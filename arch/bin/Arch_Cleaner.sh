@@ -56,7 +56,15 @@ sudo pacman -Scc
 echo ''
 echo '====== Removing unused packages ====='
 echo ''
-sudo pacman -Rns $(pacman -Qtdq)
+orphans=()
+while IFS= read -r pkg; do
+	orphans+=("$pkg")
+done < <(pacman -Qtdq)
+if [ "${#orphans[@]}" -eq 0 ]; then
+	echo 'No unused packages to remove.'
+else
+	sudo pacman -Rns "${orphans[@]}"
+fi
 
 
 echo ''
