@@ -4352,6 +4352,65 @@ def start_unknown_reaper(config, state, now, rows, rpc_call, release, act=None):
     return notices
 
 
+QUIET_READY_RESEND_SECONDS = 5 * 60
+QUIET_READY_REAP_SECONDS = 15 * 60  # after the resend
+
+
+def quiet_ready_reaper(config, state, now, rows, term_times, messages, rpc_call, release, act=None):
+    """A `ready` worker whose terminal output never changed since this book first saw it, and that sent no
+    message, gets its brief once more after 5 minutes. 15 minutes after that resend, still quiet, it is
+    released, its issue put back to ready-for-agent, and the coordinator gets one Urgent (#2137). Orca can
+    type the brief while SessionStart hooks still run, so no turn starts and Orca still says ready. The signal
+    is output time and mail only; no screen text is read. Output or mail at any time marks the worker started.
+    The book is state['quiet_ready']. Returns the notices."""
+    book = state.setdefault('quiet_ready', {})
+    mailed = set()
+    for m in messages or []:
+        if isinstance(m, dict):
+            mailed.add(m.get('from'))
+            mailed.add(_message_payload(m).get('dispatchId'))
+    seen, notices = set(), []
+    for w in rows or []:
+        if not isinstance(w, dict) or not w.get('dispatchId') or w.get('_host_read') is False:
+            continue
+        did = w['dispatchId']
+        if (w.get('_state') or _worker_state(w)) != 'ready' or not worker_row_is_live(w):
+            continue
+        handle = w.get('_host_terminal') or worker_terminal_handle(w)
+        last = _normalize_terminal_time_ms((term_times or {}).get(handle)) if handle else None
+        if last is None or release_held(state, did):
+            continue
+        seen.add(did)
+        entry = book.setdefault(did, {'at': now, 'last': last})
+        if entry.get('reaped'):
+            continue
+        if entry.get('started') or last != entry['last'] or did in mailed or handle in mailed:
+            entry['started'] = True
+            continue
+        if not entry.get('resent_at'):
+            if now - entry['at'] >= QUIET_READY_RESEND_SECONDS:
+                sent = resend_brief(rpc_call, w)
+                if sent:
+                    entry['resent_at'] = now
+                log_fleet_watch('quiet_ready %s: brief resent%s' % (did, '' if sent else ' failed, retry next pass'))
+            continue
+        if now - entry['resent_at'] < QUIET_READY_REAP_SECONDS:
+            continue
+        closed = release(w)
+        if closed not in ('closed', 'kept:no_handle'):
+            log_fleet_watch('quiet_ready %s: release %s, retry next pass' % (did, closed))
+            continue
+        entry['reaped'] = True
+        line = 'quiet_ready %s showed no output or mail in %d minutes after a resent brief: released, terminal %s%s' % (
+            did, (now - entry['at']) // 60, closed, _start_unknown_relabel(w, act))
+        log_fleet_watch(line)
+        notices.append(Urgent(line))
+    for did in list(book):
+        if did not in seen:
+            book.pop(did)
+    return notices
+
+
 def reaper_owned(state):
     """Dispatches the start_unknown reaper is handling, which the stall ladder leaves alone."""
     return set(state.get('start_unknown') or {})
@@ -13127,6 +13186,9 @@ def _main():
     if inventory_ok:
         # Without the pass rows every worker looks gone: no reap, no sweep, and the reaper book is kept.
         notices += run_phase('reap', lambda: start_unknown_reaper(config, state, now, workers, rpc, _release_row), [])
+        if terminal_list_ok:
+            notices += run_phase('reap_quiet', lambda: quiet_ready_reaper(
+                config, state, now, workers, term_times, inv['messages'], rpc, _release_row), [])
         swept = run_phase('sweep', lambda: orphan_terminal_sweep(config, now, rpc, sweep_hosts(config), workers), [])
         if swept:
             print('fleet-watch: closed %d orphan terminal(s): %s' % (len(swept), ' '.join(swept)))
