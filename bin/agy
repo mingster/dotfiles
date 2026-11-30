@@ -3,7 +3,11 @@
 # token store that is empty after a keychain sign-in; without them it always uses the keychain.
 # Other copies of this wrapper on PATH are skipped (see the marker), so two wrapper directories
 # with no real agy end in an error instead of running each other forever.
+# An older copy has no marker, so AGY_WRAPPER_PID catches the way back: exec keeps the PID, while
+# an agy started by agy gets a new one and is not stopped.
 # marker: agy-wrapper-loop-guard
+[ "${AGY_WRAPPER_PID-}" != "$$" ] || { echo 'agy wrapper: real agy not found on PATH (wrapper re-entered)' >&2; exit 127; }
+export AGY_WRAPPER_PID=$$
 unset SSH_CONNECTION SSH_TTY SSH_CLIENT
 self=$(cd "$(dirname "$0")" && pwd -P)
 real=
