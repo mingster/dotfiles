@@ -4352,9 +4352,123 @@ def start_unknown_reaper(config, state, now, rows, rpc_call, release, act=None):
     return notices
 
 
+QUIET_READY_RESEND_SECONDS = 5 * 60
+QUIET_READY_ECHO_SECONDS = 15  # the resent brief's own echo lands inside this, so it is no sign of a start
+QUIET_READY_REAP_SECONDS = 15 * 60  # from the real send time
+_CLAUDE_RULE_RE = re.compile(r'^\s*─{10,}\s*$')
+_CLAUDE_EMPTY_INPUT_RE = re.compile(r'^\s*[❯>]\s*(?:Try ".*)?$')
+_CLAUDE_ACTIVITY_RE = re.compile(r'esc to interrupt|[⠁-⣿]|^\s*[⏺●⎿]|^\s*[✻✽✶✳✢·*]\s*\S.*…', re.M)
+
+
+def screen_is_empty_prompt(text, agent):
+    """True when a Claude screen shows an empty input box (or its `Try "..."` hint) under a rule line, no brief
+    text and no agent activity: no spinner, `esc to interrupt`, tool call, result or agent line (#2137). Any
+    other agent returns False, since its layout is unknown."""
+    if agent != 'claude' or not isinstance(text, str) or 'You are working inside Orca' in text:
+        return False
+    if _CLAUDE_ACTIVITY_RE.search(text):
+        return False
+    lines = text.splitlines()
+    return any(_CLAUDE_EMPTY_INPUT_RE.match(line) and _CLAUDE_RULE_RE.match(lines[i - 1])
+               for i, line in enumerate(lines) if i)
+
+
+def _quiet_ready_read(rpc_call, handle, host):
+    """(screen text, lastOutputAt in seconds) of a terminal; either is None when it cannot be read."""
+    try:
+        shown = rpc_call('terminal', 'show', '--terminal', handle, *_env_args(host))
+        read = rpc_call('terminal', 'read', '--terminal', handle, '--screen', *_env_args(host))
+    except SEND_ERRORS:
+        return None, None
+    term = (shown or {}).get('terminal') if isinstance(shown, dict) else None
+    last = _normalize_terminal_time_ms(term.get('lastOutputAt')) if isinstance(term, dict) else None
+    term = (read or {}).get('terminal') if isinstance(read, dict) else None
+    tail = (term.get('tail') if 'tail' in term else term.get('screen')) if isinstance(term, dict) else None
+    text = '\n'.join(str(line) for line in tail) if isinstance(tail, list) else tail
+    return (text if isinstance(text, str) else None), last
+
+
+def _quiet_ready_mailed(messages, did, handle):
+    """True when any message came from the dispatch: its payload names it, or it came from its terminal."""
+    for m in messages or []:
+        if isinstance(m, dict) and (_message_payload(m).get('dispatchId') == did or (handle and m.get('from') == handle)):
+            return True
+    return False
+
+
+def quiet_ready_reaper(config, state, now, rows, rpc_call, release, act=None, messages=None):
+    """A live `ready` worker that sits on an empty prompt with a still output time for 5 minutes gets its brief
+    once more; still on an empty prompt 15 minutes after the real send time, it is released, its issue put back
+    to ready-for-agent, with one Urgent (#2137). Orca lists such a worker as started, so start_unknown_reaper
+    never sees it. The book is state['quiet_ready']: {at, out0, resent_at, reaped} by dispatch. A gap (host
+    unread, no output time, failed screen read) keeps an entry; it leaves only when the dispatch is gone from
+    the inventory or is no longer a live ready row, the worker started, or mail came from it. Returns the notices."""
+    book = state.setdefault('quiet_ready', {})
+    present, notices = set(), []
+    for w in rows or []:
+        if not isinstance(w, dict) or not w.get('dispatchId'):
+            continue
+        did = w['dispatchId']
+        present.add(did)
+        entry = book.get(did)
+        if w.get('_host_read') is False or release_held(state, did):
+            continue
+        if (w.get('_state') or _worker_state(w)) != 'ready' or not worker_row_is_live(w):
+            book.pop(did, None)
+            continue
+        if entry and entry.get('reaped'):
+            continue
+        host = w.get('_host') or ''
+        handle = w.get('_host_terminal') or worker_terminal_handle(w)
+        if _quiet_ready_mailed(messages, did, handle):
+            book.pop(did, None)
+            continue
+        if not handle:
+            continue
+        text, last = _quiet_ready_read(rpc_call, handle, host)
+        if text is None or last is None:
+            continue
+        empty = screen_is_empty_prompt(text, _start_unknown_agent(w))
+        if entry is None:
+            if empty:
+                book[did] = {'at': now, 'out0': last}
+            continue
+        resent_at = entry.get('resent_at')
+        if not empty:
+            if not resent_at or last > resent_at + QUIET_READY_ECHO_SECONDS:
+                book.pop(did, None)
+            continue
+        if not resent_at:
+            if last != entry.get('out0'):
+                entry.update(out0=last, at=now)
+            elif now - entry['at'] >= QUIET_READY_RESEND_SECONDS:
+                if resend_brief(rpc_call, w):
+                    entry['resent_at'] = time.time()
+                    log_fleet_watch('quiet_ready %s: brief resent' % did)
+                else:
+                    log_fleet_watch('quiet_ready %s: brief resend failed, retry next pass' % did)
+            continue
+        waited = time.time() - resent_at
+        if waited < QUIET_READY_REAP_SECONDS:
+            continue
+        closed = release(w)
+        if closed not in ('closed', 'kept:no_handle'):
+            log_fleet_watch('quiet_ready %s: release %s, retry next pass' % (did, closed))
+            continue
+        entry['reaped'] = True
+        line = 'quiet_ready %s still on an empty prompt %d minutes after a resent brief: released, terminal %s%s' % (
+            did, waited // 60, closed, _start_unknown_relabel(w, act))
+        log_fleet_watch(line)
+        notices.append(Urgent(line))
+    for did in list(book):
+        if did not in present:
+            book.pop(did)
+    return notices
+
+
 def reaper_owned(state):
-    """Dispatches the start_unknown reaper is handling, which the stall ladder leaves alone."""
-    return set(state.get('start_unknown') or {})
+    """Dispatches the start_unknown and quiet_ready reapers are handling, which the stall ladder leaves alone."""
+    return set(state.get('start_unknown') or {}) | set(state.get('quiet_ready') or {})
 
 
 ACTIVE_WORKER_PAGES = 10
@@ -8023,13 +8137,20 @@ def deadline_hit(log_bits, bit):
     return True
 
 
-def run_phase(name, fn, skipped):
-    """Run one phase of main(), or return `skipped` once the deadline passed and record the phase as skipped."""
+def run_phase(name, fn, skipped, catch=False):
+    """Run one phase of main(), or return `skipped` once the deadline passed and record the phase as skipped.
+    With `catch`, an exception in the phase is logged and the phase returns `skipped`, so the pass goes on."""
     if pass_deadline_reached():
         _DEADLINE_SKIPPED.append(name)
         return skipped
     pass_phase(name)
-    return fn()
+    if not catch:
+        return fn()
+    try:
+        return fn()
+    except Exception as error:
+        log_fleet_watch('phase %s failed: %r' % (name, error))
+        return skipped
 
 
 def pass_deadline_line():
@@ -13127,6 +13248,7 @@ def _main():
     if inventory_ok:
         # Without the pass rows every worker looks gone: no reap, no sweep, and the reaper book is kept.
         notices += run_phase('reap', lambda: start_unknown_reaper(config, state, now, workers, rpc, _release_row), [])
+        notices += run_phase('quiet_ready', lambda: quiet_ready_reaper(config, state, now, workers, rpc, _release_row, messages=inv['messages']), [], catch=True)
         swept = run_phase('sweep', lambda: orphan_terminal_sweep(config, now, rpc, sweep_hosts(config), workers), [])
         if swept:
             print('fleet-watch: closed %d orphan terminal(s): %s' % (len(swept), ' '.join(swept)))

@@ -1,0 +1,1 @@
+- fleet-watch: a live `ready` Claude worker left on an empty prompt for 5 quiet minutes gets its brief once more. Only if it is still on an empty prompt 15 minutes after the real send time is it released, with its issue back to `ready-for-agent` and one Urgent line (#2137).
