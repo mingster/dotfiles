@@ -585,7 +585,8 @@ else
   done
   [ -n "$bash_bin" ] || usage "bash not found"
   step_path="$(dirname "$bash_bin"):$step_path"
-  export PATH="$(dirname "$bash_bin"):$PATH"
+  path_dir="$(dirname "$bash_bin")"
+  export PATH="$path_dir:$PATH"
 fi
 count=0
 while IFS= read -r command || [ -n "$command" ]; do
