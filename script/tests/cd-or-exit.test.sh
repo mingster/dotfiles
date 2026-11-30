@@ -11,7 +11,7 @@ for stub in sudo pacman; do
   printf '#!/usr/bin/env bash\necho "%s $*" >> "%s/calls"\ncat >/dev/null\n' "$stub" "$work" > "$work/bin/$stub"
 done
 # The real wget saves the URL's file name into the current folder.
-printf '#!/usr/bin/env bash\nurl=${*: -1}\n: > "${url##*/}"\n' > "$work/bin/wget"
+printf '#!/usr/bin/env bash\n: > "${1##*/}"\n' > "$work/bin/wget"
 chmod +x "$work/bin"/*
 
 run() { # <case> <script>: runs in an empty folder with a fresh HOME; sets cwd, home, ec
