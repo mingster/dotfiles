@@ -12,6 +12,7 @@ log=${WEEKLY_UPDATE_LOG:-$HOME/.local/state/agent-team/weekly-update.log}
 mkdir -p "$(dirname "$log")"
 {
   printf '%s weekly-update\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')"
-  DOTFILES="$DOTFILES" bash "$DOTFILES/script/weekly-update.sh" \
+  script_path="$DOTFILES/script/weekly-update.sh"
+  DOTFILES="$DOTFILES" bash "$script_path" \
     || printf 'weekly-update failed (exit %s)\n' "$?"
 } >>"$log" 2>&1
