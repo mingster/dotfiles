@@ -17,7 +17,7 @@ use_test_git_identity "$tmp"
 export NODE_MODULES_STORE="$tmp/store" BUN_LOG="$tmp/bun.log" PATH="$tmp/bin:$PATH"
 store=$NODE_MODULES_STORE
 mkdir "$tmp/bin"
-# The fake bun: install writes a package (slowly when BUN_SLOW is set) or fails with INSTALL_EXIT; add writes into
+# The fake bun: install writes a package (slowly when BUN_SLOW is set, running BUN_DURING when set) or fails with INSTALL_EXIT; add writes into
 # node_modules like a real add, so a read only entry makes it fail.
 cat > "$tmp/bin/bun" <<'STUB'
 #!/bin/sh
@@ -27,6 +27,7 @@ case "$1" in
     [ -z "${INSTALL_EXIT:-}" ] || { echo "error: fake install failed"; exit "$INSTALL_EXIT"; }
     mkdir -p node_modules/pkg node_modules/.cache
     [ -z "${BUN_SLOW:-}" ] || sleep "$BUN_SLOW"
+    [ -z "${BUN_DURING:-}" ] || sh -c "$BUN_DURING"
     cp bun.lock node_modules/pkg/index.js ;;
   add)
     mkdir node_modules/"$2" 2>/dev/null || { echo "EACCES: Permission denied"; exit 1; } ;;
@@ -136,6 +137,18 @@ echo locks > "$tmp/wts/web/bun.lock"
 keys=$(nm_store_key "$tmp/wts/web")
 mkdir "$store/repo-web/.lock-$keys"; echo 999999 > "$store/repo-web/.lock-$keys/pid"
 nm_store_link "$tmp/wts/web" 2>/dev/null && [ -n "$(stampof "$tmp/wts/web")" ] && ok || bad "a dead builder's lock is taken over"
+
+# Two builders both took over a dead lock: the other one finishes its entry while this one installs. This one discards
+# its copy and clones the first entry, leaving no temp folder in the store or inside the entry.
+g "$tmp/repo" worktree add -q --detach "$tmp/wtd"
+echo lockd > "$tmp/wtd/web/bun.lock"
+keyd=$(nm_store_key "$tmp/wtd/web")
+entd="$store/repo-web/$keyd"
+BUN_DURING="mkdir -p '$entd/node_modules/pkg' && echo first > '$entd/node_modules/pkg/index.js'" \
+  nm_store_link "$tmp/wtd/web" 2>/dev/null && ok || bad "the later builder exits 0"
+[ "$(cat "$entd/node_modules/pkg/index.js")" = first ] && ok || bad "the first builder's entry is kept"
+[ "$(cat "$tmp/wtd/web/node_modules/pkg/index.js")" = first ] && ok || bad "the later builder clones the first entry"
+[ -z "$(find "$store/repo-web" -maxdepth 2 -name ".tmp-$keyd.*")" ] && ok || bad "the later builder's copy is discarded"
 
 # A real folder stays without --relink-real; with it, the folder moves to retired/ and is never deleted.
 g "$tmp/repo" worktree add -q --detach "$tmp/wtr"
