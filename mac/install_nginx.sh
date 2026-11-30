@@ -17,12 +17,15 @@ brew install nginx
 
 # https://gist.github.com/kevmo/236098a460773c99e373cb2e1f325b99
 
-mv /usr/local/etc/nginx/nginx.conf /usr/local/etc/nginx/nginx.conf.bak && cp /usr/local/etc/nginx/nginx.conf.bak /usr/local/etc/nginx/nginx.conf
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+nginx_etc="$(brew --prefix)/etc/nginx"
+
+mv "$nginx_etc/nginx.conf" "$nginx_etc/nginx.conf.bak" && cp "$nginx_etc/nginx.conf.bak" "$nginx_etc/nginx.conf"
 
 mkdir -p /var/www/html
 
 # copy init config
-cp -r ../etc/nginx/ /usr/local/etc/nginx/
+cp -r "$repo/etc/nginx/." "$nginx_etc/" || exit 1
 
 brew services start nginx
 
