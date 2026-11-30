@@ -675,7 +675,7 @@ drift_run() { # <worker-a drift lines as a json array>: prints the report, logs 
   PATH="$gh_bin:$PATH" FLEET_ISSUE_REPO="${DRIFT_REPO-owner/private}" FLEET_TOOLCHAIN_VERSIONS="{
     \"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\"},
     \"worker-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\", \"drift\": $1}}" \
-    FLEET_TOOLCHAIN_LATEST_ORCA=1.4.253 "$here/fleet-toolchain-check.sh" 2>&1
+    FLEET_TOOLCHAIN_LATEST_ORCA=1.4.253 "$here/fleet-toolchain-check.sh" --drift 2>&1
 }
 creates() { grep -c '^gh issue create' "$gh_log"; }
 g_out=$(drift_run '["drift_nm_kb 47185920", "drift_store_kb 1048576", "drift_store_unused 2", "drift_free_kb 209715200"]')
@@ -722,6 +722,7 @@ mv "$gx/store/proj-web/keyA/blob" "$gx/store/proj-web/keyA/node_modules/blob"
 mkdir -p "$gx/store/proj-web/keyB/node_modules" "$gx/store/proj-web/keyC/node_modules"
 ln -s "$gx/store/proj-web/keyA/node_modules" "$gx/ws/proj/wt1/web/node_modules"
 mkdir -p "$gx/ws/proj/wt2/web/node_modules"; printf 'proj-web/keyA' > "$gx/ws/proj/wt2/web/node_modules/.node-modules-store-key"
+dd if=/dev/zero of="$gx/ws/proj/wt2/web/node_modules/blob" bs=1024 count=1024 2>/dev/null
 mkdir -p "$gx/ws/proj/wt3/web/node_modules"; dd if=/dev/zero of="$gx/ws/proj/wt3/web/node_modules/blob" bs=1024 count=2048 2>/dev/null
 mkdir -p "$gx/ws/proj/wt4/web/node_modules"; printf 'proj-web/keyB' > "$gx/ws/proj/wt4/web/node_modules/.node-modules-store-key"
 snap() { (cd "$gx" && find . | sort && find . -type f -exec cksum {} + | sort) | cksum; }
@@ -739,5 +740,14 @@ check "G6 a link, a clone and their store entry count once: entry 1 MB plus real
 check "G5 probe removes no file" "$([ "$(snap)" = "$before" ]; echo $?)"
 probe_off=$(cd "$gx/home" && HOME="$gx/home" DOTFILES_DIR="$gx/dot" FLEET_TOOLCHAIN_PATH="$gx/asdfbin:/usr/bin:/bin" PATH="$gx/sys:/usr/bin:/bin" bash "$here/lib/toolchain-probe.sh" 2>/dev/null)
 check "probe prints no drift lines unless FLEET_DRIFT=1 (session-sync stays fast)" "$(echo "$probe_off" | grep -q '^drift_' && echo 1 || echo 0)"
+
+# elon-startup treats any output as a problem: the startup call (no --drift) prints nothing on a clean fleet, and --drift is what adds the size line.
+drift_off=$(PATH="$gh_bin:$PATH" FLEET_TOOLCHAIN_VERSIONS="{
+    \"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\"},
+    \"worker-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\", \"drift\": [\"drift_nm_kb 1048576\", \"drift_free_kb 209715200\"]}}" \
+  FLEET_TOOLCHAIN_LATEST_ORCA=1.4.253 "$here/fleet-toolchain-check.sh" 2>&1)
+check "startup call (no --drift) prints nothing on a clean fleet" "$([ -z "$drift_off" ]; echo $?)"
+drift_on=$(drift_run '["drift_nm_kb 1048576", "drift_free_kb 209715200"]')
+check "--drift adds the per host size line" "$(echo "$drift_on" | grep -q 'worker-a node_modules 1.0G'; echo $?)"
 
 echo "$pass passed, $fail failed"; [ "$fail" = 0 ]

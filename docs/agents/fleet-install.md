@@ -19,7 +19,7 @@ An agent that needs a tool installs it this way and never another.
 
 ## Drift report and alerts
 
-`bash script/fleet-toolchain-check.sh` (the wrap-up fleet round already runs it) prints, per host and only when the
+`bash script/fleet-toolchain-check.sh --drift` (the wrap-up fleet round passes it) prints, per host and only when the
 host has drift data, beside the tool version lines (#2221):
 
 - `node versions outside the keep set`: asdf node versions that `prune-node-versions.sh --keep-set` would not keep.
@@ -44,8 +44,8 @@ repo. With no repo set, or a repo that is not private, the run prints one log li
 the same title stops a duplicate. Alerts never change the exit code.
 
 The size scan reads every file of the store and of real folders, so it takes minutes on a host over 40 GB.
-`toolchain-probe.sh` does it only when `FLEET_DRIFT=1`, which `fleet-toolchain-check.sh` sets; `session-sync.sh` runs
-the same probe without it.
+`toolchain-probe.sh` does it only when `FLEET_DRIFT=1`, which `fleet-toolchain-check.sh` sets only with `--drift`;
+`session-sync.sh` and `elon-startup.sh` run without it, because any output at startup counts as a problem.
 
 ## Weekly cache cleanup
 
