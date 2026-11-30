@@ -9,7 +9,7 @@ For each key it prints one of:
   KEY = <plain value>                 only for short values whose key name is not secret like
   KEY = <set, 64 chars, fp 1a2b3c4d>  a secret; equal fingerprints mean equal values
   KEY = postgres://***@db.example.com:5432  (fp 1a2b3c4d)
-                                      a URL holding an @: scheme and host only, or *** when no host is proven
+                                      a URL holding an @: scheme and host only, or scheme://*** when no host is proven
   KEY = sqlserver://host:1433;database=app_test;user=***;password=***
                                       a connection string, with credentials masked
   KEY = <empty> / <missing>
@@ -45,25 +45,26 @@ def dotted(host):
 
 
 def mask_url_with_at(value):
-    """A URL holding an @: print scheme and host, or *** when the host is not proven."""
+    """A URL holding an @: scheme and proven host, else scheme://*** (or *** with no scheme)."""
     scheme = SCHEME.match(value)
     if not scheme:
         return "***"
+    hidden = f"{scheme.group(1)}://***"
+    if re.search(r"[;\s]", value):
+        return hidden
     rest = value[scheme.end():]
     cut = min((i for i in (rest.find(c) for c in "/?#") if i >= 0), default=len(rest))
     authority, tail = rest[:cut], rest[cut:]
     later_at = "@" in tail
     if "@" in authority:
-        userinfo, host = authority.rsplit("@", 1)
+        host = authority.rsplit("@", 1)[1]
         path = re.split(r"[?#]", tail, maxsplit=1)[0]
-        # A ;name= field means a key=value connection string: its last @ can sit inside a password.
-        kv_fields = re.search(r";\s*[A-Za-z][A-Za-z0-9 _]*=", userinfo)
-        if kv_fields or not HOST.match(host) or "@" in path or (later_at and not dotted(host)):
-            return "***"
-        return f"{scheme.group(1)}://***@{host}"
+        if not HOST.match(host) or "@" in path or (later_at and not dotted(host)):
+            return hidden
+        return f"{hidden}@{host}"
     # No userinfo, an @ later: a ? or # inside a password looks the same, so show the name only.
     if not HOST.match(authority) or not dotted(authority):
-        return "***"
+        return hidden
     return f"{scheme.group(1)}://{re.sub(r':[0-9]+$', '', authority)}/***"
 
 
@@ -72,7 +73,8 @@ def show(key, value):
         return "<missing>"
     if value == "":
         return "<empty>"
-    if SECRET_NAME.search(key) or any(SECRET_NAME.search(n) for n in QUERY_NAME.findall(value)):
+    secret_query = any(SECRET_NAME.search(n) for n in QUERY_NAME.findall(value))
+    if SECRET_NAME.search(key) or secret_query or ("@" in value and KV_CREDS.search(value)):
         return f"<set, {len(value)} chars, fp {fp(value)}>"
     if "://" in value and "@" in value:
         return f"{mask_url_with_at(value)}  (fp {fp(value)})"
