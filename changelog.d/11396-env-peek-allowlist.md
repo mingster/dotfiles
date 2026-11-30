@@ -1,0 +1,1 @@
+env-peek.py no longer guesses a host out of a connection string. A value holding any of `@ : ; ? # = &` prints as `scheme://***` (a known scheme only) or `***`, with its fingerprint. Only a local host URL from the allowlist in the script (`localhost` or `127.0.0.1`, optional port) prints in the clear.

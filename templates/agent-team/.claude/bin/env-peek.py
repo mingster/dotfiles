@@ -8,8 +8,9 @@ Usage:
 For each key it prints one of:
   KEY = <plain value>                 only for short values whose key name is not secret like
   KEY = <set, 64 chars, fp 1a2b3c4d>  a secret; equal fingerprints mean equal values
-  KEY = sqlserver://host:1433;database=app_test;user=***;password=***
-                                      a connection string, with credentials masked
+  KEY = postgres://***  (fp 1a2b3c4d) a value holding any of @ : ; ? # = &: only a known scheme shows
+  KEY = ***  (fp 1a2b3c4d)            the same with no known scheme
+  KEY = http://localhost:3000         only a local host URL from the allowlist in this script
   KEY = <empty> / <missing>
 
 A file in the root owned credential folder cannot be opened, so the root owned gate prints its whole file
@@ -27,8 +28,12 @@ import sys
 GATE = os.environ.get("SECRETS_GATE", "/opt/secrets-gate/secrets-gate")
 
 SECRET_NAME = re.compile(r"SECRET|PASSW|TOKEN|KEY|PRIVATE|CRED|AUTH|SALT|SIGNING|WEBHOOK_ID|DSN", re.I)
-URL_CREDS = re.compile(r"^([a-z][a-z0-9+.-]*://)([^:@/;]+)(:[^@/]*)?@", re.I)
-KV_CREDS = re.compile(r"((?:^|;)\s*(?:user(?:\s*id)?|uid|username|password|pwd)\s*=)[^;]*", re.I)
+# A value with none of these characters is plain text; one with any of them may hold credentials.
+PLAIN = re.compile(r"[^@:;?#=&]*")
+SCHEMES = ("http", "https", "postgres", "postgresql", "mysql", "mariadb", "redis", "rediss",
+           "mongodb", "mongodb+srv", "amqp", "amqps", "sqlserver")
+# The only structured values shown in the clear: a local host with an optional port, nothing else.
+SAFE_VALUE = re.compile(r"(?:%s)://(?:localhost|127\.0\.0\.1)(?::\d{1,5})?/?" % "|".join(map(re.escape, SCHEMES)))
 
 
 def fp(value):
@@ -40,11 +45,11 @@ def show(key, value):
         return "<missing>"
     if value == "":
         return "<empty>"
-    if "://" in value or re.search(r";\s*(password|pwd)\s*=", value, re.I):
-        masked = URL_CREDS.sub(lambda m: f"{m.group(1)}***:***@", value)
-        masked = KV_CREDS.sub(lambda m: f"{m.group(1)}***", masked)
-        masked = re.sub(r"([?&](?:password|pwd|token|key|secret)=)[^&]*", r"\1***", masked, flags=re.I)
-        return f"{masked}  (fp {fp(value)})"
+    if not PLAIN.fullmatch(value):
+        if SAFE_VALUE.fullmatch(value):
+            return value
+        scheme = value.split("://", 1)[0] if "://" in value else ""
+        return f"{scheme}://***  (fp {fp(value)})" if scheme in SCHEMES else f"***  (fp {fp(value)})"
     if SECRET_NAME.search(key) or len(value) > 60:
         return f"<set, {len(value)} chars, fp {fp(value)}>"
     return value

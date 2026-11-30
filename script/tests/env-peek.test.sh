@@ -30,18 +30,57 @@ check "short plain value shown" "$([ "$(line PLAIN)" = "PLAIN = short" ] && echo
 check "secret named key masked with length and fingerprint" "$([ "$(line API_TOKEN)" = "API_TOKEN = <set, ${#S_TOKEN} chars, fp $(fp "$S_TOKEN")>" ] && echo 0 || echo 1)"
 check "secret value not printed" "$(lacks "$out" "$S_TOKEN")"
 url=$(line DATABASE_URL)
-check "URL credentials masked" "$(has "$url" 'postgres://\*\*\*:\*\*\*@db\.example\.com:5432/app')"
+check "URL masked to its scheme" "$([ "$url" = "DATABASE_URL = postgres://***  (fp $(fp "postgres://$S_URLUSER:$S_URLPW@db.example.com:5432/app"))" ] && echo 0 || echo 1)"
 check "URL credentials not printed" "$([ "$(lacks "$url" "$S_URLUSER")" = 0 ] && lacks "$url" "$S_URLPW" || echo 1)"
 check "URL line carries a fingerprint" "$(has "$url" '\(fp [0-9a-f]{8}\)$')"
 kv=$(line MSSQL)
-check ";password= masked" "$(has "$kv" ';password=\*\*\*')"
-check "user= masked" "$(has "$kv" ';user=\*\*\*')"
+check "connection string masked to its scheme" "$([ "$kv" = "MSSQL = sqlserver://***  (fp $(fp "sqlserver://host:1433;database=app_test;user=$S_KVUSER;password=$S_KVPW"))" ] && echo 0 || echo 1)"
 check "key value credentials not printed" "$([ "$(lacks "$kv" "$S_KVPW")" = 0 ] && lacks "$kv" "$S_KVUSER" || echo 1)"
-check "key value keeps non secret parts" "$(has "$kv" 'sqlserver://host:1433;database=app_test')"
 check "quoted secret masked" "$([ "$(line QUOTED_PASSWORD)" = "QUOTED_PASSWORD = <set, ${#S_QUOTED} chars, fp $(fp "$S_QUOTED")>" ] && echo 0 || echo 1)"
 check "quoted plain value loses its quotes" "$([ "$(line QUOTED_PLAIN)" = "QUOTED_PLAIN = two words" ] && echo 0 || echo 1)"
 check "empty key" "$([ "$(line EMPTY)" = "EMPTY = <empty>" ] && echo 0 || echo 1)"
 check "missing key" "$([ "$(line ABSENT)" = "ABSENT = <missing>" ] && echo 0 || echo 1)"
+
+# Fail closed: every leak case from the two #2146 Reviews, plus # and ; in a password.
+# Each line must be exactly "KEY = <scheme>://***  (fp <fp>)" (or "***" with no known scheme), so no
+# secret part can show. The lacks sweep strips the "(fp ...)" suffix first: abc and 12345 are valid hex.
+leak=(
+  "R2_DOTTED_PW|postgres://s3cret.pass?x=abc@db.example.com/prod|postgres://***|s3cret pass abc example"
+  "R2_PORT_PW|postgres://app.user:12345?x=abc@db.example.com/prod|postgres://***|app.user 12345 abc example"
+  "R2_NO_SCHEME|app.user:12345?x=abc@db.example.com|***|app.user 12345 abc example"
+  "R2_AT_IN_PW|redis://:p@ssw0rd/0|redis://***|p@ss ssw0rd"
+  "R2_LATER_AT|redis://u:p@s.s?x=a@h.example.com|redis://***|s.s h.example"
+  "R1_MSSQL_AT|sqlserver://dbhost;databaseName=app;user=alice;password=correct@horse|sqlserver://***|dbhost alice correct horse"
+  "R1_PW_AT|sqlserver://dbhost;user=bob;password=x@Sup3rSecret|sqlserver://***|Sup3rSecret bob dbhost"
+  "R1_USER_AT|sqlserver://dbhost;user=alice@corp.com;password=pw|sqlserver://***|alice corp.com"
+  "R1_DOTTED_TAIL|postgres://u:correct@horse.staple@db.example.com/app|postgres://***|correct horse staple example"
+  "R1_IPV6|https://[2001:db8::1]:443/log?email=oncall@example.com|https://***|2001 db8 oncall example"
+  "R1_IPV6_BARE|https://[::1]?email=oncall@example.com|https://***|::1 oncall example"
+  "HASH_PW|postgres://app:pa#ss@db.example.com/prod|postgres://***|pa#ss example"
+  "SEMI_PW|redis://:sec;ret@cache.example.com|redis://***|sec;ret ret@ example"
+  "SEMI_NO_SCHEME|Server=dbhost;Password=se;cr3t|***|dbhost se;cr3t cr3t"
+  "UNKNOWN_SCHEME|s3cret.pass://u:pw@db.example.com|***|s3cret example"
+  "USER_PASS|admin:hunter2x|***|admin hunter2x"
+  "ALLOWED_HOST_WITH_CREDS|http://u:pw@localhost:3000|http://***|localhost pw"
+  "ALLOWED_HOST_LATER_AT|http://localhost:3000@db.example.com|http://***|localhost example"
+)
+: >"$tmp/leak.env"
+for c in "${leak[@]}"; do IFS='|' read -r k v _ _ <<<"$c"; printf '%s=%s\n' "$k" "$v" >>"$tmp/leak.env"; done
+lout=$(python3 "$peek" "$tmp/leak.env")
+for c in "${leak[@]}"; do
+  IFS='|' read -r k v want parts <<<"$c"
+  got=$(grep "^$k = " <<<"$lout")
+  check "$k: prints only $want and the fingerprint" "$([ "$got" = "$k = $want  (fp $(fp "$v"))" ] && echo 0 || echo 1)"
+  bare=${got%  (fp *}; bare=${bare#"$k = "}; r=0
+  for part in $parts; do [ "$(lacks "$bare" "$part")" = 0 ] || r=1; done
+  check "$k: no secret part printed" "$r"
+done
+
+# The allowlist: only an exact known safe value prints in the clear.
+printf 'LOCAL_URL=http://localhost:3000\nLOCAL_DB=postgres://127.0.0.1:5432\n' >"$tmp/safe.env"
+safe=$(python3 "$peek" "$tmp/safe.env")
+check "allowlisted local URL shown" "$(grep -qxF 'LOCAL_URL = http://localhost:3000' <<<"$safe" && echo 0 || echo 1)"
+check "allowlisted local database shown" "$(grep -qxF 'LOCAL_DB = postgres://127.0.0.1:5432' <<<"$safe" && echo 0 || echo 1)"
 
 all=$(python3 "$peek" "$tmp/.env")
 check "no key args lists every key sorted" "$([ "$(cut -d' ' -f1 <<<"$all" | tr '\n' ' ')" = "API_TOKEN DATABASE_URL EMPTY MSSQL PLAIN QUOTED_PASSWORD QUOTED_PLAIN " ] && echo 0 || echo 1)"
