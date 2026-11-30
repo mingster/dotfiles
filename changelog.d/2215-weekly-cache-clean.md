@@ -1,0 +1,1 @@
+- wrap-up daily run now cleans the npm cache, `~/.npm/_npx` and unused Playwright browsers once a week (#2219).

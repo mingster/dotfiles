@@ -333,6 +333,7 @@ scheduled_round() {
   done < <(printf '%s' "$list_json" | jq -r '.result.repos[] | select(.kind == "git") | .path')
 
   # The daily extras come first, so a failing cleaner still counts toward the failure streak below.
+  [ "$round_kind" != daily ] || { weekly=$(run_limited 120 bash "$here/weekly-cache-clean.sh" "$child_mode" 2>&1) || fails="${fails:+$fails; }weekly-cache-clean exit $?"; printf '%s\n' "$weekly" >> "$detail_file"; round_log "$(printf '%s\n' "$weekly" | tail -n 1)"; }
   local free_note=''
   if [ "$round_kind" = daily ]; then
     daily_extras "$((round_limit-(SECONDS-started)))" "$detail_file" || fails="${fails:+$fails; }$extras_fail"
