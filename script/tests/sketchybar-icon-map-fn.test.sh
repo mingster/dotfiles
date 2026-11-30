@@ -16,7 +16,7 @@ for app in "Safari" "Visual Studio Code" "" "Ünïcode App"; do
 done
 
 grep -q 'Not Found' "$F" && { echo "FAIL: still holds Not Found"; fail=1; }
-shellcheck --severity=warning "$F" || fail=1
+if command -v shellcheck >/dev/null; then shellcheck --severity=warning "$F" || fail=1; fi
 
 [ "$fail" = 0 ] && echo "PASS: sketchybar-icon-map-fn"
 exit "$fail"
