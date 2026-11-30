@@ -51,7 +51,10 @@ clean() { rc=0; bash "$script" "${@:---apply}" > "$tmp/output" 2>&1 || rc=$?; }
 fresh_stamp() { [ $(($(date +%s) - $(cat "$stamp"))) -lt 600 ]; }
 old_stamp() { [ $(($(date +%s) - $(cat "$stamp"))) -gt 600 ]; }
 
-setup; age_stamp 8; clean
+setup; age_stamp 8
+dd if=/dev/zero of="$pw/chromium-1200/blob" bs=1048576 count=120 2>/dev/null
+clean
+check 'the freed size counts what was removed' has 'ran, freed 0.1G'
 check 'C1 exit 0' test "$rc" -eq 0
 check 'C1 npm cache cleaned' grep -qF "cache clean --force --cache $HOME/.npm" "$tmp/npm.log"
 check 'C1 _npx removed' test ! -e "$HOME/.npm/_npx"
@@ -151,6 +154,15 @@ check 'a linked revision folder is left alone' test -L "$pw/chromium-1200" -a -d
 setup; age_stamp 8; FAKE_NPM_RC=1 clean
 check 'a failed npm clean exits 1' test "$rc" -eq 1
 check 'a failed npm clean keeps the stamp' old_stamp
+
+# Playwright names an override folder <name>_<platform>_special-<revision>, with only "-" turned into "_", so a platform
+# such as ubuntu20.04-x64 keeps its dot (registry source: browserDirectoryPrefix).
+setup; age_stamp 8
+echo '{"browsers":[{"name":"webkit","revision":"2388","revisionOverrides":{"ubuntu20.04-x64":"2092"}}]}' \
+  > "$tmp/repo/web/node_modules/playwright-core/browsers.json"
+mkdir -p "$pw/webkit_ubuntu20.04_x64_special-2092" "$pw/webkit_ubuntu20.04_x64_special-2000"; clean
+check 'a dotted platform override in use stays' test -d "$pw/webkit_ubuntu20.04_x64_special-2092"
+check 'an unused dotted platform override goes' test ! -e "$pw/webkit_ubuntu20.04_x64_special-2000"
 
 setup; age_stamp 8; clean --dry-run
 check 'dry run exit 0' test "$rc" -eq 0

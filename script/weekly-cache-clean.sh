@@ -151,6 +151,7 @@ wanted_browsers() {
         || compgen -G "$repo/node_modules/playwright*" >/dev/null || compgen -G "$repo/node_modules/.bun/playwright*" >/dev/null \
         || echo "Playwright is a dependency of $dir but not installed, ignored" >&2
     done
+    # Folder names as Playwright builds them: <name>[_<platform>_special]-<revision>, every "-" before it made "_".
     for json in "$repo"/{,*/,*/*/}node_modules/{,.bun/playwright-core@*/node_modules/}playwright-core/browsers.json; do
       [ -f "$json" ] || continue
       jq -er '.browsers[] | select(.name | test("^(chromium|firefox|webkit)")) | (.name | gsub("-"; "_")) as $n
@@ -171,7 +172,7 @@ clean_playwright() {
   for entry in "$pw_cache"/*; do
     name=${entry##*/}
     # Browser revision folders only. ffmpeg, MCP profiles and Playwright's own bookkeeping stay.
-    [[ $name =~ ^(chromium|chromium_headless_shell|chromium_tip_of_tree|chromium_tip_of_tree_headless_shell|firefox|firefox_beta|webkit)(_[a-z0-9_]+_special)?-[0-9]+$ ]] || continue
+    [[ $name =~ ^(chromium|chromium_headless_shell|chromium_tip_of_tree|chromium_tip_of_tree_headless_shell|firefox|firefox_beta|webkit)(_[a-z0-9_.]+_special)?-[0-9]+$ ]] || continue
     if grep -qxF "$name" <<< "$wanted"; then echo "keep $entry"
     else remove "$entry" || { echo "could not remove $entry"; failed=1; }
     fi
