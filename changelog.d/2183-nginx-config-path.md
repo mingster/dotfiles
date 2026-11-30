@@ -1,0 +1,1 @@
+- fix(mac): `install_nginx.sh` copies the repo config into the Homebrew prefix from any folder and stops if the copy fails (#2183)
