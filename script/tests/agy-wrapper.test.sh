@@ -23,6 +23,15 @@ check "wrapper found through a symlinked PATH entry is skipped, no loop" "$([ "$
 out=$(PATH="$tmp/wrap:/usr/bin:/bin" "$tmp/wrap/agy" 2>&1); rc=$?
 check "no real agy exits 127" "$([ "$rc" = 127 ] && echo "$out" | grep -q 'no agy found'; echo $?)"
 
+# Two wrapper copies on PATH, no real agy: must end fast with a non-zero exit, not loop.
+mkdir -p "$tmp/wrap2"; cp "$here/agy" "$tmp/wrap2/agy"
+out=$(PATH="$tmp/wrap:$tmp/wrap2:/usr/bin:/bin" perl -e 'alarm 5; exec @ARGV' "$tmp/wrap/agy" 2>&1); rc=$?
+check "two wrappers and no real agy exits 127 without looping" "$([ "$rc" = 127 ] && echo "$out" | grep -q 'real agy not found'; echo $?)"
+
+# A real agy behind two wrappers is still found.
+out=$(PATH="$tmp/wrap:$tmp/wrap2:$tmp/real:/usr/bin:/bin" perl -e 'alarm 5; exec @ARGV' "$tmp/wrap/agy" z 2>&1)
+check "real agy behind two wrappers is found" "$([ "$out" = 'conn=unset tty=unset client=unset args=z' ]; echo $?)"
+
 # No script in the repo starts agy except through bin/agy.
 root=$(cd "$here/.." && pwd)
 direct=$(cd "$root" && git grep -nE "(^|[ (;&|\"'])agy +(update|models|--?[a-z])|\[\"agy\"" -- 'script/*.sh' 'script/*.py' 'mac/*.sh' 'install.sh' ':!script/tests' ':!script/*.test.sh' | grep -v 'bin/agy')
