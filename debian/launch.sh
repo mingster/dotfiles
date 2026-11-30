@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 
 # enable correct mouse cursor
 xsetroot -cursor_name left_ptr &
