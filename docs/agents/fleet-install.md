@@ -1,9 +1,29 @@
-# Fleet install: the shared node_modules store
+# Fleet install
 
 Read this before changing `script/lib/node-modules-store.sh`, the install step of `script/worktree-setup.sh`,
-`script/worker-startup.sh` or `script/remote-heavy.sh`, or before cleaning a host's store.
+`script/worker-startup.sh`, `script/remote-heavy.sh` or `script/prune-node-versions.sh`, or before cleaning a host's store.
 
-## What it does
+## Node versions
+
+The daily wrap-up (`script/wrap-up.sh --daily`) calls `script/prune-node-versions.sh`, which removes asdf node versions that no project needs (#2215 decision 2A).
+
+The keep set is the union of:
+
+- every pinned `nodejs` version in `.tool-versions` of each repo wrap-up visits, each live worktree of those repos, and `~/.tool-versions`;
+- the highest installed version below each pin (the previous pin);
+- any version a running process uses (found by its path under `installs/nodejs/<version>/`).
+
+Every other installed version is removed with `asdf uninstall nodejs <version>`. The daily round log lists each version as `node: keep ...`, `node: uninstalled ...` or `node: [dry-run] would uninstall ...`. A removed version comes back with `asdf install nodejs <version>`.
+
+Safe by design:
+
+- No asdf on PATH, or no pin found in any project: the step prints `skipped` and wrap-up does not fail.
+- Only asdf versions are touched. A system or brew node is never removed.
+- `--dry-run` lists what would go. `--keep-set` prints the kept versions, for the toolchain report.
+
+## The shared node_modules store
+
+### What it does
 
 Every worktree of a project used to run its own `bun install`, which cost minutes and gigabytes per worktree. Now each
 package folder (the repo root, or one folder down such as `web/`) is installed once per dependency key into a shared
@@ -27,7 +47,7 @@ outside the project, so every production build failed. A clone is a real folder 
 The entry also holds a copy of the project's files (tracked and untracked, not ignored), so the install and its
 postinstall run in a full project.
 
-## When it clones
+### When it clones
 
 | Caller | Behaviour |
 |--------|-----------|
@@ -44,14 +64,14 @@ After a new clone the project's own `postinstall` runs in the package folder (wi
 none is set), so generated code such as the Prisma client sits beside the worktree's sources. A failed postinstall
 removes the clone it just made (never the entry), so the next run tries again.
 
-## Build, lock and failure
+### Build, lock and failure
 
 The first caller for a key takes the lock `<store>/<project>/.lock-<key>` (a folder with the builder's pid). It copies
 the project into `<store>/<project>/.tmp-<key>.XXXXXX`, runs `bun install --frozen-lockfile` there, and renames the
 folder to `<key>` only when the install succeeded. Other callers wait, then clone. A lock whose pid is dead is taken
 over. A failed install prints the last 20 lines, removes its temp folder, clones nothing and exits non zero.
 
-## Read only entries, and adding a package
+### Read only entries, and adding a package
 
 After the build the entry's package folders are made read only (files keep their mode, because tools such as
 `prisma generate` copy files out and must overwrite those copies later). Top level dot folders other than `.bin`
@@ -59,12 +79,12 @@ After the build the entry's package folders are made read only (files keep their
 usual and changes only that worktree. The next worker startup sees the new lockfile and clones the new key's entry,
 moving the changed clone to `retired/`.
 
-## Git
+### Git
 
 `node_modules` must not show in `git status`. When the project's own ignore rule does not cover it, the helper appends
 `/<folder>/node_modules` to the repo's shared `info/exclude`, once.
 
-## Cleaning up (owner only)
+### Cleaning up (owner only)
 
 Nothing deletes store entries or retired folders automatically. Unused entries are only reported.
 

@@ -24,7 +24,7 @@ def pick(_role, avoid_family=None):
 
 
 def run(issues, backlog, state=None, interval_hours=None, occupied=0, order=None, workers=None, now=NOW, notices_out=None,
-        go_live_date=None, supply_recent=True, starts_out=None):
+        go_live_date=None, starts_out=None):
     starts = [] if starts_out is None else starts_out
     config = scan_config('/work/app')
     if go_live_date is not None:
@@ -34,8 +34,6 @@ def run(issues, backlog, state=None, interval_hours=None, occupied=0, order=None
     if interval_hours is not None:
         config['issue_scan']['triage_interval_hours'] = interval_hours
     state = {'issue_scan_backlog_sweep_at': NOW} if state is None else state
-    if supply_recent:
-        state.setdefault('work_order_supply_at', now)  # the supply worker (#1689) waits its interval in triage tests
 
     def start(command):
         starts.append(command)
@@ -198,179 +196,23 @@ class KeepTargetUntilGoLive(unittest.TestCase):
         self.assertIsNone(fw.work_order_status_notice(off, {}, NOW, self.live(4), 2))
 
 
-class SupplyWorker(unittest.TestCase):
-    """Free seats under target_workers above the ready-for-agent supply start one architect-pm (#1689)."""
+class WorkOrderLine(unittest.TestCase):
+    """The work order notice counts live workers and the ready issues this pass could start (#1689)."""
     ORDER = {'min_active': 3, 'target_workers': 10}
 
-    def supply(self, issues, workers=(), state=None, occupied=0, backlog=3, order=ORDER, supply_recent=False):
-        starts, notices = [], []
-        _t, bits, state = run(issues, backlog=backlog, state=state, order=order, workers=list(workers),
-                              occupied=occupied, supply_recent=supply_recent, starts_out=starts, notices_out=notices)
-        supply = [c for c in starts if 'supply-architect-pm' in c]
-        triage = [c for c in starts if 'triage-architect-pm' in c]
-        return supply, triage, bits, state, notices
-
-    def test_shortfall_starts_one_supply_worker_in_place_of_triage(self):
-        supply, triage, bits, state, _n = self.supply([])
-        self.assertEqual(len(supply), 1, bits)
-        self.assertEqual(triage, [])
-        self.assertIn('supply_start=10:0', bits)
-        self.assertIn('triage_skip_supply', bits)
-        self.assertEqual(state['work_order_supply_at'], NOW)
-        command = supply[0]
-        self.assertEqual(command[command.index('--title') + 1], '#0|architect-pm|supply')
-        self.assertEqual(command[command.index('--agent') + 1], 'claude')
-        text = Path(command[command.index('--spec') + 1]).read_text(encoding='utf-8')
-        for needle in ('Role: architect-pm', 'needs-triage', 'merged', 'FAIL', 'Out of scope', 'P0',
-                       '- ' + scan_config('/w')['issue_scan']['repos'][0]):
-            self.assertIn(needle, text)
-
-    def test_shortfall_with_some_ready_issues_starts_them_and_one_supply_worker(self):
-        supply, _triage, bits, _state, _n = self.supply([row(1), row(2)], workers=TriageWorker.live(self, 5, title='#99|fullstack-dev'))
-        self.assertEqual(len(supply), 1, bits)
-        self.assertIn('issue_start=1', bits)
-        self.assertIn('issue_start=2', bits)
-
-    def test_a_live_supply_worker_blocks_a_second(self):
-        live = TriageWorker.live(self, 1, title='#0|architect-pm|supply')
-        supply, triage, bits, _state, _n = self.supply([], workers=live)
-        self.assertEqual(supply, [])
-        self.assertEqual(triage, [], bits)  # the #0| prefix also keeps triage and the sweep off
-        self.assertIn('supply_skip_live', bits)
-        state = {'issue_scan_backlog_sweep_at': NOW, 'work_order_supply_at': NOW - 600}
-        supply, _triage, bits, _state, _n = self.supply([], state=state)
-        self.assertEqual(supply, [])
-        self.assertIn('supply_skip_recent', bits)
-
-    def test_enough_supply_starts_none(self):
-        issues = [row(n) for n in range(1, 4)]
-        supply, _triage, bits, _state, _n = self.supply(issues, workers=TriageWorker.live(self, 7, title='#99|fullstack-dev'))
-        self.assertEqual(supply, [])
-        self.assertIn('supply_enough=3:3', bits)
-
-    def test_host_cap_and_missing_work_order_start_none(self):
-        supply, _triage, bits, _state, _n = self.supply([], occupied=4)
-        self.assertEqual(supply, [])
-        self.assertIn('supply_skip_no_seat', bits)
-        supply, _triage, bits, _state, notices = self.supply([], order=None)
-        self.assertEqual(supply, [])
-        self.assertFalse([n for n in notices if 'supply' in n])
+    def notices(self, issues, workers=(), order=ORDER):
+        notices = []
+        run(issues, backlog=3, order=order, workers=list(workers), notices_out=notices)
+        return ' '.join(notices)
 
     def test_digest_line_each_pass(self):
-        _s, _t, _bits, _state, notices = self.supply([row(1)], workers=TriageWorker.live(self, 4, title='#99|fullstack-dev'))
-        self.assertRegex(' '.join(notices), r'work order: 4 live \(4 working, 0 waiting on coordinator\), supply 1, \S+ load \d+\.\d\d cap 4')
-        _s, _t, _bits, _state, notices = self.supply([], workers=TriageWorker.live(self, 10))
-        self.assertRegex(' '.join(notices), r'work order: 10 live \(10 working, 0 waiting on coordinator\), supply 0, \S+ load \d+\.\d\d cap 4')
+        text = self.notices([row(1)], workers=TriageWorker.live(self, 4, title='#99|fullstack-dev'))
+        self.assertRegex(text, r'work order: 4 live \(4 working, 0 waiting on coordinator\), supply 1, \S+ load \d+\.\d\d cap 4')
+        text = self.notices([], workers=TriageWorker.live(self, 10))
+        self.assertRegex(text, r'work order: 10 live \(10 working, 0 waiting on coordinator\), supply 0, \S+ load \d+\.\d\d cap 4')
 
-    def test_supply_spec_passes_brief_lint(self):
-        supply, _triage, _bits, _state, _n = self.supply([])
-        spec = Path(supply[0][supply[0].index('--spec') + 1])
-        repo = Path(__file__).resolve().parents[2]
-        result = subprocess.run(['bash', str(repo / 'script/brief-lint.sh'), str(spec), str(repo)],
-                                capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-    def chain_passes(self, length, head_ready=False, head_live=False, head_pr=False, order=None):
-        """Issues chained behind #11203, 1 live worker: the issue scan pass, then a due early forced supply."""
-        def blocked(n):
-            body = 'Blocked by #%d\n\n## Acceptance\n- [ ] x\n\n## Out of scope\nn\n\n## Verify\nv\n\n## Finish\nf\n'
-            return dict(row(n), body=body % (n - 1))
-
-        issues = ([row(11203)] if head_ready else []) + [blocked(11204 + i) for i in range(length)]
-        title = '#11203|fullstack-dev' if head_live else '#99|fullstack-dev'
-        workers = TriageWorker.live(self, 1, title=title)
-        prs = [{'number': 11300, 'state': 'OPEN', 'isDraft': False, 'body': 'Closes #11203',
-                'headRefName': 'b11203'}] if head_pr else []
-        config = scan_config('/work/app')
-        config['work_order'] = dict(order or {'min_active': 3, 'target_workers': 8})
-        state = {'issue_scan_backlog_sweep_at': NOW}
-        admit_fn = lambda *_a: {'admitted': True, 'occupied': 1}
-        starts, early_starts = [], []
-        with patch.object(fw, 'rpc', side_effect=fake_rpc):
-            _n, bits = fw.issue_scan_pass(
-                config, state, NOW, list(workers), pr_fetch=lambda _r: list(prs), list_issues=lambda _r: list(issues),
-                gate_check=lambda _c: True, admit_fn=admit_fn,
-                start_worker=lambda cmd: (starts.append(cmd), 0)[1], act=lambda _c: 0,
-                repo_id_lookup=lambda _h, _r: 'repo-id', pick_fn=pick, list_backlog=lambda _r: 0,
-                issue_state=lambda _r, _n: 'OPEN',
-            )
-            after_pass = dict(state)
-            # The early step of the next pass, due and outside the interval, so only the chain can block it.
-            state['work_order_short_passes'] = fw.SUPPLY_FORCE_PASSES
-            state.pop('work_order_supply_at', None)
-            early_bits = fw.issue_scan_supply_first(
-                config, state, NOW + 60, list(workers), gate_check=lambda _c: True, admit_fn=admit_fn,
-                start_worker=lambda cmd: (early_starts.append(cmd), 0)[1], act=lambda _c: 0,
-                pick_fn=pick, count_open=lambda _r: 5, list_blocked=lambda _r: [],
-                ref_state=lambda *_a: 'OPEN', list_claimed=lambda _r: [], pr_fetch=lambda _r: list(prs),
-            )
-        return {
-            'starts': starts, 'bits': bits, 'early_starts': early_starts, 'early_bits': early_bits,
-            'supply': [c for c in starts + early_starts if 'supply-architect-pm' in c],
-            'after_pass': after_pass, 'state': state,
-        }
-
-    def assert_chain_skip(self, got, line):
-        self.assertEqual(got['supply'], [], (got['bits'], got['early_bits']))
-        self.assertIn(line, got['bits'])
-        self.assertIn(line, got['early_bits'])
-        self.assertEqual(got['state']['work_order_short_passes'], 0)
-
-    def test_chain_behind_a_live_head_blocks_supply_with_seats_to_spare(self):
-        got = self.chain_passes(6, head_live=True)
-        self.assert_chain_skip(got, 'supply_skip_chain=7:0:6')
-
-    def test_chain_behind_a_head_in_an_open_pr_blocks_supply(self):
-        self.assert_chain_skip(self.chain_passes(6, head_pr=True), 'supply_skip_chain=7:0:6')
-
-    def test_chain_behind_a_ready_head_starts_the_head_and_no_supply(self):
-        got = self.chain_passes(6, head_ready=True)
-        self.assertIn('issue_start=11203', got['bits'])
-        self.assert_chain_skip(got, 'supply_skip_chain=7:1:6')
-
-    def test_chain_of_one_blocks_supply(self):
-        self.assert_chain_skip(self.chain_passes(1, head_live=True), 'supply_skip_chain=7:0:1')
-
-    def test_chain_on_a_stuck_root_blocker_still_starts_supply(self):
-        got = self.chain_passes(6)  # #11203 is open but not ready, live or in a PR
-        self.assertEqual(len([c for c in got['starts'] if 'supply-architect-pm' in c]), 1, got['bits'])
-        self.assertIn('supply_start=7:0', got['bits'])
-
-    def test_chain_is_saved_when_the_pass_returns_before_supply(self):
-        order = {'min_active': 1, 'target_workers': 8, 'max_workers': 1}
-        got = self.chain_passes(6, head_ready=True, order=order)
-        self.assertEqual(got['after_pass'].get('work_order_last_chain'), 6, got['bits'])
-
-    def test_forced_supply_pass_still_respects_triage_interval_hours(self):
-        state = {
-            'issue_scan_backlog_sweep_at': NOW,
-            'work_order_supply_at': NOW - 600,
-            'work_order_short_passes': fw.SUPPLY_FORCE_PASSES - 1,
-        }
-        supply, _triage, bits, state, _n = self.supply([], state=state)
-        self.assertEqual(supply, [], bits)
-        self.assertIn('supply_skip_recent', bits)
-        # Early forced supply pass also respects triage_interval_hours.
-        config = scan_config('/work/app')
-        config['work_order'] = dict(self.ORDER)
-        early_starts = []
-        with patch.object(fw, 'rpc', side_effect=fake_rpc):
-            early_bits = fw.issue_scan_supply_first(
-                config, state, NOW, [], gate_check=lambda _c: True,
-                admit_fn=lambda *_a: {'admitted': True, 'occupied': 0},
-                start_worker=lambda cmd: (early_starts.append(cmd), 0)[1], act=lambda _c: 0,
-                pick_fn=pick, count_open=lambda _r: 5, list_blocked=lambda _r: [],
-                ref_state=lambda *_a: None, list_claimed=lambda _r: [], pr_fetch=lambda _r: [],
-            )
-        self.assertEqual(early_starts, [], early_bits)
-        self.assertIn('supply_skip_recent', early_bits)
-        # Once triage_interval_hours (2h = 7200s) has elapsed, the forced pass starts one supply worker.
-        state['work_order_supply_at'] = NOW - 7201
-        state['work_order_short_passes'] = fw.SUPPLY_FORCE_PASSES - 1
-        state.pop('work_order_supply_first_at', None)
-        supply, _triage, bits, state, _n = self.supply([], state=state)
-        self.assertEqual(len(supply), 1, bits)
-        self.assertEqual(state['work_order_supply_at'], NOW)
+    def test_missing_work_order_prints_no_line(self):
+        self.assertNotIn('work order:', self.notices([], order=None))
 
 
 class CoordinatorHandle(unittest.TestCase):

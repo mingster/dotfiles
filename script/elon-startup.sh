@@ -125,7 +125,7 @@ if [ -x "$here/wrap-up.sh" ] && [ -d "${PWD}/.git" -o -f "${PWD}/.git" ]; then
 fi
 
 # The four elon jobs (#1778, owner 2026-11-24): fleet-watch every 5 minutes, a waiter for worker mail, a 5 minute watch of
-# the fleet, and keeping target_workers filled. They are checked here, on the coordinator host only: fleet-watch is the Orca
+# the fleet, and keeping approved work moving. They are checked here, on the coordinator host only: fleet-watch is the Orca
 # automation (#1838), so startup only checks that it is enabled. The waiter and the watch live in the elon session, so this prints the waiter script and the 5 minute interval for the /elon skill.
 echo "== 6 elon jobs"
 if [ "$blocked" = 1 ]; then

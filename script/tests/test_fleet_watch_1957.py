@@ -110,12 +110,6 @@ class IssueScan(Base):
         self.assertEqual(len(starts_a), 3)
         self.assertFalse([b for b in log_a if 'max_workers' in b])
 
-    def test_supply_waits_at_the_ceiling(self):
-        bits, started = fw.work_order_try_supply(
-            config(max_workers=8, target=10), {}, NOW, [APP], 0, 'local', {'admitted': True}, 0, 0, live(8),
-            start_worker=lambda _c: self.fail('started'))
-        self.assertEqual((bits, started), (['supply_max_workers'], 0))
-
 
 def pr(number, review=True):
     head = ('%x' % number) * 40
