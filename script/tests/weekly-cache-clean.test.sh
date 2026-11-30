@@ -46,7 +46,7 @@ EOF
   printf '{"result":{"repos":[{"kind":"git","path":"%s"}]}}\n' "$tmp/repo" > "$tmp/repos.json"
 }
 age_stamp() { echo $(($(date +%s) - $1 * 86400)) > "$stamp"; }
-clean() { rc=0; bash "$script" "$@" > "$tmp/output" 2>&1 || rc=$?; }
+clean() { rc=0; bash "$script" "${@:---apply}" > "$tmp/output" 2>&1 || rc=$?; }
 fresh_stamp() { [ $(($(date +%s) - $(cat "$stamp"))) -lt 600 ]; }
 old_stamp() { [ $(($(date +%s) - $(cat "$stamp"))) -gt 600 ]; }
 
@@ -95,6 +95,13 @@ check 'a browser running from the cache keeps it' test -d "$pw/chromium-1200"
 setup; age_stamp 8; echo 'claude -p run playwright test later' > "$tmp/ps"; clean
 check 'a prompt that mentions the words is not a runner' test ! -e "$pw/chromium-1200"
 
+# A real host lists far more than one pipe buffer after the match; that must not read as idle.
+long_list() { echo "$1"; awk 'BEGIN { for (i = 0; i < 20000; i++) print "/usr/bin/some-other-process --number " i }'; }
+setup; age_stamp 8; long_list 'npm exec cowsay' > "$tmp/ps"; clean
+check 'a long process list still finds npm' test -d "$HOME/.npm/_npx/abc" -a ! -s "$tmp/npm.log"
+setup; age_stamp 8; long_list 'npm exec playwright test' > "$tmp/ps"; clean
+check 'a long process list still finds the test runner' test -d "$pw/chromium-1200"
+
 setup; age_stamp 8; FAKE_PS_RC=1 clean
 check 'unreadable process list removes nothing' test -d "$pw/chromium-1200" -a -d "$HOME/.npm/_npx/abc" -a ! -s "$tmp/npm.log"
 
@@ -130,6 +137,9 @@ check 'dry run removes nothing' test -d "$pw/chromium-1200" -a -d "$HOME/.npm/_n
 check 'dry run keeps the stamp' old_stamp
 setup; age_stamp 2; clean --dry-run
 check 'dry run lists even when not due' has "would remove $pw/chromium-1200"
+
+setup; age_stamp 8; rc=0; bash "$script" > "$tmp/output" 2>&1 || rc=$?
+check 'no argument previews and removes nothing' test -d "$pw/chromium-1200" -a -d "$HOME/.npm/_npx/abc" -a ! -s "$tmp/npm.log"
 
 clean --bogus
 check 'an unknown argument exits 2' test "$rc" -eq 2

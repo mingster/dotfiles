@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Weekly npm, npx and Playwright cache cleanup (#2215 5A). wrap-up.sh --daily calls it; it acts only when the per host stamp
 # is 7 or more days old, so a missed day runs next time. The last output line is the summary for the round log.
-# Usage: weekly-cache-clean.sh [--apply|--dry-run]    Details: docs/agents/fleet-install.md
+# Usage: weekly-cache-clean.sh [--dry-run|--apply]   (default: dry run)    Details: docs/agents/fleet-install.md
 set -uo pipefail
 
-dry=0
+dry=1
 case "${1:-}" in
-  ''|--apply) ;;
-  --dry-run) dry=1 ;;
-  *) echo 'Usage: weekly-cache-clean.sh [--apply|--dry-run]' >&2; exit 2 ;;
+  ''|--dry-run) ;;
+  --apply) dry=0 ;;
+  *) echo 'Usage: weekly-cache-clean.sh [--dry-run|--apply]' >&2; exit 2 ;;
 esac
 
 state=${WRAP_UP_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team}
@@ -39,22 +39,22 @@ procs=$(ps -axww -o command= 2>/dev/null) && ps_ok=1 || ps_ok=0
 
 # npm sets its title to "npm ...", and a tool started by npx runs from the _npx folder, which is about to go.
 npm_busy() {
-  printf '%s\n' "$procs" | awk -v npx="$npm_cache/_npx/" '
+  awk -v npx="$npm_cache/_npx/" '
     function tool(w) { sub(/.*\//, "", w); return w == "npm" || w == "npx" || w == "npm-cli.js" || w == "npx-cli.js" }
     tool($1) || tool($2) || index($1, npx) == 1 || index($2, npx) == 1 { print substr($0, 1, 120); found = 1; exit }
-    END { exit !found }'
+    END { exit !found }' <<< "$procs"
 }
 # A Playwright command, a test worker, or a browser started from the cache. Only launchers and flags may come before
 # "playwright test", so a command that merely mentions it (an agent prompt) does not count.
 playwright_busy() {
-  printf '%s\n' "$procs" | awk -v cache="$pw_cache/" '
+  awk -v cache="$pw_cache/" '
     index($0, cache) == 1 || $0 ~ /^[^ ]*node[^ ]* [^ ]*\/playwright(-core)?\/lib\// { print substr($0, 1, 120); found = 1; exit }
     { for (i = 1; i < NF; i++) {
         if (($i ~ /(^|\/)playwright(@[^\/]*)?$/ || $i ~ /\/playwright(-core)?\/cli\.js$/) &&
             $(i + 1) ~ /^(test|install|run-server|codegen|open)$/) { print substr($0, 1, 120); found = 1; exit }
         if ($i !~ /^-/ && $i !~ /(^|\/)(env|node|bun|bunx|npm|npx|pnpm|yarn|exec|x|run)$/) break
       } }
-    END { exit !found }'
+    END { exit !found }' <<< "$procs"
 }
 
 skipped=''
@@ -123,7 +123,7 @@ clean_playwright() {
     name=${entry##*/}
     # Browser revision folders only. ffmpeg, MCP profiles and Playwright's own bookkeeping stay.
     [[ $name =~ ^(chromium|chromium_headless_shell|chromium_tip_of_tree|chromium_tip_of_tree_headless_shell|firefox|firefox_beta|webkit)(_[a-z0-9_]+_special)?-[0-9]+$ ]] || continue
-    if printf '%s\n' "$wanted" | grep -qxF "$name"; then echo "keep $entry"
+    if grep -qxF "$name" <<< "$wanted"; then echo "keep $entry"
     else remove "$entry" || { echo "could not remove $entry"; failed=1; }
     fi
   done

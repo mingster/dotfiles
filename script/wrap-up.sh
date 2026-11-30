@@ -333,11 +333,18 @@ scheduled_round() {
   done < <(printf '%s' "$list_json" | jq -r '.result.repos[] | select(.kind == "git") | .path')
 
   # The daily extras come first, so a failing cleaner still counts toward the failure streak below.
-  [ "$round_kind" != daily ] || { weekly=$(run_limited 120 bash "$here/weekly-cache-clean.sh" "$child_mode" 2>&1) || fails="${fails:+$fails; }weekly-cache-clean exit $?"; printf '%s\n' "$weekly" >> "$detail_file"; round_log "$(printf '%s\n' "$weekly" | tail -n 1)"; }
   local free_note=''
   if [ "$round_kind" = daily ]; then
     daily_extras "$((round_limit-(SECONDS-started)))" "$detail_file" || fails="${fails:+$fails; }$extras_fail"
     free_note=" $extras_note $(disk_note "$free_before" "$(free_kb)")"
+  fi
+  if [ "$round_kind" = daily ]; then # weekly cache cleanup (#2219); out of time is not a failure
+    local weekly weekly_rc t=$((round_limit-(SECONDS-started)))
+    weekly=$(run_limited "$((t < 10 ? 10 : t > 120 ? 120 : t))" bash "$here/weekly-cache-clean.sh" "$child_mode" 2>&1); weekly_rc=$?
+    printf '%s\n' "$weekly" >> "$detail_file"
+    [ "$weekly_rc" -ne 124 ] || { weekly='weekly-cache-clean: timed out, retried next run'; weekly_rc=0; }
+    [ "$weekly_rc" -eq 0 ] || fails="${fails:+$fails; }weekly-cache-clean exit $weekly_rc"
+    round_log "${weekly##*$'\n'}"
   fi
   [ -n "$fails" ] || guarded_round_rm f "$streak"
   # Board cards move to Done here, not in fleet-watch: that pass is frozen and only alerts, and this

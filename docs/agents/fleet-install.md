@@ -23,4 +23,5 @@ The stamp updates only when both parts ran, so a skipped part is retried the nex
 
 The bun cache is not part of this step. The daily round already handles it.
 
-Preview, which removes nothing and ignores the stamp: `bash script/weekly-cache-clean.sh --dry-run`
+Preview (the default), which removes nothing and ignores the stamp: `bash script/weekly-cache-clean.sh`.
+Only `--apply` removes.
