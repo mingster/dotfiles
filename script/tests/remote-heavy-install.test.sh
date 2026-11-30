@@ -41,23 +41,23 @@ entries() { find "$store" -mindepth 2 -maxdepth 2 -type d ! -path '*/retired/*' 
 if grep -q 'lib/node-modules-store.sh' "$heavy"; then check "the remote script carries the store helper" ok; else check "the remote script carries the store helper" bad; fi
 run_heavy; rc=$?
 if [ "$rc" -eq 0 ] && [ "$(installs)" = 1 ]; then check "a checkout with no install is installed before the step" ok; else check "a checkout with no install is installed before the step" bad; fi
-case "$(readlink "$tmp/lane/node_modules")" in "$store"/*/node_modules) check "node_modules links into the remote store" ok ;; *) check "node_modules links into the remote store" bad ;; esac
+case "$(cat "$tmp/lane/node_modules/.node-modules-store-key" 2>/dev/null)" in ?*/?*) check "node_modules is a clone from the remote store" ok ;; *) check "node_modules is a clone from the remote store" bad ;; esac
 run_heavy
 if [ "$(installs)" = 1 ]; then check "an unchanged lockfile does not reinstall" ok; else check "an unchanged lockfile does not reinstall" bad; fi
 printf 'lock v2\n' > "$tmp/lane/bun.lock"
 run_heavy
 if [ "$(installs)" = 2 ] && [ "$(entries)" = 2 ]; then check "a changed lockfile builds a second entry" ok; else check "a changed lockfile builds a second entry" bad; fi
-rm "$tmp/lane/node_modules"
+chmod -R u+w "$tmp/lane/node_modules"; rm -rf "$tmp/lane/node_modules"
 run_heavy
-if [ "$(installs)" = 2 ] && [ -L "$tmp/lane/node_modules" ]; then check "a missing link relinks with no install" ok; else check "a missing link relinks with no install" bad; fi
+if [ "$(installs)" = 2 ] && [ -f "$tmp/lane/node_modules/.node-modules-store-key" ]; then check "a missing node_modules clones again with no install" ok; else check "a missing node_modules clones again with no install" bad; fi
 printf 'lock v3\n' > "$tmp/lane/bun.lock"
 INSTALL_EXIT=1 run_heavy; rc=$?
 if [ "$rc" -ne 0 ] && [ "$(entries)" = 2 ] && [ -z "$(find "$store" -name '.tmp-*')" ]; then check "a failed install exits non zero and leaves no entry" ok; else check "a failed install exits non zero and leaves no entry" bad; fi
 # A real node_modules from before the store whose stamp no longer matches moves to retired/, never deleted.
-rm "$tmp/lane/node_modules"; mkdir "$tmp/lane/node_modules"; echo keep > "$tmp/lane/node_modules/marker"
+chmod -R u+w "$tmp/lane/node_modules"; rm -rf "$tmp/lane/node_modules"; mkdir "$tmp/lane/node_modules"; echo keep > "$tmp/lane/node_modules/marker"
 printf 'lock v1\n' > "$tmp/lane/bun.lock"; echo stale > "$tmp/lane/.remote-heavy-lock-sha"
 run_heavy
-if [ -L "$tmp/lane/node_modules" ] && grep -qs keep "$store"/retired/*/marker; then check "an old real folder is moved to retired/" ok; else check "an old real folder is moved to retired/" bad; fi
+if [ -f "$tmp/lane/node_modules/.node-modules-store-key" ] && grep -qs keep "$store"/retired/*/node_modules/marker; then check "an old real folder is moved to retired/" ok; else check "an old real folder is moved to retired/" bad; fi
 
 # Two runs on one host never share an install log (#1599). Lane b fails after lane a has started writing.
 export TMPDIR="$tmp/tmpd"; mkdir -p "$TMPDIR" "$tmp/lane-a" "$tmp/lane-b"
@@ -100,21 +100,21 @@ export GEN_LOG="$tmp/gens"; : > "$INSTALL_LOG"; : > "$GEN_LOG"
 run_sub() { PATH="$tmp/bin:$PATH" bash "$heavy" --host fixture --repo-dir checkout --dir "$tmp/lane-s" --sub web --gate "$tmp/gate" -- true >"$tmp/out" 2>&1; }
 count() { wc -l < "$1" | tr -d ' '; }
 run_sub
-if [ "$(count "$INSTALL_LOG")" = 1 ] && [ "$(count "$GEN_LOG")" = 1 ] && [ -L "$tmp/lane-s/web/node_modules" ]; then check "a lockfile in the sub dir is found: builds once and runs the postinstall" ok; else check "a lockfile in the sub dir is found: builds once and runs the postinstall" bad; fi
+if [ "$(count "$INSTALL_LOG")" = 1 ] && [ "$(count "$GEN_LOG")" = 1 ] && [ -f "$tmp/lane-s/web/node_modules/.node-modules-store-key" ]; then check "a lockfile in the sub dir is found: builds once and runs the postinstall" ok; else check "a lockfile in the sub dir is found: builds once and runs the postinstall" bad; fi
 run_sub
 if [ "$(count "$INSTALL_LOG")" = 1 ] && [ "$(count "$GEN_LOG")" = 1 ]; then check "an unchanged head skips install and postinstall" ok; else check "an unchanged head skips install and postinstall" bad; fi
-first=$(readlink "$tmp/lane-s/web/node_modules")
+first=$(cat "$tmp/lane-s/web/node_modules/.node-modules-store-key")
 printf 'model A {}\nmodel B {}\n' > "$tmp/lane-s/web/prisma/schema.prisma"
 run_sub
-if [ "$(readlink "$tmp/lane-s/web/node_modules")" != "$first" ] && [ -d "$first" ] && [ "$(count "$GEN_LOG")" = 2 ]; then check "a schema only change links a new entry and keeps the old one" ok; else check "a schema only change links a new entry and keeps the old one" bad; fi
-# A failing postinstall fails the run and drops the new link, so the next run tries again.
+if [ "$(cat "$tmp/lane-s/web/node_modules/.node-modules-store-key")" != "$first" ] && [ -d "$store/$first/node_modules" ] && [ "$(count "$GEN_LOG")" = 2 ]; then check "a schema only change links a new entry and keeps the old one" ok; else check "a schema only change links a new entry and keeps the old one" bad; fi
+# A failing postinstall fails the run and drops the new clone, so the next run tries again.
 printf 'model C {}\n' > "$tmp/lane-s/web/prisma/schema.prisma"
 POSTINSTALL_EXIT=1 run_sub; rc=$?
 if [ "$rc" -ne 0 ]; then check "a failing postinstall exits non zero" ok; else check "a failing postinstall exits non zero" bad; fi
 if grep -q 'postinstall: boom-line' "$tmp/out"; then check "a failing postinstall prints its log line" ok; else check "a failing postinstall prints its log line" bad; fi
-if [ ! -e "$tmp/lane-s/web/node_modules" ]; then check "a failing postinstall leaves no link" ok; else check "a failing postinstall leaves no link" bad; fi
+if [ ! -e "$tmp/lane-s/web/node_modules" ]; then check "a failing postinstall leaves no clone" ok; else check "a failing postinstall leaves no clone" bad; fi
 run_sub
-if [ -L "$tmp/lane-s/web/node_modules" ] && [ "$(count "$GEN_LOG")" = 4 ]; then check "the next run links and runs the postinstall again" ok; else check "the next run links and runs the postinstall again" bad; fi
+if [ -f "$tmp/lane-s/web/node_modules/.node-modules-store-key" ] && [ "$(count "$GEN_LOG")" = 4 ]; then check "the next run clones and runs the postinstall again" ok; else check "the next run clones and runs the postinstall again" bad; fi
 
 echo "remote-heavy-install: $pass passed, $fail failed"
 [ "$fail" -eq 0  ]

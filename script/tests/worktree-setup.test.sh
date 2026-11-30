@@ -34,8 +34,8 @@ git -C "$tmp/main" worktree add -q "$tmp/wt" -b w origin/main
 [ "$(git -C "$tmp/main" rev-parse HEAD)" = "$before" ] && ok || bad "main checkout HEAD unchanged"
 [ "$(cat "$tmp/main/package.json")" = dirty ] && ok || bad "dirty main file untouched"
 [ "$(wc -l < "$BUN_LOG" | tr -d ' ')" = 1 ] && ok || bad "install ran once"
-[ -L "$tmp/wt/node_modules" ] && ok || bad "node_modules is a link"
-case "$(readlink "$tmp/wt/node_modules")" in "$tmp/store/"*/node_modules) ok ;; *) bad "link points into the store" ;; esac
+[ -d "$tmp/wt/node_modules" ] && [ ! -L "$tmp/wt/node_modules" ] && ok || bad "node_modules is a real folder"
+[ -d "$tmp/store/$(cat "$tmp/wt/node_modules/.node-modules-store-key" 2>/dev/null)/node_modules" ] && ok || bad "the clone comes from a store entry"
 
 # node_modules present: no second install
 (cd "$tmp/wt" && bash "$script") && ok || bad "second run exits 0"
@@ -51,7 +51,7 @@ mine=$(git -C "$tmp/wt" rev-parse HEAD)
 # a project in a subfolder (package.json under web/) gets its install there
 mkdir "$tmp/wt/web"; echo '{}' > "$tmp/wt/web/package.json"; echo lockweb > "$tmp/wt/web/bun.lock"
 (cd "$tmp/wt" && bash "$script") && ok || bad "subfolder run exits 0"
-[ -L "$tmp/wt/web/node_modules" ] && [ -d "$tmp/wt/web/node_modules" ] && ok || bad "web/ linked to its entry"
+[ -f "$tmp/wt/web/node_modules/.node-modules-store-key" ] && ok || bad "web/ cloned from its entry"
 [ "$(wc -l < "$BUN_LOG" | tr -d ' ')" = 2 ] && ok || bad "one install for web/"
 
 # a repo with .githooks/commit-msg gets core.hooksPath; one without is left alone

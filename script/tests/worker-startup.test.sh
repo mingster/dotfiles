@@ -332,15 +332,15 @@ set -e
 lines2=$(wc -l <"$BUN_LOG" | tr -d ' ')
 [ "$lines1" = "$lines2" ] && ok || bad "bun install skipped when lock unchanged ($lines1 vs $lines2)"
 # A real node_modules stays while its lockfile is unchanged, and moves to retired/ (never deleted) once it changes.
-rm "$bunrepo/node_modules"; mkdir "$bunrepo/node_modules"; echo mine >"$bunrepo/node_modules/marker"
+chmod -R u+w "$bunrepo/node_modules"; rm -rf "$bunrepo/node_modules"; mkdir "$bunrepo/node_modules"; echo mine >"$bunrepo/node_modules/marker"
 PATH="$bin:$PATH" FLEET_PULL_CONFIG="$tmp/fleet4.json" HOME="$tmp/home-bun" bash "$script" --host-check 2>>"$tmp/h6.err"
 [ -d "$bunrepo/node_modules" ] && [ ! -L "$bunrepo/node_modules" ] && ok || bad "a real folder stays while the lockfile is unchanged"
 printf 'lock-bytes 2\n' >"$bunrepo/bun.lock"
 git -C "$bunrepo" commit -qam lock2
 git -C "$bunrepo" push -q
 PATH="$bin:$PATH" FLEET_PULL_CONFIG="$tmp/fleet4.json" HOME="$tmp/home-bun" bash "$script" --host-check 2>>"$tmp/h6.err"
-[ -L "$bunrepo/node_modules" ] && ok || bad "a lockfile change links the real folder's place"
-grep -qs mine "$tmp/home-bun/.node-modules-store/retired/"*/marker && ok || bad "the real folder is kept in retired/"
+[ -f "$bunrepo/node_modules/.node-modules-store-key" ] && ok || bad "a lockfile change clones into the real folder's place"
+grep -qs mine "$tmp/home-bun/.node-modules-store/retired/"*/node_modules/marker && ok || bad "the real folder is kept in retired/"
 unset BUN_LOG
 
 # Root + web lockfiles: separate state per lock; install only in dirs whose lock changed
@@ -374,7 +374,7 @@ set -e
 [ "$ec" = 0 ] && ok || bad "dual lock second run exits 0"
 dual_lines2=$(wc -l <"$BUN_LOG" | tr -d ' ')
 [ "$dual_lines1" = "$dual_lines2" ] && ok || bad "dual lock unchanged skips install"
-web_target1=$(readlink "$dual/web/node_modules")
+web_target1=$(cat "$dual/web/node_modules/.node-modules-store-key")
 printf '\n' >>"$dual/web/bun.lock"
 git -C "$dual" add web/bun.lock
 git -C "$dual" commit -qm web-lock
@@ -388,11 +388,11 @@ dual_lines3=$(wc -l <"$BUN_LOG" | tr -d ' ')
 [ "$dual_lines3" -eq $((dual_lines2 + 1)) ] && ok || bad "web lock change should add one install ($dual_lines2 -> $dual_lines3)"
 last_install=$(tail -1 "$BUN_LOG")
 grep -q "/dual-web/" <<<"$last_install" && ok || bad "last bun install should build the web store entry ($last_install)"
-[ -L "$dual/web/node_modules" ] && ok || bad "web node_modules is a link into the store"
+[ -f "$dual/web/node_modules/.node-modules-store-key" ] && ok || bad "web node_modules is a clone from the store"
 # T6 (#2217): the lockfile change relinks the linked folder to a new entry; the old entry stays for its other users.
-web_target2=$(readlink "$dual/web/node_modules")
+web_target2=$(cat "$dual/web/node_modules/.node-modules-store-key")
 [ -n "$web_target1" ] && [ "$web_target2" != "$web_target1" ] && ok || bad "a lockfile change relinks to a new entry ($web_target1 -> $web_target2)"
-[ -d "$web_target1" ] && ok || bad "the old entry stays after a relink"
+[ -d "$tmp/home-bun/.node-modules-store/$web_target1" ] && ok || bad "the old entry stays after a relink"
 unset BUN_LOG
 
 # --- orca stub + --run: records worker-start; delegates start-cursor-worker path ---
@@ -1401,14 +1401,14 @@ unset -f python3 2>/dev/null || true
 t6_run run_t6_none "$tmp/spec-t6-none.txt"
 [ ! -e "$t6wt/web/node_modules" ] && ok || bad "a Setup: none start links nothing"
 t6_run run_t6a "$spec_file"; ec_t6a=$?
-t6_first=$(readlink "$t6wt/web/node_modules")
+t6_first=$(cat "$t6wt/web/node_modules/.node-modules-store-key")
 echo lock-b >"$t6wt/web/bun.lock"
 t6_run run_t6b "$spec_file"; ec_t6b=$?
 set -e
 [ "$ec_t6a" = 0 ] && [ "$ec_t6b" = 0 ] && ok || bad "T6 starts exit 0 ($ec_t6a $ec_t6b) $(tail -5 "$tmp/t6.err")"
-case "$t6_first" in "$tmp/store-t6/"*/node_modules) ok ;; *) bad "T6 the start links the worktree into the store ($t6_first)" ;; esac
-t6_second=$(readlink "$t6wt/web/node_modules")
-[ -n "$t6_second" ] && [ "$t6_second" != "$t6_first" ] && [ -d "$t6_first" ] && ok || bad "T6 a lockfile change relinks at the next start ($t6_first -> $t6_second)"
+[ -n "$t6_first" ] && [ -d "$tmp/store-t6/$t6_first/node_modules" ] && ok || bad "T6 the start clones the worktree from the store ($t6_first)"
+t6_second=$(cat "$t6wt/web/node_modules/.node-modules-store-key")
+[ -n "$t6_second" ] && [ "$t6_second" != "$t6_first" ] && [ -d "$tmp/store-t6/$t6_first" ] && ok || bad "T6 a lockfile change relinks at the next start ($t6_first -> $t6_second)"
 
 # Load sensor failure and timeout: refusal line, exit 4, not a generic failure
 cat >"$tmp/load-fail.sh" <<'EOS'

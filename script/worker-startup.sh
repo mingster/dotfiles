@@ -188,7 +188,7 @@ lock_sha256() { # <file>
   fi
 }
 
-# The lockfile check: each package dir links to the shared store entry for its key (lib/node-modules-store.sh, #2217).
+# The lockfile check: each package dir gets a clone of the shared store entry for its key (lib/node-modules-store.sh, #2217).
 # A lockfile that changed since the last recorded check also moves a real node_modules folder aside and links it.
 store_link_if_lock_changed() { # <repo_dir>
   [ -d "$1" ] || return 0

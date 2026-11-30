@@ -1,10 +1,11 @@
 # shellcheck shell=bash
 # Shared node_modules store (#2217, docs/agents/fleet-install.md). Source it, then call:
 #   nm_store_link [--relink-real] <package dir>
-# It makes <package dir>/node_modules a symbolic link to the host's store entry for the dependency key (the lockfile
-# hash plus the Prisma schema hash), building the entry once under a per key lock. A missing node_modules or a link to
-# another key is (re)linked; a real folder stays unless --relink-real, which moves it (never deletes it) into
-# <store>/retired/. After a new link the project's own postinstall runs in the package dir.
+# It makes <package dir>/node_modules a copy on write clone of the host's store entry for the dependency key (the
+# lockfile hash plus the Prisma schema hash), building the entry once under a per key lock. The clone carries a
+# .node-modules-store-key stamp. A missing node_modules, a symbolic link, or a clone of another key is (re)cloned, the
+# old clone moving into <store>/retired/; a real folder with no stamp stays unless --relink-real, which also moves it
+# there (never deletes it). After a new clone the project's own postinstall runs in the package dir.
 # Store root: NODE_MODULES_STORE, default ~/.node-modules-store. An entry is <store>/<project>/<key>/, a copy of the
 # project's files with node_modules beside them, so links the postinstall writes inside node_modules resolve there.
 # Plain bash 3.2: the remote heavy check sends this file's text to the remote host ahead of its own script.
@@ -119,24 +120,37 @@ nm_store_postinstall() { # <dir>: the project's own postinstall (generated code 
   return "$rc"
 }
 
+nm_store_clone() { # <entry node_modules> <dest>: a copy on write clone, or a full copy where the filesystem has none
+  local flag
+  case "$(uname -s)" in Darwin) flag=-c ;; *) flag=--reflink=always ;; esac
+  if ! cp -R "$flag" "$1" "$2" 2>/dev/null; then
+    if [ -e "$2" ]; then chmod -R u+w "$2"; rm -rf "$2"; fi
+    echo "node-modules-store: this filesystem cannot clone, making a full copy of $1" >&2
+    cp -R "$1" "$2" || return 1
+  fi
+  # The entry's folders are read only; the worktree's own copy is the worker's to change.
+  find "$2" -type d ! -perm -u+w -exec chmod u+w {} +
+}
+
 nm_store_link() { # [--relink-real] <package dir>
-  local relink_real=0 dir key project root projdir entry target nm lock rc retired
+  local relink_real=0 dir key project root projdir entry target nm stamp lock rc retired tmpnm
   if [ "${1:-}" = --relink-real ]; then relink_real=1; shift; fi
   dir=$(cd "$1" && pwd -P) || return 1
   nm="$dir/node_modules"
+  stamp="$nm/.node-modules-store-key"
   if ! nm_store_lockfile "$dir" >/dev/null; then
     echo "node-modules-store: no bun.lock in $dir, nothing linked" >&2
     return 0
   fi
-  # An existing real folder stays until the caller saw its lockfile change.
-  if [ -d "$nm" ] && [ ! -L "$nm" ] && [ "$relink_real" = 0 ]; then return 0; fi
+  # A real folder the store did not make stays until the caller saw its lockfile change.
+  if [ -d "$nm" ] && [ ! -L "$nm" ] && [ ! -f "$stamp" ] && [ "$relink_real" = 0 ]; then return 0; fi
   key=$(nm_store_key "$dir") || return 1
   project=$(nm_store_project "$dir")
   root=$(nm_store_root)
   projdir="$root/$project"
   entry="$projdir/$key"
   target="$entry/node_modules"
-  if [ -L "$nm" ] && [ "$(readlink "$nm")" = "$target" ] && [ -d "$target" ]; then
+  if [ -d "$nm" ] && [ ! -L "$nm" ] && [ "$(cat "$stamp" 2>/dev/null)" = "$project/$key" ]; then
     nm_store_exclude "$dir"
     return 0
   fi
@@ -155,14 +169,23 @@ nm_store_link() { # [--relink-real] <package dir>
       *) echo "node-modules-store: timed out waiting for the build of $project/$key" >&2; return 1 ;;
     esac
   fi
-  if [ -d "$nm" ] && [ ! -L "$nm" ]; then
-    retired="$root/retired/$project-$(date +%Y%m%d%H%M%S)-$$"
-    mkdir -p "$root/retired" && mv "$nm" "$retired" || return 1
+  # node_modules is a clone of the entry, not a link: Turbopack's next build cannot resolve packages through a link
+  # that points outside the project. A clone shares the entry's disk blocks until a file changes.
+  tmpnm="$dir/.node_modules.store-tmp.$$"
+  nm_store_clone "$target" "$tmpnm" || { [ ! -e "$tmpnm" ] || { chmod -R u+w "$tmpnm"; rm -rf "$tmpnm"; }; return 1; }
+  printf '%s\n' "$project/$key" > "$tmpnm/.node-modules-store-key"
+  if [ -L "$nm" ]; then
+    rm -f "$nm"
+  elif [ -d "$nm" ]; then
+    mkdir -p "$root/retired" || return 1
+    retired=$(mktemp -d "$root/retired/$project-$(date +%Y%m%d%H%M%S).XXXXXX") || return 1
+    retired="$retired/node_modules"
+    mv "$nm" "$retired" || return 1
     echo "node-modules-store: moved the old node_modules of $dir to $retired" >&2
   fi
-  ln -sfn "$target" "$nm" || return 1
-  echo "node-modules-store: linked $nm -> $target" >&2
+  mv "$tmpnm" "$nm" || return 1
+  echo "node-modules-store: cloned $target into $nm" >&2
   nm_store_exclude "$dir" || return 1
-  # A failed postinstall drops the new link (only the link, never the entry), so the next run links and tries again.
-  nm_store_postinstall "$dir" || { rm -f "$nm"; return 1; }
+  # A failed postinstall removes the clone it just made (never the entry), so the next run clones and tries again.
+  nm_store_postinstall "$dir" || { rm -rf "$nm"; return 1; }
 }

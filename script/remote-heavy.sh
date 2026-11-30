@@ -103,15 +103,17 @@ gate="${gate/#\$HOME/$HOME}"
 cd "$dir"
 git checkout -q --detach "$sha"
 cd "./$sub"
-# The install is the shared store helper (lib/node-modules-store.sh, sent ahead of this script): node_modules links to
-# the host's entry for the lockfile and Prisma schema, and the project's postinstall runs when the link changes (#2217).
-# A real node_modules folder from before the store stays while its stamp (lockfile hash plus schema hash) still matches.
+# The install is the shared store helper (lib/node-modules-store.sh, sent ahead of this script): node_modules is a
+# clone of the host's entry for the lockfile and Prisma schema, and the project's postinstall runs after a new clone
+# (#2217). A real node_modules folder from before the store stays while its stamp (lockfile hash plus schema hash) still
+# matches.
 stamp=.remote-heavy-lock-sha
 if nm_store_lockfile . >/dev/null; then
   schema_sum=none
   [ ! -f prisma/schema.prisma ] || schema_sum=$(nm_store_sum prisma/schema.prisma)
   want="$(nm_store_sum "$(nm_store_lockfile .)"):$schema_sum"
-  if [ ! -d node_modules ] || [ -L node_modules ] || [ "$(cat "$stamp" 2>/dev/null)" != "$want" ]; then
+  if [ ! -d node_modules ] || [ -L node_modules ] || [ -f node_modules/.node-modules-store-key ] \
+    || [ "$(cat "$stamp" 2>/dev/null)" != "$want" ]; then
     rm -f "$stamp"
     nm_store_link --relink-real . || exit 1
   fi
