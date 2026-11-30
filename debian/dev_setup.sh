@@ -22,28 +22,12 @@ simple() {
     echo -e "\033[1;35mChecking requirements...\033[0m"
     echo ""
 
-    # FUSE (Filesystem in Userspace) is required to use AppImages
-    if ! command -v fusermount -V &> /dev/null; then
-        echo -e "\033[1;31mFUSE not found!\033[0m"
-        exit
-    else
-        fusermount -V
-    fi
-
     # Lua is required for z.lua
     if ! command -v lua -v &> /dev/null; then
         echo -e "\033[1;31mLua not found!\033[0m"
         exit
     else 
         lua -v
-    fi
-   
-    # npm is required to install LSP servers
-    if ! command -v npm -v &> /dev/null; then
-        echo -e "\033[1;31mnpm not found!\033[0m"
-        exit
-    else 
-        npm -v
     fi
 
     # ----------------------------------------------------------------------------------------------

@@ -21,7 +21,7 @@ alias ..='cd ..'
 alias c='clear'
 alias e='exit'
 alias ff='fzf'
-alias ee='vim $(fzf --height 40% --reverse)'
+alias ee='vi $(fzf --height 40% --reverse)'
 
 # are we using kitty terminal?
 [ "$TERM" = "xterm-kitty" ] && alias ssh="kitty +kitten ssh"
