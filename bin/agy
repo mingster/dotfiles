@@ -1,6 +1,13 @@
 #!/bin/sh
 # Run the real agy with the SSH variables removed. In an SSH session agy switches to a file
 # token store that is empty after a keychain sign-in; without them it always uses the keychain.
+# Other copies of this wrapper on PATH are skipped (see the marker), so two wrapper directories
+# with no real agy end in an error instead of running each other forever.
+# An older copy has no marker, so AGY_WRAPPER_PID catches the way back: exec keeps the PID, while
+# an agy started by agy gets a new one and is not stopped.
+# marker: agy-wrapper-loop-guard
+[ "${AGY_WRAPPER_PID-}" != "$$" ] || { echo 'agy wrapper: real agy not found on PATH (wrapper re-entered)' >&2; exit 127; }
+export AGY_WRAPPER_PID=$$
 unset SSH_CONNECTION SSH_TTY SSH_CLIENT
 self=$(cd "$(dirname "$0")" && pwd -P)
 real=
@@ -9,11 +16,11 @@ IFS=:
 for dir in $PATH; do
   [ -n "$dir" ] || continue
   [ "$(cd "$dir" 2>/dev/null && pwd -P)" = "$self" ] && continue
-  if [ -x "$dir/agy" ] && [ ! -d "$dir/agy" ]; then
+  if [ -x "$dir/agy" ] && [ ! -d "$dir/agy" ] && ! grep -q 'marker: agy-wrapper-loop-guard' "$dir/agy" 2>/dev/null; then
     real=$dir/agy
     break
   fi
 done
 IFS=$old_ifs
-[ -n "$real" ] || { echo 'agy wrapper: no agy found on PATH' >&2; exit 127; }
+[ -n "$real" ] || { echo 'agy wrapper: real agy not found on PATH (no agy found)' >&2; exit 127; }
 exec "$real" "$@"
