@@ -1,1 +1,1 @@
-Removed the unused sketchybar config and its commented install block from mac/system_setup.sh.
+Removed the unused sketchybar config, its commented install block, and its start/stop lines in mac/bin/start_yabai.sh and stop_yabai.sh.
