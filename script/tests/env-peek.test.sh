@@ -43,6 +43,25 @@ check "quoted plain value loses its quotes" "$([ "$(line QUOTED_PLAIN)" = "QUOTE
 check "empty key" "$([ "$(line EMPTY)" = "EMPTY = <empty>" ] && echo 0 || echo 1)"
 check "missing key" "$([ "$(line ABSENT)" = "ABSENT = <missing>" ] && echo 0 || echo 1)"
 
+# URL shapes (#11396): empty user, user and password, special character password, no password. Fake values only.
+P_EMPTY=fakeemptyuserpw; P_BOTH=fakebothpw; P_SPECIAL='fa/ke@pw:#1'; U_ONLY=fakeonlyuser; U_BOTH=fakebothuser
+cat >"$tmp/url.env" <<ENV
+REDIS_EMPTY=redis://:$P_EMPTY@cache.example.com:6379/0
+REDIS_BOTH=redis://$U_BOTH:$P_BOTH@cache.example.com:6379
+PG_SPECIAL=postgres://fakeuser:$P_SPECIAL@db.example.com:5432/app
+PG_NOPW=postgres://$U_ONLY@db.example.com:5432/app
+NO_CREDS=https://api.example.com/v1
+ENV
+uout=$(python3 "$peek" "$tmp/url.env")
+uline() { grep "^$1 = " <<<"$uout"; }
+check "empty user URL masks the password" "$(lacks "$(uline REDIS_EMPTY)" "$P_EMPTY")"
+check "empty user URL keeps the host" "$(has "$(uline REDIS_EMPTY)" '@cache\.example\.com:6379/0')"
+check "user and password URL masks both" "$([ "$(lacks "$(uline REDIS_BOTH)" "$P_BOTH")" = 0 ] && lacks "$(uline REDIS_BOTH)" "$U_BOTH" || echo 1)"
+check "special character password fully masked" "$([ "$(lacks "$(uline PG_SPECIAL)" "fa/ke")" = 0 ] && [ "$(lacks "$(uline PG_SPECIAL)" "pw:#1")" = 0 ] && lacks "$(uline PG_SPECIAL)" "ke@pw" || echo 1)"
+check "special character URL keeps the host" "$(has "$(uline PG_SPECIAL)" '@db\.example\.com:5432/app')"
+check "user only URL masks the user" "$(lacks "$(uline PG_NOPW)" "$U_ONLY")"
+check "URL with no credentials is unchanged" "$(has "$(uline NO_CREDS)" '^NO_CREDS = https://api\.example\.com/v1  \(fp ')"
+
 all=$(python3 "$peek" "$tmp/.env")
 check "no key args lists every key sorted" "$([ "$(cut -d' ' -f1 <<<"$all" | tr '\n' ' ')" = "API_TOKEN DATABASE_URL EMPTY MSSQL PLAIN QUOTED_PASSWORD QUOTED_PLAIN " ] && echo 0 || echo 1)"
 long=$(printf 'x%.0s' $(seq 61))

@@ -27,7 +27,9 @@ import sys
 GATE = os.environ.get("SECRETS_GATE", "/opt/secrets-gate/secrets-gate")
 
 SECRET_NAME = re.compile(r"SECRET|PASSW|TOKEN|KEY|PRIVATE|CRED|AUTH|SALT|SIGNING|WEBHOOK_ID|DSN", re.I)
-URL_CREDS = re.compile(r"^([a-z][a-z0-9+.-]*://)([^:@/;]+)(:[^@/]*)?@", re.I)
+# Everything between the scheme and the last "@" is credentials: the user may be empty (redis://:pw@host)
+# and the password may hold "/", "@" or ":" unencoded. A key value string (;user=a;password=b) is left to KV_CREDS.
+URL_CREDS = re.compile(r"^([a-z][a-z0-9+.-]*://)[^;\s]*@", re.I)
 KV_CREDS = re.compile(r"((?:^|;)\s*(?:user(?:\s*id)?|uid|username|password|pwd)\s*=)[^;]*", re.I)
 
 
