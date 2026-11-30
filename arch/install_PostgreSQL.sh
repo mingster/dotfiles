@@ -26,28 +26,28 @@ sudo systemctl status postgresql
 ## in the psql session, type \password postgres to set the password.
 #
 psql -U postgres
-\password
+#\password
 
 # CREATE NEW user
 # CREATE ROLE postgres WITH LOGIN PASSWORD 'quoted password' [OPTIONS]
 
 # in the psql sessesion, create new user as follow:
-CREATE ROLE APP_USER WITH LOGIN PASSWORD 'change-me';
+#CREATE ROLE APP_USER WITH LOGIN PASSWORD 'change-me';
 
 # you can \du to list out users.
 #
 # allow APP_USER user to create db:
-ALTER ROLE APP_USER CREATEDB;
+#ALTER ROLE APP_USER CREATEDB;
 
 #\q to quit psql
 
 # reconnect using the new user
-psql postgres -U app_user
+#psql postgres -U app_user
 
 # Create new database and its permission:
 
-CREATE DATABASE app_db;
-GRANT ALL PRIVILEGES ON DATABASE app_db TO app_user;
+#CREATE DATABASE app_db;
+#GRANT ALL PRIVILEGES ON DATABASE app_db TO app_user;
 
 # \list
 # \connect app_db
