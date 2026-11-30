@@ -2546,7 +2546,10 @@ check_pinned() {
     return 2
   fi
   # The archive has no history; the stale-copy check reads releases from this repo up to the pin.
-  # The repo is named before DOTFILES changes: assignments on one command line apply left to right.
+  # Prefix assignments are all expanded before any takes effect, so DOTFILES still holds the repo path
+  # when the history repo is set.
+  # The values are read before the child sees the new DOTFILES, so the warning is a false positive.
+  # shellcheck disable=SC2097,SC2098
   AGENT_TEAM_HISTORY_REPO="$DOTFILES" AGENT_TEAM_HISTORY_REV="$pin" DOTFILES="$tmp" \
     bash "$tmp/script/agent-team.sh" check --project-only "$target" || rc=$?
   rm -rf "$tmp"
