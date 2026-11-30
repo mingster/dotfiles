@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# prune-node-versions.sh with a fake asdf and ps (#2218, cases N1 to N4). Never touches the real asdf or HOME.
+here=$(cd "$(dirname "$0")/.." && pwd)
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+pass=0; fail=0
+check() { if [ "$2" = 0 ]; then pass=$((pass+1)); echo "ok   $1"; else fail=$((fail+1)); echo "FAIL $1"; fi; }
+mkdir -p "$tmp/bin" "$tmp/home"
+cat > "$tmp/bin/asdf" <<'FAKE'
+#!/usr/bin/env bash
+case "$1 $2" in
+  'list nodejs') for v in $FAKE_NODES; do printf '  %s\n' "$v"; done ;;
+  'uninstall nodejs') echo "$3" >> "$FAKE_LOG" ;;
+esac
+FAKE
+cat > "$tmp/bin/ps" <<'FAKE'
+#!/usr/bin/env bash
+[ -z "${FAKE_PS:-}" ] || echo "$FAKE_PS"
+FAKE
+chmod +x "$tmp/bin/"*
+export HOME="$tmp/home" FAKE_LOG="$tmp/log" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export FAKE_NODES='18.20.0 20.17.0 20.18.0 22.11.0 22.12.0'
+mk() { git init -q -b main "$1"; git -C "$1" -c user.name=T -c user.email=t@example.invalid commit -q --allow-empty -m c; }
+mk "$tmp/a"; mk "$tmp/b"
+echo 'nodejs 22.12.0' > "$tmp/a/.tool-versions"; echo 'nodejs 20.18.0' > "$tmp/b/.tool-versions"
+run() { PATH="$tmp/bin:$PATH" bash "$here/prune-node-versions.sh" "$@"; }
+
+: > "$tmp/log"; out=$(run --repo "$tmp/a" --repo "$tmp/b")
+[ "$(cat "$tmp/log")" = 18.20.0 ]; check 'N1 uninstalls only 18.20.0' $?
+[ "$(run --keep-set --repo "$tmp/a" --repo "$tmp/b" | paste -sd' ' -)" = '20.17.0 20.18.0 22.11.0 22.12.0' ]; check 'N1 keep set' $?
+printf '%s\n' "$out" | grep -q 'keep 20.17.0 (previous pin of 20.18.0)'; check 'N1 logs each keep' $?
+printf '%s\n' "$out" | grep -q 'uninstalled 18.20.0'; check 'N1 logs the uninstall' $?
+
+: > "$tmp/log"; FAKE_PS='/h/.asdf/installs/nodejs/18.20.0/bin/node server.js' run --repo "$tmp/a" --repo "$tmp/b" >/dev/null
+[ ! -s "$tmp/log" ]; check 'N2 a version a running process uses is kept' $?
+
+git -C "$tmp/a" worktree add -q "$tmp/wt" -b wt; echo 'nodejs 18.20.0' > "$tmp/wt/.tool-versions"
+: > "$tmp/log"; run --repo "$tmp/a" --repo "$tmp/b" >/dev/null
+[ ! -s "$tmp/log" ]; check 'N3 a version pinned only by a live worktree is kept' $?
+git -C "$tmp/a" worktree remove --force "$tmp/wt"
+
+mkdir "$tmp/nobin"; ln -s "$(command -v dirname)" "$tmp/nobin/dirname"
+out=$(PATH="$tmp/nobin:/usr/bin:/bin" /bin/bash "$here/prune-node-versions.sh" --repo "$tmp/a"); rc=$?
+{ [ "$rc" = 0 ] && printf '%s\n' "$out" | grep -q skipped; }; check 'N4 no asdf prints skipped, exits 0' $?
+
+: > "$tmp/log"; out=$(run --dry-run --repo "$tmp/a" --repo "$tmp/b")
+{ [ ! -s "$tmp/log" ] && printf '%s\n' "$out" | grep -q 'would uninstall 18.20.0'; }; check '--dry-run lists and uninstalls nothing' $?
+
+echo 'nodejs 22' > "$tmp/b/.tool-versions"
+[ "$(run --keep-set --repo "$tmp/b" | paste -sd' ' -)" = '22.11.0 22.12.0' ]; check 'prefix pin 22 resolves to 22.12.0 and its previous' $?
+mkdir "$tmp/empty"; mk "$tmp/empty/r"; : > "$tmp/log"
+out=$(run --repo "$tmp/empty/r"); { [ ! -s "$tmp/log" ] && printf '%s\n' "$out" | grep -q 'no node pin'; }; check 'no pin anywhere: nothing is uninstalled' $?
+[ "$fail" = 0 ] || { echo "$fail failed"; exit 1; }
+echo "all $pass passed"

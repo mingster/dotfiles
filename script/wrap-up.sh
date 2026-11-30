@@ -25,6 +25,7 @@ run_limited() {
 run() { if [ "$dry" = 1 ]; then echo "[dry-run] $*"; else "$@"; fi; }
 real() { if [ -d "$1" ]; then (cd -P "$1" && pwd); else printf '%s\n' "$1"; fi; }
 wrap_up_failed=0
+daily_repos=()
 fail_item() {
   if [ -n "${failures_file:-}" ] && [ -f "$failures_file" ]; then
     printf '%s\t%s\n' "$1" "$2" >> "$failures_file"
@@ -208,6 +209,15 @@ daily_extras() {
     if [ "$rc" -eq 124 ]; then extras_note="$extras_note, $tool timed out"
     elif [ "$rc" -ne 0 ]; then fail="${fail:+$fail, }$tool exit $rc"; fi
   done
+  # Node versions outside the keep set (#2218): one line per version kept or uninstalled; skipped when asdf is missing.
+  local node_args=() node_out node_rc=0 r
+  for r in ${daily_repos[@]+"${daily_repos[@]}"}; do node_args+=(--repo "$r"); done
+  [ "${scheduled_dry:-0}" != 1 ] || node_args+=(--dry-run)
+  if [ -x "$here/prune-node-versions.sh" ]; then
+    node_out=$(run_limited "${WRAP_UP_DAILY_TOOL_TIMEOUT:-120}" "$here/prune-node-versions.sh" ${node_args[@]+"${node_args[@]}"} 2>&1) || node_rc=$?
+    while IFS= read -r f; do [ -z "$f" ] || daily_say "node: $f"; done <<< "$node_out"
+    [ "$node_rc" -eq 0 ] || fail="${fail:+$fail, }prune-node-versions exit $node_rc"
+  fi
   [ -z "$fail" ] || { extras_fail=$fail; return 1; }
 }
 scheduled_round() {
@@ -290,6 +300,7 @@ scheduled_round() {
   while IFS= read -r repo_path; do
     [ -n "$repo_path" ] || continue
     [ -f "$repo_path/.agents/head-checks.conf" ] || continue
+    daily_repos+=("$repo_path")
     left=$((round_limit-(SECONDS-started)))
     if [ "$left" -le 0 ]; then
       printf '%s skip repo %s (round budget %ss spent)\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$repo_path" "$round_limit" >> "$detail_file"

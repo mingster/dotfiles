@@ -35,6 +35,14 @@ case "$*" in
   *) echo '{"ok":true,"result":{"workers":[],"worktrees":[],"page":{"hasMore":false}}}' ;;
 esac
 FAKE
+# Fake asdf: lists node versions from $FAKE_DIR/asdf-nodes and logs uninstalls (#2218); the real asdf is never reached.
+cat > "$tmp/bin/asdf" <<'FAKE'
+#!/usr/bin/env bash
+case "$1 $2" in
+  'list nodejs') [ ! -f "$FAKE_DIR/asdf-nodes" ] || sed 's/^/  /' "$FAKE_DIR/asdf-nodes" ;;
+  'uninstall nodejs') echo "$3" >> "$FAKE_DIR/asdf-uninstalled.log" ;;
+esac
+FAKE
 for tool in brew bun; do
   printf '#!/usr/bin/env bash\necho "%s $*" >> "$FAKE_DIR/tools.log"\nexit "${FAKE_%s_RC:-0}"\n' "$tool" "$(echo "$tool" | tr a-z A-Z)" > "$tmp/bin/$tool"
 done
@@ -465,6 +473,18 @@ check 'without hostname the coordinator is still recognised' grep -Fq -- '--flee
 check 'without hostname the restore log names the host' grep -Fq "$(printf '\t%s\t%s\tlocal\tnohost-branch\t' "$here" "$tmp/p")" "$plog"
 rm -f "$tmp/bin/hostname"
 unset BOARD_DONE_COORDINATOR_CONF WRAP_UP_BOARD_DONE WRAP_UP_BOARD_CLEAN
+
+# #2218: the daily round prunes asdf node versions outside the keep set and logs each one; a dry run uninstalls nothing.
+printf '22.12.0\n20.18.0\n18.20.0\n' > "$tmp/asdf-nodes"
+printf 'nodejs 22.12.0\n' > "$tmp/p/.tool-versions"
+bash "$root/script/wrap-up.sh" --daily --dry-run > "$tmp/output" 2>&1 || true
+check 'daily dry run lists the node version it would uninstall' grep -Fq 'node: [dry-run] would uninstall 18.20.0' "$tmp/output"
+check 'daily dry run uninstalls no node version' bash -c '! test -e "$1"' _ "$tmp/asdf-uninstalled.log"
+bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1 || true
+check 'daily round uninstalls the node version outside the keep set' grep -Fxq 18.20.0 "$tmp/asdf-uninstalled.log"
+check 'daily round uninstalls only that version' test "$(wc -l < "$tmp/asdf-uninstalled.log" | tr -d ' ')" = 1
+check 'daily round logs the kept node version' grep -Fq 'node: keep 22.12.0 (pinned)' "$tmp/round-detail.log"
+rm -f "$tmp/asdf-nodes" "$tmp/p/.tool-versions" "$tmp/asdf-uninstalled.log"
 
 printf '%s tests passed; %s failed\n' "$passed" "$failed"
 test "$failed" -eq 0
