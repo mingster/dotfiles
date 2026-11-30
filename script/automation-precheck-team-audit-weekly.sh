@@ -20,6 +20,7 @@ mkdir -p "$(dirname "$log")"
     run_metrics=0
     printf 'skip: team-audit-metrics.ts or bun unavailable\n'
   fi
-  TEAM_AUDIT_RUN_METRICS=$run_metrics DOTFILES="$DOTFILES" bash "$DOTFILES/script/team-audit.sh" \
+  script_path="$DOTFILES/script/team-audit.sh"
+  TEAM_AUDIT_RUN_METRICS=$run_metrics DOTFILES="$DOTFILES" bash "$script_path" \
     || printf 'team-audit findings (exit %s)\n' "$?"
 } >>"$log" 2>&1

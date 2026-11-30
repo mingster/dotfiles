@@ -24,6 +24,7 @@ mkdir -p "$(dirname "$log")"
     printf 'skip: no project roots in %s\n' "$CONF"
     exit 0
   fi
-  DOTFILES="$DOTFILES" bash "$DOTFILES/script/agent-team.sh" check "${projects[@]}" \
+  script_path="$DOTFILES/script/agent-team.sh"
+  DOTFILES="$DOTFILES" bash "$script_path" check "${projects[@]}" \
     || printf 'drift or check failure (exit %s)\n' "$?"
 } >>"$log" 2>&1
