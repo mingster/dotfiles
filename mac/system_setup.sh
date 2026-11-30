@@ -230,17 +230,6 @@ fi
 #ln -s $HOME/dotfiles/.config/yabai $HOME/.config/
 #ln -s $HOME/dotfiles/.config/sxhkd/skhdrc.mac $HOME/.skhdrc
 
-# install sketchybar
-#brew install FelixKratz/formulae/sketchybar
-#ln -s $HOME/dotfiles/.config/sketchybar $HOME/.config/
-#chmod +x $HOME/.config/sketchybar/*.sh
-#chmod +x $HOME/.config/sketchybar/plugins/*.sh
-#chmod +x $HOME/.config/sketchybar/items/*.sh
-#curl -L https://github.com/kvndrsslr/sketchybar-app-font/releases/download/v2.0.18/sketchybar-app-font.ttf \
-#    -o $HOME/Library/Fonts/sketchybar-app-font.ttf
-
-#curl -L https://github.com/kvndrsslr/sketchybar-app-font/releases/download/v2.0.18/icon_map_fn.sh \
-#    -o $HOME/dotfiles/.config/sketchybar/plugins/icon_map_fn.sh
 
 #brew install font-sf-pro
 #brew install --cask sf-symbols
