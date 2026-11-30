@@ -556,6 +556,52 @@ out=$(lo_pick "$tmp/lo.json" "$tmp/light-brief.md" 2>/dev/null) || fail "a light
 out=$(lo_pick "$tmp/lo-none.json" "$tmp/heavy-brief.md" 2>/dev/null) || fail "no light_only_hosts key must change nothing: $out"
 [ "$(jq -r '.host' <<<"$out")" = host-light ] || fail "no light_only_hosts key keeps normal placement: $out"
 
+# #2139: a simulator brief (`Simulator: yes`) lands only on an ios_hosts host. Busy means no dispatch, never another host.
+cat >"$tmp/load-ios-free.sh" <<'EOS'
+#!/usr/bin/env bash
+printf 'host-light cores=8 load=0.5 1.0 1.0\n'
+printf 'host-ios cores=8 load=1.0 1.0 1.0\n'
+printf 'host-other cores=8 load=0.5 1.0 1.0\n'
+EOS
+cat >"$tmp/load-ios-busy.sh" <<'EOS'
+#!/usr/bin/env bash
+printf 'host-light cores=8 load=0.5 1.0 1.0\n'
+printf 'host-ios cores=8 load=20.0 1.0 1.0\n'
+printf 'host-other cores=8 load=0.5 1.0 1.0\n'
+EOS
+chmod +x "$tmp/load-ios-free.sh" "$tmp/load-ios-busy.sh"
+ios_cfg() { # <extra json keys or empty> <file>
+  cat >"$2" <<EOS
+{
+  $1
+  "host_caps": {"host-light": 5, "host-ios": 4, "host-other": 4},
+  "host_load_ceilings": {"host-light": 12, "host-ios": 12, "host-other": 12},
+  "worker_placement": {"order": ["host-light", "host-ios", "host-other"], "repos": {}}
+}
+EOS
+}
+ios_cfg '"light_only_hosts": ["host-light"], "ios_hosts": ["Host-Ios"],' "$tmp/ios.json"
+ios_cfg '"light_only_hosts": ["host-light"],' "$tmp/ios-nokey.json"
+printf 'Worker role: qa-sdet\nSimulator: yes\n\nVerify an iOS only PR.\n' >"$tmp/ios-brief.md"
+ios_pick() { # <load script> <config> <brief>
+  FLEET_LOAD_SCRIPT="$1" FLEET_WATCH_CONFIG="$2" python3 "$py" pick --spec "$3" --json
+}
+out=$(ios_pick "$tmp/load-ios-free.sh" "$tmp/ios.json" "$tmp/ios-brief.md" 2>/dev/null) || fail "a simulator brief must place on the free ios host: $out"
+[ "$(jq -r '.host' <<<"$out")" = host-ios ] || fail "a simulator brief places only on the ios host: $out"
+ec=0; out=$(ios_pick "$tmp/load-ios-busy.sh" "$tmp/ios.json" "$tmp/ios-brief.md" 2>"$tmp/ios.err") || ec=$?
+[ "$ec" = 1 ] || fail "a simulator brief with the ios host busy must place nothing (ec=$ec): $out"
+ec=0; out=$(ios_pick "$tmp/load-ios-free.sh" "$tmp/ios-nokey.json" "$tmp/ios-brief.md" 2>/dev/null) || ec=$?
+[ "$ec" = 1 ] && [ "$(jq -r '.ok' <<<"$out")" = false ] && grep -Fq 'no ios_hosts key' <<<"$out" \
+  || fail "a simulator brief with no ios_hosts key is held with a reason (ec=$ec): $out"
+ios_check() { # <config> <host>
+  FLEET_LOAD_SCRIPT="$tmp/load-ios-free.sh" FLEET_WATCH_CONFIG="$1" python3 "$py" check-host --host "$2" --spec "$tmp/ios-brief.md" 2>/dev/null
+}
+ec=0; out=$(ios_check "$tmp/ios-nokey.json" host-other) || ec=$?
+[ "$ec" = 1 ] && grep -Fq 'no ios_hosts key' <<<"$out" || fail "check-host --on with no ios_hosts key must refuse (ec=$ec): $out"
+ec=0; out=$(ios_check "$tmp/ios.json" host-light) || ec=$?
+[ "$ec" = 1 ] && grep -Fq 'not an ios_hosts host' <<<"$out" || fail "check-host --on a light-only host must refuse (ec=$ec): $out"
+ios_check "$tmp/ios.json" host-ios >/dev/null || fail "check-host --on the ios host must pass"
+
 # The local host competes on the same keys as a remote host: an idle local host beats a busy remote one.
 cat >"$tmp/load-local-idle.sh" <<'EOS'
 #!/usr/bin/env bash

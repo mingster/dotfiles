@@ -164,6 +164,7 @@ def task_kind(spec_path: Path | None) -> str:
 
 
 HEAVY_LINE = re.compile(r'^Heavy:\s*yes\b', re.IGNORECASE | re.MULTILINE)
+SIMULATOR_LINE = re.compile(r'^Simulator:\s*yes\b', re.IGNORECASE | re.MULTILINE)
 HEAVY_WORDS = re.compile(
     r'playwright|regression|xcodebuild|build-and-test\.sh|bun run build|next build|head-checks-tsc|\btsc\b'
     r'|\bsimctl\s+boot\b|\bemulator\b|\bavd\b|\bavdmanager\b|\b(?:createdb|dropdb|psql|pg_dump|pg_restore)\b',
@@ -180,7 +181,26 @@ def heavy_start(spec_path: Path | None) -> bool:
     except OSError:
         return False
     role = ROLE_STAMP.search(text)
-    return bool(HEAVY_LINE.search(text) or (role and role.group(1) == 'release-manager') or HEAVY_WORDS.search(text))
+    return bool(HEAVY_LINE.search(text) or SIMULATOR_LINE.search(text)
+                or (role and role.group(1) == 'release-manager') or HEAVY_WORDS.search(text))
+
+
+def needs_simulator(spec_path: Path | None) -> bool:
+    """True when the brief says `Simulator: yes` (an iOS only PR verifier, #2139). It needs a booted simulator."""
+    if spec_path is None or not spec_path.is_file():
+        return False
+    try:
+        return bool(SIMULATOR_LINE.search(spec_path.read_text(encoding='utf-8', errors='replace')))
+    except OSError:
+        return False
+
+
+def ios_hosts(config: dict) -> set[str] | None:
+    """Lowercase ios_hosts of the fleet config, or None when the key is absent (#2139)."""
+    hosts = config.get('ios_hosts')
+    if not isinstance(hosts, list):
+        return None
+    return {str(h).lower() for h in hosts}
 
 
 def light_only_hosts(config: dict) -> set[str]:
@@ -582,6 +602,15 @@ def _pick_host(
         hosts = [h for h in hosts if h.lower() in browser]
         if not hosts:
             return {'ok': False, 'reason': 'no eligible fleet host is listed under browser_hosts'}
+    if needs_simulator(spec_path):
+        # #2139: a simulator start waits for its ios host. It never falls back to another host, nor to a light-only one.
+        listed = ios_hosts(config)
+        if listed is None:
+            return {'ok': False, 'reason': 'no ios_hosts key in the fleet config, a simulator start is held'}
+        light = light_only_hosts(config)
+        hosts = [h for h in hosts if h.lower() not in light and h.lower() in listed]
+        if not hosts:
+            return {'ok': False, 'reason': 'no eligible fleet host is listed under ios_hosts (light-only hosts never take a simulator)'}
     if not hosts:
         return {'ok': False, 'reason': 'no eligible fleet hosts for this task'}
     if (agent or '').lower() in ('antigravity', 'agy'):  # only antigravity has a per host sign-in (agy-signin.py usable)
@@ -720,6 +749,12 @@ def check_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
     browser = browser_hosts(config) if needs_browser_host(spec_path) else None
     if browser is not None and host.lower() not in browser:
         return {'ok': False, 'host': host, 'reason': 'not listed under browser_hosts, a browser test gate cannot run there'}
+    if needs_simulator(spec_path):
+        listed = ios_hosts(config)
+        if listed is None:
+            return {'ok': False, 'host': host, 'reason': 'no ios_hosts key in the fleet config, a simulator start is held'}
+        if host.lower() in light_only_hosts(config) or host.lower() not in listed:
+            return {'ok': False, 'host': host, 'reason': 'not an ios_hosts host, a simulator run cannot start there'}
     known = {h.lower(): h for h in (config.get('host_caps') or {})}
     name = known.get(host.lower())
     if name is not None and host_caps_of(config).get(name, 0) <= 0:
