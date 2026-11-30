@@ -51,6 +51,8 @@ REDIS_BOTH=redis://$U_BOTH:$P_BOTH@cache.example.com:6379
 PG_SPECIAL=postgres://fakeuser:$P_SPECIAL@db.example.com:5432/app
 PG_NOPW=postgres://$U_ONLY@db.example.com:5432/app
 NO_CREDS=https://api.example.com/v1
+QUERY_AT=postgres://fakeuser:fakepw@db.example.com/app?password=@@@fakequerysecret
+TOKEN_AT=https://api.example.com/v1?token=@faketokentail
 ENV
 uout=$(python3 "$peek" "$tmp/url.env")
 uline() { grep "^$1 = " <<<"$uout"; }
@@ -60,6 +62,8 @@ check "user and password URL masks both" "$([ "$(lacks "$(uline REDIS_BOTH)" "$P
 check "special character password fully masked" "$([ "$(lacks "$(uline PG_SPECIAL)" "fa/ke")" = 0 ] && [ "$(lacks "$(uline PG_SPECIAL)" "pw:#1")" = 0 ] && lacks "$(uline PG_SPECIAL)" "ke@pw" || echo 1)"
 check "special character URL keeps the host" "$(has "$(uline PG_SPECIAL)" '@db\.example\.com:5432/app')"
 check "user only URL masks the user" "$(lacks "$(uline PG_NOPW)" "$U_ONLY")"
+check "query password holding @ is fully masked" "$([ "$(lacks "$(uline QUERY_AT)" fakequerysecret)" = 0 ] && lacks "$(uline QUERY_AT)" fakepw || echo 1)"
+check "query token starting with @ is fully masked" "$(lacks "$(uline TOKEN_AT)" faketokentail)"
 check "URL with no credentials is unchanged" "$(has "$(uline NO_CREDS)" '^NO_CREDS = https://api\.example\.com/v1  \(fp ')"
 
 all=$(python3 "$peek" "$tmp/.env")

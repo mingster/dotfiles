@@ -43,9 +43,10 @@ def show(key, value):
     if value == "":
         return "<empty>"
     if "://" in value or re.search(r";\s*(password|pwd)\s*=", value, re.I):
-        masked = URL_CREDS.sub(lambda m: f"{m.group(1)}***:***@", value)
+        # Query and key value secrets first: a value holding "@" must not be taken for the end of the userinfo.
+        masked = re.sub(r"([?&](?:password|pwd|token|key|secret)=)[^&]*", r"\1***", value, flags=re.I)
         masked = KV_CREDS.sub(lambda m: f"{m.group(1)}***", masked)
-        masked = re.sub(r"([?&](?:password|pwd|token|key|secret)=)[^&]*", r"\1***", masked, flags=re.I)
+        masked = URL_CREDS.sub(lambda m: f"{m.group(1)}***:***@", masked)
         return f"{masked}  (fp {fp(value)})"
     if SECRET_NAME.search(key) or len(value) > 60:
         return f"<set, {len(value)} chars, fp {fp(value)}>"
