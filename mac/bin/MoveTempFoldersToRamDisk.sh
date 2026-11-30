@@ -12,7 +12,7 @@
 # |                                                                      |
 # +----------------------------------------------------------------------+
 
-cd /System/Library/StartupItems
+cd /System/Library/StartupItems || exit 1
 sudo mkdir RamFS
 sudo chown -R root:wheel RamFS
 sudo chmod -R u+rwX,g+rX,o+rX RamFS
