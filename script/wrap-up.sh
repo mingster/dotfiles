@@ -2943,7 +2943,7 @@ REMOTE
   printf '\nFleet total (local plus %s of %s hosts reached):\n' "$t_up" "$t_hosts"
   printf 'removed worktrees=%s deleted local=%s kept=%s\n' "$t_removed" "$t_local" "$t_kept"
   if [ -x "$here/fleet-toolchain-check.sh" ]; then
-    tc=$("$here/fleet-toolchain-check.sh" 2>&1) || true
+    tc=$("$here/fleet-toolchain-check.sh" --drift 2>&1) || true
     [ -z "$tc" ] || echo "$tc"
   fi
   # The last 12 hourly fleet-watch metrics lines (#1957).

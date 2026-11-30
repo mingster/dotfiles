@@ -4,7 +4,13 @@
 # fleet-toolchain-check.sh sends this file over ssh; session-sync.sh runs it locally.
 # Also prints "e2e_shard ok" or "e2e_shard missing" when this host has a regression runtime.conf,
 # and nothing when it has none. It never prints the file's values.
+# Then the install drift lines (#2221, docs/agents/fleet-install.md), read only: drift_node_extra <version> (one per asdf
+# node outside the keep set), drift_node_path <path> (first node on PATH is not asdf's, while asdf has a node),
+# drift_brew_bun, drift_store_kb, drift_store_unused <count>, drift_nm_kb (store plus real folders; a clone or link to a
+# store entry counts once, as the entry) and drift_free_kb. Only with FLEET_DRIFT=1, which fleet-toolchain-check.sh sets only with --drift;
+# session-sync.sh runs this file at every session start and must not pay for the size scan.
 [ -n "${ZSH_VERSION:-}" ] && emulate -L sh
+orig_path=$PATH
 export PATH="${FLEET_TOOLCHAIN_PATH:-$HOME/.local/bin:$HOME/.bun/bin:${ASDF_DATA_DIR:-$HOME/.asdf}/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH}"
 # Version managers read .tool-versions from the cwd; a checkout pinning a version this host lacks would break the shim
 cd "$HOME" 2>/dev/null || true
@@ -97,3 +103,62 @@ if [ -n "$rt" ] && [ -f "$rt" ]; then
     echo "e2e_shard missing"
   fi
 fi
+
+[ "${FLEET_DRIFT:-0}" = 1 ] || exit 0
+dot=${DOTFILES_DIR:-$HOME/dotfiles}
+asdf_dir=${ASDF_DATA_DIR:-$HOME/.asdf}
+store=${NODE_MODULES_STORE:-$HOME/.node-modules-store}
+ws=${FLEET_DRIFT_WORKSPACES:-$HOME/orca/workspaces}
+if command -v asdf >/dev/null 2>&1 && [ -x "$dot/script/prune-node-versions.sh" ]; then
+  repos=(--repo "$dot")
+  for d in "$ws"/*/; do
+    first=$(ls -d "$d"*/ 2>/dev/null | head -1)
+    [ -n "$first" ] && repos+=(--repo "${first%/}")
+  done
+  keep=$(bash "$dot/script/prune-node-versions.sh" --keep-set "${repos[@]}" 2>/dev/null | grep -E '^[0-9]+(\.[0-9]+)*$')
+  installed=$(asdf list nodejs 2>/dev/null | sed 's/^[ *]*//; s/[ ]*$//' | grep -E '^[0-9]+(\.[0-9]+)*$')
+  if [ -n "$keep" ]; then
+    for v in $installed; do
+      printf '%s\n' "$keep" | grep -qx "$v" || echo "drift_node_extra $v"
+    done
+  fi
+  if [ -n "$installed" ]; then
+    first_node=$(PATH=$orig_path command -v node 2>/dev/null)
+    case "$first_node" in
+      "" | "$asdf_dir"/*) ;;
+      *) echo "drift_node_path $first_node" ;;
+    esac
+  fi
+fi
+if command -v brew >/dev/null 2>&1 && brew list --formula bun >/dev/null 2>&1; then echo drift_brew_bun; fi
+
+# A store clone carries this stamp. A stamped folder or a link into the store is the entry's own bytes, so it adds nothing.
+stamp=.node-modules-store-key
+used=$(mktemp)
+store_kb=0 real_kb=0
+if [ -d "$ws" ]; then
+  while IFS= read -r nm; do
+    if [ -L "$nm" ]; then
+      t=$(readlink "$nm"); t=${t#"$store"/}; printf '%s\n' "${t%/node_modules}" >> "$used"
+    elif [ -f "$nm/$stamp" ]; then
+      { cat "$nm/$stamp"; echo; } >> "$used"
+    elif [ -d "$nm" ]; then
+      real_kb=$((real_kb + $(du -sk "$nm" 2>/dev/null | cut -f1)))
+    fi
+  done < <(find "$ws" -maxdepth 4 -name node_modules -prune -print 2>/dev/null)
+fi
+unused=0
+if [ -d "$store" ]; then
+  for e in "$store"/*/*; do
+    [ -d "$e" ] || continue
+    name=${e#"$store"/}
+    case "$name" in retired/* | .*/* | */.*) continue ;; esac
+    store_kb=$((store_kb + $(du -sk "$e" 2>/dev/null | cut -f1)))
+    grep -qxF "$name" "$used" || unused=$((unused + 1))
+  done
+fi
+rm -f "$used"
+echo "drift_store_kb $store_kb"
+echo "drift_store_unused $unused"
+echo "drift_nm_kb $((store_kb + real_kb))"
+echo "drift_free_kb $(df -Pk "$HOME" 2>/dev/null | awk 'NR == 2 { print $4 }')"

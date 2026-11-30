@@ -1,0 +1,1 @@
+`fleet-toolchain-check.sh` now prints per host install drift (extra node versions, a non asdf node, a brew bun, `node_modules` total, free disk) and opens a private repo issue over 40 GB of `node_modules` or under 50 GB free (#2221).

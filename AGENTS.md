@@ -178,7 +178,7 @@ sh install.sh
 - A change under `script/` or `templates/` updates a doc in the same PR (`docs/`, `README.md`, `RELEASE-NOTES.md`, a `.md` beside the file), or the PR body says `Docs: none, <reason>`. `script/check-docs-updated.sh` enforces it in head checks. A label change updates `docs/agents/labels.md`.
 - Changelog: add a `changelog.d/<issue>-<slug>.md` fragment (`<branch-slug>.md` with no issue); release compiles them with `bin/changelog-compile.sh`. The `rule-checks.py` hook blocks edits to `CHANGELOG.md`.
 - Scripts must pass `shellcheck --severity=error`. CI enforces this on `install.sh`, `mac/stowall`, the three `system_setup.sh` files, `script/*.sh` and `script/lib/*.sh`. Run: `bash script/shellcheck-dotfiles.sh`
-- Installs must be idempotent and safe to re-run. Follow the Homebrew pattern for external tools: check before installing.
+- Installs must be idempotent and safe to re-run. Where node, bun and `node_modules` live on a fleet host: `docs/agents/fleet-install.md`, read before installing a tool on a host or changing a host install or cleanup script. Follow the Homebrew pattern for external tools: check before installing.
 - `_outdated/` is read-only historical context. Update the active files under `mac/`, `arch/`, `debian/` instead.
 - Do not edit `ide/vscode/AzureDataStudio.code-profile` directly. Update `script/install_vscode_extensions.sh` and re-export.
 - `ide/cursor/mcp.json` is gitignored. Use `ide/cursor/mcp.json.example` as the template.

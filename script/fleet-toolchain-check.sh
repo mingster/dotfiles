@@ -6,14 +6,19 @@
 # claude, agent, agy or grok process, because the upgrade restarts Orca; a busy host is reported as skipped.
 # --apply also installs the coordinator's Node on a peer below it (bootstrap-asdf-tools --pin), whatever the peer's own pin file says.
 # --apply also runs `orca skills install --all` on each host, which installs and updates the bundled Orca skills.
-# Usage: fleet-toolchain-check.sh [--apply]
+# Usage: fleet-toolchain-check.sh [--apply] [--drift]
+# --drift adds the install drift report below (the size scan runs on every host). Only the wrap-up fleet round passes it; elon-startup.sh does not, because any output there counts as a problem.
 # A host with a regression runtime.conf and no E2E_SHARD line fails the check, because the regression fleet skips it.
 # Config: FLEET_PULL_CONFIG or fleet-pull.config.json (same hosts as fleet-pull).
-# Tests: FLEET_ORCA_APP (Orca.app path), FLEET_TOOLCHAIN_RUN, FLEET_TOOLCHAIN_LATEST_{ORCA,BUN,NODE,PYTHON3}, FLEET_TOOLCHAIN_NODE_INDEX (path), FLEET_TOOLCHAIN_VERSIONS (json).
+# Install drift (#2221): per host node_modules, free disk and drift lines; an issue in FLEET_ISSUE_REPO (default WRAP_UP_ISSUE_REPO, private only) over FLEET_NM_LIMIT_GB (40) or under FLEET_FREE_MIN_GB (50). Reports only, deletes nothing.
+# Tests: FLEET_ORCA_APP (Orca.app path), FLEET_TOOLCHAIN_RUN, FLEET_TOOLCHAIN_LATEST_{ORCA,BUN,NODE,PYTHON3}, FLEET_TOOLCHAIN_NODE_INDEX (path), FLEET_TOOLCHAIN_VERSIONS (json; a host may carry "drift": ["drift_nm_kb 123", ...]).
 set -u
-usage='Usage: fleet-toolchain-check.sh [--apply]'
+usage='Usage: fleet-toolchain-check.sh [--apply] [--drift]'
 case "${1:-}" in -h | --help) [ $# -eq 1 ] && { echo "$usage"; exit 0; } ;; esac
-if [ $# -gt 1 ] || { [ $# -eq 1 ] && [ "$1" != --apply ]; }; then echo "$usage" >&2; exit 2; fi
+apply=0 drift=0
+for a in "$@"; do
+  case "$a" in --apply) apply=1 ;; --drift) drift=1 ;; *) echo "$usage" >&2; exit 2 ;; esac
+done
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=script/lib/find-orca-dir.sh disable=SC1091
 . "$here/lib/find-orca-dir.sh"
@@ -38,8 +43,6 @@ if [ -z "$baseline_host" ]; then
   exit 2
 fi
 
-apply=0
-[ "${1:-}" = --apply ] && apply=1
 command -v jq >/dev/null 2>&1 || { echo 'fleet-toolchain-check: jq required' >&2; exit 2; }
 [ -f "$cfg" ] || { echo "fleet-toolchain-check: missing $cfg" >&2; exit 2; }
 
@@ -118,7 +121,7 @@ latest_python3() {
   norm_ver "$(read_pin python)"
 }
 
-probe_shell() { cat "$here/lib/app-path.sh" "$here/lib/toolchain-probe.sh"; }
+probe_shell() { [ "$drift" = 1 ] && echo "FLEET_DRIFT=1"; cat "$here/lib/app-path.sh" "$here/lib/toolchain-probe.sh"; }
 
 probe_dir=$(mktemp -d)
 trap 'rm -rf "$probe_dir"' EXIT
@@ -142,6 +145,7 @@ probe_host() { # <host>
     if jq -e --arg h "$h" '.[$h] | has("e2e_shard")' <<<"$FLEET_TOOLCHAIN_VERSIONS" >/dev/null 2>&1; then
       echo "e2e_shard $(jq -r --arg h "$h" '.[$h].e2e_shard' <<<"$FLEET_TOOLCHAIN_VERSIONS")" >>"$f"
     fi
+    jq -r --arg h "$h" '.[$h].drift[]?' <<<"$FLEET_TOOLCHAIN_VERSIONS" >>"$f"
     return 0
   fi
   if same_host "$h" "$me"; then
@@ -279,6 +283,58 @@ for h in $hosts; do
   [ -n "$h" ] || continue
   check_host "$h"
 done
+
+# Install drift (#2221, docs/agents/fleet-install.md). Reads the probe's drift_ lines; deletes nothing on any host.
+nm_limit_gb=${FLEET_NM_LIMIT_GB:-40}
+free_min_gb=${FLEET_FREE_MIN_GB:-50}
+drift_val() { # <host> <key> -> the rest of each "drift_<key>" line
+  awk -v k="drift_$2" '$1 == k { $1 = ""; sub(/^ /, ""); print }' "$probe_dir/$1" 2>/dev/null
+}
+gb() { awk -v k="${1:-0}" 'BEGIN { printf "%.1f", k / 1048576 }'; }
+below() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 < b + 0) }'; }
+# One issue per host and condition, only in a private repo: the same guard as wrap-up's round_failed.
+drift_issue() { # <title> <body>
+  local repo=${FLEET_ISSUE_REPO:-${WRAP_UP_ISSUE_REPO:-}} open
+  if [ -z "$repo" ]; then echo "fleet-toolchain-check: issue: no issue repo is set; no issue opened for \"$1\""; return 0; fi
+  if ! open=$(gh issue list --repo "$repo" --state open --search "$1 in:title" --limit 100 --json title 2>/dev/null) ||
+    ! open=$(printf '%s' "$open" | jq -r --arg t "$1" '[.[] | select(.title == $t)] | length' 2>/dev/null); then
+    echo "fleet-toolchain-check: issue: cannot read open issues; retried next run"; return 0
+  fi
+  [ "$open" -eq 0 ] || return 0
+  if [ "$(gh repo view "$repo" --json isPrivate --jq .isPrivate 2>/dev/null)" != true ]; then
+    echo "fleet-toolchain-check: issue: $repo is not private or unreadable; no issue opened"; return 0
+  fi
+  gh issue create --repo "$repo" --title "$1" --body "$2" >/dev/null 2>&1 ||
+    echo 'fleet-toolchain-check: issue: could not open the issue; retried next run'
+}
+drift_host() { # <host>
+  local h=$1 v nm free
+  [ "$(host_tool_state "$h" git)" = unreachable ] && return 0
+  grep -q '^drift_' "$probe_dir/$h" 2>/dev/null || return 0
+  v=$(drift_val "$h" node_extra | paste -sd' ' -)
+  [ -z "$v" ] || echo "fleet-toolchain-check: $h node versions outside the keep set: $v"
+  v=$(drift_val "$h" node_path | head -1)
+  [ -z "$v" ] || echo "fleet-toolchain-check: $h first node on PATH is not from asdf: $v"
+  ! grep -qx drift_brew_bun "$probe_dir/$h" || echo "fleet-toolchain-check: $h bun is installed by brew; it belongs in ~/.bun"
+  nm=$(drift_val "$h" nm_kb | head -1)
+  free=$(drift_val "$h" free_kb | head -1)
+  echo "fleet-toolchain-check: $h node_modules $(gb "$nm")G (store $(gb "$(drift_val "$h" store_kb | head -1)")G, $(drift_val "$h" store_unused | head -1) entries no worktree uses), free disk $(gb "$free")G"
+  if [ -n "$nm" ] && below "$nm_limit_gb" "$(gb "$nm")"; then
+    echo "fleet-toolchain-check: $h node_modules is over ${nm_limit_gb}G"
+    drift_issue "toolchain: node_modules over ${nm_limit_gb} GB on $h" "node_modules on $h is $(gb "$nm") GB, over the ${nm_limit_gb} GB limit (docs/agents/fleet-install.md). The check only reports; nothing was deleted."
+  fi
+  if [ -n "$free" ] && below "$(gb "$free")" "$free_min_gb"; then
+    echo "fleet-toolchain-check: $h free disk is under ${free_min_gb}G"
+    drift_issue "toolchain: free disk under ${free_min_gb} GB on $h" "$h has $(gb "$free") GB free, under the ${free_min_gb} GB floor (docs/agents/fleet-install.md). The check only reports; nothing was deleted."
+  fi
+}
+
+if [ "$drift" = 1 ]; then
+  for h in $hosts; do
+    [ -n "$h" ] || continue
+    drift_host "$h"
+  done
+fi
 
 peer_pin() { # <host> <tool> -> coordinator version for a peer below it, "keep" for a peer level or above, empty to update to latest
   local h=$1 t=$2 floor have
