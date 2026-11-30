@@ -2,6 +2,7 @@
 # install-agent-clis.sh tests. Usage (#1588): --help and bad arguments install nothing and touch no rc file.
 # Rc handling (#1542): a tracked rc is restored after a vendor append, an unexpected tracked edit fails,
 # an untracked rc is reported, and install_claude.sh skips the installer when claude is already on PATH.
+# Real agy detection, grok install and the final --version check (#2157) use new_cli_case below.
 # Each case has a temp HOME, a temp git checkout as DOTFILES and stub curl/agy/grok (claude is added by
 # the installer payload, or put on PATH only for the already-installed case). No network.
 set -euo pipefail
@@ -136,5 +137,78 @@ check "claude on PATH: install_claude exits 0" "$ec"
 check "claude on PATH: reports already in PATH" \
   "$(grep -q '^install_claude: claude already in PATH' "$work/out"; echo $?)"
 check "claude on PATH: no curl call" "$(! grep -q '^curl' "$work/preinstalled/calls"; echo $?)"
+
+# #2157 cases. new_cli_case builds a case with only a curl stub: the stub logs the URL and prints
+# <case>/payload.<claude|agy|grok> for claude.ai, antigravity.google and x.ai. The repo wrapper
+# bin/agy sits in dotfiles/bin, which is on PATH, so it must never count as a real agy.
+mk_payload() { # <case dir> <tool> <bin dir expr> <body line>: installer payload that creates the tool
+  printf 'mkdir -p "%s"\nprintf "#!/usr/bin/env bash\\n%s\\n" > "%s/%s"\nchmod +x "%s/%s"\n' \
+    "$3" "$4" "$3" "$2" "$3" "$2" > "$1/payload.$2"
+}
+
+new_cli_case() { # <case dir>
+  local d=$1
+  mkdir -p "$d/bin" "$d/home" "$d/dotfiles/script" "$d/dotfiles/bin"
+  cp "$root/script/install_claude.sh" "$d/dotfiles/script/"
+  cp "$root/bin/agy" "$d/dotfiles/bin/agy"
+  cat > "$d/bin/curl" <<STUB
+#!/usr/bin/env bash
+echo "curl \$*" >> "$d/calls"
+case "\$*" in
+  *claude.ai*) cat "$d/payload.claude" ;;
+  *antigravity.google*) cat "$d/payload.agy" ;;
+  *x.ai*) cat "$d/payload.grok" ;;
+esac
+STUB
+  chmod +x "$d/bin/curl"
+  : > "$d/calls"
+  mk_payload "$d" claude '$HOME/.local/bin' 'echo claude 1.0'
+  mk_payload "$d" agy '$HOME/.local/bin' 'echo agy 1.0'
+  mk_payload "$d" grok '$HOME/.grok/bin' 'echo grok 1.0'
+}
+
+run_cli() { # <case dir> [extra PATH dir]: PATH has the repo wrapper dir
+  local d=$1
+  ec=0
+  env -u ZDOTDIR -u ASDF_DATA_DIR HOME="$d/home" DOTFILES="$d/dotfiles" \
+    PATH="$d/bin:$d/dotfiles/bin:${2:+$2:}/usr/bin:/bin" \
+    bash "$root/script/install-agent-clis.sh" >"$work/out" 2>"$work/err" || ec=$?
+}
+
+# Only the wrapper on PATH: the agy installer runs, grok is installed, all three print a version.
+new_cli_case "$work/wrapper"
+run_cli "$work/wrapper"
+check "wrapper only: exits 0" "$ec"
+check "wrapper only: agy installer ran" "$(grep -q 'antigravity.google' "$work/wrapper/calls"; echo $?)"
+check "wrapper only: grok installer ran" "$(grep -q 'x.ai/cli/install.sh' "$work/wrapper/calls"; echo $?)"
+for tool in claude agy grok; do
+  check "wrapper only: $tool version line" "$(grep -q "^install-agent-clis: $tool ok ($tool 1.0)" "$work/out"; echo $?)"
+done
+
+# A real agy and a grok in ~/.grok/bin are already installed: neither installer runs.
+new_cli_case "$work/present"
+mkdir -p "$work/present/real" "$work/present/home/.grok/bin"
+printf '#!/usr/bin/env bash\necho agy 2.0\n' > "$work/present/real/agy"
+printf '#!/usr/bin/env bash\necho grok 2.0\n' > "$work/present/home/.grok/bin/grok"
+chmod +x "$work/present/real/agy" "$work/present/home/.grok/bin/grok"
+run_cli "$work/present" "$work/present/real"
+check "present: exits 0" "$ec"
+check "present: no agy installer" "$(! grep -q 'antigravity.google' "$work/present/calls"; echo $?)"
+check "present: no grok installer for ~/.grok/bin grok" "$(! grep -q 'x.ai' "$work/present/calls"; echo $?)"
+check "present: grok version line" "$(grep -q 'grok ok (grok 2.0)' "$work/out"; echo $?)"
+
+# An installer leaves a tool that cannot run: exit non-zero and name it.
+new_cli_case "$work/brokengrok"
+mk_payload "$work/brokengrok" grok '$HOME/.grok/bin' 'exit 1'
+run_cli "$work/brokengrok"
+check "broken grok: exits non-zero" "$([[ $ec != 0 ]]; echo $?)"
+check "broken grok: names grok on stderr" \
+  "$(grep -q '^install-agent-clis: not runnable after install: grok$' "$work/err"; echo $?)"
+new_cli_case "$work/brokenagy"
+mk_payload "$work/brokenagy" agy '$HOME/.local/bin' 'exit 1'
+run_cli "$work/brokenagy"
+check "broken agy: exits non-zero" "$([[ $ec != 0 ]]; echo $?)"
+check "broken agy: names agy only" \
+  "$(grep -q '^install-agent-clis: not runnable after install: agy$' "$work/err"; echo $?)"
 
 printf 'PASS: %s tests\n' "$tests"

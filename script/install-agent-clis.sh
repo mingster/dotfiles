@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Install missing provider CLIs. Authentication remains an owner action.
 # Official installers: code.claude.com/docs/en/setup,
-# antigravity.google/docs/cli/install/.
+# antigravity.google/docs/cli/install/, docs.x.ai/build/overview (grok:
+# curl -fsSL https://x.ai/cli/install.sh | bash, installs to ~/.grok/bin).
+# Afterwards each of claude, agy and grok must run --version, or the script exits 1 naming it.
 # Usage: install-agent-clis.sh [-h|--help]   (--vendor-install is the internal re-entry flag)
 set -euo pipefail
 usage() { echo "Usage: install-agent-clis.sh [-h|--help]"; }
@@ -14,7 +16,7 @@ if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != --vendor-install ]; }; then
   exit 2
 fi
 DOTFILES="${DOTFILES:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)}"
-export PATH="$HOME/.local/bin:$PATH:${ASDF_DATA_DIR:-$HOME/.asdf}/shims"
+export PATH="$HOME/.local/bin:$HOME/.grok/bin:$PATH:${ASDF_DATA_DIR:-$HOME/.asdf}/shims"
 # Keep vendor shell-profile edits out of tracked dotfiles, including symlinked
 # rc files. Snapshot the working copy, preserving any existing local changes.
 if [ "${1:-}" != --vendor-install ]; then
@@ -64,10 +66,42 @@ sys.exit(status)
 PY
 fi
 bash "$DOTFILES/script/install_claude.sh"
-if ! command -v agy >/dev/null 2>&1; then
+# bin/agy in this repo is a wrapper around the real agy, so it never counts as installed.
+real_agy() { # prints the first agy on PATH that is not the repo wrapper dir
+  local dir old_ifs=$IFS self
+  self=$(cd "$DOTFILES/bin" 2>/dev/null && pwd -P) || self=
+  IFS=:
+  for dir in $PATH; do
+    [ -n "$dir" ] || continue
+    [ -n "$self" ] && [ "$(cd "$dir" 2>/dev/null && pwd -P)" = "$self" ] && continue
+    if [ -x "$dir/agy" ] && [ ! -d "$dir/agy" ]; then
+      IFS=$old_ifs
+      printf '%s\n' "$dir/agy"
+      return 0
+    fi
+  done
+  IFS=$old_ifs
+  return 1
+}
+if [ -z "$(real_agy || true)" ]; then
   curl -fsSL https://antigravity.google/cli/install.sh | bash
 fi
-# Grok has no installer named in docs/agents, so this only checks (#1526). Install it by hand.
 if ! command -v grok >/dev/null 2>&1; then
-  echo "install-agent-clis: grok is missing; no official installer is named in docs/agents, install it by hand"
+  curl -fsSL https://x.ai/cli/install.sh | bash
+fi
+# Each CLI must run. Sign-in stays an owner action.
+failed=
+agy_bin=$(real_agy || true)
+for tool in claude agy grok; do
+  bin=$tool
+  [ "$tool" = agy ] && bin=${agy_bin:-agy-not-found}
+  if "$bin" --version >/dev/null 2>&1; then
+    echo "install-agent-clis: $tool ok ($("$bin" --version 2>/dev/null | head -n 1))"
+  else
+    failed="$failed $tool"
+  fi
+done
+if [ -n "$failed" ]; then
+  echo "install-agent-clis: not runnable after install:$failed" >&2
+  exit 1
 fi

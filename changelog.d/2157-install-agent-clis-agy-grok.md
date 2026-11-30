@@ -1,0 +1,1 @@
+- `install-agent-clis.sh` now installs a real `agy` when only the `bin/agy` wrapper exists, installs `grok`, and exits 1 naming any CLI that fails `--version`. (#2157)
