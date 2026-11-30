@@ -31,7 +31,7 @@ def held(reason):
 
 
 def run_issue_scan(start, issues=None, state=None, act=None, prs=None):
-    state = {'issue_scan_backlog_sweep_at': NOW, 'work_order_supply_at': NOW} if state is None else state
+    state = {'issue_scan_backlog_sweep_at': NOW} if state is None else state
     calls = [] if act is None else act
     with patch.object(fw, 'rpc', side_effect=fake_rpc):
         notices, bits = fw.issue_scan_pass(
@@ -50,7 +50,7 @@ def urgent(notices):
 
 class IssueScanHoldsExit10(unittest.TestCase):
     def test_28_exit_10_changes_nothing(self):
-        before = {'issue_scan_backlog_sweep_at': NOW, 'work_order_supply_at': NOW}
+        before = {'issue_scan_backlog_sweep_at': NOW}
         state = copy.deepcopy(before)
         with patch.object(fw, 'defer_issue') as defer, patch.object(fw, 'park_failure') as park, \
                 patch.object(fw, 'remember_started_dispatch') as remember, patch.object(fw, 'count_started') as counted:
@@ -64,10 +64,9 @@ class IssueScanHoldsExit10(unittest.TestCase):
         self.assertEqual({}, state.get('issue_scan_started_at') or {})
         self.assertEqual({}, state.get('issue_scan_deferrals') or {})
         self.assertEqual({}, state.get('parked') or {})
-        self.assertEqual(before['work_order_supply_at'], state['work_order_supply_at'])
 
     def test_28_never_counts_toward_the_deferral_escalation(self):
-        state = {'issue_scan_backlog_sweep_at': NOW, 'work_order_supply_at': NOW}
+        state = {'issue_scan_backlog_sweep_at': NOW}
         for _ in range(5):
             notices, bits, state, _acts = run_issue_scan(lambda _c: held(HELD_KNOWN), state=state)
             self.assertEqual([], notices)

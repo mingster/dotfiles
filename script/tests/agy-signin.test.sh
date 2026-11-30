@@ -255,7 +255,6 @@ class Probe(unittest.TestCase):
         src = (root / 'fleet-watch.py').read_text()
         main = src[src.index('def _main('):]
         self.assertLess(main.index("run_phase('agy_probe'"), main.index("run_phase('idle_seat'"))
-        self.assertLess(main.index("run_phase('idle_seat'"), main.index("run_phase('supply_first'"))
 
 class Cli(unittest.TestCase):
     """The command line: help, mistyped commands, and the exit codes callers read."""

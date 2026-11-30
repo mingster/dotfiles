@@ -615,7 +615,9 @@ def check_watch(snap):
 
 
 def check_supply(snap):
-    """W3: live workers against work_order.target_workers and the ready-for-agent supply."""
+    """W3: live workers under work_order.target_workers while ready-for-agent issues wait.
+
+    No ready issue is not an action: only approved work fills a seat (#2212)."""
     target = (snap['config'].get('work_order') or {}).get('target_workers')
     if isinstance(snap['workers'], Unreadable):
         return not_checked('W3', snap['workers'])
@@ -631,10 +633,10 @@ def check_supply(snap):
         ready = ready_queue(snap)
     except Unreadable as e:
         return not_checked('W3', e)
-    if ready:
-        return ['[W3] %d of %d workers live%s and %d ready issue(s); check fleet-watch is starting them (%s)'
-                % (live, target, note, len(ready), next_issue_text(snap, ready))]
-    return ['[W3] %d of %d workers live%s and no ready-for-agent issue; start architect-pm supply' % (live, target, note)]
+    if not ready:
+        return []
+    return ['[W3] %d of %d workers live%s and %d ready issue(s); check fleet-watch is starting them (%s)'
+            % (live, target, note, len(ready), next_issue_text(snap, ready))]
 
 
 def check_queues(snap):

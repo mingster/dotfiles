@@ -127,7 +127,7 @@
 +Type: rule/guide change
 +```
 +
-+Under Acceptance or Verify, name one search command. The builder and the verifier both run it. Fix every hit. A contradiction found later is a new issue.
++Under Acceptance or Verify, name one search command. The builder and the verifier both run it. Fix every hit. A contradiction found later reopens this issue; file a new one only for a real bug.
 +
 +```
 +- [ ] Builder and verifier both run `rg -n 'the old wording'`.
@@ -184,12 +184,12 @@
 +
 +| Label | Meaning                                                                                   |
 +| ----- | ----------------------------------------------------------------------------------------- |
-+| `P0`  | Outage, security hole, money loss, broken trunk, or any bug. Replaces `hotfix` and `incident`. |
++| `P0`  | Production down, security hole, wrong money amount, or broken trunk. Replaces `hotfix` and `incident`. |
 +| `P1`  | Core workflow broken without a workaround, or a release blocking slice.                   |
 +| `P2`  | Standard unit of work.                                                                    |
 +| `P3`  | Minor polish or cleanup.                                                                  |
 +
-+A bug is always `P0`. Triage gives every bug `P0`, and there are no `bug` or `enhancement` labels.
++A bug gets the P label of its impact, not `P0` by default. There are no `bug` or `enhancement` labels.
 +
 +## Routing (8)
 +
