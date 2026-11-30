@@ -9,7 +9,7 @@ g() { git -c user.email=t@t -c user.name=t "$@"; }
 check() { if [ "$2" = "$3" ]; then echo "ok: $1"; else echo "FAIL: $1 (got '$2', want '$3')"; fail=1; fi; }
 
 mk() { # <name>: origin plus a clone on main, one commit pushed
-  rm -rf "$tmp/$1"; mkdir -p "$tmp/$1"
+  rm -rf "${tmp:?}/$1"; mkdir -p "$tmp/$1"
   git init -q --bare -b main "$tmp/$1/origin.git"
   git clone -q "$tmp/$1/origin.git" "$tmp/$1/up" 2>/dev/null
   echo a >"$tmp/$1/up/f"; g -C "$tmp/$1/up" add -A; g -C "$tmp/$1/up" commit -qm one; g -C "$tmp/$1/up" push -q origin HEAD:main
@@ -17,6 +17,7 @@ mk() { # <name>: origin plus a clone on main, one commit pushed
 }
 upstream_commit() { echo "$2" >>"$tmp/$1/up/f"; g -C "$tmp/$1/up" commit -qam up; g -C "$tmp/$1/up" push -q origin HEAD:main; }
 run() { # <name>: source the preflight against the checkout; print stderr
+  # shellcheck disable=SC2069 # this order is deliberate: it captures stderr only and drops stdout.
   DOTFILES_DIR="$tmp/$1/co" SESSION_SYNC_FETCH_TIMEOUT=2 bash -c ". '$here/lib/dotfiles-fresh.sh'" 2>&1 >/dev/null
 }
 

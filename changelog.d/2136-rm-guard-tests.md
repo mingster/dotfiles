@@ -1,0 +1,1 @@
+- Test scripts: guard two `rm -rf` paths against an empty first variable and mark the deliberate stderr only redirect (Refs #2136, closes #2165).

@@ -57,7 +57,7 @@ clear_receipt() {
   rm -f "$MF_DIR/fetch.log"
   git_path=$("$MF_TEST_GIT" -C "$wt" rev-parse --git-path coordinator-publication 2>/dev/null || true)
   if [ -n "$git_path" ] && [[ "$git_path" != /* ]]; then
-    rm -rf "$wt/$git_path"
+    rm -rf "${wt:?}/$git_path"
   elif [ -n "$git_path" ]; then
     rm -rf "$git_path"
   fi
