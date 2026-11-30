@@ -54,15 +54,17 @@ def mask_url_with_at(value):
     authority, tail = rest[:cut], rest[cut:]
     later_at = "@" in tail
     if "@" in authority:
-        host = authority.rsplit("@", 1)[1]
+        userinfo, host = authority.rsplit("@", 1)
         path = re.split(r"[?#]", tail, maxsplit=1)[0]
-        if not HOST.match(host) or "@" in path or (later_at and not dotted(host)):
+        # A ;name= field means a key=value connection string: its last @ can sit inside a password.
+        kv_fields = re.search(r";\s*[A-Za-z][A-Za-z0-9 _]*=", userinfo)
+        if kv_fields or not HOST.match(host) or "@" in path or (later_at and not dotted(host)):
             return "***"
         return f"{scheme.group(1)}://***@{host}"
     # No userinfo, an @ later: a ? or # inside a password looks the same, so show the name only.
     if not HOST.match(authority) or not dotted(authority):
         return "***"
-    return f"{scheme.group(1)}://{authority.split(':')[0]}/***"
+    return f"{scheme.group(1)}://{re.sub(r':[0-9]+$', '', authority)}/***"
 
 
 def show(key, value):

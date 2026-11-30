@@ -66,7 +66,7 @@ printf '%s\n' \
   "SPACE=postgres://$U1:$P2@db.example.com/prod" \
   "AT_SEMI=redis://:p@ss;word@cache.example.com:6379/0" \
   "Q_IN_USER=redis://$U1:$P3?token=abc@host" \
-  "Q_PWD_IN_USER=redis://$U1:$P3&pwd=abc@host" \
+  "Q_AMP_IN_USER=redis://$U1:$P3&pwd=abc@host" \
   "Q_DIGITS=redis://$U1:$P5?x=abc@host" \
   "LATER_AT=redis://:$P4@cache.example.com:6379/0?notify=ops@example.com" \
   "EMPTY_USER=redis://:$P4@cache.example.com:6379/0" \
@@ -75,8 +75,13 @@ printf '%s\n' \
   "NO_HOST=redis://:$P4@" \
   "BAD_HOST=redis://:$P4@bad host/0" \
   "KV_AT=Server=db;User Id=$U1;Password=p@ss11396" \
-  "Q_SECRET=https://api.example.com/v1?api_key=$P4" \
-  "DB_PASSWORD_URL=postgres://$U1:$P4@db.example.com/app" >"$tmp/urls.env"
+  "Q_NAME_URL=https://api.example.com/v1?api_key=$P4" \
+  "DB_PASSWORD_URL=postgres://$U1:$P4@db.example.com/app" \
+  "KV_URL_AT=sqlserver://dbhost;databaseName=app;user=alice;password=correct@horse" \
+  "KV_URL_AT_DOTTED=sqlserver://dbhost;databaseName=app;pass=x@Sup3rFake.example" \
+  "KV_URL_USER_AT=sqlserver://dbhost;databaseName=app;user=alice@corp.example;password=fakepw" \
+  "IPV6_EMAIL=https://[2001:db8::1]:443/log?email=oncall@example.com" \
+  "IPV6_BARE_EMAIL=https://[::1]?email=oncall@example.com" >"$tmp/urls.env"
 u=$(python3 "$peek" "$tmp/urls.env")
 ul() { grep "^$1 = " <<<"$u"; }
 # no <line> <fixed string>...: 0 when the line holds none of them.
@@ -88,7 +93,7 @@ check "space in password: not printed" "$(no "$(ul SPACE)" "$U1" "my" "pass")"
 check "@ and ; in password: host from the last @" "$(has "$(ul AT_SEMI)" '^AT_SEMI = redis://\*\*\*@cache\.example\.com:6379  ')"
 check "@ and ; in password: no part printed" "$(no "$(ul AT_SEMI)" "ss;word" "word")"
 check "?token= in userinfo: masked whole" "$(no "$(ul Q_IN_USER)" "$U1" "$P3" "abc")"
-check "&pwd= in userinfo: masked whole" "$(no "$(ul Q_PWD_IN_USER)" "$U1" "$P3" "abc")"
+check "&pwd= in userinfo: masked whole" "$(no "$(ul Q_AMP_IN_USER)" "$U1" "$P3" "abc")"
 check "digits then ? in password: not printed" "$(no "$(ul Q_DIGITS)" "$P5" "abc")"
 check "later @ in the query keeps the real host" "$(has "$(ul LATER_AT)" '^LATER_AT = redis://\*\*\*@cache\.example\.com:6379  ')"
 check "later @ in the query: password not printed" "$(no "$(ul LATER_AT)" "$P4")"
@@ -100,8 +105,14 @@ check "/ and @ in password: no part printed" "$(no "$(ul SLASH_AT)" "@ss" "word"
 check "no host after @: whole value masked" "$(has "$(ul NO_HOST)" '^NO_HOST = \*\*\*  \(fp [0-9a-f]{8}\)$')"
 check "host that is not host shaped: whole value masked" "$(has "$(ul BAD_HOST)" '^BAD_HOST = \*\*\*  ')"
 check "key value password with @ not printed" "$(no "$(ul KV_AT)" "ss11396" "$U1")"
-check "secret query name masks the whole value" "$(no "$(ul Q_SECRET)" "$P4" "api.example.com")"
+check "secret query name masks the whole value" "$(no "$(ul Q_NAME_URL)" "$P4" "api.example.com")"
 check "secret key name masks a URL value whole" "$(has "$(ul DB_PASSWORD_URL)" '^DB_PASSWORD_URL = <set, [0-9]+ chars, fp [0-9a-f]{8}>$')"
+check "; key=value URL with @ in the password: whole value masked" "$(has "$(ul KV_URL_AT)" '^KV_URL_AT = \*\*\*  ')"
+check "; key=value URL: no password tail" "$(no "$(ul KV_URL_AT)" "horse" "alice")"
+check "; key=value URL: no dotted password tail" "$(no "$(ul KV_URL_AT_DOTTED)" "Sup3rFake")"
+check "; key=value URL: no user domain" "$(no "$(ul KV_URL_USER_AT)" "corp.example" "fakepw")"
+check "IPv6 host with a later @ is kept whole" "$(has "$(ul IPV6_EMAIL)" '^IPV6_EMAIL = https://\[2001:db8::1\]/\*\*\*  ')"
+check "bare IPv6 host with a later @ is kept whole" "$(has "$(ul IPV6_BARE_EMAIL)" '^IPV6_BARE_EMAIL = https://\[::1\]/\*\*\*  ')"
 
 echo "env-peek: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
