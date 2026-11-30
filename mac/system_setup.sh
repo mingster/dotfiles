@@ -144,18 +144,6 @@ sh "$HOME/dotfiles/script/install_java_dev.sh"
 bash "$HOME/dotfiles/script/install_claude.sh"
 bash "$HOME/dotfiles/script/install_zed.sh"
 
-# neovim — download pre-built tarball on x86_64; brew on arm64
-if [ "$(uname -m)" = "x86_64" ]; then
-  if ! command -v nvim >/dev/null 2>&1; then
-    NVIM_VERSION=$(curl -fsSL https://api.github.com/repos/neovim/neovim/releases/latest | grep '"tag_name"' | sed 's/.*"v\([^"]*\)".*/\1/')
-    curl -fsSL "https://github.com/neovim/neovim/releases/download/v${NVIM_VERSION}/nvim-macos-x86_64.tar.gz" -o "$dl_dir/nvim.tar.gz"
-    tar -xzf "$dl_dir/nvim.tar.gz" -C "$dl_dir"
-    cp "$dl_dir/nvim-macos-x86_64/bin/nvim" /usr/local/bin/nvim
-  fi
-else
-  brew list nvim >/dev/null 2>&1 || brew install nvim
-fi
-
 brew list tmux >/dev/null 2>&1 || brew install tmux  # https://www.joshmedeski.com/posts/manage-terminal-sessions-with-tmux/
 
 ## lf, fzf, lazygit — download pre-built binaries on x86_64; brew on arm64

@@ -21,7 +21,7 @@ simple() {
     echo -e "\033[1;35mInstalling applications...\033[0m"
     echo ""
 
-    sudo apt install -y
+    sudo apt install -y \
         xorg build-essential apt-transport-https software-properties-common \
         make cmake suckless-tools pass lua5.4 \
         network-manager xinput feh arandr scrot \
@@ -30,7 +30,7 @@ simple() {
         zram-tools
 
     sudo apt install -y git ufw rsync unzip curl wget wput postgresql-client
-    sudo apt install -y kdiff3 zsh tmux neovim lf kitty fastfetch fzf
+    sudo apt install -y kdiff3 zsh tmux lf kitty fastfetch fzf
     sudo apt install -y chromium-browser
 
     # add zsh to system shells

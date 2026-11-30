@@ -57,7 +57,7 @@ simple() {
     echo ""
     sudo pacman -S --noconfirm --needed openssh rsync wget curl unzip ufw cron
     # Arch has no client-only package: postgresql ships psql and createdb. The service stays disabled.
-    sudo pacman -S --noconfirm --needed github-cli kdiff3 zsh starship tmux neovim lf kitty fastfetch fzf net-tools postgresql
+    sudo pacman -S --noconfirm --needed github-cli kdiff3 zsh starship tmux lf kitty fastfetch fzf net-tools postgresql
     sudo pacman -S --noconfirm --needed chromium firefox
 
     echo ""
