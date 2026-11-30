@@ -175,9 +175,9 @@ pr_review_gates_launch_agent_model_for_dispatch() { # <dispatch>
 }
 
 pr_review_gates_worker_list_row() { # <dispatch> -> json row or fails
-  local id=$1 orca cursor="" page m row
+  local id=$1 orca cursor="" page row
   orca=$(pr_review_gates_orca)
-  for m in $(seq 1 50); do
+  for _ in $(seq 1 50); do
     page=$("$orca" orchestration worker-list --include-remote --limit 100 ${cursor:+--cursor "$cursor"} --json 2>/dev/null) || return 1
     row=$(jq -r --arg id "$id" '[.result.workers[]? | select(.dispatchId==$id)] | .[0] // empty | @json' <<<"$page")
     [ -n "$row" ] && [ "$row" != null ] && { printf '%s' "$row"; return 0; }
@@ -274,6 +274,7 @@ pr_review_gates_resolve_builder_dispatch() { # <verdict author> <head_branch> <r
     done <<<"$rows"
   fi
   [ -n "$id" ] || { $refuse "cannot resolve builder dispatch for branch $branch${repo:+ in $repo}"; return 1; }
+  # shellcheck disable=SC2034 # output variable read by callers
   PRG_BUILDER_DISPATCH=$id
   return 0
 }
