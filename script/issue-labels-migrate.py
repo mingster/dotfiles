@@ -18,7 +18,7 @@ NEW_LABELS = {
     'ready-for-agent': ('Lint clean brief, one P label, no hold label, no open blockedBy edge', '0e8a16'),
     'needs-redesign': ('PR failed Verdict or Review twice; architect-pm root cause grill', 'b60205'),
     'needs-elon': ('Automation cap reached; the coordinator decides', 'd93f0b'),
-    'P0': ('Outage, security, money loss, broken trunk, or any bug', 'b60205'),
+    'P0': ('Production down, security hole, wrong money amount, broken trunk', 'b60205'),
     'P1': ('Core workflow broken without a workaround', 'd93f0b'),
     'P2': ('Standard unit of work (default)', 'fbca04'),
     'P3': ('Minor polish or cleanup', 'c2e0c6'),
