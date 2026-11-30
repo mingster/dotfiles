@@ -53,7 +53,8 @@ export WRAP_UP_STATE_DIR="${WRAP_UP_STATE_DIR:-$HOME/.local/state/agent-team}-re
 exec sh -c "$*"
 FAKE
 chmod +x "$tmp/bin/fake-ssh"
-export WRAP_UP_FLEET_SSH="$tmp/bin/fake-ssh" FAKE_SSH_LOG="$tmp/ssh.log" DOTFILES_DIR="$(cd "$here/.." && pwd)"
+DOTFILES_DIR="$(cd "$here/.." && pwd)"
+export WRAP_UP_FLEET_SSH="$tmp/bin/fake-ssh" FAKE_SSH_LOG="$tmp/ssh.log" DOTFILES_DIR
 : > "$FAKE_SSH_LOG"
 export WRAP_UP_FLEET_CONFIG="$tmp/fleet.json"
 cd "$tmp"
@@ -62,7 +63,8 @@ cd "$tmp"
 # checks out FAKE_GIT_LATE in a new worktree (a worker starting after the preview). FAKE_INV_FAIL makes every worktree
 # list fail once a call matching FAKE_INV_ON has run. FAKE_FLIP_DIR swaps in its lsof and ps (process state changing) on
 # the first call matching FAKE_FLIP_ON after one matching FAKE_FLIP_ARM. Everything runs in a disposable clone.
-export REAL_GIT="$(command -v git)"
+REAL_GIT="$(command -v git)"
+export REAL_GIT
 mkdir -p "$tmp/gitshim"
 cat > "$tmp/gitshim/git" <<'FAKE'
 #!/usr/bin/env bash
@@ -832,6 +834,7 @@ ask_wait='Question msg_2 is still pending after 1000.
 ❯'
 ask_timeout='ask timeout after 1000ms; question msg_3 is still pending
 ❯'
+# shellcheck disable=SC2088 # the quoted tilde is literal prompt text the parser must recognise, not a path to expand
 prompt='~/work $
 ❯'
 jq -n --arg q "$q_mail" --arg e "$esc_mail" --arg a "$ask_sent" --arg w "$ask_wait" --arg to "$ask_timeout" --arg p "$prompt" \

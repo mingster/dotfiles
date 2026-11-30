@@ -1,0 +1,1 @@
+The four test scripts `wrap-up.test.sh`, `wrap-up-guards.test.sh`, `bun-pin-check.test.sh` and `start-cursor-worker.test.sh` are clean at `shellcheck --severity=warning`. The `$?` checks in `bun-pin-check.test.sh` now read the result of the condition itself. Case counts are unchanged.
