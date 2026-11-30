@@ -34,7 +34,6 @@ mariadb
 micro
 nano
 fastfetch
-neovim
 net-tools
 network-manager-applet
 networkmanager
