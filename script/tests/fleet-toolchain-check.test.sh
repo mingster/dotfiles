@@ -725,7 +725,8 @@ mkdir -p "$gx/ws/proj/wt2/web/node_modules"; printf 'proj-web/keyA' > "$gx/ws/pr
 dd if=/dev/zero of="$gx/ws/proj/wt2/web/node_modules/blob" bs=1024 count=1024 2>/dev/null
 mkdir -p "$gx/ws/proj/wt3/web/node_modules"; dd if=/dev/zero of="$gx/ws/proj/wt3/web/node_modules/blob" bs=1024 count=2048 2>/dev/null
 mkdir -p "$gx/ws/proj/wt4/web/node_modules"; printf 'proj-web/keyB' > "$gx/ws/proj/wt4/web/node_modules/.node-modules-store-key"
-snap() { (cd "$gx" && find . | sort && find . -type f -exec cksum {} + | sort) | cksum; }
+# Not $gx/home: the version tools the probe runs (gh writes ~/.local/state/gh/device-id) keep their own state there on a host that has them, such as the Linux runner. The drift scan reads the workspaces, the store and the asdf folder, so those are what it must leave untouched.
+snap() { (cd "$gx" && find . -path ./home -prune -o -print | sort && find . -path ./home -prune -o -type f -exec cksum {} + | sort) | cksum; }
 before=$(snap)
 probe_real=$(cd "$gx/home" && FLEET_DRIFT=1 HOME="$gx/home" DOTFILES_DIR="$gx/dot" ASDF_DATA_DIR="$gx/asdf" NODE_MODULES_STORE="$gx/store" \
   FLEET_DRIFT_WORKSPACES="$gx/ws" FLEET_TOOLCHAIN_PATH="$gx/asdfbin:/usr/bin:/bin" PATH="$gx/sys:/usr/bin:/bin" bash "$here/lib/toolchain-probe.sh" 2>/dev/null)
@@ -749,5 +750,23 @@ drift_off=$(PATH="$gh_bin:$PATH" FLEET_TOOLCHAIN_VERSIONS="{
 check "startup call (no --drift) prints nothing on a clean fleet" "$([ -z "$drift_off" ]; echo $?)"
 drift_on=$(drift_run '["drift_nm_kb 1048576", "drift_free_kb 209715200"]')
 check "--drift adds the per host size line" "$(echo "$drift_on" | grep -q 'worker-a node_modules 1.0G'; echo $?)"
+
+# The ssh payload starts with FLEET_DRIFT=1 only with --drift (the probe text itself mentions it in comments).
+cat > "$tmp/capture-ssh" <<'EOC'
+#!/usr/bin/env bash
+printf '%s\n' "${*: -1}" > "$PAYLOAD_OUT"
+exit 0
+EOC
+chmod +x "$tmp/capture-ssh"
+payload_run() { # [--drift]: the command string the sender passes to ssh for worker-a
+  rm -f "$tmp/payload.out"
+  env -u FLEET_TOOLCHAIN_VERSIONS PAYLOAD_OUT="$tmp/payload.out" DOTFILES_DIR="$fake_dotfiles" FLEET_PULL_CONFIG="$tmp/fleet-peer.json" FLEET_TOOLCHAIN_RUN="$tmp/capture-ssh" FLEET_TOOLCHAIN_LATEST_ORCA=1.4.253 \
+    "$here/fleet-toolchain-check.sh" "$@" >/dev/null 2>&1
+  cat "$tmp/payload.out" 2>/dev/null
+}
+payload_off=$(payload_run); payload_on=$(payload_run --drift)
+check "ssh payload without --drift is the probe and has no FLEET_DRIFT=1" \
+  "$([ -n "$payload_off" ] && ! echo "$payload_off" | head -1 | grep -qx FLEET_DRIFT=1; echo $?)"
+check "ssh payload with --drift carries FLEET_DRIFT=1" "$(echo "$payload_on" | head -1 | grep -qx FLEET_DRIFT=1; echo $?)"
 
 echo "$pass passed, $fail failed"; [ "$fail" = 0 ]

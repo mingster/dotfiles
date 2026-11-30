@@ -7,7 +7,7 @@
 # Then the install drift lines (#2221, docs/agents/fleet-install.md), read only: drift_node_extra <version> (one per asdf
 # node outside the keep set), drift_node_path <path> (first node on PATH is not asdf's, while asdf has a node),
 # drift_brew_bun, drift_store_kb, drift_store_unused <count>, drift_nm_kb (store plus real folders; a clone or link to a
-# store entry counts once, as the entry) and drift_free_kb. Only with FLEET_DRIFT=1, which fleet-toolchain-check.sh sets;
+# store entry counts once, as the entry) and drift_free_kb. Only with FLEET_DRIFT=1, which fleet-toolchain-check.sh sets only with --drift;
 # session-sync.sh runs this file at every session start and must not pay for the size scan.
 [ -n "${ZSH_VERSION:-}" ] && emulate -L sh
 orig_path=$PATH
