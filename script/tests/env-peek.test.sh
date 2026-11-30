@@ -53,6 +53,9 @@ PG_NOPW=postgres://$U_ONLY@db.example.com:5432/app
 NO_CREDS=https://api.example.com/v1
 QUERY_AT=postgres://fakeuser:fakepw@db.example.com/app?password=@@@fakequerysecret
 TOKEN_AT=https://api.example.com/v1?token=@faketokentail
+SEMI=postgres://fakesemiuser:fake;semi@db.example.com/prod
+SPACE=postgres://fakespaceuser:fake space@db.example.com/prod
+QMARK=redis://fakeqmarkuser:fakeq?token=abc@cache.example.com
 ENV
 uout=$(python3 "$peek" "$tmp/url.env")
 uline() { grep "^$1 = " <<<"$uout"; }
@@ -64,6 +67,9 @@ check "special character URL keeps the host" "$(has "$(uline PG_SPECIAL)" '@db\.
 check "user only URL masks the user" "$(lacks "$(uline PG_NOPW)" "$U_ONLY")"
 check "query password holding @ is fully masked" "$([ "$(lacks "$(uline QUERY_AT)" fakequerysecret)" = 0 ] && lacks "$(uline QUERY_AT)" fakepw || echo 1)"
 check "query token starting with @ is fully masked" "$(lacks "$(uline TOKEN_AT)" faketokentail)"
+check "password with a semicolon fully masked" "$([ "$(lacks "$(uline SEMI)" fakesemiuser)" = 0 ] && [ "$(lacks "$(uline SEMI)" "fake;semi")" = 0 ] && lacks "$(uline SEMI)" "semi@" || echo 1)"
+check "password with a space fully masked" "$([ "$(lacks "$(uline SPACE)" fakespaceuser)" = 0 ] && lacks "$(uline SPACE)" "fake space" || echo 1)"
+check "password holding a query-like token still masked" "$([ "$(lacks "$(uline QMARK)" fakeqmarkuser)" = 0 ] && lacks "$(uline QMARK)" fakeq || echo 1)"
 check "URL with no credentials is unchanged" "$(has "$(uline NO_CREDS)" '^NO_CREDS = https://api\.example\.com/v1  \(fp ')"
 
 all=$(python3 "$peek" "$tmp/.env")

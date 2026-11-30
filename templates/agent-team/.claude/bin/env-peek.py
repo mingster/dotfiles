@@ -28,9 +28,42 @@ GATE = os.environ.get("SECRETS_GATE", "/opt/secrets-gate/secrets-gate")
 
 SECRET_NAME = re.compile(r"SECRET|PASSW|TOKEN|KEY|PRIVATE|CRED|AUTH|SALT|SIGNING|WEBHOOK_ID|DSN", re.I)
 # Everything between the scheme and the last "@" is credentials: the user may be empty (redis://:pw@host)
-# and the password may hold "/", "@" or ":" unencoded. A key value string (;user=a;password=b) is left to KV_CREDS.
-URL_CREDS = re.compile(r"^([a-z][a-z0-9+.-]*://)[^;\s]*@", re.I)
-KV_CREDS = re.compile(r"((?:^|;)\s*(?:user(?:\s*id)?|uid|username|password|pwd)\s*=)[^;]*", re.I)
+# and the password may hold "/", "@", ":", ";" or a space unencoded. Too much hidden is fine, a leaked tail is not.
+URL_CREDS = re.compile(r"^([a-z][a-z0-9+.-]*://).*@", re.I)
+KV_CREDS = re.compile(r"(?:^|;)\s*(?:user(?:\s*id)?|uid|username|password|pwd)\s*=([^;]*)", re.I)
+QUERY_SECRET = re.compile(r"[?&](?:password|pwd|token|key|secret)=([^&]*)", re.I)
+
+
+def mask_url(value):
+    """Hide the userinfo, the key value credentials and the secret query values, found on the original text.
+
+    The spans are found on the unmodified value and merged, so no mask step can eat the marker the next one needs.
+    """
+    hidden = []
+    userinfo_end = None
+    m = URL_CREDS.match(value)
+    if m:
+        userinfo_end = m.end()
+        hidden.append((m.end(1), m.end()))
+    for pat in (KV_CREDS, QUERY_SECRET):
+        hidden.extend(x.span(1) for x in pat.finditer(value))
+    hidden.sort()
+    merged = []
+    for start, end in hidden:
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    out, pos = [], 0
+    for start, end in merged:
+        out.append(value[pos:start])
+        if m and start == m.end(1):
+            out.append("***:***@" + ("***" if end > userinfo_end else ""))
+        else:
+            out.append("***")
+        pos = end
+    out.append(value[pos:])
+    return "".join(out)
 
 
 def fp(value):
@@ -43,11 +76,7 @@ def show(key, value):
     if value == "":
         return "<empty>"
     if "://" in value or re.search(r";\s*(password|pwd)\s*=", value, re.I):
-        # Query and key value secrets first: a value holding "@" must not be taken for the end of the userinfo.
-        masked = re.sub(r"([?&](?:password|pwd|token|key|secret)=)[^&]*", r"\1***", value, flags=re.I)
-        masked = KV_CREDS.sub(lambda m: f"{m.group(1)}***", masked)
-        masked = URL_CREDS.sub(lambda m: f"{m.group(1)}***:***@", masked)
-        return f"{masked}  (fp {fp(value)})"
+        return f"{mask_url(value)}  (fp {fp(value)})"
     if SECRET_NAME.search(key) or len(value) > 60:
         return f"<set, {len(value)} chars, fp {fp(value)}>"
     return value
