@@ -2,7 +2,50 @@
 
 Read this before changing how a host installs or cleans node, bun, npm or Playwright: `script/lib/node-modules-store.sh`,
 the install step of `script/worktree-setup.sh`, `script/worker-startup.sh`, `script/remote-heavy.sh`,
-`script/prune-node-versions.sh` or `script/weekly-cache-clean.sh`, or before cleaning a host's store.
+`script/prune-node-versions.sh`, `script/weekly-cache-clean.sh` or `script/fleet-toolchain-check.sh`, or before
+cleaning a host's store.
+
+## Where software goes
+
+One rule per tool, the same on every host (#2215 decision 1A):
+
+| Tool | Where | Never |
+|------|-------|-------|
+| node | asdf only, at the version in the project `.tool-versions` | brew, nvm, a system package |
+| bun | `~/.bun` only | brew |
+| Host D (the one host that keeps a system node) | its system node stays; asdf comes first on PATH | removing that system node |
+
+An agent that needs a tool installs it this way and never another.
+
+## Drift report and alerts
+
+`bash script/fleet-toolchain-check.sh` (the wrap-up fleet round already runs it) prints, per host and only when the
+host has drift data, beside the tool version lines (#2221):
+
+- `node versions outside the keep set`: asdf node versions that `prune-node-versions.sh --keep-set` would not keep.
+  The keep set is read from the dotfiles checkout, its worktrees, `~/.tool-versions` and the first worktree of each
+  Orca workspace repo.
+- `first node on PATH is not from asdf`: shown only when asdf has a node installed, so host D (no asdf node) stays quiet.
+- `bun is installed by brew`.
+- `node_modules <total>G (store <size>G, <n> entries no worktree uses), free disk <free>G`: the total is the store plus
+  real `node_modules` folders. A store clone (it carries the `.node-modules-store-key` stamp) or a link into the store
+  counts once, as its entry.
+
+The report only reads. It deletes nothing on any host; the owner acts on what it names.
+
+An issue is opened per host and condition when `node_modules` is over 40 GB (`FLEET_NM_LIMIT_GB`) or free disk is under
+50 GB (`FLEET_FREE_MIN_GB`):
+
+- `toolchain: node_modules over 40 GB on <host>`
+- `toolchain: free disk under 50 GB on <host>`
+
+The issue goes only to the private repo in `FLEET_ISSUE_REPO` (default `WRAP_UP_ISSUE_REPO`), never to this public
+repo. With no repo set, or a repo that is not private, the run prints one log line and opens nothing. An open issue with
+the same title stops a duplicate. Alerts never change the exit code.
+
+The size scan reads every file of the store and of real folders, so it takes minutes on a host over 40 GB.
+`toolchain-probe.sh` does it only when `FLEET_DRIFT=1`, which `fleet-toolchain-check.sh` sets; `session-sync.sh` runs
+the same probe without it.
 
 ## Weekly cache cleanup
 

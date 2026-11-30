@@ -5,7 +5,9 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 pass=0; fail=0
 check() { if [ "$2" = 0 ]; then pass=$((pass+1)); echo "ok   $1"; else fail=$((fail+1)); echo "FAIL $1"; fi; }
 
-mkdir -p "$tmp/state"
+mkdir -p "$tmp/state" "$tmp/ws-empty"
+export FLEET_DRIFT_WORKSPACES="$tmp/ws-empty" NODE_MODULES_STORE="$tmp/store-empty"
+unset FLEET_ISSUE_REPO WRAP_UP_ISSUE_REPO
 printf 'coordinator coord-a\n' > "$tmp/state/coordinator.conf"
 export AGENT_STATE_DIR="$tmp/state"
 printf '%s\n' '{"hosts":["worker-a","coord-a"],"repos":[]}' > "$tmp/fleet.json"
@@ -655,5 +657,87 @@ chmod +x "$probe_bin/node"
 printf 'nodejs 24.99.9\n' > "$tmp/probe-cwd/.tool-versions"
 probe_node=$(cd "$tmp/probe-cwd" && FLEET_TOOLCHAIN_PATH="$probe_bin:/usr/bin:/bin" HOME="$tmp/orca-home" bash "$here/lib/toolchain-probe.sh" 2>/dev/null | grep '^node ')
 check "1142 probe reports node from a directory pinning a missing version" "$([ "$probe_node" = 'node ok 24.22.3' ]; echo $?)"
+
+
+# 2221: install drift report and alerts. Stub drift lines stand in for a host's probe output.
+gh_bin="$tmp/gh-bin"; gh_log="$tmp/gh.log"; mkdir -p "$gh_bin"
+cat > "$gh_bin/gh" <<EOG
+#!/usr/bin/env bash
+echo "gh \$*" >> "$gh_log"
+case "\$1 \$2" in
+  "issue list") echo "\${GH_OPEN_JSON:-[]}" ;;
+  "repo view") echo "\${GH_PRIVATE:-true}" ;;
+esac
+EOG
+chmod +x "$gh_bin/gh"
+drift_run() { # <worker-a drift lines as a json array>: prints the report, logs gh calls
+  : > "$gh_log"
+  PATH="$gh_bin:$PATH" FLEET_ISSUE_REPO="${DRIFT_REPO-owner/private}" FLEET_TOOLCHAIN_VERSIONS="{
+    \"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\"},
+    \"worker-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\", \"drift\": $1}}" \
+    FLEET_TOOLCHAIN_LATEST_ORCA=1.4.253 "$here/fleet-toolchain-check.sh" 2>&1
+}
+creates() { grep -c '^gh issue create' "$gh_log"; }
+g_out=$(drift_run '["drift_nm_kb 47185920", "drift_store_kb 1048576", "drift_store_unused 2", "drift_free_kb 209715200"]')
+check "G1 45 GB of node_modules opens one issue in the private repo" \
+  "$([ "$(creates)" = 1 ] && grep -q '^gh issue create --repo owner/private --title toolchain: node_modules over 40 GB on worker-a' "$gh_log"; echo $?)"
+check "report line names node_modules, store, unused entries and free disk" \
+  "$(echo "$g_out" | grep -q 'worker-a node_modules 45.0G (store 1.0G, 2 entries no worktree uses), free disk 200.0G'; echo $?)"
+g_out=$(drift_run '["drift_nm_kb 1048576", "drift_free_kb 50331648"]')
+check "G2 48 GB free opens one issue" \
+  "$([ "$(creates)" = 1 ] && grep -q 'title toolchain: free disk under 50 GB on worker-a' "$gh_log"; echo $?)"
+drift_run '["drift_nm_kb 47185920", "drift_free_kb 50331648"]' >/dev/null
+check "G1+G2 two conditions open two issues" "$([ "$(creates)" = 2 ]; echo $?)"
+drift_run '["drift_nm_kb 41943040", "drift_free_kb 209715200"]' >/dev/null
+check "exactly 40 GB opens no issue" "$([ "$(creates)" = 0 ]; echo $?)"
+GH_OPEN_JSON='[{"title":"toolchain: node_modules over 40 GB on worker-a"}]' drift_run '["drift_nm_kb 47185920", "drift_free_kb 209715200"]' >/dev/null
+check "G3 the same condition with an open issue opens none" "$([ "$(creates)" = 0 ]; echo $?)"
+g_out=$(DRIFT_REPO='' drift_run '["drift_nm_kb 47185920", "drift_free_kb 209715200"]')
+check "G4 issue repo unset: no issue, one log line" \
+  "$([ "$(creates)" = 0 ] && [ "$(echo "$g_out" | grep -c 'no issue repo is set')" = 1 ]; echo $?)"
+g_out=$(GH_PRIVATE=false drift_run '["drift_nm_kb 47185920", "drift_free_kb 209715200"]')
+check "G4 issue repo not private: no issue, one log line" \
+  "$([ "$(creates)" = 0 ] && [ "$(echo "$g_out" | grep -c 'is not private')" = 1 ]; echo $?)"
+g_out=$(drift_run '["drift_node_extra 18.0.0", "drift_node_extra 20.1.0", "drift_node_path /opt/homebrew/bin/node", "drift_brew_bun", "drift_nm_kb 1048576", "drift_free_kb 209715200"]')
+check "G5 report lists extra node versions" "$(echo "$g_out" | grep -q 'worker-a node versions outside the keep set: 18.0.0 20.1.0'; echo $?)"
+check "G5 report lists a non asdf node first on PATH" "$(echo "$g_out" | grep -q 'worker-a first node on PATH is not from asdf: /opt/homebrew/bin/node'; echo $?)"
+check "G5 report lists a brew bun" "$(echo "$g_out" | grep -q 'worker-a bun is installed by brew'; echo $?)"
+g_out=$(drift_run '[]')
+check "a host with no drift lines adds no report lines" "$(echo "$g_out" | grep -q 'node_modules' && echo 1 || echo 0)"
+
+# 2221: the real probe on a fixture host: detection, one count for a clone, link and entry, and nothing removed
+gx="$tmp/gx"; mkdir -p "$gx/home" "$gx/dot/script" "$gx/sys" "$gx/asdfbin" "$gx/ws/proj/wt1/web" "$gx/ws/proj/wt2/web" "$gx/ws/proj/wt3/web" "$gx/ws/proj/wt4/web" "$gx/store/proj-web/keyA" "$gx/store/proj-web/keyB" "$gx/store/proj-web/keyC"
+cp "$here/prune-node-versions.sh" "$gx/dot/script/"
+printf 'nodejs 22.5.0\n' > "$gx/dot/.tool-versions"
+cat > "$gx/asdfbin/asdf" <<'EOA'
+#!/usr/bin/env bash
+[ "$1 $2" = "list nodejs" ] && printf '  18.0.0\n  20.1.0\n *22.5.0\n'
+exit 0
+EOA
+printf '#!/usr/bin/env bash\n[ "$1 $2 $3" = "list --formula bun" ] && exit 0\nexit 1\n' > "$gx/asdfbin/brew"
+printf '#!/usr/bin/env bash\necho v22.5.0\n' > "$gx/sys/node"
+chmod +x "$gx/asdfbin"/* "$gx/sys/node"
+dd if=/dev/zero of="$gx/store/proj-web/keyA/blob" bs=1024 count=1024 2>/dev/null; mkdir -p "$gx/store/proj-web/keyA/node_modules"
+mv "$gx/store/proj-web/keyA/blob" "$gx/store/proj-web/keyA/node_modules/blob"
+mkdir -p "$gx/store/proj-web/keyB/node_modules" "$gx/store/proj-web/keyC/node_modules"
+ln -s "$gx/store/proj-web/keyA/node_modules" "$gx/ws/proj/wt1/web/node_modules"
+mkdir -p "$gx/ws/proj/wt2/web/node_modules"; printf 'proj-web/keyA' > "$gx/ws/proj/wt2/web/node_modules/.node-modules-store-key"
+mkdir -p "$gx/ws/proj/wt3/web/node_modules"; dd if=/dev/zero of="$gx/ws/proj/wt3/web/node_modules/blob" bs=1024 count=2048 2>/dev/null
+mkdir -p "$gx/ws/proj/wt4/web/node_modules"; printf 'proj-web/keyB' > "$gx/ws/proj/wt4/web/node_modules/.node-modules-store-key"
+snap() { (cd "$gx" && find . | sort && find . -type f -exec cksum {} + | sort) | cksum; }
+before=$(snap)
+probe_real=$(cd "$gx/home" && FLEET_DRIFT=1 HOME="$gx/home" DOTFILES_DIR="$gx/dot" ASDF_DATA_DIR="$gx/asdf" NODE_MODULES_STORE="$gx/store" \
+  FLEET_DRIFT_WORKSPACES="$gx/ws" FLEET_TOOLCHAIN_PATH="$gx/asdfbin:/usr/bin:/bin" PATH="$gx/sys:/usr/bin:/bin" bash "$here/lib/toolchain-probe.sh" 2>/dev/null)
+check "G5 probe lists the node version outside the keep set" \
+  "$([ "$(echo "$probe_real" | grep '^drift_node_extra')" = 'drift_node_extra 18.0.0' ]; echo $?)"
+check "G5 probe flags a non asdf node first on PATH" "$(echo "$probe_real" | grep -qx "drift_node_path $gx/sys/node"; echo $?)"
+check "G5 probe flags a brew bun" "$(echo "$probe_real" | grep -qx drift_brew_bun; echo $?)"
+check "G5 probe counts the one store entry no worktree uses" "$(echo "$probe_real" | grep -qx 'drift_store_unused 1'; echo $?)"
+nm=$(echo "$probe_real" | awk '$1 == "drift_nm_kb" { print $2 }')
+check "G6 a link, a clone and their store entry count once: entry 1 MB plus real folder 2 MB" \
+  "$([ "${nm:-0}" -ge 3072 ] && [ "${nm:-0}" -lt 3300 ]; echo $?)"
+check "G5 probe removes no file" "$([ "$(snap)" = "$before" ]; echo $?)"
+probe_off=$(cd "$gx/home" && HOME="$gx/home" DOTFILES_DIR="$gx/dot" FLEET_TOOLCHAIN_PATH="$gx/asdfbin:/usr/bin:/bin" PATH="$gx/sys:/usr/bin:/bin" bash "$here/lib/toolchain-probe.sh" 2>/dev/null)
+check "probe prints no drift lines unless FLEET_DRIFT=1 (session-sync stays fast)" "$(echo "$probe_off" | grep -q '^drift_' && echo 1 || echo 0)"
 
 echo "$pass passed, $fail failed"; [ "$fail" = 0 ]
