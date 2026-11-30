@@ -2561,62 +2561,10 @@ if [ "$host_wide" -eq 1 ] && [ "$browser_sweep" -eq 1 ] && [ -z "${WRAP_UP_PS_CM
   reap_args=(); [ "$apply" -eq 1 ] || reap_args=(--dry-run)
   bash "$here/reap-orphan-tests.sh" ${reap_args[@]+"${reap_args[@]}"} || echo 'Warning: reap-orphan-tests failed.' >&2
 fi
-# Grayed-out workspaces (issue 953): every non-main Orca worktree with no terminal attached goes, with its branch kept.
-# Uncommitted tracked changes keep it, named in the report. Runs on a fleet host too, ahead of its early exit below.
-idle_worktree_guard() { # <path>: prints the Kept line and returns 0 when the worktree must stay
-  local wt=$1 branch head
-  branch=$(git -C "$wt" symbolic-ref --short -q HEAD 2>/dev/null) || branch=''
-  head=$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null) || { printf 'Kept idle worktree %s (unreadable)\n' "$wt"; return 0; }
-  if [ "$pr_ok" -eq 0 ]; then printf 'Kept idle worktree %s (PR lookup unavailable)\n' "$wt"; return 0; fi
-  if { [ -n "$branch" ] && grep -Fxq -- "$branch" "$tmp/open"; } || grep -Fxq -- "$head" "$tmp/open-heads"; then
-    printf 'Kept idle worktree %s (open PR)\n' "$wt"; return 0
-  fi
-  if [ -n "$(git -C "$wt" rev-list -n 1 HEAD --not --remotes 2>/dev/null)" ]; then
-    printf 'Kept idle worktree %s (commits not on the remote)\n' "$wt"; return 0
-  fi
-  return 1
-}
-guarded_idle_worktree_rm() { # <orca id> <path>: after sweep_idle_worktrees' terminal and dirty checks; never --delete-branch
-  if orca_call worktree rm --worktree "id:$1" --force >/dev/null 2>&1; then
-    printf 'Removed idle worktree %s\n' "$2"
-  else
-    echo "Warning: could not remove idle worktree $2." >&2; fail_item "idle worktree $2" 'orca worktree rm failed'; return 1
-  fi
-}
-sweep_idle_worktrees() {
-  local term_json="$tmp/sweep-terminals" wt_json="$tmp/sweep-worktrees" id path rc gone=0 dirty=0 status_out
-  [ -n "${orca_bin:-}" ] && command -v "$orca_bin" >/dev/null 2>&1 || { echo 'Idle worktree sweep skipped: Orca unavailable'; return 0; }
-  if [ "$terminals_have" -eq 1 ]; then cp "$tmp/terminals" "$term_json"
-  elif ! orca_call terminal list --json > "$term_json" 2>/dev/null \
-    || ! jq -e '.ok != false and (.result.terminals | type == "array") and (.result.truncated != true)' "$term_json" >/dev/null 2>&1; then
-    echo 'Idle worktree sweep skipped: cannot read the terminal list'; fail_item 'idle worktrees' 'terminal list unreadable; all kept'; return 0
-  fi
-  # The inventory step already read the whole list; reuse it unless this run removed worktrees since.
-  if [ "$orca_wt_full" -eq 1 ] && [ ! -s "$tmp/removed-paths" ]; then cp "$tmp/orca-worktrees" "$wt_json"
-  elif ! orca_call worktree list --json > "$wt_json" 2>/dev/null \
-    || ! jq -e '.ok != false and ((.result.worktrees // []) | type == "array") and (.result.truncated != true)' "$wt_json" >/dev/null 2>&1; then
-    echo 'Idle worktree sweep skipped: cannot read the worktree list'; fail_item 'idle worktrees' 'worktree list unreadable; all kept'; return 0
-  fi
-  jq -r '.result.terminals[]? | (.worktreePath // empty) | select(. != "")' "$term_json" > "$tmp/sweep-live"
-  while IFS=$'\t' read -r id path; do
-    [ -n "$id" ] && [ -n "$path" ] || continue
-    if grep -Fxq -- "$path" "$tmp/sweep-live" || grep -Fxq -- "$(real "$path")" "$tmp/sweep-live"; then continue; fi
-    if [ -d "$path" ]; then
-      rc=0; status_out=$(git -C "$path" status --porcelain --untracked-files=no 2>/dev/null) || rc=$?
-      if [ "$rc" -ne 0 ] || [ -n "$status_out" ]; then
-        printf 'Kept idle worktree %s (uncommitted changes)\n' "$path"; dirty=$((dirty+1)); continue
-      fi
-      # #1083: an open PR and commits no remote holds (the last copy) keep it, however idle.
-      if idle_worktree_guard "$path"; then continue; fi
-      # #1168: a process with its cwd or an open file here (a sibling's `bun test`) keeps it, whatever Orca terminals say.
-      if in_use "$path"; then printf 'Kept idle worktree %s (%s)\n' "$path" "$busy"; continue; fi
-    fi
-    if [ "$apply" -eq 0 ]; then printf 'Remove idle worktree %s\n' "$path"; gone=$((gone+1)); continue; fi
-    if guarded_idle_worktree_rm "$id" "$path"; then gone=$((gone+1)); fi
-  done < <(jq -r '.result.worktrees[]? | select((.isMainWorktree == true or .git.isMainWorktree == true) | not) | [.id // "", (.path // .workspacePath // "")] | @tsv' "$wt_json")
-  printf 'idle worktrees %s=%s kept dirty=%s\n' "$([ "$apply" -eq 0 ] && echo 'to remove' || echo removed)" "$gone" "$dirty"
-}
-[ "$host_wide" -eq 0 ] || sweep_idle_worktrees
+# Finished worktrees (#2220): merged or closed PR, idle 72 hours, clean, pushed and no live worker. Runs on a fleet host
+# too, ahead of its early exit below. Rules: script/sweep-finished-worktrees.sh and docs/agents/fleet-install.md.
+# shellcheck source=sweep-finished-worktrees.sh
+[ "$host_wide" -eq 0 ] || { . "$here/sweep-finished-worktrees.sh"; sweep_finished_worktrees; }
 # A fleet host runs worktrees and local branches only: the coordinator run deletes remote branches once. With
 # --main-update it also fast forwards a clean main checkout and installs the merged preset.
 if [ "$worktrees_only" -eq 1 ]; then
