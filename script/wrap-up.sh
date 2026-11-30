@@ -352,6 +352,14 @@ scheduled_round() {
     daily_extras "$((round_limit-(SECONDS-started)))" "$detail_file" || fails="${fails:+$fails; }$extras_fail"
     free_note=" $extras_note $(disk_note "$free_before" "$(free_kb)")"
   fi
+  if [ "$round_kind" = daily ]; then # weekly cache cleanup (#2219); out of time is not a failure
+    local weekly weekly_rc t=$((round_limit-(SECONDS-started)))
+    weekly=$(run_limited "$((t < 10 ? 10 : t > 120 ? 120 : t))" bash "$here/weekly-cache-clean.sh" "$child_mode" 2>&1); weekly_rc=$?
+    printf '%s\n' "$weekly" >> "$detail_file"
+    [ "$weekly_rc" -ne 124 ] || { weekly='weekly-cache-clean: timed out, retried next run'; weekly_rc=0; }
+    [ "$weekly_rc" -eq 0 ] || fails="${fails:+$fails; }weekly-cache-clean exit $weekly_rc"
+    round_log "${weekly##*$'\n'}"
+  fi
   [ -n "$fails" ] || guarded_round_rm f "$streak"
   # Board cards move to Done here, not in fleet-watch: that pass is frozen and only alerts, and this
   # round is already the one that reads workspaceStatus. Only the coordinator runs it, after cleanup,
