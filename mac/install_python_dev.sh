@@ -8,7 +8,7 @@ while true; do sudo -n true; sleep 60; kill -0 "$$" || exit; done 2>/dev/null &
 
 # Check for Homebrew,
 # Install if we don't have it
-if test ! $(which brew); then
+if ! command -v brew >/dev/null 2>&1; then
   echo "Installing homebrew..."
   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 fi
@@ -22,7 +22,7 @@ brew update
 
 # uninstall python from brew
 brew list | grep -iE 'python'
-for pkg in $(brew list | grep -iE 'node'); do brew uninstall $pkg --ignore-dependencies; done
+for pkg in $(brew list | grep -iE 'node'); do brew uninstall "$pkg" --ignore-dependencies; done
 
 # use asdf instead
 # https://asdf-vm.com/manage/configuration.html
