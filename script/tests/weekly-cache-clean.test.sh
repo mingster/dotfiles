@@ -8,6 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 fails=0
 check() { local name=$1; shift; if "$@"; then echo "ok: $name"; else echo "FAIL: $name"; fails=$((fails+1)); sed 's/^/  | /' "$tmp/output"; fi; }
 has() { grep -qF -- "$1" "$tmp/output"; }
+procs() { local age=$1 p; shift; for p in "$@"; do printf '   %s %s\n' "$age" "$p"; done > "$tmp/ps"; }
 
 mkdir -p "$tmp/bin"
 cat > "$tmp/bin/npm" <<'EOF'
@@ -75,28 +76,47 @@ check 'C2 stamp untouched' old_stamp
 setup; clean
 check 'no stamp means due' fresh_stamp
 
-for p in 'npm exec cowsay' "node $tmp/home/.asdf/installs/nodejs/22.1.0/bin/npx cowsay" "$tmp/home/.npm/_npx/abc/node_modules/x/bin/x --daemon"; do
-  setup; age_stamp 8; echo "$p" > "$tmp/ps"; clean
+for p in 'npm exec cowsay' "node $tmp/home/.asdf/installs/nodejs/22.1.0/bin/npx cowsay"; do
+  setup; age_stamp 8; procs 00:05 "$p"; clean
   check "C3 npm not run ($p)" test ! -s "$tmp/npm.log"
   check "C3 _npx stays ($p)" test -d "$HOME/.npm/_npx/abc"
   check "C3 stamp not updated ($p)" old_stamp
   check "C3 summary says skipped ($p)" has 'npm skipped'
 done
+for p in 'npm install' 'npm ci --no-audit' "node /opt/bin/npm-cli.js --silent i left-pad"; do
+  setup; age_stamp 8; procs 2-03:00:00 "$p"; clean
+  check "an install of any age skips npm ($p)" test ! -s "$tmp/npm.log" -a -d "$HOME/.npm/_npx/abc"
+done
+
+# A server started long ago through npm exec or npx does not block; only the _npx entries it uses stay.
+entry() { mkdir -p "$HOME/.npm/_npx/$1"; printf '{"dependencies":{"%s":"^1.0.0"}}\n' "$2" > "$HOME/.npm/_npx/$1/package.json"; }
+servers() { setup; age_stamp 8; entry srv prisma; entry scoped @scope/tool; entry daemon agent-browser; entry idle cowsay; }
+servers
+procs 03:12:44 'npm exec prisma@7.10.1 mcp' 'npx -y @scope/tool@latest serve' "$HOME/.npm/_npx/daemon/node_modules/x/bin/x --daemon"
+clean
+check 'old servers do not block npm cache clean' test -s "$tmp/npm.log"
+check 'the entry of an npm exec server stays' test -d "$HOME/.npm/_npx/srv"
+check 'the entry of a scoped npx server stays' test -d "$HOME/.npm/_npx/scoped"
+check 'the entry a process runs from stays' test -d "$HOME/.npm/_npx/daemon"
+check 'unused entries go' test ! -e "$HOME/.npm/_npx/idle" -a ! -e "$HOME/.npm/_npx/abc"
+check 'the stamp advances' fresh_stamp
+servers; procs 00:30 "$HOME/.npm/_npx/daemon/node_modules/x/bin/x --daemon"; clean
+check 'a new process from _npx alone keeps just its entry' test -d "$HOME/.npm/_npx/daemon" -a ! -e "$HOME/.npm/_npx/idle"
 
 for p in "node $tmp/repo/web/node_modules/.bin/playwright test --project=chromium" \
   "node $tmp/repo/web/node_modules/playwright/lib/common/process.js" 'npm exec playwright test'; do
-  setup; age_stamp 8; echo "$p" > "$tmp/ps"; clean
+  setup; age_stamp 8; procs 00:05 "$p"; clean
   check "C5 browsers stay ($p)" test -d "$pw/chromium-1200"
   check "C5 stamp not updated ($p)" old_stamp
   check "C5 summary says skipped ($p)" has 'Playwright skipped'
 done
-setup; age_stamp 8; echo "$pw/chromium-1200/chrome-mac/Chromium.app/Contents/MacOS/Chromium --headless" > "$tmp/ps"; clean
+setup; age_stamp 8; procs 00:05 "$pw/chromium-1200/chrome-mac/Chromium.app/Contents/MacOS/Chromium --headless"; clean
 check 'a browser running from the cache keeps it' test -d "$pw/chromium-1200"
-setup; age_stamp 8; echo 'claude -p run playwright test later' > "$tmp/ps"; clean
+setup; age_stamp 8; procs 00:05 'claude -p run playwright test later'; clean
 check 'a prompt that mentions the words is not a runner' test ! -e "$pw/chromium-1200"
 
 # A real host lists far more than one pipe buffer after the match; that must not read as idle.
-long_list() { echo "$1"; awk 'BEGIN { for (i = 0; i < 20000; i++) print "/usr/bin/some-other-process --number " i }'; }
+long_list() { echo "00:05 $1"; awk 'BEGIN { for (i = 0; i < 20000; i++) print "01:00 /usr/bin/some-other-process --number " i }'; }
 setup; age_stamp 8; long_list 'npm exec cowsay' > "$tmp/ps"; clean
 check 'a long process list still finds npm' test -d "$HOME/.npm/_npx/abc" -a ! -s "$tmp/npm.log"
 setup; age_stamp 8; long_list 'npm exec playwright test' > "$tmp/ps"; clean
@@ -110,9 +130,12 @@ check 'no repo list keeps browsers' test -d "$pw/chromium-1200"
 check 'no repo list keeps the stamp' old_stamp
 
 setup; age_stamp 8; rm -rf "$tmp/repo/web/node_modules"; clean
-check 'a project with Playwright not installed keeps browsers' test -d "$pw/chromium-1200" -a -d "$pw/chromium-1255"
-check 'and says why' has 'not installed'
-
+check 'no installed Playwright anywhere keeps browsers' test -d "$pw/chromium-1200" -a -d "$pw/chromium-1255"
+check 'and keeps the stamp' old_stamp
+setup; age_stamp 8; mkdir -p "$tmp/repo/other"; cp "$tmp/repo/web/package.json" "$tmp/repo/other/"; clean
+check 'one checkout without it installed does not stop the others' test ! -e "$pw/chromium-1200" -a -d "$pw/chromium-1255"
+check 'and is named' has 'not installed, ignored'
+check 'and the stamp advances' fresh_stamp
 setup; age_stamp 8; rm -rf "$tmp/repo/web"; clean
 check 'no project using Playwright keeps browsers' test -d "$pw/chromium-1200"
 

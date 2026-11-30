@@ -34,15 +34,50 @@ fi
 cache_kb() { du -sck "$npm_cache" "$pw_cache" 2>/dev/null | awk 'END { print $1 + 0 }'; }
 before=$(cache_kb)
 
-# One command line per process. An unreadable list means nothing can be proven idle, so both parts are skipped.
-procs=$(ps -axww -o command= 2>/dev/null) && ps_ok=1 || ps_ok=0
+# "<elapsed> <command>" per process. An unreadable list means nothing can be proven idle, so both parts are skipped.
+procs=$(ps -axww -o etime=,command= 2>/dev/null) && ps_ok=1 || ps_ok=0
+cmds=$(sed -E 's/^ *[0-9:-]+ +//' <<< "$procs")
 
-# npm sets its title to "npm ...", and a tool started by npx runs from the _npx folder, which is about to go.
+# npm or npx at work: an install of any age, or any other npm or npx process younger than 10 minutes. An older one is a
+# server (an MCP server started through npm exec), which would otherwise block this step for good.
 npm_busy() {
-  awk -v npx="$npm_cache/_npx/" '
+  awk '
     function tool(w) { sub(/.*\//, "", w); return w == "npm" || w == "npx" || w == "npm-cli.js" || w == "npx-cli.js" }
-    tool($1) || tool($2) || index($1, npx) == 1 || index($2, npx) == 1 { print substr($0, 1, 120); found = 1; exit }
+    function secs(t,   a, n, d) {
+      d = 0; if (split(t, a, "-") == 2) { d = a[1]; t = a[2] }
+      n = split(t, a, ":"); return d * 86400 + (n == 3 ? a[1] * 3600 + a[2] * 60 + a[3] : a[1] * 60 + a[2])
+    }
+    function installs(w,   name, i) {
+      name = $w; sub(/.*\//, "", name); if (name !~ /^npm/) return 0
+      for (i = w + 1; i <= NF; i++) {
+        if ($i == "exec" || $i == "x") return 0
+        if ($i ~ /^(install|i|ci|add|update|up|upgrade|rebuild|uninstall|remove|dedupe|prune|link|audit|publish|pack|cache)$/) return 1
+      }
+      return 0
+    }
+    { w = tool($2) ? 2 : (tool($3) ? 3 : 0)
+      if (w && (installs(w) || secs($1) < 600)) { print substr($0, 1, 120); found = 1; exit } }
     END { exit !found }' <<< "$procs"
+}
+
+# Package names that running npm exec and npx processes were asked for, one per line, versions cut off.
+npx_names() {
+  awk '
+    { for (w = 1; w <= 2; w++) { t = $w; sub(/.*\//, "", t); if (t ~ /^(npm|npx|npm-cli\.js|npx-cli\.js)$/) break }
+      if (w > 2) next
+      for (i = w + 1; i <= NF; i++) {
+        n = $i; sub(/^--package=/, "", n); if (n ~ /^-/ || n == "exec" || n == "x") continue
+        if (n ~ /^.+@[^@\/]*$/) sub(/@[^@\/]*$/, "", n)
+        print n } }' <<< "$cmds"
+}
+# An _npx entry is in use when a process runs from it, or a running npm exec or npx asked for one of its packages.
+entry_in_use() { # <entry> <names>
+  local dep
+  grep -qF -- "$1/" <<< "$cmds" && return 0
+  while IFS= read -r dep; do
+    [ -n "$dep" ] && grep -qxF -- "$dep" <<< "$2" && return 0
+  done < <(jq -r '.dependencies // {} | keys[]' "$1/package.json" 2>/dev/null)
+  return 1
 }
 # A Playwright command, a test worker, or a browser started from the cache. Only launchers and flags may come before
 # "playwright test", so a command that merely mentions it (an agent prompt) does not count.
@@ -54,14 +89,14 @@ playwright_busy() {
             $(i + 1) ~ /^(test|install|run-server|codegen|open)$/) { print substr($0, 1, 120); found = 1; exit }
         if ($i !~ /^-/ && $i !~ /(^|\/)(env|node|bun|bunx|npm|npx|pnpm|yarn|exec|x|run)$/) break
       } }
-    END { exit !found }' <<< "$procs"
+    END { exit !found }' <<< "$cmds"
 }
 
 skipped=''
 failed=0
 skip() { echo "Skip $1: $2"; skipped="${skipped:+$skipped, }$1 skipped"; }
 remove() { # <path>: a real folder inside one of the two caches, never a link
-  case "$1" in "$npm_cache/_npx"|"$pw_cache"/?*) ;; *) return 1 ;; esac
+  case "$1" in "$npm_cache/_npx"|"$npm_cache/_npx"/?*|"$pw_cache"/?*) ;; *) return 1 ;; esac
   if [ -L "$1" ]; then echo "kept link $1"; return 0; fi
   [ -d "$1" ] || return 0
   if [ "$dry" = 1 ]; then echo "would remove $1 ($(du -sk "$1" 2>/dev/null | cut -f1) KB)"; return 0; fi
@@ -81,11 +116,25 @@ clean_npm() {
   elif [ -d "$npm_cache/_cacache" ]; then
     skip npm 'npm is not on PATH'; return
   fi
-  remove "$npm_cache/_npx" || { echo "could not remove $npm_cache/_npx"; failed=1; }
+  clean_npx
 }
 
-# Prints "<folder name>" for every browser revision the installed Playwright of each main checkout needs. Fails, with the
-# reason on stdout, when that cannot be known for certain: then nothing is removed.
+clean_npx() { # the whole folder when nothing in it is in use, else only the unused entries
+  local dir=$npm_cache/_npx names entry unused=() used=0
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+  names=$(npx_names)
+  for entry in "$dir"/*; do
+    [ -e "$entry" ] || continue
+    if entry_in_use "$entry" "$names"; then echo "keep $entry (in use)"; used=1; else unused+=("$entry"); fi
+  done
+  [ "$used" = 1 ] || unused=("$dir")
+  for entry in ${unused[@]+"${unused[@]}"}; do
+    remove "$entry" || { echo "could not remove $entry"; failed=1; }
+  done
+}
+
+# Prints "<folder name>" for every browser revision the installed Playwright of each main checkout needs. A checkout that
+# has not installed it has no say. Fails, with the reason on stdout, when nothing can be known: then nothing is removed.
 wanted_browsers() {
   local repos repo manifest dir json found=0
   repos=$(orca repo list --json 2>/dev/null | jq -er '.result.repos | map(select(.kind == "git") | .path) | .[]') \
@@ -100,7 +149,7 @@ wanted_browsers() {
       dir=${manifest%/package.json}
       compgen -G "$dir/node_modules/playwright*" >/dev/null || compgen -G "$dir/node_modules/@playwright/test" >/dev/null \
         || compgen -G "$repo/node_modules/playwright*" >/dev/null || compgen -G "$repo/node_modules/.bun/playwright*" >/dev/null \
-        || { echo "Playwright is a dependency of $dir but not installed"; return 1; }
+        || echo "Playwright is a dependency of $dir but not installed, ignored" >&2
     done
     for json in "$repo"/{,*/,*/*/}node_modules/{,.bun/playwright-core@*/node_modules/}playwright-core/browsers.json; do
       [ -f "$json" ] || continue

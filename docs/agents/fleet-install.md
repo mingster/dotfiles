@@ -11,13 +11,17 @@ The full listing is in the daily detail log.
 
 | Part | Removes | Skipped while |
 |------|---------|---------------|
-| npm | `npm cache clean --force`, then `~/.npm/_npx` | an npm or npx process runs, or any process runs from `_npx` |
+| npm | `npm cache clean --force`, then `~/.npm/_npx` (entries in use stay) | an npm install runs, or an npm or npx process younger than 10 minutes |
 | Playwright | browser revision folders no main checkout needs | a Playwright command, test worker or cached browser runs |
 
+An older `npm exec` or `npx` process is a server (an MCP server, for example) and does not block. An `_npx` entry
+stays when a process runs from it, or a running `npm exec` or `npx` asked for one of its packages.
+
 Playwright keeps the revisions listed by the Playwright installed in each main checkout from `orca repo list`.
-Nothing is removed when that cannot be known: the list cannot be read, a project depends on Playwright but has not
-installed it, or no project has it. `ffmpeg`, MCP browser profiles and links are never touched. A worktree on a newer
-Playwright, or a tool outside the main checkouts, gets its browser back with `playwright install`.
+A checkout that depends on Playwright but has not installed it is ignored and named in the detail log. Nothing is
+removed when the list cannot be read or no main checkout has it installed. `ffmpeg`, MCP browser profiles and links
+are never touched. An ignored checkout, a worktree on a newer Playwright, or a tool outside the main checkouts gets
+its browser back with `playwright install`.
 
 The stamp updates only when both parts ran, so a skipped part is retried the next day.
 
