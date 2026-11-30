@@ -22,7 +22,7 @@ tmp=$(mktemp -d)
 # Starts here are fake and never counted as live workers; an unusable recent file keeps them from filling host caps.
 export WORKER_PLACEMENT_RECENT_FILE="$tmp/no-such-dir/placement-recent.json"
 mkdir -p "$tmp" && : >"$tmp/no-such-dir"
-trap 'rm -rf "$tmp"' EXIT
+trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 export FLEET_WATCH_LOG_PATH="$tmp/fleet-watch-test.log"
 unset -f python3 2>/dev/null || true
 # shellcheck source=lib/git-identity.sh
@@ -364,6 +364,7 @@ set -e
 [ "$ec" = 0 ] && ok || bad "dual lock second run exits 0"
 dual_lines2=$(wc -l <"$BUN_LOG" | tr -d ' ')
 [ "$dual_lines1" = "$dual_lines2" ] && ok || bad "dual lock unchanged skips install"
+web_target1=$(readlink "$dual/web/node_modules")
 printf '\n' >>"$dual/web/bun.lock"
 git -C "$dual" add web/bun.lock
 git -C "$dual" commit -qm web-lock
@@ -376,7 +377,12 @@ set -e
 dual_lines3=$(wc -l <"$BUN_LOG" | tr -d ' ')
 [ "$dual_lines3" -eq $((dual_lines2 + 1)) ] && ok || bad "web lock change should add one install ($dual_lines2 -> $dual_lines3)"
 last_install=$(tail -1 "$BUN_LOG")
-grep -q "$dual/web" <<<"$last_install" && ok || bad "last bun install should run in web ($last_install)"
+grep -q "/dual-web/" <<<"$last_install" && ok || bad "last bun install should build the web store entry ($last_install)"
+[ -L "$dual/web/node_modules" ] && ok || bad "web node_modules is a link into the store"
+# T6 (#2217): the lockfile change relinks the linked folder to a new entry; the old entry stays for its other users.
+web_target2=$(readlink "$dual/web/node_modules")
+[ -n "$web_target1" ] && [ "$web_target2" != "$web_target1" ] && ok || bad "a lockfile change relinks to a new entry ($web_target1 -> $web_target2)"
+[ -d "$web_target1" ] && ok || bad "the old entry stays after a relink"
 unset BUN_LOG
 
 # --- orca stub + --run: records worker-start; delegates start-cursor-worker path ---
@@ -855,6 +861,7 @@ cp "$here/../lib/automation-path.sh" "$helper_dir/lib/automation-path.sh"
 cp "$here/../lib/app-path.sh" "$helper_dir/lib/app-path.sh"
 cp "$here/../lib/board-status.sh" "$helper_dir/lib/board-status.sh"
 cp "$here/../lib/worker-role.sh" "$helper_dir/lib/worker-role.sh"
+cp "$here/../lib/node-modules-store.sh" "$helper_dir/lib/node-modules-store.sh"
 cp "$here/../lib/dotfiles-fresh.sh" "$helper_dir/lib/dotfiles-fresh.sh"
 [ ! -f "$here/../brief-lint.sh" ] || cp "$here/../brief-lint.sh" "$helper_dir/brief-lint.sh"
 cp "$here/../worker-placement.py" "$helper_dir/worker-placement.py"

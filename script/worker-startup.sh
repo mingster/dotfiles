@@ -48,6 +48,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/lib/board-status.sh"
 # shellcheck source=lib/worker-role.sh
 . "$here/lib/worker-role.sh"
+# shellcheck source=lib/node-modules-store.sh
+. "$here/lib/node-modules-store.sh"
 orca=${ORCA_CLI_COMMAND:-orca}
 python3=${PYTHON:-python3}
 agent_state_dir=${AGENT_STATE_DIR:-$HOME/agent-state}
@@ -186,21 +188,22 @@ lock_sha256() { # <file>
   fi
 }
 
-bun_install_if_lock_changed() { # <repo_dir>
+# The lockfile check: each package dir links to the shared store entry for its key (lib/node-modules-store.sh, #2217).
+# A lockfile that changed since the last check also moves a real node_modules folder aside and links it.
+store_link_if_lock_changed() { # <repo_dir>
   [ -d "$1" ] || return 0
   export PATH="$HOME/.bun/bin:$PATH"
-  local path slug h new pkgdir
+  local path slug h new pkgdir relink
   while IFS= read -r path; do
     [ -n "$path" ] || continue
     slug=$(state_slug "$path")
     h=$(lock_sha256 "$path")
     new="$state_dir/bun-lock-${slug}.sha256"
-    if [ -f "$new" ] && [ "$(cat "$new")" = "$h" ]; then
-      continue
-    fi
+    relink=--relink-real
+    if [ -f "$new" ] && [ "$(cat "$new")" = "$h" ]; then relink=; fi
     pkgdir=$(dirname "$path")
     [ -f "$pkgdir/package.json" ] || die "missing package.json for lockfile $path"
-    (cd "$pkgdir" && bun install) || die "bun install failed in $pkgdir"
+    nm_store_link ${relink:+"$relink"} "$pkgdir" || die "node_modules store link failed in $pkgdir"
     printf '%s' "$h" >"$new"
   done < <(lockfile_paths "$1")
 }
@@ -429,7 +432,7 @@ host_check() {
     repo_ready_for_tooling "$r" || continue
     ensure_node_matches_pin "$r"
     ensure_bun_matches_pin "$r"
-    bun_install_if_lock_changed "$r"
+    store_link_if_lock_changed "$r"
   done
 }
 
@@ -1740,6 +1743,14 @@ run_mode() {
     else
       remote_git_only "$wt" || { echo "worker-startup: git-only setup failed in $wt on $environment" >&2; start_failed 1; }
     fi
+  fi
+  # The lockfile check for this worktree: a link whose lockfile or schema changed moves to its new key's entry (#2217).
+  if [ -z "$environment" ] && [ "${setup_mode:-}" != skip ]; then
+    local lock_path
+    while IFS= read -r lock_path; do
+      nm_store_link "$(dirname "$lock_path")" \
+        || { echo "worker-startup: node_modules store link failed in $(dirname "$lock_path")" >&2; start_failed 1; }
+    done < <(lockfile_paths "$wt")
   fi
 
   local brief

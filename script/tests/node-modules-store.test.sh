@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Tests for lib/node-modules-store.sh (#2217) with real git worktrees and a fake bun: one entry per dependency key,
+# shared by worktrees, built once under a lock, never visible half built, read only to installs, hidden from git.
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+pass=0 fail=0
+ok() { pass=$((pass + 1)); }
+bad() { fail=$((fail + 1)); echo "FAIL: $1"; }
+
+tmp=$(mktemp -d)
+trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
+# shellcheck source=lib/git-identity.sh
+. "$here/lib/git-identity.sh"
+use_test_git_identity "$tmp"
+# shellcheck source=../lib/node-modules-store.sh
+. "$here/../lib/node-modules-store.sh"
+export NODE_MODULES_STORE="$tmp/store" BUN_LOG="$tmp/bun.log" PATH="$tmp/bin:$PATH"
+store=$NODE_MODULES_STORE
+mkdir "$tmp/bin"
+# The fake bun: install writes a package (slowly when BUN_SLOW is set) or fails with INSTALL_EXIT; add writes into
+# node_modules like a real add, so a read only entry makes it fail.
+cat > "$tmp/bin/bun" <<'STUB'
+#!/bin/sh
+case "$1" in
+  install)
+    echo "install $PWD" >> "$BUN_LOG"
+    [ -z "${INSTALL_EXIT:-}" ] || { echo "error: fake install failed"; exit "$INSTALL_EXIT"; }
+    mkdir -p node_modules/pkg node_modules/.cache
+    [ -z "${BUN_SLOW:-}" ] || sleep "$BUN_SLOW"
+    cp bun.lock node_modules/pkg/index.js ;;
+  add)
+    mkdir node_modules/"$2" 2>/dev/null || { echo "EACCES: Permission denied"; exit 1; } ;;
+esac
+STUB
+chmod +x "$tmp/bin/bun"
+installs() { [ -f "$BUN_LOG" ] && wc -l < "$BUN_LOG" | tr -d ' ' || echo 0; }
+entries() { find "$store/repo-web" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | wc -l | tr -d ' '; }
+g() { git -C "$1" "${@:2}" >/dev/null; }
+
+git init -q -b main "$tmp/repo"
+mkdir -p "$tmp/repo/web/prisma"
+echo '{}' > "$tmp/repo/web/package.json"; echo lock1 > "$tmp/repo/web/bun.lock"
+echo 'model A {}' > "$tmp/repo/web/prisma/schema.prisma"
+g "$tmp/repo" add -A; g "$tmp/repo" commit -qm one
+g "$tmp/repo" worktree add -q --detach "$tmp/wt1"
+g "$tmp/repo" worktree add -q --detach "$tmp/wt2"
+g "$tmp/repo" worktree add -q --detach "$tmp/wt3"
+
+# T1: the first worktree builds its key's entry; a second with the same lockfile links to it with no install.
+nm_store_link "$tmp/wt1/web" 2>/dev/null && ok || bad "T1 first link exits 0"
+key1=$(nm_store_key "$tmp/wt1/web")
+[ "$(readlink "$tmp/wt1/web/node_modules")" = "$store/repo-web/$key1/node_modules" ] && ok || bad "T1 link points at <store>/repo-web/<key>/node_modules"
+nm_store_link "$tmp/wt2/web" 2>/dev/null && ok || bad "T1 second link exits 0"
+[ "$(readlink "$tmp/wt2/web/node_modules")" = "$(readlink "$tmp/wt1/web/node_modules")" ] && ok || bad "T1 both worktrees share one entry"
+[ "$(installs)" = 1 ] && ok || bad "T1 one install for two worktrees ($(installs))"
+nm_store_link "$tmp/wt2/web" 2>/dev/null && [ "$(installs)" = 1 ] && ok || bad "T1 a linked worktree is left alone"
+[ -f "$store/repo-web/$key1/web/package.json" ] || [ -f "$store/repo-web/$key1/package.json" ] && ok || bad "T1 the entry holds the project files beside node_modules"
+
+# T8: the link is invisible to git, through an exclude shared by every worktree of the repo.
+[ -z "$(git -C "$tmp/wt1" status --porcelain)" ] && ok || bad "T8 git status is empty in a linked worktree"
+[ -z "$(git -C "$tmp/wt2" status --porcelain)" ] && ok || bad "T8 git status is empty in the second worktree"
+[ "$(grep -cxF /web/node_modules "$tmp/repo/.git/info/exclude")" = 1 ] && ok || bad "T8 one exclude line"
+
+# T2: a different lockfile gets its own entry and leaves the first unchanged.
+before=$(cd "$store/repo-web/$key1" && find . -type f -exec cat {} + | nm_store_sum)
+echo lock2 > "$tmp/wt3/web/bun.lock"
+nm_store_link "$tmp/wt3/web" 2>/dev/null && ok || bad "T2 link exits 0"
+[ "$(entries)" = 2 ] && ok || bad "T2 a second entry ($(entries))"
+[ "$(cat "$tmp/wt3/web/node_modules/pkg/index.js")" = lock2 ] && ok || bad "T2 the new entry has the new lockfile's packages"
+[ "$(cd "$store/repo-web/$key1" && find . -type f -exec cat {} + | nm_store_sum)" = "$before" ] && ok || bad "T2 the first entry is unchanged"
+
+# T3: the same lockfile with another Prisma schema gets its own entry.
+git -C "$tmp/wt3" checkout -q -- web/bun.lock
+echo 'model B {}' > "$tmp/wt3/web/prisma/schema.prisma"
+[ "$(nm_store_key "$tmp/wt3/web")" != "$key1" ] && ok || bad "T3 the schema is part of the key"
+nm_store_link "$tmp/wt3/web" 2>/dev/null && [ "$(entries)" = 3 ] && ok || bad "T3 a schema change gives a third entry ($(entries))"
+
+# T6: a lockfile change in a linked worktree relinks it at the next link call (worker startup), old entry kept.
+echo lock6 > "$tmp/wt2/web/bun.lock"
+nm_store_link "$tmp/wt2/web" 2>/dev/null && ok || bad "T6 relink exits 0"
+[ "$(cat "$tmp/wt2/web/node_modules/pkg/index.js")" = lock6 ] && ok || bad "T6 the worktree follows its new lockfile"
+[ "$(readlink "$tmp/wt1/web/node_modules")" = "$store/repo-web/$key1/node_modules" ] && [ -d "$store/repo-web/$key1/node_modules" ] && ok || bad "T6 the sibling keeps its entry"
+git -C "$tmp/wt2" checkout -q -- web/bun.lock
+nm_store_link "$tmp/wt2/web" 2>/dev/null
+
+# T7: an install through the link cannot change the shared entry; the sibling's entry stays byte identical.
+before=$(cd "$store/repo-web/$key1" && find . -exec ls -ld {} + | nm_store_sum)
+(cd "$tmp/wt2/web" && bun add newpkg >/dev/null 2>&1) && bad "T7 bun add through the link fails" || ok
+[ ! -e "$store/repo-web/$key1/node_modules/newpkg" ] && ok || bad "T7 no package written into the entry"
+[ "$(cd "$store/repo-web/$key1" && find . -exec ls -ld {} + | nm_store_sum)" = "$before" ] && ok || bad "T7 the entry is byte identical"
+[ -w "$store/repo-web/$key1/node_modules/.cache" ] && ok || bad "T7 the .cache dot folder stays writable for postinstall"
+
+# T5: a failed build leaves no entry, no link and no temp folder, and exits non zero with the install error.
+g "$tmp/repo" worktree add -q --detach "$tmp/wt5"
+echo lock5 > "$tmp/wt5/web/bun.lock"
+n=$(entries)
+INSTALL_EXIT=3 nm_store_link "$tmp/wt5/web" 2>"$tmp/t5.err"; rc=$?
+[ "$rc" != 0 ] && ok || bad "T5 a failed build exits non zero"
+grep -q 'fake install failed' "$tmp/t5.err" && ok || bad "T5 the install error is shown"
+[ "$(entries)" = "$n" ] && ok || bad "T5 no entry"
+[ ! -e "$tmp/wt5/web/node_modules" ] && [ ! -L "$tmp/wt5/web/node_modules" ] && ok || bad "T5 no link"
+[ -z "$(find "$store" -maxdepth 2 -name '.tmp-*' -o -maxdepth 2 -name '.lock-*')" ] && ok || bad "T5 no temp folder or lock left"
+
+# T4: two setups for one key at once build once, both link, and the entry is never visible half built.
+g "$tmp/repo" worktree add -q --detach "$tmp/wt4a"
+g "$tmp/repo" worktree add -q --detach "$tmp/wt4b"
+echo lock4 > "$tmp/wt4a/web/bun.lock"; echo lock4 > "$tmp/wt4b/web/bun.lock"
+key4=$(nm_store_key "$tmp/wt4a/web")
+n=$(installs)
+: > "$tmp/t4.half"
+( for _ in $(seq 1 60); do
+    if [ -d "$store/repo-web/$key4" ] && [ ! -f "$store/repo-web/$key4/node_modules/pkg/index.js" ]; then echo half >> "$tmp/t4.half"; fi
+    sleep 0.05
+  done ) & watcher=$!
+BUN_SLOW=1 nm_store_link "$tmp/wt4a/web" 2>/dev/null & pa=$!
+BUN_SLOW=1 nm_store_link "$tmp/wt4b/web" 2>/dev/null; rb=$?
+wait "$pa"; ra=$?
+wait "$watcher"
+[ "$ra" = 0 ] && [ "$rb" = 0 ] && ok || bad "T4 both setups exit 0 ($ra $rb)"
+[ "$(installs)" = $((n + 1)) ] && ok || bad "T4 one build for two setups ($n -> $(installs))"
+[ "$(readlink "$tmp/wt4a/web/node_modules")" = "$store/repo-web/$key4/node_modules" ] \
+  && [ "$(readlink "$tmp/wt4b/web/node_modules")" = "$store/repo-web/$key4/node_modules" ] && ok || bad "T4 both link the one entry"
+[ ! -s "$tmp/t4.half" ] && ok || bad "T4 no half built entry was visible"
+
+# A stale lock from a builder that died is taken over.
+g "$tmp/repo" worktree add -q --detach "$tmp/wts"
+echo locks > "$tmp/wts/web/bun.lock"
+keys=$(nm_store_key "$tmp/wts/web")
+mkdir "$store/repo-web/.lock-$keys"; echo 999999 > "$store/repo-web/.lock-$keys/pid"
+nm_store_link "$tmp/wts/web" 2>/dev/null && [ -L "$tmp/wts/web/node_modules" ] && ok || bad "a dead builder's lock is taken over"
+
+# A real folder stays without --relink-real; with it, the folder moves to retired/ and is never deleted.
+g "$tmp/repo" worktree add -q --detach "$tmp/wtr"
+mkdir "$tmp/wtr/web/node_modules"; echo mine > "$tmp/wtr/web/node_modules/marker"
+nm_store_link "$tmp/wtr/web" 2>/dev/null && [ ! -L "$tmp/wtr/web/node_modules" ] && ok || bad "a real folder stays by default"
+nm_store_link --relink-real "$tmp/wtr/web" 2>/dev/null && [ -L "$tmp/wtr/web/node_modules" ] && ok || bad "--relink-real links"
+grep -qs mine "$store"/retired/repo-web-*/marker && ok || bad "the real folder is kept in retired/"
+
+# No lockfile: nothing is linked and the call succeeds.
+mkdir "$tmp/nolock"; echo '{}' > "$tmp/nolock/package.json"
+nm_store_link "$tmp/nolock" 2>/dev/null && [ ! -e "$tmp/nolock/node_modules" ] && ok || bad "no lockfile links nothing"
+
+echo "node-modules-store: $pass passed, $fail failed"
+[ "$fail" = 0 ]

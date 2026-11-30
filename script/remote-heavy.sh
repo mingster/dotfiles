@@ -7,7 +7,8 @@
 #   -h and --help print this text.
 #
 # Sends HEAD (as a git bundle over ssh) to the remote checkout as refs/heavy/<sha> (never to origin), checks it out
-# detached in the remote worktree, reinstalls packages (with the project's postinstall) and regenerates the Prisma client when the lockfile or prisma/schema.prisma (under --sub) changed or node_modules is missing, and runs
+# detached in the remote worktree, links node_modules to the remote host's shared store entry for the lockfile and
+# prisma/schema.prisma (under --sub) with script/lib/node-modules-store.sh, sent along with the script, and runs
 # the command under the remote heavy-gate. Exit status is the command's. A missing
 # --dir is created as a detached worktree of --repo-dir.
 # The caller declares the job's memory with --memory-mb or HEAVY_GATE_MEMORY_MB (the flag wins);
@@ -76,7 +77,7 @@ b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
 tag="remote-heavy-$$-$RANDOM"
 # The remote login shell may not be bash (fish eats a heredoc on stdin), so the script
 # and every argument travel as base64 inside one plain word list.
-remote=$(cat <<'REMOTE'
+remote=$(cat "$(dirname "${BASH_SOURCE[0]}")/lib/node-modules-store.sh"; cat <<'REMOTE'
 set -euo pipefail
 d() { printf '%s' "$1" | base64 -d; }
 dir=$(d "$1") sha=$(d "$2") sub=$(d "$3") weight=$(d "$4") gate=$(d "$5") cmd=$(d "$6") repo_dir=$(d "$7") tag=$(d "$8") memory=$(d "${9}") max_wait=$(d "${10}")
@@ -84,8 +85,7 @@ max_wait=${max_wait#m}
 memory=${memory#m} # the leading m keeps an empty value from vanishing in the ssh word list
 # The bundle on stdin carries HEAD, so no git transport shares stdout with the login shell.
 bundle=$(mktemp)
-install_log=$(mktemp)
-trap 'rm -f "$bundle" "$install_log"' EXIT
+trap 'rm -f "$bundle"' EXIT
 base64 -d > "$bundle"
 # The bundle holds only commits past main, so the remote needs main first; a full bundle does not.
 git -C "$repo_dir" fetch -q origin main 2>/dev/null || true
@@ -103,28 +103,17 @@ gate="${gate/#\$HOME/$HOME}"
 cd "$dir"
 git checkout -q --detach "$sha"
 cd "./$sub"
+# The install is the shared store helper (lib/node-modules-store.sh, sent ahead of this script): node_modules links to
+# the host's entry for the lockfile and Prisma schema, and the project's postinstall runs when the link changes (#2217).
+# A real node_modules folder from before the store stays while its stamp (lockfile hash plus schema hash) still matches.
 stamp=.remote-heavy-lock-sha
-hash_of() { { sha256sum 2>/dev/null || shasum -a 256; } < "$1" | cut -d' ' -f1; }
-if [ -f bun.lock ]; then
-  lock_sum=$(hash_of bun.lock)
-  # The stamp is the lockfile hash plus the Prisma schema hash, so a schema only change regenerates the client.
+if nm_store_lockfile . >/dev/null; then
   schema_sum=none
-  [ ! -f prisma/schema.prisma ] || schema_sum=$(hash_of prisma/schema.prisma)
-  want="$lock_sum:$schema_sum"
-  # A stamp without node_modules (or a changed lockfile or schema) means the install is stale. The install runs the
-  # project's own postinstall (the generated database client lives under node_modules).
-  if [ ! -d node_modules ] || [ "$(cat "$stamp" 2>/dev/null)" != "$want" ]; then
+  [ ! -f prisma/schema.prisma ] || schema_sum=$(nm_store_sum prisma/schema.prisma)
+  want="$(nm_store_sum "$(nm_store_lockfile .)"):$schema_sum"
+  if [ ! -d node_modules ] || [ -L node_modules ] || [ "$(cat "$stamp" 2>/dev/null)" != "$want" ]; then
     rm -f "$stamp"
-    DATABASE_URL="${DATABASE_URL:-postgresql://placeholder:x@127.0.0.1:5432/placeholder}" \
-      bun install --frozen-lockfile >"$install_log" 2>&1 \
-      || { tail -20 "$install_log" >&2; rm -f "$install_log"; exit 1; }
-    # An install with an unchanged lockfile may skip postinstall, so regenerate the client explicitly.
-    if [ "$schema_sum" != none ]; then
-      DATABASE_URL="${DATABASE_URL:-postgresql://placeholder:x@127.0.0.1:5432/placeholder}" \
-        bunx prisma generate >"$install_log" 2>&1 \
-        || { tail -20 "$install_log" >&2; rm -f "$install_log"; exit 1; }
-    fi
-    echo "$want" > "$stamp"
+    nm_store_link --relink-real . || exit 1
   fi
 fi
 [ -f next-env.d.ts ] || [ ! -f next.config.ts ] || bunx next typegen >/dev/null 2>&1 || true
