@@ -30,7 +30,7 @@ check "short plain value shown" "$([ "$(line PLAIN)" = "PLAIN = short" ] && echo
 check "secret named key masked with length and fingerprint" "$([ "$(line API_TOKEN)" = "API_TOKEN = <set, ${#S_TOKEN} chars, fp $(fp "$S_TOKEN")>" ] && echo 0 || echo 1)"
 check "secret value not printed" "$(lacks "$out" "$S_TOKEN")"
 url=$(line DATABASE_URL)
-check "URL credentials masked" "$(has "$url" 'postgres://\*\*\*:\*\*\*@db\.example\.com:5432/app')"
+check "URL credentials masked" "$(has "$url" '^DATABASE_URL = postgres://\*\*\*@db\.example\.com:5432  ')"
 check "URL credentials not printed" "$([ "$(lacks "$url" "$S_URLUSER")" = 0 ] && lacks "$url" "$S_URLPW" || echo 1)"
 check "URL line carries a fingerprint" "$(has "$url" '\(fp [0-9a-f]{8}\)$')"
 kv=$(line MSSQL)
@@ -57,6 +57,51 @@ check "non dotenv file content not printed" "$(lacks "$nd" "just text")"
 
 python3 "$peek" "$tmp/nope" >/dev/null 2>&1; rc=$?
 check "missing file exits 1" "$([ "$rc" = 1 ] && echo 0 || echo 1)"
+
+# #11396: URL userinfo fails closed. Every leak case from the #2145 Review, made-up values only.
+P1='sec;ret'; P2='my pass'; P3='super'; P4='realpw11396'; P5='12345'; U1=fakeuser11396
+printf '%s\n' \
+  "SEMI=redis://:$P1@cache.example.com:6379/0" \
+  "SEMI_USER=postgres://$U1:$P1@db.example.com/prod" \
+  "SPACE=postgres://$U1:$P2@db.example.com/prod" \
+  "AT_SEMI=redis://:p@ss;word@cache.example.com:6379/0" \
+  "Q_IN_USER=redis://$U1:$P3?token=abc@host" \
+  "Q_PWD_IN_USER=redis://$U1:$P3&pwd=abc@host" \
+  "Q_DIGITS=redis://$U1:$P5?x=abc@host" \
+  "LATER_AT=redis://:$P4@cache.example.com:6379/0?notify=ops@example.com" \
+  "EMPTY_USER=redis://:$P4@cache.example.com:6379/0" \
+  "EMAIL_Q=https://logs.example.com/ingest?email=oncall@example.com" \
+  "SLASH_AT=redis://u:p@ss/word@host/0" \
+  "NO_HOST=redis://:$P4@" \
+  "BAD_HOST=redis://:$P4@bad host/0" \
+  "KV_AT=Server=db;User Id=$U1;Password=p@ss11396" \
+  "Q_SECRET=https://api.example.com/v1?api_key=$P4" \
+  "DB_PASSWORD_URL=postgres://$U1:$P4@db.example.com/app" >"$tmp/urls.env"
+u=$(python3 "$peek" "$tmp/urls.env")
+ul() { grep "^$1 = " <<<"$u"; }
+# no <line> <fixed string>...: 0 when the line holds none of them.
+no() { local l=$1 s; shift; for s in "$@"; do [ "$(lacks "$l" "$s")" = 0 ] || { echo 1; return; }; done; echo 0; }
+check "; in password: scheme and host only" "$(has "$(ul SEMI)" '^SEMI = redis://\*\*\*@cache\.example\.com:6379  \(fp [0-9a-f]{8}\)$')"
+check "; in password: user and password not printed" "$(no "$(ul SEMI_USER)" "$U1" "sec" "ret")"
+check "space in password: scheme and host only" "$(has "$(ul SPACE)" '^SPACE = postgres://\*\*\*@db\.example\.com  ')"
+check "space in password: not printed" "$(no "$(ul SPACE)" "$U1" "my" "pass")"
+check "@ and ; in password: host from the last @" "$(has "$(ul AT_SEMI)" '^AT_SEMI = redis://\*\*\*@cache\.example\.com:6379  ')"
+check "@ and ; in password: no part printed" "$(no "$(ul AT_SEMI)" "ss;word" "word")"
+check "?token= in userinfo: masked whole" "$(no "$(ul Q_IN_USER)" "$U1" "$P3" "abc")"
+check "&pwd= in userinfo: masked whole" "$(no "$(ul Q_PWD_IN_USER)" "$U1" "$P3" "abc")"
+check "digits then ? in password: not printed" "$(no "$(ul Q_DIGITS)" "$P5" "abc")"
+check "later @ in the query keeps the real host" "$(has "$(ul LATER_AT)" '^LATER_AT = redis://\*\*\*@cache\.example\.com:6379  ')"
+check "later @ in the query: password not printed" "$(no "$(ul LATER_AT)" "$P4")"
+check "empty user: scheme and host only" "$(has "$(ul EMPTY_USER)" '^EMPTY_USER = redis://\*\*\*@cache\.example\.com:6379  ')"
+check "empty user: password not printed" "$(no "$(ul EMPTY_USER)" "$P4")"
+check "email in query keeps the host" "$(has "$(ul EMAIL_Q)" '^EMAIL_Q = https://logs\.example\.com/\*\*\*  ')"
+check "email in query: no fake credentials" "$(no "$(ul EMAIL_Q)" '***@' '***:***')"
+check "/ and @ in password: no part printed" "$(no "$(ul SLASH_AT)" "@ss" "word")"
+check "no host after @: whole value masked" "$(has "$(ul NO_HOST)" '^NO_HOST = \*\*\*  \(fp [0-9a-f]{8}\)$')"
+check "host that is not host shaped: whole value masked" "$(has "$(ul BAD_HOST)" '^BAD_HOST = \*\*\*  ')"
+check "key value password with @ not printed" "$(no "$(ul KV_AT)" "ss11396" "$U1")"
+check "secret query name masks the whole value" "$(no "$(ul Q_SECRET)" "$P4" "api.example.com")"
+check "secret key name masks a URL value whole" "$(has "$(ul DB_PASSWORD_URL)" '^DB_PASSWORD_URL = <set, [0-9]+ chars, fp [0-9a-f]{8}>$')"
 
 echo "env-peek: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

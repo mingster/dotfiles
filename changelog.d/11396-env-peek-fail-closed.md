@@ -1,0 +1,1 @@
+env-peek masks a URL that holds an `@` as `scheme://***@host`, or as `***` when no host is proven, so a password with `;`, a space, `?`, `#` or a later `@` is never printed. A secret-like key name or query parameter name masks the whole value.

@@ -8,6 +8,8 @@ Usage:
 For each key it prints one of:
   KEY = <plain value>                 only for short values whose key name is not secret like
   KEY = <set, 64 chars, fp 1a2b3c4d>  a secret; equal fingerprints mean equal values
+  KEY = postgres://***@db.example.com:5432  (fp 1a2b3c4d)
+                                      a URL holding an @: scheme and host only, or *** when no host is proven
   KEY = sqlserver://host:1433;database=app_test;user=***;password=***
                                       a connection string, with credentials masked
   KEY = <empty> / <missing>
@@ -26,8 +28,11 @@ import sys
 
 GATE = os.environ.get("SECRETS_GATE", "/opt/secrets-gate/secrets-gate")
 
-SECRET_NAME = re.compile(r"SECRET|PASSW|TOKEN|KEY|PRIVATE|CRED|AUTH|SALT|SIGNING|WEBHOOK_ID|DSN", re.I)
-URL_CREDS = re.compile(r"^([a-z][a-z0-9+.-]*://)([^:@/;]+)(:[^@/]*)?@", re.I)
+SECRET_NAME = re.compile(r"SECRET|PASSW|PWD|TOKEN|KEY|PRIVATE|CRED|AUTH|SALT|SIGNING|WEBHOOK_ID|DSN", re.I)
+QUERY_NAME = re.compile(r"[?&]([^=&#?]*)=")
+SCHEME = re.compile(r"^([a-z][a-z0-9+.-]*)://", re.I)
+LABEL = r"[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?"
+HOST = re.compile(rf"^(?:{LABEL}(?:\.{LABEL})*|\[[0-9A-Fa-f:.]+\])(?::[0-9]{{1,5}})?$")
 KV_CREDS = re.compile(r"((?:^|;)\s*(?:user(?:\s*id)?|uid|username|password|pwd)\s*=)[^;]*", re.I)
 
 
@@ -35,17 +40,43 @@ def fp(value):
     return hashlib.sha256(value.encode()).hexdigest()[:8]
 
 
+def dotted(host):
+    return host.startswith("[") or "." in host.split(":")[0]
+
+
+def mask_url_with_at(value):
+    """A URL holding an @: print scheme and host, or *** when the host is not proven."""
+    scheme = SCHEME.match(value)
+    if not scheme:
+        return "***"
+    rest = value[scheme.end():]
+    cut = min((i for i in (rest.find(c) for c in "/?#") if i >= 0), default=len(rest))
+    authority, tail = rest[:cut], rest[cut:]
+    later_at = "@" in tail
+    if "@" in authority:
+        host = authority.rsplit("@", 1)[1]
+        path = re.split(r"[?#]", tail, maxsplit=1)[0]
+        if not HOST.match(host) or "@" in path or (later_at and not dotted(host)):
+            return "***"
+        return f"{scheme.group(1)}://***@{host}"
+    # No userinfo, an @ later: a ? or # inside a password looks the same, so show the name only.
+    if not HOST.match(authority) or not dotted(authority):
+        return "***"
+    return f"{scheme.group(1)}://{authority.split(':')[0]}/***"
+
+
 def show(key, value):
     if value is None:
         return "<missing>"
     if value == "":
         return "<empty>"
+    if SECRET_NAME.search(key) or any(SECRET_NAME.search(n) for n in QUERY_NAME.findall(value)):
+        return f"<set, {len(value)} chars, fp {fp(value)}>"
+    if "://" in value and "@" in value:
+        return f"{mask_url_with_at(value)}  (fp {fp(value)})"
     if "://" in value or re.search(r";\s*(password|pwd)\s*=", value, re.I):
-        masked = URL_CREDS.sub(lambda m: f"{m.group(1)}***:***@", value)
-        masked = KV_CREDS.sub(lambda m: f"{m.group(1)}***", masked)
-        masked = re.sub(r"([?&](?:password|pwd|token|key|secret)=)[^&]*", r"\1***", masked, flags=re.I)
-        return f"{masked}  (fp {fp(value)})"
-    if SECRET_NAME.search(key) or len(value) > 60:
+        return f"{KV_CREDS.sub(lambda m: f'{m.group(1)}***', value)}  (fp {fp(value)})"
+    if len(value) > 60:
         return f"<set, {len(value)} chars, fp {fp(value)}>"
     return value
 
