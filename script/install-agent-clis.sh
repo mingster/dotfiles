@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Install missing provider CLIs. Authentication remains an owner action.
 # Official installers: code.claude.com/docs/en/setup,
-# antigravity.google/docs/cli/install/.
+# antigravity.google/docs/cli/install/, docs.x.ai/build/overview (grok:
+# curl -fsSL https://x.ai/cli/install.sh | bash, installs to ~/.grok/bin).
+# Each of claude, agy and grok is handled on its own: a CLI whose --version fails is installed, then
+# checked again. A failed installer never stops the others. Any CLI still not running is named at
+# the end and the script exits 1.
 # Usage: install-agent-clis.sh [-h|--help]   (--vendor-install is the internal re-entry flag)
 set -euo pipefail
 usage() { echo "Usage: install-agent-clis.sh [-h|--help]"; }
@@ -14,7 +18,7 @@ if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != --vendor-install ]; }; then
   exit 2
 fi
 DOTFILES="${DOTFILES:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)}"
-export PATH="$HOME/.local/bin:$PATH:${ASDF_DATA_DIR:-$HOME/.asdf}/shims"
+export PATH="$HOME/.local/bin:$HOME/.grok/bin:$HOME/.antigravity/antigravity/bin:$PATH:${ASDF_DATA_DIR:-$HOME/.asdf}/shims"
 # Keep vendor shell-profile edits out of tracked dotfiles, including symlinked
 # rc files. Snapshot the working copy, preserving any existing local changes.
 if [ "${1:-}" != --vendor-install ]; then
@@ -63,11 +67,36 @@ finally:
 sys.exit(status)
 PY
 fi
-bash "$DOTFILES/script/install_claude.sh"
-if ! command -v agy >/dev/null 2>&1; then
-  curl -fsSL https://antigravity.google/cli/install.sh | bash
-fi
-# Grok has no installer named in docs/agents, so this only checks (#1526). Install it by hand.
-if ! command -v grok >/dev/null 2>&1; then
-  echo "install-agent-clis: grok is missing; no official installer is named in docs/agents, install it by hand"
+# agy runs through the repo wrapper bin/agy, which fails when only wrappers are on PATH. With
+# SSH_CONNECTION, SSH_TTY or SSH_CLIENT set, agy loses the keychain sign-in, so they are dropped for
+# the version check and for the installer (it starts the new binary).
+no_ssh=(env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT)
+version_of() { # <tool>: prints its --version output, fails when it does not run
+  case $1 in
+    agy) "${no_ssh[@]}" "$DOTFILES/bin/agy" --version ;;
+    *) "$1" --version ;;
+  esac 2>/dev/null
+}
+install_tool() { # <tool>: runs the vendor installer
+  case $1 in
+    claude) bash "$DOTFILES/script/install_claude.sh" ;;
+    agy) curl -fsSL https://antigravity.google/cli/install.sh | "${no_ssh[@]}" bash ;;
+    grok) curl -fsSL https://x.ai/cli/install.sh | bash ;;
+  esac
+}
+failed=
+for tool in claude agy grok; do
+  if ! version=$(version_of "$tool"); then
+    echo "install-agent-clis: installing $tool"
+    install_tool "$tool" || echo "install-agent-clis: $tool installer failed" >&2
+    if ! version=$(version_of "$tool"); then
+      failed="$failed $tool"
+      continue
+    fi
+  fi
+  echo "install-agent-clis: $tool ok (${version%%$'\n'*})"
+done
+if [ -n "$failed" ]; then
+  echo "install-agent-clis: not runnable after install:$failed" >&2
+  exit 1
 fi
