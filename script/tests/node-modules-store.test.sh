@@ -89,6 +89,8 @@ before=$(cd "$store/repo-web/$key1" && find . -exec ls -ld {} + | nm_store_sum)
 [ ! -e "$store/repo-web/$key1/node_modules/newpkg" ] && ok || bad "T7 no package written into the entry"
 [ "$(cd "$store/repo-web/$key1" && find . -exec ls -ld {} + | nm_store_sum)" = "$before" ] && ok || bad "T7 the entry is byte identical"
 [ -w "$store/repo-web/$key1/node_modules/.cache" ] && ok || bad "T7 the .cache dot folder stays writable for postinstall"
+[ -w "$store/repo-web/$key1/node_modules/pkg/index.js" ] && ok || bad "T7 package files keep their mode, so copies of them stay writable"
+[ ! -w "$store/repo-web/$key1/node_modules/pkg" ] && ok || bad "T7 package folders are read only"
 
 # T5: a failed build leaves no entry, no link and no temp folder, and exits non zero with the install error.
 g "$tmp/repo" worktree add -q --detach "$tmp/wt5"

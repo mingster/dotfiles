@@ -331,6 +331,16 @@ set -e
 [ "$ec" = 0 ] && ok || bad "second host-check exits 0"
 lines2=$(wc -l <"$BUN_LOG" | tr -d ' ')
 [ "$lines1" = "$lines2" ] && ok || bad "bun install skipped when lock unchanged ($lines1 vs $lines2)"
+# A real node_modules stays while its lockfile is unchanged, and moves to retired/ (never deleted) once it changes.
+rm "$bunrepo/node_modules"; mkdir "$bunrepo/node_modules"; echo mine >"$bunrepo/node_modules/marker"
+PATH="$bin:$PATH" FLEET_PULL_CONFIG="$tmp/fleet4.json" HOME="$tmp/home-bun" bash "$script" --host-check 2>>"$tmp/h6.err"
+[ -d "$bunrepo/node_modules" ] && [ ! -L "$bunrepo/node_modules" ] && ok || bad "a real folder stays while the lockfile is unchanged"
+printf 'lock-bytes 2\n' >"$bunrepo/bun.lock"
+git -C "$bunrepo" commit -qam lock2
+git -C "$bunrepo" push -q
+PATH="$bin:$PATH" FLEET_PULL_CONFIG="$tmp/fleet4.json" HOME="$tmp/home-bun" bash "$script" --host-check 2>>"$tmp/h6.err"
+[ -L "$bunrepo/node_modules" ] && ok || bad "a lockfile change links the real folder's place"
+grep -qs mine "$tmp/home-bun/.node-modules-store/retired/"*/marker && ok || bad "the real folder is kept in retired/"
 unset BUN_LOG
 
 # Root + web lockfiles: separate state per lock; install only in dirs whose lock changed
@@ -1369,6 +1379,36 @@ ec_wtpath2=$?
 set -e
 [ "$ec_wtpath2" = 0 ] && ok || bad "--worktree-path without --repo exits 0 ($ec_wtpath2) $(cat "$tmp/wtpath-norepo.err")"
 grep -q 'worker-placement:' "$tmp/wtpath-norepo.err" && bad "--worktree-path without --repo must not run placement" || ok
+
+# T6 (#2217) on the start path: a worker's worktree links at start, and relinks when its lockfile moved to a new key.
+# A Setup: none brief links nothing.
+t6wt="$tmp/wt-t6"
+git init -q -b main "$t6wt"
+mkdir -p "$t6wt/web"; echo '{}' >"$t6wt/web/package.json"; echo lock-a >"$t6wt/web/bun.lock"
+git -C "$t6wt" add -A; git -C "$t6wt" commit -qm t6
+t6_run() { # <run id> <spec>
+  env -u BASH_ENV \
+    PATH="$run_path" ORCA_CLI_COMMAND="$orca_stub" ORCA_STUB_LOG="$tmp/orca-t6.log" BUN_LOG="$tmp/bun-t6.log" \
+    HOME="$tmp/home-t6" NODE_MODULES_STORE="$tmp/store-t6" FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+    FLEET_WATCH_CONFIG="$no_cfg_path" \
+    bash --noprofile --norc "$script" --run "$1" --spec "$2" --title "#1|fullstack-dev" --agent claude --model claude-sonnet-5-5-medium \
+    --from term_coord --worktree-path "$t6wt" 2>>"$tmp/t6.err"
+}
+mkdir -p "$tmp/home-t6"
+grep -v '^Setup:' "$spec_file" >"$tmp/spec-t6-none.txt"; echo 'Setup: none' >>"$tmp/spec-t6-none.txt"
+set +e
+unset -f python3 2>/dev/null || true
+t6_run run_t6_none "$tmp/spec-t6-none.txt"
+[ ! -e "$t6wt/web/node_modules" ] && ok || bad "a Setup: none start links nothing"
+t6_run run_t6a "$spec_file"; ec_t6a=$?
+t6_first=$(readlink "$t6wt/web/node_modules")
+echo lock-b >"$t6wt/web/bun.lock"
+t6_run run_t6b "$spec_file"; ec_t6b=$?
+set -e
+[ "$ec_t6a" = 0 ] && [ "$ec_t6b" = 0 ] && ok || bad "T6 starts exit 0 ($ec_t6a $ec_t6b) $(tail -5 "$tmp/t6.err")"
+case "$t6_first" in "$tmp/store-t6/"*/node_modules) ok ;; *) bad "T6 the start links the worktree into the store ($t6_first)" ;; esac
+t6_second=$(readlink "$t6wt/web/node_modules")
+[ -n "$t6_second" ] && [ "$t6_second" != "$t6_first" ] && [ -d "$t6_first" ] && ok || bad "T6 a lockfile change relinks at the next start ($t6_first -> $t6_second)"
 
 # Load sensor failure and timeout: refusal line, exit 4, not a generic failure
 cat >"$tmp/load-fail.sh" <<'EOS'

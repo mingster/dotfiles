@@ -44,13 +44,13 @@ over. A failed install prints the last 20 lines, removes its temp folder, links 
 
 ## Read only entries, and adding a package
 
-After the build the packages are made read only. Top level dot folders other than `.bin` (`.prisma`, `.cache`) stay
+After the build the package folders are made read only (files keep their mode, because tools such as `prisma generate` copy files out and must overwrite those copies later). Top level dot folders other than `.bin` (`.prisma`, `.cache`) stay
 writable for postinstall steps. A plain `bun add` through the link therefore fails with `EACCES` and changes nothing,
 so one worktree can never change a sibling's packages. To add a package in a worktree:
 
 ```bash
 bun add <pkg> --lockfile-only     # changes package.json and bun.lock only
-. ~/dotfiles/script/lib/node-modules-store.sh && nm_store_link .   # links the new key's entry
+bash -c '. ~/dotfiles/script/lib/node-modules-store.sh && nm_store_link .'   # links the new key's entry
 ```
 
 The next worker startup relinks it as well.

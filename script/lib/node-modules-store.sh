@@ -82,15 +82,18 @@ nm_store_build() { # <dir> <project store dir> <key>: build into a temp folder, 
   fi
   rm -f "$log"
   mkdir -p "$tmp/node_modules"
-  # Packages are read only, so an install through a link fails instead of changing a sibling's entry. Top level dot
-  # folders other than .bin (.prisma, .cache) hold generated code and caches that a postinstall rewrites, so they stay writable.
-  chmod -R a-w "$tmp/node_modules"
+  # Package folders are read only, so an install through a link cannot add, remove or replace a file in a sibling's
+  # entry. Files keep their mode: tools such as prisma generate copy files out and must be able to overwrite the copies.
+  # Top level dot folders other than .bin (.prisma, .cache) hold generated code and caches, so they stay writable.
+  find "$tmp/node_modules" -type d -exec chmod a-w {} +
   chmod u+w "$tmp/node_modules"
   local d
   for d in "$tmp"/node_modules/.[!.]*; do
     [ -d "$d" ] && [ ! -L "$d" ] && [ "${d##*/}" != .bin ] && chmod -R u+w "$d"
   done
   chmod u-w "$tmp/node_modules"
+  # Two waiters that both took over a dead builder's lock can both build: the later one keeps the first entry.
+  if [ -e "$2/$3" ]; then chmod -R u+w "$tmp"; rm -rf "$tmp"; return 0; fi
   mv "$tmp" "$2/$3"
 }
 

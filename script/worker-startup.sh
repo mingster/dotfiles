@@ -189,7 +189,7 @@ lock_sha256() { # <file>
 }
 
 # The lockfile check: each package dir links to the shared store entry for its key (lib/node-modules-store.sh, #2217).
-# A lockfile that changed since the last check also moves a real node_modules folder aside and links it.
+# A lockfile that changed since the last recorded check also moves a real node_modules folder aside and links it.
 store_link_if_lock_changed() { # <repo_dir>
   [ -d "$1" ] || return 0
   export PATH="$HOME/.bun/bin:$PATH"
@@ -199,8 +199,9 @@ store_link_if_lock_changed() { # <repo_dir>
     slug=$(state_slug "$path")
     h=$(lock_sha256 "$path")
     new="$state_dir/bun-lock-${slug}.sha256"
-    relink=--relink-real
-    if [ -f "$new" ] && [ "$(cat "$new")" = "$h" ]; then relink=; fi
+    # Only a lockfile seen to change moves a real folder aside; no state yet is no evidence, so a real folder stays.
+    relink=
+    if [ -f "$new" ] && [ "$(cat "$new")" != "$h" ]; then relink=--relink-real; fi
     pkgdir=$(dirname "$path")
     [ -f "$pkgdir/package.json" ] || die "missing package.json for lockfile $path"
     nm_store_link ${relink:+"$relink"} "$pkgdir" || die "node_modules store link failed in $pkgdir"
@@ -1745,7 +1746,8 @@ run_mode() {
     fi
   fi
   # The lockfile check for this worktree: a link whose lockfile or schema changed moves to its new key's entry (#2217).
-  if [ -z "$environment" ] && [ "${setup_mode:-}" != skip ]; then
+  # A Setup: none brief never runs bun, also on an existing worktree (--worktree-path), where setup_mode is unset.
+  if [ -z "$environment" ] && ! grep -q '^Setup: none' "$spec"; then
     local lock_path
     while IFS= read -r lock_path; do
       nm_store_link "$(dirname "$lock_path")" \
