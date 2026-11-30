@@ -6,6 +6,8 @@ close_rpc() {
   [ "$remaining" -gt 0 ] || remaining=1
   # One call never waits longer than ORCA_PANE_CALL_TIMEOUT (default 20 s), so a hung CLI cannot hold the sweep.
   [ "$remaining" -le "${ORCA_PANE_CALL_TIMEOUT:-20}" ] || remaining=${ORCA_PANE_CALL_TIMEOUT:-20}
+  # orca is set by the script that sources this file.
+  # shellcheck disable=SC2154
   python3 - "$remaining" "$orca" "$@" <<'PY'
 import subprocess,sys
 try:

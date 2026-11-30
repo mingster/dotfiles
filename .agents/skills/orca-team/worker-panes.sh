@@ -29,6 +29,8 @@ if ! printf '%s\n' "$live" | grep -qxF "$base"; then
   exit 1
 fi
 if [ -n "$live" ]; then
+  # ls -t on purpose: newest pane first, which a glob cannot order.
+  # shellcheck disable=SC2045
   for f in $(ls -t "$state" 2>/dev/null); do
     [ -f "$state/$f" ] || continue
     h=$(head -n 1 "$state/$f")
@@ -45,10 +47,10 @@ try:
 except Exception: pass'
 }
 find_new_pane() { # $1 target handle, $2 tabs snapshot taken before the split
-  local wait="${ORCA_PANE_LOOKUP_WAIT:-3}" tab after new n i
+  local wait="${ORCA_PANE_LOOKUP_WAIT:-3}" tab after new n
   tab=$(printf '%s\n' "$2" | awk -v t="$1" '$1 == t { print $2; exit }')
   [ -n "$tab" ] || return 0
-  for i in 1 2 3; do
+  for _ in 1 2 3; do
     after=$(tabs)
     new=$(printf '%s\n' "$after" | awk -v tab="$tab" 'NR == FNR { seen[$1] = 1; next } $2 == tab && !($1 in seen) { print $1 }' <(printf '%s\n' "$2") -)
     n=$(printf '%s' "$new" | grep -c .)

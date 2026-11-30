@@ -21,6 +21,8 @@
 # sets it through ship.sh). A detached HEAD counts as no PR. Best effort: a missing worktree or gh answer leaves the
 # status alone. --environment names the host of a remote worker: its worktree and card are read and set there.
 set -u
+# Read by close_rpc in the sourced worker-pane-retry.sh.
+# shellcheck disable=SC2034
 orca="${ORCA_CLI_COMMAND:-orca}"
 here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=worker-pane-retry.sh
@@ -310,16 +312,11 @@ sys.exit(0)
   return 0
 }
 native_release_for_close() {
-  local d=$1 release_out="" release_rc=0 parsed rel_state rel_rc rel_action
+  local d=$1 release_out="" release_rc=0 parsed rel_state
   release_out=$(close_rpc orchestration worker-release --dispatch "$d" --json) || release_rc=$?
   parsed=$(parse_release_strict "$release_out" "$release_rc" "$d") || return 1
   rel_state=${parsed%%$'\t'*}
-  parsed=${parsed#*$'\t'}
-  rel_rc=${parsed%%$'\t'*}
-  rel_action=${parsed#*$'\t'}
   RELEASE_PARSE_STATE=$rel_state
-  RELEASE_PARSE_RC=$rel_rc
-  RELEASE_PARSE_BODY=$release_out
   case "$rel_state" in
     released|already_released) return 0 ;;
     retained|release_pending) return 2 ;;
