@@ -11,7 +11,7 @@ export PATH
 # Tell tools the terminal does 24 bit color. Kitty and its peers reach us over ssh with TERM set but no COLORTERM.
 if [ -z "${COLORTERM:-}" ]; then
   case "${TERM:-}:${TERM_PROGRAM:-}" in
-    *kitty*|*ghostty*|*[Ww]ez[Tt]erm*|*iTerm*|*alacritty*|*Alacritty*) export COLORTERM=truecolor ;;
+    *kitty*|*ghostty*|*iTerm*) export COLORTERM=truecolor ;;
   esac
 fi
 

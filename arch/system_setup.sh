@@ -68,17 +68,6 @@ simple() {
     fi
 
     echo ""
-    echo -e "\033[1;35m alacritty \033[0m"
-    echo ""
-    sudo pacman -S --noconfirm --needed alacritty
-
-    if [ ! -d "${HOME}/.config/alacritty" ]; then
-        mkdir -p "${HOME}/.config/alacritty"
-        cp "$HOME/dotfiles/.config/alacritty/"* "$HOME/.config/alacritty/"
-        git clone https://github.com/catppuccin/alacritty.git "$HOME/dotfiles/.config/alacritty/catppuccin"
-    fi
-
-    echo ""
     echo -e "\033[1;35m nano editor \033[0m"
     echo ""
     sudo pacman -S --noconfirm --needed nano-syntax-highlighting
@@ -96,12 +85,6 @@ simple() {
     sudo pacman -S --noconfirm --needed micro
     micro -plugin install editorconfig
     micro -plugin install fzf
-
-    if [ ! -d ${HOME}/.config/micro ]; then
-        mkdir -p ${HOME}/.config/micro
-    fi
-    #rm -f $HOME/dotfiles/.config/micro/bindings.json
-    #ln -s $HOME/dotfiles/.config/micro/bindings.json $HOME/.config/micro/
 
     # lazygit
     if ! command -v lazygit >/dev/null 2>&1; then
@@ -191,13 +174,7 @@ simple() {
     esac
 
     ln -sfn "$HOME/dotfiles/.config/tmux" "$HOME/.config/tmux"
-    ln -sfn "$HOME/dotfiles/.config/nvim" "$HOME/.config/nvim"
-    ln -sfn "$HOME/dotfiles/.config/lf" "$HOME/.config/lf"
     ln -sfn "$HOME/dotfiles/.config/lazygit" "$HOME/.config/lazygit"
-
-    mkdir -p "$HOME/.local/share/nvim"
-    mkdir -p "$HOME/.local/state/nvim"
-    mkdir -p "$HOME/.cache/nvim"
 
     bash "$HOME/dotfiles/script/setup-agent-skills.sh"
 

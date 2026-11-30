@@ -254,9 +254,6 @@ map_file() {
     mac/bin/emptyTrash.sh)
       add_if_exists "script/tests/empty-trash.test.sh"
       ;;
-    mac/install_mongodb.sh)
-      add_if_exists "script/tests/install-mongodb.test.sh"
-      ;;
     mac/stowall)
       add_if_exists "script/stowall.test.sh"
       ;;
