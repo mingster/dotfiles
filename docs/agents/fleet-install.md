@@ -124,3 +124,37 @@ Nothing deletes store entries or retired folders automatically. Unused entries a
 - An old clone or real `node_modules` moves to `<store>/retired/<project>-<timestamp>.XXXXXX/node_modules`.
 - To remove an entry or a retired folder, make it writable first: `chmod -R u+w <path> && rm -rf <path>`.
 - Remove an entry only when no worktree uses it: `find <worktrees> -maxdepth 3 -name .node-modules-store-key -path '*/node_modules/*' -exec cat {} +`.
+
+## Finished worktree removal
+
+`script/sweep-finished-worktrees.sh`, called by `wrap-up.sh` on a host wide run (#2220). Read it before changing
+which worktrees a host removes.
+
+A worktree other than the main checkout is removed only when all of these hold:
+
+- its PR is merged or closed (no PR, an open PR, or a PR in another state keeps it);
+- the PR lookup worked (a failed lookup keeps it);
+- it has been idle 72 hours: no git change, no file change outside `node_modules`, `.next` and `.git`, and no terminal output;
+- `git status --porcelain` is empty, untracked files included;
+- it has no commits that are not on the remote;
+- no live worker uses it: no unsettled dispatch for its path or its terminal, no agent in its terminals, no process with its
+  current folder or an open file inside it, and no coordinator or own terminal there.
+
+The sweep is skipped, keeping everything, when the Orca terminal list or the dispatch list could not be read whole.
+
+Idle terminals in the worktree close first. When a close fails the worktree is kept. Just before the delete the sweep checks
+again that the tree is clean and nothing uses it. The branch is never deleted. Removal deletes the `node_modules` link
+and never the store entry it points at.
+
+Each removal first appends one line to `worktree-removals.log` in the agent-team state folder, then deletes. A log write
+that fails keeps the worktree. Fields are tab separated: time, path, branch, head sha, PR number, PR state.
+
+```text
+2026-12-01T03:00:00+0000	<worktrees>/<repo>/<name>	<branch>	<sha>	123	MERGED
+```
+
+`wrap-up.sh --dry-run` prints `Remove finished worktree <path> (PR <n> <state>)` or `Kept finished worktree <path> (<reason>)`
+for each worktree, then one `finished worktrees:` line with the count per reason. It deletes nothing and writes no log.
+
+A merged PR whose remote branch was deleted (common after a squash merge) shows as "commits not on the remote" and is
+kept. Remove it by hand after checking.

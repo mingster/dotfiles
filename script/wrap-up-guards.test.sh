@@ -884,7 +884,13 @@ WRAP_UP_SCHEDULED_CHILD=1 WRAP_UP_TOTAL_TIMEOUT=60 \
   bash "$here/wrap-up.sh" --dry-run --repo "$tmp/repo-asleep" > "$tmp/asleep-out" 2> "$tmp/asleep-err" || true
 check_human scheduled
 echo 'ok a fleet agent with no dispatch stays, and a screen waiting on a human stays'
-# Issue 953: --apply removes every non-main Orca worktree with no terminal; branches stay, dirty ones are reported.
+# Issue 953, #2220: --apply removes a finished worktree (merged PR, idle 72 hours, clean, pushed, no live terminal); branches stay.
+# Moves every mtime the idle check reads into the past: files, then the index git status rewrites, then HEAD and its reflog.
+# Files go a year before the index so no entry is racily clean and a later git status leaves the index alone.
+backdate() {
+  local gd; find "$1" -exec touch -h -t 201901010000 {} +; git -C "$1" status --porcelain > /dev/null
+  gd=$(git -C "$1" rev-parse --absolute-git-dir); touch -h -t 202001010000 "$gd/HEAD" "$gd/index" "$gd/logs/HEAD"
+}
 idle="$tmp/idle953"; mkdir -p "$idle"
 git init -q -b main "$idle/repo"
 git -C "$idle/repo" config user.email test@example.invalid
@@ -901,6 +907,8 @@ done
 git -C "$idle/i-gone" push -q origin i-gone:i-gone-copy
 git -C "$idle/repo" worktree lock "$idle/i-gone"
 echo changed >> "$idle/i-dirty/dirty.txt"
+for n in gone live dirty; do backdate "$idle/i-$n"; done
+export FAKE_PRS='[{"number":11,"headRefName":"i-gone","headRefOid":"x","state":"MERGED"},{"number":12,"headRefName":"i-dirty","headRefOid":"x","state":"MERGED"},{"number":13,"headRefName":"i-busy","headRefOid":"x","state":"MERGED"},{"number":14,"headRefName":"i-live","headRefOid":"x","state":"MERGED"}]'
 irepo=$(cd "$idle/repo" && pwd -P); igone=$(cd "$idle/i-gone" && pwd -P); ilive=$(cd "$idle/i-live" && pwd -P); idirty=$(cd "$idle/i-dirty" && pwd -P)
 cat > "$tmp/bin/orca-idle953" <<'FAKE'
 #!/usr/bin/env bash
@@ -918,23 +926,24 @@ chmod +x "$tmp/bin/orca-idle953"
 export FAKE_DIR="$idle" ORCA_CLI_COMMAND="$tmp/bin/orca-idle953"
 printf '{"ok":true,"result":{"worktrees":[{"id":"w-main","path":"%s","isMainWorktree":true},{"id":"w-gone","path":"%s"},{"id":"w-live","path":"%s"},{"id":"w-dirty","path":"%s"}]}}\n' \
   "$irepo" "$igone" "$ilive" "$idirty" > "$idle/wts.json"
-printf '{"ok":true,"result":{"terminals":[{"handle":"t1","worktreePath":"%s"},{"handle":"t2","worktreePath":"%s"}]}}\n' "$ilive" "$irepo" > "$idle/terms.json"
+printf '{"ok":true,"result":{"terminals":[{"handle":"t1","worktreePath":"%s","lastOutputAt":%s},{"handle":"t2","worktreePath":"%s"}]}}\n' "$ilive" "$(($(date +%s) * 1000))" "$irepo" > "$idle/terms.json"
 idle_fail() { echo "FAIL idle worktree sweep: $1"; tail -15 "$tmp/output" "$tmp/stderr" 2>/dev/null; exit 1; }
 : > "$idle/rm.log"
 bash "$here/wrap-up.sh" --dry-run --worktrees-only --repo "$irepo" > "$tmp/output" 2> "$tmp/stderr" || true
 [ ! -s "$idle/rm.log" ] || idle_fail 'a dry run removed something'
-has "Remove idle worktree $igone" || idle_fail 'a dry run did not list the idle worktree'
+has "Remove finished worktree $igone" || idle_fail 'a dry run did not list the idle worktree'
 bash "$here/wrap-up.sh" --apply --worktrees-only --repo "$irepo" > "$tmp/output" 2> "$tmp/stderr" || true
 grep -Fxq 'worktree rm --worktree id:w-gone --force' "$idle/rm.log" || idle_fail 'the no terminal worktree was not removed with --force'
 [ "$(wc -l < "$idle/rm.log" | tr -d ' ')" = 1 ] || idle_fail "only the no terminal worktree may go: $(cat "$idle/rm.log")"
 ! grep -Fq 'delete-branch' "$idle/rm.log" || idle_fail 'a branch was deleted'
-has "Kept idle worktree $idirty (uncommitted changes)" || idle_fail 'the dirty worktree is not named in the report'
+has "Kept finished worktree $idirty (uncommitted or untracked files)" || idle_fail 'the dirty worktree is not named in the report'
 echo 'ok idle worktrees go, a terminal, main and dirty ones stay, and a dry run removes nothing'
 # #1168: a live process with its cwd inside an idle worktree keeps it; an idle one (i-gone) still goes.
 git -C "$idle/repo" worktree add -qb i-busy "$idle/i-busy"
 echo busy > "$idle/i-busy/busy.txt"; git -C "$idle/i-busy" add busy.txt; git -C "$idle/i-busy" commit -qm busy
 git -C "$idle/i-busy" push -q origin i-busy:i-busy-copy
 git -C "$idle/repo" worktree lock "$idle/i-busy"
+backdate "$idle/i-busy"
 ibusy=$(cd "$idle/i-busy" && pwd -P)
 printf '{"ok":true,"result":{"worktrees":[{"id":"w-main","path":"%s","isMainWorktree":true},{"id":"w-gone","path":"%s"},{"id":"w-busy","path":"%s"}]}}\n' "$irepo" "$igone" "$ibusy" > "$idle/wts.json"
 (cd "$ibusy" && exec sleep 120) & busy_pid=$!
@@ -944,7 +953,7 @@ bash "$here/wrap-up.sh" --apply --worktrees-only --repo "$irepo" > "$tmp/output"
 kill "$busy_pid" 2>/dev/null; wait "$busy_pid" 2>/dev/null || true
 grep -Fxq 'worktree rm --worktree id:w-gone --force' "$idle/rm.log" || idle_fail 'the idle worktree was not removed beside a busy one'
 ! grep -Fq 'id:w-busy' "$idle/rm.log" || idle_fail 'a worktree with a live process cwd was removed'
-has "Kept idle worktree $ibusy (held open by a running process)" || idle_fail 'the busy worktree skip was not logged'
+has "Kept finished worktree $ibusy (held open by a running process)" || idle_fail 'the busy worktree skip was not logged'
 echo 'ok a live process cwd keeps an idle worktree, an idle one still goes'
 # One host failing must not stop the next.
 printf '{"hosts":[{"host":"down","repo_dir":"%s"},{"host":"alpha","repo_dir":"%s"}]}\n' "$irepo" "$irepo" > "$tmp/fleet.json"
@@ -953,12 +962,13 @@ bash "$here/wrap-up.sh" --apply --fleet > "$tmp/output" 2> "$tmp/stderr" || true
 grep -Fxq alpha "$FAKE_SSH_LOG" || idle_fail 'the host after a failing one was not reached'
 grep -Fxq 'worktree rm --worktree id:w-gone --force' "$idle/rm.log" || idle_fail 'the host after a failing one was not swept'
 echo 'ok a failing host does not stop the sweep on the next'
-# A failing remove is reported and does not stop the rest.
-printf '{"ok":true,"result":{"worktrees":[{"id":"w-main","path":"%s","isMainWorktree":true},{"id":"w-bad","path":"%s/nope1"},{"id":"w-gone","path":"%s"}]}}\n' "$irepo" "$idle" "$igone" > "$idle/wts.json"
+# A failing remove is reported and does not stop the rest. i-busy is finished now its process has gone.
+printf '{"ok":true,"result":{"worktrees":[{"id":"w-main","path":"%s","isMainWorktree":true},{"id":"w-busy","path":"%s"},{"id":"w-gone","path":"%s"}]}}\n' "$irepo" "$ibusy" "$igone" > "$idle/wts.json"
 : > "$idle/rm.log"
-FAKE_RM_FAIL=w-bad bash "$here/wrap-up.sh" --apply --worktrees-only --repo "$irepo" > "$tmp/output" 2> "$tmp/stderr" || true
+FAKE_RM_FAIL=w-busy bash "$here/wrap-up.sh" --apply --worktrees-only --repo "$irepo" > "$tmp/output" 2> "$tmp/stderr" || true
+grep -Fxq 'worktree rm --worktree id:w-busy --force' "$idle/rm.log" || idle_fail 'the failing remove was not tried'
 grep -Fxq 'worktree rm --worktree id:w-gone --force' "$idle/rm.log" || idle_fail 'a failed remove stopped the next one'
-grep -Fq 'idle worktree' "$tmp/stderr" || idle_fail 'a failed remove was not reported'
+grep -Fq 'finished worktree' "$tmp/stderr" || idle_fail 'a failed remove was not reported'
 echo 'ok a failed remove is reported and the next worktree still goes'
 # A truncated terminal list proves nothing, so that host removes nothing and the next host still runs.
 printf '{"hosts":[{"host":"short","repo_dir":"%s"},{"host":"alpha","repo_dir":"%s"}]}\n' "$irepo" "$irepo" > "$tmp/fleet.json"
@@ -968,7 +978,7 @@ FAKE_TRUNC_HOST=short bash "$here/wrap-up.sh" --apply --fleet > "$tmp/output" 2>
 grep -Fxq alpha "$FAKE_SSH_LOG" || idle_fail 'the host after a truncated one was not reached'
 ! grep -Fxq short "$idle/rm-host.log" || idle_fail 'the host with a truncated terminal list removed a worktree'
 grep -Fxq alpha "$idle/rm-host.log" || idle_fail 'the host after a truncated one did not sweep'
-grep -Fq 'cannot read the terminal list' "$tmp/output" "$tmp/stderr" || idle_fail 'the truncated list was not reported'
+grep -Fq 'inventory incomplete' "$tmp/output" "$tmp/stderr" || idle_fail 'the truncated list was not reported'
 : > "$idle/rm.log"; : > "$FAKE_SSH_LOG"; echo local >> "$FAKE_SSH_LOG"
 FAKE_TRUNC_HOST=local bash "$here/wrap-up.sh" --apply --worktrees-only --repo "$irepo" > "$tmp/output" 2> "$tmp/stderr" || true
 [ ! -s "$idle/rm.log" ] || idle_fail 'a truncated terminal list still removed a worktree'
@@ -981,16 +991,17 @@ done
 git -C "$idle/i-pr" push -q origin i-pr:i-pr-copy
 git -C "$idle/repo" worktree lock "$idle/i-pr"
 git -C "$idle/repo" worktree lock "$idle/i-last"
+backdate "$idle/i-pr"; backdate "$idle/i-last"
 ipr=$(cd "$idle/i-pr" && pwd -P); ilast=$(cd "$idle/i-last" && pwd -P)
 printf '{"ok":true,"result":{"worktrees":[{"id":"w-main","path":"%s","isMainWorktree":true},{"id":"w-gone","path":"%s"},{"id":"w-pr","path":"%s"},{"id":"w-last","path":"%s"}]}}\n' "$irepo" "$igone" "$ipr" "$ilast" > "$idle/wts.json"
 : > "$idle/rm.log"
-export FAKE_PRS='[{"headRefName":"i-pr","headRefOid":"x","state":"OPEN"}]'
+export FAKE_PRS='[{"number":11,"headRefName":"i-gone","headRefOid":"x","state":"MERGED"},{"number":15,"headRefName":"i-pr","headRefOid":"x","state":"OPEN"},{"number":16,"headRefName":"i-last","headRefOid":"x","state":"MERGED"}]'
 bash "$here/wrap-up.sh" --dry-run --worktrees-only --repo "$irepo" > "$tmp/output" 2> "$tmp/stderr" || true
-has "Remove idle worktree $igone" || idle_fail 'the pushed worktree with no PR was not proposed'
-! has "Remove idle worktree $ipr" || idle_fail 'a worktree whose branch has an open PR was proposed'
-! has "Remove idle worktree $ilast" || idle_fail 'a worktree holding unpushed commits was proposed'
-has "Kept idle worktree $ipr (open PR)" || idle_fail 'the open PR worktree is not named in the report'
-has "Kept idle worktree $ilast (commits not on the remote)" || idle_fail 'the unpushed worktree is not named in the report'
+has "Remove finished worktree $igone" || idle_fail 'the pushed worktree with a merged PR was not proposed'
+! has "Remove finished worktree $ipr" || idle_fail 'a worktree whose branch has an open PR was proposed'
+! has "Remove finished worktree $ilast" || idle_fail 'a worktree holding unpushed commits was proposed'
+has "Kept finished worktree $ipr (open PR)" || idle_fail 'the open PR worktree is not named in the report'
+has "Kept finished worktree $ilast (commits not on the remote)" || idle_fail 'the unpushed worktree is not named in the report'
 bash "$here/wrap-up.sh" --apply --worktrees-only --repo "$irepo" > "$tmp/output" 2> "$tmp/stderr" || true
 [ "$(cat "$idle/rm.log")" = 'worktree rm --worktree id:w-gone --force' ] || idle_fail "only the pushed worktree may go: $(cat "$idle/rm.log")"
 unset FAKE_PRS
@@ -1008,7 +1019,7 @@ chmod +x "$tmp/bin/orca-peer"
 printf '{"ok":true,"result":{"worktrees":[{"id":"w-main","path":"%s","isMainWorktree":true},{"id":"w-gone","path":"%s"}]}}\n' "$irepo" "$igone" > "$idle/wts.json"
 : > "$idle/rm.log"
 rc=0
-PEER_BASE="$tmp/bin/orca-idle953" ORCA_CLI_COMMAND="$tmp/bin/orca-peer" bash "$here/wrap-up.sh" --apply --worktrees-only --repo "$irepo" > "$tmp/output" 2> "$tmp/stderr" || rc=$?
+FAKE_PRS='[{"number":11,"headRefName":"i-gone","headRefOid":"x","state":"MERGED"}]' PEER_BASE="$tmp/bin/orca-idle953" ORCA_CLI_COMMAND="$tmp/bin/orca-peer" bash "$here/wrap-up.sh" --apply --worktrees-only --repo "$irepo" > "$tmp/output" 2> "$tmp/stderr" || rc=$?
 [ "$rc" = 0 ] || idle_fail "a peer_changed error failed the run (rc=$rc)"
 grep -Fq 'worker-show failed for dispatch d-peer on an unpaired host; skipped.' "$tmp/stderr" || idle_fail 'the peer_changed error was not reported as skipped'
 ! grep -Fq 'all worktrees kept' "$tmp/stderr" || idle_fail 'a peer_changed error kept every worktree'
