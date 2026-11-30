@@ -58,9 +58,10 @@ bash -c 'test "$(git rev-parse HEAD)" = "$HEAD_CHECK_SHA"'
 CONF
 git add .
 git commit -qm fresh
-export GH_BASE="$(git rev-parse origin/main)"
-export GH_STALE_HEAD="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse origin/main)"
-export GH_FRESH_HEAD="$(git rev-parse HEAD)"
+GH_BASE="$(git rev-parse origin/main)"
+GH_STALE_HEAD="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse origin/main)"
+GH_FRESH_HEAD="$(git rev-parse HEAD)"
+export GH_BASE GH_STALE_HEAD GH_FRESH_HEAD
 
 rm -f "$comments"
 rc=0
