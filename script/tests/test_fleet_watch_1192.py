@@ -83,7 +83,8 @@ class HostFaultIsARerun(unittest.TestCase):
         self.assertEqual(starts, [], 'no rework worker for a host fault')
         texts = [str(n) for n in notices]
         self.assertTrue(any(t.startswith('rerun checks %s#4' % REPO) for t in texts), texts)
-        self.assertFalse(any('rework' in t.replace('not a rework', '') for t in texts), texts)
+        # Judge the words, not the command: the script path in the line may hold any word (#2122).
+        self.assertFalse(any('rework' in t.split(': bash ', 1)[0].replace('not a rework', '') for t in texts), texts)
         self.assertFalse(any(str(n).startswith('rerun checks') for n in again), 'one rerun line per head')
 
     def test_zero_tests_executed_prints_a_rerun_line(self):
