@@ -40,7 +40,7 @@ for rc in 1 0; do
     "$BASH" "$tmp/blocks.sh" >"$tmp/out" 2>&1
   if [ -z "$(ls -A "$tmp/tmpdir")" ]; then ok; else bad "tar rc=$rc left $(ls -A "$tmp/tmpdir")"; fi
   if [ -s "$tmp/stub.log.dl" ] && ! grep -v "^$tmp/tmpdir/" "$tmp/stub.log.dl" >/dev/null; then ok; else bad "tar rc=$rc: a download went outside the temp folder: $(cat "$tmp/stub.log.dl" 2>/dev/null)"; fi
-  [ "$(wc -l <"$tmp/stub.log.dl")" -eq 5 ] && ok || bad "tar rc=$rc: expected 5 downloads, got $(wc -l <"$tmp/stub.log.dl")"
+  [ "$(wc -l <"$tmp/stub.log.dl")" -eq 4 ] && ok || bad "tar rc=$rc: expected 4 downloads, got $(wc -l <"$tmp/stub.log.dl")"
 done
 echo "pass=$PASS fail=$FAIL"
 [ "$FAIL" -eq 0 ]

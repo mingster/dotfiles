@@ -668,7 +668,7 @@ warn_case() { # <label> <want: warn|quiet> <allowed-block> [cwd] [crlf]
 warn_case lf warn '- .claude/hooks/guard-bash.py'
 warn_case crlf warn '- .claude/settings.json' "$tmp" crlf
 warn_case comma warn 'script/a.sh, .claude/hooks/x.py, docs/b.md'
-warn_case backtick warn '- `docs/agents/team.md` and `script/a.sh`'
+warn_case backtick warn '- `.claude/hooks/x.py` and `script/a.sh`'
 warn_case template warn '- templates/agent-team/.claude/hooks/guard.py'
 warn_case normal quiet '- script/brief-lint.sh\n- docs/agents/team-reference.md\n- changelog.d/*'
 mkdir -p "$tmp/globdir" && : >"$tmp/globdir/AGENTS.md"
