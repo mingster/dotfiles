@@ -1,0 +1,1 @@
+fleet-watch sends a Review FAIL to the PR builder terminal when that builder is still live in the same repo, instead of leaving it to a digest line; a failed send or a builder with no terminal still gets the digest line (#2252).
