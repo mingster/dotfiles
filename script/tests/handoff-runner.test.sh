@@ -3,6 +3,8 @@
 # Temp queue, log and stub start commands; the real worker-startup.sh is never called.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
+# shellcheck source=lib/asdf-pin.sh
+. "$root/script/tests/lib/asdf-pin.sh"
 runner="$root/script/handoff-runner.sh"
 work=$(mktemp -d)
 cleanup() {
