@@ -34,3 +34,7 @@ There is no usage API. When a review reply has no `Review:` line, `pr-review.sh`
 - `autoUpdate: false`: the fleet upgrades all hosts together.
 - `model: gpt-6-luna`: the default is the reviewer model. `--model auto` is never used, because auto can pick a Claude model.
 - `autoTier: intelligence`: a run that falls back to auto takes the strongest profile.
+
+## Folder trust
+
+Copilot asks "Do you trust the files in this folder?" in a new worktree, and agents never answer it. Before an `--agent copilot` start, `worker-startup.sh` runs `script/copilot-trust.sh <worktree>` on the execution host (over an Orca terminal for `--on ENV`, which needs `~/dotfiles` there). It adds only that worktree path to `trustedFolders` in `~/.copilot/config.json` (`COPILOT_HOME` overrides the folder), keeps every other key and the leading `//` comment lines, writes under `config.json.trusted-folders.lock`, and never prints token fields. A failed write stops the start. The path is not removed when the worker is released. Test: `script/copilot-trust.test.sh`.

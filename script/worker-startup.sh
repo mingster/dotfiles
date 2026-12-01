@@ -11,6 +11,7 @@
 #         (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF])
 # --title must be "#<issue>|<role>" (for example "#123|qa-sdet"; a verifier uses its PR number), else exit 2.
 # After start the title is also set on the worker terminal and pane.
+# An --agent copilot start first adds its worktree path to trustedFolders in ~/.copilot/config.json on the execution host (copilot-trust.sh, #2279).
 # A fullstack-dev or light-tier title ("#<issue>|<role>") started on antigravity, grok or cursor is refused
 # while usage-gate.py pick still returns claude (provider priority: claude, antigravity, grok, cursor).
 # --on ENV over its load limit, or naming the coordinator host past its workload budget (5 small jobs or 1 heavy job,
@@ -1721,6 +1722,22 @@ run_mode() {
   grok_trust_worktree() { # <worktree path>: Grok blocks on its folder-trust question in a new worktree (#1312)
     bash "$here/grok-trust.sh" "$1" >&2
   }
+  remote_copilot_trust() { # <remote worktree path>: the same trust, written by the remote copy of copilot-trust.sh (#2279)
+    local term_json term_handle read_json rc="" tries=0
+    term_json=$("$orca" terminal create --environment "$environment" --worktree "path:$1" --json \
+      --command "bash \"\$HOME/dotfiles/script/copilot-trust.sh\" $(printf '%q' "$1") >/dev/null; echo TRUST_RC=\$?") || return 1
+    term_handle=$(printf '%s' "$term_json" | jq -r '.result.terminal.handle // empty')
+    [ -n "$term_handle" ] || return 1
+    while [ "$tries" -lt "${WORKER_STARTUP_GIT_ONLY_TRIES:-60}" ]; do
+      read_json=$("$orca" terminal read --environment "$environment" --terminal "$term_handle" --json 2>/dev/null) || read_json=""
+      rc=$(printf '%s' "$read_json" | jq -r '[.result.terminal.tail[]? | capture("^TRUST_RC=(?<rc>[0-9]+)$").rc] | first // empty' 2>/dev/null)
+      [ -z "$rc" ] || break
+      tries=$((tries + 1))
+      sleep 2
+    done
+    "$orca" terminal close --environment "$environment" --terminal "$term_handle" --json >/dev/null 2>&1 || true
+    [ "$rc" = 0 ]
+  }
   # A failed start removes the worktree this run created, so a retry does not leave a -2, -3 copy behind.
   start_failed() { # <exit code> [last stderr line]
     local ec=$1 last=${2:-} rm_args
@@ -1816,6 +1833,14 @@ run_mode() {
     local ec
     if [ "$agent" = grok ] && [ -z "$environment" ]; then
       grok_trust_worktree "$wt" || { echo "worker-startup: could not pre-trust $wt for grok (#1312)" >&2; start_failed 1; }
+    fi
+    if [ "$agent" = copilot ]; then
+      # Copilot stops at its folder-trust question in a new worktree and agents never answer it (#2279).
+      if [ -n "$environment" ]; then
+        remote_copilot_trust "$wt" || { echo "worker-startup: could not pre-trust $wt for copilot on $environment (#2279)" >&2; start_failed 1; }
+      else
+        bash "$here/copilot-trust.sh" "$wt" >&2 || { echo "worker-startup: could not pre-trust $wt for copilot (#2279)" >&2; start_failed 1; }
+      fi
     fi
     if [ -n "$environment" ]; then
       start_with_startup_retry bash "$here/start-remote-worker.sh" --run "$run" --spec "$brief" --agent "$agent" --model "$model" \
