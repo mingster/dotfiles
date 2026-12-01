@@ -19,6 +19,9 @@
 // earliest row per issue counts). Stages per merged PR: queue is ready-for-agent to dispatch,
 // build is dispatch to the first Checks result on the PR's first commit, merge is that result to
 // merge. A PR is fully verified when all four timestamps exist and run in order.
+// Worker starts per merged PR: the number of log rows for its closing issue (every start writes
+// one), reported per size label (size:S, size:M, size:L; no size label counts as M) as median,
+// p90, max and sample count. A PR with no log row for its issue is left out, never counted as zero.
 import { readFileSync } from "node:fs";
 
 export type Pr = {
@@ -55,7 +58,12 @@ export function median(values: number[]): number | null {
 const num = (v: number | null): string => (v === null ? UNKNOWN : String(Math.round(v * 100) / 100));
 const rate = (hit: number, total: number): string => (total === 0 ? UNKNOWN : num(hit / total));
 
-export function computeMetrics(data: Data, days = 7, dispatches: Map<number, string> = new Map()): Record<string, string> {
+export function computeMetrics(
+  data: Data,
+  days = 7,
+  dispatches: Map<number, string> = new Map(),
+  starts: Map<number, number> = new Map(),
+): Record<string, string> {
   const now = Date.parse(data.now);
   const since = now - days * 86400000;
   const prs = data.prs.filter((p) => {
@@ -132,6 +140,21 @@ export function computeMetrics(data: Data, days = 7, dispatches: Map<number, str
     out[`max_stage_${stage}_minutes`] = num(v.length ? Math.max(...v) : null);
     out[`stage_${stage}_verified`] = String(samples[stage].filter((x) => x.verified).length);
   }
+
+  const bySize: Record<string, number[]> = { S: [], M: [], L: [] };
+  for (const p of prs) {
+    const n = p.closingIssue ? starts.get(p.closingIssue.number) : undefined;
+    if (n === undefined) continue;
+    const size = p.labels.map((l) => l.match(/^size:([SML])$/i)?.[1].toUpperCase()).find(Boolean) ?? "M";
+    bySize[size].push(n);
+  }
+  for (const [size, v] of Object.entries(bySize)) {
+    const k = `worker_starts_per_pr_${size.toLowerCase()}`;
+    out[`${k}_median`] = num(median(v));
+    out[`${k}_p90`] = num(percentile(v, 0.9));
+    out[`${k}_max`] = num(v.length ? Math.max(...v) : null);
+    out[`${k}_n`] = String(v.length);
+  }
   return out;
 }
 
@@ -145,6 +168,19 @@ export function parseDispatches(text: string, repo?: string): Map<number, string
     if (!Number.isInteger(n) || !at || !Number.isFinite(Date.parse(at))) continue;
     const prev = out.get(n);
     if (!prev || Date.parse(at) < Date.parse(prev)) out.set(n, at);
+  }
+  return out;
+}
+
+// Worker starts per issue: every start appends one row, so the row count is the start count.
+export function countDispatches(text: string, repo?: string): Map<number, number> {
+  const out = new Map<number, number>();
+  for (const line of text.split("\n").slice(1)) {
+    const [issue, at, rowRepo] = line.split("\t").map((x) => x?.trim());
+    if (repo && rowRepo && rowRepo.toLowerCase() !== repo.toLowerCase()) continue;
+    const n = Number(issue);
+    if (!Number.isInteger(n) || !at || !Number.isFinite(Date.parse(at))) continue;
+    out.set(n, (out.get(n) ?? 0) + 1);
   }
   return out;
 }
@@ -264,7 +300,8 @@ function main(argv: string[]): number {
   try {
     const data = fixture ? (JSON.parse(readFileSync(fixture, "utf8")) as Data) : fetchData(repo as string, days);
     const log = opt("--dispatches");
-    const metrics = computeMetrics(data, days, log ? parseDispatches(readFileSync(log, "utf8"), repo) : new Map());
+    const text = log ? readFileSync(log, "utf8") : "";
+    const metrics = computeMetrics(data, days, parseDispatches(text, repo), countDispatches(text, repo));
     if (argv.includes("--json")) console.log(JSON.stringify(metrics, null, 2));
     else for (const [k, v] of Object.entries(metrics)) console.log(`${k}=${v}`);
     return 0;

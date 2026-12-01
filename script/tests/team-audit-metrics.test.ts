@@ -2,7 +2,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { computeMetrics, median, parseDispatches, percentile, toPr, type Data } from "../team-audit-metrics";
+import { computeMetrics, countDispatches, median, parseDispatches, percentile, toPr, type Data } from "../team-audit-metrics";
 
 const dir = import.meta.dir;
 const script = join(dir, "..", "team-audit-metrics.ts");
@@ -189,4 +189,23 @@ test("cli --json prints an object", () => {
 test("cli without --repo or --fixture is a usage error", () => {
   const r = Bun.spawnSync(["bun", script]);
   expect(r.exitCode).toBe(2);
+});
+
+test("worker starts per merged PR by size", () => {
+  const pr = (number: number, issue: number, labels: string[]) => ({
+    number, title: `t${number}`, mergedAt: "2026-11-08T12:00:00Z", labels,
+    firstChecksConclusion: "success", closingIssue: { number: issue, readyAt: null, reopened: false },
+  });
+  const d: Data = {
+    now: "2026-11-09T12:00:00Z",
+    issues: [],
+    prs: [pr(1, 101, ["size:S"]), pr(2, 102, ["size:S"]), pr(3, 103, ["size:S"]), pr(4, 104, []), pr(5, 105, ["size:L"])],
+  };
+  const row = (issue: number) => `${issue}\t2026-11-08T10:00:00Z\tmingster/dotfiles\tfullstack-dev`;
+  const rows = [101, 102, 102, 103, 103, 103, 103, 103, 104, 104, 999]; // 1, 2 and 5 starts for S; 2 for unlabeled
+  const tsv = ["issue\tdispatched_at\trepo\trole", ...rows.map(row)].join("\n");
+  const m = computeMetrics(d, 7, new Map(), countDispatches(tsv, "mingster/dotfiles"));
+  expect([m.worker_starts_per_pr_s_median, m.worker_starts_per_pr_s_p90, m.worker_starts_per_pr_s_max, m.worker_starts_per_pr_s_n]).toEqual(["2", "5", "5", "3"]);
+  expect([m.worker_starts_per_pr_m_median, m.worker_starts_per_pr_m_n]).toEqual(["2", "1"]); // no label counts as M
+  expect([m.worker_starts_per_pr_l_median, m.worker_starts_per_pr_l_max, m.worker_starts_per_pr_l_n]).toEqual(["unknown", "unknown", "0"]); // no log row: not zero
 });
