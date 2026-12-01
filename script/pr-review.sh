@@ -144,6 +144,36 @@ review_run_invoke() {
       esac
       return "$gstatus"
       ;;
+    copilot)
+      # The gate alone decides: reviewer role, this host in copilot_hosts, no live block (#2237).
+      local cgate=${gate:-$HOME/dotfiles/script/usage-gate.py} cout cerrf cstatus=0 cgate_rc=0 cgate_out
+      cgate_out=$("$cgate" check --provider copilot --role reviewer --model "$REVIEW_RUN_MODEL" 2>&1) || {
+        echo "copilot blocked: $cgate_out" >&2
+        return 1
+      }
+      cerrf=$(mktemp)
+      cout=$(cd "$REVIEW_RUN_WORKDIR" && copilot -p "$REVIEW_RUN_PROMPT" -s --no-ask-user --no-color \
+        --model "$REVIEW_RUN_MODEL" --allow-tool=read --deny-tool=shell --deny-tool=write 2>"$cerrf") || cstatus=$?
+      printf '%s\n' "$cout"
+      cat "$cerrf" >&2
+      # No verdict: an out of credit or model not available reply is recorded in the gate, then the reviewer re-picks.
+      if ! grep -qE '^Review: (PASS|FAIL)$' <<<"$cout"; then
+        cgate_out=$("$cgate" exhausted --provider copilot --model "$REVIEW_RUN_MODEL" \
+          2>&1 >/dev/null <<<"$cout"$'\n'"$(<"$cerrf")") || cgate_rc=$?
+      else
+        cgate_rc=5
+      fi
+      rm -f "$cerrf"
+      case "$cgate_rc" in
+        0) return 75 ;;
+        5) [ "$cstatus" -ne 75 ] || cstatus=1 ;;
+        *)
+          echo "copilot blocked: could not record the copilot block (exit $cgate_rc): $cgate_out" >&2
+          return 1
+          ;;
+      esac
+      return "$cstatus"
+      ;;
     cursor)
       local agent_cmd=agent
       command -v agent >/dev/null 2>&1 || agent_cmd=cursor-agent

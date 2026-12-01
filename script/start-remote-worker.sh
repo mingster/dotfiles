@@ -2,6 +2,7 @@
 # Same arguments as Orca worker-start, requiring --on and --agent.
 # Usage: start-remote-worker.sh --on <environment> --agent <agent> [--worktree <selector>] [--model <model>] [--json] [other worker-start flags]
 # Refused (exit 2): --terminal, --environment, --pairing-code. -h and --help print the usage and exit 0.
+# Exit 2 also: --agent copilot the usage gate refuses (a builder title, no title, a host not in copilot_hosts).
 # Exit 4: --agent antigravity on a host marked signed out of agy (agy-signin.py usable).
 # Probe the execution environment's login-shell PATH before creating a worker.
 set -euo pipefail
@@ -13,7 +14,7 @@ usage='Usage: start-remote-worker.sh --on <environment> --agent <agent> [--workt
 Refused with exit 2: --terminal, --environment, --pairing-code.'
 case "${1:-}" in -h|--help) printf '%s\n' "$usage"; exit 0 ;; esac
 args=("$@")
-environment='' agent='' worktree='' model=''
+environment='' agent='' worktree='' model='' title=''
 while [ $# -gt 0 ]; do
   case "$1" in
     --on|--agent|--worktree|--model)
@@ -27,6 +28,7 @@ while [ $# -gt 0 ]; do
     --terminal|--environment|--pairing-code)
       echo "start-remote-worker: refused alternate placement or existing terminal: $1" >&2; exit 2 ;;
     --json) shift ;;
+    --title|--task-title) [ $# -ge 2 ] || { echo "start-remote-worker: $1 needs a value" >&2; exit 2; }; title=$2; shift 2 ;;
     *) [ $# -ge 2 ] || { echo "start-remote-worker: $1 needs a value" >&2; exit 2; }; shift 2 ;;
   esac
 done
@@ -37,13 +39,17 @@ done
 if [ "$agent" = antigravity ] && ! python3 "$here/agy-signin.py" usable --agent "$agent" --host "$environment"; then
   echo "start-remote-worker: refused: $environment is not signed in to agy" >&2; exit 4
 fi
-python3 "${USAGE_GATE_CLI:-$(dirname "$0")/usage-gate.py}" check --provider "$agent" ${model:+--model "$model"} >&2 \
-  || { echo "start-remote-worker: refused by the usage gate" >&2; exit 3; }
+# Copilot reviews and verifies only (#2237): the gate reads the role from the title and checks this host.
+gate_args=()
+[ "$agent" != copilot ] || gate_args=(--host "$environment" --title "$title")
+python3 "${USAGE_GATE_CLI:-$(dirname "$0")/usage-gate.py}" check --provider "$agent" ${model:+--model "$model"} ${gate_args[@]+"${gate_args[@]}"} >&2 \
+  || { echo "start-remote-worker: refused by the usage gate" >&2; [ "$agent" != copilot ] || exit 2; exit 3; }
 case "$agent" in
   claude) cli=$agent; probe="command -v $agent >/dev/null 2>&1" ;;
   cursor) cli='agent (or cursor-agent)'; probe='command -v agent >/dev/null 2>&1 || command -v cursor-agent >/dev/null 2>&1' ;;
   grok) cli=grok; probe='command -v grok >/dev/null 2>&1' ;;
   antigravity) cli=agy; probe='command -v agy >/dev/null 2>&1' ;;
+  copilot) cli=copilot; probe='command -v copilot >/dev/null 2>&1' ;;
   *) echo "start-remote-worker: unsupported agent: $agent" >&2; exit 2 ;;
 esac
 terminal_args=(--environment "$environment" --json)

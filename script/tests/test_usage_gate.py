@@ -22,6 +22,9 @@ ug.antigravity_models = lambda: None  # tests never run the Antigravity CLI
 ug.BANNER_FILE = "/nonexistent/antigravity-banner.json"  # tests never read real banners
 ug.refresh_reading = lambda provider: None  # isolate provider refresh transport in legacy unit cases
 ug.CURSOR_SUMMARY = NO_CURSOR  # tests never reach the network
+ug.GROK_BLOCK_FILE = _CONFIG_DIR + "/grok-exhausted.json"  # a live Grok block on this host never leaks in
+ug.COPILOT_BLOCK = _CONFIG_DIR + "/copilot-blocked.json"  # nor a live Copilot block
+os.environ["FLEET_PULL_CONFIG"] = _CONFIG_DIR + "/fleet-pull.json"  # nor this host's copilot_hosts (absent: blocked)
 cached_live_workers = ug.live_workers
 
 

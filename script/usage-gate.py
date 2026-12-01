@@ -50,7 +50,7 @@ models 2, others 1; --reserve N sets a flat value); --ceiling N overrides every
 provider's configured ceiling. Cursor uses its provider billing cycle when verifiable;
 Antigravity uses separate Flash, Pro/Argon and Claude provider model pools.
 """
-import argparse, re, json, math, os, shutil, subprocess, sys, tempfile, time
+import argparse, re, json, math, os, shutil, socket, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
@@ -82,13 +82,14 @@ GROK_EXHAUSTED_RE = re.compile(r"\b402\b[^\n]{0,40}payment required|usage balanc
 GROK_EXHAUSTED_COOLDOWN = 3600  # owner 2026-12-01 (#2224): a Grok 402 blocks Grok for one hour
 # Verifier table (#1305, ADR 0003): builder family -> verifier families, first allowed one wins.
 # A family not listed is never a verifier for that builder.
+# "gpt" comes last and only through Copilot (#2237): a Copilot reviewer runs when no earlier family has room.
 VERIFIERS = {
-    "claude": ("gemini", "grok"),
-    "gemini": ("claude", "grok"),
-    "grok": ("claude",),
+    "claude": ("gemini", "grok", "gpt"),
+    "gemini": ("claude", "grok", "gpt"),
+    "grok": ("claude", "gpt"),
 }
 # The cold reviewer (pr-review.sh) keeps its own table. Since 2026-11-28 (#2051) its Claude order matches VERIFIERS.
-REVIEWERS = {**VERIFIERS, "claude": ("gemini", "grok")}
+REVIEWERS = {**VERIFIERS, "claude": ("gemini", "grok", "gpt")}
 
 
 def load_config():
@@ -1190,9 +1191,9 @@ def grok_result():
     return result
 
 
-def grok_hosts():
-    """Lowercase grok_hosts, or None when the key is absent. Reads the one file worker-startup.sh checks a
-    remote grok start against (resolve_fleet_pull_config), so pick, placement and start agree."""
+def fleet_pull_path():
+    """The one file worker-startup.sh checks a remote start against (resolve_fleet_pull_config), so pick,
+    placement and start agree."""
     state = os.environ.get("AGENT_STATE_DIR") or HOME + "/agent-state"
     path = os.environ.get("FLEET_PULL_CONFIG")
     if not path and os.path.isfile(os.path.join(state, "fleet-pull.json")):
@@ -1205,13 +1206,149 @@ def grok_hosts():
                 path = os.path.join(state, "fleet-config.json")
         except (OSError, ValueError, TypeError):
             pass
-    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet-pull.config.json")
+    return path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet-pull.config.json")
+
+
+def grok_hosts():
+    """Lowercase grok_hosts, or None when the key is absent or the file is unreadable."""
     try:
-        with open(path) as handle:
+        with open(fleet_pull_path()) as handle:
             hosts = json.load(handle).get("grok_hosts")
     except (OSError, ValueError, AttributeError):
         return None
     return {str(host).lower() for host in hosts} if isinstance(hosts, list) else None
+
+
+COPILOT_ROLES = ("reviewer", "qa-sdet")  # Copilot reviews and verifies, never builds (#2237)
+COPILOT_BLOCK = os.environ.get("USAGE_GATE_COPILOT_BLOCK", STATE + "/copilot-blocked.json")
+# Copilot CLI text that means the account is out of credit or rate limited: blocks Copilot as a whole.
+COPILOT_EXHAUSTED_RE = re.compile(
+    r"out of (?:ai )?credits|no (?:ai )?credits (?:left|remaining)|insufficient (?:ai )?credits"
+    r"|credits? (?:balance )?(?:is |are )?(?:too low|exhausted|used up)"
+    r"|premium requests? (?:quota|limit)|quota (?:exceeded|exhausted)|monthly (?:quota|limit)"
+    r"|rate limit(?:ed)? exceeded|too many requests", re.I)
+# A model the login does not offer: blocks that one model.
+COPILOT_UNAVAILABLE_RE = re.compile(r'Model "[^"]+" is not available', re.I)
+
+
+def role_from_title(title):
+    """Same rules as role_from_title in lib/worker-role.sh: "#<issue>|<role>" or "<role> - <job>"."""
+    title = title or ""
+    if re.match(r"#[0-9]", title) and "|" in title:
+        role = title.split("|", 2)[1]
+    elif " - " in title:
+        role = title.split(" - ", 1)[0]
+    else:
+        return None
+    return role if re.fullmatch(r"[a-z][a-z0-9-]*", role) else None
+
+
+def this_host():
+    return socket.gethostname().split(".")[0].lower()
+
+
+def copilot_models():
+    """usage-gate.config.json copilot.models in order. Missing or malformed raises, so the gate fails closed."""
+    models = load_config()["copilot"]["models"]
+    if not isinstance(models, list) or not models or not all(isinstance(m, str) and m for m in models):
+        raise ValueError("copilot.models is not a list of model ids")
+    return models
+
+
+def copilot_blocks(path=None):
+    """{"until": epoch, "models": {model: epoch}}. A missing file is no block; a missing key, a time that is not
+    a finite number or one past what local() can show raises ValueError."""
+    path = path or COPILOT_BLOCK
+    try:
+        with open(path) as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return {"until": 0.0, "models": {}}
+
+    def epoch(value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f"{path}: block time is not a finite number: {value!r}")
+        try:
+            local(value)
+        except (OverflowError, OSError, ValueError):
+            raise ValueError(f"{path}: block time is out of range: {value!r}") from None
+        return float(value)
+
+    if not isinstance(data, dict) or "until" not in data or not isinstance(data.get("models"), dict):
+        raise ValueError(f"{path}: block file is not {{until, models}}")
+    return {"until": epoch(data["until"]), "models": {str(m): epoch(v) for m, v in data["models"].items()}}
+
+
+def _copilot_refusal(role, hosts, model, now):
+    """Why Copilot may not start, or None. Each check fails closed."""
+    if not role:
+        return "copilot needs a role (--role or a #N|role --title)"
+    if role not in COPILOT_ROLES:
+        return f"copilot runs only as reviewer or qa-sdet, not {role}"
+    path = fleet_pull_path()
+    try:
+        with open(path) as handle:
+            config = json.load(handle)
+    except (OSError, ValueError) as exc:
+        return f"fleet config unreadable: {path}: {exc}"
+    listed = config.get("copilot_hosts") if isinstance(config, dict) else None
+    if not isinstance(listed, list):
+        return f"copilot_hosts missing from {path}"
+    listed = {str(host).lower() for host in listed}
+    targets = [host.lower() for host in hosts] or [this_host()]
+    if not set(targets) & listed:
+        return f"host {', '.join(targets)} not in copilot_hosts"
+    models = copilot_models()
+    if model and model not in models:
+        return f"model {model} not in usage-gate.config.json copilot.models"
+    try:
+        data = copilot_blocks()
+    except (OSError, ValueError) as exc:
+        return f"copilot block file unreadable: {exc}"
+    until = max(data["until"], data["models"].get(model or models[0], 0.0))
+    if until > now:
+        return {"reason": "copilot blocked until " + local(until), "blocked_until": until, "blocked_until_local": local(until)}
+    return None
+
+
+def copilot_result(role, hosts=(), model=None, now=None):
+    """The one Copilot decision: allowed only for a reviewer role, on a copilot_hosts host, with no live block."""
+    result = {"provider": "copilot", "source": "copilot_hosts, copilot.models and " + COPILOT_BLOCK, "reading_age_min": 0}
+    try:
+        refusal = _copilot_refusal(role, list(hosts or ()), model, time.time() if now is None else now)
+    except Exception as exc:  # unknown means blocked
+        refusal = f"copilot gate error: {type(exc).__name__}: {exc}"
+    if refusal is None:
+        return {**result, "verdict": "allowed"}
+    if isinstance(refusal, dict):
+        return {**result, "verdict": "blocked", **refusal}
+    return {**result, "verdict": "blocked", "reason": refusal}
+
+
+def record_copilot_exhausted(text, model=None, now=None, path=None):
+    """Block Copilot (out of credit) or one model (not available) for EXHAUSTED_COOLDOWN. True when it recorded one."""
+    now = time.time() if now is None else now
+    path = path or COPILOT_BLOCK
+    if COPILOT_EXHAUSTED_RE.search(text or ""):
+        key = None
+    elif model and COPILOT_UNAVAILABLE_RE.search(text or ""):
+        key = model
+    else:
+        return False
+    try:
+        data = copilot_blocks(path)
+    except ValueError:
+        data = {"until": now + EXHAUSTED_COOLDOWN, "models": {}}  # a broken file may have held a block: keep one
+    if key is None:
+        data["until"] = now + EXHAUSTED_COOLDOWN
+    else:
+        data["models"][key] = now + EXHAUSTED_COOLDOWN
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as handle:
+        json.dump(data, handle)
+    os.replace(tmp, path)  # the gate never reads a half written file
+    return True
 
 
 def grok_verifier_row(row, hosts):
@@ -1484,8 +1621,8 @@ def _mark_claude_fallback(candidates, chain, rows, avoid_model=None):
 
 
 def _gated_model(entry):
-    """Antigravity readings are per model; other providers share one pool."""
-    if entry["provider"] == "antigravity":
+    """Antigravity and Copilot readings are per model; other providers share one pool."""
+    if entry["provider"] in ("antigravity", "copilot"):
         return entry["model"]
     return None
 
@@ -1501,6 +1638,11 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         chain = order_builder_chain(chain, sensitive=sensitive or role == STRONG_TIER_ROLE)
     elif role in ("qa-sdet", "reviewer") and not any(entry["provider"] == "grok" for entry in chain):
         chain = [*chain, grok_entry(chain)]
+    if role in COPILOT_ROLES and not builder:
+        try:
+            chain = [*chain, *({"provider": "copilot", "model": m} for m in copilot_models())]
+        except Exception:
+            pass  # no configured models: copilot is never offered
     chain = [entry for entry in chain
              if entry["provider"] != "cursor"
              and not (entry["provider"] == "grok" and role in STRONG_NO_GROK)]
@@ -1508,21 +1650,22 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     for entry in chain:
         key = (entry["provider"], _gated_model(entry))
         if key not in rows:
-            rows[key] = run(entry["provider"], cap, ceiling, per_worker=per_worker, model=key[1], auto=auto)
+            rows[key] = (copilot_result(role, hosts, key[1]) if entry["provider"] == "copilot"
+                         else run(entry["provider"], cap, ceiling, per_worker=per_worker, model=key[1], auto=auto))
             if role == "qa-sdet" and verifiers is not None and entry["provider"] == "grok":
                 rows[key] = grok_verifier_row(rows[key], hosts)
     known = antigravity_models() if any(e["provider"] == "antigravity" for e in chain) else None
-    gated = [r for (p, _), r in rows.items() if p in READERS or p == "grok"]
+    gated = [r for (p, _), r in rows.items() if p in READERS or p in ("grok", "copilot")]
     fallback = all(r["verdict"] == "blocked" for r in gated)
     candidates, allowed = [], []
     now = time.time()
     for index, entry in enumerate(chain):
         row = rows[(entry["provider"], _gated_model(entry))]
         room, fraction = headroom(row)
-        eligible = (row["verdict"] == "allowed" if entry["provider"] in READERS or entry["provider"] == "grok"
+        eligible = (row["verdict"] == "allowed" if entry["provider"] in READERS or entry["provider"] in ("grok", "copilot")
                     else fallback)
-        excluded = (family(entry) not in verifiers if verifiers is not None
-                    else avoid is not None and family(entry) == avoid)
+        excluded = ((family(entry) not in verifiers or (family(entry) == "gpt" and entry["provider"] != "copilot"))
+                    if verifiers is not None else avoid is not None and family(entry) == avoid)
         excluded_provider = entry["provider"] == avoid_provider
         if (entry["provider"] == "antigravity" and known is not None and entry["model"] not in known
                 and antigravity_pool(entry["model"]) is None):
@@ -1573,6 +1716,7 @@ def main(argv=None):
     ap.add_argument("cmd", choices=["check", "show", "pick", "banner", "exhausted", "publish", "link", "family"])
     ap.add_argument("--agent")
     ap.add_argument("--host", action="append", default=[])
+    ap.add_argument("--title", help="check --provider copilot: the dispatch title, #N|role, when --role is not given")
     ap.add_argument("--provider")
     ap.add_argument("--model", help="Antigravity model id (pool), or Cursor model checked against included usage")
     ap.add_argument("--role")
@@ -1582,7 +1726,7 @@ def main(argv=None):
                     help="a sensitive builder unit (payments, wallet, ledger, auth, permissions, schema, or two Antigravity failures): put Claude first")
     ap.add_argument("--avoid-family", choices=["claude", "gpt", "gemini", "composer", "grok"])
     ap.add_argument("--avoid-model", help="the builder's model: the same-family fallback never picks it")
-    ap.add_argument("--avoid-provider", choices=["claude", "cursor", "antigravity", "grok"])
+    ap.add_argument("--avoid-provider", choices=["claude", "cursor", "antigravity", "grok", "copilot"])
     ap.add_argument("--cap", type=float, default=None,
                     help="daily pacing line; blocks automatic starts (--auto) only")
     ap.add_argument("--auto", action="store_true",
@@ -1608,6 +1752,15 @@ def main(argv=None):
         pool = record_quota_banner(sys.stdin.read())
         print(pool or "no quota banner found")
         return 0 if pool else 1
+    if a.cmd == "exhausted" and a.provider == "copilot":
+        # stdin: the copilot output. 0 recorded a block, 5 found no exhaustion, 2 anything else (pr-review.sh: blocked).
+        try:
+            blocked = record_copilot_exhausted(sys.stdin.read(), a.model)
+        except Exception as exc:
+            print(f"cannot record the copilot block: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 2
+        print("copilot" if blocked else "no exhaustion found")
+        return 0 if blocked else 5
     if a.cmd == "exhausted" and (a.agent == "grok" or (a.model or "").startswith("grok")):
         # stdin: the grok output. 0 blocked Grok for an hour, 1 found no 402 balance reply, 2 could not block.
         try:
@@ -1657,7 +1810,9 @@ def main(argv=None):
         names += list(NOT_GATED)
     out = []
     for name in names:
-        if name == "antigravity" and a.cmd == "show":
+        if name == "copilot":
+            out.append(copilot_result(a.role or role_from_title(a.title), a.host, a.model))
+        elif name == "antigravity" and a.cmd == "show":
             pools = READERS[name]() or {}
             running, points = running_reserve(name, a.reserve) if pools else (None, 0.0)
             out.extend(antigravity_result(pools, a.ceiling or ceiling_for(name), time.time(), pool=pool,
