@@ -12650,6 +12650,34 @@ def agy_signin_notices(config, workers, read=None, now=None, env_names=None):
     return notices
 
 
+def grok_weekly_limit_watch(config, workers, read=None, now=None):
+    """Read the screen of each Grok worker whose terminal is still there. Grok's weekly limit screen blocks Grok in
+    the usage gate for a week, so no more Grok starts are wasted and the coordinator need not mark it (#2262).
+    Returns the reset time when a block was recorded, else None."""
+    agy = _agy_signin()
+    gate = _sibling('usage_gate_family', 'usage-gate.py')
+    for w in workers or []:
+        if not isinstance(w, dict) or worker_agent_id(w) != 'grok' or worker_terminal_released(w):
+            continue
+        terminal = worker_terminal_handle(w)
+        if not terminal:
+            continue
+        env = remote_environment(w) if worker_is_remote(w, config) else ''
+        try:
+            if read is not None:
+                screen = read(terminal, env)
+            else:
+                screen = json.dumps(rpc('terminal', 'read', '--terminal', terminal, '--screen',
+                                        *(['--environment', env] if env else [])))
+        except SEND_ERRORS:
+            continue
+        until = gate.record_grok_exhausted('\n'.join(agy.screen_lines(screen)), now=now, weekly_only=True)
+        if until:
+            log_fleet_watch('grok_weekly_limit dispatch=%s blocked_until=%d' % (w.get('dispatchId') or '', until))
+            return until
+    return None
+
+
 def persisted_released_ids(state_path):
     """Dispatch ids that earlier passes released (auto_released, remote_reconciled, followup_released) (#1273)."""
     state = _read_json_object(state_path) if state_path else None
@@ -13172,6 +13200,10 @@ def _main():
             notices += agy_signin_notices(config, workers, now=now)
         except Exception as error:
             print('fleet-watch: agy sign-in check skipped: %s' % (repr(error),), file=sys.stderr)
+        try:
+            grok_weekly_limit_watch(config, workers, now=now)
+        except Exception as error:
+            print('fleet-watch: grok weekly limit check skipped: %s' % (repr(error),), file=sys.stderr)
     stall_extra, stall_log = run_phase('stall', lambda: worker_stall_pass(
         config, state, now, workers, term_times, rpc,
         terminal_list_ok=terminal_list_ok, terminal_branches=term_branches,

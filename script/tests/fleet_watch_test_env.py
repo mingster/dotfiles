@@ -18,6 +18,12 @@ def _isolate_default_log():
 
 _isolate_default_log()
 
+# The Grok weekly limit check (#2262) writes the usage gate's Grok block; a test pass never touches the real one.
+if not (os.environ.get('USAGE_GATE_GROK_FILE') or '').strip():
+    _grok_tmp = tempfile.TemporaryDirectory(prefix='fleet-watch-test-grok-')
+    atexit.register(_grok_tmp.cleanup)
+    os.environ['USAGE_GATE_GROK_FILE'] = str(Path(_grok_tmp.name) / 'grok-exhausted.json')
+
 # gh verbs that change GitHub state. A test that reaches one of them through a real gh fails.
 GH_WRITE_VERBS = frozenset({
     ('issue', 'create'), ('issue', 'edit'), ('issue', 'close'), ('issue', 'reopen'), ('issue', 'comment'),

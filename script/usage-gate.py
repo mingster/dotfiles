@@ -80,6 +80,11 @@ GROK_BLOCK_FILE = os.environ.get("USAGE_GATE_GROK_FILE", HOME + "/.claude/state/
 # Grok's out-of-balance reply: "402 Payment Required: usage balance exhausted". A bare 402 is not one.
 GROK_EXHAUSTED_RE = re.compile(r"\b402\b[^\n]{0,40}payment required|usage balance (?:is )?exhausted", re.I)
 GROK_EXHAUSTED_COOLDOWN = 3600  # owner 2026-12-01 (#2224): a Grok 402 blocks Grok for one hour
+# Grok's weekly limit screen (#2262): "You hit your weekly limit. Upgrade tier / Buy more credits / Try Again".
+# Only a short line that opens with the words counts, so a worker quoting the issue text is not the screen.
+GROK_WEEKLY_RE = re.compile(r"^[^\w]{0,6}you(?:'ve| have)? hit your weekly limit\b", re.I)
+GROK_WEEKLY_MAX_LINE = 100
+GROK_WEEKLY_COOLDOWN = 7 * 86400  # the screen names no reset time, so the block covers a full week
 # Verifier table (#1305, ADR 0003): builder family -> verifier families, first allowed one wins.
 # A family not listed is never a verifier for that builder.
 # "gpt" comes last and only through Copilot (#2237): a Copilot reviewer runs when no earlier family has room.
@@ -598,15 +603,26 @@ def record_quota_exhausted(model, text, now=None, path=None):
     return model_pool
 
 
-def record_grok_exhausted(text, now=None, path=None):
-    """Block Grok for GROK_EXHAUSTED_COOLDOWN when the text is its 402 balance reply. Returns the reset time or None.
+def grok_weekly_limit(text):
+    """True when a short line of the text opens with Grok's weekly limit words (#2262)."""
+    return any(len(line.strip()) <= GROK_WEEKLY_MAX_LINE and GROK_WEEKLY_RE.search(line.strip())
+               for line in (text or "").splitlines())
 
-    Raises OSError when the block cannot be written."""
+
+def record_grok_exhausted(text, now=None, path=None, weekly_only=False):
+    """Block Grok when the text is its weekly limit screen (a week, #2262) or its 402 balance reply (an hour).
+
+    Returns the reset time or None. A block never shortens a later one already on file. weekly_only skips the
+    402 match, for a worker screen that may quote it. Raises OSError when the block cannot be written."""
     now = time.time() if now is None else now
-    if not GROK_EXHAUSTED_RE.search(text or ""):
+    if grok_weekly_limit(text):
+        until = now + GROK_WEEKLY_COOLDOWN
+    elif not weekly_only and GROK_EXHAUSTED_RE.search(text or ""):
+        until = now + GROK_EXHAUSTED_COOLDOWN
+    else:
         return None
     path = path or GROK_BLOCK_FILE
-    until = now + GROK_EXHAUSTED_COOLDOWN
+    until = max(until, grok_blocked_until(now, path) or 0)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         json.dump({"until": until}, f)
@@ -1762,7 +1778,8 @@ def main(argv=None):
         print("copilot" if blocked else "no exhaustion found")
         return 0 if blocked else 5
     if a.cmd == "exhausted" and (a.agent == "grok" or (a.model or "").startswith("grok")):
-        # stdin: the grok output. 0 blocked Grok for an hour, 1 found no 402 balance reply, 2 could not block.
+        # stdin: the grok output. 0 blocked Grok (a week on the weekly limit screen, an hour on a 402 balance reply),
+        # 1 found neither, 2 could not block.
         try:
             until = record_grok_exhausted(sys.stdin.read())
         except OSError as exc:
