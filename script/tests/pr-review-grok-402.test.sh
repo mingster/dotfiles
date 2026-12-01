@@ -129,10 +129,13 @@ F
 chmod +x "$tmp/orca"
 jq -n --argjson r "$(( $(date +%s) + 86400 * 3 ))" --arg w "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{seven_day:{used_percentage:20,resets_at:$r},_written_at:$w}' > "$real/state/claude-rate-limits.json"
 grok_file="$real/grok-exhausted.json"
+copilot_file="$real/state/copilot-blocked.json"
+echo "{}" > "$real/fleet-pull.json"  # no copilot_hosts: Copilot is blocked until a case lists this host
 gate_env() {
   env USAGE_GATE_PRESETS="$real/presets.json" USAGE_GATE_PROJECT_PRESETS="" USAGE_GATE_ORCA="$tmp/orca" \
     USAGE_GATE_STATE="$real/state" USAGE_GATE_CONFIG="$real/script/usage-gate.config.json" \
     USAGE_GATE_BANNER_FILE="$real/banner.json" USAGE_GATE_GROK_FILE="$grok_file" \
+    FLEET_PULL_CONFIG="$real/fleet-pull.json" USAGE_GATE_COPILOT_BLOCK="$copilot_file" \
     PATH="$tmp/nops:$tmp:$PATH" FAKE="$tmp" "$@"
 }
 gate="$real/script/usage-gate.py"
@@ -191,3 +194,51 @@ gate_env FAKE_HEAD=$sha FAKE_LABEL_STRONG=1 FAKE_BUILDER_MODEL=sonnet GITHUB_REP
   bash "$real/script/pr-review.sh" 7 "$sha" >"$tmp/review.out" 2>&1 || { cat "$tmp/review.out"; fail "a sonnet build labelled review-strong gets a review"; }
 grep -q -- '--model opus' "$tmp/calls-agent" || fail "a sonnet build labelled review-strong is raised to opus (got $(cat "$tmp/calls-agent"))"
 echo "pr-review-grok-402 strong: ok"
+
+# #2237: Copilot reviews when Grok is blocked and this host is in copilot_hosts. FAKE_COPILOT picks its reply.
+cat > "$tmp/copilot" <<'F'
+#!/usr/bin/env bash
+echo "copilot $*" >> "$FAKE/calls-agent"
+case "${FAKE_COPILOT:-pass}" in
+  pass) printf 'Review: PASS\nok\n' ;;
+  credits) echo "Error: you are out of credits for this month" >&2; exit 1 ;;
+esac
+F
+chmod +x "$tmp/copilot"
+jq -n --arg h "$(hostname -s)" '{copilot_hosts: [$h]}' > "$real/fleet-pull.json"
+echo '{"until": 9999999999}' > "$grok_file"
+copilot_review() {
+  rm -f "$tmp/calls-agent" "$tmp/posted"
+  rc=0
+  gate_env FAKE_HEAD=$sha GITHUB_REPOSITORY=fake/o REVIEW_USAGE_GATE="$gate" AUTHOR_FAMILY=claude "$@" \
+    bash "$real/script/pr-review.sh" 7 "$sha" >"$tmp/review.out" 2>&1 || rc=$?
+}
+
+rm -f "$copilot_file"
+copilot_review
+[ "$rc" -eq 0 ] || { cat "$tmp/review.out"; fail "a Copilot review posts (rc=$rc)"; }
+grep -q -- '--model gpt-6-luna --allow-tool=read' "$tmp/calls-agent" || fail "Copilot reviews with gpt-6-luna (got $(cat "$tmp/calls-agent"))"
+grep -q -- '--deny-tool=shell --deny-tool=write' "$tmp/calls-agent" || fail "Copilot runs read only"
+grep -qE -- '--allow-all|--yolo' "$tmp/calls-agent" && fail "Copilot never gets --allow-all or --yolo"
+grep -qE "^Review: PASS head=$sha model=gpt-6-luna" "$tmp/posted" || fail "the Copilot review posts with model=gpt-6-luna"
+echo "pr-review copilot: ok"
+
+# Out of credit: the gate records a block, the reviewer re-picks once, and Copilot is not picked again.
+rm -f "$copilot_file"
+copilot_review FAKE_COPILOT=credits
+[ "$rc" -eq 0 ] || { cat "$tmp/review.out"; fail "a review posts after the Copilot block (rc=$rc)"; }
+jq -e '.until > now' "$copilot_file" >/dev/null || fail "the out of credit reply is recorded"
+grep -q "re-picking once" "$tmp/review.out" || fail "pr-review re-picks after Copilot runs out of credit"
+[ "$(grep -c '^copilot ' "$tmp/calls-agent")" -eq 1 ] || fail "Copilot runs once (got $(cat "$tmp/calls-agent"))"
+grep -q '^claude ' "$tmp/calls-agent" || fail "the Claude fallback reviews after the re-pick"
+echo "pr-review copilot credits: ok"
+
+# The record step fails: pr-review says Copilot is blocked and why, and posts nothing.
+rm -f "$copilot_file"
+locked="$real/locked"; mkdir -p "$locked"; chmod 555 "$locked"
+copilot_review FAKE_COPILOT=credits USAGE_GATE_COPILOT_BLOCK="$locked/copilot-blocked.json"
+chmod 755 "$locked"
+[ "$rc" -ne 0 ] || fail "a failed record is not a review"
+grep -q "copilot blocked: could not record the copilot block (exit 2)" "$tmp/review.out" || { cat "$tmp/review.out"; fail "pr-review names why Copilot is blocked"; }
+[ ! -e "$tmp/posted" ] || fail "nothing posts when the record fails"
+echo "pr-review copilot record failure: ok"

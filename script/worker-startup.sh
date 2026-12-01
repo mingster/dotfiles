@@ -87,6 +87,13 @@ this_host_name() {
 
 need_cmd() { command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"; }
 
+# The usage gate check for one start. Copilot also needs the role (from the title) and the host it runs on (#2237).
+usage_gate_check() { # <agent> <model> <title> <environment, empty for this host>
+  local extra=()
+  [ "$1" != copilot ] || extra=(--host "${4:-$(this_host_name)}" --title "$3")
+  "$python3" "${USAGE_GATE_CLI:-$here/usage-gate.py}" check --provider "$1" ${2:+--model "$2"} ${extra[@]+"${extra[@]}"} >&2
+}
+
 # --- pins (node via asdf in repo .tool-versions, bun via packageManager / engines.bun) ---
 
 nodejs_pin_from_tool_versions() { # <file>
@@ -1455,7 +1462,7 @@ run_mode() {
     if [ "$agent" = antigravity ] && ! agy_usable "$(agy_host_label '')"; then
       agy_host_rule before "$(agy_host_label '')" '' "$title"
     fi
-    "$python3" "${USAGE_GATE_CLI:-$here/usage-gate.py}" check --provider "$agent" ${model:+--model "$model"} >&2 \
+    usage_gate_check "$agent" "$model" "$title" "$environment" \
       || { echo "worker-startup: refused by the usage gate" >&2; exit 3; }
     local wt_retry=""
     case "$worktree_sel" in
@@ -1475,7 +1482,7 @@ run_mode() {
     [ "$agy_ec" -eq "$AGY_SIGNIN_EXIT" ] || exit "$agy_ec"
     # A --retry-of start has no brief or title, so it is never a verifier here and always swaps.
     WORKER_STARTUP_AGY_SIGNIN= agy_host_rule after "$(agy_host_label '')" '' '' || true
-    "$python3" "${USAGE_GATE_CLI:-$here/usage-gate.py}" check --provider "$agent" --model "$model" >&2 \
+    usage_gate_check "$agent" "$model" "$title" "$environment" \
       || { echo "worker-startup: refused by the usage gate" >&2; exit 3; }
     run_captured pr_review_gates_orchestration_worker_start "$agent" "$model" "$wt_retry" -- \
       --run "$run" --task "$task" --retry-of "$retry_of" \
@@ -1583,7 +1590,7 @@ run_mode() {
 
   [ "$agent" != grok ] || require_grok_host "$environment"
 
-  "$python3" "${USAGE_GATE_CLI:-$here/usage-gate.py}" check --provider "$agent" ${model:+--model "$model"} >&2 \
+  usage_gate_check "$agent" "$model" "$title" "$environment" \
     || { echo "worker-startup: refused by the usage gate" >&2; exit 3; }
 
   # Dispatch point for team-audit-metrics.ts stage times (issue<TAB>dispatched_at<TAB>owner/repo<TAB>role, #1839); never blocks
@@ -1813,7 +1820,7 @@ run_mode() {
     agy_host_rule after "$(agy_host_label "$environment")" "$orig_spec" "$title" || rule_ec=$?
     [ "$rule_ec" -eq 0 ] || agy_signin_hold "$start_out" "$rule_ec" "$AGY_RULE_MARK"
     agy_stop_dispatch "$(jq -r '.result.dispatchId // empty' <<<"$start_out" 2>/dev/null || true)" "$environment"
-    "$python3" "${USAGE_GATE_CLI:-$here/usage-gate.py}" check --provider "$agent" --model "$model" >&2 \
+    usage_gate_check "$agent" "$model" "$title" "$environment" \
       || { echo "worker-startup: refused by the usage gate" >&2; start_failed 3; }
     brief=$(cat "$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model")")
     pr_review_gates_launch_record_worktree "$wt" "$agent" "$model"
