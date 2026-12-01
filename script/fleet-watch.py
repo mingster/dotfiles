@@ -9812,6 +9812,21 @@ def review_to_verifier_s(pr_row, head, now):
     return max(0, int(now - max(stamps))) if stamps else None
 
 
+def live_builder_for_pr(workers, pr_row):
+    """The live, unreleased, unsettled non-verifier worker matched by PR number or head branch, or None."""
+    number = pr_row.get('number')
+    branch = pr_row.get('headRefName')
+    for worker in workers or []:
+        if not isinstance(worker, dict) or _worker_is_verifier(worker):
+            continue
+        if worker_pr_number(worker) != number and not (branch and worker_branch_name(worker) == branch):
+            continue
+        if worker_terminal_released(worker) or worker_settled_kind(worker):
+            continue
+        return worker
+    return None
+
+
 def body_gate_blocks_verifier(pr_row, workers, state, repo, dry_run, notify_worker, lines, head, log_bits=None):
     """True when the PR body fails pr-body-gate and a live builder can take the rework note (#1323, #1394).
 
@@ -9827,17 +9842,7 @@ def body_gate_blocks_verifier(pr_row, workers, state, repo, dry_run, notify_work
     if not reason:
         notes.pop(key, None)
         return False
-    branch = pr_row.get('headRefName')
-    builder = None
-    for worker in workers or []:
-        if not isinstance(worker, dict) or _worker_is_verifier(worker):
-            continue
-        if worker_pr_number(worker) != number and not (branch and worker_branch_name(worker) == branch):
-            continue
-        if worker_terminal_released(worker) or worker_settled_kind(worker):
-            continue
-        builder = worker
-        break
+    builder = live_builder_for_pr(workers, pr_row)
     if builder is None:
         return False
 
@@ -10802,7 +10807,7 @@ def _issue_scan_pass(
     start_detached=None, checks_lock_live=None, workflow_watch_prior=None,
     babysit_repos=None, repo_id_lookup=None, pick_fn=None, list_backlog=None, red_gates=None,
     issue_state=None,
-    deferred=None, list_claimed=None,
+    deferred=None, list_claimed=None, notify_worker=None,
 ):
     """Start every eligible ready issue the host caps and the usage gate allow, and one rework worker per new failing review head."""
     notices = []
@@ -10882,6 +10887,7 @@ def _issue_scan_pass(
         rounds = rework_rounds.setdefault(repo, {})
         escalated = rework_escalated.setdefault(repo, {})
         fail_noted = state.setdefault('issue_scan_fail_noted', {}).setdefault(repo, {})
+        fail_mailed = state.setdefault('issue_scan_fail_mailed', {}).setdefault(repo, {})
         for pr_row in prs:
             if deadline_hit(log_bits, 'issue_scan_deadline'):
                 break
@@ -11004,6 +11010,18 @@ def _issue_scan_pass(
             if seen.get(head) or pending.get(head):
                 continue
             if review_failed_at_head(pr_row):
+                # A live builder takes the FAIL itself, once per head, with no new worker (#2252).
+                builder = live_builder_for_pr(workers, pr_row)
+                if builder is not None:
+                    if not fail_mailed.get(head):
+                        text = 'Review FAIL at head %s. Fix it on this PR, push, and rerun the review:\n%s' % (
+                            head[:8], rework_failure_excerpt(pr_row))
+                        if mail_worker(notify_worker or _default_notify_worker, builder, text, allow_settled=False):
+                            fail_mailed[head] = True
+                            if persist_state:
+                                persist_state()
+                    log_bits.append('rework_fail_builder=%d' % pr_num)
+                    continue
                 # A FAIL goes to architect-pm for redesign first, never to an automatic builder (#1209).
                 if not fail_noted.get(head):
                     fail_noted[head] = True
