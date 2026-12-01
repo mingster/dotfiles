@@ -1,0 +1,14 @@
+ ▐▛███▛█   Claude Code v2.1.332
+▝▜██████▀  Opus 5.5 with medium effort · Claude Ultra
+ ▝▝   ▝▝   ~/orca/workspaces/dotfiles/issue-2137-c · /rc
+❯ Run the bash command: sleep 90 . Do nothing else.
+  Ran 2 shell commands · 1 failed
+⏺ sleep 90 is running in the background. Claude Code blocked it as a normal command, so I started it as a background job instead. I'll
+  get a notice when it finishes, in about 90 seconds.
+✻ Churned for 9s · done 13:39 · 1 shell still running
+                                                                                              ✔ Update installed · Restart to update
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [Opus 5.5] ~/orca/workspaces/dotfiles/issue-2137-c | ctx: 6% | niteking: 2
+  ⏵⏵ bypass permissions on · 1 shell · ↓ to manage
