@@ -980,7 +980,9 @@ esac
 # A Closes line whose issue cannot be read refuses (fail closed). The qa Verdict and the secops Verdict may come in either order.
 if [ "$lane" != generated ]; then
   secops_why=""
-  if money_hit=$(jq -r '.[]' <<<"$files" | grep -iE -m1 -- "$REVIEW_MODEL_MONEY"); then secops_why="money path $money_hit"; fi
+  # No grep -m1: it closes the pipe early and pipefail would then read a large file list as "no match".
+  money_hit=$(jq -r '.[]' <<<"$files" | grep -iE -- "$REVIEW_MODEL_MONEY" | head -n 1 || true)
+  [ -z "$money_hit" ] || secops_why="money path $money_hit"
   while IFS= read -r ref; do
     [ -n "$ref" ] || continue
     issue_repo=$repo issue_num=${ref##*#}
