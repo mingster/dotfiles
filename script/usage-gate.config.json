@@ -8,5 +8,7 @@
   "notice_after_min": 30,
   "notice_headroom_points": 20,
   "copilot": {"models": ["gpt-6-luna", "gpt-5.6-luna"]},
-  "pauses": []
+  "pauses": [
+    {"provider": "grok", "until": "2026-12-08", "reason": "Grok weekly limit screen 2026-12-01; usage-gate cannot read Grok usage (#2262)"}
+  ]
 }
