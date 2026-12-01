@@ -2,6 +2,8 @@
 # A failed cd stops an installer instead of writing into the caller's folder (#2176).
 # sudo, pacman and wget are stubs, so nothing is installed and nothing goes to the network.
 set -euo pipefail
+# shellcheck source=script/tests/lib/asdf-pin.sh
+. "$(cd "$(dirname "$0")" && pwd)/lib/asdf-pin.sh"
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
 work=$(mktemp -d)
 trap 'rm -rf "${work:?}"' EXIT

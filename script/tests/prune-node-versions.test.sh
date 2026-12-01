@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # prune-node-versions.sh with a fake asdf and ps (#2218, cases N1 to N4). Never touches the real asdf or HOME.
+# shellcheck source=script/tests/lib/asdf-pin.sh
+. "$(cd "$(dirname "$0")" && pwd)/lib/asdf-pin.sh"
 here=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 pass=0; fail=0
