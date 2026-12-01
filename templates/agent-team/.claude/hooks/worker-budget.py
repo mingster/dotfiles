@@ -171,9 +171,8 @@ def command_outcome(cmd):
     try:
         toks = shlex.split(cmd)
     except ValueError:
-        # shlex cannot read $( ... ) bodies with odd quotes; keep the old text match so a failed report is never refused.
-        m = re.search(r"--outcome(?:=|\s+)['\"]?([A-Za-z_-]+)", cmd)
-        return m.group(1) if m else ""
+        # shlex cannot read $( ... ) bodies with odd quotes. Only a failed report is honoured from the text, so blocked and succeeded are still checked.
+        return "failed" if re.search(r"--outcome(?:=|\s+)['\"]?failed\b", cmd) else ""
     for i, t in enumerate(toks):
         if t == "--outcome":
             return toks[i + 1] if i + 1 < len(toks) else ""

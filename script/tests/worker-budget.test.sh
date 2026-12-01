@@ -309,6 +309,12 @@ EOF
 )\" --task-id task_6 --dispatch-id ctx_six"
 oddq6="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreToolUse" "Bash" "$WDQ")"
 [ "$(decision "$oddq6")" = "allow" ] && ok "--outcome failed with an unsplittable quoted body is still allowed" || bad "unsplittable failed report was denied ($oddq6)"
+WDQB="orca orchestration send --from term_1 --type worker_done --body \"\$(cat <<'EOF'
+gh said \"can't --outcome blocked\"
+EOF
+)\" --outcome succeeded --task-id task_6 --dispatch-id ctx_six"
+oddb6="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreToolUse" "Bash" "$WDQB")"
+[ "$(decision "$oddb6")" = "deny" ] && ok "succeeded worker_done with an unsplittable body mentioning --outcome blocked is denied" || bad "unsplittable body skipped the review gate ($oddb6)"
 for word in blocked failed; do
   body6="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreToolUse" "Bash" "${WD6/--body ok/--body \"see --outcome $word notes\"}")"
   [ "$(decision "$body6")" = "deny" ] && ok "succeeded worker_done mentioning --outcome $word in --body is still denied" || bad "--body text skipped the review gate for $word ($body6)"
