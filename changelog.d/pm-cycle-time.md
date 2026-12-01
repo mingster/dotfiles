@@ -1,0 +1,1 @@
+Cycle time review 2026-12-01 (docs/agents/cycle-time-2026-12-01.md): stage timelines for 30 merged size:S and size:L PRs, the top five waits, a per size stage budget (S 30, L 60 minutes) and issues #2242 to #2246.
