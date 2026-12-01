@@ -852,5 +852,17 @@ printf 'Refs #1996\n\nRun `bun test src/a` by hand.\n\n## Acceptance\n- [ ] `bun
 bun_o=$(bash "$lint" "$tmp/bun-outside.md" 2>&1); bun_e=$?
 if [ "$bun_e" -eq 0 ] && [ -z "$bun_o" ]; then ok; else bad "bun test outside Verify should not warn (ec=$bun_e, out=$bun_o)"; fi
 
+# 2246. A Size: S brief naming more than 3 non-test files in Allowed files warns on stderr; the exit code stays 0.
+size_brief() { # <out> <allowed files line>
+  printf 'Refs #2246\n\nSize: S. Priority: P2.\n\n## Acceptance\n- [ ] Done.\n\n## Out of scope\nNothing.\n\n## Allowed files\n%s\n\n## Verify\n`bash script/checks-local.sh`\n' "$2" >"$1"
+}
+size_brief "$tmp/size-over.md" 'docs/agents/labels.md, templates/agent-team/docs/agents/architect-pm-work.md, script/brief-lint.sh, script/extra.sh, script/tests/brief-lint.test.sh, changelog.d/2246-size-split-rule.md'
+size_out=$(bash "$lint" "$tmp/size-over.md" 2>&1 >/dev/null); size_ec=$?
+size_stdout=$(bash "$lint" "$tmp/size-over.md" 2>/dev/null)
+if [ "$size_ec" -eq 0 ] && [ -z "$size_stdout" ] && [ "$(printf '%s\n' "$size_out" | grep -c '^brief-lint: warning: Size S brief')" -eq 1 ]; then ok; else bad "size:S brief over 3 non-test files should warn once on stderr, exit 0 (ec=$size_ec, stdout=$size_stdout, stderr=$size_out)"; fi
+size_brief "$tmp/size-ok.md" 'docs/agents/labels.md, script/brief-lint.sh, script/brief-lint-helper.md, script/tests/brief-lint.test.sh, changelog.d/2246-size-split-rule.md'
+size_ok_out=$(bash "$lint" "$tmp/size-ok.md" 2>&1); size_ok_ec=$?
+if [ "$size_ok_ec" -eq 0 ] && [ -z "$size_ok_out" ]; then ok; else bad "size:S brief with 3 non-test files plus tests and a changelog fragment should not warn (ec=$size_ok_ec, out=$size_ok_out)"; fi
+
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
