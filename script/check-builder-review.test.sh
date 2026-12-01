@@ -99,6 +99,24 @@ pr_json "Review: PASS head=$OLD model=sonnet patch=$(pid_of "$DIFF_A")" "Review:
 run 7 "$HEAD"
 [ "$rc" -ne 0 ] && ok "a later FAIL at the head cancels a same patch id PASS" || bad "later FAIL ignored by patch match"
 
+# #2248: a merged PR keeps its PASS match, and a merged PR with no PASS is still refused.
+pr_state_json() { # <state> <comment body>...
+  local st=$1; shift
+  jq -n --arg h "$HEAD" --arg s "$st" '{number: 7, headRefOid: $h, state: $s, comments: [$ARGS.positional[] | {body: .}]}' --args "$@" >"$FAKE_PR_JSON"
+}
+pr_state_json MERGED "Review: PASS head=$OLD model=sonnet patch=$(pid_of "$DIFF_A")"
+run 7 "$HEAD"
+[ "$rc" -eq 0 ] && ok "a merged PR with a same patch id PASS passes" || bad "merged same patch id (rc=$rc, $out)"
+
+pr_state_json MERGED "looks fine to me"
+run 7 "$HEAD"
+[ "$rc" -ne 0 ] && ok "a merged PR with no PASS is still refused" || bad "merged PR without PASS passed"
+
+# A PR closed without merging ships nothing, so its builder may settle.
+pr_state_json CLOSED "looks fine to me"
+run 7 "$HEAD"
+[ "$rc" -eq 0 ] && ok "a closed unmerged PR with no PASS passes" || bad "closed PR (rc=$rc, $out)"
+
 rm -f "$FAKE_PR_JSON" "$FAKE_PR_DIFF"
 run --worktree "$TMP"
 [ "$rc" -eq 0 ] && ok "worktree with no PR passes (nothing to review)" || bad "no PR (rc=$rc, $out)"

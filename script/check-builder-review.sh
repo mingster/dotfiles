@@ -3,7 +3,7 @@
 # or a PASS whose patch= matches the head's patch id (a rebase keeps the patch id, #2248).
 # Usage: check-builder-review.sh [--repo owner/name] <pr> <head sha>
 #        check-builder-review.sh [--repo owner/name] --worktree <dir>   (PR and head come from the branch in <dir>)
-# Exit 0: the review exists, or --worktree finds no PR for the branch (nothing to review).
+# Exit 0: the review exists, the PR is closed unmerged (nothing can ship), or --worktree finds no PR for the branch.
 # Exit 1: no PASS at that head. The message names the fix: bash ~/dotfiles/script/pr-review.sh <pr> <sha>.
 # Exit 2: usage. pr-review.sh starts a fresh cold reviewer, so a builder may and must run it itself.
 set -euo pipefail
@@ -28,7 +28,7 @@ fi
 gh_args=(pr view)
 [ -z "$pr" ] || gh_args+=("$pr")
 [ -z "$repo" ] || gh_args+=(--repo "$repo")
-gh_args+=(--json "number,headRefOid,comments")
+gh_args+=(--json "number,headRefOid,comments,state")
 if [ -n "$worktree" ]; then
   json=$(cd "$worktree" && gh "${gh_args[@]}" 2>/dev/null) || exit 0
 else
@@ -40,6 +40,8 @@ head=$(jq -r '.headRefOid // empty' <<<"$json" | tr '[:upper:]' '[:lower:]')
 [ -n "$sha" ] || sha=$head
 sha=$(tr '[:upper:]' '[:lower:]' <<<"$sha")
 fix="bash ~/dotfiles/script/pr-review.sh $pr $sha"
+# A PR closed without merging ships nothing, so there is no review to demand (#2248, #11689).
+[ "$(jq -r '.state // empty' <<<"$json")" = CLOSED ] && exit 0
 
 # The sha must be the head or a prefix of it (7 or more characters); a PASS for any other head does not count.
 case "$head" in "$sha"*) [ "${#sha}" -ge 7 ] || head="" ;; *) head="" ;; esac
