@@ -42,7 +42,7 @@ if [ "$rc" -eq 0 ] && [ "$(folders)" = "[\"/Users/x/projects/other\",\"$A\"]" ];
 if [ "$(sed '/^[[:space:]]*\/\//d' "$CFG" | jq -r '.keep, .firstLaunchAt, .copilot_tokens.u' | tr '\n' ' ')" = "true 2026-06-26T03:34:44.357Z SECRET-TOKEN-VALUE " ]; then ok "other keys are preserved"; else bad "other keys changed"; fi
 if [ "$(head -2 "$CFG")" = "$(printf '// User settings belong in settings.json.\n// This file is managed automatically.')" ]; then ok "leading comment lines are kept"; else bad "comment lines lost"; fi
 if ! grep -q SECRET <<<"$out"; then ok "no token value in the output"; else bad "token printed"; fi
-if [ "$(stat -f %Lp "$CFG" 2>/dev/null || stat -c %a "$CFG")" = 600 ]; then ok "file mode stays 600"; else bad "file mode changed"; fi
+if [ "$(stat -c %a "$CFG" 2>/dev/null || stat -f %Lp "$CFG")" = 600 ]; then ok "file mode stays 600"; else bad "file mode changed"; fi
 
 # 3. path already present: no duplicate, file untouched
 before=$(cksum <"$CFG")
