@@ -2769,7 +2769,7 @@ with patch.object(fw, 'rpc', side_effect=fake_rpc), patch.object(fw, 'pr_base_re
     probes = (
         ('sensitive', fw.build_issue_start_command(config, REPO, dict(issue_row(21, 'x'), title='Fix the payments ledger rounding'), None, None)),
         ('plain', fw.build_issue_start_command(config, REPO, issue_row(22, 'x'), None, None)),
-        ('sensitive', fw.build_rework_start_command(config, REPO, spr)),
+        ('sensitive', fw.build_rework_start_command(dict(config, issue_scan=dict(config['issue_scan'], agent='antigravity', model='gemini-4-argon-medium')), REPO, spr, None, ('claude', 'claude-sonnet-5-5-medium', ''))),
         ('sensitive', fw.build_babysit_command(config, REPO, spr, 'fix', 'claude', 'claude-sonnet-5-5-medium', None)),
         ('plain', fw.build_rework_start_command(config, REPO, dict(spr, title='t'))),
         ('plain', fw.build_babysit_command(config, REPO, dict(spr, title='t'), 'fix', 'claude', 'claude-sonnet-5-5-medium', None)),

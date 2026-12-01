@@ -6565,7 +6565,7 @@ def build_issue_start_command(config, repo, issue_row, placement=None, route=Non
     return [part for part in command if part]
 
 
-def build_rework_start_command(config, repo, pr_row, route=None):
+def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=None):
     """route is a Strong (agent, model, tag) pick from rework_needs_strong, or None for the Workhorse rework."""
     scan = config['issue_scan']
     root = _issue_scan_repo_root(config, repo)
@@ -6594,6 +6594,8 @@ def build_rework_start_command(config, repo, pr_row, route=None):
     title = '#%d|fullstack-dev' % pr_row['number']
     agent = route[0] if route else scan.get('rework_agent') or scan.get('agent') or 'claude'
     model = route[1] if route else scan.get('rework_model') or scan.get('model') or ''
+    if sensitive_pick:
+        agent, model = sensitive_pick[0], sensitive_pick[1]
     command = [
         'bash', _issue_scan_startup_script(config),
         '--run', scan['run'],
@@ -9983,12 +9985,10 @@ def babysit_pass(
                 log_bits.append('review_gate_runner_error_%s' % repo_name)
         return runner_state[repo_name] == 'none'
 
-    def cached_pick(role, avoid_family=None, avoid_provider=None, sensitive=False):
-        key = (role, avoid_family or '', avoid_provider or '', sensitive)
+    def cached_pick(role, avoid_family=None, avoid_provider=None):
+        key = (role, avoid_family or '', avoid_provider or '')
         if key not in picks:
-            if sensitive:
-                picks[key] = pick(role, sensitive=True)
-            elif avoid_family:
+            if avoid_family:
                 try:
                     extra = {'avoid_provider': avoid_provider} if avoid_provider else {}
                     picks[key] = pick(role, avoid_family=avoid_family, **extra)
@@ -10225,7 +10225,7 @@ def babysit_pass(
             continue
         # A PR whose Grok verifier failed or stalled takes the next family (ADR 0003).
         no_grok = 'grok' if kind == 'verifier' and (grok_taken or grok_fell_back(state, repo, number)) else None
-        picked = cached_pick(role, avoid_fam, no_grok, sensitive=kind != 'verifier' and issue_scan_sensitive(pr_row))
+        picked = cached_pick(role, avoid_fam, no_grok)
         chosen = choose_pick(picked, avoid=avoid)
         if not chosen:
             why = pick_failure_reason(picked, avoid)
@@ -11082,12 +11082,17 @@ def _issue_scan_pass(
                 continue
             route = None
             if rework_needs_strong(repo, pr_row, int(rounds.get(pr_key, 0))):
-                strong_pick = pick_fn or pick_role
-                route = choose_pick(
-                    strong_pick('fullstack-dev', tier='strong', sensitive=True) if issue_scan_sensitive(pr_row)
-                    else strong_pick('fullstack-dev', tier='strong'))
+                route = choose_pick((pick_fn or pick_role)('fullstack-dev', tier='strong'))
                 log_bits.append('rework_strong=%d:%s' % (pr_num, route[1] if route else 'none'))
-            command = build_rework_start_command(config, repo, pr_row, route)
+            sensitive_pick = None
+            if route is None and issue_scan_sensitive(pr_row):
+                # The plain rework agent would be refused once worker-startup re-picks with --sensitive (#2287).
+                try:
+                    sensitive_pick = choose_pick((pick_fn or pick_role)('fullstack-dev', sensitive=True))
+                except TypeError:
+                    sensitive_pick = None
+                log_bits.append('rework_sensitive=%d:%s' % (pr_num, sensitive_pick[0] if sensitive_pick else 'none'))
+            command = build_rework_start_command(config, repo, pr_row, route, sensitive_pick)
             if command is None:
                 log_bits.append('rework_skip=%d' % pr_num)
                 continue

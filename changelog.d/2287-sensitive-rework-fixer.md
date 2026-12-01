@@ -1,1 +1,1 @@
-- fleet-watch passes `--sensitive` on rework and fixer starts for a sensitive PR, and picks with it, so worker-startup no longer refuses them (#2287).
+- fleet-watch starts a sensitive PR's rework on the sensitive pick and passes `--sensitive`, so worker-startup no longer refuses it (#2287).

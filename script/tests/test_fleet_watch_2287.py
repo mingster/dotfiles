@@ -1,4 +1,4 @@
-"""#2287: rework and fixer starts for a sensitive PR pick with sensitive=True and carry --sensitive."""
+"""#2287: rework and fixer starts for a sensitive PR carry --sensitive, and the rework starts on the sensitive pick."""
 import importlib.util
 import sys
 import unittest
@@ -34,6 +34,19 @@ class SensitiveStarts(unittest.TestCase):
     def test_rework_command_carries_sensitive_only_for_a_sensitive_pr(self):
         self.assertIn('--sensitive', self.build(fw.build_rework_start_command, 'Fix the payments ledger'))
         self.assertNotIn('--sensitive', self.build(fw.build_rework_start_command, 'Fix a typo'))
+
+    def test_sensitive_rework_starts_on_the_sensitive_pick_not_the_config_agent(self):
+        cfg = config()
+        cfg['issue_scan'].update({'agent': 'antigravity', 'model': 'gemini'})
+        with patch.object(fw, 'pr_base_ref', return_value='main'), \
+                patch.object(fw, '_issue_scan_repo_root', return_value='/work/app'):
+            plain = fw.build_rework_start_command(cfg, REPO, pr('Fix the payments ledger'))
+            picked = fw.build_rework_start_command(
+                cfg, REPO, pr('Fix the payments ledger'), None, ('claude', 'claude-sonnet-5-5-medium', ''))
+        self.assertEqual(plain[plain.index('--agent') + 1], 'antigravity')
+        self.assertEqual(picked[picked.index('--agent') + 1], 'claude')
+        self.assertEqual(picked[picked.index('--model') + 1], 'claude-sonnet-5-5-medium')
+        self.assertNotIn('--route-override', picked)
 
     def test_fixer_command_carries_sensitive_but_the_verifier_does_not(self):
         args = ('fix', 'claude', 'm', None)
