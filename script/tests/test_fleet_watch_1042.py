@@ -220,6 +220,7 @@ class OverflowNeedsRepoMapping(unittest.TestCase):
                     'Refs mingster/dotfiles#9\n\n'
                     '## Acceptance\n- [ ] prove it\n\n'
                     '## Out of scope\nother files\n\n'
+                    '## Allowed files\nscript/foo.sh\n\nGrill approved: fixture\n\n'
                     '## Verify\nbash script/checks-local.sh\n\n'
                     '## Finish\n'
                     'Self-review, run orca worktree set --worktree active '

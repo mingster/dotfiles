@@ -17,6 +17,11 @@ Read the issue in full (`gh issue view <issue> --repo mingster/dotfiles`) and bu
 ## Out of scope
 - Anything the issue does not name.
 
+## Allowed files
+- <the files this change edits, with tests and a changelog.d fragment>
+
+Grill approved: <who approved the grill, and where>
+
 ## Verify
 Verify: bash script/checks-local.sh 2>&1 | tail -40
 ```

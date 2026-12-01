@@ -543,6 +543,7 @@ class IssueScanPass(unittest.TestCase):
         '- [ ] prove it\n\n'
         '## Out of scope\n'
         'other files\n\n'
+        '## Allowed files\nscript/foo.sh\n\nGrill approved: fixture\n\n'
         '## Verify\n'
         'bash script/checks-local.sh\n\n'
         '## Finish\n'
@@ -609,7 +610,8 @@ class IssueScanPass(unittest.TestCase):
             '- [ ] it is fixed\n\n'
             '**Done condition:** command output\n\n'
             '**Out of scope:**\n'
-            '- other files\n'
+            '- other files\n\n'
+            '## Allowed files\nscript/foo.sh\n\nGrill approved: fixture\n'
         )
         state = {}
         issues = {REPO: [issue(21, ['ready-for-agent'], body)]}
@@ -626,7 +628,7 @@ class IssueScanPass(unittest.TestCase):
         row = issue(22, ['ready-for-agent'], 'original report, no criteria')
         row['comments'] = [
             {'body': 'old\n**Acceptance criteria:**\n- [ ] old item\n**Out of scope:**\n- x'},
-            {'body': '## Agent Brief\n**Acceptance criteria:**\n- [ ] new item\n**Out of scope:**\n- y'},
+            {'body': '## Agent Brief\n**Acceptance criteria:**\n- [ ] new item\n**Out of scope:**\n- y\n**Allowed files:** script/foo.sh\nGrill approved: fixture'},
         ]
         _, _, starts, _ = self.run_pass({}, {REPO: [row]})
         self.assertEqual(len(starts), 1)
@@ -1116,7 +1118,7 @@ class IssueScanPass(unittest.TestCase):
 class IssueScanAgySignin(unittest.TestCase):
     """1966: remote placement asks usable(agent, host) and skips a host signed out of agy."""
     BRIEF = ('Refs owner/app#9\n\n## Acceptance\n- [ ] prove it\n\n## Out of scope\nother files\n\n'
-             '## Verify\nbash script/checks-local.sh\n\n## Finish\nSelf-review, run orca worktree set '
+             '## Allowed files\nscript/foo.sh\n\nGrill approved: fixture\n\n## Verify\nbash script/checks-local.sh\n\n## Finish\nSelf-review, run orca worktree set '
              '--worktree active --workspace-status in-review, then worker_done.\n')
 
     def setUp(self):

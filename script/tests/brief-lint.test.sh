@@ -22,6 +22,11 @@ Refs dotfiles#717
 ## Out of scope
 Docs prose and unrelated scripts.
 
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 timeout 300 bash script/tests/brief-lint.test.sh and bash script/checks-local.sh
 
@@ -48,6 +53,11 @@ Refs #42
 
 ## Out of scope
 Nothing else.
+
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 Run bash script/checks-local.sh.
@@ -80,6 +90,11 @@ Prose without a list item.
 ## Out of scope
 Unrelated files.
 
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 
@@ -101,6 +116,11 @@ Refs dotfiles#717
 - [ ] Checks pass.
 
 ## Out of scope
+
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 Run bash script/checks-local.sh.
@@ -124,6 +144,11 @@ Refs dotfiles#717
 
 ## Out of scope
 Unrelated files.
+
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 
@@ -154,6 +179,11 @@ No worker starts from an incomplete brief. Today worker-startup.sh only checks t
 ## Out of scope
 Rewriting AGENT-BRIEF.md, team-audit.sh, docs prose, any <project-a> file, ship.sh.
 
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 With timeout 300 each: bash script/checks-local.sh, brief-lint.test.sh, the worker-startup test, `python3 -m pytest -q templates/agent-team/.claude/hooks/tests` (or unittest if that is what the folder uses), every script/tests/test_fleet_watch*.py, no-project-names.test.sh, shellcheck -x on the two shell scripts. Paste tails.
 
@@ -178,6 +208,11 @@ Refs owner/app#21
 **Out of scope:**
 - other files
 
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 
@@ -196,6 +231,11 @@ Refs owner/app#21
 **Done condition:**
 - not an acceptance item
 **Out of scope:**
+
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 Run bash script/checks-local.sh.
@@ -219,6 +259,11 @@ Refs dotfiles#818
 
 ## Out of scope
 Unrelated files.
+
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 timeout 300 bash script/tests/brief-lint.test.sh
@@ -244,6 +289,11 @@ Role: fullstack-dev.
 ## Out of scope
 Unrelated files.
 
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -267,6 +317,11 @@ Rework owner/app PR #4 head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 ## Out of scope
 files outside this PR
 
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 bash script/checks-local.sh, then the failing check:
 lint broke
@@ -287,6 +342,11 @@ Role: qa-sdet. Verify this open PR.
 
 ## Out of scope
 Merging.
+
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 bash script/checks-local.sh
@@ -317,6 +377,11 @@ Tests: script/tests/x.test.sh
 ## Out of scope
 Unrelated files.
 
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -331,6 +396,11 @@ Type: verify
 
 ## Out of scope
 Merging.
+
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 Run bash script/checks-local.sh.
@@ -353,6 +423,11 @@ Type: script
 ## Out of scope
 Unrelated files.
 
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -369,6 +444,11 @@ Type: verify
 ## Out of scope
 Unrelated files.
 
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -383,6 +463,11 @@ Type: rule/guide change
 
 ## Out of scope
 Do not run `rg -n 'somewhere else'`.
+
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 Run bash script/checks-local.sh.
@@ -400,6 +485,11 @@ Type: rule/guide
 ## Out of scope
 Unrelated files.
 
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -414,6 +504,11 @@ Type: rule/guide change
 
 ## Out of scope
 Unrelated files.
+
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 Builder and verifier both run this:
@@ -432,6 +527,11 @@ Type: rule/guide change
 ## Out of scope
 Unrelated files.
 
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -447,6 +547,11 @@ Type: rule/guide change
 ## Out of scope
 Unrelated files.
 
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -461,6 +566,11 @@ Type: rule/guide change
 
 ## Out of scope
 Unrelated files.
+
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 Run bash script/checks-local.sh.
@@ -478,6 +588,11 @@ Type: rework
 ## Out of scope
 files outside this PR
 
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -494,6 +609,11 @@ Type: rework
 ## Out of scope
 files outside this PR
 
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -508,6 +628,11 @@ Type: rework
 
 ## Out of scope
 files outside this PR
+
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 Run bash script/checks-local.sh.
@@ -524,6 +649,11 @@ Type: rework
 ## Out of scope
 files outside this PR
 
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -539,6 +669,11 @@ Role: qa-sdet. Verify the head.
 
 ## Out of scope
 Merging.
+
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 GitHub Checks are green at this head.
@@ -558,6 +693,11 @@ Role: fullstack-dev.
 
 ## Out of scope
 Other files.
+
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 GitHub Checks are green at this head.
@@ -587,6 +727,11 @@ Leave alone: changelog.d/ history.
 ## Acceptance
 - [ ] All checks pass.
 
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -597,6 +742,11 @@ Refs owner/app#7889
 
 ## Machine-checkable contract
 - **Allowed files / scope boundaries:** `web/src/actions/` only; do not touch unrelated pages.
+
+## Allowed files
+- web/src/actions/foo.ts
+
+Grill approved: fixture
 
 ## Acceptance criteria
 - [ ] New action passes contract tests.
@@ -707,7 +857,7 @@ Run orca worktree set --worktree active --workspace-status in-review before work
 Self-review, then send worker_done.
 EOF
 out=$(bash "$lint" "$tmp/no-verify-no-scope.md" 2>&1); ec=$?
-if [ "$ec" -eq 1 ] && [ "$out" = "$(printf 'brief-lint: missing Out of scope\nbrief-lint: missing Verify')" ]; then ok; else bad "missing Verify and Out of scope should both print with exit 1 ($ec, $out)"; fi
+if [ "$ec" -eq 1 ] && [ "$out" = "$(printf 'brief-lint: missing Out of scope\nbrief-lint: missing Verify\nbrief-lint: missing Allowed files\nbrief-lint: missing Grill approved')" ]; then ok; else bad "missing Verify and Out of scope should both print with exit 1 ($ec, $out)"; fi
 
 set +e
 # 1840. Installer runs need --dry-run first and a Side effects: line; a script with no --dry-run cannot be run.
@@ -804,7 +954,7 @@ if [ "$fw_ec" -eq 0 ] && [ "$n_fw" -eq 5 ] && [ -z "$fw_failed" ]; then ok; else
 
 # 1886. Multibyte text lints the same as its ASCII twin under a UTF-8 locale (BSD awk died with towc).
 mb_twin() { # <out> <phrase>
-  printf 'Refs #1886\n\n## Acceptance\n- [ ] `%s` and - %s, `x`\n\n## Verify\n`bash script/checks-local.sh`\n' "$2" "$2" >"$1"
+  printf 'Refs #1886\n\n## Acceptance\n- [ ] `%s` and - %s, `x`\n\n## Allowed files\nscript/foo.sh\n\nGrill approved: fixture\n\n## Verify\n`bash script/checks-local.sh`\n' "$2" "$2" >"$1"
 }
 mb_twin "$tmp/mb-ascii.md" 'cash, ATM, paid stand'
 mb_twin "$tmp/mb-zh.md" '現金, ATM, 立牌已收款'
@@ -825,6 +975,11 @@ Refs #1901
 ## Out of scope
 Nothing else.
 
+## Allowed files
+script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/tests/brief-lint.test.sh.
 
@@ -835,7 +990,7 @@ if [ "$rs_ec" -eq 0 ] && [ -z "$rs_out" ]; then ok; else bad "multi-backtick ins
 
 # 1996. A Verify that runs bun test without --isolate or --parallel warns once on stderr; the exit code stays 0.
 bun_brief() { # <out> <verify line> [<section>]
-  printf 'Refs #1996\n\n## Acceptance\n- [ ] Done.\n\n## Out of scope\nNothing.\n\n## Verify\n%s\n\n`bash script/checks-local.sh`\n' "$2" >"$1"
+  printf 'Refs #1996\n\n## Acceptance\n- [ ] Done.\n\n## Out of scope\nNothing.\n\n## Allowed files\nscript/foo.sh\n\nGrill approved: fixture\n\n## Verify\n%s\n\n`bash script/checks-local.sh`\n' "$2" >"$1"
 }
 bun_brief "$tmp/bun-plain.md" '`cd web && bun test src/a src/b`'
 bun_out=$(bash "$lint" "$tmp/bun-plain.md" 2>&1 >/dev/null); bun_ec=$?
@@ -848,13 +1003,13 @@ for v in '`bun test --isolate src/a src/b`' '`bun test --parallel=6 src/a`' '`cd
   bun_o=$(bash "$lint" "$tmp/bun-ok.md" 2>&1); bun_e=$?
   if [ "$bun_e" -eq 0 ] && [ -z "$bun_o" ]; then ok; else bad "no warning expected for $v (ec=$bun_e, out=$bun_o)"; fi
 done
-printf 'Refs #1996\n\nRun `bun test src/a` by hand.\n\n## Acceptance\n- [ ] `bun test src/a` passes.\n\n## Out of scope\nNothing.\n\n## Verify\n`bash script/checks-local.sh`\n' >"$tmp/bun-outside.md"
+printf 'Refs #1996\n\nRun `bun test src/a` by hand.\n\n## Acceptance\n- [ ] `bun test src/a` passes.\n\n## Out of scope\nNothing.\n\n## Allowed files\nscript/foo.sh\n\nGrill approved: fixture\n\n## Verify\n`bash script/checks-local.sh`\n' >"$tmp/bun-outside.md"
 bun_o=$(bash "$lint" "$tmp/bun-outside.md" 2>&1); bun_e=$?
 if [ "$bun_e" -eq 0 ] && [ -z "$bun_o" ]; then ok; else bad "bun test outside Verify should not warn (ec=$bun_e, out=$bun_o)"; fi
 
 # 2246. A Size: S brief naming more than 3 non-test files in Allowed files warns on stderr; the exit code stays 0.
 size_brief() { # <out> <allowed files line>
-  printf 'Refs #2246\n\nSize: S. Priority: P2.\n\n## Acceptance\n- [ ] Done.\n\n## Out of scope\nNothing.\n\n## Allowed files\n%s\n\n## Verify\n`bash script/checks-local.sh`\n' "$2" >"$1"
+  printf 'Refs #2246\n\nSize: S. Priority: P2.\n\n## Acceptance\n- [ ] Done.\n\n## Out of scope\nNothing.\n\n## Allowed files\n%s\n\nGrill approved: fixture\n\n## Verify\n`bash script/checks-local.sh`\n' "$2" >"$1"
 }
 size_brief "$tmp/size-over.md" 'docs/agents/labels.md, templates/agent-team/docs/agents/architect-pm-work.md, script/brief-lint.sh, script/extra.sh, script/tests/brief-lint.test.sh, changelog.d/2246-size-split-rule.md'
 size_out=$(bash "$lint" "$tmp/size-over.md" 2>&1 >/dev/null); size_ec=$?
@@ -863,6 +1018,38 @@ if [ "$size_ec" -eq 0 ] && [ -z "$size_stdout" ] && [ "$(printf '%s\n' "$size_ou
 size_brief "$tmp/size-ok.md" 'docs/agents/labels.md, script/brief-lint.sh, script/brief-lint-helper.md, script/tests/brief-lint.test.sh, changelog.d/2246-size-split-rule.md'
 size_ok_out=$(bash "$lint" "$tmp/size-ok.md" 2>&1); size_ok_ec=$?
 if [ "$size_ok_ec" -eq 0 ] && [ -z "$size_ok_out" ]; then ok; else bad "size:S brief with 3 non-test files plus tests and a changelog fragment should not warn (ec=$size_ok_ec, out=$size_ok_out)"; fi
+
+# 2277. A build brief needs Allowed files and Grill approved; verify, qa-sdet, release-manager and PM briefs may say None.
+b2277() { # <out> <head lines> <allowed block> <grill line>
+  printf 'Refs #2277\n%s\n\n## Acceptance\n- [ ] Done.\n\n## Out of scope\nNothing.\n%s\n%s\n\n## Verify\n`bash script/checks-local.sh`\n' "$2" "$3" "$4" >"$1"
+}
+chk2277() { # <name> <file> <want exit> <want output>
+  o=$(bash "$lint" "$2" 2>&1); e=$?
+  if [ "$e" -eq "$3" ] && [ "$o" = "$4" ]; then ok; else bad "2277 $1 (ec=$e, out=$o)"; fi
+}
+AF=$'\n## Allowed files\nscript/foo.sh\n'; NONE=$'\n## Allowed files\nNone\n'; GR='Grill approved: fixture'
+MA='brief-lint: missing Allowed files'; MG='brief-lint: missing Grill approved'
+b2277 "$tmp/g1.md" '' "$AF" "$GR"; chk2277 "build with both" "$tmp/g1.md" 0 ""
+b2277 "$tmp/g2.md" '' '' "$GR"; chk2277 "no Allowed files" "$tmp/g2.md" 1 "$MA"
+b2277 "$tmp/g3.md" '' "$AF" ''; chk2277 "no Grill approved" "$tmp/g3.md" 1 "$MG"
+b2277 "$tmp/g4.md" '' '' ''; chk2277 "both missing" "$tmp/g4.md" 1 "$MA"$'\n'"$MG"
+b2277 "$tmp/g5.md" $'\nType: build\nTests: script/tests/x.test.sh' '' "$GR"; chk2277 "Type build, no Allowed files" "$tmp/g5.md" 1 "$MA"
+b2277 "$tmp/g6.md" '' $'\nAllowed files: script/foo.sh' "$GR"; chk2277 "inline Allowed files" "$tmp/g6.md" 0 ""
+b2277 "$tmp/g7.md" '' $'\n**Allowed files:** script/foo.sh' "- **Grill approved:** yes"; chk2277 "bold Allowed files and Grill" "$tmp/g7.md" 0 ""
+b2277 "$tmp/g8.md" '' "$NONE" "$GR"; chk2277 "build brief with None is refused" "$tmp/g8.md" 1 "$MA"
+b2277 "$tmp/v1.md" $'\nType: verify\nRun script/post-verdict.sh' "$NONE" ''; chk2277 "verify brief with None passes" "$tmp/v1.md" 0 ""
+b2277 "$tmp/v2.md" $'\nType: verify\nRun script/post-verdict.sh' '' ''; chk2277 "verify brief with no section fails" "$tmp/v2.md" 1 "$MA"
+b2277 "$tmp/v3.md" $'\nRole: release-manager' "$NONE" ''; chk2277 "release-manager with None passes" "$tmp/v3.md" 0 ""
+b2277 "$tmp/v4.md" $'\nRole: architect-pm' "$NONE" ''; chk2277 "architect-pm with None passes" "$tmp/v4.md" 0 ""
+b2277 "$tmp/v5.md" $'\nRole: qa-sdet' $'\n## Allowed files\nNone (read only)\n' ''; chk2277 "qa-sdet with None (read only) passes" "$tmp/v5.md" 0 ""
+b2277 "$tmp/r1.md" $'\nType: rework\nVerdict https://github.com/o/r/pull/1#issuecomment-5\n' "$AF" ''
+sed -i.bak 's|^- \[ \] Done\.|- [ ] Self-check done.|' "$tmp/r1.md"; chk2277 "rework with Allowed files, no Grill" "$tmp/r1.md" 0 ""
+b2277 "$tmp/r2.md" $'\nType: rework\nVerdict https://github.com/o/r/pull/1#issuecomment-5\n' '' ''
+sed -i.bak 's|^- \[ \] Done\.|- [ ] Self-check done.|' "$tmp/r2.md"; chk2277 "rework without Allowed files" "$tmp/r2.md" 1 "$MA"
+b2277 "$tmp/r3.md" $'\nType: rework\nVerdict https://github.com/o/r/pull/1#issuecomment-5\n' "$NONE" ''
+sed -i.bak 's|^- \[ \] Done\.|- [ ] Self-check done.|' "$tmp/r3.md"; chk2277 "rework with None is refused" "$tmp/r3.md" 1 "$MA"
+b2277 "$tmp/ib.md" '' '' ''; o=$(bash "$lint" --issue-body "$tmp/ib.md" 2>&1); e=$?
+if [ "$e" -eq 1 ] && [ "$o" = "$MA"$'\n'"$MG" ]; then ok; else bad "2277 --issue-body applies the same checks (ec=$e, out=$o)"; fi
 
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

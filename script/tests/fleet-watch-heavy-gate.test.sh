@@ -254,7 +254,7 @@ class HeadChecksGatePlacement(unittest.TestCase):
     }
     ISSUE = {
         'number': 7, 'title': 't', 'labels': [{'name': 'ready-for-agent'}], 'comments': [],
-        'body': '## Acceptance\n- [ ] it works\n\n## Out of scope\nnothing else\n',
+        'body': '## Acceptance\n- [ ] it works\n\n## Out of scope\nnothing else\n\n## Allowed files\nscript/foo.sh\n\nGrill approved: fixture\n',
         'createdAt': '2026-01-01T00:00:00Z',
     }
 

@@ -1,0 +1,1 @@
+- brief-lint.sh refuses a build brief with no Allowed files section or no `Grill approved:` line (#2277). Verify, qa-sdet, release-manager and architect-pm briefs may say `None` for Allowed files; rework needs Allowed files only. The fleet-watch verifier, fixer, rework, main-red and tier 0 audit briefs carry the new lines.
