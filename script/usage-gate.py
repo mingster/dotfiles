@@ -23,6 +23,7 @@ Grok when a Grok slot is free; an Antigravity builder gets Claude, then Grok onl
 builder gets Claude only. A Grok verifier needs a free slot: no live grok worker, and the target host
 (pick --host, else any host) listed in grok_hosts of the fleet pull config when it has that key. Usage left
 is not compared. Strong roles other than qa-sdet never select Grok.
+A Grok "402 usage balance exhausted" reply, fed to `exhausted --agent grok`, blocks Grok for 1 hour (#2224).
 Grok has no usage API: check --provider grok allows a start only while no grok worker
 is live on this host (Orca worker state).
 A "pauses" entry in the config (provider, until YYYY-MM-DD, reason) makes check and pick
@@ -74,6 +75,10 @@ STRONG_NO_GROK = ("elon", "architect-pm", "secops-finops", "fullstack-dev-strong
 STRONG_TIER_ROLE = "fullstack-dev-strong"  # --tier strong walks this preset chain (#1396)
 GROK_MODEL = "grok-4.7"
 GROK_MAX_LIVE = 1  # Grok has no usage API: its gate is one live worker per host
+GROK_BLOCK_FILE = os.environ.get("USAGE_GATE_GROK_FILE", HOME + "/.claude/state/grok-exhausted.json")
+# Grok's out-of-balance reply: "402 Payment Required: usage balance exhausted". A bare 402 is not one.
+GROK_EXHAUSTED_RE = re.compile(r"\b402\b[^\n]{0,40}payment required|usage balance (?:is )?exhausted", re.I)
+GROK_EXHAUSTED_COOLDOWN = 3600  # owner 2026-12-01 (#2224): a Grok 402 blocks Grok for one hour
 # Verifier table (#1305, ADR 0003): builder family -> verifier families, first allowed one wins.
 # A family not listed is never a verifier for that builder.
 # Copilot families (#2237) come last: a Copilot reviewer is used only when no earlier family has room.
@@ -591,6 +596,31 @@ def record_quota_exhausted(model, text, now=None, path=None):
         print(banner_pool, file=sys.stderr)
         return None
     return model_pool
+
+
+def record_grok_exhausted(text, now=None, path=None):
+    """Block Grok for GROK_EXHAUSTED_COOLDOWN when the text is its 402 balance reply. Returns the reset time or None.
+
+    Raises OSError when the block cannot be written."""
+    now = time.time() if now is None else now
+    if not GROK_EXHAUSTED_RE.search(text or ""):
+        return None
+    path = path or GROK_BLOCK_FILE
+    until = now + GROK_EXHAUSTED_COOLDOWN
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump({"until": until}, f)
+    return until
+
+
+def grok_blocked_until(now, path=None):
+    """The reset time of a live Grok exhaustion record, else None."""
+    try:
+        with open(path or GROK_BLOCK_FILE) as f:
+            until = float(json.load(f)["until"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    return until if until > now else None
 
 
 def _block_pool(pool, until, now, path=None):
@@ -1142,6 +1172,10 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
 
 def grok_result():
     """Grok gate: at most GROK_MAX_LIVE live grok workers on this host, read from Orca worker state."""
+    until = grok_blocked_until(time.time())
+    if until:
+        return {"provider": "grok", "source": GROK_BLOCK_FILE, "reading_age_min": 0, "verdict": "blocked",
+                "reason": "usage balance exhausted (402)", "blocked_until": until, "blocked_until_local": local(until)}
     live = live_workers("grok")
     result = {"provider": "grok", "source": "Orca worker state: live grok workers on this host",
               "reading_age_min": 0 if live is not None else None}
@@ -1480,7 +1514,7 @@ def _verifiers_blocked(chain, families, rows):
     return saw
 
 
-def _mark_claude_fallback(candidates, chain, rows):
+def _mark_claude_fallback(candidates, chain, rows, avoid_model=None):
     """When no other family has quota, offer Opus and Sonnet and select the first."""
     base = next((candidate for candidate in candidates if family(candidate) == "claude"), None)
     if base is None:
@@ -1495,6 +1529,8 @@ def _mark_claude_fallback(candidates, chain, rows):
     present = {(candidate["provider"], candidate["model"]) for candidate in candidates}
     for extra in _CLAUDE_FALLBACK:
         pair = (extra["provider"], extra["model"])
+        if extra["model"] == avoid_model:
+            continue
         if pair in present:
             for candidate in candidates:
                 if (candidate["provider"], candidate["model"]) == pair:
@@ -1508,7 +1544,7 @@ def _mark_claude_fallback(candidates, chain, rows):
             "same_family_fallback": True,
         })
     for candidate in candidates:
-        if candidate.get("same_family_fallback"):
+        if candidate.get("same_family_fallback") and candidate["model"] != avoid_model:
             return candidate
     return None
 
@@ -1520,7 +1556,7 @@ def _gated_model(entry):
     return None
 
 
-def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False, tier=None, hosts=(), sensitive=False):
+def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False, tier=None, hosts=(), sensitive=False, avoid_model=None):
     reported = role
     if tier == "strong":
         role = STRONG_TIER_ROLE
@@ -1572,11 +1608,13 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         allowed.sort(key=lambda pair: (verifiers.index(family(pair[1])), pair[0]))
     if allowed:
         chosen = allowed[0][1]
-    if (role == "qa-sdet" and avoid == "claude" and chosen is None
+    if (role in ("qa-sdet", "reviewer") and avoid == "claude" and chosen is None
             and _verifiers_blocked(chain, verifiers, rows)):
-        fallback = _mark_claude_fallback(candidates, chain, rows)
+        fallback = _mark_claude_fallback(candidates, chain, rows, avoid_model)
         if fallback is not None:
             chosen = fallback
+            print(f"no other family has room: falling back to Claude {fallback['model']}, "
+                  f"same-family-different-model", file=sys.stderr)
     resets = [r["blocked_until"] for r in rows.values() if r.get("blocked_until")]
     until = min(resets) if resets else None
     return {"role": reported, "selected": chosen, "queue": chosen is None, "candidates": candidates,
@@ -1605,6 +1643,7 @@ def main(argv=None):
     ap.add_argument("--sensitive", action="store_true",
                     help="a sensitive builder unit (payments, wallet, ledger, auth, permissions, schema, or two Antigravity failures): put Claude first")
     ap.add_argument("--avoid-family", choices=["claude", "gpt", "gemini", "composer", "grok", "mai", "kimi"])
+    ap.add_argument("--avoid-model", help="the builder's model: the same-family fallback never picks it")
     ap.add_argument("--avoid-provider", choices=["claude", "cursor", "antigravity", "grok", "copilot"])
     ap.add_argument("--cap", type=float, default=None,
                     help="daily pacing line; blocks automatic starts (--auto) only")
@@ -1636,6 +1675,15 @@ def main(argv=None):
         blocked = record_copilot_exhausted(sys.stdin.read(), a.model)
         print("copilot" if blocked else "no exhaustion found")
         return 0 if blocked else 1
+    if a.cmd == "exhausted" and (a.agent == "grok" or (a.model or "").startswith("grok")):
+        # stdin: the grok output. 0 blocked Grok for an hour, 1 found no 402 balance reply, 2 could not block.
+        try:
+            until = record_grok_exhausted(sys.stdin.read())
+        except OSError as exc:
+            print(exc, file=sys.stderr)
+            return 2
+        print("grok" if until else "no exhaustion found")
+        return 0 if until else 1
     if a.cmd == "exhausted":
         # stdin: the agy output. 0 blocked the --model pool, 1 did not
         # (another pool's banner may still be recorded), 2 could not read it or block.
@@ -1652,7 +1700,7 @@ def main(argv=None):
         if not a.role:
             ap.error("pick requires --role")
         try:
-            result = pick(a.role, a.avoid_family, a.cap, a.ceiling, a.reserve, a.avoid_provider, a.auto, a.tier, a.host, a.sensitive)
+            result = pick(a.role, a.avoid_family, a.cap, a.ceiling, a.reserve, a.avoid_provider, a.auto, a.tier, a.host, a.sensitive, a.avoid_model)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"cannot read role presets: {type(exc).__name__}", file=sys.stderr)
             return 4
