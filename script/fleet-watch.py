@@ -78,6 +78,16 @@ class Urgent(str):
     """A notice that skips the digest wait. alerts() returns this type, so routing never reads the text."""
 
 
+class Relisted(str):
+    """A digest line that replaces the queued line with the same ``key`` (an open handoff's age changes each pass, #2242)."""
+    key = None
+
+    def __new__(cls, text, key):
+        obj = str.__new__(cls, text)
+        obj.key = key
+        return obj
+
+
 class Verdict(str):
     """A Verdict notice. ``author`` is the author dispatch named on the Verdict line, or None."""
     author = None
@@ -10114,7 +10124,7 @@ def babysit_pass(
             if standing_cfg['enabled'] and action == 'verifier':
                 trial_event('start_fail', 'fresh', now=now, repo=repo, pr=number, head=head, reason=reason)
             if park_failure(state, park_key, reason, config, repo=repo, pr=number, head=head):
-                notices.append(park_notice('verifier', '%s#%s' % (repo, number), reason, command))
+                notices.append(handoff_notice(state, now, 'verifier', repo, number, reason, command, head))
             continue
         # The cached pick was read before this start, so the rest of the pass counts the Grok slot as taken.
         grok_taken = grok_taken or (kind == 'verifier' and agent == 'grok')
@@ -10238,6 +10248,110 @@ def pr_unowned_notice(state, now, repo, pr_row, workers):
     noted[key] = head
     return Urgent('%s #%d has no live owner worker and no progress for %d minutes: elon resolves it this wake' % (
         repo, pr_row['number'], int((now - updated) // 60)))
+
+
+HANDOFF_ESCALATE_SECONDS = 15 * 60  # an open handoff with no matching worker this long goes to elon as an escalation (#2242)
+HANDOFF_REPEAT_SECONDS = 30 * 60  # and again every 30 minutes until its worker starts or its PR closes
+
+
+def handoff_notice(state, now, kind, repo, number, reason, command, head=''):
+    """park_notice for a parked start. A handoff (an Orca fenced start, #1170) also stays open in
+    state['open_handoffs'] until a matching worker is seen (#2242). head is the PR head of a verifier or rework start."""
+    notice = park_notice(kind, '%s#%s' % (repo, number), reason, command)
+    if str(notice).startswith('handoff '):
+        book = state.setdefault('open_handoffs', {})
+        key = '%s|%s#%s' % (kind, repo, number)
+        entry = book.get(key)
+        if not isinstance(entry, dict) or (head and entry.get('head') and entry['head'] != head):
+            entry = {'kind': kind, 'repo': repo, 'number': int(number), 'since': now}  # a new head opens a new handoff
+        entry['line'] = str(notice)
+        if head:
+            entry['head'] = head
+        book[key] = entry
+    return notice
+
+
+def _handoff_settled(entry, workers, state, pr_row, closed_issues):
+    """True when the handoff's worker is live (the duplicate refusal's match, #1960), its PR or issue is closed, the PR head
+    moved on, or a verifier's Verdict is posted for the head.
+    pr_row is the PR's row, False when the PR is known not open, None when unknown."""
+    kind, repo, number = entry.get('kind'), entry.get('repo'), entry.get('number')
+    if kind == 'issue':
+        return issue_has_live_dispatch(workers, number) or number in (closed_issues or ())
+    if pr_row is False:
+        return True
+    if pr_row is None:
+        return False
+    if str(pr_row.get('state') or 'OPEN').upper() != 'OPEN':
+        return True
+    if entry.get('head') and pr_row.get('headRefOid') and pr_row['headRefOid'] != entry['head']:
+        return True  # the head moved on: the handoff's command is for an old head
+    if kind == 'verifier' and verdict_posted_for_head(pr_row):
+        return True  # a verifier ran between two passes and posted its Verdict
+    if kind == 'verifier':
+        return live_verifier_for_pr(pr_row, workers, state, repo)
+    return pr_has_owner_worker(workers, pr_row)
+
+
+def open_handoff_pass(state, now, workers, pr_of, closed_issues_of, escalate):
+    """Each open handoff with no matching worker: a digest line with its age every pass, one escalation at
+    15 minutes, then one every 30 minutes (#2242). A settled handoff leaves the book.
+
+    pr_of(repo, number) is the PR row, False when it is not open, None when unknown. closed_issues_of(repo) is a set
+    of closed issue numbers. escalate(text) sends one escalation and returns True when it was sent; a failed send
+    falls back to an Urgent line. Returns the notices."""
+    book = state.get('open_handoffs')
+    if not isinstance(book, dict):
+        return []
+    notices = []
+    closed = {}
+    for key in list(book):
+        entry = book[key]
+        if not isinstance(entry, dict) or not entry.get('repo'):
+            book.pop(key)
+            continue
+        repo = entry['repo']
+        pr_row = None
+        if entry.get('kind') == 'issue':
+            if repo not in closed:
+                closed[repo] = closed_issues_of(repo) or set()
+        else:
+            pr_row = pr_of(repo, entry.get('number'))
+        if _handoff_settled(entry, workers, state, pr_row, closed.get(repo)):
+            book.pop(key)
+            continue
+        since = entry.get('since')
+        since = float(now if isinstance(since, bool) or not isinstance(since, (int, float)) else since)
+        if since >= now:
+            continue  # this pass printed the handoff line itself
+        minutes = int((now - since) // 60)
+        line = '%s (open %d min, no worker yet)' % (entry.get('line') or 'handoff %s' % key, minutes)
+        notices.append(Relisted(line, 'open_handoff|' + key))
+        last = entry.get('escalated_at')
+        if now - since >= HANDOFF_ESCALATE_SECONDS and (last is None or now - float(last) >= HANDOFF_REPEAT_SECONDS):
+            entry['escalated_at'] = now
+            if not escalate(line):
+                notices.append(Urgent(line))
+    return notices
+
+
+def handoff_escalation_sender(config, rpc_call=None):
+    """escalate(text) for open_handoff_pass: one `orchestration send --type escalation` to the configured run."""
+    def escalate(text):
+        runs = config_runs(config)
+        run_id = (runs[0].get('id') or '') if runs else ''
+        sender = terminal_handle_for_configured_run(config, run_id)
+        if not run_id or not sender:
+            return False
+        try:
+            (rpc_call or rpc)('orchestration', 'send', '--to', 'run:%s' % run_id, '--run', run_id, '--from', sender,
+                              '--type', 'escalation', '--subject', 'handoff waiting for a start', '--body', text)
+        except SEND_ERRORS as error:
+            log_send_failed('run:%s' % run_id, error)
+            return False
+        log_send_ok()
+        return True
+    return escalate
 
 
 def fill_gap_notice(config, now, workers, log_bits, deferred):
@@ -10560,7 +10674,7 @@ def _issue_scan_pass(
             else:
                 pending.pop(head, None)
                 if park_failure(state, park_key, reason, config, repo=repo, pr=pr_num, head=head):
-                    notices.append(park_notice('rework', '%s#%s' % (repo, pr_num), reason, command))
+                    notices.append(handoff_notice(state, now, 'rework', repo, pr_num, reason, command, head))
                 if persist_state:
                     persist_state()
                 suffix = ':%s' % reason if reason else ''
@@ -10924,7 +11038,7 @@ def _issue_scan_pass(
             updated = row.get('updatedAt') or ''
             park_key = park_id('issue', repo, row['number'], updated)
             if park_failure(state, park_key, reason, config, repo=repo, issue=row['number']):
-                notices.append(park_notice('issue', '%s#%s' % (repo, row['number']), reason, command))
+                notices.append(handoff_notice(state, now, 'issue', repo, row['number'], reason, command))
             act([
                 'gh', 'issue', 'edit', str(row['number']), '--repo', repo,
                 '--add-label', 'needs-triage', '--remove-label', 'ready-for-agent',
@@ -11331,15 +11445,20 @@ def migrate_notice_addresses(state, runs):
                 sent_at[address] = sent_at.pop(term)
 
 
-def queue_notice(queue, address, text, urgent, now, sender):
+def queue_notice(queue, address, text, urgent, now, sender, key=None):
     items = queue.setdefault(address, [])
+    if key:
+        items[:] = [item for item in items if not (isinstance(item, dict) and item.get('key') == key)]
     for item in items:
         if item.get('text') == text:
             item['urgent'] = item.get('urgent') or urgent
             if sender and not item.get('sender'):
                 item['sender'] = sender
             return
-    items.append({'text': text, 'urgent': urgent, 'queued_at': now, 'sender': sender})
+    item = {'text': text, 'urgent': urgent, 'queued_at': now, 'sender': sender}
+    if key:
+        item['key'] = key
+    items.append(item)
 
 
 def notice_expired(item, now):
@@ -11525,7 +11644,7 @@ def deliver_notices(config, state, new_notices, rpc_call=rpc, now=None, owner_of
         text = str(notice)
         for address, from_terminal in targets:
             live.add(address)
-            queue_notice(queue, address, text, urgent, now, from_terminal)
+            queue_notice(queue, address, text, urgent, now, from_terminal, getattr(notice, 'key', None))
     for address in list(queue):
         if address not in live:
             print('fleet-watch: dropping %d notice(s) for %s, not in runs' % (len(queue[address]), address), file=sys.stderr)
@@ -12761,6 +12880,31 @@ def _main():
         babysit_repos=babysit_dispatch_repos(config),
     ), ([], []))
     notices += scan_extra
+    if inventory_ok:
+        open_prs_cache = {}
+
+        def handoff_pr(repo, number):
+            row = next((r for r in (fetch_once(repo) or []) if isinstance(r, dict) and r.get('number') == number), None)
+            if row is not None:
+                return row
+            if repo not in open_prs_cache:
+                open_prs_cache[repo] = fetch_open_prs(repo)
+            if not isinstance(open_prs_cache[repo], list):
+                return None
+            return next((r for r in open_prs_cache[repo] if isinstance(r, dict) and r.get('number') == number), False)
+
+        def handoff_closed_issues(repo):
+            return {r.get('number') for r in fetch_closed_issue_rows(repo) or [] if isinstance(r, dict)}
+
+        def open_handoffs():
+            try:
+                return open_handoff_pass(state, now, workers, handoff_pr, handoff_closed_issues,
+                                         handoff_escalation_sender(config))
+            except Exception as error:
+                print('fleet-watch: open handoff check skipped: %s' % (repr(error),), file=sys.stderr)
+                return []
+
+        notices += run_phase('open_handoffs', open_handoffs, [])
     status = work_order_status_notice(config, state, now, workers, _PASS.started if _PASS is not None else 0)
     if status:
         notices.append(status)
