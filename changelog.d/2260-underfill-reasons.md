@@ -1,0 +1,1 @@
+fleet-watch records why it did not start each ready issue (`issue_scan_skips`) and why a pass stopped (`issue_scan_stop`), and elon-tick prints `underfill: N live of T target` with those reasons. check-issue-overlap says `overlap found` instead of `refused`, and worker-startup warns when `--allow-overlap` lets the start go on (#2260).

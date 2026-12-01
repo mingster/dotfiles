@@ -941,7 +941,7 @@ refuse_overlapping_issue() { # <spec_file> <title> <allow_reason>
   fi
   if [ -n "$allow" ]; then
     printf '%s\n' "$out" >&2
-    echo "worker-startup: --allow-overlap: $ref starts despite the overlap ($allow)" >&2
+    echo "worker-startup: warning: --allow-overlap: $ref starts despite the overlap ($allow)" >&2
     return 0
   fi
   printf '%s\n' "$out" >&2

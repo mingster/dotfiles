@@ -36,8 +36,8 @@ def spent():
 def norm(value):
     """State without its empty containers: a pass creates empty maps with setdefault, which is not a state change."""
     if isinstance(value, dict):
-        # A status notice marker and the budget hold record (#2108) are not starts.
-        out = {k: norm(v) for k, v in value.items() if k not in ('work_order_no_work_day', 'budget_skips')}
+        # A status notice marker, the budget hold record (#2108) and the recorded skip reasons (#2260) are not starts.
+        out = {k: norm(v) for k, v in value.items() if k not in ('work_order_no_work_day', 'budget_skips', 'issue_scan_skips')}
         return {k: v for k, v in out.items() if v not in ({}, [], None)}
     if isinstance(value, list):
         return [norm(v) for v in value]
@@ -229,6 +229,8 @@ class StartBudget(unittest.TestCase):
                 self.assertEqual(starts, [], site)
                 self.assertTrue(any(b.startswith(bit) for b in bits), (site, bits))
                 self.assertEqual(norm(after), norm(before), site)
+                if site == 'issue start':  # #2260: the hold is recorded for elon-tick, and never escalates
+                    self.assertEqual(after['issue_scan_skips'][PARK_REPO]['1']['reason'], 'start_budget')
                 self.assertEqual((fw._PASS.started, fw._PASS.failed, fw._PASS.parked), (0, 0, 0), site)
                 self.assertFalse([b for b in bits if ('_fail' in b and 'list_failed' not in b) or 'deferred' in b or 'parked' in b], (site, bits))
 

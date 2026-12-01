@@ -615,9 +615,10 @@ def check_watch(snap):
 
 
 def check_supply(snap):
-    """W3: live workers under work_order.target_workers while ready-for-agent issues wait.
+    """W3: live workers under work_order.target_workers. Say why, from what fleet-watch recorded (#2260).
 
-    No ready issue is not an action: only approved work fills a seat (#2212)."""
+    The tick works out no reason itself: fleet-watch writes issue_scan_skips and issue_scan_stop, this only reads them.
+    A seat with no ready issue is not a start problem: it points to idle_seats_mean_grill (#2212)."""
     target = (snap['config'].get('work_order') or {}).get('target_workers')
     if isinstance(snap['workers'], Unreadable):
         return not_checked('W3', snap['workers'])
@@ -629,14 +630,50 @@ def check_supply(snap):
     note = '' if real is None or real == listed else ' (Orca lists %d)' % listed
     if isinstance(snap['tasks'], Unreadable):
         return not_checked('W3', snap['tasks'])
+    if isinstance(snap['state'], Unreadable):
+        return not_checked('W3', snap['state'])
     try:
-        ready = ready_queue(snap)
+        fw = fleet_watch()
     except Unreadable as e:
         return not_checked('W3', e)
+    for repo, entry in snap['repos'].items():
+        if isinstance(entry['issues'], Unreadable):
+            return not_checked('W3', entry['issues'])
+    head = '[W3] underfill: %d live of %d target%s' % (live, target, note)
+    if snap['fleet_watch'] is not None:
+        return ['\n'.join([head] + not_checked('W3', 'fleet-watch finished no recent pass, so its recorded reasons are stale'))]
+    now = snap['now']
+
+    def fresh(row):
+        return isinstance(row, dict) and now - float(row.get('at') or 0) <= fw.ISSUE_DEFER_GAP_SECONDS
+
+    stop = snap['state'].get('issue_scan_stop')
+    stopped = fresh(stop)
+    book = snap['state'].get('issue_scan_skips')
+    book = book if isinstance(book, dict) else {}
+    busy = live_numbers(snap)
+    lines, ready = [], 0
+    if stopped:
+        lines.append('fleet-watch stopped the issue scan: %s' % (stop.get('reason') or 'unknown'))
+    for repo, entry in snap['repos'].items():
+        recorded = book.get(repo) if isinstance(book.get(repo), dict) else {}
+        for issue in entry['issues']:
+            n = issue['number']
+            labels = label_names(issue)
+            is_ready = 'ready-for-agent' in labels and not labels & fw.ISSUE_HOLD_LABELS
+            ready += is_ready
+            if (repo.split('/')[-1], n) in busy or ('', n) in busy:
+                continue
+            row = recorded.get(str(n))
+            if fresh(row):
+                lines.append('%s#%d: %s' % (repo, n, row.get('reason') or 'unknown'))
+            elif is_ready and not stopped:
+                lines.append('%s#%d: not examined by fleet-watch yet (no recorded reason)' % (repo, n))
     if not ready:
-        return []
-    return ['[W3] %d of %d workers live%s and %d ready issue(s); check fleet-watch is starting them (%s)'
-            % (live, target, note, len(ready), next_issue_text(snap, ready))]
+        lines.append('no ready-for-agent issue: run idle_seats_mean_grill (start architect-pm to brief or unblock issues)')
+    if not lines:
+        return [head + '; every ready-for-agent issue has a live worker']
+    return ['\n'.join([head] + ['     ' + line for line in lines])]
 
 
 def check_queues(snap):
