@@ -1712,6 +1712,11 @@ PICK_STUB_MODE=sonnet route_run "#7880|fullstack-dev" claude claude-sonnet-5-5-m
 [ "$route_ec" = 0 ] && ok || bad "an unresolvable repo must skip the delivered check (ec=$route_ec) $(cat "$tmp/route.err")"
 grep -q 'pr list --state merged' "$GH_STUB_LOG" && bad "no merged PR list without a repo ($(cat "$GH_STUB_LOG"))" || ok
 grep -q 'delivered-issue check skipped' "$tmp/route.err" && ok || bad "the skip should be said ($(cat "$tmp/route.err"))"
+# A --worktree-path start names its repo through the worktree, so the check runs there too.
+: >"$GH_STUB_LOG"
+PICK_STUB_MODE=sonnet route_run "#7880|fullstack-dev" claude claude-sonnet-5-5-medium --repo "" --worktree-path "$dots_repo"
+[ "$route_ec" = 0 ] && ok || bad "a worktree path start must resolve its repo (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -q -- 'pr list -R acme/dots' "$GH_STUB_LOG" && ok || bad "the delivered check should use the worktree's repo ($(cat "$GH_STUB_LOG"))"
 # A builder start whose Allowed files overlap other work is refused unless --allow-overlap REASON (#1678).
 overlap_cli="$tmp/overlap-cli.sh"
 printf '#!/usr/bin/env bash\necho "overlap: script/a.sh is also in open PR #5" >&2\nexit 1\n' >"$overlap_cli"

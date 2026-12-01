@@ -638,7 +638,8 @@ def check_supply(snap):
 
 
 def brief_lint_missing(repo, issue):
-    """Sections brief-lint.sh finds missing in the brief fleet-watch would build for this issue ([] when it passes).
+    """What brief-lint.sh reports for the brief fleet-watch would build for this issue ([] when it passes, None when
+    the issue comments could not be read).
 
     The brief is the issue body, or its newest comment with acceptance criteria (the triage Agent Brief)."""
     fw = fleet_watch()
@@ -648,7 +649,7 @@ def brief_lint_missing(repo, issue):
             row['comments'] = run_json(['gh', 'issue', 'view', str(issue['number']), '-R', repo,
                                         '--json', 'comments']).get('comments') or []
         except (Unreadable, AttributeError):
-            pass
+            return None  # the brief may live in a comment that could not be read, so it is unchecked
     text = ('Refs %s#%d\n\n%s\n\n## Verify\nRun bash script/checks-local.sh and show the Done condition.\n'
             % (repo, issue['number'], fw.issue_scan_brief_text(row).rstrip()))
     with tempfile.TemporaryDirectory() as tmp:
@@ -657,8 +658,8 @@ def brief_lint_missing(repo, issue):
         out = subprocess.run(['bash', str(HERE / 'brief-lint.sh'), str(spec)], capture_output=True, text=True, check=False)
     if out.returncode == 0:
         return []
-    found = [l.split('brief-lint: missing ', 1)[1].strip() for l in (out.stdout + out.stderr).splitlines()
-             if l.startswith('brief-lint: missing ')]
+    lines = [l.strip() for l in (out.stdout + out.stderr).splitlines() if l.startswith('brief-lint:')]
+    found = [l.split('brief-lint: ', 1)[1] for l in lines if not l.startswith('brief-lint: warning:')]
     return found or ['a valid brief (brief-lint exit %d)' % out.returncode]
 
 
@@ -671,8 +672,10 @@ def not_started_reason(snap, fw, repo, issue, opened):
     if open_blockers or fw.issue_scan_blocked(issue):
         return 'blocked by %s' % (', '.join('#%d' % b for b in open_blockers) or 'an open issue')
     missing = brief_lint_missing(repo, issue)
+    if missing is None:
+        return 'brief not checked: its comments could not be read (gh issue view failed)'
     if missing:
-        return 'brief lint failed, missing %s' % ', '.join(missing)
+        return 'brief lint failed: %s' % ', '.join(missing)
     state = snap['state'] if isinstance(snap['state'], dict) else {}
     held = (((state.get('issue_scan_deferred') or {}).get(repo) or {}).get(str(issue['number']))) or {}
     if held.get('reason'):

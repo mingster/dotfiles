@@ -16,6 +16,7 @@ cat > "$work/bin/gh" <<'GH'
 echo "gh $*" >> "$FX/calls"
 if [[ "$1 $2 $4 $6 $7" == "issue view -R --json comments" ]]; then
   f="$FX/gh-comments-$3.json"
+  [[ -e "$f.fail" ]] && exit 1
   if [[ -e "$f" ]]; then cat "$f"; else echo "{\"comments\":[]}"; fi
   exit 0
 fi
@@ -327,7 +328,7 @@ reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
 echo '[{"number":40,"title":"bug","body":"","labels":[]},{"number":44,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]' \
   > "$FX/gh-issue-o_proj.json"
 expect 'W3 underfill names the brief lint failure' '[W3] underfill: 1 live of 3 target'
-[[ $out == *'o/proj#44: brief lint failed, missing '* ]] || fail 'W3 names the missing brief section'
+[[ $out == *'o/proj#44: brief lint failed: missing '* ]] || fail 'W3 names the missing brief section'
 [[ $out == *'Out of scope'* ]] || fail 'W3 names the Out of scope section as missing'
 
 # Blocking edge, hold label, guard refusal recorded by fleet-watch, and an issue nothing holds back: one reason each.
@@ -350,6 +351,12 @@ reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
 echo '[{"number":44,"title":"b","body":"see comment","labels":[{"name":"ready-for-agent"}]}]' > "$FX/gh-issue-o_proj.json"
 echo "{\"comments\":[{\"body\":\"$OKBODY\"}]}" > "$FX/gh-comments-44.json"
 expect 'W3 reads the brief from a comment' 'o/proj#44: no refusal recorded'
+
+# A failed comment read says the brief is unchecked, not that its sections are missing.
+reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
+echo '[{"number":44,"title":"b","body":"see comment","labels":[{"name":"ready-for-agent"}]}]' > "$FX/gh-issue-o_proj.json"
+touch "$FX/gh-comments-44.json.fail"
+expect 'W3 comments unreadable' 'o/proj#44: brief not checked: its comments could not be read'
 
 # An issue with a live worker or open PR is not listed.
 reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"

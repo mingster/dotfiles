@@ -873,8 +873,8 @@ refuse_merged_backlog_line() { # <spec_file> <title>
 
 # A builder brief whose issue (started_issue_ref) a merged PR already closed with Closes, Fixes or Resolves is refused (#1158, #1811).
 # A Refs link does not count: a spec PR refs its issue without delivering it. A failed gh call lets the start go on.
-refuse_delivered_issue() { # <spec_file> <title> <allow_reason> [<repo_sel>]
-  local spec_file=$1 title=$2 allow=$3 start_repo=${4:-} role kind ref repo num prs btype
+refuse_delivered_issue() { # <spec_file> <title> <allow_reason> [<repo_sel> <worktree>]
+  local spec_file=$1 title=$2 allow=$3 start_repo=${4:-} start_wt=${5:-} role kind ref repo num prs btype
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
   [ "$role" = qa-sdet ] && return 0 # a verifier start never edits the issue labels (#1271)
@@ -889,7 +889,7 @@ refuse_delivered_issue() { # <spec_file> <title> <allow_reason> [<repo_sel>]
   command -v gh >/dev/null 2>&1 || return 0
   # A brief that names no repo (`Refs #n`) belongs to the --repo target, not to the folder this script runs in, whose
   # merged PRs may close the same number in another repo (#2260). Unresolved: skip the check.
-  [ -n "$repo" ] || repo=$(start_repo_slug "$start_repo" "")
+  [ -n "$repo" ] || repo=$(start_repo_slug "$start_repo" "$start_wt")
   if [ -z "$repo" ]; then
     echo "worker-startup: delivered-issue check skipped: repo of $ref unknown" >&2
     return 0
@@ -1495,7 +1495,7 @@ run_mode() {
   [ -n "$(tr -d '[:space:]' <"$spec" || true)" ] || die "spec file is empty: $spec"
   local lint_out lint_dir dispatch_log orig_spec=$spec
   refuse_merged_backlog_line "$spec" "$title"
-  refuse_delivered_issue "$spec" "$title" "$allow_delivered" "$repo"
+  refuse_delivered_issue "$spec" "$title" "$allow_delivered" "$repo" "$wt"
   refuse_overlapping_issue "$spec" "$title" "$allow_overlap"
   refuse_live_duplicate "$spec" "$title" "$run" "$allow_overlap"
   refuse_over_max_workers "$title" "$force_over_cap"
