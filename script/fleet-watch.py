@@ -5706,7 +5706,7 @@ def pr_budget_size(repo, pr_row, labels_of=None):
         names = (labels_of or issue_label_names_or_none)(repo, number)
         if names is None:
             return ''
-        sizes.append(next((size for size in ('S', 'L') if 'size:' + size in names), 'M'))
+        sizes.append(next((size for size in ('L', 'S') if 'size:' + size in names), 'M'))  # both labels: L, as ship.sh
     return max(sizes, key=_SIZE_ORDER.index) if sizes else 'M'
 
 
@@ -6059,7 +6059,9 @@ def classify_open_pr(pr_row, workflow_watch_state=None, repo='', repo_root=None)
             and pr_checks_all_success(pr_row)
             and (pr_verdict_valid_for_head(pr_row, repo_root=repo_root)
                  # Tier 0 (tests and docs only, #1730) ships on Review PASS at the head, with no Verdict.
-                 or (pr_tier(pr_row) == 0 and cold_review_passed_at_head(pr_row)))):
+                 or (pr_tier(pr_row) == 0 and cold_review_passed_at_head(pr_row))
+                 # So does a PR whose closing issues are all size:S (#2259); ship.sh reads the size the same way.
+                 or (repo and cold_review_passed_at_head(pr_row) and pr_budget_size(repo, pr_row) == 'S'))):
         return 'ready'
     return 'waiting'
 
@@ -9780,13 +9782,21 @@ def tier0_ship_pending(config, state, repo, pr_row):
 
     Once the auto-ship has tried this head and the PR is still open, or when fleet-watch does not auto-ship
     this repo, the old rule applies and a verifier starts."""
-    head = pr_row.get('headRefOid') or ''
     if pr_tier(pr_row) != 0 or not cold_review_passed_at_head(pr_row):
         return False
+    return auto_ship_pending(config, state, repo, pr_row)
+
+
+def tier0_auto_ship_on(config, repo):
+    """True when the issue scan auto-ships PRs of this repo."""
     scan = config.get('issue_scan') or {}
-    if not scan.get('enabled') or repo not in (scan.get('pr_repos') or scan.get('repos') or []):
-        return False
-    return not ((state.get('issue_scan_ship') or {}).get(repo) or {}).get(head)
+    return bool(scan.get('enabled')) and repo in (scan.get('pr_repos') or scan.get('repos') or [])
+
+
+def auto_ship_pending(config, state, repo, pr_row):
+    """True when fleet-watch auto-ships this repo and has not yet tried this head (#1730, #2259)."""
+    head = pr_row.get('headRefOid') or ''
+    return tier0_auto_ship_on(config, repo) and not ((state.get('issue_scan_ship') or {}).get(repo) or {}).get(head)
 
 
 def review_to_verifier_s(pr_row, head, now):
@@ -10114,6 +10124,13 @@ def babysit_pass(
                 and review_gate_open(pr_row, repo)):
             if tier0_ship_pending(config, state, repo, pr_row):
                 lines.append(_babysit_line(repo, number, head, 'skip', 'tier0-ship'))
+                continue
+            # A size:S PR never gets a verifier: it ships on a cold Review PASS and green Checks (#2259). A Review PASS
+            # model=none is no review, so it waits for the builder to rerun pr-review.sh; stage_budget flags it if that stalls.
+            # Like tier 0, a verifier starts once the auto-ship tried this head or when this repo is not auto-shipped.
+            if auto_ship_pending(config, state, repo, pr_row) and pr_budget_size(repo, pr_row) == 'S':
+                lines.append(_babysit_line(repo, number, head, 'skip',
+                                           'size-s' if cold_review_passed_at_head(pr_row) else 'size-s-needs-cold-review'))
                 continue
             kind, role = 'verifier', 'qa-sdet'
         elif needs_fix:
@@ -12773,6 +12790,36 @@ def agy_signin_notices(config, workers, read=None, now=None, env_names=None):
     return notices
 
 
+def grok_weekly_limit_watch(config, workers, read=None, now=None):
+    """Read the screen of each Grok worker whose terminal is still there. Grok's weekly limit screen blocks Grok in
+    the usage gate for a week, so no more Grok starts are wasted and the coordinator need not mark it (#2262).
+    Returns the reset time when a block was recorded, else None."""
+    agy = _agy_signin()
+    gate = _sibling('usage_gate_family', 'usage-gate.py')
+    for w in workers or []:
+        if not isinstance(w, dict) or worker_agent_id(w) != 'grok' or worker_terminal_released(w):
+            continue
+        terminal = worker_terminal_handle(w)
+        if not terminal:
+            continue
+        if gate.grok_blocked_until(now) is not None:
+            return None  # already blocked: a screen still showing the limit must not push the reset later
+        env = remote_environment(w) if worker_is_remote(w, config) else ''
+        try:
+            if read is not None:
+                screen = read(terminal, env)
+            else:
+                screen = json.dumps(rpc('terminal', 'read', '--terminal', terminal, '--screen',
+                                        *(['--environment', env] if env else [])))
+        except SEND_ERRORS:
+            continue
+        until = gate.record_grok_exhausted('\n'.join(agy.screen_lines(screen)), now=now, weekly_only=True)
+        if until:
+            log_fleet_watch('grok_weekly_limit dispatch=%s blocked_until=%d' % (w.get('dispatchId') or '', until))
+            return until
+    return None
+
+
 def persisted_released_ids(state_path):
     """Dispatch ids that earlier passes released (auto_released, remote_reconciled, followup_released) (#1273)."""
     state = _read_json_object(state_path) if state_path else None
@@ -13296,6 +13343,10 @@ def _main():
             notices += agy_signin_notices(config, workers, now=now)
         except Exception as error:
             print('fleet-watch: agy sign-in check skipped: %s' % (repr(error),), file=sys.stderr)
+        try:
+            grok_weekly_limit_watch(config, workers, now=now)
+        except Exception as error:
+            print('fleet-watch: grok weekly limit check skipped: %s' % (repr(error),), file=sys.stderr)
     stall_extra, stall_log = run_phase('stall', lambda: worker_stall_pass(
         config, state, now, workers, term_times, rpc,
         terminal_list_ok=terminal_list_ok, terminal_branches=term_branches,

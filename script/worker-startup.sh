@@ -447,6 +447,10 @@ host_check() {
 builder_review_line() {
   printf -- '- Before `worker_done`, run the cold review yourself: `bash ~/dotfiles/script/pr-review.sh <pr> <head sha>`. It starts a fresh reviewer, so a builder is allowed to. FAIL: fix, push, rerun until PASS.\n'
 }
+# After Review PASS the builder owns the PR until it merges (#2245). The phrase "stay on the PR until it merges" marks the line.
+builder_stay_line() {
+  printf -- '- After Review PASS, stay on the PR until it merges: fix Review and Checks failures in place, then wait for the Verdict and the merge (a size:S PR merges on Review PASS and green Checks). Send `worker_done` after the merge, or once the Total budget for the size is spent (S 30, M 45, L 60 minutes from your start), and then name the open stage (Review, Checks, Verdict or Merge) in it. This holds even where an earlier line says to send `worker_done` right after the review.\n'
+}
 builder_sections_line() {
   printf -- '- PR body sections (checked by `bash ~/dotfiles/script/check-pr-body.sh <body file>` before the PR opens): the issue closing line, the `Builder:` line (agent and model), and `## Self-check` with the verify command and the tail of its output.\n'
 }
@@ -461,16 +465,18 @@ with_finish_block() { # <spec_file> <run_id> <agent> <model>
   fi
   if grep -qE '^## Finish([[:space:]]|$)' "$spec_file"; then
     if grep -qi 'fullstack-dev' "$spec_file"; then
-      local need_builder=0 need_review=0 need_sections=0
+      local need_builder=0 need_review=0 need_sections=0 need_stay=0
       [ -n "$builder_line" ] && ! grep -qF "$builder_line" "$spec_file" && need_builder=1
       grep -qF 'pr-review.sh' "$spec_file" || need_review=1
       grep -qF 'PR body sections' "$spec_file" || need_sections=1
-      if [ $((need_builder + need_review + need_sections)) -gt 0 ]; then
+      grep -qF 'stay on the PR until it merges' "$spec_file" || need_stay=1
+      if [ $((need_builder + need_review + need_sections + need_stay)) -gt 0 ]; then
         out=$(mktemp "$WORKER_BRIEF_DIR/spec.XXXXXX") || die "cannot write the spec copy"
         cp "$spec_file" "$out"
         [ "$need_builder" -eq 0 ] || printf -- '- Put the line `%s` in the PR body.\n' "$builder_line" >>"$out"
         [ "$need_review" -eq 0 ] || builder_review_line >>"$out"
         [ "$need_sections" -eq 0 ] || builder_sections_line >>"$out"
+        [ "$need_stay" -eq 0 ] || builder_stay_line >>"$out"
         printf '%s\n' "$out"
         return 0
       fi
@@ -488,6 +494,7 @@ with_finish_block() { # <spec_file> <run_id> <agent> <model>
       builder_sections_line
       printf -- '- Wait until `gh pr checks <n> --watch --fail-fast` (or `gh run list --branch <branch> --limit 3`) shows the checks passing at your final head. Never send worker_done with red or pending checks.\n'
       builder_review_line
+      builder_stay_line
     fi
     printf -- '- When this work has a pull request, run `orca worktree set --worktree active --workspace-status in-review` before `worker_done`. When it has no pull request, run `orca worktree set --worktree active --workspace-status completed` before `worker_done`. Then send `worker_done` with the send command from your preamble, without a `--run` flag. Never wait for a reply. Never contact the user.\n'
   } >>"$out"

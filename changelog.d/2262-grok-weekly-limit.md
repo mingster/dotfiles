@@ -1,0 +1,1 @@
+Grok's weekly limit screen now blocks Grok in the usage gate for 7 days, and fleet-watch reads Grok worker screens to record it, so no more Grok starts are wasted and the coordinator need not mark it by hand (#2262).

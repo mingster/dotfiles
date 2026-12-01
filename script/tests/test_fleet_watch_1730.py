@@ -165,5 +165,79 @@ class Babysit(unittest.TestCase):
         self.assertTrue(any('#3 ' in l and 'cap' in l for l in lines), lines)
 
 
+class SizeS(unittest.TestCase):
+    """#2259: a PR whose closing issues are all size:S ships on a cold Review PASS and green Checks, and gets no verifier."""
+
+    def setUp(self):
+        self.labels = {}
+        self._orig = fw.issue_label_names_or_none
+        fw.issue_label_names_or_none = lambda _repo, n: self.labels.get(n)
+
+    def tearDown(self):
+        fw.issue_label_names_or_none = self._orig
+
+    def s_pr(self, number, body='Closes #7', review_model='opus', verdict=False):
+        row = pr(number, SMALL_CODE, review=False, verdict=verdict)
+        if review_model:
+            row['comments'].insert(0, {'body': 'Review: PASS head=%s model=%s' % (row['headRefOid'], review_model)})
+        row['body'] = body + '\n' + row['body']
+        return row
+
+    def babysit(self, rows):
+        return Babysit.run_pass(self, rows)
+
+    def test_size_s_with_cold_review_is_ready_without_a_verdict(self):
+        self.labels = {7: ['size:S']}
+        self.assertEqual(fw.classify_open_pr(self.s_pr(1), repo=REPO), 'ready')
+
+    def test_size_m_l_mixed_none_and_unreadable_still_wait(self):
+        self.labels = {7: ['size:S'], 8: ['P2'], 9: ['size:L']}
+        for body in ('Closes #8', 'Closes #9', 'Closes #7\nCloses #8', 'No closing line', 'Closes #99'):
+            self.assertEqual(fw.classify_open_pr(self.s_pr(1, body=body), repo=REPO), 'waiting', body)
+
+    def test_size_s_with_model_none_review_waits(self):
+        self.labels = {7: ['size:S']}
+        self.assertEqual(fw.classify_open_pr(self.s_pr(1, review_model='none'), repo=REPO), 'waiting')
+
+    def test_babysit_starts_no_verifier_for_size_s(self):
+        self.labels = {7: ['size:S']}
+        starts, lines = self.babysit([self.s_pr(1)])
+        self.assertEqual(starts, [], lines)
+        self.assertTrue(any('size-s' in l and 'needs-cold' not in l for l in lines), lines)
+
+    def test_babysit_size_s_with_model_none_review_waits_for_a_cold_review(self):
+        self.labels = {7: ['size:S']}
+        starts, lines = self.babysit([self.s_pr(1, review_model='none')])
+        self.assertEqual(starts, [], lines)
+        self.assertTrue(any('size-s-needs-cold-review' in l for l in lines), lines)
+
+    def test_babysit_size_s_falls_back_to_a_verifier_once_the_auto_ship_tried_this_head(self):
+        self.labels = {7: ['size:S']}
+        row = self.s_pr(1)
+        starts, lines = Babysit.run_pass(self, [row], state={'issue_scan_ship': {REPO: {row['headRefOid']: True}}})
+        self.assertEqual(len(starts), 1, lines)
+
+    def test_babysit_size_s_starts_a_verifier_when_auto_ship_is_off(self):
+        self.labels = {7: ['size:S']}
+        orig = fw.tier0_auto_ship_on
+        fw.tier0_auto_ship_on = lambda _config, _repo: False
+        try:
+            starts, lines = self.babysit([self.s_pr(1)])
+        finally:
+            fw.tier0_auto_ship_on = orig
+        self.assertEqual(len(starts), 1, lines)
+
+    def test_an_issue_labelled_both_s_and_l_is_l(self):
+        self.labels = {7: ['size:S', 'size:L']}
+        self.assertEqual(fw.pr_budget_size(REPO, self.s_pr(1)), 'L')
+        self.assertEqual(fw.classify_open_pr(self.s_pr(1), repo=REPO), 'waiting')
+
+    def test_babysit_still_starts_a_verifier_for_size_m_and_unreadable(self):
+        self.labels = {8: ['P2']}
+        for body in ('Closes #8', 'Closes #99'):
+            starts, lines = self.babysit([self.s_pr(1, body=body)])
+            self.assertEqual(len(starts), 1, (body, lines))
+
+
 if __name__ == '__main__':
     unittest.main()

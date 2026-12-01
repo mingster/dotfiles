@@ -570,6 +570,7 @@ grep -q '40 hex' "$tmp/orca-nofin.log" && bad "builder spec Finish should not de
 grep -q 'gh pr checks' "$tmp/orca-nofin.log" && ok || bad "builder spec Finish should wait for green checks"
 grep -q 'pr-review.sh <pr> <head sha>' "$tmp/orca-nofin.log" && ok || bad "builder spec Finish should tell the builder to run pr-review.sh itself (#1675)"
 grep -q 'PR body sections' "$tmp/orca-nofin.log" && grep -q 'check-pr-body.sh' "$tmp/orca-nofin.log" && ok || bad "builder spec Finish should list the PR body sections (#1676)"
+grep -q 'stay on the PR until it merges' "$tmp/orca-nofin.log" && grep -q 'Total budget for the size is spent' "$tmp/orca-nofin.log" && ok || bad "builder spec Finish should keep the builder on the PR until the merge or the Total budget (#2245)"
 grep -q '^## Finish' "$nofin_spec" && bad "the original brief file should be untouched" || ok
 
 # 1201: a brief with no Refs line gets "Refs #<issue>" from the title, in a copy. A written Refs form is left alone.
@@ -606,6 +607,8 @@ EOS
 ws968_run "$tmp/orca-ownfin.log" run_ownfin "$ownfin_builder"
 [ "$(grep -o '## Finish' "$tmp/orca-ownfin.log" | wc -l | tr -d ' ')" = 1 ] && ok || bad "a brief with its own Finish should keep exactly one"
 grep -q 'Builder: agent=claude model=claude-sonnet-5-5-medium' "$tmp/orca-ownfin.log" && ok || bad "a builder brief with its own Finish should still carry the exact Builder line"
+grep -q 'stay on the PR until it merges' "$tmp/orca-ownfin.log" && ok || bad "a builder brief with its own Finish should still get the stay until merge line (#2245)"
+grep -q 'PR body sections' "$tmp/orca-ownfin.log" && grep -q 'pr-review.sh' "$tmp/orca-ownfin.log" && ok || bad "a builder brief with its own Finish should still get the sections and review lines (#2245)"
 
 # 968: a brief with no Acceptance is still refused
 noacc_spec="$tmp/noacc-spec.txt"

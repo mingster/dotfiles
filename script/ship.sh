@@ -12,6 +12,8 @@
 # A docs only PR needs a cold "Review: PASS head=<head>"
 # or a Verdict PASS or PASS+NOTES at that exact head (same author and builder checks as the verdict lane);
 # a tier 0 PR (script/pr-tier.py: test files and docs only, 150 changed lines or fewer, no protected path) takes the same lane (#1730);
+# a PR whose closing issues are all size:S takes the same lane too (#2259), read by the fleet-watch pr_budget_size rules:
+# "Closes|Fixes|Resolves #N" in the body, no closing issue reads as M, and an unreadable issue reads as not S;
 # --mechanical lands a pure substitution or deletion diff with no Verdict; --verdict-from lands generated team
 # copies on the Verdict of the matching MERGED dotfiles PR. That lane also accepts a pure deletion of a path
 # agent-team.sh check flags as a canonical role file or an unkept shared hook copy. The verdict lane accepts
@@ -812,6 +814,21 @@ if [ -z "$verdict_from" ]; then
   done < <(jq -r '.[]' <<<"$files")
 fi
 
+# S, M or L from the PR's closing issues, the largest when it closes several (no size label is M, no closing issue is M),
+# or empty when an issue's labels cannot be read. Mirrors pr_budget_size in fleet-watch.py (#2244, #2259).
+closing_issue_size() {
+  local n names size best=''
+  while IFS= read -r n; do
+    [ -n "$n" ] || continue
+    names=$(gh issue view "$n" --repo "$repo" --json labels -q '.labels[].name' 2>/dev/null) || return 0
+    size=M
+    if grep -qx 'size:S' <<<"$names"; then size=S; fi
+    if grep -qx 'size:L' <<<"$names"; then size=L; fi
+    if [ -z "$best" ] || [ "$size" = L ] || { [ "$size" = M ] && [ "$best" = S ]; }; then best=$size; fi
+  done < <(perl -ne 'print "$1\n" while /\b(?:closes|fixes|resolves)\s+#(\d+)\b/gi' <<<"$pr_body" | sort -un)
+  echo "${best:-M}"
+}
+
 lane=verdict
 lane_deletions=""
 if [ -n "$verdict_from" ]; then
@@ -828,6 +845,10 @@ else
   if [ "$lane" = verdict ]; then
     tier=$(jq -s . <<<"$file_pages" | python3 "$ship_dir/pr-tier.py") || tier=2
     if [ "$tier" = 0 ]; then lane=docs; echo "ship: tier 0 (tests and docs only), Review PASS and green Checks at the head"; fi
+  fi
+  # size:S (#2259): every closing issue is size:S. Same rules as fleet-watch pr_budget_size, so both agree on S.
+  if [ "$lane" = verdict ] && [ "$(closing_issue_size)" = S ]; then
+    lane=small; echo "ship: size:S (#2259), Review PASS and green Checks at the head"
   fi
 fi
 
@@ -930,7 +951,7 @@ mechanical)
   [ -z "$bad" ] || refuse "--mechanical needs a pure substitution or deletion diff: $bad"
   echo "ship: mechanical lane, Verdict not required"
   ;;
-docs)
+docs|small)
   # Docs only (markdown or changelog.d): a cold "Review: PASS head=<head>" at the head, or a Verdict (below). Newest Review at the head decides;
   # an edited or minimized PASS never counts.
   # A PASS with model=none (or no model) is not a cold review: it reads as none, so the Verdict branch below decides (#1730 follow-up).
@@ -953,7 +974,7 @@ docs)
         PASS|PASS+NOTES)
           [ -n "$v_agent" ] || refuse "Verdict on PR $pr does not record the verifier agent and model; post it with post-verdict.sh --agent <agent> --model <model>"
           same_pair_gate "$pr_body" "$v_agent" "$v_model" "PR $pr" "$v_tag" "$diff" ;;
-        *) refuse "docs only PR $pr needs a cold 'Review: PASS head=$head model=<name>' comment or a Verdict: PASS at that head (no Verdict: PASS found there; Review: PASS model=none is not a cold review)" ;;
+        *) refuse "$([ "$lane" = small ] && echo size:S || echo docs only) PR $pr needs a cold 'Review: PASS head=$head model=<name>' comment or a Verdict: PASS at that head (no Verdict: PASS found there; Review: PASS model=none is not a cold review)" ;;
       esac ;;
   esac
   ;;

@@ -1,0 +1,1 @@
+The builder Finish block keeps the builder on its PR after Review PASS: it fixes Review and Checks failures in place, waits for the Verdict and the merge, and sends `worker_done` after the merge or once the Total budget for its size is spent, naming the open stage. The team doc Publication row says the builder owns the PR until merge (#2245).
