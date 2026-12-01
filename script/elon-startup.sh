@@ -176,6 +176,17 @@ else
     echo "job waiter: armed, script $waiter (run $run_id, backstop 3600000 ms); start it with Bash run_in_background"
   fi
   echo "job watch: every 5 minutes (300 s) plus on worker mail; set it with CronCreate '*/5 * * * *'"
+  # Handoff runner (#2243): runs the starts Orca refuses from the fleet-watch automation, from this coordinator terminal.
+  runner=${HANDOFF_RUNNER_CMD:-$here/handoff-runner.sh}
+  if [ -f "$runner" ]; then
+    if runner_out=$(bash "$runner" --start 2>&1); then
+      echo "job handoff runner: ${runner_out#handoff-runner: }"
+    else
+      flag "handoff runner did not start: $(printf '%s' "$runner_out" | tail -n 1)"
+    fi
+  else
+    echo "job handoff runner: not found at $runner"
+  fi
 fi
 
 # Open asks and live claims, written by each fleet-watch pass beside its state file, so a compaction loses neither (#1843).
