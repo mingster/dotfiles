@@ -29,6 +29,10 @@ Exit 0 when clean, 1 on any finding (also for `--report`), 2 on a usage error.
 
 `--report` runs `script/team-audit-metrics.ts --repo <owner/name>` per project with two gh calls (one GraphQL search for merged PRs, one `gh issue list`). It reads dispatch times from `${TEAM_AUDIT_DISPATCHES:-$HOME/agent-state/team-dispatches.tsv}` (columns `issue` and `dispatched_at`, header first, the earliest row per issue counts). Queue runs from `ready-for-agent` to spawn, build from dispatch to the first Checks result on the PR's first commit, merge from that result to merge. A PR with all four timestamps counts as fully verified.
 
+## Worker starts per PR
+
+The same run prints `worker_starts_per_pr_<s|m|l>_<median|p90|max|n>`: worker starts per merged PR, grouped by the PR's `size:` label, else its closing issue's (no size label counts as M). A start is one row in the dispatch log keyed by the PR's closing issue or by the PR number (verifier rows often use the PR number), so builder, verifier, PR owner and rework starts all count. A PR with no log row under either number is left out of the sample, never counted as zero. The goal is two starts per PR (#2245).
+
 Per host fleet metrics are out of scope for `script/team-audit-metrics.ts`.
 
 ## Start and fleet-pull durations

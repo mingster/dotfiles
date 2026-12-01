@@ -2,7 +2,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { computeMetrics, median, parseDispatches, passTimes, percentile, sizeOf, toPr, type Data } from "../team-audit-metrics";
+import { computeMetrics, countDispatches, median, parseDispatches, passTimes, percentile, sizeOf, toPr, type Data } from "../team-audit-metrics";
 
 const dir = import.meta.dir;
 const script = join(dir, "..", "team-audit-metrics.ts");
@@ -220,4 +220,52 @@ test("pass times take the Review PASS before the first Verdict PASS; no size lab
     c("2026-11-30T00:40:00Z", "Review: PASS head=c model=x"),
   ])).toEqual({ reviewPassAt: "2026-11-30T00:20:00Z", verdictPassAt: "2026-11-30T00:30:00Z" });
   expect([sizeOf(["size:S"]), sizeOf(["bug"]), sizeOf(["size:L"])]).toEqual(["S", "M", "L"]);
+});
+
+test("worker starts per merged PR by size", () => {
+  const pr = (number: number, issue: number, labels: string[]) => ({
+    number, title: `t${number}`, mergedAt: "2026-11-08T12:00:00Z", labels,
+    firstChecksConclusion: "success", closingIssue: { number: issue, readyAt: null, reopened: false },
+  });
+  const d: Data = {
+    now: "2026-11-09T12:00:00Z",
+    issues: [],
+    prs: [pr(1, 101, ["size:S"]), pr(2, 102, ["size:S"]), pr(3, 103, ["size:S"]), pr(4, 104, []), pr(5, 105, ["size:L"])],
+  };
+  const row = (issue: number) => `${issue}\t2026-11-08T10:00:00Z\tmingster/dotfiles\tfullstack-dev`;
+  const rows = [101, 102, 102, 103, 103, 103, 103, 103, 104, 104, 999]; // 1, 2 and 5 starts for S; 2 for unlabeled
+  const tsv = ["issue\tdispatched_at\trepo\trole", ...rows.map(row)].join("\n");
+  const m = computeMetrics(d, 7, new Map(), countDispatches(tsv, "mingster/dotfiles"));
+  expect([m.worker_starts_per_pr_s_median, m.worker_starts_per_pr_s_p90, m.worker_starts_per_pr_s_max, m.worker_starts_per_pr_s_n]).toEqual(["2", "5", "5", "3"]);
+  expect([m.worker_starts_per_pr_m_median, m.worker_starts_per_pr_m_n]).toEqual(["2", "1"]); // no label counts as M
+  expect([m.worker_starts_per_pr_l_median, m.worker_starts_per_pr_l_max, m.worker_starts_per_pr_l_n]).toEqual(["unknown", "unknown", "0"]); // no log row: not zero
+});
+
+test("size falls back to the closing issue label when the PR has none", () => {
+  const d: Data = {
+    now: "2026-11-09T12:00:00Z",
+    issues: [],
+    prs: [
+      { number: 1, title: "a", mergedAt: "2026-11-08T12:00:00Z", labels: [], firstChecksConclusion: null, closingIssue: { number: 7, readyAt: null, reopened: false, labels: ["size:S"] } },
+      { number: 2, title: "b", mergedAt: "2026-11-08T12:00:00Z", labels: ["size:L"], firstChecksConclusion: null, closingIssue: { number: 8, readyAt: null, reopened: false, labels: ["size:S"] } },
+    ],
+  };
+  const m = computeMetrics(d, 7, new Map(), new Map([[7, 2], [8, 4]]));
+  expect([m.worker_starts_per_pr_s_n, m.worker_starts_per_pr_s_max]).toEqual(["1", "2"]);
+  expect([m.worker_starts_per_pr_l_n, m.worker_starts_per_pr_l_max]).toEqual(["1", "4"]); // the PR label wins
+  expect(m.worker_starts_per_pr_m_n).toBe("0");
+});
+
+test("worker starts count rows keyed by the PR number as well as the closing issue", () => {
+  const d: Data = {
+    now: "2026-11-09T12:00:00Z",
+    issues: [],
+    prs: [
+      { number: 50, title: "a", mergedAt: "2026-11-08T12:00:00Z", labels: ["size:S"], firstChecksConclusion: null, closingIssue: { number: 7, readyAt: null, reopened: false } },
+      { number: 51, title: "b", mergedAt: "2026-11-08T12:00:00Z", labels: ["size:S"], firstChecksConclusion: null, closingIssue: { number: 8, readyAt: null, reopened: false } },
+    ],
+  };
+  // PR 50: 3 rows under issue 7 plus 1 verifier row under 50. PR 51: only a verifier row under 51.
+  const m = computeMetrics(d, 7, new Map(), new Map([[7, 3], [50, 1], [51, 1]]));
+  expect([m.worker_starts_per_pr_s_n, m.worker_starts_per_pr_s_max, m.worker_starts_per_pr_s_median]).toEqual(["2", "4", "2.5"]);
 });
