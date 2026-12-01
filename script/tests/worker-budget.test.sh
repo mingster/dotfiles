@@ -303,6 +303,12 @@ blocked6="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreToo
 [ "$(decision "$blocked6")" = "allow" ] && ok "--outcome blocked needs no Review (outcome reaches check-builder-review)" || bad "blocked outcome was denied ($blocked6)"
 blocked6b="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreToolUse" "Bash" "${WD6/--outcome succeeded/--outcome=blocked}")"
 [ "$(decision "$blocked6b")" = "allow" ] && ok "--outcome=blocked needs no Review" || bad "--outcome=blocked was denied ($blocked6b)"
+WDQ="orca orchestration send --from term_1 --type worker_done --outcome failed --body \"\$(cat <<'EOF'
+gh said \"can't connect\"
+EOF
+)\" --task-id task_6 --dispatch-id ctx_six"
+oddq6="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreToolUse" "Bash" "$WDQ")"
+[ "$(decision "$oddq6")" = "allow" ] && ok "--outcome failed with an unsplittable quoted body is still allowed" || bad "unsplittable failed report was denied ($oddq6)"
 for word in blocked failed; do
   body6="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreToolUse" "Bash" "${WD6/--body ok/--body \"see --outcome $word notes\"}")"
   [ "$(decision "$body6")" = "deny" ] && ok "succeeded worker_done mentioning --outcome $word in --body is still denied" || bad "--body text skipped the review gate for $word ($body6)"
