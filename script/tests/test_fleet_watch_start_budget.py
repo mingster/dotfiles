@@ -279,7 +279,9 @@ class StartBudget(unittest.TestCase):
             for _ in range(4):
                 fw.begin_pass_counts()
                 _t, bits, state = triage_run([row(1)], backlog=0, state=state)
-        self.assertEqual(state.get('issue_scan_deferred') or {}, {})
+        # #2260: the hold is recorded for elon-tick to print, but it never escalates.
+        self.assertEqual(state['issue_scan_deferred']['o/r']['1']['reason'], 'start_budget')
+        self.assertFalse(state['issue_scan_deferred']['o/r']['1'].get('notified'))
         self.assertIn('issue_start_budget=1', bits)
 
     def test_a_verifier_starts_on_the_same_pass_when_the_budget_is_spent(self):

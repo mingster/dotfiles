@@ -1,1 +1,1 @@
-elon-tick prints `underfill: N live of T target` with a reason for each ready-for-agent issue not started, or points to idle_seats_mean_grill when none is ready.
+fleet-watch records why it did not start each ready issue, and elon-tick prints `underfill: N live of T target` with those reasons. check-issue-overlap says `overlap found` instead of `refused`, and worker-startup warns when `--allow-overlap` lets the start go on (#2260).

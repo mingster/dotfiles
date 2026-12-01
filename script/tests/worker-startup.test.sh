@@ -1722,14 +1722,16 @@ PICK_STUB_MODE=sonnet route_run "#7880|fullstack-dev" claude claude-sonnet-5-5-m
 grep -q -- 'pr list -R acme/dots' "$GH_STUB_LOG" && ok || bad "the delivered check should use the worktree's repo ($(cat "$GH_STUB_LOG"))"
 # A builder start whose Allowed files overlap other work is refused unless --allow-overlap REASON (#1678).
 overlap_cli="$tmp/overlap-cli.sh"
-printf '#!/usr/bin/env bash\necho "overlap: script/a.sh is also in open PR #5" >&2\nexit 1\n' >"$overlap_cli"
+printf '#!/usr/bin/env bash\necho "overlap: script/a.sh is also in open PR #5" >&2\necho "check-issue-overlap: overlap found. Bundle the overlapping work into one issue, or wait for the other to merge." >&2\nexit 1\n' >"$overlap_cli"
 printf 'Refs acme/app#7880\n\n# fullstack-dev - issue 7880\n\n%s\n' "$spec_saved" >"$spec_file"
 ISSUE_OVERLAP_CLI="$overlap_cli" PICK_STUB_MODE=sonnet route_run "#7880|fullstack-dev" claude claude-sonnet-5-5-medium --allow-delivered "slice"
 [ "$route_ec" -ne 0 ] && ok || bad "an overlapping builder start should be refused (ec=$route_ec)"
-grep -q 'overlap: script/a.sh' "$tmp/route.err" && grep -q 'allow-overlap REASON' "$tmp/route.err" && ok || bad "refusal should print the overlap and the override ($(cat "$tmp/route.err"))"
+grep -q 'overlap: script/a.sh' "$tmp/route.err" && grep -q 'allow-overlap REASON' "$tmp/route.err" && grep -Fq 'worker-startup: refused: ' "$tmp/route.err" && ok || bad "refusal should print the overlap and the override ($(cat "$tmp/route.err"))"
 ISSUE_OVERLAP_CLI="$overlap_cli" PICK_STUB_MODE=sonnet route_run "#7880|fullstack-dev" claude claude-sonnet-5-5-medium --allow-delivered "slice" --allow-overlap "same file, rebased"
 [ "$route_ec" = 0 ] && ok || bad "--allow-overlap should start anyway (ec=$route_ec) $(cat "$tmp/route.err")"
 grep -q 'allow-overlap.*same file, rebased' "$tmp/route.err" && ok || bad "the overlap reason should be logged ($(cat "$tmp/route.err"))"
+# #2260: the override prints a warning that the start goes on and never the word refused; without it the refusal stays.
+grep -Fq 'worker-startup: warning: --allow-overlap: ' "$tmp/route.err" && ! grep -qi 'refused' "$tmp/route.err" && ok || bad "2260: an overridden overlap should warn and not say refused ($(cat "$tmp/route.err"))"
 # The overlap check also runs when the brief has no Refs line and the title names the issue.
 printf '# fullstack-dev - issue 7880\n\n%s\n' "$spec_saved" >"$spec_file"
 ISSUE_OVERLAP_CLI="$overlap_cli" PICK_STUB_MODE=sonnet route_run "#7880|fullstack-dev" claude claude-sonnet-5-5-medium --allow-delivered "slice"

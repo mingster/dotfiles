@@ -10345,6 +10345,8 @@ def failure_streak_notices(state, key, failing, text):
 
 
 ISSUE_DEFER_ESCALATE_PASSES = 3  # owner 2026-11-24 (#1778): the same deferral reason for 3 passes goes to elon
+# Reasons that wait on purpose or are the ceiling working: recorded for elon-tick, never escalated (#2260).
+HELD_ON_PURPOSE_REASONS = ('parked', 'blocked by', 'blocker unreadable', 'no_route', 'start_budget', 'claimed', 'open_pr')
 ISSUE_DEFER_GAP_SECONDS = 1800  # a longer gap between two deferrals starts the pass count over
 PR_UNOWNED_SECONDS = 3600  # a PR with no live owner worker and no progress this long goes to elon
 
@@ -10353,7 +10355,7 @@ def _is_dotfiles_repo(repo):
     return str(repo).rsplit('/', 1)[-1] == 'dotfiles'
 
 
-def defer_issue(state, now, repo, number, reason, deferred, notices, log_bits, persist_state=None):
+def defer_issue(state, now, repo, number, reason, deferred, notices, log_bits, persist_state=None, hold_dotfiles=True):
     """Record that a ready issue was not started this pass (#1778).
 
     Counts consecutive passes with the same reason and escalates to elon on the third. A dotfiles
@@ -10374,14 +10376,32 @@ def defer_issue(state, now, repo, number, reason, deferred, notices, log_bits, p
     else:
         entry = repo_book[str(number)] = {'reason': reason, 'passes': 1, 'at': now}
     # Waiting at max_workers is the ceiling working, not a stuck start, so it never escalates (#1957).
-    if entry['passes'] >= ISSUE_DEFER_ESCALATE_PASSES and not entry.get('notified') and reason != MAX_WORKERS_REASON:
+    if entry['passes'] >= ISSUE_DEFER_ESCALATE_PASSES and not entry.get('notified') and reason != MAX_WORKERS_REASON and not reason.startswith(HELD_ON_PURPOSE_REASONS):
         entry['notified'] = True
         notices.append(Urgent('%s #%d deferred %d passes in a row (%s): elon resolves it this wake' % (
             repo, number, entry['passes'], reason)))
-    if _is_dotfiles_repo(repo):
+    if hold_dotfiles and _is_dotfiles_repo(repo):
         state.setdefault('dotfiles_deferred', {})[str(number)] = now
     if persist_state:
         persist_state()
+
+
+def note_issue_skip(state, now, repo, number, reason, persist_state=None):
+    """Record why the scan did not start a ready issue, for elon-tick to print (#2260).
+
+    It does not feed the fill gap line or the dotfiles hold: the issue was skipped on purpose."""
+    defer_issue(state, now, repo, number, reason, [], [], [], persist_state, hold_dotfiles=False)
+
+
+def native_blocker_labels(issue, repo):
+    """Names of the open issues GitHub's own blocked-by link lists, or [] when it names none."""
+    out = []
+    nodes = (issue.get('blockedBy') or {}).get('nodes') if isinstance(issue.get('blockedBy'), dict) else None
+    for node in nodes or []:
+        if isinstance(node, dict) and (node.get('state') or '').upper() in ('', 'OPEN') and node.get('number'):
+            ref_repo = (node.get('repository') or {}).get('nameWithOwner') or repo
+            out.append(_blocker_label((ref_repo, int(node['number'])), repo))
+    return out
 
 
 def clear_issue_deferral(state, repo, number):
@@ -11075,6 +11095,18 @@ def _issue_scan_pass(
     def issue_already_claimed(repo, number):
         return number in issue_pending.get(repo, [])
 
+    def note_ineligible(repo, row):
+        # A hold label means not ready by design and records nothing. Every other silent skip records why (#2260).
+        labels = _issue_label_names(row)
+        if 'ready-for-agent' not in labels or labels & ISSUE_HOLD_LABELS:
+            return
+        native = native_blocker_labels(row, repo)
+        if native or issue_scan_blocked(row):
+            reason = 'blocked by %s' % (' '.join(native) or 'an open issue')
+        else:
+            reason = 'brief_lint: missing Acceptance'
+        note_issue_skip(state, now, repo, row['number'], reason, persist_state)
+
     started_at = state.setdefault('issue_scan_started_at', {})
 
     def started_is_stale(repo, number):
@@ -11112,13 +11144,16 @@ def _issue_scan_pass(
                     deferred.append('live_ref')  # only the fill gap line: a bundle waiting is not a stuck start (#2104)
                 continue
             if not issue_scan_eligible(row):
+                note_ineligible(repo, row)
                 continue
             if issue_already_claimed(repo, row['number']):
+                note_issue_skip(state, now, repo, row['number'], 'claimed', persist_state)
                 continue
             if repo not in listed:
                 listed[repo] = pr_fetch(repo)
             if open_pr_for_issue(listed[repo], row['number']):
                 log_bits.append('issue_open_pr=%d' % row['number'])
+                note_issue_skip(state, now, repo, row['number'], 'open_pr', persist_state)
                 continue
             restart = row['number'] in started.get(repo, [])
             if restart and listed[repo] is None:
@@ -11132,15 +11167,21 @@ def _issue_scan_pass(
                 # Not startable, so it leaves the ready count (#1788).
                 ready_queue_count -= 1
                 if open_blockers:
-                    log_bits.append('issue_blocked=%d:by=%s' % (
-                        row['number'], ','.join(_blocker_label(ref, repo) for ref in open_blockers)))
+                    names = ','.join(_blocker_label(ref, repo) for ref in open_blockers)
+                    log_bits.append('issue_blocked=%d:by=%s' % (row['number'], names))
+                    note_issue_skip(state, now, repo, row['number'], 'blocked by %s' % names.replace(',', ' '), persist_state)
                 if unknown_blockers:
-                    log_bits.append('issue_blocker_unknown=%d:by=%s' % (
-                        row['number'], ','.join(_blocker_label(ref, repo) for ref in unknown_blockers)))
+                    names = ','.join(_blocker_label(ref, repo) for ref in unknown_blockers)
+                    log_bits.append('issue_blocker_unknown=%d:by=%s' % (row['number'], names))
+                    if not open_blockers:
+                        note_issue_skip(state, now, repo, row['number'], 'blocker unreadable %s' % names.replace(',', ' '), persist_state)
                 continue
             updated = row.get('updatedAt') or ''
-            if park_is_active(state, park_id('issue', repo, row['number'], updated), config):
+            park_key = park_id('issue', repo, row['number'], updated)
+            if park_is_active(state, park_key, config):
                 log_bits.append('issue_parked=%d' % row['number'])
+                park_why = (state.get('parked', {}).get(park_key) or {}).get('reason')
+                note_issue_skip(state, now, repo, row['number'], 'parked %s' % park_why if park_why else 'parked', persist_state)
                 continue
             if overlap_hold(state, repo, row, listed[repo]):
                 # check-issue-overlap refused this brief against these PRs: no start time until either changes (#2062).
@@ -11259,6 +11300,7 @@ def _issue_scan_pass(
                 chosen = choose_pick(_call_pick(labelled[1], tier_name=labelled[2], is_sensitive=sensitive))
             if not chosen:
                 log_bits.append('issue_route_blocked=%d:%s' % (row['number'], labelled[1]))
+                note_issue_skip(state, now, repo, row['number'], 'no_route %s' % labelled[1], persist_state)
                 continue
             route = (labelled[0], chosen[0], chosen[1], chosen[2])
         elif sensitive:
@@ -11342,6 +11384,7 @@ def _issue_scan_pass(
                 if persist_state:
                     persist_state()
             log_bits.append(('issue_lint_stuck=%d' if already else 'issue_needs_triage=%d') % row['number'])
+            note_issue_skip(state, now, repo, row['number'], 'brief_lint: missing %s' % ' and '.join(missing), persist_state)
             continue
         if attempts:
             seen_gate = len(USAGE_GATE_REFUSALS)
@@ -11350,11 +11393,14 @@ def _issue_scan_pass(
                 gate_reason = one_line_reason(fresh[-1].get('reason') if fresh else 'unknown')
                 count_refused('usage_gate')
                 log_bits.append('issue_scan_gate=%s' % gate_reason)
+                for rest_repo, rest_row in candidates[index:]:
+                    note_issue_skip(state, now, rest_repo, rest_row['number'], 'usage_gate: %s' % gate_reason, persist_state)
                 break
         # PASS_HARD_END, not START_FINISH_BY: the notice, PR and scan steps before this use about 110 s, so no start
         # fit 140 s and the fleet filled at 0 or 1 per pass (#2009). Supply made the same change (#1889).
         if not start_fits_pass(start_cost(command)):
             log_bits.append('issue_start_budget=%d' % row['number'])
+            note_issue_skip(state, now, repo, row['number'], 'start_budget', persist_state)
             continue
         attempts += 1
         issue_pending.setdefault(repo, []).append(row['number'])

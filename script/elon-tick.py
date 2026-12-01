@@ -89,7 +89,7 @@ def gather(args, config):
         except Unreadable as e:
             entry['prs'] = e
         try:
-            entry['issues'] = gh_list('issue', repo, 'number,title,body,labels,comments,createdAt,blockedBy', ISSUE_LIMIT)
+            entry['issues'] = gh_list('issue', repo, 'number,title,body,labels,createdAt', ISSUE_LIMIT)
         except Unreadable as e:
             entry['issues'] = e
         snap['repos'][repo] = entry
@@ -614,32 +614,10 @@ def check_watch(snap):
     return out
 
 
-def unstarted_reason(snap, fw, repo, issue, queued):
-    """Why fleet-watch did not start a ready-for-agent issue this pass (#2260)."""
-    n = issue['number']
-    held = sorted(label_names(issue) & fw.ISSUE_HOLD_LABELS)
-    if held:
-        return 'hold label %s' % ', '.join(held)
-    opened = open_numbers(snap, repo) or set()
-    blocked = sorted({int(b) for r, b in blockers(issue.get('body')) if (not r or r == repo) and int(b) in opened})
-    if blocked or fw.issue_scan_blocked(issue):
-        return 'blocked by %s' % (', '.join('#%d' % b for b in blocked) or 'an open issue')
-    if n in open_pr_keys(snap, repo):
-        return 'an open PR already covers it'
-    texts = [issue.get('body') or ''] + [c.get('body') or '' for c in issue.get('comments') or [] if isinstance(c, dict)]
-    if not any(fw.issue_scan_has_acceptance(t) for t in texts):
-        return 'brief lint: no Acceptance section in the body or the brief comment (the brief also needs Allowed files and Grill approved)'
-    if queued:
-        deferred = ((snap['state'].get('issue_scan_deferred') or {}).get(repo) or {}).get(str(n)) \
-            if isinstance(snap['state'], dict) else None
-        if deferred and time.time() - float(deferred.get('at', 0)) <= fw.ISSUE_DEFER_GAP_SECONDS:
-            return 'deferred %s pass(es): %s' % (deferred.get('passes', 1), deferred.get('reason', 'unknown'))
-        return 'eligible, not started yet (host cap, usage gate or start budget; read ~/.orca/logs/fleet-watch.log)'
-    return 'not eligible for fleet-watch'
-
-
 def check_supply(snap):
-    """W3: live workers under work_order.target_workers. Say why each ready-for-agent issue was not started (#2260)."""
+    """W3: live workers under work_order.target_workers. Print fleet-watch's recorded reason per unstarted ready issue (#2260).
+
+    The tick works out no reason itself: fleet-watch writes issue_scan_deferred, this only reads it."""
     target = (snap['config'].get('work_order') or {}).get('target_workers')
     if isinstance(snap['workers'], Unreadable):
         return not_checked('W3', snap['workers'])
@@ -651,26 +629,40 @@ def check_supply(snap):
     note = '' if real is None or real == listed else ' (Orca lists %d)' % listed
     if isinstance(snap['tasks'], Unreadable):
         return not_checked('W3', snap['tasks'])
-    head = '[W3] underfill: %d live of %d target%s' % (live, target, note)
+    if isinstance(snap['state'], Unreadable):
+        return not_checked('W3', snap['state'])
     try:
         queue = ready_queue(snap)
         fw = fleet_watch()
     except Unreadable as e:
         return not_checked('W3', e)
-    queued = {(repo, issue['number']) for repo, issue in queue}
-    lines = []
+    head = '[W3] underfill: %d live of %d target%s' % (live, target, note)
     busy = live_numbers(snap)
+    book = snap['state'].get('issue_scan_deferred')
+    book = book if isinstance(book, dict) else {}
+    now = time.time()
+    lines, ready = [], 0
     for repo, entry in snap['repos'].items():
+        recorded = book.get(repo) if isinstance(book.get(repo), dict) else {}
         for issue in entry['issues']:
-            if 'ready-for-agent' not in label_names(issue):
+            n = issue['number']
+            labels = label_names(issue)
+            is_ready = 'ready-for-agent' in labels and not labels & fw.ISSUE_HOLD_LABELS
+            ready += is_ready
+            if (repo.split('/')[-1], n) in busy or ('', n) in busy:
                 continue
-            if (repo.split('/')[-1], issue['number']) in busy or ('', issue['number']) in busy:
-                continue
-            lines.append((repo, issue['number'], unstarted_reason(snap, fw, repo, issue, (repo, issue['number']) in queued)))
-    if not lines:
+            row = recorded.get(str(n))
+            fresh = isinstance(row, dict) and now - float(row.get('at') or 0) <= fw.ISSUE_DEFER_GAP_SECONDS
+            if fresh:
+                lines.append('%s#%d: %s' % (repo, n, row.get('reason') or 'unknown'))
+            elif is_ready:
+                lines.append('%s#%d: not examined by fleet-watch yet (no recorded reason)' % (repo, n))
+    if not ready:
         return [head + '; no ready-for-agent issue exists, run idle_seats_mean_grill (start architect-pm to brief or unblock issues)']
-    return [head + '; %d ready-for-agent issue(s) not started this pass (%s):\n' % (len(lines), next_issue_text(snap, queue))
-            + '\n'.join('     %s#%d: %s' % row for row in sorted(lines))]
+    if not lines:
+        return [head + '; every ready-for-agent issue has a live worker']
+    return [head + '; %d ready-for-agent issue(s) not started (%s):\n' % (len(lines), next_issue_text(snap, queue))
+            + '\n'.join('     ' + line for line in sorted(lines))]
 
 
 def check_queues(snap):

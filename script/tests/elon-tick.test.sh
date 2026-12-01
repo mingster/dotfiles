@@ -316,7 +316,7 @@ expect 'M3 mailbox unreadable' '[M3] NOT CHECKED: o/proj#40 mailbox: support-mai
 reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
 echo '[{"number":40,"title":"bug","body":"","labels":[]},{"number":44,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]' \
   > "$FX/gh-issue-o_proj.json"
-expect 'W3 under target with supply' '[W3] underfill: 1 live of 3 target; 1 ready-for-agent issue(s) not started this pass (next by the fleet-watch queue key: o/proj#44;'
+expect 'W3 under target with supply' '[W3] underfill: 1 live of 3 target; 1 ready-for-agent issue(s) not started (next by the fleet-watch queue key: o/proj#44;'
 
 # #2022: W3 prints the real count (a live agent with recent activity), not Orca's rows. Orca lists 1 live row here.
 reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
@@ -337,38 +337,44 @@ expect 'W3 falls back to Orca rows when the real count is unreadable' '[W3] unde
 reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
 expect 'W3 underfill with no ready issue' '[W3] underfill: 1 live of 3 target; no ready-for-agent issue exists, run idle_seats_mean_grill (start architect-pm'
 
-# #2260: each ready-for-agent issue not started gets its reason.
-reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
-cat > "$FX/gh-issue-o_proj.json" <<'JSON'
-[{"number":44,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]},
- {"number":45,"title":"no brief","body":"just words","labels":[{"name":"ready-for-agent"}]},
- {"number":46,"title":"blocked","body":"## Acceptance\n- x\nBlocked by: #45","labels":[{"name":"ready-for-agent"}]},
- {"number":47,"title":"held","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"},{"name":"blocked"}]}]
-JSON
-expect 'W3 reason: queued' 'o/proj#44: eligible, not started yet (host cap, usage gate or start budget'
-[[ $out == *'o/proj#45: brief lint: no Acceptance section in the body or the brief comment'* ]] || fail 'W3 reason: no brief'
-[[ $out == *'o/proj#46: blocked by #45'* ]] || fail 'W3 reason: blocked'
-[[ $out == *'o/proj#47: hold label blocked'* ]] || fail 'W3 reason: hold label'
-
-# #2260 review: a brief that lives in a comment is briefed, a native blockedBy link blocks, a fresh fleet-watch deferral is shown
-# and a stale one is not.
-reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
-cat > "$FX/gh-issue-o_proj.json" <<'JSON'
-[{"number":44,"title":"b","body":"words","comments":[{"body":"## Acceptance\n- x"}],"labels":[{"name":"ready-for-agent"}]},
- {"number":45,"title":"native","body":"## Acceptance\n- x","blockedBy":{"nodes":[{"number":9,"state":"OPEN"}]},"labels":[{"name":"ready-for-agent"}]},
- {"number":46,"title":"stale","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]
-JSON
-python3 - "$FX/home/.local/state/agent-team/fleet-watch.state.json" "$now" <<'PY'
+# #2260: elon-tick prints the reason fleet-watch recorded, and works none out itself. The reason text below exists only in the
+# fixture state file, so no elon-tick code can have produced it.
+set_deferred() { # <json of issue_scan_deferred.o/proj>
+  python3 - "$FX/home/.local/state/agent-team/fleet-watch.state.json" "$1" <<'PY'
 import json, sys
-p, now = sys.argv[1], int(sys.argv[2])
+p = sys.argv[1]
 d = json.load(open(p))
-d['issue_scan_deferred'] = {'o/proj': {'44': {'reason': 'refused: already delivered by merged PR 9', 'passes': 2, 'at': now - 60},
-                                       '46': {'reason': 'old reason', 'passes': 5, 'at': now - 86400 * 3}}}
+d['issue_scan_deferred'] = {'o/proj': json.loads(sys.argv[2])}
 json.dump(d, open(p, 'w'))
 PY
-expect 'W3 reason: fresh deferral' 'o/proj#44: deferred 2 pass(es): refused: already delivered by merged PR 9'
-[[ $out == *'o/proj#45: blocked by an open issue'* ]] || fail 'W3 reason: native blockedBy'
-[[ $out == *'o/proj#46: eligible, not started yet'* && $out != *'old reason'* ]] || fail 'W3 reason: stale deferral ignored'
+}
+reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
+cat > "$FX/gh-issue-o_proj.json" <<'JSON'
+[{"number":44,"title":"a","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]},
+ {"number":45,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]},
+ {"number":46,"title":"c","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]},
+ {"number":47,"title":"held","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"},{"name":"blocked"}]}]
+JSON
+set_deferred "{\"44\": {\"reason\": \"zz_recorded_by_fleet_watch\", \"passes\": 2, \"at\": $now}, \"46\": {\"reason\": \"old reason\", \"passes\": 5, \"at\": $((now - 86400))}}"
+expect 'W3 prints the recorded reason' 'o/proj#44: zz_recorded_by_fleet_watch'
+[[ $out == *'o/proj#45: not examined by fleet-watch yet (no recorded reason)'* ]] || fail 'W3 ready issue with no entry'
+[[ $out == *'o/proj#46: not examined by fleet-watch yet'* && $out != *'old reason'* ]] || fail 'W3 stale entry is not printed'
+[[ $out != *'o/proj#47'* ]] || fail 'W3 a hold label issue is not ready'
+
+# Ready issues that all have a live worker: no claim that none exists.
+reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
+m8
+echo '[{"number":44,"title":"a","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]' > "$FX/gh-issue-o_proj.json"
+expect 'W3 ready issue with a live worker' 'target (Orca lists 2); every ready-for-agent issue has a live worker'
+[[ $out != *'idle_seats_mean_grill'* ]] || fail 'W3 must not claim no ready issue exists'
+
+# Unreadable state is NOT CHECKED.
+reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
+rm -f "$FX/home/.local/state/agent-team/fleet-watch.state.json"; printf 'not json' > "$FX/home/.local/state/agent-team/fleet-watch.state.json"
+tick
+[[ $out == *'[W3] NOT CHECKED'* ]] || fail 'W3 unreadable state is NOT CHECKED'
+tests=$((tests + 1))
+
 reset; echo '[{"number":40,"title":"bug","body":"","labels":[{"name":"needs-triage"}]}]' > "$FX/gh-issue-o_proj.json"
 expect 'W4 triage queue' '[W4] o/proj has 1 needs-triage issue(s)'
 
