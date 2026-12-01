@@ -209,3 +209,18 @@ test("worker starts per merged PR by size", () => {
   expect([m.worker_starts_per_pr_m_median, m.worker_starts_per_pr_m_n]).toEqual(["2", "1"]); // no label counts as M
   expect([m.worker_starts_per_pr_l_median, m.worker_starts_per_pr_l_max, m.worker_starts_per_pr_l_n]).toEqual(["unknown", "unknown", "0"]); // no log row: not zero
 });
+
+test("size falls back to the closing issue label when the PR has none", () => {
+  const d: Data = {
+    now: "2026-11-09T12:00:00Z",
+    issues: [],
+    prs: [
+      { number: 1, title: "a", mergedAt: "2026-11-08T12:00:00Z", labels: [], firstChecksConclusion: null, closingIssue: { number: 7, readyAt: null, reopened: false, labels: ["size:S"] } },
+      { number: 2, title: "b", mergedAt: "2026-11-08T12:00:00Z", labels: ["size:L"], firstChecksConclusion: null, closingIssue: { number: 8, readyAt: null, reopened: false, labels: ["size:S"] } },
+    ],
+  };
+  const m = computeMetrics(d, 7, new Map(), new Map([[7, 2], [8, 4]]));
+  expect([m.worker_starts_per_pr_s_n, m.worker_starts_per_pr_s_max]).toEqual(["1", "2"]);
+  expect([m.worker_starts_per_pr_l_n, m.worker_starts_per_pr_l_max]).toEqual(["1", "4"]); // the PR label wins
+  expect(m.worker_starts_per_pr_m_n).toBe("0");
+});

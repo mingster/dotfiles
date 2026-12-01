@@ -31,7 +31,7 @@ export type Pr = {
   labels: string[];
   firstChecksConclusion: string | null;
   firstChecksAt?: string | null;
-  closingIssue: { number: number; readyAt: string | null; reopened: boolean } | null;
+  closingIssue: { number: number; readyAt: string | null; reopened: boolean; labels?: string[] } | null;
   builderAgent?: string;
   builderModel?: string;
   firstVerdict?: "PASS" | "PASS+NOTES" | "FAIL";
@@ -145,7 +145,8 @@ export function computeMetrics(
   for (const p of prs) {
     const n = p.closingIssue ? starts.get(p.closingIssue.number) : undefined;
     if (n === undefined) continue;
-    const size = p.labels.map((l) => l.match(/^size:([SML])$/i)?.[1].toUpperCase()).find(Boolean) ?? "M";
+    const sizeOf = (labels: string[]) => labels.map((l) => l.match(/^size:([SML])$/i)?.[1].toUpperCase()).find(Boolean);
+    const size = sizeOf(p.labels) ?? sizeOf(p.closingIssue?.labels ?? []) ?? "M"; // PR label, then issue label (as pr-review.sh)
     bySize[size].push(n);
   }
   for (const [size, v] of Object.entries(bySize)) {
@@ -200,6 +201,7 @@ const PR_QUERY = `query($q: String!) {
       commits(first: 1) { nodes { commit { checkSuites(first: 5, filterBy: { appId: 15368 }) { nodes {
         checkRuns(first: 20) { nodes { conclusion completedAt } } } } } } }
       closingIssuesReferences(first: 1) { nodes { number
+        labels(first: 20) { nodes { name } }
         timelineItems(itemTypes: [LABELED_EVENT, REOPENED_EVENT], first: 20) { nodes {
           __typename ... on LabeledEvent { createdAt label { name } } } } } }
     } }
@@ -216,7 +218,7 @@ type RawPr = {
   labels: { nodes: { name: string }[] };
   commits: { nodes: { commit: { checkSuites: { nodes: { checkRuns: { nodes: Run[] } }[] } } }[] };
   closingIssuesReferences: {
-    nodes: { number: number; timelineItems: { nodes: { __typename: string; createdAt?: string; label?: { name: string } }[] } }[];
+    nodes: { number: number; labels?: { nodes: { name: string }[] }; timelineItems: { nodes: { __typename: string; createdAt?: string; label?: { name: string } }[] } }[];
   };
 };
 
@@ -260,7 +262,7 @@ export function toPr(p: RawPr): Pr {
     firstChecksConclusion: conclusion,
     firstChecksAt,
     closingIssue: issue
-      ? { number: issue.number, readyAt: ready?.createdAt ?? null, reopened: events.some((e) => e.__typename === "ReopenedEvent") }
+      ? { number: issue.number, readyAt: ready?.createdAt ?? null, reopened: events.some((e) => e.__typename === "ReopenedEvent"), ...(issue.labels ? { labels: issue.labels.nodes.map((l) => l.name) } : {}) }
       : null,
     ...builderAndVerdict(p),
   };
