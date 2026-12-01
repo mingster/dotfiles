@@ -315,6 +315,12 @@ EOF
 )\" --outcome succeeded --task-id task_6 --dispatch-id ctx_six"
 oddb6="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreToolUse" "Bash" "$WDQB")"
 [ "$(decision "$oddb6")" = "deny" ] && ok "succeeded worker_done with an unsplittable body mentioning --outcome blocked is denied" || bad "unsplittable body skipped the review gate ($oddb6)"
+chain6="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreToolUse" "Bash" "echo --outcome blocked && $WD6")"
+[ "$(decision "$chain6")" = "deny" ] && ok "an --outcome blocked in an earlier chained command does not exempt worker_done" || bad "chained echo skipped the review gate ($chain6)"
+dup6="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreToolUse" "Bash" "${WD6/--outcome succeeded/--outcome blocked --outcome succeeded}")"
+[ "$(decision "$dup6")" = "deny" ] && ok "duplicate --outcome blocked --outcome succeeded is denied" || bad "duplicate outcome skipped the review gate ($dup6)"
+dupf6="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreToolUse" "Bash" "${WD6/--outcome succeeded/--outcome failed --outcome=failed}")"
+[ "$(decision "$dupf6")" = "allow" ] && ok "every --outcome failed still needs no Review" || bad "all-failed duplicate was denied ($dupf6)"
 for word in blocked failed; do
   body6="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreToolUse" "Bash" "${WD6/--body ok/--body \"see --outcome $word notes\"}")"
   [ "$(decision "$body6")" = "deny" ] && ok "succeeded worker_done mentioning --outcome $word in --body is still denied" || bad "--body text skipped the review gate for $word ($body6)"

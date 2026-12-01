@@ -166,19 +166,57 @@ def is_builder(transcript):
     return False
 
 
+WD_SEGMENT_RE = re.compile(r"\s*orca(?:-dev)?\s+orchestration\s+send\b.*--type(?:=|\s+)['\"]?worker_done\b", re.S)
+
+
+def shell_segments(cmd):
+    """The command split on &&, ||, ;, | and newlines outside quotes; the whole command when its quotes do not balance."""
+    segs, cur, quote, i = [], [], None, 0
+    while i < len(cmd):
+        c = cmd[i]
+        if quote:
+            if c == "\\" and quote == '"' and i + 1 < len(cmd):
+                cur.append(cmd[i:i + 2]); i += 2; continue
+            if c == quote:
+                quote = None
+        elif c == "\\" and i + 1 < len(cmd):
+            cur.append(cmd[i:i + 2]); i += 2; continue
+        elif c in "'\"":
+            quote = c
+        elif c in ";|\n" or cmd.startswith("&&", i):
+            segs.append("".join(cur)); cur = []
+            i += 2 if cmd.startswith(("&&", "||"), i) else 1
+            continue
+        cur.append(c); i += 1
+    segs.append("".join(cur))
+    return [cmd] if quote else segs
+
+
 def command_outcome(cmd):
-    """The --outcome flag value from the command's own arguments; text inside --body or --subject never counts."""
+    """The --outcome of the one worker_done command in cmd. "" (gate applies) unless it carries exactly one outcome or only failed ones."""
+    segs = [s for s in shell_segments(cmd) if WD_SEGMENT_RE.match(s)]
+    if len(segs) != 1:
+        return ""
+    seg = segs[0]
     try:
-        toks = shlex.split(cmd)
+        toks = shlex.split(seg)
     except ValueError:
         # shlex cannot read $( ... ) bodies with odd quotes. Only a failed report is honoured from the text, so blocked and succeeded are still checked.
-        return "failed" if re.search(r"--outcome(?:=|\s+)['\"]?failed\b", cmd) else ""
-    for i, t in enumerate(toks):
+        return "failed" if re.search(r"--outcome(?:=|\s+)['\"]?failed\b", seg) else ""
+    vals, i = [], 0
+    while i < len(toks):
+        t = toks[i]
+        if t in ("--body", "--subject"):
+            i += 2; continue
         if t == "--outcome":
-            return toks[i + 1] if i + 1 < len(toks) else ""
+            vals.append(toks[i + 1] if i + 1 < len(toks) else "")
+            i += 2; continue
         if t.startswith("--outcome="):
-            return t.split("=", 1)[1]
-    return ""
+            vals.append(t.split("=", 1)[1])
+        i += 1
+    if len(vals) == 1:
+        return vals[0]
+    return "failed" if vals and all(v == "failed" for v in vals) else ""
 
 
 def missing_review(cwd, outcome=""):
