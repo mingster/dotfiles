@@ -59,6 +59,7 @@ STATE = os.environ.get("USAGE_GATE_STATE", HOME + "/.claude/state/usage-gate")
 WEEK_MIN = 10080
 MAX_AGE = 15 * 60  # seconds; an older reading is no reading
 STATE_VERSION = 2  # a state file written before the day baseline rules below is recomputed
+ANTIGRAVITY_MIN_PACE = 5.0  # points per day to the pool reset under which an Antigravity start gets a pacing note
 MIN_DAYS = 0.25  # floor on days left, so a reset minutes away does not rank infinitely high
 ORCA = os.environ.get("USAGE_GATE_ORCA", "orca")
 NOT_GATED = ()
@@ -1018,7 +1019,7 @@ def antigravity_result(pools, ceiling, now, model=None, pool=None, reserve=0.0, 
     selected = pool or antigravity_pool(model or "gemini-3.8-flash")
     reading = pools.get(selected) if selected else None
     result = {"provider": "antigravity" + ("/" + pool if pool else ""),
-              "verdict": "unknown", "reason": "no reading", "policy": "ceiling only",
+              "verdict": "unknown", "reason": "no reading", "policy": "paced to the pool reset",
               "source": reading_source("antigravity"), "reading_age_min": None}
     result["reading_age_min"] = ((now - epoch(reading["observed_at"])) / 60
                                   if reading and epoch(reading.get("observed_at")) is not None else None)
@@ -1033,6 +1034,12 @@ def antigravity_result(pools, ceiling, now, model=None, pool=None, reserve=0.0, 
                   resets_local=local(reading["resets_at"]),
                   reading_age_min=round((now - epoch(reading["observed_at"])) / 60, 1))
     result.pop("reason")
+    room = max(ceiling - reading["pct"] - reserve, 0.0)
+    days = max((float(reading["resets_at"]) - now) / 86400, MIN_DAYS)
+    result["headroom"] = round(room, 1)
+    result["pace"] = round(room / days, 1)
+    if not blocked and result["pace"] < ANTIGRAVITY_MIN_PACE:
+        result["note"] = "pacing: prefer a lighter model"
     if blocked:
         result.update(reason="pool ceiling", blocked_until=reading["resets_at"],
                       blocked_until_local=local(reading["resets_at"]))
@@ -1235,6 +1242,8 @@ def table(rows):
     lines.append("cap% blocks automatic starts only (fleet-watch), never claude; other starts get a pacing note. "
                  "The ceiling plus reserve% blocks every start.")
     for r in rows:
+        if str(r["provider"]).startswith("antigravity/") and "pace" in r:
+            lines.append(f"pace of {r['provider']}: {r['pace']:g} pts/day to the pool reset ({r['resets_local']})")
         if "accounts" in r:
             lines.append(f"claude combined headroom: {r['headroom']:g} points across {r['accounts']} accounts, "
                          f"{r['pace']:g} pts/day to the weekly resets")
@@ -1515,7 +1524,8 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         excluded = (family(entry) not in verifiers if verifiers is not None
                     else avoid is not None and family(entry) == avoid)
         excluded_provider = entry["provider"] == avoid_provider
-        if entry["provider"] == "antigravity" and known is not None and entry["model"] not in known:
+        if (entry["provider"] == "antigravity" and known is not None and entry["model"] not in known
+                and antigravity_pool(entry["model"]) is None):
             eligible, row = False, {**row, "verdict": "model not recognized"}
         candidate = {**entry, "verdict": row["verdict"], "headroom": room,
                      "headroom_fraction": fraction, "headroom_per_day": pace(row, now),
@@ -1529,6 +1539,11 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     chosen = None
     if verifiers is not None:
         allowed.sort(key=lambda pair: (verifiers.index(family(pair[1])), pair[0]))
+    elif builder:
+        # Pace ranks builder picks only: an Antigravity pool under the minimum pace goes last among the allowed.
+        allowed.sort(key=lambda pair: (pair[1]["provider"] == "antigravity"
+                                       and pair[1]["headroom_per_day"] is not None
+                                       and pair[1]["headroom_per_day"] < ANTIGRAVITY_MIN_PACE, pair[0]))
     if allowed:
         chosen = allowed[0][1]
     if (role in ("qa-sdet", "reviewer") and avoid == "claude" and chosen is None
