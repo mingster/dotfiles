@@ -172,6 +172,48 @@ grep -q 'cannot clone, making a full copy' "$tmp/nocow.err" && ok || bad "the fu
 [ -w "$tmp/wtc/web/node_modules/pkg" ] && ok || bad "the copy is writable"
 [ -z "$(find "$tmp/wtc/web" -maxdepth 1 -name '.node_modules.store-tmp.*')" ] && ok || bad "no clone temp folder is left"
 
+# #2281: a read only temp tree (what an interrupted clone leaves) is removed.
+mkdir -p "$tmp/rotmp/a/b"; echo x > "$tmp/rotmp/a/b/f"; chmod -R a-w "$tmp/rotmp"
+nm_store_rm_tmp "$tmp/rotmp" && [ ! -e "$tmp/rotmp" ] && ok || bad "a read only temp tree is removed"
+
+# #2281: a TERM during the clone removes the temp folder. The fake cp copies, makes the copy read only, then signals.
+g "$tmp/repo" worktree add -q --detach "$tmp/wti"
+mkdir "$tmp/sig"
+cat > "$tmp/sig/cp" <<'STUB'
+#!/bin/sh
+/bin/cp "$@" || exit 1
+for last; do :; done
+case "$last" in *store-tmp*) chmod -R a-w "$last"; kill -TERM "$PPID" ;; esac
+STUB
+chmod +x "$tmp/sig/cp"
+rc=0; PATH="$tmp/sig:$PATH" bash -c '. "$1"; nm_store_link "$2"; echo survived' _ "$here/../lib/node-modules-store.sh" "$tmp/wti/web" \
+  >"$tmp/sig.out" 2>&1 || rc=$?
+[ "$rc" = 143 ] && ! grep -q survived "$tmp/sig.out" && ok || bad "a TERM during the clone stops the caller ($rc)"
+[ -z "$(find "$tmp/wti/web" -maxdepth 1 -name '.node_modules.store-tmp.*')" ] && ok || bad "an interrupted clone leaves no temp folder"
+
+# #2281: the caller's TERM trap is back, and runs, after a successful nm_store_link.
+g "$tmp/repo" worktree add -q --detach "$tmp/wtk"
+bash -c '. "$1"; trap "echo caller-term > \"$3\"; exit 0" TERM; nm_store_link "$2" || exit 1; kill -TERM $$; sleep 1' \
+  _ "$here/../lib/node-modules-store.sh" "$tmp/wtk/web" "$tmp/term.out" 2>/dev/null
+[ "$(stampof "$tmp/wtk/web")" = "repo-web/$key1" ] && [ "$(cat "$tmp/term.out" 2>/dev/null)" = caller-term ] && ok \
+  || bad "the caller's TERM trap runs after a successful link"
+
+# #2281: a failed stamp write (a folder already named like the stamp in the entry) returns 1, leaves no temp folder,
+# and leaves the worktree's node_modules as it was.
+g "$tmp/repo" worktree add -q --detach "$tmp/wtbad"
+echo locks > "$tmp/wtbad/web/bun.lock"
+keys=$(nm_store_key "$tmp/wtbad/web")
+NODE_MODULES_STORE="$tmp/store2" nm_store_link "$tmp/wtbad/web" 2>/dev/null # builds the entry for this key
+chmod u+w "$tmp/store2/repo-web/$keys/node_modules"; mkdir "$tmp/store2/repo-web/$keys/node_modules/.node-modules-store-key"
+rm -rf "$tmp/wtbad/web/node_modules"; mkdir "$tmp/wtbad/web/node_modules"; echo old > "$tmp/wtbad/web/node_modules/marker"
+echo repo-web/old > "$tmp/wtbad/web/node_modules/.node-modules-store-key"
+rc=0; NODE_MODULES_STORE="$tmp/store2" nm_store_link "$tmp/wtbad/web" 2>"$tmp/stamp.err" || rc=$?
+[ "$rc" != 0 ] && ok || bad "a failed stamp write returns non-zero"
+[ -z "$(find "$tmp/wtbad/web" -maxdepth 1 -name '.node_modules.store-tmp.*')" ] && ok || bad "a failed stamp write leaves no temp folder"
+[ "$(cat "$tmp/wtbad/web/node_modules/marker" 2>/dev/null)" = old ] && [ "$(stampof "$tmp/wtbad/web")" = repo-web/old ] && ok \
+  || bad "a failed stamp write leaves node_modules unchanged"
+grep -q 'could not write the stamp' "$tmp/stamp.err" && ok || bad "the failed stamp write is reported"
+
 # No lockfile: nothing is linked and the call succeeds.
 mkdir "$tmp/nolock"; echo '{}' > "$tmp/nolock/package.json"
 nm_store_link "$tmp/nolock" 2>/dev/null && [ ! -e "$tmp/nolock/node_modules" ] && ok || bad "no lockfile links nothing"

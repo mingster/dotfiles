@@ -1,0 +1,1 @@
+Make the node-modules store clone remove its read only .node_modules.store-tmp.* folder on failure or interrupt, restore the caller INT and TERM traps, refuse to place a clone whose stamp write failed, and make the finished worktree sweep delete such a folder (#2281).
