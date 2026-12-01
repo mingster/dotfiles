@@ -274,7 +274,7 @@ case11_table_driven_mapped_paths() {
   out=$(list_selector_output script/usage-gate.py script/usage-gate-hook.py)
   grep -Fq 'Fallback:' <<<"$out" && fail "case11 usage-gate pair must not fallback"
   count=$(script_tests_count_from_output <<<"$out")
-  [ "${count:-0}" -eq 4 ] || fail "case11 usage-gate pair want Script tests: 4 got ${count:-0}"
+  [ "${count:-0}" -eq 5 ] || fail "case11 usage-gate pair want Script tests: 5 got ${count:-0}"
 
   out=$(list_selector_output templates/agent-team/changelog.d/README.md templates/agent-team/bin/changelog-compile.sh)
   grep -Fq 'Fallback:' <<<"$out" && fail "case11 agent-team pair must not fallback"
