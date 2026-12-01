@@ -1,0 +1,1 @@
+Copilot CLI is a cross family reviewer and verifier (gpt-6-luna, then gpt-5.6-luna) in usage-gate.py, pr-review.sh, worker-startup.sh and fleet-watch, never a builder. setup-copilot.sh installs it and applies the team settings on every host.

@@ -44,6 +44,7 @@ case "$agent" in
   cursor) cli='agent (or cursor-agent)'; probe='command -v agent >/dev/null 2>&1 || command -v cursor-agent >/dev/null 2>&1' ;;
   grok) cli=grok; probe='command -v grok >/dev/null 2>&1' ;;
   antigravity) cli=agy; probe='command -v agy >/dev/null 2>&1' ;;
+  copilot) cli=copilot; probe='command -v copilot >/dev/null 2>&1' ;;
   *) echo "start-remote-worker: unsupported agent: $agent" >&2; exit 2 ;;
 esac
 terminal_args=(--environment "$environment" --json)

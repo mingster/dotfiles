@@ -1653,7 +1653,7 @@ WRAP_UP_STALE_LIMIT = 20 * 60
 WRAP_UP_STALE_LOG = 10 * 60
 STALL_IDLE_LIMIT_DEFAULT = 30 * 60
 VERIFIER_REWORK_IDLE_SECONDS = 60 * 60
-_AVOID_FAMILIES = {'claude', 'gpt', 'gemini', 'composer', 'grok'}
+_AVOID_FAMILIES = {'claude', 'gpt', 'gemini', 'composer', 'grok', 'mai', 'kimi'}
 STALL_RESTART_RECORD_TTL_DEFAULT = 24 * 3600
 PASS_FAIL_LIMIT = 4 * 60
 

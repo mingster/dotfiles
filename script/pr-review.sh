@@ -122,6 +122,34 @@ review_run_invoke() {
         "${effort[@]+"${effort[@]}"}" --permission-mode dontAsk --disable-web-search \
         --tools "read_file,grep,list_dir" --disallowed-tools "search_tool,use_tool")
       ;;
+    copilot)
+      # Read only: reads allowed, shell and writes denied, no questions. Always an explicit model: auto can pick a
+      # Claude model. Never --allow-all: a reviewer only reads.
+      local out errf status=0 gate_rc=0 gate_err
+      errf=$(mktemp)
+      out=$(cd "$REVIEW_RUN_WORKDIR" && copilot -p "$REVIEW_RUN_PROMPT" -s --no-ask-user --no-color \
+        --model "$REVIEW_RUN_MODEL" --allow-tool=read --deny-tool=shell --deny-tool=write 2>"$errf") || status=$?
+      printf '%s\n' "$out"
+      cat "$errf" >&2
+      # No verdict: the gate decides from the output whether Copilot is out of credit or the model is not offered to
+      # this login. Its exit status never does.
+      if ! grep -qE '^Review: (PASS|FAIL)$' <<<"$out"; then
+        gate_err=$("${gate:-$HOME/dotfiles/script/usage-gate.py}" exhausted --provider copilot --model "$REVIEW_RUN_MODEL" \
+          2>&1 >/dev/null <<<"$out"$'\n'"$(<"$errf")") || gate_rc=$?
+      else
+        gate_rc=1
+      fi
+      rm -f "$errf"
+      case "$gate_rc" in
+        0) return 75 ;;
+        1) [ "$status" -ne 75 ] || status=1 ;;
+        *)
+          printf 'could not block exhausted copilot: %s\n' "$gate_err" >&2
+          return 1
+          ;;
+      esac
+      return "$status"
+      ;;
     cursor)
       local agent_cmd=agent
       command -v agent >/dev/null 2>&1 || agent_cmd=cursor-agent

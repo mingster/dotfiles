@@ -16,6 +16,8 @@ Grok takes the Grok CLI (`--agent grok --model grok-4.7`): second for builders (
 
 `elon`, `architect-pm` and `secops-finops` never take Grok in any row.
 
+Copilot CLI (`--agent copilot --model gpt-6-luna`, fallback `gpt-5.6-luna`) is a reviewer and verifier on any fleet host that has it (owner 2026-12-01, #2237), after Antigravity and Grok in every row. Its family comes from the model id (gpt), never from the agent. It is never a builder: `worker-startup.sh` refuses it. An out of credit reply blocks it for an hour, an unavailable model blocks that model. Details: `docs/agents/copilot.md` in the dotfiles repo.
+
 User rule (2026-11-09): units that change only docs, or one small script (about 100 changed lines or less, one script plus its test, nothing touching money, sign in, hooks, merge or deploy gates), run on the Light tier. Everything else keeps its tier.
 
 ## Coordinator effort (user 2026-11-03)

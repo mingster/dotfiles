@@ -827,6 +827,49 @@ FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o REVIEW_USA
 [ "$(cat "$tmp/grok-run")" = "grok-4.7 high dontAsk" ] || fail "grok runs with the picked model and effort and never prompts"
 grep -qE "^Review: PASS head=$sha model=grok-4.7( patch=[^ ]+)?\$" "$tmp/posted" || fail "grok review posts the Review line with head and model"
 
+# #2237: the gate can pick copilot. The stub records its argv and delegates exhausted to the real gate.
+cat > "$tmp/copilot-usage-gate" <<F
+#!/usr/bin/env bash
+case "\$1" in
+  pick) echo "--agent copilot --model \${FAKE_COPILOT_PICK:-gpt-6-luna}" ;;
+  *) exec python3 "$root/script/usage-gate.py" "\$@" ;;
+esac
+F
+chmod +x "$tmp/copilot-usage-gate"
+cat > "$tmp/copilot" <<'F'
+#!/usr/bin/env bash
+echo "$*" > "$FAKE/copilot-argv"
+cat "$FAKE/answer"
+F
+chmod +x "$tmp/copilot"
+copilot_review() { # <pick model>
+  rm -f "$tmp/posted"
+  FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o REVIEW_USAGE_GATE="$tmp/copilot-usage-gate" AUTHOR_FAMILY=claude \
+    FAKE_COPILOT_PICK=$1 USAGE_GATE_COPILOT_BLOCK="$tmp/copilot-blocked.json" \
+    bash "$root/script/pr-review.sh" 7 "$sha" >"$tmp/copilot.out" 2>&1
+}
+printf 'Review: PASS\nok\n' > "$tmp/answer"
+copilot_review gpt-6-luna || { cat "$tmp/copilot.out"; fail "copilot review exits 0"; }
+grep -qE "^Review: PASS head=$sha model=gpt-6-luna( patch=[^ ]+)?\$" "$tmp/posted" || fail "copilot review posts model=gpt-6-luna"
+grep -q -- '--model gpt-6-luna' "$tmp/copilot-argv" || fail "copilot gets the picked model explicitly"
+grep -q -- '--deny-tool=shell' "$tmp/copilot-argv" && grep -q -- '--deny-tool=write' "$tmp/copilot-argv" || fail "copilot is read only"
+! grep -qE -- '--allow-all|--yolo' "$tmp/copilot-argv" || fail "copilot never gets allow-all"
+# A model this login is not offered is blocked alone and the reviewer is re-picked once.
+printf 'Execution failed: Model "gpt-6-luna" is not available.\n' > "$tmp/answer"
+rc=0
+copilot_review gpt-6-luna || rc=$?
+[ "$rc" -ne 0 ] && [ ! -e "$tmp/posted" ] || fail "an unavailable copilot model posts nothing (rc=$rc)"
+grep -q '"gpt-6-luna"' "$tmp/copilot-blocked.json" || fail "the unavailable model is recorded"
+rm -f "$tmp/copilot-blocked.json"
+# Out of credit: no verdict plus the credit text blocks copilot and re-picks once.
+printf 'Error: you are out of AI credits\n' > "$tmp/answer"
+rc=0
+copilot_review gpt-6-luna || rc=$?
+[ "$rc" -ne 0 ] && [ ! -e "$tmp/posted" ] || fail "an out of credit copilot posts nothing (rc=$rc)"
+[ -s "$tmp/copilot-blocked.json" ] || fail "an out of credit reply records the block"
+grep -q 'exhausted twice' "$tmp/copilot.out" || fail "the pool is re-picked once"
+rm -f "$tmp/copilot-blocked.json"
+
 # #2134: agy out of credits. These cases run the real usage-gate.py (a copy, so its bin/agy is the fixture).
 real="$tmp/real"
 mkdir -p "$real/script" "$real/bin" "$tmp/nops" "$tmp/ro"

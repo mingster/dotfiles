@@ -33,6 +33,7 @@
 # the 60 s wait marks the host, stops the dispatch, releases it on the remote host and here, puts the issue labels back, removes the
 # worktree it created and exits 10. The last stderr line is "agy-signin: host=<h> notify" or "... known". A failed mark does not
 # exit 10: it falls back to claude in process. Without the variable the in process fallback is unchanged.
+# --agent copilot is a reviewer and verifier start on any host with the Copilot CLI; a builder role on copilot is refused (#2237).
 # A verifier start (role qa-sdet or a Type: verify brief) on antigravity never swaps to claude: on a host signed out of agy it
 # exits 4 before the start, or undoes the start after the sign-in screen and exits 4 (#1966, agy_host_rule).
 set -euo pipefail
@@ -1123,6 +1124,7 @@ enforce_builder_provider() { # <title> <agent> <model> <override> <spec_file>
   [ "$role" = qa-sdet ] && return 0 # a verifier start never edits the issue labels (#1271)
   kind=$(role_class "$role") || die "cannot classify role $role"
   [ "$kind" = builder ] || return 0
+  [ "$agent" != copilot ] || die "refused: copilot is a reviewer and verifier, never a builder (#2237)"
   if builder_is_complex "$role" "$spec_file" "$title"; then
     strong=1
   elif [ "$agent" = claude ]; then
