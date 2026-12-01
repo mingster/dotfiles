@@ -557,6 +557,13 @@ out=$(lo_pick "$tmp/lo.json" "$tmp/light-brief.md" 2>/dev/null) || fail "a light
 [ "$(jq -r '.host' <<<"$out")" = host-light ] || fail "a light brief places on the light-only host: $out"
 out=$(lo_pick "$tmp/lo-none.json" "$tmp/heavy-brief.md" 2>/dev/null) || fail "no light_only_hosts key must change nothing: $out"
 [ "$(jq -r '.host' <<<"$out")" = host-light ] || fail "no light_only_hosts key keeps normal placement: $out"
+# #2232: heavy words count only in Task, Verify and Setup. Acceptance prose that names Playwright or an emulator is light.
+printf 'Worker role: fullstack-dev\n\n## Problem\nThe fix is about Playwright and the Android emulator.\n\n## Acceptance\n- Playwright regression and emulator coverage stay green.\n\n## Verify\nbash script/checks-local.sh 2>&1 | tail -20\n' >"$tmp/prose-light-brief.md"
+printf 'Worker role: fullstack-dev\n\n## Acceptance\n- The page renders.\n\n## Verify\nbunx playwright test\n' >"$tmp/verify-heavy-brief.md"
+out=$(lo_pick "$tmp/lo.json" "$tmp/prose-light-brief.md" 2>/dev/null) || fail "Acceptance prose naming Playwright and an emulator must stay light: $out"
+[ "$(jq -r '.host' <<<"$out")" = host-light ] || fail "a light brief with heavy words only in prose places on the light host: $out"
+ec=0; out=$(lo_pick "$tmp/lo.json" "$tmp/verify-heavy-brief.md" 2>"$tmp/lo.err") || ec=$?
+[ "$ec" = 1 ] || fail "a Verify that runs Playwright must be heavy and held on a light-only host (ec=$ec): $out"
 
 # #2139: a simulator brief (`Simulator: yes`) lands only on an ios_hosts host. Busy means no dispatch, never another host.
 cat >"$tmp/load-ios-free.sh" <<'EOS'
