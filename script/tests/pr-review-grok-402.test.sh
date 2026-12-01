@@ -128,10 +128,11 @@ F
 chmod +x "$tmp/orca"
 jq -n --argjson r "$(( $(date +%s) + 86400 * 3 ))" --arg w "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{seven_day:{used_percentage:20,resets_at:$r},_written_at:$w}' > "$real/state/claude-rate-limits.json"
 grok_file="$real/grok-exhausted.json"
+printf '{"until": 9999999999}' > "$tmp/no-copilot" # Copilot is unavailable here, so Grok's 402 leaves the Claude fallback (#2237)
 gate_env() {
   env USAGE_GATE_PRESETS="$real/presets.json" USAGE_GATE_PROJECT_PRESETS="" USAGE_GATE_ORCA="$tmp/orca" \
     USAGE_GATE_STATE="$real/state" USAGE_GATE_CONFIG="$real/script/usage-gate.config.json" \
-    USAGE_GATE_BANNER_FILE="$real/banner.json" USAGE_GATE_GROK_FILE="$grok_file" \
+    USAGE_GATE_BANNER_FILE="$real/banner.json" USAGE_GATE_GROK_FILE="$grok_file" USAGE_GATE_COPILOT_BLOCK="$tmp/no-copilot" \
     PATH="$tmp/nops:$tmp:$PATH" FAKE="$tmp" "$@"
 }
 gate="$real/script/usage-gate.py"
@@ -147,7 +148,7 @@ jq -e '.until > now and .until < now + 3700' "$grok_file" >/dev/null || fail "th
 gate_env "$gate" check --provider grok >"$tmp/o" 2>&1 && fail "check --provider grok is blocked while the record lasts"
 grep -q '"verdict": *"blocked"' "$tmp/o" || fail "check reports grok blocked ($(cat "$tmp/o"))"
 
-# pick: a blocked Grok is skipped for builders too, and no other family leaves the tagged Claude fallback.
+# pick: a blocked Grok is skipped for builders too, and with Copilot also unavailable no other family leaves the tagged Claude fallback.
 printf '{"roles":{"fullstack-dev":{"chain":[{"provider":"grok","model":"grok-4.7"},{"provider":"claude","model":"sonnet"}]}}}' > "$real/presets-b.json"
 picked=$(USAGE_GATE_PRESETS="$real/presets-b.json" gate_env "$gate" pick --role fullstack-dev 2>/dev/null || true)
 [[ "$picked" != *grok* ]] || fail "a live Grok record keeps Grok off the builder pick (got $picked)"
