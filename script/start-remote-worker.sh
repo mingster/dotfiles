@@ -8,6 +8,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck disable=SC1091
 . "$here/lib/pr-review-gates.sh"
+# shellcheck source=lib/worker-role.sh
+. "$here/lib/worker-role.sh"
 orca=${ORCA_CLI_COMMAND:-orca}
 usage='Usage: start-remote-worker.sh --on <environment> --agent <agent> [--worktree <selector>] [--model <model>] [--json] [other worker-start flags]
 Refused with exit 2: --terminal, --environment, --pairing-code.'
@@ -39,8 +41,8 @@ done
 if [ "$agent" = copilot ]; then
   [ "${#titles[@]}" -gt 0 ] || { echo 'start-remote-worker: refused: copilot needs a qa-sdet or reviewer --task-title' >&2; exit 2; }
   for title in "${titles[@]}"; do
-    case "$title" in
-      *'|qa-sdet' | *'|reviewer') ;;
+    case "$(role_from_title "$title")" in # the role parse worker-startup.sh uses
+      qa-sdet | reviewer) ;;
       *) echo 'start-remote-worker: refused: copilot is a reviewer and verifier, never a builder' >&2; exit 2 ;;
     esac
   done

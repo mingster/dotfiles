@@ -86,4 +86,11 @@ run_rw --title '#7|qa-sdet' --task-title '#1|fullstack-dev' && rw=started || rw=
 check "a remote copilot start refuses when any title names a builder" "$rw" 2
 run_rw --task-title '#1|fullstack-dev' --title '#7|qa-sdet' && rw=started || rw=$?
 check "the title order does not matter" "$rw" 2
+# start-remote-worker reads the role with the shared role_from_title, so it agrees with worker-startup.sh.
+run_rw --task-title '#1|fullstack-dev|qa-sdet' && rw=started || rw=$?
+check "a title whose role is a builder is refused even when it ends in qa-sdet" "$rw" 2
+run_rw --task-title 'junk|qa-sdet' && rw=started || rw=$?
+check "a title with no parseable role is refused" "$rw" 2
+run_rw --task-title 'qa-sdet - verify PR 9' || true
+check "the old '<role> - <job>' title for qa-sdet is not refused" "$(grep -c 'refused' "$tmp/rw.out")" 0
 exit "$fail"

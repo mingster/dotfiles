@@ -14,7 +14,7 @@ Which models a host can use depends on its login. Read the list with `copilot co
 
 ## Picks
 
-`usage-gate.py pick --role reviewer|qa-sdet` appends one copilot entry per configured model after Grok. The verifier table lists the copilot families last for every builder family, so Antigravity, then Grok, then Copilot. A host without the CLI is blocked. There is no usage API: an out of credit reply blocks Copilot for one hour (`usage-gate.py exhausted --provider copilot`), and a `Model "<id>" is not available` reply blocks only that model. The block file (`~/.claude/state/usage-gate/copilot-blocked.json`) fails closed: missing means no block, but one that exists and cannot be read or parsed blocks Copilot until it is fixed or removed.
+`usage-gate.py pick --role reviewer|qa-sdet` appends one copilot entry per configured model after Grok. The verifier table lists the copilot families last for every builder family, so Antigravity, then Grok, then Copilot. A host without the CLI is blocked. There is no usage API: an out of credit reply blocks Copilot for one hour (`usage-gate.py exhausted --provider copilot`), and a `Model "<id>" is not available` reply blocks only that model. The block file (`~/.claude/state/usage-gate/copilot-blocked.json`) fails closed: missing means no block, but one that exists and cannot be read or parsed blocks Copilot. The next out of credit or not available reply rewrites it as a valid one hour block.
 
 ## Cold review
 

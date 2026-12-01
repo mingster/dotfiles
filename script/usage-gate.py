@@ -1224,11 +1224,15 @@ def _copilot_blocks(path=None):
         return {"until": 0.0, "models": {}}
     except (OSError, ValueError) as exc:
         raise CopilotBlockUnreadable(f"{path}: {exc}") from exc
-    try:
-        return {"until": float(data.get("until") or 0),
-                "models": {str(m): float(v or 0) for m, v in (data.get("models") or {}).items()}}
-    except (AttributeError, TypeError, ValueError) as exc:
-        raise CopilotBlockUnreadable(f"{path}: malformed block file ({exc})") from exc
+    def epoch(value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise CopilotBlockUnreadable(f"{path}: malformed block file (not a time: {value!r})")
+        return float(value)
+
+    if not isinstance(data, dict) or not isinstance(data.get("models", {}), dict):
+        raise CopilotBlockUnreadable(f"{path}: malformed block file")
+    return {"until": epoch(data["until"]) if "until" in data else 0.0,
+            "models": {str(m): epoch(v) for m, v in data.get("models", {}).items()}}
 
 
 def record_copilot_exhausted(text, model=None, now=None, path=None):

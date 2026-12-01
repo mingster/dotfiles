@@ -165,12 +165,21 @@ class CopilotBlockFileFailsClosed(unittest.TestCase):
 
     def test_a_malformed_block_file_blocks_copilot(self):
         for body in ('{"until": 17', '[1, 2]', '{"until": "soon"}', '{"models": ["gpt-6-luna"]}',
-                     '{"models": {"gpt-6-luna": "later"}}'):
+                     '{"models": {"gpt-6-luna": "later"}}', '{"until": ""}', '{"until": []}', '{"until": false}',
+                     '{"until": NaN}', '{"until": Infinity}', '{"models": []}', '{"models": {"gpt-6-luna": null}}', 'null'):
             with self.subTest(body=body), tempfile.TemporaryDirectory() as t:
                 path = t + "/b.json"
                 with open(path, "w") as f:
                     f.write(body)
                 self.assertEqual(self.gate(path)["verdict"], "blocked")
+
+    def test_a_well_formed_file_with_absent_keys_is_no_block(self):
+        for body in ('{}', '{"models": {}}', '{"until": 0}'):
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as t:
+                path = t + "/b.json"
+                with open(path, "w") as f:
+                    f.write(body)
+                self.assertEqual(self.gate(path)["verdict"], "allowed")
 
     def test_recording_over_a_malformed_file_keeps_copilot_blocked(self):
         with tempfile.TemporaryDirectory() as t:
