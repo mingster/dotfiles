@@ -1,1 +1,2 @@
 worker-startup refuses a builder start on an agent other than the usage-gate pick (antigravity, grok, then claude), including a plain claude start. New `--sensitive` flag puts claude first for payments, wallet, ledger, sign-in and permissions, schema, or a unit antigravity failed twice.
+fleet-watch passes `--sensitive` to worker-startup when it starts a sensitive issue, so the start is not refused after the sensitive pick chose claude. model-routing.md now states the refusal rule and the flag.

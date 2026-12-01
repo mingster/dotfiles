@@ -1544,6 +1544,9 @@ if mode == "sonnet":
 if mode == "antigravity":
     print("--agent antigravity --model gemini-4-argon-medium")
     raise SystemExit(0)
+if mode == "sens-claude":
+    print("--agent claude --model sonnet --effort medium" if "--sensitive" in sys.argv else "--agent antigravity --model gemini-4-argon-medium")
+    raise SystemExit(0)
 if mode == "noagent":
     print("queue: no provider is free")
     raise SystemExit(0)
@@ -2740,6 +2743,44 @@ while IFS=$'\t' read -r label want title cspec cagent cmodel; do
   role_stamp_start "$label" "$want" --run run_x --spec "$cspec" --title "$title" --agent "$cagent" \
     --model "$cmodel" --from term_coord --name n1 --repo "path:$clean"
 done <"$fw_cmds"
+# #2131: a sensitive issue start from fleet-watch reaches worker-startup with --sensitive and is not refused.
+fw_sens="$tmp/fw-sens.txt"
+"$python3_real" - "$here/.." >"$fw_sens" <<'PY'
+import importlib.util, sys
+from pathlib import Path
+from unittest.mock import patch
+root = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(root / 'tests'))
+spec = importlib.util.spec_from_file_location('fleet_watch', root / 'fleet-watch.py')
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+from test_fleet_watch_park import REPO, issue_row, scan_config
+config = scan_config('/work/app')
+config['issue_scan'].update({'agent': 'claude', 'model': 'claude-sonnet-5-5-medium', 'role': 'fullstack-dev'})
+config['babysit'] = {'enabled': True, 'startup_script': '/x/worker-startup.sh', 'run': 'run_x',
+                     'from_terminal': 'term_coord', 'repo_roots': {REPO: '/work/app'}}
+repos = {'repos': [{'id': 'repo-1', 'path': '/work/app'}]}
+def fake_rpc(*a):
+    if a[:2] == ('repo', 'list'):
+        return repos
+    raise fw.OrcaReadError('unexpected')
+with patch.object(fw, 'rpc', side_effect=fake_rpc), patch.object(fw, 'pr_base_ref', return_value='main'):
+    for label, row in (('sensitive', dict(issue_row(21, 'x'), title='Fix the payments ledger rounding')), ('plain', issue_row(22, 'x'))):
+        cmd = fw.build_issue_start_command(config, REPO, row, None, None)
+        print('\t'.join([label, '1' if '--sensitive' in cmd else '0'] + [cmd[cmd.index(f) + 1] for f in ('--spec', '--title', '--agent', '--model')]))
+PY
+while IFS=$'\t' read -r label has cspec ctitle cagent cmodel; do
+  if [ "$label" = sensitive ]; then
+    [ "$has" = 1 ] && ok || bad "fleet-watch sensitive start command must carry --sensitive"
+    PICK_STUB_MODE=sens-claude route_run "$ctitle" "$cagent" "$cmodel" --sensitive
+    [ "$route_ec" = 0 ] && ok || bad "fleet-watch sensitive start is not refused (ec=$route_ec) $(cat "$tmp/route.err")"
+  else
+    [ "$has" = 0 ] && ok || bad "fleet-watch plain start command must not carry --sensitive"
+    PICK_STUB_MODE=sens-claude route_run "$ctitle" "$cagent" "$cmodel"
+    [ "$route_ec" = 1 ] && ok || bad "plain claude start is still refused while the pick is antigravity (ec=$route_ec)"
+  fi
+done <"$fw_sens"
+[ "$(wc -l <"$fw_sens" | tr -d ' ')" = 2 ] && ok || bad "fleet-watch built both sensitive probes ($(cat "$fw_sens"))"
 [ "$(wc -l <"$fw_cmds" | tr -d ' ')" = 5 ] && ok || bad "stamp: fleet-watch built all five commands ($(cat "$fw_cmds"))"
 
 # A same task retry sends no spec: the task's stored brief is the stamped copy from the first start.
