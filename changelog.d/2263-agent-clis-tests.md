@@ -1,0 +1,1 @@
+Fix the five red test_agent_clis tests: the fake vendor setup now has the bin/agy wrapper and a grok installer stub, and one new test proves an install that leaves agy or grok not runnable is still reported (#2263).

@@ -23,6 +23,9 @@ class AgentCliTests(unittest.TestCase):
         self.repo = self.home / 'dotfiles'
         (self.repo / 'script').mkdir(parents=True)
         (self.repo / 'arch/bin').mkdir(parents=True)
+        (self.repo / 'bin').mkdir()
+        shutil.copyfile(ROOT / 'bin' / 'agy', self.repo / 'bin' / 'agy')
+        (self.repo / 'bin' / 'agy').chmod(0o755)
         for name in ('install-agent-clis.sh', 'install_claude.sh'):
             shutil.copyfile(ROOT / 'script' / name, self.repo / 'script' / name)
         shutil.copyfile(ROOT / '.gitignore', self.repo / '.gitignore')
@@ -39,10 +42,19 @@ class AgentCliTests(unittest.TestCase):
         (self.bin / 'python3').symlink_to(sys.executable)
         (self.bin / 'curl').write_text('''#!/bin/bash
 case "$*" in
-  *claude.ai*) tool=claude ;; *antigravity.google*) tool=agy ;; *) exit 99 ;;
+  *claude.ai*) tool=claude dir=.local/bin ;; *antigravity.google*) tool=agy dir=.local/bin ;;
+  *x.ai*) tool=grok dir=.grok/bin ;; *) exit 99 ;;
 esac
 echo "$tool" >> "$HOME/vendor-log"
-printf 'printf "#!/bin/sh\\\\nexit 0\\\\n" > "$HOME/.local/bin/%s"\nchmod +x "$HOME/.local/bin/%s"\nprintf "\\\\n# vendor PATH\\\\n" >> "$HOME/.zshrc"\nprintf "# vendor PATH\\\\n" >> "$HOME/.profile"\nexit "${VENDOR_EXIT:-0}"\n' "$tool" "$tool"
+case " ${VENDOR_SKIP-} " in *" $tool "*) echo 'exit 0'; exit 0 ;; esac
+cat <<EOS
+mkdir -p "\\$HOME/$dir"
+printf '#!/bin/sh\\\\nexit 0\\\\n' > "\\$HOME/$dir/$tool"
+chmod +x "\\$HOME/$dir/$tool"
+printf '\\\\n# vendor PATH\\\\n' >> "\\$HOME/.zshrc"
+printf '# vendor PATH\\\\n' >> "\\$HOME/.profile"
+exit "\\${VENDOR_EXIT:-0}"
+EOS
 ''')
         for name in ('curl',):
             (self.bin / name).chmod(0o700)
@@ -66,15 +78,23 @@ printf 'printf "#!/bin/sh\\\\nexit 0\\\\n" > "$HOME/.local/bin/%s"\nchmod +x "$H
         original = self.rc.read_bytes()
         self.env['VENDOR_EXIT'] = '19'
         result = self.install()
-        self.assertEqual(result.returncode, 19, result.stderr)
+        # Each installer exits 19 but still left a runnable binary, so the run passes.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('installer failed', result.stderr)
         self.assertEqual(self.rc.read_bytes(), original)
+
+    def test_install_that_leaves_agy_or_grok_not_runnable_is_reported(self):
+        self.env['VENDOR_SKIP'] = 'agy grok'
+        result = self.install()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('not runnable after install: agy grok', result.stderr)
 
     def test_installs_once_and_ignores_vendor_binaries_through_legacy_symlink(self):
         for _ in range(2):
             result = self.install()
             self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.home / 'vendor-log').read_text().splitlines(),
-                         ['claude', 'agy'])
+                         ['claude', 'agy', 'grok'])
         for cli in ('claude', 'agent', 'cursor-agent', 'agy'):
             result = subprocess.run(['git', '-C', str(self.repo), 'check-ignore', 'arch/bin/' + cli],
                                     capture_output=True)
@@ -83,19 +103,18 @@ printf 'printf "#!/bin/sh\\\\nexit 0\\\\n" > "$HOME/.local/bin/%s"\nchmod +x "$H
                                 capture_output=True)
         self.assertEqual(result.returncode, 1)
 
-    def test_cursor_is_not_installed_and_missing_grok_is_reported_only(self):
+    def test_cursor_is_not_installed_and_grok_goes_to_grok_bin(self):
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("agent", (self.home / "vendor-log").read_text().splitlines())
-        self.assertIn("grok is missing", result.stdout)
-        self.assertFalse((self.home / ".local/bin/grok").exists())
+        self.assertTrue((self.home / ".grok/bin/grok").exists())
 
-    def test_present_grok_is_not_reported_missing(self):
+    def test_present_grok_is_not_reinstalled(self):
         (self.bin / "grok").write_text("#!/bin/sh\nexit 0\n")
         (self.bin / "grok").chmod(0o700)
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("grok is missing", result.stdout)
+        self.assertNotIn("grok", (self.home / "vendor-log").read_text().splitlines())
 
 
 if __name__ == '__main__':
