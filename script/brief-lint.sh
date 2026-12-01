@@ -18,6 +18,8 @@
 # 390x844 phone step. An explicit "Type: build" brief has a "Tests:" line naming test files.
 # A Verify line that runs bun test without --isolate or --parallel gets a "brief-lint: warning:" line on stderr, because
 # mock.module fakes leak between test files in one process. The exit code does not change (#1996).
+# A brief with a "Size: S" line whose Allowed files names more than 3 non-test files gets a "brief-lint: warning:" line
+# on stderr. Tests and changelog.d/ fragments do not count. The exit code does not change (#2246).
 # Usage: brief-lint.sh [--issue-body] <file> [<target-repo-dir>]   (-h and --help print this line; an unreadable file exits 2)
 set -euo pipefail
 
@@ -138,6 +140,10 @@ function note_allowed(text,    n, i, toks, t) {
     t = toks[i]
     sub(/^\.\//, "", t)
     if (t ~ /(^|\/)web\/src\/app(\/|$)/ || t ~ /(^|\/)components(\/|$)/) ui_brief = 1
+    if (t ~ /(\/|\.[A-Za-z0-9]+$)/ && t !~ /(^|\/)changelog\.d\// && t !~ /(^|\/)tests?\// && t !~ /\.(test|spec)\.|_test\.|_spec\./ && !(t in size_files)) {
+      size_files[t] = 1
+      nfiles++
+    }
   }
 }
 
@@ -205,6 +211,9 @@ function harvest_searches(line,    rest, chunk, bare) {
 }
 /(Refs|Closes|Fixes|Resolves):?[[:space:]]+[A-Za-z0-9_.\/-]*#[0-9]+/ {
   has_refs = 1
+}
+/^(\*\*)?Size:(\*\*)?[[:space:]]*S([^A-Za-z0-9_]|$)/ {
+  size_s = 1
 }
 # Bold labels from the triage Agent Brief template: **Acceptance criteria:**, **Out of scope:**.
 /^\*\*[^*]+:\*\*/ {
@@ -284,6 +293,7 @@ END {
   if (is_builder && ui_brief && !has_phone) { print "brief-lint: UI brief needs a 390x844 phone check step"; rc = 1 }
   if (type_count == 1 && brief_type == "build" && !has_tests) { print "brief-lint: build brief needs a Tests: line naming test files"; rc = 1 }
   if (bun_test_plain) print "brief-lint: warning: Verify runs bun test without --isolate or --parallel, so mock.module fakes leak between test files; add --isolate" > "/dev/stderr"
+  if (size_s && nfiles > 3) print "brief-lint: warning: Size S brief names " nfiles " non-test files in Allowed files; size:S fits at most 3 plus tests and a changelog fragment (docs/agents/labels.md)" > "/dev/stderr"
   exit rc
 }
 ' "$file" || lint_rc=$?
