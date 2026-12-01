@@ -27,6 +27,7 @@ jobs:
         uses: oven-sh/setup-bun@v2
 
       - name: Run changed script tests
+        timeout-minutes: 30
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_BEFORE_SHA: ${{ github.event.before }}
