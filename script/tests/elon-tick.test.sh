@@ -316,28 +316,39 @@ expect 'M3 mailbox unreadable' '[M3] NOT CHECKED: o/proj#40 mailbox: support-mai
 reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
 echo '[{"number":40,"title":"bug","body":"","labels":[]},{"number":44,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]' \
   > "$FX/gh-issue-o_proj.json"
-expect 'W3 under target with supply' '[W3] 1 of 3 workers live and 1 ready issue(s); check fleet-watch is starting them (next by the fleet-watch queue key: o/proj#44;'
+expect 'W3 under target with supply' '[W3] underfill: 1 live of 3 target; 1 ready-for-agent issue(s) not started this pass (next by the fleet-watch queue key: o/proj#44;'
 
 # #2022: W3 prints the real count (a live agent with recent activity), not Orca's rows. Orca lists 1 live row here.
 reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
 echo '[{"number":40,"title":"bug","body":"","labels":[]},{"number":44,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]' \
   > "$FX/gh-issue-o_proj.json"
 echo 2 > "$FX/real"
-expect 'W3 prints the real count' '[W3] 2 of 3 workers live (Orca lists 1) and 1 ready issue(s)'
+expect 'W3 prints the real count' '[W3] underfill: 2 live of 3 target (Orca lists 1)'
 
 reset; echo 0 > "$FX/real"
 echo '[{"number":44,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]' > "$FX/gh-issue-o_proj.json"
-expect 'W3 real count below Orca rows' '[W3] 0 of 1 workers live (Orca lists 1) and 1 ready issue(s)'
+expect 'W3 real count below Orca rows' '[W3] underfill: 0 live of 1 target (Orca lists 1)'
 
 reset; touch "$FX/real.fail"; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
 echo '[{"number":44,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]' > "$FX/gh-issue-o_proj.json"
-expect 'W3 falls back to Orca rows when the real count is unreadable' '[W3] 1 of 3 workers live and 1 ready issue(s)'
+expect 'W3 falls back to Orca rows when the real count is unreadable' '[W3] underfill: 1 live of 3 target;'
 
-# #2212: only approved work fills a seat. Free seats and no ready issue is not an action, and nothing asks for a planner.
+# #2260: free seats and no ready issue says so and points to idle_seats_mean_grill.
 reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
-tick; [[ $out == "OK nothing to do" && $rc -eq 0 ]] || fail 'W3 free seats with no ready issue ask for nothing'
-[[ $out != *supply* ]] || fail 'W3 never asks for a supply planner'
-tests=$((tests + 1))
+expect 'W3 underfill with no ready issue' '[W3] underfill: 1 live of 3 target; no ready-for-agent issue exists, run idle_seats_mean_grill (start architect-pm'
+
+# #2260: each ready-for-agent issue not started gets its reason.
+reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
+cat > "$FX/gh-issue-o_proj.json" <<'JSON'
+[{"number":44,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]},
+ {"number":45,"title":"no brief","body":"just words","labels":[{"name":"ready-for-agent"}]},
+ {"number":46,"title":"blocked","body":"## Acceptance\n- x\nBlocked by: #45","labels":[{"name":"ready-for-agent"}]},
+ {"number":47,"title":"held","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"},{"name":"blocked"}]}]
+JSON
+expect 'W3 reason: queued' 'o/proj#44: eligible, not started yet (host cap, usage gate or start budget'
+[[ $out == *'o/proj#45: brief lint: no brief sections (missing Acceptance, Allowed files, Grill approved)'* ]] || fail 'W3 reason: no brief'
+[[ $out == *'o/proj#46: blocked by #45'* ]] || fail 'W3 reason: blocked'
+[[ $out == *'o/proj#47: hold label blocked'* ]] || fail 'W3 reason: hold label'
 
 reset; echo '[{"number":40,"title":"bug","body":"","labels":[{"name":"needs-triage"}]}]' > "$FX/gh-issue-o_proj.json"
 expect 'W4 triage queue' '[W4] o/proj has 1 needs-triage issue(s)'
