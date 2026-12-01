@@ -14,7 +14,7 @@ user message introduces a new `--dispatch-id ctx_<id2>`. Past STOP turns, denies
 tool except reading and the `orca` commands a worker needs to send worker_done or ask.
 Exit 0 always; anything it cannot parse is let through.
 """
-import json, os, re, subprocess, sys
+import json, os, re, shlex, subprocess, sys
 
 WARN, STOP = 120, 200
 WORKSPACES = os.path.realpath(os.path.expanduser("~/orca/workspaces"))
@@ -166,6 +166,20 @@ def is_builder(transcript):
     return False
 
 
+def command_outcome(cmd):
+    """The --outcome flag value from the command's own arguments; text inside --body or --subject never counts."""
+    try:
+        toks = shlex.split(cmd)
+    except ValueError:
+        return ""
+    for i, t in enumerate(toks):
+        if t == "--outcome":
+            return toks[i + 1] if i + 1 < len(toks) else ""
+        if t.startswith("--outcome="):
+            return t.split("=", 1)[1]
+    return ""
+
+
 def missing_review(cwd, outcome=""):
     """The check script's message when this worktree's PR head has no `Review: PASS head=<sha>`, else ''.
     A missing script, a timeout or any other failure lets the worker_done through (#1675)."""
@@ -298,9 +312,9 @@ def main():
                     "permissionDecisionReason": "You have unread orchestration messages. Handle them, then send worker_done again, "
                     "or Orca opens a 'New messages' follow-up dispatch on your finished terminal.\n" + body}}))
                 return
-            if not re.search(r"--outcome(?:=|\s+)['\"]?failed\b", cmd) and is_builder(transcript):
-                m = re.search(r"--outcome(?:=|\s+)['\"]?([A-Za-z_-]+)", cmd)
-                why = missing_review(cwd, m.group(1) if m else "")
+            outcome = command_outcome(cmd)
+            if outcome != "failed" and is_builder(transcript):
+                why = missing_review(cwd, outcome)
                 if why:
                     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                         "permissionDecisionReason": why}}))

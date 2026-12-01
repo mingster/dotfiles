@@ -301,6 +301,12 @@ failed6="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreTool
 [ "$(decision "$failed6")" = "allow" ] && ok "--outcome failed needs no Review" || bad "failed outcome was denied ($failed6)"
 blocked6="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreToolUse" "Bash" "${WD6/succeeded/blocked}")"
 [ "$(decision "$blocked6")" = "allow" ] && ok "--outcome blocked needs no Review (outcome reaches check-builder-review)" || bad "blocked outcome was denied ($blocked6)"
+blocked6b="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreToolUse" "Bash" "${WD6/--outcome succeeded/--outcome=blocked}")"
+[ "$(decision "$blocked6b")" = "allow" ] && ok "--outcome=blocked needs no Review" || bad "--outcome=blocked was denied ($blocked6b)"
+for word in blocked failed; do
+  body6="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreToolUse" "Bash" "${WD6/--body ok/--body \"see --outcome $word notes\"}")"
+  [ "$(decision "$body6")" = "deny" ] && ok "succeeded worker_done mentioning --outcome $word in --body is still denied" || bad "--body text skipped the review gate for $word ($body6)"
+done
 printf '{"number":9,"headRefOid":"%s","comments":[{"body":"Review: PASS head=%s model=sonnet"}]}' "$HEAD6" "$HEAD6" >"$FAKE_PR_JSON"
 pass6="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreToolUse" "Bash" "$WD6")"
 [ "$(decision "$pass6")" = "allow" ] && ok "worker_done with Review: PASS at the head is allowed" || bad "worker_done with a Review was denied ($pass6)"
