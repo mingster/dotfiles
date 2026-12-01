@@ -1015,7 +1015,7 @@ def last_good(provider, now, ceiling):
     return {**old, "pct": pct, "resets_at": resets}, age, usable
 
 
-def antigravity_result(pools, ceiling, now, model=None, pool=None, reserve=0.0, running=None):
+def antigravity_result(pools, ceiling, now, model=None, pool=None, reserve=0.0, running=None, auto=False):
     selected = pool or antigravity_pool(model or "gemini-3.8-flash")
     reading = pools.get(selected) if selected else None
     result = {"provider": "antigravity" + ("/" + pool if pool else ""),
@@ -1039,6 +1039,11 @@ def antigravity_result(pools, ceiling, now, model=None, pool=None, reserve=0.0, 
     result["headroom"] = round(room, 1)
     result["pace"] = round(room / days, 1)
     if not blocked and result["pace"] < ANTIGRAVITY_MIN_PACE:
+        if auto:
+            blocked_until = min(next_midnight(now), reading["resets_at"])
+            result.update(verdict="blocked", reason="daily pace", blocked_until=blocked_until,
+                          blocked_until_local=local(blocked_until))
+            return result
         result["note"] = "pacing: prefer a lighter model"
     if blocked:
         result.update(reason="pool ceiling", blocked_until=reading["resets_at"],
@@ -1077,7 +1082,8 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
         pools = READERS[provider]() or {}
         now = time.time() if live_clock else now
         running, points = running_reserve(provider, per_worker) if pools else (None, 0.0)
-        return antigravity_result(pools, ceiling, now, model=model, reserve=points, running=running)
+        return antigravity_result(pools, ceiling, now, model=model, reserve=points, running=running,
+                                auto=auto)
     today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
     midnight = local_midnight(now)
     path = f"{STATE}/{provider}.json"
