@@ -68,4 +68,9 @@ check "the worker is started on copilot with the picked model" "$(tr '\n' ' ' <"
 bash "$here/start-remote-worker.sh" --on remote-host --agent copilot --model gpt-6-luna --task-title '#1|fullstack-dev' >"$tmp/rw.out" 2>&1 && rw=started || rw=$?
 check "a remote builder start on copilot is refused with exit 2" "$rw" 2
 check "the remote refusal names the rule" "$(grep -c 'never a builder' "$tmp/rw.out")" 1
+bash "$here/start-remote-worker.sh" --on remote-host --agent copilot --model gpt-6-luna --title '#1|fullstack-dev' >"$tmp/rw.out" 2>&1 && rw=started || rw=$?
+check "--title is read like --task-title: a builder title is refused" "$rw" 2
+run_rw() { ORCA_CLI_COMMAND="$tmp/orca" ORCA_LOG="$tmp/orca.log" USAGE_GATE_CLI="$tmp/gate.py" bash "$here/start-remote-worker.sh" --on remote-host --agent copilot --model gpt-6-luna "$@" >"$tmp/rw.out" 2>&1; }
+run_rw --title '#7|qa-sdet' || true
+check "a verifier --title is not refused as a builder" "$(grep -c 'never a builder' "$tmp/rw.out")" 0
 exit "$fail"
