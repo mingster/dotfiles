@@ -132,6 +132,12 @@ nm_store_clone() { # <entry node_modules> <dest>: a copy on write clone, or a fu
   find "$2" -type d ! -perm -u+w -exec chmod u+w {} +
 }
 
+nm_store_rm_tmp() { # <tmp folder>: a clone temp folder copies the store's read only folders, so make it writable first (#2281)
+  [ -e "$1" ] || [ -L "$1" ] || return 0
+  chmod -R u+w "$1" 2>/dev/null
+  rm -rf "$1"
+}
+
 nm_store_link() { # [--relink-real] <package dir>
   local relink_real=0 dir key project root projdir entry target nm stamp lock rc retired tmpnm
   if [ "${1:-}" = --relink-real ]; then relink_real=1; shift; fi
@@ -172,18 +178,21 @@ nm_store_link() { # [--relink-real] <package dir>
   # node_modules is a clone of the entry, not a link: Turbopack's next build cannot resolve packages through a link
   # that points outside the project. A clone shares the entry's disk blocks until a file changes.
   tmpnm="$dir/.node_modules.store-tmp.$$"
-  nm_store_clone "$target" "$tmpnm" || { [ ! -e "$tmpnm" ] || { chmod -R u+w "$tmpnm"; rm -rf "$tmpnm"; }; return 1; }
+  # An interrupt during the clone or the move must not leave the read only temp tree behind (#2281).
+  trap 'nm_store_rm_tmp "$tmpnm"; trap - INT TERM; exit 130' INT TERM
+  nm_store_clone "$target" "$tmpnm" || { nm_store_rm_tmp "$tmpnm"; trap - INT TERM; return 1; }
   printf '%s\n' "$project/$key" > "$tmpnm/.node-modules-store-key"
   if [ -L "$nm" ]; then
     rm -f "$nm"
   elif [ -d "$nm" ]; then
-    mkdir -p "$root/retired" || return 1
-    retired=$(mktemp -d "$root/retired/$project-$(date +%Y%m%d%H%M%S).XXXXXX") || return 1
+    mkdir -p "$root/retired" || { nm_store_rm_tmp "$tmpnm"; trap - INT TERM; return 1; }
+    retired=$(mktemp -d "$root/retired/$project-$(date +%Y%m%d%H%M%S).XXXXXX") || { nm_store_rm_tmp "$tmpnm"; trap - INT TERM; return 1; }
     retired="$retired/node_modules"
-    mv "$nm" "$retired" || return 1
+    mv "$nm" "$retired" || { nm_store_rm_tmp "$tmpnm"; trap - INT TERM; return 1; }
     echo "node-modules-store: moved the old node_modules of $dir to $retired" >&2
   fi
-  mv "$tmpnm" "$nm" || return 1
+  mv "$tmpnm" "$nm" || { nm_store_rm_tmp "$tmpnm"; trap - INT TERM; return 1; }
+  trap - INT TERM
   echo "node-modules-store: cloned $target into $nm" >&2
   nm_store_exclude "$dir" || return 1
   # A failed postinstall removes the clone it just made (never the entry), so the next run clones and tries again.

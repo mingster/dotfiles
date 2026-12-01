@@ -172,6 +172,24 @@ grep -q 'cannot clone, making a full copy' "$tmp/nocow.err" && ok || bad "the fu
 [ -w "$tmp/wtc/web/node_modules/pkg" ] && ok || bad "the copy is writable"
 [ -z "$(find "$tmp/wtc/web" -maxdepth 1 -name '.node_modules.store-tmp.*')" ] && ok || bad "no clone temp folder is left"
 
+# A read only tmp tree (an interrupted clone) is removed by the helper (#2281).
+mkdir -p "$tmp/rotmp/a/b"; echo x > "$tmp/rotmp/a/b/f"; chmod -R a-w "$tmp/rotmp"
+nm_store_rm_tmp "$tmp/rotmp" && [ ! -e "$tmp/rotmp" ] && ok || bad "a read only tmp tree is removed"
+
+# An interrupt during the clone removes the read only temp folder (the fake cp copies, locks the copy, then signals).
+g "$tmp/repo" worktree add -q --detach "$tmp/wti"
+echo locki > "$tmp/wti/web/bun.lock"
+mkdir "$tmp/slow"
+cat > "$tmp/slow/cp" <<'STUB'
+#!/bin/sh
+/bin/cp "$@" || exit 1
+for last; do :; done
+case "$last" in *store-tmp*) chmod -R a-w "$last"; /bin/kill -TERM "$PPID"; sleep 5 ;; esac
+STUB
+chmod +x "$tmp/slow/cp"
+( PATH="$tmp/slow:$PATH" bash -c '. "$1"; nm_store_link "$2"' _ "$here/../lib/node-modules-store.sh" "$tmp/wti/web" ) >/dev/null 2>&1
+[ -z "$(find "$tmp/wti/web" -maxdepth 1 -name '.node_modules.store-tmp.*')" ] && ok || bad "an interrupted clone leaves no tmp folder"
+
 # No lockfile: nothing is linked and the call succeeds.
 mkdir "$tmp/nolock"; echo '{}' > "$tmp/nolock/package.json"
 nm_store_link "$tmp/nolock" 2>/dev/null && [ ! -e "$tmp/nolock/node_modules" ] && ok || bad "no lockfile links nothing"
