@@ -1,0 +1,1 @@
+- fleet-watch: a live `ready` Claude worker whose screen shows no turn for 5 minutes gets its brief once more, and is released (issue back to `ready-for-agent`, one Urgent line) only if its screen still shows no turn 15 minutes after the resend (#2137).

@@ -1,0 +1,9 @@
+ ▐▛███▛█   Claude Code v2.1.332
+▝▜██████▀  Opus 5.5 with medium effort · Claude Ultra
+ ▝▝   ▝▝   ~/orca/workspaces/dotfiles/issue-2137-c · /rc
+                                                                                              ✔ Update installed · Restart to update
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [Opus 5.5] ~/orca/workspaces/dotfiles/issue-2137-c | ctx: 0% | niteking: 2
+  paste again to expand
