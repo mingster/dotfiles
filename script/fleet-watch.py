@@ -1544,7 +1544,7 @@ def alerts(config, state, now, messages, workers, waiter_alive, lead_alive=None)
 
 _PR_LIST_FIELDS = (
     'number,state,isDraft,headRefOid,headRefName,baseRefOid,mergeable,mergeStateStatus,'
-    'reviewDecision,files,labels,comments,statusCheckRollup,mergeCommit,body,updatedAt'
+    'reviewDecision,files,labels,comments,statusCheckRollup,mergeCommit,body,updatedAt,createdAt'
 )
 
 
@@ -5557,12 +5557,33 @@ def issue_scan_route(issue):
 
 def issue_label_names(repo, number, run=subprocess.run):
     """An issue's label names, or [] when gh fails."""
+    return issue_label_names_or_none(repo, number, run) or []
+
+
+def issue_label_names_or_none(repo, number, run=subprocess.run):
+    """An issue's label names ([] for none), or None when gh fails, so unknown stays apart from unlabeled (#2244)."""
     try:
         proc = run(['gh', 'issue', 'view', str(number), '--repo', repo, '--json', 'labels',
                     '--jq', '.labels[].name'], capture_output=True, text=True, timeout=30, check=False)
     except (subprocess.SubprocessError, OSError):
-        return []
-    return proc.stdout.split() if proc.returncode == 0 else []
+        return None
+    return proc.stdout.split() if proc.returncode == 0 else None
+
+
+_SIZE_ORDER = ('S', 'M', 'L')
+
+
+def pr_budget_size(repo, pr_row, labels_of=None):
+    """S, M or L from the PR's closing issues (the largest when it closes several; no size label is M), or '' when an
+    issue's labels cannot be read. A PR that closes no issue is M (#2244, owner decision 2026-12-01)."""
+    numbers = sorted({int(n) for n in _CLOSING_REF.findall(pr_row.get('body') or '')})
+    sizes = []
+    for number in numbers:
+        names = (labels_of or issue_label_names_or_none)(repo, number)
+        if names is None:
+            return ''
+        sizes.append(next((size for size in ('S', 'L') if 'size:' + size in names), 'M'))
+    return max(sizes, key=_SIZE_ORDER.index) if sizes else 'M'
 
 
 _CLOSING_REF = re.compile(r'(?i)\b(?:closes|fixes|resolves)\s+#(\d+)\b')
@@ -10372,8 +10393,9 @@ def open_handoff_pass(state, now, workers, pr_of, closed_issues_of, escalate):
     return notices
 
 
-def handoff_escalation_sender(config, rpc_call=None):
-    """escalate(text) for open_handoff_pass: one `orchestration send --type escalation` to the configured run."""
+def handoff_escalation_sender(config, rpc_call=None, subject='handoff waiting for a start'):
+    """escalate(text) for open_handoff_pass and stage_budget_pass: one `orchestration send --type escalation` to the
+    configured run."""
     def escalate(text):
         runs = config_runs(config)
         run_id = (runs[0].get('id') or '') if runs else ''
@@ -10382,13 +10404,176 @@ def handoff_escalation_sender(config, rpc_call=None):
             return False
         try:
             (rpc_call or rpc)('orchestration', 'send', '--to', 'run:%s' % run_id, '--run', run_id, '--from', sender,
-                              '--type', 'escalation', '--subject', 'handoff waiting for a start', '--body', text)
+                              '--type', 'escalation', '--subject', subject, '--body', text)
         except SEND_ERRORS as error:
             log_send_failed('run:%s' % run_id, error)
             return False
         log_send_ok()
         return True
     return escalate
+
+
+# Stage budgets in minutes per size (#2244, owner decision 2026-12-01). An issue with no size label is M.
+STAGE_BUDGET_MINUTES = {
+    'S': {'Build': 15, 'Review': 5, 'Verify': 7, 'Merge': 3, 'Total': 30},
+    'M': {'Build': 25, 'Review': 6, 'Verify': 10, 'Merge': 4, 'Total': 45},
+    'L': {'Build': 35, 'Review': 8, 'Verify': 12, 'Merge': 5, 'Total': 60},
+}
+_STAGES = ('Build', 'Review', 'Verify', 'Merge')
+
+
+def _receipt_at(pr, label, head):
+    """Epoch of the newest PASS receipt of label at head, else None."""
+    comments = [c for c in (pr.get('comments') or []) if isinstance(c, dict)]
+    if rs.newest_receipt_kind(comments, label, head) != 'PASS':
+        return None
+    return _iso_epoch((rs.newest_comment_receipt(comments, label, head) or {}).get('createdAt'))
+
+
+def _checks_green_at(pr, head):
+    """When the head checks went green: the Checks PASS receipt, else the last head check to complete. None if unknown."""
+    at = _receipt_at(pr, 'Checks', head)
+    if at is not None:
+        return at
+    done = [_iso_epoch(c.get('completedAt')) for c in pr.get('statusCheckRollup') or []
+            if isinstance(c, dict) and _is_head_check(c)]
+    done = [d for d in done if d is not None]
+    return max(done) if done else None
+
+
+def builder_started_at(pr_row, started_rows):
+    """Earliest logged start of a builder dispatch titled `#<issue>|` for an issue the PR closes, else None."""
+    issues = set(_CLOSING_REF.findall(pr_row.get('body') or ''))
+    starts = []
+    for row in (started_rows or {}).values():
+        title = str(row.get('title') or '')
+        match = _NEW_TITLE_RE.match(title)
+        if match and match.group(1) in issues and not _worker_titled_verifier({'_task_title': title}) \
+                and isinstance(row.get('started'), (int, float)):
+            starts.append(float(row['started']))
+    return min(starts) if starts else None
+
+
+def pr_stage_clock(entry, pr, now):
+    """(stage, started) for an open PR from its receipts at the current head, updating entry's head and round.
+
+    Build runs from builder dispatch to checks green; Review to Review PASS; Verify to Verdict PASS; Merge to merged.
+    A new head after the PR reached Review is a rework round: Review restarts at the head's first sighting and Verify at
+    its Review PASS, while the Total keeps its start."""
+    head = pr.get('headRefOid') or ''
+    if entry.get('head') != head:
+        if entry.get('head') and entry.get('reached') in ('Review', 'Verify', 'Merge'):
+            entry['round'] = int(entry.get('round') or 0) + 1
+        entry['head'], entry['head_at'], entry['reached'] = head, now, 'Build'
+    verdict_at = _receipt_at(pr, 'Verdict', head)
+    review_at = _receipt_at(pr, 'Review', head) if review_passed_at_head(pr) else None
+    if verdict_at is not None:
+        stage, started = 'Merge', verdict_at
+    elif review_at is not None:
+        stage, started = 'Verify', review_at
+    elif entry.get('round'):
+        stage, started = 'Review', entry['head_at']
+    else:
+        green_at = _checks_green_at(pr, head) if head_checks_status(pr) == 'SUCCESS' else None
+        stage, started = ('Review', green_at) if green_at is not None else ('Build', entry['start'])
+    if _STAGES.index(stage) > _STAGES.index(entry.get('reached') or 'Build'):
+        entry['reached'] = stage
+    return stage, started
+
+
+def _stage_cause(stage, pr, entry, workers, repo):
+    """The likely cause named in an escalation."""
+    if head_checks_status(pr) == 'FAILURE':
+        return 'Checks FAIL'
+    if stage == 'Verify':
+        return 'verifier running long' if live_verifier_for_pr(pr, workers, repo=repo) else 'no verifier start'
+    if stage == 'Review':
+        return 'rework round %d' % entry['round'] if entry.get('round') else 'no reviewer'
+    if stage == 'Merge':
+        return 'not shipped after Verdict PASS'
+    return 'checks not green'
+
+
+def pr_owner_handle(workers, pr_row):
+    """The terminal of a live non verifier worker that owns the PR (pr_has_owner_worker's match), else ''."""
+    for w in workers or ():
+        if isinstance(w, dict) and worker_terminal_handle(w) and pr_has_owner_worker([w], pr_row):
+            return worker_terminal_handle(w)
+    return ''
+
+
+def stage_budget_pass(state, now, repo, prs, workers, size_of, nudge, escalate, started_rows=None):
+    """Track each open PR's stage against its size budget (#2244).
+
+    First pass a stage (or the Total) is over its budget: one nudge to the owner worker. At twice the budget: one
+    escalation to the coordinator naming the likely cause; a failed send falls back to an Urgent line. Every PR over
+    budget gets one digest line per pass. prs is the repo's open PR list; None (not fetched) keeps the state as is.
+    Returns notices."""
+    if not isinstance(prs, list):
+        return []
+    book = state.setdefault('stage_budget', {}).setdefault(repo, {})
+    open_rows = {str(r.get('number')): r for r in prs if isinstance(r, dict) and r.get('number')
+                 and str(r.get('state') or 'OPEN').upper() == 'OPEN'}
+    for key in [k for k in book if k not in open_rows]:
+        del book[key]  # merged or closed
+    notices = []
+    for key, pr in open_rows.items():
+        if pass_deadline_reached():
+            break
+        if pr.get('isDraft') or pr_has_label(pr, 'needs-elon'):
+            continue
+        entry = book.setdefault(key, {})
+        start = builder_started_at(pr, started_rows)
+        created = _iso_epoch(pr.get('createdAt'))
+        candidates = [t for t in (entry.get('start'), start, created) if isinstance(t, (int, float))]
+        if not candidates:
+            continue
+        entry['start'] = min(candidates)  # a later worker for the same issue never moves the Total start
+        size = entry.get('size')
+        if size not in STAGE_BUDGET_MINUTES:
+            size = size_of(repo, pr)
+            if size in STAGE_BUDGET_MINUTES:
+                entry['size'] = size  # unknown is never cached
+        budget = STAGE_BUDGET_MINUTES.get(size) or STAGE_BUDGET_MINUTES['M']
+        stage, started = pr_stage_clock(entry, pr, now)
+        head = entry['head']
+        sent = entry.setdefault('sent', {})
+        over = []
+        for name, since, sent_key in ((stage, started, '%s|%s' % (stage, head if stage != 'Build' else '')),
+                                      ('Total', entry['start'], 'Total')):
+            minutes = int((now - since) // 60)
+            limit = budget[name]
+            if minutes <= limit:
+                continue
+            over.append('%s %d of %d min' % (name, minutes, limit))
+            if minutes >= 2 * limit and sent.get(sent_key) != 'escalated':
+                sent[sent_key] = 'escalated'
+                text = 'stage budget: %s #%s %s %d min, twice its %d min budget (size %s): %s' % (
+                    repo, key, name, minutes, limit, size or 'M', _stage_cause(stage, pr, entry, workers, repo))
+                if not escalate(text):
+                    notices.append(Urgent(text))
+            elif not sent.get(sent_key):
+                sent[sent_key] = 'nudged'
+                handle = pr_owner_handle(workers, pr)
+                if handle:
+                    nudge(handle, 'fleet-watch: %s #%s is over its %s budget: %d of %d min (size %s). Finish this stage '
+                                  'or say what blocks it.' % (repo, key, name, minutes, limit, size or 'M'))
+        if over:
+            notices.append(Relisted('over budget %s #%s (size %s, %s): %s' % (
+                repo, key, size or 'M?', stage, '; '.join(over)), 'stage_budget|%s#%s' % (repo, key)))
+    return notices
+
+
+def stage_budget_nudger(rpc_call=None):
+    """nudge(handle, text) for stage_budget_pass: one terminal send to the owner worker. Returns whether it went out."""
+    def nudge(handle, text):
+        try:
+            (rpc_call or rpc)('terminal', 'send', '--terminal', handle, '--text', text, '--enter')
+        except SEND_ERRORS as error:
+            log_send_failed(handle, error)
+            return False
+        return True
+    return nudge
 
 
 def fill_gap_notice(config, now, workers, log_bits, deferred):
@@ -12942,6 +13127,27 @@ def _main():
                 return []
 
         notices += run_phase('open_handoffs', open_handoffs, [])
+
+        def stage_budgets():
+            out = []
+            try:
+                started_rows = worker_durations().read()
+            except Exception as error:
+                print('fleet-watch: stage budget start times skipped: %s' % (repr(error),), file=sys.stderr)
+                started_rows = {}
+            nudge = stage_budget_nudger()
+            escalate = handoff_escalation_sender(config, subject='stage over budget')
+            for repo in babysit_repos(config):
+                try:
+                    if repo not in open_prs_cache:
+                        open_prs_cache[repo] = fetch_open_prs(repo)
+                    out += stage_budget_pass(state, now, repo, open_prs_cache[repo], workers,
+                                             lambda r, pr: pr_budget_size(r, pr), nudge, escalate, started_rows)
+                except Exception as error:
+                    print('fleet-watch: stage budget check skipped for %s: %s' % (repo, repr(error)), file=sys.stderr)
+            return out
+
+        notices += run_phase('stage_budget', stage_budgets, [])
     status = work_order_status_notice(config, state, now, workers, _PASS.started if _PASS is not None else 0)
     if status:
         notices.append(status)

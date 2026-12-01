@@ -1,0 +1,1 @@
+fleet-watch tracks each open PR's stage (Build, Review, Verify, Merge, Total) against its size budget, nudges the owner once when a stage runs over, escalates once at twice the budget with the likely cause, and lists every PR over budget in the digest. `team-audit-metrics.ts` reports per stage medians and the budget hit rate for S, M and L (#2244).

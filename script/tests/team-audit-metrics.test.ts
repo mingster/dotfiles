@@ -2,7 +2,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { computeMetrics, median, parseDispatches, percentile, toPr, type Data } from "../team-audit-metrics";
+import { computeMetrics, median, parseDispatches, passTimes, percentile, sizeOf, toPr, type Data } from "../team-audit-metrics";
 
 const dir = import.meta.dir;
 const script = join(dir, "..", "team-audit-metrics.ts");
@@ -76,7 +76,9 @@ test("without a dispatch log build reads unknown", () => {
 test("GraphQL nodes map to the fixture shape", () => {
   const raw = JSON.parse(readFileSync(join(dir, "fixtures", "team-audit-graphql.json"), "utf8"));
   const prs = raw.data.search.nodes.filter((p: { number?: number }) => p.number).map(toPr);
-  expect(prs).toEqual(data.prs);
+  // The stage budget fields (#2244) are checked in their own tests; the fixture predates them.
+  const base = prs.map(({ createdAt: _c, size: _s, reviewPassAt: _r, verdictPassAt: _v, ...rest }: Record<string, unknown>) => rest);
+  expect(base).toEqual(data.prs);
 });
 
 test("missing data reads unknown, never zero", () => {
@@ -189,4 +191,33 @@ test("cli --json prints an object", () => {
 test("cli without --repo or --fixture is a usage error", () => {
   const r = Bun.spawnSync(["bun", script]);
   expect(r.exitCode).toBe(2);
+});
+
+test("stage budget medians and the hit rate per size (#2244)", () => {
+  const at = (m: number) => new Date(Date.parse("2026-11-30T00:00:00Z") + m * 60000).toISOString();
+  const pr = (n: number, size: "S" | "M" | "L", total: number) => ({
+    number: n, title: `t${n}`, labels: [], firstChecksConclusion: "success", closingIssue: null, size,
+    createdAt: at(0), firstChecksAt: at(10), reviewPassAt: at(14), verdictPassAt: at(20), mergedAt: at(total),
+  });
+  const m = computeMetrics({ now: at(200), prs: [pr(1, "S", 25), pr(2, "S", 40), pr(3, "L", 50), pr(4, "M", 22)], issues: [] });
+  expect(m.median_budget_build_minutes).toBe("10");
+  expect(m.median_budget_review_minutes).toBe("4");
+  expect(m.median_budget_verify_minutes).toBe("6");
+  expect(m.median_budget_merge_minutes).toBe("12.5");
+  expect(m.median_budget_total_minutes_n).toBe("4");
+  expect(m.budget_hit_rate_S).toBe("0.5/2");
+  expect(m.budget_hit_rate_M).toBe("1/1");
+  expect(m.budget_hit_rate_L).toBe("1/1");
+});
+
+test("pass times take the Review PASS before the first Verdict PASS; no size label is M", () => {
+  const c = (createdAt: string, body: string) => ({ createdAt, body });
+  expect(passTimes([
+    c("2026-11-30T00:05:00Z", "Review: PASS head=a model=x"),
+    c("2026-11-30T00:09:00Z", "Verdict: FAIL head=a"),
+    c("2026-11-30T00:20:00Z", "Review: PASS head=b model=x"),
+    c("2026-11-30T00:30:00Z", "Verdict: PASS head=b"),
+    c("2026-11-30T00:40:00Z", "Review: PASS head=c model=x"),
+  ])).toEqual({ reviewPassAt: "2026-11-30T00:20:00Z", verdictPassAt: "2026-11-30T00:30:00Z" });
+  expect([sizeOf(["size:S"]), sizeOf(["bug"]), sizeOf(["size:L"])]).toEqual(["S", "M", "L"]);
 });

@@ -19,6 +19,11 @@
 // earliest row per issue counts). Stages per merged PR: queue is ready-for-agent to dispatch,
 // build is dispatch to the first Checks result on the PR's first commit, merge is that result to
 // merge. A PR is fully verified when all four timestamps exist and run in order.
+// Stage budgets (#2244): per merged PR, build is dispatch (else PR open) to the first Checks result,
+// review is that result to the first Review PASS, verify is the Review PASS before the first Verdict
+// PASS to that Verdict, merge is the Verdict to merge, total is dispatch (else PR open) to merge.
+// budget_hit_rate_<S|M|L> is the share of PRs whose total fits the size's Total budget (30, 45, 60;
+// the closing issue's size label, none is M), written rate/n.
 import { readFileSync } from "node:fs";
 
 export type Pr = {
@@ -32,7 +37,13 @@ export type Pr = {
   builderAgent?: string;
   builderModel?: string;
   firstVerdict?: "PASS" | "PASS+NOTES" | "FAIL";
+  createdAt?: string;
+  size?: "S" | "M" | "L";
+  reviewPassAt?: string | null;
+  verdictPassAt?: string | null;
 };
+
+export const TOTAL_BUDGET_MINUTES = { S: 30, M: 45, L: 60 } as const;
 export type Issue = { number: number; createdAt: string; labels: string[] };
 export type Data = { now: string; prs: Pr[]; issues: Issue[] };
 
@@ -132,6 +143,34 @@ export function computeMetrics(data: Data, days = 7, dispatches: Map<number, str
     out[`max_stage_${stage}_minutes`] = num(v.length ? Math.max(...v) : null);
     out[`stage_${stage}_verified`] = String(samples[stage].filter((x) => x.verified).length);
   }
+
+  const budget: Record<string, number[]> = { build: [], review: [], verify: [], merge: [], total: [] };
+  const hits = { S: { hit: 0, total: 0 }, M: { hit: 0, total: 0 }, L: { hit: 0, total: 0 } };
+  for (const p of prs) {
+    const dispatched = p.closingIssue ? dispatches.get(p.closingIssue.number) : undefined;
+    const start = dispatched ?? p.createdAt ?? null;
+    const stage = {
+      build: minutes(start, p.firstChecksAt),
+      review: minutes(p.firstChecksAt, p.reviewPassAt),
+      verify: minutes(p.reviewPassAt, p.verdictPassAt),
+      merge: minutes(p.verdictPassAt, p.mergedAt),
+      total: minutes(start, p.mergedAt),
+    };
+    for (const [k, v] of Object.entries(stage)) if (v !== null) budget[k].push(v);
+    if (stage.total !== null) {
+      const size = p.size ?? "M";
+      hits[size].total += 1;
+      if (stage.total <= TOTAL_BUDGET_MINUTES[size]) hits[size].hit += 1;
+    }
+  }
+  for (const [stage, v] of Object.entries(budget)) {
+    out[`median_budget_${stage}_minutes`] = num(median(v));
+    out[`median_budget_${stage}_minutes_n`] = String(v.length);
+  }
+  for (const size of ["S", "M", "L"] as const) {
+    const row = hits[size];
+    out[`budget_hit_rate_${size}`] = `${rate(row.hit, row.total)}/${row.total}`;
+  }
   return out;
 }
 
@@ -158,12 +197,12 @@ function gh(args: string[]): unknown {
 const PR_QUERY = `query($q: String!) {
   search(query: $q, type: ISSUE, first: 100) {
     nodes { ... on PullRequest {
-      number title mergedAt body
+      number title mergedAt createdAt body
       comments(first: 100) { nodes { createdAt body } }
       labels(first: 10) { nodes { name } }
       commits(first: 1) { nodes { commit { checkSuites(first: 5, filterBy: { appId: 15368 }) { nodes {
         checkRuns(first: 20) { nodes { conclusion completedAt } } } } } } }
-      closingIssuesReferences(first: 1) { nodes { number
+      closingIssuesReferences(first: 1) { nodes { number labels(first: 20) { nodes { name } }
         timelineItems(itemTypes: [LABELED_EVENT, REOPENED_EVENT], first: 20) { nodes {
           __typename ... on LabeledEvent { createdAt label { name } } } } } }
     } }
@@ -175,14 +214,31 @@ type RawPr = {
   number: number;
   title: string;
   mergedAt: string;
+  createdAt?: string;
   body?: string | null;
   comments?: { nodes: { createdAt: string; body: string | null }[] };
   labels: { nodes: { name: string }[] };
   commits: { nodes: { commit: { checkSuites: { nodes: { checkRuns: { nodes: Run[] } }[] } } }[] };
   closingIssuesReferences: {
-    nodes: { number: number; timelineItems: { nodes: { __typename: string; createdAt?: string; label?: { name: string } }[] } }[];
+    nodes: { number: number; labels?: { nodes: { name: string }[] }; timelineItems: { nodes: { __typename: string; createdAt?: string; label?: { name: string } }[] } }[];
   };
 };
+
+// The first Verdict PASS, and the newest Review PASS at or before it (or the first Review PASS when no Verdict passed).
+export function passTimes(comments: { createdAt: string; body: string | null }[]): Pick<Pr, "reviewPassAt" | "verdictPassAt"> {
+  const sorted = [...comments].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+  const first = (c: { body: string | null }) => (c.body ?? "").split("\n")[0];
+  const verdict = sorted.find((c) => /^Verdict: PASS(\+NOTES)?\b/.test(first(c)));
+  const reviews = sorted.filter((c) => /^Review: PASS\b/.test(first(c)));
+  const review = verdict
+    ? reviews.filter((c) => Date.parse(c.createdAt) <= Date.parse(verdict.createdAt)).at(-1)
+    : reviews[0];
+  return { reviewPassAt: review?.createdAt ?? null, verdictPassAt: verdict?.createdAt ?? null };
+}
+
+export function sizeOf(labels: string[]): "S" | "M" | "L" {
+  return labels.includes("size:S") ? "S" : labels.includes("size:L") ? "L" : "M";
+}
 
 function builderAndVerdict(p: RawPr): Partial<Pr> {
   const matches = [...(p.body ?? "").matchAll(/^Builder:\s*agent=(\S+)\s+model=(\S+)/gm)];
@@ -226,6 +282,9 @@ export function toPr(p: RawPr): Pr {
     closingIssue: issue
       ? { number: issue.number, readyAt: ready?.createdAt ?? null, reopened: events.some((e) => e.__typename === "ReopenedEvent") }
       : null,
+    createdAt: p.createdAt,
+    size: sizeOf(issue?.labels?.nodes.map((l) => l.name) ?? []),
+    ...passTimes(p.comments?.nodes ?? []),
     ...builderAndVerdict(p),
   };
 }
