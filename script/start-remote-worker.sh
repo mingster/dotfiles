@@ -13,7 +13,7 @@ usage='Usage: start-remote-worker.sh --on <environment> --agent <agent> [--workt
 Refused with exit 2: --terminal, --environment, --pairing-code.'
 case "${1:-}" in -h|--help) printf '%s\n' "$usage"; exit 0 ;; esac
 args=("$@")
-environment='' agent='' worktree='' model=''
+environment='' agent='' worktree='' model='' task_title=''
 while [ $# -gt 0 ]; do
   case "$1" in
     --on|--agent|--worktree|--model)
@@ -27,12 +27,20 @@ while [ $# -gt 0 ]; do
     --terminal|--environment|--pairing-code)
       echo "start-remote-worker: refused alternate placement or existing terminal: $1" >&2; exit 2 ;;
     --json) shift ;;
+    --task-title) [ $# -ge 2 ] || { echo 'start-remote-worker: --task-title needs a value' >&2; exit 2; }; task_title=$2; shift 2 ;;
     *) [ $# -ge 2 ] || { echo "start-remote-worker: $1 needs a value" >&2; exit 2; }; shift 2 ;;
   esac
 done
 [ -n "$environment" ] && [ -n "$agent" ] || {
   echo 'start-remote-worker: need --on <environment> --agent <agent>' >&2; exit 2;
 }
+# Copilot is a reviewer and verifier only (#2237): a title that is not a qa-sdet or reviewer start is refused here too.
+if [ "$agent" = copilot ]; then
+  case "$task_title" in
+    *'|qa-sdet' | *'|reviewer') ;;
+    *) echo 'start-remote-worker: refused: copilot is a reviewer and verifier, never a builder' >&2; exit 2 ;;
+  esac
+fi
 # A host signed out of agy cannot start antigravity: refuse before any Orca call (#1966).
 if [ "$agent" = antigravity ] && ! python3 "$here/agy-signin.py" usable --agent "$agent" --host "$environment"; then
   echo "start-remote-worker: refused: $environment is not signed in to agy" >&2; exit 4

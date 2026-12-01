@@ -124,6 +124,12 @@ class CopilotExhaustion(unittest.TestCase):
             self.assertEqual(ug.main(["exhausted", "--provider", "copilot", "--model", "gpt-6-luna"]), 0)
             self.assertTrue(os.path.exists(t + "/b.json"))
 
+    def test_a_block_that_cannot_be_written_exits_two_not_one(self):
+        with mock.patch.object(ug, "record_copilot_exhausted", side_effect=OSError("disk full")), \
+                mock.patch.object(sys, "stdin", io.StringIO("out of AI credits")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ug.main(["exhausted", "--provider", "copilot", "--model", "gpt-6-luna"]), 2)
+
     def test_the_committed_config_names_a_non_claude_model(self):
         with open(os.path.join(HERE, "..", "usage-gate.config.json")) as f:
             models = json.load(f)["copilot"]["models"]

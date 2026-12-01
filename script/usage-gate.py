@@ -1672,7 +1672,11 @@ def main(argv=None):
         return 0 if pool else 1
     if a.cmd == "exhausted" and a.provider == "copilot":
         # stdin: the copilot output. 0 blocked copilot for one cooldown, 1 it was no out of credit reply.
-        blocked = record_copilot_exhausted(sys.stdin.read(), a.model)
+        try:
+            blocked = record_copilot_exhausted(sys.stdin.read(), a.model)
+        except OSError as exc:
+            print(exc, file=sys.stderr)
+            return 2
         print("copilot" if blocked else "no exhaustion found")
         return 0 if blocked else 1
     if a.cmd == "exhausted" and (a.agent == "grok" or (a.model or "").startswith("grok")):

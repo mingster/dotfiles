@@ -65,4 +65,7 @@ check "a refused builder start makes no worker" "$(grep -c '^orchestration worke
 run_start '#7|qa-sdet' copilot gpt-6-luna && started=started || { cat "$tmp/out.log"; started=refused; }
 check "a verifier start on copilot goes through" "$started" started
 check "the worker is started on copilot with the picked model" "$(tr '\n' ' ' <"$tmp/orca.log" | grep -c 'orchestration worker-start .*--agent copilot --model gpt-6-luna')" 1
+bash "$here/start-remote-worker.sh" --on remote-host --agent copilot --model gpt-6-luna --task-title '#1|fullstack-dev' >"$tmp/rw.out" 2>&1 && rw=started || rw=$?
+check "a remote builder start on copilot is refused with exit 2" "$rw" 2
+check "the remote refusal names the rule" "$(grep -c 'never a builder' "$tmp/rw.out")" 1
 exit "$fail"
