@@ -989,13 +989,15 @@ if [ "$lane" != generated ]; then
     [[ "$ref" != */* ]] || issue_repo=${ref%#*}
     issue_text=$(gh issue view "$issue_num" --repo "$issue_repo" --json body -q .body 2>/dev/null) \
       || refuse "cannot read linked issue #$issue_num for the secops check"
-    if tr -d '\r' <<<"$issue_text" | grep -qx 'Secops: required'; then secops_why="issue #$issue_num says Secops: required"; fi
-  done < <(grep -oiE '(close[sd]?|fix(e[sd])?|resolve[sd]?) +([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+' <<<"$pr_body" | grep -oE '([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+$' | sort -u)
+    if tr -d '\r' <<<"$issue_text" | grep -x 'Secops: required' >/dev/null; then secops_why="issue #$issue_num says Secops: required"; fi
+  done < <(grep -oiE '(^|[^A-Za-z0-9_])(close[sd]?|fix(e[sd])?|resolve[sd]?):? +(https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/|([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#)[0-9]+' <<<"$pr_body" \
+    | sed -E -e 's|^.*https://github\.com/([^/]+/[^/]+)/issues/([0-9]+)$|\1#\2|' -e 's/^.*[[:space:]]//' | sort -u)
   if [ -n "$secops_why" ]; then
-    jq -e --arg h "$head" '[.comments[]? | select(((.includesCreatedEdit // false) or (.isMinimized // false)) | not)
-        | (.body // "" | split("\n")[0])
-        | capture("^Verdict: (?<r>PASS\\+NOTES|PASS) head=(?<h>[0-9a-f]{40}) verifier=(?<v>[a-zA-Z0-9_-]+) author=(?<a>[a-zA-Z0-9_-]+) agent=[A-Za-z0-9._-]+ model=[A-Za-z0-9._:-]+ role=secops-finops$")?
-        | select(.h == $h and .v != .a)] | length > 0' <<<"$info" >/dev/null \
+    # The newest secops Verdict at this head decides: a FAIL (even edited) counts, a PASS counts when unedited and its verifier is not its author.
+    jq -e --arg h "$head" '[.comments[]? | (.includesCreatedEdit // false) as $e | (.isMinimized // false) as $mn
+        | (.body // "" | split("\n")[0]
+           | capture("^Verdict: (?<r>PASS\\+NOTES|PASS|FAIL) head=(?<h>[0-9a-f]{40}) verifier=(?<v>[a-zA-Z0-9_-]+) author=(?<a>[a-zA-Z0-9_-]+) agent=[A-Za-z0-9._-]+ model=[A-Za-z0-9._:-]+ role=secops-finops$")?)
+        | select(.h == $h and (.r == "FAIL" or (($e or $mn | not) and .v != .a)))] | last | (. != null and .r != "FAIL")' <<<"$info" >/dev/null \
       || refuse "needs secops-finops Verdict at ${head:0:12} ($secops_why)"
   fi
 fi

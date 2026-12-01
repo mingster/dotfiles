@@ -41,7 +41,7 @@ The secops verifier posts its own Verdict, before or after the qa Verdict:
   --verifier <dispatch id> --author <builder id> --agent <agent> --model <model> --role secops-finops [--ship]
 ```
 
-It counts only at the current head, unedited and unminimized, with a verifier different from its author. `--role` takes only `secops-finops` and needs `--agent` and `--model`.
+The newest secops Verdict at the current head decides: a PASS counts only when unedited and unminimized with a verifier different from its author, and a later secops FAIL (even edited) beats an older PASS. The linked issue is found from `Closes #N`, `Closes: #N`, `Closes owner/repo#N` and a full issue URL (also `Fixes` and `Resolves`). `--role` takes only `secops-finops` and needs `--agent` and `--model`.
 
 ## Retries and resume
 
