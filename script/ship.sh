@@ -1009,7 +1009,7 @@ if [ "$lane" != generated ]; then
     [ .comments[]? | {f: ((.includesCreatedEdit // false) or (.isMinimized // false)), l: (.body // "" | split("\n")[0])}
       | select(.l | test("^Verdict: (PASS\\+NOTES|PASS|FAIL) head=[0-9a-f]{40} "))
       | {f, res: (.l | split(" ")[1]), role: ((.l | match(" role=([a-z-]+)$") | .captures[0].string) // "")}
-      | select(.f | not or .res == "FAIL") ]
+      | select((.f | not) or .res == "FAIL") ]
     | reduce .[] as $r ({}; .[$r.role] = $r.res)
     | to_entries | map(select(.value == "FAIL") | (if .key == "" then "no role tag" else .key end)) | join(", ")
   ' <<<"$info") || refuse "cannot read Verdict comments on PR $pr"

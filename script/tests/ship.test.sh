@@ -1974,6 +1974,13 @@ so_case "Closes #900"; post_verdict "$so_pr" FAIL "$so_head"; so_secops "$so_pr"
 run_ship --repo example/repo --pr "$so_pr"; so_expect "qa FAIL then secops PASS at one head refuses" refused 'not answered by a later Verdict from the same role'
 so_case "Closes #900"; post_verdict "$so_pr" FAIL "$so_head"; so_secops "$so_pr" PASS "$so_head"; post_verdict "$so_pr" PASS "$so_head"
 run_ship --repo example/repo --pr "$so_pr"; so_expect "qa FAIL, secops PASS, qa PASS merges" merged
+# An edited qa PASS does not clear the qa FAIL before it, and an edited qa FAIL still blocks (#2241).
+so_case "Closes #900"; post_verdict "$so_pr" FAIL "$so_head"; post_verdict "$so_pr" PASS "$so_head"; mf_comment_flag "$so_pr" 1 edited true; so_secops "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "an edited qa PASS does not clear an earlier qa FAIL" refused 'not answered by a later Verdict from the same role'
+so_case "Closes #900"; post_verdict "$so_pr" FAIL "$so_head"; mf_comment_flag "$so_pr" 0 edited true; so_secops "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "an edited qa FAIL still blocks" refused 'not answered by a later Verdict from the same role'
+so_case "Closes #900"; post_verdict "$so_pr" FAIL "$so_head"; post_verdict "$so_pr" PASS "$so_head"; mf_comment_flag "$so_pr" 1 minimized true; so_secops "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a minimized qa PASS does not clear an earlier qa FAIL" refused 'not answered by a later Verdict from the same role'
 # A rename away from a money path is gated on its old path (#2241).
 so_case "Body" web/app/x.ts; post_verdict "$so_pr" PASS "$so_head"
 jq '.files[0].previous_filename = "web/payments/x.ts"' "$MF_GH_DIR/pr-$so_pr.json" > "$MF_GH_DIR/pr-$so_pr.tmp" && mv "$MF_GH_DIR/pr-$so_pr.tmp" "$MF_GH_DIR/pr-$so_pr.json"
