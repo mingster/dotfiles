@@ -15,7 +15,8 @@
 # runs each command with FLEET_WATCH=1 (the same gates as a fleet-watch start), then removes the claimed file.
 # A start worker-startup.sh refuses because the PR or issue already has a live worker of the same role class
 # (refuse_live_duplicate, exit 2) is logged as "duplicate" and dropped. A usage or host cap refusal (exit 3 or 4) is
-# logged as "deferred" and dropped: fleet-watch keeps the handoff open and lists it again (#2242).
+# logged as "deferred" and dropped: fleet-watch keeps the handoff open (#2242) and queues it again every 5 minutes while it
+# stays open (HANDOFF_REQUEUE_SECONDS), so a deferred or failed start is retried.
 # Log: HANDOFF_RUNNER_LOG (default ~/.orca/logs/handoff-runner.log), one line per entry with its exit code.
 # One runner at a time: a pid file beside the queue holds "<pid> <terminal handle>". A pid file whose process is gone, or is
 # not a runner, is replaced. worker-startup.sh takes --from from ORCA_TERMINAL_HANDLE, so --start from another terminal (a

@@ -10302,8 +10302,13 @@ def handoff_queue_path(state_path):
     return Path(os.environ.get('HANDOFF_QUEUE_FILE') or Path(state_path).with_name('handoff-queue.jsonl'))
 
 
+HANDOFF_REQUEUE_SECONDS = 300  # an open handoff is queued again this long after its last write (the runner drops refusals)
+
+
 def enqueue_handoffs(state, path, now):
     """Append each open handoff whose command is not queued yet (a new one, or a new head) as one JSON line (#2243).
+    The runner drops a start that was deferred or failed, so a handoff still open HANDOFF_REQUEUE_SECONDS after its
+    last write is queued again; it stops when the handoff settles (live worker, closed PR or issue, moved head).
 
     Append only: the runner claims the file by renaming it, and keeps the last line per key, so a new head replaces the
     older command. Returns the keys written. A failed write leaves them unqueued for the next pass."""
@@ -10311,7 +10316,9 @@ def enqueue_handoffs(state, path, now):
     if not isinstance(book, dict):
         return []
     fresh = [(key, entry) for key, entry in book.items()
-             if isinstance(entry, dict) and entry.get('command') and entry.get('queued') != entry['command']]
+             if isinstance(entry, dict) and entry.get('command')
+             and (entry.get('queued') != entry['command']
+                  or now - float(entry.get('queued_at') or 0) >= HANDOFF_REQUEUE_SECONDS)]
     if not fresh:
         return []
     lines = ''.join(json.dumps({'key': key, 'kind': entry.get('kind'), 'repo': entry.get('repo'),
@@ -10325,7 +10332,7 @@ def enqueue_handoffs(state, path, now):
         print('fleet-watch: handoff queue not written: %s' % (error,), file=sys.stderr)
         return []
     for _key, entry in fresh:
-        entry['queued'] = list(entry['command'])
+        entry['queued'], entry['queued_at'] = list(entry['command']), now
     return [key for key, _entry in fresh]
 
 

@@ -35,6 +35,20 @@ class HandoffQueue(unittest.TestCase):
         gh.start()
         self.addCleanup(gh.stop)
 
+    def test_open_handoff_is_queued_again_after_the_retry_interval(self):
+        # Review FAIL on PR 2265: the runner drops a deferred or failed start, so fleet-watch queues it again while open.
+        with tempfile.TemporaryDirectory() as root:
+            queue = Path(root) / 'q.jsonl'
+            state = {'open_handoffs': {'verifier|%s#7' % REPO: {'kind': 'verifier', 'repo': REPO, 'number': 7,
+                                                                 'command': ['bash', 'worker-startup.sh']}}}
+            self.assertEqual(fw.enqueue_handoffs(state, queue, 0), ['verifier|%s#7' % REPO])
+            retry = fw.HANDOFF_REQUEUE_SECONDS
+            self.assertEqual(fw.enqueue_handoffs(state, queue, retry - 1), [], 'not inside the interval')
+            self.assertEqual(fw.enqueue_handoffs(state, queue, retry), ['verifier|%s#7' % REPO])
+            self.assertEqual(len(queued(queue)), 2)
+            del state['open_handoffs']['verifier|%s#7' % REPO]
+            self.assertEqual(fw.enqueue_handoffs(state, queue, 3 * retry), [], 'a settled handoff is not queued')
+
     def test_fenced_issue_start_is_queued_once_and_still_printed(self):
         with tempfile.TemporaryDirectory() as root:
             queue = Path(root) / 'handoff-queue.jsonl'
