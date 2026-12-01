@@ -1,4 +1,5 @@
 """#2137: a `ready` worker whose screen shows no turn gets its brief once more, then is released."""
+import re
 import importlib.util
 import json
 import subprocess
@@ -127,6 +128,19 @@ class ScreenClass(unittest.TestCase):
 
     def test_hook_result_lines_alone_are_not_active(self):
         text = IDLE.replace('──', '  ⎿  SessionStart hook ran\n──', 1)
+        self.assertEqual(fw.screen_class(text, 'claude'), 'idle')
+
+    def test_a_finished_turn_summary_alone_is_active(self):
+        # The agent text line scrolled off the top of a long reply; only the summary and the input box remain.
+        tail = FINISHED.split('✻ Churned', 1)[1]
+        text = '  continuation of a long reply\n✻ Churned' + tail
+        self.assertNotIn('⏺', text)
+        self.assertEqual(fw.screen_class(text, 'claude'), 'active')
+
+    def test_a_pasted_placeholder_in_the_box_is_idle(self):
+        # Constructed from fresh_idle: the box holds Claude Code's paste placeholder, nothing was sent.
+        text = re.sub(r'(?m)^❯.*$', '❯ [Pasted text #1 +40 lines]', IDLE, count=1)
+        self.assertIn('[Pasted text', text)
         self.assertEqual(fw.screen_class(text, 'claude'), 'idle')
 
     def test_each_activity_sign_is_active(self):

@@ -4357,11 +4357,11 @@ QUIET_READY_REAP_SECONDS = 15 * 60  # from the real send time
 QUIET_READY_CAP_SECONDS = 30 * 60  # an open entry that decided nothing by now is left to the stall ladder
 _CLAUDE_RULE_RE = re.compile(r'^\s*─{10,}\s*$')
 _CLAUDE_INPUT_RE = re.compile(r'^\s*❯')
-_CLAUDE_ACTIVE_RE = re.compile(r'esc to interrupt|^\s*[⏺●]|^\s*[✻✽✶✳✢]\s*\S.*…', re.M)
+_CLAUDE_ACTIVE_RE = re.compile(r'esc to interrupt|^\s*[⏺●]|^\s*[✻✽✶✳✢]\s*\S.*…|^\s*[✻✽✶✳✢]\s+\S.* for \d+[smh]\b', re.M)
 
 
 def screen_class(text, agent):
-    """'active' when a Claude screen shows a turn (agent text, tool call, spinner, `esc to interrupt`), 'idle'
+    """'active' when a Claude screen shows a turn (agent text, tool call, spinner, `esc to interrupt`, a finished-turn `✻ ... for 4m` line), 'idle'
     when it shows the input box with no such line, else 'unknown' (#2137). The brief text decides nothing: it
     looks the same unsent, sent with no turn, and sent with a turn. Any other agent is 'unknown'."""
     if agent != 'claude' or not isinstance(text, str):
