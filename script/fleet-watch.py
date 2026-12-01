@@ -10353,6 +10353,34 @@ def _is_dotfiles_repo(repo):
     return str(repo).rsplit('/', 1)[-1] == 'dotfiles'
 
 
+def note_scan_stop(state, now, reason):
+    """The issue scan stopped before it could look at every ready issue (#2260)."""
+    state['issue_scan_stop'] = {'reason': re.sub(r'[,;\s]+', ' ', str(reason or 'unknown')).strip()[:80] or 'unknown', 'at': now}
+
+
+def note_issue_skip(state, now, repo, number, reason):
+    """Record why the scan did not start a ready issue, for elon-tick to print (#2260).
+
+    Its own key: no pass count, no notice, no log bit, no dotfiles hold. Nothing in fleet-watch reads it."""
+    reason = re.sub(r'[,;\s]+', ' ', str(reason or 'unknown')).strip()[:80] or 'unknown'
+    book = state.setdefault('issue_scan_skips', {}).setdefault(repo, {})
+    for key in [k for k, e in book.items() if now - float(e.get('at', 0)) > ISSUE_DEFER_GAP_SECONDS]:
+        book.pop(key)
+    book[str(number)] = {'reason': reason, 'at': now}
+
+
+def native_blocker_labels(issue, repo):
+    """Names of the open issues GitHub's own blocked-by link lists, or [] when it names none."""
+    nodes = issue.get('blockedBy')
+    nodes = nodes.get('nodes') if isinstance(nodes, dict) else None
+    out = []
+    for node in nodes or []:
+        if isinstance(node, dict) and (node.get('state') or '').upper() in ('', 'OPEN') and node.get('number'):
+            ref_repo = (node.get('repository') or {}).get('nameWithOwner') or repo
+            out.append(_blocker_label((ref_repo, int(node['number'])), repo))
+    return out
+
+
 def defer_issue(state, now, repo, number, reason, deferred, notices, log_bits, persist_state=None):
     """Record that a ready issue was not started this pass (#1778).
 
@@ -10362,6 +10390,7 @@ def defer_issue(state, now, repo, number, reason, deferred, notices, log_bits, p
     reason = re.sub(r'[,;\s]+', ' ', str(reason or 'unknown')).strip()[:80] or 'unknown'
     deferred.append(reason)
     log_bits.append('issue_deferred=%d:%s' % (number, reason))
+    note_issue_skip(state, now, repo, number, reason)
     book = state.setdefault('issue_scan_deferred', {})
     repo_book = book.setdefault(repo, {})
     for key in [k for k, e in repo_book.items() if now - float(e.get('at', 0)) > ISSUE_DEFER_GAP_SECONDS]:
@@ -10386,6 +10415,7 @@ def defer_issue(state, now, repo, number, reason, deferred, notices, log_bits, p
 
 def clear_issue_deferral(state, repo, number):
     state.get('issue_scan_deferred', {}).get(repo, {}).pop(str(number), None)
+    state.get('issue_scan_skips', {}).get(repo, {}).pop(str(number), None)
     state.get('dotfiles_deferred', {}).pop(str(number), None)
 
 
@@ -10781,10 +10811,12 @@ def _issue_scan_pass(
     babysit_owned = set(babysit_repos or ())
     scan = config.get('issue_scan') or {}
     if not scan.get('enabled'):
+        note_scan_stop(state, now, 'issue_scan_off')
         return notices, ['issue_scan_off']
 
     if not inventory_ok:
         log_bits.append('issue_scan_inventory_failed')
+        note_scan_stop(state, now, 'inventory_failed')
         return notices, log_bits
 
     if gate_check is None:
@@ -10805,7 +10837,9 @@ def _issue_scan_pass(
         fresh = USAGE_GATE_REFUSALS[seen_refusals:]
         reason = one_line_reason(fresh[-1].get('reason') if fresh else 'unknown')
         count_refused('usage_gate')
+        note_scan_stop(state, now, 'usage_gate: %s' % reason)
         return notices, ['issue_scan_gate=%s' % reason]
+    state.pop('issue_scan_stop', None)  # an old stop never shadows this pass's per issue reasons (#2260)
     admission = admit_fn(host, config, workers)
     refused = not admission.get('admitted')
     reason = re.sub(r'[,;\s]+', ' ', str(admission.get('reason') or 'unknown')).strip()
@@ -11075,6 +11109,18 @@ def _issue_scan_pass(
     def issue_already_claimed(repo, number):
         return number in issue_pending.get(repo, [])
 
+    def note_ineligible(repo, row):
+        # A hold label means not ready by design and records nothing. Any other ineligible ready issue says why (#2260).
+        labels = _issue_label_names(row)
+        if 'ready-for-agent' not in labels or labels & ISSUE_HOLD_LABELS:
+            return
+        native = native_blocker_labels(row, repo)
+        if native or issue_scan_blocked(row):
+            reason = 'blocked by %s' % (' '.join(native) or 'an open issue')
+        else:
+            reason = 'brief_lint: missing Acceptance'
+        note_issue_skip(state, now, repo, row['number'], reason)
+
     started_at = state.setdefault('issue_scan_started_at', {})
 
     def started_is_stale(repo, number):
@@ -11097,6 +11143,7 @@ def _issue_scan_pass(
     list_failed = False
     for repo in repos:
         if deadline_hit(log_bits, 'issue_scan_deadline'):
+            note_scan_stop(state, now, 'deadline')
             break
         issues = list_issues(repo)
         if issues is None:
@@ -11112,35 +11159,46 @@ def _issue_scan_pass(
                     deferred.append('live_ref')  # only the fill gap line: a bundle waiting is not a stuck start (#2104)
                 continue
             if not issue_scan_eligible(row):
+                note_ineligible(repo, row)
                 continue
             if issue_already_claimed(repo, row['number']):
+                note_issue_skip(state, now, repo, row['number'], 'claimed')
                 continue
             if repo not in listed:
                 listed[repo] = pr_fetch(repo)
             if open_pr_for_issue(listed[repo], row['number']):
                 log_bits.append('issue_open_pr=%d' % row['number'])
+                note_issue_skip(state, now, repo, row['number'], 'open_pr')
                 continue
             restart = row['number'] in started.get(repo, [])
             if restart and listed[repo] is None:
                 # An unreadable PR list could hide the PR this start opened, so it still blocks.
                 log_bits.append('issue_restart_skipped=%d:pr_list' % row['number'])
+                note_issue_skip(state, now, repo, row['number'], 'pr_list_unreadable')
                 continue
             if restart and not started_is_stale(repo, row['number']):
+                note_issue_skip(state, now, repo, row['number'], 'starting')
                 continue
             open_blockers, unknown_blockers = issue_open_blockers(row, repo, issue_state, blocker_states)
             if open_blockers or unknown_blockers:
                 # Not startable, so it leaves the ready count (#1788).
                 ready_queue_count -= 1
                 if open_blockers:
-                    log_bits.append('issue_blocked=%d:by=%s' % (
-                        row['number'], ','.join(_blocker_label(ref, repo) for ref in open_blockers)))
+                    names = ','.join(_blocker_label(ref, repo) for ref in open_blockers)
+                    log_bits.append('issue_blocked=%d:by=%s' % (row['number'], names))
+                    note_issue_skip(state, now, repo, row['number'], 'blocked by %s' % names)
                 if unknown_blockers:
-                    log_bits.append('issue_blocker_unknown=%d:by=%s' % (
-                        row['number'], ','.join(_blocker_label(ref, repo) for ref in unknown_blockers)))
+                    names = ','.join(_blocker_label(ref, repo) for ref in unknown_blockers)
+                    log_bits.append('issue_blocker_unknown=%d:by=%s' % (row['number'], names))
+                    if not open_blockers:
+                        note_issue_skip(state, now, repo, row['number'], 'blocker unreadable %s' % names)
                 continue
             updated = row.get('updatedAt') or ''
-            if park_is_active(state, park_id('issue', repo, row['number'], updated), config):
+            park_key = park_id('issue', repo, row['number'], updated)
+            if park_is_active(state, park_key, config):
                 log_bits.append('issue_parked=%d' % row['number'])
+                park_why = (state.get('parked', {}).get(park_key) or {}).get('reason')
+                note_issue_skip(state, now, repo, row['number'], 'parked %s' % park_why if park_why else 'parked')
                 continue
             if overlap_hold(state, repo, row, listed[repo]):
                 # check-issue-overlap refused this brief against these PRs: no start time until either changes (#2062).
@@ -11221,6 +11279,7 @@ def _issue_scan_pass(
     attempts = 0
     for index, (repo, row) in enumerate(candidates):
         if deadline_hit(log_bits, 'issue_scan_deadline'):
+            note_scan_stop(state, now, 'deadline')
             break
         placement = None
 
@@ -11259,6 +11318,7 @@ def _issue_scan_pass(
                 chosen = choose_pick(_call_pick(labelled[1], tier_name=labelled[2], is_sensitive=sensitive))
             if not chosen:
                 log_bits.append('issue_route_blocked=%d:%s' % (row['number'], labelled[1]))
+                note_issue_skip(state, now, repo, row['number'], 'no_route %s' % labelled[1])
                 continue
             route = (labelled[0], chosen[0], chosen[1], chosen[2])
         elif sensitive:
@@ -11316,9 +11376,11 @@ def _issue_scan_pass(
         command = build_issue_start_command(config, repo, row, placement, route)
         if command is None:
             log_bits.append('issue_scan_skip')
+            note_issue_skip(state, now, repo, row['number'], 'no_checkout')
             continue
         if live_start_title(command, workers):
             log_bits.append('issue_live=%d' % row['number'])
+            note_issue_skip(state, now, repo, row['number'], 'live_title')
             continue
         spec_path = command[command.index('--spec') + 1]
         missing = brief_lint_missing(spec_path)
@@ -11342,6 +11404,7 @@ def _issue_scan_pass(
                 if persist_state:
                     persist_state()
             log_bits.append(('issue_lint_stuck=%d' if already else 'issue_needs_triage=%d') % row['number'])
+            note_issue_skip(state, now, repo, row['number'], 'brief_lint: missing %s' % ' and '.join(missing))
             continue
         if attempts:
             seen_gate = len(USAGE_GATE_REFUSALS)
@@ -11350,11 +11413,14 @@ def _issue_scan_pass(
                 gate_reason = one_line_reason(fresh[-1].get('reason') if fresh else 'unknown')
                 count_refused('usage_gate')
                 log_bits.append('issue_scan_gate=%s' % gate_reason)
+                for rest_repo, rest_row in candidates[index:]:
+                    note_issue_skip(state, now, rest_repo, rest_row['number'], 'usage_gate: %s' % gate_reason)
                 break
         # PASS_HARD_END, not START_FINISH_BY: the notice, PR and scan steps before this use about 110 s, so no start
         # fit 140 s and the fleet filled at 0 or 1 per pass (#2009). Supply made the same change (#1889).
         if not start_fits_pass(start_cost(command)):
             log_bits.append('issue_start_budget=%d' % row['number'])
+            note_issue_skip(state, now, repo, row['number'], 'start_budget')
             continue
         attempts += 1
         issue_pending.setdefault(repo, []).append(row['number'])

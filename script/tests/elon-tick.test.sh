@@ -313,30 +313,93 @@ reset; echo '[{"number":40,"title":"bug","body":"Waiting on: vendor@example.com 
 printf '#!/usr/bin/env bash\necho "support-mailbox: no credential" >&2\nexit 1\n' > "$FX/root/.claude/bin/support-mailbox.sh"
 expect 'M3 mailbox unreadable' '[M3] NOT CHECKED: o/proj#40 mailbox: support-mailbox: no credential'
 
-reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
+# #2260: W3 says why workers are below target, from what fleet-watch recorded. Every reason text below exists only in the fixture
+# state file, so no elon-tick code can have produced it.
+set_fw_state() { # <key> <json value>: add one key to the fleet-watch state fixture
+  python3 - "$FX/home/.local/state/agent-team/fleet-watch.state.json" "$1" "$2" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d[sys.argv[2]] = json.loads(sys.argv[3])
+json.dump(d, open(p, 'w'))
+PY
+}
+under() { reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"; }
+ready_issues() { # numbers of ready-for-agent issues, plus issue 47 (blocked label) and 48 (needs-triage)
+  cat > "$FX/gh-issue-o_proj.json" <<'JSON'
+[{"number":44,"title":"a","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]},
+ {"number":45,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]},
+ {"number":46,"title":"c","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]},
+ {"number":47,"title":"held","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"},{"name":"blocked"}]}]
+JSON
+}
+
+under
 echo '[{"number":40,"title":"bug","body":"","labels":[]},{"number":44,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]' \
   > "$FX/gh-issue-o_proj.json"
-expect 'W3 under target with supply' '[W3] 1 of 3 workers live and 1 ready issue(s); check fleet-watch is starting them (next by the fleet-watch queue key: o/proj#44;'
+expect 'W3 underfill header' '[W3] underfill: 1 live of 3 target'
+[[ $out == *'o/proj#44: not examined by fleet-watch yet (no recorded reason)'* ]] || fail 'W3 ready issue with no entry'
+[[ $out != *'idle_seats_mean_grill'* ]] || fail 'W3 a ready issue exists, so no idle_seats line'
 
 # #2022: W3 prints the real count (a live agent with recent activity), not Orca's rows. Orca lists 1 live row here.
-reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
-echo '[{"number":40,"title":"bug","body":"","labels":[]},{"number":44,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]' \
-  > "$FX/gh-issue-o_proj.json"
+under
+echo '[{"number":44,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]' > "$FX/gh-issue-o_proj.json"
 echo 2 > "$FX/real"
-expect 'W3 prints the real count' '[W3] 2 of 3 workers live (Orca lists 1) and 1 ready issue(s)'
+expect 'W3 prints the real count' '[W3] underfill: 2 live of 3 target (Orca lists 1)'
 
 reset; echo 0 > "$FX/real"
 echo '[{"number":44,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]' > "$FX/gh-issue-o_proj.json"
-expect 'W3 real count below Orca rows' '[W3] 0 of 1 workers live (Orca lists 1) and 1 ready issue(s)'
+expect 'W3 real count below Orca rows' '[W3] underfill: 0 live of 1 target (Orca lists 1)'
 
-reset; touch "$FX/real.fail"; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
-echo '[{"number":44,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]' > "$FX/gh-issue-o_proj.json"
-expect 'W3 falls back to Orca rows when the real count is unreadable' '[W3] 1 of 3 workers live and 1 ready issue(s)'
+under; touch "$FX/real.fail"
+expect 'W3 falls back to Orca rows when the real count is unreadable' '[W3] underfill: 1 live of 3 target'
 
-# #2212: only approved work fills a seat. Free seats and no ready issue is not an action, and nothing asks for a planner.
-reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
-tick; [[ $out == "OK nothing to do" && $rc -eq 0 ]] || fail 'W3 free seats with no ready issue ask for nothing'
-[[ $out != *supply* ]] || fail 'W3 never asks for a supply planner'
+# Fresh recorded reasons print, old ones do not, a hold label issue is not "not examined".
+under; ready_issues
+set_fw_state issue_scan_skips "{\"o/proj\": {\"44\": {\"reason\": \"zz_recorded_by_fleet_watch\", \"at\": $now}, \"46\": {\"reason\": \"old reason\", \"at\": $((now - 1801))}}}"
+expect 'W3 prints the recorded reason' 'o/proj#44: zz_recorded_by_fleet_watch'
+[[ $out == *'o/proj#45: not examined by fleet-watch yet (no recorded reason)'* ]] || fail 'W3 ready issue with no entry'
+[[ $out == *'o/proj#46: not examined by fleet-watch yet'* && $out != *'old reason'* ]] || fail 'W3 an entry older than 1800 s is not printed'
+[[ $out != *'o/proj#47'* ]] || fail 'W3 a hold label issue is not ready and has no entry'
+
+# A fresh stop prints its line and no "not examined" line.
+under; ready_issues
+set_fw_state issue_scan_stop "{\"reason\": \"zz_stop_reason\", \"at\": $now}"
+expect 'W3 prints the scan stop' 'fleet-watch stopped the issue scan: zz_stop_reason'
+[[ $out != *'not examined'* ]] || fail 'W3 a stop explains the unexamined issues'
+under; ready_issues
+set_fw_state issue_scan_stop "{\"reason\": \"zz_stop_reason\", \"at\": $((now - 1801))}"
+expect 'W3 an old stop is ignored' 'o/proj#44: not examined by fleet-watch yet'
+[[ $out != *'zz_stop_reason'* ]] || fail 'W3 an old stop must not print'
+
+# No ready issue: the idle_seats line is added, and a fresh reason for a needs-triage issue still prints.
+under
+tick
+[[ $out == *'[W3] underfill: 1 live of 3 target'* && $out == *'no ready-for-agent issue: run idle_seats_mean_grill (start architect-pm to brief or unblock issues)'* ]] || fail 'W3 no ready issue prints the idle_seats line'
+under
+echo '[{"number":48,"title":"lint","body":"x","labels":[{"name":"needs-triage"}]}]' > "$FX/gh-issue-o_proj.json"
+set_fw_state issue_scan_skips "{\"o/proj\": {\"48\": {\"reason\": \"brief_lint: missing zz_section\", \"at\": $now}}}"
+expect 'W3 reason for a relabelled issue' 'o/proj#48: brief_lint: missing zz_section'
+[[ $out == *'run idle_seats_mean_grill'* ]] || fail 'W3 reason lines never replace the idle_seats line'
+
+# Every ready issue has a live worker: no claim that none exists, no idle_seats line.
+under
+m8
+echo '[{"number":44,"title":"a","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]' > "$FX/gh-issue-o_proj.json"
+tick
+[[ $out == *'target (Orca lists 2); every ready-for-agent issue has a live worker'* ]] || fail 'W3 all ready issues live'
+[[ $out != *'idle_seats_mean_grill'* ]] || fail 'W3 must not claim no ready issue exists'
+
+# A fleet-watch with no recent pass has no fresh record: NOT CHECKED, and no reason line.
+under; ready_issues; fw_end 3600
+set_fw_state issue_scan_skips "{\"o/proj\": {\"44\": {\"reason\": \"zz_recorded_by_fleet_watch\", \"at\": $now}}}"
+expect 'W3 stale fleet-watch' '[W3] NOT CHECKED: fleet-watch finished no recent pass'
+[[ $out != *'zz_recorded_by_fleet_watch'* && $out != *'not examined'* ]] || fail 'W3 stale fleet-watch prints no reason'
+
+# Unreadable state is NOT CHECKED.
+under; printf 'not json' > "$FX/home/.local/state/agent-team/fleet-watch.state.json"
+tick
+[[ $out == *'[W3] NOT CHECKED'* ]] || fail 'W3 unreadable state is NOT CHECKED'
 tests=$((tests + 1))
 
 reset; echo '[{"number":40,"title":"bug","body":"","labels":[{"name":"needs-triage"}]}]' > "$FX/gh-issue-o_proj.json"

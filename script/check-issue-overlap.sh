@@ -134,6 +134,6 @@ while IFS= read -r num; do
 done < <(jq -r '.[].number' <<<"$prs")
 
 if [ "$found" -ne 0 ]; then
-  echo "check-issue-overlap: refused. Bundle the overlapping work into one issue, or wait for the other to merge." >&2
+  echo "check-issue-overlap: overlap found. Bundle the overlapping work into one issue, or wait for the other to merge." >&2
   exit 1
 fi
