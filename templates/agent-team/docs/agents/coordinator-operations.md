@@ -30,6 +30,8 @@ Read before your first dispatch. Worker accounting follows pstack Orchestrate, S
 
 The Orca automation `fleet-watch` is the single scheduler. There is no separate loop script to start. `/elon` runs its first step, `~/dotfiles/script/elon-startup.sh` (section `== 6 elon jobs`), which reports whether the `fleet-watch` automation is enabled, disabled or missing. A disabled or missing automation is a `PROBLEM` line: enable it in Orca Automations, or run `script/install-fleet-automations.sh --install` (`docs/agents/fleet-watch.md`).
 
+On a takeover (`/elon` in a new terminal), the same step runs `orca orchestration run-use --id <run>` for this terminal and rewrites `runs[0].terminal` to `$ORCA_TERMINAL_HANDLE`, printing the old handle. A `TAKEOVER old coordinator terminal <handle> still live` line means close that terminal.
+
 The waiter script and its output live in `~/.local/state/agent-team/` (`elon-wait.sh`, `elon-waiter.json`), never `/tmp`. Briefs tell workers to write temp files only in their scratch dir or worktree.
 
 ## User asks

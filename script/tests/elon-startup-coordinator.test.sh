@@ -112,5 +112,36 @@ else
 fi
 rm -rf "$work/home/.local/state" "$work/home/.claude/state/fleet-watch-elon.json"
 
+# #2233: a new coordinator binds the Run and rewrites runs[0].terminal; a live old terminal is named.
+cat >"$work/bin/orca" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >>"$FAKE_ORCA_LOG"
+case "$1 $2" in
+  "terminal list") echo '{"result":{"terminals":[{"handle":"term_old"},{"handle":"term_new"}]}}' ;;
+esac
+STUB
+chmod +x "$work/bin/orca"
+export FAKE_ORCA_LOG="$work/orca.log"
+fw="$work/home/.claude/state/fleet-watch-elon.json"
+mkdir -p "$work/home/.local/state/agent-team"
+setup; : >"$FAKE_ORCA_LOG"
+echo '{"runs":[{"id":"run_t","terminal":"term_old"}],"keep":1}' >"$fw"
+ORCA_TERMINAL_HANDLE=term_new run coordinator-a
+check "takeover binds the run" "bound: this terminal term_new coordinates run run_t"
+check "takeover prints old handle" "runs[0].terminal term_old -> term_new"
+check "takeover names live old terminal" "TAKEOVER old coordinator terminal term_old still live"
+if grep -qF -- "orchestration run-use --id run_t --from term_new" "$FAKE_ORCA_LOG" \
+  && [ "$(jq -r '.runs[0].terminal' "$fw")" = term_new ] && [ "$(jq -r '.keep' "$fw")" = 1 ]; then
+  pass=$((pass + 1)); echo "ok   run-use called and state rewritten, other keys kept"
+else
+  fail=$((fail + 1)); echo "FAIL run-use called and state rewritten"
+fi
+ORCA_TERMINAL_HANDLE=term_new run coordinator-a
+check "same handle: bound, no rewrite, no takeover line" "bound: this terminal term_new" "TAKEOVER"
+echo '{"runs":[{"id":"run_t","terminal":"term_gone"}]}' >"$fw"
+ORCA_TERMINAL_HANDLE=term_new run coordinator-a
+check "dead old terminal is not named" "term_gone -> term_new" "TAKEOVER"
+rm -f "$fw" "$work/bin/orca"
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

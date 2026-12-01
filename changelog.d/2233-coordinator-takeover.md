@@ -1,0 +1,1 @@
+elon-startup.sh binds a new coordinator terminal to the active Run (`run-use`), rewrites `runs[0].terminal` in the fleet-watch state, and prints a `TAKEOVER` line when the old coordinator terminal is still live (#2233).

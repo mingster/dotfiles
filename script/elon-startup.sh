@@ -145,6 +145,29 @@ else
   if [ -z "$run_id" ]; then
     flag "waiter not armed: no run id in $FLEET_WATCH_CONFIG (runs[0].id)"
   else
+    # Takeover (#2233): bind this terminal to the Run and record it as runs[0].terminal. A live old coordinator terminal is named so it gets closed.
+    me_term=${ORCA_TERMINAL_HANDLE:-}
+    orca_cli=${ORCA_CLI_COMMAND:-orca}
+    if [ -n "$me_term" ]; then
+      old_term=$(jq -r '(.runs // [])[0].terminal // empty' "$FLEET_WATCH_CONFIG" 2>/dev/null || true)
+      if "$orca_cli" orchestration run-use --id "$run_id" --from "$me_term" >/dev/null 2>&1; then
+        echo "bound: this terminal $me_term coordinates run $run_id"
+      else
+        flag "run-use failed for run $run_id; run: orca orchestration run-use --id $run_id"
+      fi
+      if [ "$old_term" != "$me_term" ]; then
+        if jq --arg t "$me_term" '.runs[0].terminal = $t' "$FLEET_WATCH_CONFIG" >"$FLEET_WATCH_CONFIG.tmp.$$" 2>/dev/null \
+          && mv "$FLEET_WATCH_CONFIG.tmp.$$" "$FLEET_WATCH_CONFIG"; then
+          echo "fleet-watch state: runs[0].terminal ${old_term:-none} -> $me_term"
+        else
+          rm -f "$FLEET_WATCH_CONFIG.tmp.$$"; flag "could not write runs[0].terminal in $FLEET_WATCH_CONFIG"
+        fi
+        if [ -n "$old_term" ] && "$orca_cli" terminal list --json 2>/dev/null \
+          | jq -e --arg t "$old_term" '[(.result.terminals // [])[] | select(.handle == $t)] | length > 0' >/dev/null 2>&1; then
+          echo "TAKEOVER old coordinator terminal $old_term still live; close it"
+        fi
+      fi
+    fi
     waiter=$tmpdir/elon-wait.sh
     printf '#!/usr/bin/env bash\n# One wait for worker mail. 3600000 ms is only the backstop, the 5 minute watch wakes elon on time.\nexec "${ORCA_CLI_COMMAND:-orca}" orchestration check --run %s --wait --timeout-ms 3600000 --full >"%s/elon-waiter.json"\n' "$run_id" "$tmpdir" >"$waiter"
     chmod +x "$waiter"
