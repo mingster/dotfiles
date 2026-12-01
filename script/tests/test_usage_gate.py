@@ -2395,7 +2395,7 @@ class BuilderCursorRoute(unittest.TestCase):
     def test_no_role_ever_gets_cursor_flags_and_all_blocked_reports_a_queue(self):
         with open(self.PRESETS) as handle:
             roles = json.load(handle)["roles"]
-        stuck = {"grok:verdict": "blocked", "claude": 96, "antigravity": 96, "cursor": 1}
+        stuck = {"grok:verdict": "blocked", "copilot:verdict": "blocked", "claude": 96, "antigravity": 96, "cursor": 1}
         for role in roles:
             for weekly in ({"claude": 96, "antigravity": 96, "cursor": 1}, stuck, {"cursor": 1}):
                 with self.subTest(role=role, weekly=weekly):
@@ -2453,7 +2453,8 @@ class BuilderCursorRoute(unittest.TestCase):
                  {"provider": "claude", "model": "opus", "effort": "medium"},
                  {"provider": "antigravity", "model": "gemini-4-argon-high"}]
         roles = {"qa-sdet": {"tier": "strong", "chain": chain}}
-        status, out = self.flags("qa-sdet", roles, {"grok:verdict": "blocked", "cursor": 1, "claude": 96, "antigravity": 96})
+        status, out = self.flags("qa-sdet", roles, {"grok:verdict": "blocked", "copilot:verdict": "blocked", "cursor": 1,
+                                                    "claude": 96, "antigravity": 96})
         self.assertEqual((status, out), (3, ""))
 
     def test_qa_sdet_falls_back_to_a_different_claude_model_when_other_families_are_blocked(self):
@@ -2696,11 +2697,15 @@ class VerifierTable1305(unittest.TestCase):
     PRESETS = os.path.join(os.path.dirname(__file__), "..", "..", ".orca", "presets.json")
     real_run = staticmethod(ug.run)
 
-    def pick(self, role="qa-sdet", avoid="claude", claude=10, agy=10, grok_live=0, grok_hosts=None, host=None, builder_model=None):
-        """claude and agy: weekly percent used, "blocked", or None (Antigravity unreadable). grok_live: live Grok workers."""
+    def pick(self, role="qa-sdet", avoid="claude", claude=10, agy=10, grok_live=0, grok_hosts=None, host=None, builder_model=None,
+             copilot=None):
+        """claude and agy: weekly percent used, "blocked", or None (Antigravity unreadable). grok_live: live Grok workers.
+        copilot: the Copilot gate verdict (#2237); None gives it Antigravity's reading, as before."""
         def fake_run(provider, *args, **kwargs):
             if provider == "grok":
                 return self.real_run(provider, *args, **kwargs)
+            if provider == "copilot" and copilot is not None:
+                return {"provider": provider, "verdict": copilot}
             value = claude if provider == "claude" else agy
             if value is None:
                 return {"provider": provider, "verdict": "allowed", "blind": True}
@@ -2800,7 +2805,7 @@ class VerifierTable1305(unittest.TestCase):
         self.assertEqual((status, self.chosen(result)), (0, "grok"))
 
     def test_antigravity_builder_with_claude_and_grok_blocked_queues(self):
-        status, result = self.pick(avoid="gemini", claude="blocked", grok_live=1)
+        status, result = self.pick(avoid="gemini", claude="blocked", grok_live=1, copilot="blocked")
         self.assertEqual((status, result["queue"], result["selected"]), (3, True, None))
 
     # Row: Grok builder.
@@ -2809,8 +2814,13 @@ class VerifierTable1305(unittest.TestCase):
         self.assertEqual((status, self.chosen(result)), (0, "claude"))
 
     def test_grok_builder_queues_when_claude_is_blocked_and_never_gets_grok(self):
-        status, result = self.pick(avoid="grok", claude="blocked", agy=10)
+        status, result = self.pick(avoid="grok", claude="blocked", agy=10, copilot="blocked")
         self.assertEqual((status, result["queue"], result["selected"]), (3, True, None))
+
+    def test_claude_builder_gets_copilot_when_antigravity_and_grok_are_blocked(self):
+        status, result = self.pick(avoid="claude", agy="blocked", grok_live=1, copilot="allowed")
+        self.assertEqual((status, self.chosen(result)), (0, "copilot"))
+        self.assertNotEqual(ug.family(result["selected"]), "claude")
 
     # Roles that never take Grok, with a Claude builder and Antigravity blocked.
     def test_never_grok_roles_queue_instead_of_taking_grok(self):
