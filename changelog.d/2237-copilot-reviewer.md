@@ -1,0 +1,1 @@
+Copilot CLI (gpt-6-luna, then gpt-5.6-luna) reviews and verifies on the hosts in copilot_hosts and is never a builder. usage-gate.py decides every Copilot start and blocks it when the role, host, model or block file cannot be confirmed. setup-copilot.sh installs it and applies the team settings.

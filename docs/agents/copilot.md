@@ -1,0 +1,36 @@
+# Copilot CLI as a reviewer and verifier
+
+GitHub Copilot CLI is a reviewer and verifier for the gpt family (owner 2026-12-01, #2237). It is never a builder. Read this before changing where Copilot runs, which models it uses, or how its blocks work.
+
+## One decision point
+
+`usage-gate.py` decides every Copilot start in `copilot_result`. Anything it cannot read or check means blocked (`check` exit 3, with the reason). Copilot is allowed only when all of these hold:
+
+- The role is `reviewer` or `qa-sdet`. It comes from `--role`, or from a `#<issue>|<role>` title (`--title`). No role is a refusal.
+- The host is in `copilot_hosts` of the fleet pull config (the same file `worker-startup.sh` reads: `FLEET_PULL_CONFIG`, then `~/agent-state/fleet-pull.json`). Names compare in lower case. A missing key or an unreadable file is a refusal. miniu is not listed.
+- The model is in `usage-gate.config.json` `copilot.models` (`gpt-6-luna`, then `gpt-5.6-luna`).
+- No live block in `~/.claude/state/usage-gate/copilot-blocked.json`. A missing file is no block. A file that exists but cannot be read, is not `{until, models}`, or holds a time that is not a finite number is a refusal.
+
+## Callers
+
+- `pick --role reviewer|qa-sdet` adds one Copilot entry per model after Grok. Builder roles never get one. The verifier table lists gpt last for every author family.
+- `worker-startup.sh` passes the title and the target host to `check --provider copilot`, so a builder title or no title is refused (exit 3).
+- `start-remote-worker.sh --agent copilot` reads the title from `--title` or `--task-title` and the host from `--on`. A Copilot refusal exits 2.
+- `pr-review.sh` checks the gate, then runs `copilot -p <prompt> -s --no-ask-user --no-color --model <id> --allow-tool=read --deny-tool=shell --deny-tool=write`. It reads, nothing else.
+
+## Blocks
+
+There is no usage API. When a review reply has no `Review:` line, `pr-review.sh` sends it to `usage-gate.py exhausted --provider copilot --model <id>`:
+
+- Exit 0: an out of credit or rate limit reply blocks Copilot for one hour, or `Model "<id>" is not available` blocks that model. The review re-picks once.
+- Exit 5: not an exhaustion. The review keeps its own status.
+- Any other exit: the block could not be recorded. The review stops with `copilot blocked:` and the reason.
+
+## Install and settings
+
+`setup-copilot.sh` (called from `install.sh`) installs the CLI with `brew install --cask copilot-cli` when missing and exits 1 when that fails. It merges `ide/copilot/settings.json` into `~/.copilot/settings.json` (team keys win, other keys stay) and never touches `~/.copilot/config.json`, which holds the login. The owner runs `copilot login` once per host.
+
+- `banner: never`, `beep: false`, `notifications: false`: nothing waits on a person in unattended runs.
+- `autoUpdate: false`: the fleet upgrades all hosts together.
+- `model: gpt-6-luna`: the default is the reviewer model. `--model auto` is never used, because auto can pick a Claude model.
+- `autoTier: intelligence`: a run that falls back to auto takes the strongest profile.
