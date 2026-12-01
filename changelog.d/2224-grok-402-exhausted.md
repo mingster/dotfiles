@@ -1,0 +1,1 @@
+Fix: a Grok 402 "usage balance exhausted" reply now blocks Grok in the usage gate for one hour (reviewers, verifiers and builders), makes `pr-review.sh` re-pick the cold reviewer, and falls back to a tagged same-family-different-model Claude reviewer when no other family is left (#2224).
