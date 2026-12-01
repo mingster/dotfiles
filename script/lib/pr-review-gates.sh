@@ -67,6 +67,17 @@ pr_review_gates_orchestration_worker_start() { # <agent> <model> [worktree] -- w
   [ $# -gt 0 ] && [ "$1" = -- ] && shift
   [ -n "$agent" ] || return 1
   orca=$(pr_review_gates_orca)
+  # Copilot has no launch-time model selection: Orca rejects --model for it (#2270). The model still
+  # goes to the launch record below, so the different-model rule keeps working.
+  if [ "$agent" = copilot ]; then
+    local kept=() skip=0 a
+    for a in "$@"; do
+      if [ "$skip" = 1 ]; then skip=0; continue; fi
+      if [ "$a" = --model ]; then skip=1; continue; fi
+      kept+=("$a")
+    done
+    set -- ${kept[@]+"${kept[@]}"}
+  fi
   out=$("$orca" orchestration worker-start "$@" --json) || return $?
   dispatch=$(jq -r '.result.dispatchId // empty' <<<"$out" 2>/dev/null || true)
   resolved_model=$model
