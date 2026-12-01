@@ -19,6 +19,8 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 tmp=$(mktemp -d)
+# Pin HOME so light picks never read the real head-checks _checks.lock (#2229); python3_real below is found before any HOME use.
+export HOME="$tmp/pinned-home"; mkdir -p "$HOME"
 # Starts here are fake and never counted as live workers; an unusable recent file keeps them from filling host caps.
 export WORKER_PLACEMENT_RECENT_FILE="$tmp/no-such-dir/placement-recent.json"
 mkdir -p "$tmp" && : >"$tmp/no-such-dir"
@@ -2352,6 +2354,17 @@ forced_start "$tmp/load-forced-ok.sh" thishost --force-host because
 forced_start "$tmp/load-forced-ok.sh" thishost --force-host line-desktop
 [ "$forced_ec" = 0 ] && ok || bad "coordinator host with an allowed reason passes ($forced_ec) $(cat "$tmp/forced.err")"
 grep -q 'refused forced host=thishost (the coordinator host)' "$tmp/forced.err" && bad "the old fixed coordinator refusal is gone ($(cat "$tmp/forced.err"))" || ok
+# Over budget on the coordinator host exits 4: five recent small starts, then a heavy-free 6th small job.
+now_s=$(date +%s)
+printf '{"starts":[%s]}\n' "$(for i in 1 2 3 4 5; do printf '{"host":"thishost","at":%s},' "$now_s"; done | sed 's/,$//')" >"$tmp/recent-2229.json"
+WORKER_PLACEMENT_RECENT_FILE="$tmp/recent-2229.json" forced_start "$tmp/load-forced-ok.sh" thishost
+[ "$forced_ec" = 4 ] && grep -q '5 small jobs' "$tmp/forced.err" && ok || bad "6th small job on the coordinator host exits 4 ($forced_ec) $(cat "$tmp/forced.err")"
+WORKER_PLACEMENT_RECENT_FILE="$tmp/recent-2229.json" forced_start "$tmp/load-forced-ok.sh" thishost --force-host because
+[ "$forced_ec" = 0 ] && ok || bad "--force-host lifts the 5 small job limit ($forced_ec) $(cat "$tmp/forced.err")"
+# --force-host never lifts the heavy rule: a heavy claim on the host holds even with a reason.
+printf '{"starts":[{"host":"thishost","at":%s,"heavy":true}]}\n' "$now_s" >"$tmp/recent-2229.json"
+WORKER_PLACEMENT_RECENT_FILE="$tmp/recent-2229.json" forced_start "$tmp/load-forced-ok.sh" thishost --force-host because
+[ "$forced_ec" = 4 ] && grep -q 'does not lift the heavy rule' "$tmp/forced.err" && ok || bad "--force-host does not lift the heavy rule ($forced_ec) $(cat "$tmp/forced.err")"
 grep -q 'worker-startup: live workers' "$tmp/forced.err" && ok || bad "start prints the live worker spread ($(cat "$tmp/forced.err"))"
 
 # No --on: still goes through placement

@@ -365,12 +365,17 @@ check_forced_host() { # <host> <spec_file> <repo_selector> <force_reason>
   [ "$ec" -eq 2 ] && die "worker-placement failed (fleet config unreadable or malformed)"
   [ -n "$json" ] || die "worker-placement failed"
   [ "$(printf '%s' "$json" | jq -r '.ok')" != true ] || return 0
-  if [ -n "$reason" ]; then
+  # --force-host lifts a load or small job limit, never the heavy rule (a heavy job runs alone on the coordinator host, #2229).
+  if [ -n "$reason" ] && [ "$(printf '%s' "$json" | jq -r '.heavy_rule // false')" != true ]; then
     echo "worker-startup: force-host: $reason ($(printf '%s' "$json" | jq -r '.line'))" >&2
     return 0
   fi
   printf '%s\n' "$(printf '%s' "$json" | jq -r '.line')" >&2
-  echo 'worker-startup: pass --force-host REASON to start there anyway' >&2
+  if [ "$(printf '%s' "$json" | jq -r '.heavy_rule // false')" = true ]; then
+    echo 'worker-startup: --force-host does not lift the heavy rule (a heavy job runs alone there)' >&2
+  else
+    echo 'worker-startup: pass --force-host REASON to start there anyway' >&2
+  fi
   exit 4
 }
 

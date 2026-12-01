@@ -804,7 +804,8 @@ def check_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
             if refusal:
                 if target in busy:
                     refusal = 'a heavy job already runs there (%s), %s' % (busy[target], refusal)
-                return {'ok': False, 'host': target, 'reason': refusal}
+                # The heavy rule (a heavy job alone) holds even under --force-host; only the 5 small job limit can be forced.
+                return {'ok': False, 'host': target, 'reason': refusal, 'heavy_rule': is_heavy or target in busy}
         elif target in busy:
             return {'ok': False, 'host': name, 'reason': 'a heavy job already runs there (%s), a second would overload it' % busy[target]}
     ceiling = ceiling_for(name, config) if name else None

@@ -9,6 +9,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 export WORKER_PLACEMENT_COUNT_WORKERS=0
 py=$here/../worker-placement.py
 tmp=$(mktemp -d)
+# Pin HOME: light picks on the local host read ~/orca/workspaces/*/_checks.lock, which is live on a busy host (#2229).
+export HOME="$tmp/pinned-home"; mkdir -p "$HOME"
 trap 'rm -rf "$tmp"' EXIT
 fail() { echo "FAIL $*" >&2; exit 1; }
 
