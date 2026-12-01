@@ -31,7 +31,7 @@ def builder(**extra):
     return row
 
 
-def scan(pr, workers, state=None):
+def scan(pr, workers, state=None, send_ok=True):
     starts, mails = [], []
     state = {'issue_scan_backlog_sweep_at': 1} if state is None else state
     with patch.object(fw, 'rpc', side_effect=base.fake_rpc):
@@ -40,7 +40,7 @@ def scan(pr, workers, state=None):
             pr_fetch=lambda _r: [pr], list_issues=lambda _r: [],
             gate_check=lambda _c: True, admit_fn=lambda *_a: {'admitted': True, 'occupied': 0},
             start_worker=lambda command: starts.append(command) or 0, act=lambda _c: 0,
-            notify_worker=lambda terminal, text: mails.append((terminal, text)))
+            notify_worker=lambda terminal, text: mails.append((terminal, text)) or send_ok)
     return starts, mails, notices, bits, state
 
 
@@ -72,6 +72,22 @@ class FailGoesToBuilder(unittest.TestCase):
         pr2 = base.open_pr(9, comments=[{'body': 'Review: FAIL head=%s' % ('d' * 40)}])
         pr2['headRefOid'] = 'd' * 40
         self.assertEqual(len(scan(pr2, [builder()], state)[1]), 1)
+
+
+class FailThatCannotBeSent(unittest.TestCase):
+    def test_failed_send_falls_back_to_digest_and_retries_the_mail(self):
+        pr = base.open_pr(9, comments=[FAIL])
+        state = {'issue_scan_backlog_sweep_at': 1}
+        _s, mails, notices, bits, _st = scan(pr, [builder()], state, send_ok=False)
+        self.assertEqual(len(mails), 1)
+        self.assertTrue(any(n.startswith('FAIL: send to architect-pm') for n in notices))
+        self.assertIn('rework_fail_digest=9', bits)
+        self.assertEqual(len(scan(pr, [builder()], state)[1]), 1)
+
+    def test_builder_without_a_terminal_gets_the_digest(self):
+        _s, mails, notices, _b, _st = scan(base.open_pr(9, comments=[FAIL]), [builder(terminal='')])
+        self.assertEqual(mails, [])
+        self.assertTrue(any(n.startswith('FAIL: send to architect-pm') for n in notices))
 
 
 class FailWithoutBuilder(unittest.TestCase):

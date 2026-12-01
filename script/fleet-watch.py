@@ -9319,6 +9319,16 @@ def build_babysit_command(config, repo, pr_row, kind, agent, model, builder, ver
     return command
 
 
+def _send_to_terminal(terminal, text):
+    """Send text and enter to a terminal. True only when the send went through."""
+    try:
+        rpc('terminal', 'send', '--terminal', terminal, '--text', text, '--enter')
+    except SEND_ERRORS as error:
+        log_send_failed(terminal, error)
+        return False
+    return True
+
+
 def _default_notify_worker(terminal, text):
     if not terminal or not text:
         return
@@ -11011,17 +11021,19 @@ def _issue_scan_pass(
                 continue
             if review_failed_at_head(pr_row):
                 # A live builder takes the FAIL itself, once per head, with no new worker (#2252).
+                # A row with no terminal, or a send that fails, falls through to the digest line.
                 builder = live_builder_for_pr(workers, pr_row)
-                if builder is not None:
+                if builder is not None and worker_terminal_handle(builder):
                     if not fail_mailed.get(head):
                         text = 'Review FAIL at head %s. Fix it on this PR, push, and rerun the review:\n%s' % (
                             head[:8], rework_failure_excerpt(pr_row))
-                        if mail_worker(notify_worker or _default_notify_worker, builder, text, allow_settled=False):
+                        if (notify_worker or _send_to_terminal)(worker_terminal_handle(builder), text):
                             fail_mailed[head] = True
                             if persist_state:
                                 persist_state()
-                    log_bits.append('rework_fail_builder=%d' % pr_num)
-                    continue
+                    if fail_mailed.get(head):
+                        log_bits.append('rework_fail_builder=%d' % pr_num)
+                        continue
                 # A FAIL goes to architect-pm for redesign first, never to an automatic builder (#1209).
                 if not fail_noted.get(head):
                     fail_noted[head] = True
