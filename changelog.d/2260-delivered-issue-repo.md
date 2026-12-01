@@ -1,0 +1,1 @@
+`worker-startup.sh` no longer refuses a start because a merged PR in another repo closes the same issue number. A brief that says `Refs #n` with no repo is checked against the `--repo` target or the `--worktree-path` repo, and the check is skipped when neither names a GitHub repo.
