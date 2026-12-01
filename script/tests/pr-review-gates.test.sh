@@ -153,6 +153,31 @@ else
   bad "startup launch record ($pair)"
 fi
 
+# 9b. --model reaches Orca for claude, antigravity and grok, never for copilot (#2270); copilot's model still lands in the launch record.
+argv_stub="$tmp/orca-argv"
+cat >"$argv_stub" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >"$ARGV_OUT"
+printf '{"ok":true,"result":{"dispatchId":"%s"}}' "$DISPATCH_OUT"
+EOS
+chmod +x "$argv_stub"
+for ag in claude antigravity grok copilot; do
+  ARGV_OUT="$tmp/argv-$ag" DISPATCH_OUT="ctx_model_$ag" ORCA_CLI_COMMAND="$argv_stub" \
+    pr_review_gates_orchestration_worker_start "$ag" model-x /tmp/wt-m -- \
+    --run r --spec b --agent "$ag" --model model-x --from t >/dev/null
+  if [ "$ag" = copilot ]; then
+    if ! grep -q -- '--model' "$tmp/argv-$ag" && grep -q -- '--agent copilot --from t' "$tmp/argv-$ag"; then
+      ok "copilot start passes no --model to Orca"
+    else
+      bad "copilot argv ($(cat "$tmp/argv-$ag"))"
+    fi
+    [ "$(pr_review_gates_worker_agent_model ctx_model_copilot)" = $'copilot\tmodel-x' ] \
+      && ok "copilot launch record keeps the model" || bad "copilot launch record"
+  else
+    grep -q -- '--model model-x' "$tmp/argv-$ag" && ok "$ag start still passes --model" || bad "$ag argv ($(cat "$tmp/argv-$ag"))"
+  fi
+done
+
 # 10. author=unknown: checked-out branch in the PR's repo beats a same-named worktree in another repo (#771).
 other_wt="$tmp/other/dot-771"
 right_wt="$tmp/right/wt-abc"
