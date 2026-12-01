@@ -224,3 +224,17 @@ test("size falls back to the closing issue label when the PR has none", () => {
   expect([m.worker_starts_per_pr_l_n, m.worker_starts_per_pr_l_max]).toEqual(["1", "4"]); // the PR label wins
   expect(m.worker_starts_per_pr_m_n).toBe("0");
 });
+
+test("worker starts count rows keyed by the PR number as well as the closing issue", () => {
+  const d: Data = {
+    now: "2026-11-09T12:00:00Z",
+    issues: [],
+    prs: [
+      { number: 50, title: "a", mergedAt: "2026-11-08T12:00:00Z", labels: ["size:S"], firstChecksConclusion: null, closingIssue: { number: 7, readyAt: null, reopened: false } },
+      { number: 51, title: "b", mergedAt: "2026-11-08T12:00:00Z", labels: ["size:S"], firstChecksConclusion: null, closingIssue: { number: 8, readyAt: null, reopened: false } },
+    ],
+  };
+  // PR 50: 3 rows under issue 7 plus 1 verifier row under 50. PR 51: only a verifier row under 51.
+  const m = computeMetrics(d, 7, new Map(), new Map([[7, 3], [50, 1], [51, 1]]));
+  expect([m.worker_starts_per_pr_s_n, m.worker_starts_per_pr_s_max, m.worker_starts_per_pr_s_median]).toEqual(["2", "4", "2.5"]);
+});

@@ -19,9 +19,9 @@
 // earliest row per issue counts). Stages per merged PR: queue is ready-for-agent to dispatch,
 // build is dispatch to the first Checks result on the PR's first commit, merge is that result to
 // merge. A PR is fully verified when all four timestamps exist and run in order.
-// Worker starts per merged PR: the number of log rows for its closing issue (every start writes
-// one), reported per size label (size:S, size:M, size:L; no size label counts as M) as median,
-// p90, max and sample count. A PR with no log row for its issue is left out, never counted as zero.
+// Worker starts per merged PR: the number of log rows for its closing issue plus the rows keyed by
+// the PR's own number (every start writes one), reported per size label (size:S, size:M, size:L; no size label counts as M) as median,
+// p90, max and sample count. A PR with no log row under either number is left out, never counted as zero.
 import { readFileSync } from "node:fs";
 
 export type Pr = {
@@ -143,8 +143,10 @@ export function computeMetrics(
 
   const bySize: Record<string, number[]> = { S: [], M: [], L: [] };
   for (const p of prs) {
-    const n = p.closingIssue ? starts.get(p.closingIssue.number) : undefined;
-    if (n === undefined) continue;
+    const a = p.closingIssue ? starts.get(p.closingIssue.number) : undefined;
+    const b = starts.get(p.number); // verifier rows are often keyed by the PR number
+    if (a === undefined && b === undefined) continue;
+    const n = (a ?? 0) + (b ?? 0);
     const sizeOf = (labels: string[]) => labels.map((l) => l.match(/^size:([SML])$/i)?.[1].toUpperCase()).find(Boolean);
     const size = sizeOf(p.labels) ?? sizeOf(p.closingIssue?.labels ?? []) ?? "M"; // PR label, then issue label (as pr-review.sh)
     bySize[size].push(n);

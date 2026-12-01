@@ -31,7 +31,7 @@ Exit 0 when clean, 1 on any finding (also for `--report`), 2 on a usage error.
 
 ## Worker starts per PR
 
-The same run prints `worker_starts_per_pr_<s|m|l>_<median|p90|max|n>`: worker starts per merged PR, grouped by the PR's `size:` label, else its closing issue's (no size label counts as M). A start is one row in the dispatch log for the PR's closing issue, so builder, verifier, PR owner and rework starts all count. A PR whose issue has no log row is left out of the sample, never counted as zero. The goal is two starts per PR (#2245).
+The same run prints `worker_starts_per_pr_<s|m|l>_<median|p90|max|n>`: worker starts per merged PR, grouped by the PR's `size:` label, else its closing issue's (no size label counts as M). A start is one row in the dispatch log keyed by the PR's closing issue or by the PR number (verifier rows often use the PR number), so builder, verifier, PR owner and rework starts all count. A PR with no log row under either number is left out of the sample, never counted as zero. The goal is two starts per PR (#2245).
 
 Per host fleet metrics are out of scope for `script/team-audit-metrics.ts`.
 
