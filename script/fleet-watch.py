@@ -6609,6 +6609,8 @@ def build_rework_start_command(config, repo, pr_row, route=None):
         command += ['--base-branch', pr_base_ref(root, branch)]
     if route:
         command += ['--route-override', 'Strong rework (#1396)']
+    if issue_scan_sensitive(pr_row):
+        command.append('--sensitive')  # worker-startup re-picks and must do the same (#2287)
     return [part for part in command if part]
 
 
@@ -9319,6 +9321,8 @@ def build_babysit_command(config, repo, pr_row, kind, agent, model, builder, ver
     branch = pr_row.get('headRefName') or ''
     if branch:
         command += ['--base-branch', pr_base_ref(root, branch)]
+    if kind != 'verifier' and issue_scan_sensitive(pr_row):
+        command.append('--sensitive')  # the fixer is a builder start: worker-startup re-picks and must do the same (#2287)
     return command
 
 
@@ -9979,10 +9983,12 @@ def babysit_pass(
                 log_bits.append('review_gate_runner_error_%s' % repo_name)
         return runner_state[repo_name] == 'none'
 
-    def cached_pick(role, avoid_family=None, avoid_provider=None):
-        key = (role, avoid_family or '', avoid_provider or '')
+    def cached_pick(role, avoid_family=None, avoid_provider=None, sensitive=False):
+        key = (role, avoid_family or '', avoid_provider or '', sensitive)
         if key not in picks:
-            if avoid_family:
+            if sensitive:
+                picks[key] = pick(role, sensitive=True)
+            elif avoid_family:
                 try:
                     extra = {'avoid_provider': avoid_provider} if avoid_provider else {}
                     picks[key] = pick(role, avoid_family=avoid_family, **extra)
@@ -10219,7 +10225,7 @@ def babysit_pass(
             continue
         # A PR whose Grok verifier failed or stalled takes the next family (ADR 0003).
         no_grok = 'grok' if kind == 'verifier' and (grok_taken or grok_fell_back(state, repo, number)) else None
-        picked = cached_pick(role, avoid_fam, no_grok)
+        picked = cached_pick(role, avoid_fam, no_grok, sensitive=kind != 'verifier' and issue_scan_sensitive(pr_row))
         chosen = choose_pick(picked, avoid=avoid)
         if not chosen:
             why = pick_failure_reason(picked, avoid)
@@ -11076,7 +11082,10 @@ def _issue_scan_pass(
                 continue
             route = None
             if rework_needs_strong(repo, pr_row, int(rounds.get(pr_key, 0))):
-                route = choose_pick((pick_fn or pick_role)('fullstack-dev', tier='strong'))
+                strong_pick = pick_fn or pick_role
+                route = choose_pick(
+                    strong_pick('fullstack-dev', tier='strong', sensitive=True) if issue_scan_sensitive(pr_row)
+                    else strong_pick('fullstack-dev', tier='strong'))
                 log_bits.append('rework_strong=%d:%s' % (pr_num, route[1] if route else 'none'))
             command = build_rework_start_command(config, repo, pr_row, route)
             if command is None:
