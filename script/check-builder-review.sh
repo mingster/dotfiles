@@ -3,19 +3,21 @@
 # or a PASS whose patch= matches the head's patch id (a rebase keeps the patch id, #2248).
 # Usage: check-builder-review.sh [--repo owner/name] <pr> <head sha>
 #        check-builder-review.sh [--repo owner/name] --worktree <dir>   (PR and head come from the branch in <dir>)
-# Exit 0: the review exists, the PR is closed unmerged (nothing can ship), or --worktree finds no PR for the branch.
+#        --outcome <value> is the worker_done outcome; blocked ships nothing, so it needs no review (#2248).
+# Exit 0: the review exists, the outcome is blocked, the PR is closed unmerged (nothing can ship), or --worktree finds no PR for the branch.
 # Exit 1: no PASS at that head. The message names the fix: bash ~/dotfiles/script/pr-review.sh <pr> <sha>.
 # Exit 2: usage. pr-review.sh starts a fresh cold reviewer, so a builder may and must run it itself.
 set -euo pipefail
 
-usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
-repo="" pr="" sha="" worktree=""
+repo="" pr="" sha="" worktree="" outcome=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) usage ;;
     --repo) [ $# -ge 2 ] || usage; repo=$2; shift 2 ;;
     --worktree) [ $# -ge 2 ] || usage; worktree=$2; shift 2 ;;
+    --outcome) [ $# -ge 2 ] || usage; outcome=$2; shift 2 ;;
     *) if [ -z "$pr" ]; then pr=$1; elif [ -z "$sha" ]; then sha=$1; else usage; fi; shift ;;
   esac
 done
@@ -24,6 +26,9 @@ if [ -n "$worktree" ]; then
 elif [ -z "$pr" ] || [ -z "$sha" ]; then
   usage
 fi
+
+# A blocked worker has no finished work to review (#2248).
+[ "$outcome" = blocked ] && exit 0
 
 gh_args=(pr view)
 [ -z "$pr" ] || gh_args+=("$pr")

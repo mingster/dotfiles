@@ -14,7 +14,7 @@ user message introduces a new `--dispatch-id ctx_<id2>`. Past STOP turns, denies
 tool except reading and the `orca` commands a worker needs to send worker_done or ask.
 Exit 0 always; anything it cannot parse is let through.
 """
-import json, os, re, subprocess, sys
+import json, os, re, shlex, subprocess, sys
 
 WARN, STOP = 120, 200
 WORKSPACES = os.path.realpath(os.path.expanduser("~/orca/workspaces"))
@@ -166,13 +166,66 @@ def is_builder(transcript):
     return False
 
 
-def missing_review(cwd):
+WD_SEGMENT_RE = re.compile(r"\s*orca(?:-dev)?\s+orchestration\s+send\b.*--type(?:=|\s+)['\"]?worker_done\b", re.S)
+
+
+def shell_segments(cmd):
+    """The command split on &&, ||, ;, | and newlines outside quotes; the whole command when its quotes do not balance."""
+    segs, cur, quote, i = [], [], None, 0
+    while i < len(cmd):
+        c = cmd[i]
+        if quote:
+            if c == "\\" and quote == '"' and i + 1 < len(cmd):
+                cur.append(cmd[i:i + 2]); i += 2; continue
+            if c == quote:
+                quote = None
+        elif c == "\\" and i + 1 < len(cmd):
+            cur.append(cmd[i:i + 2]); i += 2; continue
+        elif c in "'\"":
+            quote = c
+        elif c in ";|\n" or cmd.startswith("&&", i):
+            segs.append("".join(cur)); cur = []
+            i += 2 if cmd.startswith(("&&", "||"), i) else 1
+            continue
+        cur.append(c); i += 1
+    segs.append("".join(cur))
+    return [cmd] if quote else segs
+
+
+def command_outcome(cmd):
+    """The --outcome of the one worker_done command in cmd. "" (gate applies) unless it carries exactly one outcome or only failed ones."""
+    segs = [s for s in shell_segments(cmd) if WD_SEGMENT_RE.match(s)]
+    if len(segs) != 1:
+        return ""
+    seg = segs[0]
+    try:
+        toks = shlex.split(seg)
+    except ValueError:
+        # shlex cannot read $( ... ) bodies with odd quotes. Only a failed report is honoured from the text, so blocked and succeeded are still checked.
+        return "failed" if re.search(r"--outcome(?:=|\s+)['\"]?failed\b", seg) else ""
+    vals, i = [], 0
+    while i < len(toks):
+        t = toks[i]
+        if t in ("--body", "--subject"):
+            i += 2; continue
+        if t == "--outcome":
+            vals.append(toks[i + 1] if i + 1 < len(toks) else "")
+            i += 2; continue
+        if t.startswith("--outcome="):
+            vals.append(t.split("=", 1)[1])
+        i += 1
+    if len(vals) == 1:
+        return vals[0]
+    return "failed" if vals and all(v == "failed" for v in vals) else ""
+
+
+def missing_review(cwd, outcome=""):
     """The check script's message when this worktree's PR head has no `Review: PASS head=<sha>`, else ''.
     A missing script, a timeout or any other failure lets the worker_done through (#1675)."""
     if not os.path.isfile(REVIEW_CHECK):
         return ""
     try:
-        r = subprocess.run(["bash", REVIEW_CHECK, "--worktree", cwd], capture_output=True, text=True, timeout=60)
+        r = subprocess.run(["bash", REVIEW_CHECK, "--worktree", cwd, *(["--outcome", outcome] if outcome else [])], capture_output=True, text=True, timeout=60)
     except Exception:
         return ""
     return r.stderr.strip() if r.returncode == 1 else ""
@@ -298,8 +351,9 @@ def main():
                     "permissionDecisionReason": "You have unread orchestration messages. Handle them, then send worker_done again, "
                     "or Orca opens a 'New messages' follow-up dispatch on your finished terminal.\n" + body}}))
                 return
-            if not re.search(r"--outcome(?:=|\s+)['\"]?failed\b", cmd) and is_builder(transcript):
-                why = missing_review(cwd)
+            outcome = command_outcome(cmd)
+            if outcome != "failed" and is_builder(transcript):
+                why = missing_review(cwd, outcome)
                 if why:
                     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                         "permissionDecisionReason": why}}))
