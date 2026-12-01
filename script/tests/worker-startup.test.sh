@@ -1075,6 +1075,9 @@ set -e
 [ "$(git -C "$rem_state" rev-parse HEAD)" = "$rem_state_tip" ] && ok || bad "remote state dir fast-forwarded"
 [ "$(git -C "$rem_app" rev-parse HEAD)" = "$rem_app_tip" ] && ok || bad "remote app checkout fast-forwarded"
 grep -q 'orchestration worker-start' "$tmp/orca-rem-ok.log" && ok || bad "remote start dispatches after target host check"
+# 2136: a start with --on naming another host gates on that host; the gate stub records the arguments
+grep -Fq -- 'usage-gate check --provider claude --model claude-sonnet-5-5-medium --host rem-env' "$gate_invoked" && ok \
+  || bad "remote start passes --host rem-env to usage-gate check ($(tail -3 "$gate_invoked"))"
 
 # --- Stall restart mode (--task + --retry-of + --worktree) ---
 : >"$tmp/orca-retry.log"

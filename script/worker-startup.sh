@@ -93,6 +93,10 @@ need_cmd() { command -v "$1" >/dev/null 2>&1 || die "missing required command: $
 usage_gate_check() { # <agent> <model> <title> <environment, empty for this host>
   local extra=()
   [ "$1" != copilot ] || extra=(--host "${4:-$(this_host_name)}" --title "$3")
+  # A start with --on naming another host is gated on that host's workers, not this one's (#2136).
+  if [ "$1" != copilot ] && [ -n "${4:-}" ] && [ "$(printf '%s' "$4" | tr '[:upper:]' '[:lower:]')" != "$(this_host_name)" ]; then
+    extra=(--host "$4")
+  fi
   "$python3" "${USAGE_GATE_CLI:-$here/usage-gate.py}" check --provider "$1" ${2:+--model "$2"} ${extra[@]+"${extra[@]}"} >&2
 }
 

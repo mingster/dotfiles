@@ -28,9 +28,9 @@ os.environ["FLEET_PULL_CONFIG"] = _CONFIG_DIR + "/fleet-pull.json"  # nor this h
 cached_live_workers = ug.live_workers
 
 
-def real_live_workers(provider):
+def real_live_workers(provider, host=None):
     ug.ACTIVE_WORKERS.clear()  # each case reads its own worker list
-    return cached_live_workers(provider)
+    return cached_live_workers(provider, host)
 
 
 ug.live_workers = lambda provider: []  # tests never run orca; the running count cases patch this
@@ -1185,6 +1185,80 @@ class IdleReading(unittest.TestCase):
 
 
 GROK_BUSY = {"provider": "grok", "verdict": "blocked", "reason": "one live grok worker per host"}
+
+
+class GrokOnHost2136(unittest.TestCase):
+    """check --provider grok --host B counts B's own worker list, not this host's (#2136)."""
+
+    def setUp(self):
+        ug.ACTIVE_WORKERS.clear()
+        ug.REMOTE_WORKERS.clear()
+        self.addCleanup(ug.ACTIVE_WORKERS.clear)
+        self.addCleanup(ug.REMOTE_WORKERS.clear)
+        live = {"agent": "grok", "liveness": "live"}
+        self.lists = {None: [live], "b": []}
+
+    def serve(self):
+        calls = []
+
+        def out(args, **kwargs):
+            calls.append(args)
+            host = args[args.index("--on") + 1] if "--on" in args else None
+            if self.lists[host] is None:
+                raise RuntimeError("unreachable")
+            return mock.Mock(stdout=json.dumps({"result": {"workers": self.lists[host], "scope": {"source": "all"}}}))
+        return calls, mock.patch.object(ug.subprocess, "run", side_effect=out)
+
+    def gate(self, *extra):
+        with mock.patch.object(ug, "live_workers", real_live_workers), \
+                mock.patch.object(ug, "grok_blocked_until", return_value=None), \
+                mock.patch.object(ug, "this_host", return_value="a"), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            status = ug.main(["check", "--provider", "grok", *extra])
+        return status, json.loads(out.getvalue())
+
+    def test_a_local_grok_worker_does_not_block_another_host(self):
+        calls, patched = self.serve()
+        with patched:
+            status, result = self.gate("--host", "B")
+        self.assertEqual((status, result["verdict"]), (0, "allowed"))
+        self.assertEqual(result["source"], "Orca worker state: live grok workers on b")
+        self.assertTrue(all("--on" in c and c[c.index("--on") + 1] == "b" for c in calls))
+
+    def test_a_grok_worker_on_that_host_blocks(self):
+        self.lists["b"] = [{"agent": "grok", "liveness": "live"}]
+        self.lists[None] = []
+        calls, patched = self.serve()
+        with patched:
+            status, result = self.gate("--host", "B")
+        self.assertEqual((status, result["verdict"], result["running"]), (3, "blocked", 1))
+
+    def test_no_host_or_this_host_counts_this_hosts_rows(self):
+        for extra in ((), ("--host", "A"), ("--host", "local")):
+            ug.ACTIVE_WORKERS.clear()
+            calls, patched = self.serve()
+            with patched:
+                status, result = self.gate(*extra)
+            self.assertEqual((status, result["verdict"], result["source"]),
+                             (3, "blocked", "Orca worker state: live grok workers on this host"))
+            self.assertFalse(any("--on" in c for c in calls))
+
+    def test_an_unreadable_host_list_is_unknown(self):
+        self.lists["b"] = None
+        calls, patched = self.serve()
+        with patched:
+            status, result = self.gate("--host", "B")
+        self.assertEqual((status, result["verdict"]), (4, "unknown"))
+
+    def test_pick_uses_the_named_hosts_grok_count(self):
+        seen = []
+        with mock.patch.object(ug, "run", side_effect=lambda provider, *a, **k: seen.append((provider, k.get("host")))
+                               or {"provider": provider, "verdict": "blocked"}), \
+                mock.patch.object(ug, "load_presets", return_value={"roles": {"qa-sdet": {
+                    "chain": [{"provider": "grok", "model": "grok-4.7"}]}}}), \
+                mock.patch.object(ug, "grok_verifier_row", side_effect=lambda row, hosts: row):
+            ug.pick("qa-sdet", "claude", None, 95, 1, hosts=("B",))
+        self.assertIn(("grok", "B"), seen)
 
 
 class Pick(unittest.TestCase):
