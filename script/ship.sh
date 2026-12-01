@@ -418,6 +418,8 @@ wording_only_carry() { # <verdict_head> <current_head>
 file_pages=$(gh api --paginate "repos/$repo/pulls/$pr/files") || refuse "cannot read PR $pr files"
 # shellcheck disable=SC2034
 files=$(jq -s '[.[][] | (.filename // .path)]' <<<"$file_pages") || refuse "invalid PR $pr file list"
+# The money path check also reads the old name of a renamed file (#2241): a rename away from a money path is still gated.
+files_money=$(jq -s '[.[][] | (.filename // .path), (.previous_filename // empty)]' <<<"$file_pages") || refuse "invalid PR $pr file list"
 # shellcheck disable=SC2034
 # GitHub refuses a very large diff (PullRequest.diff too_large). Then build the same diff locally from the base and head commits, so every lane check still reads the same content (#1162).
 diff_err=$(mktemp) || refuse "cannot create a temp file"
@@ -981,7 +983,7 @@ esac
 if [ "$lane" != generated ]; then
   secops_why=""
   # No grep -m1: it closes the pipe early and pipefail would then read a large file list as "no match".
-  money_hit=$(jq -r '.[]' <<<"$files" | grep -iE -- "$REVIEW_MODEL_MONEY" | head -n 1 || true)
+  money_hit=$(jq -r '.[]' <<<"$files_money" | grep -iE -- "$REVIEW_MODEL_MONEY" | head -n 1 || true)
   [ -z "$money_hit" ] || secops_why="money path $money_hit"
   while IFS= read -r ref; do
     [ -n "$ref" ] || continue
@@ -1000,6 +1002,18 @@ if [ "$lane" != generated ]; then
         | select(.h == $h and (.r == "FAIL" or (($e or $mn | not) and .v != .a)))] | last | (. != null and .r != "FAIL")' <<<"$info" >/dev/null \
       || refuse "needs secops-finops Verdict at ${head:0:12} ($secops_why)"
   fi
+  # 4c. Per role (#2241). The newest Verdict of each role decides, so a FAIL from one role is not hidden by a PASS from another.
+  # Not limited to $head: a carried head can drop a FAIL posted at an older head. A flagged (edited or minimized) PASS does not count.
+  # A role is the role= field; a Verdict without one is the qa lane's (shown as "no role tag").
+  failed_roles=$(jq -r '
+    [ .comments[]? | {f: ((.includesCreatedEdit // false) or (.isMinimized // false)), l: (.body // "" | split("\n")[0])}
+      | select(.l | test("^Verdict: (PASS\\+NOTES|PASS|FAIL) head=[0-9a-f]{40} "))
+      | {f, res: (.l | split(" ")[1]), role: ((.l | match(" role=([a-z-]+)$") | .captures[0].string) // "")}
+      | select(.f | not or .res == "FAIL") ]
+    | reduce .[] as $r ({}; .[$r.role] = $r.res)
+    | to_entries | map(select(.value == "FAIL") | (if .key == "" then "no role tag" else .key end)) | join(", ")
+  ' <<<"$info") || refuse "cannot read Verdict comments on PR $pr"
+  [ -z "$failed_roles" ] || refuse "Verdict FAIL from $failed_roles on PR $pr is not answered by a later Verdict from the same role"
 fi
 
 review_fail_blocks_merge

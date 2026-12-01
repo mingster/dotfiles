@@ -1969,6 +1969,16 @@ run_ship --repo example/repo --pr "$so_pr"; so_expect "a newest role Verdict fro
 so_case "Closes #900"; so_secops "$so_pr" PASS "$so_head" ctx_same ctx_same; post_verdict "$so_pr" PASS "$so_head"
 run_ship --repo example/repo --pr "$so_pr"; so_expect "an older secops PASS whose verifier is its author does not count" refused 'needs secops-finops Verdict'
 
+# A FAIL from one role blocks until a later Verdict from that role passes, whatever the other role posts (#2241).
+so_case "Closes #900"; post_verdict "$so_pr" FAIL "$so_head"; so_secops "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "qa FAIL then secops PASS at one head refuses" refused 'not answered by a later Verdict from the same role'
+so_case "Closes #900"; post_verdict "$so_pr" FAIL "$so_head"; so_secops "$so_pr" PASS "$so_head"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "qa FAIL, secops PASS, qa PASS merges" merged
+# A rename away from a money path is gated on its old path (#2241).
+so_case "Body" web/app/x.ts; post_verdict "$so_pr" PASS "$so_head"
+jq '.files[0].previous_filename = "web/payments/x.ts"' "$MF_GH_DIR/pr-$so_pr.json" > "$MF_GH_DIR/pr-$so_pr.tmp" && mv "$MF_GH_DIR/pr-$so_pr.tmp" "$MF_GH_DIR/pr-$so_pr.json"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a rename away from a money path needs secops" refused 'needs secops-finops Verdict'
+
 # Link forms GitHub accepts: "Closes: #N" and a full issue URL.
 so_case "Closes: #900"; post_verdict "$so_pr" PASS "$so_head"
 run_ship --repo example/repo --pr "$so_pr"; so_expect "Closes: #N is checked for Secops: required" refused 'needs secops-finops Verdict'
