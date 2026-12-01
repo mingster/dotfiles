@@ -1,0 +1,1 @@
+- ci: the `Run changed script tests` step has a 30 minute timeout, and the quiet-ready fixtures live under `script/tests/fixtures/fleet-watch/` so a fixture change runs the fleet-watch tests instead of the full suite (#2273).

@@ -18,7 +18,7 @@ spec.loader.exec_module(fw)
 
 NOW = 1_796_000_000
 CONFIG = {'runs': [{'id': 'run_1', 'terminal': 'term_coord'}]}
-FIXTURES = Path(__file__).parent / 'fixtures' / 'quiet_ready'
+FIXTURES = Path(__file__).parent / 'fixtures' / 'fleet-watch' / 'quiet_ready'
 
 
 def fixture(name):
