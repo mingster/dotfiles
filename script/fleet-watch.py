@@ -5582,7 +5582,7 @@ def pr_budget_size(repo, pr_row, labels_of=None):
         names = (labels_of or issue_label_names_or_none)(repo, number)
         if names is None:
             return ''
-        sizes.append(next((size for size in ('S', 'L') if 'size:' + size in names), 'M'))
+        sizes.append(next((size for size in ('L', 'S') if 'size:' + size in names), 'M'))  # both labels: L, as ship.sh
     return max(sizes, key=_SIZE_ORDER.index) if sizes else 'M'
 
 
@@ -9651,13 +9651,21 @@ def tier0_ship_pending(config, state, repo, pr_row):
 
     Once the auto-ship has tried this head and the PR is still open, or when fleet-watch does not auto-ship
     this repo, the old rule applies and a verifier starts."""
-    head = pr_row.get('headRefOid') or ''
     if pr_tier(pr_row) != 0 or not cold_review_passed_at_head(pr_row):
         return False
+    return auto_ship_pending(config, state, repo, pr_row)
+
+
+def tier0_auto_ship_on(config, repo):
+    """True when the issue scan auto-ships PRs of this repo."""
     scan = config.get('issue_scan') or {}
-    if not scan.get('enabled') or repo not in (scan.get('pr_repos') or scan.get('repos') or []):
-        return False
-    return not ((state.get('issue_scan_ship') or {}).get(repo) or {}).get(head)
+    return bool(scan.get('enabled')) and repo in (scan.get('pr_repos') or scan.get('repos') or [])
+
+
+def auto_ship_pending(config, state, repo, pr_row):
+    """True when fleet-watch auto-ships this repo and has not yet tried this head (#1730, #2259)."""
+    head = pr_row.get('headRefOid') or ''
+    return tier0_auto_ship_on(config, repo) and not ((state.get('issue_scan_ship') or {}).get(repo) or {}).get(head)
 
 
 def review_to_verifier_s(pr_row, head, now):
@@ -9988,7 +9996,8 @@ def babysit_pass(
                 continue
             # A size:S PR never gets a verifier: it ships on a cold Review PASS and green Checks (#2259). A Review PASS
             # model=none is no review, so it waits for the builder to rerun pr-review.sh; stage_budget flags it if that stalls.
-            if pr_budget_size(repo, pr_row) == 'S':
+            # Like tier 0, a verifier starts once the auto-ship tried this head or when this repo is not auto-shipped.
+            if auto_ship_pending(config, state, repo, pr_row) and pr_budget_size(repo, pr_row) == 'S':
                 lines.append(_babysit_line(repo, number, head, 'skip',
                                            'size-s' if cold_review_passed_at_head(pr_row) else 'size-s-needs-cold-review'))
                 continue
@@ -12662,6 +12671,8 @@ def grok_weekly_limit_watch(config, workers, read=None, now=None):
         terminal = worker_terminal_handle(w)
         if not terminal:
             continue
+        if gate.grok_blocked_until(now) is not None:
+            return None  # already blocked: a screen still showing the limit must not push the reset later
         env = remote_environment(w) if worker_is_remote(w, config) else ''
         try:
             if read is not None:

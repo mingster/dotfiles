@@ -96,6 +96,12 @@ class FleetWatchFeedsTheScreen(unittest.TestCase):
         self.assertEqual(until, NOW + WEEK)
         self.assertEqual(ug.grok_blocked_until(NOW + 3600, self.path), NOW + WEEK)
 
+    def test_a_screen_still_showing_next_pass_does_not_push_the_block_later(self):
+        fw.grok_weekly_limit_watch({}, [self.worker()], now=NOW, read=lambda t, e: orca_screen(SCREEN))
+        self.assertIsNone(fw.grok_weekly_limit_watch({}, [self.worker()], now=NOW + 3600,
+                                                     read=lambda t, e: orca_screen(SCREEN)))
+        self.assertIsNone(ug.grok_blocked_until(NOW + WEEK + 1, self.path))
+
     def test_a_working_grok_screen_or_another_agent_blocks_nothing(self):
         self.assertIsNone(fw.grok_weekly_limit_watch({}, [self.worker()], now=NOW, read=lambda t, e: orca_screen(QUOTE)))
         self.assertIsNone(fw.grok_weekly_limit_watch({}, [self.worker(agent='claude')], now=NOW,
