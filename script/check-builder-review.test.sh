@@ -14,12 +14,13 @@ bad() { fail=$((fail + 1)); echo "FAIL $1"; }
 
 cat >"$TMP/bin/gh" <<'GH'
 #!/usr/bin/env bash
+if [ "$1 $2" = "pr diff" ]; then [ -f "$FAKE_PR_DIFF" ] || exit 1; cat "$FAKE_PR_DIFF"; exit 0; fi
 [ "$1 $2" = "pr view" ] || exit 1
 [ -f "$FAKE_PR_JSON" ] || exit 1
 cat "$FAKE_PR_JSON"
 GH
 chmod +x "$TMP/bin/gh"
-export PATH="$TMP/bin:$PATH" FAKE_PR_JSON="$TMP/pr.json"
+export PATH="$TMP/bin:$PATH" FAKE_PR_JSON="$TMP/pr.json" FAKE_PR_DIFF="$TMP/diff.txt"
 HEAD=1111111111111111111111111111111111111111
 OLD=2222222222222222222222222222222222222222
 
@@ -68,7 +69,37 @@ pr_json "nothing"
 run --worktree "$TMP"
 if [ "$rc" -ne 0 ] && grep -qF "pr-review.sh 7 $HEAD" <<<"$out"; then ok "worktree mode without a Review fails with the fix command"; else bad "worktree fail (rc=$rc, $out)"; fi
 
-rm -f "$FAKE_PR_JSON"
+# #2248: a rebase keeps the patch id, so a PASS at the pre-rebase head still counts for the same change.
+DIFF_A='diff --git a/f b/f
+--- a/f
++++ b/f
+@@ -1 +1 @@
+-old
++new
+'
+DIFF_B='diff --git a/f b/f
+--- a/f
++++ b/f
+@@ -1 +1 @@
+-old
++other
+'
+pid_of() { printf '%s' "$1" | git patch-id --verbatim | awk 'NF { print $1; exit }'; }
+printf '%s' "$DIFF_A" >"$FAKE_PR_DIFF"
+pr_json "Review: PASS head=$OLD model=sonnet patch=$(pid_of "$DIFF_A")"
+run 7 "$HEAD"
+[ "$rc" -eq 0 ] && ok "PASS at a pre-rebase head with the same patch id passes" || bad "same patch id (rc=$rc, $out)"
+
+printf '%s' "$DIFF_B" >"$FAKE_PR_DIFF"
+run 7 "$HEAD"
+[ "$rc" -ne 0 ] && ok "a different patch id with no PASS at the head is refused" || bad "different patch id passed"
+
+printf '%s' "$DIFF_A" >"$FAKE_PR_DIFF"
+pr_json "Review: PASS head=$OLD model=sonnet patch=$(pid_of "$DIFF_A")" "Review: FAIL head=$HEAD model=sonnet"
+run 7 "$HEAD"
+[ "$rc" -ne 0 ] && ok "a later FAIL at the head cancels a same patch id PASS" || bad "later FAIL ignored by patch match"
+
+rm -f "$FAKE_PR_JSON" "$FAKE_PR_DIFF"
 run --worktree "$TMP"
 [ "$rc" -eq 0 ] && ok "worktree with no PR passes (nothing to review)" || bad "no PR (rc=$rc, $out)"
 

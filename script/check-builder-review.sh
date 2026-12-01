@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# A builder may send worker_done only when its PR head carries a "Review: PASS head=<sha>" comment (#1675).
+# A builder may send worker_done only when its PR head carries a "Review: PASS head=<sha>" comment (#1675),
+# or a PASS whose patch= matches the head's patch id (a rebase keeps the patch id, #2248).
 # Usage: check-builder-review.sh [--repo owner/name] <pr> <head sha>
 #        check-builder-review.sh [--repo owner/name] --worktree <dir>   (PR and head come from the branch in <dir>)
 # Exit 0: the review exists, or --worktree finds no PR for the branch (nothing to review).
@@ -42,8 +43,27 @@ fix="bash ~/dotfiles/script/pr-review.sh $pr $sha"
 
 # The sha must be the head or a prefix of it (7 or more characters); a PASS for any other head does not count.
 case "$head" in "$sha"*) [ "${#sha}" -ge 7 ] || head="" ;; *) head="" ;; esac
-# The newest "Review: PASS|FAIL head=<head>" line decides: a later FAIL at the same head cancels an earlier PASS.
-if [ -n "$head" ] && [ "$(jq -r '.comments[].body' <<<"$json" | grep -E "^Review: (PASS|FAIL) head=$head" | tail -1 | cut -d' ' -f2)" = PASS ]; then
+pr_diff() { # the PR diff, as pr-review.sh reads it for patch=
+  local args=(pr diff "$pr")
+  [ -z "$repo" ] || args+=(--repo "$repo")
+  if [ -n "$worktree" ]; then (cd "$worktree" && gh "${args[@]}" 2>/dev/null); else gh "${args[@]}" 2>/dev/null; fi
+}
+# The head's patch id, computed the same way pr-review.sh writes patch= (#2248). Empty when the head does not match.
+pid=""
+if [ -n "$head" ]; then pid=$(pr_diff | git patch-id --verbatim | awk 'NF { print $1; exit }') || pid=""; fi
+# The newest "Review: PASS|FAIL" line that names this head or this patch id decides: a later FAIL cancels an earlier PASS.
+reviews=$(jq -r '.comments[].body' <<<"$json" | grep -E "^Review: (PASS|FAIL) " || true)
+verdict=""
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  lh="" lp=""
+  if [[ $line =~ head=([0-9a-f]+) ]]; then lh=${BASH_REMATCH[1]}; fi
+  if [[ $line =~ patch=([0-9a-f]+) ]]; then lp=${BASH_REMATCH[1]}; fi
+  if { [ -n "$head" ] && [ "$lh" = "$head" ]; } || { [ -n "$pid" ] && [ "$lp" = "$pid" ]; }; then
+    verdict=${line#Review: }; verdict=${verdict%% *}
+  fi
+done <<<"$reviews"
+if [ "$verdict" = PASS ]; then
   exit 0
 fi
 echo "check-builder-review: no 'Review: PASS head=$sha' comment on PR #$pr. Run the cold review yourself, then send worker_done:" >&2
