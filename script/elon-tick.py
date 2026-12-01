@@ -89,7 +89,7 @@ def gather(args, config):
         except Unreadable as e:
             entry['prs'] = e
         try:
-            entry['issues'] = gh_list('issue', repo, 'number,title,body,labels,createdAt', ISSUE_LIMIT)
+            entry['issues'] = gh_list('issue', repo, 'number,title,body,labels,comments,createdAt,blockedBy', ISSUE_LIMIT)
         except Unreadable as e:
             entry['issues'] = e
         snap['repos'][repo] = entry
@@ -628,13 +628,11 @@ def unstarted_reason(snap, fw, repo, issue, queued):
         return 'an open PR already covers it'
     texts = [issue.get('body') or ''] + [c.get('body') or '' for c in issue.get('comments') or [] if isinstance(c, dict)]
     if not any(fw.issue_scan_has_acceptance(t) for t in texts):
-        return 'brief lint: no brief sections (missing Acceptance, Allowed files, Grill approved)'
-    if (repo.split('/')[-1], n) in live_numbers(snap):
-        return 'a worker is already live on it'
+        return 'brief lint: no Acceptance section in the body or the brief comment (the brief also needs Allowed files and Grill approved)'
     if queued:
         deferred = ((snap['state'].get('issue_scan_deferred') or {}).get(repo) or {}).get(str(n)) \
             if isinstance(snap['state'], dict) else None
-        if deferred:
+        if deferred and time.time() - float(deferred.get('at', 0)) <= fw.ISSUE_DEFER_GAP_SECONDS:
             return 'deferred %s pass(es): %s' % (deferred.get('passes', 1), deferred.get('reason', 'unknown'))
         return 'eligible, not started yet (host cap, usage gate or start budget; read ~/.orca/logs/fleet-watch.log)'
     return 'not eligible for fleet-watch'
@@ -661,13 +659,12 @@ def check_supply(snap):
         return not_checked('W3', e)
     queued = {(repo, issue['number']) for repo, issue in queue}
     lines = []
+    busy = live_numbers(snap)
     for repo, entry in snap['repos'].items():
-        if isinstance(entry['issues'], Unreadable):
-            continue
         for issue in entry['issues']:
             if 'ready-for-agent' not in label_names(issue):
                 continue
-            if (repo.split('/')[-1], issue['number']) in live_numbers(snap):
+            if (repo.split('/')[-1], issue['number']) in busy or ('', issue['number']) in busy:
                 continue
             lines.append((repo, issue['number'], unstarted_reason(snap, fw, repo, issue, (repo, issue['number']) in queued)))
     if not lines:

@@ -346,10 +346,29 @@ cat > "$FX/gh-issue-o_proj.json" <<'JSON'
  {"number":47,"title":"held","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"},{"name":"blocked"}]}]
 JSON
 expect 'W3 reason: queued' 'o/proj#44: eligible, not started yet (host cap, usage gate or start budget'
-[[ $out == *'o/proj#45: brief lint: no brief sections (missing Acceptance, Allowed files, Grill approved)'* ]] || fail 'W3 reason: no brief'
+[[ $out == *'o/proj#45: brief lint: no Acceptance section in the body or the brief comment'* ]] || fail 'W3 reason: no brief'
 [[ $out == *'o/proj#46: blocked by #45'* ]] || fail 'W3 reason: blocked'
 [[ $out == *'o/proj#47: hold label blocked'* ]] || fail 'W3 reason: hold label'
 
+# #2260 review: a brief that lives in a comment is briefed, a native blockedBy link blocks, a fresh fleet-watch deferral is shown
+# and a stale one is not.
+reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
+cat > "$FX/gh-issue-o_proj.json" <<'JSON'
+[{"number":44,"title":"b","body":"words","comments":[{"body":"## Acceptance\n- x"}],"labels":[{"name":"ready-for-agent"}]},
+ {"number":45,"title":"native","body":"## Acceptance\n- x","blockedBy":{"nodes":[{"number":9,"state":"OPEN"}]},"labels":[{"name":"ready-for-agent"}]},
+ {"number":46,"title":"stale","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]
+JSON
+python3 - "$FX/home/.local/state/agent-team/fleet-watch.state.json" "$now" <<'PY'
+import json, sys
+p, now = sys.argv[1], int(sys.argv[2])
+d = json.load(open(p))
+d['issue_scan_deferred'] = {'o/proj': {'44': {'reason': 'refused: already delivered by merged PR 9', 'passes': 2, 'at': now - 60},
+                                       '46': {'reason': 'old reason', 'passes': 5, 'at': now - 86400 * 3}}}
+json.dump(d, open(p, 'w'))
+PY
+expect 'W3 reason: fresh deferral' 'o/proj#44: deferred 2 pass(es): refused: already delivered by merged PR 9'
+[[ $out == *'o/proj#45: blocked by an open issue'* ]] || fail 'W3 reason: native blockedBy'
+[[ $out == *'o/proj#46: eligible, not started yet'* && $out != *'old reason'* ]] || fail 'W3 reason: stale deferral ignored'
 reset; echo '[{"number":40,"title":"bug","body":"","labels":[{"name":"needs-triage"}]}]' > "$FX/gh-issue-o_proj.json"
 expect 'W4 triage queue' '[W4] o/proj has 1 needs-triage issue(s)'
 
