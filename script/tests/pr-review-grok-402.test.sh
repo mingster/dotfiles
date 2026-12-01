@@ -154,6 +154,11 @@ picked=$(gate_env "$gate" pick --role reviewer --avoid-family claude --json 2>"$
 jq -e '.selected.provider == "claude" and .selected.same_family_fallback == true' <<<"$picked" >/dev/null \
   || fail "pick falls back to a Claude model (got $picked)"
 grep -q "same-family-different-model" "$tmp/pick.err" || fail "pick names the fallback on one line"
+picked=$(gate_env "$gate" pick --role reviewer --avoid-family claude --avoid-model sonnet --json 2>/dev/null) || true
+jq -e '.selected.provider == "claude" and .selected.model == "opus" and .selected.same_family_fallback == true' <<<"$picked" >/dev/null \
+  || fail "the fallback never reviews with the builder's model (got $picked)"
+picked=$(gate_env "$gate" pick --role reviewer --avoid-family claude --avoid-model opus --json 2>/dev/null) || true
+jq -e '.selected.model == "sonnet"' <<<"$picked" >/dev/null || fail "a sonnet fallback is allowed when opus built it (got $picked)"
 
 # pr-review: grok answers 402, the reviewer is re-picked and the claude review posts.
 rm -f "$grok_file" "$tmp/calls-agent" "$tmp/posted"

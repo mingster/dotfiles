@@ -1439,7 +1439,7 @@ def _verifiers_blocked(chain, families, rows):
     return saw
 
 
-def _mark_claude_fallback(candidates, chain, rows):
+def _mark_claude_fallback(candidates, chain, rows, avoid_model=None):
     """When no other family has quota, offer Opus and Sonnet and select the first."""
     base = next((candidate for candidate in candidates if family(candidate) == "claude"), None)
     if base is None:
@@ -1454,6 +1454,8 @@ def _mark_claude_fallback(candidates, chain, rows):
     present = {(candidate["provider"], candidate["model"]) for candidate in candidates}
     for extra in _CLAUDE_FALLBACK:
         pair = (extra["provider"], extra["model"])
+        if extra["model"] == avoid_model:
+            continue
         if pair in present:
             for candidate in candidates:
                 if (candidate["provider"], candidate["model"]) == pair:
@@ -1467,7 +1469,7 @@ def _mark_claude_fallback(candidates, chain, rows):
             "same_family_fallback": True,
         })
     for candidate in candidates:
-        if candidate.get("same_family_fallback"):
+        if candidate.get("same_family_fallback") and candidate["model"] != avoid_model:
             return candidate
     return None
 
@@ -1479,7 +1481,7 @@ def _gated_model(entry):
     return None
 
 
-def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False, tier=None, hosts=(), sensitive=False):
+def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False, tier=None, hosts=(), sensitive=False, avoid_model=None):
     reported = role
     if tier == "strong":
         role = STRONG_TIER_ROLE
@@ -1531,7 +1533,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         chosen = allowed[0][1]
     if (role in ("qa-sdet", "reviewer") and avoid == "claude" and chosen is None
             and _verifiers_blocked(chain, verifiers, rows)):
-        fallback = _mark_claude_fallback(candidates, chain, rows)
+        fallback = _mark_claude_fallback(candidates, chain, rows, avoid_model)
         if fallback is not None:
             chosen = fallback
             print(f"no other family has room: falling back to Claude {fallback['model']}, "
@@ -1564,6 +1566,7 @@ def main(argv=None):
     ap.add_argument("--sensitive", action="store_true",
                     help="a sensitive builder unit (payments, wallet, ledger, auth, permissions, schema, or two Antigravity failures): put Claude first")
     ap.add_argument("--avoid-family", choices=["claude", "gpt", "gemini", "composer", "grok"])
+    ap.add_argument("--avoid-model", help="the builder's model: the same-family fallback never picks it")
     ap.add_argument("--avoid-provider", choices=["claude", "cursor", "antigravity", "grok"])
     ap.add_argument("--cap", type=float, default=None,
                     help="daily pacing line; blocks automatic starts (--auto) only")
@@ -1615,7 +1618,7 @@ def main(argv=None):
         if not a.role:
             ap.error("pick requires --role")
         try:
-            result = pick(a.role, a.avoid_family, a.cap, a.ceiling, a.reserve, a.avoid_provider, a.auto, a.tier, a.host, a.sensitive)
+            result = pick(a.role, a.avoid_family, a.cap, a.ceiling, a.reserve, a.avoid_provider, a.auto, a.tier, a.host, a.sensitive, a.avoid_model)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"cannot read role presets: {type(exc).__name__}", file=sys.stderr)
             return 4

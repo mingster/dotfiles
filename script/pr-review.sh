@@ -448,7 +448,11 @@ gate=${REVIEW_USAGE_GATE:-$HOME/dotfiles/script/usage-gate.py}
 pick_reviewer() {
   local pick_flags=""
   if [ -x "$gate" ] || [ -f "$gate" ]; then
-    pick_flags=$("$gate" pick --role reviewer --avoid-family "$author_family" 2>/dev/null) || pick_flags=""
+    # The builder's model keeps a same-family fallback from reviewing a build with the model that wrote it.
+    local builder_model
+    builder_model=$(jq -r '.body // ""' "$work/pr.json" | sed -n 's/^Builder: agent=[^ ]* model=\([^ ]*\).*$/\1/p' | head -1)
+    pick_flags=$("$gate" pick --role reviewer --avoid-family "$author_family" \
+      ${builder_model:+--avoid-model "$builder_model"} 2> >(grep 'same-family-different-model' >&2)) || pick_flags=""
   fi
   if [ -z "$pick_flags" ]; then
     echo "cross-family reviewer unavailable" >&2
