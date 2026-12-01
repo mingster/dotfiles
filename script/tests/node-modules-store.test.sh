@@ -190,6 +190,14 @@ chmod +x "$tmp/slow/cp"
 ( PATH="$tmp/slow:$PATH" bash -c '. "$1"; nm_store_link "$2"' _ "$here/../lib/node-modules-store.sh" "$tmp/wti/web" ) >/dev/null 2>&1
 [ -z "$(find "$tmp/wti/web" -maxdepth 1 -name '.node_modules.store-tmp.*')" ] && ok || bad "an interrupted clone leaves no tmp folder"
 
+# A caller's own TERM trap survives a successful nm_store_link.
+g "$tmp/repo" worktree add -q --detach "$tmp/wtk"
+echo lockk > "$tmp/wtk/web/bun.lock"
+trap 'echo caller' TERM
+nm_store_link "$tmp/wtk/web" 2>/dev/null
+case "$(trap -p TERM)" in *"echo caller"*) ok ;; *) bad "the caller's TERM trap is restored" ;; esac
+trap - TERM
+
 # No lockfile: nothing is linked and the call succeeds.
 mkdir "$tmp/nolock"; echo '{}' > "$tmp/nolock/package.json"
 nm_store_link "$tmp/nolock" 2>/dev/null && [ ! -e "$tmp/nolock/node_modules" ] && ok || bad "no lockfile links nothing"
