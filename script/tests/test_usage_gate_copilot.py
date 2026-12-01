@@ -103,12 +103,22 @@ class Check(Gate):
         self.assert_blocked(["--role", "reviewer", "--host", "bluedevil"], "block file unreadable")
 
     def test_block_time_not_a_number_is_blocked(self):
-        self.write(self.block, {"until": "soon"})
+        self.write(self.block, {"until": "soon", "models": {}})
         self.assert_blocked(["--role", "reviewer", "--host", "bluedevil"], "not a finite number")
 
     def test_block_time_not_finite_is_blocked(self):
-        self.write(self.block, '{"until": Infinity}')
+        self.write(self.block, '{"until": Infinity, "models": {}}')
         self.assert_blocked(["--role", "reviewer", "--host", "bluedevil"], "not a finite number")
+
+    def test_block_file_missing_a_key_is_blocked(self):
+        for partial in ({}, {"until": 0}, {"models": {}}):
+            self.write(self.block, partial)
+            self.assert_blocked(["--role", "reviewer", "--host", "bluedevil"], "block file unreadable")
+
+    def test_block_time_out_of_range_is_blocked_with_a_reason(self):
+        for block in ('{"until": 1e308, "models": {}}', '{"until": 0, "models": {"gpt-6-luna": 1e308}}'):
+            self.write(self.block, block)
+            self.assert_blocked(["--role", "reviewer", "--host", "bluedevil"], "block time is out of range")
 
     def test_unexpected_exception_is_blocked(self):
         self.write(self.config, {"copilot": "not a mapping"})

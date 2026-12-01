@@ -1256,7 +1256,8 @@ def copilot_models():
 
 
 def copilot_blocks(path=None):
-    """{"until": epoch, "models": {model: epoch}}. A missing file is no block; anything else unreadable raises."""
+    """{"until": epoch, "models": {model: epoch}}. A missing file is no block; a missing key, a time that is not
+    a finite number or one past what local() can show raises ValueError."""
     path = path or COPILOT_BLOCK
     try:
         with open(path) as handle:
@@ -1267,12 +1268,15 @@ def copilot_blocks(path=None):
     def epoch(value):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             raise ValueError(f"{path}: block time is not a finite number: {value!r}")
+        try:
+            local(value)
+        except (OverflowError, OSError, ValueError):
+            raise ValueError(f"{path}: block time is out of range: {value!r}") from None
         return float(value)
 
-    if not isinstance(data, dict) or not isinstance(data.get("models", {}), dict):
+    if not isinstance(data, dict) or "until" not in data or not isinstance(data.get("models"), dict):
         raise ValueError(f"{path}: block file is not {{until, models}}")
-    return {"until": epoch(data.get("until", 0.0)),
-            "models": {str(m): epoch(v) for m, v in data.get("models", {}).items()}}
+    return {"until": epoch(data["until"]), "models": {str(m): epoch(v) for m, v in data["models"].items()}}
 
 
 def _copilot_refusal(role, hosts, model, now):
@@ -1303,7 +1307,7 @@ def _copilot_refusal(role, hosts, model, now):
         return f"copilot block file unreadable: {exc}"
     until = max(data["until"], data["models"].get(model or models[0], 0.0))
     if until > now:
-        return {"reason": "copilot blocked until " + local(until), "blocked_until": until}
+        return {"reason": "copilot blocked until " + local(until), "blocked_until": until, "blocked_until_local": local(until)}
     return None
 
 
@@ -1317,7 +1321,7 @@ def copilot_result(role, hosts=(), model=None, now=None):
     if refusal is None:
         return {**result, "verdict": "allowed"}
     if isinstance(refusal, dict):
-        return {**result, "verdict": "blocked", **refusal, "blocked_until_local": local(refusal["blocked_until"])}
+        return {**result, "verdict": "blocked", **refusal}
     return {**result, "verdict": "blocked", "reason": refusal}
 
 

@@ -9,7 +9,7 @@ GitHub Copilot CLI is a reviewer and verifier for the gpt family (owner 2026-12-
 - The role is `reviewer` or `qa-sdet`. It comes from `--role`, or from a `#<issue>|<role>` title (`--title`). No role is a refusal.
 - The host is in `copilot_hosts` of the fleet pull config (the same file `worker-startup.sh` reads: `FLEET_PULL_CONFIG`, then `~/agent-state/fleet-pull.json`). Names compare in lower case. A missing key or an unreadable file is a refusal. miniu is not listed.
 - The model is in `usage-gate.config.json` `copilot.models` (`gpt-6-luna`, then `gpt-5.6-luna`).
-- No live block in `~/.claude/state/usage-gate/copilot-blocked.json`. A missing file is no block. A file that exists but cannot be read, is not `{until, models}`, or holds a time that is not a finite number is a refusal.
+- No live block in `~/.claude/state/usage-gate/copilot-blocked.json`. A missing file is no block. A file that exists but cannot be read, is not `{until, models}` (both keys present), or holds a time that is not a finite number or is out of range is a refusal.
 
 ## Callers
 
