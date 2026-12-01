@@ -119,9 +119,30 @@ review_run_invoke() {
     grok)
       # Read-only comes from the tool list alone: --tools plus the MCP tools denied. --permission-mode only
       # keeps a headless run from waiting on a prompt; it does not stop writes.
-      (cd "$REVIEW_RUN_WORKDIR" && grok -p "$REVIEW_RUN_PROMPT" -m "$REVIEW_RUN_MODEL" \
+      local gout gerrf gstatus=0 ggate_rc=0 ggate_err
+      gerrf=$(mktemp)
+      gout=$(cd "$REVIEW_RUN_WORKDIR" && grok -p "$REVIEW_RUN_PROMPT" -m "$REVIEW_RUN_MODEL" \
         "${effort[@]+"${effort[@]}"}" --permission-mode dontAsk --disable-web-search \
-        --tools "read_file,grep,list_dir" --disallowed-tools "search_tool,use_tool")
+        --tools "read_file,grep,list_dir" --disallowed-tools "search_tool,use_tool" 2>"$gerrf") || gstatus=$?
+      printf '%s\n' "$gout"
+      cat "$gerrf" >&2
+      # No verdict: a 402 "usage balance exhausted" reply blocks Grok for an hour in the gate, then the reviewer re-picks.
+      if ! grep -qE '^Review: (PASS|FAIL)$' <<<"$gout"; then
+        ggate_err=$("${gate:-$HOME/dotfiles/script/usage-gate.py}" exhausted --agent grok --model "$REVIEW_RUN_MODEL" \
+          2>&1 >/dev/null <<<"$gout"$'\n'"$(<"$gerrf")") || ggate_rc=$?
+      else
+        ggate_rc=1
+      fi
+      rm -f "$gerrf"
+      case "$ggate_rc" in
+        0) return 75 ;;
+        1) [ "$gstatus" -ne 75 ] || gstatus=1 ;;
+        *)
+          echo "could not block exhausted grok: $ggate_err" >&2
+          return 1
+          ;;
+      esac
+      return "$gstatus"
       ;;
     cursor)
       local agent_cmd=agent
@@ -426,9 +447,12 @@ review_model_pick
 author_family=$(review_author_family "$repo" "$pr")
 gate=${REVIEW_USAGE_GATE:-$HOME/dotfiles/script/usage-gate.py}
 pick_reviewer() {
-  local pick_flags=""
+  local pick_flags="" builder_model=""
   if [ -x "$gate" ] || [ -f "$gate" ]; then
-    pick_flags=$("$gate" pick --role reviewer --avoid-family "$author_family" 2>/dev/null) || pick_flags=""
+    # The builder's model keeps a same-family fallback from reviewing a build with the model that wrote it.
+    builder_model=$(jq -r '.body // ""' "$work/pr.json" | sed -n 's/^Builder: agent=[^ ]* model=\([^ ]*\).*$/\1/p' | head -1)
+    pick_flags=$("$gate" pick --role reviewer --avoid-family "$author_family" \
+      ${builder_model:+--avoid-model "$builder_model"} 2> >(grep 'same-family-different-model' >&2)) || pick_flags=""
   fi
   if [ -z "$pick_flags" ]; then
     echo "cross-family reviewer unavailable" >&2
@@ -460,7 +484,8 @@ PY
     echo "usage gate returned no reviewer" >&2
     exit 1
   }
-  if [ "$review_agent" = claude ] && { [ "$REVIEW_MODEL" = opus ] || [ "$has_review_strong" -eq 1 ]; }; then
+  # Never raise to opus when opus built the PR: the reviewer model must differ from the builder model.
+  if [ "$review_agent" = claude ] && [ "$builder_model" != opus ] && { [ "$REVIEW_MODEL" = opus ] || [ "$has_review_strong" -eq 1 ]; }; then
     review_model=opus
     review_effort=${review_effort:-medium}
   fi
@@ -481,7 +506,7 @@ run_cold_review() {
   review_run_invoke
 }
 
-# An exhausted agy pool is blocked (usage-gate exhausted), then the reviewer is re-picked once.
+# An exhausted agy pool or a Grok 402 is blocked (usage-gate exhausted), then the reviewer is re-picked once.
 cold_review() {
   local rc=0 attempts=0
   while :; do
