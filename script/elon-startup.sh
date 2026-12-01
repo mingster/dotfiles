@@ -152,10 +152,12 @@ else
       old_term=$(jq -r '(.runs // [])[0].terminal // empty' "$FLEET_WATCH_CONFIG" 2>/dev/null || true)
       if "$orca_cli" orchestration run-use --id "$run_id" --from "$me_term" >/dev/null 2>&1; then
         echo "bound: this terminal $me_term coordinates run $run_id"
+        bound=1
       else
         flag "run-use failed for run $run_id; run: orca orchestration run-use --id $run_id"
+        bound=0
       fi
-      if [ "$old_term" != "$me_term" ]; then
+      if [ "$bound" = 1 ] && [ "$old_term" != "$me_term" ]; then
         if jq --arg t "$me_term" '.runs[0].terminal = $t' "$FLEET_WATCH_CONFIG" >"$FLEET_WATCH_CONFIG.tmp.$$" 2>/dev/null \
           && mv "$FLEET_WATCH_CONFIG.tmp.$$" "$FLEET_WATCH_CONFIG"; then
           echo "fleet-watch state: runs[0].terminal ${old_term:-none} -> $me_term"

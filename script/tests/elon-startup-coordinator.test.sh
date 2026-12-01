@@ -11,6 +11,8 @@ trap 'rm -rf "$work"' EXIT
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/git-identity.sh"
 use_test_git_identity "$work"
 pass=0 fail=0
+# An agent terminal exports these; the script would call the real orca (#2233).
+unset ORCA_TERMINAL_HANDLE ORCA_CLI_COMMAND
 
 mkdir -p "$work/bin" "$work/script" "$work/home/.claude/state" "$work/cwd"
 cp "$root/script/elon-startup.sh" "$work/script/elon-startup.sh"
