@@ -1,0 +1,1 @@
+ship.sh now refuses a PR that touches a money path, or whose linked issue has a `Secops: required` line, until a Verdict with `role=secops-finops` at the head is on the PR. `post-verdict.sh --role secops-finops` posts it.

@@ -214,5 +214,19 @@ out=$(cd "$df_co" && CWD_SHIP_LOG="$cwd_ship_log" POST_VERDICT_SHIP_SH="$cwd_shi
 [ "$code" -eq 0 ] && [[ "$out" == *"post-verdict: SHIP REFUSED: ship: refused: run from inside the repo checkout (cwd origin is example/dotfiles)"* ]] \
   && ok "--ship with no example/repo checkout falls back to cwd and prints ship.sh's refusal" || bad "--ship no checkout: $code $out"
 
+
+# #2142: --role secops-finops appends role as the last field; without it the line is unchanged
+h=$(new_pr 66)
+pv_args=(--result PASS --head "$h" --verifier ctx_verify --author ctx_author)
+out=$(verdict 66 "${pv_args[@]}" --agent claude --model opus --role secops-finops --print)
+[ "$(head -n 1 <<<"$out")" = "Verdict: PASS head=$h verifier=ctx_verify author=ctx_author agent=claude model=opus role=secops-finops" ] \
+  && ok "--role secops-finops --print ends the first line with role=secops-finops" || bad "role line: $out"
+out=$(verdict 66 "${pv_args[@]}" --agent claude --model opus --print)
+[ "$(head -n 1 <<<"$out")" = "Verdict: PASS head=$h verifier=ctx_verify author=ctx_author agent=claude model=opus" ] \
+  && ok "without --role the printed line is unchanged" || bad "plain line: $out"
+out=$(verdict 66 "${pv_args[@]}" --agent claude --model opus --role qa --print); code=$?
+[ "$code" -ne 0 ] && ok "--role qa is refused" || bad "--role qa: $out"
+out=$(verdict 66 "${pv_args[@]}" --role secops-finops --print); code=$?
+[ "$code" -ne 0 ] && grep -q -- '--role needs --agent and --model' <<<"$out" && ok "--role without --agent is refused" || bad "--role no agent: $out"
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

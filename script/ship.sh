@@ -29,6 +29,8 @@ for a in ${1+"$@"}; do case "$a" in -h|--help) print_usage; exit 0 ;; --) break 
 ship_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib/dotfiles-fresh.sh
 . "$ship_dir/lib/dotfiles-fresh.sh"
+# shellcheck source=lib/money-paths.sh
+. "$ship_dir/lib/money-paths.sh"
 refuse() { echo "ship: refused: $*" >&2; exit 1; }
 die() { refuse "$*"; }
 
@@ -483,7 +485,7 @@ same_pair_gate() { # <body> <verifier agent> <verifier model> <where> [same-fami
     || { rm -f "$gate_diff" ${gate_conf:+"$gate_conf"}; refuse "$4 $body_reason"; }
   rm -f "$gate_diff" ${gate_conf:+"$gate_conf"}
 }
-verdict_re='^Verdict: (PASS\+NOTES|PASS|FAIL) head=([0-9a-f]{40}) verifier=([a-zA-Z0-9_-]+) author=([a-zA-Z0-9_-]+)( agent=([A-Za-z0-9._-]+) model=([A-Za-z0-9._:-]+))?$'
+verdict_re='^Verdict: (PASS\+NOTES|PASS|FAIL) head=([0-9a-f]{40}) verifier=([a-zA-Z0-9_-]+) author=([a-zA-Z0-9_-]+)( agent=([A-Za-z0-9._-]+) model=([A-Za-z0-9._:-]+))?( role=[a-z-]+)?$'
 
 # Newest Verdict comment (exact post-verdict.sh first-line shape) into verdict_status, verdict_head, v_agent, v_model.
 # A flagged (edited or minimized) comment counts only when it is a FAIL. Empty verdict_status means none.
@@ -525,7 +527,7 @@ review_fail_blocks_merge() {
         | select(.r == "FAIL" or .cold)
       ] as $rows
     | ([ $cs[] | (.body | split("\n")) as $ls
-         | ($ls[0] | capture("^Verdict: (?<res>PASS\\+NOTES|PASS|FAIL) head=[0-9a-f]{40} verifier=[a-zA-Z0-9_-]+ author=[a-zA-Z0-9_-]+( agent=[A-Za-z0-9._-]+ model=[A-Za-z0-9._:-]+)?$")?) as $m
+         | ($ls[0] | capture("^Verdict: (?<res>PASS\\+NOTES|PASS|FAIL) head=[0-9a-f]{40} verifier=[a-zA-Z0-9_-]+ author=[a-zA-Z0-9_-]+( agent=[A-Za-z0-9._-]+ model=[A-Za-z0-9._:-]+)?( role=[a-z-]+)?$")?) as $m
          | select($m != null and (.flagged | not or $m.res == "FAIL"))
          | . + {ls: $ls}] | last) as $v
     | ($v != null and $lane == "verdict" and ($v.flagged | not)
@@ -972,6 +974,33 @@ verdict)
   fi
   ;;
 esac
+
+# 4b. Secops (#2142). A PR needs a Verdict PASS or PASS+NOTES with role=secops-finops at this head, from a verifier other than
+# its author, when a linked issue has a line "Secops: required" or a changed path is a money path. Any lane but --verdict-from.
+# A Closes line whose issue cannot be read refuses (fail closed). The qa Verdict and the secops Verdict may come in either order.
+if [ "$lane" != generated ]; then
+  secops_why=""
+  # No grep -m1: it closes the pipe early and pipefail would then read a large file list as "no match".
+  money_hit=$(jq -r '.[]' <<<"$files" | grep -iE -- "$REVIEW_MODEL_MONEY" | head -n 1 || true)
+  [ -z "$money_hit" ] || secops_why="money path $money_hit"
+  while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
+    issue_repo=$repo issue_num=${ref##*#}
+    [[ "$ref" != */* ]] || issue_repo=${ref%#*}
+    issue_text=$(gh issue view "$issue_num" --repo "$issue_repo" --json body -q .body 2>/dev/null) \
+      || refuse "cannot read linked issue #$issue_num for the secops check"
+    if tr -d '\r' <<<"$issue_text" | grep -x 'Secops: required' >/dev/null; then secops_why="issue #$issue_num says Secops: required"; fi
+  done < <(grep -oiE '(^|[^A-Za-z0-9_])(close[sd]?|fix(e[sd])?|resolve[sd]?):? +(https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/|([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#)[0-9]+' <<<"$pr_body" \
+    | sed -E -e 's|^.*https://github\.com/([^/]+/[^/]+)/issues/([0-9]+)$|\1#\2|' -e 's/^.*[[:space:]]//' | sort -u)
+  if [ -n "$secops_why" ]; then
+    # The newest secops Verdict at this head decides: a FAIL (even edited) counts, a PASS counts when unedited and its verifier is not its author.
+    jq -e --arg h "$head" '[.comments[]? | (.includesCreatedEdit // false) as $e | (.isMinimized // false) as $mn
+        | (.body // "" | split("\n")[0]
+           | capture("^Verdict: (?<r>PASS\\+NOTES|PASS|FAIL) head=(?<h>[0-9a-f]{40}) verifier=(?<v>[a-zA-Z0-9_-]+) author=(?<a>[a-zA-Z0-9_-]+) agent=[A-Za-z0-9._-]+ model=[A-Za-z0-9._:-]+ role=secops-finops$")?)
+        | select(.h == $h and (.r == "FAIL" or (($e or $mn | not) and .v != .a)))] | last | (. != null and .r != "FAIL")' <<<"$info" >/dev/null \
+      || refuse "needs secops-finops Verdict at ${head:0:12} ($secops_why)"
+  fi
+fi
 
 review_fail_blocks_merge
 
