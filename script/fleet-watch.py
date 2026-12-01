@@ -5935,7 +5935,9 @@ def classify_open_pr(pr_row, workflow_watch_state=None, repo='', repo_root=None)
             and pr_checks_all_success(pr_row)
             and (pr_verdict_valid_for_head(pr_row, repo_root=repo_root)
                  # Tier 0 (tests and docs only, #1730) ships on Review PASS at the head, with no Verdict.
-                 or (pr_tier(pr_row) == 0 and cold_review_passed_at_head(pr_row)))):
+                 or (pr_tier(pr_row) == 0 and cold_review_passed_at_head(pr_row))
+                 # So does a PR whose closing issues are all size:S (#2259); ship.sh reads the size the same way.
+                 or (repo and cold_review_passed_at_head(pr_row) and pr_budget_size(repo, pr_row) == 'S'))):
         return 'ready'
     return 'waiting'
 
@@ -9983,6 +9985,12 @@ def babysit_pass(
                 and review_gate_open(pr_row, repo)):
             if tier0_ship_pending(config, state, repo, pr_row):
                 lines.append(_babysit_line(repo, number, head, 'skip', 'tier0-ship'))
+                continue
+            # A size:S PR never gets a verifier: it ships on a cold Review PASS and green Checks (#2259). A Review PASS
+            # model=none is no review, so it waits for the builder to rerun pr-review.sh; stage_budget flags it if that stalls.
+            if pr_budget_size(repo, pr_row) == 'S':
+                lines.append(_babysit_line(repo, number, head, 'skip',
+                                           'size-s' if cold_review_passed_at_head(pr_row) else 'size-s-needs-cold-review'))
                 continue
             kind, role = 'verifier', 'qa-sdet'
         elif needs_fix:

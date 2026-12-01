@@ -1,0 +1,1 @@
+A PR whose closing issues are all `size:S` gets no verifier: it merges on a cold Review PASS at the head and green Checks. fleet-watch marks it ready and starts no verifier, and `ship.sh` lands it in a new small lane with the same size rules (#2259).

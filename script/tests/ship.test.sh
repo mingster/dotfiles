@@ -33,6 +33,11 @@ cat > "$so_dir/bin/gh" <<'EOS'
 #!/usr/bin/env bash
 if [ "${1:-}" = issue ] && [ "${2:-}" = view ]; then
   f="$SO_DIR/issue-$3.txt"
+  # #2259: --json labels answers from issue-<n>.labels (one name per line); a readable issue with no such file has none.
+  case " $* " in *" labels "*)
+    [ -f "$f" ] || { echo "gh: Could not resolve to an issue" >&2; exit 1; }
+    [ ! -f "$SO_DIR/issue-$3.labels" ] || cat "$SO_DIR/issue-$3.labels"; exit 0 ;;
+  esac
   [ -f "$f" ] || { echo "gh: Could not resolve to an issue" >&2; exit 1; }
   cat "$f"; exit 0
 fi
@@ -744,6 +749,38 @@ h=$(jq -r .headRefOid "$MF_GH_DIR/pr-1748.json"); set_checks 1748 "$green_checks
 gh pr comment 1748 --repo example/repo --body "Review: FAIL head=$h model=opus" >/dev/null; gh pr comment 1748 --repo example/repo --body "Review: PASS head=$h model=opus" >/dev/null; mf_comment_flag 1748 1 edited true
 run_ship --repo example/repo --pr 1748
 if [ "$SHIP_RC" -ne 0 ] && grep -Fq "newest Review on PR 1748 is FAIL" <<<"$SHIP_OUT"; then ok "an edited Review: PASS does not hide an earlier unedited Review: FAIL"; else bad "an edited Review: PASS does not hide an earlier unedited Review: FAIL" "rc=$SHIP_RC out=$SHIP_OUT"; fi
+
+# 13g. size:S (#2259): a code PR whose closing issues are all size:S lands on a cold Review: PASS and green Checks, no Verdict.
+# Same size rules as fleet-watch pr_budget_size: the largest closing issue decides, no closing issue is M, unreadable is not S.
+for n in 22590 22591 22592; do echo 'no secops line' > "$so_dir/issue-$n.txt"; done
+echo size:S > "$so_dir/issue-22590.labels"; printf 'P2\nready-for-agent\n' > "$so_dir/issue-22591.labels"; echo size:L > "$so_dir/issue-22592.labels"
+size_case() { # <pr> <body> <file> <review line or empty> <Verdict result or none> <expect ship|refuse> <label> [text]
+  local n=$1 body=$2 f=$3 line=$4 res=$5 expect=$6 label=$7 text=${8:-} h
+  mf_pr_add "$n" "feat-size-$n" "$body" "$f"
+  h=$(jq -r .headRefOid "$MF_GH_DIR/pr-$n.json"); mf_self_review "$n" "$h" cursor/grok-4.7-high; set_checks "$n" "$green_checks"
+  [ -z "$line" ] || gh pr comment "$n" --repo example/repo --body "${line//@HEAD@/$h}" >/dev/null
+  [ "$res" = none ] || post_verdict "$n" "$res" "$h"
+  : > "$MF_GH_LOG"
+  run_ship --repo example/repo --pr "$n"
+  if [ "$expect" = ship ]; then
+    if [ "$SHIP_RC" -eq 0 ] && grep -q "pr merge $n" "$MF_GH_LOG" && grep -q 'size:S (#2259)' <<<"$SHIP_OUT"; then ok "$label"; else bad "$label" "rc=$SHIP_RC out=$SHIP_OUT"; fi
+  elif [ "$SHIP_RC" -ne 0 ] && grep -Fq "$text" <<<"$SHIP_OUT" && ! grep -q "pr merge" "$MF_GH_LOG"; then ok "$label"; else bad "$label" "rc=$SHIP_RC out=$SHIP_OUT"; fi
+}
+size_case 22601 "Closes #22590" notes/s1.sh "Review: PASS head=@HEAD@ model=opus" none ship "a size:S code PR lands on a cold Review: PASS and green Checks with no Verdict"
+size_case 22602 "Closes #22590" notes/s2.sh "Review: PASS head=@HEAD@ model=none" none refuse "a size:S PR with Review: PASS model=none and no Verdict refuses" "size:S PR 22602 needs a cold 'Review: PASS head="
+size_case 22603 "Closes #22590" notes/s3.sh "" none refuse "a size:S PR with no Review refuses" "size:S PR 22603 needs a cold 'Review: PASS head="
+size_case 22604 "Closes #22591" notes/s4.sh "Review: PASS head=@HEAD@ model=opus" none refuse "a size:M PR (no size label) with no Verdict refuses" "missing Verdict comment"
+size_case 22605 "Closes #22592" notes/s5.sh "Review: PASS head=@HEAD@ model=opus" none refuse "a size:L PR with no Verdict refuses" "missing Verdict comment"
+size_case 22606 $'Closes #22590\nCloses #22591' notes/s6.sh "Review: PASS head=@HEAD@ model=opus" none refuse "a PR closing a size:S and a size:M issue is M and needs a Verdict" "missing Verdict comment"
+size_case 22607 "Body" notes/s7.sh "Review: PASS head=@HEAD@ model=opus" none refuse "a PR closing no issue is M and needs a Verdict" "missing Verdict comment"
+size_case 22608 "Closes #22599" notes/s8.sh "Review: PASS head=@HEAD@ model=opus" none refuse "a PR whose closing issue cannot be read is not S and needs a Verdict" "missing Verdict comment"
+size_case 22609 "Closes #22590" notes/s9.sh "Review: PASS head=@HEAD@ model=opus" FAIL refuse "a size:S PR with a Verdict: FAIL at the head refuses" "newest Verdict on PR 22609 is FAIL"
+size_case 22610 "Closes #22590" .claude/hooks/size-s.py "Review: PASS head=@HEAD@ model=opus" none refuse "a size:S PR on a protected path still waits for the owner" "waits for the owner"
+mf_pr_add 22611 feat-size-22611 "Closes #22590" notes/s11.sh
+h=$(jq -r .headRefOid "$MF_GH_DIR/pr-22611.json"); set_checks 22611 "$green_checks"
+gh pr comment 22611 --repo example/repo --body "Review: PASS head=$h model=opus" >/dev/null; gh pr comment 22611 --repo example/repo --body "Review: FAIL head=$h model=opus" >/dev/null
+: > "$MF_GH_LOG"; run_ship --repo example/repo --pr 22611
+if [ "$SHIP_RC" -ne 0 ] && grep -Fq "newest Review on PR 22611 is FAIL" <<<"$SHIP_OUT" && ! grep -q "pr merge" "$MF_GH_LOG"; then ok "a size:S PR with a newer Review: FAIL refuses"; else bad "a size:S PR with a newer Review: FAIL refuses" "rc=$SHIP_RC out=$SHIP_OUT"; fi
 
 # 14-15. Patch-id carry refuses an empty or whitespace-only commit after the verdict head (#771)
 blank_case() { # <pr> <branch> <empty|whitespace>
