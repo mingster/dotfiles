@@ -1,1 +1,1 @@
-fleet-watch: a brief names heavy steps only in its Task, Verify or Setup sections, so Acceptance or prose that names Playwright or an emulator no longer holds a light start on a light-only host (#2232).
+fleet-watch: a brief names heavy steps only above its first heading or in its Task, Verify or Setup sections, so Acceptance or other sections that name Playwright or an emulator no longer hold a light start on a light-only host (#2232).

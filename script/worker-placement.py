@@ -170,20 +170,22 @@ HEAVY_WORDS = re.compile(
     r'|\bsimctl\s+boot\b|\bemulator\b|\bavd\b|\bavdmanager\b|\b(?:createdb|dropdb|psql|pg_dump|pg_restore)\b',
     re.IGNORECASE)
 HEAVY_HOLD_SECONDS = 6 * 3600  # a started heavy worker holds its host's one heavy slot this long, unless it settles
-RUNNABLE_HEADING = re.compile(r'^#{1,6}\s*(?:Task|Verify|Setup)\b', re.IGNORECASE)
+RUNNABLE_HEADING = re.compile(r'^#{1,6}\s*(?:Tasks?|Verify|Setup)\b', re.IGNORECASE)
 ANY_HEADING = re.compile(r'^#{1,6}\s')
 
 
 def runnable_text(text: str) -> str:
-    """The brief's Task, Verify and Setup sections, the only text that runs. A brief with no headings counts whole (#2232).
+    """The text before the first heading plus the Task, Verify and Setup sections (#2232).
 
-    Heavy words in Acceptance, Problem, Out of scope or prose describe the work and run nothing, so they do not count.
-    Lines inside a fenced block are code, not headings, so a `# comment` in a Verify block stays in the section.
+    The opening text is the brief's instruction (the template puts it above Acceptance), so it counts. Heavy words in
+    Acceptance, Problem, Out of scope or other sections describe the work and run nothing, so they do not count.
+    A brief with no headings counts whole. Lines inside a fenced block are code, not headings, so a `# comment` in a
+    Verify block stays in the section.
     """
     if not any(ANY_HEADING.match(line) for line in text.splitlines()):
         return text
     kept: list[str] = []
-    keep = False
+    keep = True
     fence = False
     for line in text.splitlines():
         if line.lstrip().startswith('```'):

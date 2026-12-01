@@ -564,6 +564,9 @@ out=$(lo_pick "$tmp/lo.json" "$tmp/prose-light-brief.md" 2>/dev/null) || fail "A
 [ "$(jq -r '.host' <<<"$out")" = host-light ] || fail "a light brief with heavy words only in prose places on the light host: $out"
 ec=0; out=$(lo_pick "$tmp/lo.json" "$tmp/verify-heavy-brief.md" 2>"$tmp/lo.err") || ec=$?
 [ "$ec" = 1 ] || fail "a Verify that runs Playwright must be heavy and held on a light-only host (ec=$ec): $out"
+printf 'Worker role: fullstack-dev\nRun the Playwright regression before you push.\n\n## Acceptance\n- Green.\n\n## Verify\nbash script/checks-local.sh\n' >"$tmp/preamble-heavy-brief.md"
+ec=0; out=$(lo_pick "$tmp/lo.json" "$tmp/preamble-heavy-brief.md" 2>"$tmp/lo.err") || ec=$?
+[ "$ec" = 1 ] || fail "an instruction above the first heading that runs Playwright must be heavy (ec=$ec): $out"
 
 # #2139: a simulator brief (`Simulator: yes`) lands only on an ios_hosts host. Busy means no dispatch, never another host.
 cat >"$tmp/load-ios-free.sh" <<'EOS'
