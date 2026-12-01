@@ -38,6 +38,7 @@ case "$1" in
             if [ "${FAKE_LABEL_STRONG:-}" = 1 ]; then echo review-strong; fi
             if [ "${FAKE_LABEL_STRONG:-}" = L ]; then echo size:L; fi
             ;;
+          *"title,body"*) printf '{"title":"t","body":"Builder: agent=%s model=%s\\n"}' "${FAKE_BUILDER_AGENT:-claude}" "${FAKE_BUILDER_MODEL:-sonnet}" ;;
           *) echo "{}" ;;
         esac
         ;;
@@ -173,3 +174,19 @@ grep -q "re-picking once" "$tmp/review.out" || fail "pr-review re-picks"
 grep -q '^claude ' "$tmp/calls-agent" || fail "a Claude reviewer ran after the re-pick"
 grep -qE "^Review: PASS head=$sha model=" "$tmp/posted" || fail "the re-picked review posts"
 echo "pr-review-grok-402: ok"
+
+# An opus build labelled review-strong is never reviewed by opus: the gate's other Claude model stays.
+echo '{"until": 9999999999}' > "$grok_file"
+rm -f "$tmp/calls-agent" "$tmp/posted"
+rc=0
+gate_env FAKE_HEAD=$sha FAKE_LABEL_STRONG=1 FAKE_BUILDER_MODEL=opus GITHUB_REPOSITORY=fake/o REVIEW_USAGE_GATE="$gate" AUTHOR_FAMILY=claude \
+  bash "$real/script/pr-review.sh" 7 "$sha" >"$tmp/review.out" 2>&1 || rc=$?
+[ "$rc" -eq 0 ] || { cat "$tmp/review.out"; fail "an opus build labelled review-strong still gets a review (rc=$rc)"; }
+grep -q -- '--model sonnet' "$tmp/calls-agent" || fail "an opus build is reviewed by sonnet (got $(cat "$tmp/calls-agent"))"
+grep -q -- '--model opus' "$tmp/calls-agent" && fail "an opus build is never reviewed by opus"
+# A sonnet build labelled review-strong is still raised to opus.
+rm -f "$tmp/calls-agent" "$tmp/posted"
+gate_env FAKE_HEAD=$sha FAKE_LABEL_STRONG=1 FAKE_BUILDER_MODEL=sonnet GITHUB_REPOSITORY=fake/o REVIEW_USAGE_GATE="$gate" AUTHOR_FAMILY=claude \
+  bash "$real/script/pr-review.sh" 7 "$sha" >"$tmp/review.out" 2>&1 || { cat "$tmp/review.out"; fail "a sonnet build labelled review-strong gets a review"; }
+grep -q -- '--model opus' "$tmp/calls-agent" || fail "a sonnet build labelled review-strong is raised to opus (got $(cat "$tmp/calls-agent"))"
+echo "pr-review-grok-402 strong: ok"

@@ -446,10 +446,9 @@ review_model_pick
 author_family=$(review_author_family "$repo" "$pr")
 gate=${REVIEW_USAGE_GATE:-$HOME/dotfiles/script/usage-gate.py}
 pick_reviewer() {
-  local pick_flags=""
+  local pick_flags="" builder_model=""
   if [ -x "$gate" ] || [ -f "$gate" ]; then
     # The builder's model keeps a same-family fallback from reviewing a build with the model that wrote it.
-    local builder_model
     builder_model=$(jq -r '.body // ""' "$work/pr.json" | sed -n 's/^Builder: agent=[^ ]* model=\([^ ]*\).*$/\1/p' | head -1)
     pick_flags=$("$gate" pick --role reviewer --avoid-family "$author_family" \
       ${builder_model:+--avoid-model "$builder_model"} 2> >(grep 'same-family-different-model' >&2)) || pick_flags=""
@@ -484,7 +483,8 @@ PY
     echo "usage gate returned no reviewer" >&2
     exit 1
   }
-  if [ "$review_agent" = claude ] && { [ "$REVIEW_MODEL" = opus ] || [ "$has_review_strong" -eq 1 ]; }; then
+  # Never raise to opus when opus built the PR: the reviewer model must differ from the builder model.
+  if [ "$review_agent" = claude ] && [ "$builder_model" != opus ] && { [ "$REVIEW_MODEL" = opus ] || [ "$has_review_strong" -eq 1 ]; }; then
     review_model=opus
     review_effort=${review_effort:-medium}
   fi
