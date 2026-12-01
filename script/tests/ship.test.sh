@@ -27,6 +27,21 @@ git -C "$MF_DIR/dotfiles-offline" init -q -b main
 git -C "$MF_DIR/dotfiles-offline" remote add origin "$MF_DIR/no-such-remote.git"
 export DOTFILES_DIR="$MF_DIR/dotfiles-offline" DOTFILES_FRESH_DONE=1
 
+# #2142: ship.sh reads a linked issue with `gh issue view`; the fixture gh has none, so a wrapper answers from $SO_DIR/issue-<n>.txt.
+so_dir=$(mktemp -d); mkdir -p "$so_dir/bin"
+cat > "$so_dir/bin/gh" <<'EOS'
+#!/usr/bin/env bash
+if [ "${1:-}" = issue ] && [ "${2:-}" = view ]; then
+  f="$SO_DIR/issue-$3.txt"
+  [ -f "$f" ] || { echo "gh: Could not resolve to an issue" >&2; exit 1; }
+  cat "$f"; exit 0
+fi
+exec "$REAL_FAKE_GH" "$@"
+EOS
+chmod +x "$so_dir/bin/gh"
+export SO_DIR="$so_dir" REAL_FAKE_GH="$MF_BIN/gh"
+PATH="$so_dir/bin:$PATH"
+echo 'no secops line' > "$so_dir/issue-4242.txt"
 pass=0 fail=0
 ok() { echo "ok   $1"; pass=$((pass + 1)); }
 bad() { echo "FAIL $1: $2"; fail=$((fail + 1)); }
@@ -1875,5 +1890,94 @@ SHIP_OUT=$(cd "$MF_DIR" && bash "$here/ship.sh" --repo example/repo --pr 1 2>&1)
 if [ "$SHIP_RC" -ne 0 ] && grep -q 'run from inside the repo checkout (cwd is not a git repo)' <<<"$SHIP_OUT" && ! grep -q 'cannot read head' <<<"$SHIP_OUT"; then ok "ship from a non-git cwd names the cwd"
 else bad "ship from a non-git cwd names the cwd" "rc=$SHIP_RC out=$SHIP_OUT"; fi
 
+
+# #2142: a PR that needs secops merges only with a role=secops-finops Verdict at its head.
+so_n=2100
+so_case() { # <body> [path]: opens a PR, ready except for Verdicts; sets so_pr, so_head
+  so_n=$((so_n + 1)); so_pr=$so_n
+  mf_pr_add "$so_pr" "feat-so-$so_pr" "$1" "${2:-so-$so_pr.txt}"
+  so_head=$(jq -r .headRefOid "$MF_GH_DIR/pr-$so_pr.json")
+  mf_self_review "$so_pr" "$so_head"; set_checks "$so_pr" "$green_checks"
+}
+so_secops() { # <pr> <result> <head> [verifier] [author] [agent/model, default claude/opus]
+  local am=${6:-claude/opus}
+  gh pr comment "$1" --repo example/repo --body "Verdict: $2 head=$3 verifier=${4:-ctx_secops} author=${5:-ctx_author} agent=${am%%/*} model=${am#*/} role=secops-finops" >/dev/null
+}
+so_expect() { # <name> <merged|refused> [message]
+  if [ "$2" = merged ]; then
+    if [ "$SHIP_RC" -eq 0 ] && [ "$(jq -r .state "$MF_GH_DIR/pr-$so_pr.json")" = MERGED ]; then ok "$1"; else bad "$1" "rc=$SHIP_RC out=$SHIP_OUT"; fi
+  elif [ "$SHIP_RC" -ne 0 ] && [ "$(jq -r .state "$MF_GH_DIR/pr-$so_pr.json")" = OPEN ] && grep -q -- "$3" <<<"$SHIP_OUT"; then ok "$1"; else bad "$1" "rc=$SHIP_RC out=$SHIP_OUT"; fi
+}
+printf 'Secops: required\nmore text\n' > "$so_dir/issue-900.txt"
+printf 'plain issue\nSecops: required later\n' > "$so_dir/issue-901.txt"
+
+so_case "Closes #900"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "Secops: required issue with only a qa Verdict refuses" refused 'needs secops-finops Verdict'
+run_ship --repo example/repo --pr "$so_pr" --dry-run; so_expect "dry-run reports the secops refusal the same way" refused "needs secops-finops Verdict at ${so_head:0:12}"
+
+so_case "Body" web/src/payments/x.ts; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "money path with only a qa Verdict refuses" refused 'needs secops-finops Verdict'
+
+so_case "Closes #900"; post_verdict "$so_pr" PASS "$so_head"; so_secops "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "qa PASS then secops PASS merges" merged
+
+so_case "Closes #900"; so_secops "$so_pr" PASS+NOTES "$so_head"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "secops PASS+NOTES then qa PASS merges" merged
+
+so_case "Closes #900"; so_secops "$so_pr" PASS "$(jq -r .baseRefOid "$MF_GH_DIR/pr-$so_pr.json")"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "secops PASS at an older head refuses" refused 'needs secops-finops Verdict'
+
+so_case "Closes #900"; so_secops "$so_pr" PASS "$so_head"; post_verdict "$so_pr" PASS "$so_head"; mf_comment_flag "$so_pr" 0 edited true
+run_ship --repo example/repo --pr "$so_pr"; so_expect "an edited secops PASS refuses" refused 'needs secops-finops Verdict'
+so_case "Closes #900"; so_secops "$so_pr" PASS "$so_head"; post_verdict "$so_pr" PASS "$so_head"; mf_comment_flag "$so_pr" 0 minimized true
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a minimized secops PASS refuses" refused 'needs secops-finops Verdict'
+
+so_case "Closes #900"; post_verdict "$so_pr" PASS "$so_head"; so_secops "$so_pr" PASS "$so_head" ctx_same ctx_same
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a secops PASS whose verifier is its author refuses" refused 'author cannot supply verifier verdict\|needs secops-finops'
+
+so_case "Closes #901"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a Secops line that is not exact does not need secops" merged
+
+so_case "Body"; post_verdict "$so_pr" PASS "$so_head" ctx_verifier ctx_author none
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a Verdict without agent and model still refuses as before" refused 'does not record the verifier agent'
+
+so_case "Closes #902"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a Closes line whose issue cannot be read refuses" refused 'cannot read linked issue #902'
+
+so_case "Body"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a PR that needs no secops merges on a qa PASS" merged
+
+# #2142 redesign: one bug class (an early exit grep in a pipeline under pipefail read as "no match"), plus the reviewer's gaps.
+# A long issue body with the Secops line first, and a long file list with the money path first, must not switch the gate off.
+{ echo 'Secops: required'; for i in $(seq 1 6000); do echo "filler line $i of a long issue body"; done; } > "$so_dir/issue-903.txt"
+so_case "Closes #903"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a long issue body with Secops: required first still refuses" refused 'needs secops-finops Verdict'
+so_case "Body" web/payments/x.ts; post_verdict "$so_pr" PASS "$so_head"
+jq '.files += [range(0; 6000) | {path: ("docs/long/f\(.).md"), filename: ("docs/long/f\(.).md"), additions: 1, deletions: 0}]' "$MF_GH_DIR/pr-$so_pr.json" > "$MF_GH_DIR/pr-$so_pr.tmp" && mv "$MF_GH_DIR/pr-$so_pr.tmp" "$MF_GH_DIR/pr-$so_pr.json"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a long file list with a money path first still refuses" refused 'needs secops-finops Verdict'
+
+# A later secops FAIL at the same head beats an older secops PASS.
+so_case "Closes #900"; so_secops "$so_pr" PASS "$so_head"; so_secops "$so_pr" FAIL "$so_head"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a later secops FAIL beats an older secops PASS" refused 'needs secops-finops Verdict'
+# A secops FAIL newest is read as the newest Verdict (the role field parses).
+so_case "Closes #900"; post_verdict "$so_pr" PASS "$so_head"; so_secops "$so_pr" FAIL "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a role Verdict that is newest is read as the newest Verdict" refused 'newest Verdict on PR .* is FAIL'
+# A role Verdict that is newest goes through the builder check like any Verdict.
+so_case "Closes #900"; post_verdict "$so_pr" PASS "$so_head"; so_secops "$so_pr" PASS "$so_head" ctx_secops ctx_author cursor/grok-4.7-high
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a newest role Verdict from the builder's own agent and model refuses" refused 'same agent and model as the builder'
+# Verifier equals author: the secops PASS is older, so only the gate's own check can refuse it.
+so_case "Closes #900"; so_secops "$so_pr" PASS "$so_head" ctx_same ctx_same; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "an older secops PASS whose verifier is its author does not count" refused 'needs secops-finops Verdict'
+
+# Link forms GitHub accepts: "Closes: #N" and a full issue URL.
+so_case "Closes: #900"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "Closes: #N is checked for Secops: required" refused 'needs secops-finops Verdict'
+so_case "Fixes https://github.com/example/repo/issues/900"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a full issue URL is checked for Secops: required" refused 'needs secops-finops Verdict'
+so_case "Closes: #902"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "Closes: #N with an unreadable issue refuses" refused 'cannot read linked issue #902'
+
+
+rm -rf "$so_dir"
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

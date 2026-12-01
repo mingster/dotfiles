@@ -188,8 +188,9 @@ done < <(sed 's/{{PR}}/7/g' "$root/script/review-prompt.txt")
 
 # Missing or empty review-prompt.txt fails closed with a one-line reason
 rm -f "$tmp/posted" "$tmp/claude-args"
-mkdir -p "$tmp/no-prompt-script"
+mkdir -p "$tmp/no-prompt-script/lib"
 cp "$root/script/pr-review.sh" "$root/script/pr-body-gate.py" "$root/script/check-pr-body-issues.sh" "$tmp/no-prompt-script/"
+cp "$root/script/lib/money-paths.sh" "$tmp/no-prompt-script/lib/"
 if FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp:$PATH" GITHUB_REPOSITORY="fake/o" \
   REVIEW_USAGE_GATE="$tmp/review-usage-gate" AUTHOR_FAMILY="claude" \
   bash "$tmp/no-prompt-script/pr-review.sh" 7 "$sha" >"$tmp/missing-prompt.out" 2>&1; then
@@ -762,8 +763,9 @@ FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o REVIEW_USA
 # Relative path call (#1429): the antigravity branch finds bin/agy after a cd, so a relative
 # script path must still resolve it. Run a copy of the tree from its own root by relative path.
 rel="$tmp/rel"
-mkdir -p "$rel/script" "$rel/bin"
+mkdir -p "$rel/script/lib" "$rel/bin"
 cp "$root/script/pr-review.sh" "$root/script/pr-body-gate.py" "$root/script/check-pr-body-issues.sh" "$root/script/review-prompt.txt" "$rel/script/"
+cp "$root/script/lib/money-paths.sh" "$rel/script/lib/"
 printf '#!/usr/bin/env bash\necho "agy $*" > "$FAKE/agy-args"\ncat "$FAKE/answer"\n' > "$rel/bin/agy"
 chmod +x "$rel/bin/agy"
 printf '#!/usr/bin/env bash\necho "--agent antigravity --model fake"\n' > "$tmp/agy-usage-gate"
@@ -872,9 +874,10 @@ rm -f "$tmp/copilot-blocked.json"
 
 # #2134: agy out of credits. These cases run the real usage-gate.py (a copy, so its bin/agy is the fixture).
 real="$tmp/real"
-mkdir -p "$real/script" "$real/bin" "$tmp/nops" "$tmp/ro"
+mkdir -p "$real/script/lib" "$real/bin" "$tmp/nops" "$tmp/ro"
 cp "$root/script/pr-review.sh" "$root/script/pr-body-gate.py" "$root/script/check-pr-body-issues.sh" \
   "$root/script/review-prompt.txt" "$root/script/usage-gate.py" "$real/script/"
+cp "$root/script/lib/money-paths.sh" "$real/script/lib/"
 jq 'del(.pauses)' "$root/script/usage-gate.config.json" > "$real/script/usage-gate.config.json"
 echo '{"roles":{"reviewer":{"chain":[{"provider":"antigravity","model":"gemini-3.8-flash"},{"provider":"antigravity","model":"gemini-4-argon-high"}]}}}' > "$real/presets.json"
 printf '#!/usr/bin/env bash\n' > "$tmp/nops/ps" # no local Antigravity server may feed real quota into pick

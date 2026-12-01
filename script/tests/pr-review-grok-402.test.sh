@@ -115,9 +115,10 @@ F
 chmod +x "$tmp/grok" "$tmp/claude"
 
 real="$tmp/real"
-mkdir -p "$real/script" "$real/bin" "$tmp/nops" "$real/state"
+mkdir -p "$real/script/lib" "$real/bin" "$tmp/nops" "$real/state"
 cp "$root/script/pr-review.sh" "$root/script/pr-body-gate.py" "$root/script/check-pr-body-issues.sh" \
   "$root/script/review-prompt.txt" "$root/script/usage-gate.py" "$real/script/"
+cp "$root/script/lib/money-paths.sh" "$real/script/lib/"
 jq 'del(.pauses)' "$root/script/usage-gate.config.json" > "$real/script/usage-gate.config.json"
 echo '{"roles":{"reviewer":{"chain":[{"provider":"claude","model":"sonnet","effort":"medium"},{"provider":"grok","model":"grok-4.7"}]}}}' > "$real/presets.json"
 printf '#!/usr/bin/env bash\n' > "$tmp/nops/ps"; chmod +x "$tmp/nops/ps"

@@ -10,7 +10,8 @@ set -euo pipefail
 PR_REVIEW_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 REVIEW_MODEL_STRONG='^\.github/|^\.claude/hooks/|^\.orca/|^script/usage-gate\.py|^script/heavy-gate|^script/head-checks|^script/(coordinator-publication|fleet-watch|post-verdict|ship|pr-review)\.sh'
-REVIEW_MODEL_MONEY='(^|/)(payment|payments|stripe|wallet|ledger|billing|subscription|secrets)'
+# shellcheck source=lib/money-paths.sh
+. "$PR_REVIEW_DIR/lib/money-paths.sh"
 
 review_model_pick() {
   REVIEW_MODEL=sonnet
