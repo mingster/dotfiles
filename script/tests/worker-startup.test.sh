@@ -1075,6 +1075,9 @@ set -e
 [ "$(git -C "$rem_state" rev-parse HEAD)" = "$rem_state_tip" ] && ok || bad "remote state dir fast-forwarded"
 [ "$(git -C "$rem_app" rev-parse HEAD)" = "$rem_app_tip" ] && ok || bad "remote app checkout fast-forwarded"
 grep -q 'orchestration worker-start' "$tmp/orca-rem-ok.log" && ok || bad "remote start dispatches after target host check"
+# 2136: a start with --on naming another host gates on that host; the gate stub records the arguments
+grep -Fq -- 'usage-gate check --provider claude --model claude-sonnet-5-5-medium --host rem-env' "$gate_invoked" && ok \
+  || bad "remote start passes --host rem-env to usage-gate check ($(tail -3 "$gate_invoked"))"
 
 # --- Stall restart mode (--task + --retry-of + --worktree) ---
 : >"$tmp/orca-retry.log"
@@ -1524,7 +1527,7 @@ mode = os.environ.get("PICK_STUB_MODE", "cursor")
 role = sys.argv[sys.argv.index("--role") + 1] if "--role" in sys.argv else ""
 tier = sys.argv[sys.argv.index("--tier") + 1] if "--tier" in sys.argv else ""
 with open(os.environ["PICK_STUB_LOG"], "a") as handle:
-    handle.write(role + (" " + tier if tier else "") + (" --sensitive" if "--sensitive" in sys.argv else "") + "\n")
+    handle.write(role + (" " + tier if tier else "") + (" --sensitive" if "--sensitive" in sys.argv else "") + (" host=" + sys.argv[sys.argv.index("--host") + 1] if "--host" in sys.argv else "") + "\n")
 if tier == "strong":
     strong = os.environ.get("PICK_STUB_STRONG", "opus")
     if strong == "opus":
@@ -1601,6 +1604,10 @@ grep -q -- '--sensitive' "$tmp/pick-stub.log" && bad "plain start must not pass 
 PICK_STUB_MODE=antigravity route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium --sensitive
 [ "$route_ec" = 1 ] && ok || bad "with a stub that ignores --sensitive the pick still refuses (ec=$route_ec)"
 grep -Fq 'fullstack-dev --sensitive' "$tmp/pick-stub.log" && ok || bad "pick should get --sensitive ($(cat "$tmp/pick-stub.log"))"
+PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium --on RemoteBox
+grep -Fq 'host=RemoteBox' "$tmp/pick-stub.log" && ok || bad "a builder start --on a host should pick with that host ($(cat "$tmp/pick-stub.log") $(cat "$tmp/route.err"))"
+PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
+grep -Fq 'host=' "$tmp/pick-stub.log" && bad "a start on this host must not pass --host to pick" || ok
 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium --sensitive
 [ "$route_ec" = 0 ] && ok || bad "sensitive claude start passes when the pick is claude (ec=$route_ec) $(cat "$tmp/route.err")"
 grep -Fq 'fullstack-dev --sensitive' "$tmp/pick-stub.log" && ok || bad "sensitive start should pass --sensitive to pick ($(cat "$tmp/pick-stub.log"))"

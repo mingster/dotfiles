@@ -90,9 +90,15 @@ this_host_name() {
 need_cmd() { command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"; }
 
 # The usage gate check for one start. Copilot also needs the role (from the title) and the host it runs on (#2237).
+is_other_host() { # <environment>: true when it names a host other than this one (case is kept, only the match ignores it)
+  [ -n "$1" ] && [ "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" != "$(this_host_name)" ]
+}
+
 usage_gate_check() { # <agent> <model> <title> <environment, empty for this host>
   local extra=()
   [ "$1" != copilot ] || extra=(--host "${4:-$(this_host_name)}" --title "$3")
+  # A start with --on naming another host is gated on that host's workers, not this one's (#2136).
+  [ "$1" = copilot ] || ! is_other_host "${4:-}" || extra=(--host "$4")
   "$python3" "${USAGE_GATE_CLI:-$here/usage-gate.py}" check --provider "$1" ${2:+--model "$2"} ${extra[@]+"${extra[@]}"} >&2
 }
 
@@ -1136,8 +1142,8 @@ builder_is_complex() { # <role> <spec_file> <title>
   gh issue view "$num" ${repo:+-R "$repo"} --json labels --jq '.labels[].name' 2>/dev/null | grep -qx 'size:L'
 }
 
-enforce_builder_provider() { # <title> <agent> <model> <override> <spec_file> <sensitive>
-  local title=$1 agent=$2 model=$3 override=$4 spec_file=$5 sensitive=${6:-} role kind pick_py pick_out pick_err flags strong='' want_agent want_model
+enforce_builder_provider() { # <title> <agent> <model> <override> <spec_file> <sensitive> <environment>
+  local title=$1 agent=$2 model=$3 override=$4 spec_file=$5 sensitive=${6:-} environment=${7:-} pick_host=() role kind pick_py pick_out pick_err flags strong='' want_agent want_model
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
   [ "$role" = qa-sdet ] && return 0 # a verifier start never edits the issue labels (#1271)
@@ -1152,7 +1158,9 @@ enforce_builder_provider() { # <title> <agent> <model> <override> <spec_file> <s
   fi
   pick_py=${USAGE_GATE_PICK:-${USAGE_GATE_CLI:-$here/usage-gate.py}}
   pick_err="$state_dir/pick-route.err"
-  pick_out=$("$python3" "$pick_py" pick --role "$role" ${strong:+--tier strong} ${sensitive:+--sensitive} 2>"$pick_err" || true)
+  # pick reads the same host's workers as the check does (#2136).
+  ! is_other_host "$environment" || pick_host=(--host "$environment")
+  pick_out=$("$python3" "$pick_py" pick --role "$role" ${strong:+--tier strong} ${sensitive:+--sensitive} ${pick_host[@]+"${pick_host[@]}"} 2>"$pick_err" || true)
   flags=$(printf '%s\n' "$pick_out" | awk '/^--agent /{line=$0} END{print line}')
   if [ -n "$strong" ]; then
     want_agent=$(printf '%s\n' "$flags" | awk '{for (i = 1; i < NF; i++) if ($i == "--agent") print $(i + 1)}')
@@ -1530,7 +1538,7 @@ run_mode() {
   lint_out=$(bash "$here/brief-lint.sh" "$spec" "$lint_dir" 2>&1) || die "$lint_out"
   [ -z "$lint_out" ] || printf '%s\n' "$lint_out" >&2
   [ -n "$from" ] || die "need --from or ORCA_TERMINAL_HANDLE"
-  enforce_builder_provider "$title" "$agent" "$model" "$route_override" "$spec" "$sensitive"
+  enforce_builder_provider "$title" "$agent" "$model" "$route_override" "$spec" "$sensitive" "$environment"
 
   # A merge worker reads the local Orca run list, so it runs on the coordinator host, never on an overflow host.
   local merge_worker=''

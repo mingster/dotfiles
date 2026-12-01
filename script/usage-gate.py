@@ -896,6 +896,7 @@ FINAL_STATES = ("completed", "failed", "cancelled", "abandoned", "succeeded")
 
 
 ACTIVE_WORKERS = []  # one process reads the active worker list once, for every provider
+REMOTE_WORKERS = {}  # the same, per paired host named with --on (#2136)
 
 
 def active_workers():
@@ -926,15 +927,30 @@ def on_provider(agent, provider):
     return agent == provider or (isinstance(agent, str) and agent.startswith(provider + "/"))
 
 
-def live_workers(provider):
+def remote_host(host):
+    """The host name when it is not this host, else None: only another host is read with worker-list --on."""
+    host = (host or "").strip()  # Orca environment names are case sensitive: keep the case, match without it
+    return None if host.lower() in ("", "local", this_host()) else host
+
+
+def remote_workers(host):
+    """Rows of every non-terminal worker on a paired host, from that host's own worker list (#2136)."""
+    if host not in REMOTE_WORKERS:
+        REMOTE_WORKERS[host] = [worker for page in orca_pages("worker-list", "--on", host, "--terminal-state", "active")
+                                for worker in page["workers"]]
+    return REMOTE_WORKERS[host]
+
+
+def live_workers(provider, host=None):
     """Live worker rows on provider in every Run and on every page; None when any Run or page cannot be read.
+    With host (another host), the rows of that host's own worker list.
 
     Today's rows carry agent, liveness, state and terminalState at the top level. agent is the family
     (`claude`) or `family/model` (`claude/sonnet`). Older Orca nested provider and liveness under projection.
     """
     try:
         live = []
-        for worker in active_workers():
+        for worker in (remote_workers(remote) if (remote := remote_host(host)) else active_workers()):
             projection = worker.get("projection") or {}
             agent = worker.get("agent") or (projection.get("provider") or {}).get("id")
             liveness = worker.get("liveness") or (projection.get("liveness") or {}).get("verdict")
@@ -1080,7 +1096,7 @@ def paused_result(provider, pause):
             "reading_age_min": None, "blocked_until": until, "blocked_until_local": local(until)}
 
 
-def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=False):
+def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=False, host=None):
     live_clock = now is None
     now = time.time() if live_clock else now
     pause = active_pause(provider, model, now)
@@ -1089,7 +1105,7 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
     if ceiling is None:
         ceiling = ceiling_for(provider)
     if provider == "grok":
-        return grok_result()
+        return grok_result(host)
     if provider == "antigravity":
         pools = READERS[provider]() or {}
         now = time.time() if live_clock else now
@@ -1190,14 +1206,15 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
     return result
 
 
-def grok_result():
-    """Grok gate: at most GROK_MAX_LIVE live grok workers on this host, read from Orca worker state."""
+def grok_result(host=None):
+    """Grok gate: at most GROK_MAX_LIVE live grok workers on the host (this host unless another is named), read from Orca worker state."""
     until = grok_blocked_until(time.time())
     if until:
         return {"provider": "grok", "source": GROK_BLOCK_FILE, "reading_age_min": 0, "verdict": "blocked",
                 "reason": "usage balance exhausted (402)", "blocked_until": until, "blocked_until_local": local(until)}
-    live = live_workers("grok")
-    result = {"provider": "grok", "source": "Orca worker state: live grok workers on this host",
+    remote = remote_host(host)
+    live = live_workers("grok", remote) if remote else live_workers("grok")
+    result = {"provider": "grok", "source": f"Orca worker state: live grok workers on {remote or 'this host'}",
               "reading_age_min": 0 if live is not None else None}
     if live is None:
         return {**result, "verdict": "unknown", "reason": "cannot read Orca worker state"}
@@ -1645,6 +1662,7 @@ def _gated_model(entry):
 
 def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False, tier=None, hosts=(), sensitive=False, avoid_model=None):
     reported = role
+    target = hosts[0] if len(hosts) == 1 else None  # one named host: its grok slot, not this host's (#2136)
     if tier == "strong":
         role = STRONG_TIER_ROLE
     chain, _pinned = role_chain(role)
@@ -1667,7 +1685,8 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         key = (entry["provider"], _gated_model(entry))
         if key not in rows:
             rows[key] = (copilot_result(role, hosts, key[1]) if entry["provider"] == "copilot"
-                         else run(entry["provider"], cap, ceiling, per_worker=per_worker, model=key[1], auto=auto))
+                         else run(entry["provider"], cap, ceiling, per_worker=per_worker, model=key[1], auto=auto,
+                              **({"host": target} if target and entry["provider"] == "grok" else {})))
             if role == "qa-sdet" and verifiers is not None and entry["provider"] == "grok":
                 rows[key] = grok_verifier_row(rows[key], hosts)
     known = antigravity_models() if any(e["provider"] == "antigravity" for e in chain) else None
@@ -1836,7 +1855,8 @@ def main(argv=None):
                                          reserve=points, running=running)
                        for pool in ("claude", "gemini-flash", "gemini-pro"))
         else:
-            out.append(run(name, a.cap, a.ceiling, per_worker=a.reserve, model=a.model, auto=a.auto))
+            out.append(run(name, a.cap, a.ceiling, per_worker=a.reserve, model=a.model, auto=a.auto,
+                           **({"host": a.host[0]} if name == "grok" and len(a.host) == 1 else {})))
     if a.cmd == "show" and not a.json:
         print(table(out))
     else:
