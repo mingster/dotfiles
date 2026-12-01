@@ -13,8 +13,8 @@
 # After start the title is also set on the worker terminal and pane.
 # A fullstack-dev or light-tier title ("#<issue>|<role>") started on antigravity, grok or cursor is refused
 # while usage-gate.py pick still returns claude (provider priority: claude, antigravity, grok, cursor).
-# --on ENV over its load limit, or naming the coordinator host, exits 4 unless --force-host REASON
-# is given (the coordinator host accepts only chrome-dev, line-desktop or host-file).
+# --on ENV over its load limit, or naming the coordinator host past its workload budget (5 small jobs or 1 heavy job,
+# never both), exits 4 unless --force-host REASON is given.
 # A fullstack-dev brief whose issue (the "#<n>|" title number) a merged PR already closed (Closes, Fixes, Resolves)
 # is refused unless --allow-delivered REASON is given (#1158, #1811).
 # A builder start for another repo is refused while a dotfiles issue labeled ready-for-agent (no hold label, with
@@ -347,24 +347,16 @@ apply_worker_placement() { # <spec_file> [repo_selector] [--record] [agent] -> W
 
 # --on skips placement, so judge the named host by the same load rule (worker-placement.py owns it).
 # Over its limit: exit 4 naming the host placement would pick, unless --force-host gave a reason.
-# The coordinator host (the host this script runs on, read from hostname) needs an allowed reason under any load.
-FORCE_COORDINATOR_REASONS='chrome-dev line-desktop host-file'
+# The coordinator host (the host this script runs on, read from hostname) is judged by its workload budget, up to 5 small
+# jobs or exactly 1 heavy job, never both (#2229). Its refusal is also lifted by --force-host.
 check_forced_host() { # <host> <spec_file> <repo_selector> <force_reason>
-  local host=$1 spec_file=$2 repo_sel=$3 reason=$4 cfg json ec check_args=() me ok_reason r
+  local host=$1 spec_file=$2 repo_sel=$3 reason=$4 cfg json ec check_args=() me
   me=$(this_host_name)
-  if [ -n "$me" ] && [ "$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')" = "$me" ]; then
-    ok_reason=
-    for r in $FORCE_COORDINATOR_REASONS; do [ "$reason" != "$r" ] || ok_reason=1; done
-    if [ -z "$ok_reason" ]; then
-      echo "worker-placement: refused forced host=$host (the coordinator host); --force-host must be one of: ${FORCE_COORDINATOR_REASONS// /, }${reason:+ (got: $reason)}" >&2
-      exit 4
-    fi
-    echo "worker-startup: force-host: $reason (coordinator host $host)" >&2
-    return 0
-  fi
   cfg=$(resolve_placement_config)
   [ -f "$cfg" ] || return 0
   check_args=(check-host --host "$host" --spec "$spec_file" --config "$cfg")
+  # The coordinator host (the host this script runs on) is judged by its workload budget: 5 small jobs or 1 heavy job (#2229).
+  [ -z "$me" ] || [ "$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')" != "$me" ] || check_args+=(--coordinator)
   [ -z "$repo_sel" ] || check_args+=(--repo "$repo_sel")
   set +e
   json=$("$python3" "$here/worker-placement.py" "${check_args[@]}")

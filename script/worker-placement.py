@@ -397,6 +397,24 @@ def placement_float(config: dict, key: str, default: float) -> float:
     return value if value > 0 else default
 
 
+# #2229: the coordinator host holds a workload budget, not a fixed refusal: up to this many small jobs, or exactly one
+# heavy job, never both. The coordinator session itself is not a worker and does not count.
+COORDINATOR_SMALL_JOBS = 5
+
+
+def coordinator_budget_refusal(heavy: bool, workers: int, heavy_running: bool) -> str | None:
+    """Why the coordinator host takes no more work now, or None when the budget has room."""
+    if heavy:
+        if workers > 0 or heavy_running:
+            return 'a heavy job needs the coordinator host idle (%d job(s) run there)' % workers
+        return None
+    if heavy_running:
+        return 'a heavy job runs there, no other job starts beside it'
+    if workers >= COORDINATOR_SMALL_JOBS:
+        return '%d small jobs run there (the limit is %d)' % (workers, COORDINATOR_SMALL_JOBS)
+    return None
+
+
 def scaled_cap(cap: int, cores: int, cores_per_worker: float) -> int:
     """host_caps never goes up; a host with few cores takes fewer workers than its cap."""
     if cap <= 0:
@@ -644,7 +662,7 @@ def _pick_host(
     heavy_busy = heavy_busy_hosts(
         config, hosts, recent or read_recent(recent_file_path(config), recent_start_seconds(config), now),
         released_ids, known_dispatches, config.get('local_host') if isinstance(config.get('local_host'), str) else None, now,
-    ) if heavy else {}
+    ) if heavy or local_host in hosts else {}
     cores_per_worker = placement_float(config, 'cores_per_worker', DEFAULT_CORES_PER_WORKER)
     mem_per_worker = placement_float(config, 'mem_gb_per_worker', DEFAULT_MEM_GB_PER_WORKER)
     try:
@@ -681,13 +699,21 @@ def _pick_host(
             print('worker-placement: skip %s (head checks hold the heavy gate: %s)' % (host, held), file=sys.stderr)
             full[host] = 'heavy-gate-held'
             continue
-        if host in heavy_busy:
+        if host in heavy_busy and (heavy or host == local_host):
             # #2068: one heavy job per host. A second would push the load past what the host holds.
+            # #2229: on the coordinator host nothing starts beside a heavy job.
             print('worker-placement: skip %s (a heavy job already runs: %s)' % (host, heavy_busy[host]), file=sys.stderr)
             full[host] = 'heavy-busy'
             continue
         cap = scaled_cap(caps[host], cores, cores_per_worker)
         workers = (0 if live is None else live.get(host, 0)) + pending.get(host, 0)
+        if host == local_host:
+            refusal = coordinator_budget_refusal(heavy, workers, host in heavy_busy)
+            if refusal:
+                print('worker-placement: skip %s (%s)' % (host, refusal), file=sys.stderr)
+                full[host] = '%d/%d' % (workers, 1 if heavy else COORDINATOR_SMALL_JOBS)
+                continue
+            cap = min(cap, COORDINATOR_SMALL_JOBS)
         if workers >= cap:
             full[host] = '%d/%d' % (workers, cap)
             continue
@@ -744,7 +770,8 @@ def _pick_host(
             'workers': full}
 
 
-def check_host(config: dict, host: str, spec_path: Path | None, repo_selector: str | None = None) -> dict:
+def check_host(config: dict, host: str, spec_path: Path | None, repo_selector: str | None = None,
+               coordinator: bool = False) -> dict:
     """Judge a host the caller already chose (--on). Same load rule as pick_host."""
     browser = browser_hosts(config) if needs_browser_host(spec_path) else None
     if browser is not None and host.lower() not in browser:
@@ -760,12 +787,26 @@ def check_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
     if name is not None and host_caps_of(config).get(name, 0) <= 0:
         return {'ok': False, 'host': name, 'reason': 'host_caps is 0, the host takes no workers'}
     local = config.get('local_host') if isinstance(config.get('local_host'), str) else None
-    if name is not None and heavy_start(spec_path):
-        counts = live_worker_counts(config, [name])
-        busy = heavy_busy_hosts(config, [name], read_recent(recent_file_path(config), recent_start_seconds(config), time.time()),
-                                counts[2] if counts else None, counts[1] if counts else None, local)
-        if name in busy:
-            return {'ok': False, 'host': name, 'reason': 'a heavy job already runs there (%s), a second would overload it' % busy[name]}
+    is_coordinator = coordinator or (name is not None and name == local)
+    target = name or host
+    is_heavy = heavy_start(spec_path)
+    if is_coordinator or (name is not None and is_heavy):
+        now = time.time()
+        counts = live_worker_counts(config, [target])
+        recent = read_recent(recent_file_path(config), recent_start_seconds(config), now)
+        busy = heavy_busy_hosts(config, [target], recent, counts[2] if counts else None, counts[1] if counts else None,
+                                target if is_coordinator else local)
+        if is_coordinator:
+            # #2229: the coordinator host runs up to 5 small jobs or 1 heavy job, never both.
+            pending = pending_starts(recent, counts[1] if counts else None, recent_start_seconds(config), now)
+            workers = (counts[0].get(target, 0) if counts else 0) + pending.get(target, 0)
+            refusal = coordinator_budget_refusal(is_heavy, workers, target in busy)
+            if refusal:
+                if target in busy:
+                    refusal = 'a heavy job already runs there (%s), %s' % (busy[target], refusal)
+                return {'ok': False, 'host': target, 'reason': refusal}
+        elif target in busy:
+            return {'ok': False, 'host': name, 'reason': 'a heavy job already runs there (%s), a second would overload it' % busy[target]}
     ceiling = ceiling_for(name, config) if name else None
     if name is None or ceiling is None:
         return {'ok': True, 'host': host, 'reason': 'no load limit configured for this host'}
@@ -892,7 +933,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     except FleetConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    result = check_host(cfg, args.host, Path(args.spec) if args.spec else None, args.repo)
+    result = check_host(cfg, args.host, Path(args.spec) if args.spec else None, args.repo, args.coordinator)
     result['line'] = format_check_line(result)
     print(json.dumps(result, separators=(',', ':')))
     return 0 if result['ok'] else 1
@@ -958,6 +999,7 @@ def main() -> int:
     check.add_argument('--spec', default=None)
     check.add_argument('--repo', default=None)
     check.add_argument('--config', default=None)
+    check.add_argument('--coordinator', action='store_true', help='The host is the one this script runs on')
     check.set_defaults(func=cmd_check)
     reason = sub.add_parser('reason-host', help='Host a --force-host reason maps to')
     reason.add_argument('--reason', required=True)

@@ -2344,13 +2344,14 @@ done
 forced_title='#1|fullstack-dev' forced_cfg="$tmp/fleet-placement-browser.json" forced_start "$tmp/load-forced-ok.sh" host-overflow
 [ "$forced_ec" = 0 ] && ok || bad "fullstack-dev is not held to browser_hosts ($forced_ec) $(cat "$tmp/forced.err")"
 
+# #2229: the coordinator host takes work by workload (5 small or 1 heavy job), not by a fixed refusal. No reason is needed.
 forced_start "$tmp/load-forced-ok.sh" thishost
-[ "$forced_ec" = 4 ] && ok || bad "coordinator host without a reason exits 4 even under load limit ($forced_ec)"
-grep -q 'chrome-dev, line-desktop, host-file' "$tmp/forced.err" && ok || bad "coordinator refusal lists the allowed reasons ($(cat "$tmp/forced.err"))"
+[ "$forced_ec" = 0 ] && ok || bad "coordinator host with room takes a start without a reason ($forced_ec) $(cat "$tmp/forced.err")"
 forced_start "$tmp/load-forced-ok.sh" thishost --force-host because
-[ "$forced_ec" = 4 ] && ok || bad "coordinator host with a bad reason exits 4 ($forced_ec)"
+[ "$forced_ec" = 0 ] && ok || bad "coordinator host with any reason and room passes ($forced_ec) $(cat "$tmp/forced.err")"
 forced_start "$tmp/load-forced-ok.sh" thishost --force-host line-desktop
 [ "$forced_ec" = 0 ] && ok || bad "coordinator host with an allowed reason passes ($forced_ec) $(cat "$tmp/forced.err")"
+grep -q 'refused forced host=thishost (the coordinator host)' "$tmp/forced.err" && bad "the old fixed coordinator refusal is gone ($(cat "$tmp/forced.err"))" || ok
 grep -q 'worker-startup: live workers' "$tmp/forced.err" && ok || bad "start prints the live worker spread ($(cat "$tmp/forced.err"))"
 
 # No --on: still goes through placement

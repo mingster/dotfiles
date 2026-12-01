@@ -712,9 +712,10 @@ for brief in heavy-brief sim-brief emu-brief nextbuild-brief tsc-brief; do
   [ "$(jq -r '.host' <<<"$out")" = host-b ] || fail "$brief must not share host-a with head checks: $out"
   grep -Fq 'skip host-a (a heavy job already runs: head checks run there' "$tmp/two.err" || fail "$brief stderr: $(cat "$tmp/two.err")"
 done
+# #2229: the coordinator host (host-a) never takes a light start beside a heavy job; a light start lands elsewhere.
 out=$(two_pick "$tmp/light-brief.md") || fail "a light start still lands: $out"
-[ "$(jq -r '.ok' <<<"$out")" = true ] || fail "a light start ignores the head checks hold: $out"
-! grep -Fq 'heavy job already runs' "$tmp/two.err" || fail "a light start must not skip a heavy host: $(cat "$tmp/two.err")"
+[ "$(jq -r '.host' <<<"$out")" = host-b ] || fail "a light start leaves the coordinator host while a heavy job runs: $out"
+grep -Fq 'skip host-a (a heavy job already runs: head checks run there' "$tmp/two.err" || fail "light stderr: $(cat "$tmp/two.err")"
 # A heavy slot held by the heavy gate counts the same.
 sleep 60 & slot_pid=$!
 rm -rf "$heavy_home/orca/workspaces/app/_checks.lock"
@@ -732,12 +733,56 @@ out=$(two_pick "$tmp/emu-brief.md" --record) || fail "second heavy start places:
 ec=0; out=$(two_pick "$tmp/heavy-brief.md" --record) || ec=$?
 [ "$ec" = 1 ] && grep -Fq 'a heavy job already runs on every eligible host' <<<"$out" || fail "third heavy start is held (ec=$ec): $out"
 out=$(two_pick "$tmp/light-brief.md") || fail "a light start still lands next to heavy jobs: $out"
-# --on: a forced host with a heavy job is refused; a light start is not.
+# --on: a forced host with a heavy job is refused; so is a light start on the coordinator host (#2229).
 chk() { HOME="$heavy_home" WORKER_PLACEMENT_RECENT_FILE="$tmp/recent-2068.json" FLEET_LOAD_SCRIPT="$tmp/load-two.sh" \
   FLEET_WATCH_CONFIG="$tmp/two.json" python3 "$py" check-host --host host-a --spec "$1"; }
 ec=0; out=$(chk "$tmp/sim-brief.md") || ec=$?
 [ "$ec" != 0 ] && grep -Fq 'a heavy job already runs there' <<<"$out" || fail "forced host with a heavy worker is refused (ec=$ec): $out"
 ec=0; out=$(chk "$tmp/light-brief.md") || ec=$?
-[ "$ec" = 0 ] || fail "forced host takes a light start (ec=$ec): $out"
+[ "$ec" != 0 ] && grep -Fq 'a heavy job already runs there' <<<"$out" || fail "coordinator host takes no light start beside a heavy job (ec=$ec): $out"
+
+# #2229: the coordinator host runs up to 5 small jobs or exactly 1 heavy job, never both.
+cat >"$tmp/load-solo.sh" <<'EOS'
+#!/usr/bin/env bash
+printf 'host-a cores=16 load=0.5 1.0 1.0\n'
+EOS
+chmod +x "$tmp/load-solo.sh"
+cat >"$tmp/solo.json" <<'EOS'
+{
+  "local_host": "host-a",
+  "host_caps": {"host-a": 8},
+  "host_load_ceilings": {"host-a": 24},
+  "worker_placement": {"order": ["host-a"], "repos": {}}
+}
+EOS
+solo_home=$tmp/solo-home; mkdir -p "$solo_home"
+solo() { # <brief> [extra args]
+  HOME="$solo_home" WORKER_PLACEMENT_RECENT_FILE="$tmp/recent-2229.json" FLEET_LOAD_SCRIPT="$tmp/load-solo.sh" \
+    FLEET_WATCH_CONFIG="$tmp/solo.json" python3 "$py" pick --spec "$1" --json "${@:2}" 2>"$tmp/solo.err"
+}
+solo_chk() { HOME="$solo_home" WORKER_PLACEMENT_RECENT_FILE="$tmp/recent-2229.json" FLEET_LOAD_SCRIPT="$tmp/load-solo.sh" \
+  FLEET_WATCH_CONFIG="$tmp/solo.json" python3 "$py" check-host --host host-a --spec "$1"; }
+rm -f "$tmp/recent-2229.json"
+for n in 1 2 3 4 5; do
+  out=$(solo "$tmp/light-brief.md" --record) || fail "small job $n of 5 places on the coordinator host: $out"
+done
+ec=0; out=$(solo "$tmp/light-brief.md" --record) || ec=$?
+[ "$ec" = 1 ] || fail "a sixth small job is held (ec=$ec): $out"
+ec=0; out=$(solo_chk "$tmp/light-brief.md") || ec=$?
+[ "$ec" != 0 ] && grep -Fq '5 small jobs' <<<"$out" || fail "check-host refuses a sixth small job (ec=$ec): $out"
+ec=0; out=$(solo "$tmp/heavy-brief.md" --record) || ec=$?
+[ "$ec" = 1 ] || fail "a heavy job waits while small jobs run (ec=$ec): $out"
+rm -f "$tmp/recent-2229.json"
+out=$(solo "$tmp/light-brief.md" --record) || fail "one small job places: $out"
+ec=0; out=$(solo "$tmp/heavy-brief.md" --record) || ec=$?
+[ "$ec" = 1 ] || fail "a heavy job waits while even one small job runs (ec=$ec): $out"
+ec=0; out=$(solo_chk "$tmp/heavy-brief.md") || ec=$?
+[ "$ec" != 0 ] && grep -Fq 'needs the coordinator host idle' <<<"$out" || fail "check-host refuses a heavy job beside a small one (ec=$ec): $out"
+rm -f "$tmp/recent-2229.json"
+out=$(solo "$tmp/heavy-brief.md" --record) || fail "one heavy job places on an idle coordinator host: $out"
+ec=0; out=$(solo "$tmp/heavy-brief.md" --record) || ec=$?
+[ "$ec" = 1 ] || fail "a second heavy job is held (ec=$ec): $out"
+ec=0; out=$(solo "$tmp/light-brief.md" --record) || ec=$?
+[ "$ec" = 1 ] || fail "a small job is held beside a heavy job (ec=$ec): $out"
 
 echo "worker-placement.test.sh passed"
