@@ -1,1 +1,1 @@
-- ci: the `Run changed script tests` step has a 30 minute timeout, and the quiet-ready fixtures live under `script/tests/fixtures/fleet-watch/` so a fixture change runs the fleet-watch tests instead of the full suite (#2273).
+- ci: the `Run changed script tests` step has a 30 minute timeout, and the quiet-ready fixtures live under `script/tests/fixtures/fleet-watch/` so a fixture change runs the fleet-watch tests instead of the full suite, and `handoff-runner.test.sh` kills each runner it starts with its whole process group so no sleep child outlives the test (#2273).
