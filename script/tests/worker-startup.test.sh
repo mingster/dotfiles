@@ -1688,6 +1688,30 @@ grep -q -- '--search 10099 in:body' "$GH_STUB_LOG" && ok || bad "the delivered c
 grep -q -- '-R acme/app' "$GH_STUB_LOG" && ok || bad "the child keeps the repo of the parent Refs line ($(cat "$GH_STUB_LOG"))"
 grep -q 'issue view 10099 ' "$GH_STUB_LOG" && ok || bad "the claim should read the child issue ($(cat "$GH_STUB_LOG"))"
 grep -Eq '(issue (view|edit)|in:body).*\b7880\b|7880 in:body' "$GH_STUB_LOG" && bad "the parent must not be checked or claimed ($(cat "$GH_STUB_LOG"))" || ok
+# #2260: a brief with `Refs #n` (no repo) is checked against the --repo target's GitHub repo, not the folder the script runs in.
+# The stub answers a repo-less `gh pr list` with another repo's closing PR (the cwd repo) and the -R acme/dots list with none.
+cat >"$ghbin/gh" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GH_STUB_LOG"
+case " $* " in
+  *" -R acme/dots "*) printf '[]\n' ;;
+  *) printf '[{"number":77,"body":"Closes #7880"}]\n' ;;
+esac | jq -r "${@: -1}"
+EOS
+dots_repo="$tmp/dots-repo"
+git init -q "$dots_repo"
+git -C "$dots_repo" remote add origin git@github.com:acme/dots.git
+printf 'Refs #7880\n\n# fullstack-dev - issue 7880\n\n%s\n' "$spec_saved" >"$spec_file"
+: >"$GH_STUB_LOG"
+PICK_STUB_MODE=sonnet route_run "#7880|fullstack-dev" claude claude-sonnet-5-5-medium --repo "path:$dots_repo"
+[ "$route_ec" = 0 ] && ok || bad "another repo's PR that closes the same number must not refuse the start (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -q -- 'pr list -R acme/dots' "$GH_STUB_LOG" && ok || bad "the delivered check should list the --repo target's PRs ($(cat "$GH_STUB_LOG"))"
+# A target whose GitHub repo cannot be resolved skips the check instead of reading the folder's PRs.
+: >"$GH_STUB_LOG"
+PICK_STUB_MODE=sonnet route_run "#7880|fullstack-dev" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 0 ] && ok || bad "an unresolvable repo must skip the delivered check (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -q 'pr list --state merged' "$GH_STUB_LOG" && bad "no merged PR list without a repo ($(cat "$GH_STUB_LOG"))" || ok
+grep -q 'delivered-issue check skipped' "$tmp/route.err" && ok || bad "the skip should be said ($(cat "$tmp/route.err"))"
 # A builder start whose Allowed files overlap other work is refused unless --allow-overlap REASON (#1678).
 overlap_cli="$tmp/overlap-cli.sh"
 printf '#!/usr/bin/env bash\necho "overlap: script/a.sh is also in open PR #5" >&2\nexit 1\n' >"$overlap_cli"

@@ -14,6 +14,11 @@ mkdir -p "$work/bin"
 cat > "$work/bin/gh" <<'GH'
 #!/usr/bin/env bash
 echo "gh $*" >> "$FX/calls"
+if [[ "$1 $2 $4 $6 $7" == "issue view -R --json comments" ]]; then
+  f="$FX/gh-comments-$3.json"
+  if [[ -e "$f" ]]; then cat "$f"; else echo "{\"comments\":[]}"; fi
+  exit 0
+fi
 [[ "$1 $2 $5 $6" == "pr list --state open" || "$1 $2 $5 $6" == "issue list --state open" ]] \
   || { echo "MUTATE gh $*" >> "$FX/calls"; exit 9; }
 f="$FX/gh-$1-${4//\//_}.json"
@@ -316,28 +321,58 @@ expect 'M3 mailbox unreadable' '[M3] NOT CHECKED: o/proj#40 mailbox: support-mai
 reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
 echo '[{"number":40,"title":"bug","body":"","labels":[]},{"number":44,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]' \
   > "$FX/gh-issue-o_proj.json"
-expect 'W3 under target with supply' '[W3] 1 of 3 workers live and 1 ready issue(s); check fleet-watch is starting them (next by the fleet-watch queue key: o/proj#44;'
-
-# #2022: W3 prints the real count (a live agent with recent activity), not Orca's rows. Orca lists 1 live row here.
+# #2260: under target, W3 prints `underfill: N live of T target` and one reason per ready-for-agent issue not started.
+OKBODY='## Acceptance\n- [ ] x\n\n## Out of scope\nnothing'
 reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
 echo '[{"number":40,"title":"bug","body":"","labels":[]},{"number":44,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]' \
   > "$FX/gh-issue-o_proj.json"
+expect 'W3 underfill names the brief lint failure' '[W3] underfill: 1 live of 3 target'
+[[ $out == *'o/proj#44: brief lint failed, missing '* ]] || fail 'W3 names the missing brief section'
+[[ $out == *'Out of scope'* ]] || fail 'W3 names the Out of scope section as missing'
+
+# Blocking edge, hold label, guard refusal recorded by fleet-watch, and an issue nothing holds back: one reason each.
+reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
+echo "[{\"number\":40,\"title\":\"bug\",\"body\":\"\",\"labels\":[]},
+{\"number\":41,\"title\":\"b\",\"body\":\"$OKBODY\\n\\nBlocked by #40\",\"labels\":[{\"name\":\"ready-for-agent\"}]},
+{\"number\":42,\"title\":\"b\",\"body\":\"$OKBODY\",\"labels\":[{\"name\":\"ready-for-agent\"},{\"name\":\"owner\"}]},
+{\"number\":43,\"title\":\"b\",\"body\":\"$OKBODY\",\"labels\":[{\"name\":\"ready-for-agent\"}]},
+{\"number\":44,\"title\":\"b\",\"body\":\"$OKBODY\",\"labels\":[{\"name\":\"ready-for-agent\"}]}]" > "$FX/gh-issue-o_proj.json"
+printf '{"open_asks":{},"heavy_jobs":{"at":%s,"hosts":{},"unread":[]},"issue_scan_deferred":{"o/proj":{"43":{"reason":"refused: already delivered by merged PR #9","passes":2,"at":1}}}}' "$now" \
+  > "$FX/home/.local/state/agent-team/fleet-watch.state.json"
+expect 'W3 underfill reasons' '[W3] underfill: 1 live of 3 target'
+[[ $out == *'o/proj#41: blocked by #40'* ]] || fail 'W3 names the blocking issue'
+[[ $out == *'o/proj#42: held by label owner'* ]] || fail 'W3 names the hold label'
+[[ $out == *'o/proj#43: fleet-watch refused it for 2 pass(es): refused: already delivered by merged PR #9'* ]] || fail 'W3 names the guard refusal'
+[[ $out == *'o/proj#44: no refusal recorded'* ]] || fail 'W3 says when no refusal is recorded'
+
+# The brief lives in a comment: the lint reads the newest comment with acceptance criteria, so no failure is reported.
+reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
+echo '[{"number":44,"title":"b","body":"see comment","labels":[{"name":"ready-for-agent"}]}]' > "$FX/gh-issue-o_proj.json"
+echo "{\"comments\":[{\"body\":\"$OKBODY\"}]}" > "$FX/gh-comments-44.json"
+expect 'W3 reads the brief from a comment' 'o/proj#44: no refusal recorded'
+
+# An issue with a live worker or open PR is not listed.
+reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
+echo '[{"number":40,"title":"bug","body":"","labels":[{"name":"ready-for-agent"}]}]' > "$FX/gh-issue-o_proj.json"
+tick; [[ $out == *'o/proj#40:'* ]] && fail 'W3 lists an issue a live worker already has'
+tests=$((tests + 1))
+
+# #2022: W3 prints the real count (a live agent with recent activity), not Orca's rows. Orca lists 1 live row here.
+reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
 echo 2 > "$FX/real"
-expect 'W3 prints the real count' '[W3] 2 of 3 workers live (Orca lists 1) and 1 ready issue(s)'
+expect 'W3 prints the real count' '[W3] underfill: 2 live of 3 target (Orca lists 1)'
 
 reset; echo 0 > "$FX/real"
-echo '[{"number":44,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]' > "$FX/gh-issue-o_proj.json"
-expect 'W3 real count below Orca rows' '[W3] 0 of 1 workers live (Orca lists 1) and 1 ready issue(s)'
+expect 'W3 real count below Orca rows' '[W3] underfill: 0 live of 1 target (Orca lists 1)'
 
 reset; touch "$FX/real.fail"; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
-echo '[{"number":44,"title":"b","body":"## Acceptance\n- x","labels":[{"name":"ready-for-agent"}]}]' > "$FX/gh-issue-o_proj.json"
-expect 'W3 falls back to Orca rows when the real count is unreadable' '[W3] 1 of 3 workers live and 1 ready issue(s)'
+expect 'W3 falls back to Orca rows when the real count is unreadable' '[W3] underfill: 1 live of 3 target'
+[[ $out != *'Orca lists'* ]] || fail 'W3 prints no Orca note without a real count'
 
-# #2212: only approved work fills a seat. Free seats and no ready issue is not an action, and nothing asks for a planner.
+# No ready issue: say so and point to the grill (#2260). The #2212 rule stays: fleet-watch never starts a planner for it.
 reset; sed -i.bak 's/"target_workers":1/"target_workers":3/' "$FX/config.json"
-tick; [[ $out == "OK nothing to do" && $rc -eq 0 ]] || fail 'W3 free seats with no ready issue ask for nothing'
+expect 'W3 free seats with no ready issue' 'no ready-for-agent issue; start architect-pm to brief or unblock issues (idle_seats_mean_grill)'
 [[ $out != *supply* ]] || fail 'W3 never asks for a supply planner'
-tests=$((tests + 1))
 
 reset; echo '[{"number":40,"title":"bug","body":"","labels":[{"name":"needs-triage"}]}]' > "$FX/gh-issue-o_proj.json"
 expect 'W4 triage queue' '[W4] o/proj has 1 needs-triage issue(s)'

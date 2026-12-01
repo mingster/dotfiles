@@ -17,6 +17,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -615,9 +616,8 @@ def check_watch(snap):
 
 
 def check_supply(snap):
-    """W3: live workers under work_order.target_workers while ready-for-agent issues wait.
-
-    No ready issue is not an action: only approved work fills a seat (#2212)."""
+    """W3: live workers under work_order.target_workers. Prints `underfill: N live of T target`, then each
+    ready-for-agent issue fleet-watch did not start with its reason, or says no ready issue exists (#2260)."""
     target = (snap['config'].get('work_order') or {}).get('target_workers')
     if isinstance(snap['workers'], Unreadable):
         return not_checked('W3', snap['workers'])
@@ -630,13 +630,73 @@ def check_supply(snap):
     if isinstance(snap['tasks'], Unreadable):
         return not_checked('W3', snap['tasks'])
     try:
-        ready = ready_queue(snap)
+        lines = underfill_lines(snap)
     except Unreadable as e:
         return not_checked('W3', e)
-    if not ready:
+    return ['[W3] underfill: %d live of %d target%s' % (live, target, note)
+            + ''.join('\n     - ' + line for line in lines)]
+
+
+def brief_lint_missing(repo, issue):
+    """Sections brief-lint.sh finds missing in the brief fleet-watch would build for this issue ([] when it passes).
+
+    The brief is the issue body, or its newest comment with acceptance criteria (the triage Agent Brief)."""
+    fw = fleet_watch()
+    row = dict(issue)
+    if not fw.issue_scan_has_acceptance(row.get('body') or ''):
+        try:
+            row['comments'] = run_json(['gh', 'issue', 'view', str(issue['number']), '-R', repo,
+                                        '--json', 'comments']).get('comments') or []
+        except (Unreadable, AttributeError):
+            pass
+    text = ('Refs %s#%d\n\n%s\n\n## Verify\nRun bash script/checks-local.sh and show the Done condition.\n'
+            % (repo, issue['number'], fw.issue_scan_brief_text(row).rstrip()))
+    with tempfile.TemporaryDirectory() as tmp:
+        spec = Path(tmp) / 'brief.md'
+        spec.write_text(text, encoding='utf-8')
+        out = subprocess.run(['bash', str(HERE / 'brief-lint.sh'), str(spec)], capture_output=True, text=True, check=False)
+    if out.returncode == 0:
         return []
-    return ['[W3] %d of %d workers live%s and %d ready issue(s); check fleet-watch is starting them (%s)'
-            % (live, target, note, len(ready), next_issue_text(snap, ready))]
+    found = [l.split('brief-lint: missing ', 1)[1].strip() for l in (out.stdout + out.stderr).splitlines()
+             if l.startswith('brief-lint: missing ')]
+    return found or ['a valid brief (brief-lint exit %d)' % out.returncode]
+
+
+def not_started_reason(snap, fw, repo, issue, opened):
+    """Why fleet-watch did not start this ready-for-agent issue, by its own rules."""
+    holds = sorted(label_names(issue) & fw.ISSUE_HOLD_LABELS)
+    if holds:
+        return 'held by label %s' % ', '.join(holds)
+    open_blockers = sorted({int(b) for r, b in blockers(issue.get('body')) if (not r or r == repo) and int(b) in opened})
+    if open_blockers or fw.issue_scan_blocked(issue):
+        return 'blocked by %s' % (', '.join('#%d' % b for b in open_blockers) or 'an open issue')
+    missing = brief_lint_missing(repo, issue)
+    if missing:
+        return 'brief lint failed, missing %s' % ', '.join(missing)
+    state = snap['state'] if isinstance(snap['state'], dict) else {}
+    held = (((state.get('issue_scan_deferred') or {}).get(repo) or {}).get(str(issue['number']))) or {}
+    if held.get('reason'):
+        return 'fleet-watch refused it for %d pass(es): %s' % (held.get('passes', 1), held['reason'])
+    return 'no refusal recorded; fleet-watch has not tried it yet (check the fleet-watch log)'
+
+
+def underfill_lines(snap):
+    """One line per ready-for-agent issue with no worker and no open PR, with the reason it is not started."""
+    fw = fleet_watch()
+    busy = live_numbers(snap)
+    lines = []
+    for repo, entry in snap['repos'].items():
+        opened = open_numbers(snap, repo)
+        if opened is None:
+            raise Unreadable('%s issue or PR list unreadable' % repo)
+        name = repo.split('/')[-1]
+        prs = open_pr_keys(snap, repo)
+        for issue in entry['issues']:
+            n = issue['number']
+            if 'ready-for-agent' not in label_names(issue) or n in prs or (name, n) in busy or ('', n) in busy:
+                continue
+            lines.append('%s#%d: %s' % (repo, n, not_started_reason(snap, fw, repo, issue, opened)))
+    return lines or ['no ready-for-agent issue; start architect-pm to brief or unblock issues (idle_seats_mean_grill)']
 
 
 def check_queues(snap):
