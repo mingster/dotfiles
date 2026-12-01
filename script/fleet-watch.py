@@ -8941,19 +8941,23 @@ def park_failure(state, key, reason, config, **meta):
     return True
 
 
+def handoff_command(command):
+    """The ready command of a handoff. worker-startup defaults --from to the coordinator's own terminal handle, so it is left out."""
+    parts = [str(part) for part in command]
+    while '--from' in parts:
+        at = parts.index('--from')
+        del parts[at:at + 2]
+    return parts
+
+
 def park_notice(kind, target, reason, command=None):
     """Urgent notice for a parked start. An Orca fence on fleet-watch's own terminal (#1170) is a handoff.
 
     The notice carries the ready command so the coordinator, which Orca does accept, can run it.
     """
     if command and reason and 'consumer_fenced' in reason:
-        # worker-startup defaults --from to the coordinator's own terminal handle, so the line leaves it out.
-        parts = [str(part) for part in command]
-        while '--from' in parts:
-            at = parts.index('--from')
-            del parts[at:at + 2]
         return Urgent('handoff %s %s: Orca refuses worker starts from fleet-watch, start it from the coordinator: %s'
-                      % (kind, target, shlex.join(parts)))
+                      % (kind, target, shlex.join(handoff_command(command))))
     text = 'parked %s %s' % (kind, target)
     if reason:
         text += ': ' + reason
@@ -10265,10 +10269,43 @@ def handoff_notice(state, now, kind, repo, number, reason, command, head=''):
         if not isinstance(entry, dict) or (head and entry.get('head') and entry['head'] != head):
             entry = {'kind': kind, 'repo': repo, 'number': int(number), 'since': now}  # a new head opens a new handoff
         entry['line'] = str(notice)
+        entry['command'] = handoff_command(command)
         if head:
             entry['head'] = head
         book[key] = entry
     return notice
+
+
+def handoff_queue_path(state_path):
+    """The handoff queue beside the state file, read by script/handoff-runner.sh from the coordinator terminal (#2243)."""
+    return Path(os.environ.get('HANDOFF_QUEUE_FILE') or Path(state_path).with_name('handoff-queue.jsonl'))
+
+
+def enqueue_handoffs(state, path, now):
+    """Append each open handoff whose command is not queued yet (a new one, or a new head) as one JSON line (#2243).
+
+    Append only: the runner claims the file by renaming it, and keeps the last line per key, so a new head replaces the
+    older command. Returns the keys written. A failed write leaves them unqueued for the next pass."""
+    book = state.get('open_handoffs')
+    if not isinstance(book, dict):
+        return []
+    fresh = [(key, entry) for key, entry in book.items()
+             if isinstance(entry, dict) and entry.get('command') and entry.get('queued') != entry['command']]
+    if not fresh:
+        return []
+    lines = ''.join(json.dumps({'key': key, 'kind': entry.get('kind'), 'repo': entry.get('repo'),
+                                'number': entry.get('number'), 'command': entry['command'], 'queued_at': now},
+                               sort_keys=True) + '\n' for key, entry in fresh)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, 'a', encoding='utf-8') as handle:
+            handle.write(lines)
+    except OSError as error:
+        print('fleet-watch: handoff queue not written: %s' % (error,), file=sys.stderr)
+        return []
+    for _key, entry in fresh:
+        entry['queued'] = list(entry['command'])
+    return [key for key, _entry in fresh]
 
 
 def _handoff_settled(entry, workers, state, pr_row, closed_issues):
@@ -13012,6 +13049,7 @@ def _main():
                 maybe_log_hourly_metrics(config, state, now)
             except Exception as error:
                 print('fleet-watch: hourly metrics skipped: %s' % (repr(error),), file=sys.stderr)
+        enqueue_handoffs(state, handoff_queue_path(args.state), now)
         deliver_notices(config, state, notices, rpc, pass_start)
         if notices:
             print('fleet-watch: ' + '; '.join(str(notice) for notice in notices))
