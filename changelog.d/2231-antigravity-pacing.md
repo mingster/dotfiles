@@ -1,0 +1,1 @@
+- `usage-gate.py`: Antigravity pools are paced to their reset (`show` prints points per day, a pool under 5 points per day gets the pacing note), and a model missing from the agy list falls back to its pool, so `pick --role qa-sdet --avoid-family claude` selects `gemini-4-argon-high` (#2231).

@@ -2086,7 +2086,7 @@ class Banner(unittest.TestCase):
 
     def test_unlisted_model_id_is_not_eligible(self):
         pools = {"gemini-flash": {"pct": 2, "resets_at": FUT, "observed_at": NOW}}
-        chain = [{"provider": "antigravity", "model": "gemini-3.1-pro-high"}]
+        chain = [{"provider": "antigravity", "model": "mystery-model-high"}]
         with tempfile.TemporaryDirectory() as t, \
                 mock.patch.dict(ug.READERS, {"antigravity": lambda: pools}), \
                 mock.patch.object(ug, "antigravity_models", return_value={"gemini-4-argon-low"}), \
