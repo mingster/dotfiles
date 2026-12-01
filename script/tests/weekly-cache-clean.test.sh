@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # #2219: weekly npm, npx and Playwright cache cleanup. Everything runs in a temp HOME with fake npm, ps and orca.
 set -euo pipefail
+# shellcheck source=script/tests/lib/asdf-pin.sh
+. "$(cd "$(dirname "$0")" && pwd)/lib/asdf-pin.sh"
 root=$(cd "$(dirname "$0")/../.." && pwd)
 script="$root/script/weekly-cache-clean.sh"
 tmp=$(mktemp -d)
