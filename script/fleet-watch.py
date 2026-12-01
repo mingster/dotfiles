@@ -11022,7 +11022,10 @@ def _issue_scan_pass(
             if review_failed_at_head(pr_row):
                 # A live builder takes the FAIL itself, once per head, with no new worker (#2252).
                 # A row with no terminal, or a send that fails, falls through to the digest line.
-                builder = live_builder_for_pr(workers, pr_row)
+                # Only a builder in this repo: PR numbers repeat across repos, and an unknown repo falls to the digest.
+                builder = live_builder_for_pr(
+                    [w for w in workers or [] if isinstance(w, dict)
+                     and (w.get('_repo') or repo_for_worker(w, config)) == repo], pr_row)
                 if builder is not None and worker_terminal_handle(builder):
                     if not fail_mailed.get(head):
                         text = 'Review FAIL at head %s. Fix it on this PR, push, and rerun the review:\n%s' % (

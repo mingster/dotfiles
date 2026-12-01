@@ -26,7 +26,7 @@ FAIL = {'body': 'Review: FAIL head=%s\nmissing test for the empty case' % HEAD}
 
 def builder(**extra):
     row = {'terminal': 'term_builder', 'dispatchId': 'ctx_b', 'prNumber': 9, 'role': 'fullstack-dev',
-           'workerState': 'running'}
+           'workerState': 'running', '_repo': base.REPO}
     row.update(extra)
     return row
 
@@ -83,6 +83,16 @@ class FailThatCannotBeSent(unittest.TestCase):
         self.assertTrue(any(n.startswith('FAIL: send to architect-pm') for n in notices))
         self.assertIn('rework_fail_digest=9', bits)
         self.assertEqual(len(scan(pr, [builder()], state)[1]), 1)
+
+    def test_builder_in_another_repo_gets_nothing_and_the_digest_goes_out(self):
+        _s, mails, notices, _b, _st = scan(base.open_pr(9, comments=[FAIL]), [builder(_repo='other/repo')])
+        self.assertEqual(mails, [])
+        self.assertTrue(any(n.startswith('FAIL: send to architect-pm') for n in notices))
+
+    def test_builder_with_unknown_repo_gets_the_digest(self):
+        _s, mails, notices, _b, _st = scan(base.open_pr(9, comments=[FAIL]), [builder(_repo='')])
+        self.assertEqual(mails, [])
+        self.assertTrue(any(n.startswith('FAIL: send to architect-pm') for n in notices))
 
     def test_builder_without_a_terminal_gets_the_digest(self):
         _s, mails, notices, _b, _st = scan(base.open_pr(9, comments=[FAIL]), [builder(terminal='')])
