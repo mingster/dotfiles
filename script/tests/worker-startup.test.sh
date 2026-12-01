@@ -1524,7 +1524,7 @@ mode = os.environ.get("PICK_STUB_MODE", "cursor")
 role = sys.argv[sys.argv.index("--role") + 1] if "--role" in sys.argv else ""
 tier = sys.argv[sys.argv.index("--tier") + 1] if "--tier" in sys.argv else ""
 with open(os.environ["PICK_STUB_LOG"], "a") as handle:
-    handle.write(role + (" " + tier if tier else "") + "\n")
+    handle.write(role + (" " + tier if tier else "") + (" --sensitive" if "--sensitive" in sys.argv else "") + "\n")
 if tier == "strong":
     strong = os.environ.get("PICK_STUB_STRONG", "opus")
     if strong == "opus":
@@ -1540,6 +1540,12 @@ if mode == "grok":
     raise SystemExit(0)
 if mode == "sonnet":
     print("--agent claude --model sonnet --effort medium")
+    raise SystemExit(0)
+if mode == "antigravity":
+    print("--agent antigravity --model gemini-4-argon-medium")
+    raise SystemExit(0)
+if mode == "noagent":
+    print("queue: no provider is free")
     raise SystemExit(0)
 if mode == "haiku":
     print("--agent claude --model haiku")
@@ -1582,7 +1588,30 @@ PICK_STUB_MODE=cursor route_run "#5|fullstack-dev" cursor grok-4.7-high
 [ "$route_ec" = 0 ] && ok || bad "cursor is allowed when pick says claude is blocked (ec=$route_ec) $(cat "$tmp/route.err")"
 grep -q 'refused' "$tmp/route.err" && bad "claude-blocked pick must not refuse cursor" || ok
 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
-[ "$route_ec" = 0 ] && ok || bad "claude builder is never refused by the builder gate (ec=$route_ec) $(cat "$tmp/route.err")"
+[ "$route_ec" = 0 ] && ok || bad "claude builder passes when the pick is claude (ec=$route_ec) $(cat "$tmp/route.err")"
+# Builder order (#2131): a claude start is refused while the pick is antigravity.
+PICK_STUB_MODE=antigravity route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 1 ] && ok || bad "claude builder should be refused while pick is antigravity (ec=$route_ec)"
+grep -Fq 'pick is antigravity' "$tmp/route.err" && ok || bad "refusal should name the picked agent ($(cat "$tmp/route.err"))"
+grep -q 'worker-start' "$tmp/orca-route.log" && bad "refused claude builder must not reach worker-start" || ok
+grep -q -- '--sensitive' "$tmp/pick-stub.log" && bad "plain start must not pass --sensitive to pick" || ok
+PICK_STUB_MODE=antigravity route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium --sensitive
+[ "$route_ec" = 1 ] && ok || bad "with a stub that ignores --sensitive the pick still refuses (ec=$route_ec)"
+grep -Fq 'fullstack-dev --sensitive' "$tmp/pick-stub.log" && ok || bad "pick should get --sensitive ($(cat "$tmp/pick-stub.log"))"
+PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium --sensitive
+[ "$route_ec" = 0 ] && ok || bad "sensitive claude start passes when the pick is claude (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -Fq 'fullstack-dev --sensitive' "$tmp/pick-stub.log" && ok || bad "sensitive start should pass --sensitive to pick ($(cat "$tmp/pick-stub.log"))"
+rm -f "$route_state/route-override.log"
+PICK_STUB_MODE=antigravity route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium --route-override "agy is down"
+[ "$route_ec" = 0 ] && ok || bad "route override should let claude through (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -Fq 'agy is down' "$route_state/route-override.log" && ok || bad "route override should log a row"
+PICK_STUB_MODE=antigravity route_run "#5|fullstack-dev" antigravity gemini-4-argon-medium
+[ "$route_ec" = 0 ] && ok || bad "antigravity start passes when the pick is antigravity (ec=$route_ec) $(cat "$tmp/route.err")"
+PICK_STUB_MODE=noagent route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 0 ] && ok || bad "a pick with no agent line lets the start through (ec=$route_ec) $(cat "$tmp/route.err")"
+PICK_STUB_MODE=antigravity route_run "#5|qa-sdet" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 0 ] && ok || bad "qa-sdet on claude passes (ec=$route_ec) $(cat "$tmp/route.err")"
+[ ! -s "$tmp/pick-stub.log" ] && ok || bad "qa-sdet start must not call pick ($(cat "$tmp/pick-stub.log"))"
 : >"$tmp/pick-stub.log"
 PICK_STUB_MODE=sonnet route_run "#5|elon" antigravity gemini-4-argon-medium
 [ "$route_ec" = 0 ] && ok || bad "strong role must not hit the builder gate (ec=$route_ec) $(cat "$tmp/route.err")"
