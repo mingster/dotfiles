@@ -1196,7 +1196,7 @@ class GrokOnHost2136(unittest.TestCase):
         self.addCleanup(ug.ACTIVE_WORKERS.clear)
         self.addCleanup(ug.REMOTE_WORKERS.clear)
         live = {"agent": "grok", "liveness": "live"}
-        self.lists = {None: [live], "b": []}
+        self.lists = {None: [live], "B": [], "blueDevil": []}
 
     def serve(self):
         calls = []
@@ -1222,11 +1222,11 @@ class GrokOnHost2136(unittest.TestCase):
         with patched:
             status, result = self.gate("--host", "B")
         self.assertEqual((status, result["verdict"]), (0, "allowed"))
-        self.assertEqual(result["source"], "Orca worker state: live grok workers on b")
-        self.assertTrue(all("--on" in c and c[c.index("--on") + 1] == "b" for c in calls))
+        self.assertEqual(result["source"], "Orca worker state: live grok workers on B")
+        self.assertTrue(all("--on" in c and c[c.index("--on") + 1] == "B" for c in calls))
 
     def test_a_grok_worker_on_that_host_blocks(self):
-        self.lists["b"] = [{"agent": "grok", "liveness": "live"}]
+        self.lists["B"] = [{"agent": "grok", "liveness": "live"}]
         self.lists[None] = []
         calls, patched = self.serve()
         with patched:
@@ -1244,11 +1244,20 @@ class GrokOnHost2136(unittest.TestCase):
             self.assertFalse(any("--on" in c for c in calls))
 
     def test_an_unreadable_host_list_is_unknown(self):
-        self.lists["b"] = None
+        self.lists["B"] = None
         calls, patched = self.serve()
         with patched:
             status, result = self.gate("--host", "B")
         self.assertEqual((status, result["verdict"]), (4, "unknown"))
+
+    def test_the_hosts_case_reaches_worker_list_unchanged(self):
+        calls, patched = self.serve()
+        with patched:
+            status, result = self.gate("--host", "blueDevil")
+        self.assertEqual((status, result["verdict"]), (0, "allowed"))
+        self.assertEqual([c[c.index("--on") + 1] for c in calls], ["blueDevil"])
+        with mock.patch.object(ug, "this_host", return_value="a"):
+            self.assertIsNone(ug.remote_host("A"))  # matching this host stays case insensitive
 
     def test_pick_uses_the_named_hosts_grok_count(self):
         seen = []

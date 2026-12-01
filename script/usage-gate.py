@@ -929,8 +929,8 @@ def on_provider(agent, provider):
 
 def remote_host(host):
     """The host name when it is not this host, else None: only another host is read with worker-list --on."""
-    host = (host or "").strip().lower()
-    return None if host in ("", "local", this_host()) else host
+    host = (host or "").strip()  # Orca environment names are case sensitive: keep the case, match without it
+    return None if host.lower() in ("", "local", this_host()) else host
 
 
 def remote_workers(host):
