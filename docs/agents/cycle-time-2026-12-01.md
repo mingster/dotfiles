@@ -37,7 +37,7 @@ The 30 PRs took 3702 minutes from worker start to merge. Each stage of each PR i
 |---|---|---|---|---|---|---|
 | 1 | Verifier start after Review PASS | 2229 | 60% | dotfiles 2203 (516); `<project-a>` 11452 (430), 11456 (416), 11470 (394), 11473 (390); dotfiles 2225 (45) | fleet-watch runs as an Orca automation, Orca refuses its starts (#1170), so it prints a one time `handoff verifier ...: start it from the coordinator` line. On 2026-11-30 the coordinator missed the five lines (08:02 to 14:24) while handling 40 "brief may not have been submitted" escalations and 315 rejected watchdog escalations, and the follow up "no live owner worker" line is also once per head. One verifier finally took all four `<project-a>` PRs at 15:07. | No. #1204 fixed the fence with a loop run from the coordinator terminal; #1838 retired the loop. Filed #2242, #2243. #2137 (PR 2239) cuts the brief escalations that kept the coordinator busy. |
 | 2 | Review FAIL loop | 288 | 8% | dotfiles 2223 (112), 2222 (51); `<project-a>` 11639 (70), 11637 (55) | A cold Review FAIL, then the fix waited on `pr-review.sh: cross-family reviewer unavailable` (escalations at 16:46 and 16:48 for 2222 and 2223) and on a rework handoff (11639). | Yes: #2224 (merged, Grok 402 cooldown and same family fallback), #2237 / PR 2240 (Copilot as a cross family reviewer), #2231 / PR 2234 (Antigravity pacing). |
-| 3 | Cold review wait | 250 | 7% | `<project-a>` 11680 (93), 11645 (21), 11648 (19), others under 20 | Mostly review queued behind head checks. 11680 sat 93 minutes behind two `Checks: FAIL` for unchecked paths it added. | Partly: the stage budget (#2244) flags it. No issue on unchecked paths. |
+| 3 | Cold review wait | 250 | 7% | `<project-a>` 11680 (93), 11645 (21), 11648 (19), others under 20 | Mostly review queued behind head checks. 11680 got no Review until 05:46: two `Checks: FAIL` on the first head, a Verdict FAIL, then a `Checks: FAIL` on a newer main pushed a third head; its verifier passed (05:17) before the Review ran, so its 93 minutes are review waiting on checks, not a missing reviewer. | Partly: the stage budget (#2244) flags it. No issue on unchecked paths. |
 | 4 | Verdict FAIL rework | 123 | 3% | dotfiles 2226 (100); `<project-a>` 11668 (13) | 2226 (size:S, a guideline doc plus a new drift report script) needed three verifier rounds. The work was bigger than S. | Partly: #2229 / PR 2230 covers Verdict FAIL after Review PASS on host load. Filed #2246 (split rule). |
 | 5 | Checks FAIL before or after the Verdict | 110 | 3% | `<project-a>` 11669 (70), 11672 (34) | Head checks failed on steps unrelated to the PR across three main commits, so a second verifier round or a late merge followed. | The brief named PR 2239 as the main red fix, but PR 2239 is the #2137 brief resend. No open main red issue; none of the 30 PRs failed on a red dotfiles main. |
 
@@ -57,9 +57,18 @@ Two more findings that are not waits but block the goal:
 
 Grounded in the clean runs of this sample: clean S PRs (11624, 2201, 11667, 11670, 11671) took 11 to 30 minutes, with Build 3 to 9, Review 3 to 11, Verify (wait plus run) 0 to 11, Merge 1. The best L (11677) took 20. A rework round restarts the Review and Verify clocks, not the Total.
 
+## When a stage passes its budget
+
+| Stage over | fleet-watch at the budget | Coordinator at twice the budget |
+|---|---|---|
+| Build | nudge the builder | stop and send the issue back to triage for a split (#2246) |
+| Review | nudge the PR owner, name the blocking check | rerun Checks or re-pick the reviewer family (#2224, #2237) |
+| Verify | list the open verifier handoff with its age (#2242) | start the verifier now, ahead of new builds |
+| Merge | nudge the verifier to `--ship` | run `ship.sh` or fix the head checks |
+
 ## Changes
 
-1. **Unstarted handoffs repeat and escalate** (#2242, ready-for-agent). A handoff stays listed with its age until a matching worker appears; after 15 minutes it becomes one escalation, repeated every 30. This alone would have cut wait 1 from 2229 minutes to under 100.
+1. **Unstarted handoffs repeat and escalate** (#2242, ready-for-agent). A handoff stays listed with its age until a matching worker appears; after 15 minutes it becomes one escalation, repeated every 30. Estimate, not measured: had the coordinator acted on the first escalation within 15 minutes, wait 1 would have been under 100 minutes; on 2026-11-30 it was handling about 355 other escalations, so this needs change 2 to hold.
 2. **Rule based starts without the coordinator** (#2243, owner). Recommended: a small runner started by `elon-startup.sh` from the coordinator terminal that only runs queued worker-startup commands, so fleet-watch stays the one scheduler (#1838) and the fence (#1170) no longer applies.
 3. **Stage budgets in fleet-watch** (#2244, owner). The table above: a nudge at the budget, one escalation at twice the budget naming the stage and likely cause, and weekly per stage medians and hit rate in `team-audit-metrics.ts`.
 4. **Two starts per PR** (#2245, owner). The builder stays PR owner until merge and fixes Review and Checks failures in place; one verifier ships with `post-verdict.sh --ship` (already there, #1836). No separate PR owner start.
