@@ -5,6 +5,7 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT" || exit 1
+export USAGE_GATE_PRESETS="$ROOT/.orca/presets.json" USAGE_GATE_PROJECT_PRESETS=""
 out=$(python3 -I - <<'PY'
 import importlib.util, json, os, tempfile
 from unittest import mock
