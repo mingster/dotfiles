@@ -265,6 +265,19 @@ class QuietReadyReaper(Base):
         self.reap(NOW + 400, messages=[{'from': 'term_q', 'payload': '{}'}])
         self.assertEqual(self.entry()['done'], 'mail')
 
+    def test_an_orca_notice_alone_still_gets_the_resend_and_the_release(self):
+        notice = {'id': 'msg_rest_5dcd453a94e529885e5732bd', 'from': 'term_q', 'payload': json.dumps({'dispatchId': 'ctx_q'}),
+                  'subject': "Worker's brief may not have been submitted"}
+        reply = {'id': 'msg_rest_re', 'from': 'term_q', 'payload': json.dumps({'dispatchId': 'ctx_q'}), 'subject': 'Re: x'}
+        self.fleet.screen = LOST
+        sent_at = NOW + 300
+        self.reap(NOW, messages=[notice, reply])
+        self.reap(NOW + 300, messages=[notice, reply])
+        self.assertEqual(len(self.fleet.sends()), 1)
+        self.assertNotIn('done', self.entry())
+        self.reap(sent_at + 900, messages=[notice, reply])
+        self.assertEqual(self.released, ['ctx_q'])
+
     def test_mail_for_another_dispatch_does_not(self):
         self.reap(NOW)
         self.reap(NOW + 400, messages=[{'payload': json.dumps({'dispatchId': 'ctx_x'}), 'from': 'term_other'}])

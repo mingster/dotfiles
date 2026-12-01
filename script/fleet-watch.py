@@ -4386,10 +4386,16 @@ def _quiet_ready_screen(rpc_call, handle, host):
     return text if isinstance(text, str) else None
 
 
+def _orca_own_notice(m):
+    return str(m.get('id') or '').startswith('msg_rest_') or 'brief may not have been submitted' in str(m.get('subject') or '').lower()
+
+
 def _quiet_ready_mailed(messages, did, handle):
-    """True when any message came from the dispatch: its payload names it, or it came from its terminal."""
+    """True when the worker itself sent mail: its payload names the dispatch, or it came from its terminal. Orca's
+    own notices (`msg_rest_*` ids, "brief may not have been submitted" and their replies) carry the same dispatch
+    and terminal but are not the worker speaking, so they never count."""
     for m in messages or []:
-        if isinstance(m, dict) and (_message_payload(m).get('dispatchId') == did or (handle and m.get('from') == handle)):
+        if isinstance(m, dict) and not _orca_own_notice(m) and (_message_payload(m).get('dispatchId') == did or (handle and m.get('from') == handle)):
             return True
     return False
 
