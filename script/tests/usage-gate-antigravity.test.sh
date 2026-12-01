@@ -28,9 +28,11 @@ flash = ug.antigravity_result(pools, 95, NOW, pool="gemini-flash")
 check("pace is room per day to the reset", pro["pace"] == 20.0 and pro["verdict"] == "allowed")
 check("a low pace slows starts with a pacing note", flash["pace"] == 2.5 and "pacing" in flash.get("note", ""))
 check("a healthy pool has no pacing note", "note" not in pro)
-auto = ug.antigravity_result(pools, 95, NOW, pool="gemini-flash", auto=True)
-check("an automatic start is blocked on a low pace until midnight", auto["verdict"] == "blocked" and auto["reason"] == "daily pace")
-check("an automatic start on a healthy pool is allowed", ug.antigravity_result(pools, 95, NOW, pool="gemini-pro", auto=True)["verdict"] == "allowed")
+slow = ug.antigravity_result(pools, 95, NOW, pool="gemini-flash")
+check("a low pace never blocks: only the pool ceiling does", slow["verdict"] == "allowed" and slow["headroom"] == 5.0)
+wide = ug.antigravity_result({"gemini-pro": {"pct": 70.0, "resets_at": NOW + 6 * 86400, "observed_at": NOW}}, 95, NOW, pool="gemini-pro")
+check("20+ points of headroom at a low pace is allowed, so no refused start alert",
+      wide["verdict"] == "allowed" and wide["pace"] < 5 and "blocked_until" not in wide)
 table = ug.table([{**pro, "provider": "antigravity/gemini-pro"}, {**flash, "provider": "antigravity/gemini-flash"}])
 check("show prints a pace for each pool",
       "pace of antigravity/gemini-pro: 20 pts/day" in table and "pace of antigravity/gemini-flash: 2.5 pts/day" in table)
@@ -49,6 +51,32 @@ check("qa-sdet avoiding claude selects antigravity gemini-4-argon-high",
       bool(sel) and sel["provider"] == "antigravity" and sel["model"] == "gemini-4-argon-high")
 check("an unlisted model of a known pool is not 'model not recognized'",
       all(c["verdict"] != "model not recognized" for c in result["candidates"] if c["model"] == "gemini-4-argon-high"))
+
+# 3. a Claude-built PR still gets a Gemini verifier when Gemini is under pace but below the ceiling, on the --auto path
+slow_pools = {"gemini-pro": {"pct": 70.0, "resets_at": NOW + 6 * 86400, "observed_at": NOW},
+              "gemini-flash": {"pct": 70.0, "resets_at": NOW + 6 * 86400, "observed_at": NOW}}
+def pick(role, avoid, pools_in, claude_row):
+    real_run = ug.run
+    def fake_run(provider, *a, **kw):
+        return claude_row if provider == "claude" else real_run(provider, *a, **kw)
+    with mock.patch.dict(ug.READERS, {"antigravity": lambda: pools_in}), \
+            mock.patch.object(ug, "run", fake_run), \
+            mock.patch.object(ug, "antigravity_models", return_value=None), \
+            mock.patch.object(ug, "running_reserve", return_value=(0, 0.0)), \
+            mock.patch.object(ug, "grok_result", return_value={"provider": "grok", "verdict": "blocked", "reason": "x"}), \
+            mock.patch.object(ug.time, "time", return_value=NOW):
+        return ug.pick(role, avoid, None, 95, 1, auto=True)["selected"]
+claude_ok = {"provider": "claude", "verdict": "allowed", "weekly_used": 10.0, "ceiling": 99, "reserve": 0.0,
+             "resets_at": NOW + 3 * 86400}
+sel = pick("qa-sdet", "claude", slow_pools, claude_ok)
+check("verifier pick ignores pace: Gemini under pace still verifies a Claude build (auto)",
+      bool(sel) and sel["provider"] == "antigravity")
+# 4. builder pick: an Antigravity pool under pace goes last
+sel = pick("fullstack-dev", None, slow_pools, claude_ok)
+check("builder pick puts a pool under pace last", bool(sel) and sel["provider"] == "claude")
+fast_pools = {k: {**v, "pct": 10.0} for k, v in slow_pools.items()}
+sel = pick("fullstack-dev", None, fast_pools, claude_ok)
+check("builder pick keeps Antigravity first at a healthy pace", bool(sel) and sel["provider"] == "antigravity")
 raise SystemExit(1 if fail else 0)
 PY
 )
