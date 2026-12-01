@@ -6565,7 +6565,7 @@ def build_issue_start_command(config, repo, issue_row, placement=None, route=Non
     return [part for part in command if part]
 
 
-def build_rework_start_command(config, repo, pr_row, route=None):
+def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=None):
     """route is a Strong (agent, model, tag) pick from rework_needs_strong, or None for the Workhorse rework."""
     scan = config['issue_scan']
     root = _issue_scan_repo_root(config, repo)
@@ -6594,6 +6594,8 @@ def build_rework_start_command(config, repo, pr_row, route=None):
     title = '#%d|fullstack-dev' % pr_row['number']
     agent = route[0] if route else scan.get('rework_agent') or scan.get('agent') or 'claude'
     model = route[1] if route else scan.get('rework_model') or scan.get('model') or ''
+    if sensitive_pick:
+        agent, model = sensitive_pick[0], sensitive_pick[1]
     command = [
         'bash', _issue_scan_startup_script(config),
         '--run', scan['run'],
@@ -6609,6 +6611,8 @@ def build_rework_start_command(config, repo, pr_row, route=None):
         command += ['--base-branch', pr_base_ref(root, branch)]
     if route:
         command += ['--route-override', 'Strong rework (#1396)']
+    if issue_scan_sensitive(pr_row):
+        command.append('--sensitive')  # worker-startup re-picks and must do the same (#2287)
     return [part for part in command if part]
 
 
@@ -9319,6 +9323,8 @@ def build_babysit_command(config, repo, pr_row, kind, agent, model, builder, ver
     branch = pr_row.get('headRefName') or ''
     if branch:
         command += ['--base-branch', pr_base_ref(root, branch)]
+    if kind != 'verifier' and issue_scan_sensitive(pr_row):
+        command.append('--sensitive')  # the fixer is a builder start: worker-startup re-picks and must do the same (#2287)
     return command
 
 
@@ -11078,7 +11084,15 @@ def _issue_scan_pass(
             if rework_needs_strong(repo, pr_row, int(rounds.get(pr_key, 0))):
                 route = choose_pick((pick_fn or pick_role)('fullstack-dev', tier='strong'))
                 log_bits.append('rework_strong=%d:%s' % (pr_num, route[1] if route else 'none'))
-            command = build_rework_start_command(config, repo, pr_row, route)
+            sensitive_pick = None
+            if route is None and issue_scan_sensitive(pr_row):
+                # The plain rework agent would be refused once worker-startup re-picks with --sensitive (#2287).
+                try:
+                    sensitive_pick = choose_pick((pick_fn or pick_role)('fullstack-dev', sensitive=True))
+                except TypeError:
+                    sensitive_pick = None
+                log_bits.append('rework_sensitive=%d:%s' % (pr_num, sensitive_pick[0] if sensitive_pick else 'none'))
+            command = build_rework_start_command(config, repo, pr_row, route, sensitive_pick)
             if command is None:
                 log_bits.append('rework_skip=%d' % pr_num)
                 continue

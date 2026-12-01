@@ -2765,22 +2765,34 @@ def fake_rpc(*a):
         return repos
     raise fw.OrcaReadError('unexpected')
 with patch.object(fw, 'rpc', side_effect=fake_rpc), patch.object(fw, 'pr_base_ref', return_value='main'):
-    for label, row in (('sensitive', dict(issue_row(21, 'x'), title='Fix the payments ledger rounding')), ('plain', issue_row(22, 'x'))):
-        cmd = fw.build_issue_start_command(config, REPO, row, None, None)
-        print('\t'.join([label, '1' if '--sensitive' in cmd else '0'] + [cmd[cmd.index(f) + 1] for f in ('--spec', '--title', '--agent', '--model')]))
+    spr = {'number': 7, 'headRefOid': 'a' * 40, 'headRefName': 'b', 'title': 'Fix the payments ledger rounding', 'body': ''}
+    probes = (
+        ('sensitive', fw.build_issue_start_command(config, REPO, dict(issue_row(21, 'x'), title='Fix the payments ledger rounding'), None, None)),
+        ('plain', fw.build_issue_start_command(config, REPO, issue_row(22, 'x'), None, None)),
+        ('sensitive', fw.build_rework_start_command(dict(config, issue_scan=dict(config['issue_scan'], agent='antigravity', model='gemini-4-argon-medium')), REPO, spr, None, ('claude', 'claude-sonnet-5-5-medium', ''))),
+        ('sensitive', fw.build_babysit_command(config, REPO, spr, 'fix', 'claude', 'claude-sonnet-5-5-medium', None)),
+        ('plain', fw.build_rework_start_command(config, REPO, dict(spr, title='t'))),
+        ('plain', fw.build_babysit_command(config, REPO, dict(spr, title='t'), 'fix', 'claude', 'claude-sonnet-5-5-medium', None)),
+    )
+    for label, cmd in probes:
+        # The flags worker-startup receives are the built ones: nothing here writes --sensitive by hand.
+        flags = [part for part in cmd[cmd.index('--repo') + 2:] if part == '--sensitive']
+        print('\t'.join([label, flags[0] if flags else 'none'] + [cmd[cmd.index(f) + 1] for f in ('--spec', '--title', '--agent', '--model')]))
 PY
-while IFS=$'\t' read -r label has cspec ctitle cagent cmodel; do
+while IFS=$'\t' read -r label built cspec ctitle cagent cmodel; do
+  extra=()
+  [ "$built" = none ] || extra=("$built")
   if [ "$label" = sensitive ]; then
-    [ "$has" = 1 ] && ok || bad "fleet-watch sensitive start command must carry --sensitive"
-    PICK_STUB_MODE=sens-claude route_run "$ctitle" "$cagent" "$cmodel" --sensitive
-    [ "$route_ec" = 0 ] && ok || bad "fleet-watch sensitive start is not refused (ec=$route_ec) $(cat "$tmp/route.err")"
+    [ "$built" = --sensitive ] && ok || bad "fleet-watch sensitive start command must carry --sensitive ($ctitle)"
+    PICK_STUB_MODE=sens-claude route_run "$ctitle" "$cagent" "$cmodel" ${extra[@]+"${extra[@]}"}
+    [ "$route_ec" = 0 ] && ok || bad "fleet-watch sensitive start is not refused (ec=$route_ec) ($ctitle) $(cat "$tmp/route.err")"
   else
-    [ "$has" = 0 ] && ok || bad "fleet-watch plain start command must not carry --sensitive"
-    PICK_STUB_MODE=sens-claude route_run "$ctitle" "$cagent" "$cmodel"
+    [ "$built" = none ] && ok || bad "fleet-watch plain start command must not carry --sensitive ($ctitle)"
+    PICK_STUB_MODE=sens-claude route_run "$ctitle" "$cagent" "$cmodel" ${extra[@]+"${extra[@]}"}
     [ "$route_ec" = 1 ] && ok || bad "plain claude start is still refused while the pick is antigravity (ec=$route_ec)"
   fi
 done <"$fw_sens"
-[ "$(wc -l <"$fw_sens" | tr -d ' ')" = 2 ] && ok || bad "fleet-watch built both sensitive probes ($(cat "$fw_sens"))"
+[ "$(wc -l <"$fw_sens" | tr -d ' ')" = 6 ] && ok || bad "fleet-watch built both sensitive probes ($(cat "$fw_sens"))"
 [ "$(wc -l <"$fw_cmds" | tr -d ' ')" = 5 ] && ok || bad "stamp: fleet-watch built all five commands ($(cat "$fw_cmds"))"
 
 # A same task retry sends no spec: the task's stored brief is the stamped copy from the first start.
