@@ -1,1 +1,1 @@
-The builder review check now accepts a `Review: PASS` whose `patch=` matches the PR head's patch id. A rebase keeps the patch id, so a builder no longer gets stuck when the PR was rebased after its cold review passed.
+The builder review check now accepts a `Review: PASS` whose `patch=` matches the PR head's patch id. A rebase keeps the patch id, so a builder no longer gets stuck when the PR was rebased after its cold review passed. A PR closed without merging also passes, since nothing can ship from it.
