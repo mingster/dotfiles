@@ -299,6 +299,8 @@ else
 fi
 failed6="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreToolUse" "Bash" "${WD6/succeeded/failed}")"
 [ "$(decision "$failed6")" = "allow" ] && ok "--outcome failed needs no Review" || bad "failed outcome was denied ($failed6)"
+blocked6="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreToolUse" "Bash" "${WD6/succeeded/blocked}")"
+[ "$(decision "$blocked6")" = "allow" ] && ok "--outcome blocked needs no Review (outcome reaches check-builder-review)" || bad "blocked outcome was denied ($blocked6)"
 printf '{"number":9,"headRefOid":"%s","comments":[{"body":"Review: PASS head=%s model=sonnet"}]}' "$HEAD6" "$HEAD6" >"$FAKE_PR_JSON"
 pass6="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six" "$T6" "PreToolUse" "Bash" "$WD6")"
 [ "$(decision "$pass6")" = "allow" ] && ok "worker_done with Review: PASS at the head is allowed" || bad "worker_done with a Review was denied ($pass6)"

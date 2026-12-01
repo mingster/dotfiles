@@ -117,6 +117,17 @@ pr_state_json CLOSED "looks fine to me"
 run 7 "$HEAD"
 [ "$rc" -eq 0 ] && ok "a closed unmerged PR with no PASS passes" || bad "closed PR (rc=$rc, $out)"
 
+# #2248: outcome blocked settles without a Review PASS; any other outcome still needs one.
+pr_state_json OPEN "looks fine to me"
+run --outcome blocked 7 "$HEAD"
+[ "$rc" -eq 0 ] && ok "outcome blocked passes without a Review PASS" || bad "blocked (rc=$rc, $out)"
+run --outcome succeeded 7 "$HEAD"
+[ "$rc" -ne 0 ] && ok "outcome succeeded with no PASS is refused" || bad "succeeded without PASS passed"
+printf '%s' "$DIFF_B" >"$FAKE_PR_DIFF"
+pr_state_json OPEN "Review: PASS head=$OLD model=sonnet patch=$(pid_of "$DIFF_A")"
+run --outcome succeeded 7 "$HEAD"
+[ "$rc" -ne 0 ] && ok "outcome succeeded with no PASS at the head and a different patch id is refused" || bad "different patch id passed with outcome"
+
 rm -f "$FAKE_PR_JSON" "$FAKE_PR_DIFF"
 run --worktree "$TMP"
 [ "$rc" -eq 0 ] && ok "worktree with no PR passes (nothing to review)" || bad "no PR (rc=$rc, $out)"

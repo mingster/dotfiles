@@ -166,13 +166,13 @@ def is_builder(transcript):
     return False
 
 
-def missing_review(cwd):
+def missing_review(cwd, outcome=""):
     """The check script's message when this worktree's PR head has no `Review: PASS head=<sha>`, else ''.
     A missing script, a timeout or any other failure lets the worker_done through (#1675)."""
     if not os.path.isfile(REVIEW_CHECK):
         return ""
     try:
-        r = subprocess.run(["bash", REVIEW_CHECK, "--worktree", cwd], capture_output=True, text=True, timeout=60)
+        r = subprocess.run(["bash", REVIEW_CHECK, "--worktree", cwd, *(["--outcome", outcome] if outcome else [])], capture_output=True, text=True, timeout=60)
     except Exception:
         return ""
     return r.stderr.strip() if r.returncode == 1 else ""
@@ -299,7 +299,8 @@ def main():
                     "or Orca opens a 'New messages' follow-up dispatch on your finished terminal.\n" + body}}))
                 return
             if not re.search(r"--outcome(?:=|\s+)['\"]?failed\b", cmd) and is_builder(transcript):
-                why = missing_review(cwd)
+                m = re.search(r"--outcome(?:=|\s+)['\"]?([A-Za-z_-]+)", cmd)
+                why = missing_review(cwd, m.group(1) if m else "")
                 if why:
                     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                         "permissionDecisionReason": why}}))
