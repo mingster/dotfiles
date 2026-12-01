@@ -1,0 +1,12 @@
+ ▐▛███▛█   Claude Code v2.1.332
+▝▜██████▀  Opus 5.5 with medium effort · Claude Ultra
+ ▝▝   ▝▝   ~/orca/workspaces/dotfiles/issue-2137-c · /rc
+                       Advisor Tool (experimental) is on and may use more tokens · /advisor · ✔ Update installed · Restart to update
+  fullscreen renderer did not finish starting last time
+You are working inside Orca, a multi-agent IDE.
+You are a dispatched worker.
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Try "write a test for fleet-watch.py"
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [Opus 5.5] ~/orca/workspaces/dotfiles/issue-2137-c | ctx: 0% | niteking: 2
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

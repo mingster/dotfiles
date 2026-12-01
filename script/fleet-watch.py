@@ -4362,9 +4362,133 @@ def start_unknown_reaper(config, state, now, rows, rpc_call, release, act=None):
     return notices
 
 
+QUIET_READY_RESEND_SECONDS = 5 * 60
+QUIET_READY_REAP_SECONDS = 15 * 60  # from the real send time
+QUIET_READY_CAP_SECONDS = 30 * 60  # an open entry that decided nothing by now is left to the stall ladder
+_CLAUDE_RULE_RE = re.compile(r'^\s*─{10,}\s*$')
+_CLAUDE_INPUT_RE = re.compile(r'^\s*❯')
+_CLAUDE_ACTIVE_RE = re.compile(r'esc to interrupt|^\s*[⏺●]|^\s*[✻✽✶✳✢]\s*\S.*…|^\s*[✻✽✶✳✢]\s+\S.* for \d+[smh]\b', re.M)
+
+
+def screen_class(text, agent):
+    """'active' when a Claude screen shows a turn (agent text, tool call, spinner, `esc to interrupt`, a finished-turn `✻ ... for 4m` line), 'idle'
+    when it shows the input box with no such line, else 'unknown' (#2137). The brief text decides nothing: it
+    looks the same unsent, sent with no turn, and sent with a turn. Any other agent is 'unknown'."""
+    if agent != 'claude' or not isinstance(text, str):
+        return 'unknown'
+    if _CLAUDE_ACTIVE_RE.search(text):
+        return 'active'
+    lines = text.splitlines()
+    if any(_CLAUDE_INPUT_RE.match(line) and _CLAUDE_RULE_RE.match(lines[i - 1]) for i, line in enumerate(lines) if i):
+        return 'idle'
+    return 'unknown'
+
+
+def _quiet_ready_screen(rpc_call, handle, host):
+    """The terminal's screen text, or None when it cannot be read."""
+    try:
+        read = rpc_call('terminal', 'read', '--terminal', handle, '--screen', *_env_args(host))
+    except SEND_ERRORS:
+        return None
+    term = (read or {}).get('terminal') if isinstance(read, dict) else None
+    tail = (term.get('tail') if 'tail' in term else term.get('screen')) if isinstance(term, dict) else None
+    text = '\n'.join(str(line) for line in tail) if isinstance(tail, list) else tail
+    return text if isinstance(text, str) else None
+
+
+def _orca_own_notice(m):
+    return str(m.get('id') or '').startswith('msg_rest_') or 'brief may not have been submitted' in str(m.get('subject') or '').lower()
+
+
+def _quiet_ready_mailed(messages, did, handle):
+    """True when the worker itself sent mail: its payload names the dispatch, or it came from its terminal. Orca's
+    own notices (`msg_rest_*` ids, "brief may not have been submitted" and their replies) carry the same dispatch
+    and terminal but are not the worker speaking, so they never count."""
+    for m in messages or []:
+        if isinstance(m, dict) and not _orca_own_notice(m) and (_message_payload(m).get('dispatchId') == did or (handle and m.get('from') == handle)):
+            return True
+    return False
+
+
+def quiet_ready_reaper(config, state, now, rows, rpc_call, release, act=None, messages=None, holds_ok=True):
+    """A live `ready` Claude worker whose screen shows no turn gets its brief once more after 5 minutes, and is
+    released (issue back to ready-for-agent, one Urgent) when the screen still shows no turn 15 minutes after the
+    real send (#2137). Orca lists such a worker as started, so start_unknown_reaper never sees it. The terminal
+    output time plays no part: only the screen class, mail from the dispatch and the Orca row decide.
+
+    The book is state['quiet_ready'] by dispatch: {at, resent_at, done}, `done` one of started, mail, not_ready,
+    released, cap. A closed entry stays until the dispatch leaves a good inventory, so it never re-arms. A gap
+    (host unread, holds not ok, failed or unknown screen) keeps an entry and its timers and takes no action.
+    Returns the notices."""
+    book = state.setdefault('quiet_ready', {})
+    present, notices = set(), []
+    for w in rows or []:
+        if not isinstance(w, dict) or not w.get('dispatchId'):
+            continue
+        did = w['dispatchId']
+        present.add(did)
+        entry = book.get(did)
+        if entry and entry.get('done'):
+            continue
+        if w.get('_host_read') is False or not holds_ok or release_held(state, did):
+            continue
+        host = w.get('_host') or ''
+        handle = w.get('_host_terminal') or worker_terminal_handle(w)
+        if (w.get('_state') or _worker_state(w)) != 'ready' or not worker_row_is_live(w):
+            if entry:
+                entry['done'] = 'not_ready'
+            continue
+        if _quiet_ready_mailed(messages, did, handle):
+            if entry:
+                entry['done'] = 'mail'
+            continue
+        text = _quiet_ready_screen(rpc_call, handle, host) if handle else None
+        cls = screen_class(text, _start_unknown_agent(w))
+        if cls == 'active':
+            if entry:
+                entry['done'] = 'started'
+            continue
+        if entry is None:
+            if cls == 'idle':
+                book[did] = {'at': now}
+            continue
+        if now - entry['at'] >= QUIET_READY_CAP_SECONDS:
+            entry['done'] = 'cap'
+            log_fleet_watch('quiet_ready %s: no decision in 30 minutes, left to the stall ladder' % did)
+            continue
+        if cls != 'idle':
+            continue
+        resent_at = entry.get('resent_at')
+        if not resent_at:
+            if now - entry['at'] >= QUIET_READY_RESEND_SECONDS:
+                if resend_brief(rpc_call, w):
+                    entry['resent_at'] = time.time()
+                    log_fleet_watch('quiet_ready %s: brief resent' % did)
+                else:
+                    log_fleet_watch('quiet_ready %s: brief resend failed, retry next pass' % did)
+            continue
+        waited = time.time() - resent_at
+        if waited < QUIET_READY_REAP_SECONDS:
+            continue
+        closed = release(w)
+        if closed not in ('closed', 'kept:no_handle'):
+            log_fleet_watch('quiet_ready %s: release %s, retry next pass' % (did, closed))
+            continue
+        entry['done'] = 'released'
+        line = 'quiet_ready %s showed no turn %d minutes after a resent brief: released, terminal %s%s' % (
+            did, waited // 60, closed, _start_unknown_relabel(w, act))
+        log_fleet_watch(line)
+        notices.append(Urgent(line))
+    for did in list(book):
+        if did not in present:
+            book.pop(did)
+    return notices
+
+
 def reaper_owned(state):
-    """Dispatches the start_unknown reaper is handling, which the stall ladder leaves alone."""
-    return set(state.get('start_unknown') or {})
+    """Dispatches the start_unknown and open quiet_ready reapers are handling, which the stall ladder leaves alone."""
+    open_quiet = {d for d, e in (state.get('quiet_ready') or {}).items() if not (e or {}).get('done')}
+    return set(state.get('start_unknown') or {}) | open_quiet
 
 
 ACTIVE_WORKER_PAGES = 10
@@ -7726,13 +7850,20 @@ def deadline_hit(log_bits, bit):
     return True
 
 
-def run_phase(name, fn, skipped):
-    """Run one phase of main(), or return `skipped` once the deadline passed and record the phase as skipped."""
+def run_phase(name, fn, skipped, catch=False):
+    """Run one phase of main(), or return `skipped` once the deadline passed and record the phase as skipped.
+    With `catch`, an exception in the phase is logged and the phase returns `skipped`, so the pass goes on."""
     if pass_deadline_reached():
         _DEADLINE_SKIPPED.append(name)
         return skipped
     pass_phase(name)
-    return fn()
+    if not catch:
+        return fn()
+    try:
+        return fn()
+    except Exception as error:
+        log_fleet_watch('phase %s failed: %r' % (name, error))
+        return skipped
 
 
 def pass_deadline_line():
@@ -13075,6 +13206,7 @@ def _main():
     if inventory_ok:
         # Without the pass rows every worker looks gone: no reap, no sweep, and the reaper book is kept.
         notices += run_phase('reap', lambda: start_unknown_reaper(config, state, now, workers, rpc, _release_row), [])
+        notices += run_phase('quiet_ready', lambda: quiet_ready_reaper(config, state, now, workers, rpc, _release_row, messages=inv['messages'], holds_ok=holds_ok), [], catch=True)
         swept = run_phase('sweep', lambda: orphan_terminal_sweep(config, now, rpc, sweep_hosts(config), workers), [])
         if swept:
             print('fleet-watch: closed %d orphan terminal(s): %s' % (len(swept), ' '.join(swept)))
