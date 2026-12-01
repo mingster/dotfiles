@@ -13,7 +13,7 @@ usage='Usage: start-remote-worker.sh --on <environment> --agent <agent> [--workt
 Refused with exit 2: --terminal, --environment, --pairing-code.'
 case "${1:-}" in -h|--help) printf '%s\n' "$usage"; exit 0 ;; esac
 args=("$@")
-environment='' agent='' worktree='' model='' task_title=''
+environment='' agent='' worktree='' model='' titles=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --on|--agent|--worktree|--model)
@@ -27,20 +27,23 @@ while [ $# -gt 0 ]; do
     --terminal|--environment|--pairing-code)
       echo "start-remote-worker: refused alternate placement or existing terminal: $1" >&2; exit 2 ;;
     --json) shift ;;
-    --task-title|--title) [ $# -ge 2 ] || { echo "start-remote-worker: $1 needs a value" >&2; exit 2; }; task_title=$2; shift 2 ;;
+    --task-title|--title) [ $# -ge 2 ] || { echo "start-remote-worker: $1 needs a value" >&2; exit 2; }; titles+=("$2"); shift 2 ;;
     *) [ $# -ge 2 ] || { echo "start-remote-worker: $1 needs a value" >&2; exit 2; }; shift 2 ;;
   esac
 done
 [ -n "$environment" ] && [ -n "$agent" ] || {
   echo 'start-remote-worker: need --on <environment> --agent <agent>' >&2; exit 2;
 }
-# Copilot is a reviewer and verifier only (#2237). A title (--task-title or --title) that names another role is refused
-# here too; a call with no title cannot be told apart, and worker-startup.sh is the guarded route.
-if [ "$agent" = copilot ] && [ -n "$task_title" ]; then
-  case "$task_title" in
-    *'|qa-sdet' | *'|reviewer') ;;
-    *) echo 'start-remote-worker: refused: copilot is a reviewer and verifier, never a builder' >&2; exit 2 ;;
-  esac
+# Copilot is a reviewer and verifier only (#2237), and fails closed: it needs a title (--task-title or --title), and
+# every title given must name qa-sdet or reviewer. No title, or any title naming another role, is refused.
+if [ "$agent" = copilot ]; then
+  [ "${#titles[@]}" -gt 0 ] || { echo 'start-remote-worker: refused: copilot needs a qa-sdet or reviewer --task-title' >&2; exit 2; }
+  for title in "${titles[@]}"; do
+    case "$title" in
+      *'|qa-sdet' | *'|reviewer') ;;
+      *) echo 'start-remote-worker: refused: copilot is a reviewer and verifier, never a builder' >&2; exit 2 ;;
+    esac
+  done
 fi
 # A host signed out of agy cannot start antigravity: refuse before any Orca call (#1966).
 if [ "$agent" = antigravity ] && ! python3 "$here/agy-signin.py" usable --agent "$agent" --host "$environment"; then

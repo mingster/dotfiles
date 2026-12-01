@@ -137,5 +137,64 @@ class CopilotExhaustion(unittest.TestCase):
         self.assertTrue(all(ug.model_family("copilot", m) == "gpt" for m in models))
 
 
+
+class CopilotBlockFileFailsClosed(unittest.TestCase):
+    """A block file that exists but cannot be read or parsed blocks Copilot; a missing one is no block (#2237)."""
+
+    def gate(self, path):
+        with mock.patch.object(ug, "COPILOT_BLOCK", path), mock.patch.object(ug.shutil, "which", return_value="/x/copilot"):
+            return ug.copilot_result("gpt-6-luna")
+
+    def test_a_missing_block_file_allows_copilot(self):
+        with tempfile.TemporaryDirectory() as t:
+            self.assertEqual(self.gate(t + "/none.json")["verdict"], "allowed")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a mode 000 file")
+    def test_an_unreadable_block_file_blocks_copilot(self):
+        with tempfile.TemporaryDirectory() as t:
+            path = t + "/b.json"
+            with open(path, "w") as f:
+                json.dump({"until": time.time() + 600}, f)
+            os.chmod(path, 0)
+            try:
+                result = self.gate(path)
+            finally:
+                os.chmod(path, 0o600)
+            self.assertEqual(result["verdict"], "blocked")
+            self.assertIn(path, result["reason"])
+
+    def test_a_malformed_block_file_blocks_copilot(self):
+        for body in ('{"until": 17', '[1, 2]', '{"until": "soon"}', '{"models": ["gpt-6-luna"]}',
+                     '{"models": {"gpt-6-luna": "later"}}'):
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as t:
+                path = t + "/b.json"
+                with open(path, "w") as f:
+                    f.write(body)
+                self.assertEqual(self.gate(path)["verdict"], "blocked")
+
+    def test_recording_over_a_malformed_file_keeps_copilot_blocked(self):
+        with tempfile.TemporaryDirectory() as t:
+            path = t + "/b.json"
+            with open(path, "w") as f:
+                f.write('{"models": ["x"]')
+            self.assertTrue(ug.record_copilot_exhausted('Model "gpt-5.6-luna" is not available', "gpt-5.6-luna",
+                                                        now=time.time(), path=path))
+            self.assertEqual(self.gate(path)["verdict"], "blocked")
+
+    def test_recording_over_a_malformed_file_with_no_new_block_leaves_it_blocked(self):
+        with tempfile.TemporaryDirectory() as t:
+            path = t + "/b.json"
+            with open(path, "w") as f:
+                f.write("not json")
+            self.assertFalse(ug.record_copilot_exhausted("some other error", "gpt-6-luna", path=path))
+            self.assertEqual(self.gate(path)["verdict"], "blocked")
+
+    def test_exhausted_command_exits_two_when_the_block_file_breaks_the_record(self):
+        with mock.patch.object(ug, "record_copilot_exhausted", side_effect=TypeError("bad shape")), \
+                mock.patch.object(sys, "stdin", io.StringIO("out of AI credits")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ug.main(["exhausted", "--provider", "copilot", "--model", "gpt-6-luna"]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

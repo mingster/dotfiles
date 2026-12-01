@@ -1,6 +1,6 @@
 # Copilot CLI as a cross family reviewer and verifier
 
-GitHub Copilot CLI is the fourth provider (owner 2026-12-01, #2237). It reviews and verifies. It is never a builder until the owner says so; `worker-startup.sh` refuses a builder start on `--agent copilot`.
+GitHub Copilot CLI is the fourth provider (owner 2026-12-01, #2237). It reviews and verifies. It is never a builder until the owner says so. `worker-startup.sh` and `start-remote-worker.sh` start `--agent copilot` only under a `qa-sdet` or `reviewer` title and refuse anything else, including a start with no title or with any title naming another role.
 
 ## Where it runs
 
@@ -14,7 +14,7 @@ Which models a host can use depends on its login. Read the list with `copilot co
 
 ## Picks
 
-`usage-gate.py pick --role reviewer|qa-sdet` appends one copilot entry per configured model after Grok. The verifier table lists the copilot families last for every builder family, so Antigravity, then Grok, then Copilot. A host without the CLI is blocked. There is no usage API: an out of credit reply blocks Copilot for one hour (`usage-gate.py exhausted --provider copilot`), and a `Model "<id>" is not available` reply blocks only that model.
+`usage-gate.py pick --role reviewer|qa-sdet` appends one copilot entry per configured model after Grok. The verifier table lists the copilot families last for every builder family, so Antigravity, then Grok, then Copilot. A host without the CLI is blocked. There is no usage API: an out of credit reply blocks Copilot for one hour (`usage-gate.py exhausted --provider copilot`), and a `Model "<id>" is not available` reply blocks only that model. The block file (`~/.claude/state/usage-gate/copilot-blocked.json`) fails closed: missing means no block, but one that exists and cannot be read or parsed blocks Copilot until it is fixed or removed.
 
 ## Cold review
 

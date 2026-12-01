@@ -73,4 +73,17 @@ check "--title is read like --task-title: a builder title is refused" "$rw" 2
 run_rw() { ORCA_CLI_COMMAND="$tmp/orca" ORCA_LOG="$tmp/orca.log" USAGE_GATE_CLI="$tmp/gate.py" bash "$here/start-remote-worker.sh" --on remote-host --agent copilot --model gpt-6-luna "$@" >"$tmp/rw.out" 2>&1; }
 run_rw --title '#7|qa-sdet' || true
 check "a verifier --title is not refused as a builder" "$(grep -c 'never a builder' "$tmp/rw.out")" 0
+# Fail closed (#2237): copilot runs only under a qa-sdet or reviewer title. No role, another non builder role, no title,
+# or any second title naming a builder is refused.
+run_start 'no role here' copilot gpt-6-luna && started=started || started=refused
+check "a copilot start whose title names no role is refused" "$started" refused
+run_start '#3|architect-pm' copilot gpt-6-luna && started=started || started=refused
+check "a copilot start for a non verifier role is refused" "$started" refused
+check "the non verifier refusal names the rule" "$(grep -c 'reviewer and verifier' "$tmp/out.log")" 1
+run_rw && rw=started || rw=$?
+check "a remote copilot start with no title is refused with exit 2" "$rw" 2
+run_rw --title '#7|qa-sdet' --task-title '#1|fullstack-dev' && rw=started || rw=$?
+check "a remote copilot start refuses when any title names a builder" "$rw" 2
+run_rw --task-title '#1|fullstack-dev' --title '#7|qa-sdet' && rw=started || rw=$?
+check "the title order does not matter" "$rw" 2
 exit "$fail"

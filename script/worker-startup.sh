@@ -1120,11 +1120,17 @@ builder_is_complex() { # <role> <spec_file> <title>
 enforce_builder_provider() { # <title> <agent> <model> <override> <spec_file>
   local title=$1 agent=$2 model=$3 override=$4 spec_file=$5 role kind pick_py pick_out pick_err flags strong='' want_agent want_model
   role=$(role_from_title "$title")
+  # Copilot fails closed (#2237): only a qa-sdet or reviewer title starts it; no role or any other role is refused.
+  if [ "$agent" = copilot ]; then
+    case "$role" in
+      qa-sdet | reviewer) return 0 ;;
+      *) die "refused: copilot is a reviewer and verifier, never a builder (#2237), title role: ${role:-none}" ;;
+    esac
+  fi
   [ -n "$role" ] || return 0
   [ "$role" = qa-sdet ] && return 0 # a verifier start never edits the issue labels (#1271)
   kind=$(role_class "$role") || die "cannot classify role $role"
   [ "$kind" = builder ] || return 0
-  [ "$agent" != copilot ] || die "refused: copilot is a reviewer and verifier, never a builder (#2237)"
   if builder_is_complex "$role" "$spec_file" "$title"; then
     strong=1
   elif [ "$agent" = claude ]; then

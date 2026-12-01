@@ -1209,29 +1209,47 @@ def copilot_entries():
     return [{"provider": "copilot", "model": model} for model in copilot_models()]
 
 
+class CopilotBlockUnreadable(Exception):
+    """The block file exists but cannot be read or parsed."""
+
+
 def _copilot_blocks(path=None):
+    """{"until": epoch, "models": {model: epoch}}. A missing file is no block. One that exists but cannot be read or
+    parsed raises CopilotBlockUnreadable, so callers fail closed: a broken file in the cooldown never lets Copilot run."""
+    path = path or COPILOT_BLOCK
     try:
-        with open(path or COPILOT_BLOCK) as f:
+        with open(path) as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    except FileNotFoundError:
+        return {"until": 0.0, "models": {}}
+    except (OSError, ValueError) as exc:
+        raise CopilotBlockUnreadable(f"{path}: {exc}") from exc
+    try:
+        return {"until": float(data.get("until") or 0),
+                "models": {str(m): float(v or 0) for m, v in (data.get("models") or {}).items()}}
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise CopilotBlockUnreadable(f"{path}: malformed block file ({exc})") from exc
 
 
 def record_copilot_exhausted(text, model=None, now=None, path=None):
     """Block Copilot (out of credit) or one model (not available) for EXHAUSTED_COOLDOWN. True when something was blocked."""
     now = time.time() if now is None else now
     path = path or COPILOT_BLOCK
-    data = _copilot_blocks(path)
+    try:
+        data = _copilot_blocks(path)
+    except CopilotBlockUnreadable:
+        data = {"until": now + EXHAUSTED_COOLDOWN, "models": {}}  # the broken file may have held a block: keep one
     if COPILOT_EXHAUSTED_RE.search(text or ""):
         data["until"] = now + EXHAUSTED_COOLDOWN
     elif model and COPILOT_UNAVAILABLE_RE.search(text or ""):
-        data.setdefault("models", {})[model] = now + EXHAUSTED_COOLDOWN
+        data["models"][model] = now + EXHAUSTED_COOLDOWN
     else:
         return False
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
         json.dump(data, f)
+    os.replace(tmp, path)  # never leave a half written file for the gate to read
     return True
 
 
@@ -1241,14 +1259,12 @@ def copilot_result(model=None):
     result = {"provider": "copilot", "source": "copilot CLI on PATH and the block file", "reading_age_min": 0}
     if shutil.which("copilot") is None:
         return {**result, "verdict": "blocked", "reason": "copilot CLI not installed on this host"}
-    data, now = _copilot_blocks(), time.time()
     try:
-        until = float(data.get("until") or 0)
-        if model:
-            until = max(until, float((data.get("models") or {}).get(model) or 0))
-    except (ValueError, TypeError):
-        until = 0.0
-    if until > now:
+        data = _copilot_blocks()
+    except CopilotBlockUnreadable as exc:
+        return {**result, "verdict": "blocked", "reason": f"copilot block file unreadable, fails closed: {exc}"}
+    until = max(data["until"], data["models"].get(model, 0.0) if model else 0.0)
+    if until > time.time():
         return {**result, "verdict": "blocked", "reason": "copilot blocked until " + local(until),
                 "blocked_until": until, "blocked_until_local": local(until)}
     return {**result, "verdict": "allowed"}
@@ -1674,7 +1690,7 @@ def main(argv=None):
         # stdin: the copilot output. 0 blocked copilot for one cooldown, 1 it was no out of credit reply.
         try:
             blocked = record_copilot_exhausted(sys.stdin.read(), a.model)
-        except OSError as exc:
+        except Exception as exc:  # exit 1 means "no exhaustion" to pr-review.sh, so any failure here must be 2
             print(exc, file=sys.stderr)
             return 2
         print("copilot" if blocked else "no exhaustion found")
