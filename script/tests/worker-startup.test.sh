@@ -1524,7 +1524,7 @@ mode = os.environ.get("PICK_STUB_MODE", "cursor")
 role = sys.argv[sys.argv.index("--role") + 1] if "--role" in sys.argv else ""
 tier = sys.argv[sys.argv.index("--tier") + 1] if "--tier" in sys.argv else ""
 with open(os.environ["PICK_STUB_LOG"], "a") as handle:
-    handle.write(role + (" " + tier if tier else "") + "\n")
+    handle.write(role + (" " + tier if tier else "") + (" --sensitive" if "--sensitive" in sys.argv else "") + "\n")
 if tier == "strong":
     strong = os.environ.get("PICK_STUB_STRONG", "opus")
     if strong == "opus":
@@ -1540,6 +1540,15 @@ if mode == "grok":
     raise SystemExit(0)
 if mode == "sonnet":
     print("--agent claude --model sonnet --effort medium")
+    raise SystemExit(0)
+if mode == "antigravity":
+    print("--agent antigravity --model gemini-4-argon-medium")
+    raise SystemExit(0)
+if mode == "sens-claude":
+    print("--agent claude --model sonnet --effort medium" if "--sensitive" in sys.argv else "--agent antigravity --model gemini-4-argon-medium")
+    raise SystemExit(0)
+if mode == "noagent":
+    print("queue: no provider is free")
     raise SystemExit(0)
 if mode == "haiku":
     print("--agent claude --model haiku")
@@ -1582,7 +1591,30 @@ PICK_STUB_MODE=cursor route_run "#5|fullstack-dev" cursor grok-4.7-high
 [ "$route_ec" = 0 ] && ok || bad "cursor is allowed when pick says claude is blocked (ec=$route_ec) $(cat "$tmp/route.err")"
 grep -q 'refused' "$tmp/route.err" && bad "claude-blocked pick must not refuse cursor" || ok
 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
-[ "$route_ec" = 0 ] && ok || bad "claude builder is never refused by the builder gate (ec=$route_ec) $(cat "$tmp/route.err")"
+[ "$route_ec" = 0 ] && ok || bad "claude builder passes when the pick is claude (ec=$route_ec) $(cat "$tmp/route.err")"
+# Builder order (#2131): a claude start is refused while the pick is antigravity.
+PICK_STUB_MODE=antigravity route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 1 ] && ok || bad "claude builder should be refused while pick is antigravity (ec=$route_ec)"
+grep -Fq 'pick is antigravity' "$tmp/route.err" && ok || bad "refusal should name the picked agent ($(cat "$tmp/route.err"))"
+grep -q 'worker-start' "$tmp/orca-route.log" && bad "refused claude builder must not reach worker-start" || ok
+grep -q -- '--sensitive' "$tmp/pick-stub.log" && bad "plain start must not pass --sensitive to pick" || ok
+PICK_STUB_MODE=antigravity route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium --sensitive
+[ "$route_ec" = 1 ] && ok || bad "with a stub that ignores --sensitive the pick still refuses (ec=$route_ec)"
+grep -Fq 'fullstack-dev --sensitive' "$tmp/pick-stub.log" && ok || bad "pick should get --sensitive ($(cat "$tmp/pick-stub.log"))"
+PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium --sensitive
+[ "$route_ec" = 0 ] && ok || bad "sensitive claude start passes when the pick is claude (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -Fq 'fullstack-dev --sensitive' "$tmp/pick-stub.log" && ok || bad "sensitive start should pass --sensitive to pick ($(cat "$tmp/pick-stub.log"))"
+rm -f "$route_state/route-override.log"
+PICK_STUB_MODE=antigravity route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium --route-override "agy is down"
+[ "$route_ec" = 0 ] && ok || bad "route override should let claude through (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -Fq 'agy is down' "$route_state/route-override.log" && ok || bad "route override should log a row"
+PICK_STUB_MODE=antigravity route_run "#5|fullstack-dev" antigravity gemini-4-argon-medium
+[ "$route_ec" = 0 ] && ok || bad "antigravity start passes when the pick is antigravity (ec=$route_ec) $(cat "$tmp/route.err")"
+PICK_STUB_MODE=noagent route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 0 ] && ok || bad "a pick with no agent line lets the start through (ec=$route_ec) $(cat "$tmp/route.err")"
+PICK_STUB_MODE=antigravity route_run "#5|qa-sdet" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 0 ] && ok || bad "qa-sdet on claude passes (ec=$route_ec) $(cat "$tmp/route.err")"
+[ ! -s "$tmp/pick-stub.log" ] && ok || bad "qa-sdet start must not call pick ($(cat "$tmp/pick-stub.log"))"
 : >"$tmp/pick-stub.log"
 PICK_STUB_MODE=sonnet route_run "#5|elon" antigravity gemini-4-argon-medium
 [ "$route_ec" = 0 ] && ok || bad "strong role must not hit the builder gate (ec=$route_ec) $(cat "$tmp/route.err")"
@@ -2711,6 +2743,44 @@ while IFS=$'\t' read -r label want title cspec cagent cmodel; do
   role_stamp_start "$label" "$want" --run run_x --spec "$cspec" --title "$title" --agent "$cagent" \
     --model "$cmodel" --from term_coord --name n1 --repo "path:$clean"
 done <"$fw_cmds"
+# #2131: a sensitive issue start from fleet-watch reaches worker-startup with --sensitive and is not refused.
+fw_sens="$tmp/fw-sens.txt"
+"$python3_real" - "$here/.." >"$fw_sens" <<'PY'
+import importlib.util, sys
+from pathlib import Path
+from unittest.mock import patch
+root = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(root / 'tests'))
+spec = importlib.util.spec_from_file_location('fleet_watch', root / 'fleet-watch.py')
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+from test_fleet_watch_park import REPO, issue_row, scan_config
+config = scan_config('/work/app')
+config['issue_scan'].update({'agent': 'claude', 'model': 'claude-sonnet-5-5-medium', 'role': 'fullstack-dev'})
+config['babysit'] = {'enabled': True, 'startup_script': '/x/worker-startup.sh', 'run': 'run_x',
+                     'from_terminal': 'term_coord', 'repo_roots': {REPO: '/work/app'}}
+repos = {'repos': [{'id': 'repo-1', 'path': '/work/app'}]}
+def fake_rpc(*a):
+    if a[:2] == ('repo', 'list'):
+        return repos
+    raise fw.OrcaReadError('unexpected')
+with patch.object(fw, 'rpc', side_effect=fake_rpc), patch.object(fw, 'pr_base_ref', return_value='main'):
+    for label, row in (('sensitive', dict(issue_row(21, 'x'), title='Fix the payments ledger rounding')), ('plain', issue_row(22, 'x'))):
+        cmd = fw.build_issue_start_command(config, REPO, row, None, None)
+        print('\t'.join([label, '1' if '--sensitive' in cmd else '0'] + [cmd[cmd.index(f) + 1] for f in ('--spec', '--title', '--agent', '--model')]))
+PY
+while IFS=$'\t' read -r label has cspec ctitle cagent cmodel; do
+  if [ "$label" = sensitive ]; then
+    [ "$has" = 1 ] && ok || bad "fleet-watch sensitive start command must carry --sensitive"
+    PICK_STUB_MODE=sens-claude route_run "$ctitle" "$cagent" "$cmodel" --sensitive
+    [ "$route_ec" = 0 ] && ok || bad "fleet-watch sensitive start is not refused (ec=$route_ec) $(cat "$tmp/route.err")"
+  else
+    [ "$has" = 0 ] && ok || bad "fleet-watch plain start command must not carry --sensitive"
+    PICK_STUB_MODE=sens-claude route_run "$ctitle" "$cagent" "$cmodel"
+    [ "$route_ec" = 1 ] && ok || bad "plain claude start is still refused while the pick is antigravity (ec=$route_ec)"
+  fi
+done <"$fw_sens"
+[ "$(wc -l <"$fw_sens" | tr -d ' ')" = 2 ] && ok || bad "fleet-watch built both sensitive probes ($(cat "$fw_sens"))"
 [ "$(wc -l <"$fw_cmds" | tr -d ' ')" = 5 ] && ok || bad "stamp: fleet-watch built all five commands ($(cat "$fw_cmds"))"
 
 # A same task retry sends no spec: the task's stored brief is the stamped copy from the first start.

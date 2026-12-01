@@ -6556,6 +6556,9 @@ def build_issue_start_command(config, repo, issue_row, placement=None, route=Non
         '--name', 'issue-%d' % issue_row['number'],
         '--repo', local_repo_selector(root),
     ]
+    if issue_scan_sensitive(issue_row):
+        # The route was picked with --sensitive; worker-startup re-picks and must do the same (#2131).
+        command.append('--sensitive')
     if placement:
         command[command.index('--repo') + 1] = 'id:' + placement[1]
         command += ['--on', placement[0]]
