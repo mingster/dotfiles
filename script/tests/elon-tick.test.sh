@@ -79,7 +79,7 @@ EOF
     > "$FX/gh-pr-o_proj.json"
   echo '[{"number":40,"title":"bug","body":"","labels":[]}]' > "$FX/gh-issue-o_proj.json"
   touch "$FX/waiter"
-  view 50 '{"files":[{"path":"script/x.sh"}],"isDraft":false,"createdAt":"2026-12-02T01:00:00Z"}'
+  view 50 '{"files":[{"path":"script/x.sh"}],"isDraft":false,"createdAt":"2026-12-02T01:00:00Z",'"$detail_rest"'}'
   # The fleet-watch automation (#1838): install-fleet-automations.sh --status output and the wrapper log, one finished pass now.
   printf 'fleet-watch: enabled\nwrap-up-daily: enabled\n' > "$FX/fw.status"
   fw_end 60
@@ -89,6 +89,9 @@ EOF
   printf '#!/usr/bin/env bash\necho "mailbox $*" >> "$FX/calls"\n' > "$FX/root/.claude/bin/support-mailbox.sh"
   : > "$FX/calls"
 }
+
+# The headRefOid, comments and statusCheckRollup a readable gh pr view answer carries (#2330).
+detail_rest='"headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","comments":[],"statusCheckRollup":[]'
 
 # view <n> <json>: the gh pr view answer for o/proj#<n>.
 view() { printf '%s' "$2" > "$FX/gh-view-o_proj-$1.json"; }
@@ -456,31 +459,31 @@ no_orphan() { [[ $out != *"ORPHAN PR o/proj#50"* ]] || fail "$1: printed ORPHAN"
 
 orphan
 expect 'M1 orphan PR detail is read' '[M1] ORPHAN PR o/proj#50'
-[[ $(grep -c '^gh pr view 50 -R o/proj --json files,isDraft,createdAt$' "$FX/calls") -eq 1 ]] \
+[[ $(grep -c '^gh pr view 50 -R o/proj --json files,isDraft,createdAt,headRefOid,comments,statusCheckRollup$' "$FX/calls") -eq 1 ]] \
   || fail "M1 view once per orphan PR: $(grep '^gh pr view' "$FX/calls")"
 grep -q '^gh pr list -R o/proj --state open --limit 200 --json number,title,body,headRefName,headRefOid,labels,comments$' "$FX/calls" \
   || fail "M1 pr list fields changed: $(grep '^gh pr list' "$FX/calls")"
 
-orphan; view 50 '{"files":[{"path":"docs/intent/x/spec.md"}],"isDraft":true,"createdAt":"2026-12-02T01:00:00Z"}'
+orphan; view 50 '{"files":[{"path":"docs/intent/x/spec.md"}],"isDraft":true,"createdAt":"2026-12-02T01:00:00Z",'"$detail_rest"'}'
 expect 'M1 draft intent PR waits for sign-off' "$signoff"; no_orphan 'M1 draft intent PR'
 
-orphan; view 50 '{"files":[{"path":"README.md"},{"path":".claude/hooks/x.sh"}],"isDraft":false,"createdAt":"2026-12-02T01:00:00Z"}'
+orphan; view 50 '{"files":[{"path":"README.md"},{"path":".claude/hooks/x.sh"}],"isDraft":false,"createdAt":"2026-12-02T01:00:00Z",'"$detail_rest"'}'
 expect 'M1 hook PR waits for sign-off' "$signoff"; no_orphan 'M1 hook PR'
 
-orphan; view 50 '{"files":[{"path":"docs/intent/x/spec.md"}],"isDraft":false,"createdAt":"2026-12-02T01:00:00Z"}'
+orphan; view 50 '{"files":[{"path":"docs/intent/x/spec.md"}],"isDraft":false,"createdAt":"2026-12-02T01:00:00Z",'"$detail_rest"'}'
 expect 'M1 non-draft intent PR is ORPHAN (known limit)' '[M1] ORPHAN PR o/proj#50'
 [[ $out != *"owner sign-off"* ]] || fail 'M1 non-draft intent PR printed sign-off'
 
 for draft in true false; do
-  orphan; view 50 '{"files":[{"path":"script/x.sh"}],"isDraft":'"$draft"',"createdAt":"2026-12-02T01:00:00Z"}'
+  orphan; view 50 '{"files":[{"path":"script/x.sh"}],"isDraft":'"$draft"',"createdAt":"2026-12-02T01:00:00Z",'"$detail_rest"'}'
   expect "M1 code PR draft=$draft is ORPHAN" '[M1] ORPHAN PR o/proj#50'
   [[ $out != *"owner sign-off"* ]] || fail "M1 code PR draft=$draft printed sign-off"
 done
 
 notchecked='[M1] NOT CHECKED: PR detail o/proj#50 (fix 40): '
-hundred=$(python3 -c 'import json; print(json.dumps({"files": [{"path": "f%d" % i} for i in range(100)], "isDraft": False, "createdAt": "x"}))')
-for bad in FAIL '{}' 'not json' '{"files":[{}],"isDraft":false,"createdAt":"x"}' '{"files":[{"path":3}],"isDraft":false,"createdAt":"x"}' \
-    "$hundred" '{"files":[{"path":".claude/hooks/x.sh"}],"createdAt":"x"}' '{"files":[{"path":".claude/hooks/x.sh"}],"isDraft":true}'; do
+hundred=$(python3 -c 'import json; print(json.dumps({"files": [{"path": "f%d" % i} for i in range(100)], "isDraft": False, "createdAt": "x", "headRefOid": "a" * 40, "comments": [], "statusCheckRollup": []}))')
+for bad in FAIL '{}' 'not json' '{"files":[{}],"isDraft":false,"createdAt":"x",'"$detail_rest"'}' '{"files":[{"path":3}],"isDraft":false,"createdAt":"x",'"$detail_rest"'}' \
+    "$hundred" '{"files":[{"path":".claude/hooks/x.sh"}],"createdAt":"x",'"$detail_rest"'}' '{"files":[{"path":".claude/hooks/x.sh"}],"isDraft":true,'"$detail_rest"'}'; do
   orphan
   if [[ $bad == FAIL ]]; then touch "$FX/gh-view-o_proj-50.json.fail"; else view 50 "$bad"; fi
   expect "M1 unreadable detail ${bad:0:40}" "$notchecked"
@@ -490,7 +493,7 @@ for bad in FAIL '{}' 'not json' '{"files":[{}],"isDraft":false,"createdAt":"x"}'
 done
 
 # A failed protected-paths.sh lookup is not "no gated path".
-orphan; view 50 '{"files":[{"path":".claude/hooks/x.sh"}],"isDraft":false,"createdAt":"2026-12-02T01:00:00Z"}'
+orphan; view 50 '{"files":[{"path":".claude/hooks/x.sh"}],"isDraft":false,"createdAt":"2026-12-02T01:00:00Z",'"$detail_rest"'}'
 touch "$FX/gate.fail"
 expect 'M1 gate lookup fails' "$notchecked"
 no_orphan 'M1 gate lookup fails'
@@ -501,10 +504,76 @@ orphan
 echo '[{"number":50,"title":"fix 40","body":"","headRefName":"x","comments":[]},{"number":51,"title":"other","body":"","headRefName":"y","comments":[]}]' \
   > "$FX/gh-pr-o_proj.json"
 touch "$FX/gh-view-o_proj-50.json.fail"
-view 51 '{"files":[{"path":"script/y.sh"}],"isDraft":false,"createdAt":"2026-12-02T01:00:00Z"}'
+view 51 '{"files":[{"path":"script/y.sh"}],"isDraft":false,"createdAt":"2026-12-02T01:00:00Z",'"$detail_rest"'}'
 expect 'M1 one failed view, other PR still ORPHAN' '[M1] ORPHAN PR o/proj#51'
 [[ $out == *"$notchecked"* ]] || fail 'M1 failed view next to a good one: no NOT CHECKED'
 no_orphan 'M1 failed view next to a good one'
+
+# Owner merge (#2330): a dotfiles orphan PR fleet-watch would ship (valid Verdict at the head, required checks SUCCESS) asks the owner to merge.
+H=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+good_verdict="Verdict: PASS head=$H verifier=a author=b"
+green='[{"name":"checks","status":"COMPLETED","conclusion":"SUCCESS"}]'
+merge='ACTION [W4] owner merge: mingster/dotfiles#50 ready to merge'
+# dot_orphan <repo> <draft> <comments json> <checks json> [head]: orphan PR #50 lives in <repo>, with this gh pr view detail.
+dot_orphan() {
+  orphan
+  printf '{"pr_watch":{"repos":["%s"]},"repo_roots":{},"work_order":{"target_workers":1}}' "$1" > "$FX/config.json"
+  mv "$FX/gh-pr-o_proj.json" "$FX/gh-pr-${1//\//_}.json"
+  printf '{"files":[{"path":"script/x.sh"}],"isDraft":%s,"createdAt":"2026-12-02T01:00:00Z","headRefOid":"%s","comments":%s,"statusCheckRollup":%s}' \
+    "$2" "${5:-$H}" "$3" "$4" > "$FX/gh-view-${1//\//_}-50.json"
+}
+verdict_json() { printf '[{"body":"%s","createdAt":"2026-12-02T02:00:00Z"%s}]' "$1" "${2:-}"; }
+no_merge() { [[ $out != *"owner merge"* ]] || fail "$1: printed the merge line"; }
+
+dot_orphan mingster/dotfiles false "$(verdict_json "$good_verdict")" "$green"
+expect 'W4 dotfiles PR ready to merge' "$merge"
+[[ $out != *"ORPHAN PR"* ]] || fail 'W4 ready PR printed ORPHAN'
+[[ $(grep -c '^gh pr view 50 -R mingster/dotfiles --json files,isDraft,createdAt,headRefOid,comments,statusCheckRollup$' "$FX/calls") -eq 1 ]] \
+  || fail "W4 merge detail comes from one gh pr view: $(grep '^gh' "$FX/calls")"
+! grep -q '^git\|fetch' "$FX/calls" || fail 'W4 merge made a git call'
+
+orphan_dot='[M1] ORPHAN PR mingster/dotfiles#50'
+while IFS='|' read -r label repo draft comments checks head; do
+  dot_orphan "$repo" "$draft" "$comments" "$checks" "$head"
+  if [[ $repo == mingster/dotfiles ]]; then expect "W4 no merge: $label" "$orphan_dot"; else expect "W4 no merge: $label" "[M1] ORPHAN PR $repo#50"; fi
+  no_merge "W4 no merge: $label"
+done <<EOF
+red check|mingster/dotfiles|false|$(verdict_json "$good_verdict")|[{"name":"checks","status":"COMPLETED","conclusion":"FAILURE"}]|
+no checks|mingster/dotfiles|false|$(verdict_json "$good_verdict")|[]|
+neutral check|mingster/dotfiles|false|$(verdict_json "$good_verdict")|[{"name":"checks","status":"COMPLETED","conclusion":"NEUTRAL"}]|
+draft|mingster/dotfiles|true|$(verdict_json "$good_verdict")|$green|
+older head|mingster/dotfiles|false|$(verdict_json "Verdict: PASS head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb verifier=a author=b")|$green|
+edited verdict|mingster/dotfiles|false|$(verdict_json "$good_verdict" ',"includesCreatedEdit":true')|$green|
+minimized verdict|mingster/dotfiles|false|$(verdict_json "$good_verdict" ',"isMinimized":true')|$green|
+verifier is author|mingster/dotfiles|false|$(verdict_json "Verdict: PASS head=$H verifier=a author=a")|$green|
+bare verdict|mingster/dotfiles|false|$(verdict_json "Verdict: PASS head=$H")|$green|
+other repo|o/dot|false|$(verdict_json "$good_verdict")|$green|
+EOF
+
+dot_notchecked='[M1] NOT CHECKED: PR detail mingster/dotfiles#50 (fix 40): '
+while IFS='|' read -r label comments checks head; do
+  dot_orphan mingster/dotfiles false "$comments" "$checks" "$head"
+  expect "W4 unreadable: $label" "$dot_notchecked"
+  no_merge "W4 unreadable: $label"
+  [[ $out != *"ORPHAN PR"* ]] || fail "W4 unreadable: $label: printed ORPHAN"
+done <<EOF
+empty check entry|$(verdict_json "$good_verdict")|[{}]|
+comment with no body|[{"createdAt":"2026-12-02T02:00:00Z"}]|$green|
+non-hex head|$(verdict_json "$good_verdict")|$green|zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+EOF
+
+# A fleet-watch.py that cannot load is NOT CHECKED, not ORPHAN. Run a copy of the scripts with a broken fleet-watch.py.
+cp -R "$root/script" "$work/script-broken"
+echo 'def broken(' > "$work/script-broken/fleet-watch.py"
+dot_orphan mingster/dotfiles false "$(verdict_json "$good_verdict")" "$green"
+set +e
+out=$(env -u FLEET_WATCH_STATE HOME="$FX/home" PATH="$work/bin:$PATH" ELON_TICK_FW_STATUS="cat $FX/fw.status" ELON_TICK_FW_LOG="$FX/fw.log" ELON_TICK_WORKER_WATCH="$FX/ww.sh" ELON_TICK_REAL_COUNT="bash $FX/rc.sh" \
+  bash "$work/script-broken/elon-tick.sh" --run run_t --config "$FX/config.json" 2>&1)
+set -e
+[[ $out == *"${dot_notchecked}fleet-watch.py"* ]] || fail 'W4 broken fleet-watch.py is NOT CHECKED'
+no_merge 'W4 broken fleet-watch.py'
+[[ $out != *"ORPHAN PR"* ]] || fail 'W4 broken fleet-watch.py printed ORPHAN'
+tests=$((tests + 1))
 
 reset; echo '[{"number":40,"title":"bug","body":"","labels":[{"name":"needs-triage"}]}]' > "$FX/gh-issue-o_proj.json"
 expect 'W4 triage queue' '[W4] o/proj has 1 needs-triage issue(s)'
