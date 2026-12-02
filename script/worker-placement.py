@@ -165,50 +165,22 @@ def task_kind(spec_path: Path | None) -> str:
 
 HEAVY_LINE = re.compile(r'^Heavy:\s*yes\b', re.IGNORECASE | re.MULTILINE)
 SIMULATOR_LINE = re.compile(r'^Simulator:\s*yes\b', re.IGNORECASE | re.MULTILINE)
-HEAVY_WORDS = re.compile(
-    r'playwright|regression|xcodebuild|build-and-test\.sh|bun run build|next build|head-checks-tsc|\btsc\b'
-    r'|\bsimctl\s+boot\b|\bemulator\b|\bavd\b|\bavdmanager\b|\b(?:createdb|dropdb|psql|pg_dump|pg_restore)\b',
-    re.IGNORECASE)
 HEAVY_HOLD_SECONDS = 6 * 3600  # a started heavy worker holds its host's one heavy slot this long, unless it settles
-RUNNABLE_HEADING = re.compile(r'^#{1,6}\s*(?:Tasks?|Verify|Setup)\b', re.IGNORECASE)
-ANY_HEADING = re.compile(r'^#{1,6}\s')
-
-
-def runnable_text(text: str) -> str:
-    """The text before the first heading plus the Task, Verify and Setup sections (#2232).
-
-    The opening text is the brief's instruction (the template puts it above Acceptance), so it counts. Heavy words in
-    Acceptance, Problem, Out of scope or other sections describe the work and run nothing, so they do not count.
-    A brief with no headings counts whole. Lines inside a fenced block are code, not headings, so a `# comment` in a
-    Verify block stays in the section.
-    """
-    if not any(ANY_HEADING.match(line) for line in text.splitlines()):
-        return text
-    kept: list[str] = []
-    keep = True
-    fence = False
-    for line in text.splitlines():
-        if line.lstrip().startswith('```'):
-            fence = not fence
-        elif not fence and ANY_HEADING.match(line):
-            keep = bool(RUNNABLE_HEADING.match(line))
-            continue
-        if keep:
-            kept.append(line)
-    return '\n'.join(kept)
 
 
 def heavy_start(spec_path: Path | None) -> bool:
-    """True when the brief says `Heavy: yes`, its role is release-manager, or a runnable section names a heavy step (#1965, #2232)."""
+    """True only when the brief carries a `Heavy: yes` line, copied from its issue (owner decision 2026-12-02, #2292).
+
+    The role and the words in the brief never make a start heavy. Builds, deploys and simulator runs put
+    `Heavy: yes` on the issue.
+    """
     if spec_path is None or not spec_path.is_file():
         return False
     try:
         text = spec_path.read_text(encoding='utf-8', errors='replace')
     except OSError:
         return False
-    role = ROLE_STAMP.search(text)
-    return bool(HEAVY_LINE.search(text) or SIMULATOR_LINE.search(text)
-                or (role and role.group(1) == 'release-manager') or HEAVY_WORDS.search(runnable_text(text)))
+    return bool(HEAVY_LINE.search(text))
 
 
 def needs_simulator(spec_path: Path | None) -> bool:

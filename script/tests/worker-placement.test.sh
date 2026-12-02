@@ -538,16 +538,16 @@ EOS
 }
 lo_cfg '"light_only_hosts": ["Host-Light"],' "$tmp/lo.json"
 lo_cfg '' "$tmp/lo-none.json"
-printf 'Worker role: fullstack-dev\n\nRun bunx playwright test before you push.\n' >"$tmp/heavy-brief.md"
+printf 'Worker role: fullstack-dev\nHeavy: yes\n\nRun bunx playwright test before you push.\n' >"$tmp/heavy-brief.md"
 printf 'Worker role: fullstack-dev\nHeavy: yes\n\nFix a typo.\n' >"$tmp/heavy-flag-brief.md"
 printf 'Worker role: release-manager\n\nDeploy staging.\n' >"$tmp/release-brief.md"
 printf 'Worker role: fullstack-dev\n\nFix a typo in the README.\n' >"$tmp/light-brief.md"
 lo_pick() { # <config> <brief>
   FLEET_LOAD_SCRIPT="$tmp/load-light.sh" FLEET_WATCH_CONFIG="$1" python3 "$py" pick --spec "$2" --json
 }
-printf 'Worker role: fullstack-dev\n\nVerify: bunx tsc --noEmit\n' >"$tmp/tsc-brief.md"
-printf 'Worker role: fullstack-dev\n\nVerify: psql -c "select 1"\n' >"$tmp/db-brief.md"
-for brief in heavy-brief heavy-flag-brief release-brief tsc-brief db-brief; do
+printf 'Worker role: fullstack-dev\nHeavy: yes\n\nVerify: bunx tsc --noEmit\n' >"$tmp/tsc-brief.md"
+printf 'Worker role: fullstack-dev\nHeavy: yes\n\nVerify: psql -c "select 1"\n' >"$tmp/db-brief.md"
+for brief in heavy-brief heavy-flag-brief tsc-brief db-brief; do
   ec=0; out=$(lo_pick "$tmp/lo.json" "$tmp/$brief.md" 2>"$tmp/lo.err") || ec=$?
   [ "$ec" = 1 ] || fail "$brief with room only on a light-only host must be held (ec=$ec): $out"
   grep -Fq 'worker-placement: heavy start held (light-only hosts: host-light)' "$tmp/lo.err" \
@@ -557,16 +557,22 @@ out=$(lo_pick "$tmp/lo.json" "$tmp/light-brief.md" 2>/dev/null) || fail "a light
 [ "$(jq -r '.host' <<<"$out")" = host-light ] || fail "a light brief places on the light-only host: $out"
 out=$(lo_pick "$tmp/lo-none.json" "$tmp/heavy-brief.md" 2>/dev/null) || fail "no light_only_hosts key must change nothing: $out"
 [ "$(jq -r '.host' <<<"$out")" = host-light ] || fail "no light_only_hosts key keeps normal placement: $out"
-# #2232: heavy words count only in Task, Verify and Setup. Acceptance prose that names Playwright or an emulator is light.
-printf 'Worker role: fullstack-dev\n\n## Problem\nThe fix is about Playwright and the Android emulator.\n\n## Acceptance\n- Playwright regression and emulator coverage stay green.\n\n## Verify\nbash script/checks-local.sh 2>&1 | tail -20\n' >"$tmp/prose-light-brief.md"
-printf 'Worker role: fullstack-dev\n\n## Acceptance\n- The page renders.\n\n## Verify\nbunx playwright test\n' >"$tmp/verify-heavy-brief.md"
-out=$(lo_pick "$tmp/lo.json" "$tmp/prose-light-brief.md" 2>/dev/null) || fail "Acceptance prose naming Playwright and an emulator must stay light: $out"
-[ "$(jq -r '.host' <<<"$out")" = host-light ] || fail "a light brief with heavy words only in prose places on the light host: $out"
-ec=0; out=$(lo_pick "$tmp/lo.json" "$tmp/verify-heavy-brief.md" 2>"$tmp/lo.err") || ec=$?
-[ "$ec" = 1 ] || fail "a Verify that runs Playwright must be heavy and held on a light-only host (ec=$ec): $out"
-printf 'Worker role: fullstack-dev\nRun the Playwright regression before you push.\n\n## Acceptance\n- Green.\n\n## Verify\nbash script/checks-local.sh\n' >"$tmp/preamble-heavy-brief.md"
-ec=0; out=$(lo_pick "$tmp/lo.json" "$tmp/preamble-heavy-brief.md" 2>"$tmp/lo.err") || ec=$?
-[ "$ec" = 1 ] || fail "an instruction above the first heading that runs Playwright must be heavy (ec=$ec): $out"
+# #2292: a job is heavy only by a `Heavy: yes` line. Role and heavy words never make it heavy.
+printf 'Worker role: fullstack-dev\n\n## Acceptance\n- The page renders.\n\n## Verify\nbunx playwright test\n' >"$tmp/verify-words-brief.md"
+printf 'Worker role: fullstack-dev\nRun the Playwright regression before you push.\n\n## Verify\nbash script/checks-local.sh\n' >"$tmp/preamble-words-brief.md"
+printf 'Worker role: qa-sdet\nSimulator: yes\n\nBoot the iOS simulator: xcrun simctl boot ABCD.\n' >"$tmp/sim-line-brief.md"
+printf 'Worker role: fullstack-dev\nHeavy: yes\n\n## Acceptance\n- The page renders.\n' >"$tmp/flag-any-role-brief.md"
+for brief in release-brief verify-words-brief preamble-words-brief; do
+  out=$(lo_pick "$tmp/lo.json" "$tmp/$brief.md" 2>/dev/null) || fail "$brief has no Heavy: yes line and must place on the light-only host: $out"
+  [ "$(jq -r '.host' <<<"$out")" = host-light ] || fail "$brief without Heavy: yes is a small job: $out"
+done
+[ "$(python3 -c "import importlib.util as u;sp=u.spec_from_file_location('wp','$py');m=u.module_from_spec(sp);sp.loader.exec_module(m);from pathlib import Path;print(m.heavy_start(Path('$tmp/sim-line-brief.md')))")" = False ] \
+  || fail "a Simulator: yes line without Heavy: yes is not a heavy start"
+ec=0; out=$(lo_pick "$tmp/lo.json" "$tmp/flag-any-role-brief.md" 2>"$tmp/lo.err") || ec=$?
+[ "$ec" = 1 ] || fail "a Heavy: yes brief is heavy whatever its role (ec=$ec): $out"
+printf 'Worker role: release-manager\nHeavy: yes\n\nDeploy staging.\n' >"$tmp/release-heavy-brief.md"
+ec=0; out=$(lo_pick "$tmp/lo.json" "$tmp/release-heavy-brief.md" 2>"$tmp/lo.err") || ec=$?
+[ "$ec" = 1 ] || fail "a release-manager brief with Heavy: yes is heavy (ec=$ec): $out"
 
 # #2139: a simulator brief (`Simulator: yes`) lands only on an ios_hosts host. Busy means no dispatch, never another host.
 cat >"$tmp/load-ios-free.sh" <<'EOS'
@@ -716,9 +722,9 @@ two_pick() { # <brief> [extra args]
   HOME="$heavy_home" WORKER_PLACEMENT_RECENT_FILE="$tmp/recent-2068.json" FLEET_LOAD_SCRIPT="$tmp/load-two.sh" \
     FLEET_WATCH_CONFIG="$tmp/two.json" python3 "$py" pick --spec "$1" --json "${@:2}" 2>"$tmp/two.err"
 }
-printf 'Worker role: qa-sdet\n\nBoot the iOS simulator: xcrun simctl boot ABCD, then verify.\n' >"$tmp/sim-brief.md"
-printf 'Worker role: qa-sdet\n\nStart the Android emulator with an avd and verify.\n' >"$tmp/emu-brief.md"
-printf 'Worker role: fullstack-dev\n\nRun next build before you push.\n' >"$tmp/nextbuild-brief.md"
+printf 'Worker role: qa-sdet\nHeavy: yes\n\nBoot the iOS simulator: xcrun simctl boot ABCD, then verify.\n' >"$tmp/sim-brief.md"
+printf 'Worker role: qa-sdet\nHeavy: yes\n\nStart the Android emulator with an avd and verify.\n' >"$tmp/emu-brief.md"
+printf 'Worker role: fullstack-dev\nHeavy: yes\n\nRun next build before you push.\n' >"$tmp/nextbuild-brief.md"
 for brief in heavy-brief sim-brief emu-brief nextbuild-brief tsc-brief; do
   out=$(two_pick "$tmp/$brief.md") || fail "$brief must move off the host a head checks run holds: $out"
   [ "$(jq -r '.host' <<<"$out")" = host-b ] || fail "$brief must not share host-a with head checks: $out"

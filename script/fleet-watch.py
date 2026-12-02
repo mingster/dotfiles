@@ -5472,13 +5472,14 @@ def issue_scan_has_acceptance(text):
 
 def issue_scan_brief_text(issue):
     """The newest comment with acceptance criteria (the triage Agent Brief), else the body.
-    A `Setup: none` line in the issue body is kept when the chosen comment lacks it."""
+    A `Setup: none` or `Heavy: yes` line in the issue body is kept when the chosen comment lacks it (#2292)."""
     body = issue.get('body') or ''
     comments = [entry.get('body') or '' for entry in (issue.get('comments') or []) if isinstance(entry, dict)]
     for text in reversed(comments):
         if issue_scan_has_acceptance(text):
-            if re.search(r'^Setup: none', body, re.M) and not re.search(r'^Setup: none', text, re.M):
-                return text.rstrip() + '\n\nSetup: none'
+            for pattern, line in ((r'^Setup: none', 'Setup: none'), (r'^Heavy:\s*yes\b', 'Heavy: yes')):
+                if re.search(pattern, body, re.M | re.I) and not re.search(pattern, text, re.M | re.I):
+                    text = text.rstrip() + '\n\n' + line
             return text
     return body
 
