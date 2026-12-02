@@ -48,6 +48,20 @@ worktree_present_after_remove() { # <path>
 
 # Orca worker-list rows may name the worktree in .workspace or only in .projection.workspace.id (both "id::path").
 jq_worker_row_path_expr() { printf '%s' '((.workspace // .projection.workspace.id // "") | split("::")[1] // "")'; }
+# One "dispatch ended" test for every wrap-up and sweep step. Prints jq defs: live_of (the three liveness shapes) and ended.
+# A sleeping worker is not ended (it may wait for an ask reply); settled and exited are.
+jq_dispatch_ended_def() {
+  printf '%s' 'def live_of:
+    if (.liveness | type) == "string" then .liveness
+    elif (.projection.liveness | type) == "string" then .projection.liveness
+    elif (.projection.liveness | type) == "object" then (.projection.liveness.verdict // .projection.liveness.state // "")
+    else "" end;
+  def ended:
+    ((.dispatchStatus // .state // .dispatch.status // "") as $s | ["succeeded","completed","failed","cancelled","released","stopped"] | index($s) != null)
+    or .stage == "released" or .terminalState == "released"
+    or (live_of == "exited" or live_of == "settled");
+  '
+}
 jq_worker_row_path_finish_expr() { printf '%s' '((.workspace // .worktreeId // .projection.workspace.id // "") | split("::")[1] // "")'; }
 
 # --scheduled: one round on this host. Lock, orca lookup, Orca check, load check, then --apply on every git repo Orca lists.
@@ -1298,18 +1312,14 @@ close_finished_terminals() {
       mv "$tmp/h-terminals-rich" "$tmp/h-terminals"
     fi
   fi
-  jq -r -s --slurpfile terms "$tmp/h-terminals" --rawfile coordinators "$tmp/h-coordinators" --arg own "${ORCA_TERMINAL_HANDLE:-}" --arg scheduled "${WRAP_UP_SCHEDULED_CHILD:-}" --arg idle_ms "${WRAP_UP_IDLE_SHELL_MS:-3600000}" --arg main "$main_path" --arg local "${env:-}" --rawfile gone "$tmp/h-gone" '
-    def live_of:
-      if (.liveness | type) == "string" then .liveness
-      elif (.projection.liveness | type) == "string" then .projection.liveness
-      elif (.projection.liveness | type) == "object" then (.projection.liveness.verdict // .projection.liveness.state // "")
-      else "" end;
+  jq -r -s --slurpfile terms "$tmp/h-terminals" --rawfile coordinators "$tmp/h-coordinators" --arg own "${ORCA_TERMINAL_HANDLE:-}" --arg scheduled "${WRAP_UP_SCHEDULED_CHILD:-}" --arg idle_ms "${WRAP_UP_IDLE_SHELL_MS:-3600000}" --arg main "$main_path" --arg local "${env:-}" --rawfile gone "$tmp/h-gone" "$(jq_dispatch_ended_def)"'
     def outcome_of: (.outcome // .projection.outcome // "");
     def settled:
-      ((.dispatchStatus // .state // "") as $s | ["succeeded","completed","failed","cancelled","released","stopped","done"] | index($s))
+      ((.dispatchStatus // .state // "") == "done")
       or ((outcome_of) as $o | ["worker_done","succeeded","completed","failed","cancelled","stopped","done"] | index($o))
       or (.stage == "released" or .stage == "process_stopped")
       or ((.terminalState // "") as $t | ["released","release_unknown","gone","missing","closed"] | index($t))
+      or ended
       or (live_of == "exited" or live_of == "sleep");
     def at_prompt:
       def vis: gsub("^[[:space:]]+|[[:space:]]+$"; "");
@@ -1432,25 +1442,26 @@ release_finished_workers() {
     fi
     printf 'Release worker %s (%s, %s)\n' "$id" "$label" "$why"
     if [ "$apply" -eq 1 ]; then
-      if ! receipt=$("$orca" orchestration worker-release --dispatch "$id" ${env:+--environment "$env"} --json 2>/dev/null) \
-        && ! jq -e '.ok == true' <<< "$receipt" >/dev/null 2>&1; then
+      receipt=$("$orca" orchestration worker-release --dispatch "$id" ${env:+--environment "$env"} --json 2>/dev/null) || :
+      if ! jq -e '.ok == true' <<< "$receipt" >/dev/null 2>&1; then
         echo "Warning: releasing $id on $label failed." >&2; fail_item "release $id ($label)" 'worker-release failed'; continue
       fi
     fi
     released_count=$((released_count+1))
-  done < <(jq -r -s --rawfile coordinators "$tmp/h-coordinators" --arg own "${ORCA_TERMINAL_HANDLE:-}" '
+  done < <(jq -r -s --rawfile coordinators "$tmp/h-coordinators" --arg own "${ORCA_TERMINAL_HANDLE:-}" "$(jq_dispatch_ended_def)"'
     def state: (.state // .dispatchStatus // "");
     def handle: (.agentTerminalHandle // (.terminal | strings) // "");
-    [.[] | .env as $env | .row | state as $st | handle as $h | (.liveness // "") as $live
+    [.[] | .env as $env | .row | state as $st | handle as $h | live_of as $live
       | (.outcome // .projection.outcome // "") as $out
       | select((.dispatchId // "") != "")
       | select(.terminalState != "released" and .terminalState != "retained" and .stage != "released")
       | select($h != "" or .terminalState != null)
       | (if (["succeeded","stopped","failed"] | index($st)) != null then "state " + $st
-         elif (["exited","sleep"] | index($live)) != null then "liveness " + $live
+         elif (["exited","sleep","settled"] | index($live)) != null then "liveness " + $live
          elif (["worker_done","completed","done"] | index($out)) != null then "outcome " + $out
+         elif ended then "state " + $st
          else empty end) as $why
-      | select(((["ready","in_progress"] | index($st)) != null and $live == "live" and ($out == "" or $out == "in_progress")) | not)
+      | select(((["ready","in_progress"] | index($st)) != null and $live == "live" and ($out == "" or $out == "in_progress") and (ended | not)) | not)
       | select($h == "" or ($h != $own and (($coordinators | split("\n")) | index($h) | not)))
       | (if .terminalState == "release_unknown" then "no-action" else $why end) as $act
       | [(if $env == "" then "-" else $env end), .dispatchId, $act]]
@@ -1508,8 +1519,8 @@ if command -v "$orca_bin" >/dev/null 2>&1; then
         fi
         if "$orca" orchestration worker-show --dispatch "$dispatch" --json > "$tmp/show"; then
           # Any dispatch still live on this host may hold a temp browser; its output names no run, so do not guess from words.
-          [ -z "$(jq -c 'select(.result | ((.state // .dispatch.status) as $s | ["succeeded","completed","failed","cancelled","released","stopped"] | index($s)) or .stage == "released" or .terminalState == "released" or .liveness == "exited" | not)' "$tmp/show")" ] || dispatch_run=1
-          jq -r 'select(.result | ((.state // .dispatch.status) as $s | ["succeeded","completed","failed","cancelled","released","stopped"] | index($s)) or .stage == "released" or .terminalState == "released" or .liveness == "exited" | not) | .result | (.terminal | objects | (.cwd // .worktreePath // empty)), ((.workspace // .worker.worktreeId // .projection.workspace.id // "") | split("::")[1] // empty)' "$tmp/show" >> "$tmp/active"
+          [ -z "$(jq -c "$(jq_dispatch_ended_def)"'select(.result | ended | not)' "$tmp/show")" ] || dispatch_run=1
+          jq -r "$(jq_dispatch_ended_def)"'select(.result | ended | not) | .result | (.terminal | objects | (.cwd // .worktreePath // empty)), ((.workspace // .worker.worktreeId // .projection.workspace.id // "") | split("::")[1] // empty)' "$tmp/show" >> "$tmp/active"
         elif [ "$status" = pending ]; then
           # Never started: no worker and no worktree, so worker-show has nothing to return.
           echo "Warning: worker-show failed for pending dispatch $dispatch; skipped." >&2
@@ -1527,7 +1538,7 @@ if command -v "$orca_bin" >/dev/null 2>&1; then
           echo "Warning: worker-show failed for $dispatch; retaining all worktrees." >&2; fail_item "dispatch $dispatch" 'worker-show failed; all worktrees kept'
           echo '*' >> "$tmp/active"
         fi
-      done < <(jq -r '.result.workers[]? | select(((.dispatchStatus // .state) as $s | ["succeeded","completed","failed","cancelled","released","stopped"] | index($s)) or .stage == "released" or .terminalState == "released" or .liveness == "exited" | not) | . as $row | ($row | '"$(jq_worker_row_path_expr)"') as $p | [$row.dispatchId // empty, $row.dispatchStatus // $row.state // "", (if ($row.terminal // "") != "" or ($p | length > 0) then "owned" else "free" end), $p] | @tsv' "$tmp/workers")
+      done < <(jq -r "$(jq_dispatch_ended_def)"'.result.workers[]? | select(ended | not) | . as $row | ($row | '"$(jq_worker_row_path_expr)"') as $p | [$row.dispatchId // empty, $row.dispatchStatus // $row.state // "", (if ($row.terminal // "") != "" or ($p | length > 0) then "owned" else "free" end), $p] | @tsv' "$tmp/workers")
       if ! cursor=$(next_page_cursor "$tmp/workers") || grep -Fxq -- "$cursor" "$tmp/w-cursors"; then
         echo 'Warning: worker-list paging incomplete; retaining all worktrees.' >&2; fail_item 'worktrees' 'worker-list paging incomplete; all kept'
         echo '*' >> "$tmp/active"; break
@@ -1537,7 +1548,7 @@ if command -v "$orca_bin" >/dev/null 2>&1; then
     done
     inventory_read=1
     # Discard terminals positively owned only by settled dispatches. Unknown owners stay safe.
-    jq -s '[.[].result.workers[] | .agentTerminalHandle //= (.terminal | strings)] | group_by(.agentTerminalHandle) | map(select(all(.[]; ((.dispatchStatus // .state) as $s | ["succeeded","completed","failed","cancelled","released","stopped"] | index($s)) or .stage == "released" or .terminalState == "released" or .liveness == "exited")) | .[0].agentTerminalHandle) | map(select(. != null))' "$tmp/worker-pages" > "$tmp/ended-handles"
+    jq -s "$(jq_dispatch_ended_def)"'[.[].result.workers[] | .agentTerminalHandle //= (.terminal | strings)] | group_by(.agentTerminalHandle) | map(select(all(.[]; ended)) | .[0].agentTerminalHandle) | map(select(. != null))' "$tmp/worker-pages" > "$tmp/ended-handles"
     # A preview leaves the terminals it plans to close open; apply has closed them, so count them as gone in both.
     jq -R . "$tmp/closing" | jq -s . > "$tmp/closing-handles"
     jq -r --slurpfile ended "$tmp/ended-handles" --slurpfile closing "$tmp/closing-handles" '.result.terminals[] | select(.handle as $h | ($ended[0] | index($h) | not) and ($closing[0] | index($h) | not)) | .cwd // .worktreePath // empty' "$tmp/terminals" >> "$tmp/active"

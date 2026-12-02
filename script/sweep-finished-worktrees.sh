@@ -117,9 +117,9 @@ sweep_finished_worktrees() {
     echo 'Finished worktree sweep skipped: cannot read the worktree list'; fail_item 'finished worktrees' 'worktree list unreadable; all kept'; return 0
   fi
   # Worktrees an unsettled dispatch names, by its workspace or by its terminal's location.
-  if ! jq -r --slurpfile t "$tmp/sweep-terminals" '
+  if ! jq -r --slurpfile t "$tmp/sweep-terminals" "$(jq_dispatch_ended_def)"'
       ([$t[0].result.terminals[] | select((.handle // "") != "") | {key: (.handle // ""), value: (.cwd // .worktreePath // "")}] | from_entries) as $cwd
-      | .result.workers[]? | select(((.dispatchStatus // .state) as $s | ["succeeded","completed","failed","cancelled","released","stopped"] | index($s)) or .stage == "released" or .terminalState == "released" or .liveness == "exited" | not)
+      | .result.workers[]? | select(ended | not)
       | ('"$(jq_worker_row_path_expr)"'), ($cwd[(.terminal | strings) // ""] // "") | select(. != "")' "$tmp/worker-pages" > "$tmp/sweep-dispatch-raw" 2>/dev/null; then
     echo 'Finished worktree sweep skipped: cannot read the dispatch list'; fail_item 'finished worktrees' 'dispatch list unreadable; all kept'; return 0
   fi
