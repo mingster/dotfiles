@@ -290,10 +290,42 @@ check "--apply runs bootstrap-asdf-tools" "$(grep -q '^bootstrap-asdf-tools' "$a
 check "--apply runs bun upgrade" "$(grep -q '^bun upgrade' "$apply_log"; echo $?)"
 check "--apply runs claude update" "$(grep -q '^claude update' "$apply_log"; echo $?)"
 check "--apply runs agent update" "$(grep -q '^agent update' "$apply_log"; echo $?)"
-check "--apply runs agy update" "$(grep -q '^agy update' "$apply_log"; echo $?)"
+check "--apply does not run agy update (#2323)" "$(grep -q '^agy update' "$apply_log"; echo $((1 - $?)))"
 check "--apply runs orca skills install --all" "$(grep -q '^orca skills install --all' "$apply_log"; echo $?)"
 check "--apply skips the Orca upgrade on a coordinator with live agents" \
   "$(echo "$apply_out" | grep -q 'coord-a apply: orca upgrade skipped, live agents: claude'; echo $?)"
+
+# 2323: --update-agy updates agy, probes the host, and names a signed out host in one notice
+: > "$apply_log"
+cat > "$tmp/fake-orca" <<EOS
+#!/usr/bin/env bash
+echo "orca \$*" >> "$apply_log"
+case "\$*" in
+  *"worktree list"*) echo '{"result":{"worktrees":[{"path":"/w","isMainWorktree":true}]}}' ;;
+  *"terminal create"*) echo '{"result":{"terminal":{"handle":"t1"}}}' ;;
+  *"terminal read"*) cat "$tmp/probe-screen" ;;
+  *) echo '{}' ;;
+esac
+EOS
+chmod +x "$tmp/fake-orca"
+mkdir -p "$tmp/real-py"; ln -sf "$(PATH=/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin command -v python3)" "$tmp/real-py/python3" # the probe parses with the real python3, not the fake tool
+run_update_agy() { # <screen text>
+  printf '%s\n' "$1" > "$tmp/probe-screen"; rm -f "$tmp/agy-state.json"
+  PATH="$tmp/real-py:$fake_bin:/usr/bin:/bin" FLEET_TOOLCHAIN_PATH="$fake_bin:/usr/bin:/bin" DOTFILES_DIR="$fake_dotfiles" \
+    FLEET_PULL_CONFIG="$tmp/fleet-local-only.json" ORCA_CLI_COMMAND="$tmp/fake-orca" AGY_UNAVAILABLE_STATE="$tmp/agy-state.json" \
+    FLEET_TOOLCHAIN_VERSIONS="{\"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\"}}" \
+    "$fake_dotfiles/script/fleet-toolchain-check.sh" --update-agy 2>&1
+}
+cp "$here/agy-signin.py" "$fake_dotfiles/script/"
+out_in=$(run_update_agy 'gemini-3.5-flash  Gemini 3.5 Flash')
+check "--update-agy runs agy update" "$(grep -q '^agy update' "$apply_log"; echo $?)"
+check "--update-agy probes agy models in an Orca terminal" "$(grep 'terminal create' "$apply_log" | grep -q 'agy.* models'; echo $?)"
+check "--update-agy says nothing when the host is still signed in" "$([ -z "$out_in" ]; echo $?)"
+out_out=$(run_update_agy 'Please sign in to view available models')
+check "--update-agy names the signed out host in one notice" "$([ "$(echo "$out_out" | grep -c 'signed agy out on: coord-a')" = 1 ]; echo $?)"
+check "--update-agy marks the signed out host unavailable" "$(grep -q coord-a "$tmp/agy-state.json"; echo $?)"
+out_unk=$(run_update_agy 'something else')
+check "--update-agy reports an unknown probe result" "$(echo "$out_unk" | grep -q 'sign-in state unknown'; echo $?)"
 
 # 842: --apply prints a failing command, swaps Apple jq for Homebrew jq,
 # and moves a peer below the coordinator to the coordinator's claude and bun, never past it

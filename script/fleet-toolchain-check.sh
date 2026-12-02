@@ -6,18 +6,21 @@
 # claude, agent, agy or grok process, because the upgrade restarts Orca; a busy host is reported as skipped.
 # --apply also installs the coordinator's Node on a peer below it (bootstrap-asdf-tools --pin), whatever the peer's own pin file says.
 # --apply also runs `orca skills install --all` on each host, which installs and updates the bundled Orca skills.
-# Usage: fleet-toolchain-check.sh [--apply] [--drift]
+# --apply never updates agy (#2323): a new agy binary loses the macOS keychain sign-in, and agy has no file credential store to
+# switch to. --update-agy updates agy on each host, then probes each with `agy models` in an Orca terminal (an ssh probe says
+# signed out on a signed in host), marks a signed out host agy-unavailable and prints one notice naming the hosts to sign in.
+# Usage: fleet-toolchain-check.sh [--apply] [--drift] [--update-agy]
 # --drift adds the install drift report below (the size scan runs on every host). Only the wrap-up fleet round passes it; elon-startup.sh does not, because any output there counts as a problem.
 # A host with a regression runtime.conf and no E2E_SHARD line fails the check, because the regression fleet skips it.
 # Config: FLEET_PULL_CONFIG or fleet-pull.config.json (same hosts as fleet-pull).
 # Install drift (#2221): per host node_modules, free disk and drift lines; an issue in FLEET_ISSUE_REPO (default WRAP_UP_ISSUE_REPO, private only) over FLEET_NM_LIMIT_GB (40) or under FLEET_FREE_MIN_GB (50). Reports only, deletes nothing.
 # Tests: FLEET_ORCA_APP (Orca.app path), FLEET_TOOLCHAIN_RUN, FLEET_TOOLCHAIN_LATEST_{ORCA,BUN,NODE,PYTHON3}, FLEET_TOOLCHAIN_NODE_INDEX (path), FLEET_TOOLCHAIN_VERSIONS (json; a host may carry "drift": ["drift_nm_kb 123", ...]).
 set -u
-usage='Usage: fleet-toolchain-check.sh [--apply] [--drift]'
+usage='Usage: fleet-toolchain-check.sh [--apply] [--drift] [--update-agy]'
 case "${1:-}" in -h | --help) [ $# -eq 1 ] && { echo "$usage"; exit 0; } ;; esac
-apply=0 drift=0
+apply=0 drift=0 update_agy=0
 for a in "$@"; do
-  case "$a" in --apply) apply=1 ;; --drift) drift=1 ;; *) echo "$usage" >&2; exit 2 ;; esac
+  case "$a" in --apply) apply=1 ;; --drift) drift=1 ;; --update-agy) update_agy=1 ;; *) echo "$usage" >&2; exit 2 ;; esac
 done
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=script/lib/find-orca-dir.sh disable=SC1091
@@ -411,7 +414,6 @@ if command -v agent >/dev/null 2>&1; then
 elif command -v cursor-agent >/dev/null 2>&1; then
   try "cursor-agent update" env AGENT_CLI_CREDENTIAL_STORE=file cursor-agent update
 fi
-command -v agy >/dev/null 2>&1 && try "agy update" "$dot/bin/agy" update
 $(cat "$here/lib/app-path.sh")
 orca_app="\${FLEET_ORCA_APP:-\$(app_path Orca.app)}"
 orca_mac() { # <version>: replace Orca.app from the release zip, putting the old one back on failure, and reopen it
@@ -513,6 +515,67 @@ if [ "$apply" -eq 1 ]; then
       rc=1
     fi
   done
+fi
+
+# agy update, only on request (#2323): the update drops the keychain sign-in, so each host is probed right after it.
+agy_update_shell() { # <dotfiles path on the target>
+  cat <<EOS
+[ -n "\${ZSH_VERSION:-}" ] && emulate -L sh
+export PATH="\${FLEET_TOOLCHAIN_PATH:-\$HOME/.local/bin:\$HOME/.bun/bin:\${ASDF_DATA_DIR:-\$HOME/.asdf}/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\$PATH}"
+command -v agy >/dev/null 2>&1 || { echo __agy_none__; exit 0; }
+if err=\$("$1/bin/agy" update 2>&1); then echo __agy_updated__; else echo "__agy_failed__ \$(printf '%s\n' "\$err" | sed '/^[[:space:]]*\$/d' | tail -1)"; fi
+true
+EOS
+}
+
+agy_probe() { # <host>: print in, out or nothing (no proof), from `agy models` in an Orca terminal on the host
+  local h=$1 orca=${ORCA_CLI_COMMAND:-orca} env_args=() wt term out
+  same_host "$h" "$me" || env_args=(--environment "$h")
+  wt=$("$orca" worktree list ${env_args[@]+"${env_args[@]}"} --json 2>/dev/null | python3 -c '
+import json, sys
+rows = [r for r in json.load(sys.stdin)["result"]["worktrees"] if not r.get("isArchived") and r.get("path")]
+rows.sort(key=lambda r: not r.get("isMainWorktree"))
+print("path:" + rows[0]["path"] if rows else "")' 2>/dev/null) || wt=
+  [ -n "$wt" ] || return 0
+  term=$("$orca" terminal create ${env_args[@]+"${env_args[@]}"} --worktree "$wt" --title agy-update-probe \
+    --command '"$HOME/dotfiles/bin/agy" models; exit' --json 2>/dev/null |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["result"]["terminal"]["handle"])' 2>/dev/null) || term=
+  [ -n "$term" ] || return 0
+  "$orca" terminal wait ${env_args[@]+"${env_args[@]}"} --terminal "$term" --for exit --timeout-ms 12000 --json >/dev/null 2>&1 || true
+  out=$("$orca" terminal read ${env_args[@]+"${env_args[@]}"} --terminal "$term" --screen --json 2>/dev/null |
+    python3 "$here/agy-signin.py" probe-result 2>/dev/null) || out=
+  "$orca" terminal close ${env_args[@]+"${env_args[@]}"} --terminal "$term" --json >/dev/null 2>&1 || true
+  printf '%s\n' "$out"
+}
+
+if [ "$update_agy" -eq 1 ]; then
+  signed_out=""
+  for h in $hosts; do
+    [ -n "$h" ] || continue
+    [ "$(host_tool_state "$h" agy)" = "missing" ] && continue
+    [ "$(host_tool_state "$h" git)" = "unreachable" ] && continue
+    dot=$dotfiles
+    if ! same_host "$h" "$me"; then
+      case "$dotfiles" in "$HOME"/*) dot="\$HOME${dotfiles#"$HOME"}" ;; esac
+    fi
+    script=$(agy_update_shell "$dot")
+    if same_host "$h" "$me"; then out=$(bash -c "$script" 2>&1) || out="__agy_failed__ exit $?"
+    else out=$("$run" -o BatchMode=yes -o ConnectTimeout=8 "$h" "$script" 2>&1) || out="__agy_failed__ ssh exit $?"; fi
+    case "$out" in
+      *__agy_failed__*) echo "fleet-toolchain-check: $h agy update failed: $(printf '%s\n' "$out" | sed -n 's/.*__agy_failed__ //p' | tail -1)"; rc=1; continue ;;
+      *__agy_updated__*) ;;
+      *) continue ;;
+    esac
+    case "$(agy_probe "$h")" in
+      in) python3 "$here/agy-signin.py" clear "$h" ;;
+      out) python3 "$here/agy-signin.py" mark "$h" >/dev/null 2>&1 || true; signed_out="$signed_out $h" ;;
+      *) echo "fleet-toolchain-check: $h agy updated, sign-in state unknown (probe gave no answer); run: bash $dotfiles/script/agy-signin-host.sh $h"; rc=1 ;;
+    esac
+  done
+  if [ -n "$signed_out" ]; then
+    echo "fleet-toolchain-check: agy update signed agy out on:$signed_out. Sign in on each: bash $dotfiles/script/agy-signin-host.sh <host>"
+    rc=1
+  fi
 fi
 
 exit "$rc"
