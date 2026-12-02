@@ -11406,7 +11406,7 @@ def _issue_scan_pass(
                         '--add-label', 'ready-for-agent', '--remove-label', ISSUE_CLAIM_LABEL]) == 0:
                     restart_started(repo, number, 'orphaned')
 
-    # Lint sweep (#2310): a queued body fix whose issue was not on this pass's ready list (relabeled, held or claimed)
+    # Lint sweep (#2310): a queued body fix whose issue was not linted at ready time this pass (relabeled, held or claimed)
     # is fetched once, so a body fixed or closed outside ready-for-agent still leaves the queue.
     for repo in ready_numbers:
         for key in list((state.get('issue_scan_lint_fix') or {}).get(repo) or {}):
