@@ -1,0 +1,1 @@
+update.sh (mac and arch) leaves Orca, agy and brew bun to fleet-toolchain-check.sh: no Orca upgrade or restart, no antigravity cask upgrade, and a cask is reinstalled only when it is still outdated after the upgrade (#2327).
