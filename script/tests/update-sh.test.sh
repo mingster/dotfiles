@@ -27,6 +27,7 @@ case "$1 $2" in
   "outdated --cask")
     [ -z "$FAIL_OUTDATED" ] || exit 1
     if [ -f "$STATE/cask-upgraded" ]; then
+      [ -z "$FAIL_RELIST" ] || exit 1
       [ -z "$STILL_OUTDATED" ] || echo iterm2
     else
       printf 'orca\nstablyai/orca/orca\nantigravity\nantigravity-ide\niterm2\n'
@@ -71,6 +72,12 @@ check "6 mac makes no brew upgrade when outdated fails" "$(no grep -q '^brew upg
 check "6 mac reports the formula listing failure" "$(ok grep -qx 'update.sh: brew outdated --formula failed; no formulae upgraded' "$err")"
 check "6 mac reports the cask listing failure" "$(ok grep -qx 'update.sh: brew outdated --cask failed; no casks upgraded' "$err")"
 check "6 mac still runs softwareupdate" "$(ok grep -qx 'softwareupdate --all --install --force' "$CALLS")"
+
+run mac FAIL_RELIST=1
+check "6b mac reports a failed listing after the upgrade" \
+  "$(ok grep -qx 'update.sh: brew outdated --cask failed after the upgrade; no casks reinstalled' "$err")"
+check "6b mac reinstalls nothing when that listing fails" "$(no grep -q '^brew install --cask' "$CALLS")"
+check "6b mac still runs softwareupdate" "$(ok grep -qx 'softwareupdate --all --install --force' "$CALLS")"
 
 run arch -- --noconfirm
 check "7 arch runs yay with Orca ignored" "$([ "$(grep '^yay' "$CALLS")" = "yay -Syu --ignore stably-orca-bin --noconfirm" ] && echo 0 || echo 1)"

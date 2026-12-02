@@ -36,7 +36,11 @@ casks=$(printf '%s\n' "$casks" | skip_toolchain)
 # appdir, or an app moved by hand) fails to upgrade with "App source is
 # not there". List again after the upgrade and reinstall each one still outdated over the app
 # where it really is.
-still=$(brew outdated --cask --greedy --quiet | skip_toolchain)
+still=$(brew outdated --cask --greedy --quiet) || {
+  echo "update.sh: brew outdated --cask failed after the upgrade; no casks reinstalled" >&2
+  still=
+}
+still=$(printf '%s\n' "$still" | skip_toolchain)
 for cask in $still; do
   app=$(brew info --cask --json=v2 "$cask" | jq -r '[.casks[0].artifacts[] | select(.app) | .app[0] | strings][0] // empty')
   [ -n "$app" ] || continue
