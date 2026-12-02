@@ -10,6 +10,7 @@ FLEET_WATCH_STATE, else ~/.local/state/agent-team/fleet-watch.state.json (as ins
 repo. A check whose input cannot be read prints a NOT CHECKED action, never OK.
 """
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -746,7 +747,35 @@ def check_heavy(snap):
     return out
 
 
-CHECKS = (check_fleet_watch, check_m6, check_watch, check_asks, check_m1, check_m2, check_m7, check_m5,
+def check_lint_fix(snap):
+    """W5: one top level line per issue whose brief-lint failed, naming the missing part (#2310).
+
+    fleet-watch records issue_scan_lint_fix once per issue body change and starts no worker for it. The coordinator
+    starts an architect-pm job to fix the issue body. The line stays while the issue is open, ready-for-agent or needs-triage."""
+    if isinstance(snap['state'], Unreadable):
+        return []
+    book = snap['state'].get('issue_scan_lint_fix')
+    if not isinstance(book, dict):
+        return []
+    out = []
+    for repo, entry in snap['repos'].items():
+        recorded = book.get(repo) if isinstance(book.get(repo), dict) else {}
+        if isinstance(entry['issues'], Unreadable):
+            continue
+        for issue in entry['issues']:
+            n = issue['number']
+            row = recorded.get(str(n))
+            if not isinstance(row, dict) or not label_names(issue) & {'ready-for-agent', 'needs-triage'}:
+                continue
+            raw = hashlib.sha256((issue.get('body') or '').encode('utf-8')).hexdigest()
+            if row.get('raw') and row['raw'] != raw:
+                continue  # the body changed since the failure was recorded; fleet-watch lints it again when it is ready
+            out.append('[W5] %s#%d fails brief-lint: missing %s; start an architect-pm job to fix the issue body (it is commented on the issue)'
+                       % (repo, n, ' and '.join(row.get('missing') or ['unknown'])))
+    return out
+
+
+CHECKS = (check_fleet_watch, check_m6, check_watch, check_asks, check_lint_fix, check_m1, check_m2, check_m7, check_m5,
           check_m4, check_m8, check_m3, check_heavy, check_supply, check_queues)
 
 

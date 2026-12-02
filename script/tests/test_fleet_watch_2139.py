@@ -1,4 +1,4 @@
-"""#2139: a verifier brief for a PR whose diff sits only under ios/ carries `Simulator: yes`; any other PR does not."""
+"""#2139, #2310: a verifier brief for a PR with any file under ios/ or android/ carries `Simulator: yes`; any other PR does not."""
 import importlib.util
 import sys
 import unittest
@@ -24,11 +24,15 @@ def brief(paths, kind='verifier'):
 
 
 class SimulatorMarker(unittest.TestCase):
-    def test_ios_only_diff_marks_the_verifier_brief(self):
+    def test_native_only_diff_marks_the_verifier_brief(self):
         self.assertIn('\nSimulator: yes\n', brief(['ios/App/Foo.swift', 'ios/App.xcodeproj/project.pbxproj']))
 
-    def test_mixed_or_other_diff_does_not(self):
-        self.assertNotIn('Simulator: yes', brief(['ios/App/Foo.swift', 'web/a.ts']))
+    def test_mixed_or_android_diff_marks_it_too(self):
+        self.assertIn('\nSimulator: yes\n', brief(['ios/App/Foo.swift', 'web/a.ts']))
+        self.assertIn('\nSimulator: yes\n', brief(['web/a.ts', 'android/app/build.gradle']))
+
+    def test_other_diff_does_not(self):
+        self.assertNotIn('Simulator: yes', brief(['web/ios/a.ts', 'web/a.ts']))
         self.assertNotIn('Simulator: yes', brief(['web/a.ts']))
         self.assertNotIn('Simulator: yes', brief([]))
 

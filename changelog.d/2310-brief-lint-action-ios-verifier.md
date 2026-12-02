@@ -1,0 +1,1 @@
+fleet-watch lints a ready issue when it first sees it and comments the missing parts, elon-tick prints each lint failure as its own `ACTION [W5]` line, and a verifier for a PR with any file under `ios/` or `android/` is held for an `ios_hosts` host (#2310).
