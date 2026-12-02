@@ -1,0 +1,1 @@
+Fixed: a free seat now starts a triage worker for needs-triage issues the last triage start never saw, instead of waiting out the 2 hour interval. The coordinator guide no longer says free seats stay empty (#2321).

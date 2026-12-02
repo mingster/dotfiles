@@ -6913,6 +6913,18 @@ def triage_backlog_unchanged(backlog, last):
     return True
 
 
+def triage_backlog_has_new(backlog, last):
+    """True when the backlog holds an issue number the last triage start did not see (#2321).
+
+    A missing or unreadable earlier snapshot cannot prove the backlog was seen, so a per issue backlog counts as new."""
+    if not isinstance(backlog, dict) or not backlog:
+        return False
+    try:
+        return bool({int(n) for n in backlog} - {int(n) for n in last['issues']})
+    except (KeyError, TypeError, ValueError):
+        return True
+
+
 def build_triage_command(config, repo, agent, model):
     scan = config['issue_scan']
     root = _issue_scan_repo_root(config, repo)
@@ -7107,7 +7119,7 @@ def issue_scan_try_triage(
     config, state, now, repos, host, admission, extra_starts, workers,
     start_worker, list_backlog=None, pick_fn=None, persist_state=None, notices=None,
 ):
-    """Idle seats and no ready issue: start one architect-pm triage worker per repo, at most once per interval.
+    """Idle seats and no ready issue: start one architect-pm triage worker per repo. It starts when unseen needs-triage issues appear, else once per interval.
 
     With work_order.min_active set and fewer workers active than that, the interval is skipped and the
     coordinator gets one status line (#1281)."""
@@ -7132,10 +7144,19 @@ def issue_scan_try_triage(
             recent = now - float(last_starts.get(repo)) < interval
         except (TypeError, ValueError):
             recent = False
+        backlog = None
         if recent and not urgent:
-            log_bits.append('triage_skip_recent')
-            continue
-        backlog = (list_backlog or fetch_triage_backlog)(repo)
+            # The interval holds for a backlog the last start already saw; an issue it never saw is new work for
+            # the free seat, so it does not wait out the interval (#2321).
+            backlog = (list_backlog or fetch_triage_backlog)(repo)
+            if backlog is None:
+                log_bits.append('triage_list_failed')
+                continue
+            if not triage_backlog_has_new(backlog, last_seen.get(repo)):
+                log_bits.append('triage_skip_recent')
+                continue
+        if backlog is None:
+            backlog = (list_backlog or fetch_triage_backlog)(repo)
         if backlog is None:
             log_bits.append('triage_list_failed')
             continue
