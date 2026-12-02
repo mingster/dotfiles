@@ -411,7 +411,7 @@ def pr_detail(repo, n):
     return d
 
 
-GATE_SCRIPT = ('. "$1"; shift; for p in "$@"; do if owner_only_path "$p"; then echo owner; '
+GATE_SCRIPT = ('. "$1" || exit 3; declare -F owner_only_path protected_path >/dev/null || exit 3; shift; for p in "$@"; do if owner_only_path "$p"; then echo owner; '
                'elif protected_path "$p"; then echo protected; fi; done')
 
 

@@ -49,6 +49,13 @@ cat > "$work/bin/pgrep" <<'PGREP'
 echo "pgrep $*" >> "$FX/calls"
 [[ -e "$FX/waiter" && "$*" == *"--run run_t"*"--wait"* ]]
 PGREP
+# bash -c (the protected-paths.sh lookup) exits 1 when $FX/gate.fail exists; every other bash is the real one.
+real_bash=$(command -v bash)
+cat > "$work/bin/bash" <<BASH
+#!$real_bash
+[[ \${1:-} == -c && -e "\$FX/gate.fail" ]] && exit 1
+exec "$real_bash" "\$@"
+BASH
 chmod +x "$work/bin/"*
 
 now=$(date +%s)
@@ -481,6 +488,13 @@ for bad in FAIL '{}' 'not json' '{"files":[{}],"isDraft":false,"createdAt":"x"}'
   no_orphan "M1 unreadable detail ${bad:0:40}"
   [[ $out != *"owner sign-off"* ]] || fail "M1 unreadable detail ${bad:0:40}: printed sign-off"
 done
+
+# A failed protected-paths.sh lookup is not "no gated path".
+orphan; view 50 '{"files":[{"path":".claude/hooks/x.sh"}],"isDraft":false,"createdAt":"2026-12-02T01:00:00Z"}'
+touch "$FX/gate.fail"
+expect 'M1 gate lookup fails' "$notchecked"
+no_orphan 'M1 gate lookup fails'
+[[ $out != *"owner sign-off"* ]] || fail 'M1 gate lookup fails: printed sign-off'
 
 # One PR's failed view does not stop the next orphan PR from classifying.
 orphan
