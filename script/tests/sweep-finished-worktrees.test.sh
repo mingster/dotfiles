@@ -88,7 +88,8 @@ git -C "$repo" worktree add -q --detach "$tmp/wt/r1detached" r1
 git -C "$repo" worktree lock "$tmp/wt/r1detached"
 detached_sha=$(git -C "$tmp/wt/r1detached" rev-parse HEAD)
 printf '[{"number":100,"headRefName":"r1","headRefOid":"%s","state":"MERGED"}]\n' "$detached_sha" > "$FAKE_DIR/pr-$detached_sha.json"
-for n in r1 r5git r5file r6 r6idle r6late r6unknown r7 r8 r9 r10dispatch r10agent r11 r11shell r13link r13clone r6nohandle r10own r10cwd lead-idle lead-closefail s1settled s2sleep; do pr "$n" 101 MERGED; done
+# r5git, r5file and r6 have no PR: only without a PR or dispatch does the 72 hour idle rule still decide (#2296).
+for n in r1 r6idle r6late r6unknown r7 r8 r9 r10dispatch r10agent r11 r11shell r13link r13clone r6nohandle r10own r10cwd lead-idle lead-closefail s1settled s2sleep; do pr "$n" 101 MERGED; done
 pr r2 102 CLOSED
 # R3: an open PR wins over an older merged one for the same branch.
 printf '[{"number":90,"headRefName":"r3","headRefOid":"old","state":"MERGED"},{"number":103,"headRefName":"r3","headRefOid":"%s","state":"OPEN"}]\n' \
@@ -164,7 +165,7 @@ has "Remove finished worktree $tmp/wt/r11shell (PR 101 MERGED; closes 1 idle ter
 has "Remove finished worktree $tmp/wt/r6late (PR 101 MERGED)"
 has "Remove finished worktree $tmp/wt/r13link (PR 101 MERGED)"
 has "Remove finished worktree $tmp/wt/r13clone (PR 101 MERGED)"
-has "Remove finished worktree $tmp/wt/s1settled (PR 101 MERGED)"
+has "Remove finished worktree $tmp/wt/s1settled (PR 101 MERGED, dispatch settled)"
 kept s2sleep 'unsettled dispatch'
 # A lead worktree's shell outlives wrap-up's own close step; the sweep closes it.
 has "Remove finished worktree $tmp/wt/lead-idle (PR 101 MERGED; closes 1 idle terminals first)"

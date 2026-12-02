@@ -1,0 +1,1 @@
+wrap-up: the finished worktree sweep removes a worktree at once when its PR is merged or closed or an ended dispatch names it and no PR is open (no 72 hour idle wait); `--finish-worker` runs the same sweep for its repo (#2296).

@@ -958,7 +958,20 @@ case "${1:-}" in
     done
     scheduled_round
     ;;
-  --finish-worker) shift; finish_worker "$@"; exit 0 ;;
+  --finish-worker)
+    shift; fw_args=("$@"); fw_wt=''
+    while [ $# -gt 0 ]; do [ "$1" != --worktree ] || fw_wt=${2:-}; shift; done
+    # The repo is read before finish_worker can delete the worktree.
+    fw_repo=''
+    [ -z "$fw_wt" ] || fw_repo=$(git -C "$fw_wt" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || fw_repo=''
+    ( finish_worker "${fw_args[@]}" ) || exit $?
+    # #2296: the same round the scheduled modes run, for this repo: release every failed or settled dispatch, remove every
+    # settled worktree. A failure here never fails the finish.
+    if [ -n "$fw_repo" ] && [ -z "${WRAP_UP_FINISH_NO_SWEEP:-}" ]; then
+      fw_mode=--apply; [ "${DRY_RUN:-}" != 1 ] || fw_mode=--dry-run
+      bash "$here/wrap-up.sh" --worktrees-only "$fw_mode" --repo "${fw_repo%/.git}" || echo 'wrap-up: the settled worktree round after finish-worker failed; the next wrap-up retries' >&2
+    fi
+    exit 0 ;;
   --branch|--head-sha|--issue|--pr) after_merge "$@"; exit 0 ;;
 esac
 apply=0
