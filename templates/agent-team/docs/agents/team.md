@@ -22,7 +22,7 @@ This file holds only facts and the rule table. GitHub issues and PRs are the sta
 | P2 | Issue with a workaround or limited impact | Normal queue |
 | P3 | Cosmetic or wording issue | Normal queue |
 
-Usage gate: `usage-gate-hook.py` gates every worker start from Claude Code, Cursor and Antigravity (the last two installed by `~/dotfiles/script/setup-cursor.sh` and `setup-antigravity.sh`). A coordinator starting workers from either IDE first confirms its entry is installed, else runs in Claude Code.
+Usage gate: `usage-gate-hook.py` gates every worker start from Claude Code and Antigravity (the latter installed by `~/dotfiles/script/setup-antigravity.sh`). A coordinator starting workers from Antigravity first confirms its entry is installed, else runs in Claude Code.
 
 Before judging engineering reviews or tests, the coordinator reads `~/dotfiles/templates/agent-team/docs/agents/engineering-integration.md`. Release failure classification follows `.agents/skills/deploy/SKILL.md`, Test noise.
 
@@ -122,7 +122,7 @@ A PR check job running past its limit is cancelled and rerun once; a second hang
 
 | Event | Script | Card becomes |
 | --- | --- | --- |
-| Worker started | `script/worker-startup.sh` (`start-cursor-worker.sh`) | `in-progress` |
+| Worker started | `script/worker-startup.sh` | `in-progress` |
 | Worker Finish, before `worker_done` | the worker: `orca worktree set --worktree active --workspace-status in-review` with a PR, `completed` without one | `in-review` or `completed` |
 | The coordinator stops or releases a worker | `worker-pane-close.sh --stop` or `--release` (`--environment <env>` for a remote worker) (a bare `worker-stop` moves no card until the hourly sweep) | `completed` when its PR merged or closed or it has no PR, else unchanged |
 | PR merged | `script/ship.sh` (also through `post-verdict.sh --ship`) | `completed` |

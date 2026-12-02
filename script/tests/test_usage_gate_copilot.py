@@ -167,7 +167,7 @@ class Pick(Gate):
         self.ug.CONFIG, self.ug.COPILOT_BLOCK = self.config, self.block
         self.ug.GROK_BLOCK_FILE = self.env["USAGE_GATE_GROK_FILE"]
         self.ug.antigravity_models = lambda: None
-        self.ug.live_workers = lambda provider: []
+        self.ug.live_workers = lambda provider, *a: []
         presets = os.path.join(os.path.dirname(GATE), "..", ".orca", "presets.json")
         patcher = mock.patch.dict(os.environ, {"FLEET_PULL_CONFIG": self.fleet, "USAGE_GATE_PRESETS": presets,
                                                "USAGE_GATE_PROJECT_PRESETS": ""})
@@ -196,6 +196,49 @@ class Pick(Gate):
         for role in ("fullstack-dev", "fullstack-dev-strong", "architect-pm"):
             data = self.pick(role)
             self.assertNotIn("copilot", [c["provider"] for c in data["candidates"]], role)
+
+
+class ClaudeBuiltVerifier(Pick):
+    """Owner 2026-12-02 (#2300): Antigravity, Grok, Copilot, then a different Claude model. Never Cursor."""
+
+    def setUp(self):
+        super().setUp()
+        with open(self.config) as handle:
+            config = json.load(handle)
+        config["pauses"] = [{"provider": "antigravity", "until": "2999-01-01"}]
+        self.write(self.config, config)
+        claude = {"provider": "claude", "verdict": "allowed", "ceiling": 99, "weekly_used": 10, "reserve": 0}
+        real_run = self.ug.run
+        self.ug.run = lambda provider, *a, **k: claude if provider == "claude" else real_run(provider, *a, **k)
+
+    def picked(self, role):
+        data = self.pick(role, "claude")
+        selected = data["selected"]
+        self.assertNotIn("cursor", [c["provider"] for c in data["candidates"]])
+        return selected, data
+
+    def test_antigravity_and_grok_blocked_picks_copilot(self):
+        for role in ("qa-sdet", "reviewer"):
+            selected, _ = self.picked(role)
+            self.assertEqual((selected["provider"], selected["model"]), ("copilot", "gpt-6-luna"), role)
+
+    def test_copilot_blocked_too_picks_a_different_claude_model(self):
+        self.write(self.block, {"until": time.time() + 3600, "models": {}})
+        for role in ("qa-sdet", "reviewer"):
+            selected, _ = self.picked(role)
+            self.assertEqual(selected["provider"], "claude", role)
+            self.assertTrue(selected["same_family_fallback"], role)
+
+    def test_same_family_fallback_skips_the_builders_model(self):
+        self.write(self.block, {"until": time.time() + 3600, "models": {}})
+        data = self.ug.pick("qa-sdet", "claude", None, None, None, hosts=["bluedevil"], avoid_model="opus")
+        self.assertEqual(data["selected"]["model"], "sonnet")
+
+    def test_grok_free_beats_copilot(self):
+        os.remove(self.env["USAGE_GATE_GROK_FILE"])
+        self.write(self.fleet, {"grok_hosts": ["bluedevil"], "copilot_hosts": HOSTS})
+        selected, _ = self.picked("qa-sdet")
+        self.assertEqual(selected["provider"], "grok")
 
 
 if __name__ == "__main__":

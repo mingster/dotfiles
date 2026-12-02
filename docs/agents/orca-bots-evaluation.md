@@ -86,7 +86,7 @@ Answer each question with a letter (`A`, `B`, or `C`). They are ordered as a pre
 * **B (owner decision 2026-11-20):** Do not adopt Orca bots now; keep all workflows on existing scripts, `fleet-watch.py`, and coordinator terminals.
   * *Cost of B:* Support email intake stays tied to the daily 19:00 batch or manual checks instead of 1 minute domain verified Gmail detection, and owner notifications cannot use a native Slack bot channel.
 * **C:** Replace specialist roles (`fullstack-dev`, `qa-sdet`, `release-manager`, `architect-pm`) and `fleet-watch.py` dispatches with standing Orca bots.
-  * *Cost of C:* Loses multi provider routing (Cursor `grok-4.7-high` and Antigravity `gemini-4-argon-high`), bypasses `usage-gate.py` and `worker-placement.py`, breaks `github.labeled` self action triggers, and moves role instructions out of git audited `.claude/agents/*.md` files into unreviewed local `~/.orca/bots/<name>` folders.
+  * *Cost of C:* Loses multi provider routing (Grok `grok-4.7` and Antigravity `gemini-4-argon-high`), bypasses `usage-gate.py` and `worker-placement.py`, breaks `github.labeled` self action triggers, and moves role instructions out of git audited `.claude/agents/*.md` files into unreviewed local `~/.orca/bots/<name>` folders.
 
 ### Question 2 (prerequisite: Q1 is A): Which workflow should pilot the first Orca bot?
 

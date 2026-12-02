@@ -1,7 +1,7 @@
 # Coordinator operations
 
 Start remote workers through `bash script/start-remote-worker.sh` (or `bash script/worker-startup.sh`)
-with the same arguments as `orca orchestration worker-start`, including `--agent claude|antigravity|grok|cursor` (Cursor is still accepted but is no longer in the provider order).
+with the same arguments as `orca orchestration worker-start`, including `--agent claude|antigravity|grok`.
 Placement is automatic. Pass `--force-host chrome-dev|line-desktop|host-file` when a task needs a specific
 host; the fleet config maps the reason to the host. `--on <environment>` is only a test or debug override
 (the coordinator host is judged by its workload budget, 5 small jobs or 1 heavy job; `--force-host REASON` lifts the 5 small job limit but never the heavy rule). The helper first checks `script/usage-gate.py` for the
@@ -27,7 +27,7 @@ the installers touched. Vendor CLIs under `arch/bin` are ignored to protect
 existing Linux bin-directory symlinks. New setups already copy helper scripts.
 
 `script/setup-check.sh` reports each provider CLI and sign-in file presence
-without reading credentials. It checks the `claude`, `grok` and `agy` CLIs; Cursor is no longer checked. Antigravity
+without reading credentials. It checks the `claude`, `grok` and `agy` CLIs. Antigravity
 uses the system keyring, so its sign-in file status is unavailable; see its
 [official authentication description](https://github.com/google-antigravity/antigravity-cli#authentication).
 File presence does not establish valid sign-in, and absent files can coexist
@@ -75,7 +75,7 @@ Host names, 1-minute load ceilings and roles live in the private fleet-watch con
 - **Load band target:** host caps are a ceiling, never a target. Fill an idle host up to its cap before any host with queued work waits, and keep each active host between `0.4` and `0.7` load per core.
 - **Counted slots:** count PR owners, verifiers, child dispatches and finished committers still holding a pending-push slot.
 - **Heavy job gate (`script/heavy-gate.sh` and `script/heavy-gate.py`):** Playwright and production builds wait on slots (weight 2, at most 2 per host unless calibrated). Full `tsc` uses `--measure` with no slot. Unit tests and lint do not use the gate. Load and free memory rules unchanged; `HEAVY_GATE_CLASS=long` leaves 1 slot free.
-- **Claude reading across hosts (`script/usage-gate.py publish --host <host>`):** the coordinator copies the Claude seven day reading to `~/.claude/state/usage-gate/claude-rate-limits.json` on each named host, so remote hooks enforce the same Claude ceiling (`script/usage-gate.config.json`). Claude is the only provider copied; the Cursor and Antigravity readings stay on the host that took them.
+- **Claude reading across hosts (`script/usage-gate.py publish --host <host>`):** the coordinator copies the Claude seven day reading to `~/.claude/state/usage-gate/claude-rate-limits.json` on each named host, so remote hooks enforce the same Claude ceiling (`script/usage-gate.config.json`). Claude is the only provider copied; the Antigravity readings stay on the host that took them.
 
 ## Taking over the coordinator
 
