@@ -24,7 +24,9 @@ casks=$(printf '%s\n' "$casks" | skip_toolchain)
 # A cask whose app sits in another folder than brew recorded (an old HOMEBREW_CASK_OPTS
 # appdir, or an app moved by hand) fails to upgrade with "App source is
 # not there". Reinstall each one over the app where it really is.
-for cask in $casks; do
+# Only a cask still outdated after the upgrade needs it, so list again.
+still=$(brew outdated --cask --greedy --quiet | skip_toolchain)
+for cask in $still; do
   app=$(brew info --cask --json=v2 "$cask" | jq -r '[.casks[0].artifacts[] | select(.app) | .app[0] | strings][0] // empty')
   [ -n "$app" ] || continue
   for dir in $APP_DIRS /Applications/Utilities; do
