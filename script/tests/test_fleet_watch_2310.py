@@ -300,6 +300,39 @@ class Recovery(unittest.TestCase):
         self.assertEqual(len(starts), 1)
 
 
+FOUR = ['Out of scope', 'Verify', 'Allowed files', 'Grill approved']
+
+
+class LongReasons(unittest.TestCase):
+    """A brief_lint hold names every part, past the 80 character cap other reasons keep."""
+
+    def test_comment_failed_hold_keeps_four_parts(self):
+        state = fresh_state()
+        scan([row(body=BAD)], state, Lint(('fail', FOUR)), gh=Gh(comment_rc=1))
+        self.assertEqual(reason(state), 'brief_lint_comment_failed: missing ' + ' and '.join(FOUR))
+
+    def test_start_brief_hold_keeps_four_parts(self):
+        state = fresh_state()
+        scan([row()], state, Lint(('clean', [])), start_lint=FOUR)
+        self.assertEqual(reason(state), 'brief_lint: start brief missing ' + ' and '.join(FOUR))
+
+    def test_other_reasons_keep_the_80_cap(self):
+        self.assertEqual(len(fw.skip_reason_text('x' * 200)), 80)
+        self.assertEqual(len(fw.skip_reason_text('brief_lint' + 'x' * 200)), 160)
+
+
+class EditedBodyPostFails(unittest.TestCase):
+    def test_old_entry_stays_while_the_new_comment_did_not_post(self):
+        # Same rule as row 16 at ready time: the entry still names the last body whose comment is on the issue.
+        state = seeded(BAD)
+        before = dict(fix(state))
+        edited = BAD + '\nmore text\n'
+        _gh, starts, _bits = scan([row(body=edited)], state, Lint(('fail', PARTS)), gh=Gh(comment_rc=1))
+        self.assertEqual(fix(state), before)
+        self.assertEqual(reason(state), 'brief_lint_comment_failed: missing Acceptance')
+        self.assertEqual(starts, [])
+
+
 class LintIssueBody(unittest.TestCase):
     def run_lint(self, returncode=None, stdout='', error=None):
         def run(*_a, **_k):

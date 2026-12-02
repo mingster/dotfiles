@@ -10495,11 +10495,18 @@ def note_scan_stop(state, now, reason):
     state['issue_scan_stop'] = {'reason': re.sub(r'[,;\s]+', ' ', str(reason or 'unknown')).strip()[:80] or 'unknown', 'at': now}
 
 
+def skip_reason_text(reason):
+    """One clean line of at most 80 characters (#2260). A brief_lint reason keeps up to 160, so elon-tick's W5 line
+    names every missing part, never a cut one (#2310)."""
+    text = re.sub(r'[,;\s]+', ' ', str(reason or 'unknown')).strip()
+    return text[:160 if text.startswith('brief_lint') else 80] or 'unknown'
+
+
 def note_issue_skip(state, now, repo, number, reason):
     """Record why the scan did not start a ready issue, for elon-tick to print (#2260).
 
     Its own key: no pass count, no notice, no log bit, no dotfiles hold. Nothing in fleet-watch reads it."""
-    reason = re.sub(r'[,;\s]+', ' ', str(reason or 'unknown')).strip()[:80] or 'unknown'
+    reason = skip_reason_text(reason)
     book = state.setdefault('issue_scan_skips', {}).setdefault(repo, {})
     for key in [k for k, e in book.items() if now - float(e.get('at', 0)) > ISSUE_DEFER_GAP_SECONDS]:
         book.pop(key)
@@ -10524,7 +10531,7 @@ def defer_issue(state, now, repo, number, reason, deferred, notices, log_bits, p
     Counts consecutive passes with the same reason and escalates to elon on the third. A dotfiles
     issue is also written to state['dotfiles_deferred'], which worker-startup reads so that a
     dotfiles issue that cannot start does not hold back other repos."""
-    reason = re.sub(r'[,;\s]+', ' ', str(reason or 'unknown')).strip()[:80] or 'unknown'
+    reason = skip_reason_text(reason)
     deferred.append(reason)
     log_bits.append('issue_deferred=%d:%s' % (number, reason))
     note_issue_skip(state, now, repo, number, reason)

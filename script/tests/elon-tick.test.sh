@@ -416,6 +416,9 @@ expect 'W5 tool failed (row 7)' '[W5] o/proj#53 brief-lint did not run on the is
 reset; set_fw_state issue_scan_skips "{\"o/proj\": {\"54\": {\"reason\": \"brief_lint: start brief missing Allowed files and Grill approved\", \"at\": $now}}}"
 expect 'W5 start brief (row 12)' '[W5] o/proj#54 start brief from the newest Acceptance comment fails brief-lint: missing Allowed files and Grill approved; start architect-pm to fix that comment'
 [[ $out != *"$entry_line"* ]] || fail 'W5 row 12 never prints the entry line'
+# Four parts: a brief_lint reason is longer than 80 characters and prints whole.
+reset; set_fw_state issue_scan_skips "{\"o/proj\": {\"57\": {\"reason\": \"brief_lint: start brief missing Out of scope and Verify and Allowed files and Grill approved\", \"at\": $now}}}"
+expect 'W5 four part start brief' '[W5] o/proj#57 start brief from the newest Acceptance comment fails brief-lint: missing Out of scope and Verify and Allowed files and Grill approved; start architect-pm to fix that comment'
 # An old lint reason, or the start path's own relabel reason, is no W5 line.
 reset; set_fw_state issue_scan_skips "{\"o/proj\": {\"55\": {\"reason\": \"brief_lint_tool_failed\", \"at\": $((now - 1801))}, \"56\": {\"reason\": \"brief_lint: missing Acceptance\", \"at\": $now}}}"
 tick; [[ $out == "OK nothing to do" ]] || fail 'W5 old or relabel lint reasons print nothing'
