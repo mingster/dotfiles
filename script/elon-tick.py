@@ -35,7 +35,8 @@ HEADING_RE = re.compile(r'^#{1,6}\s')
 WAITING_RE = re.compile(r'^\s*waiting on:\s*(.+?)(?:\s+since\s+(\d{4}-\d{2}-\d{2}))?\s*$', re.I | re.M)
 RECEIPT_RE = re.compile(r'^(Review|Verdict): (PASS\+NOTES|PASS|FAIL) head=([0-9a-f]{40})\b')
 VERDICT_RE = re.compile(r'^Verdict: (PASS\+NOTES|PASS|FAIL) head=([0-9a-f]{40}) verifier=[\w-]+ author=[\w-]+')
-OWNER_TRAILER_RE = re.compile(r'^Owner-approved:[ \t]*\S', re.M)
+OWNER_TRAILER_RE = re.compile(r'^Owner-approved:[ \t]*\S')
+TRAILER_LINE_RE = re.compile(r'^(?:[A-Za-z][\w-]*:[ \t]*\S|[ \t]+\S)')
 GREEN_CHECKS = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
 # Copy of owner_only_path plus protected_path in script/lib/protected-paths.sh; the test pins the two.
 OWNER_GATED_GLOBS = (
@@ -400,12 +401,20 @@ def checks_green(rollup):
         isinstance(c, dict) and (c.get('conclusion') or c.get('state')) in GREEN_CHECKS for c in rollup)
 
 
+def owner_approved(body):
+    """An Owner-approved line inside the commit's last paragraph when that paragraph is a trailer block, not prose."""
+    paragraphs = re.split(r'\n\s*\n', (body or '').strip())
+    lines = [l for l in paragraphs[-1].splitlines() if l.strip()]
+    return (bool(lines) and all(TRAILER_LINE_RE.match(l) for l in lines)
+            and any(OWNER_TRAILER_RE.match(l) for l in lines))
+
+
 def orphan_line(repo, pr):
     """The action line for a PR with no live owner worker. Raises Unreadable when its detail cannot be read."""
     d = pr_detail(repo, pr['number'])
     title = pr.get('title', '')[:60]
     gated = any(owner_gated(f.get('path', '')) for f in d['files'] if isinstance(f, dict))
-    unapproved = any(not OWNER_TRAILER_RE.search(c.get('messageBody') or '') for c in d['commits'] if isinstance(c, dict))
+    unapproved = any(not owner_approved(c.get('messageBody')) for c in d['commits'] if isinstance(c, dict))
     if gated and (pr.get('isDraft') or unapproved):
         return ("[W4] owner sign-off: %s#%d (%s) waits for the owner's signature since %s; "
                 "ask the owner once, citing any recorded owner decision first"

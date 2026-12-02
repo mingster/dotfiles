@@ -214,6 +214,9 @@ expect 'one commit unapproved still asks the owner' "$NOSIGN"
 orphan o/proj '"isDraft":false,"comments":[]' "$(view "$SPEC" "$APPROVED" '[]')"
 tick; [[ $out == *ORPHAN* && $out != *"owner sign-off"* ]] || fail 'every commit approved, not draft: no sign-off'
 tests=$((tests + 1))
+PROSE='{"messageBody":"I asked.\nOwner-approved: not a trailer, this is prose\nmore prose"}'
+orphan o/proj '"isDraft":false,"comments":[]' "$(view "$SPEC" "$PROSE" '[]')"
+expect 'Owner-approved text in prose is not a trailer' "$NOSIGN"
 orphan o/proj '"isDraft":false,"comments":[]' "$(view "$CODE" "$BARE" '[]')"
 expect 'ordinary orphan code PR' '[M1] ORPHAN PR o/proj#70'
 
