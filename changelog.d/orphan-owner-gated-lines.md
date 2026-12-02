@@ -1,0 +1,1 @@
+elon-tick splits the orphan PR line: an owner gated PR waiting for a signature prints `[W4] owner sign-off`, a green dotfiles PR with Verdict PASS prints `[W4] owner merge`, other orphans keep `[M1] ORPHAN PR` (#2314).

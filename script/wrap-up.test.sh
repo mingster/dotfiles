@@ -286,6 +286,7 @@ case "$*" in
     for i in "${!args[@]}"; do [ "${args[$i]}" = --terminal ] && h=${args[$((i+1))]}; done
     echo "$env $h" >> "$FAKE_DIR/closed.log"
     jq -c --arg h "$h" 'map(select(.handle != $h))' "$FAKE_DIR/$env.terminals" > "$FAKE_DIR/$env.tmp" && mv "$FAKE_DIR/$env.tmp" "$FAKE_DIR/$env.terminals" ;;
+  *worker-release*) echo '{"ok":true,"result":{"released":true}}' ;;
   *worker-show*) printf '{"ok":true,"result":{"dispatch":{"status":"completed"}}}\n' ;;
   *run-list*) echo '{"ok":true,"result":{"runs":[{"id":"run-1"}]}}' ;;
   *worker-list*)

@@ -10,6 +10,7 @@ FLEET_WATCH_STATE, else ~/.local/state/agent-team/fleet-watch.state.json (as ins
 repo. A check whose input cannot be read prints a NOT CHECKED action, never OK.
 """
 import argparse
+import fnmatch
 import importlib.util
 import json
 import os
@@ -85,7 +86,7 @@ def gather(args, config):
     for repo in repos:
         entry = {}
         try:
-            entry['prs'] = gh_list('pr', repo, 'number,title,body,headRefName,headRefOid,labels,comments', PR_LIMIT)
+            entry['prs'] = gh_list('pr', repo, 'number,title,body,headRefName,headRefOid,labels,comments,files,isDraft,createdAt,commits,statusCheckRollup', PR_LIMIT)
         except Unreadable as e:
             entry['prs'] = e
         try:
@@ -373,9 +374,51 @@ def check_m1(snap):
         if err:
             out += not_checked('M1', err)
         elif not owners(repo, pr, snap['workers'], snap['tasks'], live=True):
-            out.append('[M1] ORPHAN PR %s#%d (%s): no live owner worker; dispatch a fullstack-dev PR owner'
-                       % (repo, pr['number'], pr.get('title', '')[:60]))
+            out.append(orphan_line(repo, pr))
     return out
+
+
+# Owner gated paths: the list script/brief-lint.sh warns on (owner_only_path and protected_path in script/lib/protected-paths.sh).
+OWNER_GATED_GLOBS = ('.claude/hooks/*', '*/.claude/hooks/*', '.claude/settings.json', 'bin/owner-approve.sh', '*.rules',
+                     'templates/agent-team/.claude/hooks/*', 'templates/agent-team/.claude/settings.json',
+                     'docs/intent/*', 'script/lib/protected-paths.sh', 'script/agent-hooks/guard.sh')
+OWNER_APPROVED_RE = re.compile(r'^Owner-approved:\s*\S', re.M | re.I)
+DOTFILES_REPO = 'mingster/dotfiles'
+GREEN_CHECKS = {'SUCCESS', 'NEUTRAL', 'SKIPPED'}
+
+
+def owner_gated(pr):
+    return any(fnmatch.fnmatchcase(f.get('path') or '', g) for f in pr.get('files') or [] for g in OWNER_GATED_GLOBS)
+
+
+def owner_approved(pr):
+    return any(OWNER_APPROVED_RE.search(c.get('messageBody') or '') for c in pr.get('commits') or [])
+
+
+def checks_green(pr):
+    rollup = pr.get('statusCheckRollup') or []
+    return bool(rollup) and all((c.get('conclusion') or c.get('state') or '').upper() in GREEN_CHECKS for c in rollup)
+
+
+def verdict_pass_at_head(pr):
+    newest = None
+    for c in pr.get('comments') or []:
+        m = RECEIPT_RE.match((c.get('body') or '').split('\n', 1)[0].strip())
+        if m and m.group(1) == 'Verdict' and m.group(3) == pr.get('headRefOid'):
+            newest = m.group(2)
+    return newest in ('PASS', 'PASS+NOTES')
+
+
+def orphan_line(repo, pr):
+    """M1 line for a PR with no live owner: an owner signature or merge is not a builder's job."""
+    title = pr.get('title', '')[:60]
+    if owner_gated(pr) and (pr.get('isDraft') or not owner_approved(pr)):
+        return ("[W4] owner sign-off: %s#%d (%s) waits for the owner's signature since %s; "
+                "ask the owner once, citing any recorded owner decision first"
+                % (repo, pr['number'], title, pr.get('createdAt') or 'an unknown time'))
+    if repo == DOTFILES_REPO and verdict_pass_at_head(pr) and checks_green(pr):
+        return '[W4] owner merge: %s#%d ready to merge' % (repo, pr['number'])
+    return '[M1] ORPHAN PR %s#%d (%s): no live owner worker; dispatch a fullstack-dev PR owner' % (repo, pr['number'], title)
 
 
 def check_m2(snap):

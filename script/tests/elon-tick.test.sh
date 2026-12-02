@@ -193,6 +193,34 @@ echo '[{"number":50,"title":"fix 45","body":"Refs #40","headRefName":"mingster/i
   > "$FX/gh-pr-o_proj.json"
 expect 'M1 epic Refs is not ownership' '[M1] ORPHAN PR o/proj#50'
 
+# Orphan PRs split by what they wait for. No live owner in each case.
+orphan_pr() { # <json of one PR> [fake gh file]
+  worker live in_progress /x/workspaces/proj/issue-41 > "$FX/workers-local-active.json"
+  echo '{"ok":true,"result":{"tasks":[{"id":"t1","title":"#41|fullstack-dev"}]}}' > "$FX/tasks.json"
+  echo '{"ok":true,"result":{"tasks":[]}}' > "$FX/tasks-full.json"
+  echo "[$1]" > "$FX/${2:-gh-pr-o_proj.json}"
+}
+reset; orphan_pr '{"number":51,"title":"spec","body":"","headRefName":"b","isDraft":true,"createdAt":"2026-12-02T01:00:00Z","files":[{"path":"docs/intent/x/spec.md"}],"comments":[],"commits":[]}'
+expect 'W4 owner sign-off for a draft owner gated PR' "[W4] owner sign-off: o/proj#51 (spec) waits for the owner's signature since 2026-12-02T01:00:00Z; ask the owner once, citing any recorded owner decision first"
+[[ $out != *'ORPHAN'* ]] || fail 'W4 owner sign-off still printed ORPHAN'
+
+reset; orphan_pr '{"number":51,"title":"spec","body":"","headRefName":"b","isDraft":false,"files":[{"path":"docs/intent/x/spec.md"}],"comments":[],"commits":[{"messageBody":"Owner-approved: yes"}]}'
+tick; [[ $out != *'owner sign-off'* && $out == *'[M1] ORPHAN PR o/proj#51'* ]] || fail 'W4 an Owner-approved ready PR is a plain orphan'
+tests=$((tests + 1))
+
+reset
+echo "{\"pr_watch\":{\"repos\":[\"o/proj\",\"mingster/dotfiles\"]},\"repo_roots\":{\"o/proj\":\"$FX/root\"},\"work_order\":{\"target_workers\":1}}" > "$FX/config.json"
+head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+orphan_pr "{\"number\":60,\"title\":\"fix\",\"body\":\"\",\"headRefName\":\"b\",\"headRefOid\":\"$head\",\"isDraft\":false,\"files\":[{\"path\":\"script/x.sh\"}],\"comments\":[{\"body\":\"Verdict: PASS head=$head verifier=v author=a\"}],\"commits\":[],\"statusCheckRollup\":[{\"conclusion\":\"SUCCESS\"},{\"conclusion\":\"SKIPPED\"}]}" gh-pr-mingster_dotfiles.json
+echo '[]' > "$FX/gh-pr-o_proj.json"
+expect 'W4 owner merge for a green dotfiles PR with Verdict PASS' '[W4] owner merge: mingster/dotfiles#60 ready to merge'
+sed -i.bak 's/"SUCCESS"/"FAILURE"/' "$FX/gh-pr-mingster_dotfiles.json"
+expect 'W4 a red check keeps the orphan line' '[M1] ORPHAN PR mingster/dotfiles#60'
+
+# An ordinary code PR with no owner keeps the orphan line.
+reset; orphan_pr '{"number":52,"title":"code","body":"","headRefName":"b","isDraft":true,"files":[{"path":"src/a.ts"}],"comments":[],"commits":[]}'
+expect 'M1 an ordinary orphan code PR' '[M1] ORPHAN PR o/proj#52'
+
 # M5 reads the task's own Refs line only; a closed epic on a later Refs line is not a defect.
 reset; echo '{"ok":true,"result":{"tasks":[{"id":"t1","spec":"Refs o/proj#40\nRefs #5, #6\nRole: fullstack-dev"}]}}' > "$FX/tasks-full.json"
 tick; [[ $out == "OK nothing to do" ]] || fail 'M5 later Refs line is not checked'
