@@ -393,7 +393,7 @@ def orphan_line(repo, pr):
                 'citing any recorded owner decision first (owner-decisions.sh)' % (repo, pr['number'], title, detail['createdAt']))
     if repo == 'mingster/dotfiles' and not detail['isDraft']:
         fw = fleet_watch()
-        if fw.pr_verdict_valid_for_head(detail) and fw.pr_checks_all_success(detail):
+        if fw.pr_verdict_valid_for_head(detail) and fw.pr_checks_all_success(detail) and not fw.review_failed_at_head(detail):
             return '[W4] owner merge: %s#%d ready to merge' % (repo, pr['number'])
     return '[M1] ORPHAN PR %s#%d (%s): no live owner worker; dispatch a fullstack-dev PR owner' % (repo, pr['number'], title)
 

@@ -546,6 +546,7 @@ edited verdict|mingster/dotfiles|false|$(verdict_json "$good_verdict" ',"include
 minimized verdict|mingster/dotfiles|false|$(verdict_json "$good_verdict" ',"isMinimized":true')|$green|
 verifier is author|mingster/dotfiles|false|$(verdict_json "Verdict: PASS head=$H verifier=a author=a")|$green|
 bare verdict|mingster/dotfiles|false|$(verdict_json "Verdict: PASS head=$H")|$green|
+review fail at head|mingster/dotfiles|false|[{"body":"$good_verdict","createdAt":"2026-12-02T02:00:00Z"},{"body":"Review: FAIL head=$H model=x","createdAt":"2026-12-02T03:00:00Z"}]|$green|
 other repo|o/dot|false|$(verdict_json "$good_verdict")|$green|
 EOF
 
