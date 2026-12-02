@@ -528,6 +528,60 @@ grep -Fxq 'workers needing no action=1' "$tmp/output" || ru_fail 'release_unknow
 grep -Fxq 'workers needing no action=1' "$tmp/output2" || ru_fail 'second round did not list the release_unknown row once'
 echo 'ok a release_unknown worker is not retried; the finished one is released and its terminal closed'
 
+# #2296 follow-up: a worker whose liveness is settled has ended whatever its state says (P1, P2); a release counts only when the
+# reply says ok:true, whatever the exit code (X3 to X5). A live ready or in_progress worker, or one with no handle, is left alone (P5, P6).
+mkdir -p "$tmp/rc"
+cat > "$tmp/bin/orca-rc" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  'environment list'*) echo '{"ok":true,"result":{"environments":[]}}' ;;
+  *'terminal close'*) echo '{"ok":true}' ;;
+  *'terminal list'*|*'terminal show'*) echo '{"ok":true,"result":{"terminals":[]}}' ;;
+  *worker-release*)
+    printf '%s\n' "$*" >> "$FAKE_DIR/releases"
+    id=$4; [ -f "$FAKE_DIR/reply-$id" ] && cat "$FAKE_DIR/reply-$id"; exit 0 ;;
+  *worker-show*) echo '{"ok":true,"result":{"state":"in_progress","liveness":"live"}}' ;;
+  *run-list*) echo '{"ok":true,"result":{"runs":[{"id":"run-1"}]}}' ;;
+  *worker-list*) cat "$FAKE_DIR/workers" ;;
+  *'worktree list'*) echo '{"ok":true,"result":{"worktrees":[]}}' ;;
+  *) exit 1 ;;
+esac
+FAKE
+chmod +x "$tmp/bin/orca-rc"
+cat > "$tmp/rc/workers" <<'JSON'
+{"ok":true,"result":{"workers":[
+  {"dispatchId":"d-p1","state":"in_progress","liveness":"settled","terminalState":"reclaimable","terminal":"t-p1","workspace":"repo::/nowhere/p1"},
+  {"dispatchId":"d-p2","state":"in_progress","projection":{"liveness":{"verdict":"settled"}},"terminalState":"reclaimable","terminal":"t-p2","workspace":"repo::/nowhere/p2"},
+  {"dispatchId":"d-p5","state":"in_progress","liveness":"live","terminalState":"reclaimable","terminal":"t-p5","workspace":"repo::/nowhere/p5"},
+  {"dispatchId":"d-p6","state":"ready","liveness":null,"terminalState":null,"workspace":"repo::/nowhere/p6"},
+  {"dispatchId":"d-x3","state":"succeeded","liveness":"exited","terminalState":"reclaimable","terminal":"t-x3","workspace":"repo::/nowhere/x3"},
+  {"dispatchId":"d-x4","state":"succeeded","liveness":"exited","terminalState":"reclaimable","terminal":"t-x4","workspace":"repo::/nowhere/x4"},
+  {"dispatchId":"d-x5","state":"succeeded","liveness":"exited","terminalState":"reclaimable","terminal":"t-x5","workspace":"repo::/nowhere/x5"}
+]}}
+JSON
+echo '{"ok":true,"result":{"state":"released"}}' > "$tmp/rc/reply-d-p1"
+echo '{"ok":true,"result":{"state":"released"}}' > "$tmp/rc/reply-d-p2"
+echo '{"ok":false,"result":{"state":"release_unknown"}}' > "$tmp/rc/reply-d-x3"
+: > "$tmp/rc/reply-d-x4"
+echo 'not json' > "$tmp/rc/reply-d-x5"
+: > "$tmp/rc/releases"
+rc_dry=$(FAKE_DIR="$tmp/rc" ORCA_CLI_COMMAND="$tmp/bin/orca-rc" bash "$here/wrap-up.sh" --dry-run --repo "$tmp/repo-ru" 2>&1) || true
+rc_out=$(FAKE_DIR="$tmp/rc" ORCA_CLI_COMMAND="$tmp/bin/orca-rc" bash "$here/wrap-up.sh" --apply --repo "$tmp/repo-ru" 2> "$tmp/rc/stderr") || true
+rc_fail() { echo "FAIL $1"; echo "$rc_dry"; echo "$rc_out"; cat "$tmp/rc/stderr" "$tmp/rc/releases"; exit 1; }
+for w in d-p1 d-p2; do
+  grep -Fq "Release worker $w (local, liveness settled)" <<< "$rc_dry" || rc_fail "dry run did not plan $w (liveness settled)"
+  grep -Fq "worker-release --dispatch $w" "$tmp/rc/releases" || rc_fail "apply did not release $w"
+done
+for w in d-p5 d-p6; do
+  ! grep -Fq "$w" <<< "$rc_dry$rc_out" || rc_fail "$w was touched"
+  ! grep -Fq "worker-release --dispatch $w" "$tmp/rc/releases" || rc_fail "$w was released"
+done
+for w in d-x3 d-x4 d-x5; do
+  grep -Fq "releasing $w on local failed" "$tmp/rc/stderr" || rc_fail "a release reply without ok:true counted as released: $w"
+done
+grep -Fxq 'workers released=2' <<< "$rc_out" || rc_fail 'workers released was not 2 (only ok:true replies count)'
+echo 'ok a settled worker is released; only an ok:true reply counts as released; live and handle-less workers are left alone'
+
 # Scheduled idle shells, and a dispatch that has ended but was not released.
 # lastOutputAt is milliseconds. 1 is long idle; a fresh stamp is still inside 60 minutes.
 now_ms=$(python3 -c 'import time; print(int(time.time()*1000))')

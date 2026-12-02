@@ -201,3 +201,14 @@ for each worktree, then one `finished worktrees:` line with the count per reason
 
 A merged PR whose remote branch was deleted (common after a squash merge) shows as "commits not on the remote" and is
 kept. Remove it by hand after checking.
+
+### Ended workers and release (wrap-up)
+
+One jq definition, `jq_dispatch_ended_def` in `wrap-up.sh`, decides whether a worker has ended. Every wrap-up step and the
+finished worktree sweep use it. A worker has ended when its status is succeeded, completed, failed, cancelled, released or
+stopped, or its stage or terminal state is `released`, or its liveness is `exited` or `settled`. Liveness is read from
+`.liveness`, `.projection.liveness` or `.projection.liveness.verdict`. A `sleep` worker has not ended (it may wait for an
+ask reply), but wrap-up still plans its release.
+
+A release counts only when the `worker-release` reply is JSON with `ok: true`, whatever the exit code. Any other reply is a
+failed release: a warning, a failed item, and no count in `workers released=`.
