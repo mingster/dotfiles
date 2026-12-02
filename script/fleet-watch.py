@@ -7119,7 +7119,7 @@ def issue_scan_try_triage(
     config, state, now, repos, host, admission, extra_starts, workers,
     start_worker, list_backlog=None, pick_fn=None, persist_state=None, notices=None,
 ):
-    """Idle seats and no ready issue: start one architect-pm triage worker per repo, at most once per interval.
+    """Idle seats and no ready issue: start one architect-pm triage worker per repo. It starts when unseen needs-triage issues appear, else once per interval.
 
     With work_order.min_active set and fewer workers active than that, the interval is skipped and the
     coordinator gets one status line (#1281)."""

@@ -1,4 +1,4 @@
-"""Idle seats with no ready issue start one triage worker per repo, at most once per interval."""
+"""Idle seats with no ready issue start one triage worker per repo. It starts when unseen needs-triage issues appear, else once per interval."""
 import importlib.util
 import subprocess
 import unittest
