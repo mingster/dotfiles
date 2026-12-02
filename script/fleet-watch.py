@@ -5390,9 +5390,12 @@ def worker_duration_pass(config, state, now, workers, messages, repo_of=None, la
 
 
 def ci_job_limit_seconds(prs, check_name):
-    """1.5x the p90 duration of the check's recent successful runs when there are 10 or more, else 30 minutes.
+    """1.5x the p90 duration of the check's recent successful runs when there are 10 or more, never below the 30
+    minute floor.
 
-    A fixed 20 minutes cancelled healthy full script-tests runs of 19 to 21 minutes (#1978)."""
+    A fixed 20 minutes cancelled healthy full script-tests runs of 19 to 21 minutes (#1978). Recent runs are often
+    docs-only PRs under a minute, so a sampled limit alone cancelled a full run that waited in the heavy gate queue
+    (#2320)."""
     runs = []
     for pr in prs or ():
         for c in (pr.get('statusCheckRollup') or []) if isinstance(pr, dict) else ():
@@ -5405,7 +5408,7 @@ def ci_job_limit_seconds(prs, check_name):
     durations = sorted(d for _end, d in sorted(runs)[-CI_JOB_RECENT_SAMPLES:])
     if len(durations) < CI_JOB_MIN_SAMPLES:
         return CI_JOB_LIMIT_SECONDS
-    return 1.5 * durations[max(0, -(-9 * len(durations) // 10) - 1)]
+    return max(CI_JOB_LIMIT_SECONDS, 1.5 * durations[max(0, -(-9 * len(durations) // 10) - 1)])
 
 
 def ci_hang_pass(config, state, now, fetch=None, act=None):
@@ -5448,7 +5451,11 @@ def ci_hang_pass(config, state, now, fetch=None, act=None):
                     log_bits.append('ci_cancel=%s' % run_id)
             elif step == 'cancelled' and all(c.get('status') == 'COMPLETED' for c in checks):
                 # gh refuses a rerun until the cancel has finished, so this waits for a later pass.
-                if act(['gh', 'run', 'rerun', run_id, '--repo', repo]) == 0:
+                # A run with no cancelled check was already rerun or finished on its own: leave it (#2320).
+                if not any(c.get('conclusion') == 'CANCELLED' for c in checks):
+                    step = 'superseded'
+                    log_bits.append('ci_rerun_skipped=%s' % run_id)
+                elif act(['gh', 'run', 'rerun', run_id, '--repo', repo]) == 0:
                     step = 'rerun'
                     log_bits.append('ci_rerun=%s' % run_id)
             elif step == 'rerun' and hung:
