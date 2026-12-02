@@ -402,6 +402,32 @@ tick
 [[ $out == *'[W3] NOT CHECKED'* ]] || fail 'W3 unreadable state is NOT CHECKED'
 tests=$((tests + 1))
 
+# W5 brief-lint lines (#2310): the fix queue settle_body_lint owns, and the three fresh lint skip reasons.
+entry_line='the lint comment is on the issue'
+reset; set_fw_state issue_scan_lint_fix '{"o/proj": {"51": {"hash": "h", "parts": ["Out of scope", "Allowed files"], "at": 1}}}'
+expect 'W5 fix entry' '[W5] o/proj#51 issue body fails brief-lint: missing Out of scope and Allowed files; the lint comment is on the issue; start architect-pm to fix the body'
+[[ $out == *'ACTION [W5] o/proj#51 '* ]] || fail 'W5 fix entry is an ACTION line'
+reset; set_fw_state issue_scan_skips "{\"o/proj\": {\"52\": {\"reason\": \"brief_lint_comment_failed: missing Acceptance\", \"at\": $now}}}"
+expect 'W5 comment failed (rows 5 and 11)' '[W5] o/proj#52 issue body fails brief-lint: missing Acceptance; the lint comment did not post, fleet-watch retries each pass'
+[[ $out != *"$entry_line"* ]] || fail 'W5 rows 5 and 11 never print the entry line'
+reset; set_fw_state issue_scan_skips "{\"o/proj\": {\"53\": {\"reason\": \"brief_lint_tool_failed\", \"at\": $now}}}"
+expect 'W5 tool failed (row 7)' '[W5] o/proj#53 brief-lint did not run on the issue body; fleet-watch retries each pass'
+[[ $out != *"$entry_line"* ]] || fail 'W5 row 7 never prints the entry line'
+reset; set_fw_state issue_scan_skips "{\"o/proj\": {\"54\": {\"reason\": \"brief_lint: start brief missing Allowed files and Grill approved\", \"at\": $now}}}"
+expect 'W5 start brief (row 12)' '[W5] o/proj#54 start brief from the newest Acceptance comment fails brief-lint: missing Allowed files and Grill approved; start architect-pm to fix that comment'
+[[ $out != *"$entry_line"* ]] || fail 'W5 row 12 never prints the entry line'
+# Four parts: a brief_lint reason is longer than 80 characters and prints whole.
+reset; set_fw_state issue_scan_skips "{\"o/proj\": {\"57\": {\"reason\": \"brief_lint: start brief missing Out of scope and Verify and Allowed files and Grill approved\", \"at\": $now}}}"
+expect 'W5 four part start brief' '[W5] o/proj#57 start brief from the newest Acceptance comment fails brief-lint: missing Out of scope and Verify and Allowed files and Grill approved; start architect-pm to fix that comment'
+# An old lint reason, or the start path's own relabel reason, is no W5 line.
+reset; set_fw_state issue_scan_skips "{\"o/proj\": {\"55\": {\"reason\": \"brief_lint_tool_failed\", \"at\": $((now - 1801))}, \"56\": {\"reason\": \"brief_lint: missing Acceptance\", \"at\": $now}}}"
+tick; [[ $out == "OK nothing to do" ]] || fail 'W5 old or relabel lint reasons print nothing'
+# A fleet-watch with no recent pass: NOT CHECKED, and no lint line.
+reset; fw_end 3600; set_fw_state issue_scan_lint_fix '{"o/proj": {"51": {"hash": "h", "parts": ["zz_part"], "at": 1}}}'
+expect 'W5 stale fleet-watch' '[W5] NOT CHECKED: fleet-watch finished no recent pass'
+[[ $out != *'zz_part'* ]] || fail 'W5 stale fleet-watch prints no lint line'
+tests=$((tests + 1))
+
 reset; echo '[{"number":40,"title":"bug","body":"","labels":[{"name":"needs-triage"}]}]' > "$FX/gh-issue-o_proj.json"
 expect 'W4 triage queue' '[W4] o/proj has 1 needs-triage issue(s)'
 

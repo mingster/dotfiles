@@ -1,0 +1,1 @@
+Fleet-watch lints each ready issue body once per version, posts one marked lint comment, and keeps a fix queue that elon-tick prints as a W5 ACTION line naming the missing parts. One function owns that state, and the start path relabels only when the start brief fails too. A verifier for a PR with any file under ios/ or android/ now asks for a simulator host (#2310).

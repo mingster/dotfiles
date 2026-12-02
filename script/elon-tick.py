@@ -707,6 +707,43 @@ def check_asks(snap):
             continue
         out.append('[W5] unanswered ask %s from %s for %d minutes; answer it with orca-reply.sh'
                    % (mid, row.get('dispatch'), (snap['now'] - row['at']) // 60))
+    return out + brief_lint_asks(snap)
+
+
+LINT_SKIPS = (  # recorded skip reason prefix -> the W5 line after "<repo>#<n> " (#2310)
+    ('brief_lint_comment_failed: missing ',
+     'issue body fails brief-lint: missing %s; the lint comment did not post, fleet-watch retries each pass'),
+    ('brief_lint_tool_failed', 'brief-lint did not run on the issue body; fleet-watch retries each pass'),
+    ('brief_lint: start brief missing ',
+     'start brief from the newest Acceptance comment fails brief-lint: missing %s; start architect-pm to fix that comment'),
+)
+
+
+def brief_lint_asks(snap):
+    """W5 lint lines (#2310): fleet-watch's settle_body_lint owns issue_scan_lint_fix, this only reads it and the
+    recent brief-lint skip reasons. The caller already checked the state is readable and from a recent pass."""
+    try:
+        gap = fleet_watch().ISSUE_DEFER_GAP_SECONDS
+    except Unreadable as e:
+        return not_checked('W5', e)
+    out = []
+    fixes = snap['state'].get('issue_scan_lint_fix')
+    for repo, entries in sorted((fixes if isinstance(fixes, dict) else {}).items()):
+        for n, entry in sorted((entries if isinstance(entries, dict) else {}).items(), key=lambda kv: int(kv[0])):
+            parts = ' and '.join((entry or {}).get('parts') or []) or 'unknown'
+            out.append('[W5] %s#%s issue body fails brief-lint: missing %s; the lint comment is on the issue; '
+                       'start architect-pm to fix the body' % (repo, n, parts))
+    skips = snap['state'].get('issue_scan_skips')
+    for repo, rows in sorted((skips if isinstance(skips, dict) else {}).items()):
+        for n, row in sorted((rows if isinstance(rows, dict) else {}).items(), key=lambda kv: int(kv[0])):
+            if not isinstance(row, dict) or snap['now'] - float(row.get('at') or 0) > gap:
+                continue
+            reason = row.get('reason') or ''
+            for prefix, line in LINT_SKIPS:
+                if reason.startswith(prefix):
+                    rest = reason[len(prefix):]
+                    out.append('[W5] %s#%s %s' % (repo, n, line % rest if '%s' in line else line))
+                    break
     return out
 
 

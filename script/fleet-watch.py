@@ -17,6 +17,7 @@ Counts every active Dispatch, including descendants. Restarts a stalled worker o
 """
 import argparse
 import calendar
+import collections
 import contextlib
 import copy
 import datetime
@@ -6371,6 +6372,100 @@ def brief_lint_missing(spec_path, run=subprocess.run):
     return missing or [out or 'brief-lint failed']
 
 
+def lint_issue_body(body, run=subprocess.run):
+    """brief-lint.sh --issue-body on the issue body alone (#2310).
+
+    Returns ('clean', []), ('fail', parts) or ('tool_error', []). Exit 0 is clean, exit 1 is fail with the
+    `brief-lint: missing X` parts (else the first output line). Any other exit, a timeout, OSError or a decode
+    error is tool_error."""
+    try:
+        with tempfile.NamedTemporaryFile('w', suffix='.md', encoding='utf-8', delete=False) as handle:
+            handle.write(body)
+            path = handle.name
+    except OSError:
+        return 'tool_error', []
+    try:
+        proc = run(['bash', _brief_lint_script(), '--issue-body', path],
+                   capture_output=True, text=True, timeout=30, check=False)
+    except (subprocess.SubprocessError, OSError, UnicodeDecodeError):
+        return 'tool_error', []
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+    if proc.returncode == 0:
+        return 'clean', []
+    if proc.returncode != 1:
+        return 'tool_error', []
+    lines = [line.strip() for line in ((proc.stdout or '') + '\n' + (proc.stderr or '')).splitlines() if line.strip()]
+    parts = [line.split('brief-lint: missing ', 1)[1].strip() for line in lines if line.startswith('brief-lint: missing ')]
+    return 'fail', parts or lines[:1] or ['brief-lint failed']
+
+
+# One body lint result: verdict clean, fail, tool_error or closed; hold None means ok, else the deferral reason (#2310).
+BodyLint = collections.namedtuple('BodyLint', 'verdict parts hold')
+
+
+def settle_body_lint(state, now, repo, row, act, lint):
+    """The one owner of the "issue body fails brief-lint" state (#2310).
+
+    Only writer of issue_scan_body_lint (lint cache, one lint per body version) and issue_scan_lint_fix (the fix
+    queue elon-tick prints), and the only poster of the lint comment. It never relabels. The body is row['body']
+    alone, never a comment. A fail is ok only once its marked comment is on the issue."""
+    key = str(row['number'])
+    cache = state.setdefault('issue_scan_body_lint', {}).setdefault(repo, {})
+    fixes = state.setdefault('issue_scan_lint_fix', {}).setdefault(repo, {})
+    for stale in [k for k, e in cache.items() if k not in fixes and now - float(e.get('at', 0)) > ISSUE_DEFER_GAP_SECONDS]:
+        cache.pop(stale)
+    if str(row.get('state') or 'OPEN').upper() == 'CLOSED':
+        cache.pop(key, None)
+        fixes.pop(key, None)
+        return BodyLint('closed', [], None)
+    body = row.get('body') or ''
+    body_hash = hashlib.sha256(body.encode('utf-8')).hexdigest()
+    cached = cache.get(key)
+    if cached and cached.get('hash') == body_hash:
+        verdict, parts = cached.get('verdict'), list(cached.get('parts') or [])
+        cached['at'] = now
+    else:
+        verdict, parts = lint(body)
+        if verdict == 'tool_error':
+            return BodyLint('tool_error', [], 'brief_lint_tool_failed')
+        cache[key] = {'hash': body_hash, 'verdict': verdict, 'parts': list(parts), 'at': now}
+    if verdict == 'clean':
+        fixes.pop(key, None)
+        return BodyLint('clean', [], None)
+    missing = ' and '.join(parts)
+    marker = '(body %s)' % body_hash[:12]
+    commented = (fixes.get(key) or {}).get('hash') == body_hash or any(
+        ((c.get('body') or '').splitlines()[:1] or [''])[0].rstrip().endswith(marker)
+        for c in (row.get('comments') or []) if isinstance(c, dict))
+    if not commented:
+        text = '\n'.join(['brief-lint: issue body missing %s %s' % (missing, marker)]
+                         + ['brief-lint: missing %s' % part for part in parts])
+        if act(['gh', 'issue', 'comment', key, '--repo', repo, '--body', text]) != 0:
+            return BodyLint('fail', parts, 'brief_lint_comment_failed: missing %s' % missing)
+    fixes[key] = {'hash': body_hash, 'parts': list(parts), 'at': now}
+    return BodyLint('fail', parts, None)
+
+
+def fetch_lint_issue(repo, number, run=subprocess.run):
+    """State, body and comments of one issue for the lint sweep (#2310), or None when gh fails."""
+    command = ['gh', 'issue', 'view', str(number), '--repo', repo, '--json', 'state,body,comments']
+    try:
+        row = json.loads(run(command, capture_output=True, text=True, timeout=30, check=True).stdout)
+    except (subprocess.SubprocessError, OSError, ValueError, UnicodeDecodeError):
+        return None
+    return row if isinstance(row, dict) else None
+
+
+def relabel_for_lint(outcome, act, repo, number):
+    """The one lint relabel (#2310): needs-triage only for a body that fails lint with its comment on the issue."""
+    if outcome is None or outcome.verdict != 'fail' or outcome.hold:
+        return False
+    return act(['gh', 'issue', 'edit', str(number), '--repo', repo,
+                '--add-label', 'needs-triage', '--remove-label', 'ready-for-agent']) == 0
+
+
 def _repo_id_in_list(result, repo):
     key = 'github.com/%s' % str(repo or '').lower()
     for row in (result.get('repos') if isinstance(result, dict) else None) or []:
@@ -8770,10 +8865,9 @@ def pr_touches_no_package(pr_row, root):
     return True
 
 
-def pr_ios_only(pr_row):
-    """True when the PR has changed files and every one sits under ios/ (#2139): its verifier needs a booted simulator."""
-    paths = pr_file_paths(pr_row)
-    return bool(paths) and all(path.startswith('ios/') for path in paths)
+def pr_touches_native(pr_row):
+    """True when any changed file sits under ios/ or android/ (#2139, #2310): its verifier needs a booted simulator or emulator."""
+    return any(path.startswith(('ios/', 'android/')) for path in pr_file_paths(pr_row))
 
 
 def build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag='', standing=False):
@@ -8781,7 +8875,7 @@ def build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag='', standi
     head = pr_row.get('headRefOid') or ''
     verify = checks_local_verify_text(root, 'bash script/checks-local.sh')
     setup_line = '\nSetup: none' if pr_touches_no_package(pr_row, root) else ''
-    if kind == 'verifier' and pr_ios_only(pr_row):
+    if kind == 'verifier' and pr_touches_native(pr_row):
         setup_line += '\nSimulator: yes'  # worker-placement.py holds this start for an ios_hosts host (#2139)
     if kind == 'verifier':
         if builder:
@@ -10401,11 +10495,18 @@ def note_scan_stop(state, now, reason):
     state['issue_scan_stop'] = {'reason': re.sub(r'[,;\s]+', ' ', str(reason or 'unknown')).strip()[:80] or 'unknown', 'at': now}
 
 
+def skip_reason_text(reason):
+    """One clean line of at most 80 characters (#2260). A brief_lint reason keeps up to 160, so elon-tick's W5 line
+    names every missing part, never a cut one (#2310)."""
+    text = re.sub(r'[,;\s]+', ' ', str(reason or 'unknown')).strip()
+    return text[:160 if text.startswith('brief_lint') else 80] or 'unknown'
+
+
 def note_issue_skip(state, now, repo, number, reason):
     """Record why the scan did not start a ready issue, for elon-tick to print (#2260).
 
     Its own key: no pass count, no notice, no log bit, no dotfiles hold. Nothing in fleet-watch reads it."""
-    reason = re.sub(r'[,;\s]+', ' ', str(reason or 'unknown')).strip()[:80] or 'unknown'
+    reason = skip_reason_text(reason)
     book = state.setdefault('issue_scan_skips', {}).setdefault(repo, {})
     for key in [k for k, e in book.items() if now - float(e.get('at', 0)) > ISSUE_DEFER_GAP_SECONDS]:
         book.pop(key)
@@ -10430,7 +10531,7 @@ def defer_issue(state, now, repo, number, reason, deferred, notices, log_bits, p
     Counts consecutive passes with the same reason and escalates to elon on the third. A dotfiles
     issue is also written to state['dotfiles_deferred'], which worker-startup reads so that a
     dotfiles issue that cannot start does not hold back other repos."""
-    reason = re.sub(r'[,;\s]+', ' ', str(reason or 'unknown')).strip()[:80] or 'unknown'
+    reason = skip_reason_text(reason)
     deferred.append(reason)
     log_bits.append('issue_deferred=%d:%s' % (number, reason))
     note_issue_skip(state, now, repo, number, reason)
@@ -10845,7 +10946,7 @@ def _issue_scan_pass(
     start_detached=None, checks_lock_live=None, workflow_watch_prior=None,
     babysit_repos=None, repo_id_lookup=None, pick_fn=None, list_backlog=None, red_gates=None,
     issue_state=None,
-    deferred=None, list_claimed=None, notify_worker=None,
+    deferred=None, list_claimed=None, notify_worker=None, fetch_issue=None,
 ):
     """Start every eligible ready issue the host caps and the usage gate allow, and one rework worker per new failing review head."""
     notices = []
@@ -11165,6 +11266,9 @@ def _issue_scan_pass(
     if list_claimed is None:
         # A caller that injects the ready list (tests) gets no claimed list unless it injects one too.
         list_claimed = fetch_claimed_issues if list_issues is None else (lambda _repo: [])
+    if fetch_issue is None:
+        # Same rule for the lint sweep: an injected ready list gets a sweep whose fetch fails (#2310).
+        fetch_issue = fetch_lint_issue if list_issues is None else (lambda _repo, _number: None)
     if list_issues is None:
         list_issues = fetch_ready_issues
     if issue_state is None:
@@ -11210,6 +11314,8 @@ def _issue_scan_pass(
     candidates = []
     ready_queue_count = 0
     list_failed = False
+    body_lint = {}  # (repo, number) -> this pass's settle_body_lint outcome, read again by the start path (#2310)
+    ready_numbers = {}  # repo -> numbers on this pass's ready list, for the lint sweep
     for repo in repos:
         if deadline_hit(log_bits, 'issue_scan_deadline'):
             note_scan_stop(state, now, 'deadline')
@@ -11221,6 +11327,16 @@ def _issue_scan_pass(
             continue
         ready_queue_count += len(issues)
         for row in issues:
+            labels = _issue_label_names(row)
+            if 'ready-for-agent' in labels and not labels & ISSUE_HOLD_LABELS:
+                # One body lint per issue per pass, before eligibility: a bad body never starts uncommented (#2310).
+                outcome = body_lint[(repo, row['number'])] = settle_body_lint(state, now, repo, row, act, lint_issue_body)
+                if outcome.hold:
+                    defer_issue(state, now, repo, row['number'], outcome.hold, deferred, notices, log_bits, persist_state)
+                    continue
+                held = (state.get('issue_scan_skips', {}).get(repo, {}).get(str(row['number'])) or {}).get('reason') or ''
+                if held.startswith(('brief_lint_comment_failed', 'brief_lint_tool_failed')):
+                    clear_issue_deferral(state, repo, row['number'])
             live_ref = issue_live_ref(workers, row)
             if live_ref is not None:
                 log_bits.append('issue_live=%d' % row['number'] + ('' if live_ref == row['number'] else ':ref=%d' % live_ref))
@@ -11276,7 +11392,7 @@ def _issue_scan_pass(
             if restart:
                 restart_started(repo, row['number'], 'ready')
             candidates.append((repo, row))
-        listed_numbers = {r['number'] for r in issues}
+        listed_numbers = ready_numbers[repo] = {r['number'] for r in issues}
         if started.get(repo):
             for claimed in list_claimed(repo) or []:
                 number = claimed.get('number')
@@ -11296,6 +11412,26 @@ def _issue_scan_pass(
                 if act(['gh', 'issue', 'edit', str(number), '--repo', repo,
                         '--add-label', 'ready-for-agent', '--remove-label', ISSUE_CLAIM_LABEL]) == 0:
                     restart_started(repo, number, 'orphaned')
+
+    # Lint sweep (#2310): a queued body fix whose issue was not linted at ready time this pass (relabeled, held or claimed)
+    # is fetched once, so a body fixed or closed outside ready-for-agent still leaves the queue.
+    for repo in ready_numbers:
+        for key in list((state.get('issue_scan_lint_fix') or {}).get(repo) or {}):
+            if (repo, int(key)) in body_lint or deadline_hit(log_bits, 'issue_scan_deadline'):
+                continue
+            fetched = fetch_issue(repo, int(key))
+            if not isinstance(fetched, dict):
+                log_bits.append('lint_sweep_fetch_fail=%s' % key)
+                continue
+            fetched = dict(fetched, number=int(key))
+            entry = state['issue_scan_lint_fix'][repo][key]
+            same = hashlib.sha256((fetched.get('body') or '').encode('utf-8')).hexdigest() == entry.get('hash')
+            if same and str(fetched.get('state') or 'OPEN').upper() != 'CLOSED':
+                continue
+            outcome = settle_body_lint(state, now, repo, fetched, act, lint_issue_body)
+            log_bits.append('lint_sweep=%s:%s%s' % (key, outcome.verdict, ':hold' if outcome.hold else ''))
+            if persist_state:
+                persist_state()
 
     supply_line = None if list_failed else work_order_supply_line(config, now, workers, len(candidates), host, admission, waiting_on_coordinator(state, workers))
     if supply_line:
@@ -11454,26 +11590,16 @@ def _issue_scan_pass(
         spec_path = command[command.index('--spec') + 1]
         missing = brief_lint_missing(spec_path)
         if missing:
-            issue_key = str(row['number'])
-            body_head = hashlib.sha256(issue_scan_brief_text(row).encode('utf-8')).hexdigest()
-            lint_state = state.setdefault('issue_scan_brief_lint', {}).setdefault(repo, {})
-            comment_head = 'brief-lint: %s' % ', '.join(missing)
-            comment_body = comment_head + '\n' + '\n'.join('brief-lint: missing %s' % m for m in missing)
-            already = lint_state.get(issue_key) == body_head or any(
-                (c.get('body') or '').splitlines()[:1] == [comment_head]
-                for c in (row.get('comments') or []) if isinstance(c, dict)
-            )
-            act([
-                'gh', 'issue', 'edit', issue_key, '--repo', repo,
-                '--add-label', 'needs-triage', '--remove-label', 'ready-for-agent',
-            ])
-            if not already:
-                act(['gh', 'issue', 'comment', issue_key, '--repo', repo, '--body', comment_body])
-                lint_state[issue_key] = body_head
-                if persist_state:
-                    persist_state()
-            log_bits.append(('issue_lint_stuck=%d' if already else 'issue_needs_triage=%d') % row['number'])
-            note_issue_skip(state, now, repo, row['number'], 'brief_lint: missing %s' % ' and '.join(missing))
+            # No second lint and no comment here: the ready-time outcome of this pass decides (#2310).
+            outcome = body_lint.get((repo, row['number']))
+            if outcome is not None and outcome.verdict == 'fail':
+                relabeled = relabel_for_lint(outcome, act, repo, row['number'])
+                log_bits.append(('issue_needs_triage=%d' if relabeled else 'issue_lint_relabel_fail=%d') % row['number'])
+                note_issue_skip(state, now, repo, row['number'], 'brief_lint: missing %s' % ' and '.join(missing))
+            else:
+                # The body is clean, so the failing brief came from an Acceptance comment: that comment needs the fix.
+                defer_issue(state, now, repo, row['number'], 'brief_lint: start brief missing %s' % ' and '.join(missing),
+                            deferred, notices, log_bits, persist_state)
             continue
         if attempts:
             seen_gate = len(USAGE_GATE_REFUSALS)

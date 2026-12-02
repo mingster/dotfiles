@@ -448,7 +448,8 @@ class LintStuckIssue(unittest.TestCase):
         gh.start()
         self.addCleanup(gh.stop)
 
-    def test_second_lint_failure_relabels_to_needs_triage(self):
+    def test_old_unmarked_comment_gets_one_marked_comment_then_relabels(self):
+        # #2310: a lint comment from before the body marker does not count, so one marked comment is posted.
         state = {'issue_scan_backlog_sweep_at': NOW}
         bad = issue(1, ['ready-for-agent'], '## Acceptance criteria\n- prove it')
         bad['comments'] = [{'body': 'brief-lint: Out of scope, Allowed files, Grill approved'}]
@@ -471,5 +472,8 @@ class LintStuckIssue(unittest.TestCase):
         self.assertEqual(len(edits), 1, gh_calls)
         self.assertIn('needs-triage', edits[0])
         self.assertIn('ready-for-agent', edits[0])
-        self.assertFalse([c for c in gh_calls if c[:3] == ['gh', 'issue', 'comment']], gh_calls)
-        self.assertIn('issue_lint_stuck=1', log)
+        comments = [c for c in gh_calls if c[:3] == ['gh', 'issue', 'comment']]
+        self.assertEqual(len(comments), 1, gh_calls)
+        self.assertRegex(comments[0][comments[0].index('--body') + 1].splitlines()[0],
+                         r'^brief-lint: issue body missing .+ \(body [0-9a-f]{12}\)$')
+        self.assertIn('issue_needs_triage=1', log)
