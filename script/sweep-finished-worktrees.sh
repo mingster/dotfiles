@@ -3,22 +3,26 @@
 # in_use check, Orca inventory ($tmp/terminals, $tmp/worker-pages, $tmp/active), bounded calls and fail_item.
 # A non main Orca worktree is removed, its branch kept, only when every check below passes. Each kept worktree is printed
 # with its reason; a dry run prints "Remove" for the rest and changes nothing. Rules and log: docs/agents/fleet-install.md.
+# Settled (#2296): a merged or closed PR, or an ended dispatch (failed, stopped, settled) with no open PR, skips the 72 hour
+# idle wait (terminal output and file age). Every other check stays: live dispatch, coordinator terminal, running agent,
+# uncommitted edits, commits not on a remote, and in use.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo 'sweep-finished-worktrees.sh: sourced by wrap-up.sh; run wrap-up.sh instead' >&2; exit 2; fi
 sweep_idle_minutes=$((72 * 60))
 sweep_log=${WRAP_UP_STATE_DIR-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team}/worktree-removals.log
 # Sets sweep_reason to why the worktree stays and returns 0, or sets sweep_pr ("<number> <state>") and returns 1 when it
 # may go. Idle terminals in it are listed in $tmp/sweep-close. <path> is canonical, <alt> the spelling Orca reported.
 finished_keep_reason() { # <path> <alt>
-  local wt=$1 alt=$2 gd branch head status_out prs n
-  sweep_pr=''; sweep_reason=''; : > "$tmp/sweep-close"
+  local wt=$1 alt=$2 gd branch head status_out prs n pr_found ended=0 settled=''
+  sweep_pr=''; sweep_reason=''; sweep_note=''; : > "$tmp/sweep-close"
   head=$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null) || { sweep_reason='unreadable'; return 0; }
   branch=$(git -C "$wt" symbolic-ref --short -q HEAD 2>/dev/null) || branch=''
   # A live worker: an unsettled dispatch names it or a folder inside it, or an agent runs in one of its terminals.
   if awk -v w="$wt" '$0 == w || index($0, w "/") == 1 { f = 1 } END { exit !f }' "$tmp/sweep-dispatch-paths"; then
     sweep_reason='unsettled dispatch'; return 0
   fi
-  # Terminals in it: this run's own or a Run coordinator's, an agent, or output within 72 hours or of unknown age, keeps
-  # it; the rest are closed before removal.
+  # Terminals in it: this run's own or a Run coordinator's, or an agent, keeps it, as does output of unknown age. Output within
+  # 72 hours keeps it unless the worktree turns out settled below (a finished worker's shell just wrote its last lines); the
+  # rest are closed before removal.
   if ! jq -r --arg wt "$wt" --arg alt "$alt" --argjson idle_ms "$((sweep_idle_minutes * 60000))" --arg own "${ORCA_TERMINAL_HANDLE:-}" \
       --arg coordinators "$(cat "$tmp/h-coordinators" 2>/dev/null)" '
       .result.terminals[] | (.cwd // .worktreePath // "") as $p
@@ -26,46 +30,63 @@ finished_keep_reason() { # <path> <alt>
       | (.handle // "") as $h | if $h != "" and (($h == $own) or ($coordinators | split("\n") | index([$h]) != null)) then "keep\tcoordinator or own terminal"
         elif .agentIdentity != null then "keep\tagent process"
         elif (.lastOutputAt | type) != "number" then "keep\tterminal output age unknown"
-        elif .lastOutputAt > (now * 1000 - $idle_ms) then "keep\tterminal output within 72 hours"
+        elif .lastOutputAt > (now * 1000 - $idle_ms) then "recent\t" + (.handle // "")
         else "close\t" + (.handle // "") end' "$tmp/sweep-terminals" > "$tmp/sweep-terms" 2>/dev/null; then
     sweep_reason='terminal list unreadable'; return 0
   fi
   sweep_reason=$(awk -F '\t' '$1 == "keep" { print $2; exit }' "$tmp/sweep-terms")
   [ -z "$sweep_reason" ] || return 0
-  awk -F '\t' '$1 == "close" { print $2 }' "$tmp/sweep-terms" | sort -u > "$tmp/sweep-close"
-  if grep -qx '' "$tmp/sweep-close"; then sweep_reason='terminal with no handle'; return 0; fi
   # Clean, untracked files included. No optional locks, so this read never rewrites the index and resets the clock.
   # It comes before the idle clock: a plain git status elsewhere rewrites a dirty tree's index, so this names the real reason.
   status_out=$(git -C "$wt" --no-optional-locks status --porcelain 2>/dev/null) || { sweep_reason='status unreadable'; return 0; }
   if [ -n "$status_out" ]; then sweep_reason='uncommitted or untracked files'; return 0; fi
-  # Idle 72 hours: HEAD (its reflog moves on every commit), the index, and every file outside node_modules, .next and .git.
-  gd=$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null) || { sweep_reason='unreadable'; return 0; }
-  if [ -n "$(find "$gd/HEAD" "$gd/index" "$gd/logs/HEAD" -mmin "-$sweep_idle_minutes" 2>/dev/null)" ]; then
-    sweep_reason='idle under 72 hours (git)'; return 0
-  fi
-  if [ -n "$(find "$wt" -mindepth 1 \( -name node_modules -o -name .next -o -name .git \) -prune -o -mmin "-$sweep_idle_minutes" -print 2>/dev/null | head -1)" ]; then
-    sweep_reason='idle under 72 hours (files)'; return 0
-  fi
-  n=$(git -C "$wt" rev-list -n 1 HEAD --not --remotes 2>/dev/null) || { sweep_reason='unpushed check failed'; return 0; }
-  if [ -n "$n" ]; then sweep_reason='commits not on the remote'; return 0; fi
-  # The PR for its branch, or for its head when detached. An open PR wins over an older merged or closed one.
+  # The PR for its branch, or for its head when detached. An open PR wins over an older merged or closed one. Read here so a
+  # settled worktree skips the idle wait; its keep reasons (open, none, unavailable) apply after the unpushed check, as before.
   if [ -n "$branch" ]; then
     prs=$(cd "$wt" && bounded gh pr list --state all --head "$branch" --limit 100 --json number,state,headRefName,headRefOid 2>/dev/null) || prs=''
   else
     prs=$(cd "$wt" && bounded gh pr list --state all --search "$head" --limit 100 --json number,state,headRefName,headRefOid 2>/dev/null) || prs=''
   fi
-  if ! sweep_pr=$(printf '%s' "$prs" | jq -er --arg b "$branch" --arg h "$head" '
+  if ! pr_found=$(printf '%s' "$prs" | jq -er --arg b "$branch" --arg h "$head" '
       if type != "array" then error("bad") else . end
       | map(select(($b != "" and .headRefName == $b) or .headRefOid == $h))
       | if any(.[]; .state == "OPEN") then "open"
         elif length == 0 then "none"
         else (map(select(.state == "MERGED")) + map(select(.state == "CLOSED")))[0] // error("no merged or closed PR") | "\(.number) \(.state)" end' 2>/dev/null); then
-    sweep_pr=''; sweep_reason='PR lookup unavailable'; return 0
+    pr_found='unavailable'
   fi
-  case "$sweep_pr" in
-    open) sweep_pr=''; sweep_reason='open PR'; return 0 ;;
-    none) sweep_pr=''; sweep_reason='no PR'; return 0 ;;
+  if awk -v w="$wt" '$0 == w || index($0, w "/") == 1 { f = 1 } END { exit !f }' "$tmp/sweep-ended-paths"; then ended=1; fi
+  case "$pr_found" in
+    open|unavailable) ;;
+    none) [ "$ended" -ne 1 ] || settled='dispatch settled' ;;
+    *) settled="PR $pr_found"; [ "$ended" -ne 1 ] || settled="$settled, dispatch settled" ;;
   esac
+  if [ -z "$settled" ]; then
+    sweep_reason=$(awk -F '\t' '$1 == "recent" { print "terminal output within 72 hours"; exit }' "$tmp/sweep-terms")
+    [ -z "$sweep_reason" ] || return 0
+  fi
+  awk -F '\t' '$1 == "close" || $1 == "recent" { print $2 }' "$tmp/sweep-terms" | sort -u > "$tmp/sweep-close"
+  if grep -qx '' "$tmp/sweep-close"; then sweep_reason='terminal with no handle'; return 0; fi
+  # Idle 72 hours: HEAD (its reflog moves on every commit), the index, and every file outside node_modules, .next and .git.
+  # A settled worktree has no wait.
+  if [ -z "$settled" ]; then
+    gd=$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null) || { sweep_reason='unreadable'; return 0; }
+    if [ -n "$(find "$gd/HEAD" "$gd/index" "$gd/logs/HEAD" -mmin "-$sweep_idle_minutes" 2>/dev/null)" ]; then
+      sweep_reason='idle under 72 hours (git)'; return 0
+    fi
+    if [ -n "$(find "$wt" -mindepth 1 \( -name node_modules -o -name .next -o -name .git \) -prune -o -mmin "-$sweep_idle_minutes" -print 2>/dev/null | head -1)" ]; then
+      sweep_reason='idle under 72 hours (files)'; return 0
+    fi
+  fi
+  n=$(git -C "$wt" rev-list -n 1 HEAD --not --remotes 2>/dev/null) || { sweep_reason='unpushed check failed'; return 0; }
+  if [ -n "$n" ]; then sweep_reason='commits not on the remote'; return 0; fi
+  case "$pr_found" in
+    open) sweep_reason='open PR'; return 0 ;;
+    unavailable) sweep_reason='PR lookup unavailable'; return 0 ;;
+    none) [ -n "$settled" ] || { sweep_reason='no PR'; return 0; } ;;
+  esac
+  sweep_pr=$pr_found; [ "$pr_found" != none ] || sweep_pr='none ENDED'
+  sweep_note=$settled
   # A process with its cwd, an open file or its command line here. With idle terminals still to close, their shells would
   # count, so the check waits for apply, after the close.
   if [ ! -s "$tmp/sweep-close" ] && in_use "$wt"; then sweep_reason=$busy; return 0; fi
@@ -124,6 +145,14 @@ sweep_finished_worktrees() {
     echo 'Finished worktree sweep skipped: cannot read the dispatch list'; fail_item 'finished worktrees' 'dispatch list unreadable; all kept'; return 0
   fi
   while IFS= read -r path; do real "$path"; done < "$tmp/sweep-dispatch-raw" > "$tmp/sweep-dispatch-paths"
+  # Worktrees only an ended dispatch (failed, stopped, settled, released) names: with a merged or closed PR or none, they are settled.
+  if ! jq -r --slurpfile t "$tmp/sweep-terminals" '
+      ([$t[0].result.terminals[] | select((.handle // "") != "") | {key: (.handle // ""), value: (.cwd // .worktreePath // "")}] | from_entries) as $cwd
+      | .result.workers[]? | select(((.dispatchStatus // .state) as $s | ["succeeded","completed","failed","cancelled","released","stopped"] | index($s)) or .stage == "released" or .terminalState == "released" or .liveness == "exited")
+      | ('"$(jq_worker_row_path_expr)"'), ($cwd[(.terminal | strings) // ""] // "") | select(. != "")' "$tmp/worker-pages" > "$tmp/sweep-ended-raw" 2>/dev/null; then
+    echo 'Finished worktree sweep skipped: cannot read the dispatch list'; fail_item 'finished worktrees' 'dispatch list unreadable; all kept'; return 0
+  fi
+  while IFS= read -r path; do real "$path"; done < "$tmp/sweep-ended-raw" > "$tmp/sweep-ended-paths"
   while IFS=$'\t' read -r id path; do
     [ -n "$id" ] && [ -n "$path" ] || continue
     if [ ! -d "$path" ]; then reason='missing'
@@ -135,8 +164,8 @@ sweep_finished_worktrees() {
       printf 'Kept finished worktree %s (%s)\n' "$path" "$reason"; printf '%s\n' "$reason" >> "$counts"; continue
     fi
     if [ "$apply" -eq 0 ]; then
-      if [ -s "$tmp/sweep-close" ]; then printf 'Remove finished worktree %s (PR %s; closes %s idle terminals first)\n' "$path" "$sweep_pr" "$(wc -l < "$tmp/sweep-close" | tr -d ' ')"
-      else printf 'Remove finished worktree %s (PR %s)\n' "$path" "$sweep_pr"; fi
+      if [ -s "$tmp/sweep-close" ]; then printf 'Remove finished worktree %s (%s; closes %s idle terminals first)\n' "$path" "${sweep_note:-PR $sweep_pr}" "$(wc -l < "$tmp/sweep-close" | tr -d ' ')"
+      else printf 'Remove finished worktree %s (%s)\n' "$path" "${sweep_note:-PR $sweep_pr}"; fi
       echo remove >> "$counts"; continue
     fi
     why=''

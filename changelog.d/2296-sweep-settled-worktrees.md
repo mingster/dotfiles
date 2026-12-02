@@ -1,0 +1,1 @@
+wrap-up: the finished worktree sweep removes a worktree at once when its PR is merged or closed or its dispatch has ended (no 72 hour idle wait); uncommitted edits, unpushed commits, an open PR and live workers still keep it (#2296, #2220).

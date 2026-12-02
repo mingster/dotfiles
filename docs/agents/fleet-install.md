@@ -175,9 +175,9 @@ which worktrees a host removes.
 
 A worktree other than the main checkout is removed only when all of these hold:
 
-- its PR is merged or closed (no PR, an open PR, or a PR in another state keeps it);
+- it is settled: its PR is merged or closed, or its dispatch is failed, stopped or settled and it has no PR (an open PR keeps it, and so does no PR with no dispatch record);
 - the PR lookup worked (a failed lookup keeps it);
-- it has been idle 72 hours: no git change, no file change outside `node_modules`, `.next` and `.git`, and no terminal output;
+- a settled worktree has no idle wait. Without a PR or dispatch record it is kept ("no PR"), and only after 72 hours idle (no git change, no file change outside `node_modules`, `.next` and `.git`, no terminal output);
 - `git status --porcelain` is empty, untracked files included;
 - it has no commits that are not on the remote;
 - no live worker uses it: no unsettled dispatch for its path or its terminal, no agent in its terminals, no process with its
@@ -185,7 +185,7 @@ A worktree other than the main checkout is removed only when all of these hold:
 
 The sweep is skipped, keeping everything, when the Orca terminal list or the dispatch list could not be read whole.
 
-Idle terminals in the worktree close first. When a close fails the worktree is kept. Just before the delete the sweep checks
+Idle terminals in the worktree close first (for a settled worktree that includes a shell with recent output; an agent, a coordinator or own terminal, and a terminal of unknown age still keep it). When a close fails the worktree is kept. Just before the delete the sweep checks
 again that the tree is clean and nothing uses it. The branch is never deleted. Removal deletes the `node_modules` link
 and never the store entry it points at.
 
@@ -196,8 +196,10 @@ that fails keeps the worktree. Fields are tab separated: time, path, branch, hea
 2026-12-01T03:00:00+0000	<worktrees>/<repo>/<name>	<branch>	<sha>	123	MERGED
 ```
 
-`wrap-up.sh --dry-run` prints `Remove finished worktree <path> (PR <n> <state>)` or `Kept finished worktree <path> (<reason>)`
+`wrap-up.sh --dry-run` prints `Remove finished worktree <path> (PR <n> <state>[, dispatch settled])`, or `(dispatch settled)` when there is no PR, or `Kept finished worktree <path> (<reason>)`
 for each worktree, then one `finished worktrees:` line with the count per reason. It deletes nothing and writes no log.
+
+Wrap-up also releases every failed, stopped or settled dispatch whose terminal is not yet released (`worker-release`), on this host and its Orca environments, before the sweep runs. The preview prints `Release worker <id> (...)` for each. This happens in every host wide mode: `--scheduled`, `--daily`, a plain run, and `--fleet` (each fleet host runs it on its own Orca). `--finish-worker` releases its own dispatches and removes its own worktree only; the rest wait for the next round.
 
 A merged PR whose remote branch was deleted (common after a squash merge) shows as "commits not on the remote" and is
 kept. Remove it by hand after checking.
