@@ -432,6 +432,10 @@ case " \$* " in
     printf '%s\n' '{"ok":true,"result":{"dispatchId":"ctx_9495d9c62de4","taskId":"task_bb8ffda3ea2e","runId":"run_4ab48cf93d6c","state":"ready","agent":"claude","model":"claude-sonnet-5-5-medium","mode":"terminal","terminal":"term_fixture4242","workspace":"repo::'"$wt_proof"'","next":"next"}}'
     exit 0
     ;;
+  *" terminal read "*)
+    cat "$here/fixtures/copilot-screen/working.json"
+    exit 0
+    ;;
   *" worktree set "*)
     exit 0
     ;;
@@ -482,8 +486,13 @@ spec_file="$tmp/spec.txt"
 cat >"$spec_file" <<'EOS'
 Refs #1
 
+Grill approved: owner "go" 2026-12-02
+
 ## Acceptance
 - [ ] Do the task.
+
+## Allowed files
+- script/example.sh
 
 ## Out of scope
 Unrelated files.
@@ -534,9 +543,13 @@ nofin_spec="$tmp/nofin-spec.txt"
 cat >"$nofin_spec" <<'EOS'
 Refs #968
 Role: fullstack-dev.
+Grill approved: owner "go" 2026-12-02
 
 ## Acceptance
 - [ ] Do the task.
+
+## Allowed files
+- script/example.sh
 
 ## Out of scope
 Unrelated files.
@@ -591,9 +604,13 @@ ownfin_builder="$tmp/ownfin-builder.txt"
 cat >"$ownfin_builder" <<'EOS'
 Refs #968
 Role: fullstack-dev.
+Grill approved: owner "go" 2026-12-02
 
 ## Acceptance
 - [ ] Do the task.
+
+## Allowed files
+- script/example.sh
 
 ## Out of scope
 Unrelated files.
@@ -714,6 +731,20 @@ pair=$(pr_review_gates_worker_agent_model ctx_9495d9c62de4) || true
 [ "$pair" = $'claude\tclaude-sonnet-5-5-medium' ] && ok || bad "claude --run writes dispatch launch record ($pair)"
 grep -qE '^1'$'\t''[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z'$'\t\t''fullstack-dev$' "$TEAM_AUDIT_DISPATCHES" && [ "$(head -1 "$TEAM_AUDIT_DISPATCHES")" = $'issue\tdispatched_at\trepo\trole' ] \
   && ok || bad "claude --run appends issue<TAB>dispatched_at<TAB>repo<TAB>role to the dispatch log ($(cat "$TEAM_AUDIT_DISPATCHES" 2>&1))"
+
+# #2299: a fresh copilot start (no --retry-of) reaches submit_copilot_paste and prints one copilot-submit: line.
+set +e
+env -u BASH_ENV \
+  PATH="$run_path" ORCA_CLI_COMMAND="$orca_stub" ORCA_STUB_LOG="$tmp/orca-copilot-fresh.log" \
+  FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+  WORKER_STARTUP_STATE="$launch_state" WORKER_STARTUP_COPILOT_WAIT=0 WORKER_STARTUP_COPILOT_POLLS=1 \
+  bash --noprofile --norc "$script" --run run_x --spec "$spec_file" --title "#1|qa-sdet" --agent copilot --model gpt-6-luna \
+  --from term_coord --name n1 --repo "path:$clean" 2>"$tmp/copilot-fresh.err"
+ec=$?
+set -e
+[ "$ec" = 0 ] && ok || bad "fresh copilot start exits 0 ($ec) $(tail -3 "$tmp/copilot-fresh.err")"
+[ "$(grep -c '^copilot-submit:' "$tmp/copilot-fresh.err")" = 1 ] && grep -q '^copilot-submit: running terminal=term_' "$tmp/copilot-fresh.err" \
+  && ok || bad "fresh copilot start prints one copilot-submit: running line ($(grep copilot-submit "$tmp/copilot-fresh.err"))"
 
 # Dispatch log scoping: owner/repo from the Refs line, and no blank row when no issue number parses
 dispatch_run() { # <spec_file> [repo selector]
@@ -876,8 +907,10 @@ cp "$here/../lib/automation-path.sh" "$helper_dir/lib/automation-path.sh"
 cp "$here/../lib/app-path.sh" "$helper_dir/lib/app-path.sh"
 cp "$here/../lib/board-status.sh" "$helper_dir/lib/board-status.sh"
 cp "$here/../lib/worker-role.sh" "$helper_dir/lib/worker-role.sh"
+cp "$here/../lib/copilot-screen.sh" "$helper_dir/lib/copilot-screen.sh"
 cp "$here/../lib/node-modules-store.sh" "$helper_dir/lib/node-modules-store.sh"
 cp "$here/../lib/dotfiles-fresh.sh" "$helper_dir/lib/dotfiles-fresh.sh"
+cp "$here/../lib/protected-paths.sh" "$helper_dir/lib/protected-paths.sh"
 [ ! -f "$here/../brief-lint.sh" ] || cp "$here/../brief-lint.sh" "$helper_dir/brief-lint.sh"
 cp "$here/../worker-placement.py" "$helper_dir/worker-placement.py"
 cp "$here/../grok-trust.sh" "$helper_dir/grok-trust.sh"
@@ -2698,7 +2731,7 @@ role_stamp_start() { # <label> <expected role> <worker-startup args...>; checks 
     bash --noprofile --norc "$script" "$@" >/dev/null 2>"$tmp/stamp.err"
   ec=$?
   set -e
-  [ "$ec" = 0 ] || { bad "stamp $label: start exits 0 ($ec) $(head -3 "$tmp/stamp.err")"; return; }
+  [ "$ec" = 0 ] || { bad "stamp $label: start exits 0 ($ec) $(tail -3 "$tmp/stamp.err")"; return; }
   first=$(grep 'orchestration worker-start' "$log" | head -1 | sed 's/.*--spec //')
   [ "$first" = "Worker role: $want" ] && ok || bad "stamp $label: first line is 'Worker role: $want' (got '$first')"
 }
@@ -2731,7 +2764,7 @@ def fake_rpc(*a):
     if a[:2] == ('repo', 'list'):
         return repos
     raise fw.OrcaReadError('unexpected')
-pr = {'number': 7, 'headRefOid': 'a' * 40, 'headRefName': 'b', 'title': 't', 'body': ''}
+pr = {'number': 7, 'headRefOid': 'a' * 40, 'headRefName': 'b', 'title': 't', 'body': '', 'files': ['script/x.sh']}
 with patch.object(fw, 'rpc', side_effect=fake_rpc), patch.object(fw, 'pr_base_ref', return_value='main'):
     small = fw.issue_scan_route({'labels': [{'name': 'size:S'}]})
     large = fw.issue_scan_route({'labels': [{'name': 'size:L'}]})
@@ -2746,10 +2779,15 @@ for label, cmd in cases:
     title = cmd[cmd.index('--title') + 1]
     print('\t'.join([label, title.split('|', 1)[1], title] + [cmd[cmd.index(f) + 1] for f in ('--spec', '--agent', '--model')]))
 PY
+# A babysit brief says Setup: none, so the start runs git-only setup in the proof worktree: it must be a git clone.
+rm -rf "$wt_proof"
+git clone -q "$clean" "$wt_proof"
 while IFS=$'\t' read -r label want title cspec cagent cmodel; do
   role_stamp_start "$label" "$want" --run run_x --spec "$cspec" --title "$title" --agent "$cagent" \
     --model "$cmodel" --from term_coord --name n1 --repo "path:$clean"
 done <"$fw_cmds"
+rm -rf "$wt_proof"
+mkdir -p "$wt_proof"
 # #2131: a sensitive issue start from fleet-watch reaches worker-startup with --sensitive and is not refused.
 fw_sens="$tmp/fw-sens.txt"
 "$python3_real" - "$here/.." >"$fw_sens" <<'PY'
