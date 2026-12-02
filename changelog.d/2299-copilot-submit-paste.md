@@ -1,1 +1,1 @@
-Copilot worker starts press Enter once when the brief sits unsubmitted as a pasted block, so the owner no longer has to (#2299).
+Copilot worker starts press Enter when the brief sits unsubmitted in the input box (the last screen lines, so an old marker is ignored), then read the screen again, retry a swallowed Enter up to three times and report a failure if Copilot never starts (#2299).

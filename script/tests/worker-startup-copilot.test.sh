@@ -91,17 +91,22 @@ printf '%s\n' "$*" >> "$FAKE/calls"
 case "$1 $2" in
   "orchestration worker-start") echo '{"result":{"state":"ready","dispatchId":"ctx_9","terminal":{"handle":"term_w"}}}' ;;
   "terminal read") cat "$FAKE/screen" ;;
-  "terminal send") echo '{"result":{}}' ;;
+  "terminal send")
+    echo send >> "$FAKE/sends"
+    if [ -f "$FAKE/swallow" ] && [ "$(wc -l < "$FAKE/sends")" -le "$(cat "$FAKE/swallow")" ]; then :; elif [ -f "$FAKE/screen_after" ]; then cp "$FAKE/screen_after" "$FAKE/screen"; fi
+    echo '{"result":{}}' ;;
   "terminal rename"|"terminal set-pane-title"|"terminal list"|"terminal close") echo '{"result":{"terminals":[]}}' ;;
   *) echo "unexpected: $*" >&2; exit 99 ;;
 esac
 F
-screen_start() { # <screen text>
+screen_start() { # <screen text> [screen after Enter]
+  rm -f "$tmp/sends" "$tmp/swallow" "$tmp/screen_after"
   printf '%s\n' "$1" > "$tmp/screen"
+  [ -z "${2:-}" ] || printf '%s\n' "$2" > "$tmp/screen_after"
   start --title '#7|qa-sdet'
 }
 export WORKER_STARTUP_COPILOT_WAIT=0 WORKER_STARTUP_COPILOT_POLLS=2
-screen_start '{"result":{"screen":"❯ [Paste #1 - 12 lines]"}}'
+screen_start '{"result":{"screen":"❯ [Paste #1 - 12 lines]"}}' '{"result":{"screen":"Thinking"}}'
 [ "$(grep -c '^terminal send --terminal term_w --enter' "$tmp/calls")" -eq 1 ] || { cat "$tmp/out" "$tmp/calls"; fail "an unsubmitted paste gets exactly one Enter"; }
 echo "copilot unsubmitted paste: ok"
 screen_start '{"result":{"screen":"Do you trust the files in this folder? [Paste #1 - 12 lines]"}}'
@@ -111,3 +116,29 @@ echo "copilot trust question: ok"
 screen_start '{"result":{"screen":"Thinking about the brief"}}'
 ! grep -q '^terminal send' "$tmp/calls" || fail "a running worker gets no Enter"
 echo "copilot running worker: ok"
+
+# A stale marker in the history (not in the last lines) gets no Enter.
+stale=$(printf 'line\n%.0s' 1 2 3 4 5 6 7 8)
+screen_start "$(jq -cn --arg s "[Paste #1 - 12 lines]"$'\n'"$stale" '{result:{screen:$s}}')"
+! grep -q '^terminal send' "$tmp/calls" || fail "a stale marker in the history gets no Enter"
+echo "copilot stale marker: ok"
+
+# A swallowed Enter is retried and the start is confirmed once the marker is gone.
+export WORKER_STARTUP_COPILOT_POLLS=5
+printf '1\n' > "$tmp/swallow"
+printf '%s\n' '{"result":{"screen":"❯ [Paste #1 - 12 lines]"}}' > "$tmp/screen"
+printf '%s\n' '{"result":{"screen":"Thinking about the brief"}}' > "$tmp/screen_after"
+rm -f "$tmp/sends"
+start --title '#7|qa-sdet'
+[ "$(wc -l < "$tmp/sends")" -eq 2 ] || { cat "$tmp/out"; fail "a swallowed Enter is sent again (sends=$(wc -l < "$tmp/sends"))"; }
+grep -q "took the pasted brief" "$tmp/out" || fail "the retried start is confirmed"
+echo "copilot swallowed Enter: ok"
+
+# An Enter that never works is bounded and reported.
+printf '%s\n' '{"result":{"screen":"❯ [Paste #1 - 12 lines]"}}' > "$tmp/screen"
+rm -f "$tmp/sends" "$tmp/screen_after"
+printf '99\n' > "$tmp/swallow"
+WORKER_STARTUP_COPILOT_POLLS=10 start --title '#7|qa-sdet'
+[ "$(wc -l < "$tmp/sends")" -eq 3 ] || fail "Enter retries stop at three"
+grep -q "not started" "$tmp/out" || fail "a brief that never starts is reported"
+echo "copilot never starts: ok"

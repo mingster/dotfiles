@@ -12,7 +12,7 @@
 # --title must be "#<issue>|<role>" (for example "#123|qa-sdet"; a verifier uses its PR number), else exit 2.
 # After start the title is also set on the worker terminal and pane.
 # An --agent copilot start first adds its worktree path to trustedFolders in ~/.copilot/config.json on the execution host (copilot-trust.sh, #2279),
-# then presses Enter once if the brief sits unsubmitted as "[Paste #N - M lines]" (submit_copilot_paste).
+# then presses Enter (retried, then confirmed) if the brief sits unsubmitted as "[Paste #N - M lines]" (submit_copilot_paste).
 # A fullstack-dev or light-tier title ("#<issue>|<role>") started on an agent other than the one usage-gate.py pick
 # returns is refused (builder order: antigravity, grok, claude; --sensitive puts claude first: payments, wallet, ledger,
 # sign-in and permissions, database schema, or a unit antigravity failed twice; #2131). No pick agent line lets the start through.
@@ -797,30 +797,50 @@ surface_antigravity_screen() { # <agent> <worker-start json> [environment] [nost
 }
 
 # Copilot shows a pasted brief as "[Paste #N - M lines]" in its input box and waits for Enter, so an unattended start
-# stalls until the owner presses it. Poll the screen after the start and send Enter once when that marker is the pending input.
+# stalls until the owner presses it. Poll the screen after the start and send Enter when that marker is in the live input box
+# (the last lines of the screen, so an old marker in the history is ignored). Then read again: while the marker is still
+# there the Enter was swallowed, so send it again, up to WORKER_STARTUP_COPILOT_ENTERS times (default 3), and report a failure.
 # A folder trust question is never answered: copilot-trust.sh pre-trusts the worktree, and an untrusted path stays blocked.
+copilot_screen_tail() { # <orca json> -> the last 6 lines of the screen text
+  { jq -r '.result.screen // .screen // empty' <<<"$1" 2>/dev/null || printf '%s\n' "$1"; } | tail -n 6
+}
+
 submit_copilot_paste() { # <agent> <worker-start json> [environment]
-  local agent=$1 start_json=$2 env=${3:-} handle screen i
+  local agent=$1 start_json=$2 env=${3:-} handle screen tail_text i sent=0 max=${WORKER_STARTUP_COPILOT_ENTERS:-3}
+  local marker='\[Paste #[0-9]+ - [0-9]+ lines?\]'
   [ "$agent" = copilot ] || return 0
   handle=$(jq -r '.result.terminal | if type == "object" then (.handle // .id // empty) else (. // empty) end' <<<"$start_json" 2>/dev/null || true)
   [ -n "$handle" ] || return 0
   for ((i = 0; i < ${WORKER_STARTUP_COPILOT_POLLS:-6}; i++)); do
     sleep "${WORKER_STARTUP_COPILOT_WAIT:-5}"
     screen=$("$orca" terminal read --terminal "$handle" --screen --json ${env:+--environment "$env"} 2>/dev/null) || continue
-    if grep -qiE 'trust the files|trust this folder' <<<"$screen"; then
+    tail_text=$(copilot_screen_tail "$screen")
+    if grep -qiE 'trust the files|trust this folder' <<<"$tail_text"; then
       echo "worker-startup: copilot asks for folder trust on $handle; not answered (#2279)" >&2
       return 0
     fi
-    if grep -qE '\[Paste #[0-9]+ - [0-9]+ lines?\]' <<<"$screen"; then
+    if grep -qE "$marker" <<<"$tail_text"; then
+      if [ "$sent" -ge "$max" ]; then
+        echo "worker-startup: copilot terminal $handle still shows the pasted brief after $sent Enter presses; not started" >&2
+        return 1
+      fi
       if "$orca" terminal send --terminal "$handle" --enter ${env:+--environment "$env"} >/dev/null 2>&1; then
-        echo "worker-startup: sent Enter to submit the pasted brief on copilot terminal $handle" >&2
+        sent=$((sent + 1))
+        echo "worker-startup: sent Enter $sent to submit the pasted brief on copilot terminal $handle" >&2
       else
         echo "worker-startup: could not send Enter to copilot terminal $handle" >&2
+        return 1
       fi
-      return 0
+      continue
     fi
-    ! grep -qE 'Requested action|Copilot needs information|Thinking|Working' <<<"$screen" || return 0
+    # No marker in the input box: after an Enter this confirms the brief was submitted.
+    [ "$sent" -eq 0 ] || { echo "worker-startup: copilot terminal $handle took the pasted brief" >&2; return 0; }
+    ! grep -qE 'Requested action|Copilot needs information|Thinking|Working' <<<"$tail_text" || return 0
   done
+  if [ "$sent" -gt 0 ]; then
+    echo "worker-startup: could not confirm copilot started on $handle after $sent Enter presses" >&2
+    return 1
+  fi
   return 0
 }
 
@@ -1529,7 +1549,7 @@ run_mode() {
       --worktree "$worktree_sel" --agent "$agent" --from "$from" ${model:+--model "$model"} || exit $?
     local agy_ec=0
     surface_antigravity_screen "$agent" "$start_out" || agy_ec=$?
-    [ "$agy_ec" -ne 0 ] || { submit_copilot_paste "$agent" "$start_out"; return 0; }
+    [ "$agy_ec" -ne 0 ] || { submit_copilot_paste "$agent" "$start_out" || true; return 0; }
     [ "$agy_ec" -eq "$AGY_SIGNIN_EXIT" ] || exit "$agy_ec"
     # A --retry-of start has no brief or title, so it is never a verifier here and always swaps.
     WORKER_STARTUP_AGY_SIGNIN= agy_host_rule after "$(agy_host_label '')" '' '' || true
@@ -1904,7 +1924,7 @@ run_mode() {
     release_claim
     exit "$agy_ec"
   fi
-  submit_copilot_paste "$agent" "$start_out" "$environment"
+  submit_copilot_paste "$agent" "$start_out" "$environment" || true # a failure is reported on stderr; the worker stays started
   apply_terminal_title "$title" "$start_out" "$environment"
   # Only a worktree this start created: a reused one may hold terminals that are not ours.
   [ "$created_wt" != 1 ] || close_extra_terminals "$start_out" "$wt" "$environment"
