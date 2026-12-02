@@ -14,6 +14,11 @@ mkdir -p "$work/bin"
 cat > "$work/bin/gh" <<'GH'
 #!/usr/bin/env bash
 echo "gh $*" >> "$FX/calls"
+if [[ "$1 $2" == "pr view" ]]; then
+  f="$FX/gh-view-${5//\//_}-$3.json"
+  if [[ -e "$f" ]]; then cat "$f"; else echo '{}'; fi
+  exit 0
+fi
 [[ "$1 $2 $5 $6" == "pr list --state open" || "$1 $2 $5 $6" == "issue list --state open" ]] \
   || { echo "MUTATE gh $*" >> "$FX/calls"; exit 9; }
 f="$FX/gh-$1-${4//\//_}.json"
@@ -199,6 +204,9 @@ orphan_pr() { # <json of one PR> [fake gh file]
   echo '{"ok":true,"result":{"tasks":[{"id":"t1","title":"#41|fullstack-dev"}]}}' > "$FX/tasks.json"
   echo '{"ok":true,"result":{"tasks":[]}}' > "$FX/tasks-full.json"
   echo "[$1]" > "$FX/${2:-gh-pr-o_proj.json}"
+  # the fake pr view serves files, commits and statusCheckRollup of that PR from the same JSON
+  local repo=${2:-gh-pr-o_proj.json}; repo=${repo#gh-pr-}; repo=${repo%.json}
+  echo "$1" > "$FX/gh-view-$repo-$(echo "$1" | python3 -c 'import json,sys; print(json.load(sys.stdin)["number"])').json"
 }
 reset; orphan_pr '{"number":51,"title":"spec","body":"","headRefName":"b","isDraft":true,"createdAt":"2026-12-02T01:00:00Z","files":[{"path":"docs/intent/x/spec.md"}],"comments":[],"commits":[]}'
 expect 'W4 owner sign-off for a draft owner gated PR' "[W4] owner sign-off: o/proj#51 (spec) waits for the owner's signature since 2026-12-02T01:00:00Z; ask the owner once, citing any recorded owner decision first"
@@ -214,7 +222,7 @@ head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 orphan_pr "{\"number\":60,\"title\":\"fix\",\"body\":\"\",\"headRefName\":\"b\",\"headRefOid\":\"$head\",\"isDraft\":false,\"files\":[{\"path\":\"script/x.sh\"}],\"comments\":[{\"body\":\"Verdict: PASS head=$head verifier=v author=a\"}],\"commits\":[],\"statusCheckRollup\":[{\"conclusion\":\"SUCCESS\"},{\"conclusion\":\"SKIPPED\"}]}" gh-pr-mingster_dotfiles.json
 echo '[]' > "$FX/gh-pr-o_proj.json"
 expect 'W4 owner merge for a green dotfiles PR with Verdict PASS' '[W4] owner merge: mingster/dotfiles#60 ready to merge'
-sed -i.bak 's/"SUCCESS"/"FAILURE"/' "$FX/gh-pr-mingster_dotfiles.json"
+sed -i.bak 's/"SUCCESS"/"FAILURE"/' "$FX/gh-view-mingster_dotfiles-60.json"
 expect 'W4 a red check keeps the orphan line' '[M1] ORPHAN PR mingster/dotfiles#60'
 
 # An ordinary code PR with no owner keeps the orphan line.

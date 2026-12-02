@@ -86,7 +86,7 @@ def gather(args, config):
     for repo in repos:
         entry = {}
         try:
-            entry['prs'] = gh_list('pr', repo, 'number,title,body,headRefName,headRefOid,labels,comments,files,isDraft,createdAt,commits,statusCheckRollup', PR_LIMIT)
+            entry['prs'] = gh_list('pr', repo, 'number,title,body,headRefName,headRefOid,labels,comments,isDraft,createdAt', PR_LIMIT)
         except Unreadable as e:
             entry['prs'] = e
         try:
@@ -409,9 +409,19 @@ def verdict_pass_at_head(pr):
     return newest in ('PASS', 'PASS+NOTES')
 
 
+def pr_detail(repo, pr):
+    """Files, commits and checks of one orphan PR. Too heavy for the list call, so read per PR; {} when unreadable."""
+    try:
+        detail = run_json(['gh', 'pr', 'view', str(pr['number']), '-R', repo, '--json', 'files,commits,statusCheckRollup'])
+    except Unreadable:
+        return {}
+    return detail if isinstance(detail, dict) else {}
+
+
 def orphan_line(repo, pr):
     """M1 line for a PR with no live owner: an owner signature or merge is not a builder's job."""
     title = pr.get('title', '')[:60]
+    pr = dict(pr, **pr_detail(repo, pr))
     if owner_gated(pr) and (pr.get('isDraft') or not owner_approved(pr)):
         return ("[W4] owner sign-off: %s#%d (%s) waits for the owner's signature since %s; "
                 "ask the owner once, citing any recorded owner decision first"
