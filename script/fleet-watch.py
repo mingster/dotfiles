@@ -10534,7 +10534,6 @@ def clear_issue_deferral(state, repo, number):
     state.get('issue_scan_deferred', {}).get(repo, {}).pop(str(number), None)
     state.get('issue_scan_skips', {}).get(repo, {}).pop(str(number), None)
     state.get('dotfiles_deferred', {}).pop(str(number), None)
-    clear_lint_fix(state, repo, number)
 
 
 def pr_has_owner_worker(workers, pr_row):

@@ -111,6 +111,11 @@ class ReadyTimeLint(unittest.TestCase):
         self.assertEqual(len(comments(calls)), 1)
         self.assertEqual(state['issue_scan_lint_fix'][REPO]['9']['raw'], fw.issue_raw_hash(issue))
 
+    def test_a_start_from_a_comment_brief_keeps_the_queued_body_fix(self):
+        state, acts = fresh_state(), []
+        scan([row(11, body='just words', comments=[{'body': FULL}])], state, acts)
+        self.assertIn('11', state['issue_scan_lint_fix'][REPO])
+
     def test_a_lint_tool_failure_is_not_reported_as_a_missing_part(self):
         state, calls = fresh_state(), []
         with patch.object(fw, 'brief_lint_missing', return_value=['brief-lint failed']):
