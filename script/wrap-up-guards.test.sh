@@ -1065,6 +1065,60 @@ bash "$here/wrap-up.sh" --apply --worktrees-only --repo "$irepo" > "$tmp/output"
 [ "$(cat "$idle/rm.log")" = 'worktree rm --worktree id:w-gone --force' ] || idle_fail "only the pushed worktree may go: $(cat "$idle/rm.log")"
 unset FAKE_PRS
 echo 'ok an open PR branch and unpushed commits keep an idle worktree'
+# #2296: a merged or closed PR, or an ended dispatch, removes a worktree at once (no 72 hour wait, fresh files and a recent
+# shell included); uncommitted edits, unpushed commits and an open PR still keep it. A failed dispatch is released, in the preview too.
+for n in merged failed dirty unpushed open none wid; do
+  git -C "$idle/repo" worktree add -qb "s-$n" "$idle/s-$n"
+  echo "$n" > "$idle/s-$n/$n.txt"; git -C "$idle/s-$n" add "$n.txt"; git -C "$idle/s-$n" commit -qm "s $n"
+  [ "$n" = unpushed ] || git -C "$idle/s-$n" push -q origin "s-$n:s-$n-copy"
+  git -C "$idle/repo" worktree lock "$idle/s-$n"
+done
+echo edit >> "$idle/s-dirty/dirty.txt"
+backdate "$idle/s-open"
+sm=$(cd "$idle/s-merged" && pwd -P); sf=$(cd "$idle/s-failed" && pwd -P); sd=$(cd "$idle/s-dirty" && pwd -P)
+sw=$(cd "$idle/s-wid" && pwd -P)
+su=$(cd "$idle/s-unpushed" && pwd -P); so=$(cd "$idle/s-open" && pwd -P); sn=$(cd "$idle/s-none" && pwd -P)
+printf '{"ok":true,"result":{"worktrees":[{"id":"w-main","path":"%s","isMainWorktree":true},{"id":"w-sm","path":"%s"},{"id":"w-sf","path":"%s"},{"id":"w-sd","path":"%s"},{"id":"w-su","path":"%s"},{"id":"w-so","path":"%s"},{"id":"w-sn","path":"%s"},{"id":"w-sw","path":"%s"}]}}\n' \
+  "$irepo" "$sm" "$sf" "$sd" "$su" "$so" "$sn" "$sw" > "$idle/wts.json"
+now_ms=$(($(date +%s) * 1000))
+printf '{"ok":true,"result":{"terminals":[{"handle":"t-sf","worktreePath":"%s","lastOutputAt":%s,"agentIdentity":null},{"handle":"t-sn","worktreePath":"%s","lastOutputAt":%s,"agentIdentity":null}]}}\n' "$sf" "$now_ms" "$sn" "$now_ms" > "$idle/terms.json"
+printf '{"ok":true,"result":{"workers":[{"dispatchId":"d-sm","state":"succeeded","terminalState":"released","workspace":"repo::%s"},{"dispatchId":"d-sf","state":"failed","liveness":"exited","terminal":"t-sf","terminalState":"reclaimable","workspace":"repo::%s"},{"dispatchId":"d-so","state":"failed","terminalState":"released","workspace":"repo::%s"},{"dispatchId":"d-su","state":"succeeded","terminalState":"released","workspace":"repo::%s"},{"dispatchId":"d-sw","state":"failed","terminalState":"released","worktreeId":"w-sw"}],"page":{"hasMore":false}}}\n' "$sm" "$sf" "$so" "$su" > "$idle/workers.json"
+cat > "$tmp/bin/orca-settled" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  'environment list'*) echo '{"ok":true,"result":{"environments":[]}}' ;;
+  'orchestration worker-list '*) cat "$FAKE_DIR/workers.json" ;;
+  'orchestration run-list '*) echo '{"ok":true,"result":{"runs":[{"id":"run-1"}],"page":{"hasMore":false}}}' ;;
+  'orchestration worker-release '*) echo "$*" >> "$FAKE_DIR/release.log"; echo '{"ok":true,"result":{"state":"released"}}' ;;
+  *) exec "$SETTLED_BASE" "$@" ;;
+esac
+FAKE
+chmod +x "$tmp/bin/orca-settled"
+export SETTLED_BASE="$tmp/bin/orca-idle953"
+export FAKE_PRS='[{"number":21,"headRefName":"s-merged","headRefOid":"x","state":"MERGED"},{"number":22,"headRefName":"s-dirty","headRefOid":"x","state":"MERGED"},{"number":23,"headRefName":"s-unpushed","headRefOid":"x","state":"CLOSED"},{"number":24,"headRefName":"s-open","headRefOid":"x","state":"OPEN"}]'
+: > "$idle/rm.log"; : > "$idle/release.log"
+ORCA_CLI_COMMAND="$tmp/bin/orca-settled" bash "$here/wrap-up.sh" --dry-run --worktrees-only --repo "$irepo" > "$tmp/output" 2> "$tmp/stderr" || true
+[ ! -s "$idle/rm.log" ] && [ ! -s "$idle/release.log" ] || idle_fail 'a dry run changed something'
+has "Remove finished worktree $sm (PR 21 MERGED, dispatch settled)" || idle_fail 'the merged PR worktree is not in the preview'
+has "Remove finished worktree $sf (dispatch settled; closes 1 idle terminals first)" || idle_fail 'the failed dispatch worktree is not in the preview'
+has 'Release worker d-sf (local, state failed)' || idle_fail 'the failed dispatch release is not in the preview'
+has "Kept finished worktree $sd (uncommitted or untracked files)" || idle_fail 'the dirty worktree is not kept with its reason'
+has "Kept finished worktree $su (commits not on the remote)" || idle_fail 'the unpushed worktree is not kept with its reason'
+has "Kept finished worktree $so (open PR)" || idle_fail 'a failed dispatch with an open PR is not kept'
+has "Kept finished worktree $sn (terminal output within 72 hours)" || idle_fail 'no PR and no dispatch must keep the idle rule'
+# --finish-worker also runs the settled round for its repo (#2296): the preview names the release and the removals.
+DRY_RUN=1 ORCA_CLI_COMMAND="$tmp/bin/orca-settled" bash "$here/wrap-up.sh" --finish-worker --worktree "$sd" --dispatch d-sd --skip-head-checks 'fixture' > "$tmp/output" 2> "$tmp/stderr" || true
+has 'Release worker d-sf (local, state failed)' || idle_fail 'finish-worker did not plan the failed dispatch release'
+has "Remove finished worktree $sm (PR 21 MERGED, dispatch settled)" || idle_fail 'finish-worker did not plan the settled removal'
+[ ! -s "$idle/rm.log" ] && [ ! -s "$idle/release.log" ] || idle_fail 'a finish-worker dry run changed something'
+ORCA_CLI_COMMAND="$tmp/bin/orca-settled" bash "$here/wrap-up.sh" --apply --worktrees-only --repo "$irepo" > "$tmp/output" 2> "$tmp/stderr" || true
+grep -Fxq 'worktree rm --worktree id:w-sm --force' "$idle/rm.log" || idle_fail 'the merged and settled worktree was not removed'
+grep -Fxq 'worktree rm --worktree id:w-sf --force' "$idle/rm.log" || idle_fail 'the failed dispatch worktree was not removed'
+[ "$(wc -l < "$idle/rm.log" | tr -d " ")" = 3 ] || idle_fail "only the three settled worktrees may go: $(cat "$idle/rm.log")"
+grep -Fxq "worktree rm --worktree id:w-sw --force" "$idle/rm.log" || idle_fail "a dispatch naming its worktree by id only was not removed"
+grep -Fq 'worker-release --dispatch d-sf' "$idle/release.log" || idle_fail 'the failed dispatch was not released'
+unset FAKE_PRS
+echo 'ok a merged PR or an ended dispatch removes a worktree at once; dirty, unpushed and open PR stay; a failed dispatch is released'
 # #1083: a peer_changed worker-show error is reported and skipped; the run and the other worktrees go on.
 cat > "$tmp/bin/orca-peer" <<'FAKE'
 #!/usr/bin/env bash
