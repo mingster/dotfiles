@@ -11,10 +11,13 @@ brew update
 # Leave out the toolchain: the orca, antigravity and antigravity-ide casks and the bun formula.
 # A tap cask can print as stablyai/orca/orca, so compare the last path part.
 skip_toolchain() { awk -F/ '$NF != "orca" && $NF != "antigravity" && $NF != "antigravity-ide" && $NF != "bun"'; }
-formulae=$(brew outdated --formula --quiet | skip_toolchain)
+# A failed listing is reported and skipped; the rest of the script still runs.
+formulae=$(brew outdated --formula --quiet) || { echo "update.sh: brew outdated --formula failed; no formulae upgraded" >&2; formulae=; }
+formulae=$(printf '%s\n' "$formulae" | skip_toolchain)
 # shellcheck disable=SC2086
 [ -z "$formulae" ] || brew upgrade --formula $formulae
-casks=$(brew outdated --cask --greedy --quiet | skip_toolchain)
+casks=$(brew outdated --cask --greedy --quiet) || { echo "update.sh: brew outdated --cask failed; no casks upgraded" >&2; casks=; }
+casks=$(printf '%s\n' "$casks" | skip_toolchain)
 # shellcheck disable=SC2086
 [ -z "$casks" ] || brew upgrade --cask --greedy $casks
 
