@@ -2760,10 +2760,15 @@ for label, cmd in cases:
     title = cmd[cmd.index('--title') + 1]
     print('\t'.join([label, title.split('|', 1)[1], title] + [cmd[cmd.index(f) + 1] for f in ('--spec', '--agent', '--model')]))
 PY
+# A babysit brief says Setup: none, so the start runs git-only setup in the proof worktree: it must be a git clone.
+rm -rf "$wt_proof"
+git clone -q "$clean" "$wt_proof"
 while IFS=$'\t' read -r label want title cspec cagent cmodel; do
   role_stamp_start "$label" "$want" --run run_x --spec "$cspec" --title "$title" --agent "$cagent" \
     --model "$cmodel" --from term_coord --name n1 --repo "path:$clean"
 done <"$fw_cmds"
+rm -rf "$wt_proof"
+mkdir -p "$wt_proof"
 # #2131: a sensitive issue start from fleet-watch reaches worker-startup with --sensitive and is not refused.
 fw_sens="$tmp/fw-sens.txt"
 "$python3_real" - "$here/.." >"$fw_sens" <<'PY'
