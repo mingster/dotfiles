@@ -1036,6 +1036,8 @@ b2277 "$tmp/g4.md" '' '' ''; chk2277 "both missing" "$tmp/g4.md" 1 "$MA"$'\n'"$M
 b2277 "$tmp/g5.md" $'\nType: build\nTests: script/tests/x.test.sh' '' "$GR"; chk2277 "Type build, no Allowed files" "$tmp/g5.md" 1 "$MA"
 b2277 "$tmp/g6.md" '' $'\nAllowed files: script/foo.sh' "$GR"; chk2277 "inline Allowed files" "$tmp/g6.md" 0 ""
 b2277 "$tmp/g7.md" '' $'\n**Allowed files:** script/foo.sh' "- **Grill approved:** yes"; chk2277 "bold Allowed files and Grill" "$tmp/g7.md" 0 ""
+b2277 "$tmp/g7b.md" '' $'\n**Allowed files:**\n- script/foo.sh\n' "$GR"; chk2277 "bold Allowed files label alone, list below" "$tmp/g7b.md" 0 ""
+b2277 "$tmp/g7c.md" '' $'\n**Allowed files:**\n' "$GR"; chk2277 "bold Allowed files label alone, no list" "$tmp/g7c.md" 1 "$MA"
 b2277 "$tmp/g8.md" '' "$NONE" "$GR"; chk2277 "build brief with None is refused" "$tmp/g8.md" 1 "$MA"
 b2277 "$tmp/v1.md" $'\nType: verify\nRun script/post-verdict.sh' "$NONE" ''; chk2277 "verify brief with None passes" "$tmp/v1.md" 0 ""
 b2277 "$tmp/v2.md" $'\nType: verify\nRun script/post-verdict.sh' '' ''; chk2277 "verify brief with no section fails" "$tmp/v2.md" 1 "$MA"

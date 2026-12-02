@@ -238,6 +238,7 @@ function harvest_searches(line,    rest, chunk, bare) {
 /^\*\*[^*]+:\*\*/ {
   if ($0 ~ /^\*\*Acceptance( criteria)?:\*\*/) sec = "Acceptance"
   else if ($0 ~ /^\*\*(Out of scope|Non-goals|Allowed files \/ scope boundaries):\*\*/) sec = "Out of scope"
+  else if ($0 ~ /^\*\*Allowed files:\*\*/) sec = "Allowed"
   else sec = ""
   rest = $0
   sub(/^\*\*[^*]+:\*\*/, "", rest)
