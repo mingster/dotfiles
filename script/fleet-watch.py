@@ -6913,6 +6913,16 @@ def triage_backlog_unchanged(backlog, last):
     return True
 
 
+def triage_backlog_has_new(backlog, last):
+    """True when the backlog holds an issue number the last triage start did not see (#2321)."""
+    if not isinstance(backlog, dict) or not isinstance(last, dict):
+        return False
+    try:
+        return bool({int(n) for n in backlog} - {int(n) for n in last['issues']})
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def build_triage_command(config, repo, agent, model):
     scan = config['issue_scan']
     root = _issue_scan_repo_root(config, repo)
@@ -7132,10 +7142,16 @@ def issue_scan_try_triage(
             recent = now - float(last_starts.get(repo)) < interval
         except (TypeError, ValueError):
             recent = False
+        backlog = None
         if recent and not urgent:
-            log_bits.append('triage_skip_recent')
-            continue
-        backlog = (list_backlog or fetch_triage_backlog)(repo)
+            # The interval holds for a backlog the last start already saw; an issue it never saw is new work for
+            # the free seat, so it does not wait out the interval (#2321).
+            backlog = (list_backlog or fetch_triage_backlog)(repo)
+            if not triage_backlog_has_new(backlog, last_seen.get(repo)):
+                log_bits.append('triage_skip_recent')
+                continue
+        if backlog is None:
+            backlog = (list_backlog or fetch_triage_backlog)(repo)
         if backlog is None:
             log_bits.append('triage_list_failed')
             continue
