@@ -16,7 +16,7 @@ from test_fleet_watch_1204 import fake_rpc  # noqa: E402
 from test_fleet_watch_park import REPO, issue_row, scan_config  # noqa: E402
 
 NOW = 1000
-FULL = '## Acceptance\n- x\n\n## Out of scope\nnone\n'
+FULL = '## Acceptance\n- x\n\n## Out of scope\nnone\n\n## Allowed files\n- script/foo.sh\n\nGrill approved: fixture\n\n'
 
 
 def row(number, body=None, labels=('ready-for-agent',), **extra):
@@ -77,7 +77,7 @@ class SkipReasons(unittest.TestCase):
     def test_the_real_brief_lint_names_what_it_found_missing(self):
         # No mock: the brief has Acceptance but no Out of scope, and brief-lint.sh itself says so.
         state, _n, _b, starts = scan([row(2, body='## Acceptance\n- x\n')])
-        self.assertEqual(reason(state, 2), 'brief_lint: missing Out of scope')
+        self.assertEqual(reason(state, 2), 'brief_lint: missing Out of scope and Allowed files and Grill approved')
         self.assertEqual(starts, [])
 
     def test_the_real_brief_lint_passes_a_full_brief(self):

@@ -22,7 +22,7 @@ VALID_BRIEF = (
     '## Acceptance\n'
     '- [ ] prove it\n\n'
     '## Out of scope\n'
-    'other files\n\n'
+    'other files\n\n## Allowed files\n- script/foo.sh\n\nGrill approved: fixture\n\n'
     '## Verify\n'
     'bash script/checks-local.sh\n\n'
     '## Finish\n'
@@ -451,7 +451,7 @@ class LintStuckIssue(unittest.TestCase):
     def test_second_lint_failure_relabels_to_needs_triage(self):
         state = {'issue_scan_backlog_sweep_at': NOW}
         bad = issue(1, ['ready-for-agent'], '## Acceptance criteria\n- prove it')
-        bad['comments'] = [{'body': 'brief-lint: Out of scope'}]
+        bad['comments'] = [{'body': 'brief-lint: Out of scope, Allowed files, Grill approved'}]
         gh_calls = []
 
         def act(command):
