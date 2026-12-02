@@ -6914,13 +6914,15 @@ def triage_backlog_unchanged(backlog, last):
 
 
 def triage_backlog_has_new(backlog, last):
-    """True when the backlog holds an issue number the last triage start did not see (#2321)."""
-    if not isinstance(backlog, dict) or not isinstance(last, dict):
+    """True when the backlog holds an issue number the last triage start did not see (#2321).
+
+    A missing or unreadable earlier snapshot cannot prove the backlog was seen, so a per issue backlog counts as new."""
+    if not isinstance(backlog, dict) or not backlog:
         return False
     try:
         return bool({int(n) for n in backlog} - {int(n) for n in last['issues']})
     except (KeyError, TypeError, ValueError):
-        return False
+        return True
 
 
 def build_triage_command(config, repo, agent, model):

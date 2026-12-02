@@ -98,6 +98,12 @@ class TriageWorker(unittest.TestCase):
         self.assertIn('triage_list_failed', bits)
         self.assertNotIn('triage_skip_recent', bits)
 
+    def test_no_earlier_snapshot_inside_the_interval_starts_for_a_new_backlog(self):
+        repo = scan_config('/w')['issue_scan']['repos'][0]
+        state = {'issue_scan_backlog_sweep_at': NOW, 'issue_scan_triage_at': {repo: NOW - 600}}
+        triage, bits, _state = run([], backlog={5: '2026-01-01T00:00:00Z'}, state=state)
+        self.assertEqual(len(triage), 1, bits)
+
     def live(self, n, title='#1|fullstack-dev'):
         return [{'dispatchId': 'd%d' % i, 'dispatchStatus': 'running', 'terminalState': 'active', '_task_title': title,
                  'projection': {'liveness': {'verdict': 'live'}, 'host': {'id': 'local'}}} for i in range(n)]
