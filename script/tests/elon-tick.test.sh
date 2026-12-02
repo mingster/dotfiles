@@ -14,6 +14,12 @@ mkdir -p "$work/bin"
 cat > "$work/bin/gh" <<'GH'
 #!/usr/bin/env bash
 echo "gh $*" >> "$FX/calls"
+# pr view detail comes only from $FX/gh-view-<repo>-<n>.json, never from the list row; missing or .fail exits 1.
+if [[ "$1 $2 $4" == "pr view -R" ]]; then
+  f="$FX/gh-view-${5//\//_}-$3.json"
+  [[ -e "$f" && ! -e "$f.fail" ]] || exit 1
+  cat "$f"; exit 0
+fi
 [[ "$1 $2 $5 $6" == "pr list --state open" || "$1 $2 $5 $6" == "issue list --state open" ]] \
   || { echo "MUTATE gh $*" >> "$FX/calls"; exit 9; }
 f="$FX/gh-$1-${4//\//_}.json"
@@ -66,6 +72,7 @@ EOF
     > "$FX/gh-pr-o_proj.json"
   echo '[{"number":40,"title":"bug","body":"","labels":[]}]' > "$FX/gh-issue-o_proj.json"
   touch "$FX/waiter"
+  view 50 '{"files":[{"path":"script/x.sh"}],"isDraft":false,"createdAt":"2026-12-02T01:00:00Z"}'
   # The fleet-watch automation (#1838): install-fleet-automations.sh --status output and the wrapper log, one finished pass now.
   printf 'fleet-watch: enabled\nwrap-up-daily: enabled\n' > "$FX/fw.status"
   fw_end 60
@@ -75,6 +82,9 @@ EOF
   printf '#!/usr/bin/env bash\necho "mailbox $*" >> "$FX/calls"\n' > "$FX/root/.claude/bin/support-mailbox.sh"
   : > "$FX/calls"
 }
+
+# view <n> <json>: the gh pr view answer for o/proj#<n>.
+view() { printf '%s' "$2" > "$FX/gh-view-o_proj-$1.json"; }
 
 # heavy_state <at> <hosts json> <unread json> [open_asks json]: the fleet-watch state with its heavy job report (#2068).
 heavy_state() {
@@ -427,6 +437,60 @@ reset; fw_end 3600; set_fw_state issue_scan_lint_fix '{"o/proj": {"51": {"hash":
 expect 'W5 stale fleet-watch' '[W5] NOT CHECKED: fleet-watch finished no recent pass'
 [[ $out != *'zz_part'* ]] || fail 'W5 stale fleet-watch prints no lint line'
 tests=$((tests + 1))
+# Owner sign-off (#2314): an orphan PR on an owner gated path asks the owner, not a builder.
+# orphan: no live owner for o/proj#50 (the live worker is on issue 41).
+orphan() {
+  reset; worker live in_progress /x/workspaces/proj/issue-41 > "$FX/workers-local-active.json"
+  echo '{"ok":true,"result":{"tasks":[{"id":"t1","title":"#41|fullstack-dev"}]}}' > "$FX/tasks.json"
+  echo '{"ok":true,"result":{"tasks":[]}}' > "$FX/tasks-full.json"
+}
+signoff='[W4] owner sign-off: o/proj#50 (fix 40) waits for the owner'"'"'s signature since opened 2026-12-02T01:00:00Z; ask the owner once, citing any recorded owner decision first (owner-decisions.sh)'
+no_orphan() { [[ $out != *"ORPHAN PR o/proj#50"* ]] || fail "$1: printed ORPHAN"; }
+
+orphan
+expect 'M1 orphan PR detail is read' '[M1] ORPHAN PR o/proj#50'
+[[ $(grep -c '^gh pr view 50 -R o/proj --json files,isDraft,createdAt$' "$FX/calls") -eq 1 ]] \
+  || fail "M1 view once per orphan PR: $(grep '^gh pr view' "$FX/calls")"
+grep -q '^gh pr list -R o/proj --state open --limit 200 --json number,title,body,headRefName,headRefOid,labels,comments$' "$FX/calls" \
+  || fail "M1 pr list fields changed: $(grep '^gh pr list' "$FX/calls")"
+
+orphan; view 50 '{"files":[{"path":"docs/intent/x/spec.md"}],"isDraft":true,"createdAt":"2026-12-02T01:00:00Z"}'
+expect 'M1 draft intent PR waits for sign-off' "$signoff"; no_orphan 'M1 draft intent PR'
+
+orphan; view 50 '{"files":[{"path":"README.md"},{"path":".claude/hooks/x.sh"}],"isDraft":false,"createdAt":"2026-12-02T01:00:00Z"}'
+expect 'M1 hook PR waits for sign-off' "$signoff"; no_orphan 'M1 hook PR'
+
+orphan; view 50 '{"files":[{"path":"docs/intent/x/spec.md"}],"isDraft":false,"createdAt":"2026-12-02T01:00:00Z"}'
+expect 'M1 non-draft intent PR is ORPHAN (known limit)' '[M1] ORPHAN PR o/proj#50'
+[[ $out != *"owner sign-off"* ]] || fail 'M1 non-draft intent PR printed sign-off'
+
+for draft in true false; do
+  orphan; view 50 '{"files":[{"path":"script/x.sh"}],"isDraft":'"$draft"',"createdAt":"2026-12-02T01:00:00Z"}'
+  expect "M1 code PR draft=$draft is ORPHAN" '[M1] ORPHAN PR o/proj#50'
+  [[ $out != *"owner sign-off"* ]] || fail "M1 code PR draft=$draft printed sign-off"
+done
+
+notchecked='[M1] NOT CHECKED: PR detail o/proj#50 (fix 40): '
+hundred=$(python3 -c 'import json; print(json.dumps({"files": [{"path": "f%d" % i} for i in range(100)], "isDraft": False, "createdAt": "x"}))')
+for bad in FAIL '{}' 'not json' '{"files":[{}],"isDraft":false,"createdAt":"x"}' '{"files":[{"path":3}],"isDraft":false,"createdAt":"x"}' \
+    "$hundred" '{"files":[{"path":".claude/hooks/x.sh"}],"createdAt":"x"}' '{"files":[{"path":".claude/hooks/x.sh"}],"isDraft":true}'; do
+  orphan
+  if [[ $bad == FAIL ]]; then touch "$FX/gh-view-o_proj-50.json.fail"; else view 50 "$bad"; fi
+  expect "M1 unreadable detail ${bad:0:40}" "$notchecked"
+  [[ $out == *"; do not dispatch a PR owner until it reads"* ]] || fail "M1 unreadable detail ${bad:0:40}: no tail"
+  no_orphan "M1 unreadable detail ${bad:0:40}"
+  [[ $out != *"owner sign-off"* ]] || fail "M1 unreadable detail ${bad:0:40}: printed sign-off"
+done
+
+# One PR's failed view does not stop the next orphan PR from classifying.
+orphan
+echo '[{"number":50,"title":"fix 40","body":"","headRefName":"x","comments":[]},{"number":51,"title":"other","body":"","headRefName":"y","comments":[]}]' \
+  > "$FX/gh-pr-o_proj.json"
+touch "$FX/gh-view-o_proj-50.json.fail"
+view 51 '{"files":[{"path":"script/y.sh"}],"isDraft":false,"createdAt":"2026-12-02T01:00:00Z"}'
+expect 'M1 one failed view, other PR still ORPHAN' '[M1] ORPHAN PR o/proj#51'
+[[ $out == *"$notchecked"* ]] || fail 'M1 failed view next to a good one: no NOT CHECKED'
+no_orphan 'M1 failed view next to a good one'
 
 reset; echo '[{"number":40,"title":"bug","body":"","labels":[{"name":"needs-triage"}]}]' > "$FX/gh-issue-o_proj.json"
 expect 'W4 triage queue' '[W4] o/proj has 1 needs-triage issue(s)'

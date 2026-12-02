@@ -7,7 +7,7 @@ Usage: elon-tick.sh --run <run_id> [--config <fleet-watch json>] [--state <fleet
 Config is the private fleet-watch config (FLEET_WATCH_CONFIG, default ~/.claude/state/fleet-watch-elon.json):
 repos from pr_watch.repos, checkouts from repo_roots, target_workers from work_order. State defaults to
 FLEET_WATCH_STATE, else ~/.local/state/agent-team/fleet-watch.state.json (as install-fleet-automations.sh). GitHub: one `gh pr list` and one `gh issue list` per
-repo. A check whose input cannot be read prints a NOT CHECKED action, never OK.
+repo, plus one `gh pr view` per PR with no live owner. A check whose input cannot be read prints a NOT CHECKED action, never OK.
 """
 import argparse
 import importlib.util
@@ -373,9 +373,61 @@ def check_m1(snap):
         if err:
             out += not_checked('M1', err)
         elif not owners(repo, pr, snap['workers'], snap['tasks'], live=True):
-            out.append('[M1] ORPHAN PR %s#%d (%s): no live owner worker; dispatch a fullstack-dev PR owner'
-                       % (repo, pr['number'], pr.get('title', '')[:60]))
+            try:
+                out.append(orphan_line(repo, pr))
+            except Unreadable as e:
+                out += not_checked('M1', 'PR detail %s#%d (%s): %s; do not dispatch a PR owner until it reads'
+                                   % (repo, pr['number'], pr.get('title', '')[:60], e))
     return out
+
+
+def orphan_line(repo, pr):
+    """A PR with no live owner: the owner's sign-off when ship.sh would wait for the owner, else ORPHAN (#2314).
+
+    Known limit: a non-draft PR whose only gated path is under docs/intent/ stays ORPHAN; ship.sh decides it from the diff."""
+    title = pr.get('title', '')[:60]
+    detail = pr_detail(repo, pr['number'])
+    kinds = gate_kinds([f['path'] for f in detail['files']])
+    if 'owner' in kinds or (detail['isDraft'] and 'protected' in kinds):
+        return ("[W4] owner sign-off: %s#%d (%s) waits for the owner's signature since opened %s; ask the owner once, "
+                'citing any recorded owner decision first (owner-decisions.sh)' % (repo, pr['number'], title, detail['createdAt']))
+    return '[M1] ORPHAN PR %s#%d (%s): no live owner worker; dispatch a fullstack-dev PR owner' % (repo, pr['number'], title)
+
+
+def pr_detail(repo, n):
+    """gh pr view files, isDraft and createdAt, or Unreadable for any answer short of all three (gh returns at most 100 files)."""
+    where = 'gh pr view %s#%d' % (repo, n)
+    d = run_json(['gh', 'pr', 'view', str(n), '-R', repo, '--json', 'files,isDraft,createdAt'])
+    if not isinstance(d, dict) or not isinstance(d.get('files'), list):
+        raise Unreadable('%s: no files list' % where)
+    if len(d['files']) >= 100:
+        raise Unreadable('%s: %d files, list may be cut off' % (where, len(d['files'])))
+    if not all(isinstance(f, dict) and isinstance(f.get('path'), str) and f['path'] for f in d['files']):
+        raise Unreadable('%s: a files entry has no path' % where)
+    if not isinstance(d.get('isDraft'), bool):
+        raise Unreadable('%s: no isDraft' % where)
+    if not isinstance(d.get('createdAt'), str) or not d['createdAt']:
+        raise Unreadable('%s: no createdAt' % where)
+    return d
+
+
+GATE_SCRIPT = ('. "$1"; shift; for p in "$@"; do if owner_only_path "$p"; then echo owner; '
+               'elif protected_path "$p"; then echo protected; fi; done')
+
+
+def gate_kinds(paths):
+    """The gate kinds (owner, protected) among paths, as script/lib/protected-paths.sh decides them."""
+    cmd = ['bash', '-c', GATE_SCRIPT, 'gate', str(HERE / 'lib/protected-paths.sh')] + paths
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Unreadable('protected-paths.sh: %s' % e) from e
+    if out.returncode != 0:
+        raise Unreadable('protected-paths.sh exit %d: %s' % (out.returncode, out.stderr.strip()[:200]))
+    kinds = set(out.stdout.splitlines())
+    if not kinds <= {'owner', 'protected'}:
+        raise Unreadable('protected-paths.sh: unexpected output %r' % out.stdout[:200])
+    return kinds
 
 
 def check_m2(snap):
