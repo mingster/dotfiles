@@ -6384,7 +6384,10 @@ def brief_lint_missing(spec_path, run=subprocess.run):
 
 def lint_issue_body(body, run=subprocess.run):
     """brief-lint.sh --issue-body on the issue body alone: ('clean', []), ('fail', parts) or ('tool_error', []) (#2310)."""
-    handle, path = tempfile.mkstemp(prefix='fleet-watch-body-', suffix='.md')
+    try:
+        handle, path = tempfile.mkstemp(prefix='fleet-watch-body-', suffix='.md')
+    except OSError:
+        return 'tool_error', []  # no temp file to lint, so the lint did not run
     try:
         with os.fdopen(handle, 'w', encoding='utf-8') as out:
             out.write(body)

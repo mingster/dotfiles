@@ -292,6 +292,12 @@ class OldComment(unittest.TestCase):
         self.assertEqual(gh.comments(), [])
 
 
+class LintTool(unittest.TestCase):
+    def test_no_temp_file_is_a_tool_error(self):
+        with patch.object(fw.tempfile, 'mkstemp', side_effect=OSError('no tmp')):
+            self.assertEqual(fw.lint_issue_body('body'), ('tool_error', []))
+
+
 class OneOwner(unittest.TestCase):
     def test_only_settle_body_lint_writes_the_lint_state(self):
         text = (Path(__file__).parent.parent / 'fleet-watch.py').read_text(encoding='utf-8')
