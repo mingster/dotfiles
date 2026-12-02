@@ -1,0 +1,1 @@
+- `fleet-toolchain-check.sh --apply` no longer runs `agy update`. The likely cause is that a new agy binary loses its macOS keychain sign-in, and agy has no file credential store to switch to. `--update-agy` updates agy, probes each host with `agy models` in an Orca terminal, marks a signed out host agy-unavailable and prints one notice naming the hosts to sign in (#2323).
