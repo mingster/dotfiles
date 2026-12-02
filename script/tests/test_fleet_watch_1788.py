@@ -36,7 +36,7 @@ BRIEF = (
     'Refs owner/app#1788\n\n'
     '## Acceptance\n'
     '- [ ] prove it\n\n'
-    '## Out of scope\n'
+    'Grill approved: owner\n\n## Allowed files\n- script/example.sh\n\n## Out of scope\n'
     'other files\n\n'
     '## Verify\n'
     'bash script/checks-local.sh\n\n'

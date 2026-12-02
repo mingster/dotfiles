@@ -6580,17 +6580,20 @@ def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=
         verify = 'checks-local.sh does not apply to this repo'
     spec_path = _write_issue_scan_spec(_with_preamble(
         'Refs %s#%d\n'
-        'Rework %s PR #%d head %s\n\n'
+        'Rework %s PR #%d head %s\n'
+        'Grill approved: the PR\'s own issue Grill, rework by fleet-watch\n\n'
         '## Acceptance\n'
         '- [ ] the failing check passes\n\n'
         '%s\n\n'
+        '## Allowed files\n'
+        '- the files PR #%d already changes\n\n'
         '## Out of scope\n'
         'files outside this PR\n\n'
         '## Verify\n'
         '%s\n\n'
         '## Finish\n'
         'Self-review, run orca worktree set --worktree active --workspace-status in-review, then worker_done.\n'
-        % (repo, pr_row['number'], repo, pr_row['number'], head, excerpt, verify),
+        % (repo, pr_row['number'], repo, pr_row['number'], head, excerpt, pr_row['number'], verify),
         'fullstack-dev'))
     title = '#%d|fullstack-dev' % pr_row['number']
     agent = route[0] if route else scan.get('rework_agent') or scan.get('agent') or 'claude'
@@ -8808,6 +8811,8 @@ def build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag='', standi
             'and post the Verdict with script/post-verdict.sh (add --ship on a PASS or PASS+NOTES: it runs ship.sh at once; put any SHIP REFUSED line in worker_done). %s%s\n\n'
             '## Acceptance\n'
             '- [ ] a Verdict for head %s is posted\n\n'
+            '## Allowed files\n'
+            'None\n\n'
             '## Out of scope\n'
             'Merging by hand. post-verdict.sh --ship runs ship.sh after your PASS, and fleet-watch starts ship.sh for a ready head. Verdict format stays as it is.\n\n'
             '## Verify\n'
@@ -8826,16 +8831,19 @@ def build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag='', standi
     else:
         text = (
             'Refs %s#%s%s\n\n'
-            'Role: fullstack-dev. Fix this PR. head-checks failed at head %s.\n\n'
+            'Role: fullstack-dev. Fix this PR. head-checks failed at head %s.\n'
+            'Grill approved: the PR\'s own issue Grill, head-checks fix by fleet-watch\n\n'
             '## Acceptance\n'
             '- [ ] head-checks pass for the new head\n\n'
+            '## Allowed files\n'
+            '- the files PR #%s already changes\n\n'
             '## Out of scope\n'
             'Merging. fleet-watch starts ship.sh for a ready head. Files outside this PR.\n\n'
             '## Verify\n'
             '%s\n\n'
             '## Finish\n'
             'Wait until gh pr checks <n> --watch --fail-fast (or gh run list --branch <branch> --limit 3) passes at the final head, run orca worktree set --worktree active --workspace-status in-review, then worker_done.\n'
-        ) % (repo, number, setup_line, head, verify)
+        ) % (repo, number, setup_line, head, number, verify)
         return _write_issue_scan_spec(_with_preamble(text, 'fullstack-dev'))
 
 
@@ -8899,11 +8907,14 @@ def tier0_audit_issue_body(prs, repo):
     return (
         'These tier 0 PRs (test files and docs only) merged on Review PASS and green Checks with no verifier. '
         'Audit each one after the fact. Merge commits:\n\n%s\n\n'
+        'Grill approved: tier 0 audit rule, coordinator\n\n'
         '## Acceptance\n'
         '- [ ] For each PR above, read the diff (`gh pr diff <n>`), check out its merge commit, and run the tests it added or changed.\n'
         '- [ ] Each PR gets one comment whose first line is exactly `Audit: PASS merged=<merge commit>` or '
         '`Audit: FAIL merged=<merge commit>`, then the findings and the exact command run. Never a `Verdict:` line.\n'
         '- [ ] PASS only when the tests prove real behavior (no tautology, nothing skipped) and changed docs match the code.\n\n'
+        '## Allowed files\n'
+        '- comments on the merged PRs above (no file edits)\n\n'
         '## Out of scope\n'
         'Merging, reverting, editing code. A FAIL goes to the weekly report and the coordinator files an issue only for a real bug.\n\n'
         '## Verify\n'
@@ -11644,10 +11655,13 @@ def main_red_create_issue(repo, title, body, run=subprocess.run, labels=('P1', '
 def main_red_issue_body(run_id, url, step):
     return (
         'Checks on main failed in run %s: %s\n\nFailing step: %s\n\n'
+        'Grill approved: main red rule, coordinator\n\n'
         '## Acceptance\n'
         '- [ ] Checks on main is green again; the fix names the failing step above.\n'
         '- [ ] The PR body has the line `Fixes main: %s`.\n'
         '- [ ] bash script/checks-local.sh exits 0.\n\n'
+        '## Allowed files\n'
+        '- the files the failing step above names\n\n'
         '## Out of scope\n'
         'Other failures and unrelated cleanup.\n'
     ) % (run_id, url, step or 'unknown (read the run log)', run_id)

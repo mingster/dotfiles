@@ -6,6 +6,7 @@ Copy this into a worker brief for a dotfiles issue and replace `123` and `<issue
 Refs mingster/dotfiles#123
 Type: build
 Tests: script/tests/<name>.test.sh (the test files this change adds or edits)
+Grill approved: <who approved the design, and when>
 
 Read the issue in full (`gh issue view <issue> --repo mingster/dotfiles`) and build its "Proposed change".
 
@@ -13,6 +14,9 @@ Read the issue in full (`gh issue view <issue> --repo mingster/dotfiles`) and bu
 - [ ] The Proposed change in the issue is implemented, with a test that fails without it.
 - [ ] One `changelog.d/<issue>-<slug>.md` fragment.
 - [ ] PR body has a Closes line, a Builder: line and a ## Self-check with the command and its output.
+
+## Allowed files
+- <each file the change may edit, one per line>
 
 ## Out of scope
 - Anything the issue does not name.

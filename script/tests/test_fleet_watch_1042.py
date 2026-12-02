@@ -219,7 +219,7 @@ class OverflowNeedsRepoMapping(unittest.TestCase):
                 'body': (
                     'Refs mingster/dotfiles#9\n\n'
                     '## Acceptance\n- [ ] prove it\n\n'
-                    '## Out of scope\nother files\n\n'
+                    'Grill approved: owner\n\n## Allowed files\n- script/example.sh\n\n## Out of scope\nother files\n\n'
                     '## Verify\nbash script/checks-local.sh\n\n'
                     '## Finish\n'
                     'Self-review, run orca worktree set --worktree active '

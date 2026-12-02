@@ -16,7 +16,7 @@ _env_spec.loader.exec_module(fleet_env)
 
 REPO = 'owner/app'
 NOW = 1_700_000_000.0
-BODY = '## Acceptance\n- [ ] it works\n\n## Out of scope\nnothing else\n'
+BODY = '## Acceptance\n- [ ] it works\n\nGrill approved: owner\n\n## Allowed files\n- script/example.sh\n\n## Out of scope\nnothing else\n'
 
 CONFIG = {
     'issue_scan': {

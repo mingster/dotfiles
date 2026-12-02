@@ -20,6 +20,12 @@
 # mock.module fakes leak between test files in one process. The exit code does not change (#1996).
 # A brief with a "Size: S" line whose Allowed files names more than 3 non-test files gets a "brief-lint: warning:" line
 # on stderr. Tests and changelog.d/ fragments do not count. The exit code does not change (#2246).
+# #2277: a brief needs Allowed files (a "## Allowed files" section, an "Allowed files:" line, or a bare
+# "**Allowed files:**" label with the list on the lines below, up to the next blank line) that names at least one file, and a
+# "Grill approved:" line with text after it. "None" as the whole Allowed files answer is accepted only in a Type: verify brief and
+# a brief with a "Role: qa-sdet", "Role: release-manager" or "Role: architect-pm" line; those briefs need the section but no Grill
+# approved. A Type: rework or rule/guide brief needs Allowed files (None is refused) but no Grill approved. A build brief (or one
+# with no Type line) needs both. Missing lines print "brief-lint: missing Allowed files" and "brief-lint: missing Grill approved".
 # Usage: brief-lint.sh [--issue-body] <file> [<target-repo-dir>]   (-h and --help print this line; an unreadable file exits 2)
 set -euo pipefail
 
@@ -171,17 +177,33 @@ function harvest_searches(line,    rest, chunk, bare) {
   note_search(bare)
 }
 
+# Collects one Allowed files entry: a real file list counts as real, a lone None as none. A label line such as "Size: S" is no entry.
+function note_allowed_item(text,    t) {
+  t = text
+  sub(/^[[:space:]]*([-*][[:space:]]+|[0-9]+[.)][[:space:]]+)?(\[[ xX]\][[:space:]]+)?/, "", t)
+  gsub(/[`*]/, "", t)
+  gsub(/^[[:space:]]+|[[:space:]]+$/, "", t)
+  if (t == "" || t ~ /^#/ || t ~ /^[A-Za-z][A-Za-z ]*:([[:space:]]|$)/) return
+  if (tolower(t) ~ /^none([[:space:]]*[.,;:(]|[[:space:]]+-|[[:space:]]*$)/) allowed_none++
+  else allowed_real++
+}
+
 {
   sub(/\r$/, "")
+  if (bare_allowed && sec == "Allowed" && $0 !~ /[^[:space:]]/) { sec = ""; bare_allowed = 0 }
   harvest_searches($0)
   harvest_installers($0)
   if ($0 ~ /^(\*\*)?Allowed files:(\*\*)?/) {
     rest = $0
     sub(/^(\*\*)?Allowed files:(\*\*)?/, "", rest)
     note_allowed(rest)
+    note_allowed_item(rest)
+    if ($0 !~ /^\*\*/ && rest !~ /[^[:space:]]/) { sec = "Allowed"; bare_allowed = 1 }
   } else if (sec == "Allowed") {
     note_allowed($0)
+    note_allowed_item($0)
   }
+  if ($0 ~ /^[[:space:]]*([-*][[:space:]]+)?(\*\*)?Grill approved:(\*\*)?[[:space:]]*[^[:space:]*]/) has_grill = 1
   if (sec != "Out of scope") {
     if (index($0, "390x844") > 0) has_phone = 1
     if ($0 ~ /^[[:space:]]*([-*][[:space:]]+)?(\*\*)?Side effects:(\*\*)?[[:space:]]*[^[:space:]]/) has_side_effects = 1
@@ -218,6 +240,7 @@ function harvest_searches(line,    rest, chunk, bare) {
 # Bold labels from the triage Agent Brief template: **Acceptance criteria:**, **Out of scope:**.
 /^\*\*[^*]+:\*\*/ {
   if ($0 ~ /^\*\*Acceptance( criteria)?:\*\*/) sec = "Acceptance"
+  else if ($0 ~ /^\*\*Allowed files:\*\*[[:space:]]*$/) { sec = "Allowed"; bare_allowed = 1 }
   else if ($0 ~ /^\*\*(Out of scope|Non-goals|Allowed files \/ scope boundaries):\*\*/) sec = "Out of scope"
   else sec = ""
   rest = $0
@@ -239,7 +262,7 @@ function harvest_searches(line,    rest, chunk, bare) {
   if ($0 ~ /^## Acceptance( criteria)?([[:space:]]|$)/) sec = "Acceptance"
   else if ($0 ~ /^## (Out of scope|Non-goals|Scope)([[:space:]]|$)/) sec = "Out of scope"
   else if ($0 ~ /^## Verify([[:space:]]|$)/) sec = "Verify"
-  else if ($0 ~ /^## Allowed files([[:space:]]|$)/) sec = "Allowed"
+  else if ($0 ~ /^## Allowed files([[:space:]]|$)/) { sec = "Allowed"; bare_allowed = 0 }
   else if ($0 ~ /^## (Problem|Why|Background|Context|Evidence|Source|Owner decision)/) sec = "Context"
   else sec = ""
   next
@@ -260,6 +283,7 @@ sec == "Verify" && /[^[:space:]]/ {
   if ($0 ~ /(^|[^A-Za-z0-9_-])bun[[:space:]]+test([^A-Za-z0-9_-]|$)/ && $0 !~ /--(isolate|parallel)/) bun_test_plain = 1
 }
 /^Role: qa-sdet([^[:alnum:]-]|$)/ { qa_sdet = 1 }
+/^Role:[[:space:]]*(qa-sdet|release-manager|architect-pm)([^[:alnum:]-]|$)/ { exempt_role = 1 }
 END {
   rc = 0
   nsearch = 0
@@ -283,6 +307,10 @@ END {
       print "brief-lint: rule/guide brief must name one search command for the builder and the verifier"; rc = 1
     }
   }
+  none_ok = (brief_type == "verify" || exempt_role)
+  if (allowed_real == 0 && allowed_none == 0) { print "brief-lint: missing Allowed files"; rc = 1 }
+  else if (allowed_real == 0 && !none_ok) { print "brief-lint: Allowed files must name files; None is accepted only in verify, qa-sdet, release-manager and architect-pm briefs"; rc = 1 }
+  if ((brief_type == "" || brief_type == "build") && !exempt_role && !has_grill) { print "brief-lint: missing Grill approved"; rc = 1 }
   for (i = 1; i <= ninstallers; i++) {
     b = installer_order[i]
     if (!supports_dry_run(b)) { print "brief-lint: " b " has no --dry-run, so a brief cannot run it; the owner runs it"; rc = 1 }

@@ -59,10 +59,13 @@ def issue_body(tool, output):
     return (
         'The shared gate `%s` is broken: it failed for a reason that is not the code under test.\n\n'
         'Failing output:\n\n```\n%s\n```\n\n'
+        'Grill approved: red gate rule, coordinator\n\n'
         '## Acceptance\n'
         '- [ ] `%s` runs again on a PR with no change to it, and the fix names the cause above.\n'
         '- [ ] A test pins the cause.\n'
         '- [ ] bash script/checks-local.sh exits 0.\n\n'
+        '## Allowed files\n'
+        '- the files the failing gate above names\n\n'
         '## Out of scope\n'
         'Other failures and unrelated cleanup. PRs that hit only this gate wait on this issue.\n'
     ) % (tool, clip(output).rstrip('\n') or '(no output)', tool)

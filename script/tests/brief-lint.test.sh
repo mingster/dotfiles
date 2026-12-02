@@ -15,6 +15,10 @@ bad() { fail=$((fail + 1)); echo "FAIL: $1"; }
 write_full_brief() {
   cat >"$1" <<'EOF'
 Refs dotfiles#717
+Grill approved: owner
+
+## Allowed files
+- script/example.sh
 
 ## Acceptance
 - [ ] New script/brief-lint.sh <file> checks all required sections.
@@ -42,6 +46,10 @@ if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "full brief should exit 0
 # 2. Full brief with plain - item under Acceptance passes
 cat >"$tmp/dash.md" <<'EOF'
 Refs #42
+Grill approved: owner
+
+## Allowed files
+- script/example.sh
 
 ## Acceptance
 - Plain bullet item under acceptance.
@@ -73,6 +81,10 @@ if [ "$ec" -eq 1 ] && [ "$out" = "brief-lint: missing Refs" ]; then ok; else bad
 # 4. Missing Acceptance (no bullet item)
 cat >"$tmp/no-acc-item.md" <<'EOF'
 Refs dotfiles#717
+Grill approved: owner
+
+## Allowed files
+- script/example.sh
 
 ## Acceptance
 Prose without a list item.
@@ -96,6 +108,10 @@ if [ "$ec" -eq 1 ] && [ "$out" = "brief-lint: missing Acceptance" ]; then ok; el
 # 5. Missing Out of scope (blank section)
 cat >"$tmp/no-oos.md" <<'EOF'
 Refs dotfiles#717
+Grill approved: owner
+
+## Allowed files
+- script/example.sh
 
 ## Acceptance
 - [ ] Checks pass.
@@ -118,6 +134,10 @@ if [ "$ec" -eq 1 ] && [ "$out" = "brief-lint: missing Out of scope" ]; then ok; 
 # 6. Missing Verify
 cat >"$tmp/no-verify.md" <<'EOF'
 Refs dotfiles#717
+Grill approved: owner
+
+## Allowed files
+- script/example.sh
 
 ## Acceptance
 - [ ] Checks pass.
@@ -140,6 +160,10 @@ if [ "$ec" -eq 1 ] && [ "$out" = "brief-lint: missing Verify" ]; then ok; else b
 # 8. This T8 brief passes
 cat >"$tmp/t8-brief.md" <<'EOF'
 Refs dotfiles#717 (T8). Role: fullstack-dev. Repo: dotfiles, worktree from origin/main. LOCAL ONLY: no push, no PR, no Actions. Owner accepted T8 on 2026-11-08 (protected hook path included).
+Grill approved: owner
+
+## Allowed files
+- script/example.sh
 
 ## Goal
 No worker starts from an incomplete brief. Today worker-startup.sh only checks the spec file is non empty, and a direct `orca orchestration worker-start --spec-file` is not checked at all, so briefs miss requirements and every miss costs a new worker round.
@@ -170,6 +194,10 @@ if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "T8 brief should pass (ec
 # 9. Agent Brief template bold labels count, and a bold label ends the section
 cat >"$tmp/bold.md" <<'EOF'
 Refs owner/app#21
+Grill approved: owner
+
+## Allowed files
+- script/example.sh
 
 ## Agent Brief
 **Acceptance criteria:**
@@ -192,6 +220,10 @@ set -e
 if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "bold label brief should pass (ec=$ec, out=$out)"; fi
 cat >"$tmp/bold-empty.md" <<'EOF'
 Refs owner/app#21
+Grill approved: owner
+
+## Allowed files
+- script/example.sh
 **Acceptance criteria:**
 **Done condition:**
 - not an acceptance item
@@ -213,6 +245,10 @@ if [ "$ec" -ne 0 ] && printf '%s' "$out" | grep -q 'missing Acceptance' && print
 # 11. Verify that does not run checks-local.sh is refused
 cat >"$tmp/no-checks-local.md" <<'EOF'
 Refs dotfiles#818
+Grill approved: owner
+
+## Allowed files
+- script/example.sh
 
 ## Acceptance
 - [ ] Verify runs the workflow's checks.
@@ -236,6 +272,10 @@ if [ "$ec" -eq 1 ] && [ "$out" = "brief-lint: Verify must run script/checks-loca
 # 968. Finish is not the author's to write: a brief with no Finish passes, builder or not.
 cat >"$tmp/no-finish.md" <<'EOF'
 Refs dotfiles#717
+Grill approved: owner
+
+## Allowed files
+- script/example.sh
 Role: fullstack-dev.
 
 ## Acceptance
@@ -259,6 +299,10 @@ if ! grep -qi 'self-review' "$tmp/no-finish.md"; then ok; else bad "969 fixture 
 # Type defaults to build. Wording that looks like rework or verify does not change the type.
 cat >"$tmp/implied-rework.md" <<'EOF'
 Refs owner/app#4
+Grill approved: owner
+
+## Allowed files
+- script/example.sh
 Rework owner/app PR #4 head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 ## Acceptance
@@ -279,6 +323,10 @@ if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "rework wording without T
 
 cat >"$tmp/implied-verify.md" <<'EOF'
 Refs owner/app#4
+Grill approved: owner
+
+## Allowed files
+- script/example.sh
 
 Role: qa-sdet. Verify this open PR.
 
@@ -308,6 +356,10 @@ lint_exact() {
 
 cat >"$tmp/type-build.md" <<'EOF'
 Refs dotfiles#1026
+Grill approved: owner
+
+## Allowed files
+- script/example.sh
 Type: build
 Tests: script/tests/x.test.sh
 
@@ -324,6 +376,9 @@ lint_exact "Type build passes" "$tmp/type-build.md" 0 ""
 
 cat >"$tmp/type-verify.md" <<'EOF'
 Refs dotfiles#1026
+
+## Allowed files
+- script/example.sh
 Type: verify
 
 ## Acceptance
@@ -345,6 +400,10 @@ lint_exact "Type verify with the exact first line passes" "$tmp/type-verify-line
 
 cat >"$tmp/type-unknown.md" <<'EOF'
 Refs dotfiles#1026
+Grill approved: owner
+
+## Allowed files
+- script/example.sh
 Type: script
 
 ## Acceptance
@@ -360,6 +419,9 @@ lint_exact "unknown Type is refused" "$tmp/type-unknown.md" 1 "brief-lint: unkno
 
 cat >"$tmp/type-two.md" <<'EOF'
 Refs dotfiles#1026
+
+## Allowed files
+- script/example.sh
 Type: build
 Type: verify
 
@@ -376,6 +438,9 @@ lint_exact "two Type lines are refused" "$tmp/type-two.md" 1 "brief-lint: brief 
 
 cat >"$tmp/rule.md" <<'EOF'
 Refs dotfiles#1026
+
+## Allowed files
+- script/example.sh
 Type: rule/guide change
 
 ## Acceptance
@@ -391,6 +456,9 @@ lint_exact "rule/guide change with one search command passes" "$tmp/rule.md" 0 "
 
 cat >"$tmp/rule-short.md" <<'EOF'
 Refs dotfiles#1026
+
+## Allowed files
+- script/example.sh
 Type: rule/guide
 
 ## Acceptance
@@ -407,6 +475,9 @@ lint_exact "rule/guide repeated command is one command" "$tmp/rule-short.md" 0 "
 
 cat >"$tmp/rule-git-grep.md" <<'EOF'
 Refs dotfiles#1026
+
+## Allowed files
+- script/example.sh
 Type: rule/guide change
 
 ## Acceptance
@@ -424,6 +495,9 @@ lint_exact "rule/guide bare git grep line passes" "$tmp/rule-git-grep.md" 0 ""
 
 cat >"$tmp/rule-none.md" <<'EOF'
 Refs dotfiles#1026
+
+## Allowed files
+- script/example.sh
 Type: rule/guide change
 
 ## Acceptance
@@ -439,6 +513,9 @@ lint_exact "rule/guide without a search command" "$tmp/rule-none.md" 1 "brief-li
 
 cat >"$tmp/rule-two.md" <<'EOF'
 Refs dotfiles#1026
+
+## Allowed files
+- script/example.sh
 Type: rule/guide change
 
 ## Acceptance
@@ -454,6 +531,9 @@ lint_exact "rule/guide with two search commands" "$tmp/rule-two.md" 1 "brief-lin
 
 cat >"$tmp/rule-builder.md" <<'EOF'
 Refs dotfiles#1026
+
+## Allowed files
+- script/example.sh
 Type: rule/guide change
 
 ## Acceptance
@@ -469,6 +549,9 @@ lint_exact "rule/guide search command without the verifier" "$tmp/rule-builder.m
 
 cat >"$tmp/rework.md" <<'EOF'
 Refs dotfiles#1027
+
+## Allowed files
+- script/example.sh
 Type: rework
 
 ## Acceptance
@@ -485,6 +568,9 @@ lint_exact "rework with Verdict link and Self-check passes" "$tmp/rework.md" 0 "
 
 cat >"$tmp/rework-nolink.md" <<'EOF'
 Refs dotfiles#1027
+
+## Allowed files
+- script/example.sh
 Type: rework
 
 ## Acceptance
@@ -501,6 +587,9 @@ lint_exact "rework without a Verdict link" "$tmp/rework-nolink.md" 1 "brief-lint
 
 cat >"$tmp/rework-noself.md" <<'EOF'
 Refs dotfiles#1027
+
+## Allowed files
+- script/example.sh
 Type: rework
 
 ## Acceptance
@@ -516,6 +605,9 @@ lint_exact "rework without a Self-check" "$tmp/rework-noself.md" 1 "brief-lint: 
 
 cat >"$tmp/rework-neither.md" <<'EOF'
 Refs dotfiles#1027
+
+## Allowed files
+- script/example.sh
 Type: rework
 
 ## Acceptance
@@ -532,6 +624,10 @@ lint_exact "rework without Verdict link or Self-check" "$tmp/rework-neither.md" 
 # qa-sdet with green GitHub Checks does not need checks-local.sh. A builder brief still does.
 cat >"$tmp/qa-green.md" <<'EOF'
 Refs dotfiles#1031
+Grill approved: owner
+
+## Allowed files
+- script/example.sh
 Role: qa-sdet. Verify the head.
 
 ## Acceptance
@@ -551,6 +647,10 @@ if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "qa-sdet green checks (ec
 
 cat >"$tmp/builder-green.md" <<'EOF'
 Refs dotfiles#1031
+Grill approved: owner
+
+## Allowed files
+- script/example.sh
 Role: fullstack-dev.
 
 ## Acceptance
@@ -579,6 +679,10 @@ fi
 # Scope heading, Leave alone:, and Allowed files / scope boundaries satisfy Out of scope.
 cat >"$tmp/scope-heading.md" <<'EOF'
 Refs dotfiles#1074
+Grill approved: owner
+
+## Allowed files
+- script/example.sh
 
 ## Scope
 Only docs prose under docs/.
@@ -594,6 +698,10 @@ lint_exact "Scope heading with Leave alone satisfies Out of scope" "$tmp/scope-h
 
 cat >"$tmp/allowed-files.md" <<'EOF'
 Refs owner/app#7889
+Grill approved: owner
+
+## Allowed files
+- web/src/actions/
 
 ## Machine-checkable contract
 - **Allowed files / scope boundaries:** `web/src/actions/` only; do not touch unrelated pages.
@@ -698,6 +806,10 @@ if [ "$ec" -eq 0 ]; then ok; else bad "a readable full brief still passes ($ec, 
 # Every missing required part is reported in one run (not just the first), and the exit is 1 once.
 cat >"$tmp/no-verify-no-scope.md" <<'EOF'
 Refs dotfiles#717
+Grill approved: owner
+
+## Allowed files
+- script/example.sh
 
 ## Acceptance
 - [ ] Checks pass.
@@ -781,6 +893,10 @@ pr = {'number': 7, 'headRefOid': 'a' * 40, 'comments': [], 'files': [{'path': 's
 config = {'issue_scan': {'run': 'run_1', 'repo_roots': {repo: root}}}
 def spec_of(cmd):
     return cmd[cmd.index('--spec') + 1]
+spec2 = importlib.util.spec_from_file_location('red_gate', sys.argv[1].replace('fleet-watch.py', 'red-gate.py'))
+rg = importlib.util.module_from_spec(spec2)
+spec2.loader.exec_module(rg)
+red_gate = rg.issue_body('lint', 'infra: boom')
 main_red = fw.main_red_issue_body('1', 'https://github.com/x/y/actions/runs/1', 'Tests')
 tier0 = fw.tier0_audit_issue_body([dict(pr, mergeCommit={'oid': 'b' * 40}, body='Builder: agent=claude model=sonnet')], repo)
 texts = {
@@ -789,6 +905,7 @@ texts = {
     'rework': spec_of(fw.build_rework_start_command(config, repo, pr)),
     'issue-main-red': spec_of(fw.build_issue_start_command(config, repo, {'number': 9, 'body': main_red})),
     'issue-tier0': spec_of(fw.build_issue_start_command(config, repo, {'number': 10, 'body': tier0})),
+    'issue-red-gate': spec_of(fw.build_issue_start_command(config, repo, {'number': 11, 'body': red_gate})),
 }
 for name, path in texts.items():
     shutil.copy(path, out / (name + '.md'))
@@ -800,11 +917,11 @@ for f in "$tmp"/fw-out/*.md; do
   o=$(bash "$lint" "$f" "$tmp/fw-repo" 2>&1) || fw_failed="$fw_failed $(basename "$f" .md): $o;"
 done
 n_fw=$(find "$tmp/fw-out" -name '*.md' | wc -l | tr -d ' ')
-if [ "$fw_ec" -eq 0 ] && [ "$n_fw" -eq 5 ] && [ -z "$fw_failed" ]; then ok; else bad "fleet-watch generated briefs should pass the new rules (python=$fw_ec, n=$n_fw, failed:$fw_failed)"; fi
+if [ "$fw_ec" -eq 0 ] && [ "$n_fw" -eq 6 ] && [ -z "$fw_failed" ]; then ok; else bad "fleet-watch generated briefs should pass the new rules (python=$fw_ec, n=$n_fw, failed:$fw_failed)"; fi
 
 # 1886. Multibyte text lints the same as its ASCII twin under a UTF-8 locale (BSD awk died with towc).
 mb_twin() { # <out> <phrase>
-  printf 'Refs #1886\n\n## Acceptance\n- [ ] `%s` and - %s, `x`\n\n## Verify\n`bash script/checks-local.sh`\n' "$2" "$2" >"$1"
+  printf 'Refs #1886\nGrill approved: owner\n\n## Allowed files\n- script/example.sh\n\n## Acceptance\n- [ ] `%s` and - %s, `x`\n\n## Verify\n`bash script/checks-local.sh`\n' "$2" "$2" >"$1"
 }
 mb_twin "$tmp/mb-ascii.md" 'cash, ATM, paid stand'
 mb_twin "$tmp/mb-zh.md" '現金, ATM, 立牌已收款'
@@ -818,6 +935,10 @@ mkdir -p "$tmp/inst-repo/script"
 printf '#!/usr/bin/env bash\n# supports --dry-run\n' >"$tmp/inst-repo/script/setup-demo.sh"
 cat >"$tmp/rstart.md" <<'EOF'
 Refs #1901
+Grill approved: owner
+
+## Allowed files
+- script/example.sh
 
 ## Acceptance
 - [ ] A test in `bin/run-privacy-journal-export.test.sh` with `PATH` `/usr/bin:/bin` and a fake `runuser` only under a sbin dir fails on main, then run `bash script/setup-demo.sh --dry-run`.
@@ -835,7 +956,7 @@ if [ "$rs_ec" -eq 0 ] && [ -z "$rs_out" ]; then ok; else bad "multi-backtick ins
 
 # 1996. A Verify that runs bun test without --isolate or --parallel warns once on stderr; the exit code stays 0.
 bun_brief() { # <out> <verify line> [<section>]
-  printf 'Refs #1996\n\n## Acceptance\n- [ ] Done.\n\n## Out of scope\nNothing.\n\n## Verify\n%s\n\n`bash script/checks-local.sh`\n' "$2" >"$1"
+  printf 'Refs #1996\nGrill approved: owner\n\n## Allowed files\n- script/example.sh\n\n## Acceptance\n- [ ] Done.\n\n## Out of scope\nNothing.\n\n## Verify\n%s\n\n`bash script/checks-local.sh`\n' "$2" >"$1"
 }
 bun_brief "$tmp/bun-plain.md" '`cd web && bun test src/a src/b`'
 bun_out=$(bash "$lint" "$tmp/bun-plain.md" 2>&1 >/dev/null); bun_ec=$?
@@ -848,13 +969,13 @@ for v in '`bun test --isolate src/a src/b`' '`bun test --parallel=6 src/a`' '`cd
   bun_o=$(bash "$lint" "$tmp/bun-ok.md" 2>&1); bun_e=$?
   if [ "$bun_e" -eq 0 ] && [ -z "$bun_o" ]; then ok; else bad "no warning expected for $v (ec=$bun_e, out=$bun_o)"; fi
 done
-printf 'Refs #1996\n\nRun `bun test src/a` by hand.\n\n## Acceptance\n- [ ] `bun test src/a` passes.\n\n## Out of scope\nNothing.\n\n## Verify\n`bash script/checks-local.sh`\n' >"$tmp/bun-outside.md"
+printf 'Refs #1996\nGrill approved: owner\n\n## Allowed files\n- script/example.sh\n\nRun `bun test src/a` by hand.\n\n## Acceptance\n- [ ] `bun test src/a` passes.\n\n## Out of scope\nNothing.\n\n## Verify\n`bash script/checks-local.sh`\n' >"$tmp/bun-outside.md"
 bun_o=$(bash "$lint" "$tmp/bun-outside.md" 2>&1); bun_e=$?
 if [ "$bun_e" -eq 0 ] && [ -z "$bun_o" ]; then ok; else bad "bun test outside Verify should not warn (ec=$bun_e, out=$bun_o)"; fi
 
 # 2246. A Size: S brief naming more than 3 non-test files in Allowed files warns on stderr; the exit code stays 0.
 size_brief() { # <out> <allowed files line>
-  printf 'Refs #2246\n\nSize: S. Priority: P2.\n\n## Acceptance\n- [ ] Done.\n\n## Out of scope\nNothing.\n\n## Allowed files\n%s\n\n## Verify\n`bash script/checks-local.sh`\n' "$2" >"$1"
+  printf 'Refs #2246\nGrill approved: owner\n\nSize: S. Priority: P2.\n\n## Acceptance\n- [ ] Done.\n\n## Out of scope\nNothing.\n\n## Allowed files\n%s\n\n## Verify\n`bash script/checks-local.sh`\n' "$2" >"$1"
 }
 size_brief "$tmp/size-over.md" 'docs/agents/labels.md, templates/agent-team/docs/agents/architect-pm-work.md, script/brief-lint.sh, script/extra.sh, script/tests/brief-lint.test.sh, changelog.d/2246-size-split-rule.md'
 size_out=$(bash "$lint" "$tmp/size-over.md" 2>&1 >/dev/null); size_ec=$?
@@ -863,6 +984,88 @@ if [ "$size_ec" -eq 0 ] && [ -z "$size_stdout" ] && [ "$(printf '%s\n' "$size_ou
 size_brief "$tmp/size-ok.md" 'docs/agents/labels.md, script/brief-lint.sh, script/brief-lint-helper.md, script/tests/brief-lint.test.sh, changelog.d/2246-size-split-rule.md'
 size_ok_out=$(bash "$lint" "$tmp/size-ok.md" 2>&1); size_ok_ec=$?
 if [ "$size_ok_ec" -eq 0 ] && [ -z "$size_ok_out" ]; then ok; else bad "size:S brief with 3 non-test files plus tests and a changelog fragment should not warn (ec=$size_ok_ec, out=$size_ok_out)"; fi
+
+# 2277. Allowed files and Grill approved. Bodies are built from a base that passes, then one part is removed.
+base_2277() { # <out> <extra header lines, printf %b> <allowed block, printf %b>
+  printf 'Refs #2277\n%b\n## Acceptance\n- [ ] Done. Self-check shown.\n\n## Out of scope\nNothing.\n\n%b\n## Verify\n`bash script/checks-local.sh`\n' "$2" "$3" >"$1"
+}
+GA='## Allowed files\n- script/foo.sh\n'
+NONE_MSG='brief-lint: Allowed files must name files; None is accepted only in verify, qa-sdet, release-manager and architect-pm briefs'
+base_2277 "$tmp/g-ok.md" 'Grill approved: owner\n' "$GA"
+lint_exact "2277: build brief with both lines passes" "$tmp/g-ok.md" 0 ""
+base_2277 "$tmp/g2.md" 'Grill approved: owner\n' ''
+lint_exact "2277: no Allowed files" "$tmp/g2.md" 1 "brief-lint: missing Allowed files"
+base_2277 "$tmp/g3.md" '' "$GA"
+lint_exact "2277: no Grill approved" "$tmp/g3.md" 1 "brief-lint: missing Grill approved"
+base_2277 "$tmp/g4.md" '' ''
+lint_exact "2277: both missing prints both" "$tmp/g4.md" 1 "$(printf 'brief-lint: missing Allowed files\nbrief-lint: missing Grill approved')"
+base_2277 "$tmp/g4b.md" 'Grill approved:\n' "$GA"
+lint_exact "2277: empty Grill approved is missing" "$tmp/g4b.md" 1 "brief-lint: missing Grill approved"
+base_2277 "$tmp/g5.md" 'Type: build\nTests: script/tests/brief-lint.test.sh\nGrill approved: owner\n' "$GA"
+lint_exact "2277: Type build with both lines passes" "$tmp/g5.md" 0 ""
+base_2277 "$tmp/g5b.md" 'Grill approved: owner\n' '## Allowed files\n\n'
+lint_exact "2277: empty Allowed files section is missing" "$tmp/g5b.md" 1 "brief-lint: missing Allowed files"
+# A bare bold label with the list on the lines below must pass, like the owner-path parser reads it.
+base_2277 "$tmp/g6.md" '' '**Allowed files:**\n- script/foo.sh\n\nGrill approved: owner\n'
+lint_exact "2277: bare bold Allowed files label with a list passes" "$tmp/g6.md" 0 ""
+base_2277 "$tmp/g6b.md" 'Grill approved: owner\n' '**Allowed files:**\n'
+lint_exact "2277: bare bold Allowed files label with no list fails" "$tmp/g6b.md" 1 "brief-lint: missing Allowed files"
+base_2277 "$tmp/g6c.md" 'Grill approved: owner\n' '**Allowed files:**\n\n- script/foo.sh\n'
+lint_exact "2277: a blank line ends a bare label, so the later list does not count" "$tmp/g6c.md" 1 "brief-lint: missing Allowed files"
+base_2277 "$tmp/g7.md" 'Grill approved: owner\n' 'Allowed files: script/a.sh, script/b.sh\n'
+lint_exact "2277: inline Allowed files line passes" "$tmp/g7.md" 0 ""
+base_2277 "$tmp/g7b.md" 'Grill approved: owner\n' '**Allowed files:** script/a.sh\n'
+lint_exact "2277: inline bold Allowed files passes" "$tmp/g7b.md" 0 ""
+base_2277 "$tmp/g8.md" 'Grill approved: owner\n' '## Allowed files\nNone\n'
+lint_exact "2277: None is refused on a build brief" "$tmp/g8.md" 1 "$NONE_MSG"
+base_2277 "$tmp/g8b.md" 'Grill approved: owner\n' '## Allowed files\n- None of web/; only script/x.sh\n'
+lint_exact "2277: None of web/ followed by a file is a file list" "$tmp/g8b.md" 0 ""
+# Verify briefs and exempt roles: the section is needed, None passes, no Grill line.
+base_2277 "$tmp/v1.md" 'Type: verify\nPost it with script/post-verdict.sh.\n' '## Allowed files\nNone\n'
+lint_exact "2277: verify brief with None passes" "$tmp/v1.md" 0 ""
+base_2277 "$tmp/v2.md" 'Type: verify\nPost it with script/post-verdict.sh.\n' ''
+lint_exact "2277: verify brief with no Allowed files section fails" "$tmp/v2.md" 1 "brief-lint: missing Allowed files"
+for role in qa-sdet release-manager architect-pm; do
+  base_2277 "$tmp/role-$role.md" "Role: $role. Do the unit.\n" '## Allowed files\nNone\n'
+  lint_exact "2277: Role $role with None and no Grill passes" "$tmp/role-$role.md" 0 ""
+  base_2277 "$tmp/role-$role-no.md" "Role: $role. Do the unit.\n" ''
+  lint_exact "2277: Role $role with no section fails" "$tmp/role-$role-no.md" 1 "brief-lint: missing Allowed files"
+done
+base_2277 "$tmp/fd.md" 'Role: fullstack-dev. Do the unit.\n' '## Allowed files\nNone\n'
+lint_exact "2277: Role fullstack-dev is not exempt" "$tmp/fd.md" 1 "$(printf '%s\nbrief-lint: missing Grill approved' "$NONE_MSG")"
+# Rework and rule/guide: Allowed files needed, None refused, no Grill line.
+RW='Type: rework\nVerdict: https://github.com/o/r/pull/1#issuecomment-1\n'
+base_2277 "$tmp/r1.md" "$RW" "$GA"
+lint_exact "2277: rework brief with Allowed files and no Grill passes" "$tmp/r1.md" 0 ""
+base_2277 "$tmp/r2.md" "$RW" ''
+lint_exact "2277: rework brief without Allowed files fails" "$tmp/r2.md" 1 "brief-lint: missing Allowed files"
+base_2277 "$tmp/r3.md" "$RW" '## Allowed files\nNone\n'
+lint_exact "2277: rework brief with None fails" "$tmp/r3.md" 1 "$NONE_MSG"
+RG='Type: rule/guide\nBuilder and verifier both run `rg foo docs`.\n'
+base_2277 "$tmp/rg1.md" "$RG" "$GA"
+lint_exact "2277: rule/guide brief with Allowed files and no Grill passes" "$tmp/rg1.md" 0 ""
+base_2277 "$tmp/rg2.md" "$RG" '## Allowed files\nNone\n'
+lint_exact "2277: rule/guide brief with None fails" "$tmp/rg2.md" 1 "$NONE_MSG"
+# --issue-body applies the same checks.
+set +e
+out=$(bash "$lint" --issue-body "$tmp/g4.md" 2>&1); ec=$?
+set -e
+if [ "$ec" -eq 1 ] && [ "$out" = "$(printf 'brief-lint: missing Allowed files\nbrief-lint: missing Grill approved')" ]; then ok; else bad "2277: --issue-body applies the same checks (ec=$ec, out=$out)"; fi
+set +e
+out=$(bash "$lint" --issue-body "$tmp/g6.md" 2>&1); ec=$?
+set -e
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2277: --issue-body passes the bare bold label (ec=$ec, out=$out)"; fi
+# fleet-watch turns a body that lacks both lines into the joined reason text.
+cat >"$tmp/fw_joined.py" <<'PY'
+import importlib.util
+import sys
+spec = importlib.util.spec_from_file_location('fleet_watch', sys.argv[1])
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+print('brief_lint: missing %s' % ' and '.join(fw.brief_lint_missing(sys.argv[2])))
+PY
+fwj=$(FLEET_WATCH_LOG_PATH="$tmp/fleet-watch-test.log" python3 "$tmp/fw_joined.py" "$here/../fleet-watch.py" "$tmp/g4.md")
+if [ "$fwj" = "brief_lint: missing Allowed files and Grill approved" ]; then ok; else bad "2277: fleet-watch brief_lint_missing joined text (got: $fwj)"; fi
 
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

@@ -70,6 +70,11 @@ Be specific about edge cases and error conditions.
 **Out of scope:**
 - Thing that should NOT be changed or addressed in this issue
 - Adjacent feature that might seem related but is separate
+
+**Allowed files:**
+- path/to/file the agent may edit, one per line
+
+Grill approved: who approved the design, and when
 ```
 
 ## Rule or guide change
