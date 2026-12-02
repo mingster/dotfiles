@@ -124,8 +124,8 @@ class HungChecks(unittest.TestCase):
     def setUp(self):
         self.state, self.calls = {}, []
 
-    def tick(self, now, status, started, code=0, history=()):
-        check = {'name': 'script-tests', 'status': status,
+    def tick(self, now, status, started, code=0, history=(), conclusion=None):
+        check = {'name': 'script-tests', 'status': status, 'conclusion': conclusion,
                  'startedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(started)),
                  'detailsUrl': 'https://github.com/o/r/actions/runs/77/job/1'}
         prs = [{'number': 9, 'state': 'OPEN', 'statusCheckRollup': [check]}] + list(history)
@@ -138,7 +138,7 @@ class HungChecks(unittest.TestCase):
         self.tick(NOW, 'IN_PROGRESS', NOW - 31 * 60)
         self.assertEqual(self.calls, ['cancel'])
         self.tick(NOW + 60, 'IN_PROGRESS', NOW - 31 * 60)  # cancel still pending
-        self.tick(NOW + 300, 'COMPLETED', NOW - 31 * 60)
+        self.tick(NOW + 300, 'COMPLETED', NOW - 31 * 60, conclusion='CANCELLED')
         self.assertEqual(self.calls, ['cancel', 'rerun'])
         flagged = self.tick(NOW + 3000, 'IN_PROGRESS', NOW + 400)
         self.assertEqual(len(flagged), 1)
@@ -169,6 +169,22 @@ class HungChecks(unittest.TestCase):
         self.assertEqual(fw.ci_job_limit_seconds(self.history(5, 10), 'other-check'), 30 * 60)
         self.tick(NOW, 'IN_PROGRESS', NOW - 29 * 60, history=self.history(5, 9))
         self.assertEqual(self.calls, [])
+
+    def test_short_samples_do_not_cancel_a_21_minute_job(self):
+        history = self.history(1, 30)
+        self.assertEqual(fw.ci_job_limit_seconds(history, 'script-tests'), 30 * 60)
+        self.tick(NOW, 'IN_PROGRESS', NOW - 21 * 60, history=history)
+        self.assertEqual(self.calls, [])
+        self.tick(NOW, 'IN_PROGRESS', NOW - 31 * 60, history=history)
+        self.assertEqual(self.calls, ['cancel'])
+
+    def test_run_already_rerun_to_success_is_not_rerun(self):
+        self.tick(NOW, 'IN_PROGRESS', NOW - 31 * 60)
+        self.assertEqual(self.calls, ['cancel'])
+        self.tick(NOW + 300, 'COMPLETED', NOW + 100, conclusion='SUCCESS')  # attempt 2 passed
+        self.tick(NOW + 600, 'COMPLETED', NOW + 100, conclusion='SUCCESS')
+        self.assertEqual(self.calls, ['cancel'])
+        self.assertEqual(list(self.state['ci_hangs']['o/r'].values()), ['superseded'])
 
     def test_failed_cancel_is_tried_again(self):
         self.tick(NOW, 'IN_PROGRESS', NOW - 31 * 60, code=1)
