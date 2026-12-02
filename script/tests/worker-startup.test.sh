@@ -482,8 +482,13 @@ spec_file="$tmp/spec.txt"
 cat >"$spec_file" <<'EOS'
 Refs #1
 
+Grill approved: owner "go" 2026-12-02
+
 ## Acceptance
 - [ ] Do the task.
+
+## Allowed files
+- script/example.sh
 
 ## Out of scope
 Unrelated files.
@@ -534,9 +539,13 @@ nofin_spec="$tmp/nofin-spec.txt"
 cat >"$nofin_spec" <<'EOS'
 Refs #968
 Role: fullstack-dev.
+Grill approved: owner "go" 2026-12-02
 
 ## Acceptance
 - [ ] Do the task.
+
+## Allowed files
+- script/example.sh
 
 ## Out of scope
 Unrelated files.
@@ -591,9 +600,13 @@ ownfin_builder="$tmp/ownfin-builder.txt"
 cat >"$ownfin_builder" <<'EOS'
 Refs #968
 Role: fullstack-dev.
+Grill approved: owner "go" 2026-12-02
 
 ## Acceptance
 - [ ] Do the task.
+
+## Allowed files
+- script/example.sh
 
 ## Out of scope
 Unrelated files.
