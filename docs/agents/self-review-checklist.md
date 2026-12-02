@@ -8,4 +8,4 @@ Run this on every push path before `worker_done` or before opening a PR. No suba
 4. Fix or explain every finding.
 5. Name each finding and its outcome in `worker_done`. No `## Self-review` section or head sha is needed in the PR body.
 
-Cursor and Antigravity workers run this checklist as written. It stays a builder duty. No gate reads it.
+Antigravity workers run this checklist as written. It stays a builder duty. No gate reads it.

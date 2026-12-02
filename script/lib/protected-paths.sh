@@ -11,14 +11,14 @@ owner_only_path() { # <path>
 }
 
 # Pre go-live waiver date: config key go_live_date (ship.config.example.json merged with ship.local.json),
-# else $SHIP_GO_LIVE_DATE, else 2026-11-30. Today is read in Asia/Taipei; $SHIP_TODAY overrides it for tests.
+# else $SHIP_GO_LIVE_DATE, else 2026-12-07. Today is read in Asia/Taipei; $SHIP_TODAY overrides it for tests.
 go_live_date() {
   local dir=${ship_dir:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)} d=""
   if [ -f "$dir/ship.config.example.json" ]; then
     d=$(python3 "$dir/apply-local-overlay.py" "$dir/ship.config.example.json" "$dir/ship.local.json" 2>/dev/null \
       | jq -r '.go_live_date // empty' 2>/dev/null) || d=""
   fi
-  printf '%s\n' "${d:-${SHIP_GO_LIVE_DATE:-2026-11-30}}"
+  printf '%s\n' "${d:-${SHIP_GO_LIVE_DATE:-2026-12-07}}"
 }
 
 # The newest unedited Verdict PASS with a recorded agent and model must come from another model family than the Builder line.
