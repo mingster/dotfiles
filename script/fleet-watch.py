@@ -7147,6 +7147,9 @@ def issue_scan_try_triage(
             # The interval holds for a backlog the last start already saw; an issue it never saw is new work for
             # the free seat, so it does not wait out the interval (#2321).
             backlog = (list_backlog or fetch_triage_backlog)(repo)
+            if backlog is None:
+                log_bits.append('triage_list_failed')
+                continue
             if not triage_backlog_has_new(backlog, last_seen.get(repo)):
                 log_bits.append('triage_skip_recent')
                 continue

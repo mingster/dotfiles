@@ -90,6 +90,14 @@ class TriageWorker(unittest.TestCase):
         triage, bits, _state = run([], backlog={**old, **{n: '2026-01-01T00:00:00Z' for n in range(11923, 11933)}}, state=state)
         self.assertEqual(len(triage), 1, bits)
 
+    def test_list_failure_inside_the_interval_is_named(self):
+        repo = scan_config('/w')['issue_scan']['repos'][0]
+        state = {'issue_scan_backlog_sweep_at': NOW, 'issue_scan_triage_at': {repo: NOW - 600}}
+        triage, bits, _state = run([], backlog=None, state=state)
+        self.assertEqual(triage, [])
+        self.assertIn('triage_list_failed', bits)
+        self.assertNotIn('triage_skip_recent', bits)
+
     def live(self, n, title='#1|fullstack-dev'):
         return [{'dispatchId': 'd%d' % i, 'dispatchStatus': 'running', 'terminalState': 'active', '_task_title': title,
                  'projection': {'liveness': {'verdict': 'live'}, 'host': {'id': 'local'}}} for i in range(n)]
