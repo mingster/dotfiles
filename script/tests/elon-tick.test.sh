@@ -432,6 +432,14 @@ expect 'H1 no report' '[H1] NOT CHECKED: fleet-watch wrote no heavy job report'
 reset; fw_end 1200
 expect 'H1 stale fleet-watch' '[H1] NOT CHECKED: fleet-watch finished no recent pass'
 
+# #2310: each recorded brief-lint failure is its own top level ACTION [W5] line naming the issue and the missing part.
+reset
+echo '[{"number":60,"title":"lint","body":"x","labels":[{"name":"ready-for-agent"}]},{"number":61,"title":"done","body":"x","labels":[{"name":"ready-for-agent"}]}]' > "$FX/gh-issue-o_proj.json"
+set_fw_state issue_scan_lint_fix '{"o/proj": {"60": {"missing": ["Acceptance", "Allowed files"], "body": "h", "at": 1}, "62": {"missing": ["Acceptance"], "body": "h", "at": 1}}}'
+expect 'W5 brief-lint ACTION line' ' ACTION [W5] o/proj#60 fails brief-lint: missing Acceptance and Allowed files; start an architect-pm job'
+[[ $out != *'o/proj#61 fails'* && $out != *'o/proj#62 fails'* ]] || fail 'W5 lint line only for a recorded, still open issue'
+[[ $out == *$'\n'*'. ACTION [W5] o/proj#60'* || $out == '1. ACTION [W5] o/proj#60'* ]] || fail 'W5 lint line is top level, not an indented sub-line'
+
 # The mistakes table: both copies identical, every row names a check id that elon-tick prints and this file tests.
 out=$(diff "$root/docs/agents/elon-mistakes.md" "$root/templates/agent-team/docs/agents/elon-mistakes.md" 2>&1) \
   || fail 'docs and template elon-mistakes.md differ'

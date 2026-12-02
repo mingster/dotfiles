@@ -6352,10 +6352,10 @@ def _brief_lint_script():
     return str(Path(__file__).with_name('brief-lint.sh'))
 
 
-def brief_lint_missing(spec_path, run=subprocess.run):
+def brief_lint_missing(spec_path, run=subprocess.run, issue_body=False):
     try:
         proc = run(
-            ['bash', _brief_lint_script(), spec_path],
+            ['bash', _brief_lint_script()] + (['--issue-body'] if issue_body else []) + [spec_path],
             capture_output=True, text=True, errors='replace', timeout=30, check=False,
         )
     except (subprocess.SubprocessError, OSError, UnicodeDecodeError):
@@ -8770,10 +8770,11 @@ def pr_touches_no_package(pr_row, root):
     return True
 
 
-def pr_ios_only(pr_row):
-    """True when the PR has changed files and every one sits under ios/ (#2139): its verifier needs a booted simulator."""
-    paths = pr_file_paths(pr_row)
-    return bool(paths) and all(path.startswith('ios/') for path in paths)
+def pr_touches_native(pr_row):
+    """True when any changed file sits under ios/ or android/ (#2139, #2310): its verifier needs a simulator or emulator.
+
+    A mixed PR counts too: PR 11821 had ios/ files beside others and its verifier landed on a light-only host."""
+    return any(path.startswith(('ios/', 'android/')) for path in pr_file_paths(pr_row))
 
 
 def build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag='', standing=False):
@@ -8781,7 +8782,7 @@ def build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag='', standi
     head = pr_row.get('headRefOid') or ''
     verify = checks_local_verify_text(root, 'bash script/checks-local.sh')
     setup_line = '\nSetup: none' if pr_touches_no_package(pr_row, root) else ''
-    if kind == 'verifier' and pr_ios_only(pr_row):
+    if kind == 'verifier' and pr_touches_native(pr_row):
         setup_line += '\nSimulator: yes'  # worker-placement.py holds this start for an ios_hosts host (#2139)
     if kind == 'verifier':
         if builder:
@@ -10412,6 +10413,67 @@ def note_issue_skip(state, now, repo, number, reason):
     book[str(number)] = {'reason': reason, 'at': now}
 
 
+def lint_comment_text(missing):
+    head = 'brief-lint: %s' % ', '.join(missing)
+    return head, head + '\n' + '\n'.join('brief-lint: missing %s' % m for m in missing)
+
+
+def note_lint_fix(state, now, repo, number, missing, body_head):
+    """Queue an architect-pm fix of this issue body for the coordinator, once per body change (#2310).
+
+    elon-tick prints one top level ACTION [W5] line per entry. fleet-watch starts no worker for it and removes no label."""
+    book = state.setdefault('issue_scan_lint_fix', {}).setdefault(repo, {})
+    entry = book.get(str(number))
+    if entry and entry.get('body') == body_head:
+        entry['missing'] = list(missing)
+        return
+    book[str(number)] = {'missing': list(missing), 'body': body_head, 'at': now}
+
+
+def clear_lint_fix(state, repo, number):
+    state.get('issue_scan_lint_fix', {}).get(repo, {}).pop(str(number), None)
+
+
+def ready_time_lint(state, now, repo, row, act, persist_state=None):
+    """Lint a ready-for-agent issue the first time its text is seen, and comment what is missing at once (#2310).
+
+    Runs brief-lint --issue-body once per body change, not each pass. Removes no label: the start path still moves a
+    failing issue to needs-triage. A failing issue also queues the architect-pm fix for elon-tick."""
+    issue_key = str(row['number'])
+    text = issue_scan_brief_text(row)
+    body_head = hashlib.sha256(text.encode('utf-8')).hexdigest()
+    seen = state.setdefault('issue_scan_lint_seen', {}).setdefault(repo, {})
+    if seen.get(issue_key) == body_head:
+        return
+    with tempfile.NamedTemporaryFile('w', suffix='.md', encoding='utf-8', delete=False) as handle:
+        handle.write(text)
+    try:
+        # The start brief supplies the Verify section, so an issue body is not asked for it.
+        missing = [m for m in brief_lint_missing(handle.name, issue_body=True) if m != 'Verify']
+    finally:
+        try:
+            os.unlink(handle.name)
+        except OSError:
+            pass
+    seen[issue_key] = body_head
+    if not missing:
+        clear_lint_fix(state, repo, row['number'])
+    else:
+        head, body = lint_comment_text(missing)
+        lint_state = state.setdefault('issue_scan_brief_lint', {}).setdefault(repo, {})
+        said = state.setdefault('issue_scan_lint_said', {}).setdefault(repo, {})
+        already = lint_state.get(issue_key) == body_head or any(
+            (c.get('body') or '').splitlines()[:1] == [head]
+            for c in (row.get('comments') or []) if isinstance(c, dict)
+        )
+        if not already:
+            act(['gh', 'issue', 'comment', issue_key, '--repo', repo, '--body', body])
+            said[issue_key] = {'body': body_head, 'head': head}
+        note_lint_fix(state, now, repo, row['number'], missing, body_head)
+    if persist_state:
+        persist_state()
+
+
 def native_blocker_labels(issue, repo):
     """Names of the open issues GitHub's own blocked-by link lists, or [] when it names none."""
     nodes = issue.get('blockedBy')
@@ -10460,6 +10522,7 @@ def clear_issue_deferral(state, repo, number):
     state.get('issue_scan_deferred', {}).get(repo, {}).pop(str(number), None)
     state.get('issue_scan_skips', {}).get(repo, {}).pop(str(number), None)
     state.get('dotfiles_deferred', {}).pop(str(number), None)
+    clear_lint_fix(state, repo, number)
 
 
 def pr_has_owner_worker(workers, pr_row):
@@ -11227,6 +11290,9 @@ def _issue_scan_pass(
                 if live_ref != row['number'] and issue_scan_eligible(row) and not at_max_workers(config, workers):
                     deferred.append('live_ref')  # only the fill gap line: a bundle waiting is not a stuck start (#2104)
                 continue
+            ready_labels = _issue_label_names(row)
+            if 'ready-for-agent' in ready_labels and not ready_labels & ISSUE_HOLD_LABELS:
+                ready_time_lint(state, now, repo, row, act, persist_state)
             if not issue_scan_eligible(row):
                 note_ineligible(repo, row)
                 continue
@@ -11463,15 +11529,19 @@ def _issue_scan_pass(
                 (c.get('body') or '').splitlines()[:1] == [comment_head]
                 for c in (row.get('comments') or []) if isinstance(c, dict)
             )
+            said = state.get('issue_scan_lint_said', {}).get(repo, {}).get(issue_key) or {}
+            said_now = said.get('body') == body_head and said.get('head') == comment_head  # ready_time_lint posted it this body (#2310)
             act([
                 'gh', 'issue', 'edit', issue_key, '--repo', repo,
                 '--add-label', 'needs-triage', '--remove-label', 'ready-for-agent',
             ])
             if not already:
-                act(['gh', 'issue', 'comment', issue_key, '--repo', repo, '--body', comment_body])
+                if not said_now:
+                    act(['gh', 'issue', 'comment', issue_key, '--repo', repo, '--body', comment_body])
                 lint_state[issue_key] = body_head
                 if persist_state:
                     persist_state()
+            note_lint_fix(state, now, repo, row['number'], missing, body_head)
             log_bits.append(('issue_lint_stuck=%d' if already else 'issue_needs_triage=%d') % row['number'])
             note_issue_skip(state, now, repo, row['number'], 'brief_lint: missing %s' % ' and '.join(missing))
             continue
