@@ -1,0 +1,1 @@
+Copilot worker starts read the screen, press Enter once (and once more if swallowed) when the brief sits unsent as a paste marker in the input box, never answer a trust or permission question, and print one `copilot-submit:` result line on stderr (#2299).

@@ -250,6 +250,10 @@ map_file() {
     script/tests/fixtures/agy-signin-*.json)
       map_script_py_base "fleet-watch"
       ;;
+    script/tests/fixtures/copilot-screen/*)
+      add_if_exists "script/tests/worker-startup-copilot.test.sh"
+      add_if_exists "script/tests/worker-startup.test.sh"
+      ;;
     script/tests/fixtures/fleet-watch/*)
       map_script_py_base "fleet-watch"
       ;;
