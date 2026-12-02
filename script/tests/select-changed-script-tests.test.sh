@@ -187,6 +187,18 @@ case_fleet_watch_config_example() {
   ok "fleet-watch config example maps to fleet-watch tests"
 }
 
+case_copilot_screen_fixtures() {
+  local out
+  out=$(SELECT_SCRIPT_TESTS_ROOT="$root" SELECT_SCRIPT_TESTS_SKIP="$root/script/script-test-skip.list" \
+    bash "$root/script/select-changed-script-tests.sh" --list-only \
+    script/tests/fixtures/copilot-screen/pending.json 2>&1)
+  grep -Fq 'Fallback:' <<<"$out" && fail "copilot-screen fixture must not fall back to full suite"
+  grep -Fq 'Selected: script/tests/worker-startup-copilot.test.sh' <<<"$out" \
+    || fail "copilot-screen fixture must select worker-startup-copilot.test.sh"
+  [ "$(grep -c '^Selected:' <<<"$out")" -le 4 ] || fail "copilot-screen fixture fell back to more than the two worker-startup tests and the two always-on checks"
+  ok "copilot-screen fixtures map to the worker-startup tests"
+}
+
 case_fleet_watch_recorded_replies() {
   local out
   out=$(SELECT_SCRIPT_TESTS_ROOT="$root" SELECT_SCRIPT_TESTS_SKIP="$root/script/script-test-skip.list" \
@@ -330,6 +342,7 @@ case5_py_runner
 case6_pr_review
 case7_ship_maps_its_test
 case_fleet_watch_config_example
+case_copilot_screen_fixtures
 case_fleet_watch_recorded_replies
 case8_full_suite_fallback
 case9_sync_team_skills_agent_team
