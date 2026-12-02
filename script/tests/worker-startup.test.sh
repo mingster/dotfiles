@@ -2712,7 +2712,7 @@ role_stamp_start() { # <label> <expected role> <worker-startup args...>; checks 
     bash --noprofile --norc "$script" "$@" >/dev/null 2>"$tmp/stamp.err"
   ec=$?
   set -e
-  [ "$ec" = 0 ] || { bad "stamp $label: start exits 0 ($ec) $(head -3 "$tmp/stamp.err")"; return; }
+  [ "$ec" = 0 ] || { bad "stamp $label: start exits 0 ($ec) $(tail -3 "$tmp/stamp.err")"; return; }
   first=$(grep 'orchestration worker-start' "$log" | head -1 | sed 's/.*--spec //')
   [ "$first" = "Worker role: $want" ] && ok || bad "stamp $label: first line is 'Worker role: $want' (got '$first')"
 }
