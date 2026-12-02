@@ -70,7 +70,7 @@ def stop(state):
 class SkipReasons(unittest.TestCase):
     def test_brief_lint_names_the_missing_sections(self):
         state, _n, _b, starts = scan([row(1)], lint=['Allowed files', 'Grill approved'])
-        self.assertEqual(reason(state, 1), 'brief_lint: missing Allowed files and Grill approved')
+        self.assertEqual(reason(state, 1), 'brief_lint: start brief missing Allowed files and Grill approved')
         self.assertEqual(state['issue_scan_skips'][REPO]['1']['at'], NOW)
         self.assertEqual(starts, [])
 
