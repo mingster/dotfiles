@@ -126,7 +126,7 @@ class OwnDispatchRecord(unittest.TestCase):
         }
         brief = (
             '## Acceptance criteria\n- [ ] prove it\n\n'
-            '## Out of scope\nother files\n\n'
+            '## Out of scope\nother files\n\n## Allowed files\n- script/foo.sh\n\nGrill approved: fixture\n\n'
             '## Verify\nbash script/checks-local.sh\n\n'
             '## Finish\nworker_done.\n'
         )

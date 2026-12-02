@@ -22,6 +22,9 @@ Do not change labels to `ready-for-agent`, do not start builds, and do not touch
 ## Out of scope
 - Code changes, builds, label changes, and issues labeled `blocked`, `deferred` or `tracking`.
 
+## Allowed files
+None (issue comments only, no file edits)
+
 ## Verify
 `bash script/checks-local.sh` still passes (this worker changes no files).
 

@@ -470,6 +470,7 @@ class GateBugDoesNotSkipGuards(unittest.TestCase):
 BRIEF_SECTIONS = (
     "\n## Acceptance\n- [ ] criterion\n"
     "## Out of scope\nunrelated files\n"
+    "## Allowed files\nscript/foo.sh\n\nGrill approved: fixture\n\n"
     "## Verify\nrun script/checks-local.sh\n"
     "## Finish\nwait for gh pr checks <n> --watch --fail-fast to pass, "
     "run orca worktree set --worktree active --workspace-status in-review, send worker_done\n"

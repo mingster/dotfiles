@@ -20,6 +20,19 @@
 # mock.module fakes leak between test files in one process. The exit code does not change (#1996).
 # A brief with a "Size: S" line whose Allowed files names more than 3 non-test files gets a "brief-lint: warning:" line
 # on stderr. Tests and changelog.d/ fragments do not count. The exit code does not change (#2246).
+# #2277 Allowed files and Grill approved. Lines inside ``` fences are skipped for these checks.
+#   1. Kind: the Type line (none means build) and the first line-start "Role:" word (up to a space, "." or ",").
+#      qa-sdet, release-manager and architect-pm are exempt roles. Every kind needs an Allowed files value.
+#      None passes for verify and for an exempt build. Grill approved is needed only on a build that is not exempt.
+#   2. The value starts at "## Allowed files" (rest of the heading ignored) or at a line starting "Allowed files:" or
+#      "**Allowed files:**" (text after the label counts). It stops before a line starting "#", "**<label>:**",
+#      "- **<label>:**", or matching ^[A-Z][A-Za-z -]*: . Blank lines do not stop it. The to-tickets form
+#      "- **Allowed files / scope boundaries:**" is Out of scope only.
+#   3. Tokens split on spaces and commas, with leading -*([ quotes backticks and trailing .,;:)] quotes backticks
+#      stripped. A token with "/" (not N/A) or a dot between two non-dot characters is path-like. Any path-like
+#      token: filled. Else a first token "none": None. Else (empty, TBD, N/A, prose): not filled.
+#   4. Grill approved: a line ^(- )?(\*\*)?Grill approved:(\*\*)? whose value is not empty once *, _ and backticks go.
+#   5. "brief-lint: missing Allowed files" and "brief-lint: missing Grill approved", each exit 1. --issue-body too.
 # Usage: brief-lint.sh [--issue-body] <file> [<target-repo-dir>]   (-h and --help print this line; an unreadable file exits 2)
 set -euo pipefail
 
@@ -147,6 +160,51 @@ function note_allowed(text,    n, i, toks, t) {
   }
 }
 
+# #2277 Steps 2 and 4, and the Role of Step 1, on one line outside a fence.
+function scope_line(line,    rest) {
+  if (allow_on) {
+    if (line ~ /^#/ || line ~ /^(- )?\*\*[^*]+:\*\*/ || line ~ /^[A-Z][A-Za-z -]*: /) allow_on = 0
+    else allow_value = allow_value " " line
+  }
+  if (line ~ /^## Allowed files/) {
+    has_allowed = 1; allow_on = 1
+  } else if (line ~ /^(\*\*Allowed files:\*\*|Allowed files:)/) {
+    has_allowed = 1; allow_on = 1
+    rest = line
+    sub(/^(\*\*Allowed files:\*\*|Allowed files:)/, "", rest)
+    allow_value = allow_value " " rest
+  }
+  if (!role_seen && line ~ /^Role:/) {
+    role_seen = 1
+    role_word = line
+    sub(/^Role:[[:space:]]*/, "", role_word)
+    sub(/[ .,].*$/, "", role_word)
+  }
+  if (line ~ /^(- )?(\*\*)?Grill approved:(\*\*)?/) {
+    rest = line
+    sub(/^(- )?(\*\*)?Grill approved:(\*\*)?/, "", rest)
+    gsub(/[*_`]/, "", rest)
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", rest)
+    if (rest != "") grill_filled = 1
+  }
+}
+
+# #2277 Step 3: "files", "none" or "empty".
+function allowed_verdict(value,    n, toks, i, t, first) {
+  n = split(value, toks, /[[:space:],]+/)
+  first = ""
+  for (i = 1; i <= n; i++) {
+    t = toks[i]
+    while (t != "" && index("-*([\"\047`", substr(t, 1, 1)) > 0) t = substr(t, 2)
+    while (t != "" && index(".,;:)]\"\047`", substr(t, length(t), 1)) > 0) t = substr(t, 1, length(t) - 1)
+    if (t == "") continue
+    if (first == "") first = t
+    if (tolower(t) == "n/a") continue
+    if (index(t, "/") > 0 || t ~ /[^.]\.[^.]/) return "files"
+  }
+  return (tolower(first) == "none") ? "none" : "empty"
+}
+
 function note_search(cmd,    key) {
   key = cmd
   gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
@@ -173,6 +231,8 @@ function harvest_searches(line,    rest, chunk, bare) {
 
 {
   sub(/\r$/, "")
+  if ($0 ~ /^[[:space:]]*```/) in_fence = !in_fence
+  else if (!in_fence) scope_line($0)
   harvest_searches($0)
   harvest_installers($0)
   if ($0 ~ /^(\*\*)?Allowed files:(\*\*)?/) {
@@ -269,6 +329,14 @@ END {
   if (!has_out_of_scope) { print "brief-lint: missing Out of scope"; rc = 1 }
   if (!has_verify) { print "brief-lint: missing Verify"; rc = 1 }
   if (need_checks_local == 1 && has_verify && !has_checks_local && !(qa_sdet && github_green)) { print "brief-lint: Verify must run script/checks-local.sh"; rc = 1 }
+  kind = brief_type
+  if (type_count != 1 || kind == "") kind = "build"
+  if (kind == "rule/guide change") kind = "rule/guide"
+  exempt = (role_word == "qa-sdet" || role_word == "release-manager" || role_word == "architect-pm")
+  verdict = has_allowed ? allowed_verdict(allow_value) : "empty"
+  none_ok = (kind == "verify" || (kind == "build" && exempt))
+  if (verdict == "empty" || (verdict == "none" && !none_ok)) { print "brief-lint: missing Allowed files"; rc = 1 }
+  if (kind == "build" && !exempt && !grill_filled) { print "brief-lint: missing Grill approved"; rc = 1 }
   if (type_count > 1) {
     print "brief-lint: brief has more than one Type"; rc = 1
   } else if (type_count == 1 && brief_type != "build" && brief_type != "rework" && brief_type != "verify" && brief_type != "rule/guide" && brief_type != "rule/guide change") {

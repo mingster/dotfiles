@@ -70,6 +70,11 @@ Be specific about edge cases and error conditions.
 **Out of scope:**
 - Thing that should NOT be changed or addressed in this issue
 - Adjacent feature that might seem related but is separate
+
+**Allowed files:**
+- path/to/file.ts (each file the builder may change; None only for a verify brief or an exempt role)
+
+Grill approved: who approved the design, and when
 ```
 
 ## Rule or guide change

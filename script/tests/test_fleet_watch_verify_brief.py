@@ -55,6 +55,7 @@ class VerifyBrief(unittest.TestCase):
             'headRefOid': HEAD,
             'headRefName': 'mingster/brief',
             'comments': [{'body': 'Checks: FAIL head=%s\nlint broke' % HEAD}],
+            'files': [{'path': 'script/x.sh'}],
         }
 
     def assert_names_the_script(self, text):
@@ -102,7 +103,7 @@ class VerifyBrief(unittest.TestCase):
             self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
 
     def test_babysit_rework_names_checks_local_only_when_the_repo_has_it(self):
-        row = {'number': 4, 'headRefOid': HEAD}
+        row = {'number': 4, 'headRefOid': HEAD, 'files': [{'path': 'script/x.sh'}]}
         present = Path(fw.build_babysit_spec(REPO, row, 'rework', None, str(self.present))).read_text(encoding='utf-8')
         absent = Path(fw.build_babysit_spec(REPO, row, 'rework', None, str(self.absent))).read_text(encoding='utf-8')
         self.assert_names_the_script(present)

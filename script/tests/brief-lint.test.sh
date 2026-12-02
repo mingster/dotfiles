@@ -22,6 +22,11 @@ Refs dotfiles#717
 ## Out of scope
 Docs prose and unrelated scripts.
 
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 timeout 300 bash script/tests/brief-lint.test.sh and bash script/checks-local.sh
 
@@ -48,6 +53,11 @@ Refs #42
 
 ## Out of scope
 Nothing else.
+
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 Run bash script/checks-local.sh.
@@ -80,6 +90,11 @@ Prose without a list item.
 ## Out of scope
 Unrelated files.
 
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 
@@ -101,6 +116,11 @@ Refs dotfiles#717
 - [ ] Checks pass.
 
 ## Out of scope
+
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 Run bash script/checks-local.sh.
@@ -124,6 +144,11 @@ Refs dotfiles#717
 
 ## Out of scope
 Unrelated files.
+
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 
@@ -154,6 +179,11 @@ No worker starts from an incomplete brief. Today worker-startup.sh only checks t
 ## Out of scope
 Rewriting AGENT-BRIEF.md, team-audit.sh, docs prose, any <project-a> file, ship.sh.
 
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 With timeout 300 each: bash script/checks-local.sh, brief-lint.test.sh, the worker-startup test, `python3 -m pytest -q templates/agent-team/.claude/hooks/tests` (or unittest if that is what the folder uses), every script/tests/test_fleet_watch*.py, no-project-names.test.sh, shellcheck -x on the two shell scripts. Paste tails.
 
@@ -178,6 +208,11 @@ Refs owner/app#21
 **Out of scope:**
 - other files
 
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 
@@ -196,6 +231,11 @@ Refs owner/app#21
 **Done condition:**
 - not an acceptance item
 **Out of scope:**
+
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 Run bash script/checks-local.sh.
@@ -219,6 +259,11 @@ Refs dotfiles#818
 
 ## Out of scope
 Unrelated files.
+
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 timeout 300 bash script/tests/brief-lint.test.sh
@@ -244,6 +289,11 @@ Role: fullstack-dev.
 ## Out of scope
 Unrelated files.
 
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -267,6 +317,11 @@ Rework owner/app PR #4 head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 ## Out of scope
 files outside this PR
 
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 bash script/checks-local.sh, then the failing check:
 lint broke
@@ -287,6 +342,11 @@ Role: qa-sdet. Verify this open PR.
 
 ## Out of scope
 Merging.
+
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 bash script/checks-local.sh
@@ -317,6 +377,11 @@ Tests: script/tests/x.test.sh
 ## Out of scope
 Unrelated files.
 
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -331,6 +396,11 @@ Type: verify
 
 ## Out of scope
 Merging.
+
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 Run bash script/checks-local.sh.
@@ -353,6 +423,11 @@ Type: script
 ## Out of scope
 Unrelated files.
 
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -369,6 +444,11 @@ Type: verify
 ## Out of scope
 Unrelated files.
 
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -383,6 +463,11 @@ Type: rule/guide change
 
 ## Out of scope
 Do not run `rg -n 'somewhere else'`.
+
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 Run bash script/checks-local.sh.
@@ -400,6 +485,11 @@ Type: rule/guide
 ## Out of scope
 Unrelated files.
 
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -414,6 +504,11 @@ Type: rule/guide change
 
 ## Out of scope
 Unrelated files.
+
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 Builder and verifier both run this:
@@ -432,6 +527,11 @@ Type: rule/guide change
 ## Out of scope
 Unrelated files.
 
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -447,6 +547,11 @@ Type: rule/guide change
 ## Out of scope
 Unrelated files.
 
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -461,6 +566,11 @@ Type: rule/guide change
 
 ## Out of scope
 Unrelated files.
+
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 Run bash script/checks-local.sh.
@@ -478,6 +588,11 @@ Type: rework
 ## Out of scope
 files outside this PR
 
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -494,6 +609,11 @@ Type: rework
 ## Out of scope
 files outside this PR
 
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -508,6 +628,11 @@ Type: rework
 
 ## Out of scope
 files outside this PR
+
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 Run bash script/checks-local.sh.
@@ -524,6 +649,11 @@ Type: rework
 ## Out of scope
 files outside this PR
 
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -539,6 +669,11 @@ Role: qa-sdet. Verify the head.
 
 ## Out of scope
 Merging.
+
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 GitHub Checks are green at this head.
@@ -558,6 +693,11 @@ Role: fullstack-dev.
 
 ## Out of scope
 Other files.
+
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
 
 ## Verify
 GitHub Checks are green at this head.
@@ -587,6 +727,11 @@ Leave alone: changelog.d/ history.
 ## Acceptance
 - [ ] All checks pass.
 
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/checks-local.sh.
 EOF
@@ -600,6 +745,11 @@ Refs owner/app#7889
 
 ## Acceptance criteria
 - [ ] New action passes contract tests.
+
+## Allowed files
+- web/src/actions/order.ts
+
+Grill approved: fixture
 
 ## Verify
 Run bash script/checks-local.sh.
@@ -701,6 +851,11 @@ Refs dotfiles#717
 
 ## Acceptance
 - [ ] Checks pass.
+
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
 
 ## Finish
 Run orca worktree set --worktree active --workspace-status in-review before worker_done.
@@ -804,7 +959,7 @@ if [ "$fw_ec" -eq 0 ] && [ "$n_fw" -eq 5 ] && [ -z "$fw_failed" ]; then ok; else
 
 # 1886. Multibyte text lints the same as its ASCII twin under a UTF-8 locale (BSD awk died with towc).
 mb_twin() { # <out> <phrase>
-  printf 'Refs #1886\n\n## Acceptance\n- [ ] `%s` and - %s, `x`\n\n## Verify\n`bash script/checks-local.sh`\n' "$2" "$2" >"$1"
+  printf 'Refs #1886\n\n## Acceptance\n- [ ] `%s` and - %s, `x`\n\n## Allowed files\n- script/foo.sh\n\nGrill approved: fixture\n\n## Verify\n`bash script/checks-local.sh`\n' "$2" "$2" >"$1"
 }
 mb_twin "$tmp/mb-ascii.md" 'cash, ATM, paid stand'
 mb_twin "$tmp/mb-zh.md" '現金, ATM, 立牌已收款'
@@ -825,6 +980,11 @@ Refs #1901
 ## Out of scope
 Nothing else.
 
+## Allowed files
+- script/foo.sh
+
+Grill approved: fixture
+
 ## Verify
 Run bash script/tests/brief-lint.test.sh.
 
@@ -835,7 +995,7 @@ if [ "$rs_ec" -eq 0 ] && [ -z "$rs_out" ]; then ok; else bad "multi-backtick ins
 
 # 1996. A Verify that runs bun test without --isolate or --parallel warns once on stderr; the exit code stays 0.
 bun_brief() { # <out> <verify line> [<section>]
-  printf 'Refs #1996\n\n## Acceptance\n- [ ] Done.\n\n## Out of scope\nNothing.\n\n## Verify\n%s\n\n`bash script/checks-local.sh`\n' "$2" >"$1"
+  printf 'Refs #1996\n\n## Acceptance\n- [ ] Done.\n\n## Out of scope\nNothing.\n\n## Allowed files\n- script/foo.sh\n\nGrill approved: fixture\n\n## Verify\n%s\n\n`bash script/checks-local.sh`\n' "$2" >"$1"
 }
 bun_brief "$tmp/bun-plain.md" '`cd web && bun test src/a src/b`'
 bun_out=$(bash "$lint" "$tmp/bun-plain.md" 2>&1 >/dev/null); bun_ec=$?
@@ -848,13 +1008,13 @@ for v in '`bun test --isolate src/a src/b`' '`bun test --parallel=6 src/a`' '`cd
   bun_o=$(bash "$lint" "$tmp/bun-ok.md" 2>&1); bun_e=$?
   if [ "$bun_e" -eq 0 ] && [ -z "$bun_o" ]; then ok; else bad "no warning expected for $v (ec=$bun_e, out=$bun_o)"; fi
 done
-printf 'Refs #1996\n\nRun `bun test src/a` by hand.\n\n## Acceptance\n- [ ] `bun test src/a` passes.\n\n## Out of scope\nNothing.\n\n## Verify\n`bash script/checks-local.sh`\n' >"$tmp/bun-outside.md"
+printf 'Refs #1996\n\nRun `bun test src/a` by hand.\n\n## Acceptance\n- [ ] `bun test src/a` passes.\n\n## Out of scope\nNothing.\n\n## Allowed files\n- script/foo.sh\n\nGrill approved: fixture\n\n## Verify\n`bash script/checks-local.sh`\n' >"$tmp/bun-outside.md"
 bun_o=$(bash "$lint" "$tmp/bun-outside.md" 2>&1); bun_e=$?
 if [ "$bun_e" -eq 0 ] && [ -z "$bun_o" ]; then ok; else bad "bun test outside Verify should not warn (ec=$bun_e, out=$bun_o)"; fi
 
 # 2246. A Size: S brief naming more than 3 non-test files in Allowed files warns on stderr; the exit code stays 0.
 size_brief() { # <out> <allowed files line>
-  printf 'Refs #2246\n\nSize: S. Priority: P2.\n\n## Acceptance\n- [ ] Done.\n\n## Out of scope\nNothing.\n\n## Allowed files\n%s\n\n## Verify\n`bash script/checks-local.sh`\n' "$2" >"$1"
+  printf 'Refs #2246\n\nSize: S. Priority: P2.\n\n## Acceptance\n- [ ] Done.\n\n## Out of scope\nNothing.\n\n## Allowed files\n%s\n\nGrill approved: fixture\n\n## Verify\n`bash script/checks-local.sh`\n' "$2" >"$1"
 }
 size_brief "$tmp/size-over.md" 'docs/agents/labels.md, templates/agent-team/docs/agents/architect-pm-work.md, script/brief-lint.sh, script/extra.sh, script/tests/brief-lint.test.sh, changelog.d/2246-size-split-rule.md'
 size_out=$(bash "$lint" "$tmp/size-over.md" 2>&1 >/dev/null); size_ec=$?
@@ -863,6 +1023,154 @@ if [ "$size_ec" -eq 0 ] && [ -z "$size_stdout" ] && [ "$(printf '%s\n' "$size_ou
 size_brief "$tmp/size-ok.md" 'docs/agents/labels.md, script/brief-lint.sh, script/brief-lint-helper.md, script/tests/brief-lint.test.sh, changelog.d/2246-size-split-rule.md'
 size_ok_out=$(bash "$lint" "$tmp/size-ok.md" 2>&1); size_ok_ec=$?
 if [ "$size_ok_ec" -eq 0 ] && [ -z "$size_ok_out" ]; then ok; else bad "size:S brief with 3 non-test files plus tests and a changelog fragment should not warn (ec=$size_ok_ec, out=$size_ok_out)"; fi
+
+# 2277. One case per row of the issue's rule table, each through the real brief-lint.sh. Base brief B gets the
+# row lines after Out of scope and before ## Verify. Stdout must equal the row's messages exactly.
+r_af='brief-lint: missing Allowed files'
+r_ga='brief-lint: missing Grill approved'
+r_both="$r_af"$'\n'"$r_ga"
+r_brief() { # <out> <row lines, printf %b> [no-refs] [verify text]
+  local refs='Refs #1\n\n'
+  [ "${3:-}" = no-refs ] && refs=''
+  printf "${refs}"'## Acceptance\n- [ ] x works\n\n## Out of scope\nother files\n%b\n## Verify\n%s\n' "$2" "${4:-bash script/checks-local.sh}" >"$1"
+}
+r_check() { # <row> <file> <want ec> <want stdout> [--issue-body]
+  local o e
+  if [ "${5:-}" = --issue-body ]; then o=$(bash "$lint" --issue-body "$2" 2>/dev/null); e=$?
+  else o=$(bash "$lint" "$2" 2>/dev/null); e=$?; fi
+  if [ "$e" -eq "$3" ] && [ "$o" = "$4" ]; then ok; else bad "2277 row $1: want ec=$3 out=[$4], got ec=$e out=[$o]"; fi
+}
+r_row() { # <row> <want ec> <want stdout> <row lines> [verify text]
+  r_brief "$tmp/r-$1.md" "$4" '' "${5:-}"
+  r_check "$1" "$tmp/r-$1.md" "$2" "$3"
+}
+fence='```'
+g='Grill approved: owner'
+
+# Allowed files forms (build, no Role).
+r_row A1 0 '' "## Allowed files\n- script/foo.sh\n\n$g"
+r_row A2 0 '' "**Allowed files:** script/foo.sh\n$g"
+r_row A3 0 '' "**Allowed files:**\n- script/foo.sh\n\n$g"
+r_row A4 1 "$r_af" "$g\n**Allowed files:**"
+r_row A5 0 '' "Allowed files: script/foo.sh\n$g"
+r_row A6 1 "$r_af" "$g"
+r_row A7 1 "$r_af" "**Allowed files:**\nPriority: P2\n- script/foo.sh\n$g"
+r_row A8 1 "$r_af" "- **Allowed files / scope boundaries:** script/foo.sh\n$g"
+r_row A9 1 "$r_af" "$fence\n## Allowed files\n- script/foo.sh\n$fence\n$g"
+
+# Value grammar (build, no Role, ## Allowed files heading, Grill approved: owner).
+r_row V1 0 '' "## Allowed files\n- script/foo.sh\n\n$g"
+r_row V2 0 '' "## Allowed files\n- docs/\n\n$g"
+r_row V3 1 "$r_af" "## Allowed files\nTBD\n\n$g"
+r_row V4 1 "$r_af" "## Allowed files\nTODO.\n\n$g"
+r_row V5 1 "$r_af" "## Allowed files\nthe files this PR already changes.\n\n$g"
+r_row V6 0 '' "## Allowed files\n- None of web/; only script/x.sh\n\n$g"
+r_row V7 1 "$r_af" "## Allowed files\nN/A\n\n$g"
+r_row V8 1 "$r_af" "## Allowed files\n\n$g"
+r_row V9 1 "$r_af" "## Allowed files\nPriority: P2\n\n$g"
+r_row V10 0 '' "## Allowed files\n- \`CHANGELOG.md\`\n\n$g"
+
+# None by kind (## Allowed files with None; no Grill line unless stated).
+none='## Allowed files\nNone (issue body only).'
+vurl='Verdict: https://github.com/o/r/pull/1#issuecomment-123'
+r_row N1 0 '' "Type: verify\n$none" 'bash script/checks-local.sh, then post it with script/post-verdict.sh'
+r_row N2 0 '' "Role: architect-pm. x\n$none"
+r_row N3 0 '' "Role: release-manager\n$none"
+r_row N4 0 '' "Role: qa-sdet. x\n$none"
+r_row N5 1 "$r_af" "Type: rework\nRole: architect-pm\n$vurl\n## Acceptance\n- [ ] Self-check in the PR body\n$none"
+r_row N6 1 "$r_af" "Type: rule/guide change\nRole: qa-sdet\n## Acceptance\n- [ ] The builder and the verifier both run \`rg -n 'old wording'\`.\n$none"
+r_row N7 1 "$r_af" "$none\n\n$g"
+r_row N8 0 '' "Type: rework\n$vurl\n## Acceptance\n- [ ] Self-check in the PR body\n## Allowed files\n- script/foo.sh"
+r_row N9 1 "$r_af" "Type: verify" 'bash script/checks-local.sh, then post it with script/post-verdict.sh'
+
+# Grill approved (build, no Role, ## Allowed files with - script/foo.sh).
+af='## Allowed files\n- script/foo.sh\n'
+r_row G1 0 '' "$af\nGrill approved: owner 2026-12-02"
+r_row G2 1 "$r_ga" "$af\nGrill approved:"
+r_row G3 0 '' "$af\nGrill approved: **coordinator**"
+r_row G4 0 '' "$af\n**Grill approved:** coordinator"
+r_row G5 1 "$r_ga" "$af\nGrill approved: ****"
+r_row G6 1 "$r_both" ""
+r_row G7 1 "$r_ga" "$af\n$fence\n$g\n$fence"
+
+# Role reading.
+r_row R1 1 "$r_both" "Role: fullstack-dev\n$none"
+r_row R2 0 '' "Role: architect-pm, re-scope x\n$none"
+r_row R3 1 "$r_both" "Role: fullstack-dev\n$fence\nRole: qa-sdet\n$fence\n$none"
+
+# --issue-body.
+r_brief "$tmp/r-I1.md" "" no-refs
+r_check I1 "$tmp/r-I1.md" 1 "$r_both" --issue-body
+r_brief "$tmp/r-I2.md" "## Allowed files\n- script/foo.sh\n\n$g" no-refs
+r_check I2 "$tmp/r-I2.md" 0 '' --issue-body
+
+# Generated briefs: the real generator writes the text, the real brief-lint.sh judges it.
+mkdir -p "$tmp/p-out" "$tmp/p-repo/script"
+: >"$tmp/p-repo/script/checks-local.sh"
+FLEET_WATCH_LOG_PATH="$tmp/fleet-watch-p.log" python3 - "$here/.." "$tmp/p-repo" "$tmp/p-out" "$tmp/r-G6.md" <<'PY'
+import importlib.util, shutil, sys
+from pathlib import Path
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+fw = load('fleet_watch', sys.argv[1] + '/fleet-watch.py')
+rg = load('red_gate', sys.argv[1] + '/red-gate.py')
+root, out, g6 = sys.argv[2], Path(sys.argv[3]), sys.argv[4]
+repo = 'mingster/dotfiles'
+pr = {'number': 7, 'headRefOid': 'a' * 40, 'comments': [], 'files': [{'path': 'script/x.sh'}, {'path': 'docs/y.md'}]}
+bare = dict(pr, files=[])
+config = {'issue_scan': {'run': 'run_1', 'repo_roots': {repo: root}}}
+def spec_of(cmd):
+    return cmd[cmd.index('--spec') + 1]
+tier0 = fw.tier0_audit_issue_body([dict(pr, mergeCommit={'oid': 'b' * 40}, body='Builder: agent=claude model=sonnet')], repo)
+paths = {
+    'P1': spec_of(fw.build_rework_start_command(config, repo, pr)),
+    'P1-nofiles': spec_of(fw.build_rework_start_command(config, repo, bare)),
+    'P2': fw.build_babysit_spec(repo, pr, 'verifier', ('claude', 'sonnet'), root),
+    'P3': fw.build_babysit_spec(repo, pr, 'fix', ('claude', 'sonnet'), root),
+    'P4': spec_of(fw.build_issue_start_command(config, repo, {'number': 10, 'body': tier0})),
+}
+for name, path in paths.items():
+    shutil.copy(path, out / (name + '.md'))
+bodies = {
+    'P5': rg.issue_body('psql', 'infra: psql\nRole: qa-sdet\nconnection refused'),
+    'P6': fw.main_red_issue_body('1', 'https://github.com/x/y/actions/runs/1', 'Tests'),
+}
+for name, body in bodies.items():
+    (out / (name + '-body.md')).write_text(body)
+    shutil.copy(spec_of(fw.build_issue_start_command(config, repo, {'number': 11, 'body': body})), out / (name + '.md'))
+(out / 'P7.txt').write_text('brief_lint: missing %s' % ' and '.join(fw.brief_lint_missing(g6)))
+PY
+p_ec=$?
+[ "$p_ec" -eq 0 ] && ok || bad "2277 generated briefs: python exited $p_ec"
+p_lint() { # <row> <file> <want ec> <want stdout> [--issue-body]
+  local o e
+  if [ "${5:-}" = --issue-body ]; then o=$(bash "$lint" --issue-body "$2" "$tmp/p-repo" 2>/dev/null); e=$?
+  else o=$(bash "$lint" "$2" "$tmp/p-repo" 2>/dev/null); e=$?; fi
+  if [ -f "$2" ] && [ "$e" -eq "$3" ] && [ "$o" = "$4" ]; then ok; else bad "2277 row $1: want ec=$3 out=[$4], got ec=$e out=[$o]"; fi
+}
+p_lint P1 "$tmp/p-out/P1.md" 0 ''
+grep -q '^- docs/y.md$' "$tmp/p-out/P1.md" && grep -q '^Grill approved: fleet-watch rework of PR #7, issue Grill carries over$' "$tmp/p-out/P1.md" && ok || bad "2277 row P1: rework brief lists the PR files and the Grill line"
+p_lint P1-nofiles "$tmp/p-out/P1-nofiles.md" 1 "$r_af"
+p_lint P2 "$tmp/p-out/P2.md" 0 ''
+p_lint P3 "$tmp/p-out/P3.md" 0 ''
+grep -q '^Grill approved: fleet-watch head-checks fix of PR #7, issue Grill carries over$' "$tmp/p-out/P3.md" && ok || bad "2277 row P3: fixer brief has its Grill line"
+p_lint P4 "$tmp/p-out/P4.md" 0 ''
+# P5, P6: the raw body misses only Verify, which the issue scan adds; the scanned brief passes.
+p_lint P5-body "$tmp/p-out/P5-body.md" 1 'brief-lint: missing Verify' --issue-body
+p_lint P5 "$tmp/p-out/P5.md" 0 '' --issue-body
+p_lint P6-body "$tmp/p-out/P6-body.md" 1 'brief-lint: missing Verify' --issue-body
+p_lint P6 "$tmp/p-out/P6.md" 0 '' --issue-body
+if [ "$(cat "$tmp/p-out/P7.txt" 2>/dev/null)" = 'brief_lint: missing Allowed files and Grill approved' ]; then ok; else bad "2277 row P7: got [$(cat "$tmp/p-out/P7.txt" 2>/dev/null)]"; fi
+# P8. worker-startup.sh appended builder lines keep row A1 passing; both brief templates pass.
+{ cat "$tmp/r-A1.md"; printf '\n## Finish\n'
+  ( eval "$(awk '/^builder_(review|sections|stay)_line\(\)/,/^}/' "$here/../worker-startup.sh")"
+    builder_review_line; builder_sections_line; builder_stay_line ); } >"$tmp/r-P8a.md"
+grep -q 'pr-review.sh' "$tmp/r-P8a.md" && p_lint P8-worker-startup "$tmp/r-P8a.md" 0 '' || bad "2277 row P8: worker-startup lines not appended"
+p_lint P8-triage-worker-brief "$here/../../templates/agent-team/docs/agents/triage-worker-brief.md" 0 ''
+p_lint P8-dotfiles-brief-template "$tmp/dotfiles-template.md" 0 ''
 
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

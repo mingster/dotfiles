@@ -6566,6 +6566,11 @@ def build_issue_start_command(config, repo, issue_row, placement=None, route=Non
     return [part for part in command if part]
 
 
+def _allowed_file_lines(pr_row):
+    """The PR's files as `- <path>` lines. None leaves the Allowed files value empty, so brief-lint holds the start (#2277)."""
+    return '\n'.join('- %s' % path for path in pr_file_paths(pr_row))
+
+
 def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=None):
     """route is a Strong (agent, model, tag) pick from rework_needs_strong, or None for the Workhorse rework."""
     scan = config['issue_scan']
@@ -6586,11 +6591,15 @@ def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=
         '%s\n\n'
         '## Out of scope\n'
         'files outside this PR\n\n'
+        '## Allowed files\n'
+        '%s\n\n'
+        'Grill approved: fleet-watch rework of PR #%d, issue Grill carries over\n\n'
         '## Verify\n'
         '%s\n\n'
         '## Finish\n'
         'Self-review, run orca worktree set --worktree active --workspace-status in-review, then worker_done.\n'
-        % (repo, pr_row['number'], repo, pr_row['number'], head, excerpt, verify),
+        % (repo, pr_row['number'], repo, pr_row['number'], head, excerpt, _allowed_file_lines(pr_row),
+           pr_row['number'], verify),
         'fullstack-dev'))
     title = '#%d|fullstack-dev' % pr_row['number']
     agent = route[0] if route else scan.get('rework_agent') or scan.get('agent') or 'claude'
@@ -8810,6 +8819,8 @@ def build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag='', standi
             '- [ ] a Verdict for head %s is posted\n\n'
             '## Out of scope\n'
             'Merging by hand. post-verdict.sh --ship runs ship.sh after your PASS, and fleet-watch starts ship.sh for a ready head. Verdict format stays as it is.\n\n'
+            '## Allowed files\n'
+            'None (Verdict only, no file edits)\n\n'
             '## Verify\n'
             '%s\n\n'
             '## Finish\n'
@@ -8831,11 +8842,14 @@ def build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag='', standi
             '- [ ] head-checks pass for the new head\n\n'
             '## Out of scope\n'
             'Merging. fleet-watch starts ship.sh for a ready head. Files outside this PR.\n\n'
+            '## Allowed files\n'
+            '%s\n\n'
+            'Grill approved: fleet-watch head-checks fix of PR #%s, issue Grill carries over\n\n'
             '## Verify\n'
             '%s\n\n'
             '## Finish\n'
             'Wait until gh pr checks <n> --watch --fail-fast (or gh run list --branch <branch> --limit 3) passes at the final head, run orca worktree set --worktree active --workspace-status in-review, then worker_done.\n'
-        ) % (repo, number, setup_line, head, verify)
+        ) % (repo, number, setup_line, head, _allowed_file_lines(pr_row), number, verify)
         return _write_issue_scan_spec(_with_preamble(text, 'fullstack-dev'))
 
 
@@ -8897,6 +8911,7 @@ def tier0_audit_issue_body(prs, repo):
                          dict.fromkeys(pair for pair in (builder_pair(p) for p in prs) if pair))
     rows += '\n\n' + builders if builders else ''
     return (
+        'Role: qa-sdet. Tier 0 audit.\n\n'
         'These tier 0 PRs (test files and docs only) merged on Review PASS and green Checks with no verifier. '
         'Audit each one after the fact. Merge commits:\n\n%s\n\n'
         '## Acceptance\n'
@@ -8906,6 +8921,8 @@ def tier0_audit_issue_body(prs, repo):
         '- [ ] PASS only when the tests prove real behavior (no tautology, nothing skipped) and changed docs match the code.\n\n'
         '## Out of scope\n'
         'Merging, reverting, editing code. A FAIL goes to the weekly report and the coordinator files an issue only for a real bug.\n\n'
+        '## Allowed files\n'
+        'None (Audit comments only, no file edits)\n\n'
         '## Verify\n'
         '`python3 ~/dotfiles/script/tier0-audit.py report --repo %s` lists each PR above as PASS or FAIL.\n'
     ) % (rows, repo)
@@ -11649,7 +11666,11 @@ def main_red_issue_body(run_id, url, step):
         '- [ ] The PR body has the line `Fixes main: %s`.\n'
         '- [ ] bash script/checks-local.sh exits 0.\n\n'
         '## Out of scope\n'
-        'Other failures and unrelated cleanup.\n'
+        'Other failures and unrelated cleanup.\n\n'
+        '## Allowed files\n'
+        '- script/\n'
+        '- .github/\n\n'
+        'Grill approved: main-red auto-file rule (coordinator)\n'
     ) % (run_id, url, step or 'unknown (read the run log)', run_id)
 
 

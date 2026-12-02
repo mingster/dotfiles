@@ -64,7 +64,11 @@ def issue_body(tool, output):
         '- [ ] A test pins the cause.\n'
         '- [ ] bash script/checks-local.sh exits 0.\n\n'
         '## Out of scope\n'
-        'Other failures and unrelated cleanup. PRs that hit only this gate wait on this issue.\n'
+        'Other failures and unrelated cleanup. PRs that hit only this gate wait on this issue.\n\n'
+        '## Allowed files\n'
+        '- script/\n'
+        '- .github/\n\n'
+        'Grill approved: red-gate auto-file rule (coordinator)\n'
     ) % (tool, clip(output).rstrip('\n') or '(no output)', tool)
 
 
