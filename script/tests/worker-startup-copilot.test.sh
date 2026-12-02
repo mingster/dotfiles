@@ -83,3 +83,31 @@ grep -q "needs a role" "$tmp/out" || fail "worker-startup asks for a role"
 start --title '#7|qa-sdet'
 grep -q "^orchestration worker-start .*--agent copilot" "$tmp/calls" || { cat "$tmp/out"; fail "a qa-sdet start reaches Orca"; }
 echo "worker-startup copilot gate: ok"
+
+# A pasted brief that copilot leaves as "[Paste #N - M lines]" gets one Enter. A trust question never does (#2279 follow-up).
+cat > "$tmp/orca" <<'F'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE/calls"
+case "$1 $2" in
+  "orchestration worker-start") echo '{"result":{"state":"ready","dispatchId":"ctx_9","terminal":{"handle":"term_w"}}}' ;;
+  "terminal read") cat "$FAKE/screen" ;;
+  "terminal send") echo '{"result":{}}' ;;
+  "terminal rename"|"terminal set-pane-title"|"terminal list"|"terminal close") echo '{"result":{"terminals":[]}}' ;;
+  *) echo "unexpected: $*" >&2; exit 99 ;;
+esac
+F
+screen_start() { # <screen text>
+  printf '%s\n' "$1" > "$tmp/screen"
+  start --title '#7|qa-sdet'
+}
+export WORKER_STARTUP_COPILOT_WAIT=0 WORKER_STARTUP_COPILOT_POLLS=2
+screen_start '{"result":{"screen":"❯ [Paste #1 - 12 lines]"}}'
+[ "$(grep -c '^terminal send --terminal term_w --enter' "$tmp/calls")" -eq 1 ] || { cat "$tmp/out" "$tmp/calls"; fail "an unsubmitted paste gets exactly one Enter"; }
+echo "copilot unsubmitted paste: ok"
+screen_start '{"result":{"screen":"Do you trust the files in this folder? [Paste #1 - 12 lines]"}}'
+! grep -q '^terminal send' "$tmp/calls" || fail "a trust question is never answered"
+grep -q "not answered" "$tmp/out" || fail "the trust question is reported"
+echo "copilot trust question: ok"
+screen_start '{"result":{"screen":"Thinking about the brief"}}'
+! grep -q '^terminal send' "$tmp/calls" || fail "a running worker gets no Enter"
+echo "copilot running worker: ok"

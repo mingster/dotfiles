@@ -38,3 +38,7 @@ There is no usage API. When a review reply has no `Review:` line, `pr-review.sh`
 ## Folder trust
 
 Copilot asks "Do you trust the files in this folder?" in a new worktree, and agents never answer it. Before an `--agent copilot` start, `worker-startup.sh` runs `script/copilot-trust.sh <worktree>` on the execution host (over an Orca terminal for `--on ENV`, which needs `~/dotfiles` there). It adds only that worktree path to `trustedFolders` in `~/.copilot/config.json` (`COPILOT_HOME` overrides the folder), keeps every other key and the leading `//` comment lines, writes under `config.json.trusted-folders.lock`, and never prints token fields. A failed write stops the start. The path is not removed when the worker is released. Test: `script/copilot-trust.test.sh`.
+
+## Pasted brief not submitted
+
+Copilot shows a long pasted brief as `[Paste #N - M lines]` in its input box and waits for Enter (reproduced on niteking, copilot 1.0.118, with `--model gpt-6-luna`; the footer then reads GPT-6 Luna, so the model was not swapped). After an `--agent copilot` start, `worker-startup.sh` reads the worker screen (`WORKER_STARTUP_COPILOT_POLLS` reads, `WORKER_STARTUP_COPILOT_WAIT` seconds apart, default 6 and 5) and sends one Enter when that marker is the pending input. A folder trust question is only reported, never answered. Test: `script/tests/worker-startup-copilot.test.sh`.
