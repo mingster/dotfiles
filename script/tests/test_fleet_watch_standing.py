@@ -23,7 +23,7 @@ def pr(number, verdict=False, **extra):
     head = head_of(number)
     comments = [{'body': 'Review: PASS head=%s' % head}]
     if verdict:
-        comments.append({'body': 'Verdict: PASS head=%s' % head})
+        comments.append({'body': 'Verdict: PASS head=%s verifier=ctx_v author=ctx_a' % head})
     row = {
         'number': number, 'state': 'OPEN', 'isDraft': False, 'headRefOid': head, 'headRefName': 'b%s' % number,
         'statusCheckRollup': [{'name': 'checks', 'conclusion': 'SUCCESS', 'status': 'COMPLETED'}],

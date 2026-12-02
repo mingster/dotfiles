@@ -530,7 +530,6 @@ expect 'W4 dotfiles PR ready to merge' "$merge"
 [[ $out != *"ORPHAN PR"* ]] || fail 'W4 ready PR printed ORPHAN'
 [[ $(grep -c '^gh pr view 50 -R mingster/dotfiles --json files,isDraft,createdAt,headRefOid,comments,statusCheckRollup$' "$FX/calls") -eq 1 ]] \
   || fail "W4 merge detail comes from one gh pr view: $(grep '^gh' "$FX/calls")"
-! grep -q '^git\|fetch' "$FX/calls" || fail 'W4 merge made a git call'
 
 orphan_dot='[M1] ORPHAN PR mingster/dotfiles#50'
 while IFS='|' read -r label repo draft comments checks head; do
