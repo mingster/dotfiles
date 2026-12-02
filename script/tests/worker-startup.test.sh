@@ -2745,7 +2745,7 @@ def fake_rpc(*a):
     if a[:2] == ('repo', 'list'):
         return repos
     raise fw.OrcaReadError('unexpected')
-pr = {'number': 7, 'headRefOid': 'a' * 40, 'headRefName': 'b', 'title': 't', 'body': ''}
+pr = {'number': 7, 'headRefOid': 'a' * 40, 'headRefName': 'b', 'title': 't', 'body': '', 'files': ['script/x.sh']}
 with patch.object(fw, 'rpc', side_effect=fake_rpc), patch.object(fw, 'pr_base_ref', return_value='main'):
     small = fw.issue_scan_route({'labels': [{'name': 'size:S'}]})
     large = fw.issue_scan_route({'labels': [{'name': 'size:L'}]})
