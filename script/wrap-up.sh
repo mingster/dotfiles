@@ -1461,7 +1461,7 @@ release_finished_workers() {
          elif (["worker_done","completed","done"] | index($out)) != null then "outcome " + $out
          elif ended then "state " + $st
          else empty end) as $why
-      | select(((["ready","in_progress"] | index($st)) != null and $live == "live" and ($out == "" or $out == "in_progress")) | not)
+      | select(((["ready","in_progress"] | index($st)) != null and $live == "live" and ($out == "" or $out == "in_progress") and (ended | not)) | not)
       | select($h == "" or ($h != $own and (($coordinators | split("\n")) | index($h) | not)))
       | (if .terminalState == "release_unknown" then "no-action" else $why end) as $act
       | [(if $env == "" then "-" else $env end), .dispatchId, $act]]

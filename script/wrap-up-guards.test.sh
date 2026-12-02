@@ -552,6 +552,7 @@ cat > "$tmp/rc/workers" <<'JSON'
 {"ok":true,"result":{"workers":[
   {"dispatchId":"d-p1","state":"in_progress","liveness":"settled","terminalState":"reclaimable","terminal":"t-p1","workspace":"repo::/nowhere/p1"},
   {"dispatchId":"d-p2","state":"in_progress","projection":{"liveness":{"verdict":"settled"}},"terminalState":"reclaimable","terminal":"t-p2","workspace":"repo::/nowhere/p2"},
+  {"dispatchId":"d-p7","dispatchStatus":"failed","state":"in_progress","liveness":"live","terminalState":"reclaimable","terminal":"t-p7","workspace":"repo::/nowhere/p7"},
   {"dispatchId":"d-p5","state":"in_progress","liveness":"live","terminalState":"reclaimable","terminal":"t-p5","workspace":"repo::/nowhere/p5"},
   {"dispatchId":"d-p6","state":"ready","liveness":null,"terminalState":null,"workspace":"repo::/nowhere/p6"},
   {"dispatchId":"d-x3","state":"succeeded","liveness":"exited","terminalState":"reclaimable","terminal":"t-x3","workspace":"repo::/nowhere/x3"},
@@ -561,6 +562,7 @@ cat > "$tmp/rc/workers" <<'JSON'
 JSON
 echo '{"ok":true,"result":{"state":"released"}}' > "$tmp/rc/reply-d-p1"
 echo '{"ok":true,"result":{"state":"released"}}' > "$tmp/rc/reply-d-p2"
+echo '{"ok":true,"result":{"state":"released"}}' > "$tmp/rc/reply-d-p7"
 echo '{"ok":false,"result":{"state":"release_unknown"}}' > "$tmp/rc/reply-d-x3"
 : > "$tmp/rc/reply-d-x4"
 echo 'not json' > "$tmp/rc/reply-d-x5"
@@ -572,6 +574,9 @@ for w in d-p1 d-p2; do
   grep -Fq "Release worker $w (local, liveness settled)" <<< "$rc_dry" || rc_fail "dry run did not plan $w (liveness settled)"
   grep -Fq "worker-release --dispatch $w" "$tmp/rc/releases" || rc_fail "apply did not release $w"
 done
+# A failed dispatchStatus ends the worker even when state still says in_progress and liveness says live.
+grep -Fq 'Release worker d-p7 (local, state in_progress)' <<< "$rc_dry" || rc_fail 'dry run did not plan d-p7 (dispatchStatus failed, state in_progress)'
+grep -Fq 'worker-release --dispatch d-p7' "$tmp/rc/releases" || rc_fail 'apply did not release d-p7'
 for w in d-p5 d-p6; do
   ! grep -Fq "$w" <<< "$rc_dry$rc_out" || rc_fail "$w was touched"
   ! grep -Fq "worker-release --dispatch $w" "$tmp/rc/releases" || rc_fail "$w was released"
@@ -579,7 +584,7 @@ done
 for w in d-x3 d-x4 d-x5; do
   grep -Fq "releasing $w on local failed" "$tmp/rc/stderr" || rc_fail "a release reply without ok:true counted as released: $w"
 done
-grep -Fxq 'workers released=2' <<< "$rc_out" || rc_fail 'workers released was not 2 (only ok:true replies count)'
+grep -Fxq 'workers released=3' <<< "$rc_out" || rc_fail 'workers released was not 3 (only ok:true replies count)'
 echo 'ok a settled worker is released; only an ok:true reply counts as released; live and handle-less workers are left alone'
 
 # Scheduled idle shells, and a dispatch that has ended but was not released.
