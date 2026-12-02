@@ -25,4 +25,4 @@ Fill these in: the read only database URL variable, the masked env check, the lo
 
 Run `~/dotfiles/script/agent-team.sh project <dir> --labels` once in a new project. It seeds `docs/agents/{issue-tracker,triage-labels,domain}.md`, adds the "Agent skills" block to `AGENTS.md` and creates the triage labels.
 
-Invoke a skill by name: `/to-tickets` in Claude Code, Cursor and Antigravity, or read `~/.agents/skills/<name>/SKILL.md` and follow it. Antigravity hides skills marked `disable-model-invocation` (to-spec, to-tickets, triage, grill-with-docs, handoff, implement, retro, wayfinder) until the prompt names them.
+Invoke a skill by name: `/to-tickets` in Claude Code and Antigravity, or read `~/.agents/skills/<name>/SKILL.md` and follow it. Antigravity hides skills marked `disable-model-invocation` (to-spec, to-tickets, triage, grill-with-docs, handoff, implement, retro, wayfinder) until the prompt names them.

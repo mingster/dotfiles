@@ -14,20 +14,20 @@ get the note "pacing: prefer a lighter model".
 show [--json] includes the exact source and reading age; pick --role ROLE retains
 its existing flags. Builder roles (fullstack-dev and Light, owner 2026-11-29) walk
 Antigravity, then Grok grok-4.7, then Claude (--sensitive puts Claude first); every other
-role walks Claude, then Antigravity, then Grok grok-4.7, nothing after
-(Cursor is no longer a provider). When all three are blocked, pick reports queue.
+role walks Claude, then Antigravity, then Grok grok-4.7, nothing after.
+When all three are blocked, pick reports queue.
 The verifier of a PR (qa-sdet, reviewer) comes from VERIFIERS, one table of builder family to
 ordered verifier families (owner 2026-11-21, #1305; ADR 0003, qa-sdet only; owner 2026-11-28, #2051: the cold reviewer
 has the same order): a Claude builder gets Antigravity, else
-Grok when a Grok slot is free; an Antigravity builder gets Claude, then Grok only when Claude is blocked; a Grok
-builder gets Claude only. A Grok verifier needs a free slot: no live grok worker, and the target host
+Grok when a Grok slot is free, else Copilot (copilot.models), else a different Claude model; an Antigravity builder
+gets Claude, then Grok only when Claude is blocked, then Copilot; a Grok builder gets Claude, then Copilot (owner 2026-12-02, #2300). A Grok verifier needs a free slot: no live grok worker, and the target host
 (pick --host, else any host) listed in grok_hosts of the fleet pull config when it has that key. Usage left
 is not compared. Strong roles other than qa-sdet never select Grok.
 A Grok "402 usage balance exhausted" reply, fed to `exhausted --agent grok`, blocks Grok for 1 hour (#2224).
 Grok has no usage API: check --provider grok allows a start only while no grok worker
 is live on this host (Orca worker state).
 A "pauses" entry in the config (provider, until YYYY-MM-DD, reason) makes check and pick
-treat that provider as blocked until the date; "grok" also covers Cursor grok models.
+treat that provider as blocked until the date.
 family --agent A --model M prints the model family from the one map ship.sh and
 fleet-watch share. When qa-sdet is asked to avoid claude and Antigravity and Grok are both
 blocked, pick returns a different Claude model with same_family_fallback. Any other builder
