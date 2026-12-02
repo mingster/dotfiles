@@ -8770,10 +8770,9 @@ def pr_touches_no_package(pr_row, root):
     return True
 
 
-def pr_ios_only(pr_row):
-    """True when the PR has changed files and every one sits under ios/ (#2139): its verifier needs a booted simulator."""
-    paths = pr_file_paths(pr_row)
-    return bool(paths) and all(path.startswith('ios/') for path in paths)
+def pr_touches_native(pr_row):
+    """True when any changed file sits under ios/ or android/ (#2139, #2310): its verifier needs a booted simulator or emulator."""
+    return any(path.startswith(('ios/', 'android/')) for path in pr_file_paths(pr_row))
 
 
 def build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag='', standing=False):
@@ -8781,7 +8780,7 @@ def build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag='', standi
     head = pr_row.get('headRefOid') or ''
     verify = checks_local_verify_text(root, 'bash script/checks-local.sh')
     setup_line = '\nSetup: none' if pr_touches_no_package(pr_row, root) else ''
-    if kind == 'verifier' and pr_ios_only(pr_row):
+    if kind == 'verifier' and pr_touches_native(pr_row):
         setup_line += '\nSimulator: yes'  # worker-placement.py holds this start for an ios_hosts host (#2139)
     if kind == 'verifier':
         if builder:
