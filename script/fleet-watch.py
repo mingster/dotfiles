@@ -5942,7 +5942,7 @@ def pr_verdict_valid_for_head(pr_row, repo_root=None):
             continue
         if match.group('verifier') and match.group('verifier') == match.group('author'):
             return False
-        if status not in ('PASS', 'PASS+NOTES'):
+        if status not in ('PASS', 'PASS+NOTES') or not match.group('verifier'):
             return False
         verdict_head = match.group('head')
         if verdict_head == head:

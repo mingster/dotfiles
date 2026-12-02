@@ -284,3 +284,10 @@ class ModelNoneIsNotColdReviewTests(unittest.TestCase):
         )
         self.assertFalse(fw.pr_verdict_valid_for_head(row, repo_root=None))
         self.assertFalse(fw.classify_open_pr(row, repo_root=None) == 'ready')
+
+    def test_bare_pass_verdict_is_not_valid(self):
+        """ship.sh's verdict_re needs verifier= and author=, so a bare PASS is no Verdict to merge on (#2330)."""
+        self.assertTrue(fw.pr_verdict_valid_for_head(self.pr(self.verdict()), repo_root=None))
+        for status in ('PASS', 'PASS+NOTES'):
+            row = self.pr(self.comment('Verdict: %s head=%s' % (status, self.HEAD)))
+            self.assertFalse(fw.pr_verdict_valid_for_head(row, repo_root=None), status)

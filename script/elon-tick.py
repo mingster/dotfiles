@@ -391,13 +391,18 @@ def orphan_line(repo, pr):
     if 'owner' in kinds or (detail['isDraft'] and 'protected' in kinds):
         return ("[W4] owner sign-off: %s#%d (%s) waits for the owner's signature since opened %s; ask the owner once, "
                 'citing any recorded owner decision first (owner-decisions.sh)' % (repo, pr['number'], title, detail['createdAt']))
+    if repo == 'mingster/dotfiles' and not detail['isDraft']:
+        fw = fleet_watch()
+        if fw.pr_verdict_valid_for_head(detail) and fw.pr_checks_all_success(detail) and not fw.review_failed_at_head(detail):
+            return '[W4] owner merge: %s#%d ready to merge' % (repo, pr['number'])
     return '[M1] ORPHAN PR %s#%d (%s): no live owner worker; dispatch a fullstack-dev PR owner' % (repo, pr['number'], title)
 
 
 def pr_detail(repo, n):
-    """gh pr view files, isDraft and createdAt, or Unreadable for any answer short of all three (gh returns at most 100 files)."""
+    """gh pr view files, isDraft, createdAt, headRefOid, comments and statusCheckRollup, or Unreadable for any answer
+    short of all six (gh returns at most 100 files)."""
     where = 'gh pr view %s#%d' % (repo, n)
-    d = run_json(['gh', 'pr', 'view', str(n), '-R', repo, '--json', 'files,isDraft,createdAt'])
+    d = run_json(['gh', 'pr', 'view', str(n), '-R', repo, '--json', 'files,isDraft,createdAt,headRefOid,comments,statusCheckRollup'])
     if not isinstance(d, dict) or not isinstance(d.get('files'), list):
         raise Unreadable('%s: no files list' % where)
     if len(d['files']) >= 100:
@@ -408,6 +413,14 @@ def pr_detail(repo, n):
         raise Unreadable('%s: no isDraft' % where)
     if not isinstance(d.get('createdAt'), str) or not d['createdAt']:
         raise Unreadable('%s: no createdAt' % where)
+    if not isinstance(d.get('headRefOid'), str) or not re.fullmatch(r'[0-9a-f]{40}', d['headRefOid']):
+        raise Unreadable('%s: no 40 hex headRefOid' % where)
+    if not isinstance(d.get('comments'), list) or not all(isinstance(c, dict) and isinstance(c.get('body'), str) for c in d['comments']):
+        raise Unreadable('%s: a comment has no body' % where)
+    checks = d.get('statusCheckRollup')
+    if not isinstance(checks, list) or not all(
+            isinstance(c, dict) and (isinstance(c.get('conclusion'), str) or isinstance(c.get('state'), str)) for c in checks):
+        raise Unreadable('%s: a statusCheckRollup entry has no conclusion or state' % where)
     return d
 
 
