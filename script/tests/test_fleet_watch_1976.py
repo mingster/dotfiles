@@ -1,4 +1,4 @@
-"""#1976: each tick runs a project's bin/support-mailbox-alert.py with the escalation send command."""
+"""#1976: each tick runs a project's bin/support-mailbox-alert.py with the status send command."""
 import importlib.util
 import json
 import os
@@ -53,7 +53,7 @@ class MailboxAlert(unittest.TestCase):
         self.script(FAKE_ALERT)
         self.assertEqual(fw.mailbox_alert_pass(self.config), ['mailbox_alert=0'])
         self.assertEqual(self.sends.read_text().splitlines(), [
-            'orchestration send --to run:run_1 --run run_1 --from term_1 --type escalation '
+            'orchestration send --to run:run_1 --run run_1 --from term_1 --type status '
             '--subject PROBE-DOWN (UID 7) --body b'])
 
     def test_missing_script_is_quiet(self):
@@ -92,7 +92,7 @@ class MailboxAlert(unittest.TestCase):
                               env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn('mailbox_alert=0', log.read_text())
-        self.assertIn('--type escalation', self.sends.read_text())
+        self.assertIn('--type status', self.sends.read_text())
 
 
 if __name__ == '__main__':

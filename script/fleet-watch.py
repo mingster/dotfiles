@@ -2425,8 +2425,9 @@ MAILBOX_ALERT_TIMEOUT = 60  # a hung mailbox must not push the pass past PASS_HA
 
 
 def mailbox_alert_pass(config):
-    """Run each repo_roots checkout's bin/support-mailbox-alert.py with the escalation send command (#1976).
+    """Run each repo_roots checkout's bin/support-mailbox-alert.py with the status send command (#1976).
 
+    The send type is status: the sender has no Dispatch, so Orca refuses escalation and the alert would resend each tick (#2297).
     The script appends --subject/--body, sends and dedups by mail UID itself, so it is run once and never
     resent here. A checkout without it is skipped. Returns one `mailbox_alert=` log part per script run."""
     runs = config_runs(config)
@@ -2435,7 +2436,7 @@ def mailbox_alert_pass(config):
     if not sender:
         return []
     send = shlex.split(os.environ.get('ORCA_CLI_COMMAND', 'orca')) + [
-        'orchestration', 'send', '--to', 'run:%s' % run_id, '--run', run_id, '--from', sender, '--type', 'escalation']
+        'orchestration', 'send', '--to', 'run:%s' % run_id, '--run', run_id, '--from', sender, '--type', 'status']
     parts = []
     for path in iter_repo_root_paths(config.get('repo_roots')):
         script = Path(path, 'bin', 'support-mailbox-alert.py')
