@@ -5,18 +5,23 @@
 
 # shellcheck source=../../script/lib/app-path.sh disable=SC1091
 . "$HOME/dotfiles/script/lib/app-path.sh"
-orca_app=$(app_path Orca.app)
-orca_ver() { defaults read "$orca_app/Contents/Info" CFBundleShortVersionString 2>/dev/null; }
-orca_before=$(orca_ver)
 
 brew update
-brew upgrade --greedy
-#brew upgrade --cask --greedy
+
+# Leave out the toolchain: the orca, antigravity and antigravity-ide casks and the bun formula.
+# A tap cask can print as stablyai/orca/orca, so compare the last path part.
+skip_toolchain() { awk -F/ '$NF != "orca" && $NF != "antigravity" && $NF != "antigravity-ide" && $NF != "bun"'; }
+formulae=$(brew outdated --formula --quiet | skip_toolchain)
+# shellcheck disable=SC2086
+[ -z "$formulae" ] || brew upgrade --formula $formulae
+casks=$(brew outdated --cask --greedy --quiet | skip_toolchain)
+# shellcheck disable=SC2086
+[ -z "$casks" ] || brew upgrade --cask --greedy $casks
 
 # A cask whose app sits in another folder than brew recorded (an old HOMEBREW_CASK_OPTS
 # appdir, or an app moved by hand) fails to upgrade with "App source is
 # not there". Reinstall each one over the app where it really is.
-for cask in $(brew outdated --cask --greedy --quiet); do
+for cask in $casks; do
   app=$(brew info --cask --json=v2 "$cask" | jq -r '[.casks[0].artifacts[] | select(.app) | .app[0] | strings][0] // empty')
   [ -n "$app" ] || continue
   for dir in $APP_DIRS /Applications/Utilities; do
@@ -35,13 +40,6 @@ brew doctor
 rm -rf ~/Library/Caches/Homebrew/downloads/*
 softwareupdate --all --install --force
 
-# Orca is always open, and an upgraded Orca.app keeps running the old version until
-# it restarts. Restart it when this run changed its version. The restart runs
-# detached because quitting Orca ends a shell running inside it.
-orca_exe="$orca_app/Contents/MacOS/Orca"
-if [ "$(orca_ver)" != "$orca_before" ] && pgrep -f "^$orca_exe\$" >/dev/null; then
-  echo "Restarting Orca to load $(orca_ver)"
-  nohup bash -c "osascript -e 'quit app \"Orca\"'
-    n=0; while pgrep -f '^$orca_exe\$' >/dev/null && [ \$n -lt 30 ]; do sleep 1; n=\$((n + 1)); done
-    pkill -f '^$orca_exe\$'; sleep 2; env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT open -g '$orca_app'" >/dev/null 2>&1 &
-fi
+# The agent toolchain (Orca, agy, bun) belongs to script/fleet-toolchain-check.sh, so this
+# script leaves it alone. Upgrade Orca with `fleet-toolchain-check.sh --apply`, agy with `--update-agy`.
+echo "Skipped Orca, antigravity and bun. Use fleet-toolchain-check.sh --apply (Orca) and --update-agy (agy)."
