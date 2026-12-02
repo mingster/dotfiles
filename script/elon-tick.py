@@ -10,6 +10,7 @@ FLEET_WATCH_STATE, else ~/.local/state/agent-team/fleet-watch.state.json (as ins
 repo. A check whose input cannot be read prints a NOT CHECKED action, never OK.
 """
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -769,6 +770,9 @@ def check_lint_fix(snap):
                 continue
             if (repo.split('/')[-1], n) in busy or ('', n) in busy:
                 continue
+            raw = hashlib.sha256((issue.get('body') or '').encode('utf-8')).hexdigest()
+            if row.get('raw') and row['raw'] != raw:
+                continue  # the body changed since the failure was recorded; fleet-watch lints it again when it is ready
             out.append('[W5] %s#%d fails brief-lint: missing %s; start an architect-pm job to fix the issue body (it is commented on the issue)'
                        % (repo, n, ' and '.join(row.get('missing') or ['unknown'])))
     return out

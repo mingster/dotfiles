@@ -10413,12 +10413,16 @@ def note_issue_skip(state, now, repo, number, reason):
     book[str(number)] = {'reason': reason, 'at': now}
 
 
+def issue_raw_hash(row):
+    return hashlib.sha256((row.get('body') or '').encode('utf-8')).hexdigest()
+
+
 def lint_comment_text(missing):
     head = 'brief-lint: %s' % ', '.join(missing)
     return head, head + '\n' + '\n'.join('brief-lint: missing %s' % m for m in missing)
 
 
-def note_lint_fix(state, now, repo, number, missing, body_head):
+def note_lint_fix(state, now, repo, number, missing, body_head, raw=''):
     """Queue an architect-pm fix of this issue body for the coordinator, once per body change (#2310).
 
     elon-tick prints one top level ACTION [W5] line per entry. fleet-watch starts no worker for it and removes no label."""
@@ -10427,7 +10431,8 @@ def note_lint_fix(state, now, repo, number, missing, body_head):
     if entry and entry.get('body') == body_head:
         entry['missing'] = list(missing)
         return
-    book[str(number)] = {'missing': list(missing), 'body': body_head, 'at': now}
+    # raw is the hash of the issue body alone: elon-tick sees no comments, so it drops the line when the body changed.
+    book[str(number)] = {'missing': list(missing), 'body': body_head, 'raw': raw, 'at': now}
 
 
 def clear_lint_fix(state, repo, number):
@@ -10455,7 +10460,7 @@ def ready_time_lint(state, now, repo, row, act, persist_state=None):
             os.unlink(handle.name)
         except OSError:
             pass
-    seen[issue_key] = body_head
+    commented = True
     if not missing:
         clear_lint_fix(state, repo, row['number'])
     else:
@@ -10467,9 +10472,12 @@ def ready_time_lint(state, now, repo, row, act, persist_state=None):
             for c in (row.get('comments') or []) if isinstance(c, dict)
         )
         if not already:
-            act(['gh', 'issue', 'comment', issue_key, '--repo', repo, '--body', body])
-            said[issue_key] = {'body': body_head, 'head': head}
-        note_lint_fix(state, now, repo, row['number'], missing, body_head)
+            commented = act(['gh', 'issue', 'comment', issue_key, '--repo', repo, '--body', body]) == 0
+            if commented:
+                said[issue_key] = {'body': body_head, 'head': head}
+        note_lint_fix(state, now, repo, row['number'], missing, body_head, issue_raw_hash(row))
+    if commented:
+        seen[issue_key] = body_head  # a failed comment is retried next pass
     if persist_state:
         persist_state()
 
@@ -11541,7 +11549,7 @@ def _issue_scan_pass(
                 lint_state[issue_key] = body_head
                 if persist_state:
                     persist_state()
-            note_lint_fix(state, now, repo, row['number'], missing, body_head)
+            note_lint_fix(state, now, repo, row['number'], missing, body_head, issue_raw_hash(row))
             log_bits.append(('issue_lint_stuck=%d' if already else 'issue_needs_triage=%d') % row['number'])
             note_issue_skip(state, now, repo, row['number'], 'brief_lint: missing %s' % ' and '.join(missing))
             continue

@@ -437,6 +437,12 @@ reset
 echo '[{"number":60,"title":"lint","body":"x","labels":[{"name":"ready-for-agent"}]},{"number":61,"title":"done","body":"x","labels":[{"name":"ready-for-agent"}]}]' > "$FX/gh-issue-o_proj.json"
 set_fw_state issue_scan_lint_fix '{"o/proj": {"60": {"missing": ["Acceptance", "Allowed files"], "body": "h", "at": 1}, "62": {"missing": ["Acceptance"], "body": "h", "at": 1}}}'
 expect 'W5 brief-lint ACTION line' ' ACTION [W5] o/proj#60 fails brief-lint: missing Acceptance and Allowed files; start an architect-pm job'
+set_fw_state issue_scan_lint_fix '{"o/proj": {"60": {"missing": ["Acceptance"], "body": "h", "raw": "stale", "at": 1}}}'
+tick
+[[ $out != *'o/proj#60 fails'* ]] || fail 'W5 lint line is dropped when the issue body changed since it was recorded'
+tests=$((tests + 1))
+set_fw_state issue_scan_lint_fix '{"o/proj": {"60": {"missing": ["Acceptance", "Allowed files"], "body": "h", "at": 1}, "62": {"missing": ["Acceptance"], "body": "h", "at": 1}}}'
+tick
 [[ $out != *'o/proj#61 fails'* && $out != *'o/proj#62 fails'* ]] || fail 'W5 lint line only for a recorded, still open issue'
 [[ $out == *$'\n'*'. ACTION [W5] o/proj#60'* || $out == '1. ACTION [W5] o/proj#60'* ]] || fail 'W5 lint line is top level, not an indented sub-line'
 
