@@ -10,6 +10,7 @@ FLEET_WATCH_STATE, else ~/.local/state/agent-team/fleet-watch.state.json (as ins
 repo. A check whose input cannot be read prints a NOT CHECKED action, never OK.
 """
 import argparse
+import fnmatch
 import importlib.util
 import json
 import os
@@ -33,6 +34,14 @@ BLOCKED_HEADING_RE = re.compile(r'^#{1,6}\s*blocked by\b:?(.*)$', re.I)
 HEADING_RE = re.compile(r'^#{1,6}\s')
 WAITING_RE = re.compile(r'^\s*waiting on:\s*(.+?)(?:\s+since\s+(\d{4}-\d{2}-\d{2}))?\s*$', re.I | re.M)
 RECEIPT_RE = re.compile(r'^(Review|Verdict): (PASS\+NOTES|PASS|FAIL) head=([0-9a-f]{40})\b')
+VERDICT_RE = re.compile(r'^Verdict: (PASS\+NOTES|PASS|FAIL) head=([0-9a-f]{40}) verifier=[\w-]+ author=[\w-]+')
+OWNER_TRAILER_RE = re.compile(r'^Owner-approved:[ \t]*\S', re.M)
+GREEN_CHECKS = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
+# Copy of owner_only_path plus protected_path in script/lib/protected-paths.sh; the test pins the two.
+OWNER_GATED_GLOBS = (
+    '.claude/hooks/*', '*/.claude/hooks/*', '.claude/settings.json', 'bin/owner-approve.sh', '*.rules',
+    'templates/agent-team/.claude/hooks/*', 'templates/agent-team/.claude/settings.json',
+    'script/lib/protected-paths.sh', 'script/agent-hooks/guard.sh', 'docs/intent/*')
 QA_ROLE_RE = re.compile(r'^\s*(?:Worker role|Role):\s*qa-sdet\b', re.I | re.M)
 
 
@@ -85,7 +94,7 @@ def gather(args, config):
     for repo in repos:
         entry = {}
         try:
-            entry['prs'] = gh_list('pr', repo, 'number,title,body,headRefName,headRefOid,labels,comments', PR_LIMIT)
+            entry['prs'] = gh_list('pr', repo, 'number,title,body,headRefName,headRefOid,labels,comments,isDraft,createdAt', PR_LIMIT)
         except Unreadable as e:
             entry['prs'] = e
         try:
@@ -364,6 +373,51 @@ def orca_inputs(snap, check):
             for w in snap['workers'] if '_unreadable_host' in w]
 
 
+def owner_gated(path):
+    return any(fnmatch.fnmatchcase(path, g) for g in OWNER_GATED_GLOBS)
+
+
+def pr_detail(repo, number):
+    """files, commits and statusCheckRollup of one PR. Raises Unreadable on any failed or partial read."""
+    d = run_json(['gh', 'pr', 'view', str(number), '-R', repo, '--json', 'files,commits,statusCheckRollup'])
+    if not isinstance(d, dict) or any(not isinstance(d.get(k), list) for k in ('files', 'commits', 'statusCheckRollup')):
+        raise Unreadable('gh pr view %s#%d: missing files, commits or statusCheckRollup' % (repo, number))
+    return d
+
+
+def newest_verdict(pr):
+    """(status, head) of the newest Verdict comment, as ship.sh load_newest_verdict: a flagged one counts only as FAIL."""
+    for c in reversed(pr.get('comments') or []):
+        m = VERDICT_RE.match(((c.get('body') or '').split('\n', 1)[0]).strip())
+        if not m or ((c.get('includesCreatedEdit') or c.get('isMinimized')) and m.group(1) != 'FAIL'):
+            continue
+        return m.group(1), m.group(2)
+    return None, None
+
+
+def checks_green(rollup):
+    return bool(rollup) and all(
+        isinstance(c, dict) and (c.get('conclusion') or c.get('state')) in GREEN_CHECKS for c in rollup)
+
+
+def orphan_line(repo, pr):
+    """The action line for a PR with no live owner worker. Raises Unreadable when its detail cannot be read."""
+    d = pr_detail(repo, pr['number'])
+    title = pr.get('title', '')[:60]
+    gated = any(owner_gated(f.get('path', '')) for f in d['files'] if isinstance(f, dict))
+    unapproved = any(not OWNER_TRAILER_RE.search(c.get('messageBody') or '') for c in d['commits'] if isinstance(c, dict))
+    if gated and (pr.get('isDraft') or unapproved):
+        return ("[W4] owner sign-off: %s#%d (%s) waits for the owner's signature since %s; "
+                "ask the owner once, citing any recorded owner decision first"
+                % (repo, pr['number'], title, (pr.get('createdAt') or 'an unknown time').replace('T', ' ')[:16]))
+    status, head = newest_verdict(pr)
+    if (repo == 'mingster/dotfiles' and not pr.get('isDraft') and status in ('PASS', 'PASS+NOTES')
+            and head == pr.get('headRefOid') and checks_green(d['statusCheckRollup'])):
+        return '[W4] owner merge: %s#%d ready to merge' % (repo, pr['number'])
+    return ('[M1] ORPHAN PR %s#%d (%s): no live owner worker; dispatch a fullstack-dev PR owner'
+            % (repo, pr['number'], title))
+
+
 def check_m1(snap):
     """M1: every open PR has a live owner worker."""
     out = orca_inputs(snap, 'M1')
@@ -373,8 +427,11 @@ def check_m1(snap):
         if err:
             out += not_checked('M1', err)
         elif not owners(repo, pr, snap['workers'], snap['tasks'], live=True):
-            out.append('[M1] ORPHAN PR %s#%d (%s): no live owner worker; dispatch a fullstack-dev PR owner'
-                       % (repo, pr['number'], pr.get('title', '')[:60]))
+            try:
+                out.append(orphan_line(repo, pr))
+            except Unreadable as e:
+                out += not_checked('M1', 'PR detail %s#%d (%s): %s; do not dispatch a PR owner until it reads'
+                                   % (repo, pr['number'], pr.get('title', '')[:60], e))
     return out
 
 

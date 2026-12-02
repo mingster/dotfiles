@@ -14,6 +14,13 @@ mkdir -p "$work/bin"
 cat > "$work/bin/gh" <<'GH'
 #!/usr/bin/env bash
 echo "gh $*" >> "$FX/calls"
+if [[ "$1 $2" == "pr view" ]]; then
+  # Detail comes only from this fixture, never from the list row. No fixture means a benign empty PR.
+  v="$FX/gh-view-${5//\//_}-$3.json"
+  [[ -e "$v.fail" ]] && exit 1
+  if [[ -e "$v" ]]; then cat "$v"; else echo '{"files":[],"commits":[],"statusCheckRollup":[]}'; fi
+  exit 0
+fi
 [[ "$1 $2 $5 $6" == "pr list --state open" || "$1 $2 $5 $6" == "issue list --state open" ]] \
   || { echo "MUTATE gh $*" >> "$FX/calls"; exit 9; }
 f="$FX/gh-$1-${4//\//_}.json"
@@ -174,6 +181,99 @@ reset; worker live in_progress /x/workspaces/proj/issue-41 > "$FX/workers-local-
 echo '{"ok":true,"result":{"tasks":[{"id":"t1","title":"#41|fullstack-dev"}]}}' > "$FX/tasks.json"
 echo '{"ok":true,"result":{"tasks":[]}}' > "$FX/tasks-full.json"
 expect 'M1 orphan PR' '[M1] ORPHAN PR o/proj#50'
+
+# Orphan PR lines (#2314).
+H=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+OLD=cccccccccccccccccccccccccccccccccccccccc
+orphan() { # <repo> <list row members json> <view json or ->: no live owner, one PR 70
+  reset; rm "$FX/workers-local-active.json" "$FX/gh-pr-o_proj.json" "$FX/gh-issue-o_proj.json"
+  echo "{\"pr_watch\":{\"repos\":[\"$1\"]},\"work_order\":{\"target_workers\":0}}" > "$FX/config.json"
+  echo "[{\"number\":70,\"title\":\"t70\",\"body\":\"\",\"headRefName\":\"b\",\"headRefOid\":\"$H\",\"createdAt\":\"2026-12-02T03:04:05Z\",$2}]" \
+    > "$FX/gh-pr-${1//\//_}.json"
+  [[ $3 == - ]] || echo "$3" > "$FX/gh-view-${1//\//_}-70.json"
+}
+verdict() { # <status> <head> [flag]: a comments JSON member
+  echo "\"comments\":[{\"body\":\"Verdict: $1 head=$2 verifier=v author=a\"${3:+,\"$3\":true}}]"
+}
+view() { echo "{\"files\":[$1],\"commits\":[$2],\"statusCheckRollup\":$3}"; }
+GREEN='[{"conclusion":"SUCCESS"},{"conclusion":"NEUTRAL"},{"state":"SUCCESS"}]'
+SPEC='{"path":"docs/intent/x/spec.md"}'
+CODE='{"path":"script/x.sh"}'
+APPROVED='{"messageBody":"x\n\nOwner-approved: owner"}'
+BARE='{"messageBody":"x"}'
+NOSIGN='[W4] owner sign-off: o/proj#70 (t70) waits for the owner'
+MERGE='[W4] owner merge: mingster/dotfiles#70 ready to merge'
+
+orphan o/proj '"isDraft":true,"comments":[]' "$(view "$SPEC" "$BARE" '[]')"
+expect 'gated draft prints owner sign-off' "$NOSIGN"
+[[ $out == *"since 2026-12-02 03:04;"* && $out != *ORPHAN* ]] || fail 'sign-off line: opened time or ORPHAN'
+! grep 'gh pr list' "$FX/calls" | grep -E 'files|commits|statusCheckRollup' >/dev/null || fail 'pr list asks for heavy fields'
+grep -q 'gh pr list -R o/proj .*isDraft,createdAt' "$FX/calls" || fail 'pr list lacks isDraft,createdAt'
+orphan o/proj '"isDraft":false,"comments":[]' "$(view "$SPEC" "$APPROVED,$BARE" '[]')"
+expect 'one commit unapproved still asks the owner' "$NOSIGN"
+orphan o/proj '"isDraft":false,"comments":[]' "$(view "$SPEC" "$APPROVED" '[]')"
+tick; [[ $out == *ORPHAN* && $out != *"owner sign-off"* ]] || fail 'every commit approved, not draft: no sign-off'
+tests=$((tests + 1))
+orphan o/proj '"isDraft":false,"comments":[]' "$(view "$CODE" "$BARE" '[]')"
+expect 'ordinary orphan code PR' '[M1] ORPHAN PR o/proj#70'
+
+orphan mingster/dotfiles "\"isDraft\":false,$(verdict PASS $H)" "$(view "$CODE" "$BARE" "$GREEN")"
+expect 'dotfiles PASS at head and green checks' "$MERGE"
+orphan mingster/dotfiles "\"isDraft\":false,$(verdict PASS+NOTES $H)" "$(view "$CODE" "$BARE" "$GREEN")"
+expect 'dotfiles PASS+NOTES merges too' "$MERGE"
+no_merge() { # <label> <repo> <row members> <view>
+  orphan "$2" "$3" "$4"; tick
+  [[ $out == *ORPHAN* && $out != *"owner merge"* && $out != *"owner sign-off"* ]] || fail "$1: expected plain ORPHAN"
+  tests=$((tests + 1))
+}
+OKV=$(view "$CODE" "$BARE" "$GREEN")
+no_merge 'red check' mingster/dotfiles "\"isDraft\":false,$(verdict PASS $H)" "$(view "$CODE" "$BARE" '[{"conclusion":"FAILURE"}]')"
+no_merge 'pending check' mingster/dotfiles "\"isDraft\":false,$(verdict PASS $H)" "$(view "$CODE" "$BARE" '[{"conclusion":""}]')"
+no_merge 'no checks' mingster/dotfiles "\"isDraft\":false,$(verdict PASS $H)" "$(view "$CODE" "$BARE" '[]')"
+no_merge 'draft dotfiles' mingster/dotfiles "\"isDraft\":true,$(verdict PASS $H)" "$OKV"
+no_merge 'edited verdict' mingster/dotfiles "\"isDraft\":false,$(verdict PASS $H includesCreatedEdit)" "$OKV"
+no_merge 'minimized verdict' mingster/dotfiles "\"isDraft\":false,$(verdict PASS $H isMinimized)" "$OKV"
+no_merge 'verdict for older head' mingster/dotfiles "\"isDraft\":false,$(verdict PASS $OLD)" "$OKV"
+no_merge 'no verdict' mingster/dotfiles '"isDraft":false,"comments":[]' "$OKV"
+no_merge 'verdict FAIL' mingster/dotfiles "\"isDraft\":false,$(verdict FAIL $H)" "$OKV"
+no_merge 'other repo with PASS' o/proj "\"isDraft\":false,$(verdict PASS $H)" "$OKV"
+
+# A failed detail read is NOT CHECKED, never ORPHAN, sign-off or merge.
+bad() { # <label> <repo> <row members> <view answer, or - for a failing view>
+  orphan "$2" "$3" "$4"; [[ $4 != - ]] || touch "$FX/gh-view-${2//\//_}-70.json.fail"
+  expect "$1" "[M1] NOT CHECKED: PR detail $2#70 (t70):"
+  [[ $out == *"do not dispatch a PR owner until it reads"* && $out != *ORPHAN* && $out != *"owner sign-off"* && $out != *"owner merge"* ]] \
+    || fail "$1: printed a verdict line"
+}
+bad 'view fails, gated draft' o/proj '"isDraft":true,"comments":[]' -
+bad 'view fails, ready dotfiles PASS' mingster/dotfiles "\"isDraft\":false,$(verdict PASS $H)" -
+bad 'view answers {}' o/proj '"isDraft":true,"comments":[]' '{}'
+bad 'view answers non JSON' o/proj '"isDraft":true,"comments":[]' 'not json'
+bad 'view lacks statusCheckRollup' o/proj '"isDraft":true,"comments":[]' '{"files":[],"commits":[]}'
+
+# One failing view does not blank another orphan PR in the same tick.
+orphan o/proj '"isDraft":true,"comments":[]' "$(view "$SPEC" "$BARE" '[]')"
+echo "[{\"number\":70,\"title\":\"t70\",\"body\":\"\",\"headRefName\":\"b\",\"headRefOid\":\"$H\",\"isDraft\":true,\"createdAt\":\"2026-12-02T03:04:05Z\",\"comments\":[]},{\"number\":71,\"title\":\"t71\",\"body\":\"\",\"headRefName\":\"b\",\"headRefOid\":\"$H\",\"isDraft\":false,\"comments\":[]}]" > "$FX/gh-pr-o_proj.json"
+touch "$FX/gh-view-o_proj-71.json.fail"
+expect 'one view fails, the other classifies' "$NOSIGN"
+[[ $out == *'NOT CHECKED: PR detail o/proj#71'* ]] || fail 'the failed one is NOT CHECKED'
+
+# The python owner_gated answer equals bash owner_only_path || protected_path, for every glob and some other paths.
+probes=$(python3 - "$root/script/elon-tick.py" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location('et', sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+paths = ['x/.claude/hooks/a.sh', 'sub/dir/.claude/hooks/a', '.claude/settings.json', 'x/.claude/settings.json',
+         'script/agent-hooks/other.sh', 'bin/other.sh', 'a.rules', 'dir/b.rules', 'rules.md', 'docs/intent', 'docs/agents/a.md',
+         'script/x.sh', 'README.md', '.claude/agents/a.md', 'docs/intent/x/spec.md']
+paths += [g.replace('*', 'zz') for g in m.OWNER_GATED_GLOBS if '*' in g] + [g for g in m.OWNER_GATED_GLOBS if '*' not in g]
+for p in paths: print(p, int(m.owner_gated(p)))
+PY
+)
+while read -r path want; do
+  got=1; (. "$root/script/lib/protected-paths.sh"; owner_only_path "$path" || protected_path "$path") || got=0
+  [[ $got -eq $want ]] || fail "owner_gated drift on $path: python $want, bash $got"
+done <<<"$probes"
+tests=$((tests + 1))
 
 reset; rm "$FX/workers-local-active.json"
 echo '{"ok":true,"result":{"environments":[{"id":"e1","name":"h1"}]}}' > "$FX/envs.json"
