@@ -221,7 +221,7 @@ script_tests_count_from_output() {
 }
 
 case11_table_driven_mapped_paths() {
-  local path rel out alone combo count partner other
+  local path rel out alone combo count partner other full_suite
   local -a mapped_paths=()
   local -a candidates=()
   partner='script/agent-team.sh'
@@ -259,6 +259,9 @@ case11_table_driven_mapped_paths() {
   done
   [ "${#mapped_paths[@]}" -gt 0 ] || fail "case11 discovered zero mapped paths"
 
+  full_suite=$(script_tests_count_from_output <<<"$(list_selector_output script/unmapped-helper.sh)")
+  [ "${full_suite:-0}" -gt 0 ] || fail "case11b could not read full suite count"
+
   for path in "${mapped_paths[@]}"; do
     if [ "$path" = "$partner" ]; then
       combo=$(list_selector_output "$path" "$other")
@@ -268,7 +271,7 @@ case11_table_driven_mapped_paths() {
     grep -Fq 'Fallback:' <<<"$combo" \
       && fail "case11b mapped path plus another mapped path must not fallback: $path"
     count=$(script_tests_count_from_output <<<"$combo")
-    [ "${count:-0}" -lt 120 ] || fail "case11b combo looks like full suite ($count): $path"
+    [ "${count:-0}" -lt "$full_suite" ] || fail "case11b combo looks like full suite ($count of $full_suite): $path"
   done
 
   out=$(list_selector_output script/usage-gate.py script/usage-gate-hook.py)
