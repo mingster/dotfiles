@@ -1046,6 +1046,11 @@ base_2277 "$tmp/rg1.md" "$RG" "$GA"
 lint_exact "2277: rule/guide brief with Allowed files and no Grill passes" "$tmp/rg1.md" 0 ""
 base_2277 "$tmp/rg2.md" "$RG" '## Allowed files\nNone\n'
 lint_exact "2277: rule/guide brief with None fails" "$tmp/rg2.md" 1 "$NONE_MSG"
+# An exempt Role never lets a rework or rule/guide brief use None.
+base_2277 "$tmp/rx1.md" "Role: architect-pm. Do the unit.\n$RW" '## Allowed files\nNone\n'
+lint_exact "2277: rework brief with Role architect-pm and None fails" "$tmp/rx1.md" 1 "$NONE_MSG"
+base_2277 "$tmp/rx2.md" "Role: qa-sdet. Do the unit.\n$RG" '## Allowed files\nNone\n'
+lint_exact "2277: rule/guide brief with Role qa-sdet and None fails" "$tmp/rx2.md" 1 "$NONE_MSG"
 # --issue-body applies the same checks.
 set +e
 out=$(bash "$lint" --issue-body "$tmp/g4.md" 2>&1); ec=$?

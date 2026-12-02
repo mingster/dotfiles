@@ -23,7 +23,7 @@
 # #2277: a brief needs Allowed files (a "## Allowed files" section, an "Allowed files:" line, or a bare
 # "**Allowed files:**" label with the list on the lines below, up to the next blank line) that names at least one file, and a
 # "Grill approved:" line with text after it. "None" as the whole Allowed files answer is accepted only in a Type: verify brief and
-# a brief with a "Role: qa-sdet", "Role: release-manager" or "Role: architect-pm" line; those briefs need the section but no Grill
+# a build or untyped brief with a "Role: qa-sdet", "Role: release-manager" or "Role: architect-pm" line; those briefs need the section but no Grill
 # approved. A Type: rework or rule/guide brief needs Allowed files (None is refused) but no Grill approved. A build brief (or one
 # with no Type line) needs both. Missing lines print "brief-lint: missing Allowed files" and "brief-lint: missing Grill approved".
 # Usage: brief-lint.sh [--issue-body] <file> [<target-repo-dir>]   (-h and --help print this line; an unreadable file exits 2)
@@ -307,7 +307,7 @@ END {
       print "brief-lint: rule/guide brief must name one search command for the builder and the verifier"; rc = 1
     }
   }
-  none_ok = (brief_type == "verify" || exempt_role)
+  none_ok = (brief_type == "verify" || (exempt_role && (brief_type == "" || brief_type == "build")))
   if (allowed_real == 0 && allowed_none == 0) { print "brief-lint: missing Allowed files"; rc = 1 }
   else if (allowed_real == 0 && !none_ok) { print "brief-lint: Allowed files must name files; None is accepted only in verify, qa-sdet, release-manager and architect-pm briefs"; rc = 1 }
   if ((brief_type == "" || brief_type == "build") && !exempt_role && !has_grill) { print "brief-lint: missing Grill approved"; rc = 1 }
