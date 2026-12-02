@@ -199,7 +199,7 @@ that fails keeps the worktree. Fields are tab separated: time, path, branch, hea
 `wrap-up.sh --dry-run` prints `Remove finished worktree <path> (PR <n> <state>[, dispatch settled])`, or `(dispatch settled)` when there is no PR, or `Kept finished worktree <path> (<reason>)`
 for each worktree, then one `finished worktrees:` line with the count per reason. It deletes nothing and writes no log.
 
-Wrap-up also releases every failed, stopped or settled dispatch whose terminal is not yet released (`worker-release`), on this host and its Orca environments, before the sweep runs. The preview prints `Release worker <id> (...)` for each. This happens in every host wide mode: `--scheduled`, `--daily`, a plain run, and `--fleet` (each fleet host runs it on its own Orca). `--finish-worker` releases its own dispatches and removes its own worktree only; the rest wait for the next round.
+Wrap-up also releases every failed, stopped or settled dispatch whose terminal is not yet released (`worker-release`), on this host and its Orca environments, before the sweep runs. The preview prints `Release worker <id> (...)` for each. This happens in every host wide mode: `--scheduled`, `--daily`, a plain run, and `--fleet` (each fleet host runs it on its own Orca). `--finish-worker` does its own release and removal, then runs the same round for its repo (a failure there never fails the finish; `WRAP_UP_FINISH_NO_SWEEP=1` skips it).
 
 A merged PR whose remote branch was deleted (common after a squash merge) shows as "commits not on the remote" and is
 kept. Remove it by hand after checking.

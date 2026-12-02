@@ -11,8 +11,8 @@ sweep_idle_minutes=$((72 * 60))
 sweep_log=${WRAP_UP_STATE_DIR-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team}/worktree-removals.log
 # Sets sweep_reason to why the worktree stays and returns 0, or sets sweep_pr ("<number> <state>") and returns 1 when it
 # may go. Idle terminals in it are listed in $tmp/sweep-close. <path> is canonical, <alt> the spelling Orca reported.
-finished_keep_reason() { # <path> <alt>
-  local wt=$1 alt=$2 gd branch head status_out prs n pr_found ended=0 settled=''
+finished_keep_reason() { # <path> <alt> <orca id>
+  local wt=$1 alt=$2 oid=${3:-} gd branch head status_out prs n pr_found ended=0 settled=''
   sweep_pr=''; sweep_reason=''; sweep_note=''; : > "$tmp/sweep-close"
   head=$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null) || { sweep_reason='unreadable'; return 0; }
   branch=$(git -C "$wt" symbolic-ref --short -q HEAD 2>/dev/null) || branch=''
@@ -56,11 +56,15 @@ finished_keep_reason() { # <path> <alt>
     pr_found='unavailable'
   fi
   if awk -v w="$wt" '$0 == w || index($0, w "/") == 1 { f = 1 } END { exit !f }' "$tmp/sweep-ended-paths"; then ended=1; fi
+  if [ -n "$oid" ] && grep -Fxq -- "$oid" "$tmp/sweep-ended-ids"; then ended=1; fi
   case "$pr_found" in
     open|unavailable) ;;
     none) [ "$ended" -ne 1 ] || settled='dispatch settled' ;;
     *) settled="PR $pr_found"; [ "$ended" -ne 1 ] || settled="$settled, dispatch settled" ;;
   esac
+  # Unpushed work is named before any idle wait, so it keeps the worktree with its own reason.
+  n=$(git -C "$wt" rev-list -n 1 HEAD --not --remotes 2>/dev/null) || { sweep_reason='unpushed check failed'; return 0; }
+  if [ -n "$n" ]; then sweep_reason='commits not on the remote'; return 0; fi
   if [ -z "$settled" ]; then
     sweep_reason=$(awk -F '\t' '$1 == "recent" { print "terminal output within 72 hours"; exit }' "$tmp/sweep-terms")
     [ -z "$sweep_reason" ] || return 0
@@ -78,8 +82,6 @@ finished_keep_reason() { # <path> <alt>
       sweep_reason='idle under 72 hours (files)'; return 0
     fi
   fi
-  n=$(git -C "$wt" rev-list -n 1 HEAD --not --remotes 2>/dev/null) || { sweep_reason='unpushed check failed'; return 0; }
-  if [ -n "$n" ]; then sweep_reason='commits not on the remote'; return 0; fi
   case "$pr_found" in
     open) sweep_reason='open PR'; return 0 ;;
     unavailable) sweep_reason='PR lookup unavailable'; return 0 ;;
@@ -153,12 +155,15 @@ sweep_finished_worktrees() {
     echo 'Finished worktree sweep skipped: cannot read the dispatch list'; fail_item 'finished worktrees' 'dispatch list unreadable; all kept'; return 0
   fi
   while IFS= read -r path; do real "$path"; done < "$tmp/sweep-ended-raw" > "$tmp/sweep-ended-paths"
+  # A row that names its worktree by Orca id only.
+  jq -r '.result.workers[]? | select(((.dispatchStatus // .state) as $s | ["succeeded","completed","failed","cancelled","released","stopped"] | index($s)) or .stage == "released" or .terminalState == "released" or .liveness == "exited")
+    | (.worktreeId // .projection.worktreeId // empty)' "$tmp/worker-pages" > "$tmp/sweep-ended-ids" 2>/dev/null || : > "$tmp/sweep-ended-ids"
   while IFS=$'\t' read -r id path; do
     [ -n "$id" ] && [ -n "$path" ] || continue
     if [ ! -d "$path" ]; then reason='missing'
     else
       wt=$(real "$path")
-      if finished_keep_reason "$wt" "$path"; then reason=$sweep_reason; else reason=''; fi
+      if finished_keep_reason "$wt" "$path" "$id"; then reason=$sweep_reason; else reason=''; fi
     fi
     if [ -n "$reason" ]; then
       printf 'Kept finished worktree %s (%s)\n' "$path" "$reason"; printf '%s\n' "$reason" >> "$counts"; continue
