@@ -66,7 +66,7 @@ run_gate() { # <head> <path> <today> <verifier model> <review line prefix>
 }
 
 needle='waits for the owner through Elon'
-line_re='ship: owner-only path waived until 2026-11-30 (pre go-live rule)'
+line_re='ship: owner-only path waived until 2026-12-07 (pre go-live rule)'
 
 h=$(commit_path .claude/hooks/guard.py "$trailer_msg")
 out=$(run_gate "$h" .claude/hooks/guard.py 2026-11-19 gpt-5 PASS)
@@ -79,7 +79,7 @@ h2=$(commit_path .claude/hooks/guard.py "fix guard")
 out=$(run_gate "$h2" .claude/hooks/guard.py 2026-11-19 gpt-5 PASS)
 if [[ "$out" == *REFUSED:*"$needle"* ]]; then ok "before date without a trailer refuses"; else bad "before date without a trailer refuses" "$out"; fi
 
-out=$(run_gate "$h" .claude/hooks/guard.py 2026-11-30 gpt-5 PASS)
+out=$(run_gate "$h" .claude/hooks/guard.py 2026-12-07 gpt-5 PASS)
 if [[ "$out" == *REFUSED:*"$needle"* ]]; then ok "on the date refuses"; else bad "on the date refuses" "$out"; fi
 out=$(run_gate "$h" .claude/hooks/guard.py 2027-01-02 gpt-5 PASS)
 if [[ "$out" == *REFUSED:*"$needle"* ]]; then ok "after the date refuses"; else bad "after the date refuses" "$out"; fi
