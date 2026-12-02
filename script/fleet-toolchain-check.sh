@@ -567,8 +567,10 @@ if [ "$update_agy" -eq 1 ]; then
       *) continue ;;
     esac
     case "$(agy_probe "$h")" in
-      in) python3 "$here/agy-signin.py" clear "$h" ;;
-      out) python3 "$here/agy-signin.py" mark "$h" >/dev/null 2>&1 || true; signed_out="$signed_out $h" ;;
+      in) python3 "$here/agy-signin.py" clear "$h" || { echo "fleet-toolchain-check: $h agy is signed in but its agy-unavailable mark could not be cleared"; rc=1; } ;;
+      out)
+        python3 "$here/agy-signin.py" mark "$h" >/dev/null 2>&1 || { echo "fleet-toolchain-check: $h could not be marked agy-unavailable; workers may still start agy there"; rc=1; }
+        signed_out="$signed_out $h" ;;
       *) echo "fleet-toolchain-check: $h agy updated, sign-in state unknown (probe gave no answer); run: bash $dotfiles/script/agy-signin-host.sh $h"; rc=1 ;;
     esac
   done

@@ -312,7 +312,7 @@ mkdir -p "$tmp/real-py"; ln -sf "$(PATH=/usr/bin:/bin:/opt/homebrew/bin:/usr/loc
 run_update_agy() { # <screen text>
   printf '%s\n' "$1" > "$tmp/probe-screen"; rm -f "$tmp/agy-state.json"
   PATH="$tmp/real-py:$fake_bin:/usr/bin:/bin" FLEET_TOOLCHAIN_PATH="$fake_bin:/usr/bin:/bin" DOTFILES_DIR="$fake_dotfiles" \
-    FLEET_PULL_CONFIG="$tmp/fleet-local-only.json" ORCA_CLI_COMMAND="$tmp/fake-orca" AGY_UNAVAILABLE_STATE="$tmp/agy-state.json" \
+    FLEET_PULL_CONFIG="$tmp/fleet-local-only.json" ORCA_CLI_COMMAND="$tmp/fake-orca" AGY_UNAVAILABLE_STATE="${AGY_STATE_OVERRIDE:-$tmp/agy-state.json}" \
     FLEET_TOOLCHAIN_VERSIONS="{\"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\"}}" \
     "$fake_dotfiles/script/fleet-toolchain-check.sh" --update-agy 2>&1
 }
@@ -325,6 +325,13 @@ out_out=$(run_update_agy 'Please sign in to view available models')
 check "--update-agy names the signed out host in one notice" "$([ "$(echo "$out_out" | grep -c 'signed agy out on: coord-a')" = 1 ]; echo $?)"
 check "--update-agy marks the signed out host unavailable" "$(grep -q coord-a "$tmp/agy-state.json"; echo $?)"
 out_unk=$(run_update_agy 'something else')
+printf 'x' > "$tmp/not-a-dir"
+out_ro=$(AGY_STATE_OVERRIDE="$tmp/not-a-dir/state.json" run_update_agy 'Please sign in to view available models')
+check "--update-agy reports a mark it could not write" "$(echo "$out_ro" | grep -q 'could not be marked agy-unavailable'; echo $?)"
+mkdir -p "$tmp/ro-state"; printf '{"coord-a":{"until":9999999999}}' > "$tmp/ro-state/state.json"; chmod 555 "$tmp/ro-state"
+out_clr=$(AGY_STATE_OVERRIDE="$tmp/ro-state/state.json" run_update_agy 'gemini-3.5-flash  Gemini 3.5 Flash')
+chmod 755 "$tmp/ro-state"
+check "--update-agy reports a mark it could not clear" "$(echo "$out_clr" | grep -q 'could not be cleared'; echo $?)"
 check "--update-agy reports an unknown probe result" "$(echo "$out_unk" | grep -q 'sign-in state unknown'; echo $?)"
 
 # 842: --apply prints a failing command, swaps Apple jq for Homebrew jq,
