@@ -691,7 +691,8 @@ def check_queues(snap):
 
 
 def check_asks(snap):
-    """W5: worker questions and escalations nobody answered for 15 minutes (fleet-watch state, open_asks)."""
+    """W5: worker questions and escalations nobody answered for 15 minutes (fleet-watch state, open_asks), and issue bodies
+    that fail brief-lint with the lint holds of the last pass (#2310)."""
     if isinstance(snap['state'], Unreadable):
         return not_checked('W5', snap['state'])
     if snap['fleet_watch'] is not None:

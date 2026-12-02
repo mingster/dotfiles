@@ -11419,6 +11419,7 @@ def _issue_scan_pass(
                     restart_started(repo, number, 'orphaned')
 
     # Sweep: a queued body fix whose issue was not settled above (needs-triage, claimed, closed) is read once (#2310, D6).
+    swept = False
     for repo in swept_repos:
         for key, entry in list(((state.get('issue_scan_lint_fix') or {}).get(repo) or {}).items()):
             if (repo, int(key)) in body_outcomes or deadline_hit(log_bits, 'issue_scan_deadline'):
@@ -11430,7 +11431,8 @@ def _issue_scan_pass(
             if str(fetched.get('state') or '').upper() != 'CLOSED' and _body_hash(fetched) == entry.get('hash'):
                 continue
             settle_body_lint(state, repo, fetched, act, lint_body, now)
-    if body_outcomes and persist_state:
+            swept = True
+    if (body_outcomes or swept) and persist_state:
         persist_state()
 
     supply_line = None if list_failed else work_order_supply_line(config, now, workers, len(candidates), host, admission, waiting_on_coordinator(state, workers))

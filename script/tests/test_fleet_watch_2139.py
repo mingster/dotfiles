@@ -88,7 +88,7 @@ class NativeVerifierPlacement(unittest.TestCase):
     def test_web_verifier_may_use_the_light_host(self):
         spec_path = brief_path(['web/a.ts'])
         allowed = self.placement('check-host', '--host', 'host-light', '--spec', spec_path)
-        self.assertNotIn('ios_hosts', allowed.stdout)
+        self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
 
 
 if __name__ == '__main__':

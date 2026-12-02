@@ -101,6 +101,11 @@ def deferred(state, number):
     return ((state.get('issue_scan_deferred') or {}).get(REPO, {}).get(str(number)) or {}).get('reason')
 
 
+def skip(state, number):
+    """The reason elon-tick reads (issue_scan_skips), so its W5 prefixes match what fleet-watch really writes."""
+    return ((state.get('issue_scan_skips') or {}).get(REPO, {}).get(str(number)) or {}).get('reason')
+
+
 def with_fix(body, parts=('Acceptance',), number=1, state=None):
     state = {'issue_scan_backlog_sweep_at': 1} if state is None else state
     state.setdefault('issue_scan_lint_fix', {}).setdefault(REPO, {})[str(number)] = {
@@ -142,6 +147,7 @@ class ReadyTime(unittest.TestCase):
         self.assertIsNone(fix(state, 1))
         self.assertEqual(gh.relabels(), [])
         self.assertEqual(deferred(state, 1), 'brief_lint_comment_failed: missing Acceptance')
+        self.assertEqual(skip(state, 1), 'brief_lint_comment_failed: missing Acceptance')
         self.assertEqual(starts, [])
 
     def test_row_6_the_lint_reads_the_body_alone_not_a_passing_comment(self):
@@ -161,6 +167,7 @@ class ReadyTime(unittest.TestCase):
         self.assertIsNone(fix(state, 1))
         self.assertIsNone(cache(state, 1))
         self.assertEqual(deferred(state, 1), 'brief_lint_tool_failed')
+        self.assertEqual(skip(state, 1), 'brief_lint_tool_failed')
         self.assertEqual(starts, [])
 
 
@@ -186,6 +193,7 @@ class StartTime(unittest.TestCase):
         self.assertEqual(lint.calls, [BAD])
         self.assertEqual(fix(state, 1)['hash'], h(BAD))
         self.assertIn('issue_needs_triage=1', bits)
+        self.assertEqual(skip(state, 1), 'brief_lint: missing Acceptance')  # W3 only, never a W5 line
         self.assertEqual(starts, [])
 
     def test_row_11_comment_failed_holds_before_the_start_path(self):
@@ -195,6 +203,7 @@ class StartTime(unittest.TestCase):
         self.assertEqual(gh.relabels(), [])
         self.assertIsNone(fix(state, 1))
         self.assertEqual(deferred(state, 1), 'brief_lint_comment_failed: missing Acceptance')
+        self.assertEqual(skip(state, 1), 'brief_lint_comment_failed: missing Acceptance')
         self.assertEqual(starts, [])
         # The next pass retries the comment, and once it lands the start path relabels.
         state, _b, _s, gh, lint, _m = scan([row(1, body=BAD, comments=[BRIEF])], state=state, start_lint=['Acceptance'])
@@ -208,6 +217,7 @@ class StartTime(unittest.TestCase):
         self.assertEqual(gh.calls, [])
         self.assertIsNone(fix(state, 1))
         self.assertEqual(deferred(state, 1), 'brief_lint: start brief missing Allowed files and Grill approved')
+        self.assertEqual(skip(state, 1), 'brief_lint: start brief missing Allowed files and Grill approved')
         self.assertEqual(starts, [])
 
 
