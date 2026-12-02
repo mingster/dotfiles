@@ -46,21 +46,21 @@ class SimulatorMarker(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             load = Path(tmp) / 'load.sh'
             load.write_text('#!/usr/bin/env bash\n'
-                            "printf 'mini6 cores=8 load=0.1 0.1 0.1\\nblueDevil cores=8 load=1.0 1.0 1.0\\n'\n")
+                            "printf 'lighthost cores=8 load=0.1 0.1 0.1\\nsimhost cores=8 load=1.0 1.0 1.0\\n'\n")
             load.chmod(0o755)
             config = Path(tmp) / 'fleet.json'
             config.write_text(json.dumps({
-                'light_only_hosts': ['mini6'], 'ios_hosts': ['blueDevil'],
-                'host_caps': {'mini6': 8, 'blueDevil': 4},
-                'host_load_ceilings': {'mini6': 12, 'blueDevil': 12},
-                'worker_placement': {'order': ['mini6', 'blueDevil'], 'repos': {}},
+                'light_only_hosts': ['lighthost'], 'ios_hosts': ['simhost'],
+                'host_caps': {'lighthost': 8, 'simhost': 4},
+                'host_load_ceilings': {'lighthost': 12, 'simhost': 12},
+                'worker_placement': {'order': ['lighthost', 'simhost'], 'repos': {}},
             }))
             env = dict(os.environ, FLEET_LOAD_SCRIPT=str(load), FLEET_WATCH_CONFIG=str(config))
             placement = str(Path(__file__).parent.parent / 'worker-placement.py')
             pick = subprocess.run(['python3', placement, 'pick', '--spec', spec_path, '--json'],
                                   capture_output=True, text=True, env=env, timeout=60)
-            self.assertEqual(json.loads(pick.stdout)['host'], 'blueDevil', pick.stdout + pick.stderr)
-            check = subprocess.run(['python3', placement, 'check-host', '--host', 'mini6', '--spec', spec_path],
+            self.assertEqual(json.loads(pick.stdout)['host'], 'simhost', pick.stdout + pick.stderr)
+            check = subprocess.run(['python3', placement, 'check-host', '--host', 'lighthost', '--spec', spec_path],
                                    capture_output=True, text=True, env=env, timeout=60)
             self.assertEqual(check.returncode, 1, check.stdout + check.stderr)
             self.assertIn('not an ios_hosts host', check.stdout)
