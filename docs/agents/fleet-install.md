@@ -192,7 +192,8 @@ again that the tree is clean and nothing uses it. The branch is never deleted. R
 and never the store entry it points at.
 
 Each removal first appends one line to `worktree-removals.log` in the agent-team state folder, then deletes. A log write
-that fails keeps the worktree. Fields are tab separated: time, path, branch, head sha, PR number, PR state.
+that fails keeps the worktree. Fields are tab separated: time, path, branch, head sha, PR number, PR state (`none`
+and `ENDED` for a worktree with no PR that an ended dispatch settled).
 
 ```text
 2026-12-01T03:00:00+0000	<worktrees>/<repo>/<name>	<branch>	<sha>	123	MERGED

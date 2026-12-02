@@ -10,7 +10,7 @@ root=${SWEEP_TEST_ROOT:-$(cd "$here/../.." && pwd -P)}
 . "$here/lib/asdf-pin.sh"
 tmp=$(mktemp -d)
 tmp=$(cd "$tmp" && pwd -P)
-trap '[ -n "${KEEP_TMP:-}" ] || rm -rf "$tmp"' EXIT
+trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 WRAP_UP_RECENT_MIN=0
 export WRAP_UP_SCRATCH_ROOT="$tmp/no-scratch" WRAP_UP_LOOSE_ROOT="$tmp/no-loose" WRAP_UP_CLONE_ROOT="$tmp/no-clones"
 export WRAP_UP_ORCA_APP_BIN="$tmp/no-app" WRAP_UP_STATE_DIR="$tmp/state" FAKE_DIR="$tmp/fake"
@@ -79,10 +79,10 @@ old() { # files and git state 5 days old, so a keep green row passes on the old 
 }
 ms() { perl -e 'printf "%d", (time - $ARGV[0] * 3600) * 1000' "$1"; }
 
-names=(w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w11c w12)
+names=(w1 w2 w3 w4 w5 w6 w7 w8 w8id w9 w10 w11 w11c w12)
 for n in "${names[@]}"; do mk "$n"; done
-for n in w7 w8 w11 w11c w12; do old "$n"; done
-pr w1 201 MERGED; pr w2 202 CLOSED; pr w5 205 OPEN; pr w6 206 MERGED; pr w7 207 OPEN; pr w8 208 MERGED
+for n in w7 w8 w8id w11 w11c w12; do old "$n"; done
+pr w1 201 MERGED; pr w2 202 CLOSED; pr w5 205 OPEN; pr w6 206 MERGED; pr w7 207 OPEN; pr w8 208 MERGED; pr w8id 209 MERGED
 pr w10 210 MERGED; pr w11 211 MERGED; pr w11c 211 MERGED; echo fail > "$FAKE_DIR/pr-w12.json"
 echo unpushed > "$tmp/wt/w5/more.txt"; git -C "$tmp/wt/w5" add more.txt; git -C "$tmp/wt/w5" commit -qm more
 echo edit >> "$tmp/wt/w6/w6.txt"
@@ -93,7 +93,7 @@ echo edit >> "$tmp/wt/w6/w6.txt"
 } > "$FAKE_DIR/wts.json"
 cat > "$FAKE_DIR/terms.json" <<EOF
 {"ok":true,"result":{"terminals":[
-  {"handle":"t-w10","worktreePath":"$tmp/wt/w10","lastOutputAt":$(ms 1),"agentIdentity":null},
+  {"handle":"t-w10","worktreePath":"$tmp/wt/w10","lastOutputAt":$(ms 0.1),"agentIdentity":null},
   {"handle":"t-w11","worktreePath":"$tmp/wt/w11","lastOutputAt":$(ms 100),"agentIdentity":{"agent":"claude"}},
   {"handle":"t-own","worktreePath":"$tmp/wt/w11c","lastOutputAt":$(ms 100),"agentIdentity":null}
 ]}}
@@ -109,6 +109,8 @@ jq -n --arg w1 "$(ws w1)" --arg w3 "$(ws w3)" --arg w5 "$(ws w5)" --arg w6 "$(ws
     {dispatchId: "d-w6", state: "succeeded", terminalState: "released", workspace: $w6},
     {dispatchId: "d-w7", state: "succeeded", terminalState: "released", workspace: $w7},
     {dispatchId: "d-w8", state: "in_progress", liveness: "live", workspace: $w8},
+    {dispatchId: "d-w8id-old", state: "failed", terminalState: "released", worktreeId: "w-w8id"},
+    {dispatchId: "d-w8id", state: "in_progress", liveness: "live", worktreeId: "w-w8id"},
     {dispatchId: "d-w10", state: "succeeded", terminalState: "released", workspace: $w10},
     {dispatchId: "d-w11", state: "succeeded", terminalState: "released", workspace: $w11},
     {dispatchId: "d-w11c", state: "succeeded", terminalState: "released", workspace: $w11c},
@@ -130,6 +132,7 @@ row W5 "$(r 'Kept finished' w5) (commits not on the remote)"
 row W6 "$(r 'Kept finished' w6) (uncommitted or untracked files)"
 row W7 "$(r 'Kept finished' w7) (open PR)"
 row W8 "$(r 'Kept finished' w8) (unsettled dispatch)"
+row W8id "$(r 'Kept finished' w8id) (unsettled dispatch)"
 row_re W9 "^Kept finished worktree $tmp/wt/w9 \\(idle under 72 hours" 'no PR and no dispatch keeps the 72 hour rule'
 row W10 "$(r 'Remove finished' w10) (PR 210 MERGED, dispatch settled; closes 1 idle terminals first)"
 row W11 "$(r 'Kept finished' w11) (agent process)"
@@ -142,7 +145,7 @@ for n in w1 w2 w3 w4 w10; do
   if [ ! -e "$tmp/wt/$n" ] && grep -Fxq "worktree rm --worktree id:w-$n --force" "$FAKE_DIR/rm.log"; then echo "ok apply removes $n"
   else echo "FAIL apply did not remove $n"; failed=1; fi
 done
-for n in w5 w6 w7 w8 w9 w11 w11c w12; do [ -d "$tmp/wt/$n" ] || { echo "FAIL apply removed $n"; failed=1; }; done
+for n in w5 w6 w7 w8 w8id w9 w11 w11c w12; do [ -d "$tmp/wt/$n" ] || { echo "FAIL apply removed $n"; failed=1; }; done
 grep -Fxq t-w10 "$FAKE_DIR/close.log" && echo 'ok W10 shell closed before removal' || { echo 'FAIL W10 shell not closed'; failed=1; }
 ! grep -Fxq t-own "$FAKE_DIR/close.log" || { echo 'FAIL the own terminal was closed'; failed=1; }
 git -C "$repo" rev-parse -q --verify refs/heads/w1 > /dev/null || { echo 'FAIL branch w1 deleted'; failed=1; }

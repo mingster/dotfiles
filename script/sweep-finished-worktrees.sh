@@ -17,7 +17,8 @@ finished_keep_reason() { # <path> <alt> <orca id>
   head=$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null) || { sweep_reason='unreadable'; return 0; }
   branch=$(git -C "$wt" symbolic-ref --short -q HEAD 2>/dev/null) || branch=''
   # A live worker: an unsettled dispatch names it or a folder inside it, or an agent runs in one of its terminals.
-  if awk -v w="$wt" '$0 == w || index($0, w "/") == 1 { f = 1 } END { exit !f }' "$tmp/sweep-dispatch-paths"; then
+  if awk -v w="$wt" '$0 == w || index($0, w "/") == 1 { f = 1 } END { exit !f }' "$tmp/sweep-dispatch-paths" \
+    || { [ -n "$oid" ] && grep -Fxq -- "$oid" "$tmp/sweep-dispatch-ids"; }; then
     sweep_reason='unsettled dispatch'; return 0
   fi
   # Terminals in it: this run's own or a Run coordinator's, or an agent, keeps it, as does output of unknown age. Output within
@@ -139,11 +140,13 @@ sweep_finished_worktrees() {
     || ! jq -e '.ok != false and ((.result.worktrees // []) | type == "array") and (.result.truncated != true)' "$wt_json" >/dev/null 2>&1; then
     echo 'Finished worktree sweep skipped: cannot read the worktree list'; fail_item 'finished worktrees' 'worktree list unreadable; all kept'; return 0
   fi
-  # Worktrees an unsettled dispatch names, by its workspace or by its terminal's location.
+  # Worktrees an unsettled dispatch names, by its workspace, its worktree id or its terminal's location.
   if ! jq -r --slurpfile t "$tmp/sweep-terminals" "$(jq_dispatch_ended_def)"'
       ([$t[0].result.terminals[] | select((.handle // "") != "") | {key: (.handle // ""), value: (.cwd // .worktreePath // "")}] | from_entries) as $cwd
       | .result.workers[]? | select(ended | not)
-      | ('"$(jq_worker_row_path_expr)"'), ($cwd[(.terminal | strings) // ""] // "") | select(. != "")' "$tmp/worker-pages" > "$tmp/sweep-dispatch-raw" 2>/dev/null; then
+      | ('"$(jq_worker_row_path_finish_expr)"'), ($cwd[(.terminal | strings) // ""] // "") | select(. != "")' "$tmp/worker-pages" > "$tmp/sweep-dispatch-raw" 2>/dev/null \
+    || ! jq -r "$(jq_dispatch_ended_def)"'.result.workers[]? | select(ended | not) | (.worktreeId // .projection.worktreeId // empty)' \
+      "$tmp/worker-pages" > "$tmp/sweep-dispatch-ids" 2>/dev/null; then
     echo 'Finished worktree sweep skipped: cannot read the dispatch list'; fail_item 'finished worktrees' 'dispatch list unreadable; all kept'; return 0
   fi
   while IFS= read -r path; do real "$path"; done < "$tmp/sweep-dispatch-raw" > "$tmp/sweep-dispatch-paths"
