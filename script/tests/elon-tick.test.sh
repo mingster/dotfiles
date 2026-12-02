@@ -402,6 +402,31 @@ tick
 [[ $out == *'[W3] NOT CHECKED'* ]] || fail 'W3 unreadable state is NOT CHECKED'
 tests=$((tests + 1))
 
+# #2310: an issue body that fails brief-lint, and each lint hold, is one W5 ACTION line.
+reset
+set_fw_state issue_scan_lint_fix "{\"o/proj\": {\"50\": {\"hash\": \"h\", \"parts\": [\"zz_part\", \"Verify\"], \"at\": $((now - 86400))}}}"
+expect 'W5 body fix entry' '[W5] o/proj#50 issue body fails brief-lint: missing zz_part and Verify; the lint comment is on the issue; start architect-pm to fix the body'
+for case in \
+  'brief_lint_comment_failed: missing zz_part|[W5] o/proj#51 issue body fails brief-lint: missing zz_part; the lint comment did not post, fleet-watch retries each pass' \
+  'brief_lint_tool_failed|[W5] o/proj#51 brief-lint did not run on the issue body; fleet-watch retries each pass' \
+  'brief_lint: start brief missing zz_part and Grill approved|[W5] o/proj#51 start brief from the newest Acceptance comment fails brief-lint: missing zz_part and Grill approved; start architect-pm to fix that comment'; do
+  reset
+  set_fw_state issue_scan_skips "{\"o/proj\": {\"51\": {\"reason\": \"${case%%|*}\", \"at\": $now}}}"
+  expect "W5 lint hold ${case%%|*}" "${case#*|}"
+  # Rows 5, 7, 11 and 12 have no fix entry, so they never print the entry line.
+  [[ $out != *'the lint comment is on the issue'* ]] || fail "W5 ${case%%|*} must not print the entry line"
+done
+# The relabel reason (row 10) is W3 only, and a hold from an old pass is not an action.
+reset
+set_fw_state issue_scan_skips "{\"o/proj\": {\"52\": {\"reason\": \"brief_lint: missing zz_part\", \"at\": $now}, \"53\": {\"reason\": \"brief_lint_tool_failed\", \"at\": $((now - 1801))}}}"
+tick; [[ $out == "OK nothing to do" ]] || fail 'W5 a relabel reason or an old hold is not a W5 line'
+tests=$((tests + 1))
+# A fleet-watch with no recent pass: W5 is NOT CHECKED and prints no lint line.
+reset; fw_end 3600
+set_fw_state issue_scan_lint_fix "{\"o/proj\": {\"50\": {\"hash\": \"h\", \"parts\": [\"zz_part\"], \"at\": $now}}}"
+expect 'W5 stale fleet-watch' '[W5] NOT CHECKED: fleet-watch finished no recent pass'
+[[ $out != *'zz_part'* ]] || fail 'W5 stale fleet-watch prints no lint line'
+
 reset; echo '[{"number":40,"title":"bug","body":"","labels":[{"name":"needs-triage"}]}]' > "$FX/gh-issue-o_proj.json"
 expect 'W4 triage queue' '[W4] o/proj has 1 needs-triage issue(s)'
 

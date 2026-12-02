@@ -1,0 +1,1 @@
+Fleet-watch has one owner for an issue body that fails brief-lint. It lints each ready body once per pass, posts one marked comment, and elon-tick prints a W5 ACTION line until the body is fixed. A verifier for a PR that touches `ios/` or `android/` now always waits for a simulator host, never a light-only host (#2310).

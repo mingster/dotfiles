@@ -707,6 +707,35 @@ def check_asks(snap):
             continue
         out.append('[W5] unanswered ask %s from %s for %d minutes; answer it with orca-reply.sh'
                    % (mid, row.get('dispatch'), (snap['now'] - row['at']) // 60))
+    return out + lint_actions(snap['state'], snap['now'])
+
+
+LINT_SKIP_SECONDS = 30 * 60  # fleet-watch's ISSUE_DEFER_GAP_SECONDS: an older skip reason is from a past pass
+LINT_SKIPS = (  # skip reason prefix -> W5 text after "<repo>#<n> " (#2310); %s is the missing parts
+    ('brief_lint_comment_failed: missing ',
+     'issue body fails brief-lint: missing %s; the lint comment did not post, fleet-watch retries each pass'),
+    ('brief_lint_tool_failed', 'brief-lint did not run on the issue body; fleet-watch retries each pass'),
+    ('brief_lint: start brief missing ',
+     'start brief from the newest Acceptance comment fails brief-lint: missing %s; start architect-pm to fix that comment'),
+)
+
+
+def lint_actions(state, now):
+    """W5: issue bodies that fail brief-lint (settle_body_lint's fix queue) and lint holds from the last pass (#2310)."""
+    out = []
+    for repo, book in sorted((state.get('issue_scan_lint_fix') or {}).items()):
+        for n, entry in sorted((book or {}).items(), key=lambda kv: int(kv[0])):
+            out.append('[W5] %s#%s issue body fails brief-lint: missing %s; the lint comment is on the issue; '
+                       'start architect-pm to fix the body' % (repo, n, ' and '.join(entry.get('parts') or [])))
+    for repo, book in sorted((state.get('issue_scan_skips') or {}).items()):
+        for n, row in sorted((book or {}).items(), key=lambda kv: int(kv[0])):
+            if not isinstance(row, dict) or now - float(row.get('at') or 0) > LINT_SKIP_SECONDS:
+                continue
+            reason = str(row.get('reason') or '')
+            for prefix, text in LINT_SKIPS:
+                if reason.startswith(prefix):
+                    out.append('[W5] %s#%s %s' % (repo, n, text.replace('%s', reason[len(prefix):])))
+                    break
     return out
 
 
