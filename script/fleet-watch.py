@@ -10445,8 +10445,8 @@ def ready_time_lint(state, now, repo, row, act, persist_state=None):
     Runs brief-lint --issue-body once per body change, not each pass. Removes no label: the start path still moves a
     failing issue to needs-triage. A failing issue also queues the architect-pm fix for elon-tick."""
     issue_key = str(row['number'])
-    text = issue_scan_brief_text(row)
-    body_head = hashlib.sha256(text.encode('utf-8')).hexdigest()
+    text = row.get('body') or ''  # the body alone: a comment with Acceptance must not hide a failing body
+    body_head = issue_raw_hash(row)
     seen = state.setdefault('issue_scan_lint_seen', {}).setdefault(repo, {})
     if seen.get(issue_key) == body_head:
         return
@@ -10475,7 +10475,8 @@ def ready_time_lint(state, now, repo, row, act, persist_state=None):
             commented = act(['gh', 'issue', 'comment', issue_key, '--repo', repo, '--body', body]) == 0
             if commented:
                 said[issue_key] = {'body': body_head, 'head': head}
-        note_lint_fix(state, now, repo, row['number'], missing, body_head, issue_raw_hash(row))
+        if commented:  # the W5 line says the issue is commented, so it is queued only once that is true
+            note_lint_fix(state, now, repo, row['number'], missing, body_head, body_head)
     if commented:
         seen[issue_key] = body_head  # a failed comment is retried next pass
     if persist_state:
@@ -11538,7 +11539,7 @@ def _issue_scan_pass(
                 for c in (row.get('comments') or []) if isinstance(c, dict)
             )
             said = state.get('issue_scan_lint_said', {}).get(repo, {}).get(issue_key) or {}
-            said_now = said.get('body') == body_head and said.get('head') == comment_head  # ready_time_lint posted it this body (#2310)
+            said_now = said.get('body') == issue_raw_hash(row) and said.get('head') == comment_head  # ready_time_lint posted it this body (#2310)
             act([
                 'gh', 'issue', 'edit', issue_key, '--repo', repo,
                 '--add-label', 'needs-triage', '--remove-label', 'ready-for-agent',

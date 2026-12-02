@@ -96,6 +96,21 @@ class ReadyTimeLint(unittest.TestCase):
         fw.ready_time_lint(state, 1000, REPO, issue, lambda c: calls.append(c) or 0)
         self.assertEqual(len(comments(calls)), 2)
 
+    def test_a_failed_comment_queues_nothing_until_it_lands(self):
+        state, calls = fresh_state(), []
+        issue = row(8, body='just words')
+        fw.ready_time_lint(state, 1000, REPO, issue, lambda c: calls.append(c) or 1)
+        self.assertNotIn('8', state.get('issue_scan_lint_fix', {}).get(REPO, {}))
+        fw.ready_time_lint(state, 1000, REPO, issue, lambda c: calls.append(c) or 0)
+        self.assertIn('8', state['issue_scan_lint_fix'][REPO])
+
+    def test_a_passing_comment_does_not_hide_a_failing_body(self):
+        state, calls = fresh_state(), []
+        issue = row(9, body='just words', comments=[{'body': FULL}])
+        fw.ready_time_lint(state, 1000, REPO, issue, lambda c: calls.append(c) or 0)
+        self.assertEqual(len(comments(calls)), 1)
+        self.assertEqual(state['issue_scan_lint_fix'][REPO]['9']['raw'], fw.issue_raw_hash(issue))
+
     def test_start_time_failure_is_queued_for_the_fix(self):
         state, acts = fresh_state(), []
         scan([row(6, body=FULL)], state, acts, lint=['Allowed files'])
