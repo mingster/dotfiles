@@ -451,7 +451,9 @@ class LintStuckIssue(unittest.TestCase):
     def test_second_lint_failure_relabels_to_needs_triage(self):
         state = {'issue_scan_backlog_sweep_at': NOW}
         bad = issue(1, ['ready-for-agent'], '## Acceptance criteria\n- prove it')
-        bad['comments'] = [{'body': 'brief-lint: Out of scope, Allowed files, Grill approved'}]
+        # The marked comment for this body version is already on the issue (#2310), so no second comment.
+        mark = fw.hashlib.sha256(bad['body'].encode('utf-8')).hexdigest()[:12]
+        bad['comments'] = [{'body': 'brief-lint: issue body missing Out of scope (body %s)' % mark}]
         gh_calls = []
 
         def act(command):

@@ -598,7 +598,9 @@ class IssueScanPass(unittest.TestCase):
         body = comments[0][comments[0].index('--body') + 1]
         self.assertTrue(body.splitlines()[0].startswith('brief-lint: '), body)
         self.assertIn('Out of scope', body.splitlines()[0])
-        for present in ('Refs', 'Acceptance', 'Verify', 'Finish'):
+        self.assertTrue(body.splitlines()[0].startswith('brief-lint: issue body missing '), body)
+        # The body alone is linted (#2310, D1): it has no Verify, so the comment names it.
+        for present in ('Refs', 'Acceptance', 'Finish'):
             self.assertNotIn(present, body.splitlines()[0])
 
     def test_agent_brief_template_issue_starts(self):
