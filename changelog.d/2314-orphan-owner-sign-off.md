@@ -1,0 +1,1 @@
+elon-tick.sh asks the owner instead of dispatching a builder when a PR with no live owner waits for the owner's signature: an owner only path, or a draft on a protected path, prints `[W4] owner sign-off`. Which paths are gated comes from `script/lib/protected-paths.sh`, and a PR whose detail cannot be read prints `[M1] NOT CHECKED: PR detail` instead of ORPHAN (#2314).
