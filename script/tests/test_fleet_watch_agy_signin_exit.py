@@ -3,6 +3,8 @@ import copy
 import importlib.util
 import json
 import os
+import subprocess
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -322,9 +324,14 @@ class FleetWatchFeedsTheScreen(unittest.TestCase):
     # #2335: a Grok worker that dies at once is released before the next pass, so the pass used to skip it.
     def test_a_released_grok_worker_whose_screen_shows_the_limit_still_blocks_grok(self):
         row = dict(self.worker(), status='released', released=True)
-        until = fw.grok_weekly_limit_watch({}, [row], now=GROK_NOW, read=lambda t, e: orca_screen(SCREEN))
-        self.assertEqual(until, GROK_NOW + WEEK)
-        self.assertEqual(ug.grok_blocked_until(GROK_NOW + 3600, self.path), GROK_NOW + WEEK)
+        now = time.time()  # the CLI below reads the real clock
+        until = fw.grok_weekly_limit_watch({}, [row], now=now, read=lambda t, e: orca_screen(SCREEN))
+        self.assertEqual(until, now + WEEK)
+        self.assertEqual(ug.grok_blocked_until(now + 3600, self.path), now + WEEK)
+        gate = os.path.join(os.path.dirname(fw.__file__), 'usage-gate.py')
+        out = subprocess.run([sys.executable, gate, 'check', '--provider', 'grok'], capture_output=True, text=True)
+        self.assertIn('blocked', out.stdout)
+        self.assertIn('weekly limit', out.stdout)
 
     def test_a_wide_terminal_box_around_the_limit_line_still_matches(self):
         wide = '│ You hit your weekly limit.' + ' ' * 140 + '│'
