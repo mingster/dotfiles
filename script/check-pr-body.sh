@@ -97,13 +97,14 @@ def entries(body):
     for line, fence in section(body, re.compile(r'^##\s+self-check\b', re.I)):
         if fence:
             continue
-        if cur is not None and line.strip() and (line.startswith('  ') or line.startswith('\t')):
-            cur.append(line)
-            continue
         m = ITEM.match(line)
-        cur = [m.group(1)] if m else None
-        if cur is not None:
+        if m:
+            cur = [m.group(1)]
             found.append(cur)
+        elif cur is not None and line.strip() and (line.startswith('  ') or line.startswith('\t')):
+            cur.append(line)
+        else:
+            cur = None
     return [tokens(' '.join(e)) for e in found]
 
 

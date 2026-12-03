@@ -160,18 +160,24 @@ run "$TMP/sc.md"
 [ "$rc" -eq 0 ] && ok "all boxes matched through markup, punctuation and a wrapped continuation line" || bad "all matched (rc=$rc, $out)"
 printf -- '- script/check-pr-body.sh refuses a missing box and the changelog fragment is added\n$ x\ny\n' | self
 run "$TMP/sc.md"
-[ "$rc" -eq 1 ] && ok "one entry holding every box prefix satisfies only one box" || bad "single entry (rc=$rc, $out)"
+[ "$rc" -eq 1 ] && grep -qF 'acceptance lines of #5' <<<"$out" && [ "$(grep -c '^  - ' <<<"$out")" -eq 1 ] && ok "one entry holding every box prefix satisfies only one box" || bad "single entry (rc=$rc, $out)"
 printf -- '```\n- script/check-pr-body.sh refuses a missing box\n- the changelog fragment is added\n```\n$ x\ny\n' | self
 { cat "$TMP/sc.md"; printf '\n## Readers\n- script/check-pr-body.sh refuses a missing box\n- the changelog fragment is added\n'; } >"$TMP/sc2.md"
 run "$TMP/sc2.md"
-[ "$rc" -eq 1 ] && ok "bullets inside a fence or outside ## Self-check do not count" || bad "fenced/outside (rc=$rc, $out)"
+[ "$rc" -eq 1 ] && grep -qF 'acceptance lines of #5' <<<"$out" && [ "$(grep -c '^  - ' <<<"$out")" -eq 2 ] && ok "bullets inside a fence or outside ## Self-check do not count" || bad "fenced/outside (rc=$rc, $out)"
 printf '## Acceptance\n- [ ] the gate refuses bad bodies\n- [ ] the gate refuses bad titles\n' >"$TMP/issue-5.md"
 printf -- '- the gate refuses bad bodies and titles\n$ x\ny\n' | self
 run "$TMP/sc.md"
-[ "$rc" -eq 1 ] && ok "two boxes with the same 4-word prefix need two entries" || bad "dup one entry (rc=$rc, $out)"
+[ "$rc" -eq 1 ] && grep -qF 'acceptance lines of #5' <<<"$out" && [ "$(grep -c '^  - ' <<<"$out")" -eq 1 ] && ok "two boxes with the same 4-word prefix need two entries" || bad "dup one entry (rc=$rc, $out)"
 printf -- '- the gate refuses bad: bodies\n- the gate refuses bad: titles\n$ x\ny\n' | self
 run "$TMP/sc.md"
 [ "$rc" -eq 0 ] && ok "two boxes with the same 4-word prefix pass with two entries" || bad "dup two entries (rc=$rc, $out)"
+printf -- '- the gate refuses bad: bodies\n\t- the gate refuses bad: titles\n$ x\ny\n' | self
+run "$TMP/sc.md"
+[ "$rc" -eq 0 ] && ok "a tab-indented list item starts its own entry" || bad "tab item (rc=$rc, $out)"
+: >"$TMP/gh.args"
+run "$TMP/good.md"
+grep -qF 'repos/{owner}/{repo}/issues/5' "$TMP/gh.args" && ok "a plain Closes #5 reads the current repo's issue" || bad "default repo ($(cat "$TMP/gh.args"))"
 printf '## Acceptance\n- [ ] alpha beta\n- [ ] alpha beta gamma delta\n' >"$TMP/issue-5.md"
 printf -- '- alpha beta gamma delta\n- alpha beta\n$ x\ny\n' | self
 run "$TMP/sc.md"
