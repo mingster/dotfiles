@@ -605,8 +605,9 @@ def record_quota_exhausted(model, text, now=None, path=None):
 
 def grok_weekly_limit(text):
     """True when a short line of the text opens with Grok's weekly limit words (#2262)."""
-    return any(len(line.strip()) <= GROK_WEEKLY_MAX_LINE and GROK_WEEKLY_RE.search(line.strip())
-               for line in (text or "").splitlines())
+    # A box border and its padding must not count toward the length: a wide terminal pads the line (#2335).
+    lines = ((line.strip().strip("\u2502\u2503|").strip()) for line in (text or "").splitlines())
+    return any(len(line) <= GROK_WEEKLY_MAX_LINE and GROK_WEEKLY_RE.search(line) for line in lines)
 
 
 def record_grok_exhausted(text, now=None, path=None, weekly_only=False):
@@ -616,17 +617,28 @@ def record_grok_exhausted(text, now=None, path=None, weekly_only=False):
     402 match, for a worker screen that may quote it. Raises OSError when the block cannot be written."""
     now = time.time() if now is None else now
     if grok_weekly_limit(text):
-        until = now + GROK_WEEKLY_COOLDOWN
+        until, reason = now + GROK_WEEKLY_COOLDOWN, "weekly"
     elif not weekly_only and GROK_EXHAUSTED_RE.search(text or ""):
-        until = now + GROK_EXHAUSTED_COOLDOWN
+        until, reason = now + GROK_EXHAUSTED_COOLDOWN, "402"
     else:
         return None
     path = path or GROK_BLOCK_FILE
-    until = max(until, grok_blocked_until(now, path) or 0)
+    kept = grok_blocked_until(now, path) or 0
+    if kept > until:
+        until, reason = kept, grok_block_reason(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
-        json.dump({"until": until}, f)
+        json.dump({"until": until, "reason": reason}, f)
     return until
+
+
+def grok_block_reason(path=None):
+    """'weekly' or '402'. A block file written before #2335 has no reason and reads as the 402 block."""
+    try:
+        with open(path or GROK_BLOCK_FILE) as f:
+            return "weekly" if json.load(f).get("reason") == "weekly" else "402"
+    except (OSError, ValueError, TypeError, AttributeError):
+        return "402"
 
 
 def grok_blocked_until(now, path=None):
@@ -1211,7 +1223,9 @@ def grok_result(host=None):
     until = grok_blocked_until(time.time())
     if until:
         return {"provider": "grok", "source": GROK_BLOCK_FILE, "reading_age_min": 0, "verdict": "blocked",
-                "reason": "usage balance exhausted (402)", "blocked_until": until, "blocked_until_local": local(until)}
+                "reason": ("weekly limit (screen: You hit your weekly limit)" if grok_block_reason() == "weekly"
+                           else "usage balance exhausted (402)"),
+                "blocked_until": until, "blocked_until_local": local(until)}
     remote = remote_host(host)
     live = live_workers("grok", remote) if remote else live_workers("grok")
     result = {"provider": "grok", "source": f"Orca worker state: live grok workers on {remote or 'this host'}",

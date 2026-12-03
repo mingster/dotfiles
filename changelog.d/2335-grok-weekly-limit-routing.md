@@ -1,0 +1,1 @@
+fleet-watch now reads the screen of a released Grok worker too, so a worker that dies on the weekly limit blocks Grok for a week, and the usage gate names the cause (weekly limit or 402) in its reason (#2335).
