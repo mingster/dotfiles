@@ -194,6 +194,8 @@ class ShipRetry(unittest.TestCase):
         self.assertTrue(fw.auto_ship_pending(config, self.state, REPO, self.row))
         self.assertEqual(len(scan(self.row, self.state, rc=refused)), 1)
         self.assertFalse(fw.auto_ship_pending(config, self.state, REPO, self.row))
+        self.state['issue_scan_ship'][REPO][self.row['headRefOid']] = True  # recorded before #2346: already tried
+        self.assertFalse(fw.auto_ship_pending(config, self.state, REPO, self.row))
 
     def test_a_head_recorded_before_this_change_is_adopted_then_retries_on_change(self):
         self.state['issue_scan_ship'][REPO][self.row['headRefOid']] = True
