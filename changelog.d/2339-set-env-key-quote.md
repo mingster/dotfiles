@@ -1,0 +1,1 @@
+`script/set-env-key.py` gains `--quote` to wrap an unquoted multi-word env value in POSIX single quotes in place without printing any value, and hardens `atomic_write` error handling and permission preservation (#2339).
