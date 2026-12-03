@@ -25,6 +25,22 @@ B
 }
 run() { out=$(bash "$SCRIPT" "$@" 2>&1); rc=$?; }
 
+# Stub gh (#2334): every body closes an issue, so the acceptance check always reads it. An issue
+# lookup prints $TMP/issue-<n>.md for the body (empty when absent), and fails when $TMP/gh-fail exists.
+mkdir "$TMP/bin"
+cat >"$TMP/bin/gh" <<EOS
+#!/usr/bin/env bash
+echo "\$*" >>"$TMP/gh.args"
+[ -e "$TMP/gh-fail" ] && { echo "HTTP 502" >&2; exit 1; }
+n=\${2##*/}
+case "\$*" in
+  *".body"*) [ -f "$TMP/issue-\$n.md" ] && cat "$TMP/issue-\$n.md"; exit 0 ;;
+  *) echo "\$n" ;;
+esac
+EOS
+chmod +x "$TMP/bin/gh"
+PATH="$TMP/bin:$PATH"
+
 good >"$TMP/good.md"
 run "$TMP/good.md"
 [ "$rc" -eq 0 ] && ok "a full body passes" || bad "full body (rc=$rc, $out)"
@@ -51,16 +67,13 @@ run --issue '#6' "$TMP/good.md"
 run --issue abc "$TMP/good.md"
 [ "$rc" -eq 2 ] && ok "a non numeric --issue is a usage error" || bad "abc (rc=$rc)"
 
-mkdir "$TMP/bin"
-printf '#!/usr/bin/env bash\necho "$*" >"%s/gh.args"; echo "${2##*/}"\n' "$TMP" >"$TMP/bin/gh"
-chmod +x "$TMP/bin/gh"
-PATH="$TMP/bin:$PATH"
 # --title runs check-pr-body-issues.sh (#1688): a body that skips a title issue fails.
 run --title "fix: thing (#5)" "$TMP/good.md"
 [ "$rc" -eq 0 ] && ok "--title whose issue the body closes passes" || bad "title pass (rc=$rc, $out)"
 run --title "fix: thing (#5) (#7)" "$TMP/good.md"
 if [ "$rc" -eq 1 ] && grep -qF "#7" <<<"$out"; then ok "--title naming an issue the body skips is refused"; else bad "title skip (rc=$rc, $out)"; fi
 
+: >"$TMP/gh.args"
 run --title "fix: thing (#5)" --repo o/r "$TMP/good.md"
 if [ "$rc" -eq 0 ] && grep -qF "repos/o/r/issues/5" "$TMP/gh.args"; then ok "--repo is passed to the issue lookup"; else bad "--repo (rc=$rc, $(cat "$TMP/gh.args"))"; fi
 
@@ -116,6 +129,67 @@ run --repo-dir "$TMP/repo" "$TMP/good.md"
 if [ "$rc" -eq 1 ] && grep -qF "Readers:" <<<"$out"; then ok "--repo-dir without --diff reads the target checkout's branch diff"; else bad "repo-dir diff (rc=$rc, $out)"; fi
 run --repo-dir "$TMP/nowhere" "$TMP/good.md"
 [ "$rc" -eq 2 ] && ok "a missing --repo-dir is a usage error" || bad "repo-dir missing (rc=$rc)"
+
+# #2334: each acceptance box of the linked issue needs its own ## Self-check list entry.
+cat >"$TMP/issue-5.md" <<'I'
+## Problem
+text
+
+## Acceptance
+- [ ] `script/check-pr-body.sh` refuses a missing box, naming it.
+- [x] The changelog fragment is added.
+
+```
+- [ ] fenced box is not acceptance
+```
+
+## Out of scope
+- [ ] not an acceptance box
+I
+self() { { good | sed '/^## Self-check/,$d'; echo '## Self-check'; cat; } >"$TMP/sc.md"; }
+printf -- '- nothing about boxes\n$ x\ny\n' | self
+run "$TMP/sc.md"
+if [ "$rc" -eq 1 ] && grep -qF 'acceptance lines of #5' <<<"$out" && grep -qF -- '- `script/check-pr-body.sh` refuses a missing box, naming it.' <<<"$out" \
+  && grep -qF -- '- The changelog fragment is added.' <<<"$out" && ! grep -q 'fenced box\|not an acceptance' <<<"$out"; then
+  ok "both missing boxes are refused and named, fenced and other-section boxes are not"; else bad "missing both (rc=$rc, $out)"; fi
+printf -- '- script/check-pr-body.sh refuses a missing box: ok\n$ x\ny\n' | self
+run "$TMP/sc.md"
+if [ "$rc" -eq 1 ] && grep -qF 'The changelog fragment' <<<"$out" && ! grep -qF 'refuses a missing box' <<<"$out"; then ok "one missing box is refused alone"; else bad "one missing (rc=$rc, $out)"; fi
+printf -- '- [x] **`script/check-pr-body.sh`** refuses a missing box! (tested)\n1. The changelog\n   fragment is added: changelog.d/x.md\n\n$ x\ny\n' | self
+run "$TMP/sc.md"
+[ "$rc" -eq 0 ] && ok "all boxes matched through markup, punctuation and a wrapped continuation line" || bad "all matched (rc=$rc, $out)"
+printf -- '- script/check-pr-body.sh refuses a missing box and the changelog fragment is added\n$ x\ny\n' | self
+run "$TMP/sc.md"
+[ "$rc" -eq 1 ] && ok "one entry holding every box prefix satisfies only one box" || bad "single entry (rc=$rc, $out)"
+printf -- '```\n- script/check-pr-body.sh refuses a missing box\n- the changelog fragment is added\n```\n$ x\ny\n' | self
+{ cat "$TMP/sc.md"; printf '\n## Readers\n- script/check-pr-body.sh refuses a missing box\n- the changelog fragment is added\n'; } >"$TMP/sc2.md"
+run "$TMP/sc2.md"
+[ "$rc" -eq 1 ] && ok "bullets inside a fence or outside ## Self-check do not count" || bad "fenced/outside (rc=$rc, $out)"
+printf '## Acceptance\n- [ ] the gate refuses bad bodies\n- [ ] the gate refuses bad titles\n' >"$TMP/issue-5.md"
+printf -- '- the gate refuses bad bodies and titles\n$ x\ny\n' | self
+run "$TMP/sc.md"
+[ "$rc" -eq 1 ] && ok "two boxes with the same 4-word prefix need two entries" || bad "dup one entry (rc=$rc, $out)"
+printf -- '- the gate refuses bad: bodies\n- the gate refuses bad: titles\n$ x\ny\n' | self
+run "$TMP/sc.md"
+[ "$rc" -eq 0 ] && ok "two boxes with the same 4-word prefix pass with two entries" || bad "dup two entries (rc=$rc, $out)"
+printf '## Acceptance\n- [ ] alpha beta\n- [ ] alpha beta gamma delta\n' >"$TMP/issue-5.md"
+printf -- '- alpha beta gamma delta\n- alpha beta\n$ x\ny\n' | self
+run "$TMP/sc.md"
+[ "$rc" -eq 0 ] && ok "a shorter key does not starve a longer one" || bad "starve (rc=$rc, $out)"
+run --issue 5 "$TMP/good.md"
+if [ "$rc" -eq 1 ] && grep -qF 'alpha beta' <<<"$out"; then ok "--issue reads that issue's acceptance"; else bad "--issue acceptance (rc=$rc, $out)"; fi
+: >"$TMP/gh.args"
+sed 's/^Closes #5/Fixes o2\/r2#5/' "$TMP/good.md" >"$TMP/qual.md"
+run "$TMP/qual.md"
+if [ "$rc" -eq 1 ] && grep -qF 'repos/o2/r2/issues/5' "$TMP/gh.args"; then ok "a qualified directive reads that repo's issue"; else bad "qualified (rc=$rc, $(cat "$TMP/gh.args"))"; fi
+touch "$TMP/gh-fail"
+run "$TMP/good.md"
+if [ "$rc" -eq 1 ] && grep -qF 'cannot read issue #5 (gh api failed)' <<<"$out"; then ok "a failed issue lookup fails closed and names #5"; else bad "gh fail (rc=$rc, $out)"; fi
+grep -v '^Builder:' "$TMP/good.md" >"$TMP/nob2.md"
+: >"$TMP/gh.args"
+run "$TMP/nob2.md"
+if [ "$rc" -eq 1 ] && grep -qF "Builder:" <<<"$out" && [ ! -s "$TMP/gh.args" ]; then ok "pr-body-gate refuses before any gh call"; else bad "gate first (rc=$rc, $out)"; fi
+rm -f "$TMP/gh-fail" "$TMP/issue-5.md"
 
 run "$TMP/missing.md"
 [ "$rc" -eq 2 ] && ok "a missing file is a usage error" || bad "missing file (rc=$rc)"

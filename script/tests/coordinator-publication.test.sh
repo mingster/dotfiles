@@ -177,6 +177,7 @@ case "$cmd" in
     jq -s --arg b "${base:-}" --arg hn "${head_name:-}" --arg st "${state:-open}" \
       '[.[] | select((.state|ascii_downcase)==($st|ascii_downcase) and ($b=="" or .baseRefName==$b) and ($hn=="" or .headRefName==$hn)) | {number,url,headRefOid}]' \
       "$MF_GH_DIR"/pr-*.json 2>/dev/null || echo '[]' ;;
+  "api repos/"*/issues/*) echo "gh-api-host=${GH_HOST:-}" >> "$MF_GH_LOG"; exit 0 ;;  # check-pr-body.sh issue lookup (#2334): empty issue
   *) echo "fake gh: unsupported: $cmd" >&2; exit 1 ;;
 esac
 EOS
@@ -829,6 +830,8 @@ out=$(GH_HOST=enterprise.example.com pub feat-gh-host-pin); code=$?
 say "$code" "publishes with inherited GH_HOST when gh repo is host-qualified" "$out"
 grep -Fq -- '--repo github.com/example/repo' "$MF_GH_LOG" && ok "every gh call pins github.com in --repo" \
   || bad "gh log missing host-qualified repo: $(tr '\n' ' ' < "$MF_GH_LOG")"
+grep -Fxq "gh-api-host=github.com" "$MF_GH_LOG" && ! grep -Fq "gh-api-host=enterprise" "$MF_GH_LOG" && ok "the linked issue lookup runs with GH_HOST=github.com" \
+  || bad "issue lookup GH_HOST not pinned: $(tr "\n" " " < "$MF_GH_LOG")"
 
 good_body
 branch_plus='fix/issue+6676'

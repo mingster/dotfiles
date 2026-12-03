@@ -7,6 +7,7 @@
 # Required: ## Self-check with a command and a line of its output, a Builder: line, the issue closing
 # line (Closes #<n> when --issue is given), and no unchecked Acceptance box. With --title it also runs
 # check-pr-body-issues.sh (#1688): each issue number in the title must be closed or referred to in the body.
+# Then each acceptance box of the linked issue needs its own ## Self-check list entry; a failed issue read refuses (#2334).
 # --repo-dir <dir> names the target project checkout (default the current directory) for the diff and the Perf: rule.
 # Readers: rule (#1882): --diff <file>, else the target checkout's diff from its merge base with origin/HEAD
 # (or origin/main) to HEAD; outside a checkout the rule is off. --asked yes|no is passed on (no means the
@@ -43,15 +44,120 @@ if [ -z "$diff" ]; then
   fi
 fi
 
-if reason=$(python3 "$here/pr-body-gate.py" ${issue:+--issue "$issue"} ${diff:+--diff "$diff"} ${asked:+--asked "$asked"} ${branch:+--branch "$branch"} --repo-dir "$repo_dir" <"$file"); then
-  if [ -n "$title" ]; then
-    bash "$here/check-pr-body-issues.sh" --title "$title" --body-file "$file" ${repo:+--repo "$repo"} || {
-      echo "check-pr-body: refused: the body does not match the title's issues" >&2
-      exit 1
-    }
-  fi
-  exit 0
+if ! reason=$(python3 "$here/pr-body-gate.py" ${issue:+--issue "$issue"} ${diff:+--diff "$diff"} ${asked:+--asked "$asked"} ${branch:+--branch "$branch"} --repo-dir "$repo_dir" <"$file"); then
+  echo "check-pr-body: refused: $reason" >&2
+  echo "Fix the PR body, then open the PR. Sections: closing line, Builder: line, ## Self-check (command and output tail)." >&2
+  exit 1
 fi
-echo "check-pr-body: refused: $reason" >&2
-echo "Fix the PR body, then open the PR. Sections: closing line, Builder: line, ## Self-check (command and output tail)." >&2
-exit 1
+if [ -n "$title" ]; then
+  bash "$here/check-pr-body-issues.sh" --title "$title" --body-file "$file" ${repo:+--repo "$repo"} || {
+    echo "check-pr-body: refused: the body does not match the title's issues" >&2
+    exit 1
+  }
+fi
+
+# Linked issue acceptance (#2334): each "- [ ]" box under the issue's ## Acceptance needs its own
+# ## Self-check list entry holding the box's first 4 words. --issue names the issue, else the first
+# closes/fixes/resolves/refs directive in the body; with neither there is nothing to check.
+# "directive <body>" prints "<n> <owner/repo or nothing>"; "match <body> <n>" reads the issue from $ISSUE_BODY.
+acceptance_py=$(cat <<'PY'
+import os, re, sys
+
+FENCE = re.compile(r'^\s*```')
+DIRECTIVE = re.compile(r'(?i)\b(?:closes|closed|close|fixes|fixed|fix|resolves|resolved|resolve|refs)\s+'
+                       r'(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([0-9]+)\b')
+BOX = re.compile(r'^\s*[-*]\s+\[[ xX]\]\s+(.+)')
+ITEM = re.compile(r'^[ \t]?(?:[-*]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.+)')
+STRIP = '.,:;!?()[]{}"\'`*_'
+
+
+def section(text, heading):
+    """Lines of the first section whose ## heading matches, as (line, in_fence) pairs."""
+    out, inside, fence = [], False, False
+    for line in text.splitlines():
+        if not fence and line.startswith('## '):
+            if inside:
+                break
+            inside = bool(heading.match(line))
+            continue
+        if FENCE.match(line):
+            fence = not fence
+            continue
+        if inside:
+            out.append((line, fence))
+    return out
+
+
+def tokens(text):
+    return [t for t in (w.strip(STRIP).lower() for w in text.split()) if t]
+
+
+def entries(body):
+    found, cur = [], None
+    for line, fence in section(body, re.compile(r'^##\s+self-check\b', re.I)):
+        if fence:
+            continue
+        if cur is not None and line.strip() and (line.startswith('  ') or line.startswith('\t')):
+            cur.append(line)
+            continue
+        m = ITEM.match(line)
+        cur = [m.group(1)] if m else None
+        if cur is not None:
+            found.append(cur)
+    return [tokens(' '.join(e)) for e in found]
+
+
+def contains(seq, key):
+    return any(seq[i:i + len(key)] == key for i in range(len(seq) - len(key) + 1))
+
+
+def main():
+    mode, body = sys.argv[1], open(sys.argv[2]).read()
+    if mode == 'directive':
+        m = DIRECTIVE.search(body)
+        if m:
+            print(m.group(2), m.group(1) or '')
+        return 0
+    n, issue = sys.argv[3], os.environ.get('ISSUE_BODY', '')
+    heading = re.compile(r'^##\s+acceptance(\s+criteria)?\s*$', re.I)
+    boxes = [m.group(1).strip() for line, fence in section(issue, heading) if not fence
+             for m in [BOX.match(line)] if m]
+    keys = [tokens(b)[:4] for b in boxes]
+    ents = entries(body)
+    owner = {}  # entry index -> box index
+
+    def assign(b, seen):
+        for e, toks in enumerate(ents):
+            if e in seen or not contains(toks, keys[b]):
+                continue
+            seen.add(e)
+            if e not in owner or assign(owner[e], seen):
+                owner[e] = b
+                return True
+        return False
+
+    missing = [boxes[b] for b in range(len(boxes)) if keys[b] and not assign(b, set())]
+    if missing:
+        print(f'check-pr-body: refused: the ## Self-check has no entry for these acceptance lines of #{n}:', file=sys.stderr)
+        for box in missing:
+            print(f'  - {box}', file=sys.stderr)
+        return 1
+    return 0
+
+
+sys.exit(main())
+PY
+)
+link=""
+[ -n "$issue" ] || link=$(python3 -c "$acceptance_py" directive "$file")
+n=${issue:-${link%% *}}
+[ -n "$n" ] || exit 0
+link_repo=""
+[ -n "$issue" ] || link_repo=${link#* }
+api_repo=${repo:-${link_repo:-"{owner}/{repo}"}}
+issue_body=$(cd "$repo_dir" && gh api "repos/${api_repo}/issues/$n" --jq '.body // ""') || {
+  echo "check-pr-body: refused: cannot read issue #$n (gh api failed)" >&2
+  exit 1
+}
+ISSUE_BODY=$issue_body python3 -c "$acceptance_py" match "$file" "$n" || exit 1
+exit 0
