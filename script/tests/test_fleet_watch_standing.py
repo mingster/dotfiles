@@ -336,7 +336,7 @@ class StandingVerifier(unittest.TestCase):
         self.assertFalse(fw.standing_settings({})['enabled'])
         self.assertFalse(fw.standing_settings({'babysit': {'standing_verifier': {'enabled': True}}})['enabled'])
         cfg = fw.standing_settings({'babysit': {'standing_verifier': {'enabled': True, 'hosts': ['h'], 'max_prs': '3'}}})
-        self.assertEqual((cfg['enabled'], cfg['max_prs'], cfg['model']), (True, 3, 'gemini-4-argon-high'))
+        self.assertEqual((cfg['enabled'], cfg['max_prs'], cfg['model']), (True, 3, 'gemini-4-neon-high'))
 
     def test_remote_wake_that_never_happens_releases_on_the_environment_and_falls_back(self):
         state = {}

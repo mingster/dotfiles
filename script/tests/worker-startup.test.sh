@@ -1565,9 +1565,9 @@ if tier == "strong":
     strong = os.environ.get("PICK_STUB_STRONG", "opus")
     if strong == "opus":
         print("--agent claude --model opus --effort high")
-    elif strong == "argon":
-        print("--agent antigravity --model gemini-4-argon-high")
-    raise SystemExit(0 if strong in ("opus", "argon") else 3)
+    elif strong == "neon":
+        print("--agent antigravity --model gemini-4-neon-high")
+    raise SystemExit(0 if strong in ("opus", "neon") else 3)
 if mode == "cursor":
     print("--agent cursor --model grok-4.7-high")
     raise SystemExit(0)
@@ -1578,10 +1578,10 @@ if mode == "sonnet":
     print("--agent claude --model sonnet --effort medium")
     raise SystemExit(0)
 if mode == "antigravity":
-    print("--agent antigravity --model gemini-4-argon-medium")
+    print("--agent antigravity --model gemini-4-neon-medium")
     raise SystemExit(0)
 if mode == "sens-claude":
-    print("--agent claude --model sonnet --effort medium" if "--sensitive" in sys.argv else "--agent antigravity --model gemini-4-argon-medium")
+    print("--agent claude --model sonnet --effort medium" if "--sensitive" in sys.argv else "--agent antigravity --model gemini-4-neon-medium")
     raise SystemExit(0)
 if mode == "noagent":
     print("queue: no provider is free")
@@ -1648,7 +1648,7 @@ rm -f "$route_state/route-override.log"
 PICK_STUB_MODE=antigravity route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium --route-override "agy is down"
 [ "$route_ec" = 0 ] && ok || bad "route override should let claude through (ec=$route_ec) $(cat "$tmp/route.err")"
 grep -Fq 'agy is down' "$route_state/route-override.log" && ok || bad "route override should log a row"
-PICK_STUB_MODE=antigravity route_run "#5|fullstack-dev" antigravity gemini-4-argon-medium
+PICK_STUB_MODE=antigravity route_run "#5|fullstack-dev" antigravity gemini-4-neon-medium
 [ "$route_ec" = 0 ] && ok || bad "antigravity start passes when the pick is antigravity (ec=$route_ec) $(cat "$tmp/route.err")"
 PICK_STUB_MODE=noagent route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
 [ "$route_ec" = 0 ] && ok || bad "a pick with no agent line lets the start through (ec=$route_ec) $(cat "$tmp/route.err")"
@@ -1656,7 +1656,7 @@ PICK_STUB_MODE=antigravity route_run "#5|qa-sdet" claude claude-sonnet-5-5-mediu
 [ "$route_ec" = 0 ] && ok || bad "qa-sdet on claude passes (ec=$route_ec) $(cat "$tmp/route.err")"
 [ ! -s "$tmp/pick-stub.log" ] && ok || bad "qa-sdet start must not call pick ($(cat "$tmp/pick-stub.log"))"
 : >"$tmp/pick-stub.log"
-PICK_STUB_MODE=sonnet route_run "#5|elon" antigravity gemini-4-argon-medium
+PICK_STUB_MODE=sonnet route_run "#5|elon" antigravity gemini-4-neon-medium
 [ "$route_ec" = 0 ] && ok || bad "strong role must not hit the builder gate (ec=$route_ec) $(cat "$tmp/route.err")"
 grep -q '^elon$' "$tmp/pick-stub.log" && bad "strong role must not be asked to yield to claude" || ok
 
@@ -1895,10 +1895,10 @@ grep -Fxq 'fullstack-dev-strong strong' "$tmp/pick-stub.log" && ok || bad "stron
 grep -q 'worker-start' "$tmp/orca-route.log" && bad "refused strong start must not reach worker-start" || ok
 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-strong" claude opus
 [ "$route_ec" = 0 ] && ok || bad "fullstack-dev-strong on opus should start (ec=$route_ec) $(cat "$tmp/route.err")"
-PICK_STUB_MODE=sonnet PICK_STUB_STRONG=argon route_run "#7900|fullstack-dev-strong" antigravity gemini-4-argon-medium
-[ "$route_ec" -ne 0 ] && ok || bad "strong start on argon medium should be refused while argon high is allowed (ec=$route_ec)"
-PICK_STUB_MODE=sonnet PICK_STUB_STRONG=argon route_run "#7900|fullstack-dev-strong" antigravity gemini-4-argon-high
-[ "$route_ec" = 0 ] && ok || bad "strong start on argon high should start (ec=$route_ec) $(cat "$tmp/route.err")"
+PICK_STUB_MODE=sonnet PICK_STUB_STRONG=neon route_run "#7900|fullstack-dev-strong" antigravity gemini-4-neon-medium
+[ "$route_ec" -ne 0 ] && ok || bad "strong start on neon medium should be refused while neon high is allowed (ec=$route_ec)"
+PICK_STUB_MODE=sonnet PICK_STUB_STRONG=neon route_run "#7900|fullstack-dev-strong" antigravity gemini-4-neon-high
+[ "$route_ec" = 0 ] && ok || bad "strong start on neon high should start (ec=$route_ec) $(cat "$tmp/route.err")"
 PICK_STUB_MODE=sonnet PICK_STUB_STRONG=none route_run "#7900|fullstack-dev-strong" claude sonnet
 [ "$route_ec" = 0 ] && ok || bad "with no Strong model available a sonnet start is not refused (ec=$route_ec) $(cat "$tmp/route.err")"
 rm -f "$route_state/route-override.log"
@@ -1981,7 +1981,7 @@ case "$*" in
     printf '%s\n' "{\"ok\":true,\"result\":{\"worktree\":{\"path\":\"${AGY_WT:?}\"}}}"
     ;;
   *"orchestration worker-start"*)
-    printf '%s\n' '{"ok":true,"result":{"dispatchId":"ctx_agy","taskId":"task_agy","runId":"run_agy","state":"ready","agent":"antigravity","model":"gemini-4-argon-medium","terminal":"term_agy"}}'
+    printf '%s\n' '{"ok":true,"result":{"dispatchId":"ctx_agy","taskId":"task_agy","runId":"run_agy","state":"ready","agent":"antigravity","model":"gemini-4-neon-medium","terminal":"term_agy"}}'
     ;;
   *"orchestration worker-show"*)
     printf '%s\n' '{"ok":true,"result":{"dispatchId":"ctx_agy","state":"ready","liveness":"live","terminal":"term_agy"}}'
@@ -2018,7 +2018,7 @@ agy_run() { # <screen file> <stderr>
     PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
     AGY_WT="$wt_proof" AGY_SCREEN="$1" WORKER_STARTUP_AGY_WAIT=0 AGY_UNAVAILABLE_STATE="$tmp/agy-unavailable.json" \
     bash --noprofile --norc "$script" --run run_agy --spec "$spec_file" --title "#1|fullstack-dev" \
-    --agent antigravity --model gemini-4-argon-medium \
+    --agent antigravity --model gemini-4-neon-medium \
     --from term_coord --name nagy --repo "path:$clean" >"$tmp/agy.out" 2>"$2"
   agy_ec=$?
   set -e
@@ -2102,7 +2102,7 @@ agyx_local() { # <title> [state file] (env WORKER_STARTUP_AGY_SIGNIN=exit unless
     AGY_WT="$wt_proof" AGY_SCREEN="$tmp/agy-login.txt" WORKER_STARTUP_AGY_WAIT=0 \
     AGY_UNAVAILABLE_STATE="${2:-$tmp/agyx-state.json}" \
     bash --noprofile --norc "$script" --run run_agy --spec "$agyx_spec" --title "$1" \
-    --agent antigravity --model gemini-4-argon-medium \
+    --agent antigravity --model gemini-4-neon-medium \
     --from term_coord --name nagyx --repo "path:$clean" >"$tmp/agyx.out" 2>"$tmp/agyx.err"
   agyx_ec=$?
   set -e
@@ -2177,7 +2177,7 @@ agyx_remote() {
     AGY_WT="$wt_proof" AGY_SCREEN="$tmp/agy-login.txt" WORKER_STARTUP_AGY_WAIT=0 AGY_UNAVAILABLE_STATE="$tmp/agyx-state.json" \
     AGY_REMOTE_RELEASE_FAIL="${AGY_REMOTE_RELEASE_FAIL:-}" GH_LABELS="$GH_LABELS" \
     bash --noprofile --norc "$helper_dir/worker-startup.sh" --run run_agy --spec "$agyx_spec" --title "#7952|fullstack-dev" --agent antigravity \
-    --model gemini-4-argon-medium --from term_coord --on agy-box --worktree-path /abs/wt >"$tmp/agyx.out" 2>"$tmp/agyx.err"
+    --model gemini-4-neon-medium --from term_coord --on agy-box --worktree-path /abs/wt >"$tmp/agyx.out" 2>"$tmp/agyx.err"
   agyx_ec=$?
   set -e
 }
@@ -2216,7 +2216,7 @@ agyv_run() { # <title> <screen file> (env AGYV_PREMARK=1 marks agy-box first)
     FLEET_PULL_CONFIG="$tmp/fleet-agyx.json" FLEET_WATCH_CONFIG="$tmp/no-agy-fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
     AGY_WT="$wt_proof" AGY_SCREEN="$2" WORKER_STARTUP_AGY_WAIT=0 AGY_UNAVAILABLE_STATE="$tmp/agyv-state.json" GH_LABELS= \
     bash --noprofile --norc "$helper_dir/worker-startup.sh" --run run_agy --spec "$agyv_spec" --title "$1" --agent antigravity \
-    --model gemini-4-argon-medium --from term_coord --on agy-box --worktree-path /abs/wt >"$tmp/agyv.out" 2>"$tmp/agyv.err"
+    --model gemini-4-neon-medium --from term_coord --on agy-box --worktree-path /abs/wt >"$tmp/agyv.out" 2>"$tmp/agyv.err"
   agyv_ec=$?
   set -e
 }
@@ -2814,7 +2814,7 @@ with patch.object(fw, 'rpc', side_effect=fake_rpc), patch.object(fw, 'pr_base_re
     probes = (
         ('sensitive', fw.build_issue_start_command(config, REPO, dict(issue_row(21, 'x'), title='Fix the payments ledger rounding'), None, None)),
         ('plain', fw.build_issue_start_command(config, REPO, issue_row(22, 'x'), None, None)),
-        ('sensitive', fw.build_rework_start_command(dict(config, issue_scan=dict(config['issue_scan'], agent='antigravity', model='gemini-4-argon-medium')), REPO, spr, None, ('claude', 'claude-sonnet-5-5-medium', ''))),
+        ('sensitive', fw.build_rework_start_command(dict(config, issue_scan=dict(config['issue_scan'], agent='antigravity', model='gemini-4-neon-medium')), REPO, spr, None, ('claude', 'claude-sonnet-5-5-medium', ''))),
         ('sensitive', fw.build_babysit_command(config, REPO, spr, 'fix', 'claude', 'claude-sonnet-5-5-medium', None)),
         ('plain', fw.build_rework_start_command(config, REPO, dict(spr, title='t'))),
         ('plain', fw.build_babysit_command(config, REPO, dict(spr, title='t'), 'fix', 'claude', 'claude-sonnet-5-5-medium', None)),

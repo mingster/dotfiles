@@ -1,0 +1,1 @@
+The usage gate and routing now use Gemini 4 Neon in place of the retired Gemini 4 Argon: Neon labels map to the Pro pool, `strong_models` names `neon`, and presets, fleet-watch defaults and docs name `gemini-4-neon-*` (#2333).

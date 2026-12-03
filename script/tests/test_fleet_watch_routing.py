@@ -113,8 +113,8 @@ class FamilyCli(unittest.TestCase):
     def test_family_maps_model_by_prefix_regardless_of_agent(self):
         ug = _load('usage-gate.py')
         cases = [
-            ('fullstack-dev', 'gemini-4-argon', 'gemini'),
-            ('antigravity', 'gemini-4-argon-medium', 'gemini'),
+            ('fullstack-dev', 'gemini-4-neon', 'gemini'),
+            ('antigravity', 'gemini-4-neon-medium', 'gemini'),
             ('fullstack-dev', 'claude-sonnet-5-5-medium', 'claude'),
             ('no-such-agent', 'sonnet', 'claude'),
             ('no-such-agent', 'opus', 'claude'),
@@ -436,7 +436,7 @@ class Sticky(unittest.TestCase):
                     pr_fetch=lambda _repo, row=pr: [row],
                     start_worker=lambda command: starts.append(command) or 0,
                     pick=lambda role, avoid_family=None: picks.append((role, avoid_family)) or {
-                        'selected': {'provider': 'antigravity', 'model': 'gemini-4-argon-high', 'eligible': True},
+                        'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'eligible': True},
                     },
                     owner_check=lambda _pr: None,
                     now=now,
@@ -605,7 +605,7 @@ class GrokFallback(unittest.TestCase):
     """ADR 0003: a Grok verifier that fails or stalls gives that PR the next family. Fake starts, no waiting."""
 
     GROK = {'selected': {'provider': 'grok', 'model': 'grok-4.7', 'eligible': True}}
-    AGY = {'selected': {'provider': 'antigravity', 'model': 'gemini-4-argon-high', 'eligible': True}}
+    AGY = {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'eligible': True}}
 
     def run_pass(self, state, code=0, workers=(), numbers=(7,), reason='folder trust prompt'):
         starts, issues, released = [], [], []

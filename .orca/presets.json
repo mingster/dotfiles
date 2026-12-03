@@ -17,7 +17,7 @@
         },
         {
           "provider": "antigravity",
-          "model": "gemini-4-argon-medium"
+          "model": "gemini-4-neon-medium"
         }
       ]
     },
@@ -32,7 +32,7 @@
         },
         {
           "provider": "antigravity",
-          "model": "gemini-4-argon-high"
+          "model": "gemini-4-neon-high"
         }
       ]
     },
@@ -47,7 +47,7 @@
         },
         {
           "provider": "antigravity",
-          "model": "gemini-4-argon-high"
+          "model": "gemini-4-neon-high"
         }
       ]
     },
@@ -57,7 +57,7 @@
       "chain": [
         {
           "provider": "antigravity",
-          "model": "gemini-4-argon-medium"
+          "model": "gemini-4-neon-medium"
         },
         {
           "provider": "grok",
@@ -82,7 +82,7 @@
         },
         {
           "provider": "antigravity",
-          "model": "gemini-4-argon-medium"
+          "model": "gemini-4-neon-medium"
         }
       ]
     },
@@ -97,7 +97,7 @@
         },
         {
           "provider": "antigravity",
-          "model": "gemini-4-argon-high"
+          "model": "gemini-4-neon-high"
         },
         {
           "provider": "grok",
@@ -116,7 +116,7 @@
         },
         {
           "provider": "antigravity",
-          "model": "gemini-4-argon-medium"
+          "model": "gemini-4-neon-medium"
         }
       ]
     },
@@ -131,7 +131,7 @@
         },
         {
           "provider": "antigravity",
-          "model": "gemini-4-argon-medium"
+          "model": "gemini-4-neon-medium"
         }
       ]
     },
@@ -146,7 +146,7 @@
         },
         {
           "provider": "antigravity",
-          "model": "gemini-4-argon-medium"
+          "model": "gemini-4-neon-medium"
         }
       ]
     },
@@ -161,7 +161,7 @@
         },
         {
           "provider": "antigravity",
-          "model": "gemini-4-argon-high"
+          "model": "gemini-4-neon-high"
         },
         {
           "provider": "grok",
@@ -189,7 +189,7 @@
     },
     "fullstack-dev-debug": {
       "tier": "workhorse",
-      "description": "Takes over an Argon worktree stalled on bun run build or a CLI deploy step with hard environment or type errors (owner 2026-11-01)",
+      "description": "Takes over an Neon worktree stalled on bun run build or a CLI deploy step with hard environment or type errors (owner 2026-11-01)",
       "chain": [
         {
           "provider": "claude",
@@ -214,7 +214,7 @@
         },
         {
           "provider": "antigravity",
-          "model": "gemini-4-argon-high"
+          "model": "gemini-4-neon-high"
         }
       ]
     }

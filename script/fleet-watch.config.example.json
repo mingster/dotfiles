@@ -49,7 +49,7 @@
       "enabled": false,
       "hosts": [],
       "agent": "antigravity",
-      "model": "gemini-4-argon-high",
+      "model": "gemini-4-neon-high",
       "max_prs": 5,
       "wake_timeout_seconds": 90,
       "max_context_percent": 70

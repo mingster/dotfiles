@@ -208,7 +208,7 @@ class Hook(unittest.TestCase):
         self.assertEqual(checks, [[]])
 
     def test_antigravity_missing_named_pool_never_uses_exhausted_flash(self):
-        for model in ("gemini-4-argon-low", "claude-sonnet", "unknown-model"):
+        for model in ("gemini-4-neon-low", "claude-sonnet", "unknown-model"):
             with self.subTest(model=model):
                 out, checks = self.run_stubbed_pool_hook(
                     "orca orchestration worker-start --agent antigravity --model " + model,

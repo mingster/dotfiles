@@ -7,7 +7,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export FLEET_WATCH_LOG_PATH="$tmp/fleet-watch.log"
 mkdir -p "$tmp/launches"
-printf '{"dispatchId":"ctx_b1","agent":"antigravity","model":"gemini-4-argon"}\n' >"$tmp/launches/ctx_b1.json"
+printf '{"dispatchId":"ctx_b1","agent":"antigravity","model":"gemini-4-neon"}\n' >"$tmp/launches/ctx_b1.json"
 out=$(WORKER_STARTUP_STATE="$tmp" python3 - "$here/../fleet-watch.py" <<'PY'
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location('fw', sys.argv[1])
@@ -21,8 +21,8 @@ projected = [{'dispatchId': 'ctx_none', 'branch': 'feat/x', 'projection': {'prov
 other = [{'dispatchId': 'ctx_b1', 'branch': 'other', 'githubPullRequestNumber': 99}]
 checks = {
     'body line wins': fw.builder_pair(with_line, by_branch) == ('claude', 'claude-sonnet-5-5'),
-    'dispatch by branch': fw.builder_pair(nobody, by_branch) == ('antigravity', 'gemini-4-argon'),
-    'dispatch by pr number': fw.builder_pair(nobody, by_number) == ('antigravity', 'gemini-4-argon'),
+    'dispatch by branch': fw.builder_pair(nobody, by_branch) == ('antigravity', 'gemini-4-neon'),
+    'dispatch by pr number': fw.builder_pair(nobody, by_number) == ('antigravity', 'gemini-4-neon'),
     'dispatch projection': fw.builder_pair(nobody, projected) == ('grok', 'grok-4.7-high'),
     'no matching dispatch stays unknown': fw.builder_pair(nobody, other) is None,
     'no workers stays unknown': fw.builder_pair(nobody, []) is None,

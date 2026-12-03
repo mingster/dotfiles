@@ -9489,7 +9489,7 @@ def _default_notify_worker(terminal, text):
 
 
 STANDING_DEFAULTS = {
-    'enabled': False, 'hosts': [], 'agent': 'antigravity', 'model': 'gemini-4-argon-high',
+    'enabled': False, 'hosts': [], 'agent': 'antigravity', 'model': 'gemini-4-neon-high',
     'max_prs': 5, 'wake_timeout_seconds': 90, 'max_context_percent': 70, 'max_turns': 120,
 }
 STANDING_BUSY_RE = re.compile(r'[⠁-⣿]|\b(?:Running|Thinking)\b|esc to interrupt', re.I)

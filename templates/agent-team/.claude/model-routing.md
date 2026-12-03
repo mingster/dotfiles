@@ -10,7 +10,7 @@ Grok takes the Grok CLI (`--agent grok --model grok-4.7`): second for builders (
 
 | Builder family | Verifier families | Ranking | When all are blocked |
 | --- | --- | --- | --- |
-| Claude | Antigravity (`gemini-4-argon-high`), then Grok (`grok-4.7`) | Antigravity first. Grok only when Antigravity is blocked, no grok worker is live and the target host is in `grok_hosts` (owner 2026-11-28, #2051; ADR 0003 amendment). | A different Claude model, tagged `same-family-different-model`. |
+| Claude | Antigravity (`gemini-4-neon-high`), then Grok (`grok-4.7`) | Antigravity first. Grok only when Antigravity is blocked, no grok worker is live and the target host is in `grok_hosts` (owner 2026-11-28, #2051; ADR 0003 amendment). | A different Claude model, tagged `same-family-different-model`. |
 | Antigravity | Claude (`opus` high), then Grok, then Copilot | Claude first. Grok only when Claude is blocked, then Copilot. | Queue (`queue: true`, exit 3) until the earliest reset. |
 | Grok | Claude, then Copilot | None. | Queue until Claude resets. Never Grok. |
 
@@ -22,13 +22,13 @@ User rule (2026-11-09): units that change only docs, or one small script (about 
 
 ## Coordinator effort (user 2026-11-03)
 
-Claude (`--agent claude --model opus --effort medium`) is the default for the coordinator; Antigravity `gemini-4-argon-medium` (`--agent antigravity --model gemini-4-argon-medium`) is the fallback. Provider, host and usage caps still apply. Verify the effective model and effort of a running session separately from saved presets.
+Claude (`--agent claude --model opus --effort medium`) is the default for the coordinator; Antigravity `gemini-4-neon-medium` (`--agent antigravity --model gemini-4-neon-medium`) is the fallback. Provider, host and usage caps still apply. Verify the effective model and effort of a running session separately from saved presets.
 
 ## Tiers
 
 | Tier | Use it for | Roles |
 | --- | --- | --- |
-| Strong reasoning | Ambiguous decisions, specs, security, financial and PR review | elon (Claude Opus medium default; `gemini-4-argon-medium` fallback), architect-pm, secops-finops, qa-sdet |
+| Strong reasoning | Ambiguous decisions, specs, security, financial and PR review | elon (Claude Opus medium default; `gemini-4-neon-medium` fallback), architect-pm, secops-finops, qa-sdet |
 | Workhorse | Implementation, coordination, QA, release, support, drafts | fullstack-dev, release-manager, sales-marketing, support-csm |
 | Light | Clerical subtasks (formatting, extraction, changelog fragment lines), docs only units, and small scripts | none by default, chosen per task |
 
@@ -37,7 +37,7 @@ A session is plain Claude Code until the user calls the agent team with `/elon`,
 
 Raise one assignment a tier, never the whole role, when it touches money, auth, tenancy or production, or after two failed attempts at a hard diagnosis (for example the qa-sdet review of a payment PR runs at Strong). Record the reason in the task; a higher tier grants no extra strike.
 
-Complex units go Strong (#1396). A unit is complex when its issue carries `size:L`, or when the start uses the `fullstack-dev-strong` preset or `--tier strong`. A complex `fullstack-dev` or `release-manager` start takes the Strong model of the chosen provider: `python3 ~/dotfiles/script/usage-gate.py pick --role <role> --tier strong` returns `--agent claude --model opus --effort high`, then `--agent antigravity --model gemini-4-argon-high`, never Grok, and queues when both are blocked. `worker-startup.sh` refuses a Workhorse or Light model on a complex builder start while a Strong model is allowed, unless `--route-override REASON` is passed. fleet-watch routes `size:L` (and `role:ops` with `size:L`) this way. Rework: the first rework round of an unsized PR stays Workhorse; Strong applies from the second round, or from round 1 when the PR or its closing issue is `size:L`. `pr-review.sh` gives Strong review to a PR when `size:L` is on it or on its closing issue. Simpler units keep their tier (Workhorse, or Light for `size:S`), and within a priority fleet-watch starts `size:S`, then unsized, then `size:L`.
+Complex units go Strong (#1396). A unit is complex when its issue carries `size:L`, or when the start uses the `fullstack-dev-strong` preset or `--tier strong`. A complex `fullstack-dev` or `release-manager` start takes the Strong model of the chosen provider: `python3 ~/dotfiles/script/usage-gate.py pick --role <role> --tier strong` returns `--agent claude --model opus --effort high`, then `--agent antigravity --model gemini-4-neon-high`, never Grok, and queues when both are blocked. `worker-startup.sh` refuses a Workhorse or Light model on a complex builder start while a Strong model is allowed, unless `--route-override REASON` is passed. fleet-watch routes `size:L` (and `role:ops` with `size:L`) this way. Rework: the first rework round of an unsized PR stays Workhorse; Strong applies from the second round, or from round 1 when the PR or its closing issue is `size:L`. `pr-review.sh` gives Strong review to a PR when `size:L` is on it or on its closing issue. Simpler units keep their tier (Workhorse, or Light for `size:S`), and within a priority fleet-watch starts `size:S`, then unsized, then `size:L`.
 
 ## Default provider by role
 
@@ -45,13 +45,13 @@ Fallback begins at the provider after the role's default.
 
 | Role | Default provider | Flags |
 | --- | --- | --- |
-| elon | Claude, then Antigravity Argon | `--agent claude --model opus --effort medium` by default; fallback `--agent antigravity --model gemini-4-argon-medium` (`~/.orca/presets.json`). |
-| fullstack-dev | Antigravity Argon, then Grok `grok-4.7`, then Claude Sonnet | `--agent antigravity --model gemini-4-argon-medium` (before merge, audit the file list and the i18n keys); then `--agent grok --model grok-4.7`; then `--agent claude --model sonnet --effort medium` (`--sensitive` puts Claude first, owner 2026-11-29). `usage-gate.py pick` enforces this order. The preset chain in `~/.orca/presets.json` matches it. |
-| qa-sdet | Independent family from the verifier table | `usage-gate.py pick --role qa-sdet --avoid-family <author family>` applies the verifier table above, respecting provider and host caps. A Claude-built PR gets Antigravity first (`--agent antigravity --model gemini-4-argon-high`), then Grok when Antigravity is blocked and a Grok slot is free (owner 2026-11-28, #2051), then Copilot (`copilot.models`, owner 2026-12-02, #2300). An Antigravity-built PR gets Claude (`--agent claude --model opus --effort high`), then Grok when Claude is blocked, then Copilot. A Grok-built PR gets Claude, then Copilot. When Antigravity, Grok and Copilot are all blocked for a Claude-built PR, a different Claude model is tagged `same-family-different-model`; for the other two builders the pick queues. Never the same agent and model. Opus is not mandatory for ordinary QA; extra Strong review follows the user rule below. |
+| elon | Claude, then Antigravity Neon | `--agent claude --model opus --effort medium` by default; fallback `--agent antigravity --model gemini-4-neon-medium` (`~/.orca/presets.json`). |
+| fullstack-dev | Antigravity Neon, then Grok `grok-4.7`, then Claude Sonnet | `--agent antigravity --model gemini-4-neon-medium` (before merge, audit the file list and the i18n keys); then `--agent grok --model grok-4.7`; then `--agent claude --model sonnet --effort medium` (`--sensitive` puts Claude first, owner 2026-11-29). `usage-gate.py pick` enforces this order. The preset chain in `~/.orca/presets.json` matches it. |
+| qa-sdet | Independent family from the verifier table | `usage-gate.py pick --role qa-sdet --avoid-family <author family>` applies the verifier table above, respecting provider and host caps. A Claude-built PR gets Antigravity first (`--agent antigravity --model gemini-4-neon-high`), then Grok when Antigravity is blocked and a Grok slot is free (owner 2026-11-28, #2051), then Copilot (`copilot.models`, owner 2026-12-02, #2300). An Antigravity-built PR gets Claude (`--agent claude --model opus --effort high`), then Grok when Claude is blocked, then Copilot. A Grok-built PR gets Claude, then Copilot. When Antigravity, Grok and Copilot are all blocked for a Claude-built PR, a different Claude model is tagged `same-family-different-model`; for the other two builders the pick queues. Never the same agent and model. Opus is not mandatory for ordinary QA; extra Strong review follows the user rule below. |
 | light (`fullstack-dev-small` and any role whose tier is light) | Antigravity Flash, then Grok `grok-4.7`, then Claude Haiku | `--agent antigravity --model gemini-3.8-flash-medium` when Antigravity is allowed; then `--agent grok --model grok-4.7`; then `--agent claude --model haiku` (`--sensitive` puts Claude first, owner 2026-11-29). |
-| every other role | Claude, then Antigravity | The Claude column for the role's tier, then Antigravity. `elon`, `architect-pm` and `secops-finops` never take Grok. A grill, root cause analysis or audit worker passes `--avoid-family <coordinator family>`, which gives `--agent antigravity --model gemini-4-argon-high` when `elon` runs on Claude. |
+| every other role | Claude, then Antigravity | The Claude column for the role's tier, then Antigravity. `elon`, `architect-pm` and `secops-finops` never take Grok. A grill, root cause analysis or audit worker passes `--avoid-family <coordinator family>`, which gives `--agent antigravity --model gemini-4-neon-high` when `elon` runs on Claude. |
 
-Different family review: qa-sdet uses a model family different from the one fullstack-dev used on the same PR when another family has quota. When a Claude author has no Antigravity, Grok or Copilot quota, a different Claude model verifies and the Verdict is tagged `same-family-different-model`; an Antigravity or Grok author waits for the reset instead. Never the same agent and model. Select an available permitted independent family. User rule 2026-10-31: extra Strong / Claude Opus cross review is required only for issues involving money transactions (including payments, wallet movements and ledger postings), or when the coordinator or the human user explicitly requests it for that issue. Record an explicit request and its reason on the issue or PR. Auth, schema, tenant isolation, gate scripts, diff size, uncertainty and a model fallback do not automatically require this extra review. Ordinary independent QA and exact-head Checks remain required; when both pass, the lead proceeds without waiting for an extra Strong review outside those two cases. Independent review follows the verifier table: a Claude author gets Antigravity (`gemini-4-argon-high`) first, then Grok when a Grok slot is free, then Copilot, then a different Claude model; a Gemini author gets Claude (Grok, then Copilot when Claude is blocked); a Grok author gets Claude, then Copilot. Role fallback chains: `~/.orca/presets.json`.
+Different family review: qa-sdet uses a model family different from the one fullstack-dev used on the same PR when another family has quota. When a Claude author has no Antigravity, Grok or Copilot quota, a different Claude model verifies and the Verdict is tagged `same-family-different-model`; an Antigravity or Grok author waits for the reset instead. Never the same agent and model. Select an available permitted independent family. User rule 2026-10-31: extra Strong / Claude Opus cross review is required only for issues involving money transactions (including payments, wallet movements and ledger postings), or when the coordinator or the human user explicitly requests it for that issue. Record an explicit request and its reason on the issue or PR. Auth, schema, tenant isolation, gate scripts, diff size, uncertainty and a model fallback do not automatically require this extra review. Ordinary independent QA and exact-head Checks remain required; when both pass, the lead proceeds without waiting for an extra Strong review outside those two cases. Independent review follows the verifier table: a Claude author gets Antigravity (`gemini-4-neon-high`) first, then Grok when a Grok slot is free, then Copilot, then a different Claude model; a Gemini author gets Claude (Grok, then Copilot when Claude is blocked); a Grok author gets Claude, then Copilot. Role fallback chains: `~/.orca/presets.json`.
 
 ## Worker flags by provider
 
@@ -61,31 +61,31 @@ The user's standing choice: pass these on every `worker-start`. Ids checked 2026
 
 | Tier | Claude | Antigravity |
 | --- | --- | --- |
-| Strong | `--agent claude --model opus --effort high` | `--agent antigravity --model gemini-4-argon-high` |
-| Workhorse | `--agent claude --model sonnet --effort medium` | `--agent antigravity --model gemini-4-argon-medium` |
+| Strong | `--agent claude --model opus --effort high` | `--agent antigravity --model gemini-4-neon-high` |
+| Workhorse | `--agent claude --model sonnet --effort medium` | `--agent antigravity --model gemini-4-neon-medium` |
 | Light | `--agent claude --model haiku` | `--agent antigravity --model gemini-3.8-flash-medium` |
 
 Light order: Antigravity `gemini-3.8-flash-medium`, then Grok `grok-4.7`, then Claude `haiku` (`--sensitive` puts Claude first, owner 2026-11-29).
 
 - Antigravity puts the effort in the model id: pass no `--effort`.
-- Antigravity runs `gemini-4-argon` (Gemini family), so it is a different family from a Claude author. Verifier: `--agent antigravity --model gemini-4-argon-high`.
+- Antigravity runs `gemini-4-neon` (Gemini family), so it is a different family from a Claude author. Verifier: `--agent antigravity --model gemini-4-neon-high`.
 - After each start, compare `launch.requested` with `launch.effective` in the receipt and report the effective model.
 
-## Argon builds, Claude debugs (user 2026-11-01)
+## Neon builds, Claude debugs (user 2026-11-01)
 
-- Gemini 4 Argon (`--agent antigravity --model gemini-4-argon-high` or `-medium`) takes broad, multi step Worktree jobs: high throughput work, multimodal input (video, images, large documents), and wide generation of base code and unit tests.
-- Claude (Opus 5.5 for hard cases, Sonnet 5.5 otherwise) takes fine terminal debugging. When Argon has pushed code but the project stalls at `bun run build` or a CLI deploy step with hard environment or type errors, hand that same worktree to a Claude worker to fix it.
-- Handoff: Argon commits and reports the failing command and its output; the Claude worker starts in the same worktree, fixes only what blocks the build or deploy, and does not rewrite Argon's feature code.
+- Gemini 4 Neon (`--agent antigravity --model gemini-4-neon-high` or `-medium`) takes broad, multi step Worktree jobs: high throughput work, multimodal input (video, images, large documents), and wide generation of base code and unit tests.
+- Claude (Opus 5.5 for hard cases, Sonnet 5.5 otherwise) takes fine terminal debugging. When Neon has pushed code but the project stalls at `bun run build` or a CLI deploy step with hard environment or type errors, hand that same worktree to a Claude worker to fix it.
+- Handoff: Neon commits and reports the failing command and its output; the Claude worker starts in the same worktree, fixes only what blocks the build or deploy, and does not rewrite Neon's feature code.
 - Debug handoff preset: `fullstack-dev-debug` (Claude `sonnet` high, then `opus` high).
-- Verifier: never the author's family. Use the first provider whose model family differs from the author (Argon author: Claude, then Grok when Claude is blocked; Claude author: Argon, then Grok when Argon is blocked and a Grok slot is free, then Copilot, then a different Claude model; Grok author: Claude, then Copilot). Argon is the Gemini family, so it counts as cross family for a Claude author. If none is available, report gate blocked.
+- Verifier: never the author's family. Use the first provider whose model family differs from the author (Neon author: Claude, then Grok when Claude is blocked; Claude author: Neon, then Grok when Neon is blocked and a Grok slot is free, then Copilot, then a different Claude model; Grok author: Claude, then Copilot). Neon is the Gemini family, so it counts as cross family for a Claude author. If none is available, report gate blocked.
 - Grok authored PRs go to a Claude verifier, then Copilot (`usage-gate.py pick --avoid-family grok`).
-- Argon workers still get the file list and i18n key audit before merge (see below).
+- Neon workers still get the file list and i18n key audit before merge (see below).
 
 ## Saving quota (user 2026-10-09)
 
 - Small and mechanical units (copy, text substitutions, one-file fixes) take the Light tier chain; the worker then sends `worker_done` like any other.
-- Docs, translation, deploys and Playground walkthroughs start on `--agent antigravity --model gemini-4-argon-high` (the usage gate reads Antigravity per model pool, Claude and Gemini: check with `--provider antigravity --model <id>`), which keeps Claude for code. Before merge, audit a Gemini worker's file list and new i18n keys: it reformats files and copies English into tw and jp.
-- Sales (user 2026-10-15): sales-marketing stays on Claude Sonnet for Traditional Chinese copy, outreach, pricing strategy and data analysis. Market research, competitor price comparison and Taiwan merchant lookups go to `--agent antigravity --model gemini-4-argon-high` (Google search grounding; spares Claude quota). Gemini must give a source URL for every number and merchant fact; sales-marketing spot checks them before any decision, and a fact without a source is not used.
+- Docs, translation, deploys and Playground walkthroughs start on `--agent antigravity --model gemini-4-neon-high` (the usage gate reads Antigravity per model pool, Claude and Gemini: check with `--provider antigravity --model <id>`), which keeps Claude for code. Before merge, audit a Gemini worker's file list and new i18n keys: it reformats files and copies English into tw and jp.
+- Sales (user 2026-10-15): sales-marketing stays on Claude Sonnet for Traditional Chinese copy, outreach, pricing strategy and data analysis. Market research, competitor price comparison and Taiwan merchant lookups go to `--agent antigravity --model gemini-4-neon-high` (Google search grounding; spares Claude quota). Gemini must give a source URL for every number and merchant fact; sales-marketing spot checks them before any decision, and a fact without a source is not used.
 - Antigravity's Claude models have their own quota that can run out for days. On a quota message in the startup screen, fall back to the next provider; do not retry.
 
 ## Role files and worker launch

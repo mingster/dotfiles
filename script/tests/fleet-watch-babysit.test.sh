@@ -779,7 +779,7 @@ python3 - "$BABYSIT_GH_DIR/owner/app.json" "$HEAD_D" <<'PY'
 import json, sys
 path, head = sys.argv[1:]
 rows = json.load(open(path, encoding="utf-8"))
-rows[0]["comments"] = [{"body": "Review: FAIL head=%s model=gemini-4-argon-high\n" % head, "createdAt": "2026-11-25T03:07:20Z"}]
+rows[0]["comments"] = [{"body": "Review: FAIL head=%s model=gemini-4-neon-high\n" % head, "createdAt": "2026-11-25T03:07:20Z"}]
 json.dump(rows, open(path, "w", encoding="utf-8"))
 PY
 echo '{}' > "$tmp/state-reviewfail.json"
@@ -861,7 +861,7 @@ def make_pr(number=11321, labels=()):
     return {
         "number": number, "state": "OPEN", "isDraft": False, "headRefOid": head,
         "headRefName": "feature/pr-%d" % number,
-        "body": "Why\n\n## Self-check\n$ bash script/checks-local.sh\nexit 0\n\nBuilder: agent=antigravity model=gemini-4-argon-high\n",
+        "body": "Why\n\n## Self-check\n$ bash script/checks-local.sh\nexit 0\n\nBuilder: agent=antigravity model=gemini-4-neon-high\n",
         "files": [{"path": "script/fleet-watch.py"}],
         "labels": [{"name": name} for name in labels],
         "comments": [{"body": "Review: PASS head=%s\n" % head}],

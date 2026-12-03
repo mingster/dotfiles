@@ -23,7 +23,7 @@ PS
 assert_count 'busy process fixture' 2 "$fixture"
 assert_count 'empty input' 0 ''
 assert_count 'Claude CLI' 1 'claude --dangerously-skip-permissions'
-assert_count 'Antigravity CLI' 1 'agy --dangerously-skip-permissions --model gemini-4-argon-medium'
+assert_count 'Antigravity CLI' 1 'agy --dangerously-skip-permissions --model gemini-4-neon-medium'
 assert_count 'Grok CLI bare' 1 'grok --yolo'
 assert_count 'Grok CLI by path' 1 '/Users/u/.grok/bin/grok chat'
 assert_count 'Grok mixed with Claude' 3 $'grok --yolo\n/Users/u/.grok/bin/grok chat\nclaude --x'

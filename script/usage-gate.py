@@ -48,7 +48,7 @@ If the real source cannot supply a fresh reading, never infer zero usage or a st
 ceiling verdict. The reserve holds weekly percentage points per running worker (strong
 models 2, others 1; --reserve N sets a flat value); --ceiling N overrides every
 provider's configured ceiling. Cursor uses its provider billing cycle when verifiable;
-Antigravity uses separate Flash, Pro/Argon and Claude provider model pools.
+Antigravity uses separate Flash, Pro/Neon and Claude provider model pools.
 """
 import argparse, re, json, math, os, shutil, socket, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
@@ -500,7 +500,7 @@ def antigravity_pool(model):
     if model.startswith("gemini-"):
         if "flash" in model.split("-"):
             return "gemini-flash"
-        if set(model.split("-")) & {"argon", "pro"}:
+        if set(model.split("-")) & {"neon", "pro"}:
             return "gemini-pro"
     return None
 
@@ -552,7 +552,7 @@ def parse_quota_banner(text, now):
         return None
     days, hours, minutes = (int(g or 0) for g in match.groups())
     window = text[max(0, match.start() - 300):match.end()].lower()
-    named = re.search(r"\b(?:claude|gpt-oss|gemini)[\w.-]*(?:\s+(?:[\d.]+|flash|argon|pro))*", window)
+    named = re.search(r"\b(?:claude|gpt-oss|gemini)[\w.-]*(?:\s+(?:[\d.]+|flash|neon|pro))*", window)
     pool = antigravity_pool(named.group()) if named else None
     if pool is None:
         return None
@@ -1756,7 +1756,7 @@ def main(argv=None):
     ap.add_argument("--model", help="Antigravity model id (pool), or Cursor model checked against included usage")
     ap.add_argument("--role")
     ap.add_argument("--tier", choices=["strong"],
-                    help="a complex (size:L) unit: walk the Strong chain, opus high then gemini-4-argon-high, never Grok")
+                    help="a complex (size:L) unit: walk the Strong chain, opus high then gemini-4-neon-high, never Grok")
     ap.add_argument("--sensitive", action="store_true",
                     help="a sensitive builder unit (payments, wallet, ledger, auth, permissions, schema, or two Antigravity failures): put Claude first")
     ap.add_argument("--avoid-family", choices=["claude", "gpt", "gemini", "composer", "grok"])
