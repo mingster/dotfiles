@@ -81,7 +81,7 @@ if python3 - "$PROJ/.orca/presets.project.json" <<'PY'
 import json, sys
 roles = json.load(open(sys.argv[1]))["roles"]
 assert roles["elon"] == {"provider": "claude", "model": "claude-opus-5-5", "effort": "high"}, roles
-assert roles["qa-sdet"] == {"provider": "antigravity", "model": "gemini-4-neon-high"}, roles
+assert roles["qa-sdet"] == {"provider": "antigravity", "model": "gemini-4-argon-high"}, roles
 assert "fullstack-dev" not in roles, roles
 PY
 then
