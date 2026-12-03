@@ -1,0 +1,1 @@
+- fleet-watch: only a UI pull request verifier needs a browser host; backend verifiers may use any host (#2345).

@@ -28,6 +28,7 @@ LOAD_LINE = re.compile(
     r'\bload=(?P<load>[0-9]+(?:\.[0-9]+)?)(?:\s+(?P<load5>[0-9]+(?:\.[0-9]+)?))?',
 )
 ROLE_STAMP = re.compile(r'^Worker role:\s*([a-z0-9-]+)\s*$', re.MULTILINE)
+BROWSER_NO_LINE = re.compile(r'^Browser:\s*no\s*$', re.IGNORECASE | re.MULTILINE)
 # Roles whose gate runs Playwright browser tests: a deploy and a verifier (qa-sdet).
 BROWSER_TEST_ROLES = frozenset({'release-manager', 'qa-sdet'})
 UNREACHABLE = re.compile(r'\bunreachable\b', re.IGNORECASE)
@@ -208,14 +209,24 @@ def light_only_hosts(config: dict) -> set[str]:
 
 
 def needs_browser_host(spec_path: Path | None) -> bool:
-    """True when the brief's `Worker role:` stamp is a role whose gate runs browser tests."""
+    """True when the brief's `Worker role:` stamp is a role whose gate runs browser tests.
+
+    A qa-sdet brief with a `Browser: no` line above its first `## ` heading needs none: fleet-watch writes it for a
+    PR with no UI to check (#2345). Lines under a heading quote other text and never count."""
     if spec_path is None or not spec_path.is_file():
         return False
     try:
-        match = ROLE_STAMP.search(spec_path.read_text(encoding='utf-8', errors='replace'))
+        text = spec_path.read_text(encoding='utf-8', errors='replace')
     except OSError:
         return False
-    return bool(match) and match.group(1) in BROWSER_TEST_ROLES
+    match = ROLE_STAMP.search(text)
+    if not match or match.group(1) not in BROWSER_TEST_ROLES:
+        return False
+    if match.group(1) != 'qa-sdet':
+        return True
+    refs = re.search(r'^Refs \S+#\d+$', text, re.MULTILINE)  # the role preamble above it has its own headings
+    head = re.split(r'^## ', text[refs.start():] if refs else text, maxsplit=1, flags=re.MULTILINE)[0]
+    return not BROWSER_NO_LINE.search(head)
 
 
 def browser_hosts(config: dict) -> set[str] | None:
