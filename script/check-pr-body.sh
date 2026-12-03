@@ -49,7 +49,7 @@ fi
 n=$issue
 [ -n "$n" ] || n=$(grep -ioE -m1 '(closes|refs|fixes) #[0-9]+' "$file" | grep -oE '[0-9]+' || true)
 if [ -n "$n" ]; then
-  ibody=$(cd "$repo_dir" && gh api "repos/${repo:-{owner\}/{repo\}}/issues/$n" --jq .body 2>/dev/null) || ibody=""
+  ibody=$(cd "$repo_dir" && gh api "repos/${repo:-{owner\}/{repo\}}/issues/$n" --jq .body 2>/dev/null) || { echo "check-pr-body: warning: cannot read issue #$n, its acceptance lines are not checked (gh api failed)" >&2; ibody=""; }
   if missing=$(printf '%s' "$ibody" | python3 -c '
 import re, sys
 def norm(t): return re.sub(r"[`*_]", "", t).lower()
@@ -57,10 +57,13 @@ issue, body = sys.stdin.read(), open(sys.argv[1]).read()
 m = re.search(r"^##\s+Acceptance\b.*?\n(.*?)(?=^##\s|\Z)", issue, re.S | re.M)
 sc = re.search(r"^##\s+Self-check\b.*?\n(.*?)(?=^##\s|\Z)", body, re.S | re.M)
 sc = norm(sc.group(1)) if sc else ""
-miss = []
+miss, used = [], {}
+sc = " ".join(sc.split())
 for line in (m.group(1) if m else "").splitlines():
     b = re.match(r"\s*[-*]\s+\[[ xX]\]\s+(.+)", line)
-    if b and " ".join(norm(b.group(1)).split()[:4]) not in " ".join(sc.split()): miss.append("  - " + b.group(1))
+    if not b: continue
+    k = " ".join(norm(b.group(1)).split()[:4]); used[k] = used.get(k, 0) + 1
+    if sc.count(k) < used[k]: miss.append("  - " + b.group(1))
 print("\n".join(miss)); sys.exit(1 if miss else 0)' "$file" 2>&1); then :; else
     echo "check-pr-body: refused: the ## Self-check has no entry for these acceptance lines of #$n:" >&2
     printf '%s\n' "$missing" >&2

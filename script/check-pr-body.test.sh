@@ -23,6 +23,10 @@ $ bash script/checks-local.sh 2>&1 | tail -3
 all checks passed
 B
 }
+mkdir "$TMP/bin"
+printf '#!/usr/bin/env bash\necho "$*" >"%s/gh.args"\ncase "$*" in *"--jq .body"*) cat "%s/issue-${2##*/}.md" 2>/dev/null; exit 0 ;; esac\necho "${2##*/}"\n' "$TMP" "$TMP" >"$TMP/bin/gh"
+chmod +x "$TMP/bin/gh"
+PATH="$TMP/bin:$PATH"
 run() { out=$(bash "$SCRIPT" "$@" 2>&1); rc=$?; }
 
 good >"$TMP/good.md"
@@ -51,10 +55,6 @@ run --issue '#6' "$TMP/good.md"
 run --issue abc "$TMP/good.md"
 [ "$rc" -eq 2 ] && ok "a non numeric --issue is a usage error" || bad "abc (rc=$rc)"
 
-mkdir "$TMP/bin"
-printf '#!/usr/bin/env bash\necho "$*" >"%s/gh.args"\ncase "$*" in *"--jq .body"*) cat "%s/issue-${2##*/}.md" 2>/dev/null; exit 0 ;; esac\necho "${2##*/}"\n' "$TMP" "$TMP" >"$TMP/bin/gh"
-chmod +x "$TMP/bin/gh"
-PATH="$TMP/bin:$PATH"
 # --title runs check-pr-body-issues.sh (#1688): a body that skips a title issue fails.
 run --title "fix: thing (#5)" "$TMP/good.md"
 [ "$rc" -eq 0 ] && ok "--title whose issue the body closes passes" || bad "title pass (rc=$rc, $out)"
@@ -86,6 +86,21 @@ printf 'Closes #5\n\nBuilder: agent=claude model=x\n\n## Self-check\n$ cmd\nout\
 run "$TMP/outside.md"
 if [ "$rc" -eq 1 ] && grep -qF "acceptance lines" <<<"$out"; then ok "acceptance words outside the Self-check section do not count"; else bad "outside section (rc=$rc, $out)"; fi
 rm "$TMP/issue-5.md"
+
+# Review of #2336: an unreadable issue warns, not refuses (the gate also runs offline); two boxes with one prefix need two entries.
+cat >"$TMP/issue-5.md" <<'I'
+## Acceptance
+- [ ] same four words first, alpha
+- [ ] same four words first, beta
+I
+printf 'Closes #5\n\nBuilder: agent=claude model=x\n\n## Self-check\n$ cmd\nout\n- same four words first: one entry\n' >"$TMP/dup.md"
+run "$TMP/dup.md"
+if [ "$rc" -eq 1 ] && grep -qF "acceptance lines" <<<"$out"; then ok "two boxes sharing a prefix need two Self-check entries"; else bad "duplicate prefix (rc=$rc, $out)"; fi
+rm "$TMP/issue-5.md"
+cp "$TMP/bin/gh" "$TMP/gh.keep"; printf '#!/usr/bin/env bash\nexit 1\n' >"$TMP/bin/gh"
+run "$TMP/good.md"
+if [ "$rc" -eq 0 ] && grep -qF "cannot read issue #5" <<<"$out"; then ok "an unreadable issue warns and skips the acceptance check"; else bad "gh fails (rc=$rc, $out)"; fi
+cp "$TMP/gh.keep" "$TMP/bin/gh"
 
 # #1882: --diff turns on the Readers: rule, --asked no the Decisions: rule.
 cat >"$TMP/shared.diff" <<'D'
