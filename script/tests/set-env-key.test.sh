@@ -139,7 +139,23 @@ out=$(python3 "$TOOL" "$F" DUP_KEY --quote 2>&1); rc=$?
 case "$out" in *"$SECRET"*|*one*|*three*) bad "quote duplicate key printed a value" ;; *) ok "quote duplicate key prints no value" ;; esac
 
 # atomic_write chowns before it chmods, so setuid/setgid bits survive an owner change.
-order=$(python3 "$ROOT/script/tests/set-env-key-order.py" "$TOOL" "$TMP")
+order=$(python3 - "$TOOL" "$TMP" <<'PY'
+import importlib.machinery, importlib.util, os, sys
+loader = importlib.machinery.SourceFileLoader("sek", sys.argv[1])
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("sek", loader))
+loader.exec_module(mod)
+calls = []
+real_chmod = os.chmod
+os.chown = lambda *a: calls.append("chown")
+os.chmod = lambda *a: (calls.append("chmod"), real_chmod(*a))[1]
+target = os.path.join(sys.argv[2], "order.env")
+open(target, "w").write("A=1\n")
+st = os.stat(target)
+other = type("S", (), {"st_uid": st.st_uid + 1, "st_gid": st.st_gid, "st_mode": st.st_mode})()
+mod.atomic_write(target, other, [b"A=1"])
+print(" ".join(calls))
+PY
+)
 [ "$order" = "chown chmod" ] && ok "chown runs before chmod" || bad "chown/chmod order: $order"
 
 echo "set-env-key: $pass passed, $fail failed"
