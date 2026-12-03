@@ -5955,11 +5955,11 @@ def pr_verdict_valid_for_head(pr_row, repo_root=None):
 SHIP_FALLBACK_AFTER = 15 * 60
 # A ship.sh run that broke on GitHub or the clock, not on a gate, tries the same head again (#2346).
 SHIP_RETRY_AFTER = 10 * 60
-SHIP_RETRY_MAX = 3
-# ship.sh's refusals that come from gh, git or the clock: its 'cannot read/list/resolve/build/create' lines, a failed
+SHIP_RETRY_MAX = 3  # tries in all for one head: the first and up to 2 retries
+# ship.sh's refusals that come from gh, git or the clock: its 'cannot read/list/resolve/fetch/...' lines, a failed
 # merge or read-back, and GitHub not having computed mergeability yet. Any other refusal is a gate.
 _SHIP_TRANSIENT_RE = re.compile(
-    r'timed out|\bcannot (?:read|list|resolve|build|create)\b|cannot be fetched|gh pr merge failed'
+    r'timed out|\bcannot (?:read|list|resolve|build|create|fetch|find)\b|cannot be fetched|gh pr merge failed'
     r'|not MERGED after merge|has no merge commit|mergeable=UNKNOWN')
 
 
@@ -10072,8 +10072,10 @@ def auto_ship_pending(config, state, repo, pr_row):
     head = pr_row.get('headRefOid') or ''
     if not tier0_auto_ship_on(config, repo):
         return False
+    tried = ((state.get('issue_scan_ship') or {}).get(repo) or {}).get(head)
     retry = ((state.get('issue_scan_ship_retry') or {}).get(repo) or {}).get(str(pr_row.get('number'))) or {}
-    return (not ((state.get('issue_scan_ship') or {}).get(repo) or {}).get(head)
+    # A changed gate fingerprint makes the issue scan ship again, so a fixed body or a new Countersign is pending too.
+    return (not tried or (tried is not True and tried != ship_gate_fingerprint(pr_row))
             or (retry.get('head') == head and retry.get('tries', 0) < SHIP_RETRY_MAX))
 
 

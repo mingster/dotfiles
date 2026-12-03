@@ -185,6 +185,16 @@ class ShipRetry(unittest.TestCase):
         self.assertEqual(len(scan(self.row, self.state)), 1)
         self.assertEqual(scan(self.row, self.state), [])
 
+    def test_a_fixed_body_keeps_the_auto_ship_pending_so_no_verifier_starts_before_it(self):
+        config = scan_config('/tmp/app')
+        refused = fw.BabysitStartResult(1, 'ship: refused: PR body has no ## Readers section')
+        self.state['issue_scan_ship_retry'] = {}  # setUp's bare exit 1 counts as transient; this test is a gate refusal
+        self.assertFalse(fw.auto_ship_pending(config, self.state, REPO, self.row))
+        self.row['body'] += '\n## Readers\nnone'
+        self.assertTrue(fw.auto_ship_pending(config, self.state, REPO, self.row))
+        self.assertEqual(len(scan(self.row, self.state, rc=refused)), 1)
+        self.assertFalse(fw.auto_ship_pending(config, self.state, REPO, self.row))
+
     def test_a_head_recorded_before_this_change_is_adopted_then_retries_on_change(self):
         self.state['issue_scan_ship'][REPO][self.row['headRefOid']] = True
         saved = []
@@ -233,7 +243,8 @@ class TransientShipRetry(unittest.TestCase):
         self.assertFalse(fw.auto_ship_pending(config, self.state, REPO, self.row))
 
     def test_ship_refusals_are_sorted_into_transient_and_gate(self):
-        for reason in ('timed out after 180s', 'ship: refused: cannot read PR 1', 'ship: refused: PR 1 is not '
+        for reason in ('timed out after 180s', 'ship: refused: cannot read PR 1', 'ship: refused: cannot fetch main to '
+                       'carry a countersign', 'ship: refused: PR 1 is not '
                        'mergeable (mergeable=UNKNOWN)', 'ship: refused: cannot read back PR 1 after merge', ''):
             self.assertTrue(fw.ship_failure_transient(1, reason), reason)
         for reason in ('ship: refused: needs secops-finops Verdict at abc (money path x)',
