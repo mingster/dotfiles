@@ -1172,5 +1172,79 @@ grep -q 'pr-review.sh' "$tmp/r-P8a.md" && p_lint P8-worker-startup "$tmp/r-P8a.m
 p_lint P8-triage-worker-brief "$here/../../templates/agent-team/docs/agents/triage-worker-brief.md" 0 ''
 p_lint P8-dotfiles-brief-template "$tmp/dotfiles-template.md" 0 ''
 
+# 2348. Repo-configured verify command and fleet config repo_roots lookup when target-repo-dir is omitted.
+mkdir -p "$tmp/r2348-without/script" "$tmp/r2348-with/script" "$tmp/r2348-conf/.agents"
+: >"$tmp/r2348-with/script/checks-local.sh"
+printf '# verify-command: bun test --isolate\n' >"$tmp/r2348-conf/.agents/head-checks.conf"
+cat >"$tmp/r2348-fleet.json" <<EOF
+{
+  "repo_roots": {
+    "mingster/demo-nochecks": "$tmp/r2348-without",
+    "mingster/demo-haschecks": "$tmp/r2348-with",
+    "mingster/demo-conf": "$tmp/r2348-conf"
+  },
+  "verify_commands": {
+    "mingster/demo-custom": "npm test"
+  }
+}
+EOF
+cat >"$tmp/r2348-nochecks.md" <<'EOF'
+Repo: mingster/demo-nochecks
+Refs: mingster/demo-nochecks#42
+
+## Acceptance
+- [ ] Fix works.
+
+## Out of scope
+Nothing else.
+
+## Allowed files
+- src/app.ts
+
+Grill approved: owner
+
+## Verify
+Run npm test.
+EOF
+set +e
+out=$(FLEET_WATCH_CONFIG="$tmp/r2348-fleet.json" bash "$lint" "$tmp/r2348-nochecks.md" 2>&1); ec=$?
+set -e
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2348: repo without checks-local.sh resolved via fleet config should pass (ec=$ec, out=$out)"; fi
+
+set +e
+out=$(FLEET_WATCH_CONFIG="$tmp/r2348-fleet.json" bash "$lint" --issue-body "$tmp/r2348-nochecks.md" 2>&1); ec=$?
+set -e
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2348: --issue-body for repo without checks-local.sh should pass (ec=$ec, out=$out)"; fi
+
+sed 's#mingster/demo-nochecks#mingster/demo-haschecks#g' "$tmp/r2348-nochecks.md" >"$tmp/r2348-haschecks.md"
+set +e
+out=$(FLEET_WATCH_CONFIG="$tmp/r2348-fleet.json" bash "$lint" "$tmp/r2348-haschecks.md" 2>&1); ec=$?
+set -e
+if [ "$ec" -eq 1 ] && [ "$out" = "brief-lint: Verify must run script/checks-local.sh" ]; then ok; else bad "2348: repo with checks-local.sh resolved via fleet config still requires it (ec=$ec, out=$out)"; fi
+
+sed 's#mingster/demo-nochecks#mingster/demo-custom#g' "$tmp/r2348-nochecks.md" >"$tmp/r2348-custom-ok.md"
+set +e
+out=$(FLEET_WATCH_CONFIG="$tmp/r2348-fleet.json" bash "$lint" "$tmp/r2348-custom-ok.md" 2>&1); ec=$?
+set -e
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2348: repo with configured verify_commands passes when command is present (ec=$ec, out=$out)"; fi
+
+sed 's#Run npm test\.#Run pytest.#' "$tmp/r2348-custom-ok.md" >"$tmp/r2348-custom-miss.md"
+set +e
+out=$(FLEET_WATCH_CONFIG="$tmp/r2348-fleet.json" bash "$lint" "$tmp/r2348-custom-miss.md" 2>&1); ec=$?
+set -e
+if [ "$ec" -eq 1 ] && [ "$out" = "brief-lint: Verify must run npm test" ]; then ok; else bad "2348: repo with configured verify_commands fails when command is missing (ec=$ec, out=$out)"; fi
+
+sed 's#mingster/demo-nochecks#mingster/demo-conf#g' "$tmp/r2348-nochecks.md" >"$tmp/r2348-conf-miss.md"
+set +e
+out=$(FLEET_WATCH_CONFIG="$tmp/r2348-fleet.json" bash "$lint" "$tmp/r2348-conf-miss.md" 2>&1); ec=$?
+set -e
+if [ "$ec" -eq 1 ] && [ "$out" = "brief-lint: Verify must run bun test --isolate" ]; then ok; else bad "2348: repo with head-checks.conf verify-command fails when missing (ec=$ec, out=$out)"; fi
+
+sed 's#Run npm test\.#Run bun test --isolate.#' "$tmp/r2348-conf-miss.md" >"$tmp/r2348-conf-ok.md"
+set +e
+out=$(FLEET_WATCH_CONFIG="$tmp/r2348-fleet.json" bash "$lint" "$tmp/r2348-conf-ok.md" 2>&1); ec=$?
+set -e
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2348: repo with head-checks.conf verify-command passes when present (ec=$ec, out=$out)"; fi
+
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

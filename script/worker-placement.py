@@ -272,19 +272,158 @@ def repos_for_env(config: dict) -> dict[str, dict[str, str]]:
     return out
 
 
-def translate_repo(config: dict, environment: str, repo_selector: str) -> str | None:
-    key = repo_map_key(repo_selector)
-    if key is None:
+def _norm_path(raw: str) -> str:
+    expanded = os.path.expanduser(raw.strip())
+    return expanded.rstrip('/') or '/' if expanded.startswith('/') else expanded.rstrip('/')
+
+
+def _is_path_like(value: str) -> bool:
+    return value.startswith(('/', '~/', './', '../')) or value in ('~', '.', '..')
+
+
+def _git_origin_slug(path: str) -> str | None:
+    if not os.path.isdir(path):
         return None
+    try:
+        proc = subprocess.run(
+            ['git', '-C', path, 'remote', 'get-url', 'origin'],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    url = proc.stdout.strip()
+    match = re.match(r'^(?:git@[^:/]+:|[A-Za-z+]+://[^/]+/)([^/]+/[^/]+?)(?:\.git)?$', url)
+    return match.group(1) if match else None
+
+
+def _repo_roots_maps(config: dict) -> tuple[dict[str, str], dict[str, str], dict[str, dict[str, str]]]:
+    """Return (path_to_slug, slug_to_path, env_slug_paths) from fleet config repo_roots blocks."""
+    local_host = config.get('local_host') if isinstance(config.get('local_host'), str) else None
+    path_to_slug: dict[str, str] = {}
+    slug_to_path: dict[str, str] = {}
+    env_slug_paths: dict[str, dict[str, str]] = {}
+
+    def record_slug_path(slug: str, raw_path: str, host: str | None = None) -> None:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return
+        norm = _norm_path(raw_path)
+        if norm and norm not in path_to_slug:
+            path_to_slug[norm] = slug
+        if host is None or host == local_host or slug not in slug_to_path:
+            slug_to_path[slug] = norm
+        if host:
+            env_slug_paths.setdefault(host, {})[slug] = raw_path.strip()
+
+    for block in (
+        config.get('repo_roots'),
+        (config.get('issue_scan') or {}).get('repo_roots') if isinstance(config.get('issue_scan'), dict) else None,
+        (config.get('babysit') or {}).get('repo_roots') if isinstance(config.get('babysit'), dict) else None,
+    ):
+        if not isinstance(block, dict):
+            continue
+        for slug, val in block.items():
+            if not isinstance(slug, str) or not slug.strip():
+                continue
+            if isinstance(val, str):
+                record_slug_path(slug.strip(), val)
+            elif isinstance(val, dict):
+                for host, host_path in val.items():
+                    if isinstance(host, str) and host.strip() and isinstance(host_path, str):
+                        record_slug_path(slug.strip(), host_path, host.strip())
+
+    placement = config.get('worker_placement') or {}
+    if isinstance(placement, dict) and isinstance(placement.get('repo_roots'), dict):
+        for env, entries in placement['repo_roots'].items():
+            if not isinstance(env, str) or not env.strip() or not isinstance(entries, dict):
+                continue
+            for slug, env_path in entries.items():
+                if isinstance(slug, str) and slug.strip() and isinstance(env_path, str) and env_path.strip():
+                    record_slug_path(slug.strip(), env_path, env.strip())
+
+    return path_to_slug, slug_to_path, env_slug_paths
+
+
+def translate_repo(
+    config: dict,
+    environment: str,
+    repo_selector: str,
+    repo_path: str | None = None,
+) -> str | None:
     mapping = repos_for_env(config).get(environment) or {}
-    mapped = mapping.get(key) or mapping.get(repo_selector)
-    return mapped if mapped else None
+    norm_mapping: dict[str, str] = {}
+    for k, v in mapping.items():
+        norm_mapping[k] = v
+        stripped = repo_map_key(k)
+        if stripped and (_is_path_like(stripped) or k.startswith('path:')):
+            norm_mapping.setdefault(_norm_path(stripped), v)
+
+    path_to_slug, slug_to_path, env_slug_paths = _repo_roots_maps(config)
+    selectors = [s for s in (repo_selector, repo_path) if isinstance(s, str) and s.strip()]
+    candidates: list[str] = []
+    slugs: list[str] = []
+
+    def add_candidate(val: str | None) -> None:
+        if val and val not in candidates:
+            candidates.append(val)
+
+    for sel in selectors:
+        add_candidate(sel)
+        key = repo_map_key(sel)
+        if not key:
+            continue
+        add_candidate(key)
+        if _is_path_like(key) or sel.startswith('path:'):
+            norm = _norm_path(key)
+            add_candidate(norm)
+            add_candidate('path:' + norm)
+            slug = path_to_slug.get(norm) or _git_origin_slug(norm)
+            if slug:
+                if slug not in slugs:
+                    slugs.append(slug)
+                add_candidate(slug)
+                root_p = slug_to_path.get(slug)
+                if root_p:
+                    add_candidate(root_p)
+                    add_candidate('path:' + root_p)
+        else:
+            if '/' in key and key not in slugs:
+                slugs.append(key)
+            root_p = slug_to_path.get(key)
+            if root_p:
+                add_candidate(root_p)
+                add_candidate('path:' + root_p)
+
+    for cand in candidates:
+        mapped = norm_mapping.get(cand)
+        if mapped:
+            return mapped
+
+    env_paths = env_slug_paths.get(environment) or {}
+    for slug in slugs:
+        remote_path = env_paths.get(slug)
+        if remote_path:
+            if remote_path.startswith(('id:', 'path:')):
+                return remote_path
+            return 'path:' + remote_path
+
+    return None
 
 
-def host_has_repo_mapping(config: dict, host: str, local_host: str | None, repo_selector: str | None) -> bool:
+def host_has_repo_mapping(
+    config: dict,
+    host: str,
+    local_host: str | None,
+    repo_selector: str | None,
+    repo_path: str | None = None,
+) -> bool:
     if not repo_selector or host == local_host:
         return True
-    return translate_repo(config, host, repo_selector) is not None
+    return translate_repo(config, host, repo_selector, repo_path=repo_path) is not None
 
 
 def host_over_load(
@@ -582,11 +721,12 @@ def pick_host(
     repo_selector: str | None = None,
     record: bool = False,
     agent: str | None = None,
+    repo_path: str | None = None,
 ) -> dict:
     """Pick a host. With record, hold a lock and remember the start for the recent window.
     With agent, a host that agent cannot start on (antigravity on a host signed out of agy) is skipped (#1966)."""
     if not record:
-        return _pick_host(config, spec_path, repo_selector, [], agent)
+        return _pick_host(config, spec_path, repo_selector, [], agent, repo_path=repo_path)
     path = recent_file_path(config)
     window = recent_start_seconds(config)
     try:
@@ -594,11 +734,11 @@ def pick_host(
         lock = open(str(path) + '.lock', 'a', encoding='utf-8')
     except OSError as exc:
         print('worker-placement: recent starts unavailable (%s)' % exc, file=sys.stderr)
-        return _pick_host(config, spec_path, repo_selector, [], agent)
+        return _pick_host(config, spec_path, repo_selector, [], agent, repo_path=repo_path)
     with lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         rows = read_recent(path, window, time.time())
-        result = _pick_host(config, spec_path, repo_selector, rows, agent)
+        result = _pick_host(config, spec_path, repo_selector, rows, agent, repo_path=repo_path)
         if result.get('ok'):
             result['claim'] = uuid.uuid4().hex
             claim_row = {'host': result['host'], 'at': time.time(), 'id': result['claim']}
@@ -615,7 +755,12 @@ def pick_host(
 
 
 def _pick_host(
-    config: dict, spec_path: Path | None, repo_selector: str | None, recent: list[dict], agent: str | None = None,
+    config: dict,
+    spec_path: Path | None,
+    repo_selector: str | None,
+    recent: list[dict],
+    agent: str | None = None,
+    repo_path: str | None = None,
 ) -> dict:
     kind = task_kind(spec_path)
     roles = host_roles(config)
@@ -683,7 +828,7 @@ def _pick_host(
     candidates: list[tuple[bool, float, float, int, str, float, float, int, int]] = []
     unmapped = 0
     for index, host in enumerate(hosts):
-        if not host_has_repo_mapping(config, host, local_host, repo_selector):
+        if not host_has_repo_mapping(config, host, local_host, repo_selector, repo_path=repo_path):
             unmapped += 1
             print(
                 'worker-placement: skip %s (no repo mapping for %s)'
@@ -754,13 +899,13 @@ def _pick_host(
             'task_kind': kind,
         }
         if repo_selector and not is_local:
-            mapped = translate_repo(config, host, repo_selector)
+            mapped = translate_repo(config, host, repo_selector, repo_path=repo_path)
             if mapped:
                 result['repo'] = mapped
         return result
     remote_hosts = [h for h in hosts if h != local_host]
     every_remote_unmapped = bool(remote_hosts) and all(
-        not host_has_repo_mapping(config, h, local_host, repo_selector) for h in remote_hosts
+        not host_has_repo_mapping(config, h, local_host, repo_selector, repo_path=repo_path) for h in remote_hosts
     )
     # A local host that is merely busy is not a mapping miss. When every remote host was
     # skipped for no repo mapping, say that, even if the local host also had no load.
@@ -779,7 +924,7 @@ def _pick_host(
 
 
 def check_host(config: dict, host: str, spec_path: Path | None, repo_selector: str | None = None,
-               coordinator: bool = False) -> dict:
+               coordinator: bool = False, repo_path: str | None = None) -> dict:
     """Judge a host the caller already chose (--on). Same load rule as pick_host."""
     browser = browser_hosts(config) if needs_browser_host(spec_path) else None
     if browser is not None and host.lower() not in browser:
@@ -830,7 +975,7 @@ def check_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
     local_host = config.get('local_host') if isinstance(config.get('local_host'), str) else None
     if not host_over_load(name, load, cores, ceiling, local_host):
         return {'ok': True, 'host': name, 'load_1m': load, 'ceiling': ceiling}
-    alt = pick_host(config, spec_path, repo_selector)
+    alt = pick_host(config, spec_path, repo_selector, repo_path=repo_path)
     return {
         'ok': False,
         'host': name,
@@ -895,7 +1040,7 @@ def cmd_pick(args: argparse.Namespace) -> int:
     except FleetConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    result = pick_host(cfg, spec, args.repo, record=args.record, agent=args.agent)
+    result = pick_host(cfg, spec, args.repo, record=args.record, agent=args.agent, repo_path=args.repo_path)
     if args.json:
         print(json.dumps(result, separators=(',', ':')))
     else:
@@ -942,7 +1087,8 @@ def cmd_check(args: argparse.Namespace) -> int:
     except FleetConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    result = check_host(cfg, args.host, Path(args.spec) if args.spec else None, args.repo, args.coordinator)
+    result = check_host(cfg, args.host, Path(args.spec) if args.spec else None, args.repo, args.coordinator,
+                        repo_path=args.repo_path)
     result['line'] = format_check_line(result)
     print(json.dumps(result, separators=(',', ':')))
     return 0 if result['ok'] else 1
@@ -966,7 +1112,7 @@ def cmd_translate_repo(args: argparse.Namespace) -> int:
     except FleetConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    mapped = translate_repo(cfg, args.environment, args.repo)
+    mapped = translate_repo(cfg, args.environment, args.repo, repo_path=args.repo_path)
     if not mapped:
         print(
             'worker-placement: no repo mapping for %s on %s'
@@ -984,6 +1130,7 @@ def main() -> int:
     pick = sub.add_parser('pick', help='Choose a host under its load ceiling')
     pick.add_argument('--spec', default=None, help='Task brief file (browser routing)')
     pick.add_argument('--repo', default=None, help='Repo selector for remote placement (id: or path:)')
+    pick.add_argument('--repo-path', default=None, help='Original local repo path fallback for repo_roots mapping')
     pick.add_argument('--config', default=None, help='Fleet-watch JSON config')
     pick.add_argument('--json', action='store_true', help='Emit JSON instead of one line')
     pick.add_argument('--record', action='store_true', help='Remember this start so the next pick counts it')
@@ -1007,6 +1154,7 @@ def main() -> int:
     check.add_argument('--host', required=True)
     check.add_argument('--spec', default=None)
     check.add_argument('--repo', default=None)
+    check.add_argument('--repo-path', default=None)
     check.add_argument('--config', default=None)
     check.add_argument('--coordinator', action='store_true', help='The host is the one this script runs on')
     check.set_defaults(func=cmd_check)
@@ -1017,6 +1165,7 @@ def main() -> int:
     translate = sub.add_parser('translate-repo', help='Map a local repo selector to a remote environment')
     translate.add_argument('--environment', required=True)
     translate.add_argument('--repo', required=True)
+    translate.add_argument('--repo-path', default=None)
     translate.add_argument('--config', default=None)
     translate.set_defaults(func=cmd_translate_repo)
     args = parser.parse_args()

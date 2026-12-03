@@ -320,16 +320,27 @@ apply_worker_placement() { # <spec_file> [repo_selector] [--record] [agent] -> W
     echo 'worker-placement: skipped (no fleet config)' >&2
     return 0
   fi
+  local orig_repo_path=''
   if [[ "$repo_sel" == path:* ]]; then
     local repo_dir=${repo_sel#path:} repo_json repo_id
+    repo_dir=${repo_dir/#\~/$HOME}
+    orig_repo_path=$repo_dir
     if repo_json=$("$orca" repo list --json 2>/dev/null) && jq -e '.result.repos | type == "array"' >/dev/null 2>&1 <<<"$repo_json"; then
       repo_id=$(jq -r --arg p "${repo_dir%/}" '.result.repos[] | select((.path | rtrimstr("/")) == $p) | .id // empty' <<<"$repo_json" | head -1)
       [ -n "$repo_id" ] || die "refused: no Orca repo id for $repo_sel (add it in Orca, or pass --repo id:<id>)"
       repo_sel="id:$repo_id"
     fi
+  elif [[ "$repo_sel" == /* || "$repo_sel" == ~* || "$repo_sel" == .* ]]; then
+    local repo_dir=${repo_sel/#\~/$HOME} repo_json repo_id
+    orig_repo_path=$repo_dir
+    if repo_json=$("$orca" repo list --json 2>/dev/null) && jq -e '.result.repos | type == "array"' >/dev/null 2>&1 <<<"$repo_json"; then
+      repo_id=$(jq -r --arg p "${repo_dir%/}" '.result.repos[] | select((.path | rtrimstr("/")) == $p) | .id // empty' <<<"$repo_json" | head -1)
+      [ -z "$repo_id" ] || repo_sel="id:$repo_id"
+    fi
   fi
   pick_args=(pick --spec "$spec_file" --json --config "$cfg")
   [ -z "$repo_sel" ] || pick_args+=(--repo "$repo_sel")
+  [ -z "$orig_repo_path" ] || pick_args+=(--repo-path "$orig_repo_path")
   # A real start records itself so the next pick counts it before its load shows.
   [ "$record" != --record ] || pick_args+=(--record)
   [ -z "$agent_sel" ] || pick_args+=(--agent "$agent_sel")
@@ -1619,12 +1630,21 @@ run_mode() {
     check_forced_host "$on_raw" "$spec" "$repo" "$force_host"
   fi
 
-  # An explicit remote host (--on or a --force-host reason) maps a local repo id through
-  # worker_placement.repos like auto placement does. An id with no mapping passes as given.
+  # An explicit remote host (--on or a --force-host reason) maps a local repo id or path through
+  # worker_placement.repos / repo_roots like auto placement does. An id with no mapping passes as given.
   if [ "$explicit_on" = 1 ] && [ -n "$environment" ] && [ -n "$repo" ] && [ -z "$merge_worker" ]; then
-    local on_cfg mapped_repo
+    local on_cfg mapped_repo on_repo_sel=$repo on_repo_path='' on_repo_json on_repo_id on_repo_dir
+    if [[ "$on_repo_sel" == path:* || "$on_repo_sel" == /* || "$on_repo_sel" == ~* || "$on_repo_sel" == .* ]]; then
+      on_repo_dir=${on_repo_sel#path:}
+      on_repo_dir=${on_repo_dir/#\~/$HOME}
+      on_repo_path=$on_repo_dir
+      if on_repo_json=$("$orca" repo list --json 2>/dev/null) && jq -e '.result.repos | type == "array"' >/dev/null 2>&1 <<<"$on_repo_json"; then
+        on_repo_id=$(jq -r --arg p "${on_repo_dir%/}" '.result.repos[] | select((.path | rtrimstr("/")) == $p) | .id // empty' <<<"$on_repo_json" | head -1)
+        [ -z "$on_repo_id" ] || on_repo_sel="id:$on_repo_id"
+      fi
+    fi
     on_cfg=$(resolve_placement_config)
-    if [ -f "$on_cfg" ] && mapped_repo=$("$python3" "$here/worker-placement.py" translate-repo --environment "$environment" --repo "$repo" --config "$on_cfg" 2>/dev/null); then
+    if [ -f "$on_cfg" ] && mapped_repo=$("$python3" "$here/worker-placement.py" translate-repo --environment "$environment" --repo "$on_repo_sel" ${on_repo_path:+--repo-path "$on_repo_path"} --config "$on_cfg" 2>/dev/null); then
       repo=$mapped_repo
     fi
   fi
