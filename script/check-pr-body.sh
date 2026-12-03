@@ -60,7 +60,7 @@ fi
 # ## Self-check list entry holding the box's first 4 words. --issue names the issue, else the first
 # closes/fixes/resolves/refs directive in the body; with neither there is nothing to check.
 # "directive <body>" prints "<n> <owner/repo or nothing>"; "match <body> <n>" reads the issue from $ISSUE_BODY.
-acceptance_py=$(cat <<'PY'
+IFS= read -r -d '' acceptance_py <<'PY' || true
 import os, re, sys
 
 FENCE = re.compile(r'^\s*```')
@@ -148,7 +148,6 @@ def main():
 
 sys.exit(main())
 PY
-)
 link=""
 [ -n "$issue" ] || link=$(python3 -c "$acceptance_py" directive "$file")
 n=${issue:-${link%% *}}
