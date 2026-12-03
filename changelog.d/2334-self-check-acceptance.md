@@ -1,0 +1,1 @@
+check-pr-body.sh refuses a PR body whose `## Self-check` has no list entry of its own for each acceptance box of the linked issue (first 4 words of the box, one entry per box, fenced text ignored). A failed issue lookup now refuses instead of passing, and coordinator-publication.sh runs the check after its origin, fetch and env checks with `GH_HOST=github.com` (#2334).

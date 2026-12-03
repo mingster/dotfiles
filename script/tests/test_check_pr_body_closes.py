@@ -1,4 +1,5 @@
 """#2106: --branch <user>/issue-<N> requires Closes #N; other branches are not checked."""
+import os
 import subprocess
 import tempfile
 import unittest
@@ -19,8 +20,15 @@ def run(closes, branch):
     with tempfile.TemporaryDirectory() as tmp:
         f = Path(tmp) / 'body.md'
         f.write_text(BODY % closes)
+        # Stub gh (#2334): the linked issue lookup reads an empty issue, so no real gh call runs.
+        bin_dir = Path(tmp) / 'bin'
+        bin_dir.mkdir()
+        gh = bin_dir / 'gh'
+        gh.write_text('#!/usr/bin/env bash\nexit 0\n')
+        gh.chmod(0o755)
+        env = dict(os.environ, PATH=f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
         return subprocess.run(['bash', str(SCRIPT), '--branch', branch, str(f)],
-                              cwd=tmp, capture_output=True, text=True)
+                              cwd=tmp, capture_output=True, text=True, env=env)
 
 
 class BranchClosesTests(unittest.TestCase):
