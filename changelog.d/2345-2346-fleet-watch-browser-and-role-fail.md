@@ -1,0 +1,2 @@
+- fleet-watch: only a UI pull request verifier, or one whose closing issue asks for a phone check (`#N`, `owner/repo#N` or the issue URL), needs a browser host; other verifiers carry `Browser: no` and may use any host (#2345).
+- fleet-watch: checks Verdict FAILs per role like `ship.sh`, reports a tagged role's unanswered FAIL even after the qa verifier passed the same head, retries `ship.sh` when the PR body, a Countersign or a Verdict changes, and retries a transient `ship.sh` failure 10 minutes apart, 3 tries in all (#2346).

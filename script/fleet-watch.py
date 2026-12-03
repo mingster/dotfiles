@@ -5953,6 +5953,14 @@ def pr_verdict_valid_for_head(pr_row, repo_root=None):
 
 
 SHIP_FALLBACK_AFTER = 15 * 60
+# A ship.sh run that broke on GitHub or the clock, not on a gate, tries the same head again (#2346).
+SHIP_RETRY_AFTER = 10 * 60
+SHIP_RETRY_MAX = 3  # tries in all for one head: the first and up to 2 retries
+# ship.sh's refusals that come from gh, git or the clock: its 'cannot read/list/resolve/fetch/...' lines, a failed
+# merge or read-back, and GitHub not having computed mergeability yet. Any other refusal is a gate.
+_SHIP_TRANSIENT_RE = re.compile(
+    r'timed out|\bcannot (?:read|list|resolve|build|create|fetch|find)\b|cannot be fetched|gh pr merge failed'
+    r'|not MERGED after merge|has no merge commit|mergeable=UNKNOWN')
 
 
 def verdict_age_seconds(pr_row, now):
@@ -6067,6 +6075,8 @@ def classify_open_pr(pr_row, workflow_watch_state=None, repo='', repo_root=None)
     if (pr_row.get('mergeable') != 'CONFLICTING'
             and pr_row.get('mergeStateStatus') not in ('DIRTY', 'CONFLICTING')
             and pr_checks_all_success(pr_row)
+            # ship.sh refuses any role's unanswered FAIL, so such a PR does not spend its ship try (#2346).
+            and not uncovered_verdict_fails(pr_row)
             and (pr_verdict_valid_for_head(pr_row, repo_root=repo_root)
                  # Tier 0 (tests and docs only, #1730) ships on Review PASS at the head, with no Verdict.
                  or (pr_tier(pr_row) == 0 and cold_review_passed_at_head(pr_row))
@@ -6269,6 +6279,25 @@ def build_head_checks_command(config, repo, pr_row):
         return None
     script = str(Path(__file__).with_name('head-checks.sh'))
     return ['bash', script, '--repo', root, '--pr', str(pr_row['number'])]
+
+
+def ship_gate_fingerprint(pr_row):
+    """What can clear a ship.sh refusal with no new commit: the PR body, Countersign and Verdict comments (#2346)."""
+    signs = [line for line in (_receipt_first_line(c.get('body')) for c in pr_row.get('comments') or []
+                               if isinstance(c, dict)) if line.startswith(('Countersign: Elon head=', 'Verdict: '))]
+    return hashlib.sha256(json.dumps([pr_row.get('body') or '', signs]).encode('utf-8')).hexdigest()
+
+
+def ship_failure_transient(code, reason):
+    """True when ship.sh stopped on GitHub, the network or the clock rather than on a gate it checks (#2346)."""
+    return code != 0 and (not reason or 'refused' not in reason or bool(_SHIP_TRANSIENT_RE.search(reason)))
+
+
+def ship_retry_due(retries, pr_num, head, now):
+    """True when the last ship try of this head failed transiently, waited SHIP_RETRY_AFTER, and tries remain."""
+    rec = retries.get(str(pr_num)) or {}
+    return (rec.get('head') == head and rec.get('tries', 0) < SHIP_RETRY_MAX
+            and now - (rec.get('at') or 0) >= SHIP_RETRY_AFTER)
 
 
 def build_ship_command(repo, pr_row, root=None):
@@ -7351,7 +7380,29 @@ _VERDICT_FOR_HEAD_RE = re.compile(
 )
 
 
-def verdict_posted_for_head(pr):
+_VERDICT_ROLE_RE = re.compile(r' role=([a-z-]+)\r?$')
+
+
+def uncovered_verdict_fails(pr):
+    """{role: head} for each role whose newest Verdict, at any head, is a FAIL: ship.sh's per role rule (#2241, #2346).
+    '' is the untagged qa role. An edited or minimized PASS does not count."""
+    newest = {}
+    for comment in pr.get('comments') or []:  # oldest first, as gh returns them
+        if not isinstance(comment, dict):
+            continue
+        line = _receipt_first_line(comment.get('body'))
+        match = _VERDICT_FOR_HEAD_RE.match(line)
+        if not match:
+            continue
+        failed = line.startswith('Verdict: FAIL ')
+        if not failed and rs.is_flagged_comment(comment):
+            continue
+        role = _VERDICT_ROLE_RE.search(line)
+        newest[role.group(1) if role else ''] = (failed, match.group('head'))
+    return {role: head for role, (failed, head) in newest.items() if failed}
+
+
+def verdict_names_head(pr):
     """True when a Verdict line names this head, including an agent= model= suffix."""
     head = pr.get('headRefOid') or ''
     if not re.fullmatch(r'[0-9a-f]{40}', head):
@@ -7363,6 +7414,32 @@ def verdict_posted_for_head(pr):
         if match and match.group('head') == head:
             return True
     return False
+
+
+def qa_verdict_names_head(pr):
+    """True when an untagged (qa lane) Verdict line names this head: what a babysit verifier posts."""
+    comments = [c for c in pr.get('comments') or [] if isinstance(c, dict)
+                and not _VERDICT_ROLE_RE.search(_receipt_first_line(c.get('body')))]
+    return verdict_names_head(dict(pr, comments=comments))
+
+
+def verdict_posted_for_head(pr):
+    """True when a Verdict line names this head and the untagged role has no FAIL left at another head (#2346)."""
+    head = pr.get('headRefOid') or ''
+    return verdict_names_head(pr) and uncovered_verdict_fails(pr).get('', head) == head
+
+
+def role_fail_notice(state, repo, pr_row):
+    """One notice per head when a tagged role's FAIL is unanswered: babysit starts only qa verifiers."""
+    head = pr_row.get('headRefOid') or ''
+    roles = sorted(role for role in uncovered_verdict_fails(pr_row) if role)
+    key = '%s#%s' % (repo, pr_row.get('number'))
+    noted = state.setdefault('role_fail_noted', {})
+    if not roles or noted.get(key) == head:
+        return None
+    noted[key] = head
+    return Urgent('%s head %s: Verdict FAIL from %s is unanswered, ship.sh will refuse; '
+                  'dispatch that role' % (key, head[:8], ', '.join(roles)))
 
 
 def review_passed_at_head(pr):
@@ -8898,6 +8975,40 @@ def pr_touches_native(pr_row):
     return any(path.startswith(('ios/', 'android/')) for path in pr_file_paths(pr_row))
 
 
+_APP_DIR_RE = re.compile(r'(?:^|/)src/app/')
+# ship.sh's closing reference (its secops check): #N, owner/repo#N or the issue URL.
+_ANY_CLOSING_REF = re.compile(
+    r'(?i)(?:^|[^A-Za-z0-9_])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):? +'
+    r'(?:https://github\.com/(?P<url>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/|(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#)'
+    r'(?P<number>[0-9]+)')
+
+
+def closing_issue_refs(repo, body):
+    """Sorted (repo, number) for each closing reference in a PR body, as ship.sh reads them."""
+    return sorted({(m.group('url') or m.group('slug') or repo, int(m.group('number')))
+                   for m in _ANY_CLOSING_REF.finditer(body or '')})
+
+
+_PHONE_CHECK_RE = re.compile(r'390\s*[x×]\s*844|phone check', re.I)
+
+
+def pr_needs_browser(repo, pr_row):
+    """True when a PR's verifier needs a browser host (#2345): a UI file changed, or a closing issue asks for a phone
+    check in its body or a comment. An unknown or possibly cut off file list, or an unreadable issue, counts as True."""
+    paths = pr_file_paths(pr_row)
+    is_ui = _sibling('pr_tier', 'pr-tier.py').is_ui
+    if not paths or len(paths) >= 100 or any(is_ui(path) or _APP_DIR_RE.search(path) for path in paths):
+        return True
+    for issue_repo, number in closing_issue_refs(repo, pr_row.get('body')):
+        issue = fetch_lint_issue(issue_repo, number)
+        if issue is None:
+            return True
+        texts = [issue.get('body')] + [c.get('body') for c in issue.get('comments') or [] if isinstance(c, dict)]
+        if any(_PHONE_CHECK_RE.search(text or '') for text in texts):
+            return True
+    return False
+
+
 def build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag='', standing=False):
     number = pr_row['number']
     head = pr_row.get('headRefOid') or ''
@@ -8905,6 +9016,9 @@ def build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag='', standi
     setup_line = '\nSetup: none' if pr_touches_no_package(pr_row, root) else ''
     if kind == 'verifier' and pr_touches_native(pr_row):
         setup_line += '\nSimulator: yes'  # worker-placement.py holds this start for an ios_hosts host (#2139)
+    # Without this line every verifier needs a browser_hosts host. A standing verifier takes later PRs, so it keeps that rule.
+    if kind == 'verifier' and not standing and not pr_needs_browser(repo, pr_row):
+        setup_line += '\nBrowser: no'
     if kind == 'verifier':
         if builder:
             who = 'The builder is agent=%s model=%s. Use a different agent and model.' % builder
@@ -9733,7 +9847,7 @@ def standing_idle(rec, open_prs):
     row = open_prs.get((rec.get('repo'), rec.get('current_pr')))
     if row is None:
         return True
-    return verdict_posted_for_head(dict(row, headRefOid=rec.get('current_head') or ''))
+    return qa_verdict_names_head(dict(row, headRefOid=rec.get('current_head') or ''))
 
 
 def standing_retire(state, host, rec, reason, rows, release_worker, now, log_bits, event='retire'):
@@ -9816,7 +9930,7 @@ def trial_fresh_housekeeping(state, open_prs, now):
         return
     for did, rec in list(bucket.items()):
         row = open_prs.get((rec.get('repo'), rec.get('pr')))
-        if row is None or verdict_posted_for_head(dict(row, headRefOid=rec.get('head') or '')):
+        if row is None or qa_verdict_names_head(dict(row, headRefOid=rec.get('head') or '')):
             trial_event(
                 'verdict', 'fresh', now=now, dispatch_id=did, repo=rec.get('repo', ''), pr=rec.get('pr', ''),
                 head=rec.get('head', ''), duration_s=int(now - (rec.get('started_at') or now)),
@@ -9954,9 +10068,15 @@ def tier0_auto_ship_on(config, repo):
 
 
 def auto_ship_pending(config, state, repo, pr_row):
-    """True when fleet-watch auto-ships this repo and has not yet tried this head (#1730, #2259)."""
+    """True when fleet-watch auto-ships this repo and has not yet tried this head, or will retry it (#1730, #2259, #2346)."""
     head = pr_row.get('headRefOid') or ''
-    return tier0_auto_ship_on(config, repo) and not ((state.get('issue_scan_ship') or {}).get(repo) or {}).get(head)
+    if not tier0_auto_ship_on(config, repo):
+        return False
+    tried = ((state.get('issue_scan_ship') or {}).get(repo) or {}).get(head)
+    retry = ((state.get('issue_scan_ship_retry') or {}).get(repo) or {}).get(str(pr_row.get('number'))) or {}
+    # A changed gate fingerprint makes the issue scan ship again, so a fixed body or a new Countersign is pending too.
+    return (not tried or (tried is not True and tried != ship_gate_fingerprint(pr_row))
+            or (retry.get('head') == head and retry.get('tries', 0) < SHIP_RETRY_MAX))
 
 
 def review_to_verifier_s(pr_row, head, now):
@@ -10220,6 +10340,17 @@ def babysit_pass(
         if unknown_builder_parked(state, repo, number, head):
             lines.append(_babysit_line(repo, number, head, 'skip', 'unknown-builder-parked'))
             continue
+        root = roots.get(repo) if isinstance(roots.get(repo), str) else ''
+        repo_root = root if root and os.path.isdir(root) else None
+        # Before the per head skip below: a tagged role can FAIL this head after its qa verifier started (#2346).
+        if (not dry_run and any(role for role in uncovered_verdict_fails(pr_row) if role)
+                and head_checks_status(pr_row) == 'SUCCESS'
+                and not rework_needed_at_head(pr_row, None, repo, repo_root=repo_root)):
+            stale_role = role_fail_notice(state, repo, pr_row)
+            if stale_role:
+                notices.append(stale_role)
+                if persist_state:
+                    persist_state()
         record = babysit_record(state, repo, number)
         reported = record.get('head') == head and record.get('action') == 'report'
         if record.get('head') == head and record.get('action') and not reported:
@@ -10255,8 +10386,6 @@ def babysit_pass(
             else:
                 lines.append(_babysit_line(repo, number, head, 'skip', 'already'))
                 continue
-        root = roots.get(repo) if isinstance(roots.get(repo), str) else ''
-        repo_root = root if root and os.path.isdir(root) else None
         try:
             owner = owner_check(pr_row, repo_root=repo_root)
         except TypeError:
@@ -10287,13 +10416,15 @@ def babysit_pass(
         )
         if (status == 'SUCCESS' and not verdict_posted_for_head(pr_row) and not needs_fix
                 and review_gate_open(pr_row, repo)):
-            if tier0_ship_pending(config, state, repo, pr_row):
+            # ship.sh refuses an unanswered qa FAIL on every lane, so such a PR does not wait for the auto-ship (#2346).
+            qa_fail = '' in uncovered_verdict_fails(pr_row)
+            if not qa_fail and tier0_ship_pending(config, state, repo, pr_row):
                 lines.append(_babysit_line(repo, number, head, 'skip', 'tier0-ship'))
                 continue
             # A size:S PR never gets a verifier: it ships on a cold Review PASS and green Checks (#2259). A Review PASS
             # model=none is no review, so it waits for the builder to rerun pr-review.sh; stage_budget flags it if that stalls.
             # Like tier 0, a verifier starts once the auto-ship tried this head or when this repo is not auto-shipped.
-            if auto_ship_pending(config, state, repo, pr_row) and pr_budget_size(repo, pr_row) == 'S':
+            if not qa_fail and auto_ship_pending(config, state, repo, pr_row) and pr_budget_size(repo, pr_row) == 'S':
                 lines.append(_babysit_line(repo, number, head, 'skip',
                                            'size-s' if cold_review_passed_at_head(pr_row) else 'size-s-needs-cold-review'))
                 continue
@@ -11049,6 +11180,7 @@ def _issue_scan_pass(
             continue
         root = _issue_scan_repo_root(config, repo)
         shipped = ship_heads.setdefault(repo, {})
+        ship_retries = state.setdefault('issue_scan_ship_retry', {}).setdefault(repo, {})
         seen = rework_heads.setdefault(repo, {})
         pending = rework_pending.setdefault(repo, {})
         rounds = rework_rounds.setdefault(repo, {})
@@ -11125,7 +11257,12 @@ def _issue_scan_pass(
                     continue
             pr_class = classify_open_pr(pr_row, workflow_watch_prior, repo, repo_root=root)
             if pr_class == 'ready':
-                if shipped.get(head):
+                gate = ship_gate_fingerprint(pr_row)
+                if shipped.get(head) is True:
+                    shipped[head] = gate  # recorded before #2346: adopt it, so a deploy does not re-ship every head
+                    if persist_state:
+                        persist_state()
+                if shipped.get(head) == gate and not ship_retry_due(ship_retries, pr_num, head, now):
                     continue
                 # The verifier ships right after its PASS (#1679). This fallback waits 15 minutes for it.
                 if verdict_age_seconds(pr_row, now) < SHIP_FALLBACK_AFTER:
@@ -11144,17 +11281,29 @@ def _issue_scan_pass(
                         persist_state()
                     continue
                 budget_skip_clear(state, 'ship', repo, pr_num)
-                shipped[head] = True
+                shipped[head] = gate
                 if persist_state:
                     persist_state()
                 code, reason = start_result_parts(start_worker(command))
+                retry = ship_retries.get(str(pr_num)) or {}
+                tries = (retry.get('tries', 0) if retry.get('head') == head else 0) + 1
+                if ship_failure_transient(code, reason):
+                    ship_retries[str(pr_num)] = {'head': head, 'tries': tries, 'at': now}
+                else:
+                    ship_retries.pop(str(pr_num), None)
+                if persist_state:
+                    persist_state()
                 if code == 0:
                     notices.append('ship %s #%d %s' % (repo, pr_num, head[:8]))
                     log_bits.append('ship_start=%s' % head[:8])
                     count_started()
                 else:
-                    # Once per head: shipped[head] is already set, so there is no retry loop.
-                    notices.append('ship refused %s #%d %s: %s' % (repo, pr_num, head[:8], reason or 'exit %d' % code))
+                    # A gate refusal waits for a new head or gate fingerprint. A transient one retries up to
+                    # SHIP_RETRY_MAX times, SHIP_RETRY_AFTER apart, so the loop is bounded.
+                    left = SHIP_RETRY_MAX - tries if str(pr_num) in ship_retries else 0
+                    notices.append('ship refused %s #%d %s: %s%s' % (
+                        repo, pr_num, head[:8], reason or 'exit %d' % code,
+                        ' (retry in %dm, %d left)' % (SHIP_RETRY_AFTER // 60, left) if left > 0 else ''))
                     log_bits.append('ship_fail=%d' % pr_num)
                     count_failed()
                 continue
