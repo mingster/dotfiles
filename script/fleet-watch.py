@@ -7380,12 +7380,10 @@ def uncovered_verdict_fails(pr):
     return {role: head for role, (failed, head) in newest.items() if failed}
 
 
-def verdict_posted_for_head(pr):
-    """True when a Verdict line names this head and the untagged role has no FAIL left at another head (#2346)."""
+def verdict_names_head(pr):
+    """True when a Verdict line names this head, including an agent= model= suffix."""
     head = pr.get('headRefOid') or ''
     if not re.fullmatch(r'[0-9a-f]{40}', head):
-        return False
-    if uncovered_verdict_fails(pr).get('', head) != head:
         return False
     for comment in pr.get('comments') or []:
         if not isinstance(comment, dict):
@@ -7394,6 +7392,12 @@ def verdict_posted_for_head(pr):
         if match and match.group('head') == head:
             return True
     return False
+
+
+def verdict_posted_for_head(pr):
+    """True when a Verdict line names this head and the untagged role has no FAIL left at another head (#2346)."""
+    head = pr.get('headRefOid') or ''
+    return verdict_names_head(pr) and uncovered_verdict_fails(pr).get('', head) == head
 
 
 def role_fail_notice(state, repo, pr_row):
@@ -8946,25 +8950,18 @@ _UI_PATH_RE = re.compile(r'\.(?:tsx|jsx|css)$|^web/src/(?:components|app)/')
 _PHONE_CHECK_RE = re.compile(r'390\s*[x×]\s*844|phone check', re.I)
 
 
-def fetch_issue_body(repo, number, run=subprocess.run):
-    """Body of one issue, or None when gh fails."""
-    try:
-        done = run(['gh', 'issue', 'view', str(number), '--repo', repo, '--json', 'body'],
-                   capture_output=True, text=True, timeout=30, check=True)
-        return json.loads(done.stdout).get('body') or ''
-    except (subprocess.SubprocessError, OSError, ValueError, AttributeError):
-        return None
-
-
-def pr_needs_browser(repo, pr_row, issue_body=None):
+def pr_needs_browser(repo, pr_row):
     """True when a PR's verifier needs a browser host (#2345): a UI file changed, or a closing issue asks for a phone
-    check. An unknown or possibly cut off file list, or an unreadable issue, counts as True."""
+    check in its body or a comment. An unknown or possibly cut off file list, or an unreadable issue, counts as True."""
     paths = pr_file_paths(pr_row)
     if not paths or len(paths) >= 100 or any(_UI_PATH_RE.search(path) for path in paths):
         return True
     for number in sorted({int(n) for n in _CLOSING_REF.findall(pr_row.get('body') or '')}):
-        body = (issue_body or fetch_issue_body)(repo, number)
-        if body is None or _PHONE_CHECK_RE.search(body):
+        issue = fetch_lint_issue(repo, number)
+        if issue is None:
+            return True
+        texts = [issue.get('body')] + [c.get('body') for c in issue.get('comments') or [] if isinstance(c, dict)]
+        if any(_PHONE_CHECK_RE.search(text or '') for text in texts):
             return True
     return False
 
@@ -9807,7 +9804,7 @@ def standing_idle(rec, open_prs):
     row = open_prs.get((rec.get('repo'), rec.get('current_pr')))
     if row is None:
         return True
-    return verdict_posted_for_head(dict(row, headRefOid=rec.get('current_head') or ''))
+    return verdict_names_head(dict(row, headRefOid=rec.get('current_head') or ''))
 
 
 def standing_retire(state, host, rec, reason, rows, release_worker, now, log_bits, event='retire'):
@@ -9890,7 +9887,7 @@ def trial_fresh_housekeeping(state, open_prs, now):
         return
     for did, rec in list(bucket.items()):
         row = open_prs.get((rec.get('repo'), rec.get('pr')))
-        if row is None or verdict_posted_for_head(dict(row, headRefOid=rec.get('head') or '')):
+        if row is None or verdict_names_head(dict(row, headRefOid=rec.get('head') or '')):
             trial_event(
                 'verdict', 'fresh', now=now, dispatch_id=did, repo=rec.get('repo', ''), pr=rec.get('pr', ''),
                 head=rec.get('head', ''), duration_s=int(now - (rec.get('started_at') or now)),

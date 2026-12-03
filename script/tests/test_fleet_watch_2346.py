@@ -84,6 +84,15 @@ class PerRoleFail(unittest.TestCase):
         self.assertFalse([n for n in notices if 'secops-finops' in str(n)], notices)
 
 
+class AssignedHead(unittest.TestCase):
+    def test_a_standing_verifier_is_free_once_its_head_has_a_verdict_even_after_a_later_fail(self):
+        pr_row = row()
+        assigned = pr_row['headRefOid']
+        pr_row['comments'] += [verdict('PASS', assigned), verdict('FAIL', OLD)]
+        rec = {'repo': REPO, 'current_pr': 1, 'current_head': assigned}
+        self.assertTrue(fw.standing_idle(rec, {(REPO, 1): pr_row}))
+
+
 def scan(pr_row, state, rc=1):
     starts = []
     notices, bits = fw.issue_scan_pass(

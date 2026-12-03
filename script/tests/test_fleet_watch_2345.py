@@ -25,7 +25,7 @@ from test_fleet_watch_1730 import BIG_CODE, PICK, REPO, UI_CODE, pr, scan_config
 CONFIG = {'browser_hosts': ['shots'], 'host_caps': {'plain': 4, 'shots': 4}}
 
 
-def started_spec(pr_row, issue='plain backend work'):
+def started_spec(pr_row, issue='plain backend work', comments=()):
     """The brief of the verifier one babysit pass starts for this PR."""
     specs = []
 
@@ -33,7 +33,8 @@ def started_spec(pr_row, issue='plain backend work'):
         specs.append(Path(command[command.index('--spec') + 1]))
         return fw.BabysitStartResult(0)
 
-    with tempfile.TemporaryDirectory() as root, patch.object(fw, 'fetch_issue_body', return_value=issue):
+    found = None if issue is None else {'body': issue, 'comments': [{'body': c} for c in comments]}
+    with tempfile.TemporaryDirectory() as root, patch.object(fw, 'fetch_lint_issue', return_value=found):
         fw.babysit_pass(scan_config(root), {}, [], pr_fetch=lambda _r: [pr_row], start_worker=start,
                         pick=PICK, owner_check=lambda _pr, **_kw: None)
     assert len(specs) == 1, specs
@@ -72,6 +73,10 @@ class VerifierHost(unittest.TestCase):
     def test_a_phone_check_in_the_closing_issue_needs_a_browser(self):
         for text in ('## Verify\ncheck at 390x844', '## Acceptance\n- [ ] Phone check'):
             self.assertFalse(allows(started_spec(self.closing(BIG_CODE), issue=text), 'plain'), text)
+
+    def test_a_phone_check_in_an_issue_comment_needs_a_browser(self):
+        spec = started_spec(self.closing(BIG_CODE), comments=('## Acceptance\n- [ ] check at 390x844',))
+        self.assertFalse(allows(spec, 'plain'))
 
     def test_an_unreadable_issue_or_unknown_files_need_a_browser(self):
         self.assertFalse(allows(started_spec(self.closing(BIG_CODE), issue=None), 'plain'))
