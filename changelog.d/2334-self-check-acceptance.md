@@ -1,0 +1,1 @@
+check-pr-body.sh now refuses a PR body whose `## Self-check` has no entry for an acceptance checkbox of the linked issue, and names each missing line. The fullstack-dev role gains four Self-check rules (quote spec lines, repo-wide search for "every X" fixes, reachable screenshots, one version per doc) and a `Checks:` line for the head-checks state at the final head.

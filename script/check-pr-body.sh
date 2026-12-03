@@ -8,6 +8,8 @@
 # line (Closes #<n> when --issue is given), and no unchecked Acceptance box. With --title it also runs
 # check-pr-body-issues.sh (#1688): each issue number in the title must be closed or referred to in the body.
 # --repo-dir <dir> names the target project checkout (default the current directory) for the diff and the Perf: rule.
+# Acceptance (#2334): when the linked issue (--issue, else the first Closes/Refs #N in the body) has "- [ ]" boxes under
+# its Acceptance heading, the Self-check must quote the first words of each one; the message names the missing lines.
 # Readers: rule (#1882): --diff <file>, else the target checkout's diff from its merge base with origin/HEAD
 # (or origin/main) to HEAD; outside a checkout the rule is off. --asked yes|no is passed on (no means the
 # Decisions: rule applies).
@@ -40,6 +42,29 @@ if [ -z "$diff" ]; then
     diff=$(mktemp)
     trap 'rm -f "$diff"' EXIT
     git -C "$repo_dir" diff "$base" HEAD >"$diff"
+  fi
+fi
+
+# #2334: one Self-check entry per acceptance checkbox of the linked issue.
+n=$issue
+[ -n "$n" ] || n=$(grep -ioE -m1 '(closes|refs|fixes) #[0-9]+' "$file" | grep -oE '[0-9]+' || true)
+if [ -n "$n" ]; then
+  ibody=$(cd "$repo_dir" && gh api "repos/${repo:-{owner\}/{repo\}}/issues/$n" --jq .body 2>/dev/null) || ibody=""
+  if missing=$(printf '%s' "$ibody" | python3 -c '
+import re, sys
+def norm(t): return re.sub(r"[`*_]", "", t).lower()
+issue, body = sys.stdin.read(), open(sys.argv[1]).read()
+m = re.search(r"^##\s+Acceptance\b.*?\n(.*?)(?=^##\s|\Z)", issue, re.S | re.M)
+sc = re.search(r"^##\s+Self-check\b.*?\n(.*?)(?=^##\s|\Z)", body, re.S | re.M)
+sc = norm(sc.group(1)) if sc else ""
+miss = []
+for line in (m.group(1) if m else "").splitlines():
+    b = re.match(r"\s*[-*]\s+\[[ xX]\]\s+(.+)", line)
+    if b and " ".join(norm(b.group(1)).split()[:4]) not in " ".join(sc.split()): miss.append("  - " + b.group(1))
+print("\n".join(miss)); sys.exit(1 if miss else 0)' "$file" 2>&1); then :; else
+    echo "check-pr-body: refused: the ## Self-check has no entry for these acceptance lines of #$n:" >&2
+    printf '%s\n' "$missing" >&2
+    exit 1
   fi
 fi
 

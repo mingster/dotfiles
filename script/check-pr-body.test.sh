@@ -52,7 +52,7 @@ run --issue abc "$TMP/good.md"
 [ "$rc" -eq 2 ] && ok "a non numeric --issue is a usage error" || bad "abc (rc=$rc)"
 
 mkdir "$TMP/bin"
-printf '#!/usr/bin/env bash\necho "$*" >"%s/gh.args"; echo "${2##*/}"\n' "$TMP" >"$TMP/bin/gh"
+printf '#!/usr/bin/env bash\necho "$*" >"%s/gh.args"\ncase "$*" in *"--jq .body"*) cat "%s/issue-${2##*/}.md" 2>/dev/null; exit 0 ;; esac\necho "${2##*/}"\n' "$TMP" "$TMP" >"$TMP/bin/gh"
 chmod +x "$TMP/bin/gh"
 PATH="$TMP/bin:$PATH"
 # --title runs check-pr-body-issues.sh (#1688): a body that skips a title issue fails.
@@ -63,6 +63,29 @@ if [ "$rc" -eq 1 ] && grep -qF "#7" <<<"$out"; then ok "--title naming an issue 
 
 run --title "fix: thing (#5)" --repo o/r "$TMP/good.md"
 if [ "$rc" -eq 0 ] && grep -qF "repos/o/r/issues/5" "$TMP/gh.args"; then ok "--repo is passed to the issue lookup"; else bad "--repo (rc=$rc, $(cat "$TMP/gh.args"))"; fi
+
+# #2334: the Self-check holds one entry per acceptance checkbox of the linked issue.
+cat >"$TMP/issue-5.md" <<'I'
+## Problem
+x
+## Acceptance
+- [ ] check-pr-body.sh fails a body whose Self-check misses a line, with a test.
+- [x] fullstack-dev.md carries rules (a) to (d).
+I
+run "$TMP/good.md"
+if [ "$rc" -eq 1 ] && grep -qF "check-pr-body.sh fails a" <<<"$out" && grep -qF "fullstack-dev.md carries rules" <<<"$out"; then ok "a Self-check missing both acceptance lines is refused and names them"; else bad "acceptance missing (rc=$rc, $out)"; fi
+{ cat "$TMP/good.md"; printf -- '- check-pr-body.sh fails a body: bash script/check-pr-body.test.sh, ok\n'; } >"$TMP/one.md"
+run "$TMP/one.md"
+if [ "$rc" -eq 1 ] && grep -qF "fullstack-dev.md carries rules" <<<"$out" && ! grep -qF "missing: check-pr-body.sh" <<<"$out"; then ok "only the unquoted acceptance line is named"; else bad "one missing (rc=$rc, $out)"; fi
+{ cat "$TMP/one.md"; printf -- '- `fullstack-dev.md` carries rules (a) to (d): grep -c rule fullstack-dev.md, 4\n'; } >"$TMP/all.md"
+run "$TMP/all.md"
+[ "$rc" -eq 0 ] && ok "a Self-check quoting every acceptance line passes" || bad "all quoted (rc=$rc, $out)"
+run --issue 5 "$TMP/all.md"
+[ "$rc" -eq 0 ] && ok "--issue picks the same issue" || bad "issue flag (rc=$rc, $out)"
+printf 'Closes #5\n\nBuilder: agent=claude model=x\n\n## Self-check\n$ cmd\nout\n\n## Readers\n- check-pr-body.sh fails a body\n- fullstack-dev.md carries rules\n' >"$TMP/outside.md"
+run "$TMP/outside.md"
+if [ "$rc" -eq 1 ] && grep -qF "acceptance lines" <<<"$out"; then ok "acceptance words outside the Self-check section do not count"; else bad "outside section (rc=$rc, $out)"; fi
+rm "$TMP/issue-5.md"
 
 # #1882: --diff turns on the Readers: rule, --asked no the Decisions: rule.
 cat >"$TMP/shared.diff" <<'D'
