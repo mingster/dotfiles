@@ -274,6 +274,10 @@ def repos_for_env(config: dict) -> dict[str, dict[str, str]]:
 
 def _norm_path(raw: str) -> str:
     expanded = os.path.expanduser(raw.strip())
+    if not expanded:
+        return ''
+    if _is_path_like(expanded):
+        expanded = os.path.abspath(expanded)
     return expanded.rstrip('/') or '/' if expanded.startswith('/') else expanded.rstrip('/')
 
 
@@ -324,6 +328,15 @@ def _repo_roots_maps(config: dict) -> tuple[dict[str, str], dict[str, str], dict
         (config.get('issue_scan') or {}).get('repo_roots') if isinstance(config.get('issue_scan'), dict) else None,
         (config.get('babysit') or {}).get('repo_roots') if isinstance(config.get('babysit'), dict) else None,
     ):
+        if isinstance(block, list):
+            for raw_path in block:
+                if not isinstance(raw_path, str) or not raw_path.strip():
+                    continue
+                norm = _norm_path(raw_path)
+                slug = _git_origin_slug(norm)
+                if slug:
+                    record_slug_path(slug, norm)
+            continue
         if not isinstance(block, dict):
             continue
         for slug, val in block.items():

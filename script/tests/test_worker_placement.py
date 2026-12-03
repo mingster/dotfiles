@@ -129,6 +129,34 @@ class RepoPathMapping(unittest.TestCase):
             self.assertEqual(result.get('host'), 'host-remote-a')
             self.assertEqual(result.get('repo'), 'id:ra-demo')
 
+    def test_list_form_repo_roots_and_relative_path(self):
+        import os
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / 'list-app'
+            repo.mkdir()
+            subprocess.run(['git', '-C', str(repo), 'init', '-q'], check=True)
+            subprocess.run(['git', '-C', str(repo), 'remote', 'add', 'origin', 'https://github.com/owner/list-app.git'], check=True)
+            real_repo = str(repo.resolve())
+            cfg = {
+                'local_host': 'host-primary',
+                'repo_roots': [real_repo],
+                'worker_placement': {
+                    'repos': {
+                        'host-remote-a': {real_repo: 'id:ra-list'},
+                        'host-remote-b': {'owner/list-app': 'id:rb-list'},
+                    },
+                },
+            }
+            self.assertEqual(wp.translate_repo(cfg, 'host-remote-a', 'owner/list-app'), 'id:ra-list')
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(real_repo)
+                self.assertEqual(wp.translate_repo(cfg, 'host-remote-a', '.'), 'id:ra-list')
+                self.assertEqual(wp.translate_repo(cfg, 'host-remote-b', '.'), 'id:rb-list')
+            finally:
+                os.chdir(old_cwd)
+
 
 if __name__ == '__main__':
     unittest.main()

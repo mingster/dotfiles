@@ -1246,5 +1246,64 @@ out=$(FLEET_WATCH_CONFIG="$tmp/r2348-fleet.json" bash "$lint" "$tmp/r2348-conf-o
 set -e
 if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2348: repo with head-checks.conf verify-command passes when present (ec=$ec, out=$out)"; fi
 
+# 2348 follow-up: trailing whitespace on # verify-command:, list-form repo_roots in fleet-watch-elon.json,
+# ~ expansion in $2, and verify_commands lookup by repo_dir when brief has only Refs: #42.
+printf '# verify-command: bun test --isolate   \n' >"$tmp/r2348-conf/.agents/head-checks.conf"
+set +e
+out=$(FLEET_WATCH_CONFIG="$tmp/r2348-fleet.json" bash "$lint" "$tmp/r2348-conf-ok.md" 2>&1); ec=$?
+set -e
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2348: trailing spaces on # verify-command: should be trimmed (ec=$ec, out=$out)"; fi
+
+mkdir -p "$tmp/r2348-none/.agents"
+printf '# verify-command: none   \n' >"$tmp/r2348-none/.agents/head-checks.conf"
+set +e
+out=$(bash "$lint" "$tmp/r2348-nochecks.md" "$tmp/r2348-none" 2>&1); ec=$?
+set -e
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2348: trailing spaces on # verify-command: none should pass (ec=$ec, out=$out)"; fi
+
+mkdir -p "$tmp/r2348-home/.claude/state" "$tmp/r2348-home/list-nochecks"
+git -C "$tmp/r2348-home/list-nochecks" init -q
+git -C "$tmp/r2348-home/list-nochecks" remote add origin https://github.com/owner/list-nochecks.git
+printf '{"repo_roots":["%s/r2348-home/list-nochecks"]}\n' "$tmp" >"$tmp/r2348-home/.claude/state/fleet-watch-elon.json"
+sed 's#mingster/demo-nochecks#owner/list-nochecks#g' "$tmp/r2348-nochecks.md" >"$tmp/r2348-list.md"
+set +e
+out=$(HOME="$tmp/r2348-home" env -u FLEET_WATCH_CONFIG -u FLEET_PLACEMENT_CONFIG bash "$lint" "$tmp/r2348-list.md" 2>&1); ec=$?
+set -e
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2348: list-form repo_roots in ~/.claude/state/fleet-watch-elon.json should pass (ec=$ec, out=$out)"; fi
+
+set +e
+out=$(HOME="$tmp/r2348-home" env -u FLEET_WATCH_CONFIG -u FLEET_PLACEMENT_CONFIG bash "$lint" "$tmp/r2348-nochecks.md" "~/list-nochecks" 2>&1); ec=$?
+set -e
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2348: tilde in target-repo-dir should expand (ec=$ec, out=$out)"; fi
+
+mkdir -p "$tmp/r2348-custom-dir"
+cat >"$tmp/r2348-fleet-bydir.json" <<EOF
+{
+  "repo_roots": {"owner/custom-bydir": "$tmp/r2348-custom-dir"},
+  "verify_commands": {"owner/custom-bydir": "npm test"}
+}
+EOF
+cat >"$tmp/r2348-shortref-miss.md" <<'EOF'
+Refs: #42
+
+## Acceptance
+- [ ] Fix works.
+
+## Out of scope
+Nothing else.
+
+## Allowed files
+- src/app.ts
+
+Grill approved: owner
+
+## Verify
+Run pytest.
+EOF
+set +e
+out=$(FLEET_WATCH_CONFIG="$tmp/r2348-fleet-bydir.json" bash "$lint" "$tmp/r2348-shortref-miss.md" "$tmp/r2348-custom-dir" 2>&1); ec=$?
+set -e
+if [ "$ec" -eq 1 ] && [ "$out" = "brief-lint: Verify must run npm test" ]; then ok; else bad "2348: verify_commands keyed by slug should apply when repo_dir is passed with short Refs (ec=$ec, out=$out)"; fi
+
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
