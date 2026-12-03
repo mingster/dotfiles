@@ -13084,13 +13084,14 @@ def agy_signin_notices(config, workers, read=None, now=None, env_names=None):
 
 
 def grok_weekly_limit_watch(config, workers, read=None, now=None):
-    """Read the screen of each Grok worker whose terminal is still there. Grok's weekly limit screen blocks Grok in
-    the usage gate for a week, so no more Grok starts are wasted and the coordinator need not mark it (#2262).
-    Returns the reset time when a block was recorded, else None."""
+    """Read the screen of each Grok worker that has a terminal handle, released or not. Grok's weekly limit screen
+    blocks Grok in the usage gate for a week, so no more Grok starts are wasted and the coordinator need not mark it
+    (#2262). A worker that dies at once is released before the next pass, so a released row is still read, and a
+    read that fails is skipped (#2335). Returns the reset time when a block was recorded, else None."""
     agy = _agy_signin()
     gate = _sibling('usage_gate_family', 'usage-gate.py')
     for w in workers or []:
-        if not isinstance(w, dict) or worker_agent_id(w) != 'grok' or worker_terminal_released(w):
+        if not isinstance(w, dict) or worker_agent_id(w) != 'grok':
             continue
         terminal = worker_terminal_handle(w)
         if not terminal:

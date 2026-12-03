@@ -2910,3 +2910,39 @@ class VerifierTable1305(unittest.TestCase):
                 status, result = self.pick(role=role, agy="blocked")
                 self.assertEqual((status, result["queue"], result["selected"]), (3, True, None))
                 self.assertNotIn("grok", [c["provider"] for c in result["candidates"]])
+
+
+class GrokBlockReason2335(unittest.TestCase):
+    """#2335: grok_result names the cause of the block."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.path = os.path.join(self.tmp, "grok-exhausted.json")
+
+    def result(self):
+        with mock.patch.object(ug, "GROK_BLOCK_FILE", self.path):
+            return ug.grok_result()
+
+    def test_a_weekly_block_says_weekly_limit(self):
+        ug.record_grok_exhausted("You hit your weekly limit.", path=self.path)
+        row = self.result()
+        self.assertEqual(row["verdict"], "blocked")
+        self.assertIn("weekly limit", row["reason"])
+
+    def test_a_402_block_says_usage_balance_exhausted(self):
+        ug.record_grok_exhausted("402 usage balance exhausted", path=self.path)
+        self.assertIn("usage balance exhausted (402)", self.result()["reason"])
+
+    def test_an_old_file_without_a_reason_still_reads_as_blocked(self):
+        with open(self.path, "w") as handle:
+            json.dump({"until": time.time() + 600}, handle)
+        row = self.result()
+        self.assertEqual(row["verdict"], "blocked")
+        self.assertIn("usage balance exhausted (402)", row["reason"])
+
+    def test_a_later_402_keeps_the_weekly_reason(self):
+        ug.record_grok_exhausted("You hit your weekly limit.", path=self.path)
+        ug.record_grok_exhausted("402 usage balance exhausted", path=self.path)
+        self.assertIn("weekly limit", self.result()["reason"])
+

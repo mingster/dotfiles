@@ -319,6 +319,18 @@ class FleetWatchFeedsTheScreen(unittest.TestCase):
             raise RuntimeError('gone')
         self.assertIsNone(fw.grok_weekly_limit_watch({}, [self.worker()], now=GROK_NOW, read=fail))
 
+    # #2335: a Grok worker that dies at once is released before the next pass, so the pass used to skip it.
+    def test_a_released_grok_worker_whose_screen_shows_the_limit_still_blocks_grok(self):
+        row = dict(self.worker(), status='released', released=True)
+        until = fw.grok_weekly_limit_watch({}, [row], now=GROK_NOW, read=lambda t, e: orca_screen(SCREEN))
+        self.assertEqual(until, GROK_NOW + WEEK)
+        self.assertEqual(ug.grok_blocked_until(GROK_NOW + 3600, self.path), GROK_NOW + WEEK)
+
+    def test_a_wide_terminal_box_around_the_limit_line_still_matches(self):
+        wide = '│ You hit your weekly limit.' + ' ' * 140 + '│'
+        path = os.path.join(tempfile.mkdtemp(), 'g.json')
+        self.assertEqual(ug.record_grok_exhausted(wide, now=GROK_NOW, path=path), GROK_NOW + WEEK)
+
 
 if __name__ == '__main__':
     unittest.main()
