@@ -190,6 +190,10 @@ def changed_definitions(diff):
     return names
 
 
+_LIST_ITEM = re.compile(r'^\s*(?:[-*]|[0-9]+[.)])\s+\S')
+_OTHER_LABEL = re.compile(r'^(?:\*\*)?(?:Decisions|Builder|Perf|Tests|Checks):(?:\*\*)?', re.I)
+
+
 def _labeled_section(body, label):
     """Text of a '## <label>' section, or of a '<label>:' line plus the list under it. None when absent."""
     heading = _section(body, re.compile(r'^## %s\b' % label, re.I))
@@ -209,6 +213,31 @@ def _labeled_section(body, label):
     return None
 
 
+def _labeled_section_after_blank(body, label):
+    """Lines after the first blank line of an inline '<label>:' section, before the next heading or label."""
+    if _section(body, re.compile(r'^## %s\b' % label, re.I)) is not None:
+        return []
+    lines = (body or '').splitlines()
+    for index, line in enumerate(lines):
+        if not re.match(r'^\s*(?:\*\*)?%s:(?:\*\*)?(.*)$' % label, line.strip(), re.I):
+            continue
+        tail = lines[index + 1:]
+        for offset, rest in enumerate(tail):
+            stripped = rest.strip()
+            if _ANY_HEAD.match(stripped) or _OTHER_LABEL.match(stripped):
+                return []
+            if not stripped:
+                after = []
+                for follow in tail[offset + 1:]:
+                    fstripped = follow.strip()
+                    if _ANY_HEAD.match(fstripped) or _OTHER_LABEL.match(fstripped):
+                        break
+                    after.append(follow)
+                return after
+        return []
+    return []
+
+
 def readers_block_reason(body, diff):
     names = changed_definitions(diff)
     if not names:
@@ -217,12 +246,27 @@ def readers_block_reason(body, diff):
     section = _labeled_section(body, 'Readers')
     if section is None:
         return need
-    items = [line.strip() for line in section.splitlines() if re.match(r'^\s*(?:[-*]|[0-9]+[.)])\s+\S', line)]
+    items = [line.strip() for line in section.splitlines() if _LIST_ITEM.match(line)]
     items = items or [line.strip() for line in section.splitlines() if line.strip()]
     missing = [name for name in names if not re.search(r'\b%s\b' % re.escape(name), section)]
     bare = [item for item in items if not (_TEST_REF.search(item) or _REASON_REF.search(item))]
     if not items or missing or bare:
-        return need
+        after_blank = _labeled_section_after_blank(body, 'Readers')
+        truncated = any(
+            _LIST_ITEM.match(line) or any(re.search(r'\b%s\b' % re.escape(name), line) for name in missing)
+            for line in after_blank
+        )
+        parts = []
+        if truncated:
+            parts.append('blank line truncated Readers: list (remove blank lines or use ## Readers)')
+        if not items:
+            parts.append('no items listed for %s' % ', '.join(names))
+        else:
+            if missing:
+                parts.append('missing symbol(s): %s' % ', '.join(missing))
+            if bare:
+                parts.append('item(s) missing test file or because/reason: %s' % '; '.join(bare))
+        return 'PR body Readers: check failed: ' + '; '.join(parts)
     return None
 
 

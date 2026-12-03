@@ -1,0 +1,1 @@
+- `script/pr-body-gate.py` now reports the exact missing symbols, bare bullets missing a test file or `because`/`reason`, and blank line truncation in `Readers:` refusals, and team docs record the `Readers:` formatting rules and same wake `needs-triage` removal after `architect-pm` triage outcomes (#2347).
