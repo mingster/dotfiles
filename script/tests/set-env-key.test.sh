@@ -122,6 +122,12 @@ before=$(cat "$F")
 out=$(python3 "$TOOL" "$F" RELAY_LABEL --quote 2>&1); rc=$?
 [ "$rc" = 0 ] && [ "$(cat "$F")" = "$before" ] && ok "quote is no-op when value has no space" || bad "quote single-word (rc=$rc)"
 
+# Embedded double-quote/backslash escaped and CRLF preserved.
+printf 'RELAY_LABEL=a "b" \\c\r\n' > "$F"
+out=$(python3 "$TOOL" "$F" RELAY_LABEL --quote 2>&1); rc=$?
+want=$(printf 'RELAY_LABEL="a \\"b\\" \\\\c"\r\n')
+[ "$rc" = 0 ] && [ "$(cat "$F")" = "$want" ] && ok "quote escapes backslash/quote and keeps CRLF" || bad "quote escape/CRLF (rc=$rc)"
+
 # Missing key, duplicate key, extra arg refused with no value printed.
 refuse "quote missing key" "$F" NO_SUCH_KEY --quote
 refuse "quote extra argument" "$F" SUPPORT_GH_TOKEN --quote extra
