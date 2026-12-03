@@ -127,11 +127,62 @@ class ReadersGateTests(unittest.TestCase):
 
     def test_reader_with_no_test_or_reason_fails(self):
         bare = GOOD + READERS.replace('covered by web/src/lib/loader.test.ts', 'billing page')
-        self.assertIn('Readers:', gate.finish_block_reason(bare, diff=SHARED_DIFF) or '')
+        reason = gate.finish_block_reason(bare, diff=SHARED_DIFF) or ''
+        self.assertIn('Readers:', reason)
+        self.assertIn('- plan: billing loader, billing page', reason)
+        self.assertNotIn('classify_worker', reason)
+
+    def test_reader_ending_in_tests_dir_names_exact_bullet(self):
+        bare = GOOD + READERS.replace('covered by web/src/lib/loader.test.ts', 'web/src/lib/__tests__/')
+        reason = gate.finish_block_reason(bare, diff=SHARED_DIFF) or ''
+        self.assertIn('Readers:', reason)
+        self.assertIn('- plan: billing loader, web/src/lib/__tests__/', reason)
+        self.assertNotIn('classify_worker', reason)
 
     def test_readers_missing_a_changed_name_fails(self):
         partial = GOOD + '\n## Readers\n- classify_worker: tested in test_fleet_watch.py\n'
-        self.assertIn('Readers:', gate.finish_block_reason(partial, diff=SHARED_DIFF) or '')
+        reason = gate.finish_block_reason(partial, diff=SHARED_DIFF) or ''
+        self.assertIn('Readers:', reason)
+        self.assertIn('plan', reason)
+        self.assertNotIn('classify_worker', reason)
+
+    def test_readers_blank_line_truncation_is_flagged(self):
+        truncated = (
+            GOOD
+            + '\nReaders:\n'
+            + '- classify_worker: script/tests/test_fleet_watch.py\n'
+            + '\n'
+            + '- plan: web/src/lib/loader.test.ts\n'
+        )
+        reason = gate.finish_block_reason(truncated, diff=SHARED_DIFF) or ''
+        self.assertIn('Readers:', reason)
+        self.assertIn('blank line', reason)
+        self.assertIn('plan', reason)
+
+    def test_readers_blank_line_immediately_after_label_is_flagged(self):
+        truncated = (
+            GOOD
+            + '\nReaders:\n'
+            + '\n'
+            + '- classify_worker: script/tests/test_fleet_watch.py\n'
+            + '- plan: web/src/lib/loader.test.ts\n'
+        )
+        reason = gate.finish_block_reason(truncated, diff=SHARED_DIFF) or ''
+        self.assertIn('Readers:', reason)
+        self.assertIn('blank line', reason)
+
+    def test_readers_blank_line_before_unrelated_label_not_flagged_as_truncation(self):
+        body_text = (
+            GOOD
+            + '\nReaders:\n'
+            + '- classify_worker: script/tests/test_fleet_watch.py\n'
+            + '\n'
+            + 'Decisions: none\n'
+        )
+        reason = gate.finish_block_reason(body_text, diff=SHARED_DIFF) or ''
+        self.assertIn('Readers:', reason)
+        self.assertIn('plan', reason)
+        self.assertNotIn('blank line', reason)
 
     def test_no_diff_keeps_the_old_behavior(self):
         self.assertIsNone(gate.finish_block_reason(GOOD))
