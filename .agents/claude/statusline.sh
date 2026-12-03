@@ -24,7 +24,7 @@ cwd=$(echo "$input" | jq -r '.workspace.current_dir // .cwd // empty' 2>/dev/nul
 
 # Extract model name
 model=$(echo "$input" | jq -r '.model.display_name // .model // empty' 2>/dev/null)
-[ -n "$model" ] || model="Argon"
+[ -n "$model" ] || model="Neon"
 
 # Extract context percentage
 ctx_pct=$(echo "$input" | jq -r '.context_window.used_percentage // 0' 2>/dev/null | cut -d. -f1)

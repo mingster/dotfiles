@@ -208,7 +208,7 @@ class Hook(unittest.TestCase):
         self.assertEqual(checks, [[]])
 
     def test_antigravity_missing_named_pool_never_uses_exhausted_flash(self):
-        for model in ("gemini-4-argon-low", "claude-sonnet", "unknown-model"):
+        for model in ("gemini-4-neon-low", "claude-sonnet", "unknown-model"):
             with self.subTest(model=model):
                 out, checks = self.run_stubbed_pool_hook(
                     "orca orchestration worker-start --agent antigravity --model " + model,
@@ -333,15 +333,15 @@ class Hook(unittest.TestCase):
 
     def test_start_must_use_pick_even_on_retry(self):
         self.claude(44, baseline=40)
-        # Grok has no live worker on this host, so a builder pick stays on Grok whatever Claude's headroom.
+        # Antigravity has no reading here, so a builder pick is Claude (Grok never builds, owner 2026-12-03).
         orca = self.idle_orca()
         for retry in ("", " --retry-of dispatch_old"):
-            deny, err = self.run_hook("orca orchestration worker-start --task t --agent claude "
+            deny, err = self.run_hook("orca orchestration worker-start --task t --agent grok "
                                     "--task-title 'fullstack-dev - job'" + retry, orca=orca)
             self.assertIsNone(deny)
-            self.assertIn("pick recommends grok", err)
+            self.assertIn("pick recommends claude", err)
             self.assertIn("claude headroom", err)
-        deny, err = self.run_hook("orca orchestration worker-start --agent grok "
+        deny, err = self.run_hook("orca orchestration worker-start --agent claude "
                                   "--task-title 'fullstack-dev - job'", orca=orca)
         self.assertIsNone(deny)
         self.assertNotIn("pick recommends", err)
@@ -400,12 +400,12 @@ class Hook(unittest.TestCase):
     def test_override_only_applies_to_its_command_and_not_spec_text(self):
         self.claude(44, baseline=40)
         orca = self.idle_orca()
-        start = "orca orchestration worker-start --agent claude --task-title 'fullstack-dev - job'"
+        start = "orca orchestration worker-start --agent grok --task-title 'fullstack-dev - job'"
         for cmd in ("USAGE_GATE_OVERRIDE=outage " + start + " && " + start,
                     start + " --spec 'USAGE_GATE_OVERRIDE=outage'",
                     "echo USAGE_GATE_OVERRIDE=outage; " + start):
             self.assertIsNone(self.run_hook(cmd, orca=orca)[0])
-            self.assertIn("pick recommends grok", self.run_hook(cmd, orca=orca)[1])
+            self.assertIn("pick recommends claude", self.run_hook(cmd, orca=orca)[1])
 
     def test_unknown_role_override_is_also_logged(self):
         self.claude(44)

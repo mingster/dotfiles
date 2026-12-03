@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck source=lib/asdf-pin.sh
 . "$(cd "$(dirname "$0")" && pwd)/lib/asdf-pin.sh"
-# usage-gate.py paces Antigravity pools to their reset and picks gemini-4-argon-high as a verifier (#2231).
+# usage-gate.py paces Antigravity pools to their reset and picks gemini-4-neon-high as a verifier (#2231).
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT" || exit 1
@@ -38,20 +38,20 @@ table = ug.table([{**pro, "provider": "antigravity/gemini-pro"}, {**flash, "prov
 check("show prints a pace for each pool",
       "pace of antigravity/gemini-pro: 20 pts/day" in table and "pace of antigravity/gemini-flash: 2.5 pts/day" in table)
 
-# 2. verifier pick: argon-high missing from the agy list falls back to its pool
+# 2. verifier pick: neon-high missing from the agy list falls back to its pool
 with tempfile.TemporaryDirectory() as t, \
         mock.patch.dict(ug.READERS, {"antigravity": lambda: pools, "claude": lambda: None}), \
-        mock.patch.object(ug, "antigravity_models", return_value={"gemini-4-argon-low"}), \
+        mock.patch.object(ug, "antigravity_models", return_value={"gemini-4-neon-low"}), \
         mock.patch.object(ug, "running_reserve", return_value=(0, 0.0)), \
         mock.patch.object(ug, "claude_switch", return_value=None), \
         mock.patch.object(ug, "grok_result", return_value={"provider": "grok", "verdict": "blocked", "reason": "x"}), \
         mock.patch.object(ug.time, "time", return_value=NOW):
     result = ug.pick("qa-sdet", "claude", None, 95, 1)
 sel = result["selected"]
-check("qa-sdet avoiding claude selects antigravity gemini-4-argon-high",
-      bool(sel) and sel["provider"] == "antigravity" and sel["model"] == "gemini-4-argon-high")
+check("qa-sdet avoiding claude selects antigravity gemini-4-neon-high",
+      bool(sel) and sel["provider"] == "antigravity" and sel["model"] == "gemini-4-neon-high")
 check("an unlisted model of a known pool is not 'model not recognized'",
-      all(c["verdict"] != "model not recognized" for c in result["candidates"] if c["model"] == "gemini-4-argon-high"))
+      all(c["verdict"] != "model not recognized" for c in result["candidates"] if c["model"] == "gemini-4-neon-high"))
 
 # 3. a Claude-built PR still gets a Gemini verifier when Gemini is under pace but below the ceiling, on the --auto path
 slow_pools = {"gemini-pro": {"pct": 70.0, "resets_at": NOW + 6 * 86400, "observed_at": NOW},

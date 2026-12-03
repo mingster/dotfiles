@@ -238,7 +238,7 @@ run
 [ -e "$tmp/claude-args" ] || fail "a headless Review comment alone does not settle the head"
 
 # #1841: a Review another run posted on this head while this run reviewed: this result is dropped
-issue_comments_set "Review: FAIL head=$sha model=gemini-4-argon-high"
+issue_comments_set "Review: FAIL head=$sha model=gemini-4-neon-high"
 cp "$tmp/issue-comments.json" "$tmp/race-comments.json"
 issue_comments_set
 printf 'Review: FAIL\nBroken.\n' > "$tmp/answer"
@@ -836,11 +836,11 @@ cp "$root/script/pr-review.sh" "$root/script/pr-body-gate.py" "$root/script/chec
   "$root/script/review-prompt.txt" "$root/script/usage-gate.py" "$real/script/"
 cp "$root/script/lib/money-paths.sh" "$real/script/lib/"
 jq 'del(.pauses)' "$root/script/usage-gate.config.json" > "$real/script/usage-gate.config.json"
-echo '{"roles":{"reviewer":{"chain":[{"provider":"antigravity","model":"gemini-3.8-flash"},{"provider":"antigravity","model":"gemini-4-argon-high"}]}}}' > "$real/presets.json"
+echo '{"roles":{"reviewer":{"chain":[{"provider":"antigravity","model":"gemini-3.8-flash"},{"provider":"antigravity","model":"gemini-4-neon-high"}]}}}' > "$real/presets.json"
 printf '#!/usr/bin/env bash\n' > "$tmp/nops/ps" # no local Antigravity server may feed real quota into pick
 cat > "$real/bin/agy" <<'F'
 #!/usr/bin/env bash
-if [ "$1" = models ]; then printf 'gemini-3.8-flash\ngemini-4-argon-high\n'; exit 0; fi
+if [ "$1" = models ]; then printf 'gemini-3.8-flash\ngemini-4-neon-high\n'; exit 0; fi
 echo "$2" >> "$FAKE/agy-calls"
 low="Your AI credits balance is too low to continue."
 if [ "$AGY_MODE" = both ]; then echo "$low"; exit 0; fi
@@ -874,10 +874,10 @@ for mode in stdout stderr; do
   rm -f "$banner"
   run_real "$mode" || { cat "$tmp/real.out"; fail "out of credits on $mode re-picks and the second reviewer answers"; }
   jq -e 'has("gemini-flash")' "$banner" >/dev/null || fail "out of credits on $mode blocks the pool"
-  [ "$(agy_calls)" = "gemini-3.8-flash,gemini-4-argon-high" ] || fail "out of credits on $mode re-picks once (got $(agy_calls))"
-  grep -qE "^Review: PASS head=$sha model=gemini-4-argon-high( patch=[^ ]+)?\$" "$tmp/posted" || fail "the re-picked review posts with its model"
+  [ "$(agy_calls)" = "gemini-3.8-flash,gemini-4-neon-high" ] || fail "out of credits on $mode re-picks once (got $(agy_calls))"
+  grep -qE "^Review: PASS head=$sha model=gemini-4-neon-high( patch=[^ ]+)?\$" "$tmp/posted" || fail "the re-picked review posts with its model"
   picked=$(gate_env "$real/script/usage-gate.py" pick --role reviewer --avoid-family claude 2>/dev/null)
-  [[ "$picked" == *"--model gemini-4-argon-high"* ]] || fail "a later pick skips the blocked pool (got $picked)"
+  [[ "$picked" == *"--model gemini-4-neon-high"* ]] || fail "a later pick skips the blocked pool (got $picked)"
 done
 
 rm -f "$banner"
@@ -890,7 +890,7 @@ jq -e 'has("gemini-pro") and (has("gemini-flash") | not)' "$banner" >/dev/null \
 rm -f "$banner"
 if run_real both; then fail "a second exhausted pool exits non-zero"; fi
 grep -q "exhausted twice" "$tmp/real.out" || { cat "$tmp/real.out"; fail "a second exhausted pool names the reason"; }
-[ "$(agy_calls)" = "gemini-3.8-flash,gemini-4-argon-high" ] || fail "only one re-pick (got $(agy_calls))"
+[ "$(agy_calls)" = "gemini-3.8-flash,gemini-4-neon-high" ] || fail "only one re-pick (got $(agy_calls))"
 [ ! -e "$tmp/posted" ] || fail "a second exhausted pool posts no Review"
 
 rm -f "$banner"
@@ -911,7 +911,7 @@ banner="$real/banner.json"
 rm -f "$banner"
 echo src/billing/ledger.ts > "$tmp/files"
 run_real dual || { cat "$tmp/real.out"; fail "dual review with a re-pick exits 0"; }
-[ "$(agy_calls)" = "gemini-3.8-flash,gemini-3.8-flash,gemini-4-argon-high" ] || fail "dual re-picks on the second run (got $(agy_calls))"
+[ "$(agy_calls)" = "gemini-3.8-flash,gemini-3.8-flash,gemini-4-neon-high" ] || fail "dual re-picks on the second run (got $(agy_calls))"
 grep -qE "^Review: FAIL head=$sha model=gemini-3.8-flash( patch=[^ ]+)?\$" "$tmp/posted" || fail "model= is the model of the posted FAIL: $(head -n 1 "$tmp/posted")"
 echo web/src/a.ts > "$tmp/files"
 

@@ -517,7 +517,7 @@ if [ "$apply" -eq 1 ]; then
   done
 fi
 
-# agy update, only on request (#2323): the update drops the keychain sign-in, so each host is probed right after it.
+# The agy CLI update, only on request (#2323): the update drops the keychain sign-in, so each host is probed right after it.
 agy_update_shell() { # <dotfiles path on the target>
   cat <<EOS
 [ -n "\${ZSH_VERSION:-}" ] && emulate -L sh
@@ -562,7 +562,7 @@ if [ "$update_agy" -eq 1 ]; then
     if same_host "$h" "$me"; then out=$(bash -c "$script" 2>&1) || out="__agy_failed__ exit $?"
     else out=$("$run" -o BatchMode=yes -o ConnectTimeout=8 "$h" "$script" 2>&1) || out="__agy_failed__ ssh exit $?"; fi
     case "$out" in
-      *__agy_failed__*) echo "fleet-toolchain-check: $h agy update failed: $(printf '%s\n' "$out" | sed -n 's/.*__agy_failed__ //p' | tail -1)"; rc=1; continue ;;
+      *__agy_failed__*) echo "fleet-toolchain-check: $h the agy CLI update failed: $(printf '%s\n' "$out" | sed -n 's/.*__agy_failed__ //p' | tail -1)"; rc=1; continue ;;
       *__agy_updated__*) ;;
       *) continue ;;
     esac
@@ -571,11 +571,11 @@ if [ "$update_agy" -eq 1 ]; then
       out)
         python3 "$here/agy-signin.py" mark "$h" >/dev/null 2>&1 || { echo "fleet-toolchain-check: $h could not be marked agy-unavailable; workers may still start agy there"; rc=1; }
         signed_out="$signed_out $h" ;;
-      *) echo "fleet-toolchain-check: $h agy updated, sign-in state unknown (probe gave no answer); run: bash $dotfiles/script/agy-signin-host.sh $h"; rc=1 ;;
+      *) echo "fleet-toolchain-check: $h the agy CLI updated, sign-in state unknown (probe gave no answer); run: bash $dotfiles/script/agy-signin-host.sh $h"; rc=1 ;;
     esac
   done
   if [ -n "$signed_out" ]; then
-    echo "fleet-toolchain-check: agy update signed agy out on:$signed_out. Sign in on each: bash $dotfiles/script/agy-signin-host.sh <host>"
+    echo "fleet-toolchain-check: the update signed agy out on:$signed_out. Sign in on each: bash $dotfiles/script/agy-signin-host.sh <host>"
     rc=1
   fi
 fi

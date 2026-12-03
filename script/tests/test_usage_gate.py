@@ -56,10 +56,10 @@ class Antigravity(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_flash_uses_its_own_live_quota_instead_of_exhausted_argon(self):
+    def test_flash_uses_its_own_live_quota_instead_of_exhausted_neon(self):
         # Redacted GetUserStatus projection: zero remaining is omitted by protobuf.
         payload = {"userStatus": {"cascadeModelConfigData": {"clientModelConfigs": [
-            {"label": "Gemini 4 Argon (Medium)",
+            {"label": "Gemini 4 Neon (Medium)",
              "quotaInfo": {"resetTime": "2026-11-02T07:12:32Z"}},
             {"label": "Gemini 3.8 Flash (High)",
              "quotaInfo": {"remainingFraction": 0.9889657,
@@ -71,13 +71,30 @@ class Antigravity(unittest.TestCase):
                 mock.patch.object(ug.time, "time", return_value=ug.epoch("2026-10-29T12:00:00Z")):
             for model, status, used, reset in [
                 ("gemini-3.8-flash", 0, 1.10343, "2026-10-29T19:29:49Z"),
-                ("gemini-4-argon-low", 3, 100, "2026-11-02T07:12:32Z"),
+                ("gemini-4-neon-low", 3, 100, "2026-11-02T07:12:32Z"),
                 ("gemini-3.1-pro-high", 3, 100, "2026-11-02T07:12:32Z"),
                 ("claude-sonnet-5-5-high", 0, 0, "2026-10-29T19:59:15Z")]:
                 with self.subTest(model=model), contextlib.redirect_stdout(io.StringIO()) as out:
                     self.assertEqual(ug.main(["check", "--provider", "antigravity", "--model", model]), status)
                     row = json.loads(out.getvalue())
                     self.assertEqual((row["weekly_used"], row["resets_at"]), (used, ug.epoch(reset)))
+
+    def test_neon_labels_map_to_pro_pool_and_retired_argon_is_ignored(self):
+        for name in ("Gemini 4 Neon (High)", "gemini-4-neon-medium"):
+            self.assertEqual(ug.antigravity_pool(name), "gemini-pro", name)
+        self.assertIsNone(ug.antigravity_pool("Gemini 4 Argon (Medium)"))
+        payload = {"userStatus": {"cascadeModelConfigData": {"clientModelConfigs": [
+            {"label": "Gemini 4 Argon (Medium)", "quotaInfo": {"resetTime": "2026-12-03T15:21:00Z"}},
+            {"label": "Gemini 4 Neon (High)", "quotaInfo": {"remainingFraction": 0.6,
+                                                            "resetTime": "2026-12-10T00:00:00Z"}}]}}}
+        pools = ug.antigravity_pools(fetch=lambda: payload)
+        self.assertEqual(set(pools), {"gemini-pro"})
+        self.assertAlmostEqual(pools["gemini-pro"]["pct"], 40)
+
+    def test_strong_models_name_neon_not_argon(self):
+        cfg = json.load(open(os.path.join(os.path.dirname(ug.__file__), "usage-gate.config.json")))
+        self.assertIn("neon", cfg["strong_models"])
+        self.assertNotIn("argon", cfg["strong_models"])
 
     def test_reads_model_pools_with_shared_quota(self):
         payload = {"userStatus": {"cascadeModelConfigData": {"clientModelConfigs": [
@@ -198,7 +215,7 @@ class Antigravity(unittest.TestCase):
                               if k != "reviewer"}}, f)
             with mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": path}):
                 chain, _ = ug.role_chain("reviewer")
-        self.assertIn({"provider": "antigravity", "model": "gemini-4-argon-high"}, chain)
+        self.assertIn({"provider": "antigravity", "model": "gemini-4-neon-high"}, chain)
 
     def test_show_lists_three_pools_with_local_resets(self):
         pools = {"claude": {"pct": 50, "resets_at": FUT, "observed_at": NOW},
@@ -1425,7 +1442,7 @@ class Pick(unittest.TestCase):
         with open(path) as f:
             chain = json.load(f)["roles"]["reviewer"]["chain"]
         self.assertEqual([(e["provider"], e["model"]) for e in chain],
-                         [("claude", "sonnet"), ("antigravity", "gemini-4-argon-high"),
+                         [("claude", "sonnet"), ("antigravity", "gemini-4-neon-high"),
                           ("grok", "grok-4.7")])
         self.assertEqual({ug.family(e) for e in chain}, {"gemini", "claude", "grok"})
 
@@ -1888,7 +1905,7 @@ class Reserve987(unittest.TestCase):
 
     def test_strong_models_reserve_two_points_and_others_one(self):
         with tempfile.TemporaryDirectory() as t:
-            for dispatch, model in (("ctx_a", "opus"), ("ctx_b", "sonnet"), ("ctx_c", "gemini-4-argon-high")):
+            for dispatch, model in (("ctx_a", "opus"), ("ctx_b", "sonnet"), ("ctx_c", "gemini-4-neon-high")):
                 with open(f"{t}/{dispatch}.json", "w") as f:
                     json.dump({"dispatchId": dispatch, "agent": "claude", "model": model}, f)
             workers = [{"dispatchId": d} for d in ("ctx_a", "ctx_b", "ctx_c", "ctx_unknown")]
@@ -2139,13 +2156,13 @@ class Banner(unittest.TestCase):
                 pools = ug.antigravity_reading()
                 self.assertEqual(set(pools), {"gemini-flash", "gemini-pro"})
                 self.assertEqual(ug.antigravity_result(pools, 95, NOW,
-                    model="gemini-4-argon-low")["verdict"], "allowed")
+                    model="gemini-4-neon-low")["verdict"], "allowed")
                 self.assertEqual(ug.antigravity_result(pools, 95, NOW,
                     model="gemini-3.8-flash")["verdict"], "blocked")
 
     def test_parses_pool_and_reset(self):
         self.assertEqual(ug.parse_quota_banner(self.TEXT, NOW), ("claude", NOW + 94 * 3600 + 29 * 60))
-        self.assertEqual(ug.parse_quota_banner("gemini-4-argon-low quota reached, resets in 2h", NOW),
+        self.assertEqual(ug.parse_quota_banner("gemini-4-neon-low quota reached, resets in 2h", NOW),
                          ("gemini-pro", NOW + 7200))
         self.assertIsNone(ug.parse_quota_banner("gemini-4 quota reached, resets in 2h", NOW))
         self.assertIsNone(ug.parse_quota_banner("all good", NOW))
@@ -2163,7 +2180,7 @@ class Banner(unittest.TestCase):
                 self.assertEqual(set(pools), {"claude"})
                 row = ug.antigravity_result(pools, 95, NOW + 60, model="claude-sonnet-5-5-high")
                 self.assertEqual((row["verdict"], row["blocked_until"]), ("blocked", NOW + 94 * 3600 + 29 * 60))
-                self.assertEqual(ug.antigravity_result(pools, 95, NOW + 60, model="gemini-4-argon-low")["verdict"],
+                self.assertEqual(ug.antigravity_result(pools, 95, NOW + 60, model="gemini-4-neon-low")["verdict"],
                                  "allowed")  # no reading for that pool: allowed, as in check
             with mock.patch.object(ug, "BANNER_FILE", path), \
                     mock.patch.object(ug, "antigravity_pools", return_value=None), \
@@ -2175,7 +2192,7 @@ class Banner(unittest.TestCase):
         chain = [{"provider": "antigravity", "model": "mystery-model-high"}]
         with tempfile.TemporaryDirectory() as t, \
                 mock.patch.dict(ug.READERS, {"antigravity": lambda: pools}), \
-                mock.patch.object(ug, "antigravity_models", return_value={"gemini-4-argon-low"}), \
+                mock.patch.object(ug, "antigravity_models", return_value={"gemini-4-neon-low"}), \
                 mock.patch.object(ug, "live_workers", return_value=rows(0)), \
                 mock.patch.object(ug.time, "time", return_value=NOW):
             with open(t + "/p.json", "w") as f:
@@ -2198,7 +2215,7 @@ class ProjectPresetsMergeTests(unittest.TestCase):
                     "elon": {
                         "tier": "strong",
                         "chain": [
-                            {"provider": "antigravity", "model": "gemini-4-argon-medium"},
+                            {"provider": "antigravity", "model": "gemini-4-neon-medium"},
                             {"provider": "claude", "model": "opus", "effort": "medium"},
                         ],
                     },
@@ -2371,7 +2388,7 @@ class ProjectPresetsMergeTests(unittest.TestCase):
 
 
 class BuilderCursorRoute(unittest.TestCase):
-    """Owner 2026-11-29 (#2117): builders walk Antigravity, Grok, Claude in code; --sensitive puts Claude first.
+    """Owner 2026-12-03 (#2333): builders walk Antigravity, then Claude, never Grok; --sensitive puts Claude first.
 
     The preset text may list them in any order. Strong roles other than qa-sdet never take Grok or Cursor.
     Light is whatever role pick already stores as tier light (fullstack-dev-small).
@@ -2379,7 +2396,7 @@ class BuilderCursorRoute(unittest.TestCase):
 
     PRESETS = os.path.join(os.path.dirname(__file__), "..", "..", ".orca", "presets.json")
     FS = [{"provider": "claude", "model": "sonnet", "effort": "medium"},
-          {"provider": "antigravity", "model": "gemini-4-argon-medium"},
+          {"provider": "antigravity", "model": "gemini-4-neon-medium"},
           {"provider": "cursor", "model": "grok-4.7-high"}]
     LIGHT = [{"provider": "claude", "model": "haiku"},
              {"provider": "antigravity", "model": "gemini-3.8-flash"},
@@ -2423,46 +2440,40 @@ class BuilderCursorRoute(unittest.TestCase):
         chain = [self.FS[2], self.FS[0], self.FS[1]]
         roles = {"fullstack-dev": {"tier": "workhorse", "pin": True, "chain": chain}}
         status, out = self.flags("fullstack-dev", roles, {"cursor": 5, "claude": 5, "antigravity": 40})
-        self.assertEqual((status, out), (0, "--agent antigravity --model gemini-4-argon-medium"))
+        self.assertEqual((status, out), (0, "--agent antigravity --model gemini-4-neon-medium"))
 
-    def test_sensitive_unit_picks_claude_first_then_antigravity_then_grok(self):
+    def test_sensitive_unit_picks_claude_first_then_antigravity_and_never_grok(self):
         roles = {"fullstack-dev": {"tier": "workhorse", "pin": True, "chain": self.FS}}
         status, out = self.flags("fullstack-dev", roles, {"claude": 40, "antigravity": 5}, extra=("--sensitive",))
         self.assertEqual((status, out), (0, "--agent claude --model sonnet --effort medium"))
         status, out = self.flags("fullstack-dev", roles, {"claude": 96, "antigravity": 5}, extra=("--sensitive",))
-        self.assertEqual((status, out), (0, "--agent antigravity --model gemini-4-argon-medium"))
+        self.assertEqual((status, out), (0, "--agent antigravity --model gemini-4-neon-medium"))
         status, out = self.flags("fullstack-dev", roles, {"claude": 96, "antigravity": 96}, extra=("--sensitive",))
-        self.assertEqual((status, out), (0, self.GROK))
+        self.assertEqual((status, out), (3, ""))
 
-    def test_fullstack_dev_picks_grok_after_antigravity_when_the_chain_omits_it(self):
+    def test_fullstack_dev_skips_grok_when_the_chain_omits_it(self):
         chain = [entry for entry in self.FS if entry["provider"] != "cursor"]
         roles = {"fullstack-dev": {"tier": "workhorse", "pin": True, "chain": chain}}
         status, out = self.flags("fullstack-dev", roles, {"claude": 10, "antigravity": 96})
-        self.assertEqual((status, out), (0, self.GROK))
+        self.assertEqual((status, out), (0, "--agent claude --model sonnet --effort medium"))
 
     def test_fullstack_dev_picks_antigravity_while_claude_and_grok_are_allowed(self):
         # Claude and Grok have more headroom. Builders still walk the chain: Antigravity first.
         roles = {"fullstack-dev": {"tier": "workhorse", "pin": True, "chain": self.FS}}
         status, out = self.flags("fullstack-dev", roles, {"claude": 5, "antigravity": 40})
-        self.assertEqual((status, out), (0, "--agent antigravity --model gemini-4-argon-medium"))
+        self.assertEqual((status, out), (0, "--agent antigravity --model gemini-4-neon-medium"))
 
-    def test_fullstack_dev_falls_to_grok_then_claude_when_antigravity_is_blocked(self):
+    def test_fullstack_dev_falls_to_claude_not_grok_when_antigravity_is_blocked(self):
         roles = {"fullstack-dev": {"tier": "workhorse", "pin": True, "chain": self.FS}}
         status, out = self.flags("fullstack-dev", roles, {"claude": 5, "antigravity": 96, "cursor": 5})
-        self.assertEqual((status, out), (0, self.GROK))
-        status, out = self.flags("fullstack-dev", roles,
-                                 {"grok:verdict": "blocked", "claude": 40, "antigravity": 96, "cursor": 5})
         self.assertEqual((status, out), (0, "--agent claude --model sonnet --effort medium"))
 
-    def test_claude_comes_after_grok_and_nothing_after_claude(self):
+    def test_nothing_comes_after_claude_and_grok_is_never_offered(self):
         roles = {"fullstack-dev": {"tier": "workhorse", "pin": True, "chain": self.FS}}
         status, out = self.flags("fullstack-dev", roles, {"claude": 96, "antigravity": 96, "cursor": 5})
-        self.assertEqual((status, out), (0, self.GROK))
-        status, out = self.flags("fullstack-dev", roles,
-                                 {"grok:verdict": "blocked", "claude": 96, "antigravity": 96, "cursor": 5})
         self.assertEqual((status, out), (3, ""))
 
-    def test_light_tier_picks_its_own_antigravity_then_grok_then_claude(self):
+    def test_light_tier_picks_its_own_antigravity_then_claude_never_grok(self):
         roles = {"clerk": {"tier": "light", "chain": self.LIGHT},
                  "fullstack-dev-small": {"tier": "light", "chain": self.LIGHT}}
         status, out = self.flags("clerk", roles, {"claude": 1, "antigravity": 40})
@@ -2470,12 +2481,8 @@ class BuilderCursorRoute(unittest.TestCase):
         status, out = self.flags("clerk", roles, {"claude": 40, "antigravity": 1}, extra=("--sensitive",))
         self.assertEqual((status, out), (0, "--agent claude --model haiku"))
         status, out = self.flags("fullstack-dev-small", roles, {"claude": 5, "antigravity": 96})
-        self.assertEqual((status, out), (0, self.GROK))
-        status, out = self.flags("fullstack-dev-small", roles,
-                                 {"grok:verdict": "blocked", "claude": 40, "antigravity": 96})
         self.assertEqual((status, out), (0, "--agent claude --model haiku"))
-        status, out = self.flags("fullstack-dev-small", roles,
-                                 {"grok:verdict": "blocked", "claude": 96, "antigravity": 96, "cursor": 5})
+        status, out = self.flags("fullstack-dev-small", roles, {"claude": 96, "antigravity": 96, "cursor": 5})
         self.assertEqual((status, out), (3, ""))
 
     def test_no_role_ever_gets_cursor_flags_and_all_blocked_reports_a_queue(self):
@@ -2500,7 +2507,7 @@ class BuilderCursorRoute(unittest.TestCase):
     def test_strong_roles_never_pick_grok(self):
         chain = [{"provider": "grok", "model": "grok-4.7"},
                  {"provider": "claude", "model": "opus", "effort": "medium"},
-                 {"provider": "antigravity", "model": "gemini-4-argon-high"}]
+                 {"provider": "antigravity", "model": "gemini-4-neon-high"}]
         roles = {role: {"tier": "strong", "chain": chain}
                  for role in ("elon", "architect-pm", "secops-finops")}
         for role in roles:
@@ -2511,13 +2518,13 @@ class BuilderCursorRoute(unittest.TestCase):
 
     def test_qa_sdet_picks_claude_first_and_claude_reviews_grok_work(self):
         chain = [{"provider": "claude", "model": "opus", "effort": "medium"},
-                 {"provider": "antigravity", "model": "gemini-4-argon-high"},
+                 {"provider": "antigravity", "model": "gemini-4-neon-high"},
                  {"provider": "cursor", "model": "grok-4.7-high"}]
         roles = {"qa-sdet": {"tier": "strong", "chain": chain}}
         status, out = self.flags("qa-sdet", roles, {"claude": 40, "antigravity": 5})
         self.assertEqual((status, out), (0, "--agent claude --model opus --effort medium"))
         status, out = self.flags("qa-sdet", roles, {"claude": 96, "antigravity": 5})
-        self.assertEqual((status, out), (0, "--agent antigravity --model gemini-4-argon-high"))
+        self.assertEqual((status, out), (0, "--agent antigravity --model gemini-4-neon-high"))
         status, out = self.flags("qa-sdet", roles, {"claude": 96, "antigravity": 96})
         self.assertEqual((status, out), (0, self.GROK))
         path = os.path.join(self.tmp, "presets.json")
@@ -2532,19 +2539,19 @@ class BuilderCursorRoute(unittest.TestCase):
                     "provider": p, "verdict": "allowed", "ceiling": 95, "weekly_used": 10, "reserve": 0}), \
                 mock.patch.object(ug, "antigravity_models", return_value=None):
             picked = ug.pick("qa-sdet", "claude", None, None, None)["selected"]
-        self.assertEqual((picked["provider"], picked["model"]), ("antigravity", "gemini-4-argon-high"))
+        self.assertEqual((picked["provider"], picked["model"]), ("antigravity", "gemini-4-neon-high"))
 
     def test_a_cursor_entry_in_a_chain_is_never_picked(self):
         chain = [{"provider": "cursor", "model": "grok-4.7-high"},
                  {"provider": "claude", "model": "opus", "effort": "medium"},
-                 {"provider": "antigravity", "model": "gemini-4-argon-high"}]
+                 {"provider": "antigravity", "model": "gemini-4-neon-high"}]
         roles = {"qa-sdet": {"tier": "strong", "chain": chain}}
         status, out = self.flags("qa-sdet", roles, {"grok:verdict": "blocked", "cursor": 1, "claude": 96, "antigravity": 96})
         self.assertEqual((status, out), (3, ""))
 
     def test_qa_sdet_falls_back_to_a_different_claude_model_when_other_families_are_blocked(self):
         chain = [{"provider": "claude", "model": "opus", "effort": "high"},
-                 {"provider": "antigravity", "model": "gemini-4-argon-high"},
+                 {"provider": "antigravity", "model": "gemini-4-neon-high"},
                  {"provider": "cursor", "model": "grok-4.7-high"}]
         path = os.path.join(self.tmp, "fallback.json")
         with open(path, "w") as handle:
@@ -2569,13 +2576,11 @@ class BuilderCursorRoute(unittest.TestCase):
         with open(self.PRESETS) as handle:
             roles = json.load(handle)["roles"]
         fullstack = roles["fullstack-dev"]["chain"]
-        self.assertEqual([entry["provider"] for entry in fullstack], ["antigravity", "grok", "claude"])
-        self.assertEqual(fullstack[1]["model"], "grok-4.7")
-        self.assertEqual((fullstack[2]["model"], fullstack[2].get("effort")), ("sonnet", "medium"))
+        self.assertEqual([entry["provider"] for entry in fullstack], ["antigravity", "claude"])
+        self.assertEqual((fullstack[1]["model"], fullstack[1].get("effort")), ("sonnet", "medium"))
         light = roles["fullstack-dev-small"]
         self.assertEqual(light["tier"], "light")
-        self.assertEqual([entry["provider"] for entry in light["chain"]], ["antigravity", "grok", "claude"])
-        self.assertEqual(light["chain"][1]["model"], "grok-4.7")
+        self.assertEqual([entry["provider"] for entry in light["chain"]], ["antigravity", "claude"])
         qa = roles["qa-sdet"]["chain"]
         self.assertEqual([entry["provider"] for entry in qa], ["claude", "antigravity", "grok"])
         self.assertEqual(qa[-1]["model"], "grok-4.7")
@@ -2592,7 +2597,7 @@ class StrongTierPick(unittest.TestCase):
 
     PRESETS = BuilderCursorRoute.PRESETS
     OPUS = "--agent claude --model opus --effort high"
-    ARGON = "--agent antigravity --model gemini-4-argon-high"
+    NEON = "--agent antigravity --model gemini-4-neon-high"
 
     def flags(self, role, weekly):
         def fake_run(provider, *_args, **_kwargs):
@@ -2608,11 +2613,11 @@ class StrongTierPick(unittest.TestCase):
             status = ug.main(["pick", "--role", role, "--tier", "strong"])
         return status, out.getvalue().strip()
 
-    def test_strong_tier_picks_opus_then_argon_and_never_grok(self):
+    def test_strong_tier_picks_opus_then_neon_and_never_grok(self):
         for role in ("fullstack-dev", "release-manager", "fullstack-dev-strong"):
             with self.subTest(role=role):
                 self.assertEqual(self.flags(role, {}), (0, self.OPUS))
-                self.assertEqual(self.flags(role, {"claude": 96}), (0, self.ARGON))
+                self.assertEqual(self.flags(role, {"claude": 96}), (0, self.NEON))
                 self.assertEqual(self.flags(role, {"claude": 96, "antigravity": 96}), (3, ""))
 
     def test_strong_builder_role_without_the_flag_never_picks_grok(self):
@@ -2636,7 +2641,7 @@ class StrongTierPick(unittest.TestCase):
                 mock.patch.object(ug, "antigravity_models", return_value=None):
             picked = {role: ug.pick(role, None, None, None, None)["selected"]["model"]
                       for role in ("fullstack-dev", "release-manager", "fullstack-dev-small")}
-        self.assertEqual(picked, {"fullstack-dev": "gemini-4-argon-medium", "release-manager": "sonnet",
+        self.assertEqual(picked, {"fullstack-dev": "gemini-4-neon-medium", "release-manager": "sonnet",
                                   "fullstack-dev-small": "gemini-3.8-flash-medium"})
 
 
@@ -2757,7 +2762,7 @@ class Pauses(unittest.TestCase):
 
     def test_grok_is_eligible_again_after_the_pause(self):
         with self.configure("2000-01-01"):
-            result = self.pick("fullstack-dev")
+            result = self.pick("qa-sdet", "claude")
         grok = [c for c in result["candidates"] if c["provider"] == "grok"]
         self.assertEqual([c["eligible"] for c in grok], [True])
 
@@ -2822,12 +2827,12 @@ class VerifierTable1305(unittest.TestCase):
             with self.subTest(agy=agy):
                 status, result = self.pick(agy=agy, grok_hosts=["Host-A"], host="host-a")
                 self.assertEqual((status, self.chosen(result)), (0, "antigravity"))
-                self.assertEqual(result["selected"]["model"], "gemini-4-argon-high")
+                self.assertEqual(result["selected"]["model"], "gemini-4-neon-high")
 
     def test_claude_builder_with_one_live_grok_worker_gets_antigravity(self):
         status, result = self.pick(grok_live=1, grok_hosts=["host-a"], host="host-a")
         self.assertEqual((status, self.chosen(result)), (0, "antigravity"))
-        self.assertEqual(result["selected"]["model"], "gemini-4-argon-high")
+        self.assertEqual(result["selected"]["model"], "gemini-4-neon-high")
 
     def test_a_target_host_not_in_grok_hosts_gets_antigravity(self):
         for listed, host in ((["host-a"], "host-b"), ([], "host-a"), ([], None)):

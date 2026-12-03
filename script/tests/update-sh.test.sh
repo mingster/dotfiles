@@ -3,6 +3,8 @@
 # fleet-toolchain-check.sh, reinstall only casks still outdated after the upgrade, and never restart Orca.
 # Every outside command is a stub that records its arguments.
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+# shellcheck source=script/tests/lib/asdf-pin.sh disable=SC1091
+. "$ROOT/script/tests/lib/asdf-pin.sh"
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 pass=0; fail=0
 check() { if [ "$2" = 0 ]; then pass=$((pass+1)); echo "ok   $1"; else fail=$((fail+1)); echo "FAIL $1"; fi; }

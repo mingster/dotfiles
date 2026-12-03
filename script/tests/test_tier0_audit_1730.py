@@ -280,7 +280,7 @@ class AuditFamily(unittest.TestCase):
             calls.append((role, avoid_family))
             sel = {'provider': 'claude', 'model': 'opus', 'eligible': True, 'same_family_fallback': True}
             if others:
-                sel = {'provider': 'antigravity', 'model': 'gemini-4-argon-high', 'eligible': True}
+                sel = {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'eligible': True}
             return {'selected': sel, 'candidates': [sel]}
         return fn, calls
 
@@ -289,7 +289,7 @@ class AuditFamily(unittest.TestCase):
 
     def test_claude_built_batch_starts_a_non_claude_auditor(self):
         fn, calls = self.pick(others=True)
-        self.assertEqual(fw.tier0_audit_pick(self.issue(), fn), ('antigravity', 'gemini-4-argon-high', ''))
+        self.assertEqual(fw.tier0_audit_pick(self.issue(), fn), ('antigravity', 'gemini-4-neon-high', ''))
         self.assertEqual(calls, [('qa-sdet', 'claude')])
 
     def test_no_other_family_starts_the_same_family_with_the_tag(self):
