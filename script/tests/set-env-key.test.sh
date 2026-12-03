@@ -86,5 +86,51 @@ before=$(cat "$F")
 python3 "$TOOL" "$F" K --replace-db db dev_db >/dev/null 2>&1; rc=$?
 [ "$rc" != 0 ] && [ "$(cat "$F")" = "$before" ] && ok "URL with no database refused" || bad "no database (rc=$rc)"
 
+# 6. --quote wraps an unquoted multi-word value in double quotes, no-op when already quoted, prints no value (#2339).
+printf '%s\n' "# relay" "RELAY_LABEL=alpha playground $SECRET" "OTHER_TOKEN=tok_$SECRET" > "$F"
+chmod 600 "$F"
+out=$(python3 "$TOOL" "$F" RELAY_LABEL --quote 2>&1); rc=$?
+want=$(printf '%s\n' "# relay" "RELAY_LABEL=\"alpha playground $SECRET\"" "OTHER_TOKEN=tok_$SECRET")
+[ "$rc" = 0 ] && [ "$(cat "$F")" = "$want" ] && ok "quote wraps unquoted multi-word value" || bad "quote wrap (rc=$rc)"
+[ "$out" = "quoted RELAY_LABEL" ] && ok "quote prints only 'quoted KEY'" || bad "quote output: $out"
+case "$out" in *"$SECRET"*|*alpha*|*playground*) bad "quote output printed a value" ;; *) ok "quote output prints no value" ;; esac
+mode=$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$F")
+[ "$mode" = 600 ] && ok "quote keeps mode 600" || bad "quote mode is $mode"
+[ -z "$(find "$TMP" -name '.set-env-key.*')" ] && ok "quote leaves no temp file" || bad "quote left temp file"
+
+# Already double-quoted: no-op.
+before=$(cat "$F")
+out=$(python3 "$TOOL" "$F" RELAY_LABEL --quote 2>&1); rc=$?
+[ "$rc" = 0 ] && [ "$(cat "$F")" = "$before" ] && ok "quote is no-op when already double-quoted" || bad "already double-quoted (rc=$rc)"
+[ "$out" = "already quoted RELAY_LABEL" ] && ok "already double-quoted prints only 'already quoted KEY'" || bad "already double-quoted output: $out"
+
+# Already single-quoted: no-op.
+printf '%s\n' "RELAY_LABEL='alpha playground $SECRET'" > "$F"
+before=$(cat "$F")
+out=$(python3 "$TOOL" "$F" RELAY_LABEL --quote 2>&1); rc=$?
+[ "$rc" = 0 ] && [ "$(cat "$F")" = "$before" ] && ok "quote is no-op when already single-quoted" || bad "already single-quoted (rc=$rc)"
+[ "$out" = "already quoted RELAY_LABEL" ] && ok "already single-quoted prints only 'already quoted KEY'" || bad "already single-quoted output: $out"
+
+# export prefix kept.
+printf '%s\n' "export RELAY_LABEL=alpha playground" > "$F"
+out=$(python3 "$TOOL" "$F" RELAY_LABEL --quote 2>&1); rc=$?
+[ "$rc" = 0 ] && [ "$(cat "$F")" = 'export RELAY_LABEL="alpha playground"' ] && ok "quote keeps export prefix" || bad "quote export: $(cat "$F")"
+
+# Unquoted single-word value: no-op.
+printf '%s\n' "RELAY_LABEL=singleword" > "$F"
+before=$(cat "$F")
+out=$(python3 "$TOOL" "$F" RELAY_LABEL --quote 2>&1); rc=$?
+[ "$rc" = 0 ] && [ "$(cat "$F")" = "$before" ] && ok "quote is no-op when value has no space" || bad "quote single-word (rc=$rc)"
+
+# Missing key, duplicate key, extra arg refused with no value printed.
+refuse "quote missing key" "$F" NO_SUCH_KEY --quote
+refuse "quote extra argument" "$F" SUPPORT_GH_TOKEN --quote extra
+seed
+printf '%s\n' "DUP_KEY=one two $SECRET" "DUP_KEY=three four $SECRET" >> "$F"
+before=$(cat "$F")
+out=$(python3 "$TOOL" "$F" DUP_KEY --quote 2>&1); rc=$?
+[ "$rc" != 0 ] && [ "$(cat "$F")" = "$before" ] && ok "quote duplicate key refused" || bad "quote duplicate key (rc=$rc)"
+case "$out" in *"$SECRET"*|*one*|*three*) bad "quote duplicate key printed a value" ;; *) ok "quote duplicate key prints no value" ;; esac
+
 echo "set-env-key: $pass passed, $fail failed"
 [ "$fail" = 0 ]
