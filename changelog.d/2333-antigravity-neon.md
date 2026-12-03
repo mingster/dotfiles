@@ -1,1 +1,2 @@
 The usage gate and routing now use Gemini 4 Neon in place of the retired Gemini 4 Argon: Neon labels map to the Pro pool, `strong_models` names `neon`, and presets, fleet-watch defaults and docs name `gemini-4-neon-*` (#2333).
+Builders (fullstack-dev, fullstack-dev-small) now walk Antigravity then Claude and never Grok, and the qa-sdet verifier stays Claude first, with Antigravity verifying only a Claude-built PR (owner 2026-12-03). This holds until the 2026-12-07 go-live; there is no auto-expiry code, so revert it by hand (#2333).

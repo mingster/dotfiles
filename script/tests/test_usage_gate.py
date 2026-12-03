@@ -2388,7 +2388,7 @@ class ProjectPresetsMergeTests(unittest.TestCase):
 
 
 class BuilderCursorRoute(unittest.TestCase):
-    """Owner 2026-11-29 (#2117): builders walk Antigravity, Grok, Claude in code; --sensitive puts Claude first.
+    """Owner 2026-12-03 (#2333): builders walk Antigravity, then Claude, never Grok; --sensitive puts Claude first.
 
     The preset text may list them in any order. Strong roles other than qa-sdet never take Grok or Cursor.
     Light is whatever role pick already stores as tier light (fullstack-dev-small).
@@ -2442,20 +2442,20 @@ class BuilderCursorRoute(unittest.TestCase):
         status, out = self.flags("fullstack-dev", roles, {"cursor": 5, "claude": 5, "antigravity": 40})
         self.assertEqual((status, out), (0, "--agent antigravity --model gemini-4-neon-medium"))
 
-    def test_sensitive_unit_picks_claude_first_then_antigravity_then_grok(self):
+    def test_sensitive_unit_picks_claude_first_then_antigravity_and_never_grok(self):
         roles = {"fullstack-dev": {"tier": "workhorse", "pin": True, "chain": self.FS}}
         status, out = self.flags("fullstack-dev", roles, {"claude": 40, "antigravity": 5}, extra=("--sensitive",))
         self.assertEqual((status, out), (0, "--agent claude --model sonnet --effort medium"))
         status, out = self.flags("fullstack-dev", roles, {"claude": 96, "antigravity": 5}, extra=("--sensitive",))
         self.assertEqual((status, out), (0, "--agent antigravity --model gemini-4-neon-medium"))
         status, out = self.flags("fullstack-dev", roles, {"claude": 96, "antigravity": 96}, extra=("--sensitive",))
-        self.assertEqual((status, out), (0, self.GROK))
+        self.assertEqual((status, out), (3, ""))
 
-    def test_fullstack_dev_picks_grok_after_antigravity_when_the_chain_omits_it(self):
+    def test_fullstack_dev_skips_grok_when_the_chain_omits_it(self):
         chain = [entry for entry in self.FS if entry["provider"] != "cursor"]
         roles = {"fullstack-dev": {"tier": "workhorse", "pin": True, "chain": chain}}
         status, out = self.flags("fullstack-dev", roles, {"claude": 10, "antigravity": 96})
-        self.assertEqual((status, out), (0, self.GROK))
+        self.assertEqual((status, out), (0, "--agent claude --model sonnet --effort medium"))
 
     def test_fullstack_dev_picks_antigravity_while_claude_and_grok_are_allowed(self):
         # Claude and Grok have more headroom. Builders still walk the chain: Antigravity first.
@@ -2463,23 +2463,17 @@ class BuilderCursorRoute(unittest.TestCase):
         status, out = self.flags("fullstack-dev", roles, {"claude": 5, "antigravity": 40})
         self.assertEqual((status, out), (0, "--agent antigravity --model gemini-4-neon-medium"))
 
-    def test_fullstack_dev_falls_to_grok_then_claude_when_antigravity_is_blocked(self):
+    def test_fullstack_dev_falls_to_claude_not_grok_when_antigravity_is_blocked(self):
         roles = {"fullstack-dev": {"tier": "workhorse", "pin": True, "chain": self.FS}}
         status, out = self.flags("fullstack-dev", roles, {"claude": 5, "antigravity": 96, "cursor": 5})
-        self.assertEqual((status, out), (0, self.GROK))
-        status, out = self.flags("fullstack-dev", roles,
-                                 {"grok:verdict": "blocked", "claude": 40, "antigravity": 96, "cursor": 5})
         self.assertEqual((status, out), (0, "--agent claude --model sonnet --effort medium"))
 
-    def test_claude_comes_after_grok_and_nothing_after_claude(self):
+    def test_nothing_comes_after_claude_and_grok_is_never_offered(self):
         roles = {"fullstack-dev": {"tier": "workhorse", "pin": True, "chain": self.FS}}
         status, out = self.flags("fullstack-dev", roles, {"claude": 96, "antigravity": 96, "cursor": 5})
-        self.assertEqual((status, out), (0, self.GROK))
-        status, out = self.flags("fullstack-dev", roles,
-                                 {"grok:verdict": "blocked", "claude": 96, "antigravity": 96, "cursor": 5})
         self.assertEqual((status, out), (3, ""))
 
-    def test_light_tier_picks_its_own_antigravity_then_grok_then_claude(self):
+    def test_light_tier_picks_its_own_antigravity_then_claude_never_grok(self):
         roles = {"clerk": {"tier": "light", "chain": self.LIGHT},
                  "fullstack-dev-small": {"tier": "light", "chain": self.LIGHT}}
         status, out = self.flags("clerk", roles, {"claude": 1, "antigravity": 40})
@@ -2487,12 +2481,8 @@ class BuilderCursorRoute(unittest.TestCase):
         status, out = self.flags("clerk", roles, {"claude": 40, "antigravity": 1}, extra=("--sensitive",))
         self.assertEqual((status, out), (0, "--agent claude --model haiku"))
         status, out = self.flags("fullstack-dev-small", roles, {"claude": 5, "antigravity": 96})
-        self.assertEqual((status, out), (0, self.GROK))
-        status, out = self.flags("fullstack-dev-small", roles,
-                                 {"grok:verdict": "blocked", "claude": 40, "antigravity": 96})
         self.assertEqual((status, out), (0, "--agent claude --model haiku"))
-        status, out = self.flags("fullstack-dev-small", roles,
-                                 {"grok:verdict": "blocked", "claude": 96, "antigravity": 96, "cursor": 5})
+        status, out = self.flags("fullstack-dev-small", roles, {"claude": 96, "antigravity": 96, "cursor": 5})
         self.assertEqual((status, out), (3, ""))
 
     def test_no_role_ever_gets_cursor_flags_and_all_blocked_reports_a_queue(self):
@@ -2586,13 +2576,11 @@ class BuilderCursorRoute(unittest.TestCase):
         with open(self.PRESETS) as handle:
             roles = json.load(handle)["roles"]
         fullstack = roles["fullstack-dev"]["chain"]
-        self.assertEqual([entry["provider"] for entry in fullstack], ["antigravity", "grok", "claude"])
-        self.assertEqual(fullstack[1]["model"], "grok-4.7")
-        self.assertEqual((fullstack[2]["model"], fullstack[2].get("effort")), ("sonnet", "medium"))
+        self.assertEqual([entry["provider"] for entry in fullstack], ["antigravity", "claude"])
+        self.assertEqual((fullstack[1]["model"], fullstack[1].get("effort")), ("sonnet", "medium"))
         light = roles["fullstack-dev-small"]
         self.assertEqual(light["tier"], "light")
-        self.assertEqual([entry["provider"] for entry in light["chain"]], ["antigravity", "grok", "claude"])
-        self.assertEqual(light["chain"][1]["model"], "grok-4.7")
+        self.assertEqual([entry["provider"] for entry in light["chain"]], ["antigravity", "claude"])
         qa = roles["qa-sdet"]["chain"]
         self.assertEqual([entry["provider"] for entry in qa], ["claude", "antigravity", "grok"])
         self.assertEqual(qa[-1]["model"], "grok-4.7")
@@ -2774,7 +2762,7 @@ class Pauses(unittest.TestCase):
 
     def test_grok_is_eligible_again_after_the_pause(self):
         with self.configure("2000-01-01"):
-            result = self.pick("fullstack-dev")
+            result = self.pick("qa-sdet", "claude")
         grok = [c for c in result["candidates"] if c["provider"] == "grok"]
         self.assertEqual([c["eligible"] for c in grok], [True])
 

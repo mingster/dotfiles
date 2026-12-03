@@ -60,10 +60,6 @@
           "model": "gemini-4-neon-medium"
         },
         {
-          "provider": "grok",
-          "model": "grok-4.7"
-        },
-        {
           "provider": "claude",
           "model": "sonnet",
           "effort": "medium"
@@ -176,10 +172,6 @@
         {
           "provider": "antigravity",
           "model": "gemini-3.8-flash-medium"
-        },
-        {
-          "provider": "grok",
-          "model": "grok-4.7"
         },
         {
           "provider": "claude",

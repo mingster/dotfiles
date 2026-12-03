@@ -13,7 +13,7 @@ automatic start is blocked by the daily cap; manual and coordinator starts never
 get the note "pacing: prefer a lighter model".
 show [--json] includes the exact source and reading age; pick --role ROLE retains
 its existing flags. Builder roles (fullstack-dev and Light, owner 2026-11-29) walk
-Antigravity, then Grok grok-4.7, then Claude (--sensitive puts Claude first); every other
+Antigravity, then Claude, no Grok (owner 2026-12-03, until the 2026-12-07 go-live; --sensitive puts Claude first); every other
 role walks Claude, then Antigravity, then Grok grok-4.7, nothing after.
 When all three are blocked, pick reports queue.
 The verifier of a PR (qa-sdet, reviewer) comes from VERIFIERS, one table of builder family to
@@ -1571,11 +1571,10 @@ def grok_entry(chain):
 
 
 def order_builder_chain(chain, sensitive=False):
-    """Antigravity, then Grok grok-4.7, then Claude (owner 2026-11-29); sensitive units put Claude first."""
+    """Antigravity, then Claude, no Grok builder (owner 2026-12-03, until the 2026-12-07 go-live); sensitive units put Claude first."""
     claude = [entry for entry in chain if entry.get("provider") == "claude"]
     antigravity = [entry for entry in chain if entry.get("provider") == "antigravity"]
-    grok = grok_entry(chain)
-    return [*claude, *antigravity, grok] if sensitive else [*antigravity, grok, *claude]
+    return [*claude, *antigravity] if sensitive else [*antigravity, *claude]
 
 
 def family(entry):
