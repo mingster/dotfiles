@@ -61,7 +61,8 @@ class VerifierHost(unittest.TestCase):
         return row
 
     def test_a_ui_pr_verifier_is_kept_off_a_host_with_no_browser(self):
-        for path in ('web/Button.tsx', 'a.jsx', 'styles/x.css', 'web/src/components/a.ts', 'web/src/app/page.ts'):
+        for path in ('web/Button.tsx', 'a.jsx', 'styles/x.css', 'web/src/components/a.ts', 'web/src/app/page.ts',
+                     'resources/a.blade.php', 'x.scss', 'a.vue', 'site/pages/a.ts'):
             spec = started_spec(pr(1, [{'path': path, 'additions': 300, 'deletions': 1}]))
             self.assertFalse(allows(spec, 'plain'), path)
             self.assertTrue(allows(spec, 'shots'), path)
@@ -77,6 +78,16 @@ class VerifierHost(unittest.TestCase):
     def test_a_phone_check_in_an_issue_comment_needs_a_browser(self):
         spec = started_spec(self.closing(BIG_CODE), comments=('## Acceptance\n- [ ] check at 390x844',))
         self.assertFalse(allows(spec, 'plain'))
+
+    def test_any_closing_keyword_form_is_read_for_a_phone_check(self):
+        row = pr(1, BIG_CODE)
+        row['body'] += '\nClose: #9'
+        self.assertFalse(allows(started_spec(row, issue='phone check'), 'plain'))
+
+    def test_quoted_findings_below_the_header_block_never_count(self):
+        row = pr(1, UI_CODE + [{'path': 'a.py', 'additions': 300, 'deletions': 1}])
+        row['comments'].append({'body': 'Verdict: FAIL head=%s verifier=ctx_v author=ctx_a\nBrowser: no' % ('e' * 40)})
+        self.assertFalse(allows(started_spec(row), 'plain'))
 
     def test_an_unreadable_issue_or_unknown_files_need_a_browser(self):
         self.assertFalse(allows(started_spec(self.closing(BIG_CODE), issue=None), 'plain'))

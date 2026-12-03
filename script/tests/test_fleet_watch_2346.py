@@ -1,9 +1,11 @@
 """#2346: fleet-watch mirrors ship.sh's per role FAIL coverage and retries ship.sh when the PR body or a Countersign changes."""
 import importlib.util
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling test modules, for path invocation
 import fleet_watch_test_env  # noqa: F401  keeps log lines off ~/.orca/logs (#1864)
 
@@ -91,6 +93,40 @@ class AssignedHead(unittest.TestCase):
         pr_row['comments'] += [verdict('PASS', assigned), verdict('FAIL', OLD)]
         rec = {'repo': REPO, 'current_pr': 1, 'current_head': assigned}
         self.assertTrue(fw.standing_idle(rec, {(REPO, 1): pr_row}))
+
+
+    def test_a_running_verifier_is_not_free_on_another_roles_verdict(self):
+        pr_row = row()
+        head = pr_row['headRefOid']
+        pr_row['comments'] += [verdict('FAIL', OLD), verdict('PASS', head, 'secops-finops')]
+        rec = {'repo': REPO, 'current_pr': 1, 'current_head': head}
+        self.assertFalse(fw.standing_idle(rec, {(REPO, 1): pr_row}))
+        state = {'fresh_verifiers': {'ctx_1': {'repo': REPO, 'pr': 1, 'head': head, 'started_at': NOW}}}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'STANDING_VERIFIER_TRIAL_LOG': tmp + '/t.tsv'}):
+            fw.trial_fresh_housekeeping(state, {(REPO, 1): pr_row}, NOW)
+        self.assertIn('ctx_1', state['fresh_verifiers'])
+
+
+class NotReadyWithAFailLeft(unittest.TestCase):
+    """ship.sh refuses any role's unanswered FAIL, so the auto-ship must not spend its try on such a PR."""
+
+    def test_a_tagged_fail_at_an_older_head_waits_then_ships_once_answered(self):
+        pr_row = row(verdict('FAIL', OLD, 'secops-finops'), files=TEST_FILES)
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        self.assertEqual(scan(pr_row, state), [])
+        pr_row['comments'].append(verdict('PASS', pr_row['headRefOid'], 'secops-finops'))
+        self.assertEqual(len(scan(pr_row, state)), 1)
+
+    def test_an_untagged_fail_at_an_older_head_does_not_ship_a_tier_0_pr(self):
+        self.assertEqual(fw.classify_open_pr(row(verdict('FAIL', OLD), files=TEST_FILES)), 'waiting')
+
+    def test_a_tagged_fail_at_the_same_head_under_a_later_pass_waits_and_is_reported(self):
+        pr_row = row()
+        head = pr_row['headRefOid']
+        pr_row['comments'] += [verdict('FAIL', head, 'secops-finops'), verdict('PASS', head)]
+        self.assertEqual(fw.classify_open_pr(pr_row), 'waiting')
+        _s, notices, _l = babysit(pr_row)
+        self.assertTrue([n for n in notices if 'secops-finops' in str(n)], notices)
 
 
 def scan(pr_row, state, rc=1):

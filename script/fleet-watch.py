@@ -6067,6 +6067,8 @@ def classify_open_pr(pr_row, workflow_watch_state=None, repo='', repo_root=None)
     if (pr_row.get('mergeable') != 'CONFLICTING'
             and pr_row.get('mergeStateStatus') not in ('DIRTY', 'CONFLICTING')
             and pr_checks_all_success(pr_row)
+            # ship.sh refuses any role's unanswered FAIL, so such a PR does not spend its ship try (#2346).
+            and not uncovered_verdict_fails(pr_row)
             and (pr_verdict_valid_for_head(pr_row, repo_root=repo_root)
                  # Tier 0 (tests and docs only, #1730) ships on Review PASS at the head, with no Verdict.
                  or (pr_tier(pr_row) == 0 and cold_review_passed_at_head(pr_row))
@@ -7394,6 +7396,13 @@ def verdict_names_head(pr):
     return False
 
 
+def qa_verdict_names_head(pr):
+    """True when an untagged (qa lane) Verdict line names this head: what a babysit verifier posts."""
+    comments = [c for c in pr.get('comments') or [] if isinstance(c, dict)
+                and not _VERDICT_ROLE_RE.search(_receipt_first_line(c.get('body')))]
+    return verdict_names_head(dict(pr, comments=comments))
+
+
 def verdict_posted_for_head(pr):
     """True when a Verdict line names this head and the untagged role has no FAIL left at another head (#2346)."""
     head = pr.get('headRefOid') or ''
@@ -7401,15 +7410,15 @@ def verdict_posted_for_head(pr):
 
 
 def role_fail_notice(state, repo, pr_row):
-    """One notice per head when a tagged role's FAIL at an older head is unanswered: babysit starts only qa verifiers."""
+    """One notice per head when a tagged role's FAIL is unanswered: babysit starts only qa verifiers."""
     head = pr_row.get('headRefOid') or ''
-    roles = sorted(role for role, at in uncovered_verdict_fails(pr_row).items() if role and at != head)
+    roles = sorted(role for role in uncovered_verdict_fails(pr_row) if role)
     key = '%s#%s' % (repo, pr_row.get('number'))
     noted = state.setdefault('role_fail_noted', {})
     if not roles or noted.get(key) == head:
         return None
     noted[key] = head
-    return Urgent('%s head %s: Verdict FAIL from %s at an older head is unanswered, ship.sh will refuse; '
+    return Urgent('%s head %s: Verdict FAIL from %s is unanswered, ship.sh will refuse; '
                   'dispatch that role' % (key, head[:8], ', '.join(roles)))
 
 
@@ -8946,7 +8955,8 @@ def pr_touches_native(pr_row):
     return any(path.startswith(('ios/', 'android/')) for path in pr_file_paths(pr_row))
 
 
-_UI_PATH_RE = re.compile(r'\.(?:tsx|jsx|css)$|^web/src/(?:components|app)/')
+_APP_DIR_RE = re.compile(r'(?:^|/)src/app/')
+_ANY_CLOSING_REF = re.compile(r'(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#(\d+)\b')
 _PHONE_CHECK_RE = re.compile(r'390\s*[x×]\s*844|phone check', re.I)
 
 
@@ -8954,9 +8964,10 @@ def pr_needs_browser(repo, pr_row):
     """True when a PR's verifier needs a browser host (#2345): a UI file changed, or a closing issue asks for a phone
     check in its body or a comment. An unknown or possibly cut off file list, or an unreadable issue, counts as True."""
     paths = pr_file_paths(pr_row)
-    if not paths or len(paths) >= 100 or any(_UI_PATH_RE.search(path) for path in paths):
+    is_ui = _sibling('pr_tier', 'pr-tier.py').is_ui
+    if not paths or len(paths) >= 100 or any(is_ui(path) or _APP_DIR_RE.search(path) for path in paths):
         return True
-    for number in sorted({int(n) for n in _CLOSING_REF.findall(pr_row.get('body') or '')}):
+    for number in sorted({int(n) for n in _ANY_CLOSING_REF.findall(pr_row.get('body') or '')}):
         issue = fetch_lint_issue(repo, number)
         if issue is None:
             return True
@@ -9804,7 +9815,7 @@ def standing_idle(rec, open_prs):
     row = open_prs.get((rec.get('repo'), rec.get('current_pr')))
     if row is None:
         return True
-    return verdict_names_head(dict(row, headRefOid=rec.get('current_head') or ''))
+    return qa_verdict_names_head(dict(row, headRefOid=rec.get('current_head') or ''))
 
 
 def standing_retire(state, host, rec, reason, rows, release_worker, now, log_bits, event='retire'):
@@ -9887,7 +9898,7 @@ def trial_fresh_housekeeping(state, open_prs, now):
         return
     for did, rec in list(bucket.items()):
         row = open_prs.get((rec.get('repo'), rec.get('pr')))
-        if row is None or verdict_names_head(dict(row, headRefOid=rec.get('head') or '')):
+        if row is None or qa_verdict_names_head(dict(row, headRefOid=rec.get('head') or '')):
             trial_event(
                 'verdict', 'fresh', now=now, dispatch_id=did, repo=rec.get('repo', ''), pr=rec.get('pr', ''),
                 head=rec.get('head', ''), duration_s=int(now - (rec.get('started_at') or now)),

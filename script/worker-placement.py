@@ -211,8 +211,8 @@ def light_only_hosts(config: dict) -> set[str]:
 def needs_browser_host(spec_path: Path | None) -> bool:
     """True when the brief's `Worker role:` stamp is a role whose gate runs browser tests.
 
-    A qa-sdet brief with a `Browser: no` line above its first `## ` heading needs none: fleet-watch writes it for a
-    PR with no UI to check (#2345). Lines under a heading quote other text and never count."""
+    A qa-sdet brief with a `Browser: no` line in the block right under its `Refs` line needs none: fleet-watch writes
+    it for a PR with no UI to check (#2345). Later lines quote other text and never count."""
     if spec_path is None or not spec_path.is_file():
         return False
     try:
@@ -224,9 +224,8 @@ def needs_browser_host(spec_path: Path | None) -> bool:
         return False
     if match.group(1) != 'qa-sdet':
         return True
-    refs = re.search(r'^Refs \S+#\d+$', text, re.MULTILINE)  # the role preamble above it has its own headings
-    head = re.split(r'^## ', text[refs.start():] if refs else text, maxsplit=1, flags=re.MULTILINE)[0]
-    return not BROWSER_NO_LINE.search(head)
+    refs = re.search(r'^Refs \S+#\d+$', text, re.MULTILINE)
+    return not (refs and BROWSER_NO_LINE.search(text[refs.start():].split('\n\n', 1)[0]))
 
 
 def browser_hosts(config: dict) -> set[str] | None:
