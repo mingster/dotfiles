@@ -1,0 +1,1 @@
+Map bare local repo paths to remote hosts through fleet config `repo_roots` and `worker_placement.repos` in `script/worker-placement.py` and `script/worker-startup.sh`, and resolve repo-configured verify commands (or skip `script/checks-local.sh` when absent in the target repo) in `script/brief-lint.sh`.

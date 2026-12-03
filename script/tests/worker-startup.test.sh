@@ -1345,6 +1345,34 @@ for case_dir in pathapp:0 pathunknown:1; do
   fi
 done
 
+# #2348: bare local path --repo <dir> (without path:) maps to remote hosts via Orca repo id or repo_roots.
+mkdir -p "$tmp/bareapp"
+cat >"$tmp/fleet-placement-bare.json" <<EOF
+{
+  "local_host": "host-primary",
+  "host_caps": {"host-primary": 4, "host-remote": 4},
+  "host_load_ceilings": {"host-primary": 12, "host-remote": 12},
+  "repo_roots": {"mingster/bare-app": "$tmp/bareapp"},
+  "worker_placement": {
+    "order": ["host-primary", "host-remote"],
+    "repos": {"host-remote": {"mingster/bare-app": "id:remote-bare-id"}}
+  }
+}
+EOF
+: >"$tmp/orca-bareapp.log"
+set +e
+env -u BASH_ENV \
+  PATH="$run_path" ORCA_CLI_COMMAND="$orca_remote_stub" ORCA_STUB_LOG="$tmp/orca-bareapp.log" \
+  FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+  FLEET_WATCH_CONFIG="$tmp/fleet-placement-bare.json" FLEET_LOAD_SCRIPT="$tmp/load-remote-map.sh" \
+  bash --noprofile --norc "$script" --run run_bareapp --spec "$spec_file" --title "#1|fullstack-dev" --agent claude --model claude-sonnet-5-5-medium \
+  --from term_coord --name n_bareapp --repo "$tmp/bareapp" >"$tmp/bareapp.out" 2>"$tmp/bareapp.err"
+ec_bare=$?
+set -e
+[ "$ec_bare" = 0 ] && ok || bad "2348: bare local path --repo exits 0 ($ec_bare) $(cat "$tmp/bareapp.err")"
+grep -q 'worker-placement: host=host-remote' "$tmp/bareapp.out" && ok || bad "2348: bare local path places on host-remote ($(cat "$tmp/bareapp.out"))"
+grep -q 'id:remote-bare-id' "$tmp/orca-bareapp.log" && ok || bad "2348: bare local path uses mapped remote repo id ($(cat "$tmp/orca-bareapp.log"))"
+
 # Cursor on a placed remote host must receive that host's repo selector, not the caller's.
 rm -f "$tmp/cursor.args"
 set +e

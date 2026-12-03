@@ -307,6 +307,16 @@ else:
 
 # With an agent, a host that agent cannot start on is skipped. When that leaves no antigravity host it sets
 # WORKER_STARTUP_PLACED_NO_AGY=1 and returns 0, so the caller applies agy_host_rule and picks again (#1966).
+resolve_abs_local_path() { # <path> -> absolute path with ~ expanded and trailing / stripped
+  local p=${1/#\~/$HOME}
+  if [ -d "$p" ]; then
+    p=$(cd "$p" && pwd)
+  elif [[ "$p" != /* ]]; then
+    p=$("$python3" -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$p" 2>/dev/null || printf '%s' "$p")
+  fi
+  printf '%s\n' "${p%/}"
+}
+
 apply_worker_placement() { # <spec_file> [repo_selector] [--record] [agent] -> WORKER_STARTUP_PLACED_ENV, WORKER_STARTUP_PLACED_REPO
   local spec_file=$1 repo_sel=${2:-} record=${3:-} agent_sel=${4:-} json line env_name placed_repo pick_args=() cfg
   WORKER_STARTUP_PLACED_ENV=
@@ -320,16 +330,28 @@ apply_worker_placement() { # <spec_file> [repo_selector] [--record] [agent] -> W
     echo 'worker-placement: skipped (no fleet config)' >&2
     return 0
   fi
+  local orig_repo_path=''
   if [[ "$repo_sel" == path:* ]]; then
     local repo_dir=${repo_sel#path:} repo_json repo_id
+    repo_dir=$(resolve_abs_local_path "$repo_dir")
+    orig_repo_path=$repo_dir
     if repo_json=$("$orca" repo list --json 2>/dev/null) && jq -e '.result.repos | type == "array"' >/dev/null 2>&1 <<<"$repo_json"; then
-      repo_id=$(jq -r --arg p "${repo_dir%/}" '.result.repos[] | select((.path | rtrimstr("/")) == $p) | .id // empty' <<<"$repo_json" | head -1)
+      repo_id=$(jq -r --arg p "$repo_dir" '.result.repos[] | select((.path | rtrimstr("/")) == $p) | .id // empty' <<<"$repo_json" | head -1)
       [ -n "$repo_id" ] || die "refused: no Orca repo id for $repo_sel (add it in Orca, or pass --repo id:<id>)"
       repo_sel="id:$repo_id"
+    fi
+  elif [[ "$repo_sel" == /* || "$repo_sel" == ~* || "$repo_sel" == .* ]]; then
+    local repo_dir repo_json repo_id
+    repo_dir=$(resolve_abs_local_path "$repo_sel")
+    orig_repo_path=$repo_dir
+    if repo_json=$("$orca" repo list --json 2>/dev/null) && jq -e '.result.repos | type == "array"' >/dev/null 2>&1 <<<"$repo_json"; then
+      repo_id=$(jq -r --arg p "$repo_dir" '.result.repos[] | select((.path | rtrimstr("/")) == $p) | .id // empty' <<<"$repo_json" | head -1)
+      [ -z "$repo_id" ] || repo_sel="id:$repo_id"
     fi
   fi
   pick_args=(pick --spec "$spec_file" --json --config "$cfg")
   [ -z "$repo_sel" ] || pick_args+=(--repo "$repo_sel")
+  [ -z "$orig_repo_path" ] || pick_args+=(--repo-path "$orig_repo_path")
   # A real start records itself so the next pick counts it before its load shows.
   [ "$record" != --record ] || pick_args+=(--record)
   [ -z "$agent_sel" ] || pick_args+=(--agent "$agent_sel")
@@ -368,14 +390,23 @@ apply_worker_placement() { # <spec_file> [repo_selector] [--record] [agent] -> W
 # The coordinator host (the host this script runs on, read from hostname) is judged by its workload budget, up to 5 small
 # jobs or exactly 1 heavy job, never both (#2229). Its refusal is also lifted by --force-host.
 check_forced_host() { # <host> <spec_file> <repo_selector> <force_reason>
-  local host=$1 spec_file=$2 repo_sel=$3 reason=$4 cfg json ec check_args=() me
+  local host=$1 spec_file=$2 repo_sel=$3 reason=$4 cfg json ec check_args=() me orig_repo_path='' repo_dir repo_json repo_id
   me=$(this_host_name)
   cfg=$(resolve_placement_config)
   [ -f "$cfg" ] || return 0
+  if [[ "$repo_sel" == path:* || "$repo_sel" == /* || "$repo_sel" == ~* || "$repo_sel" == .* ]]; then
+    repo_dir=$(resolve_abs_local_path "${repo_sel#path:}")
+    orig_repo_path=$repo_dir
+    if repo_json=$("$orca" repo list --json 2>/dev/null) && jq -e '.result.repos | type == "array"' >/dev/null 2>&1 <<<"$repo_json"; then
+      repo_id=$(jq -r --arg p "$repo_dir" '.result.repos[] | select((.path | rtrimstr("/")) == $p) | .id // empty' <<<"$repo_json" | head -1)
+      [ -z "$repo_id" ] || repo_sel="id:$repo_id"
+    fi
+  fi
   check_args=(check-host --host "$host" --spec "$spec_file" --config "$cfg")
   # The coordinator host (the host this script runs on) is judged by its workload budget: 5 small jobs or 1 heavy job (#2229).
   [ -z "$me" ] || [ "$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')" != "$me" ] || check_args+=(--coordinator)
   [ -z "$repo_sel" ] || check_args+=(--repo "$repo_sel")
+  [ -z "$orig_repo_path" ] || check_args+=(--repo-path "$orig_repo_path")
   set +e
   json=$("$python3" "$here/worker-placement.py" "${check_args[@]}")
   ec=$?
@@ -1619,12 +1650,20 @@ run_mode() {
     check_forced_host "$on_raw" "$spec" "$repo" "$force_host"
   fi
 
-  # An explicit remote host (--on or a --force-host reason) maps a local repo id through
-  # worker_placement.repos like auto placement does. An id with no mapping passes as given.
+  # An explicit remote host (--on or a --force-host reason) maps a local repo id or path through
+  # worker_placement.repos / repo_roots like auto placement does. An id with no mapping passes as given.
   if [ "$explicit_on" = 1 ] && [ -n "$environment" ] && [ -n "$repo" ] && [ -z "$merge_worker" ]; then
-    local on_cfg mapped_repo
+    local on_cfg mapped_repo on_repo_sel=$repo on_repo_path='' on_repo_json on_repo_id on_repo_dir
+    if [[ "$on_repo_sel" == path:* || "$on_repo_sel" == /* || "$on_repo_sel" == ~* || "$on_repo_sel" == .* ]]; then
+      on_repo_dir=$(resolve_abs_local_path "${on_repo_sel#path:}")
+      on_repo_path=$on_repo_dir
+      if on_repo_json=$("$orca" repo list --json 2>/dev/null) && jq -e '.result.repos | type == "array"' >/dev/null 2>&1 <<<"$on_repo_json"; then
+        on_repo_id=$(jq -r --arg p "$on_repo_dir" '.result.repos[] | select((.path | rtrimstr("/")) == $p) | .id // empty' <<<"$on_repo_json" | head -1)
+        [ -z "$on_repo_id" ] || on_repo_sel="id:$on_repo_id"
+      fi
+    fi
     on_cfg=$(resolve_placement_config)
-    if [ -f "$on_cfg" ] && mapped_repo=$("$python3" "$here/worker-placement.py" translate-repo --environment "$environment" --repo "$repo" --config "$on_cfg" 2>/dev/null); then
+    if [ -f "$on_cfg" ] && mapped_repo=$("$python3" "$here/worker-placement.py" translate-repo --environment "$environment" --repo "$on_repo_sel" ${on_repo_path:+--repo-path "$on_repo_path"} --config "$on_cfg" 2>/dev/null); then
       repo=$mapped_repo
     fi
   fi

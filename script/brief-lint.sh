@@ -57,14 +57,188 @@ if [ ! -f "$file" ] || [ ! -r "$file" ]; then
   exit 2
 fi
 repo_dir="${2:-}"
+[ -z "$repo_dir" ] || repo_dir=${repo_dir/#\~/$HOME}
 need_checks_local=1
-if [ -n "$repo_dir" ] && [ -d "$repo_dir" ] && [ ! -f "$repo_dir/script/checks-local.sh" ]; then
+verify_cmd=""
+verify_none=0
+fleet_cfgs=()
+if [ -n "${FLEET_WATCH_CONFIG:-}" ]; then
+  f=${FLEET_WATCH_CONFIG/#\~/$HOME}
+  [ -f "$f" ] && fleet_cfgs+=("$f")
+elif [ -n "${FLEET_PLACEMENT_CONFIG:-}" ]; then
+  f=${FLEET_PLACEMENT_CONFIG/#\~/$HOME}
+  [ -f "$f" ] && fleet_cfgs+=("$f")
+else
+  for f in "${HOME}/.claude/state/fleet-watch-elon.json" "${HOME}/.config/fleet-watch/config.json"; do
+    [ -f "$f" ] && fleet_cfgs+=("$f")
+  done
+fi
+if [ ${#fleet_cfgs[@]} -gt 0 ]; then
+  py_bin=""
+  for cand in "${PYTHON:-}" python3 /opt/homebrew/bin/python3 /usr/bin/python3; do
+    [ -n "$cand" ] && command -v "$cand" >/dev/null 2>&1 && "$cand" -c '' >/dev/null 2>&1 && { py_bin=$cand; break; }
+  done
+  cfg_out=""
+  if [ -n "$py_bin" ]; then
+    cfg_out=$("$py_bin" - "$file" "$repo_dir" "${fleet_cfgs[@]}" <<'PY' 2>/dev/null || true
+import json, os, re, subprocess, sys
+brief_path, repo_dir, cfg_paths = sys.argv[1], sys.argv[2], sys.argv[3:]
+
+def git_slug(path):
+    if not path or not os.path.isdir(path):
+        return ''
+    try:
+        proc = subprocess.run(
+            ['git', '-C', path, 'remote', 'get-url', 'origin'],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+    if proc.returncode != 0:
+        return ''
+    m = re.match(r'^(?:git@[^:/]+:|[A-Za-z+]+://[^/]+/)([^/]+/[^/]+?)(?:\.git)?$', proc.stdout.strip())
+    return m.group(1) if m else ''
+
+def norm_p(raw):
+    p = os.path.expanduser(raw.strip())
+    if not p:
+        return ''
+    if p.startswith(('/', './', '../')) or p in ('.', '..'):
+        p = os.path.abspath(p)
+    return p.rstrip('/') or '/' if p.startswith('/') else p.rstrip('/')
+
+slug = ''
+in_fence = False
+try:
+    with open(brief_path, encoding='utf-8', errors='replace') as fh:
+        for raw in fh:
+            line = raw.rstrip('\r\n')
+            if line.lstrip().startswith('```'):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            m = re.match(r'^(?:\*\*)?Repo:(?:\*\*)?\s+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\b', line)
+            if m:
+                slug = m.group(1)
+                break
+            m = re.search(r'\b(?:Refs|Closes|Fixes|Resolves):?\s+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#\d+', line)
+            if m and not slug:
+                slug = m.group(1)
+except OSError:
+    pass
+
+slug_to_dir = {}
+dir_to_slug = {}
+cfgs = []
+for cfg_path in cfg_paths:
+    try:
+        cfg = json.load(open(cfg_path, encoding='utf-8'))
+    except Exception:
+        continue
+    if not isinstance(cfg, dict):
+        continue
+    cfgs.append(cfg)
+    local_host = cfg.get('local_host') if isinstance(cfg.get('local_host'), str) else None
+    for block in (
+        (cfg.get('issue_scan') or {}).get('repo_roots') if isinstance(cfg.get('issue_scan'), dict) else None,
+        (cfg.get('babysit') or {}).get('repo_roots') if isinstance(cfg.get('babysit'), dict) else None,
+        cfg.get('repo_roots'),
+    ):
+        if isinstance(block, dict):
+            for k, val in block.items():
+                if not isinstance(k, str) or not k.strip():
+                    continue
+                cand = None
+                if isinstance(val, str) and val.strip():
+                    cand = val.strip()
+                elif isinstance(val, dict):
+                    cand = val.get(local_host) if local_host else None
+                    if not isinstance(cand, str) or not cand.strip():
+                        cand = next((v for v in val.values() if isinstance(v, str) and v.strip()), None)
+                if cand:
+                    np = norm_p(cand)
+                    if np:
+                        slug_to_dir.setdefault(k.strip(), np)
+                        dir_to_slug.setdefault(np, k.strip())
+        elif isinstance(block, list):
+            for item in block:
+                if not isinstance(item, str) or not item.strip():
+                    continue
+                np = norm_p(item)
+                gs = git_slug(np)
+                if gs:
+                    slug_to_dir.setdefault(gs, np)
+                    dir_to_slug.setdefault(np, gs)
+
+if not repo_dir and slug:
+    repo_dir = slug_to_dir.get(slug, '')
+norm_dir = norm_p(repo_dir) if repo_dir else ''
+if not slug and norm_dir:
+    slug = dir_to_slug.get(norm_dir) or git_slug(norm_dir)
+
+verify_cmd = ''
+verify_none = '0'
+for cfg in cfgs:
+    matched = False
+    for key_name in ('verify_commands', 'repo_verify_commands'):
+        vmap = cfg.get(key_name)
+        if not isinstance(vmap, dict):
+            continue
+        found_key = None
+        for cand in (slug, repo_dir, norm_dir):
+            if cand and cand in vmap:
+                found_key = cand
+                break
+        if found_key is not None:
+            val = vmap[found_key]
+            if isinstance(val, str) and val.strip():
+                verify_cmd = val.strip()
+            else:
+                verify_none = '1'
+            matched = True
+            break
+    if matched:
+        break
+
+print(repo_dir)
+print(verify_cmd)
+print(verify_none)
+PY
+)
+  fi
+  if [ -n "$cfg_out" ]; then
+    cfg_dir=$(printf '%s\n' "$cfg_out" | sed -n '1p')
+    cfg_cmd=$(printf '%s\n' "$cfg_out" | sed -n '2p')
+    cfg_none=$(printf '%s\n' "$cfg_out" | sed -n '3p')
+    [ -n "$repo_dir" ] || repo_dir=$cfg_dir
+    [ -z "$cfg_cmd" ] || verify_cmd=$cfg_cmd
+    [ "$cfg_none" != 1 ] || verify_none=1
+  fi
+fi
+if [ "$verify_none" = 1 ]; then
   need_checks_local=0
+elif [ -z "$verify_cmd" ] && [ -n "$repo_dir" ] && [ -d "$repo_dir" ]; then
+  if [ -f "$repo_dir/.agents/head-checks.conf" ]; then
+    hc_verify=$(sed -nE '/^[[:space:]]*#[[:space:]]*verify-command:/{s/^[[:space:]]*#[[:space:]]*verify-command://;p;q;}' "$repo_dir/.agents/head-checks.conf")
+    hc_verify=${hc_verify%$'\r'}
+    hc_verify="${hc_verify#"${hc_verify%%[![:space:]]*}"}"
+    hc_verify="${hc_verify%"${hc_verify##*[![:space:]]}"}"
+    if [ -n "$hc_verify" ]; then
+      case "$(printf '%s' "$hc_verify" | tr '[:upper:]' '[:lower:]')" in
+        none|false) need_checks_local=0 ;;
+        *) verify_cmd=$hc_verify ;;
+      esac
+    fi
+  fi
+  if [ -z "$verify_cmd" ] && [ "$need_checks_local" -eq 1 ] && [ ! -f "$repo_dir/script/checks-local.sh" ]; then
+    need_checks_local=0
+  fi
 fi
 
 # Bytes, not characters: BSD awk in a UTF-8 locale dies with "towc: multibyte conversion failure" when match()
 # and substr() split a multibyte character (#1886). Every pattern below is ASCII, so byte mode matches the same.
-LC_ALL=C awk -v need_checks_local="$need_checks_local" -v need_refs="$need_refs" -v repo_root="${repo_dir:-$lint_here/..}" '
+LC_ALL=C awk -v need_checks_local="$need_checks_local" -v verify_cmd="$verify_cmd" -v need_refs="$need_refs" -v repo_root="${repo_dir:-$lint_here/..}" '
 # The script path when cmd runs an installer (interpreter, arguments, or a ./ or ~/ path), else "".
 # A bare name such as `install.sh` is a mention, not a run.
 function installer_run(cmd,    c, interp, path, rest, base) {
@@ -316,6 +490,7 @@ sec == "Out of scope" && /[^[:space:]]/ {
 sec == "Verify" && /[^[:space:]]/ {
   has_verify = 1
   if ($0 ~ /checks-local\.sh/) has_checks_local = 1
+  if (verify_cmd != "" && index($0, verify_cmd) > 0) has_verify_cmd = 1
   if ($0 ~ /GitHub Checks are green/) github_green = 1
   if ($0 ~ /(^|[^A-Za-z0-9_-])bun[[:space:]]+test([^A-Za-z0-9_-]|$)/ && $0 !~ /--(isolate|parallel)/) bun_test_plain = 1
 }
@@ -328,7 +503,11 @@ END {
   if (!has_acceptance) { print "brief-lint: missing Acceptance"; rc = 1 }
   if (!has_out_of_scope) { print "brief-lint: missing Out of scope"; rc = 1 }
   if (!has_verify) { print "brief-lint: missing Verify"; rc = 1 }
-  if (need_checks_local == 1 && has_verify && !has_checks_local && !(qa_sdet && github_green)) { print "brief-lint: Verify must run script/checks-local.sh"; rc = 1 }
+  if (verify_cmd != "") {
+    if (has_verify && !has_verify_cmd && !(qa_sdet && github_green)) { print "brief-lint: Verify must run " verify_cmd; rc = 1 }
+  } else if (need_checks_local == 1 && has_verify && !has_checks_local && !(qa_sdet && github_green)) {
+    print "brief-lint: Verify must run script/checks-local.sh"; rc = 1
+  }
   kind = brief_type
   if (type_count != 1 || kind == "") kind = "build"
   if (kind == "rule/guide change") kind = "rule/guide"
