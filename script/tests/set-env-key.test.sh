@@ -138,5 +138,9 @@ out=$(python3 "$TOOL" "$F" DUP_KEY --quote 2>&1); rc=$?
 [ "$rc" != 0 ] && [ "$(cat "$F")" = "$before" ] && ok "quote duplicate key refused" || bad "quote duplicate key (rc=$rc)"
 case "$out" in *"$SECRET"*|*one*|*three*) bad "quote duplicate key printed a value" ;; *) ok "quote duplicate key prints no value" ;; esac
 
+# atomic_write chowns before it chmods, so setuid/setgid bits survive an owner change.
+order=$(python3 "$ROOT/script/tests/set-env-key-order.py" "$TOOL" "$TMP")
+[ "$order" = "chown chmod" ] && ok "chown runs before chmod" || bad "chown/chmod order: $order"
+
 echo "set-env-key: $pass passed, $fail failed"
 [ "$fail" = 0 ]

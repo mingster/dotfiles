@@ -36,9 +36,9 @@ def atomic_write(path, st, lines):
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(b"\n".join(lines))
-        os.chmod(tmp, st.st_mode & 0o7777)
         if os.stat(tmp).st_uid != st.st_uid or os.stat(tmp).st_gid != st.st_gid:
             os.chown(tmp, st.st_uid, st.st_gid)
+        os.chmod(tmp, st.st_mode & 0o7777)  # after chown, which clears setuid/setgid bits
         os.replace(tmp, path)
     except OSError as exc:
         os.unlink(tmp)
