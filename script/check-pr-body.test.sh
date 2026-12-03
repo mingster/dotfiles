@@ -197,6 +197,16 @@ run "$TMP/nob2.md"
 if [ "$rc" -eq 1 ] && grep -qF "Builder:" <<<"$out" && [ ! -s "$TMP/gh.args" ]; then ok "pr-body-gate refuses before any gh call"; else bad "gate first (rc=$rc, $out)"; fi
 rm -f "$TMP/gh-fail" "$TMP/issue-5.md"
 
+# #2353: /bin/bash (3.2 on macOS) runs check-pr-body.sh with zero syntax error and enforces acceptance.
+printf '## Acceptance\n- [ ] alpha beta gamma delta\n' >"$TMP/issue-5.md"
+printf -- '- alpha beta gamma delta: ok\n$ x\ny\n' | self
+out=$(/bin/bash "$SCRIPT" "$TMP/sc.md" 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && [ -z "$out" ]; then ok "/bin/bash runs check-pr-body.sh cleanly with zero syntax error"; else bad "/bin/bash pass (rc=$rc, $out)"; fi
+out=$(/bin/bash "$SCRIPT" "$TMP/good.md" 2>&1); rc=$?
+if [ "$rc" -eq 1 ] && grep -qF 'acceptance lines of #5' <<<"$out" && ! grep -Eqi 'syntax error|unexpected EOF' <<<"$out"; then
+  ok "/bin/bash executes the #2334 acceptance check on a missing box"; else bad "/bin/bash refuse (rc=$rc, $out)"; fi
+rm -f "$TMP/issue-5.md"
+
 run "$TMP/missing.md"
 [ "$rc" -eq 2 ] && ok "a missing file is a usage error" || bad "missing file (rc=$rc)"
 run
