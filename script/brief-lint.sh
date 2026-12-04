@@ -8,6 +8,8 @@
 # or the exact first line (Verdict: PASS|PASS+NOTES|FAIL head=<40 hex> ...), since ship.sh parses only that (#1157). A rework brief links the Verdict
 # (a comment URL plus the word Verdict) and has a Self-check acceptance item.
 # Verify must name script/checks-local.sh unless a target repo dir is given that has no such script (#1195).
+# When such a repo's configured verify command names checks-local.sh, bash ~/dotfiles/script/checks-local.sh (or
+# $HOME/dotfiles/...) satisfies it (#2359).
 # Refs is "Refs #<n>", "Refs: #<n>", "Closes #<n>", "Fixes #<n>" or "Resolves #<n>", each with an optional owner/repo before the #.
 # --issue-body lints a draft issue body: the issue has no number yet, so Refs is not required (#1201).
 # A builder brief (any Type but verify) whose "Allowed files" names an owner gated path (script/lib/protected-paths.sh) gets a
@@ -236,9 +238,15 @@ elif [ -z "$verify_cmd" ] && [ -n "$repo_dir" ] && [ -d "$repo_dir" ]; then
   fi
 fi
 
+# A repo without its own script/checks-local.sh runs the dotfiles copy, which satisfies a verify command naming it (#2359).
+dotfiles_ok=0
+case "$verify_cmd" in
+  *checks-local.sh*) [ -n "$repo_dir" ] && [ ! -f "$repo_dir/script/checks-local.sh" ] && dotfiles_ok=1 ;;
+esac
+
 # Bytes, not characters: BSD awk in a UTF-8 locale dies with "towc: multibyte conversion failure" when match()
 # and substr() split a multibyte character (#1886). Every pattern below is ASCII, so byte mode matches the same.
-LC_ALL=C awk -v need_checks_local="$need_checks_local" -v verify_cmd="$verify_cmd" -v need_refs="$need_refs" -v repo_root="${repo_dir:-$lint_here/..}" '
+LC_ALL=C awk -v need_checks_local="$need_checks_local" -v verify_cmd="$verify_cmd" -v dotfiles_ok="$dotfiles_ok" -v need_refs="$need_refs" -v repo_root="${repo_dir:-$lint_here/..}" '
 # The script path when cmd runs an installer (interpreter, arguments, or a ./ or ~/ path), else "".
 # A bare name such as `install.sh` is a mention, not a run.
 function installer_run(cmd,    c, interp, path, rest, base) {
@@ -491,6 +499,7 @@ sec == "Verify" && /[^[:space:]]/ {
   has_verify = 1
   if ($0 ~ /checks-local\.sh/) has_checks_local = 1
   if (verify_cmd != "" && index($0, verify_cmd) > 0) has_verify_cmd = 1
+  if (dotfiles_ok == 1 && $0 ~ /(~|\$HOME|\$[{]HOME[}])\/dotfiles\/script\/checks-local\.sh/) has_verify_cmd = 1
   if ($0 ~ /GitHub Checks are green/) github_green = 1
   if ($0 ~ /(^|[^A-Za-z0-9_-])bun[[:space:]]+test([^A-Za-z0-9_-]|$)/ && $0 !~ /--(isolate|parallel)/) bun_test_plain = 1
 }
@@ -504,9 +513,9 @@ END {
   if (!has_out_of_scope) { print "brief-lint: missing Out of scope"; rc = 1 }
   if (!has_verify) { print "brief-lint: missing Verify"; rc = 1 }
   if (verify_cmd != "") {
-    if (has_verify && !has_verify_cmd && !(qa_sdet && github_green)) { print "brief-lint: Verify must run " verify_cmd; rc = 1 }
+    if (has_verify && !has_verify_cmd && !(qa_sdet && github_green)) { print "brief-lint: Verify must run " verify_cmd (dotfiles_ok == 1 ? " (or bash ~/dotfiles/script/checks-local.sh)" : ""); rc = 1 }
   } else if (need_checks_local == 1 && has_verify && !has_checks_local && !(qa_sdet && github_green)) {
-    print "brief-lint: Verify must run script/checks-local.sh"; rc = 1
+    print "brief-lint: Verify must run script/checks-local.sh (in a repo without it: bash ~/dotfiles/script/checks-local.sh)"; rc = 1
   }
   kind = brief_type
   if (type_count != 1 || kind == "") kind = "build"
