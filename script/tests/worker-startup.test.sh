@@ -1684,7 +1684,7 @@ PICK_STUB_MODE=antigravity route_run "#5|qa-sdet" claude claude-sonnet-5-5-mediu
 [ "$route_ec" = 0 ] && ok || bad "qa-sdet on claude passes (ec=$route_ec) $(cat "$tmp/route.err")"
 [ ! -s "$tmp/pick-stub.log" ] && ok || bad "qa-sdet start must not call pick ($(cat "$tmp/pick-stub.log"))"
 : >"$tmp/pick-stub.log"
-PICK_STUB_MODE=sonnet route_run "#5|elon" antigravity gemini-4-neon-medium
+PICK_STUB_MODE=sonnet route_run "#5|elon" antigravity gemini-4-neon-high
 [ "$route_ec" = 0 ] && ok || bad "strong role must not hit the builder gate (ec=$route_ec) $(cat "$tmp/route.err")"
 grep -q '^elon$' "$tmp/pick-stub.log" && bad "strong role must not be asked to yield to claude" || ok
 

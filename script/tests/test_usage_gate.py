@@ -2590,6 +2590,9 @@ class BuilderCursorRoute(unittest.TestCase):
             self.assertNotIn("grok", providers, role)
         everywhere = {entry["provider"] for role in roles.values() for entry in role.get("chain", [])}
         self.assertNotIn("cursor", everywhere)
+        # owner 2026-12-04 (#2357): the coordinator starts on Antigravity Neon high, then Claude Opus medium
+        self.assertEqual(roles["elon"]["chain"], [{"provider": "antigravity", "model": "gemini-4-neon-high"},
+                                                  {"provider": "claude", "model": "opus", "effort": "medium"}])
 
 
 class StrongTierPick(unittest.TestCase):
