@@ -4,13 +4,14 @@
 The private config keeps repo_roots (checkout paths), host_caps, and the per-host
 paths backup.stamp, heavy_gate.hosts and wrap_up.hosts. A backup host may also set
 coordinator_watch. The Run id and coordinator terminal come from Orca each pass
-(run-list --full, then run-show --full). Each repo owner/name comes from the origin
+(run-list --full, then run-show --full); a `mail-watch bot wakes:` Run is never chosen. Each repo owner/name comes from the origin
 remote of a repo_roots path. Issue scan is on when that Run exists. Fleet watch
 restarts only a verifier, rework worker, or scanned issue it started. A failed
 restart is parked once. A stall it did not start is reported once and not stopped.
 A pass that finds no coordinator Run logs `no coordinator run`,
 leaves notices queued, and exits 0.
-The same pass dispatches one verifier when head-checks succeeded and the head has no Verdict,
+The same pass dispatches one verifier when head-checks succeeded and the head has no Verdict, and no other Run of the
+coordinator terminal has a live verifier on that PR (#2359),
 once per head (babysit.per_pass_cap, default 2). Fix workers and shipping runs stay in issue_scan.
 --babysit-dry-run lists those actions and starts nothing. --state FILE persists missing-waiter timers and alerts.
 Counts every active Dispatch, including descendants. Restarts a stalled worker only when this pass started it.
@@ -1029,19 +1030,44 @@ def fetch_workers(config):
         run_ids = [run['id'] for page in list_pages('orchestration', 'run-list') for run in page['runs']]
     workers = []
     for run_id in run_ids:
-        tasks = task_rows(run_id)
-        for result in list_pages('orchestration', 'worker-list', '--run', run_id, '--include-remote', '--full'):
-            for w in result.get('workers', []):
-                task = tasks.get(worker_task_id(w)) if isinstance(w, dict) else None
-                title = (task.get('title') or task.get('task_title') or task.get('display_name')) if task else None
-                if title:
-                    w['_task_title'] = title
-                if task and isinstance(task.get('spec'), str):
-                    w['_task_spec'] = task['spec']
-                if isinstance(w, dict) and not worker_run_id(w):
-                    w['_fleet_watch_list_run'] = run_id
-                workers.append(w)
+        workers += run_workers(run_id)
     return deduplicate_workers(workers)
+
+
+def run_workers(run_id):
+    """One Run's worker rows, each joined to its task title and spec."""
+    tasks = task_rows(run_id)
+    workers = []
+    for result in list_pages('orchestration', 'worker-list', '--run', run_id, '--include-remote', '--full'):
+        for w in result.get('workers', []):
+            task = tasks.get(worker_task_id(w)) if isinstance(w, dict) else None
+            title = (task.get('title') or task.get('task_title') or task.get('display_name')) if task else None
+            if title:
+                w['_task_title'] = title
+            if task and isinstance(task.get('spec'), str):
+                w['_task_spec'] = task['spec']
+            if isinstance(w, dict) and not worker_run_id(w):
+                w['_fleet_watch_list_run'] = run_id
+            workers.append(w)
+    return workers
+
+
+def sibling_run_workers(config):
+    """Worker rows of the other Runs bound to the pass coordinator's terminal (#2359).
+
+    Only the verifier start gate reads them. They never join config['runs'], so counts, digests, stall restarts and
+    releases stay on the coordinator Run. Raises when the Run list or a worker list cannot be read."""
+    runs = config.get('runs') or []
+    own = {run.get('id') for run in runs if isinstance(run, dict)}
+    terminals = {run.get('terminal') for run in runs if isinstance(run, dict) and run.get('terminal')}
+    if not terminals:
+        return []
+    workers = []
+    for page in list_pages('orchestration', 'run-list', '--full'):
+        for run in page.get('runs') or []:
+            if isinstance(run, dict) and run.get('id') not in own and run.get('coordinator_handle') in terminals:
+                workers += run_workers(run['id'])
+    return workers
 
 
 COORDINATOR_MAX_LOAD_PER_CORE = 0.7
@@ -5679,7 +5705,8 @@ def issue_scan_route(issue):
     """(title_role, pick_role, tier) for an issue, or None for the default fullstack-dev route."""
     labels = _issue_label_names(issue)
     large = 'size:L' in labels
-    for label, title_role, pick in ISSUE_ROLE_ROUTES:
+    # role:dev is a build, whatever role:secops sits beside it: secops-finops never builds (#2359).
+    for label, title_role, pick in () if 'role:dev' in labels else ISSUE_ROLE_ROUTES:
         if label in labels:
             return title_role, pick, 'strong' if large and pick in STRONG_TIER_ROLES else None
     if large:
@@ -7716,6 +7743,9 @@ def repo_for_worker(worker, config, origin_of=None):
     return best_repo
 
 
+# A mail watcher opens one of these per bot wake, from the coordinator's terminal. It is never the coordinator (#2359).
+MAIL_WAKE_OBJECTIVE_PREFIX = 'mail-watch bot wakes:'
+
 # The reply recorder's run. wrap-up creates it. It is never the coordinator.
 # script/fleet-watch-record.py uses this same objective string.
 RECORDER_SCRATCH_OBJECTIVE = 'fleet-watch recorder scratch'
@@ -7724,14 +7754,15 @@ RECORDER_SCRATCH_OBJECTIVE = 'fleet-watch recorder scratch'
 def select_coordinator_run(runs):
     """Newest run that has a coordinator terminal. Equal timestamps keep the earlier row.
 
-    The recorder scratch run is skipped. A fresh shape check must not become the coordinator.
+    The recorder scratch run and mail-watch wake runs are skipped. A newer one must not become the coordinator.
     """
     best = None
     best_rank = None
     for index, run in enumerate(runs or []):
         if not isinstance(run, dict):
             continue
-        if (run.get('objective') or '').strip() == RECORDER_SCRATCH_OBJECTIVE:
+        objective = (run.get('objective') or '').strip()
+        if objective == RECORDER_SCRATCH_OBJECTIVE or objective.startswith(MAIL_WAKE_OBJECTIVE_PREFIX):
             continue
         handle = run.get('coordinator_handle')
         rid = run.get('id')
@@ -10178,6 +10209,7 @@ def babysit_pass(
     pr_fetch=None, start_worker=None, pick=None, owner_check=None,
     release_worker=None, notify_worker=None, now=None, term_times=None,
     closed_fetch=None, runner_fetch=None, standing_io=None, pr_state_fetch=None, file_issue=None,
+    sibling_fetch=None,
 ):
     """One verifier or one fixer per open PR head. Drafts are skipped. Cap defaults to 2."""
     notices = []
@@ -10245,6 +10277,21 @@ def babysit_pass(
             elif runner_state[repo_name] == 'error':
                 log_bits.append('review_gate_runner_error_%s' % repo_name)
         return runner_state[repo_name] == 'none'
+
+    sibling_rows = []
+
+    def sibling_verifier_skip(pr_row, repo_name):
+        """Skip detail when another Run of this coordinator has the verifier, or cannot be read, else ''."""
+        if sibling_fetch is None:
+            return ''
+        if not sibling_rows:
+            try:
+                sibling_rows.append(sibling_fetch(config))
+            except (OrcaReadError, subprocess.SubprocessError, OSError, TypeError, ValueError, KeyError):
+                sibling_rows.append(None)
+        if sibling_rows[0] is None:
+            return 'verifier-runs-unread'
+        return 'verifier-live-other-run' if live_verifier_for_pr(pr_row, sibling_rows[0], repo=repo_name) else ''
 
     def cached_pick(role, avoid_family=None, avoid_provider=None):
         key = (role, avoid_family or '', avoid_provider or '')
@@ -10464,6 +10511,11 @@ def babysit_pass(
             lines.append(_babysit_line(repo, number, head, 'skip', detail))
             if route in ('sticky', 'released', 'recorded') and not dry_run and persist_state:
                 persist_state()
+            continue
+        other = sibling_verifier_skip(pr_row, repo) if kind == 'verifier' else ''
+        if other:
+            lines.append(_babysit_line(repo, number, head, 'skip', other))
+            log_bits.append('%s=%s' % (other.replace('-', '_'), number))
             continue
         park_key = park_id('verifier', repo, number, head)
         if park_is_active(state, park_key, config):
@@ -13466,6 +13518,7 @@ def _main():
         _babysit_notices, babysit_lines, _babysit_log = babysit_pass(
             config, state, workers, dry_run=dry,
             persist_state=None if dry else persist_babysit,
+            sibling_fetch=None if args.workers_json else sibling_run_workers,
         )
         for line in babysit_lines:
             print(line)
@@ -13705,7 +13758,7 @@ def _main():
     babysit_notices, babysit_lines, babysit_log = babysit_pass(
         config, state, workers, persist_state=persist_scan_state,
         now=now, term_times=term_times, pr_fetch=fetch_once, closed_fetch=closed_from_pass,
-        pr_state_fetch=fetch_open_prs,
+        pr_state_fetch=fetch_open_prs, sibling_fetch=sibling_run_workers,
     )
     for line in babysit_lines:
         print(line)

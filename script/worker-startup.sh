@@ -807,8 +807,37 @@ start_with_startup_retry() { # worker-start wrapper args...; sets start_out like
   return "$ec"
 }
 
+# True when the agy screen shows an empty ">" prompt at ctx 0% and no sign of work: the brief never reached it (#2359).
+agy_prompt_unsent() { # <orca terminal read json>
+  local text
+  text=$(jq -r '(.result.terminal.tail // []) | if type == "array" then join("\n") else empty end' <<<"${1:-}" 2>/dev/null || true)
+  grep -qE '^[[:space:]]*>[[:space:]]*$' <<<"$text" || return 1
+  grep -qE 'ctx:[[:space:]]*0%' <<<"$text" || return 1
+  ! grep -qiE 'esc to (interrupt|cancel)|thinking|working|generating|running|⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|⣾|⣽|⣻|⢿|⡿|⣟|⣯|⣷' <<<"$text"
+}
+
+# agy can take its brief at 0.0s, before its prompt renders, and drop it (#2359). When the screen still shows an unsent
+# prompt after a short settle, send the dispatch preamble once more. Never fails the start; one "agy-brief:" stderr line.
+resend_agy_brief() { # <worker-start json> <terminal handle> <first screen json> [environment]
+  local start_json=$1 handle=$2 screen=$3 env=${4:-} task preamble
+  agy_prompt_unsent "$screen" || return 0
+  sleep "${WORKER_STARTUP_AGY_SETTLE:-2}"
+  screen=$("$orca" terminal read --terminal "$handle" --screen --json ${env:+--environment "$env"} 2>/dev/null) || return 0
+  agy_prompt_unsent "$screen" || return 0
+  task=$(jq -r '.result.taskId // empty' <<<"$start_json" 2>/dev/null || true)
+  preamble=
+  [ -z "$task" ] || preamble=$("$orca" orchestration dispatch-show --task "$task" --preamble --json ${env:+--environment "$env"} 2>/dev/null \
+    | jq -r '.result.preamble // empty' 2>/dev/null) || preamble=
+  if [ -n "$preamble" ] && "$orca" terminal send --terminal "$handle" --text "$preamble" --enter ${env:+--environment "$env"} >/dev/null 2>&1; then
+    echo "agy-brief: resent terminal=$handle" >&2
+  else
+    echo "agy-brief: empty prompt and the brief could not be resent, check terminal=$handle" >&2
+  fi
+}
+
 # About a minute after an antigravity start, read the worker screen. The sign-in screen stops the dispatch and
 # returns 10 so the caller restarts the same brief on claude (#1240). Fleet watch marks the host and tells the owner.
+# Any other screen that still shows an unsent prompt gets the brief once more (resend_agy_brief, #2359).
 # A 4th argument `nostop` leaves the dispatch running: the caller undoes the start itself (agy_signin_hold).
 AGY_SIGNIN_EXIT=10
 surface_antigravity_screen() { # <agent> <worker-start json> [environment] [nostop]
@@ -824,7 +853,7 @@ surface_antigravity_screen() { # <agent> <worker-start json> [environment] [nost
   fi
   [ -n "$handle" ] || return 0
   screen=$("$orca" terminal read --terminal "$handle" --screen --json ${env:+--environment "$env"} 2>/dev/null) || return 0
-  "$python3" "$here/agy-signin.py" match <<<"$screen" || return 0
+  "$python3" "$here/agy-signin.py" match <<<"$screen" || { resend_agy_brief "$start_json" "$handle" "$screen" "$env"; return 0; }
   [ "$nostop" = nostop ] || agy_stop_dispatch "$dispatch" "$env"
   return "$AGY_SIGNIN_EXIT"
 }

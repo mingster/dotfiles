@@ -18,6 +18,9 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 - Performance: when `docs/agents/team-facts.md` names a performance checklist, run it before opening the PR and add a `Perf:` line to the PR body. A speedup claim carries before and after numbers checked with the `benchmark-checklist` skill.
 - `script/pr-body-gate.py` enforces the `Perf:` line when `.agents/head-checks.conf` lists `# perf-paths:`.
 
+- Tests: never write a bare partial `mock.module` fake. Use `mockModuleWithRealScoped` (or the repo's full export mock helper) and run the repo's partial mocks contract test before pushing.
+- Queries: never call a helper that queries the database inside a loop over rows. Load the batch once before the loop and pass the rows in.
+
 ## Finish
 Before `worker_done`, meet `~/dotfiles/templates/agent-team/docs/agents/team.md`, Acceptance checklist, in the PR body. Run the project's full local check, not only the tests the brief names, and check each item yourself before calling it already done.
 You own the PR to merge: rebase it when main moves, take its fix rounds, and land it per `team.md`, Publication.

@@ -276,7 +276,7 @@ set +e
 out=$(bash "$lint" "$tmp/no-checks-local.md" 2>&1)
 ec=$?
 set -e
-if [ "$ec" -eq 1 ] && [ "$out" = "brief-lint: Verify must run script/checks-local.sh" ]; then ok; else bad "Verify without checks-local.sh (ec=$ec, out=$out)"; fi
+if [ "$ec" -eq 1 ] && [ "$out" = "brief-lint: Verify must run script/checks-local.sh (in a repo without it: bash ~/dotfiles/script/checks-local.sh)" ]; then ok; else bad "Verify without checks-local.sh (ec=$ec, out=$out)"; fi
 
 # 968. Finish is not the author's to write: a brief with no Finish passes, builder or not.
 cat >"$tmp/no-finish.md" <<'EOF'
@@ -706,7 +706,7 @@ set +e
 out=$(bash "$lint" "$tmp/builder-green.md" 2>&1)
 ec=$?
 set -e
-if [ "$ec" -eq 1 ] && [ "$out" = "brief-lint: Verify must run script/checks-local.sh" ]; then ok; else bad "builder still needs checks-local.sh (ec=$ec, out=$out)"; fi
+if [ "$ec" -eq 1 ] && [ "$out" = "brief-lint: Verify must run script/checks-local.sh (in a repo without it: bash ~/dotfiles/script/checks-local.sh)" ]; then ok; else bad "builder still needs checks-local.sh (ec=$ec, out=$out)"; fi
 
 template="$here/../../.agents/skills/triage/AGENT-BRIEF.md"
 if grep -q 'Type: rule/guide change' "$template" && grep -q 'one search command' "$template" \
@@ -766,7 +766,7 @@ if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "repo without checks-loca
 set +e
 out=$(bash "$lint" "$tmp/no-checks-local.md" "$tmp/repo-with" 2>&1); ec=$?
 set -e
-if [ "$ec" -eq 1 ] && [ "$out" = "brief-lint: Verify must run script/checks-local.sh" ]; then ok; else bad "repo with checks-local.sh still needs it (ec=$ec, out=$out)"; fi
+if [ "$ec" -eq 1 ] && [ "$out" = "brief-lint: Verify must run script/checks-local.sh (in a repo without it: bash ~/dotfiles/script/checks-local.sh)" ]; then ok; else bad "repo with checks-local.sh still needs it (ec=$ec, out=$out)"; fi
 
 set +e
 # 1201. Refs: #n, Closes #n and the other closing words count. --issue-body skips the Refs check.
@@ -1220,7 +1220,7 @@ sed 's#mingster/demo-nochecks#mingster/demo-haschecks#g' "$tmp/r2348-nochecks.md
 set +e
 out=$(FLEET_WATCH_CONFIG="$tmp/r2348-fleet.json" bash "$lint" "$tmp/r2348-haschecks.md" 2>&1); ec=$?
 set -e
-if [ "$ec" -eq 1 ] && [ "$out" = "brief-lint: Verify must run script/checks-local.sh" ]; then ok; else bad "2348: repo with checks-local.sh resolved via fleet config still requires it (ec=$ec, out=$out)"; fi
+if [ "$ec" -eq 1 ] && [ "$out" = "brief-lint: Verify must run script/checks-local.sh (in a repo without it: bash ~/dotfiles/script/checks-local.sh)" ]; then ok; else bad "2348: repo with checks-local.sh resolved via fleet config still requires it (ec=$ec, out=$out)"; fi
 
 sed 's#mingster/demo-nochecks#mingster/demo-custom#g' "$tmp/r2348-nochecks.md" >"$tmp/r2348-custom-ok.md"
 set +e
@@ -1304,6 +1304,25 @@ set +e
 out=$(FLEET_WATCH_CONFIG="$tmp/r2348-fleet-bydir.json" bash "$lint" "$tmp/r2348-shortref-miss.md" "$tmp/r2348-custom-dir" 2>&1); ec=$?
 set -e
 if [ "$ec" -eq 1 ] && [ "$out" = "brief-lint: Verify must run npm test" ]; then ok; else bad "2348: verify_commands keyed by slug should apply when repo_dir is passed with short Refs (ec=$ec, out=$out)"; fi
+
+# 2359: a repo without script/checks-local.sh whose configured verify names it accepts the dotfiles copy.
+mkdir -p "$tmp/r2359-repo"
+printf '{"verify_commands":{"acme/nolocal":"bash script/checks-local.sh"}}\n' >"$tmp/r2359-fleet.json"
+r2359() { # <verify line> <repo dir>
+  printf 'Refs: acme/nolocal#1\n\n## Acceptance\n- [ ] Fix works.\n\n## Out of scope\nNothing else.\n\n## Allowed files\n- src/app.ts\n\nGrill approved: owner\n\n## Verify\n%s\n' "$1" >"$tmp/r2359.md"
+  set +e
+  out=$(FLEET_WATCH_CONFIG="$tmp/r2359-fleet.json" bash "$lint" "$tmp/r2359.md" "$2" 2>&1); ec=$?
+  set -e
+}
+for v in 'bash ~/dotfiles/script/checks-local.sh' 'bash $HOME/dotfiles/script/checks-local.sh' 'bash ${HOME}/dotfiles/script/checks-local.sh'; do
+  r2359 "$v" "$tmp/r2359-repo"
+  if [ "$ec" -eq 0 ]; then ok; else bad "2359: $v accepted without a local script (ec=$ec, out=$out)"; fi
+done
+r2359 'Run pytest.' "$tmp/r2359-repo"
+if [ "$ec" -eq 1 ] && [ "$out" = "brief-lint: Verify must run bash script/checks-local.sh (or bash ~/dotfiles/script/checks-local.sh)" ]; then ok; else bad "2359: rejection names the dotfiles pattern (ec=$ec, out=$out)"; fi
+mkdir -p "$tmp/r2359-repo/script" && : >"$tmp/r2359-repo/script/checks-local.sh"
+r2359 'bash ~/dotfiles/script/checks-local.sh' "$tmp/r2359-repo"
+if [ "$ec" -eq 1 ]; then ok; else bad "2359: a repo with its own script still needs the configured command (ec=$ec, out=$out)"; fi
 
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
