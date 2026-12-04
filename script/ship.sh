@@ -533,7 +533,7 @@ review_fail_blocks_merge() {
         | select(.r == "FAIL" or .cold)
       ] as $rows
     | ([ $cs[] | (.body | split("\n")) as $ls
-         | ($ls[0] | capture("^Verdict: (?<res>PASS\\+NOTES|PASS|FAIL) head=[0-9a-f]{40} verifier=[a-zA-Z0-9_-]+ author=[a-zA-Z0-9_-]+( agent=[A-Za-z0-9._-]+ model=[A-Za-z0-9._:-]+)?( role=[a-z-]+)?$")?) as $m
+         | ($ls[0] | capture("^Verdict: (?<res>PASS\\+NOTES|PASS|FAIL) head=[0-9a-f]{40} verifier=[a-zA-Z0-9_-]+ author=[a-zA-Z0-9_-]+( agent=[A-Za-z0-9._-]+ model=[A-Za-z0-9._:-]+)?$")?) as $m
          | select($m != null and (.flagged | not or $m.res == "FAIL"))
          | . + {ls: $ls}] | last) as $v
     | ($v != null and $lane == "verdict" and ($v.flagged | not)

@@ -1729,6 +1729,40 @@ else
   bad "a Verdict that quotes a Review FAIL posted after an earlier Review PASS from another model ships" "rc=$SHIP_RC out=$SHIP_OUT"
 fi
 
+# A role= Verdict (secops-finops) is ignored by the Review FAIL cover check, like load_newest_verdict (#2361).
+h1781=$(code_head 1781 feat-review-fail-roled-later)
+gh pr comment 1781 --repo example/repo --body "Review: FAIL head=$h1781 model=gemini" >/dev/null
+gh pr comment 1781 --repo example/repo --body "Review: PASS head=$h1781 model=opus" >/dev/null
+gh pr comment 1781 --repo example/repo --body "Verdict: PASS head=$h1781 verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+> Review: FAIL head=$h1781 model=gemini
+Does not hold: covered by the cart test." >/dev/null
+gh pr comment 1781 --repo example/repo --body "Verdict: PASS head=$h1781 verifier=ctx_secops author=ctx_author agent=claude model=opus role=secops-finops" >/dev/null
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1781
+if [ "$SHIP_RC" -eq 0 ] && grep -q "gh pr merge 1781 --repo example/repo --squash --match-head-commit $h1781" "$MF_GH_LOG"; then
+  ok "a later role=secops-finops Verdict does not hide the qa Verdict's Does not hold override"
+else
+  bad "a later role=secops-finops Verdict does not hide the qa Verdict's Does not hold override" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+h1782=$(code_head 1782 feat-review-fail-roled-waive)
+gh pr comment 1782 --repo example/repo --body "Review: FAIL head=$h1782 model=gemini" >/dev/null
+gh pr comment 1782 --repo example/repo --body "Review: PASS head=$h1782 model=opus" >/dev/null
+post_verdict 1782 PASS "$h1782"
+gh pr comment 1782 --repo example/repo --body "Verdict: PASS head=$h1782 verifier=ctx_secops author=ctx_author agent=claude model=opus role=secops-finops
+
+> Review: FAIL head=$h1782 model=gemini
+Does not hold: covered by the cart test." >/dev/null
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1782
+if [ "$SHIP_RC" -ne 0 ] && grep -Fq "Review: FAIL at head ${h1782:0:12}" <<<"$SHIP_OUT" \
+  && ! grep -q "pr merge" "$MF_GH_LOG"; then
+  ok "a role=secops-finops Verdict does not waive an uncovered Review FAIL"
+else
+  bad "a role=secops-finops Verdict does not waive an uncovered Review FAIL" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
 # Private name check runs only on a public repo (visibility read from GitHub).
 name_scope_case() { # <pr> <repo> <visibility|fails> <expect ship|refuse> <label>
   local n=$1 r=$2 vis=$3 expect=$4 label=$5 h
