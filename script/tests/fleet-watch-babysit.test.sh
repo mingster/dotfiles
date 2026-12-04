@@ -585,7 +585,16 @@ empty_repos
 green 1 "$HEAD_A" owner/app
 : > "$BABYSIT_STARTS"
 echo '{}' > "$tmp/state-adopt.json"
-if HOME="$stub_home" "$real_py" "$root/script/fleet-watch.py" \
+# The verifier gate reads the Run list (#2359). CI has no Orca, so answer it; every other call fails as before.
+cat > "$tmp/bin/orca-run-list" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  "orchestration run-list"*) echo '{"ok":true,"result":{"runs":[]}}' ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$tmp/bin/orca-run-list"
+if ORCA_CLI_COMMAND="$tmp/bin/orca-run-list" HOME="$stub_home" "$real_py" "$root/script/fleet-watch.py" \
   --config "$stub_home/.config/fleet-watch/config.json" \
   --state "$tmp/state-adopt.json" --babysit-dry-run >"$tmp/adopt.out" 2>"$tmp/adopt.err"; then
   ok "stub config dry-run exits 0"

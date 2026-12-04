@@ -2,3 +2,5 @@
 - Fleet watch builds `role:dev` issues with fullstack-dev even when `role:secops` is also set.
 - Fleet watch never picks a `mail-watch bot wakes:` Run as coordinator, and starts no verifier on a PR that already has one in another Run of the same coordinator.
 - brief-lint accepts `bash ~/dotfiles/script/checks-local.sh` in a repo with no local copy, and its rejection names it.
+- pr-review reads a verdict line wrapped in markdown and retries a malformed answer once.
+- Role guides: fullstack-dev bans bare partial module mocks and per row database calls; architect-pm lists the route registry tests for a new admin sidebar page.
