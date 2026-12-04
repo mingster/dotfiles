@@ -1729,6 +1729,40 @@ else
   bad "a Verdict that quotes a Review FAIL posted after an earlier Review PASS from another model ships" "rc=$SHIP_RC out=$SHIP_OUT"
 fi
 
+# A role= Verdict (secops-finops) is ignored by the Review FAIL cover check, like load_newest_verdict (#2361).
+h1781=$(code_head 1781 feat-review-fail-roled-later)
+gh pr comment 1781 --repo example/repo --body "Review: FAIL head=$h1781 model=gemini" >/dev/null
+gh pr comment 1781 --repo example/repo --body "Review: PASS head=$h1781 model=opus" >/dev/null
+gh pr comment 1781 --repo example/repo --body "Verdict: PASS head=$h1781 verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+> Review: FAIL head=$h1781 model=gemini
+Does not hold: covered by the cart test." >/dev/null
+gh pr comment 1781 --repo example/repo --body "Verdict: PASS head=$h1781 verifier=ctx_secops author=ctx_author agent=claude model=opus role=secops-finops" >/dev/null
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1781
+if [ "$SHIP_RC" -eq 0 ] && grep -q "gh pr merge 1781 --repo example/repo --squash --match-head-commit $h1781" "$MF_GH_LOG"; then
+  ok "a later role=secops-finops Verdict does not hide the qa Verdict's Does not hold override"
+else
+  bad "a later role=secops-finops Verdict does not hide the qa Verdict's Does not hold override" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+h1782=$(code_head 1782 feat-review-fail-roled-waive)
+gh pr comment 1782 --repo example/repo --body "Review: FAIL head=$h1782 model=gemini" >/dev/null
+gh pr comment 1782 --repo example/repo --body "Review: PASS head=$h1782 model=opus" >/dev/null
+post_verdict 1782 PASS "$h1782"
+gh pr comment 1782 --repo example/repo --body "Verdict: PASS head=$h1782 verifier=ctx_secops author=ctx_author agent=claude model=opus role=secops-finops
+
+> Review: FAIL head=$h1782 model=gemini
+Does not hold: covered by the cart test." >/dev/null
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1782
+if [ "$SHIP_RC" -ne 0 ] && grep -Fq "Review: FAIL at head ${h1782:0:12}" <<<"$SHIP_OUT" \
+  && ! grep -q "pr merge" "$MF_GH_LOG"; then
+  ok "a role=secops-finops Verdict does not waive an uncovered Review FAIL"
+else
+  bad "a role=secops-finops Verdict does not waive an uncovered Review FAIL" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
 # Private name check runs only on a public repo (visibility read from GitHub).
 name_scope_case() { # <pr> <repo> <visibility|fails> <expect ship|refuse> <label>
   local n=$1 r=$2 vis=$3 expect=$4 label=$5 h
@@ -1998,26 +2032,26 @@ so_case "Closes #900"; so_secops "$so_pr" PASS "$so_head"; so_secops "$so_pr" FA
 run_ship --repo example/repo --pr "$so_pr"; so_expect "a later secops FAIL beats an older secops PASS" refused 'needs secops-finops Verdict'
 # A secops FAIL newest is read as the newest Verdict (the role field parses).
 so_case "Closes #900"; post_verdict "$so_pr" PASS "$so_head"; so_secops "$so_pr" FAIL "$so_head"
-run_ship --repo example/repo --pr "$so_pr"; so_expect "a role Verdict that is newest is read as the newest Verdict" refused 'newest Verdict on PR .* is FAIL'
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a role=secops-finops FAIL newest still refuses, though the qa lane no longer reads it" refused 'needs secops-finops Verdict'
 # A role Verdict that is newest goes through the builder check like any Verdict.
 so_case "Closes #900"; post_verdict "$so_pr" PASS "$so_head"; so_secops "$so_pr" PASS "$so_head" ctx_secops ctx_author cursor/grok-4.7-high
-run_ship --repo example/repo --pr "$so_pr"; so_expect "a newest role Verdict from the builder's own agent and model refuses" refused 'same agent and model as the builder'
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a secops Verdict from the builder's own agent and model refuses" refused 'same agent and model as the builder'
 # Verifier equals author: the secops PASS is older, so only the gate's own check can refuse it.
 so_case "Closes #900"; so_secops "$so_pr" PASS "$so_head" ctx_same ctx_same; post_verdict "$so_pr" PASS "$so_head"
 run_ship --repo example/repo --pr "$so_pr"; so_expect "an older secops PASS whose verifier is its author does not count" refused 'needs secops-finops Verdict'
 
 # A FAIL from one role blocks until a later Verdict from that role passes, whatever the other role posts (#2241).
 so_case "Closes #900"; post_verdict "$so_pr" FAIL "$so_head"; so_secops "$so_pr" PASS "$so_head"
-run_ship --repo example/repo --pr "$so_pr"; so_expect "qa FAIL then secops PASS at one head refuses" refused 'not answered by a later Verdict from the same role'
+run_ship --repo example/repo --pr "$so_pr"; so_expect "qa FAIL then secops PASS at one head refuses" refused 'newest Verdict on PR .* is FAIL\|not answered by a later Verdict from the same role'
 so_case "Closes #900"; post_verdict "$so_pr" FAIL "$so_head"; so_secops "$so_pr" PASS "$so_head"; post_verdict "$so_pr" PASS "$so_head"
 run_ship --repo example/repo --pr "$so_pr"; so_expect "qa FAIL, secops PASS, qa PASS merges" merged
 # An edited qa PASS does not clear the qa FAIL before it, and an edited qa FAIL still blocks (#2241).
 so_case "Closes #900"; post_verdict "$so_pr" FAIL "$so_head"; post_verdict "$so_pr" PASS "$so_head"; mf_comment_flag "$so_pr" 1 edited true; so_secops "$so_pr" PASS "$so_head"
-run_ship --repo example/repo --pr "$so_pr"; so_expect "an edited qa PASS does not clear an earlier qa FAIL" refused 'not answered by a later Verdict from the same role'
+run_ship --repo example/repo --pr "$so_pr"; so_expect "an edited qa PASS does not clear an earlier qa FAIL" refused 'newest Verdict on PR .* is FAIL\|not answered by a later Verdict from the same role'
 so_case "Closes #900"; post_verdict "$so_pr" FAIL "$so_head"; mf_comment_flag "$so_pr" 0 edited true; so_secops "$so_pr" PASS "$so_head"
-run_ship --repo example/repo --pr "$so_pr"; so_expect "an edited qa FAIL still blocks" refused 'not answered by a later Verdict from the same role'
+run_ship --repo example/repo --pr "$so_pr"; so_expect "an edited qa FAIL still blocks" refused 'newest Verdict on PR .* is FAIL\|not answered by a later Verdict from the same role'
 so_case "Closes #900"; post_verdict "$so_pr" FAIL "$so_head"; post_verdict "$so_pr" PASS "$so_head"; mf_comment_flag "$so_pr" 1 minimized true; so_secops "$so_pr" PASS "$so_head"
-run_ship --repo example/repo --pr "$so_pr"; so_expect "a minimized qa PASS does not clear an earlier qa FAIL" refused 'not answered by a later Verdict from the same role'
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a minimized qa PASS does not clear an earlier qa FAIL" refused 'newest Verdict on PR .* is FAIL\|not answered by a later Verdict from the same role'
 # A rename away from a money path is gated on its old path (#2241).
 so_case "Body" web/app/x.ts; post_verdict "$so_pr" PASS "$so_head"
 jq '.files[0].previous_filename = "web/payments/x.ts"' "$MF_GH_DIR/pr-$so_pr.json" > "$MF_GH_DIR/pr-$so_pr.tmp" && mv "$MF_GH_DIR/pr-$so_pr.tmp" "$MF_GH_DIR/pr-$so_pr.json"
@@ -2030,6 +2064,41 @@ so_case "Fixes https://github.com/example/repo/issues/900"; post_verdict "$so_pr
 run_ship --repo example/repo --pr "$so_pr"; so_expect "a full issue URL is checked for Secops: required" refused 'needs secops-finops Verdict'
 so_case "Closes: #902"; post_verdict "$so_pr" PASS "$so_head"
 run_ship --repo example/repo --pr "$so_pr"; so_expect "Closes: #N with an unreadable issue refuses" refused 'cannot read linked issue #902'
+
+# 13h. dotfiles size:M lane: no protected path, Review PASS and green Checks at the head, no qa Verdict. Any other repo,
+# a protected path or a size:L issue still needs the Verdict.
+echo size:M > "$so_dir/issue-22700.labels"; echo 'no secops line' > "$so_dir/issue-22700.txt"
+dm_case() { # <pr> <repo> <body> <file> <Verdict result or none> <expect ship|refuse> <label> [text]
+  local n=$1 r=$2 body=$3 f=$4 res=$5 expect=$6 label=$7 text=${8:-} h
+  mf_pr_add "$n" "feat-dm-$n" "$body" "$f"
+  h=$(jq -r .headRefOid "$MF_GH_DIR/pr-$n.json"); mf_self_review "$n" "$h" cursor/grok-4.7-high; set_checks "$n" "$green_checks"
+  gh pr comment "$n" --repo example/repo --body "Review: PASS head=$h model=opus" >/dev/null
+  [ "$res" = none ] || post_verdict "$n" "$res" "$h"
+  : > "$MF_GH_LOG"
+  run_ship --repo "$r" --pr "$n"
+  if [ "$expect" = ship ]; then
+    if [ "$SHIP_RC" -eq 0 ] && grep -q "pr merge $n" "$MF_GH_LOG" && grep -q 'dotfiles size:M' <<<"$SHIP_OUT"; then ok "$label"; else bad "$label" "rc=$SHIP_RC out=$SHIP_OUT"; fi
+  elif [ "$SHIP_RC" -ne 0 ] && grep -Fq "$text" <<<"$SHIP_OUT" && ! grep -q "pr merge" "$MF_GH_LOG"; then ok "$label"; else bad "$label" "rc=$SHIP_RC out=$SHIP_OUT"; fi
+}
+dm_case 22701 example/dotfiles "Closes #22700" notes/m1.sh none ship "a non-protected dotfiles size:M PR merges on Review PASS and green Checks with no Verdict"
+dm_case 22702 example/dotfiles "Closes #22700" script/ship.sh none refuse "a dotfiles size:M PR touching ship.sh still needs a qa Verdict" "missing Verdict comment"
+dm_case 22703 example/dotfiles "Closes #22700" templates/agent-team/.claude/hooks/x.py none refuse "a dotfiles size:M PR touching .claude/hooks still needs a qa Verdict" "missing Verdict comment"
+dm_case 22709 example/dotfiles "Closes #22700" templates/agent-team/bin/x.sh none refuse "a dotfiles size:M PR under templates/agent-team still needs a qa Verdict (downstream sync reads it)" "missing Verdict comment"
+dm_case 22710 example/dotfiles "Closes #22700" script/agent-hooks/guard.sh none refuse "a dotfiles size:M PR on script/agent-hooks/guard.sh still needs a qa Verdict" "missing Verdict comment"
+dm_case 22704 example/dotfiles "Closes #22700" script/guard-x.sh none refuse "a dotfiles size:M PR touching script/guard-* still needs a qa Verdict" "missing Verdict comment"
+dm_case 22705 example/repo "Closes #22700" notes/m5.sh none refuse "a non-dotfiles size:M PR still needs a qa Verdict" "missing Verdict comment"
+dm_case 22706 example/dotfiles "Closes #22592" notes/m6.sh none refuse "a dotfiles size:L PR still needs a qa Verdict" "missing Verdict comment"
+dm_case 22707 example/dotfiles "Body" notes/m7.sh none refuse "a dotfiles PR that closes no issue still needs a qa Verdict" "missing Verdict comment"
+
+# 13i. A role= Verdict never satisfies the un-roled qa Verdict (4a). 4b still reads secops-finops.
+so_case "Closes #900"; so_secops "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "Secops: required with only a role=secops-finops PASS refuses until a qa Verdict is posted" refused 'missing Verdict comment'
+post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "the same PR merges once the un-roled qa PASS is posted" merged
+so_case "Body"; so_secops "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a role=secops-finops PASS alone does not satisfy the qa lane on a plain PR" refused 'missing Verdict comment'
+so_case "Closes #900"; post_verdict "$so_pr" PASS "$so_head"; so_secops "$so_pr" FAIL "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a role=secops-finops FAIL still blocks beside a qa PASS" refused 'needs secops-finops Verdict\|Verdict FAIL from secops-finops'
 
 
 rm -rf "$so_dir"

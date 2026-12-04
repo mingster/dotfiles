@@ -5749,6 +5749,40 @@ def pr_budget_size(repo, pr_row, labels_of=None):
 
 _CLOSING_REF = re.compile(r'(?i)\b(?:closes|fixes|resolves)\s+#(\d+)\b')
 
+# Same paths as dotfiles_m_protected in ship.sh: protected_path plus the gate scripts, hooks and settings.
+_DOTFILES_M_PROTECTED = re.compile(
+    r'^(?:(?:.*/)?\.claude/hooks/.*|(?:.*/)?\.claude/settings\.json|bin/owner-approve\.sh|.*\.rules|docs/intent/.*'
+    r'|script/lib/protected-paths\.sh|templates/agent-team/.*|script/agent-team\.sh|script/agent-hooks/guard\.sh|script/ship\.sh|script/post-verdict\.sh|script/guard-.*|script/pr-body-gate\.py'
+    r'|script/pr-review-gates\.sh|script/lib/pr-review-gates\.sh)$')
+
+
+def dotfiles_m_no_verifier(repo, pr_row, labels_of=None):
+    """True when ship.sh takes the small lane for a dotfiles size:M PR: Review PASS and green Checks, no qa verifier.
+    The repo is dotfiles, a closing issue exists, every closing issue is size M, and no changed path is protected.
+    A file list that may be cut off (100 files) or unreadable counts as protected."""
+    if not (repo or '').endswith('/dotfiles') or not _CLOSING_REF.search(pr_row.get('body') or ''):
+        return False
+    if pr_budget_size(repo, pr_row, labels_of) != 'M':
+        return False
+    files = pr_row.get('files')
+    if not isinstance(files, list) or not files or len(files) >= 100:
+        return False
+    for row in files:
+        path = row.get('path') if isinstance(row, dict) else None
+        if not path or _DOTFILES_M_PROTECTED.match(path):
+            return False
+    return True
+
+
+def small_lane_no_verifier(repo, pr_row, labels_of=None):
+    """'size-s', 'size-m-dotfiles' or '': the lane that ships on a cold Review PASS with no qa verifier."""
+    if not repo:
+        return ''
+    size = pr_budget_size(repo, pr_row, labels_of)
+    if size == 'S':
+        return 'size-s'
+    return 'size-m-dotfiles' if size == 'M' and dotfiles_m_no_verifier(repo, pr_row, labels_of) else ''
+
 
 def rework_needs_strong(repo, pr, rounds_done):
     """Owner #1396 Q3: Strong from the second rework round, or from round 1 when the PR or its closing issue is size:L."""
@@ -6108,7 +6142,8 @@ def classify_open_pr(pr_row, workflow_watch_state=None, repo='', repo_root=None)
                  # Tier 0 (tests and docs only, #1730) ships on Review PASS at the head, with no Verdict.
                  or (pr_tier(pr_row) == 0 and cold_review_passed_at_head(pr_row))
                  # So does a PR whose closing issues are all size:S (#2259); ship.sh reads the size the same way.
-                 or (repo and cold_review_passed_at_head(pr_row) and pr_budget_size(repo, pr_row) == 'S'))):
+                 # And a non-protected dotfiles size:M PR (ship.sh dotfiles_m_lane).
+                 or (repo and cold_review_passed_at_head(pr_row) and small_lane_no_verifier(repo, pr_row)))):
         return 'ready'
     return 'waiting'
 
@@ -10471,9 +10506,10 @@ def babysit_pass(
             # A size:S PR never gets a verifier: it ships on a cold Review PASS and green Checks (#2259). A Review PASS
             # model=none is no review, so it waits for the builder to rerun pr-review.sh; stage_budget flags it if that stalls.
             # Like tier 0, a verifier starts once the auto-ship tried this head or when this repo is not auto-shipped.
-            if not qa_fail and auto_ship_pending(config, state, repo, pr_row) and pr_budget_size(repo, pr_row) == 'S':
+            small_lane = '' if qa_fail else small_lane_no_verifier(repo, pr_row)
+            if small_lane and auto_ship_pending(config, state, repo, pr_row):
                 lines.append(_babysit_line(repo, number, head, 'skip',
-                                           'size-s' if cold_review_passed_at_head(pr_row) else 'size-s-needs-cold-review'))
+                                           small_lane if cold_review_passed_at_head(pr_row) else small_lane + '-needs-cold-review'))
                 continue
             kind, role = 'verifier', 'qa-sdet'
         elif needs_fix:

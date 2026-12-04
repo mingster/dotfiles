@@ -23,7 +23,7 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 
 ## Finish
 Before `worker_done`, meet `~/dotfiles/templates/agent-team/docs/agents/team.md`, Acceptance checklist, in the PR body. Run the project's full local check, not only the tests the brief names, and check each item yourself before calling it already done.
-You own the PR to merge: rebase it when main moves, take its fix rounds, and land it per `team.md`, Publication.
+You own the PR until Checks are green and `Review: PASS` lands at its final head: rebase when main moves, take Review and Checks fix rounds. Then set `in-review` and send `worker_done`; fleet-watch owns the Verdict and merge (`team.md`, Publication).
 Run `orca worktree set --worktree active --workspace-status in-review` before `worker_done` (`team.md`, Board status).
 Before `worker_done`, wait until the PR checks at your final head pass (`gh pr checks <n> --watch --fail-fast`, or `gh run list --branch <branch> --limit 3` where the token gets 403). Never hand off red or pending checks.
 UI work (pages, components, locale copy): check the page at a 390x844 phone viewport and put the screenshot path in the Self-check.
