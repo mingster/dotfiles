@@ -489,15 +489,17 @@ same_pair_gate() { # <body> <verifier agent> <verifier model> <where> [same-fami
     || { rm -f "$gate_diff" ${gate_conf:+"$gate_conf"}; refuse "$4 $body_reason"; }
   rm -f "$gate_diff" ${gate_conf:+"$gate_conf"}
 }
-verdict_re='^Verdict: (PASS\+NOTES|PASS|FAIL) head=([0-9a-f]{40}) verifier=([a-zA-Z0-9_-]+) author=([a-zA-Z0-9_-]+)( agent=([A-Za-z0-9._-]+) model=([A-Za-z0-9._:-]+))?( role=[a-z-]+)?$'
+verdict_re='^Verdict: (PASS\+NOTES|PASS|FAIL) head=([0-9a-f]{40}) verifier=([a-zA-Z0-9_-]+) author=([a-zA-Z0-9_-]+)( agent=([A-Za-z0-9._-]+) model=([A-Za-z0-9._:-]+))?( role=([a-z-]+))?$'
 
-# Newest Verdict comment (exact post-verdict.sh first-line shape) into verdict_status, verdict_head, v_agent, v_model.
+# Newest un-roled (qa) Verdict comment (exact post-verdict.sh first-line shape) into verdict_status, verdict_head, v_agent, v_model.
 # A flagged (edited or minimized) comment counts only when it is a FAIL. Empty verdict_status means none.
 load_newest_verdict() {
   verdict_status="" verdict_head="" v_agent="" v_model="" v_tag=""
   while IFS= read -r flagged && IFS= read -r line && IFS= read -r tag; do
     if [[ "$line" =~ $verdict_re ]]; then
       if [ "$flagged" = true ] && [ "${BASH_REMATCH[1]}" != FAIL ]; then continue; fi
+      # A role= Verdict (secops-finops) never stands in for the un-roled qa Verdict. 4b reads its own role and 4c blocks on any role's FAIL.
+      [ -z "${BASH_REMATCH[9]}" ] || continue
       [ "${BASH_REMATCH[3]}" != "${BASH_REMATCH[4]}" ] || refuse "author cannot supply verifier verdict"
       verdict_status="${BASH_REMATCH[1]}"
       verdict_head="${BASH_REMATCH[2]}"
@@ -829,8 +831,30 @@ closing_issue_size() {
   echo "${best:-M}"
 }
 
+# dotfiles size:M lane: the PR has no path that needs a separate verifier. Protected_path plus the gate scripts and hooks.
+# Same list as dotfiles_m_protected in fleet-watch.py. A renamed file counts under its old name too.
+dotfiles_m_protected() { # <path>
+  protected_path "$1" && return 0
+  case "$1" in
+    .claude/hooks/*|*/.claude/hooks/*|.claude/settings.json|*/.claude/settings.json|bin/owner-approve.sh|*.rules) return 0 ;;
+    script/ship.sh|script/post-verdict.sh|script/guard-*|script/pr-body-gate.py|script/pr-review-gates.sh|script/lib/pr-review-gates.sh) return 0 ;;
+  esac
+  return 1
+}
+dotfiles_m_lane() {
+  local f
+  [[ "$repo" == */dotfiles ]] || return 1
+  [ "$(closing_issue_size)" = M ] || return 1
+  # A PR that closes no issue has no size to trust.
+  grep -qiE '(^|[^A-Za-z0-9_])(closes|fixes|resolves)[[:space:]]+#[0-9]+' <<<"$pr_body" || return 1
+  while IFS= read -r f; do
+    ! dotfiles_m_protected "$f" || return 1
+  done < <(jq -r '.[]' <<<"$files_money")
+}
+
 lane=verdict
 lane_deletions=""
+lane_why=size:S
 if [ -n "$verdict_from" ]; then
   lane=generated
 elif [ "$mechanical" = true ]; then
@@ -849,6 +873,11 @@ else
   # size:S (#2259): every closing issue is size:S. Same rules as fleet-watch pr_budget_size, so both agree on S.
   if [ "$lane" = verdict ] && [ "$(closing_issue_size)" = S ]; then
     lane=small; echo "ship: size:S (#2259), Review PASS and green Checks at the head"
+  fi
+  # Non-protected dotfiles size:M: the cold Review PASS already read the same diff a qa verifier would, so no second review.
+  if [ "$lane" = verdict ] && dotfiles_m_lane; then
+    lane=small lane_why="size:M dotfiles"
+    echo "ship: dotfiles size:M with no protected path, Review PASS and green Checks at the head"
   fi
 fi
 
@@ -974,7 +1003,7 @@ docs|small)
         PASS|PASS+NOTES)
           [ -n "$v_agent" ] || refuse "Verdict on PR $pr does not record the verifier agent and model; post it with post-verdict.sh --agent <agent> --model <model>"
           same_pair_gate "$pr_body" "$v_agent" "$v_model" "PR $pr" "$v_tag" "$diff" ;;
-        *) refuse "$([ "$lane" = small ] && echo size:S || echo docs only) PR $pr needs a cold 'Review: PASS head=$head model=<name>' comment or a Verdict: PASS at that head (no Verdict: PASS found there; Review: PASS model=none is not a cold review)" ;;
+        *) refuse "$([ "$lane" = small ] && echo "$lane_why" || echo docs only) PR $pr needs a cold 'Review: PASS head=$head model=<name>' comment or a Verdict: PASS at that head (no Verdict: PASS found there; Review: PASS model=none is not a cold review)" ;;
       esac ;;
   esac
   ;;
@@ -1017,11 +1046,18 @@ if [ "$lane" != generated ]; then
     | sed -E -e 's|^.*https://github\.com/([^/]+/[^/]+)/issues/([0-9]+)$|\1#\2|' -e 's/^.*[[:space:]]//' | sort -u)
   if [ -n "$secops_why" ]; then
     # The newest secops Verdict at this head decides: a FAIL (even edited) counts, a PASS counts when unedited and its verifier is not its author.
-    jq -e --arg h "$head" '[.comments[]? | (.includesCreatedEdit // false) as $e | (.isMinimized // false) as $mn
-        | (.body // "" | split("\n")[0]
-           | capture("^Verdict: (?<r>PASS\\+NOTES|PASS|FAIL) head=(?<h>[0-9a-f]{40}) verifier=(?<v>[a-zA-Z0-9_-]+) author=(?<a>[a-zA-Z0-9_-]+) agent=[A-Za-z0-9._-]+ model=[A-Za-z0-9._:-]+ role=secops-finops$")?)
-        | select(.h == $h and (.r == "FAIL" or (($e or $mn | not) and .v != .a)))] | last | (. != null and .r != "FAIL")' <<<"$info" >/dev/null \
-      || refuse "needs secops-finops Verdict at ${head:0:12} ($secops_why)"
+    secops_pick=$(jq -r --arg h "$head" '[.comments[]? | (.includesCreatedEdit // false) as $e | (.isMinimized // false) as $mn
+        | (.body // "") as $b
+        | ($b | split("\n")[0]
+           | capture("^Verdict: (?<r>PASS\\+NOTES|PASS|FAIL) head=(?<h>[0-9a-f]{40}) verifier=(?<v>[a-zA-Z0-9_-]+) author=(?<a>[a-zA-Z0-9_-]+) agent=(?<ag>[A-Za-z0-9._-]+) model=(?<mo>[A-Za-z0-9._:-]+) role=secops-finops$")?)
+        | select(.h == $h and (.r == "FAIL" or (($e or $mn | not) and .v != .a)))
+        | . + {tag: (if ($b | test("same-family-different-model")) then "same-family-different-model" else "-" end)}]
+        | last | if . != null and .r != "FAIL" then "\(.ag) \(.mo) \(.tag)" else empty end' <<<"$info") \
+      && [ -n "$secops_pick" ] || refuse "needs secops-finops Verdict at ${head:0:12} ($secops_why)"
+    # The secops verifier is compared with the builder like the qa verifier: the qa lane no longer reads this Verdict.
+    read -r secops_agent secops_model secops_tag <<<"$secops_pick"
+    [ "$secops_tag" != - ] || secops_tag=""
+    same_pair_gate "$pr_body" "$secops_agent" "$secops_model" "PR $pr secops-finops Verdict" "$secops_tag"
   fi
   # 4c. Per role (#2241). The newest Verdict of each role decides, so a FAIL from one role is not hidden by a PASS from another.
   # Not limited to $head: a carried head can drop a FAIL posted at an older head. A flagged (edited or minimized) PASS does not count.

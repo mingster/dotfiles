@@ -239,5 +239,79 @@ class SizeS(unittest.TestCase):
             self.assertEqual(len(starts), 1, (body, lines))
 
 
+class DotfilesSizeM(unittest.TestCase):
+    """A dotfiles size:M PR with no protected path ships like size:S: Review PASS and green Checks, no qa verifier.
+    Protected paths, other repos, size:L and PRs with no closing issue still wait for the Verdict (ship.sh dotfiles_m_lane)."""
+
+    DOT = 'o/dotfiles'
+    SAFE = [{'path': 'script/foo.sh', 'additions': 80, 'deletions': 1}, {'path': 'docs/x.md', 'additions': 1, 'deletions': 0}]
+
+    def setUp(self):
+        self.labels = {8: ['P2'], 9: ['size:L'], 7: ['size:S']}
+        self._orig = fw.issue_label_names_or_none
+        fw.issue_label_names_or_none = lambda _repo, n: self.labels.get(n)
+
+    def tearDown(self):
+        fw.issue_label_names_or_none = self._orig
+
+    def m_pr(self, files=None, body='Closes #8', review_model='opus'):
+        row = pr(1, self.SAFE if files is None else files, review=False)
+        row['comments'].insert(0, {'body': 'Review: PASS head=%s model=%s' % (row['headRefOid'], review_model)})
+        row['body'] = body + '\n' + row['body']
+        return row
+
+    def babysit(self, row, repo):
+        starts = []
+        with tempfile.TemporaryDirectory() as root:
+            config = scan_config(root)
+            config['issue_scan']['repos'] = [repo]
+            config['issue_scan']['repo_roots'] = {repo: root}
+            config['babysit']['repos'] = [repo]
+            _n, lines, _log = fw.babysit_pass(
+                config, {}, [], pr_fetch=lambda _r: [row],
+                start_worker=lambda cmd: (starts.append(cmd), fw.BabysitStartResult(0))[1],
+                pick=PICK, owner_check=lambda _pr, **_kw: None,
+            )
+        return starts, lines
+
+    def test_non_protected_dotfiles_size_m_is_ready_without_a_verdict(self):
+        self.assertEqual(fw.classify_open_pr(self.m_pr(), repo=self.DOT), 'ready')
+
+    def test_babysit_starts_no_verifier_for_non_protected_dotfiles_size_m(self):
+        starts, lines = self.babysit(self.m_pr(), self.DOT)
+        self.assertEqual(starts, [], lines)
+        self.assertTrue(any('size-m-dotfiles' in l and 'needs-cold' not in l for l in lines), lines)
+
+    def test_babysit_waits_for_a_cold_review_when_the_review_model_is_none(self):
+        starts, lines = self.babysit(self.m_pr(review_model='none'), self.DOT)
+        self.assertEqual(starts, [], lines)
+        self.assertTrue(any('size-m-dotfiles-needs-cold-review' in l for l in lines), lines)
+
+    def test_protected_paths_still_need_a_verdict(self):
+        for path in ('script/ship.sh', 'script/post-verdict.sh', 'script/guard-x.sh', 'script/pr-body-gate.py',
+                     'script/pr-review-gates.sh', 'script/lib/pr-review-gates.sh', 'bin/owner-approve.sh',
+                     '.claude/settings.json', '.claude/hooks/x.py', 'templates/agent-team/.claude/hooks/x.py',
+                     'templates/agent-team/.claude/settings.json'):
+            row = self.m_pr(files=self.SAFE + [{'path': path, 'additions': 1, 'deletions': 0}])
+            self.assertEqual(fw.classify_open_pr(row, repo=self.DOT), 'waiting', path)
+            starts, lines = self.babysit(row, self.DOT)
+            self.assertEqual(len(starts), 1, (path, lines))
+
+    def test_another_repo_size_l_and_no_closing_issue_still_need_a_verdict(self):
+        self.assertEqual(fw.classify_open_pr(self.m_pr(), repo='o/app'), 'waiting')
+        self.assertEqual(len(self.babysit(self.m_pr(), 'o/app')[0]), 1)
+        for body in ('Closes #9', 'No closing line', 'Closes #8\nCloses #9'):
+            self.assertEqual(fw.classify_open_pr(self.m_pr(body=body), repo=self.DOT), 'waiting', body)
+            self.assertEqual(len(self.babysit(self.m_pr(body=body), self.DOT)[0]), 1, body)
+
+    def test_a_cut_off_or_missing_file_list_needs_a_verdict(self):
+        many = [{'path': 'script/f%d.sh' % i, 'additions': 1, 'deletions': 0} for i in range(100)]
+        for files in (many, []):
+            self.assertEqual(fw.classify_open_pr(self.m_pr(files=files), repo=self.DOT), 'waiting')
+        row = self.m_pr()
+        row.pop('files')
+        self.assertEqual(fw.classify_open_pr(row, repo=self.DOT), 'waiting')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -605,3 +605,50 @@ case30_sim_stall_list_selects_stall_test() {
 }
 
 case30_sim_stall_list_selects_stall_test
+
+# #2361: two selected tests overlap when the pool has two slots. Each waits up to 10 s for the other, so a serial run fails.
+case31_pool_overlaps_tests() {
+  local fixture=$tmp/case31 out rc=0
+  mkdir -p "$fixture/script/tests"
+  : >"$fixture/script/pool.sh"
+  for n in a b; do
+    other=a; [ "$n" = a ] && other=b
+    printf '#!/usr/bin/env bash\ntouch "%s/started-%s"\nfor _ in $(seq 1 100); do [ -f "%s/started-%s" ] && exit 0; sleep 0.1; done\necho "FAIL: %s never saw %s" >&2\nexit 7\n' \
+      "$fixture" "$n" "$fixture" "$other" "$n" "$other" >"$fixture/script/tests/pool-$n.test.sh"
+  done
+  : >"$fixture/script/tests/pool.test.sh"
+  out=$(SELECT_SCRIPT_TESTS_ROOT="$fixture" SELECT_SCRIPT_TESTS_SKIP=/dev/null SELECT_SCRIPT_TESTS_JOBS=2 \
+    bash "$root/script/select-changed-script-tests.sh" script/tests/pool-a.test.sh script/tests/pool-b.test.sh 2>&1) || rc=$?
+  [ "$rc" -eq 0 ] || fail "case31 two tests must run at the same time with JOBS=2: $out"
+  grep -Fq 'Pool order (2 jobs)' <<<"$out" || fail "case31 missing pool order line: $out"
+  rm -f "$fixture"/started-*
+  out=$(SELECT_SCRIPT_TESTS_ROOT="$fixture" SELECT_SCRIPT_TESTS_SKIP=/dev/null SELECT_SCRIPT_TESTS_JOBS=1 \
+    bash "$root/script/select-changed-script-tests.sh" script/tests/pool-a.test.sh script/tests/pool-b.test.sh 2>&1) && rc=0 || rc=$?
+  [ "$rc" -ne 0 ] || fail "case31 without JOBS the same two tests must run one by one and fail the rendezvous"
+  ok "case31 the job pool overlaps selected tests"
+}
+
+case31_pool_overlaps_tests
+
+# #2361: the Checks workflow uses the job pool and runs the hook suite only when a hook or its inputs changed.
+case32_workflow_pool_and_hook_gate() {
+  local wf=$root/.github/workflows/checks.yml local_first local_serial
+  grep -Eq '^ +SELECT_SCRIPT_TESTS_JOBS: [2-9]' "$wf" || fail "case32 workflow must set SELECT_SCRIPT_TESTS_JOBS to 2 or more"
+  local_first=$(sed -n "s/^export SELECT_SCRIPT_TESTS_FIRST=\${SELECT_SCRIPT_TESTS_FIRST:-'\(.*\)'}$/\1/p" "$root/script/checks-local.sh")
+  local_serial=$(sed -n "s/^export SELECT_SCRIPT_TESTS_SERIAL=\${SELECT_SCRIPT_TESTS_SERIAL:-'\(.*\)'}$/\1/p" "$root/script/checks-local.sh")
+  [ -n "$local_first" ] && [ -n "$local_serial" ] || fail "case32 cannot read the pool settings from checks-local.sh"
+  grep -Fq "SELECT_SCRIPT_TESTS_FIRST: '$local_first'" "$wf" || fail "case32 workflow FIRST must match checks-local.sh"
+  grep -Fq "SELECT_SCRIPT_TESTS_SERIAL: '$local_serial'" "$wf" || fail "case32 workflow SERIAL must match checks-local.sh"
+  grep -Fq 'hooks_changed' "$wf" || fail "case32 workflow must gate the hook suite on hooks_changed"
+  grep -Eq '^ +python3 -m unittest discover -s templates/agent-team/.claude/hooks/tests' "$wf" || fail "case32 workflow lost the hook suite"
+  # The hook suite is never the unconditional last line of the step.
+  grep -Eq '^          python3 -m unittest discover' "$wf" && fail "case32 hook suite must sit inside the gate"
+  # shellcheck source=../lib/hooks-changed.sh
+  . "$root/script/lib/hooks-changed.sh"
+  hooks_changed script/ship.sh script/tests/ship.test.sh docs/x.md && fail "case32 a script-only change must skip the hook suite"
+  hooks_changed script/ship.sh templates/agent-team/.claude/hooks/guard.py || fail "case32 a hook change must run the hook suite"
+  hooks_changed script/brief-lint.sh || fail "case32 brief-lint.sh must run the hook suite"
+  ok "case32 workflow uses the job pool and gates the hook suite"
+}
+
+case32_workflow_pool_and_hook_gate

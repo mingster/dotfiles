@@ -489,9 +489,10 @@ host_check() {
 builder_review_line() {
   printf -- '- Before `worker_done`, run the cold review yourself: `bash ~/dotfiles/script/pr-review.sh <pr> <head sha>`. It starts a fresh reviewer, so a builder is allowed to. FAIL: fix, push, rerun until PASS.\n'
 }
-# After Review PASS the builder owns the PR until it merges (#2245). The phrase "stay on the PR until it merges" marks the line.
+# The builder fixes Review and Checks in place, then hands the PR to fleet-watch, which owns the Verdict and the merge.
+# The phrase "hand the PR to fleet-watch" marks the line; it replaced "stay on the PR until it merges" (#2245, #2361).
 builder_stay_line() {
-  printf -- '- After Review PASS, stay on the PR until it merges: fix Review and Checks failures in place, then wait for the Verdict and the merge (a size:S PR merges on Review PASS and green Checks). Send `worker_done` after the merge, or once the Total budget for the size is spent (S 30, M 45, L 60 minutes from your start), and then name the open stage (Review, Checks, Verdict or Merge) in it. This holds even where an earlier line says to send `worker_done` right after the review.\n'
+  printf -- '- After Review PASS, hand the PR to fleet-watch: fix Review and Checks failures in place until Checks are green and `Review: PASS` lands at your final head, then run `orca worktree set --worktree active --workspace-status in-review` and send `worker_done` at once. fleet-watch owns the Verdict and the merge, so never wait for them. Name any open stage (Verdict or Merge) in `worker_done`. This holds even where an earlier line says to wait for the merge.\n'
 }
 builder_sections_line() {
   printf -- '- PR body sections (checked by `bash ~/dotfiles/script/check-pr-body.sh <body file>` before the PR opens): the issue closing line, the `Builder:` line (agent and model), and `## Self-check` with the verify command and the tail of its output.\n'
@@ -511,7 +512,7 @@ with_finish_block() { # <spec_file> <run_id> <agent> <model>
       [ -n "$builder_line" ] && ! grep -qF "$builder_line" "$spec_file" && need_builder=1
       grep -qF 'pr-review.sh' "$spec_file" || need_review=1
       grep -qF 'PR body sections' "$spec_file" || need_sections=1
-      grep -qF 'stay on the PR until it merges' "$spec_file" || need_stay=1
+      grep -qF 'hand the PR to fleet-watch' "$spec_file" || need_stay=1
       if [ $((need_builder + need_review + need_sections + need_stay)) -gt 0 ]; then
         out=$(mktemp "$WORKER_BRIEF_DIR/spec.XXXXXX") || die "cannot write the spec copy"
         cp "$spec_file" "$out"

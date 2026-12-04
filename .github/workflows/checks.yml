@@ -33,6 +33,10 @@ jobs:
           GITHUB_BEFORE_SHA: ${{ github.event.before }}
           GITHUB_SHA: ${{ github.sha }}
           PROJECT_NAMES_PATTERN: ${{ secrets.PROJECT_NAMES_PATTERN }}
+          # Same pool settings as script/checks-local.sh. ubuntu-latest has 4 cores, and the tests mostly wait on forks.
+          SELECT_SCRIPT_TESTS_JOBS: 4
+          SELECT_SCRIPT_TESTS_SERIAL: '*wrap-up-scheduled-cleanup.test.sh'
+          SELECT_SCRIPT_TESTS_FIRST: 'script/wrap-up.test.sh script/wrap-up-guards.test.sh script/tests/ship.test.sh script/tests/wrap-up-fleet-release.test.sh script/tests/wrap-up-after-merge.test.sh'
         run: |
           set -euo pipefail
           # Secret is empty on forks or until set: no file, so the guard test skips.
@@ -52,7 +56,23 @@ jobs:
             fi
           fi
           bash script/select-changed-script-tests.sh "${changed[@]+"${changed[@]}"}"
-          python3 -m unittest discover -s templates/agent-team/.claude/hooks/tests -p 'test_*.py'
+          # The hook suite (about 3 minutes) runs on a push to main, or when a hook, brief-lint.sh, this workflow or
+          # the hook selector changed. A script-only pull request skips it, the same rule as script/checks-local.sh.
+          # shellcheck source=script/lib/hooks-changed.sh
+          . script/lib/hooks-changed.sh
+          run_hook_tests=false
+          [ "$GITHUB_EVENT_NAME" = pull_request ] || run_hook_tests=true
+          for f in ${changed[@]+"${changed[@]}"}; do
+            case "$f" in
+              .github/workflows/checks.yml|script/lib/hooks-changed.sh) run_hook_tests=true ;;
+            esac
+          done
+          if hooks_changed ${changed[@]+"${changed[@]}"}; then run_hook_tests=true; fi
+          if [ "$run_hook_tests" = true ]; then
+            python3 -m unittest discover -s templates/agent-team/.claude/hooks/tests -p 'test_*.py'
+          else
+            echo "Hook tests skipped: no hook, brief-lint.sh or workflow change in this pull request"
+          fi
 
   shellcheck:
     runs-on: ubuntu-latest
