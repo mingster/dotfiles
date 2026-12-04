@@ -291,7 +291,8 @@ class DotfilesSizeM(unittest.TestCase):
         for path in ('script/ship.sh', 'script/post-verdict.sh', 'script/guard-x.sh', 'script/pr-body-gate.py',
                      'script/pr-review-gates.sh', 'script/lib/pr-review-gates.sh', 'bin/owner-approve.sh',
                      '.claude/settings.json', '.claude/hooks/x.py', 'templates/agent-team/.claude/hooks/x.py',
-                     'templates/agent-team/.claude/settings.json'):
+                     'templates/agent-team/.claude/settings.json', 'templates/agent-team/docs/x.md', 'script/agent-team.sh',
+                     'script/agent-hooks/guard.sh'):
             row = self.m_pr(files=self.SAFE + [{'path': path, 'additions': 1, 'deletions': 0}])
             self.assertEqual(fw.classify_open_pr(row, repo=self.DOT), 'waiting', path)
             starts, lines = self.babysit(row, self.DOT)

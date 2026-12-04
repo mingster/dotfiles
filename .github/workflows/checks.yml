@@ -62,12 +62,18 @@ jobs:
           . script/lib/hooks-changed.sh
           run_hook_tests=false
           [ "$GITHUB_EVENT_NAME" = pull_request ] || run_hook_tests=true
-          for f in ${changed[@]+"${changed[@]}"}; do
+          # Deleted files count here: removing a hook can break its tests.
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            mapfile -t changed_all < <(git diff --name-only "$GITHUB_SHA^1" "$GITHUB_SHA")
+          else
+            changed_all=(${changed[@]+"${changed[@]}"})
+          fi
+          for f in ${changed_all[@]+"${changed_all[@]}"}; do
             case "$f" in
               .github/workflows/checks.yml|script/lib/hooks-changed.sh) run_hook_tests=true ;;
             esac
           done
-          if hooks_changed ${changed[@]+"${changed[@]}"}; then run_hook_tests=true; fi
+          if hooks_changed ${changed_all[@]+"${changed_all[@]}"}; then run_hook_tests=true; fi
           if [ "$run_hook_tests" = true ]; then
             python3 -m unittest discover -s templates/agent-team/.claude/hooks/tests -p 'test_*.py'
           else

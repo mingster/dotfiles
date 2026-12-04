@@ -5752,7 +5752,7 @@ _CLOSING_REF = re.compile(r'(?i)\b(?:closes|fixes|resolves)\s+#(\d+)\b')
 # Same paths as dotfiles_m_protected in ship.sh: protected_path plus the gate scripts, hooks and settings.
 _DOTFILES_M_PROTECTED = re.compile(
     r'^(?:(?:.*/)?\.claude/hooks/.*|(?:.*/)?\.claude/settings\.json|bin/owner-approve\.sh|.*\.rules|docs/intent/.*'
-    r'|script/lib/protected-paths\.sh|script/ship\.sh|script/post-verdict\.sh|script/guard-.*|script/pr-body-gate\.py'
+    r'|script/lib/protected-paths\.sh|templates/agent-team/.*|script/agent-team\.sh|script/agent-hooks/guard\.sh|script/ship\.sh|script/post-verdict\.sh|script/guard-.*|script/pr-body-gate\.py'
     r'|script/pr-review-gates\.sh|script/lib/pr-review-gates\.sh)$')
 
 

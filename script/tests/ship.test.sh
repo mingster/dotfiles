@@ -2049,6 +2049,8 @@ dm_case() { # <pr> <repo> <body> <file> <Verdict result or none> <expect ship|re
 dm_case 22701 example/dotfiles "Closes #22700" notes/m1.sh none ship "a non-protected dotfiles size:M PR merges on Review PASS and green Checks with no Verdict"
 dm_case 22702 example/dotfiles "Closes #22700" script/ship.sh none refuse "a dotfiles size:M PR touching ship.sh still needs a qa Verdict" "missing Verdict comment"
 dm_case 22703 example/dotfiles "Closes #22700" templates/agent-team/.claude/hooks/x.py none refuse "a dotfiles size:M PR touching .claude/hooks still needs a qa Verdict" "missing Verdict comment"
+dm_case 22709 example/dotfiles "Closes #22700" templates/agent-team/bin/x.sh none refuse "a dotfiles size:M PR under templates/agent-team still needs a qa Verdict (downstream sync reads it)" "missing Verdict comment"
+dm_case 22710 example/dotfiles "Closes #22700" script/agent-hooks/guard.sh none refuse "a dotfiles size:M PR on script/agent-hooks/guard.sh still needs a qa Verdict" "missing Verdict comment"
 dm_case 22704 example/dotfiles "Closes #22700" script/guard-x.sh none refuse "a dotfiles size:M PR touching script/guard-* still needs a qa Verdict" "missing Verdict comment"
 dm_case 22705 example/repo "Closes #22700" notes/m5.sh none refuse "a non-dotfiles size:M PR still needs a qa Verdict" "missing Verdict comment"
 dm_case 22706 example/dotfiles "Closes #22592" notes/m6.sh none refuse "a dotfiles size:L PR still needs a qa Verdict" "missing Verdict comment"

@@ -835,7 +835,10 @@ closing_issue_size() {
 # Same list as dotfiles_m_protected in fleet-watch.py. A renamed file counts under its old name too.
 dotfiles_m_protected() { # <path>
   protected_path "$1" && return 0
+  owner_only_path "$1" && return 0
   case "$1" in
+    # Template and agent-team.sh changes feed downstream sync PRs, which need a qa Verdict on this PR (--verdict-from).
+    templates/agent-team/*|script/agent-team.sh|script/agent-hooks/guard.sh) return 0 ;;
     .claude/hooks/*|*/.claude/hooks/*|.claude/settings.json|*/.claude/settings.json|bin/owner-approve.sh|*.rules) return 0 ;;
     script/ship.sh|script/post-verdict.sh|script/guard-*|script/pr-body-gate.py|script/pr-review-gates.sh|script/lib/pr-review-gates.sh) return 0 ;;
   esac
@@ -945,7 +948,7 @@ generated)
   while IFS= read -r row; do
     c=$(jq -r '@base64d | fromjson | .body' <<<"\"$row\""); fl=$(jq -r '@base64d | fromjson | ((.includesCreatedEdit // false) or (.isMinimized // false))' <<<"\"$row\"")
     l=${c%%$'\n'*}
-    if [[ "$l" =~ $verdict_re ]] && [ "${BASH_REMATCH[2]}" = "$src_head" ]; then
+    if [[ "$l" =~ $verdict_re ]] && [ "${BASH_REMATCH[2]}" = "$src_head" ] && [ -z "${BASH_REMATCH[9]}" ]; then
       [ "${BASH_REMATCH[3]}" != "${BASH_REMATCH[4]}" ] || refuse "author cannot supply verifier verdict"
       # An edited or minimized PASS never counts; an edited FAIL still blocks.
       if [ "$fl" = true ] && [ "${BASH_REMATCH[1]}" != FAIL ]; then src_edited=$((src_edited+1)); continue; fi
