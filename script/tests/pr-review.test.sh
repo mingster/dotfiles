@@ -325,8 +325,18 @@ grep -qE "^Review: PASS head=$sha model=sonnet( patch=[^ ]+)?\$" "$tmp/posted" \
   || fail "GITHUB_ACTOR fallback when gh api user fails"
 
 echo 'I think it is fine' > "$tmp/answer"
+rm -f "$tmp/claude-invocations"
 if run; then fail "a malformed answer fails the run"; fi
 [ ! -e "$tmp/posted" ] || fail "a malformed answer posts nothing"
+[ "$(wc -l <"$tmp/claude-invocations" | tr -d ' ')" = 2 ] || fail "a malformed answer is retried once"
+
+printf '**Review: FAIL**\nWrapped finding.\n' > "$tmp/answer"
+run
+grep -qE "^Review: FAIL head=$sha model=sonnet( patch=[^ ]+)?\$" "$tmp/posted" || fail "a bold verdict line counts"
+grep -q '^Wrapped finding\.$' "$tmp/posted" || fail "a bold verdict keeps the findings"
+printf '## **Review:** FAIL\nHeading finding.\n' > "$tmp/answer"
+run
+grep -qE "^Review: FAIL head=$sha " "$tmp/posted" || fail "a heading verdict line counts"
 
 printf 'I read the code.\n\nReview: FAIL\nBroken.\n' > "$tmp/answer"
 run

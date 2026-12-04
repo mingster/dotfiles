@@ -553,23 +553,41 @@ cold_review() {
   done
 }
 
-cold_review || exit $?
-answer_model=$model
-verdict=$(grep -m1 -E '^Review: (PASS|FAIL)$' <<<"$answer") || {
+# Reviewers wrap the verdict line in markdown ("**Review: PASS**", "## Review: FAIL"): strip it from that line only.
+plain_verdict() { # stdin: a review answer; stdout: the same answer with the verdict line bare
+  sed -E 's/^[[:space:]]*(>|#+)?[[:space:]]*[*_`]*Review:[*_`]*[[:space:]]*[*_`]*(PASS|FAIL)[*_`]*[[:space:]]*$/Review: \2/'
+}
+
+# One cold review with a bare verdict line in $answer and $verdict. A malformed answer is retried once.
+reviewed() {
+  local try
+  for try in 1 2; do
+    cold_review || exit $?
+    answer=$(plain_verdict <<<"$answer")
+    verdict=$(grep -m1 -E '^Review: (PASS|FAIL)$' <<<"$answer") && return 0
+    [ "$try" -eq 2 ] || echo "malformed review answer; retrying once" >&2
+  done
+  return 1
+}
+
+reviewed || {
   echo "malformed review answer" >&2
   exit 1
 }
+answer_model=$model
 
 if [ "${REVIEW_MODEL_DUAL:-0}" -eq 1 ]; then
   first_answer=$answer
   first_model=$answer_model
-  cold_review || exit $?
-  answer2=$answer
-  answer=$first_answer
-  verdict2=$(grep -m1 -E '^Review: (PASS|FAIL)$' <<<"$answer2") || {
+  first_verdict=$verdict
+  reviewed || {
     echo "malformed second review answer" >&2
     exit 1
   }
+  answer2=$answer
+  verdict2=$verdict
+  answer=$first_answer
+  verdict=$first_verdict
   if [ "$verdict" != "$verdict2" ]; then
     disagree_first=$verdict
     disagree_second=$verdict2
