@@ -1,0 +1,1 @@
+- Team routing: the `elon` coordinator now starts on Antigravity `gemini-4-neon-high`, with Claude Opus medium as the fallback and never Grok (#2357).
