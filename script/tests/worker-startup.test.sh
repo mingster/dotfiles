@@ -2279,6 +2279,57 @@ grep -q 'could not mark agy-box' "$tmp/agyv.err" && ok || bad "1966: the failed 
 ! grep -q -- '--agent claude' "$tmp/agyx-remote.args" && ok || bad "1966: a failed mark still starts no claude"
 cp "$tmp/agy-signin.real.py" "$helper_dir/agy-signin.py"
 
+# 2359: agy received its brief before the prompt rendered: an empty prompt at ctx 0% on two reads gets the brief once more.
+cat >"$tmp/orca-agyp" <<'EOS'
+#!/usr/bin/env bash
+case "$*" in
+  *"orchestration dispatch-show --task task_agy --preamble"*)
+    printf '%s\n' "$*" >>"${ORCA_STUB_LOG:?}"; printf '%s\n' '{"ok":true,"result":{"preamble":"BRIEF-PREAMBLE"}}' ;;
+  *"terminal send"*) printf '%s\n' "$*" >>"${ORCA_STUB_LOG:?}"; printf '%s\n' '{"ok":true}' ;;
+  *) exec "${AGYP_BASE:?}" "$@" ;;
+esac
+EOS
+chmod +x "$tmp/orca-agyp"
+printf '%s\n' '  Antigravity CLI v1.4.2' '>' '  ? for shortcuts   ctx: 0%' >"$tmp/agy-empty.txt"
+printf '%s\n' '⠋ Thinking' '>' '  esc to interrupt   ctx: 0%' >"$tmp/agy-busy0.txt"
+agyp_run() { # <screen file>
+  : >"$tmp/orca-agy.log"; rm -f "$tmp/agy-unavailable.json"
+  set +e
+  env -u BASH_ENV \
+    PATH="$run_path" ORCA_CLI_COMMAND="$tmp/orca-agyp" AGYP_BASE="$tmp/orca-agy" ORCA_STUB_LOG="$tmp/orca-agy.log" \
+    FLEET_PULL_CONFIG="$tmp/fleet.json" FLEET_WATCH_CONFIG="$tmp/no-agy-fleet.json" \
+    PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" WORKER_STARTUP_AGY_SETTLE=0 \
+    AGY_WT="$wt_proof" AGY_SCREEN="$1" WORKER_STARTUP_AGY_WAIT=0 AGY_UNAVAILABLE_STATE="$tmp/agy-unavailable.json" \
+    bash --noprofile --norc "$script" --run run_agy --spec "$spec_file" --title "#1|fullstack-dev" \
+    --agent antigravity --model gemini-4-neon-medium \
+    --from term_coord --name nagyp --repo "path:$clean" >"$tmp/agyp.out" 2>"$tmp/agyp.err"
+  agyp_ec=$?
+  set -e
+}
+agyp_run "$tmp/agy-empty.txt"
+[ "$agyp_ec" = 0 ] && ok || bad "2359: an empty agy prompt start exits 0 ($agyp_ec) $(cat "$tmp/agyp.err")"
+[ "$(grep -c 'terminal send --terminal term_agy --text BRIEF-PREAMBLE --enter' "$tmp/orca-agy.log")" = 1 ] && ok || bad "2359: the brief is sent once ($(cat "$tmp/orca-agy.log"))"
+grep -q '^agy-brief: resent terminal=term_agy$' "$tmp/agyp.err" && ok || bad "2359: the resend is reported ($(cat "$tmp/agyp.err"))"
+[ "$(grep -c 'orchestration worker-start' "$tmp/orca-agy.log")" = 1 ] && ok || bad "2359: no second worker start"
+for screen in "$tmp/agy-busy0.txt" "$here/fixtures/agy/working-screen.txt" "$tmp/agy-ok.txt"; do
+  agyp_run "$screen"
+  grep -q 'terminal send' "$tmp/orca-agy.log" && bad "2359: $screen must not get a second brief" || ok
+done
+# 2359: the incident was on another host: the read, the preamble and the send carry --environment.
+: >"$tmp/orca-agyx.log"; rm -f "$tmp/agyv-state.json" "$tmp/agyx-remote.args"
+set +e
+env -u BASH_ENV PATH="$agyx_gh:$run_path" ORCA_CLI_COMMAND="$tmp/orca-agyp" AGYP_BASE="$tmp/orca-agyx" ORCA_STUB_LOG="$tmp/orca-agyx.log" \
+  FLEET_PULL_CONFIG="$tmp/fleet-agyx.json" FLEET_WATCH_CONFIG="$tmp/no-agy-fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+  AGY_WT="$wt_proof" AGY_SCREEN="$tmp/agy-empty.txt" WORKER_STARTUP_AGY_WAIT=0 WORKER_STARTUP_AGY_SETTLE=0 \
+  AGY_UNAVAILABLE_STATE="$tmp/agyv-state.json" GH_LABELS= \
+  bash --noprofile --norc "$helper_dir/worker-startup.sh" --run run_agy --spec "$agyv_spec" --title "#7956|qa-sdet" --agent antigravity \
+  --model gemini-4-neon-medium --from term_coord --on agy-box --worktree-path /abs/wt >"$tmp/agyp.out" 2>"$tmp/agyp.err"
+agyp_ec=$?
+set -e
+[ "$agyp_ec" = 0 ] && ok || bad "2359: remote empty prompt start exits 0 ($agyp_ec) $(cat "$tmp/agyp.err")"
+grep -q 'dispatch-show --task task_agy --preamble --json --environment agy-box' "$tmp/orca-agyx.log" && ok || bad "2359: remote preamble read ($(cat "$tmp/orca-agyx.log"))"
+grep -q 'terminal send --terminal term_agy --text BRIEF-PREAMBLE --enter --environment agy-box' "$tmp/orca-agyx.log" && ok || bad "2359: remote resend ($(cat "$tmp/orca-agyx.log"))"
+
 # 1221: a worker that vanishes at startup is started once more; a healthy or non-startup failure is not retried.
 cat >"$tmp/orca-retry" <<'EOS'
 #!/usr/bin/env bash
