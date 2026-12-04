@@ -639,6 +639,7 @@ case32_workflow_pool_and_hook_gate() {
   [ -n "$local_first" ] && [ -n "$local_serial" ] || fail "case32 cannot read the pool settings from checks-local.sh"
   grep -Fq "SELECT_SCRIPT_TESTS_FIRST: '$local_first'" "$wf" || fail "case32 workflow FIRST must match checks-local.sh"
   grep -Fq "SELECT_SCRIPT_TESTS_SERIAL: '$local_serial'" "$wf" || fail "case32 workflow SERIAL must match checks-local.sh"
+  grep -Fq 'script/lib/worker-role.sh|templates/agent-team/*' "$wf" || fail "case32 workflow must also run the hook suite for template and shared lib changes"
   grep -Fq 'hooks_changed' "$wf" || fail "case32 workflow must gate the hook suite on hooks_changed"
   grep -Eq '^ +python3 -m unittest discover -s templates/agent-team/.claude/hooks/tests' "$wf" || fail "case32 workflow lost the hook suite"
   # The hook suite is never the unconditional last line of the step.

@@ -70,7 +70,8 @@ jobs:
           fi
           for f in ${changed_all[@]+"${changed_all[@]}"}; do
             case "$f" in
-              .github/workflows/checks.yml|script/lib/hooks-changed.sh) run_hook_tests=true ;;
+              # The hook tests also read template settings, roles and docs, and source these two libs.
+              .github/workflows/checks.yml|script/lib/hooks-changed.sh|script/lib/protected-paths.sh|script/lib/worker-role.sh|templates/agent-team/*|.claude/*) run_hook_tests=true ;;
             esac
           done
           if hooks_changed ${changed_all[@]+"${changed_all[@]}"}; then run_hook_tests=true; fi
