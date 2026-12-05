@@ -12,15 +12,18 @@ the worker stops at its first quota or sign-in error.
 automatic start is blocked by the daily cap; manual and coordinator starts never are, they
 get the note "pacing: prefer a lighter model".
 show [--json] includes the exact source and reading age; pick --role ROLE retains
-its existing flags. Builder roles (fullstack-dev and Light, owner 2026-11-29) walk
-Antigravity, then Claude, no Grok (owner 2026-12-03, until the 2026-12-07 go-live; --sensitive puts Claude first); every other
+its existing flags. Builder roles (fullstack-dev and Light) route by task fit (owner 2026-12-05, #2365):
+broad work walks Antigravity, Grok, Claude; --sensitive (and the Strong tier, which never takes Grok) walks
+Claude, Antigravity, Grok; --bounded (implied by fullstack-dev-small, ignored under --sensitive) walks Grok,
+Antigravity, Claude. A Grok builder needs a free slot and a grok_hosts host. Every other
 role walks Claude, then Antigravity, then Grok grok-4.7, nothing after.
-When all three are blocked, pick reports queue.
+When every entry is blocked, pick reports queue.
 The verifier of a PR (qa-sdet, reviewer) comes from VERIFIERS, one table of builder family to
 ordered verifier families (owner 2026-11-21, #1305; ADR 0003, qa-sdet only; owner 2026-11-28, #2051: the cold reviewer
 has the same order): a Claude builder gets Antigravity, else
 Grok when a Grok slot is free, else Copilot (copilot.models), else a different Claude model; an Antigravity builder
-gets Claude, then Grok only when Claude is blocked, then Copilot; a Grok builder gets Claude, then Copilot (owner 2026-12-02, #2300). A Grok verifier needs a free slot: no live grok worker, and the target host
+gets Claude, then Grok only when Claude is blocked, then Copilot; a Grok builder gets Antigravity, then Claude, then
+Copilot (owner 2026-12-05, #2365). --no-ui (a PR with no browser or simulator work) puts Copilot first. A Grok verifier needs a free slot: no live grok worker, and the target host
 (pick --host, else any host) listed in grok_hosts of the fleet pull config when it has that key. Usage left
 is not compared. Strong roles other than qa-sdet never select Grok.
 A Grok "402 usage balance exhausted" reply, fed to `exhausted --agent grok`, blocks Grok for 1 hour (#2224).
@@ -91,7 +94,7 @@ GROK_WEEKLY_COOLDOWN = 7 * 86400  # the screen names no reset time, so the block
 VERIFIERS = {
     "claude": ("gemini", "grok", "gpt"),
     "gemini": ("claude", "grok", "gpt"),
-    "grok": ("claude", "gpt"),
+    "grok": ("gemini", "claude", "gpt"),
 }
 # The cold reviewer (pr-review.sh) keeps its own table. Since 2026-11-28 (#2051) its Claude order matches VERIFIERS.
 REVIEWERS = {**VERIFIERS, "claude": ("gemini", "grok", "gpt")}
@@ -1584,11 +1587,17 @@ def grok_entry(chain):
     return found[0] if found else {"provider": "grok", "model": GROK_MODEL}
 
 
-def order_builder_chain(chain, sensitive=False):
-    """Antigravity, then Claude, no Grok builder (owner 2026-12-03, until the 2026-12-07 go-live); sensitive units put Claude first."""
+def order_builder_chain(chain, sensitive=False, bounded=False):
+    """Task fit (owner 2026-12-05, #2365): sensitive is Claude, Antigravity, Grok; bounded is Grok, Antigravity,
+    Claude; anything else is Antigravity, Grok, Claude."""
     claude = [entry for entry in chain if entry.get("provider") == "claude"]
     antigravity = [entry for entry in chain if entry.get("provider") == "antigravity"]
-    return [*claude, *antigravity] if sensitive else [*antigravity, *claude]
+    grok = [grok_entry(chain)]
+    if sensitive:
+        return [*claude, *antigravity, *grok]
+    if bounded:
+        return [*grok, *antigravity, *claude]
+    return [*antigravity, *grok, *claude]
 
 
 def family(entry):
@@ -1673,7 +1682,7 @@ def _gated_model(entry):
     return None
 
 
-def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False, tier=None, hosts=(), sensitive=False, avoid_model=None):
+def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False, tier=None, hosts=(), sensitive=False, avoid_model=None, bounded=False, no_ui=False):
     reported = role
     target = hosts[0] if len(hosts) == 1 else None  # one named host: its grok slot, not this host's (#2136)
     if tier == "strong":
@@ -1682,7 +1691,8 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     builder = is_builder_role(role)
     verifiers = {"qa-sdet": VERIFIERS, "reviewer": REVIEWERS}.get(role, {}).get(avoid)
     if builder:
-        chain = order_builder_chain(chain, sensitive=sensitive or role == STRONG_TIER_ROLE)
+        chain = order_builder_chain(chain, sensitive=sensitive or role == STRONG_TIER_ROLE,
+                                    bounded=bounded or role == "fullstack-dev-small")
     elif role in ("qa-sdet", "reviewer") and not any(entry["provider"] == "grok" for entry in chain):
         chain = [*chain, grok_entry(chain)]
     if role in COPILOT_ROLES and not builder:
@@ -1700,7 +1710,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
             rows[key] = (copilot_result(role, hosts, key[1]) if entry["provider"] == "copilot"
                          else run(entry["provider"], cap, ceiling, per_worker=per_worker, model=key[1], auto=auto,
                               **({"host": target} if target and entry["provider"] == "grok" else {})))
-            if role == "qa-sdet" and verifiers is not None and entry["provider"] == "grok":
+            if entry["provider"] == "grok" and (builder or (role == "qa-sdet" and verifiers is not None)):
                 rows[key] = grok_verifier_row(rows[key], hosts)
     known = antigravity_models() if any(e["provider"] == "antigravity" for e in chain) else None
     gated = [r for (p, _), r in rows.items() if p in READERS or p in ("grok", "copilot")]
@@ -1729,7 +1739,8 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
             allowed.append((index, candidate))
     chosen = None
     if verifiers is not None:
-        allowed.sort(key=lambda pair: (verifiers.index(family(pair[1])), pair[0]))
+        allowed.sort(key=lambda pair: (not (no_ui and pair[1]["provider"] == "copilot"),
+                                       verifiers.index(family(pair[1])), pair[0]))
     elif builder:
         # Pace ranks builder picks only: an Antigravity pool under the minimum pace goes last among the allowed.
         allowed.sort(key=lambda pair: (pair[1]["provider"] == "antigravity"
@@ -1771,7 +1782,11 @@ def main(argv=None):
     ap.add_argument("--tier", choices=["strong"],
                     help="a complex (size:L) unit: walk the Strong chain, opus high then gemini-4-neon-high, never Grok")
     ap.add_argument("--sensitive", action="store_true",
-                    help="a sensitive builder unit (payments, wallet, ledger, auth, permissions, schema, or two Antigravity failures): put Claude first")
+                    help="a sensitive builder unit (payments, wallet, ledger, auth, permissions, schema, complex debugging, or two Antigravity failures): put Claude first")
+    ap.add_argument("--bounded", action="store_true",
+                    help="a bounded non-sensitive builder unit (size:S, docs, tests, one domain): put Grok first")
+    ap.add_argument("--no-ui", action="store_true",
+                    help="a verifier or reviewer pick for a PR with no browser or simulator work: put Copilot first")
     ap.add_argument("--avoid-family", choices=["claude", "gpt", "gemini", "composer", "grok"])
     ap.add_argument("--avoid-model", help="the builder's model: the same-family fallback never picks it")
     ap.add_argument("--avoid-provider", choices=["claude", "cursor", "antigravity", "grok", "copilot"])
@@ -1835,7 +1850,7 @@ def main(argv=None):
         if not a.role:
             ap.error("pick requires --role")
         try:
-            result = pick(a.role, a.avoid_family, a.cap, a.ceiling, a.reserve, a.avoid_provider, a.auto, a.tier, a.host, a.sensitive, a.avoid_model)
+            result = pick(a.role, a.avoid_family, a.cap, a.ceiling, a.reserve, a.avoid_provider, a.auto, a.tier, a.host, a.sensitive, a.avoid_model, a.bounded, a.no_ui)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"cannot read role presets: {type(exc).__name__}", file=sys.stderr)
             return 4

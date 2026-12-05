@@ -1,0 +1,1 @@
+- Dispatch now picks the model by task fit: Grok first for bounded builds, Copilot first for verifying and reviewing PRs with no browser work, Claude first for sensitive builds (#2365).

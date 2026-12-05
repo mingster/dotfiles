@@ -6,7 +6,7 @@
 #   worker-startup.sh --pick-host-only --spec FILE
 #   worker-startup.sh --close-after-fails --repo owner/name --pr N --comment-file FILE
 #   worker-startup.sh --run ID --spec FILE --title TEXT --agent NAME --model ID [--from HANDLE] [--on ENV]
-#         [--route-override REASON] [--sensitive] [--allow-delivered REASON] [--allow-overlap REASON] [--skip-dotfiles-first REASON]
+#         [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--allow-delivered REASON] [--allow-overlap REASON] [--skip-dotfiles-first REASON]
 #         [--force-over-cap REASON]
 #         (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF])
 # --title must be "#<issue>|<role>" (for example "#123|qa-sdet"; a verifier uses its PR number), else exit 2.
@@ -14,7 +14,8 @@
 # An --agent copilot start first adds its worktree path to trustedFolders in ~/.copilot/config.json on the execution host (copilot-trust.sh, #2279),
 # then presses Enter when the brief sits unsent as "[Paste #N - M lines]" and prints one "copilot-submit:" result line on stderr (submit_copilot_paste, #2299).
 # A fullstack-dev or light-tier title ("#<issue>|<role>") started on an agent other than the one usage-gate.py pick
-# returns is refused (builder order: antigravity, grok, claude; --sensitive puts claude first: payments, wallet, ledger,
+# returns is refused (builder order: antigravity, grok, claude; --bounded puts grok first (#2365); --no-ui is a verifier
+# fact and changes no builder pick; --sensitive puts claude first: payments, wallet, ledger,
 # sign-in and permissions, database schema, or a unit antigravity failed twice; #2131). No pick agent line lets the start through.
 # --on ENV over its load limit, or naming the coordinator host past its workload budget (5 small jobs or 1 heavy job,
 # never both), exits 4 unless --force-host REASON is given.
@@ -559,7 +560,7 @@ with_refs_line() { # <spec_file> <title>
 }
 
 usage_run() {
-  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT --agent NAME --model ID [--from HANDLE] [--on ENV [--force-host REASON]] [--route-override REASON] [--sensitive] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON]" >&2
+  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT --agent NAME --model ID [--from HANDLE] [--on ENV [--force-host REASON]] [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON]" >&2
   echo "          (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF])" >&2
   echo "       worker-startup.sh --run ID --task ID --retry-of DISPATCH_ID --worktree SELECTOR --agent NAME --from HANDLE [--model ID]" >&2
   exit 2
@@ -1247,8 +1248,8 @@ builder_is_complex() { # <role> <spec_file> <title>
   gh issue view "$num" ${repo:+-R "$repo"} --json labels --jq '.labels[].name' 2>/dev/null | grep -qx 'size:L'
 }
 
-enforce_builder_provider() { # <title> <agent> <model> <override> <spec_file> <sensitive> <environment>
-  local title=$1 agent=$2 model=$3 override=$4 spec_file=$5 sensitive=${6:-} environment=${7:-} pick_host=() role kind pick_py pick_out pick_err flags strong='' want_agent want_model
+enforce_builder_provider() { # <title> <agent> <model> <override> <spec_file> <sensitive> <environment> <bounded>
+  local title=$1 agent=$2 model=$3 override=$4 spec_file=$5 sensitive=${6:-} environment=${7:-} bounded=${8:-} pick_host=() role kind pick_py pick_out pick_err flags strong='' want_agent want_model
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
   [ "$role" = qa-sdet ] && return 0 # a verifier start never edits the issue labels (#1271)
@@ -1265,7 +1266,7 @@ enforce_builder_provider() { # <title> <agent> <model> <override> <spec_file> <s
   pick_err="$state_dir/pick-route.err"
   # pick reads the same host's workers as the check does (#2136).
   ! is_other_host "$environment" || pick_host=(--host "$environment")
-  pick_out=$("$python3" "$pick_py" pick --role "$role" ${strong:+--tier strong} ${sensitive:+--sensitive} ${pick_host[@]+"${pick_host[@]}"} 2>"$pick_err" || true)
+  pick_out=$("$python3" "$pick_py" pick --role "$role" ${strong:+--tier strong} ${sensitive:+--sensitive} ${bounded:+--bounded} ${pick_host[@]+"${pick_host[@]}"} 2>"$pick_err" || true)
   flags=$(printf '%s\n' "$pick_out" | awk '/^--agent /{line=$0} END{print line}')
   if [ -n "$strong" ]; then
     want_agent=$(printf '%s\n' "$flags" | awk '{for (i = 1; i < NF; i++) if ($i == "--agent") print $(i + 1)}')
@@ -1281,7 +1282,7 @@ enforce_builder_provider() { # <title> <agent> <model> <override> <spec_file> <s
   want_agent=$(printf '%s\n' "$flags" | awk '{for (i = 1; i < NF; i++) if ($i == "--agent") print $(i + 1)}')
   [ -n "$want_agent" ] || return 0 # gate error or queue: the start goes through
   [ "$agent" != "$want_agent" ] || return 0
-  echo "worker-startup: refused $role on $agent while the pick is $want_agent: $flags; pass --sensitive for a sensitive unit or --route-override REASON to keep it" >&2
+  echo "worker-startup: refused $role on $agent while the pick is $want_agent: $flags; pass --sensitive for a sensitive unit, --bounded for a bounded one, or --route-override REASON to keep it" >&2
   [ ! -s "$pick_err" ] || cat "$pick_err" >&2
   exit 1
 }
@@ -1537,7 +1538,7 @@ warn_live_verifier() { # <spec_file> <title> <name> <run> <allow_reason>
 
 run_mode() {
   local run='' spec='' title='' agent='' model='' environment='' from=${ORCA_TERMINAL_HANDLE:-}
-  local wt='' worktree_sel='' name='' repo='' base='' task='' retry_of='' route_override='' sensitive='' start_out=''
+  local wt='' worktree_sel='' name='' repo='' base='' task='' retry_of='' route_override='' sensitive='' bounded='' start_out=''
   local explicit_on=0 force_host='' on_raw='' allow_delivered='' allow_overlap='' skip_dotfiles='' force_over_cap=''
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -1567,6 +1568,8 @@ run_mode() {
         esac
         shift 2 ;;
       --sensitive) sensitive=1; shift ;;
+      --bounded) bounded=1; shift ;;
+      --no-ui) shift ;; # a verifier fact: usage-gate.py pick takes it, no start check re-picks a verifier
       *) usage_run ;;
     esac
   done
@@ -1643,7 +1646,7 @@ run_mode() {
   lint_out=$(bash "$here/brief-lint.sh" "$spec" "$lint_dir" 2>&1) || die "$lint_out"
   [ -z "$lint_out" ] || printf '%s\n' "$lint_out" >&2
   [ -n "$from" ] || die "need --from or ORCA_TERMINAL_HANDLE"
-  enforce_builder_provider "$title" "$agent" "$model" "$route_override" "$spec" "$sensitive" "$environment"
+  enforce_builder_provider "$title" "$agent" "$model" "$route_override" "$spec" "$sensitive" "$environment" "$bounded"
 
   # A merge worker reads the local Orca run list, so it runs on the coordinator host, never on an overflow host.
   local merge_worker=''

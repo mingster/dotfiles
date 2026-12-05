@@ -28,6 +28,25 @@ review_model_pick() {
   fi
 }
 
+# Exit 0 only when the review needs no browser or simulator: Copilot then goes first (#2365). It uses fleet-watch's
+# UI file classifier (pr_needs_browser, pr_touches_native). A strong or money path keeps the usual order, so its
+# Claude opus reviewer is not displaced. Any error counts as UI.
+review_pr_non_ui() { # <repo> <changed files, one per line> <pr.json> <has_review_strong>
+  [ "$4" -eq 0 ] || return 1
+  ! grep -qiE "$REVIEW_MODEL_STRONG|$REVIEW_MODEL_MONEY" <<<"$2" || return 1
+  python3 - "$PR_REVIEW_DIR/fleet-watch.py" "$1" "$2" "$3" <<'PY' 2>/dev/null
+import importlib.util, json, sys
+path, repo, names, pr_json = sys.argv[1:5]
+spec = importlib.util.spec_from_file_location("fleet_watch_review", path)
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+with open(pr_json) as handle:
+    body = json.load(handle).get("body") or ""
+row = {"body": body, "files": [{"path": line} for line in names.splitlines() if line]}
+sys.exit(1 if fw.pr_needs_browser(repo, row) or fw.pr_touches_native(row) else 0)
+PY
+}
+
 review_author_family() {
   python3 - "$1" "$2" <<'PY'
 import json, os, re, subprocess, sys
@@ -475,6 +494,8 @@ REVIEW_MODEL_NAMES_MULTILINE=$names
 review_model_pick
 
 author_family=$(review_author_family "$repo" "$pr")
+no_ui=''
+! review_pr_non_ui "$repo" "$names" "$work/pr.json" "$has_review_strong" || no_ui=--no-ui
 gate=${REVIEW_USAGE_GATE:-$HOME/dotfiles/script/usage-gate.py}
 pick_reviewer() {
   local pick_flags="" builder_model=""
@@ -482,7 +503,7 @@ pick_reviewer() {
     # The builder's model keeps a same-family fallback from reviewing a build with the model that wrote it.
     builder_model=$(jq -r '.body // ""' "$work/pr.json" | sed -n 's/^Builder: agent=[^ ]* model=\([^ ]*\).*$/\1/p' | head -1)
     pick_flags=$("$gate" pick --role reviewer --avoid-family "$author_family" \
-      ${builder_model:+--avoid-model "$builder_model"} 2> >(grep 'same-family-different-model' >&2)) || pick_flags=""
+      ${builder_model:+--avoid-model "$builder_model"} ${no_ui:+"$no_ui"} 2> >(grep 'same-family-different-model' >&2)) || pick_flags=""
   fi
   if [ -z "$pick_flags" ]; then
     echo "cross-family reviewer unavailable" >&2

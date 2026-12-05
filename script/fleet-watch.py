@@ -5701,6 +5701,17 @@ def issue_scan_sensitive(issue):
     return bool(_SENSITIVE_ISSUE_RE.search(text))
 
 
+def issue_scan_bounded(issue):
+    """True for a bounded builder unit, which takes Grok first (#2365): size:S and not sensitive."""
+    return 'size:S' in _issue_label_names(issue) and not issue_scan_sensitive(issue)
+
+
+def _grok_host(host):
+    """False only when the fleet config lists grok_hosts and this host is not one: worker-startup would refuse it."""
+    listed = _sibling('usage_gate_family', 'usage-gate.py').grok_hosts()
+    return listed is None or str(host).lower() in listed
+
+
 def issue_scan_route(issue):
     """(title_role, pick_role, tier) for an issue, or None for the default fullstack-dev route."""
     labels = _issue_label_names(issue)
@@ -6754,6 +6765,8 @@ def build_issue_start_command(config, repo, issue_row, placement=None, route=Non
     if issue_scan_sensitive(issue_row):
         # The route was picked with --sensitive; worker-startup re-picks and must do the same (#2131).
         command.append('--sensitive')
+    if issue_scan_bounded(issue_row) and role.startswith('fullstack-dev'):
+        command.append('--bounded')  # same: the re-pick must see the task fit the route was picked with (#2365)
     if placement:
         command[command.index('--repo') + 1] = 'id:' + placement[1]
         command += ['--on', placement[0]]
@@ -8814,7 +8827,8 @@ def _usage_gate_argv():
     return [cli]
 
 
-def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_provider=None, sensitive=False):
+def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_provider=None, sensitive=False,
+              bounded=False, no_ui=False):
     command = _usage_gate_argv() + ['pick', '--role', role, '--json', '--auto']
     if avoid_family:
         command += ['--avoid-family', avoid_family]
@@ -8824,6 +8838,10 @@ def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_prov
         command += ['--tier', tier]
     if sensitive:
         command += ['--sensitive']
+    if bounded:
+        command += ['--bounded']
+    if no_ui:
+        command += ['--no-ui']
     USAGE_GATE_CALLS[0] += 1
     try:
         proc = run(command, capture_output=True, text=True, timeout=60, check=False)
@@ -10328,16 +10346,17 @@ def babysit_pass(
             return 'verifier-runs-unread'
         return 'verifier-live-other-run' if live_verifier_for_pr(pr_row, sibling_rows[0], repo=repo_name) else ''
 
-    def cached_pick(role, avoid_family=None, avoid_provider=None):
-        key = (role, avoid_family or '', avoid_provider or '')
+    def cached_pick(role, avoid_family=None, avoid_provider=None, no_ui=False):
+        key = (role, avoid_family or '', avoid_provider or '', no_ui)
         if key not in picks:
+            extra = {'avoid_provider': avoid_provider} if avoid_provider else {}
             if avoid_family:
-                try:
-                    extra = {'avoid_provider': avoid_provider} if avoid_provider else {}
-                    picks[key] = pick(role, avoid_family=avoid_family, **extra)
-                except TypeError:
-                    picks[key] = pick(role)
-            else:
+                extra['avoid_family'] = avoid_family
+            if no_ui:
+                extra['no_ui'] = True
+            try:
+                picks[key] = pick(role, **extra)
+            except TypeError:
                 picks[key] = pick(role)
         return picks[key]
 
@@ -10584,8 +10603,10 @@ def babysit_pass(
                     persist_state()
             continue
         # A PR whose Grok verifier failed or stalled takes the next family (ADR 0003).
-        no_grok = 'grok' if kind == 'verifier' and (grok_taken or grok_fell_back(state, repo, number)) else None
-        picked = cached_pick(role, avoid_fam, no_grok)
+        no_grok = 'grok' if grok_taken or (kind == 'verifier' and grok_fell_back(state, repo, number)) else None
+        # A PR with no browser or simulator work goes to Copilot first (#2365).
+        no_ui = kind == 'verifier' and not pr_needs_browser(repo, pr_row) and not pr_touches_native(pr_row)
+        picked = cached_pick(role, avoid_fam, no_grok, no_ui)
         chosen = choose_pick(picked, avoid=avoid)
         if not chosen:
             why = pick_failure_reason(picked, avoid)
@@ -10599,7 +10620,7 @@ def babysit_pass(
             detail = '%s %s' % (detail, tag)
         action = 'verifier' if kind == 'verifier' else 'fixer'
         if dry_run:
-            grok_taken = grok_taken or (kind == 'verifier' and agent == 'grok')
+            grok_taken = grok_taken or agent == 'grok'
             lines.append(_babysit_line(repo, number, head, action, detail))
             started += step
             continue
@@ -10684,7 +10705,7 @@ def babysit_pass(
                 notices.append(handoff_notice(state, now, 'verifier', repo, number, reason, command, head))
             continue
         # The cached pick was read before this start, so the rest of the pass counts the Grok slot as taken.
-        grok_taken = grok_taken or (kind == 'verifier' and agent == 'grok')
+        grok_taken = grok_taken or agent == 'grok'
         babysit_mark(state, repo, number, head, action)
         if action == 'verifier':
             remember_started_dispatch(state, started_worker, 'verifier', repo)
@@ -11244,6 +11265,7 @@ def _issue_scan_pass(
         count_refused(refusal_token(reason))
         remote_hosts = list(spill_hosts)
     extra_starts = 0
+    grok_started = False  # a Grok start this pass fills the slot before its worker shows as live (#2365)
     repos = scan.get('repos') or []
     if pr_fetch is None:
         pr_fetch = fetch_prs
@@ -11477,6 +11499,12 @@ def _issue_scan_pass(
                 except TypeError:
                     sensitive_pick = None
                 log_bits.append('rework_sensitive=%d:%s' % (pr_num, sensitive_pick[0] if sensitive_pick else 'none'))
+            if route is None and sensitive_pick is None and grok_started \
+                    and (scan.get('rework_agent') or scan.get('agent')) == 'grok':
+                try:
+                    sensitive_pick = choose_pick((pick_fn or pick_role)('fullstack-dev', avoid_provider='grok'))
+                except TypeError:
+                    sensitive_pick = None
             command = build_rework_start_command(config, repo, pr_row, route, sensitive_pick)
             if command is None:
                 log_bits.append('rework_skip=%d' % pr_num)
@@ -11512,6 +11540,7 @@ def _issue_scan_pass(
                 if not conflict_only:
                     rounds[pr_key] = rounds.get(pr_key, 0) + 1
                 extra_starts += 1
+                grok_started = grok_started or command[command.index('--agent') + 1] == 'grok'
                 notices.append('rework %s #%d %s' % (repo, pr_num, head[:8]))
                 log_bits.append('rework_start=%s' % head[:8])
                 count_worker_started()
@@ -11773,11 +11802,18 @@ def _issue_scan_pass(
         sensitive = issue_scan_sensitive(row)
         picker = pick_fn or pick_role
 
+        bounded = issue_scan_bounded(row)
+
         def _call_pick(role_name, tier_name=None, is_sensitive=False):
-            if not is_sensitive:
-                return picker(role_name, tier=tier_name)
+            extra = {}
+            if is_sensitive:
+                extra['sensitive'] = True
+            elif bounded and role_name.startswith('fullstack-dev'):
+                extra['bounded'] = True
+            if grok_started:
+                extra['avoid_provider'] = 'grok'
             try:
-                return picker(role_name, tier=tier_name, sensitive=True)
+                return picker(role_name, tier=tier_name, **extra)
             except TypeError:
                 return picker(role_name, tier=tier_name)
 
@@ -11791,9 +11827,9 @@ def _issue_scan_pass(
                 note_issue_skip(state, now, repo, row['number'], 'no_route %s' % labelled[1])
                 continue
             route = (labelled[0], chosen[0], chosen[1], chosen[2])
-        elif sensitive:
+        elif sensitive or (grok_started and scan.get('agent') == 'grok'):
             role_name = scan.get('role') or 'fullstack-dev'
-            chosen = choose_pick(_call_pick(role_name, is_sensitive=True))
+            chosen = choose_pick(_call_pick(role_name, is_sensitive=sensitive))
             if chosen:
                 route = (role_name, chosen[0], chosen[1], chosen[2])
         start_agent = route[1] if route else scan.get('agent') or 'claude'
@@ -11813,6 +11849,10 @@ def _issue_scan_pass(
                 if (receipt.get('occupied') or 0) + pass_starts.get(candidate, 0) >= host_cap:
                     log_bits.append('issue_scan_full_%s' % candidate)
                     count_refused('host_cap')
+                    continue
+                if start_agent == 'grok' and not _grok_host(candidate):
+                    log_bits.append('issue_scan_no_grok_%s' % candidate)
+                    unmapped += 1
                     continue
                 if not _agy_signin().usable(start_agent, candidate, config):
                     log_bits.append('issue_scan_agy_%s' % candidate)
@@ -11925,6 +11965,7 @@ def _issue_scan_pass(
             state.get('issue_scan_overlap', {}).get(repo, {}).pop(str(row['number']), None)
             clear_issue_deferral(state, repo, row['number'])
             remember_started_dispatch(state, started_worker, 'issue', repo)
+            grok_started = grok_started or start_agent == 'grok'
             if placement:
                 pass_starts[placement[0]] = pass_starts.get(placement[0], 0) + 1
             else:
