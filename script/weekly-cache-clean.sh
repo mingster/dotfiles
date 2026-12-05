@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Weekly npm, npx, Playwright, IDE, updater, bun and yay cache cleanup (#2215 5A, #2384), and on macOS Xcode DerivedData,
-# CoreSimulator caches and shut down worker simulators (#2385). wrap-up.sh --daily calls it; it acts only when the per host stamp
+# CoreSimulator caches and shut down worker simulators (#2385), and old node-modules-store entries (#2386, nm_store_prune
+# in lib/node-modules-store.sh). wrap-up.sh --daily calls it; it acts only when the per host stamp
 # is 7 or more days old, so a missed day runs next time. The last output line is the summary for the round log.
 # Usage: weekly-cache-clean.sh [--dry-run|--apply]   (default: dry run)    Details: docs/agents/fleet-install.md
 set -uo pipefail
@@ -11,6 +12,10 @@ case "${1:-}" in
   --apply) dry=0 ;;
   *) echo 'Usage: weekly-cache-clean.sh [--dry-run|--apply]' >&2; exit 2 ;;
 esac
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib/node-modules-store.sh
+. "$here/lib/node-modules-store.sh"
 
 state=${WRAP_UP_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team}
 stamp=$state/weekly-cache-clean.stamp
@@ -63,6 +68,7 @@ cache_kb() {
   for dir in "${bun_caches[@]}" "${plain_caches[@]}" ${yay_cache:+"$yay_cache"} ${derived_data:+"$derived_data" "$sim_caches"}; do
     home_link "$dir" >/dev/null || dirs+=("$dir")
   done
+  home_link "$(nm_store_root)" >/dev/null || dirs+=("$(nm_store_root)")
   du -sck "${dirs[@]}" 2>/dev/null | awk 'END { print $1 + 0 }'
 }
 before=$(cache_kb)
@@ -351,6 +357,17 @@ clean_xcode() {
   clean_simulators
 }
 
+clean_node_modules_store() {
+  local rc=0 mode=--apply
+  [ "$dry" = 0 ] || mode=--dry-run
+  nm_store_prune "$mode" || rc=$?
+  case "$rc" in
+    0) ;;
+    2) skipped="${skipped:+$skipped, }node-modules-store skipped" ;;
+    *) failed=1 ;;
+  esac
+}
+
 # Sourced by the tests to call remove() alone.
 [ "${BASH_SOURCE[0]}" = "$0" ] || return 0
 
@@ -360,6 +377,7 @@ for dir in "${bun_caches[@]}"; do clean_cache "$dir" bun; done
 for dir in "${plain_caches[@]}"; do clean_cache "$dir"; done
 [ -z "$yay_cache" ] || clean_cache "$yay_cache" yay
 clean_xcode
+clean_node_modules_store
 
 if [ "$dry" = 1 ]; then
   echo "weekly-cache-clean: dry run${skipped:+; $skipped}"

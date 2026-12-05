@@ -6,7 +6,8 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 script="$root/script/weekly-cache-clean.sh"
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
+unset NODE_MODULES_STORE # every case uses the temp HOME's default store, never the host's
 fails=0
 check() { local name=$1; shift; if "$@"; then echo "ok: $name"; else echo "FAIL: $name"; fails=$((fails+1)); sed 's/^/  | /' "$tmp/output"; fi; }
 has() { grep -qF -- "$1" "$tmp/output"; }
@@ -404,6 +405,29 @@ export FAKE_UNAME=Darwin; setup; age_stamp 8; : > "$FAKE_XCRUN_LOG"; clean
 check 'a Mac without Xcode folders never calls xcrun' no_calls
 check 'and advances the stamp' fresh_stamp
 unset FAKE_UNAME
+
+# #2386: the node-modules-store prune runs with the weekly step.
+store_fixture() { # fresh HOME: three keys (the oldest read only) and an old retired entry
+  chmod -R u+w "$tmp/home" 2>/dev/null || true; setup; age_stamp 8
+  st=$HOME/.node-modules-store; old=$st/proj/333333333333333333333333
+  mkdir -p "$st/proj/111111111111111111111111" "$st/proj/222222222222222222222222" "$old/node_modules/pkg" "$st/retired/gone"
+  echo x > "$old/node_modules/pkg/index.js"; chmod -R a-w "$old/node_modules"
+  touch -t 202001010000 "$old" "$st/retired/gone"
+  touch -t 202101010000 "$st/proj/222222222222222222222222"
+}
+store_fixture; clean --dry-run
+check 'dry run lists the old store key' has "would remove $old ("
+check 'dry run lists the old retired entry' has "would remove $st/retired/gone ("
+check 'dry run keeps the store' test -d "$old" -a -d "$st/retired/gone" -a ! -w "$old/node_modules/pkg"
+store_fixture; clean
+check 'apply removes the old read only key and retired entry' test ! -e "$old" -a ! -e "$st/retired/gone"
+check 'apply keeps the newest two keys' test -d "$st/proj/111111111111111111111111" -a -d "$st/proj/222222222222222222222222"
+check 'apply with the store prune advances the stamp' fresh_stamp
+store_fixture; rm -rf "$tmp/external5"; mv "$st" "$tmp/external5"; ln -s "$tmp/external5" "$st"; clean
+check 'a linked store is left alone' test -d "$tmp/external5/proj/333333333333333333333333" -a -d "$tmp/external5/retired/gone"
+check 'a linked store is reported' has 'node-modules-store skipped'
+check 'a linked store keeps the stamp' old_stamp
+chmod -R u+w "$tmp/external5"
 
 clean --bogus
 check 'an unknown argument exits 2' test "$rc" -eq 2

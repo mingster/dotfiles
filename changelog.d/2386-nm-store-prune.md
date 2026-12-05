@@ -1,0 +1,1 @@
+- The weekly cache cleanup now prunes the shared node_modules store: stale temp folders and locks, retired copies older than 7 days, and all but the newest 2 dependency keys per project (#2386).
