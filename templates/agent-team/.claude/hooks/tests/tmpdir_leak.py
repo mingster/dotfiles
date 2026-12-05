@@ -40,14 +40,22 @@ def tearDownModule():
     _saved_tmpdir = _UNSET
     _saved_tempdir = None
     _armed = False
-    leftover = sorted(os.listdir(sandbox)) if sandbox and os.path.isdir(sandbox) else []
+    leftover = []
+    list_error = None
+    try:
+        if sandbox and os.path.isdir(sandbox):
+            leftover = sorted(os.listdir(sandbox))
+    except OSError as exc:
+        list_error = exc
     if saved_tmpdir is _UNSET:
         os.environ.pop("TMPDIR", None)
     else:
         os.environ["TMPDIR"] = saved_tmpdir
+    tempfile.tempdir = saved_tempdir
     if sandbox and os.path.isdir(sandbox):
         shutil.rmtree(sandbox)
-    tempfile.tempdir = saved_tempdir
+    if list_error is not None:
+        raise list_error
     if leftover:
         shown = " ".join(leftover[:3])
         extra = "" if len(leftover) <= 3 else " ..."

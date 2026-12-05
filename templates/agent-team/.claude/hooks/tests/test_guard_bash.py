@@ -16,7 +16,15 @@ import time
 import unittest
 from unittest import mock
 
-from tmpdir_leak import setUpModule, tearDownModule
+# sync copies this file into a project that keeps guard-bash.py, and does not copy tmpdir_leak.py.
+try:
+    from tmpdir_leak import setUpModule, tearDownModule
+except ImportError:
+    def setUpModule():
+        pass
+
+    def tearDownModule():
+        pass
 
 HOOK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "guard-bash.py")
 
