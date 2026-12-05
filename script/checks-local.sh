@@ -67,7 +67,7 @@ export SELECT_SCRIPT_TESTS_JOBS=${SELECT_SCRIPT_TESTS_JOBS:-8}
 # Its release budget is a few seconds and assumes a quiet machine.
 export SELECT_SCRIPT_TESTS_SERIAL=${SELECT_SCRIPT_TESTS_SERIAL:-'*wrap-up-scheduled-cleanup.test.sh'}
 # The longest tests start first; at the end of the queue wrap-up.test.sh alone added minutes.
-export SELECT_SCRIPT_TESTS_FIRST=${SELECT_SCRIPT_TESTS_FIRST:-'templates/agent-team/.claude/hooks/tests/test_guard_bash.py script/wrap-up.test.sh script/wrap-up-guards.test.sh script/tests/ship.test.sh script/tests/wrap-up-fleet-release.test.sh script/tests/wrap-up-after-merge.test.sh'}
+export SELECT_SCRIPT_TESTS_FIRST=${SELECT_SCRIPT_TESTS_FIRST:-'templates/agent-team/.claude/hooks/tests/test_guard_bash.py script/wrap-up.test.sh script/wrap-up-guards.test.sh script/tests/ship.test.sh script/tests/worker-startup-route-*.test.sh script/tests/wrap-up-fleet-release.test.sh script/tests/wrap-up-after-merge.test.sh'}
 # On macOS the skip-listed tests tagged "rerun on macOS" run here, and a failure fails this script (#1414).
 # Entries tagged for another host stay skipped. CHECKS_LOCAL_OS overrides uname for the test.
 if [ "${CHECKS_LOCAL_OS:-$(uname -s)}" = Darwin ] && [ -f script/script-test-skip.list ]; then

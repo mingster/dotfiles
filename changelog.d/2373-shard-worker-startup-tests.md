@@ -1,0 +1,1 @@
+- Tests: `worker-startup.test.sh` is split into a base file and two route shards that share `script/tests/lib/worker-startup-stubs.sh`, and `route_run` no longer waits 60 seconds on the antigravity start screen (#2373).
