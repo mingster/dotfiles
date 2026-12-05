@@ -6,14 +6,120 @@
 # Settled (#2296): a merged or closed PR, or an ended dispatch (failed, stopped, settled) with no open PR, skips the 72 hour
 # idle wait (terminal output and file age). Every other check stays: live dispatch, coordinator terminal, running agent,
 # uncommitted edits, commits not on a remote, and in use.
+# Leftovers and Orca trash (#2363): an unregistered leftover inside <workspaces root>/<repo>/ holding only a .git file,
+# node_modules links and .node_modules.store-tmp.* folders, and a .orca-trash-* folder older than 1 hour, are made
+# writable with chmod -R u+w and removed.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo 'sweep-finished-worktrees.sh: sourced by wrap-up.sh; run wrap-up.sh instead' >&2; exit 2; fi
 sweep_idle_minutes=$((72 * 60))
+sweep_trash_minutes=60
 sweep_log=${WRAP_UP_STATE_DIR-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team}/worktree-removals.log
+# True only when <raw path> is a real directory strictly inside <workspaces root>/<repo>/ with no symlink from the
+# workspaces root down to it, and is neither a main checkout nor inside or above one.
+sweep_safe_workspace_dir() { # <raw path>
+  local p=$1 rp cur cur_real mp
+  [ -n "$p" ] && [ -n "${sweep_ws_real:-}" ] && [ "$sweep_ws_real" != "/" ] || return 1
+  case "$p" in *'/..'|*'/../'*|'../'*|'..') return 1 ;; esac
+  [ -d "$p" ] && [ ! -L "$p" ] || return 1
+  rp=$(cd -P "$p" 2>/dev/null && pwd -P) || return 1
+  case "$rp" in "$sweep_ws_real"/*/*) ;; *) return 1 ;; esac
+  cur=$p
+  while [ "$cur" != "/" ] && [ "$cur" != "." ]; do
+    [ ! -L "$cur" ] || return 1
+    cur_real=$(cd -P "$cur" 2>/dev/null && pwd -P) || return 1
+    [ "$cur_real" != "$sweep_ws_real" ] || break
+    cur=$(dirname "$cur")
+  done
+  while IFS= read -r mp; do
+    [ -n "$mp" ] || continue
+    [ "$rp" != "$mp" ] || return 1
+    case "$rp" in "$mp"/*) return 1 ;; esac
+    case "$mp" in "$rp"/*) return 1 ;; esac
+  done < "$tmp/sweep-mains"
+  return 0
+}
+# True when <canonical path> is registered with git (or registration cannot be verified). Returns 1 only when proven
+# unregistered against every known main checkout.
+sweep_is_registered_worktree() { # <canonical path>
+  local wt=$1 gd main_dir out p
+  [ "${sweep_reg_ok:-0}" -eq 1 ] || return 0
+  ! grep -Fxq -- "$wt" "$tmp/sweep-registered-wts" || return 0
+  if [ -f "$wt/.git" ] && [ ! -L "$wt/.git" ]; then
+    gd=$(sed -n '1s/^gitdir:[[:space:]]*//p' "$wt/.git" 2>/dev/null)
+    case "$gd" in
+      */.git/worktrees/*)
+        main_dir=${gd%/.git/worktrees/*}
+        if [ -d "$main_dir" ] && ! grep -Fxq -- "$(real "$main_dir")" "$tmp/sweep-mains"; then
+          out=$(git -C "$main_dir" worktree list --porcelain 2>/dev/null) || return 0
+          while IFS= read -r p; do
+            [ -n "$p" ] && [ "$(real "$p")" = "$wt" ] && return 0
+          done < <(printf '%s\n' "$out" | sed -n 's/^worktree //p')
+        fi
+        ;;
+    esac
+  fi
+  return 1
+}
+# True only when <canonical dir> holds nothing outside a top level .git regular file, node_modules symlinks,
+# .node_modules.store-tmp.* real folders, and plain container directories. Fails closed on any read error.
+sweep_leftover_only_allowed() { # <canonical dir>
+  local dir=$1 out line
+  out=$(find "$dir" -mindepth 1 \
+    \( -type d -name '.node_modules.store-tmp.*' -prune \) -o \
+    \( -type l -name node_modules \) -o \
+    \( -type d -name .git -print -prune \) -o \
+    \( -type d \) -o \
+    -print 2>/dev/null) || return 1
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    if [ "$line" = "$dir/.git" ] && [ -f "$line" ] && [ ! -L "$line" ]; then
+      continue
+    fi
+    return 1
+  done <<< "$out"
+  return 0
+}
+sweep_log_removal() { # <path> <branch> <head> <pr_num> <pr_state>
+  mkdir -p "$(dirname "$sweep_log")" 2>/dev/null \
+    && printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$1" "$2" "$3" "$4" "$5" \
+      | perl -MIO::Handle -e 'open(my $fh, ">>", $ARGV[0]) or exit 1; while (my $l = <STDIN>) { print {$fh} $l or exit 1 }
+          $fh->flush or exit 1; $fh->sync or exit 1; close($fh) or exit 1;' "$sweep_log" 2>/dev/null
+}
 # Sets sweep_reason to why the worktree stays and returns 0, or sets sweep_pr ("<number> <state>") and returns 1 when it
 # may go. Idle terminals in it are listed in $tmp/sweep-close. <path> is canonical, <alt> the spelling Orca reported.
 finished_keep_reason() { # <path> <alt> <orca id>
   local wt=$1 alt=$2 oid=${3:-} gd branch head status_out prs n pr_found ended=0 settled=''
-  sweep_pr=''; sweep_reason=''; sweep_note=''; : > "$tmp/sweep-close"
+  sweep_pr=''; sweep_reason=''; sweep_note=''; sweep_leftover=0; : > "$tmp/sweep-close"
+  if ! GIT_CEILING_DIRECTORIES=$(dirname "$wt") git -C "$wt" rev-parse --git-dir >/dev/null 2>&1; then
+    if ! sweep_safe_workspace_dir "$alt" || sweep_is_registered_worktree "$wt"; then
+      sweep_reason='unreadable'; return 0
+    fi
+    if ! sweep_leftover_only_allowed "$wt"; then
+      sweep_reason='unregistered, has files'; return 0
+    fi
+    if awk -v w="$wt" '$0 == w || index($0, w "/") == 1 { f = 1 } END { exit !f }' "$tmp/sweep-dispatch-paths" \
+      || { [ -n "$oid" ] && grep -Fxq -- "$oid" "$tmp/sweep-dispatch-ids"; }; then
+      sweep_reason='unsettled dispatch'; return 0
+    fi
+    if ! jq -r --arg wt "$wt" --arg alt "$alt" --arg own "${ORCA_TERMINAL_HANDLE:-}" \
+        --arg coordinators "$(cat "$tmp/h-coordinators" 2>/dev/null)" '
+        .result.terminals[] | (.cwd // .worktreePath // "") as $p
+        | select([$wt, $alt] | any(. as $w | $p == $w or ($p | startswith($w + "/"))))
+        | (.handle // "") as $h | if $h != "" and (($h == $own) or ($coordinators | split("\n") | index([$h]) != null)) then "keep\tcoordinator or own terminal"
+          elif .agentIdentity != null then "keep\tagent process"
+          elif (.lastOutputAt | type) != "number" then "keep\tterminal output age unknown"
+          else "close\t" + (.handle // "") end' "$tmp/sweep-terminals" > "$tmp/sweep-terms" 2>/dev/null; then
+      sweep_reason='terminal list unreadable'; return 0
+    fi
+    sweep_reason=$(awk -F '\t' '$1 == "keep" { print $2; exit }' "$tmp/sweep-terms")
+    [ -z "$sweep_reason" ] || return 0
+    awk -F '\t' '$1 == "close" { print $2 }' "$tmp/sweep-terms" | sort -u > "$tmp/sweep-close"
+    if grep -qx '' "$tmp/sweep-close"; then sweep_reason='terminal with no handle'; return 0; fi
+    if [ ! -s "$tmp/sweep-close" ] && in_use "$wt"; then sweep_reason=$busy; return 0; fi
+    sweep_leftover=1
+    sweep_pr='none UNREGISTERED'
+    sweep_note='unregistered leftover'
+    return 1
+  fi
   head=$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null) || { sweep_reason='unreadable'; return 0; }
   branch=$(git -C "$wt" symbolic-ref --short -q HEAD 2>/dev/null) || branch=''
   # A live worker: an unsettled dispatch names it or a folder inside it, or an agent runs in one of its terminals.
@@ -105,25 +211,182 @@ guarded_finished_worktree_rm() { # <orca id> <path>
   if in_use "$wt"; then printf 'Kept finished worktree %s (%s)\n' "$wt" "$busy"; return 1; fi
   head=$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null) || head=''
   branch=$(git -C "$wt" symbolic-ref --short -q HEAD 2>/dev/null) || branch=''
-  if ! mkdir -p "$(dirname "$sweep_log")" 2>/dev/null \
-    || ! printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$wt" "${branch:-(detached)}" "$head" "${sweep_pr% *}" "${sweep_pr#* }" \
-      | perl -MIO::Handle -e 'open(my $fh, ">>", $ARGV[0]) or exit 1; while (my $l = <STDIN>) { print {$fh} $l or exit 1 }
-          $fh->flush or exit 1; $fh->sync or exit 1; close($fh) or exit 1;' "$sweep_log" 2>/dev/null; then
+  if ! sweep_log_removal "$wt" "${branch:-(detached)}" "$head" "${sweep_pr% *}" "${sweep_pr#* }"; then
     fail_item "finished worktree $wt" "could not write $sweep_log; kept"
     printf 'Kept finished worktree %s (removal log write failed)\n' "$wt"; return 1
   fi
   while IFS= read -r link; do rm -f -- "$link"; done < <(find "$wt" -maxdepth 3 -name node_modules -type l 2>/dev/null)
   # An interrupted store clone leaves a .node_modules.store-tmp.* folder with read only folders that rm cannot delete (#2281).
   while IFS= read -r link; do chmod -R u+w -- "$link" 2>/dev/null; rm -rf -- "$link"; done \
-    < <(find "$wt" -maxdepth 3 -name '.node_modules.store-tmp.*' -prune 2>/dev/null)
+    < <(find "$wt" -maxdepth 3 -type d -name '.node_modules.store-tmp.*' -prune 2>/dev/null)
   if orca_call worktree rm --worktree "id:$id" --force >/dev/null 2>&1; then
     printf 'Removed finished worktree %s\n' "$wt"; printf '%s\n' "$wt" >> "$tmp/removed-paths"; return 0
   fi
   echo "Warning: could not remove finished worktree $wt." >&2; fail_item "finished worktree $wt" 'orca worktree rm failed'; return 1
 }
+# Unregistered leftover inside <workspaces root>/<repo>/ holding only .git file, node_modules links and store-tmp folders (#2363).
+guarded_leftover_worktree_rm() { # <orca id or empty> <raw path> <canonical path>
+  local id=$1 raw=$2 wt=$3 link
+  if ! sweep_safe_workspace_dir "$raw" || sweep_is_registered_worktree "$wt" \
+    || GIT_CEILING_DIRECTORIES=$(dirname "$wt") git -C "$wt" rev-parse --git-dir >/dev/null 2>&1; then
+    printf 'Kept finished worktree %s (changed before removal)\n' "$raw"; return 1
+  fi
+  if ! sweep_leftover_only_allowed "$wt"; then
+    printf 'Kept finished worktree %s (unregistered, has files)\n' "$raw"; return 1
+  fi
+  if in_use "$wt"; then printf 'Kept finished worktree %s (%s)\n' "$raw" "$busy"; return 1; fi
+  if ! sweep_log_removal "$wt" '(unregistered)' '-' 'none' 'UNREGISTERED'; then
+    fail_item "finished worktree $wt" "could not write $sweep_log; kept"
+    printf 'Kept finished worktree %s (removal log write failed)\n' "$raw"; return 1
+  fi
+  while IFS= read -r link; do rm -f -- "$link" 2>/dev/null || true; done < <(find "$wt" -type l -name node_modules 2>/dev/null)
+  chmod -R u+w -- "$wt" 2>/dev/null || true
+  rm -rf -- "$wt" 2>/dev/null || true
+  if [ -e "$wt" ]; then
+    echo "Warning: could not remove leftover worktree $wt." >&2
+    return 1
+  fi
+  if [ -n "$id" ]; then
+    orca_call worktree rm --worktree "id:$id" --force >/dev/null 2>&1 \
+      || echo "Warning: could not drop Orca record for $wt." >&2
+  fi
+  printf 'Removed finished worktree %s\n' "$wt"
+  printf '%s\n' "$wt" >> "$tmp/removed-paths"
+  return 0
+}
+guarded_orca_trash_rm() { # <raw path>
+  local trash=$1 recent
+  if ! sweep_safe_workspace_dir "$trash"; then
+    printf 'Kept Orca trash %s (unsafe path)\n' "$trash"; return 1
+  fi
+  if ! recent=$(find "$trash" -mmin "-$sweep_trash_minutes" -print -quit 2>/dev/null) || [ -n "$recent" ]; then
+    printf 'Kept Orca trash %s (newer than 1 hour)\n' "$trash"; return 1
+  fi
+  if in_use "$trash"; then
+    printf 'Kept Orca trash %s (%s)\n' "$trash" "$busy"; return 1
+  fi
+  chmod -R u+w -- "$trash" 2>/dev/null || true
+  rm -rf -- "$trash" 2>/dev/null || true
+  if [ -e "$trash" ]; then
+    echo "Warning: could not remove Orca trash $trash." >&2
+    return 1
+  fi
+  printf 'Removed Orca trash %s\n' "$trash"
+  return 0
+}
+sweep_collect_git_state() { # <wt_json>
+  local wt_json=$1 mp out p checked=0
+  : > "$tmp/sweep-mains-raw"
+  : > "$tmp/sweep-registered-wts"
+  jq -r '.result.worktrees[]? | select(.isMainWorktree == true or .git.isMainWorktree == true) | (.path // .workspacePath // empty)' "$wt_json" >> "$tmp/sweep-mains-raw" 2>/dev/null || true
+  [ -z "${main_path:-}" ] || printf '%s\n' "$main_path" >> "$tmp/sweep-mains-raw"
+  [ -z "${repo:-}" ] || printf '%s\n' "$repo" >> "$tmp/sweep-mains-raw"
+  while IFS= read -r mp; do
+    [ -n "$mp" ] || continue
+    real "$mp"
+  done < "$tmp/sweep-mains-raw" | sort -u > "$tmp/sweep-mains"
+  sweep_reg_ok=1
+  while IFS= read -r mp; do
+    [ -n "$mp" ] || continue
+    if [ ! -d "$mp" ]; then
+      [ "$mp" != "${main_path:-}" ] || sweep_reg_ok=0
+      continue
+    fi
+    if ! out=$(git -C "$mp" worktree list --porcelain 2>/dev/null); then
+      sweep_reg_ok=0
+      continue
+    fi
+    checked=$((checked+1))
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
+      real "$p" >> "$tmp/sweep-registered-wts"
+    done < <(printf '%s\n' "$out" | sed -n 's/^worktree //p')
+  done < "$tmp/sweep-mains"
+  [ "$checked" -gt 0 ] || sweep_reg_ok=0
+}
+sweep_handle_worktree() { # <orca id or empty> <path>
+  local id=$1 path=$2 wt='' reason handle why _
+  if [ ! -d "$path" ]; then reason='missing'
+  else
+    wt=$(real "$path")
+    [ -L "$path" ] || printf '%s\n' "$wt" >> "$tmp/sweep-seen-paths"
+    if finished_keep_reason "$wt" "$path" "$id"; then reason=$sweep_reason; else reason=''; fi
+  fi
+  if [ -n "$reason" ]; then
+    printf 'Kept finished worktree %s (%s)\n' "$path" "$reason"; printf '%s\n' "$reason" >> "$counts"; return 0
+  fi
+  if [ "$apply" -eq 0 ]; then
+    if [ -s "$tmp/sweep-close" ]; then printf 'Remove finished worktree %s (%s; closes %s idle terminals first)\n' "$path" "${sweep_note:-PR $sweep_pr}" "$(wc -l < "$tmp/sweep-close" | tr -d ' ')"
+    else printf 'Remove finished worktree %s (%s)\n' "$path" "${sweep_note:-PR $sweep_pr}"; fi
+    echo remove >> "$counts"; return 0
+  fi
+  why=''
+  while IFS= read -r handle; do ! grep -Fxq -- "$handle" "$tmp/closing" || continue; close_terminal --terminal "$handle" || { why=$close_terminal_err; break; }; done < "$tmp/sweep-close"
+  if [ -n "$why" ]; then printf 'Kept finished worktree %s (%s)\n' "$path" "$why"; echo "$why" >> "$counts"; return 0; fi
+  # A closed shell can take a moment to let go of its directory.
+  if [ -s "$tmp/sweep-close" ]; then for _ in 1 2 3 4 5; do in_use "$wt" || break; sleep 1; done; fi
+  if [ "${sweep_leftover:-0}" -eq 1 ]; then
+    if guarded_leftover_worktree_rm "$id" "$path" "$wt"; then echo remove >> "$counts"; else echo 'kept at removal' >> "$counts"; fi
+  elif guarded_finished_worktree_rm "$id" "$wt"; then echo remove >> "$counts"
+  else echo 'kept at removal' >> "$counts"
+  fi
+}
+sweep_workspace_leftovers_and_trash() {
+  local repo_dir entry base wt recent trash_rm=0 trash_kept=0
+  [ -n "${sweep_ws_real:-}" ] || return 0
+  for repo_dir in "$sweep_ws_real"/*; do
+    [ -d "$repo_dir" ] && [ ! -L "$repo_dir" ] || continue
+    for entry in "$repo_dir"/* "$repo_dir"/.[!.]* "$repo_dir"/..?*; do
+      [ -d "$entry" ] || continue
+      base=${entry##*/}
+      case "$base" in
+        .orca-trash-*)
+          sweep_safe_workspace_dir "$entry" || continue
+          if ! recent=$(find "$entry" -mmin "-$sweep_trash_minutes" -print -quit 2>/dev/null) || [ -n "$recent" ]; then
+            printf 'Kept Orca trash %s (newer than 1 hour)\n' "$entry"
+            trash_kept=$((trash_kept+1))
+            continue
+          fi
+          if in_use "$entry"; then
+            printf 'Kept Orca trash %s (%s)\n' "$entry" "$busy"
+            trash_kept=$((trash_kept+1))
+            continue
+          fi
+          if [ "$apply" -eq 0 ]; then
+            printf 'Remove Orca trash %s (older than 1 hour)\n' "$entry"
+            trash_rm=$((trash_rm+1))
+            continue
+          fi
+          if guarded_orca_trash_rm "$entry"; then trash_rm=$((trash_rm+1))
+          else trash_kept=$((trash_kept+1))
+          fi
+          ;;
+        *)
+          [ ! -L "$entry" ] || continue
+          wt=$(real "$entry")
+          ! grep -Fxq -- "$wt" "$tmp/sweep-seen-paths" || continue
+          sweep_safe_workspace_dir "$entry" || continue
+          ! GIT_CEILING_DIRECTORIES=$(dirname "$wt") git -C "$wt" rev-parse --git-dir >/dev/null 2>&1 || continue
+          ! sweep_is_registered_worktree "$wt" || continue
+          if [ ! -f "$wt/.git" ] || [ -L "$wt/.git" ]; then
+            [ -n "$(find "$wt" -maxdepth 3 -type d -name '.node_modules.store-tmp.*' -print 2>/dev/null | head -1)" ] || continue
+          fi
+          sweep_handle_worktree '' "$entry"
+          ;;
+      esac
+    done
+  done
+  [ "$((trash_rm + trash_kept))" -eq 0 ] || printf 'orca trash: remove=%s kept=%s\n' "$trash_rm" "$trash_kept"
+}
 sweep_finished_worktrees() {
-  local wt_json="$tmp/sweep-worktrees" counts="$tmp/sweep-counts" id path wt reason handle why _
+  local wt_json="$tmp/sweep-worktrees" counts="$tmp/sweep-counts" id path ws_root
   : > "$counts"
+  : > "$tmp/sweep-seen-paths"
+  ws_root=${WRAP_UP_WORKSPACES_ROOT:-$HOME/orca/workspaces}
+  sweep_ws_real=''
+  if [ -d "$ws_root" ] && [ ! -L "$ws_root" ]; then
+    sweep_ws_real=$(cd -P "$ws_root" 2>/dev/null && pwd -P) || sweep_ws_real=''
+  fi
   [ -n "${orca_bin:-}" ] && command -v "$orca_bin" >/dev/null 2>&1 || { echo 'Finished worktree sweep skipped: Orca unavailable'; return 0; }
   # Both inventories must be whole: a terminal or dispatch this run could not see might be working in any worktree.
   if [ "${terminals_have:-0}" -ne 1 ] || [ "${inventory_read:-0}" -ne 1 ] || grep -Fxq '*' "$tmp/active"; then
@@ -140,6 +403,7 @@ sweep_finished_worktrees() {
     || ! jq -e '.ok != false and ((.result.worktrees // []) | type == "array") and (.result.truncated != true)' "$wt_json" >/dev/null 2>&1; then
     echo 'Finished worktree sweep skipped: cannot read the worktree list'; fail_item 'finished worktrees' 'worktree list unreadable; all kept'; return 0
   fi
+  sweep_collect_git_state "$wt_json"
   # Worktrees an unsettled dispatch names, by its workspace, its worktree id or its terminal's location.
   if ! jq -r --slurpfile t "$tmp/sweep-terminals" "$(jq_dispatch_ended_def)"'
       ([$t[0].result.terminals[] | select((.handle // "") != "") | {key: (.handle // ""), value: (.cwd // .worktreePath // "")}] | from_entries) as $cwd
@@ -164,25 +428,8 @@ sweep_finished_worktrees() {
     "$tmp/worker-pages" > "$tmp/sweep-ended-ids" 2>/dev/null || : > "$tmp/sweep-ended-ids"
   while IFS=$'\t' read -r id path; do
     [ -n "$id" ] && [ -n "$path" ] || continue
-    if [ ! -d "$path" ]; then reason='missing'
-    else
-      wt=$(real "$path")
-      if finished_keep_reason "$wt" "$path" "$id"; then reason=$sweep_reason; else reason=''; fi
-    fi
-    if [ -n "$reason" ]; then
-      printf 'Kept finished worktree %s (%s)\n' "$path" "$reason"; printf '%s\n' "$reason" >> "$counts"; continue
-    fi
-    if [ "$apply" -eq 0 ]; then
-      if [ -s "$tmp/sweep-close" ]; then printf 'Remove finished worktree %s (%s; closes %s idle terminals first)\n' "$path" "${sweep_note:-PR $sweep_pr}" "$(wc -l < "$tmp/sweep-close" | tr -d ' ')"
-      else printf 'Remove finished worktree %s (%s)\n' "$path" "${sweep_note:-PR $sweep_pr}"; fi
-      echo remove >> "$counts"; continue
-    fi
-    why=''
-    while IFS= read -r handle; do ! grep -Fxq -- "$handle" "$tmp/closing" || continue; close_terminal --terminal "$handle" || { why=$close_terminal_err; break; }; done < "$tmp/sweep-close"
-    if [ -n "$why" ]; then printf 'Kept finished worktree %s (%s)\n' "$path" "$why"; echo "$why" >> "$counts"; continue; fi
-    # A closed shell can take a moment to let go of its directory.
-    if [ -s "$tmp/sweep-close" ]; then for _ in 1 2 3 4 5; do in_use "$wt" || break; sleep 1; done; fi
-    if guarded_finished_worktree_rm "$id" "$wt"; then echo remove >> "$counts"; else echo 'kept at removal' >> "$counts"; fi
+    sweep_handle_worktree "$id" "$path"
   done < <(jq -r '.result.worktrees[]? | select((.isMainWorktree == true or .git.isMainWorktree == true) | not) | [.id // "", (.path // .workspacePath // "")] | @tsv' "$wt_json")
+  sweep_workspace_leftovers_and_trash
   printf 'finished worktrees: %s\n' "$(sort "$counts" | uniq -c | awk '{ c = $1; $1 = ""; printf "%s%s=%s", (NR > 1 ? ", " : ""), substr($0, 2), c }')"
 }
