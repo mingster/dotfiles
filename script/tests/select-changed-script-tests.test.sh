@@ -697,3 +697,21 @@ case34_extra_tests_run_in_the_pool() {
 }
 
 case34_extra_tests_run_in_the_pool
+
+# #2375: a module split out of fleet-watch.py must run the fleet-watch suite, not only a test named after itself.
+case35_fleet_watch_modules_select_fleet_watch_set() {
+  local out
+  out=$(list_selector_output script/fleet-watch-foo.py)
+  grep -Fq 'Fallback:' <<<"$out" && fail "case35 fleet-watch module must not fall back to the full suite: $out"
+  grep -Fxq 'Selected: script/tests/test_fleet_watch_scan.py' <<<"$out" \
+    || fail "case35 fleet-watch module must select test_fleet_watch_scan.py: $out"
+  only_fleet_watch_selected "$out" "case35 fleet-watch module"
+  out=$(list_selector_output script/fleet-watch-record.py)
+  grep -Fq 'Fallback:' <<<"$out" && fail "case35 fleet-watch-record.py must not fall back to the full suite: $out"
+  for t in test_fleet_watch_scan.py test_fleet_watch_record.py; do
+    grep -Fxq "Selected: script/tests/$t" <<<"$out" || fail "case35 fleet-watch-record.py must select $t: $out"
+  done
+  ok "case35 fleet-watch modules select the fleet-watch tests"
+}
+
+case35_fleet_watch_modules_select_fleet_watch_set

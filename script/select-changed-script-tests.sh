@@ -230,6 +230,12 @@ map_file() {
       base=${base%.sh}
       map_script_sh_base "$base"
       ;;
+    script/fleet-watch-*.py)
+      base=${path#script/}
+      base=${base%.py}
+      map_script_py_base "$base"
+      map_script_py_base "fleet-watch"
+      ;;
     script/*.py)
       base=${path#script/}
       base=${base%.py}
