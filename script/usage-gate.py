@@ -16,6 +16,10 @@ its existing flags. Builder roles (fullstack-dev and Light, owner 2026-11-29) wa
 Antigravity, then Claude, no Grok (owner 2026-12-03, until the 2026-12-07 go-live; --sensitive puts Claude first); every other
 role walks Claude, then Antigravity, then Grok grok-4.7, nothing after.
 When all three are blocked, pick reports queue.
+pick --bounded (task-fit routing, owner 2026-12-05, #2372): a bounded fullstack-dev or Light unit takes Grok first
+when a Grok slot is free on a grok_hosts host, then Antigravity, then Claude. --sensitive and Strong units ignore it.
+pick --no-ui (same): a qa-sdet or reviewer pick for a PR with no UI file takes Copilot first when its gate allows,
+then the rest of the verifier order. Other roles ignore it.
 The verifier of a PR (qa-sdet, reviewer) comes from VERIFIERS, one table of builder family to
 ordered verifier families (owner 2026-11-21, #1305; ADR 0003, qa-sdet only; owner 2026-11-28, #2051: the cold reviewer
 has the same order): a Claude builder gets Antigravity, else
@@ -1584,11 +1588,14 @@ def grok_entry(chain):
     return found[0] if found else {"provider": "grok", "model": GROK_MODEL}
 
 
-def order_builder_chain(chain, sensitive=False):
-    """Antigravity, then Claude, no Grok builder (owner 2026-12-03, until the 2026-12-07 go-live); sensitive units put Claude first."""
+def order_builder_chain(chain, sensitive=False, bounded=False):
+    """Antigravity, then Claude, no Grok builder (owner 2026-12-03, until the 2026-12-07 go-live); sensitive units put Claude first.
+    A bounded unit that is not sensitive puts Grok first (owner 2026-12-05, #2372)."""
     claude = [entry for entry in chain if entry.get("provider") == "claude"]
     antigravity = [entry for entry in chain if entry.get("provider") == "antigravity"]
-    return [*claude, *antigravity] if sensitive else [*antigravity, *claude]
+    if sensitive:
+        return [*claude, *antigravity]
+    return [*([grok_entry(chain)] if bounded else []), *antigravity, *claude]
 
 
 def family(entry):
@@ -1673,7 +1680,8 @@ def _gated_model(entry):
     return None
 
 
-def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False, tier=None, hosts=(), sensitive=False, avoid_model=None):
+def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False, tier=None, hosts=(), sensitive=False, avoid_model=None,
+         bounded=False, no_ui=False):
     reported = role
     target = hosts[0] if len(hosts) == 1 else None  # one named host: its grok slot, not this host's (#2136)
     if tier == "strong":
@@ -1681,13 +1689,17 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     chain, _pinned = role_chain(role)
     builder = is_builder_role(role)
     verifiers = {"qa-sdet": VERIFIERS, "reviewer": REVIEWERS}.get(role, {}).get(avoid)
+    sensitive = sensitive or role == STRONG_TIER_ROLE
+    bounded = bounded and builder and not sensitive
+    no_ui = no_ui and role in COPILOT_ROLES and not builder
     if builder:
-        chain = order_builder_chain(chain, sensitive=sensitive or role == STRONG_TIER_ROLE)
+        chain = order_builder_chain(chain, sensitive=sensitive, bounded=bounded)
     elif role in ("qa-sdet", "reviewer") and not any(entry["provider"] == "grok" for entry in chain):
         chain = [*chain, grok_entry(chain)]
     if role in COPILOT_ROLES and not builder:
         try:
-            chain = [*chain, *({"provider": "copilot", "model": m} for m in copilot_models())]
+            copilot = [{"provider": "copilot", "model": m} for m in copilot_models()]
+            chain = [*copilot, *chain] if no_ui else [*chain, *copilot]
         except Exception:
             pass  # no configured models: copilot is never offered
     chain = [entry for entry in chain
@@ -1700,7 +1712,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
             rows[key] = (copilot_result(role, hosts, key[1]) if entry["provider"] == "copilot"
                          else run(entry["provider"], cap, ceiling, per_worker=per_worker, model=key[1], auto=auto,
                               **({"host": target} if target and entry["provider"] == "grok" else {})))
-            if role == "qa-sdet" and verifiers is not None and entry["provider"] == "grok":
+            if entry["provider"] == "grok" and (bounded or (role == "qa-sdet" and verifiers is not None)):
                 rows[key] = grok_verifier_row(rows[key], hosts)
     known = antigravity_models() if any(e["provider"] == "antigravity" for e in chain) else None
     gated = [r for (p, _), r in rows.items() if p in READERS or p in ("grok", "copilot")]
@@ -1729,6 +1741,8 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
             allowed.append((index, candidate))
     chosen = None
     if verifiers is not None:
+        if no_ui:
+            verifiers = ("gpt", *(f for f in verifiers if f != "gpt"))  # gpt is only ever Copilot
         allowed.sort(key=lambda pair: (verifiers.index(family(pair[1])), pair[0]))
     elif builder:
         # Pace ranks builder picks only: an Antigravity pool under the minimum pace goes last among the allowed.
@@ -1772,6 +1786,10 @@ def main(argv=None):
                     help="a complex (size:L) unit: walk the Strong chain, opus high then gemini-4-neon-high, never Grok")
     ap.add_argument("--sensitive", action="store_true",
                     help="a sensitive builder unit (payments, wallet, ledger, auth, permissions, schema, or two Antigravity failures): put Claude first")
+    ap.add_argument("--bounded", action="store_true",
+                    help="a bounded builder unit: Grok first when a slot is free on a grok_hosts host; ignored with --sensitive or --tier strong")
+    ap.add_argument("--no-ui", action="store_true",
+                    help="a qa-sdet or reviewer pick for a PR with no UI file: Copilot first when its gate allows")
     ap.add_argument("--avoid-family", choices=["claude", "gpt", "gemini", "composer", "grok"])
     ap.add_argument("--avoid-model", help="the builder's model: the same-family fallback never picks it")
     ap.add_argument("--avoid-provider", choices=["claude", "cursor", "antigravity", "grok", "copilot"])
@@ -1835,7 +1853,8 @@ def main(argv=None):
         if not a.role:
             ap.error("pick requires --role")
         try:
-            result = pick(a.role, a.avoid_family, a.cap, a.ceiling, a.reserve, a.avoid_provider, a.auto, a.tier, a.host, a.sensitive, a.avoid_model)
+            result = pick(a.role, a.avoid_family, a.cap, a.ceiling, a.reserve, a.avoid_provider, a.auto, a.tier, a.host, a.sensitive, a.avoid_model,
+                          bounded=a.bounded, no_ui=a.no_ui)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"cannot read role presets: {type(exc).__name__}", file=sys.stderr)
             return 4

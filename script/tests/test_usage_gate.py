@@ -1,4 +1,4 @@
-import contextlib, importlib.util, io, json, os, shutil, sys, tempfile, threading, time, unittest
+import contextlib, importlib.util, io, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
 from datetime import timezone
 from unittest import mock
 
@@ -2913,6 +2913,144 @@ class VerifierTable1305(unittest.TestCase):
                 status, result = self.pick(role=role, agy="blocked")
                 self.assertEqual((status, result["queue"], result["selected"]), (3, True, None))
                 self.assertNotIn("grok", [c["provider"] for c in result["candidates"]])
+
+
+class TaskFit2372(unittest.TestCase):
+    """#2372: --bounded and --no-ui through main(), the real Grok and Copilot gates and the committed presets.
+
+    Mocked: the Claude and Antigravity readings and the live Grok worker count.
+    """
+
+    GROK = ("grok", "grok-4.7")
+    AGY = ("antigravity", "gemini-4-neon-medium")
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def pick(self, role, *extra, claude="allowed", agy="allowed", grok_live=0, host="host-a",
+             grok_hosts=("host-a",), copilot_hosts=("host-a",)):
+        real_run = VerifierTable1305.real_run
+
+        def fake_run(provider, *args, **kwargs):
+            if provider == "grok":
+                return real_run(provider, *args, **kwargs)
+            verdict = claude if provider == "claude" else agy
+            return {"provider": provider, "verdict": verdict, "ceiling": 95, "reserve": 0,
+                    "weekly_used": 96 if verdict == "blocked" else 10}
+
+        fleet = os.path.join(self.tmp, "fleet.json")
+        with open(fleet, "w") as handle:
+            json.dump({"grok_hosts": list(grok_hosts), "copilot_hosts": list(copilot_hosts)}, handle)
+        env = {"USAGE_GATE_PRESETS": BuilderCursorRoute.PRESETS, "FLEET_PULL_CONFIG": fleet,
+               "USAGE_GATE_PROJECT_PRESETS": ""}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(ug, "run", side_effect=fake_run), \
+                mock.patch.object(ug, "live_workers", return_value=[{"agent": "grok"}] * grok_live), \
+                mock.patch.object(ug, "remote_host", return_value=None), \
+                mock.patch.object(ug, "antigravity_models", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            ug.main(["pick", "--role", role, "--json", "--host", host, *extra])
+        return json.loads(out.getvalue())
+
+    def chosen(self, *args, **kwargs):
+        selected = self.pick(*args, **kwargs)["selected"]
+        return (selected["provider"], selected["model"]) if selected else None
+
+    def test_bounded_builder_gets_grok_first(self):
+        for role in ("fullstack-dev", "fullstack-dev-small"):
+            with self.subTest(role=role):
+                self.assertEqual(self.chosen(role, "--bounded"), self.GROK)
+                self.assertNotIn("grok", [c["provider"] for c in self.pick(role)["candidates"]])
+
+    def test_bounded_falls_back_when_grok_is_full_or_the_host_is_not_listed(self):
+        for case in ({"grok_live": 1}, {"grok_hosts": ("host-b",)}, {"grok_hosts": ()}):
+            with self.subTest(case=case):
+                self.assertEqual(self.chosen("fullstack-dev", "--bounded", **case), self.AGY)
+                self.assertEqual(self.chosen("fullstack-dev", "--bounded", agy="blocked", **case)[0], "claude")
+                self.assertIsNone(self.chosen("fullstack-dev", "--bounded", agy="blocked", claude="blocked", **case))
+
+    def test_bounded_skips_a_paused_grok(self):
+        path = os.path.join(self.tmp, "gate.json")
+        config = ug.load_config()
+        config["pauses"] = [{"provider": "grok", "until": "2999-01-01", "reason": "owner rule"}]
+        with open(path, "w") as handle:
+            json.dump(config, handle)
+        real_run = VerifierTable1305.real_run
+
+        def paused_run(provider, *args, **kwargs):
+            if provider == "grok":
+                return real_run(provider, *args, **kwargs)
+            return {"provider": provider, "verdict": "allowed", "ceiling": 95, "weekly_used": 10, "reserve": 0}
+
+        with mock.patch.multiple(ug, CONFIG=path, active_pause=real_active_pause, run=paused_run,
+                                 antigravity_models=lambda: None), \
+                mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": BuilderCursorRoute.PRESETS}):
+            result = ug.pick("fullstack-dev", None, None, None, None, bounded=True)
+        self.assertEqual(result["selected"]["provider"], "antigravity")
+
+    def test_sensitive_and_strong_units_ignore_bounded(self):
+        for extra in (("--sensitive",), ("--tier", "strong")):
+            with self.subTest(extra=extra):
+                result = self.pick("fullstack-dev", "--bounded", *extra)
+                self.assertEqual(result["selected"]["provider"], "claude")
+                self.assertNotIn("grok", [c["provider"] for c in result["candidates"]])
+
+    def test_bounded_leaves_other_roles_alone(self):
+        for role in ("elon", "architect-pm", "secops-finops", "release-manager"):
+            with self.subTest(role=role):
+                self.assertEqual(self.chosen(role, "--bounded"), self.chosen(role))
+
+    def test_no_ui_verifier_gets_copilot_first_for_every_listed_author(self):
+        for role in ug.COPILOT_ROLES:
+            for author in ((), ("claude",), ("gemini",), ("grok",)):
+                with self.subTest(role=role, author=author):
+                    extra = ("--avoid-family", *author) if author else ()
+                    self.assertEqual(self.chosen(role, "--no-ui", *extra), ("copilot", "gpt-6-luna"))
+
+    def test_a_ui_pr_keeps_antigravity_first(self):
+        for role in ug.COPILOT_ROLES:
+            with self.subTest(role=role):
+                self.assertEqual(self.chosen(role, "--avoid-family", "claude")[0], "antigravity")
+
+    def test_no_ui_falls_back_when_copilot_is_unavailable(self):
+        args = ("reviewer", "--no-ui", "--avoid-family", "claude")
+        self.assertEqual(self.chosen(*args, copilot_hosts=("host-b",))[0], "antigravity")
+        self.assertEqual(self.chosen(*args, copilot_hosts=(), agy="blocked")[0], "grok")
+        path = os.path.join(self.tmp, "copilot-blocked.json")
+        ug.record_copilot_exhausted("out of credits", path=path)
+        with mock.patch.object(ug, "COPILOT_BLOCK", path):
+            self.assertEqual(self.chosen(*args)[0], "antigravity")
+
+    def test_no_ui_never_gives_a_gpt_author_copilot(self):
+        self.assertNotEqual(self.chosen("reviewer", "--no-ui", "--avoid-family", "gpt")[0], "copilot")
+
+    def test_no_ui_never_offers_copilot_to_other_roles(self):
+        for role in ("elon", "architect-pm", "secops-finops", "fullstack-dev"):
+            with self.subTest(role=role):
+                self.assertNotIn("copilot", [c["provider"] for c in self.pick(role, "--no-ui")["candidates"]])
+
+
+class PrReviewNonUi2372(unittest.TestCase):
+    """The pr-review.sh file check that decides whether pick gets --no-ui."""
+
+    SCRIPT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "pr-review.sh"))
+
+    def non_ui(self, *paths):
+        body = 'eval "$(sed -n \'/^review_is_non_ui() {/,/^}/p\' "$1")"; PR_REVIEW_DIR=$(dirname "$1"); review_is_non_ui "$2"'
+        return subprocess.run(["bash", "-c", body, "bash", self.SCRIPT, "\n".join(paths)]).returncode == 0
+
+    def test_server_script_test_and_doc_changes_are_non_ui(self):
+        self.assertTrue(self.non_ui("script/usage-gate.py", "docs/a.md", "web/src/lib/a.ts"))
+
+    def test_one_ui_file_makes_the_pr_ui(self):
+        for path in ("web/src/components/a.ts", "web/a.tsx", "web/src/app/api/route.ts", "web/locales/tw/a.json",
+                     "ios/App/Info.plist", "App/View.swift", "App/Localizable.xcstrings"):
+            with self.subTest(path=path):
+                self.assertFalse(self.non_ui("script/a.sh", path))
+
+    def test_an_empty_list_counts_as_ui(self):
+        self.assertFalse(self.non_ui())
 
 
 class GrokBlockReason2335(unittest.TestCase):
