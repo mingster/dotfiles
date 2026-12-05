@@ -1589,7 +1589,7 @@ mode = os.environ.get("PICK_STUB_MODE", "cursor")
 role = sys.argv[sys.argv.index("--role") + 1] if "--role" in sys.argv else ""
 tier = sys.argv[sys.argv.index("--tier") + 1] if "--tier" in sys.argv else ""
 with open(os.environ["PICK_STUB_LOG"], "a") as handle:
-    handle.write(role + (" " + tier if tier else "") + (" --sensitive" if "--sensitive" in sys.argv else "") + (" host=" + sys.argv[sys.argv.index("--host") + 1] if "--host" in sys.argv else "") + "\n")
+    handle.write(role + (" " + tier if tier else "") + (" --sensitive" if "--sensitive" in sys.argv else "") + (" --bounded" if "--bounded" in sys.argv else "") + (" host=" + sys.argv[sys.argv.index("--host") + 1] if "--host" in sys.argv else "") + "\n")
 if tier == "strong":
     strong = os.environ.get("PICK_STUB_STRONG", "opus")
     if strong == "opus":

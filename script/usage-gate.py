@@ -1702,6 +1702,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
             pass  # no configured models: copilot is never offered
     chain = [entry for entry in chain
              if entry["provider"] != "cursor"
+             and not (entry["provider"] == "copilot" and avoid_provider == "copilot")  # so the Claude fallback is offered
              and not (entry["provider"] == "grok" and role in STRONG_NO_GROK)]
     rows = {}
     for entry in chain:

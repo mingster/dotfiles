@@ -2142,6 +2142,11 @@ class TaskFit2365(unittest.TestCase):
                 with self.subTest(role=role, author=author):
                     self.assertEqual(self.pick(role, "--avoid-family", author)[0], want)
 
+    def test_an_avoided_copilot_leaves_room_for_the_same_family_fallback(self):
+        got = self.pick("qa-sdet", "--avoid-family", "claude", "--avoid-provider", "copilot",
+                        blocked=("antigravity", "grok"))
+        self.assertEqual(got[0], "claude")
+
     def test_no_ui_falls_back_off_a_non_copilot_host(self):
         self.assertEqual(self.pick("qa-sdet", "--no-ui", "--avoid-family", "claude", host="b")[0], "antigravity")
 

@@ -107,6 +107,40 @@ class PlacedStart(t1778.Base):
         self.assertEqual(command[command.index('--agent') + 1], 'grok')
         self.assertIn('--bounded', command)
 
+    def test_a_spill_to_a_host_without_grok_takes_that_hosts_pick(self):
+        issue_row = t1778.ready(1)
+        issue_row['labels'].append({'name': 'size:S'})
+
+        def pick(_role, **kwargs):
+            agent = 'antigravity' if kwargs.get('host') else 'grok'
+            return {'selected': {'provider': agent, 'model': 'm-' + agent, 'eligible': True}}
+
+        def admit(host, _cfg, _workers):
+            if host == 'local':
+                return {'admitted': False, 'reason': 'load per core too high'}
+            return {'admitted': True, 'occupied': 0, 'cap': 4}
+
+        cfg = t1778.DotfilesFirstDoesNotBlock.remote_config(self)
+        with patch.object(fw, '_host_maps_repo', return_value=True), patch.object(fw, '_grok_host', return_value=False):
+            _notices, log, starts = self.scan(cfg, {'issue_scan_backlog_sweep_at': t1778.NOW},
+                                              {t1778.APP: [issue_row], t1778.DOTS: []},
+                                              admit=admit, repo_id_lookup=lambda _h, _r: 'id_remote', pick_fn=pick)
+        self.assertEqual(len(starts), 1, log)
+        self.assertEqual(starts[0][starts[0].index('--agent') + 1], 'antigravity')
+
+
+class BusyGrokSlot(unittest.TestCase):
+    def test_a_busy_grok_slot_moves_the_scan_to_the_next_builder(self):
+        def run(command, **_kwargs):
+            if 'check' in command:
+                return types.SimpleNamespace(returncode=3, stdout='{"verdict": "blocked", "reason": "one live grok worker per host"}')
+            self.assertIn('--avoid-provider', command)
+            return types.SimpleNamespace(returncode=0, stdout='{"selected": {"provider": "claude", "model": "sonnet"}}')
+
+        config = {'issue_scan': {'agent': 'grok', 'model': 'grok-4.7'}}
+        self.assertTrue(fw.default_issue_scan_gate(config, run=run))
+        self.assertEqual(config['issue_scan']['agent'], 'claude')
+
 
 if __name__ == '__main__':
     unittest.main()
