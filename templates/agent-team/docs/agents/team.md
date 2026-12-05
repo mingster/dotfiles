@@ -17,15 +17,15 @@ This file holds only facts and the rule table. GitHub issues and PRs are the sta
 
 ## Task fit routing (owner 2026-12-05, #2365)
 
-Each row takes the first allowed provider. Grok (`grok-4.7`) needs a free slot (one live grok worker per host) on a `grok_hosts` host. Copilot (`copilot.models`, first `gpt-6-luna`) needs a `copilot_hosts` host. `secops-finops`, `architect-pm` and `elon` never use Grok or Copilot. Copilot verifies and reviews, and never builds.
+`usage-gate.py pick` holds these orders (#2372). Each row takes the first allowed provider. Grok (`grok-4.7`) needs a free slot (one live grok worker per host) on a `grok_hosts` host. Copilot (`copilot.models`, first `gpt-6-luna`) needs a `copilot_hosts` host. `secops-finops`, `architect-pm` and `elon` never use Grok or Copilot. Copilot verifies and reviews, and never builds.
 
 | Work | Order |
 | --- | --- |
-| Sensitive build: money, auth, schema, complex debugging, host SSH `release-manager`, or a sensitive start | Claude first, then Antigravity, then Grok. A Strong tier start (`size:L`) never takes Grok |
-| Bounded build, not sensitive: `size:S`, `fullstack-dev-small`, docs, tests, one domain | Grok `grok-4.7`, then Antigravity, then Claude |
-| Broad build, not sensitive: many files, a feature, or UI | Antigravity, then Grok, then Claude |
-| Verify or cold review (`qa-sdet`, `pr-review.sh`), no browser or simulator work (server, scripts, tests, docs, config) | Copilot first, then the next row, skipping the author's family |
-| Verify or cold review, UI, browser or simulator work | Claude or Grok author: Antigravity first, then Claude or Grok, then Copilot. Gemini author: Claude first, then Grok, then Copilot |
+| Sensitive build (`--sensitive`): money, auth, schema, complex debugging, host SSH `release-manager`, or Strong (`size:L`) | Claude, then Antigravity. No Grok |
+| Bounded build (`--bounded`, not sensitive): `size:S`, `fullstack-dev-small`, docs, tests, one domain | Grok `grok-4.7`, then Antigravity, then Claude |
+| Broad build (no `--bounded`): many files, a feature, or UI | Antigravity, then Claude. No Grok builder |
+| Verify or cold review with `--no-ui` (no UI file). `pr-review.sh` passes `--no-ui` | Copilot first, then the next row, skipping the author's family |
+| Verify or cold review, UI, browser or simulator work | Claude author: Antigravity, then Grok, then Copilot. Gemini author: Claude, then Grok, then Copilot. Grok author: Claude, then Copilot |
 
 A verifier or cold reviewer is always a different model family from the author. With every other family blocked, a Claude author may get a different Claude model.
 

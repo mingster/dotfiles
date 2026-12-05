@@ -1,0 +1,1 @@
+- The team guide and the qa-sdet role now state per PR mobile checks, one full UI SmokeTests run and simulator tour per TestFlight batch, and a conflict merge re-verify of the merge diff plus affected unit tests. Model routing matches `usage-gate.py pick --bounded` and `--no-ui` (#2366).
