@@ -1,0 +1,1 @@
+- The weekly cache cleanup now also removes IDE, updater and bun caches, plus yay, drkonqi and Go build caches on Linux. It skips a cache behind a link, and skips bun or yay caches while their tool is working (#2384).
