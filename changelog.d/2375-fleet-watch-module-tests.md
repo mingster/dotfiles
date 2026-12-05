@@ -1,0 +1,1 @@
+- Checks: a change to any `script/fleet-watch-*.py` file now also runs the fleet-watch tests (#2375).
