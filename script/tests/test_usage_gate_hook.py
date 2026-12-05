@@ -333,15 +333,15 @@ class Hook(unittest.TestCase):
 
     def test_start_must_use_pick_even_on_retry(self):
         self.claude(44, baseline=40)
-        # Antigravity has no reading here, so a builder pick is Claude (Grok never builds, owner 2026-12-03).
+        # This chain has no Antigravity entry and Grok is idle, so a builder pick is Grok (#2365).
         orca = self.idle_orca()
         for retry in ("", " --retry-of dispatch_old"):
-            deny, err = self.run_hook("orca orchestration worker-start --task t --agent grok "
+            deny, err = self.run_hook("orca orchestration worker-start --task t --agent claude "
                                     "--task-title 'fullstack-dev - job'" + retry, orca=orca)
             self.assertIsNone(deny)
-            self.assertIn("pick recommends claude", err)
-            self.assertIn("claude headroom", err)
-        deny, err = self.run_hook("orca orchestration worker-start --agent claude "
+            self.assertIn("pick recommends grok", err)
+            self.assertIn("grok", err)
+        deny, err = self.run_hook("orca orchestration worker-start --agent grok "
                                   "--task-title 'fullstack-dev - job'", orca=orca)
         self.assertIsNone(deny)
         self.assertNotIn("pick recommends", err)
@@ -400,12 +400,12 @@ class Hook(unittest.TestCase):
     def test_override_only_applies_to_its_command_and_not_spec_text(self):
         self.claude(44, baseline=40)
         orca = self.idle_orca()
-        start = "orca orchestration worker-start --agent grok --task-title 'fullstack-dev - job'"
+        start = "orca orchestration worker-start --agent claude --task-title 'fullstack-dev - job'"
         for cmd in ("USAGE_GATE_OVERRIDE=outage " + start + " && " + start,
                     start + " --spec 'USAGE_GATE_OVERRIDE=outage'",
                     "echo USAGE_GATE_OVERRIDE=outage; " + start):
             self.assertIsNone(self.run_hook(cmd, orca=orca)[0])
-            self.assertIn("pick recommends claude", self.run_hook(cmd, orca=orca)[1])
+            self.assertIn("pick recommends grok", self.run_hook(cmd, orca=orca)[1])
 
     def test_unknown_role_override_is_also_logged(self):
         self.claude(44)

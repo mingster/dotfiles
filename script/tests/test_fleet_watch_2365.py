@@ -1,6 +1,7 @@
 """#2365: fleet-watch passes --bounded and --no-ui on its own."""
 import importlib.util
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -9,6 +10,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fleet_watch_test_env  # noqa: F401,E402  keeps log lines off ~/.orca/logs (#1864)
 from test_fleet_watch_park import REPO, scan_config  # noqa: E402
+from test_fleet_watch_1730 import BIG_CODE, UI_CODE, pr  # noqa: E402
+from test_fleet_watch_1730 import scan_config as babysit_config  # noqa: E402
 
 spec = importlib.util.spec_from_file_location('fleet_watch_2365', Path(__file__).parent.parent / 'fleet-watch.py')
 fw = importlib.util.module_from_spec(spec)
@@ -45,6 +48,21 @@ class TaskFitWiring(unittest.TestCase):
         self.assertIn('--bounded', seen[0])
         self.assertIn('--no-ui', seen[1])
         self.assertNotIn('--no-ui', seen[2])
+
+    def test_babysit_verifier_pick_passes_no_ui_only_for_a_pr_without_ui_files(self):
+        for files, want in ((BIG_CODE, True), (UI_CODE, False),
+                            ([{'path': 'ios/App.swift', 'additions': 300, 'deletions': 1}], False)):
+            asked = []
+
+            def pick(role, **kwargs):
+                asked.append(kwargs.get('no_ui', False))
+                return {'selected': {'provider': 'copilot', 'model': 'gpt-6-luna', 'eligible': True}}
+
+            with tempfile.TemporaryDirectory() as root:
+                fw.babysit_pass(babysit_config(root), {}, [], pr_fetch=lambda _r: [pr(1, files)],
+                                start_worker=lambda _c: fw.BabysitStartResult(0), pick=pick,
+                                owner_check=lambda _pr, **_kw: None)
+            self.assertEqual(asked, [want], files)
 
 
 if __name__ == '__main__':
