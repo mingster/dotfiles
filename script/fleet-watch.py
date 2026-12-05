@@ -6739,7 +6739,7 @@ def overlap_hold(state, repo, row, pr_rows):
     return True
 
 
-def build_issue_start_command(config, repo, issue_row, placement=None, route=None):
+def build_issue_start_command(config, repo, issue_row, placement=None, route=None, avoid_provider=None):
     """placement is (host, repo_id) to start on a remote host instead of the local checkout.
 
     route is (title_role, agent, model[, tag]) for non-builder roles or an explicit override;
@@ -6792,6 +6792,8 @@ def build_issue_start_command(config, repo, issue_row, placement=None, route=Non
             command.append('--bounded')
         if labelled and labelled[2] == 'strong':
             command += ['--tier', 'strong']
+        if avoid_provider:
+            command += ['--avoid-provider', avoid_provider]
     elif issue_scan_sensitive(issue_row):
         command.append('--sensitive')
     if placement:
@@ -10352,6 +10354,17 @@ def issue_provider_refused_clear(state, repo, number):
         book.pop(str(number), None)
 
 
+_REFUSED_PROVIDER_RE = re.compile(r'\bprovider=(grok|copilot)\b', re.I)
+
+
+def refused_provider_from_start(start_agent, reason):
+    """Return 'grok' or 'copilot' when the start or worker-startup's refusal reason names that provider (#2374)."""
+    if start_agent in ('copilot', 'grok'):
+        return start_agent
+    match = _REFUSED_PROVIDER_RE.search(str(reason or ''))
+    return match.group(1).lower() if match else None
+
+
 def babysit_pass(
     config, state, workers=None, dry_run=False, persist_state=None,
     pr_fetch=None, start_worker=None, pick=None, owner_check=None,
@@ -11976,7 +11989,13 @@ def _issue_scan_pass(
                     continue
                 defer_rest('host_cap')
                 return notices, log_bits
-        command = build_issue_start_command(config, repo, row, placement, route)
+        builder_avoid_prov = None
+        if is_builder_issue:
+            builder_avoid_prov = 'grok' if 'grok' in refused_providers else ('copilot' if 'copilot' in refused_providers else None)
+        command = build_issue_start_command(
+            config, repo, row, placement, route,
+            **({'avoid_provider': builder_avoid_prov} if builder_avoid_prov else {}),
+        )
         if command is None:
             log_bits.append('issue_scan_skip')
             note_issue_skip(state, now, repo, row['number'], 'no_checkout')
@@ -12044,8 +12063,9 @@ def _issue_scan_pass(
             defer_issue(state, now, repo, row['number'], delivered, deferred, notices, log_bits, persist_state)
             continue
         if code in BABYSIT_DEFERRED_EXITS or (code != 0 and (refusal_token(reason) == 'usage_gate' or start_gate_refusal(reason))):
-            if start_agent in ('copilot', 'grok') and 'consumer_fenced' not in (reason or ''):
-                issue_provider_refused_mark(state, repo, row['number'], row.get('updatedAt') or '', start_agent)
+            refused_prov = refused_provider_from_start(start_agent, reason)
+            if refused_prov and 'consumer_fenced' not in (reason or ''):
+                issue_provider_refused_mark(state, repo, row['number'], row.get('updatedAt') or '', refused_prov)
             if persist_state:
                 persist_state()
             log_bits.append('issue_start_deferred=%d%s' % (row['number'], suffix))

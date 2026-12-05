@@ -821,8 +821,10 @@ def _pick_host(
             return {'ok': False, 'reason': 'no eligible host is signed in to agy'}
         hosts = signed_in
     if (agent or '').lower() == 'grok':
-        # Only grok_hosts have the Grok CLI. With none listed, only this host can start it (require_grok_host).
-        listed = load_usage_gate().grok_hosts() or ({str(config.get('local_host') or '').lower()} - {''})
+        # Only grok_hosts have the Grok CLI. An explicit grok_hosts list (including []) matches usage-gate.py;
+        # only when the key is absent (None) does local_host remain eligible (#2374).
+        raw_grok = load_usage_gate().grok_hosts()
+        listed = ({str(config.get('local_host') or '').lower()} - {''}) if raw_grok is None else raw_grok
         hosts = [h for h in hosts if h.lower() in listed]
         if not hosts:
             return {'ok': False, 'reason': 'no eligible fleet host is listed under grok_hosts'}

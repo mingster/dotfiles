@@ -208,14 +208,22 @@ class ProviderHostFiltering(unittest.TestCase):
                 self.assertFalse(res.get('ok'), res)
                 self.assertIn('copilot_hosts', res.get('reason', ''))
 
-    def test_grok_places_only_on_grok_hosts_and_refuses_without_local_when_empty(self):
+    def test_grok_places_only_on_grok_hosts_and_refuses_explicit_empty_list(self):
         res = self._run_pick({'grok_hosts': ['Host-B']}, agent='grok')
         self.assertTrue(res.get('ok'), res)
         self.assertEqual(res.get('host'), 'host-b')
 
-        res_no_local = self._run_pick({'grok_hosts': []}, agent='grok', local_host=None)
-        self.assertFalse(res_no_local.get('ok'), res_no_local)
-        self.assertIn('grok_hosts', res_no_local.get('reason', ''))
+        # Explicit empty grok_hosts: [] refuses even when local_host is configured, matching usage-gate.py (#2374).
+        for local in ('host-primary', None):
+            with self.subTest(local_host=local):
+                res_empty = self._run_pick({'grok_hosts': []}, agent='grok', local_host=local)
+                self.assertFalse(res_empty.get('ok'), res_empty)
+                self.assertIn('grok_hosts', res_empty.get('reason', ''))
+
+        # Absent grok_hosts key falls back to local_host only.
+        res_absent = self._run_pick({}, agent='grok', local_host='host-primary')
+        self.assertTrue(res_absent.get('ok'), res_absent)
+        self.assertEqual(res_absent.get('host'), 'host-primary')
 
     def test_builder_with_no_agent_places_on_non_grok_host_so_startup_picks_fallback(self):
         # host-primary is over ceiling and is the only grok host; host-a (not in grok_hosts) still wins placement.

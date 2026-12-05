@@ -1342,14 +1342,19 @@ fleet_pull_has_grok_hosts() { # exit 0 when fleet pull config exists and defines
   [ -f "$cfg" ] && jq -e '(.grok_hosts | type) == "array"' "$cfg" >/dev/null 2>&1
 }
 
-# A grok start --on a host runs only where the fleet config lists the Grok CLI under grok_hosts.
-require_grok_host() { # <environment>
-  [ -n "$1" ] || return 0
-  local cfg want
+# A grok start runs only where the fleet config lists the Grok CLI under grok_hosts.
+# Remote starts fail closed when grok_hosts is absent; local starts also fail closed when grok_hosts is an explicit array (#2374).
+require_grok_host() { # <environment> [placed_host]
+  local env=$1 target=${2:-$1} cfg want
   cfg=$(resolve_fleet_pull_config)
-  want=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  if [ -z "$env" ]; then
+    fleet_pull_has_grok_hosts || return 0
+    target=${target:-$(this_host_name)}
+  fi
+  [ -n "$target" ] || return 0
+  want=$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')
   [ -f "$cfg" ] && jq -e --arg h "$want" '(.grok_hosts // []) | map(ascii_downcase) | index($h)' "$cfg" >/dev/null 2>&1 \
-    || { unrecord_placed_claim; die "refused: $1 has no grok CLI (list it under grok_hosts in $cfg)"; }
+    || { unrecord_placed_claim; die "refused: $target has no grok CLI (list it under grok_hosts in $cfg)"; }
 }
 
 # owner/repo of the repo a start works in: its worktree or its --repo selector (id:, path:, a path or owner/repo). Empty when unknown.
@@ -1800,10 +1805,10 @@ run_mode() {
     esac
   fi
 
-  [ "$agent" != grok ] || require_grok_host "$environment"
+  [ "$agent" != grok ] || require_grok_host "$environment" "$placed_host"
 
   usage_gate_check "$agent" "$model" "$title" "$environment" \
-    || { unrecord_placed_claim; echo "worker-startup: refused by the usage gate" >&2; exit 3; }
+    || { unrecord_placed_claim; echo "worker-startup: refused by the usage gate (provider=$agent)" >&2; exit 3; }
 
   # Dispatch point for team-audit-metrics.ts stage times (issue<TAB>dispatched_at<TAB>owner/repo<TAB>role, #1839); never blocks
   # a start. Older files keep their 3 column header and rows; readers take both.

@@ -225,5 +225,31 @@ AGY_STATE_2374="$tmp/agy-2374-marked.json" REAL_AGY_MODE=allowed PICK_2374="$tmp
 grep -Fq -- '--avoid-provider antigravity' "$pick_args_log" && ok || bad "2374 e2e: pick received --avoid-provider antigravity ($(cat "$pick_args_log"))"
 grep -Fq -- '--agent claude' "$remote_args_log" && ok || bad "2374 e2e: agy-unavailable host starts on claude ($(cat "$remote_args_log"))"
 
+# 6a. Explicit grok start with explicit empty grok_hosts: [] is refused by placement (matching usage-gate.py, #2374 review fix).
+printf '{"grok_hosts":[],"repos":["%s"]}\n' "$clean" >"$tmp/fleet-pull-empty-grok.json"
+PULL_2374="$tmp/fleet-pull-empty-grok.json" LOAD_2374_MODE=local run_2374 "#50|fullstack-dev" --agent grok --model grok-4.7 --route-override "test explicit grok"
+[ "$ec_2374" = 4 ] && grep -Fq 'grok_hosts' "$tmp/run-2374.err" \
+  && ok || bad "2374: placement with explicit empty grok_hosts refuses grok (ec=$ec_2374) $(cat "$tmp/run-2374.err")"
+
+# 6b. Local grok start bypassing placement (--on this host) with explicit empty grok_hosts: [] is also refused by require_grok_host.
+PULL_2374="$tmp/fleet-pull-empty-grok.json" LOAD_2374_MODE=local run_2374 "#50|fullstack-dev" --agent grok --model grok-4.7 --on "$(hostname -s)" --route-override "test local grok"
+[ "$ec_2374" -ne 0 ] && grep -Fq 'no grok CLI' "$tmp/run-2374.err" \
+  && ok || bad "2374: local require_grok_host with explicit empty grok_hosts refuses grok (ec=$ec_2374) $(cat "$tmp/run-2374.err")"
+
+# 7. Usage gate refusal on auto-picked grok prints provider=grok on stderr so fleet-watch avoids grok next pass.
+cat >"$tmp/gate-deny-2374.py" <<'EOS'
+#!/usr/bin/env python3
+import sys
+if len(sys.argv) > 1 and sys.argv[1] == "check":
+    print('{"provider":"grok","verdict":"blocked","reason":"one live grok worker per host"}')
+    raise SystemExit(3)
+print("--agent grok --model grok-4.7")
+raise SystemExit(0)
+EOS
+chmod +x "$tmp/gate-deny-2374.py"
+GATE_2374="$tmp/gate-deny-2374.py" PICK_2374="$tmp/gate-deny-2374.py" LOAD_2374_MODE=local PYTHON="$python3_real" run_2374 "#51|fullstack-dev-small" --bounded
+[ "$ec_2374" = 3 ] && grep -Fq 'refused by the usage gate (provider=grok)' "$tmp/run-2374.err" \
+  && ok || bad "2374: usage gate refusal names provider=grok (ec=$ec_2374) $(cat "$tmp/run-2374.err")"
+
 echo "worker-startup-pick-after-placement: $pass passed, $fail failed"
 [ "$fail" = 0 ]

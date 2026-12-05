@@ -389,6 +389,36 @@ class RefusedCopilotAndGrokNeverLoop(unittest.TestCase):
         # Pass 3: moves off BOTH Copilot and Grok to Claude -> succeeds!
         self.assertEqual(run_once(0), 'claude')
 
+    def test_refused_grok_builder_start_passes_avoid_provider_grok_on_next_pass(self):
+        """A builder start whose worker-startup usage gate refused Grok passes --avoid-provider grok next pass."""
+        state = {'issue_scan_backlog_sweep_at': NOW}
+        cfg = scan_config(str(self.root))
+        cfg['issue_scan']['role'] = 'fullstack-dev'
+        issue = ready_issue(89, ('ready-for-agent', 'size:S'), title='Small builder fix')
+
+        def run_once(exit_code, reason=''):
+            starts = []
+            with patch.object(fw, 'rpc', return_value={'repos': []}), \
+                    patch.object(fw, 'run_gh', return_value=0):
+                fw.issue_scan_pass(
+                    cfg, state, NOW, [],
+                    list_issues=lambda _r: [issue],
+                    pr_fetch=lambda _r: [],
+                    gate_check=lambda _c: True,
+                    admit_fn=lambda *_a: {'admitted': True, 'occupied': 0},
+                    start_worker=lambda cmd: starts.append(cmd) or fw.BabysitStartResult(exit_code, reason),
+                    act=lambda _c: 0,
+                )
+            self.assertEqual(len(starts), 1)
+            return starts[0]
+
+        cmd1 = run_once(3, 'worker-startup: refused by the usage gate (provider=grok)')
+        self.assertNotIn('--avoid-provider', cmd1)
+        cmd2 = run_once(0)
+        self.assertIn('--avoid-provider', cmd2)
+        self.assertEqual(cmd2[cmd2.index('--avoid-provider') + 1], 'grok')
+        self.assertNotIn('89', (state.get('issue_scan_provider_refused') or {}).get(REPO, {}))
+
 
 if __name__ == '__main__':
     unittest.main()
