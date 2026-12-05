@@ -1,0 +1,1 @@
+- The weekly cache cleanup on macOS now also removes Xcode DerivedData entries untouched for 24 hours, CoreSimulator caches, unavailable simulators and shut down worker simulators. It waits while xcodebuild, simctl or xctest runs. (#2385)
