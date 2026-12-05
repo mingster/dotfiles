@@ -79,6 +79,18 @@ Delete guard: a removal is allowed only for `_npx` or something inside it, or fo
 A path with a `..` segment or a link on the way down is refused, and a cache folder that is itself a link is reported and
 skipped, not cleaned.
 
+## Disk audit
+
+When the low disk alert (`LOW_DISK`, or the `toolchain: free disk under 50 GB on <host>` issue) fires, or the owner asks,
+run `/fleet-disk-audit` (`.agents/skills/fleet-disk-audit/SKILL.md`). It is read only. It reports free space on `/`, the
+node_modules store, Xcode DerivedData, CoreSimulator devices and runtimes, `Library/Caches`, the Linux `yay` cache and the
+count of Time Machine local snapshots.
+
+The weekly cleanup above covers only the npm cache and Playwright browsers. Everything else in the audit is the owner's
+call. For snapshots the audit prints `tmutil thinlocalsnapshots / 100000000000 4` and the owner runs it by hand. The
+skill never deletes, and it lists the protected paths (`~/bin2`, `~/backup`, `~/MEGA`, `~/.Trash`, `~/Downloads`,
+`Claude/vm_bundles`, `Cursor/User`, active worktrees) that need explicit owner confirmation.
+
 ## Node versions
 
 The daily wrap-up (`script/wrap-up.sh --daily`) calls `script/prune-node-versions.sh`, which removes asdf node versions that no project needs (#2215 decision 2A).

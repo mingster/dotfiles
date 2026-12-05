@@ -1,0 +1,1 @@
+Added the read only `/fleet-disk-audit` skill. It inspects fleet host disk use (`df`, node_modules store, Xcode and simulator caches, Linux `yay` cache, Time Machine local snapshots) and prints commands for the owner. It never deletes anything.
