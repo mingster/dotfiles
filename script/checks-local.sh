@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run what .github/workflows/checks.yml runs, for the files this branch changed.
 # Usage: checks-local.sh [--list-only] [--base <ref>]   (base defaults to origin/main)
-# Same file selection as the script-tests job, every hook test, then the shellcheck job. A temp HOME
+# Same file selection and hook tests as the script-tests job, then the shellcheck job. A temp HOME
 # with the asdf pins keeps a test that forgets to pin asdf failing here, as it does in CI.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -67,19 +67,23 @@ export SELECT_SCRIPT_TESTS_JOBS=${SELECT_SCRIPT_TESTS_JOBS:-8}
 # Its release budget is a few seconds and assumes a quiet machine.
 export SELECT_SCRIPT_TESTS_SERIAL=${SELECT_SCRIPT_TESTS_SERIAL:-'*wrap-up-scheduled-cleanup.test.sh'}
 # The longest tests start first; at the end of the queue wrap-up.test.sh alone added minutes.
-export SELECT_SCRIPT_TESTS_FIRST=${SELECT_SCRIPT_TESTS_FIRST:-'script/wrap-up.test.sh script/wrap-up-guards.test.sh script/tests/ship.test.sh script/tests/wrap-up-fleet-release.test.sh script/tests/wrap-up-after-merge.test.sh'}
+export SELECT_SCRIPT_TESTS_FIRST=${SELECT_SCRIPT_TESTS_FIRST:-'templates/agent-team/.claude/hooks/tests/test_guard_bash.py script/wrap-up.test.sh script/wrap-up-guards.test.sh script/tests/ship.test.sh script/tests/wrap-up-fleet-release.test.sh script/tests/wrap-up-after-merge.test.sh'}
 # On macOS the skip-listed tests tagged "rerun on macOS" run here, and a failure fails this script (#1414).
 # Entries tagged for another host stay skipped. CHECKS_LOCAL_OS overrides uname for the test.
 if [ "${CHECKS_LOCAL_OS:-$(uname -s)}" = Darwin ] && [ -f script/script-test-skip.list ]; then
   grep -v 'rerun on macOS$' script/script-test-skip.list >"$HOME/script-test-skip.list" || true
   export SELECT_SCRIPT_TESTS_SKIP="$HOME/script-test-skip.list"
 fi
-bash script/select-changed-script-tests.sh ${list_only[@]+"${list_only[@]}"} "${changed[@]+"${changed[@]}"}"
-[ "${#list_only[@]}" -eq 0 ] || { skipped_note; exit 0; }
-# Hook gate tests read brief-lint and the hook files. Run all of them when one of those changed.
-# They take about a minute and only a hook, brief-lint.sh or this script can break them (#1200).
+# Hook gate tests read brief-lint and the hook files. All of them join the pool when one of those changed (#1200, #2370).
+run_hook_tests=false
+hook_tests=
 if hooks_changed ${changed[@]+"${changed[@]}"}; then
-  python3 -m unittest discover -s templates/agent-team/.claude/hooks/tests -p 'test_*.py'
+  run_hook_tests=true
+  hook_tests='templates/agent-team/.claude/hooks/tests/test_*.py'
+fi
+SELECT_SCRIPT_TESTS_EXTRA=$hook_tests bash script/select-changed-script-tests.sh ${list_only[@]+"${list_only[@]}"} "${changed[@]+"${changed[@]}"}"
+[ "${#list_only[@]}" -eq 0 ] || { skipped_note; exit 0; }
+if [ "$run_hook_tests" = true ]; then
   bash script/check-guard-false-positives.sh
 fi
 bash script/check-dotfiles-fresh.sh

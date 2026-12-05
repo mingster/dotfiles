@@ -1,0 +1,1 @@
+- Checks: the hook tests run inside the `script-tests` job pool instead of one by one after it (#2370).

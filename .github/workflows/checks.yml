@@ -36,7 +36,7 @@ jobs:
           # Same pool settings as script/checks-local.sh. ubuntu-latest has 4 cores, and the tests mostly wait on forks.
           SELECT_SCRIPT_TESTS_JOBS: 4
           SELECT_SCRIPT_TESTS_SERIAL: '*wrap-up-scheduled-cleanup.test.sh'
-          SELECT_SCRIPT_TESTS_FIRST: 'script/wrap-up.test.sh script/wrap-up-guards.test.sh script/tests/ship.test.sh script/tests/wrap-up-fleet-release.test.sh script/tests/wrap-up-after-merge.test.sh'
+          SELECT_SCRIPT_TESTS_FIRST: 'templates/agent-team/.claude/hooks/tests/test_guard_bash.py script/wrap-up.test.sh script/wrap-up-guards.test.sh script/tests/ship.test.sh script/tests/wrap-up-fleet-release.test.sh script/tests/wrap-up-after-merge.test.sh'
         run: |
           set -euo pipefail
           # Secret is empty on forks or until set: no file, so the guard test skips.
@@ -55,9 +55,8 @@ jobs:
               mapfile -t changed < <(git diff --diff-filter=d --name-only "$GITHUB_BEFORE_SHA" "$GITHUB_SHA")
             fi
           fi
-          bash script/select-changed-script-tests.sh "${changed[@]+"${changed[@]}"}"
-          # The hook suite (about 3 minutes) runs on a push to main, or when a hook, brief-lint.sh, this workflow or
-          # the hook selector changed. A script-only pull request skips it, the same rule as script/checks-local.sh.
+          # The hook tests (about 5 minutes one by one) run on a push to main, or when a hook, brief-lint.sh, this workflow or
+          # the hook selector changed. A script-only pull request skips them, the same rule as script/checks-local.sh.
           # shellcheck source=script/lib/hooks-changed.sh
           . script/lib/hooks-changed.sh
           run_hook_tests=false
@@ -76,10 +75,11 @@ jobs:
           done
           if hooks_changed ${changed_all[@]+"${changed_all[@]}"}; then run_hook_tests=true; fi
           if [ "$run_hook_tests" = true ]; then
-            python3 -m unittest discover -s templates/agent-team/.claude/hooks/tests -p 'test_*.py'
+            export SELECT_SCRIPT_TESTS_EXTRA='templates/agent-team/.claude/hooks/tests/test_*.py'
           else
             echo "Hook tests skipped: no hook, brief-lint.sh or workflow change in this pull request"
           fi
+          bash script/select-changed-script-tests.sh "${changed[@]+"${changed[@]}"}"
 
   shellcheck:
     runs-on: ubuntu-latest
