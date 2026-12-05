@@ -116,12 +116,24 @@ map_tests_referencing() {
   shopt -u nullglob
 }
 
+# A shared test lib that names a script/lib helper or another test lib (sources or copies it) stands for
+# every test that sources that lib (#2373).
+map_through_test_libs() {
+  local needle=$1 f
+  for f in "$ROOT"/script/tests/lib/*.sh; do
+    [ -f "$f" ] && [ "${f##*/}" != "$needle" ] || continue
+    grep -qF "lib/$needle" "$f" || continue
+    map_tests_referencing "lib/${f##*/}"
+  done
+}
+
 map_test_lib_file() {
   local path=$1 rel base
   rel=${path#script/tests/lib/}
   base=$(basename "$rel")
   map_tests_referencing "lib/$rel"
   map_tests_referencing "tests/lib/$base"
+  map_through_test_libs "$base"
 }
 
 map_script_example() {
@@ -193,6 +205,7 @@ map_file() {
     script/lib/*.sh)
       map_tests_referencing "lib/$(basename "$path")"
       map_tests_referencing "$(basename "$path")"
+      map_through_test_libs "$(basename "$path")"
       ;;
     script/agent-hooks/*.sh)
       add_if_exists "script/tests/non-claude-commit-guard.test.sh"
@@ -222,6 +235,9 @@ map_file() {
       add_if_exists "script/tests/test_fleet_watch_stall.py"
       PATH_MAP_HITS=$((PATH_MAP_HITS + 1))
       ;;
+    script/tests/lib/*)
+      map_test_lib_file "$path"
+      ;;
     script/agy-signin-host.sh|script/tests/fixtures/agy/*)
       add_if_exists "script/tests/agy-signin.test.sh"
       ;;
@@ -240,9 +256,6 @@ map_file() {
       base=${path#script/}
       base=${base%.py}
       map_script_py_base "$base"
-      ;;
-    script/tests/lib/*)
-      map_test_lib_file "$path"
       ;;
     script/fleet-watch.config*|script/fleet-watch*.json)
       map_script_py_base "fleet-watch"

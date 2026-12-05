@@ -715,3 +715,20 @@ case35_fleet_watch_modules_select_fleet_watch_set() {
 }
 
 case35_fleet_watch_modules_select_fleet_watch_set
+
+# #2373: a shared lib under script/tests/lib must select the tests that source it, although script/*.sh also matches it.
+case36_test_lib_selects_sourcing_tests() {
+  local out t
+  out=$(list_selector_output script/tests/lib/worker-startup-stubs.sh)
+  for t in worker-startup.test.sh worker-startup-route-1.test.sh worker-startup-route-2.test.sh; do
+    grep -Fxq "Selected: script/tests/$t" <<<"$out" || fail "case36 test lib must select $t: $out"
+  done
+  # A helper that only a test lib names (copied or sourced there) still selects the tests behind that lib.
+  for t in script/lib/automation-path.sh script/tests/lib/git-identity.sh; do
+    out=$(list_selector_output "$t")
+    grep -Fxq 'Selected: script/tests/worker-startup-route-1.test.sh' <<<"$out" || fail "case36 $t must reach the route shards: $out"
+  done
+  ok "case36 a script/tests/lib shell helper selects the tests that source it"
+}
+
+case36_test_lib_selects_sourcing_tests

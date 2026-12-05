@@ -28,7 +28,7 @@ trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 export FLEET_WATCH_LOG_PATH="$tmp/fleet-watch-test.log"
 unset -f python3 2>/dev/null || true
 # shellcheck source=lib/git-identity.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/git-identity.sh"
+. "$here/lib/git-identity.sh"
 use_test_git_identity "$tmp"
 export USAGE_GATE_PRESETS="${USAGE_GATE_PRESETS:-$root/.orca/presets.json}"
 export WORKER_STARTUP_STATE="$tmp/state" TEAM_AUDIT_DISPATCHES="$tmp/team-dispatches.tsv"
