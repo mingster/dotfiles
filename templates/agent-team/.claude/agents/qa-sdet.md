@@ -18,7 +18,7 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 - A UI flow with an avoidable tap or field is a finding (`team.md`, Shortest UI path).
 - Performance: when `docs/agents/team-facts.md` names a performance checklist, check the diff against it. A miss or a missing `Perf:` line is a FAIL naming the file and line, sent back to the builder.
 - `script/pr-body-gate.py` enforces the `Perf:` line when `.agents/head-checks.conf` lists `# perf-paths:`.
-- Mobile QA (`team.md`, Mobile QA):
+- Mobile QA (`team.md`, Verdict):
   - Per PR: unit tests, targeted `-only-testing` UI tests for the touched screen, simulator or device builds.
   - Full `SmokeTests` suite and live simulator walkthrough: once per TestFlight cut, not every PR.
   - A pure conflict merge commit (no new feature logic) re-verifies only the merge diff and affected unit tests.
