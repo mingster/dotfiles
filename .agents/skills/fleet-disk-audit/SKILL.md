@@ -11,41 +11,41 @@ Run it when `LOW_DISK` fires, when a `toolchain: free disk under 50 GB on <host>
 
 ## Rules
 
-- Type each hostname literally in the command. No shell variables in an `ssh` line.
+- Type each hostname literally in the command. No shell variables in an `ssh` line. Keep `-o BatchMode=yes -o ConnectTimeout=8` so an offline host fails fast.
 - Read only commands: `df`, `du`, `ls`, `tmutil listlocalsnapshots`, `xcrun simctl runtime list`. No `rm`, no `thinlocalsnapshots`, no `simctl delete`.
 - Report sizes per host in one table. Name the biggest three items.
 - The owner decides every removal. Print the command, never run it.
 
 ## Hosts
 
-macOS: `blueDevil`, `miniu`. Linux: `niteking` (Arch). Skip a host that does not answer and say so.
+macOS: `blueDevil`, `niteking`. Linux (Arch): `miniu`. Skip a host that does not answer and say so.
 
 ## Steps for each macOS host
 
-Shown for `blueDevil`. Repeat with `miniu`.
+Shown for `blueDevil`. Repeat with `niteking`.
 
 ```bash
-ssh blueDevil 'df -h /'
-ssh blueDevil 'du -sh ~/.node-modules-store 2>/dev/null'
-ssh blueDevil 'du -sh ~/Library/Developer/Xcode/DerivedData 2>/dev/null'
-ssh blueDevil 'du -sh ~/Library/Developer/CoreSimulator/Devices 2>/dev/null'
-ssh blueDevil 'xcrun simctl runtime list'
-ssh blueDevil 'du -sh ~/Library/Caches 2>/dev/null'
-ssh blueDevil 'tmutil listlocalsnapshots /'
+ssh -o BatchMode=yes -o ConnectTimeout=8 blueDevil 'df -h /'
+ssh -o BatchMode=yes -o ConnectTimeout=8 blueDevil 'du -sh ~/.node-modules-store 2>/dev/null'
+ssh -o BatchMode=yes -o ConnectTimeout=8 blueDevil 'du -sh ~/Library/Developer/Xcode/DerivedData 2>/dev/null'
+ssh -o BatchMode=yes -o ConnectTimeout=8 blueDevil 'du -sh ~/Library/Developer/CoreSimulator/Devices 2>/dev/null'
+ssh -o BatchMode=yes -o ConnectTimeout=8 blueDevil 'xcrun simctl runtime list'
+ssh -o BatchMode=yes -o ConnectTimeout=8 blueDevil 'du -sh ~/Library/Caches 2>/dev/null'
+ssh -o BatchMode=yes -o ConnectTimeout=8 blueDevil 'tmutil listlocalsnapshots /'
 ```
 
 ## Steps for the Linux host
 
 ```bash
-ssh niteking 'df -h /'
-ssh niteking 'du -sh ~/.node-modules-store 2>/dev/null'
-ssh niteking 'du -sh ~/.cache/yay 2>/dev/null'
-ssh niteking 'du -sh ~/.cache 2>/dev/null'
+ssh -o BatchMode=yes -o ConnectTimeout=8 miniu 'df -h /'
+ssh -o BatchMode=yes -o ConnectTimeout=8 miniu 'du -sh ~/.node-modules-store 2>/dev/null'
+ssh -o BatchMode=yes -o ConnectTimeout=8 miniu 'du -sh ~/.cache/yay 2>/dev/null'
+ssh -o BatchMode=yes -o ConnectTimeout=8 miniu 'du -sh ~/.cache 2>/dev/null'
 ```
 
 ## Time Machine local snapshots (owner decision C1)
 
-Count the lines `tmutil listlocalsnapshots /` prints per host and report the count. Then print this exact command for the owner to run by hand on that host:
+Count the lines that start with `com.apple.TimeMachine.` in the `tmutil listlocalsnapshots /` output per host (ignore the `Snapshots for disk /:` header) and report the count. Then print this exact command for the owner to run by hand on that host:
 
 ```bash
 tmutil thinlocalsnapshots / 100000000000 4
