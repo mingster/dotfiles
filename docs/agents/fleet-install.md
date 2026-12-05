@@ -210,6 +210,24 @@ for its repo (`--dry-run` under `DRY_RUN=1`). A failure there prints a warning a
 A merged PR whose remote branch was deleted (common after a squash merge) shows as "commits not on the remote" and is
 kept. Remove it by hand after checking.
 
+### Unregistered leftovers and Orca trash
+
+The same host wide pass also cleans two leftover cases left behind by interrupted store clones (#2363):
+
+- **Unregistered leftovers.** A directory strictly inside `<workspaces root>/<repo>/` (never a main checkout, never outside
+  the workspaces root, and never through a symlink) whose `git rev-parse` fails and that `git worktree list --porcelain`
+  does not list is checked for remaining files. When its only contents are a top level `.git` file, `node_modules` links
+  and `.node_modules.store-tmp.*` folders (and no live worker or process holds it), the sweep writes one line to
+  `worktree-removals.log` first (`(unregistered)` / `UNREGISTERED`), unlinks `node_modules` links, makes the directory
+  writable with `chmod -R u+w`, removes it, and drops its Orca record. If it holds any other file it is kept and printed
+  as `Kept finished worktree <path> (unregistered, has files)`.
+- **Orca trash.** A `.orca-trash-*` directory directly under `<workspaces root>/<repo>/` whose newest file is older than
+  1 hour (and not held by a running process) is made writable with `chmod -R u+w` and removed; a newer one is kept.
+
+Both cases refuse any main checkout, any path outside `<workspaces root>`, and any symlink escaping it, and never use
+`sudo`. Under `--dry-run` they print `Remove ...` and change nothing. If a removal still fails after `chmod -R u+w`,
+the sweep prints one warning line with the exact path and continues to the next item without changing the exit status.
+
 ### Ended workers and release (wrap-up)
 
 One jq definition, `jq_dispatch_ended_def` in `wrap-up.sh`, decides whether a worker has ended. Every wrap-up step and the
