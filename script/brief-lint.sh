@@ -22,6 +22,9 @@
 # mock.module fakes leak between test files in one process. The exit code does not change (#1996).
 # A brief with a "Size: S" line whose Allowed files names more than 3 non-test files gets a "brief-lint: warning:" line
 # on stderr. Tests and changelog.d/ fragments do not count. The exit code does not change (#2246).
+# #2369: Allowed files naming 2 or more decision scripts (fleet-watch.py, worker-startup.sh, worker-placement.py,
+# usage-gate.py, pr-review.sh) with no "Decision owner:" line gets a "brief-lint: warning:" line on stderr. The exit
+# code does not change.
 # #2277 Allowed files and Grill approved. Lines inside ``` fences are skipped for these checks.
 #   1. Kind: the Type line (none means build) and the first line-start "Role:" word (up to a space, "." or ",").
 #      qa-sdet, release-manager and architect-pm are exempt roles. Every kind needs an Allowed files value.
@@ -362,6 +365,12 @@ function scope_line(line,    rest) {
     sub(/^Role:[[:space:]]*/, "", role_word)
     sub(/[ .,].*$/, "", role_word)
   }
+  if (line ~ /^[[:space:]]*([-*][[:space:]]+)?(\*\*)?Decision owner:/) {
+    rest = line
+    sub(/^.*Decision owner:/, "", rest)
+    gsub(/[*_`[:space:]]/, "", rest)
+    if (rest != "") has_decision_owner = 1
+  }
   if (line ~ /^(- )?(\*\*)?Grill approved:(\*\*)?/) {
     rest = line
     sub(/^(- )?(\*\*)?Grill approved:(\*\*)?/, "", rest)
@@ -369,6 +378,21 @@ function scope_line(line,    rest) {
     gsub(/^[[:space:]]+|[[:space:]]+$/, "", rest)
     if (rest != "") grill_filled = 1
   }
+}
+
+# #2369 How many different decision scripts the Allowed files value names, by file name.
+function decision_scripts(value,    n, i, toks, t, seen, count) {
+  n = split(value, toks, /[^A-Za-z0-9_.-]+/)
+  count = 0
+  for (i = 1; i <= n; i++) {
+    t = toks[i]
+    sub(/\.+$/, "", t)
+    if (t ~ /^(fleet-watch\.py|worker-startup\.sh|worker-placement\.py|usage-gate\.py|pr-review\.sh)$/ && !(t in seen)) {
+      seen[t] = 1
+      count++
+    }
+  }
+  return count
 }
 
 # #2277 Step 3: "files", "none" or "empty".
@@ -421,7 +445,7 @@ function harvest_searches(line,    rest, chunk, bare) {
     rest = $0
     sub(/^(\*\*)?Allowed files:(\*\*)?/, "", rest)
     note_allowed(rest)
-  } else if (sec == "Allowed") {
+  } else if (sec == "Allowed" && $0 !~ /Decision owner:/) {
     note_allowed($0)
   }
   if (sec != "Out of scope") {
@@ -550,6 +574,7 @@ END {
   if (type_count == 1 && brief_type == "build" && !has_tests) { print "brief-lint: build brief needs a Tests: line naming test files"; rc = 1 }
   if (bun_test_plain) print "brief-lint: warning: Verify runs bun test without --isolate or --parallel, so mock.module fakes leak between test files; add --isolate" > "/dev/stderr"
   if (size_s && nfiles > 3) print "brief-lint: warning: Size S brief names " nfiles " non-test files in Allowed files; size:S fits at most 3 plus tests and a changelog fragment (docs/agents/labels.md)" > "/dev/stderr"
+  if (!has_decision_owner && decision_scripts(allow_value) >= 2) print "brief-lint: warning: Allowed files names 2 or more decision scripts and the brief has no Decision owner: line; one decision, one owner (architect-pm-work.md)" > "/dev/stderr"
   exit rc
 }
 ' "$file" || lint_rc=$?
