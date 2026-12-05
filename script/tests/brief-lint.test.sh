@@ -1324,5 +1324,27 @@ mkdir -p "$tmp/r2359-repo/script" && : >"$tmp/r2359-repo/script/checks-local.sh"
 r2359 'bash ~/dotfiles/script/checks-local.sh' "$tmp/r2359-repo"
 if [ "$ec" -eq 1 ]; then ok; else bad "2359: a repo with its own script still needs the configured command (ec=$ec, out=$out)"; fi
 
+# 2369: Allowed files naming 2 or more decision scripts without a Decision owner: line warns on stderr; exit stays 0.
+d2369() { # <allowed files line> <extra line after the section> [size line]
+  printf 'Refs #2369\n\n%s\n\n## Acceptance\n- [ ] Done.\n\n## Out of scope\nNothing.\n\n## Allowed files\n%s\n%b\nGrill approved: fixture\n\n## Verify\n`bash script/checks-local.sh`\n' "${3:-}" "$1" "$2" >"$tmp/d2369.md"
+  d_err=$(bash "$lint" "$tmp/d2369.md" 2>&1 >/dev/null); d_ec=$?
+  d_out=$(bash "$lint" "$tmp/d2369.md" 2>/dev/null)
+}
+d_msg='brief-lint: warning: Allowed files names 2 or more decision scripts and the brief has no Decision owner: line'
+for a in '- script/usage-gate.py\n- script/worker-placement.py' '`script/fleet-watch.py`, `script/pr-review.sh`.' 'script/worker-startup.sh usage-gate.py'; do
+  d2369 "$(printf '%b' "$a")" ''
+  if [ "$d_ec" -eq 0 ] && [ -z "$d_out" ] && [[ "$d_err" == "$d_msg"* ]] && [ "$(printf '%s\n' "$d_err" | wc -l | tr -d ' ')" -eq 1 ]; then ok; else bad "2369: $a should warn once (ec=$d_ec, stdout=$d_out, stderr=$d_err)"; fi
+done
+d2369 'script/usage-gate.py, script/worker-placement.py' 'Decision owner:\n'
+if [ "$d_ec" -eq 0 ] && [[ "$d_err" == "$d_msg"* ]]; then ok; else bad "2369: an empty Decision owner: line still warns (ec=$d_ec, stderr=$d_err)"; fi
+for o in 'Decision owner: usage-gate.py' '- **Decision owner:** `usage-gate.py`'; do
+  d2369 'script/usage-gate.py, script/worker-placement.py' "$o\n"
+  if [ "$d_ec" -eq 0 ] && [ -z "$d_out$d_err" ]; then ok; else bad "2369: $o should be quiet (ec=$d_ec, stdout=$d_out, stderr=$d_err)"; fi
+done
+d2369 'script/usage-gate.py, ./script/usage-gate.py, script/tests/worker-startup.test.sh, script/brief-lint.sh' ''
+if [ "$d_ec" -eq 0 ] && [ -z "$d_out$d_err" ]; then ok; else bad "2369: one decision script should be quiet (ec=$d_ec, stdout=$d_out, stderr=$d_err)"; fi
+d2369 'script/usage-gate.py, script/worker-placement.py, script/extra.sh' 'Decision owner: usage-gate.py\n' 'Size: S'
+if [ "$d_ec" -eq 0 ] && [ -z "$d_out$d_err" ]; then ok; else bad "2369: the owner line is not an extra Size S file (ec=$d_ec, stderr=$d_err)"; fi
+
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

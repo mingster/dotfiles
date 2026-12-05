@@ -1,0 +1,1 @@
+- `brief-lint.sh` warns when a brief allows two or more decision scripts without a `Decision owner:` line, and the architect-pm reference adds the "one decision, one owner" rule (#2369).
