@@ -16,6 +16,8 @@ import time
 import unittest
 from unittest import mock
 
+from tmpdir_leak import setUpModule, tearDownModule
+
 HOOK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "guard-bash.py")
 
 

@@ -20,6 +20,8 @@ import unittest
 from unittest import mock
 import importlib.util
 
+from tmpdir_leak import setUpModule, tearDownModule
+
 HOOKS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOOK = os.path.join(HOOKS, "guard-bash.py")
 SETTINGS = os.path.join(os.path.dirname(HOOKS), "settings.json")

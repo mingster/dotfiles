@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+from tmpdir_leak import setUpModule, tearDownModule
+
 HOOK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "owner-decisions-stop.py")
 
 

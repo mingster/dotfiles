@@ -11,6 +11,8 @@ import sys
 import tempfile
 import unittest
 
+from tmpdir_leak import setUpModule, tearDownModule
+
 HOOK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "strikes.py")
 COMMAND = "bun test web/src/x/__tests__/a.test.ts"
 
