@@ -173,7 +173,8 @@ class RoleRouting(unittest.TestCase):
         seen = []
         starts, *_ = run_pass([row(5)], pick=self.picker(seen))
         self.assertEqual(seen, [])
-        self.assertEqual(starts[0][starts[0].index('--model') + 1], 'm1')
+        self.assertNotIn('--agent', starts[0])
+        self.assertNotIn('--model', starts[0])
 
     def test_blocked_pick_skips_to_the_next_issue(self):
         calls = []
@@ -191,9 +192,12 @@ class RoleRouting(unittest.TestCase):
         seen = []
         starts, *_ = run_pass([row(5, ('ready-for-agent', 'size:L')),
                                row(6, ('ready-for-agent', 'role:ops', 'size:L'))], pick=self.picker(seen))
-        self.assertEqual(seen, [('fullstack-dev', 'strong'), ('release-manager', 'strong')])
+        # Builder size:L forwards --tier strong to worker-startup.sh without picking; non-builder role:ops still picks (#2374).
+        self.assertEqual(seen, [('release-manager', 'strong')])
         self.assertEqual([c[c.index('--title') + 1] for c in starts], ['#5|fullstack-dev', '#6|release-manager'])
-        self.assertEqual(starts[0][starts[0].index('--model') + 1], 'm-fullstack-dev')
+        self.assertEqual(starts[0][starts[0].index('--tier') + 1], 'strong')
+        self.assertNotIn('--agent', starts[0])
+        self.assertEqual(starts[1][starts[1].index('--model') + 1], 'm-release-manager')
 
     def test_sensitive_issues_pass_sensitive_flag_to_pick(self):
         for idx, text in enumerate((
@@ -215,9 +219,10 @@ class RoleRouting(unittest.TestCase):
                     return {'selected': {'provider': 'claude', 'model': 'sonnet'}, 'candidates': []}
 
                 starts, *_ = run_pass([issue], pick=pick)
-                self.assertEqual(seen, [('fullstack-dev', None, True)])
-                self.assertEqual(starts[0][starts[0].index('--agent') + 1], 'claude')
-                self.assertEqual(starts[0][starts[0].index('--model') + 1], 'sonnet')
+                self.assertEqual(seen, [])
+                self.assertIn('--sensitive', starts[0])
+                self.assertNotIn('--agent', starts[0])
+                self.assertNotIn('--model', starts[0])
         self.assertFalse(fw.issue_scan_sensitive(row(99)))
 
     def test_sensitive_issue_falls_back_to_builder_route_when_pick_errors_or_queues(self):
@@ -232,7 +237,8 @@ class RoleRouting(unittest.TestCase):
                 starts, _edits, bits, _st = run_pass([issue], pick=lambda *_a, **_k: result)
                 self.assertEqual(len(starts), 1)
                 self.assertNotIn('issue_route_blocked=7:fullstack-dev', bits)
-                self.assertEqual(starts[0][starts[0].index('--model') + 1], 'm1')
+                self.assertIn('--sensitive', starts[0])
+                self.assertNotIn('--agent', starts[0])
 
 
 class SensitiveScope(unittest.TestCase):
@@ -305,28 +311,32 @@ class StrongRework(unittest.TestCase):
                 )
         self.assertEqual(len(starts), 1)
         command = starts[0]
-        return seen, (command[command.index('--agent') + 1], command[command.index('--model') + 1])
+        self.assertNotIn('--agent', command)
+        self.assertNotIn('--model', command)
+        tier = command[command.index('--tier') + 1] if '--tier' in command else None
+        return seen, tier
 
     def test_first_rework_of_an_m_pr_stays_workhorse(self):
-        seen, pair = self.rework(failing_review_pr(4, HEAD))
-        self.assertEqual((seen, pair), ([], ('cursor', 'm1')))
+        seen, tier = self.rework(failing_review_pr(4, HEAD))
+        self.assertEqual((seen, tier), ([], None))
 
     def test_second_rework_round_goes_strong(self):
-        seen, pair = self.rework(failing_review_pr(4, HEAD), rounds=1)
-        self.assertEqual((seen, pair), ([('fullstack-dev', 'strong')], ('claude', 'opus')))
+        seen, tier = self.rework(failing_review_pr(4, HEAD), rounds=1)
+        self.assertEqual((seen, tier), ([], 'strong'))
 
     def test_first_rework_of_a_size_l_pr_goes_strong(self):
         pr = failing_review_pr(4, HEAD)
         pr['labels'] = [{'name': 'size:L'}]
-        self.assertEqual(self.rework(pr)[1], ('claude', 'opus'))
+        self.assertEqual(self.rework(pr)[1], 'strong')
 
     def test_first_rework_when_the_closing_issue_is_size_l_goes_strong(self):
         pr = {**failing_review_pr(4, HEAD), 'body': 'Part one.\nCloses #41'}
-        self.assertEqual(self.rework(pr, issue_labels=('P2', 'size:L'))[1], ('claude', 'opus'))
-        self.assertEqual(self.rework(pr, issue_labels=('P2',))[1], ('cursor', 'm1'))
+        self.assertEqual(self.rework(pr, issue_labels=('P2', 'size:L'))[1], 'strong')
+        self.assertEqual(self.rework(pr, issue_labels=('P2',))[1], None)
 
     def test_no_strong_model_keeps_the_workhorse_rework(self):
-        self.assertEqual(self.rework(failing_review_pr(4, HEAD), rounds=1, selected=False)[1], ('cursor', 'm1'))
+        # fleet-watch does not pre-pick; worker-startup.sh picks Strong or defers when Strong is unavailable (#2374).
+        self.assertEqual(self.rework(failing_review_pr(4, HEAD), rounds=1, selected=False), ([], 'strong'))
 
 
 if __name__ == '__main__':

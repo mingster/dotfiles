@@ -5701,6 +5701,26 @@ def issue_scan_sensitive(issue):
     return bool(_SENSITIVE_ISSUE_RE.search(text))
 
 
+_BUILDER_ROLES = frozenset({'builder', 'fullstack-dev', 'fullstack-dev-small', 'fullstack-dev-strong'})
+
+
+def is_builder_scan_role(role):
+    return role in _BUILDER_ROLES
+
+
+def issue_scan_bounded(issue):
+    """True for a small non-sensitive builder issue (size:S, not size:L, not a non-builder role): passes --bounded (#2374)."""
+    if not isinstance(issue, dict):
+        return False
+    labels = _issue_label_names(issue)
+    if 'size:S' not in labels or 'size:L' in labels:
+        return False
+    labelled = issue_scan_route(issue)
+    if labelled is not None and not is_builder_scan_role(labelled[0]):
+        return False
+    return not issue_scan_sensitive(issue)
+
+
 def issue_scan_route(issue):
     """(title_role, pick_role, tier) for an issue, or None for the default fullstack-dev route."""
     labels = _issue_label_names(issue)
@@ -6719,18 +6739,28 @@ def overlap_hold(state, repo, row, pr_rows):
     return True
 
 
-def build_issue_start_command(config, repo, issue_row, placement=None, route=None):
+def build_issue_start_command(config, repo, issue_row, placement=None, route=None, avoid_provider=None):
     """placement is (host, repo_id) to start on a remote host instead of the local checkout.
 
-    route is (title_role, agent, model) from a role or size label; None keeps the scan's builder pick."""
+    route is (title_role, agent, model[, tag]) for non-builder roles or an explicit override;
+    for builders with no picked provider (route is None or agent is None), worker-startup.sh
+    picks the provider once after placement from the task-fit flags passed here (#2374)."""
     scan = config['issue_scan']
     root = _issue_scan_repo_root(config, repo)
     if not root:
         return None
     verify = checks_local_verify_text(
         root, 'Run bash script/checks-local.sh and show the Done condition.')
-    role = route[0] if route else scan.get('role') or 'builder'
-    agent, model = (route[1], route[2]) if route else (scan.get('agent') or 'claude', scan.get('model') or '')
+    labelled = issue_scan_route(issue_row)
+    if route:
+        role = route[0]
+        agent, model = route[1], route[2]
+    else:
+        role = labelled[0] if labelled and is_builder_scan_role(labelled[0]) else (scan.get('role') or 'builder')
+        if is_builder_scan_role(role):
+            agent, model = None, None
+        else:
+            agent, model = scan.get('agent') or 'claude', scan.get('model') or ''
     spec_path = _write_issue_scan_spec(_with_preamble(
         'Refs %s#%d\n\n%s\n\n'
         '## Verify\n'
@@ -6746,13 +6776,25 @@ def build_issue_start_command(config, repo, issue_row, placement=None, route=Non
         '--run', scan['run'],
         '--spec', spec_path,
         '--title', title,
-        '--agent', agent,
-        '--model', model,
+    ]
+    if agent:
+        command += ['--agent', agent]
+    if model:
+        command += ['--model', model]
+    command += [
         '--name', 'issue-%d' % issue_row['number'],
         '--repo', local_repo_selector(root),
     ]
-    if issue_scan_sensitive(issue_row):
-        # The route was picked with --sensitive; worker-startup re-picks and must do the same (#2131).
+    if is_builder_scan_role(role):
+        if issue_scan_sensitive(issue_row):
+            command.append('--sensitive')
+        if issue_scan_bounded(issue_row):
+            command.append('--bounded')
+        if labelled and labelled[2] == 'strong':
+            command += ['--tier', 'strong']
+        if avoid_provider:
+            command += ['--avoid-provider', avoid_provider]
+    elif issue_scan_sensitive(issue_row):
         command.append('--sensitive')
     if placement:
         command[command.index('--repo') + 1] = 'id:' + placement[1]
@@ -6765,8 +6807,9 @@ def _allowed_file_lines(pr_row):
     return '\n'.join('- %s' % path for path in pr_file_paths(pr_row))
 
 
-def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=None):
-    """route is a Strong (agent, model, tag) pick from rework_needs_strong, or None for the Workhorse rework."""
+def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=None, strong=False):
+    """route or sensitive_pick is an explicit (agent, model, tag) pair; when omitted, worker-startup.sh picks once
+    after placement using --tier strong (when strong=True) and --sensitive (#2374)."""
     scan = config['issue_scan']
     root = _issue_scan_repo_root(config, repo)
     if not root:
@@ -6796,8 +6839,7 @@ def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=
            pr_row['number'], verify),
         'fullstack-dev'))
     title = '#%d|fullstack-dev' % pr_row['number']
-    agent = route[0] if route else scan.get('rework_agent') or scan.get('agent') or 'claude'
-    model = route[1] if route else scan.get('rework_model') or scan.get('model') or ''
+    agent, model = (route[0], route[1]) if route else (None, None)
     if sensitive_pick:
         agent, model = sensitive_pick[0], sensitive_pick[1]
     command = [
@@ -6805,8 +6847,12 @@ def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=
         '--run', scan['run'],
         '--spec', spec_path,
         '--title', title,
-        '--agent', agent,
-        '--model', model,
+    ]
+    if agent:
+        command += ['--agent', agent]
+    if model:
+        command += ['--model', model]
+    command += [
         '--name', 'rework-%d' % pr_row['number'],
         '--repo', local_repo_selector(root),
     ]
@@ -6815,8 +6861,10 @@ def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=
         command += ['--base-branch', pr_base_ref(root, branch)]
     if route:
         command += ['--route-override', 'Strong rework (#1396)']
+    elif strong:
+        command += ['--tier', 'strong']
     if issue_scan_sensitive(pr_row):
-        command.append('--sensitive')  # worker-startup re-picks and must do the same (#2287)
+        command.append('--sensitive')
     return [part for part in command if part]
 
 
@@ -7337,25 +7385,39 @@ def usage_gate_notices(state, now):
 def default_issue_scan_gate(config, run=subprocess.run):
     scan = config.get('issue_scan') or {}
     agent = scan.get('agent') or 'claude'
-    command = [sys.executable, str(Path(__file__).with_name('usage-gate.py')), 'check', '--provider', agent, '--auto']
-    model = scan.get('model')
-    if model:
-        command += ['--model', model]
-    USAGE_GATE_CALLS[0] += 1
-    try:
-        proc = run(command, capture_output=True, text=True, timeout=60)
-    except (subprocess.SubprocessError, OSError):
-        return False
-    if proc.returncode == 0:
-        return True
-    try:
-        detail = json.loads(proc.stdout or '{}')
-    except (ValueError, TypeError):
-        detail = {}
-    detail = detail if isinstance(detail, dict) else {}
-    record_gate_refusal(detail.get('provider') or agent, detail.get('verdict') or 'error',
-                        detail.get('reason') or 'gate exit %s' % proc.returncode,
-                        detail.get('reading_age_min'), detail.get('headroom'))
+    # Try the configured provider first; when a builder provider is blocked (for example a busy Grok slot
+    # or an exhausted Antigravity pool), check the remaining builder providers so one full slot never halts
+    # the rest of the issue scan in the same pass (#2374).
+    fallbacks = [p for p in ('antigravity', 'claude', 'grok') if p != agent] if agent in ('grok', 'antigravity', 'claude') else []
+    providers = [agent] + fallbacks
+    first_refusal = None
+    for idx, provider in enumerate(providers):
+        command = _usage_gate_argv() + ['check', '--provider', provider, '--auto']
+        model = scan.get('model') if idx == 0 else None
+        if model:
+            command += ['--model', model]
+        USAGE_GATE_CALLS[0] += 1
+        try:
+            proc = run(command, capture_output=True, text=True, timeout=60)
+        except (subprocess.SubprocessError, OSError):
+            continue
+        if proc.returncode == 0:
+            return True
+        if first_refusal is None:
+            try:
+                detail = json.loads(proc.stdout or '{}')
+            except (ValueError, TypeError):
+                detail = {}
+            detail = detail if isinstance(detail, dict) else {}
+            first_refusal = (
+                detail.get('provider') or provider,
+                detail.get('verdict') or 'error',
+                detail.get('reason') or 'gate exit %s' % proc.returncode,
+                detail.get('reading_age_min'),
+                detail.get('headroom'),
+            )
+    if first_refusal is not None:
+        record_gate_refusal(*first_refusal)
     return False
 
 
@@ -8041,9 +8103,10 @@ def apply_active_run(config, pick=None, resolve_handle=None):
             active['terminal'] = current
             if isinstance(config.get('babysit'), dict) and config['babysit'].get('from_terminal'):
                 config['babysit']['from_terminal'] = current
-    if not scan.get('enabled'):
+    if not scan.get('enabled') or pick is None:
+        # Builder provider picking moved to worker-startup.sh after placement (#2374).
         return
-    data = pick('fullstack-dev') if pick else pick_role('fullstack-dev')
+    data = pick('fullstack-dev')
     chosen = choose_pick(data)
     if chosen:
         scan['agent'], scan['model'] = chosen[0], chosen[1]
@@ -8814,7 +8877,7 @@ def _usage_gate_argv():
     return [cli]
 
 
-def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_provider=None, sensitive=False):
+def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_provider=None, sensitive=False, no_ui=False):
     command = _usage_gate_argv() + ['pick', '--role', role, '--json', '--auto']
     if avoid_family:
         command += ['--avoid-family', avoid_family]
@@ -8824,6 +8887,8 @@ def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_prov
         command += ['--tier', tier]
     if sensitive:
         command += ['--sensitive']
+    if no_ui:
+        command += ['--no-ui']
     USAGE_GATE_CALLS[0] += 1
     try:
         proc = run(command, capture_output=True, text=True, timeout=60, check=False)
@@ -8870,13 +8935,15 @@ def _same_agent_model(agent, model, avoid):
     return bool(left and right and left == right)
 
 
-def choose_pick(data, avoid=None):
+def choose_pick(data, avoid=None, avoid_providers=()):
     """First eligible pick. Same family is skipped unless it is the quota fallback, and the exact pair never wins.
 
+    avoid_providers excludes providers already refused on this PR or issue (for example Copilot and Grok together).
     Returns (agent, model, tag). tag is same-family-different-model or ''.
     """
     if not isinstance(data, dict):
         return None
+    skipped = {p.lower() for p in (avoid_providers or ()) if isinstance(p, str) and p}
     ordered = []
     selected = data.get('selected')
     if isinstance(selected, dict):
@@ -8885,11 +8952,16 @@ def choose_pick(data, avoid=None):
         if isinstance(candidate, dict) and candidate not in ordered:
             ordered.append(candidate)
     fallback = None
+    claude_allowed = False
     for candidate in ordered:
         agent = candidate.get('provider') or candidate.get('agent')
         model = candidate.get('model')
         if not isinstance(agent, str) or not agent or not isinstance(model, str) or not model:
             continue
+        if agent.lower() in skipped:
+            continue
+        if agent.lower() == 'claude' and candidate.get('verdict') == 'allowed':
+            claude_allowed = True
         if _exact_pair(agent, model, avoid):
             continue
         if candidate.get('same_family_fallback'):
@@ -8903,6 +8975,11 @@ def choose_pick(data, avoid=None):
         return agent, model, ''
     if fallback:
         return fallback[0], fallback[1], 'same-family-different-model'
+    if skipped and claude_allowed and _avoid_family(avoid) == 'claude' and 'claude' not in skipped:
+        avoid_model = (avoid[1] or '').lower() if avoid else ''
+        for model in ('opus', 'sonnet'):
+            if not _exact_pair('claude', model, avoid) and model not in avoid_model:
+                return 'claude', model, 'same-family-different-model'
     return None
 
 
@@ -10239,6 +10316,55 @@ def grok_fallback_prune(state, repo, open_numbers):
             book.pop(key)
 
 
+def copilot_refused_at_head(state, repo, number, head):
+    return bool(head) and (state.get('copilot_refused') or {}).get(repo, {}).get(str(number)) == head
+
+
+def copilot_refused_mark(state, repo, number, head):
+    if head:
+        state.setdefault('copilot_refused', {}).setdefault(repo, {})[str(number)] = head
+
+
+def copilot_refused_prune(state, repo, open_numbers):
+    book = (state.get('copilot_refused') or {}).get(repo)
+    if isinstance(book, dict):
+        for key in [k for k in book if k not in {str(n) for n in open_numbers}]:
+            book.pop(key)
+
+
+def issue_provider_refused_get(state, repo, number, updated):
+    entry = (state.get('issue_scan_provider_refused') or {}).get(repo, {}).get(str(number))
+    if not isinstance(entry, dict) or entry.get('updated') != (updated or ''):
+        return set()
+    return {str(p).lower() for p in (entry.get('providers') or ()) if isinstance(p, str) and p}
+
+
+def issue_provider_refused_mark(state, repo, number, updated, provider):
+    if not provider:
+        return
+    book = state.setdefault('issue_scan_provider_refused', {}).setdefault(repo, {})
+    cur = issue_provider_refused_get(state, repo, number, updated)
+    cur.add(provider.lower())
+    book[str(number)] = {'updated': updated or '', 'providers': sorted(cur)}
+
+
+def issue_provider_refused_clear(state, repo, number):
+    book = (state.get('issue_scan_provider_refused') or {}).get(repo)
+    if isinstance(book, dict):
+        book.pop(str(number), None)
+
+
+_REFUSED_PROVIDER_RE = re.compile(r'\bprovider=(grok|copilot)\b', re.I)
+
+
+def refused_provider_from_start(start_agent, reason):
+    """Return 'grok' or 'copilot' when the start or worker-startup's refusal reason names that provider (#2374)."""
+    if start_agent in ('copilot', 'grok'):
+        return start_agent
+    match = _REFUSED_PROVIDER_RE.search(str(reason or ''))
+    return match.group(1).lower() if match else None
+
+
 def babysit_pass(
     config, state, workers=None, dry_run=False, persist_state=None,
     pr_fetch=None, start_worker=None, pick=None, owner_check=None,
@@ -10328,17 +10454,27 @@ def babysit_pass(
             return 'verifier-runs-unread'
         return 'verifier-live-other-run' if live_verifier_for_pr(pr_row, sibling_rows[0], repo=repo_name) else ''
 
-    def cached_pick(role, avoid_family=None, avoid_provider=None):
-        key = (role, avoid_family or '', avoid_provider or '')
+    def cached_pick(role, avoid_family=None, avoid_provider=None, no_ui=False):
+        key = (role, avoid_family or '', avoid_provider or '', bool(no_ui))
         if key not in picks:
+            kwargs = {}
             if avoid_family:
-                try:
-                    extra = {'avoid_provider': avoid_provider} if avoid_provider else {}
-                    picks[key] = pick(role, avoid_family=avoid_family, **extra)
-                except TypeError:
+                kwargs['avoid_family'] = avoid_family
+            if avoid_provider:
+                kwargs['avoid_provider'] = avoid_provider
+            if no_ui:
+                kwargs['no_ui'] = True
+            try:
+                picks[key] = pick(role, **kwargs) if kwargs else pick(role)
+            except TypeError:
+                if 'no_ui' in kwargs:
+                    kwargs.pop('no_ui')
+                    try:
+                        picks[key] = pick(role, **kwargs) if kwargs else pick(role)
+                    except TypeError:
+                        picks[key] = pick(role)
+                else:
                     picks[key] = pick(role)
-            else:
-                picks[key] = pick(role)
         return picks[key]
 
     # A closed PR gets per PR work only when a live verifier names it, so a pass does not walk every closed PR (#1841).
@@ -10380,6 +10516,7 @@ def babysit_pass(
         if not fetch_failed and not dry_run:
             unknown_builder_prune(state, repo, open_numbers)
             grok_fallback_prune(state, repo, open_numbers)
+            copilot_refused_prune(state, repo, open_numbers)
     # Tier 1 verifiers start before the rest (#1730).
     # A verifier held for the pass end last pass goes first, after tier 1 (#2108).
     rows.sort(key=lambda item: (
@@ -10583,10 +10720,17 @@ def babysit_pass(
                 if persist_state:
                     persist_state()
             continue
-        # A PR whose Grok verifier failed or stalled takes the next family (ADR 0003).
-        no_grok = 'grok' if kind == 'verifier' and (grok_taken or grok_fell_back(state, repo, number)) else None
-        picked = cached_pick(role, avoid_fam, no_grok)
-        chosen = choose_pick(picked, avoid=avoid)
+        # A PR whose Grok or Copilot verifier was refused takes the next family without looping (ADR 0003, #2374).
+        refused_copilot = kind == 'verifier' and copilot_refused_at_head(state, repo, number, head)
+        avoid_providers = set()
+        if kind == 'verifier' and (grok_taken or grok_fell_back(state, repo, number)):
+            avoid_providers.add('grok')
+        if refused_copilot:
+            avoid_providers.add('copilot')
+        avoid_prov = 'copilot' if 'copilot' in avoid_providers else ('grok' if 'grok' in avoid_providers else None)
+        no_ui = kind == 'verifier' and not refused_copilot and not pr_needs_browser(repo, pr_row)
+        picked = cached_pick(role, avoid_fam, avoid_prov, no_ui=no_ui)
+        chosen = choose_pick(picked, avoid=avoid, avoid_providers=avoid_providers)
         if not chosen:
             why = pick_failure_reason(picked, avoid)
             lines.append(_babysit_line(repo, number, head, 'skip', 'no-pick'))
@@ -10653,10 +10797,11 @@ def babysit_pass(
         # start_fits_pass above still holds a start that would end past PASS_HARD_END (#1820).
         started_worker = start_worker(command)
         code, reason = start_result_parts(started_worker)
-        # An Orca fence on fleet-watch's own terminal (#1170) is not a Grok fault: it parks and hands off as before.
+        # An Orca fence on fleet-watch's own terminal (#1170) is not a provider fault: it parks and hands off as before.
         grok_verifier = kind == 'verifier' and agent == 'grok' and 'consumer_fenced' not in (reason or '')
-        if (code != 0 and code not in BABYSIT_DEFERRED_EXITS and not grok_verifier and startup_failure_text(reason)
-                and startup_retry_taken(state, park_key)):
+        copilot_verifier = kind == 'verifier' and agent == 'copilot' and 'consumer_fenced' not in (reason or '')
+        if (code != 0 and code not in BABYSIT_DEFERRED_EXITS and not grok_verifier and not copilot_verifier
+                and startup_failure_text(reason) and startup_retry_taken(state, park_key)):
             log_bits.append('startup_retry=%s' % number)
             started_worker = start_worker(command)
             code, reason = start_result_parts(started_worker)
@@ -10668,6 +10813,14 @@ def babysit_pass(
                               file_issue)
                 lines.append(_babysit_line(repo, number, head, 'skip', 'grok-fallback'))
                 log_bits.append('grok_fallback=%s%s' % (number, suffix))
+                if persist_state:
+                    persist_state()
+                continue
+            if copilot_verifier:
+                # No park and no loop: remember this head refused Copilot so the next pass moves off Copilot (#2374).
+                copilot_refused_mark(state, repo, number, head)
+                lines.append(_babysit_line(repo, number, head, 'skip', 'copilot-fallback'))
+                log_bits.append('copilot_fallback=%s%s' % (number, suffix))
                 if persist_state:
                     persist_state()
                 continue
@@ -11465,19 +11618,10 @@ def _issue_scan_pass(
             if not _issue_scan_has_slot(host, config, admission, extra_starts):
                 count_refused('host_cap')
                 continue
-            route = None
-            if rework_needs_strong(repo, pr_row, int(rounds.get(pr_key, 0))):
-                route = choose_pick((pick_fn or pick_role)('fullstack-dev', tier='strong'))
-                log_bits.append('rework_strong=%d:%s' % (pr_num, route[1] if route else 'none'))
-            sensitive_pick = None
-            if route is None and issue_scan_sensitive(pr_row):
-                # The plain rework agent would be refused once worker-startup re-picks with --sensitive (#2287).
-                try:
-                    sensitive_pick = choose_pick((pick_fn or pick_role)('fullstack-dev', sensitive=True))
-                except TypeError:
-                    sensitive_pick = None
-                log_bits.append('rework_sensitive=%d:%s' % (pr_num, sensitive_pick[0] if sensitive_pick else 'none'))
-            command = build_rework_start_command(config, repo, pr_row, route, sensitive_pick)
+            strong_rework = rework_needs_strong(repo, pr_row, int(rounds.get(pr_key, 0)))
+            if strong_rework:
+                log_bits.append('rework_strong=%d' % pr_num)
+            command = build_rework_start_command(config, repo, pr_row, strong=strong_rework)
             if command is None:
                 log_bits.append('rework_skip=%d' % pr_num)
                 continue
@@ -11767,36 +11911,38 @@ def _issue_scan_pass(
             count_refused('host_cap')
             defer_rest('host_cap')
             break
-        # The route comes first so placement knows the agent and skips a host signed out of agy (#1966).
+        # Builders leave provider picking to worker-startup.sh after placement (#2374).
+        # Non-builder role labels (pm, qa, ops, secops, growth, support) keep their current pick path.
         route = None
         labelled = issue_scan_route(row)
-        sensitive = issue_scan_sensitive(row)
-        picker = pick_fn or pick_role
+        is_builder_issue = labelled is None or is_builder_scan_role(labelled[0])
+        refused_providers = issue_provider_refused_get(state, repo, row['number'], row.get('updatedAt') or '')
+        if not is_builder_issue:
+            picker = pick_fn or pick_role
+            avoid_prov = 'copilot' if 'copilot' in refused_providers else ('grok' if 'grok' in refused_providers else None)
 
-        def _call_pick(role_name, tier_name=None, is_sensitive=False):
-            if not is_sensitive:
-                return picker(role_name, tier=tier_name)
-            try:
-                return picker(role_name, tier=tier_name, sensitive=True)
-            except TypeError:
-                return picker(role_name, tier=tier_name)
+            def _call_pick(role_name, tier_name=None, avoid_provider=None):
+                kwargs = {'tier': tier_name}
+                if avoid_provider:
+                    kwargs['avoid_provider'] = avoid_provider
+                try:
+                    return picker(role_name, **kwargs)
+                except TypeError:
+                    return picker(role_name, tier=tier_name)
 
-        if labelled:
             if labelled[1] == 'qa-sdet' and (row.get('title') or '').startswith(TIER0_AUDIT_PREFIX):
                 chosen = tier0_audit_pick(row, picker)
             else:
-                chosen = choose_pick(_call_pick(labelled[1], tier_name=labelled[2], is_sensitive=sensitive))
+                chosen = choose_pick(
+                    _call_pick(labelled[1], tier_name=labelled[2], avoid_provider=avoid_prov),
+                    avoid_providers=refused_providers,
+                )
             if not chosen:
                 log_bits.append('issue_route_blocked=%d:%s' % (row['number'], labelled[1]))
                 note_issue_skip(state, now, repo, row['number'], 'no_route %s' % labelled[1])
                 continue
             route = (labelled[0], chosen[0], chosen[1], chosen[2])
-        elif sensitive:
-            role_name = scan.get('role') or 'fullstack-dev'
-            chosen = choose_pick(_call_pick(role_name, is_sensitive=True))
-            if chosen:
-                route = (role_name, chosen[0], chosen[1], chosen[2])
-        start_agent = route[1] if route else scan.get('agent') or 'claude'
+        start_agent = route[1] if route else None
         if remote_hosts or local_full:
             placed = False
             unmapped = agy_out = 0
@@ -11814,7 +11960,7 @@ def _issue_scan_pass(
                     log_bits.append('issue_scan_full_%s' % candidate)
                     count_refused('host_cap')
                     continue
-                if not _agy_signin().usable(start_agent, candidate, config):
+                if start_agent and not _agy_signin().usable(start_agent, candidate, config):
                     log_bits.append('issue_scan_agy_%s' % candidate)
                     agy_out += 1
                     continue
@@ -11843,7 +11989,13 @@ def _issue_scan_pass(
                     continue
                 defer_rest('host_cap')
                 return notices, log_bits
-        command = build_issue_start_command(config, repo, row, placement, route)
+        builder_avoid_prov = None
+        if is_builder_issue:
+            builder_avoid_prov = 'grok' if 'grok' in refused_providers else ('copilot' if 'copilot' in refused_providers else None)
+        command = build_issue_start_command(
+            config, repo, row, placement, route,
+            **({'avoid_provider': builder_avoid_prov} if builder_avoid_prov else {}),
+        )
         if command is None:
             log_bits.append('issue_scan_skip')
             note_issue_skip(state, now, repo, row['number'], 'no_checkout')
@@ -11911,6 +12063,9 @@ def _issue_scan_pass(
             defer_issue(state, now, repo, row['number'], delivered, deferred, notices, log_bits, persist_state)
             continue
         if code in BABYSIT_DEFERRED_EXITS or (code != 0 and (refusal_token(reason) == 'usage_gate' or start_gate_refusal(reason))):
+            refused_prov = refused_provider_from_start(start_agent, reason)
+            if refused_prov and 'consumer_fenced' not in (reason or ''):
+                issue_provider_refused_mark(state, repo, row['number'], row.get('updatedAt') or '', refused_prov)
             if persist_state:
                 persist_state()
             log_bits.append('issue_start_deferred=%d%s' % (row['number'], suffix))
@@ -11922,6 +12077,7 @@ def _issue_scan_pass(
             defer_issue(state, now, repo, row['number'], reason or 'start_deferred', deferred, notices, log_bits, persist_state)
             continue
         if code == 0:
+            issue_provider_refused_clear(state, repo, row['number'])
             state.get('issue_scan_overlap', {}).get(repo, {}).pop(str(row['number']), None)
             clear_issue_deferral(state, repo, row['number'])
             remember_started_dispatch(state, started_worker, 'issue', repo)

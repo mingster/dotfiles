@@ -4,6 +4,7 @@
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=lib/worker-startup-stubs.sh
 . "$here/lib/worker-startup-stubs.sh"
+export FLEET_WATCH_LOG_PATH
 
 # --- red: missing config (needs stub jq on PATH so we do not hit missing jq first) ---
 set +e
@@ -532,10 +533,11 @@ grep -qE '^1'$'\t''[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z'$'\t\t''fullstack-dev$'
   && ok || bad "claude --run appends issue<TAB>dispatched_at<TAB>repo<TAB>role to the dispatch log ($(cat "$TEAM_AUDIT_DISPATCHES" 2>&1))"
 
 # #2299: a fresh copilot start (no --retry-of) reaches submit_copilot_paste and prints one copilot-submit: line.
+printf '{"hosts":[],"copilot_hosts":["host-primary"],"repos":["%s"]}\n' "$clean" >"$tmp/fleet-copilot.json"
 set +e
 env -u BASH_ENV \
   PATH="$run_path" ORCA_CLI_COMMAND="$orca_stub" ORCA_STUB_LOG="$tmp/orca-copilot-fresh.log" \
-  FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+  FLEET_PULL_CONFIG="$tmp/fleet-copilot.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
   WORKER_STARTUP_STATE="$launch_state" WORKER_STARTUP_COPILOT_WAIT=0 WORKER_STARTUP_COPILOT_POLLS=1 \
   bash --noprofile --norc "$script" --run run_x --spec "$spec_file" --title "#1|qa-sdet" --agent copilot --model gpt-6-luna \
   --from term_coord --name n1 --repo "path:$clean" 2>"$tmp/copilot-fresh.err"
@@ -1677,7 +1679,9 @@ with patch.object(fw, 'rpc', side_effect=fake_rpc), patch.object(fw, 'pr_base_re
     ]
 for label, cmd in cases:
     title = cmd[cmd.index('--title') + 1]
-    print('\t'.join([label, title.split('|', 1)[1], title] + [cmd[cmd.index(f) + 1] for f in ('--spec', '--agent', '--model')]))
+    agent = cmd[cmd.index('--agent') + 1] if '--agent' in cmd else 'claude'
+    model = cmd[cmd.index('--model') + 1] if '--model' in cmd else MODEL
+    print('\t'.join([label, title.split('|', 1)[1], title, cmd[cmd.index('--spec') + 1], agent, model]))
 PY
 # A babysit brief says Setup: none, so the start runs git-only setup in the proof worktree: it must be a git clone.
 rm -rf "$wt_proof"
@@ -1722,7 +1726,9 @@ with patch.object(fw, 'rpc', side_effect=fake_rpc), patch.object(fw, 'pr_base_re
     for label, cmd in probes:
         # The flags worker-startup receives are the built ones: nothing here writes --sensitive by hand.
         flags = [part for part in cmd[cmd.index('--repo') + 2:] if part == '--sensitive']
-        print('\t'.join([label, flags[0] if flags else 'none'] + [cmd[cmd.index(f) + 1] for f in ('--spec', '--title', '--agent', '--model')]))
+        agent = cmd[cmd.index('--agent') + 1] if '--agent' in cmd else 'claude'
+        model = cmd[cmd.index('--model') + 1] if '--model' in cmd else 'claude-sonnet-5-5-medium'
+        print('\t'.join([label, flags[0] if flags else 'none', cmd[cmd.index('--spec') + 1], cmd[cmd.index('--title') + 1], agent, model]))
 PY
 while IFS=$'\t' read -r label built cspec ctitle cagent cmodel; do
   extra=()
