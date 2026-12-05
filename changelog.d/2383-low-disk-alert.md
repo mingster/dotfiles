@@ -1,0 +1,2 @@
+- `wrap-up.sh --daily` warns `LOW_DISK host=<host> free_gb=<N> threshold_gb=<T>` when `/` has less than `WRAP_UP_LOW_DISK_GB` (default 100) free after the round (#2383).
+- The daily round reads Orca's dispatch history once per round instead of once per repo, skips lookups that add nothing, and no longer lets optional steps run past a repo's time limit. This is what ran blueDevil out of time (#2383).

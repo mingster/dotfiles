@@ -164,6 +164,15 @@ disk_note() { # <free KB before> <free KB after>: a disk that got fuller freed n
   local freed=$((${2:-0} - ${1:-0})); [ "$freed" -gt 0 ] || freed=0
   printf 'freed %s (disk free %s -> %s)' "$(kb_gb "$freed")" "$(kb_gb "$1")" "$(kb_gb "$2")"
 }
+# #2383: free space on / after the round. Prints the warning only below WRAP_UP_LOW_DISK_GB (default 100); quiet when df is unreadable.
+low_disk_note() {
+  local t=${WRAP_UP_LOW_DISK_GB:-100} kb
+  case "$t" in ''|*[!0-9]*) t=100 ;; esac
+  kb=$(df -Pk / 2>/dev/null | awk 'NR == 2 { print $4 }')
+  case "$kb" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$kb" -lt "$((10#$t * 1048576))" ] || return 0
+  printf 'LOW_DISK host=%s free_gb=%s threshold_gb=%s' "$(host_short)" "$((kb / 1048576))" "$t"
+}
 # One repo child. With tee 1 (a dry run) the listing also reaches the terminal. Prefix assignments reach the child through env.
 daily_child() { # <kill limit> <wrap-up> <mode> <repo> <detail> <tee 0|1> [NAME=value...]
   local limit=$1 wu=$2 mode=$3 repo_path=$4 detail=$5 tee_out=$6
@@ -286,6 +295,8 @@ scheduled_round() {
     [ "${scheduled_dry:-0}" = 1 ] && repo_pipe=1
   fi
   guarded_round_rm f "$round_state/$round_name.terminals"
+  local part
+  for part in pages active run; do guarded_round_rm f "$round_state/$round_name.dispatches.$part"; done
 
   orca_dir=$(find_orca_dir)
   export PATH="${orca_dir:+$orca_dir:}$PATH:$HOME/.local/bin:$extra_bin:/usr/sbin:/sbin"
@@ -340,6 +351,7 @@ scheduled_round() {
     repo_mark=$SECONDS
     WRAP_UP_SCHEDULED_CHILD=1 WRAP_UP_SKIP_HOST_WIDE=$host_wide_done WRAP_UP_TOTAL_TIMEOUT=$child_limit \
       WRAP_UP_TERMINALS_SNAPSHOT=$round_state/$round_name.terminals \
+      WRAP_UP_DISPATCH_SNAPSHOT=$round_state/$round_name.dispatches \
       WRAP_UP_CALL_TIMEOUT=${WRAP_UP_SCHEDULED_CALL_TIMEOUT:-30} \
       WRAP_UP_PANE_TIMEOUT=${WRAP_UP_SCHEDULED_PANE_TIMEOUT:-20} \
       WRAP_UP_MAIN_TIMEOUT=${WRAP_UP_SCHEDULED_MAIN_TIMEOUT:-20} \
@@ -404,8 +416,12 @@ scheduled_round() {
       [ "$step_code" -ne 124 ] || board_note="$board_note, $step timed out"
     done
   fi
-  if [ -n "$fails" ]; then round_failed "${fails}${skipped:+; skipped=$skipped}"; exit "$fail_exit"; fi
-  round_log "round ok: repos=$count seconds=$((SECONDS-started))${skipped:+ skipped=$skipped}$free_note$board_note"
+  # The warning gets its own line and also leads the result line, which is all the automation summary keeps (240 characters).
+  local low=''
+  [ "$round_kind" != daily ] || low=$(low_disk_note)
+  [ -z "$low" ] || round_log "$low"
+  if [ -n "$fails" ]; then round_failed "${low:+$low; }${fails}${skipped:+; skipped=$skipped}"; exit "$fail_exit"; fi
+  round_log "round ok: ${low:+$low }repos=$count seconds=$((SECONDS-started))${skipped:+ skipped=$skipped}$free_note$board_note"
   exit 0
 }
 # The short host name. hostname is missing on some Linux hosts, so fall back to uname -n (#1923).
@@ -1058,10 +1074,12 @@ call_timeout=${WRAP_UP_CALL_TIMEOUT:-60}
 total_timeout=${WRAP_UP_TOTAL_TIMEOUT:-900}
 deadline=$((SECONDS+total_timeout))
 optional_deadline=$deadline
-# A scheduled round gives each slow optional step its own short limit. A manual run keeps the overall deadline.
+# A scheduled round gives each slow optional step its own short limit, never past the repo deadline (#2383: fresh limits after
+# it ran a child into the round's kill, exit 124). A manual run keeps the overall deadline.
 begin_optional() {
   local s=${1:-${WRAP_UP_OPTIONAL_STEP:-20}}
-  if [ -n "${WRAP_UP_SCHEDULED_CHILD:-}" ]; then optional_deadline=$((SECONDS + s)); else optional_deadline=$deadline; fi
+  optional_deadline=$deadline
+  if [ -n "${WRAP_UP_SCHEDULED_CHILD:-}" ] && [ "$((SECONDS + s))" -lt "$deadline" ]; then optional_deadline=$((SECONDS + s)); fi
 }
 optional_ok() { [ "$SECONDS" -lt "$optional_deadline" ]; }
 optional_stop() { echo "Warning: $1 stopped at its time limit; the rest waits for the next run." >&2; }
@@ -1116,6 +1134,41 @@ echo '[]' > "$tmp/prs"
 : > "$tmp/open-heads"
 : > "$tmp/active"
 inventory_read=0
+# Asks Orca about each unsettled row of the worker-list page(s) in $1; paths a live one names go to $tmp/active.
+resolve_dispatch_rows() {
+  local dispatch status owned row_path
+  while IFS=$'\t' read -r dispatch status owned row_path; do
+    [ -n "$dispatch" ] || continue
+    # #2383: a coordinator-only dispatch with no workspace. worker-show adds nothing to the list row (no path), and a host
+    # holds hundreds of them, so they are not asked about: unsettled, with no worktree of its own.
+    if [ "$status" = unsupervised ] && [ -z "$row_path" ]; then dispatch_run=1; continue; fi
+    # A never-settled dispatch Orca already could not show owns nothing, and the Run home does not get it back: do not ask again.
+    if [ "$status" = start_unknown ] && [ "$owned" = free ] && grep -Fxq -- "$dispatch" "$gone_dispatches" 2>/dev/null; then
+      continue
+    fi
+    if "$orca" orchestration worker-show --dispatch "$dispatch" --json > "$tmp/show"; then
+      # Any dispatch still live on this host may hold a temp browser; its output names no run, so do not guess from words.
+      [ -z "$(jq -c "$(jq_dispatch_ended_def)"'select(.result | ended | not)' "$tmp/show")" ] || dispatch_run=1
+      jq -r "$(jq_dispatch_ended_def)"'select(.result | ended | not) | .result | (.terminal | objects | (.cwd // .worktreePath // empty)), ((.workspace // .worker.worktreeId // .projection.workspace.id // "") | split("::")[1] // empty)' "$tmp/show" >> "$tmp/active"
+    elif [ "$status" = pending ]; then
+      # Never started: no worker and no worktree, so worker-show has nothing to return.
+      echo "Warning: worker-show failed for pending dispatch $dispatch; skipped." >&2
+    elif [ "$status" = start_unknown ] && [ "$owned" = free ] && jq -e '.error.code == "dispatch_not_found"' "$tmp/show" >/dev/null 2>&1; then
+      # Never settled: Orca keeps no terminal, workspace or time for it, and cannot show it, so it owns no browser and no worktree.
+      echo "Warning: worker-show failed for never-settled dispatch $dispatch; skipped, not asked about again." >&2
+      # Only --apply records it: a dry run reads the file and never creates or changes it.
+      [ "$apply" -ne 1 ] || { mkdir -p "$(dirname "$gone_dispatches")" && printf '%s\n' "$dispatch" >> "$gone_dispatches"; } 2>/dev/null || true
+    elif jq -e '.error.code == "remote_runtime_unavailable" or .error.code == "peer_changed" or (.error.message | startswith("Unknown environment") or startswith("Remote Dispatch"))' "$tmp/show" >/dev/null 2>&1; then
+      # Ran on a host this one no longer pairs with (peer_changed), or one that is offline now (issue 855): its worktree and browser live
+      # there, that host's wrap-up owns them. A path its row names may still be here, so that one stays.
+      [ -z "$row_path" ] || echo "$row_path" >> "$tmp/active"
+      echo "Warning: worker-show failed for dispatch $dispatch on an unpaired host; skipped." >&2
+    else
+      echo "Warning: worker-show failed for $dispatch; retaining all worktrees." >&2; fail_item "dispatch $dispatch" 'worker-show failed; all worktrees kept'
+      echo '*' >> "$tmp/active"
+    fi
+  done < <(jq -r "$(jq_dispatch_ended_def)"'.result.workers[]? | select(ended | not) | . as $row | ($row | '"$(jq_worker_row_path_expr)"') as $p | [$row.dispatchId // empty, $row.dispatchStatus // $row.state // "", (if ($row.terminal // "") != "" or ($p | length > 0) then "owned" else "free" end), $p] | @tsv' "$1")
+}
 # Set when an unsettled dispatch names a head-checks, QA, browser or gated run: its process may be gone while it still needs the browser.
 dispatch_run=''
 orca_bin=${ORCA_CLI_COMMAND:-orca}
@@ -1208,6 +1261,7 @@ next_page_cursor() {
     elif (.workers | length) < 100 then ""
     else error("full page without a cursor") end' "$1" 2>/dev/null
 }
+# $tmp/h-local-pages keeps this host's pages: the worktree step below reuses them instead of paging the whole history again.
 read_dispatches() {
   local eargs=() wargs run run_cursor='' cursor
   [ -z "$1" ] || eargs=(--environment "$1")
@@ -1235,6 +1289,7 @@ read_dispatches() {
         echo 'Warning: coordinator dispatch discovery failed; closing no terminals.' >&2; fail_item 'terminals' 'dispatch discovery failed; none closed'; return 1
       fi
       cat "$tmp/h-page" >> "$tmp/h-workers"
+      [ -n "$1" ] || cat "$tmp/h-page" >> "$tmp/h-local-pages"
       jq -c --arg env "$1" '.result.workers[] | {env: $env, row: .}' "$tmp/h-page" >> "$tmp/h-release-rows" 2>/dev/null || true
       if ! cursor=$(next_page_cursor "$tmp/h-page") || grep -Fxq -- "$cursor" "$tmp/h-cursors"; then
         echo 'Warning: coordinator dispatch pagination incomplete; closing no terminals.' >&2; return 1
@@ -1247,6 +1302,7 @@ read_dispatches() {
 terminal_dispatches() {
   local env_id
   : > "$tmp/h-workers"
+  : > "$tmp/h-local-pages"
   : > "$tmp/h-coordinators"
   : > "$tmp/h-release-rows"
   if ! "$orca" environment list --json > "$tmp/envs" 2>/dev/null || ! jq -e '.ok != false and (.result.environments | type == "array") and (.result.truncated != true)' "$tmp/envs" >/dev/null 2>&1; then
@@ -1512,6 +1568,18 @@ if command -v "$orca_bin" >/dev/null 2>&1; then
     # Unknown ownership is retained too: a live terminal can belong to another Run.
     : > "$tmp/worker-pages"
     : > "$tmp/w-cursors"
+    # #2383: a host holds thousands of past dispatches (blueDevil: 116 pages, 92 s). The pages the terminal step read, or the
+    # ones an earlier repo of this round saved, stand in for a second full read; live pages (newest first) are read only
+    # while they still bring a new or changed row.
+    snapshot=${WRAP_UP_DISPATCH_SNAPSHOT:-} cached='' from_snapshot=0
+    if [ -n "$snapshot" ] && [ -s "$snapshot.pages" ] && cp "$snapshot.pages" "$tmp/worker-pages" && cp "$snapshot.active" "$tmp/active"; then
+      cached="$tmp/worker-pages" from_snapshot=1
+      [ ! -s "$snapshot.run" ] || dispatch_run=1
+    elif [ "$terminals_read" -eq 1 ] && [ -s "$tmp/h-local-pages" ]; then
+      cp "$tmp/h-local-pages" "$tmp/worker-pages"; cached="$tmp/worker-pages"
+      resolve_dispatch_rows "$tmp/worker-pages"
+    fi
+    [ -z "$cached" ] || { cp "$cached" "$tmp/workers-cached"; cached="$tmp/workers-cached"; }
     cursor=''
     while :; do
       args=(); [ -z "$cursor" ] || args=(--cursor "$cursor")
@@ -1523,35 +1591,17 @@ if command -v "$orca_bin" >/dev/null 2>&1; then
         echo 'Warning: unexpected worker-list page shape; retaining all worktrees.' >&2; fail_item 'worktrees' 'worker-list page unreadable; all kept'
         echo '*' >> "$tmp/active"; break
       fi
-      cat "$tmp/workers" >> "$tmp/worker-pages"
-      while IFS=$'\t' read -r dispatch status owned row_path; do
-        [ -n "$dispatch" ] || continue
-        # A never-settled dispatch Orca already could not show owns nothing, and the Run home does not get it back: do not ask again.
-        if [ "$status" = start_unknown ] && [ "$owned" = free ] && grep -Fxq -- "$dispatch" "$gone_dispatches" 2>/dev/null; then
-          continue
-        fi
-        if "$orca" orchestration worker-show --dispatch "$dispatch" --json > "$tmp/show"; then
-          # Any dispatch still live on this host may hold a temp browser; its output names no run, so do not guess from words.
-          [ -z "$(jq -c "$(jq_dispatch_ended_def)"'select(.result | ended | not)' "$tmp/show")" ] || dispatch_run=1
-          jq -r "$(jq_dispatch_ended_def)"'select(.result | ended | not) | .result | (.terminal | objects | (.cwd // .worktreePath // empty)), ((.workspace // .worker.worktreeId // .projection.workspace.id // "") | split("::")[1] // empty)' "$tmp/show" >> "$tmp/active"
-        elif [ "$status" = pending ]; then
-          # Never started: no worker and no worktree, so worker-show has nothing to return.
-          echo "Warning: worker-show failed for pending dispatch $dispatch; skipped." >&2
-        elif [ "$status" = start_unknown ] && [ "$owned" = free ] && jq -e '.error.code == "dispatch_not_found"' "$tmp/show" >/dev/null 2>&1; then
-          # Never settled: Orca keeps no terminal, workspace or time for it, and cannot show it, so it owns no browser and no worktree.
-          echo "Warning: worker-show failed for never-settled dispatch $dispatch; skipped, not asked about again." >&2
-          # Only --apply records it: a dry run reads the file and never creates or changes it.
-          [ "$apply" -ne 1 ] || { mkdir -p "$(dirname "$gone_dispatches")" && printf '%s\n' "$dispatch" >> "$gone_dispatches"; } 2>/dev/null || true
-        elif jq -e '.error.code == "remote_runtime_unavailable" or .error.code == "peer_changed" or (.error.message | startswith("Unknown environment") or startswith("Remote Dispatch"))' "$tmp/show" >/dev/null 2>&1; then
-          # Ran on a host this one no longer pairs with (peer_changed), or one that is offline now (issue 855): its worktree and browser live
-          # there, that host's wrap-up owns them. A path its row names may still be here, so that one stays.
-          [ -z "$row_path" ] || echo "$row_path" >> "$tmp/active"
-          echo "Warning: worker-show failed for dispatch $dispatch on an unpaired host; skipped." >&2
-        else
-          echo "Warning: worker-show failed for $dispatch; retaining all worktrees." >&2; fail_item "dispatch $dispatch" 'worker-show failed; all worktrees kept'
-          echo '*' >> "$tmp/active"
-        fi
-      done < <(jq -r "$(jq_dispatch_ended_def)"'.result.workers[]? | select(ended | not) | . as $row | ($row | '"$(jq_worker_row_path_expr)"') as $p | [$row.dispatchId // empty, $row.dispatchStatus // $row.state // "", (if ($row.terminal // "") != "" or ($p | length > 0) then "owned" else "free" end), $p] | @tsv' "$tmp/workers")
+      if [ -n "$cached" ]; then
+        jq -c --slurpfile old "$cached" '([$old[].result.workers[] | {key: (.dispatchId // ""), value: .}] | from_entries) as $seen
+          | .result.workers |= map(select($seen[.dispatchId // ""] != .))' "$tmp/workers" > "$tmp/workers.new"
+        cat "$tmp/workers.new" >> "$tmp/worker-pages"
+        resolve_dispatch_rows "$tmp/workers.new"
+        # A page of known rows only: everything older is in the cached read. An empty page proves nothing, so it is followed.
+        ! jq -e --slurpfile new "$tmp/workers.new" '(.result.workers | length) > 0 and ($new[0].result.workers | length) == 0' "$tmp/workers" >/dev/null || break
+      else
+        cat "$tmp/workers" >> "$tmp/worker-pages"
+        resolve_dispatch_rows "$tmp/workers"
+      fi
       if ! cursor=$(next_page_cursor "$tmp/workers") || grep -Fxq -- "$cursor" "$tmp/w-cursors"; then
         echo 'Warning: worker-list paging incomplete; retaining all worktrees.' >&2; fail_item 'worktrees' 'worker-list paging incomplete; all kept'
         echo '*' >> "$tmp/active"; break
@@ -1559,6 +1609,11 @@ if command -v "$orca_bin" >/dev/null 2>&1; then
       [ -n "$cursor" ] || break
       printf '%s\n' "$cursor" >> "$tmp/w-cursors"
     done
+    # Saved only when whole: a later repo of this round reads it instead. The pages file goes last, so it marks a full set.
+    if [ -n "$snapshot" ] && [ "$from_snapshot" -eq 0 ] && ! grep -Fxq '*' "$tmp/active"; then
+      cp "$tmp/active" "$snapshot.active" && printf '%s' "$dispatch_run" > "$snapshot.run" \
+        && cp "$tmp/worker-pages" "$snapshot.pages.tmp" && mv "$snapshot.pages.tmp" "$snapshot.pages" || :
+    fi
     inventory_read=1
     # Discard terminals positively owned only by settled dispatches. Unknown owners stay safe.
     jq -s "$(jq_dispatch_ended_def)"'[.[].result.workers[] | .agentTerminalHandle //= (.terminal | strings)] | group_by(.agentTerminalHandle) | map(select(all(.[]; ended)) | .[0].agentTerminalHandle) | map(select(. != null))' "$tmp/worker-pages" > "$tmp/ended-handles"

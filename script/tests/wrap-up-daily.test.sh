@@ -70,6 +70,9 @@ export WRAP_UP_SCRATCH_ROOT="$tmp/no-scratch" WRAP_UP_LOOSE_ROOT="$tmp/no-loose"
 export WRAP_UP_STATE_DIR="$tmp/state" WRAP_UP_EXTRA_BIN= WRAP_UP_ORCA_APP_BIN="$tmp/no-app" ORCA_TERMINAL_HANDLE=t-own
 export WRAP_UP_DAILY_LOG="$tmp/round.log" WRAP_UP_WORKSPACES_ROOT="$tmp/workspaces" AGENT_STATE_DIR="$tmp/agent-state"
 export WRAP_UP_SCHEDULED_LOAD_CMD='echo 0.1' WRAP_UP_SCHEDULED_CORES_CMD='echo 4' WRAP_UP_DAILY_BIG_LOG_KB=1
+# #2383: this file checks cleanup. Threshold 0 keeps LOW_DISK out of the round line on a small CI disk.
+# The warning itself is covered by wrap-up-low-disk.test.sh.
+export WRAP_UP_LOW_DISK_GB=0
 # #1923: a branch is deleted only when its tip is older than WRAP_UP_PRUNE_MIN_AGE (default 1 day). The older tests run with new
 # branches, so they switch the rule off; the age tests at the end turn it back on.
 export WRAP_UP_PRUNE_MIN_AGE=0
