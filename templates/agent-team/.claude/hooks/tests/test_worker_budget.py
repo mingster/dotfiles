@@ -11,6 +11,8 @@ import sys
 import tempfile
 import unittest
 
+from tmpdir_leak import setUpModule, tearDownModule
+
 # The start of the brief Orca gives a dispatched worker; a coordinator session has none.
 PREAMBLE = ("You are working inside Orca, a multi-agent IDE. You are a dispatched worker.\n"
             "orca orchestration send --type worker_done --task-id task_1 --dispatch-id ctx_abc123")
