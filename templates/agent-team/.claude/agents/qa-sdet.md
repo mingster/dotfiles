@@ -19,6 +19,8 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 - Performance: when `docs/agents/team-facts.md` names a performance checklist, check the diff against it. A miss or a missing `Perf:` line is a FAIL naming the file and line, sent back to the builder.
 - `script/pr-body-gate.py` enforces the `Perf:` line when `.agents/head-checks.conf` lists `# perf-paths:`.
 - Verdict rules: `team.md`, Verdict. Verify only builds from a different model family than yours.
+- Mobile and iOS QA on one PR runs unit tests, targeted screen UI tests (`-only-testing` for the touched screen), and the target builds. Full UI `SmokeTests` and a multi screen live simulator walkthrough run once per TestFlight or release batch, across the queued mobile PRs.
+- A pure conflict merge push (zero feature logic change from the already verified head) re-verifies the merge diff and the affected unit tests, not a full simulator or browser run.
 
 Before `worker_done`, shut down any simulator, emulator or dev server you started (`xcrun simctl shutdown <udid>`, stop the emulator, kill the dev server). A heavy job is one at a time per host, and fleet-watch stops what you leave behind when you end, but it lists it for the coordinator as a miss (#2068).
 
