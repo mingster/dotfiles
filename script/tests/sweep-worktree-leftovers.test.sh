@@ -7,7 +7,7 @@ root=$(cd "$here/../.." && pwd -P)
 . "$here/lib/asdf-pin.sh"
 tmp=$(mktemp -d)
 tmp=$(cd "$tmp" && pwd -P)
-cleanup() { chmod -R u+w "$tmp" 2>/dev/null || true; rm -rf "$tmp"; }
+cleanup() { chmod u+rwx "$tmp"/workspaces/proj/aaa-* "$tmp"/workspaces/proj/reg-broken 2>/dev/null || true; chmod -R u+w "$tmp" 2>/dev/null || true; rm -rf "$tmp"; }
 trap cleanup EXIT
 
 export HOME="$tmp/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 WRAP_UP_RECENT_MIN=0
@@ -304,3 +304,54 @@ grep -Fxq 'worktree rm --worktree id:w-next --force' "$FAKE_DIR/rm.log" || fail 
 [ ! -e "$next_trash" ] || fail 'wrap-up did not carry on to next Orca trash'
 [ "$(grep -Fc -- "$stuck_trash" "$tmp/err")" = 1 ] || fail "expected one warning line with exact path $stuck_trash in stderr: $(cat "$tmp/err")"
 echo 'ok removal still failing after chmod warns once with exact path, keeps exit 0, and carries on'
+
+# 6. Unsearchable folders (chmod 000 / 400) are skipped or kept; the run carries on and exits 0 (#2363).
+locked_000="$WRAP_UP_WORKSPACES_ROOT/proj/aaa-locked-000"
+locked_400="$WRAP_UP_WORKSPACES_ROOT/proj/aaa-locked-400"
+locked_listed="$WRAP_UP_WORKSPACES_ROOT/proj/aaa-locked-listed"
+mk_leftover "$locked_000" 80001 0
+mk_leftover "$locked_400" 80002 0
+mk_leftover "$locked_listed" 80003 0
+after_lo="$WRAP_UP_WORKSPACES_ROOT/proj/zzz-after-locked"
+mk_leftover "$after_lo" 80004 0
+after_trash="$WRAP_UP_WORKSPACES_ROOT/proj/.orca-trash-after-locked-6666"
+mkdir -p "$after_trash/pkg"
+echo 'x' > "$after_trash/pkg/a"
+age_tree "$after_trash" 120
+chmod 000 "$locked_000" "$locked_listed"
+chmod 400 "$locked_400"
+# A registered worktree that cannot be entered is still listed by git.
+chmod 000 "$reg_broken"
+jq -n --arg main "$repo" --arg listed "$locked_listed" '
+  {ok: true, result: {worktrees: [
+    {id: "w-main", path: $main, isMainWorktree: true},
+    {id: "w-locked", path: $listed}
+  ]}}' > "$FAKE_DIR/wts.json"
+: > "$FAKE_DIR/rm.log"
+run_wrap --apply
+chmod u+rwx "$locked_000" "$locked_400" "$locked_listed" "$reg_broken"
+[ "$rc" -eq 0 ] || fail "unsearchable folder changed exit status to $rc"
+has "Kept finished worktree $locked_listed (unreadable)"
+[ ! -e "$after_lo" ] || fail 'leftover after the unsearchable folder was not removed'
+[ ! -e "$after_trash" ] || fail 'Orca trash after the unsearchable folder was not removed'
+for d in "$locked_000" "$locked_400" "$locked_listed" "$reg_broken"; do
+  [ -f "$d/.git" ] || fail "unsearchable folder $d was touched"
+done
+echo 'ok unsearchable folders are left alone and later leftovers and old Orca trash are still cleaned'
+
+# 7. A trailing slash on a symlink inside <workspaces root>/<repo>/ does not get past the symlink check.
+int_target="$WRAP_UP_WORKSPACES_ROOT/proj/int-target"
+mk_leftover "$int_target" 80005 0
+int_link="$WRAP_UP_WORKSPACES_ROOT/proj/int-link"
+ln -s "$int_target" "$int_link"
+: > "$tmp/sweep-mains"
+for raw in "$int_link/" "$int_link//"; do
+  # shellcheck disable=SC2034,SC1091
+  if (. "$root/script/sweep-finished-worktrees.sh"; sweep_ws_real=$WRAP_UP_WORKSPACES_ROOT; sweep_safe_workspace_dir "$raw"); then
+    fail "sweep_safe_workspace_dir accepted symlink path $raw"
+  fi
+done
+# shellcheck disable=SC2034,SC1091
+(. "$root/script/sweep-finished-worktrees.sh"; sweep_ws_real=$WRAP_UP_WORKSPACES_ROOT; sweep_safe_workspace_dir "$int_target/") \
+  || fail 'sweep_safe_workspace_dir rejected a real folder with a trailing slash'
+echo 'ok trailing slash symlink path is rejected'
