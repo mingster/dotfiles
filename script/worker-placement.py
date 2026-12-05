@@ -508,6 +508,18 @@ def load_agy_signin():
     return module
 
 
+def copilot_hosts() -> set[str] | None:
+    """Lowercase copilot_hosts from the fleet pull config usage-gate.py reads, or None when absent or unreadable (#2374)."""
+    try:
+        path = load_usage_gate().fleet_pull_path()
+        with open(path, encoding='utf-8') as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    hosts = data.get('copilot_hosts') if isinstance(data, dict) else None
+    return {str(h).lower() for h in hosts} if isinstance(hosts, list) else None
+
+
 def live_worker_counts(config: dict, hosts: list[str]) -> tuple[dict[str, int], set[str], set[str]] | None:
     """Occupied workers per host, counted the way fleet-watch admit counts them, every dispatch id the inventory knows,
     and the ids already released (a released heavy worker holds no heavy slot).
@@ -810,11 +822,18 @@ def _pick_host(
         hosts = signed_in
     if (agent or '').lower() == 'grok':
         # Only grok_hosts have the Grok CLI. With none listed, only this host can start it (require_grok_host).
-        listed = load_usage_gate().grok_hosts() or {str(config.get('local_host') or '').lower()} - {''}
-        if listed:
-            hosts = [h for h in hosts if h.lower() in listed]
+        listed = load_usage_gate().grok_hosts() or ({str(config.get('local_host') or '').lower()} - {''})
+        hosts = [h for h in hosts if h.lower() in listed]
         if not hosts:
             return {'ok': False, 'reason': 'no eligible fleet host is listed under grok_hosts'}
+    if (agent or '').lower() == 'copilot':
+        # Copilot fails closed like usage-gate.py: only hosts listed under copilot_hosts may run it (#2374).
+        listed = copilot_hosts()
+        if not listed:
+            return {'ok': False, 'reason': 'no eligible fleet host is listed under copilot_hosts'}
+        hosts = [h for h in hosts if h.lower() in listed]
+        if not hosts:
+            return {'ok': False, 'reason': 'no eligible fleet host is listed under copilot_hosts'}
     try:
         loads = read_loads(load_sensor_path(config), float(os.environ.get('WORKER_PLACEMENT_TIMEOUT', '120')))
     except LoadSensorError as exc:

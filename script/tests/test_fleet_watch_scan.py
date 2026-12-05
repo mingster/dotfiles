@@ -1154,25 +1154,29 @@ class IssueScanAgySignin(unittest.TestCase):
                 if host == 'local' else {'admitted': True, 'occupied': 0}),
             start_worker=lambda cmd: starts.append(cmd) or 0,
             repo_id_lookup=lambda host, _repo: 'id-%s' % host,
-            pick_fn=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'sonnet', 'eligible': True}},
+            pick_fn=lambda _role, **_kw: {'selected': {'provider': 'antigravity', 'model': 'gemini-m', 'eligible': True}},
         )
         return starts, log
 
     def test_antigravity_skips_the_marked_host_and_starts_on_the_free_one(self):
-        starts, log = self.run_scan([issue(1, ['ready-for-agent'], body=self.BRIEF)], ['hostb'])
+        # Non-builder role:qa picks antigravity before placement and skips the host signed out of agy.
+        starts, log = self.run_scan([issue(1, ['ready-for-agent', 'role:qa'], body=self.BRIEF)], ['hostb'])
         self.assertEqual(len(starts), 1, log)
         self.assertEqual(starts[0][starts[0].index('--on') + 1], 'hostc')
         self.assertEqual(starts[0][starts[0].index('--agent') + 1], 'antigravity')
         self.assertIn('issue_scan_agy_hostb', log)
 
     def test_a_later_non_agy_issue_still_starts_when_every_host_is_signed_out(self):
+        # When every host is signed out of agy, the antigravity role:qa issue defers while the builder still starts
+        # on hostb (worker-startup.sh picks a non-antigravity provider after placement, #2374).
         starts, log = self.run_scan([
-            issue(1, ['ready-for-agent'], body=self.BRIEF, created='2026-01-01T00:00:00Z'),
+            issue(1, ['ready-for-agent', 'role:qa'], body=self.BRIEF, created='2026-01-01T00:00:00Z'),
             issue(2, ['ready-for-agent', 'size:S'], body=self.BRIEF, created='2026-01-02T00:00:00Z'),
         ], ['hostb', 'hostc'])
         self.assertIn('issue_deferred=1:agy_signin', log)
         self.assertEqual(len(starts), 1, log)
-        self.assertEqual(starts[0][starts[0].index('--agent') + 1], 'claude')
+        self.assertNotIn('--agent', starts[0])
+        self.assertIn('--bounded', starts[0])
         self.assertEqual(starts[0][starts[0].index('--on') + 1], 'hostb')
 
 

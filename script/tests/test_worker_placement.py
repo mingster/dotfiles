@@ -158,5 +158,75 @@ class RepoPathMapping(unittest.TestCase):
                 os.chdir(old_cwd)
 
 
+class ProviderHostFiltering(unittest.TestCase):
+    """#2374: worker-placement.py filters grok_hosts and copilot_hosts consistently with usage-gate.py."""
+
+    def _run_pick(self, pull_data, agent=None, local_host='host-primary', loads=None):
+        import json
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sensor = tmp_path / 'load.sh'
+            sensor.write_text(
+                '#!/usr/bin/env bash\n' + (loads or (
+                    'printf "host-primary cores=8 load=4.0 4.0 4.0\\n"\n'
+                    'printf "host-a cores=8 load=0.5 0.5 0.5\\n"\n'
+                    'printf "host-b cores=8 load=1.0 1.0 1.0\\n"\n'
+                ))
+            )
+            pull = tmp_path / 'fleet-pull.json'
+            if pull_data is not None:
+                pull.write_text(json.dumps(pull_data))
+            cfg = {
+                'host_caps': {'host-primary': 4, 'host-a': 4, 'host-b': 4},
+                'host_load_ceilings': {'host-primary': 12, 'host-a': 12, 'host-b': 12},
+                'worker_placement': {
+                    'order': ['host-primary', 'host-a', 'host-b'],
+                    'load_sensor': str(sensor),
+                    'recent_file': str(tmp_path / 'recent.json'),
+                    'repos': {},
+                },
+            }
+            if local_host is not None:
+                cfg['local_host'] = local_host
+            env = {'FLEET_PULL_CONFIG': str(pull), 'WORKER_PLACEMENT_COUNT_WORKERS': '0'}
+            with mock.patch.dict(os.environ, env):
+                return wp.pick_host(cfg, None, agent=agent)
+
+    def test_copilot_only_places_on_copilot_hosts(self):
+        # host-a has lower load than host-b, but only host-b is in copilot_hosts.
+        res = self._run_pick({'copilot_hosts': ['Host-B']}, agent='copilot')
+        self.assertTrue(res.get('ok'), res)
+        self.assertEqual(res.get('host'), 'host-b')
+
+    def test_copilot_fails_closed_when_missing_empty_or_unmatched(self):
+        for pull in (None, {}, {'copilot_hosts': []}, {'copilot_hosts': ['other-host']}):
+            with self.subTest(pull=pull):
+                res = self._run_pick(pull, agent='copilot')
+                self.assertFalse(res.get('ok'), res)
+                self.assertIn('copilot_hosts', res.get('reason', ''))
+
+    def test_grok_places_only_on_grok_hosts_and_refuses_without_local_when_empty(self):
+        res = self._run_pick({'grok_hosts': ['Host-B']}, agent='grok')
+        self.assertTrue(res.get('ok'), res)
+        self.assertEqual(res.get('host'), 'host-b')
+
+        res_no_local = self._run_pick({'grok_hosts': []}, agent='grok', local_host=None)
+        self.assertFalse(res_no_local.get('ok'), res_no_local)
+        self.assertIn('grok_hosts', res_no_local.get('reason', ''))
+
+    def test_builder_with_no_agent_places_on_non_grok_host_so_startup_picks_fallback(self):
+        # host-primary is over ceiling and is the only grok host; host-a (not in grok_hosts) still wins placement.
+        loads = (
+            'printf "host-primary cores=8 load=15.0 15.0 15.0\\n"\n'
+            'printf "host-a cores=8 load=0.5 0.5 0.5\\n"\n'
+        )
+        res = self._run_pick({'grok_hosts': ['host-primary']}, agent=None, loads=loads)
+        self.assertTrue(res.get('ok'), res)
+        self.assertEqual(res.get('host'), 'host-a')
+
+
 if __name__ == '__main__':
     unittest.main()

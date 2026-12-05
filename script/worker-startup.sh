@@ -5,17 +5,18 @@
 #   worker-startup.sh --host-check
 #   worker-startup.sh --pick-host-only --spec FILE
 #   worker-startup.sh --close-after-fails --repo owner/name --pr N --comment-file FILE
-#   worker-startup.sh --run ID --spec FILE --title TEXT --agent NAME --model ID [--from HANDLE] [--on ENV]
-#         [--route-override REASON] [--sensitive] [--allow-delivered REASON] [--allow-overlap REASON] [--skip-dotfiles-first REASON]
-#         [--force-over-cap REASON]
+#   worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV]
+#         [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER]
+#         [--allow-delivered REASON] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON]
 #         (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF])
 # --title must be "#<issue>|<role>" (for example "#123|qa-sdet"; a verifier uses its PR number), else exit 2.
 # After start the title is also set on the worker terminal and pane.
 # An --agent copilot start first adds its worktree path to trustedFolders in ~/.copilot/config.json on the execution host (copilot-trust.sh, #2279),
 # then presses Enter when the brief sits unsent as "[Paste #N - M lines]" and prints one "copilot-submit:" result line on stderr (submit_copilot_paste, #2299).
-# A fullstack-dev or light-tier title ("#<issue>|<role>") started on an agent other than the one usage-gate.py pick
-# returns is refused (builder order: antigravity, grok, claude; --sensitive puts claude first: payments, wallet, ledger,
-# sign-in and permissions, database schema, or a unit antigravity failed twice; #2131). No pick agent line lets the start through.
+# For a builder title ("#<issue>|<role>") without --route-override, worker-startup.sh is the single caller of
+# usage-gate.py pick and runs it once after placement with --host <placed host> and forwarded task-fit flags
+# (--bounded, --no-ui, --sensitive, --avoid-family, --avoid-provider, --tier; #2374). Omitting --agent/--model lets
+# worker-startup.sh adopt the picked pair; passing an explicit --agent/--model that disagrees with the pick is refused.
 # --on ENV over its load limit, or naming the coordinator host past its workload budget (5 small jobs or 1 heavy job,
 # never both), exits 4 unless --force-host REASON is given.
 # A fullstack-dev brief whose issue (the "#<n>|" title number) a merged PR already closed (Closes, Fixes, Resolves)
@@ -559,7 +560,7 @@ with_refs_line() { # <spec_file> <title>
 }
 
 usage_run() {
-  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT --agent NAME --model ID [--from HANDLE] [--on ENV [--force-host REASON]] [--route-override REASON] [--sensitive] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON]" >&2
+  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV [--force-host REASON]] [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON]" >&2
   echo "          (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF])" >&2
   echo "       worker-startup.sh --run ID --task ID --retry-of DISPATCH_ID --worktree SELECTOR --agent NAME --from HANDLE [--model ID]" >&2
   exit 2
@@ -714,6 +715,15 @@ bind_placed_claim() { # <worker-start json>
   [ -n "$dispatch" ] || return 0
   "$python3" "$here/worker-placement.py" bind --claim "$WORKER_STARTUP_PLACED_CLAIM" --dispatch "$dispatch" \
     ${WORKER_STARTUP_PLACED_CFG:+--config "$WORKER_STARTUP_PLACED_CFG"} >/dev/null 2>&1 || true
+}
+
+unrecord_placed_claim() { # drop the recent-start claim if placement recorded one
+  [ -n "${WORKER_STARTUP_PLACED_HOST:-}" ] || return 0
+  "$python3" "$here/worker-placement.py" unrecord --host "$WORKER_STARTUP_PLACED_HOST" \
+    ${WORKER_STARTUP_PLACED_CLAIM:+--claim "$WORKER_STARTUP_PLACED_CLAIM"} \
+    ${WORKER_STARTUP_PLACED_CFG:+--config "$WORKER_STARTUP_PLACED_CFG"} >/dev/null 2>&1 || true
+  WORKER_STARTUP_PLACED_HOST=
+  WORKER_STARTUP_PLACED_CLAIM=
 }
 
 # The start line of the worker duration log (#1978). title and agent come from run_mode. Never fails a start.
@@ -932,6 +942,7 @@ agy_host_rule() { # before|after <host> <spec_file> <title>
   if [ "$phase" = before ]; then
     if is_verifier_start "$spec_file" "$title"; then
       echo "agy-signin: refused: $host is not signed in to agy, and a verifier never swaps to claude" >&2
+      unrecord_placed_claim
       exit 4
     fi
     echo "agy-signin: host=$host is agy-unavailable, using claude"
@@ -1247,43 +1258,88 @@ builder_is_complex() { # <role> <spec_file> <title>
   gh issue view "$num" ${repo:+-R "$repo"} --json labels --jq '.labels[].name' 2>/dev/null | grep -qx 'size:L'
 }
 
-enforce_builder_provider() { # <title> <agent> <model> <override> <spec_file> <sensitive> <environment>
-  local title=$1 agent=$2 model=$3 override=$4 spec_file=$5 sensitive=${6:-} environment=${7:-} pick_host=() role kind pick_py pick_out pick_err flags strong='' want_agent want_model
+# Single-point builder provider pick, run once after placement with --host <placed host> (#2374).
+# Reads and (when --agent was omitted) updates run_mode's agent, model and spec variables.
+resolve_builder_provider() { # <placed_host> <agy_swapped>
+  local placed_host=$1 agy_swapped=${2:-} role pick_role kind pick_py pick_out pick_err flags strong='' want_agent want_model
+  local effective_avoid_provider=$avoid_provider effective_bounded=$bounded pick_args=() pick_ec=0
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
   [ "$role" = qa-sdet ] && return 0 # a verifier start never edits the issue labels (#1271)
-  kind=$(role_class "$role") || die "cannot classify role $role"
+  kind=$(role_class "$role") || { unrecord_placed_claim; die "cannot classify role $role"; }
   [ "$kind" = builder ] || return 0
-  if builder_is_complex "$role" "$spec_file" "$title"; then
+  if [ "$tier" = strong ] || builder_is_complex "$role" "$spec" "$title"; then
     strong=1
   fi
-  if [ -n "$override" ]; then
-    log_route_override "$role" "$agent" "$override"
+  if [ -n "$route_override" ]; then
+    log_route_override "$role" "$agent" "$route_override"
     return 0
+  fi
+  # usage-gate.py's is_builder_role recognizes fullstack-dev*, not the legacy "builder" title alias.
+  pick_role=$role
+  [ "$pick_role" != builder ] || pick_role=fullstack-dev
+  # On a host signed out of agy (or after an agy swap), exclude antigravity in the single pick call.
+  if [ -z "$effective_avoid_provider" ] && { [ -n "$agy_swapped" ] || { [ -z "$agent" ] && [ -n "$placed_host" ] && ! agy_usable "$placed_host"; }; }; then
+    effective_avoid_provider=antigravity
+  fi
+  # When auto-picking on a remote host and fleet pull config omits grok_hosts, require_grok_host fails closed
+  # while usage-gate.py treats absent grok_hosts as unrestricted; exclude grok here so pick falls back cleanly.
+  if [ -z "$agent" ] && [ -n "$environment" ] && [ -n "$effective_bounded" ] && ! fleet_pull_has_grok_hosts; then
+    if [ -z "$effective_avoid_provider" ]; then
+      effective_avoid_provider=grok
+    else
+      effective_bounded=
+    fi
   fi
   pick_py=${USAGE_GATE_PICK:-${USAGE_GATE_CLI:-$here/usage-gate.py}}
   pick_err="$state_dir/pick-route.err"
-  # pick reads the same host's workers as the check does (#2136).
-  ! is_other_host "$environment" || pick_host=(--host "$environment")
-  pick_out=$("$python3" "$pick_py" pick --role "$role" ${strong:+--tier strong} ${sensitive:+--sensitive} ${pick_host[@]+"${pick_host[@]}"} 2>"$pick_err" || true)
+  pick_args=(pick --role "$pick_role")
+  [ -z "$strong" ] || pick_args+=(--tier strong)
+  [ -z "$sensitive" ] || pick_args+=(--sensitive)
+  [ -z "$effective_bounded" ] || pick_args+=(--bounded)
+  [ -z "$no_ui" ] || pick_args+=(--no-ui)
+  [ -z "$avoid_family" ] || pick_args+=(--avoid-family "$avoid_family")
+  [ -z "$effective_avoid_provider" ] || pick_args+=(--avoid-provider "$effective_avoid_provider")
+  [ -z "$placed_host" ] || pick_args+=(--host "$placed_host")
+  [ "${FLEET_WATCH:-}" != 1 ] || pick_args+=(--auto)
+  pick_out=$("$python3" "$pick_py" "${pick_args[@]}" 2>"$pick_err") || pick_ec=$?
   flags=$(printf '%s\n' "$pick_out" | awk '/^--agent /{line=$0} END{print line}')
+  want_agent=$(printf '%s\n' "$flags" | awk '{for (i = 1; i < NF; i++) if ($i == "--agent") print $(i + 1)}')
+  want_model=$(printf '%s\n' "$flags" | awk '{for (i = 1; i < NF; i++) if ($i == "--model") print $(i + 1)}')
+  if [ -z "$agent" ]; then
+    if [ -z "$want_agent" ] || [ -z "$want_model" ]; then
+      echo "worker-startup: no builder provider available on ${placed_host:-local} (pick exit $pick_ec)" >&2
+      [ ! -s "$pick_err" ] || cat "$pick_err" >&2
+      unrecord_placed_claim
+      exit 3
+    fi
+    agent=$want_agent
+    model=$want_model
+    spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model")
+    return 0
+  fi
   if [ -n "$strong" ]; then
-    want_agent=$(printf '%s\n' "$flags" | awk '{for (i = 1; i < NF; i++) if ($i == "--agent") print $(i + 1)}')
-    want_model=$(printf '%s\n' "$flags" | awk '{for (i = 1; i < NF; i++) if ($i == "--model") print $(i + 1)}')
     [ -n "$want_model" ] || return 0 # no Strong model is available, so the start keeps its tier
     if [ "$agent" = "$want_agent" ]; then
       case "$model" in *"$want_model"*) return 0 ;; esac
     fi
     echo "worker-startup: refused complex (size:L) $role on $agent $model while the Strong pick is allowed: $flags; pass --route-override REASON to keep it" >&2
     [ ! -s "$pick_err" ] || cat "$pick_err" >&2
+    unrecord_placed_claim
     exit 1
   fi
-  want_agent=$(printf '%s\n' "$flags" | awk '{for (i = 1; i < NF; i++) if ($i == "--agent") print $(i + 1)}')
   [ -n "$want_agent" ] || return 0 # gate error or queue: the start goes through
   [ "$agent" != "$want_agent" ] || return 0
   echo "worker-startup: refused $role on $agent while the pick is $want_agent: $flags; pass --sensitive for a sensitive unit or --route-override REASON to keep it" >&2
   [ ! -s "$pick_err" ] || cat "$pick_err" >&2
+  unrecord_placed_claim
   exit 1
+}
+
+fleet_pull_has_grok_hosts() { # exit 0 when fleet pull config exists and defines a grok_hosts array
+  local cfg
+  cfg=$(resolve_fleet_pull_config)
+  [ -f "$cfg" ] && jq -e '(.grok_hosts | type) == "array"' "$cfg" >/dev/null 2>&1
 }
 
 # A grok start --on a host runs only where the fleet config lists the Grok CLI under grok_hosts.
@@ -1293,7 +1349,7 @@ require_grok_host() { # <environment>
   cfg=$(resolve_fleet_pull_config)
   want=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
   [ -f "$cfg" ] && jq -e --arg h "$want" '(.grok_hosts // []) | map(ascii_downcase) | index($h)' "$cfg" >/dev/null 2>&1 \
-    || die "refused: $1 has no grok CLI (list it under grok_hosts in $cfg)"
+    || { unrecord_placed_claim; die "refused: $1 has no grok CLI (list it under grok_hosts in $cfg)"; }
 }
 
 # owner/repo of the repo a start works in: its worktree or its --repo selector (id:, path:, a path or owner/repo). Empty when unknown.
@@ -1538,10 +1594,11 @@ warn_live_verifier() { # <spec_file> <title> <name> <run> <allow_reason>
 run_mode() {
   local run='' spec='' title='' agent='' model='' environment='' from=${ORCA_TERMINAL_HANDLE:-}
   local wt='' worktree_sel='' name='' repo='' base='' task='' retry_of='' route_override='' sensitive='' start_out=''
+  local bounded='' no_ui='' avoid_family='' avoid_provider='' tier=''
   local explicit_on=0 force_host='' on_raw='' allow_delivered='' allow_overlap='' skip_dotfiles='' force_over_cap=''
   while [ $# -gt 0 ]; do
     case "$1" in
-      --run|--spec|--title|--agent|--model|--from|--on|--worktree-path|--worktree|--name|--repo|--base-branch|--task|--retry-of|--route-override|--force-host|--allow-delivered|--allow-overlap|--skip-dotfiles-first|--force-over-cap)
+      --run|--spec|--title|--agent|--model|--from|--on|--worktree-path|--worktree|--name|--repo|--base-branch|--task|--retry-of|--route-override|--force-host|--allow-delivered|--allow-overlap|--skip-dotfiles-first|--force-over-cap|--avoid-family|--avoid-provider|--tier)
         [ $# -ge 2 ] || usage_run
         case "$1" in
           --run) run=$2 ;;
@@ -1564,9 +1621,14 @@ run_mode() {
           --allow-delivered) allow_delivered=$2; [ -n "$allow_delivered" ] || die "allow-delivered needs a reason" ;;
           --skip-dotfiles-first) skip_dotfiles=$2; [ -n "$skip_dotfiles" ] || die "skip-dotfiles-first needs a reason" ;;
           --force-over-cap) force_over_cap=$2; [ -n "$force_over_cap" ] || die "force-over-cap needs a reason" ;;
+          --avoid-family) avoid_family=$2 ;;
+          --avoid-provider) avoid_provider=$2 ;;
+          --tier) tier=$2 ;;
         esac
         shift 2 ;;
       --sensitive) sensitive=1; shift ;;
+      --bounded) bounded=1; shift ;;
+      --no-ui) no_ui=1; shift ;;
       *) usage_run ;;
     esac
   done
@@ -1616,10 +1678,21 @@ run_mode() {
       --worktree "$worktree_sel" --agent "$agent" --from "$from" --model "$model" || exit $?
     return 0
   fi
-  [ -n "$run" ] && [ -n "$spec" ] && [ -n "$title" ] && [ -n "$agent" ] && [ -n "$model" ] || usage_run
+  [ -n "$run" ] && [ -n "$spec" ] && [ -n "$title" ] || usage_run
   require_title_form "$title" "$spec"
   [ -f "$spec" ] || die "spec file not found: $spec"
   [ -n "$(tr -d '[:space:]' <"$spec" || true)" ] || die "spec file is empty: $spec"
+  local start_role start_kind start_is_builder=0
+  start_role=$(role_from_title "$title" || true)
+  if [ -n "$start_role" ] && [ "$start_role" != qa-sdet ]; then
+    start_kind=$(role_class "$start_role") || die "cannot classify role $start_role"
+    [ "$start_kind" != builder ] || start_is_builder=1
+  fi
+  if [ "$start_is_builder" != 1 ] || [ -n "$route_override" ]; then
+    [ -n "$agent" ] && [ -n "$model" ] || usage_run
+  elif { [ -n "$agent" ] && [ -z "$model" ]; } || { [ -z "$agent" ] && [ -n "$model" ]; }; then
+    usage_run
+  fi
   local lint_out lint_dir dispatch_log orig_spec=$spec
   refuse_merged_backlog_line "$spec" "$title"
   refuse_delivered_issue "$spec" "$title" "$allow_delivered" "$repo" "$wt"
@@ -1643,7 +1716,6 @@ run_mode() {
   lint_out=$(bash "$here/brief-lint.sh" "$spec" "$lint_dir" 2>&1) || die "$lint_out"
   [ -z "$lint_out" ] || printf '%s\n' "$lint_out" >&2
   [ -n "$from" ] || die "need --from or ORCA_TERMINAL_HANDLE"
-  enforce_builder_provider "$title" "$agent" "$model" "$route_override" "$spec" "$sensitive" "$environment"
 
   # A merge worker reads the local Orca run list, so it runs on the coordinator host, never on an overflow host.
   local merge_worker=''
@@ -1698,16 +1770,21 @@ run_mode() {
     fi
   fi
 
+  local agy_swapped=''
   if [ "$explicit_on" != 1 ] && [ -z "$environment" ] && [ -z "$wt" ] && [ -z "$merge_worker" ]; then
     apply_worker_placement "$spec" "$repo" --record "$agent"
     if [ -n "${WORKER_STARTUP_PLACED_NO_AGY:-}" ]; then
       # No eligible host is signed in to agy: a verifier exits 4, any other start swaps and picks again (#1966).
       agy_host_rule before all "$orig_spec" "$title"
+      agy_swapped=1
       spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model")
       apply_worker_placement "$spec" "$repo" --record "$agent"
     fi
     [ -n "${WORKER_STARTUP_PLACED_ENV:-}" ] && environment=$WORKER_STARTUP_PLACED_ENV
   fi
+
+  local placed_host=${environment:-${WORKER_STARTUP_PLACED_HOST:-${on_raw:-$(this_host_name)}}}
+  resolve_builder_provider "$placed_host" "$agy_swapped"
 
   # A host marked agy-unavailable (signed out): --on, a --force-host reason or a local start (#1240, #1966).
   if [ "$agent" = antigravity ] && ! agy_usable "$(agy_host_label "$environment")"; then
@@ -1726,7 +1803,7 @@ run_mode() {
   [ "$agent" != grok ] || require_grok_host "$environment"
 
   usage_gate_check "$agent" "$model" "$title" "$environment" \
-    || { echo "worker-startup: refused by the usage gate" >&2; exit 3; }
+    || { unrecord_placed_claim; echo "worker-startup: refused by the usage gate" >&2; exit 3; }
 
   # Dispatch point for team-audit-metrics.ts stage times (issue<TAB>dispatched_at<TAB>owner/repo<TAB>role, #1839); never blocks
   # a start. Older files keep their 3 column header and rows; readers take both.
@@ -1861,11 +1938,7 @@ run_mode() {
   # A failed start removes the worktree this run created, so a retry does not leave a -2, -3 copy behind.
   start_failed() { # <exit code> [last stderr line]
     local ec=$1 last=${2:-} rm_args
-    if [ -n "${WORKER_STARTUP_PLACED_HOST:-}" ]; then
-      "$python3" "$here/worker-placement.py" unrecord --host "$WORKER_STARTUP_PLACED_HOST" \
-        ${WORKER_STARTUP_PLACED_CLAIM:+--claim "$WORKER_STARTUP_PLACED_CLAIM"} \
-        ${WORKER_STARTUP_PLACED_CFG:+--config "$WORKER_STARTUP_PLACED_CFG"} >/dev/null 2>&1 || true
-    fi
+    unrecord_placed_claim
     if [ "$created_wt" = 1 ]; then
       rm_args=(worktree rm --worktree "path:$wt" --force)
       [ -z "$environment" ] || rm_args+=(--environment "$environment")

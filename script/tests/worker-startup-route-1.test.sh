@@ -38,7 +38,7 @@ grep -Fq 'fullstack-dev --sensitive' "$tmp/pick-stub.log" && ok || bad "pick sho
 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium --on RemoteBox
 grep -Fq 'host=RemoteBox' "$tmp/pick-stub.log" && ok || bad "a builder start --on a host should pick with that host ($(cat "$tmp/pick-stub.log") $(cat "$tmp/route.err"))"
 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
-grep -Fq 'host=' "$tmp/pick-stub.log" && bad "a start on this host must not pass --host to pick" || ok
+grep -Fq 'host=host-primary' "$tmp/pick-stub.log" && ok || bad "a placed builder start should pass --host <placed host> to pick ($(cat "$tmp/pick-stub.log"))"
 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium --sensitive
 [ "$route_ec" = 0 ] && ok || bad "sensitive claude start passes when the pick is claude (ec=$route_ec) $(cat "$tmp/route.err")"
 grep -Fq 'fullstack-dev --sensitive' "$tmp/pick-stub.log" && ok || bad "sensitive start should pass --sensitive to pick ($(cat "$tmp/pick-stub.log"))"
@@ -289,7 +289,7 @@ EOS
 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-strong" claude sonnet
 [ "$route_ec" -ne 0 ] && ok || bad "fullstack-dev-strong on sonnet should be refused while opus is allowed (ec=$route_ec)"
 grep -Fq -- '--agent claude --model opus --effort high' "$tmp/route.err" && ok || bad "strong refusal should print the Strong pick ($(cat "$tmp/route.err"))"
-grep -Fxq 'fullstack-dev-strong strong' "$tmp/pick-stub.log" && ok || bad "strong start should pick with --tier strong ($(cat "$tmp/pick-stub.log"))"
+grep -Eq '^fullstack-dev-strong strong( |$)' "$tmp/pick-stub.log" && ok || bad "strong start should pick with --tier strong ($(cat "$tmp/pick-stub.log"))"
 grep -q 'worker-start' "$tmp/orca-route.log" && bad "refused strong start must not reach worker-start" || ok
 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-strong" claude opus
 [ "$route_ec" = 0 ] && ok || bad "fullstack-dev-strong on opus should start (ec=$route_ec) $(cat "$tmp/route.err")"
@@ -312,7 +312,7 @@ GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-small" 
 [ "$route_ec" -ne 0 ] && ok || bad "a size:L issue on a Light start should be refused (ec=$route_ec)"
 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet
 [ "$route_ec" = 0 ] && ok || bad "a simple issue keeps sonnet (ec=$route_ec) $(cat "$tmp/route.err")"
-grep -q ' strong$' "$tmp/pick-stub.log" && bad "a simple issue must not ask for the Strong pick" || ok
+grep -Eq ' strong( |$)' "$tmp/pick-stub.log" && bad "a simple issue must not ask for the Strong pick" || ok
 GH_STUB_FAIL=1 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet
 [ "$route_ec" = 0 ] && ok || bad "a failed size lookup must not block the start (ec=$route_ec) $(cat "$tmp/route.err")"
 

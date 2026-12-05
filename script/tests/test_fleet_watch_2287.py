@@ -43,7 +43,9 @@ class SensitiveStarts(unittest.TestCase):
             plain = fw.build_rework_start_command(cfg, REPO, pr('Fix the payments ledger'))
             picked = fw.build_rework_start_command(
                 cfg, REPO, pr('Fix the payments ledger'), None, ('claude', 'claude-sonnet-5-5-medium', ''))
-        self.assertEqual(plain[plain.index('--agent') + 1], 'antigravity')
+        self.assertNotIn('--agent', plain)
+        self.assertNotIn('--model', plain)
+        self.assertIn('--sensitive', plain)
         self.assertEqual(picked[picked.index('--agent') + 1], 'claude')
         self.assertEqual(picked[picked.index('--model') + 1], 'claude-sonnet-5-5-medium')
         self.assertNotIn('--route-override', picked)

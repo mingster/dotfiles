@@ -25,13 +25,15 @@ class AgentFallback(unittest.TestCase):
                                'role': 'fullstack-dev', **scan}}
 
     def test_issue_start_falls_back_to_claude(self):
+        # Builder starts omit --agent so worker-startup.sh picks once after placement (#2374).
         command = fw.build_issue_start_command(self.config(), REPO, {'number': 4, 'body': 'x'})
-        self.assertEqual(arg(command, '--agent'), 'claude')
+        self.assertNotIn('--agent', command)
 
     def test_rework_start_falls_back_to_claude(self):
+        # Builder rework omits --agent so worker-startup.sh picks once after placement (#2374).
         pr = {'number': 4, 'headRefOid': 'a' * 40, 'comments': []}
         command = fw.build_rework_start_command(self.config(), REPO, pr)
-        self.assertEqual(arg(command, '--agent'), 'claude')
+        self.assertNotIn('--agent', command)
 
     def test_sweep_falls_back_to_claude(self):
         command = fw.build_backlog_sweep_command(self.config(), REPO, 'architect-pm')
