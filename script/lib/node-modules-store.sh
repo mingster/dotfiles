@@ -5,7 +5,9 @@
 # lockfile hash plus the Prisma schema hash), building the entry once under a per key lock. The clone carries a
 # .node-modules-store-key stamp. A missing node_modules, a symbolic link, or a clone of another key is (re)cloned, the
 # old clone moving into <store>/retired/; a real folder with no stamp stays unless --relink-real, which also moves it
-# there (never deletes it). After a new clone the project's own postinstall runs in the package dir.
+# there. A retired/ entry is kept for 7 days, then the weekly cleanup prunes it. After a new clone the project's own
+# postinstall runs in the package dir.
+# nm_store_prune [--dry-run|--apply] (default dry run) is that cleanup (#2386), called by weekly-cache-clean.sh.
 # Store root: NODE_MODULES_STORE, default ~/.node-modules-store. An entry is <store>/<project>/<key>/, a copy of the
 # project's files with node_modules beside them, so links the postinstall writes inside node_modules resolve there.
 # Plain bash 3.2: the remote heavy check sends this file's text to the remote host ahead of its own script.
@@ -215,4 +217,116 @@ nm_store_link() { # [--relink-real] <package dir>
   nm_store_exclude "$dir" || return 1
   # A failed postinstall removes the clone it just made (never the entry), so the next run clones and tries again.
   nm_store_postinstall "$dir" || { rm -rf "$nm"; return 1; }
+}
+
+# Pruning (#2386). The store must sit strictly under $HOME with no link from $HOME down to it.
+
+nm_store_prune_link() { # <path under $HOME>: prints the first link among $HOME, each folder on the way down and the path
+  local cur=$HOME rel=${1#"$HOME"/}
+  while :; do
+    [ ! -L "$cur" ] || { printf '%s\n' "$cur"; return 0; }
+    [ -n "$rel" ] || return 1
+    cur=$cur/${rel%%/*}
+    case "$rel" in */*) rel=${rel#*/} ;; *) rel= ;; esac
+  done
+}
+
+nm_store_older() { # <path> <minutes>: its own mtime is more than that many minutes ago
+  [ -n "$(find "$1" -maxdepth 0 -mmin "+$2" 2>/dev/null)" ]
+}
+
+# A lock is stale only when it is over 60 minutes old and its recorded pid is missing or dead. Any other lock, a link
+# included, protects its key.
+nm_store_lock_active() { # <lock dir>
+  local pid
+  [ -e "$1" ] || [ -L "$1" ] || return 1
+  if [ -L "$1" ] || ! nm_store_older "$1" 60; then return 0; fi
+  pid=$(cat "$1/pid" 2>/dev/null) || pid=
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$pid" 2>/dev/null
+}
+
+nm_store_prune_refuse() { # <path>: 0 and a message when it is a link
+  [ -L "$1" ] || return 1
+  echo "Skip node-modules-store: $1 is a link"
+}
+
+# <dry: 0|1> <path> [aside path]: removes one checked entry. With an aside path the entry is first renamed there, so an
+# interrupted delete never leaves a partial entry under a key name; a leftover is an old .tmp- folder for the next run.
+nm_store_prune_rm() {
+  local target=$2
+  if [ "$1" = 1 ]; then echo "would remove $2 ($(du -sk "$2" 2>/dev/null | cut -f1) KB)"; return 0; fi
+  echo "remove $2"
+  if [ -n "${3:-}" ]; then mv "$2" "$3" || { echo "could not remove $2"; return 1; }; target=$3; fi
+  [ ! -d "$target" ] || chmod -R u+w "$target" 2>/dev/null
+  rm -rf -- "$target"
+  [ ! -e "$target" ] || { echo "could not remove $target"; return 1; }
+}
+
+nm_store_prune_project() { # <dry: 0|1> <project store dir>: 0 done, 1 a removal failed, 2 a link was refused
+  local dry=$1 dir=$2 path name key kept=0 failed=0 refused=0
+  for path in "$dir"/.tmp-*; do
+    [ -e "$path" ] || [ -L "$path" ] || continue
+    if nm_store_prune_refuse "$path"; then refused=1; continue; fi
+    name=${path##*/}; key=${name#.tmp-}; key=${key%%.*}
+    case "$name" in *.log) [ -f "$path" ] || [ -d "$path" ] || continue ;; *) [ -d "$path" ] || continue ;; esac
+    nm_store_older "$path" 60 || continue
+    nm_store_lock_active "$dir/.lock-$key" && continue
+    nm_store_prune_rm "$dry" "$path" || failed=1
+  done
+  # Keys, newest first. Only a real folder named like a key (nm_store_key) counts or is ever removed.
+  while IFS= read -r name; do
+    [[ $name =~ ^[0-9a-f]{24}$ ]] || continue
+    path=$dir/$name
+    if nm_store_prune_refuse "$path"; then refused=1; continue; fi
+    [ -d "$path" ] || continue
+    if [ "$kept" -lt 2 ]; then kept=$((kept + 1)); continue; fi
+    nm_store_lock_active "$dir/.lock-$name" && continue
+    nm_store_prune_rm "$dry" "$path" "$dir/.tmp-$name.prune$$" || failed=1
+  done < <(ls -t "$dir" 2>/dev/null)
+  for path in "$dir"/.lock-*; do
+    [ -e "$path" ] || [ -L "$path" ] || continue
+    if nm_store_prune_refuse "$path"; then refused=1; continue; fi
+    [ -d "$path" ] || continue
+    nm_store_lock_active "$path" && continue
+    nm_store_prune_rm "$dry" "$path" || failed=1
+  done
+  [ "$failed" = 0 ] || return 1
+  [ "$refused" = 0 ] || return 2
+}
+
+nm_store_prune() { # [--dry-run|--apply]: 0 done, 1 a removal failed, 2 something was refused, 64 bad argument
+  local dry=1 root link path entry rc failed=0 refused=0
+  case "${1:-}" in
+    ''|--dry-run) ;;
+    --apply) dry=0 ;;
+    *) echo 'Usage: nm_store_prune [--dry-run|--apply]' >&2; return 64 ;;
+  esac
+  root=$(nm_store_root); root=${root%/}
+  [ -e "$root" ] || [ -L "$root" ] || return 0
+  case "$root/" in
+    */../*|*/./*|*//*) echo "Skip node-modules-store: $root is not a plain path"; return 2 ;;
+    "${HOME%/}"/?*) ;;
+    *) echo "Skip node-modules-store: $root is not under $HOME"; return 2 ;;
+  esac
+  if link=$(nm_store_prune_link "$root"); then echo "Skip node-modules-store: $link is a link"; return 2; fi
+  [ -d "$root" ] || return 0
+  for path in "$root"/* "$root"/.[!.]*; do
+    [ -e "$path" ] || [ -L "$path" ] || continue
+    if nm_store_prune_refuse "$path"; then refused=1; continue; fi
+    [ -d "$path" ] || continue
+    if [ "$path" = "$root/retired" ]; then
+      for entry in "$path"/* "$path"/.[!.]*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        if nm_store_prune_refuse "$entry"; then refused=1; continue; fi
+        nm_store_older "$entry" $((7 * 24 * 60)) || continue
+        nm_store_prune_rm "$dry" "$entry" || failed=1
+      done
+    else
+      rc=0; nm_store_prune_project "$dry" "$path" || rc=$?
+      case "$rc" in 0) ;; 2) refused=1 ;; *) failed=1 ;; esac
+    fi
+  done
+  [ "$failed" = 0 ] || return 1
+  [ "$refused" = 0 ] || return 2
 }

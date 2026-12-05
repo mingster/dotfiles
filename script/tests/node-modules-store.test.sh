@@ -218,5 +218,86 @@ grep -q 'could not write the stamp' "$tmp/stamp.err" && ok || bad "the failed st
 mkdir "$tmp/nolock"; echo '{}' > "$tmp/nolock/package.json"
 nm_store_link "$tmp/nolock" 2>/dev/null && [ ! -e "$tmp/nolock/node_modules" ] && ok || bad "no lockfile links nothing"
 
+# #2386: nm_store_prune. HOME is a temp folder, so the real store is out of reach.
+ago() { # <minutes> <path>...: set the mtime that many minutes back (BSD date, else GNU date)
+  local at=$(($(date +%s) - $1 * 60)) stamp
+  stamp=$(date -r "$at" +%Y%m%d%H%M.%S 2>/dev/null) || stamp=$(date -d "@$at" +%Y%m%d%H%M.%S)
+  shift; touch -h -t "$stamp" "$@"
+}
+k1=111111111111111111111111 k2=222222222222222222222222 k3=333333333333333333333333 k4=444444444444444444444444
+k5=555555555555555555555555 k6=666666666666666666666666
+ph="$tmp/ph"; ps="$ph/store"; p="$ps/proj"
+sleep 600 & live=$!
+fixture() {
+  chmod -R u+w "$ph" 2>/dev/null; rm -rf "$ph"
+  mkdir -p "$p" "$ps/retired/old/node_modules/pkg" "$ps/retired/recent/node_modules" "$ps/empty" "$ps/.dotproj"
+  local k
+  for k in $k1 $k2 $k3 $k4 $k5; do mkdir -p "$p/$k/node_modules/pkg"; echo x > "$p/$k/node_modules/pkg/index.js"; done
+  mkdir -p "$p/notakey" "$p/.tmp-$k6.old" "$p/.tmp-$k6.new" "$p/.tmp-$k5.busy" "$p/.tmp-$k6.ro/node_modules/pkg"
+  : > "$p/.tmp-$k6.old.log"; : > "$p/.tmp-$k6.new.log"; : > "$p/.tmp-$k5.busy.log"
+  mkdir "$p/.lock-$k5" "$p/.lock-dead" "$p/.lock-nopid" "$p/.lock-fresh" "$p/.lock-alive"
+  echo "$live" > "$p/.lock-$k5/pid"; echo "$live" > "$p/.lock-alive/pid"
+  echo 999999 > "$p/.lock-dead/pid"; echo 999999 > "$p/.lock-fresh/pid"
+  chmod -R a-w "$p/$k3/node_modules" "$p/.tmp-$k6.ro/node_modules" "$ps/retired/old/node_modules"
+  ago 100 "$p/$k1"; ago 200 "$p/$k2"; ago 300 "$p/$k3"; ago 400 "$p/$k4"; ago 500 "$p/$k5" "$p/notakey"
+  ago 90 "$p/.tmp-$k6.old" "$p/.tmp-$k6.old.log" "$p/.tmp-$k5.busy" "$p/.tmp-$k5.busy.log" "$p/.tmp-$k6.ro" \
+    "$p/.lock-$k5" "$p/.lock-dead" "$p/.lock-nopid" "$p/.lock-alive"
+  ago $((8 * 1440)) "$ps/retired/old"; ago $((6 * 1440)) "$ps/retired/recent"
+}
+prune() { rc=0; ( HOME=${PH:-$ph} NODE_MODULES_STORE=${PS:-$ps}; nm_store_prune "$@" ) > "$tmp/prune.out" 2>&1 || rc=$?; }
+snapshot() { find "$ph" -exec ls -ld {} + | nm_store_sum; }
+gone="$p/$k3 $p/$k4 $p/.tmp-$k6.old $p/.tmp-$k6.old.log $p/.tmp-$k6.ro $p/.lock-dead $p/.lock-nopid $ps/retired/old"
+stay="$p/$k1 $p/$k2 $p/$k5 $p/notakey $p/.tmp-$k6.new $p/.tmp-$k6.new.log $p/.tmp-$k5.busy $p/.tmp-$k5.busy.log
+  $p/.lock-$k5 $p/.lock-fresh $p/.lock-alive $ps/retired/recent"
+
+fixture; before=$(snapshot)
+for mode in --dry-run ''; do
+  prune $mode
+  [ "$rc" = 0 ] && [ "$(snapshot)" = "$before" ] && ok || bad "prune dry run (${mode:-default}) changes nothing ($rc)"
+  for f in $gone; do grep -qF "would remove $f (" "$tmp/prune.out" && ok || bad "prune dry run lists $f"; done
+  for f in $stay; do ! grep -qF "would remove $f (" "$tmp/prune.out" && ok || bad "prune dry run does not list $f"; done
+done
+prune --apply
+[ "$rc" = 0 ] && ok || { bad "prune apply exits 0 ($rc)"; cat "$tmp/prune.out"; }
+for f in $gone; do [ ! -e "$f" ] && ok || bad "prune removes $f"; done
+for f in $stay; do [ -e "$f" ] && ok || bad "prune keeps $f"; done
+[ -z "$(find "$p" -maxdepth 1 -name '.tmp-*.prune*')" ] && ok || bad "prune leaves no renamed key behind"
+kill "$live"; wait "$live" 2>/dev/null
+prune --apply
+[ ! -e "$p/$k5" ] && [ ! -e "$p/.lock-$k5" ] && [ ! -e "$p/.tmp-$k5.busy" ] && [ -d "$p/$k1" ] && [ -d "$p/$k2" ] && ok \
+  || bad "once the builder dies its old lock, temp folder and old key go"
+
+# A project with no more than two keys, empty folders and a missing store are fine.
+chmod -R u+w "$ph"; rm -rf "$ph"; mkdir -p "$ps/empty" "$ps/retired" "$ps/two/$k1" "$ps/two/$k2"
+prune --apply
+[ "$rc" = 0 ] && [ ! -s "$tmp/prune.out" ] && [ -d "$ps/two/$k1" ] && [ -d "$ps/two/$k2" ] && ok || bad "nothing to prune is quiet ($rc)"
+PS="$ph/none" prune --apply; [ "$rc" = 0 ] && ok || bad "a missing store is fine ($rc)"
+prune --bogus; [ "$rc" = 64 ] && ok || bad "an unknown argument is refused ($rc)"
+
+# Links anywhere from HOME down to the store, or at an entry: refused, and the target keeps everything.
+for at in '' /a /a/store; do
+  fixture; mkdir "$ph/a"; mv "$ps" "$ph/a/store"
+  rm -rf "$tmp/ext"; mv "$ph$at" "$tmp/ext"; ln -s "$tmp/ext" "$ph$at"
+  before=$(find "$tmp/ext" | nm_store_sum)
+  PS="$ph/a/store" prune --apply
+  [ "$rc" = 2 ] && grep -qF "$ph$at is a link" "$tmp/prune.out" && [ "$(find "$tmp/ext" | nm_store_sum)" = "$before" ] && ok \
+    || bad "a link at HOME$at is refused ($rc)"
+  rm -f "$ph$at"; chmod -R u+w "$tmp/ext"
+done
+for at in proj retired proj/$k4 proj/.tmp-$k6.old proj/.lock-dead retired/old; do
+  fixture; chmod -R u+w "$ps"; rm -rf "$tmp/ext"; mv "$ps/$at" "$tmp/ext"; ln -s "$tmp/ext" "$ps/$at"
+  mkdir -p "$tmp/ext/inside"; ago 20000 "$tmp/ext" "$ps/$at"
+  before=$(find "$tmp/ext" | nm_store_sum)
+  prune --apply
+  [ "$rc" = 2 ] && [ -L "$ps/$at" ] && [ "$(find "$tmp/ext" | nm_store_sum)" = "$before" ] && ok || bad "a linked $at is refused ($rc)"
+done
+fixture
+for bad_root in "$ph" "$ph/" "$tmp/store" "$ph/store/../store"; do
+  before=$(find "$bad_root" | nm_store_sum)
+  PS="$bad_root" prune --apply
+  [ "$rc" = 2 ] && [ "$(find "$bad_root" | nm_store_sum)" = "$before" ] && ok || bad "a store at $bad_root is refused ($rc)"
+done
+chmod -R u+w "$ph"
+
 echo "node-modules-store: $pass passed, $fail failed"
 [ "$fail" = 0 ]
