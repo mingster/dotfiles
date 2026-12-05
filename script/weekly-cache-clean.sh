@@ -134,17 +134,26 @@ playwright_busy() {
     END { exit !found }' <<< "$cmds"
 }
 
-# bun install, bun add, or bun update, at any age. bun run and a bun server do not count. sudo, env and command are
-# skipped, and so are leading flags, so the subcommand is the first other word.
+# bun install, bun add, or bun update, at any age. sudo, env and command are wrappers: their flags, the arguments of
+# flags that take one, and NAME=value words are not the program. bun run and a bun server do not count.
 bun_busy() {
   awk '
     function base(w,   n) { n = w; sub(/.*\//, "", n); return n }
-    { b = base($2); i = 3
-      if (b == "sudo" || b == "env" || b == "command") {
-        for (; i <= NF; i++) if ($i !~ /^-/) { b = base($i); i++; break }
+    function takes_arg(f) {
+      return f ~ /^(--(user|group|host|prompt|close-from|chdir|role|type|other-user|command-timeout|unset|argv0|split-string)|-[ugphCDRTU])$/
+    }
+    function tool_at(   i) {
+      i = 2
+      while (i <= NF) {
+        if (base($i) ~ /^(sudo|env|command)$/) { i++; continue }
+        if ($i ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { i++; continue }
+        if ($i ~ /^-/) { i += takes_arg($i) ? 2 : 1; continue }
+        return i
       }
-      if (b != "bun") next
-      for (; i <= NF; i++) if ($i !~ /^-/) {
+      return 0
+    }
+    { i = tool_at(); if (base($i) != "bun") next
+      for (i++; i <= NF; i++) if ($i !~ /^-/) {
         if ($i == "install" || $i == "add" || $i == "update") { print substr($0, 1, 120); found = 1; exit }
         break
       }
@@ -156,11 +165,20 @@ bun_busy() {
 yay_busy() {
   awk '
     function base(w,   n) { n = w; sub(/.*\//, "", n); return n }
-    { b = base($2)
-      if (b == "sudo" || b == "env" || b == "command") {
-        for (i = 3; i <= NF; i++) if ($i !~ /^-/) { b = base($i); break }
+    function takes_arg(f) {
+      return f ~ /^(--(user|group|host|prompt|close-from|chdir|role|type|other-user|command-timeout|unset|argv0|split-string)|-[ugphCDRTU])$/
+    }
+    function tool_at(   i) {
+      i = 2
+      while (i <= NF) {
+        if (base($i) ~ /^(sudo|env|command)$/) { i++; continue }
+        if ($i ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { i++; continue }
+        if ($i ~ /^-/) { i += takes_arg($i) ? 2 : 1; continue }
+        return i
       }
-      if (b == "yay" || b == "pacman") { print substr($0, 1, 120); found = 1; exit } }
+      return 0
+    }
+    { if (base($(tool_at())) ~ /^(yay|pacman)$/) { print substr($0, 1, 120); found = 1; exit } }
     END { exit !found }' <<< "$procs"
 }
 

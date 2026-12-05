@@ -279,7 +279,8 @@ setup; age_stamp 2; os_caches Darwin; clean
 check 'apply when not due leaves IDE caches' test -f "$HOME/Library/Caches/cursor-compile-cache/file" -a -f "$HOME/.bun/install/cache/file"
 end_os
 
-for p in 'bun install' 'bun add left-pad' 'bun update' '/usr/local/bin/bun install' 'sudo bun install'; do
+for p in 'bun install' 'bun add left-pad' 'bun update' '/usr/local/bin/bun install' 'sudo bun install' \
+  'sudo -u alice bun install' 'env CI=1 bun install' 'sudo env CI=1 bun update'; do
   setup; age_stamp 8; os_caches Darwin; procs 00:05 "$p"; clean
   check "bun stays while it works ($p)" test -f "$HOME/Library/Caches/bun/file" -a -f "$HOME/.bun/install/cache/file"
   check "other IDE caches still go ($p)" test ! -e "$HOME/Library/Caches/cursor-compile-cache" -a ! -e "$HOME/Library/Caches/node-gyp"
@@ -289,6 +290,12 @@ for p in 'bun install' 'bun add left-pad' 'bun update' '/usr/local/bin/bun insta
 done
 setup; age_stamp 8; os_caches Darwin; procs 01:00 'bun run dev'; clean
 check 'bun run does not block the bun caches' darwin_gone
+end_os
+setup; age_stamp 8; os_caches Darwin; procs 01:00 'echo bun install'; clean
+check 'echo bun install does not block the bun caches' darwin_gone
+end_os
+setup; age_stamp 8; os_caches Darwin; procs 01:00 'sudo -u alice echo bun install'; clean
+check 'sudo echo bun install does not block the bun caches' darwin_gone
 end_os
 setup; age_stamp 8; os_caches Darwin; procs 01:00 'bun pm cache rm'; clean
 check 'bun pm cache rm does not block the bun caches' darwin_gone
@@ -334,7 +341,8 @@ check 'apply removes the other Linux caches' linux_plain_gone
 check 'apply of Linux caches updates the stamp' fresh_stamp
 end_os
 
-for p in 'yay -S foo' '/usr/bin/yay -Syu' 'pacman -S foo' 'sudo pacman -S foo'; do
+for p in 'yay -S foo' '/usr/bin/yay -Syu' 'pacman -S foo' 'sudo pacman -S foo' \
+  'sudo -u alice yay -S foo' 'env CI=1 yay -S foo' 'sudo -u alice pacman -S foo'; do
   setup; age_stamp 8; os_caches Linux; procs 00:05 "$p"; clean
   check "yay cache stays while a package tool runs ($p)" test -d "$HOME/.cache/yay/pkg"
   check "other Linux caches still go ($p)" test ! -e "$HOME/.cache/go-build" -a ! -e "$HOME/.cache/drkonqi"
