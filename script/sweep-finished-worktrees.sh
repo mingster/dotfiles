@@ -13,11 +13,15 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo 'sweep-finished-worktrees.sh: sourc
 sweep_idle_minutes=$((72 * 60))
 sweep_trash_minutes=60
 sweep_log=${WRAP_UP_STATE_DIR-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team}/worktree-removals.log
+# real() fails on a folder that cannot be entered (chmod 000 or 400); keep the given spelling instead of ending the run.
+sweep_real() { real "$1" 2>/dev/null || printf '%s\n' "$1"; }
 # True only when <raw path> is a real directory strictly inside <workspaces root>/<repo>/ with no symlink from the
 # workspaces root down to it, and is neither a main checkout nor inside or above one.
 sweep_safe_workspace_dir() { # <raw path>
   local p=$1 rp cur cur_real mp
   [ -n "$p" ] && [ -n "${sweep_ws_real:-}" ] && [ "$sweep_ws_real" != "/" ] || return 1
+  # "link/" passes [ ! -L ], so test the name without trailing slashes.
+  while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do p=${p%/}; done
   case "$p" in *'/..'|*'/../'*|'../'*|'..') return 1 ;; esac
   [ -d "$p" ] && [ ! -L "$p" ] || return 1
   rp=$(cd -P "$p" 2>/dev/null && pwd -P) || return 1
@@ -48,10 +52,10 @@ sweep_is_registered_worktree() { # <canonical path>
     case "$gd" in
       */.git/worktrees/*)
         main_dir=${gd%/.git/worktrees/*}
-        if [ -d "$main_dir" ] && ! grep -Fxq -- "$(real "$main_dir")" "$tmp/sweep-mains"; then
+        if [ -d "$main_dir" ] && ! grep -Fxq -- "$(sweep_real "$main_dir")" "$tmp/sweep-mains"; then
           out=$(git -C "$main_dir" worktree list --porcelain 2>/dev/null) || return 0
           while IFS= read -r p; do
-            [ -n "$p" ] && [ "$(real "$p")" = "$wt" ] && return 0
+            [ -n "$p" ] && [ "$(sweep_real "$p")" = "$wt" ] && return 0
           done < <(printf '%s\n' "$out" | sed -n 's/^worktree //p')
         fi
         ;;
@@ -283,7 +287,7 @@ sweep_collect_git_state() { # <wt_json>
   [ -z "${repo:-}" ] || printf '%s\n' "$repo" >> "$tmp/sweep-mains-raw"
   while IFS= read -r mp; do
     [ -n "$mp" ] || continue
-    real "$mp"
+    sweep_real "$mp"
   done < "$tmp/sweep-mains-raw" | sort -u > "$tmp/sweep-mains"
   sweep_reg_ok=1
   while IFS= read -r mp; do
@@ -299,7 +303,7 @@ sweep_collect_git_state() { # <wt_json>
     checked=$((checked+1))
     while IFS= read -r p; do
       [ -n "$p" ] || continue
-      real "$p" >> "$tmp/sweep-registered-wts"
+      sweep_real "$p" >> "$tmp/sweep-registered-wts"
     done < <(printf '%s\n' "$out" | sed -n 's/^worktree //p')
   done < "$tmp/sweep-mains"
   [ "$checked" -gt 0 ] || sweep_reg_ok=0
@@ -308,9 +312,11 @@ sweep_handle_worktree() { # <orca id or empty> <path>
   local id=$1 path=$2 wt='' reason handle why _
   if [ ! -d "$path" ]; then reason='missing'
   else
-    wt=$(real "$path")
-    [ -L "$path" ] || printf '%s\n' "$wt" >> "$tmp/sweep-seen-paths"
-    if finished_keep_reason "$wt" "$path" "$id"; then reason=$sweep_reason; else reason=''; fi
+    if ! wt=$(real "$path" 2>/dev/null); then reason='unreadable'
+    else
+      [ -L "$path" ] || printf '%s\n' "$wt" >> "$tmp/sweep-seen-paths"
+      if finished_keep_reason "$wt" "$path" "$id"; then reason=$sweep_reason; else reason=''; fi
+    fi
   fi
   if [ -n "$reason" ]; then
     printf 'Kept finished worktree %s (%s)\n' "$path" "$reason"; printf '%s\n' "$reason" >> "$counts"; return 0
@@ -363,9 +369,9 @@ sweep_workspace_leftovers_and_trash() {
           ;;
         *)
           [ ! -L "$entry" ] || continue
-          wt=$(real "$entry")
-          ! grep -Fxq -- "$wt" "$tmp/sweep-seen-paths" || continue
           sweep_safe_workspace_dir "$entry" || continue
+          wt=$(real "$entry" 2>/dev/null) || continue
+          ! grep -Fxq -- "$wt" "$tmp/sweep-seen-paths" || continue
           ! GIT_CEILING_DIRECTORIES=$(dirname "$wt") git -C "$wt" rev-parse --git-dir >/dev/null 2>&1 || continue
           ! sweep_is_registered_worktree "$wt" || continue
           if [ ! -f "$wt/.git" ] || [ -L "$wt/.git" ]; then
@@ -413,7 +419,7 @@ sweep_finished_worktrees() {
       "$tmp/worker-pages" > "$tmp/sweep-dispatch-ids" 2>/dev/null; then
     echo 'Finished worktree sweep skipped: cannot read the dispatch list'; fail_item 'finished worktrees' 'dispatch list unreadable; all kept'; return 0
   fi
-  while IFS= read -r path; do real "$path"; done < "$tmp/sweep-dispatch-raw" > "$tmp/sweep-dispatch-paths"
+  while IFS= read -r path; do sweep_real "$path"; done < "$tmp/sweep-dispatch-raw" > "$tmp/sweep-dispatch-paths"
   # Worktrees an ended dispatch (wrap-up's one ended test) names, by workspace, worktreeId or terminal: with a merged or
   # closed PR or none, they are settled.
   if ! jq -r --slurpfile t "$tmp/sweep-terminals" "$(jq_dispatch_ended_def)"'
@@ -422,7 +428,7 @@ sweep_finished_worktrees() {
       | ('"$(jq_worker_row_path_finish_expr)"'), ($cwd[(.terminal | strings) // ""] // "") | select(. != "")' "$tmp/worker-pages" > "$tmp/sweep-ended-raw" 2>/dev/null; then
     echo 'Finished worktree sweep skipped: cannot read the dispatch list'; fail_item 'finished worktrees' 'dispatch list unreadable; all kept'; return 0
   fi
-  while IFS= read -r path; do real "$path"; done < "$tmp/sweep-ended-raw" > "$tmp/sweep-ended-paths"
+  while IFS= read -r path; do sweep_real "$path"; done < "$tmp/sweep-ended-raw" > "$tmp/sweep-ended-paths"
   # A row that names its worktree by Orca id only.
   jq -r "$(jq_dispatch_ended_def)"'.result.workers[]? | select(ended) | (.worktreeId // .projection.worktreeId // empty)' \
     "$tmp/worker-pages" > "$tmp/sweep-ended-ids" 2>/dev/null || : > "$tmp/sweep-ended-ids"
