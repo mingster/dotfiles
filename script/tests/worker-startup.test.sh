@@ -1657,6 +1657,12 @@ PICK_STUB_MODE=cursor route_run "#5|fullstack-dev" cursor grok-4.7-high
 grep -q 'refused' "$tmp/route.err" && bad "claude-blocked pick must not refuse cursor" || ok
 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
 [ "$route_ec" = 0 ] && ok || bad "claude builder passes when the pick is claude (ec=$route_ec) $(cat "$tmp/route.err")"
+# Task fit (#2365): --bounded reaches the re-pick, --no-ui is accepted, and a plain start passes neither.
+PICK_STUB_MODE=antigravity route_run "#5|fullstack-dev" antigravity gemini-4-neon-medium --bounded --no-ui
+[ "$route_ec" = 0 ] && ok || bad "--bounded --no-ui start should pass when it matches the pick (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -q -- '--bounded' "$tmp/pick-stub.log" && ok || bad "--bounded should reach the re-pick"
+PICK_STUB_MODE=antigravity route_run "#5|fullstack-dev" antigravity gemini-4-neon-medium
+grep -q -- '--bounded' "$tmp/pick-stub.log" && bad "plain start must not pass --bounded to pick" || ok
 # Builder order (#2131): a claude start is refused while the pick is antigravity.
 PICK_STUB_MODE=antigravity route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
 [ "$route_ec" = 1 ] && ok || bad "claude builder should be refused while pick is antigravity (ec=$route_ec)"
