@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Weekly npm, npx and Playwright cache cleanup (#2215 5A). wrap-up.sh --daily calls it; it acts only when the per host stamp
-# is 7 or more days old, so a missed day runs next time. The last output line is the summary for the round log.
+# Weekly npm, npx, Playwright and regenerable IDE cache cleanup (#2215 5A, #2384). wrap-up.sh --daily calls it; it acts
+# only when the per host stamp is 7 or more days old, so a missed day runs next time. The last output line is the summary
+# for the round log.
 # Usage: weekly-cache-clean.sh [--dry-run|--apply]   (default: dry run)    Details: docs/agents/fleet-install.md
 set -uo pipefail
 
@@ -18,6 +19,32 @@ case "$(uname -s)" in
   Darwin) pw_cache=$HOME/Library/Caches/ms-playwright ;;
   *) pw_cache=$HOME/.cache/ms-playwright ;;
 esac
+# One row per regenerable cache: "<guard>\t<mode>\t<path>". guard is none, bun, or yay. mode is dir (remove that
+# directory) or kids (remove its direct children and keep the directory). remove() allows a dir row and a direct
+# child of a kids row, and nothing deeper.
+regen_rows=()
+case "$(uname -s)" in
+  Darwin)
+    regen_rows+=(
+      $'none\tdir\t'"$HOME/Library/Caches/cursor-compile-cache"
+      $'bun\tdir\t'"$HOME/Library/Caches/bun"
+      $'none\tdir\t'"$HOME/Library/Caches/node-gyp"
+      $'none\tdir\t'"$HOME/Library/Caches/orca-updater"
+      $'none\tdir\t'"$HOME/Library/Caches/antigravity-updater"
+      $'bun\tdir\t'"$HOME/.bun/install/cache"
+    )
+    ;;
+  *)
+    regen_rows+=(
+      $'yay\tkids\t'"$HOME/.cache/yay"
+      $'none\tdir\t'"$HOME/.cache/cursor-compile-cache"
+      $'none\tdir\t'"$HOME/.cache/node-gyp"
+      $'none\tdir\t'"$HOME/.cache/drkonqi"
+      $'none\tdir\t'"$HOME/.cache/go-build"
+      $'bun\tdir\t'"$HOME/.bun/install/cache"
+    )
+    ;;
+esac
 export PATH="$PATH:$HOME/.asdf/shims"
 
 now=$(date +%s)
@@ -31,10 +58,25 @@ else
 fi
 [ "$dry" = 0 ] || echo "dry run, nothing is removed; weekly step: $note"
 
-cache_kb() { du -sck "$npm_cache" "$pw_cache" 2>/dev/null | awk 'END { print $1 + 0 }'; }
+# Sets guard, mode and path from one row. Callers declare those names local.
+regen_fields() {
+  guard=${1%%$'\t'*}
+  local rest=${1#*$'\t'}
+  mode=${rest%%$'\t'*}
+  path=${rest#*$'\t'}
+}
+cache_kb() {
+  local paths=("$npm_cache" "$pw_cache") row guard mode path
+  for row in ${regen_rows[@]+"${regen_rows[@]}"}; do
+    regen_fields "$row"
+    paths+=("$path")
+  done
+  du -sck "${paths[@]}" 2>/dev/null | awk 'END { print $1 + 0 }'
+}
 before=$(cache_kb)
 
-# "<elapsed> <command>" per process. An unreadable list means nothing can be proven idle, so both parts are skipped.
+# "<elapsed> <command>" per process. An unreadable list means npm, Playwright, bun and yay cannot be proven idle, so
+# those parts are skipped. Caches with no owning process still run.
 procs=$(ps -axww -o etime=,command= 2>/dev/null) && ps_ok=1 || ps_ok=0
 cmds=$(sed -E 's/^ *[0-9:-]+ +//' <<< "$procs")
 
@@ -92,12 +134,54 @@ playwright_busy() {
     END { exit !found }' <<< "$cmds"
 }
 
+# bun install, bun add, or bun update, at any age. bun run and a bun server do not count. sudo, env and command are
+# skipped, and so are leading flags, so the subcommand is the first other word.
+bun_busy() {
+  awk '
+    function base(w,   n) { n = w; sub(/.*\//, "", n); return n }
+    { b = base($2); i = 3
+      if (b == "sudo" || b == "env" || b == "command") {
+        for (; i <= NF; i++) if ($i !~ /^-/) { b = base($i); i++; break }
+      }
+      if (b != "bun") next
+      for (; i <= NF; i++) if ($i !~ /^-/) {
+        if ($i == "install" || $i == "add" || $i == "update") { print substr($0, 1, 120); found = 1; exit }
+        break
+      }
+    }
+    END { exit !found }' <<< "$procs"
+}
+
+# yay or pacman, at any age, including under sudo, env or command.
+yay_busy() {
+  awk '
+    function base(w,   n) { n = w; sub(/.*\//, "", n); return n }
+    { b = base($2)
+      if (b == "sudo" || b == "env" || b == "command") {
+        for (i = 3; i <= NF; i++) if ($i !~ /^-/) { b = base($i); break }
+      }
+      if (b == "yay" || b == "pacman") { print substr($0, 1, 120); found = 1; exit } }
+    END { exit !found }' <<< "$procs"
+}
+
+# Prints the directory remove() may walk down for an allowed regen target: the parent of a dir row, or the kids row.
+regen_walk_root() {
+  local row guard mode path
+  for row in ${regen_rows[@]+"${regen_rows[@]}"}; do
+    regen_fields "$row"
+    if [ "$mode" = dir ] && [ "$1" = "$path" ]; then printf '%s\n' "${path%/*}"; return 0; fi
+    if [ "$mode" = kids ] && [ "${1%/*}" = "$path" ]; then printf '%s\n' "$path"; return 0; fi
+  done
+  return 1
+}
+
 skipped=''
 failed=0
 skip() { echo "Skip $1: $2"; skipped="${skipped:+$skipped, }$1 skipped"; }
 stale_browsers=() # full paths of the browser folders clean_playwright chose to remove: the only ones remove() accepts there
-# <path>: _npx or something strictly inside it, or a stale browser folder the scan chose. No "." or ".." segment, no link
-# on the way down from the cache root, never a linked root.
+# <path>: _npx or something strictly inside it, a stale browser folder the scan chose, one listed regenerable cache
+# directory, or a direct child of a kids cache. No "." or ".." segment, no link on the way down from the cache root,
+# never a linked root.
 remove() {
   local root rel cur seg last s ok=0
   case "$1" in */../*|*/..|*/./*|*/.|*//*) return 1 ;; esac
@@ -107,7 +191,7 @@ remove() {
       for s in ${stale_browsers[@]+"${stale_browsers[@]}"}; do [ "$s" = "$1" ] && ok=1; done
       [ "$ok" = 1 ] || return 1
       root=$pw_cache ;;
-    *) return 1 ;;
+    *) root=$(regen_walk_root "$1") || return 1 ;;
   esac
   [ -L "$root" ] && return 1
   rel=${1#"$root"/}; cur=$root
@@ -121,7 +205,7 @@ remove() {
     [ "$last" = 1 ] && break
     rel=${rel#*/}
   done
-  [ -d "$1" ] || return 0
+  [ -e "$1" ] || return 0
   if [ "$dry" = 1 ]; then echo "would remove $1 ($(du -sk "$1" 2>/dev/null | cut -f1) KB)"; return 0; fi
   echo "remove $1"
   rm -rf -- "$1"
@@ -204,11 +288,48 @@ clean_playwright() {
   done
 }
 
+clean_regen() {
+  local row guard mode path child who
+  local bun_checked=0 yay_checked=0 bun_why='' yay_why='' bun_said=0 yay_said=0
+  for row in ${regen_rows[@]+"${regen_rows[@]}"}; do
+    regen_fields "$row"
+    if [ -L "$path" ]; then skip "${path##*/}" "$path is a link"; continue; fi
+    [ -d "$path" ] || continue
+    case $guard in
+      bun)
+        if [ "$bun_checked" = 0 ]; then
+          bun_checked=1
+          if [ "$ps_ok" != 1 ]; then bun_why='cannot list processes'
+          elif who=$(bun_busy); then bun_why="a process is running: $who"; fi
+        fi
+        if [ -n "$bun_why" ]; then [ "$bun_said" = 1 ] || { skip bun "$bun_why"; bun_said=1; }; continue; fi
+        ;;
+      yay)
+        if [ "$yay_checked" = 0 ]; then
+          yay_checked=1
+          if [ "$ps_ok" != 1 ]; then yay_why='cannot list processes'
+          elif who=$(yay_busy); then yay_why="a process is running: $who"; fi
+        fi
+        if [ -n "$yay_why" ]; then [ "$yay_said" = 1 ] || { skip yay "$yay_why"; yay_said=1; }; continue; fi
+        ;;
+    esac
+    if [ "$mode" = kids ]; then
+      for child in "$path"/*; do
+        [ -e "$child" ] || [ -L "$child" ] || continue
+        remove "$child" || { echo "could not remove $child"; failed=1; }
+      done
+    else
+      remove "$path" || { echo "could not remove $path"; failed=1; }
+    fi
+  done
+}
+
 # Sourced by the tests to call remove() alone.
 [ "${BASH_SOURCE[0]}" = "$0" ] || return 0
 
 clean_npm
 clean_playwright
+clean_regen
 
 if [ "$dry" = 1 ]; then
   echo "weekly-cache-clean: dry run${skipped:+; $skipped}"

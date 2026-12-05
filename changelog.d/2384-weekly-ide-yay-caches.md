@@ -1,0 +1,1 @@
+Weekly cache cleanup also removes regenerable IDE, updater, bun, node-gyp and Linux yay caches. It still refuses symlinks, and it skips bun while bun install, add or update is running and skips yay while yay or pacman is running.

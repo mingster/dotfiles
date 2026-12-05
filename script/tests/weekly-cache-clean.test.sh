@@ -28,6 +28,11 @@ cat > "$tmp/bin/orca" <<'EOF'
 [ "${FAKE_ORCA_RC:-0}" = 0 ] || exit "$FAKE_ORCA_RC"
 cat "$FAKE_ORCA_FILE"
 EOF
+cat > "$tmp/bin/uname" <<'EOF'
+#!/usr/bin/env bash
+if [ -n "${FAKE_UNAME:-}" ] && [ "${1:-}" = "-s" ]; then printf '%s\n' "$FAKE_UNAME"; exit 0; fi
+exec /usr/bin/uname "$@"
+EOF
 chmod +x "$tmp/bin"/*
 export PATH="$tmp/bin:$PATH" FAKE_NPM_LOG="$tmp/npm.log" FAKE_PS_FILE="$tmp/ps" FAKE_ORCA_FILE="$tmp/repos.json"
 
@@ -213,6 +218,178 @@ check 'G3 a linked npm cache keeps the stamp' old_stamp
 setup; age_stamp 8; mv "$pw" "$tmp/realpw"; ln -s "$tmp/realpw" "$pw"; clean
 check 'G3 a linked browser cache is not cleaned' test -d "$tmp/realpw/chromium-1200"
 check 'G3 a linked browser cache is reported' has "$pw is a link"
+
+# Regenerable IDE, updater, bun and yay caches (#2384). FAKE_UNAME picks the path list. The fake uname passes through
+# until a test exports it, so the npm and Playwright cases above keep the host OS.
+os_caches() {
+  export FAKE_UNAME=$1
+  local c p
+  if [ "$1" = Darwin ]; then
+    c=$HOME/Library/Caches
+    for p in "$c/cursor-compile-cache" "$c/bun" "$c/node-gyp" "$c/orca-updater" "$c/antigravity-updater" "$HOME/.bun/install/cache"; do
+      mkdir -p "$p"; echo seed > "$p/file"
+    done
+  else
+    c=$HOME/.cache
+    mkdir -p "$c/yay/pkg"; echo seed > "$c/yay/pkg/file"; echo dot > "$c/yay/.keep"; echo tar > "$c/yay/pkg.tar"
+    for p in "$c/cursor-compile-cache" "$c/node-gyp" "$c/drkonqi" "$c/go-build" "$HOME/.bun/install/cache"; do
+      mkdir -p "$p"; echo seed > "$p/file"
+    done
+  fi
+}
+end_os() { unset FAKE_UNAME; }
+has_size() { local line; line=$(grep -F "would remove $1 (" "$tmp/output") || return 1; grep -q 'KB)' <<< "$line"; }
+darwin_gone() {
+  local c=$HOME/Library/Caches
+  test ! -e "$c/cursor-compile-cache" && test ! -e "$c/bun" && test ! -e "$c/node-gyp" \
+    && test ! -e "$c/orca-updater" && test ! -e "$c/antigravity-updater" && test ! -e "$HOME/.bun/install/cache"
+}
+darwin_sizes() {
+  local c=$HOME/Library/Caches p
+  for p in "$c/cursor-compile-cache" "$c/bun" "$c/node-gyp" "$c/orca-updater" "$c/antigravity-updater" "$HOME/.bun/install/cache"; do
+    has_size "$p" || return 1
+  done
+}
+linux_plain_gone() {
+  local c=$HOME/.cache
+  test ! -e "$c/cursor-compile-cache" && test ! -e "$c/node-gyp" && test ! -e "$c/drkonqi" \
+    && test ! -e "$c/go-build" && test ! -e "$HOME/.bun/install/cache"
+}
+linux_sizes() {
+  local c=$HOME/.cache p
+  for p in "$c/cursor-compile-cache" "$c/node-gyp" "$c/drkonqi" "$c/go-build" "$HOME/.bun/install/cache"; do
+    has_size "$p" || return 1
+  done
+}
+not_yay_dir() { ! grep -qF "would remove $HOME/.cache/yay (" "$tmp/output"; }
+
+setup; age_stamp 8; os_caches Darwin; clean --dry-run
+check 'dry run lists each Darwin cache with a size' darwin_sizes
+check 'dry run leaves Darwin caches in place' test -f "$HOME/Library/Caches/bun/file" -a -f "$HOME/.bun/install/cache/file"
+check 'dry run of IDE caches keeps the stamp' old_stamp
+end_os
+
+setup; age_stamp 8; os_caches Darwin; clean
+check 'apply removes each Darwin cache' darwin_gone
+check 'apply of IDE caches still cleans npm' test -s "$tmp/npm.log"
+check 'apply of IDE caches updates the stamp' fresh_stamp
+end_os
+
+setup; age_stamp 2; os_caches Darwin; clean
+check 'apply when not due leaves IDE caches' test -f "$HOME/Library/Caches/cursor-compile-cache/file" -a -f "$HOME/.bun/install/cache/file"
+end_os
+
+for p in 'bun install' 'bun add left-pad' 'bun update' '/usr/local/bin/bun install' 'sudo bun install'; do
+  setup; age_stamp 8; os_caches Darwin; procs 00:05 "$p"; clean
+  check "bun stays while it works ($p)" test -f "$HOME/Library/Caches/bun/file" -a -f "$HOME/.bun/install/cache/file"
+  check "other IDE caches still go ($p)" test ! -e "$HOME/Library/Caches/cursor-compile-cache" -a ! -e "$HOME/Library/Caches/node-gyp"
+  check "bun skip is named ($p)" has 'bun skipped'
+  check "bun skip keeps the stamp ($p)" old_stamp
+  end_os
+done
+setup; age_stamp 8; os_caches Darwin; procs 01:00 'bun run dev'; clean
+check 'bun run does not block the bun caches' darwin_gone
+end_os
+setup; age_stamp 8; os_caches Darwin; procs 01:00 'bun pm cache rm'; clean
+check 'bun pm cache rm does not block the bun caches' darwin_gone
+end_os
+setup; age_stamp 8; os_caches Darwin; long_list 'bun install' > "$tmp/ps"; clean
+check 'a long process list still finds bun install' test -f "$HOME/Library/Caches/bun/file" -a ! -e "$HOME/Library/Caches/cursor-compile-cache"
+end_os
+
+setup; age_stamp 8; os_caches Darwin; FAKE_PS_RC=1 clean
+check 'unreadable process list keeps bun caches' test -f "$HOME/Library/Caches/bun/file" -a -f "$HOME/.bun/install/cache/file"
+check 'unreadable process list still removes caches with no owner' test ! -e "$HOME/Library/Caches/cursor-compile-cache" -a ! -e "$HOME/Library/Caches/orca-updater"
+check 'unreadable process list keeps the stamp' old_stamp
+end_os
+
+setup; age_stamp 8; os_caches Darwin
+mkdir -p "$tmp/precious"; echo keep > "$tmp/precious/secret"
+ln -s "$tmp/precious" "$HOME/Library/Caches/cursor-compile-cache/link"
+clean
+check 'a link inside a cache does not delete its target' test -f "$tmp/precious/secret"
+check 'the cache directory around that link is removed' test ! -e "$HOME/Library/Caches/cursor-compile-cache"
+end_os
+
+setup; age_stamp 8; export FAKE_UNAME=Darwin
+mkdir -p "$tmp/real-bun" "$HOME/Library/Caches"; echo keep > "$tmp/real-bun/file"
+ln -s "$tmp/real-bun" "$HOME/Library/Caches/bun"
+clean
+check 'a linked bun cache is left alone' test -L "$HOME/Library/Caches/bun" -a -f "$tmp/real-bun/file"
+check 'a linked bun cache is reported' has "$HOME/Library/Caches/bun is a link"
+end_os
+
+setup; age_stamp 8; os_caches Linux; clean --dry-run
+check 'dry run lists a yay child with a size' has_size "$HOME/.cache/yay/pkg"
+check 'dry run lists the yay archive with a size' has_size "$HOME/.cache/yay/pkg.tar"
+check 'dry run does not list the yay directory itself' not_yay_dir
+check 'dry run leaves the hidden yay file' test -f "$HOME/.cache/yay/.keep"
+check 'dry run lists the Linux caches with a size' linux_sizes
+check 'dry run leaves Linux caches in place' test -f "$HOME/.cache/go-build/file" -a -d "$HOME/.cache/yay/pkg"
+end_os
+
+setup; age_stamp 8; os_caches Linux; clean
+check 'apply removes yay children and keeps the directory' test ! -e "$HOME/.cache/yay/pkg" -a ! -e "$HOME/.cache/yay/pkg.tar" -a -f "$HOME/.cache/yay/.keep" -a -d "$HOME/.cache/yay"
+check 'apply removes the other Linux caches' linux_plain_gone
+check 'apply of Linux caches updates the stamp' fresh_stamp
+end_os
+
+for p in 'yay -S foo' '/usr/bin/yay -Syu' 'pacman -S foo' 'sudo pacman -S foo'; do
+  setup; age_stamp 8; os_caches Linux; procs 00:05 "$p"; clean
+  check "yay cache stays while a package tool runs ($p)" test -d "$HOME/.cache/yay/pkg"
+  check "other Linux caches still go ($p)" test ! -e "$HOME/.cache/go-build" -a ! -e "$HOME/.cache/drkonqi"
+  check "yay skip is named ($p)" has 'yay skipped'
+  check "yay skip keeps the stamp ($p)" old_stamp
+  end_os
+done
+setup; age_stamp 8; os_caches Linux; long_list 'pacman -S foo' > "$tmp/ps"; clean
+check 'a long process list still finds pacman' test -d "$HOME/.cache/yay/pkg" -a ! -e "$HOME/.cache/go-build"
+end_os
+setup; age_stamp 8; os_caches Linux; FAKE_PS_RC=1 clean
+check 'unreadable process list keeps the yay cache' test -d "$HOME/.cache/yay/pkg"
+check 'unreadable process list still removes go-build' test ! -e "$HOME/.cache/go-build"
+end_os
+
+setup; age_stamp 8; export FAKE_UNAME=Linux
+mkdir -p "$tmp/realpkg" "$HOME/.cache/yay"; echo keep > "$tmp/realpkg/file"
+ln -s "$tmp/realpkg" "$HOME/.cache/yay/pkg"
+clean
+check 'a linked yay child is left alone' test -L "$HOME/.cache/yay/pkg" -a -f "$tmp/realpkg/file"
+check 'a linked yay child is reported' has 'kept link'
+end_os
+
+setup; age_stamp 8; export FAKE_UNAME=Linux
+mkdir -p "$tmp/realyay/pkg" "$HOME/.cache"; echo keep > "$tmp/realyay/pkg/file"
+ln -s "$tmp/realyay" "$HOME/.cache/yay"
+clean
+check 'a linked yay cache is left alone' test -L "$HOME/.cache/yay" -a -f "$tmp/realyay/pkg/file"
+check 'a linked yay cache is reported' has "$HOME/.cache/yay is a link"
+end_os
+
+export FAKE_UNAME=Darwin
+setup; mkdir -p "$HOME/Library/Caches/bun/nested" "$HOME/Library/Caches/other"; echo x > "$HOME/Library/Caches/other/file"
+rm_call "$HOME/Library/Caches/other"
+check 'a cache outside the list is refused' refused "$HOME/Library/Caches/other/file"
+rm_call "$HOME/Library/Caches/bun/nested"
+check 'a path inside a listed cache is refused' refused "$HOME/Library/Caches/bun/nested"
+rm_call "$HOME/Library/Caches/bun/../other"
+check 'a .. path out of a listed cache is refused' refused "$HOME/Library/Caches/other/file"
+rm_call "$HOME/Library/Caches/bun"
+check 'a listed cache directory is removed' test ! -e "$HOME/Library/Caches/bun"
+setup; mkdir -p "$HOME/Library/Caches/bun"; mv "$HOME/Library/Caches" "$tmp/realcaches"; ln -s "$tmp/realcaches" "$HOME/Library/Caches"
+rm_call "$HOME/Library/Caches/bun"
+check 'remove() refuses a listed cache under a linked parent' refused "$tmp/realcaches/bun"
+end_os
+
+export FAKE_UNAME=Linux
+setup; mkdir -p "$HOME/.cache/yay/pkg/inner"; echo x > "$HOME/.cache/yay/pkg/inner/file"
+rm_call "$HOME/.cache/yay/pkg/inner"
+check 'a nested yay path is refused' refused "$HOME/.cache/yay/pkg/inner/file"
+rm_call "$HOME/.cache/yay"
+check 'the yay directory itself is refused' refused "$HOME/.cache/yay/pkg/inner/file"
+rm_call "$HOME/.cache/yay/pkg"
+check 'a direct yay child is removed' test ! -e "$HOME/.cache/yay/pkg" -a -d "$HOME/.cache/yay"
+end_os
 
 clean --bogus
 check 'an unknown argument exits 2' test "$rc" -eq 2
