@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# #2219, #2384: weekly cache cleanup. Everything runs in a temp HOME with fake npm, ps, orca and uname.
+# #2219, #2384, #2385: weekly cache cleanup. Everything runs in a temp HOME with fake npm, ps, orca, uname and xcrun.
 set -euo pipefail
 # shellcheck source=script/tests/lib/asdf-pin.sh
 . "$(cd "$(dirname "$0")" && pwd)/lib/asdf-pin.sh"
@@ -33,7 +33,18 @@ cat > "$tmp/bin/uname" <<'EOF'
 [ -n "${FAKE_UNAME:-}" ] && { echo "$FAKE_UNAME"; exit 0; }
 exec /usr/bin/uname "$@"
 EOF
+cat > "$tmp/bin/xcrun" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE_XCRUN_LOG"
+case "$*" in
+  '--find simctl') exit "${FAKE_FIND_RC:-0}" ;;
+  'simctl list devices -j') [ "${FAKE_LIST_RC:-0}" = 0 ] || exit "$FAKE_LIST_RC"; cat "$FAKE_SIMS_FILE" ;;
+  'simctl delete '*) exit "${FAKE_DELETE_RC:-0}" ;;
+esac
+EOF
 chmod +x "$tmp/bin"/*
+export FAKE_XCRUN_LOG="$tmp/xcrun.log" FAKE_SIMS_FILE="$tmp/sims.json"
+echo '{"devices":{}}' > "$FAKE_SIMS_FILE"
 export PATH="$tmp/bin:$PATH" FAKE_NPM_LOG="$tmp/npm.log" FAKE_PS_FILE="$tmp/ps" FAKE_ORCA_FILE="$tmp/repos.json"
 
 setup() { # fresh HOME: npm caches, one project using chromium 1255, chromium 1200 and 1255 on disk
@@ -299,6 +310,99 @@ check 'remove() refuses a cache behind a link' refused "$tmp/external2/install/c
 caches Darwin; mkdir -p "$HOME/Library/Caches/other"
 rm_call "$HOME/Library/Caches/other"
 check 'remove() refuses a folder that is not listed' refused "$HOME/Library/Caches/other"
+# #2385: Xcode DerivedData, CoreSimulator caches and worker simulators.
+sim() { printf '{"udid":"%s","name":"%s","state":"%s"}' "$1" "$2" "$3"; }
+{ printf '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-2":['
+  sim U1 'verify-2385-sim' Shutdown; printf ,; sim U2 'rework12-iphone-sim' Shutdown; printf ,
+  sim U3 'w7-sim' Shutdown; printf ,; sim U4 'r-3 sim' Shutdown; printf ,; sim B1 'w12-sim' Booted; printf ,
+  sim S1 'iPhone 17e' Shutdown; printf ,; sim S2 'iPad Pro 13-inch (M5)' Shutdown; printf ,
+  sim S3 'iPhone 17e' Booted; printf ,; sim S4 'watch-sim' Shutdown; printf ,; sim S5 'my w1-sim' Shutdown
+  printf ']}}\n'; } > "$tmp/sims.worker.json"
+dd_dir() { echo "$HOME/Library/Developer/Xcode/DerivedData"; }
+xcode() { # [Darwin|Linux]: fresh HOME with old and new DerivedData entries, a simulator cache and the simulator list
+  export FAKE_UNAME=${1:-Darwin}; setup; age_stamp 8; : > "$FAKE_XCRUN_LOG"; cp "$tmp/sims.worker.json" "$FAKE_SIMS_FILE"
+  dd=$(dd_dir); sc=$HOME/Library/Developer/CoreSimulator/Caches
+  mkdir -p "$dd/Old-abc/Build" "$dd/New-def" "$dd/Active-ghi/Build" "$sc/dyld" "$HOME/Library/Developer/CoreSimulator/Devices"
+  echo x > "$dd/Old-abc/Build/blob"; echo x > "$dd/old.plist"; echo x > "$dd/New-def/blob"; echo x > "$sc/dyld/blob"
+  find "$dd/Old-abc" "$dd/old.plist" "$dd/Active-ghi" -exec touch -t 202001010000 {} +
+  echo x > "$dd/Active-ghi/Build/fresh"; touch -t 202001010000 "$dd/Active-ghi/Build" "$dd/Active-ghi"
+}
+xcode_kept() { [ -f "$dd/Old-abc/Build/blob" ] && [ -f "$sc/dyld/blob" ] && ! grep -q 'simctl delete' "$FAKE_XCRUN_LOG"; }
+deleted() { grep '^simctl delete' "$FAKE_XCRUN_LOG" | sort | tr '\n' ';'; }
+no_calls() { [ ! -s "$FAKE_XCRUN_LOG" ]; }
+
+xcode; clean
+check 'old DerivedData entries go' test ! -e "$dd/Old-abc" -a ! -e "$dd/old.plist"
+check 'a DerivedData entry newer than 24h stays' test -f "$dd/New-def/blob"
+check 'an old folder with a fresh file inside stays' test -f "$dd/Active-ghi/Build/fresh"
+check 'CoreSimulator caches go, the folder stays' test ! -e "$sc/dyld" -a -d "$sc"
+check 'only unavailable and shut down worker simulators are deleted' test "$(deleted)" = \
+  'simctl delete U1;simctl delete U2;simctl delete U3;simctl delete U4;simctl delete unavailable;'
+check 'Xcode apply advances the stamp' fresh_stamp
+
+xcode; clean --dry-run
+check 'Xcode dry run lists the old DerivedData entry' has "would remove $dd/Old-abc ("
+check 'Xcode dry run does not list the new one' test -z "$(grep -F "$dd/New-def" "$tmp/output")"
+check 'Xcode dry run lists the simulator cache' has "would remove $sc/dyld ("
+check 'Xcode dry run lists worker simulators' has 'would delete simulator verify-2385-sim (U1)'
+check 'Xcode dry run does not list stock or booted ones' test -z "$(grep -E '\((B1|S[1-5])\)' "$tmp/output")"
+check 'Xcode dry run removes nothing' xcode_kept
+
+xcode Linux; clean
+check 'Linux leaves Xcode folders alone' xcode_kept
+check 'Linux never calls xcrun' no_calls
+check 'Linux advances the stamp' fresh_stamp
+
+for p in 'xcodebuild -scheme App build' '/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test' \
+  '/Applications/Xcode beta.app/Contents/Developer/usr/bin/simctl spawn booted log stream' 'xcrun simctl boot U1' \
+  'sudo -u alice xcrun simctl list' 'env DEVELOPER_DIR=/x xcodebuild test' 'xcrun --sdk iphonesimulator xcodebuild' \
+  '/Applications/Xcode.app/Contents/Developer/Library/Xcode/Agents/xctest /tmp/AppTests.xctest'; do
+  xcode; procs 00:05 "$p"; clean
+  check "Xcode busy removes nothing ($p)" xcode_kept
+  check "Xcode busy is reported ($p)" has 'Xcode skipped'
+  check "Xcode busy keeps the stamp ($p)" old_stamp
+done
+for p in '/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/XPCServices/com.apple.CoreSimulator.CoreSimulatorService.xpc/Contents/MacOS/com.apple.CoreSimulator.CoreSimulatorService' \
+  '/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Resources/bin/simdiskimaged' 'claude -p run xcodebuild later'; do
+  xcode; procs 00:05 "$p"; clean
+  check "not an Xcode tool at work ($p)" test ! -e "$dd/Old-abc"
+done
+xcode; FAKE_PS_RC=1 clean
+check 'unreadable process list keeps Xcode files and simulators' xcode_kept
+check 'unreadable process list is reported for Xcode' has 'Skip Xcode: cannot list processes'
+
+for at in '' Library Library/Developer Library/Developer/Xcode Library/Developer/Xcode/DerivedData; do
+  xcode; at=$HOME${at:+/$at}; rm -rf "$tmp/external"; mv "$at" "$tmp/external"; ln -s "$tmp/external" "$at"; clean
+  check "a linked $at keeps DerivedData" test -f "$dd/Old-abc/Build/blob"
+  check "a linked $at is reported" has "$at is a link"
+done
+for at in Library/Developer/CoreSimulator Library/Developer/CoreSimulator/Caches; do
+  xcode; at=$HOME/$at; rm -rf "$tmp/external"; mv "$at" "$tmp/external"; ln -s "$tmp/external" "$at"; clean
+  check "a linked $at keeps the simulator cache" test -f "$sc/dyld/blob"
+  check "a linked $at is reported" has "$at is a link"
+done
+xcode; mv "$HOME/Library/Developer/CoreSimulator" "$tmp/external3"; ln -s "$tmp/external3" "$HOME/Library/Developer/CoreSimulator"; clean
+check 'a linked CoreSimulator never reaches simctl' no_calls
+for at in Xcode/DerivedData/Linked CoreSimulator/Caches/Linked; do
+  xcode; rm -rf "$tmp/external4"; mkdir "$tmp/external4"; echo x > "$tmp/external4/blob"
+  ln -s "$tmp/external4" "$HOME/Library/Developer/$at"; clean
+  check "a linked entry stays ($at)" test -L "$HOME/Library/Developer/$at" -a -f "$tmp/external4/blob"
+  check "a linked entry is reported ($at)" has "$HOME/Library/Developer/$at is a link"
+done
+
+xcode; FAKE_FIND_RC=1 clean
+check 'without simctl no simulator is touched' test -z "$(deleted)"
+check 'without simctl the files still go and the stamp advances' test ! -e "$dd/Old-abc"
+check 'without simctl the stamp advances' fresh_stamp
+xcode; FAKE_LIST_RC=1 clean
+check 'an unreadable simulator list fails the run' test "$rc" -eq 1
+check 'and deletes no device' test "$(deleted)" = 'simctl delete unavailable;'
+xcode; FAKE_DELETE_RC=1 clean
+check 'a failed simulator delete fails the run' test "$rc" -eq 1
+check 'and keeps the stamp' old_stamp
+export FAKE_UNAME=Darwin; setup; age_stamp 8; : > "$FAKE_XCRUN_LOG"; clean
+check 'a Mac without Xcode folders never calls xcrun' no_calls
+check 'and advances the stamp' fresh_stamp
 unset FAKE_UNAME
 
 clean --bogus

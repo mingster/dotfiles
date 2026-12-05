@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Weekly npm, npx, Playwright, IDE, updater, bun and yay cache cleanup (#2215 5A, #2384). wrap-up.sh --daily calls it; it acts only when the per host stamp
+# Weekly npm, npx, Playwright, IDE, updater, bun and yay cache cleanup (#2215 5A, #2384), and on macOS Xcode DerivedData,
+# CoreSimulator caches and shut down worker simulators (#2385). wrap-up.sh --daily calls it; it acts only when the per host stamp
 # is 7 or more days old, so a missed day runs next time. The last output line is the summary for the round log.
 # Usage: weekly-cache-clean.sh [--dry-run|--apply]   (default: dry run)    Details: docs/agents/fleet-install.md
 set -uo pipefail
@@ -15,13 +16,17 @@ state=${WRAP_UP_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team}
 stamp=$state/weekly-cache-clean.stamp
 npm_cache=$HOME/.npm
 # plain_caches are removed whole, bun_caches only while no bun install runs, and each folder in yay_cache only while neither
-# yay nor pacman runs.
+# yay nor pacman runs. Entries of derived_data (untouched for a day) and sim_caches only while no Xcode tool runs.
 bun_caches=("$HOME/.bun/install/cache")
 yay_cache=''
+derived_data=''
+sim_caches=''
 case "$(uname -s)" in
   Darwin)
     pw_cache=$HOME/Library/Caches/ms-playwright
     bun_caches+=("$HOME/Library/Caches/bun")
+    derived_data=$HOME/Library/Developer/Xcode/DerivedData
+    sim_caches=$HOME/Library/Developer/CoreSimulator/Caches
     plain_caches=("$HOME/Library/Caches/cursor-compile-cache" "$HOME/Library/Caches/node-gyp"
       "$HOME/Library/Caches/orca-updater" "$HOME/Library/Caches/antigravity-updater") ;;
   *)
@@ -55,7 +60,7 @@ home_link() {
 
 cache_kb() {
   local dir dirs=("$npm_cache" "$pw_cache")
-  for dir in "${bun_caches[@]}" "${plain_caches[@]}" ${yay_cache:+"$yay_cache"}; do
+  for dir in "${bun_caches[@]}" "${plain_caches[@]}" ${yay_cache:+"$yay_cache"} ${derived_data:+"$derived_data" "$sim_caches"}; do
     home_link "$dir" >/dev/null || dirs+=("$dir")
   done
   du -sck "${dirs[@]}" 2>/dev/null | awk 'END { print $1 + 0 }'
@@ -63,8 +68,10 @@ cache_kb() {
 before=$(cache_kb)
 
 # "<elapsed> <command>" per process. An unreadable list means nothing can be proven idle, so every part is skipped.
-procs=$(ps -axww -o etime=,command= 2>/dev/null) && ps_ok=1 || ps_ok=0
-cmds=$(sed -E 's/^ *[0-9:-]+ +//' <<< "$procs")
+list_procs() { ps -axww -o etime=,command= 2>/dev/null; }
+commands() { sed -E 's/^ *[0-9:-]+ +//' <<< "$1"; }
+procs=$(list_procs) && ps_ok=1 || ps_ok=0
+cmds=$(commands "$procs")
 
 # npm or npx at work: an install of any age, or any other npm or npx process younger than 10 minutes. An older one is a
 # server (an MCP server started through npm exec), which would otherwise block this step for good.
@@ -120,9 +127,10 @@ playwright_busy() {
     END { exit !found }' <<< "$cmds"
 }
 
-# Prints the first process that runs <bun|yay>: for bun an install, add or update; for yay any yay or pacman. env, sudo,
-# VAR=val, flags and one word after a flag (its possible value) may come before the tool.
-tool_busy() { # <bun|yay>
+# Prints the first process that runs <bun|yay|xcode>: for bun an install, add or update; for yay any yay or pacman; for
+# xcode any xcodebuild, simctl or xctest (not the CoreSimulator daemons, which always run). env, sudo, xcrun, VAR=val,
+# flags and one word after a flag (its possible value) may come before the tool.
+tool_busy() { # <bun|yay|xcode>
   awk -v want="$1" '
     function base(w) { sub(/.*\//, "", w); return w }
     function writes(i,   flag) {
@@ -132,12 +140,18 @@ tool_busy() { # <bun|yay>
       }
       return 0
     }
+    # An app bundle name may hold spaces ("Xcode beta.app"), which the word scan below cannot follow.
+    want == "xcode" && /^\/Applications\/[^\/]*\.app\/Contents\/Developer\/([^ ]*\/)?(xcodebuild|simctl|xctest)( |$)/ {
+      print substr($0, 1, 120); found = 1; exit }
     { wrapped = 0; flag = 0
       for (i = 1; i <= NF; i++) {
         t = base($i)
-        if (want == "bun" ? (t == "bun" && writes(i + 1)) : (t == "yay" || t == "pacman")) {
+        if (want == "bun") hit = t == "bun" && writes(i + 1)
+        else if (want == "yay") hit = t == "yay" || t == "pacman"
+        else hit = t == "xcodebuild" || t == "simctl" || t == "xctest"
+        if (hit) {
           print substr($0, 1, 120); found = 1; exit }
-        if (t == "env" || t == "sudo") { wrapped = 1; flag = 0 }
+        if (t == "env" || t == "sudo" || t == "xcrun") { wrapped = 1; flag = 0 }
         else if ($i ~ /^[A-Za-z_][A-Za-z0-9_]*=/) flag = 0
         else if (wrapped && $i ~ /^-/) flag = 1
         else if (flag) flag = 0
@@ -150,14 +164,17 @@ skipped=''
 failed=0
 skip() { echo "Skip $1: $2"; skipped="${skipped:+$skipped, }$1 skipped"; }
 stale_browsers=() # full paths of the browser folders clean_playwright chose to remove: the only ones remove() accepts there
-# <path>: one of the listed cache folders or a folder directly in yay_cache.
+# <path>: one of the listed cache folders, or something directly in yay_cache, derived_data or sim_caches.
 listed_cache() {
   local dir
   for dir in "${bun_caches[@]}" "${plain_caches[@]}"; do [ "$dir" != "$1" ] || return 0; done
-  [ -n "$yay_cache" ] && [ "${1%/*}" = "$yay_cache" ] && [ -n "${1##*/}" ]
+  for dir in "$yay_cache" "$derived_data" "$sim_caches"; do
+    [ -z "$dir" ] || [ "${1%/*}" != "$dir" ] || [ -z "${1##*/}" ] || return 0
+  done
+  return 1
 }
 delete() { # <path>, already cleared by remove()
-  [ -d "$1" ] || return 0
+  [ -e "$1" ] || return 0
   if [ "$dry" = 1 ]; then echo "would remove $1 ($(du -sk "$1" 2>/dev/null | cut -f1) KB)"; return 0; fi
   echo "remove $1"
   rm -rf -- "$1"
@@ -270,7 +287,14 @@ clean_playwright() {
   done
 }
 
-# <path> [bun|yay]: removes one listed cache, or each folder in yay_cache, unless a link or its owning tool is in the way.
+# Nothing in <path> changed in the last 24 hours. A tree that cannot be read counts as fresh.
+day_old() {
+  local new
+  new=$(find "$1" -mmin -1440 -print 2>/dev/null) && [ -z "$new" ]
+}
+
+# <path> [bun|yay]: removes one listed cache, or what is in yay_cache, derived_data or sim_caches, unless a link or its owning
+# tool is in the way.
 clean_cache() {
   local name=${1#"$HOME"/} link who entry entries=("$1")
   [ -e "$1" ] || [ -L "$1" ] || return 0
@@ -278,12 +302,53 @@ clean_cache() {
   [ "$ps_ok" = 1 ] || { skip "$name" 'cannot list processes'; return; }
   if [ -n "${2:-}" ] && who=$(tool_busy "$2"); then skip "$name" "a process is running: $who"; return; fi
   [ "$1" != "$yay_cache" ] || entries=("$1"/*/)
+  [ "$1" != "$derived_data" ] && [ "$1" != "$sim_caches" ] || entries=("$1"/*)
   for entry in "${entries[@]}"; do
     entry=${entry%/}
     [ -e "$entry" ] || continue
     if link=$(home_link "$entry"); then skip "${entry#"$HOME"/}" "$link is a link"; continue; fi
+    [ "$1" != "$derived_data" ] || day_old "$entry" || continue
     remove "$entry" || { echo "could not remove $entry"; failed=1; }
   done
+}
+
+# Shut down simulators that agent workers created, as "<udid> <name>" lines. Stock device names never match.
+worker_sims() {
+  local json
+  json=$(xcrun simctl list devices -j 2>/dev/null) || return 1
+  jq -r '.devices[][] | select(.state == "Shutdown" and (.name | test("^(verify|rework|w|r)[0-9-]+.*sim")))
+    | "\(.udid) \(.name | gsub("\n"; " "))"' <<< "$json"
+}
+
+clean_simulators() {
+  local devices=$HOME/Library/Developer/CoreSimulator/Devices link sims udid name
+  # No CoreSimulator folder, no devices of this user: simctl is not asked at all.
+  [ -d "${devices%/*}" ] || [ -L "${devices%/*}" ] || return 0
+  if link=$(home_link "$devices"); then skip simulators "$link is a link"; return; fi
+  command -v xcrun >/dev/null 2>&1 && xcrun --find simctl >/dev/null 2>&1 || { echo 'no simctl, simulators left alone'; return 0; }
+  if [ "$dry" = 1 ]; then echo 'would run: xcrun simctl delete unavailable'
+  else xcrun simctl delete unavailable || { echo 'simctl delete unavailable failed'; failed=1; }
+  fi
+  sims=$(worker_sims) || { echo 'cannot list simulators'; failed=1; return; }
+  while read -r udid name; do
+    [ -n "$udid" ] || continue
+    if [ "$dry" = 1 ]; then echo "would delete simulator $name ($udid)"; continue; fi
+    echo "delete simulator $name ($udid)"
+    xcrun simctl delete "$udid" || { echo "could not delete simulator $udid"; failed=1; }
+  done <<< "$sims"
+}
+
+# macOS only. The process list is read again here, because the parts before this one can take minutes.
+clean_xcode() {
+  local procs cmds who
+  [ -n "$derived_data" ] || return 0
+  [ -e "$HOME/Library/Developer" ] || [ -L "$HOME/Library/Developer" ] || return 0
+  procs=$(list_procs) || { skip Xcode 'cannot list processes'; return; }
+  cmds=$(commands "$procs")
+  if who=$(tool_busy xcode); then skip Xcode "a process is running: $who"; return; fi
+  clean_cache "$derived_data"
+  clean_cache "$sim_caches"
+  clean_simulators
 }
 
 # Sourced by the tests to call remove() alone.
@@ -294,6 +359,7 @@ clean_playwright
 for dir in "${bun_caches[@]}"; do clean_cache "$dir" bun; done
 for dir in "${plain_caches[@]}"; do clean_cache "$dir"; done
 [ -z "$yay_cache" ] || clean_cache "$yay_cache" yay
+clean_xcode
 
 if [ "$dry" = 1 ]; then
   echo "weekly-cache-clean: dry run${skipped:+; $skipped}"
