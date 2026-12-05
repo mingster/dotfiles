@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Weekly npm, npx and Playwright cache cleanup (#2215 5A). wrap-up.sh --daily calls it; it acts only when the per host stamp
+# Weekly npm, npx, Playwright, IDE, updater, bun and yay cache cleanup (#2215 5A, #2384). wrap-up.sh --daily calls it; it acts only when the per host stamp
 # is 7 or more days old, so a missed day runs next time. The last output line is the summary for the round log.
 # Usage: weekly-cache-clean.sh [--dry-run|--apply]   (default: dry run)    Details: docs/agents/fleet-install.md
 set -uo pipefail
@@ -14,9 +14,20 @@ esac
 state=${WRAP_UP_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team}
 stamp=$state/weekly-cache-clean.stamp
 npm_cache=$HOME/.npm
+# plain_caches are removed whole, bun_caches only while no bun install runs, and each folder in yay_cache only while neither
+# yay nor pacman runs.
+bun_caches=("$HOME/.bun/install/cache")
+yay_cache=''
 case "$(uname -s)" in
-  Darwin) pw_cache=$HOME/Library/Caches/ms-playwright ;;
-  *) pw_cache=$HOME/.cache/ms-playwright ;;
+  Darwin)
+    pw_cache=$HOME/Library/Caches/ms-playwright
+    bun_caches+=("$HOME/Library/Caches/bun")
+    plain_caches=("$HOME/Library/Caches/cursor-compile-cache" "$HOME/Library/Caches/node-gyp"
+      "$HOME/Library/Caches/orca-updater" "$HOME/Library/Caches/antigravity-updater") ;;
+  *)
+    pw_cache=$HOME/.cache/ms-playwright
+    yay_cache=$HOME/.cache/yay
+    plain_caches=("$HOME/.cache/cursor-compile-cache" "$HOME/.cache/node-gyp" "$HOME/.cache/drkonqi" "$HOME/.cache/go-build") ;;
 esac
 export PATH="$PATH:$HOME/.asdf/shims"
 
@@ -31,10 +42,27 @@ else
 fi
 [ "$dry" = 0 ] || echo "dry run, nothing is removed; weekly step: $note"
 
-cache_kb() { du -sck "$npm_cache" "$pw_cache" 2>/dev/null | awk 'END { print $1 + 0 }'; }
+# <path under $HOME>: prints the first link among $HOME, each folder on the way down and the path itself.
+home_link() {
+  local cur=$HOME rel=${1#"$HOME"/}
+  while :; do
+    [ ! -L "$cur" ] || { printf '%s\n' "$cur"; return 0; }
+    [ -n "$rel" ] || return 1
+    cur=$cur/${rel%%/*}
+    case "$rel" in */*) rel=${rel#*/} ;; *) rel='' ;; esac
+  done
+}
+
+cache_kb() {
+  local dir dirs=("$npm_cache" "$pw_cache")
+  for dir in "${bun_caches[@]}" "${plain_caches[@]}" ${yay_cache:+"$yay_cache"}; do
+    home_link "$dir" >/dev/null || dirs+=("$dir")
+  done
+  du -sck "${dirs[@]}" 2>/dev/null | awk 'END { print $1 + 0 }'
+}
 before=$(cache_kb)
 
-# "<elapsed> <command>" per process. An unreadable list means nothing can be proven idle, so both parts are skipped.
+# "<elapsed> <command>" per process. An unreadable list means nothing can be proven idle, so every part is skipped.
 procs=$(ps -axww -o etime=,command= 2>/dev/null) && ps_ok=1 || ps_ok=0
 cmds=$(sed -E 's/^ *[0-9:-]+ +//' <<< "$procs")
 
@@ -92,12 +120,51 @@ playwright_busy() {
     END { exit !found }' <<< "$cmds"
 }
 
+# Prints the first process that runs <bun|yay>: for bun an install, add or update; for yay any yay or pacman. env, sudo,
+# VAR=val, flags and one word after a flag (its possible value) may come before the tool.
+tool_busy() { # <bun|yay>
+  awk -v want="$1" '
+    function base(w) { sub(/.*\//, "", w); return w }
+    function writes(i,   flag) {
+      for (flag = 0; i <= NF; i++) {
+        if ($i ~ /^(install|i|add|a|update)$/) return 1
+        if ($i ~ /^-/) flag = 1; else if (flag) flag = 0; else return 0
+      }
+      return 0
+    }
+    { wrapped = 0; flag = 0
+      for (i = 1; i <= NF; i++) {
+        t = base($i)
+        if (want == "bun" ? (t == "bun" && writes(i + 1)) : (t == "yay" || t == "pacman")) {
+          print substr($0, 1, 120); found = 1; exit }
+        if (t == "env" || t == "sudo") { wrapped = 1; flag = 0 }
+        else if ($i ~ /^[A-Za-z_][A-Za-z0-9_]*=/) flag = 0
+        else if (wrapped && $i ~ /^-/) flag = 1
+        else if (flag) flag = 0
+        else break
+      } }
+    END { exit !found }' <<< "$cmds"
+}
+
 skipped=''
 failed=0
 skip() { echo "Skip $1: $2"; skipped="${skipped:+$skipped, }$1 skipped"; }
 stale_browsers=() # full paths of the browser folders clean_playwright chose to remove: the only ones remove() accepts there
-# <path>: _npx or something strictly inside it, or a stale browser folder the scan chose. No "." or ".." segment, no link
-# on the way down from the cache root, never a linked root.
+# <path>: one of the listed cache folders or a folder directly in yay_cache.
+listed_cache() {
+  local dir
+  for dir in "${bun_caches[@]}" "${plain_caches[@]}"; do [ "$dir" != "$1" ] || return 0; done
+  [ -n "$yay_cache" ] && [ "${1%/*}" = "$yay_cache" ] && [ -n "${1##*/}" ]
+}
+delete() { # <path>, already cleared by remove()
+  [ -d "$1" ] || return 0
+  if [ "$dry" = 1 ]; then echo "would remove $1 ($(du -sk "$1" 2>/dev/null | cut -f1) KB)"; return 0; fi
+  echo "remove $1"
+  rm -rf -- "$1"
+}
+# <path>: _npx or something strictly inside it, a stale browser folder the scan chose, or a listed cache. No "." or ".."
+# segment. npm and Playwright: no link on the way down from the cache root, never a linked root. A listed cache: no link
+# anywhere from $HOME down.
 remove() {
   local root rel cur seg last s ok=0
   case "$1" in */../*|*/..|*/./*|*/.|*//*) return 1 ;; esac
@@ -107,7 +174,9 @@ remove() {
       for s in ${stale_browsers[@]+"${stale_browsers[@]}"}; do [ "$s" = "$1" ] && ok=1; done
       [ "$ok" = 1 ] || return 1
       root=$pw_cache ;;
-    *) return 1 ;;
+    *) listed_cache "$1" || return 1
+      home_link "$1" >/dev/null && return 1
+      delete "$1"; return ;;
   esac
   [ -L "$root" ] && return 1
   rel=${1#"$root"/}; cur=$root
@@ -121,10 +190,7 @@ remove() {
     [ "$last" = 1 ] && break
     rel=${rel#*/}
   done
-  [ -d "$1" ] || return 0
-  if [ "$dry" = 1 ]; then echo "would remove $1 ($(du -sk "$1" 2>/dev/null | cut -f1) KB)"; return 0; fi
-  echo "remove $1"
-  rm -rf -- "$1"
+  delete "$1"
 }
 
 clean_npm() {
@@ -204,11 +270,30 @@ clean_playwright() {
   done
 }
 
+# <path> [bun|yay]: removes one listed cache, or each folder in yay_cache, unless a link or its owning tool is in the way.
+clean_cache() {
+  local name=${1#"$HOME"/} link who entry entries=("$1")
+  [ -e "$1" ] || [ -L "$1" ] || return 0
+  if link=$(home_link "$1"); then skip "$name" "$link is a link"; return; fi
+  [ "$ps_ok" = 1 ] || { skip "$name" 'cannot list processes'; return; }
+  if [ -n "${2:-}" ] && who=$(tool_busy "$2"); then skip "$name" "a process is running: $who"; return; fi
+  [ "$1" != "$yay_cache" ] || entries=("$1"/*/)
+  for entry in "${entries[@]}"; do
+    entry=${entry%/}
+    [ -e "$entry" ] || continue
+    if link=$(home_link "$entry"); then skip "${entry#"$HOME"/}" "$link is a link"; continue; fi
+    remove "$entry" || { echo "could not remove $entry"; failed=1; }
+  done
+}
+
 # Sourced by the tests to call remove() alone.
 [ "${BASH_SOURCE[0]}" = "$0" ] || return 0
 
 clean_npm
 clean_playwright
+for dir in "${bun_caches[@]}"; do clean_cache "$dir" bun; done
+for dir in "${plain_caches[@]}"; do clean_cache "$dir"; done
+[ -z "$yay_cache" ] || clean_cache "$yay_cache" yay
 
 if [ "$dry" = 1 ]; then
   echo "weekly-cache-clean: dry run${skipped:+; $skipped}"

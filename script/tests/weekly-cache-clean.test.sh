@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# #2219: weekly npm, npx and Playwright cache cleanup. Everything runs in a temp HOME with fake npm, ps and orca.
+# #2219, #2384: weekly cache cleanup. Everything runs in a temp HOME with fake npm, ps, orca and uname.
 set -euo pipefail
 # shellcheck source=script/tests/lib/asdf-pin.sh
 . "$(cd "$(dirname "$0")" && pwd)/lib/asdf-pin.sh"
@@ -27,6 +27,11 @@ cat > "$tmp/bin/orca" <<'EOF'
 #!/usr/bin/env bash
 [ "${FAKE_ORCA_RC:-0}" = 0 ] || exit "$FAKE_ORCA_RC"
 cat "$FAKE_ORCA_FILE"
+EOF
+cat > "$tmp/bin/uname" <<'EOF'
+#!/usr/bin/env bash
+[ -n "${FAKE_UNAME:-}" ] && { echo "$FAKE_UNAME"; exit 0; }
+exec /usr/bin/uname "$@"
 EOF
 chmod +x "$tmp/bin"/*
 export PATH="$tmp/bin:$PATH" FAKE_NPM_LOG="$tmp/npm.log" FAKE_PS_FILE="$tmp/ps" FAKE_ORCA_FILE="$tmp/repos.json"
@@ -213,6 +218,88 @@ check 'G3 a linked npm cache keeps the stamp' old_stamp
 setup; age_stamp 8; mv "$pw" "$tmp/realpw"; ln -s "$tmp/realpw" "$pw"; clean
 check 'G3 a linked browser cache is not cleaned' test -d "$tmp/realpw/chromium-1200"
 check 'G3 a linked browser cache is reported' has "$pw is a link"
+
+# #2384: IDE, updater, bun and yay caches, on both platforms.
+mac_caches='Library/Caches/cursor-compile-cache Library/Caches/bun Library/Caches/node-gyp Library/Caches/orca-updater
+  Library/Caches/antigravity-updater .bun/install/cache'
+linux_caches='.cache/yay/foo .cache/yay/bar .cache/cursor-compile-cache .cache/node-gyp .cache/drkonqi .cache/go-build .bun/install/cache'
+caches() { # <Darwin|Linux>: fresh HOME holding that platform's caches
+  export FAKE_UNAME=$1; setup; age_stamp 8
+  [ "$1" = Darwin ] && list=$mac_caches || list=$linux_caches
+  local c; for c in $list; do mkdir -p "$HOME/$c"; echo x > "$HOME/$c/blob"; done
+}
+all_kept() { local c; for c in $list; do [ -f "$HOME/$c/blob" ] || return 1; done; }
+all_gone() { local c; for c in $list; do [ ! -e "$HOME/$c" ] || return 1; done; }
+all_listed() { local c; for c in $list; do grep -F -- "would remove $HOME/$c (" "$tmp/output" | grep -q 'KB)' || return 1; done; }
+
+for os in Darwin Linux; do
+  caches "$os"; clean --dry-run
+  check "$os dry run lists every cache with its size" all_listed
+  check "$os dry run removes nothing" all_kept
+  check "$os dry run keeps the stamp" old_stamp
+  caches "$os"; clean
+  check "$os apply removes every cache" all_gone
+  check "$os apply advances the stamp" fresh_stamp
+  caches "$os"; FAKE_PS_RC=1 clean
+  check "$os unreadable process list keeps every cache" all_kept
+  check "$os unreadable process list keeps the stamp" old_stamp
+done
+caches Linux; echo state > "$HOME/.cache/yay/vcs.json"; clean
+check 'yay files that are not folders stay' test -f "$HOME/.cache/yay/vcs.json" -a -d "$HOME/.cache/yay"
+
+for p in 'bun install' "$tmp/home/.bun/bin/bun add left-pad" 'bun --cwd /srv/app update' 'bun i' \
+  'sudo -u alice bun install' 'sudo --user alice -- bun add x' 'sudo -E env CI=1 bun update' 'env CI=1 bun install' \
+  '/usr/bin/env -u FOO bun install' 'CI=1 bun install'; do
+  caches Darwin; procs 00:05 "$p"; clean
+  check "bun busy keeps both bun caches ($p)" test -f "$HOME/.bun/install/cache/blob" -a -f "$HOME/Library/Caches/bun/blob"
+  check "bun busy leaves the others to be removed ($p)" test ! -e "$HOME/Library/Caches/node-gyp"
+  check "bun busy is reported ($p)" has '.bun/install/cache skipped'
+  check "bun busy keeps the stamp ($p)" old_stamp
+done
+for p in 'bun run dev' 'bun test' 'bun /srv/server.js' 'sudo -u alice bun run start' 'claude -p run bun install later'; do
+  caches Darwin; procs 00:05 "$p"; clean
+  check "not a bun install ($p)" all_gone
+done
+for p in 'yay -S foo' 'env CI=1 yay -S foo' 'sudo -u alice yay -Syu' '/usr/bin/sudo /usr/bin/pacman -Syu' 'env -u FOO yay -S foo'; do
+  caches Linux; procs 00:05 "$p"; clean
+  check "yay busy keeps yay caches ($p)" test -f "$HOME/.cache/yay/foo/blob" -a -f "$HOME/.cache/yay/bar/blob"
+  check "yay busy leaves the others to be removed ($p)" test ! -e "$HOME/.cache/go-build"
+  check "yay busy is reported ($p)" has '.cache/yay skipped'
+  check "yay busy keeps the stamp ($p)" old_stamp
+done
+caches Linux; procs 00:05 'vim /etc/pacman.conf'; clean
+check 'a command that mentions pacman is not pacman' all_gone
+
+# A link anywhere from $HOME down to a cache, or the cache itself: nothing behind it is removed.
+linked() { # <Darwin|Linux> <path under HOME, empty for HOME> <file that must survive, under that path> [mode]
+  caches "$1"; local at=$HOME${2:+/$2}
+  rm -rf "$tmp/external"; mv "$at" "$tmp/external"; ln -s "$tmp/external" "$at"
+  clean "${4:---apply}"
+  check "a linked ${2:-HOME} keeps what is behind it (${4:-apply})" test -f "$tmp/external/$3"
+  check "a linked ${2:-HOME} is reported (${4:-apply})" has "$at is a link"
+}
+for os in Darwin Linux; do
+  linked "$os" .bun install/cache/blob; check "$os a linked .bun keeps the stamp" old_stamp
+  linked "$os" .bun/install cache/blob
+  linked "$os" .bun/install/cache blob
+  linked "$os" '' .bun/install/cache/blob
+done
+linked Darwin .bun install/cache/blob --dry-run
+check 'dry run does not list a cache behind a link' test -z "$(grep -F "would remove $HOME/.bun" "$tmp/output")"
+linked Darwin Library Caches/node-gyp/blob
+linked Darwin Library/Caches orca-updater/blob
+linked Darwin Library/Caches/antigravity-updater blob
+linked Linux .cache go-build/blob
+linked Linux .cache/yay foo/blob
+linked Linux .cache/yay/foo blob
+
+caches Darwin; mv "$HOME/.bun" "$tmp/external2"; ln -s "$tmp/external2" "$HOME/.bun"
+rm_call "$HOME/.bun/install/cache"
+check 'remove() refuses a cache behind a link' refused "$tmp/external2/install/cache"
+caches Darwin; mkdir -p "$HOME/Library/Caches/other"
+rm_call "$HOME/Library/Caches/other"
+check 'remove() refuses a folder that is not listed' refused "$HOME/Library/Caches/other"
+unset FAKE_UNAME
 
 clean --bogus
 check 'an unknown argument exits 2' test "$rc" -eq 2
