@@ -1,0 +1,1 @@
+- `usage-gate.py pick` takes `--bounded` (Grok first for a bounded builder) and `--no-ui` (Copilot first for a verifier or reviewer); `pr-review.sh` passes `--no-ui` on PRs with no UI file (#2372).

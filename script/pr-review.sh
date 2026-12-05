@@ -28,6 +28,21 @@ review_model_pick() {
   fi
 }
 
+# True when the changed files (one per line) hold no UI file: pr-tier.py is_ui, plus the app router and native
+# paths. An empty list or no classifier counts as UI.
+review_is_non_ui() {
+  [ -f "$PR_REVIEW_DIR/pr-tier.py" ] || return 1
+  python3 - "$PR_REVIEW_DIR/pr-tier.py" "$1" <<'PY'
+import importlib.util, re, sys
+spec = importlib.util.spec_from_file_location("pr_tier", sys.argv[1])
+tier = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tier)
+native = re.compile(r"(^|/)(src/app|ios|android)/|\.(swift|storyboard|xib|strings|xcstrings)$|\.xcassets/", re.I)
+paths = [p for p in sys.argv[2].splitlines() if p]
+sys.exit(0 if paths and not any(tier.is_ui(p) or native.search(p) for p in paths) else 1)
+PY
+}
+
 review_author_family() {
   python3 - "$1" "$2" <<'PY'
 import json, os, re, subprocess, sys
@@ -476,13 +491,15 @@ review_model_pick
 
 author_family=$(review_author_family "$repo" "$pr")
 gate=${REVIEW_USAGE_GATE:-$HOME/dotfiles/script/usage-gate.py}
+no_ui_flag=""
+if review_is_non_ui "$names"; then no_ui_flag=--no-ui; fi
 pick_reviewer() {
   local pick_flags="" builder_model=""
   if [ -x "$gate" ] || [ -f "$gate" ]; then
     # The builder's model keeps a same-family fallback from reviewing a build with the model that wrote it.
     builder_model=$(jq -r '.body // ""' "$work/pr.json" | sed -n 's/^Builder: agent=[^ ]* model=\([^ ]*\).*$/\1/p' | head -1)
     pick_flags=$("$gate" pick --role reviewer --avoid-family "$author_family" \
-      ${builder_model:+--avoid-model "$builder_model"} 2> >(grep 'same-family-different-model' >&2)) || pick_flags=""
+      ${builder_model:+--avoid-model "$builder_model"} ${no_ui_flag:+"$no_ui_flag"} 2> >(grep 'same-family-different-model' >&2)) || pick_flags=""
   fi
   if [ -z "$pick_flags" ]; then
     echo "cross-family reviewer unavailable" >&2
