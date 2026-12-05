@@ -53,9 +53,35 @@ for c in "docs/readme.md script/ship.sh:no" "templates/agent-team/.claude/hooks/
   got=$(hc $files)
   if [ "$got" = "$want" ]; then echo "ok: hooks_changed '$files' is $want"; else echo "FAIL: hooks_changed '$files' got $got want $want"; fail=1; fi
 done
-if grep -q '^if hooks_changed ' "$src/script/checks-local.sh" && ! grep -B1 'unittest discover' "$src/script/checks-local.sh" | grep -qv 'hooks_changed\|unittest'; then
-  echo "ok: checks-local gates the hook tests on hooks_changed"
-else echo "FAIL: checks-local does not gate the hook tests"; fail=1; fi
+# 2370. checks-local puts the hook tests in the selector's pool only when hooks_changed, and never as changed paths.
+r3="$tmp/repo3"
+cp -R "$r" "$r3"
+hooks=templates/agent-team/.claude/hooks/tests
+mkdir -p "$r3/$hooks"
+: >"$r3/$hooks/test_x.py"
+: >"$r3/script/tests/template-doc-claims.test.sh"
+: >"$r3/script/tests/brief-lint.test.sh"
+git -C "$r3" add -A
+git -C "$r3" -c user.email=t@t -c user.name=t commit -qm hooks-present
+git -C "$r3" branch -f main HEAD
+git -C "$r3" checkout -qB topic
+printf '#!/usr/bin/env bash\n' >"$r3/script/foo.sh"
+echo '# x' >>"$r3/script/foo.sh"
+git -C "$r3" -c user.email=t@t -c user.name=t commit -qam plain
+plain=$(SELECT_SCRIPT_TESTS_EXTRA="$hooks/test_*.py" NO_PROJECT_NAMES_FILE="$tmp/some.pattern" bash "$r3/script/checks-local.sh" --list-only --base main 2>&1)
+if grep -q '^Selected: script/tests/foo.test.sh$' <<<"$plain" && ! grep -q "$hooks" <<<"$plain"; then
+  echo "ok: no hook tests without a hook change"
+else echo "FAIL: hook tests selected without a hook change"; echo "$plain"; fail=1; fi
+printf '#!/usr/bin/env bash\n' >"$r3/script/brief-lint.sh"
+git -C "$r3" add -A
+git -C "$r3" -c user.email=t@t -c user.name=t commit -qm brief
+hooked=$(NO_PROJECT_NAMES_FILE="$tmp/some.pattern" bash "$r3/script/checks-local.sh" --list-only --base main 2>&1)
+if grep -qxF "Selected: $hooks/test_x.py" <<<"$hooked" && ! grep -q template-doc-claims <<<"$hooked"; then
+  echo "ok: a hook input change selects the hook tests without template-doc-claims"
+else echo "FAIL: hook test selection"; echo "$hooked"; fail=1; fi
+if grep -q 'unittest discover' "$src/script/checks-local.sh"; then
+  echo "FAIL: checks-local runs the hook tests outside the pool"; fail=1
+else echo "ok: checks-local has no separate hook run"; fi
 
 # 1414. On Darwin the macOS-only skip-listed tests run; heavy-gate ones stay skipped until isolated. Elsewhere all stay skipped.
 r2="$tmp/repo2"

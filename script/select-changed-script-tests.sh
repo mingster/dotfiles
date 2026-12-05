@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Map changed dotfiles script paths to co-located tests and run them on hosted runners.
 # Usage: select-changed-script-tests.sh [--list-only] <changed-path>...
+# SELECT_SCRIPT_TESTS_EXTRA is a space separated list of test paths or globs to run as well. They are not changed paths.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 ROOT="${SELECT_SCRIPT_TESTS_ROOT:-$(cd "$here/.." && pwd)}"
@@ -328,6 +329,13 @@ done
 add_if_exists "script/tests/no-project-names.test.sh"
 # A new script with its own test never hits the full suite, so this runs on every PR (#1600).
 add_if_exists "script/tests/script-docs-coverage.test.sh"
+
+read -r -a extra_globs <<<"${SELECT_SCRIPT_TESTS_EXTRA:-}"
+# A test that runs this selector must not pick up the caller's list.
+unset SELECT_SCRIPT_TESTS_EXTRA
+for extra_glob in ${extra_globs[@]+"${extra_globs[@]}"}; do
+  add_glob_under_root "$extra_glob"
+done
 
 IFS=$'\n'
 sorted=$(printf '%s\n' ${selected+"${selected[@]}"} | LC_ALL=C sort -u)

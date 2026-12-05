@@ -641,9 +641,13 @@ case32_workflow_pool_and_hook_gate() {
   grep -Fq "SELECT_SCRIPT_TESTS_SERIAL: '$local_serial'" "$wf" || fail "case32 workflow SERIAL must match checks-local.sh"
   grep -Fq 'script/lib/worker-role.sh|templates/agent-team/*' "$wf" || fail "case32 workflow must also run the hook suite for template and shared lib changes"
   grep -Fq 'hooks_changed' "$wf" || fail "case32 workflow must gate the hook suite on hooks_changed"
-  grep -Eq '^ +python3 -m unittest discover -s templates/agent-team/.claude/hooks/tests' "$wf" || fail "case32 workflow lost the hook suite"
-  # The hook suite is never the unconditional last line of the step.
-  grep -Eq '^          python3 -m unittest discover' "$wf" && fail "case32 hook suite must sit inside the gate"
+  # #2370: the hook tests join the pool through SELECT_SCRIPT_TESTS_EXTRA, set before the selector runs.
+  local extra_line select_line
+  extra_line=$(grep -n "export SELECT_SCRIPT_TESTS_EXTRA='templates/agent-team/.claude/hooks/tests/test_\*.py'" "$wf" | cut -d: -f1)
+  select_line=$(grep -n 'bash script/select-changed-script-tests.sh' "$wf" | cut -d: -f1)
+  [ -n "$extra_line" ] && [ -n "$select_line" ] && [ "$extra_line" -lt "$select_line" ] \
+    || fail "case32 workflow must set the hook tests before it runs the selector"
+  grep -Fq 'unittest discover' "$wf" && fail "case32 workflow must not run the hook suite outside the pool"
   # shellcheck source=../lib/hooks-changed.sh
   . "$root/script/lib/hooks-changed.sh"
   hooks_changed script/ship.sh script/tests/ship.test.sh docs/x.md && fail "case32 a script-only change must skip the hook suite"
@@ -653,3 +657,43 @@ case32_workflow_pool_and_hook_gate() {
 }
 
 case32_workflow_pool_and_hook_gate
+
+# #2370: SELECT_SCRIPT_TESTS_EXTRA adds tests to the pool without counting them as changed paths.
+case33_extra_tests_join_the_selection() {
+  local glob='templates/agent-team/.claude/hooks/tests/test_*.py' out want got f
+  out=$(SELECT_SCRIPT_TESTS_ROOT="$root" SELECT_SCRIPT_TESTS_SKIP=/dev/null SELECT_SCRIPT_TESTS_EXTRA="$glob" \
+    bash "$root/script/select-changed-script-tests.sh" --list-only 2>&1)
+  want=0
+  for f in "$root"/templates/agent-team/.claude/hooks/tests/test_*.py; do
+    want=$((want + 1))
+    grep -Fxq "Selected: ${f#"$root/"}" <<<"$out" || fail "case33 extra missing ${f#"$root/"}: $out"
+  done
+  got=$(grep -c '^Selected: templates/agent-team/.claude/hooks/tests/' <<<"$out")
+  [ "$got" -eq "$want" ] || fail "case33 want $want hook tests got $got: $out"
+  grep -Fq 'template-doc-claims' <<<"$out" && fail "case33 extra must not select template-doc-claims: $out"
+  grep -Fq 'Fallback:' <<<"$out" && fail "case33 extra must not fall back to the full suite: $out"
+  out=$(SELECT_SCRIPT_TESTS_ROOT="$root" SELECT_SCRIPT_TESTS_SKIP=/dev/null SELECT_SCRIPT_TESTS_EXTRA="$glob" \
+    bash "$root/script/select-changed-script-tests.sh" --list-only templates/agent-team/.claude/hooks/strikes.py 2>&1)
+  got=$(grep -c '^Selected: templates/agent-team/.claude/hooks/tests/test_strikes.py$' <<<"$out")
+  [ "$got" -eq 1 ] || fail "case33 a mapped and extra test must be listed once, got $got"
+  ok "case33 extra tests are selected once and are not changed paths"
+}
+
+case33_extra_tests_join_the_selection
+
+# #2370: extra tests run inside the pool, their failure fails the run, and a nested selector does not inherit them.
+case34_extra_tests_run_in_the_pool() {
+  local fixture=$tmp/case34 out rc=0 hooks=templates/agent-team/.claude/hooks/tests
+  mkdir -p "$fixture/script/tests" "$fixture/$hooks"
+  printf '#!/usr/bin/env bash\n[ -z "${SELECT_SCRIPT_TESTS_EXTRA:-}" ] || exit 6\n' >"$fixture/script/tests/plain.test.sh"
+  printf 'import unittest\nclass T(unittest.TestCase):\n    def test_red(self):\n        self.fail("red hook")\n' >"$fixture/$hooks/test_red.py"
+  out=$(SELECT_SCRIPT_TESTS_ROOT="$fixture" SELECT_SCRIPT_TESTS_SKIP=/dev/null SELECT_SCRIPT_TESTS_JOBS=2 \
+    SELECT_SCRIPT_TESTS_EXTRA="$hooks/test_*.py" \
+    bash "$root/script/select-changed-script-tests.sh" script/tests/plain.test.sh 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] || fail "case34 a failing extra test must fail the run: $out"
+  grep -Eq "^Timed $hooks/test_red.py: [0-9]+s, exit 1$" <<<"$out" || fail "case34 extra test did not run in the pool: $out"
+  grep -Eq '^Timed script/tests/plain.test.sh: [0-9]+s, exit 0$' <<<"$out" || fail "case34 tests must not inherit the extra list: $out"
+  ok "case34 extra tests run in the pool"
+}
+
+case34_extra_tests_run_in_the_pool
