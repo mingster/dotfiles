@@ -1,0 +1,1 @@
+Mobile QA rules (#2366): per PR run unit tests, targeted UI tests and simulator builds; batch the full SmokeTests suite and live walkthrough once per TestFlight cut; a pure conflict merge commit re-verifies only the merge diff.
