@@ -11,4 +11,23 @@ else echo "FAIL: verifier rule lacks post-verdict.sh"; fail=1; fi
 if grep -q 'fleet-pull.sh' "$root/templates/agent-team/docs/agents/coordinator-operations.md"; then
   echo "FAIL: coordinator-operations.md still tells the coordinator to run fleet-pull.sh"; fail=1
 else echo "ok: no per-wake fleet-pull.sh"; fi
+# #2398: model-routing.md and team.md stay aligned with task-fit routing in usage-gate.py.
+mr="$root/templates/agent-team/.claude/model-routing.md"
+tm="$root/templates/agent-team/docs/agents/team.md"
+if grep -qF -- '--bounded' "$mr" && grep -qF -- '--no-ui' "$mr"; then
+  echo "ok: model-routing.md documents --bounded and --no-ui task-fit routing"
+else
+  echo "FAIL: model-routing.md missing --bounded or --no-ui task-fit routing"; fail=1
+fi
+if grep -qE 'drops Grok as a builder|it never builds \(owner 2026-12-03\)' "$mr"; then
+  echo "FAIL: stale Grok builder ban is back in model-routing.md"; fail=1
+else
+  echo "ok: stale Grok builder ban is absent from model-routing.md"
+fi
+if grep -E '^\| fullstack-dev \|' "$tm" | grep -qF -- '--bounded' \
+  && ! grep -E '^\| fullstack-dev \|' "$tm" | grep -qF 'Antigravity, then Grok'; then
+  echo "ok: team.md fullstack-dev row matches task-fit routing"
+else
+  echo "FAIL: team.md fullstack-dev row disagrees with task-fit routing"; fail=1
+fi
 exit "$fail"
