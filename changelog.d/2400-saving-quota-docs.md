@@ -1,0 +1,1 @@
+- Saving quota in the agent team model routing template sends bounded docs to Grok when a host slot is free, then Antigravity, then Claude. Broad or ambiguous docs stay on Antigravity Neon High (#2400).
