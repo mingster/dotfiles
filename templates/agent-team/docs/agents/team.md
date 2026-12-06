@@ -8,7 +8,7 @@ This file holds only facts and the rule table. GitHub issues and PRs are the sta
 | --- | --- | --- |
 | The coordinator (CEO) | `elon.md` | Priorities, user contact, dispatch |
 | architect-pm | `architect-pm.md` | One document per feature (intent, spec and units), issue triage, weekly list |
-| fullstack-dev | `fullstack-dev.md` | Isolated branch with its own tests. Antigravity, then Grok `grok-4.7`, then Claude, in that order (Claude first on sensitive units, owner 2026-11-29) |
+| fullstack-dev | `fullstack-dev.md` | Isolated branch with its own tests. Task-fit routing (`model-routing.md`): Grok `grok-4.7` first on bounded non-sensitive units (`--bounded`, `size:S`) when a `grok_hosts` slot is free, Antigravity then Claude on broad non-sensitive units, and Claude first on sensitive units (`--sensitive`) |
 | qa-sdet | `qa-sdet.md` | Verifier Verdict (`script/post-verdict.sh`), Playwright runs, weekly swarm live lanes |
 | secops-finops | `secops-finops.md` | Money and auth PR reviews, weekly reconciliation |
 | support-csm | `support-csm.md` | Ticket triage, reply drafts and recurring pain points |
