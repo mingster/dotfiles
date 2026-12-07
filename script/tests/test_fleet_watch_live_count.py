@@ -198,6 +198,15 @@ class UnansweredAsk(unittest.TestCase):
         fw.unanswered_ask_notices(state, NOW, messages, workers)
         self.assertEqual(fw.unanswered_ask_notices(state, NOW + 2000, messages, workers), [])
 
+    def test_worker_done_older_than_the_ask_does_not_settle_it(self):
+        # A bounced worker_done keeps the worker going; its later ask still needs an answer (newest first inbox).
+        state, workers = {}, [live_worker('d1')]
+        done = {'id': 'msg_d1', 'type': 'worker_done', 'from': 'term_d1', 'to': 'run:run_1',
+                'subject': 'done', 'handled': True, 'payload': {'dispatchId': 'd1'}}
+        messages = [ask('msg_q1', 'd1'), done]
+        fw.unanswered_ask_notices(state, NOW, messages, workers)
+        self.assertEqual(len(fw.unanswered_ask_notices(state, NOW + 300, messages, workers)), 1)
+
     def test_gone_worker_is_not_raised(self):
         state = {}
         messages = [ask('msg_q1', 'd1')]

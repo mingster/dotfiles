@@ -2985,11 +2985,19 @@ def _threaded_reply(messages, ask_id):
                and ask_id in (m.get('threadId'), m.get('thread_id')) for m in messages)
 
 
-def _settled_dispatch(messages, dispatch):
-    """True when the asking dispatch already sent worker_done: it finished, so no answer is owed (#2403)."""
-    return any(isinstance(m, dict) and m.get('type') == 'worker_done'
-               and isinstance(m.get('payload'), dict) and m['payload'].get('dispatchId') == dispatch
-               for m in messages)
+def _settled_dispatch(messages, dispatch, ask_id):
+    """True when the asking dispatch sent worker_done after the ask: it finished, so no answer is owed (#2403).
+    The inbox lists newest first, so only a worker_done above the ask counts; a done that was bounced before the
+    ask does not settle it."""
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        if m.get('id') == ask_id:
+            return False
+        if (m.get('type') == 'worker_done' and isinstance(m.get('payload'), dict)
+                and m['payload'].get('dispatchId') == dispatch):
+            return True
+    return False
 
 
 def read_inbox_reply_threads():
@@ -3056,7 +3064,7 @@ def unanswered_ask_notices(state, now, messages, workers, answered=(), read_thre
             row.update(type=m['type'], subject=m.get('subject') or '', asked=m.get('created_at') or utc_stamp(now))
         was_answered = bool(row.get('answered'))
         if (mid in answered or replies - set(row['before']) or _threaded_reply(messages, mid)
-                or _settled_dispatch(messages, dispatch)):
+                or _settled_dispatch(messages, dispatch, mid)):
             row['answered'] = True
         if not row.get('answered') and not row.get('notified') and now - row['at'] >= ASK_REPLY_SECONDS and read_threads:
             if threads is None:
