@@ -2988,14 +2988,16 @@ def _threaded_reply(messages, ask_id):
 def _settled_dispatch(messages, dispatch, ask_id):
     """True when the asking dispatch sent worker_done after the ask: it finished, so no answer is owed (#2403).
     The inbox lists newest first, so only a worker_done above the ask counts; a done that was bounced before the
-    ask does not settle it."""
+    ask does not settle it, and neither does one Orca rejected (any rejection code)."""
     for m in messages:
         if not isinstance(m, dict):
             continue
         if m.get('id') == ask_id:
             return False
         if (m.get('type') == 'worker_done' and isinstance(m.get('payload'), dict)
-                and m['payload'].get('dispatchId') == dispatch):
+                and m['payload'].get('dispatchId') == dispatch
+                and not m['payload'].get('_orcaLifecycleRejection')
+                and not str(m.get('body') or '').startswith('Orca rejected this worker_done')):
             return True
     return False
 
@@ -3041,12 +3043,13 @@ def unanswered_ask_notices(state, now, messages, workers, answered=(), read_thre
     seen), when any non-ask message has the ask id as its thread id (what `orca orchestration reply --id` sends),
     or when the asking dispatch already sent worker_done. The concise inbox carries no thread id, so before an
     ask is raised `read_threads` (one inbox --full read, at most once a pass) supplies the thread links; a failed
-    read only means no thread links this pass (#2403)."""
+    read means no thread links this pass, and later passes read again while that ask stays open (#2403)."""
     live = {w['dispatchId']: w for w in workers or [] if isinstance(w, dict) and w.get('dispatchId') and worker_row_is_live(w)}
     book = state.setdefault('open_asks', {})
     seen = set()
     notices = []
     threads = None
+    read_failed = False
     for m in messages or []:
         if not isinstance(m, dict) or m.get('type') not in ASK_TYPES or not m.get('id'):
             continue
@@ -3066,15 +3069,20 @@ def unanswered_ask_notices(state, now, messages, workers, answered=(), read_thre
         if (mid in answered or replies - set(row['before']) or _threaded_reply(messages, mid)
                 or _settled_dispatch(messages, dispatch, mid)):
             row['answered'] = True
-        if not row.get('answered') and not row.get('notified') and now - row['at'] >= ASK_REPLY_SECONDS and read_threads:
-            if threads is None:
+        if (not row.get('answered') and (not row.get('notified') or row.get('threads_unread'))
+                and now - row['at'] >= ASK_REPLY_SECONDS and read_threads):
+            if threads is None and not read_failed:
                 try:
                     threads = read_threads()
                 except Exception as error:  # noqa: BLE001  no thread links this pass, never skip the rest
                     print('fleet-watch: thread read skipped: %s' % (repr(error),), file=sys.stderr)
-                    threads = {}
-            if threads.get(mid, set()) - {m.get('from') or '', handle}:
-                row['answered'] = True
+                read_failed = threads is None
+            if read_failed:
+                row['threads_unread'] = True
+            else:
+                row.pop('threads_unread', None)
+                if threads.get(mid, set()) - {m.get('from') or '', handle}:
+                    row['answered'] = True
         asked = row.get('asked') or utc_stamp(row['at'])
         if is_new:
             log_fleet_watch('ask %s %s from %s asked %s%s' % (

@@ -190,6 +190,39 @@ class UnansweredAsk(unittest.TestCase):
         notices = fw.unanswered_ask_notices(state, NOW + 300, [ask('msg_q1', 'd1')], workers, read_threads=broken)
         self.assertEqual(len(notices), 1)
 
+    def test_failed_thread_read_is_retried_until_it_finds_the_reply(self):
+        for failure in (fw.OrcaReadError('timeout'), None):
+            state, workers = {}, [live_worker('d1')]
+            reads = [failure, failure, {'msg_q1': {'run:run_1'}}]
+            def read():
+                result = reads.pop(0)
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            messages = [ask('msg_q1', 'd1')]
+            def run(at):
+                return fw.unanswered_ask_notices(state, at, messages, workers, read_threads=read)
+            run(NOW)
+            self.assertEqual(len(run(NOW + 300)), 1)
+            self.assertEqual(run(NOW + 600), [])
+            self.assertEqual(run(NOW + 900), [])
+            self.assertTrue(state['open_asks']['msg_q1']['answered'])
+            self.assertEqual(run(NOW + 1200), [])
+            self.assertEqual(reads, [])
+
+    def test_rejected_worker_done_does_not_settle_the_ask(self):
+        # Both shapes: the concise view shows only Orca's body, the full view also marks the payload.
+        shapes = (
+            {'body': 'Orca rejected this worker_done: worker_done requires taskId.', 'payload': {'dispatchId': 'd1'}},
+            {'payload': {'dispatchId': 'd1', '_orcaLifecycleRejection': {'code': 'worker_identity_changed'}}},
+        )
+        for shape in shapes:
+            state, workers = {}, [live_worker('d1')]
+            done = dict({'id': 'msg_d1', 'type': 'worker_done', 'from': 'term_d1', 'to': 'run:run_1'}, **shape)
+            messages = [done, ask('msg_q1', 'd1')]
+            fw.unanswered_ask_notices(state, NOW, messages, workers)
+            self.assertEqual(len(fw.unanswered_ask_notices(state, NOW + 300, messages, workers)), 1, shape)
+
     def test_ask_from_a_dispatch_that_sent_worker_done_is_settled(self):
         state, workers = {}, [live_worker('d1')]
         done = {'id': 'msg_d1', 'type': 'worker_done', 'from': 'term_d1', 'to': 'run:run_1',
