@@ -290,7 +290,7 @@ esac
     import shutil; shutil.rmtree(lock)
     # Persisted limits govern both worktree selection and the shared machine budget.
     settings=root/'home/.config/heavy-gate/slots.conf'; settings.parent.mkdir(parents=True)
-    fingerprint=hashlib.sha256(json.dumps({'hw.model':'fixture','hw.ncpu':12,'hw.memsize':1000000000},sort_keys=True).encode()).hexdigest()
+    fingerprint=hashlib.sha256(json.dumps({'hw.model':'fixture','hw.ncpu':12,'hw.memsize':1024**3},sort_keys=True).encode()).hexdigest()
     def limits(slots):
         settings.write_text(f'slots={slots}\nload_max=12\n# fingerprint={fingerprint}\n')
     def invoke(extra=None):

@@ -100,7 +100,11 @@ def fingerprint():
         model_path = Path('/sys/class/dmi/id/product_name')
         model = model_path.read_text().strip() if model_path.exists() else platform.machine()
         total, _, memory = hardware()
-    fields = {'hw.model': model, 'hw.ncpu': total, 'hw.memsize': memory}
+    # Nearest GiB, still in bytes: Linux reports a few KB more or less across reboots (miniu
+    # 15.04 GiB), which must not invalidate slots.conf, while a real RAM change still does.
+    # macOS memsize is already whole GiB, so its fingerprints are unchanged (#2403).
+    gib = 1024 ** 3
+    fields = {'hw.model': model, 'hw.ncpu': total, 'hw.memsize': round(memory / gib) * gib}
     digest = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
     return digest, fields
 

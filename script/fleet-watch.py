@@ -2985,6 +2985,29 @@ def _threaded_reply(messages, ask_id):
                and ask_id in (m.get('threadId'), m.get('thread_id')) for m in messages)
 
 
+def _settled_dispatch(messages, dispatch):
+    """True when the asking dispatch already sent worker_done: it finished, so no answer is owed (#2403)."""
+    return any(isinstance(m, dict) and m.get('type') == 'worker_done'
+               and isinstance(m.get('payload'), dict) and m['payload'].get('dispatchId') == dispatch
+               for m in messages)
+
+
+def read_inbox_reply_threads():
+    """Ask id to the senders of non-ask messages threaded to it, from one inbox --full read. The concise inbox the
+    pass reads has no thread id, so an `orca orchestration reply --id` answer is only visible here (#2403)."""
+    inbox = rpc('orchestration', 'inbox', '--limit', '5000', '--full')
+    if not isinstance(inbox, dict) or not isinstance(inbox.get('messages'), list):
+        raise OrcaReadError('malformed full inbox reply')
+    threads = {}
+    for m in inbox['messages']:
+        if not isinstance(m, dict) or m.get('type') in ASK_TYPES:
+            continue
+        thread = m.get('thread_id') or m.get('threadId')
+        if thread and thread != m.get('id'):
+            threads.setdefault(thread, set()).add(m.get('from_handle') or m.get('from') or '')
+    return threads
+
+
 def answered_asks_path():
     """Ask ids that orca-reply.sh found already answered (answer_conflict, #1838)."""
     return Path(os.environ.get('ORCA_REPLY_ANSWERED_FILE')
@@ -2999,7 +3022,7 @@ def read_answered_asks(path=None):
     return {line.strip() for line in text.splitlines()[-500:] if line.strip()}
 
 
-def unanswered_ask_notices(state, now, messages, workers, answered=()):
+def unanswered_ask_notices(state, now, messages, workers, answered=(), read_threads=None):
     """Urgent notice, once per message, for a question or escalation from a live worker that nothing answered
     within 5 minutes (#1781, #1947).
 
@@ -3007,11 +3030,15 @@ def unanswered_ask_notices(state, now, messages, workers, answered=()):
     read, so it is no answer (#1947). An ask has an answer when its id is in `answered` (orca-reply.sh got
     answer_conflict) (#1838), when a later
     non-ask message went to the worker's dispatch or terminal (one not already in the inbox when the ask was first
-    seen), or when any non-ask message has the ask id as its thread id (what `orca orchestration reply --id` sends)."""
+    seen), when any non-ask message has the ask id as its thread id (what `orca orchestration reply --id` sends),
+    or when the asking dispatch already sent worker_done. The concise inbox carries no thread id, so before an
+    ask is raised `read_threads` (one inbox --full read, at most once a pass) supplies the thread links; a failed
+    read only means no thread links this pass (#2403)."""
     live = {w['dispatchId']: w for w in workers or [] if isinstance(w, dict) and w.get('dispatchId') and worker_row_is_live(w)}
     book = state.setdefault('open_asks', {})
     seen = set()
     notices = []
+    threads = None
     for m in messages or []:
         if not isinstance(m, dict) or m.get('type') not in ASK_TYPES or not m.get('id'):
             continue
@@ -3028,8 +3055,18 @@ def unanswered_ask_notices(state, now, messages, workers, answered=()):
         if is_new:
             row.update(type=m['type'], subject=m.get('subject') or '', asked=m.get('created_at') or utc_stamp(now))
         was_answered = bool(row.get('answered'))
-        if mid in answered or replies - set(row['before']) or _threaded_reply(messages, mid):
+        if (mid in answered or replies - set(row['before']) or _threaded_reply(messages, mid)
+                or _settled_dispatch(messages, dispatch)):
             row['answered'] = True
+        if not row.get('answered') and not row.get('notified') and now - row['at'] >= ASK_REPLY_SECONDS and read_threads:
+            if threads is None:
+                try:
+                    threads = read_threads()
+                except Exception as error:  # noqa: BLE001  no thread links this pass, never skip the rest
+                    print('fleet-watch: thread read skipped: %s' % (repr(error),), file=sys.stderr)
+                    threads = {}
+            if threads.get(mid, set()) - {m.get('from') or '', handle}:
+                row['answered'] = True
         asked = row.get('asked') or utc_stamp(row['at'])
         if is_new:
             log_fleet_watch('ask %s %s from %s asked %s%s' % (
@@ -13768,7 +13805,8 @@ def _main():
         state.pop('orca_inventory_skip_latched', None)
         try:
             notices += gone_remote_dispatch_notices(workers, state, rpc)
-            notices += unanswered_ask_notices(state, now, inv['messages'], workers, answered=read_answered_asks())
+            notices += unanswered_ask_notices(state, now, inv['messages'], workers, answered=read_answered_asks(),
+                                              read_threads=read_inbox_reply_threads)
             notices += take_ask_reply_lines(state)
             write_open_work(state, workers, config, now, open_work_path(args.state))
         except Exception as error:

@@ -49,7 +49,7 @@ esac
         path = self.root/'.config/heavy-gate/slots.conf'
         path.parent.mkdir(parents=True, exist_ok=True)
         import hashlib, json
-        digest = hashlib.sha256(json.dumps({'hw.model': 'fixture', 'hw.ncpu': 12, 'hw.memsize': 1000000000}, sort_keys=True).encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps({'hw.model': 'fixture', 'hw.ncpu': 12, 'hw.memsize': 1024 ** 3}, sort_keys=True).encode()).hexdigest()
         path.write_text(f'slots={slots}\nload_max={load}\n# fingerprint={digest}\n')
         return path
 
@@ -1226,6 +1226,18 @@ time.sleep(1.5 if invocation == 1 else 0.15 if invocation == 2 else 0.6)
         _, err = self.finish(p)
         self.assertEqual(err.count('recalibrate'), 1)
         self.assertIn('slots=2 load_max=12', err)
+
+    def test_fingerprint_ignores_kernel_memory_jitter_but_not_ram_change(self):
+        # miniu reports about 20 KB less or more memory across reboots (#2403).
+        def digest(memory):
+            with mock.patch.dict(os.environ, dict(self.env, HEAVY_GATE_HARDWARE=f'12 8 {memory}'), clear=True):
+                return module.fingerprint()[0]
+        # miniu's real MemTotal, and a value just under a whole MiB and GiB boundary.
+        for base in (15775016 * 1024, 16 * 1024 ** 3 - 10 * 1024):
+            with self.subTest(base=base):
+                self.assertEqual(digest(base), digest(base + 20 * 1024))
+                self.assertEqual(digest(base), digest(base - 20 * 1024))
+                self.assertNotEqual(digest(base), digest(base + 1024 ** 3))
 
     def test_calibration_has_exclusive_machine_budget(self):
         self.config()
