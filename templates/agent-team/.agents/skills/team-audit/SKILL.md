@@ -15,6 +15,8 @@ Start one supervised Orca worker through `~/dotfiles/script/heavy-gate.sh` that 
 
 Hand each class to `/correct`. It picks the level and proves the check fails on a real past mistake. A change to the rule table in `~/dotfiles/templates/agent-team/docs/agents/team.md` goes to the coordinator as a draft on a branch with no `Owner-approved:` trailer. Once the report is published, set each used log row's fix ticket and status.
 
+Standing owner rule (Mingster 2026-12-07, #2403): the audit items always include `mingster/dotfiles`. A fix to a shared script, gate or rule table goes upstream in dotfiles (one linked issue there) alongside the project fix, never only in the project copy.
+
 ## 3. Metrics
 
 Run `ROLE_RECEIPT_BASE="<head shas of the previous audit>" ~/dotfiles/script/team-audit.sh --report` (default projects come from the untracked `script/team-audit.local.conf`, one root per line; pass project roots to override). Never run `skills update`. Its `FINDING` lines are existing checks that failed; each also goes to `/correct` like a class, and a `WARN` line is a gap, not a clean record. `--report` runs `bun script/team-audit-metrics.ts --repo <owner/name>` per project (two gh calls each); stdout is one `key=value` line per metric (`n=` sample counts on rates and medians; month counts are plain integers). Missing data reads unknown, never zero.

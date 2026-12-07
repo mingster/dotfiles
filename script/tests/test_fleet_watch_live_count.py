@@ -143,6 +143,103 @@ class UnansweredAsk(unittest.TestCase):
         self.assertTrue(state['open_asks']['msg_q1']['answered'])
         self.assertEqual(fw.waiting_on_coordinator(state, workers), set())
 
+    def full_reply_inbox(self):
+        # `orca orchestration inbox --full` row for `orca orchestration reply --id msg_q1`, as Orca returns it.
+        return {'messages': [
+            {'id': 'msg_r3', 'from_handle': 'run:run_1', 'to_handle': 'dispatch:d1', 'subject': 'Re: Question',
+             'type': 'status', 'thread_id': 'msg_q1', 'payload': None, 'read': 1},
+            {'id': 'msg_q1', 'from_handle': 'term_d1', 'to_handle': 'run:run_1', 'type': 'question',
+             'thread_id': 'msg_q1', 'payload': '{"dispatchId": "d1"}', 'read': 1}]}
+
+    def test_direct_orca_reply_already_in_the_inbox_clears_it(self):
+        # #2403: the coordinator answered with `orca orchestration reply --id` before fleet-watch first saw the ask.
+        # The concise inbox has no thread id and the reply predates the ask's first pass, so only the --full read
+        # links it.
+        state, workers = {}, [live_worker('d1')]
+        concise_reply = {'id': 'msg_r3', 'type': 'status', 'from': 'run:run_1', 'to': 'dispatch:d1',
+                         'subject': 'Re: Question', 'handled': True}
+        messages = [concise_reply, ask('msg_q1', 'd1')]
+        calls = []
+        def rpc(*args):
+            calls.append(args)
+            return self.full_reply_inbox()
+        with mock.patch.object(fw, 'rpc', rpc):
+            read = fw.read_inbox_reply_threads
+            self.assertEqual(fw.unanswered_ask_notices(state, NOW, messages, workers, read_threads=read), [])
+            self.assertEqual(calls, [])  # no --full read before an ask is due
+            self.assertEqual(fw.unanswered_ask_notices(state, NOW + 300, messages, workers, read_threads=read), [])
+            self.assertEqual(fw.unanswered_ask_notices(state, NOW + 900, messages, workers, read_threads=read), [])
+        self.assertEqual(calls, [('orchestration', 'inbox', '--limit', '5000', '--full')])
+        self.assertTrue(state['open_asks']['msg_q1']['answered'])
+        self.assertEqual(fw.waiting_on_coordinator(state, workers), set())
+
+    def test_thread_message_from_the_asker_itself_is_no_answer(self):
+        state, workers = {}, [live_worker('d1')]
+        own = {'messages': [{'id': 'msg_f1', 'from_handle': 'term_d1', 'type': 'status', 'thread_id': 'msg_q1'}]}
+        with mock.patch.object(fw, 'rpc', lambda *args: own):
+            fw.unanswered_ask_notices(state, NOW, [ask('msg_q1', 'd1')], workers, read_threads=fw.read_inbox_reply_threads)
+            notices = fw.unanswered_ask_notices(state, NOW + 300, [ask('msg_q1', 'd1')], workers,
+                                                read_threads=fw.read_inbox_reply_threads)
+        self.assertEqual(len(notices), 1)
+
+    def test_failed_thread_read_still_raises_the_ask(self):
+        state, workers = {}, [live_worker('d1')]
+        def broken():
+            raise fw.OrcaReadError('timeout')
+        fw.unanswered_ask_notices(state, NOW, [ask('msg_q1', 'd1')], workers, read_threads=broken)
+        notices = fw.unanswered_ask_notices(state, NOW + 300, [ask('msg_q1', 'd1')], workers, read_threads=broken)
+        self.assertEqual(len(notices), 1)
+
+    def test_failed_thread_read_is_retried_until_it_finds_the_reply(self):
+        for failure in (fw.OrcaReadError('timeout'), None):
+            state, workers = {}, [live_worker('d1')]
+            reads = [failure, failure, {'msg_q1': {'run:run_1'}}]
+            def read():
+                result = reads.pop(0)
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            messages = [ask('msg_q1', 'd1')]
+            def run(at):
+                return fw.unanswered_ask_notices(state, at, messages, workers, read_threads=read)
+            run(NOW)
+            self.assertEqual(len(run(NOW + 300)), 1)
+            self.assertEqual(run(NOW + 600), [])
+            self.assertEqual(run(NOW + 900), [])
+            self.assertTrue(state['open_asks']['msg_q1']['answered'])
+            self.assertEqual(run(NOW + 1200), [])
+            self.assertEqual(reads, [])
+
+    def test_rejected_worker_done_does_not_settle_the_ask(self):
+        # Both shapes: the concise view shows only Orca's body, the full view also marks the payload.
+        shapes = (
+            {'body': 'Orca rejected this worker_done: worker_done requires taskId.', 'payload': {'dispatchId': 'd1'}},
+            {'payload': {'dispatchId': 'd1', '_orcaLifecycleRejection': {'code': 'worker_identity_changed'}}},
+        )
+        for shape in shapes:
+            state, workers = {}, [live_worker('d1')]
+            done = dict({'id': 'msg_d1', 'type': 'worker_done', 'from': 'term_d1', 'to': 'run:run_1'}, **shape)
+            messages = [done, ask('msg_q1', 'd1')]
+            fw.unanswered_ask_notices(state, NOW, messages, workers)
+            self.assertEqual(len(fw.unanswered_ask_notices(state, NOW + 300, messages, workers)), 1, shape)
+
+    def test_ask_from_a_dispatch_that_sent_worker_done_is_settled(self):
+        state, workers = {}, [live_worker('d1')]
+        done = {'id': 'msg_d1', 'type': 'worker_done', 'from': 'term_d1', 'to': 'run:run_1',
+                'subject': 'done', 'handled': False, 'payload': {'dispatchId': 'd1'}}
+        messages = [done, ask('msg_q1', 'd1')]
+        fw.unanswered_ask_notices(state, NOW, messages, workers)
+        self.assertEqual(fw.unanswered_ask_notices(state, NOW + 2000, messages, workers), [])
+
+    def test_worker_done_older_than_the_ask_does_not_settle_it(self):
+        # A bounced worker_done keeps the worker going; its later ask still needs an answer (newest first inbox).
+        state, workers = {}, [live_worker('d1')]
+        done = {'id': 'msg_d1', 'type': 'worker_done', 'from': 'term_d1', 'to': 'run:run_1',
+                'subject': 'done', 'handled': True, 'payload': {'dispatchId': 'd1'}}
+        messages = [ask('msg_q1', 'd1'), done]
+        fw.unanswered_ask_notices(state, NOW, messages, workers)
+        self.assertEqual(len(fw.unanswered_ask_notices(state, NOW + 300, messages, workers)), 1)
+
     def test_gone_worker_is_not_raised(self):
         state = {}
         messages = [ask('msg_q1', 'd1')]
