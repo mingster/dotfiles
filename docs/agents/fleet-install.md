@@ -102,7 +102,7 @@ delete is written first to `~/agent-state/branch-prune/<date>.log`. Preview with
 `AGENT_CLI_<TOOL>_VERSION`, else to the coordinator's version in `~/agent-state/fleet-floor.json` (written by
 `fleet-toolchain-check.sh` on the coordinator). The coordinator itself is moved only by the environment variables.
 
-- `claude`, `grok` and an npm `copilot` move to the target. The script exits 1 when one does not.
+- `claude`, `grok` and an npm `copilot` move to the target. One that does not is named on stderr, and the exit code stays 0 so `install.sh` goes on.
 - The Homebrew `copilot` cannot pin a version. An older one runs `copilot update`, and a difference is printed.
 - `agy` is only reported, never updated (#2323, a new binary loses the sign-in).
 

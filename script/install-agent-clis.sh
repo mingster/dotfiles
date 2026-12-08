@@ -8,7 +8,7 @@
 # the end and the script exits 1.
 # Versions (#2406): the target is AGENT_CLI_<TOOL>_VERSION, else the coordinator's version in
 # $AGENT_STATE_DIR/fleet-floor.json (ignored on the coordinator itself); no target, no change. claude, grok and an
-# npm copilot move to the target, and exit 1 if they do not. The Homebrew copilot cannot pin: an older one takes the
+# npm copilot move to the target, and are named on stderr if they do not (exit stays 0: install.sh stops on a failure). The Homebrew copilot cannot pin: an older one takes the
 # latest, and a difference is reported. agy is only reported, because a new agy binary loses the sign-in (#2323).
 # Usage: install-agent-clis.sh [-h|--help]   (--vendor-install is the internal re-entry flag)
 set -euo pipefail
@@ -156,4 +156,4 @@ fi
 if [ -n "$unaligned" ]; then
   echo "install-agent-clis: version not aligned:$unaligned" >&2
 fi
-[ -z "$failed$unaligned" ] || exit 1
+[ -z "$failed" ] || exit 1

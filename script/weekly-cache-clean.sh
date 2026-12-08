@@ -16,6 +16,8 @@ esac
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib/node-modules-store.sh
 . "$here/lib/node-modules-store.sh"
+# shellcheck source=lib/find-orca-dir.sh
+. "$here/lib/find-orca-dir.sh"
 
 state=${WRAP_UP_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team}
 stamp=$state/weekly-cache-clean.stamp
@@ -40,6 +42,8 @@ case "$(uname -s)" in
     plain_caches=("$HOME/.cache/cursor-compile-cache" "$HOME/.cache/node-gyp" "$HOME/.cache/drkonqi" "$HOME/.cache/go-build") ;;
 esac
 export PATH="$PATH:$HOME/.asdf/shims"
+# PATH first, then the app and the other known places. Empty only on a host that has no Orca at all.
+orca_cli=$(command -v orca) || { orca_cli=$(find_orca_dir) && orca_cli=$orca_cli/orca; } || orca_cli=''
 
 now=$(date +%s)
 last=$(cat "$stamp" 2>/dev/null)
@@ -250,8 +254,8 @@ clean_npx() { # the whole folder when nothing in it is in use, else only the unu
 # has not installed it has no say. Fails, with the reason on stdout, when nothing can be known: then nothing is removed.
 wanted_browsers() {
   local repos repo manifest dir json found=0
-  if command -v orca >/dev/null 2>&1; then
-    repos=$(orca repo list --json 2>/dev/null | jq -er '.result.repos | map(select(.kind == "git") | .path) | .[]') \
+  if [ -n "$orca_cli" ]; then
+    repos=$("$orca_cli" repo list --json 2>/dev/null | jq -er '.result.repos | map(select(.kind == "git") | .path) | .[]') \
       || { echo 'cannot read orca repo list'; return 1; }
   else # no Orca on this host (#2406): the "prune-repo <path>" lines of coordinator.conf name the main checkouts
     repos=$(awk -v home="$HOME" '$1 == "prune-repo" { sub(/^[ \t]*prune-repo[ \t]+/, ""); print (/^\// ? $0 : home "/" $0) }' \
@@ -289,7 +293,7 @@ clean_playwright() {
   if who=$(playwright_busy); then skip Playwright "a process is running: $who"; return; fi
   if ! wanted=$(wanted_browsers); then
     # Without Orca, finding no Playwright is the host's normal state, not a part to retry: the stamp may still advance.
-    if ! command -v orca >/dev/null 2>&1 && [ "${wanted##*$'\n'}" = 'no main checkout has Playwright installed' ]; then
+    if [ -z "$orca_cli" ] && [ "${wanted##*$'\n'}" = 'no main checkout has Playwright installed' ]; then
       echo 'Playwright browsers left alone: no orca, and no listed checkout has Playwright installed'; return
     fi
     skip Playwright "${wanted##*$'\n'}"; return

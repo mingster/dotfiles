@@ -315,7 +315,7 @@ check "aligned: no mismatch line" "$(! grep -q mismatch "$work/out"; echo $?)"
 
 d=$work/stuck; align_case "$d" 1.0.0 3.0.0 4.0.0 5.0.0
 STUCK=1 run_cli "$d" "$d/real"
-check "stuck: an update that changes nothing exits 1" "$([[ $ec == 1 ]]; echo $?)"
+check "stuck: a failed alignment does not fail the install" "$ec"
 check "stuck: names claude" "$(grep -q '^install-agent-clis: version not aligned: claude$' "$work/err"; echo $?)"
 
 # The Homebrew cask cannot pin a version: an older copilot takes the latest, a newer one is only reported.
