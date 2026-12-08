@@ -14,7 +14,7 @@ trap 'rm -rf "$work"' EXIT
 tests=0
 
 mkdir "$work/bin" "$work/home"
-for stub in curl claude agy grok; do
+for stub in curl claude agy grok copilot; do
   printf '#!/usr/bin/env bash\necho "%s $*" >> "%s/calls"\n' "$stub" "$work" > "$work/bin/$stub"
   chmod +x "$work/bin/$stub"
 done
@@ -64,7 +64,7 @@ new_case() { # <case dir>
   git -C "$d/dotfiles" add .zshrc
   ln -s "$d/dotfiles/.zshrc" "$d/home/.zshrc"
   printf '#!/usr/bin/env bash\necho "curl $*" >> "%s/calls"\ncat "%s/payload"\n' "$d" "$d" > "$d/bin/curl"
-  for stub in agy grok; do
+  for stub in agy grok copilot; do
     printf '#!/usr/bin/env bash\necho "%s $*" >> "%s/calls"\n' "$stub" "$d" > "$d/bin/$stub"
   done
   chmod +x "$d/bin"/*
@@ -85,7 +85,7 @@ write_payload() { # <case dir> <shell lines...>: installs a claude on PATH, then
 run_installer() { # <case dir>: sets out, err, ec. PATH is the stub dir plus /usr/bin (git, python3); no host bin dirs.
   local d=$1
   ec=0
-  env -u ZDOTDIR -u ASDF_DATA_DIR HOME="$d/home" DOTFILES="$d/dotfiles" \
+  env -u ZDOTDIR -u ASDF_DATA_DIR -u AGENT_STATE_DIR HOME="$d/home" DOTFILES="$d/dotfiles" \
     PATH="$d/bin:/usr/bin:/bin" \
     bash "$root/script/install-agent-clis.sh" >"$work/out" 2>"$work/err" || ec=$?
 }
@@ -161,7 +161,8 @@ case "\$*" in
   *x.ai*) cat "$d/payload.grok" ;;
 esac
 STUB
-  chmod +x "$d/bin/curl"
+  printf '#!/usr/bin/env bash\necho "GitHub Copilot CLI 1.0.0."\n' > "$d/bin/copilot"
+  chmod +x "$d/bin/curl" "$d/bin/copilot"
   : > "$d/calls"
   mk_payload "$d" claude '$HOME/.local/bin' 'echo claude 1.0'
   mk_payload "$d" agy '$HOME/.local/bin' 'echo agy 1.0'
@@ -171,7 +172,7 @@ STUB
 run_cli() { # <case dir> [extra PATH dir]: PATH has the repo wrapper dir
   local d=$1
   ec=0
-  env -u ZDOTDIR -u ASDF_DATA_DIR HOME="$d/home" DOTFILES="$d/dotfiles" \
+  env -u ZDOTDIR -u ASDF_DATA_DIR -u AGENT_STATE_DIR HOME="$d/home" DOTFILES="$d/dotfiles" \
     PATH="$d/bin:$d/dotfiles/bin:${2:+$2:}/usr/bin:/bin" \
     bash "$root/script/install-agent-clis.sh" >"$work/out" 2>"$work/err" || ec=$?
 }
@@ -265,5 +266,83 @@ check "ssh: exits 0" "$ec"
 check "ssh: agy version line" "$(grep -q '^install-agent-clis: agy ok (agy 1.0)' "$work/out"; echo $?)"
 check "ssh: installer and agy saw no SSH variables" \
   "$([[ $(sort -u "$work/ssh/home/ssh-seen") == $'agy ssh=unset,unset,unset\ninstaller ssh=unset,unset,unset' ]]; echo $?)"
+
+# #2406: claude, grok and copilot follow the coordinator's versions; agy is only reported.
+# versioned <path> <version file> <--version format>: a CLI that records every other call and takes the new version.
+versioned() {
+  cat > "$1" <<STUB
+#!/usr/bin/env bash
+if [ "\$1" = --version ]; then printf '$3\n' "\$(cat "$2")"; exit 0; fi
+echo "\$(basename "\$0") \$*" >> "$(dirname "$2")/calls"
+[ -n "\${STUCK-}" ] || printf '%s' "\${*: -1}" | sed 's/.*@//' > "$2"
+STUB
+  chmod +x "$1"
+}
+align_case() { # <case dir> <claude> <agy> <grok> <copilot>
+  local d=$1
+  new_cli_case "$d"
+  mkdir -p "$d/real" "$d/home/agent-state"
+  printf '%s' "$2" > "$d/claude.v"; printf '%s' "$3" > "$d/agy.v"; printf '%s' "$4" > "$d/grok.v"; printf '%s' "$5" > "$d/copilot.v"
+  versioned "$d/bin/claude" "$d/claude.v" '%s (Claude Code)'
+  versioned "$d/real/agy" "$d/agy.v" '%s'
+  versioned "$d/bin/grok" "$d/grok.v" 'grok %s (abc123)'
+  versioned "$d/bin/copilot" "$d/copilot.v" 'GitHub Copilot CLI %s.'
+  printf '#!/usr/bin/env bash\necho "npm $*" >> "%s/calls"\nprintf "%%s" "${*: -1}" | sed "s/.*@//" > "%s/copilot.v"\n' "$d" "$d" > "$d/bin/npm"
+  chmod +x "$d/bin/npm"
+  printf '{"host":"not-this-host","tools":{"claude":"2.0.0","agy":"3.0.0","grok":"4.0.0","copilot":"5.0.0"}}\n' > "$d/home/agent-state/fleet-floor.json"
+}
+# A copilot installed by npm lives under node_modules, which is how the script tells it from the Homebrew cask.
+npm_copilot() { # <case dir>
+  mkdir -p "$1/lib/node_modules/@github/copilot"
+  mv "$1/bin/copilot" "$1/lib/node_modules/@github/copilot/npm-loader.js"
+  ln -s "$1/lib/node_modules/@github/copilot/npm-loader.js" "$1/bin/copilot"
+}
+
+d=$work/align; align_case "$d" 1.0.0 1.0.0 1.0.0 1.0.0; npm_copilot "$d"
+run_cli "$d" "$d/real"
+check "align: exits 0" "$ec"
+check "align: claude installs the target" "$(grep -qx 'claude install 2.0.0' "$d/calls"; echo $?)"
+check "align: grok updates to the target" "$(grep -qx 'grok update --version 4.0.0' "$d/calls"; echo $?)"
+check "align: copilot installs the target through npm" "$(grep -qx 'npm install -g @github/copilot@5.0.0' "$d/calls"; echo $?)"
+check "align: agy is never updated" "$(! grep -q '^agy \|antigravity.google' "$d/calls"; echo $?)"
+check "align: agy mismatch is reported" "$(grep -q '^install-agent-clis: agy mismatch: have 1.0.0, want 3.0.0' "$work/out"; echo $?)"
+
+d=$work/aligned; align_case "$d" 2.0.0 3.0.0 4.0.0 5.0.0
+run_cli "$d" "$d/real"
+check "aligned: exits 0" "$ec"
+check "aligned: nothing is changed" "$([[ ! -s $d/calls ]]; echo $?)"
+check "aligned: no mismatch line" "$(! grep -q mismatch "$work/out"; echo $?)"
+
+d=$work/stuck; align_case "$d" 1.0.0 3.0.0 4.0.0 5.0.0
+STUCK=1 run_cli "$d" "$d/real"
+check "stuck: a failed alignment does not fail the install" "$ec"
+check "stuck: names claude" "$(grep -q '^install-agent-clis: version not aligned: claude$' "$work/err"; echo $?)"
+
+# The Homebrew cask cannot pin a version: an older copilot takes the latest, a newer one is only reported.
+d=$work/cask; align_case "$d" 2.0.0 3.0.0 4.0.0 6.0.0
+run_cli "$d" "$d/real"
+check "newer cask copilot: exits 0, nothing changed" "$([[ $ec == 0 && ! -s $d/calls ]]; echo $?)"
+check "newer cask copilot: reported" "$(grep -q '^install-agent-clis: copilot mismatch: have 6.0.0, want 5.0.0' "$work/out"; echo $?)"
+d=$work/caskold; align_case "$d" 2.0.0 3.0.0 4.0.0 1.0.0
+STUCK=1 run_cli "$d" "$d/real"
+check "older cask copilot: runs copilot update" "$(grep -qx 'copilot update' "$d/calls"; echo $?)"
+check "older cask copilot: still reported, exit 0" "$([[ $ec == 0 ]] && grep -q 'copilot mismatch' "$work/out"; echo $?)"
+
+# The coordinator is the reference: its own floor file never moves it. An env target still does.
+d=$work/coord; align_case "$d" 9.0.0 9.0.0 9.0.0 9.0.0
+sed -i.bak "s/not-this-host/$(hostname -s)/" "$d/home/agent-state/fleet-floor.json"
+run_cli "$d" "$d/real"
+check "coordinator: nothing is changed" "$([[ $ec == 0 && ! -s $d/calls ]]; echo $?)"
+AGENT_CLI_CLAUDE_VERSION=7.0.0 run_cli "$d" "$d/real"
+check "env target wins" "$(grep -qx 'claude install 7.0.0' "$d/calls"; echo $?)"
+
+# A missing copilot is installed at the target with npm when there is no brew.
+d=$work/nocopilot; align_case "$d" 2.0.0 3.0.0 4.0.0 5.0.0
+rm "$d/bin/copilot"
+if ! PATH=/usr/bin:/bin command -v brew copilot >/dev/null; then
+  printf '#!/usr/bin/env bash\necho "npm $*" >> "%s/calls"\nprintf "#!/bin/sh\\necho GitHub Copilot CLI 5.0.0.\\n" > "%s/bin/copilot"\nchmod +x "%s/bin/copilot"\n' "$d" "$d" "$d" > "$d/bin/npm"
+  run_cli "$d" "$d/real"
+  check "missing copilot: npm installs the target" "$([[ $ec == 0 ]] && grep -qx 'npm install -g @github/copilot@5.0.0' "$d/calls"; echo $?)"
+fi
 
 printf 'PASS: %s tests\n' "$tests"

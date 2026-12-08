@@ -195,6 +195,25 @@ check 'dry run lists even when not due' has "would remove $pw/chromium-1200"
 setup; age_stamp 8; rc=0; bash "$script" > "$tmp/output" 2>&1 || rc=$?
 check 'no argument previews and removes nothing' test -d "$pw/chromium-1200" -a -d "$HOME/.npm/_npx/abc" -a ! -s "$tmp/npm.log"
 
+# #2406: a host with no Orca (miniu) reads the main checkouts from coordinator.conf, and still writes the stamp.
+mkdir -p "$tmp/noorca"
+for t in npm ps uname xcrun; do cp "$tmp/bin/$t" "$tmp/noorca/$t"; done
+ln -sf "$(command -v jq)" "$tmp/noorca/jq"
+noorca() { rc=0; env -u AGENT_STATE_DIR FLEET_ORCA_APP_BIN="${APP_BIN:-$tmp/no-app}" PATH="$tmp/noorca:/usr/bin:/bin" bash "$script" --apply > "$tmp/output" 2>&1 || rc=$?; }
+listed() { mkdir -p "$HOME/agent-state"; printf 'coordinator x\nprune-repo %s\n' "$1" > "$HOME/agent-state/coordinator.conf"; }
+setup; age_stamp 8; listed "$tmp/repo"; noorca
+check 'no orca: the listed checkout decides which browsers stay' test ! -e "$pw/chromium-1200" -a -d "$pw/chromium-1255"
+check 'no orca: the stamp advances' fresh_stamp
+setup; age_stamp 8; noorca
+check 'no orca and no checkout list: browsers stay' test -d "$pw/chromium-1200" -a -d "$pw/chromium-1255"
+check 'no orca and no checkout list: the run is not partial' has 'weekly-cache-clean: ran, freed'
+check 'no orca and no checkout list: it says why' has 'Playwright browsers left alone'
+check 'no orca and no checkout list: the stamp advances' fresh_stamp
+# An Orca app that is installed but off PATH (a bare Mac shell) is not "no Orca": its repo list decides, and a failure stays partial.
+mkdir -p "$tmp/app"; printf '#!/bin/sh\nexit 1\n' > "$tmp/app/orca"; chmod +x "$tmp/app/orca"
+setup; age_stamp 8; listed "$tmp/repo"; APP_BIN="$tmp/app" noorca
+check 'orca off PATH: a failing repo list keeps browsers' test -d "$pw/chromium-1200"
+check 'orca off PATH: the run stays partial' has 'weekly-cache-clean: partial'
 # remove() guard, called alone. A path that climbs out of _npx or the browser cache, a browser the scan did not choose,
 # and a link on the way down must all be refused, and the target must survive.
 rm_call() { rc=0; ( p=$1; set +e; set --; source "$script" >/dev/null; dry=0; stale_browsers=(${STALE:-}); remove "$p" ) > "$tmp/output" 2>&1 || rc=$?; }

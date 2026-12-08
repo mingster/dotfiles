@@ -85,6 +85,7 @@ round() {
     WRAP_UP_SCHEDULED_WRAP_UP="$tmp/wrap-up.sh" WRAP_UP_ISSUE_REPO="${ISSUE_REPO-o/r}" WRAP_UP_CALL_TIMEOUT="${CALL_TIMEOUT:-20}" \
     ${ROUND_LIMIT:+WRAP_UP_SCHEDULED_REPO_LIMIT="$ROUND_LIMIT"} ${KILL_GRACE:+WRAP_UP_SCHEDULED_KILL_GRACE="$KILL_GRACE"} \
     ${PRECHECK_TIMEOUT:+WRAP_UP_PRECHECK_TIMEOUT="$PRECHECK_TIMEOUT"} \
+    WRAP_UP_SCHEDULED_LOAD_WAIT="${LOAD_WAIT:-0}" ${LOAD_RETRIES:+WRAP_UP_SCHEDULED_LOAD_RETRIES="$LOAD_RETRIES"} \
     FAKE_CALLS="$calls" FAKE_FAIL_CODE="${FAKE_FAIL_CODE:-3}" FAKE_FAIL_REPO="${FAIL_REPO:-none}" FAKE_ORCA="${FAKE_ORCA:-ready}" FAKE_BLOCK="${FAKE_BLOCK:-}" \
     FAKE_REPOS="${FAKE_REPOS:-ok}" FAKE_REPO_LIST="$tmp/repos.json" FAKE_SLEEP="${FAKE_SLEEP:-}" \
     FAKE_GH_LOG="$ghlog" FAKE_GH_OPEN="$tmp/gh-open.json" FAKE_GH_LIST_FAIL="${FAKE_GH_LIST_FAIL:-}" FAKE_GH_PUBLIC="${FAKE_GH_PUBLIC:-}" \
@@ -101,7 +102,7 @@ round() {
 waitfor() { local i=0; while [ ! -e "$1" ] && [ "$i" -lt 200000 ]; do i=$((i+1)); done; [ -e "$1" ]; }
 reset() {
   rm -rf "$calls" "$log" "$detail" "$ghlog" "$tmp/gh-open.json" "$tmp/state"/* "$tmp/app"/* "$tmp/home/.local/bin"/* "$tmp/home/.orca/cli/bin"/*
-  FAKE_BLOCK=; FAKE_ORCA=ready; FAKE_REPOS=ok; FAKE_SLEEP=; LOAD=1; FAIL_REPO=none; ROUND_PATH=; APP_BIN=; ROUND_LIMIT=; CALL_TIMEOUT=; FAKE_GH_LIST_FAIL=; KILL_GRACE=; FAKE_GH_PUBLIC=; PRECHECK_TIMEOUT=; unset ISSUE_REPO
+  FAKE_BLOCK=; FAKE_ORCA=ready; FAKE_REPOS=ok; FAKE_SLEEP=; LOAD=1; FAIL_REPO=none; ROUND_PATH=; APP_BIN=; ROUND_LIMIT=; CALL_TIMEOUT=; FAKE_GH_LIST_FAIL=; KILL_GRACE=; FAKE_GH_PUBLIC=; PRECHECK_TIMEOUT=; LOAD_WAIT=; LOAD_RETRIES=; unset ISSUE_REPO
   unset LOAD_CMD CORES_CMD BOARD_DONE_COORDINATOR_CONF WRAP_UP_BOARD_DONE BOARD_DONE_CALLS WRAP_UP_BOARD_CLEAN BOARD_CLEAN_CALLS BOARD_TIMEOUT
 }
 
@@ -217,6 +218,17 @@ LOAD=20 round; status=$?
 check 'load above the limit exits 0' test "$status" -eq 0
 check 'load above the limit runs nothing' test "$(ncalls)" -eq 0
 check 'load above the limit logs why' has 'load 20' "$log"
+check 'a load skip leaves a structured marker as the last log line' bash -c 'tail -n 1 "$1" | grep -Eq "skip: LOAD_SKIP host=[^ ]+ load=20 cores=4 retries=3 "' _ "$log"
+# #2406: the load is rechecked a few times before the round is skipped.
+reset
+rm -f "$tmp/load-reads"
+LOAD_CMD="echo x >> '$tmp/load-reads'; [ \$(wc -l < '$tmp/load-reads') -ge 3 ] && echo 1 || echo 20" round
+check 'a load that drops during the rechecks runs the round' test "$(ncalls)" -eq 2
+check 'a recovered load leaves no skip marker' lacks 'LOAD_SKIP' "$log"
+reset
+rm -f "$tmp/load-reads"
+LOAD_RETRIES=1 LOAD_CMD="echo x >> '$tmp/load-reads'; echo 20" round
+check 'the rechecks are bounded' test "$(wc -l < "$tmp/load-reads" | tr -d ' ')" -eq 2 -a "$(ncalls)" -eq 0
 reset
 LOAD=2.8 round
 check 'load at exactly 0.7 per core is skipped' test "$(ncalls)" -eq 0

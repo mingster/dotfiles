@@ -204,7 +204,8 @@ write_floor() {
   local t v tools='{}'
   same_host "$me" "$baseline_host" && [ -d "$state_dir" ] || return 0
   [ "$(host_tool_state "$baseline_host" git)" = unreachable ] && return 0
-  for t in $TOOLS; do
+  # copilot is recorded for install-agent-clis.sh only; the per host check does not require it.
+  for t in $TOOLS copilot; do
     v=$(host_tool_ver "$baseline_host" "$t")
     [ -n "$v" ] && tools=$(jq -c --arg t "$t" --arg v "$v" '.[$t] = $v' <<<"$tools")
   done

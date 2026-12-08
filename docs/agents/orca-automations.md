@@ -47,7 +47,9 @@ The installer no longer registers this 10 minute round. `wrap-up.sh --scheduled`
 
 `script/wrap-up.sh --scheduled` runs one worktree cleanup round on this host. On the coordinator host it then runs `script/board-done.py --fleet`, which moves finished cards to Done on every paired Orca and skips a host it cannot reach, and `script/board-clean.py --fleet`, which removes a `completed` (Done) or `archived` card after 30 minutes, under the keep guards, on the host named by its dispatch record. A round takes a lock (one per host,
 under `~/.local/state/agent-team/`), finds the orca CLI, checks that `orca status --json` reports ready,
-skips when the 1 minute load divided by the cores is 0.7 or more, then runs `wrap-up.sh --apply` for each
+rechecks a 1 minute load of 0.7 per core or more 3 times, 30 seconds apart (`WRAP_UP_SCHEDULED_LOAD_RETRIES`,
+`WRAP_UP_SCHEDULED_LOAD_WAIT`), and then skips with a `skip: LOAD_SKIP` line that also becomes the run's result line. The
+daily round does the same. Otherwise it runs `wrap-up.sh --apply` for each
 git repo in `orca repo list`. There is no config file. A manual worktree cleanup run does not take the lock;
 worktree cleanup's own guards recheck before each delete.
 

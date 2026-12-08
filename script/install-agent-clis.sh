@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Install missing provider CLIs. Authentication remains an owner action.
+# Install missing provider CLIs and align their versions. Authentication remains an owner action.
 # Official installers: code.claude.com/docs/en/setup,
 # antigravity.google/docs/cli/install/, docs.x.ai/build/overview (grok:
 # curl -fsSL https://x.ai/cli/install.sh | bash, installs to ~/.grok/bin).
-# Each of claude, agy and grok is handled on its own: a CLI whose --version fails is installed, then
+# Each of claude, agy, grok and copilot is handled on its own: a CLI whose --version fails is installed, then
 # checked again. A failed installer never stops the others. Any CLI still not running is named at
 # the end and the script exits 1.
+# Versions (#2406): the target is AGENT_CLI_<TOOL>_VERSION, else the coordinator's version in
+# $AGENT_STATE_DIR/fleet-floor.json (ignored on the coordinator itself); no target, no change. claude, grok and an
+# npm copilot move to the target, and are named on stderr if they do not (exit stays 0: install.sh stops on a failure). The Homebrew copilot cannot pin: an older one takes the
+# latest, and a difference is reported. agy is only reported, because a new agy binary loses the sign-in (#2323).
 # Usage: install-agent-clis.sh [-h|--help]   (--vendor-install is the internal re-entry flag)
 set -euo pipefail
 usage() { echo "Usage: install-agent-clis.sh [-h|--help]"; }
@@ -18,7 +22,7 @@ if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != --vendor-install ]; }; then
   exit 2
 fi
 DOTFILES="${DOTFILES:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)}"
-export PATH="$HOME/.local/bin:$HOME/.grok/bin:$HOME/.antigravity/antigravity/bin:$PATH:${ASDF_DATA_DIR:-$HOME/.asdf}/shims"
+export PATH="$HOME/.local/bin:$HOME/.grok/bin:$HOME/.node_modules/bin:$HOME/.antigravity/antigravity/bin:$PATH:${ASDF_DATA_DIR:-$HOME/.asdf}/shims"
 # Keep vendor shell-profile edits out of tracked dotfiles, including symlinked
 # rc files. Snapshot the working copy, preserving any existing local changes.
 if [ "${1:-}" != --vendor-install ]; then
@@ -74,6 +78,7 @@ no_ssh=(env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT)
 version_of() { # <tool>: prints its --version output, fails when it does not run
   case $1 in
     agy) "${no_ssh[@]}" "$DOTFILES/bin/agy" --version ;;
+    copilot) COPILOT_AUTO_UPDATE=false copilot --version ;;
     *) "$1" --version ;;
   esac 2>/dev/null
 }
@@ -82,10 +87,54 @@ install_tool() { # <tool>: runs the vendor installer
     claude) bash "$DOTFILES/script/install_claude.sh" ;;
     agy) curl -fsSL https://antigravity.google/cli/install.sh | "${no_ssh[@]}" bash ;;
     grok) curl -fsSL https://x.ai/cli/install.sh | bash ;;
+    copilot)
+      local want
+      want=$(target_of copilot)
+      if command -v brew >/dev/null 2>&1; then brew install --cask copilot-cli
+      else npm install -g "@github/copilot${want:+@$want}"
+      fi ;;
   esac
 }
+floor=${AGENT_STATE_DIR:-$HOME/agent-state}/fleet-floor.json
+target_of() { # <tool>: prints the wanted version, or nothing
+  local var
+  var=AGENT_CLI_$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')_VERSION
+  if [ -n "${!var:-}" ]; then printf '%s' "${!var}"; return 0; fi
+  [ -f "$floor" ] || return 0
+  python3 -I - "$floor" "$1" "$(hostname -s 2>/dev/null || uname -n)" <<'PY' || true
+import json, re, sys
+data = json.load(open(sys.argv[1]))
+version = str(data.get("tools", {}).get(sys.argv[2], ""))
+if str(data.get("host", "")).lower() != sys.argv[3].split(".")[0].lower() and re.fullmatch(r"\d+(\.\d+)+(-[0-9A-Za-z.]+)?", version):
+    print(version, end="")
+PY
+}
+number_of() { grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?' <<< "${1%%$'\n'*}" | head -n 1; }
+is_npm_copilot() {
+  python3 -I -c 'import os, sys; sys.exit("/node_modules/@github/copilot/" not in os.path.realpath(sys.argv[1]))' "$(command -v copilot)"
+}
+older() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]; }
+align() { # <tool> <have> <want>: 0 when changed or left for a report, 1 when a pinned update did not take
+  local pinned=1
+  case $1 in
+    agy) pinned=0 ;;
+    claude) claude install "$3" || true ;;
+    grok) grok update --version "$3" || true ;;
+    copilot)
+      if is_npm_copilot; then npm install -g "@github/copilot@$3" || true
+      else
+        pinned=0
+        ! older "$2" "$3" || copilot update || true
+      fi ;;
+  esac
+  version=$(version_of "$1") || return 1
+  [ "$(number_of "$version")" != "$3" ] || return 0
+  echo "install-agent-clis: $1 mismatch: have $(number_of "$version"), want $3"
+  [ "$pinned" = 0 ]
+}
 failed=
-for tool in claude agy grok; do
+unaligned=
+for tool in claude agy grok copilot; do
   if ! version=$(version_of "$tool"); then
     echo "install-agent-clis: installing $tool"
     install_tool "$tool" || echo "install-agent-clis: $tool installer failed" >&2
@@ -94,9 +143,17 @@ for tool in claude agy grok; do
       continue
     fi
   fi
+  want=$(target_of "$tool")
+  have=$(number_of "$version" || true)
+  if [ -n "$want" ] && [ -n "$have" ] && [ "$have" != "$want" ]; then
+    align "$tool" "$have" "$want" || unaligned="$unaligned $tool"
+  fi
   echo "install-agent-clis: $tool ok (${version%%$'\n'*})"
 done
 if [ -n "$failed" ]; then
   echo "install-agent-clis: not runnable after install:$failed" >&2
-  exit 1
 fi
+if [ -n "$unaligned" ]; then
+  echo "install-agent-clis: version not aligned:$unaligned" >&2
+fi
+[ -z "$failed" ] || exit 1

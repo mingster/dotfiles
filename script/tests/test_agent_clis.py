@@ -56,8 +56,10 @@ printf '# vendor PATH\\\\n' >> "\\$HOME/.profile"
 exit "\\${VENDOR_EXIT:-0}"
 EOS
 ''')
-        for name in ('curl',):
+        (self.bin / 'copilot').write_text('#!/bin/sh\nexit 0\n')
+        for name in ('curl', 'copilot'):
             (self.bin / name).chmod(0o700)
+        os.environ.pop('AGENT_STATE_DIR', None)
         self.env = dict(os.environ, HOME=str(self.home), DOTFILES=str(self.repo),
                         ASDF_DATA_DIR=str(self.home / '.asdf'), ZDOTDIR=str(self.home),
                         PATH=str(self.bin) + ':/usr/bin:/bin')

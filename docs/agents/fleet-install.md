@@ -2,7 +2,8 @@
 
 Read this before changing how a host installs or cleans node, bun, npm or Playwright: `script/lib/node-modules-store.sh`,
 the install step of `script/worktree-setup.sh`, `script/worker-startup.sh`, `script/remote-heavy.sh`,
-`script/prune-node-versions.sh`, `script/weekly-cache-clean.sh` or `script/fleet-toolchain-check.sh`, or before
+`script/prune-node-versions.sh`, `script/weekly-cache-clean.sh`, `script/prune-merged-branches.sh`,
+`script/install-agent-clis.sh` or `script/fleet-toolchain-check.sh`, or before
 cleaning a host's store.
 
 ## Where software goes
@@ -72,6 +73,9 @@ removed when the list cannot be read or no main checkout has it installed. `ffmp
 are never touched. An ignored checkout, a worktree on a newer Playwright, or a tool outside the main checkouts gets
 its browser back with `playwright install`.
 
+A host with no Orca CLI reads the main checkouts from the `prune-repo <path>` lines of `coordinator.conf` instead. When
+none of them has Playwright installed, no browser is removed and the run still counts as complete.
+
 The stamp updates only when both parts ran, so a skipped part is retried the next day.
 
 The bun cache is not part of this step. The daily round already handles it.
@@ -82,6 +86,25 @@ Only `--apply` removes.
 Delete guard: a removal is allowed only for `_npx` or something inside it, or for a stale browser folder the scan chose.
 A path with a `..` segment or a link on the way down is refused, and a cache folder that is itself a link is reported and
 skipped, not cleaned.
+
+## Branch prune on a host with no Orca
+
+On Linux with no Orca, `install-fleet-automations.sh --install` adds the systemd user timer
+`dotfiles-prune-merged.timer` (daily). It runs `script/prune-merged-branches.sh --apply`: in each `prune-repo` checkout
+it drops records of worktrees whose folder is gone, then deletes local branches that no worktree has checked out and
+whose tip is in `origin/main` or is the head of a merged PR. It removes no worktree folder and no origin branch. Each
+delete is written first to `~/agent-state/branch-prune/<date>.log`. Preview with no argument. Log:
+`~/.orca/logs/prune-merged-branches.log`.
+
+## Agent CLI versions
+
+`script/install-agent-clis.sh` installs a missing `claude`, `agy`, `grok` or `copilot`, then aligns versions to
+`AGENT_CLI_<TOOL>_VERSION`, else to the coordinator's version in `~/agent-state/fleet-floor.json` (written by
+`fleet-toolchain-check.sh` on the coordinator). The coordinator itself is moved only by the environment variables.
+
+- `claude`, `grok` and an npm `copilot` move to the target. One that does not is named on stderr, and the exit code stays 0 so `install.sh` goes on.
+- The Homebrew `copilot` cannot pin a version. An older one runs `copilot update`, and a difference is printed.
+- `agy` is only reported, never updated (#2323, a new binary loses the sign-in).
 
 ## Disk audit
 

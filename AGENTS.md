@@ -65,7 +65,7 @@ DOTFILES_SKIP_SYSTEM_SETUP=1 sh install.sh    # bootstrap without running system
 | `script/setup-obsidian.sh` | Installs Obsidian + MEGAcmd; creates vault; configures sync; writes obsidian MCP to `~/.claude/settings.local.json` |
 | `script/setup-agent-skills.sh` | Links only the tracked dotfiles skills into the home skill folders, leaving tool owned folders alone |
 | `script/setup-check.sh`, `script/check-agent-startup.sh` | Read only checks. Setup readiness never installs tools or downloads browser binaries; the startup check confirms only the two Antigravity (agy) instruction links, and reports that nothing was checked when Antigravity is absent |
-| `script/install-agent-clis.sh` | Installs any of `claude`, `agy` and `grok` that does not run, each on its own, and exits 1 naming any still broken. Signing in stays an owner step |
+| `script/install-agent-clis.sh` | Installs any of `claude`, `agy`, `grok` and `copilot` that does not run and aligns versions to the coordinator (`agy` is only reported), and exits 1 naming any still broken. Signing in stays an owner step |
 | `script/setup-orca.sh` | Links `~/.orca/presets.json` to the repo copy and backs up a differing file. It installs no hooks |
 | `script/setup-zed.sh` | Links Zed settings from `ide/zed/` into `~/.config/zed/`. Skips when Zed is not installed |
 | `script/agent-team.sh` | Not called from `install.sh`. `machine` sets up a host, `project <dir> --labels` scaffolds `docs/agents/` and adopts the team in a repo, `sync <dir>` refreshes project files, `check <dir>` fails on drift. See `docs/agents/team-reference.md` |

@@ -84,8 +84,51 @@ resolve_orca_cli() {
   fi
   return 1
 }
+# A Linux host with no Orca has no wrap-up automation: a systemd user timer runs the git only branch prune (#2406).
+linux_prune_timer() {
+  local dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user unit=dotfiles-prune-merged
+  [ "$(uname -s)" = Linux ] && command -v systemctl >/dev/null 2>&1 || return 0
+  case "$action" in
+    status)
+      if [ -f "$dir/$unit.timer" ]; then echo "$unit.timer: installed"; else echo "$unit.timer: missing"; fi ;;
+    install)
+      if [ "$dry" = 1 ]; then echo "install-fleet-automations: would install $unit.timer in $dir"; return 0; fi
+      mkdir -p "$dir" "$HOME/.orca/logs"
+      cat >"$dir/$unit.service" <<UNIT
+[Unit]
+Description=Dotfiles merged branch prune
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash $DOTFILES_DIR/script/prune-merged-branches.sh --apply
+StandardOutput=append:$HOME/.orca/logs/prune-merged-branches.log
+StandardError=append:$HOME/.orca/logs/prune-merged-branches.log
+UNIT
+      cat >"$dir/$unit.timer" <<UNIT
+[Unit]
+Description=Dotfiles merged branch prune, daily
+
+[Timer]
+OnCalendar=*-*-* 04:45:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+      systemctl --user daemon-reload
+      systemctl --user enable --now "$unit.timer"
+      echo "install-fleet-automations: $unit.timer installed" ;;
+    uninstall)
+      [ -f "$dir/$unit.timer" ] || return 0
+      systemctl --user disable --now "$unit.timer" || true
+      rm -f "$dir/$unit.timer" "$dir/$unit.service"
+      systemctl --user daemon-reload
+      echo "install-fleet-automations: $unit.timer removed" ;;
+  esac
+}
 if ! orca_cli=$(resolve_orca_cli); then
   echo "install-fleet-automations: skip: Orca app not installed on $(uname -n)"
+  linux_prune_timer
   exit 0
 fi
 state_dir=${AGENT_STATE_DIR:-$HOME/agent-state}
@@ -98,7 +141,7 @@ FLEET_WATCH_PRECHECK_LOG=${FLEET_WATCH_PRECHECK_LOG:-$FLEET_WATCH_AUTOMATION_LOG
 FLEET_AUTOMATIONS_TIMEZONE=${FLEET_AUTOMATIONS_TIMEZONE:-${TZ:-}}
 FLEET_AUTOMATIONS_PROVIDER=${FLEET_AUTOMATIONS_PROVIDER:-claude}
 FLEET_WATCH_PRECHECK_TIMEOUT=${FLEET_WATCH_PRECHECK_TIMEOUT:-280}
-WRAP_UP_SCHEDULED_REPO_LIMIT=${WRAP_UP_SCHEDULED_REPO_LIMIT:-300}
+WRAP_UP_SCHEDULED_REPO_LIMIT=${WRAP_UP_SCHEDULED_REPO_LIMIT:-600}  # the round budget still caps it
 # Issue 855: failed rounds open an issue on the private fleet state repo. wrap-up.sh refuses a public one, since titles name hosts.
 WRAP_UP_ISSUE_REPO=${WRAP_UP_ISSUE_REPO:-mingster/agent-state}
 WRAP_UP_DAILY_LOG=${WRAP_UP_DAILY_LOG:-$HOME/.orca/logs/wrap-up-daily.log}
