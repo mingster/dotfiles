@@ -101,7 +101,11 @@ def last_wrapup_summary(path: str) -> str:
             continue
         if "wrap-up-scheduled" not in line and "wrap-up-daily" not in line:
             continue
-        return re.sub(r"^\S+\s+wrap-up-(?:scheduled|daily)\s+\[\d+\]\s*", "", line).strip()
+        s = re.sub(r"^\S+\s+wrap-up-(?:scheduled|daily)\s+\[\d+\]\s*", "", line).strip()
+        # The weekly cache cleanup runs apart from the round and can log after it; its line never names the round.
+        if s.startswith("weekly-cache-clean:"):
+            continue
+        return s
     return ""
 
 if name in ("wrap-up-scheduled", "wrap-up-daily"):

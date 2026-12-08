@@ -384,8 +384,8 @@ scheduled_round() {
     export -f run_limited
     perl -MPOSIX=setsid -e 'exit 0 if fork; setsid(); exec @ARGV' bash -c '
       out=$(run_limited "$1" bash "$2" --apply 2>&1); rc=$?
-      [ "$rc" -ne 124 ] || out="weekly-cache-clean: failed, timed out after $1s"
       printf "%s\n" "$out" >> "$3"
+      [ "$rc" -ne 124 ] || { out="weekly-cache-clean: failed, timed out after $1s"; printf "%s\n" "$out" >> "$3"; }
       printf "%s %s [%s] %s\n" "$(date +%Y-%m-%dT%H:%M:%S%z)" "$4" "$5" "$(printf "%s\n" "$out" | tail -n 1)" >> "$6"
     ' _ "${WRAP_UP_WEEKLY_CLEAN_LIMIT:-1800}" "${WRAP_UP_WEEKLY_CLEAN:-$here/weekly-cache-clean.sh}" "$detail_file" \
       "$round_name" "$$" "$log_file" </dev/null >/dev/null 2>&1

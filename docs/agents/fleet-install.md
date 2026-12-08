@@ -55,7 +55,8 @@ The daily round log gets one line: ran (with the space freed), not due, partial 
 The full listing is in the daily detail log.
 The cleanup takes minutes, so an apply round starts it apart from the round with its own limit of 1800 seconds
 (`WRAP_UP_WEEKLY_CLEAN_LIMIT`). Its line can reach the log after the round line, and a failure does not count
-toward the round's failure streak.
+toward the round's failure streak. The automation wrapper skips that line when it picks the run's result, so the result
+stays the round line (with LOW_DISK or the failure reason). A cleanup cut off at its limit keeps what it printed in the detail log.
 
 | Part | Removes | Skipped while |
 |------|---------|---------------|

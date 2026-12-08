@@ -6,7 +6,8 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
 tmp=$(mktemp -d)
 tmp=$(cd "$tmp" && pwd -P)
-trap 'rm -rf "$tmp"' EXIT
+# A detached weekly cache cleanup from the last round can still write here, so a failed remove is retried, never fatal.
+trap 'for _ in 1 2 3 4 5; do rm -rf "$tmp" 2>/dev/null && break; sleep 1; done' EXIT
 mkdir -p "$tmp/bin" "$tmp/home" "$tmp/state"
 cat > "$tmp/bin/gh" <<'FAKE'
 #!/usr/bin/env bash
