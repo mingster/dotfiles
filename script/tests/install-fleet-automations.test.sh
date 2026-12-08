@@ -221,6 +221,7 @@ for a in d["automations"]:
 ')
 wrap_cmd=$(printf '%s' "$wrap_row" | python3 -c 'import json, sys; print(json.load(sys.stdin)["precheck"]["command"])')
 wrap_prompt=$(printf '%s' "$wrap_row" | python3 -c 'import json, sys; print(json.load(sys.stdin)["prompt"])')
+case "$wrap_cmd" in *'WRAP_UP_SCHEDULED_REPO_LIMIT=600 WRAP_UP_PRECHECK_TIMEOUT=600'*) check 'daily wrap-up gives each repo 600 s inside the 600 s precheck' true ;; *) check 'daily wrap-up gives each repo 600 s inside the 600 s precheck' false ;; esac
 case "$wrap_cmd" in *' || exit $?; exit 1') check 'precheck passes the wrapper exit code to Orca' true ;; *) check 'precheck passes the wrapper exit code to Orca' false ;; esac
 case "$wrap_prompt" in *"${wrap_cmd% || exit \$?; exit 1}"*) check 'manual run prompt runs the same wrapper command' true ;; *) check 'manual run prompt runs the same wrapper command' false ;; esac
 case "$wrap_prompt" in *'always exits non zero'*) check 'manual run prompt no longer says it always exits non zero' false ;; *) check 'manual run prompt no longer says it always exits non zero' true ;; esac
@@ -335,7 +336,12 @@ echo "$wrap_issue_pc" | grep -q 'WRAP_UP_ISSUE_REPO=owner/private-issues' && che
 # A host without the Orca app is skipped with a clear message and exits 0.
 no_orca_store="$tmp/no-orca-store.json"
 no_orca_rc=0
-no_orca_out=$(env -u ORCA_CLI_COMMAND FLEET_ORCA_APP_BIN="$tmp/no-orca-app" FAKE_ORCA_STORE="$no_orca_store" HOME="$tmp/no-orca-home" PATH="/usr/bin:/bin" DOTFILES_DIR="$root" bash "$script" --install 2>&1) || no_orca_rc=$?
+mkdir -p "$tmp/mac-bin" "$tmp/linux-bin"
+printf '#!/bin/sh\n[ "$1" = -s ] && { echo Darwin; exit 0; }\necho testmac\n' > "$tmp/mac-bin/uname"
+printf '#!/bin/sh\n[ "$1" = -s ] && { echo Linux; exit 0; }\necho testlinux\n' > "$tmp/linux-bin/uname"
+printf '#!/bin/sh\necho "$*" >> "%s/systemctl.log"\n' "$tmp" > "$tmp/linux-bin/systemctl"
+chmod +x "$tmp/mac-bin/uname" "$tmp/linux-bin/uname" "$tmp/linux-bin/systemctl"
+no_orca_out=$(env -u ORCA_CLI_COMMAND FLEET_ORCA_APP_BIN="$tmp/no-orca-app" FAKE_ORCA_STORE="$no_orca_store" HOME="$tmp/no-orca-home" PATH="$tmp/mac-bin:/usr/bin:/bin" DOTFILES_DIR="$root" bash "$script" --install 2>&1) || no_orca_rc=$?
 check 'host without Orca app exits 0' test "$no_orca_rc" -eq 0
 echo "$no_orca_out" | grep -iq 'skip.*orca' && check 'host without Orca app prints clear skip message' true || check 'host without Orca app prints clear skip message' false
 check 'host without Orca app leaves store untouched' test ! -f "$no_orca_store"
@@ -550,6 +556,19 @@ missing_out=$(bash "$fake_wt/install-fleet-automations.sh" --install 2>&1) || mi
 check 'missing HOME/dotfiles exits non-zero' test "$missing_rc" -ne 0
 missing_lines=$(printf '%s\n' "$missing_out" | awk 'NF { c++ } END { print c+0 }')
 check 'missing HOME/dotfiles prints one line reason' test "$missing_lines" -eq 1
+
+# #2406: a Linux host with no Orca gets a systemd user timer for the git only branch prune.
+linux_install() { env -u ORCA_CLI_COMMAND -u XDG_CONFIG_HOME FLEET_ORCA_APP_BIN="$tmp/no-orca-app" HOME="$tmp/linux-home" PATH="$tmp/linux-bin:/usr/bin:/bin" DOTFILES_DIR="$root" bash "$script" "$@" 2>&1; }
+units=$tmp/linux-home/.config/systemd/user
+mkdir -p "$tmp/linux-home"; : > "$tmp/systemctl.log"
+lin_dry=$(linux_install --dry-run --install)
+check 'linux dry run names the prune timer and writes nothing' bash -c 'printf "%s" "$1" | grep -q "would install dotfiles-prune-merged.timer" && [ ! -e "$2" ] && [ ! -s "$3" ]' _ "$lin_dry" "$units" "$tmp/systemctl.log"
+lin_out=$(linux_install --install)
+check 'linux install writes a service that applies the prune' grep -q 'ExecStart=.*script/prune-merged-branches.sh --apply' "$units/dotfiles-prune-merged.service"
+check 'linux install writes a daily timer' grep -q '^OnCalendar=' "$units/dotfiles-prune-merged.timer"
+check 'linux install enables the timer' grep -q -- '--user enable --now dotfiles-prune-merged.timer' "$tmp/systemctl.log"
+linux_install --uninstall >/dev/null
+check 'linux uninstall removes the timer files' test ! -e "$units/dotfiles-prune-merged.timer" -a ! -e "$units/dotfiles-prune-merged.service"
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

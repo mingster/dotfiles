@@ -312,9 +312,16 @@ scheduled_round() {
   load=$(read_load); cores=$(read_cores)
   if ! awk -v l="${load:-}" 'BEGIN { exit (l ~ /^[0-9]+([.][0-9]+)?$/) ? 0 : 1 }'; then round_failed 'load unreadable'; exit "$fail_exit"; fi
   case "$cores" in ''|0*|*[!0-9]*) round_failed 'cores unreadable'; exit "$fail_exit" ;; esac
-  if awk -v l="$load" -v c="$cores" 'BEGIN { exit (l / c >= 0.7) ? 0 : 1 }'; then
-    round_log "skip: load $load at or above 0.7 per core ($cores cores)"; exit 0
-  fi
+  # A busy host gets a few rechecks before the round is given up (#2406). The wait is round time, so keep it short.
+  local retries=${WRAP_UP_SCHEDULED_LOAD_RETRIES:-3} load_wait=${WRAP_UP_SCHEDULED_LOAD_WAIT:-30} tried=0 waited=$SECONDS
+  while awk -v l="$load" -v c="$cores" 'BEGIN { exit (l / c >= 0.7) ? 0 : 1 }'; do
+    if [ "$tried" -ge "$retries" ]; then
+      round_log "skip: LOAD_SKIP host=$(host_short) load=$load cores=$cores retries=$tried waited_s=$((SECONDS-waited)); load $load at or above 0.7 per core"; exit 0
+    fi
+    tried=$((tried+1)); sleep "$load_wait"
+    load=$(read_load)
+    if ! awk -v l="${load:-}" 'BEGIN { exit (l ~ /^[0-9]+([.][0-9]+)?$/) ? 0 : 1 }'; then round_failed 'load unreadable'; exit "$fail_exit"; fi
+  done
 
   if ! list_json=$(run_limited "$call_timeout" orca repo list --json 2>/dev/null) \
     || ! printf '%s' "$list_json" | jq -e '.result.repos | type == "array"' >/dev/null 2>&1; then
