@@ -522,7 +522,7 @@ check 'and the detail log says it timed out' detail_has 'weekly-cache-clean: fai
 # Under the automation wrapper the detached cleanup's line lands after the round line. The wrapper's result must still be the
 # round line, with LOW_DISK or the failure reason, not "weekly-cache-clean: not due" (QA on #2405). The stand in cleanup waits
 # for the round line and the inner command waits for the cleanup line, so the order is the one QA saw, every time.
-printf '#!/usr/bin/env bash\nfor _ in $(seq 1 100); do grep -Eq "round (ok|failed)" "$WRAP_UP_DAILY_LOG" && break; sleep 0.1; done\necho "weekly-cache-clean: not due (last run 0 days ago)"\n' > "$tmp/late-weekly.sh"
+printf '#!/usr/bin/env bash\nfor _ in $(seq 1 100); do grep -Eq "round (ok|failed)" "$WRAP_UP_DAILY_LOG" && break; sleep 0.1; done\necho "weekly-cache-clean: not due (late stand-in)"\n' > "$tmp/late-weekly.sh"
 # The wrapper reads the log with python3. An asdf python3 shim would call the fake asdf above, so give it the real interpreter.
 mkdir -p "$tmp/py"
 ln -sf "$(PATH=${PATH#"$tmp/bin:"} python3 -c 'import sys; print(sys.executable)')" "$tmp/py/python3"
@@ -530,16 +530,16 @@ wrapped_round() { # <extra env...>: wrap-up.sh --daily under the wrapper, then w
   : > "$tmp/round.log"
   env PATH="$tmp/py:$PATH" DOTFILES_FRESH_DONE=1 WRAP_UP_WEEKLY_CLEAN="$tmp/late-weekly.sh" WRAP_UP_LOW_DISK_GB=1000000 "$@" \
     bash "$root/script/automation-precheck-wrapper.sh" wrap-up-daily "$tmp/round.log" -- bash -c \
-    'bash "$1" --daily; rc=$?; for _ in $(seq 1 100); do grep -Fq "weekly-cache-clean: not due" "$2" && break; sleep 0.1; done; exit $rc' \
+    'bash "$1" --daily; rc=$?; for _ in $(seq 1 100); do grep -Fq "not due (late stand-in)" "$2" && break; sleep 0.1; done; exit $rc' \
     _ "$root/script/wrap-up.sh" "$tmp/round.log" > "$tmp/wrapped.out" 2>/dev/null
 }
 rc=0; wrapped_round || rc=$?
-check 'wrapped: the cleanup line did land after the round line' bash -c 'grep -n "round ok" "$1" | head -1 | cut -d: -f1 | { read -r a; b=$(grep -n "weekly-cache-clean: not due" "$1" | head -1 | cut -d: -f1); [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ]; }' _ "$tmp/round.log"
+check 'wrapped: the cleanup line did land after the round line' bash -c 'grep -n "round ok" "$1" | head -1 | cut -d: -f1 | { read -r a; b=$(grep -n "not due (late stand-in)" "$1" | head -1 | cut -d: -f1); [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ]; }' _ "$tmp/round.log"
 check 'wrapped: a good round still exits 1' test "$rc" -eq 1
 check 'wrapped: the result line is the round ok line with LOW_DISK' grep -Eq '^ok wrap-up-daily: round ok: LOW_DISK ' "$tmp/wrapped.out"
 check 'wrapped: the end summary is the round ok line with LOW_DISK' grep -Eq 'phase=end exit=0 .*summary=round ok: LOW_DISK ' "$tmp/round.log"
 rc=0; wrapped_round FAKE_BREW_RC=1 || rc=$?
-check 'wrapped: the cleanup line did land after the failed round line' bash -c 'grep -n "round failed" "$1" | head -1 | cut -d: -f1 | { read -r a; b=$(grep -n "weekly-cache-clean: not due" "$1" | head -1 | cut -d: -f1); [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ]; }' _ "$tmp/round.log"
+check 'wrapped: the cleanup line did land after the failed round line' bash -c 'grep -n "round failed" "$1" | head -1 | cut -d: -f1 | { read -r a; b=$(grep -n "not due (late stand-in)" "$1" | head -1 | cut -d: -f1); [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ]; }' _ "$tmp/round.log"
 check 'wrapped: a failed round exits 2' test "$rc" -eq 2
 check 'wrapped: the result line is the round failed line with its reason' grep -Eq '^FAILED wrap-up-daily: round failed: LOW_DISK .*brew cleanup -s exit 1' "$tmp/wrapped.out"
 check 'wrapped: the end summary is the round failed line' grep -Eq 'phase=end exit=[0-9]+ .*summary=round failed: .*brew cleanup -s exit 1' "$tmp/round.log"
