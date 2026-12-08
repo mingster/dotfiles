@@ -55,6 +55,24 @@ check 'wrap-up-scheduled failed round prints FAILED' grep -q '^FAILED wrap-up-sc
 check 'wrap-up-scheduled name in trace' grep -q 'automation=wrap-up-scheduled' "$log"
 check 'normal run writes exactly one phase=end line' test "$(grep -c 'phase=end' "$log")" -eq 1
 
+# wrap-up-daily: the detached weekly cache cleanup logs after the round line (QA on #2405). Its line must not become the
+# summary, so LOW_DISK, the round counts and a failure reason survive.
+day_lines() { # <round message>: the round line, then the weekly cleanup line, as the detached cleanup writes them
+  printf 'printf "%%s wrap-up-daily [999] %s\\n" "$(date +%%Y-%%m-%%dT%%H:%%M:%%S%%z)"; printf "%%s wrap-up-daily [999] weekly-cache-clean: not due (last run 0 days ago)\\n" "$(date +%%Y-%%m-%%dT%%H:%%M:%%S%%z)"' "$1"
+}
+: >"$log"
+bash "$wrapper" wrap-up-daily "$log" -- bash -c "$(day_lines 'round ok: LOW_DISK host=h free_gb=56 threshold_gb=100 repos=2 seconds=40')" >"$tmp/out" 2>/dev/null
+rc=$?
+check 'a later weekly cleanup line leaves the round ok summary' grep -q 'summary=round ok: LOW_DISK host=h free_gb=56 threshold_gb=100 repos=2' "$log"
+check 'a later weekly cleanup line leaves the ok result line' grep -q '^ok wrap-up-daily: round ok: LOW_DISK host=h' "$tmp/out"
+check 'a good round with a later weekly cleanup line exits 1' test "$rc" -eq 1
+: >"$log"
+bash "$wrapper" wrap-up-daily "$log" -- bash -c "$(day_lines 'round failed: brew cleanup -s exit 1')" >"$tmp/out" 2>/dev/null
+rc=$?
+check 'a later weekly cleanup line leaves the round failed summary' grep -q 'summary=round failed: brew cleanup -s exit 1' "$log"
+check 'a later weekly cleanup line leaves the FAILED result line' grep -q '^FAILED wrap-up-daily: round failed: brew cleanup -s exit 1' "$tmp/out"
+check 'a failed round with a later weekly cleanup line exits 2' test "$rc" -eq 2
+
 # TERM: wrapper writes exactly one phase=end line with exit=143 and stops the child process group.
 # An earlier round's "round ok" line must not become the killed run's summary.
 : >"$log"

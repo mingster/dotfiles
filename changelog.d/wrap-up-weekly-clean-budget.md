@@ -1,0 +1,2 @@
+- Daily wrap-up: the weekly cache cleanup runs apart from the round with its own time limit, so it can finish.
+- Daily wrap-up: the automation result names the round again, not the weekly cache cleanup line logged after it, and a cleanup cut off at its limit keeps its partial output in the detail log.

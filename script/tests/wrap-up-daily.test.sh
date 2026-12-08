@@ -10,7 +10,8 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
 tmp=$(mktemp -d)
 tmp=$(cd "$tmp" && pwd -P)
-trap 'rm -rf "$tmp"' EXIT
+# A detached weekly cache cleanup from the last round can still write here, so a failed remove is retried, never fatal.
+trap 'for _ in 1 2 3 4 5; do rm -rf "$tmp" 2>/dev/null && break; sleep 1; done' EXIT
 mkdir -p "$tmp/bin" "$tmp/home/Library/Logs" "$tmp/home/.orca/logs" "$tmp/state"
 cat > "$tmp/bin/gh" <<'FAKE'
 #!/usr/bin/env bash
@@ -206,10 +207,13 @@ check 'removes a merged PR branch that moved on after the merge (not active work
 check 'says why for each kept one' bash -c 'for r in "uncommitted changes" "open PR" "active or unknown Orca terminal" "changed in the last 180 minutes"; do grep -Fq -- "$r" "$1" || exit 1; done' _ "$tmp/round-detail.log"
 check 'drops build caches in a kept worktree, top level and one level down' bash -c '! test -e "$1/node_modules/.cache" && ! test -e "$1/web/.next" && ! test -e "$1/web/node_modules/.cache"' _ "$tmp/wt-dirty"
 check 'keeps node_modules itself' present "$tmp/wt-dirty/node_modules"
+# The detached weekly cache cleanup can log after the round line, so the round line is the last other line.
+last_round() { grep -v 'weekly-cache-clean:' "$1" | tail -n1; }
+export -f last_round
 cp "$tmp/round.log" "$tmp/round-first.log"
 fake_df 279235789 268120883
 bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1
-check 'a round that freed nothing says freed 0.0G' bash -c 'tail -n 1 "$1" | grep -Fq "freed 0.0G (disk free 266.3G -> 255.7G)"' _ "$tmp/round.log"
+check 'a round that freed nothing says freed 0.0G' bash -c 'last_round "$1" | grep -Fq "freed 0.0G (disk free 266.3G -> 255.7G)"' _ "$tmp/round.log"
 rm -f "$tmp/bin/df"
 check 'removes an old app log' gone "$tmp/home/Library/Logs/old.log"
 check 'keeps a new app log' present "$tmp/home/Library/Logs/new.log"
@@ -262,9 +266,9 @@ check 'a second failing round makes the streak two' test "$(cat "$tmp/state/wrap
 # A cache cleaner that only runs out of time (exit 124) is not a failed round: the cache stays and the next day's run retries it (#1533).
 rm -f "$tmp/state/wrap-up-daily.failures"
 FAKE_BUN_RC=124 bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1
-check 'a cleaner timeout does not fail the round' bash -c 'tail -n1 "$1" | grep -Fq "round ok"' _ "$tmp/round.log"
+check 'a cleaner timeout does not fail the round' bash -c 'last_round "$1" | grep -Fq "round ok"' _ "$tmp/round.log"
 check 'a cleaner timeout leaves no failure streak' test ! -s "$tmp/state/wrap-up-daily.failures"
-check 'a cleaner timeout is named in the round line' bash -c 'tail -n1 "$1" | grep -Fq "bun pm cache rm timed out"' _ "$tmp/round.log"
+check 'a cleaner timeout is named in the round line' bash -c 'last_round "$1" | grep -Fq "bun pm cache rm timed out"' _ "$tmp/round.log"
 
 # #1726: board-clean timing out is reported in the round line, never silent, and does not fail the repo round. The board steps
 # keep their share of the round: the repos get the round limit less the reserve.
@@ -278,7 +282,7 @@ BOARD_DONE_COORDINATOR_CONF="$board_conf" WRAP_UP_BOARD_DONE="$tmp/board-done-st
   bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1 || rc=$?
 check 'a board-clean timeout does not fail the round' test "$rc" -eq 0
 check 'a board-clean timeout is logged' grep -Fq 'board-clean exit 124' "$tmp/round.log"
-check 'a board-clean timeout is named in the round line' bash -c 'tail -n1 "$1" | grep -Fq "round ok" && tail -n1 "$1" | grep -Fq "board-clean timed out"' _ "$tmp/round.log"
+check 'a board-clean timeout is named in the round line' bash -c 'last_round "$1" | grep -Fq "round ok" && last_round "$1" | grep -Fq "board-clean timed out"' _ "$tmp/round.log"
 check 'a board-clean timeout leaves no failure streak' test ! -s "$tmp/state/wrap-up-daily.failures"
 check 'the repo child leaves the board reserve out of its limit' test "$(head -n1 "$tmp/child-limits")" -le 180
 
@@ -493,6 +497,52 @@ WRAP_UP_SCHEDULED_ROUND_LIMIT=5 bash "$root/script/wrap-up.sh" --daily > "$tmp/o
 check 'node prune is skipped when the round budget is spent' grep -Fq 'Skip node prune: round budget spent' "$tmp/round-detail.log"
 check 'node prune skipped on budget uninstalls nothing' bash -c '! test -e "$1"' _ "$tmp/asdf-uninstalled.log"
 rm -f "$tmp/asdf-nodes" "$tmp/p/.tool-versions" "$tmp/asdf-uninstalled.log"
+
+# The weekly cache cleanup takes minutes, more than a round has left, so it runs apart from the round with its own limit.
+printf '#!/usr/bin/env bash\nsleep 12\necho "weekly-cache-clean: ran, freed 1.0G"\n' > "$tmp/slow-weekly.sh"
+: > "$tmp/round.log"
+started=$SECONDS
+WRAP_UP_WEEKLY_CLEAN="$tmp/slow-weekly.sh" WRAP_UP_SCHEDULED_ROUND_LIMIT=5 bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1 || true
+check 'the round does not wait for the weekly cleanup' test "$((SECONDS - started))" -lt 12
+for _ in $(seq 1 60); do grep -Fq 'weekly-cache-clean:' "$tmp/round.log" && grep -Fq 'ran, freed 1.0G' "$tmp/round.log" && break; sleep 0.5; done
+check 'the weekly cleanup finishes past the round budget and logs its result' grep -Fq 'weekly-cache-clean: ran, freed 1.0G' "$tmp/round.log"
+: > "$tmp/round.log"
+WRAP_UP_WEEKLY_CLEAN="$tmp/slow-weekly.sh" WRAP_UP_WEEKLY_CLEAN_LIMIT=1 bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1 || true
+for _ in $(seq 1 40); do grep -Fq 'timed out' "$tmp/round.log" && break; sleep 0.5; done
+check 'a weekly cleanup past its own limit is logged as failed' grep -Fq 'weekly-cache-clean: failed, timed out after 1s' "$tmp/round.log"
+
+# A cleanup cut off at its limit keeps what it printed so far in the detail log (QA on #2405).
+printf '#!/usr/bin/env bash\necho "weekly-cache-clean: partial listing before the cut"\nsleep 12\n' > "$tmp/cut-weekly.sh"
+: > "$tmp/round.log"; : > "$tmp/round-detail.log"
+WRAP_UP_WEEKLY_CLEAN="$tmp/cut-weekly.sh" WRAP_UP_WEEKLY_CLEAN_LIMIT=1 bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1 || true
+for _ in $(seq 1 40); do grep -Fq 'timed out' "$tmp/round.log" && break; sleep 0.5; done
+check 'a timed out weekly cleanup keeps its partial output in the detail log' detail_has 'weekly-cache-clean: partial listing before the cut'
+check 'and the detail log says it timed out' detail_has 'weekly-cache-clean: failed, timed out after 1s'
+
+# Under the automation wrapper the detached cleanup's line lands after the round line. The wrapper's result must still be the
+# round line, with LOW_DISK or the failure reason, not "weekly-cache-clean: not due" (QA on #2405). The stand in cleanup waits
+# for the round line and the inner command waits for the cleanup line, so the order is the one QA saw, every time.
+printf '#!/usr/bin/env bash\nfor _ in $(seq 1 100); do grep -Eq "round (ok|failed)" "$WRAP_UP_DAILY_LOG" && break; sleep 0.1; done\necho "weekly-cache-clean: not due (late stand-in)"\n' > "$tmp/late-weekly.sh"
+# The wrapper reads the log with python3. An asdf python3 shim would call the fake asdf above, so give it the real interpreter.
+mkdir -p "$tmp/py"
+ln -sf "$(PATH=${PATH#"$tmp/bin:"} python3 -c 'import sys; print(sys.executable)')" "$tmp/py/python3"
+wrapped_round() { # <extra env...>: wrap-up.sh --daily under the wrapper, then wait for the cleanup line
+  : > "$tmp/round.log"
+  env PATH="$tmp/py:$PATH" DOTFILES_FRESH_DONE=1 WRAP_UP_WEEKLY_CLEAN="$tmp/late-weekly.sh" WRAP_UP_LOW_DISK_GB=1000000 "$@" \
+    bash "$root/script/automation-precheck-wrapper.sh" wrap-up-daily "$tmp/round.log" -- bash -c \
+    'bash "$1" --daily; rc=$?; for _ in $(seq 1 100); do grep -Fq "not due (late stand-in)" "$2" && break; sleep 0.1; done; exit $rc' \
+    _ "$root/script/wrap-up.sh" "$tmp/round.log" > "$tmp/wrapped.out" 2>/dev/null
+}
+rc=0; wrapped_round || rc=$?
+check 'wrapped: the cleanup line did land after the round line' bash -c 'grep -n "round ok" "$1" | head -1 | cut -d: -f1 | { read -r a; b=$(grep -n "not due (late stand-in)" "$1" | head -1 | cut -d: -f1); [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ]; }' _ "$tmp/round.log"
+check 'wrapped: a good round still exits 1' test "$rc" -eq 1
+check 'wrapped: the result line is the round ok line with LOW_DISK' grep -Eq '^ok wrap-up-daily: round ok: LOW_DISK ' "$tmp/wrapped.out"
+check 'wrapped: the end summary is the round ok line with LOW_DISK' grep -Eq 'phase=end exit=0 .*summary=round ok: LOW_DISK ' "$tmp/round.log"
+rc=0; wrapped_round FAKE_BREW_RC=1 || rc=$?
+check 'wrapped: the cleanup line did land after the failed round line' bash -c 'grep -n "round failed" "$1" | head -1 | cut -d: -f1 | { read -r a; b=$(grep -n "not due (late stand-in)" "$1" | head -1 | cut -d: -f1); [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ]; }' _ "$tmp/round.log"
+check 'wrapped: a failed round exits 2' test "$rc" -eq 2
+check 'wrapped: the result line is the round failed line with its reason' grep -Eq '^FAILED wrap-up-daily: round failed: LOW_DISK .*brew cleanup -s exit 1' "$tmp/wrapped.out"
+check 'wrapped: the end summary is the round failed line' grep -Eq 'phase=end exit=[0-9]+ .*summary=round failed: .*brew cleanup -s exit 1' "$tmp/round.log"
 
 printf '%s tests passed; %s failed\n' "$passed" "$failed"
 test "$failed" -eq 0
