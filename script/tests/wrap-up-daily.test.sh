@@ -207,10 +207,13 @@ check 'removes a merged PR branch that moved on after the merge (not active work
 check 'says why for each kept one' bash -c 'for r in "uncommitted changes" "open PR" "active or unknown Orca terminal" "changed in the last 180 minutes"; do grep -Fq -- "$r" "$1" || exit 1; done' _ "$tmp/round-detail.log"
 check 'drops build caches in a kept worktree, top level and one level down' bash -c '! test -e "$1/node_modules/.cache" && ! test -e "$1/web/.next" && ! test -e "$1/web/node_modules/.cache"' _ "$tmp/wt-dirty"
 check 'keeps node_modules itself' present "$tmp/wt-dirty/node_modules"
+# The detached weekly cache cleanup can log after the round line, so the round line is the last other line.
+last_round() { grep -v 'weekly-cache-clean:' "$1" | tail -n1; }
+export -f last_round
 cp "$tmp/round.log" "$tmp/round-first.log"
 fake_df 279235789 268120883
 bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1
-check 'a round that freed nothing says freed 0.0G' bash -c 'tail -n 1 "$1" | grep -Fq "freed 0.0G (disk free 266.3G -> 255.7G)"' _ "$tmp/round.log"
+check 'a round that freed nothing says freed 0.0G' bash -c 'last_round "$1" | grep -Fq "freed 0.0G (disk free 266.3G -> 255.7G)"' _ "$tmp/round.log"
 rm -f "$tmp/bin/df"
 check 'removes an old app log' gone "$tmp/home/Library/Logs/old.log"
 check 'keeps a new app log' present "$tmp/home/Library/Logs/new.log"
@@ -260,9 +263,6 @@ check 'bun still runs after a quick brew with little budget left' tool_called 'b
 FAKE_BREW_RC=3 bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1 || true
 check 'a second failing round makes the streak two' test "$(cat "$tmp/state/wrap-up-daily.failures" 2>/dev/null)" = 2
 
-# The detached weekly cache cleanup can log after the round line, so the round line is the last other line.
-last_round() { grep -v 'weekly-cache-clean:' "$1" | tail -n1; }
-export -f last_round
 # A cache cleaner that only runs out of time (exit 124) is not a failed round: the cache stays and the next day's run retries it (#1533).
 rm -f "$tmp/state/wrap-up-daily.failures"
 FAKE_BUN_RC=124 bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1
