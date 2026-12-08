@@ -53,6 +53,9 @@ The size scan reads every file of the store and of real folders, so it takes min
 (`weekly-cache-clean.stamp` in the agent-team state folder) is 7 or more days old, so a missed day runs next time.
 The daily round log gets one line: ran (with the space freed), not due, partial (with what was skipped) or failed.
 The full listing is in the daily detail log.
+The cleanup takes minutes, so an apply round starts it apart from the round with its own limit of 1800 seconds
+(`WRAP_UP_WEEKLY_CLEAN_LIMIT`). Its line can reach the log after the round line, and a failure does not count
+toward the round's failure streak.
 
 | Part | Removes | Skipped while |
 |------|---------|---------------|

@@ -1,0 +1,1 @@
+- Daily wrap-up: the weekly cache cleanup runs apart from the round with its own time limit, so it can finish.

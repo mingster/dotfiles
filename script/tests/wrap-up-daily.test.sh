@@ -494,5 +494,18 @@ check 'node prune is skipped when the round budget is spent' grep -Fq 'Skip node
 check 'node prune skipped on budget uninstalls nothing' bash -c '! test -e "$1"' _ "$tmp/asdf-uninstalled.log"
 rm -f "$tmp/asdf-nodes" "$tmp/p/.tool-versions" "$tmp/asdf-uninstalled.log"
 
+# The weekly cache cleanup takes minutes, more than a round has left, so it runs apart from the round with its own limit.
+printf '#!/usr/bin/env bash\nsleep 12\necho "weekly-cache-clean: ran, freed 1.0G"\n' > "$tmp/slow-weekly.sh"
+: > "$tmp/round.log"
+started=$SECONDS
+WRAP_UP_WEEKLY_CLEAN="$tmp/slow-weekly.sh" WRAP_UP_SCHEDULED_ROUND_LIMIT=5 bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1 || true
+check 'the round does not wait for the weekly cleanup' test "$((SECONDS - started))" -lt 12
+for _ in $(seq 1 60); do grep -Fq 'weekly-cache-clean:' "$tmp/round.log" && grep -Fq 'ran, freed 1.0G' "$tmp/round.log" && break; sleep 0.5; done
+check 'the weekly cleanup finishes past the round budget and logs its result' grep -Fq 'weekly-cache-clean: ran, freed 1.0G' "$tmp/round.log"
+: > "$tmp/round.log"
+WRAP_UP_WEEKLY_CLEAN="$tmp/slow-weekly.sh" WRAP_UP_WEEKLY_CLEAN_LIMIT=1 bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1 || true
+for _ in $(seq 1 40); do grep -Fq 'timed out' "$tmp/round.log" && break; sleep 0.5; done
+check 'a weekly cleanup past its own limit is logged as failed' grep -Fq 'weekly-cache-clean: failed, timed out after 1s' "$tmp/round.log"
+
 printf '%s tests passed; %s failed\n' "$passed" "$failed"
 test "$failed" -eq 0
