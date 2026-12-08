@@ -1,0 +1,1 @@
+- Daily wrap-up gives each repo up to 600 seconds and rechecks a high load before skipping. A host with no Orca now finishes its weekly cache cleanup and prunes merged branches daily. `install-agent-clis.sh` covers copilot and aligns versions to the coordinator, reporting `agy` only (#2406).

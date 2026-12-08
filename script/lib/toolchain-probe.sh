@@ -42,7 +42,7 @@ ver_token() {
   }'
 }
 
-for t in git gh jq python3 shellcheck bun node orca claude agent agy grok; do
+for t in git gh jq python3 shellcheck bun node orca claude agent agy grok copilot; do
   case $t in
     orca)
       if [ -z "$orca_bin" ]; then
@@ -62,6 +62,15 @@ for t in git gh jq python3 shellcheck bun node orca claude agent agy grok; do
       else
         v=$(AGENT_CLI_CREDENTIAL_STORE=file "$bin" --version 2>/dev/null | head -1 | ver_token)
         [ -n "$v" ] && echo "agent ok $v" || echo "agent unreadable"
+      fi
+      ;;
+    copilot) # "GitHub Copilot CLI 1.0.122." ends in a dot
+      bin=$(PATH="$PATH:$HOME/.node_modules/bin" command -v copilot)
+      if [ -z "$bin" ]; then
+        echo "copilot missing"
+      else
+        v=$(COPILOT_AUTO_UPDATE=false "$bin" --version 2>/dev/null | head -1 | ver_token)
+        [ -n "$v" ] && echo "copilot ok ${v%.}" || echo "copilot unreadable"
       fi
       ;;
     jq)
