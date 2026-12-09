@@ -1,0 +1,1 @@
+- templates: add generic `bin/pre-pr-check.sh` (changed-file lint gate with hook extension points), its test suite, and `docs/agents/quality-gates.md` documenting Biome 2.x a11y/security rules and ESLint `no-restricted-imports` layer-boundary pattern for web projects bootstrapped with `agent-team.sh`.
