@@ -38,14 +38,16 @@ Cleanup before finishing a lane:
 - Note every created test record with its QA prefix and ID.
 - Cancel, void, or delete every QA order, entry, or test row the walk created. Leave pre-existing rows in place.
 
-## Repeat, Reverse, and Two-Actor Checks
+## Repeat, Revisit, Two-Actor, and Channel Checks
 
-After every interactive flow, run this four-item checklist before filing or closing an issue.
+After every interactive flow, run this checklist before filing or closing an issue.
 
-1. **Reload/revisit check.** A one-time prompt (such as a first-run dialog or a country confirmation) must not reappear after a page reload or a back-and-forward navigation. Load the page a second time and verify the prompt is gone.
-2. **Repeat-save idempotency check.** Submit the same form or tap the same save button twice in a row. The second save must not create duplicate rows, duplicate notification messages, or duplicate charges. Count rows before and after each save.
-3. **Reverse-action check.** Any paid, enabled, or activated state must expose a matching cancel, disable, or deactivate path without hidden steps. Tap through the full reverse flow and confirm the state reverts.
-4. **Duplicate-CTA and a11y check.** Verify no two buttons on the same card or panel fire the same action. After any action that sends a notification, spot-check that the notification records contain no raw inline image data (`src="data:image/"`). Run `assertNoCriticalA11yViolations` from your project's axe helper (see below) on every staff-facing or interactive page.
+1. **Two-Actor loop.** For any flow where one actor's action updates a shared record or sends a message to another actor, use two separate browser sessions or incognito contexts. In session 1, Actor A performs the action (places an order, sends a message, or updates a record). Switch to session 2 and confirm that Actor B sees the updated state without a manual refresh. Return to session 1 and verify that Actor A's view reflects Actor B's response or acknowledgment.
+2. **State persistence and one-time prompt check.** After any form save, mutation, or toggle, reload the page fully and then revisit the same route. The saved value or state must persist across both the reload and the route revisit. Separately, verify that any one-time prompt (such as a first-run dialog or a country confirmation) does not reappear after a page reload or a back-and-forward navigation.
+3. **Repeat-save idempotency check.** Submit the same form or tap the same save button twice in a row. The second save must not create duplicate rows, duplicate notification messages, or duplicate charges. Count rows before and after each save.
+4. **Reverse-action check.** Any paid, enabled, or activated state must expose a matching cancel, disable, or deactivate path without hidden steps. Tap through the full reverse flow and confirm the state reverts.
+5. **Keyboard and ARIA accessibility check.** Verify no two buttons on the same card or panel fire the same action. Run `assertNoCriticalA11yViolations` from your project's axe helper (see below) on every staff-facing or interactive page. The helper uses `@axe-core/playwright` with keyboard and ARIA rules only, excluding `color-contrast` and `color-contrast-enhanced`.
+6. **External channel and email contract check.** After any action that triggers an outbound email, push notification, or messaging channel message, open the delivered payload or the sent-items log and confirm that: (a) no raw i18n key placeholders appear in the subject or body (such as `t('some.key')` or `{{key_name}}`), (b) no raw inline base64 image data appears in the body (`src="data:image/"`), (c) every link in the body resolves to a reachable URL in the target environment, and (d) the recipient address or push token and the subject or headline match the expected user and triggered event.
 
 ## Accessibility check with @axe-core/playwright
 
