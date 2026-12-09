@@ -14,6 +14,8 @@ Walk the product the way a customer or staff member does, on every required lane
 
 Use `ui-walk-by-agent` for an autonomous walk. Navigate live flows, inspect console, network, layout, and copy. File one issue per fix batch, open one PR for that batch, and re-verify.
 
+If the repo provides `docs/agents/ui-walk-facts.md`, read it before starting. It lists project-specific lanes, demo targets, native app steps, and cleanup rules that override the defaults in this skill.
+
 ## Safety and target boundaries
 
 - Target only local dev or a designated staging/playground environment. Production stays out of the walk unless the project explicitly allows it.
@@ -47,7 +49,7 @@ After every interactive flow, run this checklist before filing or closing an iss
 3. **Repeat-save idempotency check.** Submit the same form or tap the same save button twice in a row. The second save must not create duplicate rows, duplicate notification messages, or duplicate charges. Count rows before and after each save.
 4. **Reverse-action check.** Any paid, enabled, or activated state must expose a matching cancel, disable, or deactivate path without hidden steps. Tap through the full reverse flow and confirm the state reverts.
 5. **Keyboard and ARIA accessibility check.** Verify no two buttons on the same card or panel fire the same action. Run `assertNoCriticalA11yViolations` from your project's axe helper (see below) on every staff-facing or interactive page. The helper uses `@axe-core/playwright` with keyboard and ARIA rules only, excluding `color-contrast` and `color-contrast-enhanced`.
-6. **External channel and email contract check.** After any action that triggers an outbound email, push notification, or messaging channel message, open the delivered payload or the sent-items log and confirm that: (a) no raw i18n key placeholders appear in the subject or body (such as `t('some.key')` or `{{key_name}}`), (b) no raw inline base64 image data appears in the body (`src="data:image/"`), (c) every link in the body resolves to a reachable URL in the target environment, and (d) the recipient address or push token and the subject or headline match the expected user and triggered event.
+6. **External channel and email contract check.** After any action that triggers an outbound email, push notification, or messaging channel message, open the delivered payload or the sent-items log and confirm that: (a) no raw i18n key placeholders appear in the subject or body (such as `t('some.key')` or `{{key_name}}`), (b) no raw inline base64 image data appears in the body (`src="data:image/`), (c) every link in the body resolves to a reachable URL in the target environment, and (d) the recipient address or push token and the subject or headline match the expected user and triggered event.
 
 ## Accessibility check with @axe-core/playwright
 
