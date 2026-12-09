@@ -35,7 +35,7 @@ jobs:
           PROJECT_NAMES_PATTERN: ${{ secrets.PROJECT_NAMES_PATTERN }}
           # Same pool settings as script/checks-local.sh. ubuntu-latest has 4 cores, and the tests mostly wait on forks.
           SELECT_SCRIPT_TESTS_JOBS: 4
-          SELECT_SCRIPT_TESTS_SERIAL: '*wrap-up-scheduled-cleanup.test.sh'
+          SELECT_SCRIPT_TESTS_SERIAL: '*wrap-up-scheduled-cleanup.test.sh *test_rule_checks.py'
           SELECT_SCRIPT_TESTS_FIRST: 'templates/agent-team/.claude/hooks/tests/test_guard_bash.py script/wrap-up.test.sh script/wrap-up-guards.test.sh script/tests/ship.test.sh script/tests/worker-startup-route-*.test.sh script/tests/wrap-up-fleet-release.test.sh script/tests/wrap-up-after-merge.test.sh'
         run: |
           set -euo pipefail

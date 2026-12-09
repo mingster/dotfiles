@@ -407,14 +407,21 @@ if [ "$jobs" -le 1 ]; then
     run_one "$test_path"
   done
 else
-  # SELECT_SCRIPT_TESTS_SERIAL is a glob. Those tests run first, alone. A suite with
-  # a few-second budget (wrap-up-scheduled-cleanup) fails if it shares the machine
-  # with ship.test.sh.
+  # SELECT_SCRIPT_TESTS_SERIAL is a space separated list of globs. Those tests run first,
+  # alone. A suite with a tight timing budget (wrap-up-scheduled-cleanup, test_rule_checks)
+  # fails if it shares the machine with parallel pool jobs.
   pool_list=()
-  serial_glob=${SELECT_SCRIPT_TESTS_SERIAL:-}
+  serial_globs=()
+  if [ -n "${SELECT_SCRIPT_TESTS_SERIAL:-}" ]; then
+    read -r -a serial_globs <<<"$SELECT_SCRIPT_TESTS_SERIAL"
+  fi
   for test_path in "${run_list[@]}"; do
-    # shellcheck disable=SC2053 # $serial_glob is meant to be a glob, so it stays unquoted.
-    if [ -n "$serial_glob" ] && [[ "$test_path" == $serial_glob ]]; then
+    is_serial=0
+    for serial_glob in ${serial_globs[@]+"${serial_globs[@]}"}; do
+      # shellcheck disable=SC2053 # $serial_glob is meant to be a glob, so it stays unquoted.
+      [[ "$test_path" == $serial_glob ]] && is_serial=1
+    done
+    if [ "$is_serial" -eq 1 ]; then
       run_one "$test_path"
     else
       pool_list+=("$test_path")
