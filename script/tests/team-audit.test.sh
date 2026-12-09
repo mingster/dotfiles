@@ -88,8 +88,13 @@ check "task_plan ledger is banned" 1 'FINDING wording: .*task_plan'
 setup; echo 'Run orca claude-teams for panes.' >> "$P/docs/agents/team.md"
 check "old pane layout is banned" 1 'FINDING wording: .*claude-teams'
 
-setup; echo 'Light tier: gpt-6-luna low.' >> "$P/.claude/model-routing.md"
-check "retired luna model is banned" 1 'FINDING wording: .*model-routing.md'
+setup; echo 'Model routing uses orca claude-teams for dispatch.' >> "$P/.claude/model-routing.md"
+check "legacy orca claude-teams wording is banned in model-routing" 1 'FINDING wording: .*model-routing.md'
+
+# A model name like 'gpt-6-luna' is never a wording violation; removing the
+# BANNED entry that guarded this would make the test below fail.
+setup; mkdir -p "$P/.claude"; echo 'route: gpt-6-luna' >> "$P/.claude/model-routing.md"
+check "gpt-6-luna in model-routing is not a wording finding" 0 'team-audit: clean'
 
 setup; echo 'Wait with `check --wait --types worker_done,escalation --timeout-ms 900000`.' >> "$P/docs/agents/team.md"
 check "a wait filter without status is banned" 1 'FINDING wording: .*team.md'

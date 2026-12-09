@@ -43,6 +43,20 @@ test("dispatch log filters by repo and still accepts legacy two column rows", ()
   expect(parseDispatches(tsv).get(10)).toBe("2026-11-01T00:00:00Z");
 });
 
+test("dispatch log handles four-column rows with a blank repo column", () => {
+  // Real dispatch log rows often have issue<TAB>at<TAB><blank><TAB>role when the repo was not recorded.
+  const tsv = [
+    "issue\tdispatched_at",
+    "20\t2026-11-08T10:00:00Z\t\tfullstack-dev",
+    "21\t2026-11-08T11:00:00Z\tmingster/dotfiles\tfullstack-dev",
+    "22\t2026-11-08T12:00:00Z\tmingster/project-a\tfullstack-dev",
+  ].join("\n");
+  const dot = parseDispatches(tsv, "mingster/dotfiles");
+  expect(dot.get(20)).toBe("2026-11-08T10:00:00Z"); // blank repo → included
+  expect(dot.get(21)).toBe("2026-11-08T11:00:00Z"); // matching repo → included
+  expect(dot.has(22)).toBe(false); // different repo → filtered
+});
+
 test("delivery metrics over the 7 day window", () => {
   const m = computeMetrics(data, 7, dispatches);
   expect(m.median_ticket_start_to_merge_minutes).toBe("150"); // 60 and 240 minutes

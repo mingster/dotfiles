@@ -199,7 +199,7 @@ export function computeMetrics(
   return out;
 }
 
-// Rows are issue<TAB>dispatched_at, optionally followed by <TAB>owner/repo (legacy rows have no repo).
+// Rows are issue<TAB>dispatched_at, optionally followed by <TAB>owner/repo<TAB>role (legacy rows have no repo; a blank repo column also matches any repo).
 export function parseDispatches(text: string, repo?: string): Map<number, string> {
   const out = new Map<number, string>();
   for (const line of text.split("\n").slice(1)) {
