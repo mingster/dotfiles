@@ -1,0 +1,120 @@
+---
+name: ui-walk-by-agent
+description: >-
+  Walk the app as a user across its required lanes, spot layout and flow defects,
+  file one ready-for-agent issue per fix batch, open one PR for that batch, and
+  re-verify on the same surface. Use when an agent must tap through live journeys.
+---
+
+# ui-walk-by-agent
+
+Walk the product the way a customer or staff member does, on every required lane, then close each fix batch on the same surface.
+
+## When to use this skill
+
+Use `ui-walk-by-agent` for an autonomous walk. Navigate live flows, inspect console, network, layout, and copy. File one issue per fix batch, open one PR for that batch, and re-verify.
+
+## Safety and target boundaries
+
+- Target only local dev or a designated staging/playground environment. Production stays out of the walk unless the project explicitly allows it.
+- Leave maintenance or admin-only paths untouched unless the walk spec covers them.
+- Use sandbox or test-mode payments only.
+- Leave stored passwords and secret files unread.
+- Use a named QA prefix for every test record you create (for example `QA-`).
+
+## Per-step checks
+
+At every interactive step (page load, modal open, form submit, tab switch, state transition), confirm all of the following.
+
+1. Console errors. The browser console is clean and the page throws nothing.
+2. Network errors. Browser responses include no 4xx or 5xx.
+3. Horizontal overflow. `document.documentElement.scrollWidth <= window.innerWidth`.
+4. Layout and controls. Primary controls are fully visible and buttons do not cover each other.
+5. Flow integrity. Each step has a way forward or back, and loading ends.
+6. Copy hygiene. Visible text matches the expected locale and no developer-facing or backend terminology leaks into user-facing copy.
+
+Cleanup before finishing a lane:
+
+- Note every created test record with its QA prefix and ID.
+- Cancel, void, or delete every QA order, entry, or test row the walk created. Leave pre-existing rows in place.
+
+## Repeat, Revisit, Two-Actor, and Channel Checks
+
+After every interactive flow, run this checklist before filing or closing an issue.
+
+1. **Two-Actor loop.** For any flow where one actor's action updates a shared record or sends a message to another actor, use two separate browser sessions or incognito contexts. In session 1, Actor A performs the action (places an order, sends a message, or updates a record). Switch to session 2 and confirm that Actor B sees the updated state without a manual refresh. Return to session 1 and verify that Actor A's view reflects Actor B's response or acknowledgment.
+2. **State persistence and one-time prompt check.** After any form save, mutation, or toggle, reload the page fully and then revisit the same route. The saved value or state must persist across both the reload and the route revisit. Separately, verify that any one-time prompt (such as a first-run dialog or a country confirmation) does not reappear after a page reload or a back-and-forward navigation.
+3. **Repeat-save idempotency check.** Submit the same form or tap the same save button twice in a row. The second save must not create duplicate rows, duplicate notification messages, or duplicate charges. Count rows before and after each save.
+4. **Reverse-action check.** Any paid, enabled, or activated state must expose a matching cancel, disable, or deactivate path without hidden steps. Tap through the full reverse flow and confirm the state reverts.
+5. **Keyboard and ARIA accessibility check.** Verify no two buttons on the same card or panel fire the same action. Run `assertNoCriticalA11yViolations` from your project's axe helper (see below) on every staff-facing or interactive page. The helper uses `@axe-core/playwright` with keyboard and ARIA rules only, excluding `color-contrast` and `color-contrast-enhanced`.
+6. **External channel and email contract check.** After any action that triggers an outbound email, push notification, or messaging channel message, open the delivered payload or the sent-items log and confirm that: (a) no raw i18n key placeholders appear in the subject or body (such as `t('some.key')` or `{{key_name}}`), (b) no raw inline base64 image data appears in the body (`src="data:image/"`), (c) every link in the body resolves to a reachable URL in the target environment, and (d) the recipient address or push token and the subject or headline match the expected user and triggered event.
+
+## Accessibility check with @axe-core/playwright
+
+Scope the axe scan to keyboard-accessible and ARIA rule IDs only. Do not use broad WCAG tag scans, which produce high false-positive rates from color-contrast and landmark heuristics on custom designs.
+
+Recommended rule set (TypeScript, adapt to your project's helper path):
+
+```typescript
+import { AxeBuilder } from "@axe-core/playwright";
+import { expect } from "@playwright/test";
+import type { Page } from "@playwright/test";
+
+const INTERACTIVE_RULE_IDS = new Set<string>([
+  "aria-required-attr",
+  "aria-required-children",
+  "aria-required-parent",
+  "aria-roles",
+  "aria-valid-attr",
+  "aria-valid-attr-value",
+  "button-name",
+  "input-button-name",
+  "nested-interactive",
+  "label",
+  "scrollable-region-focusable",
+  "frame-title",
+  "select-name",
+  // image-alt is excluded: content rule, not a keyboard/ARIA rule, noisy on decorative images.
+]);
+
+export function filterBlockingA11yViolations<
+  T extends { id: string; impact: string | null | undefined },
+>(violations: T[]): T[] {
+  return violations.filter(
+    (v) => v.impact === "critical" || INTERACTIVE_RULE_IDS.has(v.id),
+  );
+}
+
+export async function assertNoCriticalA11yViolations(page: Page): Promise<void> {
+  const results = await new AxeBuilder({ page })
+    .withRules([...INTERACTIVE_RULE_IDS])
+    .disableRules(["color-contrast", "color-contrast-enhanced"])
+    .analyze();
+
+  const violations = filterBlockingA11yViolations(results.violations);
+
+  expect(
+    violations,
+    `Critical/interactive a11y violations on ${page.url()}:\n${violations
+      .map((v) => `[${v.impact ?? "?"}] ${v.id}: ${(v as { description?: string }).description ?? ""}`)
+      .join("\n")}`,
+  ).toHaveLength(0);
+}
+```
+
+Key design decisions:
+
+- `withRules()` scopes the scan to the explicit rule list, avoiding unrelated noisy rules.
+- `color-contrast` and `color-contrast-enhanced` are explicitly disabled (high false-positive rate on custom palettes).
+- `filterBlockingA11yViolations` is exported as a pure function so it can be unit-tested without a live browser.
+- `image-alt` is excluded from INTERACTIVE_RULE_IDS: it is a content rule, not a keyboard/ARIA interactivity rule, and produces noise on decorative images.
+
+## Spot, file, fix, and re-verify
+
+Repeat until every defect in scope is closed or explicitly deferred.
+
+1. **Spot.** Save a full-resolution screenshot, the exact URL, the viewport or device, the console or network evidence, and the shortest repro.
+2. **Grade.** Use the project's severity rubric. P0 or P1 blocks release. P2 is fixed before go-live. P3 waits on the polish backlog.
+3. **Deduplicate and file one issue per fix batch.** Search open issues first. Comment fresh evidence on an existing issue that already covers the defect. Otherwise group defects that one code change can close and file one ready-for-agent issue for that batch. Use ready-for-human only for a product, pricing, or production decision. Each issue contains: exact URL and viewport, step-by-step reproduction, screenshot path, console/network/DOM evidence, Allowed files, and Acceptance criteria.
+4. **Fix.** Dispatch the developer role on that issue. One pull request closes the batch.
+5. **Re-verify.** After the fix is on the target, walk the same flow on the same viewport or device. The original defect is gone, the per-step checks still pass, and QA rows from the re-check are removed.

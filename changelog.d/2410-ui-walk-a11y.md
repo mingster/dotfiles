@@ -1,0 +1,1 @@
+- Skills: add project-agnostic `ui-walk-by-agent` with the four-item Repeat/Reverse/Two-Actor checklist and the `@axe-core/playwright` interactive-only a11y helper pattern (issue #2410).
