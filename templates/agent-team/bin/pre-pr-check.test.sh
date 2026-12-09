@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for bin/pre-pr-check.sh.example. Run: bash bin/pre-pr-check.test.sh
+# Tests for templates/agent-team/bin/pre-pr-check.sh. Run: bash templates/agent-team/bin/pre-pr-check.test.sh
 # Sets up a temporary git repo for each scenario so the script exercises real git commands.
 # The script is copied into each temp repo's bin/ so REPO_ROOT resolves to that repo.
 set -u
@@ -79,6 +79,47 @@ printf 'hello\n' > "$d/untracked.txt"
 out="$(run_check "$d")"; rc=$?
 [ "$rc" -eq 0 ] && echo "$out" | grep -q "PASSED" \
 	&& pass "untracked file counted" || bad "untracked file counted: rc=$rc out=$out"
+rm -rf "$d"
+
+# 6. Web app at repo root: project_web_root returning REPO_ROOT lints all changed web files
+d="$(new_repo)"
+mkdir -p "$d/src"
+printf 'export function foo() {}\n' > "$d/src/app.tsx"
+git -C "$d" add src/app.tsx
+git -C "$d" commit -qm "add tsx"
+cat > "$d/bin/pre-pr-check-hooks.sh" << 'EOF'
+project_web_root() { echo "${REPO_ROOT}"; }
+project_web_js_check() { echo "web-check: $#" >&2; return 0; }
+EOF
+out="$(run_check "$d" 2>&1)"; rc=$?
+[ "$rc" -eq 0 ] && echo "$out" | grep -q "web-check" \
+	&& pass "web app at repo root runs web check" || bad "web app at repo root runs web check: rc=$rc out=$out"
+rm -rf "$d"
+
+# 7. Missing --base ref: exits non-zero with an error message
+d="$(new_repo)"
+out="$(bash "$d/bin/pre-pr-check.sh" --base origin/nonexistent 2>&1)"; rc=$?
+[ "$rc" -ne 0 ] && echo "$out" | grep -q "cannot diff" \
+	&& pass "missing --base ref exits non-zero" || bad "missing --base ref exits non-zero: rc=$rc out=$out"
+rm -rf "$d"
+
+# 8. Multi-command hook: first command failure exits non-zero even if second would pass
+d="$(new_repo)"
+printf '# new\n' > "$d/file.md"
+git -C "$d" add file.md
+git -C "$d" commit -qm "add file"
+cat > "$d/bin/pre-pr-check-hooks.sh" << 'EOF'
+project_extra_checks() {
+    echo "cmd1" >&2
+    false
+    echo "cmd2" >&2
+    return 0
+}
+EOF
+out="$(run_check "$d")"; rc=$?
+[ "$rc" -ne 0 ] && echo "$out" | grep -q "cmd1" \
+	&& pass "multi-cmd hook: first command failure exits non-zero" \
+	|| bad "multi-cmd hook: first command failure exits non-zero: rc=$rc out=$out"
 rm -rf "$d"
 
 echo

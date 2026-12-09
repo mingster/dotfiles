@@ -8,9 +8,11 @@ Read this before adding or changing lint rules, biome config, or eslint config i
 
 | Hook | What to do |
 |---|---|
-| `project_web_root` | Print the absolute path to the directory where your web linter runs. Leave empty to skip the web lint step. |
-| `project_web_js_check` | Run biome and eslint (or any linter) on the JS/TS files passed as arguments. The default implementation calls `bunx biome` then `bunx eslint`. |
+| `project_web_root` | Print the absolute path to the directory where your web linter runs. Leave empty to skip the web lint step. Set to `${REPO_ROOT}` for a web app that lives at the repository root. |
+| `project_web_js_check` | Run biome on all changed web files and eslint only on JS/TS files. The default calls `bunx biome` then `bunx eslint`. Override this hook when your project uses npm or pnpm instead of Bun. |
 | `project_extra_checks` | Add project-specific gates such as prisma-in-loop, locale consistency, or contract tests. |
+
+Override hooks without editing the script by creating `bin/pre-pr-check-hooks.sh` in your project. That file is sourced automatically if it exists. See `bin/pre-pr-check.sh` for the full hook interface.
 
 Add a Git alias so the check is easy to invoke:
 
@@ -18,9 +20,11 @@ Add a Git alias so the check is easy to invoke:
 git config alias.prepr "!bash bin/pre-pr-check.sh"
 ```
 
-## Biome 2.x recommended a11y and security rules
+## Biome 2.1+ recommended a11y and security rules
 
-These eight rules catch the highest-value accessibility and security issues with minimal noise. Add them to `biome.json` under `linter.rules`:
+These eight rules catch the highest-value accessibility and security issues with minimal noise. Add them to `biome.json` under `linter.rules`.
+
+For Biome 2.5 and later, use `"preset": "none"` to disable the recommended set before enabling individual rules:
 
 ```json
 {
@@ -46,6 +50,21 @@ These eight rules catch the highest-value accessibility and security issues with
 }
 ```
 
+For Biome 2.1 to 2.4, replace `"preset": "none"` with `"recommended": false` (the `preset` key was added in 2.5):
+
+```json
+{
+  "linter": {
+    "rules": {
+      "recommended": false,
+      "a11y": { ... },
+      "security": { ... },
+      "nursery": { ... }
+    }
+  }
+}
+```
+
 Rule rationale:
 
 - `useKeyWithClickEvents` / `noStaticElementInteractions`: non-interactive elements with `onClick` are unreachable by keyboard.
@@ -53,7 +72,7 @@ Rule rationale:
 - `useButtonType`: a `<button>` without `type` defaults to `submit`, which breaks unrelated forms.
 - `useValidAnchor`: anchors without a valid `href` break navigation.
 - `noDangerouslySetInnerHtml`: XSS vector; nearly always has a safe alternative.
-- `noMisusedPromises` / `noFloatingPromises`: unhandled rejections cause silent failures and hard-to-debug state.
+- `noMisusedPromises` / `noFloatingPromises` (added in Biome 2.1): unhandled rejections cause silent failures and hard-to-debug state.
 
 Enable VCS integration so biome respects `.gitignore` without a separate exclusion list:
 

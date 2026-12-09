@@ -307,6 +307,9 @@ map_file() {
     templates/agent-team/.claude/hooks/tests/test_*.py)
       add_test "$path"
       ;;
+    templates/agent-team/bin/pre-pr-check.sh|templates/agent-team/bin/pre-pr-check.test.sh)
+      add_if_exists "templates/agent-team/bin/pre-pr-check.test.sh"
+      ;;
     templates/agent-team/*)
       map_agent_team_unit "$path"
       add_glob_under_root "script/tests/agent-team-cases-*.test.sh"

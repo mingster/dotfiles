@@ -13,8 +13,12 @@ PR_BODY=""
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
-		--base)   BASE="$2";    shift 2 ;;
-		--pr-body) PR_BODY="$2"; shift 2 ;;
+		--base)
+			[[ $# -ge 2 ]] || { echo "pre-pr-check: --base requires a value" >&2; exit 1; }
+			BASE="$2"; shift 2 ;;
+		--pr-body)
+			[[ $# -ge 2 ]] || { echo "pre-pr-check: --pr-body requires a value" >&2; exit 1; }
+			PR_BODY="$2"; shift 2 ;;
 		*) echo "Unknown option: $1" >&2; exit 1 ;;
 	esac
 done
@@ -27,19 +31,25 @@ done
 project_web_root() { echo ""; }
 
 # ---------------------------------------------------------------------------
-# Hook: project_web_js_check <web_root> <js_file>...
-# Run biome + eslint on the given JS/TS files (paths relative to web root).
-# Called only when project_web_root is non-empty and JS/TS files changed.
+# Hook: project_web_js_check <web_root> <file>...
+# Run biome on all passed files; run eslint only on JS/TS files.
+# Called when project_web_root is non-empty and web files changed.
 # Return non-zero to fail the gate.
 # ---------------------------------------------------------------------------
 project_web_js_check() {
 	local web_root="$1"; shift
-	local js_files=("$@")
-	if ! (cd "${web_root}" && bunx --no-install biome check --no-errors-on-unmatched -- "${js_files[@]}"); then
+	local files=("$@")
+	if ! (cd "${web_root}" && bunx --no-install biome check --no-errors-on-unmatched -- "${files[@]}"); then
 		echo "FAIL: biome check" >&2; return 1
 	fi
-	if ! (cd "${web_root}" && bunx --no-install eslint -- "${js_files[@]}"); then
-		echo "FAIL: eslint" >&2; return 1
+	local js_files=()
+	for f in "${files[@]}"; do
+		case "$f" in *.ts|*.tsx|*.js|*.jsx) js_files+=("$f") ;; esac
+	done
+	if [[ ${#js_files[@]} -gt 0 ]]; then
+		if ! (cd "${web_root}" && bunx --no-install eslint -- "${js_files[@]}"); then
+			echo "FAIL: eslint" >&2; return 1
+		fi
 	fi
 }
 
@@ -57,19 +67,32 @@ _hooks_file="${SCRIPT_DIR}/pre-pr-check-hooks.sh"
 [[ -f "${_hooks_file}" ]] && . "${_hooks_file}"
 unset _hooks_file
 
+# Export hook functions so bash -c subshells inherit the (possibly overridden) versions
+# and set -euo pipefail inside the subshell applies within the function body.
+export -f project_web_js_check project_extra_checks
+
 # ---------------------------------------------------------------------------
 # Collect changed files: branch diff + working-tree changes + untracked, deduped.
+# Branch diff fails fast on an invalid or missing --base ref.
+# Branch diff includes deleted files so doc-links and hooks still run on delete-only branches.
 # ---------------------------------------------------------------------------
+_branch_diff=""
+_branch_diff="$(git -C "${REPO_ROOT}" diff --name-only "${BASE}...HEAD")" || {
+	echo "pre-pr-check: cannot diff against '${BASE}' (invalid ref or git error)" >&2
+	exit 1
+}
+
 CHANGED=()
 while IFS= read -r line; do
 	[[ -n "$line" ]] && CHANGED+=("$line")
 done < <(
 	{
-		git -C "${REPO_ROOT}" diff --name-only --diff-filter=d "${BASE}...HEAD" 2>/dev/null || true
+		printf '%s\n' "${_branch_diff}"
 		git -C "${REPO_ROOT}" diff --name-only --diff-filter=d HEAD 2>/dev/null || true
 		git -C "${REPO_ROOT}" ls-files --others --exclude-standard 2>/dev/null || true
 	} | sort -u
 )
+unset _branch_diff
 
 if [[ ${#CHANGED[@]} -eq 0 ]]; then
 	echo "pre-pr-check: no changed files detected vs ${BASE}"
@@ -79,8 +102,8 @@ fi
 PASS=true
 WEB_ROOT=""
 WEB_ROOT="$(project_web_root)"
+WEB_ROOT="${WEB_ROOT%/}"  # strip trailing slash
 WEB_FILES=()
-JS_FILES=()
 DOCS_CHANGED=false
 WEB_CHANGED=false
 
@@ -90,32 +113,32 @@ for f in "${CHANGED[@]}"; do
 	esac
 
 	if [[ -n "${WEB_ROOT}" ]]; then
-		rel_prefix="${WEB_ROOT#"${REPO_ROOT}/"}"
-		case "$f" in
-			"${rel_prefix}/"*)
-				WEB_CHANGED=true
-				rel="${f#"${rel_prefix}/"}"
-				if [[ -f "${REPO_ROOT}/${f}" ]]; then
-					WEB_FILES+=("$rel")
-					case "$rel" in
-						*.ts|*.tsx|*.js|*.jsx) JS_FILES+=("$rel") ;;
-					esac
-				fi
-				;;
-		esac
+		if [[ "${WEB_ROOT}" == "${REPO_ROOT}" ]]; then
+			# web app is at repo root; every changed file is a web file
+			WEB_CHANGED=true
+			if [[ -f "${REPO_ROOT}/${f}" ]]; then
+				WEB_FILES+=("$f")
+			fi
+		else
+			rel_prefix="${WEB_ROOT#"${REPO_ROOT}/"}"
+			case "$f" in
+				"${rel_prefix}/"*)
+					WEB_CHANGED=true
+					rel="${f#"${rel_prefix}/"}"
+					if [[ -f "${REPO_ROOT}/${f}" ]]; then
+						WEB_FILES+=("$rel")
+					fi
+					;;
+			esac
+		fi
 	fi
 done
 
-# -- 1. Lint on changed web JS/TS files
-if [[ "${WEB_CHANGED}" == true ]] && [[ ${#JS_FILES[@]} -gt 0 ]]; then
-	echo "==> biome + eslint on ${#JS_FILES[@]} changed file(s)..."
-	if ! project_web_js_check "${WEB_ROOT}" "${JS_FILES[@]}"; then
+# -- 1. Lint on changed web files (biome on all; eslint on JS/TS only via hook)
+if [[ "${WEB_CHANGED}" == true ]] && [[ ${#WEB_FILES[@]} -gt 0 ]]; then
+	echo "==> biome + eslint on ${#WEB_FILES[@]} changed web file(s)..."
+	if ! bash -c 'set -euo pipefail; project_web_js_check "$@"' bash "${WEB_ROOT}" "${WEB_FILES[@]}"; then
 		PASS=false
-	fi
-elif [[ "${WEB_CHANGED}" == true ]] && [[ ${#WEB_FILES[@]} -gt 0 ]] && [[ -n "${WEB_ROOT}" ]]; then
-	echo "==> biome on ${#WEB_FILES[@]} non-JS web file(s)..."
-	if ! (cd "${WEB_ROOT}" && bunx --no-install biome check --no-errors-on-unmatched -- "${WEB_FILES[@]}"); then
-		echo "FAIL: biome check" >&2; PASS=false
 	fi
 fi
 
@@ -135,7 +158,7 @@ fi
 
 # -- 3. Project extension hook
 echo "==> project extra checks..."
-if ! project_extra_checks; then
+if ! bash -c 'set -euo pipefail; project_extra_checks'; then
 	echo "FAIL: project_extra_checks" >&2; PASS=false
 fi
 
@@ -148,6 +171,8 @@ if [[ -n "${PR_BODY}" ]]; then
 		if ! bash "${REPO_ROOT}/bin/check-pr-body.sh" "${PR_BODY}" 2>&1; then
 			echo "FAIL: check-pr-body" >&2; PASS=false
 		fi
+	else
+		echo "pre-pr-check: bin/check-pr-body.sh not found, skipping pr-body check" >&2
 	fi
 fi
 
