@@ -732,3 +732,28 @@ case36_test_lib_selects_sourcing_tests() {
 }
 
 case36_test_lib_selects_sourcing_tests
+
+# #2416: SELECT_SCRIPT_TESTS_SERIAL accepts space-separated globs and runs every match alone before the pool.
+case37_serial_list_runs_before_pool() {
+  local fixture=$tmp/case37 out
+  mkdir -p "$fixture/script/tests"
+  for n in a b c; do printf '#!/usr/bin/env bash\necho pass-%s\n' "$n" >"$fixture/script/tests/$n.test.sh"; done
+  out=$(SELECT_SCRIPT_TESTS_ROOT="$fixture" SELECT_SCRIPT_TESTS_SKIP=/dev/null SELECT_SCRIPT_TESTS_JOBS=2 \
+    SELECT_SCRIPT_TESTS_SERIAL='*a.test.sh *c.test.sh' \
+    bash "$root/script/select-changed-script-tests.sh" \
+      script/tests/a.test.sh script/tests/b.test.sh script/tests/c.test.sh 2>&1) \
+    || fail "case37 run failed: $out"
+  grep -Fxq 'Pool order (2 jobs): script/tests/b.test.sh' <<<"$out" \
+    || fail "case37 only non-serial test b should enter the pool: $out"
+  grep -Fq 'pass-a' <<<"$out" && grep -Fq 'pass-b' <<<"$out" && grep -Fq 'pass-c' <<<"$out" \
+    || fail "case37 every test must run: $out"
+  local serial_line
+  serial_line=$(sed -n "s/^export SELECT_SCRIPT_TESTS_SERIAL=\${SELECT_SCRIPT_TESTS_SERIAL:-'\(.*\)'}$/\1/p" "$root/script/checks-local.sh")
+  case " $serial_line " in
+    *' *test_rule_checks.py '*) ;;
+    *) fail "case37 checks-local.sh must list *test_rule_checks.py in SELECT_SCRIPT_TESTS_SERIAL: $serial_line" ;;
+  esac
+  ok "case37 SELECT_SCRIPT_TESTS_SERIAL runs space-separated globs before the pool"
+}
+
+case37_serial_list_runs_before_pool

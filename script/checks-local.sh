@@ -64,8 +64,8 @@ trap 'rm -rf "$HOME"' EXIT
 # already take longer than 15 minutes. CI leaves SELECT_SCRIPT_TESTS_JOBS unset and stays serial.
 # The tests mostly wait on forks, so 8 on a 10 core Mac beat 4 and 6 for the wrap-up change set (#1024).
 export SELECT_SCRIPT_TESTS_JOBS=${SELECT_SCRIPT_TESTS_JOBS:-8}
-# Its release budget is a few seconds and assumes a quiet machine.
-export SELECT_SCRIPT_TESTS_SERIAL=${SELECT_SCRIPT_TESTS_SERIAL:-'*wrap-up-scheduled-cleanup.test.sh'}
+# Timing-sensitive tests (release budget, 100ms hook latency) assume a quiet machine.
+export SELECT_SCRIPT_TESTS_SERIAL=${SELECT_SCRIPT_TESTS_SERIAL:-'*wrap-up-scheduled-cleanup.test.sh *test_rule_checks.py'}
 # The longest tests start first; at the end of the queue wrap-up.test.sh alone added minutes.
 export SELECT_SCRIPT_TESTS_FIRST=${SELECT_SCRIPT_TESTS_FIRST:-'templates/agent-team/.claude/hooks/tests/test_guard_bash.py script/wrap-up.test.sh script/wrap-up-guards.test.sh script/tests/ship.test.sh script/tests/worker-startup-route-*.test.sh script/tests/wrap-up-fleet-release.test.sh script/tests/wrap-up-after-merge.test.sh'}
 # On macOS the skip-listed tests tagged "rerun on macOS" run here, and a failure fails this script (#1414).

@@ -1,0 +1,1 @@
+- Checks: run `test_rule_checks.py` serially before the `script-tests` job pool so its 100ms latency check is not starved by parallel tests (#2416).
