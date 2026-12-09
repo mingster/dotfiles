@@ -419,7 +419,10 @@ else
     is_serial=0
     for serial_glob in ${serial_globs[@]+"${serial_globs[@]}"}; do
       # shellcheck disable=SC2053 # $serial_glob is meant to be a glob, so it stays unquoted.
-      [[ "$test_path" == $serial_glob ]] && is_serial=1
+      if [[ "$test_path" == $serial_glob ]]; then
+        is_serial=1
+        break
+      fi
     done
     if [ "$is_serial" -eq 1 ]; then
       run_one "$test_path"
