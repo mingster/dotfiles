@@ -1463,6 +1463,29 @@ class LightOnlyHostTests(unittest.TestCase):
         self.assertEqual(self.run_gate(['bun', 'run', 'build'], ['light-host'], host='big-host')[::2], (0, True))
         self.assertEqual(self.run_gate(['bun', 'run', 'build'], None)[::2], (0, True))
 
+    def test_gh_body_with_heavy_text_is_allowed_on_a_light_only_host(self):
+        """#2408: heavy command names in --body/--title prose must not trigger light-only refusal."""
+        for command in (
+            ['gh', 'pr', 'create', '--body', 'ran bunx tsc --noEmit'],
+            ['gh', 'issue', 'create', '--body', 'bun run build succeeded'],
+            ['gh', 'pr', 'create', '--title', 'tsc result', '--body', 'all good'],
+            ['gh', 'pr', 'create', '--body=ran bunx tsc --noEmit'],
+            ['gh', 'issue', 'comment', '5', '-b', 'psql select 1 output here'],
+        ):
+            code, err, ran = self.run_gate(command, ['light-host'])
+            self.assertEqual((code, ran), (0, True), command)
+            self.assertNotIn('refused', err, command)
+
+    def test_actual_heavy_commands_still_gated_on_light_only_host(self):
+        """#2408: actual execution of gated commands is still refused, body fix is not too broad."""
+        for command in (
+            ['bunx', 'tsc', '--noEmit'],
+            ['bun', 'run', 'build'],
+        ):
+            code, err, ran = self.run_gate(command, ['light-host'])
+            self.assertEqual(code, 3, command)
+            self.assertFalse(ran, command)
+
 
 class SimulatorSlotTests(unittest.TestCase):
     """#1970: one shared booted simulator per host; clone runs may overlap. Claims only, nothing waits."""

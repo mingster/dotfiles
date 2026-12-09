@@ -881,6 +881,36 @@ HEAVY_COMMAND = re.compile(
     r'|\bsimctl\s+boot\b|(?:^|[\s/])(?:emulator|avdmanager)(?:\s|$)|(?:^|\s)-avd\s'
     r'|(?:^|[\s/])tsc(?:\.js)?(?:\s|$)|(?:^|[\s/])(?:createdb|dropdb|psql|pg_dump|pg_restore)(?:\s|$)')
 
+# Flags whose value is prose text (not an executed command), so their values must not trigger HEAVY_COMMAND.
+_GH_TEXT_FLAGS = frozenset({
+    '-b', '--body', '-t', '--title', '--subject', '--comment',
+    '--description', '-f', '-F', '--field', '--raw-field', '--body-file',
+})
+
+
+def _gh_command_check_text(command):
+    """Return a command string with text-flag values stripped for gh commands (#2408).
+
+    Flags like --body and --title carry prose, not commands. Joining their values
+    into the check text causes false-positive HEAVY_COMMAND matches, so we strip
+    those values before the check while keeping the full command for the error message."""
+    if not command or os.path.basename(command[0]) != 'gh':
+        return ' '.join(command)
+    tokens = []
+    skip_next = False
+    for token in command:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in _GH_TEXT_FLAGS:
+            tokens.append(token)
+            skip_next = True
+        elif '=' in token and token.split('=', 1)[0] in _GH_TEXT_FLAGS:
+            tokens.append(token.split('=', 1)[0])
+        else:
+            tokens.append(token)
+    return ' '.join(tokens)
+
 
 def light_only_refusal(command):
     """One refusal line when this host is in the fleet config's light_only_hosts and the command is heavy
@@ -894,7 +924,7 @@ def light_only_refusal(command):
     if not isinstance(hosts, list) or host not in {str(h).lower() for h in hosts}:
         return ''
     text = ' '.join(command)
-    if not HEAVY_COMMAND.search(text):
+    if not HEAVY_COMMAND.search(_gh_command_check_text(command)):
         return ''
     return (f'heavy-gate: refused: {host} is a light-only host and takes no heavy step ({text}); '
             'push and let a heavy host run it')
