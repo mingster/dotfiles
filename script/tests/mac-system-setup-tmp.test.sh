@@ -3,7 +3,8 @@
 . "$(cd "$(dirname "$0")" && pwd)/lib/asdf-pin.sh"
 # mac/system_setup.sh x86_64 downloads (#1628): every tarball goes into one mktemp folder that an EXIT trap removes,
 # also when tar fails, and no fixed /tmp/<name> path is left in the script. The x86_64 blocks are cut out of the
-# script and run with stub curl, tar, cp, uname, sudo and installer; mas and gh stubs make those two blocks skip.
+# script and run with stub curl, tar, cp, uname, sudo and installer; the gh stub skips the gh download block.
+# Workstation-tool x86_64 blocks (lf, fzf, lazygit, starship, mas) are inside DOTFILES_FULL and not extracted.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 script="$ROOT/mac/system_setup.sh"
@@ -39,8 +40,8 @@ for rc in 1 0; do
   env -i HOME="$tmp/home" TMPDIR="$tmp/tmpdir" PATH="$tmp/bin:/usr/bin:/bin" STUB_LOG="$tmp/stub.log" TAR_RC="$rc" \
     "$BASH" "$tmp/blocks.sh" >"$tmp/out" 2>&1
   if [ -z "$(ls -A "$tmp/tmpdir")" ]; then ok; else bad "tar rc=$rc left $(ls -A "$tmp/tmpdir")"; fi
-  if [ -s "$tmp/stub.log.dl" ] && ! grep -v "^$tmp/tmpdir/" "$tmp/stub.log.dl" >/dev/null; then ok; else bad "tar rc=$rc: a download went outside the temp folder: $(cat "$tmp/stub.log.dl" 2>/dev/null)"; fi
-  [ "$(wc -l <"$tmp/stub.log.dl")" -eq 4 ] && ok || bad "tar rc=$rc: expected 4 downloads, got $(wc -l <"$tmp/stub.log.dl")"
+  if [ ! -f "$tmp/stub.log.dl" ] || ! grep -v "^$tmp/tmpdir/" "$tmp/stub.log.dl" >/dev/null 2>&1; then ok; else bad "tar rc=$rc: a download went outside the temp folder: $(cat "$tmp/stub.log.dl" 2>/dev/null)"; fi
+  [ ! -s "$tmp/stub.log.dl" ] && ok || bad "tar rc=$rc: expected 0 downloads (workstation tools are behind DOTFILES_FULL), got: $(cat "$tmp/stub.log.dl" 2>/dev/null)"
 done
 echo "pass=$PASS fail=$FAIL"
 [ "$FAIL" -eq 0 ]

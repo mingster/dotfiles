@@ -64,6 +64,8 @@ orca_names=
 orca_ok=0
 orca_bin=$(command -v orca 2>/dev/null || true)
 [ -n "$orca_bin" ] || { [ -x "$HOME/.orca/cli/bin/orca" ] && orca_bin="$HOME/.orca/cli/bin/orca"; }
+[ -n "$orca_bin" ] || { [ -x "/Applications/Orca.app/Contents/Resources/bin/orca" ] && orca_bin="/Applications/Orca.app/Contents/Resources/bin/orca"; }
+[ -n "$orca_bin" ] || { [ -x "$HOME/Applications/Orca.app/Contents/Resources/bin/orca" ] && orca_bin="$HOME/Applications/Orca.app/Contents/Resources/bin/orca"; }
 if [ -n "$orca_bin" ]; then
   orca_names=$("$orca_bin" skills list 2>/dev/null | sed -n 's/^\([A-Za-z0-9][A-Za-z0-9_-]*\):.*/\1/p')
   [ -n "$orca_names" ] && orca_ok=1

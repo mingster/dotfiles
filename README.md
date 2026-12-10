@@ -94,6 +94,12 @@ sh install.sh
 
 `install.sh` is safe to run again. It skips what is already installed and backs up any file it would replace.
 
+By default it installs only the agent team (Homebrew, git, gh, asdf, Node, Bun, orca, claude, agy, grok, copilot, and their config). To also install workstation extras (fonts, kitty, tmux, lf, fzf, lazygit, starship, VS Code, Zed, Obsidian, Java), run:
+
+```bash
+DOTFILES_FULL=1 sh install.sh
+```
+
 To give a project its own agent team, run `script/agent-team.sh project /path/to/project --project-name <name>`. The [technical overview](docs/technical-overview.md#adopt-the-team-in-a-project) walks through the rest.
 
 To set up the Android SDK on an agent host (without Android Studio), run the opt-in setup script. It requires asdf to be installed first (run `script/install_asdf.sh` if not already done):

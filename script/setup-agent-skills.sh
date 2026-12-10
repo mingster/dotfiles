@@ -106,6 +106,8 @@ materialize "$HOME/.claude/skills" skills
 orca_bundled=
 orca_bin=$(command -v orca 2>/dev/null || true)
 [ -n "$orca_bin" ] || { [ -x "$HOME/.orca/cli/bin/orca" ] && orca_bin="$HOME/.orca/cli/bin/orca"; }
+[ -n "$orca_bin" ] || { [ -x "/Applications/Orca.app/Contents/Resources/bin/orca" ] && orca_bin="/Applications/Orca.app/Contents/Resources/bin/orca"; }
+[ -n "$orca_bin" ] || { [ -x "$HOME/Applications/Orca.app/Contents/Resources/bin/orca" ] && orca_bin="$HOME/Applications/Orca.app/Contents/Resources/bin/orca"; }
 if [ -n "$orca_bin" ]; then
   orca_bundled=$("$orca_bin" skills list 2>/dev/null | sed -n 's/^\([A-Za-z0-9][A-Za-z0-9_-]*\):.*/\1/p')
   "$orca_bin" skills install --all || echo "agent-skills: orca skills install --all failed" >&2

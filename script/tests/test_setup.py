@@ -211,7 +211,7 @@ class SetupTests(unittest.TestCase):
                     lines = log.read_text().splitlines()
                     self.assertEqual(lines[-1], 'check')
                     self.assertEqual(lines.count('check'), 1)
-                    self.assertEqual(lines.count('setup'), 1 if skip == '1' else 9)
+                    self.assertEqual(lines.count('setup'), 1 if skip == '1' else 5)
                     self.assertEqual(lines.count('agent-clis'), 0 if skip == '1' else 1)
         result = subprocess.run(['bash', str(fixture / 'install.sh')],
                                 env=dict(self.env, OSTYPE='darwin', READINESS_STATUS='0'),
@@ -219,6 +219,33 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = (self.home / 'install-log').read_text().splitlines()[-13:]
         self.assertLess(lines.index('node'), lines.index('agent-clis'))
+
+    def test_install_full_workstation_runs_all_setup_scripts(self):
+        fixture = self.home / 'fixture'
+        scripts = fixture / 'script'
+        scripts.mkdir(parents=True)
+        shutil.copyfile(ROOT / 'install.sh', fixture / 'install.sh')
+        for name in ('.gitconfig', '.gitconfig-x64'):
+            (fixture / name).write_text('')
+        for name in ('agent-skills', 'claude-code', 'claude-desktop', 'cursor',
+                     'orca', 'obsidian', 'vscode', 'antigravity', 'zed'):
+            (scripts / ('setup-' + name + '.sh')).write_text(
+                'echo setup >> "$HOME/install-log"\n')
+        (scripts / 'check-agent-startup.sh').write_text('#!/usr/bin/env bash\nexit 0\n')
+        (scripts / 'setup-check.sh').write_text(
+            'echo check >> "$HOME/install-log"\nexit 0\n')
+        (scripts / 'install-agent-clis.sh').write_text('echo agent-clis >> "$HOME/install-log"\n')
+        (fixture / 'mac').mkdir()
+        (fixture / 'mac/system_setup.sh').write_text('echo node >> "$HOME/install-log"\n')
+        log = self.home / 'install-log'
+        result = subprocess.run(['bash', str(fixture / 'install.sh')],
+                                env=dict(self.env, OSTYPE='test',
+                                         DOTFILES_FULL='1',
+                                         READINESS_STATUS='0'),
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = log.read_text().splitlines()
+        self.assertEqual(lines.count('setup'), 9)
 
 
 if __name__ == '__main__':
