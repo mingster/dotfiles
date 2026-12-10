@@ -245,14 +245,14 @@ daily_extras() {
     [ "$node_rc" -eq 0 ] || fail="${fail:+$fail, }prune-node-versions exit $node_rc"
   fi
   # web/.next and marketing/.next stay while any next process runs, and go when the host is idle (#2435).
-  local next_script next_out next_rc=0 next_mode=--apply
+  local next_script next_out next_rc=0 next_mode=--apply next_root=${WRAP_UP_NEXT_ROOT:-${WRAP_UP_WORKSPACES_ROOT:-$HOME/orca/workspaces}}
   limit=$((left - (SECONDS - t0) - 10)); [ "$limit" -le "${WRAP_UP_DAILY_TOOL_TIMEOUT:-120}" ] || limit=${WRAP_UP_DAILY_TOOL_TIMEOUT:-120}
   next_script=${WRAP_UP_NEXT_PRUNE:-$here/wrap-up-fleet.sh}
   [ "${scheduled_dry:-0}" != 1 ] || next_mode=--dry-run
   if [ ! -x "$next_script" ]; then :
   elif [ "$limit" -lt 10 ]; then daily_say 'Skip next cache prune: round budget spent'
   else
-    next_out=$(WRAP_UP_WORKSPACES_ROOT=${WRAP_UP_WORKSPACES_ROOT:-$HOME/orca/workspaces} run_limited "$limit" "$next_script" "$next_mode" 2>&1) || next_rc=$?
+    next_out=$(run_limited "$limit" "$next_script" "$next_mode" "$next_root" 2>&1) || next_rc=$?
     while IFS= read -r f; do [ -z "$f" ] || daily_say "next: $f"; done <<< "$next_out"
     [ "$next_rc" -eq 0 ] || fail="${fail:+$fail, }wrap-up-fleet exit $next_rc"
   fi

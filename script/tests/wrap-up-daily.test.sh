@@ -279,6 +279,13 @@ check 'the daily round prunes web/.next under WRAP_UP_WORKSPACES_ROOT' gone "$tm
 check 'and leaves the default workspaces root alone' present "$HOME/orca/workspaces/proj/web/.next"
 check 'and logs it in the round detail' detail_has "next: Remove next cache $tmp/workspaces/proj/web/.next"
 rm -rf "$HOME/orca/workspaces/proj"
+# The root is handed over as an argument, from WRAP_UP_WORKSPACES_ROOT or the default under HOME.
+printf '#!/usr/bin/env bash\necho "$*" > "$FAKE_DIR/next-args"\n' > "$tmp/next-prune"; chmod +x "$tmp/next-prune"
+env -u WRAP_UP_NEXT_ROOT WRAP_UP_NEXT_PRUNE="$tmp/next-prune" WRAP_UP_WORKSPACES_ROOT="$tmp/work spaces" bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1 || true
+check 'wrap-up.sh passes WRAP_UP_WORKSPACES_ROOT to the next cache prune' grep -Fqx -- "--apply $tmp/work spaces" "$tmp/next-args"
+rm -f "$tmp/next-args" "$tmp/state/wrap-up-daily.failures"
+env -u WRAP_UP_NEXT_ROOT -u WRAP_UP_WORKSPACES_ROOT WRAP_UP_NEXT_PRUNE="$tmp/next-prune" bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1 || true
+check 'with it unset the prune gets the default root' grep -Fqx -- "--apply $HOME/orca/workspaces" "$tmp/next-args"
 
 # #1726: board-clean timing out is reported in the round line, never silent, and does not fail the repo round. The board steps
 # keep their share of the round: the repos get the round limit less the reserve.

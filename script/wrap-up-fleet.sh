@@ -21,7 +21,9 @@ while [ $# -gt 0 ]; do
 done
 
 # 0: a Next server or build is running. 1: none is. 2: the processes could not be listed.
-# Only the program, or the script that node or bun runs, counts. The word next in an argument does not.
+# ps joins the arguments with spaces, so a path that holds a space cannot be split back into words. The two package
+# paths are therefore matched on the whole line, when it runs node, bun or the next script itself. A node or bun command
+# that only quotes such a path also counts, which keeps the cache. The plain word next in an argument does not count.
 next_running() {
   local list
   list=$("${WRAP_UP_NEXT_PS:-ps}" -axww -o command= 2>/dev/null) || return 2
@@ -34,7 +36,10 @@ next_running() {
         for (i = 2; i <= NF && ($i ~ /^-/ || $i == "run"); i++)
           if ($i == "-r" || $i == "--require" || $i == "--import") i++
       }
-      if (base($1) ~ /^next-(server|router-worker|render-worker)/ || index($i, "node_modules/next/dist/") > 0) found = 1
+      if (base($1) ~ /^next-(server|router-worker|render-worker)/) found = 1
+      js = base($1) ~ /^(node|nodejs|bun)$/ || $0 ~ /^\/.*\/(node|nodejs|bun) /
+      if (js && $0 ~ /node_modules\/(\.bin\/next( |$)|next\/dist\/)/) found = 1
+      if ($0 ~ /^\/.*\/node_modules\/\.bin\/next( |$)/) found = 1
       # A bare next, or next with only options, is next dev.
       if (base($i) == "next" && (i == NF || $(i + 1) ~ /^(-.*|dev|start|build)$/)) found = 1
     }

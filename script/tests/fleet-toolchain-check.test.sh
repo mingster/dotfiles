@@ -1106,12 +1106,19 @@ next_ps() { # <ps output line>
 next_prune() { WRAP_UP_NEXT_PS="$tmp/next-ps" "$here/wrap-up-fleet.sh" "$1" "$tmp/next-root/orca/workspaces"; }
 for line in 'next-server (v15.1.0)' 'node /x/web/node_modules/.bin/next dev' '/usr/local/bin/node --max-old-space-size=4096 /x/node_modules/next/dist/bin/next build' \
   'next start -p 3000' 'bun --bun run next dev' 'node /x/node_modules/.bin/next' 'node -r ./trace.js /x/node_modules/.bin/next dev' \
-  'node /x/node_modules/next/dist/server/lib/start-server.js'; do
+  'node /x/node_modules/next/dist/server/lib/start-server.js' \
+  'node /Users/foo bar/app/node_modules/.bin/next dev' 'bun /Users/foo bar/app/node_modules/.bin/next dev' \
+  '/Users/foo bar/app/node_modules/.bin/next dev' 'node /Users/foo bar/app/node_modules/.bin/next' \
+  '/Users/foo bar/.tools/bin/node /Users/foo bar/app/node_modules/next/dist/bin/next build' \
+  '/usr/local/bin/node /Users/foo bar/app/node_modules/next/dist/server/lib/start-server.js' \
+  'node /x/agent.js -p run node_modules/.bin/next dev'; do
   next_ps "$line"
   next_prune --apply > "$tmp/next-live.out"
   check "a live next process skips .next prune: $line" "$([ -f "$next_root/.next/cache/x" ] && grep -q 'skip .next prune: a next process is running' "$tmp/next-live.out"; echo $?)"
 done
-for line in 'git commit -m fix the next build' 'claude -p then run next dev and report' 'ugrep -G -i next' 'vim /x/docs/next' 'node /x/server.js --name next start'; do
+for line in 'git commit -m fix the next build' 'claude -p then run next dev and report' 'ugrep -G -i next' 'vim /x/docs/next' 'node /x/server.js --name next start' \
+  'git commit -m "fix next thing"' 'git commit -m "bump node_modules/.bin/next"' 'node /Users/foo bar/server.js next' \
+  'vim /Users/foo bar/app/node_modules/.bin/next.md'; do
   next_ps "$line"
   next_prune --dry-run > "$tmp/next-prose.out"
   check "an unrelated command with the word next does not block: $line" "$(grep -q 'Remove next cache' "$tmp/next-prose.out"; echo $?)"
