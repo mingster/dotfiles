@@ -153,7 +153,7 @@ class SystemConfig(unittest.TestCase):
             'waiter_pattern': 'orchestration check --run run_placeholder',
         }])
         self.assertTrue(any(call[:2] == ('orchestration', 'run-show') for call in asked))
-        self.assertEqual(config['issue_scan']['enabled'], True)
+        self.assertEqual(config['issue_scan']['enabled'], False)
         self.assertEqual(config['issue_scan']['run'], 'run_placeholder')
         self.assertEqual(config['issue_scan']['from_terminal'], 'term_placeholder')
         self.assertEqual(config['issue_scan']['repos'], ['owner/app'])

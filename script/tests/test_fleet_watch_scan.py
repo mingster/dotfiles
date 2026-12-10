@@ -442,6 +442,36 @@ class IssueScanPass(unittest.TestCase):
         self.assertEqual(notices, [])
         self.assertEqual(log, ['issue_scan_off'])
 
+    def test_enabled_false_checks_and_ships_without_starting_issues(self):
+        head = 'f' * 40
+        ship_head = '9' * 40
+        issues = {REPO: [issue(4, ['ready-for-agent'], self.VALID_BRIEF)]}
+        ship_row = {
+            'number': 8, 'state': 'OPEN', 'isDraft': False, 'headRefOid': ship_head, 'headRefName': 'ship',
+            'statusCheckRollup': [{'name': 'checks', 'conclusion': 'SUCCESS', 'status': 'COMPLETED'}],
+            'comments': [{'body': 'Review: PASS head=%s model=opus' % ship_head}],
+            'labels': [], 'mergeable': 'MERGEABLE',
+            'files': [{'path': 'script/tests/test_x.py', 'additions': 20, 'deletions': 0}],
+            'body': '## Self-check\n$ bash script/checks-local.sh\nexit 0\nBuilder: agent=claude model=sonnet',
+        }
+        with tempfile.TemporaryDirectory() as td:
+            wt = os.path.join(td, 'wt')
+            subprocess.run(['git', 'init', '-q', wt], check=True)
+            cfg = json.loads(json.dumps(self.CONFIG))
+            cfg['issue_scan']['enabled'] = False
+            cfg['issue_scan']['repo_roots'] = {REPO: wt}
+            _, log, starts, _ = self.run_pass(
+                {}, issues, prs_by_repo={REPO: [pr(33, head=head), ship_row]}, detached=True, config=cfg,
+            )
+        joined = ','.join(log)
+        self.assertIn('head_checks_start=' + head[:8], joined)
+        self.assertIn('ship_start=' + ship_head[:8], joined)
+        self.assertIn('issue_scan_off', log)
+        self.assertFalse([bit for bit in log if bit.startswith('issue_start=')], log)
+        self.assertTrue(any('head-checks.sh' in ' '.join(cmd) for cmd in starts), starts)
+        self.assertTrue(any('ship.sh' in ' '.join(cmd) for cmd in starts), starts)
+        self.assertFalse(any('--spec' in cmd and 'issue' in ' '.join(cmd) for cmd in starts), starts)
+
     def test_no_config_starts_nothing(self):
         notices, log = fw.issue_scan_pass({}, {}, NOW, [])
         self.assertEqual(notices, [])
