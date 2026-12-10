@@ -478,7 +478,11 @@ echo "\$STUB_HOST yay \$*" >> "$orca_log"
 [ "\${1:-}" = -Si ] && printf 'Name            : stably-orca-bin\nVersion         : %s-1\n' "\${FAKE_AUR:-1.4.253}"
 exit 0
 EOS
-chmod +x "$orca_bin_dir/uname" "$orca_bin_dir/ps" "$orca_bin_dir/curl" "$orca_bin_dir/ditto" "$orca_bin_dir/yay"
+cat > "$orca_bin_dir/pgrep" <<'EOS'
+#!/usr/bin/env bash
+exit 1
+EOS
+chmod +x "$orca_bin_dir/uname" "$orca_bin_dir/ps" "$orca_bin_dir/curl" "$orca_bin_dir/ditto" "$orca_bin_dir/yay" "$orca_bin_dir/pgrep"
 cat > "$tmp/orca-ssh" <<EOS
 #!/usr/bin/env bash
 while [ \$# -gt 0 ]; do case "\$1" in -o) shift 2 ;; -*) shift ;; *) host=\$1; shift; break ;; esac; done
@@ -807,5 +811,166 @@ payload_off=$(payload_run); payload_on=$(payload_run --drift)
 check "ssh payload without --drift is the probe and has no FLEET_DRIFT=1" \
   "$([ -n "$payload_off" ] && ! echo "$payload_off" | head -1 | grep -qx FLEET_DRIFT=1; echo $?)"
 check "ssh payload with --drift carries FLEET_DRIFT=1" "$(echo "$payload_on" | head -1 | grep -qx FLEET_DRIFT=1; echo $?)"
+
+# 2430: Orca daemon hygiene probing, reporting, safe dead-only pruning, and idle orca_mac() daemon shutdown
+hyg="$tmp/hyg"
+mkdir -p "$hyg/bin" "$hyg/support/daemon" "$hyg/support/daemon-host/macos/terminal-host-aaa111" \
+  "$hyg/support/daemon-host/macos/terminal-host-bbb222" "$hyg/support/daemon-host/macos/terminal-host-ccc333" \
+  "$hyg/remote/orcad-live111" "$hyg/remote/orcad-dead222"
+: > "$hyg/support/daemon/daemon-v74.sock"
+: > "$hyg/support/daemon/daemon-v74.pid"
+: > "$hyg/support/daemon/daemon-v72.sock"
+: > "$hyg/support/daemon/daemon-v72.pid"
+: > "$hyg/support/daemon/pty-host-v1.sock"
+
+cat > "$hyg/bin/ps-mac-mismatch" <<'EOP'
+#!/usr/bin/env bash
+printf '%s\n' \
+  "11320 /Users/u/Library/Application Support/orca/daemon-host/macos/terminal-host-aaa111/app.noindex/Orca Agents.app/Contents/MacOS/Orca Agents --socket /Users/u/Library/Application Support/orca/daemon/daemon-v74.sock" \
+  "91158 /Users/u/Library/Application Support/orca/daemon-host/macos/terminal-host-bbb222/app.noindex/Orca Agents.app/Contents/Resources/daemon/bin/orca-terminal-host --listen /Users/u/Library/Application Support/orca/daemon/pty-host-v1.sock"
+EOP
+cat > "$hyg/bin/ps-mac-clean" <<'EOP'
+#!/usr/bin/env bash
+printf '%s\n' \
+  "11320 /Users/u/Library/Application Support/orca/daemon-host/macos/terminal-host-aaa111/app.noindex/Orca Agents.app/Contents/MacOS/Orca Agents --socket /Users/u/Library/Application Support/orca/daemon/daemon-v74.sock" \
+  "91158 /Users/u/Library/Application Support/orca/daemon-host/macos/terminal-host-aaa111/app.noindex/Orca Agents.app/Contents/Resources/daemon/bin/orca-terminal-host --listen /Users/u/Library/Application Support/orca/daemon/pty-host-v1.sock"
+EOP
+cat > "$hyg/bin/ps-linux" <<'EOP'
+#!/usr/bin/env bash
+printf '%s\n' "4321 /home/u/.orca-remote/orcad-live111/orcad --listen"
+EOP
+lctl_log="$hyg/launchctl.log"; : > "$lctl_log"
+cat > "$hyg/bin/launchctl-stale" <<EOL
+#!/usr/bin/env bash
+if [ "\${1:-}" = list ]; then
+  printf '11320\t0\tcom.stablyai.orca.terminal.abc.v74\n'
+  printf -- '-\t0\tcom.stablyai.orca.terminal.abc.v72\n'
+  printf -- '-\t0\tcom.stablyai.orca.terminal.abc.v74\n'
+  printf -- '-\t0\tcom.stablyai.orca.ShipIt\n'
+  exit 0
+fi
+echo "launchctl \$*" >> "$lctl_log"
+# Force bootout to fail so fallback to remove is also exercised
+[ "\${1:-}" = bootout ] && exit 1
+exit 0
+EOL
+cat > "$hyg/bin/launchctl-clean" <<'EOL'
+#!/usr/bin/env bash
+if [ "${1:-}" = list ]; then
+  printf '11320\t0\tcom.stablyai.orca.terminal.abc.v74\n'
+  exit 0
+fi
+exit 0
+EOL
+chmod +x "$hyg/bin/"*
+
+probe_mac=$(FLEET_PROBE_OS=Darwin FLEET_PROBE_PS_CMD="$hyg/bin/ps-mac-mismatch" \
+  FLEET_PROBE_LAUNCHCTL_CMD="$hyg/bin/launchctl-stale" \
+  FLEET_ORCA_SUPPORT_DIR="$hyg/support" \
+  bash "$here/lib/toolchain-probe.sh" 2>/dev/null)
+check "2430 probe detects macOS orca-terminal-host vs Orca Agents mismatch" \
+  "$(echo "$probe_mac" | grep -qx 'orca_daemon_mismatch terminal-host-bbb222 terminal-host-aaa111'; echo $?)"
+check "2430 probe detects stale unloaded launchd job v72" \
+  "$(echo "$probe_mac" | grep -qx 'orca_stale_launchd com.stablyai.orca.terminal.abc.v72'; echo $?)"
+check "2430 probe never flags unloaded launchd job matching live v74" \
+  "$(echo "$probe_mac" | grep -q 'orca_stale_launchd .*v74' && echo 1 || echo 0)"
+check "2430 probe detects stale daemon-v72 files" \
+  "$(echo "$probe_mac" | grep -qx 'orca_stale_daemon_file daemon-v72.sock'; echo $?)"
+check "2430 probe never flags live daemon-v74 or pty-host-v1 files" \
+  "$(echo "$probe_mac" | grep -qE 'orca_stale_daemon_file (daemon-v74|pty-host-v1)' && echo 1 || echo 0)"
+check "2430 probe detects unused terminal-host-ccc333 dir" \
+  "$(echo "$probe_mac" | grep -qx 'orca_unused_terminal_host terminal-host-ccc333'; echo $?)"
+check "2430 probe never flags live terminal-host dirs" \
+  "$(echo "$probe_mac" | grep -qE 'orca_unused_terminal_host terminal-host-(aaa111|bbb222)' && echo 1 || echo 0)"
+
+mkdir -p "$hyg/clean-support/daemon" "$hyg/clean-support/daemon-host/macos/terminal-host-aaa111"
+: > "$hyg/clean-support/daemon/daemon-v74.sock"
+probe_mac_clean=$(FLEET_PROBE_OS=Darwin FLEET_PROBE_PS_CMD="$hyg/bin/ps-mac-clean" \
+  FLEET_PROBE_LAUNCHCTL_CMD="$hyg/bin/launchctl-clean" \
+  FLEET_ORCA_SUPPORT_DIR="$hyg/clean-support" \
+  bash "$here/lib/toolchain-probe.sh" 2>/dev/null)
+check "2430 clean macOS host emits no orca_* hygiene lines" \
+  "$(echo "$probe_mac_clean" | grep -q '^orca_' && echo 1 || echo 0)"
+
+probe_lin=$(FLEET_PROBE_OS=Linux FLEET_PROBE_PS_CMD="$hyg/bin/ps-linux" \
+  FLEET_ORCA_REMOTE_DIR="$hyg/remote" \
+  bash "$here/lib/toolchain-probe.sh" 2>/dev/null)
+check "2430 probe detects unused Linux orcad dir" \
+  "$(echo "$probe_lin" | grep -qx 'orca_unused_orcad orcad-dead222'; echo $?)"
+check "2430 probe never flags live Linux orcad dir" \
+  "$(echo "$probe_lin" | grep -q 'orca_unused_orcad orcad-live111' && echo 1 || echo 0)"
+
+# 2430: fleet-toolchain-check.sh reports Orca hygiene findings from probe
+hyg_report=$(FLEET_TOOLCHAIN_VERSIONS="{
+  \"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\",
+    \"orca_hygiene\": [\"orca_daemon_mismatch terminal-host-bbb222 terminal-host-aaa111\", \"orca_stale_launchd com.stablyai.orca.terminal.abc.v72\", \"orca_unused_terminal_host terminal-host-ccc333\"]},
+  \"worker-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\",
+    \"orca_hygiene\": [\"orca_unused_orcad orcad-dead222\"]}
+}" FLEET_TOOLCHAIN_LATEST_ORCA=1.4.253 "$here/fleet-toolchain-check.sh" 2>&1)
+check "2430 check reports macOS daemon mismatch" \
+  "$(echo "$hyg_report" | grep -q 'coord-a orca daemon mismatch: orca-terminal-host (terminal-host-bbb222) differs from Orca Agents (terminal-host-aaa111)'; echo $?)"
+check "2430 check reports stale launchd job" \
+  "$(echo "$hyg_report" | grep -q 'coord-a stale Orca launchd jobs: com.stablyai.orca.terminal.abc.v72'; echo $?)"
+check "2430 check reports unused terminal-host dir" \
+  "$(echo "$hyg_report" | grep -q 'coord-a unused Orca terminal-host dirs: terminal-host-ccc333'; echo $?)"
+check "2430 check reports unused Linux orcad dir" \
+  "$(echo "$hyg_report" | grep -q 'worker-a unused Orca orcad dirs: orcad-dead222'; echo $?)"
+
+# 2430: --prune-orca-stale safely removes only dead artifacts on macOS and Linux
+prune_mac_out=$(PATH="$fake_bin:/usr/bin:/bin" FLEET_TOOLCHAIN_PATH="$fake_bin:/usr/bin:/bin" \
+  DOTFILES_DIR="$fake_dotfiles" FLEET_PULL_CONFIG="$tmp/fleet-local-only.json" \
+  FLEET_PROBE_OS=Darwin FLEET_PROBE_PS_CMD="$hyg/bin/ps-mac-mismatch" \
+  FLEET_PROBE_LAUNCHCTL_CMD="$hyg/bin/launchctl-stale" \
+  FLEET_ORCA_SUPPORT_DIR="$hyg/support" \
+  FLEET_TOOLCHAIN_VERSIONS="{\"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\"}}" \
+  "$fake_dotfiles/script/fleet-toolchain-check.sh" --prune-orca-stale 2>&1)
+check "2430 --prune-orca-stale runs bootout then remove fallback on stale launchd job" \
+  "$(grep -q 'launchctl bootout gui/.*/com.stablyai.orca.terminal.abc.v72' "$lctl_log" && grep -q 'launchctl remove com.stablyai.orca.terminal.abc.v72' "$lctl_log"; echo $?)"
+check "2430 --prune-orca-stale never touches live v74 launchd job" \
+  "$(grep -q 'com.stablyai.orca.terminal.abc.v74' "$lctl_log" && echo 1 || echo 0)"
+check "2430 --prune-orca-stale deletes stale daemon-v72 files" \
+  "$([ ! -e "$hyg/support/daemon/daemon-v72.sock" ] && [ ! -e "$hyg/support/daemon/daemon-v72.pid" ]; echo $?)"
+check "2430 --prune-orca-stale keeps live daemon-v74 and pty-host-v1 files" \
+  "$([ -e "$hyg/support/daemon/daemon-v74.sock" ] && [ -e "$hyg/support/daemon/pty-host-v1.sock" ]; echo $?)"
+check "2430 --prune-orca-stale deletes unused terminal-host-ccc333 dir" \
+  "$([ ! -d "$hyg/support/daemon-host/macos/terminal-host-ccc333" ]; echo $?)"
+check "2430 --prune-orca-stale keeps live terminal-host dirs" \
+  "$([ -d "$hyg/support/daemon-host/macos/terminal-host-aaa111" ] && [ -d "$hyg/support/daemon-host/macos/terminal-host-bbb222" ]; echo $?)"
+check "2430 --prune-orca-stale reports pruned artifacts" \
+  "$(echo "$prune_mac_out" | grep -q 'coord-a pruned: terminal_host terminal-host-ccc333'; echo $?)"
+
+prune_lin_out=$(PATH="$fake_bin:/usr/bin:/bin" FLEET_TOOLCHAIN_PATH="$fake_bin:/usr/bin:/bin" \
+  DOTFILES_DIR="$fake_dotfiles" FLEET_PULL_CONFIG="$tmp/fleet-local-only.json" \
+  FLEET_PROBE_OS=Linux FLEET_PROBE_PS_CMD="$hyg/bin/ps-linux" \
+  FLEET_ORCA_REMOTE_DIR="$hyg/remote" \
+  FLEET_TOOLCHAIN_VERSIONS="{\"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\"}}" \
+  "$fake_dotfiles/script/fleet-toolchain-check.sh" --prune-orca-stale 2>&1)
+check "2430 --prune-orca-stale deletes unused Linux orcad-dead222 dir" \
+  "$([ ! -d "$hyg/remote/orcad-dead222" ]; echo $?)"
+check "2430 --prune-orca-stale keeps live Linux orcad-live111 dir" \
+  "$([ -d "$hyg/remote/orcad-live111" ]; echo $?)"
+check "2430 --prune-orca-stale reports pruned Linux orcad dir" \
+  "$(echo "$prune_lin_out" | grep -q 'coord-a pruned: orcad orcad-dead222'; echo $?)"
+
+# 2430: --apply also runs safe dead-only prune
+mkdir -p "$hyg/support/daemon-host/macos/terminal-host-ddd444"
+apply_prune_out=$(PATH="$fake_bin:/usr/bin:/bin" FLEET_TOOLCHAIN_PATH="$fake_bin:/usr/bin:/bin" \
+  FLEET_ORCA_APP_BIN="$fake_bin" DOTFILES_DIR="$fake_dotfiles" FLEET_PULL_CONFIG="$tmp/fleet-local-only.json" \
+  FLEET_PROBE_OS=Darwin FLEET_PROBE_PS_CMD="$hyg/bin/ps-mac-mismatch" \
+  FLEET_PROBE_LAUNCHCTL_CMD="$hyg/bin/launchctl-clean" \
+  FLEET_ORCA_SUPPORT_DIR="$hyg/support" \
+  FLEET_TOOLCHAIN_VERSIONS="{\"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\"}}" \
+  "$fake_dotfiles/script/fleet-toolchain-check.sh" --apply 2>&1)
+check "2430 --apply invokes safe dead-only prune" \
+  "$([ ! -d "$hyg/support/daemon-host/macos/terminal-host-ddd444" ] && echo "$apply_prune_out" | grep -q 'coord-a pruned: terminal_host terminal-host-ddd444'; echo $?)"
+
+# 2430: idle orca_mac() upgrade stops lingering orca-terminal-host and Orca Agents before relaunching Orca.app
+: > "$orca_log"
+orca_apply 1.4.251 >/dev/null
+pkill_pty_line=$(grep -n '^worker-a pkill -f .*orca-terminal-host' "$orca_log" | head -1 | cut -d: -f1)
+pkill_agents_line=$(grep -n '^worker-a pkill -f .*Orca Agents' "$orca_log" | head -1 | cut -d: -f1)
+open_line=$(grep -n '^worker-a open -g ' "$orca_log" | head -1 | cut -d: -f1)
+check "2430 idle orca_mac() stops orca-terminal-host and Orca Agents before reopening Orca.app" \
+  "$([ -n "$pkill_pty_line" ] && [ -n "$pkill_agents_line" ] && [ -n "$open_line" ] && [ "$pkill_pty_line" -lt "$open_line" ] && [ "$pkill_agents_line" -lt "$open_line" ]; echo $?)"
 
 echo "$pass passed, $fail failed"; [ "$fail" = 0 ]

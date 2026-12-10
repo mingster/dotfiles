@@ -106,6 +106,22 @@ delete is written first to `~/agent-state/branch-prune/<date>.log`. Preview with
 - The Homebrew `copilot` cannot pin a version. An older one runs `copilot update`, and a difference is printed.
 - `agy` is only reported, never updated (#2323, a new binary loses the sign-in).
 
+## Orca daemon hygiene and stale artifact pruning
+
+`script/fleet-toolchain-check.sh` probes Orca daemon hygiene on every fleet host (via `script/lib/toolchain-probe.sh`, read only and silent when clean) and reports:
+
+- macOS daemon hash mismatch when a live `orca-terminal-host` runs from a different `terminal-host-<hash>` folder than the live `Orca Agents` process (which can trigger macOS Local Network `bundle_id: (null)` blocks);
+- stale unloaded (`PID = -`) `com.stablyai.orca.terminal.*.v*` launchd jobs and old `daemon-v<old>.*` files whose version differs from the live `v<N>` daemon;
+- unused `~/Library/Application Support/orca/daemon-host/macos/terminal-host-*` folders on macOS and unused `~/.orca-remote/orcad-*` folders on Linux that have zero live processes referencing them.
+
+To remove only dead artifacts across the fleet without touching live processes or the live daemon version, run:
+
+```bash
+bash script/fleet-toolchain-check.sh --prune-orca-stale
+```
+
+`bash script/fleet-toolchain-check.sh --apply` runs the same safe dead artifact prune automatically. When `--apply` upgrades `Orca.app` on an idle macOS host (zero live `claude`, `agent`, `agy`, or `grok` processes and not running inside Orca), it also stops lingering `orca-terminal-host` and `Orca Agents` processes after quitting `Orca.app` and before relaunching the new app. On a single macOS host, `bash script/check-fleet-host.sh` verifies `orca-terminal-host` vs `Orca Agents` hash parity and the absence of stale unloaded Orca terminal launchd jobs read only.
+
 ## Disk audit
 
 When the low disk alert (`LOW_DISK`, or the `toolchain: free disk under 50 GB on <host>` issue) fires, or the owner asks,

@@ -38,6 +38,10 @@ make_stub_env() {
       chmod +x "$dir/bin/$cli"
     fi
   done
+  # Hermetic ps and launchctl stubs so macOS tests never depend on host Orca daemons.
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$dir/bin/ps"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$dir/bin/launchctl"
+  chmod +x "$dir/bin/ps" "$dir/bin/launchctl"
 }
 
 # 1. --help prints usage and exits 0
@@ -210,6 +214,75 @@ if [ "$rc" -ne 0 ] && grep -q 'FAIL tcp 127.0.0.1:9999' <<<"$out"; then
   ok "--probe-tcp fails for unreachable target"
 else
   bad "--probe-tcp fails for unreachable target (rc=$rc, out=$out)"
+fi
+
+# 10. macOS Orca daemon hygiene check: matching hashes + clean launchctl PASS
+T_ORCA="$TMP/mac-orca-hygiene"
+make_stub_env "$T_ORCA"
+cp "$T_MAC/bin/pmset" "$T_ORCA/bin/pmset"
+cat >"$T_ORCA/bin/ps-match" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' \
+  "11320 /Users/u/Library/Application Support/orca/daemon-host/macos/terminal-host-aaa111/app.noindex/Orca Agents.app/Contents/MacOS/Orca Agents --socket /Users/u/Library/Application Support/orca/daemon/daemon-v74.sock" \
+  "91158 /Users/u/Library/Application Support/orca/daemon-host/macos/terminal-host-aaa111/app.noindex/Orca Agents.app/Contents/Resources/daemon/bin/orca-terminal-host --listen /Users/u/Library/Application Support/orca/daemon/pty-host-v1.sock"
+EOF
+cat >"$T_ORCA/bin/ps-mismatch" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' \
+  "11320 /Users/u/Library/Application Support/orca/daemon-host/macos/terminal-host-aaa111/app.noindex/Orca Agents.app/Contents/MacOS/Orca Agents --socket /Users/u/Library/Application Support/orca/daemon/daemon-v74.sock" \
+  "91158 /Users/u/Library/Application Support/orca/daemon-host/macos/terminal-host-bbb222/app.noindex/Orca Agents.app/Contents/Resources/daemon/bin/orca-terminal-host --listen /Users/u/Library/Application Support/orca/daemon/pty-host-v1.sock"
+EOF
+lctl_calls="$T_ORCA/lctl.log"; : >"$lctl_calls"
+cat >"$T_ORCA/bin/lctl-clean" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >>"$lctl_calls"
+printf '11320\t0\tcom.stablyai.orca.terminal.abc.v74\n'
+printf -- '-\t0\tcom.stablyai.orca.terminal.abc.v74\n'
+EOF
+cat >"$T_ORCA/bin/lctl-stale" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >>"$lctl_calls"
+printf '11320\t0\tcom.stablyai.orca.terminal.abc.v74\n'
+printf -- '-\t0\tcom.stablyai.orca.terminal.abc.v72\n'
+EOF
+chmod +x "$T_ORCA/bin/ps-match" "$T_ORCA/bin/ps-mismatch" "$T_ORCA/bin/lctl-clean" "$T_ORCA/bin/lctl-stale"
+
+out="$(HOME="$T_ORCA/home" PATH="$T_ORCA/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin \
+  FLEET_CHECK_PS_CMD="$T_ORCA/bin/ps-match" FLEET_CHECK_LAUNCHCTL_CMD="$T_ORCA/bin/lctl-clean" \
+  bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -q 'PASS orca-daemon: orca-terminal-host matches Orca Agents (terminal-host-aaa111)' <<<"$out"; then
+  ok "macOS orca-daemon passes when hashes match and no stale launchd jobs exist"
+else
+  bad "macOS orca-daemon passes when hashes match (rc=$rc, out=$out)"
+fi
+
+# 11. macOS Orca daemon hygiene fails on hash mismatch with remediation
+out="$(HOME="$T_ORCA/home" PATH="$T_ORCA/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin \
+  FLEET_CHECK_PS_CMD="$T_ORCA/bin/ps-mismatch" FLEET_CHECK_LAUNCHCTL_CMD="$T_ORCA/bin/lctl-clean" \
+  bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'FAIL orca-daemon: orca-terminal-host (terminal-host-bbb222) differs from Orca Agents (terminal-host-aaa111)' <<<"$out"; then
+  ok "macOS orca-daemon fails on hash mismatch with remediation"
+else
+  bad "macOS orca-daemon fails on hash mismatch (rc=$rc, out=$out)"
+fi
+
+# 12. macOS Orca daemon hygiene fails on stale unloaded launchd job with remediation and stays read-only
+out="$(HOME="$T_ORCA/home" PATH="$T_ORCA/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin \
+  FLEET_CHECK_PS_CMD="$T_ORCA/bin/ps-match" FLEET_CHECK_LAUNCHCTL_CMD="$T_ORCA/bin/lctl-stale" \
+  bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'FAIL orca-daemon: stale unloaded launchd jobs (com.stablyai.orca.terminal.abc.v72)' <<<"$out" && grep -q -- '--prune-orca-stale' <<<"$out"; then
+  ok "macOS orca-daemon fails on stale unloaded launchd job with remediation"
+else
+  bad "macOS orca-daemon fails on stale unloaded launchd job (rc=$rc, out=$out)"
+fi
+
+if ! grep -qv '^list$' "$lctl_calls"; then
+  ok "macOS orca-daemon check is strictly read-only (only calls launchctl list)"
+else
+  bad "macOS orca-daemon check called mutating launchctl subcommand: $(cat "$lctl_calls")"
 fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"

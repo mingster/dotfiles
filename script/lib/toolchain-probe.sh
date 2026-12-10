@@ -4,6 +4,12 @@
 # fleet-toolchain-check.sh sends this file over ssh; session-sync.sh runs it locally.
 # Also prints "e2e_shard ok" or "e2e_shard missing" when this host has a regression runtime.conf,
 # and nothing when it has none. It never prints the file's values.
+# Also prints Orca daemon hygiene lines when mismatched or stale (fast, read only, silent when clean):
+#   orca_daemon_mismatch <pty_host_hash> <agents_hash>   (macOS: live orca-terminal-host differs from live Orca Agents)
+#   orca_stale_launchd <label>                           (macOS: unloaded com.stablyai.orca.terminal.*.v* != live v<N>)
+#   orca_stale_daemon_file <name>                        (macOS: daemon-v<old>.* != live v<N>)
+#   orca_unused_terminal_host <dir>                      (macOS: terminal-host-* dir with no live process referencing it)
+#   orca_unused_orcad <dir>                              (Linux: ~/.orca-remote/orcad-* dir with no live process referencing it)
 # Then the install drift lines (#2221, docs/agents/fleet-install.md), read only: drift_node_extra <version> (one per asdf
 # node outside the keep set), drift_node_path <path> (first node on PATH is not asdf's, while asdf has a node),
 # drift_brew_bun, drift_store_kb, drift_store_unused <count>, drift_nm_kb (store plus real folders; a clone or link to a
@@ -110,6 +116,93 @@ if [ -n "$rt" ] && [ -f "$rt" ]; then
     echo "e2e_shard ok"
   else
     echo "e2e_shard missing"
+  fi
+fi
+
+# Orca daemon hygiene (#2430): fast read-only check; prints nothing when clean.
+orca_probe_os="${FLEET_PROBE_OS:-$(uname -s)}"
+orca_ps_cmd="${FLEET_PROBE_PS_CMD:-ps}"
+orca_launchctl_cmd="${FLEET_PROBE_LAUNCHCTL_CMD:-launchctl}"
+orca_support_dir="${FLEET_ORCA_SUPPORT_DIR:-$HOME/Library/Application Support/orca}"
+orca_remote_dir="${FLEET_ORCA_REMOTE_DIR:-$HOME/.orca-remote}"
+orca_ps_out=$("$orca_ps_cmd" -A -o pid=,args= 2>/dev/null || true)
+
+if [ "$orca_probe_os" = Darwin ]; then
+  live_agents_hash=$(printf '%s\n' "$orca_ps_out" | awk '
+    /terminal-host-/ && /Orca Agents\.app\/Contents\/MacOS\/Orca Agents/ {
+      if (match($0, /terminal-host-[A-Za-z0-9_-]+/)) {
+        print substr($0, RSTART, RLENGTH)
+        exit
+      }
+    }
+  ')
+  live_pty_hash=$(printf '%s\n' "$orca_ps_out" | awk '
+    /terminal-host-/ && /orca-terminal-host/ {
+      if (match($0, /terminal-host-[A-Za-z0-9_-]+/)) {
+        print substr($0, RSTART, RLENGTH)
+        exit
+      }
+    }
+  ')
+  if [ -n "$live_agents_hash" ] && [ -n "$live_pty_hash" ] && [ "$live_agents_hash" != "$live_pty_hash" ]; then
+    echo "orca_daemon_mismatch $live_pty_hash $live_agents_hash"
+  fi
+
+  orca_launchctl_out=""
+  if command -v "$orca_launchctl_cmd" >/dev/null 2>&1; then
+    orca_launchctl_out=$("$orca_launchctl_cmd" list 2>/dev/null || true)
+  fi
+  live_daemon_vers=$({
+    printf '%s\n' "$orca_launchctl_out" | awk '
+      $1 ~ /^[0-9]+$/ && $3 ~ /^com\.stablyai\.orca\.terminal\..*\.v[0-9]+$/ {
+        if (match($3, /\.v[0-9]+$/)) print substr($3, RSTART + 1, RLENGTH - 1)
+      }
+    '
+    printf '%s\n' "$orca_ps_out" | awk '
+      /Orca Agents\.app\/Contents\/MacOS\/Orca Agents/ && /daemon-v[0-9]+\.sock/ {
+        if (match($0, /daemon-v[0-9]+\.sock/)) {
+          print substr($0, RSTART + 7, RLENGTH - 12)
+        }
+      }
+    '
+  } | sort -u)
+
+  if [ -n "$live_daemon_vers" ]; then
+    if [ -n "$orca_launchctl_out" ]; then
+      printf '%s\n' "$orca_launchctl_out" | awk '
+        $1 == "-" && $3 ~ /^com\.stablyai\.orca\.terminal\..*\.v[0-9]+$/ {
+          if (match($3, /\.v[0-9]+$/)) print substr($3, RSTART + 1, RLENGTH - 1) " " $3
+        }
+      ' | while IFS=' ' read -r ver label; do
+        [ -n "$label" ] || continue
+        printf '%s\n' "$live_daemon_vers" | grep -qxF "$ver" || echo "orca_stale_launchd $label"
+      done
+    fi
+    if [ -d "$orca_support_dir/daemon" ]; then
+      for f in "$orca_support_dir/daemon"/daemon-v*; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        base=$(basename "$f")
+        ver=$(printf '%s\n' "$base" | sed -nE 's/^daemon-(v[0-9]+)\..*$/\1/p')
+        [ -n "$ver" ] || continue
+        printf '%s\n' "$live_daemon_vers" | grep -qxF "$ver" || echo "orca_stale_daemon_file $base"
+      done
+    fi
+  fi
+
+  if [ -d "$orca_support_dir/daemon-host/macos" ]; then
+    for d in "$orca_support_dir/daemon-host/macos"/terminal-host-*; do
+      [ -d "$d" ] && [ ! -L "$d" ] || continue
+      base=$(basename "$d")
+      printf '%s\n' "$orca_ps_out" | grep -qF "$base" || echo "orca_unused_terminal_host $base"
+    done
+  fi
+elif [ "$orca_probe_os" = Linux ]; then
+  if [ -d "$orca_remote_dir" ]; then
+    for d in "$orca_remote_dir"/orcad-*; do
+      [ -d "$d" ] && [ ! -L "$d" ] || continue
+      base=$(basename "$d")
+      printf '%s\n' "$orca_ps_out" | grep -qF "$base" || echo "orca_unused_orcad $base"
+    done
   fi
 fi
 

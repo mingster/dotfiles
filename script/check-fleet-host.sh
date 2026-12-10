@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Read-only readiness check for a macOS or Linux fleet host.
-# Verifies never-sleep settings, Spotlight exclusions (macOS), core CLIs,
-# heavy-gate slots.conf, and optional TCP reachability. Never mutates host state.
+# Verifies never-sleep settings, Spotlight exclusions and Orca daemon hygiene (macOS),
+# core CLIs, heavy-gate slots.conf, and optional TCP reachability. Never mutates host state.
 #
 # Usage: script/check-fleet-host.sh [--probe-tcp host:port]... [-h|--help]
 #
@@ -13,10 +13,12 @@
 #   FLEET_CHECK_REQUIRED_CLIS  Override space-separated CLI list
 #   FLEET_CHECK_TCP_PROBE_CMD  Override TCP probe helper (called with host:port)
 #   FLEET_CHECK_TCP_TIMEOUT    TCP probe timeout in seconds (default: 3)
+#   FLEET_CHECK_PS_CMD         Override ps command for Orca daemon check (default: ps)
+#   FLEET_CHECK_LAUNCHCTL_CMD  Override launchctl command for Orca daemon check (default: launchctl)
 set -euo pipefail
 
 usage() {
-  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 probes=()
@@ -49,6 +51,8 @@ slots_conf="${FLEET_CHECK_SLOTS_CONF:-$HOME/.config/heavy-gate/slots.conf}"
 required_clis="${FLEET_CHECK_REQUIRED_CLIS:-git gh jq bun node python3 orca}"
 tcp_probe_cmd="${FLEET_CHECK_TCP_PROBE_CMD:-}"
 tcp_timeout="${FLEET_CHECK_TCP_TIMEOUT:-3}"
+ps_cmd="${FLEET_CHECK_PS_CMD:-ps}"
+launchctl_cmd="${FLEET_CHECK_LAUNCHCTL_CMD:-launchctl}"
 
 pass_count=0
 fail_count=0
@@ -107,6 +111,82 @@ check_macos_spotlight() {
       record_fail "spotlight" "missing $path"
     fi
   done
+}
+
+check_macos_orca_daemon() {
+  local ps_out="" launchctl_out="" live_agents_hash="" live_pty_hash="" live_vers="" stale_jobs=""
+  local had_fail=0
+
+  if command -v "$ps_cmd" >/dev/null 2>&1; then
+    ps_out="$("$ps_cmd" -A -o pid=,args= 2>/dev/null || true)"
+  fi
+
+  if [ -n "$ps_out" ]; then
+    live_agents_hash="$(printf '%s\n' "$ps_out" | awk '
+      /terminal-host-/ && /Orca Agents\.app\/Contents\/MacOS\/Orca Agents/ {
+        if (match($0, /terminal-host-[A-Za-z0-9_-]+/)) {
+          print substr($0, RSTART, RLENGTH)
+          exit
+        }
+      }
+    ')"
+    live_pty_hash="$(printf '%s\n' "$ps_out" | awk '
+      /terminal-host-/ && /orca-terminal-host/ {
+        if (match($0, /terminal-host-[A-Za-z0-9_-]+/)) {
+          print substr($0, RSTART, RLENGTH)
+          exit
+        }
+      }
+    ')"
+  fi
+
+  if [ -n "$live_agents_hash" ] && [ -n "$live_pty_hash" ] && [ "$live_agents_hash" != "$live_pty_hash" ]; then
+    record_fail "orca-daemon" "orca-terminal-host ($live_pty_hash) differs from Orca Agents ($live_agents_hash); restart Orca when idle or run script/fleet-toolchain-check.sh --apply"
+    had_fail=1
+  fi
+
+  if command -v "$launchctl_cmd" >/dev/null 2>&1; then
+    launchctl_out="$("$launchctl_cmd" list 2>/dev/null || true)"
+  fi
+
+  live_vers="$({
+    printf '%s\n' "$launchctl_out" | awk '
+      $1 ~ /^[0-9]+$/ && $3 ~ /^com\.stablyai\.orca\.terminal\..*\.v[0-9]+$/ {
+        if (match($3, /\.v[0-9]+$/)) print substr($3, RSTART + 1, RLENGTH - 1)
+      }
+    '
+    printf '%s\n' "$ps_out" | awk '
+      /Orca Agents\.app\/Contents\/MacOS\/Orca Agents/ && /daemon-v[0-9]+\.sock/ {
+        if (match($0, /daemon-v[0-9]+\.sock/)) {
+          print substr($0, RSTART + 7, RLENGTH - 12)
+        }
+      }
+    '
+  } | sort -u)"
+
+  if [ -n "$live_vers" ] && [ -n "$launchctl_out" ]; then
+    stale_jobs="$(printf '%s\n' "$launchctl_out" | awk '
+      $1 == "-" && $3 ~ /^com\.stablyai\.orca\.terminal\..*\.v[0-9]+$/ {
+        if (match($3, /\.v[0-9]+$/)) print substr($3, RSTART + 1, RLENGTH - 1) " " $3
+      }
+    ' | while IFS=' ' read -r ver label; do
+      [ -n "$label" ] || continue
+      printf '%s\n' "$live_vers" | grep -qxF "$ver" || printf '%s\n' "$label"
+    done | paste -sd' ' -)"
+  fi
+
+  if [ -n "$stale_jobs" ]; then
+    record_fail "orca-daemon" "stale unloaded launchd jobs ($stale_jobs); run script/fleet-toolchain-check.sh --prune-orca-stale"
+    had_fail=1
+  fi
+
+  if [ "$had_fail" -eq 0 ]; then
+    if [ -n "$live_agents_hash" ] && [ -n "$live_pty_hash" ]; then
+      record_pass "orca-daemon" "orca-terminal-host matches Orca Agents ($live_agents_hash), no stale launchd jobs"
+    else
+      record_pass "orca-daemon" "no daemon hash mismatch or stale launchd jobs"
+    fi
+  fi
 }
 
 check_linux_systemd() {
@@ -190,6 +270,7 @@ case "$os_name" in
   Darwin)
     check_macos_pmset
     check_macos_spotlight
+    check_macos_orca_daemon
     ;;
   Linux)
     check_linux_systemd

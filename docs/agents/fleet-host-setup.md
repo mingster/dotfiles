@@ -44,7 +44,7 @@ When a file picker opens in System Settings, press `Cmd+Shift+.` to show hidden 
 
 ### Privacy & Security
 
-1. **Local Network** (`System Settings > Privacy & Security > Local Network`): enable **Orca**, `bun` (`~/.bun/bin/bun`), `node`, `python3`, the agent CLIs (`claude`, `agy`, `grok`, `copilot`), and **Google Chrome Dev** (and any local database or Prisma engine binary that reaches a LAN database). After an Orca app update, toggle Orca off and back on if LAN connections stall.
+1. **Local Network** (`System Settings > Privacy & Security > Local Network`): enable **Orca**, `bun` (`~/.bun/bin/bun`), `node`, `python3`, the agent CLIs (`claude`, `agy`, `grok`, `copilot`), and **Google Chrome Dev** (and any local database or Prisma engine binary that reaches a LAN database). After an Orca app update, toggle Orca off and back on if LAN connections stall, and check `bash script/check-fleet-host.sh` to verify that `orca-terminal-host` matches `Orca Agents` (an orphaned `orca-terminal-host` whose launcher exited can trigger macOS `bundle_id: (null)` Local Network blocks).
 2. **Full Disk Access** (`System Settings > Privacy & Security > Full Disk Access`): enable `sshd-keygen-wrapper` (`/usr/libexec/sshd-keygen-wrapper`), **Orca**, and your terminal app (for example **Kitty** or **Terminal**).
 3. **Developer Tools** (`System Settings > Privacy & Security > Developer Tools`): enable **Orca** and your terminal app so unsigned local test binaries run without Gatekeeper delays.
 4. **Accessibility and Screen Recording** (`System Settings > Privacy & Security > Accessibility` and `Screen Recording`): enable **Orca** and your terminal app on hosts that run UI automation or capture screenshots.
@@ -132,4 +132,4 @@ To verify LAN reachability to a coordinator or database port, pass one or more `
 bash script/check-fleet-host.sh --probe-tcp <lan-host>:<port>
 ```
 
-The script exits `0` when all checks pass and non zero if any required setting, Spotlight exclusion, CLI, `slots.conf`, or TCP probe fails. For software storage and cleanup policies on fleet hosts, see [Fleet software installs](fleet-install.md).
+The script exits `0` when all checks pass and non zero if any required setting, Spotlight exclusion, macOS Orca daemon hygiene check (live `orca-terminal-host` vs `Orca Agents` hash parity and zero stale unloaded `com.stablyai.orca.terminal.*.v*` launchd jobs), CLI, `slots.conf`, or TCP probe fails. For software storage, Orca daemon pruning, and cleanup policies on fleet hosts, see [Fleet software installs](fleet-install.md).
