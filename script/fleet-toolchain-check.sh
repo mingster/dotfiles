@@ -293,7 +293,12 @@ orca_hygiene_val() { # <host> <key> -> the rest of each "orca_<key>" line
 }
 
 orca_hygiene_host() { # <host>
-  local h=$1 v pty agents
+  local h=$1 v pty agents err
+  while IFS= read -r err; do
+    [ -n "$err" ] || continue
+    echo "fleet-toolchain-check: $h orca hygiene probe failed: $err" >&2
+    rc=1
+  done < <(orca_hygiene_val "$h" probe_error)
   while IFS=' ' read -r pty agents; do
     [ -n "$pty" ] && [ -n "$agents" ] || continue
     echo "fleet-toolchain-check: $h orca daemon mismatch: orca-terminal-host ($pty) differs from Orca Agents ($agents)"
@@ -522,19 +527,32 @@ orca_prune_ps_cmd="${FLEET_PROBE_PS_CMD:-ps}"
 orca_prune_launchctl_cmd="${FLEET_PROBE_LAUNCHCTL_CMD:-launchctl}"
 orca_prune_support="${FLEET_ORCA_SUPPORT_DIR:-$HOME/Library/Application Support/orca}"
 orca_prune_remote="${FLEET_ORCA_REMOTE_DIR:-$HOME/.orca-remote}"
-orca_prune_ps=$("$orca_prune_ps_cmd" -A -o pid=,args= 2>/dev/null || true)
-if [ "$orca_prune_os" = Darwin ]; then
+orca_prune_ps_ok=0
+orca_prune_ps=""
+if command -v "$orca_prune_ps_cmd" >/dev/null 2>&1 && orca_prune_ps=$("$orca_prune_ps_cmd" -A -o pid=,args= 2>/dev/null); then
+  orca_prune_ps_ok=1
+else
+  echo "__orca_prune_failed__ ps failed; skipping Orca stale prune"
+fi
+if [ "$orca_prune_ps_ok" = 1 ] && [ "$orca_prune_os" = Darwin ]; then
   orca_prune_uid=$(id -u)
   orca_prune_lctl=""
+  orca_prune_lctl_ok=0
   if command -v "$orca_prune_launchctl_cmd" >/dev/null 2>&1; then
-    orca_prune_lctl=$("$orca_prune_launchctl_cmd" list 2>/dev/null || true)
+    if orca_prune_lctl=$("$orca_prune_launchctl_cmd" list 2>/dev/null); then
+      orca_prune_lctl_ok=1
+    else
+      echo "__orca_prune_failed__ launchctl list failed; skipping launchd prune"
+    fi
   fi
   orca_live_vers=$({
-    printf '%s\n' "$orca_prune_lctl" | awk '
-      $1 ~ /^[0-9]+$/ && $3 ~ /^com\.stablyai\.orca\.terminal\..*\.v[0-9]+$/ {
-        if (match($3, /\.v[0-9]+$/)) print substr($3, RSTART + 1, RLENGTH - 1)
-      }
-    '
+    if [ "$orca_prune_lctl_ok" = 1 ]; then
+      printf '%s\n' "$orca_prune_lctl" | awk '
+        $1 ~ /^[0-9]+$/ && $3 ~ /^com\.stablyai\.orca\.terminal\..*\.v[0-9]+$/ {
+          if (match($3, /\.v[0-9]+$/)) print substr($3, RSTART + 1, RLENGTH - 1)
+        }
+      '
+    fi
     printf '%s\n' "$orca_prune_ps" | awk '
       /Orca Agents\.app\/Contents\/MacOS\/Orca Agents/ && /daemon-v[0-9]+\.sock/ {
         if (match($0, /daemon-v[0-9]+\.sock/)) {
@@ -544,7 +562,7 @@ if [ "$orca_prune_os" = Darwin ]; then
     '
   } | sort -u)
   if [ -n "$orca_live_vers" ]; then
-    if [ -n "$orca_prune_lctl" ]; then
+    if [ "$orca_prune_lctl_ok" = 1 ] && [ -n "$orca_prune_lctl" ]; then
       printf '%s\n' "$orca_prune_lctl" | awk '
         $1 == "-" && $3 ~ /^com\.stablyai\.orca\.terminal\..*\.v[0-9]+$/ {
           if (match($3, /\.v[0-9]+$/)) print substr($3, RSTART + 1, RLENGTH - 1) " " $3
@@ -552,9 +570,12 @@ if [ "$orca_prune_os" = Darwin ]; then
       ' | while IFS=' ' read -r ver label; do
         [ -n "$label" ] || continue
         if ! printf '%s\n' "$orca_live_vers" | grep -qxF "$ver"; then
-          "$orca_prune_launchctl_cmd" bootout "gui/$orca_prune_uid/$label" 2>/dev/null ||
-            "$orca_prune_launchctl_cmd" remove "$label" 2>/dev/null || true
-          echo "__orca_pruned__ launchd $label"
+          if "$orca_prune_launchctl_cmd" bootout "gui/$orca_prune_uid/$label" 2>/dev/null ||
+            "$orca_prune_launchctl_cmd" remove "$label" 2>/dev/null; then
+            echo "__orca_pruned__ launchd $label"
+          else
+            echo "__orca_prune_failed__ launchctl bootout/remove failed for $label"
+          fi
         fi
       done
     fi
@@ -565,8 +586,11 @@ if [ "$orca_prune_os" = Darwin ]; then
         ver=$(printf '%s\n' "$base" | sed -nE 's/^daemon-(v[0-9]+)\..*$/\1/p')
         [ -n "$ver" ] || continue
         if ! printf '%s\n' "$orca_live_vers" | grep -qxF "$ver"; then
-          rm -f "$f"
-          echo "__orca_pruned__ daemon_file $base"
+          if rm -f "$f" 2>/dev/null && [ ! -e "$f" ] && [ ! -L "$f" ]; then
+            echo "__orca_pruned__ daemon_file $base"
+          else
+            echo "__orca_prune_failed__ failed to remove daemon file $base"
+          fi
         fi
       done
     fi
@@ -576,19 +600,25 @@ if [ "$orca_prune_os" = Darwin ]; then
       [ -d "$d" ] && [ ! -L "$d" ] || continue
       base=$(basename "$d")
       if ! printf '%s\n' "$orca_prune_ps" | grep -qF "$base"; then
-        rm -rf "$d"
-        echo "__orca_pruned__ terminal_host $base"
+        if rm -rf "$d" 2>/dev/null && [ ! -e "$d" ]; then
+          echo "__orca_pruned__ terminal_host $base"
+        else
+          echo "__orca_prune_failed__ failed to remove terminal-host dir $base"
+        fi
       fi
     done
   fi
-elif [ "$orca_prune_os" = Linux ]; then
+elif [ "$orca_prune_ps_ok" = 1 ] && [ "$orca_prune_os" = Linux ]; then
   if [ -d "$orca_prune_remote" ]; then
     for d in "$orca_prune_remote"/orcad-*; do
       [ -d "$d" ] && [ ! -L "$d" ] || continue
       base=$(basename "$d")
       if ! printf '%s\n' "$orca_prune_ps" | grep -qF "$base"; then
-        rm -rf "$d"
-        echo "__orca_pruned__ orcad $base"
+        if rm -rf "$d" 2>/dev/null && [ ! -e "$d" ]; then
+          echo "__orca_pruned__ orcad $base"
+        else
+          echo "__orca_prune_failed__ failed to remove orcad dir $base"
+        fi
       fi
     done
   fi
@@ -633,6 +663,10 @@ if [ "$apply" -eq 1 ]; then
         __orca_skipped__\ *) echo "fleet-toolchain-check: $h apply: orca upgrade skipped, ${line#__orca_skipped__ }" ;;
         __orca_upgraded__\ *) echo "fleet-toolchain-check: $h apply: orca upgraded to ${line#__orca_upgraded__ }" ;;
         __orca_pruned__\ *) echo "fleet-toolchain-check: $h pruned: ${line#__orca_pruned__ }" ;;
+        __orca_prune_failed__\ *)
+          echo "fleet-toolchain-check: $h apply: ${line#__orca_prune_failed__ }"
+          rc=1
+          ;;
       esac
     done <<<"$out"
     if [ "$apply_rc" -ne 0 ]; then
@@ -657,6 +691,10 @@ if [ "$prune_orca_stale" -eq 1 ] && [ "$apply" -eq 0 ]; then
     while IFS= read -r line; do
       case "$line" in
         __orca_pruned__\ *) echo "fleet-toolchain-check: $h pruned: ${line#__orca_pruned__ }" ;;
+        __orca_prune_failed__\ *)
+          echo "fleet-toolchain-check: $h prune-orca-stale: ${line#__orca_prune_failed__ }"
+          rc=1
+          ;;
       esac
     done <<<"$out"
     if [ "$prune_rc" -ne 0 ]; then

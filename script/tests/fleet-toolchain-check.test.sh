@@ -973,4 +973,48 @@ open_line=$(grep -n '^worker-a open -g ' "$orca_log" | head -1 | cut -d: -f1)
 check "2430 idle orca_mac() stops orca-terminal-host and Orca Agents before reopening Orca.app" \
   "$([ -n "$pkill_pty_line" ] && [ -n "$pkill_agents_line" ] && [ -n "$open_line" ] && [ "$pkill_pty_line" -lt "$open_line" ] && [ "$pkill_agents_line" -lt "$open_line" ]; echo $?)"
 
+# 2430: command failures never cause false pruning or silent success
+cat > "$hyg/bin/ps-fail" <<'EOP'
+#!/usr/bin/env bash
+exit 1
+EOP
+cat > "$hyg/bin/launchctl-fail-all" <<'EOL'
+#!/usr/bin/env bash
+if [ "${1:-}" = list ]; then
+  printf '11320\t0\tcom.stablyai.orca.terminal.abc.v74\n'
+  printf -- '-\t0\tcom.stablyai.orca.terminal.abc.v72\n'
+  exit 0
+fi
+exit 1
+EOL
+chmod +x "$hyg/bin/ps-fail" "$hyg/bin/launchctl-fail-all"
+
+probe_ps_fail=$(FLEET_PROBE_OS=Darwin FLEET_PROBE_PS_CMD="$hyg/bin/ps-fail" \
+  FLEET_ORCA_SUPPORT_DIR="$hyg/support" \
+  bash "$here/lib/toolchain-probe.sh" 2>/dev/null)
+check "2430 probe reports ps failure instead of falsely flagging live dirs" \
+  "$(echo "$probe_ps_fail" | grep -qx 'orca_probe_error ps failed' && ! echo "$probe_ps_fail" | grep -q 'orca_unused_terminal_host'; echo $?)"
+
+mkdir -p "$hyg/support/daemon-host/macos/terminal-host-keepme"
+prune_ps_fail_out=$(PATH="$fake_bin:/usr/bin:/bin" FLEET_TOOLCHAIN_PATH="$fake_bin:/usr/bin:/bin" \
+  DOTFILES_DIR="$fake_dotfiles" FLEET_PULL_CONFIG="$tmp/fleet-local-only.json" \
+  FLEET_PROBE_OS=Darwin FLEET_PROBE_PS_CMD="$hyg/bin/ps-fail" \
+  FLEET_ORCA_SUPPORT_DIR="$hyg/support" \
+  FLEET_TOOLCHAIN_VERSIONS="{\"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\"}}" \
+  "$fake_dotfiles/script/fleet-toolchain-check.sh" --prune-orca-stale 2>&1)
+prune_ps_fail_rc=$?
+check "2430 --prune-orca-stale with failing ps deletes nothing and exits non-zero" \
+  "$([ "$prune_ps_fail_rc" -ne 0 ] && [ -d "$hyg/support/daemon-host/macos/terminal-host-keepme" ] && echo "$prune_ps_fail_out" | grep -q 'ps failed; skipping Orca stale prune'; echo $?)"
+
+prune_lctl_fail_out=$(PATH="$fake_bin:/usr/bin:/bin" FLEET_TOOLCHAIN_PATH="$fake_bin:/usr/bin:/bin" \
+  DOTFILES_DIR="$fake_dotfiles" FLEET_PULL_CONFIG="$tmp/fleet-local-only.json" \
+  FLEET_PROBE_OS=Darwin FLEET_PROBE_PS_CMD="$hyg/bin/ps-mac-clean" \
+  FLEET_PROBE_LAUNCHCTL_CMD="$hyg/bin/launchctl-fail-all" \
+  FLEET_ORCA_SUPPORT_DIR="$hyg/clean-support" \
+  FLEET_TOOLCHAIN_VERSIONS="{\"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\"}}" \
+  "$fake_dotfiles/script/fleet-toolchain-check.sh" --prune-orca-stale 2>&1)
+prune_lctl_fail_rc=$?
+check "2430 --prune-orca-stale does not report pruned when launchctl bootout and remove both fail" \
+  "$([ "$prune_lctl_fail_rc" -ne 0 ] && ! echo "$prune_lctl_fail_out" | grep -q 'pruned: launchd' && echo "$prune_lctl_fail_out" | grep -q 'launchctl bootout/remove failed'; echo $?)"
+
 echo "$pass passed, $fail failed"; [ "$fail" = 0 ]

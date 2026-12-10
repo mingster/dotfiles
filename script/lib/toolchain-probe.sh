@@ -125,9 +125,15 @@ orca_ps_cmd="${FLEET_PROBE_PS_CMD:-ps}"
 orca_launchctl_cmd="${FLEET_PROBE_LAUNCHCTL_CMD:-launchctl}"
 orca_support_dir="${FLEET_ORCA_SUPPORT_DIR:-$HOME/Library/Application Support/orca}"
 orca_remote_dir="${FLEET_ORCA_REMOTE_DIR:-$HOME/.orca-remote}"
-orca_ps_out=$("$orca_ps_cmd" -A -o pid=,args= 2>/dev/null || true)
+orca_ps_ok=0
+orca_ps_out=""
+if command -v "$orca_ps_cmd" >/dev/null 2>&1 && orca_ps_out=$("$orca_ps_cmd" -A -o pid=,args= 2>/dev/null); then
+  orca_ps_ok=1
+else
+  echo "orca_probe_error ps failed"
+fi
 
-if [ "$orca_probe_os" = Darwin ]; then
+if [ "$orca_ps_ok" = 1 ] && [ "$orca_probe_os" = Darwin ]; then
   live_agents_hash=$(printf '%s\n' "$orca_ps_out" | awk '
     /terminal-host-/ && /Orca Agents\.app\/Contents\/MacOS\/Orca Agents/ {
       if (match($0, /terminal-host-[A-Za-z0-9_-]+/)) {
@@ -149,15 +155,22 @@ if [ "$orca_probe_os" = Darwin ]; then
   fi
 
   orca_launchctl_out=""
+  orca_launchctl_ok=0
   if command -v "$orca_launchctl_cmd" >/dev/null 2>&1; then
-    orca_launchctl_out=$("$orca_launchctl_cmd" list 2>/dev/null || true)
+    if orca_launchctl_out=$("$orca_launchctl_cmd" list 2>/dev/null); then
+      orca_launchctl_ok=1
+    else
+      echo "orca_probe_error launchctl list failed"
+    fi
   fi
   live_daemon_vers=$({
-    printf '%s\n' "$orca_launchctl_out" | awk '
-      $1 ~ /^[0-9]+$/ && $3 ~ /^com\.stablyai\.orca\.terminal\..*\.v[0-9]+$/ {
-        if (match($3, /\.v[0-9]+$/)) print substr($3, RSTART + 1, RLENGTH - 1)
-      }
-    '
+    if [ "$orca_launchctl_ok" = 1 ]; then
+      printf '%s\n' "$orca_launchctl_out" | awk '
+        $1 ~ /^[0-9]+$/ && $3 ~ /^com\.stablyai\.orca\.terminal\..*\.v[0-9]+$/ {
+          if (match($3, /\.v[0-9]+$/)) print substr($3, RSTART + 1, RLENGTH - 1)
+        }
+      '
+    fi
     printf '%s\n' "$orca_ps_out" | awk '
       /Orca Agents\.app\/Contents\/MacOS\/Orca Agents/ && /daemon-v[0-9]+\.sock/ {
         if (match($0, /daemon-v[0-9]+\.sock/)) {
@@ -168,7 +181,7 @@ if [ "$orca_probe_os" = Darwin ]; then
   } | sort -u)
 
   if [ -n "$live_daemon_vers" ]; then
-    if [ -n "$orca_launchctl_out" ]; then
+    if [ "$orca_launchctl_ok" = 1 ] && [ -n "$orca_launchctl_out" ]; then
       printf '%s\n' "$orca_launchctl_out" | awk '
         $1 == "-" && $3 ~ /^com\.stablyai\.orca\.terminal\..*\.v[0-9]+$/ {
           if (match($3, /\.v[0-9]+$/)) print substr($3, RSTART + 1, RLENGTH - 1) " " $3
@@ -196,7 +209,7 @@ if [ "$orca_probe_os" = Darwin ]; then
       printf '%s\n' "$orca_ps_out" | grep -qF "$base" || echo "orca_unused_terminal_host $base"
     done
   fi
-elif [ "$orca_probe_os" = Linux ]; then
+elif [ "$orca_ps_ok" = 1 ] && [ "$orca_probe_os" = Linux ]; then
   if [ -d "$orca_remote_dir" ]; then
     for d in "$orca_remote_dir"/orcad-*; do
       [ -d "$d" ] && [ ! -L "$d" ] || continue

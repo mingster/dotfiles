@@ -115,10 +115,15 @@ check_macos_spotlight() {
 
 check_macos_orca_daemon() {
   local ps_out="" launchctl_out="" live_agents_hash="" live_pty_hash="" live_vers="" stale_jobs=""
-  local had_fail=0
+  local had_fail=0 launchctl_ok=0
 
-  if command -v "$ps_cmd" >/dev/null 2>&1; then
-    ps_out="$("$ps_cmd" -A -o pid=,args= 2>/dev/null || true)"
+  if ! command -v "$ps_cmd" >/dev/null 2>&1; then
+    record_fail "orca-daemon" "command not found ($ps_cmd)"
+    return 0
+  fi
+  if ! ps_out="$("$ps_cmd" -A -o pid=,args= 2>/dev/null)"; then
+    record_fail "orca-daemon" "failed to read process list ($ps_cmd)"
+    return 0
   fi
 
   if [ -n "$ps_out" ]; then
@@ -145,16 +150,24 @@ check_macos_orca_daemon() {
     had_fail=1
   fi
 
-  if command -v "$launchctl_cmd" >/dev/null 2>&1; then
-    launchctl_out="$("$launchctl_cmd" list 2>/dev/null || true)"
+  if ! command -v "$launchctl_cmd" >/dev/null 2>&1; then
+    record_fail "orca-daemon" "command not found ($launchctl_cmd)"
+    had_fail=1
+  elif ! launchctl_out="$("$launchctl_cmd" list 2>/dev/null)"; then
+    record_fail "orca-daemon" "failed to read launchd jobs ($launchctl_cmd list)"
+    had_fail=1
+  else
+    launchctl_ok=1
   fi
 
   live_vers="$({
-    printf '%s\n' "$launchctl_out" | awk '
-      $1 ~ /^[0-9]+$/ && $3 ~ /^com\.stablyai\.orca\.terminal\..*\.v[0-9]+$/ {
-        if (match($3, /\.v[0-9]+$/)) print substr($3, RSTART + 1, RLENGTH - 1)
-      }
-    '
+    if [ "$launchctl_ok" -eq 1 ]; then
+      printf '%s\n' "$launchctl_out" | awk '
+        $1 ~ /^[0-9]+$/ && $3 ~ /^com\.stablyai\.orca\.terminal\..*\.v[0-9]+$/ {
+          if (match($3, /\.v[0-9]+$/)) print substr($3, RSTART + 1, RLENGTH - 1)
+        }
+      '
+    fi
     printf '%s\n' "$ps_out" | awk '
       /Orca Agents\.app\/Contents\/MacOS\/Orca Agents/ && /daemon-v[0-9]+\.sock/ {
         if (match($0, /daemon-v[0-9]+\.sock/)) {
@@ -164,7 +177,7 @@ check_macos_orca_daemon() {
     '
   } | sort -u)"
 
-  if [ -n "$live_vers" ] && [ -n "$launchctl_out" ]; then
+  if [ "$launchctl_ok" -eq 1 ] && [ -n "$live_vers" ] && [ -n "$launchctl_out" ]; then
     stale_jobs="$(printf '%s\n' "$launchctl_out" | awk '
       $1 == "-" && $3 ~ /^com\.stablyai\.orca\.terminal\..*\.v[0-9]+$/ {
         if (match($3, /\.v[0-9]+$/)) print substr($3, RSTART + 1, RLENGTH - 1) " " $3

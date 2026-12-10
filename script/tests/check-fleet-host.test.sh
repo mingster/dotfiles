@@ -285,5 +285,29 @@ else
   bad "macOS orca-daemon check called mutating launchctl subcommand: $(cat "$lctl_calls")"
 fi
 
+# 13. macOS Orca daemon hygiene fails when ps or launchctl fails
+printf '#!/usr/bin/env bash\nexit 1\n' >"$T_ORCA/bin/cmd-fail"
+chmod +x "$T_ORCA/bin/cmd-fail"
+
+out="$(HOME="$T_ORCA/home" PATH="$T_ORCA/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin \
+  FLEET_CHECK_PS_CMD="$T_ORCA/bin/cmd-fail" FLEET_CHECK_LAUNCHCTL_CMD="$T_ORCA/bin/lctl-clean" \
+  bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'FAIL orca-daemon: failed to read process list' <<<"$out"; then
+  ok "macOS orca-daemon fails when ps command fails"
+else
+  bad "macOS orca-daemon fails when ps command fails (rc=$rc, out=$out)"
+fi
+
+out="$(HOME="$T_ORCA/home" PATH="$T_ORCA/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin \
+  FLEET_CHECK_PS_CMD="$T_ORCA/bin/ps-match" FLEET_CHECK_LAUNCHCTL_CMD="$T_ORCA/bin/cmd-fail" \
+  bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'FAIL orca-daemon: failed to read launchd jobs' <<<"$out"; then
+  ok "macOS orca-daemon fails when launchctl command fails"
+else
+  bad "macOS orca-daemon fails when launchctl command fails (rc=$rc, out=$out)"
+fi
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
