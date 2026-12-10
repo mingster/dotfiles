@@ -716,6 +716,31 @@ fun a() {
 }
 KT
 expect "evidence: Text( with its string on the next line" 1 android_hardcoded_text "$main"
+# A preview is skipped to the end of its own body, never further.
+for preview in '@Preview fun P() = Card()' $'@Preview\n@Composable\nfun P() = Card()' \
+  $'@Preview(name = "a")\nfun P(): Unit =\n    Theme {\n        Card()\n    }' '@Preview fun P() { Card() }' \
+  '@Preview annotation class Phone'; do
+  fresh; printf '%s\nfun real() {\n    GlobalScope.launch {}\n}\n' "$preview" >"$app/$main"
+  expect "preview: code after $(printf '%s' "$preview" | tr '\n' ' ') is checked" 1 android_global_scope "$main"
+done
+fresh; kotlin <<'KT'
+@Preview(showBackground = true)
+@Composable
+private fun P() =
+    Theme {
+        Text("Preview only")
+    }
+
+@Preview
+@Composable
+fun Q(name: String = "x")
+{
+    Text("Preview only")
+}
+
+@Preview fun R() = Text("Preview only")
+KT
+expect "preview: preview bodies are skipped" 0
 for source in 'val a = "open' 'val a = """open' '/* open' 'fun `open() {}'; do
   fresh; printf '%s\n' "$source" >"$app/$main"
   expect "unterminated: $source" 2

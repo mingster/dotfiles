@@ -289,6 +289,25 @@ let b = #"raw \#(count) "#
 let c = Color(hex: 1)
 SWIFT
 expect "evidence: code after interpolations and apostrophes" 1 ios_hardcoded_hex_color "$row:3"
+# A preview is skipped to the end of its own body, never further.
+for preview in '#Preview { Card() }' $'#Preview("a") {\n    Card()\n}' 'struct P: PreviewProvider { static var previews: some View { Card() } }'; do
+  fresh; printf '%s\nstruct Real {\n    let c = Color(hex: 1)\n}\n' "$preview" >"$app/$row"
+  expect "preview: code after $(printf '%s' "$preview" | tr '\n' ' ') is checked" 1 ios_hardcoded_hex_color "$row"
+done
+fresh; swift <<'SWIFT'
+#Preview(
+    "a",
+    traits: .fixedLayout(width: 1, height: 1)
+) {
+    Card(color: Color(hex: 1))
+}
+struct P: PreviewProvider {
+    static var previews: some View {
+        Card(color: Color(hex: 2))
+    }
+}
+SWIFT
+expect "preview: preview bodies are skipped" 0
 for source in 'let a = "open' 'let a = """open' '/* open' 'let a = #"open"'; do
   fresh; printf '%s\n' "$source" >"$app/$row"
   expect "unterminated: $source" 2

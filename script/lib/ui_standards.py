@@ -318,6 +318,95 @@ def balanced_call(code, start, rel):
     raise CannotVerify(f"unbalanced parentheses at {rel}:{line_of(code, start)}")
 
 
+# --- previews ----------------------------------------------------------------
+
+# Preview code is not checked. When its extent is unclear, skip less, never more.
+_KOTLIN_PREVIEW = re.compile(r"(?m)^[ \t]*@Preview\b")
+_SWIFT_PREVIEW = re.compile(
+    r"(?m)^[ \t]*#Preview\b|^[^{\n]*\b(?:struct|class|enum|extension)\b[^{\n]*\bPreviewProvider\b"
+)
+_ANNOTATION = re.compile(r"\s*@[\w.:]+")
+_FUNCTION = re.compile(r"\s*(?:(?:private|internal|public|protected|override|inline|suspend|actual)\s+)*fun\b")
+
+
+def _closing(code, position):
+    """The index after the bracket that closes the one at position, or None."""
+    depth = 0
+    for match in re.compile(r"[(){}\[\]]").finditer(code, position):
+        depth += 1 if match.group() in "({[" else -1
+        if depth == 0:
+            return match.end()
+    return None
+
+
+def _find_outside_brackets(code, position, wanted):
+    """The first character of wanted after position that is not inside ( ) or [ ]."""
+    depth = 0
+    for match in re.compile(rf"[()\[\]{re.escape(wanted)}]").finditer(code, position):
+        if match.group() in "([":
+            depth += 1
+        elif match.group() in ")]":
+            depth -= 1
+        elif depth == 0:
+            return match.start()
+    return None
+
+
+def _expression_end(code, position):
+    """The end of the expression body that starts at position: the first line end outside brackets."""
+    while position < len(code) and code[position].isspace():
+        position += 1
+    for match in re.compile(r"[({\[\n]").finditer(code, position):
+        if match.start() < position:
+            continue
+        if match.group() == "\n":
+            if not code[match.end():].lstrip().startswith((".", "?.", "?:")):
+                return match.start()
+        else:
+            position = _closing(code, match.start()) or len(code)
+    return len(code)
+
+
+def _kotlin_preview_end(code, position):
+    """Where the function annotated at position ends, or None when it is not a function."""
+    while True:
+        rest = position
+        while rest < len(code) and code[rest].isspace():
+            rest += 1
+        if code[rest: rest + 1] == "(":
+            position = _closing(code, rest)
+            if position is None:
+                return None
+            continue
+        annotation = _ANNOTATION.match(code, position)
+        if not annotation:
+            break
+        position = annotation.end()
+    function = _FUNCTION.match(code, position)
+    if not function:
+        return None
+    parameters = code.find("(", function.end())
+    after = _closing(code, parameters) if parameters >= 0 else None
+    body = _find_outside_brackets(code, after, "{=") if after is not None else None
+    if body is None:
+        return None
+    return _closing(code, body) if code[body] == "{" else _expression_end(code, body + 1)
+
+
+def preview_lines(code, language):
+    """Line numbers of @Preview functions (kotlin) or #Preview and PreviewProvider blocks (swift)."""
+    skipped = set()
+    for match in (_KOTLIN_PREVIEW if language == "kotlin" else _SWIFT_PREVIEW).finditer(code):
+        if language == "kotlin":
+            end = _kotlin_preview_end(code, match.end())
+        else:
+            body = _find_outside_brackets(code, match.end(), "{")
+            end = _closing(code, body) if body is not None else None
+        if end is not None:
+            skipped.update(range(line_of(code, match.start()), line_of(code, end - 1) + 1))
+    return skipped
+
+
 # --- Gradle ------------------------------------------------------------------
 
 _GRADLE_TOKEN = re.compile(r"(?P<name>[^\W\d]\w*(?:\s*\.\s*[^\W\d]\w*)*)|(?P<brace>[{}])")

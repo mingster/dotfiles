@@ -148,18 +148,9 @@ def check_swift(full, rel, name, profile, config, add):
     is_sheet_file = bool(ui.matches_any(rel, config["sheet_file_patterns"]) or FORM_HINT_RE.search(code))
     has_tv_focus_fallback = bool(TV_FOCUS_FALLBACK_RE.search(code))
 
-    in_preview = False
-    preview_depth = 0
+    previews = ui.preview_lines(code, "swift")
     for idx, line in enumerate(code.split("\n"), 1):
-        stripped = line.strip()
-        if re.match(r"^#Preview\b", stripped) or "PreviewProvider" in stripped:
-            in_preview = True
-            preview_depth = line.count("{") - line.count("}")
-            continue
-        if in_preview:
-            preview_depth += line.count("{") - line.count("}")
-            if preview_depth <= 0:
-                in_preview = False
+        if idx in previews:
             continue
 
         if is_root_tab and LARGE_TITLE_RE.search(line):

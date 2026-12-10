@@ -155,32 +155,14 @@ def check_kotlin(full, rel, profile, config, add):
     is_theme_file = ui.matches_any(rel, config["theme_file_patterns"])
     has_dpad_fallback = bool(TV_DPAD_FALLBACK_RE.search(code))
 
-    in_preview = False
-    preview_pending = False
-    preview_depth = 0
+    previews = ui.preview_lines(code, "kotlin")
     brace_depth = 0
     paren_depth = 0
     modal_stack = []
     icon_button_depth = None
 
     for idx, line in enumerate(lines, 1):
-        stripped = line.strip()
-
-        if re.match(r"^@Preview\b", stripped):
-            preview_pending = True
-            continue
-        if preview_pending and not stripped.startswith("@"):
-            if "{" in line:
-                in_preview = True
-                preview_pending = False
-                preview_depth = line.count("{") - line.count("}")
-                if preview_depth <= 0:
-                    in_preview = False
-                continue
-        elif in_preview:
-            preview_depth += line.count("{") - line.count("}")
-            if preview_depth <= 0:
-                in_preview = False
+        if idx in previews:
             continue
 
         open_b = line.count("{")
