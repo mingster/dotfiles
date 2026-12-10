@@ -428,9 +428,9 @@ else
       refused=1
       usage "cannot replace unusable check worktree: $worktree"
     fi
-    if [ -e "$worktree/.git" ] || [ -L "$worktree/.git" ]; then
-      dirty=$(git -C "$worktree" status --porcelain --untracked-files=no 2>/dev/null || true)
-      if [ -n "$dirty" ]; then
+    # A git status that fails cannot show there is no uncommitted work, unless the repo behind it is gone.
+    if { [ -e "$worktree/.git" ] || [ -L "$worktree/.git" ]; } && ! orphan_check_worktree "$worktree"; then
+      if ! dirty=$(git -C "$worktree" status --porcelain --untracked-files=no 2>/dev/null) || [ -n "$dirty" ]; then
         refused=1
         usage "cannot replace unusable check worktree: $worktree"
       fi

@@ -455,6 +455,20 @@ esac
     else:
         failed+=1; print('FAIL non-checks path',linked.returncode,linked.stdout,(other/'keep').exists(),wt.is_symlink())
     wt.unlink()
+    # A worktree whose git status fails may hold edits nobody can see, so it stays.
+    git('worktree','prune')
+    git('worktree','add','-q','--detach',str(wt),orphan_head)
+    (wt/'.agents/head-checks.conf').write_text('uncommitted edit\n')
+    badgit=root/'bad-git.sh'
+    badgit.write_text('git() { if [ "$1" = -C ] && [ "$2" = "'+str(wt)+'" ]; then case "$3" in rev-parse|status) return 128 ;; esac; fi; command git "$@"; }\n')
+    order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
+    broken=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1','BASH_ENV':str(badgit)},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
+    edit=wt/'.agents/head-checks.conf'
+    if (broken.returncode==1 and 'cannot replace unusable check worktree' in broken.stdout
+            and edit.is_file() and edit.read_text()=='uncommitted edit\n' and not comments.exists()):
+        passed+=1; print('ok   a _checks worktree whose git status fails is not removed')
+    else:
+        failed+=1; print('FAIL broken git status',broken.returncode,broken.stdout,edit.exists())
 print(f'passed {passed}, failed {failed}')
 sys.exit(bool(failed))
 PY

@@ -38,7 +38,7 @@ next_running() {
       }
       if (base($1) ~ /^next-(server|router-worker|render-worker)/) found = 1
       js = base($1) ~ /^(node|nodejs|bun)$/ || $0 ~ /^\/.*\/(node|nodejs|bun) /
-      if (js && $0 ~ /node_modules\/(\.bin\/next( |$)|next\/dist\/)/) found = 1
+      if (js && $0 ~ /node_modules\/(\.bin\/next( |$)|next\/dist\/)|\/\.next\/standalone\//) found = 1
       if ($0 ~ /^\/.*\/node_modules\/\.bin\/next( |$)/) found = 1
       # A bare next, or next with only options, is next dev.
       if (base($i) == "next" && (i == NF || $(i + 1) ~ /^(-.*|dev|start|build)$/)) found = 1

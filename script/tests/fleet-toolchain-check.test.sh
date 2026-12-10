@@ -1111,7 +1111,8 @@ for line in 'next-server (v15.1.0)' 'node /x/web/node_modules/.bin/next dev' '/u
   '/Users/foo bar/app/node_modules/.bin/next dev' 'node /Users/foo bar/app/node_modules/.bin/next' \
   '/Users/foo bar/.tools/bin/node /Users/foo bar/app/node_modules/next/dist/bin/next build' \
   '/usr/local/bin/node /Users/foo bar/app/node_modules/next/dist/server/lib/start-server.js' \
-  'node /x/agent.js -p run node_modules/.bin/next dev'; do
+  'node /x/agent.js -p run node_modules/.bin/next dev' \
+  'node /x/web/.next/standalone/server.js' 'node /Users/foo bar/web/.next/standalone/web/server.js'; do
   next_ps "$line"
   next_prune --apply > "$tmp/next-live.out"
   check "a live next process skips .next prune: $line" "$([ -f "$next_root/.next/cache/x" ] && grep -q 'skip .next prune: a next process is running' "$tmp/next-live.out"; echo $?)"
