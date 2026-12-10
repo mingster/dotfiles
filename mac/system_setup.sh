@@ -88,21 +88,23 @@ trap 'rm -rf "$dl_dir"' EXIT
 
 # Install essential binaries.
 
-## mas — build via brew on arm64; download release pkg on x86_64
-if [ "$(uname -m)" = "x86_64" ]; then
-  if ! command -v mas >/dev/null 2>&1; then
-    MAS_VERSION=$(curl -fsSL https://api.github.com/repos/mas-cli/mas/releases/latest | grep '"tag_name"' | sed 's/.*"v\([^"]*\)".*/\1/')
-    MAS_PKG="mas-${MAS_VERSION}-x86_64.pkg"
-    curl -fsSL "https://github.com/mas-cli/mas/releases/download/v${MAS_VERSION}/${MAS_PKG}" -o "/tmp/${MAS_PKG}"
-    sudo installer -pkg "/tmp/${MAS_PKG}" -target /
-    rm -f "/tmp/${MAS_PKG}"
+if [ "${DOTFILES_FULL:-}" = "1" ]; then
+  ## mas — build via brew on arm64; download release pkg on x86_64
+  if [ "$(uname -m)" = "x86_64" ]; then
+    if ! command -v mas >/dev/null 2>&1; then
+      MAS_VERSION=$(curl -fsSL https://api.github.com/repos/mas-cli/mas/releases/latest | grep '"tag_name"' | sed 's/.*"v\([^"]*\)".*/\1/')
+      MAS_PKG="mas-${MAS_VERSION}-x86_64.pkg"
+      curl -fsSL "https://github.com/mas-cli/mas/releases/download/v${MAS_VERSION}/${MAS_PKG}" -o "/tmp/${MAS_PKG}"
+      sudo installer -pkg "/tmp/${MAS_PKG}" -target /
+      rm -f "/tmp/${MAS_PKG}"
+    fi
+  else
+    brew list mas >/dev/null 2>&1 || brew install mas
   fi
-else
-  brew list mas >/dev/null 2>&1 || brew install mas
 fi
 
-#brew install iftop iperf nmap tcpflow tcptrace tcpreplay nano svn nmap  fastfetch kdiff3 jq trash bat rar asdf nmap
-for pkg in coreutils curl git rsync wget unzip libpq; do
+# Core agent team dependencies
+for pkg in coreutils curl git rsync wget unzip jq shellcheck; do
   brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
 done
 
@@ -123,72 +125,66 @@ fi
 # set up cli access for github (skip if already authenticated)
 gh auth status >/dev/null 2>&1 || gh auth login
 
-echo ""
-echo -e "\033[1;35m Fonts \033[0m"
-echo ""
+if [ "${DOTFILES_FULL:-}" = "1" ]; then
+  echo ""
+  echo -e "\033[1;35m Fonts \033[0m"
+  echo ""
+  # Nerd fonts - only Hack
+  brew list --cask font-hack-nerd-font >/dev/null 2>&1 || brew install --cask font-hack-nerd-font
 
-# Nerd fonts - only Hack
-brew list --cask font-hack-nerd-font >/dev/null 2>&1 || brew install --cask font-hack-nerd-font
-
-echo ""
-echo -e "\033[1;35m kitty \033[0m"
-echo ""
-
-brew list --cask kitty >/dev/null 2>&1 || brew install --cask kitty
-
-ln -sfn $HOME/dotfiles/.config/kitty $HOME/.config/kitty
+  echo ""
+  echo -e "\033[1;35m kitty \033[0m"
+  echo ""
+  brew list --cask kitty >/dev/null 2>&1 || brew install --cask kitty
+  ln -sfn "$HOME/dotfiles/.config/kitty" "$HOME/.config/kitty"
+fi
 
 bash "$HOME/dotfiles/script/install_asdf.sh"
 sh "$HOME/dotfiles/script/install_node.sh"
-sh "$HOME/dotfiles/script/install_java_dev.sh"
 bash "$HOME/dotfiles/script/install_claude.sh"
-bash "$HOME/dotfiles/script/install_zed.sh"
-
-brew list tmux >/dev/null 2>&1 || brew install tmux  # https://www.joshmedeski.com/posts/manage-terminal-sessions-with-tmux/
-
-## lf, fzf, lazygit — download pre-built binaries on x86_64; brew on arm64
-if [ "$(uname -m)" = "x86_64" ]; then
-  if ! command -v lf >/dev/null 2>&1; then
-    LF_VERSION=$(curl -fsSL https://api.github.com/repos/gokcehan/lf/releases/latest | grep '"tag_name"' | sed 's/.*"r\([^"]*\)".*/\1/')
-    curl -fsSL "https://github.com/gokcehan/lf/releases/download/r${LF_VERSION}/lf-darwin-amd64.tar.gz" -o "$dl_dir/lf.tar.gz"
-    tar -xzf "$dl_dir/lf.tar.gz" -C /usr/local/bin lf
-  fi
-  if ! command -v fzf >/dev/null 2>&1; then
-    FZF_VERSION=$(curl -fsSL https://api.github.com/repos/junegunn/fzf/releases/latest | grep '"tag_name"' | sed 's/.*"v\([^"]*\)".*/\1/')
-    curl -fsSL "https://github.com/junegunn/fzf/releases/download/v${FZF_VERSION}/fzf-${FZF_VERSION}-darwin_amd64.tar.gz" -o "$dl_dir/fzf.tar.gz"
-    tar -xzf "$dl_dir/fzf.tar.gz" -C /usr/local/bin fzf
-  fi
-  if ! command -v lazygit >/dev/null 2>&1; then
-    LG_VERSION=$(curl -fsSL https://api.github.com/repos/jesseduffield/lazygit/releases/latest | grep '"tag_name"' | sed 's/.*"v\([^"]*\)".*/\1/')
-    curl -fsSL "https://github.com/jesseduffield/lazygit/releases/download/v${LG_VERSION}/lazygit_${LG_VERSION}_Darwin_x86_64.tar.gz" -o "$dl_dir/lazygit.tar.gz"
-    tar -xzf "$dl_dir/lazygit.tar.gz" -C /usr/local/bin lazygit
-  fi
-else
-  brew list lf      >/dev/null 2>&1 || brew install lf       # https://www.joshmedeski.com/posts/manage-files-with-lf/
-  brew list fzf     >/dev/null 2>&1 || brew install fzf
-  brew list lazygit >/dev/null 2>&1 || brew install lazygit
-fi
-#brew list commitizen >/dev/null 2>&1 || brew install commitizen
-
-mkdir -p "$HOME/Library/Application Support/lazygit"
-ln -sfn "$HOME/dotfiles/.config/lazygit/config.yml" "$HOME/Library/Application Support/lazygit/config.yml"
-ln -sfn $HOME/dotfiles/.config/tmux $HOME/.config/tmux
-ln -sfn $HOME/dotfiles/.config/lazygit $HOME/.config/lazygit
-
-# nano
-#brew install nano
-if [ ! -d ${HOME}/GitHub ]; then
-    mkdir -p ${HOME}/GitHub
+if [ "${DOTFILES_FULL:-}" = "1" ]; then
+  sh "$HOME/dotfiles/script/install_java_dev.sh"
+  bash "$HOME/dotfiles/script/install_zed.sh"
 fi
 
-[ -d "$HOME/GitHub/nanorc" ] || git clone https://github.com/scopatz/nanorc.git "$HOME/GitHub/nanorc"
-#cp ~/GitHub/nanorc/*.nanorc /usr/share/nano/
+if [ "${DOTFILES_FULL:-}" = "1" ]; then
+  brew list tmux >/dev/null 2>&1 || brew install tmux  # https://www.joshmedeski.com/posts/manage-terminal-sessions-with-tmux/
 
-# Install Yabai
-#brew install koekeishiya/formulae/yabai
-# Install Skhd
-#brew install koekeishiya/formulae/skhd
-#ln -s $HOME/dotfiles/.config/yabai $HOME/.config/
+  ## lf, fzf, lazygit — download pre-built binaries on x86_64; brew on arm64
+  if [ "$(uname -m)" = "x86_64" ]; then
+    if ! command -v lf >/dev/null 2>&1; then
+      LF_VERSION=$(curl -fsSL https://api.github.com/repos/gokcehan/lf/releases/latest | grep '"tag_name"' | sed 's/.*"r\([^"]*\)".*/\1/')
+      curl -fsSL "https://github.com/gokcehan/lf/releases/download/r${LF_VERSION}/lf-darwin-amd64.tar.gz" -o "$dl_dir/lf.tar.gz"
+      tar -xzf "$dl_dir/lf.tar.gz" -C /usr/local/bin lf
+    fi
+    if ! command -v fzf >/dev/null 2>&1; then
+      FZF_VERSION=$(curl -fsSL https://api.github.com/repos/junegunn/fzf/releases/latest | grep '"tag_name"' | sed 's/.*"v\([^"]*\)".*/\1/')
+      curl -fsSL "https://github.com/junegunn/fzf/releases/download/v${FZF_VERSION}/fzf-${FZF_VERSION}-darwin_amd64.tar.gz" -o "$dl_dir/fzf.tar.gz"
+      tar -xzf "$dl_dir/fzf.tar.gz" -C /usr/local/bin fzf
+    fi
+    if ! command -v lazygit >/dev/null 2>&1; then
+      LG_VERSION=$(curl -fsSL https://api.github.com/repos/jesseduffield/lazygit/releases/latest | grep '"tag_name"' | sed 's/.*"v\([^"]*\)".*/\1/')
+      curl -fsSL "https://github.com/jesseduffield/lazygit/releases/download/v${LG_VERSION}/lazygit_${LG_VERSION}_Darwin_x86_64.tar.gz" -o "$dl_dir/lazygit.tar.gz"
+      tar -xzf "$dl_dir/lazygit.tar.gz" -C /usr/local/bin lazygit
+    fi
+  else
+    brew list lf      >/dev/null 2>&1 || brew install lf       # https://www.joshmedeski.com/posts/manage-files-with-lf/
+    brew list fzf     >/dev/null 2>&1 || brew install fzf
+    brew list lazygit >/dev/null 2>&1 || brew install lazygit
+  fi
+
+  mkdir -p "$HOME/Library/Application Support/lazygit"
+  ln -sfn "$HOME/dotfiles/.config/lazygit/config.yml" "$HOME/Library/Application Support/lazygit/config.yml"
+  ln -sfn "$HOME/dotfiles/.config/tmux" "$HOME/.config/tmux"
+  ln -sfn "$HOME/dotfiles/.config/lazygit" "$HOME/.config/lazygit"
+fi
+
+if [ "${DOTFILES_FULL:-}" = "1" ]; then
+  if [ ! -d "$HOME/GitHub" ]; then
+    mkdir -p "$HOME/GitHub"
+  fi
+  [ -d "$HOME/GitHub/nanorc" ] || git clone https://github.com/scopatz/nanorc.git "$HOME/GitHub/nanorc"
+fi
 
 
 #brew install font-sf-pro
@@ -198,19 +194,20 @@ fi
 #brew install --cask amethyst # Install Amethyst - https://ianyh.com/amethyst/
 #ln -s $HOME/dotfiles/.config/amethyst $HOME/.config/
 
-echo ""
-echo -e "\033[1;35m zsh \033[0m"
-echo ""
-
-if [ "$(uname -m)" = "x86_64" ]; then
-  if ! command -v starship >/dev/null 2>&1; then
-    STARSHIP_VERSION=$(curl -fsSL https://api.github.com/repos/starship/starship/releases/latest | grep '"tag_name"' | sed 's/.*"v\([^"]*\)".*/\1/')
-    curl -fsSL "https://github.com/starship/starship/releases/download/v${STARSHIP_VERSION}/starship-x86_64-apple-darwin.tar.gz" -o "$dl_dir/starship.tar.gz"
-    tar -xzf "$dl_dir/starship.tar.gz" -C /usr/local/bin starship
-    chmod +x /usr/local/bin/starship
+if [ "${DOTFILES_FULL:-}" = "1" ]; then
+  echo ""
+  echo -e "\033[1;35m zsh \033[0m"
+  echo ""
+  if [ "$(uname -m)" = "x86_64" ]; then
+    if ! command -v starship >/dev/null 2>&1; then
+      STARSHIP_VERSION=$(curl -fsSL https://api.github.com/repos/starship/starship/releases/latest | grep '"tag_name"' | sed 's/.*"v\([^"]*\)".*/\1/')
+      curl -fsSL "https://github.com/starship/starship/releases/download/v${STARSHIP_VERSION}/starship-x86_64-apple-darwin.tar.gz" -o "$dl_dir/starship.tar.gz"
+      tar -xzf "$dl_dir/starship.tar.gz" -C /usr/local/bin starship
+      chmod +x /usr/local/bin/starship
+    fi
+  else
+    brew list starship >/dev/null 2>&1 || brew install starship
   fi
-else
-  brew list starship >/dev/null 2>&1 || brew install starship
 fi
 
 # Set default shell to zsh (covers hosts whose login shell was set to fish or bash by hand)
@@ -226,51 +223,53 @@ esac
 brew cleanup && brew doctor
 
 
-echo ""
-echo -e "\033[1;35m cron service script \033[0m"
-echo ""
+if [ "${DOTFILES_FULL:-}" = "1" ]; then
+  echo ""
+  echo -e "\033[1;35m cron service script \033[0m"
+  echo ""
 
-CRON_PLIST_SRC="$HOME/bin2/com.mingster.crontab.plist"
-CRON_PLIST_DST="$HOME/Library/LaunchAgents/com.mingster.crontab.plist"
-CRON_LABEL="com.mingster.crontab"
+  CRON_PLIST_SRC="$HOME/bin2/com.mingster.crontab.plist"
+  CRON_PLIST_DST="$HOME/Library/LaunchAgents/com.mingster.crontab.plist"
+  CRON_LABEL="com.mingster.crontab"
 
-cron_warn() {
-    echo -e "\033[1;33mWarning:\033[0m $*" >&2
-}
+  cron_warn() {
+      echo -e "\033[1;33mWarning:\033[0m $*" >&2
+  }
 
-shopt -s nullglob
-bin2_scripts=("$HOME/bin2"/*.sh)
-shopt -u nullglob
-if ((${#bin2_scripts[@]} > 0)); then
-    chmod 755 "${bin2_scripts[@]}" || cron_warn "could not chmod scripts in $HOME/bin2/"
-else
-    cron_warn "no *.sh in $HOME/bin2/; skipping chmod."
-fi
+  shopt -s nullglob
+  bin2_scripts=("$HOME/bin2"/*.sh)
+  shopt -u nullglob
+  if ((${#bin2_scripts[@]} > 0)); then
+      chmod 755 "${bin2_scripts[@]}" || cron_warn "could not chmod scripts in $HOME/bin2/"
+  else
+      cron_warn "no *.sh in $HOME/bin2/; skipping chmod."
+  fi
 
-if [[ -f "$CRON_PLIST_SRC" ]]; then
-    # Unload existing job before replacing the plist
-    launchctl bootout "gui/$(id -u)/$CRON_LABEL" 2>/dev/null || true
+  if [[ -f "$CRON_PLIST_SRC" ]]; then
+      # Unload existing job before replacing the plist
+      launchctl bootout "gui/$(id -u)/$CRON_LABEL" 2>/dev/null || true
 
-    # Ensure destination directory exists so cp doesn't fail
-    if ! mkdir -p "$(dirname "$CRON_PLIST_DST")" 2>/dev/null; then
-        cron_warn "could not create directory $(dirname "$CRON_PLIST_DST")"
-    fi
+      # Ensure destination directory exists so cp doesn't fail
+      if ! mkdir -p "$(dirname "$CRON_PLIST_DST")" 2>/dev/null; then
+          cron_warn "could not create directory $(dirname "$CRON_PLIST_DST")"
+      fi
 
-    if cp "$CRON_PLIST_SRC" "$CRON_PLIST_DST"; then
-        chmod 644 "$CRON_PLIST_DST"
+      if cp "$CRON_PLIST_SRC" "$CRON_PLIST_DST"; then
+          chmod 644 "$CRON_PLIST_DST"
 
-        if ! launchctl bootstrap "gui/$(id -u)" "$CRON_PLIST_DST" 2>/dev/null; then
-            cron_warn "launchctl bootstrap failed"
-        else
-            launchctl kickstart "gui/$(id -u)/$CRON_LABEL" || cron_warn "launchctl kickstart failed"
-        fi
-    else
-        cron_warn "could not copy plist to $CRON_PLIST_DST"
-    fi
-else
-    cron_warn "$CRON_PLIST_SRC not found; skipping LaunchAgent install."
-fi
+          if ! launchctl bootstrap "gui/$(id -u)" "$CRON_PLIST_DST" 2>/dev/null; then
+              cron_warn "launchctl bootstrap failed"
+          else
+              launchctl kickstart "gui/$(id -u)/$CRON_LABEL" || cron_warn "launchctl kickstart failed"
+          fi
+      else
+          cron_warn "could not copy plist to $CRON_PLIST_DST"
+      fi
+  else
+      cron_warn "$CRON_PLIST_SRC not found; skipping LaunchAgent install."
+  fi
 
-if [ -f "$HOME/dotfiles/mac/install_my_software.sh" ]; then
-  bash "$HOME/dotfiles/mac/install_my_software.sh"
+  if [ -f "$HOME/dotfiles/mac/install_my_software.sh" ]; then
+    bash "$HOME/dotfiles/mac/install_my_software.sh"
+  fi
 fi
