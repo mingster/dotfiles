@@ -6,25 +6,30 @@
 # claude, agent, agy or grok process, because the upgrade restarts Orca; a busy host is reported as skipped.
 # --apply also installs the coordinator's Node on a peer below it (bootstrap-asdf-tools --pin), whatever the peer's own pin file says.
 # --apply also runs `orca skills install --all` on each host, which installs and updates the bundled Orca skills.
+# Orca daemon hygiene (#2430, lib/orca-daemon.sh, docs/agents/fleet-install.md): every run prints each host's orca_ lines and fails
+# on orca_probe_error. --prune-orca-stale (also the last step of --apply) deletes only what that report proves unused.
+# An idle macOS upgrade stops the old Orca daemons first, and a terminal running anything holds the upgrade back.
 # --apply never updates agy (#2323): a new agy binary loses the macOS keychain sign-in, and agy has no file credential store to
 # switch to. --update-agy updates agy on each host, then probes each with `agy models` in an Orca terminal (an ssh probe says
 # signed out on a signed in host), marks a signed out host agy-unavailable and prints one notice naming the hosts to sign in.
-# Usage: fleet-toolchain-check.sh [--apply] [--drift] [--update-agy]
+# Usage: fleet-toolchain-check.sh [--apply] [--drift] [--update-agy] [--prune-orca-stale]
 # --drift adds the install drift report below (the size scan runs on every host). Only the wrap-up fleet round passes it; elon-startup.sh does not, because any output there counts as a problem.
 # A host with a regression runtime.conf and no E2E_SHARD line fails the check, because the regression fleet skips it.
 # Config: FLEET_PULL_CONFIG or fleet-pull.config.json (same hosts as fleet-pull).
 # Install drift (#2221): per host node_modules, free disk and drift lines; an issue in FLEET_ISSUE_REPO (default WRAP_UP_ISSUE_REPO, private only) over FLEET_NM_LIMIT_GB (40) or under FLEET_FREE_MIN_GB (50). Reports only, deletes nothing.
 # Tests: FLEET_ORCA_APP (Orca.app path), FLEET_TOOLCHAIN_RUN, FLEET_TOOLCHAIN_LATEST_{ORCA,BUN,NODE,PYTHON3}, FLEET_TOOLCHAIN_NODE_INDEX (path), FLEET_TOOLCHAIN_VERSIONS (json; a host may carry "drift": ["drift_nm_kb 123", ...]).
 set -u
-usage='Usage: fleet-toolchain-check.sh [--apply] [--drift] [--update-agy]'
+usage='Usage: fleet-toolchain-check.sh [--apply] [--drift] [--update-agy] [--prune-orca-stale]'
 case "${1:-}" in -h | --help) [ $# -eq 1 ] && { echo "$usage"; exit 0; } ;; esac
-apply=0 drift=0 update_agy=0
+apply=0 drift=0 update_agy=0 prune_orca=0
 for a in "$@"; do
-  case "$a" in --apply) apply=1 ;; --drift) drift=1 ;; --update-agy) update_agy=1 ;; *) echo "$usage" >&2; exit 2 ;; esac
+  case "$a" in --apply) apply=1 ;; --drift) drift=1 ;; --update-agy) update_agy=1 ;; --prune-orca-stale) prune_orca=1 ;; *) echo "$usage" >&2; exit 2 ;; esac
 done
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=script/lib/find-orca-dir.sh disable=SC1091
 . "$here/lib/find-orca-dir.sh"
+# shellcheck source=script/lib/orca-daemon.sh disable=SC1091
+. "$here/lib/orca-daemon.sh"
 dotfiles=${DOTFILES_DIR:-$HOME/dotfiles}
 state_dir=${AGENT_STATE_DIR:-$HOME/agent-state}
 if [ -n "${FLEET_PULL_CONFIG:-}" ]; then
@@ -124,7 +129,7 @@ latest_python3() {
   norm_ver "$(read_pin python)"
 }
 
-probe_shell() { [ "$drift" = 1 ] && echo "FLEET_DRIFT=1"; cat "$here/lib/app-path.sh" "$here/lib/toolchain-probe.sh"; }
+probe_shell() { [ "$drift" = 1 ] && echo "FLEET_DRIFT=1"; cat "$here/lib/app-path.sh" "$here/lib/orca-daemon.sh" "$here/lib/toolchain-probe.sh"; }
 
 probe_dir=$(mktemp -d)
 trap 'rm -rf "$probe_dir"' EXIT
@@ -288,6 +293,24 @@ for h in $hosts; do
   check_host "$h"
 done
 
+# Orca daemon hygiene lines from the probe. A host whose reading failed is unknown, which fails the check.
+orca_host() { # <host>
+  local h=$1 line
+  while IFS= read -r line; do
+    case "$line" in
+      orca_probe_error\ *) echo "fleet-toolchain-check: $h $line" >&2; rc=1 ;;
+      orca_daemon_mismatch\ *) echo "fleet-toolchain-check: $h $line. $(orca_mismatch_help "${line##* }")" ;;
+      orca_stale_launchd\ * | orca_stale_daemon_file\ * | orca_unused_terminal_host\ * | orca_unused_orcad\ *)
+        echo "fleet-toolchain-check: $h $line" ;;
+    esac
+  done <"$probe_dir/$h"
+}
+
+for h in $hosts; do
+  [ -n "$h" ] || continue
+  orca_host "$h"
+done
+
 # Install drift (#2221, docs/agents/fleet-install.md). Reads the probe's drift_ lines; deletes nothing on any host.
 nm_limit_gb=${FLEET_NM_LIMIT_GB:-40}
 free_min_gb=${FLEET_FREE_MIN_GB:-50}
@@ -415,7 +438,7 @@ if command -v agent >/dev/null 2>&1; then
 elif command -v cursor-agent >/dev/null 2>&1; then
   try "cursor-agent update" env AGENT_CLI_CREDENTIAL_STORE=file cursor-agent update
 fi
-$(cat "$here/lib/app-path.sh")
+$(cat "$here/lib/app-path.sh" "$here/lib/orca-daemon.sh")
 orca_app="\${FLEET_ORCA_APP:-\$(app_path Orca.app)}"
 orca_mac() { # <version>: replace Orca.app from the release zip, putting the old one back on failure, and reopen it
   case "\$(uname -m)" in arm64) asset="Orca-\$1-arm64-mac.zip" ;; *) asset="Orca-\$1-mac.zip" ;; esac
@@ -424,13 +447,19 @@ orca_mac() { # <version>: replace Orca.app from the release zip, putting the old
   curl -fsSL -o "\$dl/orca.zip" "https://github.com/stablyai/orca/releases/download/v\$1/\$asset" &&
     ditto -x -k "\$dl/orca.zip" "\$dl" || { rm -rf "\$dl"; return 1; }
   [ -d "\$dl/Orca.app" ] || { rm -rf "\$dl"; echo "no Orca.app in \$asset"; return 1; }
+  # Work may have started during the download, so look again before touching anything
+  live=\$(live_agents)
+  [ -z "\$live" ] || { rm -rf "\$dl"; echo "live agents: \$live"; return 1; }
+  why=\$(orca_terminals_idle) || { rm -rf "\$dl"; echo "\$why"; return 1; }
   running=0
-  pids=\$(pgrep -f "\$orca_app/Contents/MacOS/" || true)
-  if pkill -f "\$orca_app/Contents/MacOS/"; then
-    running=1
-    n=0
-    # wait by pid: a pgrep -f loop matches its own command line and never ends
-    while [ "\$n" -lt 30 ] && (for pid in \$pids; do kill -0 "\$pid" 2>/dev/null && exit 0; done; exit 1); do sleep 1; n=\$((n + 1)); done
+  orca_snapshot && [ -n "\$(orca_app_pids "\$orca_app")" ] && running=1
+  pkill -f "\$orca_app/Contents/MacOS/" && running=1
+  # The old daemons survive quitting Orca; replace the app only after a fresh reading shows everything gone
+  if ! { why=\$(orca_wait_app_gone "\$orca_app" 30) && why=\$(orca_stop_daemons); }; then
+    rm -rf "\$dl"
+    [ "\$running" = 0 ] || env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT open -g "\$orca_app"
+    echo "\$why"
+    return 1
   fi
   rm -rf "\$orca_app.old"
   ok=0
@@ -456,29 +485,83 @@ inside_orca() { # true when this script runs under an Orca process, which the up
     p=\$(ps -o ppid= -p "\$p" 2>/dev/null | tr -d ' ')
   done
 }
-if [ -n '$orca_to' ]; then
+live_agents() { # the agent processes running now, space separated
   # Claude renames its process to its version, so match the first word of the command line too
-  live=\$({ ps -A -o comm=; ps -A -o args= | awk '{ print \$1 }'; } 2>/dev/null | sed 's#.*/##' |
-    grep -xE 'claude|agent|agy|grok' | sort -u | tr '\n' ' ')
+  { ps -A -o comm=; ps -A -o args= | awk '{ print \$1 }'; } 2>/dev/null | sed 's#.*/##' |
+    grep -xE 'claude|agent|agy|grok' | sort -u | tr '\n' ' ' | sed 's/ \$//'
+}
+orca_failed=0
+if [ -n '$orca_to' ]; then
+  live=\$(live_agents)
   up=
   if [ -n "\$live" ]; then
-    echo "__orca_skipped__ live agents: \${live% }"
+    echo "__orca_skipped__ live agents: \$live"
   elif inside_orca; then
     echo "__orca_skipped__ running inside Orca"
   else
     case "\$(uname -s)" in
-      Darwin) up=orca_mac ;;
+      Darwin)
+        # Checked here, not inside orca_mac, because try captures its output
+        if why=\$(orca_terminals_idle); then
+          up=orca_mac
+        else
+          case "\$why" in
+            'live terminals: '*) echo "__orca_skipped__ \$why" ;;
+            *) echo "__apply_failed__ orca upgrade $orca_to failed: \$why"; orca_failed=1 ;;
+          esac
+        fi
+        ;;
       Linux) if command -v yay >/dev/null 2>&1; then up=orca_arch; else echo "__orca_skipped__ no yay on this host"; fi ;;
       *) echo "__orca_skipped__ no upgrade path for \$(uname -s)" ;;
     esac
   fi
-  [ -n "\$up" ] && try "orca upgrade $orca_to" "\$up" '$orca_to' && echo "__orca_upgraded__ $orca_to"
+  if [ -n "\$up" ]; then
+    if try "orca upgrade $orca_to" "\$up" '$orca_to'; then echo "__orca_upgraded__ $orca_to"; else orca_failed=1; fi
+  fi
 fi
 orca_bin="\${FLEET_ORCA_APP_BIN:-\${WRAP_UP_ORCA_APP_BIN:-\$orca_app/Contents/Resources/bin}}/orca"
 [ -x "\$orca_bin" ] || orca_bin=\$(command -v orca 2>/dev/null || true)
 [ -n "\$orca_bin" ] && try "orca skills install" "\$orca_bin" skills install --all
+# A failed upgrade leaves the host as it is for a person to look at
+[ "\$orca_failed" = 1 ] || orca_prune
 true
 EOS
+}
+
+prune_shell() {
+  cat <<EOS
+[ -n "\${ZSH_VERSION:-}" ] && emulate -L sh
+export PATH="\${FLEET_TOOLCHAIN_PATH:-\$HOME/.local/bin:\$HOME/.bun/bin:\${ASDF_DATA_DIR:-\$HOME/.asdf}/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\$PATH}"
+$(cat "$here/lib/orca-daemon.sh")
+orca_prune
+true
+EOS
+}
+
+run_on_host() { # <host> <apply or prune> <script>: run it there and print its marked lines
+  local h=$1 verb=$2 script=$3 out line last host_rc=0
+  if same_host "$h" "$me"; then
+    out=$(bash -c "$script" 2>"$probe_dir/apply-err") || host_rc=$?
+  else
+    out=$("$run" -o BatchMode=yes -o ConnectTimeout=8 "$h" "$script" 2>"$probe_dir/apply-err") || host_rc=$?
+  fi
+  # Only marked lines are failures, so a login banner on the host is not one
+  while IFS= read -r line; do
+    case "$line" in
+      __apply_failed__\ *)
+        echo "fleet-toolchain-check: $h $verb: ${line#__apply_failed__ }"
+        rc=1
+        ;;
+      __orca_skipped__\ *) echo "fleet-toolchain-check: $h $verb: orca upgrade skipped, ${line#__orca_skipped__ }" ;;
+      __orca_upgraded__\ *) echo "fleet-toolchain-check: $h $verb: orca upgraded to ${line#__orca_upgraded__ }" ;;
+      __orca_prune__\ *) echo "fleet-toolchain-check: $h $verb: orca ${line#__orca_prune__ }" ;;
+    esac
+  done <<<"$out"
+  if [ "$host_rc" -ne 0 ]; then
+    last=$(sed '/^[[:space:]]*$/d' "$probe_dir/apply-err" | tail -1)
+    echo "fleet-toolchain-check: $h $verb: stopped with exit $host_rc: ${last:-no output}"
+    rc=1
+  fi
 }
 
 if [ "$apply" -eq 1 ]; then
@@ -492,29 +575,13 @@ if [ "$apply" -eq 1 ]; then
         "$HOME"/*) dot="\$HOME${dotfiles#"$HOME"}" ;;
       esac
     fi
-    script=$(apply_shell "$(peer_pin "$h" claude)" "$(peer_pin "$h" bun)" "$dot" "$(orca_target "$h")" "$(peer_pin "$h" node)")
-    apply_rc=0
-    if same_host "$h" "$me"; then
-      out=$(bash -c "$script" 2>"$probe_dir/apply-err") || apply_rc=$?
-    else
-      out=$("$run" -o BatchMode=yes -o ConnectTimeout=8 "$h" "$script" 2>"$probe_dir/apply-err") || apply_rc=$?
-    fi
-    # Only marked lines are failures, so a login banner on the host is not one
-    while IFS= read -r line; do
-      case "$line" in
-        __apply_failed__\ *)
-          echo "fleet-toolchain-check: $h apply: ${line#__apply_failed__ }"
-          rc=1
-          ;;
-        __orca_skipped__\ *) echo "fleet-toolchain-check: $h apply: orca upgrade skipped, ${line#__orca_skipped__ }" ;;
-        __orca_upgraded__\ *) echo "fleet-toolchain-check: $h apply: orca upgraded to ${line#__orca_upgraded__ }" ;;
-      esac
-    done <<<"$out"
-    if [ "$apply_rc" -ne 0 ]; then
-      last=$(sed '/^[[:space:]]*$/d' "$probe_dir/apply-err" | tail -1)
-      echo "fleet-toolchain-check: $h apply: stopped with exit $apply_rc: ${last:-no output}"
-      rc=1
-    fi
+    run_on_host "$h" apply "$(apply_shell "$(peer_pin "$h" claude)" "$(peer_pin "$h" bun)" "$dot" "$(orca_target "$h")" "$(peer_pin "$h" node)")"
+  done
+elif [ "$prune_orca" -eq 1 ]; then
+  for h in $hosts; do
+    [ -n "$h" ] || continue
+    [ "$(host_tool_state "$h" git)" = "unreachable" ] && continue
+    run_on_host "$h" prune "$(prune_shell)"
   done
 fi
 

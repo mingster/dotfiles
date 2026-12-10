@@ -4,6 +4,7 @@
 # fleet-toolchain-check.sh sends this file over ssh; session-sync.sh runs it locally.
 # Also prints "e2e_shard ok" or "e2e_shard missing" when this host has a regression runtime.conf,
 # and nothing when it has none. It never prints the file's values.
+# Then the Orca daemon hygiene lines from orca-daemon.sh (read only, nothing on a clean host).
 # Then the install drift lines (#2221, docs/agents/fleet-install.md), read only: drift_node_extra <version> (one per asdf
 # node outside the keep set), drift_node_path <path> (first node on PATH is not asdf's, while asdf has a node),
 # drift_brew_bun, drift_store_kb, drift_store_unused <count>, drift_nm_kb (store plus real folders; a clone or link to a
@@ -11,11 +12,13 @@
 # session-sync.sh runs this file at every session start and must not pay for the size scan.
 [ -n "${ZSH_VERSION:-}" ] && emulate -L sh
 orig_path=$PATH
+lib_dir=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
 export PATH="${FLEET_TOOLCHAIN_PATH:-$HOME/.local/bin:$HOME/.bun/bin:${ASDF_DATA_DIR:-$HOME/.asdf}/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH}"
 # Version managers read .tool-versions from the cwd; a checkout pinning a version this host lacks would break the shim
 cd "$HOME" 2>/dev/null || true
-# The sender prepends app-path.sh when it ships this file to a host; run in place it sits beside this file.
-command -v app_path >/dev/null 2>&1 || . "$(dirname "$0")/app-path.sh"
+# The sender prepends app-path.sh and orca-daemon.sh when it ships this file to a host; run in place they sit beside this file.
+command -v app_path >/dev/null 2>&1 || . "$lib_dir/app-path.sh"
+command -v orca_report >/dev/null 2>&1 || . "$lib_dir/orca-daemon.sh"
 stale="$HOME/.orca/cli/bin"
 orca_bin=""
 list="${FLEET_ORCA_APP_BIN:-${WRAP_UP_ORCA_APP_BIN:-$(app_path Orca.app)/Contents/Resources/bin}}:$PATH:$HOME/.local/bin"
@@ -111,6 +114,20 @@ if [ -n "$rt" ] && [ -f "$rt" ]; then
   else
     echo "e2e_shard missing"
   fi
+fi
+
+if command -v orca_report >/dev/null 2>&1; then
+  # A failed reading is its own orca_probe_error line, and a failure with no line must not read as a clean host.
+  # This probe still exits 0, or the sender would call the host unreachable.
+  orca_rc=0
+  orca_lines=$(orca_report) || orca_rc=$?
+  [ -z "$orca_lines" ] || printf '%s\n' "$orca_lines"
+  case "$orca_rc:$orca_lines" in
+    0:* | *orca_probe_error*) ;;
+    *) echo "orca_probe_error the Orca report failed with exit $orca_rc" ;;
+  esac
+else
+  echo "orca_probe_error orca-daemon.sh is not loaded"
 fi
 
 [ "${FLEET_DRIFT:-0}" = 1 ] || exit 0
