@@ -80,7 +80,7 @@ else
 fi
 if [ ${#fleet_cfgs[@]} -gt 0 ]; then
   py_bin=""
-  for cand in "${PYTHON:-}" python3 /opt/homebrew/bin/python3 /usr/bin/python3; do
+  for cand in "${PYTHON:-}" python3; do
     [ -n "$cand" ] && command -v "$cand" >/dev/null 2>&1 && "$cand" -c '' >/dev/null 2>&1 && { py_bin=$cand; break; }
   done
   cfg_out=""

@@ -3,6 +3,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
+# shellcheck source=script/tests/lib/asdf-pin.sh
+. "$ROOT/script/tests/lib/asdf-pin.sh"
 SCRIPT="$ROOT/script/setup-android-sdk.sh"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
