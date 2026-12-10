@@ -150,7 +150,7 @@ The coordinator picks the target host for each task using `~/.claude/state/fleet
 - **Counting active slots:** count PR owners, verifiers, child dispatches and finished committers still holding a pending-push slot.
 - **Per-host heavy job admission (`script/heavy-gate.sh`):** Playwright and builds use weight 2 slots; full `tsc` uses measure mode. `script/fleet-watch.py` alerts when a host's 24-hour median slot wait exceeds 2 minutes.
 
-Operational details: [Coordinator operations](coordinator-operations.md) and [Fleet watch](fleet-watch.md).
+Operational details: [Coordinator operations](coordinator-operations.md), [Fleet watch](fleet-watch.md), and [Fleet host setup guide](fleet-host-setup.md).
 
 ## 8. Providers in Orca ADE
 
@@ -175,7 +175,7 @@ Sources of truth: `AGENTS.md` for conventions; `.claude/agents/` for role bounda
 Every repeatable team step is backed by a script under `script/`, `.agents/skills/orca-team/`, or `bin/`:
 
 - **Setup, adoption and skill sync:** `agent-team.sh`, `sync-mattpocock-skills.sh`, `check-skill-collisions.sh`, `bootstrap-asdf-tools.sh`, `bun-pin-check.sh`, `switch-login-shell-zsh.sh`, `agent-settings-check.py`, `backup-claude-desktop.sh`, `contribute-to-agents.sh`.
-- **Coordinator, fleet and state sync:** `elon-startup.sh`, `new-coordinator.sh`, `take-over-coordinator.sh`, `orca-reply.sh`, `fleet-pull.sh`, `fleet-watch.py`, `fleet-workers.py`, `count-agents.sh`, `secrets-pack.sh`, `secrets-unpack.sh`, `secrets-sync.sh`.
+- **Coordinator, fleet and state sync:** `elon-startup.sh`, `new-coordinator.sh`, `take-over-coordinator.sh`, `check-fleet-host.sh`, `orca-reply.sh`, `fleet-pull.sh`, `fleet-watch.py`, `fleet-workers.py`, `count-agents.sh`, `secrets-pack.sh`, `secrets-unpack.sh`, `secrets-sync.sh`.
 - **Worker launch, usage gate and heavy gate:** `worker-startup.sh`, `start-remote-worker.sh`, `worktree-setup.sh`, `usage-gate.py`, `usage-gate-hook.py`, `heavy-gate.sh`, `heavy-gate.py`, `hw-probe.sh`, `remote-heavy.sh`, `run-scoped-tests.py`, and the `orca-team` helpers (`worker-start-check.sh`, `worker-watch.sh`, `worker-panes.sh`, `worker-pane.sh`, `worker-pane-close.sh`, and `worker-pane-retry.sh`, the sourced close and verify loop the two pane scripts share).
 - **Checks, review and merge:** `coordinator-publication.sh`, `head-checks.sh`, `head-checks-tsc.sh`, `live-check-server.sh`, `pr-review.sh`, `post-verdict.sh`, `ship.sh`.
 - **Cleanup, audits and weekly maintenance:** `wrap-up.sh`, `worktree-idle.py`, `team-audit.sh`, `script/team-audit-metrics.ts`, `weekly-update.sh`, `prepend-recent-change.ts`, `shellcheck-dotfiles.sh`.

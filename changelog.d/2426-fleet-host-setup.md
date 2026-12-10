@@ -1,0 +1,1 @@
+feat(fleet): strengthen mac/install_mac_server.sh power and update defaults, add read-only script/check-fleet-host.sh with hermetic tests, and document fleet host setup in docs/agents/fleet-host-setup.md (#2426).

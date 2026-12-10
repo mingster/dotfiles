@@ -276,6 +276,13 @@ if ! command -v agy >/dev/null 2>&1; then
   fi
 fi
 
+# Install and align all fleet agent CLIs (claude, grok, copilot, agy)
+if [ "$dry" -eq 1 ]; then
+  echo "would run: bash $DOTFILES/script/install-agent-clis.sh"
+else
+  run bash "$DOTFILES/script/install-agent-clis.sh" || echo "WARN: install-agent-clis.sh reported a CLI issue." >&2
+fi
+
 # Playwright browsers for agent UI testing and verification
 if [ "$dry" -eq 1 ]; then
   echo "would run: npx playwright install chromium firefox webkit"
@@ -313,7 +320,17 @@ if [ "$skip_tuneups" -eq 0 ]; then
     run_sudo pmset -a autorestartatconnect 1
     run_sudo pmset -a standby 0
     run_sudo pmset -a hibernatemode 0
+    run_sudo pmset -a powernap 0
+    run_sudo pmset -a tcpkeepalive 1
+    run_sudo pmset -a ttyskeepawake 1
+    run_sudo pmset -a lowpowermode 0
+    run_sudo pmset -a networkoversleep 0
   fi
+
+  # Disable unattended macOS auto-reboots and logout state restore
+  run_sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload -int 0
+  run_sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates -int 0
+  run defaults write com.apple.loginwindow TALLogoutSavesState -bool false
   if command -v systemsetup >/dev/null 2>&1; then
     run_sudo systemsetup -setcomputersleep Never 2>/dev/null || true
     run_sudo systemsetup -setdisplaysleep Never 2>/dev/null || true
@@ -352,12 +369,14 @@ if [ "$skip_tuneups" -eq 0 ]; then
   run defaults write com.apple.finder _FXShowPosixPathInTitle -bool true
   run defaults write com.apple.finder FXEnableExtensionChangeWarning -bool false
 
-  # Prevent Spotlight from indexing high-churn agent workspace folder
+  # Prevent Spotlight from indexing high-churn agent workspace and store folders
   if [ "$dry" -eq 1 ]; then
     echo "would run: touch $HOME/orca/workspaces/.metadata_never_index"
+    echo "would run: touch $HOME/.node-modules-store/.metadata_never_index"
   else
-    mkdir -p "$HOME/orca/workspaces"
+    mkdir -p "$HOME/orca/workspaces" "$HOME/.node-modules-store"
     touch "$HOME/orca/workspaces/.metadata_never_index" 2>/dev/null || true
+    touch "$HOME/.node-modules-store/.metadata_never_index" 2>/dev/null || true
   fi
 
   # Spotlight indexing: disabled by default on server
@@ -400,12 +419,20 @@ echo "mac/install_mac_server.sh completed successfully."
 if [ "$dry" -eq 0 ]; then
   cat <<'NOTE'
 
-Still by hand (sign-ins cannot be scripted):
+Still by hand (sign-ins and macOS GUI permissions cannot be scripted):
   gh auth login
   claude            (sign in once)
   cursor-agent login
   agy               (sign in once)
+  grok              (sign in once)
+  copilot           (sign in once)
+Complete the human GUI checklist in docs/agents/fleet-host-setup.md:
+  macOS Privacy & Security (Local Network, Full Disk Access, Developer Tools),
+  Remote Login / Screen Sharing, Orca pairing, heavy-gate calibration, and
+  fleet automations (script/install-fleet-automations.sh --install).
 If root tune-ups were skipped above, rerun this script from a terminal so sudo can ask for the password.
-Then check the host: script/elon-startup.sh --no-pull
+Then verify the host:
+  bash script/check-fleet-host.sh
+  bash script/elon-startup.sh --no-pull
 NOTE
 fi
