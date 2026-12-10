@@ -15,4 +15,24 @@ if [ -z "${COLORTERM:-}" ]; then
   esac
 fi
 
+# Android SDK: set ANDROID_HOME and extend PATH only when the directory exists.
+# Zero effect on machines without Android SDK installed.
+if [ -z "${ANDROID_HOME:-}" ]; then
+  case "$(uname -s 2>/dev/null)" in
+    Darwin) _as="$HOME/Library/Android/sdk" ;;
+    *)      _as="$HOME/Android/Sdk" ;;
+  esac
+  [ -d "$_as" ] && export ANDROID_HOME="$_as"
+  unset _as
+fi
+if [ -n "${ANDROID_HOME:-}" ]; then
+  for d in \
+    "$ANDROID_HOME/cmdline-tools/latest/bin" \
+    "$ANDROID_HOME/platform-tools" \
+    "$ANDROID_HOME/emulator"; do
+    [ -d "$d" ] && case ":$PATH:" in *":$d:"*) ;; *) PATH="$d:$PATH" ;; esac
+  done
+  export PATH
+fi
+
 [ -f "$HOME/.zshenv.local" ] && . "$HOME/.zshenv.local"
