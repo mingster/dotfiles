@@ -75,7 +75,11 @@ report 'Claude skills links' skills_links "$HOME/.claude/skills"
 report 'Claude agent hooks' agent_hooks "$HOME/.claude/settings.json"
 report 'Cursor agent hooks' agent_hooks "$HOME/.cursor/hooks.json"
 report 'gh auth' gh auth status
-report 'orca CLI' command -v orca
+# orca CLI is macOS-only; skip the check on Linux to avoid a spurious MISSING on clean hosts.
+case "$(uname -s)" in
+  Darwin) report 'orca CLI' command -v orca ;;
+  *) printf 'INFO orca CLI: macOS-only, skipped on %s\n' "$(uname -s)" ;;
+esac
 for cli in claude grok agy; do
   report "$cli CLI" command -v "$cli"
 done

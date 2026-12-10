@@ -102,5 +102,99 @@ done
 # setup-orca.sh: orca CLI install is present for the agent team
 grep -q 'stablyai/orca' "$root/script/setup-orca.sh" && ok "setup-orca.sh: orca CLI install present" || bad "setup-orca.sh: missing orca CLI install"
 
+# setup-orca.sh: has a linux* case so it doesn't silently skip the branch on Linux
+grep -q 'linux\*)' "$root/script/setup-orca.sh" && ok "setup-orca.sh: linux* branch present" || bad "setup-orca.sh: missing linux* branch (clean Linux host falls through)"
+
+# setup-check.sh: orca CLI check is platform-aware (not an unconditional 'report ... orca')
+if grep -qE "^\s*report 'orca CLI'" "$root/script/setup-check.sh"; then
+  bad "setup-check.sh: unconditional 'report orca CLI' would fail on clean Linux hosts"
+else
+  ok "setup-check.sh: orca CLI check is platform-gated"
+fi
+
+# arch/system_setup.sh: workstation packages must be inside a DOTFILES_FULL block
+for item in 'starship' 'tmux' 'kitty' 'fzf' 'lazygit' 'install_java_dev' 'install_zed'; do
+  script="$root/arch/system_setup.sh"
+  if grep -q "$item" "$script"; then
+    if in_full_guard "$script" "$item"; then
+      ok "arch/system_setup.sh: '$item' is gated by DOTFILES_FULL"
+    else
+      bad "arch/system_setup.sh: '$item' is called outside DOTFILES_FULL"
+    fi
+  else
+    bad "arch/system_setup.sh: '$item' not found (removed instead of gated)"
+  fi
+done
+
+# arch/system_setup.sh: agent team packages remain in the default path
+for item in 'github-cli' 'shellcheck' 'jq' 'install_asdf' 'install_node' 'install_claude'; do
+  script="$root/arch/system_setup.sh"
+  grep -q "$item" "$script" || { bad "arch/system_setup.sh: agent tool '$item' missing from default path"; continue; }
+  if python3 -c "
+import sys
+lines = open(sys.argv[1]).read().split('\n')
+kw, depth, full_depth = sys.argv[2], 0, 0
+for line in lines:
+    s = line.strip()
+    if s.startswith('if '):
+        depth += 1
+        if 'DOTFILES_FULL' in s:
+            full_depth = depth
+    elif s.rstrip(';') == 'fi':
+        if full_depth == depth:
+            full_depth = 0
+        depth -= 1
+    if kw in s and not s.startswith('#') and full_depth == 0:
+        sys.exit(0)
+sys.exit(1)
+" "$script" "$item"; then
+    ok "arch/system_setup.sh: '$item' present in default path"
+  else
+    bad "arch/system_setup.sh: '$item' absent from default path (accidentally gated?)"
+  fi
+done
+
+# debian/system_setup.sh: workstation packages must be inside a DOTFILES_FULL block
+for item in 'starship' 'tmux' 'kitty' 'fzf' 'lazygit' 'install_java_dev' 'install_zed'; do
+  script="$root/debian/system_setup.sh"
+  if grep -q "$item" "$script"; then
+    if in_full_guard "$script" "$item"; then
+      ok "debian/system_setup.sh: '$item' is gated by DOTFILES_FULL"
+    else
+      bad "debian/system_setup.sh: '$item' is called outside DOTFILES_FULL"
+    fi
+  else
+    bad "debian/system_setup.sh: '$item' not found (removed instead of gated)"
+  fi
+done
+
+# debian/system_setup.sh: agent team packages remain in the default path
+for item in 'jq' 'shellcheck' 'install_asdf' 'install_node' 'install_claude'; do
+  script="$root/debian/system_setup.sh"
+  grep -q "$item" "$script" || { bad "debian/system_setup.sh: agent tool '$item' missing from default path"; continue; }
+  if python3 -c "
+import sys
+lines = open(sys.argv[1]).read().split('\n')
+kw, depth, full_depth = sys.argv[2], 0, 0
+for line in lines:
+    s = line.strip()
+    if s.startswith('if '):
+        depth += 1
+        if 'DOTFILES_FULL' in s:
+            full_depth = depth
+    elif s.rstrip(';') == 'fi':
+        if full_depth == depth:
+            full_depth = 0
+        depth -= 1
+    if kw in s and not s.startswith('#') and full_depth == 0:
+        sys.exit(0)
+sys.exit(1)
+" "$script" "$item"; then
+    ok "debian/system_setup.sh: '$item' present in default path"
+  else
+    bad "debian/system_setup.sh: '$item' absent from default path (accidentally gated?)"
+  fi
+done
+
 echo "slim-install: pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]
