@@ -96,7 +96,7 @@ sh install.sh
 
 要讓一個專案擁有自己的代理團隊，執行 `script/agent-team.sh project /path/to/project --project-name <name>`。其餘步驟請看[技術概覽](docs/technical-overview.md#adopt-the-team-in-a-project)（英文）。
 
-如需在代理主機上安裝 Android SDK（不安裝 Android Studio），執行選用的安裝腳本：
+如需在代理主機上安裝 Android SDK（不安裝 Android Studio），請先確認 asdf 已安裝（若尚未安裝，執行 `script/install_asdf.sh`），再執行選用的安裝腳本：
 
 ```bash
 bash ~/dotfiles/script/setup-android-sdk.sh

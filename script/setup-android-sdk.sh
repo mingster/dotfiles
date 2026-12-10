@@ -113,33 +113,29 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
   exit "$missing"
 fi
 
-# ── JDK install ───────────────────────────────────────────────────────────────
-if ! java_ok; then
-  echo "setup-android-sdk: installing JDK 21..."
-  case "$OS" in
-    Darwin)
-      brew install openjdk@21
-      JAVA_PREFIX="$(brew --prefix openjdk@21)"
-      export JAVA_HOME="$JAVA_PREFIX"
-      PATH="$JAVA_PREFIX/bin:$PATH"
-      export PATH
-      ;;
-    Linux)
-      if command -v apt-get >/dev/null 2>&1; then
-        sudo apt-get install -y openjdk-21-jdk
-      elif command -v pacman >/dev/null 2>&1; then
-        sudo pacman -S --noconfirm jdk21-openjdk
-      else
-        echo "setup-android-sdk: unsupported Linux package manager; install JDK 21 manually" >&2
-        exit 1
-      fi
-      ;;
-    *)
-      echo "setup-android-sdk: unsupported OS $OS; install JDK 21 manually" >&2
-      exit 1
-      ;;
-  esac
+# ── JDK install via asdf ──────────────────────────────────────────────────────
+if ! command -v asdf >/dev/null 2>&1; then
+  echo "setup-android-sdk: asdf not found; run script/install_asdf.sh first" >&2
+  exit 1
 fi
+
+asdf plugin list 2>/dev/null | grep -q '^java$' \
+  || asdf plugin add java https://github.com/halcyon/asdf-java.git
+
+asdf list java 2>/dev/null | tr -d ' *' | grep -qx 'openjdk-21' \
+  || asdf install java openjdk-21
+
+asdf set -u java openjdk-21
+
+if [ "$OS" = "Darwin" ]; then
+  grep -qF 'java_macos_integration_enable=yes' "$HOME/.asdfrc" 2>/dev/null \
+    || echo 'java_macos_integration_enable=yes' >> "$HOME/.asdfrc"
+fi
+
+JAVA_HOME="$(asdf where java)"
+export JAVA_HOME
+PATH="$JAVA_HOME/bin:$PATH"
+export PATH
 
 # ── Android cmdline-tools install ─────────────────────────────────────────────
 if [ ! -x "$SDKMANAGER" ]; then
