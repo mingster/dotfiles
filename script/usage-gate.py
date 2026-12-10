@@ -12,18 +12,19 @@ the worker stops at its first quota or sign-in error.
 automatic start is blocked by the daily cap; manual and coordinator starts never are, they
 get the note "pacing: prefer a lighter model".
 show [--json] includes the exact source and reading age; pick --role ROLE retains
-its existing flags. Builder roles (fullstack-dev and Light, owner 2026-11-29) walk
-Antigravity, then Claude, no Grok (owner 2026-12-03, until the 2026-12-07 go-live; --sensitive puts Claude first); every other
-role walks Claude, then Antigravity, then Grok grok-4.7, nothing after.
+its existing flags. Builder roles (fullstack-dev and Light) walk Claude, then Antigravity only when Claude
+is blocked, which reserves Antigravity quota for the coordinator (owner 2026-12-11, #2439). No Grok unless
+--bounded. elon walks Antigravity, then Claude; every other role walks Claude, then Antigravity, then Grok
+grok-4.7, nothing after.
 When all three are blocked, pick reports queue.
 pick --bounded (task-fit routing, owner 2026-12-05, #2372): a bounded fullstack-dev or Light unit takes Grok first
-when a Grok slot is free on a grok_hosts host, then Antigravity, then Claude. --sensitive and Strong units ignore it.
+when a Grok slot is free on a grok_hosts host, then Claude, then Antigravity. --sensitive and Strong units ignore it.
 pick --no-ui (same): a qa-sdet or reviewer pick for a PR with no UI file takes Copilot first when its gate allows,
 then the rest of the verifier order. Other roles ignore it.
 The verifier of a PR (qa-sdet, reviewer) comes from VERIFIERS, one table of builder family to
 ordered verifier families (owner 2026-11-21, #1305; ADR 0003, qa-sdet only; owner 2026-11-28, #2051: the cold reviewer
-has the same order): a Claude builder gets Antigravity, else
-Grok when a Grok slot is free, else Copilot (copilot.models), else a different Claude model; an Antigravity builder
+has the same order): a Claude builder gets Copilot (copilot.models), else
+Grok when a Grok slot is free, else Antigravity (#2439), else a different Claude model; an Antigravity builder
 gets Claude, then Grok only when Claude is blocked, then Copilot; a Grok builder gets Claude, then Copilot (owner 2026-12-02, #2300). A Grok verifier needs a free slot: no live grok worker, and the target host
 (pick --host, else any host) listed in grok_hosts of the fleet pull config when it has that key. Usage left
 is not compared. Strong roles other than qa-sdet never select Grok.
@@ -33,7 +34,7 @@ is live on this host (Orca worker state).
 A "pauses" entry in the config (provider, until YYYY-MM-DD, reason) makes check and pick
 treat that provider as blocked until the date.
 family --agent A --model M prints the model family from the one map ship.sh and
-fleet-watch share. When qa-sdet is asked to avoid claude and Antigravity and Grok are both
+fleet-watch share. When qa-sdet is asked to avoid claude and Copilot, Grok and Antigravity are all
 blocked, pick returns a different Claude model with same_family_fallback. Any other builder
 family with every verifier blocked queues (exit 3).
 Claude has no daily cap (owner 2026-11-21): its headroom is the weekly percent left against the
@@ -91,14 +92,15 @@ GROK_WEEKLY_MAX_LINE = 100
 GROK_WEEKLY_COOLDOWN = 7 * 86400  # the screen names no reset time, so the block covers a full week
 # Verifier table (#1305, ADR 0003): builder family -> verifier families, first allowed one wins.
 # A family not listed is never a verifier for that builder.
-# "gpt" comes last and only through Copilot (#2237): a Copilot reviewer runs when no earlier family has room.
+# "gpt" is only ever Copilot (#2237). A Claude builder takes it first and gemini last, which keeps
+# Antigravity quota for the coordinator (#2439).
 VERIFIERS = {
-    "claude": ("gemini", "grok", "gpt"),
+    "claude": ("gpt", "grok", "gemini"),
     "gemini": ("claude", "grok", "gpt"),
     "grok": ("claude", "gpt"),
 }
 # The cold reviewer (pr-review.sh) keeps its own table. Since 2026-11-28 (#2051) its Claude order matches VERIFIERS.
-REVIEWERS = {**VERIFIERS, "claude": ("gemini", "grok", "gpt")}
+REVIEWERS = {**VERIFIERS, "claude": ("gpt", "grok", "gemini")}
 
 
 def load_config():
@@ -1589,13 +1591,11 @@ def grok_entry(chain):
 
 
 def order_builder_chain(chain, sensitive=False, bounded=False):
-    """Antigravity, then Claude, no Grok builder (owner 2026-12-03, until the 2026-12-07 go-live); sensitive units put Claude first.
-    A bounded unit that is not sensitive puts Grok first (owner 2026-12-05, #2372)."""
+    """Claude, then Antigravity (owner 2026-12-11, #2439). No Grok builder, except that a bounded unit
+    that is not sensitive puts Grok first (owner 2026-12-05, #2372)."""
     claude = [entry for entry in chain if entry.get("provider") == "claude"]
     antigravity = [entry for entry in chain if entry.get("provider") == "antigravity"]
-    if sensitive:
-        return [*claude, *antigravity]
-    return [*([grok_entry(chain)] if bounded else []), *antigravity, *claude]
+    return [*([grok_entry(chain)] if bounded and not sensitive else []), *claude, *antigravity]
 
 
 def family(entry):
