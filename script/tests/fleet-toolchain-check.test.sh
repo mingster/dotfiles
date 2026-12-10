@@ -1037,7 +1037,9 @@ cat > "$intel_bin/brew" <<EOS
 echo "brew \$*" >> "$intel_log"
 f() { # <name> <bottle tag> <outdated> <installed count>
   inst='[]'; [ "\$4" = 0 ] || inst='[{}]'
-  printf '{"name":"%s","outdated":%s,"installed":%s,"bottle":{"stable":{"files":{"%s":{}}}}}' "\$1" "\$3" "\$inst" "\$2"
+  old=\$3
+  [ -z "\${FAKE_CURRENT:-}" ] || { old=false; inst='[{}]'; }
+  printf '{"name":"%s","outdated":%s,"installed":%s,"bottle":{"stable":{"files":{"%s":{}}}}}' "\$1" "\$old" "\$inst" "\$2"
 }
 case "\${1:-}" in
   deps) case "\$2" in git) printf 'okdep\ncurrentdep\n' ;; jq) echo sourcedep ;; esac ;;
@@ -1082,6 +1084,10 @@ check "x86_64 skips a formula whose outdated dependency has no bottle" "$(grep -
 check "x86_64 names the unbottled dependency" "$(grep -q 'jq: no ventura bottle for sourcedep' <<<"$intel_out"; echo $?)"
 check "x86_64 upgrade leaves installed dependents alone and does not refresh formulae mid check" \
   "$(grep -qx 'env dependents=1 auto=1 fake=unset' "$intel_log"; echo $?)"
+check "x86_64 refreshes formula data before it checks bottles" "$([ "$(grep -m1 -E '^brew (update|info)' "$intel_log")" = 'brew update' ]; echo $?)"
+intel_out=$(FAKE_CURRENT=1 intel_apply 13.7.8)
+check "x86_64 with nothing outdated upgrades nothing and prints no skip line" \
+  "$(! grep -q '^brew upgrade' "$intel_log" && ! grep -q 'not building from source' <<<"$intel_out"; echo $?)"
 intel_out=$(intel_apply 99.0)
 check "x86_64 on an unknown macOS upgrades nothing and says so" \
   "$(! grep -q '^brew upgrade' "$intel_log" && grep -q 'unknown macOS version' <<<"$intel_out"; echo $?)"

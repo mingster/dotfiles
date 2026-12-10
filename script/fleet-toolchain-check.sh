@@ -423,11 +423,15 @@ brew_get() { # <install|upgrade> <formula>
   checked=
   if deps=\$(brew deps "\$2" 2>/dev/null); then
     checked=\$(brew info --json=v2 --formula "\$2" \$deps 2>/dev/null | jq -r --arg tag "\$tag" --arg top "\$2" '
-      [.formulae[] | select(.name == \$top or .outdated or (.installed | length) == 0)
-        | select(.bottle.stable.files // {} | has(\$tag) or has("all") | not) | .name]
-      as \$bare | if (.formulae | length) == 0 then empty elif \$bare == [] then "ok" else \$bare | join(" ") end')
+      def stale: .outdated or (.installed | length) == 0;
+      [.formulae[] | select(.name == \$top or stale)
+        | select(.bottle.stable.files // {} | has(\$tag) or has("all") | not) | .name] as \$bare
+      | if (.formulae | length) == 0 then empty
+        elif any(.formulae[]; .name == \$top and (stale | not)) then "current"
+        elif \$bare == [] then "ok" else \$bare | join(" ") end')
   fi
   case "\$checked" in
+    current) ;;
     ok) try "brew \$1 \$2" env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew "\$1" "\$2" ;;
     '') echo "__brew_skipped__ \$2: could not check its bottles, not building from source" ;;
     *) echo "__brew_skipped__ \$2: no \$tag bottle for \$checked, not building from source" ;;
