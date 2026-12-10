@@ -196,5 +196,30 @@ assert_eq "play rules fail with --play-compliance" "$rc" 1
 assert_contains "flags play_banned_url_patterns" "$out" "[play_banned_url_patterns]"
 assert_contains "flags play_strings_parity" "$out" "[play_strings_parity]"
 
+# 7. Multi-bundle Localizable.strings parity (mismatch in bundle A not masked by clean bundle B)
+multi="$tmp/multi"
+mkdir -p "$multi/FeatureA/en.lproj" "$multi/FeatureA/ja.lproj" \
+         "$multi/FeatureB/en.lproj" "$multi/FeatureB/ja.lproj"
+printf '"a_key" = "A";\n"only_en" = "Only";\n' >"$multi/FeatureA/en.lproj/Localizable.strings"
+printf '"a_key" = "A";\n' >"$multi/FeatureA/ja.lproj/Localizable.strings"
+printf '"b_key" = "B";\n' >"$multi/FeatureB/en.lproj/Localizable.strings"
+printf '"b_key" = "B";\n' >"$multi/FeatureB/ja.lproj/Localizable.strings"
+
+out=$(bash "$checker" --root "$multi" --play-compliance 2>&1); rc=$?
+assert_eq "multi-bundle mismatch in FeatureA still fails" "$rc" 1
+assert_contains "flags FeatureA play_strings_parity" "$out" "FeatureA/ja.lproj/Localizable.strings"
+
+# 8. Unreadable Swift file fails with exit 2 instead of silently passing
+if [ "$(id -u)" -ne 0 ]; then
+  unreadable="$tmp/unreadable"
+  mkdir -p "$unreadable/Views"
+  printf 'import SwiftUI\n' >"$unreadable/Views/Secret.swift"
+  chmod 000 "$unreadable/Views/Secret.swift"
+  out=$(bash "$checker" --root "$unreadable" 2>&1); rc=$?
+  chmod 644 "$unreadable/Views/Secret.swift"
+  assert_eq "unreadable swift file exits 2" "$rc" 2
+  assert_contains "reports cannot read" "$out" "cannot read"
+fi
+
 echo "check-ios-ui-standards.test.sh: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

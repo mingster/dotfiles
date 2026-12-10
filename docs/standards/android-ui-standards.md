@@ -75,8 +75,8 @@ Supported flags:
 
 Adopt Layer B in each Android repository's Gradle build for compiler-backed AST and type-aware checks:
 
-```kotlin
-// gradle/libs.versions.toml
+```toml
+# gradle/libs.versions.toml
 [versions]
 composeLintChecks = "1.4.2"
 ktlintPlugin = "12.1.2"

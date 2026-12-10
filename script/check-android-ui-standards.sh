@@ -151,8 +151,27 @@ def matches_any_pattern(text, patterns):
     return False
 
 
+def read_text_strict(full, rel):
+    try:
+        with open(full, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError as exc:
+        print(f"check-android-ui-standards: cannot read {rel}: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+
+def strip_c_comments(text):
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text
+
+
 def iter_files():
-    for dirpath, dirnames, filenames in os.walk(root):
+    def on_walk_error(exc):
+        print(f"check-android-ui-standards: cannot traverse directory {exc.filename}: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=on_walk_error):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         for name in sorted(filenames):
             full = os.path.join(dirpath, name)
@@ -214,30 +233,22 @@ def extract_paren_block(lines, start_idx, col_start):
     return "".join(buf)
 
 
-strings_xml_files = {}
+strings_xml_groups = defaultdict(dict)
 
 for full, rel, name in iter_files():
     if play_compliance and banned_regexes and (name.endswith((".kt", ".xml", ".gradle", ".gradle.kts"))):
-        try:
-            with open(full, "r", encoding="utf-8", errors="replace") as f:
-                for idx, line in enumerate(f, 1):
-                    for raw_pat, cre in banned_regexes:
-                        if cre.search(line):
-                            add_violation(
-                                "play_banned_url_patterns",
-                                rel,
-                                idx,
-                                f"matched banned pattern '{raw_pat}'",
-                            )
-        except OSError:
-            pass
+        for idx, line in enumerate(read_text_strict(full, rel).splitlines(), 1):
+            for raw_pat, cre in banned_regexes:
+                if cre.search(line):
+                    add_violation(
+                        "play_banned_url_patterns",
+                        rel,
+                        idx,
+                        f"matched banned pattern '{raw_pat}'",
+                    )
 
     if play_compliance and name in ("build.gradle", "build.gradle.kts"):
-        try:
-            with open(full, "r", encoding="utf-8", errors="replace") as f:
-                gtext = f.read()
-        except OSError:
-            gtext = ""
+        gtext = strip_c_comments(read_text_strict(full, rel))
         if ANDROID_BLOCK_RE.search(gtext) and not LEGACY_PACKAGING_FALSE_RE.search(gtext):
             add_violation(
                 "play_16kb_packaging",
@@ -247,11 +258,7 @@ for full, rel, name in iter_files():
             )
 
     if play_compliance and name.endswith(".xml"):
-        try:
-            with open(full, "r", encoding="utf-8", errors="replace") as f:
-                xtext = f.read()
-        except OSError:
-            xtext = ""
+        xtext = read_text_strict(full, rel)
         if "<adaptive-icon" in xtext and "<monochrome" not in xtext:
             add_violation(
                 "play_monochrome_icon",
@@ -261,6 +268,7 @@ for full, rel, name in iter_files():
             )
         parent_dir = os.path.basename(os.path.dirname(full))
         if name == "strings.xml" and (parent_dir == "values" or parent_dir.startswith("values-")):
+            res_root = os.path.relpath(os.path.dirname(os.path.dirname(full)), root).replace(os.sep, "/")
             keys = set()
             try:
                 tree = ET.fromstring(xtext)
@@ -270,18 +278,15 @@ for full, rel, name in iter_files():
                     k = elem.attrib.get("name")
                     if k:
                         keys.add(k)
-            except ET.ParseError:
-                pass
-            strings_xml_files[parent_dir] = (rel, keys)
+            except ET.ParseError as exc:
+                print(f"check-android-ui-standards: malformed XML {rel}: {exc}", file=sys.stderr)
+                sys.exit(2)
+            strings_xml_groups[res_root][parent_dir] = (rel, keys)
 
     if not name.endswith(".kt"):
         continue
 
-    try:
-        with open(full, "r", encoding="utf-8", errors="replace") as f:
-            content = f.read()
-    except OSError:
-        continue
+    content = read_text_strict(full, rel)
 
     lines = content.splitlines()
     is_theme_file = matches_any_pattern(rel, cfg["theme_file_patterns"])
@@ -441,17 +446,20 @@ for full, rel, name in iter_files():
         if icon_button_depth is not None and brace_depth < icon_button_depth and close_b > 0:
             icon_button_depth = None
 
-if play_compliance and "values" in strings_xml_files and len(strings_xml_files) > 1:
-    _, base_keys = strings_xml_files["values"]
-    for folder, (rel, keys) in sorted(strings_xml_files.items()):
-        if folder == "values":
+if play_compliance:
+    for _, strings_xml_files in sorted(strings_xml_groups.items()):
+        if "values" not in strings_xml_files or len(strings_xml_files) <= 1:
             continue
-        missing = sorted(base_keys - keys)
-        extra = sorted(keys - base_keys)
-        for k in missing:
-            add_violation("play_strings_parity", rel, 1, f"missing string key '{k}' (present in values/strings.xml)")
-        for k in extra:
-            add_violation("play_strings_parity", rel, 1, f"extra string key '{k}' (absent from values/strings.xml)")
+        _, base_keys = strings_xml_files["values"]
+        for folder, (rel, keys) in sorted(strings_xml_files.items()):
+            if folder == "values":
+                continue
+            missing = sorted(base_keys - keys)
+            extra = sorted(keys - base_keys)
+            for k in missing:
+                add_violation("play_strings_parity", rel, 1, f"missing string key '{k}' (present in values/strings.xml)")
+            for k in extra:
+                add_violation("play_strings_parity", rel, 1, f"extra string key '{k}' (absent from values/strings.xml)")
 
 counts = defaultdict(int)
 for rule, _, _, _ in violations:

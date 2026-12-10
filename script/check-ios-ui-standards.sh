@@ -152,8 +152,21 @@ def matches_any_pattern(text, patterns):
     return False
 
 
+def read_text_strict(full, rel):
+    try:
+        with open(full, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError as exc:
+        print(f"check-ios-ui-standards: cannot read {rel}: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+
 def iter_files():
-    for dirpath, dirnames, filenames in os.walk(root):
+    def on_walk_error(exc):
+        print(f"check-ios-ui-standards: cannot traverse directory {exc.filename}: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=on_walk_error):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         for name in sorted(filenames):
             full = os.path.join(dirpath, name)
@@ -185,45 +198,34 @@ if play_compliance:
             print(f"check-ios-ui-standards: invalid regex in banned_url_patterns '{raw_pat}': {exc}", file=sys.stderr)
             sys.exit(2)
 
-lproj_strings = {}
+lproj_groups = defaultdict(dict)
 
 for full, rel, name in iter_files():
     if play_compliance and name == "Localizable.strings" and ".lproj/" in rel:
         locale_dir = os.path.basename(os.path.dirname(full))
+        bundle_root = os.path.relpath(os.path.dirname(os.path.dirname(full)), root).replace(os.sep, "/")
         keys = set()
-        try:
-            with open(full, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    m = STRINGS_KEY_RE.match(line)
-                    if m:
-                        keys.add(m.group(1))
-        except OSError:
-            pass
-        lproj_strings[locale_dir] = (rel, keys)
+        for line in read_text_strict(full, rel).splitlines():
+            m = STRINGS_KEY_RE.match(line)
+            if m:
+                keys.add(m.group(1))
+        lproj_groups[bundle_root][locale_dir] = (rel, keys)
 
     if play_compliance and banned_regexes and name.endswith((".swift", ".strings", ".plist")):
-        try:
-            with open(full, "r", encoding="utf-8", errors="replace") as f:
-                for idx, line in enumerate(f, 1):
-                    for raw_pat, cre in banned_regexes:
-                        if cre.search(line):
-                            add_violation(
-                                "play_banned_url_patterns",
-                                rel,
-                                idx,
-                                f"matched banned pattern '{raw_pat}'",
-                            )
-        except OSError:
-            pass
+        for idx, line in enumerate(read_text_strict(full, rel).splitlines(), 1):
+            for raw_pat, cre in banned_regexes:
+                if cre.search(line):
+                    add_violation(
+                        "play_banned_url_patterns",
+                        rel,
+                        idx,
+                        f"matched banned pattern '{raw_pat}'",
+                    )
 
     if not name.endswith(".swift"):
         continue
 
-    try:
-        with open(full, "r", encoding="utf-8", errors="replace") as f:
-            content = f.read()
-    except OSError:
-        continue
+    content = read_text_strict(full, rel)
 
     lines = content.splitlines()
     is_theme_file = matches_any_pattern(rel, cfg["theme_file_patterns"])
@@ -292,18 +294,21 @@ for full, rel, name in iter_files():
                 "touch-only gesture on tv profile without focus/moveCommand fallback",
             )
 
-if play_compliance and len(lproj_strings) > 1:
-    base_locale = "en.lproj" if "en.lproj" in lproj_strings else sorted(lproj_strings.keys())[0]
-    _, base_keys = lproj_strings[base_locale]
-    for loc, (rel, keys) in sorted(lproj_strings.items()):
-        if loc == base_locale:
+if play_compliance:
+    for _, lproj_strings in sorted(lproj_groups.items()):
+        if len(lproj_strings) <= 1:
             continue
-        missing = sorted(base_keys - keys)
-        extra = sorted(keys - base_keys)
-        for k in missing:
-            add_violation("play_strings_parity", rel, 1, f"missing key '{k}' (present in {base_locale})")
-        for k in extra:
-            add_violation("play_strings_parity", rel, 1, f"extra key '{k}' (absent from {base_locale})")
+        base_locale = "en.lproj" if "en.lproj" in lproj_strings else sorted(lproj_strings.keys())[0]
+        _, base_keys = lproj_strings[base_locale]
+        for loc, (rel, keys) in sorted(lproj_strings.items()):
+            if loc == base_locale:
+                continue
+            missing = sorted(base_keys - keys)
+            extra = sorted(keys - base_keys)
+            for k in missing:
+                add_violation("play_strings_parity", rel, 1, f"missing key '{k}' (present in {base_locale})")
+            for k in extra:
+                add_violation("play_strings_parity", rel, 1, f"extra key '{k}' (absent from {base_locale})")
 
 counts = defaultdict(int)
 for rule, _, _, _ in violations:

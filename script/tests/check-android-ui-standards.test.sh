@@ -249,5 +249,63 @@ assert_contains "flags play_monochrome_icon" "$out" "[play_monochrome_icon]"
 assert_contains "flags play_strings_parity" "$out" "[play_strings_parity]"
 assert_contains "flags play_banned_url_patterns" "$out" "[play_banned_url_patterns]"
 
+# 7. Commented-out useLegacyPackaging = false must NOT satisfy play_16kb_packaging
+commented="$tmp/commented"
+mkdir -p "$commented/app"
+cat >"$commented/app/build.gradle.kts" <<'EOF'
+android {
+    packaging {
+        jniLibs {
+            // useLegacyPackaging = false
+            /* useLegacyPackaging = false */
+        }
+    }
+}
+EOF
+out=$(bash "$checker" --root "$commented" --play-compliance 2>&1); rc=$?
+assert_eq "commented-out useLegacyPackaging still fails" "$rc" 1
+assert_contains "flags play_16kb_packaging on commented setting" "$out" "[play_16kb_packaging]"
+
+# 8. Multi-module strings.xml parity (mismatch in module-a not masked by clean module-b)
+multi="$tmp/multi"
+mkdir -p "$multi/module-a/src/main/res/values" "$multi/module-a/src/main/res/values-ja" \
+         "$multi/module-b/src/main/res/values" "$multi/module-b/src/main/res/values-ja"
+cat >"$multi/module-a/src/main/res/values/strings.xml" <<'EOF'
+<resources>
+    <string name="a_only">Only A</string>
+    <string name="missing_in_ja">Missing</string>
+</resources>
+EOF
+cat >"$multi/module-a/src/main/res/values-ja/strings.xml" <<'EOF'
+<resources>
+    <string name="a_only">A のみ</string>
+</resources>
+EOF
+cat >"$multi/module-b/src/main/res/values/strings.xml" <<'EOF'
+<resources>
+    <string name="b_ok">OK</string>
+</resources>
+EOF
+cat >"$multi/module-b/src/main/res/values-ja/strings.xml" <<'EOF'
+<resources>
+    <string name="b_ok">OK</string>
+</resources>
+EOF
+out=$(bash "$checker" --root "$multi" --play-compliance 2>&1); rc=$?
+assert_eq "multi-module mismatch in module-a still fails" "$rc" 1
+assert_contains "flags module-a play_strings_parity" "$out" "module-a/src/main/res/values-ja/strings.xml"
+
+# 9. Unreadable build.gradle.kts fails loudly with exit 2 instead of silently passing
+if [ "$(id -u)" -ne 0 ]; then
+  unreadable="$tmp/unreadable"
+  mkdir -p "$unreadable/app"
+  printf 'android { compileSdk = 35 }\n' >"$unreadable/app/build.gradle.kts"
+  chmod 000 "$unreadable/app/build.gradle.kts"
+  out=$(bash "$checker" --root "$unreadable" --play-compliance 2>&1); rc=$?
+  chmod 644 "$unreadable/app/build.gradle.kts"
+  assert_eq "unreadable gradle file exits 2" "$rc" 2
+  assert_contains "reports cannot read" "$out" "cannot read"
+fi
+
 echo "check-android-ui-standards.test.sh: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
