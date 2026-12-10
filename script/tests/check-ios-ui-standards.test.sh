@@ -270,6 +270,10 @@ let c = Color(
 SWIFT
 expect "evidence: hex literal on the next line" 1 ios_hardcoded_hex_color "$row"
 fresh; swift <<'SWIFT'
+let c = [Color("brand"), Color("#AABBCC")]
+SWIFT
+expect "evidence: hex literal after a named color on the same line" 1 ios_hardcoded_hex_color "$row"
+fresh; swift <<'SWIFT'
 // Color(hex: "#AABBCC")
 let a = "Color(hex: 1)"
 /* outer /* inner */ Color(hex: 2) */

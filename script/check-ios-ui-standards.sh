@@ -137,7 +137,7 @@ def check_swift(full, rel, name, profile, config, add):
     code, text = ui.views(ui.read_source(full, rel), "swift", rel)
     hex_arguments = ui.matches_by_line(HEX_ARGUMENT_RE, code)
     hex_strings = {
-        line for line, call in ui.matches_by_line(COLOR_STRING_RE, code).items()
+        ui.line_of(code, call.start()) for call in COLOR_STRING_RE.finditer(code)
         if HEX_LITERAL_RE.match(text, call.end())
     }
     is_theme_file = ui.matches_any(rel, config["theme_file_patterns"])
