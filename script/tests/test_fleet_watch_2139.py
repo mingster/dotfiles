@@ -55,7 +55,8 @@ class SimulatorMarker(unittest.TestCase):
                 'host_load_ceilings': {'lighthost': 12, 'simhost': 12},
                 'worker_placement': {'order': ['lighthost', 'simhost'], 'repos': {}},
             }))
-            env = dict(os.environ, FLEET_LOAD_SCRIPT=str(load), FLEET_WATCH_CONFIG=str(config))
+            env = dict(os.environ, FLEET_LOAD_SCRIPT=str(load), FLEET_WATCH_CONFIG=str(config),
+                       WORKER_PLACEMENT_COUNT_WORKERS='0')  # never read the real Orca on this host
             placement = str(Path(__file__).parent.parent / 'worker-placement.py')
             pick = subprocess.run(['python3', placement, 'pick', '--spec', spec_path, '--json'],
                                   capture_output=True, text=True, env=env, timeout=60)
