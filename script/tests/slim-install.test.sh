@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Tests that the default (no DOTFILES_FULL) install path excludes workstation-only tools.
+# Uses static analysis: verifies that each excluded keyword only appears inside DOTFILES_FULL blocks.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+pass=0; fail=0
+ok() { pass=$((pass+1)); echo "ok: $1"; }
+bad() { fail=$((fail+1)); echo "FAIL: $1"; }
+
+# in_full_guard FILE KEYWORD: exit 0 when every non-comment mention of KEYWORD is inside a DOTFILES_FULL block.
+in_full_guard() {
+  python3 -c "
+import sys
+lines = open(sys.argv[1]).read().split('\n')
+kw, depth, full_depth = sys.argv[2], 0, 0
+for line in lines:
+    s = line.strip()
+    if s.startswith('if '):
+        depth += 1
+        if 'DOTFILES_FULL' in s:
+            full_depth = depth
+    elif s.rstrip(';') == 'fi':
+        if full_depth == depth:
+            full_depth = 0
+        depth -= 1
+    if kw in s and not s.startswith('#') and full_depth == 0:
+        print('line:', line.rstrip(), file=sys.stderr)
+        sys.exit(1)
+sys.exit(0)
+" "$1" "$2"
+}
+
+# install.sh: desktop setup scripts must be inside a DOTFILES_FULL block
+for item in setup-claude-desktop setup-obsidian setup-vscode setup-zed; do
+  if grep -q "$item" "$root/install.sh"; then
+    if in_full_guard "$root/install.sh" "$item"; then
+      ok "install.sh: $item is gated by DOTFILES_FULL"
+    else
+      bad "install.sh: $item is called outside DOTFILES_FULL"
+    fi
+  else
+    bad "install.sh: $item not found (removed instead of gated)"
+  fi
+done
+
+# mac/system_setup.sh: workstation packages must be inside a DOTFILES_FULL block
+for item in 'install --cask kitty' 'lazygit' 'font-hack-nerd-font' 'install_java_dev' 'install_zed' 'install tmux' 'starship' 'mas '; do
+  script="$root/mac/system_setup.sh"
+  if grep -q "$item" "$script"; then
+    if in_full_guard "$script" "$item"; then
+      ok "mac/system_setup.sh: '$item' is gated by DOTFILES_FULL"
+    else
+      bad "mac/system_setup.sh: '$item' is called outside DOTFILES_FULL"
+    fi
+  else
+    bad "mac/system_setup.sh: '$item' not found (removed instead of gated)"
+  fi
+done
+
+# mac/system_setup.sh: agent team packages remain in the default path
+for item in 'jq' 'shellcheck' 'install_asdf' 'install_node' 'install_claude'; do
+  script="$root/mac/system_setup.sh"
+  grep -q "$item" "$script" || { bad "mac/system_setup.sh: agent tool '$item' missing from default path"; continue; }
+  # Must NOT be gated (i.e., appears outside DOTFILES_FULL)
+  if python3 -c "
+import sys
+lines = open(sys.argv[1]).read().split('\n')
+kw, depth, full_depth = sys.argv[2], 0, 0
+for line in lines:
+    s = line.strip()
+    if s.startswith('if '):
+        depth += 1
+        if 'DOTFILES_FULL' in s:
+            full_depth = depth
+    elif s.rstrip(';') == 'fi':
+        if full_depth == depth:
+            full_depth = 0
+        depth -= 1
+    if kw in s and not s.startswith('#') and full_depth == 0:
+        sys.exit(0)
+sys.exit(1)
+" "$script" "$item"; then
+    ok "mac/system_setup.sh: '$item' present in default path"
+  else
+    bad "mac/system_setup.sh: '$item' absent from default path (accidentally gated?)"
+  fi
+done
+
+# setup-cursor.sh: app install must be inside DOTFILES_FULL
+for item in 'brew install --cask cursor' 'cursor.com/install'; do
+  if grep -q "$item" "$root/script/setup-cursor.sh"; then
+    if in_full_guard "$root/script/setup-cursor.sh" "$item"; then
+      ok "setup-cursor.sh: '$item' is gated by DOTFILES_FULL"
+    else
+      bad "setup-cursor.sh: '$item' is called outside DOTFILES_FULL"
+    fi
+  else
+    bad "setup-cursor.sh: '$item' not found (removed instead of gated)"
+  fi
+done
+
+# setup-orca.sh: orca CLI install is present for the agent team
+grep -q 'stablyai/orca' "$root/script/setup-orca.sh" && ok "setup-orca.sh: orca CLI install present" || bad "setup-orca.sh: missing orca CLI install"
+
+echo "slim-install: pass=$pass fail=$fail"
+[ "$fail" -eq 0 ]

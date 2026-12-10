@@ -124,17 +124,20 @@ esac
 # Platform setup above supplies asdf/Node. Skip mode returned before any installs.
 bash "$DOTFILES_ROOT/script/install-agent-clis.sh" || exit 1
 
-# AI tooling and editor config (install app first if needed, then configure)
+# AI tooling and editor config (agent team, always)
 bash "$DOTFILES_ROOT/script/setup-claude-code.sh"
-bash "$DOTFILES_ROOT/script/setup-claude-desktop.sh"
 bash "$DOTFILES_ROOT/script/setup-cursor.sh"
 bash "$DOTFILES_ROOT/script/setup-orca.sh"
-bash "$DOTFILES_ROOT/script/setup-obsidian.sh"
-bash "$DOTFILES_ROOT/script/setup-vscode.sh"
 bash "$DOTFILES_ROOT/script/setup-antigravity.sh"
-bash "$DOTFILES_ROOT/script/setup-zed.sh"
 bash "$DOTFILES_ROOT/script/setup-grok.sh"
 bash "$DOTFILES_ROOT/script/setup-copilot.sh"
+# Full workstation extras (set DOTFILES_FULL=1 to include)
+if [ "${DOTFILES_FULL:-}" = "1" ]; then
+  bash "$DOTFILES_ROOT/script/setup-claude-desktop.sh"
+  bash "$DOTFILES_ROOT/script/setup-obsidian.sh"
+  bash "$DOTFILES_ROOT/script/setup-vscode.sh"
+  bash "$DOTFILES_ROOT/script/setup-zed.sh"
+fi
 
 case "$OSTYPE" in
   darwin*)
