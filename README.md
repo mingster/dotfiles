@@ -107,6 +107,7 @@ Pass `--help` for all options, including `--check` (read-only verification), `--
 ## Read more
 
 * [Technical overview](docs/technical-overview.md): setup options, fleet and load, team files, tools, engineering workflow, shared skills and the repository layout.
+* [iOS and iPadOS UI standards](docs/standards/ios-ui-standards.md) and [Android UI standards](docs/standards/android-ui-standards.md): shared SwiftUI and Jetpack Compose (mobile and TV) fail criteria, visual review gates (`Design Parity: PASS/FAIL`), Play Store compliance, and standalone ratcheting linters (`script/check-ios-ui-standards.sh`, `script/check-android-ui-standards.sh`).
 * [Fleet host setup guide](docs/agents/fleet-host-setup.md): automated CLI setup (`mac/install_mac_server.sh`), read-only host check (`script/check-fleet-host.sh`), and the human GUI checklist for macOS and Linux fleet machines.
 * [Agent team reference](docs/agents/team-reference.md): every role, rule, target and tool in full.
 * [Coordinator operations](docs/agents/coordinator-operations.md) and [Agent team architecture](docs/agents/agent-team-architecture.md): how the coordinator runs the team.
