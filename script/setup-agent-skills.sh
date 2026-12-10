@@ -175,3 +175,47 @@ if [ -f "$TEAM_SKILLS/orca-adapter/ORCA-ADAPTER.md" ]; then
     echo "agent-skills: linked $target -> $entry"
   done
 fi
+
+# Link tracked glob-scoped agent rules (.cursor/rules/*.mdc) into ~/.agents/rules
+# and (when ~/.cursor/rules is not already a directory symlink) into ~/.cursor/rules.
+RULES="$DOTFILES/.cursor/rules"
+if [ -d "$RULES" ]; then
+  rule_dsts=("$HOME/.agents/rules")
+  if [ ! -L "$HOME/.cursor/rules" ]; then
+    rule_dsts+=("$HOME/.cursor/rules")
+  fi
+  for dst in "${rule_dsts[@]}"; do
+    mkdir -p "$dst"
+    for target in "$dst"/*.mdc; do
+      [ -L "$target" ] && [ ! -e "$target" ] || continue
+      case "$(readlink "$target")" in
+        */.cursor/rules/*.mdc)
+          rm "$target"
+          echo "agent-skills: removed stale rule link $target"
+          ;;
+      esac
+    done
+  done
+  for entry in "$RULES"/*.mdc; do
+    [ -f "$entry" ] || continue
+    name=$(basename "$entry")
+    git -C "$DOTFILES" ls-files --error-unmatch -- ".cursor/rules/$name" >/dev/null 2>&1 || continue
+    for dst in "${rule_dsts[@]}"; do
+      target="$dst/$name"
+      if [ -L "$target" ] && [ "$(readlink "$target")" = "$entry" ]; then
+        continue
+      fi
+      if [ -e "$target" ] || [ -L "$target" ]; then
+        case "$(readlink "$target" 2>/dev/null || true)" in
+          */.cursor/rules/"$name") rm "$target" ;;
+          *)
+            echo "agent-skills: kept existing $target (not a dotfiles rule link)"
+            continue
+            ;;
+        esac
+      fi
+      ln -s "$entry" "$target"
+      echo "agent-skills: linked $target -> $entry"
+    done
+  done
+fi
