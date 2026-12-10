@@ -404,19 +404,45 @@ try() { # <label> <command...>: print the label and the last output line when th
     return 1
   fi
 }
-if command -v brew >/dev/null 2>&1; then
-  case "\$(jq --version 2>/dev/null)" in
-    *apple*) try "brew install jq" brew install jq ;;
+# On Intel, brew compiles any formula that has no bottle for this macOS (rustc did, for most of an hour). So install
+# or upgrade only when the formula, and each dependency brew would install or upgrade with it, has one.
+brew_get() { # <install|upgrade> <formula>
+  if [ "\$(uname -s)" != Darwin ] || [ "\$(uname -m)" != x86_64 ]; then
+    try "brew \$1 \$2" brew "\$1" "\$2"
+    return
+  fi
+  case "\$(sw_vers -productVersion 2>/dev/null)" in
+    11|11.*) tag=big_sur ;;
+    12|12.*) tag=monterey ;;
+    13|13.*) tag=ventura ;;
+    14|14.*) tag=sonoma ;;
+    15|15.*) tag=sequoia ;;
+    26|26.*) tag=tahoe ;;
+    *) echo "__brew_skipped__ \$2: unknown macOS version, not building from source"; return ;;
   esac
-  # On Intel, an unbottled formula compiles from source (rustc did, for most of an hour). Skip it.
+  checked=
+  if deps=\$(brew deps "\$2" 2>/dev/null); then
+    checked=\$(brew info --json=v2 --formula "\$2" \$deps 2>/dev/null | jq -r --arg tag "\$tag" --arg top "\$2" '
+      [.formulae[] | select(.name == \$top or .outdated or (.installed | length) == 0)
+        | select(.bottle.stable.files // {} | has(\$tag) or has("all") | not) | .name]
+      as \$bare | if (.formulae | length) == 0 then empty elif \$bare == [] then "ok" else \$bare | join(" ") end')
+  fi
+  case "\$checked" in
+    ok) try "brew \$1 \$2" env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew "\$1" "\$2" ;;
+    '') echo "__brew_skipped__ \$2: could not check its bottles, not building from source" ;;
+    *) echo "__brew_skipped__ \$2: no \$tag bottle for \$checked, not building from source" ;;
+  esac
+}
+if command -v brew >/dev/null 2>&1; then
+  # The Intel check reads formula data, so refresh it first and keep the upgrade from changing it.
   if [ "\$(uname -s)" = Darwin ] && [ "\$(uname -m)" = x86_64 ]; then
-    for formula in git gh jq shellcheck; do
-      if brew info --json=v2 "\$formula" 2>/dev/null | jq -e '[.formulae[0].bottle.stable.files // {} | keys[] | select(startswith("arm64_") | not) | select(contains("linux") | not)] | length > 0' >/dev/null; then
-        try "brew upgrade \$formula" env HOMEBREW_NO_BOTTLE_SOURCE_FALLBACK=1 brew upgrade "\$formula"
-      else
-        echo "__brew_skipped__ \$formula has no x86_64 bottle, not building from source"
-      fi
-    done
+    try "brew update" brew update
+  fi
+  case "\$(jq --version 2>/dev/null)" in
+    *apple*) brew_get install jq ;;
+  esac
+  if [ "\$(uname -s)" = Darwin ] && [ "\$(uname -m)" = x86_64 ]; then
+    for formula in git gh jq shellcheck; do brew_get upgrade "\$formula"; done
   else
     try "brew upgrade" brew upgrade git gh jq shellcheck
   fi

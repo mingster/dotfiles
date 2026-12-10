@@ -252,7 +252,7 @@ daily_extras() {
   if [ ! -x "$next_script" ]; then :
   elif [ "$limit" -lt 10 ]; then daily_say 'Skip next cache prune: round budget spent'
   else
-    next_out=$(run_limited "$limit" "$next_script" "$next_mode" 2>&1) || next_rc=$?
+    next_out=$(WRAP_UP_WORKSPACES_ROOT=${WRAP_UP_WORKSPACES_ROOT:-$HOME/orca/workspaces} run_limited "$limit" "$next_script" "$next_mode" 2>&1) || next_rc=$?
     while IFS= read -r f; do [ -z "$f" ] || daily_say "next: $f"; done <<< "$next_out"
     [ "$next_rc" -eq 0 ] || fail="${fail:+$fail, }wrap-up-fleet exit $next_rc"
   fi

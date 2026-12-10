@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Delete idle web/.next and marketing/.next under the Orca workspaces root.
-# A running next process skips every directory. Nothing else named .next is touched.
+# A running next process, or a process list that cannot be read, skips every directory. Nothing else named .next is touched.
 # Usage: wrap-up-fleet.sh [--dry-run|--apply] [root]
 #   --dry-run  list the directories (default)
 #   --apply    delete them
-#   root       directory to search (default: ~/orca/workspaces)
+#   root       directory to search (default: $WRAP_UP_NEXT_ROOT, then $WRAP_UP_WORKSPACES_ROOT, then ~/orca/workspaces)
 set -euo pipefail
 
 dry=1
-root=${WRAP_UP_NEXT_ROOT:-$HOME/orca/workspaces}
+root=${WRAP_UP_NEXT_ROOT:-${WRAP_UP_WORKSPACES_ROOT:-$HOME/orca/workspaces}}
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) sed -n '/^# Usage:/,/^[^#]/{/^#/s/^# \{0,1\}//p;}' "${BASH_SOURCE[0]}"; exit 0 ;;
@@ -20,29 +20,35 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# 0: a Next server or build is running. 1: none is. 2: the processes could not be listed.
+# Only the program, or the script that node or bun runs, counts. The word next in an argument does not.
 next_running() {
-  if [ -n "${WRAP_UP_NEXT_PS:-}" ]; then
-    "$WRAP_UP_NEXT_PS"
-    return
-  fi
-  # The names are split so this probe's own command line does not look like a next process.
-  ps -axww -o command= 2>/dev/null | awk '
-    BEGIN { found = 0; bin = "ne" "xt"; srv = "ne" "xt-server"; nest = "node" "_modules/" "next/" }
+  local list
+  list=$("${WRAP_UP_NEXT_PS:-ps}" -axww -o command= 2>/dev/null) || return 2
+  [ -n "$list" ] || return 2
+  awk '
+    function base(path) { sub(/.*\//, "", path); return path }
     {
-      for (i = 1; i <= NF; i++) {
-        base = $i
-        sub(/.*\//, "", base)
-        if (base == bin || base == srv || index($i, nest) > 0) found = 1
+      i = 1
+      if (base($1) ~ /^(node|nodejs|bun)$/) {
+        for (i = 2; i <= NF && ($i ~ /^-/ || $i == "run"); i++)
+          if ($i == "-r" || $i == "--require" || $i == "--import") i++
       }
+      if (base($1) ~ /^next-(server|router-worker|render-worker)/ || index($i, "node_modules/next/dist/") > 0) found = 1
+      # A bare next, or next with only options, is next dev.
+      if (base($i) == "next" && (i == NF || $(i + 1) ~ /^(-.*|dev|start|build)$/)) found = 1
     }
     END { exit(found ? 0 : 1) }
-  '
+  ' <<< "$list"
 }
 
-if next_running; then
-  echo "skip .next prune: a next process is running"
-  exit 0
-fi
+running=0
+next_running || running=$?
+case "$running" in
+  0) echo "skip .next prune: a next process is running"; exit 0 ;;
+  1) ;;
+  *) echo "skip .next prune: could not list processes"; exit 0 ;;
+esac
 [ -d "$root" ] || exit 0
 root_real=$(cd "$root" && pwd -P) || exit 0
 case "$root_real" in
@@ -68,9 +74,12 @@ while IFS= read -r dir; do
     echo "Remove next cache $cache_real"
     continue
   fi
-  chmod -R u+w "$cache_real" 2>/dev/null || true
-  rm -rf -- "$cache_real"
-  echo "Remove next cache $cache_real"
-  removed=$((removed + 1))
+  chmod -R u+rwX "$cache_real" 2>/dev/null || true
+  if rm -rf -- "$cache_real"; then
+    echo "Remove next cache $cache_real"
+    removed=$((removed + 1))
+  else
+    echo "Could not remove next cache $cache_real"
+  fi
 done < <(find "$root_real" \( -name node_modules -o -name .git \) -prune -o -type d \( -name web -o -name marketing \) -print)
 [ "$dry" -eq 1 ] || echo "next caches removed=$removed"

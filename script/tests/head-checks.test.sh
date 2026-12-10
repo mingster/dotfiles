@@ -406,8 +406,9 @@ esac
     ro=wt/'web'/'node_modules'/'.cache'/'head-checks-tsc'
     ro.mkdir(parents=True)
     (ro/'cache').write_text('stale\n')
-    os.chmod(ro, 0o500)
     os.chmod(ro/'cache', 0o400)
+    os.chmod(ro, 0o500)
+    locked=wt/'locked'; locked.mkdir(); (locked/'f').write_text('x\n'); os.chmod(locked, 0o000)
     order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
     healed=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1'},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
     if (healed.returncode==0 and comments.exists() and comments.read_text().startswith('Checks: PASS head='+orphan_head)
@@ -432,6 +433,17 @@ esac
     finally:
         sleeper.terminate(); sleeper.wait(timeout=5)
         os.chmod(held, 0o700)
+    # Without lsof nobody can tell whether the directory is held, so it stays.
+    shutil.rmtree(wt, ignore_errors=True)
+    wt.mkdir(); (wt/'stay').write_text('stay\n')
+    nolsof=root/'no-lsof.sh'
+    nolsof.write_text('command() { [ "$*" != "-v lsof" ] && builtin command "$@"; }\n')
+    order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
+    blind=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1','BASH_ENV':str(nolsof)},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
+    if (blind.returncode==1 and 'cannot replace unusable check worktree' in blind.stdout and (wt/'stay').is_file() and not comments.exists()):
+        passed+=1; print('ok   without lsof the _checks directory is not removed')
+    else:
+        failed+=1; print('FAIL no lsof',blind.returncode,blind.stdout,(wt/'stay').exists())
     other=root/'not-a-check-slot'; other.mkdir()
     (other/'keep').write_text('keep\n')
     shutil.rmtree(wt, ignore_errors=True)
