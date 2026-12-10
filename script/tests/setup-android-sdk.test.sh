@@ -121,6 +121,19 @@ chmod +x "$stubs/curl"
 cat > "$stubs/unzip" <<'SH'
 #!/usr/bin/env bash
 printf "unzip %s\n" "$*" >> "$LOG"
+# Create stub cmdline-tools structure so the Linux mv step succeeds.
+dest=""
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "-d" ] && dest="$arg"
+  prev="$arg"
+done
+if [ -n "$dest" ]; then
+  my_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  mkdir -p "$dest/cmdline-tools/bin"
+  cp "$my_dir/sdkmanager" "$dest/cmdline-tools/bin/sdkmanager"
+  cp "$my_dir/avdmanager" "$dest/cmdline-tools/bin/avdmanager"
+fi
 SH
 chmod +x "$stubs/unzip"
 
@@ -316,19 +329,48 @@ export HOME="$T/linux-home"
 unset ANDROID_HOME
 mkdir -p "$HOME"
 : > "$log"
-"$SCRIPT" --no-emulator > "$T/linux-out" 2>&1 || true   # fails at unzip/mv; that's expected
+rc=0; "$SCRIPT" --no-emulator > "$T/linux-out" 2>&1 || rc=$?
 grep -q 'curl.*commandlinetools-linux' "$log" \
   && check "Linux: uses linux cmdline-tools URL" ok \
   || { check "Linux: uses linux cmdline-tools URL" bad; cat "$log" >&2; }
 [ -d "$T/linux-home/Android/Sdk/cmdline-tools" ] \
   && check "Linux: defaults ANDROID_HOME to ~/Android/Sdk" ok \
   || check "Linux: defaults ANDROID_HOME to ~/Android/Sdk" bad
+[ "$rc" -eq 0 ] && check "Linux: script exits 0" ok \
+  || { check "Linux: script exits 0" bad; cat "$T/linux-out" >&2; }
 # Restore macOS arm64 uname
 cat > "$stubs/uname" <<'SH'
 #!/usr/bin/env bash
 case "$1" in -s) echo Darwin ;; -m) echo arm64 ;; *) echo Unknown ;; esac
 SH
 chmod +x "$stubs/uname"
+
+# ── 14. .zshenv: custom ANDROID_HOME in .zshenv.local wins over default ───────
+ZHOME="$T/zenv-home"
+CUSTOM_SDK="$T/custom-android-sdk"
+mkdir -p "$ZHOME" \
+  "$CUSTOM_SDK/cmdline-tools/latest/bin" \
+  "$CUSTOM_SDK/platform-tools" \
+  "$CUSTOM_SDK/emulator"
+# Default SDK also exists; the custom one must win.
+DEFAULT_SDK="$ZHOME/Library/Android/sdk"
+mkdir -p "$DEFAULT_SDK/cmdline-tools/latest/bin" \
+  "$DEFAULT_SDK/platform-tools" \
+  "$DEFAULT_SDK/emulator"
+printf 'export ANDROID_HOME="%s"\n' "$CUSTOM_SDK" > "$ZHOME/.zshenv.local"
+PATH_OUT=$(HOME="$ZHOME" bash -c "unset ANDROID_HOME; . '$ROOT/.zshenv'; echo \"\$PATH\"")
+echo "$PATH_OUT" | grep -q "$CUSTOM_SDK/platform-tools" \
+  && check ".zshenv local ANDROID_HOME: custom platform-tools in PATH" ok \
+  || check ".zshenv local ANDROID_HOME: custom platform-tools in PATH" bad
+echo "$PATH_OUT" | grep -q "$CUSTOM_SDK/cmdline-tools/latest/bin" \
+  && check ".zshenv local ANDROID_HOME: custom cmdline-tools in PATH" ok \
+  || check ".zshenv local ANDROID_HOME: custom cmdline-tools in PATH" bad
+echo "$PATH_OUT" | grep -q "$CUSTOM_SDK/emulator" \
+  && check ".zshenv local ANDROID_HOME: custom emulator in PATH" ok \
+  || check ".zshenv local ANDROID_HOME: custom emulator in PATH" bad
+echo "$PATH_OUT" | grep -q "$DEFAULT_SDK/platform-tools" \
+  && check ".zshenv local ANDROID_HOME: default platform-tools NOT in PATH" bad \
+  || check ".zshenv local ANDROID_HOME: default platform-tools NOT in PATH" ok
 
 # ── Summary ───────────────────────────────────────────────────────────────────
 echo ""

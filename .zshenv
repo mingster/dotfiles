@@ -15,7 +15,10 @@ if [ -z "${COLORTERM:-}" ]; then
   esac
 fi
 
+[ -f "$HOME/.zshenv.local" ] && . "$HOME/.zshenv.local"
+
 # Android SDK: set ANDROID_HOME and extend PATH only when the directory exists.
+# Placed after .zshenv.local so a custom ANDROID_HOME set there wins.
 # Zero effect on machines without Android SDK installed.
 if [ -z "${ANDROID_HOME:-}" ]; then
   case "$(uname -s 2>/dev/null)" in
@@ -34,5 +37,3 @@ if [ -n "${ANDROID_HOME:-}" ]; then
   done
   export PATH
 fi
-
-[ -f "$HOME/.zshenv.local" ] && . "$HOME/.zshenv.local"
