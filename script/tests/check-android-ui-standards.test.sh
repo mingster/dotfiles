@@ -499,6 +499,16 @@ useLegacyPackaging = false
 KTS
 v16 "operator on the next line"
 inside_jnilibs <<'KTS'
+useLegacyPackaging = false
+    != true
+KTS
+v16 "!= operator on the next line"
+inside_jnilibs <<'KTS'
+useLegacyPackaging = false
+    == false
+KTS
+v16 "== operator on the next line"
+inside_jnilibs <<'KTS'
 useLegacyPackaging.set(false)
 KTS
 v16 ".set(false)"
@@ -506,6 +516,60 @@ inside_jnilibs <<'KTS'
 if (legacy) useLegacyPackaging = false
 KTS
 v16 "conditional on one line"
+inside_jnilibs <<'KTS'
+useLegacyPackaging = false
+if (legacy) {
+    useLegacyPackaging = true
+}
+KTS
+v16 "false then if block override inside jniLibs"
+fresh; gradle <<'KTS'
+android {
+    packaging { jniLibs { useLegacyPackaging = false } }
+    if (legacy) {
+        packaging { jniLibs { useLegacyPackaging = true } }
+    }
+}
+KTS
+v16 "false then if block override wrapping packaging"
+fresh; groovy <<'GROOVY'
+android {
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging false
+            if (legacy) {
+                useLegacyPackaging true
+            }
+        }
+    }
+}
+GROOVY
+v16 "Groovy false then if block override" "app/build.gradle"
+inside_jnilibs <<'KTS'
+useLegacyPackaging = false
+if (a) {
+    keepDebugSymbols.add("*.so")
+} else {
+    useLegacyPackaging = true
+}
+KTS
+v16 "false then else block override"
+fresh; groovy <<'GROOVY'
+android {
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging false
+            if (legacy) useLegacyPackaging true
+        }
+    }
+}
+GROOVY
+v16 "Groovy false then one-line if override" "app/build.gradle"
+inside_jnilibs <<'KTS'
+useLegacyPackaging = false
+if (legacy) useLegacyPackaging.set(true)
+KTS
+v16 "Kotlin false then one-line if .set(true) override"
 fresh; gradle <<'KTS'
 android {
     if (release) {
@@ -724,6 +788,13 @@ for body in '{"android_global_scope": -1}' '{"android_global_scope": "3"}' '{"an
   fresh; printf '%s\n' "$body" >"$tmp/bad.json"
   expect "baseline: $body" 2 "" "" --baseline "$tmp/bad.json"
 done
+fresh; bad_base_dir="$tmp/baseline-as-dir"; mkdir -p "$bad_base_dir"
+expect "baseline: --write-baseline to a directory exits 2" 2 "" "" --baseline "$bad_base_dir" --write-baseline
+if ls "$tmp"/baseline-as-dir.tmp.* >/dev/null 2>&1; then
+  bad "baseline: temp file left behind after failed replace"
+else
+  ok "baseline: temp file removed after failed replace"
+fi
 
 # Evidence must be real code
 fresh; kotlin <<'KT'
@@ -796,6 +867,55 @@ fun a() {
 }
 KT
 expect "evidence: Text( with its string on the next line" 1 android_hardcoded_text "$main"
+fresh; kotlin <<'KT'
+@Composable
+fun Screen(onTap: () -> Unit) {
+    IconButton(onClick = onTap) { Icon(Icons.Default.Close, contentDescription = "Close") }
+    Icon(Icons.Default.Info, contentDescription = null)
+}
+KT
+expect "iconbutton: single-line IconButton does not taint later decorative Icon" 0
+fresh; kotlin <<'KT'
+@Composable
+fun Screen() {
+    IconButton(
+        onClick = {
+            doWork()
+        }
+    ) {
+        Icon(Icons.Default.Close, contentDescription = null)
+    }
+}
+KT
+expect "iconbutton: multi-line onClick lambda still catches null contentDescription in content block" 1 android_missing_content_description "$main"
+fresh; kotlin <<'KT'
+@Composable
+fun Screen(onTap: () -> Unit) {
+    IconButton(onClick = onTap, content = { Icon(Icons.Default.Close, contentDescription = null) })
+}
+KT
+expect "iconbutton: named content lambda catches null contentDescription" 1 android_missing_content_description "$main"
+fresh; kotlin <<'KT'
+@Composable
+fun Screen(onTap: () -> Unit) {
+    Row { IconButton(onClick = onTap) { Icon(Icons.Default.Close, contentDescription = "Close") }; Icon(Icons.Default.Info, contentDescription = null) }
+}
+KT
+expect "iconbutton: same-line IconButton does not taint following decorative Icon" 0
+fresh; kotlin <<'KT'
+@Composable
+fun Screen() {
+    Row { Text("1"); Text("Hardcoded") }
+}
+KT
+expect "multi-call: second Text on the same line is checked" 1 android_hardcoded_text "$main"
+fresh; kotlin <<'KT'
+@Composable
+fun Screen() {
+    Row { Icon(Icons.Default.Home, contentDescription = "Home"); Icon(Icons.Default.Close) }
+}
+KT
+expect "multi-call: second Icon on the same line is checked" 1 android_missing_content_description "$main"
 # A preview is skipped to the end of its own body, never further.
 for preview in '@Preview fun P() = Card()' $'@Preview\n@Composable\nfun P() = Card()' \
   $'@Preview(name = "a")\nfun P(): Unit =\n    Theme {\n        Card()\n    }' '@Preview fun P() { Card() }' \
@@ -849,6 +969,14 @@ fresh; kotlin <<'KT'
 }
 KT
 expect "preview: fun interface is not a preview function" 1 android_global_scope "$main"
+fresh; kotlin <<'KT'
+@Preview
+fun P() = Box(
+fun work() {
+    GlobalScope.launch {}
+}
+KT
+expect "preview: unclosed bracket in expression body skips nothing" 1 android_global_scope "$main"
 fresh; kotlin <<'KT'
 @Preview
 @Composable

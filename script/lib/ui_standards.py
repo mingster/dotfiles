@@ -332,6 +332,17 @@ def matches_by_line(regex, code):
     return found
 
 
+def all_matches_by_line(regex, code):
+    """{line number: [matches that start on it]} over the whole file."""
+    found = defaultdict(list)
+    line, counted = 1, 0
+    for match in regex.finditer(code):
+        line += code.count("\n", counted, match.start())
+        counted = match.start()
+        found[line].append(match)
+    return found
+
+
 def balanced_call(code, start, rel):
     """The text from start through the parenthesis that closes the first one after it."""
     depth = 0
@@ -445,6 +456,7 @@ def preview_lines(code, language):
 # --- Gradle ------------------------------------------------------------------
 
 _GRADLE_TOKEN = re.compile(r"(?P<name>[^\W\d]\w*(?:\s*\.\s*[^\W\d]\w*)*)|(?P<brace>[{}])")
+_CONTROL_BLOCKS = frozenset({"else", "try", "finally", "do"})
 _ASSIGN = re.compile(r"\s*\+?=(?!=)")
 _FALSE = {
     "kotlin": re.compile(r"[ \t\r]*=(?!=)\s*false\b"),
@@ -465,7 +477,7 @@ def _is_single_false(code, position, language):
     if not value or not _STATEMENT_END.match(code, value.end()):
         return False
     # An operator on the next line continues the expression.
-    return not code[value.end():].lstrip().startswith(("|", "&", ".", "?"))
+    return not code[value.end():].lstrip().startswith(("|", "&", ".", "?", "^", "==", "!="))
 
 
 def gradle_16kb(code, language, rel):
@@ -487,10 +499,12 @@ def gradle_16kb(code, language, rel):
         if brace == "{":
             head = ["?"]
             if (last_name and not code[last_name.end(): match.start()].strip()
-                    and _starts_statement(code, last_name.start())):
+                    and _starts_statement(code, last_name.start())
+                    and last_name.group() not in _CONTROL_BLOCKS):
                 head = re.split(r"\s*\.\s*", last_name.group())
             stack.append(head)
-            subject = subject or path()[0] == "android"
+            unwrapped = [part for part in path() if part != "?"]
+            subject = subject or (bool(unwrapped) and unwrapped[0] == "android")
         elif brace == "}":
             if not stack:
                 raise CannotVerify(f"unbalanced braces at {rel}:{line_of(code, match.start())}")
@@ -500,15 +514,21 @@ def gradle_16kb(code, language, rel):
             if code[match.end():].lstrip()[:1] == "{":
                 continue
             starts = _starts_statement(code, match.start())
-            if not starts and not _ASSIGN.match(code, match.end()):
-                continue
             full = path() + re.split(r"\s*\.\s*", match.group())
-            if full[0] != "android":
+            unwrapped = [part for part in full if part != "?"]
+            if not unwrapped or unwrapped[0] != "android":
+                continue
+            is_target = (
+                len(unwrapped) >= 4
+                and unwrapped[1] in ("packaging", "packagingOptions")
+                and unwrapped[2:4] == ["jniLibs", "useLegacyPackaging"]
+            )
+            if not is_target and not starts and not _ASSIGN.match(code, match.end()):
                 continue
             subject = True
-            if (len(full) >= 4 and full[1] in ("packaging", "packagingOptions")
-                    and full[2:4] == ["jniLibs", "useLegacyPackaging"]):
-                good = starts and len(full) == 4 and _is_single_false(code, match.end(), language)
+            if is_target:
+                exact = len(full) == 4 and full == unwrapped
+                good = exact and starts and _is_single_false(code, match.end(), language)
                 settings.append((good, line_of(code, match.start())))
     if stack:
         raise CannotVerify(f"unbalanced braces in {rel}: {len(stack)} block(s) never closed")
@@ -603,6 +623,10 @@ def write_baseline_file(path, counts):
             handle.write("\n")
         os.replace(temporary, path)
     except OSError as exc:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
         raise CannotVerify(f"cannot write baseline {path}: {exc.strerror}")
 
 

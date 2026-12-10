@@ -123,6 +123,7 @@ LITERAL_RE = re.compile(r'"""(.*?)"""|"((?:[^"\\\n]|\\.)*)"', re.S)
 LETTER_RE = re.compile(r"[A-Za-zÀ-ɏ぀-ヿ一-鿿]")
 ICON_CALL_RE = re.compile(r"\bIcon\s*\(")
 ICON_BUTTON_RE = re.compile(r"\bIconButton\s*\(")
+BRACE_RE = re.compile(r"[{}]")
 DESCRIPTION_RE = re.compile(r"\bcontentDescription\b")
 NULL_DESCRIPTION_RE = re.compile(r"\bcontentDescription\s*=\s*null\b")
 TOUCH_SIZE_RE = re.compile(
@@ -143,23 +144,48 @@ TV_TOUCH_GESTURE_RE = re.compile(
 TV_DPAD_FALLBACK_RE = re.compile(r"\b(?:onKeyEvent|onPreviewKeyEvent|KeyEvent)\b")
 
 
+def icon_button_spans(code, previews, rel):
+    spans = []
+    for match in ICON_BUTTON_RE.finditer(code):
+        if ui.line_of(code, match.start()) in previews:
+            continue
+        call_end = match.start() + len(ui.balanced_call(code, match.start(), rel))
+        after = call_end
+        while after < len(code) and code[after].isspace():
+            after += 1
+        if code[after : after + 1] == "{":
+            depth = 0
+            end = None
+            for brace in BRACE_RE.finditer(code, after):
+                depth += 1 if brace.group() == "{" else -1
+                if depth == 0:
+                    end = brace.end()
+                    break
+            if end is None:
+                raise ui.CannotVerify(f"unbalanced braces at {rel}:{ui.line_of(code, after)}")
+        else:
+            end = call_end
+        spans.append((match.start(), end))
+    return spans
+
+
 def check_kotlin(full, rel, profile, config, add):
     code, text = ui.views(ui.read_source(full, rel), "kotlin", rel)
     lines = code.split("\n")
     offsets = [0]
     for line in lines:
         offsets.append(offsets[-1] + len(line) + 1)
-    text_calls = ui.matches_by_line(TEXT_CALL_RE, code)
+    text_calls = ui.all_matches_by_line(TEXT_CALL_RE, code)
     colors = ui.matches_by_line(HEX_COLOR_RE, code)
-    icon_calls = ui.matches_by_line(ICON_CALL_RE, code)
+    icon_calls = ui.all_matches_by_line(ICON_CALL_RE, code)
     is_theme_file = ui.matches_any(rel, config["theme_file_patterns"])
     has_dpad_fallback = bool(TV_DPAD_FALLBACK_RE.search(code))
 
     previews = ui.preview_lines(code, "kotlin")
+    ib_spans = icon_button_spans(code, previews, rel)
     brace_depth = 0
     paren_depth = 0
     modal_stack = []
-    icon_button_depth = None
 
     for idx, line in enumerate(lines, 1):
         if idx in previews:
@@ -170,24 +196,19 @@ def check_kotlin(full, rel, profile, config, add):
         open_p = line.count("(")
         close_p = line.count(")")
 
-        if ICON_BUTTON_RE.search(line):
-            icon_button_depth = brace_depth + open_b - close_b
-            if open_b == 0:
-                icon_button_depth = brace_depth + 1
-
         if not is_theme_file and idx in colors:
             add("android_hardcoded_color", rel, idx, "hardcoded Color(0x...) outside theme/token file")
 
-        if idx in text_calls:
-            literal = LITERAL_RE.match(text, text_calls[idx].end())
+        for match in text_calls.get(idx, ()):
+            literal = LITERAL_RE.match(text, match.end())
             if literal and LETTER_RE.search(literal.group(1) or literal.group(2) or ""):
                 add("android_hardcoded_text", rel, idx, "hardcoded visible string in Text(...); use stringResource()")
 
-        if idx in icon_calls:
-            block = ui.balanced_call(code, icon_calls[idx].start(), rel)
+        for match in icon_calls.get(idx, ()):
+            block = ui.balanced_call(code, match.start(), rel)
             if not DESCRIPTION_RE.search(block):
                 add("android_missing_content_description", rel, idx, "Icon(...) missing contentDescription parameter")
-            elif icon_button_depth is not None and NULL_DESCRIPTION_RE.search(block):
+            elif any(start <= match.start() < end for start, end in ib_spans) and NULL_DESCRIPTION_RE.search(block):
                 add("android_missing_content_description", rel, idx, "IconButton action Icon(...) has contentDescription = null")
 
         tsm = TOUCH_SIZE_RE.search(line)
@@ -234,8 +255,6 @@ def check_kotlin(full, rel, profile, config, add):
             and (close_p > 0 or close_b > 0)
         ):
             modal_stack.pop()
-        if icon_button_depth is not None and brace_depth < icon_button_depth and close_b > 0:
-            icon_button_depth = None
 
 
 def check_strings_parity(strings_files, add):
