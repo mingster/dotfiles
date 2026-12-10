@@ -4,6 +4,8 @@
 # repos, fake orca, gh, df, lsof, ps; never the real HOME. Call counts are checked, never wall time.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
+# shellcheck source=script/tests/lib/asdf-pin.sh
+. "$root/script/tests/lib/asdf-pin.sh"
 tmp=$(mktemp -d)
 tmp=$(cd "$tmp" && pwd -P)
 # A detached weekly cache cleanup from the last round can still write here, so a failed remove is retried, never fatal.

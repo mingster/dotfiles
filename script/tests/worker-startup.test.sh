@@ -2,6 +2,8 @@
 # Tests for worker-startup.sh: host-check (pull, pins, conditional bun install) and --run delegation.
 # Red-green: failure modes and orca stubs before the happy path.
 here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=lib/asdf-pin.sh
+. "$here/lib/asdf-pin.sh"
 # shellcheck source=lib/worker-startup-stubs.sh
 . "$here/lib/worker-startup-stubs.sh"
 export FLEET_WATCH_LOG_PATH

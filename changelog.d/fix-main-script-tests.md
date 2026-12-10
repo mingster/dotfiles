@@ -1,0 +1,1 @@
+Fix three repo lint checks that failed on any CI run touching install.sh: asdf-pin-coverage (6 test files now source lib/asdf-pin.sh), git-identity-exports (prune-merged-branches.test.sh now uses lib/git-identity.sh instead of GIT_AUTHOR_*/GIT_COMMITTER_* exports), and no-hardcoded-interpreter (brief-lint.sh drops the /opt/homebrew and /usr/bin python3 fallbacks).

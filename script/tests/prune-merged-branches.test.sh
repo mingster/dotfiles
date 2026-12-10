@@ -2,17 +2,20 @@
 # #2406: git only branch prune for a host with no Orca. Temp repos and a fake gh; no network.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
+# shellcheck source=script/tests/lib/asdf-pin.sh
+. "$root/script/tests/lib/asdf-pin.sh"
+# shellcheck source=script/tests/lib/git-identity.sh
+. "$root/script/tests/lib/git-identity.sh"
 script="$root/script/prune-merged-branches.sh"
 tmp=$(mktemp -d); tmp=$(cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
+use_test_git_identity "$tmp"
 passed=0; failed=0
 check() { if "${@:2}"; then echo "ok: $1"; passed=$((passed+1)); else echo "FAIL: $1"; failed=$((failed+1)); sed 's/^/  | /' "$tmp/out"; fi; }
 has() { grep -qF -- "$1" "$tmp/out"; }
 branch() { git -C "$repo" show-ref --verify --quiet "refs/heads/$1"; }
 gone() { ! branch "$1"; }
 
-export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
-export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 mkdir -p "$tmp/bin"
 # Fake gh: "<branch> <sha>" lines in $FAKE_MERGED are the merged PR heads.
 cat > "$tmp/bin/gh" <<'FAKE'

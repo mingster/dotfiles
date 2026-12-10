@@ -3,6 +3,8 @@
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=lib/asdf-pin.sh
+. "$here/lib/asdf-pin.sh"
 lint="$here/../brief-lint.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
