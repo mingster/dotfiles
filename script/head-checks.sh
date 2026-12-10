@@ -76,10 +76,10 @@ checks_slot_path() {
     *) return 1 ;;
   esac
 }
-# True when some other process has the directory open. No lsof means we cannot see a holder.
+# True when some other process has the directory open. No lsof means we cannot tell, so it counts as held.
 check_dir_held() {
   local dir=$1 pid
-  command -v lsof >/dev/null 2>&1 || return 1
+  command -v lsof >/dev/null 2>&1 || return 0
   while IFS= read -r pid; do
     [ -n "$pid" ] && [ "$pid" != "$$" ] && return 0
   done < <(lsof -t +D "$dir" 2>/dev/null || true)
@@ -437,7 +437,7 @@ else
     fi
     if ! git -C "$repo" worktree remove --force "$worktree" >/dev/null 2>&1; then
       if [ ! -e "$worktree/.git" ] || orphan_check_worktree "$worktree"; then
-        chmod -R u+w "$worktree" 2>/dev/null || true
+        chmod -R u+rwX "$worktree" 2>/dev/null || true
         rm -rf "$worktree" || true
       fi
       if [ -e "$worktree" ] || [ -L "$worktree" ]; then

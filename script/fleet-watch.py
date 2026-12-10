@@ -10265,7 +10265,12 @@ def tier0_ship_pending(config, state, repo, pr_row):
 def tier0_auto_ship_on(config, repo):
     """True when the issue scan auto-ships PRs of this repo."""
     scan = config.get('issue_scan') or {}
-    return bool(scan.get('enabled')) and repo in (scan.get('pr_repos') or scan.get('repos') or [])
+    return scan_handles_prs(scan) and repo in (scan.get('pr_repos') or scan.get('repos') or [])
+
+
+def scan_handles_prs(scan):
+    """True when the issue scan checks and ships PRs: enabled, or drained by an explicit false. A missing key is off."""
+    return bool(scan.get('enabled')) or scan.get('enabled') is False
 
 
 def auto_ship_pending(config, state, repo, pr_row):
@@ -11412,9 +11417,9 @@ def _issue_scan_pass(
     deferred = [] if deferred is None else deferred
     babysit_owned = set(babysit_repos or ())
     scan = config.get('issue_scan') or {}
-    # A missing enabled key still stops the pass. Explicit false only stops new issue starts.
-    explicit_off = isinstance(config.get('issue_scan'), dict) and scan.get('enabled', True) is False
-    if not scan.get('enabled') and not explicit_off:
+    # Explicit false only stops new issue starts.
+    explicit_off = scan.get('enabled') is False
+    if not scan_handles_prs(scan):
         note_scan_stop(state, now, 'issue_scan_off')
         return notices, ['issue_scan_off']
     if explicit_off and not (scan.get('pr_repos') or scan.get('repos')):

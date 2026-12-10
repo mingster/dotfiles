@@ -270,6 +270,16 @@ check 'a cleaner timeout does not fail the round' bash -c 'last_round "$1" | gre
 check 'a cleaner timeout leaves no failure streak' test ! -s "$tmp/state/wrap-up-daily.failures"
 check 'a cleaner timeout is named in the round line' bash -c 'last_round "$1" | grep -Fq "bun pm cache rm timed out"' _ "$tmp/round.log"
 
+# #2435: the daily round hands its workspaces root to the next cache prune.
+rm -f "$tmp/state/wrap-up-daily.failures"
+mkdir -p "$tmp/workspaces/proj/web/.next" "$HOME/orca/workspaces/proj/web/.next"
+printf '#!/usr/bin/env bash\necho /sbin/launchd\n' > "$tmp/next-ps"; chmod +x "$tmp/next-ps"
+env -u WRAP_UP_NEXT_ROOT WRAP_UP_NEXT_PS="$tmp/next-ps" bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1 || true
+check 'the daily round prunes web/.next under WRAP_UP_WORKSPACES_ROOT' gone "$tmp/workspaces/proj/web/.next"
+check 'and leaves the default workspaces root alone' present "$HOME/orca/workspaces/proj/web/.next"
+check 'and logs it in the round detail' detail_has "next: Remove next cache $tmp/workspaces/proj/web/.next"
+rm -rf "$HOME/orca/workspaces/proj"
+
 # #1726: board-clean timing out is reported in the round line, never silent, and does not fail the repo round. The board steps
 # keep their share of the round: the repos get the round limit less the reserve.
 rm -f "$tmp/state/wrap-up-daily.failures"

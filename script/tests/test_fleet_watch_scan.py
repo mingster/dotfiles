@@ -472,6 +472,29 @@ class IssueScanPass(unittest.TestCase):
         self.assertTrue(any('ship.sh' in ' '.join(cmd) for cmd in starts), starts)
         self.assertFalse(any('--spec' in cmd and 'issue' in ' '.join(cmd) for cmd in starts), starts)
 
+    def test_a_drain_keeps_tier_0_and_small_prs_waiting_for_the_auto_ship(self):
+        from test_fleet_watch_1730 import PICK, SMALL_CODE, TEST_FILES, pr as tier_pr, scan_config
+        from test_fleet_watch_1730 import REPO as TIER_REPO
+        small = tier_pr(2, SMALL_CODE)
+        small['body'] += '\nCloses #5'  # the size comes from the closing issue's labels
+        starts = []
+        sized = patch.object(fw, 'issue_label_names_or_none', return_value=['size:S'])
+        with tempfile.TemporaryDirectory() as root, sized:
+            config = scan_config(root)
+            config['issue_scan']['enabled'] = False
+            self.assertTrue(fw.tier0_auto_ship_on(config, TIER_REPO))
+            _n, lines, _log = fw.babysit_pass(
+                config, {}, [], pr_fetch=lambda _r: [tier_pr(1, TEST_FILES), small],
+                start_worker=lambda cmd: (starts.append(cmd), fw.BabysitStartResult(0))[1],
+                pick=PICK, owner_check=lambda _pr, **_kw: None,
+            )
+        self.assertEqual(starts, [], lines)
+        self.assertTrue(any('tier0-ship' in line for line in lines), lines)
+        self.assertTrue(any('skip' in line and 'size-s' in line for line in lines), lines)
+
+    def test_a_scan_with_no_enabled_key_does_not_auto_ship(self):
+        self.assertFalse(fw.tier0_auto_ship_on({'issue_scan': {'repos': [REPO]}}, REPO))
+
     def test_no_config_starts_nothing(self):
         notices, log = fw.issue_scan_pass({}, {}, NOW, [])
         self.assertEqual(notices, [])
