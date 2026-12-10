@@ -3,7 +3,7 @@
 Read this before changing how a host installs or cleans node, bun, npm or Playwright: `script/lib/node-modules-store.sh`,
 the install step of `script/worktree-setup.sh`, `script/worker-startup.sh`, `script/remote-heavy.sh`,
 `script/prune-node-versions.sh`, `script/weekly-cache-clean.sh`, `script/prune-merged-branches.sh`,
-`script/install-agent-clis.sh` or `script/fleet-toolchain-check.sh`, or before
+`script/install-agent-clis.sh`, `script/fleet-toolchain-check.sh` or `script/lib/orca-daemon.sh`, or before
 cleaning a host's store. For full machine setup (never sleep settings, macOS GUI permissions, sign-ins, and `script/check-fleet-host.sh`), see [Fleet host setup guide](fleet-host-setup.md).
 
 ## Where software goes
@@ -47,6 +47,64 @@ the same title stops a duplicate. Alerts never change the exit code.
 The size scan reads every file of the store and of real folders, so it takes minutes on a host over 40 GB.
 `toolchain-probe.sh` does it only when `FLEET_DRIFT=1`, which `fleet-toolchain-check.sh` sets only with `--drift`;
 `session-sync.sh` and `elon-startup.sh` run without it, because any output at startup counts as a problem.
+
+## Orca daemon hygiene
+
+Orca keeps its terminal daemons running after the app quits. After an upgrade the old `orca-terminal-host` can stay alive,
+and programs started under it lose access to the local network. Old launchd jobs, `daemon-v*` files and version folders
+also pile up (#2430). All reading, pruning and stopping lives in `script/lib/orca-daemon.sh`.
+
+One rule governs it:
+
+| What we know about an item | What happens |
+| --- | --- |
+| Live (a valid reading shows something using it) | It is kept |
+| Dead (a valid reading proves nothing uses it) | It is reported, and deleted when pruning |
+| Unknown (a reading failed, is missing or is incomplete) | A named failure, nothing on that host is deleted, non zero exit |
+
+A reading is the full process list, plus `launchctl list` on macOS, or `~/.orca-remote/orcad-active.json` on Linux.
+
+### What the check reports
+
+`bash script/fleet-toolchain-check.sh` prints these per host and nothing for a clean host:
+
+| Line | Meaning |
+| --- | --- |
+| `orca_probe_error <what failed>` | The host could not be read. The check fails |
+| `orca_daemon_mismatch <pty host folder> <Orca Agents folder or none> <pid>` | An old terminal host is still running. See the manual steps below |
+| `orca_stale_launchd <label>` | An unloaded launchd job for a version nothing runs |
+| `orca_stale_daemon_file <name>` | A `daemon-v<N>.*` file for a version nothing runs |
+| `orca_unused_terminal_host <folder>` | A macOS version folder no process uses, unchanged for over an hour |
+| `orca_unused_orcad <folder>` | A Linux release no process uses that is neither `active` nor `previous` |
+
+`bash script/check-fleet-host.sh` reads only. It fails on a probe error, a mismatch or a stale launchd job.
+
+### Pruning
+
+`bash script/fleet-toolchain-check.sh --prune-orca-stale` deletes exactly what the report names, on every host. `--apply`
+does the same as its last step. An item is printed as pruned only after a fresh reading shows it gone. The first failure
+stops pruning on that host.
+
+On macOS nothing counts as stale unless an `Orca Agents` daemon is running, so the prune says it was skipped. That is
+normal right after an upgrade, before the new daemon starts. The next run cleans up.
+
+### Idle upgrades on macOS
+
+`--apply` upgrades Orca only when no agent is running and every Orca terminal sits at a bare shell prompt. Anything else
+running in a terminal skips the upgrade and is named. On an idle host it quits Orca, sends SIGTERM to the old daemons,
+and replaces the app only after a fresh reading shows them gone. If one survives, the old Orca is reopened and the
+upgrade is reported as failed with the PID. Nothing is ever sent SIGKILL.
+
+### Manual steps for a mismatch
+
+Quitting and reopening Orca does not clear an old terminal host, and `--apply` does nothing when no upgrade is due.
+When no agent or terminal is in use on that host:
+
+1. Quit Orca.
+2. Run `kill <pid>` with the PID from the report. This ends every terminal that daemon holds.
+3. Reopen Orca.
+
+If a daemon ignores that signal, look at it before doing anything stronger.
 
 ## Weekly cache cleanup
 

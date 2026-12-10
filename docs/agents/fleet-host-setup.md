@@ -132,4 +132,14 @@ To verify LAN reachability to a coordinator or database port, pass one or more `
 bash script/check-fleet-host.sh --probe-tcp <lan-host>:<port>
 ```
 
-The script exits `0` when all checks pass and non zero if any required setting, Spotlight exclusion, CLI, `slots.conf`, or TCP probe fails. For software storage and cleanup policies on fleet hosts, see [Fleet software installs](fleet-install.md).
+The script exits `0` when all checks pass and non zero if any required setting, Spotlight exclusion, CLI, `slots.conf`, Orca daemon check, or TCP probe fails. For software storage and cleanup policies on fleet hosts, see [Fleet software installs](fleet-install.md).
+
+### Orca daemon check
+
+`FAIL orca-daemon` means one of three things:
+
+1. `orca_probe_error`: the processes, launchd jobs or release file could not be read, so nothing is known about the host. Fix what the line names. A missing `launchctl` on macOS is one such error.
+2. `orca_daemon_mismatch`: an old `orca-terminal-host` is still running, and programs under it can lose local network access. Quitting and reopening Orca does not clear it. When no agent or terminal is in use, quit Orca, run `kill <pid>` with the PID shown, then reopen Orca.
+3. `orca_stale_launchd`: a leftover launchd job. Run `bash script/fleet-toolchain-check.sh --prune-orca-stale`.
+
+Every item is either live (kept), dead (reported and pruned) or unknown (nothing deleted). Details: [Orca daemon hygiene](fleet-install.md#orca-daemon-hygiene).

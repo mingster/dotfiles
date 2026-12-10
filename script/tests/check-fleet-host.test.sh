@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Hermetic tests for script/check-fleet-host.sh (no sudo, no real pmset/systemctl).
+# Also covers its Orca daemon check, from lib/orca-daemon.sh (#2430).
 # shellcheck source=script/tests/lib/asdf-pin.sh
 . "$(cd "$(dirname "$0")" && pwd)/lib/asdf-pin.sh"
 set -uo pipefail
@@ -14,6 +15,14 @@ pass=0
 fail=0
 ok() { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; }
+
+# The Orca daemon check never reads the real processes, launchd or Orca folders here.
+mkdir -p "$TMP/safe-bin"
+printf '#!/usr/bin/env bash\necho "    1     0 /sbin/launchd"\n' >"$TMP/safe-bin/ps"
+printf '#!/usr/bin/env bash\necho "PID Status Label"\n' >"$TMP/safe-bin/launchctl"
+chmod +x "$TMP/safe-bin"/*
+export FLEET_CHECK_PS_CMD="$TMP/safe-bin/ps" FLEET_CHECK_LAUNCHCTL_CMD="$TMP/safe-bin/launchctl"
+export FLEET_ORCA_SUPPORT_DIR="$TMP/orca-support" FLEET_ORCA_REMOTE_DIR="$TMP/orca-remote"
 
 if [ ! -x "$SCRIPT" ]; then
   bad "script/check-fleet-host.sh exists and is executable"
@@ -210,6 +219,80 @@ if [ "$rc" -ne 0 ] && grep -q 'FAIL tcp 127.0.0.1:9999' <<<"$out"; then
   ok "--probe-tcp fails for unreachable target"
 else
   bad "--probe-tcp fails for unreachable target (rc=$rc, out=$out)"
+fi
+
+# 10. Orca daemon check: PASS on a clean host, FAIL with a named reason when a reading fails
+T_ORCA="$TMP/orca"
+make_stub_env "$T_ORCA"
+cp "$T_MAC/bin/pmset" "$T_ORCA/bin/pmset"
+S="$T_ORCA/support"
+D="$S/daemon-host/macos"
+mkdir -p "$S/daemon" "$D/terminal-host-live" "$D/terminal-host-old"
+: >"$S/daemon/daemon-v73.sock"
+touch -t 202001010000 "$D/terminal-host-old"
+cat >"$T_ORCA/bin/ps" <<'EOF'
+#!/usr/bin/env bash
+cat "$ORCA_FIX/ps"
+EOF
+cat >"$T_ORCA/bin/launchctl" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >>"$ORCA_FIX/launchctl.log"
+cat "$ORCA_FIX/lc"
+EOF
+printf '#!/usr/bin/env bash\nexit 1\n' >"$T_ORCA/bin/fails"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$T_ORCA/bin/silent"
+chmod +x "$T_ORCA/bin/ps" "$T_ORCA/bin/launchctl" "$T_ORCA/bin/fails" "$T_ORCA/bin/silent"
+orca_fix() { # a healthy host: matched daemons, no stale job
+  {
+    echo "    1     0 /sbin/launchd"
+    echo "  100     1 $D/terminal-host-live/app.noindex/Orca Agents.app/Contents/MacOS/Orca Agents --socket $S/daemon/daemon-v74.sock"
+    echo "  101   100 $D/terminal-host-live/app.noindex/Orca Agents.app/Contents/Resources/daemon/bin/orca-terminal-host --listen x"
+  } >"$T_ORCA/ps"
+  printf '%s\n' 'PID Status Label' '100 0 com.stablyai.orca.terminal.abc.v74' >"$T_ORCA/lc"
+  : >"$T_ORCA/launchctl.log"
+}
+orca_run() { # [ps cmd] [launchctl cmd]
+  HOME="$T_ORCA/home" PATH="$T_ORCA/bin:/usr/bin:/bin" ORCA_FIX="$T_ORCA" FLEET_CHECK_OS=Darwin FLEET_ORCA_SUPPORT_DIR="$S" \
+    FLEET_CHECK_PS_CMD="${1:-$T_ORCA/bin/ps}" FLEET_CHECK_LAUNCHCTL_CMD="${2:-$T_ORCA/bin/launchctl}" bash "$SCRIPT" 2>&1
+}
+orca_fix
+out="$(orca_run)"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -q '^PASS orca-daemon' <<<"$out"; then
+  ok "healthy Orca daemons pass"
+else
+  bad "healthy Orca daemons pass (rc=$rc, out=$out)"
+fi
+
+orca_fail() { # <name> <expected text> [ps cmd] [launchctl cmd]
+  local out rc
+  out="$(orca_run "${3:-}" "${4:-}")"
+  rc=$?
+  if [ "$rc" -ne 0 ] && grep -q "^FAIL orca-daemon: .*$2" <<<"$out" && ! grep -q '^PASS orca-daemon' <<<"$out" &&
+    [ -e "$S/daemon/daemon-v73.sock" ] && [ -d "$D/terminal-host-old" ] && [ -d "$D/terminal-host-live" ]; then
+    ok "$1"
+  else
+    bad "$1 (rc=$rc, out=$out)"
+  fi
+}
+orca_fail "F1 ps missing" "ps not found" "$T_ORCA/no-ps"
+orca_fail "F2 ps exits 1" "ps failed" "$T_ORCA/bin/fails"
+orca_fail "F3 ps prints nothing" "ps printed nothing" "$T_ORCA/bin/silent"
+echo "  999     7 /usr/sbin/sshd" >"$T_ORCA/ps"
+orca_fail "F4 ps has no PID 1 row" "no PID 1 row"
+orca_fix
+orca_fail "F5 launchctl missing" "launchctl not found" "" "$T_ORCA/no-launchctl"
+orca_fail "F6 launchctl list fails" "launchctl list failed" "" "$T_ORCA/bin/fails"
+
+orca_fix
+echo "  500     1 $D/terminal-host-other/app.noindex/Orca Agents.app/Contents/Resources/daemon/bin/orca-terminal-host --listen x" >>"$T_ORCA/ps"
+echo "- 0 com.stablyai.orca.terminal.abc.v73" >>"$T_ORCA/lc"
+orca_fail "K12 mismatch names the PID and the manual steps" "orca_daemon_mismatch terminal-host-other terminal-host-live 500.*does not clear it.*kill 500"
+orca_fail "stale launchd job fails the check" "orca_stale_launchd com.stablyai.orca.terminal.abc.v73"
+if [ -s "$T_ORCA/launchctl.log" ] && ! grep -qvx list "$T_ORCA/launchctl.log"; then
+  ok "K12 only launchctl list is called"
+else
+  bad "K12 only launchctl list is called ($(cat "$T_ORCA/launchctl.log"))"
 fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"

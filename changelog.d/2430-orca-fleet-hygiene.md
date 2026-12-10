@@ -1,0 +1,1 @@
+fleet: `fleet-toolchain-check.sh` and `check-fleet-host.sh` report an old Orca terminal host and leftover Orca daemon files. `--prune-orca-stale` (and `--apply`) deletes only what a full reading proves unused, and an idle Orca upgrade on macOS stops the old daemons before replacing the app. A terminal running anything now holds the upgrade back (#2430).

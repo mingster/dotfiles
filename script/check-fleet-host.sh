@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Read-only readiness check for a macOS or Linux fleet host.
-# Verifies never-sleep settings, Spotlight exclusions (macOS), core CLIs,
-# heavy-gate slots.conf, and optional TCP reachability. Never mutates host state.
+# Verifies never-sleep settings, Spotlight exclusions (macOS), core CLIs, heavy-gate slots.conf,
+# Orca daemon hygiene, and optional TCP reachability. Never mutates host state.
 #
 # Usage: script/check-fleet-host.sh [--probe-tcp host:port]... [-h|--help]
 #
@@ -13,10 +13,12 @@
 #   FLEET_CHECK_REQUIRED_CLIS  Override space-separated CLI list
 #   FLEET_CHECK_TCP_PROBE_CMD  Override TCP probe helper (called with host:port)
 #   FLEET_CHECK_TCP_TIMEOUT    TCP probe timeout in seconds (default: 3)
+#   FLEET_CHECK_PS_CMD         Override ps for the Orca daemon check
+#   FLEET_CHECK_LAUNCHCTL_CMD  Override launchctl for the Orca daemon check
 set -euo pipefail
 
 usage() {
-  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 probes=()
@@ -145,6 +147,36 @@ check_slots_conf() {
   fi
 }
 
+check_orca_daemon() {
+  local report line rc=0 named=0 here
+  here="$(cd "$(dirname "$0")" && pwd)"
+  # shellcheck source=script/lib/orca-daemon.sh disable=SC1091
+  . "$here/lib/orca-daemon.sh"
+  # The report returns non zero on a failed reading and names it in its output
+  report="$(
+    FLEET_PROBE_OS="$os_name"
+    FLEET_PROBE_PS_CMD="${FLEET_CHECK_PS_CMD:-${FLEET_PROBE_PS_CMD:-ps}}"
+    FLEET_PROBE_LAUNCHCTL_CMD="${FLEET_CHECK_LAUNCHCTL_CMD:-${FLEET_PROBE_LAUNCHCTL_CMD:-launchctl}}"
+    orca_report
+  )" || rc=$?
+  while IFS= read -r line; do
+    case "$line" in
+      "orca_probe_error "*) record_fail "orca-daemon" "$line" ;;
+      "orca_daemon_mismatch "*) record_fail "orca-daemon" "$line. $(orca_mismatch_help "${line##* }")" ;;
+      "orca_stale_launchd "*) record_fail "orca-daemon" "$line. Prune with: bash script/fleet-toolchain-check.sh --prune-orca-stale" ;;
+      *) continue ;;
+    esac
+    named=1
+  done <<<"$report"
+  if [ "$named" = 0 ]; then
+    if [ "$rc" = 0 ]; then
+      record_pass "orca-daemon" "no mismatched pty host or stale launchd job"
+    else
+      record_fail "orca-daemon" "the Orca report failed with exit $rc"
+    fi
+  fi
+}
+
 probe_tcp_target() {
   local target="$1"
   local host="${target%:*}"
@@ -201,6 +233,7 @@ esac
 
 check_clis
 check_slots_conf
+check_orca_daemon
 
 if [ "${#probes[@]}" -gt 0 ]; then
   for target in "${probes[@]}"; do
