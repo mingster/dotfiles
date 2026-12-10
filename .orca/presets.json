@@ -56,13 +56,13 @@
       "description": "Fullstack developer implementing features test-first",
       "chain": [
         {
-          "provider": "antigravity",
-          "model": "gemini-4-neon-medium"
-        },
-        {
           "provider": "claude",
           "model": "sonnet",
           "effort": "medium"
+        },
+        {
+          "provider": "antigravity",
+          "model": "gemini-4-neon-medium"
         }
       ],
       "pin": true
@@ -170,12 +170,12 @@
       "description": "Fix or chore touching 3 files or fewer (owner 2026-10-09)",
       "chain": [
         {
-          "provider": "antigravity",
-          "model": "gemini-3.8-flash-medium"
-        },
-        {
           "provider": "claude",
           "model": "haiku"
+        },
+        {
+          "provider": "antigravity",
+          "model": "gemini-3.8-flash-medium"
         }
       ]
     },

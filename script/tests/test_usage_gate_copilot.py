@@ -199,7 +199,8 @@ class Pick(Gate):
 
 
 class ClaudeBuiltVerifier(Pick):
-    """Owner 2026-12-02 (#2300): Antigravity, Grok, Copilot, then a different Claude model. Never Cursor."""
+    """Owner 2026-12-11 (#2439): Copilot, Grok, Antigravity, then a different Claude model. Never Cursor.
+    Antigravity is paused here; AntigravityIsLast has it available."""
 
     def setUp(self):
         super().setUp()
@@ -234,11 +235,73 @@ class ClaudeBuiltVerifier(Pick):
         data = self.ug.pick("qa-sdet", "claude", None, None, None, hosts=["bluedevil"], avoid_model="opus")
         self.assertEqual(data["selected"]["model"], "sonnet")
 
-    def test_grok_free_beats_copilot(self):
+    def test_copilot_beats_a_free_grok(self):
         os.remove(self.env["USAGE_GATE_GROK_FILE"])
-        self.write(self.fleet, {"grok_hosts": ["bluedevil"], "copilot_hosts": HOSTS})
+        self.write(self.fleet, {"grok_hosts": [HOSTS[1].lower()], "copilot_hosts": HOSTS})
         selected, _ = self.picked("qa-sdet")
-        self.assertEqual(selected["provider"], "grok")
+        self.assertEqual(selected["provider"], "copilot")
+
+
+class AntigravityIsLast(ClaudeBuiltVerifier):
+    """#2439: Antigravity has room and still verifies a Claude build only when Copilot and Grok cannot."""
+
+    def setUp(self):
+        super().setUp()
+        with open(self.config) as handle:
+            config = json.load(handle)
+        config["pauses"] = []
+        self.write(self.config, config)
+        antigravity = {"provider": "antigravity", "verdict": "allowed", "ceiling": 95, "weekly_used": 1, "reserve": 0}
+        paused_run = self.ug.run
+        self.ug.run = lambda provider, *a, **k: (antigravity if provider == "antigravity"
+                                                 else paused_run(provider, *a, **k))
+
+    def free_grok(self):
+        os.remove(self.env["USAGE_GATE_GROK_FILE"])
+        self.write(self.fleet, {"grok_hosts": [HOSTS[1].lower()], "copilot_hosts": HOSTS})
+
+    def block_copilot(self):
+        self.write(self.block, {"until": time.time() + 3600, "models": {}})
+
+    # Inherited cases assume Antigravity is paused.
+    test_antigravity_and_grok_blocked_picks_copilot = None
+    test_copilot_blocked_too_picks_a_different_claude_model = None
+    test_same_family_fallback_skips_the_builders_model = None
+    test_copilot_beats_a_free_grok = None
+    test_reviewer_falls_to_copilot_on_a_copilot_host = None
+    test_qa_sdet_falls_to_copilot_too = None
+
+    def test_copilot_first_while_grok_and_antigravity_have_room(self):
+        self.free_grok()
+        for role in ("qa-sdet", "reviewer"):
+            selected, _ = self.picked(role)
+            self.assertEqual((selected["provider"], selected["model"]), ("copilot", "gpt-6-luna"), role)
+
+    def test_grok_second_when_copilot_is_blocked(self):
+        self.free_grok()
+        self.block_copilot()
+        for role in ("qa-sdet", "reviewer"):
+            self.assertEqual(self.picked(role)[0]["provider"], "grok", role)
+
+    def test_antigravity_when_copilot_and_grok_are_blocked(self):
+        self.block_copilot()
+        for role in ("qa-sdet", "reviewer"):
+            selected, _ = self.picked(role)
+            self.assertEqual((selected["provider"], selected["model"]), ("antigravity", "gemini-4-neon-high"), role)
+            self.assertNotIn("same_family_fallback", selected)
+
+    def test_avoid_provider_antigravity_still_picks_copilot(self):
+        data = self.ug.pick("qa-sdet", "claude", None, None, None, avoid_provider="antigravity", hosts=[HOSTS[1]])
+        self.assertEqual(data["selected"]["provider"], "copilot")
+
+    def test_all_three_blocked_falls_back_to_another_claude_model(self):
+        self.block_copilot()
+        self.ug.run = (lambda run: lambda provider, *a, **k: {"provider": provider, "verdict": "blocked"}
+                       if provider == "antigravity" else run(provider, *a, **k))(self.ug.run)
+        for role in ("qa-sdet", "reviewer"):
+            selected, _ = self.picked(role)
+            self.assertEqual(selected["provider"], "claude", role)
+            self.assertTrue(selected["same_family_fallback"], role)
 
 
 if __name__ == "__main__":

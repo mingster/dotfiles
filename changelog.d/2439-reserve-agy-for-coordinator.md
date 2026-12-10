@@ -1,0 +1,1 @@
+- Builders now start on Claude and use Antigravity only when Claude is blocked. A Claude-built PR is verified by Copilot first, then Grok, then Antigravity. This keeps Antigravity quota for the coordinator (#2439).

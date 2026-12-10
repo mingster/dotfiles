@@ -163,10 +163,10 @@ class ProviderPause(Base):
         self.assertNotIn('grok', model)
         self.assertNotEqual(agent, 'grok')
 
-    def test_a_claude_built_pr_gets_an_antigravity_verifier_first_after_the_pause(self):
-        # Antigravity verifies a Claude built PR first, Grok second (#2056); the pause ending does not change that.
+    def test_a_claude_built_pr_gets_a_grok_verifier_before_antigravity_after_the_pause(self):
+        # Copilot, Grok, then Antigravity (#2439); no Copilot host is listed here, so Grok once its pause ends.
         agent, model, _tag = self.pick_verifier('2000-01-01')
-        self.assertEqual((agent, model), ('antigravity', 'gemini-4-neon-high'))
+        self.assertEqual((agent, model), ('grok', 'grok-4.7'))
 
 
 if __name__ == '__main__':
