@@ -77,21 +77,38 @@ SH
 
 make_avdmanager_absent
 
-# ── Stub: brew (logs, --prefix returns fake path; cask sets up cmdline-tools) ──
+# ── Stub: asdf (logs; reports java plugin+version already present) ────────────
+mkdir -p "$T/fake-asdf-java/bin"
+cat > "$T/fake-asdf-java/bin/java" <<'SH'
+#!/usr/bin/env bash
+case "$*" in *version*) printf 'openjdk version "21.0.3"\n' >&2 ;; esac
+SH
+chmod +x "$T/fake-asdf-java/bin/java"
+
+cat > "$stubs/asdf" <<SH
+#!/usr/bin/env bash
+printf "asdf %s\n" "\$*" >> "\$LOG"
+case "\$*" in
+  "plugin list")    echo "java" ;;
+  "list java")      echo "  openjdk-21" ;;
+  "where java")     echo "$T/fake-asdf-java" ;;
+esac
+SH
+chmod +x "$stubs/asdf"
+
+# ── Stub: brew (logs; cask sets up cmdline-tools, no openjdk handling) ────────
 # The cask dir is pre-populated with the sdkmanager stub so that after the main
 # script copies it to $ANDROID_HOME/cmdline-tools/latest, that copy also logs.
 CASK_TOOLS="$T/fake-brew/Caskroom/android-commandlinetools/14.0/cmdline-tools/bin"
 mkdir -p "$CASK_TOOLS"
 cp "$stubs/sdkmanager" "$CASK_TOOLS/sdkmanager"
 cp "$stubs/avdmanager" "$CASK_TOOLS/avdmanager"
-mkdir -p "$T/fake-brew/opt/openjdk@21/bin"
 
 cat > "$stubs/brew" <<SH
 #!/usr/bin/env bash
 printf "brew %s\n" "\$*" >> "\$LOG"
 case "\$*" in
-  *"--prefix openjdk@21"*) echo "$T/fake-brew/opt/openjdk@21" ;;
-  *"--prefix"*)            echo "$T/fake-brew" ;;
+  *"--prefix"*) echo "$T/fake-brew" ;;
 esac
 SH
 chmod +x "$stubs/brew"
@@ -132,16 +149,24 @@ for flag in "--check" "--api" "--build-tools" "--no-emulator" "--create-avd" "--
     || check "--help documents $flag" bad
 done
 
-# ── 2. Unknown option exits 2 ─────────────────────────────────────────────────
+# ── 2. Missing asdf exits 1 with helpful message ──────────────────────────────
+# Temporarily hide asdf from PATH.
+rc=0; env PATH="/usr/bin:/bin" "$SCRIPT" >/dev/null 2>/tmp/asdf-err-$$ || rc=$?
+[ "$rc" -eq 1 ] && check "missing asdf exits 1" ok || check "missing asdf exits 1" bad
+grep -q 'install_asdf.sh' /tmp/asdf-err-$$ && check "missing asdf names install_asdf.sh" ok \
+  || check "missing asdf names install_asdf.sh" bad
+rm -f /tmp/asdf-err-$$
+
+# ── 3. Unknown option exits 2 ─────────────────────────────────────────────────
 rc=0; "$SCRIPT" --unknown-flag >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] && check "unknown option exits 2" ok || check "unknown option exits 2" bad
 
-# ── 3. --create-avd + --no-emulator exits 2 ──────────────────────────────────
+# ── 4. --create-avd + --no-emulator exits 2 ──────────────────────────────────
 rc=0; "$SCRIPT" --create-avd phone_api36 --no-emulator >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] && check "--create-avd + --no-emulator exits 2" ok \
   || check "--create-avd + --no-emulator exits 2" bad
 
-# ── 4. --check with nothing: MISSING, exits non-zero, read-only ───────────────
+# ── 5. --check with nothing: MISSING, exits non-zero, read-only ───────────────
 export HOME="$T/check-home" ANDROID_HOME="$T/check-sdk"
 mkdir -p "$HOME"
 : > "$log"
@@ -187,6 +212,10 @@ grep -q 'sdkmanager.*system-images;android-36;google_apis;arm64-v8a' "$log" \
   && check "installs arm64-v8a system-images" ok || check "installs arm64-v8a system-images" bad
 grep -q 'android.studio\|android-studio' "$log" 2>/dev/null \
   && check "NEVER installs android-studio" bad   || check "NEVER installs android-studio" ok
+grep -q 'asdf.*java\|asdf.*plugin' "$log" && check "JDK setup uses asdf" ok \
+  || check "JDK setup uses asdf" bad
+grep -q 'brew.*openjdk' "$log" 2>/dev/null \
+  && check "JDK setup does NOT use brew openjdk" bad || check "JDK setup does NOT use brew openjdk" ok
 
 # ── 7. --no-emulator omits emulator and system-images ─────────────────────────
 export HOME="$T/no-emu-home" ANDROID_HOME="$T/no-emu-sdk"

@@ -96,7 +96,7 @@ sh install.sh
 
 To give a project its own agent team, run `script/agent-team.sh project /path/to/project --project-name <name>`. The [technical overview](docs/technical-overview.md#adopt-the-team-in-a-project) walks through the rest.
 
-To set up the Android SDK on an agent host (without Android Studio), run the opt-in setup script:
+To set up the Android SDK on an agent host (without Android Studio), run the opt-in setup script. It requires asdf to be installed first (run `script/install_asdf.sh` if not already done):
 
 ```bash
 bash ~/dotfiles/script/setup-android-sdk.sh
