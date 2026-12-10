@@ -134,6 +134,36 @@ else
   bad "failed to preserve tool-owned or Orca-bundled skills (ec=$ec2)"
 fi
 
+# 3b. The UI standards rules, and only they, are linked into ~/.agents/rules (#2428).
+home3="$tmp/home3"
+mkdir -p "$home3/.agents/skills/orca-cli"
+printf 'orca bundled\n' >"$home3/.agents/skills/orca-cli/SKILL.md"
+run_skills() { HOME="$1" PATH="$stub_bin:/usr/bin:/bin" DOTFILES="$root" bash "$root/script/setup-agent-skills.sh" 2>&1; }
+run_skills "$home3" >/dev/null
+for r in android-ui-standards.mdc ios-ui-standards.mdc; do
+  if [ "$(readlink "$home3/.agents/rules/$r")" = "$root/ide/cursor/rules/$r" ] && [ -f "$home3/.agents/rules/$r" ]; then
+    ok "linked ~/.agents/rules/$r"
+  else
+    bad "missing or wrong link ~/.agents/rules/$r"
+  fi
+done
+[ ! -e "$home3/.agents/rules/github.mdc" ] && ok "github.mdc is not linked into ~/.agents/rules" || bad "github.mdc was linked"
+[ ! -e "$home3/.cursor/rules" ] && [ ! -L "$home3/.cursor/rules" ] && ok "~/.cursor/rules is not created" || bad "~/.cursor/rules was created"
+again=$(run_skills "$home3")
+if ! printf '%s\n' "$again" | grep -q '\.agents/rules'; then
+  ok "a second run changes no rule link"
+else
+  bad "second run touched rule links: $again"
+fi
+rm "${home3:?}/.agents/rules/ios-ui-standards.mdc"
+printf 'my own rule\n' >"$home3/.agents/rules/ios-ui-standards.mdc"
+run_skills "$home3" >/dev/null
+if [ ! -L "$home3/.agents/rules/ios-ui-standards.mdc" ] && [ "$(cat "$home3/.agents/rules/ios-ui-standards.mdc")" = "my own rule" ]; then
+  ok "a user's own rule file is kept"
+else
+  bad "a user's own rule file was replaced"
+fi
+
 # 4. templates/agent-team/.claude/settings.json references $HOME/.claude/ and registers guard-bash.py on Read|Write|Edit|MultiEdit|NotebookEdit
 settings_file="$root/templates/agent-team/.claude/settings.json"
 proj_refs=$(grep -c 'CLAUDE_PROJECT_DIR/\.claude/\(hooks\|bin\)' "$settings_file" || true)

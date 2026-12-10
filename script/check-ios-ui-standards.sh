@@ -95,155 +95,63 @@ if [ -n "$baseline" ] && [ "$write_baseline" -eq 0 ] && [ ! -f "$baseline" ]; th
   exit 2
 fi
 
-python3 - "$root" "$profile" "$config" "$baseline" "$write_baseline" "$play_compliance" <<'PY'
-import json
+lib=$(cd "$(dirname "${BASH_SOURCE[0]}")/lib" && pwd)
+PYTHONPATH="$lib${PYTHONPATH:+:$PYTHONPATH}" PYTHONDONTWRITEBYTECODE=1 \
+  python3 - "$root" "$profile" "$config" "$baseline" "$write_baseline" "$play_compliance" <<'PY'
+import sys
+
+# "python3 -" puts the current folder first on the import path. Never import from it.
+sys.path = [p for p in sys.path if p]
+
 import os
 import re
-import sys
 from collections import defaultdict
 
-root = os.path.abspath(sys.argv[1])
-profile = sys.argv[2]
-config_path = sys.argv[3]
-baseline_path = sys.argv[4]
-write_baseline = sys.argv[5] == "1"
-play_compliance = sys.argv[6] == "1"
+import ui_standards as ui
 
-cfg = {
+TOOL = "check-ios-ui-standards"
+SKIP_DIRS = {".git", ".build", "DerivedData", "Pods", "Carthage", "node_modules", ".swiftpm"}
+DEFAULTS = {
     "theme_file_patterns": ["Theme", "Color", "Palette", "Token", "DesignSystem"],
     "root_tab_files": [],
     "sheet_file_patterns": ["Detail", "Edit", "Sheet", "Form", "Modal"],
     "ignore_paths": [],
     "banned_url_patterns": [],
 }
-if config_path:
-    try:
-        with open(config_path, "r", encoding="utf-8") as f:
-            user_cfg = json.load(f)
-        if not isinstance(user_cfg, dict):
-            raise ValueError("config must be a JSON object")
-        for k in cfg:
-            if k in user_cfg and isinstance(user_cfg[k], list):
-                cfg[k] = user_cfg[k]
-    except Exception as exc:
-        print(f"check-ios-ui-standards: invalid config {config_path}: {exc}", file=sys.stderr)
-        sys.exit(2)
 
-SKIP_DIRS = {".git", ".build", "DerivedData", "Pods", "Carthage", "node_modules", ".swiftpm"}
-
-violations = []
-
-
-def add_violation(rule, relpath, lineno, msg):
-    violations.append((rule, relpath, lineno, msg))
-
-
-def is_ignored(relpath):
-    for pat in cfg["ignore_paths"]:
-        if pat and pat in relpath:
-            return True
-    return False
-
-
-def matches_any_pattern(text, patterns):
-    for pat in patterns:
-        if pat and pat in text:
-            return True
-    return False
-
-
-def read_text_strict(full, rel):
-    try:
-        with open(full, "r", encoding="utf-8", errors="replace") as f:
-            return f.read()
-    except OSError as exc:
-        print(f"check-ios-ui-standards: cannot read {rel}: {exc}", file=sys.stderr)
-        sys.exit(2)
-
-
-def iter_files():
-    def on_walk_error(exc):
-        print(f"check-ios-ui-standards: cannot traverse directory {exc.filename}: {exc}", file=sys.stderr)
-        sys.exit(2)
-
-    for dirpath, dirnames, filenames in os.walk(root, onerror=on_walk_error):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
-        for name in sorted(filenames):
-            full = os.path.join(dirpath, name)
-            rel = os.path.relpath(full, root).replace(os.sep, "/")
-            if is_ignored(rel):
-                continue
-            yield full, rel, name
-
-
-HEX_COLOR_RE = re.compile(
-    r"(?:\bColor\s*\(\s*hex\s*:|\bUIColor\s*\(\s*hex\s*:|\bColor\s*\(\s*red\s*:\s*[0-9]|\bColor\s*\(\s*\"#[0-9A-Fa-f]{6,8}\")"
-)
+HEX_ARGUMENT_RE = re.compile(r"\b(?:Color|UIColor)\s*\(\s*hex\s*:|\bColor\s*\(\s*red\s*:\s*[0-9]")
+COLOR_STRING_RE = re.compile(r'\bColor\s*\(\s*(?=")')
+HEX_LITERAL_RE = re.compile(r'"#[0-9A-Fa-f]{6,8}"')
 LARGE_TITLE_RE = re.compile(r"\.navigationBarTitleDisplayMode\s*\(\s*\.large\s*\)")
 POPOVER_RE = re.compile(r"\.popover\s*\(")
 FIXED_FONT_RE = re.compile(r"\.font\s*\(\s*\.system\s*\(\s*size\s*:")
+SCALED_FONT_RE = re.compile(r"\brelativeTo\s*:|\bScaledMetric\b")
 FORM_HINT_RE = re.compile(r"\b(Form\s*\{|Form\s*\(|TextField\s*\(|SecureField\s*\(|DatePicker\s*\()")
 ROOT_TAB_NAME_RE = re.compile(r"(Tab|Root|Home)View\.swift$")
 ROOT_TAB_BODY_RE = re.compile(r"\bTabView\b|\.tabItem\s*\{")
 TV_TOUCH_GESTURE_RE = re.compile(r"\.swipeActions\s*(?:\(|\{)|\bDragGesture\s*\(")
 TV_FOCUS_FALLBACK_RE = re.compile(r"\.focusable\s*\(|\.onMoveCommand\s*\(")
-STRINGS_KEY_RE = re.compile(r'^\s*"([^"]+)"\s*=')
 
-banned_regexes = []
-if play_compliance:
-    for raw_pat in cfg["banned_url_patterns"]:
-        try:
-            banned_regexes.append((raw_pat, re.compile(raw_pat)))
-        except re.error as exc:
-            print(f"check-ios-ui-standards: invalid regex in banned_url_patterns '{raw_pat}': {exc}", file=sys.stderr)
-            sys.exit(2)
 
-lproj_groups = defaultdict(dict)
-
-for full, rel, name in iter_files():
-    if play_compliance and name == "Localizable.strings" and ".lproj/" in rel:
-        locale_dir = os.path.basename(os.path.dirname(full))
-        bundle_root = os.path.relpath(os.path.dirname(os.path.dirname(full)), root).replace(os.sep, "/")
-        keys = set()
-        for line in read_text_strict(full, rel).splitlines():
-            m = STRINGS_KEY_RE.match(line)
-            if m:
-                keys.add(m.group(1))
-        lproj_groups[bundle_root][locale_dir] = (rel, keys)
-
-    if play_compliance and banned_regexes and name.endswith((".swift", ".strings", ".plist")):
-        for idx, line in enumerate(read_text_strict(full, rel).splitlines(), 1):
-            for raw_pat, cre in banned_regexes:
-                if cre.search(line):
-                    add_violation(
-                        "play_banned_url_patterns",
-                        rel,
-                        idx,
-                        f"matched banned pattern '{raw_pat}'",
-                    )
-
-    if not name.endswith(".swift"):
-        continue
-
-    content = read_text_strict(full, rel)
-
-    lines = content.splitlines()
-    is_theme_file = matches_any_pattern(rel, cfg["theme_file_patterns"])
-    if cfg["root_tab_files"]:
-        is_root_tab = matches_any_pattern(rel, cfg["root_tab_files"]) or matches_any_pattern(name, cfg["root_tab_files"])
+def check_swift(full, rel, name, profile, config, add):
+    code, text = ui.views(ui.read_source(full, rel), "swift", rel)
+    hex_arguments = ui.matches_by_line(HEX_ARGUMENT_RE, code)
+    hex_strings = {
+        line for line, call in ui.matches_by_line(COLOR_STRING_RE, code).items()
+        if HEX_LITERAL_RE.match(text, call.end())
+    }
+    is_theme_file = ui.matches_any(rel, config["theme_file_patterns"])
+    if config["root_tab_files"]:
+        is_root_tab = ui.matches_any(rel, config["root_tab_files"])
     else:
-        is_root_tab = bool(ROOT_TAB_NAME_RE.search(name) or ROOT_TAB_BODY_RE.search(content))
-
-    is_sheet_file = bool(matches_any_pattern(rel, cfg["sheet_file_patterns"]) or FORM_HINT_RE.search(content))
-    has_tv_focus_fallback = bool(TV_FOCUS_FALLBACK_RE.search(content))
+        is_root_tab = bool(ROOT_TAB_NAME_RE.search(name) or ROOT_TAB_BODY_RE.search(code))
+    is_sheet_file = bool(ui.matches_any(rel, config["sheet_file_patterns"]) or FORM_HINT_RE.search(code))
+    has_tv_focus_fallback = bool(TV_FOCUS_FALLBACK_RE.search(code))
 
     in_preview = False
     preview_depth = 0
-    for idx, line in enumerate(lines, 1):
+    for idx, line in enumerate(code.split("\n"), 1):
         stripped = line.strip()
-        if stripped.startswith("//"):
-            continue
-
         if re.match(r"^#Preview\b", stripped) or "PreviewProvider" in stripped:
             in_preview = True
             preview_depth = line.count("{") - line.count("}")
@@ -255,115 +163,74 @@ for full, rel, name in iter_files():
             continue
 
         if is_root_tab and LARGE_TITLE_RE.search(line):
-            add_violation(
-                "ios_large_title_root_tab",
-                rel,
-                idx,
-                "avoid .navigationBarTitleDisplayMode(.large) on root tab views",
-            )
+            add("ios_large_title_root_tab", rel, idx, "avoid .navigationBarTitleDisplayMode(.large) on root tab views")
 
         if is_sheet_file and POPOVER_RE.search(line):
-            add_violation(
-                "ios_popover_on_sheet",
-                rel,
-                idx,
-                "avoid .popover( on detail/edit/form views; use .sheet or .fullScreenCover",
-            )
+            add("ios_popover_on_sheet", rel, idx, "avoid .popover( on detail/edit/form views; use .sheet or .fullScreenCover")
 
-        if not is_theme_file and HEX_COLOR_RE.search(line):
-            add_violation(
-                "ios_hardcoded_hex_color",
-                rel,
-                idx,
-                "hardcoded color outside theme/token file",
-            )
+        if not is_theme_file and (idx in hex_arguments or idx in hex_strings):
+            add("ios_hardcoded_hex_color", rel, idx, "hardcoded color outside theme/token file")
 
-        if FIXED_FONT_RE.search(line) and "relativeTo:" not in line and "ScaledMetric" not in line:
-            add_violation(
-                "ios_fixed_font_size",
-                rel,
-                idx,
-                "fixed .font(.system(size: ...)) without Dynamic Type scaling",
-            )
+        if FIXED_FONT_RE.search(line) and not SCALED_FONT_RE.search(line):
+            add("ios_fixed_font_size", rel, idx, "fixed .font(.system(size: ...)) without Dynamic Type scaling")
 
         if profile in ("tv", "both") and TV_TOUCH_GESTURE_RE.search(line) and not has_tv_focus_fallback:
-            add_violation(
-                "ios_tv_touch_only_gesture",
-                rel,
-                idx,
-                "touch-only gesture on tv profile without focus/moveCommand fallback",
-            )
+            add("ios_tv_touch_only_gesture", rel, idx, "touch-only gesture on tv profile without focus/moveCommand fallback")
 
-if play_compliance:
-    for _, lproj_strings in sorted(lproj_groups.items()):
-        if len(lproj_strings) <= 1:
+
+def check_strings_parity(bundles, add):
+    """bundles is {full bundle path: {locale folder: (rel, keys)}}."""
+    for _, locales in sorted(bundles.items()):
+        if len(locales) <= 1:
             continue
-        base_locale = "en.lproj" if "en.lproj" in lproj_strings else sorted(lproj_strings.keys())[0]
-        _, base_keys = lproj_strings[base_locale]
-        for loc, (rel, keys) in sorted(lproj_strings.items()):
-            if loc == base_locale:
+        base = "en.lproj" if "en.lproj" in locales else sorted(locales)[0]
+        base_keys = locales[base][1]
+        for locale, (rel, keys) in sorted(locales.items()):
+            if locale == base:
                 continue
-            missing = sorted(base_keys - keys)
-            extra = sorted(keys - base_keys)
-            for k in missing:
-                add_violation("play_strings_parity", rel, 1, f"missing key '{k}' (present in {base_locale})")
-            for k in extra:
-                add_violation("play_strings_parity", rel, 1, f"extra key '{k}' (absent from {base_locale})")
+            for key in sorted(base_keys - keys):
+                add("play_strings_parity", rel, 1, f"missing key '{key}' (present in {base})")
+            for key in sorted(keys - base_keys):
+                add("play_strings_parity", rel, 1, f"extra key '{key}' (absent from {base})")
 
-counts = defaultdict(int)
-for rule, _, _, _ in violations:
-    counts[rule] += 1
 
-sorted_counts = dict(sorted(counts.items()))
+def main():
+    root, profile, config_path, baseline_path = sys.argv[1:5]
+    root = os.path.abspath(root)
+    write_baseline = sys.argv[5] == "1"
+    play = sys.argv[6] == "1"
+    config = ui.load_config(config_path, DEFAULTS)
+    if baseline_path and not write_baseline:
+        ui.load_baseline(baseline_path)
 
-if write_baseline:
-    parent = os.path.dirname(os.path.abspath(baseline_path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(baseline_path, "w", encoding="utf-8") as f:
-        json.dump(sorted_counts, f, indent=2, sort_keys=True)
-        f.write("\n")
-    print(f"Wrote baseline to {baseline_path} ({sum(sorted_counts.values())} total findings)")
-    sys.exit(0)
+    violations = []
 
-for rule, rel, idx, msg in violations:
-    print(f"{rel}:{idx}: [{rule}] {msg}")
+    def add(rule, rel, line, message):
+        violations.append((rule, rel, line, message))
 
-if baseline_path:
-    try:
-        with open(baseline_path, "r", encoding="utf-8") as f:
-            raw_base = json.load(f)
-        if not isinstance(raw_base, dict):
-            raise ValueError("baseline must be a JSON object")
-        base_counts = raw_base.get("counts", raw_base) if isinstance(raw_base.get("counts"), dict) else raw_base
-    except Exception as exc:
-        print(f"check-ios-ui-standards: invalid baseline {baseline_path}: {exc}", file=sys.stderr)
-        sys.exit(2)
+    bundles = defaultdict(dict)
 
-    all_rules = sorted(set(sorted_counts.keys()) | set(base_counts.keys()))
-    failed = False
-    for rule in all_rules:
-        actual = int(sorted_counts.get(rule, 0))
-        allowed = int(base_counts.get(rule, 0))
-        if actual > allowed:
-            print(f"FAIL regression: {rule} actual={actual} > baseline={allowed}", file=sys.stderr)
-            failed = True
-        elif actual < allowed:
-            print(
-                f"FAIL stale baseline: {rule} actual={actual} < baseline={allowed} "
-                f"(rerun with --write-baseline to ratchet down)",
-                file=sys.stderr,
-            )
-            failed = True
-    if failed:
-        sys.exit(1)
-    print(f"PASS ios-ui-standards (profile={profile}, findings={sum(sorted_counts.values())}, matches baseline)")
-    sys.exit(0)
+    for full, rel, name in ui.walk(root, SKIP_DIRS, config["ignore_paths"]):
+        if name.endswith(".swift"):
+            check_swift(full, rel, name, profile, config, add)
+        if not play:
+            continue
 
-if violations:
-    print(f"FAIL ios-ui-standards: {len(violations)} violation(s) found", file=sys.stderr)
-    sys.exit(1)
+        folder_path = os.path.dirname(full)
+        if name == "Localizable.strings" and folder_path.endswith(".lproj"):
+            keys = ui.strings_file_keys(ui.read_marked_text(full, rel), rel)
+            bundles[os.path.dirname(folder_path)][os.path.basename(folder_path)] = (rel, keys)
 
-print(f"PASS ios-ui-standards (profile={profile}, 0 violations)")
-sys.exit(0)
+        if config["banned_url_patterns"] and name.endswith((".swift", ".strings", ".plist")):
+            raw = ui.read_source(full, rel) if name.endswith(".swift") else ui.read_marked_text(full, rel)
+            for line, pattern in ui.banned_hits(raw, config["banned_url_patterns"]):
+                add("play_banned_url_patterns", rel, line, f"matched banned pattern '{pattern}'")
+
+    if play:
+        check_strings_parity(bundles, add)
+
+    return ui.report("ios-ui-standards", profile, violations, baseline_path, write_baseline)
+
+
+ui.run(TOOL, main)
 PY

@@ -56,6 +56,26 @@ The linter enforces strict ratcheting when `--baseline` is provided:
 * **Stale-high baseline (`actual < baseline`):** exits `1` and instructs the author to rerun with `--write-baseline` so fixed debt can never regress silently.
 * **Exact match (`actual == baseline`):** exits `0`.
 
+### Exit Codes
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Every check read its subject and the subject complies (or matches the baseline) |
+| `1` | A rule is broken |
+| `2` | Cannot verify: bad arguments, config or baseline, an unreadable file or folder, undecodable text, or unbalanced source. The baseline file is left untouched |
+
+An unknown config key, a value that is not a list of strings and a bad regex all exit `2`. Baseline values are whole numbers, 0 or more. A folder matched by `ignore_paths` is never opened. A symlinked folder is not followed and prints a `note:` line. The code shared with the Android checker is in `script/lib/ui_standards.py` (standard library, Python 3.9 or newer).
+
+## Limits
+
+The checker is a quick check, not a Swift parser. It removes comments and string contents first, so a rule never passes because the right words sit in a comment or a string. Its rules are line based heuristics and can miss cases or report too much. It does not run Xcode. For Android, the type aware check is Layer B (Gradle lint) in the Android standards.
+
+* An unterminated comment or string exits `2`. Swift regex literals are not recognised, so a regex literal that holds a quote can cause this. List such a file in `ignore_paths`.
+* Locale parity (`--play-compliance`) reads only `*.lproj/Localizable.strings`, as comments plus `"key" = "value";` statements (UTF-8, or UTF-16 with a byte order mark). Anything else in the file exits `2`.
+* `.xcstrings` files and strings tables with other names are not read.
+* A project with no `Localizable.strings` passes the parity check.
+* Banned patterns search the raw text of `.swift`, `.strings` and `.plist` files, comments included. A binary plist cannot be decoded and exits `2`.
+
 ### Project Config Example
 
 ```json

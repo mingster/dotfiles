@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hermetic tests for script/check-android-ui-standards.sh.
+# Hermetic tests for script/check-android-ui-standards.sh and its shared module script/lib/ui_standards.py.
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -7,7 +7,7 @@ root=$(cd "$here/../.." && pwd -P)
 checker="$root/script/check-android-ui-standards.sh"
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'chmod -R u+rwX "${tmp:?}" 2>/dev/null; rm -rf "${tmp:?}"' EXIT
 
 pass=0
 fail=0
@@ -251,7 +251,8 @@ assert_contains "flags play_banned_url_patterns" "$out" "[play_banned_url_patter
 
 # 7. Commented-out useLegacyPackaging = false must NOT satisfy play_16kb_packaging
 commented="$tmp/commented"
-mkdir -p "$commented/app"
+mkdir -p "$commented/app/src/main/res/mipmap-anydpi-v26"
+cp "$clean/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml" "$commented/app/src/main/res/mipmap-anydpi-v26/"
 cat >"$commented/app/build.gradle.kts" <<'EOF'
 android {
     packaging {
@@ -269,7 +270,10 @@ assert_contains "flags play_16kb_packaging on commented setting" "$out" "[play_1
 # 8. Multi-module strings.xml parity (mismatch in module-a not masked by clean module-b)
 multi="$tmp/multi"
 mkdir -p "$multi/module-a/src/main/res/values" "$multi/module-a/src/main/res/values-ja" \
-         "$multi/module-b/src/main/res/values" "$multi/module-b/src/main/res/values-ja"
+         "$multi/module-b/src/main/res/values" "$multi/module-b/src/main/res/values-ja" \
+         "$multi/module-a/src/main/res/mipmap-anydpi-v26"
+cp "$clean/app/build.gradle.kts" "$multi/module-a/"
+cp "$clean/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml" "$multi/module-a/src/main/res/mipmap-anydpi-v26/"
 cat >"$multi/module-a/src/main/res/values/strings.xml" <<'EOF'
 <resources>
     <string name="a_only">Only A</string>
@@ -305,6 +309,432 @@ if [ "$(id -u)" -ne 0 ]; then
   chmod 644 "$unreadable/app/build.gradle.kts"
   assert_eq "unreadable gradle file exits 2" "$rc" 2
   assert_contains "reports cannot read" "$out" "cannot read"
+fi
+
+# 10. v2 contract cases. Each starts from one complete, passing app and changes one thing.
+base_app="$tmp/base-app"
+res="app/src/main/res"
+icon="$res/mipmap-anydpi-v26/ic_launcher.xml"
+java="app/src/main/java/com/example"
+main="$java/Main.kt"
+bk="app/build.gradle.kts"
+ja="$res/values-ja/strings.xml"
+mkdir -p "$base_app/$res/mipmap-anydpi-v26" "$base_app/$res/values" "$base_app/$res/values-ja" "$base_app/$java"
+cat >"$base_app/$bk" <<'KTS'
+android {
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+    }
+}
+KTS
+cp "$clean/$icon" "$base_app/$icon"
+cat >"$base_app/$res/values/strings.xml" <<'XML'
+<resources>
+    <string name="app_name">Sample</string>
+    <string name="id" translatable="false">sample-id</string>
+    <plurals name="items"><item quantity="other">%d items</item></plurals>
+    <string-array name="sizes"><item>S</item></string-array>
+</resources>
+XML
+cat >"$base_app/$ja" <<'XML'
+<resources>
+    <string name="app_name">サンプル</string>
+    <plurals name="items"><item quantity="other">%d 件</item></plurals>
+    <string-array name="sizes"><item>小</item></string-array>
+</resources>
+XML
+printf 'package com.example\nfun main() {}\n' >"$base_app/$main"
+
+n=0
+fresh() { n=$((n + 1)); app="$tmp/case$n"; cp -R "$base_app" "$app"; }
+gradle() { cat >"${app:?}/$bk"; }
+groovy() { rm "${app:?}/${bk:?}"; cat >"${app:?}/app/build.gradle"; }
+kotlin() { cat >"${app:?}/$main"; }
+# Rewrite one file of the current app with a sed script.
+change() { sed "$2" "${app:?}/$1" >"$tmp/changed" && cp "$tmp/changed" "${app:?}/$1"; }
+
+# expect <label> <exit> [rule] [path] [extra checker arguments...]
+expect() {
+  local label="$1" want="$2" rule="${3:-}" path="${4:-}"
+  if [ "$#" -ge 4 ]; then shift 4; else shift "$#"; fi
+  out=$(bash "$checker" --root "$app" --play-compliance "$@" 2>&1); rc=$?
+  if [ "$rc" != "$want" ]; then
+    bad "$label (exit $rc, want $want): $(printf '%s' "$out" | tail -3 | tr '\n' ' ')"
+  elif [ -n "$rule" ] && ! printf '%s\n' "$out" | grep -F -- ": [$rule]" | grep -qF -- "$path:"; then
+    bad "$label (no [$rule] at $path): $(printf '%s' "$out" | tail -3 | tr '\n' ' ')"
+  else
+    ok "$label"
+  fi
+}
+
+fresh; expect "base app passes" 0
+assert_contains "prints what was read" "$out" "checked: 1 build file, 1 adaptive icon, 2 strings files"
+
+# 16 KB packaging: accepted forms
+fresh; expect "16kb: nested blocks" 0
+fresh; gradle <<'KTS'
+android.packaging.jniLibs.useLegacyPackaging = false
+KTS
+expect "16kb: fully dotted" 0
+fresh; gradle <<'KTS'
+android {
+    packaging.jniLibs.useLegacyPackaging = false
+}
+KTS
+expect "16kb: dotted inside android" 0
+fresh; groovy <<'GROOVY'
+android {
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging false
+        }
+    }
+}
+GROOVY
+expect "16kb: Groovy packagingOptions" 0
+fresh; gradle <<'KTS'
+android {
+    packaging {
+        resources { excludes += "/META-INF/*" }
+        jniLibs { useLegacyPackaging = false }
+    }
+}
+/* trailing comment */
+KTS
+expect "16kb: earlier /META-INF/* string" 0
+fresh; gradle <<'KTS'
+android {
+    namespace = "{"
+    packaging { jniLibs { useLegacyPackaging = false } }
+}
+KTS
+expect "16kb: unmatched brace in a string" 0
+fresh; gradle <<'KTS'
+android {
+    namespace = "https://example.invalid"; packaging { jniLibs { useLegacyPackaging = false } }
+}
+KTS
+expect "16kb: https string earlier on the same line" 0
+
+# 16 KB packaging: violations
+v16() { expect "16kb: $1" 1 play_16kb_packaging "${2:-$bk}"; }
+# Put stdin inside android { packaging { jniLibs { } } } of a fresh app.
+inside_jnilibs() {
+  fresh
+  { printf 'android {\n  packaging {\n    jniLibs {\n'; cat; printf '    }\n  }\n}\n'; } >"${app:?}/$bk"
+}
+inside_jnilibs </dev/null; v16 "setting missing"
+inside_jnilibs <<'KTS'
+// useLegacyPackaging = false
+KTS
+v16 "in a line comment"
+inside_jnilibs <<'KTS'
+/*
+useLegacyPackaging = false
+*/
+KTS
+v16 "in a block comment"
+inside_jnilibs <<'KTS'
+/* outer /* inner */
+useLegacyPackaging = false
+*/
+KTS
+v16 "in a nested comment"
+inside_jnilibs <<'KTS'
+val note = "useLegacyPackaging = false"
+KTS
+v16 "in a string"
+inside_jnilibs <<'KTS'
+val note = """
+useLegacyPackaging = false
+"""
+KTS
+v16 "in a raw string"
+fresh; gradle <<'KTS'
+android { useLegacyPackaging = false }
+KTS
+v16 "directly in android"
+fresh; gradle <<'KTS'
+android { packaging { useLegacyPackaging = false } }
+KTS
+v16 "directly in packaging"
+fresh; gradle <<'KTS'
+android { packaging { dex { useLegacyPackaging = false } } }
+KTS
+v16 "in packaging.dex"
+fresh; gradle <<'KTS'
+android { splits { jniLibs { useLegacyPackaging = false } } }
+KTS
+v16 "jniLibs under another block"
+fresh; gradle <<'KTS'
+android { compileSdk = 35 }
+packaging { jniLibs { useLegacyPackaging = false } }
+KTS
+v16 "packaging outside android"
+fresh; gradle <<'KTS'
+android {
+    packaging { jniLibs { useLegacyPackaging = true } }
+    other { useLegacyPackaging = false }
+}
+KTS
+v16 "true in the right place, false elsewhere"
+inside_jnilibs <<'KTS'
+useLegacyPackaging = false
+useLegacyPackaging = true
+KTS
+v16 "false then true"
+inside_jnilibs <<'KTS'
+useLegacyPackaging = falseFlag
+KTS
+v16 "falseFlag"
+inside_jnilibs <<'KTS'
+useLegacyPackaging = false || legacy
+KTS
+v16 "false || x"
+inside_jnilibs <<'KTS'
+useLegacyPackaging = false
+    || legacy
+KTS
+v16 "operator on the next line"
+inside_jnilibs <<'KTS'
+useLegacyPackaging.set(false)
+KTS
+v16 ".set(false)"
+inside_jnilibs <<'KTS'
+if (legacy) useLegacyPackaging = false
+KTS
+v16 "conditional on one line"
+fresh; gradle <<'KTS'
+android {
+    if (release) {
+        packaging { jniLibs { useLegacyPackaging = false } }
+    }
+}
+KTS
+v16 "inside an if block"
+fresh; mkdir -p "$app/lib"; printf 'android { compileSdk = 35 }\n' >"$app/lib/build.gradle.kts"
+v16 "second module without it" "lib/build.gradle.kts"
+fresh; gradle <<'KTS'
+plugins { id("java-library") }
+KTS
+v16 "no android block anywhere" "."
+
+# 16 KB packaging: cannot verify
+fresh; gradle <<'KTS'
+android {
+    packaging { jniLibs { useLegacyPackaging = false } }
+KTS
+expect "16kb: unclosed brace" 2
+fresh; gradle <<'KTS'
+android { packaging { jniLibs { useLegacyPackaging = false } } }
+/* never closed
+KTS
+expect "16kb: unterminated comment" 2
+fresh; groovy <<'GROOVY'
+def pattern = /useLegacyPackaging false/
+android { packagingOptions { jniLibs { useLegacyPackaging false } } }
+GROOVY
+expect "16kb: Groovy slashy string" 2
+fresh; groovy <<'GROOVY'
+def pattern = $/useLegacyPackaging false/$
+android { packagingOptions { jniLibs { useLegacyPackaging false } } }
+GROOVY
+expect "16kb: Groovy dollar slashy string" 2
+
+# Adaptive icon
+adaptive() {
+  { echo '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">'; cat; echo '</adaptive-icon>'; } >"${app:?}/$icon"
+}
+vicon() { expect "icon: $1" 1 play_monochrome_icon "${2:-$icon}"; }
+fresh; expect "icon: monochrome with a drawable" 0
+fresh; adaptive <<'XML'
+<monochrome><vector android:width="24dp"/></monochrome>
+XML
+expect "icon: monochrome with an inline child" 0
+fresh
+{ echo '<?xml version="1.0" encoding="UTF-16"?>'; cat "$base_app/$icon"; } | iconv -f UTF-8 -t UTF-16 >"$app/$icon"
+expect "icon: UTF-16 file with its declaration" 0
+printf '{"banned_url_patterns": ["external-pay"]}\n' >"$tmp/banned.json"
+expect "icon: UTF-16 file with a banned pattern search" 0 "" "" --config "$tmp/banned.json"
+fresh; mkdir -p "$app/$res/drawable"
+printf '<!-- <adaptive-icon> -->\n<vector/>\n' >"$app/$res/drawable/shape.xml"
+expect "icon: <adaptive-icon only in a comment of another drawable" 0
+fresh; adaptive <<'XML'
+<foreground android:drawable="@drawable/fg"/>
+XML
+vicon "monochrome missing"
+fresh; adaptive <<'XML'
+<!-- <monochrome android:drawable="@drawable/mono"/> -->
+XML
+vicon "monochrome commented out"
+fresh; adaptive <<'XML'
+<monochrome/>
+XML
+vicon "monochrome with no drawable"
+fresh; adaptive <<'XML'
+<foreground><monochrome android:drawable="@drawable/mono"/></foreground>
+XML
+vicon "monochrome nested inside another element"
+fresh; rm "${app:?}/${icon:?}"; vicon "no adaptive icon on mobile" "."
+expect "icon: no adaptive icon on tv" 0 "" "" --profile tv
+fresh; printf '<adaptive-icon>\n' >"$app/$icon"; expect "icon: malformed XML" 2
+
+# strings.xml parity
+vstr() { expect "strings: $1" 1 play_strings_parity "${2:-$ja}"; }
+for folder in values-night values-car values-v31 values-land values-mcc310; do
+  fresh; mkdir -p "$app/$res/$folder"
+  printf '<resources><string name="only_here">x</string></resources>\n' >"$app/$res/$folder/strings.xml"
+  expect "strings: extra key in $folder is not a locale" 0
+done
+for folder in values-b+sr+Latn values-mcc310-fr values-fil; do
+  fresh; mkdir -p "$app/$res/$folder"
+  printf '<resources/>\n' >"$app/$res/$folder/strings.xml"
+  vstr "$folder is a locale" "$res/$folder/strings.xml"
+done
+fresh; expect "strings: translatable=false key only in values" 0
+fresh; change "$ja" '/app_name/d'; vstr "key missing"
+fresh; change "$ja" 's|<resources>|<resources><string name="orphan">x</string>|'; vstr "extra key"
+fresh; change "$ja" 's|.*app_name.*|<!-- <string name="app_name">x</string> -->|'; vstr "key commented out in the locale"
+fresh; change "$ja" '/<plurals/d'; vstr "plurals missing"
+fresh; change "$ja" '/<string-array/d'; vstr "string-array missing"
+fresh; rm "${app:?}/${res:?}/values/strings.xml"; vstr "locale with no values"
+for broken in alpha omega; do
+  fresh
+  for module in alpha omega; do mkdir -p "$app/$module/src/main"; cp -R "$base_app/$res" "$app/$module/src/main/res"; done
+  change "$broken/src/main/res/values-ja/strings.xml" '/app_name/d'
+  vstr "two modules, mismatch in $broken only" "$broken/src/main/res/values-ja/strings.xml"
+  assert_eq "strings: only $broken is reported" "$(printf '%s\n' "$out" | grep -c '\[play_strings_parity\]')" 1
+done
+fresh; printf '<resources>\n' >"$app/$ja"; expect "strings: malformed XML" 2
+
+# Files that cannot be read
+if [ "$(id -u)" -ne 0 ]; then
+  for target in "$bk" "$icon" "$res/values/strings.xml" "$main" "$res/values-ja"; do
+    fresh; chmod 000 "${app:?}/$target"
+    expect "files: mode 000 on $target" 2
+    assert_contains "files: names $target" "$out" "$(basename "$target")"
+  done
+  fresh; mkdir -p "$app/locked"; chmod 000 "$app/locked"
+  printf '{"ignore_paths": ["locked/"]}\n' >"$tmp/ignore.json"
+  expect "files: unreadable folder listed in ignore_paths" 0 "" "" --config "$tmp/ignore.json"
+
+  fresh; kept="$tmp/kept-baseline.json"; printf '{"android_global_scope": 7}\n' >"$kept"; cp "$kept" "$kept.orig"
+  chmod 000 "$app/$main"
+  expect "baseline: --write-baseline with an unreadable file" 2 "" "" --baseline "$kept" --write-baseline
+  if cmp -s "$kept" "$kept.orig"; then ok "baseline: old file unchanged"; else bad "baseline: old file changed"; fi
+else
+  echo "skip mode 000 cases (running as root)"
+fi
+fresh; rm "${app:?}/${ja:?}"; ln -s /nonexistent "$app/$ja"
+expect "files: dangling strings.xml link" 2
+fresh; printf 'val x = "\377\376"\n' >"$app/$main"; expect "files: .kt that is not UTF-8" 2
+fresh; printf '\357\273\277package com.example\n' >"$app/$main"; expect "files: .kt with a BOM" 0
+fresh; mkdir -p "$tmp/elsewhere"; ln -s "$tmp/elsewhere" "$app/linked"
+expect "files: symlinked folder is not followed" 0
+assert_contains "files: symlinked folder prints a note" "$out" "note: symlinked folder not followed: linked"
+
+# Config and baseline validation
+for body in '{"banned_url_patterns": "x"}' '{"unknown_key": []}' '{"ignore_paths": [1]}' '{"banned_url_patterns": ["("]}' '[]' '{'; do
+  fresh; printf '%s\n' "$body" >"$tmp/bad.json"
+  expect "config: $body" 2 "" "" --config "$tmp/bad.json"
+done
+for body in '{"android_global_scope": -1}' '{"android_global_scope": "3"}' '{"android_global_scope": 1.5}' '{"android_global_scope": true}' '[]'; do
+  fresh; printf '%s\n' "$body" >"$tmp/bad.json"
+  expect "baseline: $body" 2 "" "" --baseline "$tmp/bad.json"
+done
+
+# Evidence must be real code
+fresh; kotlin <<'KT'
+fun a() { Icon(image /* contentDescription = "x" */) }
+KT
+expect "evidence: contentDescription only in a comment" 1 android_missing_content_description "$main"
+fresh; kotlin <<'KT'
+fun a() { Icon(load("contentDescription = x")) }
+KT
+expect "evidence: contentDescription only in a string" 1 android_missing_content_description "$main"
+fresh
+{ echo 'fun a() { Icon('; for i in $(seq 1 30); do echo "  p$i = $i,"; done; echo '  contentDescription = label) }'; } >"$app/$main"
+expect "evidence: contentDescription past 20 lines" 0
+fresh; kotlin <<'KT'
+fun a() { Icon(image
+KT
+expect "evidence: Icon call never closed" 2
+fresh; kotlin <<'KT'
+fun a() {
+    runCatching { work() } // CancellationException
+}
+KT
+expect "evidence: CancellationException only in a comment" 1 android_runcatching_cancellation "$main"
+fresh; kotlin <<'KT'
+fun a() {
+    runCatching { work() }.onFailure { log("CancellationException") }
+}
+KT
+expect "evidence: CancellationException only in a string" 1 android_runcatching_cancellation "$main"
+fresh; kotlin <<'KT'
+fun a() {
+    runCatching { first() }
+    runCatching { second() }.onFailure { if (it is CancellationException) throw it }
+}
+KT
+expect "evidence: guard of the next runCatching does not count" 1 android_runcatching_cancellation "$main:2"
+for evidence in '// onKeyEvent' 'val s = "onKeyEvent"'; do
+  fresh; printf 'fun a() {\n    %s\n    SwipeToDismissBox(state) {}\n}\n' "$evidence" >"$app/$main"
+  expect "evidence: tv fallback only as $evidence" 1 android_tv_touch_only_gesture "$main" --profile tv
+done
+fresh; kotlin <<'KT'
+/*
+GlobalScope.launch {}
+*/
+KT
+expect "evidence: GlobalScope only in a block comment" 0
+fresh; kotlin <<'KT'
+val a = "GlobalScope.launch {}"
+val b = """
+GlobalScope.launch {}
+"""
+KT
+expect "evidence: GlobalScope only in a string" 0
+fresh; kotlin <<'KT'
+fun `doesn't crash`() {
+    GlobalScope.launch {}
+}
+KT
+expect "evidence: backtick name with an apostrophe" 1 android_global_scope "$main"
+fresh; kotlin <<'KT'
+val a = "x ${map["}"]} y ${'"'}"
+fun b() { GlobalScope.launch {} }
+KT
+expect "evidence: code after nested string interpolation" 1 android_global_scope "$main"
+fresh; kotlin <<'KT'
+fun a() {
+    Text(
+        "Hello"
+    )
+}
+KT
+expect "evidence: Text( with its string on the next line" 1 android_hardcoded_text "$main"
+for source in 'val a = "open' 'val a = """open' '/* open' 'fun `open() {}'; do
+  fresh; printf '%s\n' "$source" >"$app/$main"
+  expect "unterminated: $source" 2
+  assert_contains "unterminated: names file and line for $source" "$out" "$main:1"
+done
+
+# 11. Every toml block in the standards doc parses
+doc="$root/docs/standards/android-ui-standards.md"
+if python3 -c 'import tomllib' 2>/dev/null; then
+  if python3 - "$doc" <<'PY'
+import re, sys, tomllib
+blocks = re.findall(r"^```toml\n(.*?)^```", open(sys.argv[1], encoding="utf-8").read(), re.S | re.M)
+for block in blocks:
+    tomllib.loads(block)
+sys.exit(0 if blocks else "no toml block found")
+PY
+  then ok "docs: toml blocks parse"; else bad "docs: toml blocks do not parse"; fi
+else
+  echo "skip docs toml check (this Python has no tomllib)"
 fi
 
 echo "check-android-ui-standards.test.sh: $pass passed, $fail failed"

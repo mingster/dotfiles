@@ -42,10 +42,12 @@ These rules apply to every Android target (`mobile`, `tv`, and `both`):
 
 Enable `--play-compliance` on release branches and pre-submission checks:
 
-1. **16 KB ELF page size alignment:** configure `packaging { jniLibs { useLegacyPackaging = false } }` in the app `build.gradle.kts` (or `build.gradle`) so native libraries align for 16 KB page-size Android devices.
+1. **16 KB ELF page size alignment:** configure `packaging { jniLibs { useLegacyPackaging = false } }` inside `android { }` in every module's `build.gradle.kts` (or `build.gradle`) so native libraries align for 16 KB page-size Android devices.
 2. **Adaptive monochrome icon:** include a `<monochrome android:drawable="..." />` layer inside the `<adaptive-icon>` XML so themed icons render cleanly on Android 13+.
-3. **`values*/strings.xml` locale parity:** every `res/values-*/strings.xml` file must match the translatable string keys in `res/values/strings.xml` with zero missing or orphaned keys.
+3. **`strings.xml` locale parity:** every locale's `strings.xml` must have the same translatable keys as `values/strings.xml` in the same `res` folder, with zero missing or orphaned keys.
 4. **Configurable banned external-payment URL and keyword patterns:** configure `banned_url_patterns` in `--config` JSON to catch disallowed external checkout URLs or policy-violating billing text before Play review.
+
+The exact contract of each check is under [Limits](#limits).
 
 ## Dual-Layer Lint Strategy
 
@@ -69,7 +71,30 @@ Supported flags:
 * `--config <json>`: optional JSON config (`theme_file_patterns`, `ignore_paths`, `banned_url_patterns`).
 * `--baseline <json>`: ratcheting baseline file. Fails on regressions (`actual > baseline`) and stale-high baselines (`actual < baseline`).
 * `--write-baseline`: writes current counts to `--baseline` and exits `0`.
-* `--play-compliance`: enables the four Play Store compliance checks above.
+* `--play-compliance`: enables the four Play Store compliance checks above and prints how many build files, adaptive icons and strings files were read.
+
+Exit codes:
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Every check read its subject and the subject complies (or matches the baseline) |
+| `1` | A rule is broken, or a required subject is missing |
+| `2` | Cannot verify: bad arguments, config or baseline, an unreadable file or folder, undecodable text, malformed XML, or unbalanced source. The baseline file is left untouched |
+
+An unknown config key, a value that is not a list of strings and a bad regex all exit `2`. Baseline values are whole numbers, 0 or more. A folder matched by `ignore_paths` (for example `"Generated/"`) is never opened. A symlinked folder is not followed and prints a `note:` line. The code shared with the iOS checker is in `script/lib/ui_standards.py` (standard library, Python 3.9 or newer).
+
+## Limits
+
+Layer A is a quick check, not a Kotlin or Groovy parser. It removes comments and string contents first, so a rule never passes because the right words sit in a comment or a string. Apart from the Play checks below, its rules are line based heuristics and can miss cases or report too much. Layer B (Gradle lint) is the type aware check.
+
+What the Play checks accept:
+
+* **16 KB packaging.** Only the path `android` > `packaging` (or `packagingOptions`) > `jniLibs` > `useLegacyPackaging` counts, written as nested blocks, a dotted name, or a mix of both. The only value that counts is the literal `false`, written `= false` or, in Groovy, `useLegacyPackaging false`. `.set(false)`, a variable, an expression or a one line `if` does not count. Every file that configures `android` must set it (libraries too, which a team can record in the baseline), and at least one such file must exist.
+* **Convention plugins.** Settings made in convention plugins or `configure<...> { }` count as missing. Set them in the module or record them in the baseline.
+* **Groovy slashy strings** (`/.../` and `$/.../$`) are not supported and exit `2`.
+* **Monochrome icon.** Every XML file in a `mipmap*` or `drawable*` folder whose root is `<adaptive-icon>` needs a direct `<monochrome>` child with an `android:drawable` attribute or an inline child element. With `--profile mobile` or `both`, at least one adaptive icon must exist. TV apps use a banner, so `tv` does not require one.
+* **Locale parity.** `string`, `plurals` and `string-array` names are compared, without `translatable="false"` entries. A folder is a locale when its first qualifier after `mcc` and `mnc` is a language (`values-ja`, `values-zh-rTW`, `values-b+sr+Latn`). Folders such as `values-night`, `values-v31` or `values-car` are skipped. String resources in any other file than `strings.xml` are not read.
+* **Banned patterns** search the raw text of `.kt`, `.xml`, `.gradle` and `.gradle.kts` files, comments included.
 
 ### Layer B: Gradle Android Lint, Compose Lint Checks, and ktlint Recipe
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hermetic tests for script/check-ios-ui-standards.sh.
+# Hermetic tests for script/check-ios-ui-standards.sh and its shared module script/lib/ui_standards.py.
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -7,7 +7,7 @@ root=$(cd "$here/../.." && pwd -P)
 checker="$root/script/check-ios-ui-standards.sh"
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'chmod -R u+rwX "${tmp:?}" 2>/dev/null; rm -rf "${tmp:?}"' EXIT
 
 pass=0
 fail=0
@@ -220,6 +220,116 @@ if [ "$(id -u)" -ne 0 ]; then
   assert_eq "unreadable swift file exits 2" "$rc" 2
   assert_contains "reports cannot read" "$out" "cannot read"
 fi
+
+# 9. v2 contract cases. Each starts from one passing app and changes one thing.
+n=0
+fresh() {
+  n=$((n + 1)); app="$tmp/case$n"
+  mkdir -p "$app/Views" "$app/en.lproj" "$app/ja.lproj"
+  printf 'import SwiftUI\n' >"$app/Views/Row.swift"
+  printf '"a" = "A";\n"b" = "B";\n' >"$app/en.lproj/Localizable.strings"
+  printf '"a" = "A";\n"b" = "B";\n' >"$app/ja.lproj/Localizable.strings"
+}
+swift() { cat >"${app:?}/Views/Row.swift"; }
+row="Views/Row.swift"
+ja="ja.lproj/Localizable.strings"
+
+# expect <label> <exit> [rule] [path] [extra checker arguments...]
+expect() {
+  local label="$1" want="$2" rule="${3:-}" path="${4:-}"
+  if [ "$#" -ge 4 ]; then shift 4; else shift "$#"; fi
+  out=$(bash "$checker" --root "$app" --play-compliance "$@" 2>&1); rc=$?
+  if [ "$rc" != "$want" ]; then
+    bad "$label (exit $rc, want $want): $(printf '%s' "$out" | tail -3 | tr '\n' ' ')"
+  elif [ -n "$rule" ] && ! printf '%s\n' "$out" | grep -F -- ": [$rule]" | grep -qF -- "$path:"; then
+    bad "$label (no [$rule] at $path): $(printf '%s' "$out" | tail -3 | tr '\n' ' ')"
+  else
+    ok "$label"
+  fi
+}
+
+fresh; expect "base app passes" 0
+
+# Evidence must be real code
+for evidence in '// .focusable()' 'let s = ".focusable()"' '/* .onMoveCommand(perform: move) */' 'let s = ".onMoveCommand(x)"'; do
+  fresh; printf '%s\nlet v = Text(label).swipeActions { }\n' "$evidence" >"$app/$row"
+  expect "evidence: tv fallback only as $evidence" 1 ios_tv_touch_only_gesture "$row" --profile tv
+done
+for evidence in '// relativeTo: .body' '/* ScaledMetric */' '.accessibilityLabel("relativeTo: ScaledMetric")'; do
+  fresh; printf 'let v = Text(label).font(.system(size: 12)) %s\n' "$evidence" >"$app/$row"
+  expect "evidence: scaled font only as $evidence" 1 ios_fixed_font_size "$row"
+done
+fresh; swift <<'SWIFT'
+let v = Text(label).font(.system(size: size, relativeTo: .body))
+SWIFT
+expect "evidence: real relativeTo passes" 0
+fresh; swift <<'SWIFT'
+let c = Color(
+    "#AABBCC"
+)
+SWIFT
+expect "evidence: hex literal on the next line" 1 ios_hardcoded_hex_color "$row"
+fresh; swift <<'SWIFT'
+// Color(hex: "#AABBCC")
+let a = "Color(hex: 1)"
+/* outer /* inner */ Color(hex: 2) */
+let b = """
+Color(hex: 3)
+"""
+let c = #"a "quoted" Color(hex: 4)"#
+SWIFT
+expect "evidence: color only in comments and strings" 0
+fresh; swift <<'SWIFT'
+let a = "it's \(names["}"] ?? ")") done"
+let b = #"raw \#(count) "#
+let c = Color(hex: 1)
+SWIFT
+expect "evidence: code after interpolations and apostrophes" 1 ios_hardcoded_hex_color "$row:3"
+for source in 'let a = "open' 'let a = """open' '/* open' 'let a = #"open"'; do
+  fresh; printf '%s\n' "$source" >"$app/$row"
+  expect "unterminated: $source" 2
+  assert_contains "unterminated: names file and line for $source" "$out" "$row:1"
+done
+
+# Localizable.strings
+vstr() { expect "strings: $1" 1 play_strings_parity "$ja"; }
+fresh; printf '"a" = "A";\n/*\n"b" = "B";\n*/\n' >"$app/$ja"; vstr "key only inside a multi line comment"
+fresh; printf '"a" = "A";\n// "b" = "B";\n' >"$app/$ja"; vstr "key only inside a line comment"
+fresh; printf '"a" = "\\"b\\" = \\"B\\";";\n' >"$app/$ja"; vstr "key only inside a value"
+fresh; printf '/* note */\n"a" = "https://example.invalid/*";\n"b"\n= "two\nlines"; // done\n' >"$app/$ja"
+expect "strings: comments, URLs and multi line values" 0
+fresh; printf '"a" = "A";\n"b" = "B";\n' | iconv -f UTF-8 -t UTF-16 >"$app/$ja"
+expect "strings: UTF-16 with a BOM" 0
+for body in '"a" = "A"' 'a = "A";' '/* /* nested */ */' '/* open'; do
+  fresh; printf '%s\n' "$body" >"$app/$ja"
+  expect "strings: cannot parse $body" 2
+done
+
+# Files, config and baseline
+if [ "$(id -u)" -ne 0 ]; then
+  for target in "$row" "$ja" Views; do
+    fresh; chmod 000 "${app:?}/$target"
+    expect "files: mode 000 on $target" 2
+  done
+  fresh; mkdir -p "$app/Locked"; chmod 000 "$app/Locked"
+  printf '{"ignore_paths": ["Locked/"]}\n' >"$tmp/ignore.json"
+  expect "files: unreadable folder listed in ignore_paths" 0 "" "" --config "$tmp/ignore.json"
+  fresh; kept="$tmp/kept-baseline.json"; printf '{"ios_fixed_font_size": 7}\n' >"$kept"; cp "$kept" "$kept.orig"
+  chmod 000 "$app/$row"
+  expect "baseline: --write-baseline with an unreadable file" 2 "" "" --baseline "$kept" --write-baseline
+  if cmp -s "$kept" "$kept.orig"; then ok "baseline: old file unchanged"; else bad "baseline: old file changed"; fi
+else
+  echo "skip mode 000 cases (running as root)"
+fi
+fresh; printf 'let x = "\377"\n' >"$app/$row"; expect "files: .swift that is not UTF-8" 2
+for body in '{"banned_url_patterns": "x"}' '{"unknown_key": []}'; do
+  fresh; printf '%s\n' "$body" >"$tmp/bad.json"
+  expect "config: $body" 2 "" "" --config "$tmp/bad.json"
+done
+for body in '{"ios_fixed_font_size": -1}' '{"ios_fixed_font_size": "3"}'; do
+  fresh; printf '%s\n' "$body" >"$tmp/bad.json"
+  expect "baseline: $body" 2 "" "" --baseline "$tmp/bad.json"
+done
 
 echo "check-ios-ui-standards.test.sh: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
