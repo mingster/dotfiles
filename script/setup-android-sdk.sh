@@ -187,7 +187,11 @@ fi
 
 # ── Accept SDK licenses ───────────────────────────────────────────────────────
 echo "setup-android-sdk: accepting SDK licenses..."
-{ yes 2>/dev/null; true; } | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+set +o pipefail
+lic_rc=0
+yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || lic_rc=$?
+set -o pipefail
+[ "$lic_rc" -eq 0 ] || { echo "setup-android-sdk: sdkmanager --licenses failed (exit $lic_rc)" >&2; exit "$lic_rc"; }
 
 # ── Install SDK packages ───────────────────────────────────────────────────────
 packages=(
@@ -207,7 +211,7 @@ echo "setup-android-sdk: installing SDK packages..."
 
 # ── Create AVD ────────────────────────────────────────────────────────────────
 if [ -n "$CREATE_AVD" ]; then
-  if "$AVDMANAGER" list avd 2>/dev/null | grep -q "Name: ${CREATE_AVD}$"; then
+  if "$AVDMANAGER" list avd -c 2>/dev/null | grep -F -x -q -- "$CREATE_AVD"; then
     echo "setup-android-sdk: AVD '${CREATE_AVD}' already exists, skipping"
   else
     echo "setup-android-sdk: creating AVD '${CREATE_AVD}'..."
