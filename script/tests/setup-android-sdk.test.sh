@@ -57,7 +57,6 @@ make_avdmanager_absent() {
   cat > "$stubs/avdmanager" <<'SH'
 #!/usr/bin/env bash
 printf "avdmanager %s\n" "$*" >> "$LOG"
-case "$*" in *"list avd"*) echo "Available Android Virtual Devices:" ;; esac
 SH
   chmod +x "$stubs/avdmanager"
 }
@@ -68,7 +67,7 @@ make_avdmanager_present() {
 #!/usr/bin/env bash
 printf "avdmanager %s\n" "\$*" >> "\$LOG"
 case "\$*" in
-  *"list avd"*) printf "Available Android Virtual Devices:\n    Name: %s\n" "$name" ;;
+  *"list avd"*)  echo "$name" ;;
   *"create avd"*) printf "avdmanager create avd called unexpectedly\n" >> "\$LOG"; exit 1 ;;
 esac
 SH
@@ -114,12 +113,14 @@ SH
 chmod +x "$stubs/brew"
 
 cat > "$stubs/curl" <<'SH'
-#!/usr/bin/env bash; printf "curl %s\n" "$*" >> "$LOG"
+#!/usr/bin/env bash
+printf "curl %s\n" "$*" >> "$LOG"
 SH
 chmod +x "$stubs/curl"
 
 cat > "$stubs/unzip" <<'SH'
-#!/usr/bin/env bash; printf "unzip %s\n" "$*" >> "$LOG"
+#!/usr/bin/env bash
+printf "unzip %s\n" "$*" >> "$LOG"
 SH
 chmod +x "$stubs/unzip"
 
@@ -269,6 +270,65 @@ mkdir -p "$HOME"
 grep -q 'brew.*android-commandlinetools' "$log" 2>/dev/null \
   && check "idempotent: cask NOT re-installed on second run" bad \
   || check "idempotent: cask NOT re-installed on second run" ok
+
+# ── 11. sdkmanager --licenses failure exits non-zero ─────────────────────────
+cat > "$T/sdkm-lic-fail" <<'SH'
+#!/usr/bin/env bash
+printf "sdkmanager %s\n" "$*" >> "$LOG"
+case "$*" in *--licenses*) exit 1 ;; esac
+SH
+chmod +x "$T/sdkm-lic-fail"
+export HOME="$T/lic-home" ANDROID_HOME="$T/lic-sdk"
+mkdir -p "$HOME" "$ANDROID_HOME/cmdline-tools/latest/bin"
+cp "$T/sdkm-lic-fail" "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+cp "$stubs/avdmanager" "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
+: > "$log"
+rc=0; "$SCRIPT" --no-emulator > "$T/lic-out" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] && check "sdkmanager --licenses failure exits non-zero" ok \
+  || { check "sdkmanager --licenses failure exits non-zero" bad; cat "$T/lic-out" >&2; }
+
+# ── 12. phone.1 not false-matched by phoneX1 (regex → fixed-string) ──────────
+cat > "$T/avdm-phoneX1" <<'SH'
+#!/usr/bin/env bash
+printf "avdmanager %s\n" "$*" >> "$LOG"
+case "$*" in *"list avd"*) echo "phoneX1" ;; esac
+SH
+chmod +x "$T/avdm-phoneX1"
+export HOME="$T/avd3-home" ANDROID_HOME="$T/avd3-sdk"
+mkdir -p "$HOME" "$ANDROID_HOME/cmdline-tools/latest/bin"
+cp "$stubs/sdkmanager" "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+cp "$T/avdm-phoneX1" "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
+: > "$log"
+rc=0; "$SCRIPT" --create-avd phone.1 > "$T/avd3-out" 2>&1 || rc=$?
+[ "$rc" -eq 0 ] && check "phone.1 not false-matched by phoneX1 (exits 0)" ok \
+  || { check "phone.1 not false-matched by phoneX1 (exits 0)" bad; cat "$T/avd3-out" >&2; }
+grep -q 'avdmanager.*create avd.*phone\.1' "$log" \
+  && check "phone.1 creates AVD (not skipped by phoneX1)" ok \
+  || { check "phone.1 creates AVD (not skipped by phoneX1)" bad; cat "$T/avd3-out" >&2; }
+
+# ── 13. Linux x86_64: uses linux cmdline-tools URL and ~/Android/Sdk default ──
+cat > "$stubs/uname" <<'SH'
+#!/usr/bin/env bash
+case "$1" in -s) echo Linux ;; -m) echo x86_64 ;; *) echo Unknown ;; esac
+SH
+chmod +x "$stubs/uname"
+export HOME="$T/linux-home"
+unset ANDROID_HOME
+mkdir -p "$HOME"
+: > "$log"
+"$SCRIPT" --no-emulator > "$T/linux-out" 2>&1 || true   # fails at unzip/mv; that's expected
+grep -q 'curl.*commandlinetools-linux' "$log" \
+  && check "Linux: uses linux cmdline-tools URL" ok \
+  || { check "Linux: uses linux cmdline-tools URL" bad; cat "$log" >&2; }
+[ -d "$T/linux-home/Android/Sdk/cmdline-tools" ] \
+  && check "Linux: defaults ANDROID_HOME to ~/Android/Sdk" ok \
+  || check "Linux: defaults ANDROID_HOME to ~/Android/Sdk" bad
+# Restore macOS arm64 uname
+cat > "$stubs/uname" <<'SH'
+#!/usr/bin/env bash
+case "$1" in -s) echo Darwin ;; -m) echo arm64 ;; *) echo Unknown ;; esac
+SH
+chmod +x "$stubs/uname"
 
 # ── Summary ───────────────────────────────────────────────────────────────────
 echo ""
