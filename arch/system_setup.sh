@@ -31,19 +31,6 @@ simple() {
     echo ""
 
     echo ""
-    echo -e "\033[1;35myay\033[0m"
-    echo ""
-    if ! command -v yay >/dev/null 2>&1; then
-        sudo pacman -S --needed git base-devel && git clone https://aur.archlinux.org/yay.git && cd yay && makepkg -si
-        yay -Y --gendb
-        if [ -d ./yay ]; then
-            rm -rf yay
-        fi
-    else
-        echo "yay already installed, skipping."
-    fi
-
-    echo ""
     echo -e "\033[1;35mAgent-team core dependencies\033[0m"
     echo ""
     # Core: minimal set for the agent team and remote hosts.
@@ -142,10 +129,23 @@ simple() {
     # Workstation extras (DOTFILES_FULL=1 only)
     # ----------------------------------------------------------------------------------------------
 
-    if [ "${DOTFILES_FULL:-}" = "1" ]; then
+    if [ "${DOTFILES_FULL:-0}" = "1" ]; then
         echo ""
         echo -e "\033[1;35mInstalling workstation extras...\033[0m"
         echo ""
+
+        echo ""
+        echo -e "\033[1;35myay\033[0m"
+        echo ""
+        if ! command -v yay >/dev/null 2>&1; then
+            sudo pacman -S --needed git base-devel && git clone https://aur.archlinux.org/yay.git && cd yay && makepkg -si
+            yay -Y --gendb
+            if [ -d ./yay ]; then
+                rm -rf yay
+            fi
+        else
+            echo "yay already installed, skipping."
+        fi
 
         sudo pacman -S --noconfirm --needed kdiff3 starship tmux lf kitty fastfetch fzf net-tools postgresql
         sudo pacman -S --noconfirm --needed chromium firefox
@@ -173,7 +173,7 @@ simple() {
             cd /tmp &&
                 wget "https://github.com/jesseduffield/lazygit/releases/download/v${LG_VERSION}/lazygit_${LG_VERSION}_Linux_x86_64.tar.gz" &&
                 tar xfv "lazygit_${LG_VERSION}_Linux_x86_64.tar.gz" &&
-                sudo cplazygit /usr/bin/ &&
+                sudo cp lazygit /usr/bin/ &&
                 rm -f "lazygit_${LG_VERSION}_Linux_x86_64.tar.gz"
         else
             echo "lazygit already installed, skipping."

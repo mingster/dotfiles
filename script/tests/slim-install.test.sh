@@ -112,6 +112,25 @@ else
   ok "setup-check.sh: orca CLI check is platform-gated"
 fi
 
+# arch/system_setup.sh: yay must be gated behind DOTFILES_FULL (builds from AUR, not needed for slim agent setup)
+arch_script="$root/arch/system_setup.sh"
+if grep -q 'yay' "$arch_script"; then
+  if in_full_guard "$arch_script" 'yay'; then
+    ok "arch/system_setup.sh: 'yay' is gated by DOTFILES_FULL"
+  else
+    bad "arch/system_setup.sh: 'yay' is called outside DOTFILES_FULL (slim install must not build AUR helper)"
+  fi
+else
+  bad "arch/system_setup.sh: 'yay' not found (removed instead of gated)"
+fi
+
+# arch/system_setup.sh: must not contain the cplazygit typo
+if grep -q 'cplazygit' "$arch_script"; then
+  bad "arch/system_setup.sh: contains 'cplazygit' typo (should be 'cp lazygit')"
+else
+  ok "arch/system_setup.sh: no 'cplazygit' typo present"
+fi
+
 # arch/system_setup.sh: workstation packages must be inside a DOTFILES_FULL block
 for item in 'starship' 'tmux' 'kitty' 'fzf' 'lazygit' 'install_java_dev' 'install_zed'; do
   script="$root/arch/system_setup.sh"
