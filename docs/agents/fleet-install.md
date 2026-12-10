@@ -4,7 +4,7 @@ Read this before changing how a host installs or cleans node, bun, npm or Playwr
 the install step of `script/worktree-setup.sh`, `script/worker-startup.sh`, `script/remote-heavy.sh`,
 `script/prune-node-versions.sh`, `script/weekly-cache-clean.sh`, `script/prune-merged-branches.sh`,
 `script/install-agent-clis.sh` or `script/fleet-toolchain-check.sh`, or before
-cleaning a host's store.
+cleaning a host's store. For full machine setup (never sleep settings, macOS GUI permissions, sign-ins, and `script/check-fleet-host.sh`), see [Fleet host setup guide](fleet-host-setup.md).
 
 ## Where software goes
 

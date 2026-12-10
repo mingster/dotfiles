@@ -101,6 +101,17 @@ Any failure stops at that step and prints the state and the next command. Runnin
 
 Left for the user afterwards: pair Orca on the new host and start the coordinator agent there.
 
+### Post-cutover workload config
+
+After moving the coordinator to a new host, update the fleet workload config and clean up the old host (for full host readiness, see [Fleet host setup guide](fleet-host-setup.md)):
+
+1. **Worker placement and light-only list:** remove the old coordinator from `light_only_hosts` and move it first in `worker_placement.order` so it takes regular builds and verifications.
+2. **New coordinator headroom:** place the new coordinator last in `worker_placement.order` and reserve headroom in `host_caps` and `host_load_ceilings`.
+3. **Fleet pull peers:** update the peer host list in `~/agent-state/fleet-pull.json` so `script/fleet-pull.sh` targets the active peer hosts.
+4. **Local ship config:** create the git-ignored `script/ship.local.json` on the new coordinator with `head_checks_remote` and `verdict_from_repos`.
+5. **Stop leftover handoff runner:** stop any remaining `handoff-runner.sh` process or automation on the old coordinator host.
+6. **Verify host readiness:** run `bash script/check-fleet-host.sh` on the new coordinator (and peers) to confirm never sleep settings, Spotlight exclusions, core CLIs, and `slots.conf`.
+
 ### When the old host comes back
 
 Every `sync.sh push` first fetches origin and reads the `coordinator` line. If this host is not named, it refuses with `coordinator refused: this host is not <name>`, writes `.sync-refused`, alerts the fleet terminals and exits 1, before copying, committing or pushing anything. A failed fetch refuses too. The old host's live files stay as they were and origin is unchanged. The user decides what to keep from them.

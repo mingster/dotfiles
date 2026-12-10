@@ -107,6 +107,7 @@ Pass `--help` for all options, including `--check` (read-only verification), `--
 ## Read more
 
 * [Technical overview](docs/technical-overview.md): setup options, fleet and load, team files, tools, engineering workflow, shared skills and the repository layout.
+* [Fleet host setup guide](docs/agents/fleet-host-setup.md): automated CLI setup (`mac/install_mac_server.sh`), read-only host check (`script/check-fleet-host.sh`), and the human GUI checklist for macOS and Linux fleet machines.
 * [Agent team reference](docs/agents/team-reference.md): every role, rule, target and tool in full.
 * [Coordinator operations](docs/agents/coordinator-operations.md) and [Agent team architecture](docs/agents/agent-team-architecture.md): how the coordinator runs the team.
 * [RELEASE-NOTES.md](RELEASE-NOTES.md): what changed each week, in plain language.

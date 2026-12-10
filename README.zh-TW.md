@@ -107,6 +107,7 @@ bash ~/dotfiles/script/setup-android-sdk.sh
 ## 延伸閱讀
 
 * [技術概覽](docs/technical-overview.md)：安裝選項、機群與負載、團隊檔案、工具、工程流程、共用技能和儲存庫結構。
+* [機群主機設定指南](docs/agents/fleet-host-setup.md)：自動化 CLI 設定（`mac/install_mac_server.sh`）、唯讀主機檢查（`script/check-fleet-host.sh`），以及 macOS 與 Linux 機群電腦的人工 GUI 設定清單。
 * [代理團隊參考](docs/agents/team-reference.md)：每個角色、規則、目標和工具的完整說明。
 * [協調者運作](docs/agents/coordinator-operations.md)和[代理團隊架構](docs/agents/agent-team-architecture.md)：協調者如何帶領團隊。
 * [RELEASE-NOTES.md](RELEASE-NOTES.md)：每週的改動，用白話寫成。
