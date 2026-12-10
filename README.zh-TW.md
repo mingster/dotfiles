@@ -96,6 +96,14 @@ sh install.sh
 
 要讓一個專案擁有自己的代理團隊，執行 `script/agent-team.sh project /path/to/project --project-name <name>`。其餘步驟請看[技術概覽](docs/technical-overview.md#adopt-the-team-in-a-project)（英文）。
 
+如需在代理主機上安裝 Android SDK（不安裝 Android Studio），請先確認 asdf 已安裝（若尚未安裝，執行 `script/install_asdf.sh`），再執行選用的安裝腳本：
+
+```bash
+bash ~/dotfiles/script/setup-android-sdk.sh
+```
+
+加上 `--help` 可查看所有選項，包括 `--check`（唯讀驗證）、`--no-emulator`（只需建置或 adb 的主機）以及 `--create-avd <name>`（建立模擬器映像）。
+
 ## 延伸閱讀
 
 * [技術概覽](docs/technical-overview.md)：安裝選項、機群與負載、團隊檔案、工具、工程流程、共用技能和儲存庫結構。
