@@ -96,6 +96,14 @@ sh install.sh
 
 To give a project its own agent team, run `script/agent-team.sh project /path/to/project --project-name <name>`. The [technical overview](docs/technical-overview.md#adopt-the-team-in-a-project) walks through the rest.
 
+To set up the Android SDK on an agent host (without Android Studio), run the opt-in setup script:
+
+```bash
+bash ~/dotfiles/script/setup-android-sdk.sh
+```
+
+Pass `--help` for all options, including `--check` (read-only verification), `--no-emulator` (build or adb-only hosts), and `--create-avd <name>` (create an emulator image).
+
 ## Read more
 
 * [Technical overview](docs/technical-overview.md): setup options, fleet and load, team files, tools, engineering workflow, shared skills and the repository layout.
