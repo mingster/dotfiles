@@ -61,6 +61,30 @@ orphan_check_worktree() {
   esac
   [ -n "$gitdir" ] && [ ! -e "$gitdir" ]
 }
+# A check slot is this repo's _checks or _checks-N directory, and that path on disk, never a symlink to somewhere else.
+checks_slot_path() {
+  local path=$1 real
+  case "$path" in
+    "$HOME/orca/workspaces/$name"/_checks|"$HOME/orca/workspaces/$name"/_checks-[0-9]*) ;;
+    *) return 1 ;;
+  esac
+  [ -L "$path" ] && return 1
+  [ -d "$path" ] || return 1
+  real=$(cd "$path" && pwd -P) || return 1
+  case "$real" in
+    */_checks|*/_checks-[0-9]*) ;;
+    *) return 1 ;;
+  esac
+}
+# True when some other process has the directory open. No lsof means we cannot see a holder.
+check_dir_held() {
+  local dir=$1 pid
+  command -v lsof >/dev/null 2>&1 || return 1
+  while IFS= read -r pid; do
+    [ -n "$pid" ] && [ "$pid" != "$$" ] && return 0
+  done < <(lsof -t +D "$dir" 2>/dev/null || true)
+  return 1
+}
 # A non-login ssh run has a bare PATH; keep this line the same as in remote-heavy.sh.
 export PATH="$HOME/.bun/bin:$HOME/.asdf/shims:$PATH"
 repo="" pr="" ref="" sha="" worktree="" lock="" db_lock="" refused="" train_heads=""
@@ -396,14 +420,27 @@ if [ -e "$worktree" ] && [ "$(git -C "$worktree" rev-parse --path-format=absolut
   git -C "$worktree" checkout -q --detach "$sha" >> "$log" 2>&1
   git -C "$worktree" clean -fdq -e node_modules >> "$log" 2>&1
 else
-  if [ -e "$worktree" ]; then
-    # A gitfile whose gitdir is gone belongs to a deleted repo. This folder is head-checks' own
-    # path, so delete it and create the worktree again. Anything still unusable checked nothing.
+  if [ -e "$worktree" ] || [ -L "$worktree" ]; then
+    # A gitfile whose gitdir is gone belongs to a deleted repo. A directory with no .git is an
+    # interrupted run (read-only caches included). Both are this slot's own path, so delete them
+    # and create the worktree again. A live process, uncommitted work, or any other path stays.
+    if ! checks_slot_path "$worktree" || check_dir_held "$worktree"; then
+      refused=1
+      usage "cannot replace unusable check worktree: $worktree"
+    fi
+    if [ -e "$worktree/.git" ] || [ -L "$worktree/.git" ]; then
+      dirty=$(git -C "$worktree" status --porcelain --untracked-files=no 2>/dev/null || true)
+      if [ -n "$dirty" ]; then
+        refused=1
+        usage "cannot replace unusable check worktree: $worktree"
+      fi
+    fi
     if ! git -C "$repo" worktree remove --force "$worktree" >/dev/null 2>&1; then
-      if orphan_check_worktree "$worktree"; then
+      if [ ! -e "$worktree/.git" ] || orphan_check_worktree "$worktree"; then
+        chmod -R u+w "$worktree" 2>/dev/null || true
         rm -rf "$worktree" || true
       fi
-      if [ -e "$worktree" ]; then
+      if [ -e "$worktree" ] || [ -L "$worktree" ]; then
         refused=1
         usage "cannot replace unusable check worktree: $worktree"
       fi

@@ -7988,7 +7988,9 @@ def _arm_fault_repo(config, key, armed):
 
 
 def bind_pass_config(config, read_run=None, origin_of=None):
-    """Fill the pass from Orca and git. File runs, label_repo, issue_repo and issue_scan.enabled are ignored.
+    """Fill the pass from Orca and git. File runs, label_repo and issue_repo are ignored.
+
+    issue_scan.enabled false is kept. The pass still checks and ships PRs, and starts no new issues.
 
     Returns 'run', 'no-run', or 'unread'. unread leaves config unchanged.
     """
@@ -8006,8 +8008,11 @@ def bind_pass_config(config, read_run=None, origin_of=None):
     scan = config.get('issue_scan')
     if not isinstance(scan, dict):
         scan = {}
+        file_enabled = True
+    else:
+        file_enabled = scan.get('enabled', True) is not False
     scan.pop('enabled', None)
-    scan['enabled'] = True
+    scan['enabled'] = file_enabled
     scan['run'] = run['id']
     scan['from_terminal'] = run['terminal']
     scan['repos'] = list(repos)
@@ -11407,7 +11412,12 @@ def _issue_scan_pass(
     deferred = [] if deferred is None else deferred
     babysit_owned = set(babysit_repos or ())
     scan = config.get('issue_scan') or {}
-    if not scan.get('enabled'):
+    # A missing enabled key still stops the pass. Explicit false only stops new issue starts.
+    explicit_off = isinstance(config.get('issue_scan'), dict) and scan.get('enabled', True) is False
+    if not scan.get('enabled') and not explicit_off:
+        note_scan_stop(state, now, 'issue_scan_off')
+        return notices, ['issue_scan_off']
+    if explicit_off and not (scan.get('pr_repos') or scan.get('repos')):
         note_scan_stop(state, now, 'issue_scan_off')
         return notices, ['issue_scan_off']
 
@@ -11724,6 +11734,11 @@ def _issue_scan_pass(
                 log_bits.append('rework_fail=%d%s' % (pr_num, suffix))
 
     prune_closed_maps(state, listed, {})
+
+    if explicit_off:
+        note_scan_stop(state, now, 'issue_scan_off')
+        log_bits.append('issue_scan_off')
+        return notices, log_bits
 
     if list_claimed is None:
         # A caller that injects the ready list (tests) gets no claimed list unless it injects one too.

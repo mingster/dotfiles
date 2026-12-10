@@ -1018,6 +1018,59 @@ check "K3 no live Orca Agents: skip line, exit 0" \
   "$([ "$rc" = 0 ] && grep -q 'coord-a prune: orca prune skipped, no live Orca Agents daemon' <<<"$out"; echo $?)"
 check "K3 no live Orca Agents: nothing deleted" "$([ "$(files)" = "$before" ] && ! grep -qE '^(bootout|remove)' "$FX/launchctl.log"; echo $?)"
 
+# Intel brew: a formula with no x86_64 bottle is not upgraded (that path compiles from source).
+intel_bin="$tmp/intel-bin"; intel_log="$tmp/intel-brew.log"; mkdir -p "$intel_bin"
+cat > "$intel_bin/uname" <<'EOS'
+#!/usr/bin/env bash
+case "${1:-}" in -m) echo x86_64 ;; *) echo Darwin ;; esac
+EOS
+ln -s "$(PATH=/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin command -v jq)" "$intel_bin/jq"
+cat > "$intel_bin/brew" <<EOS
+#!/usr/bin/env bash
+echo "brew \$*" >> "$intel_log"
+if [ "\${1:-}" = info ]; then
+  name=\${3:-}
+  if [ "\$name" = shellcheck ]; then
+    printf '%s\n' '{"formulae":[{"bottle":{"stable":{"files":{"arm64_sonoma":{"url":"u"}}}}}]}'
+  else
+    printf '%s\n' '{"formulae":[{"bottle":{"stable":{"files":{"sonoma":{"url":"u"},"arm64_sonoma":{"url":"u"}}}}}]}'
+  fi
+fi
+exit 0
+EOS
+chmod +x "$intel_bin/uname" "$intel_bin/brew"
+cp "$here/fleet-toolchain-check.sh" "$fake_dotfiles/script/"
+: > "$intel_log"
+intel_out=$(
+  PATH="$intel_bin:$fake_bin:/usr/bin:/bin" \
+  FLEET_TOOLCHAIN_PATH="$intel_bin:$fake_bin:/usr/bin:/bin" \
+  FLEET_ORCA_APP_BIN="$fake_bin" \
+  DOTFILES_DIR="$fake_dotfiles" \
+  FLEET_PULL_CONFIG="$tmp/fleet-local-only.json" \
+  FLEET_TOOLCHAIN_VERSIONS="{\"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\"}}" \
+  "$fake_dotfiles/script/fleet-toolchain-check.sh" --apply 2>&1
+)
+check "x86_64 upgrades a bottled formula" "$(grep -qx 'brew upgrade git' "$intel_log"; echo $?)"
+check "x86_64 does not upgrade an unbottled formula" "$(grep -qx 'brew upgrade shellcheck' "$intel_log" && echo 1 || echo 0)"
+check "x86_64 logs the skipped source build" "$(echo "$intel_out" | grep -q 'shellcheck has no x86_64 bottle, not building from source'; echo $?)"
+
+# Idle web/.next and marketing/.next go when no next process is running, and stay when one is.
+next_root="$tmp/next-root/orca/workspaces/app/web"
+market_root="$tmp/next-root/orca/workspaces/app/marketing"
+mkdir -p "$next_root/.next/cache" "$market_root/.next" "$tmp/next-root/orca/workspaces/app/other/.next"
+echo stale > "$next_root/.next/cache/x"; chmod 500 "$next_root/.next" "$next_root/.next/cache"
+echo stale > "$market_root/.next/page"
+echo keep > "$tmp/next-root/orca/workspaces/app/other/.next/keep"
+WRAP_UP_NEXT_PS=/usr/bin/true "$here/wrap-up-fleet.sh" --apply "$tmp/next-root/orca/workspaces" > "$tmp/next-live.out"
+check "a live next process skips .next prune" "$([ -f "$next_root/.next/cache/x" ] && grep -q 'skip .next prune' "$tmp/next-live.out"; echo $?)"
+chmod 700 "$next_root/.next" "$next_root/.next/cache" 2>/dev/null || true
+WRAP_UP_NEXT_PS=/usr/bin/false "$here/wrap-up-fleet.sh" --apply "$tmp/next-root/orca/workspaces" > "$tmp/next-idle.out"
+check "idle host removes web/.next and marketing/.next" "$([ ! -e "$next_root/.next" ] && [ ! -e "$market_root/.next" ]; echo $?)"
+check "idle host leaves a .next that is not web or marketing" "$([ -f "$tmp/next-root/orca/workspaces/app/other/.next/keep" ]; echo $?)"
+mkdir -p "$next_root/.next"; echo again > "$next_root/.next/x"
+WRAP_UP_NEXT_PS=/usr/bin/false "$here/wrap-up-fleet.sh" --dry-run "$tmp/next-root/orca/workspaces" > "$tmp/next-dry.out"
+check "dry run lists the cache and deletes nothing" "$([ -f "$next_root/.next/x" ] && grep -q 'Remove next cache' "$tmp/next-dry.out"; echo $?)"
+
 mac_fixture; mkdir "$D/terminal-host-fresh"; entry prune >/dev/null
 check "K4 an unused folder changed in the last hour is kept, an older one deleted" \
   "$([ -d "$D/terminal-host-fresh" ] && [ ! -e "$D/terminal-host-old" ]; echo $?)"

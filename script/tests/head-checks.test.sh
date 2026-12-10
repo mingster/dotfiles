@@ -400,6 +400,49 @@ esac
         passed+=1; print('ok   unusable check worktree refuses with no receipt')
     else:
         failed+=1; print('FAIL unusable check worktree receipt',refused.returncode,refused.stdout,comments.exists(),order.exists(),(wt/'kept-marker').exists(),(foreign_wt/'live-marker').exists())
+    # A non-git _checks directory with read-only cache files is removed and the checks run.
+    shutil.rmtree(wt, ignore_errors=True)
+    subprocess.run(['git','-C',str(repo),'worktree','prune'],check=True)
+    ro=wt/'web'/'node_modules'/'.cache'/'head-checks-tsc'
+    ro.mkdir(parents=True)
+    (ro/'cache').write_text('stale\n')
+    os.chmod(ro, 0o500)
+    os.chmod(ro/'cache', 0o400)
+    order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
+    healed=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1'},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
+    if (healed.returncode==0 and comments.exists() and comments.read_text().startswith('Checks: PASS head='+orphan_head)
+            and not (ro/'cache').exists() and (wt/'.git').exists()):
+        passed+=1; print('ok   read-only non-git _checks directory is replaced')
+    else:
+        failed+=1; print('FAIL read-only non-git _checks',healed.returncode,healed.stdout,comments.exists())
+    # A live process inside _checks, and a _checks path that is not really a check slot, are left in place.
+    shutil.rmtree(wt, ignore_errors=True)
+    subprocess.run(['git','-C',str(repo),'worktree','prune'],check=True)
+    held=wt/'held'; held.mkdir(parents=True)
+    (held/'stay').write_text('stay\n')
+    os.chmod(held, 0o500)
+    sleeper=subprocess.Popen(['sleep','60'],cwd=str(held))
+    try:
+        order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
+        live=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1'},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
+        if (live.returncode==1 and 'cannot replace unusable check worktree' in live.stdout and (held/'stay').is_file() and not comments.exists()):
+            passed+=1; print('ok   live process in _checks is not removed')
+        else:
+            failed+=1; print('FAIL live _checks',live.returncode,live.stdout,(held/'stay').exists())
+    finally:
+        sleeper.terminate(); sleeper.wait(timeout=5)
+        os.chmod(held, 0o700)
+    other=root/'not-a-check-slot'; other.mkdir()
+    (other/'keep').write_text('keep\n')
+    shutil.rmtree(wt, ignore_errors=True)
+    wt.symlink_to(other)
+    order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
+    linked=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1'},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
+    if (linked.returncode==1 and 'cannot replace unusable check worktree' in linked.stdout and (other/'keep').is_file() and wt.is_symlink() and not comments.exists()):
+        passed+=1; print('ok   a _checks path outside the check slot is not removed')
+    else:
+        failed+=1; print('FAIL non-checks path',linked.returncode,linked.stdout,(other/'keep').exists(),wt.is_symlink())
+    wt.unlink()
 print(f'passed {passed}, failed {failed}')
 sys.exit(bool(failed))
 PY

@@ -408,7 +408,18 @@ if command -v brew >/dev/null 2>&1; then
   case "\$(jq --version 2>/dev/null)" in
     *apple*) try "brew install jq" brew install jq ;;
   esac
-  try "brew upgrade" brew upgrade git gh jq shellcheck
+  # On Intel, an unbottled formula compiles from source (rustc did, for most of an hour). Skip it.
+  if [ "\$(uname -s)" = Darwin ] && [ "\$(uname -m)" = x86_64 ]; then
+    for formula in git gh jq shellcheck; do
+      if brew info --json=v2 "\$formula" 2>/dev/null | jq -e '[.formulae[0].bottle.stable.files // {} | keys[] | select(startswith("arm64_") | not) | select(contains("linux") | not)] | length > 0' >/dev/null; then
+        try "brew upgrade \$formula" env HOMEBREW_NO_BOTTLE_SOURCE_FALLBACK=1 brew upgrade "\$formula"
+      else
+        echo "__brew_skipped__ \$formula has no x86_64 bottle, not building from source"
+      fi
+    done
+  else
+    try "brew upgrade" brew upgrade git gh jq shellcheck
+  fi
 fi
 try bootstrap-asdf-tools bash "$dot/script/bootstrap-asdf-tools.sh" --dotfiles "$dot"
 if [ -n '$node_pin' ] && command -v asdf >/dev/null 2>&1; then
@@ -552,6 +563,7 @@ run_on_host() { # <host> <apply or prune> <script>: run it there and print its m
         echo "fleet-toolchain-check: $h $verb: ${line#__apply_failed__ }"
         rc=1
         ;;
+      __brew_skipped__\ *) echo "fleet-toolchain-check: $h $verb: ${line#__brew_skipped__ }" ;;
       __orca_skipped__\ *) echo "fleet-toolchain-check: $h $verb: orca upgrade skipped, ${line#__orca_skipped__ }" ;;
       __orca_upgraded__\ *) echo "fleet-toolchain-check: $h $verb: orca upgraded to ${line#__orca_upgraded__ }" ;;
       __orca_prune__\ *) echo "fleet-toolchain-check: $h $verb: orca ${line#__orca_prune__ }" ;;
