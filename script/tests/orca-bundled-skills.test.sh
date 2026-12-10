@@ -85,7 +85,34 @@ PATH="$base_path" DOTFILES="$D" bash "$ROOT/script/check-skill-collisions.sh" "$
 check "collision check uses orca from home cli dir" test "$rc" -eq 1
 check "home cli orca collision names bundling" has 'bundled by orca' "$out"
 
-# 8. old layout (tree links): orca installs after migration, so the repo gets no untracked Orca folder.
+# 8. orca only at $HOME/Applications/Orca.app bundle path (not on PATH, not at ~/.orca/cli/bin/orca): setup finds it.
+export HOME="$tmp/home3b"; mkdir -p "$HOME/Applications/Orca.app/Contents/Resources/bin"
+cp "$tmp/bin/orca" "$HOME/Applications/Orca.app/Contents/Resources/bin/orca"
+: > "$ORCA_LOG"
+PATH="$base_path" DOTFILES="$D" bash "$ROOT/script/setup-agent-skills.sh" > "$tmp/setup3b.out" 2>&1
+check "setup uses orca from home app bundle" has 'skills install --all' "$ORCA_LOG"
+check "setup with home app bundle orca prints no missing line" lacks 'orca not found' "$tmp/setup3b.out"
+mkdir -p "$P/.claude/skills/orca-cli"; echo x > "$P/.claude/skills/orca-cli/SKILL.md"
+out="$tmp/coll5b.out"
+PATH="$base_path" DOTFILES="$D" bash "$ROOT/script/check-skill-collisions.sh" "$P" > "$out" 2>&1; rc=$?
+check "collision check uses orca from home app bundle" test "$rc" -eq 1
+check "home app bundle orca collision names bundling" has 'bundled by orca' "$out"
+
+# 9. setup-check.sh finds orca via find_orca_bin when orca only at $HOME/Applications/Orca.app.
+export HOME="$tmp/home3c"; mkdir -p "$HOME/Applications/Orca.app/Contents/Resources/bin"
+cp "$tmp/bin/orca" "$HOME/Applications/Orca.app/Contents/Resources/bin/orca"
+mkdir -p "$HOME/.orca"; echo '{}' > "$HOME/.orca/presets.json"
+mkdir -p "$HOME/.agents/skills/tdd" "$HOME/.claude/skills/tdd"
+mkdir -p "$HOME/.claude" "$HOME/.cursor"
+echo '{"hooks":{"PostToolUse":["x"]}}' > "$HOME/.claude/settings.json"
+echo '{"hooks":{"PostToolUse":["x"]}}' > "$HOME/.cursor/hooks.json"
+out="$tmp/check3c.out"
+PATH="$base_path" DOTFILES="$D" DOTFILES_SKIP_SETUP_CHECK=1 \
+  bash -c '. "'"$ROOT"'/script/lib/orca-bin.sh"; find_orca_bin' > "$out" 2>&1; rc=$?
+check "setup-check.sh find_orca_bin finds orca at home app bundle" test "$rc" -eq 0
+check "setup-check.sh find_orca_bin path matches bundle" has 'Applications/Orca.app' "$out"
+
+# 10. old layout (tree links): orca installs after migration, so the repo gets no untracked Orca folder.
 export HOME="$tmp/home4"; mkdir -p "$HOME"
 touch "$D/install.sh"
 ln -s "$D/.agents" "$HOME/.agents"
@@ -95,7 +122,7 @@ check "tree link host: repo has no untracked orca folder" test ! -e "$D/.agents/
 check "tree link host: orca skill lands in the real home folder" test -f "$HOME/.agents/skills/orca-cli/SKILL.md"
 check "tree link host: home is migrated to real directories" test ! -L "$HOME/.agents"
 
-# 9. #836: dangling links into a dotfiles checkout are relinked (moved) or removed (retired); foreign ones stay.
+# 11. #836: dangling links into a dotfiles checkout are relinked (moved) or removed (retired); foreign ones stay.
 export HOME="$tmp/home5"; mkdir -p "$HOME/.agents/skills" "$HOME/.claude/skills"
 for dst in "$HOME/.agents/skills" "$HOME/.claude/skills"; do
   ln -s "$D/templates/agent-team/.agents/skills/tdd" "$dst/tdd"

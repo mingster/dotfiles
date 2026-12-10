@@ -104,8 +104,9 @@ materialize "$HOME/.claude/skills" skills
 # Orca owns its bundled skills: install them through orca, never link or copy them.
 # Run after the migrations so a tree-linked home cannot route the install into the repo.
 orca_bundled=
-orca_bin=$(command -v orca 2>/dev/null || true)
-[ -n "$orca_bin" ] || { [ -x "$HOME/.orca/cli/bin/orca" ] && orca_bin="$HOME/.orca/cli/bin/orca"; }
+# shellcheck source=lib/orca-bin.sh
+. "$(cd "$(dirname "$0")" && pwd)/lib/orca-bin.sh"
+orca_bin=$(find_orca_bin || true)
 if [ -n "$orca_bin" ]; then
   orca_bundled=$("$orca_bin" skills list 2>/dev/null | sed -n 's/^\([A-Za-z0-9][A-Za-z0-9_-]*\):.*/\1/p')
   "$orca_bin" skills install --all || echo "agent-skills: orca skills install --all failed" >&2

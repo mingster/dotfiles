@@ -13,6 +13,24 @@ DOTFILES="${DOTFILES:-$HOME/dotfiles}"
 . "$(cd "$(dirname "$0")" && pwd)/lib/dotfiles-source.sh"
 require_main_dotfiles setup-orca "$DOTFILES"
 
+# Install the Orca desktop app + CLI when missing (macOS: Homebrew cask; Linux: not available).
+case "${OSTYPE:-}" in
+  darwin*)
+    # Resolve brew even when it was just installed and not yet on PATH (fresh Mac).
+    brew_bin=$(command -v brew 2>/dev/null || true)
+    [ -n "$brew_bin" ] || { [ -x "${HOMEBREW_PREFIX:-/opt/homebrew}/bin/brew" ] && brew_bin="${HOMEBREW_PREFIX:-/opt/homebrew}/bin/brew"; }
+    [ -n "$brew_bin" ] || { [ -x /usr/local/bin/brew ] && brew_bin=/usr/local/bin/brew; }
+    if [ -n "$brew_bin" ]; then
+      "$brew_bin" list --cask stablyai/orca/orca >/dev/null 2>&1 || "$brew_bin" install --cask stablyai/orca/orca
+    else
+      echo "setup-orca: Homebrew not found; skipping Orca cask install."
+    fi
+    ;;
+  linux*)
+    echo "setup-orca: Orca desktop app is macOS-only; skipping install on Linux."
+    ;;
+esac
+
 mkdir -p "$HOME/.orca"
 
 src="$DOTFILES/.orca/presets.json"

@@ -81,6 +81,18 @@ case "$OSTYPE" in
   darwin*)
     echo "dotfiles: macOS — running mac/system_setup.sh"
     bash "$DOTFILES_ROOT/mac/system_setup.sh"
+    # mac/system_setup.sh runs in a subshell; on a fresh Mac where Homebrew was
+    # not on PATH before, re-source shellenv so all subsequent scripts see brew.
+    if ! command -v brew >/dev/null 2>&1; then
+      for _brew_candidate in \
+          "${HOMEBREW_PREFIX:-/opt/homebrew}/bin/brew" \
+          /usr/local/bin/brew; do
+        if [ -x "$_brew_candidate" ]; then
+          eval "$("$_brew_candidate" shellenv)"
+          break
+        fi
+      done
+    fi
     ;;
   linux-gnu* | linux-musl*)
     if [ ! -r /etc/os-release ]; then
@@ -124,17 +136,22 @@ esac
 # Platform setup above supplies asdf/Node. Skip mode returned before any installs.
 bash "$DOTFILES_ROOT/script/install-agent-clis.sh" || exit 1
 
-# AI tooling and editor config (install app first if needed, then configure)
-bash "$DOTFILES_ROOT/script/setup-claude-code.sh"
-bash "$DOTFILES_ROOT/script/setup-claude-desktop.sh"
-bash "$DOTFILES_ROOT/script/setup-cursor.sh"
+# AI tooling and editor config (agent team, always)
+# setup-orca.sh must run before setup-claude-code.sh so setup-agent-skills.sh
+# finds Orca installed and links its bundled skills on a fresh host.
 bash "$DOTFILES_ROOT/script/setup-orca.sh"
-bash "$DOTFILES_ROOT/script/setup-obsidian.sh"
-bash "$DOTFILES_ROOT/script/setup-vscode.sh"
+bash "$DOTFILES_ROOT/script/setup-claude-code.sh"
+bash "$DOTFILES_ROOT/script/setup-cursor.sh"
 bash "$DOTFILES_ROOT/script/setup-antigravity.sh"
-bash "$DOTFILES_ROOT/script/setup-zed.sh"
 bash "$DOTFILES_ROOT/script/setup-grok.sh"
 bash "$DOTFILES_ROOT/script/setup-copilot.sh"
+# Full workstation extras (set DOTFILES_FULL=1 to include)
+if [ "${DOTFILES_FULL:-}" = "1" ]; then
+  bash "$DOTFILES_ROOT/script/setup-claude-desktop.sh"
+  bash "$DOTFILES_ROOT/script/setup-obsidian.sh"
+  bash "$DOTFILES_ROOT/script/setup-vscode.sh"
+  bash "$DOTFILES_ROOT/script/setup-zed.sh"
+fi
 
 case "$OSTYPE" in
   darwin*)

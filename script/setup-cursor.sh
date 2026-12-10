@@ -13,15 +13,18 @@ DOTFILES="${DOTFILES:-$HOME/dotfiles}"
 . "$(cd "$(dirname "$0")" && pwd)/lib/dotfiles-source.sh"
 require_main_dotfiles setup-cursor "$DOTFILES"
 
-# Install the Cursor app (package manager varies by OS)
-case "${OSTYPE:-}" in
-  darwin*)
-    brew list --cask cursor >/dev/null 2>&1 || brew install --cask cursor
-    ;;
-  linux*)
-    command -v cursor >/dev/null 2>&1 || curl https://cursor.com/install -fsS | bash
-    ;;
-esac
+# Install the Cursor app only on full workstation setup (DOTFILES_FULL=1).
+# Config wiring below runs regardless so agents work once Cursor is installed separately.
+if [ "${DOTFILES_FULL:-}" = "1" ]; then
+  case "${OSTYPE:-}" in
+    darwin*)
+      brew list --cask cursor >/dev/null 2>&1 || brew install --cask cursor
+      ;;
+    linux*)
+      command -v cursor >/dev/null 2>&1 || curl https://cursor.com/install -fsS | bash
+      ;;
+  esac
+fi
 
 # Global rules: ~/.cursor/rules → dotfiles/ide/cursor/rules
 mkdir -p "$DOTFILES/ide/cursor/rules"
