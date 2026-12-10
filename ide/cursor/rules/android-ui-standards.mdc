@@ -1,0 +1,14 @@
+---
+description: Shared Android Jetpack Compose (Mobile and TV) UI standards, static linter, Play compliance, and visual review gate
+globs: "**/*.kt,**/res/**/*.xml"
+alwaysApply: false
+---
+
+# Android UI Standards (Mobile and TV)
+
+Read `~/dotfiles/docs/standards/android-ui-standards.md` before building, editing, or reviewing Android Compose UI or resource XML files.
+
+- Enforce Core Compose rules: no hardcoded `Color(0x...)` outside theme files, no hardcoded strings in `Text("...")` (use `stringResource()`), mandatory `contentDescription` on icon actions, `>= 48.dp` touch targets, `>= 11.sp` font sizes (never `.dp`), no nested `AlertDialog` or `ModalBottomSheet`, never swallow `CancellationException` in `runCatching`, and never use `GlobalScope.launch`.
+- Follow `--profile mobile` (adaptive `WindowSizeClass`, Edge-to-Edge `WindowInsets`) or `--profile tv` (`androidx.tv.material3`, D-pad focus navigation, 5% overscan safe area, landscape-only, no touch-only gestures without D-pad fallback).
+- Run the static linter before opening a PR: `bash ~/dotfiles/script/check-android-ui-standards.sh --root <repo> --profile <mobile|tv|both> [--config <json>] [--baseline <json>] [--play-compliance]`.
+- Every UI PR or QA pass must verify Light/Dark mode, orientations, and `1.3x`/`2.0x` font scale and post `Design Parity: PASS` or `Design Parity: FAIL`.

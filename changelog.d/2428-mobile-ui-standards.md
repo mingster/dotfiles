@@ -1,0 +1,1 @@
+feat(mobile): add shared iOS and Android UI standards docs, standalone ratcheting static linters with hermetic tests, glob-scoped agent rules wired via setup-agent-skills.sh, and team review references (#2428).
