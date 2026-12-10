@@ -442,6 +442,73 @@ class IssueScanPass(unittest.TestCase):
         self.assertEqual(notices, [])
         self.assertEqual(log, ['issue_scan_off'])
 
+    def test_enabled_false_checks_and_ships_without_starting_issues(self):
+        head = 'f' * 40
+        ship_head = '9' * 40
+        issues = {REPO: [issue(4, ['ready-for-agent'], self.VALID_BRIEF)]}
+        ship_row = {
+            'number': 8, 'state': 'OPEN', 'isDraft': False, 'headRefOid': ship_head, 'headRefName': 'ship',
+            'statusCheckRollup': [{'name': 'checks', 'conclusion': 'SUCCESS', 'status': 'COMPLETED'}],
+            'comments': [{'body': 'Review: PASS head=%s model=opus' % ship_head}],
+            'labels': [], 'mergeable': 'MERGEABLE',
+            'files': [{'path': 'script/tests/test_x.py', 'additions': 20, 'deletions': 0}],
+            'body': '## Self-check\n$ bash script/checks-local.sh\nexit 0\nBuilder: agent=claude model=sonnet',
+        }
+        with tempfile.TemporaryDirectory() as td:
+            wt = os.path.join(td, 'wt')
+            subprocess.run(['git', 'init', '-q', wt], check=True)
+            cfg = json.loads(json.dumps(self.CONFIG))
+            cfg['issue_scan']['enabled'] = False
+            cfg['issue_scan']['repo_roots'] = {REPO: wt}
+            _, log, starts, _ = self.run_pass(
+                {}, issues, prs_by_repo={REPO: [pr(33, head=head), ship_row]}, detached=True, config=cfg,
+            )
+        joined = ','.join(log)
+        self.assertIn('head_checks_start=' + head[:8], joined)
+        self.assertIn('ship_start=' + ship_head[:8], joined)
+        self.assertIn('issue_scan_off', log)
+        self.assertFalse([bit for bit in log if bit.startswith('issue_start=')], log)
+        self.assertTrue(any('head-checks.sh' in ' '.join(cmd) for cmd in starts), starts)
+        self.assertTrue(any('ship.sh' in ' '.join(cmd) for cmd in starts), starts)
+        self.assertFalse(any('--spec' in cmd and 'issue' in ' '.join(cmd) for cmd in starts), starts)
+
+    def test_a_drain_starts_no_rework_worker(self):
+        head = '1' * 40
+        prs = {REPO: [pr(9, head=head, comments=[{'body': 'Checks: FAIL head=%s' % head}])]}
+        for enabled, started in ((True, 1), (False, 0)):
+            cfg = json.loads(json.dumps(self.CONFIG))
+            cfg['issue_scan']['enabled'] = enabled
+            state = {}
+            _, log, starts, _ = self.run_pass(state, prs_by_repo=prs, config=cfg)
+            self.assertEqual(len(starts), started, (enabled, log))
+            self.assertEqual('rework_drained=9' in log, not enabled, log)
+        # Nothing is recorded during the drain, so the rework starts once it ends.
+        _, log, starts, _ = self.run_pass(state, prs_by_repo=prs)
+        self.assertEqual(len(starts), 1, log)
+
+    def test_a_drain_keeps_tier_0_and_small_prs_waiting_for_the_auto_ship(self):
+        from test_fleet_watch_1730 import PICK, SMALL_CODE, TEST_FILES, pr as tier_pr, scan_config
+        from test_fleet_watch_1730 import REPO as TIER_REPO
+        small = tier_pr(2, SMALL_CODE)
+        small['body'] += '\nCloses #5'  # the size comes from the closing issue's labels
+        starts = []
+        sized = patch.object(fw, 'issue_label_names_or_none', return_value=['size:S'])
+        with tempfile.TemporaryDirectory() as root, sized:
+            config = scan_config(root)
+            config['issue_scan']['enabled'] = False
+            self.assertTrue(fw.tier0_auto_ship_on(config, TIER_REPO))
+            _n, lines, _log = fw.babysit_pass(
+                config, {}, [], pr_fetch=lambda _r: [tier_pr(1, TEST_FILES), small],
+                start_worker=lambda cmd: (starts.append(cmd), fw.BabysitStartResult(0))[1],
+                pick=PICK, owner_check=lambda _pr, **_kw: None,
+            )
+        self.assertEqual(starts, [], lines)
+        self.assertTrue(any('tier0-ship' in line for line in lines), lines)
+        self.assertTrue(any('skip' in line and 'size-s' in line for line in lines), lines)
+
+    def test_a_scan_with_no_enabled_key_does_not_auto_ship(self):
+        self.assertFalse(fw.tier0_auto_ship_on({'issue_scan': {'repos': [REPO]}}, REPO))
+
     def test_no_config_starts_nothing(self):
         notices, log = fw.issue_scan_pass({}, {}, NOW, [])
         self.assertEqual(notices, [])
