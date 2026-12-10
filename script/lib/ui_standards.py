@@ -485,6 +485,9 @@ _FALSE = {
     "groovy": re.compile(r"(?:[ \t\r]*=(?!=)\s*|[ \t]+)false\b"),
 }
 _STATEMENT_END = re.compile(r"[ \t\r]*(?=\n|;|\}|$)")
+# What may follow a name whose value is only read.
+_READ_AFTER = re.compile(r"[ \t\r]*(?:$|[\n;,)\]}]|==|!=|&&|\|\|)")
+_READ_MEMBERS = frozenset({"get", "getOrElse", "getOrNull", "orNull", "isPresent", "toString"})
 
 
 def _starts_statement(code, position):
@@ -500,6 +503,13 @@ def _is_single_false(code, position, language):
         return False
     # An operator on the next line continues the expression.
     return not code[value.end():].lstrip().startswith(("|", "&", ".", "?", "^", "==", "!="))
+
+
+def _is_read(code, position, members):
+    """The name that ends at position is only read. members are the names dotted after the setting."""
+    if members:
+        return members[0] in _READ_MEMBERS
+    return not _ASSIGN.match(code, position) and bool(_READ_AFTER.match(code, position))
 
 
 def gradle_16kb(code, language, rel):
@@ -548,7 +558,7 @@ def gradle_16kb(code, language, rel):
             if not is_target and not starts and not _ASSIGN.match(code, match.end()):
                 continue
             subject = True
-            if is_target:
+            if is_target and not _is_read(code, match.end(), unwrapped[4:]):
                 exact = len(full) == 4 and full == unwrapped
                 good = exact and starts and _is_single_false(code, match.end(), language)
                 settings.append((good, line_of(code, match.start())))
@@ -590,7 +600,8 @@ def resource_keys(resources):
         (child.tag, child.get("name"))
         for child in resources
         if child.tag in ("string", "plurals", "string-array")
-        and child.get("name") and child.get("translatable") != "false"
+        and child.get("name")
+        and "false" not in (child.get("translatable"), child.get(ANDROID_NS + "translatable"))
     }
 
 

@@ -992,6 +992,37 @@ for source in 'val a = "open' 'val a = """open' '/* open' 'fun `open() {}'; do
   assert_contains "unterminated: names file and line for $source" "$out" "$main:1"
 done
 
+# Reading the flag is not setting it.
+for read in 'if (!useLegacyPackaging) { println("off") }' 'println(useLegacyPackaging)' \
+  'val a = useLegacyPackaging' 'if (useLegacyPackaging == false) { println("off") }' \
+  'println(useLegacyPackaging.get())' 'check(useLegacyPackaging != true && ready)'; do
+  inside_jnilibs <<KTS
+useLegacyPackaging = false
+$read
+KTS
+  expect "16kb: read after the setting passes: $read" 0
+done
+fresh; gradle <<'KTS'
+android.packaging.jniLibs.useLegacyPackaging = false
+println(android.packaging.jniLibs.useLegacyPackaging)
+KTS
+expect "16kb: top level read passes" 0
+inside_jnilibs <<'KTS'
+println(useLegacyPackaging)
+KTS
+v16 "a read alone is not a setting"
+for write in 'useLegacyPackaging |= true' 'useLegacyPackaging(true)' 'if (x) useLegacyPackaging.set(true)'; do
+  inside_jnilibs <<KTS
+useLegacyPackaging = false
+$write
+KTS
+  v16 "still a write: $write"
+done
+fresh
+printf '<resources xmlns:android="http://schemas.android.com/apk/res/android"><string name="app_name">S</string><string name="b" android:translatable="false">B</string></resources>\n' >"$app/$res/values/strings.xml"
+printf '<resources><string name="app_name">S</string></resources>\n' >"$app/$ja"
+expect "strings: android:translatable=false key only in values" 0
+
 # Unbalanced ( ) [ ] { } is malformed source, never a pass.
 unbalanced() {
   fresh; printf '%s\n' "$1" >"$app/$main"
