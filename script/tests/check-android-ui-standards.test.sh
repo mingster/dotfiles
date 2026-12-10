@@ -976,7 +976,7 @@ fun work() {
     GlobalScope.launch {}
 }
 KT
-expect "preview: unclosed bracket in expression body skips nothing" 1 android_global_scope "$main"
+expect "preview: unclosed bracket in expression body is malformed" 2
 fresh; kotlin <<'KT'
 @Preview
 @Composable
@@ -991,6 +991,43 @@ for source in 'val a = "open' 'val a = """open' '/* open' 'fun `open() {}'; do
   expect "unterminated: $source" 2
   assert_contains "unterminated: names file and line for $source" "$out" "$main:1"
 done
+
+# Unbalanced ( ) [ ] { } is malformed source, never a pass.
+unbalanced() {
+  fresh; printf '%s\n' "$1" >"$app/$main"
+  expect "unbalanced: $1" 2
+  assert_contains "unbalanced: names file and line for $1" "$out" "$main:1"
+}
+for source in 'fun broken() {' 'val a = f(1' 'val a = b[0' '}' 'val a = 1)' 'val a = 1]' \
+  'fun a() { f(1] }' 'val a = [1)' 'fun a() { ( }' 'val a = "${ ( }"' 'val a = "${ ] }"'; do
+  unbalanced "$source"
+done
+fresh; printf 'fun a() {\n    b()\n' >"$app/$main"
+expect "unbalanced: unclosed brace on a later line" 2
+assert_contains "unbalanced: names the line of the opener" "$out" "unclosed '{' at $main:1"
+fresh; printf 'fun a() {}\n}\n' >"$app/$main"
+expect "unbalanced: extra closer" 2
+assert_contains "unbalanced: names the line of the closer" "$out" "unmatched '}' at $main:2"
+fresh; kotlin <<'KT'
+// } ) ] ( [ {
+/* { /* ( */ [ */
+val a = "} ) ] ( [ {"
+val b = """
+} ) ] ( [ {
+"""
+val c = '{'
+val d = ')'
+val e = '"'
+val f = "\"{"
+val g = "\${"
+val h = "x ${listOf("}", "(")[0]} y ${ run { "]" } }"
+val i = """${"{"} $h ["""
+fun `a ( name {`() {}
+KT
+expect "balanced: brackets in comments, strings and names are ignored" 0
+fresh; printf 'fun broken() {\n' >"$app/$main"; printf '{"android_global_scope": 7}\n' >"$tmp/kept.json"; cp "$tmp/kept.json" "$tmp/kept.orig"
+expect "unbalanced: --write-baseline exits 2" 2 "" "" --baseline "$tmp/kept.json" --write-baseline
+if cmp -s "$tmp/kept.json" "$tmp/kept.orig"; then ok "unbalanced: baseline unchanged"; else bad "unbalanced: baseline changed"; fi
 
 # 11. Every toml block in the standards doc parses
 doc="$root/docs/standards/android-ui-standards.md"

@@ -303,18 +303,40 @@ def _blank(source, ranges):
     return "".join(pieces)
 
 
+_DELIMITER = re.compile(r"[()\[\]{}]")
+_OPENER_OF = {")": "(", "]": "[", "}": "{"}
+
+
+def _check_delimiters(code, rel):
+    """Every ( [ { in code closes in order. code has comments and string contents blanked."""
+    opened = []
+    for match in _DELIMITER.finditer(code):
+        found = match.group()
+        if found not in _OPENER_OF:
+            opened.append(match)
+        elif not opened or opened.pop().group() != _OPENER_OF[found]:
+            raise CannotVerify(f"unmatched '{found}' at {rel}:{line_of(code, match.start())}")
+    if opened:
+        last = opened[-1]
+        raise CannotVerify(f"unclosed '{last.group()}' at {rel}:{line_of(code, last.start())}")
+
+
 def views(source, language, rel="<source>"):
     """Return (code, text), both as long as source with the same newlines.
 
     code has comments and string contents blanked. text has only comments blanked.
-    language is "kotlin", "groovy" or "swift".
+    language is "kotlin", "groovy" or "swift". Kotlin and Swift with unbalanced
+    delimiters raise CannotVerify.
     """
     scanner = _Scanner(source, language, rel)
     try:
         scanner.code(0)
     except RecursionError:
         raise CannotVerify(f"string interpolation nested too deep in {rel}")
-    return _blank(source, scanner.comments + scanner.contents), _blank(source, scanner.comments)
+    code = _blank(source, scanner.comments + scanner.contents)
+    if language != "groovy":
+        _check_delimiters(code, rel)
+    return code, _blank(source, scanner.comments)
 
 
 def line_of(source, position):

@@ -314,6 +314,35 @@ for source in 'let a = "open' 'let a = """open' '/* open' 'let a = #"open"'; do
   assert_contains "unterminated: names file and line for $source" "$out" "$row:1"
 done
 
+# Unbalanced ( ) [ ] { } is malformed source, never a pass.
+for source in 'func broken() {' 'let a = f(1' 'let a = b[0' '}' 'let a = 1)' 'let a = 1]' \
+  'func a() { f(1] }' 'let a = [1)' 'func a() { ( }' 'let a = "\( [ )"' 'let a = "\( } )"'; do
+  fresh; printf '%s\n' "$source" >"$app/$row"
+  expect "unbalanced: $source" 2
+  assert_contains "unbalanced: names file and line for $source" "$out" "$row:1"
+done
+fresh; swift <<'SWIFT'
+// } ) ] ( [ {
+/* { /* ( */ [ */
+let a = "} ) ] ( [ {"
+let b = """
+} ) ] ( [ {
+"""
+let c = #"\( { "#
+let d = ##"} "# ["##
+let e = "\"{"
+let f = "\\("
+let g = "x \(list(")", "}")[0]) y \(run { "]" })"
+let h = #"x \#(f("{")) ("#
+SWIFT
+expect "balanced: brackets in comments and strings are ignored" 0
+fresh; swift <<'SWIFT'
+func a() {
+    let c = Color(hex: 1)
+}
+SWIFT
+expect "balanced: a lint violation still exits 1" 1 ios_hardcoded_hex_color "$row:2"
+
 # Localizable.strings
 vstr() { expect "strings: $1" 1 play_strings_parity "$ja"; }
 fresh; printf '"a" = "A";\n/*\n"b" = "B";\n*/\n' >"$app/$ja"; vstr "key only inside a multi line comment"

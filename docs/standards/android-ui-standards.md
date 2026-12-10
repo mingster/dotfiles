@@ -87,6 +87,8 @@ An unknown config key, a value that is not a list of strings and a bad regex all
 
 Layer A is a quick check, not a Kotlin or Groovy parser. It removes comments and string contents first, so a rule never passes because the right words sit in a comment or a string. Apart from the Play checks below, its rules are line based heuristics and can miss cases or report too much. Layer B (Gradle lint) is the type aware check.
 
+An unterminated comment or string exits `2`. So does a `(`, `[` or `{` that is never closed, an extra closer or a mismatched pair in a `.kt` or `.gradle.kts` file. Brackets in comments, strings, character literals and backtick names do not count. Brackets inside string interpolation do. Groovy `.gradle` files are not checked for `()` and `[]`.
+
 What the Play checks accept:
 
 * **16 KB packaging.** Only the path `android` > `packaging` (or `packagingOptions`) > `jniLibs` > `useLegacyPackaging` counts, written as nested blocks, a dotted name, or a mix of both. The only value that counts is the literal `false`, written `= false` or, in Groovy, `useLegacyPackaging false`. `.set(false)`, a variable, an expression or a one line `if` does not count. Every file that configures `android` must set it (libraries too, which a team can record in the baseline), and at least one such file must exist.

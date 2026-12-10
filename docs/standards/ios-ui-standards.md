@@ -70,7 +70,9 @@ An unknown config key, a value that is not a list of strings and a bad regex all
 
 The checker is a quick check, not a Swift parser. It removes comments and string contents first, so a rule never passes because the right words sit in a comment or a string. Its rules are line based heuristics and can miss cases or report too much. It does not run Xcode. For Android, the type aware check is Layer B (Gradle lint) in the Android standards.
 
-* An unterminated comment or string exits `2`. Swift regex literals are not recognised, so a regex literal that holds a quote can cause this. List such a file in `ignore_paths`.
+* An unterminated comment or string exits `2`.
+* A `(`, `[` or `{` that is never closed, an extra closer or a mismatched pair in a `.swift` file exits `2`. Brackets in comments and strings do not count. Brackets inside string interpolation do.
+* Swift regex literals are not recognised, so a regex literal that holds a quote, `/*` or a lone bracket can exit `2`. List such a file in `ignore_paths`.
 * Locale parity (`--play-compliance`) reads only `*.lproj/Localizable.strings`, as comments plus `"key" = "value";` statements (UTF-8, or UTF-16 with a byte order mark). Anything else in the file exits `2`.
 * `.xcstrings` files and strings tables with other names are not read.
 * A project with no `Localizable.strings` passes the parity check.
