@@ -274,6 +274,8 @@ else
     cron_warn "$CRON_PLIST_SRC not found; skipping LaunchAgent install."
 fi
 
-if [ -f "$HOME/dotfiles/mac/install_my_software.sh" ]; then
-  bash "$HOME/dotfiles/mac/install_my_software.sh"
+if [ "${DOTFILES_FULL:-}" = "1" ]; then
+  if [ -f "$HOME/dotfiles/mac/install_my_software.sh" ]; then
+    bash "$HOME/dotfiles/mac/install_my_software.sh"
+  fi
 fi

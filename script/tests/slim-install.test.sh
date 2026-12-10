@@ -44,7 +44,7 @@ for item in setup-claude-desktop setup-obsidian setup-vscode setup-zed; do
 done
 
 # mac/system_setup.sh: workstation packages must be inside a DOTFILES_FULL block
-for item in 'install --cask kitty' 'lazygit' 'font-hack-nerd-font' 'install_java_dev' 'install_zed' 'install tmux' 'starship' 'mas '; do
+for item in 'install --cask kitty' 'lazygit' 'font-hack-nerd-font' 'install_java_dev' 'install_zed' 'install tmux' 'starship' 'mas ' 'install_my_software'; do
   script="$root/mac/system_setup.sh"
   if grep -q "$item" "$script"; then
     if in_full_guard "$script" "$item"; then
@@ -263,6 +263,38 @@ if grep -q 'stablyai/orca' "$brew_log" 2>/dev/null; then
 else
   bad "setup-orca.sh: did not call fake brew via HOMEBREW_PREFIX (PATH=${safe_path})"
   sed 's/^/  /' "$tmp_rt/orca.out"
+fi
+
+# Runtime: setup-orca.sh exits 0, logs the skip message, and links presets.json
+# when brew is absent from PATH, HOMEBREW_PREFIX, /opt/homebrew/bin, and /usr/local/bin.
+# Only testable on ARM macOS where /usr/local/bin/brew is not present.
+if [ "$(uname -m)" = "arm64" ] && [ ! -x /usr/local/bin/brew ]; then
+  tmp_nb="$tmp_rt/no-brew-home"; mkdir -p "$tmp_nb/.orca"
+  no_brew_prefix="$tmp_rt/empty-hb"; mkdir -p "$no_brew_prefix/bin"
+  safe_path_nb=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v 'homebrew\|Homebrew\|linuxbrew' | tr '\n' ':' | sed 's/:$//')
+  no_brew_out="$tmp_rt/no-brew.out"
+  HOME="$tmp_nb" HOMEBREW_PREFIX="$no_brew_prefix" OSTYPE="darwin23.0" PATH="$safe_path_nb" \
+    DOTFILES="$root" bash "$root/script/setup-orca.sh" > "$no_brew_out" 2>&1
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    ok "setup-orca.sh: exits 0 when brew absent everywhere"
+  else
+    bad "setup-orca.sh: exited $rc when brew absent everywhere (expected 0)"
+    sed 's/^/  /' "$no_brew_out"
+  fi
+  if grep -q 'skipping Orca cask install' "$no_brew_out"; then
+    ok "setup-orca.sh: logs skip message when brew absent everywhere"
+  else
+    bad "setup-orca.sh: missing skip message when brew absent everywhere"
+    sed 's/^/  /' "$no_brew_out"
+  fi
+  if [ -L "$tmp_nb/.orca/presets.json" ]; then
+    ok "setup-orca.sh: links presets.json when brew absent everywhere"
+  else
+    bad "setup-orca.sh: did not link presets.json when brew absent everywhere"
+  fi
+else
+  ok "setup-orca.sh: brew-absent test skipped (not ARM or /usr/local/bin/brew present)"
 fi
 
 # setup-check.sh: sources orca-bin.sh so find_orca_bin is available on Darwin

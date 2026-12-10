@@ -17,9 +17,15 @@ require_main_dotfiles setup-orca "$DOTFILES"
 case "${OSTYPE:-}" in
   darwin*)
     # Resolve brew even when it was just installed and not yet on PATH (fresh Mac).
-    brew_bin=$(command -v brew 2>/dev/null || true)
-    [ -n "$brew_bin" ] || { [ -x "${HOMEBREW_PREFIX:-/opt/homebrew}/bin/brew" ] && brew_bin="${HOMEBREW_PREFIX:-/opt/homebrew}/bin/brew"; }
-    [ -n "$brew_bin" ] || { [ -x /usr/local/bin/brew ] && brew_bin=/usr/local/bin/brew; }
+    if brew_bin=$(command -v brew 2>/dev/null); then
+      :
+    elif [ -x "${HOMEBREW_PREFIX:-/opt/homebrew}/bin/brew" ]; then
+      brew_bin="${HOMEBREW_PREFIX:-/opt/homebrew}/bin/brew"
+    elif [ -x /usr/local/bin/brew ]; then
+      brew_bin=/usr/local/bin/brew
+    else
+      brew_bin=""
+    fi
     if [ -n "$brew_bin" ]; then
       "$brew_bin" list --cask stablyai/orca/orca >/dev/null 2>&1 || "$brew_bin" install --cask stablyai/orca/orca
     else
