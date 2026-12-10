@@ -1068,6 +1068,56 @@ android {
 GROOVY
   v16 "Groovy still a write: $write" "app/build.gradle"
 done
+# A write counts as an override wherever jniLibs is in its chain, whatever block wraps it.
+for write in 'also { useLegacyPackaging = true }' 'run { useLegacyPackaging = true }' \
+  'also { it.useLegacyPackaging = true }' 'let { it.useLegacyPackaging.set(true) }' \
+  'this.useLegacyPackaging = true'; do
+  inside_jnilibs <<KTS
+useLegacyPackaging = false
+$write
+KTS
+  v16 "wrapped override: $write"
+done
+for write in 'afterEvaluate { android.packaging.jniLibs.useLegacyPackaging = true }' \
+  'project.android.packaging.jniLibs.useLegacyPackaging = true' \
+  'android.packaging.jniLibs.run { useLegacyPackaging = true }' \
+  'android { packaging { jniLibs.apply { useLegacyPackaging = true } } }' \
+  'androidComponents { finalizeDsl { it.packaging.jniLibs.useLegacyPackaging = true } }' \
+  'extensions.configure<Any> { packaging { jniLibs { useLegacyPackaging = true } } }'; do
+  fresh; gradle <<KTS
+android.packaging.jniLibs.useLegacyPackaging = false
+$write
+KTS
+  v16 "wrapped override: $write"
+done
+fresh; gradle <<'KTS'
+android.packaging.jniLibs.useLegacyPackaging = false
+KTS
+printf 'subprojects { afterEvaluate { android.packaging.jniLibs.useLegacyPackaging = true } }\n' >"$app/build.gradle.kts"
+v16 "override in a root file that does not configure android" "build.gradle.kts"
+for write in 'also { useLegacyPackaging true }' 'with(it) { jniLibs.useLegacyPackaging = true }'; do
+  fresh; groovy <<GROOVY
+android {
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging false
+            $write
+        }
+    }
+}
+GROOVY
+  v16 "Groovy wrapped override: $write" "app/build.gradle"
+done
+for fine in 'android { packaging { dex { useLegacyPackaging = true } } }' \
+  'afterEvaluate { android.packaging.jniLibs.useLegacyPackaging = false }' \
+  'afterEvaluate { println(android.packaging.jniLibs.useLegacyPackaging) }' \
+  'android.packaging.jniLibs.useLegacyPackaging.let { seen = it }'; do
+  fresh; gradle <<KTS
+android.packaging.jniLibs.useLegacyPackaging = false
+$fine
+KTS
+  expect "16kb: not an override: $fine" 0
+done
 fresh
 printf '<resources xmlns:android="http://schemas.android.com/apk/res/android"><string name="app_name">S</string><string name="b" android:translatable="false">B</string></resources>\n' >"$app/$res/values/strings.xml"
 printf '<resources><string name="app_name">S</string></resources>\n' >"$app/$ja"

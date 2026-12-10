@@ -494,6 +494,7 @@ _CALL = {
     "kotlin": re.compile(r"[ \t\r]*[({]"),
     "groovy": re.compile(r"[ \t\r]*[({]|[ \t]+(?!(?:as|in|instanceof)\b)(?=[\w\"'$\[]|!(?!=))"),
 }
+_FLAG_NAMES = ("useLegacyPackaging", "setUseLegacyPackaging")
 _SETTERS = frozenset({"set", "convention", "value"})
 # ?.set and !!.set, which the name token does not include.
 _SAFE_MEMBER = re.compile(r"\s*(?:\?|!!)\s*\.\s*([^\W\d]\w*)")
@@ -523,17 +524,35 @@ def _is_write(code, position, members, language):
     if safe:
         members, position = members + [safe.group(1)], safe.end()
     if _WRITE_ASSIGN.match(code, position):
-        return True
+        # "setting.let { other = it }" assigns something else.
+        return not members
     if members and members[-1] not in _SETTERS:
         return False
     return bool(_CALL[language].match(code, position))
+
+
+def _is_override(code, position, chain, language):
+    """chain, ending at position, writes anything but false to the jniLibs flag.
+
+    jniLibs may sit anywhere before the flag, so a wrapper such as also { } or
+    afterEvaluate { } cannot hide the write.
+    """
+    flag = next((i for i in reversed(range(len(chain))) if chain[i] in _FLAG_NAMES), None)
+    if flag is None or "jniLibs" not in chain[:flag]:
+        return False
+    members = chain[flag + 1:]
+    if not _is_write(code, position, members, language):
+        return False
+    plain = not members and chain[flag] == "useLegacyPackaging"
+    return not (plain and _is_single_false(code, position, language))
 
 
 def gradle_16kb(code, language, rel):
     """Read android > packaging > jniLibs > useLegacyPackaging from the code view.
 
     Return (is_subject, problem line or None). is_subject means the file configures
-    android. A subject complies when it sets the path at least once, always to false.
+    android or overrides the flag. A subject complies when it sets the exact path at
+    least once and never writes anything but false to the flag.
     """
     stack = []
     last_name = None
@@ -565,14 +584,19 @@ def gradle_16kb(code, language, rel):
             starts = _starts_statement(code, match.start())
             full = path() + re.split(r"\s*\.\s*", match.group())
             unwrapped = [part for part in full if part != "?"]
-            if not unwrapped or unwrapped[0] != "android":
-                continue
             is_target = (
                 len(unwrapped) >= 4
+                and unwrapped[0] == "android"
                 and unwrapped[1] in ("packaging", "packagingOptions")
                 and unwrapped[2] == "jniLibs"
-                and unwrapped[3] in ("useLegacyPackaging", "setUseLegacyPackaging")
+                and unwrapped[3] in _FLAG_NAMES
             )
+            if not is_target and _is_override(code, match.end(), unwrapped, language):
+                subject = True
+                settings.append((False, line_of(code, match.start())))
+                continue
+            if not unwrapped or unwrapped[0] != "android":
+                continue
             if not is_target and not starts and not _ASSIGN.match(code, match.end()):
                 continue
             subject = True
