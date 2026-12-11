@@ -312,8 +312,18 @@ class StartGuards(unittest.TestCase):
     def test_secops_starts_in_one_pass_stop_at_the_pass_cap(self):
         rows = [secops_row(n) for n in range(7, 12)]
         commands, lines, _ = run_pass(rows)
-        self.assertLessEqual(len(secops_titles(commands)), fw.BABYSIT_PASS_CAP)
-        self.assertTrue(any('secops-max-workers' in line for line in lines), lines)
+        self.assertLessEqual(len(commands), fw.BABYSIT_PASS_CAP)
+        self.assertTrue(any(line.endswith('action=skip cap') for line in lines), lines)
+
+    def test_qa_and_secops_share_one_per_pass_cap(self):
+        with patch.object(fw, 'babysit_cap', return_value=1):
+            commands, _, state = run_pass([secops_row(7)])
+            self.assertEqual(len(commands), 1)
+            commands, _, _ = run_pass([secops_row(7)], dry_run=True)
+            self.assertEqual(commands, [])
+        with patch.object(fw, 'babysit_cap', return_value=2):
+            commands, _, _ = run_pass([secops_row(7)])
+            self.assertEqual(titles(commands), ['#7|qa-sdet', '#7|secops-finops'])
 
 
 class Rearm(unittest.TestCase):
