@@ -494,7 +494,7 @@ host_check() {
 # --- startup lock: one start per <repo>#<issue>|<role> at a time (#2452) ---
 
 lock_mtime() { # <path> -> epoch seconds of the last change
-  stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0
+  stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0 # GNU first: its `stat -f` is a different command
 }
 
 # Remove the lock only when this process owns it, so a start never frees another holder's lock.
@@ -513,28 +513,35 @@ startup_lock_stale() { # <lock dir>: true when its holder is dead or it is older
   [ $(($(date +%s) - $(lock_mtime "$d"))) -gt "$ttl" ]
 }
 
-# mkdir is atomic on macOS and Linux, so exactly one caller creates the folder. A stale lock is renamed away
-# (one atomic step) and acquisition retried once. Exit 2 when a live holder owns it.
+# Take the lock only through mkdir, which is atomic on macOS and Linux. A stale lock is reaped under a short-lived
+# reap lock (a second mkdir) that rechecks staleness first, so two reapers never delete a lock the other just took.
+# Acquisition is retried once after a reap. Exit 2 when a live holder owns it.
+reap_stale_startup_lock() { # <lock dir>: true when it was stale and is gone
+  local lock=$1 reap="$1.reap" ok=1 seen
+  if [ -d "$reap" ] && startup_lock_stale "$reap"; then rm -rf "$reap"; fi
+  mkdir "$reap" 2>/dev/null || return 1
+  if startup_lock_stale "$lock"; then
+    seen=$(cat "$lock/pid" 2>/dev/null || true)
+    rm -rf "$lock" && ok=0
+    echo "worker-startup: reaped stale startup lock $(basename "$lock") (holder ${seen:-unknown})" >&2
+  fi
+  rmdir "$reap" 2>/dev/null || true
+  return "$ok"
+}
+
 acquire_startup_lock() { # <title> <repo or worktree id>
-  local root key lock seen attempt
+  local root key lock attempt
   root=${WORKER_STARTUP_LOCK_DIR:-$HOME/.local/state/agent-team/startup-locks}
   key=$(state_slug "$2#${1#\#}")
   lock="$root/$key"
   mkdir -p "$root" || die "cannot make the startup lock folder $root"
   for attempt in 1 2; do
     if mkdir "$lock" 2>/dev/null; then
-      printf '%s\n' "$$" >"$lock/pid"
-      STARTUP_LOCK_DIR=$lock
+      STARTUP_LOCK_DIR=$lock # set first, so the exit trap frees it even when the pid write fails
+      printf '%s\n' "$$" >"$lock/pid" || { rm -rf "$lock"; STARTUP_LOCK_DIR=; echo "worker-startup: cannot write the startup lock pid" >&2; exit 1; }
       return 0
     fi
-    if [ "$attempt" = 1 ] && startup_lock_stale "$lock"; then
-      seen=$(cat "$lock/pid" 2>/dev/null || true)
-      if mv "$lock" "$lock.stale.$$" 2>/dev/null; then
-        echo "worker-startup: reaped stale startup lock for $key (holder ${seen:-unknown})" >&2
-        rm -rf "$lock.stale.$$"
-      fi
-      continue
-    fi
+    [ "$attempt" = 1 ] && startup_lock_stale "$lock" && reap_stale_startup_lock "$lock" && continue
     break
   done
   echo "worker-startup: refused: $key startup lock already held" >&2

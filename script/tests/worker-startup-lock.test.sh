@@ -101,6 +101,18 @@ check "live fresh lock: not removed" "$([ -d "$locks/$key" ] && echo kept || ech
 check "live fresh lock: no worker-start" "$(starts)" 0
 rm -rf "$locks/$key"
 
+# 5b. Several starts racing to reap one stale lock: exactly one wins, the rest are refused.
+: >"$tmp/orca.log"
+mkdir "$locks/$key"; printf '%s\n' "$dead" >"$locks/$key/pid"
+pids=()
+for n in 1 2 3 4 5; do START_SLEEP=3 start "r$n" & pids+=($!); done
+ok=0; refused=0
+for p in "${pids[@]}"; do wait "$p"; rc=$?; [ "$rc" -ne 0 ] || ok=$((ok + 1)); [ "$rc" -ne 2 ] || refused=$((refused + 1)); done
+check "reap race: one start wins" "$ok" 1
+check "reap race: the others exit 2" "$refused" 4
+check "reap race: one worker-start" "$(starts)" 1
+check "reap race: no lock or reap folder left" "$(nlocks)" 0
+
 # 6. The lock is gone after a failed start, and after a start that dies on TERM.
 : >"$tmp/orca.log"
 START_FAIL=1 start g; rc_g=$?
