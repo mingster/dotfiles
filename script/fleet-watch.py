@@ -10663,10 +10663,10 @@ def babysit_pass(
                     picks[key] = pick(role)
         return picks[key]
 
-    secops_pass_starts = [0]
-
     def secops_lane(repo, pr_row, root, workers_now):
-        """Start a secops-finops verifier beside the qa one when this PR needs that Verdict at its head (#2449)."""
+        """Start a secops-finops verifier beside the qa one when this PR needs that Verdict at its head (#2449).
+        It shares the pass start counter with the qa lane, so both together stay within babysit.per_pass_cap."""
+        nonlocal started
         number, head = pr_row.get('number'), pr_row.get('headRefOid') or ''
         if not run_id or not from_terminal or not root:
             return
@@ -10706,11 +10706,17 @@ def babysit_pass(
         detail = 'agent=%s model=%s %s' % (agent, model, reason)
         if tag:
             detail = '%s %s' % (detail, tag)
+        if started >= cap:
+            lines.append(_babysit_line(repo, number, head, 'skip', 'cap'))
+            log_bits.append('cap')
+            count_refused('host_cap')
+            return
         if dry_run:
             lines.append(_babysit_line(repo, number, head, 'secops', detail))
+            started += 1
             return
-        # Starts made earlier in this pass are not in the worker snapshot, so count them against both caps.
-        if secops_pass_starts[0] >= cap or at_max_workers(config, workers_now, slack=1 - secops_pass_starts[0]):
+        # Starts made earlier in this pass are not in the worker snapshot, so count them against the host cap.
+        if at_max_workers(config, workers_now, slack=1 - started):
             lines.append(_babysit_line(repo, number, head, 'skip', 'secops-max-workers'))
             return
         if sibling_fetch is not None:
@@ -10760,7 +10766,7 @@ def babysit_pass(
         if own is not None:
             own.update(repo=repo, pr=number, head=head, agent=agent)
         state.setdefault('secops_started', {})[mark_key] = {'head': head, 'at': now}
-        secops_pass_starts[0] += 1
+        started += 1
         count_worker_started()
         lines.append(_babysit_line(repo, number, head, 'secops', detail))
         log_bits.append('secops=%s' % number)
