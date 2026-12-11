@@ -1,0 +1,13 @@
+---
+description: Shared iOS and iPadOS SwiftUI UI standards, static linter, and visual review gate
+globs: "**/*.swift"
+alwaysApply: false
+---
+
+# iOS and iPadOS UI Standards
+
+Read `~/dotfiles/docs/standards/ios-ui-standards.md` before building, editing, or reviewing SwiftUI views.
+
+- Follow Apple HIG fail criteria: no `.navigationBarTitleDisplayMode(.large)` on root tab views, no forms in `.popover(`, crisp `>= 44 pt` modal header actions, immediate local state refresh after mutations, Dynamic Type scaling (no fixed `.font(.system(size: ...))` on body copy), safe area compliance, semantic Light/Dark tokens (no hardcoded hex colors outside theme files), and localization key parity.
+- Run the static linter before opening a PR: `bash ~/dotfiles/script/check-ios-ui-standards.sh --root <repo> [--config <json>] [--baseline <json>]`.
+- Every UI PR or QA pass must verify Light/Dark mode, orientations, and `1.3x`/`2.0x` Dynamic Type and post `Design Parity: PASS` or `Design Parity: FAIL`.
