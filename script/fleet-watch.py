@@ -7178,7 +7178,7 @@ def work_order_settings(config, now=None):
     if not isinstance(block, dict):
         return None
     out = []
-    for key, default in (('min_active', 3), ('target_workers', 8)):
+    for key, default in (('min_active', 6), ('target_workers', 8)):
         try:
             out.append(int(block.get(key, default)))
         except (TypeError, ValueError):
@@ -11368,6 +11368,21 @@ def stage_budget_nudger(rpc_call=None):
     return nudge
 
 
+def under_floor_notice(config, workers, log_bits, deferred):
+    """`under floor: N of M active (min_active)` when live workers are below min_active while ready work existed (#2454)."""
+    order = work_order_settings(config)
+    if order is None:
+        return None
+    min_active = order[0]
+    started = sum(1 for bit in log_bits if bit.startswith(('issue_start=', 'rework_start=')))
+    live = active_worker_count(workers) + started
+    if live >= min_active:
+        return None
+    if not deferred and not started:
+        return None
+    return 'under floor: %d of %d active (min_active)' % (live, min_active)
+
+
 def fill_gap_notice(config, now, workers, log_bits, deferred):
     """`fill gap: L of T live, K ready not started (reasons)` when starts were refused below target_workers, else None (#1778)."""
     order = work_order_settings(config)
@@ -11393,9 +11408,12 @@ def _deferred_reasons(deferred):
 
 
 def issue_scan_pass(config, state, now, workers, *args, **kwargs):
-    """The pass of `_issue_scan_pass`, plus one fill-gap line when starts fell short of target_workers (#1778)."""
+    """The pass of `_issue_scan_pass`, plus fill-gap and under-floor lines when starts fell short (#1778, #2454)."""
     deferred = []
     notices, log_bits = _issue_scan_pass(config, state, now, workers, *args, deferred=deferred, **kwargs)
+    floor = under_floor_notice(config, workers, log_bits, deferred)
+    if floor:
+        notices.append(floor)
     gap = fill_gap_notice(config, now, workers, log_bits, deferred)
     if gap:
         notices.append(gap)

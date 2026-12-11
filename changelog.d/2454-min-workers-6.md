@@ -1,0 +1,1 @@
+Raise `work_order.min_active` default from 3 to 6 in `fleet-watch.py`, update example config (`min_active=6`, `target_workers=9`, `max_workers=12`), document the 6-worker floor in `team.md`, and emit an under-floor digest notice when live workers fall below `min_active` while ready work exists.
