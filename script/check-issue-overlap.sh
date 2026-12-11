@@ -5,8 +5,8 @@
 # status:進行中 and the file lists of open PRs (a PR that closes or refs <issue> is its own work, skipped).
 # Prints each overlap and exits 1 on any. Exit 0: none. Exit 2: usage.
 # --live-issues N,N (#2453): the issues with a live worker in the active run (worker-startup.sh passes it only when it could
-# read the run). Then an in-progress issue not in the list, or labeled tracking, is a stale label: skipped and printed, not
-# an overlap. An empty list means no live worker. Without the flag every in-progress issue counts. Open PRs always count.
+# read the run). Then a tracking epic is skipped, and so is an in-progress issue not in the list (a stale label); both are printed,
+# not counted as an overlap. An empty list means no live worker. Without the flag every in-progress issue counts. Open PRs always count.
 # Also warns (stderr, exit unchanged) when the Allowed files mix owner-reviewed files with code (#1748): file two issues.
 # An entry that ends in / covers every file under it. Bundle overlapping work into one issue.
 # Shared append-only paths (#2050): the config key overlap_shared_paths (a list of globs, in $FLEET_WATCH_CONFIG or
@@ -101,6 +101,9 @@ inflight=$(gh issue list ${r[@]+"${r[@]}"} --state open --label 'status:進行�
 while IFS= read -r num; do
   [ -n "$num" ] && [ "$num" != "$issue" ] || continue
   if [ "$live_known" -eq 1 ]; then
+    if jq -e --argjson n "$num" '.[] | select(.number == $n) | any(.labels[]?; .name == "tracking")' <<<"$inflight" >/dev/null; then
+      echo "skipped tracking epic: #$num (an epic holds no files itself)"; continue
+    fi
     case ",${live// /}," in
       *",$num,"*) ;;
       *) echo "skipped stale in-progress: #$num has no live worker in the active run" ; continue ;;

@@ -167,7 +167,10 @@ printf 'x\n\n## Allowed files\n- locales/en/translation.json\n' >"$FAKE/issue-60
 jq -n '[{number: 61, body: "## Allowed files\n- locales/en/translation.json\n", labels: [{name: "status:進行中"}]},
         {number: 62, body: "## Allowed files\n- locales/en/translation.json\n", labels: [{name: "tracking"}, {name: "status:進行中"}]}]' >"$FAKE/inflight.json"
 run --live-issues 61 60
-if [ "$rc" -eq 1 ] && grep -qF "#61" <<<"$out" && grep -qF "skipped stale in-progress: #62" <<<"$out"; then ok "a live worker still blocks; a stale tracking epic is skipped"; else bad "live blocks (rc=$rc, $out)"; fi
+if [ "$rc" -eq 1 ] && grep -qF "#61" <<<"$out" && grep -qF "skipped tracking epic: #62" <<<"$out"; then ok "a live worker still blocks; a tracking epic is skipped"; else bad "live blocks (rc=$rc, $out)"; fi
+
+run --live-issues 61,62 60
+if [ "$rc" -eq 1 ] && grep -qF "in-progress issue #61" <<<"$out" && ! grep -qF "in-progress issue #62" <<<"$out"; then ok "a tracking epic with a live worker is still skipped"; else bad "live tracking epic (rc=$rc, $out)"; fi
 
 run --live-issues "" 60
 if [ "$rc" -eq 0 ] && grep -qF "skipped stale in-progress: #61" <<<"$out"; then ok "zero live workers: stale in-progress labels are allowed and logged"; else bad "stale allowed (rc=$rc, $out)"; fi
