@@ -11009,8 +11009,8 @@ def defer_issue(state, now, repo, number, reason, deferred, notices, log_bits, p
         entry['at'] = now
     else:
         entry = repo_book[str(number)] = {'reason': reason, 'passes': 1, 'at': now}
-    # Waiting at max_workers is the ceiling working, not a stuck start, so it never escalates (#1957).
-    if entry['passes'] >= ISSUE_DEFER_ESCALATE_PASSES and not entry.get('notified') and reason != MAX_WORKERS_REASON:
+    # Waiting at max_workers or target_workers is the ceiling working, not a stuck start, so it never escalates (#1957, #2454).
+    if entry['passes'] >= ISSUE_DEFER_ESCALATE_PASSES and not entry.get('notified') and reason not in (MAX_WORKERS_REASON, 'target_workers'):
         entry['notified'] = True
         notices.append(Urgent('%s #%d deferred %d passes in a row (%s): elon resolves it this wake' % (
             repo, number, entry['passes'], reason)))
@@ -11375,7 +11375,8 @@ def under_floor_notice(config, workers, log_bits, deferred):
         return None
     min_active = order[0]
     started = sum(1 for bit in log_bits if bit.startswith(('issue_start=', 'rework_start=')))
-    live = active_worker_count(workers) + started
+    pass_starts = (_PASS.worker_starts if _PASS is not None else 0)
+    live = active_worker_count(workers) + max(started, pass_starts)
     if live >= min_active:
         return None
     has_work = bool(deferred) or any(
@@ -12006,10 +12007,12 @@ def _issue_scan_pass(
             defer_rest(MAX_WORKERS_REASON)
             break
         # target_workers is the issue-scan fill ceiling; stop before max_workers (#2454).
+        # Count babysit starts from _PASS.worker_starts so the ceiling includes verifiers started earlier this pass.
         _target_order = work_order_settings(config)
         if _target_order is not None:
             _tally = sum(1 for bit in log_bits if bit.startswith(('issue_start=', 'rework_start=')))
-            if active_worker_count(workers) + _tally >= _target_order[1]:
+            _pass_starts = (_PASS.worker_starts if _PASS is not None else 0)
+            if active_worker_count(workers) + max(_tally, _pass_starts) >= _target_order[1]:
                 defer_rest('target_workers')
                 break
         # The local cap is full when local admission passed but this pass's starts and the occupied seats reach it (#2012).
