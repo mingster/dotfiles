@@ -190,7 +190,8 @@ class UnderFloorWorkExistedBits(unittest.TestCase):
         self.addCleanup(setattr, fw, '_PASS', None)
 
     def test_each_blocked_bit_fires_notice(self):
-        for bit in ('issue_scan_deadline', 'issue_start_budget=7', 'issue_start_agy_signin=7'):
+        for bit in ('issue_scan_deadline', 'issue_start_budget=7', 'issue_start_agy_signin=7',
+                    'issue_route_blocked=7:no_route', 'issue_scan_gate=usage', 'issue_start_deferred=7'):
             with self.subTest(bit=bit):
                 notice = fw.under_floor_notice(self.CFG, live(2), [bit], [])
                 self.assertEqual(notice, 'under floor: 2 of 6 active (min_active)')
