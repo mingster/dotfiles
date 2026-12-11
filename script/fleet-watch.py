@@ -11382,9 +11382,9 @@ def under_floor_notice(config, workers, log_bits, deferred, now=None):
     has_work = bool(deferred) or any(
         bit.startswith(('issue_start=', 'rework_start=', 'issue_start_fail=',
                         'rework_fail_builder=', 'rework_fail_digest=',
-                        'rework_fail=', 'rework_deferred=', 'issue_scan_deadline',
+                        'rework_fail=', 'rework_deferred=', 'issue_scan_deadline_ready',
                         'issue_start_budget=', 'issue_start_agy_signin=',
-                        'issue_route_blocked=', 'issue_scan_gate=', 'issue_start_deferred='))
+                        'issue_route_blocked=', 'issue_start_deferred='))
         for bit in log_bits
     )
     if not has_work:
@@ -11997,6 +11997,9 @@ def _issue_scan_pass(
     attempts = 0
     for index, (repo, row) in enumerate(candidates):
         if deadline_hit(log_bits, 'issue_scan_deadline'):
+            # Ready issues were fetched and this one was not started: proof for under_floor_notice that work existed.
+            # The pre-fetch deadline and issue_scan_gate= prove nothing, so they stay out of that check.
+            log_bits.append('issue_scan_deadline_ready')
             note_scan_stop(state, now, 'deadline')
             break
         placement = None
