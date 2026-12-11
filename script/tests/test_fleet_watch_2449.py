@@ -86,10 +86,19 @@ class Dispatch(unittest.TestCase):
         self.assertIn('head %s' % HEAD, brief)
         self.assertTrue(any(' action=secops ' in line and 'money path src/payments/charge.py' in line for line in lines), lines)
 
-    def test_secops_required_in_the_pr_body_any_case(self):
-        for text in ('Secops: required', 'SECOPS: REQUIRED', 'secops: Required'):
+    def test_secops_required_only_in_the_pr_body_does_not_start_secops(self):
+        # ship.sh reads the line from linked issues, never from the PR body.
+        for text in ('Secops: required', 'SECOPS: REQUIRED'):
             commands, _, _ = run_pass([secops_row(7, body=text, files=BIG_CODE)])
-            self.assertEqual(titles(commands), ['#7|qa-sdet', '#7|secops-finops'], text)
+            self.assertEqual(titles(commands), ['#7|qa-sdet'], text)
+
+    def test_the_issue_line_must_match_ship_sh_exactly(self):
+        row = secops_row(7, body='Closes #9', files=BIG_CODE)
+        for text in ('secops: required', 'Secops: Required', ' Secops: required', 'Secops: required '):
+            commands, _, _ = run_pass([row], issue={'body': text})
+            self.assertEqual(titles(commands), ['#7|qa-sdet'], text)
+        commands, _, _ = run_pass([row], issue={'body': 'a\r\nSecops: required\r\n'})
+        self.assertEqual(titles(commands), ['#7|qa-sdet', '#7|secops-finops'])
 
     def test_secops_required_in_a_closing_issue(self):
         row = secops_row(7, body='Closes #9', files=BIG_CODE)
@@ -148,6 +157,19 @@ class Duplicates(unittest.TestCase):
         self.assertEqual(titles(commands), ['#7|qa-sdet', '#7|secops-finops'])
         commands, _, _ = run_pass([secops_row(7, comments=[self.verdict('PASS')])])
         self.assertEqual(secops_titles(commands), [])
+
+    def test_a_malformed_secops_verdict_is_ignored_and_still_starts_secops(self):
+        full = 'verifier=ctx_v author=ctx_a agent=antigravity model=gemini role=secops-finops'
+        malformed = [
+            'Verdict: PASS head=%s role=secops-finops' % HEAD,
+            'Verdict: PASS head=%s %s' % (HEAD, full.replace('verifier=ctx_v ', '')),
+            'Verdict: PASS head=%s %s' % (HEAD, full.replace('author=ctx_a ', '')),
+            'Verdict: PASS head=%s %s' % (HEAD, full.replace('agent=antigravity ', '')),
+            'Verdict: PASS head=%s %s' % (HEAD, full.replace(' model=gemini', '')),
+        ]
+        for body in malformed:
+            commands, _, _ = run_pass([secops_row(7, comments=[{'body': body}])])
+            self.assertEqual(titles(commands), ['#7|qa-sdet', '#7|secops-finops'], body)
 
     def test_a_secops_fail_at_head_is_not_started_again(self):
         commands, _, _ = run_pass([secops_row(7, comments=[self.verdict('FAIL')])])

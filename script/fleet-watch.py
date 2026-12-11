@@ -9194,7 +9194,11 @@ def closing_issue_refs(repo, body):
 # definitions start that verifier next to the qa one.
 _MONEY_PATHS_FILE = Path(__file__).with_name('lib') / 'money-paths.sh'
 _MONEY_PATTERN_RE = re.compile(r"^REVIEW_MODEL_MONEY='([^']+)'", re.M)
-_SECOPS_LINE_RE = re.compile(r'^[ \t]*Secops: required[ \t]*$', re.I | re.M)
+_SECOPS_LINE_RE = re.compile(r'^Secops: required$', re.M)  # ship.sh: grep -x 'Secops: required', case and spaces exact
+# ship.sh's secops Verdict first line, field for field: every field is mandatory, role last.
+_SECOPS_VERDICT_RE = re.compile(
+    r'Verdict: (?P<result>PASS\+NOTES|PASS|FAIL) head=(?P<head>[0-9a-f]{40}) verifier=(?P<verifier>[a-zA-Z0-9_-]+) '
+    r'author=(?P<author>[a-zA-Z0-9_-]+) agent=[A-Za-z0-9._-]+ model=[A-Za-z0-9._:-]+ role=secops-finops')
 SECOPS_ROLE = 'secops-finops'
 SECOPS_REARM_SECONDS = 15 * 60  # a started secops verifier with no Verdict and no live worker is started again after this
 
@@ -9215,7 +9219,8 @@ def _secops_line(text):
 def secops_required_reason(repo, pr_row, issue_fetch=None):
     """Why this PR needs a secops-finops Verdict ('' when it does not, None when a linked issue cannot be read).
 
-    A changed path on the money pattern, or a "Secops: required" line (any case) in the PR body or a closing issue body."""
+    A changed path on the money pattern (a renamed file's old name too), or a "Secops: required" line in a closing issue
+    body. The PR body alone does not count: ship.sh does not read it."""
     pattern = money_path_regex()
     if pattern is None:
         # Fail closed and loud: ship.sh still gates the PR, so a missed start would only stall it.
@@ -9228,8 +9233,6 @@ def secops_required_reason(repo, pr_row, issue_fetch=None):
         for path in names:
             if isinstance(path, str) and pattern.search(path):
                 return 'money path %s' % path
-    if _secops_line(pr_row.get('body')):
-        return 'PR body says Secops: required'
     unread = False
     for issue_repo, number in closing_issue_refs(repo, pr_row.get('body')):
         issue = (issue_fetch or fetch_lint_issue)(issue_repo, number)
@@ -9248,16 +9251,12 @@ def secops_verdict_at_head(pr):
         if not isinstance(comment, dict):
             continue
         line = _receipt_first_line(comment.get('body'))
-        match = _VERDICT_FOR_HEAD_RE.match(line)
-        role = _VERDICT_ROLE_RE.search(line)
-        if not match or match.group('head') != head or not role or role.group(1) != SECOPS_ROLE:
+        match = _SECOPS_VERDICT_RE.fullmatch(line)
+        if not match or match.group('head') != head:
             continue
-        if line.startswith('Verdict: FAIL '):
+        if match.group('result') == 'FAIL':
             return True
-        who = re.search(r' verifier=([a-zA-Z0-9_-]+) author=([a-zA-Z0-9_-]+)(?: |$)', line)
-        if who and who.group(1) == who.group(2):
-            continue
-        if not rs.is_flagged_comment(comment):
+        if match.group('verifier') != match.group('author') and not rs.is_flagged_comment(comment):
             return True
     return False
 
