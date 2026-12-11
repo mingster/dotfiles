@@ -11378,7 +11378,11 @@ def under_floor_notice(config, workers, log_bits, deferred):
     live = active_worker_count(workers) + started
     if live >= min_active:
         return None
-    if not deferred and not started:
+    has_work = bool(deferred) or any(
+        bit.startswith(('issue_start=', 'rework_start=', 'issue_start_fail=', 'rework_fail_builder=', 'rework_fail_digest='))
+        for bit in log_bits
+    )
+    if not has_work:
         return None
     return 'under floor: %d of %d active (min_active)' % (live, min_active)
 

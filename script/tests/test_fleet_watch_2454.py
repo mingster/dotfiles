@@ -61,6 +61,39 @@ class WorkOrderSettingsDefault(unittest.TestCase):
         self.assertIsNone(fw.work_order_settings({}))
 
 
+class UnderFloorNoticeDirect(unittest.TestCase):
+    """Unit tests for under_floor_notice directly, covering failed-start paths."""
+
+    CFG = {'work_order': {'min_active': 6, 'target_workers': 10}}
+
+    def test_fires_on_deferred(self):
+        notice = fw.under_floor_notice(self.CFG, [], ['issue_start_fail=1'], ['host_cap'])
+        self.assertIsNotNone(notice)
+        self.assertIn('under floor', notice)
+
+    def test_fires_on_issue_start_fail(self):
+        notice = fw.under_floor_notice(self.CFG, [], ['issue_start_fail=5'], [])
+        self.assertIsNotNone(notice)
+        self.assertIn('0 of 6', notice)
+
+    def test_fires_on_rework_fail_builder(self):
+        notice = fw.under_floor_notice(self.CFG, [], ['rework_fail_builder=101'], [])
+        self.assertIsNotNone(notice)
+
+    def test_fires_on_rework_fail_digest(self):
+        notice = fw.under_floor_notice(self.CFG, [], ['rework_fail_digest=102'], [])
+        self.assertIsNotNone(notice)
+
+    def test_silent_when_no_work(self):
+        notice = fw.under_floor_notice(self.CFG, [], [], [])
+        self.assertIsNone(notice)
+
+    def test_silent_when_at_floor(self):
+        workers = [{'dispatchId': 'ctx_%d' % i, 'state': 'running', 'name': 'w%d' % i} for i in range(6)]
+        notice = fw.under_floor_notice(self.CFG, workers, ['issue_start_fail=1'], [])
+        self.assertIsNone(notice)
+
+
 class UnderFloorNotice(unittest.TestCase):
     def setUp(self):
         fleet_env.guard_gh_writes(self)
