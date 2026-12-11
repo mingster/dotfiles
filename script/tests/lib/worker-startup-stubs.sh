@@ -194,7 +194,7 @@ Refs #1
 Grill approved: owner "go" 2026-12-02
 
 ## Acceptance
-- [ ] Do the task.
+- [ ] Do the task, and a malformed input is rejected.
 
 ## Allowed files
 - script/example.sh

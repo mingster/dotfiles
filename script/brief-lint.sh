@@ -25,6 +25,12 @@
 # #2369: Allowed files naming 2 or more decision scripts (fleet-watch.py, worker-startup.sh, worker-placement.py,
 # usage-gate.py, pr-review.sh) with no "Decision owner:" line gets a "brief-lint: warning:" line on stderr. The exit
 # code does not change.
+# #2434 guardrails. An --issue-body draft with a "Size: L" (or "size:L" in a Labels: line) and "ready-for-agent" on a
+# Labels: line fails: a size:L issue is needs-triage or tracking. Allowed files naming a broad root (changelog.d/, script/,
+# web/src/actions/, web/src/lib/, bare or with /* or /**) fails. More than 8 non-test Allowed files gets a warning. A build
+# brief or issue whose Allowed files touch script/, bin/, auth, security or check-* (not .md files) needs an Acceptance item
+# naming a negative or failure path (reject, refuse, fail, malformed, invalid, non-zero, negative). A brief whose Grill
+# approved line names fleet-watch or an "auto-file rule" (machine filed rework, fixer and red gate issues) skips both.
 # #2277 Allowed files and Grill approved. Lines inside ``` fences are skipped for these checks.
 #   1. Kind: the Type line (none means build) and the first line-start "Role:" word (up to a space, "." or ",").
 #      qa-sdet, release-manager and architect-pm are exempt roles. Every kind needs an Allowed files value.
@@ -359,6 +365,7 @@ function scope_line(line,    rest) {
     sub(/^(\*\*Allowed files:\*\*|Allowed files:)/, "", rest)
     allow_value = allow_value " " rest
   }
+  note_labels(line)
   if (!role_seen && line ~ /^Role:/) {
     role_seen = 1
     role_word = line
@@ -377,6 +384,7 @@ function scope_line(line,    rest) {
     gsub(/[*_`]/, "", rest)
     gsub(/^[[:space:]]+|[[:space:]]+$/, "", rest)
     if (rest != "") grill_filled = 1
+    if (tolower(rest) ~ /(^|[^a-z])fleet-watch([^a-z]|$)|auto-file rule/) machine_filed = 1
   }
 }
 
@@ -393,6 +401,53 @@ function decision_scripts(value,    n, i, toks, t, seen, count) {
     }
   }
   return count
+}
+
+# Token cleanup shared by the #2434 checks: leading list marks and quotes, trailing punctuation, a leading ./.
+function clean_token(t) {
+  while (t != "" && index("-*([\"\047`", substr(t, 1, 1)) > 0) t = substr(t, 2)
+  while (t != "" && index(".,;:)]\"\047`", substr(t, length(t), 1)) > 0) t = substr(t, 1, length(t) - 1)
+  sub(/^\.\//, "", t)
+  return t
+}
+
+# #2434 The broad catch-all roots the value names, space separated: changelog.d, script, web/src/actions and web/src/lib
+# written as a directory (trailing / or /* or /**). A file inside one is fine.
+function broad_roots(value,    n, i, toks, t, root, seen, out) {
+  n = split(value, toks, /[[:space:],]+/)
+  out = ""
+  for (i = 1; i <= n; i++) {
+    t = clean_token(toks[i])
+    if (t !~ /\/(\*\*?)?$/) continue
+    root = t
+    sub(/\/(\*\*?)?$/, "", root)
+    if (root ~ /^(changelog\.d|script|web\/src\/actions|web\/src\/lib)$/ && !(root in seen)) {
+      seen[root] = 1
+      out = out (out == "" ? "" : " ") root "/"
+    }
+  }
+  return out
+}
+
+# #2434 1 when a path-like token of the value is in script/, bin/, check-* or names auth or security (a .md file is not).
+function touches_guarded(value,    n, i, toks, t, low) {
+  n = split(value, toks, /[[:space:],]+/)
+  for (i = 1; i <= n; i++) {
+    t = clean_token(toks[i])
+    if (t == "" || t ~ /\.md$/ || !(index(t, "/") > 0 || t ~ /[^.]\.[^.]/)) continue
+    low = tolower(t)
+    gsub(/author/, "", low)
+    if (t ~ /(^|\/)(script|bin)\// || t ~ /(^|\/)check-/ || low ~ /(auth|security)/) return 1
+  }
+  return 0
+}
+
+# #2434 Label markers on a Labels: or Size: line outside a fence.
+function note_labels(line,    low) {
+  low = tolower(line)
+  if (low !~ /^[[:space:]]*([-*][[:space:]]+)?(\*\*)?(labels?|size):/) return
+  if (index(low, "ready-for-agent") > 0) label_ready = 1
+  if (low ~ /size:(\*\*)?[[:space:]]*l([^a-z0-9_-]|$)/) label_size_l = 1
 }
 
 # #2277 Step 3: "files", "none" or "empty".
@@ -514,6 +569,7 @@ sec == "Acceptance" && /^[[:space:]]*(- |[0-9]+[.)] )/ {
   line = $0
   sub(/^[[:space:]]*([0-9]+[.)] |- )(\[\][[:space:]]*|\[[[:space:]]\][[:space:]]*)?/, "", line)
   if (line ~ /[^[:space:]]/) has_acceptance = 1
+  if (tolower(line) ~ /(negative|failure|fail|reject|refus|malformed|invalid|non-zero|nonzero|exits? [1-9]|error path)/) has_negative = 1
   if (index($0, "Self-check") > 0) has_self_check = 1
 }
 sec == "Out of scope" && /[^[:space:]]/ {
@@ -572,6 +628,11 @@ END {
   is_builder = (type_count <= 1 && (brief_type == "" || brief_type == "build" || brief_type == "rework"))
   if (is_builder && ui_brief && !has_phone) { print "brief-lint: UI brief needs a 390x844 phone check step"; rc = 1 }
   if (type_count == 1 && brief_type == "build" && !has_tests) { print "brief-lint: build brief needs a Tests: line naming test files"; rc = 1 }
+  broad = machine_filed ? "" : broad_roots(allow_value)
+  if (broad != "") { print "brief-lint: Allowed files names broad root " broad "; name the files or a feature folder (changelog.d/<issue>-<slug>.md)"; rc = 1 }
+  if (need_refs == 0 && label_size_l && label_ready) { print "brief-lint: size:L cannot be ready-for-agent; use needs-triage (architect-pm slices it) or tracking"; rc = 1 }
+  if (kind == "build" && !exempt && !machine_filed && !has_negative && touches_guarded(allow_value)) { print "brief-lint: missing negative-path test criterion in Acceptance (script, parser, guard or auth change: name a rejection or failure case)"; rc = 1 }
+  if (nfiles > 8) print "brief-lint: warning: Allowed files names " nfiles " non-test files; more than 8 is a size:L unit, slice it" > "/dev/stderr"
   if (bun_test_plain) print "brief-lint: warning: Verify runs bun test without --isolate or --parallel, so mock.module fakes leak between test files; add --isolate" > "/dev/stderr"
   if (size_s && nfiles > 3) print "brief-lint: warning: Size S brief names " nfiles " non-test files in Allowed files; size:S fits at most 3 plus tests and a changelog fragment (docs/agents/labels.md)" > "/dev/stderr"
   if (!has_decision_owner && decision_scripts(allow_value) >= 2) print "brief-lint: warning: Allowed files names 2 or more decision scripts and the brief has no Decision owner: line; one decision, one owner (architect-pm-work.md)" > "/dev/stderr"

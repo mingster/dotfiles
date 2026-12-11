@@ -347,7 +347,7 @@ Role: fullstack-dev.
 Grill approved: owner "go" 2026-12-02
 
 ## Acceptance
-- [ ] Do the task.
+- [ ] Do the task, and a malformed input is rejected.
 
 ## Allowed files
 - script/example.sh
@@ -409,7 +409,7 @@ Role: fullstack-dev.
 Grill approved: owner "go" 2026-12-02
 
 ## Acceptance
-- [ ] Do the task.
+- [ ] Do the task, and a malformed input is rejected.
 
 ## Allowed files
 - script/example.sh
@@ -1657,7 +1657,12 @@ sys.path.insert(0, str(root / 'tests'))
 spec = importlib.util.spec_from_file_location('fleet_watch', root / 'fleet-watch.py')
 fw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fw)
-from test_fleet_watch_park import REPO, issue_row, scan_config
+from test_fleet_watch_park import REPO, issue_row as park_issue_row, scan_config
+def issue_row(number, updated):
+    # The shared brief edits script/foo.sh, so brief-lint wants a negative-path item (#2434).
+    row = park_issue_row(number, updated)
+    row['body'] = row['body'].replace('- [ ] prove it', '- [ ] prove it, and a malformed input is rejected')
+    return row
 MODEL = 'claude-sonnet-5-5-medium'
 config = scan_config('/work/app')
 config['issue_scan'].update({'agent': 'claude', 'model': MODEL, 'role': 'fullstack-dev'})
@@ -1705,7 +1710,12 @@ sys.path.insert(0, str(root / 'tests'))
 spec = importlib.util.spec_from_file_location('fleet_watch', root / 'fleet-watch.py')
 fw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fw)
-from test_fleet_watch_park import REPO, issue_row, scan_config
+from test_fleet_watch_park import REPO, issue_row as park_issue_row, scan_config
+def issue_row(number, updated):
+    # The shared brief edits script/foo.sh, so brief-lint wants a negative-path item (#2434).
+    row = park_issue_row(number, updated)
+    row['body'] = row['body'].replace('- [ ] prove it', '- [ ] prove it, and a malformed input is rejected')
+    return row
 config = scan_config('/work/app')
 config['issue_scan'].update({'agent': 'claude', 'model': 'claude-sonnet-5-5-medium', 'role': 'fullstack-dev'})
 config['babysit'] = {'enabled': True, 'startup_script': '/x/worker-startup.sh', 'run': 'run_x',
@@ -1810,6 +1820,40 @@ else
 fi
 
 rm -f "$bin/hostname"
+
+# 2434: a fullstack-dev start on a size:L issue is refused unless --allow-large REASON is given.
+large_gh="$tmp/large-gh"
+mkdir -p "$large_gh"
+cat >"$large_gh/gh" <<'EOS'
+#!/usr/bin/env bash
+[ "${GH_STUB_FAIL:-}" != 1 ] || exit 1
+case "$1 $2" in
+  "pr list") printf '[]\n' | jq -r "${@: -1}" ;;
+  "issue view") printf '{"labels":[{"name":"P2"},{"name":"%s"}]}\n' "${GH_STUB_SIZE:-size:M}" | jq -r "${@: -1}" ;;
+esac
+EOS
+chmod +x "$large_gh/gh"
+saved_run_path=$run_path
+run_path="$large_gh:$run_path"
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7901|fullstack-dev" claude claude-opus-5-5-high
+[ "$route_ec" -ne 0 ] && ok || bad "2434: a size:L issue is refused for fullstack-dev (ec=$route_ec)"
+grep -Fq 'is size:L; slice it' "$tmp/route.err" && grep -Fq -- '--allow-large REASON' "$tmp/route.err" && ok || bad "2434: the refusal names size:L and --allow-large ($(cat "$tmp/route.err"))"
+grep -q 'worker-start' "$tmp/orca-route.log" && bad "2434: a refused size:L start must not reach worker-start" || ok
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7901|fullstack-dev" claude claude-opus-5-5-high --allow-large "owner kept it whole"
+[ "$route_ec" = 0 ] && ok || bad "2434: --allow-large REASON lets a size:L start run (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -Fq -- '--allow-large: ' "$tmp/route.err" && grep -Fq 'owner kept it whole' "$tmp/route.err" && ok || bad "2434: the override logs its reason ($(cat "$tmp/route.err"))"
+grep -q 'worker-start' "$tmp/orca-route.log" && ok || bad "2434: an allowed size:L start reaches worker-start"
+GH_STUB_SIZE=size:M PICK_STUB_MODE=sonnet route_run "#7901|fullstack-dev" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 0 ] && ok || bad "2434: a size:M issue starts without the flag (ec=$route_ec) $(cat "$tmp/route.err")"
+GH_STUB_FAIL=1 PICK_STUB_MODE=sonnet route_run "#7901|fullstack-dev" claude claude-sonnet-5-5-medium
+[ "$route_ec" = 0 ] && grep -Fq 'size:L check skipped: gh failed' "$tmp/route.err" && ok || bad "2434: a failed gh lookup lets the start go on, with a note (ec=$route_ec) $(cat "$tmp/route.err")"
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7901|fullstack-dev" claude claude-opus-5-5-high --allow-large ""
+[ "$route_ec" -ne 0 ] && grep -Fq 'allow-large needs a reason' "$tmp/route.err" && ok || bad "2434: an empty --allow-large reason is refused (ec=$route_ec) $(cat "$tmp/route.err")"
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7901|fullstack-dev" claude claude-opus-5-5-high --allow-large
+[ "$route_ec" -ne 0 ] && ok || bad "2434: --allow-large with no value is refused (ec=$route_ec)"
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7901|architect-pm" claude claude-sonnet-5-5-medium
+grep -Fq 'is size:L; slice it' "$tmp/route.err" && bad "2434: only fullstack-dev is refused for size:L" || ok
+run_path=$saved_run_path
 
 echo "worker-startup: $pass passed, $fail failed"
 [ "$fail" = 0 ]

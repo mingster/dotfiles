@@ -306,7 +306,7 @@ grep -Fq 'opus is slow today' "$route_state/route-override.log" && ok || bad "st
 GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet
 [ "$route_ec" -ne 0 ] && ok || bad "a size:L issue on sonnet should be refused while opus is allowed (ec=$route_ec)"
 grep -Fq 'issue view 7900 -R acme/app' "$GH_STUB_LOG" && ok || bad "size check should read the Refs issue ($(cat "$GH_STUB_LOG"))"
-GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-opus-5-5-high
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-opus-5-5-high --allow-large "fixture: not sliced"
 [ "$route_ec" = 0 ] && ok || bad "a size:L issue on an opus model id should start (ec=$route_ec) $(cat "$tmp/route.err")"
 GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-small" claude haiku
 [ "$route_ec" -ne 0 ] && ok || bad "a size:L issue on a Light start should be refused (ec=$route_ec)"

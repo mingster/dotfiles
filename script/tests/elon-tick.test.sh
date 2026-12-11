@@ -578,6 +578,49 @@ tests=$((tests + 1))
 reset; echo '[{"number":40,"title":"bug","body":"","labels":[{"name":"needs-triage"}]}]' > "$FX/gh-issue-o_proj.json"
 expect 'W4 triage queue' '[W4] o/proj has 1 needs-triage issue(s)'
 
+# #2434: an open tracking epic with no open PR and no live worker has no active slice. Epic #60 is the only issue in o/proj
+# besides #40 (the healthy fixture's live issue).
+epic='"body":"","labels":[{"name":"tracking"}'
+epic_notice='[W4] tracking epic #60 has no active slice; audit remaining slices or close'
+reset; echo '[{"number":40,"title":"bug","body":"","labels":[]},{"number":60,"title":"epic",'"$epic"']}]' > "$FX/gh-issue-o_proj.json"
+expect 'W4 idle tracking epic' "$epic_notice"
+reset; echo '[{"number":40,"title":"bug","body":"","labels":[]},{"number":60,"title":"epic",'"$epic"',{"name":"deferred"}]}]' > "$FX/gh-issue-o_proj.json"
+tick; [[ $out == "OK nothing to do" ]] || fail 'W4 a deferred epic is owner parked, not idle'
+reset; echo '[{"number":40,"title":"bug","body":"","labels":[]},{"number":60,"title":"epic",'"$epic"',{"name":"blocked"}]}]' > "$FX/gh-issue-o_proj.json"
+tick; [[ $out == "OK nothing to do" ]] || fail 'W4 a blocked epic is not idle'
+reset; echo '[{"number":40,"title":"bug","body":"","labels":[]},{"number":60,"title":"epic","body":"","labels":[{"name":"deferred"}]}]' > "$FX/gh-issue-o_proj.json"
+tick; [[ $out == "OK nothing to do" ]] || fail 'W4 an issue labeled only deferred is not an epic'
+reset; echo '[{"number":40,"title":"bug","body":"","labels":[]},{"number":60,"title":"epic",'"$epic"']}]' > "$FX/gh-issue-o_proj.json"
+echo '[{"number":50,"title":"fix 40","body":"Closes #40","headRefName":"mingster/issue-40","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","comments":[{"body":"Review: PASS head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]},{"number":51,"title":"slice","body":"Refs #60","headRefName":"mingster/slice-a","headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","comments":[]}]' > "$FX/gh-pr-o_proj.json"
+view 51 '{"files":[],"isDraft":false,"createdAt":"2026-12-02T01:00:00Z","headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","comments":[],"statusCheckRollup":[]}'
+tick; [[ $out != *"tracking epic #60"* ]] || fail 'W4 an open PR that Refs the epic keeps it active'
+reset; echo '[{"number":40,"title":"bug","body":"","labels":[]},{"number":60,"title":"epic",'"$epic"']}]' > "$FX/gh-issue-o_proj.json"
+workers "ctx_a t1 in_progress /x/workspaces/proj/issue-60" > "$FX/workers-local-active.json"
+tick; [[ $out != *"tracking epic #60"* ]] || fail 'W4 a live worker on the epic keeps it active'
+reset; echo '[{"number":40,"title":"bug","body":"","labels":[]},{"number":60,"title":"epic",'"$epic"']}]' > "$FX/gh-issue-o_proj.json"
+touch "$FX/workers-local.fail"
+tick; [[ $out == *'[W4] NOT CHECKED: tracking epics: '* && $out != *"has no active slice"* ]] || fail 'W4 unreadable workers: NOT CHECKED, no idle claim'
+reset; echo '[{"number":40,"title":"bug","body":"","labels":[]},{"number":60,"title":"epic",'"$epic"']}]' > "$FX/gh-issue-o_proj.json"
+touch "$FX/gh-pr-o_proj.json.fail"
+tick; [[ $out == *'[W4] NOT CHECKED: tracking epic o/proj#60'* && $out != *"has no active slice"* ]] || fail 'W4 unreadable PR list: NOT CHECKED, no idle claim'
+# The queue never starts an epic, with or without `deferred`: fleet-watch.py issue_scan_eligible skips `tracking` outright.
+elig=$(python3 -I - "$root/script/fleet-watch.py" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location('fleet_watch', sys.argv[1])
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+body = '## Acceptance\n- [ ] one\n'
+def row(*names):
+    return {'body': body, 'labels': [{'name': n} for n in names], 'comments': []}
+print(fw.issue_scan_eligible(row('ready-for-agent')),
+      fw.issue_scan_eligible(row('ready-for-agent', 'tracking')),
+      fw.issue_scan_eligible(row('ready-for-agent', 'tracking', 'deferred')),
+      fw.issue_scan_eligible(row('tracking')))
+PY
+)
+[[ $elig == 'True False False False' ]] || fail "W4 issue_scan_eligible skips tracking without deferred (got: $elig)"
+tests=$((tests + 1))
+
 # Fail closed: a source that cannot be read prints NOT CHECKED, never OK.
 reset; touch "$FX/gh-pr-o_dot.json.fail"
 expect 'gh pr list fails' '[M1] NOT CHECKED: gh pr list'

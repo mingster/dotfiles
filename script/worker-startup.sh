@@ -7,7 +7,7 @@
 #   worker-startup.sh --close-after-fails --repo owner/name --pr N --comment-file FILE
 #   worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV]
 #         [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER]
-#         [--allow-delivered REASON] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON]
+#         [--allow-delivered REASON] [--allow-large REASON] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON]
 #         (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF])
 # One start per "<repo>#<issue>|<role>" at a time: an atomic mkdir lock under WORKER_STARTUP_LOCK_DIR
 # (default ~/.local/state/agent-team/startup-locks) is taken before any other check and released as soon as Orca returns the
@@ -26,6 +26,9 @@
 # never both), exits 4 unless --force-host REASON is given.
 # A fullstack-dev brief whose issue (the "#<n>|" title number) a merged PR already closed (Closes, Fixes, Resolves)
 # is refused unless --allow-delivered REASON is given (#1158, #1811).
+# A fullstack-dev start whose issue (the "#<n>|" title number) carries the size:L label exits 1 unless --allow-large REASON is
+# given: a size:L issue is sliced by architect-pm first (needs-triage or tracking), never built whole (#2434). A rework or verify
+# brief and any other role are not checked. A failed gh call lets it go on, as the delivered-issue check does.
 # A builder start for another repo is refused while a dotfiles issue labeled ready-for-agent (no hold label, with
 # acceptance criteria) waits, unless --skip-dotfiles-first REASON is given; the reason is logged (docs/agents/labels.md, Start order). A failed gh call lets it go on.
 # A start whose issue (the title issue, or any #N on the brief's Issues: or Refs: lines) already has a live worker of the same
@@ -681,7 +684,7 @@ with_refs_line() { # <spec_file> <title>
 }
 
 usage_run() {
-  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV [--force-host REASON]] [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON]" >&2
+  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV [--force-host REASON]] [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER] [--allow-overlap REASON] [--allow-large REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON]" >&2
   echo "          (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF])" >&2
   echo "       worker-startup.sh --run ID --task ID --retry-of DISPATCH_ID --worktree SELECTOR --agent NAME --from HANDLE [--model ID]" >&2
   exit 2
@@ -1433,6 +1436,30 @@ refuse_after_two_fails() { # <spec_file> <title>
   exit 2
 }
 
+# #2434: a fullstack-dev start on a size:L issue is refused unless --allow-large REASON names why it is not sliced.
+refuse_large_issue() { # <spec_file> <title> <allow_reason> [<repo_sel> <worktree>]
+  local spec_file=$1 title=$2 allow=$3 start_repo=${4:-} start_wt=${5:-} ref repo num btype labels
+  [ "$(role_from_title "$title")" = fullstack-dev ] || return 0
+  btype=$(sed -n 's/^Type:[[:space:]]*//p' "$spec_file" | head -1)
+  case "$btype" in rework|verify) return 0 ;; esac
+  ref=$(started_issue_ref "$spec_file" "$title")
+  [ -n "$ref" ] || return 0
+  num=${ref##*#}
+  repo=${ref%%#*}
+  command -v gh >/dev/null 2>&1 || return 0
+  [ -n "$repo" ] || repo=$(start_repo_slug "$start_repo" "$start_wt")
+  labels=$(gh issue view "$num" ${repo:+-R "$repo"} --json labels --jq '.labels[].name' 2>/dev/null) || {
+    echo "worker-startup: size:L check skipped: gh failed" >&2
+    return 0
+  }
+  printf '%s\n' "$labels" | grep -qx 'size:L' || return 0
+  if [ -n "$allow" ]; then
+    echo "worker-startup: --allow-large: $ref is size:L ($allow)" >&2
+    return 0
+  fi
+  die "refused: $ref is size:L; slice it (needs-triage for architect-pm, or tracking), or pass --allow-large REASON"
+}
+
 # A complex builder start (#1396): a fullstack-dev-strong title, or a started issue (started_issue_ref) labelled size:L.
 # Best effort: a missing gh or a failed lookup counts as not complex.
 builder_is_complex() { # <role> <spec_file> <title>
@@ -1789,10 +1816,10 @@ run_mode() {
   local run='' spec='' title='' agent='' model='' environment='' from=${ORCA_TERMINAL_HANDLE:-}
   local wt='' worktree_sel='' name='' repo='' base='' task='' retry_of='' route_override='' sensitive='' start_out=''
   local bounded='' no_ui='' avoid_family='' avoid_provider='' tier=''
-  local explicit_on=0 force_host='' on_raw='' allow_delivered='' allow_overlap='' skip_dotfiles='' force_over_cap=''
+  local explicit_on=0 force_host='' on_raw='' allow_delivered='' allow_large='' allow_overlap='' skip_dotfiles='' force_over_cap=''
   while [ $# -gt 0 ]; do
     case "$1" in
-      --run|--spec|--title|--agent|--model|--from|--on|--worktree-path|--worktree|--name|--repo|--base-branch|--task|--retry-of|--route-override|--force-host|--allow-delivered|--allow-overlap|--skip-dotfiles-first|--force-over-cap|--avoid-family|--avoid-provider|--tier)
+      --run|--spec|--title|--agent|--model|--from|--on|--worktree-path|--worktree|--name|--repo|--base-branch|--task|--retry-of|--route-override|--force-host|--allow-delivered|--allow-large|--allow-overlap|--skip-dotfiles-first|--force-over-cap|--avoid-family|--avoid-provider|--tier)
         [ $# -ge 2 ] || usage_run
         case "$1" in
           --run) run=$2 ;;
@@ -1813,6 +1840,7 @@ run_mode() {
           --force-host) force_host=$2; [ -n "$force_host" ] || die "force-host needs a reason" ;;
           --allow-overlap) allow_overlap=$2; [ -n "$allow_overlap" ] || die "allow-overlap needs a reason" ;;
           --allow-delivered) allow_delivered=$2; [ -n "$allow_delivered" ] || die "allow-delivered needs a reason" ;;
+          --allow-large) allow_large=$2; [ -n "$allow_large" ] || die "allow-large needs a reason" ;;
           --skip-dotfiles-first) skip_dotfiles=$2; [ -n "$skip_dotfiles" ] || die "skip-dotfiles-first needs a reason" ;;
           --force-over-cap) force_over_cap=$2; [ -n "$force_over_cap" ] || die "force-over-cap needs a reason" ;;
           --avoid-family) avoid_family=$2 ;;
@@ -1891,6 +1919,7 @@ run_mode() {
   acquire_startup_lock "$title" "$repo" "${wt:-$name}"
   refuse_merged_backlog_line "$spec" "$title"
   refuse_delivered_issue "$spec" "$title" "$allow_delivered" "$repo" "$wt"
+  refuse_large_issue "$spec" "$title" "$allow_large" "$repo" "$wt"
   refuse_overlapping_issue "$spec" "$title" "$allow_overlap" "$run"
   refuse_live_duplicate "$spec" "$title" "$run" "$allow_overlap"
   refuse_over_max_workers "$title" "$force_over_cap"

@@ -89,7 +89,7 @@ Role: fullstack-dev
 Grill approved: owner "go" 2026-12-06
 
 ## Acceptance
-- [ ] Do the task.
+- [ ] Do the task, and a malformed input is rejected.
 
 ## Out of scope
 Unrelated files.

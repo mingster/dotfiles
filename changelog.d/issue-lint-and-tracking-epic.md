@@ -1,0 +1,3 @@
+- Issue lint: `brief-lint.sh` fails a `size:L` issue draft that is also `ready-for-agent`, fails a broad catch-all root in Allowed files (bare `changelog.d/`, `script/`, `web/src/actions/`, `web/src/lib/`), warns above 8 non-test files, and wants a negative or failure path item in Acceptance for script, parser, guard and auth work.
+- Worker start: `worker-startup.sh` refuses a `fullstack-dev` start on a `size:L` issue unless `--allow-large REASON` is given.
+- Tracking epics: `elon-tick.py` flags an open `tracking` epic with no open PR and no live worker (`tracking epic #N has no active slice; audit remaining slices or close`), and the issue scan skips `tracking` issues without needing `deferred`.

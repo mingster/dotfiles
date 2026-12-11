@@ -53,7 +53,7 @@ git clone -q "$tmp/origin" "$tmp/wt"
 
 run_start() { # <brief first line> [extra worker-startup args]: leaves the stub orca calls in $tmp/orca.log
   local line=$1; shift
-  printf '%s\n\nGrill approved: owner "go" 2026-12-02\n\n## Acceptance\n- done\n\n## Allowed files\n- script/example.sh\n\n## Out of scope\n- none\n\n## Verify\n`bash script/checks-local.sh`\n' "$line" >"$tmp/brief.md"
+  printf '%s\n\nGrill approved: owner "go" 2026-12-02\n\n## Acceptance\n- done, and a malformed input is rejected\n\n## Allowed files\n- script/example.sh\n\n## Out of scope\n- none\n\n## Verify\n`bash script/checks-local.sh`\n' "$line" >"$tmp/brief.md"
   : >"$tmp/orca.log"
   ORCA_CLI_COMMAND="$tmp/orca" ORCA_LOG="$tmp/orca.log" WT_PATH="$tmp/wt" USAGE_GATE_CLI="$tmp/gate.py" \
     bash "$here/worker-startup.sh" --run run_x --spec "$tmp/brief.md" --title '#1|fullstack-dev' \

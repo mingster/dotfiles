@@ -752,6 +752,28 @@ def check_queues(snap):
             n = sum(1 for i in entry['issues'] if label in label_names(i))
             if n:
                 out.append('[W4] %s has %d %s issue(s); %s' % (repo, n, label, act))
+    return out + idle_tracking_epics(snap)
+
+
+def idle_tracking_epics(snap):
+    """W4 (#2434): an open `tracking` epic (not `deferred`, not `blocked`) with no open PR naming it and no live worker on
+    it has no active slice. fleet-watch never starts an epic itself, so nothing else would audit its remaining slices."""
+    epics = [(repo, i) for repo, entry in snap['repos'].items() if not isinstance(entry['issues'], Unreadable)
+             for i in entry['issues'] if 'tracking' in label_names(i) and not label_names(i) & {'deferred', 'blocked'}]
+    if not epics:
+        return []
+    for key in ('workers', 'tasks'):
+        if isinstance(snap[key], Unreadable):
+            return not_checked('W4', 'tracking epics: %s' % snap[key])
+    busy = live_numbers(snap)
+    out = []
+    for repo, issue in epics:
+        n = issue['number']
+        entry = snap['repos'][repo]
+        if isinstance(entry['prs'], Unreadable):
+            out += not_checked('W4', 'tracking epic %s#%d: %s' % (repo, n, entry['prs']))
+        elif n not in open_pr_keys(snap, repo) and (repo.split('/')[-1], n) not in busy and ('', n) not in busy:
+            out.append('[W4] tracking epic #%d has no active slice; audit remaining slices or close (%s)' % (n, repo))
     return out
 
 
