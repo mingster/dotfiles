@@ -104,6 +104,12 @@ touch -t 202001010000 "$locks/$key"
 start e2; rc_e2=$?
 check "no pid past the TTL: start succeeds" "$rc_e2" 0
 check "no pid past the TTL: no lock left" "$(nlocks)" 0
+# A recorded pid of 0 is no pid: kill -0 0 tests the process group, so it must not read as a live holder.
+mkdir "$locks/$key"; printf '0\n' >"$locks/$key/pid"
+touch -t 202001010000 "$locks/$key"
+start e3; rc_e3=$?
+check "pid 0 past the TTL: start succeeds" "$rc_e3" 0
+check "pid 0 past the TTL: no lock left" "$(nlocks)" 0
 
 # 4b. A live pid whose start time differs from the recorded one (pid reuse) is a dead holder: reaped.
 : >"$tmp/orca.log"

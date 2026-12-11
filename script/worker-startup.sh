@@ -516,7 +516,7 @@ startup_lock_stale() { # <lock dir>
   local d=$1 pid started ttl=${WORKER_STARTUP_LOCK_TTL_SEC:-180}
   pid=$(cat "$d/pid" 2>/dev/null || true)
   case "$pid" in
-    ''|*[!0-9]*) ;;
+    ''|*[!0-9]*|0|00*) ;; # not a usable pid; 0 would make kill -0 test a whole process group
     *)
       kill -0 "$pid" 2>/dev/null || return 0
       # A live pid is the holder only while its start time matches the one recorded: a reused pid is not.
