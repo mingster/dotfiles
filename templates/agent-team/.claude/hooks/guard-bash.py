@@ -39,8 +39,8 @@ Blocks these kinds of accident:
    or `python3 -c` / `perl -e` / `node -e` code that starts a process.
 9. A glob, brace, variable or substitution that can build a path under an exact_only script
    directory or a credential directory, and `find -exec`, `find -execdir` or `xargs` that
-   search one of those directories (`check_hidden_script_paths`). `$?`, `$#`, `$$`, `$!`
-   and `$-` are never path expansions. Another variable counts only in a path word.
+   search one of those directories (`check_hidden_script_paths`). `$?`, `$#`, `$$`, `$!`,
+   `$-` and `$0` are never path expansions. Another variable counts only in a path word.
 
 Anything it cannot parse is let through: the deny rules in settings.json are the
 backstop. Exit 0 always; a block is a JSON permissionDecision of "deny", and the credential edit above is "ask".
@@ -711,10 +711,111 @@ def credential_edit_ask(command, cwd=None):
     return EDIT_ASK_REASON.format(what=f"the {what} in {key} in {path} goes from {old} to {new}")
 
 
+ORCA_MESSAGE_VERBS = {"send", "ask", "reply", "check"}
+SCRATCH_PATH_META = set("*?[{$`~")
+SED_SAFE_PIECE = re.compile(
+    r"(?:(?:\d+|\$|/[^/\\]*/)(?:,(?:\d+|\$|/[^/\\]*/))?)?(?:[pdq=]|s/[^/\\]*/[^/\\]*/[gpIi0-9]*)")
+
+
+def _has_unquoted_redirect(segment):
+    quote = None
+    i = 0
+    while i < len(segment):
+        c = segment[i]
+        if quote:
+            if c == "\\" and quote == '"':
+                i += 1
+            elif c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif c == "\\":
+            i += 1
+        elif c in "<>":
+            return True
+        i += 1
+    return False
+
+
+def is_plain_orca_message(prog, args, segment):
+    """`orca orchestration send|ask|reply|check` that reads no file: no *file flag, no @file value, no redirect.
+    Its quoted text is a message, not a path. A `$(...)` or backtick inside is judged as its own segment."""
+    if os.path.basename(prog or "") != "orca" or len(args) < 2 or args[0] != "orchestration":
+        return False
+    if args[1] not in ORCA_MESSAGE_VERBS:
+        return False
+    for a in args[2:]:
+        name = a.split("=", 1)[0]
+        if re.fullmatch(r"--?[A-Za-z-]*file[A-Za-z-]*", name) or name == "-F" or a.startswith("@"):
+            return False
+    return not _has_unquoted_redirect(segment)
+
+
+def _under_scratchpad(path, cwd):
+    """A literal path whose real location is inside a `scratchpad` folder under the system temp dir and outside
+    every protected directory. `..` and symlinks are resolved first, so a way out of the scratchpad does not count."""
+    if not path or any(ch in SCRATCH_PATH_META for ch in path):
+        return False
+    real = _resolve_fold(path, cwd)
+    parts = [p for p in real.split(os.sep) if p]
+    if parts[:2] not in (["private", "tmp"], ["private", "var"], ["var", "tmp"]) and parts[:1] != ["tmp"]:
+        return False
+    if "scratchpad" not in parts[2:]:
+        return False
+    absolute, relative = hidden_script_dirs()
+    return not _directory_hit(real, cwd, absolute, relative)
+
+
+def is_scratchpad_grep(base, args, segment, cwd):
+    """grep (or rg, ag, ack) of literal files under a scratchpad folder. The pattern is a regex, not a path, so the
+    word `secrets` in it names no directory. No `-e`/`-f` (pattern read from elsewhere) and no redirect."""
+    if base not in GREPS or _has_unquoted_redirect(segment):
+        return False
+    operands = []
+    for a in args:
+        if a.startswith("--"):
+            if a.split("=", 1)[0] in {"--file", "--regexp"}:
+                return False
+        elif a.startswith("-") and len(a) > 1:
+            if re.search(r"[fe]", a[1:]):
+                return False
+        elif not a.isdigit():
+            operands.append(a)
+    return len(operands) >= 2 and all(_under_scratchpad(a, cwd) for a in operands[1:])
+
+
+def is_scratchpad_awk_sed(base, args, segment, cwd):
+    """awk or sed with a plain program over literal files under a scratchpad folder. The program cannot read, write
+    or run anything: awk without getline, system, pipes or redirects, sed with only print, delete, quit and s///."""
+    if base not in {"awk", "gawk", "sed", "gsed"} or _has_unquoted_redirect(segment):
+        return False
+    operands = []
+    for a in args:
+        if a.startswith("-") and len(a) > 1:
+            if base in {"awk", "gawk"} and not re.fullmatch(r"-F\S*", a):
+                return False
+            if base in {"sed", "gsed"} and a not in {"-n", "-E", "-r"}:
+                return False
+        else:
+            operands.append(a)
+    if len(operands) < 2 or not all(_under_scratchpad(a, cwd) for a in operands[1:]):
+        return False
+    program = operands[0]
+    if base in {"awk", "gawk"}:
+        return not re.search(r"getline|system|close|fflush|[|<>]", program)
+    return all(SED_SAFE_PIECE.fullmatch(piece.strip()) for piece in program.split(";") if piece.strip())
+
+
+def is_scratchpad_inspection(base, args, segment, cwd):
+    return is_scratchpad_grep(base, args, segment, cwd) or is_scratchpad_awk_sed(base, args, segment, cwd)
+
+
 def check_secrets_dir(segment, base, args, prog=None, cwd=None):
     """Deny a segment that reads the secrets dir: readers, interpreters, redirects, copies out, cd."""
     if EDIT_ASK:
         return  # the whole command is the one credential edit, which asks at the end of main
+    if is_plain_orca_message(prog or base, args, segment) or is_scratchpad_inspection(base, args, segment, cwd):
+        return  # #2451: message text and a grep or awk pattern name no directory
     text = SECRETS_WRITE_REDIRECT.sub("", segment)
     if not SECRETS_DIR.search(text) or base in SECRETS_NONREAD:
         return
@@ -3189,6 +3290,8 @@ def check_segment(segment, depth=0, cwd=None):
 
     # 2. Secrets.
     secret_args = [a for a in args if SECRET_FILE.search(a) or SECRETS_DIR.search(a)]
+    if secret_args and is_scratchpad_inspection(base, args, segment, cwd):
+        secret_args = []  # #2451: the match is the pattern or program word, the files are scratchpad logs
     if base in READERS and secret_args:
         deny(f"{base} would print {secret_args[0]} into the session log. Use {ENV_PEEK}: it shows which "
              "keys are set, masks passwords, names the database in a connection string and prints fingerprints "
@@ -3601,8 +3704,9 @@ def check_exact_only_scripts(command, cwd):
 # protected directory does not, because the shell can turn it into that path.
 _EXPANSION_META = set("*?[{$`")
 _SHELL_OPERATORS = {";", "&&", "||", "|", "&"}
-# $?, $#, $$, $!, and $- expand to a number or flag letters, never a path.
-_NONPATH_SPECIALS = "?#$!-"
+# $?, $#, $$, $!, $- and $0 expand to a number, flag letters or the shell name, never a path. $1 to $9 stay
+# path words: `set -- secrets` can fill them.
+_NONPATH_SPECIALS = "?#$!-0"
 
 
 def _nonpath_special_len(command, index):
@@ -3613,11 +3717,21 @@ def _nonpath_special_len(command, index):
     if nxt >= len(command):
         return 0
     if command[nxt] in _NONPATH_SPECIALS:
-        return 2
+        return 2 if _lone_zero_ok(command, index, 2) else 0
     if (nxt + 2 < len(command) and command[nxt] == "{"
             and command[nxt + 1] in _NONPATH_SPECIALS and command[nxt + 2] == "}"):
-        return 4
+        return 4 if _lone_zero_ok(command, index, 4) else 0
     return 0
+
+
+def _lone_zero_ok(command, index, span):
+    """`$0` is the shell name, so it is no path word standing alone (`awk "{print $0}"`). Written into a path
+    (`bash .claude/bin/$0`, `$0/x`) it stays an expansion the guard cannot read."""
+    if "0" not in command[index + 1:index + span]:
+        return True
+    before = command[index - 1] if index else " "
+    after = command[index + span] if index + span < len(command) else " "
+    return before in " \t\n\"'{(;|&" and after not in "/."
 
 
 def hidden_script_dirs():
@@ -4617,6 +4731,8 @@ def check_secrets_dir_by_variable(command):
     plain = re.sub(r"\$\{[#!]?(?:[a-z_][a-z0-9_]*|[0-9@*#?$!-])(?=[}:#%/^,@\[+=?-])", " ", plain)
     tokens = [t for t in (t if "{" in t else t.replace("}", "") for t in re.split(r"[^a-z0-9_.*?\[\]{},-]+", plain))
               if t]
+    # #2451: a `{` with no `}` and no `,` is no brace expansion (the awk program `"{print $0}"` splits on its space).
+    tokens = [t for t in tokens if not ("{" in t and "}" not in t and "," not in t)]
     if any(all(_part_named(part.lower(), tokens) for part in _path_parts(rel)) for rel in SECRETS_DIR_RELPATHS):
         _deny_hidden()
 
