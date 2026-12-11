@@ -142,12 +142,19 @@ class TriageWorker(unittest.TestCase):
             run([], backlog=0, state={'issue_scan_backlog_sweep_at': kwargs['now']}, notices_out=notices, **kwargs)
             self.assertNotIn(line, notices, kwargs)
 
-    def test_live_at_or_above_target_still_starts_when_a_host_admits(self):
+    def test_target_workers_ceiling_stops_starts_when_at_target(self):
+        # target_workers=2, 2 live => ceiling fires, no new issue starts (#2454)
         _triage, bits, _state = run([row(5), row(6)], backlog=0, order={'min_active': 3, 'target_workers': 2},
+                                    workers=self.live(2), occupied=0)
+        self.assertNotIn('issue_start=5', bits)
+        self.assertIn('issue_deferred=5:target_workers', bits)
+
+    def test_below_target_still_starts_when_host_admits(self):
+        # target_workers=10, 2 live => below ceiling, host admits, starts happen
+        _triage, bits, _state = run([row(5), row(6)], backlog=0, order={'min_active': 3, 'target_workers': 10},
                                     workers=self.live(2), occupied=0)
         self.assertIn('issue_start=5', bits)
         self.assertIn('issue_start=6', bits)
-        self.assertFalse([b for b in bits if b.startswith('work_order_target')])
 
     def test_host_over_cap_starts_nothing_even_under_target(self):
         _triage, bits, _state = run([row(1)], backlog=0, order={'min_active': 3, 'target_workers': 20},
