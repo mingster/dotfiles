@@ -9204,7 +9204,7 @@ def money_path_regex():
     try:
         found = _MONEY_PATTERN_RE.search(_MONEY_PATHS_FILE.read_text(encoding='utf-8'))
         return re.compile(found.group(1), re.I) if found else None
-    except (OSError, re.error):
+    except (OSError, UnicodeDecodeError, re.error):
         return None
 
 
@@ -10684,8 +10684,8 @@ def babysit_pass(
         builder = builder_pair(pr_row, workers_now)
         avoid_fam = _avoid_family(builder) if builder else None
         if not avoid_fam:
-            lines.append(_babysit_line(repo, number, head, 'skip', 'secops-unknown-builder-family'))
-            return
+            # No usable Builder metadata: the required secops verifier still starts, on the default pick (no family to avoid).
+            log_bits.append('secops_builder_unknown=%s' % number)
         avoid_providers = {'grok'}  # secops-finops never takes Grok or Cursor (usage-gate STRONG_NO_GROK)
         if copilot_refused_at_head(state, repo, number, head):
             avoid_providers.add('copilot')

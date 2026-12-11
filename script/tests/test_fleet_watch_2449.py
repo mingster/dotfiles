@@ -237,12 +237,29 @@ class Providers(unittest.TestCase):
         self.assertEqual(commands, [])
         self.assertTrue(any('secops-no-pick' in line for line in lines), lines)
 
-    def test_a_builder_with_no_recorded_family_gets_no_secops(self):
+    def test_a_builder_with_no_recorded_family_still_gets_secops_on_the_default_pick(self):
         row = secops_row(7)
-        row['body'] = '## Self-check\nexit 0'
-        commands, lines, _ = run_pass([row])
-        self.assertEqual(secops_titles(commands), [])
-        self.assertTrue(any('secops-unknown-builder-family' in line for line in lines), lines)
+        row['body'] = row['body'].replace('Builder:', 'Built-by:') + '\n## Self-check\nexit 0'
+        self.assertNotIn('Builder:', row['body'])
+        asked = []
+
+        def pick(role, **kwargs):
+            asked.append((role, kwargs))
+            return OTHER_FAMILY
+
+        commands, lines, _ = run_pass([row], pick=pick)
+        self.assertEqual(secops_titles(commands), ['#7|secops-finops'])
+        command = [c for c in commands if c[c.index('--title') + 1].endswith('secops-finops')][0]
+        self.assertEqual(arg(command, '--agent'), 'antigravity')
+        self.assertNotIn('avoid_family', asked[0][1])
+        self.assertFalse(any('secops-unknown-builder-family' in line for line in lines), lines)
+
+    def test_a_builder_with_no_recorded_family_still_never_gets_grok(self):
+        row = secops_row(7)
+        row['body'] = row['body'].replace('Builder:', 'Built-by:')
+        commands, _, _ = run_pass([row], pick=lambda _role, **_kw: GROK_FIRST)
+        command = [c for c in commands if c[c.index('--title') + 1].endswith('secops-finops')][0]
+        self.assertEqual(arg(command, '--agent'), 'antigravity')
 
     def test_a_deferred_start_is_retried_not_marked_started(self):
         commands, _, state = run_pass([secops_row(7)], result=fw.BabysitStartResult(4, 'worker-placement: refused'))
@@ -299,6 +316,16 @@ class MoneyPathEdges(unittest.TestCase):
             commands, _, _ = run_pass([secops_row(7, files=BIG_CODE)])
         self.assertEqual(titles(commands), ['#7|qa-sdet', '#7|secops-finops'])
         self.assertTrue(any('cannot read the money path pattern' in str(c) for c in logged.call_args_list))
+
+    def test_a_definition_file_with_invalid_utf8_reads_as_none_and_secops_still_starts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / 'money-paths.sh'
+            bad.write_bytes(b"REVIEW_MODEL_MONEY='pay\xff\xfe'\n")
+            with patch.object(fw, '_MONEY_PATHS_FILE', bad), patch.object(fw, 'log_fleet_watch') as logged:
+                self.assertIsNone(fw.money_path_regex())
+                commands, _, _ = run_pass([secops_row(7, files=BIG_CODE)])
+            self.assertEqual(titles(commands), ['#7|qa-sdet', '#7|secops-finops'])
+            self.assertTrue(any('cannot read the money path pattern' in str(c) for c in logged.call_args_list))
 
     def test_a_missing_or_broken_definition_file_reads_as_none(self):
         with tempfile.TemporaryDirectory() as tmp:
