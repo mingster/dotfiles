@@ -11,20 +11,41 @@ HEAD_RECEIPT_RE = re.compile(
     r'^(?P<label>Checks|Review|Verdict): (?P<status>\S+) '
     r'head=(?P<head>[0-9a-f]{40})(?: main=[0-9a-f]{40})?(?:\s|$)'
 )
+# Same end-of-line role tag as ship.sh. A role= Verdict is its own lane.
+_VERDICT_ROLE_RE = re.compile(r' role=([a-z-]+)\r?$')
 
 
 def receipt_first_line(body):
     return (body or '').split('\n')[0]
 
 
-def newest_comment_receipt(comments, label, head):
-    """Newest comment whose first line is ``label:`` for an exact head (optional main=)."""
+def verdict_role(first):
+    """Role on a Verdict first line, or None for the un-roled qa lane."""
+    match = _VERDICT_ROLE_RE.search(first or '')
+    return match.group(1) if match else None
+
+
+def _verdict_in_lane(first, role):
+    """role=None is the qa lane: skip a role= PASS, keep a role= FAIL. A named role reads only itself."""
+    found = verdict_role(first)
+    if role is None:
+        return found is None or first.startswith('Verdict: FAIL')
+    return found == role
+
+
+def newest_comment_receipt(comments, label, head, role=None):
+    """Newest comment whose first line is ``label:`` for an exact head (optional main=).
+
+    For Verdict, ``role`` selects a lane. None is the un-roled qa lane.
+    """
     best = None
     best_at = ''
     for comment in comments or []:
         first = receipt_first_line(comment.get('body'))
         match = HEAD_RECEIPT_RE.match(first)
         if not match or match.group('label') != label or match.group('head') != head:
+            continue
+        if label == 'Verdict' and not _verdict_in_lane(first, role):
             continue
         created = comment.get('createdAt') or ''
         if created >= best_at:
@@ -63,9 +84,12 @@ def cold_review_passed(comments, head):
     return bool(model) and model.group(1) != 'none'
 
 
-def newest_receipt_kind(comments, label, head):
-    """PASS, FAIL, or None from the newest receipt of ``label`` at ``head``."""
-    comment = newest_comment_receipt(comments, label, head)
+def newest_receipt_kind(comments, label, head, role=None):
+    """PASS, FAIL, or None from the newest receipt of ``label`` at ``head``.
+
+    ``role`` is forwarded for Verdict lanes. See ``newest_comment_receipt``.
+    """
+    comment = newest_comment_receipt(comments, label, head, role=role)
     if not comment:
         return None
     first = receipt_first_line(comment.get('body'))

@@ -56,18 +56,39 @@ class PerRoleFail(unittest.TestCase):
         starts, _n, lines = babysit(pr_row)
         self.assertEqual(len(starts), 1, lines)
 
-    def test_a_covered_untagged_fail_starts_nothing(self):
+    def test_a_covered_older_fail_still_needs_a_qa_verdict_at_this_head(self):
+        # The qa FAIL is answered at the old head. A role= PASS at this head is not the qa Verdict.
         pr_row = row()
         head = pr_row['headRefOid']
         pr_row['comments'] += [verdict('FAIL', OLD), verdict('PASS', OLD), verdict('PASS', head, 'secops-finops')]
         starts, _n, lines = babysit(pr_row)
-        self.assertEqual(starts, [], lines)
+        self.assertEqual(len(starts), 1, lines)
 
     def test_an_untagged_verdict_at_the_head_starts_nothing(self):
         pr_row = row()
         pr_row['comments'] += [verdict('FAIL', OLD), verdict('PASS', pr_row['headRefOid'])]
         starts, _n, lines = babysit(pr_row)
         self.assertEqual(starts, [], lines)
+
+    def test_a_secops_pass_alone_starts_a_qa_verifier(self):
+        pr_row = row()
+        pr_row['comments'].append(verdict('PASS+NOTES', pr_row['headRefOid'], 'secops-finops'))
+        starts, _n, lines = babysit(pr_row)
+        self.assertEqual(len(starts), 1, lines)
+
+    def test_an_untagged_pass_alone_starts_nothing(self):
+        pr_row = row()
+        pr_row['comments'].append(verdict('PASS', pr_row['headRefOid']))
+        starts, _n, lines = babysit(pr_row)
+        self.assertEqual(starts, [], lines)
+
+    def test_a_secops_fail_alone_does_not_start_a_qa_verifier(self):
+        pr_row = row()
+        head = pr_row['headRefOid']
+        pr_row['comments'].append(verdict('FAIL', head, 'secops-finops'))
+        starts, _n, lines = babysit(pr_row)
+        self.assertEqual(starts, [], lines)
+        self.assertTrue(fw.review_failed_at_head(pr_row))
 
     def test_a_size_zero_pr_with_an_uncovered_fail_gets_a_verifier_without_waiting_for_ship(self):
         pr_row = row(files=TEST_FILES)
