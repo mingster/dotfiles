@@ -1047,14 +1047,26 @@ refuse_delivered_issue() { # <spec_file> <title> <allow_reason> [<repo_sel> <wor
 
 # A builder start whose Allowed files overlap an in-progress issue or an open PR is refused (#1678).
 # --allow-overlap REASON overrides. A missing gh or a failed lookup lets the start go on (check-issue-overlap.sh exits 0 then).
+# One liveness filter for both worker scans (#2453): a worker is not live when its top-level liveness or its
+# projection.liveness.verdict says exited, sleep or settled. Each scan loads this source with exec(os.environ[...]).
+worker_liveness_py='
+def worker_is_live(w):
+    proj = (w.get("projection") or {}).get("liveness") or {}
+    for v in (w.get("liveness"), proj.get("verdict") if isinstance(proj, dict) else None):
+        if re.match(r"^(exited|sleep|settled)$", str(v or "live")):
+            return False
+    return True
+'
+
 # <run> is optional: with it, the issues that have a live worker in the run go to --live-issues (#2453) so a stale label
 # does not block. An unreadable task or worker list passes no flag, so every in-progress issue still counts.
 live_issue_numbers() { # <run>: comma list of issue numbers with a live worker; fails when the run cannot be read
   local run=$1 tasks workers
   tasks=$("$orca" orchestration task-list --run "$run" --full --json 2>/dev/null) || return 1
   workers=$("$orca" orchestration worker-list --run "$run" --include-remote --json 2>/dev/null) || return 1
-  "$python3" - 3<<<"$tasks" 4<<<"$workers" <<'PY'
+  WORKER_LIVENESS_PY=$worker_liveness_py "$python3" - 3<<<"$tasks" 4<<<"$workers" <<'PY'
 import json, os, re, sys
+exec(os.environ['WORKER_LIVENESS_PY'])
 def load(fd, key):
     try:
         with os.fdopen(fd) as f:
@@ -1073,7 +1085,7 @@ nums = set()
 for w in load(4, 'workers'):
     if dead.match(str(w.get('dispatchStatus') or w.get('workerState') or w.get('state') or '').lower()):
         continue
-    if re.match(r'^(exited|sleep|settled)$', str(w.get('liveness') or 'live')):
+    if not worker_is_live(w):
         continue
     if re.match(r'^(released|release_unknown)$', str(w.get('terminalState') or 'active')):
         continue
@@ -1140,8 +1152,9 @@ refuse_live_duplicate() { # <spec_file> <title> <run> <allow_reason>
   [ "$kind" = builder ] || kind=$role
   if ! tasks=$("$orca" orchestration task-list --run "$run" --full --json) \
     || ! workers=$("$orca" orchestration worker-list --run "$run" --include-remote --json) \
-    || ! hit=$("$python3" - "$here/usage-gate.py" "$spec_file" "$title" "$kind" "$role" <<'PY' 3<<<"$tasks" 4<<<"$workers"
+    || ! hit=$(WORKER_LIVENESS_PY=$worker_liveness_py "$python3" - "$here/usage-gate.py" "$spec_file" "$title" "$kind" "$role" <<'PY' 3<<<"$tasks" 4<<<"$workers"
 import importlib.util, json, os, re, sys
+exec(os.environ['WORKER_LIVENESS_PY'])
 gate, spec_file, title, kind, role = sys.argv[1:6]
 spec = importlib.util.spec_from_file_location("usage_gate_dup", gate)
 mod = importlib.util.module_from_spec(spec)
@@ -1209,7 +1222,7 @@ dead_state = re.compile(r'^(completed|succeeded|failed|stopped|cancelled|abandon
 for w in workers:
     if dead_state.match(str(w.get('dispatchStatus') or w.get('workerState') or w.get('state') or '').lower()):
         continue
-    if re.match(r'^(exited|sleep|settled)$', str(w.get('liveness') or 'live')):
+    if not worker_is_live(w):
         continue
     if re.match(r'^(released|release_unknown)$', str(w.get('terminalState') or 'active')):
         continue

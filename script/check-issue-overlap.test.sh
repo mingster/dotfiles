@@ -182,6 +182,30 @@ jq -n '[{number: 63, body: "x", files: [{path: "locales/en/translation.json"}]}]
 run --live-issues "" 60
 if [ "$rc" -eq 1 ] && grep -qF "PR #63" <<<"$out"; then ok "an open PR overlap blocks even with zero live workers"; else bad "PR still blocks (rc=$rc, $out)"; fi
 
+
+# live_issue_numbers skips a worker whose projection.liveness.verdict is not live (#2453)
+WS="$ROOT/script/worker-startup.sh"
+cat >"$TMP/bin/orca" <<'ORCA'
+#!/usr/bin/env bash
+case "$2" in
+  task-list) cat "$FAKE/tasks.json" ;;
+  worker-list) cat "$FAKE/workers.json" ;;
+  *) exit 1 ;;
+esac
+ORCA
+chmod +x "$TMP/bin/orca"
+jq -n '{ok: true, result: {tasks: [
+  {id: "t1", title: "#71|fullstack-dev", spec: ""},
+  {id: "t2", title: "#72|fullstack-dev", spec: ""},
+  {id: "t3", title: "#73|fullstack-dev", spec: ""}]}}' >"$FAKE/tasks.json"
+jq -n '{ok: true, result: {workers: [
+  {taskId: "t1", state: "ready", projection: {liveness: {verdict: "exited"}}},
+  {taskId: "t2", state: "ready", projection: {liveness: {verdict: "live"}}},
+  {taskId: "t3", state: "ready", liveness: "exited"}]}}' >"$FAKE/workers.json"
+awk '/^worker_liveness_py=/,/^}$/ { if (/^live_issue_numbers\(\)/) f=1; print; if (f && /^}$/) exit }' "$WS" >"$TMP/live.sh"
+live=$(orca="$TMP/bin/orca" python3=python3 bash -c '. "$1"; live_issue_numbers run' _ "$TMP/live.sh")
+[ "$live" = "72" ] && ok "live_issue_numbers drops a ready worker whose projection verdict is exited" || bad "live_issue_numbers (got '$live', want 72)"
+
 run
 [ "$rc" -eq 2 ] && ok "no arguments is a usage error" || bad "usage (rc=$rc)"
 
