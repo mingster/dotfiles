@@ -7178,7 +7178,7 @@ def work_order_settings(config, now=None):
     if not isinstance(block, dict):
         return None
     out = []
-    for key, default in (('min_active', 3), ('target_workers', 8)):
+    for key, default in (('min_active', 6), ('target_workers', 8)):
         try:
             out.append(int(block.get(key, default)))
         except (TypeError, ValueError):
@@ -11009,8 +11009,8 @@ def defer_issue(state, now, repo, number, reason, deferred, notices, log_bits, p
         entry['at'] = now
     else:
         entry = repo_book[str(number)] = {'reason': reason, 'passes': 1, 'at': now}
-    # Waiting at max_workers is the ceiling working, not a stuck start, so it never escalates (#1957).
-    if entry['passes'] >= ISSUE_DEFER_ESCALATE_PASSES and not entry.get('notified') and reason != MAX_WORKERS_REASON:
+    # Waiting at max_workers or target_workers is the ceiling working, not a stuck start, so it never escalates (#1957, #2454).
+    if entry['passes'] >= ISSUE_DEFER_ESCALATE_PASSES and not entry.get('notified') and reason not in (MAX_WORKERS_REASON, 'target_workers'):
         entry['notified'] = True
         notices.append(Urgent('%s #%d deferred %d passes in a row (%s): elon resolves it this wake' % (
             repo, number, entry['passes'], reason)))
@@ -11368,6 +11368,29 @@ def stage_budget_nudger(rpc_call=None):
     return nudge
 
 
+def under_floor_notice(config, workers, log_bits, deferred, now=None):
+    """`under floor: N of M active (min_active)` when live workers are below min_active while ready work existed (#2454)."""
+    order = work_order_settings(config, now=now)
+    if order is None:
+        return None
+    min_active = order[0]
+    started = sum(1 for bit in log_bits if bit.startswith(('issue_start=', 'rework_start=')))
+    pass_starts = (_PASS.worker_starts if _PASS is not None else 0)
+    live = active_worker_count(workers) + max(started, pass_starts)
+    if live >= min_active:
+        return None
+    has_work = bool(deferred) or any(
+        bit.startswith(('issue_start=', 'rework_start=', 'issue_start_fail=',
+                        'rework_fail_builder=', 'rework_fail_digest=',
+                        'rework_fail=', 'rework_deferred=', 'issue_scan_deadline',
+                        'issue_start_budget=', 'issue_start_agy_signin='))
+        for bit in log_bits
+    )
+    if not has_work:
+        return None
+    return 'under floor: %d of %d active (min_active)' % (live, min_active)
+
+
 def fill_gap_notice(config, now, workers, log_bits, deferred):
     """`fill gap: L of T live, K ready not started (reasons)` when starts were refused below target_workers, else None (#1778)."""
     order = work_order_settings(config)
@@ -11378,7 +11401,8 @@ def fill_gap_notice(config, now, workers, log_bits, deferred):
         return 'fill gap: %d of %d live, %d ready issue(s) not started (%s), at max_workers %d' % (
             fleet_live_count(workers), order[1], len(deferred), _deferred_reasons(deferred), cap)
     started = sum(1 for bit in log_bits if bit.startswith(('issue_start=', 'rework_start=')))
-    live = active_worker_count(workers) + started
+    pass_starts = (_PASS.worker_starts if _PASS is not None else 0)
+    live = active_worker_count(workers) + max(started, pass_starts)
     if live >= order[1]:
         return None
     return 'fill gap: %d of %d live, %d ready issue(s) not started (%s), elon tops up by hand' % (
@@ -11393,9 +11417,12 @@ def _deferred_reasons(deferred):
 
 
 def issue_scan_pass(config, state, now, workers, *args, **kwargs):
-    """The pass of `_issue_scan_pass`, plus one fill-gap line when starts fell short of target_workers (#1778)."""
+    """The pass of `_issue_scan_pass`, plus fill-gap and under-floor lines when starts fell short (#1778, #2454)."""
     deferred = []
     notices, log_bits = _issue_scan_pass(config, state, now, workers, *args, deferred=deferred, **kwargs)
+    floor = under_floor_notice(config, workers, log_bits, deferred, now=now)
+    if floor:
+        notices.append(floor)
     gap = fill_gap_notice(config, now, workers, log_bits, deferred)
     if gap:
         notices.append(gap)
@@ -11981,6 +12008,15 @@ def _issue_scan_pass(
             count_refused(MAX_WORKERS_REASON)
             defer_rest(MAX_WORKERS_REASON)
             break
+        # target_workers is the issue-scan fill ceiling; stop before max_workers (#2454).
+        # Count babysit starts from _PASS.worker_starts so the ceiling includes verifiers started earlier this pass.
+        _target_order = work_order_settings(config)
+        if _target_order is not None:
+            _tally = sum(1 for bit in log_bits if bit.startswith(('issue_start=', 'rework_start=')))
+            _pass_starts = (_PASS.worker_starts if _PASS is not None else 0)
+            if active_worker_count(workers) + max(_tally, _pass_starts) >= _target_order[1]:
+                defer_rest('target_workers')
+                break
         # The local cap is full when local admission passed but this pass's starts and the occupied seats reach it (#2012).
         local_full = not remote_hosts and not _issue_scan_has_slot(host, config, admission, extra_starts)
         if local_full and not spill_hosts:

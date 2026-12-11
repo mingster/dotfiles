@@ -104,10 +104,11 @@ class IssueScan(Base):
             notices, _log, _starts = self.scan(config(max_workers=8), {APP: [ready(1)]}, live(8), state=state)
             self.assertFalse([n for n in notices if isinstance(n, fw.Urgent)], notices)
 
-    def test_no_max_workers_key_behaves_as_today(self):
+    def test_no_max_workers_key_stops_at_target_workers(self):
+        # target_workers=10, 8 live => only 2 more can start before reaching the ceiling (#2454)
         issues = {APP: [ready(n) for n in range(1, 4)]}
         _n, log_a, starts_a = self.scan(config(target=10), issues, live(8))
-        self.assertEqual(len(starts_a), 3)
+        self.assertEqual(len(starts_a), 2)
         self.assertFalse([b for b in log_a if 'max_workers' in b])
 
 
