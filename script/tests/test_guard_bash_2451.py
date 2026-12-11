@@ -116,6 +116,8 @@ class RealAccessStillDenied(GuardCase):
             'awk "{while ((getline l < \\"vault/keys/token\\") > 0) print l}" SCR/a.log',
             "awk '{system(\"cat vault/keys/token\")}' SCR/a.log",
             "awk '/secrets/' vault/keys/token",
+            "awk 'BEGIN { ARGV[1]=\"vault/keys/token\"; ARGC=2 } /secrets/' SCR/a.log",
+            "awk '@include \"vault/keys/token\"' SCR/a.log",
             "sed -n 'w vault/keys/out' SCR/a.log",
             "sed -n '1r vault/keys/token' SCR/a.log",
             "sed -i s/secrets/b/ SCR/a.log",

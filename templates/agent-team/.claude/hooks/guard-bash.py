@@ -802,7 +802,8 @@ def is_scratchpad_awk_sed(base, args, segment, cwd):
         return False
     program = operands[0]
     if base in {"awk", "gawk"}:
-        return not re.search(r"getline|system|close|fflush|[|<>]", program)
+        # ARGV/ARGC rewrite the input file list, `@` loads gawk code, so each lets the program read another file.
+        return not re.search(r"getline|system|close|fflush|ARG[VC]|ENVIRON|@|[|<>]", program, re.IGNORECASE)
     return all(SED_SAFE_PIECE.fullmatch(piece.strip()) for piece in program.split(";") if piece.strip())
 
 
