@@ -11383,7 +11383,8 @@ def under_floor_notice(config, workers, log_bits, deferred, now=None):
         bit.startswith(('issue_start=', 'rework_start=', 'issue_start_fail=',
                         'rework_fail_builder=', 'rework_fail_digest=',
                         'rework_fail=', 'rework_deferred=', 'issue_scan_deadline',
-                        'issue_start_budget=', 'issue_start_agy_signin='))
+                        'issue_start_budget=', 'issue_start_agy_signin=',
+                        'issue_route_blocked=', 'issue_scan_gate=', 'issue_start_deferred='))
         for bit in log_bits
     )
     if not has_work:
