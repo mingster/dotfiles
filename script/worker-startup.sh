@@ -527,6 +527,15 @@ startup_lock_stale() { # <lock dir>
   [ $(($(date +%s) - $(lock_mtime "$d"))) -gt "$ttl" ]
 }
 
+# A leading ~ or ~/ is the home folder, so path:~/r and path:$HOME/r name one repo (#2452).
+expand_tilde() { # <path>
+  case "$1" in
+    "~") printf '%s' "$HOME" ;;
+    "~/"*) printf '%s' "$HOME/${1#\~/}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
 # One identity per repo: owner/repo from the remote when known, else the real path of its directory (an id: selector is
 # looked up in Orca), else the raw text. So id:, path: and a plain path for one repo give one key (#2452).
 canonical_repo_identity() { # <repo selector> <worktree path>
@@ -544,6 +553,7 @@ canonical_repo_identity() { # <repo selector> <worktree path>
         /*|.*|~*) dir=$sel ;;
       esac
     fi
+    dir=$(expand_tilde "$dir")
     if [ -n "$dir" ] && [ -d "$dir" ]; then (cd "$dir" && pwd -P); return 0; fi
   done
   printf '%s' "${sel:-$wt}"
@@ -1552,6 +1562,7 @@ start_repo_slug() { # <repo_sel> <worktree>
       esac
     fi
     [ -n "$dir" ] || continue
+    dir=$(expand_tilde "$dir")
     # Only remote URLs (git@host:o/r, scheme://host/o/r) name a repo; a local path origin does not.
     slug=$(git -C "$dir" remote get-url origin 2>/dev/null \
       | sed -nE 's#^(git@[^:/]+:|[A-Za-z+]+://[^/]+/)([^/]+/[^/]+)$#\2#p; ' | sed -E 's#\.git$##') || slug=

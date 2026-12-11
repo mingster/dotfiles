@@ -177,6 +177,20 @@ check "/work/a_b start ran" "$(starts)" 1
 check "/work/a/b lock untouched" "$([ -d "$locks/$kb" ] && echo kept || echo gone)" kept
 rm -rf "$locks/$kb"
 
+# 7b. A leading ~ is the home folder: path:~/r and path:$HOME/r share one lock key and a held lock refuses both with exit 2.
+git init -q -b main "$HOME/tilde-repo"
+kt=$(sha "$(cd "$HOME/tilde-repo" && pwd -P)#7|fullstack-dev")
+for sel in 'path:~/tilde-repo' "path:$HOME/tilde-repo"; do
+  : >"$tmp/orca.log"
+  mkdir "$locks/$kt"; printf '%s\n' "$$" >"$locks/$kt/pid"
+  ORCA_CLI_COMMAND="$tmp/orca" ORCA_LOG="$tmp/orca.log" WT_PATH="$HOME/tilde-repo" USAGE_GATE_CLI="$tmp/gate.py" \
+    bash "$here/worker-startup.sh" --run run_x --spec "$tmp/brief.md" --title '#7|fullstack-dev' \
+    --agent claude --model m --from term_x --name n --repo "$sel" >"$tmp/t.out" 2>&1
+  check "$sel hits the one lock: exit 2" "$?" 2
+  check "$sel: no worker-start" "$(starts)" 0
+  rm -rf "$locks/$kt"
+done
+
 # 8. The lock is already gone when Orca has returned the dispatch and post-dispatch work (terminal rename) runs.
 : >"$tmp/orca.log"; rm -f "$tmp/orca.log.rename_locks"
 start k; rc_k=$?
