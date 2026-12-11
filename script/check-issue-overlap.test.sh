@@ -161,6 +161,24 @@ jq -n '[{number: 55, body: "x", files: [{path: "changelog.d/<issue>-*.md"}]}]' >
 run 53
 if [ "$rc" -eq 0 ] && ! grep -qF "changelog.d/<issue>" <<<"$out"; then ok "in-progress issue and open PR fixture carrying only placeholder print no changelog.d/<issue> overlap line"; else bad "placeholder only in-flight and PR (rc=$rc, $out)"; fi
 
+# stale in-progress labels with --live-issues (#2453)
+echo '[]' >"$FAKE/prs.json"
+printf 'x\n\n## Allowed files\n- locales/en/translation.json\n' >"$FAKE/issue-60.md"
+jq -n '[{number: 61, body: "## Allowed files\n- locales/en/translation.json\n", labels: [{name: "status:進行中"}]},
+        {number: 62, body: "## Allowed files\n- locales/en/translation.json\n", labels: [{name: "tracking"}, {name: "status:進行中"}]}]' >"$FAKE/inflight.json"
+run --live-issues 61 60
+if [ "$rc" -eq 1 ] && grep -qF "#61" <<<"$out" && grep -qF "skipped stale in-progress: #62" <<<"$out"; then ok "a live worker still blocks; a stale tracking epic is skipped"; else bad "live blocks (rc=$rc, $out)"; fi
+
+run --live-issues "" 60
+if [ "$rc" -eq 0 ] && grep -qF "skipped stale in-progress: #61" <<<"$out"; then ok "zero live workers: stale in-progress labels are allowed and logged"; else bad "stale allowed (rc=$rc, $out)"; fi
+
+run 60
+[ "$rc" -eq 1 ] && ok "no --live-issues keeps every in-progress issue blocking" || bad "fallback (rc=$rc, $out)"
+
+jq -n '[{number: 63, body: "x", files: [{path: "locales/en/translation.json"}]}]' >"$FAKE/prs.json"
+run --live-issues "" 60
+if [ "$rc" -eq 1 ] && grep -qF "PR #63" <<<"$out"; then ok "an open PR overlap blocks even with zero live workers"; else bad "PR still blocks (rc=$rc, $out)"; fi
+
 run
 [ "$rc" -eq 2 ] && ok "no arguments is a usage error" || bad "usage (rc=$rc)"
 

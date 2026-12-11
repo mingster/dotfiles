@@ -1047,8 +1047,54 @@ refuse_delivered_issue() { # <spec_file> <title> <allow_reason> [<repo_sel> <wor
 
 # A builder start whose Allowed files overlap an in-progress issue or an open PR is refused (#1678).
 # --allow-overlap REASON overrides. A missing gh or a failed lookup lets the start go on (check-issue-overlap.sh exits 0 then).
-refuse_overlapping_issue() { # <spec_file> <title> <allow_reason>
-  local spec_file=$1 title=$2 allow=$3 role kind ref repo num btype out
+# <run> is optional: with it, the issues that have a live worker in the run go to --live-issues (#2453) so a stale label
+# does not block. An unreadable task or worker list passes no flag, so every in-progress issue still counts.
+live_issue_numbers() { # <run>: comma list of issue numbers with a live worker; fails when the run cannot be read
+  local run=$1 tasks workers
+  tasks=$("$orca" orchestration task-list --run "$run" --full --json 2>/dev/null) || return 1
+  workers=$("$orca" orchestration worker-list --run "$run" --include-remote --json 2>/dev/null) || return 1
+  "$python3" - 3<<<"$tasks" 4<<<"$workers" <<'PY'
+import json, os, re, sys
+def load(fd, key):
+    try:
+        with os.fdopen(fd) as f:
+            d = json.load(f)
+        if not isinstance(d, dict) or d.get('ok') is False:
+            raise ValueError
+        v = (d.get('result') if isinstance(d.get('result'), dict) else d).get(key)
+        if not isinstance(v, list):
+            raise ValueError
+        return v
+    except Exception:
+        sys.exit(3)
+by_id = {t.get('id'): t for t in load(3, 'tasks')}
+dead = re.compile(r'^(completed|succeeded|failed|stopped|cancelled|abandoned|released|rejected)$')
+nums = set()
+for w in load(4, 'workers'):
+    if dead.match(str(w.get('dispatchStatus') or w.get('workerState') or w.get('state') or '').lower()):
+        continue
+    if re.match(r'^(exited|sleep|settled)$', str(w.get('liveness') or 'live')):
+        continue
+    if re.match(r'^(released|release_unknown)$', str(w.get('terminalState') or 'active')):
+        continue
+    t = by_id.get(w.get('taskId')) or {}
+    title = t.get('title') or t.get('task_title') or t.get('display_name') or ''
+    m = re.match(r'^#([0-9]+)\|', title)
+    if m:
+        nums.add(m.group(1))
+    for line in (t.get('spec') or '').splitlines():
+        if re.match(r'^(Issues|Refs):?\s', line):
+            nums.update(re.findall(r'#([0-9]+)', line))
+    for name in (str(w.get('workspace') or '').split('::')[-1], str(w.get('branch') or '')):
+        b = re.search(r'(?:^|/)[bw]([0-9]+)$', name.rstrip('/'))
+        if b:
+            nums.add(b.group(1))
+print(','.join(sorted(nums, key=int)))
+PY
+}
+
+refuse_overlapping_issue() { # <spec_file> <title> <allow_reason> [<run>]
+  local spec_file=$1 title=$2 allow=$3 run=${4:-} role kind ref repo num btype out live live_args=()
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
   kind=$(role_class "$role") || return 0
@@ -1060,7 +1106,8 @@ refuse_overlapping_issue() { # <spec_file> <title> <allow_reason>
   num=${ref##*#}
   repo=${ref%%#*}
   command -v gh >/dev/null 2>&1 || return 0
-  if out=$(bash "${ISSUE_OVERLAP_CLI:-$here/check-issue-overlap.sh}" ${repo:+--repo "$repo"} --spec "$spec_file" "$num" 2>&1); then
+  if [ -n "$run" ] && live=$(live_issue_numbers "$run"); then live_args=(--live-issues "$live"); fi
+  if out=$(bash "${ISSUE_OVERLAP_CLI:-$here/check-issue-overlap.sh}" ${repo:+--repo "$repo"} ${live_args[@]+"${live_args[@]}"} --spec "$spec_file" "$num" 2>&1); then
     return 0
   fi
   if [ -n "$allow" ]; then
@@ -1701,7 +1748,7 @@ run_mode() {
   local lint_out lint_dir dispatch_log orig_spec=$spec
   refuse_merged_backlog_line "$spec" "$title"
   refuse_delivered_issue "$spec" "$title" "$allow_delivered" "$repo" "$wt"
-  refuse_overlapping_issue "$spec" "$title" "$allow_overlap"
+  refuse_overlapping_issue "$spec" "$title" "$allow_overlap" "$run"
   refuse_live_duplicate "$spec" "$title" "$run" "$allow_overlap"
   refuse_over_max_workers "$title" "$force_over_cap"
   refuse_after_two_fails "$spec" "$title"
