@@ -1,0 +1,1 @@
+- Worker startup: an atomic startup lock keyed by a sha256 of the canonical repo, issue and role stops two callers from starting the same worker or verifier at once. A second start exits 2. A live holder is never reaped, a dead holder (or a pid-less lock older than 180 seconds) is, and the lock is freed once Orca returns the dispatch.

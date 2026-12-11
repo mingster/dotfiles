@@ -9,6 +9,11 @@
 #         [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER]
 #         [--allow-delivered REASON] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON]
 #         (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF])
+# One start per "<repo>#<issue>|<role>" at a time: an atomic mkdir lock under WORKER_STARTUP_LOCK_DIR
+# (default ~/.local/state/agent-team/startup-locks) is taken before any other check and released as soon as Orca returns the
+# dispatch id (any earlier exit frees it too). The key is a sha256 of "<canonical repo>#<issue>|<role>", so id:, path: and a
+# plain path for one repo share a lock. A live holder is never reaped, however slow its start. A lock is reaped only when its
+# holder pid is dead or reused, or it has no readable pid and is older than WORKER_STARTUP_LOCK_TTL_SEC (default 180). Held: exit 2 (#2452).
 # --title must be "#<issue>|<role>" (for example "#123|qa-sdet"; a verifier uses its PR number), else exit 2.
 # After start the title is also set on the worker terminal and pane.
 # An --agent copilot start first adds its worktree path to trustedFolders in ~/.copilot/config.json on the execution host (copilot-trust.sh, #2279),
@@ -83,7 +88,11 @@ die() { echo "worker-startup: $*" >&2; exit 1; }
 # Brief copies (finish block, refs line, preamble, role stamp) live in one folder that goes away when the start exits (#1631).
 WORKER_BRIEF_DIR=$(mktemp -d "${TMPDIR:-/tmp}/worker-startup.XXXXXX") || die "cannot make the brief folder"
 export WORKER_BRIEF_DIR
-trap 'rm -rf "$WORKER_BRIEF_DIR"' EXIT
+STARTUP_LOCK_DIR=
+# A start's lock goes with the start, on a normal exit, an error, INT or TERM (#2452).
+trap 'release_startup_lock; rm -rf "$WORKER_BRIEF_DIR"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 this_host_name() {
   local name
@@ -482,6 +491,118 @@ host_check() {
     ensure_bun_matches_pin "$r"
     store_link_if_lock_changed "$r"
   done
+}
+
+# --- startup lock: one start per <repo>#<issue>|<role> at a time (#2452) ---
+
+lock_mtime() { # <path> -> epoch seconds of the last change
+  stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0 # GNU first: its `stat -f` is a different command
+}
+
+# Remove the lock only when this process owns it, so a start never frees another holder's lock.
+release_startup_lock() {
+  [ -n "${STARTUP_LOCK_DIR:-}" ] || return 0
+  if [ "$(cat "$STARTUP_LOCK_DIR/pid" 2>/dev/null || true)" = "$$" ]; then
+    rm -rf "$STARTUP_LOCK_DIR"
+  fi
+  STARTUP_LOCK_DIR=
+}
+
+proc_started() { LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//' || true; } # <pid> -> its start time
+
+# True when the lock may be reaped: its holder pid is dead (or reused by another process), or it records no usable pid and is older than the TTL.
+# A live holder is never stale, because a slow worktree or install can legitimately run past the TTL.
+startup_lock_stale() { # <lock dir>
+  local d=$1 pid started ttl=${WORKER_STARTUP_LOCK_TTL_SEC:-180}
+  pid=$(cat "$d/pid" 2>/dev/null || true)
+  case "$pid" in
+    ''|*[!0-9]*|0|00*) ;; # not a usable pid; 0 would make kill -0 test a whole process group
+    *)
+      kill -0 "$pid" 2>/dev/null || return 0
+      # A live pid is the holder only while its start time matches the one recorded: a reused pid is not.
+      started=$(cat "$d/started" 2>/dev/null || true)
+      [ -n "$started" ] && [ "$started" != "$(proc_started "$pid")" ] && return 0
+      return 1 ;;
+  esac
+  [ $(($(date +%s) - $(lock_mtime "$d"))) -gt "$ttl" ]
+}
+
+# A leading ~ or ~/ is the home folder, so path:~/r and path:$HOME/r name one repo (#2452).
+expand_tilde() { # <path>
+  case "$1" in
+    "~") printf '%s' "$HOME" ;;
+    "~/"*) printf '%s' "$HOME/${1#\~/}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# One identity per repo: owner/repo from the remote when known, else the real path of its directory (an id: selector is
+# looked up in Orca), else the raw text. So id:, path: and a plain path for one repo give one key (#2452).
+canonical_repo_identity() { # <repo selector> <worktree path>
+  local sel=${1:-} wt=${2:-} slug dir src
+  slug=$(start_repo_slug "$sel" "$wt")
+  if [ -n "$slug" ]; then printf '%s' "$slug"; return 0; fi
+  for src in sel wt; do
+    dir=
+    if [ "$src" = wt ]; then
+      dir=$wt
+    else
+      case "$sel" in
+        id:*) dir=$("$orca" repo list --json 2>/dev/null | jq -r --arg id "${sel#id:}" '.result.repos[]? | select(.id == $id) | .path // empty' 2>/dev/null | head -1) || dir= ;;
+        path:*) dir=${sel#path:} ;;
+        /*|.*|~*) dir=$sel ;;
+      esac
+    fi
+    dir=$(expand_tilde "$dir")
+    if [ -n "$dir" ] && [ -d "$dir" ]; then (cd "$dir" && pwd -P); return 0; fi
+  done
+  printf '%s' "${sel:-$wt}"
+}
+
+startup_lock_hash() { # <text> -> sha256 hex
+  if command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
+  else
+    printf '%s' "$1" | sha256sum | awk '{print $1}'
+  fi
+}
+
+# Take the lock only through mkdir, which is atomic on macOS and Linux. A stale lock is reaped under a short-lived
+# reap lock (a second mkdir) that rechecks staleness first, so two reapers never delete a lock the other just took.
+# Acquisition is retried once after a reap. Exit 2 when a live holder owns it.
+reap_stale_startup_lock() { # <lock dir>: true when it was stale and is gone
+  local lock=$1 reap="$1.reap" ok=1 seen
+  if [ -d "$reap" ] && startup_lock_stale "$reap"; then rm -rf "$reap"; fi
+  mkdir "$reap" 2>/dev/null || return 1
+  if startup_lock_stale "$lock"; then
+    seen=$(cat "$lock/pid" 2>/dev/null || true)
+    rm -rf "$lock" && ok=0
+    echo "worker-startup: reaped stale startup lock $(basename "$lock") (holder ${seen:-unknown})" >&2
+  fi
+  rmdir "$reap" 2>/dev/null || true
+  return "$ok"
+}
+
+acquire_startup_lock() { # <title> <repo selector> <worktree path or name>
+  local root key lock attempt
+  root=${WORKER_STARTUP_LOCK_DIR:-$HOME/.local/state/agent-team/startup-locks}
+  key="$(canonical_repo_identity "$2" "$3")#${1#\#}"
+  lock="$root/$(startup_lock_hash "$key")"
+  mkdir -p "$root" || die "cannot make the startup lock folder $root"
+  for attempt in 1 2; do
+    if mkdir "$lock" 2>/dev/null; then
+      STARTUP_LOCK_DIR=$lock # set first, so the exit trap frees it even when the pid write fails
+      proc_started "$$" >"$lock/started" 2>/dev/null || true
+      printf '%s\n' "$$" >"$lock/pid" || { rm -rf "$lock"; STARTUP_LOCK_DIR=; echo "worker-startup: cannot write the startup lock pid" >&2; exit 1; }
+      return 0
+    fi
+    # A lock gone since the mkdir failed was just reaped by another start: take it on the next attempt.
+    if [ ! -d "$lock" ]; then [ "$attempt" = 1 ] && continue; die "cannot make the startup lock $lock"; fi
+    [ "$attempt" = 1 ] && startup_lock_stale "$lock" && reap_stale_startup_lock "$lock" && continue
+    break
+  done
+  echo "worker-startup: refused: $key startup lock already held" >&2
+  exit 2
 }
 
 # --- --run: optional worktree create (non-cursor), then delegate ---
@@ -1442,6 +1563,7 @@ start_repo_slug() { # <repo_sel> <worktree>
       esac
     fi
     [ -n "$dir" ] || continue
+    dir=$(expand_tilde "$dir")
     # Only remote URLs (git@host:o/r, scheme://host/o/r) name a repo; a local path origin does not.
     slug=$(git -C "$dir" remote get-url origin 2>/dev/null \
       | sed -nE 's#^(git@[^:/]+:|[A-Za-z+]+://[^/]+/)([^/]+/[^/]+)$#\2#p; ' | sed -E 's#\.git$##') || slug=
@@ -1766,6 +1888,7 @@ run_mode() {
     usage_run
   fi
   local lint_out lint_dir dispatch_log orig_spec=$spec
+  acquire_startup_lock "$title" "$repo" "${wt:-$name}"
   refuse_merged_backlog_line "$spec" "$title"
   refuse_delivered_issue "$spec" "$title" "$allow_delivered" "$repo" "$wt"
   refuse_overlapping_issue "$spec" "$title" "$allow_overlap" "$run"
@@ -2118,17 +2241,20 @@ run_mode() {
   }
   claim_issue "$spec" "$title" "${claim_repo_sel:-$repo}" "$wt"
   start_agent_worker
+  release_startup_lock # Orca returned the dispatch: later steps (agy screen, copilot paste) may wait, and refuse_live_duplicate now sees this worker
   local agy_ec=0 rule_ec=0
   surface_antigravity_screen "$agent" "$start_out" "$environment" nostop || agy_ec=$?
   if [ "$agy_ec" -eq "$AGY_SIGNIN_EXIT" ]; then
     agy_host_rule after "$(agy_host_label "$environment")" "$orig_spec" "$title" || rule_ec=$?
     [ "$rule_ec" -eq 0 ] || agy_signin_hold "$start_out" "$rule_ec" "$AGY_RULE_MARK"
+    acquire_startup_lock "$title" "$repo" "${wt:-$name}" # the fallback starts a second dispatch, so it holds the lock again
     agy_stop_dispatch "$(jq -r '.result.dispatchId // empty' <<<"$start_out" 2>/dev/null || true)" "$environment"
     usage_gate_check "$agent" "$model" "$title" "$environment" \
       || { echo "worker-startup: refused by the usage gate" >&2; start_failed 3; }
     brief=$(cat "$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model")")
     pr_review_gates_launch_record_worktree "$wt" "$agent" "$model"
     start_agent_worker
+    release_startup_lock
   elif [ "$agy_ec" -ne 0 ]; then
     release_claim
     exit "$agy_ec"
