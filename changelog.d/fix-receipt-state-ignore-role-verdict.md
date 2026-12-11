@@ -1,0 +1,1 @@
+An un-roled Verdict is the only qa result. A PASS or PASS+NOTES with `role=secops-finops` does not mark the head qa-verified, so fleet-watch starts a qa verifier. A Verdict FAIL that carries a role still counts as FAIL.

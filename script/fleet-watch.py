@@ -7601,9 +7601,9 @@ def qa_verdict_names_head(pr):
 
 
 def verdict_posted_for_head(pr):
-    """True when a Verdict line names this head and the untagged role has no FAIL left at another head (#2346)."""
+    """True when an untagged qa Verdict names this head and that lane has no FAIL left at another head (#2346). A role= Verdict never counts."""
     head = pr.get('headRefOid') or ''
-    return verdict_names_head(pr) and uncovered_verdict_fails(pr).get('', head) == head
+    return qa_verdict_names_head(pr) and uncovered_verdict_fails(pr).get('', head) == head
 
 
 def role_fail_notice(state, repo, pr_row):
