@@ -596,7 +596,8 @@ acquire_startup_lock() { # <title> <repo selector> <worktree path or name>
       printf '%s\n' "$$" >"$lock/pid" || { rm -rf "$lock"; STARTUP_LOCK_DIR=; echo "worker-startup: cannot write the startup lock pid" >&2; exit 1; }
       return 0
     fi
-    [ -d "$lock" ] || die "cannot make the startup lock $lock"
+    # A lock gone since the mkdir failed was just reaped by another start: take it on the next attempt.
+    if [ ! -d "$lock" ]; then [ "$attempt" = 1 ] && continue; die "cannot make the startup lock $lock"; fi
     [ "$attempt" = 1 ] && startup_lock_stale "$lock" && reap_stale_startup_lock "$lock" && continue
     break
   done
