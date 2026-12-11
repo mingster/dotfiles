@@ -9217,9 +9217,16 @@ def secops_required_reason(repo, pr_row, issue_fetch=None):
 
     A changed path on the money pattern, or a "Secops: required" line (any case) in the PR body or a closing issue body."""
     pattern = money_path_regex()
-    if pattern is not None:
-        for path in pr_file_paths(pr_row):
-            if pattern.search(path):
+    if pattern is None:
+        # Fail closed and loud: ship.sh still gates the PR, so a missed start would only stall it.
+        log_fleet_watch('secops: cannot read the money path pattern from %s, starting secops-finops for %s#%s'
+                        % (_MONEY_PATHS_FILE, repo, pr_row.get('number')))
+        return 'money path definition unreadable'
+    for item in pr_row.get('files') or []:
+        names = [item] if isinstance(item, str) else [
+            item.get(key) for key in ('path', 'filename', 'previous_filename', 'previousPath')] if isinstance(item, dict) else []
+        for path in names:
+            if isinstance(path, str) and pattern.search(path):
                 return 'money path %s' % path
     if _secops_line(pr_row.get('body')):
         return 'PR body says Secops: required'

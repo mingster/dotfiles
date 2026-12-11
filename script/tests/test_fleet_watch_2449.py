@@ -282,6 +282,34 @@ class Rearm(unittest.TestCase):
         self.assertEqual(secops_titles(commands), [])
 
 
+class MoneyPathEdges(unittest.TestCase):
+    def setUp(self):
+        fleet_watch_test_env.guard_gh_writes(self)
+
+    def test_a_money_path_renamed_away_still_needs_secops(self):
+        moved = [{'path': 'src/archive/charge.py', 'previous_filename': 'src/payments/charge.py',
+                  'additions': 300, 'deletions': 5}]
+        commands, lines, _ = run_pass([secops_row(7, files=moved)])
+        self.assertEqual(titles(commands), ['#7|qa-sdet', '#7|secops-finops'])
+        self.assertTrue(any('money path src/payments/charge.py' in line for line in lines), lines)
+
+    def test_an_unreadable_money_definition_fails_closed_and_says_so(self):
+        with patch.object(fw, 'money_path_regex', return_value=None), \
+                patch.object(fw, 'log_fleet_watch') as logged:
+            commands, _, _ = run_pass([secops_row(7, files=BIG_CODE)])
+        self.assertEqual(titles(commands), ['#7|qa-sdet', '#7|secops-finops'])
+        self.assertTrue(any('cannot read the money path pattern' in str(c) for c in logged.call_args_list))
+
+    def test_a_missing_or_broken_definition_file_reads_as_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / 'money-paths.sh'
+            for text in (None, "REVIEW_MODEL_MONEY='('\n", '# nothing\n'):
+                if text is not None:
+                    bad.write_text(text)
+                with patch.object(fw, '_MONEY_PATHS_FILE', bad):
+                    self.assertIsNone(fw.money_path_regex(), text)
+
+
 class SameRulesAsShip(unittest.TestCase):
     def test_the_money_pattern_is_the_one_ship_sh_sources(self):
         lib = Path(__file__).parent.parent / 'lib' / 'money-paths.sh'
