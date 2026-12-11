@@ -9,6 +9,9 @@
 #         [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER]
 #         [--allow-delivered REASON] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON]
 #         (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF])
+# One start per "<repo>#<issue>|<role>" at a time: an atomic mkdir lock under WORKER_STARTUP_LOCK_DIR
+# (default ~/.local/state/agent-team/startup-locks) is taken before any other check and released on exit. A holder that is
+# gone, or a lock older than WORKER_STARTUP_LOCK_TTL_SEC (default 180), is reaped. A live holder: exit 2 (#2452).
 # --title must be "#<issue>|<role>" (for example "#123|qa-sdet"; a verifier uses its PR number), else exit 2.
 # After start the title is also set on the worker terminal and pane.
 # An --agent copilot start first adds its worktree path to trustedFolders in ~/.copilot/config.json on the execution host (copilot-trust.sh, #2279),
@@ -83,7 +86,11 @@ die() { echo "worker-startup: $*" >&2; exit 1; }
 # Brief copies (finish block, refs line, preamble, role stamp) live in one folder that goes away when the start exits (#1631).
 WORKER_BRIEF_DIR=$(mktemp -d "${TMPDIR:-/tmp}/worker-startup.XXXXXX") || die "cannot make the brief folder"
 export WORKER_BRIEF_DIR
-trap 'rm -rf "$WORKER_BRIEF_DIR"' EXIT
+STARTUP_LOCK_DIR=
+# A start's lock goes with the start, on a normal exit, an error, INT or TERM (#2452).
+trap 'release_startup_lock; rm -rf "$WORKER_BRIEF_DIR"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 this_host_name() {
   local name
@@ -482,6 +489,56 @@ host_check() {
     ensure_bun_matches_pin "$r"
     store_link_if_lock_changed "$r"
   done
+}
+
+# --- startup lock: one start per <repo>#<issue>|<role> at a time (#2452) ---
+
+lock_mtime() { # <path> -> epoch seconds of the last change
+  stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0
+}
+
+# Remove the lock only when this process owns it, so a start never frees another holder's lock.
+release_startup_lock() {
+  [ -n "${STARTUP_LOCK_DIR:-}" ] || return 0
+  if [ "$(cat "$STARTUP_LOCK_DIR/pid" 2>/dev/null || true)" = "$$" ]; then
+    rm -rf "$STARTUP_LOCK_DIR"
+  fi
+  STARTUP_LOCK_DIR=
+}
+
+startup_lock_stale() { # <lock dir>: true when its holder is dead or it is older than the TTL
+  local d=$1 pid ttl=${WORKER_STARTUP_LOCK_TTL_SEC:-180}
+  pid=$(cat "$d/pid" 2>/dev/null || true)
+  if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then return 0; fi
+  [ $(($(date +%s) - $(lock_mtime "$d"))) -gt "$ttl" ]
+}
+
+# mkdir is atomic on macOS and Linux, so exactly one caller creates the folder. A stale lock is renamed away
+# (one atomic step) and acquisition retried once. Exit 2 when a live holder owns it.
+acquire_startup_lock() { # <title> <repo or worktree id>
+  local root key lock seen attempt
+  root=${WORKER_STARTUP_LOCK_DIR:-$HOME/.local/state/agent-team/startup-locks}
+  key=$(state_slug "$2#${1#\#}")
+  lock="$root/$key"
+  mkdir -p "$root" || die "cannot make the startup lock folder $root"
+  for attempt in 1 2; do
+    if mkdir "$lock" 2>/dev/null; then
+      printf '%s\n' "$$" >"$lock/pid"
+      STARTUP_LOCK_DIR=$lock
+      return 0
+    fi
+    if [ "$attempt" = 1 ] && startup_lock_stale "$lock"; then
+      seen=$(cat "$lock/pid" 2>/dev/null || true)
+      if mv "$lock" "$lock.stale.$$" 2>/dev/null; then
+        echo "worker-startup: reaped stale startup lock for $key (holder ${seen:-unknown})" >&2
+        rm -rf "$lock.stale.$$"
+      fi
+      continue
+    fi
+    break
+  done
+  echo "worker-startup: refused: $key startup lock already held" >&2
+  exit 2
 }
 
 # --- --run: optional worktree create (non-cursor), then delegate ---
@@ -1766,6 +1823,7 @@ run_mode() {
     usage_run
   fi
   local lint_out lint_dir dispatch_log orig_spec=$spec
+  acquire_startup_lock "$title" "${repo:-${wt:-$name}}"
   refuse_merged_backlog_line "$spec" "$title"
   refuse_delivered_issue "$spec" "$title" "$allow_delivered" "$repo" "$wt"
   refuse_overlapping_issue "$spec" "$title" "$allow_overlap" "$run"

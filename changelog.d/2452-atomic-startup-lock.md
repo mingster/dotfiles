@@ -1,0 +1,1 @@
+- Worker startup: an atomic startup lock keyed by repo, issue and role stops two callers from starting the same worker or verifier at once. A second start exits 2, and a lock whose holder is gone or older than 180 seconds is reaped.
