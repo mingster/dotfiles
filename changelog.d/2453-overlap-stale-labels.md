@@ -1,0 +1,1 @@
+`check-issue-overlap.sh` takes `--live-issues N,N`, and `worker-startup.sh` passes the issues that have a live worker in the run. An in-progress or `tracking` issue with no live worker is skipped as a stale label instead of blocking a new builder. Open PR overlap still blocks, and an unreadable worker list keeps the old strict check (#2453).
