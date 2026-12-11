@@ -1,0 +1,1 @@
+`pr-review.sh` stops a reviewer that runs past `PR_REVIEW_WALL_TIMEOUT_SEC` (default 480), kills it with its child processes, and falls back to a reviewer from another provider. A review FAIL is now only for defects the PR diff introduces or exposes (#2450).
