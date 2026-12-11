@@ -1,23 +1,27 @@
 #!/usr/bin/env bash
 # Refuse work whose "Allowed files" overlap another issue in progress or an open PR (#1678).
-# Usage: check-issue-overlap.sh [--repo owner/name] [--spec <brief file>] <issue>
+# Usage: check-issue-overlap.sh [--repo owner/name] [--spec <brief file>] [--live-issues N,N] <issue>
 # Reads the Allowed files of <issue> (or of --spec, a brief), then those of the other open issues labeled
 # status:進行中 and the file lists of open PRs (a PR that closes or refs <issue> is its own work, skipped).
 # Prints each overlap and exits 1 on any. Exit 0: none. Exit 2: usage.
+# --live-issues N,N (#2453): the issues with a live worker in the active run (worker-startup.sh passes it only when it could
+# read the run). Then a tracking epic is skipped, and so is an in-progress issue not in the list (a stale label); both are printed,
+# not counted as an overlap. An empty list means no live worker. Without the flag every in-progress issue counts. Open PRs always count.
 # Also warns (stderr, exit unchanged) when the Allowed files mix owner-reviewed files with code (#1748): file two issues.
 # An entry that ends in / covers every file under it. Bundle overlapping work into one issue.
 # Shared append-only paths (#2050): the config key overlap_shared_paths (a list of globs, in $FLEET_WATCH_CONFIG or
 # ~/.config/fleet-watch/config.json) names files every feature appends to, such as locale files. An overlap on one of
 # them is ignored and printed. A glob's * also matches across /, so **/translation.json does not match a root-level file.
 set -euo pipefail
-usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
-repo="" spec="" issue=""
+repo="" spec="" issue="" live="" live_known=0
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) usage ;;
     --repo) [ $# -ge 2 ] || usage; repo=$2; shift 2 ;;
     --spec) [ $# -ge 2 ] || usage; spec=$2; shift 2 ;;
+    --live-issues) [ $# -ge 2 ] || usage; live=$2; live_known=1; shift 2 ;;
     *) [ -z "$issue" ] || usage; issue=${1#\#}; shift ;;
   esac
 done
@@ -93,9 +97,18 @@ report() { # <path> <what>
   found=1
 }
 
-inflight=$(gh issue list ${r[@]+"${r[@]}"} --state open --label 'status:進行中' --limit 100 --json number,body 2>/dev/null) || inflight='[]'
+inflight=$(gh issue list ${r[@]+"${r[@]}"} --state open --label 'status:進行中' --limit 100 --json number,body,labels 2>/dev/null) || inflight='[]'
 while IFS= read -r num; do
   [ -n "$num" ] && [ "$num" != "$issue" ] || continue
+  if [ "$live_known" -eq 1 ]; then
+    if jq -e --argjson n "$num" '.[] | select(.number == $n) | any(.labels[]?; .name == "tracking")' <<<"$inflight" >/dev/null; then
+      echo "skipped tracking epic: #$num (an epic holds no files itself)"; continue
+    fi
+    case ",${live// /}," in
+      *",$num,"*) ;;
+      *) echo "skipped stale in-progress: #$num has no live worker in the active run" ; continue ;;
+    esac
+  fi
   theirs=$(jq -r --argjson n "$num" '.[] | select(.number == $n) | .body // ""' <<<"$inflight" | allowed_files)
   while IFS= read -r a; do
     [ -n "$a" ] || continue
