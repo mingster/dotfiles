@@ -39,7 +39,7 @@ def secops_row(number, body=None, files=MONEY_CODE, comments=()):
     return row
 
 
-def run_pass(rows, pick=None, workers=None, state=None, issue=None, dry_run=False, now=None, result=None):
+def run_pass(rows, pick=None, workers=None, state=None, issue=None, dry_run=False, now=None, result=None, **extra):
     """One babysit pass. Returns (start commands, log lines, state)."""
     state = {} if state is None else state
     commands = []
@@ -56,7 +56,7 @@ def run_pass(rows, pick=None, workers=None, state=None, issue=None, dry_run=Fals
         config['issue_scan'].update(run='run_x', from_terminal='term_x')
         _notices, lines, _log = fw.babysit_pass(
             config, state, workers or [], dry_run=dry_run, pr_fetch=lambda _r: rows, start_worker=start,
-            pick=pick_fn, owner_check=lambda _pr, **_kw: None, now=now)
+            pick=pick_fn, owner_check=lambda _pr, **_kw: None, now=now, **extra)
     return commands, lines, state
 
 
@@ -280,6 +280,33 @@ class Providers(unittest.TestCase):
         brief = Path(arg(command, '--spec')).read_text(encoding='utf-8')
         self.assertIn('\nType: verify\n', brief)
         self.assertIn('\nRefs %s#7\n' % REPO, brief)
+
+
+class StartGuards(unittest.TestCase):
+    def setUp(self):
+        fleet_watch_test_env.guard_gh_writes(self)
+
+    def test_a_pr_closed_since_the_list_was_read_gets_no_secops(self):
+        commands, lines, _ = run_pass([secops_row(7)], pr_state_fetch=lambda _repo: [])
+        self.assertEqual(secops_titles(commands), [])
+        self.assertTrue(any('not-open' in line for line in lines), lines)
+
+    def test_a_secops_worker_in_another_run_blocks_the_start(self):
+        other = [{'title': '#7|secops-finops', 'status': 'working', 'terminal': 't1'}]
+        commands, lines, _ = run_pass([secops_row(7)], sibling_fetch=lambda _config: other)
+        self.assertEqual(secops_titles(commands), [])
+        self.assertTrue(any('secops-live-other-run' in line for line in lines), lines)
+
+    def test_an_unreadable_sibling_list_blocks_the_start(self):
+        commands, lines, _ = run_pass([secops_row(7)], sibling_fetch=lambda _config: (_ for _ in ()).throw(OSError('x')))
+        self.assertEqual(secops_titles(commands), [])
+        self.assertTrue(any('secops-live-other-run' in line for line in lines), lines)
+
+    def test_secops_starts_in_one_pass_stop_at_the_pass_cap(self):
+        rows = [secops_row(n) for n in range(7, 12)]
+        commands, lines, _ = run_pass(rows)
+        self.assertLessEqual(len(secops_titles(commands)), fw.BABYSIT_PASS_CAP)
+        self.assertTrue(any('secops-max-workers' in line for line in lines), lines)
 
 
 class Rearm(unittest.TestCase):

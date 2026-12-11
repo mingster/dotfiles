@@ -10658,6 +10658,8 @@ def babysit_pass(
                     picks[key] = pick(role)
         return picks[key]
 
+    secops_pass_starts = [0]
+
     def secops_lane(repo, pr_row, root, workers_now):
         """Start a secops-finops verifier beside the qa one when this PR needs that Verdict at its head (#2449)."""
         number, head = pr_row.get('number'), pr_row.get('headRefOid') or ''
@@ -10702,8 +10704,23 @@ def babysit_pass(
         if dry_run:
             lines.append(_babysit_line(repo, number, head, 'secops', detail))
             return
-        if at_max_workers(config, workers_now, slack=1):
+        # Starts made earlier in this pass are not in the worker snapshot, so count them against both caps.
+        if secops_pass_starts[0] >= cap or at_max_workers(config, workers_now, slack=1 - secops_pass_starts[0]):
             lines.append(_babysit_line(repo, number, head, 'skip', 'secops-max-workers'))
+            return
+        if sibling_fetch is not None:
+            if not sibling_rows:
+                try:
+                    sibling_rows.append(sibling_fetch(config))
+                except (OrcaReadError, subprocess.SubprocessError, OSError, TypeError, ValueError, KeyError):
+                    sibling_rows.append(None)
+            if sibling_rows[0] is None or live_secops_worker(pr_row, sibling_rows[0], None, repo):
+                lines.append(_babysit_line(repo, number, head, 'skip', 'secops-live-other-run'))
+                return
+        # The pass list can be minutes old, so read the open list again just before the start (#1706).
+        live_state = pr_open_now(repo, number, pr_state_fetch or pr_fetch)
+        if live_state != 'OPEN':
+            lines.append(_babysit_line(repo, number, head, 'skip', 'not-open' if live_state else 'state-unknown'))
             return
         if not start_fits_pass(agent_start_cost(agent)):
             lines.append(_babysit_line(repo, number, head, 'skip', 'secops-deadline'))
@@ -10738,6 +10755,7 @@ def babysit_pass(
         if own is not None:
             own.update(repo=repo, pr=number, head=head, agent=agent)
         state.setdefault('secops_started', {})[mark_key] = {'head': head, 'at': now}
+        secops_pass_starts[0] += 1
         count_worker_started()
         lines.append(_babysit_line(repo, number, head, 'secops', detail))
         log_bits.append('secops=%s' % number)
