@@ -105,6 +105,20 @@ start e2; rc_e2=$?
 check "no pid past the TTL: start succeeds" "$rc_e2" 0
 check "no pid past the TTL: no lock left" "$(nlocks)" 0
 
+# 4b. A live pid whose start time differs from the recorded one (pid reuse) is a dead holder: reaped.
+: >"$tmp/orca.log"
+mkdir "$locks/$key"; printf '%s\n' "$$" >"$locks/$key/pid"; printf 'Mon Jan  1 00:00:00 2001\n' >"$locks/$key/started"
+start e3; rc_e3=$?
+check "reused pid: start succeeds" "$rc_e3" 0
+check "reused pid: reap is reported" "$(grep -c 'reaped stale startup lock' "$tmp/e3.out")" 1
+
+# 4c. An unwritable lock folder is reported as such, not as a held lock.
+mkdir "$tmp/ro"; chmod 555 "$tmp/ro"
+WORKER_STARTUP_LOCK_DIR="$tmp/ro" start e4; rc_e4=$?
+check "unwritable lock folder: exit 1, not 2" "$rc_e4" 1
+check "unwritable lock folder: not reported as held" "$(grep -c 'already held' "$tmp/e4.out")" 0
+chmod 755 "$tmp/ro"
+
 # 5. A live holder inside the TTL is never touched.
 : >"$tmp/orca.log"
 mkdir "$locks/$key"; printf '%s\n' "$$" >"$locks/$key/pid"

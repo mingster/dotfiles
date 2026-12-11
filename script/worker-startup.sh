@@ -13,7 +13,7 @@
 # (default ~/.local/state/agent-team/startup-locks) is taken before any other check and released as soon as Orca returns the
 # dispatch id (any earlier exit frees it too). The key is a sha256 of "<canonical repo>#<issue>|<role>", so id:, path: and a
 # plain path for one repo share a lock. A live holder is never reaped, however slow its start. A lock is reaped only when its
-# holder pid is dead, or it has no readable pid and is older than WORKER_STARTUP_LOCK_TTL_SEC (default 180). Held: exit 2 (#2452).
+# holder pid is dead or reused, or it has no readable pid and is older than WORKER_STARTUP_LOCK_TTL_SEC (default 180). Held: exit 2 (#2452).
 # --title must be "#<issue>|<role>" (for example "#123|qa-sdet"; a verifier uses its PR number), else exit 2.
 # After start the title is also set on the worker terminal and pane.
 # An --agent copilot start first adds its worktree path to trustedFolders in ~/.copilot/config.json on the execution host (copilot-trust.sh, #2279),
@@ -508,14 +508,21 @@ release_startup_lock() {
   STARTUP_LOCK_DIR=
 }
 
-# True when the lock may be reaped: its holder pid is dead, or it records no usable pid and is older than the TTL.
+proc_started() { LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//' || true; } # <pid> -> its start time
+
+# True when the lock may be reaped: its holder pid is dead (or reused by another process), or it records no usable pid and is older than the TTL.
 # A live holder is never stale, because a slow worktree or install can legitimately run past the TTL.
 startup_lock_stale() { # <lock dir>
-  local d=$1 pid ttl=${WORKER_STARTUP_LOCK_TTL_SEC:-180}
+  local d=$1 pid started ttl=${WORKER_STARTUP_LOCK_TTL_SEC:-180}
   pid=$(cat "$d/pid" 2>/dev/null || true)
   case "$pid" in
     ''|*[!0-9]*) ;;
-    *) kill -0 "$pid" 2>/dev/null && return 1; return 0 ;;
+    *)
+      kill -0 "$pid" 2>/dev/null || return 0
+      # A live pid is the holder only while its start time matches the one recorded: a reused pid is not.
+      started=$(cat "$d/started" 2>/dev/null || true)
+      [ -n "$started" ] && [ "$started" != "$(proc_started "$pid")" ] && return 0
+      return 1 ;;
   esac
   [ $(($(date +%s) - $(lock_mtime "$d"))) -gt "$ttl" ]
 }
@@ -575,9 +582,11 @@ acquire_startup_lock() { # <title> <repo selector> <worktree path or name>
   for attempt in 1 2; do
     if mkdir "$lock" 2>/dev/null; then
       STARTUP_LOCK_DIR=$lock # set first, so the exit trap frees it even when the pid write fails
+      proc_started "$$" >"$lock/started" 2>/dev/null || true
       printf '%s\n' "$$" >"$lock/pid" || { rm -rf "$lock"; STARTUP_LOCK_DIR=; echo "worker-startup: cannot write the startup lock pid" >&2; exit 1; }
       return 0
     fi
+    [ -d "$lock" ] || die "cannot make the startup lock $lock"
     [ "$attempt" = 1 ] && startup_lock_stale "$lock" && reap_stale_startup_lock "$lock" && continue
     break
   done
@@ -2226,12 +2235,14 @@ run_mode() {
   if [ "$agy_ec" -eq "$AGY_SIGNIN_EXIT" ]; then
     agy_host_rule after "$(agy_host_label "$environment")" "$orig_spec" "$title" || rule_ec=$?
     [ "$rule_ec" -eq 0 ] || agy_signin_hold "$start_out" "$rule_ec" "$AGY_RULE_MARK"
+    acquire_startup_lock "$title" "$repo" "${wt:-$name}" # the fallback starts a second dispatch, so it holds the lock again
     agy_stop_dispatch "$(jq -r '.result.dispatchId // empty' <<<"$start_out" 2>/dev/null || true)" "$environment"
     usage_gate_check "$agent" "$model" "$title" "$environment" \
       || { echo "worker-startup: refused by the usage gate" >&2; start_failed 3; }
     brief=$(cat "$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model")")
     pr_review_gates_launch_record_worktree "$wt" "$agent" "$model"
     start_agent_worker
+    release_startup_lock
   elif [ "$agy_ec" -ne 0 ]; then
     release_claim
     exit "$agy_ec"
