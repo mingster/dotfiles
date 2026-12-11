@@ -492,6 +492,7 @@ review_model_pick
 author_family=$(review_author_family "$repo" "$pr")
 gate=${REVIEW_USAGE_GATE:-$HOME/dotfiles/script/usage-gate.py}
 no_ui_flag=""
+avoid_agent="" # the reviewer agent that last hit the wall timeout: the next pick skips its provider (#2450)
 if review_is_non_ui "$names"; then no_ui_flag=--no-ui; fi
 pick_reviewer() {
   local pick_flags="" builder_model=""
@@ -499,7 +500,7 @@ pick_reviewer() {
     # The builder's model keeps a same-family fallback from reviewing a build with the model that wrote it.
     builder_model=$(jq -r '.body // ""' "$work/pr.json" | sed -n 's/^Builder: agent=[^ ]* model=\([^ ]*\).*$/\1/p' | head -1)
     pick_flags=$("$gate" pick --role reviewer --avoid-family "$author_family" \
-      ${builder_model:+--avoid-model "$builder_model"} ${no_ui_flag:+"$no_ui_flag"} 2> >(grep 'same-family-different-model' >&2)) || pick_flags=""
+      ${builder_model:+--avoid-model "$builder_model"} ${no_ui_flag:+"$no_ui_flag"} ${avoid_agent:+--avoid-provider "$avoid_agent"} 2> >(grep 'same-family-different-model' >&2)) || pick_flags=""
   fi
   if [ -z "$pick_flags" ]; then
     echo "cross-family reviewer unavailable" >&2
@@ -544,21 +545,72 @@ REVIEW_PROMPT_PR="$pr"
 review_prompt_build
 prompt=$REVIEW_PROMPT
 
+# #2450: one reviewer call gets PR_REVIEW_WALL_TIMEOUT_SEC (default 480). On timeout the CLI and every process it
+# started are killed (children first), then 124 is returned. No GNU timeout needed.
+kill_tree() { # $1 pid, $2 signal
+  local child
+  for child in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$child" "$2"; done
+  kill "-$2" "$1" 2>/dev/null || true
+}
+
+run_reviewer_walled() {
+  local limit=${PR_REVIEW_WALL_TIMEOUT_SEC:-480} outf pid ticks=0 rc=0
+  outf=$(mktemp)
+  review_run_invoke >"$outf" &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$ticks" -ge $((limit * 5)) ]; then
+      kill_tree "$pid" TERM
+      sleep 1
+      kill_tree "$pid" KILL
+      wait "$pid" 2>/dev/null || true
+      rm -f "$outf"
+      echo "reviewer $REVIEW_RUN_AGENT $REVIEW_RUN_MODEL hit the ${limit}s wall timeout; killed" >&2
+      return 124
+    fi
+    sleep 0.2
+    ticks=$((ticks + 1))
+  done
+  wait "$pid" || rc=$?
+  cat "$outf"
+  rm -f "$outf"
+  return "$rc"
+}
+
 run_cold_review() {
   REVIEW_RUN_AGENT=$review_agent
   REVIEW_RUN_MODEL=$review_model
   REVIEW_RUN_EFFORT=${review_effort:-}
   REVIEW_RUN_PROMPT=$prompt
   REVIEW_RUN_WORKDIR=$work
-  review_run_invoke
+  run_reviewer_walled
 }
 
 # An exhausted agy pool or a Grok 402 is blocked (usage-gate exhausted), then the reviewer is re-picked once.
+# A wall timeout (124) re-picks a reviewer from another provider, up to 3 times; no fallback left fails the review.
 cold_review() {
-  local rc=0 attempts=0
+  local rc=0 attempts=0 timeouts=0 tried=" "
   while :; do
     rc=0
     answer=$(run_cold_review) || rc=$?
+    if [ "$rc" -eq 124 ]; then
+      timeouts=$((timeouts + 1))
+      tried+="$review_agent:$review_model "
+      if [ "$timeouts" -ge 3 ]; then
+        echo "reviewer timed out ${timeouts} times; no cold review" >&2
+        return 1
+      fi
+      avoid_agent=$review_agent
+      echo "reviewer $review_agent $review_model timed out; falling back to the next reviewer" >&2
+      pick_reviewer
+      case "$tried" in
+        *" $review_agent:$review_model "*)
+          echo "no other reviewer to fall back to after the timeout; no cold review" >&2
+          return 1
+          ;;
+      esac
+      continue
+    fi
     [ "$rc" -eq 75 ] || return "$rc"
     attempts=$((attempts + 1))
     if [ "$attempts" -ge 2 ]; then
