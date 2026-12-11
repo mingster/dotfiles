@@ -1,0 +1,1 @@
+fleet-watch now starts a secops-finops verifier beside qa-sdet on a PR that touches a money path or says `Secops: required`, once Checks are green and Review is PASS at the head. It reads the money paths from the same file as `ship.sh`, skips a head that already has a secops Verdict or a live secops worker, and never takes Grok (#2449).
