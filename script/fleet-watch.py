@@ -3548,7 +3548,7 @@ def record_own_dispatch(state, dispatch_id, kind, retry_of=None, restart_at=None
 
 def remember_started_dispatch(state, result, kind, repo=None):
     """Record a verifier, rework worker, or scanned issue. Other starts are not ours to restart."""
-    if kind not in ('verifier', 'rework', 'issue'):
+    if kind not in ('verifier', 'rework', 'issue', 'secops'):
         return
     record_own_dispatch(state, dispatch_id_from_start(result), kind, repo=repo)
 
@@ -9190,6 +9190,112 @@ def closing_issue_refs(repo, body):
                    for m in _ANY_CLOSING_REF.finditer(body or '')})
 
 
+# Secops lane (#2449). ship.sh asks for a secops-finops Verdict on a money path or a "Secops: required" line; the same
+# definitions start that verifier next to the qa one.
+_MONEY_PATHS_FILE = Path(__file__).with_name('lib') / 'money-paths.sh'
+_MONEY_PATTERN_RE = re.compile(r"^REVIEW_MODEL_MONEY='([^']+)'", re.M)
+_SECOPS_LINE_RE = re.compile(r'^[ \t]*Secops: required[ \t]*$', re.I | re.M)
+SECOPS_ROLE = 'secops-finops'
+SECOPS_REARM_SECONDS = 15 * 60  # a started secops verifier with no Verdict and no live worker is started again after this
+
+
+def money_path_regex():
+    """ship.sh's money path pattern, read from the one file both scripts source. None when it cannot be read."""
+    try:
+        found = _MONEY_PATTERN_RE.search(_MONEY_PATHS_FILE.read_text(encoding='utf-8'))
+        return re.compile(found.group(1), re.I) if found else None
+    except (OSError, re.error):
+        return None
+
+
+def _secops_line(text):
+    return bool(_SECOPS_LINE_RE.search((text or '').replace('\r', '')))
+
+
+def secops_required_reason(repo, pr_row, issue_fetch=None):
+    """Why this PR needs a secops-finops Verdict ('' when it does not, None when a linked issue cannot be read).
+
+    A changed path on the money pattern, or a "Secops: required" line (any case) in the PR body or a closing issue body."""
+    pattern = money_path_regex()
+    if pattern is not None:
+        for path in pr_file_paths(pr_row):
+            if pattern.search(path):
+                return 'money path %s' % path
+    if _secops_line(pr_row.get('body')):
+        return 'PR body says Secops: required'
+    unread = False
+    for issue_repo, number in closing_issue_refs(repo, pr_row.get('body')):
+        issue = (issue_fetch or fetch_lint_issue)(issue_repo, number)
+        if issue is None:
+            unread = True
+        elif _secops_line(issue.get('body')):
+            return 'issue #%s says Secops: required' % number
+    return None if unread else ''
+
+
+def secops_verdict_at_head(pr):
+    """True when a role=secops-finops Verdict names this head. A FAIL counts (the builder must push a new head);
+    an edited or minimized PASS does not, as in ship.sh."""
+    head = pr.get('headRefOid') or ''
+    for comment in pr.get('comments') or []:
+        if not isinstance(comment, dict):
+            continue
+        line = _receipt_first_line(comment.get('body'))
+        match = _VERDICT_FOR_HEAD_RE.match(line)
+        role = _VERDICT_ROLE_RE.search(line)
+        if not match or match.group('head') != head or not role or role.group(1) != SECOPS_ROLE:
+            continue
+        if line.startswith('Verdict: FAIL ') or not rs.is_flagged_comment(comment):
+            return True
+    return False
+
+
+def live_secops_worker(pr, workers, state=None, repo=None):
+    """The live secops-finops worker on this PR, else None. Found by its `#<pr>|secops-finops` title or its dispatch record."""
+    number = pr.get('number')
+    own = (state or {}).get('own_dispatches') or {}
+    for worker in workers or []:
+        if not isinstance(worker, dict) or not worker_row_is_live(worker):
+            continue
+        rec = own.get(worker.get('dispatchId')) if isinstance(own, dict) else None
+        if (isinstance(rec, dict) and rec.get('kind') == 'secops' and rec.get('pr') == number
+                and (repo is None or rec.get('repo') == repo)):
+            return worker
+        for key in _VERIFIER_TITLE_KEYS:
+            found = re.match(r'^#(\d+)\|secops-finops\b', str(worker.get(key) or '').strip())
+            if found and int(found.group(1)) == number:
+                return worker
+    return None
+
+
+def build_secops_spec(repo, pr_row, builder, root, verdict_tag=''):
+    """The brief of a secops-finops verifier: the security and money check of one PR head, posted as a role Verdict."""
+    number, head = pr_row['number'], pr_row.get('headRefOid') or ''
+    if builder:
+        who = 'The builder is agent=%s model=%s. Use a different agent and model.' % builder
+    else:
+        who = 'The builder agent and model were not recorded.'
+    if verdict_tag:
+        who += ' No other family has quota. Tag the Verdict %s.' % verdict_tag
+    text = (
+        'Refs %s#%s\nType: verify\n\n'
+        'Role: secops-finops. Review this open PR at head %s for security and money correctness. '
+        'Post the Verdict with script/post-verdict.sh --role secops-finops --agent <your agent> --model <your model> '
+        '(add --ship on a PASS or PASS+NOTES). %s\n\n'
+        '## Acceptance\n'
+        '- [ ] a role=secops-finops Verdict for head %s is posted\n\n'
+        '## Out of scope\n'
+        'Merging by hand, and the qa Verdict (a separate qa-sdet verifier posts it). Verdict format stays as it is.\n\n'
+        '## Allowed files\n'
+        'None (Verdict only, no file edits)\n\n'
+        '## Verify\n'
+        'GitHub Checks are green and Review is green at head %s. Read the diff for secrets, auth, tenancy and money handling.\n\n'
+        '## Finish\n'
+        'Self-review, run orca worktree set --worktree active --workspace-status in-review, then worker_done.\n'
+    ) % (repo, number, head, who, head, head)
+    return _write_issue_scan_spec(_with_preamble(text, SECOPS_ROLE))
+
+
 _PHONE_CHECK_RE = re.compile(r'390\s*[x×]\s*844|phone check', re.I)
 
 
@@ -9755,7 +9861,10 @@ def build_babysit_command(config, repo, pr_row, kind, agent, model, builder, ver
         return None
     if not agent or not model:
         return None
-    if kind == 'verifier' and standing_host:
+    if kind == 'secops':
+        title = '#%s|%s' % (pr_row['number'], SECOPS_ROLE)
+        name = 'secops-%s' % pr_row['number']
+    elif kind == 'verifier' and standing_host:
         title = '#%s|qa-sdet|standing' % pr_row['number']
         name = 'verify-standing-%s' % re.sub(r'[^a-z0-9]+', '-', repo.lower()).strip('-')
     elif kind == 'verifier':
@@ -9764,10 +9873,12 @@ def build_babysit_command(config, repo, pr_row, kind, agent, model, builder, ver
     else:
         title = '#%s|fullstack-dev' % pr_row['number']
         name = 'fix-%s' % pr_row['number']
+    spec = (build_secops_spec(repo, pr_row, builder, root, verdict_tag) if kind == 'secops'
+            else build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag, standing=bool(standing_host)))
     command = [
         'bash', startup,
         '--run', run_id,
-        '--spec', build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag, standing=bool(standing_host)),
+        '--spec', spec,
         '--title', title,
         '--agent', agent,
         '--model', model,
@@ -9779,7 +9890,7 @@ def build_babysit_command(config, repo, pr_row, kind, agent, model, builder, ver
     branch = pr_row.get('headRefName') or ''
     if branch:
         command += ['--base-branch', pr_base_ref(root, branch)]
-    if kind != 'verifier' and issue_scan_sensitive(pr_row):
+    if kind not in ('verifier', 'secops') and issue_scan_sensitive(pr_row):
         command.append('--sensitive')  # the fixer is a builder start: worker-startup re-picks and must do the same (#2287)
     return command
 
@@ -10540,6 +10651,92 @@ def babysit_pass(
                     picks[key] = pick(role)
         return picks[key]
 
+    def secops_lane(repo, pr_row, root, workers_now):
+        """Start a secops-finops verifier beside the qa one when this PR needs that Verdict at its head (#2449)."""
+        number, head = pr_row.get('number'), pr_row.get('headRefOid') or ''
+        if not run_id or not from_terminal or not root:
+            return
+        if live_secops_worker(pr_row, workers_now, state, repo):
+            lines.append(_babysit_line(repo, number, head, 'skip', 'secops-live'))
+            return
+        mark_key = '%s#%s' % (repo, number)
+        marked = (state.get('secops_started') or {}).get(mark_key) or {}
+        if marked.get('head') == head and now - (marked.get('at') or 0) < SECOPS_REARM_SECONDS:
+            lines.append(_babysit_line(repo, number, head, 'skip', 'secops-started'))
+            return
+        park_key = park_id('secops', repo, number, head)
+        if park_is_active(state, park_key, config):
+            lines.append(_babysit_line(repo, number, head, 'skip', 'secops-parked'))
+            return
+        reason = secops_required_reason(repo, pr_row)
+        if reason is None:
+            log_bits.append('secops_issue_unread=%s' % number)
+            return
+        if not reason:
+            return
+        builder = builder_pair(pr_row, workers_now)
+        avoid_fam = _avoid_family(builder) if builder else None
+        if not avoid_fam:
+            lines.append(_babysit_line(repo, number, head, 'skip', 'secops-unknown-builder-family'))
+            return
+        avoid_providers = {'grok'}  # secops-finops never takes Grok or Cursor (usage-gate STRONG_NO_GROK)
+        if copilot_refused_at_head(state, repo, number, head):
+            avoid_providers.add('copilot')
+        picked = cached_pick(SECOPS_ROLE, avoid_fam, 'copilot' if 'copilot' in avoid_providers else 'grok', no_ui=True)
+        chosen = choose_pick(picked, avoid=builder, avoid_providers=avoid_providers)
+        if not chosen:
+            lines.append(_babysit_line(repo, number, head, 'skip', 'secops-no-pick'))
+            log_bits.append('secops_pick_fail=%s:%s' % (number, pick_failure_reason(picked, builder)))
+            return
+        agent, model, tag = chosen
+        detail = 'agent=%s model=%s %s' % (agent, model, reason)
+        if tag:
+            detail = '%s %s' % (detail, tag)
+        if dry_run:
+            lines.append(_babysit_line(repo, number, head, 'secops', detail))
+            return
+        if at_max_workers(config, workers_now, slack=1):
+            lines.append(_babysit_line(repo, number, head, 'skip', 'secops-max-workers'))
+            return
+        if not start_fits_pass(agent_start_cost(agent)):
+            lines.append(_babysit_line(repo, number, head, 'skip', 'secops-deadline'))
+            return
+        command = build_babysit_command(config, repo, pr_row, 'secops', agent, model, builder, tag)
+        if command is None:
+            lines.append(_babysit_line(repo, number, head, 'skip', 'no-root'))
+            return
+        result = start_worker(command)
+        code, why = start_result_parts(result)
+        if code != 0:
+            suffix = ':' + why if why else ''
+            if code in BABYSIT_DEFERRED_EXITS:
+                lines.append(_babysit_line(repo, number, head, 'skip', 'secops-start-deferred'))
+                log_bits.append('secops_deferred=%s%s' % (number, suffix))
+                return
+            if agent == 'copilot':
+                # No park: the next pass takes another provider at this head, as the qa lane does (#2374).
+                copilot_refused_mark(state, repo, number, head)
+                lines.append(_babysit_line(repo, number, head, 'skip', 'secops-copilot-fallback'))
+                log_bits.append('secops_copilot_fallback=%s%s' % (number, suffix))
+                return
+            lines.append(_babysit_line(repo, number, head, 'skip', 'secops-start-failed'))
+            log_bits.append('secops_start_fail=%s%s' % (number, suffix))
+            if park_failure(state, park_key, why, config, repo=repo, pr=number, head=head):
+                notices.append(park_notice('secops', '%s#%s' % (repo, number), why))
+            if persist_state:
+                persist_state()
+            return
+        remember_started_dispatch(state, result, 'secops', repo)
+        own = _own_row(state, dispatch_id_from_start(result))
+        if own is not None:
+            own.update(repo=repo, pr=number, head=head, agent=agent)
+        state.setdefault('secops_started', {})[mark_key] = {'head': head, 'at': now}
+        count_worker_started()
+        lines.append(_babysit_line(repo, number, head, 'secops', detail))
+        log_bits.append('secops=%s' % number)
+        if persist_state:
+            persist_state()
+
     # A closed PR gets per PR work only when a live verifier names it, so a pass does not walk every closed PR (#1841).
     verifier_numbers, verifier_branches = live_verifier_claims(workers)
     rows = []
@@ -10633,6 +10830,12 @@ def babysit_pass(
                 notices.append(stale_role)
                 if persist_state:
                     persist_state()
+        # Verify entry: green Checks and Review PASS at head. The secops verifier runs beside qa-sdet, never instead (#2449).
+        # It sits before the per head record below, which skips a head whose qa verifier already started.
+        if (head_checks_status(pr_row) == 'SUCCESS' and review_passed_at_head(pr_row)
+                and not secops_verdict_at_head(pr_row)
+                and not rework_needed_at_head(pr_row, None, repo, repo_root=repo_root)):
+            secops_lane(repo, pr_row, root, workers)
         record = babysit_record(state, repo, number)
         reported = record.get('head') == head and record.get('action') == 'report'
         if record.get('head') == head and record.get('action') and not reported:
