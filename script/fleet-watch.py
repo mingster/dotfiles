@@ -7988,7 +7988,9 @@ def _arm_fault_repo(config, key, armed):
 
 
 def bind_pass_config(config, read_run=None, origin_of=None):
-    """Fill the pass from Orca and git. File runs, label_repo, issue_repo and issue_scan.enabled are ignored.
+    """Fill the pass from Orca and git. File runs, label_repo and issue_repo are ignored.
+
+    issue_scan.enabled false is kept. The pass still checks and ships PRs, and starts no new issue or rework worker.
 
     Returns 'run', 'no-run', or 'unread'. unread leaves config unchanged.
     """
@@ -8006,8 +8008,11 @@ def bind_pass_config(config, read_run=None, origin_of=None):
     scan = config.get('issue_scan')
     if not isinstance(scan, dict):
         scan = {}
+        file_enabled = True
+    else:
+        file_enabled = scan.get('enabled', True) is not False
     scan.pop('enabled', None)
-    scan['enabled'] = True
+    scan['enabled'] = file_enabled
     scan['run'] = run['id']
     scan['from_terminal'] = run['terminal']
     scan['repos'] = list(repos)
@@ -10260,7 +10265,12 @@ def tier0_ship_pending(config, state, repo, pr_row):
 def tier0_auto_ship_on(config, repo):
     """True when the issue scan auto-ships PRs of this repo."""
     scan = config.get('issue_scan') or {}
-    return bool(scan.get('enabled')) and repo in (scan.get('pr_repos') or scan.get('repos') or [])
+    return scan_handles_prs(scan) and repo in (scan.get('pr_repos') or scan.get('repos') or [])
+
+
+def scan_handles_prs(scan):
+    """True when the issue scan checks and ships PRs: enabled, or drained by an explicit false. A missing key is off."""
+    return bool(scan.get('enabled')) or scan.get('enabled') is False
 
 
 def auto_ship_pending(config, state, repo, pr_row):
@@ -11407,7 +11417,12 @@ def _issue_scan_pass(
     deferred = [] if deferred is None else deferred
     babysit_owned = set(babysit_repos or ())
     scan = config.get('issue_scan') or {}
-    if not scan.get('enabled'):
+    # Explicit false drains: no new issue or rework worker, while PR checks and ship still run.
+    explicit_off = scan.get('enabled') is False
+    if not scan_handles_prs(scan):
+        note_scan_stop(state, now, 'issue_scan_off')
+        return notices, ['issue_scan_off']
+    if explicit_off and not (scan.get('pr_repos') or scan.get('repos')):
         note_scan_stop(state, now, 'issue_scan_off')
         return notices, ['issue_scan_off']
 
@@ -11660,6 +11675,9 @@ def _issue_scan_pass(
                 if persist_state:
                     persist_state()
                 continue
+            if explicit_off:
+                log_bits.append('rework_drained=%d' % pr_num)
+                continue
             park_key = park_id('rework', repo, pr_num, head, int(rounds.get(pr_key, 0)) + 1)
             if park_is_active(state, park_key, config):
                 log_bits.append('rework_parked=%d' % pr_num)
@@ -11724,6 +11742,11 @@ def _issue_scan_pass(
                 log_bits.append('rework_fail=%d%s' % (pr_num, suffix))
 
     prune_closed_maps(state, listed, {})
+
+    if explicit_off:
+        note_scan_stop(state, now, 'issue_scan_off')
+        log_bits.append('issue_scan_off')
+        return notices, log_bits
 
     if list_claimed is None:
         # A caller that injects the ready list (tests) gets no claimed list unless it injects one too.

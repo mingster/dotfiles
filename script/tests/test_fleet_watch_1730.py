@@ -123,7 +123,7 @@ class Babysit(unittest.TestCase):
         starts = []
         with tempfile.TemporaryDirectory() as root:
             config = scan_config(root)
-            config['issue_scan']['enabled'] = False
+            config['issue_scan']['repos'] = []
             fw.babysit_pass(
                 config, {}, [], pr_fetch=lambda _r: [row],
                 start_worker=lambda cmd: (starts.append(cmd), fw.BabysitStartResult(0))[1],

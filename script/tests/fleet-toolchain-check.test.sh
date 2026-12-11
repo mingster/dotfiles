@@ -263,6 +263,8 @@ check "unreachable host prints unreachable line" "$(echo "$down_out" | grep -q '
 check "unreachable host prints single line for down-host" "$([ "$down_cnt" = 1 ] && echo 0 || echo 1)"
 
 # --apply upgrades brew tools, asdf tools, CLIs and Orca skills; a live claude on the coordinator holds Orca back
+# These runs and the 842 ones take the non Intel brew path whatever machine runs the tests.
+printf '#!/usr/bin/env bash\n[ "${1:-}" = -m ] && { echo arm64; exit 0; }\nexec /usr/bin/uname "$@"\n' > "$fake_bin/uname"; chmod +x "$fake_bin/uname"
 apply_log="$tmp/apply.log"
 : > "$apply_log"
 printf '#!/usr/bin/env bash\necho claude\n' > "$fake_bin/ps"; chmod +x "$fake_bin/ps"
@@ -352,7 +354,7 @@ check "--update-agy reports an unknown probe result" "$(echo "$out_unk" | grep -
 
 # 842: --apply prints a failing command, swaps Apple jq for Homebrew jq,
 # and moves a peer below the coordinator to the coordinator's claude and bun, never past it
-peer_bin="$tmp/peer-bin"; mkdir -p "$peer_bin"
+peer_bin="$tmp/peer-bin"; mkdir -p "$peer_bin"; cp "$fake_bin/uname" "$peer_bin/uname"
 peer_log="$tmp/peer-apply.log"; : > "$peer_log"; : > "$apply_log"
 for cli in brew bun claude agent agy orca curl; do
   cat > "$peer_bin/$cli" <<EOS
@@ -424,6 +426,7 @@ check "842 peer above the coordinator keeps claude and bun" \
 check "842 a login banner on a peer is not an apply failure" \
   "$(echo "$ahead_out" | grep -q 'worker-a apply' && echo 1 || echo 0)"
 
+rm "$fake_bin/uname"
 # 842: an apply that dies on the host prints its exit and last error line
 printf '#!/usr/bin/env bash\necho "Connection reset by peer" >&2\nexit 255\n' > "$tmp/dead-ssh"; chmod +x "$tmp/dead-ssh"
 dead_out=$(
@@ -1017,6 +1020,147 @@ before=$(files); out=$(entry prune); rc=$?
 check "K3 no live Orca Agents: skip line, exit 0" \
   "$([ "$rc" = 0 ] && grep -q 'coord-a prune: orca prune skipped, no live Orca Agents daemon' <<<"$out"; echo $?)"
 check "K3 no live Orca Agents: nothing deleted" "$([ "$(files)" = "$before" ] && ! grep -qE '^(bootout|remove)' "$FX/launchctl.log"; echo $?)"
+
+# Intel brew: only a bottle for this exact macOS (or "all") counts, for the formula and every dependency brew would
+# install or upgrade. Anything else compiles from source, so it is skipped.
+intel_bin="$tmp/intel-bin"; intel_log="$tmp/intel-brew.log"; mkdir -p "$intel_bin"
+cat > "$intel_bin/uname" <<'EOS'
+#!/usr/bin/env bash
+case "${1:-}" in -m) echo x86_64 ;; *) echo Darwin ;; esac
+EOS
+printf '#!/usr/bin/env bash\necho "${FAKE_MACOS:-13.7.8}"\n' > "$intel_bin/sw_vers"
+ln -s "$(PATH=/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin command -v jq)" "$intel_bin/jq"
+# git: ventura bottle, deps current or bottled. gh: sonoma only (newer than the host). jq: ventura bottle, but its
+# outdated dependency has none. shellcheck: "all".
+cat > "$intel_bin/brew" <<EOS
+#!/usr/bin/env bash
+echo "brew \$*" >> "$intel_log"
+f() { # <name> <bottle tag> <outdated> <installed count>
+  inst='[]'; [ "\$4" = 0 ] || inst='[{}]'
+  old=\$3
+  [ -z "\${FAKE_CURRENT:-}" ] || { old=false; inst='[{}]'; }
+  printf '{"name":"%s","outdated":%s,"installed":%s,"bottle":{"stable":{"files":{"%s":{}}}}}' "\$1" "\$old" "\$inst" "\$2"
+}
+case "\${1:-}" in
+  deps) case "\$2" in git) printf 'okdep\ncurrentdep\n' ;; jq) echo sourcedep ;; esac ;;
+  info)
+    shift; sep=; printf '{"formulae":['
+    for name in "\$@"; do
+      case "\$name" in
+        --*) continue ;;
+        git|jq) row=\$(f "\$name" ventura true 1) ;;
+        gh) row=\$(f gh sonoma true 1) ;;
+        shellcheck) row=\$(f shellcheck all true 1) ;;
+        okdep) row=\$(f okdep ventura false 0) ;;
+        currentdep) row=\$(f currentdep sonoma false 1) ;;
+        sourcedep) row=\$(f sourcedep sonoma true 1) ;;
+      esac
+      printf '%s%s' "\$sep" "\$row"; sep=,
+    done
+    printf ']}\n' ;;
+  upgrade) echo "env dependents=\${HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK:-unset} auto=\${HOMEBREW_NO_AUTO_UPDATE:-unset} fallback_off=\${HOMEBREW_NO_BOTTLE_SOURCE_FALLBACK:-unset}" >> "$intel_log" ;;
+esac
+exit 0
+EOS
+chmod +x "$intel_bin/uname" "$intel_bin/sw_vers" "$intel_bin/brew"
+cp "$here/fleet-toolchain-check.sh" "$fake_dotfiles/script/"
+intel_apply() { # <macOS version>
+  : > "$intel_log"
+  FAKE_MACOS=$1 \
+  PATH="$intel_bin:$fake_bin:/usr/bin:/bin" \
+  FLEET_TOOLCHAIN_PATH="$intel_bin:$fake_bin:/usr/bin:/bin" \
+  FLEET_ORCA_APP_BIN="$fake_bin" \
+  DOTFILES_DIR="$fake_dotfiles" \
+  FLEET_PULL_CONFIG="$tmp/fleet-local-only.json" \
+  FLEET_TOOLCHAIN_VERSIONS="{\"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\"}}" \
+    "$fake_dotfiles/script/fleet-toolchain-check.sh" --apply 2>&1
+}
+intel_out=$(intel_apply 13.7.8)
+check "x86_64 upgrades a formula bottled for this macOS, dependencies included" "$(grep -qx 'brew upgrade git' "$intel_log"; echo $?)"
+check "x86_64 upgrades a formula with an all bottle" "$(grep -qx 'brew upgrade shellcheck' "$intel_log"; echo $?)"
+check "x86_64 skips a bottle for a newer macOS only" "$(grep -qx 'brew upgrade gh' "$intel_log" && echo 1 || echo 0)"
+check "x86_64 says which bottle is missing" "$(grep -q 'gh: no ventura bottle for gh, not building from source' <<<"$intel_out"; echo $?)"
+check "x86_64 skips a formula whose outdated dependency has no bottle" "$(grep -qx 'brew upgrade jq' "$intel_log" && echo 1 || echo 0)"
+check "x86_64 names the unbottled dependency" "$(grep -q 'jq: no ventura bottle for sourcedep' <<<"$intel_out"; echo $?)"
+check "x86_64 upgrade leaves installed dependents alone, does not refresh formulae mid check, and forbids a source fallback" \
+  "$(grep -qx 'env dependents=1 auto=1 fallback_off=1' "$intel_log"; echo $?)"
+check "x86_64 refreshes formula data before it checks bottles" "$([ "$(grep -m1 -E '^brew (update|info)' "$intel_log")" = 'brew update' ]; echo $?)"
+intel_out=$(FAKE_CURRENT=1 intel_apply 13.7.8)
+check "x86_64 with nothing outdated upgrades nothing and prints no skip line" \
+  "$(! grep -q '^brew upgrade' "$intel_log" && ! grep -q 'not building from source' <<<"$intel_out"; echo $?)"
+intel_out=$(intel_apply 99.0)
+check "x86_64 on an unknown macOS upgrades nothing and says so" \
+  "$(! grep -q '^brew upgrade' "$intel_log" && grep -q 'unknown macOS version' <<<"$intel_out"; echo $?)"
+
+# Idle web/.next and marketing/.next go when no next process is running, and stay when one is.
+next_root="$tmp/next-root/orca/workspaces/app/web"
+market_root="$tmp/next-root/orca/workspaces/app/marketing"
+mkdir -p "$next_root/.next/cache" "$market_root/.next" "$tmp/next-root/orca/workspaces/app/other/.next"
+echo stale > "$next_root/.next/cache/x"; chmod 500 "$next_root/.next" "$next_root/.next/cache"
+echo stale > "$market_root/.next/page"
+echo keep > "$tmp/next-root/orca/workspaces/app/other/.next/keep"
+# The fake replaces ps itself, so the real matcher runs on its output.
+next_ps() { # <ps output line>
+  printf '#!/usr/bin/env bash\ncat <<"LINES"\n%s\nLINES\n' "$1" > "$tmp/next-ps"; chmod +x "$tmp/next-ps"
+}
+# /bin/bash is 3.2 on macOS, the oldest shell the prune has to run under.
+next_prune() { WRAP_UP_NEXT_PS="$tmp/next-ps" /bin/bash "$here/wrap-up-fleet.sh" "$1" "$tmp/next-root/orca/workspaces"; }
+for line in 'next-server (v15.1.0)' 'node /x/web/node_modules/.bin/next dev' '/usr/local/bin/node --max-old-space-size=4096 /x/node_modules/next/dist/bin/next build' \
+  'next start -p 3000' 'bun --bun run next dev' 'node /x/node_modules/.bin/next' 'node -r ./trace.js /x/node_modules/.bin/next dev' \
+  'node /x/node_modules/next/dist/server/lib/start-server.js' \
+  'node /Users/foo bar/app/node_modules/.bin/next dev' 'bun /Users/foo bar/app/node_modules/.bin/next dev' \
+  '/Users/foo bar/app/node_modules/.bin/next dev' 'node /Users/foo bar/app/node_modules/.bin/next' \
+  '/Users/foo bar/.tools/bin/node /Users/foo bar/app/node_modules/next/dist/bin/next build' \
+  '/usr/local/bin/node /Users/foo bar/app/node_modules/next/dist/server/lib/start-server.js' \
+  'node /x/agent.js -p run node_modules/.bin/next dev' \
+  'node /x/web/.next/standalone/server.js' 'node /Users/foo bar/web/.next/standalone/web/server.js' \
+  'next dev' 'node .next/standalone/server.js'; do
+  next_ps "$line"
+  next_prune --apply > "$tmp/next-live.out"
+  check "a live next process skips .next prune: $line" "$([ -f "$next_root/.next/cache/x" ] && grep -q 'skip .next prune: a next process is running' "$tmp/next-live.out"; echo $?)"
+done
+for line in 'git commit -m fix the next build' 'claude -p then run next dev and report' 'ugrep -G -i next' 'vim /x/docs/next' 'node /x/server.js --name next start' \
+  'git commit -m "fix next thing"' 'git commit -m "bump node_modules/.bin/next"' 'node /Users/foo bar/server.js next' \
+  'vim /Users/foo bar/app/node_modules/.bin/next.md'; do
+  next_ps "$line"
+  next_prune --dry-run > "$tmp/next-prose.out"
+  check "an unrelated command with the word next does not block: $line" "$(grep -q 'Remove next cache' "$tmp/next-prose.out"; echo $?)"
+done
+printf '#!/usr/bin/env bash\necho "node /x/other.js"\nexit 1\n' > "$tmp/next-ps"
+next_prune --apply > "$tmp/next-psfail.out"; psfail_rc=$?
+check "a failing ps skips the prune" "$([ "$psfail_rc" = 0 ] && [ -f "$next_root/.next/cache/x" ] && grep -q 'skip .next prune: could not list processes' "$tmp/next-psfail.out"; echo $?)"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/next-ps"
+next_prune --apply > "$tmp/next-psempty.out"
+check "an empty ps list skips the prune" "$([ -f "$next_root/.next/cache/x" ] && grep -q 'could not list processes' "$tmp/next-psempty.out"; echo $?)"
+next_ps '/sbin/launchd'
+chmod 500 "$market_root"
+next_prune --apply > "$tmp/next-rmfail.out"; rmfail_rc=$?
+chmod 700 "$market_root"
+check "one failed delete is logged and the rest still go" "$([ "$rmfail_rc" = 0 ] && [ -d "$market_root/.next" ] && [ ! -e "$next_root/.next" ] && grep -q 'Could not remove next cache' "$tmp/next-rmfail.out"; echo $?)"
+next_prune --apply > "$tmp/next-idle.out"; idle_rc=$?
+check "idle host exits 0" "$([ "$idle_rc" = 0 ]; echo $?)"
+check "idle host removes web/.next and marketing/.next" "$([ ! -e "$next_root/.next" ] && [ ! -e "$market_root/.next" ]; echo $?)"
+check "idle host leaves a .next that is not web or marketing" "$([ -f "$tmp/next-root/orca/workspaces/app/other/.next/keep" ]; echo $?)"
+mkdir -p "$next_root/.next"; echo again > "$next_root/.next/x"
+next_prune --dry-run > "$tmp/next-dry.out"
+check "dry run lists the cache and deletes nothing" "$([ -f "$next_root/.next/x" ] && grep -q 'Remove next cache' "$tmp/next-dry.out"; echo $?)"
+
+# ps shows a standalone server as plain "node server.js", so only its open directory gives it away.
+mkdir -p "$next_root/.next/standalone" "$market_root/.next"
+next_ps 'node server.js'
+(cd "$next_root/.next/standalone" && exec sleep 60) & standalone_pid=$!
+sleep 1
+next_prune --apply > "$tmp/next-cwd.out"; cwd_rc=$?
+kill "$standalone_pid"; wait "$standalone_pid" 2>/dev/null
+check "node server.js running inside .next/standalone keeps that cache" "$([ "$cwd_rc" = 0 ] && [ -f "$next_root/.next/x" ] && grep -q "skip next cache .*/web/.next: a process is using it" "$tmp/next-cwd.out"; echo $?)"
+check "and an unused cache beside it still goes" "$([ ! -e "$market_root/.next" ]; echo $?)"
+WRAP_UP_NEXT_LSOF="$tmp/no-such-lsof" next_prune --apply > "$tmp/next-nolsof.out"; nolsof_rc=$?
+check "a missing lsof skips the prune" "$([ "$nolsof_rc" = 0 ] && [ -f "$next_root/.next/x" ] && grep -q 'skip .next prune: lsof is not available' "$tmp/next-nolsof.out"; echo $?)"
+for body in 'echo "lsof: boom" >&2; exit 1' 'exit 2'; do
+  printf '#!/usr/bin/env bash\n%s\n' "$body" > "$tmp/bad-lsof"; chmod +x "$tmp/bad-lsof"
+  WRAP_UP_NEXT_LSOF="$tmp/bad-lsof" next_prune --apply > "$tmp/next-badlsof.out"; badlsof_rc=$?
+  check "a failing lsof keeps the cache: $body" "$([ "$badlsof_rc" = 0 ] && [ -f "$next_root/.next/x" ] && grep -q 'lsof failed' "$tmp/next-badlsof.out"; echo $?)"
+done
 
 mac_fixture; mkdir "$D/terminal-host-fresh"; entry prune >/dev/null
 check "K4 an unused folder changed in the last hour is kept, an older one deleted" \

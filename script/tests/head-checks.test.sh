@@ -400,6 +400,88 @@ esac
         passed+=1; print('ok   unusable check worktree refuses with no receipt')
     else:
         failed+=1; print('FAIL unusable check worktree receipt',refused.returncode,refused.stdout,comments.exists(),order.exists(),(wt/'kept-marker').exists(),(foreign_wt/'live-marker').exists())
+    # A non-git _checks directory with read-only cache files is removed and the checks run.
+    shutil.rmtree(wt, ignore_errors=True)
+    subprocess.run(['git','-C',str(repo),'worktree','prune'],check=True)
+    ro=wt/'web'/'node_modules'/'.cache'/'head-checks-tsc'
+    ro.mkdir(parents=True)
+    (ro/'cache').write_text('stale\n')
+    os.chmod(ro/'cache', 0o400)
+    os.chmod(ro, 0o500)
+    locked=wt/'locked'; locked.mkdir(); (locked/'f').write_text('x\n'); os.chmod(locked, 0o000)
+    order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
+    healed=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1'},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
+    if (healed.returncode==0 and comments.exists() and comments.read_text().startswith('Checks: PASS head='+orphan_head)
+            and not (ro/'cache').exists() and (wt/'.git').exists()):
+        passed+=1; print('ok   read-only non-git _checks directory is replaced')
+    else:
+        failed+=1; print('FAIL read-only non-git _checks',healed.returncode,healed.stdout,comments.exists())
+    # A live process inside _checks, and a _checks path that is not really a check slot, are left in place.
+    shutil.rmtree(wt, ignore_errors=True)
+    subprocess.run(['git','-C',str(repo),'worktree','prune'],check=True)
+    held=wt/'held'; held.mkdir(parents=True)
+    (held/'stay').write_text('stay\n')
+    os.chmod(held, 0o500)
+    sleeper=subprocess.Popen(['sleep','60'],cwd=str(held))
+    try:
+        order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
+        live=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1'},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
+        if (live.returncode==1 and 'cannot replace unusable check worktree' in live.stdout and (held/'stay').is_file() and not comments.exists()):
+            passed+=1; print('ok   live process in _checks is not removed')
+        else:
+            failed+=1; print('FAIL live _checks',live.returncode,live.stdout,(held/'stay').exists())
+    finally:
+        sleeper.terminate(); sleeper.wait(timeout=5)
+        os.chmod(held, 0o700)
+    # Without lsof nobody can tell whether the directory is held, so it stays.
+    shutil.rmtree(wt, ignore_errors=True)
+    wt.mkdir(); (wt/'stay').write_text('stay\n')
+    nolsof=root/'no-lsof.sh'
+    nolsof.write_text('command() { [ "$*" != "-v lsof" ] && builtin command "$@"; }\n')
+    order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
+    blind=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1','BASH_ENV':str(nolsof)},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
+    if (blind.returncode==1 and 'cannot replace unusable check worktree' in blind.stdout and (wt/'stay').is_file() and not comments.exists()):
+        passed+=1; print('ok   without lsof the _checks directory is not removed')
+    else:
+        failed+=1; print('FAIL no lsof',blind.returncode,blind.stdout,(wt/'stay').exists())
+    # An lsof that fails cannot say the directory is free, so it stays. lsof exits 1 with no match too, so
+    # an error message or a higher exit code is what marks a failure.
+    for label, body in (('prints an error', 'echo "lsof: boom" >&2; return 1'), ('exits 2', 'return 2')):
+        badlsof=root/'bad-lsof.sh'
+        badlsof.write_text('lsof() { '+body+'; }\n')
+        shutil.rmtree(wt, ignore_errors=True)
+        wt.mkdir(); (wt/'stay').write_text('stay\n')
+        order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
+        failing=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1','BASH_ENV':str(badlsof)},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
+        if (failing.returncode==1 and 'cannot replace unusable check worktree' in failing.stdout and (wt/'stay').is_file() and not comments.exists()):
+            passed+=1; print('ok   when lsof '+label+' the _checks directory is not removed')
+        else:
+            failed+=1; print('FAIL lsof '+label,failing.returncode,failing.stdout,(wt/'stay').exists())
+    other=root/'not-a-check-slot'; other.mkdir()
+    (other/'keep').write_text('keep\n')
+    shutil.rmtree(wt, ignore_errors=True)
+    wt.symlink_to(other)
+    order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
+    linked=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1'},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
+    if (linked.returncode==1 and 'cannot replace unusable check worktree' in linked.stdout and (other/'keep').is_file() and wt.is_symlink() and not comments.exists()):
+        passed+=1; print('ok   a _checks path outside the check slot is not removed')
+    else:
+        failed+=1; print('FAIL non-checks path',linked.returncode,linked.stdout,(other/'keep').exists(),wt.is_symlink())
+    wt.unlink()
+    # A worktree whose git status fails may hold edits nobody can see, so it stays.
+    git('worktree','prune')
+    git('worktree','add','-q','--detach',str(wt),orphan_head)
+    (wt/'.agents/head-checks.conf').write_text('uncommitted edit\n')
+    badgit=root/'bad-git.sh'
+    badgit.write_text('git() { if [ "$1" = -C ] && [ "$2" = "'+str(wt)+'" ]; then case "$3" in rev-parse|status) return 128 ;; esac; fi; command git "$@"; }\n')
+    order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
+    broken=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1','BASH_ENV':str(badgit)},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
+    edit=wt/'.agents/head-checks.conf'
+    if (broken.returncode==1 and 'cannot replace unusable check worktree' in broken.stdout
+            and edit.is_file() and edit.read_text()=='uncommitted edit\n' and not comments.exists()):
+        passed+=1; print('ok   a _checks worktree whose git status fails is not removed')
+    else:
+        failed+=1; print('FAIL broken git status',broken.returncode,broken.stdout,edit.exists())
 print(f'passed {passed}, failed {failed}')
 sys.exit(bool(failed))
 PY
