@@ -1082,8 +1082,15 @@ for w in load(4, 'workers'):
     m = re.match(r'^#([0-9]+)\|', title)
     if m:
         nums.add(m.group(1))
+    in_section = False
     for line in (t.get('spec') or '').splitlines():
-        if re.match(r'^(Issues|Refs):?\s', line):
+        line = line.strip()
+        if re.match(r'^#{1,6}[ \t]*Issues[ \t]*:?$', line):
+            in_section = True
+            continue
+        if re.match(r'^#{1,6}\s', line):
+            in_section = False
+        if in_section or re.match(r'^(?:#{1,6}[ \t]*)?(Issues|Refs):?\s', line):
             nums.update(re.findall(r'#([0-9]+)', line))
     for name in (str(w.get('workspace') or '').split('::')[-1], str(w.get('branch') or '')):
         b = re.search(r'(?:^|/)[bw]([0-9]+)$', name.rstrip('/'))
