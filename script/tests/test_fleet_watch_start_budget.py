@@ -172,7 +172,7 @@ START_SITES = {
     'issue_scan_try_triage': 1,
     'standing_route': 1,  # a verifier start: no budget check (#1841), see VERIFIER_SITES
     'babysit_pass.start_worker': 1,  # the wrapper, which calls with_coordinator_handle's result: no budget check here
-    'babysit_pass': 2,  # the one shot verifier start and its one startup retry: no budget check (#1841)
+    'babysit_pass': 3,  # the one shot verifier start and its one startup retry: no budget check (#1841); the secops lane start (#2449)
     '_issue_scan_pass': 3,  # auto ship, rework, issue start
 }
 
