@@ -113,9 +113,9 @@ esac
         rpc = Remote(['stopped heavy-gate job abc12345 (bash build-and-test.sh)', 'shut down simulator AAAAAAAA-1111-2222-3333-444444444444', 'noise'])
         out = io.StringIO()
         with mock.patch.dict(os.environ, self.env), contextlib.redirect_stdout(out):
-            lines = fw.release_heavy_gate_jobs(rpc, {'dispatchId': 'dispatch-x', '_host': 'mini6', 'terminal': 'term_9'})
+            lines = fw.release_heavy_gate_jobs(rpc, {'dispatchId': 'dispatch-x', '_host': 'host-b', 'terminal': 'term_9'})
         create = next(c for c in rpc.calls if c[:2] == ('terminal', 'create'))
-        self.assertEqual(create[create.index('--environment') + 1], 'mini6')
+        self.assertEqual(create[create.index('--environment') + 1], 'host-b')
         command = create[create.index('--command') + 1]
         self.assertIn('heavy-gate.py" release --dispatch dispatch-x --terminal term_9', command)
         self.assertEqual(lines, ['stopped heavy-gate job abc12345 (bash build-and-test.sh)',
@@ -126,7 +126,7 @@ esac
     def test_a_host_that_cannot_be_reached_does_not_stop_the_release(self):
         def broken(*args):
             raise OSError('ssh down')
-        self.assertEqual(fw.release_heavy_gate_jobs(broken, {'dispatchId': 'dispatch-x', '_host': 'mini6'}), [])
+        self.assertEqual(fw.release_heavy_gate_jobs(broken, {'dispatchId': 'dispatch-x', '_host': 'host-b'}), [])
 
 
 result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(ReleaseWorkerTests))
