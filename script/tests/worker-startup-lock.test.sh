@@ -2,6 +2,8 @@
 # #2452: one start per <repo>#<issue>|<role>. Two parallel starts allow one and refuse the other with exit 2,
 # a lock whose holder is dead (or with no pid and past the TTL) is reaped but a live holder never is, id: and path: for one
 # repo share one lock while /work/a/b and /work/a_b do not, the lock is gone once Orca returns the dispatch, and after a failure.
+# shellcheck source=lib/asdf-pin.sh
+. "$(cd "$(dirname "$0")" && pwd)/lib/asdf-pin.sh"
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)

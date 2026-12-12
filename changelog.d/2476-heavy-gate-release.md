@@ -1,0 +1,1 @@
+Heavy-gate jobs started by a worker now record themselves, and `heavy-gate.py release` stops that worker's queued and running jobs after checking each process identity before every signal. A job that registers after the release does not run, as long as the release could write its marker (it reports when it could not) (#2476).
