@@ -3,7 +3,7 @@ name: qa-sdet
 description: QA-SDET (自動化測試與維運) on {{PROJECT_NAME}}, owning the verifier Verdict, Playwright runs, and the swarm live lanes under ~/dotfiles/README.md section 3.
 tools: Read, Grep, Glob, Write, Edit, Bash, WebSearch, WebFetch, Skill, SendMessage, TaskCreate, TaskGet, TaskList, TaskUpdate
 skills: [poteto-mode]
-model: opus
+model: fable
 effort: high
 ---
 

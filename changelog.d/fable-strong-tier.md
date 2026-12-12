@@ -1,0 +1,2 @@
+Strong tier workers run Claude Fable instead of Opus (owner 2026-12-12, #2499). The Strong chains walk Fable, then Opus when Fable has no quota or is refused, then Antigravity Neon; `usage-gate.py pick --skip-model fable` drops a refused model. Fable, Opus and Sonnet are one family for the verifier rule, in usage-gate.py, fleet-watch.py and pr-review.sh (a Fable builder gets an Opus Strong reviewer).
+A `size:M` issue on Claude takes Opus, then Sonnet (`usage-gate.py pick --tier medium`, `worker-startup.sh` refuses another Claude model); `size:L` takes Fable.

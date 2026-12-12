@@ -266,13 +266,16 @@ role = sys.argv[sys.argv.index("--role") + 1] if "--role" in sys.argv else ""
 tier = sys.argv[sys.argv.index("--tier") + 1] if "--tier" in sys.argv else ""
 with open(os.environ["PICK_STUB_LOG"], "a") as handle:
     handle.write(role + (" " + tier if tier else "") + (" --sensitive" if "--sensitive" in sys.argv else "") + (" host=" + sys.argv[sys.argv.index("--host") + 1] if "--host" in sys.argv else "") + "\n")
+if tier == "medium":
+    print("--agent claude --model opus --effort medium")
+    raise SystemExit(0)
 if tier == "strong":
-    strong = os.environ.get("PICK_STUB_STRONG", "opus")
-    if strong == "opus":
-        print("--agent claude --model opus --effort high")
+    strong = os.environ.get("PICK_STUB_STRONG", "fable")
+    if strong in ("fable", "opus"):
+        print("--agent claude --model " + strong + " --effort high")
     elif strong == "neon":
         print("--agent antigravity --model gemini-4-neon-high")
-    raise SystemExit(0 if strong in ("opus", "neon") else 3)
+    raise SystemExit(0 if strong in ("fable", "opus", "neon") else 3)
 if mode == "cursor":
     print("--agent cursor --model grok-4.7-high")
     raise SystemExit(0)

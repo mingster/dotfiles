@@ -233,7 +233,7 @@ class ClaudeBuiltVerifier(Pick):
     def test_same_family_fallback_skips_the_builders_model(self):
         self.write(self.block, {"until": time.time() + 3600, "models": {}})
         data = self.ug.pick("qa-sdet", "claude", None, None, None, hosts=["bluedevil"], avoid_model="opus")
-        self.assertEqual(data["selected"]["model"], "sonnet")
+        self.assertEqual(data["selected"]["model"], "fable")
 
     def test_copilot_beats_a_free_grok(self):
         os.remove(self.env["USAGE_GATE_GROK_FILE"])

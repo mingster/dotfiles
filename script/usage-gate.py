@@ -1601,7 +1601,7 @@ def order_builder_chain(chain, sensitive=False, bounded=False):
 def family(entry):
     """One model-family map. ship.sh and fleet-watch call model_family, which uses this."""
     provider, model = entry["provider"], entry["model"]
-    if model.startswith(("claude-", "sonnet", "opus")) or provider == "claude":
+    if model.startswith(("claude-", "sonnet", "opus", "fable")) or provider == "claude":
         return "claude"
     if model.startswith("gpt-"):
         return "gpt"
@@ -1621,6 +1621,7 @@ def model_family(agent, model):
 
 
 _CLAUDE_FALLBACK = (
+    {"provider": "claude", "model": "fable", "effort": "high"},
     {"provider": "claude", "model": "opus", "effort": "high"},
     {"provider": "claude", "model": "sonnet", "effort": "medium"},
 )
@@ -1639,7 +1640,7 @@ def _verifiers_blocked(chain, families, rows):
 
 
 def _mark_claude_fallback(candidates, chain, rows, avoid_model=None):
-    """When no other family has quota, offer Opus and Sonnet and select the first."""
+    """When no other family has quota, offer Fable, Opus and Sonnet and select the first."""
     base = next((candidate for candidate in candidates if family(candidate) == "claude"), None)
     if base is None:
         return None
@@ -1681,13 +1682,18 @@ def _gated_model(entry):
 
 
 def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False, tier=None, hosts=(), sensitive=False, avoid_model=None,
-         bounded=False, no_ui=False):
+         bounded=False, no_ui=False, skip_model=None):
     reported = role
     target = hosts[0] if len(hosts) == 1 else None  # one named host: its grok slot, not this host's (#2136)
     if tier == "strong":
         role = STRONG_TIER_ROLE
     chain, _pinned = role_chain(role)
     builder = is_builder_role(role)
+    if tier == "medium" and builder:
+        # size:M on Claude takes Opus, then Sonnet when Opus has no quota (owner 2026-12-12, #2499); other providers keep their entry
+        chain = [piece for entry in chain for piece in
+                 ([{**entry, "model": "opus", "effort": "medium"}, {**entry, "model": "sonnet", "effort": "medium"}]
+                  if entry["provider"] == "claude" else [entry])]
     verifiers = {"qa-sdet": VERIFIERS, "reviewer": REVIEWERS}.get(role, {}).get(avoid)
     sensitive = sensitive or role == STRONG_TIER_ROLE
     bounded = bounded and builder and not sensitive
@@ -1704,6 +1710,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
             pass  # no configured models: copilot is never offered
     chain = [entry for entry in chain
              if entry["provider"] != "cursor"
+             and not (skip_model and entry["provider"] == "claude" and entry["model"] == skip_model)
              and not (entry["provider"] == "grok" and role in STRONG_NO_GROK)]
     rows = {}
     for entry in chain:
@@ -1782,8 +1789,8 @@ def main(argv=None):
     ap.add_argument("--provider")
     ap.add_argument("--model", help="Antigravity model id (pool), or Cursor model checked against included usage")
     ap.add_argument("--role")
-    ap.add_argument("--tier", choices=["strong"],
-                    help="a complex (size:L) unit: walk the Strong chain, opus high then gemini-4-neon-high, never Grok")
+    ap.add_argument("--tier", choices=["strong", "medium"],
+                    help="medium: a size:M builder unit, Claude opus then sonnet. strong: a complex (size:L) unit: walk the Strong chain, fable high, opus high, then gemini-4-neon-high, never Grok")
     ap.add_argument("--sensitive", action="store_true",
                     help="a sensitive builder unit (payments, wallet, ledger, auth, permissions, schema, or two Antigravity failures): put Claude first")
     ap.add_argument("--bounded", action="store_true",
@@ -1792,6 +1799,7 @@ def main(argv=None):
                     help="a qa-sdet or reviewer pick for a PR with no UI file: Copilot first when its gate allows")
     ap.add_argument("--avoid-family", choices=["claude", "gpt", "gemini", "composer", "grok"])
     ap.add_argument("--avoid-model", help="the builder's model: the same-family fallback never picks it")
+    ap.add_argument("--skip-model", help="a Claude model with no quota or refused (fable): the pick drops it and falls to the next entry, opus")
     ap.add_argument("--avoid-provider", choices=["claude", "cursor", "antigravity", "grok", "copilot"])
     ap.add_argument("--cap", type=float, default=None,
                     help="daily pacing line; blocks automatic starts (--auto) only")
@@ -1854,7 +1862,7 @@ def main(argv=None):
             ap.error("pick requires --role")
         try:
             result = pick(a.role, a.avoid_family, a.cap, a.ceiling, a.reserve, a.avoid_provider, a.auto, a.tier, a.host, a.sensitive, a.avoid_model,
-                          bounded=a.bounded, no_ui=a.no_ui)
+                          bounded=a.bounded, no_ui=a.no_ui, skip_model=a.skip_model)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"cannot read role presets: {type(exc).__name__}", file=sys.stderr)
             return 4

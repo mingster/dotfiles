@@ -1485,6 +1485,8 @@ builder_is_complex() { # <role> <spec_file> <title>
   ref=$(started_issue_ref "$2" "$3")
   [ -n "$ref" ] || return 1
   read_issue_labels "$ref" "${claim_repo_sel:-$repo}" "$wt" || return 1
+  # The same read tells a size:M start (#2499): on Claude it takes Opus, then Sonnet.
+  if grep -qx 'size:M' <<<"$labels_text"; then medium_start=1; else medium_start=''; fi
   grep -qx 'size:L' <<<"$labels_text"
 }
 
@@ -1492,7 +1494,7 @@ builder_is_complex() { # <role> <spec_file> <title>
 # Reads and (when --agent was omitted) updates run_mode's agent, model and spec variables.
 resolve_builder_provider() { # <placed_host> <agy_swapped>
   local placed_host=$1 agy_swapped=${2:-} role pick_role kind pick_py pick_out pick_err flags strong='' want_agent want_model
-  local effective_avoid_provider=$avoid_provider effective_bounded=$bounded pick_args=() pick_ec=0
+  local effective_avoid_provider=$avoid_provider effective_bounded=$bounded pick_args=() pick_ec=0 medium=''
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
   [ "$role" = qa-sdet ] && return 0 # a verifier start never edits the issue labels (#1271)
@@ -1500,6 +1502,8 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
   [ "$kind" = builder ] || return 0
   if [ "$tier" = strong ] || builder_is_complex "$role" "$spec" "$title"; then
     strong=1
+  elif [ -n "${medium_start:-}" ]; then
+    medium=1
   fi
   if [ -n "$route_override" ]; then
     log_route_override "$role" "$agent" "$route_override"
@@ -1525,6 +1529,7 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
   pick_err="$state_dir/pick-route.err"
   pick_args=(pick --role "$pick_role")
   [ -z "$strong" ] || pick_args+=(--tier strong)
+  [ -z "$medium" ] || pick_args+=(--tier medium)
   [ -z "$sensitive" ] || pick_args+=(--sensitive)
   [ -z "$effective_bounded" ] || pick_args+=(--bounded)
   [ -z "$no_ui" ] || pick_args+=(--no-ui)
@@ -1559,6 +1564,12 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
     exit 1
   fi
   [ -n "$want_agent" ] || return 0 # gate error or queue: the start goes through
+  if [ -n "$medium" ] && [ "$agent" = claude ] && [ "$want_agent" = claude ] && [ -n "$want_model" ]; then
+    case "$model" in *"$want_model"*) return 0 ;; esac
+    echo "worker-startup: refused size:M $role on $agent $model while the pick is $flags; pass --route-override REASON to keep it" >&2
+    unrecord_placed_claim
+    exit 1
+  fi
   [ "$agent" != "$want_agent" ] || return 0
   echo "worker-startup: refused $role on $agent while the pick is $want_agent: $flags; pass --sensitive for a sensitive unit or --route-override REASON to keep it" >&2
   [ ! -s "$pick_err" ] || cat "$pick_err" >&2

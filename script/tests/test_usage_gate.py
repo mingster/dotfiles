@@ -2502,7 +2502,7 @@ class BuilderCursorRoute(unittest.TestCase):
             roles = json.load(handle)["roles"]
         self.assertEqual(self.flags("elon", roles, {}), (0, "--agent antigravity --model gemini-4-neon-high"))
         self.assertEqual(self.flags("elon", roles, {"antigravity": 96}),
-                         (0, "--agent claude --model opus --effort medium"))
+                         (0, "--agent claude --model fable --effort medium"))
 
     def test_no_role_ever_gets_cursor_flags_and_all_blocked_reports_a_queue(self):
         with open(self.PRESETS) as handle:
@@ -2569,7 +2569,8 @@ class BuilderCursorRoute(unittest.TestCase):
         self.assertEqual((status, out), (3, ""))
 
     def test_qa_sdet_falls_back_to_a_different_claude_model_when_other_families_are_blocked(self):
-        chain = [{"provider": "claude", "model": "opus", "effort": "high"},
+        chain = [{"provider": "claude", "model": "fable", "effort": "high"},
+                 {"provider": "claude", "model": "opus", "effort": "high"},
                  {"provider": "antigravity", "model": "gemini-4-neon-high"},
                  {"provider": "cursor", "model": "grok-4.7-high"}]
         path = os.path.join(self.tmp, "fallback.json")
@@ -2589,7 +2590,7 @@ class BuilderCursorRoute(unittest.TestCase):
         self.assertEqual(result["selected"]["provider"], "claude")
         self.assertTrue(result["selected"].get("same_family_fallback"))
         models = [row["model"] for row in result["candidates"] if row.get("same_family_fallback")]
-        self.assertEqual(models, ["opus", "sonnet"])
+        self.assertEqual(models, ["fable", "opus", "sonnet"])
 
     def test_shipped_chains_match_the_builder_rule(self):
         with open(self.PRESETS) as handle:
@@ -2597,11 +2598,14 @@ class BuilderCursorRoute(unittest.TestCase):
         fullstack = roles["fullstack-dev"]["chain"]
         self.assertEqual([entry["provider"] for entry in fullstack], ["claude", "antigravity"])
         self.assertEqual((fullstack[0]["model"], fullstack[0].get("effort")), ("sonnet", "medium"))
+        for role in ("architect-pm", "secops-finops", "qa-sdet", "fullstack-dev-strong"):
+            models = [entry["model"] for entry in roles[role]["chain"] if entry["provider"] == "claude"]
+            self.assertEqual(models, ["fable", "opus"], role)  # owner 2026-12-12 (#2499): Fable, then Opus
         light = roles["fullstack-dev-small"]
         self.assertEqual(light["tier"], "light")
         self.assertEqual([entry["provider"] for entry in light["chain"]], ["claude", "antigravity"])
         qa = roles["qa-sdet"]["chain"]
-        self.assertEqual([entry["provider"] for entry in qa], ["claude", "antigravity", "grok"])
+        self.assertEqual([entry["provider"] for entry in qa], ["claude", "claude", "antigravity", "grok"])
         self.assertEqual(qa[-1]["model"], "grok-4.7")
         for role in ("elon", "architect-pm", "secops-finops"):
             providers = [entry["provider"] for entry in roles[role]["chain"]]
@@ -2609,8 +2613,9 @@ class BuilderCursorRoute(unittest.TestCase):
             self.assertNotIn("grok", providers, role)
         everywhere = {entry["provider"] for role in roles.values() for entry in role.get("chain", [])}
         self.assertNotIn("cursor", everywhere)
-        # owner 2026-12-04 (#2357): the coordinator starts on Antigravity Neon high, then Claude Opus medium
+        # owner 2026-12-12 (#2499): the coordinator starts on Antigravity Neon high, then Claude Fable medium, then Opus
         self.assertEqual(roles["elon"]["chain"], [{"provider": "antigravity", "model": "gemini-4-neon-high"},
+                                                  {"provider": "claude", "model": "fable", "effort": "medium"},
                                                   {"provider": "claude", "model": "opus", "effort": "medium"}])
 
 
@@ -2618,10 +2623,25 @@ class StrongTierPick(unittest.TestCase):
     """dotfiles #1396: --tier strong raises a builder or release unit to the Strong chain, never Grok."""
 
     PRESETS = BuilderCursorRoute.PRESETS
+    FABLE = "--agent claude --model fable --effort high"
     OPUS = "--agent claude --model opus --effort high"
     NEON = "--agent antigravity --model gemini-4-neon-high"
 
-    def flags(self, role, weekly):
+    def medium(self, weekly, extra=()):
+        return self.flags("fullstack-dev", weekly, extra=("--tier", "medium", *extra))
+
+    def test_size_m_on_claude_picks_opus_then_sonnet_and_size_s_is_unchanged(self):
+        self.assertEqual(self.medium({}), (0, "--agent claude --model opus --effort medium"))
+        self.assertEqual(self.medium({}, ("--skip-model", "opus")), (0, "--agent claude --model sonnet --effort medium"))
+        self.assertEqual(self.medium({"claude": 96}), (0, "--agent antigravity --model gemini-4-neon-medium"))
+        self.assertEqual(self.flags("fullstack-dev", {}), (0, self.FABLE))  # size:L keeps Fable
+        with mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": self.PRESETS}), \
+                mock.patch.object(ug, "run", side_effect=lambda p, *a, **k: {
+                    "provider": p, "verdict": "allowed", "ceiling": 95, "weekly_used": 10, "reserve": 0}), \
+                mock.patch.object(ug, "antigravity_models", return_value=None):
+            self.assertEqual(ug.pick("fullstack-dev", None, None, None, None)["selected"]["model"], "sonnet")
+
+    def flags(self, role, weekly, extra=()):
         def fake_run(provider, *_args, **_kwargs):
             used = weekly.get(provider, 10)
             return {"provider": provider, "verdict": "blocked" if used >= 95 else "allowed",
@@ -2632,13 +2652,14 @@ class StrongTierPick(unittest.TestCase):
                 mock.patch.object(ug, "antigravity_models", return_value=None), \
                 contextlib.redirect_stdout(io.StringIO()) as out, \
                 contextlib.redirect_stderr(io.StringIO()):
-            status = ug.main(["pick", "--role", role, "--tier", "strong"])
+            status = ug.main(["pick", "--role", role, *(extra if "--tier" in extra else ("--tier", "strong", *extra))])
         return status, out.getvalue().strip()
 
-    def test_strong_tier_picks_opus_then_neon_and_never_grok(self):
+    def test_strong_tier_picks_fable_then_opus_then_neon_and_never_grok(self):
         for role in ("fullstack-dev", "release-manager", "fullstack-dev-strong"):
             with self.subTest(role=role):
-                self.assertEqual(self.flags(role, {}), (0, self.OPUS))
+                self.assertEqual(self.flags(role, {}), (0, self.FABLE))
+                self.assertEqual(self.flags(role, {}, extra=("--skip-model", "fable")), (0, self.OPUS))
                 self.assertEqual(self.flags(role, {"claude": 96}), (0, self.NEON))
                 self.assertEqual(self.flags(role, {"claude": 96, "antigravity": 96}), (3, ""))
 
@@ -2695,6 +2716,20 @@ class GrokGate(unittest.TestCase):
             with self.subTest(code=code), mock.patch.object(ug, "live_workers", return_value=live), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(ug.main(["check", "--provider", "grok"]), code)
+
+    def test_fable_is_claude_family(self):
+        for provider in ("claude", "ungated"):
+            self.assertEqual(ug.family({"provider": provider, "model": "fable"}), "claude")
+        self.assertEqual(ug.family({"provider": "other", "model": "claude-fable-5-2"}), "claude")
+        self.assertEqual(ug.model_family("agy", "fable"), "claude")
+
+    def test_a_fable_builder_gets_a_non_claude_strong_verifier(self):
+        with mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": BuilderCursorRoute.PRESETS}), \
+                mock.patch.object(ug, "run", side_effect=lambda p, *a, **k: {
+                    "provider": p, "verdict": "allowed", "ceiling": 95, "weekly_used": 10, "reserve": 0}), \
+                mock.patch.object(ug, "antigravity_models", return_value=None):
+            picked = ug.pick("qa-sdet", ug.model_family("claude", "fable"), None, None, None, avoid_model="fable")["selected"]
+        self.assertNotEqual(ug.family(picked), "claude")
 
     def test_grok_family(self):
         self.assertEqual(ug.family({"provider": "grok", "model": "grok-4.7"}), "grok")
@@ -2876,10 +2911,10 @@ class VerifierTable1305(unittest.TestCase):
     def test_claude_builder_both_blocked_gets_a_different_claude_model(self):
         status, result = self.pick(agy="blocked", grok_live=1)
         selected = result["selected"]
-        self.assertEqual((status, selected["provider"], selected["model"]), (0, "claude", "opus"))
+        self.assertEqual((status, selected["provider"], selected["model"]), (0, "claude", "fable"))
         self.assertTrue(selected["same_family_fallback"])
         self.assertEqual([c["model"] for c in result["candidates"] if c.get("same_family_fallback")],
-                         ["opus", "sonnet"])
+                         ["fable", "opus", "sonnet"])
 
     def test_claude_builder_a_lower_rank_is_not_a_fallback(self):
         status, result = self.pick(grok_live=1)

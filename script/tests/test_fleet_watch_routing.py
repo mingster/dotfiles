@@ -118,6 +118,7 @@ class FamilyCli(unittest.TestCase):
             ('fullstack-dev', 'claude-sonnet-5-5-medium', 'claude'),
             ('no-such-agent', 'sonnet', 'claude'),
             ('no-such-agent', 'opus', 'claude'),
+            ('no-such-agent', 'fable', 'claude'),
             ('fullstack-dev', 'grok-4.7-high', 'grok'),
             ('cursor', 'grok-4.7-high', 'grok'),
         ]
@@ -183,6 +184,22 @@ class ChoosePick(unittest.TestCase):
         self.assertEqual(
             fw.choose_pick(data, avoid=('claude', 'opus')),
             ('claude', 'sonnet', 'same-family-different-model'),
+        )
+
+    def test_a_fable_builder_is_claude_family_and_the_fallback_is_a_different_claude_model(self):
+        data = {'selected': {'provider': 'claude', 'model': 'fable', 'eligible': True},
+                'candidates': [{'provider': 'cursor', 'model': 'grok-4.7-high', 'eligible': True}]}
+        self.assertEqual(fw.choose_pick(data, avoid=('claude', 'fable')), ('cursor', 'grok-4.7-high', ''))
+        # another family refused: the same-family loop offers opus, never the fable builder pair
+        self.assertEqual(
+            fw.choose_pick({'candidates': [{'provider': 'claude', 'model': 'fable', 'verdict': 'allowed', 'eligible': False}]},
+                           avoid=('claude', 'fable'), avoid_providers=('cursor',)),
+            ('claude', 'opus', 'same-family-different-model'),
+        )
+        self.assertEqual(
+            fw.choose_pick({'candidates': [{'provider': 'claude', 'model': 'sonnet', 'verdict': 'allowed', 'eligible': False}]},
+                           avoid=('claude', 'opus'), avoid_providers=('cursor',)),
+            ('claude', 'fable', 'same-family-different-model'),
         )
 
     def test_exact_pair_never_wins(self):

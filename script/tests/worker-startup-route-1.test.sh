@@ -290,12 +290,16 @@ case "$1 $2" in
 esac
 EOS
 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-strong" claude sonnet
-[ "$route_ec" -ne 0 ] && ok || bad "fullstack-dev-strong on sonnet should be refused while opus is allowed (ec=$route_ec)"
-grep -Fq -- '--agent claude --model opus --effort high' "$tmp/route.err" && ok || bad "strong refusal should print the Strong pick ($(cat "$tmp/route.err"))"
+[ "$route_ec" -ne 0 ] && ok || bad "fullstack-dev-strong on sonnet should be refused while fable is allowed (ec=$route_ec)"
+grep -Fq -- '--agent claude --model fable --effort high' "$tmp/route.err" && ok || bad "strong refusal should print the Strong pick ($(cat "$tmp/route.err"))"
 grep -Eq '^fullstack-dev-strong strong( |$)' "$tmp/pick-stub.log" && ok || bad "strong start should pick with --tier strong ($(cat "$tmp/pick-stub.log"))"
 grep -q 'worker-start' "$tmp/orca-route.log" && bad "refused strong start must not reach worker-start" || ok
+PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-strong" claude fable
+[ "$route_ec" = 0 ] && ok || bad "fullstack-dev-strong on fable should start (ec=$route_ec) $(cat "$tmp/route.err")"
 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-strong" claude opus
-[ "$route_ec" = 0 ] && ok || bad "fullstack-dev-strong on opus should start (ec=$route_ec) $(cat "$tmp/route.err")"
+[ "$route_ec" -ne 0 ] && ok || bad "fullstack-dev-strong on opus should be refused while fable is allowed (ec=$route_ec)"
+PICK_STUB_MODE=sonnet PICK_STUB_STRONG=opus route_run "#7900|fullstack-dev-strong" claude opus
+[ "$route_ec" = 0 ] && ok || bad "fullstack-dev-strong on opus should start when the pick falls to opus (ec=$route_ec) $(cat "$tmp/route.err")"
 PICK_STUB_MODE=sonnet PICK_STUB_STRONG=neon route_run "#7900|fullstack-dev-strong" antigravity gemini-4-neon-medium
 [ "$route_ec" -ne 0 ] && ok || bad "strong start on neon medium should be refused while neon high is allowed (ec=$route_ec)"
 PICK_STUB_MODE=sonnet PICK_STUB_STRONG=neon route_run "#7900|fullstack-dev-strong" antigravity gemini-4-neon-high
@@ -303,14 +307,21 @@ PICK_STUB_MODE=sonnet PICK_STUB_STRONG=neon route_run "#7900|fullstack-dev-stron
 PICK_STUB_MODE=sonnet PICK_STUB_STRONG=none route_run "#7900|fullstack-dev-strong" claude sonnet
 [ "$route_ec" = 0 ] && ok || bad "with no Strong model available a sonnet start is not refused (ec=$route_ec) $(cat "$tmp/route.err")"
 rm -f "$route_state/route-override.log"
-PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-strong" claude sonnet --route-override "opus is slow today"
+PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-strong" claude sonnet --route-override "fable is slow today"
 [ "$route_ec" = 0 ] && ok || bad "route override lets a strong start run on sonnet (ec=$route_ec) $(cat "$tmp/route.err")"
-grep -Fq 'opus is slow today' "$route_state/route-override.log" && ok || bad "strong route override should log the reason"
+grep -Fq 'fable is slow today' "$route_state/route-override.log" && ok || bad "strong route override should log the reason"
 GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet --allow-large "strong routing"
-[ "$route_ec" -ne 0 ] && ok || bad "a size:L issue on sonnet should be refused while opus is allowed (ec=$route_ec)"
+[ "$route_ec" -ne 0 ] && ok || bad "a size:L issue on sonnet should be refused while fable is allowed (ec=$route_ec)"
 grep -Fq 'issue view 7900 -R acme/app' "$GH_STUB_LOG" && ok || bad "size check should read the Refs issue ($(cat "$GH_STUB_LOG"))"
-GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-opus-5-5-high --allow-large "strong routing"
-[ "$route_ec" = 0 ] && ok || bad "a size:L issue on an opus model id should start (ec=$route_ec) $(cat "$tmp/route.err")"
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-fable-5-2-high --allow-large "strong routing"
+[ "$route_ec" = 0 ] && ok || bad "a size:L issue on a fable model id should start (ec=$route_ec) $(cat "$tmp/route.err")"
+GH_STUB_SIZE=size:M PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet
+[ "$route_ec" -ne 0 ] && ok || bad "a size:M issue on sonnet should be refused while opus is the pick (ec=$route_ec)"
+grep -Eq '^fullstack-dev medium( |$)' "$tmp/pick-stub.log" && ok || bad "size:M start should pick with --tier medium ($(cat "$tmp/pick-stub.log"))"
+GH_STUB_SIZE=size:M PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude opus
+[ "$route_ec" = 0 ] && ok || bad "a size:M issue on opus should start (ec=$route_ec) $(cat "$tmp/route.err")"
+GH_STUB_SIZE=size:S PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet
+[ "$route_ec" = 0 ] && ok || bad "a size:S issue keeps sonnet (ec=$route_ec) $(cat "$tmp/route.err")"
 GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-small" claude haiku --allow-large "light routing"
 [ "$route_ec" -ne 0 ] && ok || bad "a size:L issue on a Light start should be refused (ec=$route_ec)"
 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet
@@ -335,7 +346,7 @@ large_run() { # <title> <model> [extra args...]
   : >"$GH_STUB_LOG"
   PICK_STUB_MODE=sonnet route_run "$1" claude "$2" "${@:3}"
 }
-sonnet=claude-sonnet-5-5-medium opus=claude-opus-5-5-high
+sonnet=claude-sonnet-5-5-medium opus=claude-fable-5-2-high
 printf 'Refs acme/app#7960\n\n# fullstack-dev - issue 7960\n\n%s\n' "$spec_saved" >"$spec_file"
 large_run "#7960|fullstack-dev" $sonnet
 [ "$route_ec" = 0 ] && [ "$(views)" = 1 ] && ok || bad "a builder start reads the labels exactly once (ec=$route_ec views=$(views)) $(cat "$GH_STUB_LOG")"

@@ -3,7 +3,7 @@ name: architect-pm
 description: BA & Requirements Analyst (需求分析師) for {{PROJECT_NAME}}. Owns Intake, the single feature design document, the weekly list, and full audits under ~/dotfiles/README.md section 3.
 tools: Read, Grep, Glob, Write, Edit, Bash, WebSearch, WebFetch, Skill, SendMessage, TaskCreate, TaskGet, TaskList, TaskUpdate
 skills: [poteto-mode]
-model: opus
+model: fable
 effort: high
 ---
 

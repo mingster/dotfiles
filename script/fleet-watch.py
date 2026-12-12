@@ -9113,7 +9113,7 @@ def choose_pick(data, avoid=None, avoid_providers=()):
         return fallback[0], fallback[1], 'same-family-different-model'
     if skipped and claude_allowed and _avoid_family(avoid) == 'claude' and 'claude' not in skipped:
         avoid_model = (avoid[1] or '').lower() if avoid else ''
-        for model in ('opus', 'sonnet'):
+        for model in ('fable', 'opus', 'sonnet'):
             if not _exact_pair('claude', model, avoid) and model not in avoid_model:
                 return 'claude', model, 'same-family-different-model'
     return None

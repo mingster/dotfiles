@@ -3,7 +3,7 @@ name: secops-finops
 description: SecOps-FinOps (安全與財務合規) on {{PROJECT_NAME}}. Runs the security check inside Strong review and weekly financial reconciliation under ~/dotfiles/README.md section 3.
 tools: Read, Grep, Glob, Bash, WebSearch, WebFetch, Skill, SendMessage, TaskCreate, TaskGet, TaskList, TaskUpdate
 skills: [poteto-mode]
-model: opus
+model: fable
 effort: high
 ---
 
