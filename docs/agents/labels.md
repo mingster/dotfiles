@@ -69,7 +69,7 @@ A hold label keeps fleet-watch from starting the issue (`ISSUE_HOLD_LABELS` in `
 | `blocked` | Waits on an external dependency, another repo or reporter detail. The issue names what and who. | architect-pm or the coordinator. | The issue waits until the blocker clears, then the hold label comes off and `ready-for-agent` goes on. |
 | `owner` | Waits on the owner: pause decisions, personal accounts, new page screenshots. | architect-pm or the coordinator. Reserved for owner work only. | The owner acts, then the hold label comes off. |
 | `deferred` | Parked until a later milestone. | architect-pm or the coordinator. | Reviewed when the milestone arrives. |
-| `tracking` | Umbrella issue that tracks child slices. | architect-pm when slicing a spec. | Never dispatched to one builder. The child slices carry the work. |
+| `tracking` | Umbrella issue that tracks child slices. | architect-pm when slicing a spec. | Never dispatched to one builder, so it does not need `deferred` (which is only for parked work). The child slices carry the work, and each names the epic (`#<n>`) in its body. An open epic with no live worker and no open PR on it or a slice is flagged by `elon-tick.sh` (W4) and, at most every 6 hours, by a fleet-watch digest line: audit the remaining slices or close it. `deferred` or `blocked` silences it. |
 
 ## Gate at filing
 

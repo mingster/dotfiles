@@ -605,6 +605,45 @@ expect 'H1 no report' '[H1] NOT CHECKED: fleet-watch wrote no heavy job report'
 reset; fw_end 1200
 expect 'H1 stale fleet-watch' '[H1] NOT CHECKED: fleet-watch finished no recent pass'
 
+# 2434: an open tracking epic with no live worker and no open PR on it or a slice is flagged (W4).
+epic() { # <epic labels json> [extra issues json]
+  echo "[{\"number\":40,\"title\":\"bug\",\"body\":\"\",\"labels\":[]},{\"number\":90,\"title\":\"epic\",\"body\":\"\",\"labels\":[$1]}${2:+,$2}]" \
+    > "$FX/gh-issue-o_proj.json"
+}
+idle='[W4] tracking epic o/proj#90 has no active slice; audit remaining slices or close'
+reset; epic '{"name":"tracking"}'
+expect 'W4 idle tracking epic' "$idle"
+for held in deferred blocked; do
+  reset; epic "{\"name\":\"tracking\"},{\"name\":\"$held\"}"; tick
+  [[ $out == "OK nothing to do" ]] || fail "W4 a $held tracking epic is quiet"
+  tests=$((tests + 1))
+done
+# Slice #40 names the epic; it has the live worker and the open PR of the healthy fixture.
+reset; echo '[{"number":40,"title":"bug","body":"Part of #90","labels":[]},{"number":90,"title":"epic","body":"","labels":[{"name":"tracking"}]}]' \
+  > "$FX/gh-issue-o_proj.json"; tick
+[[ $out == "OK nothing to do" ]] || fail 'W4 a slice with a live worker and an open PR keeps the epic quiet'
+tests=$((tests + 1))
+reset; epic '{"name":"tracking"}'
+echo '{"ok":true,"result":{"tasks":[{"id":"t1","task_title":"#40|fullstack-dev","spec":"Refs o/proj#40\nRefs o/proj#90\nRole: fullstack-dev"}]}}' > "$FX/tasks-full.json"; tick
+[[ $out == "OK nothing to do" ]] || fail 'W4 a live worker whose brief refs the epic keeps it quiet'
+tests=$((tests + 1))
+reset; epic '{"name":"tracking"}'; touch "$FX/gh-pr-o_proj.json.fail"
+expect 'W4 unreadable PR list is not OK' '[W4] NOT CHECKED: o/proj issue or PR list unreadable'
+[[ $out != *"$idle"* ]] || fail 'W4 an unreadable list never reads as idle'
+# Another repo's #90 in a PR body or an issue body does not keep the local epic quiet.
+reset; epic '{"name":"tracking"}'
+echo '[{"number":7,"title":"t","body":"Refs other/repo#90","headRefName":"x","headRefOid":"abc","labels":[],"comments":[]}]' > "$FX/gh-pr-o_proj.json"
+expect "W4 a PR naming another repo's #90" "$idle"
+reset; echo '[{"number":40,"title":"bug","body":"Part of other/repo#90","labels":[]},{"number":90,"title":"epic","body":"","labels":[{"name":"tracking"}]}]' \
+  > "$FX/gh-issue-o_proj.json"
+expect "W4 an issue naming another repo's #90 is no slice" "$idle"
+# A live worker in another repo with the same issue number does not keep the epic quiet.
+for ws in /x/workspaces/other/issue-90 /x/GitHub/other; do
+  reset; epic '{"name":"tracking"}'; workers "ctx_a t1 in_progress /x/workspaces/proj/issue-40" "ctx_b t2 in_progress $ws" > "$FX/workers-local-active.json"
+  echo '{"ok":true,"result":{"tasks":[{"id":"t1","task_title":"#40|fullstack-dev","spec":"Refs o/proj#40"},{"id":"t2","task_title":"#90|fullstack-dev","spec":"Refs o/other#90"}]}}' > "$FX/tasks-full.json"
+  expect "W4 another repo's #90 worker ($ws)" "$idle"
+done
+
 # The mistakes table: both copies identical, every row names a check id that elon-tick prints and this file tests.
 out=$(diff "$root/docs/agents/elon-mistakes.md" "$root/templates/agent-team/docs/agents/elon-mistakes.md" 2>&1) \
   || fail 'docs and template elon-mistakes.md differ'
