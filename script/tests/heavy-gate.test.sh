@@ -1752,6 +1752,8 @@ class ReleaseTests(unittest.TestCase):
         self.addCleanup(released.chmod, 0o755)
         failed = self.release('--dispatch', 'dispatch-x')  # ran before the gate registered, and left no marker
         self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('could not stop', failed.stdout)  # fleet-watch reports these lines
+        self.assertIn('could not write the release marker', failed.stderr)
         gate_x, file_x = self.gate('x', dispatch='dispatch-x')
         gate_x.communicate(timeout=20)
         self.assertNotEqual(gate_x.returncode, 0)

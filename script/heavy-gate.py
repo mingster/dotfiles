@@ -1118,6 +1118,7 @@ def release(args):
         write_release_markers(root, keys, time.time())
     except OSError as exc:
         print(f'heavy-gate: could not write the release marker: {exc}', file=sys.stderr, flush=True)
+        print('could not stop heavy-gate jobs that register late: the release marker was not written', flush=True)
         status = 1
     jobs = root / 'jobs'
     lines = []
