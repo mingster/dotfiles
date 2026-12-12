@@ -161,7 +161,8 @@ class TeardownOnRelease(unittest.TestCase):
         with patch.object(fw, 'close_worker_terminal', return_value='closed'):
             lines = fw.teardown_worker_resources(rpc, {'dispatchId': 'ctx_r', '_host': 'host-b', '_host_workspace': 'id::/r/workspaces/app/issue-10779'})
         self.assertEqual(lines, ['stopped simulator verify-10779-se'])
-        create = next(a for a in sent if a[:2] == ('terminal', 'create'))
+        creates = [a for a in sent if a[:2] == ('terminal', 'create')]  # the heavy-gate release (#2476) runs in its own probe first
+        create = next(a for a in creates if '--heavy-resources' in a[a.index('--command') + 1])
         command = create[create.index('--command') + 1]
         self.assertIn('--heavy-resources teardown --worktree /r/workspaces/app/issue-10779', command)
 

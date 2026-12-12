@@ -61,6 +61,10 @@ W has waited HEAVY_GATE_MAX_WAIT_SECONDS (default 300), jobs lighter than W stop
 taking slots until it has run, so a weight 2 job cannot be starved by a stream of
 weight 1 jobs. Until then lighter jobs run as usual. Only waits for slots count,
 never waits on the load or memory sensors. Waiter records of dead owners are ignored.
+Each gate publishes a job record (jobs/<token>) with the dispatch id from HEAVY_GATE_DISPATCH_ID or
+ORCA_DISPATCH_ID and the terminal handle from ORCA_TERMINAL_HANDLE. ``release --dispatch ID`` (or
+``--terminal HANDLE``) stops every queued or running gate of that worker and its child processes, and shuts
+down a simulator the job booted, so a released worker leaves nothing behind (#2476). Other jobs are left alone.
 """
 import argparse
 import calendar
@@ -930,6 +934,155 @@ def light_only_refusal(command):
             'push and let a heavy host run it')
 
 
+JOB_COMMAND_MAX = 120
+
+
+def job_identity():
+    """Who owns this gate: the worker's dispatch id and terminal handle, from its environment."""
+    return {'dispatch': os.environ.get('HEAVY_GATE_DISPATCH_ID') or os.environ.get('ORCA_DISPATCH_ID') or '',
+            'terminal': os.environ.get('ORCA_TERMINAL_HANDLE') or ''}
+
+
+def booted_simulators():
+    """UDIDs of the booted iOS simulators; empty when xcrun is missing or fails."""
+    try:
+        done = subprocess.run(['xcrun', 'simctl', 'list', 'devices', 'booted'],
+                              capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return re.findall(r'\(([0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12})\)\s+\(Booted\)', done.stdout)
+
+
+def register_job(root, token, command, simulator):
+    """Publish a record of this gate while it queues or runs, so ``release`` can find it."""
+    owner = job_identity()
+    if not (owner['dispatch'] or owner['terminal']):
+        return
+    with contextlib.suppress(OSError):
+        (root / 'jobs').mkdir(exist_ok=True)
+        temporary = root / 'jobs' / f'.{token}.tmp'
+        temporary.write_text(json.dumps(dict(
+            owner, pid=os.getpid(), token=token, since=time.time(), simulator=simulator,
+            booted_before=booted_simulators() if simulator else [],
+            command=' '.join(command)[:JOB_COMMAND_MAX])))
+        temporary.replace(root / 'jobs' / token)
+
+
+def unregister_job(root, token):
+    (root / 'jobs' / token).unlink(missing_ok=True)
+
+
+def process_table():
+    """pid -> (ppid, pgid) of every process, from ps."""
+    try:
+        out = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,pgid='], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    table = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and all(part.isdigit() for part in parts):
+            table[int(parts[0])] = (int(parts[1]), int(parts[2]))
+    return table
+
+
+def descendants(pid, table):
+    found, todo = [], [pid]
+    while todo:
+        parent = todo.pop()
+        for child, (ppid, _pgid) in table.items():
+            if ppid == parent and child not in found:
+                found.append(child)
+                todo.append(child)
+    return found
+
+
+def is_gate_process(pid):
+    """True when pid still runs heavy-gate (a recycled pid does not)."""
+    try:
+        out = subprocess.run(['ps', '-p', str(pid), '-o', 'command='], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return 'heavy-gate' in out
+
+
+def running(pid):
+    """alive, and not a zombie waiting for its parent to reap it."""
+    if not alive(pid):
+        return False
+    try:
+        state = subprocess.run(['ps', '-p', str(pid), '-o', 'stat='], capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return bool(state) and not state.startswith('Z')
+
+
+def release_grace():
+    try:
+        return float(os.environ.get('HEAVY_GATE_RELEASE_GRACE_SECONDS', '8'))
+    except ValueError:
+        return 8.0
+
+
+def stop_job(info):
+    """Stop one gate: TERM it (it stops its own process group), then KILL it and the children it had. Returns a line."""
+    pid = info['pid']
+    tree = descendants(pid, process_table())
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + release_grace()
+    while time.monotonic() < deadline and running(pid):
+        time.sleep(0.1)
+    for leftover in [pid] + tree:
+        if leftover != os.getpid() and running(leftover):
+            with contextlib.suppress(OSError):
+                os.kill(leftover, signal.SIGKILL)
+    time.sleep(0.1)
+    state = 'stopped' if not running(pid) else 'could not stop'
+    return f"{state} heavy-gate job {info['token'][:8]} ({info.get('command') or 'no command'})"
+
+
+def release(args):
+    """Stop the heavy-gate jobs of one worker (by dispatch id or terminal handle) and shut down the simulator they booted."""
+    dispatch, terminal = (args.dispatch or '').strip(), (args.terminal or '').strip()
+    if not dispatch and not terminal:
+        raise ValueError('release needs --dispatch or --terminal')
+    jobs = Path.home() / '.cache/heavy-gate/jobs'
+    mine, others = [], []
+    for record in sorted(jobs.glob('*')) if jobs.is_dir() else []:
+        if record.name.startswith('.'):
+            continue
+        try:
+            info = json.loads(record.read_text())
+            info['pid'], info['token'] = int(info['pid']), str(info['token'])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if not running(info['pid']) or not is_gate_process(info['pid']):
+            record.unlink(missing_ok=True)
+            continue
+        owned = (dispatch and info.get('dispatch') == dispatch) or (terminal and info.get('terminal') == terminal)
+        (mine if owned else others).append(info)
+    lines = []
+    for info in mine:
+        lines.append(stop_job(info))
+        (jobs / info['token']).unlink(missing_ok=True)
+    # Shut down what these jobs booted, unless another live job could be using a simulator.
+    if any(info.get('simulator') for info in mine) and not any(info.get('simulator') for info in others):
+        before = {udid for info in mine for udid in info.get('booted_before') or []}
+        for udid in booted_simulators():
+            if udid in before:
+                continue
+            try:
+                done = subprocess.run(['xcrun', 'simctl', 'shutdown', udid], capture_output=True, text=True, timeout=60)
+                gone = done.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                gone = False
+            lines.append(('shut down' if gone else 'could not shut down') + f' simulator {udid}')
+    for line in lines:
+        print(line, flush=True)
+    return 0
+
+
 def gate(args):
     refusal = light_only_refusal((args.command or [])[1:])
     if refusal:
@@ -957,6 +1110,7 @@ def gate(args):
     last_notice = -math.inf
     nested = holds_slot()
     wait_begin = None
+    register_job(slots.root, slots.token, args.command[1:], simulator)
     try:
         while not nested:
             load, free = sample()
@@ -1016,6 +1170,7 @@ def gate(args):
             print(f'heavy-gate: child exited with status {status}', file=sys.stderr, flush=True)
         return status if status >= 0 else 128 - status
     finally:
+        unregister_job(slots.root, slots.token)
         slots.stop_waiting()
         slots.release()
 
@@ -1123,6 +1278,9 @@ def main():
     run.add_argument('--measure', action='store_true',
                      help='run without a slot; log duration, load and free memory')
     run.add_argument('command', nargs=argparse.REMAINDER)
+    stop = commands.add_parser('release', description='Stop the queued or running gates of one worker and what they started.')
+    stop.add_argument('--dispatch', default='', help='the worker dispatch id the gates were started under')
+    stop.add_argument('--terminal', default='', help='the worker terminal handle the gates were started under')
     inspect = commands.add_parser('probe')
     inspect.add_argument('--calibrate', nargs='?', const='', metavar='CMD')
     inspect.add_argument('--force', action='store_true')
@@ -1130,7 +1288,7 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupted)
     try:
-        return gate(args) if args.mode == 'gate' else probe(args)
+        return {'gate': gate, 'release': release}.get(args.mode, probe)(args)
     except Interrupted as exc:
         return 128 + exc.signum
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:

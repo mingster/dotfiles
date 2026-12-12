@@ -1,0 +1,1 @@
+A worker may no longer send `worker_done` with a heavy job it started still queued or running. Releasing or stopping a worker now stops its heavy-gate jobs, their child processes and any simulator they booted, on the worker's host, and prints what it stopped (#2476).

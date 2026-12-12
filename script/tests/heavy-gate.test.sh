@@ -1558,6 +1558,153 @@ class SimulatorSlotTests(unittest.TestCase):
         self.assertEqual(err.getvalue().count('waiting for the iOS simulator slot'), 2, err.getvalue())
 
 
+class ReleaseTests(unittest.TestCase):
+    """`release` stops one worker's queued and running jobs, and only that worker's (#2476)."""
+    config = GateTests.config
+    set_reading = GateTests.set_reading
+
+    def setUp(self):
+        GateTests.setUp(self)
+        self.stub = self.root/'bin'
+        self.stub.mkdir()
+        self.booted = self.root/'booted'
+        self.booted.write_text('')
+        self.shutdowns = self.root/'shutdowns'
+        xcrun = self.stub/'xcrun'
+        xcrun.write_text(f'''#!/usr/bin/env bash
+case "$*" in
+  "simctl list devices booted") cat {self.booted} ;;
+  "simctl shutdown "*) echo "$3" >> {self.shutdowns} ;;
+esac
+''')
+        xcrun.chmod(0o755)
+        self.env['PATH'] = f'{self.stub}:{os.environ["PATH"]}'
+        self.env['HEAVY_GATE_RELEASE_GRACE_SECONDS'] = '5'
+
+    stop = GateTests.stop
+
+    def job(self, dispatch, label, script='exec sleep 300', terminal=''):
+        pidfile = self.root/f'pid-{label}'
+        env = dict(self.env, HEAVY_GATE_DISPATCH_ID=dispatch)
+        if terminal:
+            env['ORCA_TERMINAL_HANDLE'] = terminal
+        p = subprocess.Popen(['bash', str(scripts/'heavy-gate.sh'), '--', 'bash', '-c', f'echo $$ > {pidfile}; {script}'],
+                             env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.processes.append(p)
+        return p, pidfile
+
+    def started(self, pidfile):
+        deadline = time.time() + 10
+        while time.time() < deadline and not pidfile.exists():
+            time.sleep(0.05)
+        self.assertTrue(pidfile.exists())
+        return int(pidfile.read_text())
+
+    def release(self, *flags):
+        return subprocess.run([sys.executable, str(scripts/'heavy-gate.py'), 'release', *flags],
+                              env=self.env, text=True, capture_output=True, timeout=60)
+
+    def alive(self, pid):
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+
+    def wait_gone(self, pid):
+        deadline = time.time() + 10
+        while time.time() < deadline and self.alive(pid):
+            time.sleep(0.05)
+        return not self.alive(pid)
+
+    def wait_job_records(self, count):
+        deadline = time.time() + 10
+        jobs = self.root/'.cache/heavy-gate/jobs'
+        while time.time() < deadline and len([p for p in jobs.glob('*') if not p.name.startswith('.')]) < count:
+            time.sleep(0.05)
+
+    def test_a_running_job_dies_with_its_dispatch_and_another_dispatch_is_left_alone(self):
+        self.config(2)
+        gate_x, file_x = self.job('dispatch-x', 'x')
+        gate_y, file_y = self.job('dispatch-y', 'y')
+        pid_x, pid_y = self.started(file_x), self.started(file_y)
+        self.wait_job_records(2)
+        done = self.release('--dispatch', 'dispatch-x')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('stopped heavy-gate job', done.stdout)
+        self.assertTrue(self.wait_gone(pid_x), 'the job child of dispatch X is still running')
+        gate_x.wait(timeout=10)
+        self.assertTrue(self.alive(pid_y), 'a job of dispatch Y was killed')
+        self.assertIsNone(gate_y.poll())
+
+    def test_a_queued_job_is_stopped_too(self):
+        self.config(1)
+        _holder, holder_file = self.job('dispatch-y', 'y')
+        pid_y = self.started(holder_file)
+        queued, queued_file = self.job('dispatch-x', 'x')
+        self.wait_job_records(2)
+        time.sleep(0.5)
+        self.assertFalse(queued_file.exists(), 'the second job should be queued behind the first')
+        done = self.release('--dispatch', 'dispatch-x')
+        self.assertIn('stopped heavy-gate job', done.stdout)
+        queued.wait(timeout=10)
+        self.assertFalse(queued_file.exists())
+        self.assertTrue(self.alive(pid_y))
+
+    def test_a_job_that_ignores_term_is_killed_after_the_grace(self):
+        self.config(2)
+        self.env['HEAVY_GATE_RELEASE_GRACE_SECONDS'] = '0.5'
+        gate_x, file_x = self.job('dispatch-x', 'x', script="trap '' TERM; while true; do sleep 1; done")
+        pid_x = self.started(file_x)
+        self.wait_job_records(1)
+        done = self.release('--dispatch', 'dispatch-x')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(self.wait_gone(pid_x))
+
+    def test_release_matches_a_terminal_handle_and_nothing_else(self):
+        self.config(2)
+        _g, file_x = self.job('dispatch-x', 'x', terminal='term_one')
+        pid_x = self.started(file_x)
+        self.wait_job_records(1)
+        self.assertEqual(self.release('--dispatch', 'other', '--terminal', 'term_two').stdout, '')
+        self.assertTrue(self.alive(pid_x))
+        self.assertIn('stopped', self.release('--terminal', 'term_one').stdout)
+        self.assertTrue(self.wait_gone(pid_x))
+
+    def test_release_with_no_id_is_an_error(self):
+        self.assertNotEqual(self.release().returncode, 0)
+
+    def test_a_simulator_the_job_booted_is_shut_down(self):
+        self.config(2)
+        udid = 'AAAAAAAA-1111-2222-3333-444444444444'
+        script = self.root/'build-and-test.sh'
+        script.write_text(f'#!/usr/bin/env bash\necho "    Phone ({udid}) (Booted)" > {self.booted}\nsleep 300\n')
+        env = dict(self.env, HEAVY_GATE_DISPATCH_ID='dispatch-x')
+        gate = subprocess.Popen(['bash', str(scripts/'heavy-gate.sh'), '--', 'bash', str(script)], env=env,
+                                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.processes.append(gate)
+        deadline = time.time() + 10
+        while time.time() < deadline and not self.booted.read_text():
+            time.sleep(0.05)
+        done = self.release('--dispatch', 'dispatch-x')
+        self.assertIn(f'shut down simulator {udid}', done.stdout)
+        self.assertEqual(self.shutdowns.read_text().split(), [udid])
+
+    def test_a_simulator_booted_before_the_job_is_left_up(self):
+        self.config(2)
+        udid = 'BBBBBBBB-1111-2222-3333-444444444444'
+        self.booted.write_text(f'    Phone ({udid}) (Booted)\n')
+        script = self.root/'build-and-test.sh'
+        script.write_text('#!/usr/bin/env bash\nsleep 300\n')
+        env = dict(self.env, HEAVY_GATE_DISPATCH_ID='dispatch-x')
+        gate = subprocess.Popen(['bash', str(scripts/'heavy-gate.sh'), '--', 'bash', str(script)], env=env,
+                                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.processes.append(gate)
+        self.wait_job_records(1)
+        self.release('--dispatch', 'dispatch-x')
+        self.assertFalse(self.shutdowns.exists())
+
+
 class CalibrationMathTests(unittest.TestCase):
     def readings(self, walls=(10, 14, 16), memory=(30, 60, 70)):
         return [dict(copies=n, wall_seconds=w, peak_memory_percent=m)
@@ -1583,6 +1730,7 @@ class CalibrationMathTests(unittest.TestCase):
 suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(GateTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(LightOnlyHostTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(SimulatorSlotTests),
+                           unittest.defaultTestLoader.loadTestsFromTestCase(ReleaseTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(CalibrationMathTests)])
 if os.environ.get('HEAVY_GATE_TEST_FILTER'):
     names = os.environ['HEAVY_GATE_TEST_FILTER'].split(',')

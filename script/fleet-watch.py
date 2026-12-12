@@ -4090,9 +4090,43 @@ def teardown_heavy_resources(path, resources=None, run=subprocess.run):
     return lines
 
 
+HEAVY_GATE_RELEASE_REMOTE = 'python3 "$HOME/dotfiles/script/heavy-gate.py" release %s'
+
+
+def release_heavy_gate_jobs(rpc_call, row):
+    """Stop the heavy-gate jobs the worker started (queued or running), on its host, and the simulator they booted (#2476).
+    heavy-gate.py owns the bookkeeping; this only calls it. Never raises. Returns the report lines."""
+    row = row or {}
+    host = row.get('_host') or ''
+    flags = []
+    if row.get('dispatchId'):
+        flags += ['--dispatch', row['dispatchId']]
+    handle = row.get('_host_terminal') or worker_terminal_handle(row)
+    if handle:
+        flags += ['--terminal', handle]
+    if not flags:
+        return []
+    try:
+        if not host:
+            done = subprocess.run([sys.executable, str(Path(__file__).resolve().with_name('heavy-gate.py')), 'release'] + flags,
+                                  capture_output=True, text=True, timeout=120)
+            lines = done.stdout.splitlines()
+        else:
+            lines = reap_orphan_remote_lines(rpc_call, host, HEAVY_GATE_RELEASE_REMOTE % ' '.join(shlex.quote(f) for f in flags))
+    except Exception as error:  # a heavy-gate failure must never keep a worker from being released
+        log_fleet_watch('heavy-gate release skipped for %s: %r' % (row.get('dispatchId'), error))
+        return []
+    lines = [str(l).strip() for l in lines if str(l).strip().startswith(('stopped ', 'could not stop ', 'shut down ', 'could not shut down '))]
+    for line in lines:
+        print('heavy-gate: ' + line, flush=True)
+        log_fleet_watch('heavy-gate release %s%s: %s' % (row.get('dispatchId') or '', ' on ' + host if host else '', line))
+    return lines
+
+
 def teardown_worker_resources(rpc_call, row):
     """On worker end, shut down what the worker left running in its worktree, on its host (#2068).
     Never raises and never changes what release_worker returns. Returns the teardown lines."""
+    release_heavy_gate_jobs(rpc_call, row)
     try:
         host = (row or {}).get('_host') or ''
         path = (worker_checkout_path(row) or str((row or {}).get('_host_workspace') or '').split('::')[-1]).rstrip('/')
