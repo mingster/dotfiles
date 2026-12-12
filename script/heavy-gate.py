@@ -63,8 +63,8 @@ weight 1 jobs. Until then lighter jobs run as usual. Only waits for slots count,
 never waits on the load or memory sensors. Waiter records of dead owners are ignored.
 Each gate started by a worker records itself (jobs/<token>) as its first step, before any slot wait: the dispatch id
 (HEAVY_GATE_DISPATCH_ID or ORCA_DISPATCH_ID), the terminal handle (ORCA_TERMINAL_HANDLE), its pid, its process
-start time and its own start time. A gate with an identity that cannot write the record exits 1 without running its
-command. ``release --dispatch ID --terminal HANDLE`` first writes released/<key> for each key, then stops every
+start time and its own start time. A gate with an identity that cannot write the record, or cannot see a writable
+released/ folder, exits 1 without running its command. A marker that cannot be read counts as a release. ``release --dispatch ID --terminal HANDLE`` first writes released/<key> for each key, then stops every
 queued or running gate that matches either key (the gate and its children). A gate that registers late sees the
 marker (written at or after its start time) right after registering and again before it starts its command, and
 exits 76 without running it. A pid is signalled only when its process start time matches the record. ``release``
@@ -985,13 +985,16 @@ class Job:
         self.path = root / 'jobs' / self.token
 
     def released(self):
-        """True when a release for one of this gate's keys ran at or after the gate started."""
+        """True when a release for one of this gate's keys ran at or after the gate started, or when that cannot
+        be ruled out: a marker that exists but cannot be read counts as a release."""
         for key in self.keys:
             try:
                 if float(marker_path(self.root, key).read_text()) >= self.started:
                     return True
-            except (OSError, ValueError):
+            except FileNotFoundError:
                 continue
+            except (OSError, ValueError):
+                return True
         return False
 
 
@@ -1002,6 +1005,10 @@ def register_job(started, command):
     if not (owner['dispatch'] or owner['terminal']):
         return None
     job = Job(heavy_root(), owner, started)
+    released = job.root / 'released'
+    released.mkdir(parents=True, exist_ok=True)
+    if not os.access(released, os.W_OK | os.X_OK):  # a release could not leave its marker here: it would miss this gate
+        raise OSError(f'release marker folder {released} is not writable')
     start = process_start(os.getpid())
     if not start:
         raise OSError('cannot read its own process start time')
@@ -1122,10 +1129,14 @@ def release(args):
             info['pid'], info['token'], pstart = int(info['pid']), str(info['token']), str(info['pstart'])
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        if not pstart or process_start(info['pid']) != pstart or not running(info['pid']):
+        current = process_start(info['pid'])
+        if not pstart or not running(info['pid']) or (current and current != pstart):
             record.unlink(missing_ok=True)  # the gate is gone, or the pid now belongs to another process: signal nothing
             continue
         if (dispatch and info.get('dispatch') == dispatch) or (terminal and info.get('terminal') == terminal):
+            if not current:  # ps failed: the pid cannot be proven ours, so keep the record and say so
+                lines.append(f"could not stop heavy-gate job {info['token'][:8]} (cannot read its process start time)")
+                continue
             lines.append(stop_job(info))
             record.unlink(missing_ok=True)
     for line in lines:

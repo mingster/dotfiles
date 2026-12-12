@@ -1742,6 +1742,45 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('cannot record this job', err)
         self.assertFalse(file_x.exists(), 'a job release cannot find was started')
 
+    def test_a_gate_does_not_run_when_a_release_could_not_write_its_marker_folder(self):
+        if os.geteuid() == 0:
+            self.skipTest('root ignores directory permissions')
+        self.config(2)
+        released = self.state/'released'
+        released.mkdir(parents=True)
+        released.chmod(0o555)
+        self.addCleanup(released.chmod, 0o755)
+        failed = self.release('--dispatch', 'dispatch-x')  # ran before the gate registered, and left no marker
+        self.assertNotEqual(failed.returncode, 0)
+        gate_x, file_x = self.gate('x', dispatch='dispatch-x')
+        gate_x.communicate(timeout=20)
+        self.assertNotEqual(gate_x.returncode, 0)
+        self.assertFalse(file_x.exists(), 'the command ran although a release for it could not be recorded')
+
+    def test_a_marker_that_cannot_be_read_stops_the_gate(self):
+        self.config(2)
+        (self.state/'released'/'dispatch-x').mkdir(parents=True)
+        gate_x, file_x = self.gate('x', dispatch='dispatch-x')
+        gate_x.communicate(timeout=20)
+        self.assertNotEqual(gate_x.returncode, 0)
+        self.assertFalse(file_x.exists())
+
+    def test_a_failing_ps_keeps_the_record_and_reports_the_job(self):
+        self.config(2)
+        _g, file_x = self.gate('x', dispatch='dispatch-x')
+        pid_x = self.started(file_x)
+        self.wait_job_records(1)
+        ps = self.stub/'ps'
+        ps.write_text(f'#!/usr/bin/env bash\ncase "$*" in *lstart=*) exit 1 ;; esac\nexec {shutil.which("ps")} "$@"\n')
+        ps.chmod(0o755)
+        done = self.release('--dispatch', 'dispatch-x')
+        self.assertIn('could not stop heavy-gate job', done.stdout)
+        self.assertEqual(len([p for p in (self.state/'jobs').glob('*')]), 1, 'the record of a live job was deleted')
+        self.assertTrue(self.alive(pid_x))
+        ps.unlink()
+        self.assertIn('stopped heavy-gate job', self.release('--dispatch', 'dispatch-x').stdout)
+        self.assertTrue(self.wait_gone(pid_x))
+
     def test_a_record_whose_pid_was_reused_is_removed_and_that_process_is_not_signalled(self):
         self.config(2)
         bystander = subprocess.Popen(['sleep', '300'])
