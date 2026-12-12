@@ -488,6 +488,7 @@ if [ -n '$node_pin' ] && command -v asdf >/dev/null 2>&1; then
     fi
   fi
   if asdf list nodejs 2>/dev/null | tr -d ' *' | grep -qx '$node_pin' && grep -qx 'nodejs $node_pin' "\$HOME/.tool-versions" 2>/dev/null; then
+    echo "__node_pinned__ $node_pin"
     [ "\$node_ran" -eq 0 ] || echo "__node_installed__ $node_pin"
   else
     echo "__apply_failed__ node $node_pin not set"
@@ -632,7 +633,10 @@ run_on_host() { # <host> <apply or prune> <script>: run it there and print its m
       __orca_upgraded__\ *) echo "fleet-toolchain-check: $h $verb: orca upgraded to ${line#__orca_upgraded__ }" ;;
       __node_installed__\ *)
         echo "fleet-toolchain-check: $h $verb: node ${line#__node_installed__ } installed"
-        ! same_host "$h" "$baseline_host" || node_floor=${line#__node_installed__ }
+        ;;
+      __node_pinned__\ *)
+        # The coordinator's final Node, whether or not this run had to install it; peers follow it
+        ! same_host "$h" "$baseline_host" || node_floor=${line#__node_pinned__ }
         ;;
       __orca_prune__\ *) echo "fleet-toolchain-check: $h $verb: orca ${line#__orca_prune__ }" ;;
     esac

@@ -796,6 +796,11 @@ check "2473 a report only run after run 2 prints no node line" "$(pin_apply 24.2
 pin_reset 24.22.1 24.22.2
 pin_apply 24.22.1 24.22.2 --apply >/dev/null
 check "2473 a peer above the coordinator ends on its own node, never downgraded" "$(grep -qx 'nodejs 24.22.2' "$pin_p/.tool-versions"; echo $?)"
+# the coordinator already has the latest installed but not active: it is pinned with no install, and the peer still follows it
+pin_reset 24.22.0 24.22.0; printf '  24.22.1\n' >> "$pin_c/asdf-list"
+out=$(pin_apply 24.22.0 24.22.0 --apply)
+check "2473 a coordinator that only needs the pin moved takes its peer along" \
+  "$(grep -qx 'nodejs 24.22.1' "$pin_c/.tool-versions" && grep -qx 'nodejs 24.22.1' "$pin_p/.tool-versions" && tail -1 <<<"$out" | grep -qx 'fleet-toolchain-check: clean'; echo $?)"
 # the install exits 0 without adding the version: nothing is installed, the line stays, the run is not clean
 pin_reset 24.22.0 24.22.1; : > "$pin_c/asdf-fail"
 out=$(pin_apply 24.22.0 24.22.1 --apply); rc=$?
