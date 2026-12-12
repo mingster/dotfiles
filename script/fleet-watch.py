@@ -5720,7 +5720,9 @@ def tracking_epic_pass(config, state, now, workers, list_issues=fetch_open_issue
         if not isinstance(issues, list) or not isinstance(prs, list):
             continue  # unreadable is not idle; the next pass asks again
         checked[repo] = now
-        for number in idle_tracking_epics(issues, prs, lambda n: issue_has_live_dispatch(workers, n)):
+        # Another repo's worker on the same number does not count; a worker of unknown repo does.
+        mine = [w for w in workers or [] if repo_for_worker(w, config) in (None, repo)]
+        for number in idle_tracking_epics(issues, prs, lambda n: issue_has_live_dispatch(mine, n)):
             line = idle_tracking_epic_line(repo, number)
             notices.append(Relisted(line, 'tracking:%s#%d' % (repo, number)))
     return notices

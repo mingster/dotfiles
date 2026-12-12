@@ -630,6 +630,12 @@ tests=$((tests + 1))
 reset; epic '{"name":"tracking"}'; touch "$FX/gh-pr-o_proj.json.fail"
 expect 'W4 unreadable PR list is not OK' '[W4] NOT CHECKED: o/proj issue or PR list unreadable'
 [[ $out != *"$idle"* ]] || fail 'W4 an unreadable list never reads as idle'
+# A live worker in another repo with the same issue number does not keep the epic quiet.
+for ws in /x/workspaces/other/issue-90 /x/GitHub/other; do
+  reset; epic '{"name":"tracking"}'; workers "ctx_a t1 in_progress /x/workspaces/proj/issue-40" "ctx_b t2 in_progress $ws" > "$FX/workers-local-active.json"
+  echo '{"ok":true,"result":{"tasks":[{"id":"t1","task_title":"#40|fullstack-dev","spec":"Refs o/proj#40"},{"id":"t2","task_title":"#90|fullstack-dev","spec":"Refs o/other#90"}]}}' > "$FX/tasks-full.json"
+  expect "W4 another repo's #90 worker ($ws)" "$idle"
+done
 
 # 2434: fleet-watch side: tracking is never eligible, the digest pass, and the size:L label reaching the body lint.
 out=$(FLEET_WATCH_LOG_PATH="$work/fw-2434.log" python3 - "$root/script/fleet-watch.py" <<'PY' 2>&1
@@ -653,6 +659,15 @@ assert run(100060) == [], 'throttled'
 assert run(100000 + fw.TRACKING_CHECK_SECONDS)
 state = {}
 assert run(100000, issues=None) == [] and not state.get('tracking_epic_checked'), 'unreadable issues retry next pass'
+config['issue_scan']['repo_roots'] = {'o/proj': '/x/proj', 'o/other': '/x/other'}
+def worker(root):
+    return {'state': 'ready', '_task_title': '#90|fullstack-dev', 'workspace': 'id::%s/wt' % root}
+state = {}
+assert run(100000, workers=[worker('/x/other')]), "another repo's #90 worker does not count"
+state = {}
+assert run(100000, workers=[worker('/x/proj')]) == []
+state = {}
+assert run(100000, workers=[worker('/x/unknown')]) == [], 'a worker of unknown repo counts, so no false flag'
 assert run(100000, prs=None) == [], 'unreadable PRs are not idle'
 assert run(100000, prs=[{'title': 't', 'body': 'Refs #90', 'headRefName': 'x'}]) == []
 state = {}

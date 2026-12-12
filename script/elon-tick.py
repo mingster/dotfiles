@@ -755,6 +755,25 @@ def check_queues(snap):
     return out
 
 
+def repo_numbers(snap, repo):
+    """Issue numbers live workers of this repo are on. A worker in another repo's checkout does not count."""
+    name = repo.split('/')[-1]
+    nums = set()
+    for w in snap['workers']:
+        if '_unreadable_host' in w or not worker_live(w):
+            continue
+        task = snap['tasks'].get(w.get('taskId')) or {}
+        wrepo, found = worker_numbers(w, task)
+        # Outside ~/orca/workspaces the checkout folder names the repo. No workspace at all stays unknown.
+        wrepo = wrepo or str(w.get('workspace') or '').rstrip('/').rsplit('/', 1)[-1].split('::')[-1]
+        if wrepo not in ('', name):
+            continue
+        # A slice brief names its parent on a later Refs line, which brief_refs leaves out on purpose.
+        nums |= found | {int(n) for line in (task.get('spec') or '').splitlines() if re.match(r'\s*Refs\b', line)
+                         for r, n in REF_RE.findall(line) if r in ('', repo)}
+    return nums
+
+
 def check_tracking(snap):
     """W4: a tracking epic with no live worker and no open PR on it or its slices (#2434)."""
     for key in ('workers', 'tasks'):
@@ -764,23 +783,15 @@ def check_tracking(snap):
         fw = fleet_watch()
     except Unreadable as e:
         return not_checked('W4', e)
-    pairs = live_numbers(snap)
-    # A slice brief names its parent on a later Refs line, which brief_refs leaves out on purpose.
-    for w in snap['workers']:
-        if '_unreadable_host' not in w and worker_live(w):
-            task = snap['tasks'].get(w.get('taskId')) or {}
-            name = worker_numbers(w, task)[0]
-            pairs |= {(name, int(n)) for line in (task.get('spec') or '').splitlines()
-                      if re.match(r'\s*Refs\b', line) for _, n in REF_RE.findall(line)}
     out = []
     for repo, entry in snap['repos'].items():
         if isinstance(entry['issues'], Unreadable) or isinstance(entry['prs'], Unreadable):
             out += not_checked('W4', '%s issue or PR list unreadable' % repo)
             continue
         name = repo.split('/')[-1]
-        live = lambda n, name=name: (name, n) in pairs or ('', n) in pairs
+        busy = repo_numbers(snap, repo)
         out += ['[W4] %s' % fw.idle_tracking_epic_line(repo, n)
-                for n in fw.idle_tracking_epics(entry['issues'], entry['prs'], live)]
+                for n in fw.idle_tracking_epics(entry['issues'], entry['prs'], busy.__contains__)]
     return out
 
 
