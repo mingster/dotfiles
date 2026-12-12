@@ -1,0 +1,1 @@
+- The Claude status line no longer shows live workers per fleet host. `script/fleet-workers.py` still prints the counts on demand.
