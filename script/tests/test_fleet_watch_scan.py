@@ -610,7 +610,7 @@ class IssueScanPass(unittest.TestCase):
         '## Acceptance\n'
         '- [ ] prove it\n\n'
         '## Out of scope\n'
-        'other files\n\n## Allowed files\n- script/foo.sh\n\nGrill approved: fixture\n\n'
+        'other files\n\n## Allowed files\n- src/foo.sh\n\nGrill approved: fixture\n\n'
         '## Verify\n'
         'bash script/checks-local.sh\n\n'
         '## Finish\n'
@@ -678,7 +678,7 @@ class IssueScanPass(unittest.TestCase):
             '**Done condition:** command output\n\n'
             '**Out of scope:**\n'
             '- other files\n'
-            '**Allowed files:** script/x.sh\n'
+            '**Allowed files:** src/x.sh\n'
             'Grill approved: fixture\n'
         )
         state = {}
@@ -696,7 +696,7 @@ class IssueScanPass(unittest.TestCase):
         row = issue(22, ['ready-for-agent'], 'original report, no criteria')
         row['comments'] = [
             {'body': 'old\n**Acceptance criteria:**\n- [ ] old item\n**Out of scope:**\n- x'},
-            {'body': '## Agent Brief\n**Acceptance criteria:**\n- [ ] new item\n**Out of scope:**\n- y\n**Allowed files:** script/x.sh\nGrill approved: fixture'},
+            {'body': '## Agent Brief\n**Acceptance criteria:**\n- [ ] new item\n**Out of scope:**\n- y\n**Allowed files:** src/x.sh\nGrill approved: fixture'},
         ]
         _, _, starts, _ = self.run_pass({}, {REPO: [row]})
         self.assertEqual(len(starts), 1)
@@ -1185,7 +1185,7 @@ class IssueScanPass(unittest.TestCase):
 
 class IssueScanAgySignin(unittest.TestCase):
     """1966: remote placement asks usable(agent, host) and skips a host signed out of agy."""
-    BRIEF = ('Refs owner/app#9\n\n## Acceptance\n- [ ] prove it\n\n## Out of scope\nother files\n\n## Allowed files\n- script/foo.sh\n\nGrill approved: fixture\n\n'
+    BRIEF = ('Refs owner/app#9\n\n## Acceptance\n- [ ] prove it\n\n## Out of scope\nother files\n\n## Allowed files\n- src/foo.sh\n\nGrill approved: fixture\n\n'
              '## Verify\nbash script/checks-local.sh\n\n## Finish\nSelf-review, run orca worktree set '
              '--worktree active --workspace-status in-review, then worker_done.\n')
 

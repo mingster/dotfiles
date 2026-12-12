@@ -7,7 +7,7 @@
 #   worker-startup.sh --close-after-fails --repo owner/name --pr N --comment-file FILE
 #   worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV]
 #         [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER]
-#         [--allow-delivered REASON] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON]
+#         [--allow-delivered REASON] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON]
 #         (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF])
 # One start per "<repo>#<issue>|<role>" at a time: an atomic mkdir lock under WORKER_STARTUP_LOCK_DIR
 # (default ~/.local/state/agent-team/startup-locks) is taken before any other check and released as soon as Orca returns the
@@ -681,7 +681,7 @@ with_refs_line() { # <spec_file> <title>
 }
 
 usage_run() {
-  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV [--force-host REASON]] [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON]" >&2
+  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV [--force-host REASON]] [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON]" >&2
   echo "          (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF])" >&2
   echo "       worker-startup.sh --run ID --task ID --retry-of DISPATCH_ID --worktree SELECTOR --agent NAME --from HANDLE [--model ID]" >&2
   exit 2
@@ -1433,6 +1433,37 @@ refuse_after_two_fails() { # <spec_file> <title>
   exit 2
 }
 
+# A builder never starts on a size:L issue (#2434): it is sliced first. --allow-large REASON overrides. A slice named
+# "#<n> L<k>" (title or first heading), a rework or verify brief, and a fleet-watch head-checks fix are not refused.
+# A missing gh or a failed lookup lets the start go on.
+refuse_large_issue() { # <spec_file> <title> <allow_reason> [<repo_sel> <worktree>]
+  local spec_file=$1 title=$2 allow=$3 start_repo=${4:-} start_wt=${5:-} role kind ref repo num labels btype
+  role=$(role_from_title "$title")
+  case "$role" in fullstack-dev*|builder) ;; *) return 0 ;; esac
+  kind=$(role_class "$role") || return 0
+  [ "$kind" = builder ] || return 0
+  btype=$(sed -n 's/^Type:[[:space:]]*//p' "$spec_file" | head -1)
+  case "$btype" in rework|verify) return 0 ;; esac
+  ! grep -qE '^Grill approved:[[:space:]]*fleet-watch head-checks fix' "$spec_file" || return 0
+  ! { printf '%s\n' "$title"; grep -m1 '^# ' "$spec_file" || true; } | grep -qE '#[0-9]+ L[0-9]+' || return 0
+  ref=$(started_issue_ref "$spec_file" "$title")
+  [ -n "$ref" ] || return 0
+  command -v gh >/dev/null 2>&1 || return 0
+  num=${ref##*#}
+  repo=${ref%%#*}
+  [ -n "$repo" ] || repo=$(start_repo_slug "$start_repo" "$start_wt")
+  if ! labels=$(gh issue view "$num" ${repo:+-R "$repo"} --json labels --jq '.labels[].name' 2>/dev/null); then
+    echo "worker-startup: size check skipped: could not read the labels of $ref" >&2
+    return 0
+  fi
+  grep -qx 'size:L' <<<"$labels" || return 0
+  if [ -n "$allow" ]; then
+    echo "worker-startup: --allow-large: $ref is size:L ($allow)" >&2
+    return 0
+  fi
+  die "refused: $ref is size:L; slice it (needs-triage for architect-pm, or tracking with child issues), or pass --allow-large REASON"
+}
+
 # A complex builder start (#1396): a fullstack-dev-strong title, or a started issue (started_issue_ref) labelled size:L.
 # Best effort: a missing gh or a failed lookup counts as not complex.
 builder_is_complex() { # <role> <spec_file> <title>
@@ -1789,10 +1820,10 @@ run_mode() {
   local run='' spec='' title='' agent='' model='' environment='' from=${ORCA_TERMINAL_HANDLE:-}
   local wt='' worktree_sel='' name='' repo='' base='' task='' retry_of='' route_override='' sensitive='' start_out=''
   local bounded='' no_ui='' avoid_family='' avoid_provider='' tier=''
-  local explicit_on=0 force_host='' on_raw='' allow_delivered='' allow_overlap='' skip_dotfiles='' force_over_cap=''
+  local explicit_on=0 force_host='' on_raw='' allow_delivered='' allow_overlap='' skip_dotfiles='' force_over_cap='' allow_large=''
   while [ $# -gt 0 ]; do
     case "$1" in
-      --run|--spec|--title|--agent|--model|--from|--on|--worktree-path|--worktree|--name|--repo|--base-branch|--task|--retry-of|--route-override|--force-host|--allow-delivered|--allow-overlap|--skip-dotfiles-first|--force-over-cap|--avoid-family|--avoid-provider|--tier)
+      --run|--spec|--title|--agent|--model|--from|--on|--worktree-path|--worktree|--name|--repo|--base-branch|--task|--retry-of|--route-override|--force-host|--allow-delivered|--allow-overlap|--skip-dotfiles-first|--force-over-cap|--allow-large|--avoid-family|--avoid-provider|--tier)
         [ $# -ge 2 ] || usage_run
         case "$1" in
           --run) run=$2 ;;
@@ -1814,6 +1845,7 @@ run_mode() {
           --allow-overlap) allow_overlap=$2; [ -n "$allow_overlap" ] || die "allow-overlap needs a reason" ;;
           --allow-delivered) allow_delivered=$2; [ -n "$allow_delivered" ] || die "allow-delivered needs a reason" ;;
           --skip-dotfiles-first) skip_dotfiles=$2; [ -n "$skip_dotfiles" ] || die "skip-dotfiles-first needs a reason" ;;
+          --allow-large) allow_large=$2; [ -n "$allow_large" ] || die "allow-large needs a reason" ;;
           --force-over-cap) force_over_cap=$2; [ -n "$force_over_cap" ] || die "force-over-cap needs a reason" ;;
           --avoid-family) avoid_family=$2 ;;
           --avoid-provider) avoid_provider=$2 ;;
@@ -1895,6 +1927,7 @@ run_mode() {
   refuse_live_duplicate "$spec" "$title" "$run" "$allow_overlap"
   refuse_over_max_workers "$title" "$force_over_cap"
   refuse_after_two_fails "$spec" "$title"
+  refuse_large_issue "$spec" "$title" "$allow_large" "$repo" "$wt"
   run_label_gate
   refuse_before_dotfiles "$spec" "$title" "$skip_dotfiles"
   claim_repo_sel=$repo # the caller's own selector, before a remote placement rewrites it (#1778)

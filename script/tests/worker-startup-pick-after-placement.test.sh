@@ -95,7 +95,7 @@ Grill approved: owner "go" 2026-12-06
 Unrelated files.
 
 ## Allowed files
-- script/example.sh
+- src/example.sh
 
 ## Verify
 Run bash script/checks-local.sh.

@@ -350,7 +350,7 @@ Grill approved: owner "go" 2026-12-02
 - [ ] Do the task.
 
 ## Allowed files
-- script/example.sh
+- src/example.sh
 
 ## Out of scope
 Unrelated files.
@@ -412,7 +412,7 @@ Grill approved: owner "go" 2026-12-02
 - [ ] Do the task.
 
 ## Allowed files
-- script/example.sh
+- src/example.sh
 
 ## Out of scope
 Unrelated files.

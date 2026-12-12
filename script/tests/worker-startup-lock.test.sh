@@ -48,7 +48,7 @@ printf '{"hosts":[],"repos":["%s"]}' "$tmp/wt" >"$tmp/cfg.json"
 git init -q -b main "$tmp/origin"
 git -C "$tmp/origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
 git clone -q "$tmp/origin" "$tmp/wt"
-printf 'Refs #7\n\nGrill approved: owner "go" 2026-12-02\n\n## Acceptance\n- done\n\n## Allowed files\n- script/example.sh\n\n## Out of scope\n- none\n\n## Verify\n`bash script/checks-local.sh`\n' >"$tmp/brief.md"
+printf 'Refs #7\n\nGrill approved: owner "go" 2026-12-02\n\n## Acceptance\n- done\n\n## Allowed files\n- src/example.sh\n\n## Out of scope\n- none\n\n## Verify\n`bash script/checks-local.sh`\n' >"$tmp/brief.md"
 
 start() { # <log name> [title]: runs one start in the foreground, returns its exit code
   ORCA_CLI_COMMAND="$tmp/orca" ORCA_LOG="$tmp/orca.log" WT_PATH="$tmp/wt" USAGE_GATE_CLI="$tmp/gate.py" \

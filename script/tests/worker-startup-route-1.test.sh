@@ -192,11 +192,11 @@ PICK_STUB_MODE=sonnet route_run "#7880|fullstack-dev" claude claude-sonnet-5-5-m
 grep -q -- 'pr list -R acme/dots' "$GH_STUB_LOG" && ok || bad "the delivered check should use the worktree's repo ($(cat "$GH_STUB_LOG"))"
 # A builder start whose Allowed files overlap other work is refused unless --allow-overlap REASON (#1678).
 overlap_cli="$tmp/overlap-cli.sh"
-printf '#!/usr/bin/env bash\necho "overlap: script/a.sh is also in open PR #5" >&2\necho "check-issue-overlap: overlap found. Bundle the overlapping work into one issue, or wait for the other to merge." >&2\nexit 1\n' >"$overlap_cli"
+printf '#!/usr/bin/env bash\necho "overlap: src/a.sh is also in open PR #5" >&2\necho "check-issue-overlap: overlap found. Bundle the overlapping work into one issue, or wait for the other to merge." >&2\nexit 1\n' >"$overlap_cli"
 printf 'Refs acme/app#7880\n\n# fullstack-dev - issue 7880\n\n%s\n' "$spec_saved" >"$spec_file"
 ISSUE_OVERLAP_CLI="$overlap_cli" PICK_STUB_MODE=sonnet route_run "#7880|fullstack-dev" claude claude-sonnet-5-5-medium --allow-delivered "slice"
 [ "$route_ec" -ne 0 ] && ok || bad "an overlapping builder start should be refused (ec=$route_ec)"
-grep -q 'overlap: script/a.sh' "$tmp/route.err" && grep -q 'allow-overlap REASON' "$tmp/route.err" && grep -Fq 'worker-startup: refused: ' "$tmp/route.err" && ok || bad "refusal should print the overlap and the override ($(cat "$tmp/route.err"))"
+grep -q 'overlap: src/a.sh' "$tmp/route.err" && grep -q 'allow-overlap REASON' "$tmp/route.err" && grep -Fq 'worker-startup: refused: ' "$tmp/route.err" && ok || bad "refusal should print the overlap and the override ($(cat "$tmp/route.err"))"
 ISSUE_OVERLAP_CLI="$overlap_cli" PICK_STUB_MODE=sonnet route_run "#7880|fullstack-dev" claude claude-sonnet-5-5-medium --allow-delivered "slice" --allow-overlap "same file, rebased"
 [ "$route_ec" = 0 ] && ok || bad "--allow-overlap should start anyway (ec=$route_ec) $(cat "$tmp/route.err")"
 grep -q 'allow-overlap.*same file, rebased' "$tmp/route.err" && ok || bad "the overlap reason should be logged ($(cat "$tmp/route.err"))"
@@ -205,7 +205,7 @@ grep -Fq 'worker-startup: warning: --allow-overlap: ' "$tmp/route.err" && ! grep
 # The overlap check also runs when the brief has no Refs line and the title names the issue.
 printf '# fullstack-dev - issue 7880\n\n%s\n' "$spec_saved" >"$spec_file"
 ISSUE_OVERLAP_CLI="$overlap_cli" PICK_STUB_MODE=sonnet route_run "#7880|fullstack-dev" claude claude-sonnet-5-5-medium --allow-delivered "slice"
-[ "$route_ec" -ne 0 ] && grep -q 'overlap: script/a.sh' "$tmp/route.err" && ok || bad "a brief with no Refs line should still be checked from the title (ec=$route_ec)"
+[ "$route_ec" -ne 0 ] && grep -q 'overlap: src/a.sh' "$tmp/route.err" && ok || bad "a brief with no Refs line should still be checked from the title (ec=$route_ec)"
 # fleet-watch issue scan default title "builder - #<n>" is a builder too.
 printf 'Refs acme/app#7880\n\n# builder - #7880\n\n%s\n' "$spec_saved" >"$spec_file"
 PICK_STUB_MODE=sonnet route_run "#7880|builder" claude claude-sonnet-5-5-medium
@@ -303,18 +303,39 @@ rm -f "$route_state/route-override.log"
 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-strong" claude sonnet --route-override "opus is slow today"
 [ "$route_ec" = 0 ] && ok || bad "route override lets a strong start run on sonnet (ec=$route_ec) $(cat "$tmp/route.err")"
 grep -Fq 'opus is slow today' "$route_state/route-override.log" && ok || bad "strong route override should log the reason"
-GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet --allow-large test
 [ "$route_ec" -ne 0 ] && ok || bad "a size:L issue on sonnet should be refused while opus is allowed (ec=$route_ec)"
 grep -Fq 'issue view 7900 -R acme/app' "$GH_STUB_LOG" && ok || bad "size check should read the Refs issue ($(cat "$GH_STUB_LOG"))"
-GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-opus-5-5-high
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-opus-5-5-high --allow-large test
 [ "$route_ec" = 0 ] && ok || bad "a size:L issue on an opus model id should start (ec=$route_ec) $(cat "$tmp/route.err")"
-GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-small" claude haiku
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-small" claude haiku --allow-large test
 [ "$route_ec" -ne 0 ] && ok || bad "a size:L issue on a Light start should be refused (ec=$route_ec)"
 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet
 [ "$route_ec" = 0 ] && ok || bad "a simple issue keeps sonnet (ec=$route_ec) $(cat "$tmp/route.err")"
 grep -Eq ' strong( |$)' "$tmp/pick-stub.log" && bad "a simple issue must not ask for the Strong pick" || ok
 GH_STUB_FAIL=1 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet
 [ "$route_ec" = 0 ] && ok || bad "a failed size lookup must not block the start (ec=$route_ec) $(cat "$tmp/route.err")"
+
+# 2434: a builder never starts on a size:L issue without --allow-large; rework, a named slice and other sizes start.
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-opus-5-5-high
+[ "$route_ec" -ne 0 ] && ok || bad "a size:L builder start should be refused (ec=$route_ec)"
+grep -Fq 'refused: acme/app#7900 is size:L' "$tmp/route.err" && ok || bad "size:L refusal should say why ($(cat "$tmp/route.err"))"
+grep -q 'worker-start' "$tmp/orca-route.log" && bad "a refused size:L start must not reach worker-start" || ok
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-opus-5-5-high --allow-large "owner asked"
+[ "$route_ec" = 0 ] && ok || bad "--allow-large starts a size:L issue (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -Fq 'is size:L (owner asked)' "$tmp/route.err" && ok || bad "--allow-large should log its reason ($(cat "$tmp/route.err"))"
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-opus-5-5-high --allow-large ""
+[ "$route_ec" -ne 0 ] && ok || bad "--allow-large needs a reason (ec=$route_ec)"
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev|L2" claude claude-opus-5-5-high
+grep -Fq 'is size:L' "$tmp/route.err" && ok || bad "a title suffix alone is not a slice ($(cat "$tmp/route.err"))"
+slice_spec=$(cat "$spec_file")
+printf 'Refs acme/app#7900\n\n# #7900 L2: one slice\n\n%s\n' "$slice_spec" >"$spec_file"
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-opus-5-5-high
+[ "$route_ec" = 0 ] && ok || bad "a named slice of a size:L issue starts (ec=$route_ec) $(cat "$tmp/route.err")"
+printf 'Type: rework\n%s\n' "$slice_spec" >"$spec_file"
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-opus-5-5-high
+grep -Fq 'refused: acme/app#7900 is size:L' "$tmp/route.err" && bad "a rework on a size:L issue is not refused" || ok
+printf '%s\n' "$slice_spec" >"$spec_file"
 
 # A handoff line has no --from: the coordinator's own handle is the sender (#1192).
 : >"$tmp/orca-route.log"

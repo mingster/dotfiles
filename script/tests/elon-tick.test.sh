@@ -605,6 +605,80 @@ expect 'H1 no report' '[H1] NOT CHECKED: fleet-watch wrote no heavy job report'
 reset; fw_end 1200
 expect 'H1 stale fleet-watch' '[H1] NOT CHECKED: fleet-watch finished no recent pass'
 
+# 2434: an open tracking epic with no live worker and no open PR on it or a slice is flagged (W4).
+epic() { # <epic labels json> [extra issues json]
+  echo "[{\"number\":40,\"title\":\"bug\",\"body\":\"\",\"labels\":[]},{\"number\":90,\"title\":\"epic\",\"body\":\"\",\"labels\":[$1]}${2:+,$2}]" \
+    > "$FX/gh-issue-o_proj.json"
+}
+idle='[W4] tracking epic o/proj#90 has no active slice; audit remaining slices or close'
+reset; epic '{"name":"tracking"}'
+expect 'W4 idle tracking epic' "$idle"
+for held in deferred blocked; do
+  reset; epic "{\"name\":\"tracking\"},{\"name\":\"$held\"}"; tick
+  [[ $out == "OK nothing to do" ]] || fail "W4 a $held tracking epic is quiet"
+  tests=$((tests + 1))
+done
+# Slice #40 names the epic; it has the live worker and the open PR of the healthy fixture.
+reset; echo '[{"number":40,"title":"bug","body":"Part of #90","labels":[]},{"number":90,"title":"epic","body":"","labels":[{"name":"tracking"}]}]' \
+  > "$FX/gh-issue-o_proj.json"; tick
+[[ $out == "OK nothing to do" ]] || fail 'W4 a slice with a live worker and an open PR keeps the epic quiet'
+tests=$((tests + 1))
+reset; epic '{"name":"tracking"}'
+echo '{"ok":true,"result":{"tasks":[{"id":"t1","task_title":"#40|fullstack-dev","spec":"Refs o/proj#40\nRefs o/proj#90\nRole: fullstack-dev"}]}}' > "$FX/tasks-full.json"; tick
+[[ $out == "OK nothing to do" ]] || fail 'W4 a live worker whose brief refs the epic keeps it quiet'
+tests=$((tests + 1))
+reset; epic '{"name":"tracking"}'; touch "$FX/gh-pr-o_proj.json.fail"
+expect 'W4 unreadable PR list is not OK' '[W4] NOT CHECKED: o/proj issue or PR list unreadable'
+[[ $out != *"$idle"* ]] || fail 'W4 an unreadable list never reads as idle'
+
+# 2434: fleet-watch side: tracking is never eligible, the digest pass, and the size:L label reaching the body lint.
+out=$(FLEET_WATCH_LOG_PATH="$work/fw-2434.log" python3 - "$root/script/fleet-watch.py" <<'PY' 2>&1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location('fleet_watch', sys.argv[1])
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+def issue(n, *labels, body='## Acceptance\n- x'):
+    return {'number': n, 'body': body, 'labels': [{'name': x} for x in labels]}
+assert fw.issue_scan_eligible(issue(1, 'ready-for-agent'))
+assert not fw.issue_scan_eligible(issue(1, 'ready-for-agent', 'tracking'))
+
+config = {'issue_scan': {'repos': ['o/proj']}}
+epic = issue(90, 'tracking', body='')
+listing = lambda rows: (lambda _repo: rows)
+state = {}
+def run(now, issues=[epic], prs=[], workers=()):
+    return fw.tracking_epic_pass(config, state, now, list(workers), list_issues=listing(issues), list_prs=listing(prs))
+assert run(100000) == ['tracking epic o/proj#90 has no active slice; audit remaining slices or close']
+assert run(100060) == [], 'throttled'
+assert run(100000 + fw.TRACKING_CHECK_SECONDS)
+state = {}
+assert run(100000, issues=None) == [] and not state.get('tracking_epic_checked'), 'unreadable issues retry next pass'
+assert run(100000, prs=None) == [], 'unreadable PRs are not idle'
+assert run(100000, prs=[{'title': 't', 'body': 'Refs #90', 'headRefName': 'x'}]) == []
+state = {}
+child = issue(41, body='Parent: #90')
+assert run(100000, issues=[epic, child], prs=[{'title': 't', 'body': '', 'headRefName': 'me/issue-41'}]) == []
+state = {}
+assert run(100000, issues=[issue(9, 'tracking', body='')], prs=[{'title': 't', 'body': 'Closes #90', 'headRefName': 'x'}]), '#90 is not #9'
+
+calls = []
+def lint(body, labels=()):
+    calls.append(set(labels))
+    return ('fail', ['size:L slicing']) if 'size:L' in labels else ('clean', [])
+state, posted = {}, []
+row = issue(5, 'ready-for-agent')
+act = lambda cmd: posted.append(cmd) or 0
+assert fw.settle_body_lint(state, 1, 'o/proj', row, act, lint).verdict == 'clean'
+row['labels'].append({'name': 'size:L'})
+out = fw.settle_body_lint(state, 2, 'o/proj', row, act, lint)
+assert out.verdict == 'fail' and len(calls) == 2 and posted, 'a new size:L label relints the same body'
+assert fw.lint_issue_body('## Acceptance\n- x\n', labels=['ready-for-agent', 'size:L'])[1].count(
+    'size:L slicing (size:L cannot be ready-for-agent; use needs-triage for architect-pm to slice it, or tracking)') == 1
+print('fleet-watch 2434 ok')
+PY
+) || fail "2434 fleet-watch checks"
+[[ $out == *'fleet-watch 2434 ok'* ]] || fail "2434 fleet-watch checks"
+tests=$((tests + 1))
 # The mistakes table: both copies identical, every row names a check id that elon-tick prints and this file tests.
 out=$(diff "$root/docs/agents/elon-mistakes.md" "$root/templates/agent-team/docs/agents/elon-mistakes.md" 2>&1) \
   || fail 'docs and template elon-mistakes.md differ'

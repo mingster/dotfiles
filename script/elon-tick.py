@@ -755,6 +755,35 @@ def check_queues(snap):
     return out
 
 
+def check_tracking(snap):
+    """W4: a tracking epic with no live worker and no open PR on it or its slices (#2434)."""
+    for key in ('workers', 'tasks'):
+        if isinstance(snap[key], Unreadable):
+            return not_checked('W4', snap[key])
+    try:
+        fw = fleet_watch()
+    except Unreadable as e:
+        return not_checked('W4', e)
+    pairs = live_numbers(snap)
+    # A slice brief names its parent on a later Refs line, which brief_refs leaves out on purpose.
+    for w in snap['workers']:
+        if '_unreadable_host' not in w and worker_live(w):
+            task = snap['tasks'].get(w.get('taskId')) or {}
+            name = worker_numbers(w, task)[0]
+            pairs |= {(name, int(n)) for line in (task.get('spec') or '').splitlines()
+                      if re.match(r'\s*Refs\b', line) for _, n in REF_RE.findall(line)}
+    out = []
+    for repo, entry in snap['repos'].items():
+        if isinstance(entry['issues'], Unreadable) or isinstance(entry['prs'], Unreadable):
+            out += not_checked('W4', '%s issue or PR list unreadable' % repo)
+            continue
+        name = repo.split('/')[-1]
+        live = lambda n, name=name: (name, n) in pairs or ('', n) in pairs
+        out += ['[W4] %s' % fw.idle_tracking_epic_line(repo, n)
+                for n in fw.idle_tracking_epics(entry['issues'], entry['prs'], live)]
+    return out
+
+
 def check_asks(snap):
     """W5: worker questions and escalations nobody answered for 15 minutes (fleet-watch state, open_asks)."""
     if isinstance(snap['state'], Unreadable):
@@ -849,7 +878,7 @@ def check_heavy(snap):
 
 
 CHECKS = (check_fleet_watch, check_m6, check_watch, check_asks, check_m1, check_m2, check_m7, check_m5,
-          check_m4, check_m8, check_m3, check_heavy, check_supply, check_queues)
+          check_m4, check_m8, check_m3, check_heavy, check_supply, check_queues, check_tracking)
 
 
 def main(argv):

@@ -5669,6 +5669,63 @@ def issue_scan_eligible(issue):
     return any(issue_scan_has_acceptance(text) for text in texts)
 
 
+def idle_tracking_epics(issues, prs, live):
+    """Numbers of open `tracking` epics (not deferred, not blocked) with no active slice (#2434).
+
+    A slice is the epic or an open issue whose body names it. An epic is active when live(number) is true for
+    a slice, or an open PR names a slice in its title, body or branch. issues and prs are one repo's open rows."""
+    idle = []
+    for epic in issues:
+        labels = _issue_label_names(epic)
+        if 'tracking' not in labels or labels & {'deferred', 'blocked'}:
+            continue
+        number = epic['number']
+        mention = re.compile(r'#%d(?!\d)' % number)
+        slices = {number} | {i['number'] for i in issues
+                             if mention.search(i.get('body') or '') and 'tracking' not in _issue_label_names(i)}
+        ref = re.compile(r'#(?:%s)(?!\d)' % '|'.join(map(str, slices)))
+        branch = re.compile(r'(?<!\d)(?:%s)(?!\d)' % '|'.join(map(str, slices)))
+        if any(ref.search('%s\n%s' % (pr.get('title') or '', pr.get('body') or ''))
+               or branch.search(pr.get('headRefName') or '') for pr in prs):
+            continue
+        if not any(live(n) for n in slices):
+            idle.append(number)
+    return sorted(idle)
+
+
+def idle_tracking_epic_line(repo, number):
+    return ('tracking epic %s#%d has no active slice; audit remaining slices or close' % (repo, number))
+
+
+TRACKING_CHECK_SECONDS = 6 * 60 * 60
+
+
+def fetch_open_issue_rows(repo, run=subprocess.run):
+    command = ['gh', 'issue', 'list', '--repo', repo, '--state', 'open', '--limit', '1000', '--json', 'number,body,labels']
+    try:
+        return json.loads(run(command, capture_output=True, text=True, timeout=30, check=True).stdout)
+    except (subprocess.SubprocessError, OSError, ValueError, UnicodeDecodeError):
+        return None
+
+
+def tracking_epic_pass(config, state, now, workers, list_issues=fetch_open_issue_rows, list_prs=None):
+    """Digest lines for idle tracking epics, at most once per TRACKING_CHECK_SECONDS per repo. Read only."""
+    notices = []
+    checked = state.setdefault('tracking_epic_checked', {})
+    for repo in (config.get('issue_scan') or {}).get('repos') or []:
+        if now - float(checked.get(repo) or 0) < TRACKING_CHECK_SECONDS:
+            continue
+        issues = list_issues(repo)
+        prs = (list_prs or fetch_open_prs)(repo)
+        if not isinstance(issues, list) or not isinstance(prs, list):
+            continue  # unreadable is not idle; the next pass asks again
+        checked[repo] = now
+        for number in idle_tracking_epics(issues, prs, lambda n: issue_has_live_dispatch(workers, n)):
+            line = idle_tracking_epic_line(repo, number)
+            notices.append(Relisted(line, 'tracking:%s#%d' % (repo, number)))
+    return notices
+
+
 def open_pr_for_issue(prs, number):
     """The open PR that closes or refs issue ``number`` or has the number in its branch name, else None."""
     ref = re.compile(r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)\s*:?\s+(?:[\w.-]+/[\w.-]+)?#%d(?!\d)' % number, re.I)
@@ -6545,7 +6602,7 @@ def brief_lint_missing(spec_path, run=subprocess.run):
     return missing or [out or 'brief-lint failed']
 
 
-def lint_issue_body(body, run=subprocess.run):
+def lint_issue_body(body, run=subprocess.run, labels=()):
     """brief-lint.sh --issue-body on the issue body alone (#2310).
 
     Returns ('clean', []), ('fail', parts) or ('tool_error', []). Exit 0 is clean, exit 1 is fail with the
@@ -6558,7 +6615,8 @@ def lint_issue_body(body, run=subprocess.run):
     except OSError:
         return 'tool_error', []
     try:
-        proc = run(['bash', _brief_lint_script(), '--issue-body', path],
+        label_args = ['--labels', ','.join(sorted(n for n in labels if n))] if labels else []
+        proc = run(['bash', _brief_lint_script(), '--issue-body', *label_args, path],
                    capture_output=True, text=True, timeout=30, check=False)
     except (subprocess.SubprocessError, OSError, UnicodeDecodeError):
         return 'tool_error', []
@@ -6595,15 +6653,19 @@ def settle_body_lint(state, now, repo, row, act, lint):
         return BodyLint('closed', [], None)
     body = row.get('body') or ''
     body_hash = hashlib.sha256(body.encode('utf-8')).hexdigest()
+    # Only size:L + ready-for-agent makes the labels matter (#2434), so only then do they change the cache key.
+    labels = _issue_label_names(row)
+    large = {'size:L', 'ready-for-agent'} <= labels
+    cache_hash = body_hash + (':size:L' if large else '')
     cached = cache.get(key)
-    if cached and cached.get('hash') == body_hash:
+    if cached and cached.get('hash') == cache_hash:
         verdict, parts = cached.get('verdict'), list(cached.get('parts') or [])
         cached['at'] = now
     else:
-        verdict, parts = lint(body)
+        verdict, parts = lint(body, labels=labels) if large else lint(body)
         if verdict == 'tool_error':
             return BodyLint('tool_error', [], 'brief_lint_tool_failed')
-        cache[key] = {'hash': body_hash, 'verdict': verdict, 'parts': list(parts), 'at': now}
+        cache[key] = {'hash': cache_hash, 'verdict': verdict, 'parts': list(parts), 'at': now}
     if verdict == 'clean':
         fixes.pop(key, None)
         return BodyLint('clean', [], None)
@@ -14348,6 +14410,14 @@ def _main():
     ), ([], []))
     notices += scan_extra
     if inventory_ok:
+        def tracking_epics():
+            try:
+                return tracking_epic_pass(config, state, now, workers)
+            except Exception as error:
+                print('fleet-watch: tracking epic check skipped: %s' % (repr(error),), file=sys.stderr)
+                return []
+
+        notices += run_phase('tracking_epics', tracking_epics, [])
         open_prs_cache = {}
 
         def handoff_pr(repo, number):
