@@ -1513,6 +1513,45 @@ set -e
 [ "$ec_bare" = 0 ] && ok || bad "bare repo id start exits 0 ($ec_bare) $(cat "$tmp/bare-id.err")"
 grep 'worktree create' "$tmp/orca-bare-id.log" | grep -q -- "--repo id:$bare_uuid" && ok \
   || bad "bare repo id becomes id:<uuid>, not path: ($(grep 'worktree create' "$tmp/orca-bare-id.log"))"
+# 2474: a short hex id that is not a folder is refused before placement and starts nothing.
+short_hex=c4009797
+: >"$tmp/orca-short-id.log"
+set +e
+unset -f python3 2>/dev/null || true
+env -u BASH_ENV \
+  PATH="$run_path" ORCA_CLI_COMMAND="$orca_stub" ORCA_STUB_LOG="$tmp/orca-short-id.log" \
+  FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+  FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" FLEET_LOAD_SCRIPT="$tmp/load-all-over.sh" \
+  bash --noprofile --norc "$script" --run run_short_id --spec "$spec_file" --title "#1|fullstack-dev" --agent claude --model claude-sonnet-5-5-medium \
+  --from term_coord --name n_short --repo "$short_hex" 2>"$tmp/short-id.err"
+ec_short=$?
+set -e
+[ "$ec_short" = 2 ] && ok || bad "short repo id exits 2 ($ec_short) $(cat "$tmp/short-id.err")"
+grep -qx "worker-startup: --repo $short_hex looks like a short repo id; pass the full id (orca repo list) or a folder path" "$tmp/short-id.err" \
+  && ok || bad "short repo id message ($(cat "$tmp/short-id.err"))"
+[ ! -s "$tmp/orca-short-id.log" ] && ok || bad "short repo id must not start ($(cat "$tmp/orca-short-id.log"))"
+grep -q 'worker-placement:' "$tmp/short-id.err" && bad "short repo id must not place ($(cat "$tmp/short-id.err"))" || ok
+# 2474: a folder whose name is a short hex id still starts as path: (the folder check wins).
+mkdir -p "$tmp/hexcwd/$short_hex"
+: >"$tmp/orca-short-dir.log"
+set +e
+unset -f python3 2>/dev/null || true
+(
+  cd "$tmp/hexcwd"
+  env -u BASH_ENV \
+    PATH="$run_path" ORCA_CLI_COMMAND="$orca_stub" ORCA_STUB_LOG="$tmp/orca-short-dir.log" \
+    FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+    FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" FLEET_LOAD_SCRIPT="$tmp/load-all-over.sh" \
+    bash --noprofile --norc "$script" --run run_short_dir --spec "$spec_file" --title "#1|fullstack-dev" --agent claude --model claude-sonnet-5-5-medium \
+    --from term_coord --on thishost --force-host chrome-dev --name n_shortdir --repo "$short_hex" 2>"$tmp/short-dir.err"
+)
+ec_shortdir=$?
+set -e
+[ "$ec_shortdir" = 0 ] && ok || bad "short hex folder starts ($ec_shortdir) $(cat "$tmp/short-dir.err")"
+short_dir_create=$(grep 'worktree create' "$tmp/orca-short-dir.log" || true)
+grep -q -- '--repo path:' <<<"$short_dir_create" && grep -q "$short_hex" <<<"$short_dir_create" && ok \
+  || bad "short hex folder starts as path: ($short_dir_create)"
+grep -q -- "--repo id:$short_hex" <<<"$short_dir_create" && bad "short hex folder must not become an id ($short_dir_create)" || ok
 : >"$tmp/orca-own-host-case.log"
 set +e
 env -u BASH_ENV \
