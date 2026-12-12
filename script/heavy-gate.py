@@ -1065,7 +1065,7 @@ def running(pid):
         state = subprocess.run(['ps', '-p', str(pid), '-o', 'stat='], capture_output=True, text=True, timeout=10).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return True
-    return bool(state) and not state.startswith('Z')
+    return not state.startswith('Z')  # no answer from ps is not proof the process is gone
 
 
 def release_grace():
@@ -1122,13 +1122,22 @@ def release(args):
         status = 1
     jobs = root / 'jobs'
     lines = []
-    for record in sorted(jobs.glob('*')) if jobs.is_dir() else []:
-        if record.name.startswith('.'):
-            continue
+    try:
+        names = sorted(os.listdir(jobs))  # listdir, not glob: glob hides a folder it cannot read
+    except FileNotFoundError:
+        names = []
+    except OSError as exc:
+        names, status = [], 1
+        lines.append(f'could not stop heavy-gate jobs: cannot list the job records: {exc}')
+    for record in (jobs / name for name in names if not name.startswith('.')):
         try:
             info = json.loads(record.read_text())
             info['pid'], info['token'], pstart = int(info['pid']), str(info['token']), str(info['pstart'])
-        except (OSError, ValueError, KeyError, TypeError):
+        except FileNotFoundError:
+            continue  # the gate ended
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            lines.append(f'could not stop heavy-gate job {record.name[:8]} (cannot read its record: {type(exc).__name__})')
+            status = 1
             continue
         current = process_start(info['pid'])
         if not pstart or not running(info['pid']) or (current and current != pstart):
@@ -1138,8 +1147,10 @@ def release(args):
             if not current:  # ps failed: the pid cannot be proven ours, so keep the record and say so
                 lines.append(f"could not stop heavy-gate job {info['token'][:8]} (cannot read its process start time)")
                 continue
-            lines.append(stop_job(info))
-            record.unlink(missing_ok=True)
+            line = stop_job(info)
+            lines.append(line)
+            if line.startswith('stopped '):  # otherwise keep the record, so a later release finds the job
+                record.unlink(missing_ok=True)
     for line in lines:
         print(line, flush=True)
     return status
@@ -1151,8 +1162,6 @@ def gate(args):
     if refusal:
         print(refusal, file=sys.stderr, flush=True)
         return LIGHT_ONLY_EXIT
-    if getattr(args, 'measure', False):
-        return measure_gate(args)
     try:
         job = register_job(started, (args.command or [])[1:])
     except OSError as exc:
@@ -1161,6 +1170,8 @@ def gate(args):
     try:
         if refuse_released(job):
             return RELEASED_STATUS
+        if getattr(args, 'measure', False):
+            return measure_gate(args)
         return run_gate(args, job)
     finally:
         unregister_job(job)

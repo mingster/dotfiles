@@ -138,6 +138,13 @@ esac
         self.assertIn('exited 3', lines[0])
         self.assertIn('boom', lines[0])
 
+    def test_stderr_from_a_release_that_exits_zero_is_reported(self):
+        warned = subprocess.CompletedProcess([], 0, stdout='', stderr='heavy-gate: odd\n')
+        with mock.patch.object(fw.subprocess, 'run', return_value=warned), contextlib.redirect_stdout(io.StringIO()):
+            lines = fw.release_heavy_gate_jobs(Remote(), {'dispatchId': 'dispatch-x', '_host': ''})
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn('odd', lines[0])
+
     def test_a_row_with_no_dispatch_and_no_terminal_releases_nothing(self):
         self.assertEqual(self.release({'_host': ''})[0], [])
 
@@ -180,7 +187,11 @@ esac
     def test_a_host_that_cannot_be_reached_does_not_stop_the_release(self):
         def broken(*args):
             raise OSError('ssh down')
-        self.assertEqual(fw.release_heavy_gate_jobs(broken, {'dispatchId': 'dispatch-x', '_host': 'host-b'}), [])
+        with contextlib.redirect_stdout(io.StringIO()):
+            lines = fw.release_heavy_gate_jobs(broken, {'dispatchId': 'dispatch-x', '_host': 'host-b'})
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn('could not stop', lines[0])
+        self.assertIn('ssh down', lines[0])
 
 
 result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(ReleaseWorkerTests))

@@ -1572,7 +1572,9 @@ class ReleaseTests(unittest.TestCase):
         self.stub.mkdir()
         self.xcrun_log = self.root/'xcrun.log'
         xcrun = self.stub/'xcrun'
-        xcrun.write_text(f'#!/usr/bin/env bash\necho "$*" >> {self.xcrun_log}\n')
+        self.booted = self.root/'booted'
+        xcrun.write_text(f'#!/usr/bin/env bash\necho "$*" >> {self.xcrun_log}\n'
+                         f'case "$*" in "simctl list devices booted"*) cat {self.booted} 2>/dev/null ;; esac\n')
         xcrun.chmod(0o755)
         self.env['PATH'] = f'{self.stub}:{os.environ["PATH"]}'
         self.env['HEAVY_GATE_RELEASE_GRACE_SECONDS'] = '5'
@@ -1720,7 +1722,7 @@ class ReleaseTests(unittest.TestCase):
         script.write_text('#!/usr/bin/env bash\nsleep 300\n')
         gate_x, _ = self.gate('x', dispatch='dispatch-x', command=['bash', str(script)])
         self.wait_job_records(1)
-        # a simulator booted by someone else after the job started: the stub xcrun would list it as booted
+        self.booted.write_text('    Phone (CCCCCCCC-1111-2222-3333-444444444444) (Booted)\n')  # someone else's, booted later
         done = self.release('--dispatch', 'dispatch-x')
         self.assertIn('stopped heavy-gate job', done.stdout)
         gate_x.wait(timeout=10)
@@ -1773,7 +1775,7 @@ class ReleaseTests(unittest.TestCase):
         pid_x = self.started(file_x)
         self.wait_job_records(1)
         ps = self.stub/'ps'
-        ps.write_text(f'#!/usr/bin/env bash\ncase "$*" in *lstart=*) exit 1 ;; esac\nexec {shutil.which("ps")} "$@"\n')
+        ps.write_text(f'#!/usr/bin/env bash\ncase "$*" in *) exit 1 ;; esac\n')
         ps.chmod(0o755)
         done = self.release('--dispatch', 'dispatch-x')
         self.assertIn('could not stop heavy-gate job', done.stdout)
@@ -1782,6 +1784,65 @@ class ReleaseTests(unittest.TestCase):
         ps.unlink()
         self.assertIn('stopped heavy-gate job', self.release('--dispatch', 'dispatch-x').stdout)
         self.assertTrue(self.wait_gone(pid_x))
+
+    def release_in_process(self):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), contextlib.redirect_stdout(out):
+            status = module.release(module.argparse.Namespace(dispatch='dispatch-x', terminal=''))
+        return status, out.getvalue()
+
+    def test_a_job_that_could_not_be_stopped_keeps_its_record(self):
+        self.config(2)
+        _g, file_x = self.gate('x', dispatch='dispatch-x')
+        self.started(file_x)
+        self.wait_job_records(1)
+        with mock.patch.object(module, 'stop_job', return_value='could not stop heavy-gate job abc'):
+            self.assertIn('could not stop', self.release_in_process()[1])
+        self.assertEqual(len(list((self.state/'jobs').glob('*'))), 1, 'a later release could not find the job')
+
+    def test_a_record_that_cannot_be_read_is_reported_and_kept(self):
+        jobs = self.state/'jobs'
+        jobs.mkdir(parents=True)
+        (jobs/'broken').write_text('not json')
+        done = self.release('--dispatch', 'dispatch-x')
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('could not stop', done.stdout)
+        self.assertTrue((jobs/'broken').exists())
+
+    def test_a_jobs_folder_that_cannot_be_listed_is_reported(self):
+        if os.geteuid() == 0:
+            self.skipTest('root ignores directory permissions')
+        jobs = self.state/'jobs'
+        jobs.mkdir(parents=True)
+        jobs.chmod(0o000)
+        self.addCleanup(jobs.chmod, 0o755)
+        done = self.release('--dispatch', 'dispatch-x')
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('could not stop', done.stdout)
+
+    def measure(self, label):
+        pidfile = self.root/f'pid-{label}'
+        p = subprocess.Popen(['bash', str(scripts/'heavy-gate.sh'), '--measure', '--', 'bash', '-c',
+                              f'echo $$ > {pidfile}; exec sleep 300'],
+                             env=dict(self.env, HEAVY_GATE_DISPATCH_ID='dispatch-x'), text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.processes.append(p)
+        return p, pidfile
+
+    def test_a_measure_job_is_stopped_by_release_too(self):
+        self.config(2)
+        _p, pidfile = self.measure('m')
+        pid = self.started(pidfile)
+        self.assertIn('stopped heavy-gate job', self.release('--dispatch', 'dispatch-x').stdout)
+        self.assertTrue(self.wait_gone(pid))
+
+    def test_a_measure_job_registered_after_its_release_does_not_run(self):
+        self.config(2)
+        self.marker('dispatch-x', time.time() + 60)
+        p, pidfile = self.measure('m')
+        p.communicate(timeout=20)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertFalse(pidfile.exists())
 
     def test_a_record_whose_pid_was_reused_is_removed_and_that_process_is_not_signalled(self):
         self.config(2)

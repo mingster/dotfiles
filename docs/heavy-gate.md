@@ -88,7 +88,9 @@ clones (#2068).
   signalled only when its process start time matches the record, so a reused pid is
   never touched; such a record is deleted. When `ps` cannot read a live pid's
   start time, the record is kept and reported as `could not stop`. Jobs of other
-  workers stay up.
+  workers stay up. A record stays until its job is stopped. A record or `jobs/`
+  folder that cannot be read is reported and makes `release` exit 1. `--measure`
+  runs are recorded and released like any other gate.
 - **Release marker.** Release first writes `~/.cache/heavy-gate/released/<key>` (the
   release time) for each id, then scans `jobs/`. A gate checks its markers right
   after it writes its record and again just before it starts its command, and exits
