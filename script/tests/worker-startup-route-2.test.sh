@@ -113,12 +113,13 @@ run_path="$ghbin:$run_path_saved"
 cat >"$ghbin/gh" <<'EOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_STUB_LOG"
+case "$*" in *"--json labels --jq"*) [ -n "${GH_STUB_VIEW:-}" ] || exit 0 ;; esac # the size check reads the labels (#2434)
 [ "${GH_STUB_FAIL:-}" != 1 ] || exit 1
 view_default='{"labels":[],"title":"feat: x"}'
 case "$1 $2" in
   "issue list") printf '%s\n' "$GH_STUB_ISSUES" ;;
   "api repos/"*) case "$*" in *"--jq .state"*) printf '%s\n' "${GH_STUB_BLOCKER_STATE:-CLOSED}" ;; *) exit 1 ;; esac ;;
-  "issue view") [ "${GH_STUB_VIEW_FAIL:-}" != 1 ] || exit 1
+  "issue view") case "$*" in *"--json labels --jq"*) ;; *) [ "${GH_STUB_VIEW_FAIL:-}" != 1 ] || exit 1 ;; esac
     case "$*" in *"--json state"*) printf '%s\n' "${GH_STUB_BLOCKER_STATE:-CLOSED}" ;; *) printf '%s\n' "${GH_STUB_VIEW:-$view_default}" ;; esac ;;
   "pr list") printf '[]\n' | jq -r "${@: -1}" ;;
 esac

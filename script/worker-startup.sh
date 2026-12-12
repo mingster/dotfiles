@@ -7,7 +7,7 @@
 #   worker-startup.sh --close-after-fails --repo owner/name --pr N --comment-file FILE
 #   worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV]
 #         [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER]
-#         [--allow-delivered REASON] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON]
+#         [--allow-delivered REASON] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON]
 #         (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF])
 # One start per "<repo>#<issue>|<role>" at a time: an atomic mkdir lock under WORKER_STARTUP_LOCK_DIR
 # (default ~/.local/state/agent-team/startup-locks) is taken before any other check and released as soon as Orca returns the
@@ -682,7 +682,7 @@ with_refs_line() { # <spec_file> <title>
 }
 
 usage_run() {
-  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV [--force-host REASON]] [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON]" >&2
+  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV [--force-host REASON]] [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON]" >&2
   echo "          (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF])" >&2
   echo "       worker-startup.sh --run ID --task ID --retry-of DISPATCH_ID --worktree SELECTOR --agent NAME --from HANDLE [--model ID]" >&2
   exit 2
@@ -1434,17 +1434,58 @@ refuse_after_two_fails() { # <spec_file> <title>
   exit 2
 }
 
+# The labels of the started issue, read once per start and shared by refuse_large_issue, builder_is_complex and claim_issue
+# (#2434). Sets labels_ref (repo resolved from the start's --repo or worktree when the ref names none) and labels_text.
+# Returns 1 when gh is missing or the lookup fails; the failure is kept too. Call it in this shell, never inside $(...).
+labels_num='' labels_ref='' labels_text='' labels_rc=0
+read_issue_labels() { # <ref> [<repo_sel> <worktree>]
+  local num=${1##*#} repo=${1%%#*}
+  [ "$num" != "$labels_num" ] || return "$labels_rc"
+  if [ -z "$repo" ] && { [ -n "${2:-}" ] || [ -n "${3:-}" ]; }; then
+    repo=$(start_repo_slug "${2:-}" "${3:-}")
+  fi
+  labels_num=$num labels_ref="$repo#$num" labels_text='' labels_rc=0
+  if ! command -v gh >/dev/null 2>&1 \
+    || ! labels_text=$(gh issue view "$num" ${repo:+-R "$repo"} --json labels --jq '.labels[].name' 2>/dev/null); then
+    labels_rc=1
+  fi
+  return "$labels_rc"
+}
+
+# A builder never starts on a size:L issue (#2434): it is sliced first. A slice named "#<n> L<k>" (title or first heading),
+# a rework or verify brief, and a fleet-watch rework or head-checks fix brief are not checked. Labels that cannot be read
+# refuse the start too. --allow-large REASON starts in both cases.
+refuse_large_issue() { # <spec_file> <title> <allow_reason> [<repo_sel> <worktree>]
+  local spec_file=$1 title=$2 allow=$3 role kind ref btype
+  role=$(role_from_title "$title")
+  [ -n "$role" ] && [ "$role" != qa-sdet ] || return 0
+  kind=$(role_class "$role") || die "cannot classify role $role"
+  [ "$kind" = builder ] || return 0
+  btype=$(sed -n 's/^Type:[[:space:]]*//p' "$spec_file" | head -1)
+  case "$btype" in rework|verify) return 0 ;; esac
+  ! grep -qE '^Grill approved:[[:space:]]*fleet-watch (head-checks fix|rework) of' "$spec_file" || return 0
+  ! { printf '%s\n' "$title"; grep -m1 '^# ' "$spec_file" || true; } | grep -qE '#[0-9]+ L[0-9]+' || return 0
+  ref=$(started_issue_ref "$spec_file" "$title")
+  [ -n "$ref" ] || return 0
+  if ! read_issue_labels "$ref" "${4:-}" "${5:-}"; then
+    [ -n "$allow" ] || die "refused: could not read the labels of $labels_ref; fix gh, or pass --allow-large REASON"
+    echo "worker-startup: --allow-large: could not read the labels of $labels_ref ($allow)" >&2
+    return 0
+  fi
+  grep -qx 'size:L' <<<"$labels_text" || return 0
+  [ -n "$allow" ] || die "refused: $labels_ref is size:L; slice it (needs-triage for architect-pm, or tracking with child issues), or pass --allow-large REASON"
+  echo "worker-startup: --allow-large: $labels_ref is size:L ($allow)" >&2
+}
+
 # A complex builder start (#1396): a fullstack-dev-strong title, or a started issue (started_issue_ref) labelled size:L.
-# Best effort: a missing gh or a failed lookup counts as not complex.
+# Unreadable labels count as not complex; refuse_large_issue has already refused or logged that start.
 builder_is_complex() { # <role> <spec_file> <title>
-  local ref repo num
+  local ref
   [ "$1" != fullstack-dev-strong ] || return 0
   ref=$(started_issue_ref "$2" "$3")
   [ -n "$ref" ] || return 1
-  num=${ref##*#}
-  repo=${ref%%#*}
-  command -v gh >/dev/null 2>&1 || return 1
-  gh issue view "$num" ${repo:+-R "$repo"} --json labels --jq '.labels[].name' 2>/dev/null | grep -qx 'size:L'
+  read_issue_labels "$ref" "${claim_repo_sel:-$repo}" "$wt" || return 1
+  grep -qx 'size:L' <<<"$labels_text"
 }
 
 # Single-point builder provider pick, run once after placement with --host <placed host> (#2374).
@@ -1606,7 +1647,7 @@ claimed_status=0
 # A brief that says `Refs: #n` names no repo: the issue lives in the repo of the start (its --repo, or the worktree), not in the
 # directory this script runs from (#1778). <repo_sel> and <worktree> are the start's own values.
 claim_issue() { # <spec_file> <title> [<repo_sel> <worktree>]
-  local spec_file=$1 title=$2 start_repo=${3:-} start_wt=${4:-} role btype ref repo num labels
+  local spec_file=$1 title=$2 start_repo=${3:-} start_wt=${4:-} role btype ref repo num
   claimed_ref=
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
@@ -1616,22 +1657,19 @@ claim_issue() { # <spec_file> <title> [<repo_sel> <worktree>]
   ref=$(started_issue_ref "$spec_file" "$title")
   [ -n "$ref" ] || return 0
   command -v gh >/dev/null 2>&1 || return 0
-  num=${ref##*#}
-  repo=${ref%%#*}
-  if [ -z "$repo" ] && { [ -n "$start_repo" ] || [ -n "$start_wt" ]; }; then
-    repo=$(start_repo_slug "$start_repo" "$start_wt")
-    [ -z "$repo" ] || ref="$repo#$num"
-  fi
-  if ! labels=$(gh issue view "$num" ${repo:+-R "$repo"} --json labels --jq '.labels[].name' 2>/dev/null); then
-    echo "worker-startup: could not read the labels of $ref, not claimed" >&2
+  if ! read_issue_labels "$ref" "$start_repo" "$start_wt"; then
+    echo "worker-startup: could not read the labels of $labels_ref, not claimed" >&2
     return 0
   fi
+  ref=$labels_ref
+  num=${ref##*#}
+  repo=${ref%%#*}
   claimed_ready=0
   claimed_triage=0
   claimed_status=0
-  grep -qx 'ready-for-agent' <<<"$labels" && claimed_ready=1
-  grep -qx 'needs-triage' <<<"$labels" && claimed_triage=1
-  grep -qx 'status:進行中' <<<"$labels" && claimed_status=1
+  grep -qx 'ready-for-agent' <<<"$labels_text" && claimed_ready=1
+  grep -qx 'needs-triage' <<<"$labels_text" && claimed_triage=1
+  grep -qx 'status:進行中' <<<"$labels_text" && claimed_status=1
   if gh issue edit "$num" ${repo:+-R "$repo"} --remove-label ready-for-agent --add-label "status:進行中" --remove-label needs-triage >/dev/null 2>&1; then
     claimed_ref=$ref
   else
@@ -1802,10 +1840,10 @@ run_mode() {
   local run='' spec='' title='' agent='' model='' environment='' from=${ORCA_TERMINAL_HANDLE:-}
   local wt='' worktree_sel='' name='' repo='' base='' task='' retry_of='' route_override='' sensitive='' start_out=''
   local bounded='' no_ui='' avoid_family='' avoid_provider='' tier=''
-  local explicit_on=0 force_host='' on_raw='' allow_delivered='' allow_overlap='' skip_dotfiles='' force_over_cap=''
+  local explicit_on=0 force_host='' on_raw='' allow_delivered='' allow_overlap='' skip_dotfiles='' force_over_cap='' allow_large=''
   while [ $# -gt 0 ]; do
     case "$1" in
-      --run|--spec|--title|--agent|--model|--from|--on|--worktree-path|--worktree|--name|--repo|--base-branch|--task|--retry-of|--route-override|--force-host|--allow-delivered|--allow-overlap|--skip-dotfiles-first|--force-over-cap|--avoid-family|--avoid-provider|--tier)
+      --run|--spec|--title|--agent|--model|--from|--on|--worktree-path|--worktree|--name|--repo|--base-branch|--task|--retry-of|--route-override|--force-host|--allow-delivered|--allow-overlap|--skip-dotfiles-first|--force-over-cap|--allow-large|--avoid-family|--avoid-provider|--tier)
         [ $# -ge 2 ] || usage_run
         case "$1" in
           --run) run=$2 ;;
@@ -1827,6 +1865,7 @@ run_mode() {
           --allow-overlap) allow_overlap=$2; [ -n "$allow_overlap" ] || die "allow-overlap needs a reason" ;;
           --allow-delivered) allow_delivered=$2; [ -n "$allow_delivered" ] || die "allow-delivered needs a reason" ;;
           --skip-dotfiles-first) skip_dotfiles=$2; [ -n "$skip_dotfiles" ] || die "skip-dotfiles-first needs a reason" ;;
+          --allow-large) allow_large=$2; [ -n "$allow_large" ] || die "allow-large needs a reason" ;;
           --force-over-cap) force_over_cap=$2; [ -n "$force_over_cap" ] || die "force-over-cap needs a reason" ;;
           --avoid-family) avoid_family=$2 ;;
           --avoid-provider) avoid_provider=$2 ;;
@@ -1910,6 +1949,7 @@ run_mode() {
   refuse_over_max_workers "$title" "$force_over_cap"
   refuse_after_two_fails "$spec" "$title"
   run_label_gate
+  refuse_large_issue "$spec" "$title" "$allow_large" "$repo" "$wt" # after the gate: claim_issue reuses this read
   refuse_before_dotfiles "$spec" "$title" "$skip_dotfiles"
   claim_repo_sel=$repo # the caller's own selector, before a remote placement rewrites it (#1778)
   warn_live_verifier "$spec" "$title" "$name" "$run" "$allow_overlap"

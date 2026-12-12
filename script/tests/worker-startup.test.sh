@@ -655,7 +655,7 @@ EOF
 : >"$tmp/orca-shim.log"
 set +e
 env -u BASH_ENV -u ASDF_DATA_DIR -u AGENT_STATE_DIR -u REMOTE_REPO \
-  HOME="$shim_home" PATH="$auto_path" \
+  HOME="$shim_home" PATH="$tmp/gh-default:$auto_path" \
   ORCA_CLI_COMMAND="$orca_stub" ORCA_STUB_LOG="$tmp/orca-shim.log" \
   FLEET_PULL_CONFIG="$tmp/fleet-shim.json" \
   FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" \
