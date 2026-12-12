@@ -1,0 +1,1 @@
+- A builder start on a `size:L` issue is refused until it is sliced, and so is one whose labels cannot be read. `--allow-large REASON` starts it anyway.

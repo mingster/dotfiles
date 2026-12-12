@@ -108,6 +108,7 @@ mkdir -p "$ghbin"
 cat >"$ghbin/gh" <<'EOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_STUB_LOG"
+[ "$1 $2" != "issue view" ] || exit 0
 printf '[{"number":8111,"title":"release notes titles (#7298 L103)"},{"number":9,"title":"other (#7298 L1030)"}]\n' \
   | jq -r "${@: -1}"
 EOS
@@ -136,6 +137,7 @@ grep -q '^pr list' "$GH_STUB_LOG" && bad "non-builder must not look up merged PR
 cat >"$ghbin/gh" <<'EOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_STUB_LOG"
+[ "$1 $2" != "issue view" ] || exit 0
 [ "${GH_STUB_FAIL:-}" != 1 ] || exit 1
 printf '[{"number":8280,"body":"Part one.\\nCloses #7880"},{"number":8288,"body":"Fixes acme/app#7880"},{"number":8349,"body":"Refs #7880 only"},{"number":9,"body":"Closes #78801"}]\n' \
   | jq -r "${@: -1}"
@@ -166,6 +168,7 @@ grep -Eq '(issue (view|edit)|in:body).*\b7880\b|7880 in:body' "$GH_STUB_LOG" && 
 cat >"$ghbin/gh" <<'EOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_STUB_LOG"
+[ "$1 $2" != "issue view" ] || exit 0
 case " $* " in
   *" -R acme/dots "*) printf '[]\n' ;;
   *) printf '[{"number":77,"body":"Closes #7880"}]\n' ;;
@@ -267,10 +270,10 @@ orca_stub="$tmp/orca-fail" PICK_STUB_MODE=sonnet route_run "#7901|fullstack-dev"
 [ "$route_ec" -ne 0 ] && ok || bad "a refused worker-start must fail the start"
 grep -Fxq -- 'issue edit 7901 -R acme/app --add-label ready-for-agent --remove-label status:進行中' "$GH_STUB_LOG" && ok || bad "a failed start must restore ready-for-agent and drop status:進行中 ($(cat "$GH_STUB_LOG"))"
 
-# A label set that cannot be read is not claimed: no edit, and the start goes on.
+# A label set that cannot be read is not claimed: no edit, and --allow-large lets the start go on.
 export GH_VIEW_FAIL=1
 : >"$GH_STUB_LOG"
-PICK_STUB_MODE=sonnet route_run "#7901|fullstack-dev" claude claude-sonnet-5-5-medium
+PICK_STUB_MODE=sonnet route_run "#7901|fullstack-dev" claude claude-sonnet-5-5-medium --allow-large "gh is down"
 unset GH_VIEW_FAIL GH_LABELS
 grep -q '^issue edit' "$GH_STUB_LOG" && bad "an unreadable label set must not be claimed ($(cat "$GH_STUB_LOG"))" || ok
 [ "$route_ec" = 0 ] && ok || bad "an unreadable label set must not block the start (ec=$route_ec)"
@@ -303,18 +306,82 @@ rm -f "$route_state/route-override.log"
 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-strong" claude sonnet --route-override "opus is slow today"
 [ "$route_ec" = 0 ] && ok || bad "route override lets a strong start run on sonnet (ec=$route_ec) $(cat "$tmp/route.err")"
 grep -Fq 'opus is slow today' "$route_state/route-override.log" && ok || bad "strong route override should log the reason"
-GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet --allow-large "strong routing"
 [ "$route_ec" -ne 0 ] && ok || bad "a size:L issue on sonnet should be refused while opus is allowed (ec=$route_ec)"
 grep -Fq 'issue view 7900 -R acme/app' "$GH_STUB_LOG" && ok || bad "size check should read the Refs issue ($(cat "$GH_STUB_LOG"))"
-GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-opus-5-5-high
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-opus-5-5-high --allow-large "strong routing"
 [ "$route_ec" = 0 ] && ok || bad "a size:L issue on an opus model id should start (ec=$route_ec) $(cat "$tmp/route.err")"
-GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-small" claude haiku
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-small" claude haiku --allow-large "light routing"
 [ "$route_ec" -ne 0 ] && ok || bad "a size:L issue on a Light start should be refused (ec=$route_ec)"
 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet
 [ "$route_ec" = 0 ] && ok || bad "a simple issue keeps sonnet (ec=$route_ec) $(cat "$tmp/route.err")"
 grep -Eq ' strong( |$)' "$tmp/pick-stub.log" && bad "a simple issue must not ask for the Strong pick" || ok
 GH_STUB_FAIL=1 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet
-[ "$route_ec" = 0 ] && ok || bad "a failed size lookup must not block the start (ec=$route_ec) $(cat "$tmp/route.err")"
+[ "$route_ec" -ne 0 ] && grep -q 'could not read the labels of acme/app#7900' "$tmp/route.err" && ok || bad "a failed size lookup must refuse the start (ec=$route_ec) $(cat "$tmp/route.err")"
+
+# #2434: a builder never starts on a size:L issue, nor on one whose labels cannot be read, unless --allow-large REASON.
+cat >"$ghbin/gh" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GH_STUB_LOG"
+case "$1 $2" in
+  "pr list") printf '[]\n' | jq -r "${@: -1}" ;;
+  "issue view") [ -z "${GH_VIEW_FAIL:-}" ] || exit 1; printf '%s\n' "${GH_LABELS:-P2}" ;;
+esac
+exit 0
+EOS
+views() { grep -c '^issue view .*--json labels' "$GH_STUB_LOG" || true; } # label reads; the overlap check reads the body
+started() { grep -q 'orchestration worker-start' "$tmp/orca-route.log"; }
+large_run() { # <title> <model> [extra args...]
+  : >"$GH_STUB_LOG"
+  PICK_STUB_MODE=sonnet route_run "$1" claude "$2" "${@:3}"
+}
+sonnet=claude-sonnet-5-5-medium opus=claude-opus-5-5-high
+printf 'Refs acme/app#7960\n\n# fullstack-dev - issue 7960\n\n%s\n' "$spec_saved" >"$spec_file"
+large_run "#7960|fullstack-dev" $sonnet
+[ "$route_ec" = 0 ] && [ "$(views)" = 1 ] && ok || bad "a builder start reads the labels exactly once (ec=$route_ec views=$(views)) $(cat "$GH_STUB_LOG")"
+GH_LABELS=size:L large_run "#7960|fullstack-dev" $opus
+[ "$route_ec" -ne 0 ] && grep -q 'refused: acme/app#7960 is size:L' "$tmp/route.err" && ! started && ok || bad "a size:L builder start should be refused (ec=$route_ec) $(cat "$tmp/route.err")"
+GH_LABELS=size:L large_run "#7960|fullstack-dev" $opus --allow-large "one seam"
+[ "$route_ec" = 0 ] && grep -q 'allow-large: acme/app#7960 is size:L (one seam)' "$tmp/route.err" && [ "$(views)" = 1 ] && started && ok || bad "--allow-large should start size:L and log (ec=$route_ec views=$(views)) $(cat "$tmp/route.err")"
+GH_VIEW_FAIL=1 large_run "#7960|fullstack-dev" $sonnet
+[ "$route_ec" -ne 0 ] && grep -q 'refused: could not read the labels of acme/app#7960' "$tmp/route.err" && ! started && ok || bad "a failed label read should refuse (ec=$route_ec) $(cat "$tmp/route.err")"
+GH_VIEW_FAIL=1 large_run "#7960|fullstack-dev" $sonnet --allow-large "gh is down"
+[ "$route_ec" = 0 ] && grep -q 'allow-large: could not read the labels of acme/app#7960 (gh is down)' "$tmp/route.err" && [ "$(views)" = 1 ] && started && ok || bad "--allow-large should start an unreadable issue and log (ec=$route_ec views=$(views)) $(cat "$tmp/route.err")"
+
+# No gh on PATH. Linux keeps gh in /usr/bin, so there the system tools are linked into a dir without it.
+nogh_path="$bin:/usr/bin:/bin"
+if [ -x /usr/bin/gh ] || [ -x /bin/gh ]; then
+  mkdir -p "$tmp/nogh"
+  for f in /usr/bin/* /bin/*; do [ "${f##*/}" = gh ] || ln -sf "$f" "$tmp/nogh/${f##*/}"; done
+  nogh_path="$bin:$tmp/nogh"
+fi
+run_path_gh=$run_path
+run_path=$nogh_path
+large_run "#7960|fullstack-dev" $sonnet
+[ "$route_ec" -ne 0 ] && grep -q 'refused: could not read the labels of acme/app#7960' "$tmp/route.err" && ! started && ok || bad "a start with no gh should refuse (ec=$route_ec) $(cat "$tmp/route.err")"
+run_path=$run_path_gh
+
+# Skipped starts. --tier strong keeps the Strong routing check from reading the labels, so any read is the size check's.
+for btype in rework verify; do
+  # brief-lint wants a Verdict link and a Self-check of a rework brief, and post-verdict.sh of a verify one
+  printf 'Refs acme/app#7960\nType: %s\n\n# fullstack-dev - issue 7960\nVerdict: https://github.com/acme/app/pull/1#issuecomment-1\n\n%s\n' \
+    "$btype" "${spec_saved/- \[ \] Do the task./- [ ] Do the task, add a Self-check, post with script\/post-verdict.sh.}" >"$spec_file"
+  GH_VIEW_FAIL=1 large_run "#7960|fullstack-dev" $opus --tier strong
+  [ "$route_ec" = 0 ] && [ "$(views)" = 0 ] && ok || bad "a $btype brief is not size checked (ec=$route_ec views=$(views)) $(cat "$tmp/route.err")"
+done
+printf 'Refs acme/app#7960\n\n# qa-sdet - verify 7960\n\n%s\n' "$spec_saved" >"$spec_file"
+GH_VIEW_FAIL=1 large_run "#7960|qa-sdet" $sonnet
+[ "$route_ec" = 0 ] && [ "$(views)" = 0 ] && ok || bad "a non-builder is not size checked (ec=$route_ec views=$(views)) $(cat "$tmp/route.err")"
+# These two still claim the issue, so they read once; size:L must not refuse them.
+printf 'Refs acme/app#7960\n\n# fullstack-dev - #7960 L2: titles\n\n%s\n' "$spec_saved" >"$spec_file"
+GH_LABELS=size:L large_run "#7960|fullstack-dev" $opus --tier strong
+[ "$route_ec" = 0 ] && ok || bad "a named slice is not size checked (ec=$route_ec) $(cat "$tmp/route.err")"
+for kind in rework "head-checks fix"; do
+  printf 'Refs acme/app#7960\n\n# fullstack-dev - issue 7960\n\n%s\n' "${spec_saved/Grill approved: owner \"go\" 2026-12-02/Grill approved: fleet-watch $kind of #9}" >"$spec_file"
+  GH_LABELS=size:L large_run "#7960|fullstack-dev" $opus --tier strong
+  [ "$route_ec" = 0 ] && ok || bad "a fleet-watch $kind brief is not size checked (ec=$route_ec) $(cat "$tmp/route.err")"
+done
+printf '%s\n' "$prior_spec" >"$spec_file"
 
 # A handoff line has no --from: the coordinator's own handle is the sender (#1192).
 : >"$tmp/orca-route.log"
@@ -501,7 +568,7 @@ agyx_local() { # <title> [state file] (env WORKER_STARTUP_AGY_SIGNIN=exit unless
     AGY_UNAVAILABLE_STATE="${2:-$tmp/agyx-state.json}" \
     bash --noprofile --norc "$script" --run run_agy --spec "$agyx_spec" --title "$1" \
     --agent antigravity --model gemini-4-neon-medium \
-    --from term_coord --name nagyx --repo "path:$clean" >"$tmp/agyx.out" 2>"$tmp/agyx.err"
+    --from term_coord --name nagyx --repo "path:$clean" ${AGY_X_EXTRA:+--allow-large "$AGY_X_EXTRA"} >"$tmp/agyx.out" 2>"$tmp/agyx.err"
   agyx_ec=$?
   set -e
 }
@@ -548,7 +615,7 @@ printf 'gh %s\n' "$*" >>"$ORCA_STUB_LOG"
 [ "$1 $2" != "issue view" ] || exit 1
 exit 0
 EOS
-agyx_local "#7952|fullstack-dev"
+AGY_X_EXTRA="labels unreadable" agyx_local "#7952|fullstack-dev"
 [ "$agyx_ec" = 10 ] && ok || bad "1832: an unclaimed builder start exits 10 ($agyx_ec)"
 grep -q 'issue edit' "$tmp/orca-agyx.log" && bad "1832: an unclaimed start edits no label" || ok
 mv "$agyx_gh/gh.real" "$agyx_gh/gh"

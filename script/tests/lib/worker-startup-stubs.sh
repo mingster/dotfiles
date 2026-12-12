@@ -2,6 +2,15 @@
 # Shared stubs and fixtures for worker-startup.test.sh and worker-startup-route-*.test.sh (#2373).
 # Source it with $here set by this file to the caller's directory (script/tests).
 set -uo pipefail
+# A gh that answers every call with no output and exit 0, so `issue view --json labels` reads as an unlabelled issue
+# (a builder start is refused when the labels cannot be read, #2434). GH_CALL_LOG records the calls.
+write_gh_stub() { # <dir>
+  mkdir -p "$1"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"${GH_CALL_LOG:-/dev/null}"\n' >"$1/gh"
+  chmod +x "$1/gh"
+}
+# A test with its own fixtures takes only write_gh_stub.
+[ "${STUBS_ONLY:-}" != 1 ] || return 0
 here=$(cd "$(dirname "$0")" && pwd)
 # Placement tests use fake hosts; only the worker count tests below read an orca fake.
 export WORKER_PLACEMENT_COUNT_WORKERS=0
@@ -111,7 +120,9 @@ run_order_log="$PYTHON3_RUN_ORDER_LOG"
 : >"$run_order_log"
 orca_stub="$tmp/orca"
 # Minimal PATH for --run (PYTHON + USAGE_GATE_CLI exercise the gate stub).
-run_path="$bin:/usr/bin:/bin"
+# The default gh sits behind $bin in its own dir, so a test's own gh stub (in $bin or ahead of run_path) wins.
+write_gh_stub "$tmp/gh-default"
+run_path="$bin:$tmp/gh-default:/usr/bin:/bin"
 # Isolate bun from the real home: otherwise ~/.bun/bin can satisfy an extreme pin and skip the failing curl.
 badbun_home="$tmp/home-badbun-run"
 mkdir -p "$badbun_home"

@@ -15,6 +15,9 @@ real_python=$(python3 -c "import sys; print(sys.executable)")
 mkdir -p "$tmp/bin" "$tmp/home" "$tmp/state"
 printf '#!/bin/sh\nexec %s "$@"\n' "$real_python" >"$tmp/bin/python3"
 chmod +x "$tmp/bin/python3"
+# shellcheck source=lib/worker-startup-stubs.sh
+STUBS_ONLY=1 . "$here/tests/lib/worker-startup-stubs.sh"
+write_gh_stub "$tmp/bin"
 export PATH="$tmp/bin:$PATH"
 export HOME="$tmp/home" XDG_STATE_HOME="$tmp/state" WORKER_STARTUP_STATE="$tmp/state/worker-startup" \
   FLEET_WATCH_CONFIG="$tmp/no-watch.json" FLEET_PLACEMENT_CONFIG="$tmp/no-placement.json" FLEET_PULL_CONFIG="$tmp/cfg.json" \

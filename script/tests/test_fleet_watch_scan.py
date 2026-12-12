@@ -1278,17 +1278,22 @@ class LiveDuplicateRefusalDefers(unittest.TestCase):
         )
         return notices, log, starts, edits
 
+    UNREADABLE_LABELS = ('worker-startup: refused: could not read the labels of %s#1; fix gh, or pass --allow-large REASON'
+                         % REPO)
+
     def test_start_gate_refusal_matches_both_live_duplicate_messages(self):
         self.assertTrue(fw.start_gate_refusal(self.LIVE_DUPLICATE))
         self.assertTrue(fw.start_gate_refusal(self.UNREADABLE_LIST))
+        self.assertTrue(fw.start_gate_refusal(self.UNREADABLE_LABELS))
 
     def test_start_gate_refusal_still_rejects_brief_and_two_fail_refusals(self):
         self.assertFalse(fw.start_gate_refusal('brief is broken'))
         self.assertFalse(fw.start_gate_refusal(
             'worker-startup: refused: %s has two FAIL reviews; fix it first' % REPO))
+        self.assertFalse(fw.start_gate_refusal('worker-startup: refused: %s#1 is size:L; slice it' % REPO))
 
     def test_live_duplicate_defers_without_needs_triage(self):
-        for reason in (self.LIVE_DUPLICATE, self.UNREADABLE_LIST):
+        for reason in (self.LIVE_DUPLICATE, self.UNREADABLE_LIST, self.UNREADABLE_LABELS):
             with self.subTest(reason=reason):
                 _, log, starts, edits = self._scan(reason)
                 self.assertEqual(len(starts), 1, starts)
