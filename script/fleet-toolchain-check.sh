@@ -312,8 +312,8 @@ orca_host() { # <host>
   local h=$1 line
   while IFS= read -r line; do
     case "$line" in
-      orca_probe_error\ *) echo "fleet-toolchain-check: $h $line" >&2; add_left "$h orca_probe_error"; rc=1 ;;
-      orca_daemon_mismatch\ *) echo "fleet-toolchain-check: $h $line. $(orca_mismatch_help "${line##* }")"; add_left "$h orca_daemon_mismatch" ;;
+      orca_probe_error\ *) echo "fleet-toolchain-check: $h $line" >&2; rc=1 ;;
+      orca_daemon_mismatch\ *) echo "fleet-toolchain-check: $h $line. $(orca_mismatch_help "${line##* }")" ;;
       orca_stale_launchd\ * | orca_stale_daemon_file\ * | orca_unused_terminal_host\ * | orca_unused_orcad\ *)
         echo "fleet-toolchain-check: $h $line" ;;
     esac
@@ -601,6 +601,8 @@ orca_bin="\${FLEET_ORCA_APP_BIN:-\${WRAP_UP_ORCA_APP_BIN:-\$orca_app/Contents/Re
 [ -n "\$orca_bin" ] && try "orca skills install" "\$orca_bin" skills install --all
 # A failed upgrade leaves the host as it is for a person to look at
 [ "\$orca_failed" = 1 ] || orca_prune
+# Read again, so the closing line names only the Orca items still there (a skipped prune leaves them all)
+orca_report | sed 's/^/__orca_left__ /'
 true
 EOS
 }
@@ -616,7 +618,7 @@ EOS
 }
 
 run_on_host() { # <host> <apply or prune> <script>: run it there and print its marked lines
-  local h=$1 verb=$2 script=$3 out line last host_rc=0
+  local h=$1 verb=$2 script=$3 out line last stale host_rc=0
   if same_host "$h" "$me"; then
     out=$(bash -c "$script" 2>"$probe_dir/apply-err") || host_rc=$?
   else
@@ -635,7 +637,14 @@ run_on_host() { # <host> <apply or prune> <script>: run it there and print its m
       __node_set__\ *) ! same_host "$h" "$baseline_host" || node_floor=${line#__node_set__ } ;;
       __node_installed__\ *) echo "fleet-toolchain-check: $h $verb: node ${line#__node_installed__ } installed" ;;
       __orca_upgraded__\ *) echo "fleet-toolchain-check: $h $verb: orca upgraded to ${line#__orca_upgraded__ }" ;;
-      __orca_prune__\ *) echo "fleet-toolchain-check: $h $verb: orca ${line#__orca_prune__ }" ;;
+      __orca_left__\ *) add_left "$h ${line#__orca_left__ }" ;;
+      __orca_prune__\ *)
+        echo "fleet-toolchain-check: $h $verb: orca ${line#__orca_prune__ }"
+        # A skipped prune deleted nothing, and a new reading then lists nothing stale, so keep what this run reported
+        case "$line" in
+          *"prune skipped"*)
+            while IFS= read -r stale; do add_left "$h $stale"; done < <(grep -E '^orca_(stale|unused)_' "$probe_dir/$h") ;;
+        esac ;;
     esac
   done <<<"$out"
   if [ "$host_rc" -ne 0 ]; then

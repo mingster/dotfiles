@@ -1110,6 +1110,19 @@ check "2473 --apply removes the unused release and ends with the clean line" \
 linux_fixture; printf '{broken' > "$FX/remote/orcad-active.json"; out=$(entry apply Linux)
 check "2473 --apply names what it left for the owner" "$(tail -1 <<<"$out" | grep -q 'fleet-toolchain-check: left for the owner: .*apply: orca prune'; echo $?)"
 
+# the daemons exit during the run, after the items were reported: prune skips, and they must not read as clean
+cp "$fake_dotfiles/script/bootstrap-asdf-tools.sh" "$tmp/bootstrap.keep"
+cat > "$fake_dotfiles/script/bootstrap-asdf-tools.sh" <<'EOS'
+#!/usr/bin/env bash
+grep -vE 'Contents/MacOS/Orca Agents --|bin/orca-terminal-host' "$FX/ps" > "$FX/ps.new"; mv "$FX/ps.new" "$FX/ps"
+EOS
+mac_fixture; out=$(hy_run Darwin probe --apply)
+cp "$tmp/bootstrap.keep" "$fake_dotfiles/script/bootstrap-asdf-tools.sh"
+check "2473 a skipped prune leaves its stale items in the closing line" \
+  "$([ -e "$S/daemon/daemon-v73.pid" ] && tail -1 <<<"$out" | grep -q 'left for the owner: .*coord-a orca_stale_daemon_file daemon-v73.pid'; echo $?)"
+mac_fixture; out=$(entry apply)
+check "2473 stale items the run pruned are not left for the owner" "$([ "$(tail -1 <<<"$out")" = 'fleet-toolchain-check: clean' ]; echo $?)"
+
 mac_fixture; grep -v 'Contents/MacOS/Orca Agents --' "$FX/ps" > "$FX/ps.new"; mv "$FX/ps.new" "$FX/ps"
 before=$(files); out=$(entry prune); rc=$?
 check "K3 no live Orca Agents: skip line, exit 0" \
