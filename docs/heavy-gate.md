@@ -67,6 +67,62 @@ quarantine. A failed rename cannot leave the old token authorized. Older slots
 without kernel authorization cannot authorize nesting; wait for those jobs to
 finish before mixing helper versions in a nested invocation.
 
+## Releasing a worker (#2476)
+
+A worker must not leave a heavy job behind. `heavy-gate.py` owns the job records,
+the release marker and every signal release sends. Run it on the worker's host:
+
+```bash
+heavy-gate.py release [--dispatch ID] [--terminal HANDLE]
+```
+
+At least one id is required. A job matches on either one.
+
+**Job record.** A gate started by a worker writes `~/.cache/heavy-gate/jobs/<token>`
+before any slot wait. It holds `dispatch` (`HEAVY_GATE_DISPATCH_ID`, else
+`ORCA_DISPATCH_ID`), `terminal` (`ORCA_TERMINAL_HANDLE`), `pid`, `pstart` (the
+gate's `ps -o lstart=`), `token`, `started` and `command`. A gate with neither id
+writes nothing. `--measure` runs are recorded too. A gate with an id exits 1
+without running its command when `released/` is not writable, its own start time
+cannot be read, or the record cannot be written. The record is removed when the
+gate ends.
+
+**Release marker.** Release first writes `released/<id>` with the release time,
+then scans `jobs/`. A gate checks its markers after writing its record and again
+before it starts its command. A marker at or after the gate's start time means
+exit 76 without running it. A marker that cannot be read counts too. A later
+dispatch in the same terminal starts after the marker and runs. Markers older than
+24 hours are deleted. If the marker cannot be written, release still stops the
+jobs it finds, says so and exits 1.
+
+**Stopping a job.** Each signal is sent only when the pid still has the recorded
+start time, checked right before it. Release never signals a process group.
+
+1. Check the gate. Gone or another process: delete the record, send nothing.
+2. List its descendants with their start times.
+3. TERM the gate. The gate then cleans up its own process group.
+4. Wait up to `HEAVY_GATE_RELEASE_GRACE_SECONDS` (default 8).
+5. List the descendants again if the gate is still alive.
+6. KILL the gate, then each listed descendant.
+7. When all are gone, print `stopped heavy-gate job ...` and delete the record.
+   Otherwise print `could not stop heavy-gate job ...` and keep it.
+
+When `ps` fails, it is never read as "gone". At a check, that signal is skipped and
+the record is kept. At the descendant list, the gate is still stopped and the
+output says the child processes were not checked.
+
+**Exit codes.** `release` exits 0 when everything it matched is stopped or already
+gone, and 1 when a job, its children or the marker could not be handled. A gate
+exits 76 when its worker was released and 1 when it cannot record itself.
+
+**Simulators.** `release` shuts down none. The worker teardown owns that (#2068).
+
+**Residual limits.** macOS has no pidfd, so a check followed by `kill` is not one
+step. A wrong hit needs the process to exit, the pid space to wrap and a new
+process to take the pid within milliseconds. `lstart` has 1 second resolution, so
+a pid reused within the same second would match. A child that was reparented
+before the first list is missed.
+
 ## Gate death before publication
 
 The command is started behind a small launcher that waits until the gate has

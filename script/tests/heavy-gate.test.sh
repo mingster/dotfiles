@@ -36,6 +36,8 @@ esac
         reader.chmod(0o755)
         self.env = dict(os.environ, HOME=str(self.root), HEAVY_GATE_READER=str(reader),
                         HEAVY_GATE_SAMPLE=str(self.reading), HEAVY_GATE_POLL_SECONDS='0.05')
+        for name in ('ORCA_DISPATCH_ID', 'ORCA_TERMINAL_HANDLE', 'HEAVY_GATE_DISPATCH_ID'):
+            self.env.pop(name, None)  # a worker's own identity must not make these gates register a job (#2476)
         self.processes = []
         self.addCleanup(self.stop)
 
@@ -1558,6 +1560,352 @@ class SimulatorSlotTests(unittest.TestCase):
         self.assertEqual(err.getvalue().count('waiting for the iOS simulator slot'), 2, err.getvalue())
 
 
+class ReleaseTests(unittest.TestCase):
+    """`release` stops one worker's jobs, checking pid plus start time before every signal (#2476)."""
+    config = GateTests.config
+    stop = GateTests.stop
+
+    def setUp(self):
+        GateTests.setUp(self)
+        self.state = self.root/'.cache/heavy-gate'
+        self.env['HEAVY_GATE_RELEASE_GRACE_SECONDS'] = '0.5'
+        self.gate_env = dict(self.env)
+        self.stub = self.root/'bin'
+        self.stub.mkdir()
+        # ps seam: ps.ctl is "<fail|reuse> <-A|-p> <pid> <N>", applied from the Nth matching call on
+        (self.stub/'ps').write_text(f"""#!/usr/bin/env bash
+ctl={self.root}/ps.ctl
+if [ -f "$ctl" ]; then
+  read -r mode kind pid from < "$ctl"
+  if [ "$1" = "$kind" ] && {{ [ "$kind" = -A ] || [ "$2" = "$pid" ]; }}; then
+    echo x >> {self.root}/ps.count
+    if [ "$(wc -l < {self.root}/ps.count)" -ge "$from" ]; then
+      [ "$mode" = fail ] && exit 1
+      /bin/ps "$@" | sed -E 's/[0-9]{{4}} *$/1999/'
+      exit 0
+    fi
+  fi
+fi
+exec /bin/ps "$@"
+""")
+        (self.stub/'xcrun').write_text(f'#!/usr/bin/env bash\necho "$*" >> {self.root}/xcrun.log\n')
+        for name in ('ps', 'xcrun'):
+            (self.stub/name).chmod(0o755)
+        self.env['PATH'] = f'{self.stub}:{os.environ["PATH"]}'
+
+    def ps_stub(self, mode, kind, pid=0, from_call=1):
+        (self.root/'ps.ctl').write_text(f'{mode} {kind} {pid} {from_call}\n')
+
+    def wait_until(self, predicate, what='condition'):
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if predicate():
+                return
+            time.sleep(0.05)
+        self.fail(f'timed out waiting for {what}')
+
+    def read_pid(self, path):
+        self.wait_until(lambda: path.exists() and path.read_text().endswith('\n'), path.name)
+        return int(path.read_text())
+
+    def alive(self, pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def process(self, script, **options):
+        p = subprocess.Popen(['bash', '-c', script], **options)
+        def cleanup():
+            p.kill()
+            p.wait()
+        self.addCleanup(cleanup)
+        return p
+
+    def stubborn(self):
+        """A process that ignores TERM."""
+        ready = self.root/'stubborn'
+        p = self.process(f'trap "" TERM; echo $$ > {ready}; exec sleep 300')
+        self.read_pid(ready)
+        return p
+
+    def family(self):
+        """A parent that dies on TERM and its child that ignores it."""
+        ready = self.root/'child'
+        parent = self.process(f"""bash -c 'trap "" TERM; echo $$ > {ready}; exec sleep 300' & wait""")
+        child = self.read_pid(ready)
+        self.addCleanup(lambda: self.alive(child) and os.kill(child, signal.SIGKILL))
+        return parent, child
+
+    def record(self, pid, dispatch='dispatch-x'):
+        """Write a real job record for pid."""
+        start = subprocess.run(['/bin/ps', '-p', str(pid), '-o', 'lstart='], env=dict(os.environ, LC_ALL='C'),
+                               capture_output=True, text=True, check=True).stdout.strip()
+        jobs = self.state/'jobs'
+        jobs.mkdir(parents=True, exist_ok=True)
+        path = jobs/f'token-{pid}'
+        path.write_text(json.dumps({'pid': pid, 'pstart': start, 'token': f'token-{pid}', 'dispatch': dispatch,
+                                    'terminal': '', 'command': 'fixture'}))
+        return path
+
+    def records(self):
+        jobs = self.state/'jobs'
+        return [p for p in jobs.glob('*') if not p.name.startswith('.')] if jobs.exists() else []
+
+    def release(self, *flags):
+        return subprocess.run([sys.executable, str(scripts/'heavy-gate.py'), 'release',
+                               *(flags or ('--dispatch', 'dispatch-x'))],
+                              env=self.env, text=True, capture_output=True, timeout=60)
+
+    def gate(self, label, dispatch='', terminal='', measure=False, env=None):
+        """Start a real gate whose command writes its pid to pid-<label>."""
+        pidfile = self.root/f'pid-{label}'
+        env = dict(env or self.gate_env)
+        if dispatch:
+            env['HEAVY_GATE_DISPATCH_ID'] = dispatch
+        if terminal:
+            env['ORCA_TERMINAL_HANDLE'] = terminal
+        p = subprocess.Popen(['bash', str(scripts/'heavy-gate.sh'), *(['--measure'] if measure else []), '--',
+                              'bash', '-c', f'echo $$ > {pidfile}; exec sleep 300'], env=env, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.processes.append(p)
+        return p, pidfile
+
+    def refused(self, p, pidfile, status):
+        _out, err = p.communicate(timeout=20)
+        self.assertEqual(p.returncode, status, err)
+        self.assertFalse(pidfile.exists(), 'the command ran')
+        return err
+
+    def marker(self, key, when):
+        (self.state/'released').mkdir(parents=True, exist_ok=True)
+        (self.state/'released'/key).write_text(repr(when))
+
+    def read_only(self, name):
+        if os.geteuid() == 0:
+            self.skipTest('root ignores directory permissions')
+        folder = self.state/name
+        folder.mkdir(parents=True, exist_ok=True)
+        folder.chmod(0o555)
+        self.addCleanup(folder.chmod, 0o755)
+
+    def test_gate_pid_reused_before_term_gets_no_signal(self):
+        p = self.stubborn()
+        record = self.record(p.pid)
+        self.ps_stub('reuse', '-p', p.pid)
+        done = self.release()
+        self.assertEqual((done.returncode, done.stdout), (0, ''), done.stderr)
+        self.assertIsNone(p.poll())
+        self.assertFalse(record.exists())
+
+    def test_gate_identity_change_between_term_and_kill_is_not_killed(self):
+        p = self.stubborn()
+        self.record(p.pid)
+        self.ps_stub('reuse', '-p', p.pid, 3)  # step 1 and the TERM check see the real start time
+        done = self.release()
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIsNone(p.poll(), 'KILL was sent to a pid that changed identity')
+
+    def test_descendant_reused_before_kill_survives(self):
+        parent, child = self.family()
+        self.record(parent.pid)
+        self.ps_stub('reuse', '-p', child)
+        done = self.release()
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIsNotNone(parent.poll())
+        self.assertTrue(self.alive(child), 'a reused child pid was signalled')
+
+    def test_reparented_descendant_is_still_killed(self):
+        parent, child = self.family()
+        record = self.record(parent.pid)
+        done = self.release()
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn('stopped heavy-gate job', done.stdout)
+        self.wait_until(lambda: not self.alive(child), 'the reparented child to die')
+        self.assertFalse(record.exists())
+
+    def test_release_never_signals_the_process_group(self):
+        leader = self.process('exec sleep 300', preexec_fn=os.setpgrp)
+        member = self.process('exec sleep 300', preexec_fn=lambda: os.setpgid(0, leader.pid))
+        self.assertEqual(os.getpgid(member.pid), leader.pid)
+        self.record(leader.pid)
+        done = self.release()
+        self.assertIn('stopped heavy-gate job', done.stdout)
+        self.assertIsNotNone(leader.poll())
+        self.assertIsNone(member.poll(), 'a group member the record does not name was signalled')
+
+    def test_ps_failing_at_the_gate_check_keeps_the_record(self):
+        p = self.stubborn()
+        record = self.record(p.pid)
+        self.ps_stub('fail', '-p', p.pid)
+        done = self.release()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('could not stop heavy-gate job', done.stdout)
+        self.assertTrue(record.exists())
+        self.assertIsNone(p.poll())
+
+    def test_ps_failing_at_the_descendant_snapshot_still_stops_the_gate(self):
+        p = self.stubborn()
+        self.record(p.pid)
+        self.ps_stub('fail', '-A')
+        done = self.release()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('could not check the child processes', done.stdout)
+        self.assertEqual(p.wait(timeout=10), -signal.SIGKILL)
+
+    def test_ps_failing_at_the_check_before_kill_sends_no_kill(self):
+        p = self.stubborn()
+        record = self.record(p.pid)
+        self.ps_stub('fail', '-p', p.pid, 3)
+        done = self.release()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('could not stop heavy-gate job', done.stdout)
+        self.assertTrue(record.exists())
+        self.assertIsNone(p.poll())
+
+    def test_ps_failing_at_registration_stops_the_gate(self):
+        (self.root/'ps.ctl').write_text('')
+        (self.stub/'ps').write_text('#!/usr/bin/env bash\nexit 1\n')
+        p, pidfile = self.gate('x', dispatch='dispatch-x', env=self.env)
+        self.assertIn('cannot read its own process start time', self.refused(p, pidfile, 1))
+
+    def test_release_marker_not_written_still_stops_the_job(self):
+        self.config(2)
+        gate_x, pidfile = self.gate('x', dispatch='dispatch-x')
+        pid = self.read_pid(pidfile)
+        self.read_only('released')
+        done = self.release()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('release marker was not written', done.stdout)
+        self.assertIn('stopped heavy-gate job', done.stdout)
+        gate_x.wait(timeout=10)
+        self.wait_until(lambda: not self.alive(pid), 'the job to die')
+
+    def test_gate_with_unwritable_released_folder_does_not_run(self):
+        self.read_only('released')
+        self.refused(*self.gate('x', dispatch='dispatch-x'), 1)
+
+    def test_gate_with_unwritable_jobs_folder_does_not_run(self):
+        self.read_only('jobs')
+        self.refused(*self.gate('x', dispatch='dispatch-x'), 1)
+
+    def test_unreadable_marker_stops_the_gate(self):
+        self.config(2)
+        (self.state/'released'/'dispatch-x').mkdir(parents=True)
+        self.refused(*self.gate('x', dispatch='dispatch-x'), 76)
+
+    def test_marker_written_after_the_gate_started_stops_it(self):
+        self.config(2)
+        self.marker('dispatch-x', time.time() + 60)
+        self.refused(*self.gate('x', dispatch='dispatch-x'), 76)
+        self.assertEqual(self.records(), [])
+
+    def test_measure_gate_released_before_it_starts_does_not_run(self):
+        self.config(2)
+        self.marker('dispatch-x', time.time() + 60)
+        self.refused(*self.gate('m', dispatch='dispatch-x', measure=True), 76)
+
+    def test_gate_with_only_a_terminal_handle_is_released_by_it(self):
+        self.config(2)
+        gate_x, pidfile = self.gate('x', terminal='term_one')
+        pid = self.read_pid(pidfile)
+        self.assertEqual(self.release('--terminal', 'term_two').stdout, '')
+        self.assertTrue(self.alive(pid))
+        self.assertIn('stopped heavy-gate job', self.release('--terminal', 'term_one').stdout)
+        gate_x.wait(timeout=10)
+        self.wait_until(lambda: not self.alive(pid), 'the job to die')
+
+    def test_gate_started_after_a_release_of_the_same_terminal_runs(self):
+        self.config(2)
+        self.marker('term_reused', time.time() - 30)
+        _gate, pidfile = self.gate('x', terminal='term_reused')
+        self.assertTrue(self.alive(self.read_pid(pidfile)))
+
+    def test_release_calls_no_simctl_shutdown(self):
+        p = self.stubborn()
+        self.record(p.pid)
+        self.assertIn('stopped heavy-gate job', self.release().stdout)
+        log = self.root/'xcrun.log'
+        self.assertNotIn('shutdown', log.read_text() if log.exists() else '')
+
+    def test_release_stops_queued_and_running_jobs_of_one_dispatch_only(self):
+        self.config(2)
+        gate_y, file_y = self.gate('y', dispatch='dispatch-y')
+        pid_y = self.read_pid(file_y)
+        running, file_x = self.gate('x', dispatch='dispatch-x')
+        pid_x = self.read_pid(file_x)
+        queued, queued_file = self.gate('q', dispatch='dispatch-x')
+        self.wait_until(lambda: len(self.records()) == 3, 'three records')
+        self.assertFalse(queued_file.exists())
+        done = self.release()
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn('stopped heavy-gate job', done.stdout)
+        # the queued gate is stopped by release, or refuses itself (76) when the freed slot lets it see the marker first
+        self.assertNotEqual(running.wait(timeout=10), 0)
+        self.assertNotEqual(queued.wait(timeout=10), 0)
+        self.wait_until(lambda: not self.alive(pid_x), 'the running job to die')
+        self.assertFalse(queued_file.exists())
+        self.assertTrue(self.alive(pid_y))
+        self.assertIsNone(gate_y.poll())
+
+    def test_measure_job_is_recorded_and_stopped(self):
+        self.config(2)
+        gate_x, pidfile = self.gate('m', dispatch='dispatch-x', measure=True)
+        pid = self.read_pid(pidfile)
+        self.assertIn('stopped heavy-gate job', self.release().stdout)
+        gate_x.wait(timeout=10)
+        self.wait_until(lambda: not self.alive(pid), 'the job to die')
+
+    def test_record_removal_that_raises_still_frees_the_slot(self):
+        self.config(1)
+        real_register = module.register_job
+
+        def register(started, command):
+            job = real_register(started, command)
+            job.path = mock.Mock(unlink=mock.Mock(side_effect=PermissionError('cannot remove')))
+            return job
+
+        args = module.argparse.Namespace(weight=1, head_checks=False, memory_mb=None, max_wait=None, measure=False,
+                                         command=['--', 'true'])
+        with mock.patch.dict(os.environ, dict(self.gate_env, HEAVY_GATE_DISPATCH_ID='dispatch-x')), \
+                mock.patch.object(module, 'register_job', side_effect=register), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(module.gate(args), 0)
+        again = subprocess.run(['bash', str(scripts/'heavy-gate.sh'), '--', 'true'], env=self.gate_env, text=True,
+                               capture_output=True, timeout=20)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertNotIn('waiting for', again.stderr)
+
+    def test_gate_without_an_identity_records_nothing(self):
+        self.config(2)
+        done = subprocess.run(['bash', str(scripts/'heavy-gate.sh'), '--', 'true'], env=self.gate_env, text=True,
+                              capture_output=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.records(), [])
+
+    def test_release_writes_markers_and_deletes_day_old_ones(self):
+        self.marker('stale-key', time.time() - 90000)
+        before = time.time()
+        self.assertEqual(self.release('--dispatch', 'dispatch-x', '--terminal', 'term_x').returncode, 0)
+        self.assertGreaterEqual(float((self.state/'released/dispatch-x').read_text()), before)
+        self.assertTrue((self.state/'released/term_x').exists())
+        self.assertFalse((self.state/'released/stale-key').exists())
+
+    def test_release_with_no_id_is_an_error(self):
+        done = subprocess.run([sys.executable, str(scripts/'heavy-gate.py'), 'release'], env=self.env,
+                              capture_output=True, timeout=30)
+        self.assertNotEqual(done.returncode, 0)
+
+    def test_broken_record_is_reported_and_kept(self):
+        (self.state/'jobs').mkdir(parents=True)
+        (self.state/'jobs'/'broken').write_text('not json')
+        done = self.release()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('could not stop', done.stdout)
+        self.assertTrue((self.state/'jobs'/'broken').exists())
+
+
 class CalibrationMathTests(unittest.TestCase):
     def readings(self, walls=(10, 14, 16), memory=(30, 60, 70)):
         return [dict(copies=n, wall_seconds=w, peak_memory_percent=m)
@@ -1583,6 +1931,7 @@ class CalibrationMathTests(unittest.TestCase):
 suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(GateTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(LightOnlyHostTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(SimulatorSlotTests),
+                           unittest.defaultTestLoader.loadTestsFromTestCase(ReleaseTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(CalibrationMathTests)])
 if os.environ.get('HEAVY_GATE_TEST_FILTER'):
     names = os.environ['HEAVY_GATE_TEST_FILTER'].split(',')
