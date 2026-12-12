@@ -707,6 +707,33 @@ check "1142 peer level with the coordinator installs no node" \
   "$(grep -q '^asdf install' "$apply_log" && echo 1 || echo 0)"
 check "1142 peer level with the coordinator keeps its node line" "$(grep -qx 'nodejs 24.22.2' "$node_home/.tool-versions"; echo $?)"
 
+# 2473: --apply moves the coordinator's own node to the latest, then peers follow it, and a rerun is quiet
+: > "$apply_log"; printf 'nodejs 24.22.0\n' > "$node_home/.tool-versions"; printf '  24.22.0\n' > "$node_home/asdf-list"
+printf '#!/usr/bin/env bash\necho "asdf $*" >> %q\nlf=%q\nif [ "${1:-}" = list ]; then cat "$lf"; elif [ "${1:-}" = install ]; then echo "  $3" >> "$lf"; fi\nexit 0\n' \
+  "$apply_log" "$node_home/asdf-list" > "$node_bin/asdf"
+coord_node_apply() { # <coordinator node> <worker node> [flags]
+  local c=$1 w=$2; shift 2
+  HOME="$node_home" PATH="$fake_bin:/usr/bin:/bin" FLEET_TOOLCHAIN_PATH="$node_bin:$fake_bin:/usr/bin:/bin" FLEET_ORCA_APP_BIN="$fake_bin" \
+    DOTFILES_DIR="$fake_dotfiles" FLEET_PULL_CONFIG="$tmp/fleet-peer.json" FLEET_TOOLCHAIN_RUN="$tmp/peer-ssh" \
+    FLEET_TOOLCHAIN_VERSIONS="{\"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"$c\"},
+      \"worker-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"$w\"}}" \
+    "$fake_dotfiles/script/fleet-toolchain-check.sh" "$@" 2>&1
+}
+out=$(coord_node_apply 24.22.0 24.22.0 --apply)
+check "2473 the report names the coordinator below the latest node" \
+  "$(coord_node_apply 24.22.0 24.22.0 | grep -q 'coord-a node 24.22.0 is below latest 24.22.1'; echo $?)"
+check "2473 --apply installs the latest node on the coordinator" "$(grep -q '^asdf install nodejs 24.22.1' "$apply_log"; echo $?)"
+check "2473 --apply prints the coordinator's node upgrade" "$(grep -q 'coord-a apply: node 24.22.1 installed' <<<"$out"; echo $?)"
+check "2473 the coordinator's node line moves to the latest" "$(grep -qx 'nodejs 24.22.1' "$node_home/.tool-versions"; echo $?)"
+check "2473 peers follow the new coordinator node, never its old one" \
+  "$(grep -q 'worker-a apply: node 24.22.1 installed' <<<"$out" && ! grep -q 'install nodejs 24.22.0' "$apply_log"; echo $?)"
+check "2473 --apply ends with the clean line when nothing is left" "$(tail -1 <<<"$out" | grep -qx 'fleet-toolchain-check: clean'; echo $?)"
+: > "$apply_log"
+out=$(coord_node_apply 24.22.1 24.22.1)
+check "2473 a rerun at the latest prints no node line" "$([ -z "$out" ]; echo $?)"
+out=$(coord_node_apply 24.22.1 24.22.1 --apply)
+check "2473 a rerun of --apply installs no node" "$(grep -q '^asdf install' "$apply_log" && echo 1 || echo 0)"
+
 # 1142: the probe reads node from $HOME, so a repo checkout pinning a node the host lacks cannot make it unreadable
 probe_bin="$tmp/probe-bin"; mkdir -p "$probe_bin" "$tmp/probe-cwd"
 printf '#!/usr/bin/env bash\n[ -f .tool-versions ] && { echo "No version is set for command node" >&2; exit 1; }\necho v24.22.3\n' > "$probe_bin/node"
@@ -1014,6 +1041,24 @@ check "K2 stopped Linux keeps active and previous and deletes the older release"
   "$([ "$rc" = 0 ] && [ -d "$FX/remote/orcad-0.2" ] && [ -d "$FX/remote/orcad-0.1" ] && [ ! -e "$FX/remote/orcad-0.0" ]; echo $?)"
 linux_fixture; row 50 1 "/x/node $FX/remote/orcad-0.0/daemon-entry.js"; entry prune Linux >/dev/null
 check "K2 a release a process runs from is kept" "$([ -d "$FX/remote/orcad-0.0" ]; echo $?)"
+
+# 2473: a folder named orcad-* that is not a release (Orca's rollback snapshots) is never reported as unused or deleted,
+# and prune says once why it kept it; real unused releases are still pruned
+linux_fixture; mkdir -p "$FX/remote/orcad-state-snapshots/pre-0.2"
+out=$(entry report Linux)
+check "2473 report names no unused orcad for a non-release folder" "$(grep -q 'orca_unused_orcad orcad-state-snapshots' <<<"$out" && echo 1 || echo 0)"
+check "2473 report still names an unused release" "$(grep -q 'orca_unused_orcad orcad-0.0' <<<"$out"; echo $?)"
+out=$(entry prune Linux); rc=$?
+check "2473 prune keeps the non-release folder and says why" \
+  "$([ "$rc" = 0 ] && [ -d "$FX/remote/orcad-state-snapshots/pre-0.2" ] && grep -q 'orca kept folder orcad-state-snapshots, it is not an Orca release' <<<"$out"; echo $?)"
+check "2473 prune removes the unused release" "$([ ! -e "$FX/remote/orcad-0.0" ]; echo $?)"
+out=$(entry report Linux)
+check "2473 a rerun prints no orca_unused_orcad line" "$(grep -q orca_unused_orcad <<<"$out" && echo 1 || echo 0)"
+linux_fixture; out=$(entry apply Linux)
+check "2473 --apply removes the unused release and ends with the clean line" \
+  "$([ ! -e "$FX/remote/orcad-0.0" ] && tail -1 <<<"$out" | grep -qx 'fleet-toolchain-check: clean'; echo $?)"
+linux_fixture; printf '{broken' > "$FX/remote/orcad-active.json"; out=$(entry apply Linux)
+check "2473 --apply names what it left for the owner" "$(tail -1 <<<"$out" | grep -q 'fleet-toolchain-check: left for the owner: .*apply: orca prune'; echo $?)"
 
 mac_fixture; grep -v 'Contents/MacOS/Orca Agents --' "$FX/ps" > "$FX/ps.new"; mv "$FX/ps.new" "$FX/ps"
 before=$(files); out=$(entry prune); rc=$?

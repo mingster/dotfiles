@@ -14,7 +14,7 @@
 #   orca_stale_launchd <label>
 #   orca_stale_daemon_file <name>
 #   orca_unused_terminal_host <folder>
-#   orca_unused_orcad <folder>
+#   orca_unused_orcad <folder>   (only orcad-<version> folders; other orcad-* folders are Orca data and are kept, prune says so)
 #
 # Test seams: FLEET_PROBE_OS, FLEET_PROBE_PS_CMD, FLEET_PROBE_LAUNCHCTL_CMD, FLEET_PROBE_KILL_CMD,
 # FLEET_ORCA_SUPPORT_DIR, FLEET_ORCA_REMOTE_DIR, FLEET_ORCA_WAIT_SECS (daemon stop wait, default 15).
@@ -193,11 +193,16 @@ EOF
   printf '%s' "$out"
 }
 
+orca_orcad_is_release() { # <orcad-name>: a release folder is named orcad-<version>, which starts with a digit
+  case "$1" in orcad-[0-9]*) return 0 ;; *) return 1 ;; esac
+}
+
 orca_classify_linux() {
   local dir name
   for dir in "$(orca_remote_dir)"/orcad-*; do
     [ -d "$dir" ] && [ ! -L "$dir" ] || continue
     name=${dir##*/}
+    orca_orcad_is_release "$name" || continue # Orca's own data folders (rollback snapshots) are not releases
     [ "$name" = "orcad-$ORCA_ACTIVE" ] && continue
     [ -n "$ORCA_PREVIOUS" ] && [ "$name" = "orcad-$ORCA_PREVIOUS" ] && continue
     orca_name_in_use "$name" && continue
@@ -250,7 +255,7 @@ orca_remove_path() { # <path>: true only when it is gone; a symlink is removed, 
 # Deletes exactly what the report names and stops at the first failure. Prints "__orca_prune__ <text>"
 # for each result and "__apply_failed__ <text>" for a failure, the markers fleet-toolchain-check.sh reads.
 orca_prune() {
-  local lines kind item what ok
+  local lines kind item what ok dir
   if ! orca_snapshot; then
     echo "__apply_failed__ orca prune: nothing deleted, orca_probe_error $ORCA_ERR"
     return 1
@@ -262,6 +267,13 @@ orca_prune() {
   if [ "$ORCA_OS" = Darwin ] && ! orca_has_agents; then
     echo "__orca_prune__ prune skipped, no live Orca Agents daemon to compare with"
     return 0
+  fi
+  if [ "$ORCA_OS" = Linux ]; then
+    for dir in "$(orca_remote_dir)"/orcad-*; do
+      [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+      orca_orcad_is_release "${dir##*/}" ||
+        echo "__orca_prune__ kept folder ${dir##*/}, it is not an Orca release (Orca's own rollback data)"
+    done
   fi
   while read -r kind item <&3; do
     ok=0
