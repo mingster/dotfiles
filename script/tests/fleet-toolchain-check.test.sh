@@ -20,6 +20,12 @@ export FLEET_PROBE_OS=Linux FLEET_PROBE_PS_CMD="$tmp/safe-bin/ps" \
   FLEET_PROBE_LAUNCHCTL_CMD="$tmp/safe-bin/launchctl" FLEET_PROBE_KILL_CMD="$tmp/safe-bin/kill"
 pass=0; fail=0
 check() { if [ "$2" = 0 ]; then pass=$((pass+1)); echo "ok   $1"; else fail=$((fail+1)); echo "FAIL $1"; fi; }
+# 2473: an action run that leaves something exits 1 and its last line names it
+left_has() { # <output> <exit code> <entry>
+  local last; last=$(tail -1 <<<"$1")
+  [ "$2" = 1 ] && [[ $last == 'fleet-toolchain-check: left for the owner: '* ]] && grep -qF -- "$3" <<<"$last"
+}
+is_clean() { [ "$2" = 0 ] && [ "$(tail -1 <<<"$1")" = 'fleet-toolchain-check: clean' ]; }
 
 mkdir -p "$tmp/state" "$tmp/ws-empty"
 export FLEET_DRIFT_WORKSPACES="$tmp/ws-empty" NODE_MODULES_STORE="$tmp/store-empty"
@@ -151,6 +157,9 @@ make_tool "$fake_bin" claude "2.1.319 (Claude Code)"
 make_tool "$fake_bin" agent "2026.11.05-86047df"
 make_tool "$fake_bin" agy "1.5.3"
 make_tool "$fake_bin" grok "0.1.0"
+# Every apply sets the host's node, so each fixture host has an asdf that lists the versions the tests use
+fake_asdf() { printf '#!/usr/bin/env bash\n[ "${1:-}" != list ] || printf "  %%s\\n" 24.22.0 24.22.1 24.22.2 24.22.3\n' > "$1/asdf"; chmod +x "$1/asdf"; }
+fake_asdf "$fake_bin"
 
 remote_bin="$tmp/remote-bin"
 mkdir -p "$remote_bin"
@@ -338,7 +347,7 @@ cp "$here/agy-signin.py" "$fake_dotfiles/script/"
 out_in=$(run_update_agy 'gemini-3.5-flash  Gemini 3.5 Flash')
 check "--update-agy runs agy update" "$(grep -q '^agy update' "$apply_log"; echo $?)"
 check "--update-agy probes agy models in an Orca terminal" "$(grep 'terminal create' "$apply_log" | grep -q 'agy.* models'; echo $?)"
-check "--update-agy says nothing when the host is still signed in" "$([ -z "$out_in" ]; echo $?)"
+check "--update-agy says only the clean line when the host is still signed in" "$([ "$out_in" = 'fleet-toolchain-check: clean' ]; echo $?)"
 out_out=$(run_update_agy 'Please sign in to view available models')
 check "--update-agy names the signed out host in one notice" "$([ "$(echo "$out_out" | grep -c 'signed agy out on: coord-a')" = 1 ]; echo $?)"
 check "--update-agy marks the signed out host unavailable" "$(grep -q coord-a "$tmp/agy-state.json"; echo $?)"
@@ -351,6 +360,18 @@ out_clr=$(AGY_STATE_OVERRIDE="$tmp/ro-state/state.json" run_update_agy 'gemini-3
 chmod 755 "$tmp/ro-state"
 check "--update-agy reports a mark it could not clear" "$(echo "$out_clr" | grep -q 'could not be cleared'; echo $?)"
 check "--update-agy reports an unknown probe result" "$(echo "$out_unk" | grep -q 'sign-in state unknown'; echo $?)"
+agy_left() { left_has "$1" 1 "$2"; echo $?; } # run_update_agy's exit code is checked once, below
+check "2473 T11 row 21: a signed out agy is in the closing line" "$(agy_left "$out_out" 'coord-a agy signed out, sign in: agy-signin-host.sh coord-a')"
+check "2473 T11 row 22: a mark not written is in the closing line" "$(agy_left "$out_ro" 'coord-a agy-unavailable mark not written')"
+check "2473 T11 row 23: a mark not cleared is in the closing line" "$(agy_left "$out_clr" 'coord-a agy-unavailable mark not cleared')"
+check "2473 T11 row 24: an unknown sign-in is in the closing line" "$(agy_left "$out_unk" 'coord-a agy sign-in unknown')"
+out=$(run_update_agy 'Please sign in to view available models'); rc=$?
+check "2473 T11 a signed out agy exits 1 with its closing line" "$(left_has "$out" "$rc" 'agy signed out'; echo $?)"
+cp "$fake_bin/agy" "$tmp/agy.ok"
+printf '#!/usr/bin/env bash\necho "download failed" >&2\nexit 1\n' > "$fake_bin/agy"
+out=$(run_update_agy 'gemini-3.5-flash'); rc=$?
+cp "$tmp/agy.ok" "$fake_bin/agy"
+check "2473 row 20: a failed agy update is in the closing line" "$(left_has "$out" "$rc" 'coord-a agy update failed: download failed'; echo $?)"
 
 # 842: --apply prints a failing command, swaps Apple jq for Homebrew jq,
 # and moves a peer below the coordinator to the coordinator's claude and bun, never past it
@@ -367,6 +388,7 @@ EOS
   chmod +x "$peer_bin/$cli"
 done
 printf '#!/usr/bin/env bash\necho "jq-1.7.1-apple"\n' > "$peer_bin/jq"; chmod +x "$peer_bin/jq"
+fake_asdf "$peer_bin"
 cat > "$fake_bin/claude" <<EOS
 #!/usr/bin/env bash
 [ "\${1:-}" = "--version" ] && { echo "1.0.0"; exit 0; }
@@ -398,6 +420,8 @@ peer_apply_out=$(
 peer_apply_rc=$?
 check "842 --apply prints the failing command and its error" \
   "$(echo "$peer_apply_out" | grep -q 'coord-a apply: claude update failed: network down'; echo $?)"
+check "2473 row 9: a failed apply step is in the closing line" \
+  "$(left_has "$peer_apply_out" "$peer_apply_rc" 'coord-a apply: claude update failed: network down'; echo $?)"
 check "842 --apply failure exits non-zero" "$([ "$peer_apply_rc" -ne 0 ] && echo 0 || echo 1)"
 check "842 --apply installs Homebrew jq over Apple jq" "$(grep -q '^brew install jq' "$peer_log"; echo $?)"
 check "842 peer below the coordinator installs the coordinator's claude" \
@@ -438,8 +462,11 @@ dead_out=$(
   }" \
   "$fake_dotfiles/script/fleet-toolchain-check.sh" --apply 2>&1
 )
+dead_rc=$?
 check "842 a dead ssh during apply is printed" \
   "$(echo "$dead_out" | grep -q 'worker-a apply: stopped with exit 255: Connection reset by peer'; echo $?)"
+check "2473 T14 row 13: ssh dying mid apply is in the closing line" \
+  "$(left_has "$dead_out" "$dead_rc" 'worker-a apply stopped with exit 255'; echo $?)"
 
 # 842: a peer runs bootstrap from its own home, not the coordinator's absolute path
 home_a="$tmp/home-a"; home_b="$tmp/home-b"
@@ -499,6 +526,7 @@ echo "\$STUB_HOST yay \$*" >> "$orca_log"
 exit 0
 EOS
 chmod +x "$orca_bin_dir/uname" "$orca_bin_dir/ps" "$orca_bin_dir/curl" "$orca_bin_dir/ditto" "$orca_bin_dir/yay"
+fake_asdf "$orca_bin_dir"
 cat > "$tmp/orca-ssh" <<EOS
 #!/usr/bin/env bash
 while [ \$# -gt 0 ]; do case "\$1" in -o) shift 2 ;; -*) shift ;; *) host=\$1; shift; break ;; esac; done
@@ -535,6 +563,9 @@ orca_out=$(FAKE_PS=$'/usr/sbin/sshd\n2.1.319\nclaude --dangerously-skip-permissi
 check "842 peer with live agents is skipped and named" \
   "$(echo "$orca_out" | grep -q 'worker-a apply: orca upgrade skipped, live agents: claude'; echo $?)"
 check "842 peer with live agents downloads nothing" "$(grep -q '^worker-a curl' "$orca_log" && echo 1 || echo 0)"
+out=$(FAKE_PS=$'/usr/sbin/sshd\nclaude' orca_apply 1.4.251); rc=$?
+check "2473 row 12: a skipped Orca upgrade is in the closing line" \
+  "$(left_has "$out" "$rc" 'worker-a orca upgrade skipped, live agents: claude'; echo $?)"
 check "1577 peer with only grok live is skipped and named" \
   "$(FAKE_PS=$'/usr/sbin/sshd\ngrok' orca_apply 1.4.251 | grep -q 'worker-a apply: orca upgrade skipped, live agents: grok'; echo $?)"
 check "1577 TOOLS lists grok" "$(grep -q '^TOOLS=.*\bgrok\b' "$here/fleet-toolchain-check.sh"; echo $?)"
@@ -597,7 +628,7 @@ orca_out=$(FAKE_UNAME_S=Linux orca_apply 1.4.251); orca_rc=$?
 mv "$orca_bin_dir/yay.off" "$orca_bin_dir/yay"
 check "842 Linux without yay is skipped, not failed" \
   "$(echo "$orca_out" | grep -q 'worker-a apply: orca upgrade skipped, no yay on this host'; echo $?)"
-check "842 Linux without yay exits 0" "$orca_rc"
+check "842 Linux without yay exits 1, the skip is left for the owner" "$([ "$orca_rc" = 1 ]; echo $?)"
 : > "$orca_log"
 orca_apply 1.4.253 >/dev/null
 check "842 peer level with the coordinator leaves Orca alone" "$(grep -qE '^worker-a (curl|yay)' "$orca_log" && echo 1 || echo 0)"
@@ -685,7 +716,8 @@ check "1075 probe never prints values" "$(echo "$probe_ok$probe_miss" | grep -q 
 # 1142: --apply installs the coordinator's node on a peer below it, even when the peer's dotfiles pin is stale
 : > "$apply_log"
 node_bin=$peer_bin; node_home="$tmp/node-home"; mkdir -p "$node_home"
-printf '#!/usr/bin/env bash\necho "asdf $*" >> %q\n[ "${1:-}" = list ] && echo "  24.22.2"\nexit 0\n' "$apply_log" > "$node_bin/asdf"
+printf '#!/usr/bin/env bash\necho "asdf $*" >> %q\nif [ "${1:-}" = list ]; then echo "  24.22.2"; cat %q 2>/dev/null; elif [ "${1:-}" = install ]; then echo "  $3" >> %q; fi\nexit 0\n' \
+  "$apply_log" "$node_home/installed" "$node_home/installed" > "$node_bin/asdf"
 chmod +x "$node_bin/asdf"
 printf 'python 3.15.2\nnodejs 24.22.2\n' > "$node_home/.tool-versions"
 node_peer_apply() { # <worker node> <coordinator node> -> runs --apply against fake-dotfiles; asdf calls land in $apply_log
@@ -701,11 +733,11 @@ check "1142 peer below the coordinator installs the coordinator's node" \
 check "1142 peer below the coordinator gets its ~/.tool-versions node moved" \
   "$(grep -qx 'nodejs 24.22.3' "$node_home/.tool-versions"; echo $?)"
 check "1142 other ~/.tool-versions lines are kept" "$(grep -qx 'python 3.15.2' "$node_home/.tool-versions"; echo $?)"
-: > "$apply_log"; printf 'nodejs 24.22.2\n' > "$node_home/.tool-versions"
+: > "$apply_log"; printf 'nodejs 24.22.3\n' > "$node_home/.tool-versions"
 node_peer_apply 24.22.3 24.22.3
 check "1142 peer level with the coordinator installs no node" \
   "$(grep -q '^asdf install' "$apply_log" && echo 1 || echo 0)"
-check "1142 peer level with the coordinator keeps its node line" "$(grep -qx 'nodejs 24.22.2' "$node_home/.tool-versions"; echo $?)"
+check "1142 peer level with the coordinator keeps its node line" "$(grep -qx 'nodejs 24.22.3' "$node_home/.tool-versions"; echo $?)"
 
 # 1142: the probe reads node from $HOME, so a repo checkout pinning a node the host lacks cannot make it unreadable
 probe_bin="$tmp/probe-bin"; mkdir -p "$probe_bin" "$tmp/probe-cwd"
@@ -836,6 +868,7 @@ for spec in "git:git version 2.56.0" "gh:gh version 2.103.3" "jq:jq-1.8.2" "pyth
   make_tool "$hy" "${spec%%:*}" "${spec#*:}"
 done
 cp "$fake_bin/hostname" "$hy/hostname"
+fake_asdf "$hy"
 cat > "$hy/ps" <<'EOS'
 #!/usr/bin/env bash
 case "$*" in
@@ -936,7 +969,8 @@ hy_run() { # <os> <coordinator orca version> [flags...]: run the check on the lo
     FLEET_PROBE_OS="$os" FLEET_ORCA_SUPPORT_DIR="$S" FLEET_ORCA_REMOTE_DIR="$FX/remote" \
     FLEET_PROBE_PS_CMD="${HY_PS:-$hy/ps}" FLEET_PROBE_LAUNCHCTL_CMD="${HY_LC:-$hy/launchctl}" FLEET_PROBE_KILL_CMD="$hy/kill" \
     DOTFILES_DIR="$fake_dotfiles" FLEET_PULL_CONFIG="$tmp/fleet-hy.json" FLEET_TOOLCHAIN_LATEST_ORCA=1.4.253 \
-    FLEET_TOOLCHAIN_VERSIONS="$versions" "$fake_dotfiles/script/fleet-toolchain-check.sh" "$@" 2>&1
+    FLEET_TOOLCHAIN_VERSIONS="$versions" FLEET_TOOLCHAIN_VERSIONS_AFTER="${versions/1.4.250/1.4.253}" \
+    "$fake_dotfiles/script/fleet-toolchain-check.sh" "$@" 2>&1
 }
 cp "$here/fleet-toolchain-check.sh" "$fake_dotfiles/script/"
 cp "$here/lib/toolchain-probe.sh" "$fake_dotfiles/script/lib/"
@@ -953,7 +987,8 @@ entry() { # <report|prune|apply|orca_mac> [os]
 for e in report prune apply orca_mac; do
   mac_fixture
   out=$(entry "$e"); rc=$?
-  check "2430 baseline $e exits 0 (rc=$rc)" "$rc"
+  want=0; [ "$e" != orca_mac ] || want=1 # the upgrade stops the daemons, so its prune is skipped and left for the owner
+  check "2430 baseline $e exits $want (rc=$rc)" "$([ "$rc" = "$want" ]; echo $?)"
 done
 
 fail_case() { # <name> <expected message> <entry...>: non-zero, the message, and every fixture file still there
@@ -1015,11 +1050,29 @@ check "K2 stopped Linux keeps active and previous and deletes the older release"
 linux_fixture; row 50 1 "/x/node $FX/remote/orcad-0.0/daemon-entry.js"; entry prune Linux >/dev/null
 check "K2 a release a process runs from is kept" "$([ -d "$FX/remote/orcad-0.0" ]; echo $?)"
 
+# 2473: a folder named orcad-* that is not a release (Orca's rollback snapshots) is never reported as unused or deleted,
+# and prune says why it kept it; real unused releases are still pruned
+linux_fixture; mkdir -p "$FX/remote/orcad-state-snapshots/pre-0.2"
+out=$(entry report Linux)
+check "2473 T15 report names the unused release and not the non-release folder" \
+  "$(grep -q 'orca_unused_orcad orcad-0.0' <<<"$out" && ! grep -q 'orca_unused_orcad orcad-state-snapshots' <<<"$out"; echo $?)"
+out=$(entry prune Linux); rc=$?
+check "2473 T15 prune keeps the non-release folder, says why, and removes the unused release" \
+  "$(is_clean "$out" "$rc" && [ -d "$FX/remote/orcad-state-snapshots/pre-0.2" ] && [ ! -e "$FX/remote/orcad-0.0" ] && grep -q 'orca kept folder orcad-state-snapshots, it is not an Orca release' <<<"$out"; echo $?)"
+
 mac_fixture; grep -v 'Contents/MacOS/Orca Agents --' "$FX/ps" > "$FX/ps.new"; mv "$FX/ps.new" "$FX/ps"
 before=$(files); out=$(entry prune); rc=$?
-check "K3 no live Orca Agents: skip line, exit 0" \
-  "$([ "$rc" = 0 ] && grep -q 'coord-a prune: orca prune skipped, no live Orca Agents daemon' <<<"$out"; echo $?)"
+check "K3 no live Orca Agents: skip line, exit 1" \
+  "$([ "$rc" = 1 ] && grep -q 'coord-a prune: orca prune skipped, no live Orca Agents daemon' <<<"$out"; echo $?)"
 check "K3 no live Orca Agents: nothing deleted" "$([ "$(files)" = "$before" ] && ! grep -qE '^(bootout|remove)' "$FX/launchctl.log"; echo $?)"
+check "2473 T13 row 16: a skipped prune is in the closing line" \
+  "$(left_has "$out" "$rc" 'coord-a orca prune skipped, no live Orca Agents daemon'; echo $?)"
+mac_fixture; touch "$FX/ps-exit1"; out=$(entry prune); rc=$?
+check "2473 row 14: a failed Orca probe during prune is in the closing line" \
+  "$(left_has "$out" "$rc" 'coord-a prune: orca prune: nothing deleted, orca_probe_error ps failed'; echo $?)"
+mac_fixture; touch "$FX/bootout-fails"; out=$(entry prune); rc=$?
+check "2473 row 15: an item prune cannot remove is in the closing line" \
+  "$(left_has "$out" "$rc" 'coord-a prune: orca prune: could not remove launchd job'; echo $?)"
 
 # Intel brew: only a bottle for this exact macOS (or "all") counts, for the formula and every dependency brew would
 # install or upgrade. Anything else compiles from source, so it is skipped.
@@ -1080,6 +1133,9 @@ check "x86_64 upgrades a formula bottled for this macOS, dependencies included" 
 check "x86_64 upgrades a formula with an all bottle" "$(grep -qx 'brew upgrade shellcheck' "$intel_log"; echo $?)"
 check "x86_64 skips a bottle for a newer macOS only" "$(grep -qx 'brew upgrade gh' "$intel_log" && echo 1 || echo 0)"
 check "x86_64 says which bottle is missing" "$(grep -q 'gh: no ventura bottle for gh, not building from source' <<<"$intel_out"; echo $?)"
+intel_out=$(intel_apply 13.7.8); intel_rc=$?
+check "2473 row 11: a brew skip is in the closing line" \
+  "$(left_has "$intel_out" "$intel_rc" 'coord-a gh not upgraded: no ventura bottle for gh'; echo $?)"
 check "x86_64 skips a formula whose outdated dependency has no bottle" "$(grep -qx 'brew upgrade jq' "$intel_log" && echo 1 || echo 0)"
 check "x86_64 names the unbottled dependency" "$(grep -q 'jq: no ventura bottle for sourcedep' <<<"$intel_out"; echo $?)"
 check "x86_64 upgrade leaves installed dependents alone, does not refresh formulae mid check, and forbids a source fallback" \
@@ -1174,7 +1230,7 @@ check "K5 the live job and ShipIt are never touched" \
 check "K11 stale job, files and folder are pruned and printed" \
   "$([ "$rc" = 0 ] && grep -q 'orca pruned launchd job com.stablyai.orca.terminal.abc.v73' <<<"$out" && grep -q 'orca pruned daemon file daemon-v73.sock' <<<"$out" && grep -q 'orca pruned folder terminal-host-old' <<<"$out" && ! grep -q v73 "$FX/lc" && [ ! -e "$S/daemon/daemon-v73.sock" ] && [ ! -e "$D/terminal-host-old" ]; echo $?)"
 out=$(entry prune); rc=$?
-check "K11 a second run finds nothing and exits 0" "$([ "$rc" = 0 ] && [ -z "$out" ]; echo $?)"
+check "K11 a second run finds nothing and exits 0" "$([ "$rc" = 0 ] && [ "$out" = 'fleet-toolchain-check: clean' ]; echo $?)"
 
 mac_fixture; row 500 1 "$(host_cmd terminal-host-other)"
 out=$(entry report)
@@ -1183,15 +1239,15 @@ check "K6 a second, mismatched pty host is reported with its PID" \
 check "K6 the matched pty host is not reported" "$(! grep -q 'mismatch terminal-host-live' <<<"$out"; echo $?)"
 
 mac_fixture; row 300 202 "vim notes.txt"; out=$(entry orca_mac); rc=$?
-check "K7 a busy terminal skips the upgrade and exits 0" \
-  "$([ "$rc" = 0 ] && grep -q 'coord-a apply: orca upgrade skipped, live terminals: vim$' <<<"$out" && ! grep -q 'orca upgraded' <<<"$out"; echo $?)"
+check "K7 a busy terminal skips the upgrade and exits 1" \
+  "$([ "$rc" = 1 ] && grep -q 'coord-a apply: orca upgrade skipped, live terminals: vim$' <<<"$out" && ! grep -q 'orca upgraded' <<<"$out"; echo $?)"
 check "K7 a busy terminal downloads nothing" "$(! grep -qE '^(curl|pkill|kill)' "$FX/events"; echo $?)"
 mac_fixture; row 300 101 "/bin/bash -c ./long-job.sh"; out=$(entry orca_mac)
 check "K7 a shell running a script is busy" "$(grep -q 'live terminals: bash' <<<"$out"; echo $?)"
 
 mac_fixture; row 90 1 "$FX/apps/Orca.app/Contents/MacOS/Orca"; out=$(entry orca_mac); rc=$?
-check "K8 a bare login and shell still upgrades" \
-  "$([ "$rc" = 0 ] && grep -q 'coord-a apply: orca upgraded to 1.4.253' <<<"$out"; echo $?)"
+check "K8 a bare login and shell still upgrades, and the skipped prune is left for the owner" \
+  "$([ "$rc" = 1 ] && left_has "$out" "$rc" 'coord-a orca prune skipped' && grep -q 'coord-a apply: orca upgraded to 1.4.253' <<<"$out"; echo $?)"
 check "K10 quit, stop both daemons, then replace and reopen" \
   "$([ "$(tr '\n' ';' < "$FX/events")" = 'curl;pkill;kill -TERM 100;kill -TERM 101;open new;' ]; echo $?)"
 
@@ -1217,6 +1273,134 @@ if command -v zsh >/dev/null 2>&1; then
   under_zsh=$(hy_env "$(command -v zsh)" -f -c "$(cat "$here/lib/app-path.sh" "$here/lib/orca-daemon.sh" "$here/lib/toolchain-probe.sh")" 2>/dev/null | grep '^orca_')
   check "K13 the ssh payload prints the same lines under zsh" "$([ "$under_zsh" = "$in_place" ]; echo $?)"
 fi
+# 2473 T1
+check "2473 T1 only fail() sets rc=1" \
+  "$([ "$(grep -c 'rc=1' "$here/fleet-toolchain-check.sh")" = 1 ] && grep -q '^fail() {.*rc=1; }' "$here/fleet-toolchain-check.sh"; echo $?)"
+
+# The verdict reads the fleet again: the reading before the action is level, the one after is what each case changes
+level="{\"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\"},
+  \"worker-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\"}}"
+verdict_run() { # <jq filter for the reading after> [jq filter for the reading before]
+  local before after
+  before=$(jq -c "${2:-.}" <<<"$level"); after=$(jq -c "$1" <<<"$level")
+  out=$(PATH="$fake_bin:/usr/bin:/bin" FLEET_TOOLCHAIN_PATH="$fake_bin:/usr/bin:/bin" DOTFILES_DIR="$fake_dotfiles" \
+    FLEET_PULL_CONFIG="$tmp/fleet-peer.json" FLEET_TOOLCHAIN_RUN="$tmp/ssh" FLEET_TOOLCHAIN_VERSIONS="$before" \
+    FLEET_TOOLCHAIN_VERSIONS_AFTER="$after" "$fake_dotfiles/script/fleet-toolchain-check.sh" --prune-orca-stale 2>&1); rc=$?
+}
+verdict_left() { # <name> <jq filter> <entry>
+  verdict_run "$2"
+  check "2473 $1" "$(left_has "$out" "$rc" "$3"; echo $?)"
+}
+verdict_run . '.["worker-a"].node = "24.22.0"'
+check "2473 T9 a level reading after the run is clean, whatever the one before said" "$(is_clean "$out" "$rc"; echo $?)"
+verdict_run '.["worker-a"].node = "24.22.0" | .["worker-a"].agy = "1.0.0"' '.["worker-a"].claude = "2.1.300"'
+check "2473 T10 the closing line names the drift left, and nothing the run cleared" \
+  "$(left_has "$out" "$rc" 'worker-a node 24.22.0 below coord-a 24.22.1' && left_has "$out" "$rc" 'worker-a agy 1.0.0 below coord-a 1.5.3' && ! tail -1 <<<"$out" | grep -q claude; echo $?)"
+verdict_left 'row 1: a host that cannot be reached' 'del(.["worker-a"])' 'worker-a unreachable'
+cp "$fake_dotfiles/script/lib/toolchain-probe.sh" "$tmp/probe.ok"; echo 'exit 3' > "$fake_dotfiles/script/lib/toolchain-probe.sh"
+verdict_left 'row 1: a local probe that fails' 'del(.["coord-a"])' 'coord-a unreachable'
+cp "$tmp/probe.ok" "$fake_dotfiles/script/lib/toolchain-probe.sh"
+verdict_left 'row 2: no E2E_SHARD' '.["worker-a"].e2e_shard = "missing"' 'worker-a E2E_SHARD missing'
+verdict_left 'row 3: a missing tool' 'del(.["worker-a"].gh)' 'worker-a gh missing'
+verdict_left 'row 4: an unreadable version' '.["worker-a"].gh = "unreadable"' 'worker-a gh unreadable'
+verdict_left 'row 5: the coordinator below latest' '.["coord-a"].orca = "1.4.250"' 'coord-a orca 1.4.250 below latest 1.4.253'
+verdict_left 'row 6: a peer below the coordinator' '.["worker-a"].bun = "1.4.3"' 'worker-a bun 1.4.3 below coord-a 1.4.4'
+verdict_left 'row 7: a peer above the coordinator' '.["worker-a"].claude = "2.1.320"' 'worker-a claude 2.1.320 above coord-a 2.1.319'
+verdict_left 'T12 row 17: an Orca probe error after the run' '.["coord-a"].orca_lines = ["orca_probe_error ps failed"]' 'coord-a orca_probe_error ps failed'
+verdict_left 'row 18: a stale Orca item still there' '.["coord-a"].orca_lines = ["orca_unused_orcad orcad-9"]' 'coord-a orca_unused_orcad orcad-9'
+verdict_left 'row 19: an Orca daemon mismatch' '.["coord-a"].orca_lines = ["orca_daemon_mismatch a b 500"]' 'coord-a orca_daemon_mismatch 500'
+
+# row 8: every latest source fails, with no network
+mkdir -p "$tmp/offline-bin" "$tmp/offline-home"
+printf '#!/usr/bin/env bash\nexit 7\n' > "$tmp/offline-bin/curl"; chmod +x "$tmp/offline-bin/curl"
+out=$(HOME="$tmp/offline-home" https_proxy=http://127.0.0.1:9 PATH="$tmp/offline-bin:$fake_bin:/usr/bin:/bin" \
+  FLEET_TOOLCHAIN_PATH="$fake_bin:/usr/bin:/bin" DOTFILES_DIR="$fake_dotfiles" FLEET_PULL_CONFIG="$tmp/fleet-local-only.json" \
+  FLEET_TOOLCHAIN_LATEST_ORCA='' FLEET_TOOLCHAIN_LATEST_BUN='' FLEET_TOOLCHAIN_LATEST_NODE='' \
+  FLEET_TOOLCHAIN_NODE_INDEX="$tmp/no-index.json" FLEET_TOOLCHAIN_VERSIONS="$level" \
+  "$fake_dotfiles/script/fleet-toolchain-check.sh" --prune-orca-stale 2>/dev/null); rc=$?
+check "2473 row 8: an unknown latest orca, bun and node are in the closing line" \
+  "$(left_has "$out" "$rc" 'latest orca unknown' && left_has "$out" "$rc" 'latest bun unknown' && left_has "$out" "$rc" 'latest node unknown'; echo $?)"
+
+# T2 to T8: two hosts read by the real probe, so each reading follows what the apply wrote. node reports the
+# host's ~/.tool-versions, asdf keeps its own list, and bootstrap writes the repo pin there like the real one.
+p2="$tmp/pin2"
+pin_fixture() { # <coordinator node> <worker node>
+  /bin/rm -rf "$p2"
+  local h v t
+  for h in coord worker; do
+    mkdir -p "$p2/$h/bin"
+    for t in git gh jq python3 shellcheck bun orca claude agent agy grok hostname; do cp "$hy/$t" "$p2/$h/bin/$t"; done
+    printf '#!/usr/bin/env bash\nawk '\''$1 == "nodejs" { print "v" $2 }'\'' "$HOME/.tool-versions"\n' > "$p2/$h/bin/node"
+    v=$1; [ "$h" = coord ] || v=$2
+    printf 'nodejs %s\n' "$v" > "$p2/$h/.tool-versions"; printf '  %s\n' "$v" > "$p2/$h/installed"
+    printf '#!/usr/bin/env bash\nf=%q\ncase "${1:-}" in list) cat "$f" ;; install) [ ! -e "$f.fail" ] || exit 1; [ -e "$f.noop" ] || echo "  $3" >> "$f" ;; esac\nexit 0\n' \
+      "$p2/$h/installed" > "$p2/$h/bin/asdf"
+    chmod +x "$p2/$h/bin/node" "$p2/$h/bin/asdf"
+  done
+  printf '#!/usr/bin/env bash\nprintf "nodejs 24.22.0\\n" > "$HOME/.tool-versions"\n' > "$fake_dotfiles/script/bootstrap-asdf-tools.sh"
+  printf '#!/usr/bin/env bash\nexport HOME=%q PATH=%q\nFLEET_TOOLCHAIN_PATH=$PATH FLEET_ORCA_APP_BIN=%q /bin/bash -c "${*: -1}"\n' \
+    "$p2/worker" "$p2/worker/bin:/usr/bin:/bin" "$p2/worker/bin" > "$p2/ssh"
+  chmod +x "$p2/ssh"
+}
+pin_of() { awk '$1 == "nodejs" { print $2 }' "$p2/$1/.tool-versions"; }
+pin_run() { # --apply
+  env -u ASDF_DIR HOME="$p2/coord" PATH="$p2/coord/bin:/usr/bin:/bin" FLEET_TOOLCHAIN_PATH="$p2/coord/bin:/usr/bin:/bin" \
+    FLEET_ORCA_APP_BIN="$p2/coord/bin" DOTFILES_DIR="$fake_dotfiles" FLEET_PULL_CONFIG="$tmp/fleet-peer.json" \
+    FLEET_TOOLCHAIN_RUN="$p2/ssh" FLEET_TOOLCHAIN_VERSIONS='' "$fake_dotfiles/script/fleet-toolchain-check.sh" "$@" 2>&1
+}
+cp "$fake_dotfiles/script/bootstrap-asdf-tools.sh" "$tmp/bootstrap.log-only"
+pin_fixture 24.22.0 24.22.0
+pin_run --apply >/dev/null
+out=$(pin_run --apply); rc=$?
+check "2473 T2 the coordinator's node pin sticks across two applies" \
+  "$(is_clean "$out" "$rc" && [ "$(pin_of coord)" = 24.22.1 ]; echo $?)"
+pin_fixture 24.22.0 24.22.0
+out=$(pin_run --apply); rc=$?
+check "2473 T3 a peer follows the node the coordinator ended on, in the same run" \
+  "$(is_clean "$out" "$rc" && [ "$(pin_of worker)" = 24.22.1 ] && grep -q 'worker-a apply: node 24.22.1 installed' <<<"$out"; echo $?)"
+pin_run --apply >/dev/null
+check "2473 T3 the peer's pin sticks across a second apply" "$([ "$(pin_of worker)" = 24.22.1 ]; echo $?)"
+pin_fixture 24.22.1 24.22.2
+out=$(pin_run --apply); rc=$?
+check "2473 a peer above the coordinator is never moved down and is left for the owner" \
+  "$(left_has "$out" "$rc" 'worker-a node 24.22.2 above coord-a 24.22.1' && [ "$(pin_of worker)" = 24.22.2 ]; echo $?)"
+
+pin_fixture 24.22.0 24.22.0
+: > "$p2/coord/.tool-versions"; : > "$p2/coord/installed" # the coordinator has no node to read
+out=$(pin_run --apply); rc=$?
+check "2473 a coordinator with no node gets the latest one, and its peer follows" \
+  "$(is_clean "$out" "$rc" && [ "$(pin_of coord)" = 24.22.1 ] && [ "$(pin_of worker)" = 24.22.1 ]; echo $?)"
+
+not_set() { # <name> <marker file, or sed>
+  pin_fixture 24.22.0 24.22.0
+  cp "$tmp/bootstrap.log-only" "$fake_dotfiles/script/bootstrap-asdf-tools.sh" # leaves the pin, so only the node block can move it
+  printf 'nodejs 24.21.0\n' > "$p2/coord/.tool-versions"; printf '  24.21.0\n' > "$p2/coord/installed"
+  if [ "$2" = sed ]; then
+    printf '#!/usr/bin/env bash\ncase "$*" in *.tool-versions) exit 1 ;; esac\nexec /usr/bin/sed "$@"\n' > "$p2/coord/bin/sed"; chmod +x "$p2/coord/bin/sed"
+  else : > "$p2/coord/installed.$2"; fi
+  out=$(pin_run --apply); rc=$?
+  check "2473 $1: exits 1, names the node, keeps the old line, reports no install" \
+    "$(left_has "$out" "$rc" 'coord-a apply: node 24.22.1 not set' && [ "$(pin_of coord)" = 24.21.0 ] && ! grep -q 'coord-a apply: node 24.22.1 installed' <<<"$out"; echo $?)"
+}
+not_set 'T4 row 10: an asdf install that adds nothing' noop
+not_set 'T5 row 10: a failing pin write' sed
+not_set 'T6 row 10: a failing asdf install' fail
+
+pin_fixture 24.22.0 24.22.0
+for h in coord worker; do # asdf is only a function, defined by a sourced asdf.sh
+  mkdir -p "$p2/$h/.asdf"
+  { echo 'asdf() {'; sed 1d "$p2/$h/bin/asdf" | sed 's/exit 1/return 1/; s/^exit 0$/return 0/'; echo '}'; } > "$p2/$h/.asdf/asdf.sh"
+  /bin/rm "$p2/$h/bin/asdf"
+done
+out=$(pin_run --apply); rc=$?
+check "2473 T7 asdf as a shell function still sets the node" \
+  "$(is_clean "$out" "$rc" && [ "$(pin_of coord)" = 24.22.1 ] && [ "$(pin_of worker)" = 24.22.1 ]; echo $?)"
+pin_fixture 24.22.0 24.22.0
+/bin/rm "$p2/coord/bin/asdf" "$p2/worker/bin/asdf"
+out=$(pin_run --apply); rc=$?
+check "2473 T8 row 10: no asdf at all is named" "$(left_has "$out" "$rc" 'coord-a apply: node 24.22.1 not set: asdf not found'; echo $?)"
+cp "$tmp/bootstrap.log-only" "$fake_dotfiles/script/bootstrap-asdf-tools.sh"
+
 for k in orca_daemon_mismatch orca_stale_launchd orca_stale_daemon_file orca_unused_terminal_host; do
   check "K13 the lines include $k" "$(grep -q "^$k " <<<"$in_place"; echo $?)"
 done

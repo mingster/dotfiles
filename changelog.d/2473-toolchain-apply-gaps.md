@@ -1,0 +1,1 @@
+Fix `fleet-toolchain-check.sh` action runs: every apply sets each host's Node and checks it took, prune keeps Orca's non-release `orcad-*` folders and says why, and `--apply`, `--prune-orca-stale` and `--update-agy` end with `clean` (exit 0) or `left for the owner: ...` (exit 1) from a fresh reading taken after the run.

@@ -4,7 +4,8 @@
 # Reuses .tool-versions via bootstrap-asdf-tools for node and python.
 # --apply upgrades Orca to the coordinator's version (latest on the coordinator) on a host with no live
 # claude, agent, agy or grok process, because the upgrade restarts Orca; a busy host is reported as skipped.
-# --apply also installs the coordinator's Node on a peer below it (bootstrap-asdf-tools --pin), whatever the peer's own pin file says.
+# Node: --apply moves the coordinator to the latest Node (its own when latest is unknown) and each peer below it to the Node the
+# coordinator ended on, never down. bootstrap-asdf-tools writes the repo pin into ~/.tool-versions, so every apply sets it again.
 # --apply also runs `orca skills install --all` on each host, which installs and updates the bundled Orca skills.
 # Orca daemon hygiene (#2430, lib/orca-daemon.sh, docs/agents/fleet-install.md): every run prints each host's orca_ lines and fails
 # on orca_probe_error. --prune-orca-stale (also the last step of --apply) deletes only what that report proves unused.
@@ -15,9 +16,14 @@
 # Usage: fleet-toolchain-check.sh [--apply] [--drift] [--update-agy] [--prune-orca-stale]
 # --drift adds the install drift report below (the size scan runs on every host). Only the wrap-up fleet round passes it; elon-startup.sh does not, because any output there counts as a problem.
 # A host with a regression runtime.conf and no E2E_SHARD line fails the check, because the regression fleet skips it.
+# An action run (--apply, --prune-orca-stale, --update-agy) runs the coordinator first and probes it again, then, after all
+# actions, probes every host again. Its last line is `fleet-toolchain-check: clean` (exit 0) or `fleet-toolchain-check: left
+# for the owner: ...` (exit 1), built from that fresh reading and the failures of the actions. Every failure goes through
+# fail(), the only place that sets the exit code, so the two cannot differ. A report-only run prints no closing line.
 # Config: FLEET_PULL_CONFIG or fleet-pull.config.json (same hosts as fleet-pull).
 # Install drift (#2221): per host node_modules, free disk and drift lines; an issue in FLEET_ISSUE_REPO (default WRAP_UP_ISSUE_REPO, private only) over FLEET_NM_LIMIT_GB (40) or under FLEET_FREE_MIN_GB (50). Reports only, deletes nothing.
-# Tests: FLEET_ORCA_APP (Orca.app path), FLEET_TOOLCHAIN_RUN, FLEET_TOOLCHAIN_LATEST_{ORCA,BUN,NODE,PYTHON3}, FLEET_TOOLCHAIN_NODE_INDEX (path), FLEET_TOOLCHAIN_VERSIONS (json; a host may carry "drift": ["drift_nm_kb 123", ...]).
+# Tests: FLEET_ORCA_APP (Orca.app path), FLEET_TOOLCHAIN_RUN, FLEET_TOOLCHAIN_LATEST_{ORCA,BUN,NODE,PYTHON3}, FLEET_TOOLCHAIN_NODE_INDEX (path), FLEET_TOOLCHAIN_VERSIONS (json; a host may carry "drift": ["drift_nm_kb 123", ...] and "orca_lines": ["orca_probe_error ...", ...]),
+# FLEET_TOOLCHAIN_VERSIONS_AFTER (same shape, read by the probes of an action run once its actions start).
 set -u
 usage='Usage: fleet-toolchain-check.sh [--apply] [--drift] [--update-agy] [--prune-orca-stale]'
 case "${1:-}" in -h | --help) [ $# -eq 1 ] && { echo "$usage"; exit 0; } ;; esac
@@ -119,6 +125,7 @@ except (OSError, ValueError):
     pass
 ' "${FLEET_TOOLCHAIN_NODE_INDEX:-https://nodejs.org/dist/index.json}" "${pin:-0}" 2>/dev/null)
   norm_ver "${latest:-$pin}"
+  [ -n "$latest" ] # fails when the pin stands in for an unknown latest
 }
 
 latest_python3() {
@@ -134,13 +141,15 @@ probe_shell() { [ "$drift" = 1 ] && echo "FLEET_DRIFT=1"; cat "$here/lib/app-pat
 probe_dir=$(mktemp -d)
 trap 'rm -rf "$probe_dir"' EXIT
 
+after_actions=0
 probe_host() { # <host>
-  local h=$1 f="$probe_dir/$1" t val out
+  local h=$1 f="$probe_dir/$1" t val out fake=${FLEET_TOOLCHAIN_VERSIONS:-}
   [ -f "$f" ] && return 0
-  if [ -n "${FLEET_TOOLCHAIN_VERSIONS:-}" ] && jq -e --arg h "$h" 'has($h)' <<<"$FLEET_TOOLCHAIN_VERSIONS" >/dev/null 2>&1; then
+  [ "$after_actions" = 0 ] || fake=${FLEET_TOOLCHAIN_VERSIONS_AFTER:-$fake}
+  if [ -n "$fake" ] && jq -e --arg h "$h" 'has($h)' <<<"$fake" >/dev/null 2>&1; then
     for t in $TOOLS; do
-      if jq -e --arg h "$h" --arg t "$t" '.[$h] | has($t)' <<<"$FLEET_TOOLCHAIN_VERSIONS" >/dev/null 2>&1; then
-        val=$(jq -r --arg h "$h" --arg t "$t" '.[$h][$t] // ""' <<<"$FLEET_TOOLCHAIN_VERSIONS")
+      if jq -e --arg h "$h" --arg t "$t" '.[$h] | has($t)' <<<"$fake" >/dev/null 2>&1; then
+        val=$(jq -r --arg h "$h" --arg t "$t" '.[$h][$t] // ""' <<<"$fake")
         case "$val" in
           missing) echo "$t missing" ;;
           "" | unreadable) echo "$t unreadable" ;;
@@ -150,14 +159,14 @@ probe_host() { # <host>
         echo "$t missing"
       fi
     done >"$f"
-    if jq -e --arg h "$h" '.[$h] | has("e2e_shard")' <<<"$FLEET_TOOLCHAIN_VERSIONS" >/dev/null 2>&1; then
-      echo "e2e_shard $(jq -r --arg h "$h" '.[$h].e2e_shard' <<<"$FLEET_TOOLCHAIN_VERSIONS")" >>"$f"
+    if jq -e --arg h "$h" '.[$h] | has("e2e_shard")' <<<"$fake" >/dev/null 2>&1; then
+      echo "e2e_shard $(jq -r --arg h "$h" '.[$h].e2e_shard' <<<"$fake")" >>"$f"
     fi
-    jq -r --arg h "$h" '.[$h].drift[]?' <<<"$FLEET_TOOLCHAIN_VERSIONS" >>"$f"
+    jq -r --arg h "$h" '.[$h] | .drift[]?, .orca_lines[]?' <<<"$fake" >>"$f"
     return 0
   fi
   if same_host "$h" "$me"; then
-    bash -c "$(probe_shell)" >"$f"
+    { bash -c "$(probe_shell)" >"$f" && [ -s "$f" ]; } || echo "__host__ unreachable" >"$f"
     return 0
   fi
   if out=$("$run" -o BatchMode=yes -o ConnectTimeout=8 "$h" "$(probe_shell)" 2>/dev/null) && [ -n "$out" ]; then
@@ -221,7 +230,8 @@ write_floor
 
 want_orca=$(latest_orca)
 want_bun=$(latest_bun)
-want_node=$(latest_node)
+node_unknown=0
+want_node=$(latest_node) || node_unknown=1
 want_python3=$(latest_python3)
 
 want_for() { # <tool>
@@ -238,29 +248,36 @@ floor_for() { # <tool>
 }
 
 rc=0
+left='' verdict=0
+fail() { left="${left:+$left; }$*"; rc=1; } # the only place that sets the exit code, so it and the closing line agree
+# Drift fails only the verdict of an action run; a report-only run just prints it
+drift_found() { # <host> <report text> <closing line entry>
+  echo "fleet-toolchain-check: $1 $2"
+  [ "$verdict" = 0 ] || fail "$1 $3"
+}
 
 check_host() { # <host>
   local h=$1 st have need floor t
   if [ "$(host_tool_state "$h" git)" = "unreachable" ]; then
     echo "fleet-toolchain-check: $h unreachable" >&2
-    rc=1
+    fail "$h unreachable"
     return 0
   fi
   if [ "$(host_tool_state "$h" e2e_shard)" = missing ]; then
     echo "fleet-toolchain-check: $h runtime.conf has no E2E_SHARD" >&2
-    rc=1
+    fail "$h E2E_SHARD missing"
   fi
   for t in $TOOLS; do
     st=$(host_tool_state "$h" "$t")
     case "$st" in
       missing)
         echo "fleet-toolchain-check: $h $t missing" >&2
-        rc=1
+        fail "$h $t missing"
         continue
         ;;
       unreadable | "")
         echo "fleet-toolchain-check: $h $t version unreadable" >&2
-        rc=1
+        fail "$h $t unreadable"
         continue
         ;;
       ok\ *)
@@ -268,7 +285,7 @@ check_host() { # <host>
         ;;
       *)
         echo "fleet-toolchain-check: $h $t version unreadable" >&2
-        rc=1
+        fail "$h $t unreadable"
         continue
         ;;
     esac
@@ -278,12 +295,12 @@ check_host() { # <host>
     # falling back to latest when the coordinator has no version for this tool.
     if same_host "$h" "$baseline_host" || [ -z "$floor" ]; then
       if [ -n "$need" ] && older "$have" "$need"; then
-        echo "fleet-toolchain-check: $h $t $have is below latest $need"
+        drift_found "$h" "$t $have is below latest $need" "$t $have below latest $need"
       fi
     elif older "$have" "$floor"; then
-      echo "fleet-toolchain-check: $h $t $have is below $baseline_host $floor"
+      drift_found "$h" "$t $have is below $baseline_host $floor" "$t $have below $baseline_host $floor"
     elif older "$floor" "$have"; then
-      echo "fleet-toolchain-check: $h $t $have is above $baseline_host $floor"
+      drift_found "$h" "$t $have is above $baseline_host $floor" "$t $have above $baseline_host $floor"
     fi
   done
 }
@@ -298,10 +315,12 @@ orca_host() { # <host>
   local h=$1 line
   while IFS= read -r line; do
     case "$line" in
-      orca_probe_error\ *) echo "fleet-toolchain-check: $h $line" >&2; rc=1 ;;
-      orca_daemon_mismatch\ *) echo "fleet-toolchain-check: $h $line. $(orca_mismatch_help "${line##* }")" ;;
+      orca_probe_error\ *) echo "fleet-toolchain-check: $h $line" >&2; fail "$h $line" ;;
+      orca_daemon_mismatch\ *)
+        echo "fleet-toolchain-check: $h $line. $(orca_mismatch_help "${line##* }")"
+        [ "$verdict" = 0 ] || fail "$h orca_daemon_mismatch ${line##* }" ;;
       orca_stale_launchd\ * | orca_stale_daemon_file\ * | orca_unused_terminal_host\ * | orca_unused_orcad\ *)
-        echo "fleet-toolchain-check: $h $line" ;;
+        drift_found "$h" "$line" "$line" ;;
     esac
   done <"$probe_dir/$h"
 }
@@ -376,6 +395,19 @@ peer_pin() { # <host> <tool> -> coordinator version for a peer below it, "keep" 
   fi
 }
 
+node_target() { # <host> -> the Node the host must end on, empty only when there is no version to name
+  local h=$1 have floor
+  have=$(host_tool_ver "$h" node)
+  if same_host "$h" "$baseline_host"; then
+    if [ -n "$have" ] && [ "$node_unknown" = 0 ] && older "$have" "$want_node"; then have=$want_node; fi
+  else
+    floor=$(floor_for node)
+    if [ -n "$floor" ] && { [ -z "$have" ] || older "$have" "$floor"; }; then have=$floor; fi
+  fi
+  # A host with no node to read gets the latest (the repo pin when latest is unknown)
+  printf '%s' "${have:-$want_node}"
+}
+
 orca_target() { # <host> -> the Orca version to install, empty when the host is current or has no Orca
   local h=$1 have pin
   have=$(host_tool_ver "$h" orca)
@@ -390,8 +422,7 @@ orca_target() { # <host> -> the Orca version to install, empty when the host is 
 
 apply_shell() { # <claude pin> <bun pin> <dotfiles path on the target> <orca target> <node pin>
   local claude_pin=$1 bun_pin=$2 dot=$3 orca_to=$4 node_pin=${5:-}
-  # A peer's checkout can lag the coordinator, so its bootstrap may carry an old node pin: install the coordinator's node after it
-  [ "$node_pin" = keep ] && node_pin=
+  # Bootstrap writes the repo pin into ~/.tool-versions, so the node block after it runs on every apply
   cat <<EOS
 [ -n "\${ZSH_VERSION:-}" ] && emulate -L sh
 export PATH="\${FLEET_TOOLCHAIN_PATH:-\$HOME/.local/bin:\$HOME/.bun/bin:\${ASDF_DATA_DIR:-\$HOME/.asdf}/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\$PATH}"
@@ -452,12 +483,27 @@ if command -v brew >/dev/null 2>&1; then
   fi
 fi
 try bootstrap-asdf-tools bash "$dot/script/bootstrap-asdf-tools.sh" --dotfiles "$dot"
-if [ -n '$node_pin' ] && command -v asdf >/dev/null 2>&1; then
-  asdf list nodejs 2>/dev/null | tr -d ' *' | grep -qx '$node_pin' || try "asdf install nodejs $node_pin" asdf install nodejs '$node_pin'
-  if grep -q '^nodejs ' "\$HOME/.tool-versions" 2>/dev/null; then
-    sed -i.bak 's/^nodejs .*/nodejs $node_pin/' "\$HOME/.tool-versions" && rm -f "\$HOME/.tool-versions.bak"
+if [ -n '$node_pin' ]; then
+  asdf_sh="\${ASDF_DIR:-\$HOME/.asdf}/asdf.sh"
+  if ! command -v asdf >/dev/null 2>&1 && [ -f "\$asdf_sh" ]; then . "\$asdf_sh"; fi
+  if ! command -v asdf >/dev/null 2>&1; then
+    echo "__apply_failed__ node $node_pin not set: asdf not found"
   else
-    echo 'nodejs $node_pin' >> "\$HOME/.tool-versions"
+    node_listed() { asdf list nodejs 2>/dev/null | tr -d ' *' | grep -qxF '$node_pin'; }
+    installed=
+    node_listed || { try "asdf install nodejs $node_pin" asdf install nodejs '$node_pin' && installed=1; }
+    if node_listed; then
+      if grep -q '^nodejs ' "\$HOME/.tool-versions" 2>/dev/null; then
+        sed -i.bak 's/^nodejs .*/nodejs $node_pin/' "\$HOME/.tool-versions" && rm -f "\$HOME/.tool-versions.bak"
+      else
+        echo 'nodejs $node_pin' >> "\$HOME/.tool-versions"
+      fi
+    fi
+    if node_listed && [ "\$(awk '\$1 == "nodejs" { print \$2; exit }' "\$HOME/.tool-versions" 2>/dev/null)" = '$node_pin' ]; then
+      [ -z "\$installed" ] || echo "__node_installed__ $node_pin"
+    else
+      echo "__apply_failed__ node $node_pin not set"
+    fi
   fi
 fi
 if command -v bun >/dev/null 2>&1; then
@@ -591,23 +637,44 @@ run_on_host() { # <host> <apply or prune> <script>: run it there and print its m
     case "$line" in
       __apply_failed__\ *)
         echo "fleet-toolchain-check: $h $verb: ${line#__apply_failed__ }"
-        rc=1
+        fail "$h $verb: ${line#__apply_failed__ }"
         ;;
-      __brew_skipped__\ *) echo "fleet-toolchain-check: $h $verb: ${line#__brew_skipped__ }" ;;
-      __orca_skipped__\ *) echo "fleet-toolchain-check: $h $verb: orca upgrade skipped, ${line#__orca_skipped__ }" ;;
+      __brew_skipped__\ *)
+        line=${line#__brew_skipped__ }
+        echo "fleet-toolchain-check: $h $verb: $line"
+        fail "$h ${line%%:*} not upgraded: ${line#*: }"
+        ;;
+      __orca_skipped__\ *)
+        echo "fleet-toolchain-check: $h $verb: orca upgrade skipped, ${line#__orca_skipped__ }"
+        fail "$h orca upgrade skipped, ${line#__orca_skipped__ }"
+        ;;
+      __node_installed__\ *) echo "fleet-toolchain-check: $h $verb: node ${line#__node_installed__ } installed" ;;
       __orca_upgraded__\ *) echo "fleet-toolchain-check: $h $verb: orca upgraded to ${line#__orca_upgraded__ }" ;;
-      __orca_prune__\ *) echo "fleet-toolchain-check: $h $verb: orca ${line#__orca_prune__ }" ;;
+      __orca_prune__\ *)
+        echo "fleet-toolchain-check: $h $verb: orca ${line#__orca_prune__ }"
+        case "$line" in *"prune skipped, no live Orca Agents daemon"*) fail "$h orca prune skipped, no live Orca Agents daemon" ;; esac
+        ;;
     esac
   done <<<"$out"
   if [ "$host_rc" -ne 0 ]; then
     last=$(sed '/^[[:space:]]*$/d' "$probe_dir/apply-err" | tail -1)
     echo "fleet-toolchain-check: $h $verb: stopped with exit $host_rc: ${last:-no output}"
-    rc=1
+    fail "$h $verb stopped with exit $host_rc"
   fi
 }
 
+# An action run's closing line describes the fleet after the run, so what the reading above found is forgotten
+action=0
+if [ "$apply" -eq 1 ] || [ "$prune_orca" -eq 1 ] || [ "$update_agy" -eq 1 ]; then
+  action=1
+  left='' rc=0
+  after_actions=1
+fi
+# The coordinator goes first, so peers follow the versions it ends on
+action_hosts="$baseline_host"$'\n'"$(printf '%s\n' $hosts | grep -vixF "$baseline_host")"
+
 if [ "$apply" -eq 1 ]; then
-  for h in $hosts; do
+  for h in $action_hosts; do
     [ -n "$h" ] || continue
     [ "$(host_tool_state "$h" git)" = "unreachable" ] && continue
     dot=$dotfiles
@@ -617,10 +684,12 @@ if [ "$apply" -eq 1 ]; then
         "$HOME"/*) dot="\$HOME${dotfiles#"$HOME"}" ;;
       esac
     fi
-    run_on_host "$h" apply "$(apply_shell "$(peer_pin "$h" claude)" "$(peer_pin "$h" bun)" "$dot" "$(orca_target "$h")" "$(peer_pin "$h" node)")"
+    run_on_host "$h" apply "$(apply_shell "$(peer_pin "$h" claude)" "$(peer_pin "$h" bun)" "$dot" "$(orca_target "$h")" "$(node_target "$h")")"
+    # Read the coordinator again, so peers aim at what it ended on
+    if same_host "$h" "$baseline_host"; then rm -f "${probe_dir:?}/${baseline_host:?}"; fi
   done
 elif [ "$prune_orca" -eq 1 ]; then
-  for h in $hosts; do
+  for h in $action_hosts; do
     [ -n "$h" ] || continue
     [ "$(host_tool_state "$h" git)" = "unreachable" ] && continue
     run_on_host "$h" prune "$(prune_shell)"
@@ -660,7 +729,7 @@ print("path:" + rows[0]["path"] if rows else "")' 2>/dev/null) || wt=
 
 if [ "$update_agy" -eq 1 ]; then
   signed_out=""
-  for h in $hosts; do
+  for h in $action_hosts; do
     [ -n "$h" ] || continue
     [ "$(host_tool_state "$h" agy)" = "missing" ] && continue
     [ "$(host_tool_state "$h" git)" = "unreachable" ] && continue
@@ -672,22 +741,38 @@ if [ "$update_agy" -eq 1 ]; then
     if same_host "$h" "$me"; then out=$(bash -c "$script" 2>&1) || out="__agy_failed__ exit $?"
     else out=$("$run" -o BatchMode=yes -o ConnectTimeout=8 "$h" "$script" 2>&1) || out="__agy_failed__ ssh exit $?"; fi
     case "$out" in
-      *__agy_failed__*) echo "fleet-toolchain-check: $h the agy CLI update failed: $(printf '%s\n' "$out" | sed -n 's/.*__agy_failed__ //p' | tail -1)"; rc=1; continue ;;
+      *__agy_failed__*) why=$(printf '%s\n' "$out" | sed -n 's/.*__agy_failed__ //p' | tail -1)
+        echo "fleet-toolchain-check: $h the agy CLI update failed: $why"; fail "$h agy update failed: $why"; continue ;;
       *__agy_updated__*) ;;
       *) continue ;;
     esac
     case "$(agy_probe "$h")" in
-      in) python3 "$here/agy-signin.py" clear "$h" || { echo "fleet-toolchain-check: $h agy is signed in but its agy-unavailable mark could not be cleared"; rc=1; } ;;
+      in) python3 "$here/agy-signin.py" clear "$h" || { echo "fleet-toolchain-check: $h agy is signed in but its agy-unavailable mark could not be cleared"; fail "$h agy-unavailable mark not cleared"; } ;;
       out)
-        python3 "$here/agy-signin.py" mark "$h" >/dev/null 2>&1 || { echo "fleet-toolchain-check: $h could not be marked agy-unavailable; workers may still start agy there"; rc=1; }
-        signed_out="$signed_out $h" ;;
-      *) echo "fleet-toolchain-check: $h the agy CLI updated, sign-in state unknown (probe gave no answer); run: bash $dotfiles/script/agy-signin-host.sh $h"; rc=1 ;;
+        python3 "$here/agy-signin.py" mark "$h" >/dev/null 2>&1 || { echo "fleet-toolchain-check: $h could not be marked agy-unavailable; workers may still start agy there"; fail "$h agy-unavailable mark not written"; }
+        signed_out="$signed_out $h"; fail "$h agy signed out, sign in: agy-signin-host.sh $h" ;;
+      *) echo "fleet-toolchain-check: $h the agy CLI updated, sign-in state unknown (probe gave no answer); run: bash $dotfiles/script/agy-signin-host.sh $h"; fail "$h agy sign-in unknown" ;;
     esac
   done
   if [ -n "$signed_out" ]; then
     echo "fleet-toolchain-check: the update signed agy out on:$signed_out. Sign in on each: bash $dotfiles/script/agy-signin-host.sh <host>"
-    rc=1
   fi
+fi
+
+# The verdict: a fresh, silent reading of every host, so only what is still wrong reaches the closing line
+if [ "$action" -eq 1 ]; then
+  for h in $action_hosts $hosts; do rm -f "${probe_dir:?}/${h:?}"; done
+  verdict=1
+  [ -n "$want_orca" ] || fail 'latest orca unknown'
+  [ -n "$want_bun" ] || fail 'latest bun unknown'
+  [ "$node_unknown" = 0 ] || fail 'latest node unknown'
+  for h in $hosts; do
+    [ -n "$h" ] || continue
+    probe_host "$h"
+    # A group, not a pipe or $(...): fail must run in this shell
+    { check_host "$h"; orca_host "$h"; } >/dev/null 2>&1
+  done
+  if [ "$rc" = 0 ]; then echo 'fleet-toolchain-check: clean'; else echo "fleet-toolchain-check: left for the owner: $left"; fi
 fi
 
 exit "$rc"
