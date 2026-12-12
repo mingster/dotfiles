@@ -6,7 +6,9 @@
 # none, 2 on bad usage, when gh cannot read the issue, or when a linked read fails and nothing was
 # found (never read that as "no decision"). A linked #N that does not resolve (dead ref) is skipped.
 # The coordinator's owner asks log (OWNER_ASKS_LOG, default ~/.claude/state/elon-owner-asks.md) is read
-# too: each line naming #<issue> is printed as "asks log: <line>" and counts as a recorded answer (#1298).
+# too: each line naming #<issue> AND recording the owner's reply ("owner approved" or "owner answered",
+# any case) is printed as "asks log: <line>" and counts as a recorded answer (#1298, #2470). An
+# "Ask:" line, heading or unanswered "State:" line never counts, so the coordinator's own new ask is not an answer.
 set -euo pipefail
 [ $# -eq 2 ] || { echo "Usage: $0 <owner/repo> <issue>" >&2; exit 2; }
 repo=$1 issue=${2#\#}
@@ -19,7 +21,7 @@ trap 'rm -f "$err"' EXIT
 found=0 failed=0
 log=${OWNER_ASKS_LOG:-$HOME/.claude/state/elon-owner-asks.md}
 if [ -f "$log" ]; then
-  out=$(grep -E "(^|[^A-Za-z0-9/])#$issue([^0-9]|\$)" "$log" | sed 's/^/asks log: /' || true)
+  out=$(grep -E "(^|[^A-Za-z0-9/])#$issue([^0-9]|\$)" "$log" | grep -iE 'owner (approved|answered)' | sed 's/^/asks log: /' || true)
   [ -z "$out" ] || { echo "$out"; found=1; }
 fi
 json=$(gh issue view "$issue" -R "$repo" --json body,comments) || { echo "owner-decisions: cannot read #$issue" >&2; exit 2; }
