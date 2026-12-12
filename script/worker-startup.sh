@@ -464,6 +464,7 @@ pick_host_only() {
     esac
   done
   [ -f "$spec" ] || die "spec file not found: $spec"
+  refuse_short_repo_id "$repo"
   apply_worker_placement "$spec" "$repo"
 }
 
@@ -1785,6 +1786,18 @@ warn_live_verifier() { # <spec_file> <title> <name> <run> <allow_reason>
   done
 }
 
+# A full Orca repo id is 36 characters (8-4-4-4-12). A shorter hex string is not one.
+# An existing folder keeps path: handling, including a folder named like a short id (#2474).
+refuse_short_repo_id() { # <selector>
+  local sel=$1
+  [ -n "$sel" ] || return 0
+  [ -d "$sel" ] && return 0
+  [[ "$sel" =~ ^[0-9a-f]+$ ]] || return 0
+  [ "${#sel}" -lt 36 ] || return 0
+  echo "worker-startup: --repo $sel looks like a short repo id; pass the full id (orca repo list) or a folder path" >&2
+  exit 2
+}
+
 run_mode() {
   local run='' spec='' title='' agent='' model='' environment='' from=${ORCA_TERMINAL_HANDLE:-}
   local wt='' worktree_sel='' name='' repo='' base='' task='' retry_of='' route_override='' sensitive='' start_out=''
@@ -1872,6 +1885,7 @@ run_mode() {
       --worktree "$worktree_sel" --agent "$agent" --from "$from" --model "$model" || exit $?
     return 0
   fi
+  refuse_short_repo_id "$repo"
   [ -n "$run" ] && [ -n "$spec" ] && [ -n "$title" ] || usage_run
   require_title_form "$title" "$spec"
   [ -f "$spec" ] || die "spec file not found: $spec"

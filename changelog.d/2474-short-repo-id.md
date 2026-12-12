@@ -1,0 +1,1 @@
+- worker-startup refuses a short hex `--repo` value that is not a folder, and asks for the full id or a folder path (#2474).
