@@ -85,6 +85,8 @@ make_repo() { # <workdir> <bare.git> — local main with origin bare, push
   git -C "$1" commit -qm init
   git -C "$1" push -q -u origin main
   git --git-dir="$2" symbolic-ref HEAD refs/heads/main
+  # A real clone has origin/HEAD. start-cursor-worker.sh reads it under set -e, so a missing ref aborts the start.
+  git -C "$1" remote set-head origin main
 }
 
 origin_commit() { # <bare.git> — second commit on main (clone may not check out until fetch)
