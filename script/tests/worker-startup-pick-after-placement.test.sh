@@ -186,7 +186,7 @@ def read_agy():
     if agy_mode == "blocked":
         return {"gemini-flash": fresh(99), "gemini-pro": fresh(99), "claude": fresh(99)}
     return {"gemini-flash": fresh(10), "gemini-pro": fresh(10), "claude": fresh(10)}
-ug.READERS.update({"claude": lambda: fresh(10), "antigravity": read_agy})
+ug.READERS.update({"claude": lambda: fresh(int(os.environ.get("REAL_CLAUDE_PCT", "10"))), "antigravity": read_agy})
 ug.live_workers = lambda provider, host=None: []
 ug.antigravity_models = lambda: None
 ug.refresh_reading = lambda provider: None
@@ -214,6 +214,13 @@ PULL_2374="$tmp/fleet-pull-no-key.json" REAL_AGY_MODE=allowed PICK_2374="$tmp/re
 [ "$ec_2374" = 0 ] && ok || bad "2374 e2e: missing grok_hosts key on remote spill exits 0 (ec=$ec_2374) $(cat "$tmp/run-2374.err")"
 grep -Fq -- '--agent claude' "$remote_args_log" && ! grep -Fq -- '--agent grok' "$remote_args_log" \
   && ok || bad "2374 e2e: missing grok_hosts key falls back off grok ($(cat "$remote_args_log"))"
+
+# 5e. #2509: broad fullstack-dev work now ends on Grok. On a remote host with no grok_hosts key, with Claude and Antigravity
+# blocked, the start queues (exit 3) instead of picking Grok and dying in require_grok_host.
+PULL_2374="$tmp/fleet-pull-no-key.json" REAL_CLAUDE_PCT=100 REAL_AGY_MODE=blocked PICK_2374="$tmp/real-ug-wrapper.py" run_2374 "#55|fullstack-dev"
+[ "$ec_2374" = 3 ] && ok || bad "2509: broad start with claude and agy blocked on a host with no grok_hosts key queues (ec=$ec_2374) $(cat "$tmp/run-2374.err")"
+[ ! -s "$remote_args_log" ] && ok || bad "2509: the queued broad start must not start a worker ($(cat "$remote_args_log"))"
+grep -Fq -- '--avoid-provider grok' "$pick_args_log" && ok || bad "2509: the broad pick excludes grok on a host with no grok_hosts key ($(cat "$pick_args_log"))"
 
 # 5d. Placed host marked agy-unavailable -> auto-pick excludes antigravity in the single pick call and picks claude directly.
 rm -f "$tmp/agy-2374-marked.json"

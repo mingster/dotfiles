@@ -1521,7 +1521,10 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
   fi
   # When auto-picking on a remote host and fleet pull config omits grok_hosts, require_grok_host fails closed
   # while usage-gate.py treats absent grok_hosts as unrestricted; exclude grok here so pick falls back cleanly.
-  if [ -z "$agent" ] && [ -n "$environment" ] && [ -n "$effective_bounded" ] && ! fleet_pull_has_grok_hosts; then
+  # Grok is offered to a bounded unit (first) and to broad fullstack-dev work (last, #2509).
+  local grok_offered=$effective_bounded
+  [ "$pick_role" != fullstack-dev ] || [ -n "$sensitive" ] || [ -n "$strong" ] || grok_offered=1
+  if [ -z "$agent" ] && [ -n "$environment" ] && [ -n "$grok_offered" ] && ! fleet_pull_has_grok_hosts; then
     if [ -z "$effective_avoid_provider" ]; then
       effective_avoid_provider=grok
     else
@@ -1545,6 +1548,10 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
   want_agent=$(printf '%s\n' "$flags" | awk '{for (i = 1; i < NF; i++) if ($i == "--agent") print $(i + 1)}')
   want_model=$(printf '%s\n' "$flags" | awk '{for (i = 1; i < NF; i++) if ($i == "--model") print $(i + 1)}')
   if [ -z "$agent" ]; then
+    # Another provider was already excluded, so the pick could still end on Grok for a host with no grok_hosts key: queue.
+    if [ "$want_agent" = grok ] && [ -n "$environment" ] && ! fleet_pull_has_grok_hosts; then
+      want_agent='' pick_ec=3
+    fi
     if [ -z "$want_agent" ] || [ -z "$want_model" ]; then
       echo "worker-startup: no builder provider available on ${placed_host:-local} (pick exit $pick_ec)" >&2
       [ ! -s "$pick_err" ] || cat "$pick_err" >&2
