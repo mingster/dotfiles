@@ -67,6 +67,39 @@ quarantine. A failed rename cannot leave the old token authorized. Older slots
 without kernel authorization cannot authorize nesting; wait for those jobs to
 finish before mixing helper versions in a nested invocation.
 
+## Releasing a worker (#2476)
+
+A worker must not leave a heavy job behind. `heavy-gate.py` owns the bookkeeping;
+`fleet-watch.py` only calls `heavy-gate.py release` when it releases or stops a
+worker, on the worker's host, before it shuts down the worktree's own simulator
+clones (#2068).
+
+- **Job record.** A gate started by a worker writes `~/.cache/heavy-gate/jobs/<token>`
+  as its first step, before any slot wait. It holds the dispatch id
+  (`HEAVY_GATE_DISPATCH_ID`, else `ORCA_DISPATCH_ID`), the terminal handle
+  (`ORCA_TERMINAL_HANDLE`), the gate's pid and process start time, its own start
+  time and the command. A gate with neither id registers nothing and runs as
+  before. A gate that has an id but cannot write the record exits 1 without
+  running its command. The record is removed when the gate ends.
+- **`heavy-gate.py release [--dispatch ID] [--terminal HANDLE]`.** It matches a job
+  on either id it is given, stops the gate and its child processes (TERM, then KILL
+  after `HEAVY_GATE_RELEASE_GRACE_SECONDS`, default 8) and prints
+  `stopped heavy-gate job <token> (<command>)`, or `could not stop ...`. A pid is
+  signalled only when its process start time matches the record, so a reused pid is
+  never touched; such a record is deleted. Jobs of other workers stay up.
+- **Release marker.** Release first writes `~/.cache/heavy-gate/released/<key>` (the
+  release time) for each id, then scans `jobs/`. A gate checks its markers right
+  after it writes its record and again just before it starts its command, and exits
+  76 without running it when a marker is at or after its start time. So either
+  release sees the record or the gate sees the marker. A later dispatch in the same
+  terminal starts after the marker and runs. Markers older than 24 hours are deleted.
+- **Simulators.** `release` shuts down none. The worktree's own clones go in the
+  worker teardown, which runs after the release; the shared booted simulator stays
+  up for other runs.
+- **Reports.** A non zero exit or stderr of `release` shows as a `could not stop`
+  line in the fleet-watch output and log. `HEAVY_GATE_STATE_DIR` moves the whole
+  state folder (tests only).
+
 ## Gate death before publication
 
 The command is started behind a small launcher that waits until the gate has

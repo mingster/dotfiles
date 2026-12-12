@@ -36,6 +36,8 @@ esac
         reader.chmod(0o755)
         self.env = dict(os.environ, HOME=str(self.root), HEAVY_GATE_READER=str(reader),
                         HEAVY_GATE_SAMPLE=str(self.reading), HEAVY_GATE_POLL_SECONDS='0.05')
+        for name in ('ORCA_DISPATCH_ID', 'ORCA_TERMINAL_HANDLE', 'HEAVY_GATE_DISPATCH_ID', 'HEAVY_GATE_STATE_DIR'):
+            self.env.pop(name, None)  # a worker's own identity must not make these gates register a job (#2476)
         self.processes = []
         self.addCleanup(self.stop)
 
@@ -1558,6 +1560,223 @@ class SimulatorSlotTests(unittest.TestCase):
         self.assertEqual(err.getvalue().count('waiting for the iOS simulator slot'), 2, err.getvalue())
 
 
+class ReleaseTests(unittest.TestCase):
+    """`release` stops one worker's queued and running jobs, and only that worker's (#2476)."""
+    config = GateTests.config
+    set_reading = GateTests.set_reading
+
+    def setUp(self):
+        GateTests.setUp(self)
+        self.state = self.root/'.cache/heavy-gate'
+        self.stub = self.root/'bin'
+        self.stub.mkdir()
+        self.xcrun_log = self.root/'xcrun.log'
+        xcrun = self.stub/'xcrun'
+        xcrun.write_text(f'#!/usr/bin/env bash\necho "$*" >> {self.xcrun_log}\n')
+        xcrun.chmod(0o755)
+        self.env['PATH'] = f'{self.stub}:{os.environ["PATH"]}'
+        self.env['HEAVY_GATE_RELEASE_GRACE_SECONDS'] = '5'
+
+    stop = GateTests.stop
+
+    def gate(self, label, script='exec sleep 300', dispatch='', terminal='', command=None):
+        """Start a gate; its command writes its pid to pid-<label> first. Returns (process, pidfile)."""
+        pidfile = self.root/f'pid-{label}'
+        env = dict(self.env)
+        if dispatch:
+            env['HEAVY_GATE_DISPATCH_ID'] = dispatch
+        if terminal:
+            env['ORCA_TERMINAL_HANDLE'] = terminal
+        argv = command or ['bash', '-c', f'echo $$ > {pidfile}; {script}']
+        p = subprocess.Popen(['bash', str(scripts/'heavy-gate.sh'), '--', *argv], env=env, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.processes.append(p)
+        return p, pidfile
+
+    def started(self, pidfile):
+        deadline = time.time() + 10
+        while time.time() < deadline and not (pidfile.exists() and pidfile.read_text().strip()):
+            time.sleep(0.05)
+        self.assertTrue(pidfile.exists(), 'the job never started')
+        return int(pidfile.read_text())
+
+    def release(self, *flags):
+        return subprocess.run([sys.executable, str(scripts/'heavy-gate.py'), 'release', *flags],
+                              env=self.env, text=True, capture_output=True, timeout=60)
+
+    def alive(self, pid):
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+
+    def wait_gone(self, pid):
+        deadline = time.time() + 10
+        while time.time() < deadline and self.alive(pid):
+            time.sleep(0.05)
+        return not self.alive(pid)
+
+    def wait_job_records(self, count):
+        deadline = time.time() + 10
+        jobs = self.state/'jobs'
+        while time.time() < deadline and len([p for p in jobs.glob('*') if not p.name.startswith('.')]) < count:
+            time.sleep(0.05)
+        self.assertGreaterEqual(len([p for p in jobs.glob('*') if not p.name.startswith('.')]), count)
+
+    def marker(self, key, when):
+        (self.state/'released').mkdir(parents=True, exist_ok=True)
+        (self.state/'released'/key).write_text(repr(when))
+
+    def test_a_running_job_dies_with_its_dispatch_and_another_dispatch_is_left_alone(self):
+        self.config(2)
+        gate_x, file_x = self.gate('x', dispatch='dispatch-x')
+        gate_y, file_y = self.gate('y', dispatch='dispatch-y')
+        pid_x, pid_y = self.started(file_x), self.started(file_y)
+        self.wait_job_records(2)
+        done = self.release('--dispatch', 'dispatch-x')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('stopped heavy-gate job', done.stdout)
+        self.assertTrue(self.wait_gone(pid_x), 'the job child of dispatch X is still running')
+        gate_x.wait(timeout=10)
+        self.assertTrue(self.alive(pid_y), 'a job of dispatch Y was killed')
+        self.assertIsNone(gate_y.poll())
+
+    def test_a_queued_job_is_stopped_too(self):
+        self.config(1)
+        _holder, holder_file = self.gate('y', dispatch='dispatch-y')
+        pid_y = self.started(holder_file)
+        queued, queued_file = self.gate('x', dispatch='dispatch-x')
+        self.wait_job_records(2)
+        time.sleep(0.5)
+        self.assertFalse(queued_file.exists(), 'the second job should be queued behind the first')
+        done = self.release('--dispatch', 'dispatch-x')
+        self.assertIn('stopped heavy-gate job', done.stdout)
+        queued.wait(timeout=10)
+        self.assertFalse(queued_file.exists())
+        self.assertTrue(self.alive(pid_y))
+
+    def test_a_job_that_ignores_term_is_killed_after_the_grace(self):
+        self.config(2)
+        self.env['HEAVY_GATE_RELEASE_GRACE_SECONDS'] = '0.5'
+        _g, file_x = self.gate('x', dispatch='dispatch-x', script="trap '' TERM; while true; do sleep 1; done")
+        pid_x = self.started(file_x)
+        self.wait_job_records(1)
+        done = self.release('--dispatch', 'dispatch-x')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(self.wait_gone(pid_x))
+
+    def test_release_matches_a_terminal_handle_and_nothing_else(self):
+        self.config(2)
+        _g, file_x = self.gate('x', terminal='term_one')
+        pid_x = self.started(file_x)
+        self.wait_job_records(1)
+        self.assertEqual(self.release('--dispatch', 'other', '--terminal', 'term_two').stdout, '')
+        self.assertTrue(self.alive(pid_x))
+        self.assertIn('stopped', self.release('--terminal', 'term_one').stdout)
+        self.assertTrue(self.wait_gone(pid_x))
+
+    def test_release_with_no_id_is_an_error(self):
+        self.assertNotEqual(self.release().returncode, 0)
+
+    def test_a_gate_without_an_identity_registers_nothing_and_runs(self):
+        self.config(2)
+        done = subprocess.run(['bash', str(scripts/'heavy-gate.sh'), '--', 'true'], env=self.env, text=True,
+                              capture_output=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse((self.state/'jobs').exists())
+
+    def test_a_gate_whose_release_ran_before_its_record_exists_does_not_run(self):
+        """Race 1: the release marker stands for a release that ran between the gate's start and its registration."""
+        self.config(2)
+        self.marker('dispatch-x', time.time() + 60)
+        gate_x, file_x = self.gate('x', dispatch='dispatch-x')
+        gate_x.communicate(timeout=20)
+        self.assertNotEqual(gate_x.returncode, 0)
+        self.assertFalse(file_x.exists(), 'the command ran after its worker was released')
+        self.assertEqual([p for p in (self.state/'jobs').glob('*')], [])
+
+    def test_a_gate_started_after_a_release_of_the_same_terminal_runs(self):
+        """Race 1, reused terminal: a later dispatch in the same terminal handle is not blocked by the old marker."""
+        self.config(2)
+        self.marker('term_reused', time.time() - 30)
+        gate_x, file_x = self.gate('x', terminal='term_reused', script='exit 0')
+        gate_x.communicate(timeout=20)
+        self.assertEqual(gate_x.returncode, 0)
+        self.assertTrue(file_x.exists())
+
+    def test_release_writes_a_marker_and_deletes_markers_older_than_a_day(self):
+        self.marker('stale-key', time.time() - 90000)
+        before = time.time()
+        self.assertEqual(self.release('--dispatch', 'dispatch-x', '--terminal', 'term_x').returncode, 0)
+        self.assertGreaterEqual(float((self.state/'released/dispatch-x').read_text()), before)
+        self.assertTrue((self.state/'released/term_x').exists())
+        self.assertFalse((self.state/'released/stale-key').exists())
+
+    def test_release_calls_no_simulator_shutdown_even_for_a_simulator_job_with_a_new_simulator(self):
+        """Race 2: a simulator someone else booted after the job started is never shut down by release."""
+        self.config(2)
+        script = self.root/'build-and-test.sh'
+        script.write_text('#!/usr/bin/env bash\nsleep 300\n')
+        gate_x, _ = self.gate('x', dispatch='dispatch-x', command=['bash', str(script)])
+        self.wait_job_records(1)
+        # a simulator booted by someone else after the job started: the stub xcrun would list it as booted
+        done = self.release('--dispatch', 'dispatch-x')
+        self.assertIn('stopped heavy-gate job', done.stdout)
+        gate_x.wait(timeout=10)
+        log = self.xcrun_log.read_text() if self.xcrun_log.exists() else ''
+        self.assertNotIn('shutdown', log)
+        self.assertNotIn('booted_before', (scripts/'heavy-gate.py').read_text())
+
+    def test_a_gate_that_cannot_write_its_record_does_not_run(self):
+        if os.geteuid() == 0:
+            self.skipTest('root ignores directory permissions')
+        self.config(2)
+        jobs = self.state/'jobs'
+        jobs.mkdir(parents=True)
+        jobs.chmod(0o555)
+        self.addCleanup(jobs.chmod, 0o755)
+        gate_x, file_x = self.gate('x', dispatch='dispatch-x')
+        _out, err = gate_x.communicate(timeout=20)
+        self.assertNotEqual(gate_x.returncode, 0)
+        self.assertIn('cannot record this job', err)
+        self.assertFalse(file_x.exists(), 'a job release cannot find was started')
+
+    def test_a_record_whose_pid_was_reused_is_removed_and_that_process_is_not_signalled(self):
+        self.config(2)
+        bystander = subprocess.Popen(['sleep', '300'])
+        self.addCleanup(bystander.kill)
+        jobs = self.state/'jobs'
+        jobs.mkdir(parents=True)
+        (jobs/'stale').write_text(json.dumps({'pid': bystander.pid, 'pstart': 'Thu Jan  1 00:00:00 1970', 'token': 'stale',
+                                              'dispatch': 'dispatch-x', 'terminal': '', 'command': 'heavy-gate.py gate'}))
+        done = self.release('--dispatch', 'dispatch-x')
+        self.assertEqual(done.stdout, '')
+        self.assertIsNone(bystander.poll())
+        self.assertFalse((jobs/'stale').exists())
+
+    def test_a_record_that_cannot_be_removed_still_frees_the_slot(self):
+        self.config(1)
+        real_register = module.register_job
+
+        def register(started, command):
+            job = real_register(started, command)
+            job.path = mock.Mock(unlink=mock.Mock(side_effect=PermissionError('cannot remove')))
+            return job
+
+        args = module.argparse.Namespace(weight=1, head_checks=False, memory_mb=None, max_wait=None, measure=False,
+                                         command=['--', 'true'])
+        with mock.patch.dict(os.environ, dict(self.env, HEAVY_GATE_DISPATCH_ID='dispatch-x')), \
+                mock.patch.object(module, 'register_job', side_effect=register), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(module.gate(args), 0)
+        # the only slot is free again: a second gate runs at once instead of waiting for this live process
+        again = subprocess.run(['bash', str(scripts/'heavy-gate.sh'), '--', 'true'], env=self.env, text=True,
+                               capture_output=True, timeout=20)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertNotIn('waiting for', again.stderr)
+
+
 class CalibrationMathTests(unittest.TestCase):
     def readings(self, walls=(10, 14, 16), memory=(30, 60, 70)):
         return [dict(copies=n, wall_seconds=w, peak_memory_percent=m)
@@ -1583,6 +1802,7 @@ class CalibrationMathTests(unittest.TestCase):
 suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(GateTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(LightOnlyHostTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(SimulatorSlotTests),
+                           unittest.defaultTestLoader.loadTestsFromTestCase(ReleaseTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(CalibrationMathTests)])
 if os.environ.get('HEAVY_GATE_TEST_FILTER'):
     names = os.environ['HEAVY_GATE_TEST_FILTER'].split(',')

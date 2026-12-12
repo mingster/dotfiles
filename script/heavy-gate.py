@@ -61,6 +61,15 @@ W has waited HEAVY_GATE_MAX_WAIT_SECONDS (default 300), jobs lighter than W stop
 taking slots until it has run, so a weight 2 job cannot be starved by a stream of
 weight 1 jobs. Until then lighter jobs run as usual. Only waits for slots count,
 never waits on the load or memory sensors. Waiter records of dead owners are ignored.
+Each gate started by a worker records itself (jobs/<token>) as its first step, before any slot wait: the dispatch id
+(HEAVY_GATE_DISPATCH_ID or ORCA_DISPATCH_ID), the terminal handle (ORCA_TERMINAL_HANDLE), its pid, its process
+start time and its own start time. A gate with an identity that cannot write the record exits 1 without running its
+command. ``release --dispatch ID --terminal HANDLE`` first writes released/<key> for each key, then stops every
+queued or running gate that matches either key (the gate and its children). A gate that registers late sees the
+marker (written at or after its start time) right after registering and again before it starts its command, and
+exits 76 without running it. A pid is signalled only when its process start time matches the record. ``release``
+shuts down no simulator: the worktree's own clones go in the worker teardown (#2068). Markers older than 24 hours
+are deleted. See docs/heavy-gate.md (#2476).
 """
 import argparse
 import calendar
@@ -289,7 +298,7 @@ def stuck_slot_names(root, members=None):
 class Slots:
     def __init__(self, count):
         self.count = count
-        self.root = Path.home() / '.cache/heavy-gate'
+        self.root = heavy_root()
         self.root.mkdir(parents=True, exist_ok=True)
         self.token = uuid.uuid4().hex
         self.owned = []
@@ -930,13 +939,222 @@ def light_only_refusal(command):
             'push and let a heavy host run it')
 
 
+JOB_COMMAND_MAX = 120
+RELEASED_STATUS = 76
+MARKER_MAX_AGE = 24 * 3600
+
+
+def heavy_root():
+    """Where slots, job records and release markers live. HEAVY_GATE_STATE_DIR moves it (tests that call fleet-watch release code)."""
+    return Path(os.environ.get('HEAVY_GATE_STATE_DIR') or Path.home() / '.cache/heavy-gate')
+
+
+def job_identity():
+    """Who owns this gate: the worker's dispatch id and terminal handle, from its environment."""
+    return {'dispatch': os.environ.get('HEAVY_GATE_DISPATCH_ID') or os.environ.get('ORCA_DISPATCH_ID') or '',
+            'terminal': os.environ.get('ORCA_TERMINAL_HANDLE') or ''}
+
+
+def process_start(pid):
+    """Process start time of pid from ps ('' when unknown). Together with the pid it names one process."""
+    try:
+        return subprocess.run(['ps', '-p', str(pid), '-o', 'lstart='], capture_output=True, text=True, timeout=10,
+                              env=dict(os.environ, LC_ALL='C')).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+
+def marker_path(root, key):
+    return root / 'released' / re.sub(r'[^A-Za-z0-9._-]', '_', key)
+
+
+def write_atomic(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    temporary.write_text(text)
+    temporary.replace(path)
+
+
+class Job:
+    """The record of one gate that a worker started, so ``release`` can find it."""
+
+    def __init__(self, root, owner, started):
+        self.root, self.started = root, started
+        self.token = uuid.uuid4().hex
+        self.keys = [key for key in (owner['dispatch'], owner['terminal']) if key]
+        self.path = root / 'jobs' / self.token
+
+    def released(self):
+        """True when a release for one of this gate's keys ran at or after the gate started."""
+        for key in self.keys:
+            try:
+                if float(marker_path(self.root, key).read_text()) >= self.started:
+                    return True
+            except (OSError, ValueError):
+                continue
+        return False
+
+
+def register_job(started, command):
+    """Write the job record atomically, the first thing a gate does. None when the gate has no identity.
+    Raises OSError when it cannot be written: a job that release cannot find must not start."""
+    owner = job_identity()
+    if not (owner['dispatch'] or owner['terminal']):
+        return None
+    job = Job(heavy_root(), owner, started)
+    start = process_start(os.getpid())
+    if not start:
+        raise OSError('cannot read its own process start time')
+    write_atomic(job.path, json.dumps(dict(owner, pid=os.getpid(), pstart=start, token=job.token, started=started,
+                                           command=' '.join(command)[:JOB_COMMAND_MAX])))
+    return job
+
+
+def unregister_job(job):
+    """Remove the record. Never raises, so the slot cleanup after it always runs."""
+    if job is None:
+        return
+    with contextlib.suppress(Exception):
+        job.path.unlink(missing_ok=True)
+
+
+def refuse_released(job):
+    if job is not None and job.released():
+        print('heavy-gate: the worker that started this job was released; not running it', file=sys.stderr, flush=True)
+        return True
+    return False
+
+
+def process_table():
+    """pid -> (ppid, pgid) of every process, from ps."""
+    try:
+        out = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,pgid='], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    table = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and all(part.isdigit() for part in parts):
+            table[int(parts[0])] = (int(parts[1]), int(parts[2]))
+    return table
+
+
+def descendants(pid, table):
+    found, todo = [], [pid]
+    while todo:
+        parent = todo.pop()
+        for child, (ppid, _pgid) in table.items():
+            if ppid == parent and child not in found:
+                found.append(child)
+                todo.append(child)
+    return found
+
+
+def running(pid):
+    """alive, and not a zombie waiting for its parent to reap it."""
+    if not alive(pid):
+        return False
+    try:
+        state = subprocess.run(['ps', '-p', str(pid), '-o', 'stat='], capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return bool(state) and not state.startswith('Z')
+
+
+def release_grace():
+    try:
+        return float(os.environ.get('HEAVY_GATE_RELEASE_GRACE_SECONDS', '8'))
+    except ValueError:
+        return 8.0
+
+
+def stop_job(info):
+    """Stop one gate: TERM it (it stops its own process group), then KILL it and the children it had. Returns a line."""
+    pid = info['pid']
+    tree = descendants(pid, process_table())
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + release_grace()
+    while time.monotonic() < deadline and running(pid):
+        time.sleep(0.1)
+    for leftover in [pid] + tree:
+        if leftover != os.getpid() and running(leftover):
+            with contextlib.suppress(OSError):
+                os.kill(leftover, signal.SIGKILL)
+    time.sleep(0.1)
+    state = 'stopped' if not running(pid) else 'could not stop'
+    return f"{state} heavy-gate job {info['token'][:8]} ({info.get('command') or 'no command'})"
+
+
+def write_release_markers(root, keys, now):
+    """Mark each key released at `now`, and delete markers older than 24 hours."""
+    for key in keys:
+        write_atomic(marker_path(root, key), repr(now))
+    for old in (root / 'released').glob('*'):
+        if old.name.startswith('.'):
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            if now - float(old.read_text()) > MARKER_MAX_AGE:
+                old.unlink(missing_ok=True)
+
+
+def release(args):
+    """Stop the queued and running gates of one worker, matched by dispatch id or terminal handle.
+    Writes the release marker first, then scans the records (a gate that registers later sees the marker)."""
+    dispatch, terminal = (args.dispatch or '').strip(), (args.terminal or '').strip()
+    keys = [key for key in (dispatch, terminal) if key]
+    if not keys:
+        raise ValueError('release needs --dispatch or --terminal')
+    root = heavy_root()
+    status = 0
+    try:
+        write_release_markers(root, keys, time.time())
+    except OSError as exc:
+        print(f'heavy-gate: could not write the release marker: {exc}', file=sys.stderr, flush=True)
+        status = 1
+    jobs = root / 'jobs'
+    lines = []
+    for record in sorted(jobs.glob('*')) if jobs.is_dir() else []:
+        if record.name.startswith('.'):
+            continue
+        try:
+            info = json.loads(record.read_text())
+            info['pid'], info['token'], pstart = int(info['pid']), str(info['token']), str(info['pstart'])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if not pstart or process_start(info['pid']) != pstart or not running(info['pid']):
+            record.unlink(missing_ok=True)  # the gate is gone, or the pid now belongs to another process: signal nothing
+            continue
+        if (dispatch and info.get('dispatch') == dispatch) or (terminal and info.get('terminal') == terminal):
+            lines.append(stop_job(info))
+            record.unlink(missing_ok=True)
+    for line in lines:
+        print(line, flush=True)
+    return status
+
+
 def gate(args):
+    started = time.time()
     refusal = light_only_refusal((args.command or [])[1:])
     if refusal:
         print(refusal, file=sys.stderr, flush=True)
         return LIGHT_ONLY_EXIT
     if getattr(args, 'measure', False):
         return measure_gate(args)
+    try:
+        job = register_job(started, (args.command or [])[1:])
+    except OSError as exc:
+        print(f'heavy-gate: cannot record this job for release, not running it: {exc}', file=sys.stderr, flush=True)
+        return 1
+    try:
+        if refuse_released(job):
+            return RELEASED_STATUS
+        return run_gate(args, job)
+    finally:
+        unregister_job(job)
+
+
+def run_gate(args, job):
     timeout = command_timeout()
     wait_cap = max_admission_wait(args)
     memory = declared_memory(args)
@@ -997,6 +1215,8 @@ def gate(args):
             waited = time.monotonic() - wait_begin
             log_heavy_gate_wait(waited)
             print(f'heavy-gate: waited {waited:.0f}s for admission', file=sys.stderr, flush=True)
+        if refuse_released(job):
+            return RELEASED_STATUS
         with children(slots, nested=nested) as processes:
             env = dict(os.environ)
             if not nested:
@@ -1016,6 +1236,7 @@ def gate(args):
             print(f'heavy-gate: child exited with status {status}', file=sys.stderr, flush=True)
         return status if status >= 0 else 128 - status
     finally:
+        unregister_job(job)
         slots.stop_waiting()
         slots.release()
 
@@ -1123,6 +1344,9 @@ def main():
     run.add_argument('--measure', action='store_true',
                      help='run without a slot; log duration, load and free memory')
     run.add_argument('command', nargs=argparse.REMAINDER)
+    stop = commands.add_parser('release', description='Stop the queued or running gates of one worker and what they started.')
+    stop.add_argument('--dispatch', default='', help='the worker dispatch id the gates were started under')
+    stop.add_argument('--terminal', default='', help='the worker terminal handle the gates were started under')
     inspect = commands.add_parser('probe')
     inspect.add_argument('--calibrate', nargs='?', const='', metavar='CMD')
     inspect.add_argument('--force', action='store_true')
@@ -1130,7 +1354,7 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupted)
     try:
-        return gate(args) if args.mode == 'gate' else probe(args)
+        return {'gate': gate, 'release': release}.get(args.mode, probe)(args)
     except Interrupted as exc:
         return 128 + exc.signum
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
