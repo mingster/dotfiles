@@ -1822,6 +1822,23 @@ exec /bin/ps "$@"
         _gate, pidfile = self.gate('x', terminal='term_reused')
         self.assertTrue(self.alive(self.read_pid(pidfile)))
 
+    def test_ids_that_differ_only_in_unsafe_characters_keep_separate_markers(self):
+        self.config(2)
+        self.assertEqual(self.release('--terminal', 'worker/a').returncode, 0)
+        self.marker('worker_a', 0)
+        keys = ['worker/a', 'worker_a', 'worker%2fa', '.', '..', '.a']
+        names = [module.marker_path(self.state, key).name for key in keys]
+        self.assertEqual(len(set(names)), len(keys), names)
+        self.assertFalse([name for name in names if name.startswith('.') or '/' in name], names)
+        self.marker('worker_a', time.time() - 30)
+        self.assertEqual(self.release('--terminal', 'worker/a').returncode, 0)
+        self.assertLess(float((self.state/'released/worker_a').read_text()), time.time() - 20)
+
+    def test_grace_that_is_not_a_bounded_number_cannot_wait_forever(self):
+        for value, expected in (('nan', 8), ('inf', 8), ('-inf', 8), ('junk', 8), ('1e9', 60), ('-1', 0), ('0.5', 0.5)):
+            with mock.patch.dict(os.environ, {'HEAVY_GATE_RELEASE_GRACE_SECONDS': value}):
+                self.assertEqual(module.release_grace(), expected, value)
+
     def test_release_calls_no_simctl_shutdown(self):
         p = self.stubborn()
         self.record(p.pid)

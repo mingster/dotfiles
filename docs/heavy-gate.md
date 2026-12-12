@@ -92,7 +92,7 @@ then scans `jobs/`. A gate checks its markers after writing its record and again
 before it starts its command. A marker at or after the gate's start time means
 exit 76 without running it. A marker that cannot be read counts too. A later
 dispatch in the same terminal starts after the marker and runs. Markers older than
-24 hours are deleted. If the marker cannot be written, release still stops the
+24 hours are deleted. The marker file name is the id with unsafe bytes written as `%xx`. If the marker cannot be written, release still stops the
 jobs it finds, says so and exits 1.
 
 **Stopping a job.** Each signal is sent only when the pid still has the recorded
@@ -101,7 +101,7 @@ start time, checked right before it. Release never signals a process group.
 1. Check the gate. Gone or another process: delete the record, send nothing.
 2. List its descendants with their start times.
 3. TERM the gate. The gate then cleans up its own process group.
-4. Wait up to `HEAVY_GATE_RELEASE_GRACE_SECONDS` (default 8).
+4. Wait up to `HEAVY_GATE_RELEASE_GRACE_SECONDS` (default 8, at most 60).
 5. List the descendants again if the gate is still alive.
 6. KILL the gate, then each listed descendant.
 7. When all are gone, print `stopped heavy-gate job ...` and delete the record.

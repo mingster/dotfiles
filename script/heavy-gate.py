@@ -1010,7 +1010,9 @@ def descendants(pid, lstart):
 
 
 def marker_path(root, key):
-    return root / 'released' / re.sub(r'[^A-Za-z0-9._-]', '_', key)
+    # reversible, so two ids never share a marker; a name never starts with '.', which cleanup skips as temporary
+    name = ''.join(chr(b) if re.match(r'[A-Za-z0-9_-]', chr(b)) else f'%{b:02x}' for b in key.encode())
+    return root / 'released' / name
 
 
 def write_atomic(path, text):
@@ -1077,10 +1079,12 @@ def refuse_released(job):
 
 
 def release_grace():
+    "Seconds to wait after TERM: 0 to 60, and 8 when unset or not a finite number."
     try:
-        return float(os.environ.get('HEAVY_GATE_RELEASE_GRACE_SECONDS', '8'))
+        seconds = float(os.environ.get('HEAVY_GATE_RELEASE_GRACE_SECONDS', '8'))
     except ValueError:
         return 8.0
+    return min(max(seconds, 0.0), 60.0) if math.isfinite(seconds) else 8.0
 
 
 def wait_gone(processes, seconds):
