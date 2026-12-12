@@ -1,0 +1,1 @@
+Fix `fleet-toolchain-check.sh --apply` leaving the coordinator on an old Node and re-reporting `orca_unused_orcad` for Orca's non-release `orcad-*` folders. Apply now upgrades the coordinator first, peers follow, prune says why it kept a folder, and apply ends with `clean` or what is left for the owner.
