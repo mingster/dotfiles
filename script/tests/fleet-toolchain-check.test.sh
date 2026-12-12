@@ -685,7 +685,8 @@ check "1075 probe never prints values" "$(echo "$probe_ok$probe_miss" | grep -q 
 # 1142: --apply installs the coordinator's node on a peer below it, even when the peer's dotfiles pin is stale
 : > "$apply_log"
 node_bin=$peer_bin; node_home="$tmp/node-home"; mkdir -p "$node_home"
-printf '#!/usr/bin/env bash\necho "asdf $*" >> %q\n[ "${1:-}" = list ] && echo "  24.22.2"\nexit 0\n' "$apply_log" > "$node_bin/asdf"
+printf '#!/usr/bin/env bash\necho "asdf $*" >> %q\nif [ "${1:-}" = list ]; then echo "  24.22.2"; cat %q 2>/dev/null; elif [ "${1:-}" = install ]; then echo "  $3" >> %q; fi\nexit 0\n' \
+  "$apply_log" "$node_home/installed" "$node_home/installed" > "$node_bin/asdf"
 chmod +x "$node_bin/asdf"
 printf 'python 3.15.2\nnodejs 24.22.2\n' > "$node_home/.tool-versions"
 node_peer_apply() { # <worker node> <coordinator node> -> runs --apply against fake-dotfiles; asdf calls land in $apply_log
@@ -733,6 +734,24 @@ out=$(coord_node_apply 24.22.1 24.22.1)
 check "2473 a rerun at the latest prints no node line" "$([ -z "$out" ]; echo $?)"
 out=$(coord_node_apply 24.22.1 24.22.1 --apply)
 check "2473 a rerun of --apply installs no node" "$(grep -q '^asdf install' "$apply_log" && echo 1 || echo 0)"
+# a peer already at the new latest is not "above" once the coordinator catches up
+printf 'nodejs 24.22.0\n' > "$node_home/.tool-versions"; printf '  24.22.0\n' > "$node_home/asdf-list"
+out=$(coord_node_apply 24.22.0 24.22.1 --apply)
+check "2473 a peer ahead of the coordinator ends level with it, so the run is clean" "$(tail -1 <<<"$out" | grep -qx 'fleet-toolchain-check: clean'; echo $?)"
+# apply never updates agy, so a peer below the coordinator on agy is left for the owner
+out=$(FLEET_TOOLCHAIN_VERSIONS="{\"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\"},
+  \"worker-a\": {${base_tools/1.5.3/1.0.0}, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\"}}" \
+  HOME="$node_home" PATH="$fake_bin:/usr/bin:/bin" FLEET_TOOLCHAIN_PATH="$node_bin:$fake_bin:/usr/bin:/bin" FLEET_ORCA_APP_BIN="$fake_bin" \
+  DOTFILES_DIR="$fake_dotfiles" FLEET_PULL_CONFIG="$tmp/fleet-peer.json" FLEET_TOOLCHAIN_RUN="$tmp/peer-ssh" \
+  "$fake_dotfiles/script/fleet-toolchain-check.sh" --apply 2>&1)
+check "2473 a peer below the coordinator on agy is not called clean" "$(tail -1 <<<"$out" | grep -q 'left for the owner: .*worker-a agy below coord-a'; echo $?)"
+# a failed install leaves ~/.tool-versions alone and says so
+printf 'nodejs 24.22.0\n' > "$node_home/.tool-versions"; printf '  24.22.0\n' > "$node_home/asdf-list"; : > "$node_home/asdf-fail"
+sed -i.bak 's|elif \[ "${1:-}" = install \]; then|elif [ "${1:-}" = install ] \&\& [ ! -e "'"$node_home"'/asdf-fail" ]; then|' "$node_bin/asdf"
+out=$(coord_node_apply 24.22.0 24.22.0 --apply)
+check "2473 a failed node install keeps the old ~/.tool-versions line" "$(grep -qx 'nodejs 24.22.0' "$node_home/.tool-versions"; echo $?)"
+check "2473 a failed node install is not reported as installed" "$(grep -q 'node 24.22.1 installed' <<<"$out" && echo 1 || echo 0)"
+rm -f "$node_home/asdf-fail"
 
 # 1142: the probe reads node from $HOME, so a repo checkout pinning a node the host lacks cannot make it unreadable
 probe_bin="$tmp/probe-bin"; mkdir -p "$probe_bin" "$tmp/probe-cwd"

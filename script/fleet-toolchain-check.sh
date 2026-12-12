@@ -289,12 +289,14 @@ check_host() { # <host>
     if same_host "$h" "$baseline_host" || [ -z "$floor" ]; then
       if [ -n "$need" ] && older "$have" "$need"; then
         echo "fleet-toolchain-check: $h $t $have is below latest $need"
+        case "$t" in agy | grok) add_left "$h $t below latest" ;; esac
       fi
     elif older "$have" "$floor"; then
       echo "fleet-toolchain-check: $h $t $have is below $baseline_host $floor"
+      case "$t" in agy | grok) add_left "$h $t below $baseline_host" ;; esac
     elif older "$floor" "$have"; then
       echo "fleet-toolchain-check: $h $t $have is above $baseline_host $floor"
-      add_left "$h $t above $baseline_host"
+      above_notes="${above_notes:-}$h $t $have"$'\n'
     fi
   done
 }
@@ -475,12 +477,14 @@ fi
 try bootstrap-asdf-tools bash "$dot/script/bootstrap-asdf-tools.sh" --dotfiles "$dot"
 if [ -n '$node_pin' ] && command -v asdf >/dev/null 2>&1; then
   asdf list nodejs 2>/dev/null | tr -d ' *' | grep -qx '$node_pin' || try "asdf install nodejs $node_pin" asdf install nodejs '$node_pin'
-  if grep -q '^nodejs ' "\$HOME/.tool-versions" 2>/dev/null; then
-    sed -i.bak 's/^nodejs .*/nodejs $node_pin/' "\$HOME/.tool-versions" && rm -f "\$HOME/.tool-versions.bak"
-  else
-    echo 'nodejs $node_pin' >> "\$HOME/.tool-versions"
+  if asdf list nodejs 2>/dev/null | tr -d ' *' | grep -qx '$node_pin'; then
+    if grep -q '^nodejs ' "\$HOME/.tool-versions" 2>/dev/null; then
+      sed -i.bak 's/^nodejs .*/nodejs $node_pin/' "\$HOME/.tool-versions" && rm -f "\$HOME/.tool-versions.bak"
+    else
+      echo 'nodejs $node_pin' >> "\$HOME/.tool-versions"
+    fi
+    echo "__node_installed__ $node_pin"
   fi
-  asdf list nodejs 2>/dev/null | tr -d ' *' | grep -qx '$node_pin' && echo "__node_installed__ $node_pin"
 fi
 if command -v bun >/dev/null 2>&1; then
   case '$bun_pin' in
@@ -724,6 +728,12 @@ if [ "$update_agy" -eq 1 ]; then
 fi
 
 if [ "$apply" -eq 1 ]; then
+  # A peer ahead of the coordinator is left for the owner only if it is still ahead after the coordinator's upgrade
+  while read -r h t have; do
+    [ -n "$h" ] || continue
+    floor=$(floor_for "$t")
+    ! older "$floor" "$have" || add_left "$h $t above $baseline_host"
+  done <<<"${above_notes:-}"
   if [ -n "$left" ]; then echo "fleet-toolchain-check: left for the owner: $left"; else echo "fleet-toolchain-check: clean"; fi
 fi
 
