@@ -1,0 +1,1 @@
+- fix(fleet-watch): a pending issue start left by a killed pass is dropped after 10 minutes, so the issue starts again instead of being skipped as claimed (#2483).

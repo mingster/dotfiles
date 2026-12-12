@@ -2851,6 +2851,8 @@ def refusal_token(reason):
 
 ISSUE_CLAIM_LABEL = 'status:進行中'  # worker-startup.sh claim_issue
 ISSUE_RESTART_GRACE_SECONDS = 1800  # a started issue restarts only this long after its start (#1811)
+# A pending start older than this was left by a killed pass (#2483). Counted from pass start: past PASS_HARD_END plus the 180 s start timeout.
+ISSUE_PENDING_STALE_SECONDS = 600
 
 
 def start_delivered_refusal(reason):
@@ -12029,6 +12031,18 @@ def _issue_scan_pass(
 
     started = state.setdefault('issue_scan_started', {})
     issue_pending = state.setdefault('issue_scan_pending', {})
+    pending_at = state.setdefault('issue_scan_pending_at', {})
+    for pending_repo, numbers in issue_pending.items():
+        stamps = pending_at.setdefault(pending_repo, {})
+        for number in list(numbers):
+            # An entry with no time ages from the pass that first sees it.
+            if now - float(stamps.setdefault(str(number), now)) >= ISSUE_PENDING_STALE_SECONDS:
+                numbers.remove(number)
+                stamps.pop(str(number))
+                log_bits.append('issue_pending_drop=%d' % number)
+    if any(issue_pending.values()) or any(bit.startswith('issue_pending_drop=') for bit in log_bits):
+        if persist_state:
+            persist_state()
 
     def issue_already_claimed(repo, number):
         return number in issue_pending.get(repo, [])
@@ -12390,6 +12404,7 @@ def _issue_scan_pass(
             continue
         attempts += 1
         issue_pending.setdefault(repo, []).append(row['number'])
+        pending_at.setdefault(repo, {})[str(row['number'])] = now
         if persist_state:
             persist_state()
         with agy_signin_exit_env():
@@ -12398,6 +12413,7 @@ def _issue_scan_pass(
         pending_list = issue_pending.setdefault(repo, [])
         if row['number'] in pending_list:
             pending_list.remove(row['number'])
+        pending_at.get(repo, {}).pop(str(row['number']), None)
         suffix = ':%s' % reason if reason else ''
         if code == AGY_SIGNIN_HELD_EXIT:
             # The antigravity start was signed out and worker-startup undid it: the host is marked, the dispatch stopped and
