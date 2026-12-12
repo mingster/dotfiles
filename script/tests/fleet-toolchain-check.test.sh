@@ -685,7 +685,8 @@ check "1075 probe never prints values" "$(echo "$probe_ok$probe_miss" | grep -q 
 # 1142: --apply installs the coordinator's node on a peer below it, even when the peer's dotfiles pin is stale
 : > "$apply_log"
 node_bin=$peer_bin; node_home="$tmp/node-home"; mkdir -p "$node_home"
-printf '#!/usr/bin/env bash\necho "asdf $*" >> %q\n[ "${1:-}" = list ] && echo "  24.22.2"\nexit 0\n' "$apply_log" > "$node_bin/asdf"
+printf '#!/usr/bin/env bash\necho "asdf $*" >> %q\nif [ "${1:-}" = list ]; then echo "  24.22.2"; cat %q 2>/dev/null; elif [ "${1:-}" = install ]; then echo "  $3" >> %q; fi\nexit 0\n' \
+  "$apply_log" "$node_home/installed" "$node_home/installed" > "$node_bin/asdf"
 chmod +x "$node_bin/asdf"
 printf 'python 3.15.2\nnodejs 24.22.2\n' > "$node_home/.tool-versions"
 node_peer_apply() { # <worker node> <coordinator node> -> runs --apply against fake-dotfiles; asdf calls land in $apply_log
@@ -701,11 +702,86 @@ check "1142 peer below the coordinator installs the coordinator's node" \
 check "1142 peer below the coordinator gets its ~/.tool-versions node moved" \
   "$(grep -qx 'nodejs 24.22.3' "$node_home/.tool-versions"; echo $?)"
 check "1142 other ~/.tool-versions lines are kept" "$(grep -qx 'python 3.15.2' "$node_home/.tool-versions"; echo $?)"
-: > "$apply_log"; printf 'nodejs 24.22.2\n' > "$node_home/.tool-versions"
+: > "$apply_log"; printf 'nodejs 24.22.3\n' > "$node_home/.tool-versions"
 node_peer_apply 24.22.3 24.22.3
 check "1142 peer level with the coordinator installs no node" \
   "$(grep -q '^asdf install' "$apply_log" && echo 1 || echo 0)"
-check "1142 peer level with the coordinator keeps its node line" "$(grep -qx 'nodejs 24.22.2' "$node_home/.tool-versions"; echo $?)"
+check "1142 peer level with the coordinator keeps its node line" "$(grep -qx 'nodejs 24.22.3' "$node_home/.tool-versions"; echo $?)"
+
+# 2473: every --apply sets each host's Node after bootstrap, which writes the repo pin like the real one. Each host has
+# its own HOME, asdf list and bin, and its probed node is read from its own ~/.tool-versions.
+p2="$tmp/pin2"
+pin_fixture() { # <coordinator node> <worker node>
+  /bin/rm -rf "$p2"; mkdir -p "$p2/coord/bin" "$p2/worker/bin"
+  local h v
+  for h in coord worker; do
+    v=$1; [ "$h" = coord ] || v=$2
+    printf 'nodejs %s\n' "$v" > "$p2/$h/.tool-versions"; printf '  %s\n' "$v" > "$p2/$h/installed"
+    printf '#!/usr/bin/env bash\nf=%q\ncase "${1:-}" in list) cat "$f" ;; install) [ ! -e "$f.fail" ] || exit 1; [ -e "$f.noop" ] || echo "  $3" >> "$f" ;; esac\nexit 0\n' \
+      "$p2/$h/installed" > "$p2/$h/bin/asdf"
+    chmod +x "$p2/$h/bin/asdf"
+  done
+  printf '#!/usr/bin/env bash\nprintf "nodejs 24.22.0\\n" > "$HOME/.tool-versions"\n' > "$p2/bootstrap"
+  cp "$p2/bootstrap" "$fake_dotfiles/script/bootstrap-asdf-tools.sh"
+  sed -e "s|$peer_bin:/usr/bin|$p2/worker/bin:$peer_bin:/usr/bin|g" -e "s|/bin/bash -c|HOME=$p2/worker /bin/bash -c|" "$tmp/peer-ssh" > "$p2/ssh"
+  chmod +x "$p2/ssh"
+}
+pin_of() { awk '$1 == "nodejs" { print $2 }' "$p2/$1/.tool-versions"; }
+pin_run() { # [--apply]
+  local path="$p2/coord/bin:$fake_bin:/usr/bin:/bin"
+  HOME="$p2/coord" PATH="$fake_bin:/usr/bin:/bin" FLEET_TOOLCHAIN_PATH="$path" FLEET_ORCA_APP_BIN="$fake_bin" \
+    DOTFILES_DIR="$fake_dotfiles" FLEET_PULL_CONFIG="$tmp/fleet-peer.json" FLEET_TOOLCHAIN_RUN="$p2/ssh" \
+    FLEET_TOOLCHAIN_VERSIONS="{\"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"$(pin_of coord)\"},
+      \"worker-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"$(pin_of worker)\"}}" \
+    "$fake_dotfiles/script/fleet-toolchain-check.sh" "$@" 2>&1
+}
+cp "$fake_dotfiles/script/bootstrap-asdf-tools.sh" "$tmp/bootstrap.log-only"
+cp "$fake_bin/claude" "$tmp/claude.failing"; printf '#!/usr/bin/env bash\n[ "${1:-}" = --version ] && echo 1.0.0\nexit 0\n' > "$fake_bin/claude"
+pin_fixture 24.22.0 24.22.0
+out=$(pin_run --apply)
+check "2473 --apply moves the coordinator to the latest node" "$([ "$(pin_of coord)" = 24.22.1 ]; echo $?)"
+check "2473 --apply moves a peer to the coordinator's new node" "$([ "$(pin_of worker)" = 24.22.1 ]; echo $?)"
+check "2473 --apply prints the node install on both hosts" \
+  "$([ "$(grep -c 'apply: node 24.22.1 installed' <<<"$out")" = 2 ]; echo $?)"
+out=$(pin_run --apply)
+check "2473 a second --apply keeps the coordinator's node pin" "$([ "$(pin_of coord)" = 24.22.1 ]; echo $?)"
+check "2473 a second --apply keeps the peer's node pin" "$([ "$(pin_of worker)" = 24.22.1 ]; echo $?)"
+check "2473 a second --apply ends clean" "$([ "$(tail -1 <<<"$out")" = 'fleet-toolchain-check: clean' ]; echo $?)"
+check "2473 a report after the second --apply prints no node line" "$(pin_run | grep -q ' node ' && echo 1 || echo 0)"
+pin_fixture 24.22.1 24.22.2
+pin_run --apply >/dev/null
+check "2473 a peer above the coordinator keeps its own node through bootstrap" "$([ "$(pin_of worker)" = 24.22.2 ]; echo $?)"
+pin_fixture 24.22.0 24.22.1
+out=$(pin_run --apply)
+check "2473 a peer the coordinator catches up with is not left as above" \
+  "$([ "$(tail -1 <<<"$out")" = 'fleet-toolchain-check: clean' ] && [ "$(pin_of coord)" = 24.22.1 ]; echo $?)"
+# a peer behind, so that bootstrap's repo pin differs from the line each host started with
+not_set() { # <name> <marker file, or sed>
+  pin_fixture 24.22.0 24.22.0
+  cp "$tmp/bootstrap.log-only" "$fake_dotfiles/script/bootstrap-asdf-tools.sh" # leaves the pin, so only the node block can move it
+  printf 'nodejs 24.21.0\n' > "$p2/coord/.tool-versions"; printf '  24.21.0\n' > "$p2/coord/installed"
+  if [ "$2" = sed ]; then
+    printf '#!/usr/bin/env bash\ncase "$*" in *.tool-versions) exit 1 ;; esac\nexec /usr/bin/sed "$@"\n' > "$p2/coord/bin/sed"; chmod +x "$p2/coord/bin/sed"
+  else : > "$p2/coord/installed.$2"; fi
+  out=$(pin_run --apply); local rc=$?
+  check "2473 $1: the closing line names the host's node" \
+    "$(tail -1 <<<"$out" | grep -q 'left for the owner: .*coord-a apply: node 24.22.1 not set'; echo $?)"
+  check "2473 $1: exits 1, keeps the old line, reports no install" \
+    "$([ "$rc" = 1 ] && [ "$(pin_of coord)" = 24.21.0 ] && tail -1 <<<"$out" | grep -q 'not set' && ! grep -q 'coord-a apply: node 24.22.1 installed' <<<"$out"; echo $?)"
+}
+not_set 'an install that adds nothing' noop
+not_set 'a failing install' fail
+not_set 'a failing pin write' sed
+# apply never updates agy, so a peer below the coordinator on it is left for the owner
+pin_fixture 24.22.1 24.22.1
+out=$(base_tools_w=${base_tools/1.5.3/1.0.0}; HOME="$p2/coord" PATH="$fake_bin:/usr/bin:/bin" FLEET_TOOLCHAIN_PATH="$p2/coord/bin:$fake_bin:/usr/bin:/bin" \
+  FLEET_ORCA_APP_BIN="$fake_bin" DOTFILES_DIR="$fake_dotfiles" FLEET_PULL_CONFIG="$tmp/fleet-peer.json" FLEET_TOOLCHAIN_RUN="$p2/ssh" \
+  FLEET_TOOLCHAIN_VERSIONS="{\"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\"},
+    \"worker-a\": {$base_tools_w, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\"}}" \
+  "$fake_dotfiles/script/fleet-toolchain-check.sh" --apply 2>&1)
+check "2473 a peer below the coordinator on agy is not called clean" \
+  "$(tail -1 <<<"$out" | grep -q 'left for the owner: .*worker-a agy below coord-a'; echo $?)"
+cp "$tmp/bootstrap.log-only" "$fake_dotfiles/script/bootstrap-asdf-tools.sh"; cp "$tmp/claude.failing" "$fake_bin/claude"
 
 # 1142: the probe reads node from $HOME, so a repo checkout pinning a node the host lacks cannot make it unreadable
 probe_bin="$tmp/probe-bin"; mkdir -p "$probe_bin" "$tmp/probe-cwd"
@@ -1014,6 +1090,25 @@ check "K2 stopped Linux keeps active and previous and deletes the older release"
   "$([ "$rc" = 0 ] && [ -d "$FX/remote/orcad-0.2" ] && [ -d "$FX/remote/orcad-0.1" ] && [ ! -e "$FX/remote/orcad-0.0" ]; echo $?)"
 linux_fixture; row 50 1 "/x/node $FX/remote/orcad-0.0/daemon-entry.js"; entry prune Linux >/dev/null
 check "K2 a release a process runs from is kept" "$([ -d "$FX/remote/orcad-0.0" ]; echo $?)"
+
+# 2473: a folder named orcad-* that is not a release (Orca's rollback snapshots) is never reported as unused or deleted,
+# and prune says why it kept it; real unused releases are still pruned
+linux_fixture; mkdir -p "$FX/remote/orcad-state-snapshots/pre-0.2"
+out=$(entry report Linux)
+check "2473 report names no unused orcad for a non-release folder" "$(grep -q 'orca_unused_orcad orcad-state-snapshots' <<<"$out" && echo 1 || echo 0)"
+check "2473 report still names an unused release" "$(grep -q 'orca_unused_orcad orcad-0.0' <<<"$out"; echo $?)"
+out=$(entry prune Linux); rc=$?
+check "2473 prune keeps the non-release folder and says why" \
+  "$([ "$rc" = 0 ] && [ -d "$FX/remote/orcad-state-snapshots/pre-0.2" ] && grep -q 'orca kept folder orcad-state-snapshots, it is not an Orca release' <<<"$out"; echo $?)"
+check "2473 prune removes the unused release" "$([ ! -e "$FX/remote/orcad-0.0" ]; echo $?)"
+out=$(entry report Linux)
+check "2473 a rerun prints no orca_unused_orcad line and the folder is still there" \
+  "$([ -d "$FX/remote/orcad-state-snapshots/pre-0.2" ] && ! grep -q orca_unused_orcad <<<"$out"; echo $?)"
+linux_fixture; out=$(entry apply Linux)
+check "2473 --apply removes the unused release and ends with the clean line" \
+  "$([ ! -e "$FX/remote/orcad-0.0" ] && tail -1 <<<"$out" | grep -qx 'fleet-toolchain-check: clean'; echo $?)"
+linux_fixture; printf '{broken' > "$FX/remote/orcad-active.json"; out=$(entry apply Linux)
+check "2473 --apply names what it left for the owner" "$(tail -1 <<<"$out" | grep -q 'fleet-toolchain-check: left for the owner: .*apply: orca prune'; echo $?)"
 
 mac_fixture; grep -v 'Contents/MacOS/Orca Agents --' "$FX/ps" > "$FX/ps.new"; mv "$FX/ps.new" "$FX/ps"
 before=$(files); out=$(entry prune); rc=$?

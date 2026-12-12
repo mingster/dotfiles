@@ -4,7 +4,9 @@
 # Reuses .tool-versions via bootstrap-asdf-tools for node and python.
 # --apply upgrades Orca to the coordinator's version (latest on the coordinator) on a host with no live
 # claude, agent, agy or grok process, because the upgrade restarts Orca; a busy host is reported as skipped.
-# --apply also installs the coordinator's Node on a peer below it (bootstrap-asdf-tools --pin), whatever the peer's own pin file says.
+# --apply moves the coordinator to the latest Node and each peer below it to the coordinator's, never down, and on every run
+# rewrites the nodejs line of ~/.tool-versions after bootstrap-asdf-tools, which writes the repo pin there.
+# --apply ends with `fleet-toolchain-check: clean` or `left for the owner: ...`.
 # --apply also runs `orca skills install --all` on each host, which installs and updates the bundled Orca skills.
 # Orca daemon hygiene (#2430, lib/orca-daemon.sh, docs/agents/fleet-install.md): every run prints each host's orca_ lines and fails
 # on orca_probe_error. --prune-orca-stale (also the last step of --apply) deletes only what that report proves unused.
@@ -233,21 +235,27 @@ want_for() { # <tool>
   esac
 }
 
+node_floor='' # the Node the coordinator ended on, once --apply has set it, so peers follow that
 floor_for() { # <tool>
+  [ "$1" = node ] && [ -n "$node_floor" ] && { printf '%s\n' "$node_floor"; return; }
   host_tool_ver "$baseline_host" "$1"
 }
 
 rc=0
+left='' above_notes=''
+add_left() { left="${left:+$left; }$*"; } # what the run did not fix, for the closing line
 
 check_host() { # <host>
   local h=$1 st have need floor t
   if [ "$(host_tool_state "$h" git)" = "unreachable" ]; then
     echo "fleet-toolchain-check: $h unreachable" >&2
+    add_left "$h unreachable"
     rc=1
     return 0
   fi
   if [ "$(host_tool_state "$h" e2e_shard)" = missing ]; then
     echo "fleet-toolchain-check: $h runtime.conf has no E2E_SHARD" >&2
+    add_left "$h E2E_SHARD missing"
     rc=1
   fi
   for t in $TOOLS; do
@@ -255,11 +263,13 @@ check_host() { # <host>
     case "$st" in
       missing)
         echo "fleet-toolchain-check: $h $t missing" >&2
+        add_left "$h $t missing"
         rc=1
         continue
         ;;
       unreadable | "")
         echo "fleet-toolchain-check: $h $t version unreadable" >&2
+        add_left "$h $t unreadable"
         rc=1
         continue
         ;;
@@ -268,6 +278,7 @@ check_host() { # <host>
         ;;
       *)
         echo "fleet-toolchain-check: $h $t version unreadable" >&2
+        add_left "$h $t unreadable"
         rc=1
         continue
         ;;
@@ -279,11 +290,14 @@ check_host() { # <host>
     if same_host "$h" "$baseline_host" || [ -z "$floor" ]; then
       if [ -n "$need" ] && older "$have" "$need"; then
         echo "fleet-toolchain-check: $h $t $have is below latest $need"
+        case "$t" in agy | grok) add_left "$h $t below latest" ;; esac
       fi
     elif older "$have" "$floor"; then
       echo "fleet-toolchain-check: $h $t $have is below $baseline_host $floor"
+      case "$t" in agy | grok) add_left "$h $t below $baseline_host" ;; esac
     elif older "$floor" "$have"; then
       echo "fleet-toolchain-check: $h $t $have is above $baseline_host $floor"
+      above_notes="$above_notes$h $t $have"$'\n'
     fi
   done
 }
@@ -298,8 +312,8 @@ orca_host() { # <host>
   local h=$1 line
   while IFS= read -r line; do
     case "$line" in
-      orca_probe_error\ *) echo "fleet-toolchain-check: $h $line" >&2; rc=1 ;;
-      orca_daemon_mismatch\ *) echo "fleet-toolchain-check: $h $line. $(orca_mismatch_help "${line##* }")" ;;
+      orca_probe_error\ *) echo "fleet-toolchain-check: $h $line" >&2; add_left "$h orca_probe_error"; rc=1 ;;
+      orca_daemon_mismatch\ *) echo "fleet-toolchain-check: $h $line. $(orca_mismatch_help "${line##* }")"; add_left "$h orca_daemon_mismatch" ;;
       orca_stale_launchd\ * | orca_stale_daemon_file\ * | orca_unused_terminal_host\ * | orca_unused_orcad\ *)
         echo "fleet-toolchain-check: $h $line" ;;
     esac
@@ -376,6 +390,19 @@ peer_pin() { # <host> <tool> -> coordinator version for a peer below it, "keep" 
   fi
 }
 
+node_target() { # <host> -> the Node the host must end on, empty only when there is no version to name
+  local h=$1 have floor
+  have=$(host_tool_ver "$h" node)
+  if same_host "$h" "$baseline_host"; then
+    [ -n "$have" ] || return 0
+    if [ -n "$want_node" ] && older "$have" "$want_node"; then have=$want_node; fi
+  else
+    floor=$(floor_for node)
+    if [ -n "$floor" ] && { [ -z "$have" ] || older "$have" "$floor"; }; then have=$floor; fi
+  fi
+  printf '%s' "$have"
+}
+
 orca_target() { # <host> -> the Orca version to install, empty when the host is current or has no Orca
   local h=$1 have pin
   have=$(host_tool_ver "$h" orca)
@@ -390,8 +417,7 @@ orca_target() { # <host> -> the Orca version to install, empty when the host is 
 
 apply_shell() { # <claude pin> <bun pin> <dotfiles path on the target> <orca target> <node pin>
   local claude_pin=$1 bun_pin=$2 dot=$3 orca_to=$4 node_pin=${5:-}
-  # A peer's checkout can lag the coordinator, so its bootstrap may carry an old node pin: install the coordinator's node after it
-  [ "$node_pin" = keep ] && node_pin=
+  # Bootstrap writes the repo pin into ~/.tool-versions, so the node block after it runs on every apply
   cat <<EOS
 [ -n "\${ZSH_VERSION:-}" ] && emulate -L sh
 export PATH="\${FLEET_TOOLCHAIN_PATH:-\$HOME/.local/bin:\$HOME/.bun/bin:\${ASDF_DATA_DIR:-\$HOME/.asdf}/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\$PATH}"
@@ -453,11 +479,21 @@ if command -v brew >/dev/null 2>&1; then
 fi
 try bootstrap-asdf-tools bash "$dot/script/bootstrap-asdf-tools.sh" --dotfiles "$dot"
 if [ -n '$node_pin' ] && command -v asdf >/dev/null 2>&1; then
-  asdf list nodejs 2>/dev/null | tr -d ' *' | grep -qx '$node_pin' || try "asdf install nodejs $node_pin" asdf install nodejs '$node_pin'
-  if grep -q '^nodejs ' "\$HOME/.tool-versions" 2>/dev/null; then
-    sed -i.bak 's/^nodejs .*/nodejs $node_pin/' "\$HOME/.tool-versions" && rm -f "\$HOME/.tool-versions.bak"
+  node_listed() { asdf list nodejs 2>/dev/null | tr -d ' *' | grep -qxF '$node_pin'; }
+  installed=
+  node_listed || { try "asdf install nodejs $node_pin" asdf install nodejs '$node_pin' && installed=1; }
+  if node_listed; then
+    if grep -q '^nodejs ' "\$HOME/.tool-versions" 2>/dev/null; then
+      sed -i.bak 's/^nodejs .*/nodejs $node_pin/' "\$HOME/.tool-versions" && rm -f "\$HOME/.tool-versions.bak"
+    else
+      echo 'nodejs $node_pin' >> "\$HOME/.tool-versions"
+    fi
+  fi
+  if node_listed && [ "\$(awk '\$1 == "nodejs" { print \$2; exit }' "\$HOME/.tool-versions" 2>/dev/null)" = '$node_pin' ]; then
+    echo "__node_set__ $node_pin"
+    [ -z "\$installed" ] || echo "__node_installed__ $node_pin"
   else
-    echo 'nodejs $node_pin' >> "\$HOME/.tool-versions"
+    echo "__apply_failed__ node $node_pin not set"
   fi
 fi
 if command -v bun >/dev/null 2>&1; then
@@ -591,10 +627,13 @@ run_on_host() { # <host> <apply or prune> <script>: run it there and print its m
     case "$line" in
       __apply_failed__\ *)
         echo "fleet-toolchain-check: $h $verb: ${line#__apply_failed__ }"
+        add_left "$h $verb: ${line#__apply_failed__ }"
         rc=1
         ;;
-      __brew_skipped__\ *) echo "fleet-toolchain-check: $h $verb: ${line#__brew_skipped__ }" ;;
-      __orca_skipped__\ *) echo "fleet-toolchain-check: $h $verb: orca upgrade skipped, ${line#__orca_skipped__ }" ;;
+      __brew_skipped__\ *) echo "fleet-toolchain-check: $h $verb: ${line#__brew_skipped__ }"; add_left "$h ${line#__brew_skipped__ }" ;;
+      __orca_skipped__\ *) echo "fleet-toolchain-check: $h $verb: orca upgrade skipped, ${line#__orca_skipped__ }"; add_left "$h orca upgrade skipped" ;;
+      __node_set__\ *) ! same_host "$h" "$baseline_host" || node_floor=${line#__node_set__ } ;;
+      __node_installed__\ *) echo "fleet-toolchain-check: $h $verb: node ${line#__node_installed__ } installed" ;;
       __orca_upgraded__\ *) echo "fleet-toolchain-check: $h $verb: orca upgraded to ${line#__orca_upgraded__ }" ;;
       __orca_prune__\ *) echo "fleet-toolchain-check: $h $verb: orca ${line#__orca_prune__ }" ;;
     esac
@@ -602,12 +641,14 @@ run_on_host() { # <host> <apply or prune> <script>: run it there and print its m
   if [ "$host_rc" -ne 0 ]; then
     last=$(sed '/^[[:space:]]*$/d' "$probe_dir/apply-err" | tail -1)
     echo "fleet-toolchain-check: $h $verb: stopped with exit $host_rc: ${last:-no output}"
+    add_left "$h $verb stopped with exit $host_rc"
     rc=1
   fi
 }
 
 if [ "$apply" -eq 1 ]; then
-  for h in $hosts; do
+  # The coordinator goes first, so peers follow the Node it ends on
+  for h in $baseline_host $(printf '%s\n' $hosts | grep -vixF "$baseline_host"); do
     [ -n "$h" ] || continue
     [ "$(host_tool_state "$h" git)" = "unreachable" ] && continue
     dot=$dotfiles
@@ -617,7 +658,7 @@ if [ "$apply" -eq 1 ]; then
         "$HOME"/*) dot="\$HOME${dotfiles#"$HOME"}" ;;
       esac
     fi
-    run_on_host "$h" apply "$(apply_shell "$(peer_pin "$h" claude)" "$(peer_pin "$h" bun)" "$dot" "$(orca_target "$h")" "$(peer_pin "$h" node)")"
+    run_on_host "$h" apply "$(apply_shell "$(peer_pin "$h" claude)" "$(peer_pin "$h" bun)" "$dot" "$(orca_target "$h")" "$(node_target "$h")")"
   done
 elif [ "$prune_orca" -eq 1 ]; then
   for h in $hosts; do
@@ -672,7 +713,7 @@ if [ "$update_agy" -eq 1 ]; then
     if same_host "$h" "$me"; then out=$(bash -c "$script" 2>&1) || out="__agy_failed__ exit $?"
     else out=$("$run" -o BatchMode=yes -o ConnectTimeout=8 "$h" "$script" 2>&1) || out="__agy_failed__ ssh exit $?"; fi
     case "$out" in
-      *__agy_failed__*) echo "fleet-toolchain-check: $h the agy CLI update failed: $(printf '%s\n' "$out" | sed -n 's/.*__agy_failed__ //p' | tail -1)"; rc=1; continue ;;
+      *__agy_failed__*) echo "fleet-toolchain-check: $h the agy CLI update failed: $(printf '%s\n' "$out" | sed -n 's/.*__agy_failed__ //p' | tail -1)"; add_left "$h agy update failed"; rc=1; continue ;;
       *__agy_updated__*) ;;
       *) continue ;;
     esac
@@ -680,14 +721,24 @@ if [ "$update_agy" -eq 1 ]; then
       in) python3 "$here/agy-signin.py" clear "$h" || { echo "fleet-toolchain-check: $h agy is signed in but its agy-unavailable mark could not be cleared"; rc=1; } ;;
       out)
         python3 "$here/agy-signin.py" mark "$h" >/dev/null 2>&1 || { echo "fleet-toolchain-check: $h could not be marked agy-unavailable; workers may still start agy there"; rc=1; }
-        signed_out="$signed_out $h" ;;
-      *) echo "fleet-toolchain-check: $h the agy CLI updated, sign-in state unknown (probe gave no answer); run: bash $dotfiles/script/agy-signin-host.sh $h"; rc=1 ;;
+        signed_out="$signed_out $h"; add_left "$h agy signed out" ;;
+      *) echo "fleet-toolchain-check: $h the agy CLI updated, sign-in state unknown (probe gave no answer); run: bash $dotfiles/script/agy-signin-host.sh $h"; add_left "$h agy sign-in unknown"; rc=1 ;;
     esac
   done
   if [ -n "$signed_out" ]; then
     echo "fleet-toolchain-check: the update signed agy out on:$signed_out. Sign in on each: bash $dotfiles/script/agy-signin-host.sh <host>"
     rc=1
   fi
+fi
+
+if [ "$apply" -eq 1 ]; then
+  # A peer ahead of the coordinator is left for the owner only if it is still ahead of what the coordinator ended on
+  while read -r h t have; do
+    [ -n "$h" ] || continue
+    floor=$(floor_for "$t")
+    ! older "$floor" "$have" || add_left "$h $t above $baseline_host"
+  done <<<"$above_notes"
+  if [ -n "$left" ]; then echo "fleet-toolchain-check: left for the owner: $left"; else echo "fleet-toolchain-check: clean"; fi
 fi
 
 exit "$rc"

@@ -1,0 +1,1 @@
+Fix `fleet-toolchain-check.sh --apply` leaving the coordinator on an old Node, letting a later run put the repo's Node pin back, and re-reporting `orca_unused_orcad` for Orca's non-release `orcad-*` folders. Every apply now sets each host's Node and checks it took, prune says why it kept a folder, and apply ends with `clean` or what is left for the owner.
