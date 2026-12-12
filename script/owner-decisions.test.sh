@@ -58,13 +58,20 @@ echo '{"body":"Cross repo other/repo#98 and url x/y#97.","comments":[]}' >"$tmp/
 run o/r 9
 [ "$rc" -eq 1 ] && ! grep -qE '^9[78]$' "$tmp/asked" && ok "owner/repo#N is not read as a local issue" || bad crossrepo "rc=$rc asked=$(tr '\n' ' ' <"$tmp/asked")"
 
-printf 'asked #12 about X, owner said use B\nasked #123 other\n' >"$tmp/asks.md"
+printf 'State: owner answered #12 use B\nState: owner answered #123 other\n' >"$tmp/asks.md"
 echo '{"body":"Question.","comments":[]}' >"$tmp/12.json"
 run o/r 12
-[ "$rc" -eq 0 ] && grep -q '^asks log: asked #12 ' <<<"$so" && ! grep -q '#123' <<<"$so" && ok "owner asks log line for the issue counts" || bad askslog "rc=$rc so=$so"
+[ "$rc" -eq 0 ] && grep -q '^asks log: State: owner answered #12 ' <<<"$so" && ! grep -q '#123' <<<"$so" && ok "owner asks log line for the issue counts" || bad askslog "rc=$rc so=$so"
 echo '{"body":"Question.","comments":[]}' >"$tmp/13.json"
 run o/r 13
 [ "$rc" -eq 1 ] && ok "asks log without the issue number exits 1" || bad askslognone "rc=$rc so=$so"
+printf '## 2026-12-12 dotfiles#2458 (#2451)\n- Ask: apply #2451 option A or B?\n- State: waiting, owner not answered yet #2451\n- Owner approved: use A on #2452\n' >"$tmp/asks.md"
+echo '{"body":"Question.","comments":[]}' >"$tmp/2451.json"
+run o/r 2451
+[ "$rc" -eq 1 ] && ok "asks log with only an Ask line and an unanswered State does not count" || bad askunanswered "rc=$rc so=$so"
+echo '{"body":"Question.","comments":[]}' >"$tmp/2452.json"
+run o/r 2452
+[ "$rc" -eq 0 ] && grep -q '^asks log: - Owner approved: use A on #2452' <<<"$so" && ok "asks log line with Owner approved counts (any case)" || bad askapproved "rc=$rc so=$so"
 rm -f "$tmp/asks.md"
 
 run o/r
