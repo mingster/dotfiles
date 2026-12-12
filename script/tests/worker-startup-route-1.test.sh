@@ -335,6 +335,9 @@ GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude
 printf 'Type: rework\n%s\n' "$slice_spec" >"$spec_file"
 GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-opus-5-5-high
 grep -Fq 'refused: acme/app#7900 is size:L' "$tmp/route.err" && bad "a rework on a size:L issue is not refused" || ok
+printf 'Grill approved: fleet-watch rework of PR #12, issue Grill carries over\n%s\n' "$slice_spec" >"$spec_file"
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-opus-5-5-high
+grep -Fq 'refused: acme/app#7900 is size:L' "$tmp/route.err" && bad "a fleet-watch rework brief (no Type line) on a size:L issue is not refused" || ok
 printf '%s\n' "$slice_spec" >"$spec_file"
 
 # A handoff line has no --from: the coordinator's own handle is the sender (#1192).

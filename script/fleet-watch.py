@@ -12161,6 +12161,17 @@ def _issue_scan_pass(
                 if outcome.hold:
                     defer_issue(state, now, repo, row['number'], outcome.hold, deferred, notices, log_bits, persist_state)
                     continue
+                if any(part.startswith('size:L slicing') for part in outcome.parts):
+                    # The start brief carries no labels, so it would pass: relabel here and never start it (#2434).
+                    if relabel_for_lint(outcome, act, repo, row['number']):
+                        log_bits.append('issue_needs_triage=%d' % row['number'])
+                        if all(part.startswith('size:L slicing') for part in outcome.parts):
+                            state['issue_scan_lint_fix'][repo].pop(str(row['number']), None)
+                    else:
+                        log_bits.append('issue_lint_relabel_fail=%d' % row['number'])
+                    ready_queue_count -= 1
+                    note_issue_skip(state, now, repo, row['number'], 'size:L')
+                    continue
                 held = (state.get('issue_scan_skips', {}).get(repo, {}).get(str(row['number'])) or {}).get('reason') or ''
                 if held.startswith(('brief_lint_comment_failed', 'brief_lint_tool_failed')):
                     clear_issue_deferral(state, repo, row['number'])

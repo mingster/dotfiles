@@ -1386,7 +1386,7 @@ done
 g2434 '- script/' 'it works.' '' 'Role: qa-sdet\n'
 g_run
 if [ "$ec" -eq 0 ]; then ok; else bad "2434: an exempt role is not checked (ec=$ec, out=$out)"; fi
-for canned in 'fleet-watch head-checks fix of PR #7' 'main-red auto-file rule (coordinator)' 'red-gate auto-file rule (coordinator)'; do
+for canned in 'fleet-watch rework of PR #7' 'fleet-watch head-checks fix of PR #7' 'main-red auto-file rule (coordinator)' 'red-gate auto-file rule (coordinator)'; do
   g2434 '- script/'
   sed -i.bak "s/^Grill approved: fixture/Grill approved: $canned/" "$tmp/g2434.md"
   g_run

@@ -1434,7 +1434,7 @@ refuse_after_two_fails() { # <spec_file> <title>
 }
 
 # A builder never starts on a size:L issue (#2434): it is sliced first. --allow-large REASON overrides. A slice named
-# "#<n> L<k>" (title or first heading), a rework or verify brief, and a fleet-watch head-checks fix are not refused.
+# "#<n> L<k>" (title or first heading), a rework or verify brief, and a fleet-watch rework or head-checks fix brief are not refused.
 # A missing gh or a failed lookup lets the start go on.
 refuse_large_issue() { # <spec_file> <title> <allow_reason> [<repo_sel> <worktree>]
   local spec_file=$1 title=$2 allow=$3 start_repo=${4:-} start_wt=${5:-} role kind ref repo num labels btype
@@ -1444,7 +1444,7 @@ refuse_large_issue() { # <spec_file> <title> <allow_reason> [<repo_sel> <worktre
   [ "$kind" = builder ] || return 0
   btype=$(sed -n 's/^Type:[[:space:]]*//p' "$spec_file" | head -1)
   case "$btype" in rework|verify) return 0 ;; esac
-  ! grep -qE '^Grill approved:[[:space:]]*fleet-watch head-checks fix' "$spec_file" || return 0
+  ! grep -qE '^Grill approved:[[:space:]]*fleet-watch (head-checks fix|rework) of' "$spec_file" || return 0
   ! { printf '%s\n' "$title"; grep -m1 '^# ' "$spec_file" || true; } | grep -qE '#[0-9]+ L[0-9]+' || return 0
   ref=$(started_issue_ref "$spec_file" "$title")
   [ -n "$ref" ] || return 0

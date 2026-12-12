@@ -38,7 +38,7 @@
 #      token: filled. Else a first token "none": None. Else (empty, TBD, N/A, prose): not filled.
 #   4. Grill approved: a line ^(- )?(\*\*)?Grill approved:(\*\*)? whose value is not empty once *, _ and backticks go.
 #   5. "brief-lint: missing Allowed files" and "brief-lint: missing Grill approved", each exit 1. --issue-body too.
-# #2434, on a build brief that is not an exempt role and not a canned head-checks fix, main-red or red-gate brief:
+# #2434, on a build brief that is not an exempt role and not a canned rework, head-checks fix, main-red or red-gate brief:
 #   - an Allowed files entry that is a whole catch-all root (changelog.d/, web/src/actions/, web/src/lib/, script/) fails;
 #   - Allowed files under script/, bin/, check-*, auth or security needs an Acceptance item for a failure path;
 #   - more than 8 non-test files gets a "brief-lint: warning:" line on stderr (exit code unchanged).
@@ -388,8 +388,8 @@ function scope_line(line,    rest) {
     gsub(/[*_`]/, "", rest)
     gsub(/^[[:space:]]+|[[:space:]]+$/, "", rest)
     if (rest != "") grill_filled = 1
-    # Briefs the scripts write themselves (head-checks fix, main red, red gate): their scope is not one a person can narrow (#2434).
-    if (tolower(rest) ~ /^[[:space:]]*(fleet-watch head-checks fix|main-red auto-file rule|red-gate auto-file rule)/) canned_brief = 1
+    # Briefs the scripts write themselves (rework, head-checks fix, main red, red gate): their scope is not one a person can narrow (#2434).
+    if (tolower(rest) ~ /^[[:space:]]*(fleet-watch (head-checks fix|rework) of|main-red auto-file rule|red-gate auto-file rule)/) canned_brief = 1
   }
 }
 
