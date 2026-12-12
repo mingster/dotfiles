@@ -2,7 +2,8 @@
 # Ship one verified PR with squash merge and read-back confirmation (pstack Shipping run).
 # Usage: ship.sh --repo <owner/name> --pr <n> [--dry-run] [--environment ENV] [--mechanical | --verdict-from <owner/dotfiles#N>]
 #        -h and --help print this text.
-# Lanes: code and script PRs need a verifier Verdict: PASS whose agent and model differ from the builder's
+# Lanes: code and script PRs need a verifier Verdict: PASS whose agent and model differ from the builder's,
+# except in the Review only lanes below (docs only, tier 0, size:S, dotfiles size:M)
 # (PR body line "Builder: agent=<a> model=<m>"). The same model family is refused unless the Verdict
 # comment is tagged same-family-different-model. The body also needs checked Acceptance and a
 # ## Self-check with a command and its output. A Review: FAIL at the merge head refuses the merge
@@ -14,6 +15,8 @@
 # a tier 0 PR (script/pr-tier.py: test files and docs only, 150 changed lines or fewer, no protected path) takes the same lane (#1730);
 # a PR whose closing issues are all size:S takes the same lane too (#2259), read by the fleet-watch pr_budget_size rules:
 # "Closes|Fixes|Resolves #N" in the body, no closing issue reads as M, and an unreadable issue reads as not S;
+# a dotfiles PR takes the same lane when it closes an issue, the largest closing issue reads as size:M (no size label is M),
+# and no changed path, old names of renames included, is in dotfiles_m_protected (#2361, owner approved 2026-12-04);
 # --mechanical lands a pure substitution or deletion diff with no Verdict; --verdict-from lands generated team
 # copies on the Verdict of the matching MERGED dotfiles PR. That lane also accepts a pure deletion of a path
 # agent-team.sh check flags as a canonical role file or an unkept shared hook copy. The verdict lane accepts
