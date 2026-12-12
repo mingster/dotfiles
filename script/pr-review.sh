@@ -536,7 +536,7 @@ PY
   # a Fable builder gets Opus. Fable, Opus and Sonnet are one family (usage-gate.py family), so this is a model change only.
   if [ "$review_agent" = claude ] && { [ "$REVIEW_MODEL" = fable ] || [ "$has_review_strong" -eq 1 ]; }; then
     review_model=fable
-    [ "$builder_model" != fable ] || review_model=opus
+    case "$builder_model" in *fable*) review_model=opus ;; esac
     review_effort=${review_effort:-medium}
   fi
   model=$review_model

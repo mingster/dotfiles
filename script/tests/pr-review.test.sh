@@ -434,6 +434,14 @@ grep -q 'model=fable' "$tmp/posted" && fail "a fable builder is never reviewed b
 grep -q 'avoid-model fable' "$tmp/gate-args" || fail "the picker is told the fable builder model"
 rm -f "$tmp/pr-body"
 
+# the full model id of a fable builder counts as fable too
+issue_comments_set
+printf 'Review: PASS\n' > "$tmp/answer"
+printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=claude-fable-5-2-high\n' > "$tmp/pr-body"
+FAKE_LABEL_STRONG=1 run
+grep -q 'model=opus' "$tmp/posted" || fail "a claude-fable-5-2-high builder gets an opus Strong reviewer"
+rm -f "$tmp/pr-body"
+
 # #1396: size:L on the PR or on its closing issue raises the Review like review-strong
 issue_comments_set
 printf 'Review: PASS\n' > "$tmp/answer"

@@ -2717,6 +2717,28 @@ class GrokGate(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(ug.main(["check", "--provider", "grok"]), code)
 
+    def test_skip_model_reaches_the_same_family_fallback(self):
+        chain = [{"provider": "claude", "model": "fable", "effort": "high"},
+                 {"provider": "claude", "model": "opus", "effort": "high"},
+                 {"provider": "claude", "model": "sonnet", "effort": "medium"}]
+        handle = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        self.addCleanup(os.unlink, handle.name)
+        json.dump({"roles": {"qa-sdet": {"tier": "strong", "chain": chain}}}, handle)
+        handle.close()
+        path = handle.name
+
+        def fake_run(provider, *_args, **_kwargs):
+            blocked = provider != "claude"
+            return {"provider": provider, "verdict": "blocked" if blocked else "allowed",
+                    "ceiling": 95, "weekly_used": 96 if blocked else 10, "reserve": 0, "blocked_until": FUT if blocked else None}
+
+        for avoid, skip, expected in (("sonnet", "fable", "opus"), ("fable", "sonnet", "opus"), ("opus", "fable", "sonnet")):
+            with mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": path}), \
+                    mock.patch.object(ug, "run", side_effect=fake_run), \
+                    mock.patch.object(ug, "antigravity_models", return_value=None):
+                result = ug.pick("qa-sdet", "claude", None, None, None, avoid_model=avoid, skip_model=skip)
+            self.assertEqual(result["selected"]["model"], expected, (avoid, skip))
+
     def test_fable_is_claude_family(self):
         for provider in ("claude", "ungated"):
             self.assertEqual(ug.family({"provider": provider, "model": "fable"}), "claude")

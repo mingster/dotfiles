@@ -1639,7 +1639,7 @@ def _verifiers_blocked(chain, families, rows):
     return saw
 
 
-def _mark_claude_fallback(candidates, chain, rows, avoid_model=None):
+def _mark_claude_fallback(candidates, chain, rows, avoid_model=None, skip_model=None):
     """When no other family has quota, offer Fable, Opus and Sonnet and select the first."""
     base = next((candidate for candidate in candidates if family(candidate) == "claude"), None)
     if base is None:
@@ -1654,7 +1654,7 @@ def _mark_claude_fallback(candidates, chain, rows, avoid_model=None):
     present = {(candidate["provider"], candidate["model"]) for candidate in candidates}
     for extra in _CLAUDE_FALLBACK:
         pair = (extra["provider"], extra["model"])
-        if extra["model"] == avoid_model:
+        if extra["model"] in (avoid_model, skip_model):
             continue
         if pair in present:
             for candidate in candidates:
@@ -1669,7 +1669,7 @@ def _mark_claude_fallback(candidates, chain, rows, avoid_model=None):
             "same_family_fallback": True,
         })
     for candidate in candidates:
-        if candidate.get("same_family_fallback") and candidate["model"] != avoid_model:
+        if candidate.get("same_family_fallback") and candidate["model"] not in (avoid_model, skip_model):
             return candidate
     return None
 
@@ -1710,7 +1710,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
             pass  # no configured models: copilot is never offered
     chain = [entry for entry in chain
              if entry["provider"] != "cursor"
-             and not (skip_model and entry["provider"] == "claude" and entry["model"] == skip_model)
+             and not (skip_model and verifiers is None and entry["provider"] == "claude" and entry["model"] == skip_model)
              and not (entry["provider"] == "grok" and role in STRONG_NO_GROK)]
     rows = {}
     for entry in chain:
@@ -1760,7 +1760,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         chosen = allowed[0][1]
     if (role in ("qa-sdet", "reviewer") and avoid == "claude" and chosen is None
             and _verifiers_blocked(chain, verifiers, rows)):
-        fallback = _mark_claude_fallback(candidates, chain, rows, avoid_model)
+        fallback = _mark_claude_fallback(candidates, chain, rows, avoid_model, skip_model)
         if fallback is not None:
             chosen = fallback
             print(f"no other family has room: falling back to Claude {fallback['model']}, "
