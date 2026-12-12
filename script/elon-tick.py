@@ -788,7 +788,6 @@ def check_tracking(snap):
         if isinstance(entry['issues'], Unreadable) or isinstance(entry['prs'], Unreadable):
             out += not_checked('W4', '%s issue or PR list unreadable' % repo)
             continue
-        name = repo.split('/')[-1]
         busy = repo_numbers(snap, repo)
         out += ['[W4] %s' % fw.idle_tracking_epic_line(repo, n)
                 for n in fw.idle_tracking_epics(repo, entry['issues'], entry['prs'], busy.__contains__)]
