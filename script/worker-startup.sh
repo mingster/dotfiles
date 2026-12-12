@@ -2048,7 +2048,11 @@ run_mode() {
     [ -n "$name" ] && [ -n "$repo" ] || usage_run
     case "$repo" in
       id:*|path:*) repo_selector=$repo ;;
-      *) repo_selector="path:$repo" ;;
+      *) if [[ ! -e "$repo" && "$repo" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+           repo_selector="id:$repo" # A bare Orca repo id, not a folder (#2474).
+         else
+           repo_selector="path:$repo"
+         fi ;;
     esac
     if [ -n "${WORKER_STARTUP_PLACED_REPO:-}" ]; then
       repo_selector=$WORKER_STARTUP_PLACED_REPO
