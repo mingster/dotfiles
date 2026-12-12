@@ -674,17 +674,13 @@ out = fw.settle_body_lint(state, 2, 'o/proj', row, act, lint)
 assert out.verdict == 'fail' and len(calls) == 2 and posted, 'a new size:L label relints the same body'
 assert fw.lint_issue_body('## Acceptance\n- x\n', labels=['ready-for-agent', 'size:L'])[1].count(
     'size:L slicing (size:L cannot be ready-for-agent; use needs-triage for architect-pm to slice it, or tracking)') == 1
-# A pass never starts a size:L ready issue: it comments, relabels needs-triage and leaves no stale fix entry.
+# A size:L entry leaves the fix queue once the issue is off the ready list, with no body change.
 sys.path.insert(0, str(__import__('pathlib').Path(sys.argv[1]).parent / 'tests'))
 from test_fleet_watch_1216 import row as ready_row, run_pass
-large = ready_row(5, ('ready-for-agent', 'size:L'))
-starts, edits, bits, state = run_pass([large])
-assert not starts, starts
-assert [c[:3] for c in edits] == [['gh', 'issue', 'comment'], ['gh', 'issue', 'edit']], edits
-assert edits[1][-4:] == ['--add-label', 'needs-triage', '--remove-label', 'ready-for-agent']
-assert 'issue_needs_triage=5' in bits and not any(state['issue_scan_lint_fix'].values()), (bits, state)
-starts, *_ = run_pass([ready_row(6, ('ready-for-agent',))])
-assert len(starts) == 1, 'the same issue without size:L starts'
+*_, state = run_pass([ready_row(5, ('ready-for-agent', 'size:L'))])
+assert state['issue_scan_lint_fix'], state
+*_, state = run_pass([], state=state)
+assert not any(state['issue_scan_lint_fix'].values()), state
 print('fleet-watch 2434 ok')
 PY
 ) || fail "2434 fleet-watch checks"
