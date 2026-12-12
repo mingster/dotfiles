@@ -345,6 +345,14 @@ GH_LABELS=size:L large_run "#7960|fullstack-dev" $opus --allow-large "one seam"
 [ "$route_ec" = 0 ] && grep -q 'allow-large: acme/app#7960 is size:L (one seam)' "$tmp/route.err" && [ "$(views)" = 1 ] && started && ok || bad "--allow-large should start size:L and log (ec=$route_ec views=$(views)) $(cat "$tmp/route.err")"
 GH_VIEW_FAIL=1 large_run "#7960|fullstack-dev" $sonnet
 [ "$route_ec" -ne 0 ] && grep -q 'refused: could not read the labels of acme/app#7960' "$tmp/route.err" && ! started && ok || bad "a failed label read should refuse (ec=$route_ec) $(cat "$tmp/route.err")"
+# fleet-watch reads its reason from that real stderr and must call it a passing gate, not a bad brief.
+"$python3_real" - "$here/../fleet-watch.py" "$tmp/route.err" <<'EOS' && ok || bad "fleet-watch should defer the unreadable refusal ($(cat "$tmp/route.err"))"
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("fw", sys.argv[1])
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+sys.exit(0 if fw.start_gate_refusal(fw._start_reason(open(sys.argv[2]).read())) else 1)
+EOS
 GH_VIEW_FAIL=1 large_run "#7960|fullstack-dev" $sonnet --allow-large "gh is down"
 [ "$route_ec" = 0 ] && grep -q 'allow-large: could not read the labels of acme/app#7960 (gh is down)' "$tmp/route.err" && [ "$(views)" = 1 ] && started && ok || bad "--allow-large should start an unreadable issue and log (ec=$route_ec views=$(views)) $(cat "$tmp/route.err")"
 
@@ -372,14 +380,20 @@ done
 printf 'Refs acme/app#7960\n\n# qa-sdet - verify 7960\n\n%s\n' "$spec_saved" >"$spec_file"
 GH_VIEW_FAIL=1 large_run "#7960|qa-sdet" $sonnet
 [ "$route_ec" = 0 ] && [ "$(views)" = 0 ] && ok || bad "a non-builder is not size checked (ec=$route_ec views=$(views)) $(cat "$tmp/route.err")"
-# These two still claim the issue, so they read once; size:L must not refuse them.
+# A slice and a fleet-watch fix brief still claim the issue. With the labels unreadable they start, and the one read is the
+# claim's: it says "not claimed", and the size check would have refused.
+claim_only() { # <what> <title>
+  GH_VIEW_FAIL=1 large_run "$2" $opus --tier strong
+  [ "$route_ec" = 0 ] && [ "$(views)" = 1 ] && grep -q 'labels of acme/app#7960, not claimed' "$tmp/route.err" && ok \
+    || bad "$1 is not size checked (ec=$route_ec views=$(views)) $(cat "$tmp/route.err")"
+}
 printf 'Refs acme/app#7960\n\n# fullstack-dev - #7960 L2: titles\n\n%s\n' "$spec_saved" >"$spec_file"
-GH_LABELS=size:L large_run "#7960|fullstack-dev" $opus --tier strong
-[ "$route_ec" = 0 ] && ok || bad "a named slice is not size checked (ec=$route_ec) $(cat "$tmp/route.err")"
+claim_only "a slice named in the heading" "#7960|fullstack-dev"
+printf 'Refs acme/app#7960\n\n# fullstack-dev - issue 7960\n\n%s\n' "$spec_saved" >"$spec_file"
+claim_only "a slice named in the title" "#7960|fullstack-dev|#7960 L2"
 for kind in rework "head-checks fix"; do
   printf 'Refs acme/app#7960\n\n# fullstack-dev - issue 7960\n\n%s\n' "${spec_saved/Grill approved: owner \"go\" 2026-12-02/Grill approved: fleet-watch $kind of #9}" >"$spec_file"
-  GH_LABELS=size:L large_run "#7960|fullstack-dev" $opus --tier strong
-  [ "$route_ec" = 0 ] && ok || bad "a fleet-watch $kind brief is not size checked (ec=$route_ec) $(cat "$tmp/route.err")"
+  claim_only "a fleet-watch $kind brief" "#7960|fullstack-dev"
 done
 printf '%s\n' "$prior_spec" >"$spec_file"
 
