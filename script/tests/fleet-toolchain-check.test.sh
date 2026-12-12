@@ -1365,6 +1365,12 @@ out=$(pin_run --apply); rc=$?
 check "2473 a peer above the coordinator is never moved down and is left for the owner" \
   "$(left_has "$out" "$rc" 'worker-a node 24.22.2 above coord-a 24.22.1' && [ "$(pin_of worker)" = 24.22.2 ]; echo $?)"
 
+pin_fixture 24.22.0 24.22.0
+: > "$p2/coord/.tool-versions"; : > "$p2/coord/installed" # the coordinator has no node to read
+out=$(pin_run --apply); rc=$?
+check "2473 a coordinator with no node gets the latest one, and its peer follows" \
+  "$(is_clean "$out" "$rc" && [ "$(pin_of coord)" = 24.22.1 ] && [ "$(pin_of worker)" = 24.22.1 ]; echo $?)"
+
 not_set() { # <name> <marker file, or sed>
   pin_fixture 24.22.0 24.22.0
   cp "$tmp/bootstrap.log-only" "$fake_dotfiles/script/bootstrap-asdf-tools.sh" # leaves the pin, so only the node block can move it

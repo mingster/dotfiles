@@ -399,13 +399,13 @@ node_target() { # <host> -> the Node the host must end on, empty only when there
   local h=$1 have floor
   have=$(host_tool_ver "$h" node)
   if same_host "$h" "$baseline_host"; then
-    [ -n "$have" ] || return 0
-    if [ "$node_unknown" = 0 ] && older "$have" "$want_node"; then have=$want_node; fi
+    if [ -n "$have" ] && [ "$node_unknown" = 0 ] && older "$have" "$want_node"; then have=$want_node; fi
   else
     floor=$(floor_for node)
     if [ -n "$floor" ] && { [ -z "$have" ] || older "$have" "$floor"; }; then have=$floor; fi
   fi
-  printf '%s' "$have"
+  # A host with no node to read gets the latest (the repo pin when latest is unknown)
+  printf '%s' "${have:-$want_node}"
 }
 
 orca_target() { # <host> -> the Orca version to install, empty when the host is current or has no Orca
