@@ -22,6 +22,8 @@
 # usage-gate.py pick and runs it once after placement with --host <placed host> and forwarded task-fit flags
 # (--bounded, --no-ui, --sensitive, --avoid-family, --avoid-provider, --tier; #2374). Omitting --agent/--model lets
 # worker-startup.sh adopt the picked pair; passing an explicit --agent/--model that disagrees with the pick is refused.
+# --tier strong (or a size:L issue) asks for the Strong pick and --tier medium (or a size:M issue) for the medium one;
+# strong wins over medium. A size:M Claude start must run the model the pick names (#2499).
 # --on ENV over its load limit, or naming the coordinator host past its workload budget (5 small jobs or 1 heavy job,
 # never both), exits 4 unless --force-host REASON is given.
 # A fullstack-dev brief whose issue (the "#<n>|" title number) a merged PR already closed (Closes, Fixes, Resolves)
@@ -1054,7 +1056,8 @@ is_verifier_start() { # <spec_file> <title>: role qa-sdet or a Type: verify brie
 
 # The one antigravity swap rule (#1966). It reads and sets the caller's agent and model, and AGY_RULE_MARK.
 #   before <host> <spec> <title>: nothing started yet. A verifier exits 4, so the next pass picks again and skips the
-#     marked host. Any other start swaps to claude/sonnet.
+#     marked host. Any other start swaps to claude/sonnet. After the swap before placement, resolve_builder_provider
+#     replaces sonnet with the pick's Claude model for the unit's size (#2499).
 #   after <host> <spec> <title>: the start hit the sign-in screen. The host is marked first. Returns 10 for an issue start
 #     with WORKER_STARTUP_AGY_SIGNIN=exit whose mark worked (#1832, unchanged), 4 for any other verifier (the caller undoes
 #     the start and exits 4, even when the mark failed), else swaps to claude/sonnet in process and returns 0.
@@ -1494,7 +1497,7 @@ builder_is_complex() { # <role> <spec_file> <title>
 # Reads and (when --agent was omitted) updates run_mode's agent, model and spec variables.
 resolve_builder_provider() { # <placed_host> <agy_swapped>
   local placed_host=$1 agy_swapped=${2:-} role pick_role kind pick_py pick_out pick_err flags strong='' want_agent want_model
-  local effective_avoid_provider=$avoid_provider effective_bounded=$bounded pick_args=() pick_ec=0 medium=''
+  local effective_avoid_provider=$avoid_provider effective_bounded=$bounded pick_args=() pick_ec=0 medium='' medium_start=''
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
   [ "$role" = qa-sdet ] && return 0 # a verifier start never edits the issue labels (#1271)
@@ -1502,7 +1505,7 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
   [ "$kind" = builder ] || return 0
   if [ "$tier" = strong ] || builder_is_complex "$role" "$spec" "$title"; then
     strong=1
-  elif [ -n "${medium_start:-}" ]; then
+  elif [ "$tier" = medium ] || [ -n "$medium_start" ]; then
     medium=1
   fi
   if [ -n "$route_override" ]; then
@@ -1553,6 +1556,13 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
     spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model")
     return 0
   fi
+  # The swap before placement wrote claude/sonnet with no pick to ask (agy_host_rule). The pick now names the Claude model
+  # for this unit's size, so the start takes it instead of being refused for the sonnet the swap wrote (#2499).
+  if [ -n "$agy_swapped" ] && [ "$agent" = claude ] && [ "$want_agent" = claude ] && [ -n "$want_model" ]; then
+    model=$want_model
+    spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model")
+    return 0
+  fi
   if [ -n "$strong" ]; then
     [ -n "$want_model" ] || return 0 # no Strong model is available, so the start keeps its tier
     if [ "$agent" = "$want_agent" ]; then
@@ -1567,6 +1577,7 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
   if [ -n "$medium" ] && [ "$agent" = claude ] && [ "$want_agent" = claude ] && [ -n "$want_model" ]; then
     case "$model" in *"$want_model"*) return 0 ;; esac
     echo "worker-startup: refused size:M $role on $agent $model while the pick is $flags; pass --route-override REASON to keep it" >&2
+    [ ! -s "$pick_err" ] || cat "$pick_err" >&2
     unrecord_placed_claim
     exit 1
   fi

@@ -251,5 +251,52 @@ GATE_2374="$tmp/gate-deny-2374.py" PICK_2374="$tmp/gate-deny-2374.py" LOAD_2374_
 [ "$ec_2374" = 3 ] && grep -Fq 'refused by the usage gate (provider=grok)' "$tmp/run-2374.err" \
   && ok || bad "2374: usage gate refusal names provider=grok (ec=$ec_2374) $(cat "$tmp/run-2374.err")"
 
+# 8. #2499 Fix round 1, tests 9 and 10: no host is signed in to agy, so an antigravity start swaps to claude before
+# placement. The swap takes the pick's Claude model for the issue size instead of being refused for the sonnet it wrote.
+cat >"$tmp/pick-size-2499.py" <<EOS
+#!/usr/bin/env python3
+import sys
+with open("$pick_args_log", "a") as fh:
+    fh.write(" ".join(sys.argv[1:]) + "\n")
+tier = sys.argv[sys.argv.index("--tier") + 1] if "--tier" in sys.argv else ""
+print({"medium": "--agent claude --model opus --effort medium",
+       "strong": "--agent claude --model fable --effort high"}.get(tier, "--agent claude --model sonnet --effort medium"))
+EOS
+chmod +x "$tmp/pick-size-2499.py"
+mkdir -p "$tmp/gh-2499"
+cat >"$tmp/gh-2499/gh" <<'EOS'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "pr list") printf '[]\n' | jq -r "${@: -1}" ;;
+  "issue view") printf '{"labels":[{"name":"P2"},{"name":"%s"}]}\n' "${GH_SIZE_2499:-size:S}" | jq -r "${@: -1}" ;;
+esac
+EOS
+chmod +x "$tmp/gh-2499/gh"
+rm -f "$tmp/agy-2499-none.json"
+for marked in host-primary host-overflow; do
+  FLEET_WATCH_CONFIG="$tmp/fleet-watch-2374.json" AGY_UNAVAILABLE_STATE="$tmp/agy-2499-none.json" \
+    "$python3_real" "$here/../agy-signin.py" mark "$marked" >/dev/null
+done
+saved_run_path=$run_path
+run_path="$tmp/gh-2499:$run_path"
+swap_2499() { # <size label> <title> [extra args...]
+  GH_SIZE_2499=$1 AGY_STATE_2374="$tmp/agy-2499-none.json" PICK_2374="$tmp/pick-size-2499.py" \
+    run_2374 "$2" --agent antigravity --model gemini-4-neon-medium "${@:3}"
+}
+swap_2499 size:M "#52|fullstack-dev"
+[ "$ec_2374" = 0 ] && ok || bad "2499 test 9: a size:M start swapped off agy exits 0 (ec=$ec_2374) $(cat "$tmp/run-2374.err")"
+grep -Fq 'no eligible host is signed in to agy' "$tmp/run-2374.err" && ok || bad "2499 test 9: placement reports no agy host ($(cat "$tmp/run-2374.err"))"
+grep -Fq -- '--tier medium' "$pick_args_log" && ok || bad "2499 test 9: the pick is asked for the medium tier ($(cat "$pick_args_log"))"
+grep -Fq -- '--agent claude --model opus' "$remote_args_log" && ok || bad "2499 test 9: the swapped size:M start runs claude opus ($(cat "$remote_args_log"))"
+grep -Fq 'Builder: agent=claude model=opus' "$tmp/remote-brief-2374.txt" && ok || bad "2499 test 9: the brief names the opus builder"
+swap_2499 size:L "#53|fullstack-dev" --allow-large "strong routing"
+[ "$ec_2374" = 0 ] && ok || bad "2499 test 10: a size:L start swapped off agy exits 0 (ec=$ec_2374) $(cat "$tmp/run-2374.err")"
+grep -Fq -- '--agent claude --model fable' "$remote_args_log" && ok || bad "2499 test 10: the swapped size:L start runs claude fable ($(cat "$remote_args_log"))"
+grep -Fq 'Builder: agent=claude model=fable' "$tmp/remote-brief-2374.txt" && ok || bad "2499 test 10: the brief names the fable builder"
+swap_2499 size:S "#54|fullstack-dev"
+[ "$ec_2374" = 0 ] && grep -Fq -- '--agent claude --model sonnet' "$remote_args_log" \
+  && ok || bad "2499: a swapped start with no size model takes the pick's claude model (ec=$ec_2374) $(cat "$remote_args_log")"
+run_path=$saved_run_path
+
 echo "worker-startup-pick-after-placement: $pass passed, $fail failed"
 [ "$fail" = 0 ]

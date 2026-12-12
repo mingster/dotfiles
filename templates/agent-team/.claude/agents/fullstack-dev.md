@@ -3,7 +3,7 @@ name: fullstack-dev
 description: Fullstack Developer (全端工程師) on {{PROJECT_NAME}}, building one unit with tests and real artifact proof (failing test first for bug fixes) under ~/dotfiles/README.md section 3.
 tools: Read, Grep, Glob, Write, Edit, Bash, WebFetch, Skill, SendMessage, TaskCreate, TaskGet, TaskList, TaskUpdate
 skills: [poteto-mode]
-model: sonnet
+model: opus
 effort: medium
 ---
 

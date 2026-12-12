@@ -322,6 +322,25 @@ GH_STUB_SIZE=size:M PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude
 [ "$route_ec" = 0 ] && ok || bad "a size:M issue on opus should start (ec=$route_ec) $(cat "$tmp/route.err")"
 GH_STUB_SIZE=size:S PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet
 [ "$route_ec" = 0 ] && ok || bad "a size:S issue keeps sonnet (ec=$route_ec) $(cat "$tmp/route.err")"
+# #2499 Fix round 1, test 12: the size:M refusal prints the gate's stderr, as the Strong and provider refusals do.
+sed 's/^if tier == "medium":$/if tier == "medium":\n    print("gate note: opus has room", file=sys.stderr)/' "$tmp/pick-stub.py" >"$tmp/pick-stub-note.py"
+chmod +x "$tmp/pick-stub-note.py"
+cp "$tmp/pick-stub.py" "$tmp/pick-stub.saved"; cp "$tmp/pick-stub-note.py" "$tmp/pick-stub.py"
+GH_STUB_SIZE=size:M PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet
+[ "$route_ec" -ne 0 ] && grep -Fq 'gate note: opus has room' "$tmp/route.err" && ok || bad "2499 test 12: the size:M refusal should print the gate stderr (ec=$route_ec) $(cat "$tmp/route.err")"
+cp "$tmp/pick-stub.saved" "$tmp/pick-stub.py"
+# Test 11: --tier medium on an issue with readable labels and no size label.
+GH_STUB_SIZE=P3 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet --tier medium
+[ "$route_ec" -ne 0 ] && ok || bad "2499 test 11: --tier medium refuses a sonnet start (ec=$route_ec)"
+grep -Eq '^fullstack-dev medium( |$)' "$tmp/pick-stub.log" && ok || bad "2499 test 11: --tier medium reaches the pick ($(cat "$tmp/pick-stub.log"))"
+GH_STUB_SIZE=P3 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude opus --tier medium
+[ "$route_ec" = 0 ] && ok || bad "2499 test 11: --tier medium starts on opus (ec=$route_ec) $(cat "$tmp/route.err")"
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude fable --tier medium --allow-large "strong routing"
+[ "$route_ec" = 0 ] && grep -Eq '^fullstack-dev strong( |$)' "$tmp/pick-stub.log" && ok || bad "2499 test 11: size:L wins over --tier medium (ec=$route_ec) $(cat "$tmp/pick-stub.log")"
+# Test 13: medium_start exported by the caller never reaches a start whose labels were not read (gh down, --allow-large).
+medium_start=1 GH_STUB_FAIL=1 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet --allow-large "gh is down"
+[ "$route_ec" = 0 ] && ok || bad "2499 test 13: a start with unread labels keeps sonnet (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -q ' medium' "$tmp/pick-stub.log" && bad "2499 test 13: an exported medium_start must not ask for the medium tier ($(cat "$tmp/pick-stub.log"))" || ok
 GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-small" claude haiku --allow-large "light routing"
 [ "$route_ec" -ne 0 ] && ok || bad "a size:L issue on a Light start should be refused (ec=$route_ec)"
 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet

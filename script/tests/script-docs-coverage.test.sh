@@ -23,7 +23,31 @@ for f in script/*.sh script/*.py script/*.ts; do
   grep -rqF -- "$name" "${docs[@]}" || missing+=("$name")
 done
 
-if [ "${#missing[@]}" -eq 0 ]; then echo "ok   every script/ file is named in a doc"; exit 0; fi
-echo "FAIL script/ files named in no doc (add a row to docs/agents/team-reference.md, or exempt them in this test):"
-printf '  %s\n' "${missing[@]}"
-exit 1
+rc=0
+if [ "${#missing[@]}" -eq 0 ]; then
+  echo "ok   every script/ file is named in a doc"
+else
+  echo "FAIL script/ files named in no doc (add a row to docs/agents/team-reference.md, or exempt them in this test):"
+  printf '  %s\n' "${missing[@]}"
+  rc=1
+fi
+
+# Tripwire (#2499 Fix round 1, test 16): the places under script/ that name a Claude model. It lives here because changed
+# file test selection goes by base name, so this test runs on every script change and test_claude_model_sites.py does not.
+model_sites='script/fleet-watch.config.example.json
+script/fleet-watch.py
+script/pr-body-gate.py
+script/pr-review.sh
+script/usage-gate.config.json
+script/usage-gate.py
+script/worker-startup.sh'
+found=$(grep -rlwiE 'fable|opus|sonnet' script --exclude-dir=tests --exclude-dir=__pycache__ --exclude='*.test.sh' | sort)
+if [ "$found" = "$model_sites" ]; then
+  echo "ok   the script/ files that name a Claude model are the known list"
+else
+  echo "FAIL the script/ files that name fable, opus or sonnet changed. Add the new place to test 15 in"
+  echo "     script/tests/test_claude_model_sites.py or to the shell tests, then to the list in this test:"
+  diff <(printf '%s\n' "$model_sites") <(printf '%s\n' "$found") | sed 's/^/  /'
+  rc=1
+fi
+exit "$rc"

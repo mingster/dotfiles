@@ -364,13 +364,13 @@ dual_n=$(wc -l < "$tmp/claude-invocations" 2>/dev/null | tr -d ' ')
 dual_n=${dual_n:-0}
 [ "$dual_n" -eq 2 ] || fail "money paths run the agent twice (got $dual_n)"
 
-# Strong gate paths without money dual still use opus once
+# Strong gate paths without money dual still use fable once
 issue_comments_set
 printf 'Review: PASS\n' > "$tmp/answer"
 echo .github/workflows/checks.yml > "$tmp/files"
 rm -f "$tmp/claude-invocations"
 run
-grep -q 'model=fable' "$tmp/posted" || fail "workflow paths use opus"
+grep -q 'model=fable' "$tmp/posted" || fail "workflow paths use fable"
 ledger_n=$(wc -l < "$tmp/claude-invocations" 2>/dev/null | tr -d ' ')
 ledger_n=${ledger_n:-0}
 [ "$ledger_n" -eq 1 ] || fail "workflow strong paths run once (got $ledger_n)"
@@ -380,7 +380,7 @@ printf 'Review: PASS\n' > "$tmp/answer"
 echo src/billing/ledger.ts > "$tmp/files"
 rm -f "$tmp/claude-invocations"
 run
-grep -q 'model=fable' "$tmp/posted" || fail "billing paths use opus"
+grep -q 'model=fable' "$tmp/posted" || fail "billing paths use fable"
 claim1_n=$(wc -l < "$tmp/claude-invocations" 2>/dev/null | tr -d ' ')
 claim1_n=${claim1_n:-0}
 [ "$claim1_n" -eq 2 ] || fail "billing money paths run twice (got $claim1_n)"
@@ -390,7 +390,7 @@ printf 'Review: PASS\n' > "$tmp/answer"
 echo script/secrets-pack.sh > "$tmp/files"
 rm -f "$tmp/claude-invocations"
 run
-grep -q 'model=fable' "$tmp/posted" || fail "secrets paths use opus"
+grep -q 'model=fable' "$tmp/posted" || fail "secrets paths use fable"
 claim2_n=$(wc -l < "$tmp/claude-invocations" 2>/dev/null | tr -d ' ')
 claim2_n=${claim2_n:-0}
 [ "$claim2_n" -eq 2 ] || fail "secrets money paths run twice (got $claim2_n)"
@@ -423,24 +423,30 @@ echo web/src/a.ts > "$tmp/files"
 FAKE_LABEL_STRONG=1 run
 grep -q 'model=fable' "$tmp/posted" || fail "review-strong uses the stronger model"
 
-# #2499: a Fable builder is the same family and the same model as the Strong pick: the reviewer falls to Opus
-issue_comments_set
-printf 'Review: PASS\n' > "$tmp/answer"
-echo web/src/a.ts > "$tmp/files"
-printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=fable\n' > "$tmp/pr-body"
-FAKE_LABEL_STRONG=1 run
-grep -q 'model=opus' "$tmp/posted" || fail "a fable builder gets an opus Strong reviewer"
-grep -q 'model=fable' "$tmp/posted" && fail "a fable builder is never reviewed by fable"
-grep -q 'avoid-model fable' "$tmp/gate-args" || fail "the picker is told the fable builder model"
-rm -f "$tmp/pr-body"
+# #2499 test 7: a Fable builder, short name or full id, is the same model as the Strong pick: the reviewer falls to Opus
+for fable_id in fable claude-fable-5-2 claude-fable-5-2-high; do
+  issue_comments_set
+  printf 'Review: PASS\n' > "$tmp/answer"
+  echo web/src/a.ts > "$tmp/files"
+  printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=%s\n' "$fable_id" > "$tmp/pr-body"
+  FAKE_LABEL_STRONG=1 run
+  grep -q 'model=opus' "$tmp/posted" || fail "a $fable_id builder gets an opus Strong reviewer"
+  grep -q 'model=fable' "$tmp/posted" && fail "a $fable_id builder is never reviewed by fable"
+  grep -q "avoid-model $fable_id" "$tmp/gate-args" || fail "the picker is told the $fable_id builder model"
+  rm -f "$tmp/pr-body"
+done
 
-# the full model id of a fable builder counts as fable too
-issue_comments_set
-printf 'Review: PASS\n' > "$tmp/answer"
-printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=claude-fable-5-2-high\n' > "$tmp/pr-body"
-FAKE_LABEL_STRONG=1 run
-grep -q 'model=opus' "$tmp/posted" || fail "a claude-fable-5-2-high builder gets an opus Strong reviewer"
-rm -f "$tmp/pr-body"
+# #2499 test 8: an Opus builder gets the Fable Strong reviewer (red on main, where Strong review posted model=opus)
+for opus_id in opus claude-opus-5-5; do
+  issue_comments_set
+  printf 'Review: PASS\n' > "$tmp/answer"
+  echo web/src/a.ts > "$tmp/files"
+  printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=%s\n' "$opus_id" > "$tmp/pr-body"
+  FAKE_LABEL_STRONG=1 run
+  grep -q 'model=fable' "$tmp/posted" || fail "a $opus_id builder gets a fable Strong reviewer"
+  grep -q 'model=opus' "$tmp/posted" && fail "a $opus_id builder is never reviewed by opus"
+  rm -f "$tmp/pr-body"
+done
 
 # #1396: size:L on the PR or on its closing issue raises the Review like review-strong
 issue_comments_set
@@ -521,7 +527,7 @@ grep -qE "^Review: PASS head=$sha model=none( patch=[^ ]+)?\$" "$tmp/posted" || 
 grep -qi -- "-f state=success" "$tmp/status-calls" || fail "docs-only with status on posts success"
 awk '/statuses\/aaaaaaaa/{s=NR} /pr comment/{c=NR} END{exit !(s && c && s<c)}' "$tmp/calls" || fail "docs-only posts status before comment"
 
-# docs-only with review-strong: must run agent with opus, not docs shortcut
+# docs-only with review-strong: must run agent with fable, not docs shortcut
 issue_comments_set
 printf '%s\n%s\n' docs/a.md changelog.d/z.md > "$tmp/files"
 printf 'Review: PASS\nok\n' > "$tmp/answer"
@@ -529,7 +535,7 @@ FAKE_LABEL_STRONG=1 run
 [ -e "$tmp/claude-args" ] || fail "docs-only with review-strong calls claude"
 grep -q 'model=fable' "$tmp/posted" || fail "docs-only with review-strong uses the stronger model"
 
-# model=none PASS at same patch must not carry when review-strong is present (run agent at opus)
+# model=none PASS at same patch must not carry when review-strong is present (run agent at fable)
 issue_comments_set
 pid=dddddddddddddddddddddddddddddddddddddddd
 printf '%s\n%s\n' docs/a.md changelog.d/z.md > "$tmp/files"
