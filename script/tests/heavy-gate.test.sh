@@ -1573,7 +1573,7 @@ class ReleaseTests(unittest.TestCase):
         xcrun = self.stub/'xcrun'
         xcrun.write_text(f'''#!/usr/bin/env bash
 case "$*" in
-  "simctl list devices booted") cat {self.booted} ;;
+  "simctl list devices booted") [ ! -e {self.root}/xcrun-fails ] || exit 1; cat {self.booted} ;;
   "simctl shutdown "*) echo "$3" >> {self.shutdowns} ;;
 esac
 ''')
@@ -1689,6 +1689,35 @@ esac
         done = self.release('--dispatch', 'dispatch-x')
         self.assertIn(f'shut down simulator {udid}', done.stdout)
         self.assertEqual(self.shutdowns.read_text().split(), [udid])
+
+    def test_a_simulator_is_left_up_when_the_booted_list_was_unknown_at_start(self):
+        self.config(2)
+        (self.root/'xcrun-fails').write_text('')
+        script = self.root/'build-and-test.sh'
+        script.write_text('#!/usr/bin/env bash\nsleep 300\n')
+        env = dict(self.env, HEAVY_GATE_DISPATCH_ID='dispatch-x')
+        gate = subprocess.Popen(['bash', str(scripts/'heavy-gate.sh'), '--', 'bash', str(script)], env=env,
+                                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.processes.append(gate)
+        self.wait_job_records(1)
+        (self.root/'xcrun-fails').unlink()
+        self.booted.write_text('    Phone (CCCCCCCC-1111-2222-3333-444444444444) (Booted)\n')
+        done = self.release('--dispatch', 'dispatch-x')
+        self.assertIn('stopped heavy-gate job', done.stdout)
+        self.assertFalse(self.shutdowns.exists())
+
+    def test_a_stale_record_whose_pid_is_not_a_gate_is_not_signalled(self):
+        self.config(2)
+        bystander = subprocess.Popen(['sleep', '300'])
+        self.addCleanup(bystander.kill)
+        jobs = self.root/'.cache/heavy-gate/jobs'
+        jobs.mkdir(parents=True)
+        (jobs/'stale').write_text(json.dumps({'pid': bystander.pid, 'token': 'stale', 'dispatch': 'dispatch-x',
+                                              'terminal': '', 'command': 'heavy-gate.py gate'}))
+        done = self.release('--dispatch', 'dispatch-x')
+        self.assertEqual(done.stdout, '')
+        self.assertIsNone(bystander.poll())
+        self.assertFalse((jobs/'stale').exists())
 
     def test_a_simulator_booted_before_the_job_is_left_up(self):
         self.config(2)

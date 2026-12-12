@@ -4111,6 +4111,8 @@ def release_heavy_gate_jobs(rpc_call, row):
             done = subprocess.run([sys.executable, str(Path(__file__).resolve().with_name('heavy-gate.py')), 'release'] + flags,
                                   capture_output=True, text=True, timeout=120)
             lines = done.stdout.splitlines()
+            if done.returncode != 0:
+                lines.append('could not stop heavy-gate jobs: release exited %d: %s' % (done.returncode, done.stderr.strip()[:200]))
         else:
             lines = reap_orphan_remote_lines(rpc_call, host, HEAVY_GATE_RELEASE_REMOTE % ' '.join(shlex.quote(f) for f in flags))
     except Exception as error:  # a heavy-gate failure must never keep a worker from being released

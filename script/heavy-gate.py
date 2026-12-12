@@ -944,12 +944,14 @@ def job_identity():
 
 
 def booted_simulators():
-    """UDIDs of the booted iOS simulators; empty when xcrun is missing or fails."""
+    """UDIDs of the booted iOS simulators; None when xcrun is missing or fails (the list is unknown)."""
     try:
         done = subprocess.run(['xcrun', 'simctl', 'list', 'devices', 'booted'],
                               capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
-        return []
+        return None
+    if done.returncode != 0:
+        return None
     return re.findall(r'\(([0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12})\)\s+\(Booted\)', done.stdout)
 
 
@@ -958,7 +960,7 @@ def register_job(root, token, command, simulator):
     owner = job_identity()
     if not (owner['dispatch'] or owner['terminal']):
         return
-    with contextlib.suppress(OSError):
+    try:
         (root / 'jobs').mkdir(exist_ok=True)
         temporary = root / 'jobs' / f'.{token}.tmp'
         temporary.write_text(json.dumps(dict(
@@ -966,10 +968,13 @@ def register_job(root, token, command, simulator):
             booted_before=booted_simulators() if simulator else [],
             command=' '.join(command)[:JOB_COMMAND_MAX])))
         temporary.replace(root / 'jobs' / token)
+    except OSError as exc:  # the job still runs; releasing its worker cannot find it
+        print(f'heavy-gate: warning: cannot record this job for release: {exc}', file=sys.stderr, flush=True)
 
 
 def unregister_job(root, token):
-    (root / 'jobs' / token).unlink(missing_ok=True)
+    with contextlib.suppress(OSError):  # never keep the slot release from running
+        (root / 'jobs' / token).unlink(missing_ok=True)
 
 
 def process_table():
@@ -1003,7 +1008,7 @@ def is_gate_process(pid):
         out = subprocess.run(['ps', '-p', str(pid), '-o', 'command='], capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return False
-    return 'heavy-gate' in out
+    return re.search(r'heavy-gate\.py\s+gate\b', out) is not None
 
 
 def running(pid):
@@ -1068,8 +1073,10 @@ def release(args):
         (jobs / info['token']).unlink(missing_ok=True)
     # Shut down what these jobs booted, unless another live job could be using a simulator.
     if any(info.get('simulator') for info in mine) and not any(info.get('simulator') for info in others):
+        # A job that could not read the booted list at start leaves its simulators alone: nothing proves they are its own.
+        unknown = any(info.get('simulator') and info.get('booted_before') is None for info in mine)
         before = {udid for info in mine for udid in info.get('booted_before') or []}
-        for udid in booted_simulators():
+        for udid in [] if unknown else booted_simulators() or []:
             if udid in before:
                 continue
             try:
