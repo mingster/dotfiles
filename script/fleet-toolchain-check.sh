@@ -4,7 +4,8 @@
 # Reuses .tool-versions via bootstrap-asdf-tools for node and python.
 # --apply upgrades Orca to the coordinator's version (latest on the coordinator) on a host with no live
 # claude, agent, agy or grok process, because the upgrade restarts Orca; a busy host is reported as skipped.
-# --apply also installs the coordinator's Node on a peer below it (bootstrap-asdf-tools --pin), whatever the peer's own pin file says.
+# --apply moves the coordinator to the latest Node and each peer to the coordinator's Node (never down), on every run:
+# bootstrap-asdf-tools always writes the repo pin, so the target is written to ~/.tool-versions after it.
 # --apply also runs `orca skills install --all` on each host, which installs and updates the bundled Orca skills.
 # Orca daemon hygiene (#2430, lib/orca-daemon.sh, docs/agents/fleet-install.md): every run prints each host's orca_ lines and fails
 # on orca_probe_error. --prune-orca-stale (also the last step of --apply) deletes only what that report proves unused.
@@ -389,14 +390,12 @@ peer_pin() { # <host> <tool> -> coordinator version for a peer below it, "keep" 
   fi
 }
 
-node_target() { # <host> -> the Node to install: the latest on the coordinator, the coordinator's on a peer below it
-  local h=$1 have
-  if same_host "$h" "$baseline_host"; then
-    have=$(host_tool_ver "$h" node)
-    [ -n "$have" ] && [ -n "$want_node" ] && older "$have" "$want_node" && printf '%s\n' "$want_node"
-    return 0
-  fi
-  peer_pin "$h" node
+node_target() { # <host> -> the Node the host must end on: coordinator latest when below it, a peer the coordinator's final Node when below it, else its own
+  local h=$1 have goal
+  have=$(host_tool_ver "$h" node)
+  [ -n "$have" ] || return 0
+  if same_host "$h" "$baseline_host"; then goal=$want_node; else goal=$(floor_for node); fi
+  if [ -n "$goal" ] && older "$have" "$goal"; then printf '%s\n' "$goal"; else printf '%s\n' "$have"; fi
 }
 
 orca_target() { # <host> -> the Orca version to install, empty when the host is current or has no Orca
@@ -413,8 +412,7 @@ orca_target() { # <host> -> the Orca version to install, empty when the host is 
 
 apply_shell() { # <claude pin> <bun pin> <dotfiles path on the target> <orca target> <node pin>
   local claude_pin=$1 bun_pin=$2 dot=$3 orca_to=$4 node_pin=${5:-}
-  # A peer's checkout can lag the coordinator, so its bootstrap may carry an old node pin: install the coordinator's node after it
-  [ "$node_pin" = keep ] && node_pin=
+  # Bootstrap always writes the repo's node pin, which can lag the host, so the target is set after it on every run
   cat <<EOS
 [ -n "\${ZSH_VERSION:-}" ] && emulate -L sh
 export PATH="\${FLEET_TOOLCHAIN_PATH:-\$HOME/.local/bin:\$HOME/.bun/bin:\${ASDF_DATA_DIR:-\$HOME/.asdf}/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\$PATH}"
@@ -476,14 +474,23 @@ if command -v brew >/dev/null 2>&1; then
 fi
 try bootstrap-asdf-tools bash "$dot/script/bootstrap-asdf-tools.sh" --dotfiles "$dot"
 if [ -n '$node_pin' ] && command -v asdf >/dev/null 2>&1; then
-  asdf list nodejs 2>/dev/null | tr -d ' *' | grep -qx '$node_pin' || try "asdf install nodejs $node_pin" asdf install nodejs '$node_pin'
+  node_ran=0
+  if ! asdf list nodejs 2>/dev/null | tr -d ' *' | grep -qx '$node_pin'; then
+    node_ran=1
+    try "asdf install nodejs $node_pin" asdf install nodejs '$node_pin'
+  fi
+  # Bootstrap always writes the repo pin, so put the target back on every run, and only once the version is listed
   if asdf list nodejs 2>/dev/null | tr -d ' *' | grep -qx '$node_pin'; then
     if grep -q '^nodejs ' "\$HOME/.tool-versions" 2>/dev/null; then
       sed -i.bak 's/^nodejs .*/nodejs $node_pin/' "\$HOME/.tool-versions" && rm -f "\$HOME/.tool-versions.bak"
     else
       echo 'nodejs $node_pin' >> "\$HOME/.tool-versions"
     fi
-    echo "__node_installed__ $node_pin"
+  fi
+  if asdf list nodejs 2>/dev/null | tr -d ' *' | grep -qx '$node_pin' && grep -qx 'nodejs $node_pin' "\$HOME/.tool-versions" 2>/dev/null; then
+    [ "\$node_ran" -eq 0 ] || echo "__node_installed__ $node_pin"
+  else
+    echo "__apply_failed__ node $node_pin not set"
   fi
 fi
 if command -v bun >/dev/null 2>&1; then
