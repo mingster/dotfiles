@@ -360,7 +360,8 @@ GH_VIEW_FAIL=1 large_run "#7960|fullstack-dev" $sonnet --allow-large "gh is down
 nogh_path="$bin:/usr/bin:/bin"
 if [ -x /usr/bin/gh ] || [ -x /bin/gh ]; then
   mkdir -p "$tmp/nogh"
-  for f in /usr/bin/* /bin/*; do [ "${f##*/}" = gh ] || ln -sf "$f" "$tmp/nogh/${f##*/}"; done
+  # /bin is a link to /usr/bin on Linux, so most names come twice: the first link wins.
+  for f in /usr/bin/* /bin/*; do [ "${f##*/}" = gh ] || ln -s "$f" "$tmp/nogh/${f##*/}" 2>/dev/null || true; done
   nogh_path="$bin:$tmp/nogh"
 fi
 run_path_gh=$run_path
