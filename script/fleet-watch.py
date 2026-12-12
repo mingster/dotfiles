@@ -5669,6 +5669,81 @@ def issue_scan_eligible(issue):
     return any(issue_scan_has_acceptance(text) for text in texts)
 
 
+_EPIC_REF_RE = re.compile(r'((?:[\w.-]+/)+[\w.-]+)?#(\d+)')
+
+
+def _local_refs(repo, text):
+    """Numbers text names in this repo: #N or <repo>#N, not <other owner>/<other repo>#N."""
+    return {int(n) for prefix, n in _EPIC_REF_RE.findall(text or '') if prefix.lower() in ('', repo.lower())}
+
+
+def idle_tracking_epics(repo, issues, prs, live):
+    """Numbers of open `tracking` epics (not deferred, not blocked) with no active slice (#2434).
+
+    A slice is the epic or an open issue whose body names it. An epic is active when live(number) is true for
+    a slice, or an open PR names a slice in its title, body or branch. issues and prs are repo's open rows."""
+    idle = []
+    for epic in issues:
+        labels = _issue_label_names(epic)
+        if 'tracking' not in labels or labels & {'deferred', 'blocked'}:
+            continue
+        number = epic['number']
+        slices = {number} | {i['number'] for i in issues
+                             if number in _local_refs(repo, i.get('body')) and 'tracking' not in _issue_label_names(i)}
+        branch = re.compile(r'(?<!\d)(?:%s)(?!\d)' % '|'.join(map(str, slices)))
+        if any(slices & _local_refs(repo, '%s\n%s' % (pr.get('title') or '', pr.get('body') or ''))
+               or branch.search(pr.get('headRefName') or '') for pr in prs):
+            continue
+        if not any(live(n) for n in slices):
+            idle.append(number)
+    return sorted(idle)
+
+
+def idle_tracking_epic_line(repo, number):
+    return ('tracking epic %s#%d has no active slice; audit remaining slices or close' % (repo, number))
+
+
+TRACKING_CHECK_SECONDS = 6 * 60 * 60
+
+
+def _fetch_all_open(kind, repo, fields, run):
+    """Every open row, or None when gh fails or the list reaches the limit and may be cut off."""
+    command = ['gh', kind, 'list', '--repo', repo, '--state', 'open', '--limit', '1000', '--json', fields]
+    try:
+        rows = json.loads(run(command, capture_output=True, text=True, timeout=30, check=True).stdout)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+    return rows if isinstance(rows, list) and len(rows) < 1000 else None
+
+
+def fetch_open_issue_rows(repo, run=subprocess.run):
+    return _fetch_all_open('issue', repo, 'number,body,labels', run)
+
+
+def fetch_tracking_prs(repo, run=subprocess.run):
+    return _fetch_all_open('pr', repo, 'title,body,headRefName', run)
+
+
+def tracking_epic_pass(config, state, now, workers, list_issues=fetch_open_issue_rows, list_prs=fetch_tracking_prs):
+    """Digest lines for idle tracking epics, at most once per TRACKING_CHECK_SECONDS per repo. Read only."""
+    notices = []
+    checked = state.setdefault('tracking_epic_checked', {})
+    for repo in (config.get('issue_scan') or {}).get('repos') or []:
+        if now - float(checked.get(repo) or 0) < TRACKING_CHECK_SECONDS:
+            continue
+        issues = list_issues(repo)
+        prs = list_prs(repo)
+        if not isinstance(issues, list) or not isinstance(prs, list):
+            continue  # unreadable is not idle; the next pass asks again
+        checked[repo] = now
+        # Another repo's worker on the same number does not count; a worker of unknown repo does.
+        mine = [w for w in workers or [] if (repo_for_worker(w, config) or repo).lower() == repo.lower()]
+        for number in idle_tracking_epics(repo, issues, prs, lambda n: issue_has_live_dispatch(mine, n)):
+            line = idle_tracking_epic_line(repo, number)
+            notices.append(Relisted(line, 'tracking:%s#%d' % (repo, number)))
+    return notices
+
+
 def open_pr_for_issue(prs, number):
     """The open PR that closes or refs issue ``number`` or has the number in its branch name, else None."""
     ref = re.compile(r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)\s*:?\s+(?:[\w.-]+/[\w.-]+)?#%d(?!\d)' % number, re.I)
@@ -14348,6 +14423,14 @@ def _main():
     ), ([], []))
     notices += scan_extra
     if inventory_ok:
+        def tracking_epics():
+            try:
+                return tracking_epic_pass(config, state, now, workers)
+            except Exception as error:
+                print('fleet-watch: tracking epic check skipped: %s' % (repr(error),), file=sys.stderr)
+                return []
+
+        notices += run_phase('tracking_epics', tracking_epics, [])
         open_prs_cache = {}
 
         def handoff_pr(repo, number):

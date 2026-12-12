@@ -1,0 +1,1 @@
+- fleet-watch and `elon-tick` now flag an open `tracking` epic with no live worker and no open PR on it or a slice. References to another repo's same issue number do not count.
