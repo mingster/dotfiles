@@ -1,0 +1,1 @@
+- worker-startup: a bare Orca repo id (no `id:` prefix) now starts on the local host instead of failing with `repo_not_found` (#2474).

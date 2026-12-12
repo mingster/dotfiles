@@ -1497,6 +1497,22 @@ grep -q 'worktree create' "$tmp/orca-own-host.log" && ok || bad "own-host start 
 grep -q 'orchestration worker-start' "$tmp/orca-own-host.log" && ok || bad "own-host start reaches worker-start"
 grep -q -- '--environment' "$tmp/orca-own-host.log" && bad "own-host start must not pass --environment ($(cat "$tmp/orca-own-host.log"))" || ok
 grep -q 'worker-placement:' "$tmp/own-host.err" && bad "own-host --on must not run placement" || ok
+# 2474: a bare Orca repo id (no id: prefix) on the local host is an id, not a folder path.
+bare_uuid=c4009797-3242-469c-8e8f-b59a8c39c777
+: >"$tmp/orca-bare-id.log"
+set +e
+unset -f python3 2>/dev/null || true
+env -u BASH_ENV \
+  PATH="$run_path" ORCA_CLI_COMMAND="$orca_stub" ORCA_STUB_LOG="$tmp/orca-bare-id.log" \
+  FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+  FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" FLEET_LOAD_SCRIPT="$tmp/load-all-over.sh" \
+  bash --noprofile --norc "$script" --run run_bare_id --spec "$spec_file" --title "#1|fullstack-dev" --agent claude --model claude-sonnet-5-5-medium \
+  --from term_coord --on thishost --force-host chrome-dev --name n_bare --repo "$bare_uuid" 2>"$tmp/bare-id.err"
+ec_bare=$?
+set -e
+[ "$ec_bare" = 0 ] && ok || bad "bare repo id start exits 0 ($ec_bare) $(cat "$tmp/bare-id.err")"
+grep 'worktree create' "$tmp/orca-bare-id.log" | grep -q -- "--repo id:$bare_uuid" && ok \
+  || bad "bare repo id becomes id:<uuid>, not path: ($(grep 'worktree create' "$tmp/orca-bare-id.log"))"
 : >"$tmp/orca-own-host-case.log"
 set +e
 env -u BASH_ENV \
