@@ -1571,7 +1571,7 @@ def alerts(config, state, now, messages, workers, waiter_alive, lead_alive=None)
 
 _PR_LIST_FIELDS = (
     'number,state,isDraft,headRefOid,headRefName,baseRefOid,mergeable,mergeStateStatus,'
-    'reviewDecision,files,labels,comments,statusCheckRollup,mergeCommit,title,body,updatedAt,createdAt'
+    'reviewDecision,files,labels,comments,statusCheckRollup,mergeCommit,body,updatedAt,createdAt'
 )
 
 
@@ -5706,15 +5706,25 @@ def idle_tracking_epic_line(repo, number):
 TRACKING_CHECK_SECONDS = 6 * 60 * 60
 
 
-def fetch_open_issue_rows(repo, run=subprocess.run):
-    command = ['gh', 'issue', 'list', '--repo', repo, '--state', 'open', '--limit', '1000', '--json', 'number,body,labels']
+def _fetch_all_open(kind, repo, fields, run):
+    """Every open row, or None when gh fails or the list reaches the limit and may be cut off."""
+    command = ['gh', kind, 'list', '--repo', repo, '--state', 'open', '--limit', '1000', '--json', fields]
     try:
-        return json.loads(run(command, capture_output=True, text=True, timeout=30, check=True).stdout)
-    except (subprocess.SubprocessError, OSError, ValueError, UnicodeDecodeError):
+        rows = json.loads(run(command, capture_output=True, text=True, timeout=30, check=True).stdout)
+    except (subprocess.SubprocessError, OSError, ValueError):
         return None
+    return rows if isinstance(rows, list) and len(rows) < 1000 else None
 
 
-def tracking_epic_pass(config, state, now, workers, list_issues=fetch_open_issue_rows, list_prs=None):
+def fetch_open_issue_rows(repo, run=subprocess.run):
+    return _fetch_all_open('issue', repo, 'number,body,labels', run)
+
+
+def fetch_tracking_prs(repo, run=subprocess.run):
+    return _fetch_all_open('pr', repo, 'title,body,headRefName', run)
+
+
+def tracking_epic_pass(config, state, now, workers, list_issues=fetch_open_issue_rows, list_prs=fetch_tracking_prs):
     """Digest lines for idle tracking epics, at most once per TRACKING_CHECK_SECONDS per repo. Read only."""
     notices = []
     checked = state.setdefault('tracking_epic_checked', {})
@@ -5722,12 +5732,12 @@ def tracking_epic_pass(config, state, now, workers, list_issues=fetch_open_issue
         if now - float(checked.get(repo) or 0) < TRACKING_CHECK_SECONDS:
             continue
         issues = list_issues(repo)
-        prs = (list_prs or fetch_open_prs)(repo)
+        prs = list_prs(repo)
         if not isinstance(issues, list) or not isinstance(prs, list):
             continue  # unreadable is not idle; the next pass asks again
         checked[repo] = now
         # Another repo's worker on the same number does not count; a worker of unknown repo does.
-        mine = [w for w in workers or [] if repo_for_worker(w, config) in (None, repo)]
+        mine = [w for w in workers or [] if (repo_for_worker(w, config) or repo).lower() == repo.lower()]
         for number in idle_tracking_epics(repo, issues, prs, lambda n: issue_has_live_dispatch(mine, n)):
             line = idle_tracking_epic_line(repo, number)
             notices.append(Relisted(line, 'tracking:%s#%d' % (repo, number)))

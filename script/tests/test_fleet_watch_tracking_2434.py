@@ -1,8 +1,10 @@
 """#2434: an open tracking epic with no live worker and no open PR on it or a slice gets a digest line."""
 import importlib.util
+import json
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fleet_watch_test_env  # noqa: F401,E402
@@ -78,9 +80,24 @@ class TrackingEpicTest(unittest.TestCase):
             self.assertEqual(state['tracking_epic_checked'], {})
             self.assertEqual(self.run_pass(state=state, now=NOW + 60), IDLE)
 
-    def test_pr_list_asks_for_every_field_the_rule_reads(self):
-        for field in ('title', 'body', 'headRefName'):
-            self.assertIn(field, fw._PR_LIST_FIELDS.split(','))
+    def test_list_at_its_limit_is_unreadable_not_complete(self):
+        for fetch in (fw.fetch_open_issue_rows, fw.fetch_tracking_prs):
+            for count, complete in ((999, True), (1000, False)):
+                def run(command, **_kwargs):
+                    self.assertEqual(command[command.index('--limit') + 1], '1000')
+                    return SimpleNamespace(stdout=json.dumps([{}] * count))
+
+                self.assertEqual(fetch('o/proj', run=run) is not None, complete, (fetch, count))
+
+    def test_pr_fetch_asks_for_every_field_the_rule_reads(self):
+        seen = []
+
+        def run(command, **_kwargs):
+            seen.extend(command[command.index('--json') + 1].split(','))
+            return SimpleNamespace(stdout='[]')
+
+        fw.fetch_tracking_prs('o/proj', run=run)
+        self.assertEqual({'title', 'body', 'headRefName'} - set(seen), set())
 
 
 if __name__ == '__main__':

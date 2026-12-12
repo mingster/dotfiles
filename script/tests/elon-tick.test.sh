@@ -637,6 +637,12 @@ expect "W4 a PR naming another repo's #90" "$idle"
 reset; echo '[{"number":40,"title":"bug","body":"Part of other/repo#90","labels":[]},{"number":90,"title":"epic","body":"","labels":[{"name":"tracking"}]}]' \
   > "$FX/gh-issue-o_proj.json"
 expect "W4 an issue naming another repo's #90 is no slice" "$idle"
+# Same repo name under another owner is another repo.
+reset; epic '{"name":"tracking"}'
+twin="$FX/workspaces/proj/issue-90"; mkdir -p "$twin"; git -C "$twin" init -q; git -C "$twin" remote add origin https://github.com/other-owner/proj.git
+workers "ctx_a t1 in_progress /x/workspaces/proj/issue-40" "ctx_b t2 in_progress $twin" > "$FX/workers-local-active.json"
+echo '{"ok":true,"result":{"tasks":[{"id":"t1","task_title":"#40|fullstack-dev","spec":"Refs o/proj#40"},{"id":"t2","task_title":"#90|fullstack-dev","spec":"Refs other-owner/proj#90"}]}}' > "$FX/tasks-full.json"
+expect "W4 another owner's same-named repo worker" "$idle"
 # A live worker in another repo with the same issue number does not keep the epic quiet.
 for ws in /x/workspaces/other/issue-90 /x/GitHub/other; do
   reset; epic '{"name":"tracking"}'; workers "ctx_a t1 in_progress /x/workspaces/proj/issue-40" "ctx_b t2 in_progress $ws" > "$FX/workers-local-active.json"

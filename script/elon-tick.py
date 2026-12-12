@@ -755,9 +755,10 @@ def check_queues(snap):
     return out
 
 
-def repo_numbers(snap, repo):
+def repo_numbers(snap, fw, repo):
     """Issue numbers live workers of this repo are on. A worker in another repo's checkout does not count."""
     name = repo.split('/')[-1]
+    roots = {'babysit': {'repo_roots': snap['config'].get('repo_roots') or {}}}
     nums = set()
     for w in snap['workers']:
         if '_unreadable_host' in w or not worker_live(w):
@@ -766,7 +767,8 @@ def repo_numbers(snap, repo):
         wrepo, found = worker_numbers(w, task)
         # Outside ~/orca/workspaces the checkout folder names the repo. No workspace at all stays unknown.
         wrepo = wrepo or str(w.get('workspace') or '').rstrip('/').rsplit('/', 1)[-1].split('::')[-1]
-        if wrepo not in ('', name):
+        full = fw.repo_for_worker(w, roots)  # owner/name tells apart a same-named repo of another owner
+        if full.lower() != repo.lower() if full else wrepo not in ('', name):
             continue
         # A slice brief names its parent on a later Refs line, which brief_refs leaves out on purpose.
         nums |= found | {int(n) for line in (task.get('spec') or '').splitlines() if re.match(r'\s*Refs\b', line)
@@ -788,7 +790,7 @@ def check_tracking(snap):
         if isinstance(entry['issues'], Unreadable) or isinstance(entry['prs'], Unreadable):
             out += not_checked('W4', '%s issue or PR list unreadable' % repo)
             continue
-        busy = repo_numbers(snap, repo)
+        busy = repo_numbers(snap, fw, repo)
         out += ['[W4] %s' % fw.idle_tracking_epic_line(repo, n)
                 for n in fw.idle_tracking_epics(repo, entry['issues'], entry['prs'], busy.__contains__)]
     return out
