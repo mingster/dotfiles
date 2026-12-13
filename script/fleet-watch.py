@@ -4135,7 +4135,7 @@ def release_heavy_gate_jobs(rpc_call, row):
                 done = subprocess.run([sys.executable, str(Path(__file__).resolve().with_name('heavy-gate.py')), 'release'] + flags,
                                       capture_output=True, text=True, timeout=HEAVY_GATE_RELEASE_TIMEOUT_SECONDS)
             except subprocess.TimeoutExpired as error:  # keep what it printed before the cap
-                lines = _text(error.stdout).splitlines() + [
+                lines = _text(error.stdout).splitlines() + _text(error.stderr).splitlines() + [
                     'could not stop heavy-gate jobs: release timed out after %d s' % HEAVY_GATE_RELEASE_TIMEOUT_SECONDS]
             else:
                 stdout, stderr = _text(done.stdout), _text(done.stderr)

@@ -128,6 +128,28 @@ esac
                 self.assertTrue(self.alive(pid_other))
                 os.kill(pid_other, 9)
 
+    def test_a_gone_terminal_still_has_its_terminal_only_gate_stopped(self):
+        """#2482: release-worker.sh on a worker whose terminal left the list. worker-show names the handle; the gate stops, nothing is closed."""
+        _g, pid = self.job('gone', terminal='term_gone')
+        _other, pid_other = self.job('gone-other', terminal='term_other')
+        calls = []
+
+        def rpc(*args):
+            calls.append(args)
+            if args[:2] == ('orchestration', 'worker-list'):
+                return {'workers': [] if '--terminal-state' in args else [{'dispatchId': 'ctx_gone1234', 'state': 'ready'}]}
+            if args[:2] == ('orchestration', 'worker-show'):
+                return {'terminal': 'term_gone'}
+            return {}
+
+        with mock.patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            code, message = fw.release_worker_by_fragment('gone1234', {}, rpc, [''], allow_live=True)
+        self.assertEqual(code, 0, message)
+        self.assertTrue(self.gone(pid), 'the terminal-only gate of a gone terminal is still running')
+        self.assertTrue(self.alive(pid_other))
+        self.assertFalse([c for c in calls if c[:2] == ('terminal', 'close')])
+        os.kill(pid_other, 9)
+
     def test_a_failing_release_is_reported_with_its_exit_code(self):
         failed = subprocess.CompletedProcess([], 3, stdout='', stderr='heavy-gate: boom\n')
         out = io.StringIO()
@@ -181,6 +203,7 @@ esac
         self.assertTrue(lines[0].startswith('stopped heavy-gate job'), lines)
         self.assertTrue(self.gone(pid_remote), 'the job on the remote host is still running')
         self.assertTrue(self.alive(pid_local), 'the local job was stopped by a remote release')
+        os.kill(pid_local, 9)
 
     def test_a_remote_release_that_fails_is_reported(self):
         rpc = Remote([fw.HEAVY_GATE_RELEASE_START, 'could not stop heavy-gate jobs: release exited 1', 'noise', fw.HEAVY_GATE_RELEASE_DONE])

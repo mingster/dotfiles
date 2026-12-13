@@ -570,14 +570,14 @@ class RemoteReleaseDiagnostics(unittest.TestCase):
     def test_a_local_release_that_times_out_keeps_what_it_printed(self):
         """A local heavy-gate.py release past 120 s keeps its partial output and still reports the miss."""
         def run(*a, **k):
-            raise subprocess.TimeoutExpired(a[0], 120, output='stopping job 41 (pid 9001)\n', stderr=b'')
+            raise subprocess.TimeoutExpired(a[0], 120, output='stopping job 41 (pid 9001)\n', stderr=b'slot-2 still held\n')
 
         with patch.object(fw.subprocess, 'run', run), contextlib.redirect_stdout(io.StringIO()), \
                 patch.object(fw, 'log_fleet_watch', lambda *a, **k: None):
             lines = fw.release_heavy_gate_jobs(lambda *a: {}, {'dispatchId': 'dispatch-x', '_host': ''})
-        self.assertEqual(lines[0], 'stopping job 41 (pid 9001)')
-        self.assertEqual(len(lines), 2, lines)
-        self.assertTrue(lines[1].startswith('could not stop heavy-gate jobs'), lines)
+        self.assertEqual(lines[:2], ['stopping job 41 (pid 9001)', 'slot-2 still held'])
+        self.assertEqual(len(lines), 3, lines)
+        self.assertTrue(lines[2].startswith('could not stop heavy-gate jobs'), lines)
 
     def test_a_closed_stdout_does_not_keep_the_worker_from_being_released(self):
         """A BrokenPipeError on the diagnostic print still lets release_worker send worker-release."""
