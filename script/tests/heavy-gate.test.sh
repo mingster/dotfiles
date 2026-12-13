@@ -1972,7 +1972,8 @@ echo "0 end $BUN_LABEL $$" >>"$BUN_EVENTS"
                 ['bun', 'run', '--cwd', 'web', 'test'], ['env', 'BUN=/opt/homebrew/bin/bun', 'bun', 'run', 'test'],
                 ['bash', '-c', 'BUN=/usr/local/bin/bun bun run test'],
                 ['bash', '-c', 'bun run test # log\necho done'], ['bash', '-c', 'echo "a # b"\nbun run test'],
-                ['bash', '-c', "echo 'x # y'; bun run test"], ['bash', '-c', '# setup\nbun test']]
+                ['bash', '-c', "echo 'x # y'; bun run test"], ['bash', '-c', '# setup\nbun test'],
+                ['bash', '--rcfile', './rc', '-c', 'bun run test'], ['bash', '--init-file', './rc', '--norc', '-c', 'bun test']]
         targeted = [['bun', 'test', 'src/a.test.ts'], ['bun', 'test', '--parallel', 'src/lib'],
                     ['bun', 'run', 'test', 'src/a.test.ts'], ['bun', 'run', 'test:e2e'], ['bun', 'run', 'build'],
                     ['bunx', 'playwright', 'test'], ['bash', '-c', 'bun test src/a.test.ts'], ['true'],

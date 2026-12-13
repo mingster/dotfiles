@@ -1200,6 +1200,7 @@ BUN_TEST_VALUE_FLAGS = {'-t', '--test-name-pattern', '--timeout', '--rerun-each'
 
 
 SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh'}
+SHELL_VALUE_OPTIONS = {'--rcfile', '--init-file'}
 
 
 def shell_script(command):
@@ -1217,7 +1218,7 @@ def shell_script(command):
     while j < len(command):
         option = command[j]
         if option.startswith('--'):
-            j += 1
+            j += 2 if option in SHELL_VALUE_OPTIONS else 1
             continue
         if option[:1] not in ('-', '+'):
             return None
