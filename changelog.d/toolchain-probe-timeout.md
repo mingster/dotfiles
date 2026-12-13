@@ -1,0 +1,1 @@
+Fixed: a stalled CLI `--version` probe (copilot, grok and the others) no longer hangs the session start hook. Each probe gets `TOOLCHAIN_PROBE_TIMEOUT_SEC` seconds (default 5) and reports `<tool> unreadable` when it runs past that (#2565).
