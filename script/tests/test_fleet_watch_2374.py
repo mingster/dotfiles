@@ -24,7 +24,7 @@ HEAD = 'a' * 40
 VALID_BRIEF = (
     '## Acceptance\n- [ ] Works\n\n'
     '## Out of scope\nNothing else.\n\n'
-    '## Allowed files\n- script/a.sh\n\n'
+    '## Allowed files\n- src/a.sh\n\n'
     '## Verify\nbash script/checks-local.sh\n\n'
     'Grill approved: owner 2026-12-06\n'
 )
@@ -104,7 +104,7 @@ class BuilderStartsMakeZeroPickCalls(unittest.TestCase):
             **failing_review_pr(70, HEAD),
             'title': 'Wallet balance check',
             'body': 'Closes #70',
-            'files': [{'path': 'script/a.sh'}],
+            'files': [{'path': 'src/a.sh'}],
             'labels': [{'name': 'size:L'}],
         }
         starts = []
@@ -292,7 +292,7 @@ class RefusedCopilotAndGrokNeverLoop(unittest.TestCase):
             'headRefName': 'feat-55',
             'title': 'Script change',
             'body': 'Builder: agent=claude model=sonnet',
-            'files': [{'path': 'script/foo.sh'}],
+            'files': [{'path': 'src/foo.sh'}],
             'labels': [],
             'comments': [{'body': f'Review: PASS head={HEAD} model=gemini-4-neon-high'}],
             'statusCheckRollup': [{'__typename': 'CheckRun', 'name': 'checks', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}],

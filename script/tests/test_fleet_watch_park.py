@@ -26,7 +26,7 @@ BRIEF = (
     '## Acceptance\n'
     '- [ ] prove it\n\n'
     '## Out of scope\n'
-    'other files\n\n## Allowed files\n- script/foo.sh\n\nGrill approved: fixture\n\n'
+    'other files\n\n## Allowed files\n- src/foo.sh\n\nGrill approved: fixture\n\n'
     '## Verify\n'
     'bash script/checks-local.sh\n\n'
     '## Finish\n'
