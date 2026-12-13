@@ -83,11 +83,11 @@ class QueueGroups(unittest.TestCase):
 
     def test_malformed_entries_never_match(self):
         config = {'work_order': {'queue_groups': [
-            'dotfiles', {'repo': 7}, {'title_words': 'rsvp'}, {'title_words': [None, '']}, {'repo': ''},
+            'dotfiles', {'repo': 7}, {'title_words': 'rsvp'}, {'title_words': [None, '']}, {'repo': ''}, {'repo': None}, {'title_words': None},
             {'name': 'rsvp', 'title_words': ['rsvp']},
         ]}}
-        self.assertEqual(fw.issue_queue_group(DOT, {'title': 'fix(rsvp): x'}, config), 5)
-        self.assertEqual(fw.issue_queue_group(DOT, {'title': 'docs'}, config), 6)
+        self.assertEqual(fw.issue_queue_group(DOT, {'title': 'fix(rsvp): x'}, config), 7)
+        self.assertEqual(fw.issue_queue_group(DOT, {'title': 'docs'}, config), 8)
         self.assertEqual(fw.issue_queue_group(DOT, {}, CONFIG), 0)
 
     def test_bare_repo_name_matches_name_only(self):

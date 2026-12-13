@@ -5791,14 +5791,14 @@ def _queue_group_matches(entry, repo, title):
         return False
     want_repo = entry.get('repo')
     words = entry.get('title_words')
-    if want_repo is not None:
+    if 'repo' in entry:
         if not isinstance(want_repo, str) or not want_repo.strip():
             return False
         want = want_repo.strip().lower()
         have = str(repo).lower()
         if have != want and ('/' in want or have.rsplit('/', 1)[-1] != want):
             return False
-    if words is not None:
+    if 'title_words' in entry:
         if not isinstance(words, list):
             return False
         words = [w.strip() for w in words if isinstance(w, str) and w.strip()]
