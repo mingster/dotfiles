@@ -27,7 +27,7 @@
 # code does not change.
 # #2518: a Verify command that runs xcodebuild with the action word test and no -only-testing: argument exits 1.
 # The message names the fix (pass -only-testing:<Target>/<Suite>). xcodebuild build is left alone, and so is a later
-# word test that is not that action.
+# word test that is not that action. A command split with a trailing backslash is joined before the check.
 # #2277 Allowed files and Grill approved. Lines inside ``` fences are skipped for these checks.
 #   1. Kind: the Type line (none means build) and the first line-start "Role:" word (up to a space, "." or ",").
 #      qa-sdet, release-manager and architect-pm are exempt roles. Every kind needs an Allowed files value.
@@ -561,6 +561,10 @@ function harvest_searches(line,    rest, chunk, bare) {
   next
 }
 /^## / {
+  if (sec == "Verify" && xcode_cont != "") {
+    if (xcode_test_unscoped(xcode_cont)) xcode_open = 1
+    xcode_cont = ""
+  }
   if ($0 ~ /^## Acceptance( criteria)?([[:space:]]|$)/) sec = "Acceptance"
   else if ($0 ~ /^## (Out of scope|Non-goals|Scope)([[:space:]]|$)/) sec = "Out of scope"
   else if ($0 ~ /^## Verify([[:space:]]|$)/) sec = "Verify"
@@ -585,10 +589,18 @@ sec == "Verify" && /[^[:space:]]/ {
   if (dotfiles_ok == 1 && $0 ~ /(~|\$HOME|\$[{]HOME[}])\/dotfiles\/script\/checks-local\.sh/) has_verify_cmd = 1
   if ($0 ~ /GitHub Checks are green/) github_green = 1
   if ($0 ~ /(^|[^A-Za-z0-9_-])bun[[:space:]]+test([^A-Za-z0-9_-]|$)/ && $0 !~ /--(isolate|parallel)/) bun_test_plain = 1
-  if (xcode_test_unscoped($0)) xcode_open = 1
+  xline = $0
+  if (xline ~ /\\[[:space:]]*$/) {
+    sub(/\\[[:space:]]*$/, " ", xline)
+    xcode_cont = xcode_cont xline
+  } else {
+    if (xcode_test_unscoped(xcode_cont xline)) xcode_open = 1
+    xcode_cont = ""
+  }
 }
 /^Role: qa-sdet([^[:alnum:]-]|$)/ { qa_sdet = 1 }
 END {
+  if (xcode_cont != "" && xcode_test_unscoped(xcode_cont)) xcode_open = 1
   rc = 0
   nsearch = 0
   for (s in searches) nsearch++

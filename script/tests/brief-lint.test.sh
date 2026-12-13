@@ -1372,6 +1372,12 @@ x2518 $'```bash\nxcodebuild -scheme App test\n```'
 if [ "$x_ec" -eq 1 ] && [ "$x_out" = "$x_msg" ]; then ok; else bad "2518: fenced verify command (ec=$x_ec, out=$x_out)"; fi
 x2518 'xcodebuild -scheme App test && xcodebuild -scheme App test -only-testing:AppTests/MyTests'
 if [ "$x_ec" -eq 1 ] && [ "$x_out" = "$x_msg" ]; then ok; else bad "2518: one unscoped test beside a scoped one (ec=$x_ec, out=$x_out)"; fi
+x2518 $'xcodebuild \\\n-scheme App test'
+if [ "$x_ec" -eq 1 ] && [ "$x_out" = "$x_msg" ]; then ok; else bad "2518: backslash continuation of xcodebuild test (ec=$x_ec, out=$x_out)"; fi
+x2518 $'xcodebuild \\\n-scheme App test \\\n-only-testing:AppTests/MyTests'
+if [ "$x_ec" -eq 0 ] && [ -z "$x_out" ]; then ok; else bad "2518: continued -only-testing passes (ec=$x_ec, out=$x_out)"; fi
+x2518 $'xcodebuild -scheme App build \\\n&& echo test'
+if [ "$x_ec" -eq 0 ] && [ -z "$x_out" ]; then ok; else bad "2518: continued build then the word test passes (ec=$x_ec, out=$x_out)"; fi
 x2518 'xcodebuild -scheme App test -only-testing:AppTests/MyTests'
 if [ "$x_ec" -eq 0 ] && [ -z "$x_out" ]; then ok; else bad "2518: -only-testing after the action passes (ec=$x_ec, out=$x_out)"; fi
 x2518 'xcodebuild test -scheme App -only-testing:AppTests/MyTests'
