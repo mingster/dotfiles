@@ -4,6 +4,8 @@
 # A web/ checkout links web/.env.local only to a host file whose database name is the shared dev database (#2516).
 here=$(cd "$(dirname "$0")" && pwd)
 script="$here/../worktree-setup.sh"
+# shellcheck source=lib/asdf-pin.sh
+. "$here/lib/asdf-pin.sh"
 pass=0 fail=0
 ok() { pass=$((pass + 1)); }
 bad() { fail=$((fail + 1)); echo "FAIL: $1"; }

@@ -756,8 +756,8 @@ if [ "$update_agy" -eq 1 ]; then
     if same_host "$h" "$me"; then out=$(bash -c "$script" 2>&1) || out="__agy_failed__ exit $?"
     else out=$("$run" -o BatchMode=yes -o ConnectTimeout=8 "$h" "$script" 2>&1) || out="__agy_failed__ ssh exit $?"; fi
     case "$out" in
-      *__agy_failed__*) why=$(printf '%s\n' "$out" | sed -n 's/.*__agy_failed__ //p' | tail -1)
-        echo "fleet-toolchain-check: $h the agy CLI update failed: $why"; fail "$h agy update failed: $why"; continue ;;
+      *__agy_failed__*) msg="update failed: $(printf '%s\n' "$out" | sed -n 's/.*__agy_failed__ //p' | tail -1)"
+        echo "fleet-toolchain-check: $h the agy CLI $msg"; fail "$h agy $msg"; continue ;;
       *__agy_updated__*) ;;
       *) continue ;;
     esac

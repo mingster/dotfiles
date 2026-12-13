@@ -3,6 +3,8 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
+# shellcheck source=lib/asdf-pin.sh
+. "$here/lib/asdf-pin.sh"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 cat > "$tmp/gh" <<'F'
@@ -1052,7 +1054,7 @@ chmod +x "$tmp/nops/ps" "$real/bin/agy"
 gate_env() {
   env USAGE_GATE_PRESETS="$real/presets.json" USAGE_GATE_PROJECT_PRESETS="" USAGE_GATE_ORCA=false \
     USAGE_GATE_STATE="$real/state" USAGE_GATE_CONFIG="$real/script/usage-gate.config.json" \
-    USAGE_GATE_BANNER_FILE="$banner" PATH="$tmp/nops:$tmp:$PATH" FAKE="$tmp" "$@"
+    USAGE_GATE_BANNER_FILE="$banner" FLEET_PULL_CONFIG=/nonexistent PATH="$tmp/nops:$tmp:$PATH" FAKE="$tmp" "$@"
 }
 run_real() {
   rm -f "$tmp/posted" "$tmp/agy-calls"
