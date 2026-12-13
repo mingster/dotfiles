@@ -98,6 +98,20 @@ bash ~/dotfiles/script/setup-android-sdk.sh --check
 
 Confirm `emulator -list-avds` lists your AVD.
 
+### Browser host
+
+A host takes browser walks and verifiers only after its browser is proven. On the host (or over ssh from the coordinator):
+
+```bash
+bash ~/dotfiles/script/check-browser-host.sh <url>
+```
+
+It opens the URL headless in a 390x844 window with Google Chrome Dev, then Google Chrome (`--browser <path>` picks another), and prints `PW_CHROME_PATH=<path>` and `ok <screenshot>`. A failure exits 1 and names the reason. Look at the screenshot: an unreachable URL still produces a picture of the browser's error page. It proves the browser runs, not the phone layout: Chrome Dev 161 on macOS lays a headless window out at 500px wide, so the picture is cropped to 390. Do a phone viewport walk with `agent-browser`, or with the project's own Playwright suite and `PW_CHROME_PATH`.
+
+When it passes, add the host to `browser_hosts` in the live fleet config and set `PW_CHROME_PATH` in the host's shell environment to the printed path.
+
+niteking (macOS 13, where Playwright's bundled Chromium is missing) passes with Chrome Dev.
+
 ### Regression shard host
 
 1. Create the host shard runtime config (`runtime.conf` in the local config directory expected by your regression runner) with the shard capacity and browser limits for that machine.
