@@ -96,5 +96,19 @@ class QueueGroups(unittest.TestCase):
         self.assertEqual(fw.issue_queue_group('owner/my-dotfiles', {}, config), 1)
 
 
+class ScanPassOrder(unittest.TestCase):
+    def test_issue_scan_pass_starts_in_group_order(self):
+        import test_fleet_watch_2260 as scan_fixture
+        config = scan_fixture.scan_config('/work/app')
+        config['work_order'] = {'queue_groups': [{'name': 'rsvp-ios', 'title_words': ['rsvp', 'ios']}, {'name': 'rest'}]}
+        issues = [scan_fixture.row(1, body=scan_fixture.FULL, title='feat(inventory): w'),
+                  scan_fixture.row(2, body=scan_fixture.FULL, title='fix(rsvp): x')]
+        _s, _n, bits, starts = scan_fixture.scan(issues, lint=[], config=config)
+        self.assertEqual([b for b in bits if b.startswith('issue_start=')], ['issue_start=2', 'issue_start=1'])
+        self.assertEqual(len(starts), 2)
+        _s, _n, bits, _st = scan_fixture.scan(issues, lint=[])
+        self.assertEqual([b for b in bits if b.startswith('issue_start=')], ['issue_start=1', 'issue_start=2'])
+
+
 if __name__ == '__main__':
     unittest.main()
