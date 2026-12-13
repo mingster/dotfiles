@@ -1,5 +1,6 @@
 """worker-placement.py needs_browser_host (#2345): only a qa-sdet brief's header `Browser: no` lifts the browser rule."""
 import importlib.util
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -363,3 +364,56 @@ class ForcedHostOverload(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class LiveCheckGate(unittest.TestCase):
+    """#2504: a qa-sdet verifier that needs a browser is refused when ship.local.json has no live_check_server entry."""
+
+    REFUSAL = 'no live_check_server config for acme/app in script/ship.local.json'
+
+    def pick(self, brief, servers):
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sensor = tmp_path / 'load.sh'
+            sensor.write_text('#!/usr/bin/env bash\nprintf "host-a cores=8 load=1.0 1.0 1.0\\n"\n')
+            ship_local = tmp_path / 'ship.local.json'
+            ship_local.write_text(json.dumps({'coordinator_ids': ['x'], 'live_check_server': servers}))
+            spec = tmp_path / 'spec.md'
+            spec.write_text(brief)
+            cfg = {
+                'local_host': 'host-a', 'host_caps': {'host-a': 4}, 'host_load_ceilings': {'host-a': 12},
+                'worker_placement': {'order': ['host-a'], 'load_sensor': str(sensor),
+                                     'recent_file': str(tmp_path / 'recent.json'), 'repos': {}},
+            }
+            env = {'WORKER_PLACEMENT_COUNT_WORKERS': '0', 'LIVE_CHECK_CONFIG': str(ship_local)}
+            with mock.patch.dict(os.environ, env):
+                return wp.pick_host(cfg, spec), wp.check_host(cfg, 'host-a', spec)
+
+    VERIFIER = 'Worker role: qa-sdet\nRefs acme/app#7\nSetup: none\n\nVerify the PR.\n'
+
+    def test_a_verifier_with_an_entry_for_its_repo_is_placed(self):
+        for key in ('acme/app', 'app', 'default'):
+            picked, checked = self.pick(self.VERIFIER, {key: {'dir': '~/app', 'start_cmd': 'bun dev'}})
+            self.assertTrue(picked.get('ok'), (key, picked))
+            self.assertTrue(checked.get('ok'), (key, checked))
+
+    def test_a_verifier_without_an_entry_is_refused_with_the_reason(self):
+        for servers in ({}, {'other/repo': {'dir': '~/other'}}):
+            picked, checked = self.pick(self.VERIFIER, servers)
+            self.assertFalse(picked.get('ok'))
+            self.assertEqual(picked.get('reason'), self.REFUSAL)
+            self.assertEqual(wp.format_line(picked), 'worker-placement: refused (%s)' % self.REFUSAL)
+            self.assertFalse(checked.get('ok'))
+            self.assertEqual(checked.get('reason'), self.REFUSAL)
+
+    def test_a_verifier_marked_browser_no_is_placed_without_an_entry(self):
+        picked, _ = self.pick('Worker role: qa-sdet\nRefs acme/app#7\nSetup: none\nBrowser: no\n', {})
+        self.assertTrue(picked.get('ok'), picked)
+
+    def test_a_deploy_without_an_entry_is_still_placed(self):
+        picked, checked = self.pick('Worker role: release-manager\nRefs acme/app#7\n\nDeploy staging.\n', {})
+        self.assertTrue(picked.get('ok'), picked)
+        self.assertTrue(checked.get('ok'), checked)

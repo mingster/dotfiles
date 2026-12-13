@@ -1,0 +1,2 @@
+- worker-placement: a qa-sdet verifier that needs a browser is refused with `no live_check_server config for <repo> in script/ship.local.json` when the coordinator has no live check server for the repo, instead of starting and asking for a dev server that does not exist. Deploys are not affected.
+- fleet-watch: a PR whose only `src/app/` changes are locale files under `src/app/i18n/` now gets `Browser: no`.

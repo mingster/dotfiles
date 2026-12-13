@@ -9775,7 +9775,9 @@ def pr_needs_browser(repo, pr_row):
     check in its body or a comment. An unknown or possibly cut off file list, or an unreadable issue, counts as True."""
     paths = pr_file_paths(pr_row)
     is_ui = _sibling('pr_tier', 'pr-tier.py').is_ui
-    if not paths or len(paths) >= 100 or any(is_ui(path) or _APP_DIR_RE.search(path) for path in paths):
+    # Locale files under src/app/i18n/ hold copy, not a screen; a server only PR with new copy needs no browser (#2504).
+    screen_paths = [path for path in paths if '/src/app/i18n/' not in '/' + path]
+    if not paths or len(paths) >= 100 or any(is_ui(path) or _APP_DIR_RE.search(path) for path in screen_paths):
         return True
     for issue_repo, number in closing_issue_refs(repo, pr_row.get('body')):
         issue = fetch_lint_issue(issue_repo, number)

@@ -229,6 +229,42 @@ def needs_browser_host(spec_path: Path | None) -> bool:
     return not (refs and BROWSER_NO_LINE.search(text[refs.start():].split('\n\n', 1)[0]))
 
 
+REFS_LINE = re.compile(r'^Refs (\S+)#\d+$', re.MULTILINE)
+
+
+def live_check_config_path() -> Path:
+    """The coordinator's script/ship.local.json beside this script, or LIVE_CHECK_CONFIG (same as live-check-server.sh)."""
+    env = os.environ.get('LIVE_CHECK_CONFIG')
+    return Path(expand(env)) if env else Path(__file__).resolve().parent / 'ship.local.json'
+
+
+def live_check_refusal(spec_path: Path | None) -> str | None:
+    """A qa-sdet verifier that needs a browser runs the authenticated phone smoke through live-check-server.sh, which
+    exits 3 without a live_check_server entry for the repo. Refuse that start instead of letting it ask for a dev
+    server that does not exist (#2504). Other roles (deploys, the host config job) are never refused here."""
+    if not needs_browser_host(spec_path):
+        return None
+    text = spec_path.read_text(encoding='utf-8', errors='replace')
+    if ROLE_STAMP.search(text).group(1) != 'qa-sdet':
+        return None
+    refs = REFS_LINE.search(text)
+    repo = refs.group(1) if refs else 'default'
+    path = live_check_config_path()
+    if not path.is_file():
+        return None  # not the coordinator's checkout (CI, a worktree): no config to judge, like a missing fleet config
+    try:
+        servers = json.loads(path.read_text(encoding='utf-8')).get('live_check_server')
+    except (OSError, ValueError, AttributeError):
+        servers = None
+    if isinstance(servers, dict):
+        # Same lookup as live-check-server.sh: a flat entry serves every repo, else owner/repo, repo name, default.
+        if isinstance(servers.get('dir'), str) or isinstance(servers.get('start_cmd'), str):
+            return None
+        if any(isinstance(servers.get(key), dict) and servers[key] for key in (repo, repo.split('/')[-1], 'default')):
+            return None
+    return 'no live_check_server config for %s in script/ship.local.json' % repo
+
+
 def browser_hosts(config: dict) -> set[str] | None:
     """Lowercase browser_hosts of the fleet config, or None when the key is absent (no rule)."""
     hosts = config.get('browser_hosts')
@@ -794,6 +830,9 @@ def _pick_host(
     if not order:
         return {'ok': False, 'reason': 'no worker_placement order or host_caps in fleet config'}
     hosts = eligible_hosts(order, config, kind, roles)
+    live_check = live_check_refusal(spec_path)
+    if live_check:
+        return {'ok': False, 'reason': live_check}
     browser = browser_hosts(config) if needs_browser_host(spec_path) else None
     if browser is not None:
         hosts = [h for h in hosts if h.lower() in browser]
@@ -993,6 +1032,9 @@ def check_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
 def judge_host(config: dict, host: str, spec_path: Path | None, repo_selector: str | None,
                coordinator: bool, repo_path: str | None) -> dict:
     """Same load rule as pick_host, without the twice the limit mark."""
+    live_check = live_check_refusal(spec_path)
+    if live_check:
+        return {'ok': False, 'host': host, 'reason': live_check}
     browser = browser_hosts(config) if needs_browser_host(spec_path) else None
     if browser is not None and host.lower() not in browser:
         return {'ok': False, 'host': host, 'reason': 'not listed under browser_hosts, a browser test gate cannot run there'}
