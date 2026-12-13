@@ -4,21 +4,19 @@ Tiers, worker flags, launch and supervision, fallback, and the commit, push and 
 
 ## Provider chains
 
-Task-fit routing (#2372, #2398, #2439, #2509). Each start takes the first allowed entry of its chain; `usage-gate.py pick` enforces it and `~/.orca/presets.json` matches it.
+Task-fit routing (#2372, #2398, #2439, #2509). Each start takes the first allowed entry of its chain; `usage-gate.py pick` enforces it and `~/.orca/presets.json` matches it. Keep bare role names in the first cell (`agent-team.sh` reads them for project pins).
 
-| Start | Chain |
+| Role | Chain |
 | --- | --- |
-| Bounded non-sensitive builder (`--bounded`: `size:S`, `fullstack-dev-small`, docs, unit tests, single-domain CRUD with clear Allowed files) | Grok `grok-4.7` when a `grok_hosts` slot is free, then Claude, then Antigravity |
-| Broad non-sensitive `fullstack-dev` (features and UI, no `--bounded`) | Claude Opus (`--agent claude --model opus --effort medium`), then Antigravity `gemini-4-neon-medium`, then Grok `grok-4.7` with a free `grok_hosts` slot, then queue |
-| Sensitive `fullstack-dev` (`--sensitive`: payments, wallet, ledger, sign-in and permissions, schema changes, Traditional Chinese UI, or two Antigravity failures; preset `fullstack-dev-sensitive`) | Claude Opus high (`--agent claude --model opus --effort high`), then Antigravity `gemini-4-neon-high`, never Grok |
+| fullstack-dev | Bounded non-sensitive (`--bounded`: `size:S`, `fullstack-dev-small`, docs, unit tests, single-domain CRUD with clear Allowed files): Grok `grok-4.7` when a `grok_hosts` slot is free, then Claude, then Antigravity. Broad non-sensitive (features and UI): Claude Opus (`--agent claude --model opus --effort medium`), then Antigravity `gemini-4-neon-medium`, then Grok `grok-4.7` with a free `grok_hosts` slot, then queue. Sensitive (`--sensitive`: payments, wallet, ledger, sign-in and permissions, schema changes, Traditional Chinese UI, or two Antigravity failures; preset `fullstack-dev-sensitive`): Claude Opus high (`--agent claude --model opus --effort high`), then Antigravity `gemini-4-neon-high`, never Grok. Strong or `size:L` (`--tier strong`, below): Claude Fable high, then Opus high, then Antigravity `gemini-4-neon-high`, never Grok |
 | Light without `--bounded` | Claude Haiku (`--agent claude --model haiku`), then Antigravity `gemini-3.8-flash-medium`, nothing after |
-| Strong or `size:L` (`--tier strong`, below) | Claude Fable high, then Opus high, then Antigravity `gemini-4-neon-high`, never Grok |
-| `elon` (owner 2026-12-04, #2357) | Antigravity `gemini-4-neon-high`, then Claude Fable medium, then Opus medium, never Grok or Copilot |
-| `architect-pm`, `secops-finops` | Claude, then Antigravity, never Grok or Copilot |
-| `qa-sdet` and `reviewer` (`pr-review.sh`) | The verifier table below |
+| elon | Antigravity `gemini-4-neon-high`, then Claude Fable medium, then Opus medium, never Grok or Copilot (#2357) |
+| architect-pm | Claude, then Antigravity, never Grok or Copilot |
+| secops-finops | Claude, then Antigravity, never Grok or Copilot |
+| qa-sdet | The verifier table below (also `reviewer`, `pr-review.sh`) |
 | Every other role | Claude, then Antigravity, then Grok `grok-4.7` (`release-manager` host SSH stays on Claude) |
 
-`--sensitive` and Strong units ignore `--bounded`. Complex debugging takes Claude (`fullstack-dev-debug`). A builder takes Antigravity only when Claude is blocked. A grill, root cause or audit worker passes `--avoid-family <coordinator family>` (`--avoid-family gemini` while `elon` is on Neon). Host caps alone decide how many run; extra batches queue. Antigravity runs without the Claude hooks and `settings.json` deny list: the `AGENTS.md` strike rule guards it.
+`--sensitive` and Strong units ignore `--bounded`. Complex debugging takes Claude (`fullstack-dev-debug`). A builder takes Antigravity only when Claude is blocked. A grill, root cause or audit worker passes `--avoid-family <coordinator family>` (`--avoid-family gemini` while `elon` is on Neon). Host caps alone decide how many run. Antigravity runs without the Claude hooks and `settings.json` deny list: the `AGENTS.md` strike rule guards it.
 
 Grok (`--agent grok --model grok-4.7`) has no usage API: its gate is at most 2 live grok workers per host (`GROK_MAX_LIVE`, #2539, a bounded builder and a verifier together), read from Orca worker state. `worker-startup.sh --agent grok --on <environment>` starts only on a `grok_hosts` host. When every allowed provider is blocked, `usage-gate.py pick` reports a queue result (`queue: true` in `--json`, exit 3) and the batch waits for the earliest reset.
 
