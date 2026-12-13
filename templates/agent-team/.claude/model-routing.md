@@ -9,7 +9,7 @@ Task-fit routing (#2372, #2398, #2439, #2509). Each start takes the first allowe
 | Role | Chain |
 | --- | --- |
 | fullstack-dev | Bounded non-sensitive (`--bounded`: `size:S`, `fullstack-dev-small`, docs, unit tests, single-domain CRUD with clear Allowed files): Grok `grok-4.7` when a `grok_hosts` slot is free, then Claude, then Antigravity. Broad non-sensitive (features and UI): Claude Opus (`--agent claude --model opus --effort medium`), then Antigravity `gemini-4-neon-medium`, then Grok `grok-4.7` with a free `grok_hosts` slot, then queue. Sensitive (`--sensitive`: payments, wallet, ledger, sign-in and permissions, schema changes, Traditional Chinese UI, or two Antigravity failures; preset `fullstack-dev-sensitive`): Claude Opus high (`--agent claude --model opus --effort high`), then Antigravity `gemini-4-neon-high`, never Grok. Strong or `size:L` (`--tier strong`, below): Claude Fable high, then Opus high, then Antigravity `gemini-4-neon-high`, never Grok |
-| Light without `--bounded` | Claude Haiku (`--agent claude --model haiku`), then Antigravity `gemini-3.8-flash-medium`, nothing after |
+| Light | With `--bounded`: Grok `grok-4.7` when a slot is free, then Claude Haiku (`--agent claude --model haiku`), then Antigravity `gemini-3.8-flash-medium`. Without: Haiku, then Flash |
 | elon | Antigravity `gemini-4-neon-high`, then Claude Fable medium, then Opus medium, never Grok or Copilot (#2357) |
 | architect-pm | Claude, then Antigravity, never Grok or Copilot |
 | secops-finops | Claude, then Antigravity, never Grok or Copilot |
@@ -54,13 +54,13 @@ Claude model by size (#2499; lanes in `team.md`, Size lanes): `size:L` Fable, th
 
 ## Different family review
 
-qa-sdet picks with `usage-gate.py pick --role qa-sdet --avoid-family <author family>` (within caps; blocked cases in the verifier table). Fable, Opus and Sonnet are one family; never the same agent and model.
+qa-sdet picks with `usage-gate.py pick --role qa-sdet --avoid-family <author family>` (blocked cases: verifier table). Fable, Opus and Sonnet are one family; never the same agent and model.
 
 Extra Strong / Claude Fable cross review (Opus when Fable built the PR) only for money transactions (payments, wallet movements, ledger postings) or on an explicit coordinator or user request for that issue, recorded with its reason on the issue or PR. Auth, schema, tenant isolation, gate scripts, diff size, uncertainty and a model fallback do not require it, nor does ordinary QA need Fable. Independent QA and exact-head Checks stay required; when both pass, the lead proceeds.
 
 ## Worker flags by provider
 
-Pass these on every `worker-start` (ids checked 2026-10-25 with `claude --help` and `agy models`; re-check on drift). Antigravity also runs on remote hosts (`--on <host>`); a signed out agy host gets Claude.
+Pass these on every `worker-start` (ids from `claude --help` and `agy models`; re-check on drift). Antigravity also runs on remote hosts (`--on <host>`); a signed out agy host gets Claude.
 
 | Tier | Claude | Antigravity |
 | --- | --- | --- |

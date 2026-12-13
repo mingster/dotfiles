@@ -41,7 +41,7 @@ architect-pm sizes at triage (limits: `~/dotfiles/docs/agents/labels.md`; models
 | Size | Build | Merge |
 | --- | --- | --- |
 | `size:S` | One builder, Light, `--bounded` | Review PASS and green Checks, no Verdict (#2259) |
-| `size:M` or none | One builder, `--tier medium` | Verdict, except a dotfiles PR with no protected path (#2361) or a pure backend PR with a Strong cross-family Review PASS (#2525): Review PASS and green Checks |
+| `size:M` or none | One builder: `size:M` passes `--tier medium`, an unlabeled issue takes the role preset | Verdict, except a dotfiles PR with no protected path (#2361) or a pure backend PR with a Strong cross-family Review PASS (#2525): Review PASS and green Checks |
 | `size:L` | architect-pm first splits it into non-overlapping S or M child issues; `worker-startup.sh` refuses a builder start unless `--allow-large REASON` (#2434), which builds on the Strong tier | Verdict with Strong review (`pr-review.sh`) |
 
 qa-sdet never repeats lint, typecheck or static tests `head-checks.sh` passed at the head; it checks what Checks cannot: the live 390x844 phone check on UI diffs, the real database or script run, and each Acceptance item (`~/dotfiles/templates/agent-team/docs/agents/qa-sdet-execution.md`).
