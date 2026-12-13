@@ -39,6 +39,16 @@ case "$*" in
   "repo list"*) printf '{"result":{"repos":[{"id":"repo_1","path":"%s"}]}}' "$WT_PATH"; exit 0 ;;
   "terminal close"*) printf '{"result":{}}'; exit 0 ;;
   "orchestration worker-start"*)
+    if [ -n "${START_HOLD:-}" ]; then
+      mkdir -p "$START_HOLD"
+      : > "$START_HOLD/entered"
+      _i=0
+      while [ ! -f "$START_HOLD/release" ]; do
+        _i=$((_i + 1))
+        [ "$_i" -le 4000 ] || { echo "start hold timed out" >&2; exit 1; }
+        sleep 0.05
+      done
+    fi
     sleep "${START_SLEEP:-0}"
     [ "${START_FAIL:-0}" != 1 ] || { echo "boom" >&2; exit 1; }
     printf '{"result":{"dispatchId":"ctx_w","terminal":{"handle":"term_w"}}}'; exit 0 ;;
@@ -140,10 +150,24 @@ check "live fresh lock: no worker-start" "$(starts)" 0
 rm -rf "$locks/$key"
 
 # 5b. Several starts racing to reap one stale lock: exactly one wins, the rest are refused.
+# The winner stays inside worker-start until four refusals are on disk, so a slow starter cannot arrive after the lock is gone.
 : >"$tmp/orca.log"
 mkdir "$locks/$key"; printf '%s\n' "$dead" >"$locks/$key/pid"
+hold=$tmp/reap-hold
+rm -rf "$hold"; mkdir "$hold"
 pids=()
-for n in 1 2 3 4 5; do START_SLEEP=3 start "r$n" & pids+=($!); done
+for n in 1 2 3 4 5; do START_HOLD=$hold start "r$n" & pids+=($!); done
+_i=0
+while [ "$_i" -lt 1200 ]; do
+  _i=$((_i + 1))
+  _ref=0
+  for n in 1 2 3 4 5; do
+    grep -q 'startup lock already held' "$tmp/r$n.out" 2>/dev/null && _ref=$((_ref + 1))
+  done
+  [ -f "$hold/entered" ] && [ "$_ref" -ge 4 ] && break
+  sleep 0.05
+done
+: >"$hold/release"
 ok=0; refused=0
 for p in "${pids[@]}"; do wait "$p"; rc=$?; [ "$rc" -ne 0 ] || ok=$((ok + 1)); [ "$rc" -ne 2 ] || refused=$((refused + 1)); done
 check "reap race: one start wins" "$ok" 1

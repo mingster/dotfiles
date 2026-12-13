@@ -1,0 +1,1 @@
+The node_modules store test and the worker startup lock test wait until the other side is blocked on the lock, instead of sleeping a fixed time. A slow runner under CI load can no longer miss that overlap and force a script test rerun (#2568).
