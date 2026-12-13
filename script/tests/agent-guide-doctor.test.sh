@@ -34,7 +34,7 @@ light=$(grep '^| Light | With `--bounded`' "$mr")
 if grep -qF 'grok-4.7' <<<"$light" && grep -qF 'haiku' <<<"$light" && grep -qF 'gemini-3.8-flash-medium' <<<"$light"; then
   ok "bounded Light chain is Grok, Haiku, Flash"
 else bad "bounded Light chain lost an entry"; fi
-intent=$(grep '^\| \*\*Owner approval at intent:\*\*' "$tm")
+intent=$(grep '^| \*\*Owner approval at intent:\*\*' "$tm")
 phrase='live-store or customer actions with money, legal, privacy, or irreversible effects'
 if grep -qF "$phrase" <<<"$intent"; then
   ok "owner approval keeps the live-store money, legal, privacy, or irreversible exception"
