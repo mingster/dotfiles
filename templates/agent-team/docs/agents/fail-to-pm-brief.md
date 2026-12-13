@@ -10,7 +10,7 @@ Review and Verdict comments at that head:
 {links}
 
 ## Task
-1. Read every FAIL above, and the issue, the PR diff and its earlier FAILs.
+1. Read every FAIL above, and the issue, the PR diff and its earlier FAILs. The PR's live builder may already have the FAIL and push a new head: plan from the current head.
 2. Decide rework (fix on this PR) or replace (close it and build again), and say why in one line.
 3. Write a `## Fix round` section into issue #{issue}: the defects, a fail-first test for each, and `Allowed files`.
 4. Label issue #{issue} `ready-for-agent`.

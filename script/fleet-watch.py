@@ -12352,6 +12352,7 @@ def _issue_scan_pass(
                 builder = live_builder_for_pr(
                     [w for w in workers or [] if isinstance(w, dict)
                      and (w.get('_repo') or repo_for_worker(w, config)) == repo], pr_row)
+                mailed = False
                 if builder is not None and worker_terminal_handle(builder):
                     if not fail_mailed.get(head):
                         text = 'Review FAIL at head %s. Fix it on this PR, push, and rerun the review:\n%s' % (
@@ -12360,13 +12361,13 @@ def _issue_scan_pass(
                             fail_mailed[head] = True
                             if persist_state:
                                 persist_state()
-                mailed = bool(fail_mailed.get(head))
+                    mailed = bool(fail_mailed.get(head))
                 if mailed:
                     log_bits.append('rework_fail_builder=%d' % pr_num)
                 # A FAIL goes to architect-pm for redesign first, never to an automatic builder (#1209).
                 # fleet-watch starts that PM itself, once per head (#2506), a mailed builder or not. A pass-budget
                 # hold is not recorded, so a later pass can still start it, and this pass keeps the digest line.
-                # A mailed builder already holds the FAIL, so only a started PM adds a line then.
+                # A mailed builder already holds a FAIL no PM was due for (skipped, or no closing issue), so no line then.
                 if not fail_noted.get(head):
                     if explicit_off:
                         can_start = 'issue scan drained'
@@ -12380,7 +12381,8 @@ def _issue_scan_pass(
                         can_start = True
                     line, started = start_fail_pm(
                         config, repo, pr_row, workers, start_worker, pick_fn=pick_fn, can_start=can_start)
-                    if started or not mailed:
+                    if not (mailed and not started and (fail_pm_skip_reason(pr_row)
+                                                         or not _CLOSING_REF.findall(pr_row.get('body') or ''))):
                         notices.append(line)
                     if not str(line).endswith('(not started: pass budget)'):
                         fail_noted[head] = True

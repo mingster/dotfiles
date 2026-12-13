@@ -202,6 +202,20 @@ class LiveBuilder(unittest.TestCase):
             self.assertIn('rework_fail_builder=9', bits, name)
             self.assertFalse(any('architect-pm started' in n for n in notices), (name, notices))
 
+    def test_refused_pm_start_beside_a_mailed_builder_keeps_the_digest_line(self):
+        starts, notices, _b, _st = run_pass([open_pr([fail()])], workers=[live_builder()], mails=[],
+                                            start=lambda _c: fw.BabysitStartResult(1, 'timed out after 180s'))
+        self.assertEqual(len(starts), 1)
+        self.assertTrue(any(n.startswith('FAIL: send to architect-pm') and 'timed out after 180s' in n
+                            for n in notices), notices)
+
+    def test_builder_mailed_earlier_and_gone_gets_the_digest(self):
+        state = {'issue_scan_backlog_sweep_at': 1, 'issue_scan_fail_mailed': {REPO: {HEAD: True}}}
+        _s, notices, bits, _st = run_pass([open_pr([fail()], body='')], state=state)
+        self.assertNotIn('rework_fail_builder=9', bits)
+        self.assertIn('rework_fail_digest=9', bits)
+        self.assertTrue(any(n.startswith('FAIL: send to architect-pm') for n in notices), notices)
+
     def test_needs_redesign_starts_no_pm_with_a_live_builder(self):
         mails = []
         starts, notices, _b, _st = run_pass([open_pr([fail()], labels=('needs-redesign',))],
