@@ -89,14 +89,16 @@ cat > "$tmp/bin/git" <<'F'
 if [ "$1" = "patch-id" ] && [ "${2:-}" = "--verbatim" ]; then cat >/dev/null; echo "bbbb 0000"; exit 0; fi
 exec /usr/bin/git "$@"
 F
-# Gate: claude first; after a claude timeout (--avoid-provider claude) cursor; after cursor times out too, claude again.
+# Gate (pick --json, #2534): claude first; after a claude timeout (--failed claude:sonnet) cursor; after cursor times
+# out too, claude again, a pair that already failed.
 cat > "$tmp/gate" <<'F'
 #!/usr/bin/env bash
 echo "$*" >> "$FAKE/gate-calls"
+say() { printf '{"selected": {"provider": "%s", "model": "%s", "cli_args": ["--model", "%s"]}}\n' "$1" "$2" "$2"; }
 case "$*" in
-  *"--avoid-provider cursor"*) echo "--agent claude --model sonnet" ;;
-  *"--avoid-provider claude"*) echo "--agent cursor --model composer-test" ;;
-  *) echo "--agent claude --model sonnet" ;;
+  *"--failed cursor:composer-test"*) say claude sonnet ;;
+  *"--failed claude:sonnet"*) say cursor composer-test ;;
+  *) say claude sonnet ;;
 esac
 F
 # claude sleeps (a slow reviewer with a child process) unless FAKE_CLAUDE_FAST is set.
@@ -138,7 +140,7 @@ orphans() {
 run || { cat "$tmp/out"; fail "timeout falls back and exits 0"; }
 grep -q "wall timeout" "$tmp/out" || fail "the timeout is logged"
 grep -q "falling back" "$tmp/out" || fail "the fallback is logged"
-grep -q -- '--avoid-provider claude' "$tmp/gate-calls" || fail "the re-pick skips the timed-out provider"
+grep -q -- '--failed claude:sonnet' "$tmp/gate-calls" || fail "the re-pick marks the timed-out pair --failed"
 [ -s "$tmp/agent-calls" ] || fail "the fallback reviewer ran"
 grep -qE "^Review: PASS head=$sha model=composer-test" "$tmp/posted" || fail "the fallback review is posted with its model"
 [ -s "$tmp/sleep-pids" ] || fail "the slow reviewer started its child"

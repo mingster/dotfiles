@@ -120,7 +120,7 @@ cp "$root/script/pr-review.sh" "$root/script/pr-body-gate.py" "$root/script/chec
   "$root/script/review-prompt.txt" "$root/script/usage-gate.py" "$real/script/"
 cp "$root/script/lib/money-paths.sh" "$real/script/lib/"
 jq 'del(.pauses)' "$root/script/usage-gate.config.json" > "$real/script/usage-gate.config.json"
-echo '{"roles":{"reviewer":{"chain":[{"provider":"claude","model":"sonnet","effort":"medium"},{"provider":"grok","model":"grok-4.7"}]}}}' > "$real/presets.json"
+echo '{"roles":{"reviewer":{"chain":[{"provider":"claude","model":"sonnet","effort":"medium"},{"provider":"grok","model":"grok-4.7"}]},"reviewer_strong":{"chain":[{"provider":"claude","model":"fable","effort":"high"},{"provider":"claude","model":"opus","effort":"high"},{"provider":"grok","model":"grok-4.7"}]}}}' > "$real/presets.json"
 printf '#!/usr/bin/env bash\n' > "$tmp/nops/ps"; chmod +x "$tmp/nops/ps"
 cat > "$tmp/orca" <<'F'
 #!/usr/bin/env bash
