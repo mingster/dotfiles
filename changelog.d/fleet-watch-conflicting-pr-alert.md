@@ -1,0 +1,1 @@
+fleet-watch emits one `CONFLICTING:` digest line when an open PR is `mergeable` CONFLICTING or `mergeStateStatus` DIRTY, once per head SHA, and mails each live builder on that PR's issue once for that head so a conflicting PR does not sit waiting on Checks that will not run.
