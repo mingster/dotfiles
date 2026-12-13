@@ -39,40 +39,50 @@ wait_s=${ORCA_REPLY_DELIVERY_SECONDS:-60}
 poll_s=${ORCA_REPLY_POLL_SECONDS:-5}
 
 # The recipient's rows from the newest page; when it has none, from the pages of active workers (all pages is ~40 calls).
-match() {
-  jq -c --arg t "$to" '($t | sub("^dispatch:"; "")) as $d
-    | [.result.workers[]? | select(.terminal == $t or .dispatchId == $d)]' 2> /dev/null || echo '[]'
+# A row is settled when its dispatch ended or its terminal was released.
+settled_row='def settled: .terminalState == "released" or ((.state // "") | IN("succeeded", "failed", "stopped", "abandoned", "rejected"));'
+
+# Sets rows (the recipient's, unsettled first) and adds to hosts, from one server's list: this one, or --on <host>.
+# Reads the newest page; when the recipient is not on it, the pages of active workers (all pages is ~40 calls).
+rows='[]' hosts=""
+find_rows() {
+  local page next cursor="" filter=()
+  while :; do
+    page=$(bounded "$orca_cli" orchestration worker-list --json --limit 100 "$@" ${filter[@]+"${filter[@]}"} ${cursor:+--cursor "$cursor"} 2> /dev/null || true)
+    hosts+=" $(jq -r '[.result.workers[]?.host // empty | select(. != "local")] | unique | join(" ")' <<<"$page" 2> /dev/null || true)"
+    rows=$(jq -c --arg t "$to" "$settled_row"'($t | sub("^dispatch:"; "")) as $d
+      | [.result.workers[]? | select(.terminal == $t or .dispatchId == $d)] | sort_by(settled)' <<<"$page" 2> /dev/null || true)
+    rows=${rows:-[]}
+    [ "$rows" = '[]' ] || return 0
+    next=$(jq -r '.result.nextCursor // empty' <<<"$page" 2> /dev/null || true)
+    [ -n "$next" ] && [ "$next" != "$cursor" ] || return 0
+    if [ "${#filter[@]}" = 0 ]; then filter=(--terminal-state active) cursor=""
+    else cursor=$next
+    fi
+  done
 }
-rows='[]' cursor="" filter=() newest=""
-while :; do
-  page=$(bounded "$orca_cli" orchestration worker-list --json --limit 100 ${filter[@]+"${filter[@]}"} ${cursor:+--cursor "$cursor"} 2> /dev/null || true)
-  [ -n "$newest" ] || newest=$page
-  rows=$(match <<<"$page")
-  [ "${rows:-[]}" = '[]' ] || break
-  next=$(jq -r '.result.nextCursor // empty' <<<"$page" 2> /dev/null || true)
-  if [ "${#filter[@]}" = 0 ]; then filter=(--terminal-state active) cursor=""
-  elif [ -n "$next" ] && [ "$next" != "$cursor" ]; then cursor=$next
-  else break
-  fi
-done
-# A paired server's workers are listed here without a terminal handle, so ask each server for its own list.
-if [ "${rows:-[]}" = '[]' ] && [[ $to == term_* ]]; then
-  for h in $(jq -r '[.result.workers[]?.host // empty | select(. != "local")] | unique[]' <<<"$newest" 2> /dev/null || true); do
-    rows=$(bounded "$orca_cli" orchestration worker-list --json --limit 100 --on "$h" 2> /dev/null | match | jq -c --arg h "$h" 'map(.host = $h)' || true)
-    [ "${rows:-[]}" = '[]' ] || break
+
+find_rows
+# A paired server's workers are listed here without a terminal handle and only near the top,
+# so ask each server seen for its own list.
+on_host=""
+if [ "$rows" = '[]' ]; then
+  for h in $(tr ' ' '\n' <<<"$hosts" | sort -u); do
+    find_rows --on "$h"
+    [ "$rows" = '[]' ] || { on_host=$h; break; }
   done
 fi
 
 # Mail to a settled or released dispatch makes Orca open a "New messages" follow-up on a dead terminal (#1221).
 # Fails open when the worker list cannot be read.
-settled=$(jq -r 'if length > 0 and all(.terminalState == "released" or ((.state // "") | IN("succeeded", "failed", "stopped", "abandoned", "rejected"))) then "settled" else "" end' <<<"$rows" 2> /dev/null || true)
+settled=$(jq -r "$settled_row"'if length > 0 and all(settled) then "settled" else "" end' <<<"$rows" 2> /dev/null || true)
 if [ "$settled" = settled ]; then
   echo "orca-reply: refusing, $to belongs to a settled or released dispatch. Start a fresh dispatch instead of mailing it." >&2
   exit 2
 fi
 
 # A remote worker's handle belongs to its own server, so a local send can only queue (#2502). Unknown means local.
-host=$(jq -r '.[0].host // empty' <<<"$rows" 2> /dev/null || true)
+host=${on_host:-$(jq -r '.[0].host // empty' <<<"$rows" 2> /dev/null || true)}
 on=() renv=()
 if [ -n "$host" ] && [ "$host" != local ]; then on=(--on "$host") renv=(--environment "$host"); fi
 # Mail to a worker is stored under its dispatch, not its terminal handle.

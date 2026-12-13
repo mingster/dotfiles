@@ -25,6 +25,7 @@ case "$1 $2" in
   "terminal send") sleep "${FAKE_NUDGE_SLEEP:-0}"; [ -z "${FAKE_SEND_FAIL:-}" ] || exit 1 ;;
   "orchestration worker-list")
     case "$*" in
+      *"--on peer1"*--terminal-state*) echo "${FAKE_WORKERS_PEER_ACTIVE:-}"; exit 0 ;;
       *"--on peer1"*) echo "${FAKE_WORKERS_PEER:-}"; exit 0 ;;
       *--cursor*) echo "${FAKE_WORKERS_CURSOR:-}"; exit 0 ;;
       *--terminal-state*) echo "${FAKE_WORKERS_ACTIVE:-}"; exit 0 ;;
@@ -167,6 +168,21 @@ line "orchestration worker-list --json --limit 100 --terminal-state active --cur
 line "orchestration inbox --terminal dispatch:ctx_p --limit 500 --full --json" && ok || bad "row found behind the cursor"
 FAKE_WORKERS=$first FAKE_WORKERS_ACTIVE=$empty FAKE_WORKERS_CURSOR=$empty run --to term_p --id msg_1 --body hi
 rc_is 0 && [ "$(grep -c worker-list "$ORCA_LOG")" = 3 ] && ok || bad "a repeated cursor ends the paging"
+
+FAKE_WORKERS=$rows FAKE_REPLY_CONFLICT=1 run --to term_m --id msg_7 --body hi
+line "orchestration send --to term_m --thread-id msg_7 --subject Re: Question --body hi --json --on peer1" && ok || bad "remote conflict resend arguments"
+remote_reply() { line "orchestration reply --id msg_1 --body hi --json --on peer1"; }
+other='{"ok":true,"result":{"nextCursor":"c0","workers":[{"state":"ready","terminal":"term_x","dispatchId":"ctx_x","host":"local"}]}}'
+FAKE_WORKERS=$other FAKE_WORKERS_ACTIVE=$rows run --to term_m --id msg_1 --body hi
+remote_reply && ok || bad "a server first seen past page 1 is asked"
+FAKE_WORKERS=$rows FAKE_WORKERS_PEER=$other FAKE_WORKERS_PEER_ACTIVE='{"ok":true,"result":{"workers":[{"state":"ready","terminal":"term_m","dispatchId":"ctx_m","host":"local"}]}}' run --to term_m --id msg_1 --body hi
+remote_reply && ok || bad "the server's own list is paged"
+for target in dispatch:ctx_m ctx_m; do
+  FAKE_WORKERS='{"ok":true,"result":{"workers":[{"state":"ready","dispatchId":"ctx_y","host":"peer1"}]}}' run --to "$target" --id msg_1 --body hi
+  remote_reply && ok || bad "older remote $target is found on its server"
+done
+FAKE_WORKERS='{"ok":true,"result":{"workers":[{"state":"succeeded","terminal":"term_a","dispatchId":"ctx_old","host":"local","terminalState":"released"},{"state":"ready","terminal":"term_a","dispatchId":"ctx_new","host":"local","terminalState":"active"}]}}' run --to term_a --id msg_1 --body hi
+line "orchestration inbox --terminal dispatch:ctx_new --limit 500 --full --json" && ok || bad "the unsettled row wins over a settled one"
 
 # 15. only delivery seen before the deadline counts
 FAKE_ROW='"delivered_at":null,"read":0' ORCA_REPLY_DELIVERY_SECONDS=1 run --to term_a --id msg_1 --body hi
