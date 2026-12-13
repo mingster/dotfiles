@@ -19,8 +19,8 @@ use_test_git_identity "$tmp"
 export NODE_MODULES_STORE="$tmp/store" BUN_LOG="$tmp/bun.log" PATH="$tmp/bin:$PATH"
 store=$NODE_MODULES_STORE
 mkdir "$tmp/bin"
-# The fake bun: install writes a package (slowly when BUN_SLOW is set, running BUN_DURING when set) or fails with INSTALL_EXIT; add writes into
-# node_modules like a real add, so a read only entry makes it fail.
+# The fake bun: install writes a package (held at BUN_HOLD until that directory's release file appears, running
+# BUN_DURING when set) or fails with INSTALL_EXIT; add writes into node_modules like a real add, so a read only entry makes it fail.
 cat > "$tmp/bin/bun" <<'STUB'
 #!/bin/sh
 case "$1" in
@@ -28,7 +28,16 @@ case "$1" in
     echo "install $PWD" >> "$BUN_LOG"
     [ -z "${INSTALL_EXIT:-}" ] || { echo "error: fake install failed"; exit "$INSTALL_EXIT"; }
     mkdir -p node_modules/pkg node_modules/.cache
-    [ -z "${BUN_SLOW:-}" ] || sleep "$BUN_SLOW"
+    if [ -n "${BUN_HOLD:-}" ]; then
+      mkdir -p "$BUN_HOLD"
+      echo held > "$BUN_HOLD/ready"
+      _i=0
+      while [ ! -f "$BUN_HOLD/release" ]; do
+        _i=$((_i + 1))
+        [ "$_i" -le 4000 ] || exit 1
+        sleep 0.05
+      done
+    fi
     [ -z "${BUN_DURING:-}" ] || sh -c "$BUN_DURING"
     cp bun.lock node_modules/pkg/index.js ;;
   add)
@@ -113,21 +122,46 @@ grep -q 'fake install failed' "$tmp/t5.err" && ok || bad "T5 the install error i
 [ -z "$(find "$store" -maxdepth 2 -name '.tmp-*' -o -maxdepth 2 -name '.lock-*')" ] && ok || bad "T5 no temp folder or lock left"
 
 # T4: two setups for one key at once build once, both link, and the entry is never visible half built.
+# The build holds inside bun until the other setup sleeps on the live lock, so a slow start cannot miss the overlap.
 g "$tmp/repo" worktree add -q --detach "$tmp/wt4a"
 g "$tmp/repo" worktree add -q --detach "$tmp/wt4b"
 echo lock4 > "$tmp/wt4a/web/bun.lock"; echo lock4 > "$tmp/wt4b/web/bun.lock"
 key4=$(nm_store_key "$tmp/wt4a/web")
 n=$(installs)
+hold=$tmp/t4hold
+mkdir "$hold"
 : > "$tmp/t4.half"
-( for _ in $(seq 1 60); do
+sleep() {
+  if [ -d "$store/repo-web/.lock-$key4" ] && [ ! -d "$store/repo-web/$key4/node_modules" ]; then
+    sh -c 'echo $PPID' >> "$hold/waiting"
+  fi
+  command sleep "$@"
+}
+( _w=0
+  while [ ! -f "$hold/a.rc" ] || [ ! -f "$hold/b.rc" ]; do
     if [ -d "$store/repo-web/$key4" ] && [ ! -f "$store/repo-web/$key4/node_modules/pkg/index.js" ]; then echo half >> "$tmp/t4.half"; fi
+    _w=$((_w + 1))
+    [ "$_w" -le 2400 ] || break
     sleep 0.05
   done ) & watcher=$!
-BUN_SLOW=1 nm_store_link "$tmp/wt4a/web" 2>/dev/null & pa=$!
-BUN_SLOW=1 nm_store_link "$tmp/wt4b/web" 2>/dev/null; rb=$?
-wait "$pa"; ra=$?
-wait "$watcher"
+( sh -c 'echo $PPID' > "$hold/a.pid"; BUN_HOLD=$hold nm_store_link "$tmp/wt4a/web" >/dev/null 2>&1; echo $? > "$hold/a.rc" ) & pa=$!
+( sh -c 'echo $PPID' > "$hold/b.pid"; BUN_HOLD=$hold nm_store_link "$tmp/wt4b/web" >/dev/null 2>&1; echo $? > "$hold/b.rc" ) & pb=$!
+synced=0
+_i=0
+while [ "$_i" -lt 1200 ]; do
+  _i=$((_i + 1))
+  if [ ! -s "$hold/a.pid" ] || [ ! -s "$hold/b.pid" ] || [ ! -s "$hold/ready" ]; then sleep 0.05; continue; fi
+  [ "$(installs)" = $((n + 1)) ] || break
+  ap=$(cat "$hold/a.pid"); bp=$(cat "$hold/b.pid")
+  if grep -qxF "$ap" "$hold/waiting" 2>/dev/null || grep -qxF "$bp" "$hold/waiting" 2>/dev/null; then synced=1; break; fi
+  sleep 0.05
+done
+: > "$hold/release"
+wait "$pa" "$pb" "$watcher"
+unset -f sleep
+ra=$(cat "$hold/a.rc" 2>/dev/null || echo missing); rb=$(cat "$hold/b.rc" 2>/dev/null || echo missing)
 [ "$ra" = 0 ] && [ "$rb" = 0 ] && ok || bad "T4 both setups exit 0 ($ra $rb)"
+[ "$synced" = 1 ] && ok || bad "T4 the second setup waited while the first build held the lock"
 [ "$(installs)" = $((n + 1)) ] && ok || bad "T4 one build for two setups ($n -> $(installs))"
 [ "$(stampof "$tmp/wt4a/web")" = "repo-web/$key4" ] \
   && [ "$(stampof "$tmp/wt4b/web")" = "repo-web/$key4" ] && ok || bad "T4 both clone the one entry"
