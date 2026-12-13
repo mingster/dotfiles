@@ -1,0 +1,1 @@
+The builder cold-review line and the team Redesign row follow the review `Class:` line: a mechanical FAIL gets one more patch, and a third FAIL or `Redesign due` stops the review. Builders scan the diff for shown async and UI failures and for parser boundary tests before the PR (#2560).
