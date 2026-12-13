@@ -39,6 +39,7 @@ case "$1" in
           *labels*)
             if [ "${FAKE_LABEL_STRONG:-}" = 1 ]; then echo review-strong; fi
             if [ "${FAKE_LABEL_STRONG:-}" = L ]; then echo size:L; fi
+            if [ "${FAKE_LABEL_REDESIGN:-}" = 1 ]; then echo needs-redesign; fi
             ;;
           *) echo "{}" ;;
         esac
@@ -79,6 +80,14 @@ case "$1" in
     elif [[ "$*" == *"/contents/.agents/head-checks.conf"* && -n "${FAKE_CONF_ERR:-}" ]]; then
       echo "$FAKE_CONF_ERR" >&2
       exit 1
+    elif [[ "$*" == *"/compare/"* ]]; then
+      # #2559: the fix round compare call: --jq .status first, then the diff.
+      echo "$*" >> "$FAKE/compare-calls"
+      [ -z "${FAKE_COMPARE_FAIL:-}" ] || exit 1
+      case "$*" in
+        *--jq*) echo "${FAKE_COMPARE_STATUS:-ahead}" ;;
+        *) printf 'diff --git a/web/src/a.ts b/web/src/a.ts\nINCR-DIFF-MARK\n' ;;
+      esac
     elif [[ "$*" == *"/pulls/"*"/files"* ]]; then
       [ -f "$FAKE/files-api-lines" ] && cat "$FAKE/files-api-lines"
     else
@@ -101,6 +110,9 @@ case " ${FAKE_CLAUDE_FAILS:-} " in *" $model "*) echo "refused: $model" >&2; exi
 # #1841: another run posts its Review on this head while this one is still reviewing.
 [ -z "${FAKE_RACE_COMMENTS:-}" ] || cp "$FAKE_RACE_COMMENTS" "$FAKE/issue-comments.json"
 cat issues.json > "$FAKE/seen-issues"
+# #2559: keep the fix round files; the work folder is gone after the run.
+[ ! -f prior-fails.md ] || cp prior-fails.md "$FAKE/seen-prior-fails"
+[ ! -f incr.patch ] || cp incr.patch "$FAKE/seen-incr"
 if [ -n "${FAKE_DUAL_DISAGREE:-}" ]; then
   n=$( (wc -l < "$FAKE/claude-invocations") 2>/dev/null | tr -d ' ' ) || true
   n=${n:-0}
@@ -135,6 +147,14 @@ echo "$*" > "$FAKE/gate-args"
 echo "$*" >> "$FAKE/gate-log"
 # #2525: no room once Grok is avoided, so pr-review.sh picks again without avoiding it.
 case "$*" in *"--avoid-provider grok"*) [ -z "${FAKE_GATE_ONLY_GROK:-}" ] || exit 1 ;; esac
+# #2559: FAKE_GATE_SEQ lists agent:model picks; each --failed in the call moves one entry on.
+if [ -n "${FAKE_GATE_SEQ:-}" ]; then
+  n=$(grep -o -- '--failed' <<<"$*" | wc -l | tr -d ' ')
+  read -r -a seq <<<"$FAKE_GATE_SEQ"
+  [ "$n" -lt "${#seq[@]}" ] || exit 1
+  echo "--agent ${seq[$n]%%:*} --model ${seq[$n]#*:}"
+  exit 0
+fi
 echo "--agent ${FAKE_GATE_AGENT:-claude} --model ${FAKE_GATE_MODEL:-sonnet}"
 F
 chmod +x "$tmp/review-usage-gate"
@@ -166,6 +186,7 @@ run() {
 run_pr() {
   local pr_num=$1
   rm -f "$tmp/posted" "$tmp/calls" "$tmp/claude-args" "$tmp/status-calls" "$tmp/claude-invocations" "$tmp/gate-args" "$tmp/gate-log" "$tmp/claude-models"
+  rm -f "$tmp/seen-prior-fails" "$tmp/seen-incr" "$tmp/compare-calls"
   local pr_head=${PR_HEAD:-$sha}
   FAKE="$tmp" FAKE_HEAD=${FAKE_HEAD:-${HEAD_NOW:-$pr_head}} PATH="$tmp:$PATH" \
     GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-fake/o}" \
@@ -647,6 +668,166 @@ issue_comments_set
 run
 if grep -qE 'needs-(elon|redesign)' "$tmp/calls"; then fail "first failed round gets no label"; fi
 if grep -q 'Redesign due' "$tmp/posted"; then fail "first failed round gets no redesign message"; fi
+
+# #2559: Class line 2, the cap, the refusal and the fix round.
+h1=1111111111111111111111111111111111111111
+h2=2222222222222222222222222222222222222222
+h3=3333333333333333333333333333333333333333
+hN=4444444444444444444444444444444444444444
+echo web/src/a.ts > "$tmp/files"
+line2() { sed -n 2p "$tmp/posted"; }
+# A first FAIL: line 2 is the script's Class line, the reviewer's own Class line is dropped, no label.
+issue_comments_set
+printf 'Review: FAIL\nClass: mechanical\nBroken in web/src/a.ts.\n' > "$tmp/answer"
+run
+[ "$(line2)" = "Class: mechanical agent=claude" ] || fail "first FAIL posts its stated class on line 2: $(line2)"
+[ "$(grep -c 'Class:' "$tmp/posted")" -eq 1 ] || fail "the reviewer's own Class line is dropped from the posted body"
+! grep -q 'needs-redesign' "$tmp/calls" || fail "first FAIL adds no label"
+! grep -q 'Redesign due' "$tmp/posted" || fail "first FAIL posts no Redesign due"
+printf 'Review: FAIL\nBroken in web/src/a.ts.\n' > "$tmp/answer"
+run
+[ "$(line2)" = "Class: design agent=claude" ] || fail "a FAIL with no class records design: $(line2)"
+
+# A second FAIL with Class: mechanical gets one more patch, and a later head still reviews.
+issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: design agent=claude\nfirst defect' "$h1")"
+printf 'Review: FAIL\n**Class: mechanical**\nNew miss.\n' > "$tmp/answer"
+run
+! grep -q 'needs-redesign' "$tmp/calls" || fail "second mechanical FAIL adds no label"
+grep -q 'Third patch allowed' "$tmp/posted" || fail "second mechanical FAIL allows a third patch"
+! grep -q '^Redesign due:' "$tmp/posted" || fail "second mechanical FAIL posts no Redesign due"
+second_fail=$(cat "$tmp/posted")
+issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: design agent=claude\nfirst defect' "$h1")" "$second_fail"
+printf 'Review: PASS\nok\n' > "$tmp/answer"
+PR_HEAD=$hN run
+[ -e "$tmp/claude-args" ] || fail "after a mechanical second FAIL a new head still gets a review"
+grep -q "^Review: PASS head=$hN" "$tmp/posted" || fail "the third patch PASS is posted"
+
+# A second FAIL that is design, repeat, unclassed, or mechanical with a Still broken line: Redesign due.
+for second in 'Class: design' 'Class: repeat' 'no class here' $'Class: mechanical\nStill broken: the guard: still empty'; do
+  issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: mechanical agent=claude\nfirst' "$h1")"
+  printf 'Review: FAIL\n%s\nDefect.\n' "$second" > "$tmp/answer"
+  run
+  grep -q 'edit.*needs-redesign' "$tmp/calls" || fail "second FAIL ($second) adds needs-redesign"
+  grep -q '^Redesign due: ' "$tmp/posted" || fail "second FAIL ($second) posts Redesign due"
+done
+grep -q '^Class: repeat agent=claude$' "$tmp/posted" || fail "a Still broken line records repeat"
+
+# A third FAIL, even mechanical: Redesign due.
+issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: mechanical agent=claude' "$h1")" \
+  "$(printf 'Review: FAIL head=%s model=sonnet\nClass: mechanical agent=claude\n\nThird patch allowed: one more fix on this PR. The next FAIL is Redesign due.' "$h2")"
+printf 'Review: FAIL\nClass: mechanical\nAnother miss.\n' > "$tmp/answer"
+run
+grep -q 'edit.*needs-redesign' "$tmp/calls" || fail "third mechanical FAIL adds needs-redesign"
+grep -q '^Redesign due: FAIL 3 ' "$tmp/posted" || fail "third mechanical FAIL posts Redesign due"
+
+# An earlier FAIL with no line 2, an earlier Verdict FAIL and an edited earlier FAIL each count and read as design.
+printf 'Review: FAIL\nClass: mechanical\nNew miss.\n' > "$tmp/answer"
+for earlier in "Review: FAIL head=$h1 model=sonnet" "Verdict: FAIL head=$h1 model=x"; do
+  issue_comments_set "$earlier"
+  run
+  grep -q 'Third patch allowed' "$tmp/posted" || fail "an earlier FAIL ($earlier) counts: this FAIL is the second"
+  grep -q '^## Earlier FAIL 1 (recorded class: design)' "$tmp/seen-prior-fails" || fail "an earlier FAIL ($earlier) reads as design"
+done
+jq -n --arg h "$h1" '[{id: 1, user: {login: "reviewer"}, body: ("Review: FAIL head=" + $h + " model=sonnet\nClass: mechanical agent=claude\nedited text"),
+  created_at: "2026-01-01T00:01:00Z", updated_at: "2026-01-03T00:00:00Z"}]' >"$tmp/issue-comments.json"
+printf 'Review: FAIL\nClass: design\nDefect.\n' > "$tmp/answer"
+run
+grep -q '^Redesign due: second FAIL' "$tmp/posted" || fail "an edited earlier FAIL still counts"
+grep -q 'edited text' "$tmp/seen-prior-fails" || fail "an edited earlier FAIL is in prior-fails.md"
+grep -q 'earlier class: mechanical' "$tmp/posted" || fail "an edited earlier FAIL keeps its line 2 class"
+
+# Refusal: exit 3, no reviewer, no comment, the stderr line, the label made sure.
+refused() { # $1 what, $2 the exit status of the run
+  local rc=$2
+  [ "$rc" -eq 3 ] || fail "$1: exits 3 (got $rc)"
+  [ ! -e "$tmp/claude-args" ] || fail "$1: runs no reviewer"
+  [ ! -e "$tmp/posted" ] || fail "$1: posts no comment"
+  grep -q "^Redesign due on PR 7: .*No further review on this PR. Stop and report to the coordinator.$" "$tmp/run-err" || fail "$1: prints the stderr line"
+}
+printf 'Review: PASS\nok\n' > "$tmp/answer"
+issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: design agent=claude\n\nRedesign due: second FAIL on this PR, class design.' "$h1")"
+rc=0; run || rc=$?; refused "an earlier Redesign due comment" "$rc"
+grep -q 'edit.*needs-redesign' "$tmp/calls" || fail "the refusal makes sure the label is on"
+issue_comments_set
+rc=0; FAKE_LABEL_REDESIGN=1 run || rc=$?; refused "the needs-redesign label" "$rc"
+! grep -q 'edit.*needs-redesign' "$tmp/calls" || fail "a label already on is not added again"
+issue_comments_set "Review: FAIL head=$h1 model=sonnet" "Verdict: FAIL head=$h2 model=x" "Review: FAIL head=$h3 model=sonnet"
+rc=0; run || rc=$?; refused "three earlier FAIL comments" "$rc"
+printf '%s\n' docs/a.md > "$tmp/files"
+issue_comments_set
+rc=0; FAKE_LABEL_REDESIGN=1 run || rc=$?; refused "a docs only diff with the label" "$rc"
+echo web/src/a.ts > "$tmp/files"
+issue_comments_set "Review: PASS head=$h1 model=sonnet patch=$sha"
+rc=0; FAKE_LABEL_REDESIGN=1 FAKE_PATCH_ID=$sha run || rc=$?; refused "a carried PASS with the label" "$rc"
+
+# One Review FAIL plus one Verdict FAIL, no label and no Redesign due: the review runs and a PASS posts.
+issue_comments_set "Review: FAIL head=$h1 model=sonnet" "Verdict: FAIL head=$h2 model=x"
+printf 'Review: PASS\nFixed: the guard\n' > "$tmp/answer"
+run
+grep -q "^Review: PASS head=$sha" "$tmp/posted" || fail "a Review FAIL plus a Verdict FAIL still allows a PASS"
+
+# Fix round: prior-fails.md, incr.patch from the compare API and the fix round block.
+issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: mechanical agent=claude\nthe guard is empty' "$h1")"
+printf 'Review: PASS\nFixed, no test: the guard is empty\n' > "$tmp/answer"
+run
+grep -q "^Review: PASS head=$sha" "$tmp/posted" || fail "a fix round PASS with a Fixed, no test line posts PASS"
+grep -q 'the guard is empty' "$tmp/seen-prior-fails" || fail "prior-fails.md holds the earlier FAIL body"
+grep -q 'INCR-DIFF-MARK' "$tmp/seen-incr" || fail "incr.patch comes from the compare API"
+grep -q "compare/$h1...$sha" "$tmp/compare-calls" || fail "the compare runs from the failed head to this head"
+grep -q 'Fix round. prior-fails.md holds every earlier FAIL' "$tmp/claude-args" || fail "the prompt holds the fix round block"
+grep -q "incr.patch is the change since the failed head $h1" "$tmp/claude-args" || fail "the prompt names incr.patch"
+for how in diverged fail; do
+  if [ "$how" = fail ]; then FAKE_COMPARE_FAIL=1 run; else FAKE_COMPARE_STATUS=diverged run; fi
+  [ ! -e "$tmp/seen-incr" ] || fail "compare $how: no incr.patch"
+  [ -s "$tmp/seen-prior-fails" ] || fail "compare $how: prior-fails.md still there"
+  grep -q 'There is no incr.patch' "$tmp/claude-args" || fail "compare $how: the prompt says there is no incr.patch"
+  grep -q "^Review: PASS head=$sha" "$tmp/posted" || fail "compare $how: the review still runs"
+done
+# Only FAIL comments go in prior-fails.md.
+issue_comments_set "Review: PASS head=$h3 model=sonnet patch=x" "$(printf 'Review: FAIL head=%s model=sonnet\nonly fail' "$h1")"
+run
+! grep -q "head=$h3" "$tmp/seen-prior-fails" || fail "a PASS comment is not in prior-fails.md"
+
+# A first round has no fix round block and no prior-fails.md.
+issue_comments_set
+run
+! grep -q 'Fix round' "$tmp/claude-args" || fail "a first round prompt has no fix round block"
+[ ! -e "$tmp/seen-prior-fails" ] || fail "a first round has no prior-fails.md"
+
+# A PASS that still lists a Still broken line is retried once, then malformed with nothing posted.
+issue_comments_set "Review: FAIL head=$h1 model=sonnet"
+printf 'Review: PASS\nStill broken: the guard: empty\n' > "$tmp/answer"
+rc=0; run || rc=$?
+[ "$rc" -ne 0 ] || fail "a PASS with Still broken exits non-zero"
+[ "$(wc -l < "$tmp/claude-invocations" | tr -d ' ')" -eq 2 ] || fail "a PASS with Still broken is retried once"
+[ ! -e "$tmp/posted" ] || fail "a PASS with Still broken posts nothing"
+grep -q 'malformed review answer' "$tmp/run-err" || fail "a PASS with Still broken exits as malformed"
+
+# Same reviewer: the gate's second pick is the earlier FAIL's pair, so it runs; the gate is never bypassed.
+issue_comments_set "$(printf 'Review: FAIL head=%s model=opus\nClass: design agent=claude\nx' "$h1")"
+printf 'Review: PASS\nok\n' > "$tmp/answer"
+FAKE_GATE_SEQ="claude:sonnet claude:opus" run
+[ "$(cat "$tmp/claude-models")" = opus ] || fail "the fix round runs the earlier FAIL's reviewer: $(cat "$tmp/claude-models")"
+grep -q -- '--failed claude:sonnet' "$tmp/gate-log" || fail "the walk marks the first pick --failed"
+[ "$(grep -vc -- '--avoid-family claude' "$tmp/gate-log")" -eq 0 ] || fail "every pick call keeps --avoid-family"
+FAKE_GATE_SEQ="claude:sonnet claude:haiku claude:sonnet claude:haiku claude:fable" run
+[ "$(cat "$tmp/claude-models")" = sonnet ] || fail "with no match in 4 picks the first pick runs: $(cat "$tmp/claude-models")"
+[ "$(wc -l < "$tmp/gate-log" | tr -d ' ')" -eq 4 ] || fail "the walk stops at 4 pick calls"
+[ "$(grep -vc -- '--avoid-family claude' "$tmp/gate-log")" -eq 0 ] || fail "every walk call keeps --avoid-family"
+
+# Money dual review: the class is the worst among the runs that said FAIL.
+issue_comments_set
+echo src/stripe/webhook.ts > "$tmp/files"
+printf 'Review: PASS\nClass: design\n' > "$tmp/answer"
+printf 'Review: FAIL\nClass: mechanical\nbalance race.\n' > "$tmp/answer2"
+FAKE_DUAL_DISAGREE=1 run
+[ "$(line2)" = "Class: mechanical agent=claude" ] || fail "a disagreeing money review records the FAIL run's class: $(line2)"
+printf 'Review: FAIL\nClass: mechanical\nfirst.\n' > "$tmp/answer"
+printf 'Review: FAIL\nClass: repeat\nsecond.\n' > "$tmp/answer2"
+FAKE_DUAL_DISAGREE=1 run
+[ "$(line2)" = "Class: repeat agent=claude" ] || fail "two FAIL money runs record the worst class: $(line2)"
+rm -f "$tmp/answer2"
+echo web/src/a.ts > "$tmp/files"
 
 # REVIEW_POST_STATUS=1: PASS posts success status at head sha (status before comment)
 issue_comments_set
