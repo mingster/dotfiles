@@ -86,3 +86,5 @@ sudo curl -O https://raw.githubusercontent.com/lahwaacz/Scripts/master/rmshit.py
    python rmshit.py 
 fi
 
+yay -Sc
+yay -Yc
