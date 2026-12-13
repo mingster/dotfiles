@@ -1348,5 +1348,45 @@ if [ "$d_ec" -eq 0 ] && [ -z "$d_out$d_err" ]; then ok; else bad "2369: one deci
 d2369 'script/usage-gate.py, script/worker-placement.py, script/extra.sh' 'Decision owner: usage-gate.py\n' 'Size: S'
 if [ "$d_ec" -eq 0 ] && [ -z "$d_out$d_err" ]; then ok; else bad "2369: the owner line is not an extra Size S file (ec=$d_ec, stderr=$d_err)"; fi
 
+# 2518: a Verify xcodebuild test or test-without-building needs -only-testing:.
+x2518() { # <verify text>
+  printf 'Refs #2518\n\n## Acceptance\n- [ ] Done.\n\n## Out of scope\nNothing.\n\n## Allowed files\n- script/foo.sh\n\nGrill approved: fixture\n\n## Verify\nbash script/checks-local.sh\n%s\n' "$1" >"$tmp/x2518.md"
+  set +e
+  out=$(bash "$lint" "$tmp/x2518.md" 2>&1); ec=$?
+  set -e
+}
+for v in \
+  'xcodebuild -project App.xcodeproj -scheme App test' \
+  'xcodebuild -parallel-testing-enabled NO test' \
+  'xcodebuild test-without-building -scheme App' \
+  'CI=1 xcodebuild test -scheme App' \
+  '- Run `xcodebuild test -scheme App` and read the tail.' \
+  $'```bash\nxcodebuild test -scheme App 2>&1 | xcpretty\n```' \
+  'timeout 600 xcrun xcodebuild test -scheme App' \
+  '/usr/bin/xcodebuild -scheme App test;echo done' \
+  'xcodebuild build-for-testing -scheme App && xcodebuild test-without-building -scheme App' \
+  'xcodebuild test -scheme App -only-testing:AppTests && xcodebuild test -scheme Other' \
+  'xcodebuild -configuration test test' \
+  $'xcodebuild \\\n  -scheme App \\\n  test' \
+  "xcodebuild -destination 'platform=iOS Simulator,name=Phone' test" \
+  "Don't skip it: xcodebuild test -scheme App"; do
+  x2518 "$v"
+  if [ "$ec" -eq 1 ] && [[ "$out" == *'-only-testing:<Target>/<Suite>'* ]]; then ok; else bad "2518: should reject: $v (ec=$ec, out=$out)"; fi
+done
+for v in \
+  'xcodebuild test -scheme App -only-testing:AppTests/MyTests' \
+  "xcodebuild test -scheme App -only-testing:'AppTests/MyTests'" \
+  'xcodebuild -scheme test build' \
+  'xcodebuild -project App.xcodeproj build' \
+  'xcodebuild build-for-testing -scheme App' \
+  "xcodebuild -scheme App OTHER_FLAGS='-x test' build" \
+  "xcodebuild -scheme App 'test'" \
+  'xcodebuild build -scheme App # not test' \
+  'xcodebuild build -scheme App && bash test' \
+  $'xcodebuild test \\\n  -only-testing:AppTests/MyTests'; do
+  x2518 "$v"
+  if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2518: should accept: $v (ec=$ec, out=$out)"; fi
+done
+
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

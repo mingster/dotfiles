@@ -1,0 +1,1 @@
+- brief-lint: a brief whose Verify runs `xcodebuild test` or `test-without-building` without `-only-testing:` now fails. Pass `-only-testing:<Target>/<Suite>` (#2518).

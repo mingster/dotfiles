@@ -25,6 +25,9 @@
 # #2369: Allowed files naming 2 or more decision scripts (fleet-watch.py, worker-startup.sh, worker-placement.py,
 # usage-gate.py, pr-review.sh) with no "Decision owner:" line gets a "brief-lint: warning:" line on stderr. The exit
 # code does not change.
+# #2518: a Verify command that runs xcodebuild test or test-without-building without -only-testing: exits 1, since the
+# full UI suite can hang a simulator. Backticks and unquoted && || ; | end a command; backslash lines are joined.
+# Only the value after a path or name option (-scheme test) is skipped, so unknown options never stop the scan.
 # #2277 Allowed files and Grill approved. Lines inside ``` fences are skipped for these checks.
 #   1. Kind: the Type line (none means build) and the first line-start "Role:" word (up to a space, "." or ",").
 #      qa-sdet, release-manager and architect-pm are exempt roles. Every kind needs an Allowed files value.
@@ -435,6 +438,56 @@ function harvest_searches(line,    rest, chunk, bare) {
   note_search(bare)
 }
 
+# #2518 One command segment: tok[1..n], quoted[i] set when any part of the token was quoted.
+function xcode_segment(tok, quoted, n,    i, start, only) {
+  start = 0
+  only = 0
+  for (i = 1; i <= n; i++) {
+    if (!start && !quoted[i] && tok[i] ~ /(^|\/|\()xcodebuild$/) start = i
+    if (index(tok[i], "-only-testing:") == 1) only = 1
+  }
+  if (!start || only) return
+  for (i = start + 1; i <= n; i++) {
+    if (tok[i] ~ /^-(scheme|project|workspace|configuration|destination|derivedDataPath|resultBundlePath|xcconfig|arch|sdk|toolchain)$/) { i++; continue }
+    if (!quoted[i] && tok[i] ~ /^(test|test-without-building)[).]*$/) xcode_unscoped = 1
+  }
+}
+
+function xcode_check(line,    i, len, c, q, word, was_quoted, n, tok, quoted) {
+  len = length(line)
+  q = ""
+  word = ""
+  was_quoted = 0
+  n = 0
+  for (i = 1; i <= len + 1; i++) {
+    c = (i <= len) ? substr(line, i, 1) : ";"
+    if (q != "" && i <= len) {
+      if (c == q) q = ""
+      else word = word c
+      continue
+    }
+    # An apostrophe between two letters is prose ("do not" contracted), not a shell quote.
+    if ((c == "\042" || c == "\047") && !(c == "\047" && substr(line, i - 1, 3) ~ /^[A-Za-z]\047[A-Za-z]$/)) {
+      q = c
+      was_quoted = 1
+      continue
+    }
+    if (c == "#" && word == "" && !was_quoted) { c = ";"; i = len + 1 }
+    if (c ~ /[[:space:];|`]/ || (c == "&" && substr(line, i + 1, 1) == "&")) {
+      if (word != "" || was_quoted) { tok[++n] = word; quoted[n] = was_quoted }
+      word = ""
+      was_quoted = 0
+      if (c !~ /[[:space:]]/) {
+        xcode_segment(tok, quoted, n)
+        n = 0
+        if (c == "&") i++
+      }
+      continue
+    }
+    word = word c
+  }
+}
+
 {
   sub(/\r$/, "")
   if ($0 ~ /^[[:space:]]*```/) in_fence = !in_fence
@@ -521,6 +574,10 @@ sec == "Out of scope" && /[^[:space:]]/ {
 }
 sec == "Verify" && /[^[:space:]]/ {
   has_verify = 1
+  if ($0 !~ /^[[:space:]]*```/) {
+    if ($0 ~ /\\$/) xcode_pending = xcode_pending substr($0, 1, length($0) - 1) " "
+    else { xcode_check(xcode_pending $0); xcode_pending = "" }
+  }
   if ($0 ~ /checks-local\.sh/) has_checks_local = 1
   if (verify_cmd != "" && index($0, verify_cmd) > 0) has_verify_cmd = 1
   if (dotfiles_ok == 1 && $0 ~ /(~|\$HOME|\$[{]HOME[}])\/dotfiles\/script\/checks-local\.sh/) has_verify_cmd = 1
@@ -536,6 +593,8 @@ END {
   if (!has_acceptance) { print "brief-lint: missing Acceptance"; rc = 1 }
   if (!has_out_of_scope) { print "brief-lint: missing Out of scope"; rc = 1 }
   if (!has_verify) { print "brief-lint: missing Verify"; rc = 1 }
+  if (xcode_pending != "") xcode_check(xcode_pending)
+  if (xcode_unscoped) { print "brief-lint: Verify runs xcodebuild test without -only-testing:; pass -only-testing:<Target>/<Suite>"; rc = 1 }
   if (verify_cmd != "") {
     if (has_verify && !has_verify_cmd && !(qa_sdet && github_green)) { print "brief-lint: Verify must run " verify_cmd (dotfiles_ok == 1 ? " (or bash ~/dotfiles/script/checks-local.sh)" : ""); rc = 1 }
   } else if (need_checks_local == 1 && has_verify && !has_checks_local && !(qa_sdet && github_green)) {
