@@ -6886,7 +6886,7 @@ def brief_lint_missing(spec_path, run=subprocess.run):
     return missing or [out or 'brief-lint failed']
 
 
-def lint_issue_body(body, run=subprocess.run):
+def lint_issue_body(body, run=subprocess.run, labels=()):
     """brief-lint.sh --issue-body on the issue body alone (#2310).
 
     Returns ('clean', []), ('fail', parts) or ('tool_error', []). Exit 0 is clean, exit 1 is fail with the
@@ -6899,7 +6899,8 @@ def lint_issue_body(body, run=subprocess.run):
     except OSError:
         return 'tool_error', []
     try:
-        proc = run(['bash', _brief_lint_script(), '--issue-body', path],
+        label_args = ['--labels', ','.join(sorted(n for n in labels if n))] if labels else []
+        proc = run(['bash', _brief_lint_script(), '--issue-body', *label_args, path],
                    capture_output=True, text=True, timeout=30, check=False)
     except (subprocess.SubprocessError, OSError, UnicodeDecodeError):
         return 'tool_error', []
@@ -6936,15 +6937,19 @@ def settle_body_lint(state, now, repo, row, act, lint):
         return BodyLint('closed', [], None)
     body = row.get('body') or ''
     body_hash = hashlib.sha256(body.encode('utf-8')).hexdigest()
+    # Only size:L + ready-for-agent makes the labels matter (#2434), so only then do they change the cache key.
+    labels = _issue_label_names(row)
+    large = {'size:L', 'ready-for-agent'} <= labels
+    cache_hash = body_hash + (':size:L' if large else '')
     cached = cache.get(key)
-    if cached and cached.get('hash') == body_hash:
+    if cached and cached.get('hash') == cache_hash:
         verdict, parts = cached.get('verdict'), list(cached.get('parts') or [])
         cached['at'] = now
     else:
-        verdict, parts = lint(body)
+        verdict, parts = lint(body, labels=labels) if large else lint(body)
         if verdict == 'tool_error':
             return BodyLint('tool_error', [], 'brief_lint_tool_failed')
-        cache[key] = {'hash': body_hash, 'verdict': verdict, 'parts': list(parts), 'at': now}
+        cache[key] = {'hash': cache_hash, 'verdict': verdict, 'parts': list(parts), 'at': now}
     if verdict == 'clean':
         fixes.pop(key, None)
         return BodyLint('clean', [], None)
@@ -12751,12 +12756,16 @@ def _issue_scan_pass(
         for key in list((state.get('issue_scan_lint_fix') or {}).get(repo) or {}):
             if (repo, int(key)) in body_lint or deadline_hit(log_bits, 'issue_scan_deadline'):
                 continue
+            entry = state['issue_scan_lint_fix'][repo][key]
+            if entry.get('parts') and all(part.startswith('size:L slicing') for part in entry['parts']):
+                # A label problem, not a body one: off the ready list it is settled. A ready pass queues it again (#2434).
+                state['issue_scan_lint_fix'][repo].pop(key)
+                continue
             fetched = fetch_issue(repo, int(key))
             if not isinstance(fetched, dict):
                 log_bits.append('lint_sweep_fetch_fail=%s' % key)
                 continue
             fetched = dict(fetched, number=int(key))
-            entry = state['issue_scan_lint_fix'][repo][key]
             same = hashlib.sha256((fetched.get('body') or '').encode('utf-8')).hexdigest() == entry.get('hash')
             if same and str(fetched.get('state') or 'OPEN').upper() != 'CLOSED':
                 continue

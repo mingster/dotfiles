@@ -16,7 +16,7 @@ from test_fleet_watch_1204 import fake_rpc  # noqa: E402
 from test_fleet_watch_park import REPO, issue_row, scan_config  # noqa: E402
 
 NOW = 1000
-FULL = '## Acceptance\n- x\n\n## Out of scope\nnone\n\n## Allowed files\n- script/foo.sh\n\nGrill approved: fixture\n\n'
+FULL = '## Acceptance\n- x\n\n## Out of scope\nnone\n\n## Allowed files\n- src/foo.sh\n\nGrill approved: fixture\n\n'
 
 
 def row(number, body=None, labels=('ready-for-agent',), **extra):

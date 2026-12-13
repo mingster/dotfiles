@@ -32,7 +32,7 @@ CONFIG = {
 ROW = {'number': 8, 'title': 'ticket 8', 'comments': [], 'createdAt': '2026-01-01T00:00:00Z',
        'labels': [{'name': 'ready-for-agent'}],
        'body': ('Refs owner/app#9\n\n## Acceptance\n- [ ] prove it\n\n## Out of scope\nother files\n\n'
-                '## Allowed files\n- script/foo.sh\n\nGrill approved: fixture\n\n## Verify\n'
+                '## Allowed files\n- src/foo.sh\n\nGrill approved: fixture\n\n## Verify\n'
                 'bash script/checks-local.sh\n\n## Finish\nSelf-review, run orca worktree set --worktree active '
                 '--workspace-status in-review, then worker_done.\n')}
 

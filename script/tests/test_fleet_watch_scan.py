@@ -610,7 +610,7 @@ class IssueScanPass(unittest.TestCase):
         '## Acceptance\n'
         '- [ ] prove it\n\n'
         '## Out of scope\n'
-        'other files\n\n## Allowed files\n- script/foo.sh\n\nGrill approved: fixture\n\n'
+        'other files\n\n## Allowed files\n- src/foo.sh\n\nGrill approved: fixture\n\n'
         '## Verify\n'
         'bash script/checks-local.sh\n\n'
         '## Finish\n'
@@ -678,7 +678,7 @@ class IssueScanPass(unittest.TestCase):
             '**Done condition:** command output\n\n'
             '**Out of scope:**\n'
             '- other files\n'
-            '**Allowed files:** script/x.sh\n'
+            '**Allowed files:** src/x.sh\n'
             'Grill approved: fixture\n'
         )
         state = {}
@@ -696,7 +696,7 @@ class IssueScanPass(unittest.TestCase):
         row = issue(22, ['ready-for-agent'], 'original report, no criteria')
         row['comments'] = [
             {'body': 'old\n**Acceptance criteria:**\n- [ ] old item\n**Out of scope:**\n- x'},
-            {'body': '## Agent Brief\n**Acceptance criteria:**\n- [ ] new item\n**Out of scope:**\n- y\n**Allowed files:** script/x.sh\nGrill approved: fixture'},
+            {'body': '## Agent Brief\n**Acceptance criteria:**\n- [ ] new item\n**Out of scope:**\n- y\n**Allowed files:** src/x.sh\nGrill approved: fixture'},
         ]
         _, _, starts, _ = self.run_pass({}, {REPO: [row]})
         self.assertEqual(len(starts), 1)
@@ -1185,7 +1185,7 @@ class IssueScanPass(unittest.TestCase):
 
 class IssueScanAgySignin(unittest.TestCase):
     """1966: remote placement asks usable(agent, host) and skips a host signed out of agy."""
-    BRIEF = ('Refs owner/app#9\n\n## Acceptance\n- [ ] prove it\n\n## Out of scope\nother files\n\n## Allowed files\n- script/foo.sh\n\nGrill approved: fixture\n\n'
+    BRIEF = ('Refs owner/app#9\n\n## Acceptance\n- [ ] prove it\n\n## Out of scope\nother files\n\n## Allowed files\n- src/foo.sh\n\nGrill approved: fixture\n\n'
              '## Verify\nbash script/checks-local.sh\n\n## Finish\nSelf-review, run orca worktree set '
              '--worktree active --workspace-status in-review, then worker_done.\n')
 
@@ -1301,6 +1301,57 @@ class LiveDuplicateRefusalDefers(unittest.TestCase):
                 self.assertFalse(any(str(bit).startswith('issue_start_fail') for bit in log), log)
                 self.assertFalse([e for e in edits if 'needs-triage' in e], edits)
                 self.assertFalse([e for e in edits if 'ready-for-agent' in e], edits)
+
+
+class BodyLintSizeLabels(unittest.TestCase):
+    """#2434: labels reach brief-lint only for size:L plus ready-for-agent, and that pair is part of the cache key."""
+    BODY = ('## Acceptance\n- [ ] prove it\n\n## Out of scope\nother files\n\n## Allowed files\n- src/foo.sh\n\n'
+            'Grill approved: fixture\n\n## Verify\nbash script/checks-local.sh\n')
+
+    def settle(self, state, labels, calls):
+        def lint(body, labels=None):
+            calls.append(labels)
+            if labels and {'size:L', 'ready-for-agent'} <= set(labels):
+                return 'fail', ['size:L slicing (size:L cannot be ready-for-agent)']
+            return 'clean', []
+        return fw.settle_body_lint(state, NOW, REPO, issue(7, list(labels), self.BODY), lambda cmd: 0, lint)
+
+    def test_labels_passed_only_for_size_l_and_ready(self):
+        for labels in (('ready-for-agent',), ('size:L',), ('needs-triage', 'size:L'), ('ready-for-agent', 'size:M')):
+            with self.subTest(labels=labels):
+                calls = []
+                self.assertEqual(self.settle({}, labels, calls).verdict, 'clean')
+                self.assertEqual(calls, [None])
+        calls = []
+        self.assertEqual(self.settle({}, ('ready-for-agent', 'size:L'), calls).verdict, 'fail')
+        self.assertEqual(calls, [{'ready-for-agent', 'size:L'}])
+
+    def test_cached_verdict_not_reused_after_label_pair_changes(self):
+        state, calls = {}, []
+        self.assertEqual(self.settle(state, ('ready-for-agent',), calls).verdict, 'clean')
+        self.assertEqual(self.settle(state, ('ready-for-agent',), calls).verdict, 'clean')
+        self.assertEqual(len(calls), 1, 'same body and labels reuse the cache')
+        self.assertEqual(self.settle(state, ('ready-for-agent', 'size:L'), calls).verdict, 'fail')
+        self.assertEqual(len(calls), 2, 'adding size:L lints again')
+        self.assertEqual(self.settle(state, ('needs-triage', 'size:L'), calls).verdict, 'clean')
+        self.assertEqual(len(calls), 3, 'leaving ready-for-agent lints again')
+
+    def test_lint_issue_body_forwards_labels_to_brief_lint(self):
+        seen = []
+
+        def run(cmd, **_kw):
+            seen.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+        fw.lint_issue_body('body', run=run)
+        fw.lint_issue_body('body', run=run, labels={'size:L', 'ready-for-agent'})
+        self.assertNotIn('--labels', seen[0])
+        self.assertEqual(seen[1][seen[1].index('--labels') + 1], 'ready-for-agent,size:L')
+
+    def test_real_brief_lint_fails_size_l_ready(self):
+        verdict, parts = fw.lint_issue_body(self.BODY, labels={'size:L', 'ready-for-agent'})
+        self.assertEqual(verdict, 'fail')
+        self.assertTrue(any(p.startswith('size:L slicing') for p in parts), parts)
+        self.assertEqual(fw.lint_issue_body(self.BODY, labels={'size:L', 'needs-triage'}), ('clean', []))
 
 
 if __name__ == '__main__':

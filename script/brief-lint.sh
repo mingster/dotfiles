@@ -48,7 +48,12 @@
 # Any token named xcodebuild starts a scan (wrappers such as env, time, xcrun or timeout do not hide it). The token
 # after -scheme, -project, -workspace, -configuration, -destination, -derivedDataPath, -resultBundlePath, -xcconfig,
 # -arch, -sdk, -toolchain, -target, -only-testing or -skip-testing is a value, not an action.
-# Usage: brief-lint.sh [--issue-body] <file> [<target-repo-dir>]   (-h and --help print this line; an unreadable file exits 2)
+# #2434, on a build brief that is not an exempt role and not a canned rework, head-checks fix, main-red or red-gate brief:
+#   - an Allowed files entry that is a whole catch-all root (changelog.d/, web/src/actions/, web/src/lib/, script/) fails;
+#   - a guarded Allowed files path (script/, bin/, check-*, auth, oauth, security, parser, guard) needs a failure-path Acceptance item;
+#   - more than 8 non-test files gets a "brief-lint: warning:" line on stderr (exit code unchanged).
+# --issue-body --labels <a,b,c> fails when the issue is ready-for-agent and size:L (label or "Size: L" line).
+# Usage: brief-lint.sh [--issue-body [--labels <csv>]] <file> [<target-repo-dir>]   (-h and --help print this line; an unreadable file exits 2)
 set -euo pipefail
 
 lint_rc=0
@@ -56,9 +61,15 @@ lint_here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 print_usage() { sed -n '/^# Usage:/{s/^# //p;q;}' "${BASH_SOURCE[0]}"; }
 need_refs=1
 case "${1:-}" in -h|--help) print_usage; exit 0 ;; esac
+labels=""
 if [ "${1:-}" = --issue-body ]; then
   need_refs=0
   shift
+  if [ "${1:-}" = --labels ]; then
+    [ $# -ge 2 ] || { print_usage >&2; exit 2; }
+    labels=$2
+    shift 2
+  fi
 fi
 
 file="${1:-}"
@@ -259,7 +270,7 @@ esac
 
 # Bytes, not characters: BSD awk in a UTF-8 locale dies with "towc: multibyte conversion failure" when match()
 # and substr() split a multibyte character (#1886). Every pattern below is ASCII, so byte mode matches the same.
-LC_ALL=C awk -v need_checks_local="$need_checks_local" -v verify_cmd="$verify_cmd" -v dotfiles_ok="$dotfiles_ok" -v need_refs="$need_refs" -v repo_root="${repo_dir:-$lint_here/..}" '
+LC_ALL=C awk -v need_checks_local="$need_checks_local" -v verify_cmd="$verify_cmd" -v dotfiles_ok="$dotfiles_ok" -v need_refs="$need_refs" -v repo_root="${repo_dir:-$lint_here/..}" -v labels="$labels" '
 # The script path when cmd runs an installer (interpreter, arguments, or a ./ or ~/ path), else "".
 # A bare name such as `install.sh` is a mention, not a run.
 function installer_run(cmd,    c, interp, path, rest, base) {
@@ -388,7 +399,36 @@ function scope_line(line,    rest) {
     gsub(/[*_`]/, "", rest)
     gsub(/^[[:space:]]+|[[:space:]]+$/, "", rest)
     if (rest != "") grill_filled = 1
+    # Briefs the scripts write themselves (rework, head-checks fix, main red, red gate): their scope is not one a person can narrow (#2434).
+    if (tolower(rest) ~ /^[[:space:]]*(fleet-watch (head-checks fix|rework) of|main-red auto-file rule|red-gate auto-file rule)/) canned_brief = 1
   }
+}
+
+# #2434 Sets broad_root (first catch-all directory named) and guarded (a script, parser, guard or auth path).
+function note_paths(value,    n, i, toks, t, norm) {
+  n = split(value, toks, /[[:space:],]+/)
+  for (i = 1; i <= n; i++) {
+    t = toks[i]
+    while (t != "" && index("-*([\"\047`", substr(t, 1, 1)) > 0) t = substr(t, 2)
+    while (t != "" && index(".,;:)]\"\047`", substr(t, length(t), 1)) > 0) t = substr(t, 1, length(t) - 1)
+    sub(/^\.\//, "", t)
+    norm = t
+    sub(/\/(\*\*?(\/\*)?)?$/, "", norm)
+    # A bare "script" is prose; "script/" or "script/**" is the directory.
+    if (broad_root == "" && t != "script" && (norm == "changelog.d" || norm == "web/src/actions" || norm == "web/src/lib" || norm == "script")) broad_root = t
+    if (index(t, "/") == 0 && t !~ /[^.]\.[^.]/) continue
+    if (guarded_path(t)) guarded = 1
+  }
+}
+
+# #2434 A path-like entry is guarded when, lower-cased, it has a script/ or bin/ segment, a segment starting check-,
+# or a segment or name part (split on / _ . -) equal to auth, oauth, security, parser, parsers, guard or guards.
+function guarded_path(t,    lt, parts, np, k) {
+  lt = tolower(t)
+  if (lt ~ /(^|\/)(script|bin)\// || lt ~ /(^|\/)check-/) return 1
+  np = split(lt, parts, /[\/_.-]/)
+  for (k = 1; k <= np; k++) if (parts[k] ~ /^(o?auth|security|parsers?|guards?)$/) return 1
+  return 0
 }
 
 # #2369 How many different decision scripts the Allowed files value names, by file name.
@@ -494,6 +534,9 @@ function harvest_searches(line,    rest, chunk, bare) {
 /(Refs|Closes|Fixes|Resolves):?[[:space:]]+[A-Za-z0-9_.\/-]*#[0-9]+/ {
   has_refs = 1
 }
+/^(\*\*)?Size:(\*\*)?[[:space:]]*L([^A-Za-z0-9_]|$)/ {
+  size_l = 1
+}
 /^(\*\*)?Size:(\*\*)?[[:space:]]*S([^A-Za-z0-9_]|$)/ {
   size_s = 1
 }
@@ -531,6 +574,7 @@ sec == "Acceptance" && /^[[:space:]]*(- |[0-9]+[.)] )/ {
   sub(/^[[:space:]]*([0-9]+[.)] |- )(\[\][[:space:]]*|\[[[:space:]]\][[:space:]]*)?/, "", line)
   if (line ~ /[^[:space:]]/) has_acceptance = 1
   if (index($0, "Self-check") > 0) has_self_check = 1
+  if (tolower(line) ~ /negative|failure|fails|failing|reject|refus|invalid|malformed|error|denied|denies|non-?zero|exits? [1-9]|missing/) has_negative = 1
 }
 sec == "Out of scope" && /[^[:space:]]/ {
   has_out_of_scope = 1
@@ -566,6 +610,17 @@ END {
   none_ok = (kind == "verify" || (kind == "build" && exempt))
   if (verdict == "empty" || (verdict == "none" && !none_ok)) { print "brief-lint: missing Allowed files"; rc = 1 }
   if (kind == "build" && !exempt && !grill_filled) { print "brief-lint: missing Grill approved"; rc = 1 }
+  if (kind == "build" && !exempt && !canned_brief) {
+    note_paths(allow_value)
+    if (broad_root != "") { print "brief-lint: missing narrow Allowed files (" broad_root " is a whole directory; name files or a subfolder, such as changelog.d/<issue>-<slug>.md)"; rc = 1 }
+    if (guarded && !has_negative) { print "brief-lint: missing negative-path Acceptance item (a script, parser, guard or auth change states what it rejects or how it fails)"; rc = 1 }
+    if (nfiles > 8) print "brief-lint: warning: Allowed files names " nfiles " non-test files; more than 8 is usually two units, so slice it" > "/dev/stderr"
+  }
+  nl = split(labels, label_list, /[[:space:]]*,[[:space:]]*/)
+  for (i = 1; i <= nl; i++) has_label[label_list[i]] = 1
+  if (("ready-for-agent" in has_label) && (("size:L" in has_label) || size_l)) {
+    print "brief-lint: missing size:L slicing (size:L cannot be ready-for-agent; use needs-triage for architect-pm to slice it, or tracking)"; rc = 1
+  }
   if (type_count > 1) {
     print "brief-lint: brief has more than one Type"; rc = 1
   } else if (type_count == 1 && brief_type != "build" && brief_type != "rework" && brief_type != "verify" && brief_type != "rule/guide" && brief_type != "rule/guide change") {
