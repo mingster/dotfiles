@@ -167,6 +167,7 @@ def task_kind(spec_path: Path | None) -> str:
 
 HEAVY_LINE = re.compile(r'^Heavy:\s*yes\b', re.IGNORECASE | re.MULTILINE)
 SIMULATOR_LINE = re.compile(r'^Simulator:\s*yes\b', re.IGNORECASE | re.MULTILINE)
+ANDROID_LINE = re.compile(r'^Android:\s*yes\b', re.IGNORECASE | re.MULTILINE)
 HEAVY_HOLD_SECONDS = 6 * 3600  # a started heavy worker holds its host's one heavy slot this long, unless it settles
 
 
@@ -195,9 +196,27 @@ def needs_simulator(spec_path: Path | None) -> bool:
         return False
 
 
+def needs_android(spec_path: Path | None) -> bool:
+    """True when the brief says `Android: yes` (an android/ PR verifier, #2512). It needs an Android device or emulator."""
+    if spec_path is None or not spec_path.is_file():
+        return False
+    try:
+        return bool(ANDROID_LINE.search(spec_path.read_text(encoding='utf-8', errors='replace')))
+    except OSError:
+        return True  # unreadable: hold for an android host rather than place it anywhere
+
+
 def ios_hosts(config: dict) -> set[str] | None:
     """Lowercase ios_hosts of the fleet config, or None when the key is absent (#2139)."""
     hosts = config.get('ios_hosts')
+    if not isinstance(hosts, list):
+        return None
+    return {str(h).lower() for h in hosts}
+
+
+def android_hosts(config: dict) -> set[str] | None:
+    """Lowercase android_hosts of the fleet config, or None when the key is absent (#2512)."""
+    hosts = config.get('android_hosts')
     if not isinstance(hosts, list):
         return None
     return {str(h).lower() for h in hosts}
@@ -871,6 +890,15 @@ def _pick_host(
         hosts = [h for h in hosts if h.lower() not in light and h.lower() in listed]
         if not hosts:
             return {'ok': False, 'reason': 'no eligible fleet host is listed under ios_hosts (light-only hosts never take a simulator)'}
+    if needs_android(spec_path):
+        # #2512: an Android start waits for its android host. It never falls back to an ios_hosts host.
+        listed = android_hosts(config)
+        if listed is None:
+            return {'ok': False, 'reason': 'no android_hosts key in the fleet config, an Android start is held'}
+        light = light_only_hosts(config)
+        hosts = [h for h in hosts if h.lower() not in light and h.lower() in listed]
+        if not hosts:
+            return {'ok': False, 'reason': 'no eligible fleet host is listed under android_hosts (light-only hosts never take an Android device)'}
     if not hosts:
         return {'ok': False, 'reason': 'no eligible fleet hosts for this task'}
     if (agent or '').lower() in ('antigravity', 'agy'):  # only antigravity has a per host sign-in (agy-signin.py usable)
@@ -1068,6 +1096,12 @@ def judge_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
             return {'ok': False, 'host': host, 'reason': 'no ios_hosts key in the fleet config, a simulator start is held'}
         if host.lower() in light_only_hosts(config) or host.lower() not in listed:
             return {'ok': False, 'host': host, 'reason': 'not an ios_hosts host, a simulator run cannot start there'}
+    if needs_android(spec_path):
+        listed = android_hosts(config)
+        if listed is None:
+            return {'ok': False, 'host': host, 'reason': 'no android_hosts key in the fleet config, an Android start is held'}
+        if host.lower() in light_only_hosts(config) or host.lower() not in listed:
+            return {'ok': False, 'host': host, 'reason': 'not an android_hosts host, an Android device run cannot start there'}
     known = {h.lower(): h for h in (config.get('host_caps') or {})}
     name = known.get(host.lower())
     if name is not None and host_caps_of(config).get(name, 0) <= 0:

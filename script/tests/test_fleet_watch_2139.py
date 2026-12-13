@@ -1,5 +1,5 @@
-"""#2139, #2310: a verifier brief for a PR with any changed file under ios/ or android/ carries `Simulator: yes`,
-so worker-placement holds it for an ios_hosts host and never a light-only one. Any other PR does not."""
+"""#2139, #2512: a verifier brief for a PR with a changed file under ios/ carries `Simulator: yes` (android/ carries
+`Android: yes`), so worker-placement holds it for an ios_hosts (android_hosts) host. Any other PR carries neither."""
 import importlib.util
 import json
 import os
@@ -34,7 +34,9 @@ class SimulatorMarker(unittest.TestCase):
 
     def test_any_native_file_marks_the_verifier_brief(self):
         self.assertIn('\nSimulator: yes\n', brief(['ios/App/Foo.swift', 'web/a.ts']))
-        self.assertIn('\nSimulator: yes\n', brief(['android/app/build.gradle', 'web/a.ts']))
+        android = brief(['android/app/build.gradle', 'web/a.ts'])
+        self.assertIn('\nAndroid: yes\n', android)
+        self.assertNotIn('Simulator: yes', android)
 
     def test_other_diff_does_not(self):
         self.assertNotIn('Simulator: yes', brief(['web/a.ts', 'docs/ios/notes.md']))
@@ -65,6 +67,33 @@ class SimulatorMarker(unittest.TestCase):
                                    capture_output=True, text=True, env=env, timeout=60)
             self.assertEqual(check.returncode, 1, check.stdout + check.stderr)
             self.assertIn('not an ios_hosts host', check.stdout)
+
+    def test_android_verifier_is_refused_without_android_hosts(self):
+        spec_path = fw.build_babysit_spec('owner/app', pr(['android/app/build.gradle']), 'verifier',
+                                          ('claude', 'sonnet'), '/nonexistent')
+        with tempfile.TemporaryDirectory() as tmp:
+            load = Path(tmp) / 'load.sh'
+            load.write_text("#!/usr/bin/env bash\nprintf 'simhost cores=8 load=0.1 0.1 0.1\\n'\n")
+            load.chmod(0o755)
+            config = Path(tmp) / 'fleet.json'
+            config.write_text(json.dumps({
+                'ios_hosts': ['simhost'],
+                'host_caps': {'simhost': 4},
+                'host_load_ceilings': {'simhost': 12},
+                'worker_placement': {'order': ['simhost'], 'repos': {}},
+            }))
+            env = dict(os.environ, FLEET_LOAD_SCRIPT=str(load), FLEET_WATCH_CONFIG=str(config),
+                       WORKER_PLACEMENT_SHIP_LOCAL=str(Path(tmp) / 'none.json'), WORKER_PLACEMENT_COUNT_WORKERS='0')
+            placement = str(Path(__file__).parent.parent / 'worker-placement.py')
+            pick = subprocess.run(['python3', placement, 'pick', '--spec', spec_path, '--json'],
+                                  capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(pick.returncode, 1, pick.stdout + pick.stderr)
+            self.assertIn('no android_hosts key', json.loads(pick.stdout)['reason'])
+            self.assertNotIn('ios_hosts', pick.stdout)
+            check = subprocess.run(['python3', placement, 'check-host', '--host', 'simhost', '--spec', spec_path],
+                                   capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(check.returncode, 1, check.stdout + check.stderr)
+            self.assertIn('android_hosts', check.stdout)
 
     def test_rework_brief_is_not_marked(self):
         self.assertNotIn('Simulator: yes', brief(['ios/App/Foo.swift'], kind='fix'))

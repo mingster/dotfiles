@@ -434,5 +434,80 @@ class LiveCheckServerGate(unittest.TestCase):
         self.assertTrue(checked.get('ok'), checked)
 
 
+class AndroidHostsRouting(unittest.TestCase):
+    """#2512: an Android start routes only to an android_hosts host, never to ios_hosts. iOS is unchanged."""
+
+    def _run(self, spec_text, extra):
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sensor = tmp_path / 'load.sh'
+            sensor.write_text('#!/usr/bin/env bash\n'
+                              'printf "host-a cores=8 load=0.2 0.2 0.2\\n"\n'
+                              'printf "host-b cores=8 load=0.2 0.2 0.2\\n"\n'
+                              'printf "host-c cores=8 load=0.2 0.2 0.2\\n"\n')
+            cfg = {
+                'local_host': 'host-c',
+                'host_caps': {'host-a': 4, 'host-b': 4, 'host-c': 4},
+                'host_load_ceilings': {'host-a': 8, 'host-b': 8, 'host-c': 8},
+                'worker_placement': {
+                    'order': ['host-a', 'host-b', 'host-c'],
+                    'load_sensor': str(sensor),
+                    'recent_file': str(tmp_path / 'recent.json'),
+                    'repos': {},
+                },
+            }
+            cfg.update(extra)
+            spec_path = tmp_path / 'spec.md'
+            spec_path.write_text(spec_text)
+            env = {'WORKER_PLACEMENT_SHIP_LOCAL': str(tmp_path / 'none.json'), 'WORKER_PLACEMENT_COUNT_WORKERS': '0'}
+            with mock.patch.dict(os.environ, env):
+                picked = wp.pick_host(cfg, spec_path)
+                checked_b = wp.check_host(cfg, 'host-b', spec_path)
+                checked_a = wp.check_host(cfg, 'host-a', spec_path)
+            return picked, checked_a, checked_b
+
+    ANDROID = 'Worker role: fullstack-dev\nRefs o/r#1\nAndroid: yes\n'
+    IOS = 'Worker role: qa-sdet\nRefs o/r#1\nSimulator: yes\n'
+
+    def test_an_android_start_routes_only_to_an_android_host(self):
+        picked, checked_a, checked_b = self._run(self.ANDROID, {'ios_hosts': ['host-a'], 'android_hosts': ['host-b']})
+        self.assertEqual(picked['host'], 'host-b')
+        self.assertFalse(checked_a['ok'])
+        self.assertIn('android_hosts', checked_a['reason'])
+        self.assertTrue(checked_b['ok'])
+
+    def test_an_absent_android_hosts_key_holds_the_start_and_never_uses_ios_hosts(self):
+        picked, checked_a, _ = self._run(self.ANDROID, {'ios_hosts': ['host-a']})
+        self.assertFalse(picked['ok'])
+        self.assertIn('android_hosts', picked['reason'])
+        self.assertNotIn('ios_hosts', picked['reason'])
+        self.assertFalse(checked_a['ok'])
+        self.assertIn('android_hosts', checked_a['reason'])
+
+    def test_an_empty_android_hosts_list_holds_the_start(self):
+        picked, _, _ = self._run(self.ANDROID, {'ios_hosts': ['host-a'], 'android_hosts': []})
+        self.assertFalse(picked['ok'])
+        self.assertIn('android_hosts', picked['reason'])
+
+    def test_an_unreadable_brief_counts_as_android(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_path = Path(tmp) / 'spec.md'
+            spec_path.write_text(self.ANDROID)
+            with mock.patch.object(Path, 'read_text', side_effect=OSError('denied')):
+                self.assertTrue(wp.needs_android(spec_path))
+
+    def test_an_ios_start_still_routes_only_to_ios_hosts_without_android_hosts(self):
+        picked, checked_a, checked_b = self._run(self.IOS, {'ios_hosts': ['host-a']})
+        self.assertEqual(picked['host'], 'host-a')
+        self.assertTrue(checked_a['ok'])
+        self.assertFalse(checked_b['ok'])
+        self.assertIn('ios_hosts', checked_b['reason'])
+
+
 if __name__ == '__main__':
     unittest.main()
