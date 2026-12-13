@@ -3365,7 +3365,9 @@ class WorkerCeiling2515(unittest.TestCase):
 
     def test_pick_keeps_95_for_elon_when_a_tier_renames_the_preset(self):
         seen = []
-        with mock.patch.object(ug, "run", side_effect=lambda p, *a, **k: seen.append(k.get("role")) or {
+        with mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": BuilderCursorRoute.PRESETS,
+                                          "USAGE_GATE_PROJECT_PRESETS": ""}), \
+                mock.patch.object(ug, "run", side_effect=lambda p, *a, **k: seen.append(k.get("role")) or {
                 "provider": p, "verdict": "allowed", "ceiling": 95, "weekly_used": 10, "reserve": 0}), \
                 mock.patch.object(ug, "antigravity_models", return_value=None), \
                 contextlib.redirect_stderr(io.StringIO()):
