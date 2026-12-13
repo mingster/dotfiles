@@ -183,7 +183,7 @@ esac
         self.assertTrue(self.alive(pid_local), 'the local job was stopped by a remote release')
 
     def test_a_remote_release_that_fails_is_reported(self):
-        rpc = Remote(['could not stop heavy-gate jobs: release exited 1', 'noise', fw.HEAVY_GATE_RELEASE_DONE])
+        rpc = Remote([fw.HEAVY_GATE_RELEASE_START, 'could not stop heavy-gate jobs: release exited 1', 'noise', fw.HEAVY_GATE_RELEASE_DONE])
         lines = fw.release_heavy_gate_jobs(rpc, {'dispatchId': 'dispatch-x', '_host': 'host-b'})
         self.assertEqual(lines, ['could not stop heavy-gate jobs: release exited 1', 'noise'])
 

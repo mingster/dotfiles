@@ -4093,10 +4093,26 @@ def teardown_heavy_resources(path, resources=None, run=subprocess.run):
     return lines
 
 
-HEAVY_GATE_RELEASE_DONE = 'heavy-gate release finished'
+HEAVY_GATE_RELEASE_START = 'heavy-gate-release-start'
+HEAVY_GATE_RELEASE_DONE = 'heavy-gate-release-finished'
 HEAVY_GATE_RELEASE_TIMEOUT_SECONDS = 120  # heavy-gate.py release can wait up to 60 s per job before SIGKILL
-HEAVY_GATE_RELEASE_REMOTE = ('python3 "$HOME/dotfiles/script/heavy-gate.py" release %s 2>&1'
-                             ' || echo "could not stop heavy-gate jobs: release exited $?"; echo "' + HEAVY_GATE_RELEASE_DONE + '"')
+# A remote terminal echoes the typed command, so each marker is printed in two halves: the joined line is only output.
+HEAVY_GATE_RELEASE_REMOTE = ("printf '%%s-%%s\\n' heavy-gate-release start;"
+                             ' python3 "$HOME/dotfiles/script/heavy-gate.py" release %s 2>&1'
+                             ' || echo "could not stop heavy-gate jobs: release exited $?";'
+                             " printf '%%s-%%s\\n' heavy-gate-release finished")
+
+
+def _say(line):
+    """A diagnostic print that never stops a release: stdout can be a closed pipe."""
+    try:
+        print(line, flush=True)
+    except OSError:
+        pass
+
+
+def _text(out):
+    return out.decode(errors='replace') if isinstance(out, bytes) else out if isinstance(out, str) else ''
 
 
 def release_heavy_gate_jobs(rpc_call, row):
@@ -4115,27 +4131,37 @@ def release_heavy_gate_jobs(rpc_call, row):
         return []
     try:
         if not host:
-            done = subprocess.run([sys.executable, str(Path(__file__).resolve().with_name('heavy-gate.py')), 'release'] + flags,
-                                  capture_output=True, text=True, timeout=HEAVY_GATE_RELEASE_TIMEOUT_SECONDS)
-            stdout = done.stdout if isinstance(done.stdout, str) else ''
-            stderr = done.stderr if isinstance(done.stderr, str) else ''
-            lines = [line for line in stdout.splitlines() if line.strip()]
-            if done.returncode != 0:
-                lines.append('could not stop heavy-gate jobs: release exited %d: %s' % (done.returncode, stderr.strip()[:200]))
-            elif stderr.strip():
-                lines.extend(line.strip() for line in stderr.splitlines() if line.strip())
+            try:
+                done = subprocess.run([sys.executable, str(Path(__file__).resolve().with_name('heavy-gate.py')), 'release'] + flags,
+                                      capture_output=True, text=True, timeout=HEAVY_GATE_RELEASE_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired as error:  # keep what it printed before the cap
+                lines = _text(error.stdout).splitlines() + [
+                    'could not stop heavy-gate jobs: release timed out after %d s' % HEAVY_GATE_RELEASE_TIMEOUT_SECONDS]
+            else:
+                stdout, stderr = _text(done.stdout), _text(done.stderr)
+                lines = stdout.splitlines()
+                if done.returncode != 0:
+                    lines.append('could not stop heavy-gate jobs: release exited %d: %s' % (
+                        done.returncode, ' '.join(stderr.split())[:200]))
+                else:
+                    lines += stderr.splitlines()
         else:
-            lines = reap_orphan_remote_lines(rpc_call, host, HEAVY_GATE_RELEASE_REMOTE % ' '.join(shlex.quote(f) for f in flags),
-                                             HEAVY_GATE_RELEASE_TIMEOUT_SECONDS)
-            if not any(str(l).strip() == HEAVY_GATE_RELEASE_DONE for l in lines):  # no terminal, or it timed out: keep what it printed
-                lines = list(lines) + ['could not stop heavy-gate jobs: the release did not finish on %s' % host]
+            screen = [str(l).strip() for l in reap_orphan_remote_lines(
+                rpc_call, host, HEAVY_GATE_RELEASE_REMOTE % ' '.join(shlex.quote(f) for f in flags),
+                HEAVY_GATE_RELEASE_TIMEOUT_SECONDS)]
+            # Only the release's own output counts: what follows the last start marker, up to the end marker.
+            # The banner, the echoed command and the prompts are screen text and are never logged.
+            starts = [i for i, l in enumerate(screen) if l == HEAVY_GATE_RELEASE_START]
+            lines = screen[starts[-1] + 1:] if starts else []
+            if HEAVY_GATE_RELEASE_DONE in lines:
+                lines = lines[:lines.index(HEAVY_GATE_RELEASE_DONE)]
+            else:  # no terminal, or it timed out: keep what it printed
+                lines.append('could not stop heavy-gate jobs: the release did not finish on %s' % host)
     except Exception as error:  # a heavy-gate failure must never keep a worker from being released
         lines = ['could not stop heavy-gate jobs: %r' % error]
-    # Keep every command line, including a stderr diagnostic on exit 0. Drop only blanks and the probe end markers.
-    markers = (HEAVY_GATE_RELEASE_DONE, PROBE_END_LINE)
-    lines = [str(l).strip() for l in lines if str(l).strip() and str(l).strip() not in markers]
+    lines = [str(l).strip() for l in lines if str(l).strip()]
     for line in lines:
-        print('heavy-gate: ' + line, flush=True)
+        _say('heavy-gate: ' + line)
         log_fleet_watch('heavy-gate release %s%s: %s' % (row.get('dispatchId') or '', ' on ' + host if host else '', line))
     return lines
 
@@ -4888,8 +4914,9 @@ def release_worker_by_fragment(fragment, config, rpc_call, hosts, allow_live=Fal
         return 1, 'refused: %s is still live; pass --live to stop it; nothing closed' % did
     if row is not None and handle not in {t['handle'] for e, t in terminals if e == env}:
         # The terminal is already gone from the host's list: release without closing it (#1999). The flag stops
-        # release_worker from asking worker-show again, which can still name the gone handle.
-        row.update(_host_terminal='', _terminal_gone=True)
+        # release_worker from asking worker-show again, which can still name the gone handle. The handle stays on
+        # the row for the heavy-gate release, so a job started with only ORCA_TERMINAL_HANDLE still stops (#2482).
+        row.update(_host_terminal=handle, _terminal_gone=True)
         handle = ''
     result = release_worker(rpc_call, row) if row is not None else close_worker_terminal(rpc_call, handle, env)
     if result == 'kept:no_handle' and row is not None:
