@@ -3458,3 +3458,9 @@ class GrokOverCopilot2539(unittest.TestCase):
                     result = self.fit.pick(role, "--avoid-family", "grok", *extra)
                     self.assertNotEqual(result["selected"]["provider"], "grok")
                     self.assertEqual(result["selected"]["provider"], "copilot" if extra else "claude")
+
+    def test_no_ui_qa_sdet_without_an_author_skips_grok_off_grok_hosts(self):
+        # worker-startup refuses Grok on a host outside grok_hosts, so the pick must not choose it there
+        for hosts in (("host-b",), ()):
+            with self.subTest(grok_hosts=hosts):
+                self.assertEqual(self.chosen("qa-sdet", "--no-ui", grok_hosts=hosts), self.COPILOT)
