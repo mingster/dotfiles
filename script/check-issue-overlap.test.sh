@@ -154,14 +154,14 @@ for form in "- $L/tw/translation.json
 $form" '[{number: 71, body: $b}]' >"$FAKE/inflight.json"
   echo '[]' >"$FAKE/prs.json"
   run 70
-  [ "$rc" -eq 0 ] && ok "locale-only issue overlap is allowed: ${form%%$'\n'*}" || bad "locale issue (rc=$rc, $out)"
+  [ "$rc" -eq 0 ] && grep -qF "ignored shared path:" <<<"$out" && ok "locale-only issue overlap is allowed: ${form%%$'\n'*}" || bad "locale issue (rc=$rc, $out)"
 done
 
 echo '[]' >"$FAKE/inflight.json"
-printf 'x\n\n## Allowed files\n- %s/{tw,en,jp}/translation.json\n' "$L" >"$FAKE/issue-72.md"
+printf 'x\n\n## Allowed files\n- %s/tw/translation.json\n- %s/en/translation.json\n' "$L" "$L" >"$FAKE/issue-72.md"
 jq -n --arg l "$L" '[{number: 73, body: "x", files: [{path: ($l + "/tw/translation.json")}, {path: ($l + "/en/translation.json")}]}]' >"$FAKE/prs.json"
 run 72
-[ "$rc" -eq 0 ] && ok "locale-only open PR overlap is allowed" || bad "locale PR (rc=$rc, $out)"
+[ "$rc" -eq 0 ] && grep -qF "ignored shared path:" <<<"$out" && ok "locale-only open PR overlap is allowed" || bad "locale PR (rc=$rc, $out)"
 
 echo '[]' >"$FAKE/prs.json"
 for code in web/src/a.ts web/src/b.tsx changelog.d/1-x.md "$L/en/other.json"; do
