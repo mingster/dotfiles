@@ -8,12 +8,15 @@
 #   worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV]
 #         [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER]
 #         [--allow-delivered REASON] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON]
+#         [--force-pull]
 #         (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF] | --name NAME --repo SELECTOR --pr N)
 # One start per "<repo>#<issue>|<role>" at a time: an atomic mkdir lock under WORKER_STARTUP_LOCK_DIR
 # (default ~/.local/state/agent-team/startup-locks) is taken before any other check and released as soon as Orca returns the
 # dispatch id (any earlier exit frees it too). The key is a sha256 of "<canonical repo>#<issue>|<role>", so id:, path: and a
 # plain path for one repo share a lock. A live holder is never reaped, however slow its start. A lock is reaped only when its
 # holder pid is dead or reused, or it has no readable pid and is older than WORKER_STARTUP_LOCK_TTL_SEC (default 180). Held: exit 2 (#2452).
+# A --run start skips the repo pull when this host pulled clean within FLEET_PULL_TTL_SEC seconds (default 180, 0 always pulls)
+# for the same config and repo list; --force-pull always pulls. --host-check always pulls (#2524).
 # --pr N with --name and --repo checks out that open pull request's head branch (tracking origin) instead of a new branch (#2508).
 # On a remote host it fetches that branch in the host's checkout before creating the worktree. --repo owner/name is the Orca repo whose origin matches.
 # A closed, merged, or fork PR is refused. A branch already checked out by a live worker is refused, and the refusal names that worker.
@@ -487,13 +490,51 @@ pick_host_only() {
   apply_worker_placement "$spec" "$repo"
 }
 
+# --- fleet-pull cache: a --run start within FLEET_PULL_TTL_SEC (default 180) of the last clean pull skips the pull (#2524) ---
+# The stamp holds "<epoch> <key>"; the key covers the config path, its repo list and REMOTE_REPO. A missing,
+# malformed, future or expired stamp, or another key, means a fresh pull. --force-pull or FLEET_PULL_TTL_SEC=0 always pulls.
+fleet_pull_cache=
+fleet_pull_age=
+fleet_pull_stamp_file() { printf '%s\n' "$state_dir/fleet-pull.stamp"; }
+
+fleet_pull_key() { # <config> -> checksum of what one pull covers
+  { printf '%s\n%s\n' "$1" "${REMOTE_REPO:-}"; jq -r '(.repos // [])[]' "$1"; } | cksum | cut -d' ' -f1
+}
+
+fleet_pull_fresh() { # <key> -> exit 0 when the stamp for this key is younger than FLEET_PULL_TTL_SEC
+  local ttl=${FLEET_PULL_TTL_SEC:-180} at='' key='' now
+  case "$ttl" in ''|*[!0-9]*) return 1 ;; esac
+  ttl=$((10#$ttl))
+  [ "$ttl" -gt 0 ] || return 1
+  read -r at key <"$(fleet_pull_stamp_file)" 2>/dev/null || return 1
+  case "$at" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$key" = "$1" ] || return 1
+  now=$(date +%s)
+  at=$((10#$at))
+  [ "$at" -le "$now" ] && [ $((now - at)) -lt "$ttl" ] || return 1
+  fleet_pull_age=$((now - at))
+}
+
+fleet_pull_stamp() { # <key>: record a clean pull now
+  local f
+  f=$(fleet_pull_stamp_file)
+  mkdir -p "$(dirname "$f")" && printf '%s %s\n' "$(date +%s)" "$1" >"$f.$$" && mv -f "$f.$$" "$f" || rm -f "$f.$$"
+}
+
 host_check() {
   need_cmd jq
-  if { [ -z "${FLEET_PULL_CONFIG:-}" ] || [ -n "${AGENT_STATE_DIR:-}" ]; } && [ -e "$agent_state_dir/.git" ]; then
-    fleet_pull_local_repos "$agent_state_dir"
-  fi
-  local cfg
+  local cfg pull=1
   cfg=$(resolve_fleet_pull_config)
+  if [ -n "$fleet_pull_cache" ] && [ "${WORKER_STARTUP_STRICT_PULL:-0}" != 1 ] && [ -f "$cfg" ] \
+    && fleet_pull_fresh "$(fleet_pull_key "$cfg")"; then
+    pull=
+  fi
+  if [ -n "$pull" ]; then
+    if { [ -z "${FLEET_PULL_CONFIG:-}" ] || [ -n "${AGENT_STATE_DIR:-}" ]; } && [ -e "$agent_state_dir/.git" ]; then
+      fleet_pull_local_repos "$agent_state_dir"
+    fi
+    cfg=$(resolve_fleet_pull_config)
+  fi
   [ -f "$cfg" ] || die "missing config $cfg (copy fleet-pull.config.example.json)"
   local repos=() r
   while IFS= read -r r; do
@@ -503,7 +544,12 @@ host_check() {
     repos+=("$REMOTE_REPO")
   fi
   [ "${#repos[@]}" -gt 0 ] || die "no repos in $cfg"
-  fleet_pull_local_repos "${repos[@]}"
+  if [ -n "$pull" ]; then
+    fleet_pull_local_repos "${repos[@]}"
+    fleet_pull_stamp "$(fleet_pull_key "$cfg")"
+  else
+    echo "fleet-pull: skipped, last clean pull ${fleet_pull_age}s ago (FLEET_PULL_TTL_SEC=${FLEET_PULL_TTL_SEC:-180}; --force-pull to pull)" >&2
+  fi
   for r in "${repos[@]}"; do
     r=${r/#\~/$HOME}
     repo_ready_for_tooling "$r" || continue
@@ -701,7 +747,7 @@ with_refs_line() { # <spec_file> <title>
 }
 
 usage_run() {
-  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV [--force-host REASON] [--owner-named-host REASON]] [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON]" >&2
+  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV [--force-host REASON] [--owner-named-host REASON]] [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON] [--force-pull]" >&2
   echo "          (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF] | --name NAME --repo SELECTOR --pr N)" >&2
   echo "       worker-startup.sh --run ID --task ID --retry-of DISPATCH_ID --worktree SELECTOR --agent NAME --from HANDLE [--model ID]" >&2
   exit 2
@@ -2188,7 +2234,7 @@ set_pr_upstream() { # <worktree> <branch> [environment]
 run_mode() {
   local run='' spec='' title='' agent='' model='' environment='' from=${ORCA_TERMINAL_HANDLE:-}
   local wt='' worktree_sel='' name='' repo='' base='' pr_number='' task='' retry_of='' route_override='' sensitive='' start_out=''
-  local bounded='' no_ui='' avoid_family='' avoid_provider='' tier=''
+  local bounded='' no_ui='' avoid_family='' avoid_provider='' tier='' force_pull=''
   local explicit_on=0 force_host='' owner_named_host='' on_raw='' allow_delivered='' allow_overlap='' skip_dotfiles='' force_over_cap='' allow_large=''
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -2226,9 +2272,11 @@ run_mode() {
       --sensitive) sensitive=1; shift ;;
       --bounded) bounded=1; shift ;;
       --no-ui) no_ui=1; shift ;;
+      --force-pull) force_pull=1; shift ;;
       *) usage_run ;;
     esac
   done
+  [ -n "$force_pull" ] || fleet_pull_cache=1
   if [ -n "$environment" ]; then
     local me want
     me=$(this_host_name)

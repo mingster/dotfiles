@@ -8751,6 +8751,7 @@ def start_allowed(cost):
     return time.time() - _PASS_BEGAN + cost <= START_FINISH_BY
 
 
+SHIP_PER_PASS = 3  # ship starts one pass makes; a ready PR past it is held for the next pass (#2524)
 BUDGET_SKIP_ALERT = 3  # the same PR held for budget on this many passes in a row prints a `fill gap:` line (#2108)
 
 
@@ -12230,6 +12231,7 @@ def _issue_scan_pass(
     notices = []
     log_bits = []
     deferred = [] if deferred is None else deferred
+    ships_this_pass = 0  # ship starts this pass, capped at SHIP_PER_PASS (#2524)
     babysit_owned = set(babysit_repos or ())
     scan = config.get('issue_scan') or {}
     # Explicit false drains: no new issue or rework worker, while PR checks and ship still run.
@@ -12396,8 +12398,14 @@ def _issue_scan_pass(
                     continue
                 command = build_ship_command(repo, pr_row, root)
                 # A ship held last pass goes first: it uses the hard end, not the 140 s start line (#2108).
+                # After the first ship of a pass, the next ones (up to SHIP_PER_PASS) need only fit the hard end (#2524).
                 carried = budget_carried(state, 'ship', repo, pr_num, head)
-                fits = start_fits_pass(start_cost(command)) if carried else start_allowed(start_cost(command))
+                if ships_this_pass >= SHIP_PER_PASS:
+                    fits = False
+                elif carried or ships_this_pass:
+                    fits = start_fits_pass(start_cost(command))
+                else:
+                    fits = start_allowed(start_cost(command))
                 if not fits:
                     log_bits.append('ship_budget=%d' % pr_num)
                     held = budget_skip(state, 'ship', repo, pr_num, head)
@@ -12407,6 +12415,7 @@ def _issue_scan_pass(
                         persist_state()
                     continue
                 budget_skip_clear(state, 'ship', repo, pr_num)
+                ships_this_pass += 1
                 shipped[head] = gate
                 if persist_state:
                     persist_state()

@@ -850,5 +850,51 @@ set -e
 grep -q 'dispatch-show --task task_agy --preamble --json --environment agy-box' "$tmp/orca-agyx.log" && ok || bad "2359: remote preamble read ($(cat "$tmp/orca-agyx.log"))"
 grep -q 'terminal send --terminal term_agy --text BRIEF-PREAMBLE --enter --environment agy-box' "$tmp/orca-agyx.log" && ok || bad "2359: remote resend ($(cat "$tmp/orca-agyx.log"))"
 
+# #2524: a --run start within FLEET_PULL_TTL_SEC (default 180) of the last clean pull on this host skips the pull.
+# A missing, malformed, future, expired or other-config stamp, FLEET_PULL_TTL_SEC=0 or --force-pull pulls again.
+route_state_saved=$route_state
+route_state="$tmp/route-state-ttl"
+mkdir -p "$route_state"
+ttl_stamp="$route_state/fleet-pull.stamp"
+pulled() { grep -q "^ok   $clean " "$tmp/route.out"; }
+skipped() { grep -q '^fleet-pull: skipped' "$tmp/route.err"; }
+ttl_pulls() { # <label>
+  [ "$route_ec" = 0 ] && pulled && ! skipped && ok || bad "$1: should pull (ec=$route_ec) $(cat "$tmp/route.out" "$tmp/route.err")"
+}
+ttl_skips() { # <label>
+  [ "$route_ec" = 0 ] && ! pulled && skipped && ok || bad "$1: should skip the pull (ec=$route_ec) $(cat "$tmp/route.out" "$tmp/route.err")"
+}
+stamp_key() { cut -d' ' -f2 "$ttl_stamp" 2>/dev/null || true; }
+PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
+ttl_pulls "2524: no stamp"
+grep -Eq '^[0-9]+ [0-9]+$' "$ttl_stamp" && ok || bad "2524: a clean pull writes '<epoch> <key>' ($(cat "$ttl_stamp" 2>&1))"
+PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
+ttl_skips "2524: second start inside the TTL"
+grep -q 'orchestration worker-start' "$tmp/orca-route.log" && ok || bad "2524: a start that skips the pull still starts the worker"
+FLEET_PULL_TTL_SEC=0 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
+ttl_pulls "2524: FLEET_PULL_TTL_SEC=0"
+PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium --force-pull
+ttl_pulls "2524: --force-pull"
+key=$(stamp_key)
+printf '%s %s\n' "$(( $(date +%s) - 181 ))" "$key" >"$ttl_stamp"
+PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
+ttl_pulls "2524: a stamp older than 180 s"
+printf '%s %s\n' "$(( $(date +%s) - 100 ))" "$key" >"$ttl_stamp"
+FLEET_PULL_TTL_SEC=60 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
+ttl_pulls "2524: a stamp older than a custom FLEET_PULL_TTL_SEC"
+printf '%s %s\n' "$(( $(date +%s) - 100 ))" "$key" >"$ttl_stamp"
+PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
+ttl_skips "2524: a 100 s old stamp inside the default TTL"
+for bad_stamp in 'garbage' "12x $key" '' "$(( $(date +%s) + 600 )) $key" "$(date +%s) 999"; do
+  printf '%s\n' "$bad_stamp" >"$ttl_stamp"
+  PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
+  ttl_pulls "2524: stamp '$bad_stamp' is rejected"
+done
+rm -f "$ttl_stamp"
+FLEET_PULL_TTL_SEC=abc PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
+FLEET_PULL_TTL_SEC=abc PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
+ttl_pulls "2524: a malformed FLEET_PULL_TTL_SEC always pulls"
+route_state=$route_state_saved
+
 echo "worker-startup-route-1: $pass passed, $fail failed"
 [ "$fail" = 0 ]
