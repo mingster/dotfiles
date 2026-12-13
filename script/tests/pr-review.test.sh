@@ -216,6 +216,13 @@ grep -qi 'style.*never a FAIL' "$tmp/claude-args" || fail "prompt says style is 
 grep -qi 'every defect' "$tmp/claude-args" || fail "prompt says to name every defect"
 grep -qi 'customer-visible' "$tmp/claude-args" || fail "prompt names customer-visible failure first"
 grep -qi 'changelog' "$tmp/claude-args" || fail "prompt says changelog-only claims are notes not FAIL alone"
+# #2559: the blocker rubric, the Notes heading and the Class line.
+for phrase in 'data loss or corruption' 'a security or permission hole' 'a main user flow that breaks' \
+  'an acceptance line that is not met' 'a failed write (create, update, delete, payment)' "'Notes:' heading" \
+  "'Class: mechanical'" "'Class: repeat'" "'Class: design'" 'When unsure, design.' \
+  'When unsure whether data or money can be lost, FAIL.' 'A note must never hide a blocker.'; do
+  grep -Fq -- "$phrase" "$tmp/claude-args" || fail "prompt names: $phrase"
+done
 [ -s "$root/script/review-prompt.txt" ] || fail "script/review-prompt.txt exists and is non-empty"
 while IFS= read -r prompt_line || [ -n "$prompt_line" ]; do
   [ -n "$prompt_line" ] || continue

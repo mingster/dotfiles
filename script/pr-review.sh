@@ -593,8 +593,8 @@ if [ -n "$failed_head" ]; then
   # Same reviewer: the agent (line 2) and model (line 1) of the newest earlier Review FAIL that names both.
   prefer_pair=$(jq -r '[.[] | (.body // "" | split("\n")) as $ls | select($ls[0] | test("^Review: FAIL"))] | last // {}
     | (.body // "" | split("\n")) as $ls
-    | (try (($ls[1] // "") | capture("^Class: [a-z]+ agent=(?<a>[^ ]+)").a) catch "") as $a
-    | (try (($ls[0] // "") | capture(" model=(?<m>[^ ]+)").m) catch "") as $m
+    | (try (($ls[1] // "") | capture("^Class: [a-z]+ agent=(?<a>[^[:space:]]+)").a) catch "") as $a
+    | (try (($ls[0] // "") | capture(" model=(?<m>[^[:space:]]+)").m) catch "") as $m
     | if $a != "" and $m != "" then "\($a):\($m)" else "" end' <<<"$all_comments_json" 2>/dev/null) || prefer_pair=""
 fi
 
