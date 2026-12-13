@@ -86,6 +86,12 @@ F
 cat > "$tmp/claude" <<'F'
 #!/usr/bin/env bash
 echo "$*" > "$FAKE/claude-args"
+model=""
+prev=""
+for arg in "$@"; do [ "$prev" != --model ] || model=$arg; prev=$arg; done
+echo "$model" >> "$FAKE/claude-models"
+# #2499: the models named in FAKE_CLAUDE_FAILS are refused: no verdict line, non-zero exit.
+case " ${FAKE_CLAUDE_FAILS:-} " in *" $model "*) echo "refused: $model" >&2; exit 1 ;; esac
 # #1841: another run posts its Review on this head while this one is still reviewing.
 [ -z "${FAKE_RACE_COMMENTS:-}" ] || cp "$FAKE_RACE_COMMENTS" "$FAKE/issue-comments.json"
 cat issues.json > "$FAKE/seen-issues"
@@ -120,7 +126,8 @@ F
 cat > "$tmp/review-usage-gate" <<'F'
 #!/usr/bin/env bash
 echo "$*" > "$FAKE/gate-args"
-echo "--agent claude --model sonnet"
+echo "$*" >> "$FAKE/gate-log"
+echo "--agent claude --model ${FAKE_GATE_MODEL:-sonnet}"
 F
 chmod +x "$tmp/review-usage-gate"
 chmod +x "$tmp/gh" "$tmp/claude" "$tmp/git"
@@ -150,7 +157,7 @@ run() {
 }
 run_pr() {
   local pr_num=$1
-  rm -f "$tmp/posted" "$tmp/calls" "$tmp/claude-args" "$tmp/status-calls" "$tmp/claude-invocations" "$tmp/gate-args"
+  rm -f "$tmp/posted" "$tmp/calls" "$tmp/claude-args" "$tmp/status-calls" "$tmp/claude-invocations" "$tmp/gate-args" "$tmp/gate-log" "$tmp/claude-models"
   local pr_head=${PR_HEAD:-$sha}
   FAKE="$tmp" FAKE_HEAD=${FAKE_HEAD:-${HEAD_NOW:-$pr_head}} PATH="$tmp:$PATH" \
     GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-fake/o}" \
@@ -447,6 +454,55 @@ for opus_id in opus claude-opus-5-5; do
   grep -q 'model=opus' "$tmp/posted" && fail "a $opus_id builder is never reviewed by opus"
   rm -f "$tmp/pr-body"
 done
+
+# #2499: a Fable Strong reviewer that fails with no verdict falls to Opus
+issue_comments_set
+printf 'Review: PASS\n' > "$tmp/answer"
+echo web/src/a.ts > "$tmp/files"
+if ! FAKE_LABEL_STRONG=1 FAKE_CLAUDE_FAILS=fable run; then fail "a failed Fable Strong reviewer falls to Opus"; fi
+grep -qE "^Review: PASS head=$sha model=opus( patch=[^ ]+)?\$" "$tmp/posted" || fail "the Opus fallback posts model=opus"
+[ "$(tr '\n' ' ' < "$tmp/claude-models")" = "fable opus " ] || fail "the fallback runs fable, then opus"
+sed -n 1p "$tmp/gate-log" | grep -q -- '--skip-model' && fail "the first pick skips no model"
+sed -n 2p "$tmp/gate-log" | grep -q -- '--skip-model fable' || fail "the second pick skips fable"
+
+# Opus failing too fails the review: two runs, nothing posted
+if FAKE_LABEL_STRONG=1 FAKE_CLAUDE_FAILS="fable opus" run 2>/dev/null; then fail "a failed Opus fallback fails the review"; fi
+[ ! -e "$tmp/posted" ] || fail "a failed Opus fallback posts no Review"
+[ "$(tr '\n' ' ' < "$tmp/claude-models")" = "fable opus " ] || fail "the fallback is tried once"
+
+# An Opus builder is not reviewed by Opus: a failed Fable reviewer fails the review
+printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=claude-opus-5-5\n' > "$tmp/pr-body"
+if FAKE_LABEL_STRONG=1 FAKE_CLAUDE_FAILS=fable run 2>/dev/null; then fail "an Opus builder gets no Opus fallback"; fi
+[ "$(tr '\n' ' ' < "$tmp/claude-models")" = "fable " ] || fail "an Opus builder is never reviewed by opus after a Fable failure"
+rm -f "$tmp/pr-body"
+
+# A gate that already picked Fable or Opus is not upgraded
+for gate_model in claude-opus-5-5 claude-fable-5-2; do
+  issue_comments_set
+  FAKE_LABEL_STRONG=1 FAKE_GATE_MODEL=$gate_model run
+  grep -q "model=$gate_model" "$tmp/posted" || fail "a Strong review keeps the gate's $gate_model"
+done
+
+# The real gate with fake readings: --skip-model fable still returns a Claude reviewer, so the fallback reaches Opus
+mkdir -p "$tmp/real-state" "$tmp/real-bin"
+for cli in agy grok orca security curl copilot; do printf '#!/bin/sh\nexit 1\n' > "$tmp/real-bin/$cli"; chmod +x "$tmp/real-bin/$cli"; done
+now=$(date +%s)
+printf '{"seven_day":{"used_percentage":10,"resets_at":%s},"_written_at":%s}' "$((now + 86400))" "$now" > "$tmp/real-state/claude-rate-limits.json"
+py=$(python3 -c 'import sys; print(sys.executable)')
+cp "$tmp/review-usage-gate" "$tmp/review-usage-gate.fake"
+cat > "$tmp/review-usage-gate" <<F
+#!/usr/bin/env bash
+echo "\$*" >> "$tmp/gate-log"
+HOME="$tmp" PATH="$tmp/real-bin:\$PATH" USAGE_GATE_STATE="$tmp/real-state" USAGE_GATE_ORCA=false \\
+  USAGE_GATE_PRESETS="$root/.orca/presets.json" FLEET_PULL_CONFIG=/nonexistent \\
+  "$py" "$root/script/usage-gate.py" "\$@" | tee -a "$tmp/real-picks"
+F
+issue_comments_set
+if ! AUTHOR_FAMILY=gemini FAKE_LABEL_STRONG=1 FAKE_CLAUDE_FAILS=fable run; then fail "the real gate's second pick reaches Opus"; fi
+grep -q "model=opus" "$tmp/posted" || fail "the real gate fallback posts model=opus"
+sed -n 2p "$tmp/gate-log" | grep -q -- '--avoid-family gemini.*--skip-model fable' || fail "the real gate is asked to skip fable"
+[ "$(grep -c -- '--agent claude' "$tmp/real-picks")" = 2 ] || fail "the real gate returns a Claude reviewer both times"
+mv "$tmp/review-usage-gate.fake" "$tmp/review-usage-gate"
 
 # #1396: size:L on the PR or on its closing issue raises the Review like review-strong
 issue_comments_set
