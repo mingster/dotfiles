@@ -24,7 +24,7 @@ wp = load('worker_placement_2504', 'worker-placement.py')
 
 from test_fleet_watch_1730 import PICK, REPO, pr, scan_config  # noqa: E402
 
-# riben.life PR 13381: server code plus new copy in the locale files, no screen changed.
+# A project PR (13381): server code plus new copy in the locale files, no screen changed.
 PR_13381 = [
     'changelog.d/12991-mi3c-material-ai-paste.md',
     'web/src/actions/storeAdmin/inventory/__tests__/parse-material-paste.test.ts',
