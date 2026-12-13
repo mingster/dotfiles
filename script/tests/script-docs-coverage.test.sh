@@ -37,7 +37,6 @@ fi
 model_sites='script/fleet-watch.config.example.json
 script/fleet-watch.py
 script/pr-body-gate.py
-script/pr-review.sh
 script/usage-gate.config.json
 script/usage-gate.py
 script/worker-startup.sh'

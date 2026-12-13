@@ -260,7 +260,19 @@ setup_route_fixtures() {
 # Builder route: fullstack-dev and light refuse antigravity, grok and cursor while pick allows Claude.
 cat >"$tmp/pick-stub.py" <<'EOS'
 #!/usr/bin/env python3
-import os, sys
+import json, os, sys
+_print = print
+def print(text, file=None):
+    """The usage-gate pick --json contract (#2534): a flag line becomes the selected candidate with its cli_args."""
+    if file is not None:
+        return _print(text, file=file)
+    words = text.split()
+    if "--agent" not in words:
+        return _print(json.dumps({"selected": None}))
+    flag = lambda name: words[words.index(name) + 1] if name in words else ""
+    provider, model, effort = flag("--agent"), flag("--model"), flag("--effort")
+    cli_args = (["-m", model] if provider == "grok" else ["--model", model]) + (["--effort", effort] if effort else [])
+    _print(json.dumps({"selected": {"provider": provider, "model": model, "cli_args": cli_args}}))
 mode = os.environ.get("PICK_STUB_MODE", "cursor")
 role = sys.argv[sys.argv.index("--role") + 1] if "--role" in sys.argv else ""
 tier = sys.argv[sys.argv.index("--tier") + 1] if "--tier" in sys.argv else ""
@@ -268,6 +280,9 @@ with open(os.environ["PICK_STUB_LOG"], "a") as handle:
     handle.write(role + (" " + tier if tier else "") + (" --sensitive" if "--sensitive" in sys.argv else "") + (" host=" + sys.argv[sys.argv.index("--host") + 1] if "--host" in sys.argv else "") + "\n")
 if mode == "raw":
     print(os.environ["PICK_STUB_FLAGS"])
+    raise SystemExit(0)
+if mode == "json":
+    _print(os.environ["PICK_STUB_JSON"])
     raise SystemExit(0)
 if tier == "medium":
     print("--agent claude --model opus --effort medium")

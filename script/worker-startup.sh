@@ -27,8 +27,9 @@
 # worker-startup.sh adopt the picked pair; passing an explicit --agent/--model that disagrees with the pick is refused.
 # --tier strong (or a size:L issue) asks for the Strong pick and --tier medium (or a size:M issue) for the medium one;
 # strong wins over medium. A size:M Claude start must run the model the pick names (#2499).
-# The pick's --effort is forwarded to Orca for Claude only (#2509): on an auto-pick, a swap to the pick's Claude model, or
-# an explicit start on the picked model whose id has no effort suffix. Every other start carries no --effort.
+# The pick runs with --json (#2534): the start takes its provider and model, and forwards every cli_args flag after the
+# model pair (the gate gives only Claude an --effort, #2509) on an auto-pick, a swap to the pick's Claude model, or an
+# explicit start on the picked model whose id has no effort suffix. Every other start carries none.
 # --on ENV over its load limit, or naming the coordinator host past its workload budget (5 small jobs or 1 heavy job,
 # never both), exits 4 unless --force-host REASON is given. Over twice its load limit, --force-host is not enough: it exits 4
 # naming the least loaded host unless --owner-named-host REASON is given too (#2505).
@@ -1528,16 +1529,18 @@ builder_is_complex() { # <role> <spec_file> <title>
   grep -qx 'size:L' <<<"$labels_text"
 }
 
-# An explicit start takes the pick's effort, unless its model id already ends in one (claude-sonnet-5-5-medium, -high-fast).
-adopt_pick_effort() { # reads agent, model and want_effort; sets effort and effort_for
+# An explicit start on the picked model takes the pick's cli_args after its model pair, unless its model id already
+# ends in an effort (claude-sonnet-5-5-medium, -high-fast).
+adopt_pick_effort() { # reads agent, model and want_extra; sets effort_args and effort_for
   case "${model%-fast}" in *-low|*-medium|*-high|*-xhigh|*-max) return 0 ;; esac
-  effort=$want_effort effort_for="$agent/$model"
+  effort_args=(${want_extra[@]+"${want_extra[@]}"}) effort_for="$agent/$model"
 }
 
 # Single-point builder provider pick, run once after placement with --host <placed host> (#2374).
 # Reads and (when --agent was omitted) updates run_mode's agent, model and spec variables.
 resolve_builder_provider() { # <placed_host> <agy_swapped>
-  local placed_host=$1 agy_swapped=${2:-} role pick_role kind pick_py pick_out pick_err flags strong='' want_agent want_model want_effort
+  local placed_host=$1 agy_swapped=${2:-} role pick_role kind pick_py pick_out pick_err flags strong='' want_agent want_model
+  local want_extra=() flag
   local effective_avoid_provider=$avoid_provider effective_bounded=$bounded pick_args=() pick_ec=0 medium='' medium_start=''
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
@@ -1574,7 +1577,7 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
   fi
   pick_py=${USAGE_GATE_PICK:-${USAGE_GATE_CLI:-$here/usage-gate.py}}
   pick_err="$state_dir/pick-route.err"
-  pick_args=(pick --role "$pick_role")
+  pick_args=(pick --role "$pick_role" --json)
   [ -z "$strong" ] || pick_args+=(--tier strong)
   [ -z "$medium" ] || pick_args+=(--tier medium)
   [ -z "$sensitive" ] || pick_args+=(--sensitive)
@@ -1585,10 +1588,14 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
   [ -z "$placed_host" ] || pick_args+=(--host "$placed_host")
   [ "${FLEET_WATCH:-}" != 1 ] || pick_args+=(--auto)
   pick_out=$("$python3" "$pick_py" "${pick_args[@]}" 2>"$pick_err") || pick_ec=$?
-  flags=$(printf '%s\n' "$pick_out" | awk '/^--agent /{line=$0} END{print line}')
-  want_agent=$(printf '%s\n' "$flags" | awk '{for (i = 1; i < NF; i++) if ($i == "--agent") print $(i + 1)}')
-  want_model=$(printf '%s\n' "$flags" | awk '{for (i = 1; i < NF; i++) if ($i == "--model") print $(i + 1)}')
-  want_effort=$(printf '%s\n' "$flags" | awk '{for (i = 1; i < NF; i++) if ($i == "--effort") print $(i + 1)}')
+  # #2534: the pick's provider, model and cli_args come as is. Orca names the model with --model, so the start passes
+  # the selected model and every cli_args flag after its model pair (a Claude effort); nothing is stripped or renamed.
+  want_agent=$(jq -r '.selected.provider // empty' <<<"$pick_out" 2>/dev/null) || want_agent=''
+  want_model=$(jq -r '.selected.model // empty' <<<"$pick_out" 2>/dev/null) || want_model=''
+  while IFS= read -r flag; do [ -z "$flag" ] || want_extra+=("$flag"); done < <(jq -r '.selected.cli_args[2:][]?' <<<"$pick_out" 2>/dev/null)
+  flags=''
+  [ -z "$want_agent" ] || flags="--agent $want_agent --model $want_model"
+  [ "${#want_extra[@]}" -eq 0 ] || flags+=$(printf ' %s' "${want_extra[@]}")
   if [ -z "$agent" ]; then
     # Another provider was already excluded, so the pick could still end on Grok for a host with no grok_hosts key: queue.
     if [ "$want_agent" = grok ] && [ -n "$environment" ] && ! fleet_pull_has_grok_hosts; then
@@ -1602,7 +1609,7 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
     fi
     agent=$want_agent
     model=$want_model
-    effort=$want_effort effort_for="$agent/$model"
+    effort_args=(${want_extra[@]+"${want_extra[@]}"}) effort_for="$agent/$model"
     spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model")
     return 0
   fi
@@ -1610,7 +1617,7 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
   # for this unit's size, so the start takes it instead of being refused for the sonnet the swap wrote (#2499).
   if [ -n "$agy_swapped" ] && [ "$agent" = claude ] && [ "$want_agent" = claude ] && [ -n "$want_model" ]; then
     model=$want_model
-    effort=$want_effort effort_for="$agent/$model"
+    effort_args=(${want_extra[@]+"${want_extra[@]}"}) effort_for="$agent/$model"
     spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model")
     return 0
   fi
@@ -2375,7 +2382,7 @@ run_mode() {
     fi
   fi
 
-  local agy_swapped='' effort='' effort_for='' # the pick's effort and the agent/model it was picked for (#2509)
+  local agy_swapped='' effort_args=() effort_for='' # the pick's cli_args after its model pair, and the agent/model it was picked for (#2509, #2534)
   if [ "$explicit_on" != 1 ] && [ -z "$environment" ] && [ -z "$wt" ] && [ -z "$merge_worker" ]; then
     apply_worker_placement "$spec" "$repo" --record "$agent"
     if [ -n "${WORKER_STARTUP_PLACED_NO_AGY:-}" ]; then
@@ -2647,10 +2654,8 @@ run_mode() {
   }
   start_agent_worker() { # starts the worker for the current agent, model and brief
     local ec
-    local -a effort_args=()
-    if [ "$agent" = claude ] && [ -n "$effort" ] && [ "$agent/$model" = "$effort_for" ]; then
-      effort_args=(--effort "$effort")
-    fi
+    local -a pick_flags=()
+    [ "$agent/$model" != "$effort_for" ] || pick_flags=(${effort_args[@]+"${effort_args[@]}"})
     if [ "$agent" = grok ] && [ -z "$environment" ]; then
       grok_trust_worktree "$wt" || { echo "worker-startup: could not pre-trust $wt for grok (#1312)" >&2; start_failed 1; }
     fi
@@ -2663,11 +2668,11 @@ run_mode() {
       fi
     fi
     if [ -n "$environment" ]; then
-      start_with_startup_retry bash "$here/start-remote-worker.sh" --run "$run" --spec "$brief" --agent "$agent" --model "$model" ${effort_args[@]+"${effort_args[@]}"} \
+      start_with_startup_retry bash "$here/start-remote-worker.sh" --run "$run" --spec "$brief" --agent "$agent" --model "$model" ${pick_flags[@]+"${pick_flags[@]}"} \
         --on "$environment" --worktree "path:$wt" --task-title "$title" --from "$from" --json || { ec=$?; started_despite_failure "$ec" || start_failed "$ec"; }
     else
       start_with_startup_retry pr_review_gates_orchestration_worker_start "$agent" "$model" "$wt" -- \
-        --run "$run" --spec "$brief" --agent "$agent" --model "$model" ${effort_args[@]+"${effort_args[@]}"} \
+        --run "$run" --spec "$brief" --agent "$agent" --model "$model" ${pick_flags[@]+"${pick_flags[@]}"} \
         --worktree "path:$wt" --task-title "$title" --from "$from" || { ec=$?; started_despite_failure "$ec" || start_failed "$ec"; }
     fi
   }

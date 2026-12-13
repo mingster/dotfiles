@@ -13,17 +13,16 @@ REVIEW_MODEL_STRONG='^\.github/|^\.claude/hooks/|^\.orca/|^script/usage-gate\.py
 # shellcheck source=lib/money-paths.sh
 . "$PR_REVIEW_DIR/lib/money-paths.sh"
 
-review_model_pick() {
-  REVIEW_MODEL=sonnet
+# #2534: a Strong PR (review-strong, size:L, the size:M backend lane, Strong or money paths) asks the gate for the
+# reviewer_strong chain; every other PR for reviewer. The gate alone names the model and its flags.
+review_role_pick() {
+  REVIEW_ROLE=reviewer
   REVIEW_MODEL_DUAL=0
-  if [ "${REVIEW_MODEL_HAS_REVIEW_STRONG:-0}" -eq 1 ]; then
-    REVIEW_MODEL=fable
-  fi
-  if grep -qiE "$REVIEW_MODEL_STRONG" <<<"${REVIEW_MODEL_NAMES_MULTILINE:-}"; then
-    REVIEW_MODEL=fable
+  if [ "${REVIEW_MODEL_HAS_REVIEW_STRONG:-0}" -eq 1 ] || grep -qiE "$REVIEW_MODEL_STRONG" <<<"${REVIEW_MODEL_NAMES_MULTILINE:-}"; then
+    REVIEW_ROLE=reviewer_strong
   fi
   if grep -qiE "$REVIEW_MODEL_MONEY" <<<"${REVIEW_MODEL_NAMES_MULTILINE:-}"; then
-    REVIEW_MODEL=fable
+    REVIEW_ROLE=reviewer_strong
     REVIEW_MODEL_DUAL=1
   fi
 }
@@ -129,18 +128,17 @@ review_run_invoke() {
   : "${REVIEW_RUN_MODEL:?}"
   : "${REVIEW_RUN_PROMPT:?}"
   : "${REVIEW_RUN_WORKDIR:?}"
-  local effort=()
-  [ -n "${REVIEW_RUN_EFFORT:-}" ] && effort=(--effort "$REVIEW_RUN_EFFORT")
+  # #2534: REVIEW_RUN_ARGS is the pick's cli_args, the model and effort flags this provider's CLI takes, passed as is.
+  local args=("${REVIEW_RUN_ARGS[@]}")
   case "$REVIEW_RUN_AGENT" in
     claude)
-      (cd "$REVIEW_RUN_WORKDIR" && claude -p "$REVIEW_RUN_PROMPT" --model "$REVIEW_RUN_MODEL" \
-        "${effort[@]+"${effort[@]}"}" \
+      (cd "$REVIEW_RUN_WORKDIR" && claude -p "$REVIEW_RUN_PROMPT" "${args[@]}" \
         --allowedTools "Read,Grep,Glob" --disallowedTools "Bash,Edit,Write,WebFetch,WebSearch")
       ;;
     antigravity)
       local out errf status=0 gate_rc=0 gate_err
       errf=$(mktemp)
-      out=$(cd "$REVIEW_RUN_WORKDIR" && "$PR_REVIEW_DIR/../bin/agy" --model "$REVIEW_RUN_MODEL" --dangerously-skip-permissions \
+      out=$(cd "$REVIEW_RUN_WORKDIR" && "$PR_REVIEW_DIR/../bin/agy" "${args[@]}" --dangerously-skip-permissions \
         -p "$REVIEW_RUN_PROMPT" 2>"$errf") || status=$?
       printf '%s\n' "$out"
       cat "$errf" >&2
@@ -167,8 +165,7 @@ review_run_invoke() {
       # keeps a headless run from waiting on a prompt; it does not stop writes.
       local gout gerrf gstatus=0 ggate_rc=0 ggate_err
       gerrf=$(mktemp)
-      gout=$(cd "$REVIEW_RUN_WORKDIR" && grok -p "$REVIEW_RUN_PROMPT" -m "$REVIEW_RUN_MODEL" \
-        "${effort[@]+"${effort[@]}"}" --permission-mode dontAsk --disable-web-search \
+      gout=$(cd "$REVIEW_RUN_WORKDIR" && grok -p "$REVIEW_RUN_PROMPT" "${args[@]}" --permission-mode dontAsk --disable-web-search \
         --tools "read_file,grep,list_dir" --disallowed-tools "search_tool,use_tool" 2>"$gerrf") || gstatus=$?
       printf '%s\n' "$gout"
       cat "$gerrf" >&2
@@ -199,7 +196,7 @@ review_run_invoke() {
       }
       cerrf=$(mktemp)
       cout=$(cd "$REVIEW_RUN_WORKDIR" && copilot -p "$REVIEW_RUN_PROMPT" -s --no-ask-user --no-color \
-        --model "$REVIEW_RUN_MODEL" --allow-tool=read --deny-tool=shell --deny-tool=write 2>"$cerrf") || cstatus=$?
+        "${args[@]}" --allow-tool=read --deny-tool=shell --deny-tool=write 2>"$cerrf") || cstatus=$?
       printf '%s\n' "$cout"
       cat "$cerrf" >&2
       # No verdict: an out of credit or model not available reply is recorded in the gate, then the reviewer re-picks.
@@ -223,7 +220,7 @@ review_run_invoke() {
     cursor)
       local agent_cmd=agent
       command -v agent >/dev/null 2>&1 || agent_cmd=cursor-agent
-      (cd "$REVIEW_RUN_WORKDIR" && "$agent_cmd" -p "$REVIEW_RUN_PROMPT" --model "$REVIEW_RUN_MODEL" \
+      (cd "$REVIEW_RUN_WORKDIR" && "$agent_cmd" -p "$REVIEW_RUN_PROMPT" "${args[@]}" \
         --mode ask)
       ;;
     *)
@@ -600,113 +597,72 @@ fi
 
 REVIEW_MODEL_HAS_REVIEW_STRONG=$((has_review_strong || size_m_backend))
 REVIEW_MODEL_NAMES_MULTILINE=$names
-review_model_pick
+review_role_pick
 
 author_family=$(review_author_family "$repo" "$pr")
 gate=${REVIEW_USAGE_GATE:-$HOME/dotfiles/script/usage-gate.py}
 no_ui_flag=""
-avoid_agent="" # the reviewer agent that last hit the wall timeout: the next pick skips its provider (#2450)
 if review_is_non_ui "$names"; then no_ui_flag=--no-ui; fi
-skip_model="" # set to fable once the Fable reviewer failed with no verdict; every later pick skips it (#2499)
-builder_model=""
-# The Claude model an id names, as usage-gate.py claude_model matches it (claude-opus-5-5 is opus).
-claude_word() {
-  local lowered word
-  lowered=$(tr '[:upper:]' '[:lower:]' <<<"$1")
-  for word in fable opus sonnet haiku; do
-    case "$lowered" in *"$word"*) echo "$word"; return 0 ;; esac
-  done
+# The Builder line's agent and model: the gate never offers that pair as the reviewer.
+builder_agent=$(jq -r '.body // ""' "$work/pr.json" | sed -n 's/^Builder: agent=\([^ ]*\) model=.*$/\1/p' | head -1)
+builder_model=$(jq -r '.body // ""' "$work/pr.json" | sed -n 's/^Builder: agent=[^ ]* model=\([^ ]*\).*$/\1/p' | head -1)
+review_failed=() # #2534: --failed <provider:model> for each reviewer that failed or timed out with no verdict
+# One gate pick; prints the selected candidate as JSON, or nothing. Extra arguments go to the gate.
+gate_pick() {
+  "$gate" pick --role "$REVIEW_ROLE" --json ${no_ui_flag:+"$no_ui_flag"} \
+    ${review_failed[@]+"${review_failed[@]}"} "$@" 2> >(grep 'same-family-different-model' >&2) |
+    jq -ce '.selected // empty | select(.provider and .model and (.cli_args | type == "array"))' 2>/dev/null || true
 }
-# Extra arguments go to every gate pick call (the same reviewer walk passes --failed <agent>:<model>). With
-# pick_soft=1 an empty pick returns 1 instead of ending the run. review_pick_raw holds the pair the gate returned.
-pick_reviewer() {
-  local pick_flags="" builder_word
-  if [ -x "$gate" ] || [ -f "$gate" ]; then
-    # The builder's model keeps a same-family fallback from reviewing a build with the model that wrote it.
-    builder_model=$(jq -r '.body // ""' "$work/pr.json" | sed -n 's/^Builder: agent=[^ ]* model=\([^ ]*\).*$/\1/p' | head -1)
-    # #2525: Grok is not a Strong reviewer, so the size:M backend lane skips it while another provider has room.
-    local avoid=$avoid_agent
-    [ -n "$avoid" ] || [ "$size_m_backend" -eq 0 ] || avoid=grok
-    pick_flags=$("$gate" pick --role reviewer --avoid-family "$author_family" \
-      ${builder_model:+--avoid-model "$builder_model"} ${no_ui_flag:+"$no_ui_flag"} ${avoid:+--avoid-provider "$avoid"} ${skip_model:+--skip-model "$skip_model"} ${1+"$@"} 2> >(grep 'same-family-different-model' >&2)) || pick_flags=""
-    if [ -z "$pick_flags" ] && [ "$avoid" != "$avoid_agent" ]; then
-      pick_flags=$("$gate" pick --role reviewer --avoid-family "$author_family" \
-        ${builder_model:+--avoid-model "$builder_model"} ${no_ui_flag:+"$no_ui_flag"} ${skip_model:+--skip-model "$skip_model"} ${1+"$@"} 2> >(grep 'same-family-different-model' >&2)) || pick_flags=""
-    fi
-  fi
-  if [ -z "$pick_flags" ]; then
-    [ "${pick_soft:-0}" -eq 0 ] || return 1
-    echo "cross-family reviewer unavailable" >&2
-    exit 1
-  fi
-  read -r review_agent review_model review_effort < <(python3 - "$pick_flags" <<'PY'
-import shlex, sys
-tokens = shlex.split(sys.argv[1])
-agent = model = effort = ""
-i = 0
-while i < len(tokens):
-    if tokens[i] == "--agent" and i + 1 < len(tokens):
-        agent = tokens[i + 1]
-        i += 2
-        continue
-    if tokens[i] == "--model" and i + 1 < len(tokens):
-        model = tokens[i + 1]
-        i += 2
-        continue
-    if tokens[i] == "--effort" and i + 1 < len(tokens):
-        effort = tokens[i + 1]
-        i += 2
-        continue
-    i += 1
-print(f"{agent} {model} {effort}")
-PY
-  )
-  [ -n "$review_agent" ] && [ -n "$review_model" ] || {
-    [ "${pick_soft:-0}" -eq 0 ] || return 1
-    echo "usage gate returned no reviewer" >&2
-    exit 1
-  }
-  review_pick_raw="$review_agent:$review_model"
-  # Strong review runs Fable, then Opus (owner 2026-12-12, #2499). The reviewer model must differ from the builder model:
-  # a Fable builder gets Opus. Fable, Opus and Sonnet are one family (usage-gate.py family), so this is a model change only.
-  if [ "$review_agent" = claude ] && { [ "$REVIEW_MODEL" = fable ] || [ "$has_review_strong" -eq 1 ] || [ -n "$skip_model" ]; }; then
-    builder_word=$(claude_word "$builder_model")
-    case "$(claude_word "$review_model")" in
-      opus) ;;
-      fable) [ "$builder_word" != fable ] || review_model=opus ;;
-      *)
-        review_model=fable
-        if [ "$builder_word" = fable ] || [ -n "$skip_model" ]; then review_model=opus; fi
-        ;;
-    esac
-    review_effort=${review_effort:-medium}
-  fi
-  # #2525: the size:M backend lane needs a Strong reviewer of another family than the Builder line. Antigravity reviews on
-  # gemini-4-neon-high. A pick that is still not Strong cross-family (Grok, an older Copilot model, or the same-family
-  # Claude fallback when no other family has room) reviews as usual, and the PR keeps its qa verifier.
-  if [ "$size_m_backend" -eq 1 ]; then
-    [ "$review_agent" != antigravity ] || review_model=gemini-4-neon-high
-    if ! review_strong_cross_family "$review_model" "$(jq -r '.body // ""' "$work/pr.json")"; then
-      echo "size:M backend: reviewer $review_agent/$review_model is not a Strong reviewer of another family than the builder; the PR keeps its qa verifier" >&2
-    fi
-  fi
+# Sets review_agent, review_model and review_args from a selected candidate.
+adopt_pick() { # <selected json>
+  review_pick=$1
+  review_agent=$(jq -r .provider <<<"$1")
+  review_model=$(jq -r .model <<<"$1")
+  review_args=()
+  while IFS= read -r arg; do review_args+=("$arg"); done < <(jq -r '.cli_args[]' <<<"$1")
   model=$review_model
+}
+# Picks the reviewer from the gate, skipping every pair in review_failed and the extra --failed arguments. With
+# pick_soft=1 an empty pick returns 1 instead of ending the run.
+pick_reviewer() {
+  local pick="" cross=(--avoid-family "$author_family" ${builder_model:+--avoid-model "$builder_model"})
+  if [ -x "$gate" ] || [ -f "$gate" ]; then
+    # #2525: Grok is not a Strong reviewer, so the size:M backend lane skips it while another provider has room.
+    [ "$size_m_backend" -eq 0 ] || pick=$(gate_pick "${cross[@]}" --avoid-provider grok "$@")
+    [ -n "$pick" ] || pick=$(gate_pick "${cross[@]}" "$@")
+    # reviewer_strong has no same-family fallback in the gate: when no other family has room, pick once more
+    # without --avoid-family, with the Builder line's own pair marked failed, so it never reviews its own build.
+    if [ -z "$pick" ] && [ "$REVIEW_ROLE" = reviewer_strong ]; then
+      pick=$(gate_pick ${builder_model:+--failed "$builder_agent:$builder_model"} "$@")
+      [ -z "$pick" ] || echo "no other family has room: falling back to $(jq -r '"\(.provider) \(.model)"' <<<"$pick"), same-family-different-model" >&2
+    fi
+  fi
+  if [ -z "$pick" ]; then
+    [ "${pick_soft:-0}" -eq 0 ] || return 1
+    echo "cross-family reviewer unavailable; no cold review" >&2
+    exit 1
+  fi
+  adopt_pick "$pick"
+  # #2525: the size:M backend lane needs a Strong reviewer of another family than the Builder line. A pick that is not
+  # (Grok, an older Copilot model, or the same-family fallback) reviews as usual, and the PR keeps its qa verifier.
+  if [ "$size_m_backend" -eq 1 ] && ! review_strong_cross_family "$review_model" "$(jq -r '.body // ""' "$work/pr.json")"; then
+    echo "size:M backend: reviewer $review_agent/$review_model is not a Strong reviewer of another family than the builder; the PR keeps its qa verifier" >&2
+  fi
 }
 pick_reviewer
 # #2559: a fix round prefers the reviewer of the newest earlier Review FAIL. The gate still decides: the walk only
 # marks other pairs --failed, at most 4 pick calls, and keeps the first pick when the gate never returns it.
 if [ -n "$prefer_pair" ] && [ "$review_agent:$review_model" != "$prefer_pair" ]; then
-  first_pick="$review_agent $review_model ${review_effort:-}"
+  first_pick=$review_pick
   walk_failed=()
   pick_calls=1
   while [ "$review_agent:$review_model" != "$prefer_pair" ] && [ "$pick_calls" -lt 4 ]; do
-    walk_failed+=(--failed "$review_pick_raw")
+    walk_failed+=(--failed "$review_agent:$review_model")
     pick_calls=$((pick_calls + 1))
     pick_soft=1 pick_reviewer "${walk_failed[@]}" || break
   done
   if [ "$review_agent:$review_model" != "$prefer_pair" ]; then
-    read -r review_agent review_model review_effort <<<"$first_pick"
-    model=$review_model
+    adopt_pick "$first_pick"
   else
     echo "fix round: same reviewer $prefer_pair as the earlier FAIL" >&2
   fi
@@ -762,66 +718,39 @@ run_reviewer_walled() {
 run_cold_review() {
   REVIEW_RUN_AGENT=$review_agent
   REVIEW_RUN_MODEL=$review_model
-  REVIEW_RUN_EFFORT=${review_effort:-}
+  REVIEW_RUN_ARGS=("${review_args[@]}")
   REVIEW_RUN_PROMPT=$prompt
   REVIEW_RUN_WORKDIR=$work
   run_reviewer_walled
 }
 
-# A Claude reviewer on Fable that failed with no verdict line: re-pick once without Fable and run Opus (#2499).
-# Not for an Opus builder, whose build Opus must not review: that review fails.
-fable_reviewer_failed() { # $1 exit status of the reviewer call
-  [ "$1" -ne 0 ] && [ -z "$skip_model" ] && [ "$review_agent" = claude ] &&
-    [ "$(claude_word "$review_model")" = fable ] && [ "$(claude_word "$builder_model")" != opus ] &&
-    ! plain_verdict <<<"$answer" | grep -qE '^Review: (PASS|FAIL)$'
-}
-
-# An exhausted agy pool or a Grok 402 is blocked (usage-gate exhausted), then the reviewer is re-picked once.
-# A wall timeout (124) re-picks a reviewer from another provider, up to 3 times; no fallback left fails the review.
-# A Fable timeout takes the one-time Opus fallback first and keeps the Claude provider (#2529).
+# #2534: a reviewer call that fails (a refusal, an exhausted pool the gate blocked, exit 75) or hits the wall timeout
+# (124) adds its pair to --failed, and the gate picks the next candidate. No candidate left, or the gate naming a pair
+# that already failed, ends the review non-zero.
 cold_review() {
-  local rc=0 attempts=0 timeouts=0 tried=" "
+  local rc
   while :; do
     rc=0
     answer=$(run_cold_review) || rc=$?
+    [ "$rc" -ne 0 ] || return 0
+    review_failed+=(--failed "$review_agent:$review_model")
     if [ "$rc" -eq 124 ]; then
-      timeouts=$((timeouts + 1))
-      tried+="$review_agent:$review_model "
-      if [ "$timeouts" -ge 3 ]; then
-        echo "reviewer timed out ${timeouts} times; no cold review" >&2
-        return 1
-      fi
-      if fable_reviewer_failed "$rc"; then
-        skip_model=fable
-        echo "reviewer claude $review_model timed out with no verdict; falling back to opus" >&2
-        pick_reviewer
-        continue
-      fi
-      avoid_agent=$review_agent
       echo "reviewer $review_agent $review_model timed out; falling back to the next reviewer" >&2
-      pick_reviewer
-      case "$tried" in
-        *" $review_agent:$review_model "*)
-          echo "no other reviewer to fall back to after the timeout; no cold review" >&2
-          return 1
-          ;;
-      esac
-      continue
+    elif [ "$rc" -eq 75 ]; then
+      echo "reviewer pool exhausted ($review_agent $review_model); re-picking once without it" >&2
+    else
+      echo "reviewer $review_agent $review_model failed (exit $rc); falling back to the next reviewer" >&2
     fi
-    if fable_reviewer_failed "$rc"; then
-      skip_model=fable
-      echo "reviewer claude $review_model failed with no verdict; falling back to opus" >&2
-      pick_reviewer
-      continue
-    fi
-    [ "$rc" -eq 75 ] || return "$rc"
-    attempts=$((attempts + 1))
-    if [ "$attempts" -ge 2 ]; then
-      echo "reviewer pool exhausted twice ($review_agent $review_model); no cold review" >&2
+    pick_soft=1 pick_reviewer || {
+      echo "no other reviewer to fall back to; no cold review" >&2
       return 1
-    fi
-    echo "reviewer pool exhausted ($review_agent $review_model); re-picking once" >&2
-    pick_reviewer
+    }
+    case " ${review_failed[*]} " in
+      *" --failed $review_agent:$review_model "*)
+        echo "the gate named $review_agent $review_model again; no cold review" >&2
+        return 1
+        ;;
+    esac
   done
 }
 

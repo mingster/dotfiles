@@ -16,10 +16,23 @@ PICK_STUB_MODE=raw PICK_STUB_FLAGS='--agent claude --model opus --effort high' r
 effort_line "effort 1: a sensitive auto-pick forwards the effort" '--agent claude --model opus --effort high --worktree'
 PICK_STUB_MODE=raw PICK_STUB_FLAGS='--agent claude --model opus --effort high' route_run "#5|fullstack-dev" claude claude-opus-5-5 --sensitive
 effort_line "effort 3: an explicit start on the picked model forwards the effort" '--agent claude --model claude-opus-5-5 --effort high --worktree'
-PICK_STUB_MODE=raw PICK_STUB_FLAGS='--agent antigravity --model gemini-4-neon-high --effort high' route_run "#5|fullstack-dev" "" ""
-effort_line "effort 6: antigravity gets no effort" '--agent antigravity --model gemini-4-neon-high --worktree'
-PICK_STUB_MODE=raw PICK_STUB_FLAGS='--agent grok --model grok-4.7 --effort high' route_run "#5|fullstack-dev" "" ""
-effort_line "effort 7: grok gets no effort" '--agent grok --model grok-4.7 --worktree'
+PICK_STUB_MODE=raw PICK_STUB_FLAGS='--agent antigravity --model gemini-4-neon-high' route_run "#5|fullstack-dev" "" ""
+effort_line "effort 6: antigravity cli_args with no effort start with none" '--agent antigravity --model gemini-4-neon-high --worktree'
+PICK_STUB_MODE=raw PICK_STUB_FLAGS='--agent grok --model grok-4.7' route_run "#5|fullstack-dev" "" ""
+effort_line "effort 7: grok's -m model pair reaches Orca as --model only" '--agent grok --model grok-4.7 --worktree'
+# #2534: the start reads pick --json and forwards cli_args after the model pair as the gate wrote them, for any
+# provider: the shell strips no effort and renames no model.
+pick_json() { # <provider> <model> <cli_args json>
+  printf '{"selected": {"provider": "%s", "model": "%s", "cli_args": %s}}' "$1" "$2" "$3"
+}
+PICK_STUB_MODE=json PICK_STUB_JSON=$(pick_json antigravity gemini-4-neon-high '["--model", "gemini-4-neon-high", "--effort", "high"]') \
+  route_run "#5|fullstack-dev" "" ""
+effort_line "2534: an antigravity pick's cli_args effort is not stripped" '--agent antigravity --model gemini-4-neon-high --effort high --worktree'
+PICK_STUB_MODE=json PICK_STUB_JSON=$(pick_json claude claude-opus-5-5 '["--model", "claude-opus-5-5", "--effort", "xhigh"]') \
+  route_run "#5|fullstack-dev" "" ""
+effort_line "2534: a Claude pick runs the gate's model id and effort as is" '--agent claude --model claude-opus-5-5 --effort xhigh --worktree'
+PICK_STUB_MODE=json PICK_STUB_JSON='{"selected": null}' route_run "#5|fullstack-dev" "" ""
+[ "$route_ec" = 3 ] && grep -Fq 'no builder provider available' "$tmp/route.err" && ok || bad "2534: a null pick queues (ec=$route_ec) $(cat "$tmp/route.err")"
 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
 effort_line "effort 9: a model id with an effort suffix gets no effort" '--agent claude --model claude-sonnet-5-5-medium --worktree'
 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-opus-5-5

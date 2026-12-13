@@ -143,19 +143,47 @@ exec /usr/bin/git "$@"
 F
 cat > "$tmp/review-usage-gate" <<'F'
 #!/usr/bin/env bash
+# The usage-gate pick --json contract (#2533): {"selected": {provider, model, cli_args}} or a null selected, exit 3.
 echo "$*" > "$FAKE/gate-args"
 echo "$*" >> "$FAKE/gate-log"
+none() { echo '{"selected": null}'; exit 3; }
+say() { # <provider:model>
+  local p=${1%%:*} m=${1#*:} effort=""
+  [ "$p" != claude ] || [ "$role" != reviewer_strong ] || effort=high
+  jq -nc --arg p "$p" --arg m "$m" --arg e "$effort" \
+    '{selected: {provider: $p, model: $m, cli_args: ((if $p == "grok" then ["-m", $m] else ["--model", $m] end) + (if $e != "" then ["--effort", $e] else [] end))}}'
+  exit 0
+}
+role=""; failed=" "; prev=""
+for arg in "$@"; do
+  [ "$prev" != --role ] || role=$arg
+  [ "$prev" != --failed ] || failed+="$arg "
+  prev=$arg
+done
 # #2525: no room once Grok is avoided, so pr-review.sh picks again without avoiding it.
-case "$*" in *"--avoid-provider grok"*) [ -z "${FAKE_GATE_ONLY_GROK:-}" ] || exit 1 ;; esac
+case "$*" in *"--avoid-provider grok"*) [ -z "${FAKE_GATE_ONLY_GROK:-}" ] || none ;; esac
+# #2534: FAKE_GATE_CROSS_EMPTY=1: no candidate of another family than the builder has room.
+case "$*" in *"--avoid-family"*) [ -z "${FAKE_GATE_CROSS_EMPTY:-}" ] || none ;; esac
 # #2559: FAKE_GATE_SEQ lists agent:model picks; each --failed in the call moves one entry on.
 if [ -n "${FAKE_GATE_SEQ:-}" ]; then
   n=$(grep -o -- '--failed' <<<"$*" | wc -l | tr -d ' ')
   read -r -a seq <<<"$FAKE_GATE_SEQ"
-  [ "$n" -lt "${#seq[@]}" ] || exit 1
-  echo "--agent ${seq[$n]%%:*} --model ${seq[$n]#*:}"
-  exit 0
+  [ "$n" -lt "${#seq[@]}" ] || none
+  say "${seq[$n]}"
 fi
-echo "--agent ${FAKE_GATE_AGENT:-claude} --model ${FAKE_GATE_MODEL:-sonnet}"
+# The role's chain, first pair not named --failed. FAKE_GATE_AGENT and FAKE_GATE_MODEL pin one pair for any role.
+if [ -n "${FAKE_GATE_AGENT:-}${FAKE_GATE_MODEL:-}" ]; then
+  chain="${FAKE_GATE_AGENT:-claude}:${FAKE_GATE_MODEL:-sonnet}"
+elif [ "$role" = reviewer_strong ]; then
+  chain=${FAKE_GATE_STRONG:-claude:fable claude:opus}
+else
+  chain=claude:sonnet
+fi
+for pair in $chain; do
+  case "$failed" in *" $pair "*) continue ;; esac
+  say "$pair"
+done
+none
 F
 chmod +x "$tmp/review-usage-gate"
 chmod +x "$tmp/gh" "$tmp/claude" "$tmp/git"
@@ -200,13 +228,16 @@ run_pr() {
     bash "$root/script/pr-review.sh" "$pr_num" "$pr_head" >/dev/null 2> >(tee "$tmp/run-err" >&2)
 }
 fail() { echo "FAIL: $1"; exit 1; }
+# run-err is written by a tee that can finish after a failed run returns: wait up to 2s for the line.
+err_has() { local i; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do grep -q -- "$1" "$tmp/run-err" && return 0; sleep 0.1; done; return 1; }
 issue_comments_set
 echo web/src/a.ts > "$tmp/files"
 
 printf 'Review: PASS\nLooks right.\n' > "$tmp/answer"
 run
 grep -qE "^Review: PASS head=$sha model=sonnet( patch=[^ ]+)?\$" "$tmp/posted" || fail "PASS is posted with the head and model"
-grep -q -- 'pick --role reviewer --avoid-family claude' "$tmp/gate-args" || fail "usage gate picks cross-family reviewer"
+grep -q -- 'pick --role reviewer --json' "$tmp/gate-args" || fail "usage gate picks the reviewer role as JSON"
+grep -q -- '--avoid-family claude' "$tmp/gate-args" || fail "usage gate picks cross-family reviewer"
 
 # Prompt lists the three questions and says style is never a FAIL
 grep -q 'Does the diff meet each acceptance line' "$tmp/claude-args" || fail "prompt names acceptance question"
@@ -466,30 +497,29 @@ echo web/src/a.ts > "$tmp/files"
 FAKE_LABEL_STRONG=1 run
 grep -q 'model=fable' "$tmp/posted" || fail "review-strong uses the stronger model"
 
-# #2499 test 7: a Fable builder, short name or full id, is the same model as the Strong pick: the reviewer falls to Opus
-for fable_id in fable claude-fable-5-2 claude-fable-5-2-high; do
-  issue_comments_set
-  printf 'Review: PASS\n' > "$tmp/answer"
-  echo web/src/a.ts > "$tmp/files"
-  printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=%s\n' "$fable_id" > "$tmp/pr-body"
-  FAKE_LABEL_STRONG=1 run
-  grep -q 'model=opus' "$tmp/posted" || fail "a $fable_id builder gets an opus Strong reviewer"
-  grep -q 'model=fable' "$tmp/posted" && fail "a $fable_id builder is never reviewed by fable"
-  grep -q "avoid-model $fable_id" "$tmp/gate-args" || fail "the picker is told the $fable_id builder model"
-  rm -f "$tmp/pr-body"
+# #2534: a Strong PR asks the gate for reviewer_strong and runs the pick's cli_args as is: the shell names no model.
+issue_comments_set
+printf 'Review: PASS\n' > "$tmp/answer"
+echo web/src/a.ts > "$tmp/files"
+for builder_id in fable claude-fable-5-2-high opus claude-opus-5-5; do
+  printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=%s\n' "$builder_id" > "$tmp/pr-body"
+  FAKE_LABEL_STRONG=1 FAKE_GATE_STRONG="claude:sonnet" run
+  sed -n 1p "$tmp/gate-log" | grep -q -- '--role reviewer_strong' || fail "a Strong PR picks the reviewer_strong role"
+  sed -n 1p "$tmp/gate-log" | grep -q -- "--avoid-model $builder_id" || fail "the picker is told the $builder_id builder model"
+  grep -qE "^Review: PASS head=$sha model=sonnet( patch=[^ ]+)?\$" "$tmp/posted" || fail "a $builder_id build posts the gate's sonnet pick, never a shell upgrade"
+  grep -q -- '--model sonnet --effort high --allowedTools' "$tmp/claude-args" || fail "the reviewer runs the pick's cli_args as is"
 done
-
-# #2499 test 8: an Opus builder gets the Fable Strong reviewer (red on main, where Strong review posted model=opus)
-for opus_id in opus claude-opus-5-5; do
-  issue_comments_set
-  printf 'Review: PASS\n' > "$tmp/answer"
-  echo web/src/a.ts > "$tmp/files"
-  printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=%s\n' "$opus_id" > "$tmp/pr-body"
-  FAKE_LABEL_STRONG=1 run
-  grep -q 'model=fable' "$tmp/posted" || fail "a $opus_id builder gets a fable Strong reviewer"
-  grep -q 'model=opus' "$tmp/posted" && fail "a $opus_id builder is never reviewed by opus"
-  rm -f "$tmp/pr-body"
+# No other family has room: one more reviewer_strong pick in the builder's family with the builder's pair --failed.
+for builder_id in fable opus; do
+  printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=%s\n' "$builder_id" > "$tmp/pr-body"
+  FAKE_LABEL_STRONG=1 FAKE_GATE_CROSS_EMPTY=1 run
+  [ "$(wc -l < "$tmp/gate-log" | tr -d ' ')" = 2 ] || fail "a $builder_id build with no cross-family room picks twice"
+  sed -n 2p "$tmp/gate-log" | grep -q -- "--failed claude:$builder_id" || fail "the same-family pick marks the $builder_id builder pair --failed"
+  sed -n 2p "$tmp/gate-log" | grep -q -- '--avoid-family' && fail "the same-family pick drops --avoid-family"
+  grep -q "model=$builder_id" "$tmp/posted" && fail "a $builder_id build is never reviewed by $builder_id"
+  grep -q 'same-family-different-model' "$tmp/run-err" || fail "the same-family pick is reported"
 done
+rm -f "$tmp/pr-body"
 
 # #2525: a size:M pure backend PR gets a Strong reviewer (Fable for a Sonnet build), skips Grok and never carries a PASS.
 # UI, money, auth, schema, protected and *.database.test.* paths, and an issue that is not size:M or asks for design
@@ -563,58 +593,66 @@ done
 rm -f "$tmp/issue-json"
 echo web/src/a.ts > "$tmp/files"
 
-# #2499: a Fable Strong reviewer that fails with no verdict falls to Opus
+# #2534: a Strong reviewer that refuses (no verdict, non-zero) is marked --failed and the gate picks the next one
 issue_comments_set
 printf 'Review: PASS\n' > "$tmp/answer"
 echo web/src/a.ts > "$tmp/files"
-if ! FAKE_LABEL_STRONG=1 FAKE_CLAUDE_FAILS=fable run; then fail "a failed Fable Strong reviewer falls to Opus"; fi
-grep -qE "^Review: PASS head=$sha model=opus( patch=[^ ]+)?\$" "$tmp/posted" || fail "the Opus fallback posts model=opus"
-[ "$(tr '\n' ' ' < "$tmp/claude-models")" = "fable opus " ] || fail "the fallback runs fable, then opus"
-sed -n 1p "$tmp/gate-log" | grep -q -- '--skip-model' && fail "the first pick skips no model"
-sed -n 2p "$tmp/gate-log" | grep -q -- '--skip-model fable' || fail "the second pick skips fable"
+if ! FAKE_LABEL_STRONG=1 FAKE_CLAUDE_FAILS=fable run; then fail "a refused Fable Strong reviewer falls to the gate's next pick"; fi
+grep -qE "^Review: PASS head=$sha model=opus( patch=[^ ]+)?\$" "$tmp/posted" || fail "the next pick posts model=opus"
+[ "$(tr '\n' ' ' < "$tmp/claude-models")" = "fable opus " ] || fail "the refusal runs fable, then opus"
+sed -n 1p "$tmp/gate-log" | grep -q -- '--failed' && fail "the first pick marks nothing failed"
+sed -n 2p "$tmp/gate-log" | grep -q -- '--failed claude:fable' || fail "the second pick marks claude:fable --failed"
+grep -q -- '--skip-model' "$tmp/gate-log" && fail "no shell model skip"
 
-# Opus failing too fails the review: two runs, nothing posted
-if FAKE_LABEL_STRONG=1 FAKE_CLAUDE_FAILS="fable opus" run 2>/dev/null; then fail "a failed Opus fallback fails the review"; fi
-[ ! -e "$tmp/posted" ] || fail "a failed Opus fallback posts no Review"
-[ "$(tr '\n' ' ' < "$tmp/claude-models")" = "fable opus " ] || fail "the fallback is tried once"
+# Every reviewer_strong candidate refuses: non-zero, nothing posted, each runs once, no loop
+if FAKE_LABEL_STRONG=1 FAKE_CLAUDE_FAILS="fable opus" run 2>/dev/null; then fail "every candidate refused fails the review"; fi
+[ ! -e "$tmp/posted" ] || fail "every candidate refused posts no Review"
+[ "$(tr '\n' ' ' < "$tmp/claude-models")" = "fable opus " ] || fail "each refused candidate runs once"
+sed -n 3p "$tmp/gate-log" | grep -q -- '--failed claude:fable --failed claude:opus' || fail "the last pick names both failed pairs"
+err_has 'no other reviewer to fall back to' || fail "no candidate left is reported"
 
-# An Opus builder is not reviewed by Opus: a failed Fable reviewer fails the review
+# An Opus build with no cross-family room is never reviewed by Opus after Fable refuses
 printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=claude-opus-5-5\n' > "$tmp/pr-body"
-if FAKE_LABEL_STRONG=1 FAKE_CLAUDE_FAILS=fable run 2>/dev/null; then fail "an Opus builder gets no Opus fallback"; fi
-[ "$(tr '\n' ' ' < "$tmp/claude-models")" = "fable " ] || fail "an Opus builder is never reviewed by opus after a Fable failure"
+if FAKE_LABEL_STRONG=1 FAKE_GATE_CROSS_EMPTY=1 FAKE_GATE_STRONG="claude:fable claude:claude-opus-5-5" FAKE_CLAUDE_FAILS=fable run 2>/dev/null; then
+  fail "an Opus build gets no Opus review after Fable refuses"
+fi
+[ "$(tr '\n' ' ' < "$tmp/claude-models")" = "fable " ] || fail "an Opus builder is never reviewed by its own model after a Fable refusal"
 rm -f "$tmp/pr-body"
 
-# #2529: a Fable Strong reviewer that hits the wall timeout falls to Opus, not to another provider
+# A gate that names a pair that already failed ends the review: no loop
+if FAKE_GATE_SEQ="claude:sonnet claude:sonnet" FAKE_CLAUDE_FAILS=sonnet run 2>/dev/null; then fail "a repeated failed pair fails the review"; fi
+[ "$(tr '\n' ' ' < "$tmp/claude-models")" = "sonnet " ] || fail "a repeated failed pair runs once"
+err_has 'named claude sonnet again' || fail "the repeated pair is reported"
+
+# #2534: a Strong reviewer that hits the wall timeout is marked --failed the same way; its provider stays eligible
 issue_comments_set
 printf 'Review: PASS\n' > "$tmp/answer"
 echo web/src/a.ts > "$tmp/files"
-if ! PR_REVIEW_WALL_TIMEOUT_SEC=2 FAKE_LABEL_STRONG=1 FAKE_CLAUDE_SLOW=fable run 2>"$tmp/err"; then cat "$tmp/err"; fail "a timed-out Fable Strong reviewer falls to Opus"; fi
-grep -qE "^Review: PASS head=$sha model=opus( patch=[^ ]+)?\$" "$tmp/posted" || fail "the Opus timeout fallback posts model=opus"
+if ! PR_REVIEW_WALL_TIMEOUT_SEC=2 FAKE_LABEL_STRONG=1 FAKE_CLAUDE_SLOW=fable run 2>"$tmp/err"; then cat "$tmp/err"; fail "a timed-out Fable Strong reviewer falls to the next pick"; fi
+grep -qE "^Review: PASS head=$sha model=opus( patch=[^ ]+)?\$" "$tmp/posted" || fail "the timeout fallback posts model=opus"
 [ "$(tr '\n' ' ' < "$tmp/claude-models")" = "fable opus " ] || fail "the timeout fallback runs fable, then opus"
-sed -n 2p "$tmp/gate-log" | grep -q -- '--skip-model fable' || fail "the pick after a Fable timeout skips fable"
+sed -n 2p "$tmp/gate-log" | grep -q -- '--failed claude:fable' || fail "the pick after a Fable timeout marks claude:fable --failed"
 sed -n 2p "$tmp/gate-log" | grep -q -- '--avoid-provider' && fail "the pick after a Fable timeout keeps the claude provider"
 
 # Fable and Opus both time out: non-zero, nothing posted, each runs once
 start=$SECONDS
-if PR_REVIEW_WALL_TIMEOUT_SEC=2 FAKE_LABEL_STRONG=1 FAKE_CLAUDE_SLOW="fable opus" run 2>/dev/null; then fail "a timed-out Opus fallback fails the review"; fi
+if PR_REVIEW_WALL_TIMEOUT_SEC=2 FAKE_LABEL_STRONG=1 FAKE_CLAUDE_SLOW="fable opus" run 2>/dev/null; then fail "every candidate timed out fails the review"; fi
 [ $((SECONDS - start)) -lt 30 ] || fail "two timeouts end without hanging"
-[ ! -e "$tmp/posted" ] || fail "a timed-out Opus fallback posts no Review"
-[ "$(tr '\n' ' ' < "$tmp/claude-models")" = "fable opus " ] || fail "the timeout fallback is tried once"
+[ ! -e "$tmp/posted" ] || fail "every candidate timed out posts no Review"
+[ "$(tr '\n' ' ' < "$tmp/claude-models")" = "fable opus " ] || fail "each timed-out candidate runs once"
 
-# An Opus builder whose Fable reviewer times out is never reviewed by Opus
-printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=claude-opus-5-5\n' > "$tmp/pr-body"
-if PR_REVIEW_WALL_TIMEOUT_SEC=2 FAKE_LABEL_STRONG=1 FAKE_CLAUDE_SLOW=fable run 2>/dev/null; then fail "an Opus builder gets no Opus timeout fallback"; fi
-[ "$(tr '\n' ' ' < "$tmp/claude-models")" = "fable " ] || fail "an Opus builder is never reviewed by opus after a Fable timeout"
-rm -f "$tmp/pr-body"
+# A timeout then a refusal: both traverse --failed
+if PR_REVIEW_WALL_TIMEOUT_SEC=2 FAKE_LABEL_STRONG=1 FAKE_CLAUDE_SLOW=fable FAKE_CLAUDE_FAILS=opus run 2>/dev/null; then fail "a timeout then a refusal fails the review"; fi
+sed -n 3p "$tmp/gate-log" | grep -q -- '--failed claude:fable --failed claude:opus' || fail "a timeout and a refusal are both marked --failed"
 
-# A gate that already picked Fable or Opus is not upgraded
+# A gate that already picked Fable or Opus runs as picked
 for gate_model in claude-opus-5-5 claude-fable-5-2; do
   issue_comments_set
   FAKE_LABEL_STRONG=1 FAKE_GATE_MODEL=$gate_model run
   grep -q "model=$gate_model" "$tmp/posted" || fail "a Strong review keeps the gate's $gate_model"
 done
 
-# The real gate with fake readings: --skip-model fable still returns a Claude reviewer, so the fallback reaches Opus
+# The real gate with fake readings: --failed claude:fable steps reviewer_strong to Opus
 mkdir -p "$tmp/real-state" "$tmp/real-bin"
 for cli in agy grok orca security curl copilot; do printf '#!/bin/sh\nexit 1\n' > "$tmp/real-bin/$cli"; chmod +x "$tmp/real-bin/$cli"; done
 now=$(date +%s)
@@ -629,10 +667,12 @@ HOME="$tmp" PATH="$tmp/real-bin:\$PATH" USAGE_GATE_STATE="$tmp/real-state" USAGE
   "$py" "$root/script/usage-gate.py" "\$@" | tee -a "$tmp/real-picks"
 F
 issue_comments_set
+rm -f "$tmp/real-picks"
 if ! AUTHOR_FAMILY=gemini FAKE_LABEL_STRONG=1 FAKE_CLAUDE_FAILS=fable run; then fail "the real gate's second pick reaches Opus"; fi
 grep -q "model=opus" "$tmp/posted" || fail "the real gate fallback posts model=opus"
-sed -n 2p "$tmp/gate-log" | grep -q -- '--avoid-family gemini.*--skip-model fable' || fail "the real gate is asked to skip fable"
-[ "$(grep -c -- '--agent claude' "$tmp/real-picks")" = 2 ] || fail "the real gate returns a Claude reviewer both times"
+sed -n 2p "$tmp/gate-log" | grep -q -- '--role reviewer_strong .*--failed claude:fable' || fail "the real gate is told claude:fable failed"
+[ "$(jq -r '.selected.model' "$tmp/real-picks" | tr '\n' ' ')" = "fable opus " ] || fail "the real gate picks fable, then opus"
+grep -q -- '--model opus --effort high --allowedTools' "$tmp/claude-args" || fail "the real gate's cli_args reach claude as is"
 mv "$tmp/review-usage-gate.fake" "$tmp/review-usage-gate"
 
 # #1396: size:L on the PR or on its closing issue raises the Review like review-strong
@@ -1151,7 +1191,7 @@ cp "$root/script/pr-review.sh" "$root/script/pr-body-gate.py" "$root/script/chec
 cp "$root/script/lib/money-paths.sh" "$rel/script/lib/"
 printf '#!/usr/bin/env bash\necho "agy $*" > "$FAKE/agy-args"\ncat "$FAKE/answer"\n' > "$rel/bin/agy"
 chmod +x "$rel/bin/agy"
-printf '#!/usr/bin/env bash\necho "--agent antigravity --model fake"\n' > "$tmp/agy-usage-gate"
+printf '#!/usr/bin/env bash\necho %s\n' "'{\"selected\": {\"provider\": \"antigravity\", \"model\": \"fake\", \"cli_args\": [\"--model\", \"fake\"]}}'" > "$tmp/agy-usage-gate"
 chmod +x "$tmp/agy-usage-gate"
 printf 'Review: PASS\nok\n' > "$tmp/answer"
 for call in script/pr-review.sh "$rel/script/pr-review.sh"; do
@@ -1173,7 +1213,7 @@ err=$(FAKE="$tmp" PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o bash "$root/script/
 [ ! -e "$tmp/calls" ] || fail "usage paths make no gh call"
 
 # #2134: the gate can pick grok. This stub filters tools by grok's ids, like grok, instead of recording text.
-printf '#!/usr/bin/env bash\necho "--agent grok --model grok-4.7 --effort high"\n' > "$tmp/grok-usage-gate"
+printf '#!/usr/bin/env bash\necho %s\n' "'{\"selected\": {\"provider\": \"grok\", \"model\": \"grok-4.7\", \"cli_args\": [\"-m\", \"grok-4.7\", \"--effort\", \"high\"]}}'" > "$tmp/grok-usage-gate"
 chmod +x "$tmp/grok-usage-gate"
 cat > "$tmp/grok" <<'F'
 #!/usr/bin/env bash
@@ -1209,7 +1249,7 @@ printf 'Review: PASS\nok\n' > "$tmp/answer"
 FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o REVIEW_USAGE_GATE="$tmp/grok-usage-gate" AUTHOR_FAMILY=claude \
   bash "$root/script/pr-review.sh" 7 "$sha" >"$tmp/grok.out" 2>&1 || { cat "$tmp/grok.out"; fail "grok review exits 0"; }
 [ "$(cat "$tmp/grok-tools")" = "grep,list_dir,read_file" ] || fail "grok's effective tools are read_file,grep,list_dir (got $(cat "$tmp/grok-tools"))"
-[ "$(cat "$tmp/grok-run")" = "grok-4.7 high dontAsk" ] || fail "grok runs with the picked model and effort and never prompts"
+[ "$(cat "$tmp/grok-run")" = "grok-4.7 high dontAsk" ] || fail "grok runs the pick's cli_args (model and effort) as is and never prompts"
 grep -qE "^Review: PASS head=$sha model=grok-4.7( patch=[^ ]+)?\$" "$tmp/posted" || fail "grok review posts the Review line with head and model"
 
 # #2134: agy out of credits. These cases run the real usage-gate.py (a copy, so its bin/agy is the fixture).
@@ -1219,7 +1259,8 @@ cp "$root/script/pr-review.sh" "$root/script/pr-body-gate.py" "$root/script/chec
   "$root/script/review-prompt.txt" "$root/script/usage-gate.py" "$real/script/"
 cp "$root/script/lib/money-paths.sh" "$real/script/lib/"
 jq 'del(.pauses)' "$root/script/usage-gate.config.json" > "$real/script/usage-gate.config.json"
-echo '{"roles":{"reviewer":{"chain":[{"provider":"antigravity","model":"gemini-3.8-flash"},{"provider":"antigravity","model":"gemini-4-neon-high"}]}}}' > "$real/presets.json"
+chain='{"chain":[{"provider":"antigravity","model":"gemini-3.8-flash"},{"provider":"antigravity","model":"gemini-4-neon-high"}]}'
+echo "{\"roles\":{\"reviewer\":$chain,\"reviewer_strong\":$chain}}" > "$real/presets.json"
 printf '#!/usr/bin/env bash\n' > "$tmp/nops/ps" # no local Antigravity server may feed real quota into pick
 cat > "$real/bin/agy" <<'F'
 #!/usr/bin/env bash
@@ -1272,7 +1313,7 @@ jq -e 'has("gemini-pro") and (has("gemini-flash") | not)' "$banner" >/dev/null \
 
 rm -f "$banner"
 if run_real both; then fail "a second exhausted pool exits non-zero"; fi
-grep -q "exhausted twice" "$tmp/real.out" || { cat "$tmp/real.out"; fail "a second exhausted pool names the reason"; }
+grep -q "no other reviewer to fall back to" "$tmp/real.out" || { cat "$tmp/real.out"; fail "a second exhausted pool names the reason"; }
 [ "$(agy_calls)" = "gemini-3.8-flash,gemini-4-neon-high" ] || fail "only one re-pick (got $(agy_calls))"
 [ ! -e "$tmp/posted" ] || fail "a second exhausted pool posts no Review"
 
@@ -1283,11 +1324,12 @@ grep -qE "^Review: PASS head=$sha model=gemini-3.8-flash( patch=[^ ]+)?\$" "$tmp
 
 chmod 500 "$tmp/ro"
 banner="$tmp/ro/banner.json"
-if run_real stdout; then fail "an unwritable block exits non-zero"; fi
+# #2534: the pair is skipped with --failed even when its block cannot be written, so the next candidate reviews.
+run_real stdout || { chmod 700 "$tmp/ro"; cat "$tmp/real.out"; fail "an unwritable block falls to the next candidate"; }
 chmod 700 "$tmp/ro"
 grep -q "could not block" "$tmp/real.out" || { cat "$tmp/real.out"; fail "an unwritable block says could not block"; }
-[ "$(agy_calls)" = "gemini-3.8-flash" ] || fail "an unwritable block makes no second agy call (got $(agy_calls))"
-[ ! -e "$tmp/posted" ] || fail "an unwritable block posts nothing"
+[ "$(agy_calls)" = "gemini-3.8-flash,gemini-4-neon-high" ] || fail "an unwritable block re-picks with the pair --failed (got $(agy_calls))"
+grep -qE "^Review: PASS head=$sha model=gemini-4-neon-high( patch=[^ ]+)?\$" "$tmp/posted" || fail "the next candidate's review posts"
 banner="$real/banner.json"
 
 # Dual money review: the second run re-picks and disagrees. model= names the run whose FAIL is posted.

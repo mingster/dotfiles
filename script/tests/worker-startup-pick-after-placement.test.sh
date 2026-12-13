@@ -59,7 +59,7 @@ cat >"$tmp/fleet-watch-2374.json" <<EOF
 }
 EOF
 
-# Stub pick that records call order and exact CLI args.
+# Stub pick (--json contract, #2534) that records call order and exact CLI args.
 cat >"$tmp/pick-order-2374.py" <<EOS
 #!/usr/bin/env python3
 import os, sys
@@ -69,13 +69,14 @@ with open("$pick_args_log", "a") as fh:
     fh.write(" ".join(sys.argv[1:]) + "\n")
 mode = os.environ.get("PICK_2374_MODE", "antigravity")
 if mode == "antigravity":
-    print("--agent antigravity --model gemini-3.8-flash-medium")
+    print('{"selected": {"provider": "antigravity", "model": "gemini-3.8-flash-medium", "cli_args": ["--model", "gemini-3.8-flash-medium"]}}')
     raise SystemExit(0)
 if mode == "claude":
-    print("--agent claude --model sonnet --effort medium")
+    print('{"selected": {"provider": "claude", "model": "sonnet", "cli_args": ["--model", "sonnet", "--effort", "medium"]}}')
     raise SystemExit(0)
 if mode == "queue":
     print("queue: all blocked", file=sys.stderr)
+    print('{"selected": null}')
     raise SystemExit(3)
 raise SystemExit(4)
 EOS
@@ -257,7 +258,7 @@ import sys
 if len(sys.argv) > 1 and sys.argv[1] == "check":
     print('{"provider":"grok","verdict":"blocked","reason":"one live grok worker per host"}')
     raise SystemExit(3)
-print("--agent grok --model grok-4.7")
+print('{"selected": {"provider": "grok", "model": "grok-4.7", "cli_args": ["-m", "grok-4.7"]}}')
 raise SystemExit(0)
 EOS
 chmod +x "$tmp/gate-deny-2374.py"
@@ -269,12 +270,19 @@ GATE_2374="$tmp/gate-deny-2374.py" PICK_2374="$tmp/gate-deny-2374.py" LOAD_2374_
 # placement. The swap takes the pick's Claude model for the issue size instead of being refused for the sonnet it wrote.
 cat >"$tmp/pick-size-2499.py" <<EOS
 #!/usr/bin/env python3
-import sys
+import json, sys
+def selected(flags):
+    """A flag line as the usage-gate pick --json contract (#2534) prints it."""
+    w = flags.split()
+    get = lambda n: w[w.index(n) + 1] if n in w else ""
+    p, m, e = get("--agent"), get("--model"), get("--effort")
+    args = (["-m", m] if p == "grok" else ["--model", m]) + (["--effort", e] if e else [])
+    return json.dumps({"selected": {"provider": p, "model": m, "cli_args": args}})
 with open("$pick_args_log", "a") as fh:
     fh.write(" ".join(sys.argv[1:]) + "\n")
 tier = sys.argv[sys.argv.index("--tier") + 1] if "--tier" in sys.argv else ""
-print({"medium": "--agent claude --model opus --effort medium",
-       "strong": "--agent claude --model fable --effort high"}.get(tier, "--agent claude --model sonnet --effort medium"))
+print(selected({"medium": "--agent claude --model opus --effort medium",
+       "strong": "--agent claude --model fable --effort high"}.get(tier, "--agent claude --model sonnet --effort medium")))
 EOS
 chmod +x "$tmp/pick-size-2499.py"
 mkdir -p "$tmp/gh-2499"
@@ -316,8 +324,15 @@ run_path=$saved_run_path
 # #2509: the pick's effort on a remote placement, for Claude only.
 cat >"$tmp/pick-raw.py" <<'EOS'
 #!/usr/bin/env python3
-import os
-print(os.environ["PICK_RAW_FLAGS"])
+import json, os
+def selected(flags):
+    """A flag line as the usage-gate pick --json contract (#2534) prints it."""
+    w = flags.split()
+    get = lambda n: w[w.index(n) + 1] if n in w else ""
+    p, m, e = get("--agent"), get("--model"), get("--effort")
+    args = (["-m", m] if p == "grok" else ["--model", m]) + (["--effort", e] if e else [])
+    return json.dumps({"selected": {"provider": p, "model": m, "cli_args": args}})
+print(selected(os.environ["PICK_RAW_FLAGS"]))
 EOS
 chmod +x "$tmp/pick-raw.py"
 printf '{"grok_hosts":["host-primary","host-overflow"],"repos":["%s"]}\n' "$clean" >"$tmp/fleet-pull-grok-both.json"
@@ -326,8 +341,8 @@ raw_remote() { # <label> <pick flags> <text the start line must hold> [extra arg
   [ "$ec_2374" = 0 ] && grep -Fq -- "$3" "$remote_args_log" && ok || bad "$1 (ec=$ec_2374) $(cat "$remote_args_log") $(cat "$tmp/run-2374.err")"
 }
 raw_remote "effort 2: a sensitive remote auto-pick forwards the effort" '--agent claude --model opus --effort high' '--agent claude --model opus --effort high --on' --sensitive
-raw_remote "effort 6: remote antigravity gets no effort" '--agent antigravity --model gemini-4-neon-high --effort high' '--agent antigravity --model gemini-4-neon-high --on'
-raw_remote "effort 7: remote grok gets no effort" '--agent grok --model grok-4.7 --effort high' '--agent grok --model grok-4.7 --on'
+raw_remote "effort 6: remote antigravity cli_args with no effort start with none" '--agent antigravity --model gemini-4-neon-high' '--agent antigravity --model gemini-4-neon-high --on'
+raw_remote "effort 7: remote grok's -m model pair reaches Orca as --model only" '--agent grok --model grok-4.7' '--agent grok --model grok-4.7 --on'
 
 echo "worker-startup-pick-after-placement: $pass passed, $fail failed"
 [ "$fail" = 0 ]
