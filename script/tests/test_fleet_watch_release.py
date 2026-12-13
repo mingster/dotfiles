@@ -1,8 +1,12 @@
 """#1958: one release interface. Every retire goes through release_worker(rpc_call, row) on the row's host."""
 import ast
+import contextlib
 import importlib.util
 import inspect
+import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -119,6 +123,17 @@ class ReleaseWorker(Base):
         self.assertEqual(fw.release_worker(fake, row), 'closed')
         self.assertIn(('terminal', 'close', '--environment', ENV, '--terminal', REMOTE_TERM), fake.calls)
 
+    def test_the_worker_show_handle_reaches_the_heavy_gate_release(self):
+        """#2482: a gate started with only ORCA_TERMINAL_HANDLE is released by the handle worker-show gave, not only by dispatch."""
+        fake = Rpc(shown={('ctx_remote', ENV): {'terminal': REMOTE_TERM}})
+        row = remote_row()
+        row.pop('_host_terminal')
+        seen = []
+        with patch.object(fw, 'release_heavy_gate_jobs', lambda rpc_call, r: seen.append(dict(r)) or []):
+            self.assertEqual(fw.release_worker(fake, row), 'closed')
+        self.assertEqual([r.get('_host_terminal') for r in seen], [REMOTE_TERM])
+        self.assertNotIn('_host_terminal', row)
+
     def test_a_gone_dispatch_counts_as_stopped(self):
         fake = Rpc(stop_error='dispatch_not_found')
         self.assertEqual(fw.release_worker(fake, local_row()), 'closed')
@@ -136,6 +151,22 @@ class ReleaseWorker(Base):
         fake = Rpc()
         self.assertEqual(fw.release_worker(fake, local_row()), 'kept:coordinator')
         self.assertEqual(fake.lifecycle(), LOCAL_STEPS[:2])
+
+    def test_a_guarded_terminal_is_never_passed_to_the_heavy_gate_release(self):
+        """A coordinator terminal, or one another live dispatch holds, keeps its heavy-gate jobs; the dispatch is still released."""
+        fw._LIVE_TERMINALS['term_live'] = 'ctx_other'
+        fw._LIVE_TERMINALS['term_mine'] = 'ctx_local'
+        fw._PROTECTED_HANDLES.add('term_coord')
+        for handle, keeps in (('term_coord', True), ('term_live', True), ('term_mine', False), ('term_free', False)):
+            with self.subTest(handle):
+                ran = []
+                done = subprocess.CompletedProcess([], 0, '', '')
+                with patch.object(fw.subprocess, 'run', lambda cmd, **k: ran.append(cmd) or done), \
+                        patch.object(fw, 'log_fleet_watch', lambda *a, **k: None), contextlib.redirect_stdout(io.StringIO()):
+                    fw.release_heavy_gate_jobs(lambda *a: {}, {'dispatchId': 'ctx_local', '_host': '', 'terminal': handle})
+                self.assertEqual(len(ran), 1)
+                self.assertEqual('--terminal' in ran[0], not keeps, ran[0])
+                self.assertIn('ctx_local', ran[0])
 
     def test_no_handle_is_kept_no_handle(self):
         fake = Rpc()
@@ -453,9 +484,183 @@ class ReleaseByFragment(Base):
         self.assertEqual(fake.lifecycle(), [('stop', ENV), ('stop', ''), ('release', ENV), ('release', '')])
         self.assertFalse([c for c in fake.calls if c[:2] == ('terminal', 'close')])
 
+    def test_a_gone_terminal_still_passes_its_worker_show_handle_to_the_heavy_gate_release(self):
+        """#2482: a gate started with only ORCA_TERMINAL_HANDLE is released even when the terminal is gone; only the close is skipped."""
+        dead = {'dispatchId': 'ctx_dead1234', 'state': 'ready'}
+        shown = {('ctx_dead1234', ENV): {'terminal': REMOTE_TERM}, ('ctx_dead1234', ''): {'terminal': REMOTE_TERM}}
+        fake = Rpc(shown=shown, host_rows={ENV: [dead]}, terminals={ENV: [], '': []})
+        seen = []
+        with patch.object(fw, 'release_heavy_gate_jobs', lambda rpc_call, r: seen.append(dict(r)) or []):
+            code, message = fw.release_worker_by_fragment('dead1234', {}, fake, ['', ENV], allow_live=True)
+        self.assertEqual(code, 0, message)
+        self.assertEqual([r.get('_host_terminal') for r in seen], [REMOTE_TERM])
+        self.assertFalse([c for c in fake.calls if c[:2] == ('terminal', 'close')])
+
     def test_script_passes_the_fragment_through(self):
         text = (SOURCE.parent / 'release-worker.sh').read_text()
         self.assertIn('--release-worker "$1"', text)
+
+
+class RemoteReleaseDiagnostics(unittest.TestCase):
+    def test_remote_release_exit_zero_stderr_diagnostic_is_returned_and_logged(self):
+        """A remote heavy-gate.py release that exits 0 still reports a stderr line the prefix filter used to drop."""
+        diagnostic = 'heavy-gate: release noted a slot that was already clear'
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        bin_dir = root / 'bin'
+        bin_dir.mkdir()
+        status = root / 'python-status'
+        stub = bin_dir / 'python3'
+        stub.write_text('#!/bin/sh\nprintf 0 > "$HEAVY_RELEASE_STUB_STATUS"\nprintf \'%s\\n\' ' + repr(diagnostic) + ' >&2\nexit 0\n')
+        stub.chmod(0o755)
+        log_path = root / 'fleet-watch.log'
+        captured = {}
+
+        def rpc(*args):
+            if args[:2] == ('worktree', 'list'):
+                return {'worktrees': [{'path': '/remote/checkout', 'isMainWorktree': True}]}
+            if args[:2] == ('terminal', 'create'):
+                command = args[args.index('--command') + 1]
+                ran = subprocess.run(
+                    ['bash', '-c', command], capture_output=True, text=True, timeout=30,
+                    env=dict(os.environ, PATH='%s%s%s' % (bin_dir, os.pathsep, os.environ.get('PATH', '')),
+                             HEAVY_RELEASE_STUB_STATUS=str(status)))
+                captured['ran'] = ran
+                # The remote terminal shows the command's stdout and stderr together.
+                captured['tail'] = [line for line in ran.stdout.splitlines() + ran.stderr.splitlines() if line.strip()]
+                if fw.PROBE_END_LINE not in captured['tail']:
+                    captured['tail'].append(fw.PROBE_END_LINE)
+                return {'terminal': {'handle': 'probe_term'}}
+            if args[:2] == ('terminal', 'read'):
+                return {'terminal': {'tail': captured.get('tail') or []}}
+            return {}
+
+        with patch.dict(os.environ, {'FLEET_WATCH_LOG_PATH': str(log_path)}), contextlib.redirect_stdout(io.StringIO()):
+            lines = fw.release_heavy_gate_jobs(rpc, {'dispatchId': 'dispatch-x', '_host': 'host-b'})
+        ran = captured['ran']
+        self.assertEqual(status.read_text(), '0')
+        self.assertEqual(ran.returncode, 0)
+        self.assertIn(diagnostic, ran.stdout.splitlines())  # 2>&1 puts stderr in the terminal tail
+        self.assertNotIn('could not stop heavy-gate jobs: release exited', ran.stdout)
+        self.assertIn(diagnostic, lines)
+        self.assertNotIn(fw.HEAVY_GATE_RELEASE_DONE, lines)
+        self.assertNotIn(fw.PROBE_END_LINE, lines)
+        self.assertIn(diagnostic, log_path.read_text())
+
+    def test_remote_release_reads_only_its_own_output_not_the_echoed_command(self):
+        """#2482: the remote screen shows the typed command, `release exited $?` included. Only lines after the start marker count."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        bin_dir = root / 'bin'
+        bin_dir.mkdir()
+        stub = bin_dir / 'python3'
+        stub.write_text('#!/bin/sh\necho "stopped heavy-gate job 7"\nexit 0\n')
+        stub.chmod(0o755)
+        log_path = root / 'fleet-watch.log'
+        screen = []
+
+        def rpc(*args):
+            if args[:2] == ('worktree', 'list'):
+                return {'worktrees': [{'path': '/remote/checkout', 'isMainWorktree': True}]}
+            if args[:2] == ('terminal', 'create'):
+                command = args[args.index('--command') + 1]
+                ran = subprocess.run(['bash', '-c', command], capture_output=True, text=True, timeout=30,
+                                     env=dict(os.environ, PATH='%s%s%s' % (bin_dir, os.pathsep, os.environ.get('PATH', ''))))
+                # An interactive shell: a banner and prompt, the typed command echoed (wrapped at 80 columns), the output, a prompt.
+                typed = '$ ' + command
+                screen[:] = (['Last login: Sun Dec 13 on ttys001'] + [typed[i:i + 80] for i in range(0, len(typed), 80)]
+                             + ran.stdout.splitlines() + ['$ '])
+                return {'terminal': {'handle': 'probe_term'}}
+            if args[:2] == ('terminal', 'read'):
+                return {'terminal': {'tail': list(screen)}}
+            return {}
+
+        with patch.dict(os.environ, {'FLEET_WATCH_LOG_PATH': str(log_path)}), contextlib.redirect_stdout(io.StringIO()):
+            lines = fw.release_heavy_gate_jobs(rpc, {'dispatchId': 'dispatch-x', '_host': 'host-b'})
+        self.assertTrue(any('release exited' in line for line in screen))  # the echoed command is on the screen
+        self.assertEqual(lines, ['stopped heavy-gate job 7'])
+        self.assertNotIn('release exited', log_path.read_text())
+
+    def test_a_local_release_that_times_out_keeps_what_it_printed(self):
+        """A local heavy-gate.py release past 120 s keeps its partial output and still reports the miss."""
+        def run(*a, **k):
+            raise subprocess.TimeoutExpired(a[0], 120, output='stopping job 41 (pid 9001)\n', stderr=b'slot-2 still held\n')
+
+        with patch.object(fw.subprocess, 'run', run), contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(fw, 'log_fleet_watch', lambda *a, **k: None):
+            lines = fw.release_heavy_gate_jobs(lambda *a: {}, {'dispatchId': 'dispatch-x', '_host': ''})
+        self.assertEqual(lines[:2], ['stopping job 41 (pid 9001)', 'slot-2 still held'])
+        self.assertEqual(len(lines), 3, lines)
+        self.assertTrue(lines[2].startswith('could not stop heavy-gate jobs'), lines)
+
+    def test_a_closed_stdout_does_not_keep_the_worker_from_being_released(self):
+        """A BrokenPipeError on the diagnostic print still lets release_worker send worker-release."""
+        class Broken(io.StringIO):
+            def write(self, *a):
+                raise BrokenPipeError(32, 'Broken pipe')
+
+        done = subprocess.CompletedProcess([], 0, 'stopped heavy-gate job 7\n', '')
+        fake = Rpc()
+        with patch.object(fw.subprocess, 'run', lambda *a, **k: done), patch.object(fw, 'teardown_heavy_resources', lambda *a, **k: []), \
+                patch.object(fw, 'log_fleet_watch', lambda *a, **k: None), contextlib.redirect_stdout(Broken()):
+            fw.release_worker(fake, local_row())
+        self.assertIn(('release', ''), fake.lifecycle())
+
+    def test_remote_release_waits_120s_like_local_and_captures_stderr(self):
+        """The remote release probe gets the local release's 120 s, not the 60 s probe deadline, and merges stderr."""
+        seen = {}
+
+        def reap(rpc_call, host, command, deadline=None):
+            seen['command'], seen['deadline'] = command, deadline
+            return [fw.HEAVY_GATE_RELEASE_START, 'released 1 job', fw.HEAVY_GATE_RELEASE_DONE, fw.PROBE_END_LINE]
+
+        with patch.object(fw, 'reap_orphan_remote_lines', reap), contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(fw, 'log_fleet_watch', lambda *a, **k: None):
+            lines = fw.release_heavy_gate_jobs(lambda *a: {}, {'dispatchId': 'dispatch-x', '_host': 'host-b'})
+        self.assertEqual(seen['deadline'], 120)
+        self.assertEqual(fw.HEAVY_GATE_RELEASE_TIMEOUT_SECONDS, 120)
+        self.assertEqual(fw.PROBE_DEADLINE_SECONDS, 60)
+        self.assertIn('release --dispatch dispatch-x 2>&1 ||', seen['command'])
+        self.assertEqual(lines, ['released 1 job'])
+
+    def test_remote_probe_deadline_is_passed_to_the_poll(self):
+        """reap_orphan_remote_lines hands its deadline to the poll loop, so the release is not closed at 60 s."""
+        clock = {'now': 0.0}
+        reads = []
+
+        def rpc(*args):
+            if args[:2] == ('worktree', 'list'):
+                return {'worktrees': [{'path': '/remote/checkout', 'isMainWorktree': True}]}
+            if args[:2] == ('terminal', 'create'):
+                return {'terminal': {'handle': 'probe_term'}}
+            if args[:2] == ('terminal', 'read'):
+                reads.append(clock['now'])
+                return {'terminal': {'tail': ['still stopping']}}
+            return {}
+
+        def sleep(seconds):
+            clock['now'] += seconds
+
+        with patch.object(fw.time, 'monotonic', lambda: clock['now']), patch.object(fw.time, 'sleep', sleep), \
+                patch.object(fw, 'close_worker_terminal', lambda *a, **k: None):
+            fw.reap_orphan_remote_lines(rpc, 'host-b', 'true', deadline=120)
+        self.assertGreaterEqual(reads[-1], 120)
+        self.assertLess(reads[-1], 120 + fw.PROBE_POLL_SECONDS + 1)
+
+    def test_remote_release_timeout_keeps_partial_lines_and_reports_failure(self):
+        """A probe that times out before the end marker keeps what the release already printed and still reports the miss."""
+        def reap(rpc_call, host, command, deadline=None):
+            return [fw.HEAVY_GATE_RELEASE_START, 'stopping job 41 (pid 9001)', '', 'waiting for pid 9001 to exit']
+
+        with patch.object(fw, 'reap_orphan_remote_lines', reap), contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(fw, 'log_fleet_watch', lambda *a, **k: None):
+            lines = fw.release_heavy_gate_jobs(lambda *a: {}, {'dispatchId': 'dispatch-x', '_host': 'host-b'})
+        self.assertEqual(lines[:2], ['stopping job 41 (pid 9001)', 'waiting for pid 9001 to exit'])
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(lines[2].startswith('could not stop heavy-gate jobs'), lines)
+        self.assertIn('host-b', lines[2])
 
 
 if __name__ == '__main__':
