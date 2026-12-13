@@ -7469,6 +7469,117 @@ def build_triage_command(config, repo, agent, model):
     return [part for part in command if part]
 
 
+_FAIL_PM_BRIEF = Path(__file__).resolve().parent.parent / 'templates/agent-team/docs/agents/fail-to-pm-brief.md'
+_FAIL_RECEIPT_RE = re.compile(r'^(?:Review|Verdict): FAIL head=([0-9a-f]{40})\b')
+_FIX_LINE_RE = re.compile(r'^\s*[-*] \[ \]\s*(.*)$', re.M)
+# A fix line that names only PR body or changelog items is paperwork: it goes straight to a builder (owner rule 2026-11-29).
+# Builder, Tests, Readers and Decisions count only as the capitalized PR body header (`Builder:` line, `## Readers`),
+# so "repair builder timeout logic" and "add tests: cover empty input" are real fixes.
+_PAPERWORK_RE = re.compile(
+    r'(?i:\bself-check\b|\bpr body\b|\bchangelog\b(?!-))'
+    r'|##\s*(?:Builder|Tests|Readers|Decisions)\b'
+    r'|\b(?:Builder|Tests|Readers|Decisions)(?::[`*]*\s*(?:$|(?i:line|section|field|header|output|none)\b|agent=)'
+    r'|[`*]*\s+(?i:line|section|field|header)\b)'
+)
+
+
+def _fail_comments(pr_row):
+    """(head, comment) for every counted Review or Verdict FAIL comment on the PR, edited ones included."""
+    out = []
+    for comment in rs.counted_receipt_comments(pr_row.get('comments')):
+        match = _FAIL_RECEIPT_RE.match(rs.receipt_first_line(comment.get('body')))
+        if match:
+            out.append((match.group(1), comment))
+    return out
+
+
+def fail_pm_skip_reason(pr_row):
+    """Why a FAIL at this head starts no architect-pm (#2506), else None."""
+    head = pr_row.get('headRefOid') or ''
+    fails = _fail_comments(pr_row)
+    at_head = [c for h, c in fails if h == head]
+    if len({h for h, _c in fails} | {head}) > 2:
+        return 'third failed head, two-fail rule'
+    lines = [(c.get('body') or '').split('\n') for c in at_head]
+    if at_head and all(len(l) > 1 and l[1].startswith('Class: mechanical') for l in lines):
+        return 'Class: mechanical, back to the builder'
+    fixes = [f for c in at_head for f in _FIX_LINE_RE.findall(c.get('body') or '')]
+    if fixes and all(_PAPERWORK_RE.search(f) for f in fixes):
+        return 'paperwork only, back to the builder'
+    return None
+
+
+def build_fail_pm_command(config, repo, pr_row, issue, agent, model):
+    """worker-startup argv for one architect-pm on the PR's issue, brief from fail-to-pm-brief.md, or None without a repo root."""
+    scan = config['issue_scan']
+    root = _issue_scan_repo_root(config, repo)
+    if not root:
+        return None
+    head = pr_row.get('headRefOid') or ''
+    links = []
+    for comment in rs.counted_receipt_comments(pr_row.get('comments')):
+        first = rs.receipt_first_line(comment.get('body'))
+        match = rs.HEAD_RECEIPT_RE.match(first)
+        if match and match.group('label') in ('Review', 'Verdict') and match.group('head') == head:
+            links.append('- %s' % (comment.get('url') or first))
+    text = _FAIL_PM_BRIEF.read_text(encoding='utf-8')
+    for key, value in (('{repo}', repo), ('{issue}', str(issue)), ('{pr}', str(pr_row['number'])),
+                       ('{head}', head), ('{links}', '\n'.join(links) or '- none (the FAIL is the review status check)')):
+        text = text.replace(key, value)
+    command = [
+        'bash', _issue_scan_startup_script(config),
+        '--run', scan['run'],
+        '--spec', _write_issue_scan_spec(_with_preamble(text, 'architect-pm')),
+        '--title', '#%d|architect-pm' % issue,
+        '--agent', agent,
+        '--model', model,
+        '--name', 'fail-pm-%d' % pr_row['number'],
+        '--repo', local_repo_selector(root),
+    ]
+    return [part for part in command if part]
+
+
+def start_fail_pm(config, repo, pr_row, workers, start_worker, pick_fn=None, can_start=True):
+    """Start one architect-pm for a FAIL (#2506). Returns (digest line, started)."""
+    head = pr_row.get('headRefOid') or ''
+    number = pr_row['number']
+    digest = 'FAIL: send to architect-pm: %s #%d %s' % (repo, number, head[:8])
+
+    def refused(reason):
+        return '%s (not started: %s)' % (digest, reason), False
+    skip = fail_pm_skip_reason(pr_row)
+    if skip and skip.endswith('back to the builder'):
+        return 'FAIL: %s: %s #%d %s' % (skip, repo, number, head[:8]), False
+    if skip:
+        return refused(skip)
+    issues = sorted({int(n) for n in _CLOSING_REF.findall(pr_row.get('body') or '')})
+    if not issues:
+        return refused('the PR closes no issue')
+    if can_start is not True:
+        return refused(can_start or 'no free seat')
+    scan = config.get('issue_scan') or {}
+    builder = builder_pair(pr_row, workers) or (scan.get('agent') or 'claude', scan.get('model') or '')
+    chosen = choose_pick((pick_fn or pick_role)('architect-pm', avoid_family=_avoid_family(builder)), builder)
+    if not chosen:
+        return refused('no architect-pm model free')
+    command = build_fail_pm_command(config, repo, pr_row, issues[0], chosen[0], chosen[1])
+    if command is None:
+        return refused('no repo root')
+    # Only a live architect-pm on the issue blocks this start: the PR's own builder carries `#<issue>|<role>` too.
+    pm_title = '#%d|architect-pm' % issues[0]
+    if any(isinstance(w, dict) and str(w.get('_task_title') or '').startswith(pm_title) and worker_row_is_live(w)
+           for w in workers or []):
+        return refused('an architect-pm is already live on #%d' % issues[0])
+    if not start_allowed(start_cost(command)):
+        return refused('pass budget')
+    result = start_worker(command)
+    code, reason = start_result_parts(result)
+    if code != 0:
+        return refused(one_line_reason(reason or 'exit %d' % code))
+    count_worker_started()
+    return 'FAIL: architect-pm started %s for #%d' % (dispatch_id_from_start(result) or 'ctx_unknown', number), True
+
+
 def work_order_supply_line(config, now, workers, supply, host=None, admission=None, waiting=()):
     """`work order: N live, supply S[, host load L cap C]`, S the ready-for-agent issues this pass could start, or None without a work_order block.
 
@@ -12237,8 +12348,6 @@ def _issue_scan_pass(
                         persist_state()
                 log_bits.append('checks_rerun_only=%d' % pr_num)
                 continue
-            if seen.get(head) or pending.get(head):
-                continue
             if review_failed_at_head(pr_row):
                 # A live builder takes the FAIL itself, once per head, with no new worker (#2252).
                 # A row with no terminal, or a send that fails, falls through to the digest line.
@@ -12246,6 +12355,7 @@ def _issue_scan_pass(
                 builder = live_builder_for_pr(
                     [w for w in workers or [] if isinstance(w, dict)
                      and (w.get('_repo') or repo_for_worker(w, config)) == repo], pr_row)
+                mailed = False
                 if builder is not None and worker_terminal_handle(builder):
                     if not fail_mailed.get(head):
                         text = 'Review FAIL at head %s. Fix it on this PR, push, and rerun the review:\n%s' % (
@@ -12254,16 +12364,40 @@ def _issue_scan_pass(
                             fail_mailed[head] = True
                             if persist_state:
                                 persist_state()
-                    if fail_mailed.get(head):
-                        log_bits.append('rework_fail_builder=%d' % pr_num)
-                        continue
+                    mailed = bool(fail_mailed.get(head))
+                if mailed:
+                    log_bits.append('rework_fail_builder=%d' % pr_num)
                 # A FAIL goes to architect-pm for redesign first, never to an automatic builder (#1209).
+                # fleet-watch starts that PM itself, once per head (#2506), a mailed builder or not. A pass-budget
+                # hold is not recorded, so a later pass can still start it, and this pass keeps the digest line.
+                # A mailed builder already holds a FAIL no PM was due for (skipped, or no closing issue), so no line then.
                 if not fail_noted.get(head):
-                    fail_noted[head] = True
-                    notices.append('FAIL: send to architect-pm: %s #%d %s' % (repo, pr_num, head[:8]))
-                    if persist_state:
-                        persist_state()
-                log_bits.append('rework_fail_digest=%d' % pr_num)
+                    if explicit_off:
+                        can_start = 'issue scan drained'
+                    elif refused:
+                        can_start = 'host refused: %s' % one_line_reason(admission.get('reason') or 'unknown')
+                    elif at_max_workers(config, workers):
+                        can_start = MAX_WORKERS_REASON
+                    elif not _issue_scan_has_slot(host, config, admission, extra_starts):
+                        can_start = 'host_cap'
+                    else:
+                        can_start = True
+                    line, started = start_fail_pm(
+                        config, repo, pr_row, workers, start_worker, pick_fn=pick_fn, can_start=can_start)
+                    if not (mailed and not started and (fail_pm_skip_reason(pr_row)
+                                                         or not _CLOSING_REF.findall(pr_row.get('body') or ''))):
+                        notices.append(line)
+                    if not str(line).endswith('(not started: pass budget)'):
+                        fail_noted[head] = True
+                        if persist_state:
+                            persist_state()
+                    if started:
+                        extra_starts += 1
+                        log_bits.append('fail_pm_start=%d' % pr_num)
+                if not mailed:
+                    log_bits.append('rework_fail_digest=%d' % pr_num)
+                continue
+            if seen.get(head) or pending.get(head):
                 continue
             if pr_has_live_fix_worker(workers, pr_row):
                 log_bits.append('rework_live=%d' % pr_num)

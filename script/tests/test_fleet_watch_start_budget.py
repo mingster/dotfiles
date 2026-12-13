@@ -149,6 +149,34 @@ def standing_verifier(held):
     return starts, bits, before, state
 
 
+def fail_pm(held):
+    """A Review FAIL held by the pass budget leaves the digest line and starts no architect-pm (#2506)."""
+    starts, state = [], {'issue_scan_backlog_sweep_at': 1_700_000_000.0}
+    before = copy.deepcopy(state)
+    head = 'c' * 40
+    pr_row = {
+        'number': 9, 'state': 'OPEN', 'isDraft': False, 'headRefOid': head, 'headRefName': 'me/issue-5',
+        'body': 'Closes #5\n',
+        'comments': [{'body': 'Review: FAIL head=%s\nmissing test' % head, 'url': 'https://github.com/o/r/pull/9#issuecomment-1'}],
+        'labels': [],
+    }
+    pick = {'selected': {'provider': AGY, 'model': 'gemini-4-neon-high'}}
+
+    def start(command):
+        starts.append(command)
+        return fw.BabysitStartResult(0, '', 'ctx_pm1')
+
+    with patch.object(fw, 'rpc', side_effect=fake_rpc), \
+            spent() if held else patch.object(fw, 'start_allowed', return_value=True):
+        notices, _bits = fw.issue_scan_pass(
+            park_config('/tmp/app'), state, 1_700_000_000.0, [],
+            pr_fetch=lambda _r: [pr_row], list_issues=lambda _r: [],
+            gate_check=lambda _c: True, admit_fn=lambda *_a: {'admitted': True, 'occupied': 0},
+            start_worker=start, act=lambda _c: 0, pick_fn=lambda _role, **_kw: pick,
+        )
+    return starts, [str(n) for n in notices], before, state
+
+
 # Verifier starts that never wait on the start budget (owner 2026-11-25, #1838): scenario per site.
 VERIFIER_SITES = {
     'standing verifier': standing_verifier,
@@ -162,6 +190,7 @@ BUDGET_TABLE = {
     'backlog sweep': (backlog_sweep, 'backlog_sweep_budget='),
     'triage': (triage, 'triage_budget='),
     'rework': (rework, 'rework_budget=1'),
+    'fail pm': (fail_pm, 'FAIL: send to architect-pm:'),
 }
 
 # function (as `outer.inner`) -> number of start calls in it. A new start call site fails the test below until it has
@@ -174,6 +203,7 @@ START_SITES = {
     'babysit_pass.start_worker': 1,  # the wrapper, which calls with_coordinator_handle's result: no budget check here
     'babysit_pass': 3,  # the one shot verifier start and its one startup retry: no budget check (#1841); the secops lane start (#2449)
     '_issue_scan_pass': 3,  # auto ship, rework, issue start
+    'start_fail_pm': 1,  # architect-pm for a Review or Verdict FAIL (#2506)
 }
 
 
