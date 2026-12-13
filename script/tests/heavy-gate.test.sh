@@ -1923,6 +1923,91 @@ exec /bin/ps "$@"
         self.assertTrue((self.state/'jobs'/'broken').exists())
 
 
+class FullSuiteLockTests(unittest.TestCase):
+    """#2505: one full test suite per host. A second `bun run test` or `bun test` with no file waits for the first."""
+    setUp = GateTests.setUp
+    stop = GateTests.stop
+    config = GateTests.config
+    wait_for = GateTests.wait_for
+    events = GateTests.events
+    finish = GateTests.finish
+    started = GateTests.started
+
+    def bun(self, label, *args, hold=False, nest=False, measure=True):
+        bindir = self.root/'bin'
+        bindir.mkdir(exist_ok=True)
+        fake = bindir/'bun'
+        if not fake.exists():
+            fake.write_text('''#!/usr/bin/env bash
+echo "0 start $BUN_LABEL $$" >>"$BUN_EVENTS"
+if [ -n "${BUN_NEST:-}" ]; then
+  BUN_NEST= BUN_HOLD= BUN_LABEL=inner bash "$BUN_GATE" --measure -- bun test --parallel || exit 9
+fi
+if [ -n "${BUN_HOLD:-}" ]; then while [ ! -e "$BUN_HOLD" ]; do sleep 0.02; done; fi
+echo "0 end $BUN_LABEL $$" >>"$BUN_EVENTS"
+''')
+            fake.chmod(0o755)
+        env = dict(self.env, PATH=f'{bindir}:{os.environ["PATH"]}', BUN_LABEL=label, BUN_EVENTS=str(self.root/'events'),
+                   BUN_GATE=str(scripts/'heavy-gate.sh'), BUN_HOLD=str(self.root/f'release-{label}') if hold else '',
+                   BUN_NEST='1' if nest else '')
+        admission = ['--measure'] if measure else ['--weight', '1']
+        p = subprocess.Popen(['bash', str(scripts/'heavy-gate.sh'), *admission, '--', 'bun', *args],
+                             env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.processes.append(p)
+        return p
+
+    def release(self, label):
+        (self.root/f'release-{label}').write_text('go')
+
+    def test_full_suite_detection(self):
+        full = [['bun', 'run', 'test'], ['bun', 'test'], ['bun', 'test', '--parallel'],
+                ['bun', 'run', 'test', '--', '--parallel'], ['/opt/bin/bun', 'test', '--timeout', '5000'],
+                ['bash', '-c', 'cd app && bun run test'], ['bun', 'test', '-t', 'checkout']]
+        targeted = [['bun', 'test', 'src/a.test.ts'], ['bun', 'test', '--parallel', 'src/lib'],
+                    ['bun', 'run', 'test', 'src/a.test.ts'], ['bun', 'run', 'test:e2e'], ['bun', 'run', 'build'],
+                    ['bunx', 'playwright', 'test'], ['bash', '-c', 'bun test src/a.test.ts'], ['true']]
+        for argv in full:
+            self.assertTrue(module.full_suite(argv), argv)
+        for argv in targeted:
+            self.assertFalse(module.full_suite(argv), argv)
+
+    def test_second_full_suite_waits_for_the_first(self):
+        self.config(3)
+        first = self.bun('first', 'run', 'test', hold=True)
+        self.wait_for(lambda: self.started('first'))
+        second = self.bun('second', 'test', '--parallel', measure=False)
+        time.sleep(0.6)
+        self.assertFalse(self.started('second'), self.events())
+        self.release('first')
+        self.finish(first)
+        _, err = self.finish(second)
+        self.assertIn('full test suite', err)
+        lines = [e.split()[1:3] for e in self.events()]
+        self.assertLess(lines.index(['end', 'first']), lines.index(['start', 'second']))
+
+    def test_targeted_file_runs_while_a_full_suite_holds_the_lock(self):
+        self.config(3)
+        full = self.bun('full', 'run', 'test', hold=True)
+        self.wait_for(lambda: self.started('full'))
+        self.finish(self.bun('file', 'test', 'src/a.test.ts'))
+        self.assertFalse(any(e.split()[1:3] == ['end', 'full'] for e in self.events()))
+        self.release('full')
+        self.finish(full)
+
+    def test_a_dead_owner_record_does_not_block(self):
+        self.config(3)
+        root = self.root/'.cache/heavy-gate'
+        root.mkdir(parents=True, exist_ok=True)
+        (root/'full-suite.lock').write_text('999999\n')
+        self.finish(self.bun('after-dead', 'run', 'test'))
+        self.assertTrue(self.started('after-dead'))
+
+    def test_a_nested_full_suite_does_not_wait_on_its_own_parent(self):
+        self.config(3)
+        self.finish(self.bun('outer', 'run', 'test', nest=True))
+        self.assertTrue(self.started('inner'))
+
+
 class CalibrationMathTests(unittest.TestCase):
     def readings(self, walls=(10, 14, 16), memory=(30, 60, 70)):
         return [dict(copies=n, wall_seconds=w, peak_memory_percent=m)
@@ -1949,6 +2034,7 @@ suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(Gat
                            unittest.defaultTestLoader.loadTestsFromTestCase(LightOnlyHostTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(SimulatorSlotTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(ReleaseTests),
+                           unittest.defaultTestLoader.loadTestsFromTestCase(FullSuiteLockTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(CalibrationMathTests)])
 if os.environ.get('HEAVY_GATE_TEST_FILTER'):
     names = os.environ['HEAVY_GATE_TEST_FILTER'].split(',')

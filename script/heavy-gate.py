@@ -64,6 +64,11 @@ never waits on the load or memory sensors. Waiter records of dead owners are ign
 A gate started by a worker records itself (jobs/<token>) before any slot wait, and ``release --dispatch ID
 --terminal HANDLE`` stops that worker's queued and running gates. Release checks pid plus process start time right
 before every signal and never signals a process group. See docs/heavy-gate.md (#2476).
+One full test suite per host (#2505): ``bun run test`` or ``bun test`` with no file or filter argument, also inside
+``bash -c`` and under ``--measure``, waits for full-suite.lock under the heavy-gate folder before it runs. This lock is
+the one flock held for a whole workload. The kernel drops it when the holding gate exits, so a dead owner never
+blocks; the pid written in the file only names the holder in the wait notice. A gate nested under the holder (its
+HEAVY_GATE_FULL_SUITE_HOLDER is a live pid) does not take it again. A targeted file run never waits on it.
 """
 import argparse
 import calendar
@@ -1185,6 +1190,99 @@ def release(args):
     return status
 
 
+FULL_SUITE_HOLDER = 'HEAVY_GATE_FULL_SUITE_HOLDER'
+SHELL_SEPARATORS = {'&&', '||', ';', '|', '&'}
+BUN_TEST_VALUE_FLAGS = {'-t', '--test-name-pattern', '--timeout', '--rerun-each', '--preload', '--reporter',
+                        '--reporter-outfile', '--coverage-reporter', '--coverage-dir', '--max-concurrency', '--seed'}
+
+
+def full_suite(command):
+    """True when the command runs `bun run test` or `bun test` with no file or filter argument."""
+    words = []
+    for arg in command:
+        try:
+            words += shlex.split(arg) if any(c.isspace() for c in arg) else [arg]
+        except ValueError:
+            words += arg.split()
+    segment = []
+    for word in words + [';']:
+        if word in SHELL_SEPARATORS or word.endswith(';'):
+            if word not in SHELL_SEPARATORS:
+                segment.append(word[:-1])
+            if bun_full_suite(segment):
+                return True
+            segment = []
+        else:
+            segment.append(word)
+    return False
+
+
+def bun_full_suite(words):
+    for i, word in enumerate(words):
+        if os.path.basename(word) != 'bun':
+            continue
+        rest = words[i + 1:]
+        if rest[:2] == ['run', 'test']:
+            rest = rest[2:]
+        elif rest[:1] == ['test']:
+            rest = rest[1:]
+        else:
+            return False
+        skip = False
+        for token in rest:
+            if skip:
+                skip = False
+            elif token.startswith('-'):
+                skip = token in BUN_TEST_VALUE_FLAGS
+            else:
+                return False
+        return True
+    return False
+
+
+def take_full_suite_lock(args, job):
+    """(lock stream, 0) once this gate holds the host's full suite lock, else (None, exit status)."""
+    path = heavy_root()/'full-suite.lock'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = open(path, 'a+')
+    cap = max_admission_wait(args)
+    begin = time.monotonic()
+    last_notice = -math.inf
+    while True:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            pass
+        if refuse_released(job):
+            stream.close()
+            return None, RELEASED_STATUS
+        now = time.monotonic()
+        if now - last_notice >= 60:
+            stream.seek(0)
+            holder = stream.read().strip() or 'unknown'
+            print(f'heavy-gate: waiting for the full test suite lock: pid {holder} runs one on this host '
+                  '(one full suite per host)', file=sys.stderr, flush=True)
+            last_notice = now
+        if cap is not None and now - begin >= cap:
+            print(f'heavy-gate: wait cap of {cap:g}s reached, not admitted: another full test suite runs',
+                  file=sys.stderr, flush=True)
+            stream.close()
+            return None, WAIT_CAP_STATUS
+        time.sleep(poll_interval())
+    stream.seek(0)
+    stream.truncate()
+    stream.write(f'{os.getpid()}\n')
+    stream.flush()
+    os.environ[FULL_SUITE_HOLDER] = str(os.getpid())
+    return stream, 0
+
+
+def under_full_suite_holder():
+    holder = os.environ.get(FULL_SUITE_HOLDER, '')
+    return holder.isdigit() and alive(int(holder))
+
+
 def gate(args):
     started = time.time()
     refusal = light_only_refusal((args.command or [])[1:])
@@ -1196,13 +1294,20 @@ def gate(args):
     except OSError as exc:
         print(f'heavy-gate: cannot record this job for release, not running it: {exc}', file=sys.stderr, flush=True)
         return 1
+    lock = None
     try:
         if refuse_released(job):
             return RELEASED_STATUS
+        if full_suite((args.command or [])[1:]) and not under_full_suite_holder():
+            lock, status = take_full_suite_lock(args, job)
+            if lock is None:
+                return status
         if getattr(args, 'measure', False):
             return measure_gate(args, job)
         return run_gate(args, job)
     finally:
+        if lock is not None:
+            lock.close()
         unregister_job(job)
 
 

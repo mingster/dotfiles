@@ -27,7 +27,8 @@
 # The pick's --effort is forwarded to Orca for Claude only (#2509): on an auto-pick, a swap to the pick's Claude model, or
 # an explicit start on the picked model whose id has no effort suffix. Every other start carries no --effort.
 # --on ENV over its load limit, or naming the coordinator host past its workload budget (5 small jobs or 1 heavy job,
-# never both), exits 4 unless --force-host REASON is given.
+# never both), exits 4 unless --force-host REASON is given. Over twice its load limit, --force-host is not enough: it exits 4
+# naming the least loaded host unless --owner-named-host REASON is given (#2505).
 # A fullstack-dev brief whose issue (the "#<n>|" title number) a merged PR already closed (Closes, Fixes, Resolves)
 # is refused unless --allow-delivered REASON is given (#1158, #1811).
 # A builder start for another repo is refused while a dotfiles issue labeled ready-for-agent (no hold label, with
@@ -403,8 +404,9 @@ apply_worker_placement() { # <spec_file> [repo_selector] [--record] [agent] -> W
 # Over its limit: exit 4 naming the host placement would pick, unless --force-host gave a reason.
 # The coordinator host (the host this script runs on, read from hostname) is judged by its workload budget, up to 5 small
 # jobs or exactly 1 heavy job, never both (#2229). Its refusal is also lifted by --force-host.
-check_forced_host() { # <host> <spec_file> <repo_selector> <force_reason>
-  local host=$1 spec_file=$2 repo_sel=$3 reason=$4 cfg json ec check_args=() me orig_repo_path='' repo_dir repo_json repo_id
+# A host over twice its load limit (worker-placement.py marks it over_double) needs --owner-named-host REASON (#2505).
+check_forced_host() { # <host> <spec_file> <repo_selector> <force_reason> [owner_reason]
+  local host=$1 spec_file=$2 repo_sel=$3 reason=$4 owner=${5:-} cfg json ec check_args=() me orig_repo_path='' repo_dir repo_json repo_id
   me=$(this_host_name)
   cfg=$(resolve_placement_config)
   [ -f "$cfg" ] || return 0
@@ -428,9 +430,18 @@ check_forced_host() { # <host> <spec_file> <repo_selector> <force_reason>
   [ "$ec" -eq 2 ] && die "worker-placement failed (fleet config unreadable or malformed)"
   [ -n "$json" ] || die "worker-placement failed"
   [ "$(printf '%s' "$json" | jq -r '.ok')" != true ] || return 0
+  if [ "$(printf '%s' "$json" | jq -r '.over_double // false')" = true ] && [ "$(printf '%s' "$json" | jq -r '.heavy_rule // false')" != true ]; then
+    if [ -n "$owner" ]; then
+      echo "worker-startup: owner-named-host: $owner ($(printf '%s' "$json" | jq -r '.line'))" >&2
+      return 0
+    fi
+    printf '%s\n' "$(printf '%s' "$json" | jq -r '.line')" >&2
+    echo "worker-startup: --force-host does not lift a load over twice the limit; start on $(printf '%s' "$json" | jq -r '.least_loaded // "another host"') or pass --owner-named-host REASON when the owner named this host" >&2
+    exit 4
+  fi
   # --force-host lifts a load or small job limit, never the heavy rule (a heavy job runs alone on the coordinator host, #2229).
-  if [ -n "$reason" ] && [ "$(printf '%s' "$json" | jq -r '.heavy_rule // false')" != true ]; then
-    echo "worker-startup: force-host: $reason ($(printf '%s' "$json" | jq -r '.line'))" >&2
+  if [ -n "$reason$owner" ] && [ "$(printf '%s' "$json" | jq -r '.heavy_rule // false')" != true ]; then
+    echo "worker-startup: force-host: ${reason:-$owner} ($(printf '%s' "$json" | jq -r '.line'))" >&2
     return 0
   fi
   printf '%s\n' "$(printf '%s' "$json" | jq -r '.line')" >&2
@@ -686,7 +697,7 @@ with_refs_line() { # <spec_file> <title>
 }
 
 usage_run() {
-  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV [--force-host REASON]] [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON]" >&2
+  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV [--force-host REASON] [--owner-named-host REASON]] [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON]" >&2
   echo "          (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF])" >&2
   echo "       worker-startup.sh --run ID --task ID --retry-of DISPATCH_ID --worktree SELECTOR --agent NAME --from HANDLE [--model ID]" >&2
   exit 2
@@ -1883,10 +1894,10 @@ run_mode() {
   local run='' spec='' title='' agent='' model='' environment='' from=${ORCA_TERMINAL_HANDLE:-}
   local wt='' worktree_sel='' name='' repo='' base='' task='' retry_of='' route_override='' sensitive='' start_out=''
   local bounded='' no_ui='' avoid_family='' avoid_provider='' tier=''
-  local explicit_on=0 force_host='' on_raw='' allow_delivered='' allow_overlap='' skip_dotfiles='' force_over_cap='' allow_large=''
+  local explicit_on=0 force_host='' owner_named_host='' on_raw='' allow_delivered='' allow_overlap='' skip_dotfiles='' force_over_cap='' allow_large=''
   while [ $# -gt 0 ]; do
     case "$1" in
-      --run|--spec|--title|--agent|--model|--from|--on|--worktree-path|--worktree|--name|--repo|--base-branch|--task|--retry-of|--route-override|--force-host|--allow-delivered|--allow-overlap|--skip-dotfiles-first|--force-over-cap|--allow-large|--avoid-family|--avoid-provider|--tier)
+      --run|--spec|--title|--agent|--model|--from|--on|--worktree-path|--worktree|--name|--repo|--base-branch|--task|--retry-of|--route-override|--force-host|--owner-named-host|--allow-delivered|--allow-overlap|--skip-dotfiles-first|--force-over-cap|--allow-large|--avoid-family|--avoid-provider|--tier)
         [ $# -ge 2 ] || usage_run
         case "$1" in
           --run) run=$2 ;;
@@ -1905,6 +1916,7 @@ run_mode() {
           --retry-of) retry_of=$2 ;;
           --route-override) route_override=$2; [ -n "$route_override" ] || die "route override needs a reason" ;;
           --force-host) force_host=$2; [ -n "$force_host" ] || die "force-host needs a reason" ;;
+          --owner-named-host) owner_named_host=$2; [ -n "$owner_named_host" ] || { echo "worker-startup: owner-named-host needs a reason" >&2; exit 2; } ;;
           --allow-overlap) allow_overlap=$2; [ -n "$allow_overlap" ] || die "allow-overlap needs a reason" ;;
           --allow-delivered) allow_delivered=$2; [ -n "$allow_delivered" ] || die "allow-delivered needs a reason" ;;
           --skip-dotfiles-first) skip_dotfiles=$2; [ -n "$skip_dotfiles" ] || die "skip-dotfiles-first needs a reason" ;;
@@ -2045,7 +2057,7 @@ run_mode() {
   fi
 
   if [ -n "$on_raw" ] && [ -z "$merge_worker" ]; then
-    check_forced_host "$on_raw" "$spec" "$repo" "$force_host"
+    check_forced_host "$on_raw" "$spec" "$repo" "$force_host" "$owner_named_host"
   fi
 
   # An explicit remote host (--on or a --force-host reason) maps a local repo id or path through
