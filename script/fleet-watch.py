@@ -2287,13 +2287,13 @@ PROBE_POLL_SECONDS = 2
 PROBE_DEADLINE_SECONDS = 60
 
 
-def _probe_output_until_end(rpc_call, host, handle):
+def _probe_output_until_end(rpc_call, host, handle, deadline=PROBE_DEADLINE_SECONDS):
     """Poll the probe terminal until its end line shows up, then return the read (#2078).
 
     A remote terminal made with --command keeps its shell open after the command ends, so its status stays
     `running` and `terminal wait --for exit` never returns (and rpc() caps that wait at 15 s, which raised and
     marked the host unread). The probe therefore prints PROBE_END_LINE last, and this polls the output for it."""
-    deadline = time.monotonic() + PROBE_DEADLINE_SECONDS
+    deadline = time.monotonic() + deadline
     while True:
         read = rpc_call('terminal', 'read', '--environment', host, '--terminal', handle, '--limit', '200')
         tail = ((read or {}).get('terminal') or {}).get('tail') or []
@@ -2302,7 +2302,7 @@ def _probe_output_until_end(rpc_call, host, handle):
         time.sleep(PROBE_POLL_SECONDS)
 
 
-def reap_orphan_remote_lines(rpc_call, host, command=REAP_ORPHAN_REMOTE):
+def reap_orphan_remote_lines(rpc_call, host, command=REAP_ORPHAN_REMOTE, deadline=PROBE_DEADLINE_SECONDS):
     """Run reap-orphan-tests.sh (or another probe command) on a remote host the way start-remote-worker.sh runs a probe: a terminal there."""
     worktrees = (rpc_call('worktree', 'list', '--environment', host) or {}).get('worktrees') or []
     rows = [r for r in worktrees if isinstance(r, dict) and r.get('path') and not r.get('isArchived')]
@@ -2315,7 +2315,7 @@ def reap_orphan_remote_lines(rpc_call, host, command=REAP_ORPHAN_REMOTE):
     if not handle:
         return []
     try:
-        read = _probe_output_until_end(rpc_call, host, handle)
+        read = _probe_output_until_end(rpc_call, host, handle, deadline)
     finally:
         close_worker_terminal(rpc_call, handle, host)
     return [str(line) for line in ((read or {}).get('terminal') or {}).get('tail') or []]
@@ -4093,9 +4093,58 @@ def teardown_heavy_resources(path, resources=None, run=subprocess.run):
     return lines
 
 
+HEAVY_GATE_RELEASE_DONE = 'heavy-gate release finished'
+HEAVY_GATE_RELEASE_TIMEOUT_SECONDS = 120  # heavy-gate.py release can wait up to 60 s per job before SIGKILL
+HEAVY_GATE_RELEASE_REMOTE = ('python3 "$HOME/dotfiles/script/heavy-gate.py" release %s 2>&1'
+                             ' || echo "could not stop heavy-gate jobs: release exited $?"; echo "' + HEAVY_GATE_RELEASE_DONE + '"')
+
+
+def release_heavy_gate_jobs(rpc_call, row):
+    """Stop the heavy-gate jobs the worker started (queued or running), on its host (#2476).
+    heavy-gate.py owns the job records and the release marker; this only calls it. It shuts down no simulator:
+    teardown_heavy_resources does that for the worktree's own clones. Never raises. Returns the report lines."""
+    row = row or {}
+    host = row.get('_host') or ''
+    flags = []
+    if row.get('dispatchId'):
+        flags += ['--dispatch', row['dispatchId']]
+    handle = row.get('_host_terminal') or worker_terminal_handle(row)
+    if handle:
+        flags += ['--terminal', handle]
+    if not flags:
+        return []
+    try:
+        if not host:
+            done = subprocess.run([sys.executable, str(Path(__file__).resolve().with_name('heavy-gate.py')), 'release'] + flags,
+                                  capture_output=True, text=True, timeout=HEAVY_GATE_RELEASE_TIMEOUT_SECONDS)
+            stdout = done.stdout if isinstance(done.stdout, str) else ''
+            stderr = done.stderr if isinstance(done.stderr, str) else ''
+            lines = [line for line in stdout.splitlines() if line.strip()]
+            if done.returncode != 0:
+                lines.append('could not stop heavy-gate jobs: release exited %d: %s' % (done.returncode, stderr.strip()[:200]))
+            elif stderr.strip():
+                lines.extend(line.strip() for line in stderr.splitlines() if line.strip())
+        else:
+            lines = reap_orphan_remote_lines(rpc_call, host, HEAVY_GATE_RELEASE_REMOTE % ' '.join(shlex.quote(f) for f in flags),
+                                             HEAVY_GATE_RELEASE_TIMEOUT_SECONDS)
+            if not any(str(l).strip() == HEAVY_GATE_RELEASE_DONE for l in lines):  # no terminal, or it timed out: keep what it printed
+                lines = list(lines) + ['could not stop heavy-gate jobs: the release did not finish on %s' % host]
+    except Exception as error:  # a heavy-gate failure must never keep a worker from being released
+        lines = ['could not stop heavy-gate jobs: %r' % error]
+    # Keep every command line, including a stderr diagnostic on exit 0. Drop only blanks and the probe end markers.
+    markers = (HEAVY_GATE_RELEASE_DONE, PROBE_END_LINE)
+    lines = [str(l).strip() for l in lines if str(l).strip() and str(l).strip() not in markers]
+    for line in lines:
+        print('heavy-gate: ' + line, flush=True)
+        log_fleet_watch('heavy-gate release %s%s: %s' % (row.get('dispatchId') or '', ' on ' + host if host else '', line))
+    return lines
+
+
 def teardown_worker_resources(rpc_call, row):
-    """On worker end, shut down what the worker left running in its worktree, on its host (#2068).
+    """On worker end, stop the worker's heavy-gate jobs, then shut down what it left running in its worktree, on its host (#2068, #2476).
+    The jobs go first, so nothing is still starting a simulator when the clones are shut down.
     Never raises and never changes what release_worker returns. Returns the teardown lines."""
+    release_heavy_gate_jobs(rpc_call, row)
     try:
         host = (row or {}).get('_host') or ''
         path = (worker_checkout_path(row) or str((row or {}).get('_host_workspace') or '').split('::')[-1]).rstrip('/')
@@ -4188,7 +4237,9 @@ def release_worker(rpc_call, row):
             code = orchestration_failure_log_code(exc) or 'error'
             if code not in _STOP_SETTLED_CODES:
                 return 'stop_failed:' + code
-    teardown_worker_resources(rpc_call, row)  # #2068: a simulator or dev server the worker left running dies with it
+    # #2068: a simulator or dev server the worker left running dies with it. The handle worker-show gave goes too,
+    # so a heavy-gate job started with only ORCA_TERMINAL_HANDLE is released (#2482).
+    teardown_worker_resources(rpc_call, dict(row, _host_terminal=handle) if handle else row)
     for where in wheres:
         try:
             rpc_call('orchestration', 'worker-release', '--dispatch', did, *where)

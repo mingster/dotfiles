@@ -18,6 +18,13 @@ def _isolate_default_log():
 
 _isolate_default_log()
 
+# Releasing a worker runs `heavy-gate.py release`, which writes release markers under the heavy-gate state dir (#2476).
+# A test pass keeps them out of the real ~/.cache/heavy-gate.
+if not (os.environ.get('HEAVY_GATE_STATE_DIR') or '').strip():
+    _gate_tmp = tempfile.TemporaryDirectory(prefix='fleet-watch-test-heavy-gate-')
+    atexit.register(_gate_tmp.cleanup)
+    os.environ['HEAVY_GATE_STATE_DIR'] = _gate_tmp.name
+
 # The Grok weekly limit check (#2262) writes the usage gate's Grok block; a test pass never touches the real one.
 if not (os.environ.get('USAGE_GATE_GROK_FILE') or '').strip():
     _grok_tmp = tempfile.TemporaryDirectory(prefix='fleet-watch-test-grok-')
