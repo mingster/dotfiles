@@ -15,6 +15,7 @@
 # plain path for one repo share a lock. A live holder is never reaped, however slow its start. A lock is reaped only when its
 # holder pid is dead or reused, or it has no readable pid and is older than WORKER_STARTUP_LOCK_TTL_SEC (default 180). Held: exit 2 (#2452).
 # --pr N with --name and --repo checks out that open pull request's head branch (tracking origin) instead of a new branch (#2508).
+# On a remote host it fetches that branch in the host's checkout before creating the worktree. --repo owner/name is the Orca repo whose origin matches.
 # A closed, merged, or fork PR is refused. A branch already checked out by a live worker is refused, and the refusal names that worker.
 # --title must be "#<issue>|<role>" (for example "#123|qa-sdet"; a verifier uses its PR number), else exit 2.
 # After start the title is also set on the worker terminal and pane.
@@ -2092,9 +2093,74 @@ EOS
   export ORCA_CLI_COMMAND="$wrap"
 }
 
+# Run COMMAND on ENV in a terminal at WT, then close that terminal only after MARKER=<digits> shows in its tail.
+# Prints the digits. Returns 1 when the terminal never reports the marker. A remote terminal does not exit on its own.
+remote_marker_rc() { # <environment> <worktree path> <command> <marker>
+  local env=$1 wt=$2 command=$3 marker=${4:-} term_json handle read_json rc="" tries=0
+  [ -n "$marker" ] || return 1
+  term_json=$("$orca" terminal create --environment "$env" --worktree "path:$wt" --json --command "$command") || return 1
+  handle=$(jq -r '.result.terminal.handle // empty' <<<"$term_json" 2>/dev/null || true)
+  [ -n "$handle" ] || return 1
+  while [ "$tries" -lt "${WORKER_STARTUP_GIT_ONLY_TRIES:-60}" ]; do
+    read_json=$("$orca" terminal read --environment "$env" --terminal "$handle" --json 2>/dev/null) || read_json=""
+    rc=$(printf '%s' "$read_json" | jq -r --arg marker "$marker" \
+      '[.result.terminal.tail[]? | select(startswith($marker + "=")) | sub("^" + $marker + "="; "")] | first // empty' 2>/dev/null || true)
+    case "$rc" in
+      ''|*[!0-9]*) rc="" ;;
+    esac
+    [ -n "$rc" ] && break
+    tries=$((tries + 1))
+    sleep 2
+  done
+  "$orca" terminal close --environment "$env" --terminal "$handle" --json >/dev/null 2>&1 || true
+  [ -n "$rc" ] || return 1
+  printf '%s\n' "$rc"
+}
+
+# owner/name that is not a local path becomes the Orca repo id whose origin slug matches. Sets repo_selector.
+# Sets PR_GIT_DIR when that checkout is on this machine. Other selectors keep the path: form.
+apply_owner_repo() { # <selector>
+  local sel=$1 json id path origin slug
+  case "$sel" in
+    */*)
+      if [ ! -e "$sel" ]; then
+        json=$("$orca" repo list --json 2>/dev/null) || json=
+        while IFS=$'\t' read -r id path; do
+          [ -n "$id" ] && [ -n "$path" ] && [ -d "$path" ] || continue
+          origin=$(git -C "$path" config --get remote.origin.url 2>/dev/null) || continue
+          slug=$(printf '%s' "$origin" | sed -nE 's#^(git@[^:/]+:|[A-Za-z+]+://[^/]+/)([^/]+/[^/]+)$#\2#p' | sed -E 's#\.git$##')
+          [ "$slug" = "$sel" ] || continue
+          PR_GIT_DIR=$path
+          repo_selector="id:$id"
+          return 0
+        done < <(jq -r '.result.repos[]? | select(.id != null and .path != null) | [.id, .path] | @tsv' <<<"$json" 2>/dev/null || true)
+        die "--repo $sel matches no Orca repo; pass id:<id> or path:<checkout>"
+      fi
+      ;;
+  esac
+  repo_selector="path:$sel"
+}
+
+# The target host's checkout must already have origin/<branch> before worktree create --base-branch.
+fetch_pr_branch_on_host() { # <environment> <repo selector> <branch> <pr number>
+  local env=$1 sel=$2 branch=$3 pr=$4 dir='' json id rc cmd
+  case "$sel" in
+    path:*) dir=${sel#path:} ;;
+    id:*)
+      json=$("$orca" repo list --environment "$env" --json 2>/dev/null) || json=
+      id=${sel#id:}
+      dir=$(jq -r --arg id "$id" '.result.repos[]? | select(.id == $id) | .path // empty' <<<"$json" 2>/dev/null | head -1 || true)
+      ;;
+  esac
+  [ -n "$dir" ] || die "cannot find a checkout of $sel on $env to fetch PR #$pr"
+  cmd="git -C $(printf '%q' "$dir") fetch --quiet origin $(printf '%q' "$branch"); echo PR_FETCH_RC=\$?"
+  rc=$(remote_marker_rc "$env" "$dir" "$cmd" PR_FETCH_RC) || die "cannot fetch origin/$branch for PR #$pr on $env"
+  [ "$rc" = 0 ] || die "cannot fetch origin/$branch for PR #$pr on $env"
+}
+
 # Point the pull request branch at origin when the checkout has no upstream yet.
 set_pr_upstream() { # <worktree> <branch> [environment]
-  local wt=$1 branch=$2 env=${3:-} quoted term_json handle
+  local wt=$1 branch=$2 env=${3:-} quoted rc
   quoted=$(printf '%q' "$branch")
   if [ -z "$env" ]; then
     [ -e "$wt/.git" ] || return 0
@@ -2103,13 +2169,13 @@ set_pr_upstream() { # <worktree> <branch> [environment]
       || echo "worker-startup: could not set upstream of $branch to origin/$branch in $wt" >&2
     return 0
   fi
-  term_json=$("$orca" terminal create --environment "$env" --worktree "path:$wt" --json \
-    --command "git -C $(printf '%q' "$wt") branch --set-upstream-to=origin/$quoted >/dev/null 2>&1 || true") || {
+  rc=$(remote_marker_rc "$env" "$wt" \
+    "git -C $(printf '%q' "$wt") branch --set-upstream-to=origin/$quoted >/dev/null 2>&1; echo PR_UPSTREAM_RC=\$?" \
+    PR_UPSTREAM_RC) || {
     echo "worker-startup: could not set upstream of $branch to origin/$branch on $env" >&2
     return 0
   }
-  handle=$(jq -r '.result.terminal.handle // empty' <<<"$term_json" 2>/dev/null || true)
-  [ -z "$handle" ] || "$orca" terminal close --environment "$env" --terminal "$handle" --json >/dev/null 2>&1 || true
+  [ "$rc" = 0 ] || echo "worker-startup: could not set upstream of $branch to origin/$branch on $env" >&2
 }
 
 run_mode() {
@@ -2396,7 +2462,7 @@ run_mode() {
       *) if [[ ! -e "$repo" && "$repo" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
            repo_selector="id:$repo" # A bare Orca repo id, not a folder (#2474).
          else
-           repo_selector="path:$repo"
+           apply_owner_repo "$repo"
          fi ;;
     esac
     if [ -n "${WORKER_STARTUP_PLACED_REPO:-}" ]; then
@@ -2405,7 +2471,9 @@ run_mode() {
     repo_selector=$(pr_review_gates_canonicalize_repo "$repo_selector")
     if [ -n "${PR_START_BRANCH:-}" ]; then
       refuse_pr_branch_in_use "$run" "$PR_START_NUMBER" "$PR_START_BRANCH" "$environment"
-      if [ -n "${PR_GIT_DIR:-}" ]; then
+      if [ -n "$environment" ]; then
+        fetch_pr_branch_on_host "$environment" "$repo_selector" "$PR_START_BRANCH" "$PR_START_NUMBER"
+      elif [ -n "${PR_GIT_DIR:-}" ]; then
         git -C "$PR_GIT_DIR" fetch --quiet origin "$PR_START_BRANCH" \
           || die "cannot fetch origin/$PR_START_BRANCH for PR #$PR_START_NUMBER"
       fi
