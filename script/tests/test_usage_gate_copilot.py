@@ -235,15 +235,16 @@ class ClaudeBuiltVerifier(Pick):
         data = self.ug.pick("qa-sdet", "claude", None, None, None, hosts=["bluedevil"], avoid_model="opus")
         self.assertEqual(data["selected"]["model"], "fable")
 
-    def test_copilot_beats_a_free_grok(self):
+    def test_a_free_grok_beats_copilot(self):
+        # #2539 (owner 2026-12-13): Grok before Copilot for a Claude-built PR
         os.remove(self.env["USAGE_GATE_GROK_FILE"])
         self.write(self.fleet, {"grok_hosts": [HOSTS[1].lower()], "copilot_hosts": HOSTS})
         selected, _ = self.picked("qa-sdet")
-        self.assertEqual(selected["provider"], "copilot")
+        self.assertEqual(selected["provider"], "grok")
 
 
 class AntigravityIsLast(ClaudeBuiltVerifier):
-    """#2439: Antigravity has room and still verifies a Claude build only when Copilot and Grok cannot."""
+    """#2439: Antigravity has room and still verifies a Claude build only when Grok and Copilot cannot (#2539)."""
 
     def setUp(self):
         super().setUp()
@@ -267,17 +268,22 @@ class AntigravityIsLast(ClaudeBuiltVerifier):
     test_antigravity_and_grok_blocked_picks_copilot = None
     test_copilot_blocked_too_picks_a_different_claude_model = None
     test_same_family_fallback_skips_the_builders_model = None
-    test_copilot_beats_a_free_grok = None
+    test_a_free_grok_beats_copilot = None
     test_reviewer_falls_to_copilot_on_a_copilot_host = None
     test_qa_sdet_falls_to_copilot_too = None
 
-    def test_copilot_first_while_grok_and_antigravity_have_room(self):
+    def test_grok_first_while_copilot_and_antigravity_have_room(self):
         self.free_grok()
+        for role in ("qa-sdet", "reviewer"):
+            selected, _ = self.picked(role)
+            self.assertEqual((selected["provider"], selected["model"]), ("grok", "grok-4.7"), role)
+
+    def test_copilot_second_when_grok_is_blocked(self):
         for role in ("qa-sdet", "reviewer"):
             selected, _ = self.picked(role)
             self.assertEqual((selected["provider"], selected["model"]), ("copilot", "gpt-6-luna"), role)
 
-    def test_grok_second_when_copilot_is_blocked(self):
+    def test_grok_still_first_when_copilot_is_blocked(self):
         self.free_grok()
         self.block_copilot()
         for role in ("qa-sdet", "reviewer"):
