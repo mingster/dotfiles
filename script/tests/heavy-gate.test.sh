@@ -1966,12 +1966,17 @@ echo "0 end $BUN_LABEL $$" >>"$BUN_EVENTS"
                 ['bun', 'test', '-t', 'checkout flow'], ['bash', '-c', 'cd web && bun run test 2>&1 | tail -20'],
                 ['bash', '-c', 'bun test --parallel >/tmp/out.log'], ['bash', '-lc', 'bun run test > /tmp/out.log'],
                 ['env', 'CI=1', '/bin/bash', '-c', 'bun test 2>/dev/null'], ['zsh', '-c', 'bun test >>log <in'],
-                ['bash', '-euo', 'pipefail', '-c', 'bun run test | tee out'], ['bash', '--login', '-c', 'bun test']]
+                ['bash', '-euo', 'pipefail', '-c', 'bun run test | tee out'], ['bash', '--login', '-c', 'bun test'],
+                ['bash', '-c', 'cd web\nbun run test\necho done'], ['bash', '-c', 'bun run test|tail -20'],
+                ['bash', '-c', 'cd web&&bun run test'], ['bun', '--cwd', 'web', 'test'],
+                ['bun', 'run', '--cwd', 'web', 'test'], ['env', 'BUN=/opt/homebrew/bin/bun', 'bun', 'run', 'test'],
+                ['bash', '-c', 'BUN=/usr/local/bin/bun bun run test']]
         targeted = [['bun', 'test', 'src/a.test.ts'], ['bun', 'test', '--parallel', 'src/lib'],
                     ['bun', 'run', 'test', 'src/a.test.ts'], ['bun', 'run', 'test:e2e'], ['bun', 'run', 'build'],
                     ['bunx', 'playwright', 'test'], ['bash', '-c', 'bun test src/a.test.ts'], ['true'],
                     ['gh', 'pr', 'comment', '--body', 'ran bun run test'], ['echo', 'bun test'],
-                    ['bash', '-c', 'bun test src/a.test.ts 2>&1 | tail -20']]
+                    ['bash', '-c', 'bun test src/a.test.ts 2>&1 | tail -20'],
+                    ['bash', '-c', 'cd web\nbun test src/a.test.ts'], ['bun', '--cwd', 'web', 'test', 'src/a.test.ts']]
         for argv in full:
             self.assertTrue(module.full_suite(argv), argv)
         for argv in targeted:
@@ -2021,6 +2026,28 @@ echo "0 end $BUN_LABEL $$" >>"$BUN_EVENTS"
         self.finish(second)
         lines = [e.split()[1:3] for e in self.events()]
         self.assertLess(lines.index(['end', 'first']), lines.index(['start', 'second']))
+
+    def test_a_slot_holder_running_a_nested_full_suite_does_not_deadlock(self):
+        # Review FAIL: the suite lock was taken before slot admission, so a full suite waiting for the only slot
+        # held the lock that the slot holder's nested full suite needed.
+        self.config(1)
+        verify = self.root/'verify.sh'
+        verify.write_text('while [ ! -e "$BUN_HOLD" ]; do sleep 0.02; done\n'
+                          'BUN_HOLD= BUN_LABEL=nested bash "$BUN_GATE" -- bun run test\n')
+        env = dict(self.env, PATH=f'{self.root/"bin"}:{os.environ["PATH"]}', BUN_EVENTS=str(self.root/'events'),
+                   BUN_GATE=str(scripts/'heavy-gate.sh'), BUN_HOLD=str(self.root/'release-outer'), BUN_LABEL='x')
+        self.finish(self.bun('warm', 'test', 'src/a.test.ts'))  # writes the fake bun
+        outer = subprocess.Popen(['bash', str(scripts/'heavy-gate.sh'), '--weight', '1', '--', 'bash', str(verify)],
+                                 env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.processes.append(outer)
+        time.sleep(0.6)
+        waiting = self.bun('waiting', 'run', 'test', measure=False)
+        time.sleep(0.6)
+        self.release('outer')
+        self.finish(outer)
+        self.assertTrue(self.started('nested'), self.events())
+        self.finish(waiting)
+        self.assertTrue(self.started('waiting'))
 
     def test_a_nested_full_suite_does_not_wait_on_its_own_parent(self):
         self.config(3)

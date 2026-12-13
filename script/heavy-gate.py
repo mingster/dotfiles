@@ -64,8 +64,8 @@ never waits on the load or memory sensors. Waiter records of dead owners are ign
 A gate started by a worker records itself (jobs/<token>) before any slot wait, and ``release --dispatch ID
 --terminal HANDLE`` stops that worker's queued and running gates. Release checks pid plus process start time right
 before every signal and never signals a process group. See docs/heavy-gate.md (#2476).
-One full test suite per host (#2505): ``bun run test`` or ``bun test`` with no file or filter argument, also inside
-``bash -c`` and under ``--measure``, waits for full-suite.lock under the heavy-gate folder before it runs. This lock is
+One full test suite per host (#2505): ``bun run test`` or ``bun test`` with no file argument (a -t filter counts),
+also inside ``bash -c`` and under ``--measure``, waits for full-suite.lock (after slot admission) under the heavy-gate folder before it runs. This lock is
 the one flock held for a whole workload. The command inherits it, so it stays held while the suite runs even when
 the gate timed out or died first; the kernel drops it when the gate and the suite have exited, so a dead owner never
 blocks. The pid written in the file only names the holding gate in the wait notice. A gate nested under the holder (its
@@ -1198,7 +1198,6 @@ BUN_TEST_VALUE_FLAGS = {'-t', '--test-name-pattern', '--timeout', '--rerun-each'
 
 
 SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh'}
-REDIRECTION = re.compile(r'(\d*|&)(>>|>|<)(&?)(.*)')
 
 
 def shell_script(command):
@@ -1226,59 +1225,64 @@ def shell_script(command):
     return None
 
 
-def without_redirections(words):
-    """Drop shell redirections (2>&1, >/tmp/out.log, >>log, <in, and a bare > with its file) from a segment."""
-    kept = []
-    skip = False
-    for word in words:
-        if skip:
-            skip = False
-            continue
-        match = REDIRECTION.fullmatch(word)
-        if match is None:
-            kept.append(word)
-        elif not match.group(4):
-            skip = True
-    return kept
-
-
 def full_suite(command):
-    """True when the command runs `bun run test` or `bun test` with no file or filter argument.
+    """True when the command runs `bun run test` or `bun test` with no file argument (a -t name filter counts).
 
     argv words are taken as they are; only the script of a shell `-c` command is split into words."""
     script = shell_script(command)
     if script is None:
         return bun_full_suite(list(command))
     try:
-        words = shlex.split(script)
+        return any(bun_full_suite(segment) for segment in script_segments(script))
     except ValueError:
-        words = script.split()
-    segment = []
-    for word in words + [';']:
-        if word in SHELL_SEPARATORS or word.endswith(';'):
-            if word not in SHELL_SEPARATORS:
-                segment.append(word[:-1])
-            if bun_full_suite(without_redirections(segment)):
-                return True
-            segment = []
+        return any(bun_full_suite(line.split()) for line in script.splitlines())
+
+
+def script_segments(script):
+    """The simple commands of a shell script, split at newlines and at ; & | && || ( ), redirections dropped."""
+    lexer = shlex.shlex(script, posix=True, punctuation_chars=';&|()<>\n')
+    lexer.whitespace = ' \t\r'
+    lexer.whitespace_split = True
+    segments, segment, skip = [], [], False
+    for token in lexer:
+        if skip:
+            skip = False
+        elif token and all(c in ';&|()<>\n' for c in token):
+            if '<' in token or '>' in token:
+                if segment and segment[-1].isdigit():
+                    segment.pop()
+                skip = True
+            else:
+                segments.append(segment)
+                segment = []
         else:
-            segment.append(word)
-    return False
+            segment.append(token)
+    segments.append(segment)
+    return segments
+
+
+BUN_VALUE_OPTIONS = {'--cwd', '--config', '-c', '--env-file'}
+
+
+def skip_options(words):
+    """words after leading bun options such as --cwd web or --silent."""
+    i = 0
+    while i < len(words) and words[i].startswith('-'):
+        i += 2 if words[i] in BUN_VALUE_OPTIONS else 1
+    return words[i:]
 
 
 def bun_full_suite(words):
     for i, word in enumerate(words):
-        if os.path.basename(word) != 'bun':
+        if '=' in word or os.path.basename(word) != 'bun':
             continue
-        rest = words[i + 1:]
-        if rest[:2] == ['run', 'test']:
-            rest = rest[2:]
-        elif rest[:1] == ['test']:
-            rest = rest[1:]
-        else:
-            return False
+        rest = skip_options(words[i + 1:])
+        if rest[:1] == ['run']:
+            rest = skip_options(rest[1:])
+        if rest[:1] != ['test']:
+            continue
         skip = False
-        for token in rest:
+        for token in rest[1:]:
             if skip:
                 skip = False
             elif token.startswith('-'):
@@ -1289,12 +1293,25 @@ def bun_full_suite(words):
     return False
 
 
-def take_full_suite_lock(args, job):
+def take_suite_lock_if_needed(args, job, cap):
+    """0 once a full suite command holds the host's full suite lock (args.suite_lock), or when it needs none.
+
+    Called only after slot admission, so a gate never holds this lock while it waits for a slot: a slot holder
+    that runs a nested full suite cannot deadlock with a lock holder waiting for its slot. cap is what is left of
+    the one admission wait cap."""
+    if not full_suite((args.command or [])[1:]) or under_full_suite_holder():
+        return 0
+    lock, status = take_full_suite_lock(job, cap)
+    if lock is not None:
+        args.suite_lock = lock
+    return status
+
+
+def take_full_suite_lock(job, cap):
     """(lock stream, 0) once this gate holds the host's full suite lock, else (None, exit status)."""
     path = heavy_root()/'full-suite.lock'
     path.parent.mkdir(parents=True, exist_ok=True)
     stream = open(path, 'a+')
-    cap = max_admission_wait(args)
     begin = time.monotonic()
     last_notice = -math.inf
     while True:
@@ -1314,11 +1331,16 @@ def take_full_suite_lock(args, job):
                   '(one full suite per host)', file=sys.stderr, flush=True)
             last_notice = now
         if cap is not None and now - begin >= cap:
+            log_heavy_gate_wait(now - begin)
             print(f'heavy-gate: wait cap of {cap:g}s reached, not admitted: another full test suite runs',
                   file=sys.stderr, flush=True)
             stream.close()
             return None, WAIT_CAP_STATUS
         time.sleep(poll_interval())
+    if last_notice > -math.inf:
+        waited = time.monotonic() - begin
+        log_heavy_gate_wait(waited)
+        print(f'heavy-gate: waited {waited:.0f}s for the full test suite lock', file=sys.stderr, flush=True)
     stream.seek(0)
     stream.truncate()
     stream.write(f'{os.getpid()}\n')
@@ -1349,21 +1371,16 @@ def gate(args):
     except OSError as exc:
         print(f'heavy-gate: cannot record this job for release, not running it: {exc}', file=sys.stderr, flush=True)
         return 1
-    lock = None
     try:
         if refuse_released(job):
             return RELEASED_STATUS
-        if full_suite((args.command or [])[1:]) and not under_full_suite_holder():
-            lock, status = take_full_suite_lock(args, job)
-            if lock is None:
-                return status
-            args.suite_lock = lock
         if getattr(args, 'measure', False):
-            return measure_gate(args, job)
+            status = take_suite_lock_if_needed(args, job, max_admission_wait(args))
+            return status if status else measure_gate(args, job)
         return run_gate(args, job)
     finally:
-        if lock is not None:
-            lock.close()
+        if getattr(args, 'suite_lock', None) is not None:
+            args.suite_lock.close()
         unregister_job(job)
 
 
@@ -1424,10 +1441,14 @@ def run_gate(args, job):
                       file=sys.stderr, flush=True)
                 return WAIT_CAP_STATUS
             time.sleep(poll_interval())
+        waited = 0.0
         if wait_begin is not None:
             waited = time.monotonic() - wait_begin
             log_heavy_gate_wait(waited)
             print(f'heavy-gate: waited {waited:.0f}s for admission', file=sys.stderr, flush=True)
+        status = take_suite_lock_if_needed(args, job, None if wait_cap is None else max(wait_cap - waited, 0))
+        if status:
+            return status
         if refuse_released(job):
             return RELEASED_STATUS
         with children(slots, nested=nested) as processes:
