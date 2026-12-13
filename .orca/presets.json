@@ -16,6 +16,11 @@
         },
         {
           "provider": "claude",
+          "model": "fable",
+          "effort": "medium"
+        },
+        {
+          "provider": "claude",
           "model": "opus",
           "effort": "medium"
         }
@@ -25,6 +30,11 @@
       "tier": "strong",
       "description": "Product architect and specification designer",
       "chain": [
+        {
+          "provider": "claude",
+          "model": "fable",
+          "effort": "high"
+        },
         {
           "provider": "claude",
           "model": "opus",
@@ -42,6 +52,11 @@
       "chain": [
         {
           "provider": "claude",
+          "model": "fable",
+          "effort": "high"
+        },
+        {
+          "provider": "claude",
           "model": "opus",
           "effort": "high"
         },
@@ -53,24 +68,48 @@
     },
     "fullstack-dev": {
       "tier": "workhorse",
-      "description": "Fullstack developer implementing features test-first",
+      "description": "Fullstack developer implementing features test-first. Broad work: Claude Opus, then Antigravity, then Grok (owner 2026-12-13, dotfiles#2509)",
       "chain": [
         {
           "provider": "claude",
-          "model": "sonnet",
+          "model": "opus",
           "effort": "medium"
         },
         {
           "provider": "antigravity",
           "model": "gemini-4-neon-medium"
+        },
+        {
+          "provider": "grok",
+          "model": "grok-4.7"
         }
       ],
       "pin": true
+    },
+    "fullstack-dev-sensitive": {
+      "tier": "strong",
+      "description": "fullstack-dev --sensitive: payments, sign-in and permissions, database schema, Chinese UI copy. Never Grok (owner 2026-12-13, dotfiles#2509)",
+      "chain": [
+        {
+          "provider": "claude",
+          "model": "opus",
+          "effort": "high"
+        },
+        {
+          "provider": "antigravity",
+          "model": "gemini-4-neon-high"
+        }
+      ]
     },
     "tech-lead": {
       "tier": "strong",
       "description": "Engineering lead integrating branches, eager merging, and hygiene",
       "chain": [
+        {
+          "provider": "claude",
+          "model": "fable",
+          "effort": "medium"
+        },
         {
           "provider": "claude",
           "model": "opus",
@@ -86,6 +125,11 @@
       "tier": "strong",
       "description": "Quality assurance and dual-axis test/spec reviewer (distinct from developer models)",
       "chain": [
+        {
+          "provider": "claude",
+          "model": "fable",
+          "effort": "high"
+        },
         {
           "provider": "claude",
           "model": "opus",
@@ -190,6 +234,11 @@
         },
         {
           "provider": "claude",
+          "model": "fable",
+          "effort": "high"
+        },
+        {
+          "provider": "claude",
           "model": "opus",
           "effort": "high"
         }
@@ -199,6 +248,11 @@
       "tier": "strong",
       "description": "Builder unit labelled size:L: cross cutting, concurrency, money, auth, tenancy or schema (dotfiles#1216)",
       "chain": [
+        {
+          "provider": "claude",
+          "model": "fable",
+          "effort": "high"
+        },
         {
           "provider": "claude",
           "model": "opus",

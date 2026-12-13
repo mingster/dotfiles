@@ -9059,6 +9059,13 @@ def _avoid_family(pair):
     return family if family in _AVOID_FAMILIES else None
 
 
+def _builder_claude_model(model, avoid):
+    """True when model is the builder's Claude model by name (claude-fable-5-2 is fable), from usage-gate.py's matcher."""
+    if not avoid:
+        return False
+    return _sibling('usage_gate_family', 'usage-gate.py').same_claude_model(model, avoid[1])
+
+
 def _same_agent_model(agent, model, avoid):
     """True for the builder pair, or for the same model family from the shared map."""
     if not avoid:
@@ -9098,7 +9105,7 @@ def choose_pick(data, avoid=None, avoid_providers=()):
             continue
         if agent.lower() == 'claude' and candidate.get('verdict') == 'allowed':
             claude_allowed = True
-        if _exact_pair(agent, model, avoid):
+        if _exact_pair(agent, model, avoid) or (agent.lower() == 'claude' and _builder_claude_model(model, avoid)):
             continue
         if candidate.get('same_family_fallback'):
             if fallback is None:
@@ -9112,9 +9119,8 @@ def choose_pick(data, avoid=None, avoid_providers=()):
     if fallback:
         return fallback[0], fallback[1], 'same-family-different-model'
     if skipped and claude_allowed and _avoid_family(avoid) == 'claude' and 'claude' not in skipped:
-        avoid_model = (avoid[1] or '').lower() if avoid else ''
-        for model in ('opus', 'sonnet'):
-            if not _exact_pair('claude', model, avoid) and model not in avoid_model:
+        for model in ('fable', 'opus', 'sonnet'):
+            if not _builder_claude_model(model, avoid):
                 return 'claude', model, 'same-family-different-model'
     return None
 
