@@ -38,6 +38,9 @@
 #      token: filled. Else a first token "none": None. Else (empty, TBD, N/A, prose): not filled.
 #   4. Grill approved: a line ^(- )?(\*\*)?Grill approved:(\*\*)? whose value is not empty once *, _ and backticks go.
 #   5. "brief-lint: missing Allowed files" and "brief-lint: missing Grill approved", each exit 1. --issue-body too.
+# #2501: a qa-sdet or fullstack-dev* brief (Role: line) naming iOS simulator work (xcodebuild, build-and-test.sh, "iOS unit
+# tests" or a simulator screenshot, outside Out of scope and Context sections, fences included) or an ios/ path in Allowed
+# files needs a line-start "Simulator: yes" or "Simulator: no", the form worker-placement.py reads. Else exit 1.
 # Usage: brief-lint.sh [--issue-body] <file> [<target-repo-dir>]   (-h and --help print this line; an unreadable file exits 2)
 set -euo pipefail
 
@@ -338,6 +341,7 @@ function note_allowed(text,    n, i, toks, t) {
     t = toks[i]
     sub(/^\.\//, "", t)
     if (t ~ /(^|\/)web\/src\/app(\/|$)/ || t ~ /(^|\/)components(\/|$)/) ui_brief = 1
+    if (tolower(t) ~ /(^|\/)ios\//) ios_work = 1
     if (t ~ /(\/|\.[A-Za-z0-9]+$)/ && t !~ /(^|\/)changelog\.d\// && t !~ /(^|\/)tests?\// && t !~ /\.(test|spec)\.|_test\.|_spec\./ && !(t in size_files)) {
       size_files[t] = 1
       nfiles++
@@ -448,6 +452,11 @@ function harvest_searches(line,    rest, chunk, bare) {
   } else if (sec == "Allowed" && $0 !~ /Decision owner:/) {
     note_allowed($0)
   }
+  if (sec != "Out of scope" && sec != "Context") {
+    low = tolower($0)
+    if (low ~ /(^|[^a-z0-9_-])xcodebuild([^a-z0-9_-]|$)/ || index(low, "build-and-test.sh") > 0 || low ~ /ios[[:space:]]+unit[[:space:]]+tests?([^a-z]|$)/ || low ~ /simulator[[:space:]]+screenshots?([^a-z]|$)/) ios_work = 1
+  }
+  if (tolower($0) ~ /^simulator:[[:space:]]*(yes|no)([^a-z0-9_]|$)/) has_simulator = 1
   if (sec != "Out of scope") {
     if (index($0, "390x844") > 0) has_phone = 1
     if ($0 ~ /^[[:space:]]*([-*][[:space:]]+)?(\*\*)?Side effects:(\*\*)?[[:space:]]*[^[:space:]]/) has_side_effects = 1
@@ -533,6 +542,7 @@ END {
   nsearch = 0
   for (s in searches) nsearch++
   if (need_refs == 1 && !has_refs) { print "brief-lint: missing Refs"; rc = 1 }
+  if ((role_word == "qa-sdet" || role_word ~ /^fullstack-dev/) && ios_work && !has_simulator) { print "brief-lint: iOS simulator work needs a Simulator: line; add Simulator: yes or Simulator: no"; rc = 1 }
   if (!has_acceptance) { print "brief-lint: missing Acceptance"; rc = 1 }
   if (!has_out_of_scope) { print "brief-lint: missing Out of scope"; rc = 1 }
   if (!has_verify) { print "brief-lint: missing Verify"; rc = 1 }

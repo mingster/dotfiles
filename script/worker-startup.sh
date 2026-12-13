@@ -1978,7 +1978,11 @@ run_mode() {
     start_kind=$(role_class "$start_role") || die "cannot classify role $start_role"
     [ "$start_kind" != builder ] || start_is_builder=1
   fi
-  if [ "$start_is_builder" != 1 ] || [ -n "$route_override" ]; then
+  if [ "$start_is_builder" != 1 ]; then
+    # #2501: a non-builder role has no preset pick, so name the missing pair instead of printing usage.
+    [ -n "$agent" ] && [ -n "$model" ] \
+      || die "$start_role is not a builder: pass --agent and --model (see .orca/presets.json)"
+  elif [ -n "$route_override" ]; then
     [ -n "$agent" ] && [ -n "$model" ] || usage_run
   elif { [ -n "$agent" ] && [ -z "$model" ]; } || { [ -z "$agent" ] && [ -n "$model" ]; }; then
     usage_run
