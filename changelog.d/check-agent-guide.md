@@ -1,0 +1,1 @@
+- Add `script/check-agent-guide.sh`: finds broken file references and oversized files in the agent team guide, and with `--project` finds missing skill aliases and pin drift.
