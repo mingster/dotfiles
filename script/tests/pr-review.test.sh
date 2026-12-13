@@ -53,6 +53,8 @@ case "$1" in
     ;;
   issue)
     case "$*" in
+      # #2525: the size:M backend check reads labels and body as one JSON object.
+      *"--json labels,body"*) if [ -f "$FAKE/issue-json" ]; then cat "$FAKE/issue-json"; else echo "issue $3 asks for a refund button"; fi ;;
       *--jq*labels*|*labels*--jq*) if [ -n "${FAKE_ISSUE_LARGE:-}" ]; then echo size:L; else echo P2; fi ;;
       *) echo "issue $3 asks for a refund button" ;;
     esac
@@ -129,7 +131,9 @@ cat > "$tmp/review-usage-gate" <<'F'
 #!/usr/bin/env bash
 echo "$*" > "$FAKE/gate-args"
 echo "$*" >> "$FAKE/gate-log"
-echo "--agent claude --model ${FAKE_GATE_MODEL:-sonnet}"
+# #2525: no room once Grok is avoided, so pr-review.sh picks again without avoiding it.
+case "$*" in *"--avoid-provider grok"*) [ -z "${FAKE_GATE_ONLY_GROK:-}" ] || exit 1 ;; esac
+echo "--agent ${FAKE_GATE_AGENT:-claude} --model ${FAKE_GATE_MODEL:-sonnet}"
 F
 chmod +x "$tmp/review-usage-gate"
 chmod +x "$tmp/gh" "$tmp/claude" "$tmp/git"
@@ -170,7 +174,7 @@ run_pr() {
     FAKE_DUAL_DISAGREE="${FAKE_DUAL_DISAGREE:-}" \
     FAKE_PR_STATE="${FAKE_PR_STATE:-}" \
     FAKE_HEAD_REF="${FAKE_HEAD_REF:-}" \
-    bash "$root/script/pr-review.sh" "$pr_num" "$pr_head" >/dev/null
+    bash "$root/script/pr-review.sh" "$pr_num" "$pr_head" >/dev/null 2> >(tee "$tmp/run-err" >&2)
 }
 fail() { echo "FAIL: $1"; exit 1; }
 issue_comments_set
@@ -456,6 +460,78 @@ for opus_id in opus claude-opus-5-5; do
   grep -q 'model=opus' "$tmp/posted" && fail "a $opus_id builder is never reviewed by opus"
   rm -f "$tmp/pr-body"
 done
+
+# #2525: a size:M pure backend PR gets a Strong reviewer (Fable for a Sonnet build), skips Grok and never carries a PASS.
+# UI, money, auth, schema, protected and *.database.test.* paths, and an issue that is not size:M or asks for design
+# review, keep the normal reviewer. Same refused paths as script/tests/test_fleet_watch_2525.py REFUSED_PATHS.
+issue_comments_set
+printf 'Review: PASS\n' > "$tmp/answer"
+echo '{"labels":[{"name":"size:M"},{"name":"P2"}],"body":"## Task\nParse it.\n"}' > "$tmp/issue-json"
+printf 'src/lib/parse.ts\nsrc/lib/parse.test.ts\n' > "$tmp/files"
+# A Claude build: the gate offers a Strong Copilot model of another family, which qualifies.
+printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=opus\n' > "$tmp/pr-body"
+printf '#!/usr/bin/env bash\necho "$*" > "$FAKE/copilot-args"\ncat "$FAKE/answer"\n' > "$tmp/copilot"; chmod +x "$tmp/copilot"
+FAKE_GATE_AGENT=copilot FAKE_GATE_MODEL=gpt-6-luna run
+grep -qE "^Review: PASS head=$sha model=gpt-6-luna( patch=[^ ]+)?\$" "$tmp/posted" || fail "a Claude size:M backend build gets the Strong gpt-6-luna reviewer"
+sed -n 1p "$tmp/gate-log" | grep -q -- '--avoid-provider grok' || fail "a size:M backend PR skips the Grok reviewer"
+grep -q 'keeps its qa verifier' "$tmp/run-err" && fail "a Strong cross-family pick is not reported as keeping the qa verifier"
+FAKE_GATE_AGENT=copilot FAKE_GATE_MODEL=gpt-5.6-luna run
+grep -q 'reviewer copilot/gpt-5.6-luna is not a Strong reviewer' "$tmp/run-err" || fail "an older Copilot model is reported as keeping the qa verifier"
+# Only the same-family Claude fallback has room: it reviews on the Strong model and says the PR keeps its qa verifier.
+rm -f "$tmp/pr-body"
+run
+grep -qE "^Review: PASS head=$sha model=fable( patch=[^ ]+)?\$" "$tmp/posted" || fail "a size:M backend PR gets the Strong Claude model on the same-family fallback"
+grep -q 'reviewer claude/fable is not a Strong reviewer of another family' "$tmp/run-err" || fail "the same-family fallback is reported as keeping the qa verifier"
+FAKE_GATE_ONLY_GROK=1 run
+[ "$(wc -l < "$tmp/gate-log" | tr -d ' ')" = 2 ] || fail "with no room besides Grok the pick runs again"
+sed -n 2p "$tmp/gate-log" | grep -q -- '--avoid-provider' && fail "the second pick avoids no provider"
+issue_comments_set "Review: PASS head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb model=fable patch=same"
+FAKE_PATCH_ID=same run
+grep -q 'model=carried' "$tmp/posted" && fail "a size:M backend PR never carries a PASS (model=carried is not Strong)"
+grep -qE "^Review: PASS head=$sha model=fable" "$tmp/posted" || fail "a size:M backend PR is reviewed again at the new head"
+# A non-Strong (or same-family Strong) PASS already at this head does not settle it: the Strong cross-family review runs.
+printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=opus\n' > "$tmp/pr-body"
+for prior in sonnet haiku fable; do
+  issue_comments_set "Review: PASS head=$sha model=$prior patch=same"
+  FAKE_GATE_AGENT=copilot FAKE_GATE_MODEL=gpt-6-luna run
+  grep -qE "^Review: PASS head=$sha model=gpt-6-luna( patch=[^ ]+)?\$" "$tmp/posted" \
+    || fail "a size:M backend head with only a model=$prior PASS gets the Strong cross-family review"
+done
+# A Strong cross-family PASS, a FAIL, or a qa Verdict at this head still settles it.
+for prior in "Review: PASS head=$sha model=gpt-6-luna" "Review: FAIL head=$sha model=sonnet" "Verdict: PASS head=$sha model=gpt-6-luna"; do
+  issue_comments_set "$prior"
+  FAKE_GATE_AGENT=copilot FAKE_GATE_MODEL=gpt-6-luna run
+  [ ! -f "$tmp/posted" ] || fail "a size:M backend head with '$prior' is already reviewed"
+done
+# Off the lane (a UI path), any PASS at this head still settles it.
+printf 'src/lib/parse.ts\nsrc/app/page.ts\n' > "$tmp/files"
+issue_comments_set "Review: PASS head=$sha model=sonnet"
+run
+[ ! -f "$tmp/posted" ] || fail "a non-lane head with a sonnet PASS is already reviewed"
+printf 'src/lib/parse.ts\nsrc/lib/parse.test.ts\n' > "$tmp/files"
+rm -f "$tmp/pr-body"
+issue_comments_set
+for refused in src/app/page.ts src/components/Button.ts web/src/view.tsx web/styles/site.css ios/App/main.swift \
+    android/app/Main.java src/locales/en.json src/lib/payments/charge.ts src/lib/auth/session.ts prisma/schema.prisma \
+    prisma/migrations/1/migration.sql .claude/settings.json .agents/skills/x/run.sh script/lib/money-paths.sh \
+    script/lib/protected-paths.sh src/lib/order.database.test.ts; do
+  printf 'src/lib/parse.ts\n%s\n' "$refused" > "$tmp/files"
+  run
+  grep -q -- '--avoid-provider grok' "$tmp/gate-args" && fail "$refused keeps the normal reviewer"
+  case "$refused" in
+    src/lib/payments/*|src/lib/auth/*|prisma/*|.claude/*|script/lib/*) ;; # other Strong rules already pick fable here
+    *) grep -q 'model=sonnet' "$tmp/posted" || fail "$refused keeps the sonnet reviewer" ;;
+  esac
+done
+printf 'src/lib/parse.ts\n' > "$tmp/files"
+for issue_json in '{"labels":[{"name":"P2"}],"body":"x"}' '{"labels":[{"name":"size:M"},{"name":"design:review"}],"body":"x"}' \
+    '{"labels":[{"name":"size:M"}],"body":"Simulator: yes\n"}'; do
+  echo "$issue_json" > "$tmp/issue-json"
+  run
+  grep -q 'model=sonnet' "$tmp/posted" || fail "issue $issue_json keeps the sonnet reviewer"
+done
+rm -f "$tmp/issue-json"
+echo web/src/a.ts > "$tmp/files"
 
 # #2499: a Fable Strong reviewer that fails with no verdict falls to Opus
 issue_comments_set

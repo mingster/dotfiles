@@ -3,7 +3,7 @@
 # Usage: ship.sh --repo <owner/name> --pr <n> [--dry-run] [--environment ENV] [--mechanical | --verdict-from <owner/dotfiles#N>]
 #        -h and --help print this text.
 # Lanes: code and script PRs need a verifier Verdict: PASS whose agent and model differ from the builder's,
-# except in the Review only lanes below (docs only, tier 0, size:S, dotfiles size:M)
+# except in the Review only lanes below (docs only, tier 0, size:S, dotfiles size:M, size:M backend)
 # (PR body line "Builder: agent=<a> model=<m>"). The same model family is refused unless the Verdict
 # comment is tagged same-family-different-model. The body also needs checked Acceptance and a
 # ## Self-check with a command and its output. A Review: FAIL at the merge head refuses the merge
@@ -17,6 +17,8 @@
 # "Closes|Fixes|Resolves #N" in the body, no closing issue reads as M, and an unreadable issue reads as not S;
 # a dotfiles PR takes the same lane when it closes an issue, the largest closing issue reads as size:M (no size label is M),
 # and no changed path, old names of renames included, is in dotfiles_m_protected (#2361, owner approved 2026-12-04);
+# a PR in any repo takes the same lane when every closing issue is labeled size:M, no changed path is UI, sensitive,
+# protected, money or *.database.test.*, and the newest Review at the head is a Strong cross-family PASS (#2525);
 # --mechanical lands a pure substitution or deletion diff with no Verdict; --verdict-from lands generated team
 # copies on the Verdict of the matching MERGED dotfiles PR. That lane also accepts a pure deletion of a path
 # agent-team.sh check flags as a canonical role file or an unkept shared hook copy. The verdict lane accepts
@@ -857,6 +859,37 @@ dotfiles_m_lane() {
     ! dotfiles_m_protected "$f" || return 1
   done < <(jq -r '.[]' <<<"$files_money")
 }
+# size:M backend lane (#2525), any repo. fleet-watch.py size_m_backend_eligible and strong_cross_family_review decide, so
+# ship.sh, fleet-watch and pr-review.sh agree: every closing issue labeled size:M (not size:S, size:L or design:review, no
+# "Simulator: yes" line), no UI, sensitive, protected, money or *.database.test.* path (old names of renames included),
+# under 100 files, and the newest cold Review at the head a PASS from a Strong model of another family than the Builder line.
+size_m_backend_lane() {
+  local n one issues='[]' review_model
+  grep -qiE '(^|[^A-Za-z0-9_])(closes|fixes|resolves)[[:space:]]+#[0-9]+' <<<"$pr_body" || return 1
+  [ "$(jq 'length' <<<"$files")" -lt 100 ] || return 1
+  while IFS= read -r n; do
+    [ -n "$n" ] || continue
+    one=$(gh issue view "$n" --repo "$repo" --json labels,body 2>/dev/null) || return 1
+    issues=$(jq -c --argjson o "$one" '. + [[[$o.labels[]?.name], ($o.body // "")]]' <<<"$issues" 2>/dev/null) || return 1
+  done < <(perl -ne 'print "$1\n" while /\b(?:closes|fixes|resolves)\s+#(\d+)\b/gi' <<<"$pr_body" | sort -un)
+  # The same newest Review at the head the docs|small lane reads below; an edited or minimized PASS does not count.
+  review_model=$(jq -r --arg h "$head" '
+    [.comments[]? | (.body // "" | split("\n")[0]) as $line
+      | select($line | test("^Review: (PASS|FAIL) head=" + $h + "( main=[0-9a-f]{40})?($| )"))
+      | {r: ($line | capture("^Review: (?<r>PASS|FAIL)").r), m: ([$line | capture("(^| )model=(?<m>[^ ]+)") | .m][0] // ""), f: ((.includesCreatedEdit // false) or (.isMinimized // false))}
+      | select(.r == "FAIL" or .f == false)] | last // {r: "none", m: ""}
+    | if .r == "PASS" then .m else "" end' <<<"$info") || return 1
+  [ -n "$review_model" ] || return 1
+  python3 - "$ship_dir/fleet-watch.py" "$issues" "$files_money" "$review_model" "$pr_body" <<'PY'
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("fleet_watch", sys.argv[1])
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+issues = [tuple(row) for row in json.loads(sys.argv[2])]
+ok = fw.size_m_backend_eligible(issues, json.loads(sys.argv[3])) and fw.strong_cross_family_review(sys.argv[4], sys.argv[5])
+sys.exit(0 if ok else 1)
+PY
+}
 
 lane=verdict
 lane_deletions=""
@@ -884,6 +917,11 @@ else
   if [ "$lane" = verdict ] && dotfiles_m_lane; then
     lane=small lane_why="size:M dotfiles"
     echo "ship: dotfiles size:M with no protected path, Review PASS and green Checks at the head"
+  fi
+  # size:M pure backend in any repo (#2525): a Strong cross-family cold Review PASS stands in for the qa verifier.
+  if [ "$lane" = verdict ] && size_m_backend_lane; then
+    lane=small lane_why="size:M backend"
+    echo "ship: size:M backend (#2525), Strong cross-family Review PASS and green Checks at the head"
   fi
 fi
 

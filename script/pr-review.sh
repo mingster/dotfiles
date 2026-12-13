@@ -43,6 +43,37 @@ sys.exit(0 if paths and not any(tier.is_ui(p) or native.search(p) for p in paths
 PY
 }
 
+# #2525: true when a PR fits the size:M backend lane: fleet-watch.py size_m_backend_eligible reads every closing issue
+# (labels and body) and the changed files (one per line), the same rule ship.sh and fleet-watch use.
+review_size_m_backend() { # <repo> <pr> <names>
+  local n one issues='[]'
+  for n in $(gh pr view "$2" --repo "$1" --json closingIssuesReferences --jq '.closingIssuesReferences[].number' 2>/dev/null); do
+    one=$(gh issue view "$n" --repo "$1" --json labels,body 2>/dev/null) || return 1
+    issues=$(jq -c --argjson o "$one" '. + [[[$o.labels[]?.name], ($o.body // "")]]' <<<"$issues" 2>/dev/null) || return 1
+  done
+  [ -f "$PR_REVIEW_DIR/fleet-watch.py" ] || return 1
+  python3 - "$PR_REVIEW_DIR/fleet-watch.py" "$issues" "$3" <<'PY'
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("fleet_watch", sys.argv[1])
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+issues = [tuple(row) for row in json.loads(sys.argv[2])]
+sys.exit(0 if fw.size_m_backend_eligible(issues, [p for p in sys.argv[3].splitlines() if p]) else 1)
+PY
+}
+
+# #2525: true when <model> is a Strong reviewer of another family than the Builder line in <body> (fleet-watch.py rule).
+review_strong_cross_family() { # <model> <body>
+  [ -f "$PR_REVIEW_DIR/fleet-watch.py" ] || return 1
+  python3 - "$PR_REVIEW_DIR/fleet-watch.py" "$1" "$2" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("fleet_watch", sys.argv[1])
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+sys.exit(0 if fw.strong_cross_family_review(sys.argv[2], sys.argv[3]) else 1)
+PY
+}
+
 review_author_family() {
   python3 - "$1" "$2" <<'PY'
 import json, os, re, subprocess, sys
@@ -367,14 +398,6 @@ newest_head_verdict_json=$(
 
 any_fail_blocks_carry=$(jq -n --argjson v "$newest_head_verdict_json" '($v | to_entries | map(select(.value.kind == "FAIL")) | length)')
 
-nv_kind=$(jq -r --arg h "$head" '.[$h | ascii_downcase].kind // empty' <<<"$newest_head_verdict_json")
-case "${nv_kind:-}" in
-  FAIL | PASS)
-    echo "head already reviewed" >&1
-    exit 0
-    ;;
-esac
-
 has_review_strong=0
 strong_labels=$(gh pr view "$pr" --repo "$repo" --json labels --jq '.labels[].name' 2>/dev/null || true)
 if ! grep -qxE 'review-strong|size:L' <<<"$strong_labels"; then
@@ -386,6 +409,53 @@ fi
 if grep -qxE 'review-strong|size:L' <<<"$strong_labels"; then
   has_review_strong=1
 fi
+
+names=$(
+  {
+    gh pr diff "$pr" --repo "$repo" --name-only
+    gh pr diff "$pr" --repo "$repo" | sed -n 's/^rename from \(.*\)$/\1/p'
+    ( gh api "repos/$repo/pulls/$pr/files" --paginate --jq '.[] | .filename, (.previous_filename // empty)' 2>/dev/null ) || true
+  } | sed '/^$/d' | sort -u
+)
+
+docs_only=1
+while IFS= read -r f || [ -n "$f" ]; do
+  [ -z "$f" ] && continue
+  case "$f" in
+    docs/* | changelog.d/*) ;;
+    *) docs_only=0 ;;
+  esac
+done <<<"$names"
+
+# #2525: a size:M pure backend PR gets the Strong reviewer, so its cold Review PASS can stand in for the qa verifier
+# (ship.sh and fleet-watch size:M backend lane). A carried PASS is not Strong, so this PR never carries.
+size_m_backend=0
+if [ "$docs_only" -eq 0 ] && [ "$has_review_strong" -eq 0 ] && review_size_m_backend "$repo" "$pr" "$names"; then
+  size_m_backend=1
+fi
+
+nv_kind=$(jq -r --arg h "$head" '.[$h | ascii_downcase].kind // empty' <<<"$newest_head_verdict_json")
+# #2525: on the size:M backend lane a PASS settles the head only when a Strong reviewer of another family than the
+# Builder line wrote it; any other PASS at this head gets the Strong cross-family review now.
+nv_line=$(jq -r --arg h "$head" '.[$h | ascii_downcase].line // ""' <<<"$newest_head_verdict_json")
+if [ "${nv_kind:-}" = PASS ] && [ "$size_m_backend" -eq 1 ] && [[ "$nv_line" == "Review: PASS "* ]]; then
+  nv_model=$(sed -n 's/.* model=\([^ ]*\).*/\1/p' <<<"$nv_line")
+  if ! review_strong_cross_family "$nv_model" "$(gh pr view "$pr" --repo "$repo" --json body --jq .body)"; then
+    echo "size:M backend: the PASS at this head (model=${nv_model:-none}) is not a Strong cross-family review; reviewing again" >&2
+    nv_kind=
+  fi
+fi
+case "${nv_kind:-}" in
+  FAIL | PASS)
+    echo "head already reviewed" >&1
+    exit 0
+    ;;
+esac
+# #1841: cold Reviews already at this head (non-zero only for the size:M backend rerun above); the drop check below
+# counts only ones posted since.
+head_reviews_before=$(jq -r --arg h "$head" '
+  [.[] | (.body // "" | split("\n")[0])
+    | select(test("^(Review|Verdict): ") and (ascii_downcase | contains("head=" + ($h | ascii_downcase))))] | length' <<<"$issue_comments_json")
 
 last_pass_patch_id=
 pass_line_num=0
@@ -413,7 +483,7 @@ done <<<"$comments"
 
 carry_same_patch=0
 current_patch_id=
-if [ -n "$last_pass_patch_id" ] && [ -z "${fail_after_pass:-}" ] && [ "${any_fail_blocks_carry:-0}" -eq 0 ] && [ "$has_review_strong" -eq 0 ]; then
+if [ -n "$last_pass_patch_id" ] && [ -z "${fail_after_pass:-}" ] && [ "${any_fail_blocks_carry:-0}" -eq 0 ] && [ "$has_review_strong" -eq 0 ] && [ "$size_m_backend" -eq 0 ]; then
   current_patch_id=$(gh pr diff "$pr" --repo "$repo" | git patch-id --verbatim | awk 'NF { print $1; exit }')
   if [ -n "$current_patch_id" ] && [ "$current_patch_id" = "$last_pass_patch_id" ]; then
     carry_same_patch=1
@@ -432,28 +502,12 @@ if [ "$carry_same_patch" -eq 1 ]; then
   exit 0
 fi
 
-names=$(
-  {
-    gh pr diff "$pr" --repo "$repo" --name-only
-    gh pr diff "$pr" --repo "$repo" | sed -n 's/^rename from \(.*\)$/\1/p'
-    ( gh api "repos/$repo/pulls/$pr/files" --paginate --jq '.[] | .filename, (.previous_filename // empty)' 2>/dev/null ) || true
-  } | sed '/^$/d' | sort -u
-)
-
-docs_only=1
-while IFS= read -r f || [ -n "$f" ]; do
-  [ -z "$f" ] && continue
-  case "$f" in
-    docs/* | changelog.d/*) ;;
-    *) docs_only=0 ;;
-  esac
-done <<<"$names"
 
 skill_md='(^|/)(skills/[^/]+/SKILL\.md|.agents/skills/[^/]+/SKILL\.md)$'
 # A model=none PASS already at this head means this is a rerun asking for the cold review (#2066).
 none_at_head=0
 if [ "$docs_only" -eq 1 ] && gh api --paginate "repos/$repo/issues/$pr/comments" |
-  jq -e --arg login "$review_me" --arg h "$head" "$cold_review_def"'
+  jq -e --arg login "$review_me" --arg h "$head" --argjson before "${head_reviews_before:-0}" "$cold_review_def"'
     [.[] | select(.user.login == $login) | select(.created_at == .updated_at) | select(not_cold)
       | select(.body | split("\n")[0] | ascii_downcase | contains("head=" + ($h | ascii_downcase)))]
     | length > 0' >/dev/null; then
@@ -485,7 +539,7 @@ for issue in $issues; do gh issue view "$issue" --repo "$repo" --json number,tit
 gh pr diff "$pr" --repo "$repo" >"$work/diff.patch"
 gh api "repos/$repo/tarball/$head" | tar -xz --strip-components=1 -C "$work/head"
 
-REVIEW_MODEL_HAS_REVIEW_STRONG=$has_review_strong
+REVIEW_MODEL_HAS_REVIEW_STRONG=$((has_review_strong || size_m_backend))
 REVIEW_MODEL_NAMES_MULTILINE=$names
 review_model_pick
 
@@ -509,8 +563,15 @@ pick_reviewer() {
   if [ -x "$gate" ] || [ -f "$gate" ]; then
     # The builder's model keeps a same-family fallback from reviewing a build with the model that wrote it.
     builder_model=$(jq -r '.body // ""' "$work/pr.json" | sed -n 's/^Builder: agent=[^ ]* model=\([^ ]*\).*$/\1/p' | head -1)
+    # #2525: Grok is not a Strong reviewer, so the size:M backend lane skips it while another provider has room.
+    local avoid=$avoid_agent
+    [ -n "$avoid" ] || [ "$size_m_backend" -eq 0 ] || avoid=grok
     pick_flags=$("$gate" pick --role reviewer --avoid-family "$author_family" \
-      ${builder_model:+--avoid-model "$builder_model"} ${no_ui_flag:+"$no_ui_flag"} ${avoid_agent:+--avoid-provider "$avoid_agent"} ${skip_model:+--skip-model "$skip_model"} 2> >(grep 'same-family-different-model' >&2)) || pick_flags=""
+      ${builder_model:+--avoid-model "$builder_model"} ${no_ui_flag:+"$no_ui_flag"} ${avoid:+--avoid-provider "$avoid"} ${skip_model:+--skip-model "$skip_model"} 2> >(grep 'same-family-different-model' >&2)) || pick_flags=""
+    if [ -z "$pick_flags" ] && [ "$avoid" != "$avoid_agent" ]; then
+      pick_flags=$("$gate" pick --role reviewer --avoid-family "$author_family" \
+        ${builder_model:+--avoid-model "$builder_model"} ${no_ui_flag:+"$no_ui_flag"} ${skip_model:+--skip-model "$skip_model"} 2> >(grep 'same-family-different-model' >&2)) || pick_flags=""
+    fi
   fi
   if [ -z "$pick_flags" ]; then
     echo "cross-family reviewer unavailable" >&2
@@ -555,6 +616,15 @@ PY
         ;;
     esac
     review_effort=${review_effort:-medium}
+  fi
+  # #2525: the size:M backend lane needs a Strong reviewer of another family than the Builder line. Antigravity reviews on
+  # gemini-4-neon-high. A pick that is still not Strong cross-family (Grok, an older Copilot model, or the same-family
+  # Claude fallback when no other family has room) reviews as usual, and the PR keeps its qa verifier.
+  if [ "$size_m_backend" -eq 1 ]; then
+    [ "$review_agent" != antigravity ] || review_model=gemini-4-neon-high
+    if ! review_strong_cross_family "$review_model" "$(jq -r '.body // ""' "$work/pr.json")"; then
+      echo "size:M backend: reviewer $review_agent/$review_model is not a Strong reviewer of another family than the builder; the PR keeps its qa verifier" >&2
+    fi
   fi
   model=$review_model
 }
@@ -722,11 +792,11 @@ fi
 # #1841: two runs on one head both pass the "head already reviewed" check while neither has posted. The later one
 # drops its result, so one head never carries two cold Reviews (a duplicate FAIL would count toward needs-redesign).
 if gh api --paginate "repos/$repo/issues/$pr/comments" |
-  jq -e --arg login "$review_me" --arg h "$head" "$cold_review_def"'
+  jq -e --arg login "$review_me" --arg h "$head" --argjson before "${head_reviews_before:-0}" "$cold_review_def"'
     [.[] | select(.user.login == $login) | select(.created_at == .updated_at) | select(not_cold | not)
       | (.body // "" | split("\n")[0])
       | select(test("^(Review|Verdict): ") and (ascii_downcase | contains("head=" + ($h | ascii_downcase))))]
-    | length > 0' >/dev/null; then
+    | length > $before' >/dev/null; then
   echo "head reviewed by another run meanwhile; dropping this result"
   exit 0
 fi
