@@ -7473,7 +7473,10 @@ _FAIL_PM_BRIEF = Path(__file__).resolve().parent.parent / 'templates/agent-team/
 _FAIL_RECEIPT_RE = re.compile(r'^(?:Review|Verdict): FAIL head=([0-9a-f]{40})\b')
 _FIX_LINE_RE = re.compile(r'^\s*[-*] \[ \]\s*(.*)$', re.M)
 # A fix line that names only PR body or changelog items is paperwork: it goes straight to a builder (owner rule 2026-11-29).
-_PAPERWORK_RE = re.compile(r'(?i)\b(?:self-check|builder|tests:|readers|decisions|pr body|changelog)')
+# `tests:` is the Tests: section only. "add tests: cover empty input" is a real fix, not that section.
+_PAPERWORK_RE = re.compile(
+    r'(?i)(?:\b(?:self-check|builder|readers|decisions|pr body|changelog)\b|\btests:\s*(?:line|section|field|output)?\s*$)'
+)
 
 
 def _fail_comments(pr_row):
@@ -12338,8 +12341,6 @@ def _issue_scan_pass(
                         persist_state()
                 log_bits.append('checks_rerun_only=%d' % pr_num)
                 continue
-            if seen.get(head) or pending.get(head):
-                continue
             if review_failed_at_head(pr_row):
                 # A live builder takes the FAIL itself, once per head, with no new worker (#2252).
                 # A row with no terminal, or a send that fails, falls through to the digest line.
@@ -12383,6 +12384,8 @@ def _issue_scan_pass(
                         extra_starts += 1
                         log_bits.append('fail_pm_start=%d' % pr_num)
                 log_bits.append('rework_fail_digest=%d' % pr_num)
+                continue
+            if seen.get(head) or pending.get(head):
                 continue
             if pr_has_live_fix_worker(workers, pr_row):
                 log_bits.append('rework_live=%d' % pr_num)

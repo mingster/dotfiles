@@ -97,6 +97,13 @@ class FirstFailStartsPm(unittest.TestCase):
 
 
 class DedupAndCap(unittest.TestCase):
+    def test_fail_on_a_head_already_marked_for_rework_still_starts_pm(self):
+        for key in ('issue_scan_rework', 'issue_scan_rework_pending'):
+            state = {'issue_scan_backlog_sweep_at': 1, key: {REPO: {HEAD: True}}}
+            starts, notices, _b, _st = run_pass([open_pr([fail()])], state=state)
+            self.assertEqual(len(starts), 1, (key, notices))
+            self.assertTrue(any(str(n).startswith('FAIL: architect-pm started') for n in notices), (key, notices))
+
     def test_second_fail_at_the_same_head_starts_no_second_pm(self):
         state = {'issue_scan_backlog_sweep_at': 1}
         first, _n, _b, _st = run_pass([open_pr([fail()])], state=state)
@@ -132,6 +139,11 @@ class DedupAndCap(unittest.TestCase):
         rest = '\nCommand: pytest\n\n- [ ] add the Self-check output\n- [ ] handle an empty list in parse()'
         starts, _n, _b, _st = run_pass([open_pr([fail('Verdict', rest=rest)])])
         self.assertEqual(len(starts), 1)
+
+    def test_a_request_to_add_tests_starts_pm(self):
+        starts, notices, _b, _st = run_pass([open_pr([fail(rest='\n- [ ] add tests: cover empty input')])])
+        self.assertEqual(len(starts), 1, notices)
+        self.assertFalse(any('paperwork' in n for n in notices), notices)
 
     def test_pr_with_no_issue_keeps_the_digest_line(self):
         starts, notices, _b, _st = run_pass([open_pr([fail()], body='')])
