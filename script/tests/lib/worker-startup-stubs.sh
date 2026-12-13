@@ -266,6 +266,9 @@ role = sys.argv[sys.argv.index("--role") + 1] if "--role" in sys.argv else ""
 tier = sys.argv[sys.argv.index("--tier") + 1] if "--tier" in sys.argv else ""
 with open(os.environ["PICK_STUB_LOG"], "a") as handle:
     handle.write(role + (" " + tier if tier else "") + (" --sensitive" if "--sensitive" in sys.argv else "") + (" host=" + sys.argv[sys.argv.index("--host") + 1] if "--host" in sys.argv else "") + "\n")
+if mode == "raw":
+    print(os.environ["PICK_STUB_FLAGS"])
+    raise SystemExit(0)
 if tier == "medium":
     print("--agent claude --model opus --effort medium")
     raise SystemExit(0)

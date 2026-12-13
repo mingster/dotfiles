@@ -296,6 +296,7 @@ grep -Fq 'no eligible host is signed in to agy' "$tmp/run-2374.err" && ok || bad
 grep -Fq -- '--tier medium' "$pick_args_log" && ok || bad "2499 test 9: the pick is asked for the medium tier ($(cat "$pick_args_log"))"
 grep -Fq -- '--agent claude --model opus' "$remote_args_log" && ok || bad "2499 test 9: the swapped size:M start runs claude opus ($(cat "$remote_args_log"))"
 grep -Fq 'Builder: agent=claude model=opus' "$tmp/remote-brief-2374.txt" && ok || bad "2499 test 9: the brief names the opus builder"
+grep -Fq -- '--agent claude --model opus --effort medium --on' "$remote_args_log" && ok || bad "effort 4: the swapped size:M start forwards the pick's effort ($(cat "$remote_args_log"))"
 swap_2499 size:L "#53|fullstack-dev" --allow-large "strong routing"
 [ "$ec_2374" = 0 ] && ok || bad "2499 test 10: a size:L start swapped off agy exits 0 (ec=$ec_2374) $(cat "$tmp/run-2374.err")"
 grep -Fq -- '--agent claude --model fable' "$remote_args_log" && ok || bad "2499 test 10: the swapped size:L start runs claude fable ($(cat "$remote_args_log"))"
@@ -304,6 +305,22 @@ swap_2499 size:S "#54|fullstack-dev"
 [ "$ec_2374" = 0 ] && grep -Fq -- '--agent claude --model sonnet' "$remote_args_log" \
   && ok || bad "2499: a swapped start with no size model takes the pick's claude model (ec=$ec_2374) $(cat "$remote_args_log")"
 run_path=$saved_run_path
+
+# #2509: the pick's effort on a remote placement, for Claude only.
+cat >"$tmp/pick-raw.py" <<'EOS'
+#!/usr/bin/env python3
+import os
+print(os.environ["PICK_RAW_FLAGS"])
+EOS
+chmod +x "$tmp/pick-raw.py"
+printf '{"grok_hosts":["host-primary","host-overflow"],"repos":["%s"]}\n' "$clean" >"$tmp/fleet-pull-grok-both.json"
+raw_remote() { # <label> <pick flags> <text the start line must hold> [extra args...]
+  PICK_RAW_FLAGS=$2 PICK_2374="$tmp/pick-raw.py" PULL_2374="$tmp/fleet-pull-grok-both.json" run_2374 "#60|fullstack-dev" "${@:4}"
+  [ "$ec_2374" = 0 ] && grep -Fq -- "$3" "$remote_args_log" && ok || bad "$1 (ec=$ec_2374) $(cat "$remote_args_log") $(cat "$tmp/run-2374.err")"
+}
+raw_remote "effort 2: a sensitive remote auto-pick forwards the effort" '--agent claude --model opus --effort high' '--agent claude --model opus --effort high --on' --sensitive
+raw_remote "effort 6: remote antigravity gets no effort" '--agent antigravity --model gemini-4-neon-high --effort high' '--agent antigravity --model gemini-4-neon-high --on'
+raw_remote "effort 7: remote grok gets no effort" '--agent grok --model grok-4.7 --effort high' '--agent grok --model grok-4.7 --on'
 
 echo "worker-startup-pick-after-placement: $pass passed, $fail failed"
 [ "$fail" = 0 ]

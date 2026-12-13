@@ -24,6 +24,8 @@
 # worker-startup.sh adopt the picked pair; passing an explicit --agent/--model that disagrees with the pick is refused.
 # --tier strong (or a size:L issue) asks for the Strong pick and --tier medium (or a size:M issue) for the medium one;
 # strong wins over medium. A size:M Claude start must run the model the pick names (#2499).
+# The pick's --effort is forwarded to Orca for Claude only (#2509): on an auto-pick, a swap to the pick's Claude model, or
+# an explicit start on the picked model whose id has no effort suffix. Every other start carries no --effort.
 # --on ENV over its load limit, or naming the coordinator host past its workload budget (5 small jobs or 1 heavy job,
 # never both), exits 4 unless --force-host REASON is given.
 # A fullstack-dev brief whose issue (the "#<n>|" title number) a merged PR already closed (Closes, Fixes, Resolves)
@@ -1495,8 +1497,14 @@ builder_is_complex() { # <role> <spec_file> <title>
 
 # Single-point builder provider pick, run once after placement with --host <placed host> (#2374).
 # Reads and (when --agent was omitted) updates run_mode's agent, model and spec variables.
+# An explicit start takes the pick's effort, unless its model id already ends in one (claude-sonnet-5-5-medium, -high-fast).
+adopt_pick_effort() { # reads agent, model and want_effort; sets effort and effort_for
+  case "${model%-fast}" in *-low|*-medium|*-high|*-xhigh|*-max) return 0 ;; esac
+  effort=$want_effort effort_for="$agent/$model"
+}
+
 resolve_builder_provider() { # <placed_host> <agy_swapped>
-  local placed_host=$1 agy_swapped=${2:-} role pick_role kind pick_py pick_out pick_err flags strong='' want_agent want_model
+  local placed_host=$1 agy_swapped=${2:-} role pick_role kind pick_py pick_out pick_err flags strong='' want_agent want_model want_effort
   local effective_avoid_provider=$avoid_provider effective_bounded=$bounded pick_args=() pick_ec=0 medium='' medium_start=''
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
@@ -1547,6 +1555,7 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
   flags=$(printf '%s\n' "$pick_out" | awk '/^--agent /{line=$0} END{print line}')
   want_agent=$(printf '%s\n' "$flags" | awk '{for (i = 1; i < NF; i++) if ($i == "--agent") print $(i + 1)}')
   want_model=$(printf '%s\n' "$flags" | awk '{for (i = 1; i < NF; i++) if ($i == "--model") print $(i + 1)}')
+  want_effort=$(printf '%s\n' "$flags" | awk '{for (i = 1; i < NF; i++) if ($i == "--effort") print $(i + 1)}')
   if [ -z "$agent" ]; then
     # Another provider was already excluded, so the pick could still end on Grok for a host with no grok_hosts key: queue.
     if [ "$want_agent" = grok ] && [ -n "$environment" ] && ! fleet_pull_has_grok_hosts; then
@@ -1560,6 +1569,7 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
     fi
     agent=$want_agent
     model=$want_model
+    effort=$want_effort effort_for="$agent/$model"
     spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model")
     return 0
   fi
@@ -1567,13 +1577,14 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
   # for this unit's size, so the start takes it instead of being refused for the sonnet the swap wrote (#2499).
   if [ -n "$agy_swapped" ] && [ "$agent" = claude ] && [ "$want_agent" = claude ] && [ -n "$want_model" ]; then
     model=$want_model
+    effort=$want_effort effort_for="$agent/$model"
     spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model")
     return 0
   fi
   if [ -n "$strong" ]; then
     [ -n "$want_model" ] || return 0 # no Strong model is available, so the start keeps its tier
     if [ "$agent" = "$want_agent" ]; then
-      case "$model" in *"$want_model"*) return 0 ;; esac
+      case "$model" in *"$want_model"*) adopt_pick_effort; return 0 ;; esac
     fi
     echo "worker-startup: refused complex (size:L) $role on $agent $model while the Strong pick is allowed: $flags; pass --route-override REASON to keep it" >&2
     [ ! -s "$pick_err" ] || cat "$pick_err" >&2
@@ -1582,13 +1593,16 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
   fi
   [ -n "$want_agent" ] || return 0 # gate error or queue: the start goes through
   if [ -n "$medium" ] && [ "$agent" = claude ] && [ "$want_agent" = claude ] && [ -n "$want_model" ]; then
-    case "$model" in *"$want_model"*) return 0 ;; esac
+    case "$model" in *"$want_model"*) adopt_pick_effort; return 0 ;; esac
     echo "worker-startup: refused size:M $role on $agent $model while the pick is $flags; pass --route-override REASON to keep it" >&2
     [ ! -s "$pick_err" ] || cat "$pick_err" >&2
     unrecord_placed_claim
     exit 1
   fi
-  [ "$agent" != "$want_agent" ] || return 0
+  if [ "$agent" = "$want_agent" ]; then
+    [ -z "$want_model" ] || case "$model" in *"$want_model"*) adopt_pick_effort ;; esac
+    return 0
+  fi
   echo "worker-startup: refused $role on $agent while the pick is $want_agent: $flags; pass --sensitive for a sensitive unit or --route-override REASON to keep it" >&2
   [ ! -s "$pick_err" ] || cat "$pick_err" >&2
   unrecord_placed_claim
@@ -2048,7 +2062,7 @@ run_mode() {
     fi
   fi
 
-  local agy_swapped=''
+  local agy_swapped='' effort='' effort_for='' # the pick's effort and the agent/model it was picked for (#2509)
   if [ "$explicit_on" != 1 ] && [ -z "$environment" ] && [ -z "$wt" ] && [ -z "$merge_worker" ]; then
     apply_worker_placement "$spec" "$repo" --record "$agent"
     if [ -n "${WORKER_STARTUP_PLACED_NO_AGY:-}" ]; then
@@ -2306,6 +2320,10 @@ run_mode() {
   }
   start_agent_worker() { # starts the worker for the current agent, model and brief
     local ec
+    local -a effort_args=()
+    if [ "$agent" = claude ] && [ -n "$effort" ] && [ "$agent/$model" = "$effort_for" ]; then
+      effort_args=(--effort "$effort")
+    fi
     if [ "$agent" = grok ] && [ -z "$environment" ]; then
       grok_trust_worktree "$wt" || { echo "worker-startup: could not pre-trust $wt for grok (#1312)" >&2; start_failed 1; }
     fi
@@ -2318,11 +2336,11 @@ run_mode() {
       fi
     fi
     if [ -n "$environment" ]; then
-      start_with_startup_retry bash "$here/start-remote-worker.sh" --run "$run" --spec "$brief" --agent "$agent" --model "$model" \
+      start_with_startup_retry bash "$here/start-remote-worker.sh" --run "$run" --spec "$brief" --agent "$agent" --model "$model" ${effort_args[@]+"${effort_args[@]}"} \
         --on "$environment" --worktree "path:$wt" --task-title "$title" --from "$from" --json || { ec=$?; started_despite_failure "$ec" || start_failed "$ec"; }
     else
       start_with_startup_retry pr_review_gates_orchestration_worker_start "$agent" "$model" "$wt" -- \
-        --run "$run" --spec "$brief" --agent "$agent" --model "$model" \
+        --run "$run" --spec "$brief" --agent "$agent" --model "$model" ${effort_args[@]+"${effort_args[@]}"} \
         --worktree "path:$wt" --task-title "$title" --from "$from" || { ec=$?; started_despite_failure "$ec" || start_failed "$ec"; }
     fi
   }
