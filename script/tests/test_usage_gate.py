@@ -42,6 +42,7 @@ def rows(n, model="sonnet"):
     """n running worker rows (None: orca could not say)."""
     return None if n is None else [{"agent": "claude", "model": model} for _ in range(n)]
 ug.CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "usage-gate.config.json")
+ug.grok_cli_here = lambda: True  # tests decide Grok CLI presence; a CI runner has none (#2539)
 NOW = 1_000_000_000.0
 FUT = NOW + 86400
 D = lambda pct, resets=FUT: {"pct": pct, "resets_at": resets}
@@ -3464,3 +3465,9 @@ class GrokOverCopilot2539(unittest.TestCase):
         for hosts in (("host-b",), ()):
             with self.subTest(grok_hosts=hosts):
                 self.assertEqual(self.chosen("qa-sdet", "--no-ui", grok_hosts=hosts), self.COPILOT)
+
+    def test_a_reviewer_skips_grok_without_the_grok_cli_on_this_host(self):
+        with mock.patch.object(ug, "grok_cli_here", return_value=False):
+            for extra in ((), ("--no-ui",)):
+                with self.subTest(extra=extra):
+                    self.assertEqual(self.chosen("reviewer", "--avoid-family", "claude", *extra), self.COPILOT)

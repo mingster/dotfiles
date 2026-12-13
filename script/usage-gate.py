@@ -27,18 +27,18 @@ pick --bounded (task-fit routing, owner 2026-12-05, #2372): a bounded fullstack-
 when a Grok slot is free on a grok_hosts host, then Claude, then Antigravity. --sensitive and Strong units ignore it.
 pick --tier strong (size:L) is Claude Fable, Opus, then Antigravity gemini-4-neon-high, and wins over --sensitive.
 pick --tier medium (size:M) is Claude Opus, then Sonnet; --sensitive wins over it.
-pick --no-ui (same): a qa-sdet or reviewer pick for a PR with no UI file takes Copilot first when its gate allows,
-then the rest of the verifier order. Other roles ignore it.
+pick --no-ui (same): a qa-sdet or reviewer pick for a PR with no UI file takes Grok, then Copilot, first when
+their gates allow (owner 2026-12-13, #2539), then the rest of the verifier order. Other roles ignore it.
 The verifier of a PR (qa-sdet, reviewer) comes from VERIFIERS, one table of builder family to
 ordered verifier families (owner 2026-11-21, #1305; ADR 0003, qa-sdet only; owner 2026-11-28, #2051: the cold reviewer
-has the same order): a Claude builder gets Copilot (copilot.models), else
-Grok when a Grok slot is free, else Antigravity (#2439), else a different Claude model; an Antigravity builder
-gets Claude, then Grok only when Claude is blocked, then Copilot; a Grok builder gets Claude, then Copilot (owner 2026-12-02, #2300). A Grok verifier needs a free slot: no live grok worker, and the target host
-(pick --host, else any host) listed in grok_hosts of the fleet pull config when it has that key. Usage left
+has the same order): a Claude builder gets Grok when a Grok slot is free, else Copilot (copilot.models;
+Grok before Copilot owner 2026-12-13, #2539), else Antigravity (#2439), else a different Claude model; an Antigravity builder
+gets Claude, then Grok only when Claude is blocked, then Copilot; a Grok builder gets Claude, then Copilot (owner 2026-12-02, #2300). A Grok verifier needs a free slot: under GROK_MAX_LIVE live grok workers, and the
+target host (pick --host, else any host) listed in grok_hosts of the fleet pull config when it has that key. A Grok reviewer runs on this host, so it needs the grok CLI on PATH (#2539). Usage left
 is not compared. Strong roles other than qa-sdet never select Grok.
 A Grok "402 usage balance exhausted" reply, fed to `exhausted --agent grok`, blocks Grok for 1 hour (#2224).
-Grok has no usage API: check --provider grok allows a start only while no grok worker
-is live on this host (Orca worker state).
+Grok has no usage API: check --provider grok allows a start only while the host has fewer than
+GROK_MAX_LIVE (2) live grok workers (Orca worker state).
 A "pauses" entry in the config (provider, until YYYY-MM-DD, reason) makes check and pick
 treat that provider as blocked until the date.
 family --agent A --model M prints the model family from the one map ship.sh and
@@ -1425,6 +1425,11 @@ def grok_verifier_row(row, hosts):
     return {**row, "verdict": "blocked", "reason": "target host not in grok_hosts"}
 
 
+def grok_cli_here():
+    """pr-review.sh runs a Grok reviewer on this host, so the grok CLI must be on PATH (#2539)."""
+    return shutil.which("grok") is not None
+
+
 def table(rows):
     head = ("provider", "verdict", "week%", "today%", "cap%", "reserve%", "running", "reading", "source", "week resets", "next start")
     out = []
@@ -1759,6 +1764,8 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
                               role=reported, **({"host": target} if target and entry["provider"] == "grok" else {})))
             if entry["provider"] == "grok" and (bounded or grok_last or (role == "qa-sdet" and (verifiers is not None or no_ui))):
                 rows[key] = grok_verifier_row(rows[key], hosts)
+            elif entry["provider"] == "grok" and role == "reviewer" and not grok_cli_here():
+                rows[key] = {**rows[key], "verdict": "blocked", "reason": "no grok CLI on this host"}
     known = antigravity_models() if any(e["provider"] == "antigravity" for e in chain) else None
     gated = [r for (p, _), r in rows.items() if p in READERS or p in ("grok", "copilot")]
     fallback = all(r["verdict"] == "blocked" for r in gated)

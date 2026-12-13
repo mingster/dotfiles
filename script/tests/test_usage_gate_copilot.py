@@ -168,6 +168,7 @@ class Pick(Gate):
         self.ug.GROK_BLOCK_FILE = self.env["USAGE_GATE_GROK_FILE"]
         self.ug.antigravity_models = lambda: None
         self.ug.live_workers = lambda provider, *a: []
+        self.ug.grok_cli_here = lambda: True  # a CI runner has no grok CLI (#2539)
         presets = os.path.join(os.path.dirname(GATE), "..", ".orca", "presets.json")
         patcher = mock.patch.dict(os.environ, {"FLEET_PULL_CONFIG": self.fleet, "USAGE_GATE_PRESETS": presets,
                                                "USAGE_GATE_PROJECT_PRESETS": ""})
