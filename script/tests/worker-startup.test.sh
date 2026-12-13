@@ -1701,6 +1701,40 @@ done
 role_stamp_start "sweep" architect-pm --run run_x --spec "$spec_file" --title "#0|architect-pm" --agent claude \
   --model claude-sonnet-5-5-medium --from term_coord --name n1 --repo "path:$clean"
 
+# #2501: a non-builder start without --agent and --model names the reason instead of printing the usage block.
+nb_start() { # <label> <worker-startup args...>; sets nb_ec, nb_err; the orca stub log is $tmp/orca-nb.log
+  local label=$1
+  shift
+  : >"$tmp/orca-nb.log"
+  set +e
+  env -u BASH_ENV \
+    PATH="$run_path" ORCA_CLI_COMMAND="$orca_stub" ORCA_STUB_LOG="$tmp/orca-nb.log" \
+    FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+    WORKER_STARTUP_STATE="$launch_state" \
+    bash --noprofile --norc "$script" "$@" >/dev/null 2>"$tmp/nb.err"
+  nb_ec=$?
+  set -e
+  nb_err=$(cat "$tmp/nb.err")
+  [ ! -s "$tmp/orca-nb.log" ] && ok || bad "2501 $label: must not reach orca ($(cat "$tmp/orca-nb.log"))"
+}
+nb_msg='worker-startup: architect-pm is not a builder: pass --agent and --model (see .orca/presets.json)'
+nb_start "no agent or model" --run run_x --spec "$spec_file" --title "#0|architect-pm" --from term_coord --name n1 --repo "path:$clean"
+[ "$nb_ec" -ne 0 ] && ok || bad "2501: architect-pm without --agent/--model exits non-zero ($nb_ec)"
+[ "$nb_err" = "$nb_msg" ] && ok || bad "2501: architect-pm without --agent/--model names the reason (got: $nb_err)"
+nb_start "agent only" --run run_x --spec "$spec_file" --title "#0|architect-pm" --agent claude --from term_coord --name n1 --repo "path:$clean"
+[ "$nb_ec" -ne 0 ] && [ "$nb_err" = "$nb_msg" ] && ok || bad "2501: architect-pm with --agent only names the reason ($nb_ec: $nb_err)"
+nb_start "qa-sdet" --run run_x --spec "$spec_file" --title "#3|qa-sdet" --from term_coord --name n1 --repo "path:$clean"
+[ "$nb_ec" -ne 0 ] && [ "$nb_err" = 'worker-startup: qa-sdet is not a builder: pass --agent and --model (see .orca/presets.json)' ] && ok \
+  || bad "2501: qa-sdet without --agent/--model names the reason ($nb_ec: $nb_err)"
+# A builder with --route-override and no --agent/--model is still a malformed call: usage, exit 2, no "not a builder".
+nb_start "builder route override" --run run_x --spec "$spec_file" --title "#1|fullstack-dev" --route-override "fixture" \
+  --from term_coord --name n1 --repo "path:$clean"
+[ "$nb_ec" = 2 ] && grep -q '^usage: worker-startup.sh' <<<"$nb_err" && ! grep -q 'not a builder' <<<"$nb_err" && ok \
+  || bad "2501: builder --route-override without --agent/--model keeps usage exit 2 ($nb_ec: $nb_err)"
+# A missing --title is malformed too: usage, exit 2.
+nb_start "no title" --run run_x --spec "$spec_file" --from term_coord --name n1 --repo "path:$clean"
+[ "$nb_ec" = 2 ] && grep -q '^usage: worker-startup.sh' <<<"$nb_err" && ok || bad "2501: missing --title keeps usage exit 2 ($nb_ec: $nb_err)"
+
 # fleet-watch builds the command; the real worker-startup.sh runs it against the stub orca.
 fw_cmds="$tmp/fw-cmds.txt"
 "$python3_real" - "$here/.." >"$fw_cmds" <<'PY'
