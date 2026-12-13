@@ -1,0 +1,1 @@
+- `script/orca-reply.sh` mails a worker on a paired server with `--on <host>` and checks delivery in the worker's own mailbox. It exits 3 when the mail is still queued 60 seconds after the send or the receipt has no message id, and 4 when the message is not found (#2502).
