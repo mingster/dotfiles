@@ -3,7 +3,7 @@
 # A bare `orca orchestration reply` does not wake an idle agent session; it sees the reply only on its next input.
 # Usage: orca-reply.sh --to <terminal handle> (--id <message id> | --subject <text>) --body <text> [--from <handle>]
 #        -h and --help print this text.
-# A recipient on a paired server is mailed with --on <host>. Exit 3: the mail is still queued after 60s.
+# A recipient on a paired server is mailed with --on <host>. Exit 3: the mail is still queued after 60s, or delivery could not be checked.
 set -euo pipefail
 print_usage() { sed -n '/^# Usage:/,/^[^#]/{/^#/s/^# \{0,1\}//p;}' "${BASH_SOURCE[0]}"; }
 
@@ -95,8 +95,8 @@ fi
 
 # ok from Orca only means accepted. Wait for the recipient to get it (read covers mail taken with `check`).
 if [ -z "$sent" ]; then
-  echo "orca-reply: no message id in the Orca receipt, delivery to $to not checked" >&2
-  exit 0
+  echo "orca-reply: no message id in the Orca receipt, delivery to $to not verified" >&2
+  exit 3
 fi
 deadline=$((SECONDS + wait_s))
 while :; do

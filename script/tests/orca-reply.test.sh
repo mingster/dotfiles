@@ -14,6 +14,7 @@ cat > "$tmp/bin/orca" <<'EOS'
 echo "$*" >> "$ORCA_LOG"
 case "$1 $2" in
   "orchestration reply")
+    [ -z "${FAKE_NO_ID:-}" ] || { echo '{"ok":true}'; exit 0; }
     [ -z "${FAKE_REPLY_CONFLICT:-}${FAKE_REPLY_FAIL:-}" ] && { echo '{"ok":true,"result":{"messageId":"msg_new"}}'; exit 0; }
     [ -z "${FAKE_REPLY_CONFLICT:-}" ] || { echo '{"ok":false,"error":{"code":"answer_conflict","message":"already answered"}}'; exit 1; }
     [ -z "${FAKE_REPLY_FAIL:-}" ] || exit 1 ;;
@@ -144,6 +145,9 @@ FAKE_ROW='"delivered_at":"2026-12-13 00:00:00","read":0' run --to term_a --id ms
 [ "$(cat "$tmp/rc")" = 0 ] && ok || bad "delivered mail exit 0"
 FAKE_ROW='"delivered_at":null,"read":1' run --to term_a --id msg_1 --body hi
 [ "$(cat "$tmp/rc")" = 0 ] && ok || bad "read mail exit 0"
+FAKE_NO_ID=1 run --to term_a --id msg_1 --body hi
+[ "$(cat "$tmp/rc")" = 3 ] && ok || bad "receipt without an id exit 3"
+grep -q "not verified" "$tmp/err" && ok || bad "receipt without an id message"
 
 echo "orca-reply: $pass passed, $fail failed"
 [ "$fail" = 0 ]
