@@ -1752,7 +1752,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         if key not in rows:
             rows[key] = (copilot_result(role, hosts, key[1]) if entry["provider"] == "copilot"
                          else run(entry["provider"], cap, ceiling, per_worker=per_worker, model=key[1], auto=auto,
-                              role=role, **({"host": target} if target and entry["provider"] == "grok" else {})))
+                              role=reported, **({"host": target} if target and entry["provider"] == "grok" else {})))
             if entry["provider"] == "grok" and (bounded or grok_last or (role == "qa-sdet" and verifiers is not None)):
                 rows[key] = grok_verifier_row(rows[key], hosts)
     known = antigravity_models() if any(e["provider"] == "antigravity" for e in chain) else None

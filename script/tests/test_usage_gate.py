@@ -3363,6 +3363,16 @@ class WorkerCeiling2515(unittest.TestCase):
                 self.assertIsNone(self.pick("release-manager", pct))
         self.assertIsNone(self.pick("release-manager", 89, workers=[{"agent": "antigravity", "model": "x"}]))
 
+    def test_pick_keeps_95_for_elon_when_a_tier_renames_the_preset(self):
+        seen = []
+        with mock.patch.object(ug, "run", side_effect=lambda p, *a, **k: seen.append(k.get("role")) or {
+                "provider": p, "verdict": "allowed", "ceiling": 95, "weekly_used": 10, "reserve": 0}), \
+                mock.patch.object(ug, "antigravity_models", return_value=None), \
+                contextlib.redirect_stderr(io.StringIO()):
+            ug.pick("elon", None, None, None, None, tier="strong")
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {"elon"})
+
     def test_an_explicit_ceiling_still_overrides_both(self):
         pools = {"gemini-pro": {"pct": 92, "resets_at": FUT, "observed_at": NOW}}
         with mock.patch.dict(ug.READERS, {"antigravity": lambda: pools}), \
