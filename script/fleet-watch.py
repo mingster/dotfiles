@@ -7473,9 +7473,13 @@ _FAIL_PM_BRIEF = Path(__file__).resolve().parent.parent / 'templates/agent-team/
 _FAIL_RECEIPT_RE = re.compile(r'^(?:Review|Verdict): FAIL head=([0-9a-f]{40})\b')
 _FIX_LINE_RE = re.compile(r'^\s*[-*] \[ \]\s*(.*)$', re.M)
 # A fix line that names only PR body or changelog items is paperwork: it goes straight to a builder (owner rule 2026-11-29).
-# `tests:` is the Tests: section only. "add tests: cover empty input" is a real fix, not that section.
+# Builder, Tests, Readers and Decisions count only as the capitalized PR body header (`Builder:` line, `## Readers`),
+# so "repair builder timeout logic" and "add tests: cover empty input" are real fixes.
 _PAPERWORK_RE = re.compile(
-    r'(?i)(?:\b(?:self-check|builder|readers|decisions|pr body|changelog)\b|\btests:\s*(?:line|section|field|output)?\s*$)'
+    r'(?i:\bself-check\b|\bpr body\b|\bchangelog\b(?!-))'
+    r'|##\s*(?:Builder|Tests|Readers|Decisions)\b'
+    r'|\b(?:Builder|Tests|Readers|Decisions)(?::[`*]*\s*(?:$|(?i:line|section|field|header|output|none)\b|agent=)'
+    r'|[`*]*\s+(?i:line|section|field|header)\b)'
 )
 
 
@@ -12356,12 +12360,13 @@ def _issue_scan_pass(
                             fail_mailed[head] = True
                             if persist_state:
                                 persist_state()
-                    if fail_mailed.get(head):
-                        log_bits.append('rework_fail_builder=%d' % pr_num)
-                        continue
+                mailed = bool(fail_mailed.get(head))
+                if mailed:
+                    log_bits.append('rework_fail_builder=%d' % pr_num)
                 # A FAIL goes to architect-pm for redesign first, never to an automatic builder (#1209).
-                # fleet-watch starts that PM itself, once per head (#2506). A pass-budget hold is not
-                # recorded, so a later pass can still start it, and this pass keeps the digest line.
+                # fleet-watch starts that PM itself, once per head (#2506), a mailed builder or not. A pass-budget
+                # hold is not recorded, so a later pass can still start it, and this pass keeps the digest line.
+                # A mailed builder already holds the FAIL, so only a started PM adds a line then.
                 if not fail_noted.get(head):
                     if explicit_off:
                         can_start = 'issue scan drained'
@@ -12375,7 +12380,8 @@ def _issue_scan_pass(
                         can_start = True
                     line, started = start_fail_pm(
                         config, repo, pr_row, workers, start_worker, pick_fn=pick_fn, can_start=can_start)
-                    notices.append(line)
+                    if started or not mailed:
+                        notices.append(line)
                     if not str(line).endswith('(not started: pass budget)'):
                         fail_noted[head] = True
                         if persist_state:
@@ -12383,7 +12389,8 @@ def _issue_scan_pass(
                     if started:
                         extra_starts += 1
                         log_bits.append('fail_pm_start=%d' % pr_num)
-                log_bits.append('rework_fail_digest=%d' % pr_num)
+                if not mailed:
+                    log_bits.append('rework_fail_digest=%d' % pr_num)
                 continue
             if seen.get(head) or pending.get(head):
                 continue

@@ -34,7 +34,7 @@ def open_pr(comments=(), body='Closes #5\nBuilder: agent=claude model=opus', lab
             'labels': [{'name': n} for n in labels]}
 
 
-def run_pass(prs, state=None, start=None):
+def run_pass(prs, state=None, start=None, workers=(), mails=None):
     starts = []
     state = {'issue_scan_backlog_sweep_at': 1} if state is None else state
 
@@ -43,12 +43,18 @@ def run_pass(prs, state=None, start=None):
         return start(command) if start else fw.BabysitStartResult(0, '', 'ctx_pm1')
     with patch.object(fw, 'rpc', side_effect=fake_rpc):
         notices, bits = fw.issue_scan_pass(
-            scan_config('/work/app'), state, 1, [],
+            scan_config('/work/app'), state, 1, list(workers),
             pr_fetch=lambda _r: prs, list_issues=lambda _r: [],
             gate_check=lambda _c: True, admit_fn=lambda *_a: {'admitted': True, 'occupied': 0},
             start_worker=start_worker, act=lambda _c: 0, pick_fn=lambda role, **_kw: PICK,
+            notify_worker=lambda terminal, text: (mails if mails is not None else []).append((terminal, text)) or True,
         )
     return starts, [str(n) for n in notices], bits, state
+
+
+def live_builder():
+    return {'terminal': 'term_builder', 'dispatchId': 'ctx_b', 'prNumber': 9, 'role': 'fullstack-dev',
+            'workerState': 'running', '_repo': REPO}
 
 
 def arg(command, flag):
@@ -145,10 +151,62 @@ class DedupAndCap(unittest.TestCase):
         self.assertEqual(len(starts), 1, notices)
         self.assertFalse(any('paperwork' in n for n in notices), notices)
 
+    def test_code_fix_naming_the_builder_is_not_paperwork(self):
+        for line in ('- [ ] repair builder timeout logic', '- [ ] fix builder: it drops the last test',
+                     '- [ ] decisions table loses a row', '- [ ] readers list skips the first caller'):
+            starts, notices, _b, _st = run_pass([open_pr([fail(rest='\n' + line)])])
+            self.assertEqual(len(starts), 1, (line, notices))
+            self.assertFalse(any('paperwork' in n for n in notices), (line, notices))
+
+    def test_pr_body_header_lines_are_paperwork(self):
+        for line in ('- [ ] add the Builder: line', '- [ ] add a `Builder:` line with the model',
+                     '- [ ] Builder: agent=claude model=opus is missing', '- [ ] add the ## Readers section',
+                     '- [ ] write Decisions: none', '- [ ] add a Tests: line', '- [ ] fill in the PR body'):
+            starts, notices, _b, _st = run_pass([open_pr([fail(rest='\n' + line)])])
+            self.assertEqual(starts, [], line)
+            self.assertTrue(any('paperwork only' in n for n in notices), (line, notices))
+
     def test_pr_with_no_issue_keeps_the_digest_line(self):
         starts, notices, _b, _st = run_pass([open_pr([fail()], body='')])
         self.assertEqual(starts, [])
         self.assertTrue(any(n.startswith('FAIL: send to architect-pm: %s #9' % REPO) for n in notices), notices)
+
+
+class LiveBuilder(unittest.TestCase):
+    def test_first_fail_mails_the_builder_and_starts_pm(self):
+        mails = []
+        starts, notices, bits, _st = run_pass([open_pr([fail()])], workers=[live_builder()], mails=mails)
+        self.assertEqual([m[0] for m in mails], ['term_builder'])
+        self.assertEqual(len(starts), 1, notices)
+        self.assertEqual(arg(starts[0], '--title'), '#5|architect-pm')
+        self.assertIn('FAIL: architect-pm started ctx_pm1 for #9', notices)
+        self.assertIn('rework_fail_builder=9', bits)
+
+    def test_second_pass_at_the_same_head_starts_and_mails_nothing(self):
+        state, mails = {'issue_scan_backlog_sweep_at': 1}, []
+        run_pass([open_pr([fail()])], state=state, workers=[live_builder()], mails=mails)
+        starts, notices, _b, _st = run_pass([open_pr([fail(), fail('Verdict')])], state=state,
+                                            workers=[live_builder()], mails=mails)
+        self.assertEqual((starts, notices, len(mails)), ([], [], 1))
+
+    def test_skipped_fails_start_no_pm_with_a_live_builder(self):
+        cases = {
+            'mechanical': [open_pr([fail(rest='\nClass: mechanical agent=grok\n- [ ] catch it')])],
+            'paperwork': [open_pr([fail(rest='\n- [ ] add the Self-check output')])],
+            'third head': [open_pr([fail(head=OLDER), fail(head=OLD), fail()])],
+        }
+        for name, prs in cases.items():
+            mails = []
+            starts, notices, bits, _st = run_pass(prs, workers=[live_builder()], mails=mails)
+            self.assertEqual((starts, len(mails)), ([], 1), (name, notices))
+            self.assertIn('rework_fail_builder=9', bits, name)
+            self.assertFalse(any('architect-pm started' in n for n in notices), (name, notices))
+
+    def test_needs_redesign_starts_no_pm_with_a_live_builder(self):
+        mails = []
+        starts, notices, _b, _st = run_pass([open_pr([fail()], labels=('needs-redesign',))],
+                                            workers=[live_builder()], mails=mails)
+        self.assertEqual((starts, notices, mails), ([], [], []))
 
 
 class Refusal(unittest.TestCase):

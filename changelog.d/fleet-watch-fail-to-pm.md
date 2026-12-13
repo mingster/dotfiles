@@ -1,0 +1,1 @@
+The FAIL to architect-pm start also runs when the PR's live builder got the FAIL by mail, and a fix line counts as paperwork only when it names a PR body item (Self-check, changelog, PR body, or a capitalized `Builder:`, `Tests:`, `Readers:` or `Decisions:` header), so "repair builder timeout logic" starts the PM (#2506).
