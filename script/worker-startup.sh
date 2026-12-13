@@ -1495,14 +1495,14 @@ builder_is_complex() { # <role> <spec_file> <title>
   grep -qx 'size:L' <<<"$labels_text"
 }
 
-# Single-point builder provider pick, run once after placement with --host <placed host> (#2374).
-# Reads and (when --agent was omitted) updates run_mode's agent, model and spec variables.
 # An explicit start takes the pick's effort, unless its model id already ends in one (claude-sonnet-5-5-medium, -high-fast).
 adopt_pick_effort() { # reads agent, model and want_effort; sets effort and effort_for
   case "${model%-fast}" in *-low|*-medium|*-high|*-xhigh|*-max) return 0 ;; esac
   effort=$want_effort effort_for="$agent/$model"
 }
 
+# Single-point builder provider pick, run once after placement with --host <placed host> (#2374).
+# Reads and (when --agent was omitted) updates run_mode's agent, model and spec variables.
 resolve_builder_provider() { # <placed_host> <agy_swapped>
   local placed_host=$1 agy_swapped=${2:-} role pick_role kind pick_py pick_out pick_err flags strong='' want_agent want_model want_effort
   local effective_avoid_provider=$avoid_provider effective_bounded=$bounded pick_args=() pick_ec=0 medium='' medium_start=''
