@@ -289,6 +289,34 @@ class ForcedHostOverload(unittest.TestCase):
         self.assertTrue(res.get('over_double'))
         self.assertEqual(res.get('least_loaded'), 'host-b')
 
+    def test_a_failed_second_sensor_read_keeps_the_mark(self):
+        # Every host over: the least loaded host needs one more sensor read. Its failure must not drop over_double.
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sensor = tmp_path / 'load.sh'
+            count = tmp_path / 'count'
+            sensor.write_text('#!/usr/bin/env bash\n'
+                              'n=$(( $(cat "%s" 2>/dev/null || echo 0) + 1 )); echo "$n" >"%s"\n'
+                              '[ "$n" -le 2 ] || exit 1\n'
+                              'printf "host-primary cores=8 load=30.0 30.0 30.0\\n"\n'
+                              'printf "host-a cores=8 load=20.0 20.0 20.0\\n"\n'
+                              'printf "host-b cores=8 load=10.0 10.0 10.0\\n"\n' % (count, count))
+            cfg = {
+                'local_host': 'host-primary',
+                'host_caps': {'host-primary': 4, 'host-a': 4, 'host-b': 4},
+                'host_load_ceilings': {'host-primary': 12, 'host-a': 8, 'host-b': 8},
+                'worker_placement': {'order': ['host-primary', 'host-a', 'host-b'], 'load_sensor': str(sensor),
+                                     'recent_file': str(tmp_path / 'recent.json'), 'repos': {}},
+            }
+            with mock.patch.dict(os.environ, {'WORKER_PLACEMENT_COUNT_WORKERS': '0'}):
+                res = wp.check_host(cfg, 'host-a', None)
+            self.assertEqual(count.read_text().strip(), '3')
+        self.assertFalse(res['ok'])
+        self.assertTrue(res.get('over_double'))
+
     def test_an_early_refusal_still_reads_the_load(self):
         # A browser_hosts refusal returns before the load rule; --force-host lifts it, so the 2x mark must still be set.
         res = self._check({'host-primary': 4.0, 'host-a': 20.0, 'host-b': 1.0},

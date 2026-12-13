@@ -2002,6 +2002,20 @@ echo "0 end $BUN_LABEL $$" >>"$BUN_EVENTS"
         self.finish(self.bun('after-dead', 'run', 'test'))
         self.assertTrue(self.started('after-dead'))
 
+    def test_the_lock_stays_held_while_the_suite_outlives_its_gate(self):
+        self.config(3)
+        first = self.bun('first', 'run', 'test', hold=True)
+        self.wait_for(lambda: self.started('first'))
+        os.kill(first.pid, signal.SIGKILL)
+        first.wait(timeout=8)  # its pipes stay open in the surviving suite
+        second = self.bun('second', 'run', 'test')
+        time.sleep(0.6)
+        self.assertFalse(self.started('second'), self.events())
+        self.release('first')
+        self.finish(second)
+        lines = [e.split()[1:3] for e in self.events()]
+        self.assertLess(lines.index(['end', 'first']), lines.index(['start', 'second']))
+
     def test_a_nested_full_suite_does_not_wait_on_its_own_parent(self):
         self.config(3)
         self.finish(self.bun('outer', 'run', 'test', nest=True))

@@ -66,8 +66,9 @@ A gate started by a worker records itself (jobs/<token>) before any slot wait, a
 before every signal and never signals a process group. See docs/heavy-gate.md (#2476).
 One full test suite per host (#2505): ``bun run test`` or ``bun test`` with no file or filter argument, also inside
 ``bash -c`` and under ``--measure``, waits for full-suite.lock under the heavy-gate folder before it runs. This lock is
-the one flock held for a whole workload. The kernel drops it when the holding gate exits, so a dead owner never
-blocks; the pid written in the file only names the holder in the wait notice. A gate nested under the holder (its
+the one flock held for a whole workload. The command inherits it, so it stays held while the suite runs even when
+the gate timed out or died first; the kernel drops it when the gate and the suite have exited, so a dead owner never
+blocks. The pid written in the file only names the holding gate in the wait notice. A gate nested under the holder (its
 HEAVY_GATE_FULL_SUITE_HOLDER is a live pid) does not take it again. A targeted file run never waits on it.
 """
 import argparse
@@ -578,12 +579,12 @@ except OSError as exc:
 '''
 
 
-def spawn(slots, processes, argv, **kwargs):
-    """Start argv in its own group, released only after the group is recorded."""
+def spawn(slots, processes, argv, keep_fds=(), **kwargs):
+    """Start argv in its own group, released only after the group is recorded. keep_fds stay open in the command."""
     read, write = os.pipe()
     try:
         proc = subprocess.Popen([sys.executable, '-I', '-S', '-c', LAUNCHER, str(read), *argv],
-                                start_new_session=True, pass_fds=(read,), **kwargs)
+                                start_new_session=True, pass_fds=(read, *keep_fds), **kwargs)
     except BaseException:
         os.close(write)
         raise
@@ -856,7 +857,7 @@ def measure_gate(args, job):
         if refuse_released(job):
             return RELEASED_STATUS
         with children() as processes:
-            proc = spawn(None, processes, args.command[1:])
+            proc = spawn(None, processes, args.command[1:], keep_fds=suite_lock_fds(args))
             try:
                 status = proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -1278,6 +1279,12 @@ def take_full_suite_lock(args, job):
     return stream, 0
 
 
+def suite_lock_fds(args):
+    """The full suite lock is passed to the command, so it stays held while the suite runs even after the gate exits."""
+    lock = getattr(args, 'suite_lock', None)
+    return (lock.fileno(),) if lock is not None else ()
+
+
 def under_full_suite_holder():
     holder = os.environ.get(FULL_SUITE_HOLDER, '')
     return holder.isdigit() and alive(int(holder))
@@ -1302,6 +1309,7 @@ def gate(args):
             lock, status = take_full_suite_lock(args, job)
             if lock is None:
                 return status
+            args.suite_lock = lock
         if getattr(args, 'measure', False):
             return measure_gate(args, job)
         return run_gate(args, job)
@@ -1379,10 +1387,10 @@ def run_gate(args, job):
             if not nested:
                 env['HEAVY_GATE_TOKEN'] = slots.token
             if nested:
-                proc = subprocess.Popen(args.command[1:], env=env)
+                proc = subprocess.Popen(args.command[1:], env=env, pass_fds=suite_lock_fds(args))
                 processes.append(proc)
             else:
-                proc = spawn(slots, processes, args.command[1:], env=env)
+                proc = spawn(slots, processes, args.command[1:], keep_fds=suite_lock_fds(args), env=env)
             try:
                 status = proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:

@@ -982,7 +982,8 @@ def check_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
         try:
             loads = read_loads(load_sensor_path(config), float(os.environ.get('WORKER_PLACEMENT_TIMEOUT', '120')))
         except LoadSensorError:
-            return result
+            if 'load_1m' not in result:
+                return result
     load = result['load_1m'] if 'load_1m' in result else (loads.get(name) or (None,))[0]
     if load is not None and load > 2 * ceiling:
         result.update(over_double=True, load_1m=load, ceiling=ceiling,
