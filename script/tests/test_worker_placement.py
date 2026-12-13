@@ -361,5 +361,78 @@ class ForcedHostOverload(unittest.TestCase):
         self.assertTrue(res.get('over_double'))
 
 
+class LiveCheckServerGate(unittest.TestCase):
+    """#2504: a qa-sdet browser verifier needs a live_check_server entry. A release-manager start does not."""
+
+    REASON = 'no live_check_server config for o/r in script/ship.local.json'
+
+    def pick(self, spec_text, ship):
+        import json
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sensor = tmp_path / 'load.sh'
+            sensor.write_text('#!/usr/bin/env bash\nprintf "host-a cores=8 load=0.2 0.2 0.2\\n"\n')
+            ship_path = tmp_path / 'ship.local.json'
+            ship_path.write_text(json.dumps(ship))
+            spec_path = tmp_path / 'spec.md'
+            spec_path.write_text(spec_text)
+            cfg = {
+                'local_host': 'host-a',
+                'host_caps': {'host-a': 4},
+                'host_load_ceilings': {'host-a': 8},
+                'worker_placement': {
+                    'order': ['host-a'],
+                    'load_sensor': str(sensor),
+                    'recent_file': str(tmp_path / 'recent.json'),
+                    'repos': {},
+                },
+            }
+            env = {'WORKER_PLACEMENT_SHIP_LOCAL': str(ship_path), 'WORKER_PLACEMENT_COUNT_WORKERS': '0'}
+            with mock.patch.dict(os.environ, env):
+                picked = wp.pick_host(cfg, spec_path)
+                checked = wp.check_host(cfg, 'host-a', spec_path)
+            return picked, checked
+
+    def test_an_entry_for_the_repo_places_the_verifier(self):
+        spec = 'Worker role: qa-sdet\nRefs o/r#1\n'
+        for ship in (
+            {'live_check_server': {'o/r': {'dir': '/tmp/app'}}},
+            {'live_check_server': {'r': {'dir': '/tmp/app'}}},
+            {'live_check_server': {'default': {'dir': '/tmp/app'}}},
+        ):
+            picked, checked = self.pick(spec, ship)
+            self.assertTrue(picked.get('ok'), (ship, picked))
+            self.assertEqual(picked.get('host'), 'host-a')
+            self.assertTrue(checked.get('ok'), (ship, checked))
+
+    def test_no_entry_refuses_with_the_live_check_reason(self):
+        spec = 'Worker role: qa-sdet\nRefs o/r#1\n'
+        ship = {'live_check_server': {'other/app': {'dir': '/tmp/other'}}}
+        picked, checked = self.pick(spec, ship)
+        self.assertFalse(picked.get('ok'), picked)
+        self.assertEqual(picked.get('reason'), self.REASON)
+        self.assertNotIn('heavy_rule', picked)
+        self.assertEqual(wp.format_line(picked), 'worker-placement: refused (%s)' % self.REASON)
+        self.assertFalse(checked.get('ok'), checked)
+        self.assertEqual(checked.get('reason'), self.REASON)
+
+    def test_browser_no_without_an_entry_is_still_placed(self):
+        spec = 'Worker role: qa-sdet\nRefs o/r#1\nBrowser: no\n\n## Acceptance\n'
+        picked, checked = self.pick(spec, {'live_check_server': {}})
+        self.assertTrue(picked.get('ok'), picked)
+        self.assertTrue(checked.get('ok'), checked)
+
+    def test_a_release_manager_without_an_entry_is_still_placed(self):
+        spec = 'Worker role: release-manager\nRefs o/r#1\n'
+        ship = {'live_check_server': {}}
+        picked, checked = self.pick(spec, ship)
+        self.assertTrue(picked.get('ok'), picked)
+        self.assertEqual(picked.get('host'), 'host-a')
+        self.assertTrue(checked.get('ok'), checked)
+
+
 if __name__ == '__main__':
     unittest.main()

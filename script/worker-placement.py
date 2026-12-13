@@ -237,6 +237,66 @@ def browser_hosts(config: dict) -> set[str] | None:
     return {str(h).lower() for h in hosts}
 
 
+def ship_local_path() -> Path:
+    """The coordinator's script/ship.local.json, or WORKER_PLACEMENT_SHIP_LOCAL when a test points elsewhere."""
+    override = os.environ.get('WORKER_PLACEMENT_SHIP_LOCAL')
+    if override and override.strip():
+        return Path(expand(override.strip()))
+    return Path(__file__).resolve().parent / 'ship.local.json'
+
+
+def _read_ship_local(path: Path) -> dict | None:
+    """Parsed overlay, {} when the file is present but unusable, None when the file is absent.
+
+    The file is gitignored, so a checkout without the coordinator overlay has none. That is not a refusal.
+    """
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _live_check_configured(data: dict, repo: str) -> bool:
+    """True when live_check_server has an object for owner/repo, the repo name, or default."""
+    servers = data.get('live_check_server')
+    if not isinstance(servers, dict):
+        return False
+    keys = [repo]
+    if '/' in repo:
+        keys.append(repo.rsplit('/', 1)[-1])
+    keys.append('default')
+    return any(isinstance(servers.get(key), dict) for key in keys)
+
+
+def live_check_refusal(spec_path: Path | None) -> str | None:
+    """Refuse a qa-sdet browser verifier when ship.local.json has no live_check_server entry (#2504).
+
+    Same place as the browser_hosts rule: pick and --on both refuse, and the reason is not a heavy_rule,
+    so worker-startup.sh lifts it only for an explicit --force-host. fleet-watch never passes that flag.
+    A release-manager start is not this gate. A missing ship.local.json is not a refusal.
+    """
+    if not needs_browser_host(spec_path) or spec_path is None:
+        return None
+    try:
+        text = spec_path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return None
+    role = ROLE_STAMP.search(text)
+    if not role or role.group(1) != 'qa-sdet':
+        return None
+    refs = re.search(r'^Refs (\S+)#\d+$', text, re.MULTILINE)
+    if not refs:
+        return None
+    repo = refs.group(1)
+    data = _read_ship_local(ship_local_path())
+    if data is None or _live_check_configured(data, repo):
+        return None
+    return 'no live_check_server config for %s in script/ship.local.json' % repo
+
+
 def ceiling_for(host: str, config: dict) -> float | None:
     ceilings = config.get('host_load_ceilings')
     if isinstance(ceilings, dict) and host in ceilings:
@@ -799,6 +859,9 @@ def _pick_host(
         hosts = [h for h in hosts if h.lower() in browser]
         if not hosts:
             return {'ok': False, 'reason': 'no eligible fleet host is listed under browser_hosts'}
+    live = live_check_refusal(spec_path)
+    if live:
+        return {'ok': False, 'reason': live}
     if needs_simulator(spec_path):
         # #2139: a simulator start waits for its ios host. It never falls back to another host, nor to a light-only one.
         listed = ios_hosts(config)
@@ -996,6 +1059,9 @@ def judge_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
     browser = browser_hosts(config) if needs_browser_host(spec_path) else None
     if browser is not None and host.lower() not in browser:
         return {'ok': False, 'host': host, 'reason': 'not listed under browser_hosts, a browser test gate cannot run there'}
+    live = live_check_refusal(spec_path)
+    if live:
+        return {'ok': False, 'host': host, 'reason': live}
     if needs_simulator(spec_path):
         listed = ios_hosts(config)
         if listed is None:
