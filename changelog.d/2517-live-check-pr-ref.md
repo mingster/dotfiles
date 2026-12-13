@@ -1,0 +1,1 @@
+live-check-server: `--ref <sha|ref>` (or `LIVE_CHECK_REF`, default `origin/main`) serves that commit on the shared dev server, reuses it when `server.sha` already matches, and on a ref it cannot resolve leaves the running server up and releases the lock (#2517).
