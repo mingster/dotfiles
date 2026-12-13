@@ -209,6 +209,35 @@
         }
       ]
     },
+    "reviewer_strong": {
+      "tier": "strong",
+      "description": "Strong cold PR reviewer: Fable, then Opus, then Grok before Copilot (owner 2026-12-13, #2539), then Antigravity. Each entry may carry effort and max_per_host; usage-gate pick --failed skips one exact pair (#2533).",
+      "chain": [
+        {
+          "provider": "claude",
+          "model": "fable",
+          "effort": "high"
+        },
+        {
+          "provider": "claude",
+          "model": "opus",
+          "effort": "high"
+        },
+        {
+          "provider": "grok",
+          "model": "grok-4.7",
+          "max_per_host": 2
+        },
+        {
+          "provider": "copilot",
+          "model": "gpt-6-luna"
+        },
+        {
+          "provider": "antigravity",
+          "model": "gemini-4-neon-high"
+        }
+      ]
+    },
     "fullstack-dev-small": {
       "tier": "light",
       "description": "Fix or chore touching 3 files or fewer (owner 2026-10-09)",

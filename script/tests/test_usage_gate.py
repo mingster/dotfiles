@@ -3471,3 +3471,91 @@ class GrokOverCopilot2539(unittest.TestCase):
             for extra in ((), ("--no-ui",)):
                 with self.subTest(extra=extra):
                     self.assertEqual(self.chosen("reviewer", "--avoid-family", "claude", *extra), self.COPILOT)
+
+
+class ReviewerStrong2533(unittest.TestCase):
+    """#2533: the reviewer_strong preset chain, repeatable --failed provider:model, cli_args and max_per_host."""
+
+    LADDER = [("claude", "fable", ["--model", "fable", "--effort", "high"]),
+              ("claude", "opus", ["--model", "opus", "--effort", "high"]),
+              ("grok", "grok-4.7", ["-m", "grok-4.7"]),
+              ("copilot", "gpt-6-luna", ["--model", "gpt-6-luna"]),
+              ("antigravity", "gemini-4-neon-high", ["--model", "gemini-4-neon-high"])]
+
+    def setUp(self):
+        self.fit = TaskFit2372()
+        self.fit.setUp()
+        self.addCleanup(self.fit.doCleanups)
+
+    def test_each_failed_pair_steps_to_the_next_configured_candidate(self):
+        failed = []
+        for provider, model, cli_args in self.LADDER:
+            with self.subTest(failed=failed):
+                result = self.fit.pick("reviewer_strong", *failed)
+                selected = result["selected"]
+                self.assertEqual((selected["provider"], selected["model"], selected["cli_args"]),
+                                 (provider, model, cli_args))
+            failed += ["--failed", f"{provider}:{model}"]
+        result = self.fit.pick("reviewer_strong", *failed)
+        self.assertIsNone(result["selected"])
+        self.assertTrue(all(c["failed"] for c in result["candidates"]))
+
+    def test_the_chain_comes_from_the_committed_presets_in_order(self):
+        candidates = self.fit.pick("reviewer_strong")["candidates"]
+        self.assertEqual([(c["provider"], c["model"]) for c in candidates], [(p, m) for p, m, _ in self.LADDER])
+
+    def test_a_failed_pair_blocks_only_that_model_not_its_family(self):
+        result = self.fit.pick("reviewer_strong", "--failed", "claude:fable")
+        by_model = {c["model"]: c for c in result["candidates"]}
+        self.assertTrue(by_model["fable"]["failed"])
+        self.assertFalse(by_model["opus"]["failed"])
+        self.assertEqual(result["selected"]["model"], "opus")
+
+    def test_malformed_failed_exits_2_with_a_clear_message(self):
+        for value in ("claudefable", ":fable", "claude:", ":"):
+            with self.subTest(value=value), contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as exit_:
+                    ug.main(["pick", "--role", "reviewer_strong", "--failed", value])
+                self.assertEqual(exit_.exception.code, 2)
+                self.assertIn("--failed", err.getvalue())
+                self.assertIn("provider:model", err.getvalue())
+
+    def test_failed_also_skips_the_same_family_claude_fallback(self):
+        blocked = {"agy": "blocked", "grok_live": 2, "copilot_hosts": ()}
+        self.assertEqual(self.fit.chosen("reviewer", "--avoid-family", "claude", **blocked), ("claude", "sonnet"))
+        self.assertEqual(self.fit.chosen("reviewer", "--avoid-family", "claude", "--failed", "claude:sonnet",
+                                         **blocked), ("claude", "fable"))
+        self.assertEqual(self.fit.chosen("reviewer", "--avoid-family", "claude", "--failed", "claude:sonnet",
+                                         "--failed", "claude:fable", **blocked), ("claude", "opus"))
+
+    def test_text_output_is_unchanged(self):
+        with mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": BuilderCursorRoute.PRESETS,
+                                          "USAGE_GATE_PROJECT_PRESETS": ""}), \
+                mock.patch.object(ug, "run", side_effect=lambda p, *a, **k: {
+                    "provider": p, "verdict": "allowed", "ceiling": 95, "weekly_used": 10, "reserve": 0}), \
+                mock.patch.object(ug, "antigravity_models", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            ug.main(["pick", "--role", "reviewer_strong", "--failed", "claude:fable"])
+        self.assertEqual(out.getvalue().strip(), "--agent claude --model opus --effort high")
+
+    def test_max_per_host_overrides_the_grok_live_limit(self):
+        with mock.patch.object(ug, "grok_blocked_until", return_value=None), \
+                mock.patch.object(ug, "remote_host", return_value=None), \
+                mock.patch.object(ug, "live_workers", return_value=[{"agent": "grok"}] * 2):
+            self.assertEqual(ug.grok_result()["verdict"], "blocked")  # default GROK_MAX_LIVE
+            self.assertEqual(ug.grok_result(max_live=3)["verdict"], "allowed")
+            self.assertEqual(ug.grok_result(max_live=2)["verdict"], "blocked")
+
+    def test_a_preset_max_per_host_reaches_the_grok_gate(self):
+        with open(BuilderCursorRoute.PRESETS) as handle:
+            presets = json.load(handle)
+        chain = presets["roles"]["reviewer_strong"]["chain"]
+        next(e for e in chain if e["provider"] == "grok")["max_per_host"] = 3
+        path = os.path.join(self.fit.tmp, "presets.json")
+        with open(path, "w") as handle:
+            json.dump(presets, handle)
+        failed = ("--failed", "claude:fable", "--failed", "claude:opus")
+        self.assertIsNone(self.fit.chosen("reviewer_strong", *failed, grok_live=2, copilot_hosts=(), agy="blocked"))
+        with mock.patch.object(BuilderCursorRoute, "PRESETS", path):
+            self.assertEqual(self.fit.chosen("reviewer_strong", *failed, grok_live=2), ("grok", "grok-4.7"))
