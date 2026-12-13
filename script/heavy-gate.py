@@ -1247,7 +1247,26 @@ def full_suite(command):
     try:
         return any(bun_full_suite(segment) for segment in script_segments(script))
     except ValueError:
-        return any(bun_full_suite(part.split()) for part in re.split(r'[\n;&|()]', strip_heredoc_bodies(script)))
+        return any(bun_full_suite(fallback_words(part))
+                   for part in re.split(r'[\n;&|()]', strip_comments(strip_heredoc_bodies(script))))
+
+
+REDIRECTION = re.compile(r'\d*(?:>>?|<|>&)(.*)')
+
+
+def fallback_words(part):
+    """Words of one segment when shlex cannot read the script: redirections and their targets dropped."""
+    words, skip = [], False
+    for word in part.split():
+        if skip:
+            skip = False
+            continue
+        m = REDIRECTION.fullmatch(word)
+        if m:
+            skip = not m.group(1)
+            continue
+        words.append(word)
+    return words
 
 
 def strip_comments(script):
@@ -1259,11 +1278,18 @@ def strip_comments(script):
         c = script[i]
         if quote == "'":
             quote = None if c == "'" else quote
+        elif quote is None and script.startswith("$'", i):
+            quote = "$'"
+            out.append("$'")
+            i += 2
+            continue
         elif c == '\\':
             out.append(script[i:i + 2])
             i += 2
             word_start = False
             continue
+        elif quote == "$'":
+            quote = None if c == "'" else quote
         elif quote == '"':
             quote = None if c == '"' else quote
         elif c in '\'"':
@@ -1282,7 +1308,8 @@ def strip_heredoc_bodies(script):
     """The script with each heredoc body and its closing delimiter line removed; `<<<` here-strings stay.
 
     Several heredocs opened on one line read their bodies in order; `<<-` strips leading tabs before the match."""
-    lines, out, pending, quote, arithmetic = script.split('\n'), [], [], None, 0
+    # quote: None, "'", '"' or "$'". frames: one [quote outside, open parens] per $( ). arithmetic: parens open in (( )).
+    lines, out, pending, quote, frames, arithmetic = script.split('\n'), [], [], None, [], 0
     for line in lines:
         if pending:
             strip_tabs, delimiter = pending[0]
@@ -1293,25 +1320,43 @@ def strip_heredoc_bodies(script):
         i, word_start = 0, True
         while i < len(line):
             c = line[i]
-            if quote == "'":
+            if arithmetic:  # `<<` inside (( )) or $(( )) is a shift
+                arithmetic += {'(': 1, ')': -1}.get(c, 0)
+            elif quote == "'":
                 quote = None if c == "'" else quote
             elif c == '\\':
                 i += 2
                 word_start = False
                 continue
+            elif quote == "$'":
+                quote = None if c == "'" else quote
+            elif line.startswith('$((', i) or (quote is None and line.startswith('((', i)):
+                arithmetic = 2
+                i += 3 if c == '$' else 2
+                continue
+            elif line.startswith('$(', i):
+                frames.append([quote, 0])
+                quote = None
+                i += 2
+                word_start = True
+                continue
             elif quote == '"':
                 quote = None if c == '"' else quote
+            elif line.startswith("$'", i):
+                quote = "$'"
+                i += 2
+                continue
             elif c in '\'"':
                 quote = c
             elif c == '#' and word_start:
                 break
-            elif line.startswith('((', i) or (arithmetic and line.startswith('))', i)):
-                arithmetic += 1 if line[i] == '(' else -1  # `<<` inside (( )) or $(( )) is a shift
-                i += 2
-                word_start = True
-                continue
-            elif arithmetic:
-                pass
+            elif c == '(' and frames:
+                frames[-1][1] += 1
+            elif c == ')' and frames:
+                if frames[-1][1]:
+                    frames[-1][1] -= 1
+                else:
+                    quote = frames.pop()[0]
             elif line.startswith('<<<', i):
                 i += 3
                 word_start = True
@@ -1386,12 +1431,19 @@ ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=.*')
 WRAPPERS = {'env': ENV_VALUE_OPTIONS, 'command': set(), 'exec': set(), 'nohup': set(), 'time': set(), 'nice': {'-n'}}
 
 
+# Shell reserved words that may come before the command of a simple command.
+RESERVED_PREFIXES = {'if', 'then', 'else', 'elif', 'do', 'while', 'until', '{', '!'}
+
+
 def command_word(words):
     """Index of the word a simple command runs, past leading VAR=val words and transparent wrappers, else None."""
     i = 0
     while i < len(words):
         word = words[i]
         if ASSIGNMENT.fullmatch(word):
+            i += 1
+            continue
+        if word in RESERVED_PREFIXES:
             i += 1
             continue
         name = os.path.basename(word)

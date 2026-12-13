@@ -267,6 +267,14 @@ class ForcedHostOverload(unittest.TestCase):
             with mock.patch.dict(os.environ, {'WORKER_PLACEMENT_COUNT_WORKERS': '0'}):
                 return wp.check_host(cfg, 'host-a', spec_path)
 
+    def test_a_heavy_job_refusal_keeps_its_own_reason_over_twice_the_limit(self):
+        from unittest import mock
+        refusal = {'ok': False, 'host': 'host-a', 'reason': 'heavy job', 'heavy_rule': True}
+        with mock.patch.object(wp, 'judge_host', return_value=dict(refusal)):
+            res = self._check({'host-primary': 4.0, 'host-a': 20.0, 'host-b': 1.0})
+        self.assertNotIn('over_double', res)
+        self.assertEqual(wp.format_check_line(res), wp.format_check_line(refusal))
+
     def test_load_20_on_limit_8_is_over_double_and_names_the_least_loaded_host(self):
         res = self._check({'host-primary': 4.0, 'host-a': 20.0, 'host-b': 1.0})
         self.assertFalse(res['ok'])

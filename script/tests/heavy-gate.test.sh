@@ -2011,8 +2011,25 @@ echo "0 end $BUN_LABEL $$" >>"$BUN_EVENTS"
             self.assertFalse(module.full_suite(['bash', '-c', script]), script)
         for script in ["cat <<'EOF'\nhello\nEOF\nbun test", 'cat <<-EOF\n\tx\n\tEOF\nbun run test',
                        'echo "a << b"\nbun test', "cat <<EOF\nbun test\nEOFX\nEOF\nbun test",
-                       'echo $((1<<2))\nbun test', '(( x <<= 1 ))\nbun test']:
+                       'echo $((1<<2))\nbun test', '(( x <<= 1 ))\nbun test',
+                       # Review FAIL: nested parentheses inside $(( )) ended the shift early.
+                       'echo $(( (1 + (2 + 3)) << 1 ))\nbun test']:
             self.assertTrue(module.full_suite(['bash', '-c', script]), script)
+        # Review FAIL: a heredoc inside "$( )", and one after $'...' quoting, still exposed its body.
+        for script in ['gh pr comment --body "$(cat <<\'EOF\'\nFix quote: "\nbun test\nEOF\n)"',
+                       "echo $'it\\'s'\ncat <<EOF\nbun test\nEOF"]:
+            self.assertFalse(module.full_suite(['bash', '-c', script]), script)
+
+    def test_full_suite_behind_shell_keywords_or_in_the_fallback_path(self):
+        # Review FAIL: `then`/`do`/`{`/`!` hid the command, and the unbalanced quote fallback kept redirections and comments.
+        for script in ['if [ -d web ]; then bun run test; fi', 'for d in web; do bun run test; done',
+                       '{ bun run test; }', '! bun run test', 'while true; do bun test; break; done',
+                       "echo $'it\\'s'\ncd web && bun run test 2>&1 | tail -20",
+                       "echo $'it\\'s'\nbun run test >/tmp/out.log", "echo $'it\\'s'\nbun run test # full suite",
+                       "echo $'it\\'s'\nbun test > /tmp/out.log"]:
+            self.assertTrue(module.full_suite(['bash', '-c', script]), script)
+        for script in ['if true; then bun test src/a.test.ts; fi', "echo $'it\\'s'\nbun test src/a.test.ts 2>&1"]:
+            self.assertFalse(module.full_suite(['bash', '-c', script]), script)
 
     def test_echoing_bun_test_takes_no_suite_lock(self):
         self.config(3)

@@ -971,7 +971,7 @@ def check_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
     """Judge a host the caller already chose (--on). A refused host whose 1 minute load is over twice its limit
     carries over_double and least_loaded: --force-host alone cannot start there (#2505)."""
     result = judge_host(config, host, spec_path, repo_selector, coordinator, repo_path)
-    if result.get('ok'):
+    if result.get('ok') or result.get('heavy_rule'):  # the heavy job refusal names its own reason
         return result
     name = {h.lower(): h for h in (config.get('host_caps') or {})}.get(host.lower())
     ceiling = ceiling_for(name, config) if name else None
