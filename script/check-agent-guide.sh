@@ -19,7 +19,7 @@ project=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) sed -n '/^# Usage:/,/^[^#]/{/^#/s/^# \{0,1\}//p;}' "${BASH_SOURCE[0]}"; exit 0 ;;
-    --project) project=${2:?--project needs a repo folder}; shift 2 ;;
+    --project) [ -n "${2:-}" ] || usage "--project needs a repo folder"; project=$2; shift 2 ;;
     *) usage "unknown argument $1" ;;
   esac
 done

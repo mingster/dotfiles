@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests script/check-agent-guide.sh on temp fixtures (#2522).
+# Tests script/check-agent-guide.sh on temp fixtures (#2522), under /bin/bash (3.2 on macOS).
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 script="$here/../check-agent-guide.sh"
@@ -11,7 +11,7 @@ fail=0
 expect() {
   local name=$1 want=$2 text=$3 out rc=0
   shift 4
-  out=$(GUIDE_ROOT="$root" bash "$script" "$@" 2>&1) || rc=$?
+  out=$(GUIDE_ROOT="$root" /bin/bash "$script" "$@" 2>&1) || rc=$?
   if [ "$rc" -eq "$want" ] && { [ -z "$text" ] || [[ "$out" == *"$text"* ]]; }; then
     echo "ok   $name"
   else
@@ -42,6 +42,9 @@ echo 'Run `bash script/gone.sh --now`.' >"$guide/.claude/agents/dev.md"
 expect "missing script inside a command fails" 1 "script/gone.sh" --
 echo 'See `lost/ship.sh`.' >"$guide/.claude/agents/dev.md"
 expect "a path is not matched by file name alone" 1 "lost/ship.sh" --
+printf 'See `~/dotfiles/script/gone.sh` and `a/gone.md`.\n' >"$guide/.claude/agents/dev.md"
+expect "every missing path is listed, not only the first" 1 "script/gone.sh" --
+expect "the check keeps going after a missing path" 1 "a/gone.md" --
 : >"$guide/.claude/agents/dev.md"
 
 GUIDE_MAX_BYTES=10 expect "oversized guide fails" 1 "docs/agents/team.md" --
@@ -65,6 +68,7 @@ echo nonsense >"$repo/.claude/agent-team-pin"
 expect "invalid pin fails" 1 "not a commit" -- --project "$repo"
 rm "$repo/.claude/agent-team-pin"
 expect "no pin is reported" 0 "no .claude/agent-team-pin" -- --project "$repo"
+expect "--project with no folder is a usage error" 2 "needs a repo folder" -- --project
 expect "unknown project dir is a usage error" 2 "" -- --project "$tmp/nope"
 
 exit "$fail"
