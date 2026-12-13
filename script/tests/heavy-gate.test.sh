@@ -2010,7 +2010,8 @@ echo "0 end $BUN_LABEL $$" >>"$BUN_EVENTS"
                        "cat <<EOF\ndon't\nbun test\nEOF"]:
             self.assertFalse(module.full_suite(['bash', '-c', script]), script)
         for script in ["cat <<'EOF'\nhello\nEOF\nbun test", 'cat <<-EOF\n\tx\n\tEOF\nbun run test',
-                       'echo "a << b"\nbun test', "cat <<EOF\nbun test\nEOFX\nEOF\nbun test"]:
+                       'echo "a << b"\nbun test', "cat <<EOF\nbun test\nEOFX\nEOF\nbun test",
+                       'echo $((1<<2))\nbun test', '(( x <<= 1 ))\nbun test']:
             self.assertTrue(module.full_suite(['bash', '-c', script]), script)
 
     def test_echoing_bun_test_takes_no_suite_lock(self):

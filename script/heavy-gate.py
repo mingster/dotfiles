@@ -1282,7 +1282,7 @@ def strip_heredoc_bodies(script):
     """The script with each heredoc body and its closing delimiter line removed; `<<<` here-strings stay.
 
     Several heredocs opened on one line read their bodies in order; `<<-` strips leading tabs before the match."""
-    lines, out, pending, quote = script.split('\n'), [], [], None
+    lines, out, pending, quote, arithmetic = script.split('\n'), [], [], None, 0
     for line in lines:
         if pending:
             strip_tabs, delimiter = pending[0]
@@ -1305,6 +1305,13 @@ def strip_heredoc_bodies(script):
                 quote = c
             elif c == '#' and word_start:
                 break
+            elif line.startswith('((', i) or (arithmetic and line.startswith('))', i)):
+                arithmetic += 1 if line[i] == '(' else -1  # `<<` inside (( )) or $(( )) is a shift
+                i += 2
+                word_start = True
+                continue
+            elif arithmetic:
+                pass
             elif line.startswith('<<<', i):
                 i += 3
                 word_start = True
