@@ -1,1 +1,1 @@
-`worker-startup.sh --pr N` starts a fix round on that pull request's branch, including on a remote host, and refuses a closed, merged, or already live branch (#2508). A start that fails with `runtime_error` prints the error message.
+`worker-startup.sh --pr N` starts a fix round on that pull request's branch, including on a remote host, and refuses a closed, merged, fork, or already live branch (#2508). A start that fails with `runtime_error` prints the error message.

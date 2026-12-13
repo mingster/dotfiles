@@ -1938,6 +1938,7 @@ case "$*" in
   *"pr view 2508"*) printf '%s\n' '{"state":"OPEN","mergedAt":null,"headRefName":"mingster/fix-13347"}' ;;
   *"pr view 2509"*) printf '%s\n' '{"state":"CLOSED","mergedAt":null,"headRefName":"mingster/fix-13347"}' ;;
   *"pr view 2510"*) printf '%s\n' '{"state":"MERGED","mergedAt":"2026-12-13T00:00:00Z","headRefName":"mingster/fix-13347"}' ;;
+  *"pr view 2511"*) printf '%s\n' '{"state":"OPEN","mergedAt":null,"isCrossRepository":true,"headRefName":"fork/fix"}' ;;
 esac
 exit 0
 EOS
@@ -2041,6 +2042,10 @@ pr_run "$tmp/orca-pr-err.log" "$tmp/pr-err.err" run_pr_err "#2508|fullstack-dev"
 unset PR_START_FAIL
 grep -q 'branch mingster/fix-13347 is already used' "$tmp/pr-err.err" \
   && ok || bad "runtime_error from a start prints its message ($(cat "$tmp/pr-err.err"))"
+pr_run "$tmp/orca-pr-fork.log" "$tmp/pr-fork.err" run_pr_fork "#2511|fullstack-dev" 2511
+[ "$pr_ec" = 2 ] && ok || bad "fork PR --pr should exit 2 ($pr_ec) $(cat "$tmp/pr-fork.err")"
+grep -q 'PR #2511 is from a fork' "$tmp/pr-fork.err" && ok || bad "fork PR refusal names the PR ($(cat "$tmp/pr-fork.err"))"
+grep -q 'worktree create' "$tmp/orca-pr-fork.log" && bad "a fork PR must not create a worktree" || ok
 
 echo "worker-startup: $pass passed, $fail failed"
 [ "$fail" = 0 ]

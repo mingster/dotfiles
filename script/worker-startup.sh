@@ -15,7 +15,7 @@
 # plain path for one repo share a lock. A live holder is never reaped, however slow its start. A lock is reaped only when its
 # holder pid is dead or reused, or it has no readable pid and is older than WORKER_STARTUP_LOCK_TTL_SEC (default 180). Held: exit 2 (#2452).
 # --pr N with --name and --repo checks out that open pull request's head branch (tracking origin) instead of a new branch (#2508).
-# A closed or merged PR is refused. A branch already checked out by a live worker is refused, and the refusal names that worker.
+# A closed, merged, or fork PR is refused. A branch already checked out by a live worker is refused, and the refusal names that worker.
 # --title must be "#<issue>|<role>" (for example "#123|qa-sdet"; a verifier uses its PR number), else exit 2.
 # After start the title is also set on the worker terminal and pane.
 # An --agent copilot start first adds its worktree path to trustedFolders in ~/.copilot/config.json on the execution host (copilot-trust.sh, #2279),
@@ -1944,11 +1944,15 @@ resolve_pr_branch() { # <number> <repo selector>
   local number=$1 sel=$2 slug json state merged head
   command -v gh >/dev/null 2>&1 || die "--pr needs gh to read the pull request"
   slug=$(pr_repo_slug "$sel")
-  json=$(gh pr view "$number" --repo "$slug" --json state,mergedAt,headRefName 2>/dev/null) \
+  json=$(gh pr view "$number" --repo "$slug" --json state,mergedAt,headRefName,isCrossRepository 2>/dev/null) \
     || die "cannot read PR #$number in $slug"
   state=$(jq -r '.state // empty' <<<"$json" 2>/dev/null || true)
   merged=$(jq -r '.mergedAt // empty' <<<"$json" 2>/dev/null || true)
   head=$(jq -r '.headRefName // empty' <<<"$json" 2>/dev/null || true)
+  if [ "$(jq -r 'if .isCrossRepository == true then "yes" else "no" end' <<<"$json" 2>/dev/null || true)" = yes ]; then
+    echo "worker-startup: refused: PR #$number is from a fork" >&2
+    exit 2
+  fi
   [ -n "$head" ] || die "PR #$number has no head branch"
   if [ -n "$merged" ] || [ "$(printf '%s' "$state" | tr '[:upper:]' '[:lower:]')" = merged ]; then
     echo "worker-startup: refused: PR #$number is merged" >&2
@@ -2090,7 +2094,7 @@ EOS
 
 # Point the pull request branch at origin when the checkout has no upstream yet.
 set_pr_upstream() { # <worktree> <branch> [environment]
-  local wt=$1 branch=$2 env=${3:-} quoted
+  local wt=$1 branch=$2 env=${3:-} quoted term_json handle
   quoted=$(printf '%q' "$branch")
   if [ -z "$env" ]; then
     [ -e "$wt/.git" ] || return 0
@@ -2099,7 +2103,6 @@ set_pr_upstream() { # <worktree> <branch> [environment]
       || echo "worker-startup: could not set upstream of $branch to origin/$branch in $wt" >&2
     return 0
   fi
-  local term_json handle
   term_json=$("$orca" terminal create --environment "$env" --worktree "path:$wt" --json \
     --command "git -C $(printf '%q' "$wt") branch --set-upstream-to=origin/$quoted >/dev/null 2>&1 || true") || {
     echo "worker-startup: could not set upstream of $branch to origin/$branch on $env" >&2
