@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Read-only readiness check for a macOS or Linux fleet host.
-# Verifies never-sleep settings, Spotlight exclusions (macOS), core CLIs, heavy-gate slots.conf,
+# Verifies power settings, Spotlight exclusions (macOS), core CLIs, heavy-gate slots.conf,
 # Orca daemon hygiene, and optional TCP reachability. Never mutates host state.
 #
 # Usage: script/check-fleet-host.sh [--probe-tcp host:port]... [-h|--help]
@@ -8,6 +8,7 @@
 # Injectable env overrides for testing:
 #   FLEET_CHECK_OS             Override uname -s (Darwin or Linux)
 #   FLEET_CHECK_PMSET_CMD      Override pmset command (default: pmset)
+#   FLEET_CHECK_IS_LAPTOP      1 laptop, 0 desktop. Unset reads `pmset -g batt`.
 #   FLEET_CHECK_SYSTEMCTL_CMD  Override systemctl command (default: systemctl)
 #   FLEET_CHECK_SLOTS_CONF     Override slots.conf path (default: ~/.config/heavy-gate/slots.conf)
 #   FLEET_CHECK_REQUIRED_CLIS  Override space-separated CLI list
@@ -18,7 +19,7 @@
 set -euo pipefail
 
 usage() {
-  sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 probes=()
@@ -77,6 +78,20 @@ check_macos_pmset() {
     return 0
   fi
 
+  # A laptop names InternalBattery and a charge percent. A desktop says there is no battery.
+  # A UPS charge percent is not a laptop. No reading stays a desktop.
+  local laptop=0 batt
+  if [ "${FLEET_CHECK_IS_LAPTOP:-}" = 1 ]; then
+    laptop=1
+  elif [ "${FLEET_CHECK_IS_LAPTOP:-}" != 0 ]; then
+    batt="$("$pmset_cmd" -g batt 2>/dev/null || true)"
+    if ! printf '%s\n' "$batt" | grep -Eqi 'no batter' &&
+      printf '%s\n' "$batt" | grep -Eqi 'internalbattery' &&
+      printf '%s\n' "$batt" | grep -Eq '[0-9]+%'; then
+      laptop=1
+    fi
+  fi
+
   local spec key expected actual
   for spec in \
     "sleep:0" \
@@ -90,6 +105,17 @@ check_macos_pmset() {
     key="${spec%%:*}"
     expected="${spec#*:}"
     actual="$(printf '%s\n' "$pmset_out" | awk -v k="$key" '$1 == k { print $2; exit }')"
+    if [ "$laptop" = 1 ] && [ "$key" = autorestart ]; then
+      continue
+    fi
+    if [ "$laptop" = 1 ] && [ "$key" = displaysleep ]; then
+      if [[ "$actual" =~ ^[0-9]+$ ]]; then
+        record_pass "pmset $key" "$actual"
+      else
+        record_fail "pmset $key" "expected a non-negative integer, got ${actual:-unset}"
+      fi
+      continue
+    fi
     if [ "$actual" = "$expected" ]; then
       record_pass "pmset $key" "$actual"
     else

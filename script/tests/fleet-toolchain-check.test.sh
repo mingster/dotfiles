@@ -701,6 +701,17 @@ FLEET_TOOLCHAIN_VERSIONS="{
 }" FLEET_TOOLCHAIN_LATEST_ORCA=1.4.253 "$here/fleet-toolchain-check.sh" >/dev/null 2>&1
 check "1075 hosts with no runtime.conf pass" "$?"
 
+# 2431: host_caps 0 (a DB only host) does not fail a missing E2E_SHARD. Any other cap still does.
+printf '%s\n' '{"host_caps":{"Worker-A":0,"coord-a":2}}' >"$tmp/state/fleet-config.json"
+cap_out=$(FLEET_TOOLCHAIN_VERSIONS="{
+  \"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\", \"e2e_shard\": \"missing\"},
+  \"worker-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\", \"e2e_shard\": \"missing\"}
+}" FLEET_TOOLCHAIN_LATEST_ORCA=1.4.253 "$here/fleet-toolchain-check.sh" 2>&1); cap_rc=$?
+rm -f "$tmp/state/fleet-config.json"
+check "2431 host_caps 0 does not name a missing E2E_SHARD" "$(echo "$cap_out" | grep -q 'worker-a runtime.conf has no E2E_SHARD' && echo 1 || echo 0)"
+check "2431 a non zero host_caps still fails a missing E2E_SHARD" \
+  "$([ "$cap_rc" != 0 ] && echo "$cap_out" | grep -q 'coord-a runtime.conf has no E2E_SHARD'; echo $?)"
+
 # 1075: the real probe reports the shard line without printing any value
 rt_home="$tmp/rt"; mkdir -p "$rt_home"
 printf 'SECRET_KEY=hunter2\nE2E_SHARD=s2\n' >"$rt_home/runtime.conf"

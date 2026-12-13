@@ -16,6 +16,7 @@
 # Usage: fleet-toolchain-check.sh [--apply] [--drift] [--update-agy] [--prune-orca-stale]
 # --drift adds the install drift report below (the size scan runs on every host). Only the wrap-up fleet round passes it; elon-startup.sh does not, because any output there counts as a problem.
 # A host with a regression runtime.conf and no E2E_SHARD line fails the check, because the regression fleet skips it.
+# A host whose host_caps is 0 in agent-state/fleet-config.json never runs that regression, so a missing shard is not a failure.
 # An action run (--apply, --prune-orca-stale, --update-agy) runs the coordinator first and probes it again, then, after all
 # actions, probes every host again. Its last line is `fleet-toolchain-check: clean` (exit 0) or `fleet-toolchain-check: left
 # for the owner: ...` (exit 1), built from that fresh reading and the failures of the actions. Every failure goes through
@@ -250,6 +251,20 @@ floor_for() { # <tool>
 rc=0
 left='' verdict=0
 fail() { left="${left:+$left; }$*"; rc=1; } # the only place that sets the exit code, so it and the closing line agree
+host_caps_text=''
+if [ -f "$state_dir/fleet-config.json" ]; then
+  host_caps_text=$(jq -r '(.host_caps // {}) | to_entries[] | "\(.key)\t\(.value)"' "$state_dir/fleet-config.json" 2>/dev/null || true)
+fi
+host_takes_no_workers() { # <host> true when host_caps is 0
+  local name cap
+  while IFS=$'\t' read -r name cap; do
+    [ -n "$name" ] || continue
+    if same_host "$name" "$1" && [ "${cap-}" = 0 ]; then
+      return 0
+    fi
+  done <<<"$host_caps_text"
+  return 1
+}
 # Drift fails only the verdict of an action run; a report-only run just prints it
 drift_found() { # <host> <report text> <closing line entry>
   echo "fleet-toolchain-check: $1 $2"
@@ -263,7 +278,7 @@ check_host() { # <host>
     fail "$h unreachable"
     return 0
   fi
-  if [ "$(host_tool_state "$h" e2e_shard)" = missing ]; then
+  if [ "$(host_tool_state "$h" e2e_shard)" = missing ] && ! host_takes_no_workers "$h"; then
     echo "fleet-toolchain-check: $h runtime.conf has no E2E_SHARD" >&2
     fail "$h E2E_SHARD missing"
   fi

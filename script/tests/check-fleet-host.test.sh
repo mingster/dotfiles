@@ -96,6 +96,100 @@ else
   bad "macOS happy path passes (rc=$rc, out=$out)"
 fi
 
+# 3b. A laptop may sleep the display and omit autorestart. A desktop with the same
+# settings still fails both keys. sleep and disksleep stay required on a laptop.
+write_power_pmset() { # <dir> <batt: percent|none|ups> [sleep minutes] [disksleep minutes]
+  local mode="$2" sleep_min="${3:-0}" disk_min="${4:-0}"
+  cat >"$1/bin/pmset" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-g" ] && [ "\${2:-}" = "batt" ]; then
+  case "$mode" in
+    none) echo "No battery" ;;
+    ups)
+      echo "Now drawing from 'UPS Power'"
+      echo " -CP1500 100%; charging; present: true"
+      ;;
+    *) echo " -InternalBattery-0 (id=1) 80%; charged; present: true" ;;
+  esac
+  exit 0
+fi
+cat <<'OUT'
+Currently in use:
+ womp                 1
+ powernap             0
+ displaysleep         10
+ disksleep            ${disk_min}
+ sleep                ${sleep_min}
+ tcpkeepalive         1
+ ttyskeepawake        1
+OUT
+EOF
+  chmod +x "$1/bin/pmset"
+}
+
+T_LAPTOP="$TMP/mac-laptop"
+make_stub_env "$T_LAPTOP"
+write_power_pmset "$T_LAPTOP" percent
+out="$(HOME="$T_LAPTOP/home" PATH="$T_LAPTOP/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -eq 0 ] && ! grep -q 'FAIL pmset displaysleep' <<<"$out" && ! grep -q 'FAIL pmset autorestart' <<<"$out"; then
+  ok "laptop with displaysleep 10 and no autorestart passes"
+else
+  bad "laptop with displaysleep 10 and no autorestart passes (rc=$rc, out=$out)"
+fi
+
+out="$(HOME="$T_LAPTOP/home" PATH="$T_LAPTOP/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin FLEET_CHECK_IS_LAPTOP=0 bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'FAIL pmset displaysleep' <<<"$out" && grep -q 'FAIL pmset autorestart' <<<"$out"; then
+  ok "desktop with displaysleep 10 and no autorestart fails both keys"
+else
+  bad "desktop with displaysleep 10 and no autorestart fails both keys (rc=$rc, out=$out)"
+fi
+
+T_LAPTOP_ENV="$TMP/mac-laptop-env"
+make_stub_env "$T_LAPTOP_ENV"
+write_power_pmset "$T_LAPTOP_ENV" none
+out="$(HOME="$T_LAPTOP_ENV/home" PATH="$T_LAPTOP_ENV/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin FLEET_CHECK_IS_LAPTOP=1 bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -eq 0 ] && ! grep -q 'FAIL pmset displaysleep' <<<"$out" && ! grep -q 'FAIL pmset autorestart' <<<"$out"; then
+  ok "FLEET_CHECK_IS_LAPTOP=1 passes displaysleep 10 with no autorestart"
+else
+  bad "FLEET_CHECK_IS_LAPTOP=1 passes displaysleep 10 with no autorestart (rc=$rc, out=$out)"
+fi
+
+T_LAPTOP_SLEEP="$TMP/mac-laptop-sleep"
+make_stub_env "$T_LAPTOP_SLEEP"
+write_power_pmset "$T_LAPTOP_SLEEP" percent 10
+out="$(HOME="$T_LAPTOP_SLEEP/home" PATH="$T_LAPTOP_SLEEP/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin FLEET_CHECK_IS_LAPTOP=1 bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'FAIL pmset sleep' <<<"$out"; then
+  ok "laptop still fails when sleep is not 0"
+else
+  bad "laptop still fails when sleep is not 0 (rc=$rc, out=$out)"
+fi
+
+T_LAPTOP_DISK="$TMP/mac-laptop-disk"
+make_stub_env "$T_LAPTOP_DISK"
+write_power_pmset "$T_LAPTOP_DISK" percent 0 10
+out="$(HOME="$T_LAPTOP_DISK/home" PATH="$T_LAPTOP_DISK/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin FLEET_CHECK_IS_LAPTOP=1 bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'FAIL pmset disksleep' <<<"$out"; then
+  ok "laptop still fails when disksleep is not 0"
+else
+  bad "laptop still fails when disksleep is not 0 (rc=$rc, out=$out)"
+fi
+
+T_UPS="$TMP/mac-ups"
+make_stub_env "$T_UPS"
+write_power_pmset "$T_UPS" ups
+out="$(HOME="$T_UPS/home" PATH="$T_UPS/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'FAIL pmset displaysleep' <<<"$out" && grep -q 'FAIL pmset autorestart' <<<"$out"; then
+  ok "desktop UPS charge is not a laptop and fails both keys"
+else
+  bad "desktop UPS charge is not a laptop and fails both keys (rc=$rc, out=$out)"
+fi
+
 # 4. macOS fails when pmset sleep is non-zero or powernap is 1
 T_PMSET_BAD="$TMP/mac-pmset-bad"
 make_stub_env "$T_PMSET_BAD"

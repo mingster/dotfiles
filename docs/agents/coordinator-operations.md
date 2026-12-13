@@ -69,6 +69,10 @@ Host names, 1-minute load ceilings and roles live in the private fleet-watch con
 5. **Release-manager host:** runs only on a host named in the project's `docs/agents/deploy-facts.md`.
 6. **Database and heavy host:** runs the dev database and the `head-checks.sh` steps that need Postgres, via `script/remote-heavy.sh`; never runs interactive agent workers or Playwright. Playwright and regression runs go to fleet hosts against the dev database. `head-checks.sh` may also run on the least loaded host that has the repository and `~/dotfiles`.
 
+`script/check-fleet-host.sh` allows any non negative `displaysleep` and does not require `autorestart` on a macOS laptop (`pmset -g batt` shows an internal battery, or `FLEET_CHECK_IS_LAPTOP=1`). `sleep` 0 and `disksleep` 0 stay required on every Mac, and a desktop keeps `displaysleep` 0 and `autorestart` 1.
+
+`script/fleet-toolchain-check.sh` does not fail a missing `E2E_SHARD` for a host whose `host_caps` is 0 in `agent-state/fleet-config.json`. A host with a regression `runtime.conf` and a cap that is not 0 still fails that check.
+
 ### Worker admission and load balancing
 
 - **Admission rule (user 2026-11-04):** admit a new worker on a host when `(1-minute load / CPU cores) < 0.7` and `free memory >= 4 GB`, within the host's worker cap (`host_caps`).
