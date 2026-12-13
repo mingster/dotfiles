@@ -1,0 +1,1 @@
+- fleet-watch: ready issues start in the order set by `work_order.queue_groups` in the config (a repo, title words, or a catch all), so a group can go ahead of a higher P label in a later group. Red main, red gate and P0 or bug still go first, and without the key the order stays dotfiles first.

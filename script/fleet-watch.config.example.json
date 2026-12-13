@@ -7,7 +7,12 @@
     "min_active": 6,
     "target_workers": 9,
     "max_workers": 12,
-    "keep_target_until_go_live": false
+    "keep_target_until_go_live": false,
+    "queue_groups": [
+      {"name": "dotfiles", "repo": "owner/dotfiles"},
+      {"name": "rsvp-ios", "repo": "owner/app", "title_words": ["rsvp", "ios"]},
+      {"name": "rest"}
+    ]
   },
   "host_caps": {
     "primary-code-host": 4,
