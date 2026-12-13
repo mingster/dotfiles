@@ -1382,20 +1382,30 @@ def take_full_suite_lock(job, cap):
 
 
 def suite_lock_fds(args):
-    """The full suite lock is passed to the command, so it stays held while the suite runs even after the gate exits."""
+    """The full suite lock is passed to the command, so it stays held while the suite runs even after the gate exits.
+    An inherited lock fd is passed on too, so a gate nested deeper still finds it."""
     lock = getattr(args, 'suite_lock', None)
-    return (lock.fileno(),) if lock is not None else ()
+    if lock is not None:
+        return (lock.fileno(),)
+    fd = inherited_suite_fd(heavy_root()/'full-suite.lock')
+    return (fd,) if fd is not None else ()
+
+
+def inherited_suite_fd(lock_path):
+    """The HEAVY_GATE_FULL_SUITE_FD fd when this process inherited it open on lock_path, else None."""
+    try:
+        fd = int(os.environ.get(FULL_SUITE_FD, ''))
+        held, lock = os.fstat(fd), os.stat(lock_path)
+    except (OSError, ValueError):
+        return None
+    return fd if (held.st_dev, held.st_ino) == (lock.st_dev, lock.st_ino) else None
 
 
 def under_full_suite_holder(lock_path):
     """True when an ancestor gate holds the full suite lock: this process inherited its open lock fd, which outlives
     a killed gate, or the holder pid is still alive."""
-    try:
-        held, lock = os.fstat(int(os.environ.get(FULL_SUITE_FD, ''))), os.stat(lock_path)
-        if (held.st_dev, held.st_ino) == (lock.st_dev, lock.st_ino):
-            return True
-    except (OSError, ValueError):
-        pass
+    if inherited_suite_fd(lock_path) is not None:
+        return True
     holder = os.environ.get(FULL_SUITE_HOLDER, '')
     return holder.isdigit() and alive(int(holder))
 

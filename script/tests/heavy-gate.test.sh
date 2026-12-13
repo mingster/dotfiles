@@ -1942,14 +1942,14 @@ class FullSuiteLockTests(unittest.TestCase):
 echo "0 start $BUN_LABEL $$" >>"$BUN_EVENTS"
 if [ -n "${BUN_HOLD:-}" ]; then while [ ! -e "$BUN_HOLD" ]; do sleep 0.02; done; fi
 if [ -n "${BUN_NEST:-}" ]; then
-  BUN_NEST= BUN_HOLD= BUN_LABEL=inner bash "$BUN_GATE" --measure -- bun test --parallel || exit 9
+  BUN_NEST="${BUN_NEST#1}" BUN_HOLD= BUN_LABEL="$BUN_LABEL-inner" bash "$BUN_GATE" -- bun run test || exit 9
 fi
 echo "0 end $BUN_LABEL $$" >>"$BUN_EVENTS"
 ''')
             fake.chmod(0o755)
         env = dict(self.env, PATH=f'{bindir}:{os.environ["PATH"]}', BUN_LABEL=label, BUN_EVENTS=str(self.root/'events'),
                    BUN_GATE=str(scripts/'heavy-gate.sh'), BUN_HOLD=str(self.root/f'release-{label}') if hold else '',
-                   BUN_NEST='1' if nest else '')
+                   BUN_NEST='1' * int(nest))
         admission = ['--measure'] if measure else ['--weight', '1']
         p = subprocess.Popen(['bash', str(scripts/'heavy-gate.sh'), *admission, '--', 'bun', *args],
                              env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -2076,7 +2076,7 @@ echo "0 end $BUN_LABEL $$" >>"$BUN_EVENTS"
         # Review FAIL: the outer gate pid was SIGKILLed while its suite lived on holding the inherited lock fd,
         # so the suite's nested full suite gate waited forever on its own ancestor's lock.
         self.config(3)
-        outer = self.bun('outer', 'run', 'test', hold=True, nest=True)
+        outer = self.bun('outer', 'run', 'test', hold=True, nest=2)
         self.wait_for(lambda: self.started('outer'))
         os.kill(outer.pid, signal.SIGKILL)
         outer.wait(timeout=8)
@@ -2085,7 +2085,7 @@ echo "0 end $BUN_LABEL $$" >>"$BUN_EVENTS"
         self.assertFalse(self.started('other'), self.events())
         self.release('outer')
         self.wait_for(lambda: any(e.split()[1:3] == ['end', 'outer'] for e in self.events()))
-        self.assertTrue(self.started('inner'), self.events())
+        self.assertTrue(self.started('outer-inner-inner'), self.events())
         self.finish(other)
         lines = [e.split()[1:3] for e in self.events()]
         self.assertLess(lines.index(['end', 'outer']), lines.index(['start', 'other']))
@@ -2093,7 +2093,7 @@ echo "0 end $BUN_LABEL $$" >>"$BUN_EVENTS"
     def test_a_nested_full_suite_does_not_wait_on_its_own_parent(self):
         self.config(3)
         self.finish(self.bun('outer', 'run', 'test', nest=True))
-        self.assertTrue(self.started('inner'))
+        self.assertTrue(self.started('outer-inner'))
 
 
 class CalibrationMathTests(unittest.TestCase):
