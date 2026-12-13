@@ -12,6 +12,7 @@
 # Shared append-only paths (#2050): the config key overlap_shared_paths (a list of globs, in $FLEET_WATCH_CONFIG or
 # ~/.config/fleet-watch/config.json) names files every feature appends to, such as locale files. An overlap on one of
 # them is ignored and printed. A glob's * also matches across /, so **/translation.json does not match a root-level file.
+# Locale dictionaries (locales/*/translation.json, at any depth) are shared without any config (#2521).
 set -euo pipefail
 usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
@@ -36,19 +37,21 @@ allowed_files() { # reads a body on stdin
     /^\*\*Allowed files:\*\*|^Allowed files:/ { sec = 1; line = $0; sub(/^\*\*Allowed files:\*\*|^Allowed files:/, "", line); print line; next }
     /^#+ / || /^\*\*[^*]+:\*\*/ { sec = 0 }
     sec { print }
-  ' | tr '`",'"'"'' '    ' | tr -s '[:space:]' '\n' | sed -e 's/[.;:)]*$//' -e 's|^\./||' \
+  ' | sed -E 's#locales/\{[^}]*\}/translation\.json#locales/*/translation.json#g' \
+    | tr '`",'"'"'' '    ' | tr -s '[:space:]' '\n' | sed -e 's/[.;:)]*$//' -e 's|^\./||' \
     | grep -E '/|\.[A-Za-z0-9]+$' | awk '!seen[$0]++' || true
 }
 
-# Shared append-only globs from the fleet-watch config (#2050). No file or no key, or a bad file, means none.
-shared=()
+# Shared append-only globs: locale dictionaries (#2521), plus the fleet-watch config (#2050). A missing or bad
+# config file adds none.
+shared=('locales/*/translation.json' '*/locales/*/translation.json')
 cfg=${FLEET_WATCH_CONFIG:-$HOME/.config/fleet-watch/config.json}
 if [ -f "$cfg" ]; then
   while IFS= read -r g; do [ -n "$g" ] && shared+=("$g"); done < <(jq -r '.overlap_shared_paths[]? // empty' "$cfg" 2>/dev/null || true)
 fi
 is_shared() { # <path>: matches a configured shared append-only glob
   local g
-  for g in ${shared[@]+"${shared[@]}"}; do
+  for g in "${shared[@]}"; do
     # shellcheck disable=SC2254
     case "$1" in $g) return 0 ;; esac
   done

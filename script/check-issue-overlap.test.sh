@@ -117,30 +117,61 @@ if [ "$rc" -eq 0 ] && ! grep -qF "warning" <<<"$out"; then ok "a directory entry
 export FLEET_WATCH_CONFIG="$TMP/fleet-watch.json"
 echo '{"overlap_shared_paths": ["**/translation.json"]}' >"$FLEET_WATCH_CONFIG"
 echo '[]' >"$FAKE/inflight.json"; echo '[]' >"$FAKE/prs.json"
-printf 'x\n\n## Allowed files\n- locales/en/translation.json\n' >"$FAKE/issue-40.md"
-jq -n '[{number: 41, body: "## Allowed files\n- locales/en/translation.json\n"}]' >"$FAKE/inflight.json"
+printf 'x\n\n## Allowed files\n- i18n/en/translation.json\n' >"$FAKE/issue-40.md"
+jq -n '[{number: 41, body: "## Allowed files\n- i18n/en/translation.json\n"}]' >"$FAKE/inflight.json"
 run 40
-if [ "$rc" -eq 0 ] && grep -qF "ignored shared path: locales/en/translation.json" <<<"$out"; then ok "a shared-path-only overlap with an in-progress issue is allowed and named"; else bad "shared in-flight (rc=$rc, $out)"; fi
+if [ "$rc" -eq 0 ] && grep -qF "ignored shared path: i18n/en/translation.json" <<<"$out"; then ok "a shared-path-only overlap with an in-progress issue is allowed and named"; else bad "shared in-flight (rc=$rc, $out)"; fi
 
 echo '[]' >"$FAKE/inflight.json"
-jq -n '[{number: 42, body: "x", files: [{path: "locales/en/translation.json"}]}]' >"$FAKE/prs.json"
+jq -n '[{number: 42, body: "x", files: [{path: "i18n/en/translation.json"}]}]' >"$FAKE/prs.json"
 run 40
-if [ "$rc" -eq 0 ] && grep -qF "ignored shared path: locales/en/translation.json" <<<"$out"; then ok "a shared-path-only overlap with an open PR is allowed and named"; else bad "shared PR (rc=$rc, $out)"; fi
+if [ "$rc" -eq 0 ] && grep -qF "ignored shared path: i18n/en/translation.json" <<<"$out"; then ok "a shared-path-only overlap with an open PR is allowed and named"; else bad "shared PR (rc=$rc, $out)"; fi
 
-printf 'x\n\n## Allowed files\n- locales/en/translation.json\n- script/alpha.sh\n' >"$FAKE/issue-43.md"
-jq -n '[{number: 44, body: "x", files: [{path: "locales/en/translation.json"}, {path: "script/alpha.sh"}]}]' >"$FAKE/prs.json"
+printf 'x\n\n## Allowed files\n- i18n/en/translation.json\n- script/alpha.sh\n' >"$FAKE/issue-43.md"
+jq -n '[{number: 44, body: "x", files: [{path: "i18n/en/translation.json"}, {path: "script/alpha.sh"}]}]' >"$FAKE/prs.json"
 run 43
-if [ "$rc" -eq 1 ] && grep -qF "overlap: script/alpha.sh" <<<"$out" && grep -qF "ignored shared path: locales/en/translation.json" <<<"$out"; then ok "an overlap on a file that is not shared is still refused"; else bad "non-shared still refused (rc=$rc, $out)"; fi
+if [ "$rc" -eq 1 ] && grep -qF "overlap: script/alpha.sh" <<<"$out" && grep -qF "ignored shared path: i18n/en/translation.json" <<<"$out"; then ok "an overlap on a file that is not shared is still refused"; else bad "non-shared still refused (rc=$rc, $out)"; fi
 
-printf 'x\n\n## Allowed files\n- locales/\n' >"$FAKE/issue-45.md"
-jq -n '[{number: 46, body: "x", files: [{path: "locales/en/translation.json"}, {path: "locales/en/other.json"}]}]' >"$FAKE/prs.json"
+printf 'x\n\n## Allowed files\n- i18n/\n' >"$FAKE/issue-45.md"
+jq -n '[{number: 46, body: "x", files: [{path: "i18n/en/translation.json"}, {path: "i18n/en/other.json"}]}]' >"$FAKE/prs.json"
 run 45
-if [ "$rc" -eq 1 ] && grep -qF "overlap: locales/en/other.json" <<<"$out"; then ok "a shared file does not stop the check on a later file under the same directory entry"; else bad "dir after shared (rc=$rc, $out)"; fi
+if [ "$rc" -eq 1 ] && grep -qF "overlap: i18n/en/other.json" <<<"$out"; then ok "a shared file does not stop the check on a later file under the same directory entry"; else bad "dir after shared (rc=$rc, $out)"; fi
 
 echo '{"overlap_shared_paths": ["**/translation.json"]' >"$FLEET_WATCH_CONFIG"
-printf 'x\n\n## Allowed files\n- locales/en/translation.json\n' >"$FAKE/issue-47.md"
+printf 'x\n\n## Allowed files\n- i18n/en/translation.json\n' >"$FAKE/issue-47.md"
 run 47
 [ "$rc" -eq 1 ] && ok "a bad config file ignores no path" || bad "bad config (rc=$rc, $out)"
+unset FLEET_WATCH_CONFIG
+
+# locale dictionaries are exempt by default, with no config (#2521)
+export FLEET_WATCH_CONFIG="$TMP/none.json"
+L=web/src/app/i18n/locales
+for form in "- $L/tw/translation.json
+- $L/en/translation.json
+- $L/jp/translation.json" "- \`$L/{tw,en,jp}/translation.json\`" "- locales/en/translation.json"; do
+  printf 'x\n\n## Allowed files\n%s\n' "$form" >"$FAKE/issue-70.md"
+  jq -n --arg b "## Allowed files
+$form" '[{number: 71, body: $b}]' >"$FAKE/inflight.json"
+  echo '[]' >"$FAKE/prs.json"
+  run 70
+  [ "$rc" -eq 0 ] && ok "locale-only issue overlap is allowed: ${form%%$'\n'*}" || bad "locale issue (rc=$rc, $out)"
+done
+
+echo '[]' >"$FAKE/inflight.json"
+printf 'x\n\n## Allowed files\n- %s/{tw,en,jp}/translation.json\n' "$L" >"$FAKE/issue-72.md"
+jq -n --arg l "$L" '[{number: 73, body: "x", files: [{path: ($l + "/tw/translation.json")}, {path: ($l + "/en/translation.json")}]}]' >"$FAKE/prs.json"
+run 72
+[ "$rc" -eq 0 ] && ok "locale-only open PR overlap is allowed" || bad "locale PR (rc=$rc, $out)"
+
+echo '[]' >"$FAKE/prs.json"
+for code in web/src/a.ts web/src/b.tsx changelog.d/1-x.md "$L/en/other.json"; do
+  printf 'x\n\n## Allowed files\n- %s/en/translation.json\n- %s\n' "$L" "$code" >"$FAKE/issue-74.md"
+  jq -n --arg b "## Allowed files
+- $L/en/translation.json
+- $code" '[{number: 75, body: $b}]' >"$FAKE/inflight.json"
+  run 74
+  [ "$rc" -eq 1 ] && grep -qF "overlap: $code" <<<"$out" && ok "a shared $code still overlaps beside a locale file" || bad "code overlap $code (rc=$rc, $out)"
+done
 unset FLEET_WATCH_CONFIG
 
 # literal <issue> placeholder in changelog fragment does not overlap (#2126)
@@ -163,9 +194,9 @@ if [ "$rc" -eq 0 ] && ! grep -qF "changelog.d/<issue>" <<<"$out"; then ok "in-pr
 
 # stale in-progress labels with --live-issues (#2453)
 echo '[]' >"$FAKE/prs.json"
-printf 'x\n\n## Allowed files\n- locales/en/translation.json\n' >"$FAKE/issue-60.md"
-jq -n '[{number: 61, body: "## Allowed files\n- locales/en/translation.json\n", labels: [{name: "status:進行中"}]},
-        {number: 62, body: "## Allowed files\n- locales/en/translation.json\n", labels: [{name: "tracking"}, {name: "status:進行中"}]}]' >"$FAKE/inflight.json"
+printf 'x\n\n## Allowed files\n- i18n/en/translation.json\n' >"$FAKE/issue-60.md"
+jq -n '[{number: 61, body: "## Allowed files\n- i18n/en/translation.json\n", labels: [{name: "status:進行中"}]},
+        {number: 62, body: "## Allowed files\n- i18n/en/translation.json\n", labels: [{name: "tracking"}, {name: "status:進行中"}]}]' >"$FAKE/inflight.json"
 run --live-issues 61 60
 if [ "$rc" -eq 1 ] && grep -qF "#61" <<<"$out" && grep -qF "skipped tracking epic: #62" <<<"$out"; then ok "a live worker still blocks; a tracking epic is skipped"; else bad "live blocks (rc=$rc, $out)"; fi
 
@@ -178,7 +209,7 @@ if [ "$rc" -eq 0 ] && grep -qF "skipped stale in-progress: #61" <<<"$out"; then 
 run 60
 [ "$rc" -eq 1 ] && ok "no --live-issues keeps every in-progress issue blocking" || bad "fallback (rc=$rc, $out)"
 
-jq -n '[{number: 63, body: "x", files: [{path: "locales/en/translation.json"}]}]' >"$FAKE/prs.json"
+jq -n '[{number: 63, body: "x", files: [{path: "i18n/en/translation.json"}]}]' >"$FAKE/prs.json"
 run --live-issues "" 60
 if [ "$rc" -eq 1 ] && grep -qF "PR #63" <<<"$out"; then ok "an open PR overlap blocks even with zero live workers"; else bad "PR still blocks (rc=$rc, $out)"; fi
 

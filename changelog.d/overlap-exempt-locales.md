@@ -1,0 +1,1 @@
+- `check-issue-overlap.sh` no longer counts `locales/*/translation.json` as an overlap, so issues that share only locale files can run at the same time (#2521).
