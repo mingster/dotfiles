@@ -9637,9 +9637,14 @@ def pr_touches_no_package(pr_row, root):
     return True
 
 
-def pr_touches_native(pr_row):
-    """True when any changed file sits under ios/ or android/ (#2139, #2310): its verifier needs a booted simulator or emulator."""
-    return any(path.startswith(('ios/', 'android/')) for path in pr_file_paths(pr_row))
+def pr_touches_ios(pr_row):
+    """True when any changed file sits under ios/ (#2139): its verifier needs a booted simulator."""
+    return any(path.startswith('ios/') for path in pr_file_paths(pr_row))
+
+
+def pr_touches_android(pr_row):
+    """True when any changed file sits under android/ (#2512): its verifier needs an Android device or emulator."""
+    return any(path.startswith('android/') for path in pr_file_paths(pr_row))
 
 
 _APP_DIR_RE = re.compile(r'(?:^|/)src/app/')
@@ -9811,8 +9816,10 @@ def build_babysit_spec(repo, pr_row, kind, builder, root, verdict_tag='', standi
     head = pr_row.get('headRefOid') or ''
     verify = checks_local_verify_text(root, 'bash script/checks-local.sh')
     setup_line = '\nSetup: none' if pr_touches_no_package(pr_row, root) else ''
-    if kind == 'verifier' and pr_touches_native(pr_row):
+    if kind == 'verifier' and pr_touches_ios(pr_row):
         setup_line += '\nSimulator: yes'  # worker-placement.py holds this start for an ios_hosts host (#2139)
+    if kind == 'verifier' and pr_touches_android(pr_row):
+        setup_line += '\nAndroid: yes'  # worker-placement.py holds this start for an android_hosts host (#2512)
     # Without this line every verifier needs a browser_hosts host. A standing verifier takes later PRs, so it keeps that rule.
     if kind == 'verifier' and not standing and not pr_needs_browser(repo, pr_row):
         setup_line += '\nBrowser: no'

@@ -620,6 +620,33 @@ ec=0; out=$(ios_check "$tmp/ios.json" host-light) || ec=$?
 [ "$ec" = 1 ] && grep -Fq 'not an ios_hosts host' <<<"$out" || fail "check-host --on a light-only host must refuse (ec=$ec): $out"
 ios_check "$tmp/ios.json" host-ios >/dev/null || fail "check-host --on the ios host must pass"
 
+# #2512: an Android brief (`Android: yes`) lands only on an android_hosts host, never on ios_hosts. No key holds it.
+ios_cfg '"light_only_hosts": ["host-light"], "ios_hosts": ["Host-Ios"], "android_hosts": ["Host-Other"],' "$tmp/android.json"
+ios_cfg '"light_only_hosts": ["host-light"], "ios_hosts": ["Host-Ios"],' "$tmp/android-nokey.json"
+ios_cfg '"light_only_hosts": ["host-light"], "ios_hosts": ["Host-Ios"], "android_hosts": [],' "$tmp/android-empty.json"
+printf 'Worker role: fullstack-dev\nRefs o/r#1\nAndroid: yes\n\nVerify an Android only PR.\n' >"$tmp/android-brief.md"
+android_pick() { # <config>
+  FLEET_LOAD_SCRIPT="$tmp/load-ios-free.sh" FLEET_WATCH_CONFIG="$1" python3 "$py" pick --spec "$tmp/android-brief.md" --json
+}
+out=$(android_pick "$tmp/android.json" 2>/dev/null) || fail "an Android brief must place on the android host: $out"
+[ "$(jq -r '.host' <<<"$out")" = host-other ] || fail "an Android brief places only on the android host, not ios: $out"
+ec=0; out=$(android_pick "$tmp/android-nokey.json" 2>/dev/null) || ec=$?
+[ "$ec" = 1 ] && grep -Fq 'no android_hosts key' <<<"$out" && ! grep -Fq 'ios_hosts' <<<"$out" \
+  || fail "an Android brief with no android_hosts key is held naming android_hosts, never ios_hosts (ec=$ec): $out"
+ec=0; out=$(android_pick "$tmp/android-empty.json" 2>/dev/null) || ec=$?
+[ "$ec" = 1 ] && grep -Fq 'android_hosts' <<<"$out" || fail "an Android brief with an empty android_hosts is held (ec=$ec): $out"
+android_check() { # <config> <host>
+  FLEET_LOAD_SCRIPT="$tmp/load-ios-free.sh" FLEET_WATCH_CONFIG="$1" python3 "$py" check-host --host "$2" --spec "$tmp/android-brief.md" 2>/dev/null
+}
+ec=0; out=$(android_check "$tmp/android.json" host-ios) || ec=$?
+[ "$ec" = 1 ] && grep -Fq 'not an android_hosts host' <<<"$out" || fail "check-host --on an ios host for an Android brief must refuse (ec=$ec): $out"
+android_check "$tmp/android.json" host-other >/dev/null || fail "check-host --on the android host must pass"
+ec=0; android_check "$tmp/android-nokey.json" host-other >/dev/null 2>&1 || ec=$?
+[ "$ec" = 1 ] || fail "check-host --on with no android_hosts key must refuse (ec=$ec)"
+# An iOS brief keeps its own host even when android_hosts is set.
+out=$(ios_pick "$tmp/load-ios-free.sh" "$tmp/android.json" "$tmp/ios-brief.md" 2>/dev/null) || fail "an iOS brief must place on the ios host with android_hosts set: $out"
+[ "$(jq -r '.host' <<<"$out")" = host-ios ] || fail "an iOS brief must stay on the ios host: $out"
+
 # The local host competes on the same keys as a remote host: an idle local host beats a busy remote one.
 cat >"$tmp/load-local-idle.sh" <<'EOS'
 #!/usr/bin/env bash
