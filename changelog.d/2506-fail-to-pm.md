@@ -1,0 +1,1 @@
+fleet-watch starts one architect-pm on the first Review or Verdict FAIL at a PR head, with a brief from `templates/agent-team/docs/agents/fail-to-pm-brief.md`. It skips a `Class: mechanical` or paperwork only FAIL, a third failed head, a PR labeled needs-redesign and a PR that closes no issue. A refused start keeps the `FAIL: send to architect-pm` line with the reason.
