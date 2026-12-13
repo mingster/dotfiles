@@ -1995,7 +1995,8 @@ echo "0 end $BUN_LABEL $$" >>"$BUN_EVENTS"
             self.assertFalse(module.full_suite(argv), argv)
         for argv in [['bash', '-c', 'FOO=1 env BUN=/opt/homebrew/bin/bun bun run test'],
                      ['bash', '-c', 'env -i -u HOME --unset=PATH X=1 bun test'], ['bash', '-c', 'command -p bun test'],
-                     ['bash', '-c', 'exec nohup time -p nice -n 5 bun run test'], ['nohup', 'bun', 'test']]:
+                     ['bash', '-c', 'exec nohup time -p nice -n 5 bun run test'], ['nohup', 'bun', 'test'],
+                     ['bash', '-c', "echo $'it\\'s'\ncd web && bun run test"]]:
             self.assertTrue(module.full_suite(argv), argv)
 
     def test_echoing_bun_test_takes_no_suite_lock(self):

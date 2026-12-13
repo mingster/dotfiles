@@ -318,7 +318,7 @@ class ForcedHostOverload(unittest.TestCase):
         self.assertIn('least loaded host: host-c', wp.format_check_line(res))
 
     def test_a_failed_second_sensor_read_keeps_the_mark(self):
-        # Every host over: the least loaded host needs one more sensor read. Its failure must not drop over_double.
+        # The least loaded host takes one more sensor read. Its failure must not drop over_double.
         import os
         from unittest import mock
 

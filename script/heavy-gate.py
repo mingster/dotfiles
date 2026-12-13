@@ -1238,7 +1238,7 @@ def full_suite(command):
     try:
         return any(bun_full_suite(segment) for segment in script_segments(script))
     except ValueError:
-        return any(bun_full_suite(line.split()) for line in script.splitlines())
+        return any(bun_full_suite(part.split()) for part in re.split(r'[\n;&|()]', script))
 
 
 def strip_comments(script):
