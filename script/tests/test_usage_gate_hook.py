@@ -417,5 +417,57 @@ class Hook(unittest.TestCase):
             self.assertIn("manual recovery", f.read())
 
 
+class WorkerCeilingCache2515(unittest.TestCase):
+    """#2515: a 30 s cached allow never lets a worker start past the Antigravity worker ceiling."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        spec = importlib.util.spec_from_file_location("hook2515", HOOK)
+        self.hook = importlib.util.module_from_spec(spec)
+        with mock.patch("sys.stdin", io.StringIO('{"tool_name":"Read"}')), mock.patch("sys.exit"):
+            spec.loader.exec_module(self.hook)
+
+    def start(self, title, verdict):
+        """Run the hook on one Antigravity worker start; the gate check answers with verdict."""
+        checks = []
+
+        def gate(argv, **kwargs):
+            if argv[2] == "link":
+                return mock.Mock(returncode=0)
+            checks.append(argv[3:])
+            return mock.Mock(returncode=0 if verdict == "allowed" else 3, stdout=json.dumps(
+                {"verdict": verdict, "weekly_used": 92, "ceiling": 90, "blocked_until_local": "soon"}))
+
+        command = ("orca orchestration worker-start --agent antigravity --model gemini-4-neon-high "
+                   f"--task-title '{title}' --spec brief")
+        data = {"tool_name": "Bash", "tool_input": {"command": command}}
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(data))), \
+                mock.patch.dict(os.environ, {"USAGE_GATE_STATE": self.tmp.name}), \
+                mock.patch.object(self.hook.subprocess, "run", side_effect=gate), \
+                mock.patch.object(self.hook, "routing", return_value=None), \
+                mock.patch.object(self.hook, "coordinator_overflow", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.hook.main()
+        return out.getvalue(), checks
+
+    def test_worker_start_after_a_fresh_allow_still_runs_the_gate(self):
+        # An elon allow at 94%, or a worker allow at 89% before a new worker added reserve, is fresh for 30 s.
+        out, checks = self.start("#7|elon", "allowed")
+        self.assertEqual(out, "")
+        self.assertEqual(checks, [["--provider", "antigravity", "--model", "gemini-4-neon-high", "--role", "elon"]])
+        out, checks = self.start("#8|fullstack-dev", "blocked")
+        self.assertIn("Usage gate blocked antigravity", out)
+        self.assertEqual(checks, [["--provider", "antigravity", "--model", "gemini-4-neon-high",
+                                   "--role", "fullstack-dev"]])
+
+    def test_a_claude_allow_is_still_cached_and_an_antigravity_allow_is_not(self):
+        with mock.patch.dict(os.environ, {"USAGE_GATE_STATE": self.tmp.name}):
+            self.hook.remember_allow("claude", None, {"verdict": "allowed"})
+            self.assertIsNotNone(self.hook.cached_allow("claude", None))
+            self.hook.remember_allow("antigravity", "gemini-4-neon-high", {"verdict": "allowed"})
+            self.assertIsNone(self.hook.cached_allow("antigravity", "gemini-4-neon-high"))
+
+
 if __name__ == "__main__":
     unittest.main()

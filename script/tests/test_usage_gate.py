@@ -1923,7 +1923,8 @@ class Ceilings987(unittest.TestCase):
     """Owner decision 3 (#987): one committed config, per provider ceilings."""
 
     def test_config_holds_the_owner_ceilings(self):
-        self.assertEqual([ug.ceiling_for(p) for p in ("claude", "cursor", "antigravity")], [99, 100, 95])
+        self.assertEqual([ug.ceiling_for(p, "elon") for p in ("claude", "cursor", "antigravity")], [99, 100, 95])
+        self.assertEqual([ug.ceiling_for(p) for p in ("claude", "cursor", "antigravity")], [99, 100, 90])  # #2515
         with open(os.path.join(HERE, "..", "usage-gate.config.json")) as f:
             self.assertEqual(json.load(f)["ceilings"], {"claude": 99, "cursor": 100, "antigravity": 95})
 
@@ -3302,3 +3303,81 @@ class GrokBlockReason2335(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkerCeiling2515(unittest.TestCase):
+    """Owner 2026-12-13 (#2515): worker Antigravity starts stop at 90% weekly; elon keeps 95."""
+
+    NEON = "gemini-4-neon-high"
+
+    def check(self, pct, role=None, workers=()):
+        pools = {"gemini-pro": {"pct": pct, "resets_at": FUT, "observed_at": NOW}}
+        args = ["check", "--provider", "antigravity", "--model", self.NEON] + (["--role", role] if role else [])
+        with mock.patch.dict(ug.READERS, {"antigravity": lambda: pools}), \
+                mock.patch.object(ug, "live_workers", return_value=list(workers)), \
+                mock.patch.object(ug.time, "time", return_value=NOW), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            status = ug.main(args)
+        return status, json.loads(out.getvalue())
+
+    def pick(self, role, pct, workers=()):
+        pools = {"gemini-pro": {"pct": pct, "resets_at": FUT, "observed_at": NOW}}
+        with mock.patch.dict(ug.READERS, {"antigravity": lambda: pools}), \
+                mock.patch.object(ug, "live_workers", return_value=list(workers)), \
+                mock.patch.object(ug, "role_chain", return_value=(
+                    [{"provider": "antigravity", "model": self.NEON}], False)), \
+                mock.patch.object(ug, "is_builder_role", return_value=False), \
+                mock.patch.object(ug.time, "time", return_value=NOW), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return ug.pick(role, None, None, None, None)["selected"]
+
+    def test_config_holds_the_worker_ceiling_beside_the_ceiling(self):
+        config = ug.load_config()
+        self.assertEqual(config["worker_ceilings"], {"antigravity": 90})
+        self.assertEqual(config["ceilings"]["antigravity"], 95)
+
+    def test_workers_are_allowed_under_90_and_blocked_from_90(self):
+        for role in (None, "fullstack-dev", "qa-sdet"):
+            with self.subTest(role=role):
+                status, row = self.check(89, role)
+                self.assertEqual((status, row["verdict"], row["ceiling"]), (0, "allowed", 90.0))
+                status, row = self.check(90, role)
+                self.assertEqual((status, row["verdict"], row["reason"]), (3, "blocked", "pool ceiling"))
+
+    def test_one_live_worker_reserve_blocks_a_worker_at_89(self):
+        status, row = self.check(89, "fullstack-dev", workers=[{"agent": "antigravity", "model": "gemini-3.8-flash"}])
+        self.assertEqual((status, row["verdict"], row["reserve"]), (3, "blocked", 1.0))
+
+    def test_elon_keeps_the_95_ceiling(self):
+        for pct in (90, 94):
+            with self.subTest(pct=pct):
+                status, row = self.check(pct, "elon")
+                self.assertEqual((status, row["verdict"], row["ceiling"]), (0, "allowed", 95.0))
+        self.assertEqual(self.check(95, "elon")[0], 3)
+
+    def test_pick_gives_elon_antigravity_and_queues_a_worker_between_90_and_95(self):
+        self.assertEqual(self.pick("release-manager", 89)["provider"], "antigravity")
+        for pct in (90, 94):
+            with self.subTest(pct=pct):
+                self.assertEqual(self.pick("elon", pct)["model"], self.NEON)
+                self.assertIsNone(self.pick("release-manager", pct))
+        self.assertIsNone(self.pick("release-manager", 89, workers=[{"agent": "antigravity", "model": "x"}]))
+
+    def test_pick_keeps_95_for_elon_when_a_tier_renames_the_preset(self):
+        seen = []
+        with mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": BuilderCursorRoute.PRESETS,
+                                          "USAGE_GATE_PROJECT_PRESETS": ""}), \
+                mock.patch.object(ug, "run", side_effect=lambda p, *a, **k: seen.append(k.get("role")) or {
+                "provider": p, "verdict": "allowed", "ceiling": 95, "weekly_used": 10, "reserve": 0}), \
+                mock.patch.object(ug, "antigravity_models", return_value=None), \
+                contextlib.redirect_stderr(io.StringIO()):
+            ug.pick("elon", None, None, None, None, tier="strong")
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {"elon"})
+
+    def test_an_explicit_ceiling_still_overrides_both(self):
+        pools = {"gemini-pro": {"pct": 92, "resets_at": FUT, "observed_at": NOW}}
+        with mock.patch.dict(ug.READERS, {"antigravity": lambda: pools}), \
+                mock.patch.object(ug, "live_workers", return_value=[]):
+            self.assertEqual(ug.run("antigravity", None, 95, now=NOW, model=self.NEON, role="fullstack-dev")["verdict"],
+                             "allowed")
