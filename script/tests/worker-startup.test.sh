@@ -1599,6 +1599,32 @@ forced_start "$tmp/load-forced-ok.sh" host-overflow
 forced_start "$tmp/load-forced-hot.sh" host-overflow --force-host "owner asked for this host"
 [ "$forced_ec" = 0 ] && ok || bad "--force-host passes over the limit ($forced_ec) $(cat "$tmp/forced.err")"
 grep -q 'force-host: owner asked for this host' "$tmp/forced.err" && ok || bad "--force-host logs the reason ($(cat "$tmp/forced.err"))"
+# #2505: over twice its limit (load 20 on limit 8), --force-host alone is refused naming the least loaded host.
+cat >"$tmp/load-forced-melt.sh" <<'EOS'
+#!/usr/bin/env bash
+printf 'host-primary cores=8 load=1.0 1.0 1.0\n'
+printf 'host-overflow cores=8 load=20.0 20.0 20.0\n'
+EOS
+chmod +x "$tmp/load-forced-melt.sh"
+: >"$tmp/orca-forced.log"
+forced_start "$tmp/load-forced-melt.sh" host-overflow --force-host "owner asked for this host"
+[ "$forced_ec" = 4 ] && ok || bad "--force-host over twice the limit exits 4 ($forced_ec) $(cat "$tmp/forced.err")"
+grep -q 'host-primary' "$tmp/forced.err" && ok || bad "2x refusal names the least loaded host ($(cat "$tmp/forced.err"))"
+grep -q -- '--owner-named-host' "$tmp/forced.err" && ok || bad "2x refusal hints --owner-named-host ($(cat "$tmp/forced.err"))"
+grep -q 'orchestration worker-start' "$tmp/orca-forced.log" && bad "2x refused start must not reach worker-start" || ok
+forced_start "$tmp/load-forced-melt.sh" host-overflow --force-host "owner asked" --owner-named-host "owner named this host in chat"
+[ "$forced_ec" = 0 ] && ok || bad "--owner-named-host lifts the 2x refusal ($forced_ec) $(cat "$tmp/forced.err")"
+grep -q 'owner-named-host: owner named this host in chat' "$tmp/forced.err" && ok || bad "--owner-named-host logs the reason ($(cat "$tmp/forced.err"))"
+# Review FAIL: --owner-named-host is not a general force reason. Alone it lifts neither a plain over limit refusal
+# nor the over twice one (that still needs --force-host for the load refusal under it).
+forced_start "$tmp/load-forced-hot.sh" host-overflow --owner-named-host "owner named this host in chat"
+[ "$forced_ec" = 4 ] && ok || bad "--owner-named-host alone does not lift a plain over limit refusal ($forced_ec) $(cat "$tmp/forced.err")"
+forced_start "$tmp/load-forced-melt.sh" host-overflow --owner-named-host "owner named this host in chat"
+[ "$forced_ec" = 4 ] && ok || bad "--owner-named-host without --force-host stays refused ($forced_ec) $(cat "$tmp/forced.err")"
+forced_start "$tmp/load-forced-melt.sh" host-overflow --owner-named-host ""
+[ "$forced_ec" = 2 ] && ok || bad "--owner-named-host with an empty reason exits 2 ($forced_ec) $(cat "$tmp/forced.err")"
+forced_start "$tmp/load-forced-melt.sh" host-overflow --owner-named-host
+[ "$forced_ec" = 2 ] && ok || bad "--owner-named-host with no value exits 2 ($forced_ec) $(cat "$tmp/forced.err")"
 
 # #1756: a release-manager or qa-sdet --on a host outside browser_hosts exits 4 naming browser_hosts; --force-host overrides.
 jq '. + {browser_hosts: ["host-primary"]}' "$tmp/fleet-placement.json" >"$tmp/fleet-placement-browser.json"
@@ -1610,6 +1636,9 @@ for bh_title in '#1|release-manager' '#1|qa-sdet'; do
   grep -q 'orchestration worker-start' "$tmp/orca-forced.log" && bad "$bh_title refused start must not reach worker-start" || ok
   forced_title=$bh_title forced_cfg="$tmp/fleet-placement-browser.json" forced_start "$tmp/load-forced-ok.sh" host-overflow --force-host "browser installed by hand"
   [ "$forced_ec" = 0 ] && ok || bad "$bh_title --force-host overrides browser_hosts ($forced_ec) $(cat "$tmp/forced.err")"
+  # Review FAIL: --owner-named-host lifts only the over twice mark, never a browser_hosts refusal.
+  forced_title=$bh_title forced_cfg="$tmp/fleet-placement-browser.json" forced_start "$tmp/load-forced-ok.sh" host-overflow --owner-named-host "owner named it"
+  [ "$forced_ec" = 4 ] && ok || bad "$bh_title --owner-named-host alone does not lift browser_hosts ($forced_ec) $(cat "$tmp/forced.err")"
   # No browser_hosts key: unchanged.
   forced_title=$bh_title forced_start "$tmp/load-forced-ok.sh" host-overflow
   [ "$forced_ec" = 0 ] && ok || bad "$bh_title with no browser_hosts key is unchanged ($forced_ec) $(cat "$tmp/forced.err")"
