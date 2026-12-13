@@ -1923,6 +1923,213 @@ exec /bin/ps "$@"
         self.assertTrue((self.state/'jobs'/'broken').exists())
 
 
+class FullSuiteLockTests(unittest.TestCase):
+    """#2505: one full test suite per host. A second `bun run test` or `bun test` with no file waits for the first."""
+    setUp = GateTests.setUp
+    stop = GateTests.stop
+    config = GateTests.config
+    wait_for = GateTests.wait_for
+    events = GateTests.events
+    finish = GateTests.finish
+    started = GateTests.started
+
+    def bun(self, label, *args, hold=False, nest=False, measure=True):
+        bindir = self.root/'bin'
+        bindir.mkdir(exist_ok=True)
+        fake = bindir/'bun'
+        if not fake.exists():
+            fake.write_text('''#!/usr/bin/env bash
+echo "0 start $BUN_LABEL $$" >>"$BUN_EVENTS"
+if [ -n "${BUN_HOLD:-}" ]; then while [ ! -e "$BUN_HOLD" ]; do sleep 0.02; done; fi
+if [ -n "${BUN_NEST:-}" ]; then
+  BUN_NEST="${BUN_NEST#1}" BUN_HOLD= BUN_LABEL="$BUN_LABEL-inner" bash "$BUN_GATE" -- bun run test || exit 9
+fi
+echo "0 end $BUN_LABEL $$" >>"$BUN_EVENTS"
+''')
+            fake.chmod(0o755)
+        env = dict(self.env, PATH=f'{bindir}:{os.environ["PATH"]}', BUN_LABEL=label, BUN_EVENTS=str(self.root/'events'),
+                   BUN_GATE=str(scripts/'heavy-gate.sh'), BUN_HOLD=str(self.root/f'release-{label}') if hold else '',
+                   BUN_NEST='1' * int(nest))
+        admission = ['--measure'] if measure else ['--weight', '1']
+        p = subprocess.Popen(['bash', str(scripts/'heavy-gate.sh'), *admission, '--', 'bun', *args],
+                             env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.processes.append(p)
+        return p
+
+    def release(self, label):
+        (self.root/f'release-{label}').write_text('go')
+
+    def test_full_suite_detection(self):
+        full = [['bun', 'run', 'test'], ['bun', 'test'], ['bun', 'test', '--parallel'],
+                ['bun', 'run', 'test', '--', '--parallel'], ['/opt/bin/bun', 'test', '--timeout', '5000'],
+                ['bash', '-c', 'cd app && bun run test'], ['bun', 'test', '-t', 'checkout'],
+                ['bun', 'test', '-t', 'checkout flow'], ['bash', '-c', 'cd web && bun run test 2>&1 | tail -20'],
+                ['bash', '-c', 'bun test --parallel >/tmp/out.log'], ['bash', '-lc', 'bun run test > /tmp/out.log'],
+                ['env', 'CI=1', '/bin/bash', '-c', 'bun test 2>/dev/null'], ['zsh', '-c', 'bun test >>log <in'],
+                ['bash', '-euo', 'pipefail', '-c', 'bun run test | tee out'], ['bash', '--login', '-c', 'bun test'],
+                ['bash', '-c', 'cd web\nbun run test\necho done'], ['bash', '-c', 'bun run test|tail -20'],
+                ['bash', '-c', 'cd web&&bun run test'], ['bun', '--cwd', 'web', 'test'],
+                ['bun', 'run', '--cwd', 'web', 'test'], ['env', 'BUN=/opt/homebrew/bin/bun', 'bun', 'run', 'test'],
+                ['bash', '-c', 'BUN=/usr/local/bin/bun bun run test'],
+                ['bash', '-c', 'bun run test # log\necho done'], ['bash', '-c', 'echo "a # b"\nbun run test'],
+                ['bash', '-c', "echo 'x # y'; bun run test"], ['bash', '-c', '# setup\nbun test'],
+                ['bash', '--rcfile', './rc', '-c', 'bun run test'], ['bash', '--init-file', './rc', '--norc', '-c', 'bun test']]
+        targeted = [['bun', 'test', 'src/a.test.ts'], ['bun', 'test', '--parallel', 'src/lib'],
+                    ['bun', 'run', 'test', 'src/a.test.ts'], ['bun', 'run', 'test:e2e'], ['bun', 'run', 'build'],
+                    ['bunx', 'playwright', 'test'], ['bash', '-c', 'bun test src/a.test.ts'], ['true'],
+                    ['gh', 'pr', 'comment', '--body', 'ran bun run test'], ['echo', 'bun test'],
+                    ['bash', '-c', 'bun test src/a.test.ts 2>&1 | tail -20'],
+                    ['bash', '-c', 'cd web\nbun test src/a.test.ts'], ['bun', '--cwd', 'web', 'test', 'src/a.test.ts'],
+                    ['bash', '-c', '# bun run test\necho done'], ['bash', '-c', 'echo "bun run test # x"'],
+                    ['bash', '-c', 'bun test src/a.test.ts # all\necho done']]
+        for argv in full:
+            self.assertTrue(module.full_suite(argv), argv)
+        for argv in targeted:
+            self.assertFalse(module.full_suite(argv), argv)
+
+    def test_bun_counts_only_in_command_position(self):
+        # Review FAIL: any `bun` word in a segment matched, so `echo bun test; sleep 600` held the lock for 10 minutes.
+        for argv in [['bash', '-c', 'echo bun test; sleep 600'], ['bash', '-c', 'echo bun run test'],
+                     ['bash', '-c', 'printf "%s" bun test'], ['bash', '-c', 'grep bun test'],
+                     ['env', 'echo', 'bun', 'test'], ['bash', '-c', 'nice -n 5 echo bun test']]:
+            self.assertFalse(module.full_suite(argv), argv)
+        for argv in [['bash', '-c', 'FOO=1 env BUN=/opt/homebrew/bin/bun bun run test'],
+                     ['bash', '-c', 'env -i -u HOME --unset=PATH X=1 bun test'], ['bash', '-c', 'command -p bun test'],
+                     ['bash', '-c', 'exec nohup time -p nice -n 5 bun run test'], ['nohup', 'bun', 'test']]:
+            self.assertTrue(module.full_suite(argv), argv)
+
+    def test_echoing_bun_test_takes_no_suite_lock(self):
+        self.config(3)
+        lock = self.root/'.cache/heavy-gate'/'full-suite.lock'
+        for script in ['echo bun test; sleep 0.1', 'echo bun run test']:
+            p = subprocess.Popen(['bash', str(scripts/'heavy-gate.sh'), '--weight', '1', '--', 'bash', '-c', script],
+                                 env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.processes.append(p)
+            self.finish(p)
+            self.assertFalse(lock.exists(), script)
+        bindir = self.root/'bin'
+        bindir.mkdir(exist_ok=True)
+        (bindir/'bun').write_text('#!/usr/bin/env bash\necho "${HEAVY_GATE_FULL_SUITE_FD:-none}" >"$BUN_SEEN"\n')
+        (bindir/'bun').chmod(0o755)
+        env = dict(self.env, PATH=f'{bindir}:{os.environ["PATH"]}', BUN_SEEN=str(self.root/'seen'))
+        p = subprocess.Popen(['bash', str(scripts/'heavy-gate.sh'), '--weight', '1', '--', 'bash', '-c',
+                              'FOO=1 env BUN=/opt/homebrew/bin/bun bun run test'],
+                             env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.processes.append(p)
+        self.finish(p)
+        self.assertTrue(lock.exists())
+        self.assertNotEqual((self.root/'seen').read_text().strip(), 'none')
+
+    def test_second_full_suite_waits_for_the_first(self):
+        self.config(3)
+        first = self.bun('first', 'run', 'test', hold=True)
+        self.wait_for(lambda: self.started('first'))
+        second = self.bun('second', 'test', '--parallel', measure=False)
+        time.sleep(0.6)
+        self.assertFalse(self.started('second'), self.events())
+        self.release('first')
+        self.finish(first)
+        _, err = self.finish(second)
+        self.assertIn('full test suite', err)
+        lines = [e.split()[1:3] for e in self.events()]
+        self.assertLess(lines.index(['end', 'first']), lines.index(['start', 'second']))
+
+    def test_targeted_file_runs_while_a_full_suite_holds_the_lock(self):
+        self.config(3)
+        full = self.bun('full', 'run', 'test', hold=True)
+        self.wait_for(lambda: self.started('full'))
+        self.finish(self.bun('file', 'test', 'src/a.test.ts'))
+        self.assertFalse(any(e.split()[1:3] == ['end', 'full'] for e in self.events()))
+        self.release('full')
+        self.finish(full)
+
+    def test_a_dead_owner_record_does_not_block(self):
+        self.config(3)
+        root = self.root/'.cache/heavy-gate'
+        root.mkdir(parents=True, exist_ok=True)
+        (root/'full-suite.lock').write_text('999999\n')
+        self.finish(self.bun('after-dead', 'run', 'test'))
+        self.assertTrue(self.started('after-dead'))
+
+    def test_the_lock_stays_held_while_the_suite_outlives_its_gate(self):
+        self.config(3)
+        first = self.bun('first', 'run', 'test', hold=True)
+        self.wait_for(lambda: self.started('first'))
+        os.kill(first.pid, signal.SIGKILL)
+        first.wait(timeout=8)  # its pipes stay open in the surviving suite
+        second = self.bun('second', 'run', 'test')
+        time.sleep(0.6)
+        self.assertFalse(self.started('second'), self.events())
+        self.release('first')
+        self.finish(second)
+        lines = [e.split()[1:3] for e in self.events()]
+        self.assertLess(lines.index(['end', 'first']), lines.index(['start', 'second']))
+
+    def test_a_slot_holder_running_a_nested_full_suite_does_not_deadlock(self):
+        # Review FAIL: the suite lock was taken before slot admission, so a full suite waiting for the only slot
+        # held the lock that the slot holder's nested full suite needed.
+        self.config(1)
+        verify = self.root/'verify.sh'
+        verify.write_text('while [ ! -e "$BUN_HOLD" ]; do sleep 0.02; done\n'
+                          'BUN_HOLD= BUN_LABEL=nested bash "$BUN_GATE" -- bun run test\n')
+        env = dict(self.env, PATH=f'{self.root/"bin"}:{os.environ["PATH"]}', BUN_EVENTS=str(self.root/'events'),
+                   BUN_GATE=str(scripts/'heavy-gate.sh'), BUN_HOLD=str(self.root/'release-outer'), BUN_LABEL='x')
+        self.finish(self.bun('warm', 'test', 'src/a.test.ts'))  # writes the fake bun
+        outer = subprocess.Popen(['bash', str(scripts/'heavy-gate.sh'), '--weight', '1', '--', 'bash', str(verify)],
+                                 env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.processes.append(outer)
+        time.sleep(0.6)
+        waiting = self.bun('waiting', 'run', 'test', measure=False)
+        time.sleep(0.6)
+        self.release('outer')
+        self.finish(outer)
+        self.assertTrue(self.started('nested'), self.events())
+        self.finish(waiting)
+        self.assertTrue(self.started('waiting'))
+
+    def test_a_comment_before_a_newline_does_not_hide_the_full_suite(self):
+        # Review FAIL: shlex swallowed the newline after `# log`, so `echo done` became a test file argument.
+        self.config(3)
+        first = self.bun('first', 'run', 'test', hold=True)
+        self.wait_for(lambda: self.started('first'))
+        second = subprocess.Popen(['bash', str(scripts/'heavy-gate.sh'), '--measure', '--', 'bash', '-c',
+                                   'BUN_LABEL=second bun run test # log\necho done'],
+                                  env=dict(self.env, PATH=f'{self.root/"bin"}:{os.environ["PATH"]}',
+                                           BUN_EVENTS=str(self.root/'events'), BUN_HOLD='', BUN_NEST=''),
+                                  text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.processes.append(second)
+        time.sleep(0.6)
+        self.assertFalse(self.started('second'), self.events())
+        self.release('first')
+        self.finish(first)
+        self.finish(second)
+        lines = [e.split()[1:3] for e in self.events()]
+        self.assertLess(lines.index(['end', 'first']), lines.index(['start', 'second']))
+
+    def test_a_nested_full_suite_under_a_killed_gate_does_not_deadlock(self):
+        # Review FAIL: the outer gate pid was SIGKILLed while its suite lived on holding the inherited lock fd,
+        # so the suite's nested full suite gate waited forever on its own ancestor's lock.
+        self.config(3)
+        outer = self.bun('outer', 'run', 'test', hold=True, nest=2)
+        self.wait_for(lambda: self.started('outer'))
+        os.kill(outer.pid, signal.SIGKILL)
+        outer.wait(timeout=8)
+        other = self.bun('other', 'run', 'test')
+        time.sleep(0.6)
+        self.assertFalse(self.started('other'), self.events())
+        self.release('outer')
+        self.wait_for(lambda: any(e.split()[1:3] == ['end', 'outer'] for e in self.events()))
+        self.assertTrue(self.started('outer-inner-inner'), self.events())
+        self.finish(other)
+        lines = [e.split()[1:3] for e in self.events()]
+        self.assertLess(lines.index(['end', 'outer']), lines.index(['start', 'other']))
+
+    def test_a_nested_full_suite_does_not_wait_on_its_own_parent(self):
+        self.config(3)
+        self.finish(self.bun('outer', 'run', 'test', nest=True))
+        self.assertTrue(self.started('outer-inner'))
+
+
 class CalibrationMathTests(unittest.TestCase):
     def readings(self, walls=(10, 14, 16), memory=(30, 60, 70)):
         return [dict(copies=n, wall_seconds=w, peak_memory_percent=m)
@@ -1949,6 +2156,7 @@ suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(Gat
                            unittest.defaultTestLoader.loadTestsFromTestCase(LightOnlyHostTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(SimulatorSlotTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(ReleaseTests),
+                           unittest.defaultTestLoader.loadTestsFromTestCase(FullSuiteLockTests),
                            unittest.defaultTestLoader.loadTestsFromTestCase(CalibrationMathTests)])
 if os.environ.get('HEAVY_GATE_TEST_FILTER'):
     names = os.environ['HEAVY_GATE_TEST_FILTER'].split(',')
