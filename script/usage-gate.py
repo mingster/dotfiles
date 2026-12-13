@@ -27,18 +27,18 @@ pick --bounded (task-fit routing, owner 2026-12-05, #2372): a bounded fullstack-
 when a Grok slot is free on a grok_hosts host, then Claude, then Antigravity. --sensitive and Strong units ignore it.
 pick --tier strong (size:L) is Claude Fable, Opus, then Antigravity gemini-4-neon-high, and wins over --sensitive.
 pick --tier medium (size:M) is Claude Opus, then Sonnet; --sensitive wins over it.
-pick --no-ui (same): a qa-sdet or reviewer pick for a PR with no UI file takes Copilot first when its gate allows,
-then the rest of the verifier order. Other roles ignore it.
+pick --no-ui (same): a qa-sdet or reviewer pick for a PR with no UI file takes Grok, then Copilot, first when
+their gates allow (owner 2026-12-13, #2539), then the rest of the verifier order. Other roles ignore it.
 The verifier of a PR (qa-sdet, reviewer) comes from VERIFIERS, one table of builder family to
 ordered verifier families (owner 2026-11-21, #1305; ADR 0003, qa-sdet only; owner 2026-11-28, #2051: the cold reviewer
-has the same order): a Claude builder gets Copilot (copilot.models), else
-Grok when a Grok slot is free, else Antigravity (#2439), else a different Claude model; an Antigravity builder
-gets Claude, then Grok only when Claude is blocked, then Copilot; a Grok builder gets Claude, then Copilot (owner 2026-12-02, #2300). A Grok verifier needs a free slot: no live grok worker, and the target host
-(pick --host, else any host) listed in grok_hosts of the fleet pull config when it has that key. Usage left
+has the same order): a Claude builder gets Grok when a Grok slot is free, else Copilot (copilot.models;
+Grok before Copilot owner 2026-12-13, #2539), else Antigravity (#2439), else a different Claude model; an Antigravity builder
+gets Claude, then Grok only when Claude is blocked, then Copilot; a Grok builder gets Claude, then Copilot (owner 2026-12-02, #2300). A Grok verifier needs a free slot: under GROK_MAX_LIVE live grok workers, and the
+target host (pick --host, else any host) listed in grok_hosts of the fleet pull config when it has that key. A Grok reviewer runs on this host, so it needs the grok CLI on PATH (#2539). Usage left
 is not compared. Strong roles other than qa-sdet never select Grok.
 A Grok "402 usage balance exhausted" reply, fed to `exhausted --agent grok`, blocks Grok for 1 hour (#2224).
-Grok has no usage API: check --provider grok allows a start only while no grok worker
-is live on this host (Orca worker state).
+Grok has no usage API: check --provider grok allows a start only while the host has fewer than
+GROK_MAX_LIVE (2) live grok workers (Orca worker state).
 A "pauses" entry in the config (provider, until YYYY-MM-DD, reason) makes check and pick
 treat that provider as blocked until the date.
 family --agent A --model M prints the model family from the one map ship.sh and
@@ -89,7 +89,7 @@ STRONG_NO_GROK = ("elon", "architect-pm", "secops-finops", "fullstack-dev-strong
 STRONG_TIER_ROLE = "fullstack-dev-strong"  # --tier strong walks this preset chain (#1396)
 SENSITIVE_ROLE = "fullstack-dev-sensitive"  # fullstack-dev --sensitive walks this preset chain, never Grok (#2509)
 GROK_MODEL = "grok-4.7"
-GROK_MAX_LIVE = 1  # Grok has no usage API: its gate is one live worker per host
+GROK_MAX_LIVE = 2  # Grok has no usage API: its gate is a live worker count per host (owner 2026-12-13, #2539)
 GROK_BLOCK_FILE = os.environ.get("USAGE_GATE_GROK_FILE", HOME + "/.claude/state/grok-exhausted.json")
 # Grok's out-of-balance reply: "402 Payment Required: usage balance exhausted". A bare 402 is not one.
 GROK_EXHAUSTED_RE = re.compile(r"\b402\b[^\n]{0,40}payment required|usage balance (?:is )?exhausted", re.I)
@@ -101,15 +101,15 @@ GROK_WEEKLY_MAX_LINE = 100
 GROK_WEEKLY_COOLDOWN = 7 * 86400  # the screen names no reset time, so the block covers a full week
 # Verifier table (#1305, ADR 0003): builder family -> verifier families, first allowed one wins.
 # A family not listed is never a verifier for that builder.
-# "gpt" is only ever Copilot (#2237). A Claude builder takes it first and gemini last, which keeps
-# Antigravity quota for the coordinator (#2439).
+# "gpt" is only ever Copilot (#2237). A Claude builder takes Grok, then Copilot, and gemini last, which keeps
+# Antigravity quota for the coordinator (#2439, Grok before Copilot: owner 2026-12-13, #2539).
 VERIFIERS = {
-    "claude": ("gpt", "grok", "gemini"),
+    "claude": ("grok", "gpt", "gemini"),
     "gemini": ("claude", "grok", "gpt"),
     "grok": ("claude", "gpt"),
 }
 # The cold reviewer (pr-review.sh) keeps its own table. Since 2026-11-28 (#2051) its Claude order matches VERIFIERS.
-REVIEWERS = {**VERIFIERS, "claude": ("gpt", "grok", "gemini")}
+REVIEWERS = {**VERIFIERS, "claude": ("grok", "gpt", "gemini")}
 
 
 def load_config():
@@ -1253,7 +1253,7 @@ def grok_result(host=None):
         return {**result, "verdict": "unknown", "reason": "cannot read Orca worker state"}
     result.update(verdict="allowed", running=len(live))
     if len(live) >= GROK_MAX_LIVE:
-        result.update(verdict="blocked", reason="one live grok worker per host")
+        result.update(verdict="blocked", reason=f"{GROK_MAX_LIVE} live grok workers per host")
     return result
 
 
@@ -1423,6 +1423,11 @@ def grok_verifier_row(row, hosts):
     if listed is None or (listed & {h.lower() for h in hosts} if hosts else listed):
         return row
     return {**row, "verdict": "blocked", "reason": "target host not in grok_hosts"}
+
+
+def grok_cli_here():
+    """pr-review.sh runs a Grok reviewer on this host, so the grok CLI must be on PATH (#2539)."""
+    return shutil.which("grok") is not None
 
 
 def table(rows):
@@ -1740,7 +1745,11 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     if role in COPILOT_ROLES and not builder:
         try:
             copilot = [{"provider": "copilot", "model": m} for m in copilot_models()]
-            chain = [*copilot, *chain] if no_ui else [*chain, *copilot]
+            if no_ui:  # a non-UI PR tries Grok, then Copilot, then the rest (owner 2026-12-13, #2539)
+                grok = [entry for entry in chain if entry["provider"] == "grok"]
+                chain = [*grok, *copilot, *(entry for entry in chain if entry["provider"] != "grok")]
+            else:
+                chain = [*chain, *copilot]
         except Exception:
             pass  # no configured models: copilot is never offered
     chain = [entry for entry in chain
@@ -1753,8 +1762,10 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
             rows[key] = (copilot_result(role, hosts, key[1]) if entry["provider"] == "copilot"
                          else run(entry["provider"], cap, ceiling, per_worker=per_worker, model=key[1], auto=auto,
                               role=reported, **({"host": target} if target and entry["provider"] == "grok" else {})))
-            if entry["provider"] == "grok" and (bounded or grok_last or (role == "qa-sdet" and verifiers is not None)):
+            if entry["provider"] == "grok" and (bounded or grok_last or (role == "qa-sdet" and (verifiers is not None or no_ui))):
                 rows[key] = grok_verifier_row(rows[key], hosts)
+            elif entry["provider"] == "grok" and role == "reviewer" and not grok_cli_here():
+                rows[key] = {**rows[key], "verdict": "blocked", "reason": "no grok CLI on this host"}
     known = antigravity_models() if any(e["provider"] == "antigravity" for e in chain) else None
     gated = [r for (p, _), r in rows.items() if p in READERS or p in ("grok", "copilot")]
     fallback = all(r["verdict"] == "blocked" for r in gated)
@@ -1786,7 +1797,8 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     chosen = None
     if verifiers is not None:
         if no_ui:
-            verifiers = ("gpt", *(f for f in verifiers if f != "gpt"))  # gpt is only ever Copilot
+            first = tuple(f for f in ("grok", "gpt") if f in verifiers)  # Grok, then Copilot (#2539); gpt is only ever Copilot
+            verifiers = (*first, *(f for f in verifiers if f not in first))
         allowed.sort(key=lambda pair: (verifiers.index(family(pair[1])), pair[0]))
     elif builder:
         # Pace ranks builder picks only: an Antigravity pool under the minimum pace goes last among the allowed.
