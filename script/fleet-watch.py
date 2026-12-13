@@ -4093,8 +4093,9 @@ def teardown_heavy_resources(path, resources=None, run=subprocess.run):
     return lines
 
 
+HEAVY_GATE_RELEASE_DONE = 'heavy-gate release finished'
 HEAVY_GATE_RELEASE_REMOTE = ('python3 "$HOME/dotfiles/script/heavy-gate.py" release %s'
-                             ' || echo "could not stop heavy-gate jobs: release exited $?"')
+                             ' || echo "could not stop heavy-gate jobs: release exited $?"; echo "' + HEAVY_GATE_RELEASE_DONE + '"')
 
 
 def release_heavy_gate_jobs(rpc_call, row):
@@ -4120,6 +4121,8 @@ def release_heavy_gate_jobs(rpc_call, row):
                 lines.append('could not stop heavy-gate jobs: release exited %d: %s' % (done.returncode, done.stderr.strip()[:200]))
         else:
             lines = reap_orphan_remote_lines(rpc_call, host, HEAVY_GATE_RELEASE_REMOTE % ' '.join(shlex.quote(f) for f in flags))
+            if not any(str(l).strip() == HEAVY_GATE_RELEASE_DONE for l in lines):  # the probe never ran there
+                lines = ['could not stop heavy-gate jobs: the release did not run on %s' % host]
     except Exception as error:  # a heavy-gate failure must never keep a worker from being released
         lines = ['could not stop heavy-gate jobs: %r' % error]
     lines = [str(l).strip() for l in lines if str(l).strip().startswith(('stopped ', 'could not stop '))]

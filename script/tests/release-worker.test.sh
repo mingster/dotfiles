@@ -182,9 +182,24 @@ esac
         self.assertTrue(self.alive(pid_local), 'the local job was stopped by a remote release')
 
     def test_a_remote_release_that_fails_is_reported(self):
-        rpc = Remote(['could not stop heavy-gate jobs: release exited 1', 'noise'])
+        rpc = Remote(['could not stop heavy-gate jobs: release exited 1', 'noise', fw.HEAVY_GATE_RELEASE_DONE])
         lines = fw.release_heavy_gate_jobs(rpc, {'dispatchId': 'dispatch-x', '_host': 'host-b'})
         self.assertEqual(lines, ['could not stop heavy-gate jobs: release exited 1'])
+
+    def test_a_remote_probe_that_never_ran_is_reported(self):
+        """No worktree on the host, or no terminal handle: the release never ran there, so it is not a success."""
+        class NoWorktree(Remote):
+            def __call__(self, *args):
+                return {'worktrees': []} if args[:2] == ('worktree', 'list') else super().__call__(*args)
+        class NoHandle(Remote):
+            def __call__(self, *args):
+                return {} if args[:2] == ('terminal', 'create') else super().__call__(*args)
+        for label, rpc in (('no worktree', NoWorktree()), ('no handle', NoHandle())):
+            with self.subTest(label), contextlib.redirect_stdout(io.StringIO()):
+                lines = fw.release_heavy_gate_jobs(rpc, {'dispatchId': 'dispatch-x', '_host': 'host-b'})
+                self.assertEqual(len(lines), 1, lines)
+                self.assertIn('could not stop heavy-gate jobs', lines[0])
+                self.assertIn('host-b', lines[0])
 
     def test_a_host_that_cannot_be_reached_does_not_stop_the_release(self):
         def broken(*args):
