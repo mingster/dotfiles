@@ -1996,7 +1996,11 @@ echo "0 end $BUN_LABEL $$" >>"$BUN_EVENTS"
         for argv in [['bash', '-c', 'FOO=1 env BUN=/opt/homebrew/bin/bun bun run test'],
                      ['bash', '-c', 'env -i -u HOME --unset=PATH X=1 bun test'], ['bash', '-c', 'command -p bun test'],
                      ['bash', '-c', 'exec nohup time -p nice -n 5 bun run test'], ['nohup', 'bun', 'test'],
-                     ['bash', '-c', "echo $'it\\'s'\ncd web && bun run test"]]:
+                     ['bash', '-c', "echo $'it\\'s'\ncd web && bun run test"],
+                     # Review FAIL: env options that take a value hid the shell from shell_script().
+                     ['env', '-u', 'HOME', 'bash', '-c', 'bun run test'], ['env', '-C', '/tmp', 'bash', '-c', 'bun test'],
+                     ['env', '--unset', 'HOME', 'bash', '-c', 'bun test'], ['env', '-S', "bash -c 'bun run test'"],
+                     ['env', '-i', '-u', 'A', '-C', 'web', 'X=1', 'sh', '-c', 'bun test']]:
             self.assertTrue(module.full_suite(argv), argv)
 
     def test_echoing_bun_test_takes_no_suite_lock(self):

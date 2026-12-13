@@ -1615,6 +1615,12 @@ grep -q 'orchestration worker-start' "$tmp/orca-forced.log" && bad "2x refused s
 forced_start "$tmp/load-forced-melt.sh" host-overflow --force-host "owner asked" --owner-named-host "owner named this host in chat"
 [ "$forced_ec" = 0 ] && ok || bad "--owner-named-host lifts the 2x refusal ($forced_ec) $(cat "$tmp/forced.err")"
 grep -q 'owner-named-host: owner named this host in chat' "$tmp/forced.err" && ok || bad "--owner-named-host logs the reason ($(cat "$tmp/forced.err"))"
+# Review FAIL: --owner-named-host is not a general force reason. Alone it lifts neither a plain over limit refusal
+# nor the over twice one (that still needs --force-host for the load refusal under it).
+forced_start "$tmp/load-forced-hot.sh" host-overflow --owner-named-host "owner named this host in chat"
+[ "$forced_ec" = 4 ] && ok || bad "--owner-named-host alone does not lift a plain over limit refusal ($forced_ec) $(cat "$tmp/forced.err")"
+forced_start "$tmp/load-forced-melt.sh" host-overflow --owner-named-host "owner named this host in chat"
+[ "$forced_ec" = 4 ] && ok || bad "--owner-named-host without --force-host stays refused ($forced_ec) $(cat "$tmp/forced.err")"
 forced_start "$tmp/load-forced-melt.sh" host-overflow --owner-named-host ""
 [ "$forced_ec" = 2 ] && ok || bad "--owner-named-host with an empty reason exits 2 ($forced_ec) $(cat "$tmp/forced.err")"
 forced_start "$tmp/load-forced-melt.sh" host-overflow --owner-named-host
@@ -1630,6 +1636,9 @@ for bh_title in '#1|release-manager' '#1|qa-sdet'; do
   grep -q 'orchestration worker-start' "$tmp/orca-forced.log" && bad "$bh_title refused start must not reach worker-start" || ok
   forced_title=$bh_title forced_cfg="$tmp/fleet-placement-browser.json" forced_start "$tmp/load-forced-ok.sh" host-overflow --force-host "browser installed by hand"
   [ "$forced_ec" = 0 ] && ok || bad "$bh_title --force-host overrides browser_hosts ($forced_ec) $(cat "$tmp/forced.err")"
+  # Review FAIL: --owner-named-host lifts only the over twice mark, never a browser_hosts refusal.
+  forced_title=$bh_title forced_cfg="$tmp/fleet-placement-browser.json" forced_start "$tmp/load-forced-ok.sh" host-overflow --owner-named-host "owner named it"
+  [ "$forced_ec" = 4 ] && ok || bad "$bh_title --owner-named-host alone does not lift browser_hosts ($forced_ec) $(cat "$tmp/forced.err")"
   # No browser_hosts key: unchanged.
   forced_title=$bh_title forced_start "$tmp/load-forced-ok.sh" host-overflow
   [ "$forced_ec" = 0 ] && ok || bad "$bh_title with no browser_hosts key is unchanged ($forced_ec) $(cat "$tmp/forced.err")"

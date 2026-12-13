@@ -1201,6 +1201,9 @@ BUN_TEST_VALUE_FLAGS = {'-t', '--test-name-pattern', '--timeout', '--rerun-each'
 
 SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh'}
 SHELL_VALUE_OPTIONS = {'--rcfile', '--init-file'}
+# env options whose value is the next word; -S splits its value into the words env runs.
+ENV_VALUE_OPTIONS = {'-u', '--unset', '-C', '--chdir', '-P'}
+ENV_SPLIT_OPTIONS = {'-S', '--split-string'}
 
 
 def shell_script(command):
@@ -1209,7 +1212,13 @@ def shell_script(command):
     if command[:1] and os.path.basename(command[0]) == 'env':
         i = 1
         while i < len(command) and command[i].startswith('-'):
-            i += 1
+            option = command[i]
+            if option in ENV_SPLIT_OPTIONS and i + 1 < len(command):
+                try:
+                    return shell_script(['env', *shlex.split(command[i + 1]), *command[i + 2:]])
+                except ValueError:
+                    return None
+            i += 2 if option in ENV_VALUE_OPTIONS else 1
     while i < len(command) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', command[i]):
         i += 1
     if i >= len(command) or os.path.basename(command[i]) not in SHELLS:
@@ -1306,7 +1315,7 @@ def skip_options(words):
 
 ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=.*')
 # Wrappers that run the next word as the command: their options, and the options among them that take a value.
-WRAPPERS = {'env': {'-u'}, 'command': set(), 'exec': set(), 'nohup': set(), 'time': set(), 'nice': {'-n'}}
+WRAPPERS = {'env': ENV_VALUE_OPTIONS, 'command': set(), 'exec': set(), 'nohup': set(), 'time': set(), 'nice': {'-n'}}
 
 
 def command_word(words):
