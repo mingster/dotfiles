@@ -52,9 +52,14 @@ def run_pass(prs, state=None, start=None, workers=(), mails=None):
     return starts, [str(n) for n in notices], bits, state
 
 
-def live_builder():
+def live_builder(title='#5|fullstack-dev'):
     return {'terminal': 'term_builder', 'dispatchId': 'ctx_b', 'prNumber': 9, 'role': 'fullstack-dev',
-            'workerState': 'running', '_repo': REPO}
+            'workerState': 'running', '_repo': REPO, '_task_title': title}
+
+
+def live_pm():
+    return {'terminal': 'term_pm', 'dispatchId': 'ctx_pm0', 'role': 'architect-pm', 'workerState': 'running',
+            '_repo': REPO, '_task_title': '#5|architect-pm'}
 
 
 def arg(command, flag):
@@ -215,6 +220,11 @@ class LiveBuilder(unittest.TestCase):
         self.assertNotIn('rework_fail_builder=9', bits)
         self.assertIn('rework_fail_digest=9', bits)
         self.assertTrue(any(n.startswith('FAIL: send to architect-pm') for n in notices), notices)
+
+    def test_live_pm_on_the_issue_still_blocks_a_second_pm(self):
+        starts, notices, _b, _st = run_pass([open_pr([fail()])], workers=[live_builder(), live_pm()], mails=[])
+        self.assertEqual(starts, [])
+        self.assertTrue(any('an architect-pm is already live on #5' in n for n in notices), notices)
 
     def test_needs_redesign_starts_no_pm_with_a_live_builder(self):
         mails = []

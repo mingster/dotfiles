@@ -7565,7 +7565,10 @@ def start_fail_pm(config, repo, pr_row, workers, start_worker, pick_fn=None, can
     command = build_fail_pm_command(config, repo, pr_row, issues[0], chosen[0], chosen[1])
     if command is None:
         return refused('no repo root')
-    if live_start_title(command, workers):
+    # Only a live architect-pm on the issue blocks this start: the PR's own builder carries `#<issue>|<role>` too.
+    pm_title = '#%d|architect-pm' % issues[0]
+    if any(isinstance(w, dict) and str(w.get('_task_title') or '').startswith(pm_title) and worker_row_is_live(w)
+           for w in workers or []):
         return refused('an architect-pm is already live on #%d' % issues[0])
     if not start_allowed(start_cost(command)):
         return refused('pass budget')
