@@ -106,7 +106,7 @@ A host takes browser walks and verifiers only after its browser is proven. On th
 bash ~/dotfiles/script/check-browser-host.sh <url>
 ```
 
-It opens the URL headless in a 390x844 window with Google Chrome Dev, then Google Chrome (`--browser <path>` picks another), and prints `PW_CHROME_PATH=<path>` and `ok <screenshot>`. A failure exits 1 and names the reason. Look at the screenshot: an unreachable URL still produces a picture of the browser's error page.
+It opens the URL headless in a 390x844 window with Google Chrome Dev, then Google Chrome (`--browser <path>` picks another), and prints `PW_CHROME_PATH=<path>` and `ok <screenshot>`. A failure exits 1 and names the reason. Look at the screenshot: an unreachable URL still produces a picture of the browser's error page. It proves the browser runs, not the phone layout: headless Chrome lays out at least 500px wide, so the picture is cropped to 390. Use Playwright or `agent-browser` for a phone viewport walk.
 
 When it passes, add the host to `browser_hosts` in the live fleet config and set `PW_CHROME_PATH` in the host's shell environment to the printed path.
 
