@@ -6,6 +6,7 @@ import argparse
 import fcntl
 import importlib.util
 import json
+import math
 import os
 import re
 import subprocess
@@ -957,9 +958,42 @@ def _pick_host(
             'workers': full}
 
 
+def least_loaded_host(config: dict, loads: dict, skip: str) -> str | None:
+    """Host with a worker cap and the lowest readable 1 minute load, other than skip."""
+    caps = host_caps_of(config)
+    readable = [(sample[0], h) for h, sample in loads.items()
+                if sample is not None and h != skip and caps.get(h, 0) > 0]
+    return min(readable)[1] if readable else None
+
+
 def check_host(config: dict, host: str, spec_path: Path | None, repo_selector: str | None = None,
                coordinator: bool = False, repo_path: str | None = None) -> dict:
-    """Judge a host the caller already chose (--on). Same load rule as pick_host."""
+    """Judge a host the caller already chose (--on). A refused host whose 1 minute load is over twice its limit
+    carries over_double and least_loaded: --force-host alone cannot start there (#2505)."""
+    result = judge_host(config, host, spec_path, repo_selector, coordinator, repo_path)
+    if result.get('ok'):
+        return result
+    name = {h.lower(): h for h in (config.get('host_caps') or {})}.get(host.lower())
+    ceiling = ceiling_for(name, config) if name else None
+    if ceiling is None or result.get('load_1m', math.inf) <= 2 * ceiling:
+        return result
+    loads: dict = {}
+    if 'load_1m' not in result or not result.get('alternative'):
+        try:
+            loads = read_loads(load_sensor_path(config), float(os.environ.get('WORKER_PLACEMENT_TIMEOUT', '120')))
+        except LoadSensorError:
+            if 'load_1m' not in result:
+                return result
+    load = result['load_1m'] if 'load_1m' in result else (loads.get(name) or (None,))[0]
+    if load is not None and load > 2 * ceiling:
+        result.update(over_double=True, load_1m=load, ceiling=ceiling,
+                      least_loaded=result.get('alternative') or least_loaded_host(config, loads, name))
+    return result
+
+
+def judge_host(config: dict, host: str, spec_path: Path | None, repo_selector: str | None,
+               coordinator: bool, repo_path: str | None) -> dict:
+    """Same load rule as pick_host, without the twice the limit mark."""
     browser = browser_hosts(config) if needs_browser_host(spec_path) else None
     if browser is not None and host.lower() not in browser:
         return {'ok': False, 'host': host, 'reason': 'not listed under browser_hosts, a browser test gate cannot run there'}
@@ -1031,6 +1065,9 @@ def reason_host(config: dict, reason: str) -> str | None:
 def format_check_line(result: dict) -> str:
     if result.get('ok'):
         return 'worker-placement: forced host=%s within limit' % result['host']
+    if result.get('over_double'):
+        return 'worker-placement: refused forced host=%s load_1m=%s is over twice its limit %s; least loaded host: %s' % (
+            result['host'], result['load_1m'], result['ceiling'], result.get('least_loaded') or 'none readable')
     if 'load_1m' not in result:
         return 'worker-placement: refused forced host=%s (%s)' % (result['host'], result['reason'])
     line = 'worker-placement: refused forced host=%s load_1m=%s limit=%s' % (
