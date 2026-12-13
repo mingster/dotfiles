@@ -64,6 +64,13 @@ never waits on the load or memory sensors. Waiter records of dead owners are ign
 A gate started by a worker records itself (jobs/<token>) before any slot wait, and ``release --dispatch ID
 --terminal HANDLE`` stops that worker's queued and running gates. Release checks pid plus process start time right
 before every signal and never signals a process group. See docs/heavy-gate.md (#2476).
+One full test suite per host (#2505): ``bun run test`` or ``bun test`` with no file argument (a -t filter counts),
+also inside ``bash -c`` and under ``--measure``, waits for full-suite.lock (after slot admission) under the heavy-gate folder before it runs. This lock is
+the one flock held for a whole workload. The command inherits it, so it stays held while the suite runs even when
+the gate timed out or died first; the kernel drops it when the gate and the suite have exited, so a dead owner never
+blocks. The pid written in the file only names the holding gate in the wait notice. A gate nested under the holder does
+not take it again: HEAVY_GATE_FULL_SUITE_FD names an inherited fd open on full-suite.lock (it survives a killed gate),
+or HEAVY_GATE_FULL_SUITE_HOLDER is a live pid. A targeted file run never waits on it.
 """
 import argparse
 import calendar
@@ -573,12 +580,12 @@ except OSError as exc:
 '''
 
 
-def spawn(slots, processes, argv, **kwargs):
-    """Start argv in its own group, released only after the group is recorded."""
+def spawn(slots, processes, argv, keep_fds=(), **kwargs):
+    """Start argv in its own group, released only after the group is recorded. keep_fds stay open in the command."""
     read, write = os.pipe()
     try:
         proc = subprocess.Popen([sys.executable, '-I', '-S', '-c', LAUNCHER, str(read), *argv],
-                                start_new_session=True, pass_fds=(read,), **kwargs)
+                                start_new_session=True, pass_fds=(read, *keep_fds), **kwargs)
     except BaseException:
         os.close(write)
         raise
@@ -851,7 +858,7 @@ def measure_gate(args, job):
         if refuse_released(job):
             return RELEASED_STATUS
         with children() as processes:
-            proc = spawn(None, processes, args.command[1:])
+            proc = spawn(None, processes, args.command[1:], keep_fds=suite_lock_fds(args))
             try:
                 status = proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -1186,6 +1193,375 @@ def release(args):
     return status
 
 
+FULL_SUITE_HOLDER = 'HEAVY_GATE_FULL_SUITE_HOLDER'
+FULL_SUITE_FD = 'HEAVY_GATE_FULL_SUITE_FD'
+SHELL_SEPARATORS = {'&&', '||', ';', '|', '&'}
+BUN_TEST_VALUE_FLAGS = {'-t', '--test-name-pattern', '--timeout', '--rerun-each', '--preload', '--reporter',
+                        '--reporter-outfile', '--coverage-reporter', '--coverage-dir', '--max-concurrency', '--seed'}
+
+
+SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh'}
+SHELL_VALUE_OPTIONS = {'--rcfile', '--init-file'}
+# env options whose value is the next word; -S splits its value into the words env runs.
+ENV_VALUE_OPTIONS = {'-u', '--unset', '-C', '--chdir', '-P'}
+ENV_SPLIT_OPTIONS = {'-S', '--split-string'}
+
+
+def shell_script(command):
+    """The script of a `sh -c <script>` command (after optional env and KEY=VAL words), else None."""
+    i = 0
+    if command[:1] and os.path.basename(command[0]) == 'env':
+        i = 1
+        while i < len(command) and command[i].startswith('-'):
+            option = command[i]
+            if option in ENV_SPLIT_OPTIONS and i + 1 < len(command):
+                try:
+                    return shell_script(['env', *shlex.split(command[i + 1]), *command[i + 2:]])
+                except ValueError:
+                    return None
+            i += 2 if option in ENV_VALUE_OPTIONS else 1
+    while i < len(command) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', command[i]):
+        i += 1
+    if i >= len(command) or os.path.basename(command[i]) not in SHELLS:
+        return None
+    j = i + 1
+    while j < len(command):
+        option = command[j]
+        if option.startswith('--'):
+            j += 2 if option in SHELL_VALUE_OPTIONS else 1
+            continue
+        if option[:1] not in ('-', '+'):
+            return None
+        if 'c' in option[1:]:
+            return command[j + 1] if j + 1 < len(command) else None
+        j += 2 if 'o' in option[1:] else 1
+    return None
+
+
+def full_suite(command):
+    """True when the command runs `bun run test` or `bun test` with no file argument (a -t name filter counts).
+
+    argv words are taken as they are; only the script of a shell `-c` command is split into words."""
+    script = shell_script(command)
+    if script is None:
+        return bun_full_suite(list(command))
+    try:
+        return any(bun_full_suite(segment) for segment in script_segments(script))
+    except ValueError:
+        return any(bun_full_suite(fallback_words(part))
+                   for part in re.split(r'[\n;&|()]', strip_comments(strip_heredoc_bodies(script))))
+
+
+REDIRECTION = re.compile(r'\d*(?:>>?|<|>&)(.*)')
+
+
+def fallback_words(part):
+    """Words of one segment when shlex cannot read the script: redirections and their targets dropped."""
+    words, skip = [], False
+    for word in part.split():
+        if skip:
+            skip = False
+            continue
+        m = REDIRECTION.fullmatch(word)
+        if m:
+            skip = not m.group(1)
+            continue
+        words.append(word)
+    return words
+
+
+def strip_comments(script):
+    """The script with each unquoted `#` comment removed up to, not including, its newline.
+
+    shlex drops the newline that ends a comment, which merged the next line into the commented command."""
+    out, i, quote, word_start = [], 0, None, True
+    while i < len(script):
+        c = script[i]
+        if quote == "'":
+            quote = None if c == "'" else quote
+        elif quote is None and script.startswith("$'", i):
+            quote = "$'"
+            out.append("$'")
+            i += 2
+            continue
+        elif c == '\\':
+            out.append(script[i:i + 2])
+            i += 2
+            word_start = False
+            continue
+        elif quote == "$'":
+            quote = None if c == "'" else quote
+        elif quote == '"':
+            quote = None if c == '"' else quote
+        elif c in '\'"':
+            quote = c
+        elif c == '#' and word_start:
+            end = script.find('\n', i)
+            i = len(script) if end < 0 else end
+            continue
+        word_start = quote is None and c in ' \t\r\n;&|()'
+        out.append(c)
+        i += 1
+    return ''.join(out)
+
+
+def strip_heredoc_bodies(script):
+    """The script with each heredoc body and its closing delimiter line removed; `<<<` here-strings stay.
+
+    Several heredocs opened on one line read their bodies in order; `<<-` strips leading tabs before the match."""
+    # quote: None, "'", '"' or "$'". frames: one [quote outside, open parens] per $( ). arithmetic: parens open in (( )).
+    lines, out, pending, quote, frames, arithmetic = script.split('\n'), [], [], None, [], 0
+    for line in lines:
+        if pending:
+            strip_tabs, delimiter = pending[0]
+            if (line.lstrip('\t') if strip_tabs else line) == delimiter:
+                pending.pop(0)
+            continue
+        out.append(line)
+        i, word_start = 0, True
+        while i < len(line):
+            c = line[i]
+            if arithmetic:  # `<<` inside (( )) or $(( )) is a shift
+                arithmetic += {'(': 1, ')': -1}.get(c, 0)
+            elif quote == "'":
+                quote = None if c == "'" else quote
+            elif c == '\\':
+                i += 2
+                word_start = False
+                continue
+            elif quote == "$'":
+                quote = None if c == "'" else quote
+            elif line.startswith('$((', i) or (quote is None and line.startswith('((', i)):
+                arithmetic = 2
+                i += 3 if c == '$' else 2
+                continue
+            elif line.startswith('$(', i):
+                frames.append([quote, 0])
+                quote = None
+                i += 2
+                word_start = True
+                continue
+            elif quote == '"':
+                quote = None if c == '"' else quote
+            elif line.startswith("$'", i):
+                quote = "$'"
+                i += 2
+                continue
+            elif c in '\'"':
+                quote = c
+            elif c == '#' and word_start:
+                break
+            elif c == '(' and frames:
+                frames[-1][1] += 1
+            elif c == ')' and frames:
+                if frames[-1][1]:
+                    frames[-1][1] -= 1
+                else:
+                    quote = frames.pop()[0]
+            elif line.startswith('<<<', i):
+                i += 3
+                word_start = True
+                continue
+            elif line.startswith('<<', i):
+                i += 2
+                strip_tabs = line.startswith('-', i)
+                i += strip_tabs
+                while i < len(line) and line[i] in ' \t':
+                    i += 1
+                delimiter, word_quote = [], None
+                while i < len(line) and (word_quote or line[i] not in ' \t;&|()<>'):
+                    d = line[i]
+                    if word_quote:
+                        word_quote = None if d == word_quote else word_quote
+                        if word_quote:
+                            delimiter.append(d)
+                    elif d in '\'"':
+                        word_quote = d
+                    elif d == '\\':
+                        delimiter.append(line[i + 1:i + 2])
+                        i += 1
+                    else:
+                        delimiter.append(d)
+                    i += 1
+                if delimiter:
+                    pending.append((strip_tabs, ''.join(delimiter)))
+                word_start = True
+                continue
+            word_start = quote is None and c in ' \t\r;&|()'
+            i += 1
+    return '\n'.join(out)
+
+
+def script_segments(script):
+    """The simple commands of a shell script, split at newlines and at ; & | && || ( ), redirections and heredoc bodies dropped."""
+    lexer = shlex.shlex(strip_comments(strip_heredoc_bodies(script)), posix=True, punctuation_chars=';&|()<>\n')
+    lexer.commenters = ''
+    lexer.whitespace = ' \t\r'
+    lexer.whitespace_split = True
+    segments, segment, skip = [], [], False
+    for token in lexer:
+        if skip:
+            skip = False
+        elif token and all(c in ';&|()<>\n' for c in token):
+            if '<' in token or '>' in token:
+                if segment and segment[-1].isdigit():
+                    segment.pop()
+                skip = True
+            else:
+                segments.append(segment)
+                segment = []
+        else:
+            segment.append(token)
+    segments.append(segment)
+    return segments
+
+
+BUN_VALUE_OPTIONS = {'--cwd', '--config', '-c', '--env-file'}
+
+
+def skip_options(words):
+    """words after leading bun options such as --cwd web or --silent."""
+    i = 0
+    while i < len(words) and words[i].startswith('-'):
+        i += 2 if words[i] in BUN_VALUE_OPTIONS else 1
+    return words[i:]
+
+
+ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=.*')
+# Wrappers that run the next word as the command: their options, and the options among them that take a value.
+WRAPPERS = {'env': ENV_VALUE_OPTIONS, 'command': set(), 'exec': set(), 'nohup': set(), 'time': set(), 'nice': {'-n'}}
+
+
+# Shell reserved words that may come before the command of a simple command.
+RESERVED_PREFIXES = {'if', 'then', 'else', 'elif', 'do', 'while', 'until', '{', '!'}
+
+
+def command_word(words):
+    """Index of the word a simple command runs, past leading VAR=val words and transparent wrappers, else None."""
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if ASSIGNMENT.fullmatch(word):
+            i += 1
+            continue
+        if word in RESERVED_PREFIXES:
+            i += 1
+            continue
+        name = os.path.basename(word)
+        if name not in WRAPPERS:
+            return i
+        i += 1
+        while i < len(words) and (words[i].startswith('-') or (name == 'env' and ASSIGNMENT.fullmatch(words[i]))):
+            i += 2 if words[i] in WRAPPERS[name] else 1
+    return None
+
+
+def bun_full_suite(words):
+    i = command_word(words)
+    if i is None or '=' in words[i] or os.path.basename(words[i]) != 'bun':
+        return False
+    rest = skip_options(words[i + 1:])
+    if rest[:1] == ['run']:
+        rest = skip_options(rest[1:])
+    if rest[:1] != ['test']:
+        return False
+    skip = False
+    for token in rest[1:]:
+        if skip:
+            skip = False
+        elif token.startswith('-'):
+            skip = token in BUN_TEST_VALUE_FLAGS
+        else:
+            return False
+    return True
+
+
+def take_suite_lock_if_needed(args, job, cap):
+    """0 once a full suite command holds the host's full suite lock (args.suite_lock), or when it needs none.
+
+    Called only after slot admission, so a gate never holds this lock while it waits for a slot: a slot holder
+    that runs a nested full suite cannot deadlock with a lock holder waiting for its slot. cap is what is left of
+    the one admission wait cap."""
+    if not full_suite((args.command or [])[1:]) or under_full_suite_holder(heavy_root()/'full-suite.lock'):
+        return 0
+    lock, status = take_full_suite_lock(job, cap)
+    if lock is not None:
+        args.suite_lock = lock
+    return status
+
+
+def take_full_suite_lock(job, cap):
+    """(lock stream, 0) once this gate holds the host's full suite lock, else (None, exit status)."""
+    path = heavy_root()/'full-suite.lock'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = open(path, 'a+')
+    begin = time.monotonic()
+    last_notice = -math.inf
+    while True:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            pass
+        if refuse_released(job):
+            stream.close()
+            return None, RELEASED_STATUS
+        now = time.monotonic()
+        if now - last_notice >= 60:
+            stream.seek(0)
+            holder = stream.read().strip() or 'unknown'
+            print(f'heavy-gate: waiting for the full test suite lock: pid {holder} runs one on this host '
+                  '(one full suite per host)', file=sys.stderr, flush=True)
+            last_notice = now
+        if cap is not None and now - begin >= cap:
+            log_heavy_gate_wait(now - begin)
+            print(f'heavy-gate: wait cap of {cap:g}s reached, not admitted: another full test suite runs',
+                  file=sys.stderr, flush=True)
+            stream.close()
+            return None, WAIT_CAP_STATUS
+        time.sleep(poll_interval())
+    if last_notice > -math.inf:
+        waited = time.monotonic() - begin
+        log_heavy_gate_wait(waited)
+        print(f'heavy-gate: waited {waited:.0f}s for the full test suite lock', file=sys.stderr, flush=True)
+    stream.seek(0)
+    stream.truncate()
+    stream.write(f'{os.getpid()}\n')
+    stream.flush()
+    os.environ[FULL_SUITE_HOLDER] = str(os.getpid())
+    os.environ[FULL_SUITE_FD] = str(stream.fileno())
+    return stream, 0
+
+
+def suite_lock_fds(args):
+    """The full suite lock is passed to the command, so it stays held while the suite runs even after the gate exits.
+    An inherited lock fd is passed on too, so a gate nested deeper still finds it."""
+    lock = getattr(args, 'suite_lock', None)
+    if lock is not None:
+        return (lock.fileno(),)
+    fd = inherited_suite_fd(heavy_root()/'full-suite.lock')
+    return (fd,) if fd is not None else ()
+
+
+def inherited_suite_fd(lock_path):
+    """The HEAVY_GATE_FULL_SUITE_FD fd when this process inherited it open on lock_path, else None."""
+    try:
+        fd = int(os.environ.get(FULL_SUITE_FD, ''))
+        held, lock = os.fstat(fd), os.stat(lock_path)
+    except (OSError, ValueError):
+        return None
+    return fd if (held.st_dev, held.st_ino) == (lock.st_dev, lock.st_ino) else None
+
+
+def under_full_suite_holder(lock_path):
+    """True when an ancestor gate holds the full suite lock: this process inherited its open lock fd, which outlives
+    a killed gate, or the holder pid is still alive."""
+    if inherited_suite_fd(lock_path) is not None:
+        return True
+    holder = os.environ.get(FULL_SUITE_HOLDER, '')
+    return holder.isdigit() and alive(int(holder))
+
+
 def gate(args):
     started = time.time()
     refusal = light_only_refusal((args.command or [])[1:])
@@ -1201,9 +1577,12 @@ def gate(args):
         if refuse_released(job):
             return RELEASED_STATUS
         if getattr(args, 'measure', False):
-            return measure_gate(args, job)
+            status = take_suite_lock_if_needed(args, job, max_admission_wait(args))
+            return status if status else measure_gate(args, job)
         return run_gate(args, job)
     finally:
+        if getattr(args, 'suite_lock', None) is not None:
+            args.suite_lock.close()
         unregister_job(job)
 
 
@@ -1264,10 +1643,14 @@ def run_gate(args, job):
                       file=sys.stderr, flush=True)
                 return WAIT_CAP_STATUS
             time.sleep(poll_interval())
+        waited = 0.0
         if wait_begin is not None:
             waited = time.monotonic() - wait_begin
             log_heavy_gate_wait(waited)
             print(f'heavy-gate: waited {waited:.0f}s for admission', file=sys.stderr, flush=True)
+        status = take_suite_lock_if_needed(args, job, None if wait_cap is None else max(wait_cap - waited, 0))
+        if status:
+            return status
         if refuse_released(job):
             return RELEASED_STATUS
         with children(slots, nested=nested) as processes:
@@ -1275,10 +1658,10 @@ def run_gate(args, job):
             if not nested:
                 env['HEAVY_GATE_TOKEN'] = slots.token
             if nested:
-                proc = subprocess.Popen(args.command[1:], env=env)
+                proc = subprocess.Popen(args.command[1:], env=env, pass_fds=suite_lock_fds(args))
                 processes.append(proc)
             else:
-                proc = spawn(slots, processes, args.command[1:], env=env)
+                proc = spawn(slots, processes, args.command[1:], keep_fds=suite_lock_fds(args), env=env)
             try:
                 status = proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
