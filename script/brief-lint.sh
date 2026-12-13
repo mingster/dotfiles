@@ -25,6 +25,9 @@
 # #2369: Allowed files naming 2 or more decision scripts (fleet-watch.py, worker-startup.sh, worker-placement.py,
 # usage-gate.py, pr-review.sh) with no "Decision owner:" line gets a "brief-lint: warning:" line on stderr. The exit
 # code does not change.
+# #2518: a Verify command that runs xcodebuild with the action word test and no -only-testing: argument exits 1.
+# The message names the fix (pass -only-testing:<Target>/<Suite>). xcodebuild build is left alone, and so is a later
+# word test that is not that action.
 # #2277 Allowed files and Grill approved. Lines inside ``` fences are skipped for these checks.
 #   1. Kind: the Type line (none means build) and the first line-start "Role:" word (up to a space, "." or ",").
 #      qa-sdet, release-manager and architect-pm are exempt roles. Every kind needs an Allowed files value.
@@ -411,6 +414,62 @@ function allowed_verdict(value,    n, toks, i, t, first) {
   return (tolower(first) == "none") ? "none" : "empty"
 }
 
+# 1 when cmd runs xcodebuild with the action word test and no -only-testing: argument (#2518).
+# The argv starts at xcodebuild and stops at a shell separator or at the first word that is not a flag,
+# a value for a flag that takes one, a build setting, or an xcodebuild action. Prose after `xcodebuild build` is not an action.
+function xcode_test_unscoped(cmd,    i, n, c, tok, q, in_xc, saw_test, saw_only, expect, base, raw) {
+  n = length(cmd)
+  tok = ""
+  q = ""
+  in_xc = 0
+  saw_test = 0
+  saw_only = 0
+  expect = 0
+  for (i = 1; i <= n + 1; i++) {
+    c = (i <= n) ? substr(cmd, i, 1) : " "
+    if (q != "") {
+      if (c == q) q = ""
+      else tok = tok c
+      continue
+    }
+    if (c == "\047" || c == "\"") { q = c; continue }
+    if (c ~ /[[:space:]]/ || c == ";" || c == "|" || c == "&" || c == "`" || i > n) {
+      if (tok != "") {
+        raw = tok
+        sub(/[.,;]+$/, "", tok)
+        if (!in_xc) {
+          base = tok
+          sub(/.*\//, "", base)
+          if (base == "xcodebuild") { in_xc = 1; saw_test = 0; saw_only = 0; expect = 0 }
+        } else if (expect) {
+          expect = 0
+          if (index(raw, "-only-testing:") > 0) saw_only = 1
+        } else if (tok ~ /^-[A-Za-z]/) {
+          if (index(raw, "-only-testing:") > 0) saw_only = 1
+          else if (tok ~ /^-(scheme|destination|destination-timeout|workspace|project|target|configuration|sdk|arch|toolchain|derivedDataPath|resultBundlePath|resultStreamPath|xcconfig|xctestrun|testPlan|only-testing|skip-testing)$/) expect = 1
+        } else if (tok ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+          # A build setting (NAME=value) stays on the xcodebuild command.
+        } else if (tok == "build" || tok == "build-for-testing" || tok == "test" || tok == "test-without-building" || tok == "analyze" || tok == "archive" || tok == "clean") {
+          if (tok == "test") saw_test = 1
+        } else {
+          if (saw_test && !saw_only) return 1
+          in_xc = 0
+        }
+        tok = ""
+      }
+      if (in_xc && (c == ";" || c == "|" || c == "&" || c == "`")) {
+        if (saw_test && !saw_only) return 1
+        in_xc = 0
+        expect = 0
+      }
+      continue
+    }
+    tok = tok c
+  }
+  if (in_xc && saw_test && !saw_only) return 1
+  return 0
+}
+
 function note_search(cmd,    key) {
   key = cmd
   gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
@@ -526,6 +585,7 @@ sec == "Verify" && /[^[:space:]]/ {
   if (dotfiles_ok == 1 && $0 ~ /(~|\$HOME|\$[{]HOME[}])\/dotfiles\/script\/checks-local\.sh/) has_verify_cmd = 1
   if ($0 ~ /GitHub Checks are green/) github_green = 1
   if ($0 ~ /(^|[^A-Za-z0-9_-])bun[[:space:]]+test([^A-Za-z0-9_-]|$)/ && $0 !~ /--(isolate|parallel)/) bun_test_plain = 1
+  if (xcode_test_unscoped($0)) xcode_open = 1
 }
 /^Role: qa-sdet([^[:alnum:]-]|$)/ { qa_sdet = 1 }
 END {
@@ -541,6 +601,7 @@ END {
   } else if (need_checks_local == 1 && has_verify && !has_checks_local && !(qa_sdet && github_green)) {
     print "brief-lint: Verify must run script/checks-local.sh (in a repo without it: bash ~/dotfiles/script/checks-local.sh)"; rc = 1
   }
+  if (xcode_open) { print "brief-lint: Verify runs xcodebuild test without -only-testing:; pass -only-testing:<Target>/<Suite>"; rc = 1 }
   kind = brief_type
   if (type_count != 1 || kind == "") kind = "build"
   if (kind == "rule/guide change") kind = "rule/guide"

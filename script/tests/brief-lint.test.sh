@@ -1348,5 +1348,47 @@ if [ "$d_ec" -eq 0 ] && [ -z "$d_out$d_err" ]; then ok; else bad "2369: one deci
 d2369 'script/usage-gate.py, script/worker-placement.py, script/extra.sh' 'Decision owner: usage-gate.py\n' 'Size: S'
 if [ "$d_ec" -eq 0 ] && [ -z "$d_out$d_err" ]; then ok; else bad "2369: the owner line is not an extra Size S file (ec=$d_ec, stderr=$d_err)"; fi
 
+# 2518. Verify that runs xcodebuild with the action word test and no -only-testing: fails.
+# A build action, and the word test that is not that action, still pass.
+x2518() { # <verify lines>
+  printf 'Refs #2518\n\n## Acceptance\n- [ ] Done.\n\n## Out of scope\nNothing.\n\n## Allowed files\n- script/foo.sh\n\nGrill approved: fixture\n\n## Verify\n%s\nbash script/checks-local.sh\n' "$1" >"$tmp/x2518.md"
+  set +e
+  x_out=$(bash "$lint" "$tmp/x2518.md" 2>&1)
+  x_ec=$?
+  set -e
+}
+x_msg='brief-lint: Verify runs xcodebuild test without -only-testing:; pass -only-testing:<Target>/<Suite>'
+x2518 'xcodebuild -scheme App test'
+if [ "$x_ec" -eq 1 ] && [ "$x_out" = "$x_msg" ]; then ok; else bad "2518: xcodebuild test without -only-testing (ec=$x_ec, out=$x_out)"; fi
+x2518 'xcodebuild test -scheme App'
+if [ "$x_ec" -eq 1 ] && [ "$x_out" = "$x_msg" ]; then ok; else bad "2518: action before flags (ec=$x_ec, out=$x_out)"; fi
+x2518 '`xcodebuild -scheme App test`'
+if [ "$x_ec" -eq 1 ] && [ "$x_out" = "$x_msg" ]; then ok; else bad "2518: backtick command (ec=$x_ec, out=$x_out)"; fi
+x2518 '/usr/bin/xcodebuild -scheme App test'
+if [ "$x_ec" -eq 1 ] && [ "$x_out" = "$x_msg" ]; then ok; else bad "2518: path to xcodebuild (ec=$x_ec, out=$x_out)"; fi
+x2518 "xcodebuild -destination 'platform=iOS Simulator,name=iPhone' -scheme App test"
+if [ "$x_ec" -eq 1 ] && [ "$x_out" = "$x_msg" ]; then ok; else bad "2518: quoted destination (ec=$x_ec, out=$x_out)"; fi
+x2518 $'```bash\nxcodebuild -scheme App test\n```'
+if [ "$x_ec" -eq 1 ] && [ "$x_out" = "$x_msg" ]; then ok; else bad "2518: fenced verify command (ec=$x_ec, out=$x_out)"; fi
+x2518 'xcodebuild -scheme App test && xcodebuild -scheme App test -only-testing:AppTests/MyTests'
+if [ "$x_ec" -eq 1 ] && [ "$x_out" = "$x_msg" ]; then ok; else bad "2518: one unscoped test beside a scoped one (ec=$x_ec, out=$x_out)"; fi
+x2518 'xcodebuild -scheme App test -only-testing:AppTests/MyTests'
+if [ "$x_ec" -eq 0 ] && [ -z "$x_out" ]; then ok; else bad "2518: -only-testing after the action passes (ec=$x_ec, out=$x_out)"; fi
+x2518 'xcodebuild test -scheme App -only-testing:AppTests/MyTests'
+if [ "$x_ec" -eq 0 ] && [ -z "$x_out" ]; then ok; else bad "2518: -only-testing with the action first passes (ec=$x_ec, out=$x_out)"; fi
+x2518 'xcodebuild -scheme App build'
+if [ "$x_ec" -eq 0 ] && [ -z "$x_out" ]; then ok; else bad "2518: xcodebuild build passes (ec=$x_ec, out=$x_out)"; fi
+x2518 'xcodebuild -scheme App build-for-testing'
+if [ "$x_ec" -eq 0 ] && [ -z "$x_out" ]; then ok; else bad "2518: build-for-testing is not the test action (ec=$x_ec, out=$x_out)"; fi
+x2518 'xcodebuild test-without-building -scheme App'
+if [ "$x_ec" -eq 0 ] && [ -z "$x_out" ]; then ok; else bad "2518: test-without-building is not the test action (ec=$x_ec, out=$x_out)"; fi
+x2518 'xcodebuild -scheme App build && echo test'
+if [ "$x_ec" -eq 0 ] && [ -z "$x_out" ]; then ok; else bad "2518: the word test after the build command passes (ec=$x_ec, out=$x_out)"; fi
+x2518 'xcodebuild -scheme App build and then the unit test'
+if [ "$x_ec" -eq 0 ] && [ -z "$x_out" ]; then ok; else bad "2518: prose test after build passes (ec=$x_ec, out=$x_out)"; fi
+printf 'Refs #2518\n\n## Acceptance\n- [ ] Do not run xcodebuild -scheme App test with no filter.\n\n## Out of scope\nNothing.\n\n## Allowed files\n- script/foo.sh\n\nGrill approved: fixture\n\n## Verify\nbash script/checks-local.sh\n' >"$tmp/x2518-acc.md"
+x_out=$(bash "$lint" "$tmp/x2518-acc.md" 2>&1); x_ec=$?
+if [ "$x_ec" -eq 0 ] && [ -z "$x_out" ]; then ok; else bad "2518: xcodebuild test outside Verify passes (ec=$x_ec, out=$x_out)"; fi
+
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

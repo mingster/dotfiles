@@ -1,0 +1,1 @@
+- `brief-lint.sh` rejects a Verify command that runs `xcodebuild` with the `test` action and no `-only-testing:` argument. The message names the fix. (#2518)
