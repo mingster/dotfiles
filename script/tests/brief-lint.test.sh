@@ -1348,5 +1348,47 @@ if [ "$d_ec" -eq 0 ] && [ -z "$d_out$d_err" ]; then ok; else bad "2369: one deci
 d2369 'script/usage-gate.py, script/worker-placement.py, script/extra.sh' 'Decision owner: usage-gate.py\n' 'Size: S'
 if [ "$d_ec" -eq 0 ] && [ -z "$d_out$d_err" ]; then ok; else bad "2369: the owner line is not an extra Size S file (ec=$d_ec, stderr=$d_err)"; fi
 
+# 2501: a qa-sdet or fullstack-dev brief naming iOS simulator work needs a Simulator: line (placement routes on it).
+s2501() { # <role> <acceptance item> <allowed files> [extra header lines] [verify body]
+  printf 'Refs #2501\nRole: %s\n%b\n## Acceptance\n- [ ] %s\n\n## Out of scope\nNothing.\n\n## Allowed files\n- %s\n\nGrill approved: fixture\n\n## Verify\n%b\n' \
+    "$1" "${4:-}" "$2" "$3" "${5:-bash script/checks-local.sh}" >"$tmp/s2501.md"
+  set +e
+  out=$(bash "$lint" "$tmp/s2501.md" 2>&1); ec=$?
+  set -e
+}
+s_msg='brief-lint: iOS simulator work needs a Simulator: line; add Simulator: yes or Simulator: no'
+for role in qa-sdet fullstack-dev fullstack-dev-strong; do
+  for item in 'Run xcodebuild test on the app scheme.' 'Run `bash scripts/build-and-test.sh` and report.' 'iOS unit tests pass.' 'Attach a simulator screenshot of the login page.'; do
+    s2501 "$role" "$item" src/app.ts
+    if [ "$ec" -eq 1 ] && [ "$out" = "$s_msg" ]; then ok; else bad "2501: $role brief with '$item' and no Simulator: line fails (ec=$ec, out=$out)"; fi
+  done
+done
+for a in 'ios/App/LoginView.swift' 'apps/iOS/Model.swift'; do
+  s2501 fullstack-dev 'Login works.' "$a"
+  if [ "$ec" -eq 1 ] && [ "$out" = "$s_msg" ]; then ok; else bad "2501: Allowed files $a without Simulator: fails (ec=$ec, out=$out)"; fi
+done
+s2501 qa-sdet 'Report the Verdict.' src/app.ts '' '```bash\nxcodebuild test -scheme App\nbash script/checks-local.sh\n```'
+if [ "$ec" -eq 1 ] && [ "$out" = "$s_msg" ]; then ok; else bad "2501: xcodebuild inside a Verify fence counts (ec=$ec, out=$out)"; fi
+for sim in 'Simulator: yes' 'Simulator: no' 'simulator: YES'; do
+  s2501 qa-sdet 'iOS unit tests pass.' ios/App/LoginView.swift "$sim\n"
+  if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2501: '$sim' passes (ec=$ec, out=$out)"; fi
+done
+for sim in 'Simulator: maybe' 'Simulator:' '- Simulator: yes' '**Simulator:** yes'; do
+  s2501 fullstack-dev 'iOS unit tests pass.' src/app.ts "$sim\n"
+  if [ "$ec" -eq 1 ] && [ "$out" = "$s_msg" ]; then ok; else bad "2501: '$sim' is not a line placement reads (ec=$ec, out=$out)"; fi
+done
+# Not iOS work: other roles, Out of scope and Context mentions, look-alike paths, and the simulator shutdown Finish line.
+s2501 architect-pm 'iOS unit tests pass.' src/app.ts
+if [ "$ec" -eq 0 ]; then ok; else bad "2501: architect-pm is not checked (ec=$ec, out=$out)"; fi
+for a in 'scenarios/login.feature' 'src/portfolios/list.ts' 'docs/ios.md'; do
+  s2501 fullstack-dev 'Works.' "$a"
+  if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2501: Allowed files $a is not iOS (ec=$ec, out=$out)"; fi
+done
+printf 'Refs #2501\nRole: qa-sdet\n\n## Context\nThe last verifier ran xcodebuild and iOS unit tests on the wrong host.\n\n## Acceptance\n- [ ] Done.\n- [ ] Before worker_done, shut down any simulator, emulator or dev server you started.\n\n## Out of scope\nxcodebuild, build-and-test.sh and simulator screenshot work.\n\n## Allowed files\n- src/app.ts\n\n## Verify\nbash script/checks-local.sh\n' >"$tmp/s2501-quiet.md"
+set +e
+out=$(bash "$lint" "$tmp/s2501-quiet.md" 2>&1); ec=$?
+set -e
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2501: Context, Out of scope and the shutdown line are not iOS work (ec=$ec, out=$out)"; fi
+
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
