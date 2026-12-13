@@ -12359,11 +12359,9 @@ def _issue_scan_pass(
                         log_bits.append('rework_fail_builder=%d' % pr_num)
                         continue
                 # A FAIL goes to architect-pm for redesign first, never to an automatic builder (#1209).
-                # fleet-watch starts that PM itself, once per head (#2506).
+                # fleet-watch starts that PM itself, once per head (#2506). A pass-budget hold is not
+                # recorded, so a later pass can still start it, and this pass keeps the digest line.
                 if not fail_noted.get(head):
-                    fail_noted[head] = True
-                    if persist_state:
-                        persist_state()
                     if explicit_off:
                         can_start = 'issue scan drained'
                     elif refused:
@@ -12377,6 +12375,10 @@ def _issue_scan_pass(
                     line, started = start_fail_pm(
                         config, repo, pr_row, workers, start_worker, pick_fn=pick_fn, can_start=can_start)
                     notices.append(line)
+                    if not str(line).endswith('(not started: pass budget)'):
+                        fail_noted[head] = True
+                        if persist_state:
+                            persist_state()
                     if started:
                         extra_starts += 1
                         log_bits.append('fail_pm_start=%d' % pr_num)
