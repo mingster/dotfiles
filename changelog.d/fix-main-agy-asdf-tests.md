@@ -1,0 +1,1 @@
+- Script tests: the fleet toolchain check no longer spells a failed agy update message in a way the agy wrapper guard reads as a direct launch, and the pr-review and worktree-setup tests pin asdf before changing HOME, so both guards pass on main again (#2553).
