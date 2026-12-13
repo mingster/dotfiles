@@ -5,7 +5,8 @@ Wired from each agent team's .claude/settings.json. For every
 `orca orchestration worker-start ... --agent <id>` in the command it runs
 `usage-gate.py check --provider <id>` (claude, cursor, antigravity and grok, whose gate is one live worker per host) and denies the
 command when the gate exits 3, with the gate's reason and reset time.
-Antigravity gates on the named --model pool, or the approved Gemini Flash pool without a model.
+Antigravity gates on the named --model pool, or the approved Gemini Flash pool without a model. A provider with a
+worker ceiling (Antigravity) passes the title role to check and never uses the 30 s cached allow (#2515).
 Cursor forwards --model so non-Composer models reach the gate's unknown path (ADR 0001).
 Known roles from the task title receive advisory `pick --role` recommendations. A command scoped USAGE_GATE_OVERRIDE reason bypasses
 routing enforcement and is logged, but never bypasses the weekly ceiling gate.
@@ -229,8 +230,22 @@ def cache_file(provider, model):
     return os.path.join(state, "hook-allow-" + re.sub(r"[^\w.-]", "_", f"{provider}-{model or ''}") + ".json")
 
 
+def worker_ceiling_providers():
+    """Providers with a worker ceiling in the gate config. On a read error every gated provider counts."""
+    try:
+        with open(os.environ.get("USAGE_GATE_CONFIG", os.path.join(os.path.dirname(GATE), "usage-gate.config.json"))) as f:
+            return set(json.load(f).get("worker_ceilings", {}))
+    except Exception:
+        return GATED
+
+
 def cached_allow(provider, model):
-    """The gate's last allowed reading for this provider and pool, if it is fresh."""
+    """The gate's last allowed reading for this provider and pool, if it is fresh.
+
+    A provider with a worker ceiling is never cached (#2515): an elon allow at 94, or a worker allow taken
+    before another worker added its reserve, must not let the next worker start past the ceiling."""
+    if provider in worker_ceiling_providers():
+        return None
     try:
         with open(cache_file(provider, model)) as f:
             entry = json.load(f)
@@ -291,9 +306,12 @@ def main():
             denial = routing(start)
             if denial:
                 blocked.append(denial)
+    # The role picks the ceiling for a provider with a worker ceiling: elon keeps the higher one (#2515).
+    capped = worker_ceiling_providers()
     checks = dict.fromkeys((start["provider"], start.get("model")
-                            if start["provider"] in ("antigravity", "cursor") else None) for start in commands)
-    for provider, model in checks:
+                            if start["provider"] in ("antigravity", "cursor") else None,
+                            start.get("role") if start["provider"] in capped else None) for start in commands)
+    for provider, model, role in checks:
         if provider not in GATED:
             blocked.append(f"Usage gate: no usage reading for agent {provider or '(none given)'}; "
                            "name a gated agent with --agent.")
@@ -305,6 +323,8 @@ def main():
             # Preserve unknown for a named pool; another pool cannot supply its quota.
             if model:
                 args += ["--model", model]
+            if role:
+                args += ["--role", role]
             r = subprocess.run(args, capture_output=True, text=True, timeout=25)
             detail = json.loads(r.stdout or "{}")
         except Exception as e:

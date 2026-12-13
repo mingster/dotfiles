@@ -8,6 +8,8 @@ check --provider NAME exits 0 allowed, 3 ceiling reached (or daily cap, automati
 least 10 points under the ceiling (allowed with a note); otherwise it is unknown and blocks.
 Antigravity with no reading is allowed in check and pick alike (owner 2026-11-12, 2026-11-13);
 the worker stops at its first quota or sign-in error.
+worker_ceilings in the config caps every role but elon below its ceiling: check, show and pick with any other
+--role, or none, stop Antigravity at 90, and --role elon keeps 95 (owner 2026-12-13, #2515).
 --auto marks an automatic start (fleet-watch issue scan and babysit pass it). Only an
 automatic start is blocked by the daily cap; manual and coordinator starts never are, they
 get the note "pacing: prefer a lighter model".
@@ -116,9 +118,13 @@ def load_config():
         return json.load(f)
 
 
-def ceiling_for(provider):
+def ceiling_for(provider, role=None):
+    """The provider ceiling. A worker_ceilings entry caps every role but elon, so the coordinator keeps
+    headroom (owner 2026-12-13, #2515: worker Antigravity starts stop at 90, elon keeps 95)."""
     config = load_config()
-    return float(config["ceilings"].get(provider, config["default_ceiling"]))
+    ceiling = float(config["ceilings"].get(provider, config["default_ceiling"]))
+    worker = config.get("worker_ceilings", {}).get(provider)
+    return ceiling if worker is None or role == "elon" else min(ceiling, float(worker))
 
 
 def epoch(at):
@@ -1121,14 +1127,14 @@ def paused_result(provider, pause):
             "reading_age_min": None, "blocked_until": until, "blocked_until_local": local(until)}
 
 
-def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=False, host=None):
+def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=False, host=None, role=None):
     live_clock = now is None
     now = time.time() if live_clock else now
     pause = active_pause(provider, model, now)
     if pause:
         return paused_result(provider, pause)
     if ceiling is None:
-        ceiling = ceiling_for(provider)
+        ceiling = ceiling_for(provider, role)
     if provider == "grok":
         return grok_result(host)
     if provider == "antigravity":
@@ -1746,7 +1752,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         if key not in rows:
             rows[key] = (copilot_result(role, hosts, key[1]) if entry["provider"] == "copilot"
                          else run(entry["provider"], cap, ceiling, per_worker=per_worker, model=key[1], auto=auto,
-                              **({"host": target} if target and entry["provider"] == "grok" else {})))
+                              role=role, **({"host": target} if target and entry["provider"] == "grok" else {})))
             if entry["provider"] == "grok" and (bounded or grok_last or (role == "qa-sdet" and verifiers is not None)):
                 rows[key] = grok_verifier_row(rows[key], hosts)
     known = antigravity_models() if any(e["provider"] == "antigravity" for e in chain) else None
@@ -1922,11 +1928,11 @@ def main(argv=None):
         elif name == "antigravity" and a.cmd == "show":
             pools = READERS[name]() or {}
             running, points = running_reserve(name, a.reserve) if pools else (None, 0.0)
-            out.extend(antigravity_result(pools, a.ceiling or ceiling_for(name), time.time(), pool=pool,
+            out.extend(antigravity_result(pools, a.ceiling or ceiling_for(name, a.role), time.time(), pool=pool,
                                          reserve=points, running=running)
                        for pool in ("claude", "gemini-flash", "gemini-pro"))
         else:
-            out.append(run(name, a.cap, a.ceiling, per_worker=a.reserve, model=a.model, auto=a.auto,
+            out.append(run(name, a.cap, a.ceiling, per_worker=a.reserve, model=a.model, auto=a.auto, role=a.role,
                            **({"host": a.host[0]} if name == "grok" and len(a.host) == 1 else {})))
     if a.cmd == "show" and not a.json:
         print(table(out))
