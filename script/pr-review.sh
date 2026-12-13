@@ -62,6 +62,18 @@ sys.exit(0 if fw.size_m_backend_eligible(issues, [p for p in sys.argv[3].splitli
 PY
 }
 
+# #2525: true when <model> is a Strong reviewer of another family than the Builder line in <body> (fleet-watch.py rule).
+review_strong_cross_family() { # <model> <body>
+  [ -f "$PR_REVIEW_DIR/fleet-watch.py" ] || return 1
+  python3 - "$PR_REVIEW_DIR/fleet-watch.py" "$1" "$2" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("fleet_watch", sys.argv[1])
+fw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fw)
+sys.exit(0 if fw.strong_cross_family_review(sys.argv[2], sys.argv[3]) else 1)
+PY
+}
+
 review_author_family() {
   python3 - "$1" "$2" <<'PY'
 import json, os, re, subprocess, sys
@@ -589,6 +601,15 @@ PY
         ;;
     esac
     review_effort=${review_effort:-medium}
+  fi
+  # #2525: the size:M backend lane needs a Strong reviewer of another family than the Builder line. Antigravity reviews on
+  # gemini-4-neon-high. A pick that is still not Strong cross-family (Grok, an older Copilot model, or the same-family
+  # Claude fallback when no other family has room) reviews as usual, and the PR keeps its qa verifier.
+  if [ "$size_m_backend" -eq 1 ]; then
+    [ "$review_agent" != antigravity ] || review_model=gemini-4-neon-high
+    if ! review_strong_cross_family "$review_model" "$(jq -r '.body // ""' "$work/pr.json")"; then
+      echo "size:M backend: reviewer $review_agent/$review_model is not a Strong reviewer of another family than the builder; the PR keeps its qa verifier" >&2
+    fi
   fi
   model=$review_model
 }

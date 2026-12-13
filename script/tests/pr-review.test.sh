@@ -133,7 +133,7 @@ echo "$*" > "$FAKE/gate-args"
 echo "$*" >> "$FAKE/gate-log"
 # #2525: no room once Grok is avoided, so pr-review.sh picks again without avoiding it.
 case "$*" in *"--avoid-provider grok"*) [ -z "${FAKE_GATE_ONLY_GROK:-}" ] || exit 1 ;; esac
-echo "--agent claude --model ${FAKE_GATE_MODEL:-sonnet}"
+echo "--agent ${FAKE_GATE_AGENT:-claude} --model ${FAKE_GATE_MODEL:-sonnet}"
 F
 chmod +x "$tmp/review-usage-gate"
 chmod +x "$tmp/gh" "$tmp/claude" "$tmp/git"
@@ -174,7 +174,7 @@ run_pr() {
     FAKE_DUAL_DISAGREE="${FAKE_DUAL_DISAGREE:-}" \
     FAKE_PR_STATE="${FAKE_PR_STATE:-}" \
     FAKE_HEAD_REF="${FAKE_HEAD_REF:-}" \
-    bash "$root/script/pr-review.sh" "$pr_num" "$pr_head" >/dev/null
+    bash "$root/script/pr-review.sh" "$pr_num" "$pr_head" >/dev/null 2> >(tee "$tmp/run-err" >&2)
 }
 fail() { echo "FAIL: $1"; exit 1; }
 issue_comments_set
@@ -468,9 +468,20 @@ issue_comments_set
 printf 'Review: PASS\n' > "$tmp/answer"
 echo '{"labels":[{"name":"size:M"},{"name":"P2"}],"body":"## Task\nParse it.\n"}' > "$tmp/issue-json"
 printf 'src/lib/parse.ts\nsrc/lib/parse.test.ts\n' > "$tmp/files"
+# A Claude build: the gate offers a Strong Copilot model of another family, which qualifies.
+printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=opus\n' > "$tmp/pr-body"
+printf '#!/usr/bin/env bash\necho "$*" > "$FAKE/copilot-args"\ncat "$FAKE/answer"\n' > "$tmp/copilot"; chmod +x "$tmp/copilot"
+FAKE_GATE_AGENT=copilot FAKE_GATE_MODEL=gpt-6-luna run
+grep -qE "^Review: PASS head=$sha model=gpt-6-luna( patch=[^ ]+)?\$" "$tmp/posted" || fail "a Claude size:M backend build gets the Strong gpt-6-luna reviewer"
+sed -n 1p "$tmp/gate-log" | grep -q -- '--avoid-provider grok' || fail "a size:M backend PR skips the Grok reviewer"
+grep -q 'keeps its qa verifier' "$tmp/run-err" && fail "a Strong cross-family pick is not reported as keeping the qa verifier"
+FAKE_GATE_AGENT=copilot FAKE_GATE_MODEL=gpt-5.6-luna run
+grep -q 'reviewer copilot/gpt-5.6-luna is not a Strong reviewer' "$tmp/run-err" || fail "an older Copilot model is reported as keeping the qa verifier"
+# Only the same-family Claude fallback has room: it reviews on the Strong model and says the PR keeps its qa verifier.
+rm -f "$tmp/pr-body"
 run
-grep -qE "^Review: PASS head=$sha model=fable( patch=[^ ]+)?\$" "$tmp/posted" || fail "a size:M backend PR gets the Strong reviewer"
-grep -q -- '--avoid-provider grok' "$tmp/gate-args" || fail "a size:M backend PR skips the Grok reviewer"
+grep -qE "^Review: PASS head=$sha model=fable( patch=[^ ]+)?\$" "$tmp/posted" || fail "a size:M backend PR gets the Strong Claude model on the same-family fallback"
+grep -q 'reviewer claude/fable is not a Strong reviewer of another family' "$tmp/run-err" || fail "the same-family fallback is reported as keeping the qa verifier"
 FAKE_GATE_ONLY_GROK=1 run
 [ "$(wc -l < "$tmp/gate-log" | tr -d ' ')" = 2 ] || fail "with no room besides Grok the pick runs again"
 sed -n 2p "$tmp/gate-log" | grep -q -- '--avoid-provider' && fail "the second pick avoids no provider"
