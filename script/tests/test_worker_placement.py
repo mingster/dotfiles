@@ -389,7 +389,8 @@ class LiveCheckGate(unittest.TestCase):
                                      'recent_file': str(tmp_path / 'recent.json'), 'repos': {}},
             }
             env = {'WORKER_PLACEMENT_COUNT_WORKERS': '0', 'LIVE_CHECK_CONFIG': str(ship_local)}
-            with mock.patch.dict(os.environ, env):
+            # Hermetic: a heavy job really running on this machine must not hold the test host.
+            with mock.patch.dict(os.environ, env), mock.patch.object(wp, 'heavy_busy_hosts', return_value={}):
                 return wp.pick_host(cfg, spec), wp.check_host(cfg, 'host-a', spec)
 
     VERIFIER = 'Worker role: qa-sdet\nRefs acme/app#7\nSetup: none\n\nVerify the PR.\n'

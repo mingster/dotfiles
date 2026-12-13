@@ -92,6 +92,7 @@ class PassRefusal(unittest.TestCase):
             with tempfile.TemporaryDirectory() as root, \
                     patch.dict(os.environ, {'LIVE_CHECK_CONFIG': str(ship_local)}), \
                     patch.object(wp, 'read_loads', return_value={'local': (0.5, 8, 0.5, None)}), \
+                    patch.object(wp, 'heavy_busy_hosts', return_value={}), \
                     patch.object(wp, 'live_worker_counts', return_value=({'local': 0}, set(), set())), \
                     patch.object(fw, 'fetch_lint_issue', return_value={'body': 'server work', 'comments': []}):
                 _notices, _lines, log = fw.babysit_pass(scan_config(root), {}, [], pr_fetch=lambda _r: [row],
