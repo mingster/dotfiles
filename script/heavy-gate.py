@@ -942,7 +942,8 @@ GONE, UNKNOWN = 'gone', 'unknown'  # never equal to a process start time
 
 
 def heavy_root():
-    return Path.home() / '.cache/heavy-gate'
+    """Where slots, job records and release markers live. HEAVY_GATE_STATE_DIR moves it (tests that call fleet-watch release code)."""
+    return Path(os.environ.get('HEAVY_GATE_STATE_DIR') or Path.home() / '.cache/heavy-gate')
 
 
 def run_ps(*args):
