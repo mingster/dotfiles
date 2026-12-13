@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tests for worktree-setup.sh: a stale worktree reaches origin/main, the main checkout stays untouched,
 # and node_modules is linked to the shared store entry only when it is missing (#2217).
+# A web/ checkout links web/.env.local only to a host file whose database name is the shared dev database (#2516).
 here=$(cd "$(dirname "$0")" && pwd)
 script="$here/../worktree-setup.sh"
 pass=0 fail=0
@@ -16,8 +17,12 @@ mkdir "$tmp/bin"
 printf '#!/bin/sh\necho "$*" >> "$BUN_LOG"\nmkdir -p node_modules\n' > "$tmp/bin/bun"
 chmod +x "$tmp/bin/bun"
 export BUN_LOG="$tmp/bun.log" PATH="$tmp/bin:$PATH" NODE_MODULES_STORE="$tmp/store"
+# Keep the new web env link off the real home file. The name is assembled so this public repo does not store the project word.
+_main_env_name=$(printf '%s%s' 'RI' 'BEN_MAIN_ENV')
+export "$_main_env_name=$tmp/no-such-env.local"
 
 g() { git -C "$1" "${@:2}" >/dev/null; }
+canon() { (cd "$(dirname "$1")" && printf '%s/%s\n' "$(pwd -P)" "$(basename "$1")"); }
 git init -q -b main "$tmp/origin"
 echo '{}' > "$tmp/origin/package.json"; echo lock1 > "$tmp/origin/bun.lock"; g "$tmp/origin" add -A; g "$tmp/origin" commit -qm one
 git clone -q "$tmp/origin" "$tmp/main"
@@ -72,6 +77,67 @@ grep -q '^Usage:' "$tmp/rej.out" && ok || bad "unknown argument prints usage"
 [ -z "$(git -C "$tmp/wt" config core.hooksPath)" ] && ok || bad "unknown argument changes no git config"
 (cd "$tmp/wt" && bash "$script" --git-only) && ok || bad "--git-only exits 0"
 [ ! -s "$BUN_LOG" ] && ok || bad "--git-only skips the install"
+
+# 2516: link web/.env.local only when the host file names the shared dev database.
+devdb=$(printf '%s%s' 'ri' 'ben_life_dev')
+secret_pw='pw-2516-not-for-print'
+secret_host='db2516.example'
+dev_url="postgres://appuser:${secret_pw}@${secret_host}:5432/${devdb}?schema=public"
+printf 'DATABASE_URL="%s"\n' "$dev_url" > "$tmp/host.env"
+export "$_main_env_name=$tmp/host.env"
+rm -f "$tmp/wt/web/.env.local"
+out=$(cd "$tmp/wt" && bash "$script" --git-only 2>&1) && ok || bad "git-only dev link exits 0"
+[ "$(canon "$(readlink "$tmp/wt/web/.env.local")")" = "$(canon "$tmp/host.env")" ] && ok || bad "git-only links the dev file"
+case $out in
+  *"$secret_pw"*|*"$secret_host"*|*"$dev_url"*|*"$devdb"*) bad "git-only printed a secret or url" ;;
+  *) ok ;;
+esac
+
+# a playground password on the dev database still links (the database name is what counts)
+rm -f "$tmp/wt/web/.env.local"
+printf 'DATABASE_URL="postgres://appuser:playground@%s:5432/%s"\n' "$secret_host" "$devdb" > "$tmp/host.env"
+(cd "$tmp/wt" && bash "$script" --git-only >/dev/null 2>&1) && ok || bad "dev db with playground password exits 0"
+[ "$(canon "$(readlink "$tmp/wt/web/.env.local")")" = "$(canon "$tmp/host.env")" ] && ok || bad "playground password still links the dev file"
+
+# playground and production database names are not linked
+for bad_db in playground production; do
+  rm -f "$tmp/wt/web/.env.local"
+  printf 'DATABASE_URL="postgres://appuser:%s@%s:5432/%s"\n' "$secret_pw" "$secret_host" "$bad_db" > "$tmp/bad.env"
+  export "$_main_env_name=$tmp/bad.env"
+  out=$(cd "$tmp/wt" && bash "$script" --git-only 2>&1) && ok || bad "$bad_db run exits 0"
+  [ ! -e "$tmp/wt/web/.env.local" ] && [ ! -L "$tmp/wt/web/.env.local" ] && ok || bad "$bad_db file is not linked"
+  case $out in
+    *"$secret_pw"*|*"$secret_host"*|*"$bad_db"*) bad "$bad_db run printed a secret or url" ;;
+    *) ok ;;
+  esac
+done
+
+# an existing web/.env.local is kept, file or link
+export "$_main_env_name=$tmp/host.env"
+printf 'DATABASE_URL="%s"\n' "$dev_url" > "$tmp/host.env"
+rm -f "$tmp/wt/web/.env.local"
+printf 'KEEP=1\n' > "$tmp/wt/web/.env.local"
+(cd "$tmp/wt" && bash "$script" --git-only >/dev/null 2>&1) && ok || bad "existing file run exits 0"
+[ ! -L "$tmp/wt/web/.env.local" ] && grep -q '^KEEP=1$' "$tmp/wt/web/.env.local" && ok || bad "existing file is not overwritten"
+ln -sfn "$tmp/bad.env" "$tmp/wt/web/.env.local"
+(cd "$tmp/wt" && bash "$script" >/dev/null 2>&1) && ok || bad "existing link run exits 0"
+[ "$(canon "$(readlink "$tmp/wt/web/.env.local")")" = "$(canon "$tmp/bad.env")" ] && ok || bad "existing link is not overwritten"
+
+# full setup (not only --git-only) links too
+rm -f "$tmp/wt/web/.env.local"
+(cd "$tmp/wt" && bash "$script" >/dev/null 2>&1) && ok || bad "full setup dev link exits 0"
+[ "$(canon "$(readlink "$tmp/wt/web/.env.local")")" = "$(canon "$tmp/host.env")" ] && ok || bad "full setup links the dev file"
+
+# with the override unset, the main checkout file is the host file
+mkdir -p "$tmp/main/web" "$tmp/empty-home"
+printf 'DATABASE_URL="%s"\n' "$dev_url" > "$tmp/main/web/.env.local"
+rm -f "$tmp/wt/web/.env.local"
+out=$(cd "$tmp/wt" && env -u "$_main_env_name" HOME="$tmp/empty-home" bash "$script" --git-only 2>&1) && ok || bad "common-dir link exits 0"
+[ "$(canon "$(readlink "$tmp/wt/web/.env.local")")" = "$(canon "$tmp/main/web/.env.local")" ] && ok || bad "common-dir parent file is linked"
+case $out in
+  *"$secret_pw"*|*"$secret_host"*|*"$dev_url"*|*"$devdb"*) bad "common-dir run printed a secret or url" ;;
+  *) ok ;;
+esac
 
 echo "worktree-setup: $pass passed, $fail failed"
 [ "$fail" = 0 ]
