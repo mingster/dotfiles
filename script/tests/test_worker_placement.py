@@ -492,6 +492,15 @@ class AndroidHostsRouting(unittest.TestCase):
         self.assertFalse(picked['ok'])
         self.assertIn('android_hosts', picked['reason'])
 
+    def test_an_unreadable_brief_counts_as_android(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_path = Path(tmp) / 'spec.md'
+            spec_path.write_text(self.ANDROID)
+            with mock.patch.object(Path, 'read_text', side_effect=OSError('denied')):
+                self.assertTrue(wp.needs_android(spec_path))
+
     def test_an_ios_start_still_routes_only_to_ios_hosts_without_android_hosts(self):
         picked, checked_a, checked_b = self._run(self.IOS, {'ios_hosts': ['host-a']})
         self.assertEqual(picked['host'], 'host-a')

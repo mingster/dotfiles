@@ -203,7 +203,7 @@ def needs_android(spec_path: Path | None) -> bool:
     try:
         return bool(ANDROID_LINE.search(spec_path.read_text(encoding='utf-8', errors='replace')))
     except OSError:
-        return False
+        return True  # unreadable: hold for an android host rather than place it anywhere
 
 
 def ios_hosts(config: dict) -> set[str] | None:
