@@ -17,13 +17,13 @@ review_model_pick() {
   REVIEW_MODEL=sonnet
   REVIEW_MODEL_DUAL=0
   if [ "${REVIEW_MODEL_HAS_REVIEW_STRONG:-0}" -eq 1 ]; then
-    REVIEW_MODEL=opus
+    REVIEW_MODEL=fable
   fi
   if grep -qiE "$REVIEW_MODEL_STRONG" <<<"${REVIEW_MODEL_NAMES_MULTILINE:-}"; then
-    REVIEW_MODEL=opus
+    REVIEW_MODEL=fable
   fi
   if grep -qiE "$REVIEW_MODEL_MONEY" <<<"${REVIEW_MODEL_NAMES_MULTILINE:-}"; then
-    REVIEW_MODEL=opus
+    REVIEW_MODEL=fable
     REVIEW_MODEL_DUAL=1
   fi
 }
@@ -532,9 +532,11 @@ PY
     echo "usage gate returned no reviewer" >&2
     exit 1
   }
-  # Never raise to opus when opus built the PR: the reviewer model must differ from the builder model.
-  if [ "$review_agent" = claude ] && [ "$builder_model" != opus ] && { [ "$REVIEW_MODEL" = opus ] || [ "$has_review_strong" -eq 1 ]; }; then
-    review_model=opus
+  # Strong review runs Fable, then Opus (owner 2026-12-12, #2499). The reviewer model must differ from the builder model:
+  # a Fable builder gets Opus. Fable, Opus and Sonnet are one family (usage-gate.py family), so this is a model change only.
+  if [ "$review_agent" = claude ] && { [ "$REVIEW_MODEL" = fable ] || [ "$has_review_strong" -eq 1 ]; }; then
+    review_model=fable
+    case "$builder_model" in *fable*) review_model=opus ;; esac
     review_effort=${review_effort:-medium}
   fi
   model=$review_model

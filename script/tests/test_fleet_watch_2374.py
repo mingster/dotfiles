@@ -344,10 +344,10 @@ class RefusedCopilotAndGrokNeverLoop(unittest.TestCase):
         run_pass(3)
         self.assertEqual(pass_agents[-1], 'grok')
 
-        # Pass 3: BOTH Copilot and Grok were refused -> falls back to same-family Claude opus, NEVER Copilot or Grok!
+        # Pass 3: BOTH Copilot and Grok were refused -> falls back to same-family Claude fable, NEVER Copilot or Grok!
         started3 = run_pass(0)
         self.assertEqual(pass_agents[-1], 'claude')
-        self.assertEqual(started3[0][started3[0].index('--model') + 1], 'opus')
+        self.assertEqual(started3[0][started3[0].index('--model') + 1], 'fable')
 
     def test_refused_copilot_or_grok_issue_start_never_loops_on_same_provider(self):
         """Non-builder issue (role:qa) whose Copilot or Grok start is refused moves off that provider next pass."""

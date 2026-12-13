@@ -118,6 +118,7 @@ class FamilyCli(unittest.TestCase):
             ('fullstack-dev', 'claude-sonnet-5-5-medium', 'claude'),
             ('no-such-agent', 'sonnet', 'claude'),
             ('no-such-agent', 'opus', 'claude'),
+            ('no-such-agent', 'fable', 'claude'),
             ('fullstack-dev', 'grok-4.7-high', 'grok'),
             ('cursor', 'grok-4.7-high', 'grok'),
         ]
@@ -183,6 +184,46 @@ class ChoosePick(unittest.TestCase):
         self.assertEqual(
             fw.choose_pick(data, avoid=('claude', 'opus')),
             ('claude', 'sonnet', 'same-family-different-model'),
+        )
+
+    def test_choose_pick_follows_the_gate_order_for_broad_and_sensitive_builders(self):
+        # #2509: usage-gate.py pick owns the order (Claude Opus, Antigravity, Grok); choose_pick only walks it
+        def gate(*blocked, sensitive=False):
+            chain = ([('claude', 'opus'), ('antigravity', 'gemini-4-neon-high')] if sensitive else
+                     [('claude', 'opus'), ('antigravity', 'gemini-4-neon-medium'), ('grok', 'grok-4.7')])
+            candidates = [{'provider': p, 'model': m, 'eligible': p not in blocked,
+                           'verdict': 'blocked' if p in blocked else 'allowed'} for p, m in chain]
+            return {'selected': next((c for c in candidates if c['eligible']), None), 'candidates': candidates}
+
+        self.assertEqual(fw.choose_pick(gate()), ('claude', 'opus', ''))
+        self.assertEqual(fw.choose_pick(gate('claude')), ('antigravity', 'gemini-4-neon-medium', ''))
+        self.assertEqual(fw.choose_pick(gate('claude', 'antigravity')), ('grok', 'grok-4.7', ''))
+        self.assertIsNone(fw.choose_pick(gate('claude', 'antigravity', 'grok')))
+        self.assertEqual(fw.choose_pick(gate('claude', sensitive=True)), ('antigravity', 'gemini-4-neon-high', ''))
+        self.assertIsNone(fw.choose_pick(gate('claude', 'antigravity', sensitive=True)))
+
+    def test_6_a_fallback_candidate_that_is_the_builder_full_id_is_never_returned(self):
+        # #2499 Fix round 1 test 6: claude-fable-5-2 is fable, so the gate's fable candidate is skipped for opus
+        data = {'candidates': [
+            {'provider': 'claude', 'model': 'fable', 'verdict': 'allowed', 'eligible': False, 'same_family_fallback': True},
+            {'provider': 'claude', 'model': 'opus', 'verdict': 'allowed', 'eligible': False, 'same_family_fallback': True}]}
+        self.assertEqual(fw.choose_pick(data, avoid=('claude', 'claude-fable-5-2')),
+                         ('claude', 'opus', 'same-family-different-model'))
+
+    def test_a_fable_builder_is_claude_family_and_the_fallback_is_a_different_claude_model(self):
+        data = {'selected': {'provider': 'claude', 'model': 'fable', 'eligible': True},
+                'candidates': [{'provider': 'cursor', 'model': 'grok-4.7-high', 'eligible': True}]}
+        self.assertEqual(fw.choose_pick(data, avoid=('claude', 'fable')), ('cursor', 'grok-4.7-high', ''))
+        # another family refused: the same-family loop offers opus, never the fable builder pair
+        self.assertEqual(
+            fw.choose_pick({'candidates': [{'provider': 'claude', 'model': 'fable', 'verdict': 'allowed', 'eligible': False}]},
+                           avoid=('claude', 'fable'), avoid_providers=('cursor',)),
+            ('claude', 'opus', 'same-family-different-model'),
+        )
+        self.assertEqual(
+            fw.choose_pick({'candidates': [{'provider': 'claude', 'model': 'sonnet', 'verdict': 'allowed', 'eligible': False}]},
+                           avoid=('claude', 'opus'), avoid_providers=('cursor',)),
+            ('claude', 'fable', 'same-family-different-model'),
         )
 
     def test_exact_pair_never_wins(self):

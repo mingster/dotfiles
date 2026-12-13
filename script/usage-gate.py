@@ -13,12 +13,18 @@ automatic start is blocked by the daily cap; manual and coordinator starts never
 get the note "pacing: prefer a lighter model".
 show [--json] includes the exact source and reading age; pick --role ROLE retains
 its existing flags. Builder roles (fullstack-dev and Light) walk Claude, then Antigravity only when Claude
-is blocked, which reserves Antigravity quota for the coordinator (owner 2026-12-11, #2439). No Grok unless
---bounded. elon walks Antigravity, then Claude; every other role walks Claude, then Antigravity, then Grok
-grok-4.7, nothing after.
+is blocked, which reserves Antigravity quota for the coordinator (owner 2026-12-11, #2439). Broad fullstack-dev
+work is Claude Opus, Antigravity gemini-4-neon-medium, then Grok on a grok_hosts host with a free slot;
+fullstack-dev --sensitive is Claude Opus high, then Antigravity gemini-4-neon-high, never Grok (owner 2026-12-13,
+#2509). A Light role takes no Grok unless --bounded. elon walks Antigravity, then Claude; every other role walks
+Claude, then Antigravity, then Grok grok-4.7, nothing after.
+pick --skip-model MODEL drops a Claude model that has no quota or was refused. Avoid and skip compare Claude
+models with claude_model(), so claude-fable-5-2-high is fable (#2499).
 When all three are blocked, pick reports queue.
 pick --bounded (task-fit routing, owner 2026-12-05, #2372): a bounded fullstack-dev or Light unit takes Grok first
 when a Grok slot is free on a grok_hosts host, then Claude, then Antigravity. --sensitive and Strong units ignore it.
+pick --tier strong (size:L) is Claude Fable, Opus, then Antigravity gemini-4-neon-high, and wins over --sensitive.
+pick --tier medium (size:M) is Claude Opus, then Sonnet; --sensitive wins over it.
 pick --no-ui (same): a qa-sdet or reviewer pick for a PR with no UI file takes Copilot first when its gate allows,
 then the rest of the verifier order. Other roles ignore it.
 The verifier of a PR (qa-sdet, reviewer) comes from VERIFIERS, one table of builder family to
@@ -77,8 +83,9 @@ CURSOR_BUILD_MODEL = "grok-4.7-high"
 CURSOR_URGENT_MODEL = "grok-4.7-high-fast"
 CURSOR_REVIEW_MODEL = "grok-4.7-high"
 CURSOR_MODELS = (CURSOR_BUILD_MODEL, CURSOR_URGENT_MODEL, CURSOR_REVIEW_MODEL)
-STRONG_NO_GROK = ("elon", "architect-pm", "secops-finops", "fullstack-dev-strong")  # these roles never take Cursor or Grok
+STRONG_NO_GROK = ("elon", "architect-pm", "secops-finops", "fullstack-dev-strong", "fullstack-dev-sensitive")  # these roles never take Cursor or Grok
 STRONG_TIER_ROLE = "fullstack-dev-strong"  # --tier strong walks this preset chain (#1396)
+SENSITIVE_ROLE = "fullstack-dev-sensitive"  # fullstack-dev --sensitive walks this preset chain, never Grok (#2509)
 GROK_MODEL = "grok-4.7"
 GROK_MAX_LIVE = 1  # Grok has no usage API: its gate is one live worker per host
 GROK_BLOCK_FILE = os.environ.get("USAGE_GATE_GROK_FILE", HOME + "/.claude/state/grok-exhausted.json")
@@ -1575,7 +1582,7 @@ def role_chain(role):
 
 def is_builder_role(role):
     """Implementation and light units: their chain is forced to the provider priority order."""
-    if role in ("fullstack-dev", STRONG_TIER_ROLE):
+    if role in ("fullstack-dev", STRONG_TIER_ROLE, SENSITIVE_ROLE):
         return True
     presets = load_presets()
     roles = presets.get("roles", {})
@@ -1590,18 +1597,36 @@ def grok_entry(chain):
     return found[0] if found else {"provider": "grok", "model": GROK_MODEL}
 
 
-def order_builder_chain(chain, sensitive=False, bounded=False):
-    """Claude, then Antigravity (owner 2026-12-11, #2439). No Grok builder, except that a bounded unit
-    that is not sensitive puts Grok first (owner 2026-12-05, #2372)."""
+def order_builder_chain(chain, sensitive=False, bounded=False, grok_last=False):
+    """Claude, then Antigravity (owner 2026-12-11, #2439). A bounded unit that is not sensitive puts Grok first
+    (owner 2026-12-05, #2372). grok_last (broad fullstack-dev work, owner 2026-12-13, #2509) puts Grok after
+    Antigravity. A sensitive unit never takes Grok."""
     claude = [entry for entry in chain if entry.get("provider") == "claude"]
     antigravity = [entry for entry in chain if entry.get("provider") == "antigravity"]
-    return [*([grok_entry(chain)] if bounded and not sensitive else []), *claude, *antigravity]
+    first = bounded and not sensitive
+    last = grok_last and not sensitive and not first
+    return [*([grok_entry(chain)] if first else []), *claude, *antigravity, *([grok_entry(chain)] if last else [])]
+
+
+_CLAUDE_MODELS = ("fable", "opus", "sonnet", "haiku")
+
+
+def claude_model(name):
+    """fable, opus, sonnet or haiku when the id names it (claude-fable-5-2-high is fable), else None.
+    The one matcher for avoid and skip compares: two ids are the same Claude model when both map to the same word."""
+    lowered = (name or "").lower() if isinstance(name, str) else ""
+    return next((word for word in _CLAUDE_MODELS if word in lowered), None)
+
+
+def same_claude_model(left, right):
+    word = claude_model(left)
+    return word is not None and word == claude_model(right)
 
 
 def family(entry):
     """One model-family map. ship.sh and fleet-watch call model_family, which uses this."""
     provider, model = entry["provider"], entry["model"]
-    if model.startswith(("claude-", "sonnet", "opus")) or provider == "claude":
+    if model.startswith(("claude-", "sonnet", "opus", "fable")) or provider == "claude":
         return "claude"
     if model.startswith("gpt-"):
         return "gpt"
@@ -1621,6 +1646,7 @@ def model_family(agent, model):
 
 
 _CLAUDE_FALLBACK = (
+    {"provider": "claude", "model": "fable", "effort": "high"},
     {"provider": "claude", "model": "opus", "effort": "high"},
     {"provider": "claude", "model": "sonnet", "effort": "medium"},
 )
@@ -1638,8 +1664,8 @@ def _verifiers_blocked(chain, families, rows):
     return saw
 
 
-def _mark_claude_fallback(candidates, chain, rows, avoid_model=None):
-    """When no other family has quota, offer Opus and Sonnet and select the first."""
+def _mark_claude_fallback(candidates, chain, rows, avoid_model=None, skip_model=None):
+    """When no other family has quota, offer Fable, Opus and Sonnet and select the first."""
     base = next((candidate for candidate in candidates if family(candidate) == "claude"), None)
     if base is None:
         return None
@@ -1653,7 +1679,7 @@ def _mark_claude_fallback(candidates, chain, rows, avoid_model=None):
     present = {(candidate["provider"], candidate["model"]) for candidate in candidates}
     for extra in _CLAUDE_FALLBACK:
         pair = (extra["provider"], extra["model"])
-        if extra["model"] == avoid_model:
+        if same_claude_model(extra["model"], avoid_model) or same_claude_model(extra["model"], skip_model):
             continue
         if pair in present:
             for candidate in candidates:
@@ -1668,7 +1694,8 @@ def _mark_claude_fallback(candidates, chain, rows, avoid_model=None):
             "same_family_fallback": True,
         })
     for candidate in candidates:
-        if candidate.get("same_family_fallback") and candidate["model"] != avoid_model:
+        if (candidate.get("same_family_fallback") and not same_claude_model(candidate["model"], avoid_model)
+                and not same_claude_model(candidate["model"], skip_model)):
             return candidate
     return None
 
@@ -1681,19 +1708,27 @@ def _gated_model(entry):
 
 
 def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False, tier=None, hosts=(), sensitive=False, avoid_model=None,
-         bounded=False, no_ui=False):
+         bounded=False, no_ui=False, skip_model=None):
     reported = role
     target = hosts[0] if len(hosts) == 1 else None  # one named host: its grok slot, not this host's (#2136)
     if tier == "strong":
-        role = STRONG_TIER_ROLE
+        role = STRONG_TIER_ROLE  # size:L wins over --sensitive (owner 2026-12-13, #2509)
+    elif sensitive and role == "fullstack-dev" and SENSITIVE_ROLE in load_presets().get("roles", {}):
+        role = SENSITIVE_ROLE  # Opus high, then Antigravity Neon high, never Grok (owner 2026-12-13, #2509)
     chain, _pinned = role_chain(role)
     builder = is_builder_role(role)
+    if tier == "medium" and builder and role != SENSITIVE_ROLE:
+        # size:M on Claude takes Opus, then Sonnet when Opus has no quota (owner 2026-12-12, #2499); other providers keep their entry
+        chain = [piece for entry in chain for piece in
+                 ([{**entry, "model": "opus", "effort": "medium"}, {**entry, "model": "sonnet", "effort": "medium"}]
+                  if entry["provider"] == "claude" else [entry])]
     verifiers = {"qa-sdet": VERIFIERS, "reviewer": REVIEWERS}.get(role, {}).get(avoid)
-    sensitive = sensitive or role == STRONG_TIER_ROLE
+    sensitive = sensitive or role in (STRONG_TIER_ROLE, SENSITIVE_ROLE)
     bounded = bounded and builder and not sensitive
     no_ui = no_ui and role in COPILOT_ROLES and not builder
+    grok_last = role == "fullstack-dev" and not sensitive and not bounded
     if builder:
-        chain = order_builder_chain(chain, sensitive=sensitive, bounded=bounded)
+        chain = order_builder_chain(chain, sensitive=sensitive, bounded=bounded, grok_last=grok_last)
     elif role in ("qa-sdet", "reviewer") and not any(entry["provider"] == "grok" for entry in chain):
         chain = [*chain, grok_entry(chain)]
     if role in COPILOT_ROLES and not builder:
@@ -1712,7 +1747,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
             rows[key] = (copilot_result(role, hosts, key[1]) if entry["provider"] == "copilot"
                          else run(entry["provider"], cap, ceiling, per_worker=per_worker, model=key[1], auto=auto,
                               **({"host": target} if target and entry["provider"] == "grok" else {})))
-            if entry["provider"] == "grok" and (bounded or (role == "qa-sdet" and verifiers is not None)):
+            if entry["provider"] == "grok" and (bounded or grok_last or (role == "qa-sdet" and verifiers is not None)):
                 rows[key] = grok_verifier_row(rows[key], hosts)
     known = antigravity_models() if any(e["provider"] == "antigravity" for e in chain) else None
     gated = [r for (p, _), r in rows.items() if p in READERS or p in ("grok", "copilot")]
@@ -1727,6 +1762,9 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         excluded = ((family(entry) not in verifiers or (family(entry) == "gpt" and entry["provider"] != "copilot"))
                     if verifiers is not None else avoid is not None and family(entry) == avoid)
         excluded_provider = entry["provider"] == avoid_provider
+        # --skip-model: a Claude model with no quota or refused is never picked; the entry stays listed, so the
+        # same-family fallback still has a Claude reading when it was the chain's only Claude entry (#2499)
+        skipped = entry["provider"] == "claude" and same_claude_model(entry["model"], skip_model)
         if (entry["provider"] == "antigravity" and known is not None and entry["model"] not in known
                 and antigravity_pool(entry["model"]) is None):
             eligible, row = False, {**row, "verdict": "model not recognized"}
@@ -1735,7 +1773,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
                      "reason": row.get("reason"), "reading_age_min": row.get("reading_age_min"),
                      "last_headroom": row.get("headroom"), "excluded_family": excluded,
                      "excluded_provider": excluded_provider,
-                     "eligible": eligible and not excluded and not excluded_provider}
+                     "eligible": eligible and not excluded and not excluded_provider and not skipped}
         candidates.append(candidate)
         if candidate["eligible"]:
             allowed.append((index, candidate))
@@ -1753,7 +1791,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         chosen = allowed[0][1]
     if (role in ("qa-sdet", "reviewer") and avoid == "claude" and chosen is None
             and _verifiers_blocked(chain, verifiers, rows)):
-        fallback = _mark_claude_fallback(candidates, chain, rows, avoid_model)
+        fallback = _mark_claude_fallback(candidates, chain, rows, avoid_model, skip_model)
         if fallback is not None:
             chosen = fallback
             print(f"no other family has room: falling back to Claude {fallback['model']}, "
@@ -1782,16 +1820,17 @@ def main(argv=None):
     ap.add_argument("--provider")
     ap.add_argument("--model", help="Antigravity model id (pool), or Cursor model checked against included usage")
     ap.add_argument("--role")
-    ap.add_argument("--tier", choices=["strong"],
-                    help="a complex (size:L) unit: walk the Strong chain, opus high then gemini-4-neon-high, never Grok")
+    ap.add_argument("--tier", choices=["strong", "medium"],
+                    help="medium: a size:M builder unit, Claude opus then sonnet (ignored with --sensitive). strong: a complex (size:L) unit: walk the Strong chain, fable high, opus high, then gemini-4-neon-high, never Grok; wins over --sensitive")
     ap.add_argument("--sensitive", action="store_true",
-                    help="a sensitive builder unit (payments, wallet, ledger, auth, permissions, schema, or two Antigravity failures): put Claude first")
+                    help="a sensitive fullstack-dev unit (payments, wallet, ledger, auth, permissions, schema, Chinese UI, or two Antigravity failures): Claude opus high, then Antigravity gemini-4-neon-high, never Grok")
     ap.add_argument("--bounded", action="store_true",
                     help="a bounded builder unit: Grok first when a slot is free on a grok_hosts host; ignored with --sensitive or --tier strong")
     ap.add_argument("--no-ui", action="store_true",
                     help="a qa-sdet or reviewer pick for a PR with no UI file: Copilot first when its gate allows")
     ap.add_argument("--avoid-family", choices=["claude", "gpt", "gemini", "composer", "grok"])
     ap.add_argument("--avoid-model", help="the builder's model: the same-family fallback never picks it")
+    ap.add_argument("--skip-model", help="a Claude model with no quota or refused (fable, or a full id such as claude-fable-5-2): the pick never returns it and falls to the next entry")
     ap.add_argument("--avoid-provider", choices=["claude", "cursor", "antigravity", "grok", "copilot"])
     ap.add_argument("--cap", type=float, default=None,
                     help="daily pacing line; blocks automatic starts (--auto) only")
@@ -1854,7 +1893,7 @@ def main(argv=None):
             ap.error("pick requires --role")
         try:
             result = pick(a.role, a.avoid_family, a.cap, a.ceiling, a.reserve, a.avoid_provider, a.auto, a.tier, a.host, a.sensitive, a.avoid_model,
-                          bounded=a.bounded, no_ui=a.no_ui)
+                          bounded=a.bounded, no_ui=a.no_ui, skip_model=a.skip_model)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"cannot read role presets: {type(exc).__name__}", file=sys.stderr)
             return 4

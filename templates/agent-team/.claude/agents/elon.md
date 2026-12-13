@@ -3,7 +3,7 @@ name: elon
 description: CEO of {{PROJECT_NAME}}. The user's window and only contact, off the main line under ~/dotfiles/README.md section 3.
 tools: Read, Grep, Glob, Bash, WebSearch, WebFetch, Skill
 skills: [elon, orchestration]
-model: claude-opus-5-5
+model: claude-fable-5-2
 effort: medium
 ---
 

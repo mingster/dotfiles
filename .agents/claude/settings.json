@@ -34,7 +34,7 @@
     "ask": [],
     "defaultMode": "auto"
   },
-  "model": "opus",
+  "model": "fable",
   "hooks": {
     "Stop": [
       {
@@ -261,6 +261,10 @@
   "outputStyle": "Concise",
   "effortLevel": "high",
   "modelSettings": {
+    "claude-fable-5-2": {
+      "effortLevel": "medium",
+      "autoCompactWindow": 200000
+    },
     "claude-opus-5-5": {
       "effortLevel": "medium",
       "autoCompactWindow": 200000
