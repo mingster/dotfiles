@@ -4237,7 +4237,9 @@ def release_worker(rpc_call, row):
             code = orchestration_failure_log_code(exc) or 'error'
             if code not in _STOP_SETTLED_CODES:
                 return 'stop_failed:' + code
-    teardown_worker_resources(rpc_call, row)  # #2068: a simulator or dev server the worker left running dies with it
+    # #2068: a simulator or dev server the worker left running dies with it. The handle worker-show gave goes too,
+    # so a heavy-gate job started with only ORCA_TERMINAL_HANDLE is released (#2482).
+    teardown_worker_resources(rpc_call, dict(row, _host_terminal=handle) if handle else row)
     for where in wheres:
         try:
             rpc_call('orchestration', 'worker-release', '--dispatch', did, *where)

@@ -123,6 +123,17 @@ class ReleaseWorker(Base):
         self.assertEqual(fw.release_worker(fake, row), 'closed')
         self.assertIn(('terminal', 'close', '--environment', ENV, '--terminal', REMOTE_TERM), fake.calls)
 
+    def test_the_worker_show_handle_reaches_the_heavy_gate_release(self):
+        """#2482: a gate started with only ORCA_TERMINAL_HANDLE is released by the handle worker-show gave, not only by dispatch."""
+        fake = Rpc(shown={('ctx_remote', ENV): {'terminal': REMOTE_TERM}})
+        row = remote_row()
+        row.pop('_host_terminal')
+        seen = []
+        with patch.object(fw, 'release_heavy_gate_jobs', lambda rpc_call, r: seen.append(dict(r)) or []):
+            self.assertEqual(fw.release_worker(fake, row), 'closed')
+        self.assertEqual([r.get('_host_terminal') for r in seen], [REMOTE_TERM])
+        self.assertNotIn('_host_terminal', row)
+
     def test_a_gone_dispatch_counts_as_stopped(self):
         fake = Rpc(stop_error='dispatch_not_found')
         self.assertEqual(fw.release_worker(fake, local_row()), 'closed')
