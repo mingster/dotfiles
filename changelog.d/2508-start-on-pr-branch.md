@@ -1,0 +1,1 @@
+`worker-startup.sh --pr N` starts a fix round on that pull request's branch. On a remote host it fetches that branch before creating the worktree, and `--repo owner/name` selects the Orca repo with that origin. A closed, merged, fork, or already live branch is refused (#2508). A start that fails with `runtime_error` prints the error message.

@@ -1929,5 +1929,167 @@ fi
 
 rm -f "$bin/hostname"
 
+# #2508: --pr checks out the open PR branch, refuses a closed or merged PR, and refuses a branch a live worker already has.
+# owner/name resolves through an Orca repo whose origin slug is mingster/dotfiles. Fetch uses a local bare
+# repo via insteadOf, so the test never talks to GitHub. git on this host is outside /usr/bin.
+pr_checkout=$tmp/pr-checkout
+pr_origin=$tmp/pr-origin.git
+make_repo "$pr_checkout" "$pr_origin"
+git -C "$pr_checkout" checkout -q -b mingster/fix-13347
+echo branch >>"$pr_checkout/README"
+git -C "$pr_checkout" commit -qam branch
+git -C "$pr_checkout" push -q origin mingster/fix-13347
+git -C "$pr_checkout" checkout -q main
+git -C "$pr_checkout" remote set-url origin git@github.com:mingster/dotfiles.git
+git -C "$pr_checkout" config url."$pr_origin".insteadOf git@github.com:mingster/dotfiles.git
+ln -sfn "$(command -v git)" "$bin/git"
+mkdir -p "$tmp/gh-pr"
+cat >"$tmp/gh-pr/gh" <<'EOS'
+#!/bin/sh
+printf '%s\n' "$*" >>"${GH_CALL_LOG:-/dev/null}"
+case "$*" in
+  *"pr view 2508"*) printf '%s\n' '{"state":"OPEN","mergedAt":null,"headRefName":"mingster/fix-13347"}' ;;
+  *"pr view 2509"*) printf '%s\n' '{"state":"CLOSED","mergedAt":null,"headRefName":"mingster/fix-13347"}' ;;
+  *"pr view 2510"*) printf '%s\n' '{"state":"MERGED","mergedAt":"2026-12-13T00:00:00Z","headRefName":"mingster/fix-13347"}' ;;
+  *"pr view 2511"*) printf '%s\n' '{"state":"OPEN","mergedAt":null,"isCrossRepository":true,"headRefName":"fork/fix"}' ;;
+esac
+exit 0
+EOS
+chmod +x "$tmp/gh-pr/gh"
+cat >"$tmp/orca-pr" <<EOS
+#!/usr/bin/env bash
+log="\${ORCA_STUB_LOG:-/dev/null}"
+case " \$* " in
+  *" worktree list "*)
+    printf '%s\n' "\$0 \$*" >>"\$log"
+    if [ -n "\${PR_WT_JSON:-}" ]; then printf '%s\n' "\$PR_WT_JSON"; else printf '%s\n' '{"ok":true,"result":{"worktrees":[]}}'; fi
+    exit 0
+    ;;
+  *" orchestration worker-list "*)
+    if [ -n "\${PR_WORKERS_JSON:-}" ]; then
+      printf '%s\n' "\$0 \$*" >>"\$log"
+      printf '%s\n' "\$PR_WORKERS_JSON"
+      exit 0
+    fi
+    ;;
+  *" orchestration worker-start "*)
+    if [ "\${PR_START_FAIL:-}" = 1 ]; then
+      printf '%s\n' "\$0 \$*" >>"\$log"
+      printf '%s\n' '{"ok":false,"error":{"code":"runtime_error","message":"branch mingster/fix-13347 is already used"}}'
+      exit 1
+    fi
+    ;;
+esac
+exec "$orca_stub" "\$@"
+EOS
+chmod +x "$tmp/orca-pr"
+pr_run() { # <log> <err> <run-id> <title> <pr>
+  : >"$1"
+  set +e
+  env -u BASH_ENV \
+    PATH="$tmp/gh-pr:$run_path" ORCA_CLI_COMMAND="$tmp/orca-pr" ORCA_STUB_LOG="$1" \
+    FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+    bash --noprofile --norc "$script" --run "$3" --spec "$spec_file" --title "$4" --agent claude --model claude-sonnet-5-5-medium \
+    --from term_coord --name "n_$3" --repo mingster/dotfiles --pr "$5" >"$2.out" 2>"$2"
+  pr_ec=$?
+  set -e
+}
+pr_run "$tmp/orca-pr-open.log" "$tmp/pr-open.err" run_pr_open "#2508|fullstack-dev" 2508
+[ "$pr_ec" = 0 ] && ok || bad "--pr on an open PR exits 0 ($pr_ec) $(cat "$tmp/pr-open.err")"
+pr_create=$(grep 'worktree create' "$tmp/orca-pr-open.log" || true)
+printf '%s\n' "$pr_create" | grep -q -- '--branch mingster/fix-13347' \
+  && printf '%s\n' "$pr_create" | grep -q -- '--base-branch origin/mingster/fix-13347' \
+  && printf '%s\n' "$pr_create" | grep -q -- '--repo id:repo_fx_pr-checkout' \
+  && ! printf '%s\n' "$pr_create" | grep -q 'path:mingster/dotfiles' \
+  && ok || bad "--pr on an open PR checks out that branch from the Orca repo id ($pr_create)"
+grep -q "You are on PR #2508's branch mingster/fix-13347" "$tmp/orca-pr-open.log" \
+  && grep -q 'Do not open a new PR' "$tmp/orca-pr-open.log" \
+  && ok || bad "--pr brief tells the builder to push to the PR branch ($(grep 'worker-start' "$tmp/orca-pr-open.log" | head -1))"
+cat >"$tmp/orca-pr-remote" <<EOS
+#!/usr/bin/env bash
+log="\${ORCA_STUB_LOG:-/dev/null}"
+case " \$* " in
+  *" worktree list "*)
+    printf '%s\n' "\$0 \$*" >>"\$log"
+    printf '%s\n' '{"ok":true,"result":{"worktrees":[]}}'
+    exit 0
+    ;;
+  *" terminal read "*)
+    printf '%s\n' "\$0 \$*" >>"\$log"
+    line=\$(grep -E '^(PR_FETCH_RC|PR_UPSTREAM_RC)=' "$tmp/rem-term.out" 2>/dev/null | tail -1)
+    [ -n "\$line" ] || line='PR_FETCH_RC=1'
+    printf '%s\n' "{\"ok\":true,\"result\":{\"terminal\":{\"tail\":[\"\$line\"]}}}"
+    exit 0
+    ;;
+esac
+exec "$orca_remote_stub" "\$@"
+EOS
+chmod +x "$tmp/orca-pr-remote"
+: >"$tmp/orca-pr-remote.log"
+: >"$tmp/rem-term.out"
+if git -C "$pr_checkout" rev-parse --verify -q refs/remotes/origin/mingster/fix-13347 >/dev/null; then
+  git -C "$pr_checkout" update-ref -d refs/remotes/origin/mingster/fix-13347
+fi
+set +e
+env -u BASH_ENV \
+  PATH="$tmp/gh-pr:$run_path" ORCA_CLI_COMMAND="$tmp/orca-pr-remote" ORCA_STUB_LOG="$tmp/orca-pr-remote.log" \
+  FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+  FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" FLEET_LOAD_SCRIPT="$tmp/load-remote-map.sh" \
+  bash --noprofile --norc "$script" --run run_pr_remote --spec "$spec_file" --title "#2508|fullstack-dev" --agent claude --model claude-sonnet-5-5-medium \
+  --from term_coord --on host-remote --name n_pr_remote --repo mingster/dotfiles --pr 2508 >"$tmp/pr-remote.out" 2>"$tmp/pr-remote.err"
+pr_ec=$?
+set -e
+[ "$pr_ec" = 0 ] && ok || bad "--pr on a remote host exits 0 ($pr_ec) $(cat "$tmp/pr-remote.err")"
+pr_remote_create=$(grep 'worktree create' "$tmp/orca-pr-remote.log" || true)
+printf '%s\n' "$pr_remote_create" | grep -q -- '--environment host-remote' \
+  && printf '%s\n' "$pr_remote_create" | grep -q -- '--branch mingster/fix-13347' \
+  && printf '%s\n' "$pr_remote_create" | grep -q -- '--base-branch origin/mingster/fix-13347' \
+  && printf '%s\n' "$pr_remote_create" | grep -q -- '--repo id:repo_fx_pr-checkout' \
+  && ! printf '%s\n' "$pr_remote_create" | grep -q 'path:mingster/dotfiles' \
+  && ok || bad "--pr on a remote host checks out that branch there ($pr_remote_create)"
+fetch_at=$(grep -n 'fetch --quiet origin' "$tmp/orca-pr-remote.log" | head -1 | cut -d: -f1 || true)
+create_at=$(grep -n 'worktree create' "$tmp/orca-pr-remote.log" | head -1 | cut -d: -f1 || true)
+[ -n "$fetch_at" ] && [ -n "$create_at" ] && [ "$fetch_at" -lt "$create_at" ] \
+  && grep 'fetch --quiet origin' "$tmp/orca-pr-remote.log" | head -1 | grep -q -- '--environment host-remote' \
+  && grep 'fetch --quiet origin' "$tmp/orca-pr-remote.log" | head -1 | grep -q 'mingster/fix-13347' \
+  && git -C "$pr_checkout" rev-parse --verify -q refs/remotes/origin/mingster/fix-13347 >/dev/null \
+  && ok || bad "remote --pr fetches the PR branch on the target host before worktree create (fetch=$fetch_at create=$create_at)"
+upstream_at=$(grep -n 'set-upstream-to' "$tmp/orca-pr-remote.log" | head -1 | cut -d: -f1 || true)
+[ -n "$upstream_at" ] || bad "set_pr_upstream did not run on the remote host"
+if [ -n "$upstream_at" ]; then
+  after=$(tail -n +"$((upstream_at + 1))" "$tmp/orca-pr-remote.log")
+  read_at=$(printf '%s\n' "$after" | grep -n 'terminal read' | head -1 | cut -d: -f1 || true)
+  close_at=$(printf '%s\n' "$after" | grep -n 'terminal close' | head -1 | cut -d: -f1 || true)
+  [ -n "$read_at" ] && [ -n "$close_at" ] && [ "$read_at" -lt "$close_at" ] \
+    && ok || bad "set_pr_upstream closes the helper before the git command finishes (read=$read_at close=$close_at)"
+fi
+pr_run "$tmp/orca-pr-closed.log" "$tmp/pr-closed.err" run_pr_closed "#2509|fullstack-dev" 2509
+[ "$pr_ec" != 0 ] && ok || bad "closed PR --pr should refuse ($pr_ec)"
+grep -q 'PR #2509 is closed' "$tmp/pr-closed.err" && ok || bad "closed PR refusal names the PR ($(cat "$tmp/pr-closed.err"))"
+grep -q 'worktree create' "$tmp/orca-pr-closed.log" && bad "closed PR must not create a worktree" || ok
+pr_run "$tmp/orca-pr-merged.log" "$tmp/pr-merged.err" run_pr_merged "#2510|fullstack-dev" 2510
+[ "$pr_ec" != 0 ] && ok || bad "merged PR --pr should refuse ($pr_ec)"
+grep -q 'PR #2510 is merged' "$tmp/pr-merged.err" && ok || bad "merged PR refusal names the PR ($(cat "$tmp/pr-merged.err"))"
+grep -q 'worktree create' "$tmp/orca-pr-merged.log" && bad "merged PR must not create a worktree" || ok
+PR_WT_JSON='{"ok":true,"result":{"worktrees":[{"path":"/abs/live-pr","branch":"refs/heads/mingster/fix-13347","isArchived":false}]}}'
+PR_WORKERS_JSON='{"ok":true,"result":{"tasks":[{"id":"task_live","title":"#99|fullstack-dev"}],"workers":[{"dispatchId":"ctx_live","taskId":"task_live","title":"#99|fullstack-dev","workspace":"repo::/abs/live-pr","state":"running","liveness":"live","terminalState":"active"}]}}'
+export PR_WT_JSON PR_WORKERS_JSON
+pr_run "$tmp/orca-pr-live.log" "$tmp/pr-live.err" run_pr_live "#2508|fullstack-dev" 2508
+unset PR_WT_JSON PR_WORKERS_JSON
+[ "$pr_ec" != 0 ] && ok || bad "live PR branch should refuse ($pr_ec)"
+grep -q 'ctx_live' "$tmp/pr-live.err" && grep -q '#99|fullstack-dev' "$tmp/pr-live.err" \
+  && ok || bad "live branch refusal names the worker ($(cat "$tmp/pr-live.err"))"
+grep -q 'worktree create' "$tmp/orca-pr-live.log" && bad "a live PR branch must not create a worktree" || ok
+PR_START_FAIL=1
+export PR_START_FAIL
+pr_run "$tmp/orca-pr-err.log" "$tmp/pr-err.err" run_pr_err "#2508|fullstack-dev" 2508
+unset PR_START_FAIL
+grep -q 'branch mingster/fix-13347 is already used' "$tmp/pr-err.err" \
+  && ok || bad "runtime_error from a start prints its message ($(cat "$tmp/pr-err.err"))"
+pr_run "$tmp/orca-pr-fork.log" "$tmp/pr-fork.err" run_pr_fork "#2511|fullstack-dev" 2511
+[ "$pr_ec" = 2 ] && ok || bad "fork PR --pr should exit 2 ($pr_ec) $(cat "$tmp/pr-fork.err")"
+grep -q 'PR #2511 is from a fork' "$tmp/pr-fork.err" && ok || bad "fork PR refusal names the PR ($(cat "$tmp/pr-fork.err"))"
+grep -q 'worktree create' "$tmp/orca-pr-fork.log" && bad "a fork PR must not create a worktree" || ok
+
 echo "worker-startup: $pass passed, $fail failed"
 [ "$fail" = 0 ]
