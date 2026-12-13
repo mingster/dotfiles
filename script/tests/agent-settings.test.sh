@@ -123,3 +123,8 @@ grep -q "$TEST_ROOT/notgit" "$TEST_ROOT/out"
 ! grep -q 'private backup manifest' "$TEST_ROOT/out"
 ! grep -q Traceback "$TEST_ROOT/out"
 echo 'PASS: a root that is not a git checkout fails in one line, no traceback'
+# Antigravity CLI kills the Claude statusline command (#2561), so its settings carry none.
+if python3 -c 'import json,sys; sys.exit("statusLine" not in json.load(open(sys.argv[1])))' "$ROOT/.gemini/antigravity-cli/settings.json"; then
+  echo 'FAIL: .gemini/antigravity-cli/settings.json defines statusLine'; exit 1
+fi
+echo 'PASS: Antigravity CLI settings define no statusLine'
