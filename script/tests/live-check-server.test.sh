@@ -289,6 +289,127 @@ else
   bad "missing checkout config (rc=$rc12 err=$(cat "$tmp/err12"))"
 fi
 
+# 13. --ref is documented, and --ref with no value exits 2 without touching the server
+pid_before=$(cat "$state_dir/server.pid")
+sha_before=$(cat "$state_dir/server.sha")
+set +e
+bash "$SUT" --help >"$tmp/out13h" 2>"$tmp/err13h"
+rc13h=$?
+bash "$SUT" --host local --dir "$checkout_dir" --port "$port" --url "$url" \
+  --state-dir "$state_dir" --start-cmd "$start_cmd" --ref >"$tmp/out13" 2>"$tmp/err13"
+rc13=$?
+set -e
+if [ "$rc13h" -eq 0 ] && grep -q -- '--ref <sha|ref>' "$tmp/err13h" \
+  && [ "$rc13" -eq 2 ] && grep -q 'needs a value' "$tmp/err13" \
+  && [ "$(cat "$state_dir/server.pid")" = "$pid_before" ] \
+  && [ "$(cat "$state_dir/server.sha")" = "$sha_before" ] \
+  && kill -0 "$pid_before" 2>/dev/null; then
+  ok "--ref is documented and a missing value exits 2 without stopping the server"
+else
+  bad "--ref usage or missing value (help=$rc13h rc=$rc13 err=$(cat "$tmp/err13"))"
+fi
+
+# 14. --ref <sha> detaches to that commit and restarts when server.sha differs
+git -C "$work_clone" checkout -q -b pr-head
+echo "pr" > "$work_clone/index.txt"
+git -C "$work_clone" add index.txt
+git -C "$work_clone" commit -qm "pr head"
+git -C "$work_clone" push -q origin pr-head
+sha_pr=$(git -C "$work_clone" rev-parse HEAD)
+count_before=$(cat "$start_count_file")
+
+out14=$(bash "$SUT" \
+  --host local \
+  --dir "$checkout_dir" \
+  --port "$port" \
+  --url "$url" \
+  --state-dir "$state_dir" \
+  --start-cmd "$start_cmd" \
+  --ready-seconds 15 \
+  --ref "$sha_pr" \
+  -- bash -c 'printf "sha=%s body=%s\n" "$LIVE_CHECK_SHA" "$(curl -fsS "$LIVE_CHECK_URL/index.txt")"' 2>"$tmp/err14")
+
+if [[ "$out14" == "sha=${sha_pr} body=pr" ]] \
+  && [ "$(cat "$state_dir/server.sha")" = "$sha_pr" ] \
+  && [ "$(cat "$start_count_file")" -eq $((count_before + 1)) ] \
+  && grep -q "started server" "$tmp/err14" \
+  && [ ! -d "$state_dir/lock" ]; then
+  ok "restarts the server on --ref when server.sha differs"
+else
+  bad "restart on --ref (out=$out14 err=$(cat "$tmp/err14") sha=$(cat "$state_dir/server.sha" 2>/dev/null))"
+fi
+pid_pr=$(cat "$state_dir/server.pid")
+
+# 15. The same sha reuses the running server, including via LIVE_CHECK_REF
+out15=$(bash "$SUT" \
+  --host local \
+  --dir "$checkout_dir" \
+  --port "$port" \
+  --url "$url" \
+  --state-dir "$state_dir" \
+  --start-cmd "$start_cmd" \
+  --ready-seconds 15 \
+  --ref "$sha_pr" \
+  -- bash -c 'printf "pid=%s sha=%s\n" "$LIVE_CHECK_PID" "$LIVE_CHECK_SHA"' 2>"$tmp/err15")
+out15e=$(LIVE_CHECK_REF="$sha_pr" bash "$SUT" \
+  --host local \
+  --dir "$checkout_dir" \
+  --port "$port" \
+  --url "$url" \
+  --state-dir "$state_dir" \
+  --start-cmd "$start_cmd" \
+  --ready-seconds 15 \
+  -- bash -c 'printf "pid=%s sha=%s\n" "$LIVE_CHECK_PID" "$LIVE_CHECK_SHA"' 2>"$tmp/err15e")
+
+if [[ "$out15" == "pid=${pid_pr} sha=${sha_pr}" ]] \
+  && [[ "$out15e" == "pid=${pid_pr} sha=${sha_pr}" ]] \
+  && grep -q "reusing server" "$tmp/err15" \
+  && grep -q "reusing server" "$tmp/err15e" \
+  && [ "$(cat "$start_count_file")" -eq $((count_before + 1)) ]; then
+  ok "reuses the server when --ref or LIVE_CHECK_REF already matches server.sha"
+else
+  bad "reuse on --ref (out=$out15 env=$out15e count=$(cat "$start_count_file"))"
+fi
+
+# 16. An unresolvable ref fails by name, leaves the server running, and drops the lock
+set +e
+bash "$SUT" \
+  --host local \
+  --dir "$checkout_dir" \
+  --port "$port" \
+  --url "$url" \
+  --state-dir "$state_dir" \
+  --start-cmd "$start_cmd" \
+  --ready-seconds 15 \
+  --ref deadbeef0000 \
+  -- true >"$tmp/out16" 2>"$tmp/err16"
+rc16=$?
+set -e
+body16=$(curl -fsS "$url/index.txt" || true)
+if [ "$rc16" -ne 0 ] \
+  && grep -q 'deadbeef0000' "$tmp/err16" \
+  && [ "$(cat "$state_dir/server.pid")" = "$pid_pr" ] \
+  && [ "$(cat "$state_dir/server.sha")" = "$sha_pr" ] \
+  && [ "$body16" = "pr" ] \
+  && [ ! -d "$state_dir/lock" ] \
+  && [ "$(cat "$start_count_file")" -eq $((count_before + 1)) ]; then
+  ok "unresolvable --ref names the ref, leaves the server up, and releases the lock"
+else
+  bad "unresolvable --ref (rc=$rc16 err=$(cat "$tmp/err16") body=$body16 lock=$( [ -d "$state_dir/lock" ] && echo held || echo free))"
+fi
+
+# 17. A remote host receives --ref on the delegated command
+ssh_out17=$(PATH="$tmp/bin:$PATH" bash "$SUT" \
+  --host "remote-box" \
+  --repo "example-org/sample-web" \
+  --ref "$sha_pr" \
+  -- status)
+if [[ "$ssh_out17" == *"SSH_HOST=remote-box"* ]] && [[ "$ssh_out17" == *"--ref"* ]] && [[ "$ssh_out17" == *"$sha_pr"* ]]; then
+  ok "forwards --ref to the remote live-check host"
+else
+  bad "remote --ref forwarding (out=$ssh_out17)"
+fi
+
 bash "$SUT" --state-dir "$state_dir" stop >/dev/null 2>&1 || true
 
 echo "$pass passed, $fail failed"

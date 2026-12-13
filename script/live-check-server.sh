@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Shared live-check dev server lock and lifecycle helper for qa-sdet verifiers.
 # Takes an exclusive lock on the live-check host (waiting up to 30 minutes by
-# default), reuses one running dev server on latest main when healthy, starts
-# it once when down or behind origin/main, and releases the lock on exit
-# without stopping the shared server.
+# default), reuses one running dev server on the requested ref when healthy
+# (default latest origin/main), starts it once when down or on a different
+# commit, and releases the lock on exit without stopping the shared server.
+# An unresolvable --ref fails before that server is stopped.
 #
 # Per-host config lives in untracked script/ship.local.json under
 # "live_check_server" (overlaid onto script/ship.config.example.json via
@@ -53,6 +54,7 @@ Options:
   --ready-seconds <sec>    Server readiness timeout in seconds (default: 120)
   --lease-seconds <sec>    Lease length for acquire before the lock counts as stale (default: 3600)
   --token <token>          Owner token printed by acquire; release must present it (or LIVE_CHECK_TOKEN)
+  --ref <sha|ref>          Commit or ref to serve (default: origin/main, or LIVE_CHECK_REF)
 EOF
 }
 
@@ -75,6 +77,7 @@ poll_seconds="${LIVE_CHECK_POLL_SECONDS:-}"
 ready_seconds="${LIVE_CHECK_READY_SECONDS:-}"
 token="${LIVE_CHECK_TOKEN:-}"
 lease_seconds="${LIVE_CHECK_LEASE_SECONDS:-}"
+ref="${LIVE_CHECK_REF:-}"
 need_value() { echo "live-check-server: $1 needs a value" >&2; exit 2; }
 action=""
 cmd_args=()
@@ -95,6 +98,7 @@ while [ $# -gt 0 ]; do
     --ready-seconds) [ $# -ge 2 ] || need_value "$1"; ready_seconds="${2:-}"; shift 2 ;;
     --lease-seconds) [ $# -ge 2 ] || need_value "$1"; lease_seconds="${2:-}"; shift 2 ;;
     --token) [ $# -ge 2 ] || need_value "$1"; token="${2:-}"; shift 2 ;;
+    --ref) [ $# -ge 2 ] || need_value "$1"; [ -n "${2:-}" ] || need_value "$1"; ref="${2}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     acquire|release|status|stop)
       action="$1"
@@ -208,6 +212,7 @@ if is_remote_host; then
   [ -z "$ready_seconds" ] || remote_cmd+=("--ready-seconds" "$ready_seconds")
   [ -z "$lease_seconds" ] || remote_cmd+=("--lease-seconds" "$lease_seconds")
   [ -z "$token" ] || remote_cmd+=("--token" "$token")
+  [ -z "$ref" ] || remote_cmd+=("--ref" "$ref")
   if [ "$action" = "run" ]; then
     remote_cmd+=("--" "${cmd_args[@]}")
   else
@@ -324,8 +329,40 @@ stop_recorded_server() {
   fi
 }
 
+# Prints the SHA for $1 after fetching origin. A ref that is not already local
+# is fetched by name. FETCH_HEAD is used only when that named fetch succeeds,
+# so a bad ref cannot resolve to the previous fetch.
+resolve_requested_ref() {
+  local wanted="$1" sha="" missing_before=0 named_fetch=0
+  if ! git -C "$dir" rev-parse --verify -q -- "${wanted}^{commit}" >/dev/null 2>&1; then
+    missing_before=1
+  fi
+  if git -C "$dir" remote get-url origin >/dev/null 2>&1; then
+    git -C "$dir" fetch -q origin 2>/dev/null || true
+    if [ "$missing_before" -eq 1 ] && git -C "$dir" fetch -q origin -- "$wanted" 2>/dev/null; then
+      named_fetch=1
+    fi
+  fi
+  sha=$(git -C "$dir" rev-parse --verify -q -- "${wanted}^{commit}" 2>/dev/null || true)
+  if [ -z "$sha" ]; then
+    sha=$(git -C "$dir" rev-parse --verify -q -- "refs/remotes/origin/${wanted}^{commit}" 2>/dev/null || true)
+  fi
+  if [ -z "$sha" ] && [ "$named_fetch" -eq 1 ]; then
+    sha=$(git -C "$dir" rev-parse --verify -q FETCH_HEAD 2>/dev/null || true)
+  fi
+  if [ -z "$sha" ]; then
+    echo "live-check-server: cannot resolve ref: $wanted" >&2
+    return 1
+  fi
+  printf '%s\n' "$sha"
+}
+
 resolve_target_sha() {
   [ -n "$dir" ] && { [ -d "$dir/.git" ] || [ -f "$dir/.git" ]; } || die "--dir must point to a git checkout (got: ${dir:-<empty>})"
+  if [ -n "$ref" ]; then
+    resolve_requested_ref "$ref" || return 1
+    return 0
+  fi
   if git -C "$dir" remote get-url origin >/dev/null 2>&1; then
     git -C "$dir" fetch -q origin main 2>/dev/null || true
   fi
@@ -369,7 +406,7 @@ start_server_once() {
 
 ensure_server() {
   local target_sha current_sha="" srv_pid=""
-  target_sha=$(resolve_target_sha)
+  target_sha=$(resolve_target_sha) || return 1
   current_sha=$(cat "$sha_file" 2>/dev/null || true)
   if server_pid_alive && [ "$current_sha" = "$target_sha" ] && probe_url; then
     srv_pid=$(cat "$pid_file")
