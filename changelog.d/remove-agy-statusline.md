@@ -1,0 +1,1 @@
+- Remove the `statusLine` block from the Antigravity CLI settings, since Antigravity kills `~/.claude/statusline.sh` with `signal: killed` (#2561). Claude Code keeps its statusline.
