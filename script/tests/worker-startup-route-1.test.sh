@@ -7,6 +7,24 @@ here=$(cd "$(dirname "$0")" && pwd)
 setup_shard_fixtures
 set -e
 
+# #2509: the pick's effort reaches the Orca command line, for Claude only. A start line that goes straight from
+# the model to --worktree carries no --effort.
+effort_line() { # <label> <text the start line must hold>
+  [ "$route_ec" = 0 ] && grep -Fq -- "$2" "$tmp/orca-route.log" && ok || bad "$1 (ec=$route_ec): $(grep -F -- '--agent ' "$tmp/orca-route.log") $(cat "$tmp/route.err")"
+}
+PICK_STUB_MODE=raw PICK_STUB_FLAGS='--agent claude --model opus --effort high' route_run "#5|fullstack-dev" "" "" --sensitive
+effort_line "effort 1: a sensitive auto-pick forwards the effort" '--agent claude --model opus --effort high --worktree'
+PICK_STUB_MODE=raw PICK_STUB_FLAGS='--agent claude --model opus --effort high' route_run "#5|fullstack-dev" claude claude-opus-5-5 --sensitive
+effort_line "effort 3: an explicit start on the picked model forwards the effort" '--agent claude --model claude-opus-5-5 --effort high --worktree'
+PICK_STUB_MODE=raw PICK_STUB_FLAGS='--agent antigravity --model gemini-4-neon-high --effort high' route_run "#5|fullstack-dev" "" ""
+effort_line "effort 6: antigravity gets no effort" '--agent antigravity --model gemini-4-neon-high --worktree'
+PICK_STUB_MODE=raw PICK_STUB_FLAGS='--agent grok --model grok-4.7 --effort high' route_run "#5|fullstack-dev" "" ""
+effort_line "effort 7: grok gets no effort" '--agent grok --model grok-4.7 --worktree'
+PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
+effort_line "effort 9: a model id with an effort suffix gets no effort" '--agent claude --model claude-sonnet-5-5-medium --worktree'
+PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-opus-5-5
+effort_line "effort 10: a model that differs from the pick gets no effort" '--agent claude --model claude-opus-5-5 --worktree'
+
 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" cursor grok-4.7-high
 [ "$route_ec" -ne 0 ] && ok || bad "fullstack-dev on cursor should be refused while claude is allowed (ec=$route_ec)"
 grep -Fq -- '--agent claude --model sonnet' "$tmp/route.err" && ok || bad "refusal should print the pick ($(cat "$tmp/route.err"))"
@@ -322,6 +340,8 @@ GH_STUB_SIZE=size:M PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude
 [ "$route_ec" = 0 ] && ok || bad "a size:M issue on opus should start (ec=$route_ec) $(cat "$tmp/route.err")"
 GH_STUB_SIZE=size:S PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet
 [ "$route_ec" = 0 ] && ok || bad "a size:S issue keeps sonnet (ec=$route_ec) $(cat "$tmp/route.err")"
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude fable --allow-large "strong routing"
+[ "$route_ec" = 0 ] && grep -Fq -- '--agent claude --model fable --effort high --worktree' "$tmp/orca-route.log" && ok || bad "effort 5: a size:L start on the Strong model forwards the effort (ec=$route_ec) $(grep -F -- '--agent ' "$tmp/orca-route.log")"
 # #2499 Fix round 1, test 12: the size:M refusal prints the gate's stderr, as the Strong and provider refusals do.
 sed 's/^if tier == "medium":$/if tier == "medium":\n    print("gate note: opus has room", file=sys.stderr)/' "$tmp/pick-stub.py" >"$tmp/pick-stub-note.py"
 chmod +x "$tmp/pick-stub-note.py"
@@ -540,6 +560,11 @@ grep -q '^agy-signin: host=.* fell back to claude$' "$tmp/agy.out" && ok || bad 
 grep -q 'orchestration worker-stop --dispatch ctx_agy' "$tmp/orca-agy.log" && ok || bad "sign-in worker is stopped ($(cat "$tmp/orca-agy.log"))"
 [ "$(grep -c 'orchestration worker-start' "$tmp/orca-agy.log")" = 2 ] && ok || bad "sign-in start is repeated once ($(cat "$tmp/orca-agy.log"))"
 grep -q -- '--agent antigravity --model' "$tmp/orca-agy.log" && grep -q -- '--agent claude --model sonnet' "$tmp/orca-agy.log" && ok || bad "restart is on claude sonnet after an antigravity start"
+# Effort 8: the sign-in fallback writes claude sonnet by hand, so the antigravity pick's effort never follows it.
+rm -f "$tmp/agy-unavailable.json"
+USAGE_GATE_PICK="$tmp/pick-stub.py" PICK_STUB_LOG="$tmp/pick-stub.log" PICK_STUB_MODE=raw \
+  PICK_STUB_FLAGS='--agent antigravity --model gemini-4-neon-medium --effort high' agy_run "$tmp/agy-login.txt" "$tmp/agy-effort.err"
+[ "$agy_ec" = 0 ] && grep -Fq -- '--agent claude --model sonnet --worktree' "$tmp/orca-agy.log" && ok || bad "effort 8: the sign-in fallback start has no effort (ec=$agy_ec) $(grep -F -- '--agent ' "$tmp/orca-agy.log") $(cat "$tmp/agy-effort.err")"
 # 1966: the sign-in screen marks the host first, so the next pick skips it.
 FLEET_WATCH_CONFIG="$tmp/no-agy-fleet.json" AGY_UNAVAILABLE_STATE="$tmp/agy-unavailable.json" "$PYTHON" "$here/../agy-signin.py" unavailable "$(hostname -s)" && ok || bad "1966: the sign-in screen marks the host"
 rm -f "$tmp/agy-unavailable.json"
