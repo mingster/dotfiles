@@ -1,0 +1,1 @@
+A worktree with web/package.json now symlinks web/.env.local to the host main checkout when that file's database name is the shared dev database (#2516). A playground or production name is left unlinked, an existing web/.env.local is kept, and the file contents are never printed. The link runs for a full setup and for --git-only.
