@@ -1,0 +1,1 @@
+`.orca/presets.json` gains a `reviewer_strong` chain (Claude Fable, Opus, Grok, Copilot, then Antigravity) with per entry `effort` and `max_per_host`. `usage-gate.py pick` takes a repeatable `--failed provider:model` that skips only that pair, and its `--json` output gives each candidate the exact `cli_args` for its own CLI (#2533).

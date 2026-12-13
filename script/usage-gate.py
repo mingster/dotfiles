@@ -22,6 +22,9 @@ fullstack-dev --sensitive is Claude Opus high, then Antigravity gemini-4-neon-hi
 Claude, then Antigravity, then Grok grok-4.7, nothing after.
 pick --skip-model MODEL drops a Claude model that has no quota or was refused. Avoid and skip compare Claude
 models with claude_model(), so claude-fable-5-2-high is fable (#2499).
+pick --failed PROVIDER:MODEL (repeatable, #2533) skips that exact pair, which failed or timed out; the rest of its
+family stays eligible. A malformed value exits 2. pick --json gives every candidate cli_args, the model and effort
+flags its own CLI takes, so callers never rewrite them. A preset entry's max_per_host sets the Grok live limit.
 When all three are blocked, pick reports queue.
 pick --bounded (task-fit routing, owner 2026-12-05, #2372): a bounded fullstack-dev or Light unit takes Grok first
 when a Grok slot is free on a grok_hosts host, then Claude, then Antigravity. --sensitive and Strong units ignore it.
@@ -1127,7 +1130,7 @@ def paused_result(provider, pause):
             "reading_age_min": None, "blocked_until": until, "blocked_until_local": local(until)}
 
 
-def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=False, host=None, role=None):
+def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=False, host=None, role=None, max_live=None):
     live_clock = now is None
     now = time.time() if live_clock else now
     pause = active_pause(provider, model, now)
@@ -1136,7 +1139,7 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
     if ceiling is None:
         ceiling = ceiling_for(provider, role)
     if provider == "grok":
-        return grok_result(host)
+        return grok_result(host, max_live)
     if provider == "antigravity":
         pools = READERS[provider]() or {}
         now = time.time() if live_clock else now
@@ -1237,8 +1240,10 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
     return result
 
 
-def grok_result(host=None):
-    """Grok gate: at most GROK_MAX_LIVE live grok workers on the host (this host unless another is named), read from Orca worker state."""
+def grok_result(host=None, max_live=None):
+    """Grok gate: under max_live (a preset max_per_host, else GROK_MAX_LIVE) live grok workers on the host (this host
+    unless another is named), read from Orca worker state."""
+    max_live = GROK_MAX_LIVE if max_live is None else max_live
     until = grok_blocked_until(time.time())
     if until:
         return {"provider": "grok", "source": GROK_BLOCK_FILE, "reading_age_min": 0, "verdict": "blocked",
@@ -1252,8 +1257,8 @@ def grok_result(host=None):
     if live is None:
         return {**result, "verdict": "unknown", "reason": "cannot read Orca worker state"}
     result.update(verdict="allowed", running=len(live))
-    if len(live) >= GROK_MAX_LIVE:
-        result.update(verdict="blocked", reason=f"{GROK_MAX_LIVE} live grok workers per host")
+    if len(live) >= max_live:
+        result.update(verdict="blocked", reason=f"{max_live} live grok workers per host")
     return result
 
 
@@ -1286,6 +1291,7 @@ def grok_hosts():
 
 
 COPILOT_ROLES = ("reviewer", "qa-sdet")  # Copilot reviews and verifies, never builds (#2237)
+REVIEWER_STRONG_ROLE = "reviewer_strong"  # its preset chain names its own Copilot entry (#2533)
 COPILOT_BLOCK = os.environ.get("USAGE_GATE_COPILOT_BLOCK", STATE + "/copilot-blocked.json")
 # Copilot CLI text that means the account is out of credit or rate limited: blocks Copilot as a whole.
 COPILOT_EXHAUSTED_RE = re.compile(
@@ -1349,8 +1355,8 @@ def _copilot_refusal(role, hosts, model, now):
     """Why Copilot may not start, or None. Each check fails closed."""
     if not role:
         return "copilot needs a role (--role or a #N|role --title)"
-    if role not in COPILOT_ROLES:
-        return f"copilot runs only as reviewer or qa-sdet, not {role}"
+    if role not in (*COPILOT_ROLES, REVIEWER_STRONG_ROLE):
+        return f"copilot runs only as reviewer, reviewer_strong or qa-sdet, not {role}"
     path = fleet_pull_path()
     try:
         with open(path) as handle:
@@ -1675,7 +1681,7 @@ def _verifiers_blocked(chain, families, rows):
     return saw
 
 
-def _mark_claude_fallback(candidates, chain, rows, avoid_model=None, skip_model=None):
+def _mark_claude_fallback(candidates, chain, rows, avoid_model=None, skip_model=None, failed=()):
     """When no other family has quota, offer Fable, Opus and Sonnet and select the first."""
     base = next((candidate for candidate in candidates if family(candidate) == "claude"), None)
     if base is None:
@@ -1690,7 +1696,8 @@ def _mark_claude_fallback(candidates, chain, rows, avoid_model=None, skip_model=
     present = {(candidate["provider"], candidate["model"]) for candidate in candidates}
     for extra in _CLAUDE_FALLBACK:
         pair = (extra["provider"], extra["model"])
-        if same_claude_model(extra["model"], avoid_model) or same_claude_model(extra["model"], skip_model):
+        if (same_claude_model(extra["model"], avoid_model) or same_claude_model(extra["model"], skip_model)
+                or is_failed(extra, failed)):
             continue
         if pair in present:
             for candidate in candidates:
@@ -1703,12 +1710,39 @@ def _mark_claude_fallback(candidates, chain, rows, avoid_model=None, skip_model=
             "excluded_family": True,
             "eligible": False,
             "same_family_fallback": True,
+            "failed": False,
+            "cli_args": cli_args({**base, **extra}),
         })
     for candidate in candidates:
         if (candidate.get("same_family_fallback") and not same_claude_model(candidate["model"], avoid_model)
-                and not same_claude_model(candidate["model"], skip_model)):
+                and not same_claude_model(candidate["model"], skip_model) and not is_failed(candidate, failed)):
             return candidate
     return None
+
+
+def is_failed(entry, failed):
+    """True when --failed named this exact provider:model pair (a Claude id matches its short name)."""
+    return any(entry["provider"] == provider and (entry["model"] == model or (
+        provider == "claude" and same_claude_model(entry["model"], model))) for provider, model in failed)
+
+
+def cli_args(entry):
+    """The model and effort flags the provider's own CLI takes (pr-review.sh): Claude takes --effort; Grok takes -m;
+    Copilot and Antigravity take --model, and an Antigravity effort lives in its model id."""
+    if entry["provider"] == "grok":
+        return ["-m", entry["model"]]
+    args = ["--model", entry["model"]]
+    if entry["provider"] == "claude" and entry.get("effort"):
+        args += ["--effort", entry["effort"]]
+    return args
+
+
+def failed_pair(value):
+    """argparse type for --failed provider:model."""
+    provider, sep, model = value.partition(":")
+    if not sep or not provider.strip() or not model.strip():
+        raise argparse.ArgumentTypeError(f"expected provider:model (for example claude:fable), got {value!r}")
+    return provider.strip(), model.strip()
 
 
 def _gated_model(entry):
@@ -1719,7 +1753,7 @@ def _gated_model(entry):
 
 
 def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False, tier=None, hosts=(), sensitive=False, avoid_model=None,
-         bounded=False, no_ui=False, skip_model=None):
+         bounded=False, no_ui=False, skip_model=None, failed=()):
     reported = role
     target = hosts[0] if len(hosts) == 1 else None  # one named host: its grok slot, not this host's (#2136)
     if tier == "strong":
@@ -1761,10 +1795,12 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         if key not in rows:
             rows[key] = (copilot_result(role, hosts, key[1]) if entry["provider"] == "copilot"
                          else run(entry["provider"], cap, ceiling, per_worker=per_worker, model=key[1], auto=auto,
-                              role=reported, **({"host": target} if target and entry["provider"] == "grok" else {})))
+                              role=reported, **({"host": target} if target and entry["provider"] == "grok" else {}),
+                              **({"max_live": entry["max_per_host"]}
+                                 if entry["provider"] == "grok" and "max_per_host" in entry else {})))
             if entry["provider"] == "grok" and (bounded or grok_last or (role == "qa-sdet" and (verifiers is not None or no_ui))):
                 rows[key] = grok_verifier_row(rows[key], hosts)
-            elif entry["provider"] == "grok" and role == "reviewer" and not grok_cli_here():
+            elif entry["provider"] == "grok" and role in ("reviewer", REVIEWER_STRONG_ROLE) and not grok_cli_here():
                 rows[key] = {**rows[key], "verdict": "blocked", "reason": "no grok CLI on this host"}
     known = antigravity_models() if any(e["provider"] == "antigravity" for e in chain) else None
     gated = [r for (p, _), r in rows.items() if p in READERS or p in ("grok", "copilot")]
@@ -1782,6 +1818,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         # --skip-model: a Claude model with no quota or refused is never picked; the entry stays listed, so the
         # same-family fallback still has a Claude reading when it was the chain's only Claude entry (#2499)
         skipped = entry["provider"] == "claude" and same_claude_model(entry["model"], skip_model)
+        failed_here = is_failed(entry, failed)  # --failed: only this exact pair, never its family (#2533)
         if (entry["provider"] == "antigravity" and known is not None and entry["model"] not in known
                 and antigravity_pool(entry["model"]) is None):
             eligible, row = False, {**row, "verdict": "model not recognized"}
@@ -1789,8 +1826,8 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
                      "headroom_fraction": fraction, "headroom_per_day": pace(row, now),
                      "reason": row.get("reason"), "reading_age_min": row.get("reading_age_min"),
                      "last_headroom": row.get("headroom"), "excluded_family": excluded,
-                     "excluded_provider": excluded_provider,
-                     "eligible": eligible and not excluded and not excluded_provider and not skipped}
+                     "excluded_provider": excluded_provider, "failed": failed_here, "cli_args": cli_args(entry),
+                     "eligible": eligible and not excluded and not excluded_provider and not skipped and not failed_here}
         candidates.append(candidate)
         if candidate["eligible"]:
             allowed.append((index, candidate))
@@ -1809,7 +1846,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         chosen = allowed[0][1]
     if (role in ("qa-sdet", "reviewer") and avoid == "claude" and chosen is None
             and _verifiers_blocked(chain, verifiers, rows)):
-        fallback = _mark_claude_fallback(candidates, chain, rows, avoid_model, skip_model)
+        fallback = _mark_claude_fallback(candidates, chain, rows, avoid_model, skip_model, failed)
         if fallback is not None:
             chosen = fallback
             print(f"no other family has room: falling back to Claude {fallback['model']}, "
@@ -1849,6 +1886,8 @@ def main(argv=None):
     ap.add_argument("--avoid-family", choices=["claude", "gpt", "gemini", "composer", "grok"])
     ap.add_argument("--avoid-model", help="the builder's model: the same-family fallback never picks it")
     ap.add_argument("--skip-model", help="a Claude model with no quota or refused (fable, or a full id such as claude-fable-5-2): the pick never returns it and falls to the next entry")
+    ap.add_argument("--failed", action="append", default=[], type=failed_pair, metavar="PROVIDER:MODEL",
+                    help="pick: a pair that failed or timed out; skipped, repeatable, the rest of its family stays")
     ap.add_argument("--avoid-provider", choices=["claude", "cursor", "antigravity", "grok", "copilot"])
     ap.add_argument("--cap", type=float, default=None,
                     help="daily pacing line; blocks automatic starts (--auto) only")
@@ -1911,7 +1950,7 @@ def main(argv=None):
             ap.error("pick requires --role")
         try:
             result = pick(a.role, a.avoid_family, a.cap, a.ceiling, a.reserve, a.avoid_provider, a.auto, a.tier, a.host, a.sensitive, a.avoid_model,
-                          bounded=a.bounded, no_ui=a.no_ui, skip_model=a.skip_model)
+                          bounded=a.bounded, no_ui=a.no_ui, skip_model=a.skip_model, failed=a.failed)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"cannot read role presets: {type(exc).__name__}", file=sys.stderr)
             return 4
