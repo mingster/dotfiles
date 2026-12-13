@@ -41,6 +41,13 @@
 # #2501: a qa-sdet or fullstack-dev* brief (Role: line) naming iOS simulator work (xcodebuild, build-and-test.sh, "iOS unit
 # tests" or a simulator screenshot, outside Out of scope and Context sections, fences included) or an ios/ path in Allowed
 # files needs a line-start "Simulator: yes" or "Simulator: no", the form worker-placement.py reads. Else exit 1.
+# #2518: a Verify command that runs xcodebuild with test or test-without-building and no -only-testing: token exits 1,
+# because an unscoped suite can hang the simulator. A python3 shlex pass reads Verify up to the next "## " heading:
+# fence lines dropped, each inline code span read as its own command, backslash continuations joined, each line split on
+# ; & | ( ) and redirects. -only-testing: scopes only an xcodebuild token before it in the same command.
+# Any token named xcodebuild starts a scan (wrappers such as env, time, xcrun or timeout do not hide it). The token
+# after -scheme, -project, -workspace, -configuration, -destination, -derivedDataPath, -resultBundlePath, -xcconfig,
+# -arch, -sdk, -toolchain, -target, -only-testing or -skip-testing is a value, not an action.
 # Usage: brief-lint.sh [--issue-body] <file> [<target-repo-dir>]   (-h and --help print this line; an unreadable file exits 2)
 set -euo pipefail
 
@@ -588,6 +595,82 @@ END {
   exit rc
 }
 ' "$file" || lint_rc=$?
+
+# #2518: xcodebuild test in Verify needs -only-testing:.
+if grep -q xcodebuild "$file"; then
+  xc_py=""
+  for cand in "${PYTHON:-}" python3; do
+    [ -n "$cand" ] && command -v "$cand" >/dev/null 2>&1 && "$cand" -c '' >/dev/null 2>&1 && { xc_py=$cand; break; }
+  done
+  if [ -z "$xc_py" ]; then
+    echo "brief-lint: python3 is needed to check xcodebuild in Verify"; lint_rc=1
+  else
+    "$xc_py" - "$file" <<'PY' || lint_rc=1
+import os, re, shlex, sys
+VALUE_FLAGS = {'-scheme', '-project', '-workspace', '-configuration', '-destination', '-derivedDataPath',
+               '-resultBundlePath', '-xcconfig', '-arch', '-sdk', '-toolchain', '-target', '-only-testing', '-skip-testing'}
+
+def tokens(line):
+    for text in (line, re.sub('[\'"]', '', line)):  # the second pass is for an apostrophe in prose
+        lex = shlex.shlex(text, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        try:
+            return list(lex)
+        except ValueError:
+            continue
+    return []
+
+def segments(toks):
+    seg, skip = [], False
+    for t in toks:
+        if skip:
+            skip = False
+            continue
+        if t and set(t) <= set('();<>|&'):
+            if '<' in t or '>' in t:
+                skip = not t.endswith('&')  # >file drops the target; >&1 leaves the fd number as a token
+                continue
+            if seg:
+                yield seg
+            seg = []
+            continue
+        seg.append(t)
+    if seg:
+        yield seg
+
+def unscoped(seg):
+    for i, t in enumerate(seg):
+        if os.path.basename(t) != 'xcodebuild' or any(u.startswith('-only-testing:') for u in seg[i + 1:]):
+            continue
+        j = i + 1
+        while j < len(seg):
+            if seg[j] in VALUE_FLAGS:
+                j += 2
+                continue
+            if seg[j] in ('test', 'test-without-building'):
+                return True
+            j += 1
+    return False
+
+lines, sec = [], False
+with open(sys.argv[1], encoding='utf-8', errors='replace') as fh:
+    for raw in fh:
+        line = raw.rstrip('\r\n')
+        if line.startswith('## '):
+            sec = re.match(r'## Verify(\s|$)', line) is not None
+            continue
+        if re.match(r'\*\*[^*]+:\*\*', line):
+            sec = False
+            continue
+        if sec and not line.lstrip().startswith('```'):
+            lines.append(line.replace('`', '\n'))  # each inline code span is its own command
+for line in re.sub(r'\\\n', ' ', '\n'.join(lines)).split('\n'):
+    if 'xcodebuild' in line and any(unscoped(s) for s in segments(tokens(line))):
+        print('brief-lint: Verify runs xcodebuild test without -only-testing:; scope it with -only-testing:<Target>/<Suite>')
+        sys.exit(1)
+PY
+  fi
+fi
 
 # Warn when a builder brief lets the worker edit an owner gated path. Tokens split without globbing, \r stripped.
 warn_owner_paths() {

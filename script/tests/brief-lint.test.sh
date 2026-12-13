@@ -1367,7 +1367,7 @@ for a in 'ios/App/LoginView.swift' 'apps/iOS/Model.swift'; do
   s2501 fullstack-dev 'Login works.' "$a"
   if [ "$ec" -eq 1 ] && [ "$out" = "$s_msg" ]; then ok; else bad "2501: Allowed files $a without Simulator: fails (ec=$ec, out=$out)"; fi
 done
-s2501 qa-sdet 'Report the Verdict.' src/app.ts '' '```bash\nxcodebuild test -scheme App\nbash script/checks-local.sh\n```'
+s2501 qa-sdet 'Report the Verdict.' src/app.ts '' '```bash\nxcodebuild test -scheme App -only-testing:AppTests/One\nbash script/checks-local.sh\n```'
 if [ "$ec" -eq 1 ] && [ "$out" = "$s_msg" ]; then ok; else bad "2501: xcodebuild inside a Verify fence counts (ec=$ec, out=$out)"; fi
 for sim in 'Simulator: yes' 'Simulator: no' 'simulator: YES'; do
   s2501 qa-sdet 'iOS unit tests pass.' ios/App/LoginView.swift "$sim\n"
@@ -1389,6 +1389,66 @@ set +e
 out=$(bash "$lint" "$tmp/s2501-quiet.md" 2>&1); ec=$?
 set -e
 if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2501: Context, Out of scope and the shutdown line are not iOS work (ec=$ec, out=$out)"; fi
+
+# 2518: a Verify command that runs xcodebuild test or test-without-building needs -only-testing:.
+x2518() { # <Verify command lines>
+  printf 'Refs #2518\n\n## Acceptance\n- [ ] Done.\n\n## Out of scope\nNothing.\n\n## Allowed files\n- src/app.ts\n\nGrill approved: fixture\n\n## Verify\n```bash\n%s\nbash script/checks-local.sh\n```\n' "$1" >"$tmp/x2518.md"
+  set +e
+  out=$(bash "$lint" "$tmp/x2518.md" 2>&1); ec=$?
+  set -e
+}
+x_msg='brief-lint: Verify runs xcodebuild test without -only-testing:; scope it with -only-testing:<Target>/<Suite>'
+while IFS= read -r cmd; do
+  x2518 "$cmd"
+  if [ "$ec" -eq 1 ] && [ "$out" = "$x_msg" ]; then ok; else bad "2518: '$cmd' should fail (ec=$ec, out=$out)"; fi
+done <<'EOF'
+xcodebuild -project App.xcodeproj -scheme App test
+xcodebuild -parallel-testing-enabled NO test
+xcodebuild -scheme App 'test'
+xcodebuild -scheme App "test-without-building"
+xcodebuild test -only-testing:AppTests/One & xcodebuild test
+xcodebuild test -only-testing:AppTests/One && xcodebuild test
+xcodebuild test -only-testing:AppTests/One; xcodebuild test
+xcodebuild test -only-testing:AppTests/One || xcodebuild test
+xcodebuild test-without-building -scheme App
+xcodebuild -scheme test test
+xcodebuild test | xcpretty
+(cd ios && xcodebuild test)
+xcodebuild test>build.log 2>&1
+xcodebuild test # -only-testing:AppTests/One
+DEVELOPER_DIR=/Applications/Xcode.app env time command /usr/bin/xcodebuild test
+xcrun xcodebuild -scheme App test
+timeout 600 xcodebuild -scheme App test
+- Run xcodebuild -scheme App test and paste the tail.
+EOF
+x2518 $'xcodebuild test -only-testing:AppTests/One\nxcodebuild -scheme App test'
+if [ "$ec" -eq 1 ] && [ "$out" = "$x_msg" ]; then ok; else bad "2518: a scoped line does not cover an unscoped next line (ec=$ec, out=$out)"; fi
+x2518 'Run `xcodebuild -scheme App test` and paste the tail.'
+if [ "$ec" -eq 1 ] && [ "$out" = "$x_msg" ]; then ok; else bad "2518: inline backticks are stripped (ec=$ec, out=$out)"; fi
+x2518 'Run `xcodebuild test` with `-only-testing:AppTests/One` if needed.'
+if [ "$ec" -eq 1 ] && [ "$out" = "$x_msg" ]; then ok; else bad "2518: each backtick span is its own command (ec=$ec, out=$out)"; fi
+x2518 'Use -only-testing:AppTests/One, then xcodebuild -scheme App test'
+if [ "$ec" -eq 1 ] && [ "$out" = "$x_msg" ]; then ok; else bad "2518: -only-testing: before xcodebuild does not scope it (ec=$ec, out=$out)"; fi
+x2518 'Run `xcodebuild test -only-testing:AppTests/One` and paste the tail.'
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2518: a scoped backtick span passes (ec=$ec, out=$out)"; fi
+while IFS= read -r cmd; do
+  x2518 "$cmd"
+  if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2518: '$cmd' should pass (ec=$ec, out=$out)"; fi
+done <<'EOF'
+xcodebuild test -scheme App -only-testing:AppTests/MyTests
+xcodebuild -scheme test build
+xcodebuild -project App.xcodeproj build
+xcodebuild -scheme App 'test' -only-testing:AppTests
+xcodebuild -scheme App -destination 'platform=iOS Simulator,name=test' build
+Don't run the full suite; it hangs the simulator.
+EOF
+x2518 $'xcodebuild test -scheme App \\\n  -only-testing:AppTests/MyTests'
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2518: a backslash continuation joins the next line (ec=$ec, out=$out)"; fi
+printf 'Refs #2518\n\n## Acceptance\n- [ ] Done.\n\n## Out of scope\nxcodebuild test on the whole suite.\n\n## Allowed files\n- src/app.ts\n\nGrill approved: fixture\n\n## Verify\nbash script/checks-local.sh\n' >"$tmp/x2518-out.md"
+set +e
+out=$(bash "$lint" "$tmp/x2518-out.md" 2>&1); ec=$?
+set -e
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2518: xcodebuild test outside Verify is not checked (ec=$ec, out=$out)"; fi
 
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

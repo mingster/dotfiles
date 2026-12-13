@@ -1,0 +1,1 @@
+brief-lint: a Verify command that runs `xcodebuild` with `test` or `test-without-building` and no `-only-testing:` token now fails lint and names `-only-testing:<Target>/<Suite>`, so an unscoped suite cannot hang the simulator. Quotes, every shell control operator, redirects, subshells, backslash continuations and wrappers such as `env`, `xcrun` or `timeout` are handled (#2518).
