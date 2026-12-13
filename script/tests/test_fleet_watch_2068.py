@@ -128,6 +128,16 @@ class TeardownOnRelease(unittest.TestCase):
         self.assertEqual(result, 'closed')
         self.assertIn(('orchestration', 'worker-release', '--dispatch', 'ctx_a'), calls)
 
+    def test_teardown_stops_the_gate_jobs_first_then_shuts_down_only_the_worktrees_own_clone(self):
+        """#2476: the job is dead before the simulator goes; the worktree's clone is shut down, a simulator with another name stays up."""
+        order = []
+        real_teardown = fw.teardown_heavy_resources
+        with patch.object(fw, 'release_heavy_gate_jobs', side_effect=lambda r, row: order.append('release') or []), \
+                patch.object(fw, 'teardown_heavy_resources', side_effect=lambda p, **k: order.append('teardown') or real_teardown(p, **k)):
+            fw.teardown_worker_resources(lambda *a: {}, {'dispatchId': 'ctx_a', '_host': '', 'workspace': str(self.worktree)})
+        self.assertEqual(order, ['release', 'teardown'])
+        self.assertEqual(self.booted(), ['BBBB', 'CCCC'])  # AAAA (verify-10779-se) was the worktree's clone
+
     def test_a_row_without_a_path_tears_down_nothing(self):
         self.release({'dispatchId': 'ctx_a', '_host': ''})
         self.assertEqual(self.booted(), ['AAAA', 'BBBB', 'CCCC'])
@@ -161,7 +171,8 @@ class TeardownOnRelease(unittest.TestCase):
         with patch.object(fw, 'close_worker_terminal', return_value='closed'):
             lines = fw.teardown_worker_resources(rpc, {'dispatchId': 'ctx_r', '_host': 'host-b', '_host_workspace': 'id::/r/workspaces/app/issue-10779'})
         self.assertEqual(lines, ['stopped simulator verify-10779-se'])
-        create = next(a for a in sent if a[:2] == ('terminal', 'create'))
+        creates = [a for a in sent if a[:2] == ('terminal', 'create')]  # the heavy-gate release (#2476) runs in its own probe first
+        create = next(a for a in creates if '--heavy-resources' in a[a.index('--command') + 1])
         command = create[create.index('--command') + 1]
         self.assertIn('--heavy-resources teardown --worktree /r/workspaces/app/issue-10779', command)
 
