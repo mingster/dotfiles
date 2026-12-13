@@ -34,6 +34,12 @@ cat > "$so_dir/bin/gh" <<'EOS'
 if [ "${1:-}" = issue ] && [ "${2:-}" = view ]; then
   f="$SO_DIR/issue-$3.txt"
   # #2259: --json labels answers from issue-<n>.labels (one name per line); a readable issue with no such file has none.
+  # #2525: --json labels,body answers one JSON object from issue-<n>.labels and issue-<n>.txt.
+  case " $* " in *" labels,body "*)
+    [ -f "$f" ] || { echo "gh: Could not resolve to an issue" >&2; exit 1; }
+    jq -n --rawfile b "$f" --arg l "$(cat "$SO_DIR/issue-$3.labels" 2>/dev/null)" \
+      '{body: $b, labels: [$l | split("\n")[] | select(length > 0) | {name: .}]}'; exit 0 ;;
+  esac
   case " $* " in *" labels "*)
     [ -f "$f" ] || { echo "gh: Could not resolve to an issue" >&2; exit 1; }
     [ ! -f "$SO_DIR/issue-$3.labels" ] || cat "$SO_DIR/issue-$3.labels"; exit 0 ;;
@@ -2086,9 +2092,46 @@ dm_case 22703 example/dotfiles "Closes #22700" templates/agent-team/.claude/hook
 dm_case 22709 example/dotfiles "Closes #22700" templates/agent-team/bin/x.sh none refuse "a dotfiles size:M PR under templates/agent-team still needs a qa Verdict (downstream sync reads it)" "missing Verdict comment"
 dm_case 22710 example/dotfiles "Closes #22700" script/agent-hooks/guard.sh none refuse "a dotfiles size:M PR on script/agent-hooks/guard.sh still needs a qa Verdict" "missing Verdict comment"
 dm_case 22704 example/dotfiles "Closes #22700" script/guard-x.sh none refuse "a dotfiles size:M PR touching script/guard-* still needs a qa Verdict" "missing Verdict comment"
-dm_case 22705 example/repo "Closes #22700" notes/m5.sh none refuse "a non-dotfiles size:M PR still needs a qa Verdict" "missing Verdict comment"
+dm_case 22705 example/repo "Closes #22700" web/m5.tsx none refuse "a non-dotfiles size:M UI PR still needs a qa Verdict (#2525 lane is backend only)" "missing Verdict comment"
 dm_case 22706 example/dotfiles "Closes #22592" notes/m6.sh none refuse "a dotfiles size:L PR still needs a qa Verdict" "missing Verdict comment"
 dm_case 22707 example/dotfiles "Body" notes/m7.sh none refuse "a dotfiles PR that closes no issue still needs a qa Verdict" "missing Verdict comment"
+
+# 13j. size:M backend lane (#2525), any repo: every closing issue labeled size:M, no UI, sensitive, protected, money or
+# *.database.test.* path, and a Strong cross-family cold Review PASS at the head. Anything else still needs a qa Verdict.
+# The refused paths are the same list as script/tests/test_fleet_watch_2525.py REFUSED_PATHS.
+echo size:M > "$so_dir/issue-25250.labels"; echo 'no secops line' > "$so_dir/issue-25250.txt"
+printf 'size:M\ndesign:review\n' > "$so_dir/issue-25251.labels"; echo 'no secops line' > "$so_dir/issue-25251.txt"
+echo size:M > "$so_dir/issue-25252.labels"; printf 'Simulator: yes\n' > "$so_dir/issue-25252.txt"
+echo 'no secops line' > "$so_dir/issue-25253.txt"
+mb_n=25300
+mb_case() { # <issue> <file> <review model> <builder model> <expect ship|refuse> <label>
+  local issue=$1 f=$2 model=$3 builder=$4 expect=$5 label=$6 h n
+  mb_n=$((mb_n + 1)); n=$mb_n
+  mf_pr_add "$n" "feat-mb-$n" "$(printf 'Closes #%s\nBuilder: agent=%s model=%s\n' "$issue" "${builder%%/*}" "${builder#*/}")" "$f"
+  h=$(jq -r .headRefOid "$MF_GH_DIR/pr-$n.json"); set_checks "$n" "$green_checks"
+  gh pr comment "$n" --repo example/repo --body "Review: PASS head=$h model=$model" >/dev/null
+  : > "$MF_GH_LOG"
+  run_ship --repo example/repo --pr "$n"
+  if [ "$expect" = ship ]; then
+    if [ "$SHIP_RC" -eq 0 ] && grep -q "pr merge $n" "$MF_GH_LOG" && grep -q 'size:M backend' <<<"$SHIP_OUT"; then ok "$label"; else bad "$label" "rc=$SHIP_RC out=$SHIP_OUT"; fi
+  elif [ "$SHIP_RC" -ne 0 ] && grep -Fq "missing Verdict comment" <<<"$SHIP_OUT" && ! grep -q "pr merge" "$MF_GH_LOG"; then ok "$label"; else bad "$label" "rc=$SHIP_RC out=$SHIP_OUT"; fi
+}
+mb_case 25250 src/lib/parse.ts gpt-6-luna claude/opus ship "a size:M backend PR merges on a Strong cross-family Review PASS with no qa Verdict"
+mb_case 25250 src/lib/parse2.ts gemini-4-neon-high claude/opus ship "a gemini-4-neon-high Review PASS of a Claude build is Strong cross-family"
+mb_case 25250 src/lib/parse3.ts claude-opus-5-5 antigravity/gemini-4-neon-high ship "an Opus Review PASS of a Gemini build is Strong cross-family"
+for mb_model in sonnet grok-4.7 gpt-5.6-luna carried; do
+  mb_case 25250 src/lib/parse.ts "$mb_model" claude/opus refuse "a size:M backend PR with a $mb_model Review (not Strong) needs a qa Verdict"
+done
+mb_case 25250 src/lib/parse.ts fable claude/opus refuse "a same-family Strong Review (fable of a Claude build) needs a qa Verdict"
+mb_case 25251 src/lib/parse.ts gpt-6-luna claude/opus refuse "a design:review issue needs a qa Verdict"
+mb_case 25252 src/lib/parse.ts gpt-6-luna claude/opus refuse "an issue with a Simulator: yes line needs a qa Verdict"
+mb_case 25253 src/lib/parse.ts gpt-6-luna claude/opus refuse "an issue with no size:M label needs a qa Verdict"
+for mb_path in src/app/page.ts src/components/Button.ts web/src/view.tsx web/styles/site.css ios/App/main.swift \
+    android/app/Main.java src/locales/en.json src/lib/payments/charge.ts src/lib/auth/session.ts prisma/schema.prisma \
+    prisma/migrations/1/migration.sql .claude/settings.json .agents/skills/x/run.sh script/ship.sh script/lib/money-paths.sh \
+    script/lib/protected-paths.sh .github/workflows/ci.yml src/lib/order.database.test.ts; do
+  mb_case 25250 "$mb_path" gpt-6-luna claude/opus refuse "a size:M PR touching $mb_path needs a qa Verdict"
+done
 
 # 13i. A role= Verdict never satisfies the un-roled qa Verdict (4a). 4b still reads secops-finops.
 so_case "Closes #900"; so_secops "$so_pr" PASS "$so_head"

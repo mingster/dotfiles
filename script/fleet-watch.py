@@ -5969,14 +5969,147 @@ def dotfiles_m_no_verifier(repo, pr_row, labels_of=None):
     return True
 
 
-def small_lane_no_verifier(repo, pr_row, labels_of=None):
-    """'size-s', 'size-m-dotfiles' or '': the lane that ships on a cold Review PASS with no qa verifier."""
+# size:M backend lane (#2525): ship.sh and pr-review.sh load this file and call these same functions, so all three agree.
+# A UI path: pr-tier.py is_ui, plus the app router, native and translation paths.
+_SIZE_M_BACKEND_UI = re.compile(
+    r'(?:^|/)(?:src/app|ios|android|components|i18n|messages|translations)/'
+    r'|\.(?:swift|storyboard|xib|strings|xcstrings|po)$|\.xcassets/', re.I)
+# A sensitive path besides pr-tier.py is_protected, _DOTFILES_M_PROTECTED and the money paths: agent config, CI,
+# schema, sign in, permissions and the path lists themselves.
+_SIZE_M_BACKEND_SENSITIVE = re.compile(
+    r'(?:^|/)(?:\.claude|\.agents|\.github|\.orca|prisma|templates/agent-team)/'
+    r'|(?:^|[^a-z0-9])(?:money|permissions?|sign-?in|login|session|wallet|ledger|billing|stripe|subscription)(?:[^a-z0-9]|$)'
+    r'|(?:^|/)(?:money-paths|protected-paths)\.sh$', re.I)
+_SIZE_M_BACKEND_DB_TEST = re.compile(r'\.database\.test\.', re.I)
+# Strong reviewer models and their family (#2525). Any other model, grok-4.7 and gpt-5.6-luna included, is not Strong.
+STRONG_REVIEW_MODELS = {'fable': 'claude', 'opus': 'claude', 'gpt-6-luna': 'gpt', 'gemini-4-neon-high': 'gemini'}
+_BUILDER_LINE = re.compile(r'^Builder: agent=([A-Za-z0-9._-]+) model=([A-Za-z0-9._:-]+)[ \t]*$', re.M)
+_SIMULATOR_LINE = re.compile(r'^Simulator: yes[ \t]*$', re.M | re.I)
+
+
+def _money_paths_re():
+    """REVIEW_MODEL_MONEY from lib/money-paths.sh, the one money path list. None when it cannot be read."""
+    try:
+        text = (Path(__file__).resolve().parent / 'lib' / 'money-paths.sh').read_text()
+        return re.compile(re.search(r"^REVIEW_MODEL_MONEY='([^']+)'", text, re.M).group(1), re.I)
+    except (OSError, AttributeError, re.error):
+        return None
+
+
+def size_m_backend_path_ok(path):
+    """True for a path the backend lane accepts: no UI, sensitive, protected, money or *.database.test.* path."""
+    if not isinstance(path, str) or not path:
+        return False
+    tier = _sibling('pr_tier', 'pr-tier.py')
+    money = _money_paths_re()
+    if money is None or money.search(path):
+        return False
+    return not (tier.is_ui(path) or tier.is_protected(path) or _DOTFILES_M_PROTECTED.match(path)
+                or _SIZE_M_BACKEND_UI.search(path) or _SIZE_M_BACKEND_SENSITIVE.search(path)
+                or _SIZE_M_BACKEND_DB_TEST.search(path))
+
+
+def size_m_backend_issue_ok(labels, body):
+    """True for a closing issue the backend lane accepts: labeled size:M, not size:S, size:L or design:review,
+    and no `Simulator: yes` line."""
+    names = set(labels or ())
+    return ('size:M' in names and not names & {'size:S', 'size:L', 'design:review'}
+            and not _SIMULATOR_LINE.search(body or ''))
+
+
+def size_m_backend_eligible(issues, paths):
+    """True when every closing issue (labels, body) and every changed path (old names of renames included) fit the
+    backend lane. No closing issue or no path is not eligible."""
+    issues, paths = list(issues or ()), list(paths or ())
+    return (bool(issues) and bool(paths) and all(size_m_backend_issue_ok(*row) for row in issues)
+            and all(size_m_backend_path_ok(path) for path in paths))
+
+
+def strong_review_family(model):
+    """The family of a Strong reviewer model id, or None when the model is not Strong. claude-opus-5-5 is opus."""
+    lowered = (model or '').lower() if isinstance(model, str) else ''
+    if lowered in STRONG_REVIEW_MODELS:
+        return STRONG_REVIEW_MODELS[lowered]
+    if lowered.startswith('claude-'):
+        word = _sibling('usage_gate_family', 'usage-gate.py').claude_model(lowered)
+        return STRONG_REVIEW_MODELS.get(word) if word in ('fable', 'opus') else None
+    return None
+
+
+def strong_cross_family_review(review_model, pr_body):
+    """True when the Review model is Strong and of another family than the body's last Builder line. An unknown
+    family on either side, or no Builder line, is False."""
+    review_family = strong_review_family(review_model)
+    builders = _BUILDER_LINE.findall(pr_body or '')
+    if not review_family or not builders:
+        return False
+    builder_family = _sibling('usage_gate_family', 'usage-gate.py').model_family(*builders[-1])
+    return bool(builder_family) and builder_family != review_family
+
+
+def issue_labels_and_body_or_none(repo, number, run=subprocess.run):
+    """(label names, body) of an issue, or None when gh fails."""
+    try:
+        proc = run(['gh', 'issue', 'view', str(number), '--repo', repo, '--json', 'labels,body'],
+                   capture_output=True, text=True, timeout=30, check=False)
+        data = json.loads(proc.stdout) if proc.returncode == 0 else None
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return [row.get('name') for row in data.get('labels') or [] if isinstance(row, dict)], str(data.get('body') or '')
+
+
+def _newest_review_model_at_head(pr_row):
+    """(result, model) of the newest counted Review at the PR head, or (None, '') when there is none."""
+    comment = rs.newest_comment_receipt(rs.counted_receipt_comments(pr_row.get('comments')), 'Review',
+                                        pr_row.get('headRefOid') or '')
+    if not comment:
+        return None, ''
+    first = rs.receipt_first_line(comment.get('body'))
+    model = re.search(r'(?:^| )model=(\S+)', first)
+    return ('PASS' if first.startswith('Review: PASS') else 'FAIL'), (model.group(1) if model else '')
+
+
+def size_m_backend_no_verifier(repo, pr_row, issue_of=None):
+    """True when a size:M pure backend PR in any repo ships on a Strong cross-family cold Review PASS (#2525).
+    Before a cold Review PASS lands at the head this is True so the verifier waits for it; once one lands it must be Strong
+    and of another family than the Builder line. A file list that may be cut off (100 files) or unreadable is not eligible."""
+    numbers = sorted({int(n) for n in _CLOSING_REF.findall(pr_row.get('body') or '')})
+    files = pr_row.get('files')
+    if not numbers or not isinstance(files, list) or not files or len(files) >= 100:
+        return False
+    paths = []
+    for row in files:
+        if not isinstance(row, dict):
+            return False
+        paths += [p for p in (row.get('path'), row.get('previous_filename') or row.get('previousFilename')) if p]
+    if not all(size_m_backend_path_ok(path) for path in paths):
+        return False
+    issues = []
+    for number in numbers:
+        found = (issue_of or issue_labels_and_body_or_none)(repo, number)
+        if found is None:
+            return False
+        issues.append(found)
+    if not size_m_backend_eligible(issues, paths):
+        return False
+    result, model = _newest_review_model_at_head(pr_row)
+    if result != 'PASS' or model in ('', 'none'):
+        return True
+    return strong_cross_family_review(model, pr_row.get('body'))
+
+
+def small_lane_no_verifier(repo, pr_row, labels_of=None, issue_of=None):
+    """'size-s', 'size-m-dotfiles', 'size-m-backend' or '': the lane that ships on a cold Review PASS with no qa verifier."""
     if not repo:
         return ''
     size = pr_budget_size(repo, pr_row, labels_of)
     if size == 'S':
         return 'size-s'
-    return 'size-m-dotfiles' if size == 'M' and dotfiles_m_no_verifier(repo, pr_row, labels_of) else ''
+    if size == 'M' and dotfiles_m_no_verifier(repo, pr_row, labels_of):
+        return 'size-m-dotfiles'
+    return 'size-m-backend' if size == 'M' and size_m_backend_no_verifier(repo, pr_row, issue_of) else ''
 
 
 def rework_needs_strong(repo, pr, rounds_done):
