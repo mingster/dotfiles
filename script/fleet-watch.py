@@ -9643,6 +9643,8 @@ def pr_touches_native(pr_row):
 
 
 _APP_DIR_RE = re.compile(r'(?:^|/)src/app/')
+# Translation files under src/app/i18n/ are not a UI surface (#2504). A sibling .tsx still is.
+_APP_I18N_RE = re.compile(r'(?:^|/)src/app/i18n(?:/|$)')
 # ship.sh's closing reference (its secops check): #N, owner/repo#N or the issue URL.
 _ANY_CLOSING_REF = re.compile(
     r'(?i)(?:^|[^A-Za-z0-9_])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):? +'
@@ -9776,12 +9778,23 @@ def build_secops_spec(repo, pr_row, builder, root, verdict_tag=''):
 _PHONE_CHECK_RE = re.compile(r'390\s*[x×]\s*844|phone check', re.I)
 
 
+def _path_needs_browser(path, is_ui):
+    """True when this changed path makes the verifier need a browser host.
+
+    Anything under src/app/i18n/ is a translation file, including a locales folder that pr-tier.py would call UI (#2504).
+    """
+    if _APP_I18N_RE.search(path):
+        return False
+    return bool(is_ui(path) or _APP_DIR_RE.search(path))
+
+
 def pr_needs_browser(repo, pr_row):
     """True when a PR's verifier needs a browser host (#2345): a UI file changed, or a closing issue asks for a phone
-    check in its body or a comment. An unknown or possibly cut off file list, or an unreadable issue, counts as True."""
+    check in its body or a comment. An unknown or possibly cut off file list, or an unreadable issue, counts as True.
+    Paths under src/app/i18n/ do not count (#2504)."""
     paths = pr_file_paths(pr_row)
     is_ui = _sibling('pr_tier', 'pr-tier.py').is_ui
-    if not paths or len(paths) >= 100 or any(is_ui(path) or _APP_DIR_RE.search(path) for path in paths):
+    if not paths or len(paths) >= 100 or any(_path_needs_browser(path, is_ui) for path in paths):
         return True
     for issue_repo, number in closing_issue_refs(repo, pr_row.get('body')):
         issue = fetch_lint_issue(issue_repo, number)

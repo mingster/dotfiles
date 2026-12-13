@@ -1,0 +1,1 @@
+A qa-sdet verifier that needs a browser is refused when script/ship.local.json has no live_check_server entry for the PR repo (owner/repo, the repo name, or default). Paths under src/app/i18n/ no longer make a PR need a browser host. An explicit --force-host reason can still place the verifier. A release-manager start is unchanged.
