@@ -33,6 +33,41 @@ done
 IFS=$old_ifs
 [ -z "$orca_bin" ] && [ -x "$stale/orca" ] && orca_bin="$stale/orca"
 
+# A stalled --version call must not hang the SessionStart hook (#2565). GNU timeout is not on macOS, so a watchdog
+# sleeps and kills the probe. TOOLCHAIN_PROBE_TIMEOUT_SEC sets the limit; an empty output reads as unreadable.
+probe_descendants() { # <pid>: prints the pids below it, children first, so they can be killed after it is gone
+  local c
+  for c in $(pgrep -P "$1" 2>/dev/null); do
+    echo "$c"
+    probe_descendants "$c"
+  done
+}
+
+probe_run() { # <cmd> [args]: prints the command's stdout, or nothing when it runs past the timeout
+  local out pid watcher k kids
+  out=$(mktemp) || return 0
+  "$@" >"$out" 2>/dev/null &
+  pid=$!
+  (
+    command -p sleep "${TOOLCHAIN_PROBE_TIMEOUT_SEC:-5}" # the system sleep: a PATH stub that returns at once would mark every probe stalled
+    probe_descendants "$pid" >"$out.kids" # recorded before the kill, or the children are orphaned and lost
+    : >"$out.stalled"
+    kill "$pid" 2>/dev/null
+  ) &
+  watcher=$!
+  wait "$pid" 2>/dev/null
+  if [ -e "$out.stalled" ]; then
+    while read -r k; do kill "$k" 2>/dev/null; done <"$out.kids"
+  fi
+  # Stop the watcher before its timer's sleep, or a finished probe would still be marked stalled.
+  kids=$(probe_descendants "$watcher")
+  kill "$watcher" 2>/dev/null
+  for k in $kids; do kill "$k" 2>/dev/null; done
+  wait "$watcher" 2>/dev/null
+  [ -e "$out.stalled" ] || cat "$out"
+  rm -f "$out" "$out.stalled" "$out.kids"
+}
+
 ver_token() {
   awk '{
     for (i = 1; i <= NF; i++) {
@@ -51,7 +86,7 @@ for t in git gh jq python3 shellcheck bun node orca claude agent agy grok copilo
       if [ -z "$orca_bin" ]; then
         echo "orca missing"
       else
-        v=$("$orca_bin" --version 2>/dev/null | head -1 | ver_token)
+        v=$(probe_run "$orca_bin" --version | head -1 | ver_token)
         [ -n "$v" ] && echo "orca ok $v" || echo "orca unreadable"
       fi
       ;;
@@ -63,7 +98,7 @@ for t in git gh jq python3 shellcheck bun node orca claude agent agy grok copilo
       if [ -z "$bin" ]; then
         echo "agent missing"
       else
-        v=$(AGENT_CLI_CREDENTIAL_STORE=file "$bin" --version 2>/dev/null | head -1 | ver_token)
+        v=$(AGENT_CLI_CREDENTIAL_STORE=file probe_run "$bin" --version | head -1 | ver_token)
         [ -n "$v" ] && echo "agent ok $v" || echo "agent unreadable"
       fi
       ;;
@@ -72,7 +107,7 @@ for t in git gh jq python3 shellcheck bun node orca claude agent agy grok copilo
       if [ -z "$bin" ]; then
         echo "copilot missing"
       else
-        v=$(COPILOT_AUTO_UPDATE=false "$bin" --version 2>/dev/null | head -1 | ver_token)
+        v=$(COPILOT_AUTO_UPDATE=false probe_run "$bin" --version | head -1 | ver_token)
         [ -n "$v" ] && echo "copilot ok ${v%.}" || echo "copilot unreadable"
       fi
       ;;
@@ -93,7 +128,7 @@ for t in git gh jq python3 shellcheck bun node orca claude agent agy grok copilo
       if ! command -v "$t" >/dev/null 2>&1; then
         echo "$t missing"
       else
-        v=$("$t" --version 2>/dev/null | ver_token)
+        v=$(probe_run "$t" --version | ver_token)
         [ -n "$v" ] && echo "$t ok $v" || echo "$t unreadable"
       fi
       ;;
