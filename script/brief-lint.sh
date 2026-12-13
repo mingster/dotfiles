@@ -43,7 +43,8 @@
 # files needs a line-start "Simulator: yes" or "Simulator: no", the form worker-placement.py reads. Else exit 1.
 # #2518: a Verify command that runs xcodebuild with test or test-without-building and no -only-testing: token exits 1,
 # because an unscoped suite can hang the simulator. A python3 shlex pass reads Verify up to the next "## " heading:
-# fence lines dropped, backticks blanked, backslash continuations joined, each line split on ; & | ( ) and redirects.
+# fence lines dropped, each inline code span read as its own command, backslash continuations joined, each line split on
+# ; & | ( ) and redirects. -only-testing: scopes only an xcodebuild token before it in the same command.
 # Any token named xcodebuild starts a scan (wrappers such as env, time, xcrun or timeout do not hide it). The token
 # after -scheme, -project, -workspace, -configuration, -destination, -derivedDataPath, -resultBundlePath, -xcconfig,
 # -arch, -sdk, -toolchain, -target, -only-testing or -skip-testing is a value, not an action.
@@ -638,10 +639,8 @@ def segments(toks):
         yield seg
 
 def unscoped(seg):
-    if any(t.startswith('-only-testing:') for t in seg):
-        return False
     for i, t in enumerate(seg):
-        if os.path.basename(t) != 'xcodebuild':
+        if os.path.basename(t) != 'xcodebuild' or any(u.startswith('-only-testing:') for u in seg[i + 1:]):
             continue
         j = i + 1
         while j < len(seg):
@@ -664,7 +663,7 @@ with open(sys.argv[1], encoding='utf-8', errors='replace') as fh:
             sec = False
             continue
         if sec and not line.lstrip().startswith('```'):
-            lines.append(line.replace('`', ' '))
+            lines.append(line.replace('`', '\n'))  # each inline code span is its own command
 for line in re.sub(r'\\\n', ' ', '\n'.join(lines)).split('\n'):
     if 'xcodebuild' in line and any(unscoped(s) for s in segments(tokens(line))):
         print('brief-lint: Verify runs xcodebuild test without -only-testing:; scope it with -only-testing:<Target>/<Suite>')

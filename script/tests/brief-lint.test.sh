@@ -1425,6 +1425,12 @@ x2518 $'xcodebuild test -only-testing:AppTests/One\nxcodebuild -scheme App test'
 if [ "$ec" -eq 1 ] && [ "$out" = "$x_msg" ]; then ok; else bad "2518: a scoped line does not cover an unscoped next line (ec=$ec, out=$out)"; fi
 x2518 'Run `xcodebuild -scheme App test` and paste the tail.'
 if [ "$ec" -eq 1 ] && [ "$out" = "$x_msg" ]; then ok; else bad "2518: inline backticks are stripped (ec=$ec, out=$out)"; fi
+x2518 'Run `xcodebuild test` with `-only-testing:AppTests/One` if needed.'
+if [ "$ec" -eq 1 ] && [ "$out" = "$x_msg" ]; then ok; else bad "2518: each backtick span is its own command (ec=$ec, out=$out)"; fi
+x2518 'Use -only-testing:AppTests/One, then xcodebuild -scheme App test'
+if [ "$ec" -eq 1 ] && [ "$out" = "$x_msg" ]; then ok; else bad "2518: -only-testing: before xcodebuild does not scope it (ec=$ec, out=$out)"; fi
+x2518 'Run `xcodebuild test -only-testing:AppTests/One` and paste the tail.'
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2518: a scoped backtick span passes (ec=$ec, out=$out)"; fi
 while IFS= read -r cmd; do
   x2518 "$cmd"
   if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2518: '$cmd' should pass (ec=$ec, out=$out)"; fi
