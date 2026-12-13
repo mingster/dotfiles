@@ -1459,7 +1459,7 @@ g2434() { # <allowed lines> [acceptance item] [extra lines] [type/role head]
 g_run() { out=$(bash "$lint" "$@" "$tmp/g2434.md" 2>"$tmp/g2434.err"); ec=$?; err=$(cat "$tmp/g2434.err"); }
 neg_msg='brief-lint: missing negative-path Acceptance item'
 broad_msg='brief-lint: missing narrow Allowed files'
-for root in changelog.d/ changelog.d 'changelog.d/*' web/src/actions/ web/src/lib web/src/lib/** script/ ./script/ 'script/**/*' '`script/`,'; do
+for root in changelog.d/ changelog.d 'changelog.d/*' web/src/actions/ web/src/lib/ web/src/lib web/src/lib/** script/ ./script/ 'script/**/*' '`script/`,'; do
   g2434 "- $root" 'A bad input is rejected.'
   g_run
   if [ "$ec" -eq 1 ] && [[ "$out" == "$broad_msg"* ]]; then ok; else bad "2434: broad root $root should fail (ec=$ec, out=$out)"; fi
@@ -1480,20 +1480,23 @@ for item in 'A bad input is rejected.' 'The command exits 2 on no file.' 'A malf
   if [ "$ec" -eq 0 ]; then ok; else bad "2434: '$item' is a failure path (ec=$ec, out=$out)"; fi
 done
 # Change 2 of #2490, exact lists: every Must match path with no failure path fails; every Must not match path passes.
-for guarded in script/x.sh bin/run tools/check-docs.sh web/src/parsers/token.ts src/lib/parser.ts .claude/hooks/guard-bash.py web/src/auth/session.ts lib/oauth_client.py; do
-  g2434 "- $guarded"
-  g_run
-  if [ "$ec" -eq 1 ] && [[ "$out" == "$neg_msg"* ]]; then ok; else bad "2490: guarded $guarded with no failure path should fail (ec=$ec, out=$out)"; fi
+# Both modes: the issue body (fleet-watch) and the start brief (worker-startup).
+for mode in --issue-body ''; do
+  for guarded in script/x.sh bin/run tools/check-docs.sh web/src/parsers/token.ts src/lib/parser.ts .claude/hooks/guard-bash.py web/src/auth/session.ts lib/oauth_client.py Web/Src/Auth/Session.ts; do
+    g2434 "- $guarded"
+    g_run $mode
+    if [ "$ec" -eq 1 ] && [[ "$out" == "$neg_msg"* ]]; then ok; else bad "2490: guarded $guarded ($mode) with no failure path should fail (ec=$ec, out=$out)"; fi
+  done
+  for plain in src/foo.sh web/src/app/page.tsx docs/guardrails.md src/authors.ts scripts.md 'docs/a.md (the script)'; do
+    g2434 "- $plain" 'it works.' '## Phone\n- [ ] Screenshot the page at 390x844.\n'
+    g_run $mode
+    if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2490: $plain ($mode) is not guarded (ec=$ec, out=$out)"; fi
+  done
+  # Review FAIL 2 of PR #2487: a parser path with only "it works" under Acceptance fails.
+  g2434 '- web/src/parsers/token.ts' 'it works'
+  g_run $mode
+  if [ "$ec" -eq 1 ] && [[ "$out" == "$neg_msg"* ]]; then ok; else bad "2490: web/src/parsers/token.ts ($mode) with only 'it works' should fail (ec=$ec, out=$out)"; fi
 done
-for plain in src/foo.sh web/src/app/page.tsx docs/guardrails.md src/authors.ts scripts.md 'docs/a.md (the script)'; do
-  g2434 "- $plain" 'it works.' '## Phone\n- [ ] Screenshot the page at 390x844.\n'
-  g_run
-  if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2490: $plain is not guarded (ec=$ec, out=$out)"; fi
-done
-# Review FAIL 2 of PR #2487: a parser path with only "it works" under Acceptance fails.
-g2434 '- web/src/parsers/token.ts' 'it works'
-g_run
-if [ "$ec" -eq 1 ] && [[ "$out" == "$neg_msg"* ]]; then ok; else bad "2490: web/src/parsers/token.ts with only 'it works' should fail (ec=$ec, out=$out)"; fi
 for plain in src/authors.ts docs/a.md; do
   g2434 "- $plain"
   g_run

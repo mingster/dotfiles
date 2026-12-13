@@ -1354,5 +1354,40 @@ class BodyLintSizeLabels(unittest.TestCase):
         self.assertEqual(fw.lint_issue_body(self.BODY, labels={'size:L', 'needs-triage'}), ('clean', []))
 
 
+class LintFixSweepSizeL(unittest.TestCase):
+    """#2434: a fix entry whose only problem is size:L slicing is a label problem; the sweep drops it without a fetch."""
+
+    def setUp(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import test_fleet_watch_2310 as t2310
+        self.t = t2310
+
+    def seeded(self, parts):
+        t = self.t
+        state = t.fresh_state()
+        state['issue_scan_lint_fix'] = {t.REPO: {'1': {'hash': t.digest(t.BRIEF), 'parts': list(parts), 'at': t.NOW - 60}}}
+        return state
+
+    def run_sweep(self, state):
+        fetches = []
+
+        def fetch(_repo, number):
+            fetches.append(number)
+            return {'state': 'OPEN', 'body': self.t.BRIEF, 'comments': []}
+        self.t.scan([], state, self.t.Lint(('clean', [])), fetch=fetch)
+        return fetches
+
+    def test_size_l_only_entry_is_dropped_without_fetch(self):
+        state = self.seeded(['size:L slicing (size:L cannot be ready-for-agent)'])
+        self.assertEqual(self.run_sweep(state), [])
+        self.assertIsNone(self.t.fix(state))
+
+    def test_mixed_entry_is_kept_and_fetched(self):
+        state = self.seeded(['size:L slicing (size:L cannot be ready-for-agent)', 'Acceptance'])
+        self.assertEqual(self.run_sweep(state), [1])
+        self.assertIsNotNone(self.t.fix(state))
+
+
 if __name__ == '__main__':
     unittest.main()
