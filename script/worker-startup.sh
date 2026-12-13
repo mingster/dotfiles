@@ -8,12 +8,14 @@
 #   worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV]
 #         [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER]
 #         [--allow-delivered REASON] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON]
-#         (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF])
+#         (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF] | --name NAME --repo SELECTOR --pr N)
 # One start per "<repo>#<issue>|<role>" at a time: an atomic mkdir lock under WORKER_STARTUP_LOCK_DIR
 # (default ~/.local/state/agent-team/startup-locks) is taken before any other check and released as soon as Orca returns the
 # dispatch id (any earlier exit frees it too). The key is a sha256 of "<canonical repo>#<issue>|<role>", so id:, path: and a
 # plain path for one repo share a lock. A live holder is never reaped, however slow its start. A lock is reaped only when its
 # holder pid is dead or reused, or it has no readable pid and is older than WORKER_STARTUP_LOCK_TTL_SEC (default 180). Held: exit 2 (#2452).
+# --pr N with --name and --repo checks out that open pull request's head branch (tracking origin) instead of a new branch (#2508).
+# A closed or merged PR is refused. A branch already checked out by a live worker is refused, and the refusal names that worker.
 # --title must be "#<issue>|<role>" (for example "#123|qa-sdet"; a verifier uses its PR number), else exit 2.
 # After start the title is also set on the worker terminal and pane.
 # An --agent copilot start first adds its worktree path to trustedFolders in ~/.copilot/config.json on the execution host (copilot-trust.sh, #2279),
@@ -698,7 +700,7 @@ with_refs_line() { # <spec_file> <title>
 
 usage_run() {
   echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV [--force-host REASON] [--owner-named-host REASON]] [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON]" >&2
-  echo "          (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF])" >&2
+  echo "          (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF] | --name NAME --repo SELECTOR --pr N)" >&2
   echo "       worker-startup.sh --run ID --task ID --retry-of DISPATCH_ID --worktree SELECTOR --agent NAME --from HANDLE [--model ID]" >&2
   exit 2
 }
@@ -1120,13 +1122,32 @@ with_owner_decisions() { # <spec_file> <title> <agent>
   printf '%s\n' "$out"
 }
 
+# First lines of a --pr brief: the builder is already on that pull request's branch.
+with_pr_branch_line() { # <spec_file> <pr number> <branch>
+  local spec_file=$1 out
+  if grep -qF "You are on PR #$2's branch $3." "$spec_file"; then
+    printf '%s\n' "$spec_file"
+    return 0
+  fi
+  out=$(mktemp "$WORKER_BRIEF_DIR/spec.XXXXXX") || die "cannot write the spec copy"
+  {
+    printf 'You are on PR #%s'\''s branch %s. Push to that branch. Do not open a new PR.\n\n' "$2" "$3"
+    cat "$spec_file"
+  } >"$out"
+  printf '%s\n' "$out"
+}
+
 build_brief_spec() { # <orig_spec> <run> <title> <agent> <model>
   local s
   s=$(with_finish_block "$1" "$2" "$4" "$5")
   s=$(with_refs_line "$s" "$3")
   s=$(with_owner_decisions "$s" "$3" "$4")
   s=$(prepend_role_preamble "$s" "$3")
-  stamp_worker_role "$s" "$3"
+  s=$(stamp_worker_role "$s" "$3")
+  if [ -n "${PR_START_NUMBER:-}" ] && [ -n "${PR_START_BRANCH:-}" ]; then
+    s=$(with_pr_branch_line "$s" "$PR_START_NUMBER" "$PR_START_BRANCH")
+  fi
+  printf '%s\n' "$s"
 }
 
 # A builder brief for a backlog line ("#<issue> L<n>" in the title or the brief's first heading) is refused
@@ -1890,14 +1911,212 @@ refuse_short_repo_id() { # <selector>
   exit 2
 }
 
+# owner/name for gh. A checkout's origin is read when --repo is a path or an Orca id. Sets PR_GIT_DIR when that checkout exists.
+pr_repo_slug() { # <repo selector>
+  local sel=$1 dir='' origin slug
+  PR_GIT_DIR=
+  case "$sel" in
+    id:*)
+      dir=$("$orca" repo list --json 2>/dev/null | jq -r --arg id "${sel#id:}" '.result.repos[]? | select(.id == $id) | .path // empty' | head -1) || dir=
+      ;;
+    path:*) dir=${sel#path:} ;;
+    /*|./*|../*|~*) dir=$sel ;;
+    */*)
+      if [ ! -e "$sel" ]; then
+        printf '%s\n' "$sel"
+        return 0
+      fi
+      dir=$sel
+      ;;
+    *) die "--pr needs --repo owner/name or a checkout (got $sel)" ;;
+  esac
+  [ -n "$dir" ] || die "--pr cannot resolve --repo $sel"
+  [ -d "$dir" ] || die "--pr cannot resolve --repo $sel"
+  PR_GIT_DIR=$dir
+  origin=$(git -C "$dir" remote get-url origin 2>/dev/null) || origin=
+  slug=$(printf '%s' "$origin" | sed -nE 's#^(git@[^:/]+:|[A-Za-z+]+://[^/]+/)([^/]+/[^/]+)$#\2#p' | sed -E 's#\.git$##')
+  [ -n "$slug" ] || die "--pr cannot read owner/name from $dir"
+  printf '%s\n' "$slug"
+}
+
+# Sets PR_START_NUMBER and PR_START_BRANCH. Refuses a closed or merged pull request.
+resolve_pr_branch() { # <number> <repo selector>
+  local number=$1 sel=$2 slug json state merged head
+  command -v gh >/dev/null 2>&1 || die "--pr needs gh to read the pull request"
+  slug=$(pr_repo_slug "$sel")
+  json=$(gh pr view "$number" --repo "$slug" --json state,mergedAt,headRefName 2>/dev/null) \
+    || die "cannot read PR #$number in $slug"
+  state=$(jq -r '.state // empty' <<<"$json" 2>/dev/null || true)
+  merged=$(jq -r '.mergedAt // empty' <<<"$json" 2>/dev/null || true)
+  head=$(jq -r '.headRefName // empty' <<<"$json" 2>/dev/null || true)
+  [ -n "$head" ] || die "PR #$number has no head branch"
+  if [ -n "$merged" ] || [ "$(printf '%s' "$state" | tr '[:upper:]' '[:lower:]')" = merged ]; then
+    echo "worker-startup: refused: PR #$number is merged" >&2
+    exit 2
+  fi
+  case "$(printf '%s' "$state" | tr '[:upper:]' '[:lower:]')" in
+    open) ;;
+    closed)
+      echo "worker-startup: refused: PR #$number is closed" >&2
+      exit 2 ;;
+    *) die "PR #$number is ${state:-unreadable}" ;;
+  esac
+  PR_START_NUMBER=$number
+  PR_START_BRANCH=$head
+}
+
+# A live worker whose worktree is on this branch, or any checkout of it on the target host.
+refuse_pr_branch_in_use() { # <run> <pr> <branch> [environment]
+  local run=$1 pr=$2 branch=$3 env=${4:-} wts workers tasks holder
+  wts=$("$orca" worktree list --json ${env:+--environment "$env"} 2>/dev/null) || {
+    echo "worker-startup: refused: cannot read worktrees to check PR #$pr branch $branch" >&2
+    exit 2
+  }
+  workers=$("$orca" orchestration worker-list --run "$run" --include-remote --json 2>/dev/null) || workers='{"result":{"workers":[]}}'
+  tasks=$("$orca" orchestration task-list --run "$run" --json 2>/dev/null) || tasks='{"result":{"tasks":[]}}'
+  printf '%s' "$wts" >"$WORKER_BRIEF_DIR/pr-wts.json"
+  printf '%s' "$workers" >"$WORKER_BRIEF_DIR/pr-workers.json"
+  printf '%s' "$tasks" >"$WORKER_BRIEF_DIR/pr-tasks.json"
+  if ! holder=$("$python3" - "$branch" "$WORKER_BRIEF_DIR/pr-wts.json" "$WORKER_BRIEF_DIR/pr-workers.json" "$WORKER_BRIEF_DIR/pr-tasks.json" <<'PY'
+import json, sys
+branch, wts_path, workers_path, tasks_path = sys.argv[1:]
+
+def load(path):
+    with open(path) as handle:
+        raw = handle.read().strip()
+    return json.loads(raw) if raw else {}
+
+def rows(doc, key):
+    result = doc.get("result") if isinstance(doc, dict) else None
+    if isinstance(result, dict) and isinstance(result.get(key), list):
+        return result[key]
+    if isinstance(doc, dict) and isinstance(doc.get(key), list):
+        return doc[key]
+    return []
+
+want = branch[len("refs/heads/"):] if branch.startswith("refs/heads/") else branch
+paths = []
+for row in rows(load(wts_path), "worktrees"):
+    if row.get("isArchived"):
+        continue
+    got = row.get("branch") or ""
+    if got.startswith("refs/heads/"):
+        got = got[len("refs/heads/"):]
+    if got == want and row.get("path"):
+        paths.append(row["path"])
+if not paths:
+    raise SystemExit(0)
+workers = rows(load(workers_path), "workers")
+titles = {}
+for task in rows(load(tasks_path), "tasks"):
+    if task.get("id"):
+        titles[task["id"]] = task.get("title") or ""
+for task in rows(load(workers_path), "tasks"):
+    if task.get("id") and task["id"] not in titles:
+        titles[task["id"]] = task.get("title") or ""
+dead = {"completed", "succeeded", "failed", "stopped", "cancelled", "abandoned", "released", "rejected"}
+quiet = {"exited", "sleep", "settled"}
+term_dead = {"released", "release_unknown"}
+
+def live(worker):
+    state = (worker.get("dispatchStatus") or worker.get("workerState") or worker.get("state") or "").lower()
+    if state in dead:
+        return False
+    liveness = worker.get("liveness")
+    if not isinstance(liveness, str):
+        liveness = ((worker.get("projection") or {}).get("liveness") or {}).get("verdict") or "live"
+    if str(liveness) in quiet:
+        return False
+    if (worker.get("terminalState") or "active") in term_dead:
+        return False
+    return True
+
+for path in paths:
+    for worker in workers:
+        if not live(worker):
+            continue
+        workspace = worker.get("workspace") or ""
+        if workspace != path and not workspace.endswith("::" + path):
+            continue
+        title = worker.get("title") or titles.get(worker.get("taskId")) or ""
+        print("live\t%s\t%s\t%s" % (worker.get("dispatchId") or "unknown", title, path))
+        raise SystemExit(0)
+print("path\t\t\t%s" % paths[0])
+PY
+  ); then
+    echo "worker-startup: refused: cannot read worktrees to check PR #$pr branch $branch" >&2
+    exit 2
+  fi
+  [ -n "$holder" ] || return 0
+  case "$holder" in
+    live*)
+      echo "worker-startup: refused: PR #$pr branch $branch is already checked out by live worker $(printf '%s' "$holder" | cut -f2) ($(printf '%s' "$holder" | cut -f3)) at $(printf '%s' "$holder" | cut -f4)" >&2
+      ;;
+    *)
+      echo "worker-startup: refused: PR #$pr branch $branch is already checked out at $(printf '%s' "$holder" | cut -f4)" >&2
+      ;;
+  esac
+  exit 2
+}
+
+# orca --json puts error.message on stdout. The worker-start wrapper returns before printing that stdout,
+# so a failed start showed only the code. This wrapper prints the message on stderr too.
+install_start_error_wrapper() {
+  local real wrap
+  real=${ORCA_CLI_COMMAND:-$orca}
+  wrap="$WORKER_BRIEF_DIR/orca-wrap"
+  cat >"$wrap" <<EOS
+#!/usr/bin/env bash
+real=$(printf '%q' "$real")
+err=\$(mktemp)
+ec=0
+out=\$("\$real" "\$@" 2>"\$err") || ec=\$?
+cat "\$err" >&2
+if [ "\$ec" -ne 0 ]; then
+  msg=\$(printf '%s' "\$out" | jq -r '.error.message // empty' 2>/dev/null || true)
+  code=\$(printf '%s' "\$out" | jq -r '.error.code // empty' 2>/dev/null || true)
+  msg=\${msg%%\$'\\n'*}
+  if [ -n "\$msg" ] && ! grep -qF -- "\$msg" "\$err"; then
+    printf 'error: %s: %s\\n' "\${code:-runtime_error}" "\$msg" >&2
+  fi
+fi
+rm -f "\$err"
+printf '%s' "\$out"
+exit "\$ec"
+EOS
+  chmod +x "$wrap"
+  export ORCA_CLI_COMMAND="$wrap"
+}
+
+# Point the pull request branch at origin when the checkout has no upstream yet.
+set_pr_upstream() { # <worktree> <branch> [environment]
+  local wt=$1 branch=$2 env=${3:-} quoted
+  quoted=$(printf '%q' "$branch")
+  if [ -z "$env" ]; then
+    [ -e "$wt/.git" ] || return 0
+    git -C "$wt" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' >/dev/null 2>&1 && return 0
+    git -C "$wt" branch --set-upstream-to="origin/$branch" >/dev/null 2>&1 \
+      || echo "worker-startup: could not set upstream of $branch to origin/$branch in $wt" >&2
+    return 0
+  fi
+  local term_json handle
+  term_json=$("$orca" terminal create --environment "$env" --worktree "path:$wt" --json \
+    --command "git -C $(printf '%q' "$wt") branch --set-upstream-to=origin/$quoted >/dev/null 2>&1 || true") || {
+    echo "worker-startup: could not set upstream of $branch to origin/$branch on $env" >&2
+    return 0
+  }
+  handle=$(jq -r '.result.terminal.handle // empty' <<<"$term_json" 2>/dev/null || true)
+  [ -z "$handle" ] || "$orca" terminal close --environment "$env" --terminal "$handle" --json >/dev/null 2>&1 || true
+}
+
 run_mode() {
   local run='' spec='' title='' agent='' model='' environment='' from=${ORCA_TERMINAL_HANDLE:-}
-  local wt='' worktree_sel='' name='' repo='' base='' task='' retry_of='' route_override='' sensitive='' start_out=''
+  local wt='' worktree_sel='' name='' repo='' base='' pr_number='' task='' retry_of='' route_override='' sensitive='' start_out=''
   local bounded='' no_ui='' avoid_family='' avoid_provider='' tier=''
   local explicit_on=0 force_host='' owner_named_host='' on_raw='' allow_delivered='' allow_overlap='' skip_dotfiles='' force_over_cap='' allow_large=''
   while [ $# -gt 0 ]; do
     case "$1" in
-      --run|--spec|--title|--agent|--model|--from|--on|--worktree-path|--worktree|--name|--repo|--base-branch|--task|--retry-of|--route-override|--force-host|--owner-named-host|--allow-delivered|--allow-overlap|--skip-dotfiles-first|--force-over-cap|--allow-large|--avoid-family|--avoid-provider|--tier)
+      --run|--spec|--title|--agent|--model|--from|--on|--worktree-path|--worktree|--name|--repo|--base-branch|--pr|--task|--retry-of|--route-override|--force-host|--owner-named-host|--allow-delivered|--allow-overlap|--skip-dotfiles-first|--force-over-cap|--allow-large|--avoid-family|--avoid-provider|--tier)
         [ $# -ge 2 ] || usage_run
         case "$1" in
           --run) run=$2 ;;
@@ -1912,6 +2131,7 @@ run_mode() {
           --name) name=$2 ;;
           --repo) repo=$2 ;;
           --base-branch) base=$2 ;;
+          --pr) pr_number=$2 ;;
           --task) task=$2 ;;
           --retry-of) retry_of=$2 ;;
           --route-override) route_override=$2; [ -n "$route_override" ] || die "route override needs a reason" ;;
@@ -1981,6 +2201,14 @@ run_mode() {
   fi
   refuse_short_repo_id "$repo"
   [ -n "$run" ] && [ -n "$spec" ] && [ -n "$title" ] || usage_run
+  if [ -n "$pr_number" ]; then
+    [[ "$pr_number" =~ ^[0-9]+$ ]] || die "--pr needs a pull request number"
+    [ -n "$repo" ] || die "--pr needs --repo"
+    [ -n "$name" ] || die "--pr needs --name"
+    [ -z "$base" ] || die "--pr checks out the pull request branch; do not pass --base-branch"
+    [ -z "$wt" ] || die "--pr creates the worktree; do not pass --worktree-path"
+    resolve_pr_branch "$pr_number" "$repo"
+  fi
   require_title_form "$title" "$spec"
   [ -f "$spec" ] || die "spec file not found: $spec"
   [ -n "$(tr -d '[:space:]' <"$spec" || true)" ] || die "spec file is empty: $spec"
@@ -2142,6 +2370,7 @@ run_mode() {
     2>/dev/null >>"$dispatch_log" || true
 
   if [ "$agent" = cursor ]; then
+    [ -z "${PR_START_BRANCH:-}" ] || die "--pr starts the worker on the pull request branch; a cursor start does not take --pr"
     # Placement's remote repo selector is the one Cursor must create. The caller's local id is not on that host.
     cursor_repo=$repo
     if [ -n "${WORKER_STARTUP_PLACED_REPO:-}" ]; then
@@ -2171,10 +2400,18 @@ run_mode() {
       repo_selector=$WORKER_STARTUP_PLACED_REPO
     fi
     repo_selector=$(pr_review_gates_canonicalize_repo "$repo_selector")
-    if [ -z "$base" ] && [ -z "$environment" ] && [[ "$repo_selector" == path:* ]]; then
+    if [ -n "${PR_START_BRANCH:-}" ]; then
+      refuse_pr_branch_in_use "$run" "$PR_START_NUMBER" "$PR_START_BRANCH" "$environment"
+      if [ -n "${PR_GIT_DIR:-}" ]; then
+        git -C "$PR_GIT_DIR" fetch --quiet origin "$PR_START_BRANCH" \
+          || die "cannot fetch origin/$PR_START_BRANCH for PR #$PR_START_NUMBER"
+      fi
+      base="origin/$PR_START_BRANCH"
+    elif [ -z "$base" ] && [ -z "$environment" ] && [[ "$repo_selector" == path:* ]]; then
       base=$(git -C "${repo_selector#path:}" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
     fi
     create_args=(--name "$name" --repo "$repo_selector")
+    [ -z "${PR_START_BRANCH:-}" ] || create_args+=(--branch "$PR_START_BRANCH")
     [ -z "$base" ] || create_args+=(--base-branch "$base")
     # `Setup: none` briefs never run bun/node: skip the install hook, keep the fresh-main fast-forward.
     # On a remote host the same git-only step runs there in a terminal, before the worker starts.
@@ -2278,6 +2515,9 @@ run_mode() {
     start_failed "$2" "agy-signin: host=$host ${3:-unmarked}"
   }
   case "$wt" in /*) ;; *) die "worktree path must be absolute" ;; esac
+  if [ -n "${PR_START_BRANCH:-}" ]; then
+    set_pr_upstream "$wt" "$PR_START_BRANCH" "$environment"
+  fi
   if [ "${setup_mode:-}" = skip ]; then
     if [ -z "$environment" ]; then
       (cd "$wt" && bash "$here/worktree-setup.sh" --git-only) || { echo "worker-startup: git-only setup failed in $wt" >&2; start_failed 1; }
@@ -2361,6 +2601,7 @@ run_mode() {
     fi
   }
   claim_issue "$spec" "$title" "${claim_repo_sel:-$repo}" "$wt"
+  install_start_error_wrapper
   start_agent_worker
   release_startup_lock # Orca returned the dispatch: later steps (agy screen, copilot paste) may wait, and refuse_live_duplicate now sees this worker
   local agy_ec=0 rule_ec=0
