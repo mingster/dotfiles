@@ -98,16 +98,19 @@ fi
 
 # 3b. A laptop may sleep the display and omit autorestart. A desktop with the same
 # settings still fails both keys. sleep and disksleep stay required on a laptop.
-write_power_pmset() { # <dir> <batt: percent|none> [sleep minutes] [disksleep minutes]
+write_power_pmset() { # <dir> <batt: percent|none|ups> [sleep minutes] [disksleep minutes]
   local mode="$2" sleep_min="${3:-0}" disk_min="${4:-0}"
   cat >"$1/bin/pmset" <<EOF
 #!/usr/bin/env bash
 if [ "\${1:-}" = "-g" ] && [ "\${2:-}" = "batt" ]; then
-  if [ "$mode" = none ]; then
-    echo "No battery"
-  else
-    echo " -InternalBattery-0 (id=1) 80%; charged; present: true"
-  fi
+  case "$mode" in
+    none) echo "No battery" ;;
+    ups)
+      echo "Now drawing from 'UPS Power'"
+      echo " -CP1500 100%; charging; present: true"
+      ;;
+    *) echo " -InternalBattery-0 (id=1) 80%; charged; present: true" ;;
+  esac
   exit 0
 fi
 cat <<'OUT'
@@ -174,6 +177,17 @@ if [ "$rc" -ne 0 ] && grep -q 'FAIL pmset disksleep' <<<"$out"; then
   ok "laptop still fails when disksleep is not 0"
 else
   bad "laptop still fails when disksleep is not 0 (rc=$rc, out=$out)"
+fi
+
+T_UPS="$TMP/mac-ups"
+make_stub_env "$T_UPS"
+write_power_pmset "$T_UPS" ups
+out="$(HOME="$T_UPS/home" PATH="$T_UPS/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin bash "$SCRIPT" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'FAIL pmset displaysleep' <<<"$out" && grep -q 'FAIL pmset autorestart' <<<"$out"; then
+  ok "desktop UPS charge is not a laptop and fails both keys"
+else
+  bad "desktop UPS charge is not a laptop and fails both keys (rc=$rc, out=$out)"
 fi
 
 # 4. macOS fails when pmset sleep is non-zero or powernap is 1

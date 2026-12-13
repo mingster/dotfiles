@@ -78,14 +78,16 @@ check_macos_pmset() {
     return 0
   fi
 
-  # A laptop lists a charge percent. A desktop says there is no battery.
-  # No reading stays a desktop, so an unknown host keeps the strict rules.
+  # A laptop names InternalBattery and a charge percent. A desktop says there is no battery.
+  # A UPS charge percent is not a laptop. No reading stays a desktop.
   local laptop=0 batt
   if [ "${FLEET_CHECK_IS_LAPTOP:-}" = 1 ]; then
     laptop=1
   elif [ "${FLEET_CHECK_IS_LAPTOP:-}" != 0 ]; then
     batt="$("$pmset_cmd" -g batt 2>/dev/null || true)"
-    if ! printf '%s\n' "$batt" | grep -Eqi 'no batter' && printf '%s\n' "$batt" | grep -Eq '[0-9]+%'; then
+    if ! printf '%s\n' "$batt" | grep -Eqi 'no batter' &&
+      printf '%s\n' "$batt" | grep -Eqi 'internalbattery' &&
+      printf '%s\n' "$batt" | grep -Eq '[0-9]+%'; then
       laptop=1
     fi
   fi
