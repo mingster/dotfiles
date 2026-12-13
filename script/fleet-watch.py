@@ -4125,7 +4125,9 @@ def release_heavy_gate_jobs(rpc_call, row):
                 lines = ['could not stop heavy-gate jobs: the release did not run on %s' % host]
     except Exception as error:  # a heavy-gate failure must never keep a worker from being released
         lines = ['could not stop heavy-gate jobs: %r' % error]
-    lines = [str(l).strip() for l in lines if str(l).strip().startswith(('stopped ', 'could not stop '))]
+    # Keep every command line, including a stderr diagnostic on exit 0. Drop only blanks and the probe end markers.
+    markers = (HEAVY_GATE_RELEASE_DONE, PROBE_END_LINE)
+    lines = [str(l).strip() for l in lines if str(l).strip() and str(l).strip() not in markers]
     for line in lines:
         print('heavy-gate: ' + line, flush=True)
         log_fleet_watch('heavy-gate release %s%s: %s' % (row.get('dispatchId') or '', ' on ' + host if host else '', line))

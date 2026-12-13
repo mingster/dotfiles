@@ -184,7 +184,7 @@ esac
     def test_a_remote_release_that_fails_is_reported(self):
         rpc = Remote(['could not stop heavy-gate jobs: release exited 1', 'noise', fw.HEAVY_GATE_RELEASE_DONE])
         lines = fw.release_heavy_gate_jobs(rpc, {'dispatchId': 'dispatch-x', '_host': 'host-b'})
-        self.assertEqual(lines, ['could not stop heavy-gate jobs: release exited 1'])
+        self.assertEqual(lines, ['could not stop heavy-gate jobs: release exited 1', 'noise'])
 
     def test_a_remote_probe_that_never_ran_is_reported(self):
         """No worktree on the host, or no terminal handle: the release never ran there, so it is not a success."""
