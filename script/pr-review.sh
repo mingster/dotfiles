@@ -615,6 +615,7 @@ fable_reviewer_failed() { # $1 exit status of the reviewer call
 
 # An exhausted agy pool or a Grok 402 is blocked (usage-gate exhausted), then the reviewer is re-picked once.
 # A wall timeout (124) re-picks a reviewer from another provider, up to 3 times; no fallback left fails the review.
+# A Fable timeout takes the one-time Opus fallback first and keeps the Claude provider (#2529).
 cold_review() {
   local rc=0 attempts=0 timeouts=0 tried=" "
   while :; do
@@ -626,6 +627,12 @@ cold_review() {
       if [ "$timeouts" -ge 3 ]; then
         echo "reviewer timed out ${timeouts} times; no cold review" >&2
         return 1
+      fi
+      if fable_reviewer_failed "$rc"; then
+        skip_model=fable
+        echo "reviewer claude $review_model timed out with no verdict; falling back to opus" >&2
+        pick_reviewer
+        continue
       fi
       avoid_agent=$review_agent
       echo "reviewer $review_agent $review_model timed out; falling back to the next reviewer" >&2

@@ -90,6 +90,8 @@ model=""
 prev=""
 for arg in "$@"; do [ "$prev" != --model ] || model=$arg; prev=$arg; done
 echo "$model" >> "$FAKE/claude-models"
+# #2529: the models named in FAKE_CLAUDE_SLOW hang past the wall timeout (a child sleep, as a real CLI would).
+case " ${FAKE_CLAUDE_SLOW:-} " in *" $model "*) sleep 300 & wait; exit 0 ;; esac
 # #2499: the models named in FAKE_CLAUDE_FAILS are refused: no verdict line, non-zero exit.
 case " ${FAKE_CLAUDE_FAILS:-} " in *" $model "*) echo "refused: $model" >&2; exit 1 ;; esac
 # #1841: another run posts its Review on this head while this one is still reviewing.
@@ -474,6 +476,29 @@ if FAKE_LABEL_STRONG=1 FAKE_CLAUDE_FAILS="fable opus" run 2>/dev/null; then fail
 printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=claude-opus-5-5\n' > "$tmp/pr-body"
 if FAKE_LABEL_STRONG=1 FAKE_CLAUDE_FAILS=fable run 2>/dev/null; then fail "an Opus builder gets no Opus fallback"; fi
 [ "$(tr '\n' ' ' < "$tmp/claude-models")" = "fable " ] || fail "an Opus builder is never reviewed by opus after a Fable failure"
+rm -f "$tmp/pr-body"
+
+# #2529: a Fable Strong reviewer that hits the wall timeout falls to Opus, not to another provider
+issue_comments_set
+printf 'Review: PASS\n' > "$tmp/answer"
+echo web/src/a.ts > "$tmp/files"
+if ! PR_REVIEW_WALL_TIMEOUT_SEC=2 FAKE_LABEL_STRONG=1 FAKE_CLAUDE_SLOW=fable run 2>"$tmp/err"; then cat "$tmp/err"; fail "a timed-out Fable Strong reviewer falls to Opus"; fi
+grep -qE "^Review: PASS head=$sha model=opus( patch=[^ ]+)?\$" "$tmp/posted" || fail "the Opus timeout fallback posts model=opus"
+[ "$(tr '\n' ' ' < "$tmp/claude-models")" = "fable opus " ] || fail "the timeout fallback runs fable, then opus"
+sed -n 2p "$tmp/gate-log" | grep -q -- '--skip-model fable' || fail "the pick after a Fable timeout skips fable"
+sed -n 2p "$tmp/gate-log" | grep -q -- '--avoid-provider' && fail "the pick after a Fable timeout keeps the claude provider"
+
+# Fable and Opus both time out: non-zero, nothing posted, each runs once
+start=$SECONDS
+if PR_REVIEW_WALL_TIMEOUT_SEC=2 FAKE_LABEL_STRONG=1 FAKE_CLAUDE_SLOW="fable opus" run 2>/dev/null; then fail "a timed-out Opus fallback fails the review"; fi
+[ $((SECONDS - start)) -lt 30 ] || fail "two timeouts end without hanging"
+[ ! -e "$tmp/posted" ] || fail "a timed-out Opus fallback posts no Review"
+[ "$(tr '\n' ' ' < "$tmp/claude-models")" = "fable opus " ] || fail "the timeout fallback is tried once"
+
+# An Opus builder whose Fable reviewer times out is never reviewed by Opus
+printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=claude-opus-5-5\n' > "$tmp/pr-body"
+if PR_REVIEW_WALL_TIMEOUT_SEC=2 FAKE_LABEL_STRONG=1 FAKE_CLAUDE_SLOW=fable run 2>/dev/null; then fail "an Opus builder gets no Opus timeout fallback"; fi
+[ "$(tr '\n' ' ' < "$tmp/claude-models")" = "fable " ] || fail "an Opus builder is never reviewed by opus after a Fable timeout"
 rm -f "$tmp/pr-body"
 
 # A gate that already picked Fable or Opus is not upgraded
