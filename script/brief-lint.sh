@@ -438,22 +438,23 @@ function harvest_searches(line,    rest, chunk, bare) {
   note_search(bare)
 }
 
-# #2518 One command segment: tok[1..n], quoted[i] set when any part of the token was quoted.
-function xcode_segment(tok, quoted, n,    i, start, only) {
+# #2518 One command segment: tok[1..n] with quotes removed, so a quoted phrase stays one token and 
+# never matches, while a quoted action alone still does, as the shell runs it.
+function xcode_segment(tok, n,    i, start, only) {
   start = 0
   only = 0
   for (i = 1; i <= n; i++) {
-    if (!start && !quoted[i] && tok[i] ~ /(^|\/|\()xcodebuild$/) start = i
+    if (!start && tok[i] ~ /(^|\/|\()xcodebuild$/) start = i
     if (index(tok[i], "-only-testing:") == 1) only = 1
   }
   if (!start || only) return
   for (i = start + 1; i <= n; i++) {
     if (tok[i] ~ /^-(scheme|project|workspace|configuration|destination|derivedDataPath|resultBundlePath|xcconfig|arch|sdk|toolchain)$/) { i++; continue }
-    if (!quoted[i] && tok[i] ~ /^(test|test-without-building)[).]*$/) xcode_unscoped = 1
+    if (tok[i] ~ /^(test|test-without-building)[).]*$/) xcode_unscoped = 1
   }
 }
 
-function xcode_check(line,    i, len, c, q, word, was_quoted, n, tok, quoted) {
+function xcode_check(line,    i, len, c, q, word, was_quoted, n, tok) {
   len = length(line)
   q = ""
   word = ""
@@ -474,11 +475,11 @@ function xcode_check(line,    i, len, c, q, word, was_quoted, n, tok, quoted) {
     }
     if (c == "#" && word == "" && !was_quoted) { c = ";"; i = len + 1 }
     if (c ~ /[[:space:];|`]/ || (c == "&" && substr(line, i + 1, 1) == "&")) {
-      if (word != "" || was_quoted) { tok[++n] = word; quoted[n] = was_quoted }
+      if (word != "" || was_quoted) tok[++n] = word
       word = ""
       was_quoted = 0
       if (c !~ /[[:space:]]/) {
-        xcode_segment(tok, quoted, n)
+        xcode_segment(tok, n)
         n = 0
         if (c == "&") i++
       }

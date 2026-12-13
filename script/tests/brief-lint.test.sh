@@ -1367,6 +1367,8 @@ for v in \
   'xcodebuild build-for-testing -scheme App && xcodebuild test-without-building -scheme App' \
   'xcodebuild test -scheme App -only-testing:AppTests && xcodebuild test -scheme Other' \
   'xcodebuild -configuration test test' \
+  "xcodebuild -scheme App 'test'" \
+  'xcodebuild "test-without-building" -scheme App' \
   $'xcodebuild \\\n  -scheme App \\\n  test' \
   "xcodebuild -destination 'platform=iOS Simulator,name=Phone' test" \
   "Don't skip it: xcodebuild test -scheme App"; do
@@ -1380,7 +1382,6 @@ for v in \
   'xcodebuild -project App.xcodeproj build' \
   'xcodebuild build-for-testing -scheme App' \
   "xcodebuild -scheme App OTHER_FLAGS='-x test' build" \
-  "xcodebuild -scheme App 'test'" \
   'xcodebuild build -scheme App # not test' \
   'xcodebuild build -scheme App && bash test' \
   $'xcodebuild test \\\n  -only-testing:AppTests/MyTests'; do
