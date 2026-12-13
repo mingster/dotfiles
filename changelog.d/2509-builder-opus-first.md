@@ -1,0 +1,2 @@
+Broad `fullstack-dev` work takes Claude Opus, then Antigravity `gemini-4-neon-medium`, then Grok on a `grok_hosts` host with a free slot. Sensitive work (`--sensitive`) takes Claude Opus high, then Antigravity `gemini-4-neon-high`, never Grok (new preset `fullstack-dev-sensitive`). A sensitive `size:L` unit still takes Fable (owner 2026-12-13, #2509).
+When a worker runs on Claude, the start now passes the pick's effort to Orca, so `--effort` reaches the command line (#2509).

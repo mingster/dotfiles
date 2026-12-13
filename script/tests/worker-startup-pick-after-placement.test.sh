@@ -186,7 +186,7 @@ def read_agy():
     if agy_mode == "blocked":
         return {"gemini-flash": fresh(99), "gemini-pro": fresh(99), "claude": fresh(99)}
     return {"gemini-flash": fresh(10), "gemini-pro": fresh(10), "claude": fresh(10)}
-ug.READERS.update({"claude": lambda: fresh(10), "antigravity": read_agy})
+ug.READERS.update({"claude": lambda: fresh(int(os.environ.get("REAL_CLAUDE_PCT", "10"))), "antigravity": read_agy})
 ug.live_workers = lambda provider, host=None: []
 ug.antigravity_models = lambda: None
 ug.refresh_reading = lambda provider: None
@@ -214,6 +214,20 @@ PULL_2374="$tmp/fleet-pull-no-key.json" REAL_AGY_MODE=allowed PICK_2374="$tmp/re
 [ "$ec_2374" = 0 ] && ok || bad "2374 e2e: missing grok_hosts key on remote spill exits 0 (ec=$ec_2374) $(cat "$tmp/run-2374.err")"
 grep -Fq -- '--agent claude' "$remote_args_log" && ! grep -Fq -- '--agent grok' "$remote_args_log" \
   && ok || bad "2374 e2e: missing grok_hosts key falls back off grok ($(cat "$remote_args_log"))"
+
+# 5e. #2509: broad fullstack-dev work now ends on Grok. On a remote host with no grok_hosts key, with Claude and Antigravity
+# blocked, the start queues (exit 3) instead of picking Grok and dying in require_grok_host.
+PULL_2374="$tmp/fleet-pull-no-key.json" REAL_CLAUDE_PCT=100 REAL_AGY_MODE=blocked PICK_2374="$tmp/real-ug-wrapper.py" run_2374 "#55|fullstack-dev"
+[ "$ec_2374" = 3 ] && ok || bad "2509: broad start with claude and agy blocked on a host with no grok_hosts key queues (ec=$ec_2374) $(cat "$tmp/run-2374.err")"
+[ ! -s "$remote_args_log" ] && ok || bad "2509: the queued broad start must not start a worker ($(cat "$remote_args_log"))"
+grep -Fq -- '--avoid-provider grok' "$pick_args_log" && ok || bad "2509: the broad pick excludes grok on a host with no grok_hosts key ($(cat "$pick_args_log"))"
+
+# 5f. #2509: the same on a local start when grok_hosts lists only other machines: the gate blocks Grok for the placed
+# host, so the start queues (exit 3) and never reaches require_grok_host.
+printf '{"grok_hosts":["host-overflow"],"repos":["%s"]}\n' "$clean" >"$tmp/fleet-pull-grok-elsewhere.json"
+LOAD_2374_MODE=local PULL_2374="$tmp/fleet-pull-grok-elsewhere.json" REAL_CLAUDE_PCT=100 REAL_AGY_MODE=blocked PICK_2374="$tmp/real-ug-wrapper.py" run_2374 "#56|fullstack-dev"
+[ "$ec_2374" = 3 ] && ! grep -Fq 'no grok CLI' "$tmp/run-2374.err" && ok || bad "2509: a local broad start on a host outside grok_hosts queues (ec=$ec_2374) $(cat "$tmp/run-2374.err")"
+grep -Fq -- '--host host-primary' "$pick_args_log" && ok || bad "2509: the pick is told the local placed host ($(cat "$pick_args_log"))"
 
 # 5d. Placed host marked agy-unavailable -> auto-pick excludes antigravity in the single pick call and picks claude directly.
 rm -f "$tmp/agy-2374-marked.json"
@@ -250,6 +264,70 @@ chmod +x "$tmp/gate-deny-2374.py"
 GATE_2374="$tmp/gate-deny-2374.py" PICK_2374="$tmp/gate-deny-2374.py" LOAD_2374_MODE=local PYTHON="$python3_real" run_2374 "#51|fullstack-dev-small" --bounded
 [ "$ec_2374" = 3 ] && grep -Fq 'refused by the usage gate (provider=grok)' "$tmp/run-2374.err" \
   && ok || bad "2374: usage gate refusal names provider=grok (ec=$ec_2374) $(cat "$tmp/run-2374.err")"
+
+# 8. #2499 Fix round 1, tests 9 and 10: no host is signed in to agy, so an antigravity start swaps to claude before
+# placement. The swap takes the pick's Claude model for the issue size instead of being refused for the sonnet it wrote.
+cat >"$tmp/pick-size-2499.py" <<EOS
+#!/usr/bin/env python3
+import sys
+with open("$pick_args_log", "a") as fh:
+    fh.write(" ".join(sys.argv[1:]) + "\n")
+tier = sys.argv[sys.argv.index("--tier") + 1] if "--tier" in sys.argv else ""
+print({"medium": "--agent claude --model opus --effort medium",
+       "strong": "--agent claude --model fable --effort high"}.get(tier, "--agent claude --model sonnet --effort medium"))
+EOS
+chmod +x "$tmp/pick-size-2499.py"
+mkdir -p "$tmp/gh-2499"
+cat >"$tmp/gh-2499/gh" <<'EOS'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "pr list") printf '[]\n' | jq -r "${@: -1}" ;;
+  "issue view") printf '{"labels":[{"name":"P2"},{"name":"%s"}]}\n' "${GH_SIZE_2499:-size:S}" | jq -r "${@: -1}" ;;
+esac
+EOS
+chmod +x "$tmp/gh-2499/gh"
+rm -f "$tmp/agy-2499-none.json"
+for marked in host-primary host-overflow; do
+  FLEET_WATCH_CONFIG="$tmp/fleet-watch-2374.json" AGY_UNAVAILABLE_STATE="$tmp/agy-2499-none.json" \
+    "$python3_real" "$here/../agy-signin.py" mark "$marked" >/dev/null
+done
+saved_run_path=$run_path
+run_path="$tmp/gh-2499:$run_path"
+swap_2499() { # <size label> <title> [extra args...]
+  GH_SIZE_2499=$1 AGY_STATE_2374="$tmp/agy-2499-none.json" PICK_2374="$tmp/pick-size-2499.py" \
+    run_2374 "$2" --agent antigravity --model gemini-4-neon-medium "${@:3}"
+}
+swap_2499 size:M "#52|fullstack-dev"
+[ "$ec_2374" = 0 ] && ok || bad "2499 test 9: a size:M start swapped off agy exits 0 (ec=$ec_2374) $(cat "$tmp/run-2374.err")"
+grep -Fq 'no eligible host is signed in to agy' "$tmp/run-2374.err" && ok || bad "2499 test 9: placement reports no agy host ($(cat "$tmp/run-2374.err"))"
+grep -Fq -- '--tier medium' "$pick_args_log" && ok || bad "2499 test 9: the pick is asked for the medium tier ($(cat "$pick_args_log"))"
+grep -Fq -- '--agent claude --model opus' "$remote_args_log" && ok || bad "2499 test 9: the swapped size:M start runs claude opus ($(cat "$remote_args_log"))"
+grep -Fq 'Builder: agent=claude model=opus' "$tmp/remote-brief-2374.txt" && ok || bad "2499 test 9: the brief names the opus builder"
+grep -Fq -- '--agent claude --model opus --effort medium --on' "$remote_args_log" && ok || bad "effort 4: the swapped size:M start forwards the pick's effort ($(cat "$remote_args_log"))"
+swap_2499 size:L "#53|fullstack-dev" --allow-large "strong routing"
+[ "$ec_2374" = 0 ] && ok || bad "2499 test 10: a size:L start swapped off agy exits 0 (ec=$ec_2374) $(cat "$tmp/run-2374.err")"
+grep -Fq -- '--agent claude --model fable' "$remote_args_log" && ok || bad "2499 test 10: the swapped size:L start runs claude fable ($(cat "$remote_args_log"))"
+grep -Fq 'Builder: agent=claude model=fable' "$tmp/remote-brief-2374.txt" && ok || bad "2499 test 10: the brief names the fable builder"
+swap_2499 size:S "#54|fullstack-dev"
+[ "$ec_2374" = 0 ] && grep -Fq -- '--agent claude --model sonnet' "$remote_args_log" \
+  && ok || bad "2499: a swapped start with no size model takes the pick's claude model (ec=$ec_2374) $(cat "$remote_args_log")"
+run_path=$saved_run_path
+
+# #2509: the pick's effort on a remote placement, for Claude only.
+cat >"$tmp/pick-raw.py" <<'EOS'
+#!/usr/bin/env python3
+import os
+print(os.environ["PICK_RAW_FLAGS"])
+EOS
+chmod +x "$tmp/pick-raw.py"
+printf '{"grok_hosts":["host-primary","host-overflow"],"repos":["%s"]}\n' "$clean" >"$tmp/fleet-pull-grok-both.json"
+raw_remote() { # <label> <pick flags> <text the start line must hold> [extra args...]
+  PICK_RAW_FLAGS=$2 PICK_2374="$tmp/pick-raw.py" PULL_2374="$tmp/fleet-pull-grok-both.json" run_2374 "#60|fullstack-dev" "${@:4}"
+  [ "$ec_2374" = 0 ] && grep -Fq -- "$3" "$remote_args_log" && ok || bad "$1 (ec=$ec_2374) $(cat "$remote_args_log") $(cat "$tmp/run-2374.err")"
+}
+raw_remote "effort 2: a sensitive remote auto-pick forwards the effort" '--agent claude --model opus --effort high' '--agent claude --model opus --effort high --on' --sensitive
+raw_remote "effort 6: remote antigravity gets no effort" '--agent antigravity --model gemini-4-neon-high --effort high' '--agent antigravity --model gemini-4-neon-high --on'
+raw_remote "effort 7: remote grok gets no effort" '--agent grok --model grok-4.7 --effort high' '--agent grok --model grok-4.7 --on'
 
 echo "worker-startup-pick-after-placement: $pass passed, $fail failed"
 [ "$fail" = 0 ]

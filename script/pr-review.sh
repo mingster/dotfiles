@@ -17,13 +17,13 @@ review_model_pick() {
   REVIEW_MODEL=sonnet
   REVIEW_MODEL_DUAL=0
   if [ "${REVIEW_MODEL_HAS_REVIEW_STRONG:-0}" -eq 1 ]; then
-    REVIEW_MODEL=opus
+    REVIEW_MODEL=fable
   fi
   if grep -qiE "$REVIEW_MODEL_STRONG" <<<"${REVIEW_MODEL_NAMES_MULTILINE:-}"; then
-    REVIEW_MODEL=opus
+    REVIEW_MODEL=fable
   fi
   if grep -qiE "$REVIEW_MODEL_MONEY" <<<"${REVIEW_MODEL_NAMES_MULTILINE:-}"; then
-    REVIEW_MODEL=opus
+    REVIEW_MODEL=fable
     REVIEW_MODEL_DUAL=1
   fi
 }
@@ -494,13 +494,23 @@ gate=${REVIEW_USAGE_GATE:-$HOME/dotfiles/script/usage-gate.py}
 no_ui_flag=""
 avoid_agent="" # the reviewer agent that last hit the wall timeout: the next pick skips its provider (#2450)
 if review_is_non_ui "$names"; then no_ui_flag=--no-ui; fi
+skip_model="" # set to fable once the Fable reviewer failed with no verdict; every later pick skips it (#2499)
+builder_model=""
+# The Claude model an id names, as usage-gate.py claude_model matches it (claude-opus-5-5 is opus).
+claude_word() {
+  local lowered word
+  lowered=$(tr '[:upper:]' '[:lower:]' <<<"$1")
+  for word in fable opus sonnet haiku; do
+    case "$lowered" in *"$word"*) echo "$word"; return 0 ;; esac
+  done
+}
 pick_reviewer() {
-  local pick_flags="" builder_model=""
+  local pick_flags="" builder_word
   if [ -x "$gate" ] || [ -f "$gate" ]; then
     # The builder's model keeps a same-family fallback from reviewing a build with the model that wrote it.
     builder_model=$(jq -r '.body // ""' "$work/pr.json" | sed -n 's/^Builder: agent=[^ ]* model=\([^ ]*\).*$/\1/p' | head -1)
     pick_flags=$("$gate" pick --role reviewer --avoid-family "$author_family" \
-      ${builder_model:+--avoid-model "$builder_model"} ${no_ui_flag:+"$no_ui_flag"} ${avoid_agent:+--avoid-provider "$avoid_agent"} 2> >(grep 'same-family-different-model' >&2)) || pick_flags=""
+      ${builder_model:+--avoid-model "$builder_model"} ${no_ui_flag:+"$no_ui_flag"} ${avoid_agent:+--avoid-provider "$avoid_agent"} ${skip_model:+--skip-model "$skip_model"} 2> >(grep 'same-family-different-model' >&2)) || pick_flags=""
   fi
   if [ -z "$pick_flags" ]; then
     echo "cross-family reviewer unavailable" >&2
@@ -532,9 +542,18 @@ PY
     echo "usage gate returned no reviewer" >&2
     exit 1
   }
-  # Never raise to opus when opus built the PR: the reviewer model must differ from the builder model.
-  if [ "$review_agent" = claude ] && [ "$builder_model" != opus ] && { [ "$REVIEW_MODEL" = opus ] || [ "$has_review_strong" -eq 1 ]; }; then
-    review_model=opus
+  # Strong review runs Fable, then Opus (owner 2026-12-12, #2499). The reviewer model must differ from the builder model:
+  # a Fable builder gets Opus. Fable, Opus and Sonnet are one family (usage-gate.py family), so this is a model change only.
+  if [ "$review_agent" = claude ] && { [ "$REVIEW_MODEL" = fable ] || [ "$has_review_strong" -eq 1 ] || [ -n "$skip_model" ]; }; then
+    builder_word=$(claude_word "$builder_model")
+    case "$(claude_word "$review_model")" in
+      opus) ;;
+      fable) [ "$builder_word" != fable ] || review_model=opus ;;
+      *)
+        review_model=fable
+        if [ "$builder_word" = fable ] || [ -n "$skip_model" ]; then review_model=opus; fi
+        ;;
+    esac
     review_effort=${review_effort:-medium}
   fi
   model=$review_model
@@ -586,8 +605,17 @@ run_cold_review() {
   run_reviewer_walled
 }
 
+# A Claude reviewer on Fable that failed with no verdict line: re-pick once without Fable and run Opus (#2499).
+# Not for an Opus builder, whose build Opus must not review: that review fails.
+fable_reviewer_failed() { # $1 exit status of the reviewer call
+  [ "$1" -ne 0 ] && [ -z "$skip_model" ] && [ "$review_agent" = claude ] &&
+    [ "$(claude_word "$review_model")" = fable ] && [ "$(claude_word "$builder_model")" != opus ] &&
+    ! plain_verdict <<<"$answer" | grep -qE '^Review: (PASS|FAIL)$'
+}
+
 # An exhausted agy pool or a Grok 402 is blocked (usage-gate exhausted), then the reviewer is re-picked once.
 # A wall timeout (124) re-picks a reviewer from another provider, up to 3 times; no fallback left fails the review.
+# A Fable timeout takes the one-time Opus fallback first and keeps the Claude provider (#2529).
 cold_review() {
   local rc=0 attempts=0 timeouts=0 tried=" "
   while :; do
@@ -600,6 +628,12 @@ cold_review() {
         echo "reviewer timed out ${timeouts} times; no cold review" >&2
         return 1
       fi
+      if fable_reviewer_failed "$rc"; then
+        skip_model=fable
+        echo "reviewer claude $review_model timed out with no verdict; falling back to opus" >&2
+        pick_reviewer
+        continue
+      fi
       avoid_agent=$review_agent
       echo "reviewer $review_agent $review_model timed out; falling back to the next reviewer" >&2
       pick_reviewer
@@ -609,6 +643,12 @@ cold_review() {
           return 1
           ;;
       esac
+      continue
+    fi
+    if fable_reviewer_failed "$rc"; then
+      skip_model=fable
+      echo "reviewer claude $review_model failed with no verdict; falling back to opus" >&2
+      pick_reviewer
       continue
     fi
     [ "$rc" -eq 75 ] || return "$rc"

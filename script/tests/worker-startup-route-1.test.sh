@@ -7,6 +7,24 @@ here=$(cd "$(dirname "$0")" && pwd)
 setup_shard_fixtures
 set -e
 
+# #2509: the pick's effort reaches the Orca command line, for Claude only. A start line that goes straight from
+# the model to --worktree carries no --effort.
+effort_line() { # <label> <text the start line must hold>
+  [ "$route_ec" = 0 ] && grep -Fq -- "$2" "$tmp/orca-route.log" && ok || bad "$1 (ec=$route_ec): $(grep -F -- '--agent ' "$tmp/orca-route.log") $(cat "$tmp/route.err")"
+}
+PICK_STUB_MODE=raw PICK_STUB_FLAGS='--agent claude --model opus --effort high' route_run "#5|fullstack-dev" "" "" --sensitive
+effort_line "effort 1: a sensitive auto-pick forwards the effort" '--agent claude --model opus --effort high --worktree'
+PICK_STUB_MODE=raw PICK_STUB_FLAGS='--agent claude --model opus --effort high' route_run "#5|fullstack-dev" claude claude-opus-5-5 --sensitive
+effort_line "effort 3: an explicit start on the picked model forwards the effort" '--agent claude --model claude-opus-5-5 --effort high --worktree'
+PICK_STUB_MODE=raw PICK_STUB_FLAGS='--agent antigravity --model gemini-4-neon-high --effort high' route_run "#5|fullstack-dev" "" ""
+effort_line "effort 6: antigravity gets no effort" '--agent antigravity --model gemini-4-neon-high --worktree'
+PICK_STUB_MODE=raw PICK_STUB_FLAGS='--agent grok --model grok-4.7 --effort high' route_run "#5|fullstack-dev" "" ""
+effort_line "effort 7: grok gets no effort" '--agent grok --model grok-4.7 --worktree'
+PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
+effort_line "effort 9: a model id with an effort suffix gets no effort" '--agent claude --model claude-sonnet-5-5-medium --worktree'
+PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-opus-5-5
+effort_line "effort 10: a model that differs from the pick gets no effort" '--agent claude --model claude-opus-5-5 --worktree'
+
 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" cursor grok-4.7-high
 [ "$route_ec" -ne 0 ] && ok || bad "fullstack-dev on cursor should be refused while claude is allowed (ec=$route_ec)"
 grep -Fq -- '--agent claude --model sonnet' "$tmp/route.err" && ok || bad "refusal should print the pick ($(cat "$tmp/route.err"))"
@@ -290,12 +308,16 @@ case "$1 $2" in
 esac
 EOS
 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-strong" claude sonnet
-[ "$route_ec" -ne 0 ] && ok || bad "fullstack-dev-strong on sonnet should be refused while opus is allowed (ec=$route_ec)"
-grep -Fq -- '--agent claude --model opus --effort high' "$tmp/route.err" && ok || bad "strong refusal should print the Strong pick ($(cat "$tmp/route.err"))"
+[ "$route_ec" -ne 0 ] && ok || bad "fullstack-dev-strong on sonnet should be refused while fable is allowed (ec=$route_ec)"
+grep -Fq -- '--agent claude --model fable --effort high' "$tmp/route.err" && ok || bad "strong refusal should print the Strong pick ($(cat "$tmp/route.err"))"
 grep -Eq '^fullstack-dev-strong strong( |$)' "$tmp/pick-stub.log" && ok || bad "strong start should pick with --tier strong ($(cat "$tmp/pick-stub.log"))"
 grep -q 'worker-start' "$tmp/orca-route.log" && bad "refused strong start must not reach worker-start" || ok
+PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-strong" claude fable
+[ "$route_ec" = 0 ] && ok || bad "fullstack-dev-strong on fable should start (ec=$route_ec) $(cat "$tmp/route.err")"
 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-strong" claude opus
-[ "$route_ec" = 0 ] && ok || bad "fullstack-dev-strong on opus should start (ec=$route_ec) $(cat "$tmp/route.err")"
+[ "$route_ec" -ne 0 ] && ok || bad "fullstack-dev-strong on opus should be refused while fable is allowed (ec=$route_ec)"
+PICK_STUB_MODE=sonnet PICK_STUB_STRONG=opus route_run "#7900|fullstack-dev-strong" claude opus
+[ "$route_ec" = 0 ] && ok || bad "fullstack-dev-strong on opus should start when the pick falls to opus (ec=$route_ec) $(cat "$tmp/route.err")"
 PICK_STUB_MODE=sonnet PICK_STUB_STRONG=neon route_run "#7900|fullstack-dev-strong" antigravity gemini-4-neon-medium
 [ "$route_ec" -ne 0 ] && ok || bad "strong start on neon medium should be refused while neon high is allowed (ec=$route_ec)"
 PICK_STUB_MODE=sonnet PICK_STUB_STRONG=neon route_run "#7900|fullstack-dev-strong" antigravity gemini-4-neon-high
@@ -303,14 +325,42 @@ PICK_STUB_MODE=sonnet PICK_STUB_STRONG=neon route_run "#7900|fullstack-dev-stron
 PICK_STUB_MODE=sonnet PICK_STUB_STRONG=none route_run "#7900|fullstack-dev-strong" claude sonnet
 [ "$route_ec" = 0 ] && ok || bad "with no Strong model available a sonnet start is not refused (ec=$route_ec) $(cat "$tmp/route.err")"
 rm -f "$route_state/route-override.log"
-PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-strong" claude sonnet --route-override "opus is slow today"
+PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-strong" claude sonnet --route-override "fable is slow today"
 [ "$route_ec" = 0 ] && ok || bad "route override lets a strong start run on sonnet (ec=$route_ec) $(cat "$tmp/route.err")"
-grep -Fq 'opus is slow today' "$route_state/route-override.log" && ok || bad "strong route override should log the reason"
+grep -Fq 'fable is slow today' "$route_state/route-override.log" && ok || bad "strong route override should log the reason"
 GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet --allow-large "strong routing"
-[ "$route_ec" -ne 0 ] && ok || bad "a size:L issue on sonnet should be refused while opus is allowed (ec=$route_ec)"
+[ "$route_ec" -ne 0 ] && ok || bad "a size:L issue on sonnet should be refused while fable is allowed (ec=$route_ec)"
 grep -Fq 'issue view 7900 -R acme/app' "$GH_STUB_LOG" && ok || bad "size check should read the Refs issue ($(cat "$GH_STUB_LOG"))"
-GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-opus-5-5-high --allow-large "strong routing"
-[ "$route_ec" = 0 ] && ok || bad "a size:L issue on an opus model id should start (ec=$route_ec) $(cat "$tmp/route.err")"
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude claude-fable-5-2-high --allow-large "strong routing"
+[ "$route_ec" = 0 ] && ok || bad "a size:L issue on a fable model id should start (ec=$route_ec) $(cat "$tmp/route.err")"
+GH_STUB_SIZE=size:M PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet
+[ "$route_ec" -ne 0 ] && ok || bad "a size:M issue on sonnet should be refused while opus is the pick (ec=$route_ec)"
+grep -Eq '^fullstack-dev medium( |$)' "$tmp/pick-stub.log" && ok || bad "size:M start should pick with --tier medium ($(cat "$tmp/pick-stub.log"))"
+GH_STUB_SIZE=size:M PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude opus
+[ "$route_ec" = 0 ] && ok || bad "a size:M issue on opus should start (ec=$route_ec) $(cat "$tmp/route.err")"
+GH_STUB_SIZE=size:S PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet
+[ "$route_ec" = 0 ] && ok || bad "a size:S issue keeps sonnet (ec=$route_ec) $(cat "$tmp/route.err")"
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude fable --allow-large "strong routing"
+[ "$route_ec" = 0 ] && grep -Fq -- '--agent claude --model fable --effort high --worktree' "$tmp/orca-route.log" && ok || bad "effort 5: a size:L start on the Strong model forwards the effort (ec=$route_ec) $(grep -F -- '--agent ' "$tmp/orca-route.log")"
+# #2499 Fix round 1, test 12: the size:M refusal prints the gate's stderr, as the Strong and provider refusals do.
+sed 's/^if tier == "medium":$/if tier == "medium":\n    print("gate note: opus has room", file=sys.stderr)/' "$tmp/pick-stub.py" >"$tmp/pick-stub-note.py"
+chmod +x "$tmp/pick-stub-note.py"
+cp "$tmp/pick-stub.py" "$tmp/pick-stub.saved"; cp "$tmp/pick-stub-note.py" "$tmp/pick-stub.py"
+GH_STUB_SIZE=size:M PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet
+[ "$route_ec" -ne 0 ] && grep -Fq 'gate note: opus has room' "$tmp/route.err" && ok || bad "2499 test 12: the size:M refusal should print the gate stderr (ec=$route_ec) $(cat "$tmp/route.err")"
+cp "$tmp/pick-stub.saved" "$tmp/pick-stub.py"
+# Test 11: --tier medium on an issue with readable labels and no size label.
+GH_STUB_SIZE=P3 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet --tier medium
+[ "$route_ec" -ne 0 ] && ok || bad "2499 test 11: --tier medium refuses a sonnet start (ec=$route_ec)"
+grep -Eq '^fullstack-dev medium( |$)' "$tmp/pick-stub.log" && ok || bad "2499 test 11: --tier medium reaches the pick ($(cat "$tmp/pick-stub.log"))"
+GH_STUB_SIZE=P3 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude opus --tier medium
+[ "$route_ec" = 0 ] && ok || bad "2499 test 11: --tier medium starts on opus (ec=$route_ec) $(cat "$tmp/route.err")"
+GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude fable --tier medium --allow-large "strong routing"
+[ "$route_ec" = 0 ] && grep -Eq '^fullstack-dev strong( |$)' "$tmp/pick-stub.log" && ok || bad "2499 test 11: size:L wins over --tier medium (ec=$route_ec) $(cat "$tmp/pick-stub.log")"
+# Test 13: medium_start exported by the caller never reaches a start whose labels were not read (gh down, --allow-large).
+medium_start=1 GH_STUB_FAIL=1 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet --allow-large "gh is down"
+[ "$route_ec" = 0 ] && ok || bad "2499 test 13: a start with unread labels keeps sonnet (ec=$route_ec) $(cat "$tmp/route.err")"
+grep -q ' medium' "$tmp/pick-stub.log" && bad "2499 test 13: an exported medium_start must not ask for the medium tier ($(cat "$tmp/pick-stub.log"))" || ok
 GH_STUB_SIZE=size:L PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev-small" claude haiku --allow-large "light routing"
 [ "$route_ec" -ne 0 ] && ok || bad "a size:L issue on a Light start should be refused (ec=$route_ec)"
 PICK_STUB_MODE=sonnet route_run "#7900|fullstack-dev" claude sonnet
@@ -335,7 +385,7 @@ large_run() { # <title> <model> [extra args...]
   : >"$GH_STUB_LOG"
   PICK_STUB_MODE=sonnet route_run "$1" claude "$2" "${@:3}"
 }
-sonnet=claude-sonnet-5-5-medium opus=claude-opus-5-5-high
+sonnet=claude-sonnet-5-5-medium opus=claude-fable-5-2-high
 printf 'Refs acme/app#7960\n\n# fullstack-dev - issue 7960\n\n%s\n' "$spec_saved" >"$spec_file"
 large_run "#7960|fullstack-dev" $sonnet
 [ "$route_ec" = 0 ] && [ "$(views)" = 1 ] && ok || bad "a builder start reads the labels exactly once (ec=$route_ec views=$(views)) $(cat "$GH_STUB_LOG")"
@@ -510,6 +560,11 @@ grep -q '^agy-signin: host=.* fell back to claude$' "$tmp/agy.out" && ok || bad 
 grep -q 'orchestration worker-stop --dispatch ctx_agy' "$tmp/orca-agy.log" && ok || bad "sign-in worker is stopped ($(cat "$tmp/orca-agy.log"))"
 [ "$(grep -c 'orchestration worker-start' "$tmp/orca-agy.log")" = 2 ] && ok || bad "sign-in start is repeated once ($(cat "$tmp/orca-agy.log"))"
 grep -q -- '--agent antigravity --model' "$tmp/orca-agy.log" && grep -q -- '--agent claude --model sonnet' "$tmp/orca-agy.log" && ok || bad "restart is on claude sonnet after an antigravity start"
+# Effort 8: the sign-in fallback writes claude sonnet by hand, so the antigravity pick's effort never follows it.
+rm -f "$tmp/agy-unavailable.json"
+USAGE_GATE_PICK="$tmp/pick-stub.py" PICK_STUB_LOG="$tmp/pick-stub.log" PICK_STUB_MODE=raw \
+  PICK_STUB_FLAGS='--agent antigravity --model gemini-4-neon-medium --effort high' agy_run "$tmp/agy-login.txt" "$tmp/agy-effort.err"
+[ "$agy_ec" = 0 ] && grep -Fq -- '--agent claude --model sonnet --worktree' "$tmp/orca-agy.log" && ok || bad "effort 8: the sign-in fallback start has no effort (ec=$agy_ec) $(grep -F -- '--agent ' "$tmp/orca-agy.log") $(cat "$tmp/agy-effort.err")"
 # 1966: the sign-in screen marks the host first, so the next pick skips it.
 FLEET_WATCH_CONFIG="$tmp/no-agy-fleet.json" AGY_UNAVAILABLE_STATE="$tmp/agy-unavailable.json" "$PYTHON" "$here/../agy-signin.py" unavailable "$(hostname -s)" && ok || bad "1966: the sign-in screen marks the host"
 rm -f "$tmp/agy-unavailable.json"
