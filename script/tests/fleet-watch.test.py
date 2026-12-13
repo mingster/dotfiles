@@ -1,6 +1,6 @@
 """#2524: one fleet-watch pass ships up to SHIP_PER_PASS (3) ready PRs. The first ship keeps the start line
 (START_FINISH_BY); the next ships in the same pass need only fit the hard end (start_fits_pass). A ready PR past
-the cap, or one that does not fit, stays held (ship_budget) and is not marked shipped, so it goes first next pass.
+the cap, or one that does not fit, stays held (ship_budget) and is not marked shipped, so a later pass ships it.
 
 Run: python3 script/tests/fleet-watch.test.py"""
 import importlib.util
@@ -74,7 +74,7 @@ class ShipCap(unittest.TestCase):
         self.assertEqual(len(held), 1, bits)
         fourth = [p for p in prs if 'ship_budget=%d' % p['number'] in bits][0]
         self.assertNotIn(fourth['headRefOid'], shipped_heads(state))
-        # Next pass the held PR goes first and ships.
+        # Next pass the held PR ships.
         shipped, _n, bits = ship_pass(state, prs, ship_seconds=1.0)
         self.assertEqual(len(shipped), 1, bits)
         self.assertIn('ship_start=%s' % fourth['headRefOid'][:8], bits)
