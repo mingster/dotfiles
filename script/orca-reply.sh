@@ -39,11 +39,15 @@ wait_s=${ORCA_REPLY_DELIVERY_SECONDS:-60}
 poll_s=${ORCA_REPLY_POLL_SECONDS:-5}
 
 # The recipient's rows from the newest page; when it has none, from the pages of active workers (all pages is ~40 calls).
-rows='[]' cursor="" filter=()
+match() {
+  jq -c --arg t "$to" '($t | sub("^dispatch:"; "")) as $d
+    | [.result.workers[]? | select(.terminal == $t or .dispatchId == $d)]' 2> /dev/null || echo '[]'
+}
+rows='[]' cursor="" filter=() newest=""
 while :; do
   page=$(bounded "$orca_cli" orchestration worker-list --json --limit 100 ${filter[@]+"${filter[@]}"} ${cursor:+--cursor "$cursor"} 2> /dev/null || true)
-  rows=$(jq -c --arg t "$to" '($t | sub("^dispatch:"; "")) as $d
-    | [.result.workers[]? | select(.terminal == $t or .dispatchId == $d)]' <<<"$page" 2> /dev/null || echo '[]')
+  [ -n "$newest" ] || newest=$page
+  rows=$(match <<<"$page")
   [ "${rows:-[]}" = '[]' ] || break
   next=$(jq -r '.result.nextCursor // empty' <<<"$page" 2> /dev/null || true)
   if [ "${#filter[@]}" = 0 ]; then filter=(--terminal-state active) cursor=""
@@ -51,6 +55,13 @@ while :; do
   else break
   fi
 done
+# A paired server's workers are listed here without a terminal handle, so ask each server for its own list.
+if [ "${rows:-[]}" = '[]' ] && [[ $to == term_* ]]; then
+  for h in $(jq -r '[.result.workers[]?.host // empty | select(. != "local")] | unique[]' <<<"$newest" 2> /dev/null || true); do
+    rows=$(bounded "$orca_cli" orchestration worker-list --json --limit 100 --on "$h" 2> /dev/null | match | jq -c --arg h "$h" 'map(.host = $h)' || true)
+    [ "${rows:-[]}" = '[]' ] || break
+  done
+fi
 
 # Mail to a settled or released dispatch makes Orca open a "New messages" follow-up on a dead terminal (#1221).
 # Fails open when the worker list cannot be read.

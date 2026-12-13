@@ -15,16 +15,20 @@ echo "$*" >> "$ORCA_LOG"
 receipt() { [ -n "${FAKE_NO_ID:-}" ] && echo '{"ok":true}' || echo "{\"ok\":true,\"result\":{\"messageId\":\"$1\"}}"; }
 case "$1 $2" in
   "orchestration reply")
-    sleep "${FAKE_REPLY_SLEEP:-0}"
     [ -z "${FAKE_REPLY_CONFLICT:-}" ] || { echo '{"ok":false,"error":{"code":"answer_conflict","message":"already answered"}}'; exit 1; }
     [ -z "${FAKE_REPLY_FAIL:-}" ] || exit 1
     receipt msg_new; exit 0 ;;
   "orchestration send")
     [ -z "${FAKE_RESEND_FAIL:-}" ] || exit 1
+    case "$*" in *--thread-id*) sleep "${FAKE_RESEND_SLEEP:-0}" ;; esac
     case "$*" in *--thread-id*) receipt msg_resend ;; *) receipt msg_new ;; esac; exit 0 ;;
   "terminal send") sleep "${FAKE_NUDGE_SLEEP:-0}"; [ -z "${FAKE_SEND_FAIL:-}" ] || exit 1 ;;
   "orchestration worker-list")
-    case "$*" in *--cursor*|*--terminal-state*) echo "${FAKE_WORKERS_NEXT:-}"; exit 0 ;; esac
+    case "$*" in
+      *"--on peer1"*) echo "${FAKE_WORKERS_PEER:-}"; exit 0 ;;
+      *--cursor*) echo "${FAKE_WORKERS_CURSOR:-}"; exit 0 ;;
+      *--terminal-state*) echo "${FAKE_WORKERS_ACTIVE:-}"; exit 0 ;;
+    esac
     [ -z "${FAKE_WORKERS:-}" ] || { echo "$FAKE_WORKERS"; exit 0; } ;;
   "orchestration inbox")
     # the ask fetch of the conflict path asks for 5000 rows
@@ -131,7 +135,9 @@ grep -q "did not reach" "$tmp/err" && ok || bad "failed resend is named"
 # 13. delivery is looked up in the recipient's own mailbox (#2502)
 line() { grep -qxF -- "$1" "$ORCA_LOG"; }
 rc_is() { [ "$(cat "$tmp/rc")" = "$1" ]; }
-rows='{"ok":true,"result":{"workers":[{"state":"ready","terminal":"term_m","dispatchId":"ctx_m","host":"peer1"},{"state":"ready","terminal":"term_l","dispatchId":"ctx_l","host":"local"}]}}'
+# as Orca lists them: a remote row has no terminal here; the paired server's own list has it, with host "local"
+rows='{"ok":true,"result":{"workers":[{"state":"ready","dispatchId":"ctx_m","taskId":"task_m","host":"peer1"},{"state":"ready","terminal":"term_l","dispatchId":"ctx_l","host":"local"}]}}'
+export FAKE_WORKERS_PEER='{"ok":true,"result":{"workers":[{"state":"ready","terminal":"term_m","dispatchId":"ctx_m","host":"local","terminalState":"active"}]}}'
 FAKE_WORKERS=$rows run --to term_l --id msg_1 --body hi
 rc_is 0 && ok || bad "delivered row behind 250 newer rows exits 0"
 line "orchestration inbox --terminal dispatch:ctx_l --limit 500 --full --json" && ok || bad "local lookup is scoped to the dispatch"
@@ -151,9 +157,16 @@ for target in term_m dispatch:ctx_m ctx_m; do
 done
 FAKE_WORKERS=$rows run --to term_m --subject go --body hi --from term_me
 line "orchestration send --to term_m --subject go --body hi --json --from term_me --on peer1" && ok || bad "remote send arguments"
-first='{"ok":true,"result":{"nextCursor":"c1","workers":[{"state":"ready","terminal":"term_x","dispatchId":"ctx_x","host":"local"}]}}'
-FAKE_WORKERS=$first FAKE_WORKERS_NEXT=$rows run --to term_m --id msg_1 --body hi
-line "orchestration reply --id msg_1 --body hi --json --on peer1" && ok || bad "host found past the first page"
+FAKE_WORKERS=$rows FAKE_WORKERS_PEER='{"ok":true,"result":{"workers":[{"state":"succeeded","terminal":"term_m","dispatchId":"ctx_m","host":"local","terminalState":"released"}]}}' run --to term_m --id msg_1 --body hi
+rc_is 2 && ok || bad "settled remote terminal is refused"
+first='{"ok":true,"result":{"nextCursor":"c0","workers":[{"state":"ready","terminal":"term_x","dispatchId":"ctx_x","host":"local"}]}}'
+empty='{"ok":true,"result":{"nextCursor":"c1","workers":[]}}'
+match='{"ok":true,"result":{"workers":[{"state":"ready","terminal":"term_p","dispatchId":"ctx_p","host":"local"}]}}'
+FAKE_WORKERS=$first FAKE_WORKERS_ACTIVE=$empty FAKE_WORKERS_CURSOR=$match run --to term_p --id msg_1 --body hi
+line "orchestration worker-list --json --limit 100 --terminal-state active --cursor c1" && ok || bad "follows nextCursor"
+line "orchestration inbox --terminal dispatch:ctx_p --limit 500 --full --json" && ok || bad "row found behind the cursor"
+FAKE_WORKERS=$first FAKE_WORKERS_ACTIVE=$empty FAKE_WORKERS_CURSOR=$empty run --to term_p --id msg_1 --body hi
+rc_is 0 && [ "$(grep -c worker-list "$ORCA_LOG")" = 3 ] && ok || bad "a repeated cursor ends the paging"
 
 # 15. only delivery seen before the deadline counts
 FAKE_ROW='"delivered_at":null,"read":0' ORCA_REPLY_DELIVERY_SECONDS=1 run --to term_a --id msg_1 --body hi
@@ -177,7 +190,7 @@ rc_is 3 && ok || bad "receipt without an id exit 3"
 grep -qxF "orca-reply: no message id in the Orca receipt, delivery to term_a not verified" "$tmp/err" && ok || bad "receipt without an id message"
 
 # 16. the conflict resend restarts the clock and is looked up by its own id
-FAKE_REPLY_SLEEP=2 FAKE_REPLY_CONFLICT=1 ORCA_REPLY_DELIVERY_SECONDS=2 run --to term_a --id msg_9 --body hi
+FAKE_RESEND_SLEEP=3 FAKE_REPLY_CONFLICT=1 ORCA_REPLY_DELIVERY_SECONDS=2 run --to term_a --id msg_9 --body hi
 rc_is 0 && ok || bad "resend uses its own id and clock"
 line "orchestration inbox --terminal term_a --limit 500 --full --json" && ok || bad "resend delivery is checked"
 
