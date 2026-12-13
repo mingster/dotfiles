@@ -152,6 +152,22 @@ class ReleaseWorker(Base):
         self.assertEqual(fw.release_worker(fake, local_row()), 'kept:coordinator')
         self.assertEqual(fake.lifecycle(), LOCAL_STEPS[:2])
 
+    def test_a_guarded_terminal_is_never_passed_to_the_heavy_gate_release(self):
+        """A coordinator terminal, or one another live dispatch holds, keeps its heavy-gate jobs; the dispatch is still released."""
+        fw._LIVE_TERMINALS['term_live'] = 'ctx_other'
+        fw._LIVE_TERMINALS['term_mine'] = 'ctx_local'
+        fw._PROTECTED_HANDLES.add('term_coord')
+        for handle, keeps in (('term_coord', True), ('term_live', True), ('term_mine', False), ('term_free', False)):
+            with self.subTest(handle):
+                ran = []
+                done = subprocess.CompletedProcess([], 0, '', '')
+                with patch.object(fw.subprocess, 'run', lambda cmd, **k: ran.append(cmd) or done), \
+                        patch.object(fw, 'log_fleet_watch', lambda *a, **k: None), contextlib.redirect_stdout(io.StringIO()):
+                    fw.release_heavy_gate_jobs(lambda *a: {}, {'dispatchId': 'ctx_local', '_host': '', 'terminal': handle})
+                self.assertEqual(len(ran), 1)
+                self.assertEqual('--terminal' in ran[0], not keeps, ran[0])
+                self.assertIn('ctx_local', ran[0])
+
     def test_no_handle_is_kept_no_handle(self):
         fake = Rpc()
         self.assertEqual(fw.release_worker(fake, {'dispatchId': 'ctx_x', '_host': ''}), 'kept:no_handle')

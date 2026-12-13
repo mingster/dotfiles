@@ -4125,7 +4125,7 @@ def release_heavy_gate_jobs(rpc_call, row):
     if row.get('dispatchId'):
         flags += ['--dispatch', row['dispatchId']]
     handle = row.get('_host_terminal') or worker_terminal_handle(row)
-    if handle:
+    if handle and not close_guard(handle, row.get('dispatchId') or ''):  # never the coordinator's or another live worker's
         flags += ['--terminal', handle]
     if not flags:
         return []
