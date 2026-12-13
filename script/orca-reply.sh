@@ -3,6 +3,7 @@
 # A bare `orca orchestration reply` does not wake an idle agent session; it sees the reply only on its next input.
 # Usage: orca-reply.sh --to <terminal handle> (--id <message id> | --subject <text>) --body <text> [--from <handle>]
 #        -h and --help print this text.
+# A recipient on a paired server is mailed with --on <host>. Exit 3: the mail is still queued after 60s.
 set -euo pipefail
 print_usage() { sed -n '/^# Usage:/,/^[^#]/{/^#/s/^# \{0,1\}//p;}' "${BASH_SOURCE[0]}"; }
 
@@ -31,9 +32,14 @@ done
 if [ -n "$id" ] && [ -n "$subject" ] || [ -z "$id$subject" ]; then echo "orca-reply: pass exactly one of --id (reply) or --subject (new message)" >&2; exit 2; fi
 [ -n "$body" ] || { echo "orca-reply: --body is required" >&2; exit 2; }
 
+wait_s=${ORCA_REPLY_DELIVERY_SECONDS:-60}
+poll_s=${ORCA_REPLY_POLL_SECONDS:-5}
+
+workers=$(bounded "$orca_cli" orchestration worker-list --json --limit 100 2> /dev/null || true)
+
 # Mail to a settled or released dispatch makes Orca open a "New messages" follow-up on a dead terminal (#1221).
 # Fails open when the worker list cannot be read.
-settled=$(bounded "$orca_cli" orchestration worker-list --json --limit 100 2> /dev/null | jq -r --arg t "$to" '
+settled=$(printf '%s' "$workers" | jq -r --arg t "$to" '
   ($t | sub("^dispatch:"; "")) as $d
   | [.result.workers[]? | select(.terminal == $t or .dispatchId == $d)] as $rows
   | if ($rows | length) > 0 and ($rows | all(.terminalState == "released" or ((.state // "") | IN("succeeded", "failed", "stopped", "abandoned", "rejected")))) then "settled" else "" end' 2> /dev/null || true)
@@ -42,10 +48,18 @@ if [ "$settled" = settled ]; then
   exit 2
 fi
 
+# A remote worker's handle belongs to its own server, so a local send can only queue (#2502). Unknown means local.
+host=$(printf '%s' "$workers" | jq -r --arg t "$to" '
+  ($t | sub("^dispatch:"; "")) as $d
+  | first(.result.workers[]? | select(.terminal == $t or .dispatchId == $d) | .host // empty) // empty' 2> /dev/null || true)
+on=() env=()
+if [ -n "$host" ] && [ "$host" != local ]; then on=(--on "$host") env=(--environment "$host"); fi
+
 if [ -n "$id" ]; then reply=("$orca_cli" orchestration reply --id "$id" --body "$body" --json)
 else reply=("$orca_cli" orchestration send --to "$to" --subject "$subject" --body "$body" --json)
 fi
 [ -z "$from" ] || reply+=(--from "$from")
+reply+=(${on[@]+"${on[@]}"})
 errf=$(mktemp)
 trap 'rm -f "$errf"' EXIT
 rc=0
@@ -62,6 +76,7 @@ if [ -n "$id" ] && grep -q answer_conflict <<<"$out$(cat "$errf")"; then
     | jq -r --arg id "$id" 'first(.result.messages[]? | select(.id == $id) | .subject // empty) // empty' 2> /dev/null || true)
   resend=("$orca_cli" orchestration send --to "$to" --thread-id "$id" --subject "Re: ${ask_subject:-Question}" --body "$body" --json)
   [ -z "$from" ] || resend+=(--from "$from")
+  resend+=(${on[@]+"${on[@]}"})
   rc=0
   out=$(bounded "${resend[@]}" 2>"$errf") || rc=$?
   [ -z "$out" ] || printf '%s\n' "$out"
@@ -72,7 +87,25 @@ if [ -n "$id" ] && grep -q answer_conflict <<<"$out$(cat "$errf")"; then
 fi
 [ "$rc" = 0 ] || exit "$rc"
 
-if ! bounded "$orca_cli" terminal send --terminal "$to" --text "check your inbox" --enter --json > /dev/null; then
+sent=$(jq -r '.result.messageId // empty' <<<"$out" 2> /dev/null || true)
+if ! bounded "$orca_cli" terminal send --terminal "$to" --text "check your inbox" --enter --json ${env[@]+"${env[@]}"} > /dev/null; then
   echo "orca-reply: reply sent but the nudge to $to failed" >&2
   exit 1
 fi
+
+# ok from Orca only means accepted. Wait for the recipient to get it (read covers mail taken with `check`).
+if [ -z "$sent" ]; then
+  echo "orca-reply: no message id in the Orca receipt, delivery to $to not checked" >&2
+  exit 0
+fi
+deadline=$((SECONDS + wait_s))
+while :; do
+  if bounded "$orca_cli" orchestration inbox --limit 200 --full --json 2> /dev/null \
+    | jq -e --arg id "$sent" 'any(.result.messages[]?; .id == $id and (.delivered_at != null or .read == 1))' > /dev/null 2>&1; then
+    exit 0
+  fi
+  [ "$SECONDS" -lt "$deadline" ] || break
+  sleep "$poll_s"
+done
+echo "orca-reply: $sent to $to still queued after ${wait_s}s" >&2
+exit 3
