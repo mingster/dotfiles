@@ -229,12 +229,37 @@ def cache_file(provider, model):
     return os.path.join(state, "hook-allow-" + re.sub(r"[^\w.-]", "_", f"{provider}-{model or ''}") + ".json")
 
 
+def cached_over_worker_ceiling(provider, detail):
+    """True when a cached allow is already at the current worker ceiling.
+
+    The cache remembers an allow for 30 seconds. A reading taken under a higher ceiling
+    (Antigravity 95) must not start a worker once worker_ceilings says 90.
+    """
+    if not isinstance(detail, dict) or detail.get("weekly_used") is None:
+        return False
+    try:
+        used = float(detail["weekly_used"]) + float(detail.get("reserve") or 0)
+    except (TypeError, ValueError):
+        return True
+    path = os.environ.get("USAGE_GATE_CONFIG") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "usage-gate.config.json")
+    try:
+        with open(path) as handle:
+            config = json.load(handle)
+        ceilings = config["ceilings"]
+        ceiling = float(config.get("worker_ceilings", {}).get(
+            provider, ceilings.get(provider, config["default_ceiling"])))
+    except (OSError, ValueError, KeyError, TypeError):
+        return True
+    return used >= ceiling
+
+
 def cached_allow(provider, model):
-    """The gate's last allowed reading for this provider and pool, if it is fresh."""
+    """The gate's last allowed reading for this provider and pool, if it is fresh and still under the worker ceiling."""
     try:
         with open(cache_file(provider, model)) as f:
             entry = json.load(f)
-        if 0 <= time.time() - entry["at"] < CACHE_TTL:
+        if 0 <= time.time() - entry["at"] < CACHE_TTL and not cached_over_worker_ceiling(provider, entry.get("detail")):
             return entry["detail"]
     except Exception:
         pass

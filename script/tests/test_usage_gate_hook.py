@@ -91,6 +91,25 @@ class Hook(unittest.TestCase):
         self.assertIn("blocked claude: weekly ceiling", deny)
         self.assertIn("Resets " + time.strftime("%a %d %b %H:%M %Z", time.localtime(FUT)) + " (local time)", deny)
 
+    def test_cached_allow_at_the_worker_ceiling_is_not_reused(self):
+        spec = importlib.util.spec_from_file_location("hook_ceiling", HOOK)
+        hook = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "stdin", io.StringIO('{"tool_name":"Bash","tool_input":{"command":"echo hi"}}')):
+            try:
+                spec.loader.exec_module(hook)
+            except SystemExit:
+                pass
+        config = os.path.join(os.path.dirname(HOOK), "usage-gate.config.json")
+        with mock.patch.dict(os.environ, {"USAGE_GATE_STATE": self.state, "USAGE_GATE_CONFIG": config}):
+            path = hook.cache_file("antigravity", "gemini-4-neon-high")
+            for used, reserve, fresh in ((94, 0, False), (89, 1, False), (89, 0, True)):
+                with self.subTest(used=used, reserve=reserve):
+                    json.dump({"at": time.time(), "detail": {
+                        "weekly_used": used, "reserve": reserve, "ceiling": 95, "verdict": "allowed"}},
+                        open(path, "w"))
+                    hit = hook.cached_allow("antigravity", "gemini-4-neon-high")
+                    self.assertEqual(hit is not None, fresh)
+
     def test_allow_is_cached_and_a_block_is_never_cached(self):
         cmd = "orca orchestration worker-start --task t --agent claude --json"
         self.claude(11)

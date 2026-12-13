@@ -1,1 +1,1 @@
-- Usage gate: worker starts other than elon stop at the Antigravity worker ceiling (90%), including the running worker reserve. `pick --role elon` and `check --role elon` keep the 95% pool ceiling (#2515).
+- Usage gate: worker starts other than elon stop at the Antigravity worker ceiling (90%), including the running worker reserve. A cached hook allow at that ceiling is not reused. `pick --role elon` and `check --role elon` keep the 95% pool ceiling (#2515).
