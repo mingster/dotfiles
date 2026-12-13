@@ -3300,5 +3300,130 @@ class GrokBlockReason2335(unittest.TestCase):
         self.assertIn("weekly limit", self.result()["reason"])
 
 
+class WorkerAntigravityCeiling2515(unittest.TestCase):
+    """Workers stop at Antigravity 90% (reserve included). elon keeps the 95% pool ceiling (#2515)."""
+
+    CHAIN = [
+        {"provider": "claude", "model": "opus", "effort": "medium"},
+        {"provider": "antigravity", "model": "gemini-4-neon-high"},
+    ]
+    ELON = [
+        {"provider": "antigravity", "model": "gemini-4-neon-high"},
+        {"provider": "claude", "model": "opus", "effort": "medium"},
+    ]
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        path = os.path.join(self.tmp, "presets.json")
+        with open(path, "w") as handle:
+            json.dump({"roles": {
+                "elon": {"chain": self.ELON},
+                "fullstack-dev": {"tier": "workhorse", "chain": self.CHAIN},
+                "architect-pm": {"chain": self.CHAIN},
+            }}, handle)
+        self.presets = path
+
+    def _live(self, agy_workers):
+        def live(provider, host=None):
+            if provider == "grok":
+                return [{"agent": "grok", "model": "grok-4.7"}]
+            if provider == "antigravity":
+                return list(agy_workers)
+            return []
+        return live
+
+    def _ctx(self, agy_pct, claude_pct, agy_workers=()):
+        pools = {name: {"pct": agy_pct, "resets_at": FUT, "observed_at": NOW}
+                 for name in ("gemini-pro", "gemini-flash", "claude")}
+        claude = {"pct": claude_pct, "resets_at": FUT, "observed_at": NOW}
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.dict(os.environ, {
+            "USAGE_GATE_PRESETS": self.presets, "USAGE_GATE_PROJECT_PRESETS": ""}))
+        stack.enter_context(mock.patch.dict(ug.READERS, {
+            "antigravity": lambda: pools, "claude": lambda: claude}))
+        stack.enter_context(mock.patch.object(ug, "STATE", self.tmp))
+        stack.enter_context(mock.patch.object(ug.time, "time", return_value=NOW))
+        stack.enter_context(mock.patch.object(ug, "live_workers", self._live(agy_workers)))
+        stack.enter_context(mock.patch.object(ug, "antigravity_models", return_value=None))
+        stack.enter_context(mock.patch.object(ug, "claude_switch", return_value=None))
+        return stack
+
+    def pick(self, role, agy_pct, claude_pct=99, agy_workers=()):
+        with self._ctx(agy_pct, claude_pct, agy_workers):
+            return ug.pick(role, None, None, None, None)
+
+    def agy(self, result):
+        return next(c for c in result["candidates"] if c["provider"] == "antigravity")
+
+    def check(self, role, agy_pct, extra=(), agy_workers=()):
+        args = ["check", "--provider", "antigravity", "--model", "gemini-4-neon-high", *extra]
+        if role is not None:
+            args[1:1] = ["--role", role]
+        with self._ctx(agy_pct, 10, agy_workers), contextlib.redirect_stdout(io.StringIO()) as out:
+            status = ug.main(args)
+        return status, json.loads(out.getvalue())
+
+    def test_config_keeps_the_pool_ceiling_and_adds_the_worker_ceiling(self):
+        with open(os.path.join(os.path.dirname(__file__), "..", "usage-gate.config.json")) as handle:
+            config = json.load(handle)
+        self.assertEqual(config["ceilings"]["antigravity"], 95)
+        self.assertEqual(config["worker_ceilings"], {"antigravity": 90})
+        self.assertEqual(ug.ceiling_for("antigravity"), 95)
+
+    def test_at_89_a_worker_fallback_still_allows_antigravity(self):
+        for role in ("fullstack-dev", "architect-pm"):
+            with self.subTest(role=role):
+                result = self.pick(role, 89)
+                chosen = result["selected"]
+                self.assertEqual((chosen["provider"], chosen["model"]), ("antigravity", "gemini-4-neon-high"))
+                self.assertEqual(self.agy(result)["verdict"], "allowed")
+
+    def test_from_90_a_worker_falls_through_and_elon_still_picks_neon_high(self):
+        for pct in (90, 94):
+            with self.subTest(pct=pct):
+                worker = self.pick("fullstack-dev", pct, claude_pct=10)
+                self.assertEqual(worker["selected"]["provider"], "claude")
+                self.assertEqual(self.agy(worker)["verdict"], "blocked")
+                elon = self.pick("elon", pct, claude_pct=10)
+                self.assertEqual((elon["selected"]["provider"], elon["selected"]["model"]),
+                                 ("antigravity", "gemini-4-neon-high"))
+
+    def test_reserve_counts_toward_the_worker_ceiling(self):
+        # 89% used plus 1 point for a running worker reaches 90.
+        workers = [{"agent": "antigravity", "model": "gemini-3.8-flash"}]
+        result = self.pick("fullstack-dev", 89, claude_pct=10, agy_workers=workers)
+        self.assertEqual(result["selected"]["provider"], "claude")
+        self.assertEqual(self.agy(result)["verdict"], "blocked")
+        status, row = self.check("fullstack-dev", 89, agy_workers=workers)
+        self.assertEqual((status, row["verdict"], row["ceiling"]), (3, "blocked", 90))
+
+    def test_check_uses_90_for_workers_and_omitted_role_and_95_for_elon(self):
+        status, row = self.check("fullstack-dev", 89)
+        self.assertEqual((status, row["ceiling"]), (0, 90))
+        status, row = self.check("fullstack-dev", 90)
+        self.assertEqual((status, row["verdict"]), (3, "blocked"))
+        status, row = self.check("fullstack-dev", 94)
+        self.assertEqual(status, 3)
+        status, row = self.check(None, 89)
+        self.assertEqual((status, row["ceiling"]), (0, 90))
+        status, row = self.check(None, 90)
+        self.assertEqual(status, 3)
+        status, row = self.check("elon", 94)
+        self.assertEqual((status, row["verdict"], row["ceiling"]), (0, "allowed", 95))
+        status, row = self.check("elon", 95)
+        self.assertEqual((status, row["verdict"]), (3, "blocked"))
+        # --ceiling still overrides the worker ceiling.
+        status, row = self.check("fullstack-dev", 94, extra=("--ceiling", "95"))
+        self.assertEqual((status, row["ceiling"]), (0, 95))
+
+    def test_routing_doc_records_the_worker_protection(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "..", "templates", "agent-team", ".claude", "model-routing.md")
+        with open(path) as handle:
+            text = handle.read()
+        self.assertIn("worker_ceilings", text)
+        self.assertIn("Antigravity 90%", text)
+
+
 if __name__ == "__main__":
     unittest.main()

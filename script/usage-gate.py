@@ -121,6 +121,17 @@ def ceiling_for(provider):
     return float(config["ceilings"].get(provider, config["default_ceiling"]))
 
 
+def start_ceiling(provider, role, override=None):
+    """Ceiling for one start. --ceiling wins. elon uses ceilings. Every other role, and a check with no role, uses worker_ceilings when the config names one."""
+    if override is not None:
+        return float(override)
+    config = load_config()
+    owner = float(config["ceilings"].get(provider, config["default_ceiling"]))
+    if role == "elon":
+        return owner
+    return float(config.get("worker_ceilings", {}).get(provider, owner))
+
+
 def epoch(at):
     """Epoch seconds from epoch seconds (claude) or an ISO timestamp; None if unreadable."""
     try:
@@ -1745,7 +1756,8 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         key = (entry["provider"], _gated_model(entry))
         if key not in rows:
             rows[key] = (copilot_result(role, hosts, key[1]) if entry["provider"] == "copilot"
-                         else run(entry["provider"], cap, ceiling, per_worker=per_worker, model=key[1], auto=auto,
+                         else run(entry["provider"], cap, start_ceiling(entry["provider"], reported, ceiling),
+                              per_worker=per_worker, model=key[1], auto=auto,
                               **({"host": target} if target and entry["provider"] == "grok" else {})))
             if entry["provider"] == "grok" and (bounded or grok_last or (role == "qa-sdet" and verifiers is not None)):
                 rows[key] = grok_verifier_row(rows[key], hosts)
@@ -1926,7 +1938,11 @@ def main(argv=None):
                                          reserve=points, running=running)
                        for pool in ("claude", "gemini-flash", "gemini-pro"))
         else:
-            out.append(run(name, a.cap, a.ceiling, per_worker=a.reserve, model=a.model, auto=a.auto,
+            # check with no role is a worker start (worker-startup and the usage gate hook).
+            # show keeps the owner ceiling. --ceiling overrides both.
+            ceiling = (start_ceiling(name, a.role, a.ceiling) if a.cmd == "check"
+                       else a.ceiling if a.ceiling is not None else ceiling_for(name))
+            out.append(run(name, a.cap, ceiling, per_worker=a.reserve, model=a.model, auto=a.auto,
                            **({"host": a.host[0]} if name == "grok" and len(a.host) == 1 else {})))
     if a.cmd == "show" and not a.json:
         print(table(out))
