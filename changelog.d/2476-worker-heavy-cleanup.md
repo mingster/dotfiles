@@ -1,0 +1,1 @@
+Releasing a worker now stops its queued and running heavy-gate jobs on its host: fleet-watch runs `heavy-gate.py release` with the worker's dispatch id and terminal handle before it shuts down the worktree's own clones, and reports any `could not stop` line in its log. A new worker rule says a worker waits for its own heavy jobs before `worker_done` (#2476, #2482).
