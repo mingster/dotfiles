@@ -146,6 +146,7 @@ esac
             lines = fw.release_heavy_gate_jobs(Remote(), {'dispatchId': 'dispatch-x', '_host': ''})
         self.assertEqual(len(lines), 1, lines)
         self.assertIn('odd', lines[0])
+        self.assertFalse(lines[0].startswith('could not stop'), lines)
 
     def test_a_row_with_no_dispatch_and_no_terminal_releases_nothing(self):
         self.assertEqual(self.release({'_host': ''})[0], [])

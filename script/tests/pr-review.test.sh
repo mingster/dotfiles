@@ -594,6 +594,7 @@ cp "$tmp/review-usage-gate" "$tmp/review-usage-gate.fake"
 cat > "$tmp/review-usage-gate" <<F
 #!/usr/bin/env bash
 echo "\$*" >> "$tmp/gate-log"
+. "$root/script/tests/lib/asdf-pin.sh"
 HOME="$tmp" PATH="$tmp/real-bin:\$PATH" USAGE_GATE_STATE="$tmp/real-state" USAGE_GATE_ORCA=false \\
   USAGE_GATE_PRESETS="$root/.orca/presets.json" FLEET_PULL_CONFIG=/nonexistent \\
   "$py" "$root/script/usage-gate.py" "\$@" | tee -a "$tmp/real-picks"

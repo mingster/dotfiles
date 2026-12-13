@@ -4116,9 +4116,13 @@ def release_heavy_gate_jobs(rpc_call, row):
         if not host:
             done = subprocess.run([sys.executable, str(Path(__file__).resolve().with_name('heavy-gate.py')), 'release'] + flags,
                                   capture_output=True, text=True, timeout=120)
-            lines = done.stdout.splitlines()
-            if done.returncode != 0 or done.stderr.strip():
-                lines.append('could not stop heavy-gate jobs: release exited %d: %s' % (done.returncode, done.stderr.strip()[:200]))
+            stdout = done.stdout if isinstance(done.stdout, str) else ''
+            stderr = done.stderr if isinstance(done.stderr, str) else ''
+            lines = [line for line in stdout.splitlines() if line.strip()]
+            if done.returncode != 0:
+                lines.append('could not stop heavy-gate jobs: release exited %d: %s' % (done.returncode, stderr.strip()[:200]))
+            elif stderr.strip():
+                lines.extend(line.strip() for line in stderr.splitlines() if line.strip())
         else:
             lines = reap_orphan_remote_lines(rpc_call, host, HEAVY_GATE_RELEASE_REMOTE % ' '.join(shlex.quote(f) for f in flags))
             if not any(str(l).strip() == HEAVY_GATE_RELEASE_DONE for l in lines):  # the probe never ran there

@@ -486,7 +486,7 @@ class RemoteReleaseDiagnostics(unittest.TestCase):
                 ran = subprocess.run(
                     ['bash', '-c', command], capture_output=True, text=True, timeout=30,
                     env=dict(os.environ, PATH='%s%s%s' % (bin_dir, os.pathsep, os.environ.get('PATH', '')),
-                             HOME=str(root), HEAVY_RELEASE_STUB_STATUS=str(status)))
+                             HEAVY_RELEASE_STUB_STATUS=str(status)))
                 captured['ran'] = ran
                 # The remote terminal shows the command's stdout and stderr together.
                 captured['tail'] = [line for line in ran.stdout.splitlines() + ran.stderr.splitlines() if line.strip()]

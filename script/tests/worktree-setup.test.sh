@@ -12,6 +12,8 @@ tmp=$(mktemp -d)
 trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 # shellcheck source=lib/git-identity.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/git-identity.sh"
+# shellcheck source=lib/asdf-pin.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/asdf-pin.sh"
 use_test_git_identity "$tmp"
 mkdir "$tmp/bin"
 printf '#!/bin/sh\necho "$*" >> "$BUN_LOG"\nmkdir -p node_modules\n' > "$tmp/bin/bun"
