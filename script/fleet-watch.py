@@ -6464,6 +6464,16 @@ def pr_has_conflict(pr_row, repo_root=None):
     return False
 
 
+def pr_reports_merge_conflict(pr_row):
+    """True when GitHub has marked this PR CONFLICTING or DIRTY (#2569).
+
+    MERGEABLE, CLEAN and UNKNOWN stay false. UNKNOWN means GitHub has not computed the merge yet.
+    """
+    if not isinstance(pr_row, dict):
+        return False
+    return pr_row.get('mergeable') == 'CONFLICTING' or pr_row.get('mergeStateStatus') == 'DIRTY'
+
+
 def pr_has_unresolved_threads(pr_row):
     if pr_row.get('reviewDecision') == 'CHANGES_REQUESTED':
         return True
@@ -12098,6 +12108,90 @@ def fill_gap_notice(config, now, workers, log_bits, deferred):
         live, order[1], len(deferred), _deferred_reasons(deferred))
 
 
+# GitHub accepts a colon after the closing keyword (Closes: #5). _CLOSING_REF does not.
+_CONFLICT_ISSUE_REF = re.compile(r'(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#(\d+)\b')
+
+
+def _conflict_issue_builder(worker, repo, config, issues):
+    """A live builder whose task title is `#<issue>|role` for an issue this PR closes."""
+    if not isinstance(worker, dict) or not issues:
+        return False
+    if (worker.get('_repo') or repo_for_worker(worker, config)) != repo:
+        return False
+    if _worker_is_verifier(worker) or worker_terminal_released(worker) or worker_settled_kind(worker):
+        return False
+    handle = worker_terminal_handle(worker)
+    if not handle:
+        return False
+    match = _NEW_TITLE_RE.match(str(worker.get('_task_title') or worker.get('title') or '').strip())
+    if not match or match.group(1) not in issues:
+        return False
+    return match.group(2).lower() not in ('architect-pm', 'qa', 'qa-sdet', 'reviewer', 'verifier')
+
+
+def alert_conflicting_prs(state, repo, prs, workers, config, notify_worker, notices, persist_state=None):
+    """One `CONFLICTING:` digest line per head, and one reminder to each live issue builder (#2569).
+
+    The same head on a later pass does not emit or mail again. A send that fails is retried next pass
+    without a second line. A builder that shows up later still gets the one reminder for that head.
+    """
+    root = state.get('conflicting_pr_alert')
+    if not isinstance(root, dict):
+        root = {}
+    book = root.get(repo)
+    if not isinstance(book, dict):
+        book = {}
+    send = notify_worker or _send_to_terminal
+    seen = set()
+    changed = False
+    for pr_row in prs or []:
+        if not pr_open_for_dispatch(pr_row) or not pr_reports_merge_conflict(pr_row):
+            continue
+        head = pr_row.get('headRefOid') or ''
+        number = pr_row.get('number')
+        if not isinstance(head, str) or not head or number is None:
+            continue
+        seen.add(head)
+        entry = book.get(head)
+        if not isinstance(entry, dict):
+            entry = {}
+        line = 'CONFLICTING: %s #%s %s needs merge with origin/main' % (repo, number, head[:8])
+        if not entry.get('line'):
+            notices.append(line)
+            entry['line'] = True
+            changed = True
+        sent = entry.get('sent')
+        if not isinstance(sent, list):
+            sent = []
+        issues = set(_CONFLICT_ISSUE_REF.findall(pr_row.get('body') or ''))
+        for worker in workers or []:
+            if not _conflict_issue_builder(worker, repo, config, issues):
+                continue
+            handle = worker_terminal_handle(worker)
+            if handle in sent:
+                continue
+            if not send(handle, line):
+                continue
+            sent.append(handle)
+            changed = True
+        if sent:
+            entry['sent'] = sent
+        book[head] = entry
+    for head in list(book):
+        if head not in seen:
+            book.pop(head, None)
+            changed = True
+    if book:
+        root[repo] = book
+        state['conflicting_pr_alert'] = root
+    elif isinstance(state.get('conflicting_pr_alert'), dict):
+        state['conflicting_pr_alert'].pop(repo, None)
+        if not state['conflicting_pr_alert']:
+            state.pop('conflicting_pr_alert', None)
+    if changed and persist_state:
+        persist_state()
+
+
 def _deferred_reasons(deferred):
     reasons = {}
     for reason in deferred:
@@ -12203,6 +12297,8 @@ def _issue_scan_pass(
         listed[repo] = prs
         if prs is None:
             continue
+        alert_conflicting_prs(
+            state, repo, prs, workers, config, notify_worker, notices, persist_state)
         root = _issue_scan_repo_root(config, repo)
         shipped = ship_heads.setdefault(repo, {})
         ship_retries = state.setdefault('issue_scan_ship_retry', {}).setdefault(repo, {})
