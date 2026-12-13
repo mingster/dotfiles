@@ -5781,21 +5781,65 @@ def issue_scan_sort_key(issue):
             issue.get('createdAt') or '', int(issue.get('number') or 0))
 
 
-def issue_scan_queue_key(repo, issue):
-    """Queue order: red main or red gate fix, then P0 or `bug` in any repo, then the rest, dotfiles first in each group, then the sort key.
+def _queue_group_matches(entry, repo, title):
+    """True when one work_order.queue_groups entry takes this issue (#2500).
 
-    Owner rules 2026-11-20 (dotfiles first) and 2026-11-25 (P0 and bug first, #1791)."""
-    dotfiles_first = 0 if str(repo).rsplit('/', 1)[-1] == 'dotfiles' else 1
+    `repo` matches the whole `owner/name` when it has a slash, else the repo name; `title_words` matches any listed
+    word in the title, any case, on word boundaries. An entry with both needs both. An entry with neither is the catch all.
+    A malformed entry never matches."""
+    if not isinstance(entry, dict):
+        return False
+    want_repo = entry.get('repo')
+    words = entry.get('title_words')
+    if want_repo is not None:
+        if not isinstance(want_repo, str) or not want_repo.strip():
+            return False
+        want = want_repo.strip().lower()
+        have = str(repo).lower()
+        if have != want and ('/' in want or have.rsplit('/', 1)[-1] != want):
+            return False
+    if words is not None:
+        if not isinstance(words, list):
+            return False
+        words = [w.strip() for w in words if isinstance(w, str) and w.strip()]
+        if not words:
+            return False
+        pattern = r'\b(?:%s)\b' % '|'.join(re.escape(w) for w in words)
+        if not re.search(pattern, title, re.IGNORECASE):
+            return False
+    return True
+
+
+def issue_queue_group(repo, issue, config=None):
+    """Queue group rank: the index of the first work_order.queue_groups entry that matches (#2500, owner 2026-12-13).
+
+    No match ranks after every group. With the key absent, not a list or empty: dotfiles 0, every other repo 1."""
+    block = config.get('work_order') if isinstance(config, dict) else None
+    groups = block.get('queue_groups') if isinstance(block, dict) else None
+    if not isinstance(groups, list) or not groups:
+        return 0 if str(repo).rsplit('/', 1)[-1] == 'dotfiles' else 1
+    title = str(issue.get('title') or '')
+    for rank, entry in enumerate(groups):
+        if _queue_group_matches(entry, repo, title):
+            return rank
+    return len(groups)
+
+
+def issue_scan_queue_key(repo, issue, config=None):
+    """Queue order: red main or red gate fix, then P0 or `bug` in any repo, then the rest, by queue group in each tier, then the sort key.
+
+    Owner rules 2026-11-20 (dotfiles first), 2026-11-25 (P0 and bug first, #1791) and 2026-12-13 (work_order.queue_groups, #2500)."""
+    group = issue_queue_group(repo, issue, config)
     # A red main fix and a red gate fix go before everything else, in any repo (#1677, #1746).
     main_red_first = 0 if str(issue.get('title') or '').startswith((MAIN_RED_TITLE_PREFIX, RED_GATE_TITLE_PREFIX)) else 1
     urgent_first = 0 if issue_scan_priority(issue) == 0 else 1
-    return (main_red_first, urgent_first, dotfiles_first) + issue_scan_sort_key(issue)
+    return (main_red_first, urgent_first, group) + issue_scan_sort_key(issue)
 
 
-def next_ready_issue(repos, list_issues):
+def next_ready_issue(repos, list_issues, config=None):
     """(repo, issue) an eligible ready issue first in queue order across ``repos``, or None. Same key as the issue scan."""
     pairs = [(repo, row) for repo in repos for row in (list_issues(repo) or []) if issue_scan_eligible(row)]
-    return min(pairs, key=lambda pair: issue_scan_queue_key(*pair)) if pairs else None
+    return min(pairs, key=lambda pair: issue_scan_queue_key(*pair, config)) if pairs else None
 
 
 # role label -> (worker title role, usage-gate preset role). No role label means fullstack-dev.
@@ -12313,7 +12357,7 @@ def _issue_scan_pass(
             log_bits.append('issue_scan_none')
         return notices, log_bits
 
-    candidates.sort(key=lambda pair: issue_scan_queue_key(*pair))
+    candidates.sort(key=lambda pair: issue_scan_queue_key(*pair, config))
     if at_max_workers(config, workers):
         count_refused(MAX_WORKERS_REASON)
         for repo, row in candidates:
@@ -14082,7 +14126,7 @@ def _main():
         config, _adopted = resolve_pass_config(config, cfg_path)
         scan = config.get('issue_scan') or {}
         repos = scan.get('repos') or repos_from_roots(scan.get('repo_roots') or config.get('repo_roots'))[0]
-        found = next_ready_issue(repos, fetch_ready_issues)
+        found = next_ready_issue(repos, fetch_ready_issues, config)
         if found is None:
             print('none')
             return 1
