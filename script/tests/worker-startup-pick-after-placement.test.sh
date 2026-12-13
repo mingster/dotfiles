@@ -222,6 +222,13 @@ PULL_2374="$tmp/fleet-pull-no-key.json" REAL_CLAUDE_PCT=100 REAL_AGY_MODE=blocke
 [ ! -s "$remote_args_log" ] && ok || bad "2509: the queued broad start must not start a worker ($(cat "$remote_args_log"))"
 grep -Fq -- '--avoid-provider grok' "$pick_args_log" && ok || bad "2509: the broad pick excludes grok on a host with no grok_hosts key ($(cat "$pick_args_log"))"
 
+# 5f. #2509: the same on a local start when grok_hosts lists only other machines: the gate blocks Grok for the placed
+# host, so the start queues (exit 3) and never reaches require_grok_host.
+printf '{"grok_hosts":["host-overflow"],"repos":["%s"]}\n' "$clean" >"$tmp/fleet-pull-grok-elsewhere.json"
+LOAD_2374_MODE=local PULL_2374="$tmp/fleet-pull-grok-elsewhere.json" REAL_CLAUDE_PCT=100 REAL_AGY_MODE=blocked PICK_2374="$tmp/real-ug-wrapper.py" run_2374 "#56|fullstack-dev"
+[ "$ec_2374" = 3 ] && ! grep -Fq 'no grok CLI' "$tmp/run-2374.err" && ok || bad "2509: a local broad start on a host outside grok_hosts queues (ec=$ec_2374) $(cat "$tmp/run-2374.err")"
+grep -Fq -- '--host host-primary' "$pick_args_log" && ok || bad "2509: the pick is told the local placed host ($(cat "$pick_args_log"))"
+
 # 5d. Placed host marked agy-unavailable -> auto-pick excludes antigravity in the single pick call and picks claude directly.
 rm -f "$tmp/agy-2374-marked.json"
 FLEET_WATCH_CONFIG="$tmp/fleet-watch-2374.json" AGY_UNAVAILABLE_STATE="$tmp/agy-2374-marked.json" \
