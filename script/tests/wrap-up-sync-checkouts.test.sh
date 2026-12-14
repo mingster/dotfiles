@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# shellcheck source=lib/asdf-pin.sh
+. "$(cd "$(dirname "$0")" && pwd)/lib/asdf-pin.sh"
 # #2592: sync_checkouts, the git only step that opens wrap-up.sh --daily, against throwaway origin and clone pairs.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
@@ -6,8 +8,9 @@ wrap_up="$root/script/wrap-up.sh"
 tmp=$(mktemp -d)
 tmp=$(cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
-export HOME="$tmp/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
+export HOME="$tmp/home" GIT_CONFIG_GLOBAL="$tmp/gitconfig" GIT_CONFIG_NOSYSTEM=1
+git config --global user.name t
+git config --global user.email t@example.invalid
 export WRAP_UP_STATE_DIR="$tmp/state" AGENT_STATE_DIR="$tmp/agent-state" BOARD_DONE_COORDINATOR_CONF="$tmp/coordinator.conf"
 export WRAP_UP_DAILY_LOG="$tmp/round.log" WRAP_UP_SCHEDULED_CORES_CMD='echo 4' WRAP_UP_SCHEDULED_LOAD_WAIT=0 WRAP_UP_SCHEDULED_LOAD_RETRIES=0
 mkdir -p "$HOME" "$tmp/bin"
