@@ -25,6 +25,11 @@ left_has() { # <output> <exit code> <entry>
   local last; last=$(tail -1 <<<"$1")
   [ "$2" = 1 ] && [[ $last == 'fleet-toolchain-check: left for the owner: '* ]] && grep -qF -- "$3" <<<"$last"
 }
+# 2586: a deferred upgrade is named on the closing line and exits 0
+deferred_has() { # <output> <exit code> <entry>
+  local last; last=$(tail -1 <<<"$1")
+  [ "$2" = 0 ] && [[ $last == 'fleet-toolchain-check: clean, deferred='* ]] && grep -qF -- "$3" <<<"$last"
+}
 is_clean() { [ "$2" = 0 ] && [ "$(tail -1 <<<"$1")" = 'fleet-toolchain-check: clean' ]; }
 
 mkdir -p "$tmp/state" "$tmp/ws-empty"
@@ -566,8 +571,10 @@ check "842 peer with live agents is skipped and named" \
   "$(echo "$orca_out" | grep -q 'worker-a apply: orca upgrade skipped, live agents: claude'; echo $?)"
 check "842 peer with live agents downloads nothing" "$(grep -q '^worker-a curl' "$orca_log" && echo 1 || echo 0)"
 out=$(FAKE_PS=$'/usr/sbin/sshd\nclaude' orca_apply 1.4.251); rc=$?
-check "2473 row 12: a skipped Orca upgrade is in the closing line" \
-  "$(left_has "$out" "$rc" 'worker-a orca upgrade skipped, live agents: claude'; echo $?)"
+# this fixture also leaves real findings (brew bun kept), so the run still exits 1 and the skip sits in the deferred= part
+last=$(tail -1 <<<"$out")
+check "2473 row 12, 2586: an Orca upgrade held back by live agents is listed as deferred, not as a failure" \
+  "$([[ $last == *'deferred='*'worker-a orca upgrade skipped, live agents: claude'* ]] && [[ ${last%%deferred=*} != *'orca upgrade skipped'* ]]; echo $?)"
 check "1577 peer with only grok live is skipped and named" \
   "$(FAKE_PS=$'/usr/sbin/sshd\ngrok' orca_apply 1.4.251 | grep -q 'worker-a apply: orca upgrade skipped, live agents: grok'; echo $?)"
 check "1577 TOOLS lists grok" "$(grep -q '^TOOLS=.*\bgrok\b' "$here/fleet-toolchain-check.sh"; echo $?)"
@@ -1255,8 +1262,8 @@ check "K6 a second, mismatched pty host is reported with its PID" \
 check "K6 the matched pty host is not reported" "$(! grep -q 'mismatch terminal-host-live' <<<"$out"; echo $?)"
 
 mac_fixture; row 300 202 "vim notes.txt"; out=$(entry orca_mac); rc=$?
-check "K7 a busy terminal skips the upgrade and exits 1" \
-  "$([ "$rc" = 1 ] && grep -q 'coord-a apply: orca upgrade skipped, live terminals: vim$' <<<"$out" && ! grep -q 'orca upgraded' <<<"$out"; echo $?)"
+check "K7 a busy terminal skips the upgrade, listed as deferred (2586)" \
+  "$([[ $(tail -1 <<<"$out") == *'deferred='*'coord-a orca upgrade skipped, live terminals: vim'* ]] && grep -q 'coord-a apply: orca upgrade skipped, live terminals: vim$' <<<"$out" && ! grep -q 'orca upgraded' <<<"$out"; echo $?)"
 check "K7 a busy terminal downloads nothing" "$(! grep -qE '^(curl|pkill|kill)' "$FX/events"; echo $?)"
 mac_fixture; row 300 101 "/bin/bash -c ./long-job.sh"; out=$(entry orca_mac)
 check "K7 a shell running a script is busy" "$(grep -q 'live terminals: bash' <<<"$out"; echo $?)"
@@ -1310,8 +1317,8 @@ verdict_left() { # <name> <jq filter> <entry>
 verdict_run . '.["worker-a"].node = "24.22.0"'
 check "2473 T9 a level reading after the run is clean, whatever the one before said" "$(is_clean "$out" "$rc"; echo $?)"
 verdict_run '.["worker-a"].node = "24.22.0" | .["worker-a"].agy = "1.0.0"' '.["worker-a"].claude = "2.1.300"'
-check "2473 T10 the closing line names the drift left, and nothing the run cleared" \
-  "$(left_has "$out" "$rc" 'worker-a node 24.22.0 below coord-a 24.22.1' && left_has "$out" "$rc" 'worker-a agy 1.0.0 below coord-a 1.5.3' && ! tail -1 <<<"$out" | grep -q claude; echo $?)"
+check "2473 T10 the closing line names the lag left, and nothing the run cleared" \
+  "$(deferred_has "$out" "$rc" 'worker-a node 24.22.0 below coord-a 24.22.1' && deferred_has "$out" "$rc" 'worker-a agy 1.0.0 below coord-a 1.5.3' && ! tail -1 <<<"$out" | grep -q claude; echo $?)"
 verdict_left 'row 1: a host that cannot be reached' 'del(.["worker-a"])' 'worker-a unreachable'
 cp "$fake_dotfiles/script/lib/toolchain-probe.sh" "$tmp/probe.ok"; echo 'exit 3' > "$fake_dotfiles/script/lib/toolchain-probe.sh"
 verdict_left 'row 1: a local probe that fails' 'del(.["coord-a"])' 'coord-a unreachable'
@@ -1320,7 +1327,11 @@ verdict_left 'row 2: no E2E_SHARD' '.["worker-a"].e2e_shard = "missing"' 'worker
 verdict_left 'row 3: a missing tool' 'del(.["worker-a"].gh)' 'worker-a gh missing'
 verdict_left 'row 4: an unreadable version' '.["worker-a"].gh = "unreadable"' 'worker-a gh unreadable'
 verdict_left 'row 5: the coordinator below latest' '.["coord-a"].orca = "1.4.250"' 'coord-a orca 1.4.250 below latest 1.4.253'
-verdict_left 'row 6: a peer below the coordinator' '.["worker-a"].bun = "1.4.3"' 'worker-a bun 1.4.3 below coord-a 1.4.4'
+verdict_run '.["worker-a"].bun = "1.4.3"'
+check "2586 row 6: a peer below the coordinator is deferred, exit 0" "$(deferred_has "$out" "$rc" 'worker-a bun 1.4.3 below coord-a 1.4.4'; echo $?)"
+verdict_run '.["worker-a"].bun = "1.4.3" | del(.["worker-a"].gh)'
+check "2586 a real failure beside a lagging peer still exits 1" \
+  "$(left_has "$out" "$rc" 'worker-a gh missing' && left_has "$out" "$rc" 'deferred=1 (worker-a bun 1.4.3'; echo $?)"
 verdict_left 'row 7: a peer above the coordinator' '.["worker-a"].claude = "2.1.320"' 'worker-a claude 2.1.320 above coord-a 2.1.319'
 verdict_left 'T12 row 17: an Orca probe error after the run' '.["coord-a"].orca_lines = ["orca_probe_error ps failed"]' 'coord-a orca_probe_error ps failed'
 verdict_left 'row 18: a stale Orca item still there' '.["coord-a"].orca_lines = ["orca_unused_orcad orcad-9"]' 'coord-a orca_unused_orcad orcad-9'

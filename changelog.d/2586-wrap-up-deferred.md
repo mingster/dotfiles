@@ -1,0 +1,2 @@
+- wrap-up: a spent time budget or one timed out lookup is now `deferred=` with exit 0; only real failures exit 1 and count toward the failure streak (#2586).
+- fleet-toolchain-check: a peer behind the coordinator, or an Orca upgrade held back by running work, is listed as `deferred=` and no longer exits 1 (#2586).

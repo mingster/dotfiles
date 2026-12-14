@@ -117,7 +117,8 @@ ORCA_HANG_ON='terminal list' WRAP_UP_CALL_TIMEOUT=2 WRAP_UP_TOTAL_TIMEOUT=60 run
 check 'hung orca: the run ends well inside the limit' test $((SECONDS-start)) -lt 40
 check 'hung orca: the branch with no worktree is still deleted' bash -c "$(declare -f has_local); d='$d'; ! has_local m3"
 check 'hung orca: worktrees stay (activity unknown)' test -d "$d/wt-m1"
-check 'hung orca: exit is non-zero' test "$(rc)" != 0
+check 'hung orca: a timeout alone is deferred, exit 0 (#2586)' test "$(rc)" = 0
+check 'hung orca: the deferred= line is printed' grep -q '^deferred=' "$d/out"
 check 'hung orca: the timeout is reported' grep -Eq '^  .*orca.*timed out after 2s' "$d/out"
 
 # 6. A hung git push times out; the other remote deletes still happen one by one.
@@ -133,7 +134,7 @@ start=$SECONDS
 ORCA_HANG_ON='.' WRAP_UP_CALL_TIMEOUT=2 WRAP_UP_TOTAL_TIMEOUT=3 run
 check 'overall limit: the run ends inside it, with slack' test $((SECONDS-start)) -lt 30
 check 'overall limit: reported' grep -Eq 'overall time limit' "$d/out"
-check 'overall limit: exit is non-zero' test "$(rc)" != 0
+check 'overall limit: a spent budget is deferred, exit 0 (#2586)' test "$(rc)" = 0
 
 # 8. The last copy of unmerged work stays, local or remote.
 fixture
