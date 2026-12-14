@@ -107,13 +107,24 @@ orca_daemons() {
 orca_daemon_pids() { orca_daemons | awk '{ print $2 }' | tr '\n' ' ' | sed 's/ *$//'; }
 orca_has_agents() { [ -n "$(orca_daemons | awk '$1 == "agent"')" ]; }
 
-# Daemon versions in use: launchd jobs with a PID, and daemon-v<N>.sock in a live daemon's command.
+# Daemon versions in use. Three readings, any one is enough:
+#   launchd jobs with a PID, label com.stablyai.orca.terminal.<hash>.v<N>, optionally with a suffix (Orca 1.4.309 adds .primary-ho);
+#   daemon/daemon-v<N>.pid whose "pid" is a live daemon (Orca 1.4.309 no longer puts daemon-v<N>.sock in the command);
+#   daemon-v<N>.sock in a live daemon's command (older Orca).
 orca_live_versions() {
-  local pids
+  local pids f pid n
   pids=$(orca_daemon_pids)
   {
     printf '%s\n' "$ORCA_LC" |
-      awk '$1 ~ /^[0-9]+$/ && $3 ~ /^com\.stablyai\.orca\.terminal\..*\.v[0-9]+$/ { n = $3; sub(/.*\.v/, "", n); print n }'
+      awk '$1 ~ /^[0-9]+$/ && $3 ~ /^com\.stablyai\.orca\.terminal\..*\.v[0-9]+(\..*)?$/ { n = $3; sub(/.*\.v/, "", n); sub(/[^0-9].*/, "", n); print n }'
+    for f in "$(orca_support_dir)/daemon"/daemon-v[0-9]*.pid; do
+      [ -f "$f" ] || continue
+      pid=$(sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p' "$f")
+      [ -n "$pid" ] || continue
+      case " $pids " in *" $pid "*) ;; *) continue ;; esac
+      n=${f##*/daemon-v}
+      printf '%s\n' "${n%%.*}"
+    done
     printf '%s\n' "$ORCA_PS" | ORCA_PIDS="$pids" awk '
       BEGIN { n = split(ENVIRON["ORCA_PIDS"], a, " "); for (i = 1; i <= n; i++) daemon[a[i]] = 1 }
       ($1 in daemon) {

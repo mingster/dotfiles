@@ -1,0 +1,1 @@
+fleet-toolchain-check no longer reports "orca_probe_error no live daemon version found" on a Mac running Orca 1.4.309. The daemon version is now read from the daemon pid record and the suffixed launchd label.
