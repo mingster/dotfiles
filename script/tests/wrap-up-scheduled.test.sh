@@ -11,6 +11,8 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin" "$tmp/nobin" "$tmp/app" "$tmp/home/.local/bin" "$tmp/home/.orca/cli/bin" "$tmp/state"
 # jq alone: its real directory may hold a real orca, and the no CLI cases must not find one.
 mkdir -p "$tmp/tools"; ln -s "$(command -v jq)" "$tmp/tools/jq"
+# #2585: the round probes free space with df. Pin a healthy 600 GB so the load tests do not depend on this host's disk.
+printf '#!/bin/sh\nprintf "Filesystem 1024-blocks Used Available Capacity Mounted on\\nfake 1 1 629145600 1%% /\\n"\n' > "$tmp/tools/df"; chmod +x "$tmp/tools/df"
 # Fake orca: FAKE_ORCA picks ready (default), starting, fail or hang. FAKE_REPOS picks the repo list: ok (default), fail or refused.
 cat > "$tmp/orca" <<'FAKE'
 #!/usr/bin/env bash
