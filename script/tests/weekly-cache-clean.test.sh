@@ -372,7 +372,8 @@ xcode() { # [Darwin|Linux]: fresh HOME with old and new DerivedData entries, a s
 }
 no_sim_mutations() { ! grep -qE '^simctl (delete|erase) [A-Z]' "$FAKE_XCRUN_LOG"; } # a UDID, never "delete unavailable"
 xcode_kept() { [ -f "$dd/Old-abc/Build/blob" ] && [ -f "$sc/dyld/blob" ] && no_sim_mutations; }
-failed_clean_untouched() { [ "$rc" -eq 1 ] && no_sim_mutations; }
+no_simctl_mutations() { ! grep -qE '^simctl (delete|erase) ' "$FAKE_XCRUN_LOG"; } # also not "delete unavailable"
+failed_clean_untouched() { [ "$rc" -eq 1 ] && no_simctl_mutations; }
 not_has() { ! grep -qF -- "$1" "$tmp/output"; }
 deleted() { grep '^simctl \(delete\|erase\)' "$FAKE_XCRUN_LOG" | tr '\n' ';'; }
 no_calls() { [ ! -s "$FAKE_XCRUN_LOG" ]; }
@@ -403,12 +404,12 @@ check 'Xcode dry run removes nothing' xcode_kept
 xcode; echo '{"devices": ' > "$FAKE_SIMS_FILE"; clean
 check 'malformed device JSON exits 1' test "$rc" -eq 1
 check 'malformed device JSON reports it' has 'cannot list simulators'
-check 'malformed device JSON touches no simulator' no_sim_mutations
+check 'malformed device JSON touches no simulator' no_simctl_mutations
 check 'malformed device JSON keeps the stamp' old_stamp
 
 xcode; echo 'not json' > "$FAKE_TYPES_FILE"; clean
 check 'malformed device type JSON exits 1' test "$rc" -eq 1
-check 'malformed device type JSON touches no simulator' no_sim_mutations
+check 'malformed device type JSON touches no simulator' no_simctl_mutations
 
 xcode; echo '{"devicetypes":[]}' > "$FAKE_TYPES_FILE"; clean
 check 'no device types exits 1 and touches no simulator' failed_clean_untouched
@@ -464,7 +465,7 @@ check 'without simctl the files still go and the stamp advances' test ! -e "$dd/
 check 'without simctl the stamp advances' fresh_stamp
 xcode; FAKE_LIST_RC=1 clean
 check 'an unreadable simulator list fails the run' test "$rc" -eq 1
-check 'and deletes no device' test "$(deleted)" = 'simctl delete unavailable;'
+check 'and runs no simctl delete at all' test -z "$(deleted)"
 xcode; FAKE_DELETE_RC=1 clean
 check 'a failed simulator delete fails the run' test "$rc" -eq 1
 check 'and keeps the stamp' old_stamp

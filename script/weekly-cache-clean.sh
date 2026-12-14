@@ -358,10 +358,10 @@ clean_simulators() {
   [ -d "${devices%/*}" ] || [ -L "${devices%/*}" ] || return 0
   if link=$(home_link "$devices"); then skip simulators "$link is a link"; return; fi
   command -v xcrun >/dev/null 2>&1 && xcrun --find simctl >/dev/null 2>&1 || { echo 'no simctl, simulators left alone'; return 0; }
+  rows=$(sim_rows) || { echo 'cannot list simulators'; failed=1; return; }
   if [ "$dry" = 1 ]; then echo 'would run: xcrun simctl delete unavailable'
   else xcrun simctl delete unavailable || { echo 'simctl delete unavailable failed'; failed=1; }
   fi
-  rows=$(sim_rows) || { echo 'cannot list simulators'; failed=1; return; }
   while IFS=$'\t' read -r udid name kind boot; do
     [ -n "$udid" ] || continue
     [ -n "$boot" ] || boot=$(date -r "$devices/$udid" +%s 2>/dev/null) || continue
