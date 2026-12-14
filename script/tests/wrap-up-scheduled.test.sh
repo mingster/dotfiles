@@ -9,6 +9,16 @@ tmp=$(mktemp -d)
 tmp=$(cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin" "$tmp/nobin" "$tmp/app" "$tmp/home/.local/bin" "$tmp/home/.orca/cli/bin" "$tmp/state"
+# #2585: a healthy disk by default (this Mac's data volume can be under the threshold), FAKE_FREE_KB sets the free KB, FAKE_DF_FAIL makes df unreadable.
+cat > "$tmp/bin/df" <<'FAKE'
+#!/usr/bin/env bash
+[ -z "${FAKE_DF_LOG:-}" ] || echo "$*" >> "$FAKE_DF_LOG"
+[ -z "${FAKE_DF_FAIL:-}" ] || exit 1
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted\nfake 999999999 1 %s 1%% /\n' "${FAKE_FREE_KB:-524288000}"
+FAKE
+# The priority tools log their arguments only.
+for t in taskpolicy renice ionice; do printf '#!/usr/bin/env bash\necho "%s $*" >> "$FAKE_PRIO_LOG"\n' "$t" > "$tmp/bin/$t"; done
+chmod +x "$tmp/bin/df" "$tmp/bin/taskpolicy" "$tmp/bin/renice" "$tmp/bin/ionice"
 # jq alone: its real directory may hold a real orca, and the no CLI cases must not find one.
 mkdir -p "$tmp/tools"; ln -s "$(command -v jq)" "$tmp/tools/jq"
 # Fake orca: FAKE_ORCA picks ready (default), starting, fail or hang. FAKE_REPOS picks the repo list: ok (default), fail or refused.
@@ -90,6 +100,7 @@ round() {
     FAKE_REPOS="${FAKE_REPOS:-ok}" FAKE_REPO_LIST="$tmp/repos.json" FAKE_SLEEP="${FAKE_SLEEP:-}" \
     FAKE_GH_LOG="$ghlog" FAKE_GH_OPEN="$tmp/gh-open.json" FAKE_GH_LIST_FAIL="${FAKE_GH_LIST_FAIL:-}" FAKE_GH_PUBLIC="${FAKE_GH_PUBLIC:-}" \
     ORCA_CLI_COMMAND=/nonexistent/orca WRAP_UP_FLEET_CONFIG=/caller/fleet.json \
+    FAKE_FREE_KB="${FREE_KB:-}" FAKE_DF_FAIL="${DF_FAIL:-}" FAKE_DF_LOG="$tmp/df.log" FAKE_PRIO_LOG="$tmp/prio.log" \
     ${BOARD_DONE_COORDINATOR_CONF:+BOARD_DONE_COORDINATOR_CONF="$BOARD_DONE_COORDINATOR_CONF"} \
     ${WRAP_UP_BOARD_DONE:+WRAP_UP_BOARD_DONE="$WRAP_UP_BOARD_DONE"} \
     ${BOARD_DONE_CALLS:+BOARD_DONE_CALLS="$BOARD_DONE_CALLS"} \
@@ -101,8 +112,8 @@ round() {
 # Bounded wait on a file the other side creates (no sleeps: it ends the moment the file exists, or after ~20 s of polling).
 waitfor() { local i=0; while [ ! -e "$1" ] && [ "$i" -lt 200000 ]; do i=$((i+1)); done; [ -e "$1" ]; }
 reset() {
-  rm -rf "$calls" "$log" "$detail" "$ghlog" "$tmp/gh-open.json" "$tmp/state"/* "$tmp/app"/* "$tmp/home/.local/bin"/* "$tmp/home/.orca/cli/bin"/*
-  FAKE_BLOCK=; FAKE_ORCA=ready; FAKE_REPOS=ok; FAKE_SLEEP=; LOAD=1; FAIL_REPO=none; ROUND_PATH=; APP_BIN=; ROUND_LIMIT=; CALL_TIMEOUT=; FAKE_GH_LIST_FAIL=; KILL_GRACE=; FAKE_GH_PUBLIC=; PRECHECK_TIMEOUT=; LOAD_WAIT=; LOAD_RETRIES=; unset ISSUE_REPO
+  rm -rf "$calls" "$log" "$detail" "$ghlog" "$tmp/gh-open.json" "$tmp/state"/* "$tmp/app"/* "$tmp/home/.local/bin"/* "$tmp/home/.orca/cli/bin"/* "$tmp/prio.log" "$tmp/df.log"
+  FAKE_BLOCK=; FAKE_ORCA=ready; FAKE_REPOS=ok; FAKE_SLEEP=; LOAD=1; FAIL_REPO=none; ROUND_PATH=; APP_BIN=; ROUND_LIMIT=; CALL_TIMEOUT=; FAKE_GH_LIST_FAIL=; KILL_GRACE=; FAKE_GH_PUBLIC=; PRECHECK_TIMEOUT=; LOAD_WAIT=; LOAD_RETRIES=; FREE_KB=; DF_FAIL=; unset ISSUE_REPO
   unset LOAD_CMD CORES_CMD BOARD_DONE_COORDINATOR_CONF WRAP_UP_BOARD_DONE BOARD_DONE_CALLS WRAP_UP_BOARD_CLEAN BOARD_CLEAN_CALLS BOARD_TIMEOUT
 }
 
@@ -229,6 +240,7 @@ reset
 rm -f "$tmp/load-reads"
 LOAD_RETRIES=1 LOAD_CMD="echo x >> '$tmp/load-reads'; echo 20" round
 check 'the rechecks are bounded' test "$(wc -l < "$tmp/load-reads" | tr -d ' ')" -eq 2 -a "$(ncalls)" -eq 0
+reset
 reset
 LOAD=2.8 round
 check 'load at exactly 0.7 per core is skipped' test "$(ncalls)" -eq 0
@@ -549,6 +561,56 @@ check 'a cut short board step keeps its output in the detail log' has 'progress 
 # reset must clear BOARD_TIMEOUT so a later check never inherits the budget (set plainly here, so the check tests reset alone).
 BOARD_TIMEOUT=10; reset
 check 'reset clears BOARD_TIMEOUT' test -z "${BOARD_TIMEOUT-}"
+
+# #2585: LOW_DISK is checked before load. One LOAD_SKIP in a row at most. A low disk, or a second busy round, runs at low priority.
+low_prio_ok() { # renice on this process, then the tool this OS uses for I/O (taskpolicy on macOS, ionice on Linux)
+  grep -Eq '^renice -n 19 -p [0-9]+$' "$tmp/prio.log" 2>/dev/null || return 1
+  case "$OSTYPE" in darwin*) grep -Eq '^taskpolicy -b -p [0-9]+$' "$tmp/prio.log" ;; *) grep -Eq '^ionice -c 3 -p [0-9]+$' "$tmp/prio.log" ;; esac
+}
+probe_path_ok() { case "$OSTYPE" in darwin*) grep -Fqx -- '-Pk /System/Volumes/Data' "$tmp/df.log" ;; *) grep -Fqx -- '-Pk /' "$tmp/df.log" ;; esac; }
+streak_file="$tmp/state/wrap-up-scheduled.load-skips"
+reset
+LOAD=20 round; status=$?
+check 'a first busy round on a healthy disk is skipped' test "$status" -eq 0 -a "$(ncalls)" -eq 0
+check 'the skip logs its streak' has 'skip: LOAD_SKIP' "$log"
+check 'the skip streak is recorded as 1' test "$(cat "$streak_file")" = 1
+check 'the skip does not lower priority' test ! -s "$tmp/prio.log"
+check 'the disk probe reads the data volume on macOS' probe_path_ok
+check 'a healthy disk logs no LOW_DISK' lacks 'LOW_DISK' "$log"
+LOAD=20 round
+check 'a second busy round in a row runs' test "$(ncalls)" -eq 2
+check 'the second busy round runs at low CPU and I/O priority' low_prio_ok
+check 'a completed round ends the streak' test ! -e "$streak_file"
+
+reset
+FREE_KB=$((56 * 1048576)) LOAD=20 round
+check 'LOW_DISK at high load runs and does not skip' test "$(ncalls)" -eq 2
+check 'LOW_DISK at high load logs the disk, not a skip' has 'LOW_DISK host=' "$log"
+check 'LOW_DISK at high load lowers priority' low_prio_ok
+check 'LOW_DISK at high load does not start the streak' test ! -e "$streak_file"
+
+reset
+FREE_KB=$((56 * 1048576)) LOAD=1 round
+check 'LOW_DISK at normal load runs at low priority' test "$(ncalls)" -eq 2 -a -n "$(cat "$tmp/prio.log" 2>/dev/null)"
+
+reset
+DF_FAIL=1 LOAD=20 round
+check 'an unreadable disk runs and does not skip' test "$(ncalls)" -eq 2
+check 'an unreadable disk logs why, not LOW_DISK' lacks 'LOW_DISK' "$log"
+check 'an unreadable disk lowers priority' low_prio_ok
+
+reset
+LOAD=20 round
+LOAD=1 round
+LOAD=20 round
+check 'a normal round between two busy rounds resets the streak' has 'skip streak=1' "$log"
+check 'the busy round after a normal one skips again' test "$(ncalls)" -eq 2
+
+reset
+echo garbled > "$streak_file"
+LOAD=20 round
+check 'a garbled streak file counts as skipped, so the round runs' test "$(ncalls)" -eq 2
+check 'and the garbled streak is cleared at the end' test ! -e "$streak_file"
 
 printf '%s tests passed; %s failed\n' "$passed" "$failed"
 test "$failed" -eq 0
