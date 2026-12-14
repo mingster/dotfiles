@@ -30,8 +30,8 @@ case "$*" in
   'status --json') echo '{"ok":true,"result":{"runtime":{"state":"ready"}}}' ;;
   'repo list --json') cat "$FAKE_REPO_LIST" ;;
   'worktree list'*) echo '{"ok":true,"result":{"worktrees":[]}}' ;;
-  'terminal list'*) echo '{"ok":true,"result":{"terminals":[]}}' ;;
-  'environment list'*) echo '{"ok":true,"result":{"environments":[]}}' ;;
+  'terminal list'*) [ -z "${FAKE_TERMINALS_BAD:-}" ] || { echo '{"ok":false}'; exit 0; }; echo '{"ok":true,"result":{"terminals":[]}}' ;;
+  'environment list'*) [ -z "${FAKE_ENV_SLEEP:-}" ] || exec sleep "$FAKE_ENV_SLEEP"; echo '{"ok":true,"result":{"environments":[]}}' ;;
   *run-list*) echo '{"ok":true,"result":{"runs":[]}}' ;;
   *) echo '{"ok":true,"result":{"workers":[],"page":{"hasMore":false}}}' ;;
 esac
@@ -62,6 +62,16 @@ apply WRAP_UP_CALL_TIMEOUT=2 FAKE_PR_SLEEP=20; status=$?
 check 'a timed out PR lookup exits 0' test "$status" -eq 0
 check 'a timed out PR lookup is on the deferred= line' has 'deferred=' "$tmp/out"
 check 'a timed out PR lookup is not a failure' lacks 'Failures' "$tmp/out"
+
+check 'one timeout is counted once' has 'Deferred (1)' "$tmp/out"
+
+apply WRAP_UP_CALL_TIMEOUT=2 FAKE_PR_SLEEP=20 WRAP_UP_ROUND_LEDGER="$tmp/ledger"
+check 'the script writes its deferrals to the round ledger' grep -q "^gh pr list.*timed out" "$tmp/ledger"
+
+# An earlier timeout must not excuse a later unreadable terminal inventory.
+apply WRAP_UP_CALL_TIMEOUT=2 FAKE_ENV_SLEEP=20 FAKE_TERMINALS_BAD=1; status=$?
+check 'a real failure after a timeout still exits 1' test "$status" -eq 1
+check 'and is listed as a failure' has 'terminal inventory incomplete' "$tmp/out"
 
 apply WRAP_UP_TOTAL_TIMEOUT=0; status=$?
 check 'a spent time budget exits 0' test "$status" -eq 0

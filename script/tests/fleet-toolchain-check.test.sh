@@ -1262,8 +1262,8 @@ check "K6 a second, mismatched pty host is reported with its PID" \
 check "K6 the matched pty host is not reported" "$(! grep -q 'mismatch terminal-host-live' <<<"$out"; echo $?)"
 
 mac_fixture; row 300 202 "vim notes.txt"; out=$(entry orca_mac); rc=$?
-check "K7 a busy terminal skips the upgrade, listed as deferred (2586)" \
-  "$([[ $(tail -1 <<<"$out") == *'deferred='*'coord-a orca upgrade skipped, live terminals: vim'* ]] && grep -q 'coord-a apply: orca upgrade skipped, live terminals: vim$' <<<"$out" && ! grep -q 'orca upgraded' <<<"$out"; echo $?)"
+check "K7 a busy terminal skips the upgrade, listed as deferred, exit 0 (2586)" \
+  "$([ "$rc" = 0 ] && [[ $(tail -1 <<<"$out") == *'deferred='*'coord-a orca upgrade skipped, live terminals: vim'* ]] && grep -q 'coord-a apply: orca upgrade skipped, live terminals: vim$' <<<"$out" && ! grep -q 'orca upgraded' <<<"$out"; echo $?)"
 check "K7 a busy terminal downloads nothing" "$(! grep -qE '^(curl|pkill|kill)' "$FX/events"; echo $?)"
 mac_fixture; row 300 101 "/bin/bash -c ./long-job.sh"; out=$(entry orca_mac)
 check "K7 a shell running a script is busy" "$(grep -q 'live terminals: bash' <<<"$out"; echo $?)"

@@ -34,19 +34,20 @@ defer_item() {
   else printf '  deferred %s: %s\n' "$1" "$2" >&2; fi
 }
 # After a failed lookup: deferred when the last bounded call timed out or had no budget left, else a failure.
-bounded_rc=0 bounded_skipped=0 inventory_late=0
+bounded_rc=0 bounded_skipped=0 bounded_noted=0 inventory_late=0
 lookup_failed() {
   if [ "$bounded_rc" -ne 124 ]; then fail_item "$1" "$2"; return; fi
   case "$1" in worktrees|dispatch\ *) inventory_late=1 ;; esac
-  defer_item "$1" "$2"
+  [ "$bounded_noted" -eq 1 ] || defer_item "$1" "$2" # bounded already listed this timeout
 }
 # After a failed delete: deferred only when the budget was spent and the call never started. A delete that ran stays a failure.
 delete_failed() { if [ "$bounded_skipped" -eq 1 ]; then defer_item "$1" "$2"; else fail_item "$1" "$2"; fi; }
 fail_item() {
   # sweep-finished-worktrees.sh reports through here: its follow-on of a deferred lookup or a timed out rm is deferred too.
+  # The '*' inside the rm message keeps the destructive command lint from reading this pattern as a command.
   case "$1: $2" in
     'finished worktrees: Orca inventory incomplete'*) if [ "$inventory_late" -eq 1 ]; then defer_item "$1" "$2"; return; fi ;;
-    'finished worktrees: worktree list unreadable'*|'finished worktree '*': orca worktree '??' failed') if [ "$bounded_rc" -eq 124 ]; then defer_item "$1" "$2"; return; fi ;;
+    'finished worktrees: worktree list unreadable'*|'finished worktree '*': orca worktree '*' failed') if [ "$bounded_rc" -eq 124 ]; then defer_item "$1" "$2"; return; fi ;;
   esac
   if [ -n "${failures_file:-}" ] && [ -f "$failures_file" ]; then
     printf '%s\t%s\n' "$1" "$2" >> "$failures_file"
@@ -522,8 +523,10 @@ scheduled_round() {
   [ -z "$low" ] || round_log "$low"
   guarded_round_rm f "$skip_file" # the round reached its end, so the skip streak ends (#2585)
   local deferred; deferred=$(deferred_note "$round_deferred")
-  if [ -n "$fails" ]; then round_failed "${low:+$low; }${fails}${deferred:+; $deferred}${skipped:+; skipped=$skipped}"; exit "$fail_exit"; fi
-  round_log "round ok: ${low:+$low }repos=$count seconds=$((SECONDS-started))${deferred:+ $deferred}${skipped:+ skipped=$skipped}$free_note$board_note"
+  # The count goes early and the items last: the automation summary keeps only the first 240 characters.
+  local d_count=${deferred%% *} d_items=''; [ -z "$deferred" ] || d_items=" ${deferred#* }"
+  if [ -n "$fails" ]; then round_failed "${low:+$low; }${fails}${d_count:+; $d_count}${skipped:+; skipped=$skipped}$d_items"; exit "$fail_exit"; fi
+  round_log "round ok: ${low:+$low }repos=$count seconds=$((SECONDS-started))${d_count:+ $d_count}${skipped:+ skipped=$skipped}$free_note$board_note$d_items"
   exit 0
 }
 # The short host name. hostname is missing on some Linux hosts, so fall back to uname -n (#1923).
@@ -1194,7 +1197,7 @@ optional_ok() { [ "$SECONDS" -lt "$optional_deadline" ]; }
 optional_stop() { echo "Warning: $1 stopped at its time limit; the rest waits for the next run." >&2; }
 bounded() {
   local left=$((deadline-SECONDS)) t rc=0
-  bounded_rc=0 bounded_skipped=0
+  bounded_rc=0 bounded_skipped=0 bounded_noted=0
   if [ "$left" -le 0 ]; then
     bounded_rc=124 bounded_skipped=1
     [ -e "$tmp/limit-noted" ] || { : > "$tmp/limit-noted"; defer_item run "overall time limit of ${total_timeout}s reached; later calls skipped"; }
@@ -1203,7 +1206,7 @@ bounded() {
   t=$call_timeout; [ "$left" -ge "$t" ] || t=$left
   run_limited "$t" "$@" || rc=$?
   bounded_rc=$rc
-  if [ "$rc" -eq 124 ]; then defer_item "${1##*/} ${2:-} ${3:-}" "timed out after ${t}s"; fi
+  if [ "$rc" -eq 124 ]; then bounded_noted=1; defer_item "${1##*/} ${2:-} ${3:-}" "timed out after ${t}s"; fi
   return "$rc"
 }
 # Preview also refreshes tracking refs; only apply changes branches or worktrees.
@@ -1646,7 +1649,7 @@ release_finished_workers() {
       if ! jq -e '.ok == true' <<< "$receipt" >/dev/null 2>&1; then
         echo "Warning: releasing $id on $label failed." >&2
         if [ "$receipt_rc" -eq 124 ] || jq -e '.error | "\(.code) \(.message)" | test("timeout|timed[ _]out"; "i")' <<< "$receipt" >/dev/null 2>&1; then
-          defer_item "release $id ($label)" 'worker-release timed out'
+          [ "$receipt_rc" -eq 124 ] || defer_item "release $id ($label)" 'worker-release timed out' # else bounded listed it
         else fail_item "release $id ($label)" 'worker-release failed'; fi
         continue
       fi
@@ -1686,6 +1689,7 @@ if command -v "$orca_bin" >/dev/null 2>&1; then
   # so the shared file never lists one. A terminal closed since then only keeps a worktree one more round (#1314).
   terminals_ok() { jq -e '.ok != false and (.result.terminals | type == "array") and (.result.truncated != true)' "$tmp/terminals" >/dev/null 2>&1; }
   terminals_shared=0; terminals_from_snapshot=0
+  bounded_rc=0 # a snapshot read makes no call, so an earlier timeout must not excuse it
   if [ -n "${WRAP_UP_TERMINALS_SNAPSHOT:-}" ] && [ -s "$WRAP_UP_TERMINALS_SNAPSHOT" ]; then
     cp "$WRAP_UP_TERMINALS_SNAPSHOT" "$tmp/terminals" && terminals_ok && terminals_shared=1 && terminals_from_snapshot=1
   elif [ -s "$tmp/local-terminals" ]; then
@@ -2642,7 +2646,7 @@ update_main() {
         left=$((deadline-SECONDS))
         [ "$left" -ge "$main_t" ] || main_t=$left
         [ "$main_t" -gt 0 ] || main_t=1
-        bounded_rc=0
+        bounded_rc=0 bounded_noted=0
         run_limited "$main_t" git -C "$main_checkout" -c pull.rebase=false pull --ff-only origin main || { bounded_rc=$?; lookup_failed 'main update' 'git pull failed or timed out'; }
       else
         bounded git -C "$main_checkout" -c pull.rebase=false pull --ff-only origin main || lookup_failed 'main update' 'git pull failed or timed out'
