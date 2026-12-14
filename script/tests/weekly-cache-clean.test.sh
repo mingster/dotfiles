@@ -40,12 +40,14 @@ echo "$*" >> "$FAKE_XCRUN_LOG"
 case "$*" in
   '--find simctl') exit "${FAKE_FIND_RC:-0}" ;;
   'simctl list devices -j') [ "${FAKE_LIST_RC:-0}" = 0 ] || exit "$FAKE_LIST_RC"; cat "$FAKE_SIMS_FILE" ;;
-  'simctl delete '*) exit "${FAKE_DELETE_RC:-0}" ;;
+  'simctl list devicetypes -j') cat "$FAKE_TYPES_FILE" ;;
+  'simctl delete '*|'simctl erase '*) exit "${FAKE_DELETE_RC:-0}" ;;
 esac
 EOF
 chmod +x "$tmp/bin"/*
-export FAKE_XCRUN_LOG="$tmp/xcrun.log" FAKE_SIMS_FILE="$tmp/sims.json"
+export FAKE_XCRUN_LOG="$tmp/xcrun.log" FAKE_SIMS_FILE="$tmp/sims.json" FAKE_TYPES_FILE="$tmp/types.json"
 echo '{"devices":{}}' > "$FAKE_SIMS_FILE"
+echo '{"devicetypes":[]}' > "$FAKE_TYPES_FILE"
 export PATH="$tmp/bin:$PATH" FAKE_NPM_LOG="$tmp/npm.log" FAKE_PS_FILE="$tmp/ps" FAKE_ORCA_FILE="$tmp/repos.json"
 
 setup() { # fresh HOME: npm caches, one project using chromium 1255, chromium 1200 and 1255 on disk
@@ -331,24 +333,48 @@ caches Darwin; mkdir -p "$HOME/Library/Caches/other"
 rm_call "$HOME/Library/Caches/other"
 check 'remove() refuses a folder that is not listed' refused "$HOME/Library/Caches/other"
 # #2385: Xcode DerivedData, CoreSimulator caches and worker simulators.
-sim() { printf '{"udid":"%s","name":"%s","state":"%s"}' "$1" "$2" "$3"; }
+# Simulator fixture: name, state, and days since boot ("" for no lastBootedAt). Stock names come from the device types file.
+ago() { jq -nr --argjson d "$1" '(now - $d * 86400) | strftime("%Y-%m-%dT%H:%M:%SZ")'; }
+sim() { # <udid> <name> <state> [days]
+  local boot=''
+  [ -z "${4:-}" ] || boot=$(printf ',"lastBootedAt":"%s"' "$(ago "$4")")
+  printf '{"udid":"%s","name":"%s","state":"%s"%s}' "$1" "$2" "$3" "$boot"
+}
 { printf '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-2":['
-  sim U1 'verify-2385-sim' Shutdown; printf ,; sim U2 'rework12-iphone-sim' Shutdown; printf ,
-  sim U3 'w7-sim' Shutdown; printf ,; sim U4 'r-3 sim' Shutdown; printf ,; sim B1 'w12-sim' Booted; printf ,
-  sim S1 'iPhone 17e' Shutdown; printf ,; sim S2 'iPad Pro 13-inch (M5)' Shutdown; printf ,
-  sim S3 'iPhone 17e' Booted; printf ,; sim S4 'watch-sim' Shutdown; printf ,; sim S5 'my w1-sim' Shutdown
+  sim U1 'verify-2385-sim' Shutdown 40; printf ,
+  sim U2 'rework12-iphone-sim' Shutdown 5; printf ,
+  sim U3 'w7-sim' Shutdown 4; printf ,
+  sim U4 'r-3 sim' Shutdown 40; printf ,
+  sim U5 'impl-2584-sim' Shutdown 1; printf ,
+  sim U6 'verify-2584-ipad' Shutdown; printf ,
+  sim U7 'redesign-2584-sim' Shutdown; printf ,
+  sim U8 'qa2-live' Shutdown 40; printf ,
+  sim B1 'w12-sim' Booted 40; printf ,
+  sim S1 'iPhone 17e' Shutdown 15; printf ,
+  sim S2 'iPad Pro 13-inch (M5)' Shutdown 20; printf ,
+  sim S3 'iPhone 17e' Booted 40; printf ,
+  sim S4 'Apple Watch Series 11 (46mm)' Shutdown 13; printf ,
+  sim S5 'my w1-sim' Shutdown 40; printf ,
+  sim S6 'iPhone 17' Shutdown 3; printf ,
+  sim S7 'iPhone 16 Pro' Shutdown
   printf ']}}\n'; } > "$tmp/sims.worker.json"
+echo '{"devicetypes":[{"name":"iPhone 17e"},{"name":"iPad Pro 13-inch (M5)"},{"name":"Apple Watch Series 11 (46mm)"},{"name":"iPhone 17"},{"name":"iPhone 16 Pro"}]}' > "$tmp/types.worker.json"
 dd_dir() { echo "$HOME/Library/Developer/Xcode/DerivedData"; }
 xcode() { # [Darwin|Linux]: fresh HOME with old and new DerivedData entries, a simulator cache and the simulator list
-  export FAKE_UNAME=${1:-Darwin}; setup; age_stamp 8; : > "$FAKE_XCRUN_LOG"; cp "$tmp/sims.worker.json" "$FAKE_SIMS_FILE"
+  export FAKE_UNAME=${1:-Darwin}; setup; age_stamp 8; : > "$FAKE_XCRUN_LOG"
+  cp "$tmp/sims.worker.json" "$FAKE_SIMS_FILE"; cp "$tmp/types.worker.json" "$FAKE_TYPES_FILE"
   dd=$(dd_dir); sc=$HOME/Library/Developer/CoreSimulator/Caches
   mkdir -p "$dd/Old-abc/Build" "$dd/New-def" "$dd/Active-ghi/Build" "$sc/dyld" "$HOME/Library/Developer/CoreSimulator/Devices"
   echo x > "$dd/Old-abc/Build/blob"; echo x > "$dd/old.plist"; echo x > "$dd/New-def/blob"; echo x > "$sc/dyld/blob"
   find "$dd/Old-abc" "$dd/old.plist" "$dd/Active-ghi" -exec touch -t 202001010000 {} +
   echo x > "$dd/Active-ghi/Build/fresh"; touch -t 202001010000 "$dd/Active-ghi/Build" "$dd/Active-ghi"
+  mkdir -p "$HOME/Library/Developer/CoreSimulator/Devices/U6"; touch -t 202001010000 "$HOME/Library/Developer/CoreSimulator/Devices/U6"
 }
-xcode_kept() { [ -f "$dd/Old-abc/Build/blob" ] && [ -f "$sc/dyld/blob" ] && ! grep -q 'simctl delete' "$FAKE_XCRUN_LOG"; }
-deleted() { grep '^simctl delete' "$FAKE_XCRUN_LOG" | sort | tr '\n' ';'; }
+no_sim_mutations() { ! grep -qE '^simctl (delete|erase) [A-Z]' "$FAKE_XCRUN_LOG"; } # a UDID, never "delete unavailable"
+xcode_kept() { [ -f "$dd/Old-abc/Build/blob" ] && [ -f "$sc/dyld/blob" ] && no_sim_mutations; }
+failed_clean_untouched() { [ "$rc" -eq 1 ] && no_sim_mutations; }
+not_has() { ! grep -qF -- "$1" "$tmp/output"; }
+deleted() { grep '^simctl \(delete\|erase\)' "$FAKE_XCRUN_LOG" | tr '\n' ';'; }
 no_calls() { [ ! -s "$FAKE_XCRUN_LOG" ]; }
 
 xcode; clean
@@ -356,17 +382,39 @@ check 'old DerivedData entries go' test ! -e "$dd/Old-abc" -a ! -e "$dd/old.plis
 check 'a DerivedData entry newer than 24h stays' test -f "$dd/New-def/blob"
 check 'an old folder with a fresh file inside stays' test -f "$dd/Active-ghi/Build/fresh"
 check 'CoreSimulator caches go, the folder stays' test ! -e "$sc/dyld" -a -d "$sc"
-check 'only unavailable and shut down worker simulators are deleted' test "$(deleted)" = \
-  'simctl delete U1;simctl delete U2;simctl delete U3;simctl delete U4;simctl delete unavailable;'
+check 'worker sims idle 3+ days and stock sims idle 14+ days are removed, in list order' test "$(deleted)" = \
+  'simctl delete unavailable;simctl delete U1;simctl delete U2;simctl delete U3;simctl delete U4;simctl delete U6;simctl delete U8;simctl erase S1;simctl erase S2;simctl delete S5;'
+check 'a Shutdown worker sim with no boot time or folder is kept' not_has 'U7'
+check 'each removed UDID gets one line' has 'delete simulator verify-2385-sim (U1), worker, idle 40 days'
+check 'a stock erase is logged as an erase' has 'erase simulator iPhone 17e (S1), stock, idle 15 days'
+check 'a worker with no lastBootedAt uses its folder time' has 'delete simulator verify-2584-ipad (U6), worker'
 check 'Xcode apply advances the stamp' fresh_stamp
 
 xcode; clean --dry-run
 check 'Xcode dry run lists the old DerivedData entry' has "would remove $dd/Old-abc ("
 check 'Xcode dry run does not list the new one' test -z "$(grep -F "$dd/New-def" "$tmp/output")"
 check 'Xcode dry run lists the simulator cache' has "would remove $sc/dyld ("
-check 'Xcode dry run lists worker simulators' has 'would delete simulator verify-2385-sim (U1)'
-check 'Xcode dry run does not list stock or booted ones' test -z "$(grep -E '\((B1|S[1-5])\)' "$tmp/output")"
+check 'Xcode dry run lists eligible worker simulators' has 'would delete simulator verify-2385-sim (U1), worker, idle 40 days'
+check 'Xcode dry run lists eligible 14+ day stock erases' has 'would erase simulator iPhone 17e (S1), stock, idle 15 days'
+check 'Xcode dry run does not list booted or fresh ones' test -z "$(grep -E '\((B1|S3|S4|S6|S7|U5|U7)\)' "$tmp/output")"
 check 'Xcode dry run removes nothing' xcode_kept
+
+# Malformed or unusable simctl JSON: nothing is classified, nothing is deleted or erased, and the run fails.
+xcode; echo '{"devices": ' > "$FAKE_SIMS_FILE"; clean
+check 'malformed device JSON exits 1' test "$rc" -eq 1
+check 'malformed device JSON reports it' has 'cannot list simulators'
+check 'malformed device JSON touches no simulator' no_sim_mutations
+check 'malformed device JSON keeps the stamp' old_stamp
+
+xcode; echo 'not json' > "$FAKE_TYPES_FILE"; clean
+check 'malformed device type JSON exits 1' test "$rc" -eq 1
+check 'malformed device type JSON touches no simulator' no_sim_mutations
+
+xcode; echo '{"devicetypes":[]}' > "$FAKE_TYPES_FILE"; clean
+check 'no device types exits 1 and touches no simulator' failed_clean_untouched
+
+xcode; echo '{' > "$FAKE_SIMS_FILE"; clean --dry-run
+check 'malformed device JSON makes the dry run exit 1' test "$rc" -eq 1
 
 xcode Linux; clean
 check 'Linux leaves Xcode folders alone' xcode_kept

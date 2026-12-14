@@ -1,0 +1,1 @@
+- Weekly cache cleanup: worker iOS simulators are found by name structure (any name that is not a stock device type), so `impl-*-sim`, `verify-*-ipad`, `redesign-*-sim` and `qa*-live` are cleaned after 3 idle days. Stock simulators idle for 14 days are erased. Booted and unparseable `simctl` output are never acted on.
