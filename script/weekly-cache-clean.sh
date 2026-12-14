@@ -364,7 +364,7 @@ clean_simulators() {
   rows=$(sim_rows) || { echo 'cannot list simulators'; failed=1; return; }
   while IFS=$'\t' read -r udid name kind boot; do
     [ -n "$udid" ] || continue
-    [ -n "$boot" ] || boot=$(stat -f %m "$devices/$udid" 2>/dev/null) || continue
+    [ -n "$boot" ] || boot=$(date -r "$devices/$udid" +%s 2>/dev/null) || continue
     days=$(( (now - boot) / 86400 ))
     if [ "$kind" = stock ]; then min=14; verb=erase; else min=3; verb=delete; fi
     [ "$days" -ge "$min" ] || continue
