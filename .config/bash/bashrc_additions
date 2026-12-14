@@ -44,3 +44,9 @@ function gp() {
     git commit -a -m "$*"
     git push
 }
+
+# Managed toolchains first, as in .zshenv (#2588). A non-login bash reads this guard only.
+for d in "$HOME/.bun/bin" "${ASDF_DATA_DIR:-$HOME/.asdf}/shims"; do
+  [ -d "$d" ] && PATH="$d:$(printf '%s' "$PATH" | tr ':' '\n' | grep -vxF "$d" | paste -sd: -)"
+done
+export PATH

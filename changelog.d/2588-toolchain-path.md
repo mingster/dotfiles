@@ -1,0 +1,2 @@
+- Fleet toolchain check: the host running the check is checked even when the fleet config leaves it out; `--apply` removes Homebrew bun only when `~/.bun/bin/bun` runs; `--drift` reports a `~/.bun/bin` missing from the non-login PATH.
+- Shell profiles put `~/.bun/bin` and the asdf shims ahead of `/usr/bin` for login and non-login zsh, bash, and systemd user units. The system node stays installed.

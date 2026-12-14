@@ -284,6 +284,7 @@ if [ "\${1:-}" = "--version" ]; then
   echo "1.0.0"
   exit 0
 fi
+[ "\$*" = "list --formula bun" ] && exit 1 # no brew bun on these hosts (#2588)
 echo "$cli \$*" >> "$apply_log"
 EOS
   chmod +x "$fake_bin/$cli"
@@ -381,6 +382,7 @@ for cli in brew bun claude agent agy orca curl; do
   cat > "$peer_bin/$cli" <<EOS
 #!/usr/bin/env bash
 [ "\${1:-}" = "--version" ] && { echo "1.0.0"; exit 0; }
+[ "\$*" = "list --formula bun" ] && exit 1 # no brew bun on these hosts (#2588)
 echo "$cli \$*" >> "$peer_log"
 [ "$cli" = curl ] && echo 'echo "bun-install \$*" >> "$peer_log"'
 exit 0
@@ -880,6 +882,9 @@ for spec in "git:git version 2.56.0" "gh:gh version 2.103.3" "jq:jq-1.8.2" "pyth
 done
 cp "$fake_bin/hostname" "$hy/hostname"
 fake_asdf "$hy"
+# No bun formula from brew on this fixture host (#2588): the apply reads it as nothing to remove
+printf '#!/usr/bin/env bash\n[ "$*" = "list --formula bun" ] && exit 1\nif [ "${1:-}" = --version ]; then echo "Homebrew 4.0.0"; exit 0; fi\nexit 0\n' > "$hy/brew"
+chmod +x "$hy/brew"
 cat > "$hy/ps" <<'EOS'
 #!/usr/bin/env bash
 case "$*" in
