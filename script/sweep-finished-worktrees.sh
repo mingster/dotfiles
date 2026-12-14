@@ -92,7 +92,7 @@ sweep_log_removal() { # <path> <branch> <head> <pr_num> <pr_state>
 # may go. Idle terminals in it are listed in $tmp/sweep-close. <path> is canonical, <alt> the spelling Orca reported.
 finished_keep_reason() { # <path> <alt> <orca id>
   local wt=$1 alt=$2 oid=${3:-} gd branch head status_out prs n pr_found ended=0 settled=''
-  sweep_pr=''; sweep_reason=''; sweep_note=''; sweep_leftover=0; : > "$tmp/sweep-close"
+  sweep_pr=''; sweep_reason=''; sweep_note=''; sweep_leftover=0; sweep_archive=0; : > "$tmp/sweep-close"
   if ! GIT_CEILING_DIRECTORIES=$(dirname "$wt") git -C "$wt" rev-parse --git-dir >/dev/null 2>&1; then
     if ! sweep_safe_workspace_dir "$alt" || sweep_is_registered_worktree "$wt"; then
       sweep_reason='unreadable'; return 0
@@ -175,7 +175,10 @@ finished_keep_reason() { # <path> <alt> <orca id>
   esac
   # Unpushed work is named before any idle wait, so it keeps the worktree with its own reason.
   n=$(git -C "$wt" rev-list -n 1 HEAD --not --remotes 2>/dev/null) || { sweep_reason='unpushed check failed'; return 0; }
-  if [ -n "$n" ]; then sweep_reason='commits not on the remote'; return 0; fi
+  if [ -n "$n" ]; then
+    sweep_verifier_archivable "$wt" "$branch" "$pr_found" || { sweep_reason='commits not on the remote'; return 0; }
+    sweep_archive=1
+  fi
   if [ -z "$settled" ]; then
     sweep_reason=$(awk -F '\t' '$1 == "recent" { print "terminal output within 72 hours"; exit }' "$tmp/sweep-terms")
     [ -z "$sweep_reason" ] || return 0
@@ -200,10 +203,46 @@ finished_keep_reason() { # <path> <alt> <orca id>
   esac
   sweep_pr=$pr_found; [ "$pr_found" != none ] || sweep_pr='none ENDED'
   sweep_note=$settled
+  [ "$sweep_archive" -eq 0 ] || sweep_note="$settled; archives local commits first"
   # A process with its cwd, an open file or its command line here. With idle terminals still to close, their shells would
   # count, so the check waits for apply, after the close.
   if [ ! -s "$tmp/sweep-close" ] && in_use "$wt"; then sweep_reason=$busy; return 0; fi
   return 1
+}
+# Archive before removal (#2590): a verify, rebuild or publish worktree whose local-only commits are its last copy, once its
+# dispatch ended over 72 hours ago. True only when every ended dispatch of <path> ended that long ago, its branch or folder
+# names the verifier role, and no PR is open or unknown. Fails closed on any unreadable time.
+sweep_verifier_archivable() { # <path> <branch> <pr result>
+  local wt=$1 branch=$2 pr=$3 ids id ts epoch newest=0 now
+  case "$pr" in open|unavailable) return 1 ;; esac
+  printf '%s\n%s\n' "$branch" "${wt##*/}" | grep -Eq '(^|[-_./])(verify|rebuild|publish)([-_./]|$)' || return 1
+  ids=$(awk -F '\t' -v w="$wt" '$2 == w { print $1 }' "$tmp/sweep-ended-dispatch-paths" | sort -u)
+  [ -n "$ids" ] || return 1
+  for id in $ids; do
+    ts=$(orca_call orchestration worker-show --dispatch "$id" --json --full 2>/dev/null | jq -r '.result.dispatch.completedAt // empty') || return 1
+    epoch=$(printf '%s' "$ts" | perl -MTime::Piece -ne 'chomp; s/\.[0-9]+Z$//; print Time::Piece->strptime($_, "%Y-%m-%dT%H:%M:%S")->epoch' 2>/dev/null) || return 1
+    [ -n "$epoch" ] || return 1
+    [ "$epoch" -le "$newest" ] || newest=$epoch
+  done
+  now=$(date +%s)
+  [ $((now - newest)) -ge $((72 * 3600)) ]
+}
+# Writes the local-only commits of <path> as patches, plus its status and HEAD, into <archive root>/<repo>_<folder>, then
+# checks that every commit made it. Sets sweep_archive_dest. Returns 1 on any failure, so the caller keeps the worktree.
+sweep_archive_commits() { # <path> <archive root>
+  local wt=$1 root_dir=$2 want got repo_dir common
+  common=$(cd "$wt" && cd "$(git rev-parse --git-common-dir 2>/dev/null)" && pwd -P) || return 1
+  repo_dir=$(basename "$(dirname "$common")")
+  sweep_archive_dest=$root_dir/${repo_dir}_${wt##*/}
+  [ ! -e "$sweep_archive_dest" ] || sweep_archive_dest="$sweep_archive_dest-$(date +%Y%m%d%H%M%S)"
+  want=$(git -C "$wt" rev-list --count HEAD --not --remotes 2>/dev/null) || return 1
+  [ "$want" -gt 0 ] 2>/dev/null || return 1
+  mkdir -p "$sweep_archive_dest/patches" || return 1
+  git -C "$wt" format-patch -q -o "$sweep_archive_dest/patches" HEAD --not --remotes >/dev/null 2>&1 || return 1
+  got=$(find "$sweep_archive_dest/patches" -name '*.patch' | wc -l | tr -d ' ')
+  [ "$got" = "$want" ] || return 1
+  git -C "$wt" --no-optional-locks status --porcelain > "$sweep_archive_dest/status.txt" 2>/dev/null || return 1
+  git -C "$wt" rev-parse HEAD > "$sweep_archive_dest/head.txt" 2>/dev/null || return 1
 }
 # Last step before the delete: re-check the tree, write and sync the log line, drop a node_modules link (never what it
 # points to), then remove the worktree with its branch kept. A failed check or log write keeps it.
@@ -213,6 +252,12 @@ guarded_finished_worktree_rm() { # <orca id> <path>
     printf 'Kept finished worktree %s (changed before removal)\n' "$wt"; return 1
   fi
   if in_use "$wt"; then printf 'Kept finished worktree %s (%s)\n' "$wt" "$busy"; return 1; fi
+  if [ "${sweep_archive:-0}" -eq 1 ]; then
+    if ! sweep_archive_commits "$wt" "${WRAP_UP_WT_ARCHIVE_ROOT:-$HOME/.claude/state/wt-archive}"; then
+      printf 'Kept finished worktree %s (archive failed)\n' "$wt"; return 1
+    fi
+    printf 'Archived local commits of %s to %s\n' "$wt" "$sweep_archive_dest"
+  fi
   head=$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null) || head=''
   branch=$(git -C "$wt" symbolic-ref --short -q HEAD 2>/dev/null) || branch=''
   if ! sweep_log_removal "$wt" "${branch:-(detached)}" "$head" "${sweep_pr% *}" "${sweep_pr#* }"; then
@@ -411,11 +456,15 @@ sweep_finished_worktrees() {
   fi
   sweep_collect_git_state "$wt_json"
   # Worktrees an unsettled dispatch names, by its workspace, its worktree id or its terminal's location.
-  if ! jq -r --slurpfile t "$tmp/sweep-terminals" "$(jq_dispatch_ended_def)"'
+  # A dispatch of an unpaired peer seen that way for 7 days is ended, so it pins nothing (#2590, wrap-up's unpaired_expired).
+  : >> "$tmp/unpaired-expired"
+  if ! jq -r --slurpfile t "$tmp/sweep-terminals" --rawfile expired "$tmp/unpaired-expired" "$(jq_dispatch_ended_def)"'
+      def expired_unpaired: (.dispatchId // "") as $d | ($expired | split("\n") | any(. == $d));
       ([$t[0].result.terminals[] | select((.handle // "") != "") | {key: (.handle // ""), value: (.cwd // .worktreePath // "")}] | from_entries) as $cwd
-      | .result.workers[]? | select(ended | not)
+      | .result.workers[]? | select(ended | not) | select(expired_unpaired | not)
       | ('"$(jq_worker_row_path_finish_expr)"'), ($cwd[(.terminal | strings) // ""] // "") | select(. != "")' "$tmp/worker-pages" > "$tmp/sweep-dispatch-raw" 2>/dev/null \
-    || ! jq -r "$(jq_dispatch_ended_def)"'.result.workers[]? | select(ended | not) | (.worktreeId // .projection.worktreeId // empty)' \
+    || ! jq -r --rawfile expired "$tmp/unpaired-expired" "$(jq_dispatch_ended_def)"'def expired_unpaired: (.dispatchId // "") as $d | ($expired | split("\n") | any(. == $d));
+      .result.workers[]? | select(ended | not) | select(expired_unpaired | not) | (.worktreeId // .projection.worktreeId // empty)' \
       "$tmp/worker-pages" > "$tmp/sweep-dispatch-ids" 2>/dev/null; then
     echo 'Finished worktree sweep skipped: cannot read the dispatch list'; fail_item 'finished worktrees' 'dispatch list unreadable; all kept'; return 0
   fi
@@ -429,6 +478,13 @@ sweep_finished_worktrees() {
     echo 'Finished worktree sweep skipped: cannot read the dispatch list'; fail_item 'finished worktrees' 'dispatch list unreadable; all kept'; return 0
   fi
   while IFS= read -r path; do sweep_real "$path"; done < "$tmp/sweep-ended-raw" > "$tmp/sweep-ended-paths"
+  # The same rows as dispatch id and path, so a verifier worktree can be checked against the end time of its own dispatch (#2590).
+  jq -r --slurpfile t "$tmp/sweep-terminals" "$(jq_dispatch_ended_def)"'
+      ([$t[0].result.terminals[] | select((.handle // "") != "") | {key: (.handle // ""), value: (.cwd // .worktreePath // "")}] | from_entries) as $cwd
+      | .result.workers[]? | select(ended) | (.dispatchId // "") as $id
+      | (('"$(jq_worker_row_path_finish_expr)"'), ($cwd[(.terminal | strings) // ""] // "")) | select(. != "") | [$id, .] | @tsv' "$tmp/worker-pages" > "$tmp/sweep-ended-dispatch-raw" 2>/dev/null \
+    || : > "$tmp/sweep-ended-dispatch-raw"
+  while IFS=$'\t' read -r id path; do printf '%s\t%s\n' "$id" "$(sweep_real "$path")"; done < "$tmp/sweep-ended-dispatch-raw" > "$tmp/sweep-ended-dispatch-paths"
   # A row that names its worktree by Orca id only.
   jq -r "$(jq_dispatch_ended_def)"'.result.workers[]? | select(ended) | (.worktreeId // .projection.worktreeId // empty)' \
     "$tmp/worker-pages" > "$tmp/sweep-ended-ids" 2>/dev/null || : > "$tmp/sweep-ended-ids"

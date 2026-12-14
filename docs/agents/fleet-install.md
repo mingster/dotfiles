@@ -284,7 +284,9 @@ A worktree other than the main checkout is removed only when all of these hold:
 - a settled worktree has no idle wait (#2296). Any other worktree waits 72 hours idle: no git change, no file change
   outside `node_modules`, `.next` and `.git`, no terminal output;
 - `git status --porcelain` is empty, untracked files included;
-- it has no commits that are not on the remote;
+- it has no commits that are not on the remote, unless it is a verify, rebuild or publish worktree (by branch or folder name)
+  whose dispatches all ended more than 72 hours ago, with no open PR and a clean tree. Its local commits are archived first
+  (#2590, see the next paragraph);
 - no live worker uses it: no unsettled dispatch for its path or its terminal, no agent in its terminals, no process with its
   current folder or an open file inside it, and no coordinator or own terminal there.
 
@@ -293,6 +295,11 @@ The sweep is skipped, keeping everything, when the Orca terminal list or the dis
 Idle terminals in the worktree close first (for a settled worktree that includes a shell with recent output; an agent, a coordinator or own terminal, and a terminal of unknown age still keep it). When a close fails the worktree is kept. Just before the delete the sweep checks
 again that the tree is clean and nothing uses it. The branch is never deleted. Removal deletes the `node_modules` link
 and never the store entry it points at.
+
+A verifier worktree with local-only commits is archived before its removal (#2590): `git format-patch` writes one patch per
+commit under `<wt-archive>/<repo>_<folder>/patches/`, with `status.txt` and `head.txt` beside them, where `<wt-archive>` is
+`WRAP_UP_WT_ARCHIVE_ROOT` or `~/.claude/state/wt-archive`. The sweep counts the patches against the commits and removes the
+worktree only when they match. Its dispatch end time is `dispatch.completedAt` from `worker-show --full`; a missing time keeps it.
 
 Each removal first appends one line to `worktree-removals.log` in the agent-team state folder, then deletes. A log write
 that fails keeps the worktree. Fields are tab separated: time, path, branch, head sha, PR number, PR state (`none`
@@ -338,6 +345,18 @@ finished worktree sweep use it. A worker has ended when its status is succeeded,
 stopped, or its stage or terminal state is `released`, or its liveness is `exited` or `settled`. Liveness is read from
 `.liveness`, `.projection.liveness` or `.projection.liveness.verdict`. A `sleep` worker has not ended (it may wait for an
 ask reply), but wrap-up still plans its release.
+
+A dispatch of an unpaired peer (worker-show fails with `remote_runtime_unavailable`, `peer_changed` or an unknown environment)
+pins its worktree only until this host has seen it unpaired for 7 days (#2590). Orca cannot show its age here, so the first
+sighting is written to `wrap-up-unpaired-seen` in the state folder on `--apply` (a dry run writes nothing). After 7 days the
+dispatch is left out of the active list and the sweep's dispatch list, and its worktree follows the normal rules.
+
+### Worktree walk cursor (wrap-up, #2590)
+
+When a scheduled round runs out of `WRAP_UP_SCHEDULED_WORKTREE_BUDGET`, the worktree the budget stopped on is saved to
+`wrap-up-worktree-cursor.<repo path with / as _>` in the state folder (on `--apply` only). The next round walks the main
+checkout first, then the others from that worktree, and wraps to the top. A saved path that no longer exists starts from
+the top. A walk that finishes clears the file.
 
 A release counts only when the `worker-release` reply is JSON with `ok: true`, whatever the exit code. Any other reply is a
 failed release: a warning, a failed item, and no count in `workers released=`.
