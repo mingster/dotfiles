@@ -23,10 +23,6 @@ export HOME="$tmp/home"
 export ASDF_DATA_DIR="$_asdf_data"
 mkdir -p "$HOME/.config/fleet-watch" "$HOME/agent-state" "$tmp/bin"
 export PATH="$tmp/bin:$PATH"
-# On a Linux runner the installer manages user units: never reach the real user manager.
-unset XDG_CONFIG_HOME
-printf '#!/bin/sh\nexit 0\n' >"$tmp/bin/systemctl"
-chmod +x "$tmp/bin/systemctl"
 export ORCA_CLI_COMMAND="$tmp/bin/orca"
 export FLEET_AUTOMATIONS_ENV="$HOME/.config/fleet-watch/automations.env"
 export DOTFILES_DIR="$root"
@@ -526,7 +522,6 @@ cp "$script" "$fake_wt/install-fleet-automations.sh"
 cp "$root/script/lib/automation-path.sh" "$fake_wt/lib/automation-path.sh"
 cp "$root/script/lib/app-path.sh" "$fake_wt/lib/app-path.sh"
 touch "$HOME/dotfiles/script/fleet-watch.py"
-cp -R "$root/systemd" "$HOME/dotfiles/systemd"
 canonical_home_dotfiles=$(cd "$HOME/dotfiles" && pwd -P)
 unset DOTFILES_DIR
 rm -f "$FLEET_AUTOMATIONS_ENV" "$FAKE_ORCA_STORE"
@@ -606,10 +601,10 @@ check 'status names the unmanaged unit' grep -qx "$weekly.timer: unmanaged" <<<"
 linux_install --uninstall >/dev/null
 check 'uninstall keeps the unmanaged unit and removes ours' test -f "$units/$weekly.timer" -a ! -e "$units/$daily.timer"
 rm -rf "$units"
-printf '#!/bin/sh\nexit 1\n' >"$tmp/linux-bin/systemctl"
+printf '#!/bin/sh\ncase "$*" in *daily-disk-round*) exit 1 ;; esac\n' >"$tmp/linux-bin/systemctl"
 fail_rc=0
 fail_out=$(linux_install --install) || fail_rc=$?
-check 'a failing systemctl fails the install and claims nothing' bash -c '[ "$1" -ne 0 ] && ! grep -q "$3.timer installed" <<<"$2"' _ "$fail_rc" "$fail_out" "$daily"
+check 'a failing systemctl fails that timer only and claims nothing for it' bash -c '[ "$1" -ne 0 ] && grep -q "failed to install $3.timer" <<<"$2" && ! grep -q "$3.timer installed" <<<"$2" && grep -q "$4.timer installed" <<<"$2"' _ "$fail_rc" "$fail_out" "$daily" "$weekly"
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

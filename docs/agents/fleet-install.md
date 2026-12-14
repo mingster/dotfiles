@@ -172,7 +172,7 @@ delete is written first to `~/agent-state/branch-prune/<date>.log`. Preview with
 
 ## Disk timers on Linux
 
-On every Linux host, `install-fleet-automations.sh --install` manages two user timers from the `systemd/` folder:
+On Linux with no Orca, `install-fleet-automations.sh --install` manages two user timers from the `systemd/` folder:
 
 - `dotfiles-weekly-cache-clean.timer` triggers daily and runs `script/weekly-cache-clean.sh --apply`, whose own stamps
   keep each part weekly.

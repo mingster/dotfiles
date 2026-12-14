@@ -3,7 +3,7 @@
 # board-sweep (hourly), sync drift (daily), team-audit-weekly and weekly-update (Monday). wrap-up-daily is enabled on every Orca host;
 # the rest are enabled only on the coordinator in agent-state/coordinator.conf. The old 10 minute wrap-up-scheduled
 # round is no longer installed, and --install removes it from a host that still has it (owner decision 2026-11-23, #1533).
-# On Linux it also manages the dotfiles-weekly-cache-clean and dotfiles-linux-daily-disk-round systemd user timers.
+# On Linux with no Orca it also manages the dotfiles-weekly-cache-clean and dotfiles-linux-daily-disk-round systemd user timers.
 # Private paths: env vars or ~/.config/fleet-watch/automations.env (no secrets in this repo).
 #
 # Usage: install-fleet-automations.sh --status
@@ -570,4 +570,3 @@ case "$action" in
     if automation_by_name wrap-up-scheduled >/dev/null 2>&1; then remove_by_name wrap-up-scheduled; fi
     ;;
 esac
-linux_disk_timers || exit 1
