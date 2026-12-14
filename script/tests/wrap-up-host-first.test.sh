@@ -85,6 +85,18 @@ printf '#!/usr/bin/env bash\nexit 1\n' > "$tmp/bad.sh"; chmod +x "$tmp/bad.sh"
 WRAP_UP_SCHEDULED_WRAP_UP="$tmp/bad.sh" daily; wait_weekly || true
 check 'a timed out run is reported as failed with no size' grep -q 'round failed: weekly=failed:-; ' <<< "$(summary)"
 
+# A save that fails must not leave the older outcome for the next round.
+printf 'ran 9.0G 2026-01-01T00:00:00+0000\n' > "$state"
+mkdir -p "$tmp/badmv"
+printf '#!/usr/bin/env bash\ncase "${@: -1}" in */weekly-cache-clean.last) exit 1 ;; esac\nexec %q "$@"\n' "$(command -v mv)" > "$tmp/badmv/mv"
+chmod +x "$tmp/badmv/mv"
+PATH="$tmp/badmv:$PATH" daily
+for _ in $(seq 1 100); do grep -Fq "] weekly-cache-clean: ran," "$tmp/round.log" && break; sleep 0.1; done
+check 'a failed save is logged' grep -Fq 'weekly-cache-clean: cannot save the outcome' "$tmp/round.log"
+check 'a failed save leaves no temp file' bash -c '! ls "$1".* >/dev/null 2>&1' _ "$state"
+daily; wait_weekly || true
+check 'after a failed save the next round reads weekly=unknown' grep -q 'weekly=unknown' <<< "$(summary)"
+
 # A dry run reads the outcome and leaves it alone.
 printf 'ran 9.0G 2026-01-01T00:00:00+0000\n' > "$state"
 daily --dry-run

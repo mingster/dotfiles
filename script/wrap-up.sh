@@ -453,7 +453,12 @@ scheduled_round() {
       case "$last" in "weekly-cache-clean: ran,"*) status=ran ;; "weekly-cache-clean: partial,"*) status=partial ;; esac
       [ "$rc" -eq 0 ] || status=failed
       freed=$(printf "%s\n" "$last" | sed -n "s/.*freed \([0-9][0-9]*\.[0-9]G\).*/\1/p")
-      printf "%s %s %s\n" "$status" "${freed:--}" "$(date +%Y-%m-%dT%H:%M:%S%z)" > "$7.$$" && mv -f "$7.$$" "$7"
+      # A failed save drops the older outcome, so the next round says unknown and never repeats a stale one.
+      if ! { printf "%s %s %s\n" "$status" "${freed:--}" "$(date +%Y-%m-%dT%H:%M:%S%z)" > "$7.$$" && mv -f "$7.$$" "$7"; }; then
+        rm -f "$7.$$"
+        rm -f "$7" || : > "$7"
+        printf "%s %s [%s] weekly-cache-clean: cannot save the outcome to %s\n" "$(date +%Y-%m-%dT%H:%M:%S%z)" "$4" "$5" "$7" >> "$6"
+      fi
       printf "%s %s [%s] %s\n" "$(date +%Y-%m-%dT%H:%M:%S%z)" "$4" "$5" "$last" >> "$6"
     ' _ "${WRAP_UP_WEEKLY_CLEAN_LIMIT:-1800}" "${WRAP_UP_WEEKLY_CLEAN:-$here/weekly-cache-clean.sh}" "$detail_file" \
       "$round_name" "$$" "$log_file" "$weekly_state" </dev/null >/dev/null 2>&1
