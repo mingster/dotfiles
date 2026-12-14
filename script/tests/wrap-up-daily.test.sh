@@ -257,7 +257,7 @@ check 'the daily round does not use the scheduled lock or log' bash -c '! test -
 rm -f "$tmp/tools.log"
 rc=0; FAKE_BREW_RC=3 WRAP_UP_SCHEDULED_ROUND_LIMIT=130 bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1 || rc=$?
 check 'a failed round ends non-zero, so the automation end phase shows it (#1726)' test "$rc" -ne 0
-check 'a failing cleaner fails the round' grep -Fq 'round failed: brew cleanup -s exit 3' "$tmp/round.log"
+check 'a failing cleaner fails the round' grep -Eq 'round failed: weekly=[^ ]+; brew cleanup -s exit 3' "$tmp/round.log"
 check 'the failure streak survives it' test "$(cat "$tmp/state/wrap-up-daily.failures" 2>/dev/null)" = 1
 check 'bun still runs after a quick brew with little budget left' tool_called 'bun pm cache rm'
 FAKE_BREW_RC=3 bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1 || true

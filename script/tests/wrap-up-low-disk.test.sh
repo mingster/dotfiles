@@ -106,7 +106,7 @@ FAKE_DF_FAIL=1 round
 check 'quiet when df cannot be read' log_lacks LOW_DISK
 printf '#!/usr/bin/env bash\nexit 1\n' > "$tmp/failing-child"
 FAKE_FREE_KB=$(gb 56) WRAP_UP_SCHEDULED_WRAP_UP="$tmp/failing-child" round
-check 'a failed round warns too' log_has "round failed: LOW_DISK host=$host free_gb=56 threshold_gb=100; repo"
+check 'a failed round warns too' grep -Eq "round failed: LOW_DISK host=$host free_gb=56 threshold_gb=100; weekly=[^ ]+; repo" "$tmp/round.log"
 
 # A scheduled child's optional step never gets time past the repo deadline.
 eval "$(sed -n '/^begin_optional()/,/^}/p' "$root/script/wrap-up.sh")"
