@@ -1,0 +1,11 @@
+# Managed by dotfiles (script/install-fleet-automations.sh). Edits here are overwritten.
+[Unit]
+Description=Dotfiles weekly cache clean
+
+[Timer]
+# Runs daily on purpose: the script keeps a 7 day stamp per part, so a weekly trigger could land just short of it.
+OnCalendar=*-*-* 05:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

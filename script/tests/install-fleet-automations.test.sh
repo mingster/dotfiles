@@ -23,6 +23,10 @@ export HOME="$tmp/home"
 export ASDF_DATA_DIR="$_asdf_data"
 mkdir -p "$HOME/.config/fleet-watch" "$HOME/agent-state" "$tmp/bin"
 export PATH="$tmp/bin:$PATH"
+# On a Linux runner the installer manages user units: never reach the real user manager.
+unset XDG_CONFIG_HOME
+printf '#!/bin/sh\nexit 0\n' >"$tmp/bin/systemctl"
+chmod +x "$tmp/bin/systemctl"
 export ORCA_CLI_COMMAND="$tmp/bin/orca"
 export FLEET_AUTOMATIONS_ENV="$HOME/.config/fleet-watch/automations.env"
 export DOTFILES_DIR="$root"
@@ -522,6 +526,7 @@ cp "$script" "$fake_wt/install-fleet-automations.sh"
 cp "$root/script/lib/automation-path.sh" "$fake_wt/lib/automation-path.sh"
 cp "$root/script/lib/app-path.sh" "$fake_wt/lib/app-path.sh"
 touch "$HOME/dotfiles/script/fleet-watch.py"
+cp -R "$root/systemd" "$HOME/dotfiles/systemd"
 canonical_home_dotfiles=$(cd "$HOME/dotfiles" && pwd -P)
 unset DOTFILES_DIR
 rm -f "$FLEET_AUTOMATIONS_ENV" "$FAKE_ORCA_STORE"
@@ -569,6 +574,42 @@ check 'linux install writes a daily timer' grep -q '^OnCalendar=' "$units/dotfil
 check 'linux install enables the timer' grep -q -- '--user enable --now dotfiles-prune-merged.timer' "$tmp/systemctl.log"
 linux_install --uninstall >/dev/null
 check 'linux uninstall removes the timer files' test ! -e "$units/dotfiles-prune-merged.timer" -a ! -e "$units/dotfiles-prune-merged.service"
+
+# #2591: managed disk timers.
+weekly=dotfiles-weekly-cache-clean
+daily=dotfiles-linux-daily-disk-round
+rm -rf "$units"; mkdir -p "$units"
+check 'linux status reports both timers missing' bash -c 'grep -qx "$2.timer: missing" <<<"$1" && grep -qx "$3.timer: missing" <<<"$1"' _ "$(linux_install --status)" "$weekly" "$daily"
+dry_out=$(linux_install --dry-run --install)
+check 'linux dry run names both disk timers and writes nothing' bash -c 'grep -q "would install $2.timer" <<<"$1" && grep -q "would install $3.timer" <<<"$1" && [ -z "$(ls -A "$4")" ]' _ "$dry_out" "$weekly" "$daily" "$units"
+# A hand installed weekly unit: no marker, but it runs the same script.
+printf '[Service]\nExecStart=%%h/dotfiles/script/weekly-cache-clean.sh --apply\n' >"$units/$weekly.service"
+printf '[Timer]\nOnCalendar=weekly\n' >"$units/$weekly.timer"
+linux_install --install >/dev/null
+check 'hand installed weekly unit is replaced by the rendered one' grep -qx "ExecStart=/usr/bin/env bash $root/script/weekly-cache-clean.sh --apply" "$units/$weekly.service"
+check 'daily round service applies' grep -qx "ExecStart=/usr/bin/env bash $root/script/linux-daily-disk-round.sh --apply" "$units/$daily.service"
+check 'no placeholder is left' bash -c '! grep -rq "@DOTFILES_DIR@" "$1"' _ "$units"
+before=$(cat "$units/$weekly".* "$units/$daily".*)
+linux_install --install >/dev/null
+check 'second install renders the same units' test "$before" = "$(cat "$units/$weekly".* "$units/$daily".*)"
+check 'no duplicate disk units' test "$(find "$units" -name '*disk*' -o -name '*cache-clean*' | wc -l | tr -d ' ')" = 4
+check 'linux status reports both timers installed' bash -c 'grep -qx "$2.timer: installed" <<<"$1" && grep -qx "$3.timer: installed" <<<"$1"' _ "$(linux_install --status)" "$weekly" "$daily"
+echo '# drift' >>"$units/$daily.timer"
+check 'linux status reports an outdated unit' grep -qx "$daily.timer: outdated" <<<"$(linux_install --status)"
+printf '[Service]\nExecStart=/usr/bin/true\n' >"$units/$weekly.service"
+printf '[Timer]\nOnCalendar=weekly\n' >"$units/$weekly.timer"
+refuse_rc=0
+refuse_out=$(linux_install --install) || refuse_rc=$?
+check 'unmanaged unit is refused with a failure' bash -c '[ "$1" -ne 0 ] && grep -q "refused $3" <<<"$2"' _ "$refuse_rc" "$refuse_out" "$weekly"
+check 'unmanaged unit is left as it was' grep -qx 'ExecStart=/usr/bin/true' "$units/$weekly.service"
+check 'status names the unmanaged unit' grep -qx "$weekly.timer: unmanaged" <<<"$(linux_install --status)"
+linux_install --uninstall >/dev/null
+check 'uninstall keeps the unmanaged unit and removes ours' test -f "$units/$weekly.timer" -a ! -e "$units/$daily.timer"
+rm -rf "$units"
+printf '#!/bin/sh\nexit 1\n' >"$tmp/linux-bin/systemctl"
+fail_rc=0
+fail_out=$(linux_install --install) || fail_rc=$?
+check 'a failing systemctl fails the install and claims nothing' bash -c '[ "$1" -ne 0 ] && ! grep -q "$3.timer installed" <<<"$2"' _ "$fail_rc" "$fail_out" "$daily"
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

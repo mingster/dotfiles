@@ -29,7 +29,7 @@ simple() {
         exfat-fuse libreoffice udiskie mpv xsecurelock psmisc brightnessctl \
         zram-tools
 
-    sudo apt install -y git ufw rsync unzip curl wget wput postgresql-client
+    sudo apt install -y git ufw rsync unzip curl wget wput postgresql-client lsof
     sudo apt install -y kdiff3 zsh tmux lf kitty fastfetch fzf
     sudo apt install -y chromium-browser
 

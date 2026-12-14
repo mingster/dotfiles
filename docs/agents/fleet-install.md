@@ -170,6 +170,19 @@ whose tip is in `origin/main` or is the head of a merged PR. It removes no workt
 delete is written first to `~/agent-state/branch-prune/<date>.log`. Preview with no argument. Log:
 `~/.orca/logs/prune-merged-branches.log`.
 
+## Disk timers on Linux
+
+On every Linux host, `install-fleet-automations.sh --install` manages two user timers from the `systemd/` folder:
+
+- `dotfiles-weekly-cache-clean.timer` triggers daily and runs `script/weekly-cache-clean.sh --apply`, whose own stamps
+  keep each part weekly.
+- `dotfiles-linux-daily-disk-round.timer` (daily) runs `script/linux-daily-disk-round.sh --apply`: it rotates and prunes
+  `~/.orca/logs`, prunes the node-modules-store, removes `~/.bun-*` copies untouched for 7 days (only when
+  `~/.bun/bin/bun --version` works), vacuums the user journal to 500M and prints a `LOW_DISK` line under 100 GB free.
+
+A hand installed unit that runs the same script is replaced. Any other unit with the same name is refused and left.
+`--status` reports each timer. Preview the round by running its script with no argument.
+
 ## Agent CLI versions
 
 `script/install-agent-clis.sh` installs a missing `claude`, `agy`, `grok` or `copilot`, then aligns versions to
