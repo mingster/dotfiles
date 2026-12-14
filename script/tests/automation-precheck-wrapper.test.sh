@@ -73,6 +73,11 @@ check 'a later weekly cleanup line leaves the round failed summary' grep -q 'sum
 check 'a later weekly cleanup line leaves the FAILED result line' grep -q '^FAILED wrap-up-daily: round failed: brew cleanup -s exit 1' "$tmp/out"
 check 'a failed round with a later weekly cleanup line exits 2' test "$rc" -eq 2
 
+# #2589: the weekly outcome on the round line reaches the result line Orca records.
+: >"$log"
+bash "$wrapper" wrap-up-daily "$log" -- bash -c "$(day_lines 'round ok: LOW_DISK host=h free_gb=56 threshold_gb=100 weekly=ran:2.5G repos=2 seconds=40')" >"$tmp/out" 2>/dev/null
+check 'the weekly outcome is in the result line' grep -q '^ok wrap-up-daily: round ok: .*weekly=ran:2\.5G ' "$tmp/out"
+
 # TERM: wrapper writes exactly one phase=end line with exit=143 and stops the child process group.
 # An earlier round's "round ok" line must not become the killed run's summary.
 : >"$log"

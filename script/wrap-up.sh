@@ -310,6 +310,13 @@ daily_extras() {
   fi
   [ -z "$fail" ] || { extras_fail=$fail; return 1; }
 }
+# The weekly cache cleanup's last outcome (#2589): "<status> <freed> <time>" in $round_state/weekly-cache-clean.last.
+# <state file>: prints <status>:<freed>, or unknown for a missing or corrupt file.
+weekly_last() {
+  local line='' re='^(ran|partial|failed) ([0-9]+[.][0-9]G|-) [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}[+-][0-9]{4}$'
+  if [ -f "$1" ]; then IFS= read -r line 2>/dev/null < "$1"; fi
+  if [[ $line =~ $re ]]; then printf '%s:%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"; else printf 'unknown'; fi
+}
 scheduled_round() {
   set +e
   unset ORCA_CLI_COMMAND WRAP_UP_FLEET_CONFIG
@@ -418,11 +425,50 @@ scheduled_round() {
   # Per repo, each with its own budget, while keeping the multi-repo round inside WRAP_UP_PRECHECK_TIMEOUT.
   child_mode=--apply
   [ "${scheduled_dry:-0}" = 1 ] && child_mode=--dry-run
+  # Host-wide disk steps run before the repo children (#2589), so a slow repo never leaves them without round budget.
+  # The node prune needs every repo first. Their own cap leaves the rest of the round to the repos.
+  local free_note='' weekly_note='' weekly_state="$round_state/weekly-cache-clean.last" host_left
+  while IFS= read -r repo_path; do
+    { [ -n "$repo_path" ] && [ -f "$repo_path/.agents/head-checks.conf" ]; } || continue
+    daily_repos+=("$repo_path")
+  done < <(printf '%s' "$list_json" | jq -r '.result.repos[] | select(.kind == "git") | .path')
+  if [ "$round_kind" = daily ]; then
+    host_left=$((round_limit-(SECONDS-started)))
+    [ "$host_left" -le "${WRAP_UP_DAILY_HOST_BUDGET:-300}" ] || host_left=${WRAP_UP_DAILY_HOST_BUDGET:-300}
+    daily_extras "$host_left" "$detail_file" || fails="${fails:+$fails; }$extras_fail"
+    # Read before this round's cleanup starts: it is the outcome of the last one.
+    weekly_note="weekly=$(weekly_last "$weekly_state")"
+  fi
+  # Weekly cache cleanup (#2219). An apply takes minutes, more than the round has left, so it runs in its own session with its
+  # own limit and writes its own result line. Its output leaves the round's pipes, or the caller would wait for it.
+  if [ "$round_kind" = daily ] && [ "$child_mode" = --apply ]; then
+    export -f run_limited
+    perl -MPOSIX=setsid -e 'exit 0 if fork; setsid(); exec @ARGV' bash -c '
+      out=$(run_limited "$1" bash "$2" --apply 2>&1); rc=$?
+      printf "%s\n" "$out" >> "$3"
+      [ "$rc" -ne 124 ] || { out="weekly-cache-clean: failed, timed out after $1s"; printf "%s\n" "$out" >> "$3"; }
+      last=$(printf "%s\n" "$out" | tail -n 1)
+      # The outcome the next round reports (#2589). Written aside and moved, so a reader never sees half a line.
+      status=failed
+      case "$last" in "weekly-cache-clean: ran,"*) status=ran ;; "weekly-cache-clean: partial,"*) status=partial ;; esac
+      [ "$rc" -eq 0 ] || status=failed
+      freed=$(printf "%s\n" "$last" | sed -n "s/.*freed \([0-9][0-9]*\.[0-9]G\).*/\1/p")
+      printf "%s %s %s\n" "$status" "${freed:--}" "$(date +%Y-%m-%dT%H:%M:%S%z)" > "$7.$$" && mv -f "$7.$$" "$7"
+      printf "%s %s [%s] %s\n" "$(date +%Y-%m-%dT%H:%M:%S%z)" "$4" "$5" "$last" >> "$6"
+    ' _ "${WRAP_UP_WEEKLY_CLEAN_LIMIT:-1800}" "${WRAP_UP_WEEKLY_CLEAN:-$here/weekly-cache-clean.sh}" "$detail_file" \
+      "$round_name" "$$" "$log_file" "$weekly_state" </dev/null >/dev/null 2>&1
+  elif [ "$round_kind" = daily ]; then # a dry run waits for its listing; out of time is not a failure
+    local weekly weekly_rc t=$((round_limit-(SECONDS-started)))
+    weekly=$(run_limited "$((t < 10 ? 10 : t > 120 ? 120 : t))" bash "${WRAP_UP_WEEKLY_CLEAN:-$here/weekly-cache-clean.sh}" "$child_mode" 2>&1); weekly_rc=$?
+    printf '%s\n' "$weekly" >> "$detail_file"
+    [ "$weekly_rc" -ne 124 ] || { weekly='weekly-cache-clean: timed out, retried next run'; weekly_rc=0; round_defer weekly-cache-clean 'timed out'; }
+    [ "$weekly_rc" -eq 0 ] || fails="${fails:+$fails; }weekly-cache-clean exit $weekly_rc"
+    round_log "${weekly##*$'\n'}"
+  fi
   host_wide_done=
   while IFS= read -r repo_path; do
     [ -n "$repo_path" ] || continue
     [ -f "$repo_path/.agents/head-checks.conf" ] || continue
-    daily_repos+=("$repo_path")
     left=$((round_limit-(SECONDS-started)))
     if [ "$left" -le 0 ]; then
       printf '%s skip repo %s (round budget %ss spent)\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$repo_path" "$round_limit" >> "$detail_file"
@@ -470,31 +516,7 @@ scheduled_round() {
     [ "$code" -eq 0 ] || fails="${fails:+$fails; }repo $repo_path exit $code"
   done < <(printf '%s' "$list_json" | jq -r '.result.repos[] | select(.kind == "git") | .path')
 
-  # The daily extras come first, so a failing cleaner still counts toward the failure streak below.
-  local free_note=''
-  if [ "$round_kind" = daily ]; then
-    daily_extras "$((round_limit-(SECONDS-started)))" "$detail_file" || fails="${fails:+$fails; }$extras_fail"
-    free_note=" $extras_note $(disk_note "$free_before" "$(free_kb)")"
-  fi
-  # Weekly cache cleanup (#2219). An apply takes minutes, more than the round has left, so it runs in its own session with its
-  # own limit and writes its own result line. Its output leaves the round's pipes, or the caller would wait for it.
-  if [ "$round_kind" = daily ] && [ "$child_mode" = --apply ]; then
-    export -f run_limited
-    perl -MPOSIX=setsid -e 'exit 0 if fork; setsid(); exec @ARGV' bash -c '
-      out=$(run_limited "$1" bash "$2" --apply 2>&1); rc=$?
-      printf "%s\n" "$out" >> "$3"
-      [ "$rc" -ne 124 ] || { out="weekly-cache-clean: failed, timed out after $1s"; printf "%s\n" "$out" >> "$3"; }
-      printf "%s %s [%s] %s\n" "$(date +%Y-%m-%dT%H:%M:%S%z)" "$4" "$5" "$(printf "%s\n" "$out" | tail -n 1)" >> "$6"
-    ' _ "${WRAP_UP_WEEKLY_CLEAN_LIMIT:-1800}" "${WRAP_UP_WEEKLY_CLEAN:-$here/weekly-cache-clean.sh}" "$detail_file" \
-      "$round_name" "$$" "$log_file" </dev/null >/dev/null 2>&1
-  elif [ "$round_kind" = daily ]; then # a dry run waits for its listing; out of time is not a failure
-    local weekly weekly_rc t=$((round_limit-(SECONDS-started)))
-    weekly=$(run_limited "$((t < 10 ? 10 : t > 120 ? 120 : t))" bash "${WRAP_UP_WEEKLY_CLEAN:-$here/weekly-cache-clean.sh}" "$child_mode" 2>&1); weekly_rc=$?
-    printf '%s\n' "$weekly" >> "$detail_file"
-    [ "$weekly_rc" -ne 124 ] || { weekly='weekly-cache-clean: timed out, retried next run'; weekly_rc=0; round_defer weekly-cache-clean 'timed out'; }
-    [ "$weekly_rc" -eq 0 ] || fails="${fails:+$fails; }weekly-cache-clean exit $weekly_rc"
-    round_log "${weekly##*$'\n'}"
-  fi
+  [ "$round_kind" != daily ] || free_note=" $extras_note $(disk_note "$free_before" "$(free_kb)")"
   [ -n "$fails" ] || guarded_round_rm f "$streak"
   # Board cards move to Done here, not in fleet-watch: that pass is frozen and only alerts, and this
   # round is already the one that reads workspaceStatus. Only the coordinator runs it, after cleanup,
@@ -534,8 +556,8 @@ scheduled_round() {
   local deferred; deferred=$(deferred_note "$round_deferred")
   # The count goes early and the items last: the automation summary keeps only the first 240 characters.
   local d_count=${deferred%% *} d_items=''; [ -z "$deferred" ] || d_items=" ${deferred#* }"
-  if [ -n "$fails" ]; then round_failed "${low:+$low; }${fails}${d_count:+; $d_count}${skipped:+; skipped=$skipped}$d_items"; exit "$fail_exit"; fi
-  round_log "round ok: ${low:+$low }repos=$count seconds=$((SECONDS-started))${d_count:+ $d_count}${skipped:+ skipped=$skipped}$free_note$board_note$d_items"
+  if [ -n "$fails" ]; then round_failed "${low:+$low; }${weekly_note:+$weekly_note; }${fails}${d_count:+; $d_count}${skipped:+; skipped=$skipped}$d_items"; exit "$fail_exit"; fi
+  round_log "round ok: ${low:+$low }repos=$count seconds=$((SECONDS-started))${weekly_note:+ $weekly_note}${d_count:+ $d_count}${skipped:+ skipped=$skipped}$free_note$board_note$d_items"
   exit 0
 }
 # The short host name. hostname is missing on some Linux hosts, so fall back to uname -n (#1923).
