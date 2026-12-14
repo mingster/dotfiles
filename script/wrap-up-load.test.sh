@@ -50,6 +50,8 @@ round() {
 count() { grep -c -- "$2" "$tmp/$1/round.log" || true; }
 prio_lines() { wc -l < "$tmp/$1/prio.log" | tr -d ' '; }
 
+# The low-priority call differs by OS: taskpolicy -b on macOS, ionice -c 3 on Linux.
+case "$(/usr/bin/uname -s)" in Darwin) io_re='^taskpolicy -b -p ' ;; *) io_re='^ionice -c 3 -p ' ;; esac
 HEALTHY_KB=629145600   # 600 GB free
 LOW_KB=52428800        # 50 GB free, under the 100 GB default
 
@@ -64,8 +66,8 @@ else bad "1st high-load round: $(cat "$tmp/a/round.log")"; fi
 round a 7.5 "$HEALTHY_KB"
 if [ "$(count a 'skip: LOAD_SKIP')" -eq 1 ] && grep -q 'low priority (load 7.5 high, skip streak 1)' "$tmp/a/round.log" \
   && grep -q 'round ok' "$tmp/a/round.log" && grep -q '^renice -n 19 -p ' "$tmp/a/prio.log" \
-  && grep -q '^taskpolicy -b -p ' "$tmp/a/prio.log" && [ ! -e "$tmp/a/state/wrap-up-scheduled.load-skips" ]; then
-  ok "2nd high-load round runs at low priority (renice 19, taskpolicy -b) and clears the streak"
+  && grep -q "$io_re" "$tmp/a/prio.log" && [ ! -e "$tmp/a/state/wrap-up-scheduled.load-skips" ]; then
+  ok "2nd high-load round runs at low priority and clears the streak"
 else bad "2nd high-load round: $(cat "$tmp/a/round.log") / $(cat "$tmp/a/prio.log")"; fi
 
 # 3. The streak is clear, so a high-load round after a completed round skips again.
@@ -83,7 +85,7 @@ else bad "LOW_DISK high load: $(cat "$tmp/c/round.log")"; fi
 
 # 5. LOW_DISK at low load: still low priority, with the LOW_DISK reason.
 round c2 1 "$LOW_KB"
-if grep -q 'low priority (LOW_DISK free_gb=50)' "$tmp/c2/round.log" && grep -q '^taskpolicy -b -p ' "$tmp/c2/prio.log"; then
+if grep -q 'low priority (LOW_DISK free_gb=50)' "$tmp/c2/round.log" && grep -q "$io_re" "$tmp/c2/prio.log"; then
   ok "LOW_DISK at low load runs at low priority"
 else bad "LOW_DISK low load: $(cat "$tmp/c2/round.log")"; fi
 
