@@ -28,6 +28,13 @@ host has drift data, beside the tool version lines (#2221):
   Orca workspace repo.
 - `first node on PATH is not from asdf`: shown only when asdf has a node installed, so host D (no asdf node) stays quiet.
 - `bun is installed by brew`.
+- `~/.bun/bin is not on the PATH of a non-login shell`: the managed bun is installed but a non-login shell does not reach it.
+
+The check covers the host that runs it, even when the fleet config leaves that host out. `--apply` removes Homebrew bun
+(`brew uninstall bun`, never `--force`) only when `~/.bun/bin/bun --version` runs. A missing or broken managed bun keeps
+brew bun and fails the run. The managed PATH order (`~/.bun/bin`, then the asdf shims, ahead of `/usr/bin`) comes from
+`.zshenv`, `.zprofile`, `.config/bash/bashrc_additions` and `.config/environment.d/10-toolchain-path.conf`. The system
+package manager node stays installed; asdf's node only shadows it on PATH.
 - `node_modules <total>G (store <size>G, <n> entries no worktree uses), free disk <free>G`: the total is the store plus
   real `node_modules` folders. A store clone (it carries the `.node-modules-store-key` stamp) or a link into the store
   counts once, as its entry.
