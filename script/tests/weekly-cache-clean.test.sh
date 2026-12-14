@@ -44,7 +44,14 @@ case "$*" in
   'simctl delete '*|'simctl erase '*) exit "${FAKE_DELETE_RC:-0}" ;;
 esac
 EOF
+cat > "$tmp/bin/df" <<'EOF'
+#!/usr/bin/env bash
+# FAKE_DF_KB: the free space the script reads. Unset passes through to the real df.
+[ -z "${FAKE_DF_KB:-}" ] || { echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'; echo "fake 1 1 $FAKE_DF_KB 1% /"; exit 0; }
+exec /bin/df "$@"
+EOF
 chmod +x "$tmp/bin"/*
+export FAKE_DF_KB=$((500 * 1048576)) # 500 GB free: the default tests are not LOW_DISK (the host itself may be)
 export FAKE_XCRUN_LOG="$tmp/xcrun.log" FAKE_SIMS_FILE="$tmp/sims.json" FAKE_TYPES_FILE="$tmp/types.json"
 echo '{"devices":{}}' > "$FAKE_SIMS_FILE"
 echo '{"devicetypes":[]}' > "$FAKE_TYPES_FILE"
@@ -55,7 +62,6 @@ setup() { # fresh HOME: npm caches, one project using chromium 1255, chromium 12
   rm -rf "$tmp/home" "$tmp/repo"; : > "$tmp/npm.log"; : > "$tmp/ps"
   export HOME="$tmp/home" WRAP_UP_STATE_DIR="$tmp/home/state"
   case "$(uname -s)" in Darwin) pw="$HOME/Library/Caches/ms-playwright" ;; *) pw="$HOME/.cache/ms-playwright" ;; esac
-  stamp="$WRAP_UP_STATE_DIR/weekly-cache-clean.stamp"
   mkdir -p "$WRAP_UP_STATE_DIR" "$HOME/.npm/_npx/abc" "$HOME/.npm/_cacache" "$tmp/repo/web/node_modules/playwright-core"
   local d
   for d in chromium-1200 chromium-1255 chromium_headless_shell-1200 chromium_headless_shell-1255 webkit_mac14_arm64_special-2251 \
@@ -68,10 +74,14 @@ setup() { # fresh HOME: npm caches, one project using chromium 1255, chromium 12
 EOF
   printf '{"result":{"repos":[{"kind":"git","path":"%s"}]}}\n' "$tmp/repo" > "$tmp/repos.json"
 }
-age_stamp() { echo $(($(date +%s) - $1 * 86400)) > "$stamp"; }
+# One stamp per weekly part (#2583 D). fresh_stamp: every part is stamped now. old_stamp: at least one part is not.
+parts="npm playwright bun caches yay xcode simulators" # tmp has its own stamp, checked where its tests need it
+stamp_file() { echo "$WRAP_UP_STATE_DIR/weekly-cache-clean-$1.stamp"; }
+age_stamp() { local p; for p in $parts; do echo $(($(date +%s) - $1 * 86400)) > "$(stamp_file "$p")"; done; }
+part_fresh() { [ -f "$(stamp_file "$1")" ] && [ $(($(date +%s) - $(cat "$(stamp_file "$1")"))) -lt 600 ]; }
+fresh_stamp() { local p; for p in $parts; do part_fresh "$p" || return 1; done; }
+old_stamp() { local p; for p in $parts; do part_fresh "$p" || return 0; done; return 1; }
 clean() { rc=0; bash "$script" "${@:---apply}" > "$tmp/output" 2>&1 || rc=$?; }
-fresh_stamp() { [ $(($(date +%s) - $(cat "$stamp"))) -lt 600 ]; }
-old_stamp() { [ $(($(date +%s) - $(cat "$stamp"))) -gt 600 ]; }
 
 setup; age_stamp 8
 dd if=/dev/zero of="$pw/chromium-1200/blob" bs=1048576 count=120 2>/dev/null
@@ -92,7 +102,7 @@ check 'unused firefox removed' test ! -e "$pw/firefox-1000"
 check 'non browser folders stay' test -d "$pw/ffmpeg-1000" -a -d "$pw/mcp-chrome-abc" -a -d "$pw/b" -a -d "$pw/.links"
 
 setup; age_stamp 2; clean
-check 'C2 says not due' has 'weekly-cache-clean: not due'
+check 'C2 says not due' has 'npm: not due'
 check 'C2 npm not run' test ! -s "$tmp/npm.log"
 check 'C2 _npx stays' test -d "$HOME/.npm/_npx/abc"
 check 'C2 browsers stay' test -d "$pw/chromium-1200"
@@ -202,7 +212,7 @@ check 'no argument previews and removes nothing' test -d "$pw/chromium-1200" -a 
 mkdir -p "$tmp/noorca"
 for t in npm ps uname xcrun; do cp "$tmp/bin/$t" "$tmp/noorca/$t"; done
 ln -sf "$(command -v jq)" "$tmp/noorca/jq"
-noorca() { rc=0; env -u AGENT_STATE_DIR FLEET_ORCA_APP_BIN="${APP_BIN:-$tmp/no-app}" PATH="$tmp/noorca:/usr/bin:/bin" bash "$script" --apply > "$tmp/output" 2>&1 || rc=$?; }
+noorca() { rc=0; env -u AGENT_STATE_DIR FLEET_ORCA_APP_BIN="${APP_BIN:-$tmp/no-app}" PATH="$tmp/noorca:/usr/bin:/bin:$(dirname "$(command -v lsof)")" bash "$script" --apply > "$tmp/output" 2>&1 || rc=$?; }
 listed() { mkdir -p "$HOME/agent-state"; printf 'coordinator x\nprune-repo %s\n' "$1" > "$HOME/agent-state/coordinator.conf"; }
 setup; age_stamp 8; listed "$tmp/repo"; noorca
 check 'no orca: the listed checkout decides which browsers stay' test ! -e "$pw/chromium-1200" -a -d "$pw/chromium-1255"
@@ -495,7 +505,7 @@ check 'apply with the store prune advances the stamp' fresh_stamp
 store_fixture; rm -rf "$tmp/external5"; mv "$st" "$tmp/external5"; ln -s "$tmp/external5" "$st"; clean
 check 'a linked store is left alone' test -d "$tmp/external5/proj/333333333333333333333333" -a -d "$tmp/external5/retired/gone"
 check 'a linked store is reported' has 'node-modules-store skipped'
-check 'a linked store keeps the stamp' old_stamp
+check 'a linked store does not hold back the weekly stamps' fresh_stamp
 chmod -R u+w "$tmp/external5"
 
 # #2594: /tmp DerivedData copies and Claude scratch dirs. Fresh, mixed (old top, fresh inside), linked and in-use entries stay.
@@ -566,6 +576,59 @@ mv "$s" "$tmp/real-scratch"; ln -s "$tmp/real-scratch" "$s"; clean
 check 'a linked Claude scratch root is left alone' test -f "$tmp/real-scratch/old-session/scratch/blob"
 check 'a linked Claude scratch root is reported' has "kept $r/claude-$(id -u) (a link)"
 { kill $busy_pids; wait $busy_pids; } 2>/dev/null || true
+
+# #2583 D: LOW_DISK makes every weekly part due, whatever its stamp says.
+setup; age_stamp 2; export FAKE_DF_KB=$((69 * 1048576)); clean; export FAKE_DF_KB=$((500 * 1048576))
+check 'LOW_DISK with fresh stamps still runs the npm part' grep -qF 'cache clean --force' "$tmp/npm.log"
+check 'LOW_DISK says why every part is due' has 'LOW_DISK free_gb=69 threshold_gb=100'
+check 'LOW_DISK does not report a part not due' not_has 'npm: not due'
+check 'and the stamps advance after the cleanup' fresh_stamp
+
+# #2583 D: a busy npm part keeps its own stamp, and the parts that finished stay stamped and are not re-run.
+parts_fresh_except() { local p; for p in $parts; do [ "$p" = "$1" ] && continue; part_fresh "$p" || return 1; done; }
+setup; age_stamp 8; procs 00:05 'npm install left'; clean
+part_stale() { ! part_fresh "$1"; }
+check 'a busy npm part writes no npm stamp' part_stale npm
+check 'a busy npm part leaves the other parts stamped' parts_fresh_except npm
+: > "$tmp/ps"; : > "$tmp/npm.log"; clean
+check 'the next round runs only the npm part' grep -qF 'cache clean --force' "$tmp/npm.log"
+check 'the parts that finished say not due' has 'playwright: not due'
+check 'and the npm part is stamped once it runs clean' part_fresh npm
+
+# #2583 D: a failing part writes no stamp of its own.
+setup; age_stamp 8; FAKE_NPM_RC=1 clean
+check 'a failed npm part writes no npm stamp' test "$(part_fresh npm && echo fresh || echo old)" = old
+check 'a failed npm part leaves the other parts stamped' parts_fresh_except npm
+
+# #2583 D: nm_store_prune runs on every daily round, even when every weekly part is fresh.
+store_fixture; age_stamp 1; clean
+check 'with fresh weekly stamps the store prune still removes the old key' test ! -e "$old"
+check 'with fresh weekly stamps the weekly parts are not due' has 'npm: not due'
+
+# #2583 D: age-based Library/Caches part (macOS). Stale entries are targeted; fresh, in-use and linked entries are kept.
+lib_fixture() {
+  export FAKE_UNAME=Darwin; setup; age_stamp 8
+  lc=$HOME/Library/Caches
+  mkdir -p "$lc/stale-app/data" "$lc/fresh-app" "$lc/busy-app" "$tmp/outside-cache"
+  echo x > "$lc/stale-app/data/blob"; echo x > "$lc/fresh-app/blob"; echo x > "$lc/busy-app/run"
+  echo x > "$tmp/outside-cache/blob"; ln -s "$tmp/outside-cache" "$lc/linked-app"
+  touch -t 202001010000 "$lc/stale-app/data/blob" "$lc/stale-app/data" "$lc/stale-app" "$lc/busy-app/run" "$lc/busy-app"
+  touch -t 202001010000 "$tmp/outside-cache/blob" "$tmp/outside-cache"
+  procs 00:05 "$lc/busy-app/run"
+}
+lib_fixture; clean --dry-run
+check 'library dry run targets a stale entry' has "would remove $lc/stale-app ("
+check 'library dry run keeps a fresh entry' not_has "would remove $lc/fresh-app"
+check 'library dry run keeps an entry a process runs from' has "kept $lc/busy-app (in use)"
+check 'library dry run does not target the in-use entry' not_has "would remove $lc/busy-app"
+check 'library dry run keeps a link' has "kept $lc/linked-app (a link)"
+check 'library dry run deletes nothing' test -f "$lc/stale-app/data/blob" -a -f "$lc/fresh-app/blob"
+
+lib_fixture; clean
+check 'library apply removes the stale entry' test ! -e "$lc/stale-app"
+check 'library apply keeps fresh, in-use and linked entries' test -f "$lc/fresh-app/blob" -a -f "$lc/busy-app/run" -a -L "$lc/linked-app"
+check 'library apply does not follow the link' test -f "$tmp/outside-cache/blob"
+unset FAKE_UNAME
 
 clean --bogus
 check 'an unknown argument exits 2' test "$rc" -eq 2

@@ -115,8 +115,11 @@ If a daemon ignores that signal, look at it before doing anything stronger.
 
 ## Weekly cache cleanup
 
-`script/weekly-cache-clean.sh`, called by `wrap-up.sh --daily` (#2215 decision 5A). It acts when its stamp
-(`weekly-cache-clean.stamp` in the agent-team state folder) is 7 or more days old, so a missed day runs next time.
+`script/weekly-cache-clean.sh`, called by `wrap-up.sh --daily` (#2215 decision 5A). Each part (npm, playwright, bun,
+caches, yay, xcode, simulators, tmp) acts when its own stamp (`weekly-cache-clean-<part>.stamp` in the agent-team state
+folder) is 7 or more days old, so a missed day runs next time. Free space under `WRAP_UP_LOW_DISK_GB` (default 100)
+makes every part due on every round. The node-modules-store prune runs on every daily round. On macOS the caches part
+also removes Library/Caches entries untouched for 30 days, unless a process uses them or they are links.
 The daily round log gets one line: ran (with the space freed), not due, partial (with what was skipped) or failed.
 The full listing is in the daily detail log.
 The cleanup takes minutes, so an apply round starts it apart from the round with its own limit of 1800 seconds
@@ -151,7 +154,7 @@ The stamp updates only when both parts ran, so a skipped part is retried the nex
 
 The bun cache is not part of this step. The daily round already handles it.
 
-Preview (the default), which removes nothing and ignores the stamp: `bash script/weekly-cache-clean.sh`.
+Preview (the default), which removes nothing and ignores the stamps: `bash script/weekly-cache-clean.sh`.
 Only `--apply` removes.
 
 Delete guard: a removal is allowed only for `_npx` or something inside it, or for a stale browser folder the scan chose.
