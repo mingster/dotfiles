@@ -419,7 +419,7 @@ for at in Xcode/DerivedData/Linked CoreSimulator/Caches/Linked; do
 done
 
 xcode; printf '{"devices": [' > "$FAKE_SIMS_FILE"; clean
-failed_and_untouched() { [ "$rc" -ne 0 ] && ! touched; }
+failed_and_untouched() { [ "$rc" -ne 0 ] && ! touched && ! grep -q 'simctl delete unavailable' "$FAKE_XCRUN_LOG"; }
 check 'an unparseable simulator list fails and touches no simulator' failed_and_untouched
 check 'an unparseable simulator list is reported' has 'cannot list simulators'
 xcode; printf '{"devicetypes": [' > "$FAKE_TYPES_FILE"; clean
@@ -431,7 +431,7 @@ check 'without simctl the files still go and the stamp advances' test ! -e "$dd/
 check 'without simctl the stamp advances' fresh_stamp
 xcode; FAKE_LIST_RC=1 clean
 check 'an unreadable simulator list fails the run' test "$rc" -eq 1
-check 'and deletes no device' test "$(deleted)" = 'simctl delete unavailable;'
+check 'and deletes no device, not even the unavailable ones' test -z "$(deleted)"
 xcode; FAKE_DELETE_RC=1 clean
 check 'a failed simulator delete fails the run' test "$rc" -eq 1
 check 'and keeps the stamp' old_stamp

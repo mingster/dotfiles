@@ -109,17 +109,17 @@ types
 printf '{"devices": [oops' > "$FAKE_DEVICES_FILE"
 run 0
 DESC="unparseable device list exits non zero and touches no simulator"
-check "$DESC" bash -c "[ '$rc' -ne 0 ] && ! grep -q 'simctl \(delete\|erase\) U-' '$FAKE_XCRUN_LOG' && grep -q 'cannot list simulators' '$tmp/out'"
+check "$DESC" bash -c "[ '$rc' -ne 0 ] && ! grep -q 'simctl \(delete\|erase\)' '$FAKE_XCRUN_LOG' && grep -q 'cannot list simulators' '$tmp/out'"
 fixture
 printf '{"devicetypes": [oops' > "$FAKE_TYPES_FILE"
 run 0
 DESC="unparseable device types exits non zero and touches no simulator"
-check "$DESC" bash -c "[ '$rc' -ne 0 ] && ! grep -q 'simctl \(delete\|erase\) U-' '$FAKE_XCRUN_LOG' && grep -q 'cannot read simulator device types' '$tmp/out'"
+check "$DESC" bash -c "[ '$rc' -ne 0 ] && ! grep -q 'simctl \(delete\|erase\)' '$FAKE_XCRUN_LOG' && grep -q 'cannot read simulator device types' '$tmp/out'"
 types
 printf '{"devicetypes": []}' > "$FAKE_TYPES_FILE"
 run 0
 DESC="an empty device type list is treated as unreadable, so no simulator is touched"
-check "$DESC" bash -c "[ '$rc' -ne 0 ] && ! grep -q 'simctl \(delete\|erase\) U-' '$FAKE_XCRUN_LOG'"
+check "$DESC" bash -c "[ '$rc' -ne 0 ] && ! grep -q 'simctl \(delete\|erase\)' '$FAKE_XCRUN_LOG'"
 
 echo
 if [ "$fails" -eq 0 ]; then echo "weekly-cache-clean-sims: all checks passed"; exit 0; fi

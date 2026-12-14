@@ -368,11 +368,12 @@ clean_simulators() {
   [ -d "${devices%/*}" ] || [ -L "${devices%/*}" ] || return 0
   if link=$(home_link "$devices"); then skip simulators "$link is a link"; return; fi
   command -v xcrun >/dev/null 2>&1 && xcrun --find simctl >/dev/null 2>&1 || { echo 'no simctl, simulators left alone'; return 0; }
+  # Both lists must parse before anything is removed, the unavailable cleanup included.
+  stock=$(stock_sim_names) || { echo 'cannot read simulator device types, simulators left alone'; failed=1; return; }
+  sims=$(sim_rows) || { echo 'cannot list simulators'; failed=1; return; }
   if [ "$dry" = 1 ]; then echo 'would run: xcrun simctl delete unavailable'
   else xcrun simctl delete unavailable || { echo 'simctl delete unavailable failed'; failed=1; }
   fi
-  stock=$(stock_sim_names) || { echo 'cannot read simulator device types, simulators left alone'; failed=1; return; }
-  sims=$(sim_rows) || { echo 'cannot list simulators'; failed=1; return; }
   while IFS=$'\t' read -r udid state booted name; do
     [ -n "$udid" ] && [ "$state" = Shutdown ] || continue
     at=$(boot_epoch "$devices" "$udid" "$booted")
