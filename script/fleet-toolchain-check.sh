@@ -21,6 +21,7 @@
 # actions, probes every host again. Its last line is `fleet-toolchain-check: clean` (exit 0) or `fleet-toolchain-check: left
 # for the owner: ...` (exit 1), built from that fresh reading and the failures of the actions. Every failure goes through
 # fail(), the only place that sets the exit code, so the two cannot differ. A report-only run prints no closing line.
+# A deferred upgrade (a peer behind the coordinator, or an Orca upgrade held back by running work) is listed as deferred=, exit 0.
 # Config: FLEET_PULL_CONFIG or fleet-pull.config.json (same hosts as fleet-pull).
 # Install drift (#2221): per host node_modules, free disk and drift lines; an issue in FLEET_ISSUE_REPO (default WRAP_UP_ISSUE_REPO, private only) over FLEET_NM_LIMIT_GB (40) or under FLEET_FREE_MIN_GB (50). Reports only, deletes nothing.
 # Tests: FLEET_ORCA_APP (Orca.app path), FLEET_TOOLCHAIN_RUN, FLEET_TOOLCHAIN_LATEST_{ORCA,BUN,NODE,PYTHON3}, FLEET_TOOLCHAIN_NODE_INDEX (path), FLEET_TOOLCHAIN_VERSIONS (json; a host may carry "drift": ["drift_nm_kb 123", ...] and "orca_lines": ["orca_probe_error ...", ...]),
@@ -260,6 +261,9 @@ floor_for() { # <tool>
 rc=0
 left='' verdict=0
 fail() { left="${left:+$left; }$*"; rc=1; } # the only place that sets the exit code, so it and the closing line agree
+# A deferred upgrade (#2586): a peer behind the coordinator, or an Orca upgrade held back by running work. Named, never exit 1.
+late='' late_n=0 busy_orca=' '
+defer() { case "; $late; " in *"; $*; "*) ;; *) late="${late:+$late; }$*"; late_n=$((late_n+1)) ;; esac; }
 host_caps_text=''
 if [ -f "$state_dir/fleet-config.json" ]; then
   host_caps_text=$(jq -r '(.host_caps // {}) | to_entries[] | "\(.key)\t\(.value)"' "$state_dir/fleet-config.json" 2>/dev/null || true)
@@ -319,10 +323,12 @@ check_host() { # <host>
     # falling back to latest when the coordinator has no version for this tool.
     if same_host "$h" "$baseline_host" || [ -z "$floor" ]; then
       if [ -n "$need" ] && older "$have" "$need"; then
-        drift_found "$h" "$t $have is below latest $need" "$t $have below latest $need"
+        if [ "$t" = orca ] && [[ $busy_orca == *" $h "* ]]; then echo "fleet-toolchain-check: $h $t $have is below latest $need"; defer "$h $t $have below latest $need"
+        else drift_found "$h" "$t $have is below latest $need" "$t $have below latest $need"; fi
       fi
     elif older "$have" "$floor"; then
-      drift_found "$h" "$t $have is below $baseline_host $floor" "$t $have below $baseline_host $floor"
+      echo "fleet-toolchain-check: $h $t $have is below $baseline_host $floor"
+      [ "$verdict" = 0 ] || defer "$h $t $have below $baseline_host $floor"
     elif older "$floor" "$have"; then
       drift_found "$h" "$t $have is above $baseline_host $floor" "$t $have above $baseline_host $floor"
     fi
@@ -678,8 +684,12 @@ run_on_host() { # <host> <apply or prune> <script>: run it there and print its m
         fail "$h ${line%%:*} not upgraded: ${line#*: }"
         ;;
       __orca_skipped__\ *)
-        echo "fleet-toolchain-check: $h $verb: orca upgrade skipped, ${line#__orca_skipped__ }"
-        fail "$h orca upgrade skipped, ${line#__orca_skipped__ }"
+        line=${line#__orca_skipped__ }
+        echo "fleet-toolchain-check: $h $verb: orca upgrade skipped, $line"
+        case "$line" in
+          'live agents: '* | 'live terminals: '* | 'running inside Orca') busy_orca="$busy_orca$h "; defer "$h orca upgrade skipped, $line" ;;
+          *) fail "$h orca upgrade skipped, $line" ;;
+        esac
         ;;
       __bun_removed__\ *) echo "fleet-toolchain-check: $h $verb: ${line#__bun_removed__ }; ~/.bun/bin/bun is the bun source" ;;
       __bun_skipped__\ *)
@@ -811,7 +821,8 @@ if [ "$action" -eq 1 ]; then
     # A group, not a pipe or $(...): fail must run in this shell
     { check_host "$h"; orca_host "$h"; } >/dev/null 2>&1
   done
-  if [ "$rc" = 0 ]; then echo 'fleet-toolchain-check: clean'; else echo "fleet-toolchain-check: left for the owner: $left"; fi
+  note=''; [ "$late_n" = 0 ] || note="deferred=$late_n ($late)"
+  if [ "$rc" = 0 ]; then echo "fleet-toolchain-check: clean${note:+, $note}"; else echo "fleet-toolchain-check: left for the owner: $left${note:+; $note}"; fi
 fi
 
 exit "$rc"

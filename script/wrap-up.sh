@@ -10,23 +10,54 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$here/lib/app-path.sh"
 # Runs a command for at most $1 seconds in its own process group, stdin closed; exit 124 on timeout. Stock macOS has no
 # timeout command. Perl needs no version manager, and killing the group means a hung child cannot hold a pipe open.
+# RUN_LIMITED_MARK names a file the watchdog creates when the limit fires, so a command's own exit 124 can be told apart.
 # TERM goes first and is passed down, so a nested call stops its own group; KILL follows after 3 seconds.
 run_limited() {
   local t=$1; shift
-  perl -e 'use POSIX ":sys_wait_h"; my $t = shift; my $pid = fork(); die "fork: $!" unless defined $pid;
+  perl -e 'use POSIX ":sys_wait_h"; my $t = shift; my $mark = delete $ENV{RUN_LIMITED_MARK}; my $pid = fork(); die "fork: $!" unless defined $pid;
     if (!$pid) { setpgrp(0, 0); open(STDIN, "<", "/dev/null"); exec(@ARGV) or exit 127; }
     sub stop { kill("TERM", -$pid);
       for (1 .. 30) { waitpid($pid, WNOHANG); last unless kill(0, -$pid); select(undef, undef, undef, 0.1); }
       kill("KILL", -$pid); waitpid($pid, 0); exit $_[0]; }
-    $SIG{ALRM} = sub { stop(124) }; $SIG{TERM} = sub { stop(143) };
+    $SIG{ALRM} = sub { if ($mark) { open(my $m, ">", $mark) or warn "mark: $!"; } stop(124) }; $SIG{TERM} = sub { stop(143) };
     alarm($t); waitpid($pid, 0); my $s = $?;
     exit($s & 127 ? 128 + ($s & 127) : $s >> 8);' "$t" "$@"
+}
+# run_limited for a caller that acts on "timed out": a command that exits 124 on its own returns 1, so it counts as a failure.
+timed() { # <seconds> <command...>
+  local rc=0 mark=$tmp/timeout-fired
+  guarded_scratch_rm f "$mark"
+  RUN_LIMITED_MARK=$mark run_limited "$@" || rc=$?
+  if [ "$rc" -eq 124 ] && [ ! -e "$mark" ]; then rc=1; fi
+  return "$rc"
 }
 run() { if [ "$dry" = 1 ]; then echo "[dry-run] $*"; else "$@"; fi; }
 real() { if [ -d "$1" ]; then (cd -P "$1" && pwd); else printf '%s\n' "$1"; fi; }
 wrap_up_failed=0
 daily_repos=()
+# Deferred: a time budget ran out or one lookup timed out. The next run retries it, and it does not fail this one (#2586).
+defer_item() {
+  # A round collects its children's deferrals from this file, for its own line.
+  [ -z "${WRAP_UP_ROUND_LEDGER:-}" ] || printf '%s\t%s\n' "$1" "$2" >> "$WRAP_UP_ROUND_LEDGER"
+  if [ -n "${deferred_file:-}" ] && [ -f "$deferred_file" ]; then printf '%s\t%s\n' "$1" "$2" >> "$deferred_file"
+  else printf '  deferred %s: %s\n' "$1" "$2" >&2; fi
+}
+# After a failed lookup: deferred when the last bounded call timed out or had no budget left, else a failure.
+bounded_rc=0 bounded_skipped=0 bounded_noted=0 inventory_late=0
+lookup_failed() {
+  if [ "$bounded_rc" -ne 124 ]; then fail_item "$1" "$2"; return; fi
+  case "$1" in worktrees|dispatch\ *) inventory_late=1 ;; esac
+  [ "$bounded_noted" -eq 1 ] || defer_item "$1" "$2" # bounded already listed this timeout
+}
+# After a failed delete: deferred only when the budget was spent and the call never started. A delete that ran stays a failure.
+delete_failed() { if [ "$bounded_skipped" -eq 1 ]; then defer_item "$1" "$2"; else fail_item "$1" "$2"; fi; }
 fail_item() {
+  # sweep-finished-worktrees.sh reports through here: its follow-on of a deferred lookup or a timed out rm is deferred too.
+  # The '*' inside the rm message keeps the destructive command lint from reading this pattern as a command.
+  case "$1: $2" in
+    'finished worktrees: Orca inventory incomplete'*) if [ "$inventory_late" -eq 1 ]; then defer_item "$1" "$2"; return; fi ;;
+    'finished worktrees: worktree list unreadable'*|'finished worktree '*': orca worktree '*' failed') if [ "$bounded_rc" -eq 124 ]; then defer_item "$1" "$2"; return; fi ;;
+  esac
   if [ -n "${failures_file:-}" ] && [ -f "$failures_file" ]; then
     printf '%s\t%s\n' "$1" "$2" >> "$failures_file"
   else
@@ -157,6 +188,12 @@ round_failed() {
     --body "Scheduled wrap-up failed $n rounds in a row. Latest: ${1//"$HOME"/$tilde}" >/dev/null 2>&1 \
     || round_log 'issue: could not open the issue; retried next failed round'
 }
+# "deferred=<n> (<first three>; +<k> more)" for the round line, empty when nothing was deferred.
+deferred_note() {
+  [ -s "$1" ] || return 0
+  awk -F'\t' '{ n++ } n <= 3 { s = s (n > 1 ? "; " : "") $1 ": " $2 } END { printf "deferred=%d (%s%s)", n, s, (n > 3 ? "; +" (n - 3) " more" : "") }' "$1"
+}
+round_defer() { printf '%s\t%s\n' "$1" "$2" >> "$round_deferred"; }
 # --daily helpers. One host, once a day: the strict cleanup child per repo, then old logs, package caches and free space.
 free_kb() { df -Pk "${WRAP_UP_DAILY_FREE_PATH:-$HOME}" 2>/dev/null | awk 'NR == 2 { print $4 }'; }
 kb_gb() { awk -v k="${1:-0}" 'BEGIN { printf "%.1fG", k / 1048576 }'; }
@@ -238,11 +275,11 @@ daily_extras() {
     command -v "$1" >/dev/null 2>&1 || { daily_say "Skip $tool: $1 is not installed"; continue; }
     if [ "${scheduled_dry:-0}" = 1 ]; then daily_say "[dry-run] $tool"; continue; fi
     limit=$((left - (SECONDS - t0) - 10)); [ "$limit" -le "${WRAP_UP_DAILY_TOOL_TIMEOUT:-120}" ] || limit=${WRAP_UP_DAILY_TOOL_TIMEOUT:-120}
-    if [ "$limit" -lt 10 ]; then daily_say "Skip $tool: round budget spent"; continue; fi
+    if [ "$limit" -lt 10 ]; then daily_say "Skip $tool: round budget spent"; round_defer "$tool" 'round budget spent'; continue; fi
     run_limited "$limit" "$@" >> "$daily_detail" 2>&1; rc=$?
     daily_say "$tool: exit $rc"
     # Out of time is not a failure: the cache stays and tomorrow's run retries it (#1533).
-    if [ "$rc" -eq 124 ]; then extras_note="$extras_note, $tool timed out"
+    if [ "$rc" -eq 124 ]; then extras_note="$extras_note, $tool timed out"; round_defer "$tool" 'timed out'
     elif [ "$rc" -ne 0 ]; then fail="${fail:+$fail, }$tool exit $rc"; fi
   done
   # Node versions outside the keep set (#2218): one line per version kept or uninstalled; skipped when asdf is missing.
@@ -251,11 +288,12 @@ daily_extras() {
   for r in ${daily_repos[@]+"${daily_repos[@]}"}; do node_args+=(--repo "$r"); done
   [ "${scheduled_dry:-0}" != 1 ] || node_args+=(--dry-run)
   if [ ! -x "$here/prune-node-versions.sh" ]; then :
-  elif [ "$limit" -lt 10 ]; then daily_say 'Skip node prune: round budget spent'
+  elif [ "$limit" -lt 10 ]; then daily_say 'Skip node prune: round budget spent'; round_defer 'node prune' 'round budget spent'
   else
     node_out=$(run_limited "$limit" "$here/prune-node-versions.sh" ${node_args[@]+"${node_args[@]}"} 2>&1) || node_rc=$?
     while IFS= read -r f; do [ -z "$f" ] || daily_say "node: $f"; done <<< "$node_out"
-    [ "$node_rc" -eq 0 ] || fail="${fail:+$fail, }prune-node-versions exit $node_rc"
+    if [ "$node_rc" -eq 124 ]; then round_defer 'node prune' 'timed out'
+    elif [ "$node_rc" -ne 0 ]; then fail="${fail:+$fail, }prune-node-versions exit $node_rc"; fi
   fi
   # web/.next and marketing/.next stay while any next process runs, and go when the host is idle (#2435).
   local next_script next_out next_rc=0 next_mode=--apply next_root=${WRAP_UP_NEXT_ROOT:-${WRAP_UP_WORKSPACES_ROOT:-$HOME/orca/workspaces}}
@@ -263,11 +301,12 @@ daily_extras() {
   next_script=${WRAP_UP_NEXT_PRUNE:-$here/wrap-up-fleet.sh}
   [ "${scheduled_dry:-0}" != 1 ] || next_mode=--dry-run
   if [ ! -x "$next_script" ]; then :
-  elif [ "$limit" -lt 10 ]; then daily_say 'Skip next cache prune: round budget spent'
+  elif [ "$limit" -lt 10 ]; then daily_say 'Skip next cache prune: round budget spent'; round_defer 'next cache prune' 'round budget spent'
   else
     next_out=$(run_limited "$limit" "$next_script" "$next_mode" "$next_root" 2>&1) || next_rc=$?
     while IFS= read -r f; do [ -z "$f" ] || daily_say "next: $f"; done <<< "$next_out"
-    [ "$next_rc" -eq 0 ] || fail="${fail:+$fail, }wrap-up-fleet exit $next_rc"
+    if [ "$next_rc" -eq 124 ]; then round_defer 'next cache prune' 'timed out'
+    elif [ "$next_rc" -ne 0 ]; then fail="${fail:+$fail, }wrap-up-fleet exit $next_rc"; fi
   fi
   [ -z "$fail" ] || { extras_fail=$fail; return 1; }
 }
@@ -321,6 +360,9 @@ scheduled_round() {
   fi
   guarded_round_rm f "$round_state/$round_name.terminals"
   local part
+  round_deferred="$round_state/$round_name.deferred"
+  local child_ledger="$round_state/$round_name.ledger"
+  guarded_round_rm f "$round_deferred"
   for part in pages active run; do guarded_round_rm f "$round_state/$round_name.dispatches.$part"; done
 
   orca_dir=$(find_orca_dir)
@@ -385,6 +427,7 @@ scheduled_round() {
     if [ "$left" -le 0 ]; then
       printf '%s skip repo %s (round budget %ss spent)\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$repo_path" "$round_limit" >> "$detail_file"
       skipped="${skipped:+$skipped, }$repo_path"
+      round_defer "repo $repo_path" 'round budget spent'
       continue
     fi
     child_limit=$repo_limit
@@ -401,7 +444,8 @@ scheduled_round() {
     else daily_detail=$detail_file daily_say "prune off in $repo_path (not a prune-repo in coordinator.conf)"
     fi
     repo_mark=$SECONDS
-    WRAP_UP_SCHEDULED_CHILD=1 WRAP_UP_SKIP_HOST_WIDE=$host_wide_done WRAP_UP_TOTAL_TIMEOUT=$child_limit \
+    guarded_round_rm f "$child_ledger"
+    WRAP_UP_ROUND_LEDGER=$child_ledger WRAP_UP_SCHEDULED_CHILD=1 WRAP_UP_SKIP_HOST_WIDE=$host_wide_done WRAP_UP_TOTAL_TIMEOUT=$child_limit \
       WRAP_UP_TERMINALS_SNAPSHOT=$round_state/$round_name.terminals \
       WRAP_UP_DISPATCH_SNAPSHOT=$round_state/$round_name.dispatches \
       WRAP_UP_CALL_TIMEOUT=${WRAP_UP_SCHEDULED_CALL_TIMEOUT:-30} \
@@ -417,8 +461,10 @@ scheduled_round() {
     if [ "$code" -eq 75 ]; then
       printf '%s skip repo %s (another wrap-up run holds the lock)\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$repo_path" >> "$detail_file"
       skipped="${skipped:+$skipped, }$repo_path"
+      round_defer "repo $repo_path" 'another run holds the lock'
       continue
     fi
+    [ ! -s "$child_ledger" ] || cat "$child_ledger" >> "$round_deferred"
     host_wide_done=1
     count=$((count+1))
     [ "$code" -eq 0 ] || fails="${fails:+$fails; }repo $repo_path exit $code"
@@ -445,7 +491,7 @@ scheduled_round() {
     local weekly weekly_rc t=$((round_limit-(SECONDS-started)))
     weekly=$(run_limited "$((t < 10 ? 10 : t > 120 ? 120 : t))" bash "${WRAP_UP_WEEKLY_CLEAN:-$here/weekly-cache-clean.sh}" "$child_mode" 2>&1); weekly_rc=$?
     printf '%s\n' "$weekly" >> "$detail_file"
-    [ "$weekly_rc" -ne 124 ] || { weekly='weekly-cache-clean: timed out, retried next run'; weekly_rc=0; }
+    [ "$weekly_rc" -ne 124 ] || { weekly='weekly-cache-clean: timed out, retried next run'; weekly_rc=0; round_defer weekly-cache-clean 'timed out'; }
     [ "$weekly_rc" -eq 0 ] || fails="${fails:+$fails; }weekly-cache-clean exit $weekly_rc"
     round_log "${weekly##*$'\n'}"
   fi
@@ -466,6 +512,7 @@ scheduled_round() {
       [ "$step_limit" -le "${WRAP_UP_SCHEDULED_BOARD_TIMEOUT:-120}" ] || step_limit=${WRAP_UP_SCHEDULED_BOARD_TIMEOUT:-120}
       if [ "$step_limit" -lt 10 ]; then
         round_log "skip: $step (round budget spent)"
+        round_defer "$step" 'round budget spent'
         continue
       fi
       # board-clean stops itself 5 s before the kill (BOARD_CLEAN_BUDGET_S); unbuffered output survives a kill (#1922).
@@ -476,7 +523,7 @@ scheduled_round() {
       fi
       step_code=$?
       [ "$step_code" -eq 0 ] || round_log "$step exit $step_code"
-      [ "$step_code" -ne 124 ] || board_note="$board_note, $step timed out"
+      [ "$step_code" -ne 124 ] || { board_note="$board_note, $step timed out"; round_defer "$step" 'timed out'; }
     done
   fi
   # The warning gets its own line and also leads the result line, which is all the automation summary keeps (240 characters).
@@ -484,8 +531,11 @@ scheduled_round() {
   [ "$round_kind" != daily ] || low=$(low_disk_note)
   [ -z "$low" ] || round_log "$low"
   guarded_round_rm f "$skip_file" # the round reached its end, so the skip streak ends (#2585)
-  if [ -n "$fails" ]; then round_failed "${low:+$low; }${fails}${skipped:+; skipped=$skipped}"; exit "$fail_exit"; fi
-  round_log "round ok: ${low:+$low }repos=$count seconds=$((SECONDS-started))${skipped:+ skipped=$skipped}$free_note$board_note"
+  local deferred; deferred=$(deferred_note "$round_deferred")
+  # The count goes early and the items last: the automation summary keeps only the first 240 characters.
+  local d_count=${deferred%% *} d_items=''; [ -z "$deferred" ] || d_items=" ${deferred#* }"
+  if [ -n "$fails" ]; then round_failed "${low:+$low; }${fails}${d_count:+; $d_count}${skipped:+; skipped=$skipped}$d_items"; exit "$fail_exit"; fi
+  round_log "round ok: ${low:+$low }repos=$count seconds=$((SECONDS-started))${d_count:+ $d_count}${skipped:+ skipped=$skipped}$free_note$board_note$d_items"
   exit 0
 }
 # The short host name. hostname is missing on some Linux hosts, so fall back to uname -n (#1923).
@@ -1118,8 +1168,13 @@ trap 'rm -rf "$tmp"; release_apply_lock' EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 [ "$apply" -eq 0 ] || take_apply_lock
-finish() { # prints every failed item with its reason; exit 1 when there is any
-  local n; n=$(wc -l < "$tmp/failures" | tr -d ' ')
+finish() { # prints every deferred and failed item with its reason; exit 1 only when something failed
+  local n d; n=$(wc -l < "$tmp/failures" | tr -d ' '); d=$(wc -l < "$tmp/deferred" | tr -d ' ')
+  if [ "$d" -gt 0 ]; then
+    printf 'Deferred (%s), retried next run:\n' "$d"
+    awk -F'\t' '{ printf "  %s: %s\n", $1, $2 }' "$tmp/deferred"
+    deferred_note "$tmp/deferred"; printf '\n'
+  fi
   if [ "$n" -gt 0 ]; then
     printf 'Failures (%s), retried next run:\n' "$n"
     awk -F'\t' '{ printf "  %s: %s\n", $1, $2 }' "$tmp/failures"
@@ -1131,6 +1186,8 @@ finish() { # prints every failed item with its reason; exit 1 when there is any
 # non-zero and the next run tries it again. A file, so a call made in a subshell still records.
 failures_file="$tmp/failures"
 : > "$failures_file"
+deferred_file="$tmp/deferred"
+: > "$deferred_file"
 # Every call to git on the network, gh and orca goes through bounded: at most WRAP_UP_CALL_TIMEOUT seconds each (default 60),
 # and none starts once WRAP_UP_TOTAL_TIMEOUT seconds (default 900) have passed. Runs the call in its own process group and
 # kills the group. Exit 124 means timed out or skipped; either is recorded.
@@ -1149,27 +1206,30 @@ optional_ok() { [ "$SECONDS" -lt "$optional_deadline" ]; }
 optional_stop() { echo "Warning: $1 stopped at its time limit; the rest waits for the next run." >&2; }
 bounded() {
   local left=$((deadline-SECONDS)) t rc=0
+  bounded_rc=0 bounded_skipped=0 bounded_noted=0
   if [ "$left" -le 0 ]; then
-    [ -e "$tmp/limit-noted" ] || { : > "$tmp/limit-noted"; fail_item run "overall time limit of ${total_timeout}s reached; later calls skipped"; }
+    bounded_rc=124 bounded_skipped=1
+    [ -e "$tmp/limit-noted" ] || { : > "$tmp/limit-noted"; defer_item run "overall time limit of ${total_timeout}s reached; later calls skipped"; }
     return 124
   fi
   t=$call_timeout; [ "$left" -ge "$t" ] || t=$left
-  run_limited "$t" "$@" || rc=$?
-  if [ "$rc" -eq 124 ]; then fail_item "${1##*/} ${2:-} ${3:-}" "timed out after ${t}s"; fi
+  timed "$t" "$@" || rc=$?
+  bounded_rc=$rc
+  if [ "$rc" -eq 124 ]; then bounded_noted=1; defer_item "${1##*/} ${2:-} ${3:-}" "timed out after ${t}s"; fi
   return "$rc"
 }
 # Preview also refreshes tracking refs; only apply changes branches or worktrees.
 # Called after terminal close so a slow fetch or PR lookup cannot spend the round before any terminal is closed.
 refresh_refs() {
   begin_optional "${WRAP_UP_SCHEDULED_CALL_TIMEOUT:-30}"
-  bounded git fetch --prune origin || { fail_item 'git fetch' 'failed or timed out; refs may be stale, so fewer items qualify'; fetch_ok=0; }
+  bounded git fetch --prune origin || { lookup_failed 'git fetch' 'failed or timed out; refs may be stale, so fewer items qualify'; fetch_ok=0; }
   git for-each-ref --format='%(refname) %(objectname)' refs/remotes/origin > "$tmp/remote-planned"
   git rev-parse --verify origin/main >/dev/null
   # One PR lookup for all local and remote branches. An open PR wins over an older closed PR.
   pr_ok=1
   if ! bounded gh pr list --state all --limit 1000 --json headRefName,headRefOid,state > "$tmp/prs"; then
     echo 'Warning: PR lookup unavailable; using ancestry only, stale branches not listed.' >&2
-    fail_item 'PR lookup' 'unavailable; closed-PR branches not cleaned this run'
+    lookup_failed 'PR lookup' 'unavailable; closed-PR branches not cleaned this run'
     echo '[]' > "$tmp/prs"; pr_ok=0
   fi
   jq -e 'type == "array"' "$tmp/prs" >/dev/null
@@ -1246,7 +1306,7 @@ resolve_dispatch_rows() {
         echo "Warning: worker-show failed for dispatch $dispatch on an unpaired host; skipped." >&2
       fi
     else
-      echo "Warning: worker-show failed for $dispatch; retaining all worktrees." >&2; fail_item "dispatch $dispatch" 'worker-show failed; all worktrees kept'
+      echo "Warning: worker-show failed for $dispatch; retaining all worktrees." >&2; lookup_failed "dispatch $dispatch" 'worker-show failed; all worktrees kept'
       echo '*' >> "$tmp/active"
     fi
   done < <(jq -r "$(jq_dispatch_ended_def)"'.result.workers[]? | select(ended | not) | . as $row | ($row | '"$(jq_worker_row_path_expr)"') as $p | [$row.dispatchId // empty, $row.dispatchStatus // $row.state // "", (if ($row.terminal // "") != "" or ($p | length > 0) then "owned" else "free" end), $p] | @tsv' "$1")
@@ -1368,7 +1428,7 @@ read_dispatches() {
       wargs=(--run "$run" --limit 100); [ -z "$cursor" ] || wargs+=(--cursor "$cursor")
       if ! "$orca" orchestration worker-list ${eargs[@]+"${eargs[@]}"} "${wargs[@]}" --json > "$tmp/h-page" 2>/dev/null \
         || ! jq -e '.ok != false and (.result.workers | type == "array") and (.result.truncated != true)' "$tmp/h-page" >/dev/null 2>&1; then
-        echo 'Warning: coordinator dispatch discovery failed; closing no terminals.' >&2; fail_item 'terminals' 'dispatch discovery failed; none closed'; return 1
+        echo 'Warning: coordinator dispatch discovery failed; closing no terminals.' >&2; lookup_failed 'terminals' 'dispatch discovery failed; none closed'; return 1
       fi
       cat "$tmp/h-page" >> "$tmp/h-workers"
       [ -n "$1" ] || cat "$tmp/h-page" >> "$tmp/h-local-pages"
@@ -1423,7 +1483,7 @@ close_finished_terminals() {
   fi
   if ! "$orca" terminal list ${eargs[@]+"${eargs[@]}"} --json > "$tmp/h-terminals" 2>/dev/null \
     || ! jq -e '.ok != false and (.result.terminals | type == "array") and (.result.truncated != true)' "$tmp/h-terminals" >/dev/null 2>&1; then
-    echo "Warning: terminal inventory incomplete on $label; closing nothing there." >&2; fail_item "terminals on $label" 'inventory incomplete; none closed'; return 0
+    echo "Warning: terminal inventory incomplete on $label; closing nothing there." >&2; lookup_failed "terminals on $label" 'inventory incomplete; none closed'; return 0
   fi
   # Kept for the later steps of this run, so they do not list this host's terminals again (#1314).
   [ -n "$env" ] || cp "$tmp/h-terminals" "$tmp/local-terminals" 2>/dev/null || :
@@ -1556,7 +1616,7 @@ close_finished_terminals() {
     printf 'Close terminal %s (%s, %s)\n' "$handle" "$label" "$reason"
     if [ "$apply" -eq 1 ]; then
       if ! close_terminal ${eargs[@]+"${eargs[@]}"} --terminal "$handle"; then
-        echo "Warning: closing $handle on $label failed." >&2; fail_item "terminal $handle ($label)" "$close_terminal_err"; continue
+        echo "Warning: closing $handle on $label failed." >&2; delete_failed "terminal $handle ($label)" "$close_terminal_err"; continue
       fi
     fi
     [ -n "$env" ] || printf '%s\n' "$handle" >> "$tmp/closing"
@@ -1577,7 +1637,7 @@ close_finished_terminals() {
 released_count=0
 no_action_count=0
 release_finished_workers() {
-  local env id why label receipt release_started=$SECONDS
+  local env id why label receipt receipt_rc release_started=$SECONDS
   while IFS=$'\t' read -r env id why; do
     [ -n "$id" ] || continue
     [ "$env" != - ] || env=''
@@ -1589,13 +1649,18 @@ release_finished_workers() {
     fi
     if [ "$apply" -eq 1 ] && [ $((deadline-SECONDS)) -lt $((total_timeout/2)) ]; then
       echo 'Warning: releases used half the time limit; the rest wait for the next run.' >&2
-      fail_item 'releases' 'half the time limit used; the rest next run'; break
+      defer_item 'releases' 'half the time limit used; the rest next run'; break
     fi
     printf 'Release worker %s (%s, %s)\n' "$id" "$label" "$why"
     if [ "$apply" -eq 1 ]; then
-      receipt=$("$orca" orchestration worker-release --dispatch "$id" ${env:+--environment "$env"} --json 2>/dev/null) || :
+      receipt_rc=0
+      receipt=$("$orca" orchestration worker-release --dispatch "$id" ${env:+--environment "$env"} --json 2>/dev/null) || receipt_rc=$?
       if ! jq -e '.ok == true' <<< "$receipt" >/dev/null 2>&1; then
-        echo "Warning: releasing $id on $label failed." >&2; fail_item "release $id ($label)" 'worker-release failed'; continue
+        echo "Warning: releasing $id on $label failed." >&2
+        if [ "$receipt_rc" -eq 124 ] || jq -e '.error | "\(.code) \(.message)" | test("timeout|timed[ _]out"; "i")' <<< "$receipt" >/dev/null 2>&1; then
+          [ "$receipt_rc" -eq 124 ] || defer_item "release $id ($label)" 'worker-release timed out' # else bounded listed it
+        else fail_item "release $id ($label)" 'worker-release failed'; fi
+        continue
       fi
     fi
     released_count=$((released_count+1))
@@ -1633,6 +1698,7 @@ if command -v "$orca_bin" >/dev/null 2>&1; then
   # so the shared file never lists one. A terminal closed since then only keeps a worktree one more round (#1314).
   terminals_ok() { jq -e '.ok != false and (.result.terminals | type == "array") and (.result.truncated != true)' "$tmp/terminals" >/dev/null 2>&1; }
   terminals_shared=0; terminals_from_snapshot=0
+  bounded_rc=0 # a snapshot read makes no call, so an earlier timeout must not excuse it
   if [ -n "${WRAP_UP_TERMINALS_SNAPSHOT:-}" ] && [ -s "$WRAP_UP_TERMINALS_SNAPSHOT" ]; then
     cp "$WRAP_UP_TERMINALS_SNAPSHOT" "$tmp/terminals" && terminals_ok && terminals_shared=1 && terminals_from_snapshot=1
   elif [ -s "$tmp/local-terminals" ]; then
@@ -1666,7 +1732,7 @@ if command -v "$orca_bin" >/dev/null 2>&1; then
     while :; do
       args=(); [ -z "$cursor" ] || args=(--cursor "$cursor")
       if ! "$orca" orchestration worker-list ${args[@]+"${args[@]}"} --json > "$tmp/workers"; then
-        echo 'Warning: dispatch discovery failed; retaining all worktrees.' >&2; fail_item 'worktrees' 'dispatch discovery failed; all kept'
+        echo 'Warning: dispatch discovery failed; retaining all worktrees.' >&2; lookup_failed 'worktrees' 'dispatch discovery failed; all kept'
         echo '*' >> "$tmp/active"; break
       fi
       if ! jq -e '.ok != false and (.result.workers | type == "array") and (.result.truncated != true)' "$tmp/workers" >/dev/null; then
@@ -1703,7 +1769,7 @@ if command -v "$orca_bin" >/dev/null 2>&1; then
     jq -R . "$tmp/closing" | jq -s . > "$tmp/closing-handles"
     jq -r --slurpfile ended "$tmp/ended-handles" --slurpfile closing "$tmp/closing-handles" '.result.terminals[] | select(.handle as $h | ($ended[0] | index($h) | not) and ($closing[0] | index($h) | not)) | .cwd // .worktreePath // empty' "$tmp/terminals" >> "$tmp/active"
   else
-    echo 'Warning: Orca terminal inventory incomplete; retaining all worktrees.' >&2; fail_item 'worktrees' 'terminal inventory incomplete; all kept'
+    echo 'Warning: Orca terminal inventory incomplete; retaining all worktrees.' >&2; lookup_failed 'worktrees' 'terminal inventory incomplete; all kept'
     echo '*' >> "$tmp/active"
   fi
 elif [ "$worktrees_only" -eq 1 ]; then
@@ -2143,7 +2209,7 @@ guarded_remote_branch_delete() { # <name...>: sets remote_gone to how many went;
     remote_live "$name" || { status=1; continue; }
     if bounded git push origin --delete "$name" "${leases[@]}"; then remote_gone=$((remote_gone+1)); continue; fi
     echo "Warning: could not delete remote $name; kept." >&2
-    fail_item "remote $name" 'delete failed'
+    delete_failed "remote $name" 'delete failed'
     guard_keep kept "remote $name" 'delete failed'; status=1
   done
   return "$status"
@@ -2158,7 +2224,7 @@ remote_live() { # <name...>: fresh checkout inventory and live SHA; also sets ca
   fi
   # The prune deletes hundreds of branches in a short step, so it reads the live remote once per batch, not once per branch.
   if [ "$prune" -eq 1 ] && ! bounded git ls-remote --heads origin > "$tmp/remote-all"; then
-    for name in "$@"; do fail_item "remote $name" 'live lookup failed'; guard_keep kept "remote $name" 'live remote lookup failed'; done
+    for name in "$@"; do lookup_failed "remote $name" 'live lookup failed'; guard_keep kept "remote $name" 'live remote lookup failed'; done
     return 1
   fi
   for name in "$@"; do
@@ -2166,7 +2232,7 @@ remote_live() { # <name...>: fresh checkout inventory and live SHA; also sets ca
     expected=$(awk -v r="refs/remotes/origin/$name" '$1 == r { print $2 }' "$tmp/remote-planned")
     if [ "$prune" -eq 1 ]; then cp "$tmp/remote-all" "$tmp/remote-now"
     elif ! bounded git ls-remote --heads origin "refs/heads/$name" > "$tmp/remote-now"; then
-      fail_item "remote $name" 'live lookup failed'
+      lookup_failed "remote $name" 'live lookup failed'
       guard_keep kept "remote $name" 'live remote lookup failed'; status=1; continue
     fi
     actual=$(awk -v r="refs/heads/$name" '$2 == r { print $1 }' "$tmp/remote-now")
@@ -2589,9 +2655,10 @@ update_main() {
         left=$((deadline-SECONDS))
         [ "$left" -ge "$main_t" ] || main_t=$left
         [ "$main_t" -gt 0 ] || main_t=1
-        run_limited "$main_t" git -C "$main_checkout" -c pull.rebase=false pull --ff-only origin main || fail_item 'main update' 'git pull failed or timed out'
+        bounded_rc=0 bounded_noted=0
+        timed "$main_t" git -C "$main_checkout" -c pull.rebase=false pull --ff-only origin main || { bounded_rc=$?; lookup_failed 'main update' 'git pull failed or timed out'; }
       else
-        bounded git -C "$main_checkout" -c pull.rebase=false pull --ff-only origin main || fail_item 'main update' 'git pull failed or timed out'
+        bounded git -C "$main_checkout" -c pull.rebase=false pull --ff-only origin main || lookup_failed 'main update' 'git pull failed or timed out'
       fi
     fi
     # The merged preset reaches Orca only through setup-orca.sh; prefer the copy from the freshly updated checkout.
@@ -3118,7 +3185,9 @@ REMOTE
       "${fwrap[@]}" < /dev/null > "$tmp/fleet-out" 2> "$tmp/fleet-err" || fstatus=$?
       rstatus=$(sed -n "s/^@@end-$ftag-\([0-9][0-9]*\)@@\$/\1/p" "$tmp/fleet-out" | tail -n 1)
       if [ "$fstatus" -ne 0 ] || [ -z "$rstatus" ]; then
-        echo "Warning: fleet host $fhost unreachable or incomplete (status $fstatus); skipped." >&2; fail_item "fleet host $fhost" "unreachable or incomplete (status $fstatus)"; continue
+        echo "Warning: fleet host $fhost unreachable or incomplete (status $fstatus); skipped." >&2
+        if [ "$fstatus" -eq 124 ]; then defer_item "fleet host $fhost" 'timed out'; else fail_item "fleet host $fhost" "unreachable or incomplete (status $fstatus)"; fi
+        continue
       fi
       awk -v t="$ftag" '$0 == "@@begin-" t "@@" { on = 1; next } index($0, "@@end-" t "-") == 1 { on = 0; next } on' "$tmp/fleet-out" > "$tmp/fleet-body"
       cat "$tmp/fleet-body"
@@ -3147,7 +3216,8 @@ REMOTE
     else
       contract_rc=0
       contract_out=$(run_limited 300 python3 "$here/fleet-watch-record.py" --dry 2>&1) || contract_rc=$?
-      if [ "$contract_rc" -ne 0 ]; then
+      if [ "$contract_rc" -eq 124 ]; then defer_item 'fleet-watch contract' 'timed out'
+      elif [ "$contract_rc" -ne 0 ]; then
         printf '%s\n' "$contract_out" >&2
         fail_item 'fleet-watch contract' "shape or version mismatch (status ${contract_rc})"
       fi
