@@ -626,6 +626,24 @@ lib_fixture; clean
 check 'the apply removes the stale entry' test ! -e "$L/stale-app"
 check 'the apply keeps the fresh, in-use and linked entries' test -f "$L/fresh-app/blob" -a -f "$L/busy-app/bin/tool" -a -L "$L/linked-app" -a -f "$tmp/external-lib/blob"
 check 'the apply stamps the library part' fresh_stamp library-caches
+
+# A linked $HOME/Library is a link on the way to Library/Caches: its stale entry stays where it is, in the link target.
+export FAKE_UNAME=Darwin; setup; age_stamp 8
+rm -rf "$HOME/Library"; mkdir -p "$tmp/reallib/Caches/stale-app"; echo x > "$tmp/reallib/Caches/stale-app/blob"
+find "$tmp/reallib/Caches/stale-app" -exec touch -h -t 202001010000 {} +; ln -s "$tmp/reallib" "$HOME/Library"
+clean
+check 'a linked Library keeps its stale entry' test -f "$tmp/reallib/Caches/stale-app/blob"
+check 'a linked Library is reported' has 'is a link'
+check 'a linked Library keeps the library stamp' old_stamp library-caches
+
+# Two parts fail in one run: the later one must not be stamped just because an earlier one already failed.
+setup; age_stamp 8; mkdir -p "$HOME/Library/Developer/CoreSimulator/Devices"
+export FAKE_UNAME=Darwin
+rc=0; FAKE_NPM_RC=1 FAKE_LIST_RC=1 bash "$script" --apply > "$tmp/output" 2>&1 || rc=$?
+check 'the run fails' test "$rc" -eq 1
+check 'the failed npm part writes no stamp' old_stamp npm
+check 'the later failed simulator part writes no stamp either' old_stamp simulators
+check 'a part that finished still gets its stamp' fresh_stamp playwright
 unset FAKE_UNAME
 
 [ "$fails" -eq 0 ] || { echo "$fails failed"; exit 1; }

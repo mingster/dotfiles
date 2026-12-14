@@ -177,13 +177,17 @@ skip() { echo "Skip $1: $2"; skipped="${skipped:+$skipped, }$1 skipped"; }
 # parts that finished are not walked again. A dry run lists every part and writes nothing.
 stamp_of() { printf '%s\n' "$state/weekly-cache-clean-$1.stamp"; }
 run_part() { # <part> <days> <function>
-  local part=$1 days=$2 fn=$3 before_skipped=$skipped before_failed=$failed last
+  local part=$1 days=$2 fn=$3 before_skipped=$skipped prior_failed=$failed part_failed last
   last=$(cat "$(stamp_of "$part")" 2>/dev/null); case "$last" in ''|*[!0-9]*) last=0 ;; esac
   if [ "$dry" = 0 ] && [ "$low_disk" = 0 ] && [ $((now - last)) -lt $((days * 86400)) ]; then
     echo "$part: not due"; return 0
   fi
+  # This part's own failure, judged alone: an earlier part's failure must not make a later failing part look clean.
+  failed=0
   "$fn"
-  [ "$dry" = 0 ] && [ "$skipped" = "$before_skipped" ] && [ "$failed" = "$before_failed" ] || return 0
+  part_failed=$failed
+  failed=$prior_failed; [ "$part_failed" = 0 ] || failed=1
+  [ "$dry" = 0 ] && [ "$skipped" = "$before_skipped" ] && [ "$part_failed" = 0 ] || return 0
   if ! { mkdir -p "$state" && echo "$now" > "$(stamp_of "$part")"; }; then
     echo "weekly-cache-clean: failed, cannot write $(stamp_of "$part")"; failed=1
   fi
@@ -454,14 +458,15 @@ clean_tmp() {
 # (Playwright, bun and the plain caches) are left to them. A link is kept, an entry with an open file or a running process in it
 # is kept, and a tree that cannot be read counts as fresh. Runs as the library-caches part (7 days).
 clean_library_caches() {
-  local dir other fresh lsof_out lsof_rc part_failed=0
+  local dir other fresh lsof_out lsof_rc link part_failed=0
   [ -n "$library_caches" ] || return 0
   [ "$ps_ok" = 1 ] || { skip Library/Caches 'cannot list processes'; return; }
   command -v lsof >/dev/null 2>&1 || { skip Library/Caches 'lsof is not installed'; return; }
   # A failed lsof may have listed only part of the processes, so nothing is removed on its output.
   lsof_out=$(lsof -nP -Fn 2>/dev/null); lsof_rc=$?
   [ "$lsof_rc" = 0 ] && [ -n "$lsof_out" ] || { skip Library/Caches 'cannot list open files'; return; }
-  if [ -L "$library_caches" ]; then skip Library/Caches "$library_caches is a link"; return; fi
+  # A link anywhere on the way down (a linked $HOME/Library too) keeps the whole folder, as the other parts do.
+  if link=$(home_link "$library_caches"); then skip Library/Caches "$link is a link"; return; fi
   [ -d "$library_caches" ] || return 0
   for dir in "$library_caches"/*; do
     [ -e "$dir" ] || [ -L "$dir" ] || continue
