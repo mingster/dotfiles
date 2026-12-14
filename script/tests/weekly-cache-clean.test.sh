@@ -8,10 +8,18 @@ script="$root/script/weekly-cache-clean.sh"
 tmp=$(mktemp -d)
 trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 unset NODE_MODULES_STORE # every case uses the temp HOME's default store, never the host's
+export WRAP_UP_LOW_DISK_GB=0 # the host's own free space must not make parts due; the LOW_DISK cases set it themselves
 fails=0
 check() { local name=$1; shift; if "$@"; then echo "ok: $name"; else echo "FAIL: $name"; fails=$((fails+1)); sed 's/^/  | /' "$tmp/output"; fi; }
 has() { grep -qF -- "$1" "$tmp/output"; }
 procs() { local age=$1 p; shift; for p in "$@"; do printf '   %s %s\n' "$age" "$p"; done > "$tmp/ps"; }
+# One stamp per cleanup part (weekly-cache-clean-<part>.stamp). age_stamp ages all of them; fresh_stamp and old_stamp check the named part, or all.
+parts=(npm playwright bun plain xcode simulators tmp library-caches node-modules-store)
+age_stamp() { local p; for p in "${parts[@]}"; do echo $(($(date +%s) - $1 * 86400)) > "$WRAP_UP_STATE_DIR/weekly-cache-clean-$p.stamp"; done; }
+stamp_age() { local v; v=$(cat "$WRAP_UP_STATE_DIR/weekly-cache-clean-$1.stamp" 2>/dev/null) || v=0; echo $(($(date +%s) - ${v:-0})); }
+fresh_stamp() { local p; for p in ${1:-${parts[*]}}; do [ "$(stamp_age "$p")" -lt 600 ] || return 1; done; }
+old_stamp() { local p; for p in ${1:-${parts[*]}}; do [ "$(stamp_age "$p")" -gt 600 ] || return 1; done; }
+clean() { rc=0; bash "$script" "${@:---apply}" > "$tmp/output" 2>&1 || rc=$?; }
 
 mkdir -p "$tmp/bin"
 cat > "$tmp/bin/npm" <<'EOF'
@@ -55,7 +63,6 @@ setup() { # fresh HOME: npm caches, one project using chromium 1255, chromium 12
   rm -rf "$tmp/home" "$tmp/repo"; : > "$tmp/npm.log"; : > "$tmp/ps"
   export HOME="$tmp/home" WRAP_UP_STATE_DIR="$tmp/home/state"
   case "$(uname -s)" in Darwin) pw="$HOME/Library/Caches/ms-playwright" ;; *) pw="$HOME/.cache/ms-playwright" ;; esac
-  stamp="$WRAP_UP_STATE_DIR/weekly-cache-clean.stamp"
   mkdir -p "$WRAP_UP_STATE_DIR" "$HOME/.npm/_npx/abc" "$HOME/.npm/_cacache" "$tmp/repo/web/node_modules/playwright-core"
   local d
   for d in chromium-1200 chromium-1255 chromium_headless_shell-1200 chromium_headless_shell-1255 webkit_mac14_arm64_special-2251 \
@@ -68,10 +75,6 @@ setup() { # fresh HOME: npm caches, one project using chromium 1255, chromium 12
 EOF
   printf '{"result":{"repos":[{"kind":"git","path":"%s"}]}}\n' "$tmp/repo" > "$tmp/repos.json"
 }
-age_stamp() { echo $(($(date +%s) - $1 * 86400)) > "$stamp"; }
-clean() { rc=0; bash "$script" "${@:---apply}" > "$tmp/output" 2>&1 || rc=$?; }
-fresh_stamp() { [ $(($(date +%s) - $(cat "$stamp"))) -lt 600 ]; }
-old_stamp() { [ $(($(date +%s) - $(cat "$stamp"))) -gt 600 ]; }
 
 setup; age_stamp 8
 dd if=/dev/zero of="$pw/chromium-1200/blob" bs=1048576 count=120 2>/dev/null
@@ -92,11 +95,11 @@ check 'unused firefox removed' test ! -e "$pw/firefox-1000"
 check 'non browser folders stay' test -d "$pw/ffmpeg-1000" -a -d "$pw/mcp-chrome-abc" -a -d "$pw/b" -a -d "$pw/.links"
 
 setup; age_stamp 2; clean
-check 'C2 says not due' has 'weekly-cache-clean: not due'
+check 'C2 says not due' has 'npm: not due'
 check 'C2 npm not run' test ! -s "$tmp/npm.log"
 check 'C2 _npx stays' test -d "$HOME/.npm/_npx/abc"
 check 'C2 browsers stay' test -d "$pw/chromium-1200"
-check 'C2 stamp untouched' old_stamp
+check 'C2 stamps of the parts not due are untouched' old_stamp "npm playwright bun plain xcode simulators tmp library-caches"
 
 setup; clean
 check 'no stamp means due' fresh_stamp
@@ -105,7 +108,7 @@ for p in 'npm exec cowsay' "node $tmp/home/.asdf/installs/nodejs/22.1.0/bin/npx 
   setup; age_stamp 8; procs 00:05 "$p"; clean
   check "C3 npm not run ($p)" test ! -s "$tmp/npm.log"
   check "C3 _npx stays ($p)" test -d "$HOME/.npm/_npx/abc"
-  check "C3 stamp not updated ($p)" old_stamp
+  check "C3 stamp not updated ($p)" old_stamp npm
   check "C3 summary says skipped ($p)" has 'npm skipped'
 done
 for p in 'npm install' 'npm ci --no-audit' "node /opt/bin/npm-cli.js --silent i left-pad"; do
@@ -132,7 +135,7 @@ for p in "node $tmp/repo/web/node_modules/.bin/playwright test --project=chromiu
   "node $tmp/repo/web/node_modules/playwright/lib/common/process.js" 'npm exec playwright test'; do
   setup; age_stamp 8; procs 00:05 "$p"; clean
   check "C5 browsers stay ($p)" test -d "$pw/chromium-1200"
-  check "C5 stamp not updated ($p)" old_stamp
+  check "C5 stamp not updated ($p)" old_stamp playwright
   check "C5 summary says skipped ($p)" has 'Playwright skipped'
 done
 setup; age_stamp 8; procs 00:05 "$pw/chromium-1200/chrome-mac/Chromium.app/Contents/MacOS/Chromium --headless"; clean
@@ -152,11 +155,11 @@ check 'unreadable process list removes nothing' test -d "$pw/chromium-1200" -a -
 
 setup; age_stamp 8; FAKE_ORCA_RC=1 clean
 check 'no repo list keeps browsers' test -d "$pw/chromium-1200"
-check 'no repo list keeps the stamp' old_stamp
+check 'no repo list keeps the stamp' old_stamp playwright
 
 setup; age_stamp 8; rm -rf "$tmp/repo/web/node_modules"; clean
 check 'no installed Playwright anywhere keeps browsers' test -d "$pw/chromium-1200" -a -d "$pw/chromium-1255"
-check 'and keeps the stamp' old_stamp
+check 'and keeps the stamp' old_stamp playwright
 setup; age_stamp 8; mkdir -p "$tmp/repo/other"; cp "$tmp/repo/web/package.json" "$tmp/repo/other/"; clean
 check 'one checkout without it installed does not stop the others' test ! -e "$pw/chromium-1200" -a -d "$pw/chromium-1255"
 check 'and is named' has 'not installed, ignored'
@@ -175,7 +178,7 @@ check 'a linked revision folder is left alone' test -L "$pw/chromium-1200" -a -d
 
 setup; age_stamp 8; FAKE_NPM_RC=1 clean
 check 'a failed npm clean exits 1' test "$rc" -eq 1
-check 'a failed npm clean keeps the stamp' old_stamp
+check 'a failed npm clean keeps the stamp' old_stamp npm
 
 # Playwright names an override folder <name>_<platform>_special-<revision>, with only "-" turned into "_", so a platform
 # such as ubuntu20.04-x64 keeps its dot (registry source: browserDirectoryPrefix).
@@ -202,6 +205,8 @@ check 'no argument previews and removes nothing' test -d "$pw/chromium-1200" -a 
 mkdir -p "$tmp/noorca"
 for t in npm ps uname xcrun; do cp "$tmp/bin/$t" "$tmp/noorca/$t"; done
 ln -sf "$(command -v jq)" "$tmp/noorca/jq"
+# lsof is needed by the tmp and Library/Caches parts' in-use check, and a bare host still has it (in /usr/sbin, off this PATH).
+printf '#!/bin/sh\nexec %s "$@"\n' "$(command -v lsof)" > "$tmp/noorca/lsof"; chmod +x "$tmp/noorca/lsof"
 noorca() { rc=0; env -u AGENT_STATE_DIR FLEET_ORCA_APP_BIN="${APP_BIN:-$tmp/no-app}" PATH="$tmp/noorca:/usr/bin:/bin" bash "$script" --apply > "$tmp/output" 2>&1 || rc=$?; }
 listed() { mkdir -p "$HOME/agent-state"; printf 'coordinator x\nprune-repo %s\n' "$1" > "$HOME/agent-state/coordinator.conf"; }
 setup; age_stamp 8; listed "$tmp/repo"; noorca
@@ -248,7 +253,7 @@ check 'G3 remove() refuses inside a linked root' refused "$tmp/realpw0/chromium-
 setup; age_stamp 8; mv "$HOME/.npm" "$tmp/realnpm"; ln -s "$tmp/realnpm" "$HOME/.npm"; clean
 check 'G3 a linked npm cache is not cleaned' test -d "$tmp/realnpm/_npx/abc" -a ! -s "$tmp/npm.log"
 check 'G3 a linked npm cache is reported' has "$HOME/.npm is a link"
-check 'G3 a linked npm cache keeps the stamp' old_stamp
+check 'G3 a linked npm cache keeps the stamp' old_stamp npm
 setup; age_stamp 8; mv "$pw" "$tmp/realpw"; ln -s "$tmp/realpw" "$pw"; clean
 check 'G3 a linked browser cache is not cleaned' test -d "$tmp/realpw/chromium-1200"
 check 'G3 a linked browser cache is reported' has "$pw is a link"
@@ -276,7 +281,7 @@ for os in Darwin Linux; do
   check "$os apply advances the stamp" fresh_stamp
   caches "$os"; FAKE_PS_RC=1 clean
   check "$os unreadable process list keeps every cache" all_kept
-  check "$os unreadable process list keeps the stamp" old_stamp
+  check "$os unreadable process list keeps the stamp" old_stamp npm
 done
 caches Linux; echo state > "$HOME/.cache/yay/vcs.json"; clean
 check 'yay files that are not folders stay' test -f "$HOME/.cache/yay/vcs.json" -a -d "$HOME/.cache/yay"
@@ -288,7 +293,7 @@ for p in 'bun install' "$tmp/home/.bun/bin/bun add left-pad" 'bun --cwd /srv/app
   check "bun busy keeps both bun caches ($p)" test -f "$HOME/.bun/install/cache/blob" -a -f "$HOME/Library/Caches/bun/blob"
   check "bun busy leaves the others to be removed ($p)" test ! -e "$HOME/Library/Caches/node-gyp"
   check "bun busy is reported ($p)" has '.bun/install/cache skipped'
-  check "bun busy keeps the stamp ($p)" old_stamp
+  check "bun busy keeps the stamp ($p)" old_stamp bun
 done
 for p in 'bun run dev' 'bun test' 'bun /srv/server.js' 'sudo -u alice bun run start' 'claude -p run bun install later'; do
   caches Darwin; procs 00:05 "$p"; clean
@@ -299,7 +304,7 @@ for p in 'yay -S foo' 'env CI=1 yay -S foo' 'sudo -u alice yay -Syu' '/usr/bin/s
   check "yay busy keeps yay caches ($p)" test -f "$HOME/.cache/yay/foo/blob" -a -f "$HOME/.cache/yay/bar/blob"
   check "yay busy leaves the others to be removed ($p)" test ! -e "$HOME/.cache/go-build"
   check "yay busy is reported ($p)" has '.cache/yay skipped'
-  check "yay busy keeps the stamp ($p)" old_stamp
+  check "yay busy keeps the stamp ($p)" old_stamp plain
 done
 caches Linux; procs 00:05 'vim /etc/pacman.conf'; clean
 check 'a command that mentions pacman is not pacman' all_gone
@@ -313,7 +318,7 @@ linked() { # <Darwin|Linux> <path under HOME, empty for HOME> <file that must su
   check "a linked ${2:-HOME} is reported (${4:-apply})" has "$at is a link"
 }
 for os in Darwin Linux; do
-  linked "$os" .bun install/cache/blob; check "$os a linked .bun keeps the stamp" old_stamp
+  linked "$os" .bun install/cache/blob; check "$os a linked .bun keeps the stamp" old_stamp bun
   linked "$os" .bun/install cache/blob
   linked "$os" .bun/install/cache blob
   linked "$os" '' .bun/install/cache/blob
@@ -406,7 +411,7 @@ xcode; echo '{"devices": ' > "$FAKE_SIMS_FILE"; clean
 check 'malformed device JSON exits 1' test "$rc" -eq 1
 check 'malformed device JSON reports it' has 'cannot list simulators'
 check 'malformed device JSON touches no simulator' no_simctl_mutations
-check 'malformed device JSON keeps the stamp' old_stamp
+check 'malformed device JSON keeps the stamp' old_stamp simulators
 
 xcode; echo 'not json' > "$FAKE_TYPES_FILE"; clean
 check 'malformed device type JSON exits 1' test "$rc" -eq 1
@@ -430,7 +435,7 @@ for p in 'xcodebuild -scheme App build' '/Applications/Xcode.app/Contents/Develo
   xcode; procs 00:05 "$p"; clean
   check "Xcode busy removes nothing ($p)" xcode_kept
   check "Xcode busy is reported ($p)" has 'Xcode skipped'
-  check "Xcode busy keeps the stamp ($p)" old_stamp
+  check "Xcode busy keeps the stamp ($p)" old_stamp xcode
 done
 for p in '/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/XPCServices/com.apple.CoreSimulator.CoreSimulatorService.xpc/Contents/MacOS/com.apple.CoreSimulator.CoreSimulatorService' \
   '/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Resources/bin/simdiskimaged' 'claude -p run xcodebuild later'; do
@@ -469,7 +474,7 @@ check 'an unreadable simulator list fails the run' test "$rc" -eq 1
 check 'and runs no simctl delete at all' test -z "$(deleted)"
 xcode; FAKE_DELETE_RC=1 clean
 check 'a failed simulator delete fails the run' test "$rc" -eq 1
-check 'and keeps the stamp' old_stamp
+check 'and keeps the stamp' old_stamp simulators
 export FAKE_UNAME=Darwin; setup; age_stamp 8; : > "$FAKE_XCRUN_LOG"; clean
 check 'a Mac without Xcode folders never calls xcrun' no_calls
 check 'and advances the stamp' fresh_stamp
@@ -495,7 +500,7 @@ check 'apply with the store prune advances the stamp' fresh_stamp
 store_fixture; rm -rf "$tmp/external5"; mv "$st" "$tmp/external5"; ln -s "$tmp/external5" "$st"; clean
 check 'a linked store is left alone' test -d "$tmp/external5/proj/333333333333333333333333" -a -d "$tmp/external5/retired/gone"
 check 'a linked store is reported' has 'node-modules-store skipped'
-check 'a linked store keeps the stamp' old_stamp
+check 'a linked store keeps the stamp' old_stamp node-modules-store
 chmod -R u+w "$tmp/external5"
 
 # #2594: /tmp DerivedData copies and Claude scratch dirs. Fresh, mixed (old top, fresh inside), linked and in-use entries stay.
@@ -538,7 +543,8 @@ check 'tmp dry run keeps a DerivedData copy with a fresh file inside' has "kept 
 check 'tmp dry run keeps a DerivedData copy held open' has "kept $r/busy-dd (in use)"
 check 'tmp dry run keeps a scratch dir held open' has "kept $s/busy-session (in use)"
 check 'tmp dry run keeps a linked entry' has "kept $r/linked-dd (a link)"
-check 'tmp dry run deletes nothing and writes no tmp stamp' test -f "$r/old-dd/Build/blob" -a ! -e "$tstamp"
+check 'tmp dry run deletes nothing' test -f "$r/old-dd/Build/blob"
+check 'tmp dry run leaves the tmp stamp alone' old_stamp tmp
 
 clean
 check 'tmp apply removes stale DerivedData copies and scratch dirs' test ! -e "$r/old-dd" -a ! -e "$s/old-session"
@@ -558,7 +564,7 @@ r=$(cd -P "$WEEKLY_CACHE_TMP_ROOT" && pwd -P); s=$r/claude-$(id -u); tstamp=$WRA
 FAKE_LSOF_RC=1 clean
 check 'a failed lsof removes nothing in the tmp part' test -f "$r/old-dd/Build/blob" -a -f "$s/old-session/scratch/blob"
 check 'a failed lsof skips the tmp part and says so' has 'cannot list open files'
-check 'a failed lsof leaves the tmp stamp unwritten' test ! -e "$tstamp"
+check 'a failed lsof leaves the tmp stamp unwritten' old_stamp tmp
 
 setup; age_stamp 8; tmp_fixture
 r=$(cd -P "$WEEKLY_CACHE_TMP_ROOT" && pwd -P); s=$r/claude-$(id -u); tstamp=$WRAP_UP_STATE_DIR/weekly-cache-clean-tmp.stamp
@@ -569,6 +575,58 @@ check 'a linked Claude scratch root is reported' has "kept $r/claude-$(id -u) (a
 
 clean --bogus
 check 'an unknown argument exits 2' test "$rc" -eq 2
+
+# #2583 D: each part has its own stamp. LOW_DISK makes every part due, and a disk above the threshold leaves fresh stamps alone.
+unset FAKE_UNAME
+setup; age_stamp 0
+rc=0; WRAP_UP_LOW_DISK_GB=100000000 bash "$script" --apply > "$tmp/output" 2>&1 || rc=$?
+check 'LOW_DISK exit 0' test "$rc" -eq 0
+check 'LOW_DISK runs the npm part though its stamp is fresh' test ! -e "$HOME/.npm/_npx/abc"
+check 'LOW_DISK removes an unused browser though its stamp is fresh' test ! -e "$pw/chromium-1200"
+setup; age_stamp 0
+WRAP_UP_LOW_DISK_GB=0 bash "$script" --apply > "$tmp/output" 2>&1
+check 'a disk above the threshold leaves a fresh part alone' test -d "$HOME/.npm/_npx/abc" -a -d "$pw/chromium-1200"
+check 'and says it is not due' has 'playwright: not due'
+
+# A busy npm part writes no stamp. The parts that finished keep theirs, so the next round walks only the part still due.
+setup; age_stamp 8; procs 00:05 'npm exec cowsay'; clean
+check 'a busy npm part writes no stamp' old_stamp npm
+check 'the finished browser part is stamped' fresh_stamp playwright
+check 'and so are the other finished parts' fresh_stamp "bun plain tmp library-caches"
+check 'the browser part ran in the busy round' test ! -e "$pw/chromium-1200"
+mkdir -p "$pw/chromium-1200"; : > "$tmp/ps"; clean
+check 'the next round runs the npm part' test -s "$tmp/npm.log"
+check 'the finished browser part is not walked again' test -d "$pw/chromium-1200"
+check 'the npm part is stamped after its clean run' fresh_stamp npm
+
+# The node-modules-store prune runs on every daily round, even when every other part is not due.
+store_fixture; age_stamp 0; clean
+check 'a daily round with fresh stamps still prunes the old store key' test ! -e "$old"
+check 'and the retired store entry' test ! -e "$st/retired/gone"
+
+# #2583 D: Library/Caches age sweep (macOS). A stale entry is targeted; a fresh, in-use or linked entry, and a folder another part cleans, stay.
+lib_fixture() {
+  export FAKE_UNAME=Darwin; setup; age_stamp 8
+  L=$HOME/Library/Caches
+  mkdir -p "$L/fresh-app" "$L/busy-app/bin" "$L/stale-app/sub" "$tmp/external-lib"
+  echo x > "$L/fresh-app/blob"; echo x > "$L/busy-app/bin/tool"; echo x > "$L/stale-app/sub/blob"; echo x > "$tmp/external-lib/blob"
+  ln -s "$tmp/external-lib" "$L/linked-app"
+  find "$L/busy-app" "$L/stale-app" -exec touch -h -t 202001010000 {} +
+  procs 00:05 "$L/busy-app/bin/tool --serve"
+}
+lib_fixture; clean --dry-run
+check 'Library sweep dry run exit 0' test "$rc" -eq 0
+check 'a stale Library/Caches entry is listed for removal' has "would remove $L/stale-app ("
+check 'a fresh entry is kept' has "kept $L/fresh-app (changed in the last 30 days"
+check 'an entry a running process uses is kept' has "kept $L/busy-app (in use)"
+check 'a linked entry is kept' has "kept $L/linked-app (a link)"
+check 'the Library sweep dry run removes nothing' test -f "$L/stale-app/sub/blob" -a -f "$L/busy-app/bin/tool" -a -f "$tmp/external-lib/blob"
+check 'the dry run keeps the library stamp' old_stamp library-caches
+lib_fixture; clean
+check 'the apply removes the stale entry' test ! -e "$L/stale-app"
+check 'the apply keeps the fresh, in-use and linked entries' test -f "$L/fresh-app/blob" -a -f "$L/busy-app/bin/tool" -a -L "$L/linked-app" -a -f "$tmp/external-lib/blob"
+check 'the apply stamps the library part' fresh_stamp library-caches
+unset FAKE_UNAME
 
 [ "$fails" -eq 0 ] || { echo "$fails failed"; exit 1; }
 echo 'all passed'

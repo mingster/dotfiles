@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Weekly npm, npx, Playwright, IDE, updater, bun and yay cache cleanup (#2215 5A, #2384), and on macOS Xcode DerivedData,
 # CoreSimulator caches and shut down worker simulators (#2385), old /tmp DerivedData copies and agent scratch dirs (#2594,
-# clean_tmp), and old node-modules-store entries (#2386, nm_store_prune
-# in lib/node-modules-store.sh). wrap-up.sh --daily calls it; it acts only when the per host stamp
-# is 7 or more days old, so a missed day runs next time. The last output line is the summary for the round log.
+# clean_tmp), stale Library/Caches entries (#2583 D), and old node-modules-store entries (#2386, nm_store_prune
+# in lib/node-modules-store.sh). wrap-up.sh --daily calls it. Each part has its own stamp (weekly-cache-clean-<part>.stamp) and
+# runs once its interval has passed: 7 days, except the node-modules-store prune, which runs every round. Free space below
+# WRAP_UP_LOW_DISK_GB (default 100) makes every part due. The last output line is the summary for the round log.
 # Usage: weekly-cache-clean.sh [--dry-run|--apply]   (default: dry run)    Details: docs/agents/fleet-install.md
 set -uo pipefail
 
@@ -21,7 +22,6 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$here/lib/find-orca-dir.sh"
 
 state=${WRAP_UP_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team}
-stamp=$state/weekly-cache-clean.stamp
 npm_cache=$HOME/.npm
 # plain_caches are removed whole, bun_caches only while no bun install runs, and each folder in yay_cache only while neither
 # yay nor pacman runs. Entries of derived_data (untouched for a day) and sim_caches only while no Xcode tool runs.
@@ -29,9 +29,11 @@ bun_caches=("$HOME/.bun/install/cache")
 yay_cache=''
 derived_data=''
 sim_caches=''
+library_caches=''
 case "$(uname -s)" in
   Darwin)
     pw_cache=$HOME/Library/Caches/ms-playwright
+    library_caches=$HOME/Library/Caches
     bun_caches+=("$HOME/Library/Caches/bun")
     derived_data=$HOME/Library/Developer/Xcode/DerivedData
     sim_caches=$HOME/Library/Developer/CoreSimulator/Caches
@@ -47,15 +49,20 @@ export PATH="$PATH:$HOME/.asdf/shims"
 orca_cli=$(command -v orca) || { orca_cli=$(find_orca_dir) && orca_cli=$orca_cli/orca; } || orca_cli=''
 
 now=$(date +%s)
-last=$(cat "$stamp" 2>/dev/null)
-case "$last" in ''|*[!0-9]*) last=0 ;; esac
-if [ $((now - last)) -lt $((7 * 86400)) ]; then
-  note="not due (last run $(((now - last) / 86400)) days ago)"
-  [ "$dry" = 1 ] || { echo "weekly-cache-clean: $note"; exit 0; }
-else
-  note=due
-fi
-[ "$dry" = 0 ] || echo "dry run, nothing is removed; weekly step: $note"
+[ "$dry" = 0 ] || echo "dry run, nothing is removed"
+
+# Free KB on the data volume, read as wrap-up.sh does: macOS / is the sealed system volume, so the data volume is used there.
+probe_free_kb() {
+  local p=/
+  case "$(uname -s)" in Darwin) [ ! -d /System/Volumes/Data ] || p=/System/Volumes/Data ;; esac
+  df -Pk "$p" 2>/dev/null | awk 'NR == 2 { print $4 }'
+}
+# LOW_DISK (#2583 D): free space below WRAP_UP_LOW_DISK_GB makes every part due, whatever its stamp. An unreadable df does not.
+low_t=${WRAP_UP_LOW_DISK_GB:-100}
+case "$low_t" in ''|*[!0-9]*) low_t=100 ;; esac
+low_disk=0
+free_kb=$(probe_free_kb)
+case "$free_kb" in ''|*[!0-9]*) ;; *) [ "$free_kb" -ge "$((10#$low_t * 1048576))" ] || low_disk=1 ;; esac
 
 # <path under $HOME>: prints the first link among $HOME, each folder on the way down and the path itself.
 home_link() {
@@ -67,16 +74,6 @@ home_link() {
     case "$rel" in */*) rel=${rel#*/} ;; *) rel='' ;; esac
   done
 }
-
-cache_kb() {
-  local dir dirs=("$npm_cache" "$pw_cache")
-  for dir in "${bun_caches[@]}" "${plain_caches[@]}" ${yay_cache:+"$yay_cache"} ${derived_data:+"$derived_data" "$sim_caches"}; do
-    home_link "$dir" >/dev/null || dirs+=("$dir")
-  done
-  home_link "$(nm_store_root)" >/dev/null || dirs+=("$(nm_store_root)")
-  du -sck "${dirs[@]}" 2>/dev/null | awk 'END { print $1 + 0 }'
-}
-before=$(cache_kb)
 
 # "<elapsed> <command>" per process. An unreadable list means nothing can be proven idle, so every part is skipped.
 list_procs() { ps -axww -o etime=,command= 2>/dev/null; }
@@ -173,7 +170,24 @@ tool_busy() { # <bun|yay|xcode>
 
 skipped=''
 failed=0
+freed_kb=0 # KB removed, counted by delete() and by the npm cache step (one du pass each)
 skip() { echo "Skip $1: $2"; skipped="${skipped:+$skipped, }$1 skipped"; }
+# Each part has its own stamp and runs once <days> have passed since its last clean run; LOW_DISK makes every part due. Only an apply
+# that ends with no skip and no failure in the part writes its stamp, so a busy or failed part is tried again next round while the
+# parts that finished are not walked again. A dry run lists every part and writes nothing.
+stamp_of() { printf '%s\n' "$state/weekly-cache-clean-$1.stamp"; }
+run_part() { # <part> <days> <function>
+  local part=$1 days=$2 fn=$3 before_skipped=$skipped before_failed=$failed last
+  last=$(cat "$(stamp_of "$part")" 2>/dev/null); case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  if [ "$dry" = 0 ] && [ "$low_disk" = 0 ] && [ $((now - last)) -lt $((days * 86400)) ]; then
+    echo "$part: not due"; return 0
+  fi
+  "$fn"
+  [ "$dry" = 0 ] && [ "$skipped" = "$before_skipped" ] && [ "$failed" = "$before_failed" ] || return 0
+  if ! { mkdir -p "$state" && echo "$now" > "$(stamp_of "$part")"; }; then
+    echo "weekly-cache-clean: failed, cannot write $(stamp_of "$part")"; failed=1
+  fi
+}
 stale_browsers=() # full paths of the browser folders clean_playwright chose to remove: the only ones remove() accepts there
 # <path>: one of the listed cache folders, or something directly in yay_cache, derived_data or sim_caches.
 listed_cache() {
@@ -184,11 +198,13 @@ listed_cache() {
   done
   return 1
 }
-delete() { # <path>, already cleared by remove()
+delete() { # <path>, already cleared by remove(); its one du pass sizes it, and a removed size counts toward the freed total
+  local kb
   [ -e "$1" ] || return 0
-  if [ "$dry" = 1 ]; then echo "would remove $1 ($(du -sk "$1" 2>/dev/null | cut -f1) KB)"; return 0; fi
+  kb=$(du -sk "$1" 2>/dev/null | cut -f1)
+  if [ "$dry" = 1 ]; then echo "would remove $1 (${kb:-0} KB)"; return 0; fi
   echo "remove $1"
-  rm -rf -- "$1"
+  rm -rf -- "$1" && freed_kb=$((freed_kb + ${kb:-0}))
 }
 # <path>: _npx or something strictly inside it, a stale browser folder the scan chose, or a listed cache. No "." or ".."
 # segment. npm and Playwright: no link on the way down from the cache root, never a linked root. A listed cache: no link
@@ -222,7 +238,7 @@ remove() {
 }
 
 clean_npm() {
-  local who
+  local who kb
   [ -d "$npm_cache" ] || return 0
   [ ! -L "$npm_cache" ] || { skip npm "$npm_cache is a link"; return; }
   [ "$ps_ok" = 1 ] || { skip npm 'cannot list processes'; return; }
@@ -230,7 +246,9 @@ clean_npm() {
   if [ "$dry" = 1 ]; then
     echo "would run: npm cache clean --force --cache $npm_cache"
   elif command -v npm >/dev/null 2>&1; then
+    kb=$(du -sk "$npm_cache/_cacache" 2>/dev/null | cut -f1)
     (cd "$HOME" && npm cache clean --force --cache "$npm_cache") || { echo 'npm cache clean failed'; failed=1; return; }
+    freed_kb=$((freed_kb + ${kb:-0}))
   elif [ -d "$npm_cache/_cacache" ]; then
     skip npm 'npm is not on PATH'; return
   fi
@@ -375,15 +393,27 @@ clean_simulators() {
   done <<< "$rows"
 }
 
-# macOS only. The process list is read again here, because the parts before this one can take minutes.
-clean_xcode() {
+clean_bun() { local dir; for dir in "${bun_caches[@]}"; do clean_cache "$dir" bun; done; }
+clean_plain() { local dir; for dir in "${plain_caches[@]}"; do clean_cache "$dir"; done; [ -z "$yay_cache" ] || clean_cache "$yay_cache" yay; }
+
+# macOS only. The process list is read again here, because the parts before this one can take minutes. Skips <part> and returns 1
+# while an Xcode tool runs.
+xcode_idle() { # <part>
   local procs cmds who
+  procs=$(list_procs) || { skip "$1" 'cannot list processes'; return 1; }
+  cmds=$(commands "$procs")
+  if who=$(tool_busy xcode); then skip "$1" "a process is running: $who"; return 1; fi
+}
+clean_xcode() { # DerivedData
   [ -n "$derived_data" ] || return 0
   [ -e "$HOME/Library/Developer" ] || [ -L "$HOME/Library/Developer" ] || return 0
-  procs=$(list_procs) || { skip Xcode 'cannot list processes'; return; }
-  cmds=$(commands "$procs")
-  if who=$(tool_busy xcode); then skip Xcode "a process is running: $who"; return; fi
+  xcode_idle Xcode || return 0
   clean_cache "$derived_data"
+}
+clean_simulator_caches() { # CoreSimulator caches and the simulators
+  [ -n "$derived_data" ] || return 0
+  [ -e "$HOME/Library/Developer" ] || [ -L "$HOME/Library/Developer" ] || return 0
+  xcode_idle simulators || return 0
   clean_cache "$sim_caches"
   clean_simulators
 }
@@ -391,14 +421,11 @@ clean_xcode() {
 # /tmp leftovers (#2594): <tmp>/*-dd (DerivedData copies) and <tmp>/claude-<uid>/* (agent scratch dirs). A candidate goes only when
 # it is a plain directory this user owns, nothing in it changed for 3 days (find stops at the first fresh entry and never
 # follows a link; an unreadable tree counts as fresh) and no open file or cwd lies in it. Links are kept, never followed.
-# Own stamp (weekly-cache-clean-tmp.stamp), 7 days. A dry run lists the candidates and sizes and leaves the stamp alone.
+# Runs as the tmp part (its stamp is weekly-cache-clean-tmp.stamp, 7 days). A dry run lists the candidates and sizes.
 clean_tmp() {
-  local root scratch tmp_stamp last lsof_out lsof_rc cand dir fresh part_failed=0
+  local root scratch lsof_out lsof_rc cand dir fresh part_failed=0
   root=$(cd -P "${WEEKLY_CACHE_TMP_ROOT:-/tmp}" 2>/dev/null && pwd -P) || return 0
   scratch=$root/claude-$(id -u)
-  tmp_stamp=$state/weekly-cache-clean-tmp.stamp
-  last=$(cat "$tmp_stamp" 2>/dev/null); case "$last" in ''|*[!0-9]*) last=0 ;; esac
-  if [ "$dry" = 0 ] && [ $((now - last)) -lt $((7 * 86400)) ]; then echo 'tmp: not due'; return 0; fi
   [ "$ps_ok" = 1 ] || { skip tmp 'cannot list processes'; return; }
   command -v lsof >/dev/null 2>&1 || { skip tmp 'lsof is not installed'; return; }
   # A failed lsof may have listed only part of the processes, so nothing is removed on its output.
@@ -420,10 +447,36 @@ clean_tmp() {
     fi
     delete "$dir" || { echo "could not remove $dir"; part_failed=1; }
   done
-  if [ "$dry" = 0 ]; then
-    [ "$part_failed" = 0 ] || { failed=1; return; }
-    mkdir -p "$state" && echo "$now" > "$tmp_stamp" || { echo "weekly-cache-clean: failed, cannot write $tmp_stamp"; failed=1; }
-  fi
+  [ "$part_failed" = 0 ] || failed=1
+}
+
+# macOS only. Library/Caches entries that nothing has changed in the last 30 days (#2583 D). The folders the other parts clean
+# (Playwright, bun and the plain caches) are left to them. A link is kept, an entry with an open file or a running process in it
+# is kept, and a tree that cannot be read counts as fresh. Runs as the library-caches part (7 days).
+clean_library_caches() {
+  local dir other fresh lsof_out lsof_rc part_failed=0
+  [ -n "$library_caches" ] || return 0
+  [ "$ps_ok" = 1 ] || { skip Library/Caches 'cannot list processes'; return; }
+  command -v lsof >/dev/null 2>&1 || { skip Library/Caches 'lsof is not installed'; return; }
+  # A failed lsof may have listed only part of the processes, so nothing is removed on its output.
+  lsof_out=$(lsof -nP -Fn 2>/dev/null); lsof_rc=$?
+  [ "$lsof_rc" = 0 ] && [ -n "$lsof_out" ] || { skip Library/Caches 'cannot list open files'; return; }
+  if [ -L "$library_caches" ]; then skip Library/Caches "$library_caches is a link"; return; fi
+  [ -d "$library_caches" ] || return 0
+  for dir in "$library_caches"/*; do
+    [ -e "$dir" ] || [ -L "$dir" ] || continue
+    for other in "$pw_cache" "${bun_caches[@]}" "${plain_caches[@]}"; do [ "$dir" != "$other" ] || continue 2; done
+    if [ -L "$dir" ]; then echo "kept $dir (a link)"; continue; fi
+    [ -O "$dir" ] || continue
+    if ! fresh=$(find "$dir" -mmin -43200 -print -quit 2>/dev/null) || [ -n "$fresh" ]; then
+      echo "kept $dir (changed in the last 30 days, or unreadable)"; continue
+    fi
+    if grep -qF -- "$dir/" <<< "$cmds" || awk -v d="$dir" 'substr($0, 1, 1) == "n" { p = substr($0, 2); if (p == d || index(p, d "/") == 1) { f = 1; exit } } END { exit !f }' <<< "$lsof_out"; then
+      echo "kept $dir (in use)"; continue
+    fi
+    delete "$dir" || { echo "could not remove $dir"; part_failed=1; }
+  done
+  [ "$part_failed" = 0 ] || failed=1
 }
 
 clean_node_modules_store() {
@@ -440,21 +493,23 @@ clean_node_modules_store() {
 # Sourced by the tests to call remove() alone.
 [ "${BASH_SOURCE[0]}" = "$0" ] || return 0
 
-clean_npm
-clean_playwright
-for dir in "${bun_caches[@]}"; do clean_cache "$dir" bun; done
-for dir in "${plain_caches[@]}"; do clean_cache "$dir"; done
-[ -z "$yay_cache" ] || clean_cache "$yay_cache" yay
-clean_xcode
-clean_tmp
-clean_node_modules_store
+run_part npm 7 clean_npm
+run_part playwright 7 clean_playwright
+run_part bun 7 clean_bun
+run_part plain 7 clean_plain
+run_part xcode 7 clean_xcode
+run_part simulators 7 clean_simulator_caches
+run_part tmp 7 clean_tmp
+run_part library-caches 7 clean_library_caches
+# Every round, not behind a stamp: the prune keeps 2 keys per project and is age guarded (#2583 D).
+run_part node-modules-store 0 clean_node_modules_store
 
 if [ "$dry" = 1 ]; then
   echo "weekly-cache-clean: dry run${skipped:+; $skipped}"
   [ "$failed" = 0 ] || exit 1
   exit 0
 fi
-freed=$(awk -v b="$before" -v a="$(cache_kb)" 'BEGIN { printf "%.1fG", (b > a ? b - a : 0) / 1048576 }')
+freed=$(awk -v k="$freed_kb" 'BEGIN { printf "%.1fG", k / 1048576 }')
 if [ "$failed" = 1 ]; then
   echo "weekly-cache-clean: failed, freed $freed${skipped:+; $skipped}; retried next run"
   exit 1
@@ -463,5 +518,4 @@ if [ -n "$skipped" ]; then
   echo "weekly-cache-clean: partial, freed $freed; $skipped; retried next run"
   exit 0
 fi
-mkdir -p "$state" && echo "$now" > "$stamp" || { echo "weekly-cache-clean: failed, cannot write $stamp"; exit 1; }
 echo "weekly-cache-clean: ran, freed $freed"
