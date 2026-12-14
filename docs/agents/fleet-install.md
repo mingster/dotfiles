@@ -108,8 +108,10 @@ If a daemon ignores that signal, look at it before doing anything stronger.
 
 ## Weekly cache cleanup
 
-`script/weekly-cache-clean.sh`, called by `wrap-up.sh --daily` (#2215 decision 5A). It acts when its stamp
-(`weekly-cache-clean.stamp` in the agent-team state folder) is 7 or more days old, so a missed day runs next time.
+`script/weekly-cache-clean.sh`, called by `wrap-up.sh --daily` (#2215 decision 5A). Each part has its own stamp
+(`weekly-cache-clean-<part>.stamp` in the agent-team state folder) and runs when that stamp is 7 or more days old, so a
+missed day runs next time. Free space below `WRAP_UP_LOW_DISK_GB` makes every part due. The node-modules-store prune
+runs every round. The Library/Caches sweep (macOS) removes entries untouched for 30 days, keeping links and entries in use.
 The daily round log gets one line: ran (with the space freed), not due, partial (with what was skipped) or failed.
 The full listing is in the daily detail log.
 The cleanup takes minutes, so an apply round starts it apart from the round with its own limit of 1800 seconds
