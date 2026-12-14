@@ -40,10 +40,17 @@ sync_save() {
   guarded_sync_rm "$out.tmp"
   return 1
 }
+# <counter file>: one more round in a row that left agent-state behind; the second marks it stuck.
+sync_count() {
+  local n
+  n=$(cat "$1" 2>/dev/null); case "$n" in ''|*[!0-9]*) n=0 ;; esac
+  n=$((n + 1)); echo "$n" > "$1"
+  [ "$n" -lt 2 ] || sync_stuck=1
+}
 # A peer's agent-state is fast forwarded only when it is on main, has no tracked edits and no commits of its own.
 # Otherwise it is left as it is, and copies of those commits and edits go to the state directory.
 sync_agent_state() { # <checkout>
-  local d=$1 branch dirty ahead kind saved='' failed='' file n count="$sync_state/agent-state-sync.rounds"
+  local d=$1 branch dirty ahead kind saved='' failed='' file count="$sync_state/agent-state-sync.rounds"
   [ -e "$d/.git" ] && git -C "$d" remote get-url origin >/dev/null 2>&1 || return 0
   if coordinator_runs_board_done; then echo 'agent-state: coordinator, skipped'; return 0; fi
   if [ "$sync_dry" = 1 ]; then echo "[dry-run] sync $(sync_short "$d")"; return 0; fi
@@ -54,9 +61,10 @@ sync_agent_state() { # <checkout>
   fi
   branch=$(git -C "$d" symbolic-ref --quiet --short HEAD || true)
   if [ "$branch" = main ] && [ -z "$dirty" ] && [ "$ahead" = 0 ]; then
-    guarded_sync_rm "$count"
-    if sync_git -C "$d" merge -q --ff-only origin/main >/dev/null 2>&1; then echo "agent-state: at $(git -C "$d" rev-parse --short HEAD)"
-    else sync_defer 'fast forward failed'; fi
+    if sync_git -C "$d" merge -q --ff-only origin/main >/dev/null 2>&1; then
+      guarded_sync_rm "$count"
+      echo "agent-state: at $(git -C "$d" rev-parse --short HEAD)"
+    else sync_count "$count"; sync_defer 'fast forward failed'; fi
     return 0
   fi
   if [ "$ahead" != 0 ]; then
@@ -72,9 +80,7 @@ sync_agent_state() { # <checkout>
     if sync_save "$file" -C "$d" diff --binary HEAD; then saved="${saved:+$saved, }patch $(sync_short "$file")"
     else failed="$failed, patch write failed"; fi
   fi
-  n=$(cat "$count" 2>/dev/null); case "$n" in ''|*[!0-9]*) n=0 ;; esac
-  n=$((n + 1)); echo "$n" > "$count"
-  [ "$n" -lt 2 ] || sync_stuck=1
+  sync_count "$count"
   saved="$saved$failed"; saved=${saved#, }
   sync_defer "$kind${saved:+ ($saved)}"
 }

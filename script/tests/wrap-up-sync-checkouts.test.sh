@@ -2,6 +2,7 @@
 # shellcheck source=lib/asdf-pin.sh
 . "$(cd "$(dirname "$0")" && pwd)/lib/asdf-pin.sh"
 # #2592: sync_checkouts, the git only step that opens wrap-up.sh --daily, against throwaway origin and clone pairs.
+# Covers script/lib/sync-checkouts.sh (the changed test selector maps the library to this file).
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
 wrap_up="$root/script/wrap-up.sh"
@@ -18,6 +19,13 @@ mkdir -p "$HOME" "$tmp/bin"
 printf '#!/bin/sh\necho "{}"\n' > "$tmp/bin/orca"
 chmod +x "$tmp/bin/orca"
 export WRAP_UP_ORCA_APP_BIN="$tmp/bin" WRAP_UP_EXTRA_BIN=
+# A daily round that reaches its end cleans caches and prunes node versions: never let it reach the real tools.
+for tool in brew bun asdf gh; do
+  printf '#!/bin/sh\nexit 0\n' > "$tmp/bin/$tool"
+  chmod +x "$tmp/bin/$tool"
+done
+export PATH="$tmp/bin:$PATH"
+unset BUN_INSTALL BUN_INSTALL_CACHE_DIR HOMEBREW_CACHE WRAP_UP_ISSUE_REPO
 
 pass=0 fail=0
 check() {
@@ -88,6 +96,20 @@ reset_case
 echo new > "$tmp/agent-state/untracked"
 sync
 check 'untracked files do not block the fast forward' test "$(head_of "$tmp/agent-state")" = "$(tip agent-state)"
+
+reset_case
+echo mine > "$tmp/agent-state/blocker"
+echo theirs > "$tmp/agent-state.writer/blocker"
+git -C "$tmp/agent-state.writer" add blocker
+commit "$tmp/agent-state.writer" blocker theirs
+git -C "$tmp/agent-state.writer" push -q origin main
+before=$(head_of "$tmp/agent-state")
+printf 'mine\n' > "$tmp/agent-state/blocker"
+sync
+check 'a failed fast forward is deferred' has "$out" 'deferred agent-state fast forward failed'
+sync
+check 'a failed fast forward counts toward the streak' test "$rc" -eq 1
+check 'the file in the way is untouched' test "$(cat "$tmp/agent-state/blocker")" = mine -a "$(head_of "$tmp/agent-state")" = "$before"
 
 reset_case
 printf 'coordinator %s\n' "$(hostname -s 2>/dev/null || uname -n | cut -d. -f1)" > "$tmp/coordinator.conf"
