@@ -484,6 +484,12 @@ sweep_finished_worktrees() {
       | .result.workers[]? | select(ended) | (.dispatchId // "") as $id
       | (('"$(jq_worker_row_path_finish_expr)"'), ($cwd[(.terminal | strings) // ""] // "")) | select(. != "") | [$id, .] | @tsv' "$tmp/worker-pages" > "$tmp/sweep-ended-dispatch-raw" 2>/dev/null \
     || : > "$tmp/sweep-ended-dispatch-raw"
+  # A row that names only its worktree id gets its path from the worktree list (#2590).
+  jq -r --slurpfile w "$wt_json" "$(jq_dispatch_ended_def)"'
+      ([$w[0].result.worktrees[]? | {key: (.id // ""), value: (.path // .workspacePath // "")}] | from_entries) as $byid
+      | .result.workers[]? | select(ended) | (.dispatchId // "") as $id
+      | (.worktreeId // .projection.worktreeId // "") as $wid
+      | select($wid != "" and (($byid[$wid] // "") != "")) | [$id, $byid[$wid]] | @tsv' "$tmp/worker-pages" >> "$tmp/sweep-ended-dispatch-raw" 2>/dev/null || true
   while IFS=$'\t' read -r id path; do printf '%s\t%s\n' "$id" "$(sweep_real "$path")"; done < "$tmp/sweep-ended-dispatch-raw" > "$tmp/sweep-ended-dispatch-paths"
   # A row that names its worktree by Orca id only.
   jq -r "$(jq_dispatch_ended_def)"'.result.workers[]? | select(ended) | (.worktreeId // .projection.worktreeId // empty)' \

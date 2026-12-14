@@ -60,7 +60,7 @@ mk() {
   echo "$1" > "$tmp/wt/$1/$1.txt"; git -C "$tmp/wt/$1" add "$1.txt"; git -C "$tmp/wt/$1" commit -qm "$1"
   git -C "$repo" worktree lock "$tmp/wt/$1"
 }
-for n in verify-old verify-fail verify-recent verify-open verify-dirty build-old; do mk "$n"; done
+for n in verify-old verify-fail verify-recent verify-open verify-dirty build-old verify-id publish-old rebuild-old; do mk "$n"; done
 # Dispatches: <name> ended <days ago> (or running). Each row names its worktree by workspace.
 ended_row() { printf '{"dispatchId":"d-%s","state":"completed","workspace":"repo::%s"}' "$1" "$tmp/wt/$2"; }
 {
@@ -70,16 +70,19 @@ ended_row() { printf '{"dispatchId":"d-%s","state":"completed","workspace":"repo
   ended_row recent verify-recent; printf ','
   ended_row open verify-open; printf ','
   ended_row dirty verify-dirty; printf ','
-  ended_row build build-old
+  ended_row build build-old; printf ','
+  ended_row publish publish-old; printf ','
+  ended_row rebuild rebuild-old; printf ','
+  printf '{"dispatchId":"d-id","state":"completed","worktreeId":"w-verify-id"}'
   printf '],"page":{"hasMore":false}}}\n'
 } > "$FAKE_DIR/workers.json"
 show() { printf '{"ok":true,"result":{"dispatch":{"completedAt":"%s"}}}\n' "$2" > "$FAKE_DIR/show-d-$1.json"; }
-show old "$(ago 5)"; show fail "$(ago 5)"; show recent "$(ago 1)"; show open "$(ago 5)"; show dirty "$(ago 5)"; show build "$(ago 5)"
+show old "$(ago 5)"; show fail "$(ago 5)"; show recent "$(ago 1)"; show open "$(ago 5)"; show dirty "$(ago 5)"; show build "$(ago 5)"; show publish "$(ago 5)"; show rebuild "$(ago 5)"; show id "$(ago 5)"
 printf '[{"number":120,"headRefName":"verify-open","headRefOid":"x","state":"OPEN"}]\n' > "$FAKE_DIR/pr-verify-open.json"
 echo dirty > "$tmp/wt/verify-dirty/untracked.txt"
 {
   printf '{"ok":true,"result":{"worktrees":[{"id":"w-main","path":"%s","isMainWorktree":true}' "$repo"
-  for n in verify-old verify-fail verify-recent verify-open verify-dirty build-old; do printf ',{"id":"w-%s","path":"%s"}' "$n" "$tmp/wt/$n"; done
+  for n in verify-old verify-fail verify-recent verify-open verify-dirty build-old verify-id publish-old rebuild-old; do printf ',{"id":"w-%s","path":"%s"}' "$n" "$tmp/wt/$n"; done
   printf ']}}\n'
 } > "$FAKE_DIR/wts.json"
 : > "$FAKE_DIR/rm.log"
@@ -106,6 +109,11 @@ rm -f "$tmp/wt-archive"
 # Apply: the archive is written first, checked, and only then the worktree is removed.
 run --apply
 exists verify-old && fail 'verify-old was not removed'
+# A worktree named only by id, and the publish and rebuild roles, are archived and removed the same way.
+for n in verify-id publish-old rebuild-old; do
+  exists "$n" && fail "$n was not removed"
+  [ -f "$tmp/wt-archive/repo_$n/status.txt" ] || fail "$n has no archive"
+done
 dest="$tmp/wt-archive/repo_verify-old"
 [ "$(find "$dest/patches" -name '*.patch' | wc -l | tr -d ' ')" -eq 1 ] || fail 'the archive has no patch for the local commit'
 [ -f "$dest/status.txt" ] || fail 'the archive has no status file'
