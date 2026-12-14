@@ -1,0 +1,1 @@
+- The daily wrap-up round now starts with a git only sync (60 s): a peer's agent-state is fast forwarded, or left as it is with a bundle and patch copy and a deferred note (counted as a failure from the second round), and clean managed main checkouts are fast forwarded. The Linux daily disk round runs the same sync first (`wrap-up.sh --sync-checkouts`). (#2592)

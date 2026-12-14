@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# shellcheck source=lib/asdf-pin.sh
+. "$(cd "$(dirname "$0")" && pwd)/lib/asdf-pin.sh"
 # Tests for linux-daily-disk-round.sh in a temp HOME with fake df, journalctl and hostname.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
@@ -6,7 +8,7 @@ script="$root/script/linux-daily-disk-round.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home"
-unset NODE_MODULES_STORE WRAP_UP_LOW_DISK_GB LINUX_ROUND_BIG_LOG_KB
+unset NODE_MODULES_STORE WRAP_UP_LOW_DISK_GB LINUX_ROUND_BIG_LOG_KB AGENT_STATE_DIR BOARD_DONE_COORDINATOR_CONF WRAP_UP_STATE_DIR XDG_STATE_HOME
 mkdir -p "$tmp/bin" "$HOME/.orca/logs"
 export PATH="$tmp/bin:/usr/bin:/bin"
 printf '#!/bin/sh\necho "$*" >>"%s/journal.log"\n' "$tmp" >"$tmp/bin/journalctl"
@@ -67,6 +69,31 @@ rc=0; bash "$script" --apply >/dev/null || rc=$?
 check 'failed vacuum fails the round' test "$rc" -eq 1
 rc=0; bash "$script" --bogus >/dev/null 2>&1 || rc=$?
 check 'unknown option is rejected' test "$rc" -eq 2
+
+
+# #2592: the round starts with the checkout sync. A throwaway origin with an agent-state clone one change behind.
+export GIT_CONFIG_GLOBAL="$tmp/gitconfig" GIT_CONFIG_NOSYSTEM=1
+git config --global user.name t
+git config --global user.email t@example.invalid
+git init -q --bare "$tmp/origin.git"
+git -C "$tmp/origin.git" symbolic-ref HEAD refs/heads/main
+git clone -q "$tmp/origin.git" "$tmp/writer" 2>/dev/null
+git -C "$tmp/writer" checkout -q -b main 2>/dev/null
+publish() { echo "$1" >"$tmp/writer/file"; git -C "$tmp/writer" add file; git -C "$tmp/writer" commit -qm "$1"; git -C "$tmp/writer" push -q origin main; }
+publish one
+git clone -q "$tmp/origin.git" "$HOME/agent-state"
+publish two
+printf '#!/bin/sh\nexit 0\n' >"$tmp/bin/journalctl"
+bash "$script" >/dev/null
+check 'dry run does not move agent-state' grep -qx one "$HOME/agent-state/file"
+rc=0; bash "$script" --apply >/dev/null || rc=$?
+check 'apply fast forwards agent-state' test "$rc" -eq 0 -a "$(cat "$HOME/agent-state/file")" = two
+echo local-edit >"$HOME/agent-state/file"
+rc=0; out=$(bash "$script" --apply) || rc=$?
+check 'a dirty agent-state is deferred, first round passes' test "$rc" -eq 0 -a "$(cat "$HOME/agent-state/file")" = local-edit
+check 'the deferral is printed' has "$out" 'deferred agent-state dirty'
+rc=0; bash "$script" --apply >/dev/null || rc=$?
+check 'the second dirty round fails' test "$rc" -eq 1
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
