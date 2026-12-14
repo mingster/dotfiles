@@ -134,6 +134,12 @@ its browser back with `playwright install`.
 A host with no Orca CLI reads the main checkouts from the `prune-repo <path>` lines of `coordinator.conf` instead. When
 none of them has Playwright installed, no browser is removed and the run still counts as complete.
 
+macOS simulators (#2584) are classified by name. A simulator whose name is a stock device type from
+`xcrun simctl list devicetypes -j` is stock, and any other name is a worker's. A Shutdown worker simulator idle for 3 or
+more days is deleted. A Shutdown stock simulator idle for 14 or more days is erased (`simctl erase`, the device stays).
+Idle time is `lastBootedAt`, or the device folder's modification time when simctl has no boot time. A booted simulator,
+or one with no known idle time, is never touched. Unparseable `simctl` JSON touches nothing and fails the run.
+
 The stamp updates only when both parts ran, so a skipped part is retried the next day.
 
 The bun cache is not part of this step. The daily round already handles it.

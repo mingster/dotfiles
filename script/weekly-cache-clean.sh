@@ -333,30 +333,45 @@ clean_cache() {
   done
 }
 
-# Shut down simulators that agent workers created, as "<udid> <name>" lines. Stock device names never match.
-worker_sims() {
-  local json
-  json=$(xcrun simctl list devices -j 2>/dev/null) || return 1
-  jq -r '.devices[][] | select(.state == "Shutdown" and (.name | test("^(verify|rework|w|r)[0-9-]+.*sim")))
-    | "\(.udid) \(.name | gsub("\n"; " "))"' <<< "$json"
+# Shutdown simulators as "<udid>\t<name>\t<stock|worker>\t<last boot epoch or empty>" rows. A stock device is one whose name
+# is a device type simctl knows; any other name belongs to a worker (#2584). Malformed JSON, or an empty device type list,
+# fails the whole listing, so nothing is classified or touched.
+sim_rows() {
+  local devs types stock
+  devs=$(xcrun simctl list devices -j 2>/dev/null) || return 1
+  types=$(xcrun simctl list devicetypes -j 2>/dev/null) || return 1
+  stock=$(jq -ec '[.devicetypes[].name]' <<< "$types" 2>/dev/null) && [ "$stock" != '[]' ] || return 1
+  jq -r --argjson stock "$stock" '
+    .devices | if type == "object" then . else error("no devices") end
+    | .[][] | select(.state == "Shutdown")
+    | (.name | gsub("\t"; " ")) as $n
+    | [.udid, $n, (if ($stock | any(. == $n)) then "stock" else "worker" end),
+       (if .lastBootedAt then (.lastBootedAt | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) else "" end)]
+    | @tsv' <<< "$devs" || return 1
 }
 
+# Worker simulators are deleted after 3 idle days, stock ones erased after 14 (erase keeps the device, drops its data).
+# Idle time is lastBootedAt, or the device folder's modification time when simctl has no boot time. Neither known: kept.
 clean_simulators() {
-  local devices=$HOME/Library/Developer/CoreSimulator/Devices link sims udid name
+  local devices=$HOME/Library/Developer/CoreSimulator/Devices link rows udid name kind boot days min verb
   # No CoreSimulator folder, no devices of this user: simctl is not asked at all.
   [ -d "${devices%/*}" ] || [ -L "${devices%/*}" ] || return 0
   if link=$(home_link "$devices"); then skip simulators "$link is a link"; return; fi
   command -v xcrun >/dev/null 2>&1 && xcrun --find simctl >/dev/null 2>&1 || { echo 'no simctl, simulators left alone'; return 0; }
+  rows=$(sim_rows) || { echo 'cannot list simulators'; failed=1; return; }
   if [ "$dry" = 1 ]; then echo 'would run: xcrun simctl delete unavailable'
   else xcrun simctl delete unavailable || { echo 'simctl delete unavailable failed'; failed=1; }
   fi
-  sims=$(worker_sims) || { echo 'cannot list simulators'; failed=1; return; }
-  while read -r udid name; do
+  while IFS=$'\t' read -r udid name kind boot; do
     [ -n "$udid" ] || continue
-    if [ "$dry" = 1 ]; then echo "would delete simulator $name ($udid)"; continue; fi
-    echo "delete simulator $name ($udid)"
-    xcrun simctl delete "$udid" || { echo "could not delete simulator $udid"; failed=1; }
-  done <<< "$sims"
+    [ -n "$boot" ] || boot=$(date -r "$devices/$udid" +%s 2>/dev/null) || continue
+    days=$(( (now - boot) / 86400 ))
+    if [ "$kind" = stock ]; then min=14; verb=erase; else min=3; verb=delete; fi
+    [ "$days" -ge "$min" ] || continue
+    if [ "$dry" = 1 ]; then echo "would $verb simulator $name ($udid), $kind, idle $days days"; continue; fi
+    echo "$verb simulator $name ($udid), $kind, idle $days days"
+    xcrun simctl "$verb" "$udid" || { echo "could not $verb simulator $udid"; failed=1; }
+  done <<< "$rows"
 }
 
 # macOS only. The process list is read again here, because the parts before this one can take minutes.
@@ -396,6 +411,7 @@ clean_node_modules_store
 
 if [ "$dry" = 1 ]; then
   echo "weekly-cache-clean: dry run${skipped:+; $skipped}"
+  [ "$failed" = 0 ] || exit 1
   exit 0
 fi
 freed=$(awk -v b="$before" -v a="$(cache_kb)" 'BEGIN { printf "%.1fG", (b > a ? b - a : 0) / 1048576 }')
