@@ -1,0 +1,1 @@
+Weekly cache clean: each part keeps its own 7-day stamp, so a busy part no longer re-runs the parts that finished. Free space under 100 GB makes the cleanup due on every round, the node-modules-store prune runs on every daily round, and macOS Library/Caches entries untouched for 30 days are removed unless a process uses them.
