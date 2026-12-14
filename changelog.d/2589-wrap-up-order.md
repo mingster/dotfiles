@@ -1,0 +1,1 @@
+- wrap-up daily round: host-wide disk steps now run before the per repo sweeps, and the round line shows the last weekly cache cleanup outcome as `weekly=<status>:<freed>` (`weekly=unknown` when there is none). (#2589)
