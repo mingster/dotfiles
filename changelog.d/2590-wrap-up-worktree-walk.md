@@ -1,0 +1,3 @@
+- Wrap-up: a scheduled round that runs out of worktree budget saves its place, so the next round reaches the worktrees at the end of the list.
+- Finished worktree sweep: a verify, rebuild or publish worktree with local-only commits, whose dispatch ended over 72 hours ago, is archived as patches before removal. A failed archive keeps it.
+- Wrap-up: a dispatch of an unpaired peer that stays unpaired for 7 days no longer pins its worktree.

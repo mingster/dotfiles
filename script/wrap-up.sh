@@ -1198,6 +1198,18 @@ echo '[]' > "$tmp/prs"
 : > "$tmp/open-heads"
 : > "$tmp/active"
 inventory_read=0
+# A dispatch of an unpaired peer counts as ended once this host has seen it unpaired for 7 days (#2590). Orca cannot show its
+# age here, so the first sighting is recorded in the state dir, on --apply only: a dry run never writes state.
+unpaired_seen=${WRAP_UP_STATE_DIR-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team}/wrap-up-unpaired-seen
+unpaired_expired() { # <dispatch id>
+  local first
+  first=$(awk -F '\t' -v d="$1" '$1 == d { print $2; exit }' "$unpaired_seen" 2>/dev/null)
+  if [ -z "$first" ]; then
+    [ "$apply" -ne 1 ] || { mkdir -p "$(dirname "$unpaired_seen")" && printf '%s\t%s\n' "$1" "$(date +%s)" >> "$unpaired_seen"; } 2>/dev/null || true
+    return 1
+  fi
+  [ $(( $(date +%s) - first )) -ge $((7 * 86400)) ]
+}
 # Asks Orca about each unsettled row of the worker-list page(s) in $1; paths a live one names go to $tmp/active.
 resolve_dispatch_rows() {
   local dispatch status owned row_path
@@ -1225,8 +1237,14 @@ resolve_dispatch_rows() {
     elif jq -e '.error.code == "remote_runtime_unavailable" or .error.code == "peer_changed" or (.error.message | startswith("Unknown environment") or startswith("Remote Dispatch"))' "$tmp/show" >/dev/null 2>&1; then
       # Ran on a host this one no longer pairs with (peer_changed), or one that is offline now (issue 855): its worktree and browser live
       # there, that host's wrap-up owns them. A path its row names may still be here, so that one stays.
-      [ -z "$row_path" ] || echo "$row_path" >> "$tmp/active"
-      echo "Warning: worker-show failed for dispatch $dispatch on an unpaired host; skipped." >&2
+      if unpaired_expired "$dispatch"; then
+        # Unpaired for 7 days or more: counted as ended, so it pins nothing (#2590).
+        echo "$dispatch" >> "$tmp/unpaired-expired"
+        echo "Warning: dispatch $dispatch has been unpaired for 7 days; counted as ended." >&2
+      else
+        [ -z "$row_path" ] || echo "$row_path" >> "$tmp/active"
+        echo "Warning: worker-show failed for dispatch $dispatch on an unpaired host; skipped." >&2
+      fi
     else
       echo "Warning: worker-show failed for $dispatch; retaining all worktrees." >&2; fail_item "dispatch $dispatch" 'worker-show failed; all worktrees kept'
       echo '*' >> "$tmp/active"
@@ -2397,15 +2415,43 @@ process_worktree() {
     fi
   fi
 }
-while IFS= read -r -d '' field; do
-  case "$field" in
-    'worktree '*) path=${field#worktree }; branch=''; head=''; locked=0 ;;
-    'HEAD '*) head=${field#HEAD } ;;
-    'branch refs/heads/'*) branch=${field#branch refs/heads/} ;;
-    locked*) locked=1 ;;
-    '') process_worktree ;;
-  esac
-done < "$tmp/worktrees"
+# The walk (#2590): the main checkout (record 0) first, then the others from the cursor that the last round saved when its
+# worktree budget ran out, wrapping to the top. A cursor for a worktree that is gone starts from the top.
+# walk_worktrees <first> <end>: process the records whose index is in [first, end), in list order.
+wt_spent=''
+walk_worktrees() {
+  local idx=-1 take=0 field
+  while IFS= read -r -d '' field; do
+    case "$field" in
+      'worktree '*)
+        idx=$((idx+1)); take=0
+        [ "$idx" -ge "$1" ] && [ "$idx" -lt "$2" ] && take=1
+        path=${field#worktree }; branch=''; head=''; locked=0 ;;
+      'HEAD '*) head=${field#HEAD } ;;
+      'branch refs/heads/'*) branch=${field#branch refs/heads/} ;;
+      locked*) locked=1 ;;
+      '')
+        [ "$take" -eq 1 ] || continue
+        if [ -z "$wt_spent" ] && [ "$idx" -gt 0 ] && worktree_budget_spent; then wt_spent=$path; fi
+        process_worktree ;;
+    esac
+  done < "$tmp/worktrees"
+}
+wt_cursor_file=${WRAP_UP_STATE_DIR-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team}/wrap-up-worktree-cursor.${repo//\//_}
+wt_cursor=$(cat "$wt_cursor_file" 2>/dev/null) || wt_cursor=''
+wt_start=$(tr '\0' '\n' < "$tmp/worktrees" | sed -n 's/^worktree //p' \
+  | awk -v c="$wt_cursor" 'NR > 1 && $0 == c { print NR - 1; found = 1; exit } END { if (!found) print 1 }')
+walk_worktrees 0 1
+walk_worktrees "$wt_start" 1000000000
+walk_worktrees 1 "$wt_start"
+if [ "$apply" -eq 1 ]; then
+  if [ -n "$wt_spent" ]; then
+    mkdir -p "$(dirname "$wt_cursor_file")" && printf '%s\n' "$wt_spent" > "$wt_cursor_file" \
+      || echo "Warning: could not save the worktree cursor; the next round starts from the top." >&2
+  else
+    : > "$wt_cursor_file" 2>/dev/null || true # an empty cursor file means the walk starts from the top
+  fi
+fi
 [ "$apply" -eq 0 ] || git worktree prune || fail_item 'git worktree prune' 'failed'
 if [ "$terminals_read" -eq 1 ] && [ -s "$tmp/removed-paths" ]; then
   while IFS= read -r env_id; do
