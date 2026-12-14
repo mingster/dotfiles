@@ -89,6 +89,14 @@ has_line 'fleet-toolchain-check: coord-a apply: brew bun kept, ~/.bun/bin/bun is
 check "--apply runs no brew uninstall without a managed bun" "$(grep -q 'uninstall' "$brew_log" && echo 1 || echo 0)"
 grep -qF 'coord-a brew bun kept, ~/.bun/bin/bun is missing or does not run' <<<"$(tail -1 <<<"$out")"; check "--apply names the kept brew bun on the closing line" $?
 
+# 5b. brew list fails (a transient error) while bun is still in the Cellar: the uninstall still runs (#2588 review)
+mkdir -p "$tmp/prefix/Cellar/bun"
+printf '#!/usr/bin/env bash\necho "brew $*" >> "%s"\n[ "$*" = "--prefix" ] && { echo "%s"; exit 0; }\n[ "$*" = "uninstall bun" ] && exit 0\nexit 1\n' "$brew_log" "$tmp/prefix" > "$bin_c/brew"; chmod +x "$bin_c/brew"
+printf '#!/bin/sh\necho "1.4.4"\n' > "$tmp/home/.bun/bin/bun"; chmod +x "$tmp/home/.bun/bin/bun"
+out=$(run_apply --apply)
+has_line 'fleet-toolchain-check: coord-a apply: brew bun removed; ~/.bun/bin/bun is the bun source' "$out"; check "--apply removes brew bun when brew list fails but the Cellar still has bun" $?
+grep -qx 'brew uninstall bun' "$brew_log"; check "--apply runs brew uninstall bun when only the Cellar shows it" $?
+
 # 6. ~/.bun/bin/bun present but broken: same skip
 printf '#!/bin/sh\nexit 1\n' > "$tmp/home/.bun/bin/bun"; chmod +x "$tmp/home/.bun/bin/bun"
 out=$(run_apply --apply)

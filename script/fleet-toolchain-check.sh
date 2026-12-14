@@ -539,7 +539,7 @@ if command -v bun >/dev/null 2>&1; then
   esac
 fi
 # ~/.bun/bin is the only managed bun (#2588). Brew's copy goes only when the managed one runs, checked by its absolute path.
-if command -v brew >/dev/null 2>&1 && brew list --formula bun >/dev/null 2>&1; then
+if command -v brew >/dev/null 2>&1 && { brew list --formula bun >/dev/null 2>&1 || [ -d "\$(brew --prefix 2>/dev/null)/Cellar/bun" ]; }; then
   if [ -x "\$HOME/.bun/bin/bun" ] && "\$HOME/.bun/bin/bun" --version >/dev/null 2>&1; then
     if brew uninstall bun >/dev/null 2>&1; then echo '__bun_removed__ brew bun removed'; else echo '__bun_skipped__ brew uninstall bun failed'; fi
   else

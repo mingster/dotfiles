@@ -191,7 +191,7 @@ if command -v asdf >/dev/null 2>&1 && [ -x "$dot/script/prune-node-versions.sh" 
     esac
   fi
 fi
-if command -v brew >/dev/null 2>&1 && brew list --formula bun >/dev/null 2>&1; then echo drift_brew_bun; fi
+if command -v brew >/dev/null 2>&1 && { brew list --formula bun >/dev/null 2>&1 || [ -d "$(brew --prefix 2>/dev/null)/Cellar/bun" ]; }; then echo drift_brew_bun; fi
 # A managed ~/.bun/bin that the non-login PATH (orig_path, not the one this probe sets) does not reach (#2588)
 if [ -x "$HOME/.bun/bin/bun" ]; then
   case ":$orig_path:" in *":$HOME/.bun/bin:"*) ;; *) echo drift_bun_path ;; esac
