@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Weekly npm, npx, Playwright, IDE, updater, bun and yay cache cleanup (#2215 5A, #2384), and on macOS Xcode DerivedData,
-# CoreSimulator caches and shut down worker simulators (#2385), and old node-modules-store entries (#2386, nm_store_prune
+# CoreSimulator caches and shut down worker simulators (#2385), old /tmp DerivedData copies and agent scratch dirs (#2594,
+# clean_tmp), and old node-modules-store entries (#2386, nm_store_prune
 # in lib/node-modules-store.sh). wrap-up.sh --daily calls it; it acts only when the per host stamp
 # is 7 or more days old, so a missed day runs next time. The last output line is the summary for the round log.
 # Usage: weekly-cache-clean.sh [--dry-run|--apply]   (default: dry run)    Details: docs/agents/fleet-install.md
@@ -387,6 +388,43 @@ clean_xcode() {
   clean_simulators
 }
 
+# /tmp leftovers (#2594): <tmp>/*-dd (DerivedData copies) and <tmp>/claude-<uid>/* (agent scratch dirs). A candidate goes only when
+# it is a plain directory this user owns, nothing in it changed for 3 days (find stops at the first fresh entry and never
+# follows a link; an unreadable tree counts as fresh) and no open file or cwd lies in it. Links are kept, never followed.
+# Own stamp (weekly-cache-clean-tmp.stamp), 7 days. A dry run lists the candidates and sizes and leaves the stamp alone.
+clean_tmp() {
+  local root scratch tmp_stamp last lsof_out cand dir fresh part_failed=0
+  root=$(cd -P "${WEEKLY_CACHE_TMP_ROOT:-/tmp}" 2>/dev/null && pwd -P) || return 0
+  scratch=$root/claude-$(id -u)
+  tmp_stamp=$state/weekly-cache-clean-tmp.stamp
+  last=$(cat "$tmp_stamp" 2>/dev/null); case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  if [ "$dry" = 0 ] && [ $((now - last)) -lt $((7 * 86400)) ]; then echo 'tmp: not due'; return 0; fi
+  [ "$ps_ok" = 1 ] || { skip tmp 'cannot list processes'; return; }
+  command -v lsof >/dev/null 2>&1 || { skip tmp 'lsof is not installed'; return; }
+  lsof_out=$(lsof -nP -Fn 2>/dev/null)
+  [ -n "$lsof_out" ] || { skip tmp 'cannot list open files'; return; }
+  cand=("$root"/*-dd)
+  if [ -L "$scratch" ]; then echo "kept $scratch (a link)"
+  elif [ -d "$scratch" ]; then cand+=("$scratch"/*)
+  fi
+  for dir in "${cand[@]}"; do
+    [ -e "$dir" ] || [ -L "$dir" ] || continue
+    if [ -L "$dir" ]; then echo "kept $dir (a link)"; continue; fi
+    [ -d "$dir" ] && [ -O "$dir" ] || continue
+    if ! fresh=$(find "$dir" -mmin -4320 -print -quit 2>/dev/null) || [ -n "$fresh" ]; then
+      echo "kept $dir (changed in the last 3 days, or unreadable)"; continue
+    fi
+    if awk -v d="$dir" 'substr($0, 1, 1) == "n" { p = substr($0, 2); if (p == d || index(p, d "/") == 1) { f = 1; exit } } END { exit !f }' <<< "$lsof_out"; then
+      echo "kept $dir (in use)"; continue
+    fi
+    delete "$dir" || { echo "could not remove $dir"; part_failed=1; }
+  done
+  if [ "$dry" = 0 ]; then
+    [ "$part_failed" = 0 ] || { failed=1; return; }
+    mkdir -p "$state" && echo "$now" > "$tmp_stamp" || { echo "weekly-cache-clean: failed, cannot write $tmp_stamp"; failed=1; }
+  fi
+}
+
 clean_node_modules_store() {
   local rc=0 mode=--apply
   [ "$dry" = 0 ] || mode=--dry-run
@@ -407,6 +445,7 @@ for dir in "${bun_caches[@]}"; do clean_cache "$dir" bun; done
 for dir in "${plain_caches[@]}"; do clean_cache "$dir"; done
 [ -z "$yay_cache" ] || clean_cache "$yay_cache" yay
 clean_xcode
+clean_tmp
 clean_node_modules_store
 
 if [ "$dry" = 1 ]; then
