@@ -40,12 +40,14 @@ echo "$*" >> "$FAKE_XCRUN_LOG"
 case "$*" in
   '--find simctl') exit "${FAKE_FIND_RC:-0}" ;;
   'simctl list devices -j') [ "${FAKE_LIST_RC:-0}" = 0 ] || exit "$FAKE_LIST_RC"; cat "$FAKE_SIMS_FILE" ;;
+  'simctl list devicetypes -j') cat "$FAKE_TYPES_FILE" ;;
   'simctl delete '*) exit "${FAKE_DELETE_RC:-0}" ;;
 esac
 EOF
 chmod +x "$tmp/bin"/*
-export FAKE_XCRUN_LOG="$tmp/xcrun.log" FAKE_SIMS_FILE="$tmp/sims.json"
+export FAKE_XCRUN_LOG="$tmp/xcrun.log" FAKE_SIMS_FILE="$tmp/sims.json" FAKE_TYPES_FILE="$tmp/types.json"
 echo '{"devices":{}}' > "$FAKE_SIMS_FILE"
+echo '{"devicetypes":[{"name":"iPhone 17e"},{"name":"iPad Pro 13-inch (M5)"},{"name":"Apple Watch Series 11 (46mm)"}]}' > "$FAKE_TYPES_FILE"
 export PATH="$tmp/bin:$PATH" FAKE_NPM_LOG="$tmp/npm.log" FAKE_PS_FILE="$tmp/ps" FAKE_ORCA_FILE="$tmp/repos.json"
 
 setup() { # fresh HOME: npm caches, one project using chromium 1255, chromium 1200 and 1255 on disk
@@ -331,12 +333,16 @@ caches Darwin; mkdir -p "$HOME/Library/Caches/other"
 rm_call "$HOME/Library/Caches/other"
 check 'remove() refuses a folder that is not listed' refused "$HOME/Library/Caches/other"
 # #2385: Xcode DerivedData, CoreSimulator caches and worker simulators.
-sim() { printf '{"udid":"%s","name":"%s","state":"%s"}' "$1" "$2" "$3"; }
+# Boot times: old_boot is years before any stale cutoff, new_boot is now. A device with no lastBootedAt has an unknown age.
+old_boot=2020-01-01T00:00:00Z; new_boot=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+sim() { if [ -n "${4:-}" ]; then printf '{"udid":"%s","name":"%s","state":"%s","lastBootedAt":"%s"}' "$1" "$2" "$3" "$4"
+  else printf '{"udid":"%s","name":"%s","state":"%s"}' "$1" "$2" "$3"; fi; }
 { printf '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-2":['
-  sim U1 'verify-2385-sim' Shutdown; printf ,; sim U2 'rework12-iphone-sim' Shutdown; printf ,
-  sim U3 'w7-sim' Shutdown; printf ,; sim U4 'r-3 sim' Shutdown; printf ,; sim B1 'w12-sim' Booted; printf ,
-  sim S1 'iPhone 17e' Shutdown; printf ,; sim S2 'iPad Pro 13-inch (M5)' Shutdown; printf ,
-  sim S3 'iPhone 17e' Booted; printf ,; sim S4 'watch-sim' Shutdown; printf ,; sim S5 'my w1-sim' Shutdown
+  sim U1 'verify-2385-sim' Shutdown $old_boot; printf ,; sim U2 'rework12-iphone-sim' Shutdown $old_boot; printf ,
+  sim U3 'w7-sim' Shutdown $old_boot; printf ,; sim U4 'r-3 sim' Shutdown $old_boot; printf ,; sim B1 'w12-sim' Booted $old_boot; printf ,
+  sim F1 'impl-fresh-sim' Shutdown $new_boot; printf ,
+  sim S1 'iPhone 17e' Shutdown $old_boot; printf ,; sim S2 'iPad Pro 13-inch (M5)' Shutdown $new_boot; printf ,
+  sim S3 'iPhone 17e' Booted $old_boot; printf ,; sim S4 'watch-sim' Shutdown; printf ,; sim S5 'my w1-sim' Shutdown $old_boot
   printf ']}}\n'; } > "$tmp/sims.worker.json"
 dd_dir() { echo "$HOME/Library/Developer/Xcode/DerivedData"; }
 xcode() { # [Darwin|Linux]: fresh HOME with old and new DerivedData entries, a simulator cache and the simulator list
@@ -348,7 +354,8 @@ xcode() { # [Darwin|Linux]: fresh HOME with old and new DerivedData entries, a s
   echo x > "$dd/Active-ghi/Build/fresh"; touch -t 202001010000 "$dd/Active-ghi/Build" "$dd/Active-ghi"
 }
 xcode_kept() { [ -f "$dd/Old-abc/Build/blob" ] && [ -f "$sc/dyld/blob" ] && ! grep -q 'simctl delete' "$FAKE_XCRUN_LOG"; }
-deleted() { grep '^simctl delete' "$FAKE_XCRUN_LOG" | sort | tr '\n' ';'; }
+deleted() { grep '^simctl \(delete\|erase\)' "$FAKE_XCRUN_LOG" | LC_ALL=C sort | tr '\n' ';'; }
+touched() { grep -q '^simctl \(delete\|erase\) [^u]' "$FAKE_XCRUN_LOG"; } # a simulator UDID, not "delete unavailable"
 no_calls() { [ ! -s "$FAKE_XCRUN_LOG" ]; }
 
 xcode; clean
@@ -356,8 +363,8 @@ check 'old DerivedData entries go' test ! -e "$dd/Old-abc" -a ! -e "$dd/old.plis
 check 'a DerivedData entry newer than 24h stays' test -f "$dd/New-def/blob"
 check 'an old folder with a fresh file inside stays' test -f "$dd/Active-ghi/Build/fresh"
 check 'CoreSimulator caches go, the folder stays' test ! -e "$sc/dyld" -a -d "$sc"
-check 'only unavailable and shut down worker simulators are deleted' test "$(deleted)" = \
-  'simctl delete U1;simctl delete U2;simctl delete U3;simctl delete U4;simctl delete unavailable;'
+check 'workers shut down 3+ days are deleted, 14+ day stock is erased, nothing else' test "$(deleted)" = \
+  'simctl delete S5;simctl delete U1;simctl delete U2;simctl delete U3;simctl delete U4;simctl delete unavailable;simctl erase S1;'
 check 'Xcode apply advances the stamp' fresh_stamp
 
 xcode; clean --dry-run
@@ -365,7 +372,8 @@ check 'Xcode dry run lists the old DerivedData entry' has "would remove $dd/Old-
 check 'Xcode dry run does not list the new one' test -z "$(grep -F "$dd/New-def" "$tmp/output")"
 check 'Xcode dry run lists the simulator cache' has "would remove $sc/dyld ("
 check 'Xcode dry run lists worker simulators' has 'would delete simulator verify-2385-sim (U1)'
-check 'Xcode dry run does not list stock or booted ones' test -z "$(grep -E '\((B1|S[1-5])\)' "$tmp/output")"
+check 'Xcode dry run lists the 20-day stock erase' has 'would erase simulator iPhone 17e (S1): stock, not booted for '
+check 'Xcode dry run does not list booted, fresh or recent stock ones' test -z "$(grep -E '\((B1|F1|S[2-4])\)' "$tmp/output")"
 check 'Xcode dry run removes nothing' xcode_kept
 
 xcode Linux; clean
@@ -410,6 +418,13 @@ for at in Xcode/DerivedData/Linked CoreSimulator/Caches/Linked; do
   check "a linked entry is reported ($at)" has "$HOME/Library/Developer/$at is a link"
 done
 
+xcode; printf '{"devices": [' > "$FAKE_SIMS_FILE"; clean
+failed_and_untouched() { [ "$rc" -ne 0 ] && ! touched; }
+check 'an unparseable simulator list fails and touches no simulator' failed_and_untouched
+check 'an unparseable simulator list is reported' has 'cannot list simulators'
+xcode; printf '{"devicetypes": [' > "$FAKE_TYPES_FILE"; clean
+check 'unparseable device types fail and touch no simulator' failed_and_untouched
+echo '{"devicetypes":[{"name":"iPhone 17e"},{"name":"iPad Pro 13-inch (M5)"},{"name":"Apple Watch Series 11 (46mm)"}]}' > "$FAKE_TYPES_FILE"
 xcode; FAKE_FIND_RC=1 clean
 check 'without simctl no simulator is touched' test -z "$(deleted)"
 check 'without simctl the files still go and the stamp advances' test ! -e "$dd/Old-abc"

@@ -134,6 +134,13 @@ its browser back with `playwright install`.
 A host with no Orca CLI reads the main checkouts from the `prune-repo <path>` lines of `coordinator.conf` instead. When
 none of them has Playwright installed, no browser is removed and the run still counts as complete.
 
+On macOS, under the Xcode check, simulators are handled by device type name. A simulator whose name is not a stock
+device type (worker simulators such as `impl-*-sim` or `verify-*-ipad`) is deleted once it has been shut down for 3 days.
+A stock simulator shut down for 14 days is erased with `simctl erase`, which keeps the device and drops its app data.
+A booted simulator is never touched. Boot time is `lastBootedAt`, or the device folder's mtime when that is missing.
+If `simctl` cannot list the device types or devices, nothing is deleted or erased and the run fails.
+Dry run lists the candidates with their reasons. The test is `script/weekly-cache-clean-sims.test.sh`.
+
 The stamp updates only when both parts ran, so a skipped part is retried the next day.
 
 The bun cache is not part of this step. The daily round already handles it.
@@ -171,7 +178,7 @@ run `/fleet-disk-audit` (`.agents/skills/fleet-disk-audit/SKILL.md`). It is read
 node_modules store, Xcode DerivedData, CoreSimulator devices and runtimes, `Library/Caches`, the Linux `yay` cache and the
 count of Time Machine local snapshots.
 
-The weekly cleanup above covers only the npm cache and Playwright browsers. Everything else in the audit is the owner's
+The weekly cleanup above covers only the npm cache, Playwright browsers and worker or 14-day stock simulators. Everything else in the audit is the owner's
 call. For snapshots the audit prints `tmutil thinlocalsnapshots / 100000000000 4` and the owner runs it by hand. The
 skill never deletes, and it lists the protected paths (`~/bin2`, `~/backup`, `~/MEGA`, `~/.Trash`, `~/Downloads`,
 `Claude/vm_bundles`, `Cursor/User`, active worktrees) that need explicit owner confirmation.
