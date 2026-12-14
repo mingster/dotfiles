@@ -64,7 +64,7 @@ jq_dispatch_ended_def() {
 }
 jq_worker_row_path_finish_expr() { printf '%s' '((.workspace // .worktreeId // .projection.workspace.id // "") | split("::")[1] // "")'; }
 
-# --scheduled: one round on this host. Lock, orca lookup, Orca check, load check, then --apply on every git repo Orca lists.
+# --scheduled: one round on this host. Lock, orca lookup, Orca check, disk and load check (#2585), then --apply on every git repo Orca lists.
 # A manual run does not take this lock; the guards below recheck before every delete. Always exits 0: a skip is normal, and a
 # failure goes to the log and, on two failed rounds in a row, to one GitHub issue. A schedule gives a bare environment, so
 # nothing here depends on the login shell. ORCA_CLI_COMMAND stays unset: --apply refuses it as test mode.
@@ -131,6 +131,20 @@ read_load() {
   elif [ -r /proc/loadavg ]; then cut -d' ' -f1 /proc/loadavg
   else sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}'; fi
 }
+# True when the load in $load is at or above 0.7 per core in $cores (both set by the caller).
+load_high() { awk -v l="$load" -v c="$cores" 'BEGIN { exit (l / c >= 0.7) ? 0 : 1 }'; }
+# #2585: a round that must not be starved (LOW_DISK, or a second high-load round in a row) lowers its own priority.
+# Its children inherit it. Nice 19 plus the I/O class: taskpolicy -b on macOS, ionice -c 3 on Linux.
+lower_round_priority() { # <reason>
+  local ok=1 io
+  renice -n 19 -p $$ >/dev/null 2>&1 || ok=0
+  if [ "$(uname -s)" = Darwin ]; then
+    io='taskpolicy -b'; taskpolicy -b -p $$ >/dev/null 2>&1 || ok=0
+  else
+    io='ionice -c 3'; ionice -c 3 -p $$ >/dev/null 2>&1 || ok=0
+  fi
+  round_log "low priority ($1): nice 19 and $io, $([ "$ok" = 1 ] && echo applied || echo 'not applied')"
+}
 read_cores() {
   if [ -n "${WRAP_UP_SCHEDULED_CORES_CMD:-}" ]; then eval "$WRAP_UP_SCHEDULED_CORES_CMD" 2>/dev/null
   else getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null; fi
@@ -164,14 +178,29 @@ disk_note() { # <free KB before> <free KB after>: a disk that got fuller freed n
   local freed=$((${2:-0} - ${1:-0})); [ "$freed" -gt 0 ] || freed=0
   printf 'freed %s (disk free %s -> %s)' "$(kb_gb "$freed")" "$(kb_gb "$1")" "$(kb_gb "$2")"
 }
-# #2383: free space on / after the round. Prints the warning only below WRAP_UP_LOW_DISK_GB (default 100); quiet when df is unreadable.
-low_disk_note() {
-  local t=${WRAP_UP_LOW_DISK_GB:-100} kb
+# #2585: macOS keeps the data volume at /System/Volumes/Data; / there is the sealed system volume, so probe the data volume.
+disk_probe_path() {
+  if [ "$(uname -s)" = Darwin ] && [ -d /System/Volumes/Data ]; then printf '%s' /System/Volumes/Data; else printf '%s' /; fi
+}
+# Free KB on the probe volume. Fails, printing nothing, when df gives no number.
+root_free_kb() {
+  local kb
+  kb=$(df -Pk "$(disk_probe_path)" 2>/dev/null | awk 'NR == 2 { print $4 }')
+  case "$kb" in ''|*[!0-9]*) return 1 ;; esac
+  printf '%s' "$kb"
+}
+# LOW_DISK threshold in GB (WRAP_UP_LOW_DISK_GB, default 100).
+low_disk_gb() {
+  local t=${WRAP_UP_LOW_DISK_GB:-100}
   case "$t" in ''|*[!0-9]*) t=100 ;; esac
-  kb=$(df -Pk / 2>/dev/null | awk 'NR == 2 { print $4 }')
-  case "$kb" in ''|*[!0-9]*) return 0 ;; esac
-  [ "$kb" -lt "$((10#$t * 1048576))" ] || return 0
-  printf 'LOW_DISK host=%s free_gb=%s threshold_gb=%s' "$(host_short)" "$((kb / 1048576))" "$t"
+  printf '%s' "$((10#$t))"
+}
+# #2383: free space on the data volume after the round. Prints the warning only below the threshold; quiet when df is unreadable.
+low_disk_note() {
+  local kb
+  kb=$(root_free_kb) || return 0
+  [ "$kb" -lt "$(( $(low_disk_gb) * 1048576 ))" ] || return 0
+  printf 'LOW_DISK host=%s free_gb=%s threshold_gb=%s' "$(host_short)" "$((kb / 1048576))" "$(low_disk_gb)"
 }
 # One repo child. With tee 1 (a dry run) the listing also reaches the terminal. Prefix assignments reach the child through env.
 daily_child() { # <kill limit> <wrap-up> <mode> <repo> <detail> <tee 0|1> [NAME=value...]
@@ -320,20 +349,39 @@ scheduled_round() {
     round_log 'skip: Orca not ready'; exit 0
   fi
 
-  # 1 minute load against the cores: skip at 0.7 per core or more.
+  # #2585: the disk is checked before the load. LOW_DISK (or a disk that cannot be read) runs cleanup at low priority whatever
+  # the load. A high-load round skips once (LOAD_SKIP, streak 1); the next high-load round in a row runs at low priority.
+  # The streak file is cleared when a round completes.
+  local skip_file="$round_state/$round_name.load-skips" skips disk_kb disk_status prio_reason=''
+  skips=$(cat "$skip_file" 2>/dev/null); case "$skips" in ''|*[!0-9]*) skips=0 ;; esac
+  # 1 minute load against the cores: 0.7 per core or more is high.
   load=$(read_load); cores=$(read_cores)
   if ! awk -v l="${load:-}" 'BEGIN { exit (l ~ /^[0-9]+([.][0-9]+)?$/) ? 0 : 1 }'; then round_failed 'load unreadable'; exit "$fail_exit"; fi
   case "$cores" in ''|0*|*[!0-9]*) round_failed 'cores unreadable'; exit "$fail_exit" ;; esac
-  # A busy host gets a few rechecks before the round is given up (#2406). The wait is round time, so keep it short.
-  local retries=${WRAP_UP_SCHEDULED_LOAD_RETRIES:-3} load_wait=${WRAP_UP_SCHEDULED_LOAD_WAIT:-30} tried=0 waited=$SECONDS
-  while awk -v l="$load" -v c="$cores" 'BEGIN { exit (l / c >= 0.7) ? 0 : 1 }'; do
-    if [ "$tried" -ge "$retries" ]; then
-      round_log "skip: LOAD_SKIP host=$(host_short) load=$load cores=$cores retries=$tried waited_s=$((SECONDS-waited)); load $load at or above 0.7 per core"; exit 0
+  if disk_kb=$(root_free_kb); then
+    disk_status="free_gb=$((disk_kb / 1048576))"
+    if [ "$disk_kb" -lt "$(( $(low_disk_gb) * 1048576 ))" ]; then disk_status="LOW_DISK $disk_status"; prio_reason="$disk_status"; fi
+  else
+    disk_status='unreadable'; prio_reason='disk unreadable'
+  fi
+  if [ -z "$prio_reason" ]; then
+    # A busy host gets a few rechecks before the round is given up (#2406). The wait is round time, so keep it short.
+    local retries=${WRAP_UP_SCHEDULED_LOAD_RETRIES:-3} load_wait=${WRAP_UP_SCHEDULED_LOAD_WAIT:-30} tried=0 waited=$SECONDS
+    while load_high && [ "$tried" -lt "$retries" ]; do
+      tried=$((tried+1)); sleep "$load_wait"
+      load=$(read_load)
+      if ! awk -v l="${load:-}" 'BEGIN { exit (l ~ /^[0-9]+([.][0-9]+)?$/) ? 0 : 1 }'; then round_failed 'load unreadable'; exit "$fail_exit"; fi
+    done
+    if load_high; then
+      if [ "$skips" -eq 0 ]; then
+        echo 1 > "$skip_file"
+        round_log "skip: LOAD_SKIP host=$(host_short) load=$load cores=$cores retries=$tried waited_s=$((SECONDS-waited)) disk $disk_status streak=1; load $load at or above 0.7 per core"
+        exit 0
+      fi
+      prio_reason="load $load high, skip streak $skips"
     fi
-    tried=$((tried+1)); sleep "$load_wait"
-    load=$(read_load)
-    if ! awk -v l="${load:-}" 'BEGIN { exit (l ~ /^[0-9]+([.][0-9]+)?$/) ? 0 : 1 }'; then round_failed 'load unreadable'; exit "$fail_exit"; fi
-  done
+  fi
+  [ -z "$prio_reason" ] || lower_round_priority "$prio_reason"
 
   if ! list_json=$(run_limited "$call_timeout" orca repo list --json 2>/dev/null) \
     || ! printf '%s' "$list_json" | jq -e '.result.repos | type == "array"' >/dev/null 2>&1; then
@@ -417,6 +465,7 @@ scheduled_round() {
     round_log "${weekly##*$'\n'}"
   fi
   [ -n "$fails" ] || guarded_round_rm f "$streak"
+  guarded_round_rm f "$skip_file" # #2585: a round that ran ends the LOAD_SKIP streak
   # Board cards move to Done here, not in fleet-watch: that pass is frozen and only alerts, and this
   # round is already the one that reads workspaceStatus. Only the coordinator runs it, after cleanup,
   # so this round does not delete a card that just became Done. The clean pass then removes a card
