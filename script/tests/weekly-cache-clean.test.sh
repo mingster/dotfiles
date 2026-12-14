@@ -49,6 +49,7 @@ export FAKE_XCRUN_LOG="$tmp/xcrun.log" FAKE_SIMS_FILE="$tmp/sims.json" FAKE_TYPE
 echo '{"devices":{}}' > "$FAKE_SIMS_FILE"
 echo '{"devicetypes":[]}' > "$FAKE_TYPES_FILE"
 export PATH="$tmp/bin:$PATH" FAKE_NPM_LOG="$tmp/npm.log" FAKE_PS_FILE="$tmp/ps" FAKE_ORCA_FILE="$tmp/repos.json"
+export WEEKLY_CACHE_TMP_ROOT="$tmp/tmproot" # never the host's /tmp: every case below uses this fixture root
 
 setup() { # fresh HOME: npm caches, one project using chromium 1255, chromium 1200 and 1255 on disk
   rm -rf "$tmp/home" "$tmp/repo"; : > "$tmp/npm.log"; : > "$tmp/ps"
@@ -496,6 +497,75 @@ check 'a linked store is left alone' test -d "$tmp/external5/proj/33333333333333
 check 'a linked store is reported' has 'node-modules-store skipped'
 check 'a linked store keeps the stamp' old_stamp
 chmod -R u+w "$tmp/external5"
+
+# #2594: /tmp DerivedData copies and Claude scratch dirs. Fresh, mixed (old top, fresh inside), linked and in-use entries stay.
+tmp_fixture() { # fresh tmproot: stale, fresh, mixed, linked and busy entries in both places; two live processes hold busy ones
+  local r=$WEEKLY_CACHE_TMP_ROOT s=$WEEKLY_CACHE_TMP_ROOT/claude-$(id -u)
+  [ -z "${busy_pids:-}" ] || { kill $busy_pids; wait $busy_pids; } 2>/dev/null || true
+  rm -rf "$r" "$tmp/elsewhere"; mkdir -p "$s" "$tmp/elsewhere"
+  mkdir -p "$r/old-dd/Build" "$r/fresh-dd/Build" "$r/mixed-dd/Build" "$r/busy-dd" "$s/old-session/scratch" "$s/fresh-session" "$s/busy-session"
+  echo x > "$r/old-dd/Build/blob"; echo x > "$r/fresh-dd/Build/blob"; echo x > "$r/mixed-dd/Build/blob"; echo x > "$r/busy-dd/blob"
+  echo x > "$s/old-session/scratch/blob"; echo x > "$s/fresh-session/blob"; echo x > "$s/busy-session/blob"; echo x > "$tmp/elsewhere/blob"
+  ln -s "$tmp/elsewhere" "$r/linked-dd"; ln -s "$tmp/elsewhere" "$s/linked-session"
+  find "$r/old-dd" "$r/busy-dd" "$s/old-session" "$s/busy-session" "$tmp/elsewhere" -exec touch -t 202001010000 {} +
+  touch -t 202001010000 "$r/mixed-dd" "$r/mixed-dd/Build"
+  busy_pids=''
+  (cd "$r/busy-dd" && exec sleep 600) & busy_pids="$!"
+  (exec 9<"$s/busy-session/blob" && exec sleep 600) & busy_pids="$busy_pids $!"
+  local rp; rp=$(cd -P "$r" && pwd -P) # lsof reports resolved paths
+  for _ in 1 2 3 4 5 6 7 8 9 10; do # wait until lsof sees both holds before the script looks
+    lsof -nP -Fn 2>/dev/null > "$tmp/lsof-ready"
+    grep -qxF "n$rp/busy-dd" "$tmp/lsof-ready" && grep -qxF "n$rp/claude-$(id -u)/busy-session/blob" "$tmp/lsof-ready" && break
+    sleep 1
+  done
+}
+tmp_stamp_fresh() { [ -f "$tstamp" ] && [ $(($(date +%s) - $(cat "$tstamp"))) -lt 600 ]; }
+# Fake lsof: passes through to the real one unless FAKE_LSOF_RC is set, then lists one stray entry and fails.
+real_lsof=$(command -v lsof)
+cat > "$tmp/bin/lsof" <<EOF
+#!/usr/bin/env bash
+[ -z "\${FAKE_LSOF_RC:-}" ] || { echo 'n/'; exit "\$FAKE_LSOF_RC"; }
+exec "$real_lsof" "\$@"
+EOF
+chmod +x "$tmp/bin/lsof"
+setup; age_stamp 8; tmp_fixture
+r=$(cd -P "$WEEKLY_CACHE_TMP_ROOT" && pwd -P); s=$r/claude-$(id -u); tstamp=$WRAP_UP_STATE_DIR/weekly-cache-clean-tmp.stamp
+clean --dry-run
+check 'tmp dry run lists a stale DerivedData copy' has "would remove $r/old-dd ("
+check 'tmp dry run lists a stale scratch dir' has "would remove $s/old-session ("
+check 'tmp dry run keeps a fresh DerivedData copy' has "kept $r/fresh-dd (changed"
+check 'tmp dry run keeps a DerivedData copy with a fresh file inside' has "kept $r/mixed-dd (changed"
+check 'tmp dry run keeps a DerivedData copy held open' has "kept $r/busy-dd (in use)"
+check 'tmp dry run keeps a scratch dir held open' has "kept $s/busy-session (in use)"
+check 'tmp dry run keeps a linked entry' has "kept $r/linked-dd (a link)"
+check 'tmp dry run deletes nothing and writes no tmp stamp' test -f "$r/old-dd/Build/blob" -a ! -e "$tstamp"
+
+clean
+check 'tmp apply removes stale DerivedData copies and scratch dirs' test ! -e "$r/old-dd" -a ! -e "$s/old-session"
+check 'tmp apply keeps fresh, mixed, held and linked entries' test -f "$r/fresh-dd/Build/blob" -a -f "$r/mixed-dd/Build/blob" \
+  -a -f "$r/busy-dd/blob" -a -f "$s/busy-session/blob" -a -f "$s/fresh-session/blob" -a -L "$r/linked-dd" -a -L "$s/linked-session"
+check 'tmp apply does not follow a link into another folder' test -f "$tmp/elsewhere/blob"
+check 'tmp apply writes its own stamp, fresh' tmp_stamp_fresh
+
+setup; age_stamp 8; tmp_fixture
+r=$(cd -P "$WEEKLY_CACHE_TMP_ROOT" && pwd -P); s=$r/claude-$(id -u); tstamp=$WRAP_UP_STATE_DIR/weekly-cache-clean-tmp.stamp
+echo "$(date +%s)" > "$tstamp"; clean
+check 'a fresh tmp stamp skips the tmp part' test -f "$r/old-dd/Build/blob" -a -f "$s/old-session/scratch/blob"
+check 'a skipped tmp part says it is not due' has 'tmp: not due'
+
+setup; age_stamp 8; tmp_fixture
+r=$(cd -P "$WEEKLY_CACHE_TMP_ROOT" && pwd -P); s=$r/claude-$(id -u); tstamp=$WRAP_UP_STATE_DIR/weekly-cache-clean-tmp.stamp
+FAKE_LSOF_RC=1 clean
+check 'a failed lsof removes nothing in the tmp part' test -f "$r/old-dd/Build/blob" -a -f "$s/old-session/scratch/blob"
+check 'a failed lsof skips the tmp part and says so' has 'cannot list open files'
+check 'a failed lsof leaves the tmp stamp unwritten' test ! -e "$tstamp"
+
+setup; age_stamp 8; tmp_fixture
+r=$(cd -P "$WEEKLY_CACHE_TMP_ROOT" && pwd -P); s=$r/claude-$(id -u); tstamp=$WRAP_UP_STATE_DIR/weekly-cache-clean-tmp.stamp
+mv "$s" "$tmp/real-scratch"; ln -s "$tmp/real-scratch" "$s"; clean
+check 'a linked Claude scratch root is left alone' test -f "$tmp/real-scratch/old-session/scratch/blob"
+check 'a linked Claude scratch root is reported' has "kept $r/claude-$(id -u) (a link)"
+{ kill $busy_pids; wait $busy_pids; } 2>/dev/null || true
 
 clean --bogus
 check 'an unknown argument exits 2' test "$rc" -eq 2
