@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Daily git only disk round for Linux hosts (#2591): rotate and prune ~/.orca/logs, prune the node-modules-store, remove
-# stale ~/.bun-* backups, vacuum the user journal and print a LOW_DISK line. Needs no Orca.
+# Daily git only disk round for Linux hosts (#2591): first sync agent-state and the managed main checkouts (#2592), then
+# rotate and prune ~/.orca/logs, prune the node-modules-store, remove stale ~/.bun-* backups, vacuum the user journal
+# and print a LOW_DISK line. Needs no Orca.
 # Run by dotfiles-linux-daily-disk-round.timer. Details: docs/agents/fleet-install.md
 # Usage: linux-daily-disk-round.sh [--dry-run|--apply]   (default: dry run)
 set -uo pipefail
@@ -98,7 +99,15 @@ low_disk_line() {
   echo "LOW_DISK host=$(hostname -s 2>/dev/null || uname -n) free_gb=$((kb / 1048576)) threshold_gb=$t"
 }
 
+# Round start: the same git only sync wrap-up.sh --daily runs (#2592). Exit 1 means agent-state was left behind twice in a row.
+sync_round() {
+  local mode=--apply
+  [ "$dry" = 0 ] || mode=--dry-run
+  bash "$here/wrap-up.sh" --sync-checkouts "$mode" || fail 'checkout sync failed, or agent-state left behind for two rounds'
+}
+
 [ "$dry" = 0 ] || echo 'dry run, nothing is removed'
+sync_round
 rotate_logs
 prune_store
 clean_bun_backups
