@@ -3,6 +3,7 @@
 # board-sweep (hourly), sync drift (daily), team-audit-weekly and weekly-update (Monday). wrap-up-daily is enabled on every Orca host;
 # the rest are enabled only on the coordinator in agent-state/coordinator.conf. The old 10 minute wrap-up-scheduled
 # round is no longer installed, and --install removes it from a host that still has it (owner decision 2026-11-23, #1533).
+# On Linux with no Orca it also manages the dotfiles-weekly-cache-clean and dotfiles-linux-daily-disk-round systemd user timers.
 # Private paths: env vars or ~/.config/fleet-watch/automations.env (no secrets in this repo).
 #
 # Usage: install-fleet-automations.sh --status
@@ -21,7 +22,7 @@ dry=0
 action=""
 
 usage() {
-  sed -n '2,10p' "$0"
+  sed -n '2,11p' "$0"
   printf '\n'
   printf '  --status     Print enabled/disabled for each fleet automation\n'
   printf '  --install    Create or update automations (idempotent by name)\n'
@@ -126,9 +127,74 @@ UNIT
       echo "install-fleet-automations: $unit.timer removed" ;;
   esac
 }
+# Linux systemd user timers rendered from $DOTFILES_DIR/systemd (#2591). An existing unit is replaced only when it carries
+# the managed marker or its service runs the same script (a hand installed copy); anything else is left and refused.
+linux_render() { sed "s|@DOTFILES_DIR@|$DOTFILES_DIR|g" "$DOTFILES_DIR/systemd/$1"; }
+linux_unit_ours() { # <unit dir> <name>: 0 when both files of the pair are absent or ours
+  local file runs=0 script=${2#dotfiles-}.sh
+  if grep -qE "^ExecStart=.*/script/$script( |\$)" "$1/$2.service" 2>/dev/null; then runs=1; fi
+  for file in "$1/$2.service" "$1/$2.timer"; do
+    [ -e "$file" ] || [ -L "$file" ] || continue
+    [ "$runs" = 1 ] || grep -q '^# Managed by dotfiles ' "$file" 2>/dev/null || return 1
+  done
+}
+linux_unit_state() { # <unit dir> <name>
+  local file
+  [ -f "$1/$2.timer" ] || { echo missing; return; }
+  linux_unit_ours "$1" "$2" || { echo unmanaged; return; }
+  for file in "$2.service" "$2.timer"; do
+    [ "$(linux_render "$file")" = "$(cat "$1/$file" 2>/dev/null)" ] || { echo outdated; return; }
+  done
+  systemctl --user is-enabled --quiet "$2.timer" >/dev/null 2>&1 || { echo 'installed, not enabled'; return; }
+  echo installed
+}
+linux_unit_write() { # <unit dir> <name>
+  local file
+  mkdir -p "$1" "$HOME/.orca/logs" || return 1
+  for file in "$2.service" "$2.timer"; do
+    linux_render "$file" >"$1/$file.tmp" || { rm -f "$1/$file.tmp"; return 1; }
+    mv -f "$1/$file.tmp" "$1/$file" || return 1 # replaces a link instead of writing through it
+  done
+  systemctl --user daemon-reload && systemctl --user enable "$2.timer" &&
+    systemctl --user restart "$2.timer" # restart picks up a changed schedule
+}
+linux_disk_timers() {
+  local dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user name file rc=0
+  [ "$(uname -s)" = Linux ] && command -v systemctl >/dev/null 2>&1 || return 0
+  for name in dotfiles-weekly-cache-clean dotfiles-linux-daily-disk-round; do
+    if [ "$action" = status ]; then
+      echo "$name.timer: $(linux_unit_state "$dir" "$name")"
+      continue
+    fi
+    if ! linux_unit_ours "$dir" "$name"; then
+      echo "install-fleet-automations: refused $name: unmanaged unit in $dir, left as it is" >&2
+      [ "$action" != install ] || rc=1
+      continue
+    fi
+    case "$action" in
+      install)
+        if [ "$dry" = 1 ]; then echo "install-fleet-automations: would install $name.timer in $dir"; continue; fi
+        # Called with ||, so set -e is off in here: each step is checked.
+        if ! linux_unit_write "$dir" "$name"; then
+          echo "install-fleet-automations: failed to install $name.timer" >&2
+          rc=1
+          continue
+        fi
+        echo "install-fleet-automations: $name.timer installed" ;;
+      uninstall)
+        [ -f "$dir/$name.timer" ] || continue
+        systemctl --user disable --now "$name.timer" || true
+        rm -f "$dir/$name.timer" "$dir/$name.service"
+        systemctl --user daemon-reload
+        echo "install-fleet-automations: $name.timer removed" ;;
+    esac
+  done
+  return "$rc"
+}
 if ! orca_cli=$(resolve_orca_cli); then
   echo "install-fleet-automations: skip: Orca app not installed on $(uname -n)"
   linux_prune_timer
+  linux_disk_timers || exit 1
   exit 0
 fi
 state_dir=${AGENT_STATE_DIR:-$HOME/agent-state}

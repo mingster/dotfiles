@@ -1,0 +1,10 @@
+# Managed by dotfiles (script/install-fleet-automations.sh). Edits here are overwritten.
+[Unit]
+Description=Dotfiles weekly cache clean
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.bun/bin:%h/.asdf/shims:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env bash @DOTFILES_DIR@/script/weekly-cache-clean.sh --apply
+StandardOutput=append:%h/.orca/logs/weekly-cache-clean.log
+StandardError=append:%h/.orca/logs/weekly-cache-clean.log

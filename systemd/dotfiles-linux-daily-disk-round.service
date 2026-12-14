@@ -1,0 +1,10 @@
+# Managed by dotfiles (script/install-fleet-automations.sh). Edits here are overwritten.
+[Unit]
+Description=Dotfiles daily disk round
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.bun/bin:%h/.asdf/shims:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env bash @DOTFILES_DIR@/script/linux-daily-disk-round.sh --apply
+StandardOutput=append:%h/.orca/logs/linux-daily-disk-round.log
+StandardError=append:%h/.orca/logs/linux-daily-disk-round.log

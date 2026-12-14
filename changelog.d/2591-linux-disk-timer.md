@@ -1,0 +1,1 @@
+Linux hosts with no Orca: the installer now manages the weekly cache clean timer and a new daily disk round (logs, node-modules-store, old bun copies, user journal, LOW_DISK line), `--status` reports both, and setup installs lsof.

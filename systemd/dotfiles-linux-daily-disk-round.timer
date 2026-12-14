@@ -1,0 +1,10 @@
+# Managed by dotfiles (script/install-fleet-automations.sh). Edits here are overwritten.
+[Unit]
+Description=Dotfiles daily disk round
+
+[Timer]
+OnCalendar=*-*-* 05:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
