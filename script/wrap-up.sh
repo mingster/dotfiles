@@ -317,6 +317,14 @@ weekly_last() {
   if [ -f "$1" ]; then IFS= read -r line 2>/dev/null < "$1"; fi
   if [[ $line =~ $re ]]; then printf '%s:%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"; else printf 'unknown'; fi
 }
+# <state file> <status> <freed>: written aside and moved, so a reader never sees half a line. A failed save drops the older
+# outcome, so the next round says unknown and never repeats a stale one.
+guarded_weekly_save() {
+  printf '%s %s %s\n' "$2" "$3" "$(date +%Y-%m-%dT%H:%M:%S%z)" > "$1.$$" && mv -f "$1.$$" "$1" && return 0
+  rm -f "$1.$$"
+  rm -f "$1" || : > "$1"
+  return 1
+}
 scheduled_round() {
   set +e
   unset ORCA_CLI_COMMAND WRAP_UP_FLEET_CONFIG
@@ -442,23 +450,19 @@ scheduled_round() {
   # Weekly cache cleanup (#2219). An apply takes minutes, more than the round has left, so it runs in its own session with its
   # own limit and writes its own result line. Its output leaves the round's pipes, or the caller would wait for it.
   if [ "$round_kind" = daily ] && [ "$child_mode" = --apply ]; then
-    export -f run_limited
+    export -f run_limited guarded_weekly_save
     perl -MPOSIX=setsid -e 'exit 0 if fork; setsid(); exec @ARGV' bash -c '
       out=$(run_limited "$1" bash "$2" --apply 2>&1); rc=$?
       printf "%s\n" "$out" >> "$3"
       [ "$rc" -ne 124 ] || { out="weekly-cache-clean: failed, timed out after $1s"; printf "%s\n" "$out" >> "$3"; }
       last=$(printf "%s\n" "$out" | tail -n 1)
-      # The outcome the next round reports (#2589). Written aside and moved, so a reader never sees half a line.
+      # The outcome the next round reports (#2589).
       status=failed
       case "$last" in "weekly-cache-clean: ran,"*) status=ran ;; "weekly-cache-clean: partial,"*) status=partial ;; esac
       [ "$rc" -eq 0 ] || status=failed
       freed=$(printf "%s\n" "$last" | sed -n "s/.*freed \([0-9][0-9]*\.[0-9]G\).*/\1/p")
-      # A failed save drops the older outcome, so the next round says unknown and never repeats a stale one.
-      if ! { printf "%s %s %s\n" "$status" "${freed:--}" "$(date +%Y-%m-%dT%H:%M:%S%z)" > "$7.$$" && mv -f "$7.$$" "$7"; }; then
-        rm -f "$7.$$"
-        rm -f "$7" || : > "$7"
-        printf "%s %s [%s] weekly-cache-clean: cannot save the outcome to %s\n" "$(date +%Y-%m-%dT%H:%M:%S%z)" "$4" "$5" "$7" >> "$6"
-      fi
+      guarded_weekly_save "$7" "$status" "${freed:--}" \
+        || printf "%s %s [%s] weekly-cache-clean: cannot save the outcome to %s\n" "$(date +%Y-%m-%dT%H:%M:%S%z)" "$4" "$5" "$7" >> "$6"
       printf "%s %s [%s] %s\n" "$(date +%Y-%m-%dT%H:%M:%S%z)" "$4" "$5" "$last" >> "$6"
     ' _ "${WRAP_UP_WEEKLY_CLEAN_LIMIT:-1800}" "${WRAP_UP_WEEKLY_CLEAN:-$here/weekly-cache-clean.sh}" "$detail_file" \
       "$round_name" "$$" "$log_file" "$weekly_state" </dev/null >/dev/null 2>&1
