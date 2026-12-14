@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Preview finished work cleanup; --apply performs the proposed changes.
-# Other modes: --scheduled (one round on this host; the coordinator also moves fleet board cards to Done),
+# Other modes: --sync-checkouts (the git only sync that opens a daily round),
+# --scheduled (one round on this host; the coordinator also moves fleet board cards to Done),
 # --daily (once a day: the prune of everything but main, production, staging and active work (#1853), build caches, old logs,
 # brew and bun caches, free space before and after),
 # --branch (after a merge), --finish-worker (a settled worker).
@@ -8,6 +9,8 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib/app-path.sh disable=SC1091
 . "$here/lib/app-path.sh"
+# shellcheck source=lib/sync-checkouts.sh disable=SC1091
+. "$here/lib/sync-checkouts.sh"
 # Runs a command for at most $1 seconds in its own process group, stdin closed; exit 124 on timeout. Stock macOS has no
 # timeout command. Perl needs no version manager, and killing the group means a hung child cannot hold a pipe open.
 # RUN_LIMITED_MARK names a file the watchdog creates when the limit fires, so a command's own exit 124 can be told apart.
@@ -194,6 +197,8 @@ deferred_note() {
   awk -F'\t' '{ n++ } n <= 3 { s = s (n > 1 ? "; " : "") $1 ": " $2 } END { printf "deferred=%d (%s%s)", n, s, (n > 3 ? "; +" (n - 3) " more" : "") }' "$1"
 }
 round_defer() { printf '%s\t%s\n' "$1" "$2" >> "$round_deferred"; }
+# A round that ends early still counts an agent-state left behind for two rounds (#2592).
+sync_stuck_fail() { [ "$sync_stuck" = 0 ] || round_failed "$sync_deferred"; }
 # --daily helpers. One host, once a day: the strict cleanup child per repo, then old logs, package caches and free space.
 free_kb() { df -Pk "${WRAP_UP_DAILY_FREE_PATH:-$HOME}" 2>/dev/null | awk 'NR == 2 { print $4 }'; }
 kb_gb() { awk -v k="${1:-0}" 'BEGIN { printf "%.1fG", k / 1048576 }'; }
@@ -333,7 +338,7 @@ weekly_mark_launch() {
 }
 scheduled_round() {
   set +e
-  unset ORCA_CLI_COMMAND WRAP_UP_FLEET_CONFIG
+  unset ORCA_CLI_COMMAND WRAP_UP_FLEET_CONFIG WRAP_UP_MAIN_SYNCED
   local started=$SECONDS repo_limit=${WRAP_UP_SCHEDULED_REPO_LIMIT:-${WRAP_UP_TOTAL_TIMEOUT:-900}} wrap_up=${WRAP_UP_SCHEDULED_WRAP_UP:-$here/wrap-up.sh}
   local kill_grace=${WRAP_UP_SCHEDULED_KILL_GRACE:-30} precheck_timeout=${WRAP_UP_PRECHECK_TIMEOUT:-600} round_limit
   local detail_file orca_dir status_json load cores list_json repo_path code count=0 fails="" skipped="" left child_limit kill_limit
@@ -386,6 +391,14 @@ scheduled_round() {
   guarded_round_rm f "$round_deferred"
   for part in pages active run; do guarded_round_rm f "$round_state/$round_name.dispatches.$part"; done
 
+  # Git only, so it runs before Orca and load can end the round (#2592).
+  sync_deferred='' sync_kept='' sync_stuck=0
+  if [ "$round_kind" = daily ]; then
+    if [ "${scheduled_dry:-0}" = 1 ]; then sync_checkouts "$round_state" 1
+    else sync_checkouts "$round_state" 0 >> "$detail_file" 2>&1; fi
+    [ -z "$sync_deferred$sync_kept" ] || round_log "sync: $sync_deferred${sync_deferred:+${sync_kept:+; }}$sync_kept"
+  fi
+
   orca_dir=$(find_orca_dir)
   export PATH="${orca_dir:+$orca_dir:}$PATH:$HOME/.local/bin:$extra_bin:/usr/sbin:/sbin"
   if [ -z "$orca_dir" ]; then round_failed 'no orca CLI on this host'; exit "$fail_exit"; fi
@@ -393,7 +406,7 @@ scheduled_round() {
   # Orca must answer and report ready.
   if ! status_json=$(run_limited "$call_timeout" orca status --json 2>/dev/null) \
     || [ "$(printf '%s' "$status_json" | jq -r '.result.runtime.state // ""' 2>/dev/null)" != ready ]; then
-    round_log 'skip: Orca not ready'; exit 0
+    sync_stuck_fail; round_log 'skip: Orca not ready'; exit 0
   fi
 
   # Disk before load (#2585): a low or unreadable disk never waits for load and never skips. It runs at low priority.
@@ -418,6 +431,7 @@ scheduled_round() {
     if [ "$tried" -ge "$retries" ]; then
       if [ "$load_skips" -eq 0 ]; then
         echo "$((load_skips+1))" > "$skip_file"
+        sync_stuck_fail
         round_log "skip: LOAD_SKIP host=$(host_short) load=$load cores=$cores retries=$tried waited_s=$((SECONDS-waited)); load $load at or above 0.7 per core; $disk_note; skip streak=$((load_skips+1))"; exit 0
       fi
       low_why="load $load after $tried rechecks; the last round was skipped"; break
@@ -484,6 +498,7 @@ scheduled_round() {
     [ "$weekly_rc" -eq 0 ] || fails="${fails:+$fails; }weekly-cache-clean exit $weekly_rc"
     round_log "${weekly##*$'\n'}"
   fi
+  [ "$sync_stuck" = 0 ] || fails="${fails:+$fails; }$sync_deferred"
   host_wide_done=
   while IFS= read -r repo_path; do
     [ -n "$repo_path" ] || continue
@@ -505,7 +520,7 @@ scheduled_round() {
     # Each slow step has its own cap so one fetch, release, pane sweep or main update cannot spend the round.
     repo_env=(${daily_env[@]+"${daily_env[@]}"})
     if [ -z "$prune_mode" ]; then :
-    elif daily_prune_listed "$repo_path"; then repo_env+=("WRAP_UP_DAILY_PRUNE=$prune_mode")
+    elif daily_prune_listed "$repo_path"; then repo_env+=("WRAP_UP_DAILY_PRUNE=$prune_mode" WRAP_UP_MAIN_SYNCED=1)
     else daily_detail=$detail_file daily_say "prune off in $repo_path (not a prune-repo in coordinator.conf)"
     fi
     repo_mark=$SECONDS
@@ -575,8 +590,9 @@ scheduled_round() {
   local deferred; deferred=$(deferred_note "$round_deferred")
   # The count goes early and the items last: the automation summary keeps only the first 240 characters.
   local d_count=${deferred%% *} d_items=''; [ -z "$deferred" ] || d_items=" ${deferred#* }"
-  if [ -n "$fails" ]; then round_failed "${low:+$low; }${weekly_note:+$weekly_note; }${fails}${d_count:+; $d_count}${skipped:+; skipped=$skipped}$d_items"; exit "$fail_exit"; fi
-  round_log "round ok: ${low:+$low }repos=$count seconds=$((SECONDS-started))${weekly_note:+ $weekly_note}${d_count:+ $d_count}${skipped:+ skipped=$skipped}$free_note$board_note$d_items"
+  local sync_lead=''; [ "$sync_stuck" = 1 ] || sync_lead=$sync_deferred # a stuck one is already in fails
+  if [ -n "$fails" ]; then round_failed "${low:+$low; }${sync_lead:+$sync_lead; }${weekly_note:+$weekly_note; }${fails}${d_count:+; $d_count}${skipped:+; skipped=$skipped}$d_items${sync_kept:+; $sync_kept}"; exit "$fail_exit"; fi
+  round_log "round ok: ${low:+$low }${sync_deferred:+$sync_deferred }repos=$count seconds=$((SECONDS-started))${weekly_note:+ $weekly_note}${d_count:+ $d_count}${skipped:+ skipped=$skipped}$free_note$board_note$d_items${sync_kept:+ $sync_kept}"
   exit 0
 }
 # The short host name. hostname is missing on some Linux hosts, so fall back to uname -n (#1923).
@@ -593,13 +609,11 @@ coordinator_runs_board_done() {
 # The daily prune (#1853) runs only in a repo the private coordinator.conf lists as "prune-repo <path>" (absolute, or under
 # $HOME). No line, no prune: the repo still gets the strict cleanup. The repo names stay out of this public repo.
 daily_prune_listed() { # <repo path>
-  local conf want entry
-  conf=$(coordinator_conf)
-  [ -f "$conf" ] && want=$(cd -P "$1" 2>/dev/null && pwd) || return 1
+  local want entry
+  want=$(cd -P "$1" 2>/dev/null && pwd) || return 1
   while IFS= read -r entry; do
-    case "$entry" in /*) ;; *) entry=$HOME/$entry ;; esac
     [ "$(cd -P "$entry" 2>/dev/null && pwd)" != "$want" ] || return 0
-  done < <(awk '$1 == "prune-repo" { sub(/^[ \t]*prune-repo[ \t]+/, ""); print }' "$conf")
+  done < <(prune_repo_paths)
   return 1
 }
 
@@ -1129,6 +1143,17 @@ case "${1:-}" in
     done
     scheduled_round
     ;;
+  --sync-checkouts) # the git only step on its own, for a host with no daily round (#2592)
+    shift; set +e; sync_dry_arg=0
+    case "${1:-}" in
+      --dry-run) sync_dry_arg=1 ;;
+      --apply|'') ;;
+      *) echo "Unknown argument: $1" >&2; exit 2 ;;
+    esac
+    sync_state_arg=${WRAP_UP_STATE_DIR-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team}
+    mkdir -p "$sync_state_arg"
+    sync_checkouts "$sync_state_arg" "$sync_dry_arg"
+    exit "$sync_stuck" ;;
   --finish-worker)
     shift; fw_args=("$@"); fw_wt=''
     while [ $# -gt 0 ]; do [ "$1" != --worktree ] || fw_wt=${2:-}; shift; done
@@ -1160,7 +1185,7 @@ while [ $# -gt 0 ]; do
     --main-update) main_update=1 ;; # With --worktrees-only: also update main and install the preset (used per fleet host).
     --repo) [ $# -ge 2 ] || { echo 'Missing --repo path' >&2; exit 2; }; repo=$2; shift ;;
     -h|--help)
-      echo 'Usage: wrap-up.sh [--dry-run|--apply] [--stale] [--fleet] [--repo <path>] | --scheduled [--dry-run] | --daily [--dry-run] | --branch <name> [--head-sha <sha>] ... | --finish-worker --worktree <path>'
+      echo 'Usage: wrap-up.sh [--dry-run|--apply] [--stale] [--fleet] [--repo <path>] | --scheduled [--dry-run] | --daily [--dry-run] | --sync-checkouts [--dry-run] | --branch <name> [--head-sha <sha>] ... | --finish-worker --worktree <path>'
       echo 'Worst case runtime: a dry run takes about 5 minutes for one repo. --apply is bounded by WRAP_UP_TOTAL_TIMEOUT (default 900 s), then'
       echo 'the pane close step may add up to WRAP_UP_PANE_TIMEOUT (default 1800 s), each of its calls limited to WRAP_UP_PANE_CALL_TIMEOUT (default 10 s).'
       echo 'The summary counts print before the pane step, so a caller that times out there has them. Only one --apply runs at a time (exit 75 names the holder).'
@@ -2679,18 +2704,12 @@ missing_lsof_summary() {
     printf 'lsof unavailable: kept all worktrees=%s and Chrome clones=%s\n' "$(wc -l < "$tmp/kept-worktrees" | tr -d ' ')" "${clone_kept:-0}"
   fi
 }
-# The main checkout counts as clean when its only changes are untracked symlinks (links a machine install wrote there).
-main_checkout_clean() {
-  local line
-  while IFS= read -r line; do
-    case "$line" in '?? '*) [ -L "$main_checkout/${line#\?\? }" ] || return 1 ;; *) return 1 ;; esac
-  done < <(git -C "$main_checkout" status --porcelain --untracked-files=all)
-}
 update_main() {
   local main_t left
   if [ "$(git -C "$main_checkout" symbolic-ref --quiet --short HEAD || true)" = main ] && main_checkout_clean; then
-    echo 'Fast forward main checkout'
-    if [ "$apply" -eq 1 ]; then
+    # A daily child skips the pull: sync_checkouts already did it at the start of the round (#2592).
+    [ -n "${WRAP_UP_MAIN_SYNCED:-}" ] || echo 'Fast forward main checkout'
+    if [ "$apply" -eq 1 ] && [ -z "${WRAP_UP_MAIN_SYNCED:-}" ]; then
       if [ -n "${WRAP_UP_MAIN_TIMEOUT:-}" ]; then
         main_t=$WRAP_UP_MAIN_TIMEOUT
         left=$((deadline-SECONDS))
