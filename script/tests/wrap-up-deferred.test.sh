@@ -21,7 +21,7 @@ case "$*" in
   'repo view --json defaultBranchRef') echo '{"defaultBranchRef":{"name":"main"}}' ;;
   'api repos/{owner}/{repo}/pages') echo '{"source":null}' ;;
   'api --paginate '*) echo '[]' ;;
-  *) [ -z "${FAKE_PR_SLEEP:-}" ] || exec sleep "$FAKE_PR_SLEEP"; echo '[]' ;;
+  *) [ -z "${FAKE_PR_EXIT:-}" ] || exit "$FAKE_PR_EXIT"; [ -z "${FAKE_PR_SLEEP:-}" ] || exec sleep "$FAKE_PR_SLEEP"; echo '[]' ;;
 esac
 FAKE
 cat > "$tmp/bin/orca" <<'FAKE'
@@ -72,6 +72,12 @@ check 'the script writes its deferrals to the round ledger' grep -q "^gh pr list
 apply WRAP_UP_CALL_TIMEOUT=2 FAKE_ENV_SLEEP=20 FAKE_TERMINALS_BAD=1; status=$?
 check 'a real failure after a timeout still exits 1' test "$status" -eq 1
 check 'and is listed as a failure' has 'terminal inventory incomplete' "$tmp/out"
+
+# A command that itself exits 124 at once did not time out.
+apply FAKE_PR_EXIT=124; status=$?
+check 'an immediate exit 124 lookup exits 1' test "$status" -eq 1
+check 'an immediate exit 124 lookup is a failure' has 'Failures' "$tmp/out"
+check 'an immediate exit 124 lookup is not deferred' lacks 'deferred=' "$tmp/out"
 
 apply WRAP_UP_TOTAL_TIMEOUT=0; status=$?
 check 'a spent time budget exits 0' test "$status" -eq 0

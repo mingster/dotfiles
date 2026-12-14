@@ -10,17 +10,26 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$here/lib/app-path.sh"
 # Runs a command for at most $1 seconds in its own process group, stdin closed; exit 124 on timeout. Stock macOS has no
 # timeout command. Perl needs no version manager, and killing the group means a hung child cannot hold a pipe open.
+# RUN_LIMITED_MARK names a file the watchdog creates when the limit fires, so a command's own exit 124 can be told apart.
 # TERM goes first and is passed down, so a nested call stops its own group; KILL follows after 3 seconds.
 run_limited() {
   local t=$1; shift
-  perl -e 'use POSIX ":sys_wait_h"; my $t = shift; my $pid = fork(); die "fork: $!" unless defined $pid;
+  perl -e 'use POSIX ":sys_wait_h"; my $t = shift; my $mark = delete $ENV{RUN_LIMITED_MARK}; my $pid = fork(); die "fork: $!" unless defined $pid;
     if (!$pid) { setpgrp(0, 0); open(STDIN, "<", "/dev/null"); exec(@ARGV) or exit 127; }
     sub stop { kill("TERM", -$pid);
       for (1 .. 30) { waitpid($pid, WNOHANG); last unless kill(0, -$pid); select(undef, undef, undef, 0.1); }
       kill("KILL", -$pid); waitpid($pid, 0); exit $_[0]; }
-    $SIG{ALRM} = sub { stop(124) }; $SIG{TERM} = sub { stop(143) };
+    $SIG{ALRM} = sub { if ($mark) { open(my $m, ">", $mark) or warn "mark: $!"; } stop(124) }; $SIG{TERM} = sub { stop(143) };
     alarm($t); waitpid($pid, 0); my $s = $?;
     exit($s & 127 ? 128 + ($s & 127) : $s >> 8);' "$t" "$@"
+}
+# run_limited for a caller that acts on "timed out": a command that exits 124 on its own returns 1, so it counts as a failure.
+timed() { # <seconds> <command...>
+  local rc=0 mark=$tmp/timeout-fired
+  guarded_scratch_rm f "$mark"
+  RUN_LIMITED_MARK=$mark run_limited "$@" || rc=$?
+  if [ "$rc" -eq 124 ] && [ ! -e "$mark" ]; then rc=1; fi
+  return "$rc"
 }
 run() { if [ "$dry" = 1 ]; then echo "[dry-run] $*"; else "$@"; fi; }
 real() { if [ -d "$1" ]; then (cd -P "$1" && pwd); else printf '%s\n' "$1"; fi; }
@@ -1204,7 +1213,7 @@ bounded() {
     return 124
   fi
   t=$call_timeout; [ "$left" -ge "$t" ] || t=$left
-  run_limited "$t" "$@" || rc=$?
+  timed "$t" "$@" || rc=$?
   bounded_rc=$rc
   if [ "$rc" -eq 124 ]; then bounded_noted=1; defer_item "${1##*/} ${2:-} ${3:-}" "timed out after ${t}s"; fi
   return "$rc"
@@ -2647,7 +2656,7 @@ update_main() {
         [ "$left" -ge "$main_t" ] || main_t=$left
         [ "$main_t" -gt 0 ] || main_t=1
         bounded_rc=0 bounded_noted=0
-        run_limited "$main_t" git -C "$main_checkout" -c pull.rebase=false pull --ff-only origin main || { bounded_rc=$?; lookup_failed 'main update' 'git pull failed or timed out'; }
+        timed "$main_t" git -C "$main_checkout" -c pull.rebase=false pull --ff-only origin main || { bounded_rc=$?; lookup_failed 'main update' 'git pull failed or timed out'; }
       else
         bounded git -C "$main_checkout" -c pull.rebase=false pull --ff-only origin main || lookup_failed 'main update' 'git pull failed or timed out'
       fi
