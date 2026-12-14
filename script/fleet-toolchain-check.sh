@@ -207,6 +207,15 @@ if [ "$seen_baseline" -eq 0 ]; then
 else
   hosts="$cfg_hosts"
 fi
+# The host running this script is checked too, even when the fleet config leaves it out (#2588). A fixture (FLEET_TOOLCHAIN_VERSIONS)
+# names the fleet, so a fixture run never probes the real machine.
+seen_me=0
+for h in $hosts; do
+  same_host "$h" "$me" && seen_me=1
+done
+if [ "$seen_me" -eq 0 ] && { [ -z "${FLEET_TOOLCHAIN_VERSIONS:-}" ] || jq -e --arg h "$me" 'has($h)' <<<"$FLEET_TOOLCHAIN_VERSIONS" >/dev/null 2>&1; }; then
+  hosts="$hosts"$'\n'"$me"
+fi
 
 for h in $hosts; do
   [ -n "$h" ] || continue
@@ -377,6 +386,7 @@ drift_host() { # <host>
   v=$(drift_val "$h" node_path | head -1)
   [ -z "$v" ] || echo "fleet-toolchain-check: $h first node on PATH is not from asdf: $v"
   ! grep -qx drift_brew_bun "$probe_dir/$h" || echo "fleet-toolchain-check: $h bun is installed by brew; it belongs in ~/.bun"
+  ! grep -qx drift_bun_path "$probe_dir/$h" || echo "fleet-toolchain-check: $h ~/.bun/bin is not on the PATH of a non-login shell"
   nm=$(drift_val "$h" nm_kb | head -1)
   free=$(drift_val "$h" free_kb | head -1)
   echo "fleet-toolchain-check: $h node_modules $(gb "$nm")G (store $(gb "$(drift_val "$h" store_kb | head -1)")G, $(drift_val "$h" store_unused | head -1) entries no worktree uses), free disk $(gb "$free")G"
@@ -528,6 +538,14 @@ if command -v bun >/dev/null 2>&1; then
     *) try "bun install $bun_pin" bash -c 'set -o pipefail; curl -fsSL https://bun.sh/install | bash -s bun-v$bun_pin' ;;
   esac
 fi
+# ~/.bun/bin is the only managed bun (#2588). Brew's copy goes only when the managed one runs, checked by its absolute path.
+if command -v brew >/dev/null 2>&1 && brew list --formula bun >/dev/null 2>&1; then
+  if [ -x "\$HOME/.bun/bin/bun" ] && "\$HOME/.bun/bin/bun" --version >/dev/null 2>&1; then
+    if brew uninstall bun >/dev/null 2>&1; then echo '__bun_removed__ brew bun removed'; else echo '__bun_skipped__ brew uninstall bun failed'; fi
+  else
+    echo '__bun_skipped__ ~/.bun/bin/bun is missing or does not run'
+  fi
+fi
 if command -v claude >/dev/null 2>&1; then
   case '$claude_pin' in
     keep) ;;
@@ -662,6 +680,12 @@ run_on_host() { # <host> <apply or prune> <script>: run it there and print its m
       __orca_skipped__\ *)
         echo "fleet-toolchain-check: $h $verb: orca upgrade skipped, ${line#__orca_skipped__ }"
         fail "$h orca upgrade skipped, ${line#__orca_skipped__ }"
+        ;;
+      __bun_removed__\ *) echo "fleet-toolchain-check: $h $verb: ${line#__bun_removed__ }; ~/.bun/bin/bun is the bun source" ;;
+      __bun_skipped__\ *)
+        line=${line#__bun_skipped__ }
+        echo "fleet-toolchain-check: $h $verb: brew bun kept, $line"
+        fail "$h brew bun kept, $line"
         ;;
       __node_installed__\ *) echo "fleet-toolchain-check: $h $verb: node ${line#__node_installed__ } installed" ;;
       __orca_upgraded__\ *) echo "fleet-toolchain-check: $h $verb: orca upgraded to ${line#__orca_upgraded__ }" ;;

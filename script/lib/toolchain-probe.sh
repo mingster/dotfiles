@@ -7,8 +7,8 @@
 # Then the Orca daemon hygiene lines from orca-daemon.sh (read only, nothing on a clean host).
 # Then the install drift lines (#2221, docs/agents/fleet-install.md), read only: drift_node_extra <version> (one per asdf
 # node outside the keep set), drift_node_path <path> (first node on PATH is not asdf's, while asdf has a node),
-# drift_brew_bun, drift_store_kb, drift_store_unused <count>, drift_nm_kb (store plus real folders; a clone or link to a
-# store entry counts once, as the entry) and drift_free_kb. Only with FLEET_DRIFT=1, which fleet-toolchain-check.sh sets only with --drift;
+# drift_brew_bun, drift_bun_path (~/.bun/bin is missing from the non-login PATH), drift_store_kb, drift_store_unused <count>,
+# drift_nm_kb (store plus real folders; a clone or link to a store entry counts once, as the entry) and drift_free_kb. Only with FLEET_DRIFT=1, which fleet-toolchain-check.sh sets only with --drift;
 # session-sync.sh runs this file at every session start and must not pay for the size scan.
 [ -n "${ZSH_VERSION:-}" ] && emulate -L sh
 orig_path=$PATH
@@ -192,6 +192,10 @@ if command -v asdf >/dev/null 2>&1 && [ -x "$dot/script/prune-node-versions.sh" 
   fi
 fi
 if command -v brew >/dev/null 2>&1 && brew list --formula bun >/dev/null 2>&1; then echo drift_brew_bun; fi
+# A managed ~/.bun/bin that the non-login PATH (orig_path, not the one this probe sets) does not reach (#2588)
+if [ -x "$HOME/.bun/bin/bun" ]; then
+  case ":$orig_path:" in *":$HOME/.bun/bin:"*) ;; *) echo drift_bun_path ;; esac
+fi
 
 # A store clone carries this stamp. A stamped folder or a link into the store is the entry's own bytes, so it adds nothing.
 stamp=.node-modules-store-key

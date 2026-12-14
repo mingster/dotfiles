@@ -1,0 +1,1 @@
+- Fleet toolchain check: the host running the check is checked even when the fleet config leaves it out; --apply removes Homebrew bun only when ~/.bun/bin/bun runs; --drift reports a missing ~/.bun/bin on the non-login PATH.
