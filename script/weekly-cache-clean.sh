@@ -393,7 +393,7 @@ clean_xcode() {
 # follows a link; an unreadable tree counts as fresh) and no open file or cwd lies in it. Links are kept, never followed.
 # Own stamp (weekly-cache-clean-tmp.stamp), 7 days. A dry run lists the candidates and sizes and leaves the stamp alone.
 clean_tmp() {
-  local root scratch tmp_stamp last lsof_out cand dir fresh part_failed=0
+  local root scratch tmp_stamp last lsof_out lsof_rc cand dir fresh part_failed=0
   root=$(cd -P "${WEEKLY_CACHE_TMP_ROOT:-/tmp}" 2>/dev/null && pwd -P) || return 0
   scratch=$root/claude-$(id -u)
   tmp_stamp=$state/weekly-cache-clean-tmp.stamp
@@ -401,8 +401,9 @@ clean_tmp() {
   if [ "$dry" = 0 ] && [ $((now - last)) -lt $((7 * 86400)) ]; then echo 'tmp: not due'; return 0; fi
   [ "$ps_ok" = 1 ] || { skip tmp 'cannot list processes'; return; }
   command -v lsof >/dev/null 2>&1 || { skip tmp 'lsof is not installed'; return; }
-  lsof_out=$(lsof -nP -Fn 2>/dev/null)
-  [ -n "$lsof_out" ] || { skip tmp 'cannot list open files'; return; }
+  # A failed lsof may have listed only part of the processes, so nothing is removed on its output.
+  lsof_out=$(lsof -nP -Fn 2>/dev/null); lsof_rc=$?
+  [ "$lsof_rc" = 0 ] && [ -n "$lsof_out" ] || { skip tmp 'cannot list open files'; return; }
   cand=("$root"/*-dd)
   if [ -L "$scratch" ]; then echo "kept $scratch (a link)"
   elif [ -d "$scratch" ]; then cand+=("$scratch"/*)

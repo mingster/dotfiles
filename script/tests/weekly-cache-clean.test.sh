@@ -512,9 +512,22 @@ tmp_fixture() { # fresh tmproot: stale, fresh, mixed, linked and busy entries in
   busy_pids=''
   (cd "$r/busy-dd" && exec sleep 600) & busy_pids="$!"
   (exec 9<"$s/busy-session/blob" && exec sleep 600) & busy_pids="$busy_pids $!"
-  sleep 1 # let both processes exec before the script looks
+  local rp; rp=$(cd -P "$r" && pwd -P) # lsof reports resolved paths
+  for _ in 1 2 3 4 5 6 7 8 9 10; do # wait until lsof sees both holds before the script looks
+    lsof -nP -Fn 2>/dev/null > "$tmp/lsof-ready"
+    grep -qxF "n$rp/busy-dd" "$tmp/lsof-ready" && grep -qxF "n$rp/claude-$(id -u)/busy-session/blob" "$tmp/lsof-ready" && break
+    sleep 1
+  done
 }
 tmp_stamp_fresh() { [ -f "$tstamp" ] && [ $(($(date +%s) - $(cat "$tstamp"))) -lt 600 ]; }
+# Fake lsof: passes through to the real one unless FAKE_LSOF_RC is set, then lists one stray entry and fails.
+real_lsof=$(command -v lsof)
+cat > "$tmp/bin/lsof" <<EOF
+#!/usr/bin/env bash
+[ -z "\${FAKE_LSOF_RC:-}" ] || { echo 'n/'; exit "\$FAKE_LSOF_RC"; }
+exec "$real_lsof" "\$@"
+EOF
+chmod +x "$tmp/bin/lsof"
 setup; age_stamp 8; tmp_fixture
 r=$(cd -P "$WEEKLY_CACHE_TMP_ROOT" && pwd -P); s=$r/claude-$(id -u); tstamp=$WRAP_UP_STATE_DIR/weekly-cache-clean-tmp.stamp
 clean --dry-run
@@ -539,6 +552,13 @@ r=$(cd -P "$WEEKLY_CACHE_TMP_ROOT" && pwd -P); s=$r/claude-$(id -u); tstamp=$WRA
 echo "$(date +%s)" > "$tstamp"; clean
 check 'a fresh tmp stamp skips the tmp part' test -f "$r/old-dd/Build/blob" -a -f "$s/old-session/scratch/blob"
 check 'a skipped tmp part says it is not due' has 'tmp: not due'
+
+setup; age_stamp 8; tmp_fixture
+r=$(cd -P "$WEEKLY_CACHE_TMP_ROOT" && pwd -P); s=$r/claude-$(id -u); tstamp=$WRAP_UP_STATE_DIR/weekly-cache-clean-tmp.stamp
+FAKE_LSOF_RC=1 clean
+check 'a failed lsof removes nothing in the tmp part' test -f "$r/old-dd/Build/blob" -a -f "$s/old-session/scratch/blob"
+check 'a failed lsof skips the tmp part and says so' has 'cannot list open files'
+check 'a failed lsof leaves the tmp stamp unwritten' test ! -e "$tstamp"
 
 setup; age_stamp 8; tmp_fixture
 r=$(cd -P "$WEEKLY_CACHE_TMP_ROOT" && pwd -P); s=$r/claude-$(id -u); tstamp=$WRAP_UP_STATE_DIR/weekly-cache-clean-tmp.stamp
