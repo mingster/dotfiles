@@ -1,0 +1,1 @@
+guard-bash: the owner approval file may hold one approval or an `{"approvals": [...]}` list, and any live entry that covers the whole command counts. The production apply scripts accept `<component> <sha>` for a component named in `production_branches`, and an approval for one component no longer covers another (#2619).

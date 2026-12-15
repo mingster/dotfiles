@@ -1175,7 +1175,7 @@ def approval_root():
 
 
 def approval_read_paths():
-    """Where load_approval looks. When the root owned folder exists (script/approval-root-setup.sh ran), only
+    """Where load_approvals looks. When the root owned folder exists (script/approval-root-setup.sh ran), only
     files in it count, so a file a worker writes under ~/.config never grants anything."""
     cands = approval_file_candidates()
     root = approval_root()
@@ -1204,8 +1204,26 @@ def owner_go(what, owner_command, why):
          f"Agents never run {APPROVE} or write {app_file}; report the request to Elon, who asks the owner.")
 
 
-def load_approval():
-    """(approval, reason it is missing or invalid)."""
+def approval_entry(a, path, now):
+    """(live approval entry with typed fields, reason it is not one). Never raises: main() lets a command
+    through when a check raises."""
+    exp = a.get("expires_at") if isinstance(a, dict) else None
+    if not isinstance(exp, (int, float)) or isinstance(exp, bool) or exp != exp:  # exp != exp: NaN
+        return None, f"{path} has no expiry"
+    if exp <= now:
+        return None, "the last owner approval has expired"
+    scope, target = a.get("scope"), a.get("target")
+    if not isinstance(scope, str) or not isinstance(target, (str, type(None))):
+        return None, f"{path} has an unreadable scope or target"
+    if exp > now + SCOPE_TTL_MAX.get(scope, APPROVAL_TTL) + 60:
+        return None, f"{path} claims a longer window than its scope allows, so it is ignored"
+    return {"scope": scope, "target": target or "", "component": a.get("component"),
+            "schema": a.get("schema") is True, "apply": a.get("apply") is True}, ""
+
+
+def load_approvals():
+    """(live approvals, reason there are none). A file holds one approval object or `{"approvals": [...]}`.
+    The first file with a live approval is the only one that counts."""
     last_reason = "no owner approval is on file"
     now = time.time()
     for path in approval_read_paths():
@@ -1213,22 +1231,24 @@ def load_approval():
             continue
         try:
             with open(path, encoding="utf-8") as f:
-                a = json.load(f)
+                data = json.load(f)
         except Exception:
             last_reason = f"{path} is unreadable"
             continue
-        exp = a.get("expires_at") if isinstance(a, dict) else None
-        if not isinstance(exp, (int, float)) or isinstance(exp, bool) or exp != exp:  # exp != exp: NaN
-            last_reason = f"{path} has no expiry"
+        entries = data["approvals"] if isinstance(data, dict) and "approvals" in data else [data]
+        if not isinstance(entries, list):
+            last_reason = f"{path} has no approvals list"
             continue
-        if exp <= now:
-            last_reason = "the last owner approval has expired"
-            continue
-        if exp > now + SCOPE_TTL_MAX.get(a.get("scope"), APPROVAL_TTL) + 60:
-            last_reason = f"{path} claims a longer window than its scope allows, so it is ignored"
-            continue
-        return a, ""
-    return None, last_reason
+        live = []
+        for a in entries:
+            entry, why = approval_entry(a, path, now)
+            if entry:
+                live.append(entry)
+            else:
+                last_reason = why
+        if live:
+            return live, ""
+    return [], last_reason
 
 
 def host_waived():
@@ -1239,18 +1259,40 @@ def host_waived():
     return taipei.strftime("%Y-%m-%d") < PRE_GO_LIVE_HOST_UNTIL
 
 
-def approval_for(scopes, target_ok=None, pre_go_live=False):
+def approval_miss(a, scopes, target_ok, component, flags):
+    """None when the approval covers the request, else (how many checks it passed, why it does not)."""
+    shown = " ".join(filter(None, [a["scope"], a["target"]]))
+    if a["scope"] not in scopes:
+        return 0, f"the approval on file is for `{shown}`"
+    if target_ok and not target_ok(a["target"]):
+        return 1, f"the approval on file is for `{shown}`, not this target"
+    if component and a["component"] not in (None, component):
+        return 2, f"the approval on file is for component `{a['component']}`, not `{component}`"
+    missing = [f for f in flags if not a[f]]
+    if missing:
+        return 3, f"the approval on file does not cover the {' and '.join(missing)}"
+    return None
+
+
+def approval_for(scopes, target_ok=None, pre_go_live=False, component="", flags=()):
+    """(covered, reason). One approval must cover the whole request; fields of two never combine.
+    The reason comes from the approval that came nearest."""
     if ("host" in scopes or pre_go_live) and host_waived():
         return True, ""
-    a, why = load_approval()
-    if not a:
-        return False, why
-    scope = a.get("scope")
-    if scope not in scopes:
-        return False, f"the approval on file is for `{' '.join(filter(None, [scope, a.get('target')]))}`"
-    if target_ok and not target_ok(a.get("target") or ""):
-        return False, f"the approval on file is for `{scope} {a.get('target')}`, not this target"
-    return True, ""
+    approvals, why = load_approvals()
+    nearest = -1
+    for a in approvals:
+        miss = approval_miss(a, scopes, target_ok, component, flags)
+        if miss is None:
+            return True, ""
+        if miss[0] > nearest:
+            nearest, why = miss
+    return False, why
+
+
+def promote_target(component, sha):
+    """`<component> <sha>` for a configured component, else `<sha>`: what the owner's promote command takes."""
+    return f"{component} {sha}" if component in STAGE_BRANCH_COMPONENTS.values() else sha
 
 
 def git_out(*args, cwd=None):
@@ -1700,10 +1742,11 @@ def check_git_push(args, cdir, segment_cwd=None, git_args=None):
                 continue
             sha = resolve(src, cwd) or (src if re.fullmatch(r"[0-9a-fA-F]{7,40}", src) else "<sha>")
             scope = "rollback" if forced else "promote"
-            ok, why = approval_for({scope}, lambda t: same_commit(src, t, cwd))
+            component = STAGE_BRANCH_COMPONENTS.get(branch, "")
+            ok, why = approval_for({scope}, lambda t: same_commit(src, t, cwd), component=component)
             if not ok:
                 what = f"Force pushing (rollback) to `{branch}`" if forced else f"Pushing to `{branch}`"
-                owner_go(what, f"{APPROVE} {scope} {sha}", why)
+                owner_go(what, f"{APPROVE} {scope} {promote_target(component, sha)}", why)
         elif forced and any(fnmatch.fnmatchcase(branch, pat) for pat in FORCE_PUSH_BRANCHES):
             ok, why = approval_for({"force-push"}, lambda t: t == branch)
             if not ok:
@@ -2329,6 +2372,8 @@ def promote_invocation(script, script_args):
         sha_idx = rule.get("sha", 2)
         comp = pos[comp_idx] if comp_idx is not None and comp_idx < len(pos) else ""
         sha = pos[sha_idx] if sha_idx is not None and sha_idx < len(pos) else (pos[-1] if len(pos) > 1 else "")
+        if comp == sha:  # `production <sha>` names no component
+            comp = ""
         return {"component": comp, "sha": sha}
     sha = pos[0] if pos else ""
     return {"component": "", "sha": sha}
@@ -2408,20 +2453,25 @@ def check_risky(segment, base, args, depth, segment_cwd=None):
                    and time.strftime("%Y-%m-%d", time.gmtime()) < PRE_GO_LIVE_UNTIL
                    and pre_go_live_command(script_args))
     if script in APPLY_SCRIPTS and not pre_go_live:
-        sha = script_args[0] if script_args else "<sha>"
-        a, why = load_approval()
-        ok = (re.fullmatch(r"[0-9a-f]{40}", sha) and a and a.get("scope") == "promote" and a.get("target") == sha
-              and a.get("schema") is True and a.get("apply") is True)
+        component, rest = "", script_args
+        if rest and rest[0] in STAGE_BRANCH_COMPONENTS.values():  # `<component> <sha> ...`
+            component, rest = rest[0], rest[1:]
+        sha = rest[0] if rest else "<sha>"
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            ok, why = False, f"{script} needs the literal 40 character release sha"
+        else:
+            ok, why = approval_for({"promote"}, lambda t: t == sha, component=component, flags=("schema", "apply"))
         if ok and script == "run-production-data-step.sh":
-            ok = len(script_args) == 2 and bool(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", script_args[1]))
+            ok = len(rest) == 2 and bool(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", rest[1]))
             if not ok:
                 why = "run-production-data-step.sh takes only <release-sha> and <step-name>"
         if not ok:
-            owner_go(f"{script} for {sha}", f"{APPROVE} promote {sha} --schema --apply",
-                     why or "requires a matching literal release and schema/apply approval")
+            target = promote_target(component, sha)
+            owner_go(f"{script} for {target}", f"{APPROVE} promote {target} --schema --apply", why)
 
     promo = promote_invocation(script, script_args)
     sha_arg = promo["sha"] if promo else (next((a for a in script_args if not a.startswith("-")), "") if script in ROLLBACK_SCRIPTS else "")
+    comp = promo["component"] if promo else ""
 
     settings = tokens[:len(tokens) - len(args) - 1]
     if base in {"export", "declare", "typeset", "readonly", "local"}:
@@ -2436,21 +2486,20 @@ def check_risky(segment, base, args, depth, segment_cwd=None):
            for t in settings) and not (script in PROMOTE_RULES and promo is None):
         sha = resolve(sha_arg) or sha_arg or "<sha>"
         ok, why = approval_for({"promote"}, (lambda t: same_commit(sha_arg, t)) if sha_arg else None,
-                              pre_go_live=True)
-        a, _ = load_approval()
-        if not ok or not (host_waived() or (a or {}).get("schema")):
-            owner_go(f"{SCHEMA_OVERRIDE}=1 (a production schema push)", f"{APPROVE} promote {sha} --schema",
-                     why or "the approval on file does not cover the schema")
+                              pre_go_live=True, component=comp, flags=("schema",))
+        if not ok:
+            owner_go(f"{SCHEMA_OVERRIDE}=1 (a production schema push)",
+                     f"{APPROVE} promote {promote_target(comp, sha)} --schema", why)
 
     if promo is not None:
-        comp = promo.get("component") or ""
         if re.search(r"[$`]", sha_arg + comp) or not sha_arg:
             deny(f"Pass {script} the literal sha, so it can be matched against the owner's "
                  f"approval: {script} <sha>. The owner approves it with `{APPROVE} promote <sha>`.")
         sha = resolve(sha_arg) or sha_arg or "<sha>"
-        ok, why = approval_for({"promote", "rollback"}, lambda t: same_commit(sha_arg, t), pre_go_live=True)
+        ok, why = approval_for({"promote", "rollback"}, lambda t: same_commit(sha_arg, t), pre_go_live=True,
+                              component=comp)
         if not ok:
-            owner_go(f"Promoting {sha} to production", f"{APPROVE} promote {sha}", why)
+            owner_go(f"Promoting {sha} to production", f"{APPROVE} promote {promote_target(comp, sha)}", why)
 
     if script in ROLLBACK_SCRIPTS:
         if re.search(r"[$`]", sha_arg) or not sha_arg:
