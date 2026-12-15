@@ -61,6 +61,9 @@ class TeardownOnRelease(unittest.TestCase):
         xcrun = bin_dir / 'xcrun'
         xcrun.write_text(FAKE_XCRUN)
         xcrun.chmod(0o755)
+        xcodebuild = bin_dir / 'xcodebuild'  # first launch setup is done, so simctl runs (#2612)
+        xcodebuild.write_text('#!/bin/sh\nexit 0\n')
+        xcodebuild.chmod(0o755)
         self.sims = self.tmp / 'sims'
         self.sims.write_text('AAAA verify-10779-se\nBBBB shared-iPhone-15\nCCCC verify-555-se\n')
         env = patch.dict(os.environ, {'PATH': '%s%s%s' % (bin_dir, os.pathsep, os.environ['PATH']), 'FAKE_SIMS': str(self.sims),
