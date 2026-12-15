@@ -316,8 +316,9 @@ daily_extras() {
   [ -z "$fail" ] || { extras_fail=$fail; return 1; }
 }
 # Git clear (#2625): after the worktree cleanup, a daily round compacts every git repo Orca lists, with or without
-# .agents/head-checks.conf. bin/git_clear.sh drops every loose object at once, so it runs only with no live worker and no
-# second worktree. With a second worktree a gentler gc runs, and with a live worker or an unreadable list nothing runs.
+# .agents/head-checks.conf. bin/git_clear.sh runs only with no live worker and no second worktree. With a second
+# worktree a gentler gc runs, and with a live worker or an unreadable list nothing runs. A worker or a session opened by hand
+# can still start during the gc, so GIT_CLEAR_PRUNE keeps every object of the last hour.
 git_clear_live() { # <deadline>: prints the path of each live worker, '*' for one with no path; fails when a list is unreadable or late
   # A worker that has not ended can be in any terminal state but released. One whose terminal is still starting may have no
   # state yet, so the newest rows are read unfiltered too. Reading every row would page through thousands of released ones.
@@ -370,7 +371,9 @@ daily_git_clear() { # <repo> <seconds left>; returns 0 when a gc ran to the end,
     done <<< "$trees"
   done <<< "$live"
   if [ "$(printf '%s\n' "$trees" | wc -l)" -eq 1 ]; then
-    what='git_clear.sh' cmd=(bash -e "$script") # -e: a failed gc must not hide behind the remote prune after it
+    what='git_clear.sh' cmd=(env GIT_CLEAR_PRUNE=1.hour.ago bash -e "$script") # -e: a failed gc must not hide behind the remote prune after it
+    # The script ends with a prune of origin, which fails in a repo that has none. Only its gc runs there, so any failure is real.
+    git -C "$repo" remote get-url origin >/dev/null 2>&1 || { what='no origin, git gc --prune=1.hour.ago --aggressive'; cmd=(git gc --prune=1.hour.ago --aggressive); }
   else
     what='second worktree, git remote prune origin and git gc --prune=1.day.ago'
     cmd=(bash -ec 'if git remote get-url origin >/dev/null 2>&1; then git remote prune origin; fi; git gc --prune=1.day.ago')
@@ -385,8 +388,7 @@ daily_git_clear() { # <repo> <seconds left>; returns 0 when a gc ran to the end,
   (cd "$repo" && GIT_TERMINAL_PROMPT=0 run_limited "$limit" "${cmd[@]}") >> "$daily_detail" 2>&1; rc=$?
   daily_say "git clear $repo ($what): exit $rc"
   if [ "$rc" -eq 124 ]; then round_defer "git clear $repo" 'timed out'
-  # git_clear.sh ends with a prune of origin, which fails in a repo that has none.
-  elif [ "$rc" -ne 0 ] && git -C "$repo" remote get-url origin >/dev/null 2>&1; then git_clear_fail="${git_clear_fail:+$git_clear_fail; }git clear $repo exit $rc"
+  elif [ "$rc" -ne 0 ]; then git_clear_fail="${git_clear_fail:+$git_clear_fail; }git clear $repo exit $rc"
   fi
   [ "$rc" -eq 0 ]
 }

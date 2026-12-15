@@ -156,10 +156,16 @@ logged=$(g plain rev-parse logged); unlogged=$(g plain rev-parse unlogged)
 g plain checkout -q main
 g plain branch -q -D logged unlogged
 g plain reflog expire --expire=now --all
+# The gc keeps objects of the last hour, so the deleted work is made older, then a commit is written as a worker would do now.
+age() { find "$tmp/plain/.git/objects" -type f -exec touch -t 202601010000 {} +; }
+age
+fresh=$(g plain commit-tree -m 'being written' "$(g plain rev-parse 'main^{tree}')")
 log="$tmp/agent-state/branch-prune/2026-12-16.log"
 printf 'time\thost\t%s\tlocal\tlogged\t%s\n' "$tmp/plain" "$logged" > "$log"
 wrap --daily
-check 'the real script runs the aggressive gc' git_ran "$tmp/plain: git gc --prune=now --aggressive"
+check 'the real script runs the aggressive gc with an hour of grace' git_ran "$tmp/plain: git gc --prune=1.hour.ago --aggressive"
+check 'a round never runs --prune=now' bash -c '! grep -Fq -- "--prune=now" "$1"' _ "$tmp/git.log"
+check 'an object written just now survives' has_commit plain "$fresh"
 check 'the real script prunes origin' git_ran "$tmp/plain: git remote prune origin"
 check 'a commit in the restore log survives' has_commit plain "$logged"
 check 'a commit in no log goes' lacks_commit plain "$unlogged"
@@ -169,10 +175,15 @@ check 'a second round keeps it and stays ok' has_commit plain "$logged"
 check 'the second round is ok' test "$rc" -eq 0
 FAKE_GC_RC=3 wrap --daily
 check 'a failed aggressive gc is not hidden by the origin prune' round_has "git clear $tmp/plain exit 3"
-rm -f "$log"
+rm -f "$log"; age
 wrap --daily
 check 'the commit goes once its log is gone' lacks_commit plain "$logged"
 check 'and so does its ref' test -z "$(git -C "$tmp/plain" for-each-ref refs/wrap-up-restore)"
+
+# Run by hand, the script still drops everything at once.
+: > "$tmp/git.log"
+(cd "$tmp/plain" && bash "$root/bin/git_clear.sh") > "$tmp/output" 2>&1
+check 'a run by hand keeps --prune=now' git_ran "$tmp/plain: git gc --prune=now --aggressive"
 
 # The restore refs cannot be written: no gc.
 printf 'time\thost\t%s\tlocal\tmain\t%s\n' "$tmp/plain" "$(g plain rev-parse main)" > "$log"
@@ -187,8 +198,10 @@ g plain remote remove origin
 list_repos "$tmp/missing" "$tmp/plain"
 wrap --daily
 check 'a listed path that is gone is skipped' detail_has "Skip git clear $tmp/missing: not a readable git repo"
-check 'a repo with no origin still gets its gc' git_ran "$tmp/plain: git gc --prune=now --aggressive"
+check 'a repo with no origin still gets its gc' git_ran "$tmp/plain: git gc --prune=1.hour.ago --aggressive"
 check 'neither fails the round' test "$rc" -eq 0
+FAKE_GC_RC=3 wrap --daily
+check 'a failed gc in a repo with no origin fails the round' round_has "git clear $tmp/plain exit 3"
 
 echo "$passed passed, $failed failed"
 [ "$failed" -eq 0 ]

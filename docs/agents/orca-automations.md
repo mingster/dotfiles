@@ -95,10 +95,10 @@ After the worktree cleanup, the daily round visits each git repo in `orca repo l
 | Repo | What runs |
 |------|-----------|
 | A live worker in the main checkout or any worktree | Nothing |
-| No live worker, no second worktree | `bin/git_clear.sh` (`git gc --prune=now --aggressive`, then `git remote prune origin`) |
+| No live worker, no second worktree | `bin/git_clear.sh` with `GIT_CLEAR_PRUNE=1.hour.ago` (`git gc --prune=1.hour.ago --aggressive`, then `git remote prune origin`). With no `origin`, only the gc |
 | No live worker, a second worktree | `git remote prune origin`, then `git gc --prune=1.day.ago` |
 
-The worker list is read again before each repo. If it cannot be read in full, nothing runs. Only Orca workers count: an agent or shell the owner opened by hand in the main checkout does not stop the clear. Each repo gets at most 300 s (`WRAP_UP_GIT_CLEAR_LIMIT`), never more than the round has left. A clear out of time is deferred to the next round, and any other failure fails the round. Each skip is a `Skip git clear <repo>: <reason>` line in `wrap-up-daily-detail.log`.
+The worker list is read again before each repo. If it cannot be read in full, nothing runs. Only Orca workers count: an agent or shell the owner opened by hand in the main checkout does not stop the clear. Such a session, or a worker that starts during the gc, is safe because the gc keeps every object of the last hour. `bin/git_clear.sh` run by hand still uses `--prune=now`. Each repo gets at most 300 s (`WRAP_UP_GIT_CLEAR_LIMIT`), never more than the round has left. A clear out of time is deferred to the next round, and any other failure fails the round. Each skip is a `Skip git clear <repo>: <reason>` line in `wrap-up-daily-detail.log`.
 
 Before each gc, every commit a restore log names (see "Daily prune") gets a ref `refs/wrap-up-restore/<sha>`, so the gc keeps it. The ref is dropped once the log is deleted. If the refs cannot be written, no gc runs in that repo.
 
