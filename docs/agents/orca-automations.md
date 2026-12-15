@@ -34,7 +34,7 @@ Pause on the coordinator: `orca automations edit <id> --disabled` (or reinstall 
 |------|-----------------|---------------|------------------------|----------------------|-------|
 | `fleet-watch` | `*/5 * * * *` | Coordinator only | `script/automation-precheck-wrapper.sh` runs `script/fleet-watch.py` once | `~/.orca/logs/fleet-watch.log` (override `FLEET_WATCH_AUTOMATION_LOG`) | Same |
 | `board-sweep` | `20 * * * *` | Coordinator only | Wrapper runs `script/board-sweep.py`: `board-done.py --fleet --apply` (240 s limit, `BOARD_SWEEP_DONE_TIMEOUT`), then `board-clean.py --fleet --apply` (300 s limit, `BOARD_SWEEP_CLEAN_TIMEOUT`). `board-clean` cleans both `completed` and `archived` cards after 30 minutes under the keep guards. The lifecycle table is in `templates/agent-team/docs/agents/team.md`, Board status | `~/.local/state/agent-team/board-sweep.log` (override `BOARD_SWEEP_LOG`) | Same |
-| `wrap-up-daily` | `0 10,22 * * *` | Every Orca host | Wrapper runs `script/wrap-up.sh --daily`: the prune per repo (#1853), build caches, old logs, `brew cleanup -s`, `bun pm cache rm`, free space before and after (see "Daily disk cleanup") | `~/.orca/logs/wrap-up-daily.log` (override `WRAP_UP_DAILY_LOG`); detail in `wrap-up-daily-detail.log` | Same |
+| `wrap-up-daily` | `0 10,22 * * *` | Every Orca host | Wrapper runs `script/wrap-up.sh --daily`: the prune per repo (#1853), build caches, old logs, `brew cleanup -s`, `bun pm cache rm`, a git gc per repo (#2625), free space before and after (see "Daily disk cleanup") | `~/.orca/logs/wrap-up-daily.log` (override `WRAP_UP_DAILY_LOG`); detail in `wrap-up-daily-detail.log` | Same |
 | `sync-team-skills-drift` | `0 6 * * *` | Coordinator only | Wrapper runs `script/automation-precheck-sync-drift.sh`, which runs `script/agent-team.sh check <project>` for each project root | `SYNC_DRIFT_LOG` (default `~/.local/state/agent-team/sync-team-skills-drift.log`) | Same |
 | `team-audit-weekly` | `0 7 * * 1` | Coordinator only | Wrapper runs `script/automation-precheck-team-audit-weekly.sh`: `script/team-audit.sh` (which calls `agent-team.sh check` per project) with `TEAM_AUDIT_RUN_METRICS=1`, so `script/team-audit-metrics.ts --repo <owner/name>` runs for each project's origin repo | `TEAM_AUDIT_WEEKLY_LOG` (report only; the full `/team-audit` skill still runs only when the user asks) | Same |
 | `weekly-update` | `0 8 * * 1` | Coordinator only | Wrapper runs `script/automation-precheck-weekly-update.sh` | `WEEKLY_UPDATE_LOG` | Same |
@@ -83,9 +83,24 @@ What a round does, in order:
 3. Deletes `.next` and `node_modules/.cache` (top level and one level down) in every worktree it kept, unless a process uses it. It also deletes `web/.next` and `marketing/.next` under `~/orca/workspaces` when no Next server or build is running (`script/wrap-up-fleet.sh`, under `WRAP_UP_WORKSPACES_ROOT` when set). A running one, a process list that cannot be read, or a missing `lsof` leaves those directories in place. A directory that any process runs in or holds a file in is kept too (this is how a standalone server started as `node server.js` is seen), and so is one `lsof` fails to check. A Next process under a path with spaces counts too. So does a node or bun command that only quotes a `node_modules/.bin/next` path, which keeps the cache until it exits.
 4. Deletes logs: files older than 7 days (`WRAP_UP_DAILY_LOG_DAYS`) among `~/Library/Logs` (`*.log`, `*.log.*`, `*.ips`), rotated `~/.orca/logs/*.log.N`, and untracked `*.log` under agent-state (except `branch-prune/` restore logs, kept 14 days); and any `*.log` over 100 MB (`WRAP_UP_DAILY_BIG_LOG_KB`) under `~/orca/workspaces` that nothing wrote in the last 3 hours. A live Orca log, a tracked file and a symlink are never touched.
 5. Runs `brew cleanup -s` and `bun pm cache rm` when the tool is installed (each at most 120 s).
-6. Logs the free space after. The round line reads `round ok: repos=2 seconds=40 logs=3 (1.2G) freed 10.0G (disk free 152.0G -> 162.0G)`. A disk that did not get emptier reads `freed 0.0G`.
+6. Compacts every git repo Orca lists, also one without `.agents/head-checks.conf` (#2625, see "Git clear" below).
+7. Logs the free space after. The round line reads `round ok: repos=2 seconds=40 logs=3 (1.2G) freed 10.0G (disk free 152.0G -> 162.0G) git_clear=3/4`. A disk that did not get emptier reads `freed 0.0G`. `git_clear=3/4` means 3 of the 4 listed repos were compacted.
 
 A worktree whose PR was squash merged used to stay for ever: its head is on no remote branch and not an ancestor of main, so the last copy guard kept it. A merged PR that ended at exactly the worktree's head (and has no open PR on that branch) now counts as published. This applies to the 10 minute round too. Commits made after the merge still keep the worktree, and so does a closed PR that was never merged.
+
+### Git clear
+
+After the worktree cleanup, the daily round visits each git repo in `orca repo list` (#2625). A `--scheduled` round never does, and a dry run only prints what it would run. What runs depends on the repo:
+
+| Repo | What runs |
+|------|-----------|
+| A live worker in the main checkout or any worktree | Nothing |
+| No live worker, no second worktree | `bin/git_clear.sh` (`git gc --prune=now --aggressive`, then `git remote prune origin`) |
+| No live worker, a second worktree | `git remote prune origin`, then `git gc --prune=1.day.ago` |
+
+The worker list is read again before each repo. If it cannot be read in full, nothing runs. Only Orca workers count: an agent or shell the owner opened by hand in the main checkout does not stop the clear. Each repo gets at most 300 s (`WRAP_UP_GIT_CLEAR_LIMIT`), never more than the round has left. A clear out of time is deferred to the next round, and any other failure fails the round. Each skip is a `Skip git clear <repo>: <reason>` line in `wrap-up-daily-detail.log`.
+
+Before each gc, every commit a restore log names (see "Daily prune") gets a ref `refs/wrap-up-restore/<sha>`, so the gc keeps it. The ref is dropped once the log is deleted. If the refs cannot be written, no gc runs in that repo.
 
 ### Daily prune
 
@@ -105,7 +120,7 @@ Dropped for the prune: the merged proof, the last copy and unpushed commit guard
 
 Fail closed: a failed fetch, open PR list (also one that reaches its 1000 row limit), Orca worker or terminal inventory, branch protection lookup, or an unwritable restore log stops every delete in that repo for the day. An unreadable worktree list on any paired host stops origin deletes only, and so does a host the local list omits that is not one of this host's environments. The hosts a paired host omits are its own peers and are ignored, since this host reads each of its environments directly. Each stop is a failure in the round log.
 
-Before each delete the restore log `~/agent-state/branch-prune/<date>.log` (git ignored, so each host keeps its own and none is pushed to agent-state) gets a line (time, host, repo, scope `worktree`, `local` or `remote`, name or path, commit), synced to disk. Restore a branch with `git branch <name> <sha>` (origin: `git push origin <sha>:refs/heads/<name>`). This works only while the commit is still in that host's git store: a local only commit lasts until `git gc` prunes it, about 2 weeks. Restore logs are kept 14 days after their last write, then the daily cleanup deletes them (`WRAP_UP_DAILY_LOG_DAYS` does not apply to them). A delete that fails is listed in the summary, the run goes on, and the round ends non-zero.
+Before each delete the restore log `~/agent-state/branch-prune/<date>.log` (git ignored, so each host keeps its own and none is pushed to agent-state) gets a line (time, host, repo, scope `worktree`, `local` or `remote`, name or path, commit), synced to disk. Restore a branch with `git branch <name> <sha>` (origin: `git push origin <sha>:refs/heads/<name>`). This works only while the commit is still in that host's git store: the daily git clear keeps a local only commit as long as its restore log exists. Restore logs are kept 14 days after their last write, then the daily cleanup deletes them (`WRAP_UP_DAILY_LOG_DAYS` does not apply to them). A delete that fails is listed in the summary, the run goes on, and the round ends non-zero.
 
 Install on a host:
 

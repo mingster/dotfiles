@@ -3,7 +3,7 @@
 # Other modes: --sync-checkouts (the git only sync that opens a daily round),
 # --scheduled (one round on this host; the coordinator also moves fleet board cards to Done),
 # --daily (once a day: the prune of everything but main, production, staging and active work (#1853), build caches, old logs,
-# brew and bun caches, free space before and after),
+# brew and bun caches, a git gc of every repo Orca lists (#2625), free space before and after),
 # --branch (after a merge), --finish-worker (a settled worker).
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -315,6 +315,78 @@ daily_extras() {
   fi
   [ -z "$fail" ] || { extras_fail=$fail; return 1; }
 }
+# Git clear (#2625): after the worktree cleanup, a daily round compacts every git repo Orca lists, with or without
+# .agents/head-checks.conf. bin/git_clear.sh drops every loose object at once, so it runs only with no live worker and no
+# second worktree. With a second worktree a gentler gc runs, and with a live worker or an unreadable list nothing runs.
+git_clear_live() { # prints the path of each live worker, '*' for a live one with no path; fails when a list is unreadable
+  # A worker that has not ended can be in any terminal state but released. One whose terminal is still starting may have no
+  # state yet, so the newest rows are read unfiltered too. Reading every row would page through thousands of released ones.
+  local state cursor page args pages
+  for state in '' active retained reclaimable release_pending release_unknown; do
+    cursor='' pages=0
+    while :; do
+      args=(--limit 100); [ -z "$state" ] || args+=(--terminal-state "$state"); [ -z "$cursor" ] || args+=(--cursor "$cursor")
+      # Without a terminal handle the list covers every Run.
+      page=$(ORCA_TERMINAL_HANDLE='' run_limited "$call_timeout" orca orchestration worker-list "${args[@]}" --json 2>/dev/null) || return 1
+      printf '%s' "$page" | jq -e '.ok != false and (.result.workers | type == "array") and .result.truncated != true
+        and (.result.scope.source // "all") == "all"' >/dev/null 2>&1 || return 1
+      printf '%s' "$page" | jq -r "$(jq_dispatch_ended_def)"'.result.workers[] | select(ended | not) | . as $row | '"$(jq_worker_row_path_expr)"' as $p
+        | if $p != "" then $p elif ($row | live_of) == "live" then "*" else empty end' || return 1
+      cursor=$(printf '%s' "$page" | jq -r '.result.page.nextCursor // .result.nextCursor // empty')
+      pages=$((pages+1))
+      { [ -n "$state" ] && [ -n "$cursor" ]; } || break
+      [ "$pages" -lt 50 ] || return 1
+    done
+  done
+}
+# The prune's restore log names commits that no branch holds any more, so a gc would end the promised restore. Each commit a
+# kept log names gets a ref under refs/wrap-up-restore/, and the ref goes when its log does.
+guarded_restore_refs() { # <repo>
+  local repo=$1 logs="${AGENT_STATE_DIR:-$HOME/agent-state}/branch-prune" shas='' want have
+  if [ -d "$logs" ]; then
+    shas=$(set -o pipefail; find "$logs" -type f -name '*.log' -exec cat {} + | awk -F'\t' '$NF ~ /^[0-9a-f]+$/ && length($NF) >= 40 { print $NF }' | sort -u) || return 1
+  fi
+  want=$(set -o pipefail; printf '%s\n' "$shas" | sed '/^$/d' | git -C "$repo" cat-file --batch-check | awk '$2 == "commit" { print $1 }') || return 1
+  have=$(git -C "$repo" for-each-ref --format='%(refname:lstrip=2)' refs/wrap-up-restore) || return 1
+  { comm -23 <(printf '%s\n' "$want" | sort) <(printf '%s\n' "$have" | sort) | sed -n 's|^..*$|create refs/wrap-up-restore/& &|p'
+    comm -13 <(printf '%s\n' "$want" | sort) <(printf '%s\n' "$have" | sort) | sed -n 's|^..*$|delete refs/wrap-up-restore/&|p'
+  } | git -C "$repo" update-ref --stdin
+}
+daily_git_clear() { # <repo> <seconds left>; returns 0 when a gc ran to the end, and adds a failed one to git_clear_fail
+  local repo=$1 limit=$(($2 - 10)) trees live w t rc=0 script=${WRAP_UP_GIT_CLEAR:-$here/../bin/git_clear.sh} cmd what
+  [ "$limit" -le "${WRAP_UP_GIT_CLEAR_LIMIT:-300}" ] || limit=${WRAP_UP_GIT_CLEAR_LIMIT:-300}
+  if [ "$limit" -lt 10 ]; then daily_say "Skip git clear $repo: round budget spent"; return 1; fi
+  if ! trees=$(git -C "$repo" worktree list --porcelain 2>/dev/null); then daily_say "Skip git clear $repo: not a readable git repo"; return 1; fi
+  trees=$(printf '%s\n' "$trees" | sed -n 's/^worktree //p')
+  # Read again for each repo: a worker may have started since the cleanup.
+  if ! live=$(git_clear_live); then daily_say "Skip git clear $repo: live worker list unreadable"; return 1; fi
+  while IFS= read -r w; do
+    [ -n "$w" ] || continue
+    if [ "$w" = '*' ]; then daily_say "Skip git clear $repo: a live worker has no known path"; return 1; fi
+    w=$(real "$w")
+    while IFS= read -r t; do
+      case "$w/" in "$(real "$t")"/*) daily_say "Skip git clear $repo: live worker in $w"; return 1 ;; esac
+    done <<< "$trees"
+  done <<< "$live"
+  if [ "$(printf '%s\n' "$trees" | wc -l)" -eq 1 ]; then
+    what='git_clear.sh' cmd=(bash -e "$script") # -e: a failed gc must not hide behind the remote prune after it
+  else
+    what='second worktree, git remote prune origin and git gc --prune=1.day.ago'
+    cmd=(bash -ec 'if git remote get-url origin >/dev/null 2>&1; then git remote prune origin; fi; git gc --prune=1.day.ago')
+  fi
+  if [ "${scheduled_dry:-0}" = 1 ]; then daily_say "[dry-run] git clear $repo: $what"; return 1; fi
+  if ! guarded_restore_refs "$repo" >> "$daily_detail" 2>&1; then
+    daily_say "Skip git clear $repo: could not keep the commits of the restore log"
+    git_clear_fail="${git_clear_fail:+$git_clear_fail; }git clear $repo: restore refs failed"; return 1
+  fi
+  (cd "$repo" && GIT_TERMINAL_PROMPT=0 run_limited "$limit" "${cmd[@]}") >> "$daily_detail" 2>&1; rc=$?
+  daily_say "git clear $repo ($what): exit $rc"
+  if [ "$rc" -eq 124 ]; then round_defer "git clear $repo" 'timed out'
+  # git_clear.sh ends with a prune of origin, which fails in a repo that has none.
+  elif [ "$rc" -ne 0 ] && git -C "$repo" remote get-url origin >/dev/null 2>&1; then git_clear_fail="${git_clear_fail:+$git_clear_fail; }git clear $repo exit $rc"
+  fi
+  [ "$rc" -eq 0 ]
+}
 # The weekly cache cleanup's last outcome (#2589). $round_state/weekly-cache-clean.launch holds the id of the last launch,
 # weekly-cache-clean.last holds "<id> <status> <freed> <epoch>". An outcome counts only when it carries the last launch id, so
 # a cleanup that could not save (an unwritable state directory) never leaves an older outcome to be reported as new.
@@ -550,7 +622,17 @@ scheduled_round() {
     [ "$code" -eq 0 ] || fails="${fails:+$fails; }repo $repo_path exit $code"
   done < <(printf '%s' "$list_json" | jq -r '.result.repos[] | select(.kind == "git") | .path')
 
-  [ "$round_kind" != daily ] || free_note=" $extras_note $(disk_note "$free_before" "$(free_kb)")"
+  if [ "$round_kind" = daily ]; then
+    local git_cleared=0 git_listed=0 git_clear_fail=''
+    daily_detail=$detail_file
+    while IFS= read -r repo_path; do
+      [ -n "$repo_path" ] || continue
+      git_listed=$((git_listed+1))
+      ! daily_git_clear "$repo_path" "$((round_limit-(SECONDS-started)))" || git_cleared=$((git_cleared+1))
+    done < <(printf '%s' "$list_json" | jq -r '.result.repos[] | select(.kind == "git") | .path')
+    [ -z "$git_clear_fail" ] || fails="${fails:+$fails; }$git_clear_fail"
+    free_note=" $extras_note $(disk_note "$free_before" "$(free_kb)") git_clear=$git_cleared/$git_listed"
+  fi
   [ -n "$fails" ] || guarded_round_rm f "$streak"
   # Board cards move to Done here, not in fleet-watch: that pass is frozen and only alerts, and this
   # round is already the one that reads workspaceStatus. Only the coordinator runs it, after cleanup,

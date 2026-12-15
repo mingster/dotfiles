@@ -1,0 +1,1 @@
+* The daily wrap-up now compacts every git repo Orca lists: `bin/git_clear.sh` when the repo has no live worker and no second worktree, a gentler `git gc --prune=1.day.ago` when it has a second worktree, and nothing while a worker is live. Commits named in the branch prune restore logs are kept through the gc (#2625).
