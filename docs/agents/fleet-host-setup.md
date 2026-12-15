@@ -17,6 +17,9 @@ This guide lists every configuration item needed for a macOS or Linux fleet comp
 | Sharing (Remote Login full disk access, Screen Sharing) | Remote Login toggled by `systemsetup`, full disk flag and Screen Sharing have no safe headless CLI | Confirm in System Settings |
 | FileVault, auto login, Lock Screen, Software Update UI | Defaults written by `mac/install_mac_server.sh` | Verify in System Settings for headless hosts |
 | Accounts, SSH keys, Orca pairing, Keychain secret | None | Complete interactively once per host |
+| Repo clones and `orca repo add` registration | None | Clone each repo, then register it per host |
+| Per-host config (`ship.local.json`, fleet pull, fleet watch, `ios_hosts`, `host_caps`) | None | Fill in the private config files outside git |
+| End-to-end onboarding check (`worker-placement.py seats`, `worker-startup.sh --host-check`, one live dispatch) | `bash script/check-fleet-host.sh` covers the local part | Run the coordinator side and one live worker test |
 
 ## Step 1: run the automated setup
 
@@ -75,16 +78,54 @@ cursor-agent login
 
 Complete the host wiring:
 
-1. **SSH key exchange**: generate or install the host SSH key, add the coordinator public key to `~/.ssh/authorized_keys`, and test `ssh <user>@<host> true` from the coordinator.
-2. **Orca pairing and repo registration**: open Orca, sign in, pair the host with the coordinator Orca server, and register each project repository so `orca repo list` shows them.
-3. **Keychain approval secret**: store the owner approval secret in the host login Keychain (never in a committed file or dotfiles repo) as required by your team security setup.
+1. **Clone the repos**: clone `dotfiles` to `~/dotfiles` (`install.sh` expects it there), then clone each active project repository the host will work on. Use the same paths the fleet pull config lists under `repos`.
+2. **Orca pairing and repo registration**: open Orca, sign in, and pair the host with the coordinator Orca server. Register each clone on the host, then confirm with `orca repo list`:
 
-## Step 4: role specific additions
+```bash
+orca repo add --path <clone-path> --kind git --json
+orca repo list
+```
+
+3. **SSH key distribution**: generate or install the host SSH key, then add the public keys of the peers that reach this host (the coordinator and any fleet peers) to `~/.ssh/authorized_keys`. Add the host's public key to the peers and hosts it must reach. Test from the coordinator and from the new host:
+
+```bash
+ssh <user>@<host> true
+```
+
+Run the same test for every fleet peer. A staging or production host gets a key only when this host needs it. Keep these rules:
+
+- A dev `.env` must never point at a production database. Use the dev or local database URL on every host.
+- Never print or commit secrets (keys, tokens, `.env` values). Store them in the host Keychain or the host environment. The publish gate refuses secret env files, and you should not paste values into a terminal log, a PR, or a doc.
+
+4. **Keychain approval secret**: store the owner approval secret in the host login Keychain (never in a committed file or dotfiles repo) as required by your team security setup.
+
+## Step 4: local per-host config files
+
+These files hold private host names and settings. They live outside git. Copy the matching `*.example.json` from `script/` when one exists, then fill in your hosts. Never commit them.
+
+| File | Where | Keys to set |
+| --- | --- | --- |
+| `ship.local.json` | Coordinator only (git-ignored `script/ship.local.json`) | `coordinator_ids`, `coordinator_host`, `verdict_from_repos` (repos whose PRs ship through `ship.sh`), `head_checks_remote` (database host for head checks), `live_check_server` (object keyed by `owner/repo`, repo name, or `default`) |
+| Fleet pull config (`script/fleet-pull.config.example.json` is the template) | Coordinator | `hosts`, `agent_hosts`, `grok_hosts`, `copilot_hosts` (hosts that may run a Copilot reviewer), `repos` |
+| Fleet watch config (`~/.claude/state/fleet-watch-elon.json`) | Coordinator | `ios_hosts` (hosts that run the iOS simulator), `light_only_hosts`, `android_hosts`, `host_caps` (the seat cap per host: the number of workers it can run at once) |
+| `usage-gate.config.json` | Repo (not per host) | Provider ceilings and the Copilot model list. Do not edit per host. |
+
+Rules for these keys:
+
+- `ios_hosts` lists only hosts with Xcode. A non-iOS host stays out of `ios_hosts`. With no `ios_hosts` key the simulator starts are held, so an empty or missing key is the safe default.
+- `copilot_hosts` lists only hosts that the owner has approved for Copilot reviews. A host not in the list is refused.
+- `host_caps` sets the seat cap for the new host. Set it after the host passes the readiness check in Step 6. Check the result with `worker-placement.py seats`.
+- `live_check_server` must have an entry for each repo that needs a browser on a worker, or the start is refused.
+
+The `ui_path_patterns` key does not exist in the current scripts, so do not add it.
+
+## Step 5: role specific additions
 
 ### iOS host
 
-1. Open Xcode once or run `sudo xcodebuild -license accept` and `xcodebuild -runFirstLaunch`.
-2. Download the required iOS Simulator runtimes in Xcode (`Settings > Components`) or via `xcodebuild -downloadPlatform iOS`, and verify `xcrun simctl list devices`.
+1. Run `sudo xcodebuild -license accept` and `sudo xcodebuild -runFirstLaunch` once, or open Xcode once and finish its first launch setup. Check with `xcodebuild -checkFirstLaunchStatus` (exit 0 means done). Until it returns 0, `simctl` lists no simulators, and the heavy gate skips it.
+2. Add the host to `ios_hosts` in the fleet watch config. Do this only for a host that passed step 1. A non-iOS host stays out of `ios_hosts`.
+3. Download the required iOS Simulator runtimes in Xcode (`Settings > Components`) or via `xcodebuild -downloadPlatform iOS`, and verify `xcrun simctl list devices`.
 
 ### Android host
 
@@ -110,7 +151,7 @@ It opens the URL headless in a 390x844 window with Google Chrome Dev, then Googl
 
 When it passes, add the host to `browser_hosts` in the live fleet config and set `PW_CHROME_PATH` in the host's shell environment to the printed path.
 
-niteking (macOS 13, where Playwright's bundled Chromium is missing) passes with Chrome Dev.
+A host on an older macOS release where Playwright's bundled Chromium is missing passes with Chrome Dev.
 
 ### Regression shard host
 
@@ -132,7 +173,9 @@ sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.ta
 
 3. Enable the SSH server (`sshd`), run `bash script/hw-probe.sh --calibrate "<local workload command>"`, and run `bash script/install-fleet-automations.sh --install` (on Linux without Orca, this installs the `dotfiles-prune-merged.timer` systemd user timer).
 
-## Step 5: verify host readiness
+## Step 6: verify host readiness and end-to-end onboarding
+
+### 6a. Host check (on the new host)
 
 Run the read only fleet host check:
 
@@ -157,3 +200,29 @@ The script exits `0` when all checks pass and non zero if any required setting, 
 3. `orca_stale_launchd`: a leftover launchd job. Run `bash script/fleet-toolchain-check.sh --prune-orca-stale`.
 
 Every item is either live (kept), dead (reported and pruned) or unknown (nothing deleted). Details: [Orca daemon hygiene](fleet-install.md#orca-daemon-hygiene).
+
+### 6b. Host startup check (on the new host)
+
+```bash
+bash script/worker-startup.sh --host-check
+```
+
+This pulls dotfiles and the repo list, then checks the host the same way a worker start does. It must exit 0 before the host takes a worker.
+
+### 6c. Seat check (on the coordinator)
+
+```bash
+python3 script/worker-placement.py seats
+```
+
+The new host must appear with its `host_caps` cap and no retained workers. If it is missing, check its entry in the fleet watch config. Hosts that are full or hold retained workers are listed by name. Release a retained worker that has no work left before you conclude a host is full.
+
+### 6d. One live worker dispatch (from the coordinator)
+
+Start one worker on the new host with a short, read only brief that asks the worker to print its host name and stop. Use an `--agent` the host has signed in to:
+
+```bash
+script/start-remote-worker.sh --on <orca-environment> --agent <agent> --worktree <selector>
+```
+
+Wait for `worker_done`, check the result, then stop and release the worker. Run `python3 script/worker-placement.py seats` again to confirm the seat is free. A failed start, a usage gate refusal (exit 3 or 4), or an agy sign in refusal (exit 4) is a finding to fix before the host is in service.
