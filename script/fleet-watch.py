@@ -3918,15 +3918,28 @@ def process_cwd(pid):
     return next((line[1:] for line in out.splitlines() if line.startswith('n')), '')
 
 
+def xcode_first_launch_done(run=subprocess.run):
+    """True only when `xcodebuild -checkFirstLaunchStatus` exits 0 (#2612). Any other exit (69 while Xcode's
+    first launch setup is not done), a timeout or a missing xcodebuild is False, so simctl is never started."""
+    try:
+        return run(['xcodebuild', '-checkFirstLaunchStatus'], capture_output=True, text=True,
+                   timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def heavy_resources_local(run=subprocess.run):
     """This host's booted simulators and emulators, dev servers and running heavy jobs, as dicts (#2068):
     type (sim, emu, dev, job), id (udid or pid), name, pid, age seconds, cwd, kind, command."""
     found = []
-    try:
-        listing = run(['xcrun', 'simctl', 'list', 'devices', 'booted', '-j'], capture_output=True, text=True, timeout=30)
-        devices = json.loads(listing.stdout or '{}').get('devices') or {}
-    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
-        devices = {}
+    devices = {}
+    if xcode_first_launch_done(run):
+        try:
+            listing = run(['xcrun', 'simctl', 'list', 'devices', 'booted', '-j'], capture_output=True, text=True,
+                          timeout=30)
+            devices = json.loads(listing.stdout or '{}').get('devices') or {}
+        except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+            devices = {}
     for group in devices.values() if isinstance(devices, dict) else []:
         for device in group if isinstance(group, list) else []:
             if isinstance(device, dict) and device.get('state') == 'Booted' and device.get('udid'):
