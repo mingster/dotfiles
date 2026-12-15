@@ -1,0 +1,1 @@
+- Fleet watch: the coordinator is the newest local run whose terminal still exists. A run on another host (`peer:` handle) or one whose terminal is gone is skipped, so notices go to a live coordinator instead of queuing (#2611).

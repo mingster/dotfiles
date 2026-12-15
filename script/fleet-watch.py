@@ -8373,9 +8373,10 @@ RECORDER_SCRATCH_OBJECTIVE = 'fleet-watch recorder scratch'
 
 
 def select_coordinator_run(runs):
-    """Newest run that has a coordinator terminal. Equal timestamps keep the earlier row.
+    """Newest local run that has a coordinator terminal. Equal timestamps keep the earlier row.
 
     The recorder scratch run and mail-watch wake runs are skipped. A newer one must not become the coordinator.
+    A `peer:` handle belongs to a coordinator on another host, and sends to it are forbidden here, so it is skipped (#2611).
     """
     best = None
     best_rank = None
@@ -8388,6 +8389,8 @@ def select_coordinator_run(runs):
         handle = run.get('coordinator_handle')
         rid = run.get('id')
         if not isinstance(handle, str) or not handle.strip():
+            continue
+        if handle.strip().startswith('peer:'):
             continue
         if not isinstance(rid, str) or not rid.strip():
             continue
@@ -8417,8 +8420,9 @@ def coordinator_terminal_from_show(shown, fallback_handle):
 def read_coordinator_run():
     """('run', {id, terminal, waiter_pattern}), ('no-run', None), or ('unread', None).
 
-    unread means Orca did not answer. That is not an empty run list, so the caller
-    keeps the loaded file. A successful answer with no coordinator terminal is no-run.
+    unread means Orca did not answer, or a terminal check failed for another reason. That is not an
+    empty run list, so the caller keeps the loaded file. A run whose terminal Orca no longer has is
+    dropped and the next local run is tried (#2611). No run left is no-run.
     """
     try:
         runs = []
@@ -8428,16 +8432,27 @@ def read_coordinator_run():
                     runs.append(run)
     except (OrcaReadError, subprocess.SubprocessError, OSError, TypeError, ValueError, KeyError):
         return 'unread', None
-    chosen = select_coordinator_run(runs)
-    if chosen is None:
-        return 'no-run', None
+    candidates = runs
+    while True:
+        chosen = select_coordinator_run(candidates)
+        if chosen is None:
+            return 'no-run', None
+        try:
+            rpc('terminal', 'show', '--terminal', chosen['coordinator_handle'].strip())
+        except TerminalNotFound:
+            candidates = [run for run in candidates if run is not chosen]
+            continue
+        except (OrcaReadError, subprocess.SubprocessError, OSError, TypeError, ValueError, KeyError):
+            return 'unread', None
+        break
     rid = chosen['id'].strip()
     terminal = chosen['coordinator_handle'].strip()
     try:
         shown = rpc('orchestration', 'run-show', '--id', rid, '--full')
     except (OrcaReadError, subprocess.SubprocessError, OSError, TypeError, ValueError, KeyError):
         shown = None
-    terminal = coordinator_terminal_from_show(shown, terminal) or terminal
+    if coordinator_terminal_from_show(shown, terminal) != terminal:
+        return 'unread', None  # run-show names a terminal that was not checked (#2611)
     if isinstance(shown, dict):
         nested = shown.get('run') if isinstance(shown.get('run'), dict) else None
         shown_id = nested.get('id') if isinstance(nested, dict) else None

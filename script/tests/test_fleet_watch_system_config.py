@@ -140,6 +140,8 @@ class SystemConfig(unittest.TestCase):
                 return full
             if args[:2] == ('orchestration', 'run-show'):
                 return show
+            if args[:2] == ('terminal', 'show'):
+                return {'handle': args[-1]}
             raise AssertionError(args)
 
         log_path = Path(held.name) / 'fleet-watch.log'
@@ -327,6 +329,8 @@ class BackupRepo(unittest.TestCase):
                     return full
                 if args[:2] == ('orchestration', 'run-show'):
                     return show
+                if args[:2] == ('terminal', 'show'):
+                    return {'handle': args[-1]}
                 raise AssertionError(args)
 
             with patch.object(fw, 'rpc', side_effect=rpc), \
