@@ -38,7 +38,7 @@ class EmittedTitles(unittest.TestCase):
         self.assertEqual(arg(command, '--title'), '#9|fullstack-dev')
 
     def test_sweep_title_matches_the_form(self):
-        command = fw.build_backlog_sweep_command(self.config(), REPO, 'architect-pm')
+        command = fw.build_backlog_sweep_command(self.config(), REPO, 'claude', 'opus')
         self.assertRegex(arg(command, '--title'), NEW_FORM)
 
     def test_verifier_and_fix_titles(self):

@@ -155,6 +155,7 @@ class OwnDispatchRecord(unittest.TestCase):
             gate_check=lambda _c: True,
             admit_fn=admit,
             start_worker=lambda _cmd: start_handle(),
+            pick_fn=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus'}},
             act=lambda _cmd: 0,
         )
         self.assertTrue(any(bit.startswith('backlog_sweep_start=') for bit in sweep_log), sweep_log)
