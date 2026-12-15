@@ -14574,9 +14574,24 @@ def remote_grok_lines(dispatch_id, environment):
     return lines
 
 
-def _own_agent(state, dispatch_id):
+def remote_own_agent(state, dispatch_id, environment):
+    """Agent of a fleet-watch dispatch whose own row has none (rework and issue starts pick it in worker-startup,
+    #2616). worker-read's provider is asked once per dispatch and kept on the row, so a dispatch is never probed
+    again. '' when unknown, or when the pass deadline has passed before the read."""
     row = _own_row(state or {}, dispatch_id or '')
-    return row.get('agent') if row else ''
+    if row is None:
+        return ''
+    if row.get('agent') or row.get('agent_probed') or pass_deadline_reached():
+        return row.get('agent') or ''
+    args = ['orchestration', 'worker-read', '--dispatch', dispatch_id, '--limit', str(REMOTE_READ_PAGE)]
+    if environment:
+        args += ['--environment', environment]
+    result = rpc(*args)  # a failed read raises and is tried again on the next pass
+    provider = result.get('provider') if isinstance(result, dict) else None
+    row['agent_probed'] = True
+    if isinstance(provider, str) and provider:
+        row['agent'] = provider
+    return row.get('agent') or ''
 
 
 def grok_weekly_limit_watch(config, workers, read=None, now=None, state=None):
@@ -14584,22 +14599,25 @@ def grok_weekly_limit_watch(config, workers, read=None, now=None, state=None):
     blocks Grok in the usage gate for a week, so no more Grok starts are wasted and the coordinator need not mark it
     (#2262). A worker that dies at once is released before the next pass, so a released row is still read, and a
     read that fails is skipped (#2335). A worker on a paired remote host has no agent or terminal in worker-list, so
-    a row with neither whose own dispatch row (state['own_dispatches']) says agent grok is read through worker-read
-    (#2616). Returns the reset time when a block was recorded, else None."""
+    a row with neither that fleet-watch started (state['own_dispatches']) is checked for agent grok and its
+    transcript is read through worker-read (#2616). Returns the reset time when a block was recorded, else None."""
     agy = _agy_signin()
     gate = _sibling('usage_gate_family', 'usage-gate.py')
     for w in workers or []:
         if not isinstance(w, dict):
             continue
         terminal = worker_terminal_handle(w)
-        remote = not worker_agent_id(w) and not terminal and _own_agent(state, w.get('dispatchId')) == 'grok'
-        if not remote and (worker_agent_id(w) != 'grok' or not terminal):
+        own_remote = not worker_agent_id(w) and not terminal and _own_row(state or {}, w.get('dispatchId') or '') is not None
+        if not own_remote and (worker_agent_id(w) != 'grok' or not terminal):
             continue
         if gate.grok_blocked_until(now) is not None:
             return None  # already blocked: a screen still showing the limit must not push the reset later
         try:
-            if remote:
-                text = '\n'.join(remote_grok_lines(w.get('dispatchId') or '', remote_environment(w)))
+            if own_remote:
+                env = remote_environment(w)
+                if remote_own_agent(state, w.get('dispatchId') or '', env) != 'grok':
+                    continue
+                text = '\n'.join(remote_grok_lines(w.get('dispatchId') or '', env))
             else:
                 env = remote_environment(w) if worker_is_remote(w, config) else ''
                 if read is not None:

@@ -415,6 +415,32 @@ class FleetWatchReadsRemoteGrokWorkers(unittest.TestCase):
                                                          state=self.state()))
         rpc.assert_not_called()
 
+    def test_a_rework_row_with_no_agent_is_found_as_grok_through_its_provider(self):
+        state = {'own_dispatches': {'ctx_r': {'kind': 'rework'}}}
+        reply = dict(self.transcript(self.text('You hit your weekly limit.')), provider='grok')
+        with patch.object(fw, 'rpc', return_value=reply) as rpc:
+            until = fw.grok_weekly_limit_watch({}, [self.remote_row()], now=GROK_NOW, state=state)
+        self.assertEqual(until, GROK_NOW + WEEK)
+        self.assertEqual(state['own_dispatches']['ctx_r']['agent'], 'grok')
+        self.assertEqual(rpc.call_count, 2)  # the provider probe, then the transcript read
+
+    def test_a_non_grok_row_is_probed_once_and_never_read_for_the_banner(self):
+        state = {'own_dispatches': {'ctx_r': {'kind': 'issue'}}}
+        reply = dict(self.transcript(self.text('You hit your weekly limit.')), provider='claude')
+        with patch.object(fw, 'rpc', return_value=reply) as rpc:
+            self.assertIsNone(fw.grok_weekly_limit_watch({}, [self.remote_row()], now=GROK_NOW, state=state))
+            self.assertIsNone(fw.grok_weekly_limit_watch({}, [self.remote_row()], now=GROK_NOW, state=state))
+        self.assertEqual(rpc.call_count, 1)
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_a_failed_provider_probe_is_retried_on_the_next_pass(self):
+        state = {'own_dispatches': {'ctx_r': {'kind': 'rework'}}}
+        reply = dict(self.transcript(self.text('You hit your weekly limit.')), provider='grok')
+        with patch.object(fw, 'rpc', side_effect=[RuntimeError('offline'), reply, reply]):
+            self.assertIsNone(fw.grok_weekly_limit_watch({}, [self.remote_row()], now=GROK_NOW, state=state))
+            until = fw.grok_weekly_limit_watch({}, [self.remote_row()], now=GROK_NOW, state=state)
+        self.assertEqual(until, GROK_NOW + WEEK)
+
     def test_the_pass_deadline_stops_remote_reads_before_any_rpc(self):
         with patch.object(fw, 'pass_deadline_reached', return_value=True), patch.object(fw, 'rpc') as rpc:
             self.assertIsNone(fw.grok_weekly_limit_watch({}, [self.remote_row()], now=GROK_NOW, state=self.state()))
