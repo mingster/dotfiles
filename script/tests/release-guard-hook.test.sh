@@ -43,6 +43,27 @@ check "variable-\$S with mutation first denied" "touch $SENT; $PROMOTE "'$S' den
 check "literal sha without owner approval denied (fail closed)" "$PROMOTE $SHA" deny
 check "control: reading the script is allowed" "grep -n status $APPROVER" allow
 check "control: git status is allowed" "git status" allow
+# #2619: one approval object and an `approvals` list both work, and apply scripts take `<component> <sha>`.
+# The file sits outside $TMP/.config, so the last check still proves the hook writes nothing there.
+if grep -q "def load_approvals" "$HOOK"; then
+  export GUARD_APPROVAL_FILE="$TMP/approval.json" GUARD_CONFIG="$TMP/guard-config.json"
+  echo '{"production_branches": {"web2/production": "web2"}}' > "$GUARD_CONFIG"
+  approval() { # approval <component> <schema and apply> <seconds left>
+    printf '{"scope":"promote","component":"%s","target":"%s","schema":%s,"apply":%s,"expires_at":%s}' \
+      "$1" "$SHA" "$2" "$2" "$(($(date +%s) + $3))"
+  }
+  APPLY="bin/set-production-secret.sh web2 $SHA SOME_KEY"
+  approval web2 true 1500 > "$GUARD_APPROVAL_FILE"
+  check "single approval object covers the component apply script" "$APPLY" allow
+  echo "{\"approvals\": [$(approval web2 false 1500), $(approval web2 true 1500)]}" > "$GUARD_APPROVAL_FILE"
+  check "a later list entry with schema and apply covers the apply script" "$APPLY" allow
+  check "a list entry covers the production deploy" "bin/deploy-stage.sh production web2 $SHA" allow
+  echo "{\"approvals\": [$(approval other true 1500)]}" > "$GUARD_APPROVAL_FILE"
+  check "a list entry for another component denied" "$APPLY" deny "not \`web2\`"
+  echo "{\"approvals\": [$(approval web2 true -5)]}" > "$GUARD_APPROVAL_FILE"
+  check "a list with only an expired entry denied" "$APPLY" deny "expired"
+  unset GUARD_APPROVAL_FILE GUARD_CONFIG
+fi
 n=$((n+1)); if [ -e "$SENT" ]; then echo "FAIL sentinel exists: a denied command ran"; fail=1; else echo "ok   sentinel absent: nothing ran after denial"; fi
 n=$((n+1)); if [ -e "$TMP/.config" ]; then echo "FAIL hook wrote under temp HOME"; fail=1; else echo "ok   no approval file or ledger created"; fi
 echo "$n checks"; exit $fail
