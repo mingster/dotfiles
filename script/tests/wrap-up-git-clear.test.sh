@@ -18,6 +18,7 @@ case "$*" in
   'repo list --json') cat "$FAKE_DIR/repos.json" ;;
   'orchestration worker-list '*)
     [ -z "${FAKE_WORKERS_FAIL:-}" ] || exit 1
+    sleep "${FAKE_WORKERS_SLEEP:-0}"
     state='' cursor=''
     while [ $# -gt 0 ]; do case "$1" in --terminal-state) state=$2; shift ;; --cursor) cursor=$2; shift ;; esac; shift; done
     # The unfiltered list stands for its newest page: it never shows the rows below, which only a filter finds.
@@ -112,6 +113,9 @@ check 'an unreadable worker list is logged' detail_has "Skip git clear $tmp/conf
 worker active "$tmp/elsewhere" '.result.scope.source = "bound"'
 wrap --daily
 check 'a list of one Run only stops every clear' bash -c '! grep -q "^clear" "$1"' _ "$tmp/order"
+worker active "$tmp/elsewhere" 'del(.result.scope)'
+wrap --daily
+check 'a list that does not name its scope stops every clear' bash -c '! grep -q "^clear" "$1"' _ "$tmp/order"
 no_workers
 
 # A second worktree.
@@ -138,6 +142,9 @@ check 'a clear out of time does not fail the round' test "$rc" -eq 0
 WRAP_UP_SCHEDULED_ROUND_LIMIT=15 wrap --daily
 check 'a spent round budget skips the clear' not_cleared conf
 check 'a spent round budget is logged' detail_has "Skip git clear $tmp/conf: round budget spent"
+FAKE_WORKERS_SLEEP=20 WRAP_UP_SCHEDULED_ROUND_LIMIT=30 wrap --daily
+check 'a slow worker list stays inside the round budget' test "$(sed -n 's/.*round ok: repos=1 seconds=\([0-9]*\).*/\1/p' "$tmp/round.log")" -le 35
+check 'a slow worker list stops the clear' bash -c '! grep -q "^clear" "$1"' _ "$tmp/order"
 
 # The real bin/git_clear.sh. Two branches were deleted: one is in the restore log, the other is in no log.
 unset WRAP_UP_GIT_CLEAR

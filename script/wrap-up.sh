@@ -318,18 +318,20 @@ daily_extras() {
 # Git clear (#2625): after the worktree cleanup, a daily round compacts every git repo Orca lists, with or without
 # .agents/head-checks.conf. bin/git_clear.sh drops every loose object at once, so it runs only with no live worker and no
 # second worktree. With a second worktree a gentler gc runs, and with a live worker or an unreadable list nothing runs.
-git_clear_live() { # prints the path of each live worker, '*' for a live one with no path; fails when a list is unreadable
+git_clear_live() { # <deadline>: prints the path of each live worker, '*' for one with no path; fails when a list is unreadable or late
   # A worker that has not ended can be in any terminal state but released. One whose terminal is still starting may have no
   # state yet, so the newest rows are read unfiltered too. Reading every row would page through thousands of released ones.
-  local state cursor page args pages
+  local state cursor page args pages t
   for state in '' active retained reclaimable release_pending release_unknown; do
     cursor='' pages=0
     while :; do
       args=(--limit 100); [ -z "$state" ] || args+=(--terminal-state "$state"); [ -z "$cursor" ] || args+=(--cursor "$cursor")
+      t=$(($1 - SECONDS)); [ "$t" -le "$call_timeout" ] || t=$call_timeout
+      [ "$t" -gt 0 ] || return 1
       # Without a terminal handle the list covers every Run.
-      page=$(ORCA_TERMINAL_HANDLE='' run_limited "$call_timeout" orca orchestration worker-list "${args[@]}" --json 2>/dev/null) || return 1
+      page=$(ORCA_TERMINAL_HANDLE='' run_limited "$t" orca orchestration worker-list "${args[@]}" --json 2>/dev/null) || return 1
       printf '%s' "$page" | jq -e '.ok != false and (.result.workers | type == "array") and .result.truncated != true
-        and (.result.scope.source // "all") == "all"' >/dev/null 2>&1 || return 1
+        and .result.scope.source == "all"' >/dev/null 2>&1 || return 1
       printf '%s' "$page" | jq -r "$(jq_dispatch_ended_def)"'.result.workers[] | select(ended | not) | . as $row | '"$(jq_worker_row_path_expr)"' as $p
         | if $p != "" then $p elif ($row | live_of) == "live" then "*" else empty end' || return 1
       cursor=$(printf '%s' "$page" | jq -r '.result.page.nextCursor // .result.nextCursor // empty')
@@ -353,13 +355,12 @@ guarded_restore_refs() { # <repo>
   } | git -C "$repo" update-ref --stdin
 }
 daily_git_clear() { # <repo> <seconds left>; returns 0 when a gc ran to the end, and adds a failed one to git_clear_fail
-  local repo=$1 limit=$(($2 - 10)) trees live w t rc=0 script=${WRAP_UP_GIT_CLEAR:-$here/../bin/git_clear.sh} cmd what
-  [ "$limit" -le "${WRAP_UP_GIT_CLEAR_LIMIT:-300}" ] || limit=${WRAP_UP_GIT_CLEAR_LIMIT:-300}
-  if [ "$limit" -lt 10 ]; then daily_say "Skip git clear $repo: round budget spent"; return 1; fi
+  local repo=$1 deadline=$((SECONDS + $2 - 10)) limit trees live w t rc=0 script=${WRAP_UP_GIT_CLEAR:-$here/../bin/git_clear.sh} cmd what
+  if [ "$((deadline - SECONDS))" -lt 10 ]; then daily_say "Skip git clear $repo: round budget spent"; return 1; fi
   if ! trees=$(git -C "$repo" worktree list --porcelain 2>/dev/null); then daily_say "Skip git clear $repo: not a readable git repo"; return 1; fi
   trees=$(printf '%s\n' "$trees" | sed -n 's/^worktree //p')
   # Read again for each repo: a worker may have started since the cleanup.
-  if ! live=$(git_clear_live); then daily_say "Skip git clear $repo: live worker list unreadable"; return 1; fi
+  if ! live=$(git_clear_live "$deadline"); then daily_say "Skip git clear $repo: live worker list unreadable"; return 1; fi
   while IFS= read -r w; do
     [ -n "$w" ] || continue
     if [ "$w" = '*' ]; then daily_say "Skip git clear $repo: a live worker has no known path"; return 1; fi
@@ -379,6 +380,8 @@ daily_git_clear() { # <repo> <seconds left>; returns 0 when a gc ran to the end,
     daily_say "Skip git clear $repo: could not keep the commits of the restore log"
     git_clear_fail="${git_clear_fail:+$git_clear_fail; }git clear $repo: restore refs failed"; return 1
   fi
+  limit=$((deadline - SECONDS)); [ "$limit" -le "${WRAP_UP_GIT_CLEAR_LIMIT:-300}" ] || limit=${WRAP_UP_GIT_CLEAR_LIMIT:-300}
+  if [ "$limit" -lt 10 ]; then daily_say "Skip git clear $repo: round budget spent"; return 1; fi
   (cd "$repo" && GIT_TERMINAL_PROMPT=0 run_limited "$limit" "${cmd[@]}") >> "$daily_detail" 2>&1; rc=$?
   daily_say "git clear $repo ($what): exit $rc"
   if [ "$rc" -eq 124 ]; then round_defer "git clear $repo" 'timed out'
