@@ -7027,6 +7027,10 @@ def unblock_closed_issues(repos, list_blocked, issue_state, blocker_states, act,
     """Move each `blocked` issue whose named blockers are all closed to `ready-for-agent` (#2610).
 
     Keeps no state: an issue that stays `blocked` is checked again on the next pass."""
+    def state_before_deadline(ref_repo, number):
+        # One issue can name many blockers and each lookup can take 30 s, so none starts after the deadline.
+        return None if pass_deadline_reached() else issue_state(ref_repo, number)
+
     for repo in repos:
         if deadline_hit(log_bits, 'issue_scan_deadline'):
             return
@@ -7038,7 +7042,7 @@ def unblock_closed_issues(repos, list_blocked, issue_state, blocker_states, act,
             if deadline_hit(log_bits, 'issue_scan_deadline'):
                 return
             number = row['number']
-            refusal = unblock_refusal(repo, row, issue_state, blocker_states)
+            refusal = unblock_refusal(repo, row, state_before_deadline, blocker_states)
             if refusal:
                 log_bits.append('issue_unblock_skip=%d:%s' % (number, refusal))
                 continue

@@ -154,6 +154,19 @@ class UnblockTest(unittest.TestCase):
             self.assertIn('issue_scan_deadline', h.run())
         self.assertEqual([c[3] for c in h.acts], ['50', '50'])
 
+    def test_deadline_stops_the_lookups_inside_one_issue(self):
+        lookups, acts, log = [], [], []
+
+        def issue_state(_repo, number):
+            lookups.append(number)
+            return 'CLOSED'
+
+        with patch.object(fw, 'pass_deadline_reached', side_effect=lambda: bool(lookups)):
+            fw.unblock_closed_issues([REPO], lambda _repo: [blocked()], issue_state, {}, acts.append, log)
+        self.assertEqual(lookups, [10])  # #11 is never asked for
+        self.assertEqual(acts, [])
+        self.assertIn('issue_unblock_skip=50:unreadable #11', log)
+
     def test_scan_off_does_nothing(self):
         h = Harness([blocked()])
         h.run(dict(CONFIG, issue_scan=dict(CONFIG['issue_scan'], enabled=False)))
