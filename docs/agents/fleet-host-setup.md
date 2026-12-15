@@ -228,6 +228,8 @@ Every item is either live (kept), dead (reported and pruned) or unknown (nothing
 bash script/worker-startup.sh --host-check
 ```
 
+The new host needs its own copy of the fleet pull config for this check: `~/agent-state/fleet-pull.json`, or `script/fleet-pull.config.json` in the dotfiles checkout. Without one the check exits 1 and names the missing file.
+
 This pulls the repos in the fleet pull config, then aligns the pinned Node.js and Bun versions and the `node_modules` links. Any non zero exit means it stopped early. A failed check exits 1, and the `worker-startup:` line names it.
 
 Exit 0 alone is not enough. A repo that is missing, not on `main`, or has uncommitted changes prints a `skip` line, and the check still exits 0. For onboarding, make those fail too:
