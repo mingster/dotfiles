@@ -34,6 +34,7 @@ class Harness:
         self.broken = set(broken)
         self.list_error = list_error
         self.shows = []
+        self.shown = {}  # what run-show answers
 
     def pages(self, *command):
         if self.list_error:
@@ -50,7 +51,7 @@ class Harness:
                 raise self.broken_error
             return {'handle': handle}
         if args[:2] == ('orchestration', 'run-show'):
-            return {}
+            return self.shown
         raise AssertionError(args)
 
     def read(self):
@@ -122,6 +123,14 @@ class ErrorsAreUnread(unittest.TestCase):
         harness.broken_error = subprocess.TimeoutExpired(['orca', 'terminal', 'show'], 15)
         self.assertEqual(harness.read(), ('unread', None))
         self.assertEqual(harness.shows, ['term_live_new'])
+
+    def test_run_show_naming_an_unchecked_terminal_is_unread(self):
+        for handle in ('peer:peerconv_other_host', GONE):
+            with self.subTest(handle=handle):
+                harness = Harness([NEWEST_LOCAL, OLDER_LOCAL])
+                harness.shown = {'run': {'id': 'run_new', 'coordinator_handle': handle}}
+                self.assertEqual(harness.read(), ('unread', None))
+                self.assertEqual(harness.shows, ['term_live_new'])
 
     def test_run_list_error_is_unread(self):
         harness = Harness([NEWEST_LOCAL], list_error=fw.OrcaReadError('orca CLI failed'))

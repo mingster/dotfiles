@@ -8451,7 +8451,8 @@ def read_coordinator_run():
         shown = rpc('orchestration', 'run-show', '--id', rid, '--full')
     except (OrcaReadError, subprocess.SubprocessError, OSError, TypeError, ValueError, KeyError):
         shown = None
-    terminal = coordinator_terminal_from_show(shown, terminal) or terminal
+    if coordinator_terminal_from_show(shown, terminal) != terminal:
+        return 'unread', None  # run-show names a terminal that was not checked (#2611)
     if isinstance(shown, dict):
         nested = shown.get('run') if isinstance(shown.get('run'), dict) else None
         shown_id = nested.get('id') if isinstance(nested, dict) else None
