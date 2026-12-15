@@ -1,0 +1,1 @@
+fleet-watch: an open `blocked` issue moves to `ready-for-agent`, with a comment, once every issue or PR on its `Blocked by` lines is closed and its body passes brief-lint. Before, the label stayed on and the fleet could go idle (#2610).

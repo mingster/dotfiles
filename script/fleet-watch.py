@@ -5673,9 +5673,8 @@ _ANY_HEADING_RE = re.compile(r'^#{1,6}\s')
 _ISSUE_REF_RE = re.compile(r'(?:([\w.-]+/[\w.-]+))?#(\d+)\b')
 
 
-def issue_blocker_refs(issue, repo):
-    """(repo, number) for each issue the body says this one is blocked by, in body order, without repeats."""
-    refs = []
+def _blocked_by_texts(issue):
+    """The text of each `Blocked by` line and of each non-blank line under a `Blocked by` heading, in body order."""
     in_section = False
     for line in (issue.get('body') or '').splitlines():
         if _ANY_HEADING_RE.match(line.strip()):
@@ -5683,15 +5682,20 @@ def issue_blocker_refs(issue, repo):
             in_section = heading is not None
             if not heading:
                 continue
-            text = heading.group(1)
+            if heading.group(1).strip():
+                yield heading.group(1)
         else:
             line_match = _BLOCKED_BY_LINE_RE.match(line)
             if line_match:
-                text = line_match.group(1)
-            elif in_section:
-                text = line
-            else:
-                continue
+                yield line_match.group(1)
+            elif in_section and line.strip():
+                yield line
+
+
+def issue_blocker_refs(issue, repo):
+    """(repo, number) for each issue the body says this one is blocked by, in body order, without repeats."""
+    refs = []
+    for text in _blocked_by_texts(issue):
         for match in _ISSUE_REF_RE.finditer(text):
             ref = (match.group(1) or repo, int(match.group(2)))
             if ref != (repo, int(issue.get('number') or 0)) and ref not in refs:
@@ -6815,9 +6819,9 @@ def review_failed_at_head(pr):
     return saw_failure
 
 
-def fetch_ready_issues(repo, run=subprocess.run):
+def _fetch_scan_issues(repo, label, run):
     command = [
-        'gh', 'issue', 'list', '--repo', repo, '--label', 'ready-for-agent', '--state', 'open',
+        'gh', 'issue', 'list', '--repo', repo, '--label', label, '--state', 'open',
         '--limit', '100', '--json', 'number,title,body,labels,comments,createdAt,updatedAt,blockedBy',
     ]
     try:
@@ -6825,6 +6829,15 @@ def fetch_ready_issues(repo, run=subprocess.run):
         return json.loads(output.stdout)
     except (subprocess.SubprocessError, OSError, ValueError, json.JSONDecodeError):
         return None
+
+
+def fetch_ready_issues(repo, run=subprocess.run):
+    return _fetch_scan_issues(repo, 'ready-for-agent', run)
+
+
+def fetch_blocked_issues(repo, run=subprocess.run):
+    """Open issues labeled `blocked`, for the unblock step (#2610)."""
+    return _fetch_scan_issues(repo, 'blocked', run)
 
 
 def fetch_claimed_issues(repo, run=subprocess.run):
@@ -6983,6 +6996,61 @@ def relabel_for_lint(outcome, act, repo, number):
         return False
     return act(['gh', 'issue', 'edit', str(number), '--repo', repo,
                 '--add-label', 'needs-triage', '--remove-label', 'ready-for-agent']) == 0
+
+
+def unblock_refusal(repo, row, issue_state, blocker_states):
+    """Why a `blocked` issue keeps its label, or None when every blocker it names is closed and its body is clean (#2610)."""
+    labels = _issue_label_names(row)
+    other_holds = sorted(labels & ((ISSUE_HOLD_LABELS - {'blocked'}) | {ISSUE_CLAIM_LABEL}))
+    if other_holds:
+        return 'label %s' % ' '.join(other_holds)
+    if not issue_blocker_refs(row, repo):
+        return 'no_blocker_ref'
+    if not all(_ISSUE_REF_RE.search(text) for text in _blocked_by_texts(row)):
+        return 'blocker_without_number'
+    if issue_scan_blocked(row):
+        return 'open %s' % (' '.join(native_blocker_labels(row, repo)) or 'blocked-by link')
+    open_blockers, unknown_blockers = issue_open_blockers(row, repo, issue_state, blocker_states)
+    if open_blockers:
+        return 'open %s' % ' '.join(_blocker_label(ref, repo) for ref in open_blockers)
+    if unknown_blockers:
+        return 'unreadable %s' % ' '.join(_blocker_label(ref, repo) for ref in unknown_blockers)
+    verdict, parts = lint_issue_body(row.get('body') or '', labels=(labels - {'blocked'}) | {'ready-for-agent'})
+    if verdict == 'clean':
+        return None
+    if verdict == 'tool_error':
+        return 'brief_lint_tool_failed'
+    return 'brief_lint %s' % re.sub(r'[,;\s]+', ' ', ' and '.join(parts))
+
+
+def unblock_closed_issues(repos, list_blocked, issue_state, blocker_states, act, log_bits):
+    """Move each `blocked` issue whose named blockers are all closed to `ready-for-agent` (#2610).
+
+    Keeps no state: an issue that stays `blocked` is checked again on the next pass."""
+    for repo in repos:
+        if deadline_hit(log_bits, 'issue_scan_deadline'):
+            return
+        rows = list_blocked(repo)
+        if rows is None:
+            log_bits.append('issue_unblock_list_failed=%s' % repo)
+            continue
+        for row in rows:
+            if deadline_hit(log_bits, 'issue_scan_deadline'):
+                return
+            number = row['number']
+            refusal = unblock_refusal(repo, row, issue_state, blocker_states)
+            if refusal:
+                log_bits.append('issue_unblock_skip=%d:%s' % (number, refusal))
+                continue
+            if act(['gh', 'issue', 'edit', str(number), '--repo', repo,
+                    '--add-label', 'ready-for-agent', '--remove-label', 'blocked']) != 0:
+                log_bits.append('issue_unblock_fail=%d' % number)
+                continue
+            log_bits.append('issue_unblocked=%d' % number)
+            names = ', '.join(_blocker_label(ref, repo) for ref in issue_blocker_refs(row, repo))
+            text = 'fleet-watch: every named blocker is closed (%s), so `blocked` is off and `ready-for-agent` is on.' % names
+            if act(['gh', 'issue', 'comment', str(number), '--repo', repo, '--body', text]) != 0:
+                log_bits.append('issue_unblock_comment_fail=%d' % number)
 
 
 def _repo_id_in_list(result, repo):
@@ -12245,7 +12313,7 @@ def _issue_scan_pass(
     start_detached=None, checks_lock_live=None, workflow_watch_prior=None,
     babysit_repos=None, repo_id_lookup=None, pick_fn=None, list_backlog=None, red_gates=None,
     issue_state=None,
-    deferred=None, list_claimed=None, notify_worker=None, fetch_issue=None,
+    deferred=None, list_claimed=None, notify_worker=None, fetch_issue=None, list_blocked=None,
 ):
     """Start every eligible ready issue the host caps and the usage gate allow, and one rework worker per new failing review head."""
     notices = []
@@ -12620,6 +12688,9 @@ def _issue_scan_pass(
     if list_claimed is None:
         # A caller that injects the ready list (tests) gets no claimed list unless it injects one too.
         list_claimed = fetch_claimed_issues if list_issues is None else (lambda _repo: [])
+    if list_blocked is None:
+        # Same rule for the unblock step (#2610).
+        list_blocked = fetch_blocked_issues if list_issues is None else (lambda _repo: [])
     if fetch_issue is None:
         # Same rule for the lint sweep: an injected ready list gets a sweep whose fetch fails (#2310).
         fetch_issue = fetch_lint_issue if list_issues is None else (lambda _repo, _number: None)
@@ -12629,6 +12700,8 @@ def _issue_scan_pass(
         # A Blocked by ref may be a PR, which `gh issue view` refuses (#2027).
         issue_state = fetch_ref_state
     blocker_states = {}
+    # Before the ready list is read, so an issue freed here can start in this pass.
+    unblock_closed_issues(repos, list_blocked, issue_state, blocker_states, act, log_bits)
 
     started = state.setdefault('issue_scan_started', {})
     issue_pending = state.setdefault('issue_scan_pending', {})
