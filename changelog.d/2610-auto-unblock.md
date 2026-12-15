@@ -1,0 +1,1 @@
+- fleet-watch: the issue scan now swaps `blocked` for `ready-for-agent` when every `Blocked by: #n` issue or pull request is closed and the body passes brief lint, and posts one comment naming the closed blockers. Before this, the label stayed on and the fleet could go idle (#2610).
