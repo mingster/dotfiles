@@ -86,38 +86,59 @@ orca repo add --path <clone-path> --kind git --json
 orca repo list
 ```
 
-3. **SSH key distribution**: generate or install the host SSH key, then add the public keys of the peers that reach this host (the coordinator and any fleet peers) to `~/.ssh/authorized_keys`. Add the host's public key to the peers and hosts it must reach. Test from the coordinator and from the new host:
+3. **SSH key distribution**: generate or install the host SSH key, then add the public keys of the peers that reach this host (the coordinator and any fleet peers) to `~/.ssh/authorized_keys`. Add the host's public key to the peers and hosts it must reach. A staging or production host gets a key only when this host needs to reach it.
+4. **SSH connectivity test**: connect to each target once by hand, compare the host key fingerprint with a trusted source, and accept it. Then run the test below. It never prompts, so a missing key or an unknown host key fails instead of hanging:
 
 ```bash
-ssh <user>@<host> true
+ssh -o BatchMode=yes -o ConnectTimeout=5 <user>@<host> true; echo "exit $?"
 ```
 
-Run the same test for every fleet peer. A staging or production host gets a key only when this host needs it. Keep these rules:
+| Run from | Target | Needed when |
+| --- | --- | --- |
+| Coordinator and every fleet peer that reaches this host | The new host | Always |
+| New host | The coordinator and every fleet peer it must reach | Always |
+| New host | Every staging host | This host deploys to staging or checks it over SSH |
+| New host | Every production host | This host deploys to production or checks it over SSH |
+
+Exit 0 passes. Exit 255 means SSH itself failed (host unreachable, key refused, or host key not accepted), so fix it before you continue. If this host does not need a staging or production host, write down that the test was skipped and why. The test runs only `true`, so it changes nothing on the target.
+
+Keep these rules:
 
 - A dev `.env` must never point at a production database. Use the dev or local database URL on every host.
 - Never print or commit secrets (keys, tokens, `.env` values). Store them in the host Keychain or the host environment. The publish gate refuses secret env files, and you should not paste values into a terminal log, a PR, or a doc.
 
-4. **Keychain approval secret**: store the owner approval secret in the host login Keychain (never in a committed file or dotfiles repo) as required by your team security setup.
+5. **Keychain approval secret**: store the owner approval secret in the host login Keychain (never in a committed file or dotfiles repo) as required by your team security setup.
 
 ## Step 4: local per-host config files
 
-These files hold private host names and settings. They live outside git. Copy the matching `*.example.json` from `script/` when one exists, then fill in your hosts. Never commit them.
+These files hold private host names and settings. They live outside git. Copy the matching `*.example.json` from `script/` when one exists, then fill in your hosts. The exception is `ship.local.json`: it is merged over the tracked `script/ship.config.example.json`, so write only the keys you set. Never commit your private values.
 
 | File | Where | Keys to set |
 | --- | --- | --- |
-| `ship.local.json` | Coordinator only (git-ignored `script/ship.local.json`) | `coordinator_ids`, `coordinator_host`, `verdict_from_repos` (repos whose PRs ship through `ship.sh`), `head_checks_remote` (database host for head checks), `live_check_server` (object keyed by `owner/repo`, repo name, or `default`) |
+| `ship.local.json` | Git-ignored `script/ship.local.json` on the coordinator, and on any host that runs `script/live-check-server.sh` (that host needs only `live_check_server`) | See the key table below |
 | Fleet pull config (`script/fleet-pull.config.example.json` is the template) | Coordinator | `hosts`, `agent_hosts`, `grok_hosts`, `copilot_hosts` (hosts that may run a Copilot reviewer), `repos` |
 | Fleet watch config (`~/.claude/state/fleet-watch-elon.json`) | Coordinator | `ios_hosts` (hosts that run the iOS simulator), `light_only_hosts`, `android_hosts`, `host_caps` (the seat cap per host: the number of workers it can run at once) |
 | `usage-gate.config.json` | Repo (not per host) | Provider ceilings and the Copilot model list. Do not edit per host. |
+
+Keys in `ship.local.json`:
+
+| Key | What it does |
+| --- | --- |
+| `verdict_from_repos` | List of `owner/repo` names that may merge generated team file copies with `ship.sh --verdict-from`. `template-sync-pr.sh` also uses it to pick projects. A normal `ship.sh` merge does not need it. |
+| `coordinator_ids` | Coordinator ids that `post-verdict.sh` accepts as the verifier or author of a Verdict |
+| `coordinator_host` | Short host name (`hostname -s`) of the coordinator. A merge refusal on another host names it, and `team-audit.sh` reads it. |
+| `head_checks_remote` | Object with `host`, `repo_dir`, `dir` and optional `repo`: where `head-checks.sh` runs database steps when the local host has no Postgres |
+| `live_check_server` | Object keyed by `owner/repo`, repo name or `default`. Set `dir` and `start_cmd` in each entry. The optional keys are listed at the top of `script/live-check-server.sh`. |
+| `go_live_date` | Date (`YYYY-MM-DD`) when the waiver for owner only paths ends |
+
+`lead-merge.local.json` is retired. `ship.sh` replaced `lead-merge.sh`, and the settings moved to `ship.local.json`. If an older checklist names `lead-merge.local.json`, put `verdict_from_repos` and `live_check_server` in `ship.local.json` instead. The `ui_path_patterns` key was retired with the old screenshot check. No current script reads it, so do not add it.
 
 Rules for these keys:
 
 - `ios_hosts` lists only hosts with Xcode. A non-iOS host stays out of `ios_hosts`. With no `ios_hosts` key the simulator starts are held, so an empty or missing key is the safe default.
 - `copilot_hosts` lists only hosts that the owner has approved for Copilot reviews. A host not in the list is refused.
 - `host_caps` sets the seat cap for the new host. Set it after the host passes the readiness check in Step 6. Check the result with `worker-placement.py seats`.
-- `live_check_server` must have an entry for each repo that needs a browser on a worker, or the start is refused.
-
-The `ui_path_patterns` key does not exist in the current scripts, so do not add it.
+- `live_check_server` needs an entry for each repo (or a `default`) whose `qa-sdet` verifier uses a browser. When the coordinator's `ship.local.json` exists without one, placement refuses that start.
 
 ## Step 5: role specific additions
 
@@ -207,7 +228,15 @@ Every item is either live (kept), dead (reported and pruned) or unknown (nothing
 bash script/worker-startup.sh --host-check
 ```
 
-This pulls dotfiles and the repo list, then checks the host the same way a worker start does. It must exit 0 before the host takes a worker.
+This pulls the repos in the fleet pull config, then aligns the pinned Node.js and Bun versions and the `node_modules` links. Any non zero exit means it stopped early. A failed check exits 1, and the `worker-startup:` line names it.
+
+Exit 0 alone is not enough. A repo that is missing, not on `main`, or has uncommitted changes prints a `skip` line, and the check still exits 0. For onboarding, make those fail too:
+
+```bash
+WORKER_STARTUP_STRICT_PULL=1 bash script/worker-startup.sh --host-check
+```
+
+This must exit 0 before the host takes a worker.
 
 ### 6c. Seat check (on the coordinator)
 
@@ -222,7 +251,31 @@ The new host must appear with its `host_caps` cap and no retained workers. If it
 Start one worker on the new host with a short, read only brief that asks the worker to print its host name and stop. Use an `--agent` the host has signed in to:
 
 ```bash
-script/start-remote-worker.sh --on <orca-environment> --agent <agent> --worktree <selector>
+script/start-remote-worker.sh --on <orca-environment> --agent <agent> --worktree <selector> \
+  --run <run-id> --spec "<brief text>" --task-title "<title>" --from <coordinator-terminal> --json
 ```
 
-Wait for `worker_done`, check the result, then stop and release the worker. Run `python3 script/worker-placement.py seats` again to confirm the seat is free. A failed start, a usage gate refusal (exit 3 or 4), or an agy sign in refusal (exit 4) is a finding to fix before the host is in service.
+Wait for `worker_done`, check the result, then stop and release the worker. Run `python3 script/worker-placement.py seats` again to confirm the seat is free.
+
+Any non zero exit is a finding to fix before the host is in service. Read the error text together with the code, because one code can have several causes. The two start scripts use different codes.
+
+`script/start-remote-worker.sh` (the command above):
+
+| Exit | Meaning |
+| --- | --- |
+| 1 | The check on the new host failed before the start: no existing worktree there, the terminal could not open, the agent CLI is missing, or a repo there is not on `main`, has uncommitted changes, or cannot be pulled |
+| 2 | Wrong arguments. Also every usage gate refusal for `copilot` (for example a builder title, no title, or a host not in `copilot_hosts`). |
+| 3 | The usage gate refused any other agent, or does not know the agent name. The gate's own code 4 (usage unknown) also arrives here as 3. |
+| 4 | `antigravity` on a host marked as signed out of `agy`. This is not a usage gate code. |
+| Other | Once the checks pass, a failed Orca start returns Orca's own exit code, which can also be one of the numbers above |
+
+`script/worker-startup.sh --run` (the normal way to start workers once the host is in service):
+
+| Exit | Meaning |
+| --- | --- |
+| 1 | A setup, brief or routing check failed |
+| 2 | Wrong arguments or title form, or a start rule refused it (for example a duplicate start, a held startup lock, or the worker limit) |
+| 3 | The usage gate refused the agent, `copilot` included, or no builder provider is available |
+| 4 | Placement refused the host (for example no eligible host, or a host over its load limit), or an `antigravity` verifier would run on a host signed out of `agy`. Other `antigravity` starts switch to Claude instead. |
+| 10 | The `agy` sign in screen appeared after the start. Only with `WORKER_STARTUP_AGY_SIGNIN=exit`, which fleet watch sets for issue starts. |
+| Other | A failed start passes on the code of `start-remote-worker.sh` or Orca, which can also be one of the numbers above |
