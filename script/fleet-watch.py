@@ -14535,31 +14535,82 @@ def agy_signin_notices(config, workers, read=None, now=None, env_names=None):
     return notices
 
 
-def grok_weekly_limit_watch(config, workers, read=None, now=None):
+def _transcript_text_lines(value, lines):
+    """Every string in a transcript value, one entry per line, so the block shape does not matter."""
+    if isinstance(value, str):
+        lines.extend(value.splitlines())
+    elif isinstance(value, dict):
+        for v in value.values():
+            _transcript_text_lines(v, lines)
+    elif isinstance(value, list):
+        for v in value:
+            _transcript_text_lines(v, lines)
+    return lines
+
+
+def remote_grok_lines(dispatch_id, environment):
+    """Lines of a remote worker's transcript, read page by page through worker-read. Tool output is left out, since
+    a file it reads can quote the banner. No RPC is issued once the pass deadline has passed (#2616)."""
+    lines = []
+    cursor = ''
+    for _ in range(REMOTE_READ_MAX_PAGES):
+        if pass_deadline_reached():
+            break
+        args = ['orchestration', 'worker-read', '--dispatch', dispatch_id, '--limit', str(REMOTE_READ_PAGE)]
+        if environment:
+            args += ['--environment', environment]
+        if cursor:
+            args += ['--cursor', cursor]
+        result = rpc(*args)
+        transcript = result.get('transcript') if isinstance(result, dict) else None
+        transcript = transcript if isinstance(transcript, dict) else {}
+        messages = [m for m in (transcript.get('messages') or []) if isinstance(m, dict)]
+        for message in messages:
+            if message.get('role') != 'tool':
+                _transcript_text_lines(message.get('blocks') or [], lines)
+        cursor = transcript.get('nextCursor') or ''
+        if not cursor or not messages:
+            break
+    return lines
+
+
+def _own_agent(state, dispatch_id):
+    row = _own_row(state or {}, dispatch_id or '')
+    return row.get('agent') if row else ''
+
+
+def grok_weekly_limit_watch(config, workers, read=None, now=None, state=None):
     """Read the screen of each Grok worker that has a terminal handle, released or not. Grok's weekly limit screen
     blocks Grok in the usage gate for a week, so no more Grok starts are wasted and the coordinator need not mark it
     (#2262). A worker that dies at once is released before the next pass, so a released row is still read, and a
-    read that fails is skipped (#2335). Returns the reset time when a block was recorded, else None."""
+    read that fails is skipped (#2335). A worker on a paired remote host has no agent or terminal in worker-list, so
+    a row with neither whose own dispatch row (state['own_dispatches']) says agent grok is read through worker-read
+    (#2616). Returns the reset time when a block was recorded, else None."""
     agy = _agy_signin()
     gate = _sibling('usage_gate_family', 'usage-gate.py')
     for w in workers or []:
-        if not isinstance(w, dict) or worker_agent_id(w) != 'grok':
+        if not isinstance(w, dict):
             continue
         terminal = worker_terminal_handle(w)
-        if not terminal:
+        remote = not worker_agent_id(w) and not terminal and _own_agent(state, w.get('dispatchId')) == 'grok'
+        if not remote and (worker_agent_id(w) != 'grok' or not terminal):
             continue
         if gate.grok_blocked_until(now) is not None:
             return None  # already blocked: a screen still showing the limit must not push the reset later
-        env = remote_environment(w) if worker_is_remote(w, config) else ''
         try:
-            if read is not None:
-                screen = read(terminal, env)
+            if remote:
+                text = '\n'.join(remote_grok_lines(w.get('dispatchId') or '', remote_environment(w)))
             else:
-                screen = json.dumps(rpc('terminal', 'read', '--terminal', terminal, '--screen',
-                                        *(['--environment', env] if env else [])))
+                env = remote_environment(w) if worker_is_remote(w, config) else ''
+                if read is not None:
+                    screen = read(terminal, env)
+                else:
+                    screen = json.dumps(rpc('terminal', 'read', '--terminal', terminal, '--screen',
+                                            *(['--environment', env] if env else [])))
+                text = '\n'.join(agy.screen_lines(screen))
         except SEND_ERRORS:
             continue
-        until = gate.record_grok_exhausted('\n'.join(agy.screen_lines(screen)), now=now, weekly_only=True)
+        until = gate.record_grok_exhausted(text, now=now, weekly_only=True)
         if until:
             log_fleet_watch('grok_weekly_limit dispatch=%s blocked_until=%d' % (w.get('dispatchId') or '', until))
             return until
@@ -15100,7 +15151,7 @@ def _main():
         except Exception as error:
             print('fleet-watch: agy sign-in check skipped: %s' % (repr(error),), file=sys.stderr)
         try:
-            grok_weekly_limit_watch(config, workers, now=now)
+            grok_weekly_limit_watch(config, workers, now=now, state=state)
         except Exception as error:
             print('fleet-watch: grok weekly limit check skipped: %s' % (repr(error),), file=sys.stderr)
     stall_extra, stall_log = run_phase('stall', lambda: worker_stall_pass(

@@ -339,5 +339,88 @@ class FleetWatchFeedsTheScreen(unittest.TestCase):
         self.assertEqual(ug.record_grok_exhausted(wide, now=GROK_NOW, path=path), GROK_NOW + WEEK)
 
 
+# #2616: a worker on a paired remote host has no agent or terminal in worker-list, so it is found by its own row.
+class FleetWatchReadsRemoteGrokWorkers(unittest.TestCase):
+    def setUp(self):
+        self.path = os.environ['USAGE_GATE_GROK_FILE']
+        if os.path.exists(self.path):
+            os.remove(self.path)
+
+    def tearDown(self):
+        if os.path.exists(self.path):
+            os.remove(self.path)
+
+    def remote_row(self, did='ctx_r'):
+        return {'dispatchId': did, 'taskId': 'task_r', 'state': 'running', 'host': 'host-a'}
+
+    def state(self, agent='grok', did='ctx_r'):
+        return {'own_dispatches': {did: {'kind': 'verifier', 'agent': agent}}}
+
+    def transcript(self, *messages):
+        return {'transcript': {'messages': list(messages), 'nextCursor': None}}
+
+    def text(self, text, role='assistant'):
+        return {'role': role, 'blocks': [{'type': 'text', 'text': text}]}
+
+    def test_a_remote_grok_worker_on_the_weekly_limit_banner_blocks_grok(self):
+        calls = []
+
+        def fake(*args):
+            calls.append(args)
+            return self.transcript(self.text('You hit your weekly limit.'))
+        with patch.object(fw, 'rpc', side_effect=fake), patch.object(fw, 'log_fleet_watch') as log:
+            until = fw.grok_weekly_limit_watch({}, [self.remote_row()], now=GROK_NOW, state=self.state())
+        self.assertEqual(until, GROK_NOW + WEEK)
+        self.assertEqual(calls[0][:4], ('orchestration', 'worker-read', '--dispatch', 'ctx_r'))
+        self.assertIn('--environment', calls[0])
+        self.assertIn('host-a', calls[0])
+        with open(self.path) as f:
+            self.assertEqual(json.load(f)['reason'], 'weekly')
+        self.assertTrue(any('grok_weekly_limit' in c.args[0] for c in log.call_args_list))
+
+    def test_the_banner_is_found_on_a_later_page(self):
+        pages = [{'transcript': {'messages': [self.text('working')], 'nextCursor': 'c1'}},
+                 self.transcript(self.text('You hit your weekly limit.'))]
+        with patch.object(fw, 'rpc', side_effect=pages) as rpc:
+            until = fw.grok_weekly_limit_watch({}, [self.remote_row()], now=GROK_NOW, state=self.state())
+        self.assertEqual(until, GROK_NOW + WEEK)
+        self.assertEqual(rpc.call_count, 2)
+
+    def test_a_remote_worker_that_is_not_grok_is_not_read(self):
+        with patch.object(fw, 'rpc') as rpc:
+            self.assertIsNone(fw.grok_weekly_limit_watch({}, [self.remote_row()], now=GROK_NOW,
+                                                         state=self.state(agent='claude')))
+            self.assertIsNone(fw.grok_weekly_limit_watch({}, [self.remote_row('ctx_x')], now=GROK_NOW,
+                                                         state=self.state()))
+        rpc.assert_not_called()
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_a_failed_remote_read_or_a_transcript_without_the_banner_writes_nothing(self):
+        with patch.object(fw, 'rpc', side_effect=RuntimeError('host-a offline')):
+            self.assertIsNone(fw.grok_weekly_limit_watch({}, [self.remote_row()], now=GROK_NOW, state=self.state()))
+        with patch.object(fw, 'rpc', return_value=self.transcript(self.text('still working'))):
+            self.assertIsNone(fw.grok_weekly_limit_watch({}, [self.remote_row()], now=GROK_NOW, state=self.state()))
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_banner_text_quoted_in_tool_output_does_not_block(self):
+        with patch.object(fw, 'rpc', return_value=self.transcript(
+                self.text('You hit your weekly limit.', role='tool'))):
+            self.assertIsNone(fw.grok_weekly_limit_watch({}, [self.remote_row()], now=GROK_NOW, state=self.state()))
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_an_active_block_issues_no_remote_read(self):
+        ug.record_grok_exhausted(SCREEN, now=GROK_NOW, path=self.path, weekly_only=True)
+        with patch.object(fw, 'rpc') as rpc:
+            self.assertIsNone(fw.grok_weekly_limit_watch({}, [self.remote_row()], now=GROK_NOW + 3600,
+                                                         state=self.state()))
+        rpc.assert_not_called()
+
+    def test_the_pass_deadline_stops_remote_reads_before_any_rpc(self):
+        with patch.object(fw, 'pass_deadline_reached', return_value=True), patch.object(fw, 'rpc') as rpc:
+            self.assertIsNone(fw.grok_weekly_limit_watch({}, [self.remote_row()], now=GROK_NOW, state=self.state()))
+        rpc.assert_not_called()
+        self.assertFalse(os.path.exists(self.path))
+
+
 if __name__ == '__main__':
     unittest.main()
