@@ -431,6 +431,7 @@ class IssueScanPass(unittest.TestCase):
             start_detached=start_detached,
             checks_lock_live=(lambda _root: True) if checks_locked else None,
             workflow_watch_prior=workflow_watch_prior,
+            pick_fn=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus'}},
         )
         if detached is True:
             starts.extend([row[0] for row in detached_starts])
@@ -514,16 +515,13 @@ class IssueScanPass(unittest.TestCase):
         self.assertEqual(notices, [])
         self.assertEqual(log, ['issue_scan_off'])
 
-    def test_empty_queue_starts_backlog_sweep_pair(self):
+    def test_empty_queue_starts_one_backlog_sweep(self):
         state = {}
         _, log, starts, _ = self.run_pass(state, {REPO: []}, suppress_backlog_sweep=False)
-        self.assertEqual(len(starts), 2)
-        joined = ' '.join(' '.join(cmd) for cmd in starts)
-        self.assertIn('architect-pm', joined)
-        self.assertIn('sales-marketing', joined)
+        self.assertEqual([cmd[cmd.index('--title') + 1] for cmd in starts], ['#0|architect-pm'])
         self.assertIn('backlog sweep', Path(starts[0][starts[0].index('--spec') + 1]).read_text(encoding='utf-8'))
-        self.assertIn('backlog_sweep_start=architect-pm', ','.join(log))
-        self.assertIn('backlog_sweep_start=sales-marketing', ','.join(log))
+        self.assertIn('backlog_sweep_start=architect-pm', log)
+        self.assertNotIn('sales-marketing', ','.join(log))
 
     def test_queue_of_three_skips_backlog_sweep(self):
         state = {}
@@ -536,7 +534,7 @@ class IssueScanPass(unittest.TestCase):
         self.assertEqual(starts, [])
         self.assertIn('backlog_sweep_skip_queue', ','.join(log))
 
-    def test_recent_backlog_sweep_skips_second_pair(self):
+    def test_recent_backlog_sweep_skips_a_second_one(self):
         state = {'issue_scan_backlog_sweep_at': NOW - 3600}
         _, log, starts, _ = self.run_pass(state, {REPO: []}, suppress_backlog_sweep=False)
         self.assertEqual(starts, [])
@@ -557,53 +555,20 @@ class IssueScanPass(unittest.TestCase):
             admit_fn=lambda _host, _cfg, _workers: {'admitted': True, 'occupied': 0},
             start_worker=lambda _cmd: 0,
             inventory_ok=True,
+            pick_fn=lambda _role, **_kw: {'selected': {'provider': 'claude', 'model': 'opus'}},
         )
         self.assertEqual(calls, [REPO])
 
-    def test_partial_backlog_sweep_retries_missing_role_only(self):
+    def test_failed_backlog_sweep_retries_on_the_next_pass(self):
         state = {}
-        starts = []
-        tick = 1000.0
-        outcomes = {'architect-pm': 0, 'sales-marketing': 1}
-
-        def start_worker(command):
-            starts.append(command)
-            name_idx = command.index('--name') + 1
-            role = command[name_idx].replace('backlog-', '', 1)
-            return outcomes.get(role, 1)
-
-        def run_at(when):
-            return fw.issue_scan_pass(
-                self.CONFIG, state, when, [],
-                list_issues=lambda _repo: [],
-                gate_check=lambda _cfg: True,
-                admit_fn=lambda _host, _cfg, _workers: {'admitted': True, 'occupied': 0},
-                start_worker=start_worker,
-                inventory_ok=True,
-            )
-
-        run_at(tick)
-        self.assertEqual(state.get('issue_scan_backlog_sweep_at'), tick)
-        self.assertEqual(state.get('issue_scan_backlog_sweep_roles'), ['architect-pm'])
-        architect_starts = [
-            cmd for cmd in starts
-            if 'backlog-architect-pm' in cmd
-        ]
-        self.assertEqual(len(architect_starts), 1)
-
-        outcomes['sales-marketing'] = 0
-        run_at(tick + 300.0)
-        architect_starts = [
-            cmd for cmd in starts
-            if 'backlog-architect-pm' in cmd
-        ]
-        self.assertEqual(len(architect_starts), 1)
-        marketing_starts = [
-            cmd for cmd in starts
-            if 'backlog-sales-marketing' in cmd
-        ]
-        self.assertEqual(len(marketing_starts), 2)
-        self.assertNotIn('issue_scan_backlog_sweep_roles', state)
+        _, log, starts, _ = self.run_pass(state, {REPO: []}, start_rc=1, suppress_backlog_sweep=False)
+        self.assertEqual(len(starts), 1)
+        self.assertIn('backlog_sweep_fail=architect-pm', log)
+        self.assertNotIn('issue_scan_backlog_sweep_at', state)
+        _, log, starts, _ = self.run_pass(state, {REPO: []}, suppress_backlog_sweep=False)
+        self.assertEqual(len(starts), 1)
+        self.assertIn('backlog_sweep_start=architect-pm', log)
+        self.assertEqual(state['issue_scan_backlog_sweep_at'], NOW)
 
     VALID_BRIEF = (
         'Refs owner/app#9\n\n'

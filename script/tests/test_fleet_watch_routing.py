@@ -302,6 +302,7 @@ class Preamble(unittest.TestCase):
                 '.agents/skills/orca-adapter/ORCA-ADAPTER.md',
                 '.claude/agents/qa-sdet.md',
                 '.claude/agents/fullstack-dev.md',
+                '.claude/agents/architect-pm.md',
             ):
                 path = home / rel
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -319,7 +320,7 @@ class Preamble(unittest.TestCase):
                 commands = [
                     fw.build_issue_start_command(config, REPO, issue),
                     fw.build_rework_start_command(config, REPO, pr),
-                    fw.build_backlog_sweep_command(config, REPO, 'fullstack-dev'),
+                    fw.build_backlog_sweep_command(config, REPO, 'claude', 'opus'),
                     fw.build_babysit_command(
                         config, REPO, {'number': 4, 'headRefOid': HEAD}, 'verifier',
                         'cursor', 'grok-4.7-high', ('claude', 'opus'), 'same-family-different-model',
@@ -329,7 +330,7 @@ class Preamble(unittest.TestCase):
                     text = Path(command[command.index('--spec') + 1]).read_text(encoding='utf-8')
                     self.assertIn('poteto-mode/SKILL.md', text)
                     self.assertIn('ORCA-ADAPTER.md', text)
-                    self.assertTrue('fullstack-dev.md' in text or 'qa-sdet.md' in text, text[:400])
+                    self.assertRegex(text, r'(fullstack-dev|qa-sdet|architect-pm)\.md')
             verifier = Path(commands[-1][commands[-1].index('--spec') + 1]).read_text(encoding='utf-8')
             self.assertIn('same-family-different-model', verifier)
 

@@ -7294,8 +7294,41 @@ def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=
     return [part for part in command if part]
 
 
-_BACKLOG_SWEEP_ROLES = ('architect-pm', 'sales-marketing')
-_NO_GROK_CURSOR_ROLES = ('elon', 'architect-pm', 'secops-finops')  # usage-gate.py STRONG_NO_CURSOR
+_BACKLOG_SWEEP_TITLE = '#0|architect-pm'  # a sweep has no issue, so it uses #0, the title triage starts with too
+_BACKLOG_SWEEP_BRIEF = """Role: architect-pm. Read only backlog sweep of held issues. No code.
+
+Refs #0
+Setup: none
+Grill approved: coordinator 2026-12-15 (#2613)
+
+Triage covers `needs-triage` and `ready-for-human`. Read the rest of the held backlog: every open issue in this repo labeled `blocked`, `deferred`, `tracking` or `owner`. Find the ones whose hold looks finished.
+
+For each issue, read the body and the comments, then check the hold against the facts:
+1. `blocked`: every blocker the issue names is closed, or what it waited for has arrived.
+2. `deferred`: the milestone or date it was parked for has passed.
+3. `tracking`: every child slice is closed.
+4. `owner`: the owner already answered. `~/dotfiles/script/owner-decisions.sh <owner/repo> <issue>` exits 0 and prints the decision. Exit 2 means the check failed: say so.
+
+This sweep only reads. Do not change a label, comment on, edit or close an issue, change a file, or start a build.
+
+## Acceptance
+- [ ] Every open issue labeled `blocked`, `deferred`, `tracking` or `owner` in this repo was read.
+- [ ] `worker_done` has one line per issue whose hold looks finished: number, label, and the evidence (a closed issue, a merged PR, a commit or a comment link). When there are none, it says so.
+- [ ] No label, issue or file was changed.
+
+## Out of scope
+- Label changes, issue comments or edits, code changes, builds, and issues labeled `needs-triage` or `ready-for-human`.
+
+## Allowed files
+None (read only, no file edits)
+
+## Verify
+`bash script/checks-local.sh` still passes (this worker changes no files).
+
+## Finish
+Run `orca worktree set --worktree active --workspace-status completed` before worker_done.
+Send worker_done with the lines above. The coordinator decides each label change.
+"""
 _BACKLOG_SWEEP_INTERVAL = 7200
 _BACKLOG_SWEEP_QUEUE_MAX = 3
 
@@ -7320,118 +7353,74 @@ def issue_scan_backlog_sweep_due(state, now, interval):
         return True
 
 
-def build_backlog_sweep_command(config, repo, role):
+def build_backlog_sweep_command(config, repo, agent, model):
     scan = config['issue_scan']
-    root = _issue_scan_repo_root(config, repo)
-    if not root:
-        return None
-    spec = (
-        'Role: %s. Read-only backlog sweep of open issues not ready-for-agent; no code.\n'
-        % role
-    )
-    spec_path = _write_issue_scan_spec(_with_preamble(spec, role))
-    agent = scan.get('sweep_agent') or scan.get('agent') or 'claude'
-    if role in _NO_GROK_CURSOR_ROLES and agent in ('grok', 'cursor') and not scan.get('sweep_agent'):
-        agent = 'claude'  # these roles never run on Grok or Cursor; the builder's pick must not leak in
-    model = scan.get('sweep_model') or scan.get('model') or ''
-    command = [
+    return [
         'bash', _issue_scan_startup_script(config),
         '--run', scan['run'],
-        '--spec', spec_path,
-        '--title', '#0|%s' % role,  # a sweep has no issue, so it uses #0
+        '--spec', _write_issue_scan_spec(_with_preamble(_BACKLOG_SWEEP_BRIEF, 'architect-pm')),
+        '--title', _BACKLOG_SWEEP_TITLE,
         '--agent', agent,
         '--model', model,
-        '--name', 'backlog-%s' % role,
-        '--repo', local_repo_selector(root),
+        '--name', 'backlog-architect-pm',
+        '--repo', local_repo_selector(_issue_scan_repo_root(config, repo)),
     ]
-    return [part for part in command if part]
-
-
-def issue_scan_backlog_sweep_roles_remaining(state):
-    done = set(state.get('issue_scan_backlog_sweep_roles') or ())
-    return [role for role in _BACKLOG_SWEEP_ROLES if role not in done]
 
 
 def issue_scan_try_backlog_sweep(
     config, state, now, repos, ready_queue_count, host, admission, extra_starts, workers,
-    start_worker, persist_state,
+    start_worker, persist_state, pick_fn=None, triage_started=False,
 ):
-    log_bits = []
+    """Short ready queue: start one read only architect-pm that reports held issues whose hold looks finished (#2613).
+
+    Only a start that worked sets the interval, so a refused or failed one is due again on the next pass."""
     scan = config.get('issue_scan') or {}
     if any((state.get('issue_scan_pending') or {}).values()):
-        log_bits.append('backlog_sweep_skip_issue_pending')
-        return log_bits
+        return ['backlog_sweep_skip_issue_pending']
     if ready_queue_count is None:
-        log_bits.append('backlog_sweep_list_failed')
-        return log_bits
-    count = ready_queue_count
-    if count >= _BACKLOG_SWEEP_QUEUE_MAX:
-        log_bits.append('backlog_sweep_skip_queue')
-        return log_bits
+        return ['backlog_sweep_list_failed']
+    if ready_queue_count >= _BACKLOG_SWEEP_QUEUE_MAX:
+        return ['backlog_sweep_skip_queue']
     interval = scan.get('backlog_sweep_interval_seconds', _BACKLOG_SWEEP_INTERVAL)
-    sweep_due = issue_scan_backlog_sweep_due(state, now, interval)
-    if sweep_due:
-        state.pop('issue_scan_backlog_sweep_roles', None)
-        roles = list(_BACKLOG_SWEEP_ROLES)
-    elif state.get('issue_scan_backlog_sweep_roles'):
-        roles = issue_scan_backlog_sweep_roles_remaining(state)
-        if not roles:
-            log_bits.append('backlog_sweep_skip_recent')
-            return log_bits
-    else:
-        log_bits.append('backlog_sweep_skip_recent')
-        return log_bits
+    if not issue_scan_backlog_sweep_due(state, now, interval):
+        return ['backlog_sweep_skip_recent']
     if state.get('issue_scan_backlog_sweep_pending'):
-        log_bits.append('backlog_sweep_skip_pending')
-        return log_bits
+        return ['backlog_sweep_skip_pending']
+    # worker-startup.sh refuses a second live architect-pm on #0. The workers list predates this pass, so it misses
+    # a triage worker started a moment ago.
+    if triage_started or any(
+        isinstance(w, dict) and str(w.get('_task_title') or '').startswith(_BACKLOG_SWEEP_TITLE) and worker_row_is_live(w)
+        for w in workers or []
+    ):
+        return ['backlog_sweep_skip_live']
+    if at_max_workers(config, workers):
+        return ['backlog_sweep_max_workers']
     cap = config.get('host_caps', {}).get(host, 4)
-    occupied = admission.get('occupied') or 0
-    if extra_starts + occupied + len(roles) > cap:
-        log_bits.append('backlog_sweep_skip_load')
-        return log_bits
-    repo = None
-    for candidate in repos:
-        if _issue_scan_repo_root(config, candidate):
-            repo = candidate
-            break
+    if extra_starts + (admission.get('occupied') or 0) + 1 > cap:
+        return ['backlog_sweep_skip_load']
+    repo = next((r for r in repos if _issue_scan_repo_root(config, r)), None)
     if not repo:
-        log_bits.append('backlog_sweep_skip_root')
-        return log_bits
-    if not start_allowed(agent_start_cost(scan.get('sweep_agent') or scan.get('agent') or 'claude')):
-        log_bits.append('backlog_sweep_budget=%s' % repo)
-        return log_bits
+        return ['backlog_sweep_skip_root']
+    chosen = (scan.get('sweep_agent'), scan.get('sweep_model'))
+    if not all(chosen):
+        builder = (scan.get('agent') or 'claude', scan.get('model') or '')
+        chosen = choose_pick((pick_fn or pick_role)('architect-pm', avoid_family=_avoid_family(builder)), builder)
+    if not chosen:
+        return ['backlog_sweep_pick_blocked']
+    if not start_allowed(agent_start_cost(chosen[0])):
+        return ['backlog_sweep_budget=%s' % repo]
+    command = build_backlog_sweep_command(config, repo, chosen[0], chosen[1])
     state['issue_scan_backlog_sweep_pending'] = True
     if persist_state:
         persist_state()
-    started = 0
-    for role in roles:
-        command = build_backlog_sweep_command(config, repo, role)
-        if command is None:
-            log_bits.append('backlog_sweep_skip=%s' % role)
-            continue
-        if at_max_workers(config, workers):
-            # Each role is a live worker: the ceiling holds for the next one too (#2016). It stays due for a later pass.
-            log_bits.append('backlog_sweep_max_workers')
-            break
-        if not start_allowed(start_cost(command)):
-            log_bits.append('backlog_sweep_budget=%s' % role)
-            break
-        if start_worker(command) == 0:
-            started += 1
-            log_bits.append('backlog_sweep_start=%s' % role)
-            count_worker_started()
-        else:
-            log_bits.append('backlog_sweep_fail=%s' % role)
-            count_failed()
-            continue
-        started_list = state.setdefault('issue_scan_backlog_sweep_roles', [])
-        if role not in started_list:
-            started_list.append(role)
-    state.pop('issue_scan_backlog_sweep_pending', None)
-    if started > 0:
+    if start_worker(command) == 0:
         state['issue_scan_backlog_sweep_at'] = now
-    if not issue_scan_backlog_sweep_roles_remaining(state):
-        state.pop('issue_scan_backlog_sweep_roles', None)
+        count_worker_started()
+        log_bits = ['backlog_sweep_start=architect-pm']
+    else:
+        count_failed()
+        log_bits = ['backlog_sweep_fail=architect-pm']
+    state.pop('issue_scan_backlog_sweep_pending', None)
     if persist_state:
         persist_state()
     return log_bits
@@ -12922,9 +12911,9 @@ def _issue_scan_pass(
             notices.append(no_work)
         extra_starts += triage_used
         queue_count = None if list_failed else ready_queue_count
-        sweep_bits = ['backlog_sweep_max_workers'] if at_max_workers(config, workers) else issue_scan_try_backlog_sweep(
+        sweep_bits = issue_scan_try_backlog_sweep(
             config, state, now, repos, queue_count, host, admission, extra_starts, workers,
-            start_worker, persist_state,
+            start_worker, persist_state, pick_fn, triage_started=triage_used > 0,
         )
         log_bits.extend(sweep_bits)
         if not any(bit.startswith('backlog_sweep_start=') for bit in sweep_bits):

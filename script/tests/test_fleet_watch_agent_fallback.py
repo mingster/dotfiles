@@ -35,18 +35,30 @@ class AgentFallback(unittest.TestCase):
         command = fw.build_rework_start_command(self.config(), REPO, pr)
         self.assertNotIn('--agent', command)
 
-    def test_sweep_falls_back_to_claude(self):
-        command = fw.build_backlog_sweep_command(self.config(), REPO, 'architect-pm')
-        self.assertEqual(arg(command, '--agent'), 'claude')
+    def sweep(self, pick, **scan):
+        """(--agent, --model) of the sweep one pass starts, and the roles it asked the gate for."""
+        starts, asked = [], []
+        fw.issue_scan_try_backlog_sweep(
+            self.config(**scan), {}, 1000.0, [REPO], 0, 'local', {'occupied': 0}, 0, [],
+            lambda command: starts.append(command) or 0, None,
+            lambda role, **_kw: asked.append(role) or {'selected': {'provider': pick[0], 'model': pick[1]}},
+        )
+        return [(arg(c, '--agent'), arg(c, '--model')) for c in starts], asked
 
-    def test_architect_sweep_never_inherits_a_grok_or_cursor_builder_pick(self):
-        for agent in ('grok', 'cursor'):
-            command = fw.build_backlog_sweep_command(self.config(agent=agent), REPO, 'architect-pm')
-            self.assertEqual(arg(command, '--agent'), 'claude', agent)
+    def test_sweep_takes_the_role_pick_not_the_builder_pair(self):
+        for agent, model in (('grok', 'grok-m'), ('cursor', 'm1'), ('claude', 'sonnet')):
+            with self.subTest(agent=agent):
+                self.assertEqual(self.sweep(('antigravity', 'gemini-m'), agent=agent, model=model),
+                                 ([('antigravity', 'gemini-m')], ['architect-pm']))
 
-    def test_other_sweep_role_keeps_the_picked_agent(self):
-        command = fw.build_backlog_sweep_command(self.config(agent='grok'), REPO, 'sales-marketing')
-        self.assertEqual(arg(command, '--agent'), 'grok')
+    def test_configured_sweep_pair_wins_without_a_pick(self):
+        self.assertEqual(self.sweep(('antigravity', 'gemini-m'), sweep_agent='claude', sweep_model='opus'),
+                         ([('claude', 'opus')], []))
+
+    def test_half_a_configured_sweep_pair_uses_the_pick(self):
+        for half in ({'sweep_agent': 'claude'}, {'sweep_model': 'opus'}):
+            with self.subTest(half=half):
+                self.assertEqual(self.sweep(('antigravity', 'gemini-m'), **half)[0], [('antigravity', 'gemini-m')])
 
 
 if __name__ == '__main__':

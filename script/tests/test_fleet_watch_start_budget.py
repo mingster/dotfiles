@@ -350,7 +350,7 @@ def live_rows(n):
 
 
 class BacklogSweepMaxWorkers(unittest.TestCase):
-    """#2016: the sweep starts two roles, so the work_order.max_workers ceiling is checked before each one."""
+    """#2016: the sweep holds at the work_order.max_workers ceiling and stays due for a later pass."""
     CONFIG = {'issue_scan': {'run': 'run_x', 'agent': 'claude', 'model': 'm1', 'repo_roots': {'o/r': '/work/app'}}}
 
     def setUp(self):
@@ -366,29 +366,20 @@ class BacklogSweepMaxWorkers(unittest.TestCase):
             bits = fw.issue_scan_try_backlog_sweep(
                 self.config, state, TRIAGE_NOW, ['o/r'], 0, 'local', {'occupied': 0}, 0, workers,
                 lambda cmd: (starts.append(cmd), 0)[1], None,
+                lambda _role, **_kw: {'selected': {'provider': AGY, 'model': 'gemini-m'}},
             )
         return starts, bits
 
-    def test_one_seat_left_starts_exactly_one_role(self):
-        state = {}
-        starts, bits = self.sweep(live_rows(2), state)
-        self.assertEqual(len(starts), 1, bits)
-        self.assertEqual(state.get('issue_scan_backlog_sweep_roles'), ['architect-pm'])
+    def test_one_seat_left_starts_the_sweep(self):
+        starts, bits = self.sweep(live_rows(2), {})
+        self.assertEqual([cmd[cmd.index('--title') + 1] for cmd in starts], ['#0|architect-pm'], bits)
 
-    def test_held_role_starts_on_a_later_pass_with_a_free_seat(self):
-        state = {}
-        self.sweep(live_rows(2), state)
-        starts, bits = self.sweep(live_rows(1), state)
-        self.assertEqual(len(starts), 1, bits)
-        self.assertIn('--title', starts[0])
-        self.assertIn('#0|sales-marketing', starts[0])
-
-    def test_at_max_workers_starts_nothing(self):
+    def test_at_max_workers_starts_nothing_and_a_later_pass_with_a_free_seat_does(self):
         state = {}
         starts, bits = self.sweep(live_rows(3), state)
-        self.assertEqual(starts, [])
-        self.assertIn('backlog_sweep_max_workers', bits)
-        self.assertNotIn('issue_scan_backlog_sweep_roles', state)
+        self.assertEqual((starts, bits, state), ([], ['backlog_sweep_max_workers'], {}))
+        starts, bits = self.sweep(live_rows(2), state)
+        self.assertEqual(len(starts), 1, bits)
 
 
 if __name__ == '__main__':
