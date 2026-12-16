@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import re
+import resource
 import subprocess
 import sys
 import tempfile
@@ -292,6 +293,24 @@ class Cli(unittest.TestCase):
             result = self.record(edit('2', level='draft_only'))
             self.assertEqual((result.returncode, result.stdout), (2, ''))
             self.assertEqual(self.edits.read_text(), damaged)
+
+    def test_existing_ledger_becomes_owner_only(self):
+        self.edits.write_text('')
+        self.edits.chmod(0o644)
+        self.assertEqual(self.record(edit('1', level='draft_only')).returncode, 0)
+        self.assertEqual(self.edits.stat().st_mode & 0o777, 0o600)
+
+    def test_a_write_cut_short_leaves_the_ledger_as_it_was(self):
+        self.record(edit('1', level='draft_only'))
+        before = self.edits.read_bytes()
+        limit = len(before) + 20
+        result = subprocess.run(
+            [sys.executable, '-B', str(SCRIPT), 'record-edit', '--edits', str(self.edits)],
+            input=json.dumps(edit('2', level='draft_only')), capture_output=True, text=True,
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit)))
+        self.assertEqual((result.returncode, result.stdout), (2, ''))
+        self.assertEqual(self.edits.read_bytes(), before)
+        self.assertEqual(self.record(edit('2', level='draft_only')).returncode, 0)
 
     def test_digest_refuses_a_missing_or_damaged_ledger(self):
         self.edits.write_text('')

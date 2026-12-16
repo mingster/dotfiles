@@ -326,10 +326,17 @@ def _json(value):
 
 
 def _append(path, row):
-    # Owner only: a draft can hold a customer's details.
-    handle = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    with os.fdopen(handle, 'a', encoding='utf-8') as ledger:
-        ledger.write(_json(row) + '\n')
+    line = (_json(row) + '\n').encode('utf-8')
+    with open(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), 'ab', buffering=0) as ledger:
+        # Owner only, also for a file that was already there: a draft can hold a customer's details.
+        os.fchmod(ledger.fileno(), 0o600)
+        size = os.fstat(ledger.fileno()).st_size
+        try:
+            if ledger.write(line) != len(line):
+                raise OSError('the ledger write was cut short, so nothing was recorded')
+        except OSError:
+            ledger.truncate(size)
+            raise
 
 
 def _read(path):
