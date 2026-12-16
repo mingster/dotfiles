@@ -1,0 +1,1 @@
+The dependency check test is now `script/weekly-update-deps.test.sh`. It shared a file name with `script/tests/weekly-update.test.sh`, which made `pipeline-wiring.test.sh` fail on every open PR (#2636).
