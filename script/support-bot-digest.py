@@ -2,12 +2,15 @@
 """Support bot weekly digest, owner edit ledger and bug fixed notice (#2630). No network, no dependencies.
 
   support-bot-digest.py record-edit --edits <edits.jsonl> < input.json
-  support-bot-digest.py digest --tickets <tickets.jsonl> --edits <edits.jsonl> < input.json
+  support-bot-digest.py digest --tickets <tickets.jsonl> --edits <edits.jsonl>
+                        [--line-push-log <push-count.jsonl>] < input.json
   support-bot-digest.py close-loop < input.json
 
 Each command reads one JSON object on stdin and prints one JSON object. Only record-edit writes, one line to the
 --edits file. Exit 0: answered. Exit 1: refused ("allowed": false). Exit 2: bad input or a bad ledger line, with
-nothing printed on stdout. Every promotion, demotion and Item rule comes from support-bot-policy.py.
+nothing printed on stdout. --line-push-log adds the LINE pushes of the digest week. Its lines look like
+{"date": "2026-12-09", "channel": "line", "count": 1}. A missing log or a bad line there never stops the digest.
+Every promotion, demotion and Item rule comes from support-bot-policy.py.
 Fields and examples: docs/agents/support-bot-core.md.
 """
 from __future__ import annotations
@@ -37,6 +40,7 @@ OUTCOMES = {
     'urgent': '緊急與事故',
     'archived': '靜默封存的雜訊',
 }
+DAY = re.compile(r'\d{4}-\d{2}-\d{2}', re.ASCII)
 ISSUE_URL = re.compile(r'https://github\.com/[\w.-]+/[\w.-]+/issues/([1-9]\d*)', re.ASCII)
 REASONS_TW = {
     'needs 2 consecutive weeks': '需要連續 2 週都有草稿紀錄',
@@ -216,8 +220,37 @@ def proposals(edits, topics):
     return found
 
 
-def digest(tickets, edits, project, week, open_issues, overrides=None):
-    """The weekly digest of one project. week is the Monday it starts on, in Taipei time."""
+def _push_row(line):
+    row = json.loads(line)
+    day, channel, count = row['date'], row['channel'], row['count']
+    # The pattern first: newer Python versions also take other ISO forms, such as 20261209.
+    if not DAY.fullmatch(day) or not isinstance(channel, str) or type(count) is not int or count < 1:
+        raise ValueError('not a push count')
+    return date.fromisoformat(day), channel, count
+
+
+def line_pushes(log, monday):
+    """LINE pushes from Monday to Sunday. log: the bytes of a push count log, empty when it could not be read.
+
+    Unlike the ledgers, a bad line is counted and left out: it can only make this total too low, never hide an error.
+    total is None when no line could be read, because that does not prove there were 0 pushes.
+    """
+    rows, skipped = [], 0
+    for line in log.split(b'\n'):
+        if line.strip():
+            try:
+                rows.append(_push_row(line))
+            except (ValueError, TypeError, KeyError, RecursionError):
+                skipped += 1
+    total = sum(count for day, channel, count in rows if channel == 'line' and monday <= day < monday + WEEK)
+    return {'total': total if rows else None, 'skipped_lines': skipped}
+
+
+def digest(tickets, edits, project, week, open_issues, overrides=None, line_push_log=None):
+    """The weekly digest of one project. week is the Monday it starts on, in Taipei time.
+
+    line_push_log: see line_pushes. None leaves LINE pushes out of the digest.
+    """
     policy._text('project', project)
     monday = date.fromisoformat(week)
     if monday.weekday() != 0:
@@ -242,6 +275,8 @@ def digest(tickets, edits, project, week, open_issues, overrides=None):
         'pain_points': pain_points(this_week, open_issues),
         'proposals': proposals(week_edits, {key: row['topic'] for key, row in _latest(tickets).items()}),
     }
+    if line_push_log is not None:
+        result['line_pushes'] = line_pushes(line_push_log, monday)
     return {**result, 'markdown': render(result)}
 
 
@@ -252,6 +287,12 @@ def _verdict(status):
     return text + '（已降為 draft_only）' if status['severe_errors'] else text
 
 
+def _push_lines(pushes):
+    total = '無資料' if pushes['total'] is None else '%d 則' % pushes['total']
+    skipped = '（另有 %d 行紀錄無法讀取，未計入）' % pushes['skipped_lines'] if pushes['skipped_lines'] else ''
+    return ['- LINE 推播用量：%s%s' % (total, skipped)]
+
+
 def render(result):
     monday = date.fromisoformat(result['week'])
     auto = result['auto_resolution']
@@ -259,7 +300,8 @@ def render(result):
         '# %s 客服週報（%s 至 %s）' % (_line(result['project']), monday, monday + timedelta(days=6)), '',
         '## 處理量', '', '- 總件數：%d' % result['total'],
         *('- %s：%d' % (label, result['volume'][outcome]) for outcome, label in OUTCOMES.items()),
-        '- 自動解決率（不含雜訊）：%s' % _rate(auto['resolved'], auto['of']), '',
+        '- 自動解決率（不含雜訊）：%s' % _rate(auto['resolved'], auto['of']),
+        *(_push_lines(result['line_pushes']) if 'line_pushes' in result else []), '',
         '## 各類別修改率', '',
         '升級門檻：連續 2 週、合計 20 件以上、每週修改率低於 10%、嚴重錯誤 0 件，並經您同意。', '',
     ]
@@ -358,12 +400,22 @@ def _read(path):
         return ledger.read().decode('utf-8')
 
 
+def _read_push_log(path):
+    """None without a path. An unreadable log is empty, so it never stops the digest."""
+    if path is None:
+        return None
+    try:
+        return Path(path).read_bytes()
+    except OSError:
+        return b''
+
+
 def run(args, payload):
     if args.command == 'close-loop':
         return close_loop(**payload)
     if args.command == 'digest':
         return digest(parse_ledger(_read(args.tickets), ticket_row), parse_ledger(_read(args.edits), edit_row),
-                      **payload)
+                      line_push_log=_read_push_log(args.line_push_log), **payload)
     level = policy._one_of('level', payload.pop('level'), policy.LEVELS)
     row = edit_row(**payload)
     return _record(args.edits, row, level)
@@ -377,6 +429,7 @@ def main(argv):
     weekly = commands.add_parser('digest')
     weekly.add_argument('--tickets', required=True)
     weekly.add_argument('--edits', required=True)
+    weekly.add_argument('--line-push-log')
     commands.add_parser('close-loop')
     args = parser.parse_args(argv)
     try:

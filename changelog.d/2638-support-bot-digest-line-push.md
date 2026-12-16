@@ -1,0 +1,1 @@
+The support bot weekly digest can now show how many LINE pushes were used that week: pass `--line-push-log <push-count.jsonl>` to `script/support-bot-digest.py digest`. A missing log shows no data instead of 0, and lines that cannot be read are left out and counted (#2638).
