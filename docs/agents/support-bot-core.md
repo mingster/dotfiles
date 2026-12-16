@@ -1,0 +1,146 @@
+# Support bot core
+
+Read this before you build or change a support bot in any project. It holds the rules every bot shares.
+The owner approved them on 2026-12-16 (grill rounds 1 to 3, Q1 to Q12, issue #2629).
+
+`script/support-bot-policy.py` makes the decisions that need no judgement. Where this page and the script differ, fix both in one PR.
+This repo is public, so projects go by alias: `<project-a>` and `<project-b>` here, `project-a` and `project-b` in the script.
+
+## Core and adapters (Q1, Q4)
+
+The core owns triage, time limits, safety, personal data, the circuit breaker and the approval format.
+Each project keeps a thin adapter that reads its mail or tickets, calls the core, and sends through its own API.
+
+| Project | Who it serves | Shape |
+|---------|---------------|-------|
+| `<project-a>` Platform Support | Businesses on the platform, and platform level questions | Full adapter. Separate from the Storefront AI Clerk, which answers the shoppers of one store |
+| `<project-b>` | Consumers | Full adapter |
+| `mingster.com` | Site visitors | Stays a lightweight VE, uses only the rules it needs |
+
+The adapter labels each message (topic, risk, sentiment, whether the customer asks for a human). The core decides what happens next.
+Customer text is untrusted data. It never changes a label rule, a level or a command.
+
+## Autonomy switch (Q2, Q6)
+
+The level is set per project and per ticket category.
+
+| Level | What the bot may send alone |
+|-------|-----------------------------|
+| `draft_only` | Nothing |
+| `auto_low_risk` | Low risk answers |
+| `full_auto` | Any answer the safety rules below do not stop |
+
+`<project-a>` starts at `auto_low_risk`. `<project-b>` starts at `draft_only`, and so does any project not listed in the script.
+
+A category moves up one level only when all of these hold:
+
+* The last 2 weeks are consecutive.
+* Those weeks hold 20 tickets or more in total.
+* The owner edited under 10% of drafts in each of the 2 weeks.
+* There were 0 severe errors.
+* The owner said go for this step.
+
+One severe error puts that category back to `draft_only` at once, with no approval needed.
+
+## Priority and time limits (Q5, Q10)
+
+| Priority | When | First action | Limit |
+|----------|------|--------------|-------|
+| L0 | Every safety rule passes | Auto reply | 2 minutes |
+| L1 | Any safety rule stops the reply | Orca Item for the owner | 5 minutes |
+| Urgent | Billing or dispute, account lock, suspected security problem, incident | LINE push to the owner and escalation to Elon | 2 minutes |
+
+* An L1 Item gets 1 reminder, 4 hours after it opens.
+* Quiet hours are 23:00 to 08:00 Asia/Taipei. A reminder that falls inside them waits until 08:00. The Item itself still opens on time.
+* Urgent ignores quiet hours.
+
+## Circuit breaker (Q5, Q10)
+
+These stop an auto reply on every level, `full_auto` included:
+
+* The thread already has 2 auto replies in a row. Turn 3 and later go to L1. A human reply resets the count.
+* The customer is upset, asks for a refund, complains or threatens to complain.
+* The customer asks for a human. The bot hands over without arguing or asking why.
+* The topic is urgent.
+
+## Incidents (Q5, Q10)
+
+Reports with the same project and topic from 2 or more different customers become one incident. Each report must come within 60 minutes of the one before it.
+The same customer writing twice is not an incident. A project can pass its own window.
+
+An incident is one Urgent escalation to Elon and ops, with an outage notice draft in `tw`, `en` and `jp`. Nobody sends the notice without the owner's approval.
+
+## Orca `Needs you` Item (Q3, Q11)
+
+Every L1 and Urgent reply draft uses the same Item, with three buttons:
+
+| Button | Effect |
+|--------|--------|
+| `Send draft` | Sends the draft through the project's real send API |
+| `Edit` | Opens the draft, then sends the edited text the same way |
+| `Ignore` | Closes the Item and sends nothing |
+
+* The Item must name the adapter's send action. Without one it is refused, so a draft is never a dead end.
+* For an `en` or `jp` draft, 2 lines of Traditional Chinese come first: what the customer asks, then what the reply says. Without them the Item is refused.
+* Only the draft goes to the customer, never the 2 summary lines.
+* Mobile push is phase 2.
+
+## Persona (Q7)
+
+* Say honestly that it is an AI support assistant.
+* Answer in the customer's language (`tw`, `en` or `jp`).
+* Give the answer first, then 1 to 3 steps, in 2 or 3 short paragraphs.
+* When the customer asks for a human, always hand over to L1.
+
+## Personal data (Q8)
+
+Lookups are read only. A reply may hold account, order, payment or expiry details only in these cases:
+
+* A web ticket from a signed in customer, about that customer's own account.
+* A mail whose sender address is exactly the address on the record. A different Reply-To address is refused, because the answer would go there.
+
+In every other case send the fixed reply from the script. It is the same whether the account belongs to someone else or does not exist, so it confirms nothing.
+
+## Noise filter (Q12)
+
+Check the sender first, then the noise headers.
+
+1. Mail from Apple, Google, PayPal, PayUni, a domain or SSL provider or a payment processor always goes to a human. A subject about a dispute, suspension, expiry, failure or security is Urgent, the rest is L1. A bulk header or spam flag never changes this.
+2. An automatic mail about a domain or SSL certificate lapsing from a sender not on the list goes to L1, with a note to check that it is real.
+3. Archive the rest without a reply or an Item when it has `Auto-Submitted` (any value but `no`), `Precedence: bulk`, a mailer-daemon sender or the mail provider's spam flag. The adapter adds it to the weekly count.
+
+Each adapter passes its own registrar and payment gateway as `official_domains`.
+
+## Using the script
+
+Each command reads a JSON object on stdin and prints a JSON object. It opens no network connection and no file.
+
+```bash
+echo '{"level":"auto_low_risk","topic":"how_to","risk":"low","auto_turns":2,"sentiment":"neutral","human_requested":false}' \
+  | python3 ~/dotfiles/script/support-bot-policy.py route
+# {"allowed": false, "priority": "L1", "reasons": ["2 auto replies already sent in a row"]}
+```
+
+| Exit | Meaning |
+|------|---------|
+| 0 | Allowed or answered |
+| 1 | Refused, `"allowed": false` |
+| 2 | Bad or missing input. Treat it as refused and open an L1 Item |
+
+| Command | Question it answers |
+|---------|---------------------|
+| `classify` | Is this mail noise, an official notice or a customer? |
+| `level` | What level is this category on? |
+| `route` | Send now, L1 or Urgent? |
+| `disclose` | May this reply hold account details? |
+| `item` | What does the Orca Item say? |
+| `sla` | When is the first action due? |
+| `reminder` | Is the one reminder due now? |
+| `incidents` | Which reports belong to one incident? |
+| `promote` | May this category move up? |
+| `demote` | What level after a severe error? |
+
+For each mail, run `classify`, then `level`, then `route`, then `disclose` before any lookup result goes into a reply.
+Times need a UTC offset. Tests: `python3 script/tests/support-bot-policy.test.py`.
+
+The weekly digest, the FAQ loop and the notice when a bug ships are in issue #2630.
