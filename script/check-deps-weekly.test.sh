@@ -69,6 +69,15 @@ echo 1 >"$tmp/vuln/audit.rc"
 run "$tmp/vuln"
 want 'critical and high advisories need action' 'deps vuln: ACTION REQUIRED: 1 critical, 2 high advisories (pkg-a, pkg-b); 1 lower severity advisories; pins up to date; 0 outdated packages'
 
+# Every field of bun 1.4.5 output with placeholder values: each package maps to a list of advisories
+project "$tmp/real"
+cat >"$tmp/real/audit.out" <<'EOS'
+{"pkg-d":[{"id":1,"url":"https://github.com/advisories/GHSA-0000-0000-0001","title":"pkg-d: example 1","severity":"critical","vulnerable_versions":">=1.0.0 <1.1.0","cwe":["CWE-78"],"cvss":{"score":0,"vectorString":null}},{"id":2,"url":"https://github.com/advisories/GHSA-0000-0000-0002","title":"pkg-d: example 2","severity":"high","vulnerable_versions":">=1.0.0 <1.1.0","cwe":["CWE-78"],"cvss":{"score":0,"vectorString":null}}]}
+EOS
+echo 1 >"$tmp/real/audit.rc"
+run "$tmp/real"
+want 'the full bun audit format is read' 'deps real: ACTION REQUIRED: 1 critical, 1 high advisories (pkg-d); pins up to date; 0 outdated packages'
+
 # Moderate and low only
 project "$tmp/minor"
 echo '{"pkg-c":[{"severity":"moderate"},{"severity":"low"}]}' >"$tmp/minor/audit.out"
