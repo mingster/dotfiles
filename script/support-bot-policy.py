@@ -46,7 +46,9 @@ OFFICIAL_DOMAINS = (
 )
 URGENT_NOTICE = re.compile(
     r'dispute|chargeback|suspen|terminat|expir|security|unauthori[sz]ed|fraud|action required|fail'
-    r'|爭議|拒付|停用|停權|終止|到期|過期|安全|盜刷|失敗|異議|停止|期限|不正|セキュリティ',
+    r'|locked|lockout|disabled|deactivat|restrict'
+    r'|爭議|拒付|停用|停權|終止|到期|過期|安全|盜刷|失敗|鎖定|封鎖|凍結|受限|限制'
+    r'|異議|停止|期限|不正|セキュリティ|ロック|無効|制限',
     re.I,
 )
 DOMAIN_OR_SSL = re.compile(r'\b(?:ssl|tls|domain|certificate)\b|網域|憑證|ドメイン|証明書', re.I)
@@ -306,16 +308,23 @@ def _summary_lines(summary):
     return [line.strip() for line in lines]
 
 
-def item(project, ticket_id, subject, priority, lang, draft, send_action, summary=None):
-    """The `Needs you` Item. send_action names the adapter call that really sends, so no Item is a dead end."""
+def item(project, ticket_id, subject, priority, lang, draft, send_action, send_actions, summary=None):
+    """The `Needs you` Item. body is for the owner, draft is the only text that may go to the customer.
+
+    send_actions lists the send calls the adapter has registered. Any other send_action is refused, so no Item
+    is a dead end.
+    """
     _one_of('priority', priority, ('L1', 'urgent'))
     _one_of('lang', lang, LANGS)
-    body = _text('draft', draft)
+    if not isinstance(send_actions, (list, tuple)):
+        raise ValueError('send_actions must be a list')
+    _one_of('send_action', _text('send_action', send_action), send_actions)
+    body = draft = _text('draft', draft)
     if lang != 'tw':
         body = '\n'.join(_summary_lines(summary)) + '\n\n' + body
     title = '[%s] %s %s: %s' % (
         priority, _text('project', project), _text('ticket_id', ticket_id), ' '.join(_text('subject', subject).split()))
-    return {'title': title, 'body': body, 'buttons': list(BUTTONS), 'send_action': _text('send_action', send_action)}
+    return {'title': title, 'body': body, 'draft': draft, 'buttons': list(BUTTONS), 'send_action': send_action}
 
 
 COMMANDS = {f.__name__: f for f in (level, promote, demote, route, classify, disclose, sla, reminder, incidents, item)}

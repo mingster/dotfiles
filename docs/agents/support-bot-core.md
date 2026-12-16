@@ -80,9 +80,10 @@ Every L1 and Urgent reply draft uses the same Item, with three buttons:
 | `Edit` | Opens the draft, then sends the edited text the same way |
 | `Ignore` | Closes the Item and sends nothing |
 
-* The Item must name the adapter's send action. Without one it is refused, so a draft is never a dead end.
+* The adapter passes the send actions it has registered (`send_actions`). An Item whose `send_action` is not on that list is refused, so a draft is never a dead end.
+* The script cannot prove that a send works. Each adapter needs a test that presses `Send draft` and sees a real message arrive at a test address.
 * For an `en` or `jp` draft, 2 lines of Traditional Chinese come first: what the customer asks, then what the reply says. Without them the Item is refused.
-* Only the draft goes to the customer, never the 2 summary lines.
+* The Item has a `body` for the owner (summary and draft) and a `draft` for the customer. `Send draft` sends only `draft`, never `body`. `Edit` starts from `draft` too.
 * Mobile push is phase 2.
 
 ## Persona (Q7)
@@ -105,7 +106,7 @@ In every other case send the fixed reply from the script. It is the same whether
 
 Check the sender first, then the noise headers.
 
-1. Mail from Apple, Google, PayPal, PayUni, a domain or SSL provider or a payment processor always goes to a human. A subject about a dispute, suspension, expiry, failure or security is Urgent, the rest is L1. A bulk header or spam flag never changes this.
+1. Mail from Apple, Google, PayPal, PayUni, a domain or SSL provider or a payment processor always goes to a human. A subject about a dispute, a locked, disabled or restricted account, suspension, expiry, failure or security is Urgent, the rest is L1. A bulk header or spam flag never changes this.
 2. An automatic mail about a domain or SSL certificate lapsing from a sender not on the list goes to L1, with a note to check that it is real.
 3. Archive the rest without a reply or an Item when it has `Auto-Submitted` (any value but `no`), `Precedence: bulk`, a mailer-daemon sender or the mail provider's spam flag. The adapter adds it to the weekly count.
 

@@ -122,6 +122,11 @@ class Classify(unittest.TestCase):
             self.assertEqual(self.action(sender, 'Your account is suspended', spam=True, **noise), 'urgent', domain)
         self.assertEqual(self.action('no-reply@payuni.com.tw', '交易爭議通知', **noise), 'urgent')
 
+    def test_official_account_lock_notice_is_urgent(self):
+        for subject in ('Your account is locked', 'Account disabled', 'Your account has been restricted',
+                        '您的帳號已被鎖定', '您的帳戶受到限制', 'アカウントがロックされました', 'アカウントが無効になりました'):
+            self.assertEqual(self.action('alerts@paypal.com', subject, Precedence='bulk'), 'urgent', subject)
+
     def test_ssl_notice_from_an_unlisted_sender_reaches_a_human(self):
         headers = {'Precedence': 'bulk'}
         self.assertEqual(self.action('a@registrar.example', 'SSL certificate expires soon', **headers), 'L1')
@@ -237,13 +242,15 @@ class Item(unittest.TestCase):
 
     def item(self, lang='en', **change):
         fields = dict(project='project-b', ticket_id='42', subject='Reset', priority='L1', lang=lang,
-                      draft='Open Settings.', send_action='support:send 42', summary=self.summary)
+                      draft='Open Settings.', send_action='support:send', send_actions=['support:send'],
+                      summary=self.summary)
         return bot.item(**{**fields, **change})
 
     def test_summary_sits_above_the_draft(self):
         for lang in ('en', 'jp'):
             item = self.item(lang)
             self.assertEqual(item['body'], '客戶詢問如何重設密碼。\n回覆說明重設步驟。\n\nOpen Settings.')
+            self.assertEqual(item['draft'], 'Open Settings.')
             self.assertEqual(item['buttons'], ['Send draft', 'Edit', 'Ignore'])
 
     def test_tw_draft_needs_no_summary(self):
@@ -258,7 +265,8 @@ class Item(unittest.TestCase):
                     self.item(lang, summary=bad)
 
     def test_rejects_an_item_that_cannot_send(self):
-        for change in ({'send_action': ''}, {'send_action': None}, {'draft': ' '}, {'priority': 'L0'}):
+        for change in ({'send_action': ''}, {'send_action': None}, {'send_action': 'noop'}, {'send_actions': []},
+                       {'send_action': 'send', 'send_actions': 'support:send'}, {'draft': ' '}, {'priority': 'L0'}):
             with self.assertRaises(ValueError, msg=change):
                 self.item(**change)
 
