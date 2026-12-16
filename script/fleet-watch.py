@@ -6079,8 +6079,8 @@ _SIZE_M_BACKEND_SENSITIVE = re.compile(
     r'|(?:^|[^a-z0-9])(?:money|permissions?|sign-?in|login|session|wallet|ledger|billing|stripe|subscription)(?:[^a-z0-9]|$)'
     r'|(?:^|/)(?:money-paths|protected-paths)\.sh$', re.I)
 _SIZE_M_BACKEND_DB_TEST = re.compile(r'\.database\.test\.', re.I)
-# Strong reviewer models and their family (#2525). Any other model, grok-4.7 and gpt-5.6-luna included, is not Strong.
-STRONG_REVIEW_MODELS = {'fable': 'claude', 'opus': 'claude', 'gpt-6-luna': 'gpt', 'gemini-4-neon-high': 'gemini'}
+# Strong reviewer models and their family (#2525). Any other model, grok-4.7 included, is not Strong.
+STRONG_REVIEW_MODELS = {'fable': 'claude', 'opus': 'claude', 'gemini-4-neon-high': 'gemini'}
 _BUILDER_LINE = re.compile(r'^Builder: agent=([A-Za-z0-9._-]+) model=([A-Za-z0-9._:-]+)[ \t]*$', re.M)
 _SIMULATOR_LINE = re.compile(r'^Simulator: yes[ \t]*$', re.M | re.I)
 
@@ -9492,7 +9492,7 @@ def _same_agent_model(agent, model, avoid):
 def choose_pick(data, avoid=None, avoid_providers=()):
     """First eligible pick. Same family is skipped unless it is the quota fallback, and the exact pair never wins.
 
-    avoid_providers excludes providers already refused on this PR or issue (for example Copilot and Grok together).
+    avoid_providers excludes providers already refused on this PR or issue (for example Grok).
     Returns (agent, model, tag). tag is same-family-different-model or ''.
     """
     if not isinstance(data, dict):
@@ -11016,22 +11016,6 @@ def grok_fallback_prune(state, repo, open_numbers):
             book.pop(key)
 
 
-def copilot_refused_at_head(state, repo, number, head):
-    return bool(head) and (state.get('copilot_refused') or {}).get(repo, {}).get(str(number)) == head
-
-
-def copilot_refused_mark(state, repo, number, head):
-    if head:
-        state.setdefault('copilot_refused', {}).setdefault(repo, {})[str(number)] = head
-
-
-def copilot_refused_prune(state, repo, open_numbers):
-    book = (state.get('copilot_refused') or {}).get(repo)
-    if isinstance(book, dict):
-        for key in [k for k in book if k not in {str(n) for n in open_numbers}]:
-            book.pop(key)
-
-
 def issue_provider_refused_get(state, repo, number, updated):
     entry = (state.get('issue_scan_provider_refused') or {}).get(repo, {}).get(str(number))
     if not isinstance(entry, dict) or entry.get('updated') != (updated or ''):
@@ -11054,12 +11038,12 @@ def issue_provider_refused_clear(state, repo, number):
         book.pop(str(number), None)
 
 
-_REFUSED_PROVIDER_RE = re.compile(r'\bprovider=(grok|copilot)\b', re.I)
+_REFUSED_PROVIDER_RE = re.compile(r'\bprovider=(grok)\b', re.I)
 
 
 def refused_provider_from_start(start_agent, reason):
-    """Return 'grok' or 'copilot' when the start or worker-startup's refusal reason names that provider (#2374)."""
-    if start_agent in ('copilot', 'grok'):
+    """Return 'grok' when the start or worker-startup's refusal reason names that provider (#2374)."""
+    if start_agent == 'grok':
         return start_agent
     match = _REFUSED_PROVIDER_RE.search(str(reason or ''))
     return match.group(1).lower() if match else None
@@ -11208,9 +11192,7 @@ def babysit_pass(
             # No usable Builder metadata: the required secops verifier still starts, on the default pick (no family to avoid).
             log_bits.append('secops_builder_unknown=%s' % number)
         avoid_providers = {'grok'}  # secops-finops never takes Grok or Cursor (usage-gate STRONG_NO_GROK)
-        if copilot_refused_at_head(state, repo, number, head):
-            avoid_providers.add('copilot')
-        picked = cached_pick(SECOPS_ROLE, avoid_fam, 'copilot' if 'copilot' in avoid_providers else 'grok', no_ui=True)
+        picked = cached_pick(SECOPS_ROLE, avoid_fam, 'grok', no_ui=True)
         chosen = choose_pick(picked, avoid=builder, avoid_providers=avoid_providers)
         if not chosen:
             lines.append(_babysit_line(repo, number, head, 'skip', 'secops-no-pick'))
@@ -11261,12 +11243,6 @@ def babysit_pass(
             if code in BABYSIT_DEFERRED_EXITS:
                 lines.append(_babysit_line(repo, number, head, 'skip', 'secops-start-deferred'))
                 log_bits.append('secops_deferred=%s%s' % (number, suffix))
-                return
-            if agent == 'copilot':
-                # No park: the next pass takes another provider at this head, as the qa lane does (#2374).
-                copilot_refused_mark(state, repo, number, head)
-                lines.append(_babysit_line(repo, number, head, 'skip', 'secops-copilot-fallback'))
-                log_bits.append('secops_copilot_fallback=%s%s' % (number, suffix))
                 return
             lines.append(_babysit_line(repo, number, head, 'skip', 'secops-start-failed'))
             log_bits.append('secops_start_fail=%s%s' % (number, suffix))
@@ -11326,7 +11302,6 @@ def babysit_pass(
         if not fetch_failed and not dry_run:
             unknown_builder_prune(state, repo, open_numbers)
             grok_fallback_prune(state, repo, open_numbers)
-            copilot_refused_prune(state, repo, open_numbers)
     # Tier 1 verifiers start before the rest (#1730).
     # A verifier held for the pass end last pass goes first, after tier 1 (#2108).
     rows.sort(key=lambda item: (
@@ -11536,15 +11511,12 @@ def babysit_pass(
                 if persist_state:
                     persist_state()
             continue
-        # A PR whose Grok or Copilot verifier was refused takes the next family without looping (ADR 0003, #2374).
-        refused_copilot = kind == 'verifier' and copilot_refused_at_head(state, repo, number, head)
+        # A PR whose Grok verifier was refused takes the next family without looping (ADR 0003, #2374).
         avoid_providers = set()
         if kind == 'verifier' and (grok_taken or grok_fell_back(state, repo, number)):
             avoid_providers.add('grok')
-        if refused_copilot:
-            avoid_providers.add('copilot')
-        avoid_prov = 'copilot' if 'copilot' in avoid_providers else ('grok' if 'grok' in avoid_providers else None)
-        no_ui = kind == 'verifier' and not refused_copilot and not pr_needs_browser(repo, pr_row)
+        avoid_prov = 'grok' if 'grok' in avoid_providers else None
+        no_ui = kind == 'verifier' and not pr_needs_browser(repo, pr_row)
         picked = cached_pick(role, avoid_fam, avoid_prov, no_ui=no_ui)
         chosen = choose_pick(picked, avoid=avoid, avoid_providers=avoid_providers)
         if not chosen:
@@ -11615,8 +11587,7 @@ def babysit_pass(
         code, reason = start_result_parts(started_worker)
         # An Orca fence on fleet-watch's own terminal (#1170) is not a provider fault: it parks and hands off as before.
         grok_verifier = kind == 'verifier' and agent == 'grok' and 'consumer_fenced' not in (reason or '')
-        copilot_verifier = kind == 'verifier' and agent == 'copilot' and 'consumer_fenced' not in (reason or '')
-        if (code != 0 and code not in BABYSIT_DEFERRED_EXITS and not grok_verifier and not copilot_verifier
+        if (code != 0 and code not in BABYSIT_DEFERRED_EXITS and not grok_verifier
                 and startup_failure_text(reason) and startup_retry_taken(state, park_key)):
             log_bits.append('startup_retry=%s' % number)
             started_worker = start_worker(command)
@@ -11629,14 +11600,6 @@ def babysit_pass(
                               file_issue)
                 lines.append(_babysit_line(repo, number, head, 'skip', 'grok-fallback'))
                 log_bits.append('grok_fallback=%s%s' % (number, suffix))
-                if persist_state:
-                    persist_state()
-                continue
-            if copilot_verifier:
-                # No park and no loop: remember this head refused Copilot so the next pass moves off Copilot (#2374).
-                copilot_refused_mark(state, repo, number, head)
-                lines.append(_babysit_line(repo, number, head, 'skip', 'copilot-fallback'))
-                log_bits.append('copilot_fallback=%s%s' % (number, suffix))
                 if persist_state:
                     persist_state()
                 continue
@@ -12976,7 +12939,7 @@ def _issue_scan_pass(
         refused_providers = issue_provider_refused_get(state, repo, row['number'], row.get('updatedAt') or '')
         if not is_builder_issue:
             picker = pick_fn or pick_role
-            avoid_prov = 'copilot' if 'copilot' in refused_providers else ('grok' if 'grok' in refused_providers else None)
+            avoid_prov = 'grok' if 'grok' in refused_providers else None
 
             def _call_pick(role_name, tier_name=None, avoid_provider=None):
                 kwargs = {'tier': tier_name}
@@ -13048,7 +13011,7 @@ def _issue_scan_pass(
                 return notices, log_bits
         builder_avoid_prov = None
         if is_builder_issue:
-            builder_avoid_prov = 'grok' if 'grok' in refused_providers else ('copilot' if 'copilot' in refused_providers else None)
+            builder_avoid_prov = 'grok' if 'grok' in refused_providers else None
         command = build_issue_start_command(
             config, repo, row, placement, route,
             **({'avoid_provider': builder_avoid_prov} if builder_avoid_prov else {}),

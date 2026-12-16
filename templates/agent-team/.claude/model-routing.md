@@ -10,9 +10,9 @@ Task-fit routing (#2372, #2398, #2439, #2509). Each start takes the first allowe
 | --- | --- |
 | fullstack-dev | Bounded non-sensitive (`--bounded`: `size:S`, `fullstack-dev-small`, docs, unit tests, single-domain CRUD with clear Allowed files): Grok `grok-4.7` when a `grok_hosts` slot is free, then Claude, then Antigravity. Broad non-sensitive (features and UI): Claude Opus (`--agent claude --model opus --effort medium`), then Antigravity `gemini-4-neon-medium`, then Grok `grok-4.7` with a free `grok_hosts` slot, then queue. Sensitive (`--sensitive`: payments, wallet, ledger, sign-in and permissions, schema changes, Traditional Chinese UI, or two Antigravity failures; preset `fullstack-dev-sensitive`): Claude Opus high (`--agent claude --model opus --effort high`), then Antigravity `gemini-4-neon-high`, never Grok. Strong or `size:L` (`--tier strong`, below): Claude Fable high, then Opus high, then Antigravity `gemini-4-neon-high`, never Grok |
 | Light | With `--bounded`: Grok `grok-4.7` when a slot is free, then Claude Haiku (`--agent claude --model haiku`), then Antigravity `gemini-3.8-flash-medium`. Without: Haiku, then Flash |
-| elon | Antigravity `gemini-4-neon-high`, then Claude Fable medium, then Opus medium, never Grok or Copilot (#2357) |
-| architect-pm | Claude, then Antigravity, never Grok or Copilot |
-| secops-finops | Claude, then Antigravity, never Grok or Copilot |
+| elon | Antigravity `gemini-4-neon-high`, then Claude Fable medium, then Opus medium, never Grok (#2357) |
+| architect-pm | Claude, then Antigravity, never Grok |
+| secops-finops | Claude, then Antigravity, never Grok |
 | qa-sdet | The verifier table below (also `reviewer`, `pr-review.sh`) |
 | Every other role | Claude, then Antigravity, then Grok `grok-4.7` (`release-manager` host SSH stays on Claude) |
 
@@ -20,17 +20,15 @@ Task-fit routing (#2372, #2398, #2439, #2509). Each start takes the first allowe
 
 Grok (`--agent grok --model grok-4.7`) has no usage API: its gate is at most 2 live grok workers per host (`GROK_MAX_LIVE`, #2539, a bounded builder and a verifier together), read from Orca worker state. `worker-startup.sh --agent grok --on <environment>` starts only on a `grok_hosts` host. When every allowed provider is blocked, `usage-gate.py pick` reports a queue result (`queue: true` in `--json`, exit 3) and the batch waits for the earliest reset.
 
-Verifier table (owner 2026-11-21, #1305, one lookup in `usage-gate.py`; Grok before Copilot, #2539). `--no-ui` (no UI file) puts Grok, then Copilot first for `qa-sdet` and cold review (`pr-review.sh`); a Grok builder gets Copilot first, never Grok:
+Verifier table (owner 2026-11-21, #1305, one lookup in `usage-gate.py`; Copilot retired 2026-12-17, #2640). `--no-ui` (no UI file) puts Grok first for `qa-sdet` and cold review (`pr-review.sh`); a Grok builder never gets Grok:
 
 | Builder family | Verifiers, in order | When all are blocked |
 | --- | --- | --- |
-| Claude | Grok (`grok-4.7`, UI or not, while the host has under 2 live grok workers and no 402 or weekly limit; for `qa-sdet` the target host is in `grok_hosts`), then Copilot (`gpt-6-luna` / `gpt-5.6-luna`) on `copilot_hosts`, then Antigravity (`gemini-4-neon-high`) | A different Claude model, tagged `same-family-different-model` |
-| Antigravity | Claude (`fable` high, then `opus` high), then Grok, then Copilot; with `--no-ui`: Grok, Copilot, Claude | Queue (`queue: true`, exit 3) until the earliest reset |
-| Grok | Claude, then Copilot; with `--no-ui` on `copilot_hosts`: Copilot first. Never Grok | Queue until Claude resets |
+| Claude | Grok (`grok-4.7`, UI or not, while the host has under 2 live grok workers and no 402 or weekly limit; for `qa-sdet` the target host is in `grok_hosts`), then Antigravity (`gemini-4-neon-high`) | A different Claude model, tagged `same-family-different-model` |
+| Antigravity | Claude (`fable` high, then `opus` high), then Grok; with `--no-ui`: Grok, then Claude | Queue (`queue: true`, exit 3) until the earliest reset |
+| Grok | Claude. Never Grok | Queue until Claude resets |
 
-`secops-finops` audits use Claude and Antigravity (chain rows: never Grok or Copilot).
-
-Copilot CLI (`--agent copilot --model gpt-6-luna`, fallback `gpt-5.6-luna`, `copilot.models`, family gpt) is a reviewer and verifier only, on `copilot_hosts` of `fleet-pull.json` (#2237). The usage gate refuses it for any role but `reviewer` and `qa-sdet`, with no role, and on an unlisted host. Details: `docs/agents/copilot.md` in the dotfiles repo.
+`secops-finops` audits use Claude and Antigravity (chain rows: never Grok).
 
 Units that change only docs, or one small script (about 100 changed lines or less, one script plus its test, nothing touching money, sign in, hooks, merge or deploy gates), run on the Light tier.
 
@@ -107,8 +105,8 @@ Publication authority (#986): the PR owner carries its PR to merge under `~/dotf
 
 Host ssh work routes to a Claude worker. **Usage gate (never run out of AI usage)**, before every `worker-start`:
 
-- Pick: `~/dotfiles/script/usage-gate.py pick --role <role>` takes the chain's first allowed entry; headroom never reorders it, and pace only ranks builder picks (a pool under 5 points per day goes last). Strong roles other than `qa-sdet` never receive Grok or Copilot. `worker-startup.sh` runs `pick` after placement with `--host <placed host>` and the task-fit flags. A verifier adds `--avoid-family <author family>`, a grill or analysis worker `--avoid-family <coordinator family>`.
-- Check: `python3 ~/dotfiles/script/usage-gate.py check --provider <claude|antigravity|grok>` (Copilot: `check --provider copilot --role <role> --host <host>`). Exit 0 allows (the daily spread is a hint: `pacing: prefer a lighter model`). Exit 3 blocks only when fresh real usage plus the running-worker reserve reaches the weekly ceiling: Claude 99%, Antigravity pool 95% for `--role elon`, 90% otherwise (`worker_ceilings` in `usage-gate.config.json`, #2515). Take the next provider that passes; only the usage gate on real readings may stop spawning.
+- Pick: `~/dotfiles/script/usage-gate.py pick --role <role>` takes the chain's first allowed entry; headroom never reorders it, and pace only ranks builder picks (a pool under 5 points per day goes last). Strong roles other than `qa-sdet` never receive Grok. `worker-startup.sh` runs `pick` after placement with `--host <placed host>` and the task-fit flags. A verifier adds `--avoid-family <author family>`, a grill or analysis worker `--avoid-family <coordinator family>`.
+- Check: `python3 ~/dotfiles/script/usage-gate.py check --provider <claude|antigravity|grok>`. Exit 0 allows (the daily spread is a hint: `pacing: prefer a lighter model`). Exit 3 blocks only when fresh real usage plus the running-worker reserve reaches the weekly ceiling: Claude 99%, Antigravity pool 95% for `--role elon`, 90% otherwise (`worker_ceilings` in `usage-gate.config.json`, #2515). Take the next provider that passes; only the usage gate on real readings may stop spawning.
 - Pause: `pauses` in `~/dotfiles/script/usage-gate.config.json` lists `{"provider", "until", "reason"}`; `check` and `pick` block it until local midnight starting the `until` date. None is set now.
 - Readings older than five minutes, missing or expired are re-read (Claude OAuth usage, Antigravity quota); a failed read exits 4 `unknown` with reason and source: continue and report it. On a provider stop message, check fresh usage and move the queue to a provider with headroom.
 - `usage-gate.py show` lists each reading's source, age and reset time (and Antigravity points per day left). The gate never stops a running worker. Never raise a ceiling without Mingster.

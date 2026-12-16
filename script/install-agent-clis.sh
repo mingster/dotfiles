@@ -3,13 +3,13 @@
 # Official installers: code.claude.com/docs/en/setup,
 # antigravity.google/docs/cli/install/, docs.x.ai/build/overview (grok:
 # curl -fsSL https://x.ai/cli/install.sh | bash, installs to ~/.grok/bin).
-# Each of claude, agy, grok and copilot is handled on its own: a CLI whose --version fails is installed, then
+# Each of claude, agy and grok is handled on its own: a CLI whose --version fails is installed, then
 # checked again. A failed installer never stops the others. Any CLI still not running is named at
 # the end and the script exits 1.
 # Versions (#2406): the target is AGENT_CLI_<TOOL>_VERSION, else the coordinator's version in
-# $AGENT_STATE_DIR/fleet-floor.json (ignored on the coordinator itself); no target, no change. claude, grok and an
-# npm copilot move to the target, and are named on stderr if they do not (exit stays 0: install.sh stops on a failure). The Homebrew copilot cannot pin: an older one takes the
-# latest, and a difference is reported. agy is only reported, because a new agy binary loses the sign-in (#2323).
+# $AGENT_STATE_DIR/fleet-floor.json (ignored on the coordinator itself); no target, no change. claude and grok
+# move to the target, and are named on stderr if they do not (exit stays 0: install.sh stops on a failure).
+# agy is only reported, because a new agy binary loses the sign-in (#2323).
 # Usage: install-agent-clis.sh [-h|--help]   (--vendor-install is the internal re-entry flag)
 set -euo pipefail
 usage() { echo "Usage: install-agent-clis.sh [-h|--help]"; }
@@ -78,7 +78,6 @@ no_ssh=(env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT)
 version_of() { # <tool>: prints its --version output, fails when it does not run
   case $1 in
     agy) "${no_ssh[@]}" "$DOTFILES/bin/agy" --version ;;
-    copilot) COPILOT_AUTO_UPDATE=false copilot --version ;;
     *) "$1" --version ;;
   esac 2>/dev/null
 }
@@ -87,12 +86,6 @@ install_tool() { # <tool>: runs the vendor installer
     claude) bash "$DOTFILES/script/install_claude.sh" ;;
     agy) curl -fsSL https://antigravity.google/cli/install.sh | "${no_ssh[@]}" bash ;;
     grok) curl -fsSL https://x.ai/cli/install.sh | bash ;;
-    copilot)
-      local want
-      want=$(target_of copilot)
-      if command -v brew >/dev/null 2>&1; then brew install --cask copilot-cli
-      else npm install -g "@github/copilot${want:+@$want}"
-      fi ;;
   esac
 }
 floor=${AGENT_STATE_DIR:-$HOME/agent-state}/fleet-floor.json
@@ -110,22 +103,12 @@ if str(data.get("host", "")).lower() != sys.argv[3].split(".")[0].lower() and re
 PY
 }
 number_of() { grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?' <<< "${1%%$'\n'*}" | head -n 1; }
-is_npm_copilot() {
-  python3 -I -c 'import os, sys; sys.exit("/node_modules/@github/copilot/" not in os.path.realpath(sys.argv[1]))' "$(command -v copilot)"
-}
-older() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]; }
 align() { # <tool> <have> <want>: 0 when changed or left for a report, 1 when a pinned update did not take
   local pinned=1
   case $1 in
     agy) pinned=0 ;;
     claude) claude install "$3" || true ;;
     grok) grok update --version "$3" || true ;;
-    copilot)
-      if is_npm_copilot; then npm install -g "@github/copilot@$3" || true
-      else
-        pinned=0
-        ! older "$2" "$3" || copilot update || true
-      fi ;;
   esac
   version=$(version_of "$1") || return 1
   [ "$(number_of "$version")" != "$3" ] || return 0
@@ -134,7 +117,7 @@ align() { # <tool> <have> <want>: 0 when changed or left for a report, 1 when a 
 }
 failed=
 unaligned=
-for tool in claude agy grok copilot; do
+for tool in claude agy grok; do
   if ! version=$(version_of "$tool"); then
     echo "install-agent-clis: installing $tool"
     install_tool "$tool" || echo "install-agent-clis: $tool installer failed" >&2

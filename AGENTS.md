@@ -60,12 +60,11 @@ DOTFILES_SKIP_SYSTEM_SETUP=1 sh install.sh    # bootstrap without running system
 | `script/setup-cursor.sh` | Installs Cursor; links rules, user settings, and global hooks |
 | `script/setup-vscode.sh` | Links VS Code settings and keybindings |
 | `script/setup-antigravity.sh` | Links Antigravity IDE settings and keybindings |
-| `script/setup-copilot.sh` | Installs Copilot CLI when missing (exit 1 when brew fails) and applies `ide/copilot/settings.json` to `~/.copilot/settings.json`; never touches the login file. Read `docs/agents/copilot.md` before changing where or how Copilot reviews |
 | `script/setup-grok.sh` | Merges `ide/grok/config.defaults.toml` into `~/.grok/config.toml`: adds missing keys, never changes a key the user set. One time owner step on the local computer (not scripted, agent scripts keep plain ssh): `grok doctor fix ssh-wrap`, which fixes the clipboard and ssh wrap findings. Over ssh `grok doctor` still reports clipboard verification as unconfirmed, which is expected |
 | `script/setup-obsidian.sh` | Installs Obsidian + MEGAcmd; creates vault; configures sync; writes obsidian MCP to `~/.claude/settings.local.json` |
 | `script/setup-agent-skills.sh` | Links only the tracked dotfiles skills into the home skill folders, leaving tool owned folders alone |
 | `script/setup-check.sh`, `script/check-agent-startup.sh` | Read only checks. Setup readiness never installs tools or downloads browser binaries; the startup check confirms only the two Antigravity (agy) instruction links, and reports that nothing was checked when Antigravity is absent |
-| `script/install-agent-clis.sh` | Installs any of `claude`, `agy`, `grok` and `copilot` that does not run and aligns versions to the coordinator (`agy` is only reported), and exits 1 naming any still broken. Signing in stays an owner step |
+| `script/install-agent-clis.sh` | Installs any of `claude`, `agy` and `grok` that does not run and aligns versions to the coordinator (`agy` is only reported), and exits 1 naming any still broken. Signing in stays an owner step |
 | `script/setup-orca.sh` | Links `~/.orca/presets.json` to the repo copy and backs up a differing file. It installs no hooks |
 | `script/setup-zed.sh` | Links Zed settings from `ide/zed/` into `~/.config/zed/`. Skips when Zed is not installed |
 | `script/agent-team.sh` | Not called from `install.sh`. `machine` sets up a host, `project <dir> --labels` scaffolds `docs/agents/` and adopts the team in a repo, `sync <dir>` refreshes project files, `check <dir>` fails on drift. See `docs/agents/team-reference.md` |

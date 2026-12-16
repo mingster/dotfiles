@@ -164,7 +164,7 @@ class ProviderPause(Base):
         self.assertNotEqual(agent, 'grok')
 
     def test_a_claude_built_pr_gets_a_grok_verifier_before_antigravity_after_the_pause(self):
-        # Copilot, Grok, then Antigravity (#2439); no Copilot host is listed here, so Grok once its pause ends.
+        # Grok, then Antigravity (#2439): Grok once its pause ends.
         agent, model, _tag = self.pick_verifier('2000-01-01')
         self.assertEqual((agent, model), ('grok', 'grok-4.7'))
 

@@ -47,7 +47,7 @@ When a file picker opens in System Settings, press `Cmd+Shift+.` to show hidden 
 
 ### Privacy & Security
 
-1. **Local Network** (`System Settings > Privacy & Security > Local Network`): enable **Orca**, `bun` (`~/.bun/bin/bun`), `node`, `python3`, the agent CLIs (`claude`, `agy`, `grok`, `copilot`), and **Google Chrome Dev** (and any local database or Prisma engine binary that reaches a LAN database). After an Orca app update, toggle Orca off and back on if LAN connections stall.
+1. **Local Network** (`System Settings > Privacy & Security > Local Network`): enable **Orca**, `bun` (`~/.bun/bin/bun`), `node`, `python3`, the agent CLIs (`claude`, `agy`, `grok`), and **Google Chrome Dev** (and any local database or Prisma engine binary that reaches a LAN database). After an Orca app update, toggle Orca off and back on if LAN connections stall.
 2. **Full Disk Access** (`System Settings > Privacy & Security > Full Disk Access`): enable `sshd-keygen-wrapper` (`/usr/libexec/sshd-keygen-wrapper`), **Orca**, and your terminal app (for example **Kitty** or **Terminal**).
 3. **Developer Tools** (`System Settings > Privacy & Security > Developer Tools`): enable **Orca** and your terminal app so unsigned local test binaries run without Gatekeeper delays.
 4. **Accessibility and Screen Recording** (`System Settings > Privacy & Security > Accessibility` and `Screen Recording`): enable **Orca** and your terminal app on hosts that run UI automation or capture screenshots.
@@ -72,7 +72,6 @@ gh auth login
 claude
 agy
 grok
-copilot
 cursor-agent login
 ```
 
@@ -116,9 +115,9 @@ These files hold private host names and settings. They live outside git. Copy th
 | File | Where | Keys to set |
 | --- | --- | --- |
 | `ship.local.json` | Git-ignored `script/ship.local.json` on the coordinator, and on any host that runs `script/live-check-server.sh` (that host needs only `live_check_server`) | See the key table below |
-| Fleet pull config (`script/fleet-pull.config.example.json` is the template) | Coordinator | `hosts`, `agent_hosts`, `grok_hosts`, `copilot_hosts` (hosts that may run a Copilot reviewer), `repos` |
+| Fleet pull config (`script/fleet-pull.config.example.json` is the template) | Coordinator | `hosts`, `agent_hosts`, `grok_hosts`, `repos` |
 | Fleet watch config (`~/.claude/state/fleet-watch-elon.json`) | Coordinator | `ios_hosts` (hosts that run the iOS simulator), `light_only_hosts`, `android_hosts`, `host_caps` (the seat cap per host: the number of workers it can run at once) |
-| `usage-gate.config.json` | Repo (not per host) | Provider ceilings and the Copilot model list. Do not edit per host. |
+| `usage-gate.config.json` | Repo (not per host) | Provider ceilings. Do not edit per host. |
 
 Keys in `ship.local.json`:
 
@@ -136,7 +135,6 @@ Keys in `ship.local.json`:
 Rules for these keys:
 
 - `ios_hosts` lists only hosts with Xcode. A non-iOS host stays out of `ios_hosts`. With no `ios_hosts` key the simulator starts are held, so an empty or missing key is the safe default.
-- `copilot_hosts` lists only hosts that the owner has approved for Copilot reviews. A host not in the list is refused.
 - `host_caps` sets the seat cap for the new host. Set it after the host passes the readiness check in Step 6. Check the result with `worker-placement.py seats`.
 - `live_check_server` needs an entry for each repo (or a `default`) whose `qa-sdet` verifier uses a browser. When the coordinator's `ship.local.json` exists without one, placement refuses that start.
 
@@ -266,7 +264,7 @@ Any non zero exit is a finding to fix before the host is in service. Read the er
 | Exit | Meaning |
 | --- | --- |
 | 1 | The check on the new host failed before the start: no existing worktree there, the terminal could not open, the agent CLI is missing, or a repo there is not on `main`, has uncommitted changes, or cannot be pulled |
-| 2 | Wrong arguments. Also every usage gate refusal for `copilot` (for example a builder title, no title, or a host not in `copilot_hosts`). |
+| 2 | Wrong arguments. |
 | 3 | The usage gate refused any other agent, or does not know the agent name. The gate's own code 4 (usage unknown) also arrives here as 3. |
 | 4 | `antigravity` on a host marked as signed out of `agy`. This is not a usage gate code. |
 | Other | Once the checks pass, a failed Orca start returns Orca's own exit code, which can also be one of the numbers above |
@@ -277,7 +275,7 @@ Any non zero exit is a finding to fix before the host is in service. Read the er
 | --- | --- |
 | 1 | A setup, brief or routing check failed |
 | 2 | Wrong arguments or title form, or a start rule refused it (for example a duplicate start, a held startup lock, or the worker limit) |
-| 3 | The usage gate refused the agent, `copilot` included, or no builder provider is available |
+| 3 | The usage gate refused the agent, or no builder provider is available |
 | 4 | Placement refused the host (for example no eligible host, or a host over its load limit), or an `antigravity` verifier would run on a host signed out of `agy`. Other `antigravity` starts switch to Claude instead. |
 | 10 | The `agy` sign in screen appeared after the start. Only with `WORKER_STARTUP_AGY_SIGNIN=exit`, which fleet watch sets for issue starts. |
 | Other | A failed start passes on the code of `start-remote-worker.sh` or Orca, which can also be one of the numbers above |

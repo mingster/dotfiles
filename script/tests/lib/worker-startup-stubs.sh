@@ -151,7 +151,7 @@ case " \$* " in
     exit 0
     ;;
   *" terminal read "*)
-    cat "$here/fixtures/copilot-screen/working.json"
+    printf '%s\n' '{"result":{"terminal":{"handle":"term_fixture","status":"running","tail":[]}}}'
     exit 0
     ;;
   *" worktree set "*)
@@ -237,7 +237,6 @@ cp "$here/../lib/automation-path.sh" "$helper_dir/lib/automation-path.sh"
 cp "$here/../lib/app-path.sh" "$helper_dir/lib/app-path.sh"
 cp "$here/../lib/board-status.sh" "$helper_dir/lib/board-status.sh"
 cp "$here/../lib/worker-role.sh" "$helper_dir/lib/worker-role.sh"
-cp "$here/../lib/copilot-screen.sh" "$helper_dir/lib/copilot-screen.sh"
 cp "$here/../lib/node-modules-store.sh" "$helper_dir/lib/node-modules-store.sh"
 cp "$here/../lib/dotfiles-fresh.sh" "$helper_dir/lib/dotfiles-fresh.sh"
 cp "$here/../lib/protected-paths.sh" "$helper_dir/lib/protected-paths.sh"

@@ -2116,21 +2116,21 @@ mb_case() { # <issue> <file> <review model> <builder model> <expect ship|refuse>
     if [ "$SHIP_RC" -eq 0 ] && grep -q "pr merge $n" "$MF_GH_LOG" && grep -q 'size:M backend' <<<"$SHIP_OUT"; then ok "$label"; else bad "$label" "rc=$SHIP_RC out=$SHIP_OUT"; fi
   elif [ "$SHIP_RC" -ne 0 ] && grep -Fq "missing Verdict comment" <<<"$SHIP_OUT" && ! grep -q "pr merge" "$MF_GH_LOG"; then ok "$label"; else bad "$label" "rc=$SHIP_RC out=$SHIP_OUT"; fi
 }
-mb_case 25250 src/lib/parse.ts gpt-6-luna claude/opus ship "a size:M backend PR merges on a Strong cross-family Review PASS with no qa Verdict"
+mb_case 25250 src/lib/parse.ts gemini-4-neon-high claude/opus ship "a size:M backend PR merges on a Strong cross-family Review PASS with no qa Verdict"
 mb_case 25250 src/lib/parse2.ts gemini-4-neon-high claude/opus ship "a gemini-4-neon-high Review PASS of a Claude build is Strong cross-family"
 mb_case 25250 src/lib/parse3.ts claude-opus-5-5 antigravity/gemini-4-neon-high ship "an Opus Review PASS of a Gemini build is Strong cross-family"
-for mb_model in sonnet grok-4.7 gpt-5.6-luna carried; do
+for mb_model in sonnet grok-4.7 gpt-6-luna carried; do
   mb_case 25250 src/lib/parse.ts "$mb_model" claude/opus refuse "a size:M backend PR with a $mb_model Review (not Strong) needs a qa Verdict"
 done
 mb_case 25250 src/lib/parse.ts fable claude/opus refuse "a same-family Strong Review (fable of a Claude build) needs a qa Verdict"
-mb_case 25251 src/lib/parse.ts gpt-6-luna claude/opus refuse "a design:review issue needs a qa Verdict"
-mb_case 25252 src/lib/parse.ts gpt-6-luna claude/opus refuse "an issue with a Simulator: yes line needs a qa Verdict"
-mb_case 25253 src/lib/parse.ts gpt-6-luna claude/opus refuse "an issue with no size:M label needs a qa Verdict"
+mb_case 25251 src/lib/parse.ts gemini-4-neon-high claude/opus refuse "a design:review issue needs a qa Verdict"
+mb_case 25252 src/lib/parse.ts gemini-4-neon-high claude/opus refuse "an issue with a Simulator: yes line needs a qa Verdict"
+mb_case 25253 src/lib/parse.ts gemini-4-neon-high claude/opus refuse "an issue with no size:M label needs a qa Verdict"
 for mb_path in src/app/page.ts src/components/Button.ts web/src/view.tsx web/styles/site.css ios/App/main.swift \
     android/app/Main.java src/locales/en.json src/lib/payments/charge.ts src/lib/auth/session.ts prisma/schema.prisma \
     prisma/migrations/1/migration.sql .claude/settings.json .agents/skills/x/run.sh script/ship.sh script/lib/money-paths.sh \
     script/lib/protected-paths.sh .github/workflows/ci.yml src/lib/order.database.test.ts; do
-  mb_case 25250 "$mb_path" gpt-6-luna claude/opus refuse "a size:M PR touching $mb_path needs a qa Verdict"
+  mb_case 25250 "$mb_path" gemini-4-neon-high claude/opus refuse "a size:M PR touching $mb_path needs a qa Verdict"
 done
 
 # 13i. A role= Verdict never satisfies the un-roled qa Verdict (4a). 4b still reads secops-finops.

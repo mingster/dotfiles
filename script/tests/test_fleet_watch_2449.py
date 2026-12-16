@@ -244,12 +244,6 @@ class Providers(unittest.TestCase):
         command, _ = self.secops_start(lambda _role, **_kw: GROK_FIRST)
         self.assertEqual(arg(command, '--agent'), 'antigravity')
 
-    def test_a_copilot_refusal_at_this_head_is_avoided(self):
-        offered = candidates(('copilot', 'gpt-5', {}), ('antigravity', 'gemini-4-neon-high', {}))
-        state = {'copilot_refused': {REPO: {'7': HEAD}}}
-        command, _ = self.secops_start(lambda _role, **_kw: offered, state=state)
-        self.assertEqual(arg(command, '--agent'), 'antigravity')
-
     def test_the_builders_exact_pair_is_never_the_secops_verifier(self):
         offered = candidates(('claude', 'sonnet', {}), ('antigravity', 'gemini-4-neon-high', {}))
         command, _ = self.secops_start(lambda _role, **_kw: offered)
@@ -294,15 +288,6 @@ class Providers(unittest.TestCase):
         commands, _, state = run_pass([secops_row(7)], result=fw.BabysitStartResult(4, 'worker-placement: refused'))
         self.assertEqual(len(secops_titles(commands)), 1)
         self.assertNotIn('secops_started', state)
-
-    def test_a_copilot_start_failure_marks_the_head_and_parks_nothing(self):
-        offered = candidates(('copilot', 'gpt-5', {}), ('antigravity', 'gemini-4-neon-high', {}))
-        commands, lines, state = run_pass([secops_row(7)], pick=lambda _role, **_kw: offered,
-                                          result=fw.BabysitStartResult(1, 'copilot refused'))
-        self.assertEqual(len(secops_titles(commands)), 1)
-        self.assertEqual(state['copilot_refused'], {REPO: {'7': HEAD}})
-        self.assertEqual([k for k in state.get('parked', {}) if k.startswith('secops|')], [])
-        self.assertTrue(any('secops-copilot-fallback' in line for line in lines), lines)
 
     def test_the_brief_is_a_verify_brief_so_startup_never_claims_the_pr_number_as_an_issue(self):
         command, _ = self.secops_start(lambda _role, **_kw: OTHER_FAMILY)

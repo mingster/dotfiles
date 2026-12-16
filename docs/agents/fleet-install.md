@@ -185,12 +185,11 @@ A hand installed unit that runs the same script is replaced. Any other unit with
 
 ## Agent CLI versions
 
-`script/install-agent-clis.sh` installs a missing `claude`, `agy`, `grok` or `copilot`, then aligns versions to
+`script/install-agent-clis.sh` installs a missing `claude`, `agy` or `grok`, then aligns versions to
 `AGENT_CLI_<TOOL>_VERSION`, else to the coordinator's version in `~/agent-state/fleet-floor.json` (written by
 `fleet-toolchain-check.sh` on the coordinator). The coordinator itself is moved only by the environment variables.
 
-- `claude`, `grok` and an npm `copilot` move to the target. One that does not is named on stderr, and the exit code stays 0 so `install.sh` goes on.
-- The Homebrew `copilot` cannot pin a version. An older one runs `copilot update`, and a difference is printed.
+- `claude` and `grok` move to the target. One that does not is named on stderr, and the exit code stays 0 so `install.sh` goes on.
 - `agy` is only reported, never updated (#2323, a new binary loses the sign-in).
 
 ## Disk audit
