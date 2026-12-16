@@ -198,6 +198,34 @@ class Digest(unittest.TestCase):
                 make_digest(**bad)
 
 
+def push(day, count=1, **change):
+    return json.dumps({**dict(date=day, channel='line', count=count), **change})
+
+
+class LinePushes(unittest.TestCase):
+    def count(self, *lines):
+        return bot.line_pushes('\n'.join(lines).encode(), date.fromisoformat(WEEK2))
+
+    def test_sums_the_seven_days_of_the_digest_week_only(self):
+        self.assertEqual(self.count(
+            push('2026-12-06', 100), push('2026-12-07', 1), push('2026-12-09', 2, bot='support'),
+            push('2026-12-09', 4, bot='sales'), push('2026-12-13', 8), push('2026-12-14', 100),
+            push('2026-12-09', 100, channel='telegram')), {'total': 15, 'skipped_lines': 0})
+
+    def test_a_readable_log_without_pushes_this_week_is_zero(self):
+        self.assertEqual(self.count(push('2026-12-06')), {'total': 0, 'skipped_lines': 0})
+
+    def test_bad_lines_are_left_out_and_counted(self):
+        day = '2026-12-09'
+        bad = ['{', 'null', '[]', '7', '"x"', '{}', push(day)[:20], '[' * 100000,
+               *(push(day, count) for count in (None, True, '5', 1.5, 0, -3)),
+               *(push(other) for other in (None, 7, '20261209', '2026-W50-3', '2026-13-40', day + 'T10:00:00')),
+               push(day, channel=None)]
+        for line in bad:
+            self.assertEqual(self.count(line), {'total': None, 'skipped_lines': 1}, line[:60])
+        self.assertEqual(self.count(push(day, 2), *bad, '', push(day, 3)), {'total': 5, 'skipped_lines': len(bad)})
+
+
 class CloseLoop(unittest.TestCase):
     summary = ['客戶回報影片無法播放。', '回覆說明問題已修復並上線。']
 
@@ -261,9 +289,9 @@ class Cli(unittest.TestCase):
     def record(self, payload):
         return self.run_cli(payload, 'record-edit', '--edits', str(self.edits))
 
-    def digest(self):
+    def digest(self, *args):
         return self.run_cli({'project': 'project-b', 'week': WEEK2, 'open_issues': []},
-                            'digest', '--tickets', str(self.tickets), '--edits', str(self.edits))
+                            'digest', '--tickets', str(self.tickets), '--edits', str(self.edits), *args)
 
     def test_recorded_edits_feed_the_policy_and_the_digest(self):
         self.record(edit('1', level='auto_low_risk'))
@@ -361,6 +389,33 @@ class Cli(unittest.TestCase):
         result = self.digest()
         self.assertEqual((result.returncode, result.stdout), (2, ''))
         self.assertIn('ledger line 1', result.stderr)
+
+    def test_line_push_log_never_stops_the_digest_or_leaks_a_line(self):
+        self.edits.write_text('')
+        self.tickets.write_text('')
+        self.assertNotIn('LINE', self.digest().stdout)
+        log = self.edits.with_name('push-count.jsonl')
+        secret = 'someone@example.com'
+        bad = ('{"to": "%s"}\n%s\n' % (secret, secret)).encode() + b'\xff\xfe\n'
+        good = (push('2026-12-07', 2) + '\n' + push('2026-12-13', 3, to=secret) + '\n').encode()
+        cases = [
+            (None, None, 0, '無資料'),
+            (b'', None, 0, '無資料'),
+            (bad, None, 3, '無資料（另有 3 行紀錄無法讀取，未計入）'),
+            (good, 5, 0, '5 則'),
+            (bad + good, 5, 3, '5 則（另有 3 行紀錄無法讀取，未計入）'),
+        ]
+        for content, total, skipped, text in cases:
+            if content is not None:
+                log.write_bytes(content)
+            result = self.digest('--line-push-log', str(log))
+            self.assertEqual((result.returncode, result.stderr), (0, ''), content)
+            answer = json.loads(result.stdout)
+            self.assertEqual(answer['line_pushes'], {'total': total, 'skipped_lines': skipped})
+            self.assertIn('- LINE 推播用量：%s\n' % text, answer['markdown'])
+            self.assertNotIn(secret, result.stdout)
+        folder = self.digest('--line-push-log', str(log.parent))
+        self.assertEqual((folder.returncode, json.loads(folder.stdout)['line_pushes']['total']), (0, None))
 
     def test_close_loop_exit_codes(self):
         payload = dict(issue=dict(url=ISSUE % 9, state='closed', state_reason='completed', deployed=True),
