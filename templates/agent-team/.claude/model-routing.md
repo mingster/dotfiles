@@ -20,7 +20,7 @@ Task-fit routing (#2372, #2398, #2439, #2509). Each start takes the first allowe
 
 Grok (`--agent grok --model grok-4.7`) has no usage API: its gate is at most 2 live grok workers per host (`GROK_MAX_LIVE`, #2539, a bounded builder and a verifier together), read from Orca worker state. `worker-startup.sh --agent grok --on <environment>` starts only on a `grok_hosts` host. When every allowed provider is blocked, `usage-gate.py pick` reports a queue result (`queue: true` in `--json`, exit 3) and the batch waits for the earliest reset.
 
-Verifier table (owner 2026-11-21, #1305, one lookup in `usage-gate.py`; Copilot retired 2026-12-17, #2640). `--no-ui` (no UI file) puts Grok first for `qa-sdet` and cold review (`pr-review.sh`); a Grok builder never gets Grok:
+Verifier table (owner 2026-11-21, #1305, one lookup in `usage-gate.py`; #2640). `--no-ui` (no UI file) puts Grok first for `qa-sdet` and cold review (`pr-review.sh`); a Grok builder never gets Grok:
 
 | Builder family | Verifiers, in order | When all are blocked |
 | --- | --- | --- |
