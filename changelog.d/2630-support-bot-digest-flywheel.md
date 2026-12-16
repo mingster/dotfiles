@@ -1,0 +1,1 @@
+Support bots get a weekly digest: `script/support-bot-digest.py` records how the owner edits drafts, reports volume, edit rate, pain points and up to 5 FAQ or Playbook proposals per project, and drafts the notice to a customer when their bug is fixed and deployed (#2630).

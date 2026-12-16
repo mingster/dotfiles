@@ -144,4 +144,55 @@ echo '{"level":"auto_low_risk","topic":"how_to","risk":"low","auto_turns":2,"sen
 For each mail, run `classify`, then `level`, then `route`, then `disclose` before any lookup result goes into a reply.
 Times need a UTC offset. Tests: `python3 script/tests/support-bot-policy.test.py`.
 
-The weekly digest, the FAQ loop and the notice when a bug ships are in issue #2630.
+## Weekly digest, FAQ loop and bug fixed notice (Q6, Q9, Q12)
+
+`script/support-bot-digest.py` does these three jobs (issue #2630). It takes every promotion, demotion and Item rule from `support-bot-policy.py`.
+It opens no network connection, sends nothing and opens no PR. The adapter does that after the owner approves.
+
+| Command | Reads | Gives back |
+|---------|-------|------------|
+| `record-edit --edits <file>` | One sent draft and the category's current `level` | The stored record, the `level` to use from now on, and `weeks` ready for `promote` |
+| `digest --tickets <file> --edits <file>` | `project`, `week`, `open_issues`, optional `overrides` | `markdown` for the owner in Traditional Chinese, and the same facts as JSON |
+| `close-loop` | `issue`, `ticket`, `send_action`, `send_actions`, `summary` | An L1 `item`, or `"allowed": false` with the reasons |
+
+Exit codes are the same as above. When `record-edit` exits 2, treat the category as `draft_only` until the record goes in.
+
+### Ledgers
+
+Each adapter keeps two JSON Lines files, one object per line. They can hold customer details, so keep them outside every git repo.
+
+| Ledger | Fields |
+|--------|--------|
+| Edits, written by `record-edit` | `timestamp`, `project`, `category`, `ticket_id`, `bot_draft`, `final_sent`, `changed`, `severe_error` |
+| Tickets, written by the adapter | `timestamp`, `project`, `ticket_id`, `outcome`, `category`, `topic`, optional `issue` (the GitHub issue URL) |
+
+* Call `record-edit` for every draft the owner sends, edited or not. Without the unedited ones the edit rate is wrong. The script works out `changed` itself.
+* Do not record normal auto replies there. When an auto reply turns out to be a severe error, record it with the sent text in both `bot_draft` and `final_sent`, and `severe_error` true.
+* `outcome` is `auto_resolved`, `owner_approved`, `unanswered` (an L1 Item still open or ignored), `urgent` or `archived`. Add a new line when it changes, the latest one counts. `archived` needs no `category` or `topic`.
+* One bad line stops the command and names the line, because skipping it could hide a severe error. An empty file is a quiet week, a missing file is an error for `digest`.
+* One process writes to a ledger at a time.
+
+### Digest
+
+```bash
+python3 ~/dotfiles/script/support-bot-digest.py digest --tickets tickets.jsonl --edits edits.jsonl < input.json
+# input.json: {"project": "project-b", "week": "2026-12-07", "open_issues": ["https://github.com/example/app/issues/9"]}
+```
+
+* `week` is a Monday, and weeks run Monday to Sunday in Taipei time. Run it after the week ends.
+* `open_issues` lists the bug issues that are open now, from `gh`. Only those are linked under a pain point.
+* `overrides` is the same map of category to level that `level` takes.
+* The auto resolution rate leaves archived noise out. The edit rate counts tickets in the edit ledger, so auto replies are not in it. A ticket counts once, and as edited if any of its drafts was.
+* A category is shown as ready only on the digest week and the week before it, and it still needs the owner's go. A severe error in those weeks, or after them, shows it at `draft_only`.
+* There are at most 5 proposals, one per topic, the most edited first. Urgent or sensitive topics and severe errors go to the Playbook, the rest to the FAQ.
+* The owner approves by number. Remove customer details from the text before it goes into a project's docs.
+
+### Bug fixed notice
+
+Run `close-loop` once for each ticket linked to an issue that closed. `issue` takes `url`, `state`, `state_reason` (from GitHub) and `deployed`, which the adapter sets after it checks the release.
+`ticket` takes `project`, `ticket_id`, `subject`, `lang` and `issue`.
+
+* It refuses when the issue is open, was closed without a fix, is not deployed, or is not the one linked to the ticket.
+* The draft is a fixed text in the customer's language. The Item rules above apply: `en` and `jp` need the 2 line `summary`, and `send_action` must be registered.
+
+Tests: `python3 script/tests/support-bot-digest.test.py`.
