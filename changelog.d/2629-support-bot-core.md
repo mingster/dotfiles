@@ -1,0 +1,1 @@
+Support bots now share one policy: `docs/agents/support-bot-core.md` holds the approved rules, and `script/support-bot-policy.py` decides autonomy level, routing, quiet hours, noise, incidents, personal data and the Orca Item format (#2629).
