@@ -1,0 +1,1 @@
+The deploy skill now requires a `ui-walk-by-agent` pass on every required lane before staging is marked `success` and before production, for any project with `docs/agents/ui-walk-facts.md`. A P0 or P1 defect blocks the release until it is fixed, redeployed to staging and walked again on the same surface. Projects without that file see no change. (#2634)
