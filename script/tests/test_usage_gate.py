@@ -23,8 +23,7 @@ ug.BANNER_FILE = "/nonexistent/antigravity-banner.json"  # tests never read real
 ug.refresh_reading = lambda provider: None  # isolate provider refresh transport in legacy unit cases
 ug.CURSOR_SUMMARY = NO_CURSOR  # tests never reach the network
 ug.GROK_BLOCK_FILE = _CONFIG_DIR + "/grok-exhausted.json"  # a live Grok block on this host never leaks in
-ug.COPILOT_BLOCK = _CONFIG_DIR + "/copilot-blocked.json"  # nor a live Copilot block
-os.environ["FLEET_PULL_CONFIG"] = _CONFIG_DIR + "/fleet-pull.json"  # nor this host's copilot_hosts (absent: blocked)
+os.environ["FLEET_PULL_CONFIG"] = _CONFIG_DIR + "/fleet-pull.json"  # nor this host's grok_hosts
 cached_live_workers = ug.live_workers
 
 
@@ -275,10 +274,14 @@ class Decide(unittest.TestCase):
 
 
 class Main(unittest.TestCase):
-    def test_unreadable_provider_is_no_reading_not_a_usage_error(self):
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(ug.main(["check", "--provider", "made-up"]), 4)
-        self.assertEqual(json.loads(out.getvalue())["verdict"], "unknown")
+    def test_an_unknown_provider_is_a_usage_error(self):
+        # #2640: Copilot is retired, so --provider copilot is rejected like any other unknown provider
+        for name in ("made-up", "copilot"):
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as exit_:
+                ug.main(["check", "--provider", name])
+            self.assertEqual(exit_.exception.code, 2)
+            self.assertIn("invalid choice", err.getvalue())
 
     def test_antigravity_with_no_reading_is_allowed_and_claude_with_none_is_refused(self):
         # Owner 2026-11-12 and 2026-11-13: Antigravity starts with no quota reading and stops at the first
@@ -2949,7 +2952,7 @@ class VerifierTable1305(unittest.TestCase):
 
     # Row: claude builder. Usage left is not compared.
     def test_claude_builder_gets_a_free_grok_slot_before_antigravity(self):
-        # Owner 2026-12-11 (#2439): Copilot, Grok, then Antigravity. No Copilot host is listed here.
+        # Owner 2026-12-11 (#2439): Grok, then Antigravity.
         for agy in (10, 80, None):
             with self.subTest(agy=agy):
                 status, result = self.pick(agy=agy, grok_hosts=["Host-A"], host="host-a")
@@ -3039,7 +3042,7 @@ class VerifierTable1305(unittest.TestCase):
 
 
 class TaskFit2372(unittest.TestCase):
-    """#2372: --bounded and --no-ui through main(), the real Grok and Copilot gates and the committed presets.
+    """#2372: --bounded and --no-ui through main(), the real Grok gate and the committed presets.
 
     Mocked: the Claude and Antigravity readings and the live Grok worker count.
     """
@@ -3053,7 +3056,7 @@ class TaskFit2372(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
     def pick(self, role, *extra, claude="allowed", agy="allowed", grok_live=0, host="host-a",
-             grok_hosts=("host-a",), copilot_hosts=("host-a",)):
+             grok_hosts=("host-a",)):
         real_run = VerifierTable1305.real_run
 
         def fake_run(provider, *args, **kwargs):
@@ -3065,7 +3068,7 @@ class TaskFit2372(unittest.TestCase):
 
         fleet = os.path.join(self.tmp, "fleet.json")
         with open(fleet, "w") as handle:
-            json.dump({"grok_hosts": list(grok_hosts), "copilot_hosts": list(copilot_hosts)}, handle)
+            json.dump({"grok_hosts": list(grok_hosts)}, handle)
         env = {"USAGE_GATE_PRESETS": BuilderCursorRoute.PRESETS, "FLEET_PULL_CONFIG": fleet,
                "USAGE_GATE_PROJECT_PRESETS": ""}
         with mock.patch.dict(os.environ, env), \
@@ -3127,45 +3130,39 @@ class TaskFit2372(unittest.TestCase):
             with self.subTest(role=role):
                 self.assertEqual(self.chosen(role, "--bounded"), self.chosen(role))
 
-    def test_no_ui_verifier_gets_grok_then_copilot_for_every_listed_author(self):
-        # #2539: Grok first, Copilot when Grok is full; a Grok author skips straight to Copilot
-        for role in ug.COPILOT_ROLES:
-            for author in ((), ("claude",), ("gemini",), ("grok",)):
+    def test_no_ui_verifier_gets_grok_first_for_every_listed_author(self):
+        # #2539: Grok first; a Grok author never gets Grok. With Grok full the next family in VERIFIERS takes it.
+        after_grok = {(): "claude", ("claude",): "antigravity", ("gemini",): "claude", ("grok",): "claude"}
+        for role in ug.VERIFIER_ROLES:
+            for author, fallback in after_grok.items():
                 with self.subTest(role=role, author=author):
                     extra = ("--avoid-family", *author) if author else ()
-                    self.assertEqual(self.chosen(role, "--no-ui", *extra),
-                                     ("copilot", "gpt-6-luna") if author == ("grok",) else self.GROK)
-                    self.assertEqual(self.chosen(role, "--no-ui", *extra, grok_live=2), ("copilot", "gpt-6-luna"))
+                    self.assertEqual(self.chosen(role, "--no-ui", *extra)[0], "claude" if author == ("grok",) else "grok")
+                    self.assertEqual(self.chosen(role, "--no-ui", *extra, grok_live=2)[0], fallback)
 
-    def test_a_ui_pr_by_claude_gets_grok_then_copilot(self):
-        for role in ug.COPILOT_ROLES:
+    def test_a_ui_pr_by_claude_gets_grok_then_antigravity(self):
+        for role in ug.VERIFIER_ROLES:
             with self.subTest(role=role):
                 self.assertEqual(self.chosen(role, "--avoid-family", "claude"), self.GROK)
-                self.assertEqual(self.chosen(role, "--avoid-family", "claude", grok_live=2)[0], "copilot")
+                self.assertEqual(self.chosen(role, "--avoid-family", "claude", grok_live=2)[0], "antigravity")
 
     def test_a_ui_pr_by_antigravity_still_gets_claude_first(self):
-        for role in ug.COPILOT_ROLES:
+        for role in ug.VERIFIER_ROLES:
             with self.subTest(role=role):
                 self.assertEqual(self.chosen(role, "--avoid-family", "gemini")[0], "claude")
 
-    def test_no_ui_falls_back_when_grok_and_copilot_are_unavailable(self):
+    def test_no_ui_falls_back_when_grok_is_unavailable(self):
         args = ("reviewer", "--no-ui", "--avoid-family", "claude")
-        self.assertEqual(self.chosen(*args, copilot_hosts=("host-b",))[0], "grok")
-        self.assertEqual(self.chosen(*args, copilot_hosts=(), grok_live=2)[0], "antigravity")
-        path = os.path.join(self.tmp, "copilot-blocked.json")
-        ug.record_copilot_exhausted("out of credits", path=path)
-        with mock.patch.object(ug, "COPILOT_BLOCK", path):
-            self.assertEqual(self.chosen(*args)[0], "grok")
-            self.assertEqual(self.chosen(*args, grok_live=2)[0], "antigravity")
+        self.assertEqual(self.chosen(*args)[0], "grok")
+        self.assertEqual(self.chosen(*args, grok_live=2)[0], "antigravity")
 
-    def test_no_ui_never_gives_a_gpt_author_copilot(self):
-        self.assertNotEqual(self.chosen("reviewer", "--no-ui", "--avoid-family", "gpt")[0], "copilot")
-
-    def test_no_ui_never_offers_copilot_to_other_roles(self):
-        for role in ("elon", "architect-pm", "secops-finops", "fullstack-dev"):
-            with self.subTest(role=role):
-                self.assertNotIn("copilot", [c["provider"] for c in self.pick(role, "--no-ui")["candidates"]])
-
+    def test_copilot_is_never_a_candidate(self):
+        # #2640 (owner 2026-12-17): Copilot is retired from every chain, the verifier tables and the presets
+        self.assertNotIn("gpt", {f for table in (ug.VERIFIERS, ug.REVIEWERS) for fams in table.values() for f in fams})
+        for role in ("reviewer", "qa-sdet", "reviewer_strong", "elon", "architect-pm", "secops-finops", "fullstack-dev"):
+            for extra in ((), ("--no-ui",), ("--avoid-family", "claude"), ("--avoid-family", "grok")):
+                with self.subTest(role=role, extra=extra):
+                    self.assertNotIn("copilot", [c["provider"] for c in self.pick(role, *extra)["candidates"]])
 
 class BuilderOrder2509(unittest.TestCase):
     """#2509 (owner 2026-12-13): broad fullstack-dev work walks Claude Opus, Antigravity Neon medium, then Grok.
@@ -3241,12 +3238,11 @@ class BuilderOrder2509(unittest.TestCase):
             for role in ("qa-sdet", "reviewer"):
                 with self.subTest(builder=builder, role=role):
                     avoid = ("--avoid-family", "claude", "--avoid-model", builder)
-                    # another family has room: Grok, then Copilot, then Antigravity (VERIFIERS, #2539), never Claude
+                    # another family has room: Grok, then Antigravity (VERIFIERS, #2539, #2640), never Claude
                     self.assertEqual(self.chosen(role, *avoid), self.GROK)
-                    self.assertEqual(self.chosen(role, *avoid, grok_live=2)[0], "copilot")
-                    self.assertEqual(self.chosen(role, *avoid, grok_live=2, copilot_hosts=())[0], "antigravity")
+                    self.assertEqual(self.chosen(role, *avoid, grok_live=2)[0], "antigravity")
                     # every other family is blocked: a different Claude model, never Opus
-                    picked = self.pick(role, *avoid, agy="blocked", grok_live=2, copilot_hosts=())["selected"]
+                    picked = self.pick(role, *avoid, agy="blocked", grok_live=2)["selected"]
                     self.assertEqual(picked["provider"], "claude")
                     self.assertNotEqual(ug.claude_model(picked["model"]), "opus")
 
@@ -3390,11 +3386,11 @@ class WorkerCeiling2515(unittest.TestCase):
                              "allowed")
 
 
-class GrokOverCopilot2539(unittest.TestCase):
-    """#2539 (owner 2026-12-13): cross-family reviewers and verifiers take Grok before Copilot, UI or not, and a
-    host runs up to GROK_MAX_LIVE = 2 live Grok workers. Through main() as TaskFit2372."""
+class GrokFirst2539(unittest.TestCase):
+    """#2539 (owner 2026-12-13): cross-family reviewers and verifiers take Grok first, UI or not, and a
+    host runs up to GROK_MAX_LIVE = 2 live Grok workers. Copilot is retired (#2640). Through main() as TaskFit2372."""
 
-    GROK, COPILOT, COPILOT_B = TaskFit2372.GROK, ("copilot", "gpt-6-luna"), ("copilot", "gpt-5.6-luna")
+    GROK, AGY = TaskFit2372.GROK, ("antigravity", "gemini-4-neon-high")
 
     def setUp(self):
         self.fit = TaskFit2372()
@@ -3406,72 +3402,62 @@ class GrokOverCopilot2539(unittest.TestCase):
 
     def test_tables_put_grok_first_for_a_claude_author(self):
         self.assertEqual(ug.GROK_MAX_LIVE, 2)
-        self.assertEqual(ug.VERIFIERS["claude"], ("grok", "gpt", "gemini"))
-        self.assertEqual(ug.REVIEWERS["claude"], ("grok", "gpt", "gemini"))
+        self.assertEqual(ug.VERIFIERS, {"claude": ("grok", "gemini"), "gemini": ("claude", "grok"), "grok": ("claude",)})
+        self.assertEqual(ug.REVIEWERS, ug.VERIFIERS)
 
     def test_claude_author_gets_grok_first_with_and_without_no_ui(self):
-        for role in ug.COPILOT_ROLES:
+        for role in ug.VERIFIER_ROLES:
             for extra in ((), ("--no-ui",)):
                 with self.subTest(role=role, extra=extra):
                     self.assertEqual(self.chosen(role, "--avoid-family", "claude", *extra), self.GROK)
 
-    def test_no_ui_without_an_author_tries_grok_then_copilot(self):
-        for role in ug.COPILOT_ROLES:
+    def test_no_ui_without_an_author_tries_grok_first(self):
+        for role in ug.VERIFIER_ROLES:
             with self.subTest(role=role):
                 self.assertEqual(self.chosen(role, "--no-ui"), self.GROK)
                 providers = [c["provider"] for c in self.fit.pick(role, "--no-ui")["candidates"]]
-                self.assertLess(providers.index("grok"), providers.index("copilot"))
-                self.assertEqual(self.chosen(role, "--no-ui", grok_live=2), self.COPILOT)
+                self.assertEqual(providers[0], "grok")
+                self.assertEqual(self.chosen(role, "--no-ui", grok_live=2)[0], "claude")
 
     def test_a_second_grok_worker_is_allowed_and_a_third_is_not(self):
         args = ("reviewer", "--avoid-family", "claude")
         self.assertEqual(self.chosen(*args, grok_live=1), self.GROK)
-        self.assertEqual(self.chosen(*args, grok_live=2), self.COPILOT)
+        self.assertEqual(self.chosen(*args, grok_live=2), self.AGY)
 
-    def test_blocked_grok_falls_back_to_copilot_then_its_second_model_then_antigravity(self):
-        for role in ug.COPILOT_ROLES:
+    def test_blocked_grok_falls_back_to_antigravity(self):
+        for role in ug.VERIFIER_ROLES:
             for extra in ((), ("--no-ui",)):
                 args = (role, "--avoid-family", "claude", *extra)
                 with self.subTest(role=role, extra=extra):
-                    self.assertEqual(self.chosen(*args, grok_live=2), self.COPILOT)
+                    self.assertEqual(self.chosen(*args, grok_live=2), self.AGY)
                     self.assertEqual(self.chosen(*args, grok_hosts=("host-b",)),
-                                     self.COPILOT if role == "qa-sdet" else self.GROK)
+                                     self.AGY if role == "qa-sdet" else self.GROK)
                     grok_file = os.path.join(self.fit.tmp, "grok.json")
-                    copilot_file = os.path.join(self.fit.tmp, "copilot.json")
                     for text in ("402 Payment Required: usage balance exhausted", "You hit your weekly limit."):
                         if os.path.exists(grok_file):
                             os.unlink(grok_file)
                         ug.record_grok_exhausted(text, path=grok_file)
                         with mock.patch.object(ug, "GROK_BLOCK_FILE", grok_file):
-                            self.assertEqual(self.chosen(*args), self.COPILOT)
-                    if os.path.exists(copilot_file):
-                        os.unlink(copilot_file)
-                    ug.record_copilot_exhausted('Model "gpt-6-luna" is not available', model="gpt-6-luna",
-                                                path=copilot_file)
-                    with mock.patch.object(ug, "COPILOT_BLOCK", copilot_file):
-                        self.assertEqual(self.chosen(*args, grok_live=2), self.COPILOT_B)
-                    self.assertEqual(self.chosen(*args, grok_live=2, copilot_hosts=())[0], "antigravity")
+                            self.assertEqual(self.chosen(*args), self.AGY)
 
     def test_a_grok_author_still_skips_grok(self):
-        for role in ug.COPILOT_ROLES:
+        for role in ug.VERIFIER_ROLES:
             for extra in ((), ("--no-ui",)):
                 with self.subTest(role=role, extra=extra):
                     result = self.fit.pick(role, "--avoid-family", "grok", *extra)
-                    self.assertNotEqual(result["selected"]["provider"], "grok")
-                    self.assertEqual(result["selected"]["provider"], "copilot" if extra else "claude")
+                    self.assertEqual(result["selected"]["provider"], "claude")
 
     def test_no_ui_qa_sdet_without_an_author_skips_grok_off_grok_hosts(self):
         # worker-startup refuses Grok on a host outside grok_hosts, so the pick must not choose it there
         for hosts in (("host-b",), ()):
             with self.subTest(grok_hosts=hosts):
-                self.assertEqual(self.chosen("qa-sdet", "--no-ui", grok_hosts=hosts), self.COPILOT)
+                self.assertNotEqual(self.chosen("qa-sdet", "--no-ui", grok_hosts=hosts)[0], "grok")
 
     def test_a_reviewer_skips_grok_without_the_grok_cli_on_this_host(self):
         with mock.patch.object(ug, "grok_cli_here", return_value=False):
             for extra in ((), ("--no-ui",)):
                 with self.subTest(extra=extra):
-                    self.assertEqual(self.chosen("reviewer", "--avoid-family", "claude", *extra), self.COPILOT)
-
+                    self.assertEqual(self.chosen("reviewer", "--avoid-family", "claude", *extra), self.AGY)
 
 class ReviewerStrong2533(unittest.TestCase):
     """#2533: the reviewer_strong preset chain, repeatable --failed provider:model, cli_args and max_per_host."""
@@ -3479,7 +3465,6 @@ class ReviewerStrong2533(unittest.TestCase):
     LADDER = [("claude", "fable", ["--model", "fable", "--effort", "high"]),
               ("claude", "opus", ["--model", "opus", "--effort", "high"]),
               ("grok", "grok-4.7", ["-m", "grok-4.7"]),
-              ("copilot", "gpt-6-luna", ["--model", "gpt-6-luna"]),
               ("antigravity", "gemini-4-neon-high", ["--model", "gemini-4-neon-high"])]
 
     def setUp(self):
@@ -3522,7 +3507,7 @@ class ReviewerStrong2533(unittest.TestCase):
                 self.assertIn("provider:model", err.getvalue())
 
     def test_failed_also_skips_the_same_family_claude_fallback(self):
-        blocked = {"agy": "blocked", "grok_live": 2, "copilot_hosts": ()}
+        blocked = {"agy": "blocked", "grok_live": 2}
         self.assertEqual(self.fit.chosen("reviewer", "--avoid-family", "claude", **blocked), ("claude", "sonnet"))
         self.assertEqual(self.fit.chosen("reviewer", "--avoid-family", "claude", "--failed", "claude:sonnet",
                                          **blocked), ("claude", "fable"))
@@ -3556,6 +3541,6 @@ class ReviewerStrong2533(unittest.TestCase):
         with open(path, "w") as handle:
             json.dump(presets, handle)
         failed = ("--failed", "claude:fable", "--failed", "claude:opus")
-        self.assertIsNone(self.fit.chosen("reviewer_strong", *failed, grok_live=2, copilot_hosts=(), agy="blocked"))
+        self.assertIsNone(self.fit.chosen("reviewer_strong", *failed, grok_live=2, agy="blocked"))
         with mock.patch.object(BuilderCursorRoute, "PRESETS", path):
             self.assertEqual(self.fit.chosen("reviewer_strong", *failed, grok_live=2), ("grok", "grok-4.7"))

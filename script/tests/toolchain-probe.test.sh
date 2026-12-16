@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# toolchain-probe.sh with stub grok and copilot CLIs (no network, no real Orca). A fast --version reads "ok", a stalled
+# toolchain-probe.sh with a stub grok CLI (no network, no real Orca). A fast --version reads "ok", a stalled
 # one reads "unreadable" within TOOLCHAIN_PROBE_TIMEOUT_SEC, the probe goes on to the next tool, and no sleeper is left (#2565).
 here=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
@@ -15,9 +15,7 @@ export FLEET_PROBE_OS=Linux FLEET_PROBE_PS_CMD="$tmp/safe-bin/ps" \
   FLEET_PROBE_LAUNCHCTL_CMD="$tmp/safe-bin/launchctl" FLEET_PROBE_KILL_CMD="$tmp/safe-bin/kill"
 
 # Stubs. The sleep length is unique so a leftover sleeper is easy to find.
-printf '#!/bin/sh\necho "GitHub Copilot CLI 1.0.122."\n' > "$tmp/fast/copilot"
 printf '#!/bin/sh\necho "grok 0.1.0"\n' > "$tmp/fast/grok"
-printf '#!/bin/sh\nsleep 317\n' > "$tmp/stall/copilot"
 printf '#!/bin/sh\nsleep 317\n' > "$tmp/stall/grok"
 chmod +x "$tmp/fast"/* "$tmp/stall"/*
 # A PATH sleep that returns at once (the fleet test stubs one) must not mark a fast probe stalled.
@@ -38,16 +36,15 @@ run_probe() {
 
 # A fast probe keeps its normal line under the default timeout.
 out=$(run_probe "$tmp/fast")
-grep -qx 'copilot ok 1.0.122' <<<"$out"; check "fast copilot reads ok under the default timeout" $?
+grep -qx 'grok ok 0.1.0' <<<"$out"; check "fast grok reads ok under the default timeout" $?
 
-# A stalled probe with a 1 second limit: the probe exits in about 2 seconds, prints unreadable for both stalled tools,
+# A stalled probe with a 1 second limit: the probe exits in about 2 seconds, prints unreadable for the stalled tool,
 # and leaves no sleeper behind.
 start=$(date +%s)
 out=$(run_probe "$tmp/stall" 1)
 elapsed=$(( $(date +%s) - start ))
 [ "$elapsed" -le 3 ]; check "stalled probes end within about 2 seconds (took ${elapsed}s)" $?
 grep -qx 'grok unreadable' <<<"$out"; check "stalled grok prints unreadable and the probe continues" $?
-grep -qx 'copilot unreadable' <<<"$out"; check "stalled copilot prints unreadable" $?
 ! pgrep -f 'sleep 317' >/dev/null 2>&1; check "no stray sleep left behind" $?
 
 echo "toolchain-probe: $pass passed, $fail failed"

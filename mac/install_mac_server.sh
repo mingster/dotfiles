@@ -276,7 +276,7 @@ if ! command -v agy >/dev/null 2>&1; then
   fi
 fi
 
-# Install and align all fleet agent CLIs (claude, grok, copilot, agy)
+# Install and align all fleet agent CLIs (claude, grok, agy)
 if [ "$dry" -eq 1 ]; then
   echo "would run: bash $DOTFILES/script/install-agent-clis.sh"
 else
@@ -425,7 +425,6 @@ Still by hand (sign-ins and macOS GUI permissions cannot be scripted):
   cursor-agent login
   agy               (sign in once)
   grok              (sign in once)
-  copilot           (sign in once)
 Complete the human GUI checklist in docs/agents/fleet-host-setup.md:
   macOS Privacy & Security (Local Network, Full Disk Access, Developer Tools),
   Remote Login / Screen Sharing, Orca pairing, heavy-gate calibration, and

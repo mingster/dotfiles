@@ -46,7 +46,7 @@ def lane(row, issues=None, labels=('size:M',)):
 
 class HappyPath(unittest.TestCase):
     def test_strong_cross_family_review_ships_with_no_verifier(self):
-        for model in ('gpt-6-luna', 'gemini-4-neon-high'):
+        for model in ('gemini-4-neon-high',):
             self.assertEqual(lane(pr(review=('Review: PASS', model))), 'size-m-backend', model)
 
     def test_claude_strong_reviewer_for_another_family_builder(self):
@@ -59,8 +59,8 @@ class HappyPath(unittest.TestCase):
         self.assertEqual(lane(pr(review=('Review: PASS', 'none'))), 'size-m-backend')
 
     def test_shared_helpers_agree(self):
-        row = pr(review=('Review: PASS', 'gpt-6-luna'))
-        self.assertTrue(fw.strong_cross_family_review('gpt-6-luna', row['body']))
+        row = pr(review=('Review: PASS', 'gemini-4-neon-high'))
+        self.assertTrue(fw.strong_cross_family_review('gemini-4-neon-high', row['body']))
         self.assertTrue(fw.size_m_backend_eligible([issue()], BACKEND))
 
 
@@ -68,15 +68,15 @@ class FailurePath(unittest.TestCase):
     def test_each_refused_path_keeps_the_verifier(self):
         for path in REFUSED_PATHS:
             self.assertFalse(fw.size_m_backend_path_ok(path), path)
-            self.assertEqual(lane(pr(paths=BACKEND + [path], review=('Review: PASS', 'gpt-6-luna'))), '', path)
+            self.assertEqual(lane(pr(paths=BACKEND + [path], review=('Review: PASS', 'gemini-4-neon-high'))), '', path)
 
     def test_renamed_from_a_refused_path_keeps_the_verifier(self):
-        row = pr(review=('Review: PASS', 'gpt-6-luna'))
+        row = pr(review=('Review: PASS', 'gemini-4-neon-high'))
         row['files'].append({'path': 'src/lib/charge.ts', 'previous_filename': 'src/lib/payments/charge.ts'})
         self.assertEqual(lane(row), '')
 
     def test_review_that_is_not_strong_keeps_the_verifier(self):
-        for model in ('sonnet', 'grok-4.7', 'gpt-5.6-luna', 'carried', 'gemini-4-neon'):
+        for model in ('sonnet', 'grok-4.7', 'gpt-6-luna', 'gpt-5.6-luna', 'carried', 'gemini-4-neon'):
             self.assertEqual(lane(pr(review=('Review: PASS', model))), '', model)
 
     def test_same_family_strong_review_keeps_the_verifier(self):
@@ -84,10 +84,10 @@ class FailurePath(unittest.TestCase):
             self.assertEqual(lane(pr(review=('Review: PASS', model))), '', model)
 
     def test_no_builder_line_keeps_the_verifier(self):
-        self.assertEqual(lane(pr(body='Closes #7\n', review=('Review: PASS', 'gpt-6-luna'))), '')
+        self.assertEqual(lane(pr(body='Closes #7\n', review=('Review: PASS', 'gemini-4-neon-high'))), '')
 
     def test_issue_labels_and_lines_keep_the_verifier(self):
-        row = pr(review=('Review: PASS', 'gpt-6-luna'))
+        row = pr(review=('Review: PASS', 'gemini-4-neon-high'))
         for labels in ((), ('size:M', 'design:review'), ('P2',)):
             self.assertEqual(lane(row, labels=labels), '', labels)
         sim = {7: issue(body='Simulator: yes\n')}
@@ -95,9 +95,9 @@ class FailurePath(unittest.TestCase):
         self.assertEqual(lane(row, issues={}), '')  # unreadable issue
 
     def test_no_closing_issue_or_large_file_list_keeps_the_verifier(self):
-        self.assertEqual(lane(pr(body='Builder: agent=claude model=opus\n', review=('Review: PASS', 'gpt-6-luna'))), '')
+        self.assertEqual(lane(pr(body='Builder: agent=claude model=opus\n', review=('Review: PASS', 'gemini-4-neon-high'))), '')
         many = ['src/lib/f%d.ts' % i for i in range(100)]
-        self.assertEqual(lane(pr(paths=many, review=('Review: PASS', 'gpt-6-luna'))), '')
+        self.assertEqual(lane(pr(paths=many, review=('Review: PASS', 'gemini-4-neon-high'))), '')
 
     def test_size_s_and_dotfiles_lanes_unchanged(self):
         self.assertEqual(lane(pr(), labels=('size:S',)), 'size-s')

@@ -159,7 +159,7 @@ class RepoPathMapping(unittest.TestCase):
 
 
 class ProviderHostFiltering(unittest.TestCase):
-    """#2374: worker-placement.py filters grok_hosts and copilot_hosts consistently with usage-gate.py."""
+    """#2374: worker-placement.py filters grok_hosts consistently with usage-gate.py."""
 
     def _run_pick(self, pull_data, agent=None, local_host='host-primary', loads=None):
         import json
@@ -194,19 +194,6 @@ class ProviderHostFiltering(unittest.TestCase):
             env = {'FLEET_PULL_CONFIG': str(pull), 'WORKER_PLACEMENT_COUNT_WORKERS': '0'}
             with mock.patch.dict(os.environ, env):
                 return wp.pick_host(cfg, None, agent=agent)
-
-    def test_copilot_only_places_on_copilot_hosts(self):
-        # host-a has lower load than host-b, but only host-b is in copilot_hosts.
-        res = self._run_pick({'copilot_hosts': ['Host-B']}, agent='copilot')
-        self.assertTrue(res.get('ok'), res)
-        self.assertEqual(res.get('host'), 'host-b')
-
-    def test_copilot_fails_closed_when_missing_empty_or_unmatched(self):
-        for pull in (None, {}, {'copilot_hosts': []}, {'copilot_hosts': ['other-host']}):
-            with self.subTest(pull=pull):
-                res = self._run_pick(pull, agent='copilot')
-                self.assertFalse(res.get('ok'), res)
-                self.assertIn('copilot_hosts', res.get('reason', ''))
 
     def test_grok_places_only_on_grok_hosts_and_refuses_explicit_empty_list(self):
         res = self._run_pick({'grok_hosts': ['Host-B']}, agent='grok')

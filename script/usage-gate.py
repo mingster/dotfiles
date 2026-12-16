@@ -30,13 +30,13 @@ pick --bounded (task-fit routing, owner 2026-12-05, #2372): a bounded fullstack-
 when a Grok slot is free on a grok_hosts host, then Claude, then Antigravity. --sensitive and Strong units ignore it.
 pick --tier strong (size:L) is Claude Fable, Opus, then Antigravity gemini-4-neon-high, and wins over --sensitive.
 pick --tier medium (size:M) is Claude Opus, then Sonnet; --sensitive wins over it.
-pick --no-ui (same): a qa-sdet or reviewer pick for a PR with no UI file takes Grok, then Copilot, first when
-their gates allow (owner 2026-12-13, #2539), then the rest of the verifier order. Other roles ignore it.
+pick --no-ui (same): a qa-sdet or reviewer pick for a PR with no UI file takes Grok first when its gate
+allows (owner 2026-12-13, #2539), then the rest of the verifier order. Other roles ignore it.
 The verifier of a PR (qa-sdet, reviewer) comes from VERIFIERS, one table of builder family to
 ordered verifier families (owner 2026-11-21, #1305; ADR 0003, qa-sdet only; owner 2026-11-28, #2051: the cold reviewer
-has the same order): a Claude builder gets Grok when a Grok slot is free, else Copilot (copilot.models;
-Grok before Copilot owner 2026-12-13, #2539), else Antigravity (#2439), else a different Claude model; an Antigravity builder
-gets Claude, then Grok only when Claude is blocked, then Copilot; a Grok builder gets Claude, then Copilot (owner 2026-12-02, #2300). A Grok verifier needs a free slot: under GROK_MAX_LIVE live grok workers, and the
+has the same order): a Claude builder gets Grok when a Grok slot is free, else Antigravity (#2439), else a
+different Claude model; an Antigravity builder gets Claude, then Grok only when Claude is blocked; a Grok builder
+gets Claude (owner 2026-12-02, #2300; #2640). A Grok verifier needs a free slot: under GROK_MAX_LIVE live grok workers, and the
 target host (pick --host, else any host) listed in grok_hosts of the fleet pull config when it has that key. A Grok reviewer runs on this host, so it needs the grok CLI on PATH (#2539). Usage left
 is not compared. Strong roles other than qa-sdet never select Grok.
 A Grok "402 usage balance exhausted" reply, fed to `exhausted --agent grok`, blocks Grok for 1 hour (#2224).
@@ -45,7 +45,7 @@ GROK_MAX_LIVE (2) live grok workers (Orca worker state).
 A "pauses" entry in the config (provider, until YYYY-MM-DD, reason) makes check and pick
 treat that provider as blocked until the date.
 family --agent A --model M prints the model family from the one map ship.sh and
-fleet-watch share. When qa-sdet is asked to avoid claude and Copilot, Grok and Antigravity are all
+fleet-watch share. When qa-sdet is asked to avoid claude and Grok and Antigravity are both
 blocked, pick returns a different Claude model with same_family_fallback. Any other builder
 family with every verifier blocked queues (exit 3).
 Claude has no daily cap (owner 2026-11-21): its headroom is the weekly percent left against the
@@ -104,15 +104,14 @@ GROK_WEEKLY_MAX_LINE = 100
 GROK_WEEKLY_COOLDOWN = 7 * 86400  # the screen names no reset time, so the block covers a full week
 # Verifier table (#1305, ADR 0003): builder family -> verifier families, first allowed one wins.
 # A family not listed is never a verifier for that builder.
-# "gpt" is only ever Copilot (#2237). A Claude builder takes Grok, then Copilot, and gemini last, which keeps
-# Antigravity quota for the coordinator (#2439, Grok before Copilot: owner 2026-12-13, #2539).
+# A Claude builder takes Grok, then gemini last, which keeps Antigravity quota for the coordinator (#2439).
 VERIFIERS = {
-    "claude": ("grok", "gpt", "gemini"),
-    "gemini": ("claude", "grok", "gpt"),
-    "grok": ("claude", "gpt"),
+    "claude": ("grok", "gemini"),
+    "gemini": ("claude", "grok"),
+    "grok": ("claude",),
 }
-# The cold reviewer (pr-review.sh) keeps its own table. Since 2026-11-28 (#2051) its Claude order matches VERIFIERS.
-REVIEWERS = {**VERIFIERS, "claude": ("grok", "gpt", "gemini")}
+# The cold reviewer (pr-review.sh) uses the same order since 2026-11-28 (#2051).
+REVIEWERS = VERIFIERS
 
 
 def load_config():
@@ -1290,137 +1289,12 @@ def grok_hosts():
     return {str(host).lower() for host in hosts} if isinstance(hosts, list) else None
 
 
-COPILOT_ROLES = ("reviewer", "qa-sdet")  # Copilot reviews and verifies, never builds (#2237)
-REVIEWER_STRONG_ROLE = "reviewer_strong"  # its preset chain names its own Copilot entry (#2533)
-COPILOT_BLOCK = os.environ.get("USAGE_GATE_COPILOT_BLOCK", STATE + "/copilot-blocked.json")
-# Copilot CLI text that means the account is out of credit or rate limited: blocks Copilot as a whole.
-COPILOT_EXHAUSTED_RE = re.compile(
-    r"out of (?:ai )?credits|no (?:ai )?credits (?:left|remaining)|insufficient (?:ai )?credits"
-    r"|credits? (?:balance )?(?:is |are )?(?:too low|exhausted|used up)"
-    r"|premium requests? (?:quota|limit)|quota (?:exceeded|exhausted)|monthly (?:quota|limit)"
-    r"|rate limit(?:ed)? exceeded|too many requests", re.I)
-# A model the login does not offer: blocks that one model.
-COPILOT_UNAVAILABLE_RE = re.compile(r'Model "[^"]+" is not available', re.I)
-
-
-def role_from_title(title):
-    """Same rules as role_from_title in lib/worker-role.sh: "#<issue>|<role>" or "<role> - <job>"."""
-    title = title or ""
-    if re.match(r"#[0-9]", title) and "|" in title:
-        role = title.split("|", 2)[1]
-    elif " - " in title:
-        role = title.split(" - ", 1)[0]
-    else:
-        return None
-    return role if re.fullmatch(r"[a-z][a-z0-9-]*", role) else None
+VERIFIER_ROLES = ("reviewer", "qa-sdet")
+REVIEWER_STRONG_ROLE = "reviewer_strong"
 
 
 def this_host():
     return socket.gethostname().split(".")[0].lower()
-
-
-def copilot_models():
-    """usage-gate.config.json copilot.models in order. Missing or malformed raises, so the gate fails closed."""
-    models = load_config()["copilot"]["models"]
-    if not isinstance(models, list) or not models or not all(isinstance(m, str) and m for m in models):
-        raise ValueError("copilot.models is not a list of model ids")
-    return models
-
-
-def copilot_blocks(path=None):
-    """{"until": epoch, "models": {model: epoch}}. A missing file is no block; a missing key, a time that is not
-    a finite number or one past what local() can show raises ValueError."""
-    path = path or COPILOT_BLOCK
-    try:
-        with open(path) as handle:
-            data = json.load(handle)
-    except FileNotFoundError:
-        return {"until": 0.0, "models": {}}
-
-    def epoch(value):
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-            raise ValueError(f"{path}: block time is not a finite number: {value!r}")
-        try:
-            local(value)
-        except (OverflowError, OSError, ValueError):
-            raise ValueError(f"{path}: block time is out of range: {value!r}") from None
-        return float(value)
-
-    if not isinstance(data, dict) or "until" not in data or not isinstance(data.get("models"), dict):
-        raise ValueError(f"{path}: block file is not {{until, models}}")
-    return {"until": epoch(data["until"]), "models": {str(m): epoch(v) for m, v in data["models"].items()}}
-
-
-def _copilot_refusal(role, hosts, model, now):
-    """Why Copilot may not start, or None. Each check fails closed."""
-    if not role:
-        return "copilot needs a role (--role or a #N|role --title)"
-    if role not in (*COPILOT_ROLES, REVIEWER_STRONG_ROLE):
-        return f"copilot runs only as reviewer, reviewer_strong or qa-sdet, not {role}"
-    path = fleet_pull_path()
-    try:
-        with open(path) as handle:
-            config = json.load(handle)
-    except (OSError, ValueError) as exc:
-        return f"fleet config unreadable: {path}: {exc}"
-    listed = config.get("copilot_hosts") if isinstance(config, dict) else None
-    if not isinstance(listed, list):
-        return f"copilot_hosts missing from {path}"
-    listed = {str(host).lower() for host in listed}
-    targets = [host.lower() for host in hosts] or [this_host()]
-    if not set(targets) & listed:
-        return f"host {', '.join(targets)} not in copilot_hosts"
-    models = copilot_models()
-    if model and model not in models:
-        return f"model {model} not in usage-gate.config.json copilot.models"
-    try:
-        data = copilot_blocks()
-    except (OSError, ValueError) as exc:
-        return f"copilot block file unreadable: {exc}"
-    until = max(data["until"], data["models"].get(model or models[0], 0.0))
-    if until > now:
-        return {"reason": "copilot blocked until " + local(until), "blocked_until": until, "blocked_until_local": local(until)}
-    return None
-
-
-def copilot_result(role, hosts=(), model=None, now=None):
-    """The one Copilot decision: allowed only for a reviewer role, on a copilot_hosts host, with no live block."""
-    result = {"provider": "copilot", "source": "copilot_hosts, copilot.models and " + COPILOT_BLOCK, "reading_age_min": 0}
-    try:
-        refusal = _copilot_refusal(role, list(hosts or ()), model, time.time() if now is None else now)
-    except Exception as exc:  # unknown means blocked
-        refusal = f"copilot gate error: {type(exc).__name__}: {exc}"
-    if refusal is None:
-        return {**result, "verdict": "allowed"}
-    if isinstance(refusal, dict):
-        return {**result, "verdict": "blocked", **refusal}
-    return {**result, "verdict": "blocked", "reason": refusal}
-
-
-def record_copilot_exhausted(text, model=None, now=None, path=None):
-    """Block Copilot (out of credit) or one model (not available) for EXHAUSTED_COOLDOWN. True when it recorded one."""
-    now = time.time() if now is None else now
-    path = path or COPILOT_BLOCK
-    if COPILOT_EXHAUSTED_RE.search(text or ""):
-        key = None
-    elif model and COPILOT_UNAVAILABLE_RE.search(text or ""):
-        key = model
-    else:
-        return False
-    try:
-        data = copilot_blocks(path)
-    except ValueError:
-        data = {"until": now + EXHAUSTED_COOLDOWN, "models": {}}  # a broken file may have held a block: keep one
-    if key is None:
-        data["until"] = now + EXHAUSTED_COOLDOWN
-    else:
-        data["models"][key] = now + EXHAUSTED_COOLDOWN
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w") as handle:
-        json.dump(data, handle)
-    os.replace(tmp, path)  # the gate never reads a half written file
-    return True
 
 
 def grok_verifier_row(row, hosts):
@@ -1728,7 +1602,7 @@ def is_failed(entry, failed):
 
 def cli_args(entry):
     """The model and effort flags the provider's own CLI takes (pr-review.sh): Claude takes --effort; Grok takes -m;
-    Copilot and Antigravity take --model, and an Antigravity effort lives in its model id."""
+    Antigravity takes --model, and its effort lives in its model id."""
     if entry["provider"] == "grok":
         return ["-m", entry["model"]]
     args = ["--model", entry["model"]]
@@ -1746,8 +1620,8 @@ def failed_pair(value):
 
 
 def _gated_model(entry):
-    """Antigravity and Copilot readings are per model; other providers share one pool."""
-    if entry["provider"] in ("antigravity", "copilot"):
+    """Antigravity readings are per model; other providers share one pool."""
+    if entry["provider"] == "antigravity":
         return entry["model"]
     return None
 
@@ -1770,22 +1644,15 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     verifiers = {"qa-sdet": VERIFIERS, "reviewer": REVIEWERS}.get(role, {}).get(avoid)
     sensitive = sensitive or role in (STRONG_TIER_ROLE, SENSITIVE_ROLE)
     bounded = bounded and builder and not sensitive
-    no_ui = no_ui and role in COPILOT_ROLES and not builder
+    no_ui = no_ui and role in VERIFIER_ROLES and not builder
     grok_last = role == "fullstack-dev" and not sensitive and not bounded
     if builder:
         chain = order_builder_chain(chain, sensitive=sensitive, bounded=bounded, grok_last=grok_last)
     elif role in ("qa-sdet", "reviewer") and not any(entry["provider"] == "grok" for entry in chain):
         chain = [*chain, grok_entry(chain)]
-    if role in COPILOT_ROLES and not builder:
-        try:
-            copilot = [{"provider": "copilot", "model": m} for m in copilot_models()]
-            if no_ui:  # a non-UI PR tries Grok, then Copilot, then the rest (owner 2026-12-13, #2539)
-                grok = [entry for entry in chain if entry["provider"] == "grok"]
-                chain = [*grok, *copilot, *(entry for entry in chain if entry["provider"] != "grok")]
-            else:
-                chain = [*chain, *copilot]
-        except Exception:
-            pass  # no configured models: copilot is never offered
+    if no_ui:  # a non-UI PR tries Grok first, then the rest (owner 2026-12-13, #2539)
+        chain = [*(entry for entry in chain if entry["provider"] == "grok"),
+                 *(entry for entry in chain if entry["provider"] != "grok")]
     chain = [entry for entry in chain
              if entry["provider"] != "cursor"
              and not (entry["provider"] == "grok" and role in STRONG_NO_GROK)]
@@ -1793,27 +1660,25 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     for entry in chain:
         key = (entry["provider"], _gated_model(entry))
         if key not in rows:
-            rows[key] = (copilot_result(role, hosts, key[1]) if entry["provider"] == "copilot"
-                         else run(entry["provider"], cap, ceiling, per_worker=per_worker, model=key[1], auto=auto,
-                              role=reported, **({"host": target} if target and entry["provider"] == "grok" else {}),
-                              **({"max_live": entry["max_per_host"]}
-                                 if entry["provider"] == "grok" and "max_per_host" in entry else {})))
+            rows[key] = run(entry["provider"], cap, ceiling, per_worker=per_worker, model=key[1], auto=auto,
+                            role=reported, **({"host": target} if target and entry["provider"] == "grok" else {}),
+                            **({"max_live": entry["max_per_host"]}
+                               if entry["provider"] == "grok" and "max_per_host" in entry else {}))
             if entry["provider"] == "grok" and (bounded or grok_last or (role == "qa-sdet" and (verifiers is not None or no_ui))):
                 rows[key] = grok_verifier_row(rows[key], hosts)
             elif entry["provider"] == "grok" and role in ("reviewer", REVIEWER_STRONG_ROLE) and not grok_cli_here():
                 rows[key] = {**rows[key], "verdict": "blocked", "reason": "no grok CLI on this host"}
     known = antigravity_models() if any(e["provider"] == "antigravity" for e in chain) else None
-    gated = [r for (p, _), r in rows.items() if p in READERS or p in ("grok", "copilot")]
+    gated = [r for (p, _), r in rows.items() if p in READERS or p == "grok"]
     fallback = all(r["verdict"] == "blocked" for r in gated)
     candidates, allowed = [], []
     now = time.time()
     for index, entry in enumerate(chain):
         row = rows[(entry["provider"], _gated_model(entry))]
         room, fraction = headroom(row)
-        eligible = (row["verdict"] == "allowed" if entry["provider"] in READERS or entry["provider"] in ("grok", "copilot")
+        eligible = (row["verdict"] == "allowed" if entry["provider"] in READERS or entry["provider"] == "grok"
                     else fallback)
-        excluded = ((family(entry) not in verifiers or (family(entry) == "gpt" and entry["provider"] != "copilot"))
-                    if verifiers is not None else avoid is not None and family(entry) == avoid)
+        excluded = (family(entry) not in verifiers if verifiers is not None else avoid is not None and family(entry) == avoid)
         excluded_provider = entry["provider"] == avoid_provider
         # --skip-model: a Claude model with no quota or refused is never picked; the entry stays listed, so the
         # same-family fallback still has a Claude reading when it was the chain's only Claude entry (#2499)
@@ -1834,7 +1699,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     chosen = None
     if verifiers is not None:
         if no_ui:
-            first = tuple(f for f in ("grok", "gpt") if f in verifiers)  # Grok, then Copilot (#2539); gpt is only ever Copilot
+            first = ("grok",) if "grok" in verifiers else ()  # Grok first (#2539)
             verifiers = (*first, *(f for f in verifiers if f not in first))
         allowed.sort(key=lambda pair: (verifiers.index(family(pair[1])), pair[0]))
     elif builder:
@@ -1871,8 +1736,7 @@ def main(argv=None):
     ap.add_argument("cmd", choices=["check", "show", "pick", "banner", "exhausted", "publish", "link", "family"])
     ap.add_argument("--agent")
     ap.add_argument("--host", action="append", default=[])
-    ap.add_argument("--title", help="check --provider copilot: the dispatch title, #N|role, when --role is not given")
-    ap.add_argument("--provider")
+    ap.add_argument("--provider", choices=["claude", "cursor", "antigravity", "grok"])
     ap.add_argument("--model", help="Antigravity model id (pool), or Cursor model checked against included usage")
     ap.add_argument("--role")
     ap.add_argument("--tier", choices=["strong", "medium"],
@@ -1882,13 +1746,13 @@ def main(argv=None):
     ap.add_argument("--bounded", action="store_true",
                     help="a bounded builder unit: Grok first when a slot is free on a grok_hosts host; ignored with --sensitive or --tier strong")
     ap.add_argument("--no-ui", action="store_true",
-                    help="a qa-sdet or reviewer pick for a PR with no UI file: Copilot first when its gate allows")
+                    help="a qa-sdet or reviewer pick for a PR with no UI file: Grok first when its gate allows")
     ap.add_argument("--avoid-family", choices=["claude", "gpt", "gemini", "composer", "grok"])
     ap.add_argument("--avoid-model", help="the builder's model: the same-family fallback never picks it")
     ap.add_argument("--skip-model", help="a Claude model with no quota or refused (fable, or a full id such as claude-fable-5-2): the pick never returns it and falls to the next entry")
     ap.add_argument("--failed", action="append", default=[], type=failed_pair, metavar="PROVIDER:MODEL",
                     help="pick: a pair that failed or timed out; skipped, repeatable, the rest of its family stays")
-    ap.add_argument("--avoid-provider", choices=["claude", "cursor", "antigravity", "grok", "copilot"])
+    ap.add_argument("--avoid-provider", choices=["claude", "cursor", "antigravity", "grok"])
     ap.add_argument("--cap", type=float, default=None,
                     help="daily pacing line; blocks automatic starts (--auto) only")
     ap.add_argument("--auto", action="store_true",
@@ -1914,15 +1778,6 @@ def main(argv=None):
         pool = record_quota_banner(sys.stdin.read())
         print(pool or "no quota banner found")
         return 0 if pool else 1
-    if a.cmd == "exhausted" and a.provider == "copilot":
-        # stdin: the copilot output. 0 recorded a block, 5 found no exhaustion, 2 anything else (pr-review.sh: blocked).
-        try:
-            blocked = record_copilot_exhausted(sys.stdin.read(), a.model)
-        except Exception as exc:
-            print(f"cannot record the copilot block: {type(exc).__name__}: {exc}", file=sys.stderr)
-            return 2
-        print("copilot" if blocked else "no exhaustion found")
-        return 0 if blocked else 5
     if a.cmd == "exhausted" and (a.agent == "grok" or (a.model or "").startswith("grok")):
         # stdin: the grok output. 0 blocked Grok (a week on the weekly limit screen, an hour on a 402 balance reply),
         # 1 found neither, 2 could not block.
@@ -1974,9 +1829,7 @@ def main(argv=None):
         names += list(NOT_GATED)
     out = []
     for name in names:
-        if name == "copilot":
-            out.append(copilot_result(a.role or role_from_title(a.title), a.host, a.model))
-        elif name == "antigravity" and a.cmd == "show":
+        if name == "antigravity" and a.cmd == "show":
             pools = READERS[name]() or {}
             running, points = running_reserve(name, a.reserve) if pools else (None, 0.0)
             out.extend(antigravity_result(pools, a.ceiling or ceiling_for(name, a.role), time.time(), pool=pool,

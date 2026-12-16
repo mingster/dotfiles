@@ -528,15 +528,14 @@ issue_comments_set
 printf 'Review: PASS\n' > "$tmp/answer"
 echo '{"labels":[{"name":"size:M"},{"name":"P2"}],"body":"## Task\nParse it.\n"}' > "$tmp/issue-json"
 printf 'src/lib/parse.ts\nsrc/lib/parse.test.ts\n' > "$tmp/files"
-# A Claude build: the gate offers a Strong Copilot model of another family, which qualifies.
-printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=opus\n' > "$tmp/pr-body"
-printf '#!/usr/bin/env bash\necho "$*" > "$FAKE/copilot-args"\ncat "$FAKE/answer"\n' > "$tmp/copilot"; chmod +x "$tmp/copilot"
-FAKE_GATE_AGENT=copilot FAKE_GATE_MODEL=gpt-6-luna run
-grep -qE "^Review: PASS head=$sha model=gpt-6-luna( patch=[^ ]+)?\$" "$tmp/posted" || fail "a Claude size:M backend build gets the Strong gpt-6-luna reviewer"
+# An Antigravity build: the gate offers Strong Claude Fable, another family, which qualifies.
+printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=antigravity model=gemini-4-neon-high\n' > "$tmp/pr-body"
+FAKE_GATE_AGENT=claude FAKE_GATE_MODEL=fable run
+grep -qE "^Review: PASS head=$sha model=fable( patch=[^ ]+)?\$" "$tmp/posted" || fail "an Antigravity size:M backend build gets the Strong fable reviewer"
 sed -n 1p "$tmp/gate-log" | grep -q -- '--avoid-provider grok' || fail "a size:M backend PR skips the Grok reviewer"
 grep -q 'keeps its qa verifier' "$tmp/run-err" && fail "a Strong cross-family pick is not reported as keeping the qa verifier"
-FAKE_GATE_AGENT=copilot FAKE_GATE_MODEL=gpt-5.6-luna run
-grep -q 'reviewer copilot/gpt-5.6-luna is not a Strong reviewer' "$tmp/run-err" || fail "an older Copilot model is reported as keeping the qa verifier"
+FAKE_GATE_AGENT=claude FAKE_GATE_MODEL=sonnet run
+grep -q 'reviewer claude/sonnet is not a Strong reviewer' "$tmp/run-err" || fail "a non-Strong model is reported as keeping the qa verifier"
 # Only the same-family Claude fallback has room: it reviews on the Strong model and says the PR keeps its qa verifier.
 rm -f "$tmp/pr-body"
 run
@@ -550,17 +549,17 @@ FAKE_PATCH_ID=same run
 grep -q 'model=carried' "$tmp/posted" && fail "a size:M backend PR never carries a PASS (model=carried is not Strong)"
 grep -qE "^Review: PASS head=$sha model=fable" "$tmp/posted" || fail "a size:M backend PR is reviewed again at the new head"
 # A non-Strong (or same-family Strong) PASS already at this head does not settle it: the Strong cross-family review runs.
-printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=opus\n' > "$tmp/pr-body"
-for prior in sonnet haiku fable; do
+printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=antigravity model=gemini-4-neon-high\n' > "$tmp/pr-body"
+for prior in sonnet haiku gemini-4-neon-high; do
   issue_comments_set "Review: PASS head=$sha model=$prior patch=same"
-  FAKE_GATE_AGENT=copilot FAKE_GATE_MODEL=gpt-6-luna run
-  grep -qE "^Review: PASS head=$sha model=gpt-6-luna( patch=[^ ]+)?\$" "$tmp/posted" \
+  FAKE_GATE_AGENT=claude FAKE_GATE_MODEL=fable run
+  grep -qE "^Review: PASS head=$sha model=fable( patch=[^ ]+)?\$" "$tmp/posted" \
     || fail "a size:M backend head with only a model=$prior PASS gets the Strong cross-family review"
 done
 # A Strong cross-family PASS, a FAIL, or a qa Verdict at this head still settles it.
-for prior in "Review: PASS head=$sha model=gpt-6-luna" "Review: FAIL head=$sha model=sonnet" "Verdict: PASS head=$sha model=gpt-6-luna"; do
+for prior in "Review: PASS head=$sha model=fable" "Review: FAIL head=$sha model=sonnet" "Verdict: PASS head=$sha model=fable"; do
   issue_comments_set "$prior"
-  FAKE_GATE_AGENT=copilot FAKE_GATE_MODEL=gpt-6-luna run
+  FAKE_GATE_AGENT=claude FAKE_GATE_MODEL=fable run
   [ ! -f "$tmp/posted" ] || fail "a size:M backend head with '$prior' is already reviewed"
 done
 # Off the lane (a UI path), any PASS at this head still settles it.
@@ -654,7 +653,7 @@ done
 
 # The real gate with fake readings: --failed claude:fable steps reviewer_strong to Opus
 mkdir -p "$tmp/real-state" "$tmp/real-bin"
-for cli in agy grok orca security curl copilot; do printf '#!/bin/sh\nexit 1\n' > "$tmp/real-bin/$cli"; chmod +x "$tmp/real-bin/$cli"; done
+for cli in agy grok orca security curl; do printf '#!/bin/sh\nexit 1\n' > "$tmp/real-bin/$cli"; chmod +x "$tmp/real-bin/$cli"; done
 now=$(date +%s)
 printf '{"seven_day":{"used_percentage":10,"resets_at":%s},"_written_at":%s}' "$((now + 86400))" "$now" > "$tmp/real-state/claude-rate-limits.json"
 py=$(python3 -c 'import sys; print(sys.executable)')

@@ -22,8 +22,6 @@
 # A closed, merged, or fork PR is refused. A branch already checked out by a live worker is refused, and the refusal names that worker.
 # --title must be "#<issue>|<role>" (for example "#123|qa-sdet"; a verifier uses its PR number), else exit 2.
 # After start the title is also set on the worker terminal and pane.
-# An --agent copilot start first adds its worktree path to trustedFolders in ~/.copilot/config.json on the execution host (copilot-trust.sh, #2279),
-# then presses Enter when the brief sits unsent as "[Paste #N - M lines]" and prints one "copilot-submit:" result line on stderr (submit_copilot_paste, #2299).
 # For a builder title ("#<issue>|<role>") without --route-override, worker-startup.sh is the single caller of
 # usage-gate.py pick and runs it once after placement with --host <placed host> and forwarded task-fit flags
 # (--bounded, --no-ui, --sensitive, --avoid-family, --avoid-provider, --tier; #2374). Omitting --agent/--model lets
@@ -67,8 +65,6 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/lib/automation-path.sh"
 # shellcheck source=lib/board-status.sh
 . "$here/lib/board-status.sh"
-# shellcheck source=lib/copilot-screen.sh
-. "$here/lib/copilot-screen.sh"
 # shellcheck source=lib/worker-role.sh
 . "$here/lib/worker-role.sh"
 # shellcheck source=lib/node-modules-store.sh
@@ -114,16 +110,15 @@ this_host_name() {
 
 need_cmd() { command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"; }
 
-# The usage gate check for one start. Copilot also needs the role (from the title) and the host it runs on (#2237).
+# The usage gate check for one start.
 is_other_host() { # <environment>: true when it names a host other than this one (case is kept, only the match ignores it)
   [ -n "$1" ] && [ "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" != "$(this_host_name)" ]
 }
 
 usage_gate_check() { # <agent> <model> <title> <environment, empty for this host>
   local extra=()
-  [ "$1" != copilot ] || extra=(--host "${4:-$(this_host_name)}" --title "$3")
   # A start with --on naming another host is gated on that host's workers, not this one's (#2136).
-  [ "$1" = copilot ] || ! is_other_host "${4:-}" || extra=(--host "$4")
+  ! is_other_host "${4:-}" || extra=(--host "$4")
   "$python3" "${USAGE_GATE_CLI:-$here/usage-gate.py}" check --provider "$1" ${2:+--model "$2"} ${extra[@]+"${extra[@]}"} >&2
 }
 
@@ -1054,47 +1049,6 @@ surface_antigravity_screen() { # <agent> <worker-start json> [environment] [nost
   "$python3" "$here/agy-signin.py" match <<<"$screen" || { resend_agy_brief "$start_json" "$handle" "$screen" "$env"; return 0; }
   [ "$nostop" = nostop ] || agy_stop_dispatch "$dispatch" "$env"
   return "$AGY_SIGNIN_EXIT"
-}
-
-# Copilot shows a pasted brief as "[Paste #N - M lines]" in its input box and waits for Enter (#2299). Poll the screen,
-# classify each read with copilot_screen_state (lib/copilot-screen.sh) and act on the state: pending gets Enter (twice at most
-# across the call), working ends the poll, trust and question are never answered, and a failed read or send is never counted
-# as success. Ends with one "copilot-submit:" line on stderr; the return code is 0 only for running and submitted.
-copilot_submit_result() { # <result> <handle> <detail>
-  printf 'copilot-submit: %s terminal=%s%s\n' "$1" "${2:--}" "$3" >&2
-}
-
-submit_copilot_paste() { # <agent> <worker-start json> [environment]
-  local agent=$1 start_json=$2 env=${3:-} handle screen state i sent=0 tried=0 reads_ok=0
-  [ "$agent" = copilot ] || return 0
-  handle=$(jq -r '.result.terminal | if type == "object" then (.handle // .id // empty) else (. // empty) end' <<<"$start_json" 2>/dev/null || true)
-  if [ -z "$handle" ]; then
-    copilot_submit_result unreadable - '; press Enter if the brief sits unsent'
-    return 1
-  fi
-  for ((i = 0; i < ${WORKER_STARTUP_COPILOT_POLLS:-6}; i++)); do
-    sleep "${WORKER_STARTUP_COPILOT_WAIT:-5}"
-    screen=$("$orca" terminal read --terminal "$handle" --screen --json ${env:+--environment "$env"} 2>/dev/null) || screen=
-    state=$(copilot_screen_state "$screen")
-    [ "$state" = read-failed ] || reads_ok=1
-    case "$state" in
-      trust) copilot_submit_result trust "$handle" '; not answered (#2279)'; return 1 ;;
-      question) copilot_submit_result question "$handle" '; not answered'; return 1 ;;
-      working)
-        if [ "$sent" -gt 0 ]; then copilot_submit_result submitted "$handle" " enters=$sent"; else copilot_submit_result running "$handle" ''; fi
-        return 0 ;;
-      pending)
-        if [ "$sent" -ge 2 ]; then copilot_submit_result stuck "$handle" ' enters=2; press Enter in the worker'; return 1; fi
-        tried=1
-        if "$orca" terminal send --terminal "$handle" --enter ${env:+--environment "$env"} >/dev/null 2>&1; then sent=$((sent + 1)); fi ;;
-    esac
-  done
-  if [ "$reads_ok" -eq 0 ]; then copilot_submit_result unreadable "$handle" '; press Enter if the brief sits unsent'
-  elif [ "$sent" -gt 0 ]; then copilot_submit_result unconfirmed "$handle" " enters=$sent; check the worker"
-  elif [ "$tried" -eq 1 ]; then copilot_submit_result send-failed "$handle" '; Enter could not be sent, press it in the worker'
-  else copilot_submit_result unknown "$handle" '; no paste and no work seen'
-  fi
-  return 1
 }
 
 agy_stop_dispatch() { # <dispatch> [environment]
@@ -2312,7 +2266,7 @@ run_mode() {
       --worktree "$worktree_sel" --agent "$agent" --from "$from" ${model:+--model "$model"} || exit $?
     local agy_ec=0
     surface_antigravity_screen "$agent" "$start_out" || agy_ec=$?
-    [ "$agy_ec" -ne 0 ] || { submit_copilot_paste "$agent" "$start_out" || true; return 0; }
+    [ "$agy_ec" -ne 0 ] || return 0
     [ "$agy_ec" -eq "$AGY_SIGNIN_EXIT" ] || exit "$agy_ec"
     # A --retry-of start has no brief or title, so it is never a verifier here and always swaps.
     WORKER_STARTUP_AGY_SIGNIN= agy_host_rule after "$(agy_host_label '')" '' '' || true
@@ -2594,22 +2548,7 @@ run_mode() {
   grok_trust_worktree() { # <worktree path>: Grok blocks on its folder-trust question in a new worktree (#1312)
     bash "$here/grok-trust.sh" "$1" >&2
   }
-  remote_copilot_trust() { # <remote worktree path>: the same trust, written by the remote copy of copilot-trust.sh (#2279)
-    local term_json term_handle read_json rc="" tries=0
-    term_json=$("$orca" terminal create --environment "$environment" --worktree "path:$1" --json \
-      --command "bash \"\$HOME/dotfiles/script/copilot-trust.sh\" $(printf '%q' "$1") >/dev/null; echo TRUST_RC=\$?") || return 1
-    term_handle=$(printf '%s' "$term_json" | jq -r '.result.terminal.handle // empty')
-    [ -n "$term_handle" ] || return 1
-    while [ "$tries" -lt "${WORKER_STARTUP_GIT_ONLY_TRIES:-60}" ]; do
-      read_json=$("$orca" terminal read --environment "$environment" --terminal "$term_handle" --json 2>/dev/null) || read_json=""
-      rc=$(printf '%s' "$read_json" | jq -r '[.result.terminal.tail[]? | capture("^TRUST_RC=(?<rc>[0-9]+)$").rc] | first // empty' 2>/dev/null)
-      [ -z "$rc" ] || break
-      tries=$((tries + 1))
-      sleep 2
-    done
-    "$orca" terminal close --environment "$environment" --terminal "$term_handle" --json >/dev/null 2>&1 || true
-    [ "$rc" = 0 ]
-  }
+
   # A failed start removes the worktree this run created, so a retry does not leave a -2, -3 copy behind.
   start_failed() { # <exit code> [last stderr line]
     local ec=$1 last=${2:-} rm_args
@@ -2707,14 +2646,6 @@ run_mode() {
     if [ "$agent" = grok ] && [ -z "$environment" ]; then
       grok_trust_worktree "$wt" || { echo "worker-startup: could not pre-trust $wt for grok (#1312)" >&2; start_failed 1; }
     fi
-    if [ "$agent" = copilot ]; then
-      # Copilot stops at its folder-trust question in a new worktree and agents never answer it (#2279).
-      if [ -n "$environment" ]; then
-        remote_copilot_trust "$wt" || { echo "worker-startup: could not pre-trust $wt for copilot on $environment (#2279)" >&2; start_failed 1; }
-      else
-        bash "$here/copilot-trust.sh" "$wt" >&2 || { echo "worker-startup: could not pre-trust $wt for copilot (#2279)" >&2; start_failed 1; }
-      fi
-    fi
     if [ -n "$environment" ]; then
       start_with_startup_retry bash "$here/start-remote-worker.sh" --run "$run" --spec "$brief" --agent "$agent" --model "$model" ${pick_flags[@]+"${pick_flags[@]}"} \
         --on "$environment" --worktree "path:$wt" --task-title "$title" --from "$from" --json || { ec=$?; started_despite_failure "$ec" || start_failed "$ec"; }
@@ -2727,7 +2658,7 @@ run_mode() {
   claim_issue "$spec" "$title" "${claim_repo_sel:-$repo}" "$wt"
   install_start_error_wrapper
   start_agent_worker
-  release_startup_lock # Orca returned the dispatch: later steps (agy screen, copilot paste) may wait, and refuse_live_duplicate now sees this worker
+  release_startup_lock # Orca returned the dispatch: later steps (agy screen) may wait, and refuse_live_duplicate now sees this worker
   local agy_ec=0 rule_ec=0
   surface_antigravity_screen "$agent" "$start_out" "$environment" nostop || agy_ec=$?
   if [ "$agy_ec" -eq "$AGY_SIGNIN_EXIT" ]; then
@@ -2745,7 +2676,6 @@ run_mode() {
     release_claim
     exit "$agy_ec"
   fi
-  submit_copilot_paste "$agent" "$start_out" "$environment" || true # the copilot-submit: stderr line is the result; the worker stays started
   apply_terminal_title "$title" "$start_out" "$environment"
   # Only a worktree this start created: a reused one may hold terminals that are not ours.
   [ "$created_wt" != 1 ] || close_extra_terminals "$start_out" "$wt" "$environment"

@@ -1,8 +1,0 @@
-{
-  "banner": "never",
-  "autoUpdate": false,
-  "beep": false,
-  "notifications": false,
-  "model": "gpt-6-luna",
-  "autoTier": "intelligence"
-}

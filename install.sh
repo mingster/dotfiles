@@ -135,7 +135,6 @@ bash "$DOTFILES_ROOT/script/setup-vscode.sh"
 bash "$DOTFILES_ROOT/script/setup-antigravity.sh"
 bash "$DOTFILES_ROOT/script/setup-zed.sh"
 bash "$DOTFILES_ROOT/script/setup-grok.sh"
-bash "$DOTFILES_ROOT/script/setup-copilot.sh"
 
 case "$OSTYPE" in
   darwin*)

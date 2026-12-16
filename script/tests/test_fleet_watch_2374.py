@@ -1,5 +1,5 @@
 """#2374: fleet-watch stops pre-picking builder providers, passes task-fit flags, survives a busy Grok slot,
-and never loops on a refused Copilot or Grok start."""
+and never loops on a refused Grok start."""
 import importlib.util
 import json
 import os
@@ -265,8 +265,8 @@ class SpillAndBusyGrokSlot(unittest.TestCase):
         self.assertEqual([cmd[cmd.index('--title') + 1] for cmd in starts], ['#1|fullstack-dev-small', '#2|fullstack-dev'])
 
 
-class RefusedCopilotAndGrokNeverLoop(unittest.TestCase):
-    """Acceptance #5: a refused Copilot start never loops on Copilot or Grok on the next pass."""
+class RefusedGrokNeverLoops(unittest.TestCase):
+    """Acceptance #5: a refused Grok start never loops on Grok on the next pass (Copilot retired, #2640)."""
 
     def setUp(self):
         fleet_watch_test_env.guard_gh_writes(self)
@@ -298,23 +298,19 @@ class RefusedCopilotAndGrokNeverLoop(unittest.TestCase):
             'statusCheckRollup': [{'__typename': 'CheckRun', 'name': 'checks', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}],
         }
 
-    def test_refused_copilot_verifier_never_loops_on_copilot_or_grok(self):
+    def test_refused_grok_verifier_never_loops_on_grok(self):
         state = {}
         pr = self._non_ui_pr()
         cfg = self._babysit_cfg()
 
         def pick_sim(role, avoid_family=None, avoid_provider=None, no_ui=False):
-            # Antigravity blocked; Copilot, Grok, and Claude have quota.
+            # Antigravity blocked; Grok and Claude have quota.
             cands = [
-                {'provider': 'copilot', 'model': 'gpt-6-luna', 'verdict': 'allowed',
-                 'eligible': avoid_provider != 'copilot', 'excluded_provider': avoid_provider == 'copilot'},
                 {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'verdict': 'blocked', 'eligible': False},
                 {'provider': 'grok', 'model': 'grok-4.7', 'verdict': 'allowed',
                  'eligible': avoid_provider != 'grok', 'excluded_provider': avoid_provider == 'grok'},
                 {'provider': 'claude', 'model': 'opus', 'verdict': 'allowed', 'eligible': False, 'excluded_family': True},
             ]
-            if not no_ui:
-                cands = [cands[1], cands[2], cands[0], cands[3]]
             selected = next((c for c in cands if c.get('eligible')), None)
             return {'role': role, 'selected': selected, 'candidates': cands}
 
@@ -336,29 +332,23 @@ class RefusedCopilotAndGrokNeverLoop(unittest.TestCase):
             pass_agents.append(agent)
             return started
 
-        # Pass 1: non-UI PR starts Copilot, refused with exit 3.
-        run_pass(3)
-        self.assertEqual(pass_agents[-1], 'copilot')
-
-        # Pass 2: Copilot is remembered as refused -> moves to Grok (NEVER Copilot again). Grok also refused.
+        # Pass 1: non-UI PR starts Grok, refused with exit 3.
         run_pass(3)
         self.assertEqual(pass_agents[-1], 'grok')
 
-        # Pass 3: BOTH Copilot and Grok were refused -> falls back to same-family Claude fable, NEVER Copilot or Grok!
-        started3 = run_pass(0)
+        # Pass 2: Grok was refused -> falls back to same-family Claude fable, never Grok again.
+        started2 = run_pass(0)
         self.assertEqual(pass_agents[-1], 'claude')
-        self.assertEqual(started3[0][started3[0].index('--model') + 1], 'fable')
+        self.assertEqual(started2[0][started2[0].index('--model') + 1], 'fable')
 
-    def test_refused_copilot_or_grok_issue_start_never_loops_on_same_provider(self):
-        """Non-builder issue (role:qa) whose Copilot or Grok start is refused moves off that provider next pass."""
+    def test_refused_grok_issue_start_never_loops_on_grok(self):
+        """Non-builder issue (role:qa) whose Grok start is refused moves off Grok next pass."""
         state = {'issue_scan_backlog_sweep_at': NOW}
         cfg = scan_config(str(self.root))
         issue = ready_issue(88, ('ready-for-agent', 'role:qa'), title='Verify release')
 
         def pick_sim(role, tier=None, avoid_provider=None):
             cands = [
-                {'provider': 'copilot', 'model': 'gpt-6-luna', 'verdict': 'allowed',
-                 'eligible': avoid_provider != 'copilot'},
                 {'provider': 'grok', 'model': 'grok-4.7', 'verdict': 'allowed',
                  'eligible': avoid_provider != 'grok'},
                 {'provider': 'claude', 'model': 'opus', 'verdict': 'allowed', 'eligible': True},
@@ -382,11 +372,9 @@ class RefusedCopilotAndGrokNeverLoop(unittest.TestCase):
                 )
             return starts[0][starts[0].index('--agent') + 1] if starts else None
 
-        # Pass 1: Copilot refused -> exit 3.
-        self.assertEqual(run_once(3), 'copilot')
-        # Pass 2: moves off Copilot to Grok (never starts Copilot again); Grok also refused -> exit 3.
+        # Pass 1: Grok refused -> exit 3.
         self.assertEqual(run_once(3), 'grok')
-        # Pass 3: moves off BOTH Copilot and Grok to Claude -> succeeds!
+        # Pass 2: moves off Grok to Claude -> succeeds.
         self.assertEqual(run_once(0), 'claude')
 
     def test_refused_grok_builder_start_passes_avoid_provider_grok_on_next_pass(self):

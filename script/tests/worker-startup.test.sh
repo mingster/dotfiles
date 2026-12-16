@@ -534,20 +534,21 @@ pair=$(pr_review_gates_worker_agent_model ctx_9495d9c62de4) || true
 grep -qE '^1'$'\t''[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z'$'\t\t''fullstack-dev$' "$TEAM_AUDIT_DISPATCHES" && [ "$(head -1 "$TEAM_AUDIT_DISPATCHES")" = $'issue\tdispatched_at\trepo\trole' ] \
   && ok || bad "claude --run appends issue<TAB>dispatched_at<TAB>repo<TAB>role to the dispatch log ($(cat "$TEAM_AUDIT_DISPATCHES" 2>&1))"
 
-# #2299: a fresh copilot start (no --retry-of) reaches submit_copilot_paste and prints one copilot-submit: line.
-printf '{"hosts":[],"copilot_hosts":["host-primary"],"repos":["%s"]}\n' "$clean" >"$tmp/fleet-copilot.json"
+# #2640: Copilot is retired. The real usage gate (real python, not the check stub) refuses an --agent copilot start before Orca worker-start.
+printf '{"hosts":[],"repos":["%s"]}\n' "$clean" >"$tmp/fleet-copilot.json"
 set +e
 env -u BASH_ENV \
   PATH="$run_path" ORCA_CLI_COMMAND="$orca_stub" ORCA_STUB_LOG="$tmp/orca-copilot-fresh.log" \
-  FLEET_PULL_CONFIG="$tmp/fleet-copilot.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
-  WORKER_STARTUP_STATE="$launch_state" WORKER_STARTUP_COPILOT_WAIT=0 WORKER_STARTUP_COPILOT_POLLS=1 \
+  FLEET_PULL_CONFIG="$tmp/fleet-copilot.json" PYTHON="$python3_real" USAGE_GATE_CLI="$here/../usage-gate.py" \
+  WORKER_STARTUP_STATE="$launch_state" \
   bash --noprofile --norc "$script" --run run_x --spec "$spec_file" --title "#1|qa-sdet" --agent copilot --model gpt-6-luna \
   --from term_coord --name n1 --repo "path:$clean" 2>"$tmp/copilot-fresh.err"
 ec=$?
 set -e
-[ "$ec" = 0 ] && ok || bad "fresh copilot start exits 0 ($ec) $(tail -3 "$tmp/copilot-fresh.err")"
-[ "$(grep -c '^copilot-submit:' "$tmp/copilot-fresh.err")" = 1 ] && grep -q '^copilot-submit: running terminal=term_' "$tmp/copilot-fresh.err" \
-  && ok || bad "fresh copilot start prints one copilot-submit: running line ($(grep copilot-submit "$tmp/copilot-fresh.err"))"
+[ "$ec" = 3 ] && grep -q 'refused by the usage gate' "$tmp/copilot-fresh.err" \
+  && ok || bad "a copilot start is refused by the usage gate ($ec) $(tail -3 "$tmp/copilot-fresh.err")"
+! grep -q 'orchestration worker-start' "$tmp/orca-copilot-fresh.log" 2>/dev/null \
+  && ok || bad "a copilot start never reaches worker-start ($(cat "$tmp/orca-copilot-fresh.log"))"
 
 # Dispatch log scoping: owner/repo from the Refs line, and no blank row when no issue number parses
 dispatch_run() { # <spec_file> [repo selector]
