@@ -5,6 +5,7 @@
 # Read only: it never writes into a project, and never runs agent-team.sh project or sync (full adoption).
 # Never merges, deploys, runs secrets-*, fleet-pull, or production hooks unattended.
 # Never edits role or team agent files; skill-impact output is report-only under docs/agents/drafts/.
+# Project dependencies (bun outdated, bun audit) are report-only too: check-deps-weekly.sh adds lines to the summary.
 # Brew and agent CLIs are report-only in the stdout summary (no brew upgrade here).
 #
 # Usage: ~/dotfiles/script/weekly-update.sh [--dry-run]
@@ -24,7 +25,7 @@ DOTFILES=$(cd "$DOTFILES" && pwd -P)
 DRY=0
 case "${1:-}" in
   --dry-run) DRY=1 ;;
-  -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
   "") ;;
   *) echo "weekly-update: unknown flag $1" >&2; exit 2 ;;
 esac
@@ -142,6 +143,18 @@ project_gates() {
   [ "$DRY" -eq 1 ] && return 0
   [ ${#PROJECTS[@]} -eq 0 ] && return 0
   "$DOTFILES/script/agent-team.sh" check "${PROJECTS[@]}"
+}
+
+# Report only. With no configured project the helper falls back to the repos Orca has registered.
+check_deps() {
+  local helper="$DOTFILES/script/check-deps-weekly.sh" args=()
+  if [ ! -f "$helper" ]; then
+    echo "deps: skipped (check-deps-weekly.sh missing)"
+    return 0
+  fi
+  [ "$DRY" -eq 1 ] && args+=(--dry-run)
+  [ ${#PROJECTS[@]} -gt 0 ] && args+=("${PROJECTS[@]}")
+  bash "$helper" ${args[@]+"${args[@]}"} || echo "deps: CHECK FAILED (check-deps-weekly.sh exit $?)"
 }
 
 default_tests() {
@@ -449,6 +462,7 @@ if [ "$DRY" -eq 1 ]; then
     print_planned "${PR_ID[$local_i]}" "${PR_TITLE[$local_i]}"
     local_i=$((local_i + 1))
   done
+  check_deps
   exit 0
 fi
 
@@ -468,6 +482,10 @@ if [ ${#TOOLCHAIN_SUMMARY_LINES[@]} -gt 0 ]; then
     SUMMARY+=("$line")
   done
 fi
+
+while IFS= read -r line; do
+  SUMMARY+=("$line")
+done < <(check_deps)
 
 echo "weekly-update: summary"
 for line in "${SUMMARY[@]}"; do
