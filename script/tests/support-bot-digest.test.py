@@ -1,4 +1,5 @@
 """#2630: the support bot digest, edit ledger and bug fixed notice, mostly their refusals."""
+import fcntl
 import importlib.util
 import json
 import re
@@ -311,6 +312,47 @@ class Cli(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (2, ''))
         self.assertEqual(self.edits.read_bytes(), before)
         self.assertEqual(self.record(edit('2', level='draft_only')).returncode, 0)
+
+    def test_writers_at_the_same_time_lose_no_record(self):
+        command = [sys.executable, str(SCRIPT), 'record-edit', '--edits', str(self.edits)]
+        writers = [subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                   for _ in range(8)]
+        for number, writer in enumerate(writers):
+            writer.stdin.write(json.dumps(edit(str(number), level='draft_only')))
+            writer.stdin.close()
+        answers = []
+        for writer in writers:
+            with writer:
+                answers.append(json.loads(writer.stdout.read()))
+            self.assertEqual(writer.returncode, 0)
+        rows = bot.parse_ledger(self.edits.read_text(), bot.edit_row)
+        self.assertEqual({row['ticket_id'] for row in rows}, {str(n) for n in range(8)})
+        # Each writer saw every row before its own, so the read and the write are one step.
+        self.assertEqual(sorted(a['weeks'][0]['tickets'] for a in answers), list(range(1, 9)))
+
+    def test_rollback_keeps_the_record_of_a_second_writer(self):
+        self.record(edit('1', level='draft_only'))
+        other = (json.dumps(edit('2')) + '\n').encode()
+        limit = self.edits.stat().st_size + len(other) + 20
+        with open(self.edits, 'ab', buffering=0) as second:
+            fcntl.flock(second, fcntl.LOCK_EX)
+            first = subprocess.Popen(
+                [sys.executable, '-B', str(SCRIPT), 'record-edit', '--edits', str(self.edits)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit)))
+            self.addCleanup(first.kill)
+            first.stdin.write(json.dumps(edit('3', level='draft_only')))
+            first.stdin.flush()
+            first.stdin.close()
+            first.stdin = None
+            with self.assertRaises(subprocess.TimeoutExpired, msg='record-edit did not wait for the lock'):
+                first.wait(timeout=1)
+            second.write(other)
+        output, error = first.communicate(timeout=30)
+        self.assertEqual((first.returncode, output), (2, ''))
+        self.assertIn('cut short', error)
+        rows = bot.parse_ledger(self.edits.read_text(), bot.edit_row)
+        self.assertEqual([row['ticket_id'] for row in rows], ['1', '2'])
 
     def test_digest_refuses_a_missing_or_damaged_ledger(self):
         self.edits.write_text('')

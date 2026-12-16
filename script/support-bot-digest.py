@@ -13,6 +13,7 @@ Fields and examples: docs/agents/support-bot-core.md.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import importlib.util
 import json
 import os
@@ -325,22 +326,36 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, default=datetime.isoformat)
 
 
-def _append(path, row):
+def _record(path, row, level):
+    """Add one row and answer from the ledger as it then stands.
+
+    One exclusive lock covers the read, the write and the rollback, so a failed write can only ever take back its
+    own bytes, never a row another process saved. Closing the file releases the lock, also after a crash.
+    """
     line = (_json(row) + '\n').encode('utf-8')
-    with open(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), 'ab', buffering=0) as ledger:
+    with open(os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600), 'a+b', buffering=0) as ledger:
+        fcntl.flock(ledger, fcntl.LOCK_EX)
         # Owner only, also for a file that was already there: a draft can hold a customer's details.
         os.fchmod(ledger.fileno(), 0o600)
-        size = os.fstat(ledger.fileno()).st_size
+        ledger.seek(0)
+        stored = ledger.read()
+        if stored and not stored.endswith(b'\n'):
+            raise ValueError('the last ledger line is cut off')
+        result = record_edit(parse_ledger(stored.decode('utf-8'), edit_row), row, level)
         try:
             if ledger.write(line) != len(line):
                 raise OSError('the ledger write was cut short, so nothing was recorded')
         except OSError:
-            ledger.truncate(size)
+            ledger.truncate(len(stored))
             raise
+    return result
 
 
 def _read(path):
-    return Path(path).read_text(encoding='utf-8')
+    with open(path, 'rb') as ledger:
+        # Waits for a record-edit in progress, so a digest never sees half a line.
+        fcntl.flock(ledger, fcntl.LOCK_SH)
+        return ledger.read().decode('utf-8')
 
 
 def run(args, payload):
@@ -351,12 +366,7 @@ def run(args, payload):
                       **payload)
     level = policy._one_of('level', payload.pop('level'), policy.LEVELS)
     row = edit_row(**payload)
-    text = _read(args.edits) if os.path.exists(args.edits) else ''
-    if text and not text.endswith('\n'):
-        raise ValueError('the last ledger line is cut off')
-    result = record_edit(parse_ledger(text, edit_row), row, level)
-    _append(args.edits, row)
-    return result
+    return _record(args.edits, row, level)
 
 
 def main(argv):

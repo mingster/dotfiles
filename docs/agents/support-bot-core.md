@@ -170,7 +170,7 @@ Each adapter keeps two JSON Lines files, one object per line. They can hold cust
 * Do not record normal auto replies there. When an auto reply turns out to be a severe error, record it with the sent text in both `bot_draft` and `final_sent`, and `severe_error` true.
 * `outcome` is `auto_resolved`, `owner_approved`, `unanswered` (an L1 Item still open or ignored), `urgent` or `archived`. Add a new line when it changes, the latest one counts. `archived` needs no `category` or `topic`.
 * One bad line stops the command and names the line, because skipping it could hide a severe error. An empty file is a quiet week, a missing file is an error for `digest`.
-* One process writes to a ledger at a time.
+* `record-edit` holds an exclusive file lock (`flock`) from its read to the end of its write, so several can run at once. Anything else that writes to a ledger must take the same lock. Keep ledgers on a local disk.
 
 ### Digest
 
