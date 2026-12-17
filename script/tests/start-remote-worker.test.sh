@@ -17,16 +17,23 @@ case "\$1 \$2" in
 esac
 EOS
 chmod +x "$tmp/orca"
-printf 'import sys\nsys.exit(0)\n' >"$tmp/gate.py"
+cat >"$tmp/gate.py" <<EOS
+import sys
+with open("$tmp/gate.log", "a") as fh:
+    fh.write(" ".join(sys.argv[1:]) + "\\n")
+sys.exit(0)
+EOS
 
 ORCA_CLI_COMMAND="$tmp/orca" USAGE_GATE_CLI="$tmp/gate.py" \
   bash "$here/../start-remote-worker.sh" --on fixture-environment --agent claude --model opus --effort high \
   --worktree path:/srv/fixture --spec 'Fixture task' >"$tmp/out" 2>"$tmp/err"
 ec=$?
 
-if [ "$ec" = 0 ] && grep -q '^orchestration worker-start .*--agent claude --model opus --effort high ' "$tmp/orca.log"; then
-  echo "start-remote-worker: 1 passed, 0 failed"
+if [ "$ec" = 0 ] \
+  && grep -q '^orchestration worker-start .*--agent claude --model opus --effort high ' "$tmp/orca.log" \
+  && grep -Fq -- 'check --provider claude --model opus --host fixture-environment' "$tmp/gate.log"; then
+  echo "start-remote-worker: 2 passed, 0 failed"
 else
-  echo "FAIL: --effort did not reach the worker start (ec=$ec) $(cat "$tmp/err" "$tmp/orca.log")"
+  echo "FAIL: --effort or --host did not reach worker start / usage gate (ec=$ec) $(cat "$tmp/err" "$tmp/orca.log" "$tmp/gate.log" 2>/dev/null)"
   exit 1
 fi

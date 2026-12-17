@@ -66,7 +66,7 @@ models 2, others 1; --reserve N sets a flat value); --ceiling N overrides every
 provider's configured ceiling. Cursor uses its provider billing cycle when verifiable;
 Antigravity uses separate Flash, Pro/Neon and Claude provider model pools.
 """
-import argparse, re, json, math, os, shutil, socket, subprocess, sys, tempfile, time
+import argparse, re, json, math, os, shlex, shutil, socket, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
@@ -78,6 +78,7 @@ STATE_VERSION = 2  # a state file written before the day baseline rules below is
 ANTIGRAVITY_MIN_PACE = 5.0  # points per day to the pool reset under which an Antigravity start gets a pacing note
 MIN_DAYS = 0.25  # floor on days left, so a reset minutes away does not rank infinitely high
 ORCA = os.environ.get("USAGE_GATE_ORCA", "orca")
+SSH = os.environ.get("USAGE_GATE_SSH", "ssh")
 NOT_GATED = ()
 CONFIG = os.environ.get("USAGE_GATE_CONFIG", os.path.join(os.path.dirname(os.path.abspath(__file__)), "usage-gate.config.json"))
 LAUNCHES = os.environ.get("WORKER_STARTUP_STATE", HOME + "/.local/state/worker-startup") + "/launches"
@@ -997,8 +998,8 @@ def live_workers(provider, host=None):
         return None
 
 
-def running_workers(provider):
-    workers = live_workers(provider)
+def running_workers(provider, host=None):
+    workers = live_workers(provider, host) if host else live_workers(provider)
     return None if workers is None else len(workers)
 
 
@@ -1017,12 +1018,12 @@ def worker_weight(worker):
     return float(config["reserve_points"]["strong" if strong else "other"])
 
 
-def running_reserve(provider, per_worker=None):
+def running_reserve(provider, per_worker=None, host=None):
     """(running workers, reserve points) for a provider. per_worker, when given, is a flat weight."""
     if per_worker is not None:
-        running = running_workers(provider)
+        running = running_workers(provider, host=host)
         return running, per_worker * (running or 0)
-    workers = live_workers(provider)
+    workers = live_workers(provider, host) if host else live_workers(provider)
     if workers is None:
         return None, 0.0
     return len(workers), sum(worker_weight(w) for w in workers)
@@ -1129,6 +1130,128 @@ def paused_result(provider, pause):
             "reading_age_min": None, "blocked_until": until, "blocked_until_local": local(until)}
 
 
+def _host_state_dir(host):
+    """Validated per-host state directory under STATE/hosts/<host>, or None for an invalid host name."""
+    if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", host) or host in (".", ".."):
+        return None
+    return os.path.join(STATE, "hosts", host.lower())
+
+
+def remote_claude_path(host):
+    """Per-host Claude reading path under STATE/hosts/<host>/claude-rate-limits.json."""
+    host_dir = _host_state_dir(host)
+    return os.path.join(host_dir, "claude-rate-limits.json") if host_dir else None
+
+
+def save_remote_claude_reading(host, pct, resets_at, observed_at):
+    """Cache a fresh remote Claude reading (numbers only) under STATE/hosts/<host>/claude-rate-limits.json."""
+    path = remote_claude_path(host)
+    if not path:
+        return
+    body = {"_written_at": int(observed_at),
+            "seven_day": {"used_percentage": float(pct), "resets_at": resets_at}}
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(body, f)
+    except OSError:
+        pass
+
+
+def fetch_remote_claude(host, cap=None, ceiling=None, per_worker=None, auto=False, role=None):
+    """Query a remote host's own Claude usage gate over SSH. Returns (payload, failure_reason)."""
+    ssh_bin = os.environ.get("USAGE_GATE_SSH", SSH)
+    if not ssh_bin:
+        return None, f"no fresh Claude reading for {host}"
+    remote_args = ["check", "--provider", "claude"]
+    if ceiling is not None:
+        remote_args += ["--ceiling", str(ceiling)]
+    if cap is not None:
+        remote_args += ["--cap", str(cap)]
+    if per_worker is not None:
+        remote_args += ["--reserve", str(per_worker)]
+    if auto:
+        remote_args.append("--auto")
+    if role:
+        remote_args += ["--role", role]
+    remote_cmd = (
+        'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH" '
+        'python3 "$HOME/dotfiles/script/usage-gate.py" '
+        + " ".join(shlex.quote(arg) for arg in remote_args)
+    )
+    try:
+        response = subprocess.run(
+            [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, remote_cmd],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"remote claude check on {host} failed: {type(exc).__name__}"
+    if response.returncode not in (0, 3, 4):
+        return None, f"remote claude check on {host} failed (exit {response.returncode})"
+    try:
+        payload = json.loads(response.stdout)
+    except ValueError:
+        return None, f"remote claude check on {host} returned invalid JSON"
+    if not isinstance(payload, dict) or payload.get("verdict") not in ("allowed", "blocked", "unknown"):
+        return None, f"remote claude check on {host} returned no verdict"
+    return payload, None
+
+
+def remote_claude_result(remote, cap, ceiling, now, per_worker=None, auto=False, role=None):
+    """Evaluate Claude on another host using that host's own reading, never this host's local account (#2642)."""
+    host_dir = _host_state_dir(remote)
+    if host_dir is None:
+        return {"provider": "claude", "host": remote, "verdict": "unknown",
+                "reason": f"invalid host name: {remote}", "source": STATE, "reading_age_min": None}
+    host_path = os.path.join(host_dir, "claude-rate-limits.json")
+    raw = claude_reading(path=host_path)
+    reading = fresh(raw, now)
+    if not reading:
+        payload, failure = fetch_remote_claude(remote, cap=cap, ceiling=ceiling, per_worker=per_worker,
+                                               auto=auto, role=role)
+        if payload is not None:
+            pct = _percent_used(payload.get("weekly_used"))
+            age_min = payload.get("reading_age_min")
+            if (payload.get("verdict") == "allowed" and pct is not None and not payload.get("carried")
+                    and (age_min is None or (isinstance(age_min, (int, float)) and 0 <= age_min * 60 <= MAX_AGE))):
+                observed = now - (float(age_min) * 60 if isinstance(age_min, (int, float)) else 0.0)
+                save_remote_claude_reading(remote, pct, payload.get("resets_at"), observed)
+            source = payload.get("source") or "usage-gate"
+            return {**payload, "provider": "claude", "host": remote, "source": f"ssh:{remote} ({source})"}
+        prev_t = epoch((raw or {}).get("observed_at"))
+        return {"provider": "claude", "host": remote, "verdict": "unknown", "reason": failure,
+                "source": host_path,
+                "reading_age_min": round((now - prev_t) / 60, 1) if prev_t is not None else None}
+    today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+    state_path = os.path.join(host_dir, "claude.json")
+    try:
+        with open(state_path) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = None
+    running, points = running_reserve("claude", per_worker, host=remote)
+    reserve = round(points, 1)
+    verdict, detail, new = decide(reading, state, today, now, cap, ceiling, reserve, None, auto, daily_cap=False)
+    if new is not state and new:
+        try:
+            os.makedirs(host_dir, exist_ok=True)
+            with open(state_path, "w") as f:
+                json.dump(new, f)
+        except OSError:
+            pass
+    t = epoch(reading.get("observed_at"))
+    detail["source"] = host_path
+    detail["host"] = remote
+    detail["reading_age_min"] = round((now - t) / 60) if t is not None else None
+    detail["running"] = running
+    detail["headroom"] = round(max(ceiling - reading["pct"] - reserve, 0.0), 1)
+    detail["resets_local"] = local(detail.get("resets_at"))
+    if verdict == "blocked":
+        until = blocked_until(detail, now)
+        detail["blocked_until"], detail["blocked_until_local"] = until, local(until)
+    return {"provider": "claude", "verdict": verdict, **detail}
+
+
 def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=False, host=None, role=None, max_live=None):
     live_clock = now is None
     now = time.time() if live_clock else now
@@ -1139,6 +1262,8 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
         ceiling = ceiling_for(provider, role)
     if provider == "grok":
         return grok_result(host, max_live)
+    if provider == "claude" and (remote := remote_host(host)):
+        return remote_claude_result(remote, cap, ceiling, now, per_worker=per_worker, auto=auto, role=role)
     if provider == "antigravity":
         pools = READERS[provider]() or {}
         now = time.time() if live_clock else now
@@ -1661,7 +1786,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         key = (entry["provider"], _gated_model(entry))
         if key not in rows:
             rows[key] = run(entry["provider"], cap, ceiling, per_worker=per_worker, model=key[1], auto=auto,
-                            role=reported, **({"host": target} if target and entry["provider"] == "grok" else {}),
+                            role=reported, **({"host": target} if target and entry["provider"] in ("grok", "claude") else {}),
                             **({"max_live": entry["max_per_host"]}
                                if entry["provider"] == "grok" and "max_per_host" in entry else {}))
             if entry["provider"] == "grok" and (bounded or grok_last or (role == "qa-sdet" and (verifiers is not None or no_ui))):
@@ -1837,7 +1962,7 @@ def main(argv=None):
                        for pool in ("claude", "gemini-flash", "gemini-pro"))
         else:
             out.append(run(name, a.cap, a.ceiling, per_worker=a.reserve, model=a.model, auto=a.auto, role=a.role,
-                           **({"host": a.host[0]} if name == "grok" and len(a.host) == 1 else {})))
+                           **({"host": a.host[0]} if name in ("grok", "claude") and len(a.host) == 1 else {})))
     if a.cmd == "show" and not a.json:
         print(table(out))
     else:

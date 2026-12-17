@@ -38,7 +38,7 @@ done
 if [ "$agent" = antigravity ] && ! python3 "$here/agy-signin.py" usable --agent "$agent" --host "$environment"; then
   echo "start-remote-worker: refused: $environment is not signed in to agy" >&2; exit 4
 fi
-python3 "${USAGE_GATE_CLI:-$(dirname "$0")/usage-gate.py}" check --provider "$agent" ${model:+--model "$model"} >&2 \
+python3 "${USAGE_GATE_CLI:-$(dirname "$0")/usage-gate.py}" check --provider "$agent" ${model:+--model "$model"} --host "$environment" >&2 \
   || { echo "start-remote-worker: refused by the usage gate" >&2; exit 3; }
 case "$agent" in
   claude) cli=$agent; probe="command -v $agent >/dev/null 2>&1" ;;

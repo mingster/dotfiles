@@ -191,6 +191,12 @@ ug.READERS.update({"claude": lambda: fresh(int(os.environ.get("REAL_CLAUDE_PCT",
 ug.live_workers = lambda provider, host=None: []
 ug.antigravity_models = lambda: None
 ug.refresh_reading = lambda provider: None
+os.environ["USAGE_GATE_SSH"] = ""
+host_state = os.path.join(ug.STATE, "hosts", "host-overflow")
+os.makedirs(host_state, exist_ok=True)
+with open(os.path.join(host_state, "claude-rate-limits.json"), "w") as fh:
+    import json
+    json.dump({"_written_at": int(now), "seven_day": {"used_percentage": int(os.environ.get("REAL_CLAUDE_PCT", "10")), "resets_at": now + 86400}}, fh)
 raise SystemExit(ug.main(sys.argv[1:]))
 EOS
 chmod +x "$tmp/real-ug-wrapper.py"
@@ -343,6 +349,21 @@ raw_remote() { # <label> <pick flags> <text the start line must hold> [extra arg
 raw_remote "effort 2: a sensitive remote auto-pick forwards the effort" '--agent claude --model opus --effort high' '--agent claude --model opus --effort high --on' --sensitive
 raw_remote "effort 6: remote antigravity cli_args with no effort start with none" '--agent antigravity --model gemini-4-neon-high' '--agent antigravity --model gemini-4-neon-high --on'
 raw_remote "effort 7: remote grok's -m model pair reaches Orca as --model only" '--agent grok --model grok-4.7' '--agent grok --model grok-4.7 --on'
+
+# #2642: remote Claude start forwards --host <placed host> to usage-gate.py check.
+gate_check_log="$tmp/gate-check-2642.log"
+cat >"$tmp/gate-check-2642.py" <<EOS
+#!/usr/bin/env python3
+import sys
+with open("$gate_check_log", "a") as fh:
+    fh.write(" ".join(sys.argv[1:]) + "\n")
+raise SystemExit(0)
+EOS
+chmod +x "$tmp/gate-check-2642.py"
+: >"$gate_check_log"
+GATE_2374="$tmp/gate-check-2642.py" PICK_2374_MODE=claude PYTHON="$python3_real" run_2374 "#61|fullstack-dev"
+[ "$ec_2374" = 0 ] && grep -Fq -- 'check --provider claude --model sonnet --host host-overflow' "$gate_check_log" \
+  && ok || bad "2642: remote claude check forwards --host host-overflow (ec=$ec_2374) $(cat "$gate_check_log") $(cat "$tmp/run-2374.err")"
 
 echo "worker-startup-pick-after-placement: $pass passed, $fail failed"
 [ "$fail" = 0 ]
