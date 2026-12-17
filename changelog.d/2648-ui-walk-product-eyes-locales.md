@@ -1,0 +1,1 @@
+The `ui-walk-by-agent` skill now requires opening and judging saved screenshots against six Product-Eyes checks, adds a pass over every supported locale (spot-checks on staging walks, full audit on weekly or pre-release sweeps), and routes clear defects to `ready-for-agent` and product or workflow trade-offs to `ready-for-human`. (#2648)
