@@ -14,6 +14,7 @@ HOME="$T/home" DOTFILES="$D" bash "$D/script/agent-team.sh" machine >/dev/null |
 bash "$D/script/tests/release-guard-rules.sh" "$T/home" >/dev/null || { echo "FAIL synced project misses a rule"; fail=1; }
 git -C "$T/proj" init -q
 DOTFILES="$D" bash "$D/script/agent-team.sh" project "$T/proj" --project-name acme >/dev/null || { echo "FAIL sync"; fail=1; }
-DOTFILES="$D" bash "$D/script/agent-team.sh" check "$T/proj" >/dev/null || { echo "FAIL sync --check"; fail=1; }
+# The installed roles on this host are not under test: check reads HOME, so use the one machine just rendered (#2644).
+HOME="$T/home" DOTFILES="$D" bash "$D/script/agent-team.sh" check "$T/proj" >/dev/null || { echo "FAIL sync --check"; fail=1; }
 [ $fail -eq 0 ] && echo "ok   templates and synced project carry the release guard rules"
 exit $fail
