@@ -117,7 +117,7 @@ is_other_host() { # <environment>: true when it names a host other than this one
 
 usage_gate_check() { # <agent> <model> <title> <environment, empty for this host>
   local extra=()
-  # A start with --on naming another host is gated on that host's workers, not this one's (#2136).
+  # A start with --on naming another host is gated on that host's workers and Claude reading, not this one's (#2136, #2642).
   ! is_other_host "${4:-}" || extra=(--host "$4")
   "$python3" "${USAGE_GATE_CLI:-$here/usage-gate.py}" check --provider "$1" ${2:+--model "$2"} ${extra[@]+"${extra[@]}"} >&2
 }

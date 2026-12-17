@@ -1,0 +1,2 @@
+- `usage-gate.py check --provider claude --host <remote>` and `usage-gate.py pick --host <remote>` now evaluate `<remote>`'s own Claude reading (per-host state file with SSH refresh, fail closed when missing, stale, or exhausted) instead of blocking on the coordinator host's exhausted account (#2642).
+- `start-remote-worker.sh` now forwards `--host <environment>` to `usage-gate.py check` (#2642).
