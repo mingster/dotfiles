@@ -40,6 +40,37 @@ Cleanup before finishing a lane:
 - Note every created test record with its QA prefix and ID.
 - Cancel, void, or delete every QA order, entry, or test row the walk created. Leave pre-existing rows in place.
 
+## Product-Eyes Visual Audit (Mandatory Screenshot Review)
+
+Look at the product the way someone choosing screenshots for a sales page would. On every key screen, save a PNG, open the file with an image viewing tool, and judge what you see. A DOM snapshot, a `scrollWidth` reading, or a saved but unopened file does not count.
+
+Key screens are the first viewport of each walked page, the bottom of each form, and the primary staff and admin views. Scroll inner containers as well as the page.
+
+Run all six checks on each key screen:
+
+1. **Stray-locale and unit scan.** Every visible word belongs to the active locale. Look at date, month, and weekday headers (such as `December` or `Su Mo` in a non-English locale), duration and unit abbreviations (such as `1m` or `1h 5m`), third-party widget defaults, and wording that is translated but unnatural for the region.
+2. **Full-viewport CTA conflict.** Across the whole visible viewport, sticky and floating bars included, only one primary call to action competes for the tap. Each CTA does what its label suggests (for example, it never scrolls the user backward).
+3. **Above-the-fold priority.** On a mobile viewport, the user's main focus (today's date, queue position, pickup time, primary action) is visible without scrolling. Disabled past items, stale data, or duplicate estimates do not push it out of view, inside inner scroll containers too.
+4. **Role job-to-be-done and flow friction.** Name the active persona (for example customer, counter, kitchen, admin) and the decision they make here. Every fact that decision needs is on screen, and no step is redundant.
+5. **Sellable-screenshot test.** The live screenshot could go on the marketing page as is. Anything you would crop or hide is a defect.
+6. **Settings-to-behavior and promise-to-product.** Customer-facing behavior matches what the settings copy says and what the public marketing pages promise.
+
+The audit is complete when the walk report lists, for every key screen, the locale, the viewport, the path of the opened PNG, and a pass or a defect for each of the six checks.
+
+## Multi-locale Visual & Layout Pass
+
+Read the supported locales and the primary locale from `docs/agents/ui-walk-facts.md` when the repo has it. If it is missing or lists no locales, take them from the app's locale configuration and name that source in the walk report.
+
+| Walk | Primary locale | Secondary locales |
+| --- | --- | --- |
+| Diff-scoped staging walk | Full Product-Eyes audit on the key screens in scope | When the diff touches copy, dates or times, calendars, units, or third-party widgets: spot-check every secondary locale on each affected screen |
+| Full sweep (weekly or pre-release) | Full Product-Eyes audit on every core customer and admin screen | The same full audit, in every supported locale |
+
+A spot-check opens a mobile-width screenshot and confirms two things:
+
+- **Locale purity.** Check 1 of the Product-Eyes audit passes.
+- **Text expansion and wrapping.** Longer translations do not clip, overlap, truncate key information, or push a primary control out of view.
+
 ## Repeat, Revisit, Two-Actor, and Channel Checks
 
 After every interactive flow, run this checklist before filing or closing an issue.
@@ -117,6 +148,10 @@ Repeat until every defect in scope is closed or explicitly deferred.
 
 1. **Spot.** Save a full-resolution screenshot, the exact URL, the viewport or device, the console or network evidence, and the shortest repro.
 2. **Grade.** Use the project's severity rubric. P0 or P1 blocks release. P2 is fixed before go-live. P3 waits on the polish backlog.
-3. **Deduplicate and file one issue per fix batch.** Search open issues first. Comment fresh evidence on an existing issue that already covers the defect. Otherwise group defects that one code change can close and file one ready-for-agent issue for that batch. Use ready-for-human only for a product, pricing, or production decision. Each issue contains: exact URL and viewport, step-by-step reproduction, screenshot path, console/network/DOM evidence, Allowed files, and Acceptance criteria.
+3. **Deduplicate and file one issue per fix batch.** Search open issues first. Comment fresh evidence on an existing issue that already covers the defect. Otherwise group defects that one code change can close, file one issue per batch, and label it:
+   - `ready-for-agent`: the correct result is clear. This covers concrete UX, copy, locale, layout, duplicate-CTA, and missing-field defects.
+   - `ready-for-human`: the owner must choose. This covers product policy, pricing, production, and workflow-step trade-offs (for example, removing or reordering a step). State the options and file it apart from the clear fixes, so they do not wait on it.
+
+   Each issue contains: exact URL and viewport, step-by-step reproduction, screenshot path, console/network/DOM evidence, Allowed files, and Acceptance criteria.
 4. **Fix.** Dispatch the developer role on that issue. One pull request closes the batch.
 5. **Re-verify.** After the fix is on the target, walk the same flow on the same viewport or device. The original defect is gone, the per-step checks still pass, and QA rows from the re-check are removed.
