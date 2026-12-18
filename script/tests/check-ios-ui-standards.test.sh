@@ -343,6 +343,33 @@ func a() {
 SWIFT
 expect "balanced: a lint violation still exits 1" 1 ios_hardcoded_hex_color "$row:2"
 
+# LocalizedStringKey with string interpolation looks up "prefix_%@", never the dynamic key (#2650).
+fresh; swift <<'SWIFT'
+let v = Text(LocalizedStringKey("store_type_\(type)"))
+SWIFT
+expect "l10n: interpolated LocalizedStringKey literal" 1 swift_interpolated_localized_key "$row:1"
+fresh; swift <<'SWIFT'
+let v = 1
+let w = Text(LocalizedStringKey(#"plan_name_\#(plan)"#))
+SWIFT
+expect "l10n: interpolated raw LocalizedStringKey literal" 1 swift_interpolated_localized_key "$row:2"
+fresh; swift <<'SWIFT'
+let w = LocalizedStringKey("""
+    rsvp_\(state)
+    """)
+SWIFT
+expect "l10n: interpolated multi line LocalizedStringKey literal" 1 swift_interpolated_localized_key "$row:1"
+fresh; swift <<'SWIFT'
+let key = "store_type_\(type)"
+let v = Text(LocalizedStringKey(key))
+let w = Text(LocalizedStringKey("store_type_gym"))
+// Text(LocalizedStringKey("foo_\(bar)"))
+/* LocalizedStringKey("foo_\(bar)") */
+let s = "LocalizedStringKey(\"foo_\(bar)\")"
+let t = LocalizedStringKey(names["a_\(b)"] ?? "x")
+SWIFT
+expect "l10n: key variable, plain literal, comments and strings pass" 0
+
 # Localizable.strings
 vstr() { expect "strings: $1" 1 play_strings_parity "$ja"; }
 fresh; printf '"a" = "A";\n/*\n"b" = "B";\n*/\n' >"$app/$ja"; vstr "key only inside a multi line comment"

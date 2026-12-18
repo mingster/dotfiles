@@ -131,6 +131,8 @@ ROOT_TAB_NAME_RE = re.compile(r"(Tab|Root|Home)View\.swift$")
 ROOT_TAB_BODY_RE = re.compile(r"\bTabView\b|\.tabItem\s*\{")
 TV_TOUCH_GESTURE_RE = re.compile(r"\.swipeActions\s*(?:\(|\{)|\bDragGesture\s*\(")
 TV_FOCUS_FALLBACK_RE = re.compile(r"\.focusable\s*\(|\.onMoveCommand\s*\(")
+# Runs on the code view, where string contents are blank but \( interpolations stay.
+INTERPOLATED_KEY_RE = re.compile(r'\bLocalizedStringKey\s*\(\s*(#*)"(?:"")?[^"]*?\\\1\(')
 
 
 def check_swift(full, rel, name, profile, config, add):
@@ -148,6 +150,7 @@ def check_swift(full, rel, name, profile, config, add):
     is_sheet_file = bool(ui.matches_any(rel, config["sheet_file_patterns"]) or FORM_HINT_RE.search(code))
     has_tv_focus_fallback = bool(TV_FOCUS_FALLBACK_RE.search(code))
 
+    interpolated_keys = ui.matches_by_line(INTERPOLATED_KEY_RE, code)
     previews = ui.preview_lines(code, "swift")
     for idx, line in enumerate(code.split("\n"), 1):
         if idx in previews:
@@ -164,6 +167,10 @@ def check_swift(full, rel, name, profile, config, add):
 
         if FIXED_FONT_RE.search(line) and not SCALED_FONT_RE.search(line):
             add("ios_fixed_font_size", rel, idx, "fixed .font(.system(size: ...)) without Dynamic Type scaling")
+
+        if idx in interpolated_keys:
+            add("swift_interpolated_localized_key", rel, idx,
+                "LocalizedStringKey(\"...\\(x)\") looks up \"..._%@\", not the dynamic key; build the key in a String first")
 
         if profile in ("tv", "both") and TV_TOUCH_GESTURE_RE.search(line) and not has_tv_focus_fallback:
             add("ios_tv_touch_only_gesture", rel, idx, "touch-only gesture on tv profile without focus/moveCommand fallback")
