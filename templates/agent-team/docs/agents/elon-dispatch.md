@@ -18,6 +18,17 @@
 - Log each user approval with `show-me-your-work`: one row naming the exact head sha it covers (ORCA-ADAPTER.md).
 - File issues per `team.md`, Issue budget and Same-file rule.
 
+## Small-issue batching
+
+Before filing a `size:S` issue, run this checklist (`team.md`, Small-issue batching). It stops one worker, one worktree, one install and one review per tiny fix.
+
+1. Find the candidates: `gh issue list --state open --label ready-for-agent --search "<file or area>"`, then read each one's size label.
+2. Group them by shared contended file and by domain. Split any group that crosses a `team.md` separation boundary (repo, risk tier, verification harness).
+3. An unstarted batch issue in the same group with headroom (under 6 items, under 8 non-test code files) takes the new item: add it to the checklist with its own done condition and `Deleted:` line, add its files to `Allowed files`, re-run `~/dotfiles/script/check-issue-overlap.sh <batch>`, and raise the batch's size and P labels if the new item needs it (`team.md`, Size lanes). File no new issue.
+4. No batch fits: file one batch issue for the group, labeled `ready-for-agent`, the size label for its combined non-test code file count (`size:S` at 3 or fewer, else `size:M`), the highest P label of its items, and any role label all its items share (none for fullstack-dev). Run `~/dotfiles/script/check-issue-overlap.sh <issue>` on it.
+5. Superseded single-item issues that are still unstarted: close each with a comment naming the batch issue. A started item is never relabeled or closed; it stays out of the batch. If its files overlap the batch, add a GitHub blocked-by on the batch (Same-file rule).
+6. Before the batch starts, check the done condition of every item still applies at the current head. Drop an item already fixed on `main` from the checklist and say so in the batch comment.
+
 ## Monitor, do not relay
 
 - Step in only for a stalled or failed worker, a host or provider cap, a user ask, or a bottleneck the counts show. Workers push, diagnose Checks and fix failures (`elon.md`).

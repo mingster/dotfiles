@@ -1,0 +1,1 @@
+* Elon batches unstarted `size:S` issues that share a contended file or area into one worker and one PR, with a pre-filing checklist (`team.md` Small-issue batching, `elon-dispatch.md`, `elon.md` Work order 1).
