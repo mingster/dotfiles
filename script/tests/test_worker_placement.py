@@ -496,5 +496,174 @@ class AndroidHostsRouting(unittest.TestCase):
         self.assertIn('ios_hosts', checked_b['reason'])
 
 
+class JobWeightClassification(unittest.TestCase):
+    """#2671: heavy weight is a routing axis beside `Heavy: yes`. A command counts where a command starts."""
+
+    def heavy(self, text, role=None, tier=None):
+        return wp.classify_job_weight(text, role, tier) == 'heavy'
+
+    def test_android_gradle_xcode_simulator_and_playwright_commands_are_heavy(self):
+        for text in (
+            'Worker role: fullstack-dev\n\n## Verify\n./gradlew assembleDebug\n',
+            '## Verify\n- `cd android && ./gradlew test`\n',
+            '## Verify\n$ android/gradlew lint\n',
+            'Verify: xcodebuild -scheme App test\n',
+            'Worker role: qa-sdet\nSimulator: yes\n',
+            'Worker role: fullstack-dev\nAndroid: yes\n',
+            'Worker role: fullstack-dev\nHeavy: yes\n',
+            '## Verify\nbunx playwright test e2e/\n',
+            '## Allowed files\n- `android/app/build.gradle`\n',
+        ):
+            self.assertTrue(self.heavy(text), text)
+
+    def test_size_l_and_strong_make_only_a_builder_heavy(self):
+        self.assertTrue(self.heavy('Worker role: fullstack-dev\nSize: L\n'))
+        self.assertTrue(self.heavy('Worker role: fullstack-dev\nLabels: size:L\n'))
+        self.assertTrue(self.heavy('Worker role: fullstack-dev\n', tier='strong'))
+        self.assertTrue(self.heavy('Fix it.\n', role='fullstack-dev', tier='strong'))
+        self.assertFalse(self.heavy('Worker role: qa-sdet\nSize: L\n'))
+        self.assertFalse(self.heavy('Worker role: architect-pm\n', tier='strong'))
+        self.assertFalse(self.heavy('Worker role: fullstack-dev\nSize: M\n', tier='medium'))
+
+    def test_prose_mentions_and_missing_briefs_stay_light(self):
+        for text in (
+            None,
+            '',
+            'Worker role: fullstack-dev\nFix a typo in the README.\n',
+            'Do not run gradlew or xcodebuild here; the Playwright regression runs later.\n',
+            'The brief may say `Simulator: yes` for a simulator run.\n',
+            'Keep android/ untouched.\n',
+        ):
+            self.assertFalse(self.heavy(text), text)
+        self.assertEqual(wp.spec_weight(None), 'light')
+        self.assertEqual(wp.spec_weight(Path('/nonexistent/brief.md')), 'light')
+
+    def test_heavy_weight_refusal_tokens(self):
+        self.assertEqual(wp.heavy_weight_refusal(15.0, 20, False), 'heavy_load(15.0/20 cores)')
+        self.assertEqual(wp.heavy_weight_refusal(5.0, 8, False), 'heavy_small_host(cores=8,load=5.0)')
+        self.assertEqual(wp.heavy_weight_refusal(1.0, 8, True), 'heavy_lock')
+        self.assertIsNone(wp.heavy_weight_refusal(4.0, 8, False))
+        self.assertIsNone(wp.heavy_weight_refusal(10.0, 14, True))  # a big host only has the per core guard here
+        self.assertEqual(wp.heavy_weight_refusal(0.0, 0, False), 'heavy_load(0.0/0 cores)')
+
+
+class LightHeavyRouting(unittest.TestCase):
+    """#2671: a fleet sends heavy builds to big hosts and keeps the small one for light work."""
+
+    GRADLE = 'Worker role: fullstack-dev\nRefs o/r#1\n\n## Verify\n./gradlew assembleDebug\n'
+    LIGHT = 'Worker role: fullstack-dev\nRefs o/r#1\n\nFix a typo in the README.\n'
+    CALM = {'host-big': 2.0, 'host-mid': 2.0, 'host-ten': 1.5, 'host-small': 0.4}
+    CORES = {'host-big': 20, 'host-mid': 14, 'host-ten': 10, 'host-small': 8}
+
+    def _run(self, spec_text, loads=None, caps=None, heavy_claims=(), on=None, then_on=None):
+        import json
+        import os
+        import time
+        from unittest import mock
+
+        loads = dict(self.CALM, **(loads or {}))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sensor = tmp_path / 'load.sh'
+            sensor.write_text('#!/usr/bin/env bash\n' + ''.join(
+                'printf "%s cores=%d load=%s %s %s\\n"\n' % (h, self.CORES[h], v, v, v) for h, v in loads.items()))
+            recent = tmp_path / 'recent.json'
+            recent.write_text(json.dumps({'starts': [
+                {'host': h, 'at': time.time(), 'id': 'c%d' % i, 'heavy': True} for i, h in enumerate(heavy_claims)]}))
+            cfg = {
+                'local_host': 'coordinator',
+                'host_caps': dict({'host-big': 9, 'host-mid': 7, 'host-ten': 3, 'host-small': 4}, **(caps or {})),
+                'host_load_ceilings': {'host-big': 18, 'host-mid': 14, 'host-ten': 10, 'host-small': 8},
+                'worker_placement': {
+                    'order': ['host-big', 'host-mid', 'host-ten', 'host-small'],
+                    'load_sensor': str(sensor),
+                    'recent_file': str(recent),
+                    'repos': {},
+                },
+            }
+            spec_path = None
+            if spec_text is not None:
+                spec_path = tmp_path / 'spec.md'
+                spec_path.write_text(spec_text)
+            env = {'WORKER_PLACEMENT_SHIP_LOCAL': str(tmp_path / 'none.json'), 'WORKER_PLACEMENT_COUNT_WORKERS': '0'}
+            with mock.patch.dict(os.environ, env):
+                if on:
+                    return wp.check_host(cfg, on, spec_path)
+                if then_on is None:
+                    return wp.pick_host(cfg, spec_path)
+                # Record a start like worker-startup does, then judge the next start of the same brief.
+                first = wp.pick_host(cfg, spec_path, record=True)
+                second = wp.check_host(cfg, then_on, spec_path) if then_on else wp.pick_host(cfg, spec_path)
+                return first, second
+
+    def test_heavy_gradle_goes_to_a_big_host_not_the_idle_8_core_host(self):
+        res = self._run(self.GRADLE)
+        self.assertTrue(res['ok'], res)
+        self.assertIn(res['host'], ('host-big', 'host-mid'))
+        self.assertEqual(res['weight'], 'heavy')
+
+    def test_a_light_job_takes_the_idle_8_core_host(self):
+        res = self._run(self.LIGHT)
+        self.assertEqual(res['host'], 'host-small')
+        self.assertEqual(res['weight'], 'light')
+
+    def test_a_missing_brief_is_light(self):
+        self.assertEqual(self._run(None)['host'], 'host-small')
+
+    def test_heavy_falls_back_to_the_small_host_only_when_no_big_host_has_room(self):
+        res = self._run(self.GRADLE, loads={'host-big': 16.0, 'host-mid': 11.0, 'host-ten': 8.0})
+        self.assertTrue(res['ok'], res)
+        self.assertEqual(res['host'], 'host-small')
+
+    def test_overload_refuses_a_heavy_job_everywhere_and_names_each_reason(self):
+        res = self._run(self.GRADLE, loads={'host-big': 16.0, 'host-mid': 15.0, 'host-ten': 8.0, 'host-small': 5.0})
+        self.assertFalse(res['ok'])
+        self.assertEqual(res['refusals'], {
+            'host-big': 'heavy_load(16.0/20 cores)',
+            'host-mid': 'load(15.0/14.0)',
+            'host-ten': 'heavy_load(8.0/10 cores)',
+            'host-small': 'heavy_small_host(cores=8,load=5.0)',
+        })
+        line = wp.format_line(res)
+        self.assertIn('host-mid=load(15.0/14.0)', line)
+        self.assertIn('host-small=heavy_small_host(cores=8,load=5.0)', line)
+        self.assertNotRegex(line, r'\b\w+=[0-9.]+(\s|$)')  # never a bare host=load
+
+    def test_a_light_job_still_places_where_a_heavy_job_is_refused(self):
+        res = self._run(self.LIGHT, loads={'host-big': 16.0, 'host-mid': 15.0, 'host-ten': 8.0, 'host-small': 5.0})
+        self.assertEqual(res['host'], 'host-small')  # lowest load per core among hosts under their ceiling
+
+    def test_the_small_host_running_a_heavy_job_refuses_another_with_heavy_lock(self):
+        res = self._run(self.GRADLE, loads={'host-big': 16.0, 'host-mid': 11.0, 'host-ten': 8.0}, heavy_claims=('host-small',))
+        self.assertFalse(res['ok'])
+        self.assertEqual(res['refusals']['host-small'], 'heavy_lock')
+
+    def test_a_recorded_heavy_build_on_the_small_host_blocks_a_second(self):
+        busy = {'host-big': 16.0, 'host-mid': 11.0, 'host-ten': 8.0}
+        first, second = self._run(self.GRADLE, loads=busy, then_on='')
+        self.assertEqual(first['host'], 'host-small')
+        self.assertFalse(second['ok'], second)
+        self.assertEqual(second['refusals']['host-small'], 'heavy_lock')
+        first, forced = self._run(self.GRADLE, loads=busy, then_on='host-small')
+        self.assertEqual(forced['reason'], 'heavy_lock')
+
+    def test_full_and_zero_cap_hosts_name_their_reason(self):
+        res = self._run(self.LIGHT, caps={'host-big': 0, 'host-mid': 0, 'host-ten': 0, 'host-small': 0})
+        self.assertFalse(res['ok'])
+        self.assertEqual(set(res['refusals'].values()), {'cap0'})
+        res = self._run(self.LIGHT, loads={'host-big': 20.0, 'host-mid': 20.0, 'host-ten': 20.0}, caps={'host-small': 0})
+        line = wp.format_line(res)
+        self.assertIn('host-big=load(20.0/18.0)', line)
+        self.assertIn('host-small=cap0', line)
+
+    def test_on_a_named_small_host_the_heavy_guard_refuses_and_light_passes(self):
+        res = self._run(self.GRADLE, loads={'host-small': 5.0}, on='host-small')
+        self.assertFalse(res['ok'])
+        self.assertEqual(res['reason'], 'heavy_small_host(cores=8,load=5.0)')
+        self.assertNotIn('heavy_rule', res)  # --force-host lifts it like a load limit
+        self.assertIn('heavy_small_host', wp.format_check_line(res))
+        self.assertTrue(self._run(self.LIGHT, loads={'host-small': 5.0}, on='host-small')['ok'])
+
+
 if __name__ == '__main__':
     unittest.main()
