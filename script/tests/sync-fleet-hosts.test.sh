@@ -15,7 +15,7 @@ cat >"$t/base" <<'EOF'
 127.0.0.1 localhost
 192.168.2.5     niteKing
 192.168.2.12  pi2 #B8-27-EB-54-4B-83
-192.154.111.78  ht3
+192.154.111.78  hostb
 EOF
 
 # 1. Append: the block is added at the end and every original line is kept as is.
@@ -28,7 +28,7 @@ if [ "$rc" -eq 0 ] && grep -qx '# BEGIN FLEET HOSTS' "$t/append" && grep -qx '# 
 cat >"$t/stale" <<'EOF'
 127.0.0.1 localhost
 # BEGIN FLEET HOSTS
-192.168.2.2     mini6
+192.168.2.3     miniu
 # END FLEET HOSTS
 192.168.2.99    host-specific
 EOF
@@ -61,7 +61,7 @@ rc=0; "$script" --help >"$t/out" 2>&1 || rc=$?
 if [ "$rc" -eq 0 ] && grep -q '^Usage:' "$t/out"; then ok "--help prints usage and exits 0"; else no "--help prints usage and exits 0"; fi
 
 # 7. Malformed markers are refused and the file is left untouched.
-printf '127.0.0.1 localhost\n# BEGIN FLEET HOSTS\n192.168.2.2 mini6\n' >"$t/nobegin-end"
+printf '127.0.0.1 localhost\n# BEGIN FLEET HOSTS\n192.168.2.3 miniu\n' >"$t/nobegin-end"
 printf '127.0.0.1 localhost\n# END FLEET HOSTS\n# BEGIN FLEET HOSTS\n# END FLEET HOSTS\n' >"$t/endfirst"
 for f in nobegin-end endfirst; do
   cp "$t/$f" "$t/$f.orig"
@@ -70,12 +70,12 @@ for f in nobegin-end endfirst; do
 done
 
 # 8. Default run keeps duplicates; --prune-dups drops only plain lines that repeat a managed pair.
-printf '127.0.0.1 localhost\n192.168.2.2 mini6\n192.168.2.12  pi2 #B8-27-EB-54-4B-83\n' >"$t/dups"
+printf '127.0.0.1 localhost\n192.168.2.3 miniu\n192.168.2.12  pi2 #B8-27-EB-54-4B-83\n' >"$t/dups"
 cp "$t/dups" "$t/dups-keep"
 "$script" --file "$t/dups-keep" >/dev/null 2>&1
 cp "$t/dups" "$t/dups-prune"
 "$script" --file "$t/dups-prune" --prune-dups >/dev/null 2>&1
-if [ "$(grep -c 'mini6$' "$t/dups-keep")" -eq 2 ] && [ "$(grep -c 'mini6$' "$t/dups-prune")" -eq 1 ] \
+if [ "$(grep -c 'miniu$' "$t/dups-keep")" -eq 2 ] && [ "$(grep -c 'miniu$' "$t/dups-prune")" -eq 1 ] \
   && grep -q 'pi2 #B8' "$t/dups-prune"; then ok "--prune-dups removes plain duplicates only"; else no "--prune-dups removes plain duplicates only"; fi
 
 echo "$pass passed, $fail failed"
