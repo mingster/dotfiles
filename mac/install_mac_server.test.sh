@@ -15,10 +15,11 @@ export HOME="$tmp/home"
 stubs="$tmp/stubs"
 tools="$tmp/tools"
 log="$tmp/calls.log"
-mkdir -p "$HOME" "$stubs" "$tools" "$tmp/dotfiles/script"
+mkdir -p "$HOME" "$stubs" "$tools" "$tmp/dotfiles/script/lib"
+cp "$root/script/lib/dotfiles-source.sh" "$tmp/dotfiles/script/lib/"
 
 # Plain utilities the script needs. Anything else is missing, so a forgotten stub fails instead of running.
-for t in bash sh cat grep sed awk mkdir touch dirname cut id rm tr head env basename sleep true; do
+for t in bash sh cat grep sed awk mkdir touch dirname cut id rm tr head env basename sleep true ln; do
   ln -s "$(type -P "$t")" "$tools/$t"
 done
 
@@ -31,7 +32,8 @@ stub sudo '[ "$1" = -n ] && { [ -n "$NO_SUDO" ] && exit 1; shift; }; exec "$@"'
 stub brew 'case "$1" in --prefix) echo /nonexistent ;; esac; exit 0'
 stub systemsetup '[ -n "$FAIL_SHARING" ] && exit 1; exit 0'
 stub launchctl '[ -n "$FAIL_SHARING" ] && exit 1; [ "$1" = print ] && exit 113; exit 0'
-for s in defaults pmset nvram mdutil chflags psql bun claude agent agy npx; do stub "$s" 'exit 0'; done
+stub zsh 'echo "$HOME/insecure"'
+for s in defaults pmset nvram mdutil chflags chmod psql bun claude agent agy npx; do stub "$s" 'exit 0'; done
 for s in bootstrap-asdf-tools install-agent-clis agent-team setup-check; do
   printf '#!/bin/sh\nexit 0\n' >"$tmp/dotfiles/script/$s.sh"
 done
@@ -97,7 +99,27 @@ check "no sudo prints the sudo note" "grep -q 'note: no sudo; Remote Login, Scre
 check "no sudo does not blame macOS" "! grep -q 'macOS refused' '$tmp/nosudo.out'"
 check "no sudo calls no sharing command" "! grep -q '^launchctl\\|setremotelogin' '$log'"
 
-# 5. Lint.
+# 5. ~/dotfiles: linked to the checkout before agent-team.sh machine, refused when it is a real folder.
+rm -rf "${HOME:?}/dotfiles"
+run_script "$stubs:$tools" >/dev/null
+check "run links ~/dotfiles to the checkout" "[ -L '$HOME/dotfiles' ] && [ \"\$(cd '$HOME/dotfiles' && pwd -P)\" = \"\$(cd '$tmp/dotfiles' && pwd -P)\" ]"
+rm -f "$HOME/dotfiles"
+run_script "$no_brew:$tools" --dry-run >"$tmp/dry-link.out"
+check "dry-run shows the ~/dotfiles link" "grep -q 'would run: ln -sfn .*/dotfiles $HOME/dotfiles' '$tmp/dry-link.out'"
+check "dry-run creates no link" "[ ! -e '$HOME/dotfiles' ]"
+mkdir "$HOME/dotfiles"
+run_script "$stubs:$tools" >"$tmp/realdir.out"
+realdir_rc=$?
+check "real ~/dotfiles folder stops the run" "[ $realdir_rc -ne 0 ] && grep -q 'dotfiles exists and is not a symlink' '$tmp/realdir.out'"
+check "real ~/dotfiles folder stops before any install" "! grep -q '^brew ' '$log'"
+rmdir "$HOME/dotfiles"
+
+# 6. zsh compaudit covers Homebrew's completion folders, whose group write makes every new shell ask [y].
+run_script "$stubs:$tools" >/dev/null
+check "compaudit includes Homebrew zsh-completions" "grep -q '^zsh -fc .*share/zsh-completions' '$log'"
+check "insecure completion folder loses group write" "grep -q '^chmod g-w $HOME/insecure' '$log'"
+
+# 7. Lint.
 check "shellcheck passes" "shellcheck -x '$script' '$0'"
 
 echo "$pass passed, $fail failed"

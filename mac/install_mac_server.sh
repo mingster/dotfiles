@@ -119,11 +119,32 @@ prioritize_ethernet() {
 }
 
 export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH"
+# No yes or no questions: the Homebrew installer and npx read these.
+export NONINTERACTIVE=1 npm_config_yes=true
+
+# agent-team.sh machine wires HOME only from ~/dotfiles, so link it to this checkout first, as install.sh does.
+# shellcheck disable=SC1091
+. "$DOTFILES/script/lib/dotfiles-source.sh"
+if [ "$(cd "$HOME/dotfiles" 2>/dev/null && pwd -P)" != "$DOTFILES" ]; then
+  if ! test_home && main_checkout=$(worktree_main "$DOTFILES"); then
+    echo "mac/install_mac_server.sh: error: $DOTFILES is a linked worktree; run it from the main checkout $main_checkout." >&2
+    exit 1
+  fi
+  if [ -e "$HOME/dotfiles" ] && [ ! -L "$HOME/dotfiles" ]; then
+    echo "mac/install_mac_server.sh: error: $HOME/dotfiles exists and is not a symlink. Remove or rename it, then re-run." >&2
+    exit 1
+  fi
+  run ln -sfn "$DOTFILES" "$HOME/dotfiles"
+fi
 
 # Ask for the password once, if a terminal is attached; silent while the sudo ticket is fresh.
-# Nothing else prompts: without a ticket every root step is skipped (sudo -n fails).
+# sudo reads the password from the terminal itself, so stdin can go to /dev/null: any other
+# program that waits for an answer gets end of input instead of stopping the run.
+have_tty=0
+[ -t 0 ] && have_tty=1
+exec </dev/null
 ask_sudo() {
-  if [ "$dry" -eq 0 ] && [ "$(id -u)" -ne 0 ] && [ -t 0 ] && command -v sudo >/dev/null 2>&1; then
+  if [ "$dry" -eq 0 ] && [ "$(id -u)" -ne 0 ] && [ "$have_tty" -eq 1 ] && command -v sudo >/dev/null 2>&1; then
     sudo -n true 2>/dev/null || sudo -v || echo "note: no sudo; root tune-ups will be skipped"
   fi
 }
@@ -200,12 +221,14 @@ elif ! command -v psql >/dev/null 2>&1; then
   run brew link --force libpq
 fi
 
-# zsh compinit refuses group-writable completion dirs ("insecure directories"), and the
-# prompt then eats the first command a non-interactive agent types. Drop group write.
+# zsh compinit refuses group-writable completion dirs ("insecure directories") and asks
+# "[y]" in every new shell, which also eats the first command a non-interactive agent types.
+# Homebrew's completion dirs are not on a bare zsh fpath, so add them before the audit.
 if [ "$dry" -eq 1 ]; then
-  echo "would run: chmod g-w on insecure zsh completion directories"
+  echo "would run: chmod g-w on insecure zsh completion directories (Homebrew share/zsh included)"
 else
-  insecure="$(zsh -fc 'autoload -Uz compaudit; compaudit' 2>/dev/null || true)"
+  # shellcheck disable=SC2016
+  insecure="$(zsh -fc 'fpath=("$1"/share/zsh-completions "$1"/share/zsh/site-functions $fpath); autoload -Uz compaudit; compaudit' zsh "$(brew --prefix 2>/dev/null)" 2>/dev/null || true)"
   if [ -n "$insecure" ]; then
     while IFS= read -r d; do
       [ -n "$d" ] && run chmod g-w "$d"

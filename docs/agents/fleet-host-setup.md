@@ -46,7 +46,9 @@ bash mac/install_mac_server.sh
 
 `mac/install_mac_server.sh` is idempotent. It installs Homebrew packages, asdf Python and Node.js, agent CLIs via `script/install-agent-clis.sh`, and applies server power settings (`sleep 0`, `disksleep 0`, `displaysleep 0`, `womp 1`, `autorestart 1`, `autorestartatconnect 1`, `standby 0`, `hibernatemode 0`, `powernap 0`, `tcpkeepalive 1`, `ttyskeepawake 1`, `lowpowermode 0`, `networkoversleep 0`), disables unattended macOS auto reboots (`AutomaticDownload` and `AutomaticallyInstallMacOSUpdates` set to `0`) and logout window restore (`TALLogoutSavesState false`), turns on Remote Login, Screen Sharing and File Sharing (see [General > Sharing](#general--sharing)), and creates `.metadata_never_index` in `~/orca/workspaces` and `~/.node-modules-store`.
 
-It never stops for a yes or no question: it asks for the `sudo` password once at the start (when a terminal is attached) and keeps it fresh until the end, installs Homebrew with `NONINTERACTIVE=1`, and runs `npx --yes`. Without a terminal, root steps are skipped with a note, so run it from a terminal on the host.
+It never stops for a yes or no question. It asks for the `sudo` password once at the start (when a terminal is attached) and keeps it fresh until the end, then points its input at `/dev/null`, so any later program that waits for an answer gets end of input instead. It sets `NONINTERACTIVE=1` (Homebrew) and `npm_config_yes=true` (`npx`). It also removes group write from Homebrew's zsh completion folders, which otherwise make every new zsh ask `Ignore insecure directories and continue [y]`. Without a terminal, root steps are skipped with a note, so run it from a terminal on the host.
+
+It links `~/dotfiles` to the checkout it runs from (as `install.sh` does), because `agent-team.sh machine` refuses any other source. It stops with an error when `~/dotfiles` is a real folder, or when it runs from a linked worktree.
 
 Calibrate heavy job slots when the machine is idle, then install fleet automations:
 
