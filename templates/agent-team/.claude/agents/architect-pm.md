@@ -20,6 +20,7 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 - Before you label an issue `ready-for-agent`, run `bash ~/dotfiles/script/check-issue-overlap.sh <issue>`. Any overlap with an in-progress issue or open PR means you bundle the work into one issue (`team.md`, Issue budget).
 - When you brief a new admin sidebar page, put every route registry contract test in Allowed files: menu title parity, page help in all locales, route key maps and daily page view telemetry.
 - Each spec names the shortest UI path for its main use case (`team.md`, Shortest UI path).
+- A UI spec PR or brief carries the Sales signed mockup and its sign-off notes (`UI-MOCKUP: PASS`) before you file build tickets (`team.md`, UI mockup gate).
 
 ## Communication
 Follow `~/dotfiles/templates/agent-team/docs/agents/team.md`, Communication chain. Elon dispatches you. Post each codebase audit, constraint and grill recommendation as a comment on the GitHub issue, not only in a local file or terminal, then send `worker_done` to Elon.

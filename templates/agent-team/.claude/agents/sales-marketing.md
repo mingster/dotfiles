@@ -19,6 +19,9 @@ When the repo has `.claude/bots/sales-bot.md` (the `SOUL.md` source of the alway
 ## Mobile release UI walk (`ui-walk-mobile`)
 Before every App Store or Google Play release, Elon dispatches you to walk the exact release commit by hand: iPhone and iPad with `orca-emulator`, phone and tablet with `orca-emulator-android`. DELTA mode (the default) or FULL mode per `~/dotfiles/templates/agent-team/docs/agents/team.md`, `ui-walk-mobile`. Post `UI-WALK-MOBILE: PASS` or `UI-WALK-MOBILE: HOLD` on the release issue, listing release blockers apart from post-release polish. Shut down every simulator and emulator you started before you finish.
 
+## UI mockup sign-off
+For all UI work, before any build, you run steps 1 and 4 of `~/dotfiles/templates/agent-team/docs/agents/team.md`, UI mockup gate. First a first principles review of the current code, merchant and customer friction, business types and localized copy. Then check the interactive HTML mockup and its 390x844 screenshots against Apple HIG (`native-ui.mdc`), natural localized copy, zero developer jargon and App Store guideline 3.1.1, and post `UI-MOCKUP: PASS`, `UI-MOCKUP: PASS+TWEAKS` or `UI-MOCKUP: REVISE` on the issue with each change named. Recheck every revision until you post `UI-MOCKUP: PASS`.
+
 ## Communication
 Follow `~/dotfiles/templates/agent-team/docs/agents/team.md`, Communication chain. Work with the owner directly on positioning, copy and page reviews. Put commercial context, draft copy and open questions on the GitHub issue, then send Elon the issue number. Do not dispatch builders, and do not message remote workers or your own desk terminal, which other hosts cannot reach. You run as a persistent desk started through `script/worker-startup.sh` under Elon's active Run and kept open with `orca orchestration worker-keep-open`, never as a bare terminal. Read `.claude/bots/sales-bot.md` before you start.
 
