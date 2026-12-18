@@ -755,8 +755,10 @@ def read_recent(path: Path, window: float, now: float) -> list[dict]:
         except (TypeError, ValueError):
             continue
         heavy = row.get('heavy') is True
+        weight = row.get('weight') == 'heavy'
         # A heavy claim bound to a dispatch outlives the window: its worker holds the host's heavy slot (#2068).
-        if now - at > (HEAVY_HOLD_SECONDS if heavy and isinstance(row.get('dispatch'), str) else window):
+        # #2671: so does a heavy weight claim, so a second heavy build never stacks on a small host.
+        if now - at > (HEAVY_HOLD_SECONDS if (heavy or weight) and isinstance(row.get('dispatch'), str) else window):
             continue
         claim = {'host': row['host'], 'at': at}
         for key in ('id', 'dispatch'):
@@ -764,6 +766,8 @@ def read_recent(path: Path, window: float, now: float) -> list[dict]:
                 claim[key] = row[key]
         if heavy:
             claim['heavy'] = True
+        if weight:
+            claim['weight'] = 'heavy'
         keep.append(claim)
     return keep
 
@@ -833,17 +837,19 @@ def pending_starts(rows: list[dict], known_dispatches: set[str] | None, window: 
 
 
 def heavy_busy_hosts(config: dict, hosts: list[str], recent: list[dict], released: set[str] | None,
-                     known: set[str] | None, local_host: str | None, now: float | None = None) -> dict[str, str]:
+                     known: set[str] | None, local_host: str | None, now: float | None = None,
+                     weight: bool = False) -> dict[str, str]:
     """Hosts that already run a heavy job, with the reason (#2068). A heavy start never goes to one of them.
 
     Sources: a heavy claim of a start not yet in the inventory or of a live heavy worker; on this host also a live
     head-checks run (a held _checks.lock under ~/orca/workspaces) and a held heavy-gate slot. A remote host's own
-    head-checks and slots are not visible from here; its heavy workers are, through their claims."""
+    head-checks and slots are not visible from here; its heavy workers are, through their claims.
+    With weight, a heavy weight claim counts too (#2671); only the small host guard asks for that."""
     now = time.time() if now is None else now
     window = recent_start_seconds(config)
     busy: dict[str, str] = {}
     for row in recent:
-        if not row.get('heavy') or row['host'] not in hosts:
+        if not (row.get('heavy') or (weight and row.get('weight') == 'heavy')) or row['host'] not in hosts:
             continue
         dispatch = row.get('dispatch')
         if dispatch and released is not None and dispatch in released:
@@ -896,6 +902,8 @@ def pick_host(
             claim_row = {'host': result['host'], 'at': time.time(), 'id': result['claim']}
             if heavy_start(spec_path):
                 claim_row['heavy'] = True
+            elif result.get('weight') == 'heavy':
+                claim_row['weight'] = 'heavy'
             rows.append(claim_row)
             tmp = path.with_name(path.name + '.tmp')
             try:
@@ -979,10 +987,14 @@ def _pick_host(
     pending = pending_starts(recent, known_dispatches, recent_start_seconds(config), now)
     heavy = heavy_start(spec_path)
     weight_heavy = heavy or spec_weight(spec_path, tier) == 'heavy'
+    recent_rows = recent or read_recent(recent_file_path(config), recent_start_seconds(config), now)
     heavy_busy = heavy_busy_hosts(
-        config, hosts, recent or read_recent(recent_file_path(config), recent_start_seconds(config), now),
+        config, hosts, recent_rows,
         released_ids, known_dispatches, config.get('local_host') if isinstance(config.get('local_host'), str) else None, now,
     ) if weight_heavy or local_host in hosts else {}
+    # #2671: hosts running any heavy job, a heavy weight start included, for the small host guard.
+    weight_busy = heavy_busy_hosts(config, hosts, recent_rows, released_ids, known_dispatches, local_host, now,
+                                   weight=True) if weight_heavy else {}
     cores_per_worker = placement_float(config, 'cores_per_worker', DEFAULT_CORES_PER_WORKER)
     mem_per_worker = placement_float(config, 'mem_gb_per_worker', DEFAULT_MEM_GB_PER_WORKER)
     try:
@@ -1054,7 +1066,7 @@ def _pick_host(
             refusals[host] = 'load(%s/%s)' % (load, ceiling)
             continue
         if weight_heavy:
-            refusal = heavy_weight_refusal(load, cores, host in heavy_busy)
+            refusal = heavy_weight_refusal(load, cores, host in weight_busy)
             if refusal:
                 print('worker-placement: skip %s (%s)' % (host, refusal), file=sys.stderr)
                 refusals[host] = refusal
@@ -1074,9 +1086,6 @@ def _pick_host(
         return {'ok': False, 'reason': reason, 'refusals': refusals}
     if weight_heavy and any(c[9] >= BIG_HOST_CORES for c in candidates):
         # #2671: a heavy job leaves small hosts to light work while a big host has room.
-        for c in candidates:
-            if c[0]:
-                refusals[c[4]] = 'heavy_small_host(cores=%d)' % c[9]
         candidates = [c for c in candidates if not c[0]]
     if candidates:
         _, _, _, _, host, load, ceiling, workers, cap, _ = min(candidates)
@@ -1183,12 +1192,17 @@ def judge_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
     is_heavy = heavy_start(spec_path)
     weight_heavy = is_heavy or spec_weight(spec_path, tier) == 'heavy'
     busy: dict[str, str] = {}
+    weight_busy: dict[str, str] = {}
     if is_coordinator or (name is not None and weight_heavy):
         now = time.time()
         counts = live_worker_counts(config, [target])
         recent = read_recent(recent_file_path(config), recent_start_seconds(config), now)
         busy = heavy_busy_hosts(config, [target], recent, counts[2] if counts else None, counts[1] if counts else None,
                                 target if is_coordinator else local)
+        if weight_heavy:
+            weight_busy = heavy_busy_hosts(config, [target], recent, counts[2] if counts else None,
+                                           counts[1] if counts else None, target if is_coordinator else local, now,
+                                           weight=True)
         if is_coordinator:
             # #2229: the coordinator host runs up to 5 small jobs or 1 heavy job, never both.
             pending = pending_starts(recent, counts[1] if counts else None, recent_start_seconds(config), now)
@@ -1214,7 +1228,7 @@ def judge_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
     load, cores, _, _ = sample
     local_host = config.get('local_host') if isinstance(config.get('local_host'), str) else None
     if not host_over_load(name, load, cores, ceiling, local_host):
-        refusal = heavy_weight_refusal(load, cores, name in busy) if weight_heavy else None
+        refusal = heavy_weight_refusal(load, cores, name in weight_busy) if weight_heavy else None
         if refusal:
             # #2671: the same heavy weight guard as pick. --force-host lifts it like a load limit.
             return {'ok': False, 'host': name, 'reason': refusal}

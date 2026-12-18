@@ -555,7 +555,7 @@ class LightHeavyRouting(unittest.TestCase):
     CALM = {'host-big': 2.0, 'host-mid': 2.0, 'host-ten': 1.5, 'host-small': 0.4}
     CORES = {'host-big': 20, 'host-mid': 14, 'host-ten': 10, 'host-small': 8}
 
-    def _run(self, spec_text, loads=None, caps=None, heavy_claims=(), on=None):
+    def _run(self, spec_text, loads=None, caps=None, heavy_claims=(), on=None, then_on=None):
         import json
         import os
         import time
@@ -589,7 +589,12 @@ class LightHeavyRouting(unittest.TestCase):
             with mock.patch.dict(os.environ, env):
                 if on:
                     return wp.check_host(cfg, on, spec_path)
-                return wp.pick_host(cfg, spec_path)
+                if then_on is None:
+                    return wp.pick_host(cfg, spec_path)
+                # Record a start like worker-startup does, then judge the next start of the same brief.
+                first = wp.pick_host(cfg, spec_path, record=True)
+                second = wp.check_host(cfg, then_on, spec_path) if then_on else wp.pick_host(cfg, spec_path)
+                return first, second
 
     def test_heavy_gradle_goes_to_a_big_host_not_the_idle_8_core_host(self):
         res = self._run(self.GRADLE)
@@ -632,6 +637,15 @@ class LightHeavyRouting(unittest.TestCase):
         res = self._run(self.GRADLE, loads={'host-big': 16.0, 'host-mid': 11.0, 'host-ten': 8.0}, heavy_claims=('host-small',))
         self.assertFalse(res['ok'])
         self.assertEqual(res['refusals']['host-small'], 'heavy_lock')
+
+    def test_a_recorded_heavy_build_on_the_small_host_blocks_a_second(self):
+        busy = {'host-big': 16.0, 'host-mid': 11.0, 'host-ten': 8.0}
+        first, second = self._run(self.GRADLE, loads=busy, then_on='')
+        self.assertEqual(first['host'], 'host-small')
+        self.assertFalse(second['ok'], second)
+        self.assertEqual(second['refusals']['host-small'], 'heavy_lock')
+        first, forced = self._run(self.GRADLE, loads=busy, then_on='host-small')
+        self.assertEqual(forced['reason'], 'heavy_lock')
 
     def test_full_and_zero_cap_hosts_name_their_reason(self):
         res = self._run(self.LIGHT, caps={'host-big': 0, 'host-mid': 0, 'host-ten': 0, 'host-small': 0})
