@@ -2823,6 +2823,44 @@ class ProposedIntentDrafts(GuardTest):
             with self.subTest(command=command):
                 self.assertDenied(command)
 
+    def test_an_add_in_another_repo_drops_the_exemption(self):
+        self.staged_accepted_behind_proposed()
+        other = os.path.join(self.home, "other")
+        os.makedirs(os.path.join(other, "docs/intent/a"))
+        subprocess.run(["git", "init", "-q", other], check=True, capture_output=True)
+        with open(os.path.join(other, "docs/intent/a/intent.md"), "w") as f:
+            f.write(self.PROPOSED)
+        self.assertDenied(f"git -C {other} add docs/intent/a/intent.md && git commit -m accept", "Owner-approved:")
+
+    def test_an_add_with_git_c_in_the_same_repo_keeps_the_exemption(self):
+        self.write("docs/intent/a/intent.md", self.PROPOSED)
+        self.assertAllowed(f"git -C {self.repo} add docs/intent/a/intent.md && git commit -m draft")
+
+    def test_a_redirect_drops_the_exemption(self):
+        self.write("docs/intent/a/intent.md", self.PROPOSED)
+        for command in ("git add docs/intent/a/intent.md > docs/intent/a/intent.md && git commit -m empty",
+                        "git add docs/intent/a/intent.md >> docs/intent/a/intent.md && git commit -m empty",
+                        "FOO=1 > docs/intent/a/intent.md && git add docs/intent/a/intent.md && git commit -m empty",
+                        "git add docs/intent/a/intent.md 2> err.txt && git commit -m draft"):
+            with self.subTest(command=command):
+                self.assertDenied(command, "Owner-approved:")
+        self.assertDenied("git add docs/intent/a/intent.md < notes.txt && git commit -m draft")
+
+    def test_a_tilde_drops_the_exemption(self):
+        self.staged_accepted_behind_proposed()
+        decoy = os.path.join(self.repo, "~/repo/docs/intent/a")
+        os.makedirs(decoy)
+        with open(os.path.join(decoy, "intent.md"), "w") as f:
+            f.write(self.PROPOSED)
+        for command in ("git add '~/repo/docs/intent/a/intent.md' && git commit -m accept",
+                        "git add ~/repo/docs/intent/a/intent.md && git commit -m accept"):
+            with self.subTest(command=command):
+                self.assertDenied(command, "Owner-approved:")
+
+    def test_an_accepted_line_past_64_kib_is_read(self):
+        self.write("docs/intent/a/intent.md", self.PROPOSED + ("x" * 99 + "\n") * 700 + "Status: Accepted 2026-12-19\n")
+        self.assertDenied("git add docs/intent/a/intent.md && git commit -m big", "Owner-approved:")
+
     def test_status_must_start_with_proposed(self):
         for text in ("Status: Rejected (was Proposed)\n", "Status: Proposed\n\n```\nStatus: Accepted\n```\n",
                      "Status: Not Proposed\n"):

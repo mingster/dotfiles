@@ -2596,7 +2596,8 @@ def _one_regular_entry(listed, rel):
     if len(entries) != 1:
         return None
     meta, _, name = entries[0].partition("\t")
-    return meta.split() if name == rel else None
+    fields = meta.split()
+    return fields if name == rel and len(fields) == 3 else None
 
 
 def file_at(rev, rel, git):
@@ -5052,10 +5053,11 @@ def _plain_word(text, i):
 
 
 def _plain_segments(text):
-    """The words of each segment and the operators between them, or _NotPlain. Output redirects are dropped."""
+    """The words of each segment, the operators between them, and whether it has an output redirect, or
+    _NotPlain. Output redirects are dropped from the words."""
     if "\n" in text:
         raise _NotPlain("a newline; put each message paragraph in its own `-m`")
-    segs, ops, i = [[]], [], 0
+    segs, ops, i, redirected = [[]], [], 0, False
     while i < len(text):
         c = text[i]
         if c in " \t":
@@ -5071,7 +5073,7 @@ def _plain_segments(text):
             continue
         redirect = OUT_REDIRECT.match(text, i)
         if redirect and (c == ">" or text[i + 1:i + 2] == ">"):
-            i = redirect.end()
+            redirected, i = True, redirect.end()
             if "&" not in redirect.group(0):
                 target, i = _plain_word(text, i)
                 if not target.text or target.quoted or target.dollar:
@@ -5084,7 +5086,7 @@ def _plain_segments(text):
             raise _NotPlain("an empty command")
         segs.pop()
         ops.pop()
-    return segs, ops
+    return segs, ops, redirected
 
 
 class _GitStep:
@@ -5133,11 +5135,12 @@ def _git_step(words, folder):
 
 def plain_commit_steps(masked):
     """Step 2 of #2023: the add and commit steps of a plain command in written order, whether it has a `|`, and
-    whether it joins steps with anything but `&&` or runs any other program or git verb (which may change a file).
-    Raises _NotPlain, naming the first reason, for any command outside the grammar."""
-    segs, ops = _plain_segments(masked)
+    whether it joins steps with anything but `&&`, has a redirect or a `~`, or runs any other program or git verb
+    (any of which may change a file or what a path names). Raises _NotPlain, naming the first reason, for any
+    command outside the grammar."""
+    segs, ops, redirected = _plain_segments(masked)
     folder, steps = GATE_CWD or os.getcwd(), []
-    others = any(o != "&&" for o in ops)
+    others = redirected or "~" in masked or any(o != "&&" for o in ops)
     for n, words in enumerate(segs):
         if all(ASSIGN_WORD.match(w.raw) for w in words):
             if any(GIT_ENV_ASSIGN.match(w.raw) for w in words):
@@ -5224,8 +5227,8 @@ def pending_add_paths(step):
 
 
 def literal_add_files(step):
-    """The repo root paths a `git add` step names when every word is a plain path to an existing regular file in
-    the repo (no option but `--`, no glob, `$` or pathspec magic). None for anything else."""
+    """The (repo top, repo root path) pairs a `git add` step names when every word is a plain path to an existing
+    regular file in the repo (no option but `--`, no glob, `$` or pathspec magic). None for anything else."""
     top = os.path.realpath((gate_run(["git", "rev-parse", "--show-toplevel"], step.folder) or "").strip() or "/")
     if top == "/":
         return None
@@ -5237,12 +5240,12 @@ def literal_add_files(step):
         if (not paths_only and w.text.startswith("-")) or w.dollar or w.glob or not w.text \
                 or any(ch in w.text for ch in "$*?[") or w.text.startswith(":"):
             return None
-        joined = os.path.normpath(os.path.join(step.folder, os.path.expanduser(w.text)))
+        joined = os.path.normpath(os.path.join(step.folder, w.text))
         full = os.path.join(os.path.realpath(os.path.dirname(joined)), os.path.basename(joined))
         rel = os.path.relpath(full, top).replace("\\", "/")
         if rel.startswith("../") or rel in (".", "..") or os.path.islink(full) or not os.path.isfile(full):
             return None
-        out.add(rel)
+        out.add((top, rel))
     return out or None
 
 
@@ -5302,8 +5305,8 @@ def _commit_reads(args):
 def check_commit_step(step, pending, named):
     """Step 4 of #2023: the owner gate for one plain commit. Staged is the index at the step's folder, the worktree
     for `-a`, every changed file for a path or `$` word, and `pending`, the paths earlier adds stage. Only a file
-    that comes from the index alone may be exempt through matches_main. `named` is the set of files earlier
-    literal adds name, or None when the command may stage or remove anything else."""
+    that comes from the index alone may be exempt through matches_main. `named` is the set of (repo top, path)
+    pairs earlier literal adds name, or None when the command may stage or remove anything else."""
     if not os.path.isdir(step.folder):
         raise _NotPlain("a folder that does not exist yet")
     rest = [w.text for w in step.args]
@@ -5329,13 +5332,16 @@ def check_commit_step(step, pending, named):
     staged = {f for f in staged if not exempt(f)}
 
     # The draft exemption holds only when what lands is certain: the index as it is, plus the regular files that
-    # literal `git add <file>` steps name (`named`, None otherwise). Anything else needs the trailer (fail closed).
-    exact = named is not None and not worktree and not every and _index_only_options(step.args)
+    # literal `git add <file>` steps name (`named`, None otherwise). Anything else needs the trailer (fail closed),
+    # including an add in another repo (`git -C <other> add`), whose path would hide this repo's index copy.
     top = (gate_run(["git", "-C", step.folder, "rev-parse", "--show-toplevel"], None) or "").strip()
     repo = ["git", "-C", top]
+    exact = named is not None and not worktree and not every and _index_only_options(step.args) \
+        and all(t == os.path.realpath(top) for t, _ in named)
+    added = {rel for _, rel in named or ()}
 
     def landing(rel):
-        if rel not in named:
+        if rel not in added:
             return index_file(rel, repo)
         full = os.path.join(top, rel)
         if not os.path.lexists(full):
@@ -5344,7 +5350,7 @@ def check_commit_step(step, pending, named):
             return ""
         try:
             with open(full, errors="replace") as fh:
-                return fh.read(65536)
+                return fh.read()
         except OSError:
             return ""
 
