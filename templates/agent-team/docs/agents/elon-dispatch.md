@@ -37,3 +37,17 @@ Log only what would change a rule, with `~/dotfiles/script/team-audit.sh --log "
 - **Admission rule:** start a worker on a host when its 1 minute load per core is under 0.7 and free memory is at least 4 GB. Host caps are the ceiling, not the target: fill an idle host to its cap before any host with queued work waits, and keep each host between 0.4 and 0.7 load per core. Read the top processes before blaming workers for load.
 - Each wake, a free lane plus a startable unit (accepted document, grill approved where needed) means start it now, never held behind a regression, a deploy or open PRs. Lane counts come from `fleet-load.sh`, never dispatch notes.
 - Start each approved `ready-for-agent` issue as a host admits it, in the `team.md` Work rules 2 order; start the next as each finishes, never a held batch. Host load is the ceiling, not a worker count, and a free seat never gets unapproved work (Work rules 4). When `work_order.max_workers` is set it is the fleet ceiling: do not start past it by hand. `worker-startup.sh` refuses, and `--force-over-cap <reason>` is for a real emergency only.
+
+## Small-issue batching
+
+Owner directive 2026-12-18. One issue per small copy or UX fix repeats the worktree, install, head checks, Review and Verify round for each item, and shared files (`translation.json`, `platform_faq.json`, `menu-list.ts`) force one at a time. The rule is `team.md`, Small-issue batching. Before you file or start a small issue:
+
+1. Group the candidates by repo, then by shared contended file, then by area (the audit, grill or polish pass they came from).
+2. Search open unstarted `ready-for-agent` issues in each group (`gh issue list --search`). Run `~/dotfiles/script/check-issue-overlap.sh <issue>` on each existing issue number you find.
+3. If an unstarted batch fits (2 to 6 items, 8 or fewer non-test code files), add the item to its body under Allowed files, Acceptance and the `Deleted:` line, then set its size label from the new combined file count (`team.md`, Small-issue batching). Absorb it; do not file a second issue.
+4. If none fits, file one batch issue for the group with `ready-for-agent`, a Severity P label, the size label its combined file count gives and `Setup: none` when no bun or node runs. Run `script/brief-lint.sh` on it before the label goes on.
+5. Close superseded duplicates: comment on the old issue with the batch number, then close it as not planned.
+6. Never add an item to a batch a worker has started. The item gets its own batch.
+7. Do not mix repos, risk tiers or verification harnesses in one batch (`team.md`).
+
+A batch is one worker and one PR. Batching groups issues; it does not hold starts, so `Start each approved ready-for-agent issue` still applies.
