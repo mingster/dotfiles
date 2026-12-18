@@ -83,16 +83,38 @@ flowchart TD
 
 ## 開始使用
 
-在 Mac 上安裝（Arch Linux 和 Debian 的做法一樣）：
+全新的 Mac 在安裝 Command Line Tools 之前無法使用 `git`。請先安裝，再 clone：
 
 ```bash
+xcode-select --install   # 在對話框按「安裝」，等它完成
+git --version            # 工具裝好後會印出版本
 mkdir -p ~/GitHub && cd ~/GitHub
 git clone https://github.com/mingster/dotfiles.git && cd dotfiles
-sh mac/osxprep.sh   # 只有 macOS 需要：安裝 Command Line Tools
+```
+
+請 clone 到 `~/GitHub/dotfiles`，不要放在 `~/dotfiles`：`install.sh` 會把 `~/dotfiles` 設成指向 clone 的連結，如果 `~/dotfiles` 是真的資料夾就會停止。
+
+### 桌面 Mac（自己的電腦）
+
+Arch Linux 和 Debian 的做法一樣：
+
+```bash
 sh install.sh
 ```
 
 `install.sh` 可以安全地重複執行。已經裝好的會跳過，要被取代的檔案會先備份。
+
+### 機群電腦（macOS 伺服器或工作主機）
+
+替團隊執行代理的 Mac（工作主機或協調者）改用伺服器安裝程式。它只安裝代理團隊需要的東西，讓 Mac 保持清醒，並開啟遠端登入、螢幕共享和檔案共享。它只在開始時詢問一次 `sudo` 密碼，不會問任何是或否的問題：
+
+```bash
+sh install.sh
+bash mac/install_mac_server.sh --dry-run   # 先看它會做什麼
+bash mac/install_mac_server.sh
+```
+
+接著依照[機群主機設定](docs/agents/fleet-host-setup.md)（英文）完成 SSH 金鑰、登入，以及腳本無法代勞的系統設定步驟。
 
 要讓一個專案擁有自己的代理團隊，執行 `script/agent-team.sh project /path/to/project --project-name <name>`。其餘步驟請看[技術概覽](docs/technical-overview.md#adopt-the-team-in-a-project)（英文）。
 

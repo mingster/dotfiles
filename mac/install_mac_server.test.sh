@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Test that mac/install_mac_server.sh runs without prompts and sets up Sharing (#2652).
+# Every command the script runs is a stub on a closed PATH, so the test never changes the host.
+# Usage: bash mac/install_mac_server.test.sh
+# Stub bodies are literal shell for the stub files, so they stay single quoted.
+# shellcheck disable=SC2016
+set -uo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+script="$root/mac/install_mac_server.sh"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export HOME="$tmp/home"
+stubs="$tmp/stubs"
+tools="$tmp/tools"
+log="$tmp/calls.log"
+mkdir -p "$HOME" "$stubs" "$tools" "$tmp/dotfiles/script"
+
+# Plain utilities the script needs. Anything else is missing, so a forgotten stub fails instead of running.
+for t in bash sh cat grep sed awk mkdir touch dirname cut id rm tr head env basename sleep; do
+  ln -s "$(command -v "$t")" "$tools/$t"
+done
+
+stub() { # <name> <body>
+  printf '#!/bin/sh\necho "%s $*" >>"%s"\n%s\n' "$1" "$log" "$2" >"$stubs/$1"
+  chmod +x "$stubs/$1"
+}
+stub uname 'case "$1" in -m) echo arm64 ;; *) echo Darwin ;; esac'
+stub sudo '[ "$1" = -n ] && shift; exec "$@"'
+stub brew 'case "$1" in --prefix) echo /nonexistent ;; esac; exit 0'
+stub systemsetup '[ -n "$FAIL_SHARING" ] && exit 1; exit 0'
+stub launchctl '[ -n "$FAIL_SHARING" ] && exit 1; [ "$1" = print ] && exit 113; exit 0'
+for s in defaults pmset nvram mdutil chflags psql bun claude agent agy npx; do stub "$s" 'exit 0'; done
+for s in bootstrap-asdf-tools install-agent-clis agent-team setup-check; do
+  printf '#!/bin/sh\nexit 0\n' >"$tmp/dotfiles/script/$s.sh"
+done
+
+run_script() { # <PATH> <args...>
+  local path=$1
+  shift
+  : >"$log"
+  env -i HOME="$HOME" PATH="$path" DOTFILES="$tmp/dotfiles" FAIL_SHARING="${FAIL_SHARING:-}" \
+    "$tools/bash" "$script" "$@" </dev/null 2>&1
+}
+
+pass=0
+fail=0
+check() { # <desc> <command>
+  if eval "$2"; then
+    pass=$((pass + 1))
+    echo "ok   $1"
+  else
+    fail=$((fail + 1))
+    echo "FAIL $1"
+  fi
+}
+
+# 1. Dry run on a Mac with no Homebrew yet.
+no_brew="$tmp/nobrew"
+mkdir -p "$no_brew"
+for s in uname launchctl systemsetup sudo; do ln -s "$stubs/$s" "$no_brew/$s"; done
+run_script "$no_brew:$tools" --dry-run --skip-casks --skip-agent-config >"$tmp/dry.out"
+dry_rc=$?
+check "dry-run exits 0" "[ $dry_rc -eq 0 ]"
+check "dry-run installs Homebrew with NONINTERACTIVE=1" "grep -q 'would run: NONINTERACTIVE=1 /bin/bash' '$tmp/dry.out'"
+check "dry-run turns on Remote Login with -f" "grep -q 'sudo systemsetup -f -setremotelogin on' '$tmp/dry.out'"
+check "dry-run starts Remote Login" "grep -q 'launchctl enable system/com.openssh.sshd' '$tmp/dry.out'"
+check "dry-run starts Screen Sharing" "grep -q 'launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist' '$tmp/dry.out'"
+check "dry-run starts File Sharing" "grep -q 'launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.smbd.plist' '$tmp/dry.out'"
+check "dry-run answers npx without a prompt" "grep -q 'npx --yes playwright install' '$tmp/dry.out'"
+check "dry-run runs nothing" "[ ! -s '$log' ] || ! grep -qv '^uname ' '$log'"
+
+# 2. Real run with every command stubbed: Sharing succeeds.
+run_script "$stubs:$tools" >"$tmp/ok.out"
+ok_rc=$?
+check "stubbed run exits 0" "[ $ok_rc -eq 0 ]"
+check "stubbed run calls systemsetup -f" "grep -q '^systemsetup -f -setremotelogin on' '$log'"
+check "stubbed run bootstraps Screen Sharing" "grep -q '^launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist' '$log'"
+check "stubbed run bootstraps File Sharing" "grep -q '^launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.smbd.plist' '$log'"
+check "stubbed run prints no fallback" "! grep -q 'System Settings > General > Sharing' '$tmp/ok.out'"
+
+# 3. macOS refuses every Sharing command (TCC): the run goes on and names System Settings.
+FAIL_SHARING=1 run_script "$stubs:$tools" >"$tmp/tcc.out"
+tcc_rc=$?
+check "refused Sharing does not abort" "[ $tcc_rc -eq 0 ] && grep -q 'completed successfully' '$tmp/tcc.out'"
+for name in "Remote Login" "Screen Sharing" "File Sharing"; do
+  check "refused $name prints the System Settings fallback" "grep -q 'System Settings > General > Sharing > $name' '$tmp/tcc.out'"
+done
+check "refused Sharing still runs agent config" "grep -q 'agent-team.sh machine' '$tmp/tcc.out'"
+
+# 4. Lint.
+check "shellcheck passes" "shellcheck -x '$script' '$0'"
+
+echo "$pass passed, $fail failed"
+[ "$fail" -eq 0 ]

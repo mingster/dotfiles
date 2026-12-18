@@ -57,6 +57,32 @@ run() {
     "$@"
   fi
 }
+# Like run_sudo, but never prompts (sudo -n) and returns the command's status.
+try_sudo() {
+  if [ "$dry" -eq 1 ]; then
+    printf 'would run: sudo %s\n' "$*"
+    return 0
+  fi
+  printf '+ sudo %s\n' "$*"
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@" </dev/null
+  else
+    sudo -n "$@" </dev/null
+  fi
+}
+# enable_daemon <name> <launchd label> <plist>: start a sharing service, or print the System Settings fallback.
+enable_daemon() {
+  local name=$1 label=$2 plist=$3
+  if try_sudo launchctl enable "system/$label"; then
+    if [ "$dry" -eq 0 ] && launchctl print "system/$label" >/dev/null 2>&1; then
+      return 0
+    fi
+    if try_sudo launchctl bootstrap system "$plist" || try_sudo launchctl load -w "$plist"; then
+      return 0
+    fi
+  fi
+  echo "note: macOS refused to turn on $name from the command line. Turn it on in System Settings > General > Sharing > $name (see docs/agents/fleet-host-setup.md)." >&2
+}
 run_sudo() {
   if [ "$dry" -eq 1 ]; then
     printf 'would run: sudo %s\n' "$*"
@@ -94,18 +120,28 @@ prioritize_ethernet() {
 
 export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH"
 
-step "Homebrew check"
-if ! command -v brew >/dev/null 2>&1; then
-  if [ "$dry" -eq 1 ]; then
-    echo "would run: install Homebrew from official install script"
+# Ask for the password once, up front, if a terminal is attached, and keep it fresh until the
+# script ends. Nothing after this prompts: without it every root step is skipped (sudo -n fails).
+if [ "$dry" -eq 0 ] && [ "$(id -u)" -ne 0 ] && [ -t 0 ] && command -v sudo >/dev/null 2>&1; then
+  if sudo -v; then
+    (while sleep 50; do kill -0 "$$" 2>/dev/null && sudo -n true 2>/dev/null || exit 0; done) &
   else
-    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" || exit 1
+    echo "note: no sudo; root tune-ups will be skipped"
   fi
 fi
 
-# Configure Homebrew shell environment for the current process
-for brew_bin in /opt/homebrew/bin/brew /usr/local/bin/brew; do
-  if [ -x "$brew_bin" ]; then
+step "Homebrew check"
+if ! command -v brew >/dev/null 2>&1; then
+  if [ "$dry" -eq 1 ]; then
+    echo "would run: NONINTERACTIVE=1 /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
+  else
+    NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" || exit 1
+  fi
+fi
+
+# Configure Homebrew shell environment for the current process (the brew on PATH first).
+for brew_bin in "$(command -v brew || true)" /opt/homebrew/bin/brew /usr/local/bin/brew; do
+  if [ -n "$brew_bin" ] && [ -x "$brew_bin" ]; then
     eval "$("$brew_bin" shellenv)"
     break
   fi
@@ -285,22 +321,15 @@ fi
 
 # Playwright browsers for agent UI testing and verification
 if [ "$dry" -eq 1 ]; then
-  echo "would run: npx playwright install chromium firefox webkit"
+  echo "would run: npx --yes playwright install chromium firefox webkit"
 else
   if command -v npx >/dev/null 2>&1; then
-    run npx playwright install chromium firefox webkit || echo "WARN: Playwright browser install had warnings." >&2
+    run npx --yes playwright install chromium firefox webkit || echo "WARN: Playwright browser install had warnings." >&2
   fi
 fi
 
 if [ "$skip_tuneups" -eq 0 ]; then
   step "Mac tune-ups (system defaults and server performance)"
-
-  # Ask for the password once, if a terminal is attached. Without it every root tune-up
-  # below is skipped (sudo fails silently with stderr hidden) and the host sleeps or
-  # drops off the fleet.
-  if [ "$dry" -eq 0 ] && [ "$(id -u)" -ne 0 ] && [ -t 0 ] && command -v sudo >/dev/null 2>&1; then
-    sudo -v || echo "note: no sudo; root tune-ups will be skipped"
-  fi
 
   # Server performance mode attempt (requires Recovery Mode on Apple Silicon when SIP is enabled)
   if [ "$dry" -eq 1 ]; then
@@ -339,9 +368,16 @@ if [ "$skip_tuneups" -eq 0 ]; then
     run_sudo systemsetup -setrestartfreeze on 2>/dev/null || true
   fi
 
-  # Remote Login (ssh): the fleet reaches every host over ssh (fleet-pull, remote-heavy, Orca).
+  # Sharing. Remote Login (ssh): the fleet reaches every host over ssh (fleet-pull, remote-heavy, Orca).
+  # Screen Sharing recovers GUI prompts on a headless host. File Sharing (SMB) moves files between hosts.
+  # macOS can refuse these (TCC, Full Disk Access): each refusal prints a System Settings hint and the run goes on.
   if command -v systemsetup >/dev/null 2>&1; then
-    run_sudo systemsetup -setremotelogin on
+    try_sudo systemsetup -f -setremotelogin on || true
+  fi
+  if command -v launchctl >/dev/null 2>&1; then
+    enable_daemon "Remote Login" com.openssh.sshd /System/Library/LaunchDaemons/ssh.plist
+    enable_daemon "Screen Sharing" com.apple.screensharing /System/Library/LaunchDaemons/com.apple.screensharing.plist
+    enable_daemon "File Sharing" com.apple.smbd /System/Library/LaunchDaemons/com.apple.smbd.plist
   fi
 
   # Network order: prioritize wired Ethernet over Wi-Fi
@@ -427,7 +463,7 @@ Still by hand (sign-ins and macOS GUI permissions cannot be scripted):
   grok              (sign in once)
 Complete the human GUI checklist in docs/agents/fleet-host-setup.md:
   macOS Privacy & Security (Local Network, Full Disk Access, Developer Tools),
-  Remote Login / Screen Sharing, Orca pairing, heavy-gate calibration, and
+  Sharing (confirm Remote Login, Screen Sharing, File Sharing), Orca pairing, heavy-gate calibration, and
   fleet automations (script/install-fleet-automations.sh --install).
 If root tune-ups were skipped above, rerun this script from a terminal so sudo can ask for the password.
 Then verify the host:

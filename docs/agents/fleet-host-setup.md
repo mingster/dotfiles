@@ -7,23 +7,36 @@ This guide lists every configuration item needed for a macOS or Linux fleet comp
 | Area | Automated command | Human step required |
 | --- | --- | --- |
 | Dotfiles, shell, editor links | `sh install.sh` | None |
-| macOS never sleep, power, unattended updates, Spotlight exclusions, core CLIs | `bash mac/install_mac_server.sh` | Enter `sudo` password once in a terminal |
+| macOS never sleep, power, unattended updates, Spotlight exclusions, core CLIs | `bash mac/install_mac_server.sh` | Enter `sudo` password once at the start (no yes or no prompts after it) |
 | Agent CLI install and version alignment | `bash script/install-agent-clis.sh` (called by `mac/install_mac_server.sh`) | Sign in to each CLI once |
 | Heavy job gate calibration (`~/.config/heavy-gate/slots.conf`) | `bash script/hw-probe.sh --calibrate "<workload cmd>"` (runs `script/heavy-gate.py probe --calibrate`) | Run during a quiet window |
 | Android SDK and AVD (Android hosts only) | `bash ~/dotfiles/script/setup-android-sdk.sh` (plus `--create-avd <name>`, `--check`) | None (CLI only, no Android Studio) |
 | Fleet automations (Orca schedules or Linux systemd timer) | `bash script/install-fleet-automations.sh --install` | Verify with `--status` after Orca is signed in |
 | Read only host readiness check | `bash script/check-fleet-host.sh` (optional `--probe-tcp <host>:<port>`) | Fix any `FAIL` item reported |
 | macOS TCC permissions (Local Network, Full Disk Access, Developer Tools, Accessibility, Screen Recording) | None (no CLI on macOS) | Toggle in System Settings |
-| Sharing (Remote Login full disk access, Screen Sharing) | Remote Login toggled by `systemsetup`, full disk flag and Screen Sharing have no safe headless CLI | Confirm in System Settings |
+| Sharing (Remote Login, Screen Sharing, File Sharing) | `mac/install_mac_server.sh` turns all three on (`systemsetup -f` and `launchctl`) and prints a System Settings hint for any macOS refuses | Remote Login full disk access flag, plus any service the script could not turn on |
 | FileVault, auto login, Lock Screen, Software Update UI | Defaults written by `mac/install_mac_server.sh` | Verify in System Settings for headless hosts |
-| Accounts, SSH keys, Orca pairing, Keychain secret | None | Complete interactively once per host |
+| Accounts, SSH keys (`ssh-keygen`, `ssh-copy-id`), Orca pairing, Keychain secret | None | Complete interactively once per host (see [SSH access and key copy](#ssh-access-and-key-copy)) |
 | Repo clones and `orca repo add` registration | None | Clone each repo, then register it per host |
 | Per-host config (`ship.local.json`, fleet pull, fleet watch, `ios_hosts`, `host_caps`) | None | Fill in the private config files outside git |
 | End-to-end onboarding check (`worker-placement.py seats`, `worker-startup.sh --host-check`, one live dispatch) | `bash script/check-fleet-host.sh` covers the local part | Run the coordinator side and one live worker test |
 
+## Step 0: Command Line Tools and the dotfiles clone (brand new Mac)
+
+On a new Mac, `git` fails until the Command Line Tools are installed, so install them before the clone:
+
+```bash
+xcode-select --install   # click Install in the dialog and wait for it to finish
+git --version            # prints a version once the tools are in place
+mkdir -p ~/GitHub && cd ~/GitHub
+git clone https://github.com/mingster/dotfiles.git && cd dotfiles
+```
+
+Clone to `~/GitHub/dotfiles`. `install.sh` makes `~/dotfiles` a link to the clone and stops with an error if `~/dotfiles` is a real folder.
+
 ## Step 1: run the automated setup
 
-On macOS:
+On macOS, from `~/GitHub/dotfiles`:
 
 ```bash
 sh install.sh
@@ -31,7 +44,9 @@ bash mac/install_mac_server.sh --dry-run
 bash mac/install_mac_server.sh
 ```
 
-`mac/install_mac_server.sh` is idempotent. It installs Homebrew packages, asdf Python and Node.js, agent CLIs via `script/install-agent-clis.sh`, and applies server power settings (`sleep 0`, `disksleep 0`, `displaysleep 0`, `womp 1`, `autorestart 1`, `autorestartatconnect 1`, `standby 0`, `hibernatemode 0`, `powernap 0`, `tcpkeepalive 1`, `ttyskeepawake 1`, `lowpowermode 0`, `networkoversleep 0`), disables unattended macOS auto reboots (`AutomaticDownload` and `AutomaticallyInstallMacOSUpdates` set to `0`) and logout window restore (`TALLogoutSavesState false`), enables Remote Login, and creates `.metadata_never_index` in `~/orca/workspaces` and `~/.node-modules-store`.
+`mac/install_mac_server.sh` is idempotent. It installs Homebrew packages, asdf Python and Node.js, agent CLIs via `script/install-agent-clis.sh`, and applies server power settings (`sleep 0`, `disksleep 0`, `displaysleep 0`, `womp 1`, `autorestart 1`, `autorestartatconnect 1`, `standby 0`, `hibernatemode 0`, `powernap 0`, `tcpkeepalive 1`, `ttyskeepawake 1`, `lowpowermode 0`, `networkoversleep 0`), disables unattended macOS auto reboots (`AutomaticDownload` and `AutomaticallyInstallMacOSUpdates` set to `0`) and logout window restore (`TALLogoutSavesState false`), turns on Remote Login, Screen Sharing and File Sharing (see [General > Sharing](#general--sharing)), and creates `.metadata_never_index` in `~/orca/workspaces` and `~/.node-modules-store`.
+
+It never stops for a yes or no question: it asks for the `sudo` password once at the start (when a terminal is attached) and keeps it fresh until the end, installs Homebrew with `NONINTERACTIVE=1`, and runs `npx --yes`. Without a terminal, root steps are skipped with a note, so run it from a terminal on the host.
 
 Calibrate heavy job slots when the machine is idle, then install fleet automations:
 
@@ -54,8 +69,21 @@ When a file picker opens in System Settings, press `Cmd+Shift+.` to show hidden 
 
 ### General > Sharing
 
-1. **Remote Login** (`System Settings > General > Sharing > Remote Login`, click the info `i` button): confirm Remote Login is on, the fleet user is allowed, and **Allow full disk access for remote users** is enabled.
-2. **Screen Sharing** (`System Settings > General > Sharing > Screen Sharing`): enable on headless hosts so you can recover GUI prompts or sign in without attaching a display.
+`mac/install_mac_server.sh` turns these on with no clicks:
+
+| Service | Commands the script runs (as root) |
+| --- | --- |
+| Remote Login (ssh) | `systemsetup -f -setremotelogin on`, then `launchctl enable system/com.openssh.sshd` and `launchctl bootstrap system /System/Library/LaunchDaemons/ssh.plist` when sshd is not loaded |
+| Screen Sharing | `launchctl enable system/com.apple.screensharing` and `launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist` |
+| File Sharing (SMB) | `launchctl enable system/com.apple.smbd` and `launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.smbd.plist` |
+
+When `bootstrap` fails it tries `launchctl load -w`. macOS can still refuse (privacy protection, a missing Full Disk Access grant for the terminal, or device management). Then the script prints `note: macOS refused to turn on <service> ...` and carries on. `--dry-run` lists every command without running it.
+
+Check each item in System Settings after the script, and turn on by hand whatever it named:
+
+1. **Remote Login** (`System Settings > General > Sharing > Remote Login`, click the info `i` button): confirm Remote Login is on, the fleet user is allowed, and **Allow full disk access for remote users** is enabled. That last toggle has no command line switch, so it is always a click.
+2. **Screen Sharing** (`System Settings > General > Sharing > Screen Sharing`): confirm it is on, so you can recover GUI prompts or sign in on a headless host without attaching a display. Test it from another Mac with Finder `Go > Connect to Server` and `vnc://<host>`.
+3. **File Sharing** (`System Settings > General > Sharing > File Sharing`): confirm it is on and click the info `i` button to pick the shared folders and users. Test it with `smb://<host>` from another Mac.
 
 ### Lock Screen, Software Update, and FileVault tradeoffs
 
@@ -77,7 +105,7 @@ cursor-agent login
 
 Complete the host wiring:
 
-1. **Clone the repos**: clone `dotfiles` to `~/dotfiles` (`install.sh` expects it there), then clone each active project repository the host will work on. Use the same paths the fleet pull config lists under `repos`.
+1. **Clone the repos**: clone `dotfiles` to `~/GitHub/dotfiles` (Step 0; `install.sh` links `~/dotfiles` to it and refuses a real `~/dotfiles` folder), then clone each active project repository the host will work on. Use the same paths the fleet pull config lists under `repos`.
 2. **Orca pairing and repo registration**: open Orca, sign in, and pair the host with the coordinator Orca server. Register each clone on the host, then confirm with `orca repo list`:
 
 ```bash
@@ -85,7 +113,7 @@ orca repo add --path <clone-path> --kind git --json
 orca repo list
 ```
 
-3. **SSH key distribution**: generate or install the host SSH key, then add the public keys of the peers that reach this host (the coordinator and any fleet peers) to `~/.ssh/authorized_keys`. Add the host's public key to the peers and hosts it must reach. A staging or production host gets a key only when this host needs to reach it.
+3. **SSH key distribution**: follow [SSH access and key copy](#ssh-access-and-key-copy) below. A staging or production host gets a key only when this host needs to reach it.
 4. **SSH connectivity test**: connect to each target once by hand, compare the host key fingerprint with a trusted source, and accept it. Then run the test below. It never prompts, so a missing key or an unknown host key fails instead of hanging:
 
 ```bash
@@ -107,6 +135,44 @@ Keep these rules:
 - Never print or commit secrets (keys, tokens, `.env` values). Store them in the host Keychain or the host environment. The publish gate refuses secret env files, and you should not paste values into a terminal log, a PR, or a doc.
 
 5. **Keychain approval secret**: store the owner approval secret in the host login Keychain (never in a committed file or dotfiles repo) as required by your team security setup.
+
+### SSH access and key copy
+
+Fleet scripts (`fleet-pull`, `worker-placement`, remote dispatch) reach hosts over ssh with no password, in both directions. Remote Login must be on first (Step 1 or [General > Sharing](#general--sharing)). In the commands below `<user>` is the account name and `<new-host>` the new host's name or LAN address.
+
+1. **Make a key on the new host** (skip when `~/.ssh/id_ed25519` already exists). Press Enter for the default file; a passphrase is optional, but a key with one needs `ssh-add --apple-use-keychain` so scripts can use it:
+
+```bash
+ssh-keygen -t ed25519 -C "<user>@<new-host>" -f ~/.ssh/id_ed25519
+```
+
+2. **Copy keys both ways** with `ssh-copy-id`. Each command asks for the target's login password once, then appends the key to the target's `~/.ssh/authorized_keys`:
+
+```bash
+# On the coordinator (and every fleet peer that reaches the new host):
+ssh-copy-id -i ~/.ssh/id_ed25519.pub <user>@<new-host>
+# On the new host, once for the coordinator and once for each peer it must reach:
+ssh-copy-id -i ~/.ssh/id_ed25519.pub <user>@<coordinator>
+```
+
+3. **Add a host alias** to `~/.ssh/config` on each side, so scripts can use the short name. Use the same short name the fleet configs list:
+
+```text
+Host <new-host>
+  HostName <new-host>.local
+  User <user>
+  IdentityFile ~/.ssh/id_ed25519
+  ServerAliveInterval 30
+```
+
+4. **Check it works with no password**. Each command must print the other host's name without asking anything:
+
+```bash
+ssh <new-host> hostname        # from the coordinator
+ssh <coordinator> hostname     # from the new host
+```
+
+5. **Add the key to GitHub** so the host can clone and push over ssh. After `gh auth login`, run `gh ssh-key add ~/.ssh/id_ed25519.pub --title "<new-host>"` (if it is refused for a missing scope, run `gh auth refresh -s admin:public_key` first), then check with `ssh -T git@github.com`.
 
 ## Step 4: local per-host config files
 
