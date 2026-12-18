@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Sync the managed FLEET HOSTS block of a hosts file (default /etc/hosts).
-# Usage: sync-fleet-hosts.sh [--file <path>] [--apply] [--dry-run] [--prune-dups] [--help]
+# Usage: sync-fleet-hosts.sh [--hosts-file <path>] [--file <path>] [--apply] [--dry-run] [--prune-dups] [--help]
+# The fleet entries are private and never live in this repo: they are read from --hosts-file, which defaults to
+# "${AGENT_STATE_DIR:-$HOME/agent-state}/fleet-hosts.txt". Each non-blank, non-comment line is 'IP host'.
+# A missing or empty hosts file is refused.
 # Replaces the block between '# BEGIN FLEET HOSTS' and '# END FLEET HOSTS' in place, or appends it when absent.
 # Lines outside the markers are kept byte for byte. --prune-dups also removes plain 'IP host' lines outside
 # the block that repeat a managed pair (lines with a trailing comment are kept).
@@ -10,39 +13,25 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: sync-fleet-hosts.sh [--file <path>] [--apply] [--dry-run] [--prune-dups] [--help]
-  --file <path>  hosts file to sync and write (default target is /etc/hosts)
-  --apply        write the default target /etc/hosts (without it, /etc/hosts is only diffed)
-  --dry-run      print the unified diff and leave the file untouched
-  --prune-dups   drop plain 'IP host' lines outside the block that repeat a managed pair
-  --help         print this help and exit 0
-EOF
-}
-
-fleet_block() {
-  cat <<'EOF'
-# BEGIN FLEET HOSTS
-192.168.2.2     mini6
-192.168.2.3     miniu
-192.168.2.4     vm
-192.168.2.5     niteking
-192.168.2.6     mini5
-192.168.2.11    pi1
-192.168.2.12    pi2
-192.168.2.88    bluedevil
-192.168.2.230   m1a
-192.154.111.78  ht3
-172.237.30.247  prod-1
-# END FLEET HOSTS
+Usage: sync-fleet-hosts.sh [--hosts-file <path>] [--file <path>] [--apply] [--dry-run] [--prune-dups] [--help]
+  --hosts-file <path>  private fleet entries, one 'IP host' per line (default
+                       ${AGENT_STATE_DIR:-$HOME/agent-state}/fleet-hosts.txt)
+  --file <path>        hosts file to sync and write (default target is /etc/hosts)
+  --apply              write the default target /etc/hosts (without it, /etc/hosts is only diffed)
+  --dry-run            print the unified diff and leave the file untouched
+  --prune-dups         drop plain 'IP host' lines outside the block that repeat a managed pair
+  --help               print this help and exit 0
 EOF
 }
 
 target=/etc/hosts
+hosts_file="${AGENT_STATE_DIR:-$HOME/agent-state}/fleet-hosts.txt"
 write=0
 dry=0
 prune=0
 while [ $# -gt 0 ]; do
   case "$1" in
+    --hosts-file) hosts_file=${2:?--hosts-file needs a path}; shift 2 ;;
     --file) target=${2:?--file needs a path}; write=1; shift 2 ;;
     --apply) write=1; shift ;;
     --dry-run) dry=1; shift ;;
@@ -55,12 +44,18 @@ if [ "$dry" -eq 1 ]; then
   write=0
 fi
 
+[ -f "$hosts_file" ] || { echo "Fleet hosts file missing: $hosts_file (create it, or pass --hosts-file)" >&2; exit 1; }
 [ -f "$target" ] || { echo "Not a file: $target" >&2; exit 1; }
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-fleet_block >"$tmp/block.txt"
-awk 'NF == 2 && $1 !~ /^#/ { print $1 " " $2 }' "$tmp/block.txt" >"$tmp/pairs.txt"
+awk 'NF == 2 && $1 !~ /^#/ { print $1 " " $2 }' "$hosts_file" >"$tmp/pairs.txt"
+[ -s "$tmp/pairs.txt" ] || { echo "Fleet hosts file has no 'IP host' entries: $hosts_file" >&2; exit 1; }
+{
+  echo "# BEGIN FLEET HOSTS"
+  awk '{ printf "%-16s%s\n", $1, $2 }' "$tmp/pairs.txt"
+  echo "# END FLEET HOSTS"
+} >"$tmp/block.txt"
 
 # Refuse before touching anything when the markers do not pair up.
 awk '
