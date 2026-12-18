@@ -71,6 +71,18 @@ A spot-check opens a mobile-width screenshot and confirms two things:
 - **Locale purity.** Check 1 of the Product-Eyes audit passes.
 - **Text expansion and wrapping.** Longer translations do not clip, overlap, truncate key information, or push a primary control out of view.
 
+## Raw i18n Key and Placeholder Check (Mandatory)
+
+Run this on every lane (Web, iOS, Android, LIFF) and in every locale the walk covers. It applies to every screen, sheet, modal, picker, toast, and the accessibility tree (VoiceOver and TalkBack labels, `aria-label`), not only to the default view of a page.
+
+1. **Open what is hidden.** Open every picker, menu, segmented control, modal, and create or edit flow on the screen. A passive default view does not count: raw keys hide most often in picker options and type lists (such as `store_type_sports_coach`).
+2. **Scan for raw keys.** Any visible label or accessibility label that is an untranslated localization key is a defect. Look for known prefixes (`store_type_*`, `mobile_*`, `store_settings_*`, `rsvp_*`, `plan_name_*`) and for any snake_case token matching `^[a-z][a-z0-9]*(_[a-z0-9]+)+$`.
+3. **Scan for raw placeholders.** Any visible `%@`, `%d`, `%s`, `{{...}}`, `{0}`, or `t('...')` is a defect.
+4. **Check every picker option.** Each option in each opened picker shows localized copy in the active locale.
+5. **Grade.** Each hit is an immediate P1 defect. Record the screen, the locale, the exact raw text, and the screenshot path in the walk report.
+
+The check is complete when the walk report lists, for every screen and opened picker or modal, the locale and a pass or the raw strings found. On iOS, `bash ~/dotfiles/script/check-ios-ui-standards.sh` also flags `LocalizedStringKey("...\(x)")` (rule `swift_interpolated_localized_key`), a common source of raw keys; the lint does not replace the walk.
+
 ## Repeat, Revisit, Two-Actor, and Channel Checks
 
 After every interactive flow, run this checklist before filing or closing an issue.

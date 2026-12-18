@@ -1,0 +1,1 @@
+ios-ui-standards: new rule `swift_interpolated_localized_key` flags `LocalizedStringKey("...\(x)")`, which looks up `"..._%@"` instead of the dynamic key. ui-walk-by-agent: a mandatory raw i18n key and placeholder check on every screen, picker, modal, toast and accessibility label across all lanes, graded P1 (#2650).
