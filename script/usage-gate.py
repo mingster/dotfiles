@@ -18,8 +18,9 @@ its existing flags. Builder roles (fullstack-dev and Light) walk Claude, then An
 is blocked, which reserves Antigravity quota for the coordinator (owner 2026-12-11, #2439). Broad fullstack-dev
 work is Claude Opus, Antigravity gemini-4-neon-medium, then Grok on a grok_hosts host with a free slot;
 fullstack-dev --sensitive is Claude Opus high, then Antigravity gemini-4-neon-high, never Grok (owner 2026-12-13,
-#2509). A Light role takes no Grok unless --bounded. elon walks Antigravity, then Claude; every other role walks
-Claude, then Antigravity, then Grok grok-4.7, nothing after.
+#2509). A Light role takes no Grok unless --bounded. elon walks Antigravity, then Claude; sales-marketing walks only
+Claude Opus high, then Antigravity gemini-4-neon-high, and a preset naming neither exits 4 (owner 2026-12-19, #2672);
+every other role walks Claude, then Antigravity, then Grok grok-4.7, nothing after.
 pick --skip-model MODEL drops a Claude model that has no quota or was refused. Avoid and skip compare Claude
 models with claude_model(), so claude-fable-5-2-high is fable (#2499).
 pick --failed PROVIDER:MODEL (repeatable, #2533) skips that exact pair, which failed or timed out; the rest of its
@@ -89,7 +90,11 @@ CURSOR_BUILD_MODEL = "grok-4.7-high"
 CURSOR_URGENT_MODEL = "grok-4.7-high-fast"
 CURSOR_REVIEW_MODEL = "grok-4.7-high"
 CURSOR_MODELS = (CURSOR_BUILD_MODEL, CURSOR_URGENT_MODEL, CURSOR_REVIEW_MODEL)
-STRONG_NO_GROK = ("elon", "architect-pm", "secops-finops", "fullstack-dev-strong", "fullstack-dev-sensitive")  # these roles never take Cursor or Grok
+STRONG_NO_GROK = ("elon", "architect-pm", "secops-finops", "fullstack-dev-strong", "fullstack-dev-sensitive",
+                  "sales-marketing")  # these roles never take Cursor or Grok
+SALES_ROLE = "sales-marketing"
+# Sales takes only these, so no preset or project override starts it on Sonnet or Light (owner 2026-12-19, #2672)
+SALES_MODELS = (("claude", "opus", "high"), ("antigravity", "gemini-4-neon-high", None))
 STRONG_TIER_ROLE = "fullstack-dev-strong"  # --tier strong walks this preset chain (#1396)
 SENSITIVE_ROLE = "fullstack-dev-sensitive"  # fullstack-dev --sensitive walks this preset chain, never Grok (#2509)
 GROK_MODEL = "grok-4.7"
@@ -1760,6 +1765,10 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     elif sensitive and role == "fullstack-dev" and SENSITIVE_ROLE in load_presets().get("roles", {}):
         role = SENSITIVE_ROLE  # Opus high, then Antigravity Neon high, never Grok (owner 2026-12-13, #2509)
     chain, _pinned = role_chain(role)
+    if role == SALES_ROLE:
+        chain = [e for e in chain if (e["provider"], e["model"], e.get("effort")) in SALES_MODELS]
+        if not chain:
+            raise ValueError("sales-marketing presets name neither Claude Opus high nor Antigravity Neon high")
     builder = is_builder_role(role)
     if tier == "medium" and builder and role != SENSITIVE_ROLE:
         # size:M on Claude takes Opus, then Sonnet when Opus has no quota (owner 2026-12-12, #2499); other providers keep their entry
