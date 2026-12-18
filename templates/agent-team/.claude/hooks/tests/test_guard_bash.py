@@ -2775,6 +2775,42 @@ class ProposedIntentDrafts(GuardTest):
         reason = self.assertDenied("git push origin work", "Owner-approved:")
         self.assertIn(".claude/hooks/x.py", reason)
 
+    # Review of #2665: paths are read from the repo root, whatever folder git runs from.
+    def bash_in(self, command, folder):
+        repo, self.repo = self.repo, os.path.join(self.repo, folder)
+        try:
+            return self.bash(command)
+        finally:
+            self.repo = repo
+
+    def test_commit_and_push_from_subfolder_allowed(self):
+        self.stage(self.draft())
+        self.assertIsNone(self.bash_in('git commit -m "draft"', "web"))
+        self.commit_real(self.draft(), "draft")
+        self.assertIsNone(self.bash_in("git push origin work", "web"))
+        self.assertIsNone(self.bash("git -C web push origin work"))
+
+    def test_subfolder_decoy_does_not_exempt_accepted_intent(self):
+        self.commit_real(self.draft(self.ACCEPTED), "accept" + self.TRAILER)
+        _git(self.repo, "push", "-q", "origin", "HEAD:main")
+        _git(self.repo, "fetch", "-q", "origin")
+        self.stage({"docs/intent/a/intent.md": self.ACCEPTED + "edit\n",
+                    "web/docs/intent/a/intent.md": self.PROPOSED})
+        self.assertIsNotNone(self.bash_in('git commit -m "edit"', "web"))
+        _git(self.repo, "commit", "-q", "-m", "edit")
+        self.assertIsNotNone(self.bash_in("git push origin work", "web"))
+        self.assertIsNotNone(self.bash("git -C web push origin work"))
+
+    def test_carriage_return_inside_status_line_refused(self):
+        for brk in ("\r", "\x0b", "\x0c", "\u2028"):
+            with self.subTest(brk=repr(brk)):
+                self.stage(self.draft(f"Status: Proposed 2026-12-18{brk}Accepted 2026-12-19\n"))
+                self.assertDenied('git commit -m "accept"', "Owner-approved:")
+
+    def test_crlf_proposed_intent_allowed(self):
+        self.stage(self.draft("# Intent\r\n\r\nStatus: Proposed 2026-12-18\r\n"))
+        self.assertAllowed('git commit -m "draft"')
+
 
 if __name__ == "__main__":
     unittest.main()

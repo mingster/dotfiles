@@ -2724,11 +2724,12 @@ PROPOSED_ONLY = re.compile(r"Status:[ \t]*Proposed(?:[ \t]+\d{4}-\d{2}-\d{2})?[ 
 
 
 def git_entry(git, treeish, path):
-    """(mode, text) of `path` in a tree, or in the index when `treeish` is None. False when absent, None on error."""
+    """(mode, text) of the repo-root path `path` in a tree, or in the index when `treeish` is None, whatever folder
+    git runs from. False when absent, None on error. The text is the raw blob, never newline-translated."""
     if treeish is None:
-        out = gate_run([*git, "--literal-pathspecs", "ls-files", "-s", "-z", "--", path], None)
+        out = gate_run([*git, "ls-files", "-s", "-z", "--full-name", "--", f":(top,literal){path}"], None)
     else:
-        out = gate_run([*git, "--literal-pathspecs", "ls-tree", "-z", treeish, "--", path], None)
+        out = gate_run([*git, "--literal-pathspecs", "ls-tree", "-z", "--full-tree", treeish, "--", path], None)
     if out is None:
         return None
     entries = _names(out)
@@ -2746,15 +2747,20 @@ def git_entry(git, treeish, path):
         mode, kind, sha = fields
         if kind != "blob":
             return None
-    text = gate_run([*git, "cat-file", "blob", sha], None)
-    return None if text is None else (mode, text)
+    try:
+        blob = subprocess.run([*git, "cat-file", "blob", sha], cwd=GATE_CWD, capture_output=True, timeout=10)
+        return (mode, blob.stdout.decode("utf-8")) if blob.returncode == 0 else None
+    except Exception:
+        return None
 
 
 def proposed_intent(entry):
     """True for a regular intent.md whose only Status line is `Status: Proposed [date]`."""
     if not entry or entry[0] != "100644":
         return False
-    lines = [line.rstrip("\r") for line in entry[1].splitlines() if STATUS_WORD.match(line)]
+    # Split on \n alone, as grep in protected-paths.sh does: a \r or other break inside a line fails the match.
+    lines = [line[:-1] if line.endswith("\r") else line for line in entry[1].split("\n")]
+    lines = [line for line in lines if STATUS_WORD.match(line)]
     return len(lines) == 1 and bool(PROPOSED_ONLY.fullmatch(lines[0]))
 
 
