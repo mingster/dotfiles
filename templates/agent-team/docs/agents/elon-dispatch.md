@@ -22,11 +22,11 @@
 
 Before filing a `size:S` issue, run this checklist (`team.md`, Small-issue batching). It stops one worker, one worktree, one install and one review per tiny fix.
 
-1. Find the candidates: `gh issue list --state open --label size:S --label ready-for-agent` and `gh issue list --state open --search "<file or area>"`.
+1. Find the candidates: `gh issue list --state open --label ready-for-agent --search "<file or area>"`, then read each one's size label.
 2. Group them by shared contended file and by domain. Split any group that crosses a `team.md` separation boundary (repo, risk tier, verification harness).
-3. An unstarted batch issue in the same group with headroom (under 6 items, under 8 non-test code files) takes the new item: add it to the batch's checklist, with its own done condition and `Deleted:` line. File no new issue.
-4. No batch fits: file one batch issue for the group, labeled `ready-for-agent` and `size:S`, with the highest P label of its items. Run `~/dotfiles/script/check-issue-overlap.sh <issue>` on it.
-5. Superseded single-item issues that are still unstarted: close each with a comment naming the batch issue. A started item is never relabeled or closed; the batch takes its files as a GitHub blocked-by (Same-file rule).
+3. An unstarted batch issue in the same group with headroom (under 6 items, under 8 non-test code files) takes the new item: add it to the checklist with its own done condition and `Deleted:` line, add its files to `Allowed files`, re-run `~/dotfiles/script/check-issue-overlap.sh <batch>`, and raise the batch's size and P labels if the new item needs it (`team.md`, Size lanes). File no new issue.
+4. No batch fits: file one batch issue for the group, labeled `ready-for-agent`, the size label for its combined non-test code file count (`size:S` at 3 or fewer, else `size:M`), the highest P label of its items, and any role label all its items share (none for fullstack-dev). Run `~/dotfiles/script/check-issue-overlap.sh <issue>` on it.
+5. Superseded single-item issues that are still unstarted: close each with a comment naming the batch issue. A started item is never relabeled or closed; it stays out of the batch. If its files overlap the batch, add a GitHub blocked-by on the batch (Same-file rule).
 6. Before the batch starts, check the done condition of every item still applies at the current head. Drop an item already fixed on `main` from the checklist and say so in the batch comment.
 
 ## Monitor, do not relay
