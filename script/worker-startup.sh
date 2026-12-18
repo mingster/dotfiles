@@ -308,7 +308,10 @@ if r.get("ok"):
 else:
     reason = r.get("reason") or "unknown"
     loads = r.get("loads") or {}
-    if "worker cap" in reason and not loads:
+    refusals = r.get("refusals") or {}
+    if refusals:
+        print("worker-placement: refused (%s) %s" % (reason, " ".join("%s=%s" % kv for kv in sorted(refusals.items()))))
+    elif "worker cap" in reason and not loads:
         parts = " ".join("%s=%s" % (h, v) for h, v in sorted((r.get("workers") or {}).items()))
         print("worker-placement: refused (%s) %s" % (reason, parts))
     elif loads and "repo mapping" not in reason:
@@ -372,6 +375,8 @@ apply_worker_placement() { # <spec_file> [repo_selector] [--record] [agent] -> W
   # A real start records itself so the next pick counts it before its load shows.
   [ "$record" != --record ] || pick_args+=(--record)
   [ -z "$agent_sel" ] || pick_args+=(--agent "$agent_sel")
+  # A strong builder start is heavy weight: it prefers a big host (#2671).
+  [ -z "${tier:-}" ] || pick_args+=(--tier "$tier")
   set +e
   json=$("$python3" "$here/worker-placement.py" "${pick_args[@]}")
   local ec=$?
@@ -425,6 +430,7 @@ check_forced_host() { # <host> <spec_file> <repo_selector> <force_reason> [owner
   [ -z "$me" ] || [ "$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')" != "$me" ] || check_args+=(--coordinator)
   [ -z "$repo_sel" ] || check_args+=(--repo "$repo_sel")
   [ -z "$orig_repo_path" ] || check_args+=(--repo-path "$orig_repo_path")
+  [ -z "${tier:-}" ] || check_args+=(--tier "$tier")
   set +e
   json=$("$python3" "$here/worker-placement.py" "${check_args[@]}")
   ec=$?

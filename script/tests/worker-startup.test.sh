@@ -942,7 +942,7 @@ out_refuse=$(FLEET_LOAD_SCRIPT="$tmp/load-all-over.sh" FLEET_WATCH_CONFIG="$tmp/
 ec_refuse=$?
 set -e
 [ "$ec_refuse" -ne 0 ] && ok || bad "placement refuses when every host is over ($ec_refuse)"
-grep -q 'refused host-overflow=9.0 host-primary=15.0' <<<"$out_refuse" && ok || bad "refuse lists loads ($out_refuse)"
+grep -Fq 'host-overflow=load(9.0/8.0) host-primary=load(15.0/12.0)' <<<"$out_refuse" && ok || bad "refuse names each host's load reason (#2671) ($out_refuse)"
 
 set +e
 out_skip=$(FLEET_LOAD_SCRIPT="$tmp/load-primary-busy.sh" FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" \

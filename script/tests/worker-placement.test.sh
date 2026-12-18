@@ -65,7 +65,7 @@ grep -Fq 'no host has a repo mapping' <<<"$out" || fail "busy local host must st
 grep -Fq 'host-primary=' <<<"$out" || fail "busy local host should keep its load in the refusal: $out"
 
 out=$(pick "$tmp/mapped.json" "$tmp/load-all-hot.sh" 2>/dev/null || true)
-grep -Fq 'refused host-primary=20.0 host-remote=20.0' <<<"$out" || fail "over ceiling keeps the load refusal: $out"
+grep -Fq 'refused (all eligible hosts over load ceiling or worker cap) host-primary=load(20.0/12.0) host-remote=load(20.0/12.0)' <<<"$out" || fail "over ceiling names each host's load reason (#2671): $out"
 grep -Fq 'repo mapping' <<<"$out" && fail "over ceiling must not say repo mapping: $out" || true
 
 # Least loaded host wins, not the first one under its ceiling.
@@ -144,8 +144,8 @@ set +e
 out=$(counted_pick "$tmp/load-counted.sh" 2>/dev/null); ec=$?
 set -e
 [ "$ec" = 1 ] || fail "every host at cap must refuse (ec=$ec): $out"
-grep -Fq 'refused (all eligible hosts at worker cap) host-primary=2/2 host-remote=2/2 host-remote-2=2/2' <<<"$out" \
-  || fail "cap refusal names each host count: $out"
+grep -Fq 'refused (all eligible hosts at worker cap) host-extra=no_load host-primary=full(2/2,load=0.5) host-remote=full(2/2,load=0.5) host-remote-2=full(2/2,load=6.0)' <<<"$out" \
+  || fail "cap refusal names each host count and reason (#2671): $out"
 
 # 2. Rank key is (workers/cap, load_5m per core): at equal worker share a 1 minute dip does not hide a high 5 minute load.
 cat >"$tmp/load-5m.sh" <<'EOF'
@@ -676,9 +676,20 @@ cat >"$tmp/local-idle-light.json" <<'EOS'
   "worker_placement": {"order": ["host-local", "host-remote"], "repos": {}}
 }
 EOS
-out=$(FLEET_LOAD_SCRIPT="$tmp/load-local-idle.sh" FLEET_WATCH_CONFIG="$tmp/local-idle-light.json" \
+cat >"$tmp/load-local-idle-remote-calm.sh" <<'EOS'
+#!/usr/bin/env bash
+printf 'host-local cores=12 load=2.6 2.6 2.6\n'
+printf 'host-remote cores=8 load=4.0 4.0 4.0\n'
+EOS
+chmod +x "$tmp/load-local-idle-remote-calm.sh"
+out=$(FLEET_LOAD_SCRIPT="$tmp/load-local-idle-remote-calm.sh" FLEET_WATCH_CONFIG="$tmp/local-idle-light.json" \
   python3 "$py" pick --spec "$tmp/heavy-brief.md" --json 2>/dev/null) || fail "heavy start must take the remote host: $out"
 [ "$(jq -r '.host' <<<"$out")" = host-remote ] || fail "a heavy start skips a light-only local host: $out"
+# #2671: at load 7.8 on 8 cores (0.98 per core) the remote host refuses a heavy job, and the line says why.
+ec=0; out=$(FLEET_LOAD_SCRIPT="$tmp/load-local-idle.sh" FLEET_WATCH_CONFIG="$tmp/local-idle-light.json" \
+  python3 "$py" pick --spec "$tmp/heavy-brief.md" 2>/dev/null) || ec=$?
+[ "$ec" = 1 ] && grep -Fq 'host-remote=heavy_load(7.8/8 cores)' <<<"$out" && grep -Fq 'host-local=light_only' <<<"$out" \
+  || fail "a heavy start over 0.75 load per core is refused with its reason (ec=$ec): $out"
 
 
 # #1966: pick --agent antigravity skips a host signed out of agy, even when it would win on load.

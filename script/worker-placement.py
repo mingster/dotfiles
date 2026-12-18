@@ -186,6 +186,64 @@ def heavy_start(spec_path: Path | None) -> bool:
     return bool(HEAVY_LINE.search(text))
 
 
+# #2671: a second axis beside heavy_start. Job weight only steers which host a job prefers and the load per core it
+# may start at. It never takes the heavy slot, the light_only_hosts hold or the coordinator budget: only `Heavy: yes`
+# does that (#2292). A command counts only where a command starts (a line, a list item, `$ `, `&&`, `;`, `Verify:`),
+# so a brief that names gradlew or Playwright in a sentence stays light.
+SMALL_HOST_CORES = 8  # a host with this many cores or fewer is small: heavy jobs go to a big host when one has room
+BIG_HOST_CORES = 10
+SMALL_HOST_HEAVY_LOAD_PER_CORE = 0.6
+HEAVY_LOAD_PER_CORE = 0.75
+_CMD_START = r'(?:^[ \t]*(?:[-*][ \t]+)?(?:\$[ \t]+)?`?|&&[ \t]*|;[ \t]*|\bVerify:[ \t]*`?)'
+HEAVY_COMMAND = re.compile(
+    _CMD_START + r'(?:(?:\S*/)?gradlew\b|xcodebuild\b|(?:(?:bunx|npx|pnpm|yarn)[ \t]+(?:exec[ \t]+)?)?playwright[ \t]+test\b)',
+    re.IGNORECASE | re.MULTILINE,
+)
+ANDROID_PATH_LINE = re.compile(r'^[ \t]*(?:[-*][ \t]+)?`?android/', re.MULTILINE)
+SIZE_L = re.compile(r'^Size:[ \t]*L\b|\bsize:L\b', re.MULTILINE)
+WEIGHT_LINES = (HEAVY_LINE, SIMULATOR_LINE, ANDROID_LINE)
+
+
+def is_builder_role(role: str | None) -> bool:
+    return bool(role) and (role.startswith('fullstack-dev') or role == 'builder')
+
+
+def classify_job_weight(spec_text: str | None, role: str | None = None, tier: str | None = None) -> str:
+    """'heavy' for an Android Gradle, Xcode or simulator, Playwright, or size:L / strong builder job; else 'light'."""
+    text = spec_text or ''
+    if role is None:
+        stamp = ROLE_STAMP.search(text)
+        role = stamp.group(1) if stamp else None
+    if any(line.search(text) for line in WEIGHT_LINES) or HEAVY_COMMAND.search(text) or ANDROID_PATH_LINE.search(text):
+        return 'heavy'
+    if is_builder_role(role) and ((tier or '').lower() == 'strong' or SIZE_L.search(text)):
+        return 'heavy'
+    return 'light'
+
+
+def spec_weight(spec_path: Path | None, tier: str | None = None) -> str:
+    if spec_path is None or not spec_path.is_file():
+        return 'light'
+    try:
+        text = spec_path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return 'light'
+    return classify_job_weight(text, None, tier)
+
+
+def heavy_weight_refusal(load: float, cores: int, small_busy: bool) -> str | None:
+    """Why a heavy weight job may not start on this host now, as a refusal token, or None."""
+    per_core = load / cores if cores > 0 else math.inf
+    if per_core >= HEAVY_LOAD_PER_CORE:
+        return 'heavy_load(%s/%d cores)' % (load, cores)
+    if cores <= SMALL_HOST_CORES:
+        if small_busy:
+            return 'heavy_lock'
+        if per_core >= SMALL_HOST_HEAVY_LOAD_PER_CORE:
+            return 'heavy_small_host(cores=%d,load=%s)' % (cores, load)
+    return None
+
+
 def needs_simulator(spec_path: Path | None) -> bool:
     """True when the brief says `Simulator: yes` (an iOS only PR verifier, #2139). It needs a booted simulator."""
     if spec_path is None or not spec_path.is_file():
@@ -815,11 +873,12 @@ def pick_host(
     record: bool = False,
     agent: str | None = None,
     repo_path: str | None = None,
+    tier: str | None = None,
 ) -> dict:
     """Pick a host. With record, hold a lock and remember the start for the recent window.
     With agent, a host that agent cannot start on (antigravity on a host signed out of agy) is skipped (#1966)."""
     if not record:
-        return _pick_host(config, spec_path, repo_selector, [], agent, repo_path=repo_path)
+        return _pick_host(config, spec_path, repo_selector, [], agent, repo_path=repo_path, tier=tier)
     path = recent_file_path(config)
     window = recent_start_seconds(config)
     try:
@@ -827,11 +886,11 @@ def pick_host(
         lock = open(str(path) + '.lock', 'a', encoding='utf-8')
     except OSError as exc:
         print('worker-placement: recent starts unavailable (%s)' % exc, file=sys.stderr)
-        return _pick_host(config, spec_path, repo_selector, [], agent, repo_path=repo_path)
+        return _pick_host(config, spec_path, repo_selector, [], agent, repo_path=repo_path, tier=tier)
     with lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         rows = read_recent(path, window, time.time())
-        result = _pick_host(config, spec_path, repo_selector, rows, agent, repo_path=repo_path)
+        result = _pick_host(config, spec_path, repo_selector, rows, agent, repo_path=repo_path, tier=tier)
         if result.get('ok'):
             result['claim'] = uuid.uuid4().hex
             claim_row = {'host': result['host'], 'at': time.time(), 'id': result['claim']}
@@ -854,6 +913,7 @@ def _pick_host(
     recent: list[dict],
     agent: str | None = None,
     repo_path: str | None = None,
+    tier: str | None = None,
 ) -> dict:
     kind = task_kind(spec_path)
     roles = host_roles(config)
@@ -918,10 +978,11 @@ def _pick_host(
     now = time.time()
     pending = pending_starts(recent, known_dispatches, recent_start_seconds(config), now)
     heavy = heavy_start(spec_path)
+    weight_heavy = heavy or spec_weight(spec_path, tier) == 'heavy'
     heavy_busy = heavy_busy_hosts(
         config, hosts, recent or read_recent(recent_file_path(config), recent_start_seconds(config), now),
         released_ids, known_dispatches, config.get('local_host') if isinstance(config.get('local_host'), str) else None, now,
-    ) if heavy or local_host in hosts else {}
+    ) if weight_heavy or local_host in hosts else {}
     cores_per_worker = placement_float(config, 'cores_per_worker', DEFAULT_CORES_PER_WORKER)
     mem_per_worker = placement_float(config, 'mem_gb_per_worker', DEFAULT_MEM_GB_PER_WORKER)
     try:
@@ -931,7 +992,8 @@ def _pick_host(
         gate_lock = lambda _host: None  # noqa: E731
     considered: dict[str, float] = {}
     full: dict[str, str] = {}
-    candidates: list[tuple[bool, float, float, int, str, float, float, int, int]] = []
+    refusals: dict[str, str] = {}  # #2671: every skipped host with its reason token, for the refusal line
+    candidates: list[tuple[bool, float, float, int, str, float, float, int, int, int]] = []
     unmapped = 0
     for index, host in enumerate(hosts):
         if not host_has_repo_mapping(config, host, local_host, repo_selector, repo_path=repo_path):
@@ -941,15 +1003,19 @@ def _pick_host(
                 % (host, repo_map_key(repo_selector) or repo_selector),
                 file=sys.stderr,
             )
+            refusals[host] = 'no_repo'
             continue
         if caps.get(host, 0) <= 0:
+            refusals[host] = 'cap0'
             continue
         sample = loads.get(host)
         if sample is None:
+            refusals[host] = 'no_load'
             continue
         load, cores, load5, mem_free = sample
         ceiling = ceiling_for(host, config)
         if ceiling is None:
+            refusals[host] = 'no_ceiling'
             continue
         considered[host] = load
         held = gate_lock(host)
@@ -957,12 +1023,14 @@ def _pick_host(
             # #1844: head checks on this host hold the database step on that host's heavy gate.
             print('worker-placement: skip %s (head checks hold the heavy gate: %s)' % (host, held), file=sys.stderr)
             full[host] = 'heavy-gate-held'
+            refusals[host] = 'heavy_gate'
             continue
         if host in heavy_busy and (heavy or host == local_host):
             # #2068: one heavy job per host. A second would push the load past what the host holds.
             # #2229: on the coordinator host nothing starts beside a heavy job.
             print('worker-placement: skip %s (a heavy job already runs: %s)' % (host, heavy_busy[host]), file=sys.stderr)
             full[host] = 'heavy-busy'
+            refusals[host] = 'heavy_lock'
             continue
         cap = scaled_cap(caps[host], cores, cores_per_worker)
         workers = (0 if live is None else live.get(host, 0)) + pending.get(host, 0)
@@ -971,27 +1039,47 @@ def _pick_host(
             if refusal:
                 print('worker-placement: skip %s (%s)' % (host, refusal), file=sys.stderr)
                 full[host] = '%d/%d' % (workers, 1 if heavy else COORDINATOR_SMALL_JOBS)
+                refusals[host] = 'full(%s,load=%s)' % (full[host], load)
                 continue
             cap = min(cap, COORDINATOR_SMALL_JOBS)
         if workers >= cap:
             full[host] = '%d/%d' % (workers, cap)
+            refusals[host] = 'full(%d/%d,load=%s)' % (workers, cap, load)
             continue
         if memory_full(mem_free, pending.get(host, 0), mem_per_worker):
             full[host] = 'memory'
+            refusals[host] = 'memory(free=%sGB)' % mem_free
             continue
         if host_over_load(host, load, cores, ceiling, local_host):
+            refusals[host] = 'load(%s/%s)' % (load, ceiling)
             continue
+        if weight_heavy:
+            refusal = heavy_weight_refusal(load, cores, host in heavy_busy)
+            if refusal:
+                print('worker-placement: skip %s (%s)' % (host, refusal), file=sys.stderr)
+                refusals[host] = refusal
+                continue
         share = workers / cap
-        candidates.append((False, share, load5 / cores if cores > 0 else 0.0, index, host, load, ceiling, workers, cap))
+        small = weight_heavy and cores <= SMALL_HOST_CORES
+        candidates.append((small, share, load5 / cores if cores > 0 else 0.0, index, host, load, ceiling, workers, cap,
+                           cores))
     light = light_only_hosts(config) if heavy_start(spec_path) else set()
     held_light = sorted(c[4] for c in candidates if c[4].lower() in light)
     candidates = [c for c in candidates if c[4].lower() not in light]
+    for name in held_light:
+        refusals[name] = 'light_only'
     if held_light and not candidates:
         reason = 'heavy start held (light-only hosts: %s)' % ', '.join(held_light)
         print('worker-placement: ' + reason, file=sys.stderr)
-        return {'ok': False, 'reason': reason}
+        return {'ok': False, 'reason': reason, 'refusals': refusals}
+    if weight_heavy and any(c[9] >= BIG_HOST_CORES for c in candidates):
+        # #2671: a heavy job leaves small hosts to light work while a big host has room.
+        for c in candidates:
+            if c[0]:
+                refusals[c[4]] = 'heavy_small_host(cores=%d)' % c[9]
+        candidates = [c for c in candidates if not c[0]]
     if candidates:
-        _, _, _, _, host, load, ceiling, workers, cap = min(candidates)
+        _, _, _, _, host, load, ceiling, workers, cap, _ = min(candidates)
         is_local = host == local_host
         result: dict = {
             'ok': True,
@@ -1003,6 +1091,7 @@ def _pick_host(
             'local': is_local,
             'environment': None if is_local else host,
             'task_kind': kind,
+            'weight': 'heavy' if weight_heavy else 'light',
         }
         if repo_selector and not is_local:
             mapped = translate_repo(config, host, repo_selector, repo_path=repo_path)
@@ -1016,17 +1105,19 @@ def _pick_host(
     # A local host that is merely busy is not a mapping miss. When every remote host was
     # skipped for no repo mapping, say that, even if the local host also had no load.
     if every_remote_unmapped or unmapped == len(hosts):
-        return {'ok': False, 'reason': 'no host has a repo mapping', 'loads': considered}
+        return {'ok': False, 'reason': 'no host has a repo mapping', 'loads': considered, 'refusals': refusals}
     if not considered:
-        return {'ok': False, 'reason': 'no readable load for any eligible host', 'loads': {}}
+        return {'ok': False, 'reason': 'no readable load for any eligible host', 'loads': {}, 'refusals': refusals}
     if full and len(full) == len(considered):
         if all(v == 'heavy-gate-held' for v in full.values()):
-            return {'ok': False, 'reason': 'head checks hold the heavy gate on every eligible host', 'workers': full}
+            return {'ok': False, 'reason': 'head checks hold the heavy gate on every eligible host', 'workers': full,
+                    'refusals': refusals}
         if all(v in ('heavy-busy', 'heavy-gate-held') for v in full.values()):
-            return {'ok': False, 'reason': 'a heavy job already runs on every eligible host', 'workers': full}
-        return {'ok': False, 'reason': 'all eligible hosts at worker cap', 'workers': full}
+            return {'ok': False, 'reason': 'a heavy job already runs on every eligible host', 'workers': full,
+                    'refusals': refusals}
+        return {'ok': False, 'reason': 'all eligible hosts at worker cap', 'workers': full, 'refusals': refusals}
     return {'ok': False, 'reason': 'all eligible hosts over load ceiling or worker cap', 'loads': considered,
-            'workers': full}
+            'workers': full, 'refusals': refusals}
 
 
 def least_loaded_host(config: dict, loads: dict, skip: str) -> str | None:
@@ -1038,10 +1129,10 @@ def least_loaded_host(config: dict, loads: dict, skip: str) -> str | None:
 
 
 def check_host(config: dict, host: str, spec_path: Path | None, repo_selector: str | None = None,
-               coordinator: bool = False, repo_path: str | None = None) -> dict:
+               coordinator: bool = False, repo_path: str | None = None, tier: str | None = None) -> dict:
     """Judge a host the caller already chose (--on). A refused host whose 1 minute load is over twice its limit
     carries over_double and least_loaded: --force-host alone cannot start there (#2505)."""
-    result = judge_host(config, host, spec_path, repo_selector, coordinator, repo_path)
+    result = judge_host(config, host, spec_path, repo_selector, coordinator, repo_path, tier)
     if result.get('ok') or result.get('heavy_rule'):  # the heavy job refusal names its own reason
         return result
     name = {h.lower(): h for h in (config.get('host_caps') or {})}.get(host.lower())
@@ -1062,7 +1153,7 @@ def check_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
 
 
 def judge_host(config: dict, host: str, spec_path: Path | None, repo_selector: str | None,
-               coordinator: bool, repo_path: str | None) -> dict:
+               coordinator: bool, repo_path: str | None, tier: str | None = None) -> dict:
     """Same load rule as pick_host, without the twice the limit mark."""
     browser = browser_hosts(config) if needs_browser_host(spec_path) else None
     if browser is not None and host.lower() not in browser:
@@ -1090,7 +1181,9 @@ def judge_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
     is_coordinator = coordinator or (name is not None and name == local)
     target = name or host
     is_heavy = heavy_start(spec_path)
-    if is_coordinator or (name is not None and is_heavy):
+    weight_heavy = is_heavy or spec_weight(spec_path, tier) == 'heavy'
+    busy: dict[str, str] = {}
+    if is_coordinator or (name is not None and weight_heavy):
         now = time.time()
         counts = live_worker_counts(config, [target])
         recent = read_recent(recent_file_path(config), recent_start_seconds(config), now)
@@ -1106,7 +1199,7 @@ def judge_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
                     refusal = 'a heavy job already runs there (%s), %s' % (busy[target], refusal)
                 # The heavy rule (a heavy job alone) holds even under --force-host; only the 5 small job limit can be forced.
                 return {'ok': False, 'host': target, 'reason': refusal, 'heavy_rule': is_heavy or target in busy}
-        elif target in busy:
+        elif target in busy and is_heavy:
             return {'ok': False, 'host': name, 'reason': 'a heavy job already runs there (%s), a second would overload it' % busy[target]}
     ceiling = ceiling_for(name, config) if name else None
     if name is None or ceiling is None:
@@ -1121,8 +1214,12 @@ def judge_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
     load, cores, _, _ = sample
     local_host = config.get('local_host') if isinstance(config.get('local_host'), str) else None
     if not host_over_load(name, load, cores, ceiling, local_host):
+        refusal = heavy_weight_refusal(load, cores, name in busy) if weight_heavy else None
+        if refusal:
+            # #2671: the same heavy weight guard as pick. --force-host lifts it like a load limit.
+            return {'ok': False, 'host': name, 'reason': refusal}
         return {'ok': True, 'host': name, 'load_1m': load, 'ceiling': ceiling}
-    alt = pick_host(config, spec_path, repo_selector, repo_path=repo_path)
+    alt = pick_host(config, spec_path, repo_selector, repo_path=repo_path, tier=tier)
     return {
         'ok': False,
         'host': name,
@@ -1165,6 +1262,10 @@ def format_line(result: dict) -> str:
         line += ' workers=%s/%s' % (result['workers'], result['cap'])
         return line
     reason = result.get('reason') or 'unknown'
+    refusals = result.get('refusals') or {}
+    if refusals:
+        # #2671: every skipped host names its reason, never a bare load.
+        return 'worker-placement: refused (%s) %s' % (reason, ' '.join('%s=%s' % kv for kv in sorted(refusals.items())))
     if 'worker cap' in reason and not result.get('loads'):
         parts = ' '.join('%s=%s' % (h, v) for h, v in sorted((result.get('workers') or {}).items()))
         return 'worker-placement: refused (%s) %s' % (reason, parts)
@@ -1190,7 +1291,8 @@ def cmd_pick(args: argparse.Namespace) -> int:
     except FleetConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    result = pick_host(cfg, spec, args.repo, record=args.record, agent=args.agent, repo_path=args.repo_path)
+    result = pick_host(cfg, spec, args.repo, record=args.record, agent=args.agent, repo_path=args.repo_path,
+                       tier=args.tier)
     if args.json:
         print(json.dumps(result, separators=(',', ':')))
     else:
@@ -1238,7 +1340,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     result = check_host(cfg, args.host, Path(args.spec) if args.spec else None, args.repo, args.coordinator,
-                        repo_path=args.repo_path)
+                        repo_path=args.repo_path, tier=args.tier)
     result['line'] = format_check_line(result)
     print(json.dumps(result, separators=(',', ':')))
     return 0 if result['ok'] else 1
@@ -1285,6 +1387,7 @@ def main() -> int:
     pick.add_argument('--json', action='store_true', help='Emit JSON instead of one line')
     pick.add_argument('--record', action='store_true', help='Remember this start so the next pick counts it')
     pick.add_argument('--agent', default=None, help='Skip hosts this agent cannot start on (antigravity signed out)')
+    pick.add_argument('--tier', default=None, help='Builder tier; strong makes a builder job heavy weight (#2671)')
     pick.set_defaults(func=cmd_pick)
     unrecord = sub.add_parser('unrecord', help='Forget the newest recorded start on a host (a start that failed early)')
     unrecord.add_argument('--host', required=True)
@@ -1307,6 +1410,7 @@ def main() -> int:
     check.add_argument('--repo-path', default=None)
     check.add_argument('--config', default=None)
     check.add_argument('--coordinator', action='store_true', help='The host is the one this script runs on')
+    check.add_argument('--tier', default=None, help='Builder tier; strong makes a builder job heavy weight (#2671)')
     check.set_defaults(func=cmd_check)
     reason = sub.add_parser('reason-host', help='Host a --force-host reason maps to')
     reason.add_argument('--reason', required=True)
