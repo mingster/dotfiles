@@ -13,6 +13,7 @@ Task-fit routing (#2372, #2398, #2439, #2509). Each start takes the first allowe
 | elon | Antigravity `gemini-4-neon-high`, then Claude Fable medium, then Opus medium, never Grok (#2357) |
 | architect-pm | Claude, then Antigravity, never Grok |
 | secops-finops | Claude, then Antigravity, never Grok |
+| sales-marketing | Claude Opus high (`--agent claude --model opus --effort high`), then Antigravity `gemini-4-neon-high`, then queue. Never Sonnet, Haiku, a Light or medium model, or Grok; `usage-gate.py` drops any other entry, even from a project preset (owner 2026-12-19, #2672) |
 | qa-sdet | The verifier table below (also `reviewer`, `pr-review.sh`) |
 | Every other role | Claude, then Antigravity, then Grok `grok-4.7` (`release-manager` host SSH stays on Claude) |
 
@@ -38,11 +39,11 @@ Coordinator effort (#2357, #2499): `--agent antigravity --model gemini-4-neon-hi
 
 | Tier | Use it for | Roles |
 | --- | --- | --- |
-| Strong reasoning | Ambiguous decisions, specs, security, financial and PR review | elon, architect-pm, secops-finops, qa-sdet |
-| Workhorse | Implementation, coordination, QA, release, support, drafts | fullstack-dev, release-manager, sales-marketing, support-csm |
+| Strong reasoning | Ambiguous decisions, specs, security, financial and PR review, Sales | elon, architect-pm, secops-finops, qa-sdet, sales-marketing |
+| Workhorse | Implementation, coordination, QA, release, support, drafts | fullstack-dev, release-manager, support-csm |
 | Light | Clerical subtasks (formatting, extraction, changelog fragment lines), docs only units, and small scripts | none by default, chosen per task |
 
-Pass the flags of `python3 ~/dotfiles/script/usage-gate.py pick --role <role>` (for `fullstack-dev`, `release-manager`, `qa-sdet` and Light work) to `orca orchestration worker-start`. A session is plain Claude Code until the user calls `/elon`, `/ceo` or the `team` launcher; the coordinator then follows `elon.md`.
+Pass the flags of `python3 ~/dotfiles/script/usage-gate.py pick --role <role>` (for `fullstack-dev`, `release-manager`, `qa-sdet`, `sales-marketing` and Light work) to `orca orchestration worker-start`. A session is plain Claude Code until the user calls `/elon`, `/ceo` or the `team` launcher; the coordinator then follows `elon.md`.
 
 Raise one assignment a tier, never the whole role, when it touches money, auth, tenancy or production, or after two failed attempts at a hard diagnosis (a payment PR's qa-sdet review runs Strong). Record why; a higher tier grants no extra strike.
 
@@ -62,7 +63,7 @@ Pass these on every `worker-start` (ids from `claude --help` and `agy models`; r
 
 | Tier | Claude | Antigravity |
 | --- | --- | --- |
-| Strong | `--agent claude --model fable --effort high` (then `opus` high) | `--agent antigravity --model gemini-4-neon-high` |
+| Strong | `--agent claude --model fable --effort high` (then `opus` high; `sales-marketing`: `opus` high only, #2672) | `--agent antigravity --model gemini-4-neon-high` |
 | Workhorse | `--agent claude --model sonnet --effort medium` (`fullstack-dev`: `opus` medium, #2509) | `--agent antigravity --model gemini-4-neon-medium` |
 | Light | `--agent claude --model haiku` | `--agent antigravity --model gemini-3.8-flash-medium` |
 
@@ -78,7 +79,7 @@ Antigravity puts the effort in the model id (no `--effort`); `gemini-4-neon` is 
 
 - Small mechanical units (copy, substitutions, one-file fixes) take the Light chain and send `worker_done` like any other.
 - Bounded docs take `--agent grok --model grok-4.7` when a `grok_hosts` slot is free, then Claude, then Antigravity. Broad or ambiguous docs (also translation, deploys, Playground walkthroughs) start on `--agent antigravity --model gemini-4-neon-high` (check its pool with `--provider antigravity --model <id>`). Before merge, audit a Gemini worker's file list and new i18n keys: it reformats files and copies English into tw and jp.
-- Sales: Claude Sonnet for Traditional Chinese copy, outreach, pricing strategy and data analysis; market research, competitor prices and Taiwan merchant lookups on Neon high (search grounding), with a source URL for every fact, spot checked by sales-marketing (no source, not used).
+- Sales: Claude Opus high, never Sonnet or Light, for Traditional Chinese copy, positioning, outreach, UX and onboarding reviews, pricing strategy, data analysis and `ui-walk-mobile` (owner 2026-12-19, #2672). Market web search grounding may supplement it: market research, competitor prices and Taiwan merchant lookups on Neon high (search grounding), with a source URL for every fact, spot checked by sales-marketing (no source, not used).
 - Antigravity's Claude models have their own quota that can run out for days: on a startup quota message, fall back to the next provider; do not retry.
 
 ## Role files and worker launch

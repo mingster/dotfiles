@@ -161,17 +161,17 @@
       ]
     },
     "sales-marketing": {
-      "tier": "workhorse",
-      "description": "Customer messaging, market analysis, and product copy",
+      "tier": "strong",
+      "description": "Customer messaging, market analysis, and product copy. Claude Opus high, then Antigravity Neon high, never Sonnet, Light or Grok (owner 2026-12-19, dotfiles#2672)",
       "chain": [
         {
           "provider": "claude",
-          "model": "sonnet",
-          "effort": "medium"
+          "model": "opus",
+          "effort": "high"
         },
         {
           "provider": "antigravity",
-          "model": "gemini-4-neon-medium"
+          "model": "gemini-4-neon-high"
         }
       ]
     },
