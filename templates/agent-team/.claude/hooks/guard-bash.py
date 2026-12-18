@@ -2577,6 +2577,28 @@ PROTECTED_PATHS = (
     "docs/intent/",
 )
 OWNER_TRAILER = re.compile(r"Owner-approved:\s*\S", re.I)
+INTENT_FILE = re.compile(r"docs/intent/[^/]+/[^/]+\.md")
+STATUS_LINE = re.compile(r"(?im)status:(.*)$")
+
+
+def is_proposed_status(text):
+    """A draft intent: it has a Status line, every Status line reads Proposed, and none reads Accepted or Shipped.
+    Anything else (no Status line, a missing or unreadable file) is not a draft."""
+    lines = STATUS_LINE.findall(text or "")
+    return bool(lines) and all(re.search(r"\bProposed\b", ln, re.I) and not re.search(r"\b(Accepted|Shipped)\b", ln, re.I)
+                               for ln in lines)
+
+
+def intent_draft(path, landing, before):
+    """True when `path` is a file of a draft intent folder (docs/intent/<slug>/<name>.md): the intent.md that lands
+    is Proposed, and it was not Accepted before. `landing(rel)` and `before(rel)` return a file's text or None."""
+    if not INTENT_FILE.fullmatch(path):
+        return False
+    intent = "/".join(path.split("/")[:3]) + "/intent.md"
+    if not is_proposed_status(landing(intent)):
+        return False
+    old = before(intent)
+    return old is None or is_proposed_status(old)
 GRILL_LINE = re.compile(
     r"(?i)\Agrill approved:[ \t]+(coordinator|owner|elon)[ \t]+(\d{4}-\d{2}-\d{2})\Z"
 )
@@ -2728,7 +2750,9 @@ def check_role_file_gate(base, args):
 
     for sha in shas:
         changed = (gate_run([*git, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha], None) or "").split()
-        files = {f for f in changed if is_protected(f)}
+        files = {f for f in changed if is_protected(f) and not intent_draft(
+            f, lambda rel: gate_run([*git, "show", f"{sha}:{rel}"], None),
+            lambda rel: gate_run([*git, "show", f"{sha}^:{rel}"], None))}
         message = gate_run([*git, "show", "-s", "--format=%B", sha], None) or ""
         if files and not OWNER_TRAILER.search(message):
             deny_role_files(files, f"Commit {sha[:9]}")
@@ -5211,7 +5235,24 @@ def check_commit_step(step, pending):
         if managed:
             deny_template_managed(managed[0])
     staged = {f for f in staged if not exempt(f)}
-    files = {f for f in staged if is_protected(f)} | ship_protected(staged)
+
+    def landing(rel):
+        # A path the command adds or stages in the worktree lands from the worktree, every other one from the index.
+        if rel in extra:
+            top = (gate_run(["git", "-C", step.folder, "rev-parse", "--show-toplevel"], None) or step.folder).strip()
+            try:
+                with open(os.path.join(top, rel), errors="replace") as fh:
+                    return fh.read(65536)
+            except OSError:
+                return None
+        return gate_run(["git", "-C", step.folder, "show", f":{rel}"], None)
+
+    def before(rel):
+        return gate_run(["git", "-C", step.folder, "show", f"HEAD:{rel}"], None)
+
+    # script/lib/protected-paths.sh also lists docs/intent/, so a draft must leave both sets.
+    ship_set = ship_protected(staged)
+    files = {f for f in staged if (is_protected(f) or f in ship_set) and not intent_draft(f, landing, before)}
     if files and not OWNER_TRAILER.search(RAW_COMMAND + "\n" + commit_message_file(rest, ["-C", step.folder])):
         deny_role_files(files, "This commit")
 

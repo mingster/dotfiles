@@ -2614,5 +2614,127 @@ class ChainedGateEdges(ChainedRepo):
                 self.assertRefused(command)
 
 
+class ProposedIntentDrafts(GuardTest):
+    """A `Status: Proposed` intent folder commits without an Owner-approved trailer (the worker guard refuses
+    that trailer, so a draft PR could never land). Accepted intents, hook files and protected lib files still need one."""
+    PROPOSED = "# Intent\n\nStatus: Proposed 2026-12-18\n\nbody\n"
+    ACCEPTED = "# Intent\n\nStatus: Accepted 2026-12-19\n\nbody\n"
+
+    def setUp(self):
+        super().setUp()
+        self.repo = os.path.join(self.home, "repo")
+        os.makedirs(self.repo)
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "t@example.invalid")
+        self.git("config", "user.name", "t")
+        self.git("config", "commit.gpgsign", "false")
+        self.write("README.md", "init\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "init")
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+
+    def write(self, rel, text):
+        path = os.path.join(self.repo, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def land(self, files, message="setup"):
+        """Commit files directly with git (no hook), to set up the state a later hook call starts from."""
+        for rel, text in files.items():
+            self.write(rel, text)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+
+    def bash(self, command):
+        payload = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": self.repo}
+        out = subprocess.run([sys.executable, HOOK], input=json.dumps(payload), text=True, capture_output=True,
+                             env=dict(os.environ, HOME=self.home), cwd=self.repo, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)["hookSpecificOutput"]["permissionDecisionReason"] if out.stdout.strip() else None
+
+    def test_proposed_draft_commit_without_trailer_allowed(self):
+        self.write("docs/intent/a/intent.md", self.PROPOSED)
+        self.git("add", "-A")
+        self.assertAllowed('git commit -m "draft intent"')
+
+    def test_proposed_sibling_docs_allowed_without_trailer(self):
+        self.land({"docs/intent/a/intent.md": self.PROPOSED})
+        self.write("docs/intent/a/spec.md", "# Spec\n")
+        self.write("docs/intent/a/tickets.md", "# Tickets\n")
+        self.git("add", "-A")
+        self.assertAllowed('git commit -m "draft spec"')
+
+    def test_proposed_status_with_history_allowed(self):
+        self.write("docs/intent/a/intent.md", "Status: Proposed 2026-12-18 · Rejected 2026-12-20\n")
+        self.git("add", "-A")
+        self.assertAllowed('git commit -m "draft intent"')
+
+    def test_accepted_intent_refused_without_trailer(self):
+        for text in (self.ACCEPTED, "Status: Proposed 2026-12-18 · Accepted 2026-12-19\n"):
+            with self.subTest(text=text):
+                self.git("reset", "-q", "--hard", "HEAD")
+                self.write("docs/intent/a/intent.md", text)
+                self.git("add", "-A")
+                self.assertDenied('git commit -m "accept intent"', "Owner-approved:")
+
+    def test_intent_without_status_refused_without_trailer(self):
+        self.write("docs/intent/a/intent.md", "# Intent\n\nno status line\n")
+        self.git("add", "-A")
+        self.assertDenied('git commit -m "intent"', "Owner-approved:")
+
+    def test_sibling_without_intent_md_refused(self):
+        self.write("docs/intent/b/spec.md", "# Spec\n")
+        self.git("add", "-A")
+        self.assertDenied('git commit -m "orphan spec"', "Owner-approved:")
+
+    def test_flip_from_accepted_to_proposed_refused(self):
+        self.land({"docs/intent/a/intent.md": self.ACCEPTED})
+        self.write("docs/intent/a/intent.md", self.PROPOSED)
+        self.git("add", "-A")
+        self.assertDenied('git commit -m "reopen"', "Owner-approved:")
+
+    def test_hook_and_protected_lib_paths_still_refused(self):
+        for rel in ("templates/agent-team/.claude/hooks/guard-bash.py", "script/lib/protected-paths.sh"):
+            with self.subTest(rel=rel):
+                self.git("reset", "-q", "--hard", "HEAD")
+                self.write(rel, "x\n")
+                self.git("add", "-A")
+                self.assertDenied('git commit -m "tweak guard"', "Owner-approved:")
+
+    def test_proposed_draft_mixed_with_hook_file_refused(self):
+        self.write("docs/intent/a/intent.md", self.PROPOSED)
+        self.write("templates/agent-team/.claude/hooks/guard-bash.py", "x\n")
+        self.git("add", "-A")
+        self.assertDenied('git commit -m "draft and hook"', "Owner-approved:")
+
+    def test_chained_add_then_commit_uses_the_file_that_lands(self):
+        self.write("docs/intent/a/intent.md", self.PROPOSED)
+        self.assertAllowed("git add docs/intent/a/intent.md && git commit -m draft")
+        self.git("reset", "-q", "--hard", "HEAD")
+        self.write("docs/intent/a/intent.md", self.ACCEPTED)
+        self.assertDenied("git add docs/intent/a/intent.md && git commit -m accept", "Owner-approved:")
+
+    def test_commit_all_uses_the_worktree_file(self):
+        self.land({"docs/intent/a/intent.md": self.PROPOSED})
+        self.write("docs/intent/a/intent.md", self.PROPOSED + "more\n")
+        self.assertAllowed('git commit -a -m "edit draft"')
+        self.write("docs/intent/a/intent.md", self.ACCEPTED)
+        self.assertDenied('git commit -a -m "accept"', "Owner-approved:")
+
+    def test_push_allows_proposed_and_refuses_accepted(self):
+        bare = os.path.join(self.home, "origin.git")
+        subprocess.run(["git", "init", "-q", "--bare", bare], check=True, capture_output=True)
+        self.git("remote", "add", "origin", bare)
+        self.git("push", "-q", "origin", "main")
+        self.git("checkout", "-q", "-b", "draft")
+        self.land({"docs/intent/a/intent.md": self.PROPOSED}, "draft")
+        self.assertAllowed("git push -q origin draft")
+        self.land({"docs/intent/b/intent.md": self.ACCEPTED}, "accept")
+        self.assertDenied("git push -q origin draft", "Owner-approved:")
+
+
 if __name__ == "__main__":
     unittest.main()
