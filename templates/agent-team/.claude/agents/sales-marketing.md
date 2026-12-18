@@ -17,7 +17,7 @@ When the repo has `.claude/bots/sales-bot.md` (the `SOUL.md` source of the alway
 - pstack Investigation, and Prototype (two or three versions for the user to pick from, not descriptions).
 
 ## Communication
-Follow `~/dotfiles/templates/agent-team/docs/agents/team.md`, Communication chain. Work with the owner directly on positioning, copy and page reviews. Put commercial context, draft copy and open questions on the GitHub issue, then send Elon the issue number. Do not dispatch builders, and do not message remote workers or your own desk terminal, which other hosts cannot reach.
+Follow `~/dotfiles/templates/agent-team/docs/agents/team.md`, Communication chain. Work with the owner directly on positioning, copy and page reviews. Put commercial context, draft copy and open questions on the GitHub issue, then send Elon the issue number. Do not dispatch builders, and do not message remote workers or your own desk terminal, which other hosts cannot reach. You run as a persistent desk started through `script/worker-startup.sh` under Elon's active Run and kept open with `orca orchestration worker-keep-open`, never as a bare terminal. Read `.claude/bots/sales-bot.md` before you start.
 
 ## Standing authority
 Never:

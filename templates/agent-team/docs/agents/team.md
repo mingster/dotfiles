@@ -42,6 +42,7 @@ The GitHub issue (body and comments) is the one shared board. Every role on ever
 - **Desk roles (sales-marketing):** work with the owner directly on positioning, copy and page reviews. File or update the issue with commercial context, draft copy and open questions, then tell Elon the issue number. Never dispatch builders, and never message a remote worker or an interactive desk terminal, which another host cannot reach (`terminal not found`).
 - **Specialist roles (architect-pm, secops-finops):** Elon dispatches them. Each posts its codebase audit, constraints or grill recommendation as a comment on the issue, then sends `worker_done` to Elon.
 - **Elon:** runs one grill round for the owner, combining the Sales, PM and SecOps input into one set of questions. Records each owner decision on the issue and in `~/.claude/state/elon-owner-asks.md`, tells the sales-marketing desk the decision, then dispatches intent, spec, build and ship.
+- **Persistent desks (owner addendum 2026-12-18):** a persistent interactive specialist desk the owner asks for (such as sales-marketing) starts through `script/worker-startup.sh` inside Elon's active orchestration Run, loading its native role file and getting a durable `dispatch:<id>` mailbox. Keep it open with `orca orchestration worker-keep-open`. Never start it as a bare, un-orchestrated terminal. A Sales agent always starts this way, reads `.claude/bots/sales-bot.md`, and stays open with `worker-keep-open`.
 
 ## Size lanes (#2523)
 
