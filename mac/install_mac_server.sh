@@ -213,6 +213,7 @@ formulae=(
   tmux
   asdf
   starship
+  lazygit
   zsh-completions
   libpq
 )
@@ -246,6 +247,24 @@ else
     done <<<"$insecure"
   fi
 fi
+
+step "Shell and tool config (starship, lazygit)"
+# link_config <source> <target>: link a missing or already linked target; a real file or
+# folder there is the user's own, so it stays and the run prints a note.
+link_config() {
+  if [ -e "$2" ] && [ ! -L "$2" ]; then
+    echo "note: $2 exists and is not a link; kept. Move it away and rerun to use $1." >&2
+  else
+    run ln -sfn "$1" "$2"
+  fi
+}
+run mkdir -p "$HOME/.config" "$HOME/Library/Application Support/lazygit"
+# .zshrc runs starship init; link it and .zshenv when this script runs without install.sh.
+link_config "$DOTFILES/.zshrc" "$HOME/.zshrc"
+link_config "$DOTFILES/.zshenv" "$HOME/.zshenv"
+link_config "$DOTFILES/.config/starship.toml" "$HOME/.config/starship.toml"
+link_config "$DOTFILES/.config/lazygit" "$HOME/.config/lazygit"
+link_config "$DOTFILES/.config/lazygit/config.yml" "$HOME/Library/Application Support/lazygit/config.yml"
 
 if [ "$skip_casks" -eq 0 ]; then
   step "Homebrew casks (Orca, Cursor, Antigravity, Chrome Dev)"

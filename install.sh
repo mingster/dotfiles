@@ -6,6 +6,20 @@
 # or the repo path repeats the same link chain).
 DOTFILES_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
+# --server or DOTFILES_MAC_SERVER=1: a headless or agent Mac. macOS runs mac/install_mac_server.sh
+# instead of mac/system_setup.sh, and the desktop app setups (Claude Desktop, Obsidian, VS Code, Zed) are skipped.
+server=0
+[ "${DOTFILES_MAC_SERVER:-}" = "1" ] && server=1
+for arg in "$@"; do
+  case "$arg" in
+    --server) server=1 ;;
+    *)
+      echo "install: unknown option: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
 # A linked worktree (agent or review copy) must never repoint the account's real home at itself.
 # Same test home rule as setup-agent-skills.sh, checked before the first write to HOME (#797).
 # shellcheck disable=SC1091
@@ -80,8 +94,13 @@ fi
 
 case "$OSTYPE" in
   darwin*)
-    echo "dotfiles: macOS — running mac/system_setup.sh"
-    bash "$DOTFILES_ROOT/mac/system_setup.sh"
+    if [ "$server" -eq 1 ]; then
+      echo "dotfiles: macOS server, running mac/install_mac_server.sh"
+      bash "$DOTFILES_ROOT/mac/install_mac_server.sh"
+    else
+      echo "dotfiles: macOS — running mac/system_setup.sh"
+      bash "$DOTFILES_ROOT/mac/system_setup.sh"
+    fi
     ;;
   linux-gnu* | linux-musl*)
     if [ ! -r /etc/os-release ]; then
@@ -127,13 +146,13 @@ bash "$DOTFILES_ROOT/script/install-agent-clis.sh" || exit 1
 
 # AI tooling and editor config (install app first if needed, then configure)
 bash "$DOTFILES_ROOT/script/setup-claude-code.sh"
-bash "$DOTFILES_ROOT/script/setup-claude-desktop.sh"
+[ "$server" -eq 1 ] || bash "$DOTFILES_ROOT/script/setup-claude-desktop.sh"
 bash "$DOTFILES_ROOT/script/setup-cursor.sh"
 bash "$DOTFILES_ROOT/script/setup-orca.sh"
-bash "$DOTFILES_ROOT/script/setup-obsidian.sh"
-bash "$DOTFILES_ROOT/script/setup-vscode.sh"
+[ "$server" -eq 1 ] || bash "$DOTFILES_ROOT/script/setup-obsidian.sh"
+[ "$server" -eq 1 ] || bash "$DOTFILES_ROOT/script/setup-vscode.sh"
 bash "$DOTFILES_ROOT/script/setup-antigravity.sh"
-bash "$DOTFILES_ROOT/script/setup-zed.sh"
+[ "$server" -eq 1 ] || bash "$DOTFILES_ROOT/script/setup-zed.sh"
 bash "$DOTFILES_ROOT/script/setup-grok.sh"
 
 case "$OSTYPE" in

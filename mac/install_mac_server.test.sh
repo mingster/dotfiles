@@ -153,7 +153,113 @@ check "no ticket: tune-ups skipped with a note" "grep -q 'note: root tuneup skip
 check "no ticket: pmset never runs" "! grep -q '^pmset ' '$log'"
 check "no ticket: no prompting sudo call" "! grep '^sudo ' '$log' | grep -qv '^sudo -n '"
 
-# 9. Lint.
+# 9. lazygit and starship (#2681): the formula, the config links, and .zshrc/.zshenv when missing.
+appsup="$HOME/Library/Application Support/lazygit"
+rm -rf "$HOME/.config" "$HOME/Library" "$HOME/.zshrc" "$HOME/.zshenv"
+run_script "$no_brew:$tools" --dry-run >"$tmp/dry-cfg.out"
+check "dry-run installs lazygit" "grep -q 'would run: brew install lazygit' '$tmp/dry-cfg.out'"
+check "dry-run links starship.toml" "grep -q 'would run: ln -sfn $tmp/dotfiles/.config/starship.toml $HOME/.config/starship.toml' '$tmp/dry-cfg.out'"
+check "dry-run links the lazygit folder" "grep -q 'would run: ln -sfn $tmp/dotfiles/.config/lazygit $HOME/.config/lazygit' '$tmp/dry-cfg.out'"
+check "dry-run links lazygit config.yml" "grep -q 'would run: ln -sfn $tmp/dotfiles/.config/lazygit/config.yml $appsup/config.yml' '$tmp/dry-cfg.out'"
+check "dry-run links ~/.zshrc and ~/.zshenv" "grep -q 'ln -sfn $tmp/dotfiles/.zshrc $HOME/.zshrc' '$tmp/dry-cfg.out' && grep -q 'ln -sfn $tmp/dotfiles/.zshenv $HOME/.zshenv' '$tmp/dry-cfg.out'"
+check "dry-run creates no config" "[ ! -e '$HOME/.config' ] && [ ! -e '$HOME/Library' ] && [ ! -L '$HOME/.zshrc' ]"
+run_script "$stubs:$tools" >/dev/null
+run_script "$stubs:$tools" >"$tmp/cfg2.out"
+check "run links starship.toml" "[ \"\$(readlink '$HOME/.config/starship.toml')\" = '$tmp/dotfiles/.config/starship.toml' ]"
+check "run links the lazygit folder" "[ \"\$(readlink '$HOME/.config/lazygit')\" = '$tmp/dotfiles/.config/lazygit' ]"
+check "run links lazygit config.yml" "[ \"\$(readlink '$appsup/config.yml')\" = '$tmp/dotfiles/.config/lazygit/config.yml' ]"
+check "run links ~/.zshrc and ~/.zshenv" "[ \"\$(readlink '$HOME/.zshrc')\" = '$tmp/dotfiles/.zshrc' ] && [ \"\$(readlink '$HOME/.zshenv')\" = '$tmp/dotfiles/.zshenv' ]"
+check "second run nests no link in the lazygit folder" "[ ! -e '$tmp/dotfiles/.config/lazygit/lazygit' ] && [ ! -L '$tmp/dotfiles/.config/lazygit/lazygit' ]"
+rm -f "$HOME/.zshrc" "$HOME/.config/starship.toml"
+printf '# my zshrc\n' >"$HOME/.zshrc"
+printf '# my starship\n' >"$HOME/.config/starship.toml"
+run_script "$stubs:$tools" >"$tmp/own.out"
+own_rc=$?
+check "own ~/.zshrc is kept" "[ ! -L '$HOME/.zshrc' ] && grep -qx '# my zshrc' '$HOME/.zshrc'"
+check "own starship.toml is kept" "[ ! -L '$HOME/.config/starship.toml' ] && grep -qx '# my starship' '$HOME/.config/starship.toml'"
+check "own files print a note and the run goes on" "[ $own_rc -eq 0 ] && grep -q 'note: $HOME/.zshrc exists and is not a link; kept' '$tmp/own.out'"
+rm -rf "$HOME/.config" "$HOME/Library" "$HOME/.zshrc" "$HOME/.zshenv"
+
+# 10. mac/system_setup.sh keeps ~/.local/bin, writes PATH lines past a symlinked ~/.zprofile,
+# and hands --server or DOTFILES_MAC_SERVER=1 to install_mac_server.sh. It has no dry run, so it
+# runs in its own HOME on stubs; uname -m names no real arch, so no real brew shellenv is loaded.
+ss_home="$tmp/ss-home"
+ss_stubs="$tmp/ss-stubs"
+mkdir -p "$ss_home/dotfiles/mac/bin" "$ss_home/dotfiles/script" "$ss_stubs"
+for s in brew gh git chsh curl uname; do
+  printf '#!/bin/sh\necho "%s $*" >>"%s"\n' "$s" "$log" >"$ss_stubs/$s"
+done
+printf 'echo testarch\n' >>"$ss_stubs/uname"
+chmod +x "$ss_stubs"/*
+printf '#!/bin/sh\necho mytool\n' >"$ss_home/dotfiles/mac/bin/mytool"
+printf '#!/bin/sh\necho "install_mac_server $*" >>"%s"\n' "$log" >"$ss_home/dotfiles/mac/install_mac_server.sh"
+printf '#!/bin/sh\nexit 0\n' >"$ss_home/dotfiles/mac/osxprep.sh"
+for s in install_asdf install_node install_java_dev install_claude install_zed; do
+  printf '#!/bin/sh\nexit 0\n' >"$ss_home/dotfiles/script/$s.sh"
+done
+for t in chmod mktemp cp ls; do [ -e "$tools/$t" ] || ln -s "$(type -P "$t")" "$tools/$t"; done
+run_setup() { # <args...>
+  : >"$log"
+  env -i HOME="$ss_home" PATH="$ss_stubs:$tools" SHELL=/bin/zsh TMPDIR="$tmp" DOTFILES_MAC_SERVER="${DOTFILES_MAC_SERVER:-}" \
+    "$tools/bash" "$root/mac/system_setup.sh" "$@" </dev/null 2>&1
+}
+mkdir -p "$ss_home/.local/bin"
+printf 'agy\n' >"$ss_home/.local/bin/agy"
+printf 'claude\n' >"$ss_home/.local/bin/claude"
+run_setup >"$tmp/ss.out"
+check "system_setup runs on the stubs" "grep -q '^brew update' '$log'"
+check "system_setup keeps other CLIs in ~/.local/bin" "[ -f '$ss_home/.local/bin/agy' ] && [ -f '$ss_home/.local/bin/claude' ]"
+check "system_setup links mac/bin scripts into ~/.local/bin" "[ \"\$(readlink '$ss_home/.local/bin/mytool')\" = '$ss_home/dotfiles/mac/bin/mytool' ]"
+check "system_setup does not hand over without --server" "! grep -q '^install_mac_server' '$log'"
+rm -rf "$ss_home/.local/bin"
+ln -s "$ss_home/dotfiles/mac/bin" "$ss_home/.local/bin"
+run_setup >/dev/null
+check "system_setup replaces the old ~/.local/bin link with a folder" "[ -d '$ss_home/.local/bin' ] && [ ! -L '$ss_home/.local/bin' ] && [ -L '$ss_home/.local/bin/mytool' ]"
+check "system_setup leaves mac/bin itself alone" "[ -f '$ss_home/dotfiles/mac/bin/mytool' ] && [ ! -L '$ss_home/dotfiles/mac/bin/mytool' ]"
+printf '# tracked zprofile\n' >"$ss_home/dotfiles/.zprofile"
+ln -sfn "$ss_home/dotfiles/.zprofile" "$ss_home/.zprofile"
+run_setup >/dev/null
+run_setup >/dev/null
+check "system_setup: symlinked zprofile untouched" "[ \"\$(cat '$ss_home/dotfiles/.zprofile')\" = '# tracked zprofile' ]"
+check "system_setup: asdf line goes to ~/.zshenv.local once" "[ \"\$(grep -c 'asdf}/shims' '$ss_home/.zshenv.local')\" -eq 1 ]"
+run_setup --server --dry-run >/dev/null
+check "system_setup --server hands over the other flags" "grep -qx 'install_mac_server --dry-run' '$log'"
+check "system_setup --server runs no desktop step" "! grep -q '^brew ' '$log'"
+DOTFILES_MAC_SERVER=1 run_setup >/dev/null
+check "DOTFILES_MAC_SERVER=1 hands over to install_mac_server.sh" "grep -qx 'install_mac_server ' '$log' && ! grep -q '^brew ' '$log'"
+
+# 11. install.sh --server or DOTFILES_MAC_SERVER=1 on macOS runs the server installer and skips desktop apps.
+inst="$tmp/inst"
+mkdir -p "$inst/script/lib" "$inst/mac" "$tmp/inst-home"
+cp "$root/install.sh" "$inst/install.sh"
+cp "$root/script/lib/dotfiles-source.sh" "$inst/script/lib/"
+for s in mac/install_mac_server mac/system_setup script/setup-agent-skills script/install-agent-clis \
+  script/setup-claude-code script/setup-claude-desktop script/setup-cursor script/setup-orca script/setup-obsidian \
+  script/setup-vscode script/setup-antigravity script/setup-zed script/setup-grok; do
+  printf '#!/bin/sh\necho "%s" >>"%s"\n' "$s" "$log" >"$inst/$s.sh"
+done
+run_install() { # <args...>
+  : >"$log"
+  env -i HOME="$tmp/inst-home" PATH="$ss_stubs:$tools" OSTYPE=darwin22 DOTFILES_SKIP_SETUP_CHECK=1 \
+    DOTFILES_MAC_SERVER="${DOTFILES_MAC_SERVER:-}" "$tools/bash" "$inst/install.sh" "$@" </dev/null >/dev/null 2>&1
+}
+desktop_apps='^script/setup-\(claude-desktop\|obsidian\|vscode\|zed\)$'
+kept='script/setup-agent-skills script/install-agent-clis script/setup-claude-code script/setup-cursor script/setup-orca script/setup-antigravity script/setup-grok'
+run_install
+check "install.sh on a desktop Mac runs system_setup.sh" "grep -qx mac/system_setup '$log' && ! grep -q install_mac_server '$log'"
+check "install.sh on a desktop Mac runs the desktop app setups" "[ \"\$(grep -c '$desktop_apps' '$log')\" -eq 4 ]"
+for mode in "--server" "env"; do
+  if [ "$mode" = env ]; then DOTFILES_MAC_SERVER=1 run_install; else run_install --server; fi
+  check "install.sh $mode runs install_mac_server.sh" "grep -qx mac/install_mac_server '$log' && ! grep -q mac/system_setup '$log'"
+  check "install.sh $mode skips the desktop app setups" "! grep -q '$desktop_apps' '$log'"
+  for k in $kept; do
+    check "install.sh $mode still runs $k" "grep -qx '$k' '$log'"
+  done
+done
+run_install --bogus
+check "install.sh refuses an unknown option" "[ ! -s '$log' ]"
+
+# 12. Lint.
 check "shellcheck passes" "shellcheck -x '$script' '$0'"
 
 echo "$pass passed, $fail failed"

@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Desktop Mac setup (your own computer): Homebrew, desktop apps, fonts, kitty, cron LaunchAgent.
+# A headless or agent Mac server uses mac/install_mac_server.sh instead. Run this script with
+# --server, or with DOTFILES_MAC_SERVER=1, and it hands over to mac/install_mac_server.sh with
+# the other arguments.
 
 # If run with sh, re-exec under bash so bash-specific features work
 if [ -z "$BASH_VERSION" ]; then
@@ -8,6 +12,20 @@ if [ -z "$BASH_VERSION" ]; then
     echo "This script requires bash. Please run with bash." >&2
     exit 1
   fi
+fi
+
+server=0
+[ "${DOTFILES_MAC_SERVER:-}" = "1" ] && server=1
+server_args=()
+for arg in "$@"; do
+  if [ "$arg" = "--server" ]; then
+    server=1
+  else
+    server_args+=("$arg")
+  fi
+done
+if [ "$server" -eq 1 ]; then
+  exec bash "$HOME/dotfiles/mac/install_mac_server.sh" "${server_args[@]}"
 fi
 
 echo ""
@@ -21,26 +39,33 @@ sh $HOME/dotfiles/mac/osxprep.sh
 # Install if we don't have it
 if ! command -v brew >/dev/null 2>&1; then
     echo "Installing homebrew..."
+    # No terminal: the Homebrew installer must not wait for a key press.
+    [ -t 0 ] || export NONINTERACTIVE=1
     /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 fi
+
+# A symlinked ~/.zprofile points into the dotfiles repo (install.sh links it), so writing there
+# would dirty a tracked file: use ~/.zshenv.local, which the tracked .zshenv sources.
+profile="$HOME/.zprofile"
+[ -L "$profile" ] && profile="$HOME/.zshenv.local"
 
 architecture=$(uname -m)
 if [ "$architecture" == "arm64" ]; then
     #echo "This Mac is using Apple Silicon."
     # Add to path (only apple silicon macbooks); idempotent — do not duplicate lines
-    if [ -f "$HOME/.zprofile" ] && grep -q '/opt/homebrew/bin/brew shellenv' "$HOME/.zprofile" 2>/dev/null; then
+    if [ -f "$profile" ] && grep -q '/opt/homebrew/bin/brew shellenv' "$profile" 2>/dev/null; then
         :
     else
-        echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> "$HOME/.zprofile"
+        echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> "$profile"
     fi
     eval "$(/opt/homebrew/bin/brew shellenv)"
 elif [ "$architecture" == "x86_64" ]; then
     #echo "This Mac is using Intel."
     if [ -x /usr/local/bin/brew ]; then
-        if [ -f "$HOME/.zprofile" ] && grep -q '/usr/local/bin/brew shellenv' "$HOME/.zprofile" 2>/dev/null; then
+        if [ -f "$profile" ] && grep -q '/usr/local/bin/brew shellenv' "$profile" 2>/dev/null; then
             :
         else
-            echo 'eval "$(/usr/local/bin/brew shellenv)"' >> "$HOME/.zprofile"
+            echo 'eval "$(/usr/local/bin/brew shellenv)"' >> "$profile"
         fi
         eval "$(/usr/local/bin/brew shellenv)"
     else
@@ -51,8 +76,8 @@ else
 fi
 
 # asdf shims after brew shellenv, so login shells that skip .zshrc pick asdf python and node over Homebrew
-if ! grep -q 'asdf}/shims' "$HOME/.zprofile" 2>/dev/null; then
-    echo 'export PATH="${ASDF_DATA_DIR:-$HOME/.asdf}/shims:$PATH"' >> "$HOME/.zprofile"
+if ! grep -q 'asdf}/shims' "$profile" 2>/dev/null; then
+    echo 'export PATH="${ASDF_DATA_DIR:-$HOME/.asdf}/shims:$PATH"' >> "$profile"
 fi
 
 # Refresh Homebrew metadata; optional full upgrade (slow on reruns)
@@ -61,11 +86,14 @@ if [ "${DOTFILES_BREW_UPGRADE:-}" = "1" ]; then
     brew upgrade
 fi
 
-# Symlink ~/dotfiles/mac/scripts into ~/.local/bin (must remove existing dir first:
-# if ~/.local/bin is a directory, `ln -s ... ~/.local/bin` creates ~/.local/bin/bin on macOS).
-mkdir -p "${HOME}/.local"
-rm -rf "${HOME}/.local/bin"
-ln -sfn "${HOME}/dotfiles/mac/bin" "${HOME}/.local/bin"
+# Link each script in ~/dotfiles/mac/bin into ~/.local/bin. Other tools install their CLIs there
+# too (agy, claude, cursor-agent), so never remove the folder; only the old layout, where
+# ~/.local/bin itself was a link to mac/bin, is replaced by a real folder.
+[ -L "${HOME}/.local/bin" ] && rm -f "${HOME}/.local/bin"
+mkdir -p "${HOME}/.local/bin"
+for _f in "${HOME}/dotfiles/mac/bin/"*; do
+  [ -f "$_f" ] && ln -sfn "$_f" "${HOME}/.local/bin/$(basename "$_f")"
+done
 # Make scripts in mac/bin executable only if they exist to avoid chmod errors
 if compgen -G "${HOME}/dotfiles/mac/bin/*" >/dev/null 2>&1; then
   for _f in "${HOME}/dotfiles/mac/bin/"*; do
@@ -223,7 +251,8 @@ case "$SHELL" in
 esac
 
 # Remove outdated versions from the cellar.
-brew cleanup && brew doctor
+# brew doctor warnings are advice, not failures.
+brew cleanup && { brew doctor || true; }
 
 
 echo ""
