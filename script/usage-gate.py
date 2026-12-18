@@ -1765,12 +1765,8 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     elif sensitive and role == "fullstack-dev" and SENSITIVE_ROLE in load_presets().get("roles", {}):
         role = SENSITIVE_ROLE  # Opus high, then Antigravity Neon high, never Grok (owner 2026-12-13, #2509)
     chain, _pinned = role_chain(role)
-    if role == SALES_ROLE:
-        chain = [e for e in chain if (e["provider"], e["model"], e.get("effort")) in SALES_MODELS]
-        if not chain:
-            raise ValueError("sales-marketing presets name neither Claude Opus high nor Antigravity Neon high")
     builder = is_builder_role(role)
-    if tier == "medium" and builder and role != SENSITIVE_ROLE:
+    if tier == "medium" and builder and role not in (SENSITIVE_ROLE, SALES_ROLE):
         # size:M on Claude takes Opus, then Sonnet when Opus has no quota (owner 2026-12-12, #2499); other providers keep their entry
         chain = [piece for entry in chain for piece in
                  ([{**entry, "model": "opus", "effort": "medium"}, {**entry, "model": "sonnet", "effort": "medium"}]
@@ -1790,6 +1786,10 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     chain = [entry for entry in chain
              if entry["provider"] != "cursor"
              and not (entry["provider"] == "grok" and role in STRONG_NO_GROK)]
+    if role == SALES_ROLE:  # last, so no flag or preset tier brings a weaker model back (#2672)
+        chain = [e for e in chain if (e["provider"], e["model"], e.get("effort")) in SALES_MODELS]
+        if not chain:
+            raise ValueError("sales-marketing presets name neither Claude Opus high nor Antigravity Neon high")
     rows = {}
     for entry in chain:
         key = (entry["provider"], _gated_model(entry))

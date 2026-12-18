@@ -3304,6 +3304,12 @@ class SalesOpusHigh2672(unittest.TestCase):
         status, out = self.main(project=light)
         self.assertNotEqual(status, 0)  # refuses rather than start Sales on a Light model
         self.assertEqual(out, "")
+        # a project tier of light makes Sales a builder; --tier medium then must not add Sonnet back
+        opus_light = {"tier": "light", "chain": [{"provider": "claude", "model": "opus", "effort": "high"}]}
+        for extra in ((), ("--tier", "medium"), ("--bounded",)):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.main(*extra, project=opus_light), (0, "--agent claude --model opus --effort high"))
+                self.assertEqual(self.main(*extra, "--skip-model", "opus", project=opus_light)[1], "")
 
 
 class PrReviewNonUi2372(unittest.TestCase):
