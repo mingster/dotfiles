@@ -2689,6 +2689,8 @@ def deny_role_files(files, how):
          "`Owner-approved: <name> <date>` trailer to the commit message once the owner has said yes "
          "(never before; see ~/dotfiles/templates/agent-team/docs/agents/team.md, Role changes), "
          "or take those files out of the change. Role files, model-routing.md and docs/agents/ need no trailer. "
+         "A `docs/intent/<slug>/*.md` draft whose intent.md has the one line `Status: Proposed <date>` needs none "
+         "either: run `git add <paths>` first, then `git commit -m ...` alone. "
          "In an adopted project, edit "
          "`.claude/hooks/guard-config.json`, `.claude/settings.project.json`, `docs/agents/team-facts.md`, "
          "or `dotfiles/templates/agent-team/` instead.")
@@ -2713,6 +2715,66 @@ def matches_main(git, rel, rest):
     return False
 
 
+# #2658: a `Status: Proposed` intent draft needs no trailer (a worker may not add one; ship.sh still asks the owner
+# at merge). Only `docs/intent/<slug>/<name>.md` beside an intent.md whose one Status line is Proposed, read from
+# git objects alone, and only when that intent.md is Proposed or absent in every base tree too.
+INTENT_DRAFT = re.compile(r"docs/intent/([A-Za-z0-9_-][A-Za-z0-9._-]*)/[A-Za-z0-9_-][A-Za-z0-9._-]*\.md")
+STATUS_WORD = re.compile(r"[ \t>*_#-]*status\b", re.I)
+PROPOSED_ONLY = re.compile(r"Status:[ \t]*Proposed(?:[ \t]+\d{4}-\d{2}-\d{2})?[ \t]*")
+
+
+def git_entry(git, treeish, path):
+    """(mode, text) of `path` in a tree, or in the index when `treeish` is None. False when absent, None on error."""
+    if treeish is None:
+        out = gate_run([*git, "--literal-pathspecs", "ls-files", "-s", "-z", "--", path], None)
+    else:
+        out = gate_run([*git, "--literal-pathspecs", "ls-tree", "-z", treeish, "--", path], None)
+    if out is None:
+        return None
+    entries = _names(out)
+    if not entries:
+        return False
+    head, _, name = entries[0].partition("\t")
+    fields = head.split()
+    if len(entries) != 1 or name != path or len(fields) != 3:
+        return None
+    if treeish is None:
+        mode, sha, stage = fields
+        if stage != "0":
+            return None
+    else:
+        mode, kind, sha = fields
+        if kind != "blob":
+            return None
+    text = gate_run([*git, "cat-file", "blob", sha], None)
+    return None if text is None else (mode, text)
+
+
+def proposed_intent(entry):
+    """True for a regular intent.md whose only Status line is `Status: Proposed [date]`."""
+    if not entry or entry[0] != "100644":
+        return False
+    lines = [line.rstrip("\r") for line in entry[1].splitlines() if STATUS_WORD.match(line)]
+    return len(lines) == 1 and bool(PROPOSED_ONLY.fullmatch(lines[0]))
+
+
+def proposed_drafts(git, files, target, bases):
+    """The files that are Proposed intent drafts in `target` (a commit, or None for the index). Fails closed."""
+    out = set()
+    for f in files:
+        m = INTENT_DRAFT.fullmatch(f)
+        if not m:
+            continue
+        intent = f"docs/intent/{m.group(1)}/intent.md"
+        own = git_entry(git, target, f)
+        if own is None or (own and own[0] != "100644") or not proposed_intent(git_entry(git, target, intent)):
+            continue
+        if all(git_entry(git, base, intent) is False or proposed_intent(git_entry(git, base, intent))
+               for base in bases):
+            out.add(f)
+    return out
+
+
 def check_role_file_gate(base, args):
     git = ["git"]
     if base == "git":
@@ -2730,6 +2792,8 @@ def check_role_file_gate(base, args):
         changed = (gate_run([*git, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha], None) or "").split()
         files = {f for f in changed if is_protected(f)}
         message = gate_run([*git, "show", "-s", "--format=%B", sha], None) or ""
+        if files and not OWNER_TRAILER.search(message):
+            files -= proposed_drafts(git, files, sha, [f"{sha}^", "refs/remotes/origin/main"])
         if files and not OWNER_TRAILER.search(message):
             deny_role_files(files, f"Commit {sha[:9]}")
 
@@ -5184,7 +5248,7 @@ def _commit_reads(args):
     return worktree, every
 
 
-def check_commit_step(step, pending):
+def check_commit_step(step, pending, index_only=False):
     """Step 4 of #2023: the owner gate for one plain commit. Staged is the index at the step's folder, the worktree
     for `-a`, every changed file for a path or `$` word, and `pending`, the paths earlier adds stage. Only a file
     that comes from the index alone may be exempt through matches_main."""
@@ -5213,7 +5277,39 @@ def check_commit_step(step, pending):
     staged = {f for f in staged if not exempt(f)}
     files = {f for f in staged if is_protected(f)} | ship_protected(staged)
     if files and not OWNER_TRAILER.search(RAW_COMMAND + "\n" + commit_message_file(rest, ["-C", step.folder])):
-        deny_role_files(files, "This commit")
+        if index_only and not extra:
+            files -= proposed_drafts(git, files, None, ["HEAD", "refs/remotes/origin/main"])
+        if files:
+            deny_role_files(files, "This commit")
+
+
+# The only commit flags a standalone index-only commit may carry; each value flag takes the next word.
+INDEX_COMMIT_FLAGS = {"-m": True, "--message": True, "-F": True, "--file": True,
+                      "-s": False, "--signoff": False, "-q": False, "--quiet": False}
+
+
+def standalone_index_commit(masked):
+    """True only for `git commit` with message flags and nothing else in the command: no other command, no git
+    option before `commit`, no variable, redirect or substitution. What lands is then the index the guard reads (#2658)."""
+    if re.search(r"[<>`$()]", re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", "", masked)):
+        return False
+    segs, ops = _plain_segments(masked)
+    if len(segs) != 1 or ops:
+        return False
+    words = segs[0]
+    if len(words) < 2 or words[0].raw != "git" or words[1].raw != "commit":
+        return False
+    i = 2
+    while i < len(words):
+        w = words[i]
+        if w.dollar or w.text not in INDEX_COMMIT_FLAGS or w.quoted:
+            return False
+        if INDEX_COMMIT_FLAGS[w.text]:
+            if i + 1 >= len(words) or words[i + 1].dollar:
+                return False
+            i += 1
+        i += 1
+    return True
 
 
 def check_commit_gate(command):
@@ -5227,6 +5323,7 @@ def check_commit_gate(command):
         return
     try:
         steps, piped = plain_commit_steps(masked)
+        index_only = standalone_index_commit(masked)
         last = max((n for n, step in enumerate(steps) if step.verb == "commit"), default=-1)
         pending = set()
         if piped and last >= 0:
@@ -5235,7 +5332,7 @@ def check_commit_gate(command):
                     pending |= pending_add_paths(step)
         for step in steps[:last + 1]:
             if step.verb == "commit":
-                check_commit_step(step, pending)
+                check_commit_step(step, pending, index_only)
             elif not piped:
                 pending |= pending_add_paths(step)
     except SystemExit:

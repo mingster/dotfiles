@@ -2614,5 +2614,167 @@ class ChainedGateEdges(ChainedRepo):
                 self.assertRefused(command)
 
 
+
+def _git(cwd, *args):
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+
+
+class ProposedIntentDrafts(GuardTest):
+    """#2658: a `Status: Proposed` intent draft commits and pushes without `Owner-approved:`, read from git objects
+    only. Accepted or status-less intents, flips, symlinks and the guard logic itself still need the trailer."""
+    TRAILER = "\n\nOwner-approved: mingster 2026-12-18"
+    PROPOSED = "# Intent\n\nStatus: Proposed 2026-12-18\n\nBody.\n"
+    ACCEPTED = "# Intent\n\nStatus: Accepted 2026-12-19\n\nBody.\n"
+
+    def setUp(self):
+        super().setUp()
+        origin = os.path.join(self.home, "origin.git")
+        self.repo = os.path.join(self.home, "repo")
+        _git(self.home, "init", "-q", "--bare", "-b", "main", origin)
+        _git(self.home, "clone", "-q", origin, self.repo)
+        for k, v in (("user.email", "t@example.com"), ("user.name", "t"), ("commit.gpgsign", "false")):
+            _git(self.repo, "config", k, v)
+        self.write("web/app.ts", "v1\n")
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-q", "-m", "base")
+        _git(self.repo, "push", "-q", "origin", "HEAD:main")
+        _git(self.repo, "fetch", "-q", "origin")
+        _git(self.repo, "checkout", "-q", "-b", "work")
+
+    def write(self, rel, text):
+        path = os.path.join(self.repo, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def stage(self, files):
+        for rel, text in files.items():
+            self.write(rel, text)
+            _git(self.repo, "add", "--", rel)
+
+    def commit_real(self, files, message):
+        self.stage(files)
+        _git(self.repo, "commit", "-q", "-m", message)
+
+    def bash(self, command):
+        payload = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": self.repo}
+        out = subprocess.run([sys.executable, HOOK], input=json.dumps(payload), text=True, capture_output=True,
+                             env=dict(os.environ, HOME=self.home), cwd=self.repo, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        if not out.stdout.strip():
+            return None
+        return json.loads(out.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+
+    def draft(self, status_text=None):
+        return {"docs/intent/a/intent.md": status_text or self.PROPOSED,
+                "docs/intent/a/spec.md": "# Spec\n", "docs/intent/a/tickets.md": "# Tickets\n"}
+
+    # Allowed: the deadlock this fixes.
+    def test_standalone_commit_of_proposed_draft_allowed(self):
+        self.stage(self.draft())
+        self.assertAllowed('git commit -m "docs(intent): draft a"')
+
+    def test_heredoc_message_and_signoff_allowed(self):
+        self.stage(self.draft())
+        self.assertAllowed("git commit -s -m \"$(cat <<'EOF'\ndocs(intent): draft a\n\nRefs #1\nEOF\n)\"")
+
+    def test_spec_beside_committed_proposed_intent_allowed(self):
+        self.commit_real(self.draft(), "draft")
+        self.stage({"docs/intent/a/spec.md": "# Spec v2\n"})
+        self.assertAllowed('git commit -m "spec"')
+
+    def test_push_and_pr_create_of_proposed_draft_allowed(self):
+        self.commit_real(self.draft(), "draft")
+        self.commit_real({"docs/intent/a/spec.md": "# Spec v2\n"}, "spec")
+        self.assertAllowed("git push origin work")
+        self.assertAllowed('gh pr create --title "x" --body "y"')
+
+    # Refused: the status is not exactly Proposed.
+    def test_accepted_intent_refused(self):
+        self.stage(self.draft(self.ACCEPTED))
+        self.assertDenied('git commit -m "accept"', "Owner-approved:")
+
+    def test_status_history_with_accepted_refused(self):
+        self.stage(self.draft("Status: Proposed 2026-12-18 · Accepted 2026-12-19\n"))
+        self.assertDenied('git commit -m "accept"', "Owner-approved:")
+
+    def test_missing_or_double_status_refused(self):
+        for text in ("# Intent\n\nNo status.\n", "Status: Proposed\n\nStatus: Accepted 2026-12-19\n",
+                     "**Status:** Proposed\n"):
+            with self.subTest(text=text):
+                self.stage(self.draft(text))
+                self.assertDenied('git commit -m "x"', "Owner-approved:")
+
+    def test_spec_beside_accepted_intent_refused(self):
+        self.commit_real(self.draft(self.ACCEPTED), "accept" + self.TRAILER)
+        self.stage({"docs/intent/a/spec.md": "# Spec v2\n"})
+        self.assertDenied('git commit -m "spec"', "Owner-approved:")
+
+    def test_flip_accepted_back_to_proposed_refused(self):
+        self.commit_real(self.draft(self.ACCEPTED), "accept" + self.TRAILER)
+        self.stage({"docs/intent/a/intent.md": self.PROPOSED})
+        self.assertDenied('git commit -m "flip"', "Owner-approved:")
+
+    def test_flip_against_origin_main_refused(self):
+        self.commit_real(self.draft(self.ACCEPTED), "accept" + self.TRAILER)
+        _git(self.repo, "push", "-q", "origin", "HEAD:main")
+        _git(self.repo, "fetch", "-q", "origin")
+        _git(self.repo, "checkout", "-q", "-b", "flip", "HEAD~1")
+        self.stage(self.draft())
+        self.assertDenied('git commit -m "flip"', "Owner-approved:")
+
+    def test_symlinked_intent_refused(self):
+        self.write("notes/proposed.md", self.PROPOSED)
+        os.makedirs(os.path.join(self.repo, "docs/intent/a"))
+        os.symlink("../../../notes/proposed.md", os.path.join(self.repo, "docs/intent/a/intent.md"))
+        _git(self.repo, "add", "-A")
+        self.assertDenied('git commit -m "link"', "Owner-approved:")
+
+    def test_nested_path_refused(self):
+        self.stage({**self.draft(), "docs/intent/a/sub/notes.md": "x\n"})
+        self.assertDenied('git commit -m "nested"', "docs/intent/a/sub/notes.md")
+
+    def test_index_is_read_not_the_worktree(self):
+        self.stage(self.draft(self.ACCEPTED))
+        self.write("docs/intent/a/intent.md", self.PROPOSED)
+        self.assertDenied('git commit -m "accept"', "Owner-approved:")
+
+    # Refused: the commit may land something other than the index the guard read.
+    def test_commit_that_is_not_standalone_refused(self):
+        self.stage(self.draft())
+        for command in ('git add docs/intent/a/intent.md && git commit -m "x"',
+                        'git commit -am "x"', 'git commit -a -m "x"', 'git commit --amend -m "x"',
+                        'git -C . commit -m "x"', 'git commit -m "x" > out.txt', 'git commit -m "x" -- docs',
+                        'git commit -m "$HOME"', 'cd . && git commit -m "x"'):
+            with self.subTest(command=command):
+                self.assertDenied(command, "Owner-approved:")
+
+    # Refused: the guard logic and protected-paths.sh never ride on a draft.
+    def test_hook_and_protected_paths_beside_draft_refused(self):
+        for rel in (".claude/hooks/x.py", "templates/agent-team/.claude/hooks/x.py", "script/lib/protected-paths.sh"):
+            with self.subTest(rel=rel):
+                self.stage({**self.draft(), rel: "v2\n"})
+                reason = self.assertDenied('git commit -m "x"', "Owner-approved:")
+                self.assertIn(rel, reason)
+                self.assertNotIn("docs/intent/a/intent.md", reason)
+                _git(self.repo, "rm", "-q", "--cached", "--", rel)
+
+    def test_push_of_accepted_without_trailer_refused(self):
+        self.commit_real(self.draft(), "draft")
+        self.commit_real({"docs/intent/a/intent.md": self.ACCEPTED}, "accept")
+        self.assertDenied("git push origin work", "Owner-approved:")
+        self.assertDenied('gh pr create --title "x" --body "y"', "Owner-approved:")
+
+    def test_push_of_flip_back_refused(self):
+        self.commit_real(self.draft(self.ACCEPTED), "accept" + self.TRAILER)
+        self.commit_real({"docs/intent/a/intent.md": self.PROPOSED}, "flip")
+        self.assertDenied("git push origin work", "Owner-approved:")
+
+    def test_push_of_hook_commit_refused(self):
+        self.commit_real({**self.draft(), ".claude/hooks/x.py": "v2\n"}, "hook")
+        reason = self.assertDenied("git push origin work", "Owner-approved:")
+        self.assertIn(".claude/hooks/x.py", reason)
+
+
 if __name__ == "__main__":
     unittest.main()
