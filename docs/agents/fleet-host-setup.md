@@ -16,7 +16,7 @@ Do the steps in this order on a new Mac. Each one needs the one before it.
 
 | Area | Automated command | Human step required |
 | --- | --- | --- |
-| `~/dotfiles` link and agent team wiring (`agent-team.sh machine`) | `bash mac/install_mac_server.sh` (a fleet computer never runs `sh install.sh`, the desktop installer) | None |
+| `~/dotfiles` link and agent team wiring (`agent-team.sh machine`) | `bash mac/install_mac_server.sh`, or `sh install.sh --server` (never plain `sh install.sh`, the desktop installer) | None |
 | macOS never sleep, power, unattended updates, Spotlight exclusions, core CLIs | `bash mac/install_mac_server.sh` | Enter `sudo` password once at the start (no yes or no prompts after it) |
 | Agent CLI install and version alignment | `bash script/install-agent-clis.sh` (called by `mac/install_mac_server.sh`) | Sign in to each CLI once |
 | Heavy job gate calibration (`~/.config/heavy-gate/slots.conf`) | `bash script/hw-probe.sh --calibrate "<workload cmd>"` (runs `script/heavy-gate.py probe --calibrate`) | Run during a quiet window |
@@ -51,7 +51,7 @@ bash mac/install_mac_server.sh --dry-run
 bash mac/install_mac_server.sh
 ```
 
-Do not run `sh install.sh` on a fleet computer. It is the desktop installer: it runs `mac/system_setup.sh`, which runs `softwareupdate -ia`, an interactive `gh auth login` and the desktop apps in `mac/install_my_software.sh`. `mac/install_mac_server.sh` does the fleet part of it on its own (the `~/dotfiles` link and `agent-team.sh machine`).
+Do not run plain `sh install.sh` on a fleet computer. It is the desktop installer: it runs `mac/system_setup.sh`, which runs `softwareupdate -ia`, an interactive `gh auth login` and the desktop apps in `mac/install_my_software.sh`. `mac/install_mac_server.sh` does the fleet part of it on its own (the `~/dotfiles` link and `agent-team.sh machine`). `sh install.sh --server` (or `DOTFILES_MAC_SERVER=1 sh install.sh`) runs `mac/install_mac_server.sh` in place of `mac/system_setup.sh`, then the Claude Code, Cursor, Orca, Antigravity and Grok setups, and skips the desktop apps (Claude Desktop, Obsidian, VS Code, Zed). `mac/system_setup.sh --server` hands over to `mac/install_mac_server.sh` the same way.
 
 Do not clone to `~/dotfiles`: `mac/install_mac_server.sh` makes `~/dotfiles` a link to the clone and stops with an error if `~/dotfiles` is a real folder.
 
@@ -59,7 +59,7 @@ Do not clone to `~/dotfiles`: `mac/install_mac_server.sh` makes `~/dotfiles` a l
 
 It never stops for a yes or no question. It asks for the `sudo` password once at the start (when a terminal is attached) and keeps it fresh until the end, then points its input at `/dev/null`, so any later program that waits for an answer gets end of input instead. It sets `NONINTERACTIVE=1` (Homebrew) and `npm_config_yes=true` (`npx`). It also removes group write from Homebrew's zsh completion folders, which otherwise make every new zsh ask `Ignore insecure directories and continue [y]`. Without a terminal, root steps are skipped with a note, so run it from a terminal on the host.
 
-It adds the Homebrew, asdf shims and `~/.bun/bin` PATH lines to `~/.zprofile` when missing (to `~/.zshenv.local` when `~/.zprofile` is a symlink into the dotfiles repo, so the tracked file stays clean), so `ssh <host> zsh -lc ...` finds `bun` and the other tools. It links `~/dotfiles` to the checkout it runs from (as `install.sh` does), because `agent-team.sh machine` refuses any other source. It stops with an error when `~/dotfiles` is a real folder, or when it runs from a linked worktree.
+It adds the Homebrew, asdf shims and `~/.bun/bin` PATH lines to `~/.zprofile` when missing (to `~/.zshenv.local` when `~/.zprofile` is a symlink into the dotfiles repo, so the tracked file stays clean), so `ssh <host> zsh -lc ...` finds `bun` and the other tools. It installs `lazygit` and links its config (`~/.config/lazygit` and `~/Library/Application Support/lazygit/config.yml`) and `~/.config/starship.toml` from the repo. When `~/.zshrc` or `~/.zshenv` is missing it links the repo copy, so the starship prompt works without `install.sh`. A real file already in one of these places is kept, with a note. It links `~/dotfiles` to the checkout it runs from (as `install.sh` does), because `agent-team.sh machine` refuses any other source. It stops with an error when `~/dotfiles` is a real folder, or when it runs from a linked worktree.
 
 ## Step 2: sign ins, Orca pairing, and Keychain
 
