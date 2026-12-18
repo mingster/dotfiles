@@ -74,7 +74,7 @@ try_sudo() {
 enable_daemon() {
   local name=$1 label=$2 plist=$3
   if try_sudo launchctl enable "system/$label"; then
-    if [ "$dry" -eq 0 ] && launchctl print "system/$label" >/dev/null 2>&1; then
+    if [ "$dry" -eq 0 ] && try_sudo launchctl print "system/$label" >/dev/null 2>&1; then
       return 0
     fi
     if try_sudo launchctl bootstrap system "$plist" || try_sudo launchctl load -w "$plist"; then
@@ -124,7 +124,7 @@ export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH"
 # script ends. Nothing after this prompts: without it every root step is skipped (sudo -n fails).
 if [ "$dry" -eq 0 ] && [ "$(id -u)" -ne 0 ] && [ -t 0 ] && command -v sudo >/dev/null 2>&1; then
   if sudo -v; then
-    (while sleep 50; do kill -0 "$$" 2>/dev/null && sudo -n true 2>/dev/null || exit 0; done) &
+    (while sleep 50; do kill -0 "$$" 2>/dev/null && sudo -n true 2>/dev/null || exit 0; done) >/dev/null 2>&1 &
   else
     echo "note: no sudo; root tune-ups will be skipped"
   fi
