@@ -2578,7 +2578,7 @@ PROTECTED_PATHS = (
 )
 OWNER_TRAILER = re.compile(r"Owner-approved:\s*\S", re.I)
 INTENT_FILE = re.compile(r"docs/intent/[^/]+/[^/]+\.md")
-STATUS_LINE = re.compile(r"(?im)status:(.*)$")
+STATUS_LINE = re.compile(r"(?im)^[ \t]*status:(.*)$")
 
 
 def is_proposed_status(text):
@@ -2589,13 +2589,30 @@ def is_proposed_status(text):
                                for ln in lines)
 
 
-def intent_draft(path, landing, before):
-    """True when `path` is a file of a draft intent folder (docs/intent/<slug>/<name>.md): the intent.md that lands
-    is Proposed, and it was not Accepted before. `landing(rel)` and `before(rel)` return a file's text or None."""
+def file_at(rev, rel, prefix):
+    """`rel` as it is at `rev`: None when the commit or the path is absent, "" when git cannot read it (fail closed)."""
+    if gate_run([*prefix, "rev-parse", "-q", "--verify", f"{rev}^{{commit}}"], None) is None:
+        return None
+    listed = gate_run([*prefix, "ls-tree", rev, "--", rel], None)
+    if listed is None:
+        return ""
+    if not listed.strip():
+        return None
+    return gate_run([*prefix, "show", f"{rev}:{rel}"], None) or ""
+
+
+def intent_draft(path, staged, worktree, before):
+    """True when `path` is a file of a draft intent folder (docs/intent/<slug>/<name>.md). The folder's intent.md must
+    read Proposed in what the commit stages (`staged(rel)`), and in the worktree copy when there is one
+    (`worktree(rel)`, which a command such as `commit -a` can take), and it must be absent or Proposed before
+    (`before(rel)`). Readers return the text, None when the file is absent, or "" when it cannot be read."""
     if not INTENT_FILE.fullmatch(path):
         return False
     intent = "/".join(path.split("/")[:3]) + "/intent.md"
-    if not is_proposed_status(landing(intent)):
+    if not is_proposed_status(staged(intent)):
+        return False
+    now = worktree(intent)
+    if now is not None and not is_proposed_status(now):
         return False
     old = before(intent)
     return old is None or is_proposed_status(old)
@@ -2751,8 +2768,7 @@ def check_role_file_gate(base, args):
     for sha in shas:
         changed = (gate_run([*git, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha], None) or "").split()
         files = {f for f in changed if is_protected(f) and not intent_draft(
-            f, lambda rel: gate_run([*git, "show", f"{sha}:{rel}"], None),
-            lambda rel: gate_run([*git, "show", f"{sha}^:{rel}"], None))}
+            f, lambda rel: file_at(sha, rel, git), lambda rel: None, lambda rel: file_at(f"{sha}^", rel, git))}
         message = gate_run([*git, "show", "-s", "--format=%B", sha], None) or ""
         if files and not OWNER_TRAILER.search(message):
             deny_role_files(files, f"Commit {sha[:9]}")
@@ -5236,23 +5252,32 @@ def check_commit_step(step, pending):
             deny_template_managed(managed[0])
     staged = {f for f in staged if not exempt(f)}
 
-    def landing(rel):
-        # A path the command adds or stages in the worktree lands from the worktree, every other one from the index.
-        if rel in extra:
-            top = (gate_run(["git", "-C", step.folder, "rev-parse", "--show-toplevel"], None) or step.folder).strip()
-            try:
-                with open(os.path.join(top, rel), errors="replace") as fh:
-                    return fh.read(65536)
-            except OSError:
-                return None
+    top = (gate_run(["git", "-C", step.folder, "rev-parse", "--show-toplevel"], None) or step.folder).strip()
+
+    def worktree(rel):
+        full = os.path.join(top, rel)
+        if not os.path.lexists(full):
+            return None
+        if os.path.islink(full) or not os.path.isfile(full):
+            return ""
+        try:
+            with open(full, errors="replace") as fh:
+                return fh.read(65536)
+        except OSError:
+            return ""
+
+    def staged_copy(rel):
+        # A path the command's own add stages lands from the worktree; every other one is the index copy.
+        if rel in pending:
+            return worktree(rel)
         return gate_run(["git", "-C", step.folder, "show", f":{rel}"], None)
 
     def before(rel):
-        return gate_run(["git", "-C", step.folder, "show", f"HEAD:{rel}"], None)
+        return file_at("HEAD", rel, ["git", "-C", step.folder])
 
     # script/lib/protected-paths.sh also lists docs/intent/, so a draft must leave both sets.
     ship_set = ship_protected(staged)
-    files = {f for f in staged if (is_protected(f) or f in ship_set) and not intent_draft(f, landing, before)}
+    files = {f for f in staged if (is_protected(f) or f in ship_set) and not intent_draft(f, staged_copy, worktree, before)}
     if files and not OWNER_TRAILER.search(RAW_COMMAND + "\n" + commit_message_file(rest, ["-C", step.folder])):
         deny_role_files(files, "This commit")
 

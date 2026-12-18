@@ -2724,6 +2724,36 @@ class ProposedIntentDrafts(GuardTest):
         self.write("docs/intent/a/intent.md", self.ACCEPTED)
         self.assertDenied('git commit -a -m "accept"', "Owner-approved:")
 
+    def test_status_word_in_the_body_does_not_change_the_status(self):
+        self.write("docs/intent/a/intent.md", "Status: Proposed 2026-12-18\n\nThe webhook returns HTTP status: 500.\n")
+        self.git("add", "-A")
+        self.assertAllowed('git commit -m "draft intent"')
+
+    def test_body_status_without_a_status_header_is_not_a_draft(self):
+        self.write("docs/intent/a/intent.md", "# Intent\n\nPreviously status: Proposed was blocked.\n")
+        self.git("add", "-A")
+        self.assertDenied('git commit -m "intent"', "Owner-approved:")
+
+    def test_accepted_index_copy_is_not_hidden_by_a_proposed_worktree_copy(self):
+        self.write("docs/intent/a/intent.md", self.ACCEPTED)
+        self.git("add", "-A")
+        self.write("docs/intent/a/intent.md", self.PROPOSED)
+        self.write("README.md", "changed\n")
+        self.assertDenied('git commit -i -m "accept" README.md', "Owner-approved:")
+
+    def test_orphan_spec_with_an_unstaged_intent_is_refused(self):
+        self.write("docs/intent/b/spec.md", "# Spec\n")
+        self.git("add", "docs/intent/b/spec.md")
+        self.write("docs/intent/b/intent.md", self.PROPOSED)
+        self.assertDenied('git commit -m "orphan"', "Owner-approved:")
+
+    def test_symlinked_intent_is_refused(self):
+        self.write("elsewhere.md", self.PROPOSED)
+        os.makedirs(os.path.join(self.repo, "docs/intent/a"), exist_ok=True)
+        os.symlink(os.path.join(self.repo, "elsewhere.md"), os.path.join(self.repo, "docs/intent/a/intent.md"))
+        self.git("add", "-A")
+        self.assertDenied('git commit -m "link"', "Owner-approved:")
+
     def test_push_allows_proposed_and_refuses_accepted(self):
         bare = os.path.join(self.home, "origin.git")
         subprocess.run(["git", "init", "-q", "--bare", bare], check=True, capture_output=True)
