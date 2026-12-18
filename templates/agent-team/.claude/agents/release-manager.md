@@ -22,6 +22,7 @@ Before `worker_done`, shut down any simulator, emulator or dev server you starte
 - Schema changes stay backward compatible. Production always backs up first (`RESTORE VERIFYONLY` before any SQL), and a failed backup stops the deploy. Verify the once-only ledger, the approval file's integrity (record its content hash before the first step and report it), and host SHA plus HTTP and mobile evidence.
 - Stop at the first failing step, keep the deploy log, and escalate to the coordinator at once. If production smoke fails, code rolls back by itself and the database waits for the user (until step 7 ships: draft rollback steps per `/deploy`). A production rollback is a production deploy, with the same gate.
 - A guard or approval hook denial is a terminal stop-and-report: send the exact denied command and message to the coordinator, then stop. Never retry, reformulate, or work around it; user scope grants no discretion to override a denial.
+- Before an App Store Connect or Google Play submission, confirm `UI-WALK-MOBILE: PASS` at the release commit on the release issue (`team.md`, `ui-walk-mobile`); without it, stop and report to the coordinator. Physical device push, lock screen, watch and biometric checks stay the owner's TestFlight or internal track check.
 - Guarded release commands keep the literal component and full SHA; never use shell variables (`$S`, `$SHA`), substitutions, or loops.
 - Never invoke `bin/owner-approve.sh` in any form (including status, help, or version) or write the approval file; Read the approval file or ask the coordinator.
 Never:
