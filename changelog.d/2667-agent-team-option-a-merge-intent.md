@@ -1,0 +1,1 @@
+guard-bash: a merge of origin/main no longer trips the intent gate on the docs/intent/* files it brings in untouched. An intent file the branch changed during the merge is still refused without an Owner-approved trailer. The agent team docs now record the Option A communication chain: the GitHub issue is the shared board, and Elon runs one grill round for the owner (#2667).

@@ -321,5 +321,43 @@ out="$(ident_hook "$PROJ" "git -c user.email=test@example.invalid commit -qm x")
 [ "$(decision "$out")" = "deny" ] && ok "test identity via -c refused" || bad "test identity via -c refused ($out)"
 git -C "$PROJ" config user.email "test@example.invalid"
 
+# #2667: a merge of origin/main brings docs/intent/* files in untouched. Those staged files match MERGE_HEAD and pass;
+# an intent file the branch changed during the merge, or any intent file outside a merge, is still refused.
+merge_fixture() { # <dir>: a merge of main into feat stopped on a conflict; the main-only intent file is staged
+  local d="$1"
+  mkdir -p "$d/docs/intent/2026-12-01-base"
+  git -C "$d" init -q -b main
+  git -C "$d" config user.email "test@example.invalid"
+  git -C "$d" config user.name "Test"
+  printf 'Status: Accepted 2026-12-01\n' > "$d/docs/intent/2026-12-01-base/intent.md"
+  echo base > "$d/conflict.txt"
+  git -C "$d" add -A && git -C "$d" commit -qm base
+  git -C "$d" checkout -q -b feat
+  echo feat > "$d/conflict.txt"
+  git -C "$d" commit -qam feat
+  git -C "$d" checkout -q main
+  mkdir -p "$d/docs/intent/2026-12-18-main"
+  printf 'Status: Accepted 2026-12-18\n' > "$d/docs/intent/2026-12-18-main/intent.md"
+  echo main > "$d/conflict.txt"
+  git -C "$d" add -A && git -C "$d" commit -qm main
+  git -C "$d" checkout -q feat
+  git -C "$d" merge -q main >/dev/null 2>&1 || true
+  echo resolved > "$d/conflict.txt"
+  git -C "$d" add conflict.txt
+}
+
+MERGE_OK="$TMP/merge-untouched"
+merge_fixture "$MERGE_OK"
+check_bash "merge: untouched origin/main intent file passes" "$MERGE_OK" "git commit -qm merge" allow
+printf 'Status: Accepted 2026-12-18 edited\n' > "$MERGE_OK/docs/intent/2026-12-18-main/intent.md"
+git -C "$MERGE_OK" add docs/intent/2026-12-18-main/intent.md
+check_bash "merge: intent file edited during the merge is refused" "$MERGE_OK" "git commit -qm merge" deny Owner-approved
+
+MERGE_NO="$TMP/merge-no-head"
+merge_fixture "$MERGE_NO"
+git -C "$MERGE_NO" merge --abort
+git -C "$MERGE_NO" checkout main -- docs/intent/2026-12-18-main/intent.md
+check_bash "no merge in progress: staged main intent file is still refused" "$MERGE_NO" "git commit -qm x" deny Owner-approved
+
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]
