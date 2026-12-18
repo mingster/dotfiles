@@ -5281,12 +5281,31 @@ def check_commit_step(step, pending, index_only=False):
         if managed:
             deny_template_managed(managed[0])
     staged = {f for f in staged if not exempt(f)}
+    staged = {f for f in staged if not (f not in extra and merge_head_copy(git, f, rest))}
     files = {f for f in staged if is_protected(f)} | ship_protected(staged)
     if files and not OWNER_TRAILER.search(RAW_COMMAND + "\n" + commit_message_file(rest, ["-C", step.folder])):
         if index_only and not extra:
             files -= proposed_drafts(git, files, None, ["HEAD", "refs/remotes/origin/main"])
         if files:
             deny_role_files(files, "This commit")
+
+
+MERGE_INTENT_PREFIX = "docs/intent/"
+
+
+def merge_head_copy(git, rel, rest):
+    """True when a staged `docs/intent/` file, during a merge in progress (MERGE_HEAD), is byte-identical to its
+    MERGE_HEAD copy: a merge of origin/main brings those files in untouched (#2667). Any file the branch changed
+    differs and stays refused. Not for `commit -a`, where the staged copy is not what lands."""
+    if not rel.startswith(MERGE_INTENT_PREFIX):
+        return False
+    if "--all" in rest or any(a.startswith("-") and not a.startswith("--") and "a" in a for a in rest):
+        return False
+    if gate_run([*git, "rev-parse", "-q", "--verify", "MERGE_HEAD"], None) is None:
+        return False
+    staged = (gate_run([*git, "rev-parse", f":{rel}"], None) or "").strip()
+    theirs = (gate_run([*git, "rev-parse", f"MERGE_HEAD:{rel}"], None) or "").strip()
+    return bool(staged) and staged == theirs
 
 
 # The only commit flags a standalone index-only commit may carry; each value flag takes the next word.
