@@ -43,7 +43,7 @@ Coordinator effort (#2357, #2499): `--agent antigravity --model gemini-4-neon-hi
 | Workhorse | Implementation, coordination, QA, release, support, drafts | fullstack-dev, release-manager, support-csm |
 | Light | Clerical subtasks (formatting, extraction, changelog fragment lines), docs only units, and small scripts | none by default, chosen per task |
 
-Pass the flags of `python3 ~/dotfiles/script/usage-gate.py pick --role <role>` (for `fullstack-dev`, `release-manager`, `qa-sdet` and Light work) to `orca orchestration worker-start`. A session is plain Claude Code until the user calls `/elon`, `/ceo` or the `team` launcher; the coordinator then follows `elon.md`.
+Pass the flags of `python3 ~/dotfiles/script/usage-gate.py pick --role <role>` (for `fullstack-dev`, `release-manager`, `qa-sdet`, `sales-marketing` and Light work) to `orca orchestration worker-start`. A session is plain Claude Code until the user calls `/elon`, `/ceo` or the `team` launcher; the coordinator then follows `elon.md`.
 
 Raise one assignment a tier, never the whole role, when it touches money, auth, tenancy or production, or after two failed attempts at a hard diagnosis (a payment PR's qa-sdet review runs Strong). Record why; a higher tier grants no extra strike.
 
