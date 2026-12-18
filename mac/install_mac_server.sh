@@ -57,6 +57,32 @@ run() {
     "$@"
   fi
 }
+# Like run_sudo, but never prompts (sudo -n) and returns the command's status.
+try_sudo() {
+  if [ "$dry" -eq 1 ]; then
+    printf 'would run: sudo %s\n' "$*"
+    return 0
+  fi
+  printf '+ sudo %s\n' "$*"
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@" </dev/null
+  else
+    sudo -n "$@" </dev/null
+  fi
+}
+# enable_daemon <name> <launchd label> <plist>: start a sharing service, or print the System Settings fallback.
+enable_daemon() {
+  local name=$1 label=$2 plist=$3
+  if try_sudo launchctl enable "system/$label"; then
+    if [ "$dry" -eq 0 ] && try_sudo launchctl print "system/$label" >/dev/null 2>&1; then
+      return 0
+    fi
+    if try_sudo launchctl bootstrap system "$plist" || try_sudo launchctl load -w "$plist"; then
+      return 0
+    fi
+  fi
+  echo "note: macOS refused to turn on $name from the command line. Turn it on in System Settings > General > Sharing > $name (see docs/agents/fleet-host-setup.md)." >&2
+}
 run_sudo() {
   if [ "$dry" -eq 1 ]; then
     printf 'would run: sudo %s\n' "$*"
@@ -64,7 +90,8 @@ run_sudo() {
     if [ "$(id -u)" -eq 0 ]; then
       "$@"
     elif command -v sudo >/dev/null 2>&1; then
-      sudo "$@" 2>/dev/null || echo "note: root tuneup skipped: $*"
+      # -n: never wait on a password prompt; without a sudo ticket the tune-up is skipped.
+      sudo -n "$@" 2>/dev/null || echo "note: root tuneup skipped: $*"
     fi
   fi
 }
@@ -93,39 +120,83 @@ prioritize_ethernet() {
 }
 
 export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH"
+# No yes or no questions: the Homebrew installer and npx read these.
+export NONINTERACTIVE=1 npm_config_yes=true
+
+# agent-team.sh machine wires HOME only from ~/dotfiles, so link it to this checkout first, as install.sh does.
+# shellcheck disable=SC1091
+. "$DOTFILES/script/lib/dotfiles-source.sh"
+if [ "$(cd "$HOME/dotfiles" 2>/dev/null && pwd -P)" != "$DOTFILES" ]; then
+  if ! test_home && main_checkout=$(worktree_main "$DOTFILES"); then
+    echo "mac/install_mac_server.sh: error: $DOTFILES is a linked worktree; run it from the main checkout $main_checkout." >&2
+    exit 1
+  fi
+  if [ -e "$HOME/dotfiles" ] && [ ! -L "$HOME/dotfiles" ]; then
+    echo "mac/install_mac_server.sh: error: $HOME/dotfiles exists and is not a symlink. Remove or rename it, then re-run." >&2
+    exit 1
+  fi
+  run ln -sfn "$DOTFILES" "$HOME/dotfiles"
+fi
+
+# Ask for the password once, if a terminal is attached; silent while the sudo ticket is fresh.
+# sudo reads the password from the terminal itself, so stdin can go to /dev/null: any other
+# program that waits for an answer gets end of input instead of stopping the run.
+have_tty=0
+[ -t 0 ] && have_tty=1
+exec </dev/null
+ask_sudo() {
+  if [ "$dry" -eq 0 ] && [ "$(id -u)" -ne 0 ] && [ "$have_tty" -eq 1 ] && command -v sudo >/dev/null 2>&1; then
+    sudo -n true 2>/dev/null || sudo -v || echo "note: no sudo; root tune-ups will be skipped"
+  fi
+}
+ask_sudo
+# Keep the ticket fresh until the script ends.
+if [ "$dry" -eq 0 ] && sudo -n true 2>/dev/null; then
+  (while sleep 50; do kill -0 "$$" 2>/dev/null && sudo -n true 2>/dev/null || exit 0; done) >/dev/null 2>&1 &
+fi
 
 step "Homebrew check"
 if ! command -v brew >/dev/null 2>&1; then
   if [ "$dry" -eq 1 ]; then
-    echo "would run: install Homebrew from official install script"
+    echo "would run: NONINTERACTIVE=1 /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
   else
-    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" || exit 1
+    NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" || exit 1
   fi
 fi
 
-# Configure Homebrew shell environment for the current process
-for brew_bin in /opt/homebrew/bin/brew /usr/local/bin/brew; do
-  if [ -x "$brew_bin" ]; then
+# Configure Homebrew shell environment for the current process (the brew on PATH first).
+for brew_bin in "$(command -v brew || true)" /opt/homebrew/bin/brew /usr/local/bin/brew; do
+  if [ -n "$brew_bin" ] && [ -x "$brew_bin" ]; then
     eval "$("$brew_bin" shellenv)"
     break
   fi
 done
 
-# Persist Homebrew and asdf shims into ~/.zprofile if missing
+# Persist Homebrew, asdf shims and bun if missing, so a non-interactive login shell over
+# ssh (zsh -lc) finds them too. A symlinked ~/.zprofile points into the dotfiles repo
+# (install.sh links it), so writing there would dirty a tracked file: use ~/.zshenv.local,
+# which the tracked .zshenv sources for every zsh.
+profile="$HOME/.zprofile"
+[ -L "$profile" ] && profile="$HOME/.zshenv.local"
 # shellcheck disable=SC2016
-if [ "$dry" -eq 0 ]; then
+if [ "$dry" -eq 1 ]; then
+  echo "would run: add the Homebrew, asdf shims and ~/.bun/bin PATH lines to $profile (if missing)"
+else
   arch=$(uname -m)
   if [ "$arch" = "arm64" ] && [ -x /opt/homebrew/bin/brew ]; then
-    if [ ! -f "$HOME/.zprofile" ] || ! grep -q '/opt/homebrew/bin/brew shellenv' "$HOME/.zprofile" 2>/dev/null; then
-      echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> "$HOME/.zprofile"
+    if ! grep -q '/opt/homebrew/bin/brew shellenv' "$profile" 2>/dev/null; then
+      echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> "$profile"
     fi
   elif [ "$arch" = "x86_64" ] && [ -x /usr/local/bin/brew ]; then
-    if [ ! -f "$HOME/.zprofile" ] || ! grep -q '/usr/local/bin/brew shellenv' "$HOME/.zprofile" 2>/dev/null; then
-      echo 'eval "$(/usr/local/bin/brew shellenv)"' >> "$HOME/.zprofile"
+    if ! grep -q '/usr/local/bin/brew shellenv' "$profile" 2>/dev/null; then
+      echo 'eval "$(/usr/local/bin/brew shellenv)"' >> "$profile"
     fi
   fi
-  if [ ! -f "$HOME/.zprofile" ] || ! grep -q 'asdf}/shims' "$HOME/.zprofile" 2>/dev/null; then
-    echo 'export PATH="${ASDF_DATA_DIR:-$HOME/.asdf}/shims:$PATH"' >> "$HOME/.zprofile"
+  if ! grep -q 'asdf}/shims' "$profile" 2>/dev/null; then
+    echo 'export PATH="${ASDF_DATA_DIR:-$HOME/.asdf}/shims:$PATH"' >> "$profile"
+  fi
+  if ! grep -q '\.bun/bin' "$profile" 2>/dev/null; then
+    echo 'export PATH="$HOME/.bun/bin:$PATH"' >> "$profile"
   fi
 fi
 
@@ -161,12 +232,14 @@ elif ! command -v psql >/dev/null 2>&1; then
   run brew link --force libpq
 fi
 
-# zsh compinit refuses group-writable completion dirs ("insecure directories"), and the
-# prompt then eats the first command a non-interactive agent types. Drop group write.
+# zsh compinit refuses group-writable completion dirs ("insecure directories") and asks
+# "[y]" in every new shell, which also eats the first command a non-interactive agent types.
+# Homebrew's completion dirs are not on a bare zsh fpath, so add them before the audit.
 if [ "$dry" -eq 1 ]; then
-  echo "would run: chmod g-w on insecure zsh completion directories"
+  echo "would run: chmod g-w on insecure zsh completion directories (Homebrew share/zsh included)"
 else
-  insecure="$(zsh -fc 'autoload -Uz compaudit; compaudit' 2>/dev/null || true)"
+  # shellcheck disable=SC2016
+  insecure="$(zsh -fc 'fpath=("$1"/share/zsh-completions "$1"/share/zsh/site-functions $fpath); autoload -Uz compaudit; compaudit' zsh "$(brew --prefix 2>/dev/null)" 2>/dev/null || true)"
   if [ -n "$insecure" ]; then
     while IFS= read -r d; do
       [ -n "$d" ] && run chmod g-w "$d"
@@ -285,22 +358,16 @@ fi
 
 # Playwright browsers for agent UI testing and verification
 if [ "$dry" -eq 1 ]; then
-  echo "would run: npx playwright install chromium firefox webkit"
+  echo "would run: npx --yes playwright install chromium firefox webkit"
 else
   if command -v npx >/dev/null 2>&1; then
-    run npx playwright install chromium firefox webkit || echo "WARN: Playwright browser install had warnings." >&2
+    run npx --yes playwright install chromium firefox webkit || echo "WARN: Playwright browser install had warnings." >&2
   fi
 fi
 
 if [ "$skip_tuneups" -eq 0 ]; then
   step "Mac tune-ups (system defaults and server performance)"
-
-  # Ask for the password once, if a terminal is attached. Without it every root tune-up
-  # below is skipped (sudo fails silently with stderr hidden) and the host sleeps or
-  # drops off the fleet.
-  if [ "$dry" -eq 0 ] && [ "$(id -u)" -ne 0 ] && [ -t 0 ] && command -v sudo >/dev/null 2>&1; then
-    sudo -v || echo "note: no sudo; root tune-ups will be skipped"
-  fi
+  ask_sudo
 
   # Server performance mode attempt (requires Recovery Mode on Apple Silicon when SIP is enabled)
   if [ "$dry" -eq 1 ]; then
@@ -339,9 +406,20 @@ if [ "$skip_tuneups" -eq 0 ]; then
     run_sudo systemsetup -setrestartfreeze on 2>/dev/null || true
   fi
 
-  # Remote Login (ssh): the fleet reaches every host over ssh (fleet-pull, remote-heavy, Orca).
-  if command -v systemsetup >/dev/null 2>&1; then
-    run_sudo systemsetup -setremotelogin on
+  # Sharing. Remote Login (ssh): the fleet reaches every host over ssh (fleet-pull, remote-heavy, Orca).
+  # Screen Sharing recovers GUI prompts on a headless host. File Sharing (SMB) moves files between hosts.
+  # macOS can refuse these (TCC, Full Disk Access): each refusal prints a System Settings hint and the run goes on.
+  if [ "$dry" -eq 0 ] && [ "$(id -u)" -ne 0 ] && ! sudo -n true 2>/dev/null; then
+    echo "note: no sudo; Remote Login, Screen Sharing and File Sharing skipped. Rerun from a terminal, or turn them on in System Settings > General > Sharing." >&2
+  else
+    if command -v systemsetup >/dev/null 2>&1; then
+      try_sudo systemsetup -f -setremotelogin on || true
+    fi
+    if command -v launchctl >/dev/null 2>&1; then
+      enable_daemon "Remote Login" com.openssh.sshd /System/Library/LaunchDaemons/ssh.plist
+      enable_daemon "Screen Sharing" com.apple.screensharing /System/Library/LaunchDaemons/com.apple.screensharing.plist
+      enable_daemon "File Sharing" com.apple.smbd /System/Library/LaunchDaemons/com.apple.smbd.plist
+    fi
   fi
 
   # Network order: prioritize wired Ethernet over Wi-Fi
@@ -427,7 +505,7 @@ Still by hand (sign-ins and macOS GUI permissions cannot be scripted):
   grok              (sign in once)
 Complete the human GUI checklist in docs/agents/fleet-host-setup.md:
   macOS Privacy & Security (Local Network, Full Disk Access, Developer Tools),
-  Remote Login / Screen Sharing, Orca pairing, heavy-gate calibration, and
+  Sharing (confirm Remote Login, Screen Sharing, File Sharing), Orca pairing, heavy-gate calibration, and
   fleet automations (script/install-fleet-automations.sh --install).
 If root tune-ups were skipped above, rerun this script from a terminal so sudo can ask for the password.
 Then verify the host:

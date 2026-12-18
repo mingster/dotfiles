@@ -83,16 +83,38 @@ flowchart TD
 
 ## Get started
 
-Set up a Mac (Arch Linux and Debian work the same way):
+On a brand new Mac, `git` does not work until the Command Line Tools are installed. Install them first, then clone:
 
 ```bash
+xcode-select --install   # click Install in the dialog, wait for it to finish
+git --version            # prints a version once the tools are in place
 mkdir -p ~/GitHub && cd ~/GitHub
 git clone https://github.com/mingster/dotfiles.git && cd dotfiles
-sh mac/osxprep.sh   # macOS only: installs Command Line Tools
+```
+
+Clone to `~/GitHub/dotfiles`, not `~/dotfiles`: `install.sh` makes `~/dotfiles` a link to the clone and stops if `~/dotfiles` is a real folder.
+
+### Desktop Mac (your own computer)
+
+Arch Linux and Debian work the same way:
+
+```bash
 sh install.sh
 ```
 
 `install.sh` is safe to run again. It skips what is already installed and backs up any file it would replace.
+
+### Fleet computer (macOS server or worker)
+
+A Mac that runs agents for the team (a worker host or the coordinator) uses the server installer instead. It installs only what the agent team needs, keeps the Mac awake, and turns on Remote Login, Screen Sharing and File Sharing. It asks for the `sudo` password once at the start and never asks a yes or no question. Do not run `sh install.sh` on a fleet computer: that is the desktop installer (desktop apps, `softwareupdate`, an interactive `gh auth login`). The server installer links `~/dotfiles` to the clone and runs `agent-team.sh machine` itself:
+
+```bash
+cd ~/GitHub/dotfiles
+bash mac/install_mac_server.sh --dry-run   # shows what it would do
+bash mac/install_mac_server.sh
+```
+
+Then follow [Fleet host setup](docs/agents/fleet-host-setup.md) from Step 2 in order: sign ins and Orca pairing, then the System Settings steps a script cannot do, then SSH keys, repo registration and the first live test.
 
 To give a project its own agent team, run `script/agent-team.sh project /path/to/project --project-name <name>`. The [technical overview](docs/technical-overview.md#adopt-the-team-in-a-project) walks through the rest.
 
