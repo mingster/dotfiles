@@ -1,0 +1,1 @@
+agent-team: `ui-walk-mobile` now covers only phone and tablet apps, each project walking the platforms it ships with its own smoke spine; TV and other non-phone store apps (such as an Android TV player) follow their own project release gate instead of `UI-WALK-MOBILE: PASS` (#2679).
