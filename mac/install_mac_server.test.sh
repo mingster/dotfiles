@@ -18,8 +18,8 @@ log="$tmp/calls.log"
 mkdir -p "$HOME" "$stubs" "$tools" "$tmp/dotfiles/script"
 
 # Plain utilities the script needs. Anything else is missing, so a forgotten stub fails instead of running.
-for t in bash sh cat grep sed awk mkdir touch dirname cut id rm tr head env basename sleep; do
-  ln -s "$(command -v "$t")" "$tools/$t"
+for t in bash sh cat grep sed awk mkdir touch dirname cut id rm tr head env basename sleep true; do
+  ln -s "$(type -P "$t")" "$tools/$t"
 done
 
 stub() { # <name> <body>
@@ -27,7 +27,7 @@ stub() { # <name> <body>
   chmod +x "$stubs/$1"
 }
 stub uname 'case "$1" in -m) echo arm64 ;; *) echo Darwin ;; esac'
-stub sudo '[ "$1" = -n ] && shift; exec "$@"'
+stub sudo '[ "$1" = -n ] && { [ -n "$NO_SUDO" ] && exit 1; shift; }; exec "$@"'
 stub brew 'case "$1" in --prefix) echo /nonexistent ;; esac; exit 0'
 stub systemsetup '[ -n "$FAIL_SHARING" ] && exit 1; exit 0'
 stub launchctl '[ -n "$FAIL_SHARING" ] && exit 1; [ "$1" = print ] && exit 113; exit 0'
@@ -40,7 +40,7 @@ run_script() { # <PATH> <args...>
   local path=$1
   shift
   : >"$log"
-  env -i HOME="$HOME" PATH="$path" DOTFILES="$tmp/dotfiles" FAIL_SHARING="${FAIL_SHARING:-}" \
+  env -i HOME="$HOME" PATH="$path" DOTFILES="$tmp/dotfiles" FAIL_SHARING="${FAIL_SHARING:-}" NO_SUDO="${NO_SUDO:-}" \
     "$tools/bash" "$script" "$@" </dev/null 2>&1
 }
 
@@ -89,7 +89,15 @@ for name in "Remote Login" "Screen Sharing" "File Sharing"; do
 done
 check "refused Sharing still runs agent config" "grep -q 'agent-team.sh machine' '$tmp/tcc.out'"
 
-# 4. Lint.
+# 4. No sudo ticket (no terminal): Sharing is skipped with a sudo note, not a "macOS refused" one.
+NO_SUDO=1 run_script "$stubs:$tools" >"$tmp/nosudo.out"
+nosudo_rc=$?
+check "no sudo does not abort" "[ $nosudo_rc -eq 0 ] && grep -q 'completed successfully' '$tmp/nosudo.out'"
+check "no sudo prints the sudo note" "grep -q 'note: no sudo; Remote Login, Screen Sharing and File Sharing skipped' '$tmp/nosudo.out'"
+check "no sudo does not blame macOS" "! grep -q 'macOS refused' '$tmp/nosudo.out'"
+check "no sudo calls no sharing command" "! grep -q '^launchctl\\|setremotelogin' '$log'"
+
+# 5. Lint.
 check "shellcheck passes" "shellcheck -x '$script' '$0'"
 
 echo "$pass passed, $fail failed"

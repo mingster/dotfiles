@@ -120,14 +120,17 @@ prioritize_ethernet() {
 
 export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH"
 
-# Ask for the password once, up front, if a terminal is attached, and keep it fresh until the
-# script ends. Nothing after this prompts: without it every root step is skipped (sudo -n fails).
-if [ "$dry" -eq 0 ] && [ "$(id -u)" -ne 0 ] && [ -t 0 ] && command -v sudo >/dev/null 2>&1; then
-  if sudo -v; then
-    (while sleep 50; do kill -0 "$$" 2>/dev/null && sudo -n true 2>/dev/null || exit 0; done) >/dev/null 2>&1 &
-  else
-    echo "note: no sudo; root tune-ups will be skipped"
+# Ask for the password once, if a terminal is attached; silent while the sudo ticket is fresh.
+# Nothing else prompts: without a ticket every root step is skipped (sudo -n fails).
+ask_sudo() {
+  if [ "$dry" -eq 0 ] && [ "$(id -u)" -ne 0 ] && [ -t 0 ] && command -v sudo >/dev/null 2>&1; then
+    sudo -n true 2>/dev/null || sudo -v || echo "note: no sudo; root tune-ups will be skipped"
   fi
+}
+ask_sudo
+# Keep the ticket fresh until the script ends.
+if [ "$dry" -eq 0 ] && sudo -n true 2>/dev/null; then
+  (while sleep 50; do kill -0 "$$" 2>/dev/null && sudo -n true 2>/dev/null || exit 0; done) >/dev/null 2>&1 &
 fi
 
 step "Homebrew check"
@@ -330,6 +333,7 @@ fi
 
 if [ "$skip_tuneups" -eq 0 ]; then
   step "Mac tune-ups (system defaults and server performance)"
+  ask_sudo
 
   # Server performance mode attempt (requires Recovery Mode on Apple Silicon when SIP is enabled)
   if [ "$dry" -eq 1 ]; then
@@ -371,13 +375,17 @@ if [ "$skip_tuneups" -eq 0 ]; then
   # Sharing. Remote Login (ssh): the fleet reaches every host over ssh (fleet-pull, remote-heavy, Orca).
   # Screen Sharing recovers GUI prompts on a headless host. File Sharing (SMB) moves files between hosts.
   # macOS can refuse these (TCC, Full Disk Access): each refusal prints a System Settings hint and the run goes on.
-  if command -v systemsetup >/dev/null 2>&1; then
-    try_sudo systemsetup -f -setremotelogin on || true
-  fi
-  if command -v launchctl >/dev/null 2>&1; then
-    enable_daemon "Remote Login" com.openssh.sshd /System/Library/LaunchDaemons/ssh.plist
-    enable_daemon "Screen Sharing" com.apple.screensharing /System/Library/LaunchDaemons/com.apple.screensharing.plist
-    enable_daemon "File Sharing" com.apple.smbd /System/Library/LaunchDaemons/com.apple.smbd.plist
+  if [ "$dry" -eq 0 ] && [ "$(id -u)" -ne 0 ] && ! sudo -n true 2>/dev/null; then
+    echo "note: no sudo; Remote Login, Screen Sharing and File Sharing skipped. Rerun from a terminal, or turn them on in System Settings > General > Sharing." >&2
+  else
+    if command -v systemsetup >/dev/null 2>&1; then
+      try_sudo systemsetup -f -setremotelogin on || true
+    fi
+    if command -v launchctl >/dev/null 2>&1; then
+      enable_daemon "Remote Login" com.openssh.sshd /System/Library/LaunchDaemons/ssh.plist
+      enable_daemon "Screen Sharing" com.apple.screensharing /System/Library/LaunchDaemons/com.apple.screensharing.plist
+      enable_daemon "File Sharing" com.apple.smbd /System/Library/LaunchDaemons/com.apple.smbd.plist
+    fi
   fi
 
   # Network order: prioritize wired Ethernet over Wi-Fi
