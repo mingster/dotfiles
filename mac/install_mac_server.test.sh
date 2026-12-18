@@ -119,7 +119,18 @@ run_script "$stubs:$tools" >/dev/null
 check "compaudit includes Homebrew zsh-completions" "grep -q '^zsh -fc .*share/zsh-completions' '$log'"
 check "insecure completion folder loses group write" "grep -q '^chmod g-w $HOME/insecure' '$log'"
 
-# 7. Lint.
+# 7. ~/.zprofile gets ~/.bun/bin once, so zsh -lc over ssh finds bun; a second run adds nothing.
+rm -f "$HOME/.zprofile"
+run_script "$stubs:$tools" >/dev/null
+run_script "$stubs:$tools" >/dev/null
+check "zprofile adds ~/.bun/bin" "grep -qx 'export PATH=\"\$HOME/.bun/bin:\$PATH\"' '$HOME/.zprofile'"
+check "zprofile bun line is not repeated" "[ \"\$(grep -c '\.bun/bin' '$HOME/.zprofile')\" -eq 1 ]"
+check "zprofile keeps the asdf shims line once" "[ \"\$(grep -c 'asdf}/shims' '$HOME/.zprofile')\" -eq 1 ]"
+rm -f "$HOME/.zprofile"
+run_script "$no_brew:$tools" --dry-run >/dev/null
+check "dry-run writes no zprofile" "[ ! -e '$HOME/.zprofile' ]"
+
+# 8. Lint.
 check "shellcheck passes" "shellcheck -x '$script' '$0'"
 
 echo "$pass passed, $fail failed"

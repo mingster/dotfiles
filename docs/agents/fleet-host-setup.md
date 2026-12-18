@@ -2,6 +2,16 @@
 
 This guide lists every configuration item needed for a macOS or Linux fleet computer (worker or coordinator), split into what dotfiles automates and what a person must complete in the GUI or by hand.
 
+## Newcomer order
+
+Do the steps in this order on a new Mac. Each one needs the one before it.
+
+0. [Command Line Tools](#step-0-command-line-tools-brand-new-mac): `xcode-select --install`, before any `git clone`.
+1. [Clone and run the server installer](#step-1-clone-dotfiles-and-run-the-automated-setup): clone to `~/GitHub/dotfiles`, then `bash mac/install_mac_server.sh`.
+2. [Sign ins and Orca pairing](#step-2-sign-ins-orca-pairing-and-keychain): `gh`, `claude`, `agy`, `grok`, `cursor-agent`, then pair Orca with the coordinator.
+3. [macOS System Settings](#step-3-macos-system-settings-no-cli): privacy toggles and the Sharing checks a script cannot click.
+4. [Wire the host](#step-4-wire-the-host-after-pairing): SSH keys, repo clones and `orca repo add`, heavy gate calibration, fleet automations, per host config, `check-fleet-host.sh`, and the first live worker test.
+
 ## Quick overview: automated vs manual
 
 | Area | Automated command | Human step required |
@@ -16,49 +26,56 @@ This guide lists every configuration item needed for a macOS or Linux fleet comp
 | macOS TCC permissions (Local Network, Full Disk Access, Developer Tools, Accessibility, Screen Recording) | None (no CLI on macOS) | Toggle in System Settings |
 | Sharing (Remote Login, Screen Sharing, File Sharing) | `mac/install_mac_server.sh` turns all three on (`systemsetup -f` and `launchctl`) and prints a System Settings hint for any macOS refuses | Remote Login full disk access flag, plus any service the script could not turn on |
 | FileVault, auto login, Lock Screen, Software Update UI | Defaults written by `mac/install_mac_server.sh` | Verify in System Settings for headless hosts |
-| Accounts, SSH keys (`ssh-keygen`, `ssh-copy-id`), Orca pairing, Keychain secret | None | Complete interactively once per host (see [SSH access and key copy](#ssh-access-and-key-copy)) |
+| Accounts, SSH keys (`ssh-keygen`, `ssh-copy-id`), Orca pairing, Keychain secret | None | Complete interactively once per host (see [Step 4a](#step-4a-ssh-access-and-key-copy)) |
 | Repo clones and `orca repo add` registration | None | Clone each repo, then register it per host |
 | Per-host config (`ship.local.json`, fleet pull, fleet watch, `ios_hosts`, `host_caps`) | None | Fill in the private config files outside git |
 | End-to-end onboarding check (`worker-placement.py seats`, `worker-startup.sh --host-check`, one live dispatch) | `bash script/check-fleet-host.sh` covers the local part | Run the coordinator side and one live worker test |
 
-## Step 0: Command Line Tools and the dotfiles clone (brand new Mac)
+## Step 0: Command Line Tools (brand new Mac)
 
 On a new Mac, `git` fails until the Command Line Tools are installed, so install them before the clone:
 
 ```bash
 xcode-select --install   # click Install in the dialog and wait for it to finish
 git --version            # prints a version once the tools are in place
-mkdir -p ~/GitHub && cd ~/GitHub
-git clone https://github.com/mingster/dotfiles.git && cd dotfiles
 ```
 
-Clone to `~/GitHub/dotfiles`. `install.sh` makes `~/dotfiles` a link to the clone and stops with an error if `~/dotfiles` is a real folder.
+## Step 1: clone dotfiles and run the automated setup
 
-## Step 1: run the automated setup
-
-On macOS, from `~/GitHub/dotfiles`:
+Clone to `~/GitHub/dotfiles`, then run the installers from there:
 
 ```bash
+mkdir -p ~/GitHub && cd ~/GitHub
+git clone https://github.com/mingster/dotfiles.git && cd dotfiles
 sh install.sh
 bash mac/install_mac_server.sh --dry-run
 bash mac/install_mac_server.sh
 ```
 
+Do not clone to `~/dotfiles`: `install.sh` and `mac/install_mac_server.sh` make `~/dotfiles` a link to the clone and stop with an error if `~/dotfiles` is a real folder.
+
 `mac/install_mac_server.sh` is idempotent. It installs Homebrew packages, asdf Python and Node.js, agent CLIs via `script/install-agent-clis.sh`, and applies server power settings (`sleep 0`, `disksleep 0`, `displaysleep 0`, `womp 1`, `autorestart 1`, `autorestartatconnect 1`, `standby 0`, `hibernatemode 0`, `powernap 0`, `tcpkeepalive 1`, `ttyskeepawake 1`, `lowpowermode 0`, `networkoversleep 0`), disables unattended macOS auto reboots (`AutomaticDownload` and `AutomaticallyInstallMacOSUpdates` set to `0`) and logout window restore (`TALLogoutSavesState false`), turns on Remote Login, Screen Sharing and File Sharing (see [General > Sharing](#general--sharing)), and creates `.metadata_never_index` in `~/orca/workspaces` and `~/.node-modules-store`.
 
 It never stops for a yes or no question. It asks for the `sudo` password once at the start (when a terminal is attached) and keeps it fresh until the end, then points its input at `/dev/null`, so any later program that waits for an answer gets end of input instead. It sets `NONINTERACTIVE=1` (Homebrew) and `npm_config_yes=true` (`npx`). It also removes group write from Homebrew's zsh completion folders, which otherwise make every new zsh ask `Ignore insecure directories and continue [y]`. Without a terminal, root steps are skipped with a note, so run it from a terminal on the host.
 
-It links `~/dotfiles` to the checkout it runs from (as `install.sh` does), because `agent-team.sh machine` refuses any other source. It stops with an error when `~/dotfiles` is a real folder, or when it runs from a linked worktree.
+It adds the Homebrew, asdf shims and `~/.bun/bin` PATH lines to `~/.zprofile` when missing, so `ssh <host> zsh -lc ...` finds `bun` and the other tools. It links `~/dotfiles` to the checkout it runs from (as `install.sh` does), because `agent-team.sh machine` refuses any other source. It stops with an error when `~/dotfiles` is a real folder, or when it runs from a linked worktree.
 
-Calibrate heavy job slots when the machine is idle, then install fleet automations:
+## Step 2: sign ins, Orca pairing, and Keychain
+
+Run each sign in interactively once on the host:
 
 ```bash
-bash script/hw-probe.sh --calibrate "<local workload command>"
-bash script/install-fleet-automations.sh --install
-bash script/install-fleet-automations.sh --status
+gh auth login
+claude
+agy
+grok
+cursor-agent login
 ```
 
-## Step 2: macOS System Settings (no CLI)
+1. **Orca pairing**: open Orca, sign in, and pair the host with the coordinator Orca server.
+2. **Keychain approval secret**: store the owner approval secret in the host login Keychain (never in a committed file or dotfiles repo) as required by your team security setup.
+
+## Step 3: macOS System Settings (no CLI)
 
 When a file picker opens in System Settings, press `Cmd+Shift+.` to show hidden dot folders, or press `Cmd+Shift+G` and paste the full path (for example `~/.bun/bin/bun`, `/usr/libexec/sshd-keygen-wrapper`, or `~/.asdf/shims/node`).
 
@@ -93,52 +110,11 @@ Check each item in System Settings after the script, and turn on by hand whateve
 2. **Software Update** (`System Settings > General > Software Update`, click the info `i` button): confirm **Install macOS updates** and **Download new updates when available** are off so the host never reboots unattended during a run.
 3. **FileVault vs auto login on headless servers**: with FileVault enabled, a power outage reboot stops at the pre boot unlock screen until someone unlocks the disk locally (or via `fdesetup authrestart` before a planned reboot). If the host sits in a physically secured location and must recover unattended after power loss, weigh keeping FileVault off with automatic login enabled against your physical security needs.
 
-## Step 3: account sign-ins, SSH, Orca, and Keychain
+## Step 4: wire the host (after pairing)
 
-Run each sign in interactively once on the host:
+Work through 4a to 4f in order. 4f proves the host is ready for workers.
 
-```bash
-gh auth login
-claude
-agy
-grok
-cursor-agent login
-```
-
-Complete the host wiring:
-
-1. **Clone the repos**: clone `dotfiles` to `~/GitHub/dotfiles` (Step 0; `install.sh` links `~/dotfiles` to it and refuses a real `~/dotfiles` folder), then clone each active project repository the host will work on. Use the same paths the fleet pull config lists under `repos`.
-2. **Orca pairing and repo registration**: open Orca, sign in, and pair the host with the coordinator Orca server. Register each clone on the host, then confirm with `orca repo list`:
-
-```bash
-orca repo add --path <clone-path> --kind git --json
-orca repo list
-```
-
-3. **SSH key distribution**: follow [SSH access and key copy](#ssh-access-and-key-copy) below. A staging or production host gets a key only when this host needs to reach it.
-4. **SSH connectivity test**: connect to each target once by hand, compare the host key fingerprint with a trusted source, and accept it. Then run the test below. It never prompts, so a missing key or an unknown host key fails instead of hanging:
-
-```bash
-ssh -o BatchMode=yes -o ConnectTimeout=5 <user>@<host> true; echo "exit $?"
-```
-
-| Run from | Target | Needed when |
-| --- | --- | --- |
-| Coordinator and every fleet peer that reaches this host | The new host | Always |
-| New host | The coordinator and every fleet peer it must reach | Always |
-| New host | Every staging host | This host deploys to staging or checks it over SSH |
-| New host | Every production host | This host deploys to production or checks it over SSH |
-
-Exit 0 passes. Exit 255 means SSH itself failed (host unreachable, key refused, or host key not accepted), so fix it before you continue. If this host does not need a staging or production host, write down that the test was skipped and why. The test runs only `true`, so it changes nothing on the target.
-
-Keep these rules:
-
-- A dev `.env` must never point at a production database. Use the dev or local database URL on every host.
-- Never print or commit secrets (keys, tokens, `.env` values). Store them in the host Keychain or the host environment. The publish gate refuses secret env files, and you should not paste values into a terminal log, a PR, or a doc.
-
-5. **Keychain approval secret**: store the owner approval secret in the host login Keychain (never in a committed file or dotfiles repo) as required by your team security setup.
-
-### SSH access and key copy
+## Step 4a: SSH access and key copy
 
 Fleet scripts (`fleet-pull`, `worker-placement`, remote dispatch) reach hosts over ssh with no password, in both directions. Remote Login must be on first (Step 1 or [General > Sharing](#general--sharing)). In the commands below `<user>` is the account name and `<new-host>` the new host's name or LAN address.
 
@@ -176,7 +152,46 @@ ssh <coordinator> hostname     # from the new host
 
 5. **Add the key to GitHub** so the host can clone and push over ssh. After `gh auth login`, run `gh ssh-key add ~/.ssh/id_ed25519.pub --title "<new-host>"` (if it is refused for a missing scope, run `gh auth refresh -s admin:public_key` first), then check with `ssh -T git@github.com`.
 
-## Step 4: local per-host config files
+6. **SSH connectivity test**: connect to each target once by hand, compare the host key fingerprint with a trusted source, and accept it. A staging or production host gets a key only when this host needs to reach it. Then run the test below. It never prompts, so a missing key or an unknown host key fails instead of hanging:
+
+```bash
+ssh -o BatchMode=yes -o ConnectTimeout=5 <user>@<host> true; echo "exit $?"
+```
+
+| Run from | Target | Needed when |
+| --- | --- | --- |
+| Coordinator and every fleet peer that reaches this host | The new host | Always |
+| New host | The coordinator and every fleet peer it must reach | Always |
+| New host | Every staging host | This host deploys to staging or checks it over SSH |
+| New host | Every production host | This host deploys to production or checks it over SSH |
+
+Exit 0 passes. Exit 255 means SSH itself failed (host unreachable, key refused, or host key not accepted), so fix it before you continue. If this host does not need a staging or production host, write down that the test was skipped and why. The test runs only `true`, so it changes nothing on the target.
+
+Keep these rules:
+
+- A dev `.env` must never point at a production database. Use the dev or local database URL on every host.
+- Never print or commit secrets (keys, tokens, `.env` values). Store them in the host Keychain or the host environment. The publish gate refuses secret env files, and you should not paste values into a terminal log, a PR, or a doc.
+
+## Step 4b: clone the repos and register them in Orca
+
+Clone each active project repository the host will work on. Use the same paths the fleet pull config lists under `repos`. Register each clone on the host, then confirm with `orca repo list`:
+
+```bash
+orca repo add --path <clone-path> --kind git --json
+orca repo list
+```
+
+## Step 4c: heavy gate calibration and fleet automations
+
+Calibrate heavy job slots when the machine is idle, then install fleet automations (Orca must be signed in):
+
+```bash
+bash script/hw-probe.sh --calibrate "<local workload command>"
+bash script/install-fleet-automations.sh --install
+bash script/install-fleet-automations.sh --status
+```
+
+## Step 4d: local per-host config files
 
 These files hold private host names and settings. They live outside git. Copy the matching `*.example.json` from `script/` when one exists, then fill in your hosts. The exception is `ship.local.json`: it is merged over the tracked `script/ship.config.example.json`, so write only the keys you set. Never commit your private values.
 
@@ -203,10 +218,10 @@ Keys in `ship.local.json`:
 Rules for these keys:
 
 - `ios_hosts` lists only hosts with Xcode. A non-iOS host stays out of `ios_hosts`. With no `ios_hosts` key the simulator starts are held, so an empty or missing key is the safe default.
-- `host_caps` sets the seat cap for the new host. Set it after the host passes the readiness check in Step 6. Check the result with `worker-placement.py seats`.
+- `host_caps` sets the seat cap for the new host. Set it after the host passes the readiness check in Step 4f. Check the result with `worker-placement.py seats`.
 - `live_check_server` needs an entry for each repo (or a `default`) whose `qa-sdet` verifier uses a browser. When the coordinator's `ship.local.json` exists without one, placement refuses that start.
 
-## Step 5: role specific additions
+## Step 4e: role specific additions
 
 ### iOS host
 
@@ -260,9 +275,9 @@ sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.ta
 
 3. Enable the SSH server (`sshd`), run `bash script/hw-probe.sh --calibrate "<local workload command>"`, and run `bash script/install-fleet-automations.sh --install` (on Linux without Orca, this installs the `dotfiles-prune-merged.timer` systemd user timer).
 
-## Step 6: verify host readiness and end-to-end onboarding
+## Step 4f: verify host readiness and run the first live test
 
-### 6a. Host check (on the new host)
+### 4f-1. Host check (on the new host)
 
 Run the read only fleet host check:
 
@@ -288,7 +303,7 @@ The script exits `0` when all checks pass and non zero if any required setting, 
 
 Every item is either live (kept), dead (reported and pruned) or unknown (nothing deleted). Details: [Orca daemon hygiene](fleet-install.md#orca-daemon-hygiene).
 
-### 6b. Host startup check (on the new host)
+### 4f-2. Host startup check (on the new host)
 
 ```bash
 bash script/worker-startup.sh --host-check
@@ -306,7 +321,7 @@ WORKER_STARTUP_STRICT_PULL=1 bash script/worker-startup.sh --host-check
 
 This must exit 0 before the host takes a worker.
 
-### 6c. Seat check (on the coordinator)
+### 4f-3. Seat check (on the coordinator)
 
 ```bash
 python3 script/worker-placement.py seats
@@ -314,7 +329,7 @@ python3 script/worker-placement.py seats
 
 The new host must appear with its `host_caps` cap and no retained workers. If it is missing, check its entry in the fleet watch config. Hosts that are full or hold retained workers are listed by name. Release a retained worker that has no work left before you conclude a host is full.
 
-### 6d. One live worker dispatch (from the coordinator)
+### 4f-4. One live worker dispatch (from the coordinator)
 
 Start one worker on the new host with a short, read only brief that asks the worker to print its host name and stop. Use an `--agent` the host has signed in to:
 

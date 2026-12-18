@@ -114,7 +114,7 @@ bash mac/install_mac_server.sh --dry-run   # 先看它會做什麼
 bash mac/install_mac_server.sh
 ```
 
-接著依照[機群主機設定](docs/agents/fleet-host-setup.md)（英文）完成 SSH 金鑰、登入，以及腳本無法代勞的系統設定步驟。
+接著從[機群主機設定](docs/agents/fleet-host-setup.md)（英文）的 Step 2 依序進行：先登入各 CLI 並配對 Orca，再完成腳本無法代勞的系統設定，最後設定 SSH 金鑰、註冊儲存庫並做第一次實際測試。
 
 要讓一個專案擁有自己的代理團隊，執行 `script/agent-team.sh project /path/to/project --project-name <name>`。其餘步驟請看[技術概覽](docs/technical-overview.md#adopt-the-team-in-a-project)（英文）。
 

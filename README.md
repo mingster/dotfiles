@@ -114,7 +114,7 @@ bash mac/install_mac_server.sh --dry-run   # shows what it would do
 bash mac/install_mac_server.sh
 ```
 
-Then follow [Fleet host setup](docs/agents/fleet-host-setup.md) for SSH keys, sign ins and the System Settings steps a script cannot do.
+Then follow [Fleet host setup](docs/agents/fleet-host-setup.md) from Step 2 in order: sign ins and Orca pairing, then the System Settings steps a script cannot do, then SSH keys, repo registration and the first live test.
 
 To give a project its own agent team, run `script/agent-team.sh project /path/to/project --project-name <name>`. The [technical overview](docs/technical-overview.md#adopt-the-team-in-a-project) walks through the rest.
 

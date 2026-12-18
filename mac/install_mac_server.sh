@@ -171,9 +171,12 @@ for brew_bin in "$(command -v brew || true)" /opt/homebrew/bin/brew /usr/local/b
   fi
 done
 
-# Persist Homebrew and asdf shims into ~/.zprofile if missing
+# Persist Homebrew, asdf shims and bun into ~/.zprofile if missing, so a non-interactive
+# login shell over ssh (zsh -lc) finds them too.
 # shellcheck disable=SC2016
-if [ "$dry" -eq 0 ]; then
+if [ "$dry" -eq 1 ]; then
+  echo "would run: add the Homebrew, asdf shims and ~/.bun/bin PATH lines to ~/.zprofile (if missing)"
+else
   arch=$(uname -m)
   if [ "$arch" = "arm64" ] && [ -x /opt/homebrew/bin/brew ]; then
     if [ ! -f "$HOME/.zprofile" ] || ! grep -q '/opt/homebrew/bin/brew shellenv' "$HOME/.zprofile" 2>/dev/null; then
@@ -186,6 +189,9 @@ if [ "$dry" -eq 0 ]; then
   fi
   if [ ! -f "$HOME/.zprofile" ] || ! grep -q 'asdf}/shims' "$HOME/.zprofile" 2>/dev/null; then
     echo 'export PATH="${ASDF_DATA_DIR:-$HOME/.asdf}/shims:$PATH"' >> "$HOME/.zprofile"
+  fi
+  if ! grep -q '\.bun/bin' "$HOME/.zprofile" 2>/dev/null; then
+    echo 'export PATH="$HOME/.bun/bin:$PATH"' >> "$HOME/.zprofile"
   fi
 fi
 
