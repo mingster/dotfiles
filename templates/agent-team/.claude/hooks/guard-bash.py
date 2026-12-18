@@ -2577,6 +2577,70 @@ PROTECTED_PATHS = (
     "docs/intent/",
 )
 OWNER_TRAILER = re.compile(r"Owner-approved:\s*\S", re.I)
+INTENT_FILE = re.compile(r"docs/intent/[^/]+/[^/]+\.md")
+STATUS_LINE = re.compile(r"(?im)^[ \t]*status:(.*)$")
+REGULAR_MODES = ("100644", "100755")
+
+
+def is_proposed_status(text):
+    """A draft intent: it has a Status line, every Status line starts with Proposed, and none reads Accepted or
+    Shipped. Anything else (no Status line, a missing or unreadable file) is not a draft."""
+    lines = STATUS_LINE.findall(text or "")
+    return bool(lines) and all(re.match(r"\s*Proposed\b", ln, re.I) and not re.search(r"\b(Accepted|Shipped)\b", ln, re.I)
+                               for ln in lines)
+
+
+def _one_regular_entry(listed, rel):
+    """The (mode, object, stage) of the single NUL separated entry for `rel`, or None when it is not exactly one."""
+    entries = [e for e in listed.split("\0") if e]
+    if len(entries) != 1:
+        return None
+    meta, _, name = entries[0].partition("\t")
+    return meta.split() if name == rel else None
+
+
+def file_at(rev, rel, git):
+    """The regular file `rel` (a repo root path) at `rev`: None when `rev` has no such path, "" when `rev` does not
+    resolve, git cannot read it, or it is not a regular file (a symlink or a folder). Fails closed."""
+    if gate_run([*git, "rev-parse", "-q", "--verify", f"{rev}^{{commit}}"], None) is None:
+        return ""
+    listed = gate_run([*git, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", rev, "--", rel], None)
+    if listed is None:
+        return ""
+    if not listed.strip("\0"):
+        return None
+    meta = _one_regular_entry(listed, rel)
+    if not meta or meta[0] not in REGULAR_MODES or meta[1] != "blob":
+        return ""
+    return gate_run([*git, "cat-file", "blob", meta[2]], None) or ""
+
+
+def index_file(rel, git):
+    """The regular file `rel` (a repo root path) in the index, with the same returns as file_at."""
+    listed = gate_run([*git, "--literal-pathspecs", "ls-files", "-s", "-z", "--", rel], None)
+    if listed is None:
+        return ""
+    if not listed.strip("\0"):
+        return None
+    meta = _one_regular_entry(listed, rel)
+    if not meta or meta[0] not in REGULAR_MODES or meta[2] != "0":
+        return ""
+    return gate_run([*git, "cat-file", "blob", meta[1]], None) or ""
+
+
+def intent_draft(path, landing, before):
+    """True when `path` is a file of a draft intent folder (docs/intent/<slug>/<name>.md): the folder's intent.md
+    is a regular file that reads Proposed in what lands (`landing(rel)`), and it is absent or Proposed before
+    (`before(rel)`). Readers return the text, None when the file is absent, or "" when it cannot be read."""
+    if not INTENT_FILE.fullmatch(path):
+        return False
+    intent = "/".join(path.split("/")[:3]) + "/intent.md"
+    if not is_proposed_status(landing(intent)):
+        return False
+    old = before(intent)
+    return old is None or is_proposed_status(old)
+
+
 GRILL_LINE = re.compile(
     r"(?i)\Agrill approved:[ \t]+(coordinator|owner|elon)[ \t]+(\d{4}-\d{2}-\d{2})\Z"
 )
@@ -2728,7 +2792,8 @@ def check_role_file_gate(base, args):
 
     for sha in shas:
         changed = (gate_run([*git, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha], None) or "").split()
-        files = {f for f in changed if is_protected(f)}
+        files = {f for f in changed if is_protected(f) and not intent_draft(
+            f, lambda rel: file_at(sha, rel, git), lambda rel: file_at(f"{sha}^", rel, git))}
         message = gate_run([*git, "show", "-s", "--format=%B", sha], None) or ""
         if files and not OWNER_TRAILER.search(message):
             deny_role_files(files, f"Commit {sha[:9]}")
@@ -5067,10 +5132,12 @@ def _git_step(words, folder):
 
 
 def plain_commit_steps(masked):
-    """Step 2 of #2023: the add and commit steps of a plain command in written order, and whether it has a `|`.
+    """Step 2 of #2023: the add and commit steps of a plain command in written order, whether it has a `|`, and
+    whether it joins steps with anything but `&&` or runs any other program or git verb (which may change a file).
     Raises _NotPlain, naming the first reason, for any command outside the grammar."""
     segs, ops = _plain_segments(masked)
     folder, steps = GATE_CWD or os.getcwd(), []
+    others = any(o != "&&" for o in ops)
     for n, words in enumerate(segs):
         if all(ASSIGN_WORD.match(w.raw) for w in words):
             if any(GIT_ENV_ASSIGN.match(w.raw) for w in words):
@@ -5098,11 +5165,14 @@ def plain_commit_steps(masked):
         if base != "git":
             if any(os.path.basename(w.text) == "git" for w in words[1:]):
                 raise _NotPlain(f"`{base}` is given `git` to run")
+            others = True
             continue
         step = _git_step(words, folder)
         if step:
             steps.append(step)
-    return steps, "|" in ops
+        else:
+            others = True
+    return steps, "|" in ops, others
 
 
 def _names(text):
@@ -5153,6 +5223,51 @@ def pending_add_paths(step):
     return out
 
 
+def literal_add_files(step):
+    """The repo root paths a `git add` step names when every word is a plain path to an existing regular file in
+    the repo (no option but `--`, no glob, `$` or pathspec magic). None for anything else."""
+    top = os.path.realpath((gate_run(["git", "rev-parse", "--show-toplevel"], step.folder) or "").strip() or "/")
+    if top == "/":
+        return None
+    out, paths_only = set(), False
+    for w in step.args:
+        if not paths_only and w.text == "--":
+            paths_only = True
+            continue
+        if (not paths_only and w.text.startswith("-")) or w.dollar or w.glob or not w.text \
+                or any(ch in w.text for ch in "$*?[") or w.text.startswith(":"):
+            return None
+        joined = os.path.normpath(os.path.join(step.folder, os.path.expanduser(w.text)))
+        full = os.path.join(os.path.realpath(os.path.dirname(joined)), os.path.basename(joined))
+        rel = os.path.relpath(full, top).replace("\\", "/")
+        if rel.startswith("../") or rel in (".", "..") or os.path.islink(full) or not os.path.isfile(full):
+            return None
+        out.add(rel)
+    return out or None
+
+
+INDEX_ONLY_LONG = {"--quiet", "--signoff", "--no-verify", "--verbose", "--no-edit", "--allow-empty", "--no-gpg-sign"}
+
+
+def _index_only_options(args):
+    """True when every long option after `git commit` is a message flag or in INDEX_ONLY_LONG, written in full.
+    Git takes abbreviations (`--amen` is `--amend`), so any other long word may change what lands."""
+    i = 0
+    while i < len(args):
+        t = args[i].text
+        flag = t.split("=", 1)[0]
+        if t.startswith("--") and flag in COMMIT_VALUE_FLAGS:
+            i += 1 if "=" in t else 2
+            continue
+        if t in ("-m", "-F", "-C", "-c", "-t"):
+            i += 2
+            continue
+        if t.startswith("--") and t not in INDEX_ONLY_LONG:
+            return False
+        i += 1
+    return True
+
+
 def _commit_reads(args):
     """(commits the worktree too, counts as every changed file) for the words after `git commit`."""
     worktree, every, i = False, False, 0
@@ -5184,10 +5299,11 @@ def _commit_reads(args):
     return worktree, every
 
 
-def check_commit_step(step, pending):
+def check_commit_step(step, pending, named):
     """Step 4 of #2023: the owner gate for one plain commit. Staged is the index at the step's folder, the worktree
     for `-a`, every changed file for a path or `$` word, and `pending`, the paths earlier adds stage. Only a file
-    that comes from the index alone may be exempt through matches_main."""
+    that comes from the index alone may be exempt through matches_main. `named` is the set of files earlier
+    literal adds name, or None when the command may stage or remove anything else."""
     if not os.path.isdir(step.folder):
         raise _NotPlain("a folder that does not exist yet")
     rest = [w.text for w in step.args]
@@ -5211,7 +5327,33 @@ def check_commit_step(step, pending):
         if managed:
             deny_template_managed(managed[0])
     staged = {f for f in staged if not exempt(f)}
-    files = {f for f in staged if is_protected(f)} | ship_protected(staged)
+
+    # The draft exemption holds only when what lands is certain: the index as it is, plus the regular files that
+    # literal `git add <file>` steps name (`named`, None otherwise). Anything else needs the trailer (fail closed).
+    exact = named is not None and not worktree and not every and _index_only_options(step.args)
+    top = (gate_run(["git", "-C", step.folder, "rev-parse", "--show-toplevel"], None) or "").strip()
+    repo = ["git", "-C", top]
+
+    def landing(rel):
+        if rel not in named:
+            return index_file(rel, repo)
+        full = os.path.join(top, rel)
+        if not os.path.lexists(full):
+            return None
+        if os.path.islink(full) or not os.path.isfile(full):
+            return ""
+        try:
+            with open(full, errors="replace") as fh:
+                return fh.read(65536)
+        except OSError:
+            return ""
+
+    def draft(f):
+        return exact and bool(top) and intent_draft(f, landing, lambda rel: file_at("HEAD", rel, repo))
+
+    # script/lib/protected-paths.sh also lists docs/intent/, so a draft must leave both sets.
+    ship_set = ship_protected(staged)
+    files = {f for f in staged if (is_protected(f) or f in ship_set) and not draft(f)}
     if files and not OWNER_TRAILER.search(RAW_COMMAND + "\n" + commit_message_file(rest, ["-C", step.folder])):
         deny_role_files(files, "This commit")
 
@@ -5226,18 +5368,23 @@ def check_commit_gate(command):
     if not commit_trigger(masked):
         return
     try:
-        steps, piped = plain_commit_steps(masked)
+        steps, piped, others = plain_commit_steps(masked)
         last = max((n for n, step in enumerate(steps) if step.verb == "commit"), default=-1)
         pending = set()
+        # Literal adds only, in order, with no other program that could change a file: else no draft exemption.
+        named = None if piped or others else set()
         if piped and last >= 0:
             for step in steps:
                 if step.verb == "add":
                     pending |= pending_add_paths(step)
         for step in steps[:last + 1]:
             if step.verb == "commit":
-                check_commit_step(step, pending)
+                check_commit_step(step, pending, named)
+                named = None  # a later commit lands on a HEAD this hook cannot read yet
             elif not piped:
                 pending |= pending_add_paths(step)
+                files = literal_add_files(step) if named is not None else None
+                named = None if files is None else named | files
     except SystemExit:
         raise
     except _NotPlain as reason:
