@@ -90,7 +90,8 @@ run_sudo() {
     if [ "$(id -u)" -eq 0 ]; then
       "$@"
     elif command -v sudo >/dev/null 2>&1; then
-      sudo "$@" 2>/dev/null || echo "note: root tuneup skipped: $*"
+      # -n: never wait on a password prompt; without a sudo ticket the tune-up is skipped.
+      sudo -n "$@" 2>/dev/null || echo "note: root tuneup skipped: $*"
     fi
   fi
 }
@@ -171,27 +172,31 @@ for brew_bin in "$(command -v brew || true)" /opt/homebrew/bin/brew /usr/local/b
   fi
 done
 
-# Persist Homebrew, asdf shims and bun into ~/.zprofile if missing, so a non-interactive
-# login shell over ssh (zsh -lc) finds them too.
+# Persist Homebrew, asdf shims and bun if missing, so a non-interactive login shell over
+# ssh (zsh -lc) finds them too. A symlinked ~/.zprofile points into the dotfiles repo
+# (install.sh links it), so writing there would dirty a tracked file: use ~/.zshenv.local,
+# which the tracked .zshenv sources for every zsh.
+profile="$HOME/.zprofile"
+[ -L "$profile" ] && profile="$HOME/.zshenv.local"
 # shellcheck disable=SC2016
 if [ "$dry" -eq 1 ]; then
-  echo "would run: add the Homebrew, asdf shims and ~/.bun/bin PATH lines to ~/.zprofile (if missing)"
+  echo "would run: add the Homebrew, asdf shims and ~/.bun/bin PATH lines to $profile (if missing)"
 else
   arch=$(uname -m)
   if [ "$arch" = "arm64" ] && [ -x /opt/homebrew/bin/brew ]; then
-    if [ ! -f "$HOME/.zprofile" ] || ! grep -q '/opt/homebrew/bin/brew shellenv' "$HOME/.zprofile" 2>/dev/null; then
-      echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> "$HOME/.zprofile"
+    if ! grep -q '/opt/homebrew/bin/brew shellenv' "$profile" 2>/dev/null; then
+      echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> "$profile"
     fi
   elif [ "$arch" = "x86_64" ] && [ -x /usr/local/bin/brew ]; then
-    if [ ! -f "$HOME/.zprofile" ] || ! grep -q '/usr/local/bin/brew shellenv' "$HOME/.zprofile" 2>/dev/null; then
-      echo 'eval "$(/usr/local/bin/brew shellenv)"' >> "$HOME/.zprofile"
+    if ! grep -q '/usr/local/bin/brew shellenv' "$profile" 2>/dev/null; then
+      echo 'eval "$(/usr/local/bin/brew shellenv)"' >> "$profile"
     fi
   fi
-  if [ ! -f "$HOME/.zprofile" ] || ! grep -q 'asdf}/shims' "$HOME/.zprofile" 2>/dev/null; then
-    echo 'export PATH="${ASDF_DATA_DIR:-$HOME/.asdf}/shims:$PATH"' >> "$HOME/.zprofile"
+  if ! grep -q 'asdf}/shims' "$profile" 2>/dev/null; then
+    echo 'export PATH="${ASDF_DATA_DIR:-$HOME/.asdf}/shims:$PATH"' >> "$profile"
   fi
-  if ! grep -q '\.bun/bin' "$HOME/.zprofile" 2>/dev/null; then
-    echo 'export PATH="$HOME/.bun/bin:$PATH"' >> "$HOME/.zprofile"
+  if ! grep -q '\.bun/bin' "$profile" 2>/dev/null; then
+    echo 'export PATH="$HOME/.bun/bin:$PATH"' >> "$profile"
   fi
 fi
 

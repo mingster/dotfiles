@@ -106,10 +106,10 @@ sh install.sh
 
 ### 機群電腦（macOS 伺服器或工作主機）
 
-替團隊執行代理的 Mac（工作主機或協調者）改用伺服器安裝程式。它只安裝代理團隊需要的東西，讓 Mac 保持清醒，並開啟遠端登入、螢幕共享和檔案共享。它只在開始時詢問一次 `sudo` 密碼，不會問任何是或否的問題：
+替團隊執行代理的 Mac（工作主機或協調者）改用伺服器安裝程式。它只安裝代理團隊需要的東西，讓 Mac 保持清醒，並開啟遠端登入、螢幕共享和檔案共享。它只在開始時詢問一次 `sudo` 密碼，不會問任何是或否的問題。機群電腦不要執行 `sh install.sh`：那是桌面安裝程式（會裝桌面 app、執行 `softwareupdate`、互動式的 `gh auth login`）。伺服器安裝程式會自己把 `~/dotfiles` 連到 clone，並執行 `agent-team.sh machine`：
 
 ```bash
-sh install.sh
+cd ~/GitHub/dotfiles
 bash mac/install_mac_server.sh --dry-run   # 先看它會做什麼
 bash mac/install_mac_server.sh
 ```

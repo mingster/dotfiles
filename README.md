@@ -106,10 +106,10 @@ sh install.sh
 
 ### Fleet computer (macOS server or worker)
 
-A Mac that runs agents for the team (a worker host or the coordinator) uses the server installer instead. It installs only what the agent team needs, keeps the Mac awake, and turns on Remote Login, Screen Sharing and File Sharing. It asks for the `sudo` password once at the start and never asks a yes or no question:
+A Mac that runs agents for the team (a worker host or the coordinator) uses the server installer instead. It installs only what the agent team needs, keeps the Mac awake, and turns on Remote Login, Screen Sharing and File Sharing. It asks for the `sudo` password once at the start and never asks a yes or no question. Do not run `sh install.sh` on a fleet computer: that is the desktop installer (desktop apps, `softwareupdate`, an interactive `gh auth login`). The server installer links `~/dotfiles` to the clone and runs `agent-team.sh machine` itself:
 
 ```bash
-sh install.sh
+cd ~/GitHub/dotfiles
 bash mac/install_mac_server.sh --dry-run   # shows what it would do
 bash mac/install_mac_server.sh
 ```

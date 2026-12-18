@@ -16,7 +16,7 @@ Do the steps in this order on a new Mac. Each one needs the one before it.
 
 | Area | Automated command | Human step required |
 | --- | --- | --- |
-| Dotfiles, shell, editor links | `sh install.sh` | None |
+| `~/dotfiles` link and agent team wiring (`agent-team.sh machine`) | `bash mac/install_mac_server.sh` (a fleet computer never runs `sh install.sh`, the desktop installer) | None |
 | macOS never sleep, power, unattended updates, Spotlight exclusions, core CLIs | `bash mac/install_mac_server.sh` | Enter `sudo` password once at the start (no yes or no prompts after it) |
 | Agent CLI install and version alignment | `bash script/install-agent-clis.sh` (called by `mac/install_mac_server.sh`) | Sign in to each CLI once |
 | Heavy job gate calibration (`~/.config/heavy-gate/slots.conf`) | `bash script/hw-probe.sh --calibrate "<workload cmd>"` (runs `script/heavy-gate.py probe --calibrate`) | Run during a quiet window |
@@ -42,23 +42,24 @@ git --version            # prints a version once the tools are in place
 
 ## Step 1: clone dotfiles and run the automated setup
 
-Clone to `~/GitHub/dotfiles`, then run the installers from there:
+Clone to `~/GitHub/dotfiles`, then run the server installer from there:
 
 ```bash
 mkdir -p ~/GitHub && cd ~/GitHub
 git clone https://github.com/mingster/dotfiles.git && cd dotfiles
-sh install.sh
 bash mac/install_mac_server.sh --dry-run
 bash mac/install_mac_server.sh
 ```
 
-Do not clone to `~/dotfiles`: `install.sh` and `mac/install_mac_server.sh` make `~/dotfiles` a link to the clone and stop with an error if `~/dotfiles` is a real folder.
+Do not run `sh install.sh` on a fleet computer. It is the desktop installer: it runs `mac/system_setup.sh`, which runs `softwareupdate -ia`, an interactive `gh auth login` and the desktop apps in `mac/install_my_software.sh`. `mac/install_mac_server.sh` does the fleet part of it on its own (the `~/dotfiles` link and `agent-team.sh machine`).
+
+Do not clone to `~/dotfiles`: `mac/install_mac_server.sh` makes `~/dotfiles` a link to the clone and stops with an error if `~/dotfiles` is a real folder.
 
 `mac/install_mac_server.sh` is idempotent. It installs Homebrew packages, asdf Python and Node.js, agent CLIs via `script/install-agent-clis.sh`, and applies server power settings (`sleep 0`, `disksleep 0`, `displaysleep 0`, `womp 1`, `autorestart 1`, `autorestartatconnect 1`, `standby 0`, `hibernatemode 0`, `powernap 0`, `tcpkeepalive 1`, `ttyskeepawake 1`, `lowpowermode 0`, `networkoversleep 0`), disables unattended macOS auto reboots (`AutomaticDownload` and `AutomaticallyInstallMacOSUpdates` set to `0`) and logout window restore (`TALLogoutSavesState false`), turns on Remote Login, Screen Sharing and File Sharing (see [General > Sharing](#general--sharing)), and creates `.metadata_never_index` in `~/orca/workspaces` and `~/.node-modules-store`.
 
 It never stops for a yes or no question. It asks for the `sudo` password once at the start (when a terminal is attached) and keeps it fresh until the end, then points its input at `/dev/null`, so any later program that waits for an answer gets end of input instead. It sets `NONINTERACTIVE=1` (Homebrew) and `npm_config_yes=true` (`npx`). It also removes group write from Homebrew's zsh completion folders, which otherwise make every new zsh ask `Ignore insecure directories and continue [y]`. Without a terminal, root steps are skipped with a note, so run it from a terminal on the host.
 
-It adds the Homebrew, asdf shims and `~/.bun/bin` PATH lines to `~/.zprofile` when missing, so `ssh <host> zsh -lc ...` finds `bun` and the other tools. It links `~/dotfiles` to the checkout it runs from (as `install.sh` does), because `agent-team.sh machine` refuses any other source. It stops with an error when `~/dotfiles` is a real folder, or when it runs from a linked worktree.
+It adds the Homebrew, asdf shims and `~/.bun/bin` PATH lines to `~/.zprofile` when missing (to `~/.zshenv.local` when `~/.zprofile` is a symlink into the dotfiles repo, so the tracked file stays clean), so `ssh <host> zsh -lc ...` finds `bun` and the other tools. It links `~/dotfiles` to the checkout it runs from (as `install.sh` does), because `agent-team.sh machine` refuses any other source. It stops with an error when `~/dotfiles` is a real folder, or when it runs from a linked worktree.
 
 ## Step 2: sign ins, Orca pairing, and Keychain
 

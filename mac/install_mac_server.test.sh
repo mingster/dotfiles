@@ -130,7 +130,30 @@ rm -f "$HOME/.zprofile"
 run_script "$no_brew:$tools" --dry-run >/dev/null
 check "dry-run writes no zprofile" "[ ! -e '$HOME/.zprofile' ]"
 
-# 8. Lint.
+# 7b. ~/.zprofile is a symlink into the dotfiles repo (install.sh links it): the tracked file stays
+# untouched and the PATH lines go to ~/.zshenv.local, which the tracked .zshenv sources.
+printf '# tracked zprofile\n' >"$tmp/dotfiles/.zprofile"
+cp "$tmp/dotfiles/.zprofile" "$tmp/zprofile.orig"
+ln -sfn "$tmp/dotfiles/.zprofile" "$HOME/.zprofile"
+rm -f "$HOME/.zshenv.local"
+run_script "$stubs:$tools" >/dev/null
+run_script "$stubs:$tools" >/dev/null
+check "symlinked zprofile: tracked file untouched" "cmp -s '$tmp/dotfiles/.zprofile' '$tmp/zprofile.orig'"
+check "symlinked zprofile: link kept" "[ -L '$HOME/.zprofile' ]"
+check "symlinked zprofile: bun line goes to ~/.zshenv.local once" "[ \"\$(grep -c '\.bun/bin' '$HOME/.zshenv.local')\" -eq 1 ]"
+check "symlinked zprofile: asdf shims line goes to ~/.zshenv.local once" "[ \"\$(grep -c 'asdf}/shims' '$HOME/.zshenv.local')\" -eq 1 ]"
+rm -f "$HOME/.zprofile" "$HOME/.zshenv.local" "$tmp/dotfiles/.zprofile"
+
+# 8. Root tune-ups use sudo -n, so a missing ticket skips them instead of prompting on /dev/tty.
+run_script "$stubs:$tools" >/dev/null
+check "tune-ups run through sudo -n" "grep -q '^sudo -n pmset -a sleep 0' '$log'"
+check "no sudo call can prompt" "! grep '^sudo ' '$log' | grep -qv '^sudo -n '"
+NO_SUDO=1 run_script "$stubs:$tools" >"$tmp/nosudo-tune.out"
+check "no ticket: tune-ups skipped with a note" "grep -q 'note: root tuneup skipped: pmset -a sleep 0' '$tmp/nosudo-tune.out'"
+check "no ticket: pmset never runs" "! grep -q '^pmset ' '$log'"
+check "no ticket: no prompting sudo call" "! grep '^sudo ' '$log' | grep -qv '^sudo -n '"
+
+# 9. Lint.
 check "shellcheck passes" "shellcheck -x '$script' '$0'"
 
 echo "$pass passed, $fail failed"
