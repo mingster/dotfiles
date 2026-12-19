@@ -1,0 +1,1 @@
+agent-team: add five mandatory owner-defect checks to `ui-walk-by-agent` and `sales-marketing.md` covering zero-state new-account journeys, round-trip toggle and disabled-button error recovery, danger-zone separation, non-tech small-business owner copy, and cross-surface live mutation parity (#2690).

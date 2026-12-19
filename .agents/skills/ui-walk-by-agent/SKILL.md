@@ -60,7 +60,7 @@ The audit is complete when the walk report lists, for every key screen, the loca
 
 ## Four-Layer Interactive Walk (Mandatory)
 
-Static screenshots of pre-seeded demo data miss onboarding friction, broken inputs, silent locked fields, inconsistent save patterns, and visual clutter. Every UI walk (including `ui-walk-mobile` and Sales Desk reviews) runs all four layers below in addition to per-step checks and the Product-Eyes visual audit.
+Static screenshots of pre-seeded demo data miss onboarding friction, broken inputs, silent locked fields, inconsistent save patterns, and visual clutter. Every UI walk (including `ui-walk-mobile` and Sales Desk reviews) runs all four layers and the five owner-defect checks below in addition to per-step checks and the Product-Eyes visual audit.
 
 ### Layer 1: Day-Zero Fresh Store or Entity Journey
 
@@ -68,7 +68,7 @@ Never rely solely on pre-seeded demo data or existing demo stores.
 
 1. Create a fresh store or entity from scratch (with a QA prefix) and complete the onboarding wizard end to end.
 2. Tap external or preview links during setup, then switch back to the app or tab and confirm wizard and form state survive intact.
-3. Inspect initial setup progress and smart pre-filled defaults so a new merchant or user does not face an empty or confusing blank slate.
+3. Inspect initial setup progress, smart pre-filled defaults, and the genuine zero-data state (Check 1 below) so a new merchant or user does not face an empty trap, misleading defaults, or tone-deaf copy.
 4. Tap every next-step CTA on the post-onboarding screen and confirm each routes to the promised in-app step. Flag any unexpected WebView or browser escape or blank-slate friction as P1.
 5. Delete or void every QA entity created during this layer during lane cleanup.
 
@@ -76,7 +76,7 @@ Never rely solely on pre-seeded demo data or existing demo stores.
 
 On every modal, sheet, and settings form walked, interact with every visible control instead of reading the form passively.
 
-1. Clear and type new values into editable text and numeric inputs, toggle switches on and off, submit or save, and reload the screen to confirm every change persists.
+1. Clear and type new values into editable text and numeric inputs, run the round-trip toggle and error-recovery check (Check 2 below), submit or save, and reload the screen to confirm every change persists.
 2. Inspect every `disabled` or `readOnly` field and confirm all three requirements hold: unmistakable grayed-out visual styling, a disabled pointer cursor (`cursor-not-allowed` on web, or clear native disabled appearance on mobile), and an inline explanation stating why the field is locked.
 3. Grade any silent non-editable field (missing visual cue, missing disabled cursor on web, or missing inline lock reason) as an immediate P1 defect.
 
@@ -95,6 +95,16 @@ Static screen captures alone do not prove interactive transitions. When submitti
 4. **After-edit:** the screen after clearing and typing into inputs, toggling switches, saving, and reloading, proving persistence and locked-field reasons.
 
 Open every PNG in the sequence with an image viewing tool and list each screenshot path in the walk report.
+
+## Five Mandatory Owner-Defect Checks
+
+Every UI walk (including `ui-walk-mobile` and Sales Desk reviews) must actively run all five checks below. Record a pass or defect for each check in the walk report and grade any failure as P1 unless the project rubric classifies it higher.
+
+1. **Blank and zero-state new-account journey.** Never walk only pre-seeded demo data. Walk a brand-new account or store in its genuine zero-data state (0 items or services, 0 bookings, 0-cost and 0-rate defaults) to catch zero-state traps, misleading default states, broken empty layouts, and tone-deaf empty copy.
+2. **Round-trip toggle, disabled-button, and error-recovery state machine.** On every switch, form, and dialog, test the failure-and-revert path: turn a toggle ON, trigger a validation error, turn it OFF, and confirm the dialog or sheet closes cleanly without trapping the user. Confirm every disabled button or input is visibly grayed out with `cursor-not-allowed` on web (or clear native disabled styling on mobile), and confirm downstream step buttons stay disabled until prerequisite steps succeed.
+3. **Destructive-action and danger-zone separation.** Inspect every menu, settings screen, and form for destructive actions. Flag any destructive red item placed adjacent to an everyday action (such as Delete Account stacked right under Sign Out) and any delete button wedged between a toggle and its helper text. Destructive actions belong in a clearly separated danger zone.
+4. **Non-tech small-business owner plain-language and tone.** Read every visible heading, button, empty state, and dialog as a non-technical small-business owner. Flag engineering or permission jargon, vague primary CTAs (such as a bare Continue button that hides the main share or QR path), and tone-deaf celebratory copy on zero-business screens.
+5. **Cross-surface live mutation parity.** After saving a price, setting, or assistant mutation on one surface (such as web admin or an assistant drawer), verify the updated value immediately appears on the consumer or mobile surface without stale cache or manual page reload.
 
 ## Multi-locale Visual & Layout Pass
 
