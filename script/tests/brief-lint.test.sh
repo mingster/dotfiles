@@ -1590,5 +1590,45 @@ sed -i.bak 's/^Grill approved: fixture/Grill approved: fleet-watch rework of PR 
 g_run
 if [ "$ec" -eq 0 ]; then ok; else bad "2714: a canned rework is not checked (ec=$ec, out=$out)"; fi
 
+# 2716. An issue body whose Allowed files names a non-test Store Admin path needs a Mobile parity line.
+parity_msg='brief-lint: Store Admin issue needs a Mobile parity: line (paired #<n>, deferred #<n> or web-only (<reason>))'
+m2716() { # <allowed lines> <parity line> [type/role head]
+  g2434 "$1" 'it works.' "$phone2714\n$2\n" "${3:-}"
+  g_run --issue-body
+}
+m_fails() { if [ "$ec" -eq 1 ] && [ "$out" = "$parity_msg" ]; then ok; else bad "2716: $1 fails (ec=$ec, out=$out)"; fi; }
+m_passes() { if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2716: $1 passes (ec=$ec, out=$out)"; fi; }
+for f in '- web/src/app/storeAdmin/page.tsx' '- `web/src/app/storeAdmin/(root)/[storeId]/page.tsx` (one column)' '- web/src/actions/storeAdmin/order/update.ts' \
+  '- web/src/app/storeAdmin/' '- web/src/actions/storeAdmin/**' '- web/src/app/storeAdmin' '- ./web/src/actions/storeAdmin/a.ts' \
+  '- web/src/actions/storeAdmin/a.test.ts\n- web/src/actions/storeAdmin/a.ts' '- docs/a.md, web/src/actions/storeAdmin/a.ts'; do
+  m2716 "$f" ''
+  m_fails "'$f' without a parity line"
+  m2716 "$f" 'Mobile parity: paired #1234'
+  m_passes "'$f' with a parity line"
+done
+for line in 'Mobile parity: paired #1234' 'Mobile parity: deferred #1234' 'Mobile parity: web-only (desktop report page)' 'Mobile parity: web-only (reason (nested))' \
+  'Mobile parity: web-only (僅限網頁)' '- **Mobile parity:** paired #1234' '`Mobile parity: deferred #1234`' 'Mobile parity: paired #1234.'; do
+  m2716 '- web/src/actions/storeAdmin/a.ts' "$line"
+  m_passes "'$line'"
+done
+for line in 'Mobile parity:' 'Mobile parity: web-only' 'Mobile parity: web-only ()' 'Mobile parity: web-only (  )' 'Mobile parity: web-only (...)' 'Mobile parity: web-only (no end' \
+  'Mobile parity: paired' 'Mobile parity: paired #NNNN' 'Mobile parity: paired 1234' 'Mobile parity: deferred' 'Mobile parity: yes #1234' \
+  'Add Mobile parity: paired #1234 later.' '```\nMobile parity: paired #1234\n```'; do
+  m2716 '- web/src/actions/storeAdmin/a.ts' "$line"
+  m_fails "'$line'"
+done
+for f in '- web/src/app/s/[storeId]/page.tsx' '- web/src/app/shop/page.tsx' '- web/src/app/liff/page.tsx' '- web/src/app/sysAdmin/page.tsx' '- web/src/actions/sysAdmin/a.ts' \
+  '- web/src/app/storeAdminHelp/page.tsx' '- docs/storeAdmin/a.md' '- web/src/actions/storeAdmin/__tests__/a.ts' '- web/src/actions/storeAdmin/a.test.ts' \
+  '- `web/src/app/storeAdmin/a.test.tsx`\n- web/src/app/storeAdmin/__tests__/\n- web/src/lib/a.ts'; do
+  m2716 "$f" ''
+  m_passes "'$f' without a parity line"
+done
+# A Store Admin path named only under Out of scope does not count, and a start brief is not checked.
+m2716 '- docs/a.md' '## Out of scope\n- web/src/app/storeAdmin/page.tsx'
+m_passes 'a Store Admin path under Out of scope'
+g2434 '- web/src/actions/storeAdmin/a.ts'
+g_run
+m_passes 'a start brief without a parity line'
+
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
