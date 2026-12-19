@@ -1,0 +1,1 @@
+agent-team: separate Day 1 blank store functional and cross surface walks (`qa-sdet`), blind screenshot first product taste and copy critique (`sales-marketing`), and the shared `docs/agents/owner-taste.md` CEO taste bar (`elon`) across role files, dispatch docs, and `ui-walk-by-agent` (#2692).
