@@ -253,10 +253,37 @@ store_link_if_lock_changed() { # <repo_dir>
 
 # --- host check: fast-forward main on configured repos (this host only) ---
 
+# One start at a time pulls or prepares a checkout (#2702). fd 9 holds a kernel lock on .git/fleet-pull.lock, the file
+# start-remote-worker.sh locks too, so a dead holder frees it and nothing goes stale. Python takes it: macOS has no flock
+# command. The shell keeps fd 9 open; commands run under the lock close it, so a background git gc never holds it on.
+# All checkouts share one FLEET_PULL_LOCK_WAIT_SEC (default 30) from the first lock, then a held lock exits 4: the host is
+# busy, fleet-watch tries again next pass.
+pull_lock_end=''
+pull_lock() { # <checkout>: frees the lock held before, then takes this one
+  pull_unlock
+  [ -d "$1/.git" ] || return 0
+  pull_lock_end=${pull_lock_end:-$((SECONDS + ${FLEET_PULL_LOCK_WAIT_SEC:-30}))}
+  exec 9>"$1/.git/fleet-pull.lock" || die "cannot open the pull lock in $1/.git"
+  "$python3" -c '
+import fcntl, sys, time
+end = time.time() + float(sys.argv[1])
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.time() >= end:
+            sys.exit(1)
+        time.sleep(0.2)
+' "$((pull_lock_end - SECONDS))" || { echo "worker-startup: refused: pull lock busy, another start is refreshing $1" >&2; exit 4; }
+}
+pull_unlock() { exec 9>&-; }
+
 fleet_pull_local_repos() {
   local d b strict=${WORKER_STARTUP_STRICT_PULL:-0}
   for d in "$@"; do
     d=${d/#\~/$HOME}
+    pull_lock "$d"
     if [ ! -e "$d/.git" ]; then
       [ "$strict" = 1 ] && die "missing repo $d"
       echo "skip $d (missing)" >&2
@@ -273,8 +300,8 @@ fleet_pull_local_repos() {
       echo "skip $d (dirty)" >&2
       continue
     fi
-    git -C "$d" fetch -q origin || die "fetch failed for $d"
-    if git -C "$d" merge --ff-only -q origin/main >/dev/null 2>&1; then
+    git -C "$d" fetch -q origin 9>&- || die "fetch failed for $d"
+    if git -C "$d" merge --ff-only -q origin/main >/dev/null 2>&1 9>&-; then
       behind=$(git -C "$d" rev-list --count HEAD..origin/main 2>/dev/null || echo 1)
       [ "${behind:-1}" = 0 ] || die "repo $d still behind origin/main after pull"
       echo "ok   $d $(git -C "$d" rev-parse --short HEAD)"
@@ -282,6 +309,7 @@ fleet_pull_local_repos() {
       die "not fast-forward $d (fix manually; no merge/reset/stash here)"
     fi
   done
+  pull_unlock
 }
 
 repo_ready_for_tooling() { # <repo_dir> — same bar as fleet-pull: clean checkout on main
@@ -560,11 +588,13 @@ host_check() {
   fi
   for r in "${repos[@]}"; do
     r=${r/#\~/$HOME}
+    pull_lock "$r"
     repo_ready_for_tooling "$r" || continue
-    ensure_node_matches_pin "$r"
-    ensure_bun_matches_pin "$r"
-    store_link_if_lock_changed "$r"
+    ensure_node_matches_pin "$r" 9>&-
+    ensure_bun_matches_pin "$r" 9>&-
+    store_link_if_lock_changed "$r" 9>&-
   done
+  pull_unlock
 }
 
 # --- startup lock: one start per <repo>#<issue>|<role> at a time (#2452) ---
@@ -1594,7 +1624,7 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
     fi
   fi
   pick_py=${USAGE_GATE_PICK:-${USAGE_GATE_CLI:-$here/usage-gate.py}}
-  pick_err="$state_dir/pick-route.err"
+  pick_err="$WORKER_BRIEF_DIR/pick-route.err" # per start: overlapping starts must not read each other's text (#2702)
   pick_args=(pick --role "$pick_role" --json)
   [ -z "$strong" ] || pick_args+=(--tier strong)
   [ -z "$medium" ] || pick_args+=(--tier medium)

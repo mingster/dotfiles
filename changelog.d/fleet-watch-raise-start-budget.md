@@ -1,0 +1,1 @@
+fleet-watch starts up to 6 ready issues in one pass (`work_order.max_starts_per_pass`), up to 3 at the same time, where it used to start 1 to 3 one after another. Host caps, `max_workers`, the usage gate and the pass deadline still hold. Starts that pull the same checkout take turns through a lock, and one that waits too long is tried again next pass (#2702).

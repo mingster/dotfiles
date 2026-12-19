@@ -2,7 +2,7 @@
 # Same arguments as Orca worker-start, requiring --on and --agent.
 # Usage: start-remote-worker.sh --on <environment> --agent <agent> [--worktree <selector>] [--model <model>] [--json] [other worker-start flags]
 # Refused (exit 2): --terminal, --environment, --pairing-code. -h and --help print the usage and exit 0.
-# Exit 4: --agent antigravity on a host marked signed out of agy (agy-signin.py usable).
+# Exit 4: --agent antigravity on a host marked signed out of agy (agy-signin.py usable), or a pull lock still held there.
 # Probe the execution environment's login-shell PATH before creating a worker.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -71,8 +71,35 @@ grok_trust=""
 if [ "$agent" = grok ]; then
   case "$worktree" in path:*) grok_trust=$(printf '%q' "${worktree#path:}") ;; esac
 fi
+# One start at a time pulls a checkout (#2702): the kernel lock worker-startup.sh takes too, on fd 9 until the subshell
+# ends. All waits share 40 s, inside the 60 s terminal wait. Exit 75 = busy. A host with no python3 pulls unlocked.
 # shellcheck disable=SC2016
 refresh='
+lock_end=$(($(date +%s 2>/dev/null || echo 0) + 40))
+clean_pull() {
+  [ -z "$(git -C "$1" status --porcelain --untracked-files=no 2>/dev/null)" ] || exit 1
+  git -C "$1" pull -q --ff-only origin main 9>&- || exit 1
+}
+locked_pull() {
+  if [ ! -d "$1/.git" ] || ! command -v python3 >/dev/null 2>&1; then
+    clean_pull "$1"
+    return 0
+  fi
+  (
+    python3 -c "
+import fcntl, sys, time
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.time() >= float(sys.argv[1]):
+            sys.exit(1)
+        time.sleep(0.2)
+" "$lock_end" || exit 75
+    clean_pull "$1"
+  ) 9>"$1/.git/fleet-pull.lock" || exit $?
+}
 check_remote_repo() {
   local d
   case "$1" in
@@ -82,8 +109,7 @@ check_remote_repo() {
   esac
   if [ -e "$d/.git" ]; then
     [ "$(git -C "$d" branch --show-current 2>/dev/null)" = main ] || exit 1
-    [ -z "$(git -C "$d" status --porcelain --untracked-files=no 2>/dev/null)" ] || exit 1
-    git -C "$d" pull -q --ff-only origin main || exit 1
+    locked_pull "$d"
   elif [ -d "$d" ]; then
     git -C "$d" pull -q --ff-only origin main || exit 1
   fi
@@ -121,11 +147,19 @@ result=$("$orca" terminal create "${terminal_args[@]}" --command "if $probe; the
 terminal=$(printf '%s' "$result" | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["terminal"]["handle"])') \
   || preflight_failed "$result"
 result=$("$orca" terminal wait --environment "$environment" --terminal "$terminal" --for exit --timeout-ms 60000 --json)
-if ! printf '%s' "$result" | python3 -c '
+preflight=0
+printf '%s' "$result" | python3 -c '
 import json, sys
 w = json.load(sys.stdin)["result"]["wait"]
-sys.exit(0 if w.get("satisfied") is True and w.get("status") == "exited" and w.get("exitCode") == 0 else 1)
-'; then
+done = w.get("satisfied") is True and w.get("status") == "exited"
+sys.exit({0: 0, 75: 75}.get(w.get("exitCode"), 1) if done else 1)
+' || preflight=$?
+if [ "$preflight" -eq 75 ]; then
+  "$orca" terminal close --environment "$environment" --terminal "$terminal" --json >/dev/null 2>&1 || true
+  echo "start-remote-worker: refused: pull lock busy, another start is refreshing a checkout on $environment" >&2
+  exit 4
+fi
+if [ "$preflight" -ne 0 ]; then
   echo "start-remote-worker: refused: required CLI $cli missing or preflight unconfirmed on $environment; run script/install-agent-clis.sh there and retry (terminal $terminal)." >&2
   exit 1
 fi
