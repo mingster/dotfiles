@@ -1,0 +1,1 @@
+agent-team: trim `elon.md`, `fullstack-dev.md`, `team.md` and `model-routing.md` to leave room under their budgets, drop the expired pre go-live and go-live list clauses, and route Sales asks to the persistent `bot:sales-agent` on the Sales bot host (#2707).
