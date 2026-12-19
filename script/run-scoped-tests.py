@@ -147,8 +147,65 @@ def ensure_dependencies(root):
     return 0
 
 
-def browser_test(path):
-    return bool(re.search(r"(?:from\s*|require\s*\()?[\"'](?:@playwright/test|playwright(?:-core)?)[\"']|chromium\.launch", path.read_text()))
+PLAYWRIGHT_IMPORT = re.compile(
+    r"(?:from\s*|require\s*\()?[\"'](?:@playwright/test|playwright(?:-core)?)[\"']|chromium\.launch"
+)
+RELATIVE_IMPORT = re.compile(
+    r"""(?:^|[;\n])[ \t]*(?:import|export)\s+(?!type(?:\s*\{|\s*\*|\s+(?!from\b)\w))[^;'"]*?\bfrom\s*["'](\.\.?(?:/[^"'\n]*)?)["']"""
+    r"""|\bimport\s*(?:\(\s*)?["'](\.\.?(?:/[^"'\n]*)?)["']"""
+    r"""|\brequire\s*\(\s*["'](\.\.?(?:/[^"'\n]*)?)["']"""
+)
+
+
+def _resolve_relative_import(importer, specifier):
+    candidate = importer.parent / specifier
+    directory_only = specifier in ('.', '..') or specifier.endswith(('/', '/.', '/..'))
+    if not directory_only:
+        if candidate.is_file():
+            return candidate.resolve() if candidate.suffix in SOURCE_SUFFIXES else None
+        stem = source_key(candidate)
+        if stem.name not in ('', '.', '..'):
+            for suffix in SOURCE_SUFFIXES:
+                target = stem.with_name(stem.name + suffix)
+                if target.is_file():
+                    return target.resolve()
+    if candidate.is_dir():
+        for suffix in SOURCE_SUFFIXES:
+            target = candidate / ('index' + suffix)
+            if target.is_file():
+                return target.resolve()
+    return None
+
+
+def _relative_import_targets(path, text):
+    targets = []
+    for match in RELATIVE_IMPORT.finditer(text):
+        specifier = match.group(1) or match.group(2) or match.group(3)
+        target = _resolve_relative_import(path, specifier)
+        if target is not None:
+            targets.append(target)
+    return targets
+
+
+def browser_test(path, max_depth=2):
+    start = Path(path).resolve()
+    queue = [(start, 0)]
+    visited = {start}
+    while queue:
+        current, depth = queue.pop(0)
+        try:
+            text = current.read_text(errors='replace')
+        except OSError:
+            continue
+        if PLAYWRIGHT_IMPORT.search(text):
+            return True
+        if depth >= max_depth:
+            continue
+        for target in _relative_import_targets(current, text):
+            if target not in visited:
+                visited.add(target)
+                queue.append((target, depth + 1))
+    return False
 
 
 def browser_available(root):

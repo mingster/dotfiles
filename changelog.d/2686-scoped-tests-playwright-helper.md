@@ -1,0 +1,1 @@
+run-scoped-tests: browser test detection now follows bounded local relative module imports (up to two hops, ignoring type only imports) so tests importing Playwright through a local helper are reported as `UNCHECKED` when Playwright browsers are unavailable (#2686).
