@@ -577,6 +577,7 @@ scheduled_round() {
   fi
   [ "$sync_stuck" = 0 ] || fails="${fails:+$fails; }$sync_deferred"
   host_wide_done=
+  local repo_seen=0 repo_reserve=0
   while IFS= read -r repo_path; do
     [ -n "$repo_path" ] || continue
     [ -f "$repo_path/.agents/head-checks.conf" ] || continue
@@ -590,6 +591,12 @@ scheduled_round() {
     child_limit=$repo_limit
     if [ "$left" -lt "$child_limit" ] && { [ -n "${WRAP_UP_PRECHECK_TIMEOUT:-}${WRAP_UP_SCHEDULED_ROUND_LIMIT:-}${WRAP_UP_SCHEDULED_REPO_LIMIT:-}" ] || [ "$((SECONDS-started))" -gt 0 ]; }; then
       child_limit=$left
+    fi
+    # Daily: the repos after this one keep a minimum, so one slow repo cannot leave them no time (niteking, riben.life 416 s).
+    if [ "$round_kind" = daily ]; then
+      repo_seen=$((repo_seen+1))
+      repo_reserve=$(( (${#daily_repos[@]} - repo_seen) * ${WRAP_UP_DAILY_REPO_RESERVE:-30} ))
+      [ "$repo_reserve" -le 0 ] || [ "$((left - repo_reserve))" -lt 60 ] || [ "$child_limit" -le "$((left - repo_reserve))" ] || child_limit=$((left - repo_reserve))
     fi
     kill_limit=$((child_limit+kill_grace))
     printf '%s repo %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$repo_path" >> "$detail_file"
@@ -610,6 +617,7 @@ scheduled_round() {
       WRAP_UP_MAIN_TIMEOUT=${WRAP_UP_SCHEDULED_MAIN_TIMEOUT:-20} \
       WRAP_UP_RELEASE_BUDGET=${WRAP_UP_SCHEDULED_RELEASE_BUDGET:-25} \
       WRAP_UP_WORKTREE_BUDGET=${WRAP_UP_SCHEDULED_WORKTREE_BUDGET:-120} \
+      WRAP_UP_TERMINAL_BUDGET=${WRAP_UP_SCHEDULED_TERMINAL_BUDGET:-60} \
       WRAP_UP_OPTIONAL_STEP=${WRAP_UP_SCHEDULED_OPTIONAL_STEP:-20} \
       daily_child "$kill_limit" "$wrap_up" "$child_mode" "$repo_path" "$detail_file" "$repo_pipe" ${repo_env[@]+"${repo_env[@]}"}
     code=$?
@@ -1608,6 +1616,13 @@ terminal_dispatches() {
     [ -z "$env_id" ] || read_dispatches "$env_id" || return 1
   done 3< <(jq -r '.result.environments[] | .id // .name // empty' "$tmp/envs")
 }
+# A scheduled child gives the terminal step its own budget, so slow remote listings and closes cannot spend the repo's time
+# before the worktree prune, which is the step that frees disk. What is left waits for the next round.
+terminal_step_start=$SECONDS
+terminal_budget_spent() {
+  [ -n "${WRAP_UP_SCHEDULED_CHILD:-}" ] && [ -n "${WRAP_UP_TERMINAL_BUDGET:-}" ] \
+    && [ $((SECONDS - terminal_step_start)) -ge "$WRAP_UP_TERMINAL_BUDGET" ]
+}
 close_finished_terminals() {
   local env=$1 label=${1:-local} late=${2:-0} eargs=() handle reason action
   [ -z "$env" ] || eargs=(--environment "$env")
@@ -1766,6 +1781,10 @@ close_finished_terminals() {
   while IFS=$'\t' read -r handle reason action; do
     if [ "$late" = 1 ] && [ "$reason" != 'worktree gone in this run' ]; then continue; fi
     if [ "$action" = keep ]; then terminal_kept "$handle" "$label" "$reason"; continue; fi
+    if [ "$apply" -eq 1 ] && terminal_budget_spent; then
+      echo 'Warning: terminal closes used their time limit; the rest wait for the next run.' >&2
+      defer_item 'terminals' 'time limit used; the rest next run'; break
+    fi
     printf 'Close terminal %s (%s, %s)\n' "$handle" "$label" "$reason"
     if [ "$apply" -eq 1 ]; then
       if ! close_terminal ${eargs[@]+"${eargs[@]}"} --terminal "$handle"; then
@@ -1838,8 +1857,10 @@ release_finished_workers() {
 }
 if [ "$host_wide" -eq 1 ] && command -v "$orca_bin" >/dev/null 2>&1 && terminal_dispatches; then
   terminals_read=1
+  terminal_step_start=$SECONDS
   close_finished_terminals ''
   while IFS= read -r env_id; do
+    [ -z "$env_id" ] || ! terminal_budget_spent || { defer_item "terminals on $env_id" 'time limit used; next run'; continue; }
     [ -z "$env_id" ] || close_finished_terminals "$env_id"
   done < <(jq -r '.result.environments[] | .id // .name // empty' "$tmp/envs")
   [ -z "${WRAP_UP_SCHEDULED_CHILD:-}" ] || printf 'step terminals seconds=%s\n' "$SECONDS"
@@ -2673,7 +2694,9 @@ if [ "$apply" -eq 1 ]; then
 fi
 [ "$apply" -eq 0 ] || git worktree prune || fail_item 'git worktree prune' 'failed'
 if [ "$terminals_read" -eq 1 ] && [ -s "$tmp/removed-paths" ]; then
+  terminal_step_start=$SECONDS
   while IFS= read -r env_id; do
+    [ -z "$env_id" ] || ! terminal_budget_spent || continue
     [ -z "$env_id" ] || close_finished_terminals "$env_id" 1
   done < <(jq -r '.result.environments[] | .id // .name // empty' "$tmp/envs")
 fi

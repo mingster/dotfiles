@@ -118,7 +118,7 @@ If a daemon ignores that signal, look at it before doing anything stronger.
 `script/weekly-cache-clean.sh`, called by `wrap-up.sh --daily` (#2215 decision 5A). Each part (npm, playwright, bun,
 caches, yay, xcode, simulators, tmp) acts when its own stamp (`weekly-cache-clean-<part>.stamp` in the agent-team state
 folder) is 7 or more days old, so a missed day runs next time. Free space under `WRAP_UP_LOW_DISK_GB` (default 100)
-makes every part due on every round. The node-modules-store prune runs on every daily round. On macOS the caches part
+makes every part due after 1 day (24 hours) instead of 7, so a low disk is cleaned daily but never on every round (owner decision). The node-modules-store prune runs on every daily round. On macOS the caches part
 also removes Library/Caches entries untouched for 30 days, unless a process uses them or they are links.
 The daily round log gets one line: ran (with the space freed), not due, partial (with what was skipped) or failed.
 The full listing is in the daily detail log.

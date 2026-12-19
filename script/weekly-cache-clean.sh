@@ -4,7 +4,7 @@
 # clean_tmp), and old node-modules-store entries (#2386, nm_store_prune
 # in lib/node-modules-store.sh) and on macOS stale Library/Caches entries (#2583 D). wrap-up.sh --daily calls it. Each part
 # has its own stamp (weekly-cache-clean-<part>.stamp) and runs when that stamp is 7 or more days old, so a missed day runs
-# next time. Free space under WRAP_UP_LOW_DISK_GB makes every part due. The node-modules-store prune runs every round.
+# next time. Free space under WRAP_UP_LOW_DISK_GB shortens that to 1 day (24 hours). The node-modules-store prune runs every round.
 # The last output line is the summary for the round log.
 # Usage: weekly-cache-clean.sh [--dry-run|--apply]   (default: dry run)    Details: docs/agents/fleet-install.md
 set -uo pipefail
@@ -57,13 +57,15 @@ disk_probe_path() {
 }
 
 now=$(date +%s)
-# Free space below WRAP_UP_LOW_DISK_GB (default 100) makes every weekly part due, whatever its stamp says (#2583 D).
+# Free space below WRAP_UP_LOW_DISK_GB (default 100) cuts the weekly interval from 7 days to 1 day (owner decision, #2583 D).
 low_t=${WRAP_UP_LOW_DISK_GB:-100}
 case "$low_t" in ''|*[!0-9]*) low_t=100 ;; esac
 free_kb=$(df -Pk "$(disk_probe_path)" 2>/dev/null | awk 'NR == 2 { print $4 }')
 low_disk=0
 case "$free_kb" in ''|*[!0-9]*) ;; *) [ "$free_kb" -ge "$((10#$low_t * 1048576))" ] || low_disk=1 ;; esac
-[ "$low_disk" = 0 ] || echo "weekly-cache-clean: LOW_DISK free_gb=$((free_kb / 1048576)) threshold_gb=$low_t; every part is due"
+interval_days=7
+[ "$low_disk" = 0 ] || interval_days=1
+[ "$low_disk" = 0 ] || echo "weekly-cache-clean: LOW_DISK free_gb=$((free_kb / 1048576)) threshold_gb=$low_t; every part is due after 1 day instead of 7"
 [ "$dry" = 0 ] || echo "dry run, nothing is removed"
 
 # <path under $HOME>: prints the first link among $HOME, each folder on the way down and the path itself.
@@ -479,15 +481,14 @@ clean_node_modules_store() {
   esac
 }
 
-# Per-part stamps (#2583 D). A part is due when its stamp is 7 or more days old, or on every round while the disk is low.
+# Per-part stamps (#2583 D). A part is due when its stamp is 7 or more days old, or 1 or more days old while the disk is low.
 # A dry run lists every part. The node-modules-store prune is not weekly: it runs with every round.
 part_stamp() { printf '%s\n' "$state/weekly-cache-clean-$1.stamp"; }
 part_due() { # <part>
   local last
   [ "$dry" = 1 ] && return 0
-  [ "$low_disk" = 0 ] || return 0
   last=$(cat "$(part_stamp "$1")" 2>/dev/null); case "$last" in ''|*[!0-9]*) last=0 ;; esac
-  [ $((now - last)) -ge $((7 * 86400)) ]
+  [ $((now - last)) -ge $((interval_days * 86400)) ]
 }
 # <part> <function> [always]: runs one part. Only an apply stamps a weekly part, and only when the part finished with nothing
 # skipped or failed. A part that is busy, skipped or failed keeps its old stamp, so the other parts stay stamped.

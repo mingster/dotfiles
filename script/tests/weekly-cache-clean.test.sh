@@ -577,12 +577,21 @@ check 'a linked Claude scratch root is left alone' test -f "$tmp/real-scratch/ol
 check 'a linked Claude scratch root is reported' has "kept $r/claude-$(id -u) (a link)"
 { kill $busy_pids; wait $busy_pids; } 2>/dev/null || true
 
-# #2583 D: LOW_DISK makes every weekly part due, whatever its stamp says.
-setup; age_stamp 2; export FAKE_DF_KB=$((69 * 1048576)); clean; export FAKE_DF_KB=$((500 * 1048576))
-check 'LOW_DISK with fresh stamps still runs the npm part' grep -qF 'cache clean --force' "$tmp/npm.log"
-check 'LOW_DISK says why every part is due' has 'LOW_DISK free_gb=69 threshold_gb=100'
-check 'LOW_DISK does not report a part not due' not_has 'npm: not due'
+# Owner decision: LOW_DISK cuts the cadence from 7 days to 1 day (24 hours). It never skips the wait entirely.
+age_hours() { local p; for p in $parts; do echo $(($(date +%s) - $1 * 3600)) > "$(stamp_file "$p")"; done; }
+low() { export FAKE_DF_KB=$((69 * 1048576)); clean; export FAKE_DF_KB=$((500 * 1048576)); }
+setup; age_hours 25; low
+check 'LOW_DISK runs a part whose stamp is 25 hours old' grep -qF 'cache clean --force' "$tmp/npm.log"
+check 'LOW_DISK says the interval is 1 day' has 'LOW_DISK free_gb=69 threshold_gb=100; every part is due after 1 day instead of 7'
+check 'LOW_DISK does not report that part not due' not_has 'npm: not due'
 check 'and the stamps advance after the cleanup' fresh_stamp
+setup; age_hours 23; low
+check 'LOW_DISK skips a part whose stamp is 23 hours old' not_has 'cache clean --force'
+check 'LOW_DISK reports that part not due' has 'npm: not due'
+setup; age_stamp 2; clean
+check 'a healthy disk still waits 7 days: a 2 day old stamp is not due' has 'npm: not due'
+setup; age_stamp 8; clean
+check 'a healthy disk runs a part whose stamp is 8 days old' grep -qF 'cache clean --force' "$tmp/npm.log"
 
 # #2583 D: a busy npm part keeps its own stamp, and the parts that finished stay stamped and are not re-run.
 parts_fresh_except() { local p; for p in $parts; do [ "$p" = "$1" ] && continue; part_fresh "$p" || return 1; done; }
