@@ -5981,6 +5981,41 @@ def is_builder_scan_role(role):
     return role in _BUILDER_ROLES
 
 
+_ALLOWED_START_RE = re.compile(r'^(?:## Allowed files\b|(?:\*\*Allowed files:\*\*|Allowed files:)(.*))', re.I)
+_ALLOWED_STOP_RE = re.compile(r'^(?:#|(?:- )?\*\*[^*]+:\*\*|[A-Z][A-Za-z -]*: )')
+
+
+def issue_scan_allowed_paths(issue):
+    """The path-like names under `## Allowed files` or an `Allowed files:` label, of the brief, else of the body.
+    Reads the forms brief-lint.sh and check-issue-overlap.sh accept."""
+    for text in (issue_scan_brief_text(issue), issue.get('body') or ''):
+        paths, inside = [], False
+        for line in re.sub(r'^```.*?^```', '', text, flags=re.M | re.S).splitlines():
+            start = _ALLOWED_START_RE.match(line)
+            if start:
+                inside, line = True, start.group(1) or ''
+            elif _ALLOWED_STOP_RE.match(line):
+                inside = False
+            if inside:
+                names = (word.lstrip('-*([`"\'').rstrip('.,;:)]`"\'') for word in re.split(r'[\s,]+', line))
+                paths += [name for name in names if name != 'N/A' and re.search(r'/|\.[A-Za-z0-9]+$', name)]
+        if paths:
+            return paths
+    return []
+
+
+def dotfiles_code_paths(repo, paths):
+    """True when a dotfiles unit names a file that is not Markdown. Such a build never takes Sonnet, Haiku or Grok:
+    it starts --sensitive, Claude Opus high then Antigravity gemini-4-neon-high (#2703)."""
+    is_doc = _sibling('pr_tier', 'pr-tier.py').is_doc
+    return _is_dotfiles_repo(repo) and any(not is_doc(path) for path in paths)
+
+
+def dotfiles_code_build(repo, issue):
+    """dotfiles_code_paths for a builder start. An issue that lists no file counts as code."""
+    return _is_dotfiles_repo(repo) and dotfiles_code_paths(repo, issue_scan_allowed_paths(issue) or ['unlisted'])
+
+
 def issue_scan_bounded(issue):
     """True for a small non-sensitive builder issue (size:S, not size:L, not a non-builder role): passes --bounded (#2374)."""
     if not isinstance(issue, dict):
@@ -7187,6 +7222,9 @@ def build_issue_start_command(config, repo, issue_row, placement=None, route=Non
             agent, model = None, None
         else:
             agent, model = scan.get('agent') or 'claude', scan.get('model') or ''
+    code_build = is_builder_scan_role(role) and dotfiles_code_build(repo, issue_row)
+    if code_build and role == 'fullstack-dev-small':
+        role = 'fullstack-dev'  # the small title walks the Light chain, which --sensitive does not replace
     spec_path = _write_issue_scan_spec(_with_preamble(
         'Refs %s#%d\n\n%s\n\n'
         '## Verify\n'
@@ -7212,9 +7250,9 @@ def build_issue_start_command(config, repo, issue_row, placement=None, route=Non
         '--repo', local_repo_selector(root),
     ]
     if is_builder_scan_role(role):
-        if issue_scan_sensitive(issue_row):
+        if code_build or issue_scan_sensitive(issue_row):
             command.append('--sensitive')
-        if issue_scan_bounded(issue_row):
+        if not code_build and issue_scan_bounded(issue_row):
             command.append('--bounded')
         if labelled and labelled[2] == 'strong':
             command += ['--tier', 'strong']
@@ -7289,7 +7327,10 @@ def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=
         command += ['--route-override', 'Strong rework (#1396)']
     elif strong:
         command += ['--tier', 'strong']
-    if issue_scan_sensitive(pr_row):
+    changed = pr_file_paths(pr_row)
+    if len(changed) >= _sibling('pr_tier', 'pr-tier.py').FILES_LIMIT:
+        changed = changed + ['unlisted']  # gh cuts the file list there, so the rest may be code
+    if issue_scan_sensitive(pr_row) or dotfiles_code_paths(repo, changed):
         command.append('--sensitive')
     return [part for part in command if part]
 
@@ -12987,6 +13028,13 @@ def _issue_scan_pass(
 
             if labelled[1] == 'qa-sdet' and (row.get('title') or '').startswith(TIER0_AUDIT_PREFIX):
                 chosen = tier0_audit_pick(row, picker)
+            elif labelled[1] == 'release-manager' and dotfiles_code_paths(repo, issue_scan_allowed_paths(row)):
+                # A role:ops unit that changes dotfiles code takes the code build chain, not the role's Sonnet (#2703).
+                chosen = choose_pick(
+                    picker('fullstack-dev', tier=labelled[2], sensitive=True,
+                           **({'avoid_provider': avoid_prov} if avoid_prov else {})),
+                    avoid_providers=refused_providers,
+                )
             else:
                 chosen = choose_pick(
                     _call_pick(labelled[1], tier_name=labelled[2], avoid_provider=avoid_prov),

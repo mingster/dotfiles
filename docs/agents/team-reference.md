@@ -183,7 +183,7 @@ Role instructions live at `<project>/.claude/agents/<role>.md`. Give workers the
 | --- | --- |
 | `elon` | User's window and only contact, weekly priorities, `needs-elon` exceptions, autonomous backlog hygiene and supply checks, ready issue dispatch, and user decisions. |
 | `architect-pm` | Intake, one design document per feature (intent, spec and units), issue triage, the weekly non-blocker list and full `/team-audit` runs. |
-| `fullstack-dev` | Features and fixes built with tests first by TDD (Claude Opus first, then Antigravity, then Grok `grok-4.7`; sensitive work never takes Grok), running touched checks locally before pushing once and opening its PR. |
+| `fullstack-dev` | Features and fixes built with tests first by TDD (Claude Opus first, then Antigravity, then Grok `grok-4.7`; sensitive work never takes Grok; a dotfiles code build never takes Sonnet, Haiku or Grok, #2703), running touched checks locally before pushing once and opening its PR. |
 | `qa-sdet` | Cross-family verifier Verdict (`script/post-verdict.sh`, running parent against head as a user would), Playwright proving runs and the daily/weekly pstack `swarm` live lanes. |
 | `release-manager` | Daily 19:00 Taiwan time staging deploy, production deploy after the Playground regression (owner's go once a real store is live), release evidence and rollback plans. |
 | `sales-marketing` | Self-serve acquisition, positioning, conversion experiments, weekly metrics (MRR, LTV, CAC, churn), the pre-build grill for all UI work and wording, and the `UI-MOCKUP: PASS` visual sign-off on Claude Opus high (`team.md`, UI mockup gate). Delegates market research and merchant lookups to a Gemini worker on Antigravity with source URLs. |
