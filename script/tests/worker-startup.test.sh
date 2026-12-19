@@ -1707,6 +1707,34 @@ set -e
 grep -q 'reason chrome-dev -> host=host-overflow' "$tmp/reason.err" && ok || bad "reason names the mapped host ($(cat "$tmp/reason.err"))"
 grep -q 'worker-placement: host=' "$tmp/reason.err" && bad "reason start must not run placement" || ok
 
+# #2699: --local-only, and --force-host host-file without --on, stay on this host and never consult the reason map.
+local_start() { # <label> <worker-startup args...>; sets lo_ec; logs in $tmp/orca-local.log and $tmp/local.err
+  shift
+  : >"$tmp/orca-local.log"
+  set +e
+  env -u BASH_ENV \
+    PATH="$run_path" ORCA_CLI_COMMAND="$orca_remote_stub" ORCA_STUB_LOG="$tmp/orca-local.log" \
+    FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+    FLEET_WATCH_CONFIG="$tmp/fleet-reasons.json" FLEET_LOAD_SCRIPT="$tmp/load-forced-ok.sh" \
+    WORKER_PLACEMENT_RECENT_FILE="$tmp/recent-2699.json" \
+    bash --noprofile --norc "$script" --run run_local --spec "$spec_file" --title "#1|fullstack-dev" --agent claude \
+    --model claude-sonnet-5-5-medium --from term_coord --name n_local --repo "path:$clean" "$@" 2>"$tmp/local.err"
+  lo_ec=$?
+  set -e
+}
+for lo_case in "--local-only" "--force-host host-file" "--local-only --force-host chrome-dev" "--local-only --on thishost"; do
+  # shellcheck disable=SC2086
+  local_start "$lo_case" $lo_case
+  [ "$lo_ec" = 0 ] && ok || bad "2699 $lo_case exits 0 ($lo_ec) $(cat "$tmp/local.err")"
+  grep -q 'orchestration worker-start' "$tmp/orca-local.log" && ok || bad "2699 $lo_case reaches worker-start"
+  grep -q -- '--environment' "$tmp/orca-local.log" && bad "2699 $lo_case must stay local ($(cat "$tmp/orca-local.log"))" || ok
+  grep -Eq 'worker-placement: (host=|reason )' "$tmp/local.err" && bad "2699 $lo_case must not place ($(cat "$tmp/local.err"))" || ok
+done
+local_start "conflict" --local-only --on host-overflow
+[ "$lo_ec" = 2 ] && ok || bad "2699 --local-only --on <remote> exits 2 ($lo_ec) $(cat "$tmp/local.err")"
+grep -q -- '--local-only conflicts with --on host-overflow' "$tmp/local.err" && ok || bad "2699 conflict message ($(cat "$tmp/local.err"))"
+[ ! -s "$tmp/orca-local.log" ] && ok || bad "2699 conflict must not reach orca ($(cat "$tmp/orca-local.log"))"
+
 # --- #1328: the brief copy handed to worker-start starts with "Worker role: <role>" on every dispatch path ---
 role_stamp_start() { # <label> <expected role> <worker-startup args...>; checks the brief copy worker-start received
   local label=$1 want=$2 log="$tmp/orca-stamp.log" first ec

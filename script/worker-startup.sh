@@ -8,7 +8,7 @@
 #   worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV]
 #         [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER]
 #         [--allow-delivered REASON] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON]
-#         [--force-pull]
+#         [--force-pull] [--local-only]
 #         (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF] | --name NAME --repo SELECTOR --pr N)
 # One start per "<repo>#<issue>|<role>" at a time: an atomic mkdir lock under WORKER_STARTUP_LOCK_DIR
 # (default ~/.local/state/agent-team/startup-locks) is taken before any other check and released as soon as Orca returns the
@@ -31,6 +31,9 @@
 # The pick runs with --json (#2534): the start takes its provider and model, and forwards every cli_args flag after the
 # model pair (the gate gives only Claude an --effort, #2509) on an auto-pick, a swap to the pick's Claude model, or an
 # explicit start on the picked model whose id has no effort suffix. Every other start carries none.
+# --local-only, or --force-host host-file without --on, starts on this (coordinator) host and never consults placement or
+# worker_placement.reasons: use it when the task needs a file that exists only here. It is judged like --on <this host>.
+# --local-only with --on <another host> exits 2 (#2699).
 # --on ENV over its load limit, or naming the coordinator host past its workload budget (5 small jobs or 1 heavy job,
 # never both), exits 4 unless --force-host REASON is given. Over twice its load limit, --force-host is not enough: it exits 4
 # naming the least loaded host unless --owner-named-host REASON is given too (#2505).
@@ -748,7 +751,7 @@ with_refs_line() { # <spec_file> <title>
 }
 
 usage_run() {
-  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV [--force-host REASON] [--owner-named-host REASON]] [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON] [--force-pull]" >&2
+  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV [--force-host REASON] [--owner-named-host REASON]] [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON] [--force-pull] [--local-only]" >&2
   echo "          (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF] | --name NAME --repo SELECTOR --pr N)" >&2
   echo "       worker-startup.sh --run ID --task ID --retry-of DISPATCH_ID --worktree SELECTOR --agent NAME --from HANDLE [--model ID]" >&2
   exit 2
@@ -2199,7 +2202,7 @@ set_pr_upstream() { # <worktree> <branch> [environment]
 run_mode() {
   local run='' spec='' title='' agent='' model='' environment='' from=${ORCA_TERMINAL_HANDLE:-}
   local wt='' worktree_sel='' name='' repo='' base='' pr_number='' task='' retry_of='' route_override='' sensitive='' start_out=''
-  local bounded='' no_ui='' avoid_family='' avoid_provider='' tier='' force_pull=''
+  local bounded='' no_ui='' avoid_family='' avoid_provider='' tier='' force_pull='' local_only=''
   local explicit_on=0 force_host='' owner_named_host='' on_raw='' allow_delivered='' allow_overlap='' skip_dotfiles='' force_over_cap='' allow_large=''
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -2238,6 +2241,7 @@ run_mode() {
       --bounded) bounded=1; shift ;;
       --no-ui) no_ui=1; shift ;;
       --force-pull) force_pull=1; shift ;;
+      --local-only) local_only=1; shift ;;
       *) usage_run ;;
     esac
   done
@@ -2250,6 +2254,11 @@ run_mode() {
       environment=
     fi
   fi
+  if [ -n "$local_only" ] && [ -n "$environment" ]; then
+    echo "worker-startup: --local-only conflicts with --on $environment; drop one of them" >&2
+    exit 2
+  fi
+  [ "$force_host" != host-file ] || [ -n "$on_raw" ] || local_only=1
   if [ -n "$task" ] || [ -n "$retry_of" ]; then
     [ -n "$run" ] && [ -n "$task" ] && [ -n "$retry_of" ] && [ -n "$agent" ] || usage_run
     if [ -z "$worktree_sel" ] && [ -n "$wt" ]; then
@@ -2359,8 +2368,14 @@ run_mode() {
   host_check
   print_worker_spread
 
+  # A local-only start is judged like --on <this host>: no placement, no reason map (#2699).
+  if [ -n "$local_only" ] && [ -z "$on_raw" ] && [ -z "$wt" ]; then
+    on_raw=$(this_host_name)
+    explicit_on=1
+  fi
+
   # --force-host REASON names its host in worker_placement.reasons (fleet config), so --on is not needed.
-  if [ -z "$on_raw" ] && [ -n "$force_host" ] && [ -z "$merge_worker" ] && [ -z "$wt" ]; then
+  if [ -z "$local_only" ] && [ -z "$on_raw" ] && [ -n "$force_host" ] && [ -z "$merge_worker" ] && [ -z "$wt" ]; then
     local reason_cfg reason_target
     reason_cfg=$(resolve_placement_config)
     if [ -f "$reason_cfg" ] && reason_target=$("$python3" "$here/worker-placement.py" reason-host --reason "$force_host" --config "$reason_cfg"); then
