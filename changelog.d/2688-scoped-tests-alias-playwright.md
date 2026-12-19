@@ -1,0 +1,1 @@
+run-scoped-tests: browser test detection now resolves `@/` alias imports (via `tsconfig.json` paths or `<root>/src/`) alongside relative imports across up to two hops for static and dynamic helper imports (#2688).

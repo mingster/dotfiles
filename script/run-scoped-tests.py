@@ -150,16 +150,15 @@ def ensure_dependencies(root):
 PLAYWRIGHT_IMPORT = re.compile(
     r"(?:from\s*|require\s*\()?[\"'](?:@playwright/test|playwright(?:-core)?)[\"']|chromium\.launch"
 )
-RELATIVE_IMPORT = re.compile(
-    r"""(?:^|[;\n])[ \t]*(?:import|export)\s+(?!type(?:\s*\{|\s*\*|\s+(?!from\b)\w))[^;'"]*?\bfrom\s*["'](\.\.?(?:/[^"'\n]*)?)["']"""
-    r"""|\bimport\s*(?:\(\s*)?["'](\.\.?(?:/[^"'\n]*)?)["']"""
-    r"""|\brequire\s*\(\s*["'](\.\.?(?:/[^"'\n]*)?)["']"""
+_LOCAL_SPECIFIER = r"""(?:\.\.?(?:/[^"'\n]*)?|@/[^"'\n]*)"""
+LOCAL_IMPORT = re.compile(
+    r"""(?:^|[;\n])[ \t]*(?:import|export)\s+(?!type(?:\s*\{|\s*\*|\s+(?!from\b)\w))[^;'"]*?\bfrom\s*["'](""" + _LOCAL_SPECIFIER + r""")["']"""
+    r"""|\bimport\s*(?:\(\s*)?["'](""" + _LOCAL_SPECIFIER + r""")["']"""
+    r"""|\brequire\s*\(\s*["'](""" + _LOCAL_SPECIFIER + r""")["']"""
 )
 
 
-def _resolve_relative_import(importer, specifier):
-    candidate = importer.parent / specifier
-    directory_only = specifier in ('.', '..') or specifier.endswith(('/', '/.', '/..'))
+def _resolve_candidate(candidate, directory_only=False):
     if not directory_only:
         if candidate.is_file():
             return candidate.resolve() if candidate.suffix in SOURCE_SUFFIXES else None
@@ -177,18 +176,63 @@ def _resolve_relative_import(importer, specifier):
     return None
 
 
-def _relative_import_targets(path, text):
+def _alias_root(start, root):
+    if root is not None:
+        return Path(root).resolve()
+    for parent in start.parents:
+        if (parent / 'tsconfig.json').is_file() or (parent / 'package.json').is_file():
+            return parent
+    return None
+
+
+def _load_aliases(root):
+    if root is None:
+        return None, {}
+    try:
+        base, aliases = read_aliases(root)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return root, {}
+    return base, aliases if isinstance(aliases, dict) else {}
+
+
+def _resolve_local_import(importer, specifier, root, base, aliases):
+    directory_only = specifier in ('.', '..') or specifier.endswith(('/', '/.', '/..'))
+    if specifier.startswith('.'):
+        return _resolve_candidate(importer.parent / specifier, directory_only)
+    if not specifier.startswith('@/') or root is None:
+        return None
+    candidates = []
+    for alias, replacements in aliases.items():
+        if not isinstance(replacements, list):
+            continue
+        prefix, star, suffix = alias.partition('*')
+        if (star and specifier.startswith(prefix) and specifier.endswith(suffix)) or specifier == alias:
+            middle = specifier[len(prefix):len(specifier) - len(suffix) if suffix else None] if star else ''
+            for value in replacements:
+                if isinstance(value, str):
+                    candidates.append(base / value.replace('*', middle))
+    candidates.append(root / 'src' / specifier[2:])
+    for candidate in candidates:
+        target = _resolve_candidate(candidate, directory_only)
+        if target is not None:
+            return target
+    return None
+
+
+def _local_import_targets(path, text, root, base, aliases):
     targets = []
-    for match in RELATIVE_IMPORT.finditer(text):
+    for match in LOCAL_IMPORT.finditer(text):
         specifier = match.group(1) or match.group(2) or match.group(3)
-        target = _resolve_relative_import(path, specifier)
+        target = _resolve_local_import(path, specifier, root, base, aliases)
         if target is not None:
             targets.append(target)
     return targets
 
 
-def browser_test(path, max_depth=2):
+def browser_test(path, max_depth=2, root=None):
     start = Path(path).resolve()
+    resolved_root = _alias_root(start, root)
+    base, aliases = _load_aliases(resolved_root)
     queue = [(start, 0)]
     visited = {start}
     while queue:
@@ -201,7 +245,7 @@ def browser_test(path, max_depth=2):
             return True
         if depth >= max_depth:
             continue
-        for target in _relative_import_targets(current, text):
+        for target in _local_import_targets(current, text, resolved_root, base, aliases):
             if target not in visited:
                 visited.add(target)
                 queue.append((target, depth + 1))
@@ -219,7 +263,7 @@ def browser_available(root):
 
 def run_scoped_tests(root, runner, files, on_test_change=(), directory_guards=()):
     tests = select_changed_tests(root, files, on_test_change, directory_guards)
-    browser = [path for path in tests if browser_test(path)]
+    browser = [path for path in tests if browser_test(path, root=root)]
     if browser and not browser_available(root):
         for path in browser:
             print('UNCHECKED: ' + str(path.relative_to(root.resolve())) + ' (Playwright browser unavailable; rerun on browser host)', flush=True)

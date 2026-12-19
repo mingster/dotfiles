@@ -271,6 +271,107 @@ class ScopedTests(unittest.TestCase):
         selected = json.loads((self.repo / 'web/selected.json').read_text())
         self.assertEqual(selected, ['./src/ui/nested/cycle.test.ts', './src/ui/nested/three-hop.test.ts'])
 
+    def test_alias_playwright_helper_static_and_dynamic_one_and_two_hops(self):
+        self.write('web/src/components/__tests__/menu-touch-browser.ts',
+                   'import {chromium} from "playwright";\nexport const atPhoneWidth = () => chromium.launch();\n')
+        self.write('web/src/components/__tests__/helper-tsx.tsx',
+                   'import {test} from "@playwright/test";\nexport const h = test;\n')
+        self.write('web/src/components/__tests__/helper-mjs.mjs',
+                   'import {chromium} from "playwright-core";\nexport const m = chromium;\n')
+        self.write('web/src/components/__tests__/browser-dir/index.js',
+                   'const {chromium} = require("playwright");\nmodule.exports = {chromium};\n')
+        self.write('web/src/components/__tests__/mid-alias.ts',
+                   'export {atPhoneWidth} from "@/components/__tests__/menu-touch-browser";\n')
+        self.write('web/src/components/__tests__/mid-rel.ts',
+                   'export {atPhoneWidth} from "./menu-touch-browser";\n')
+        self.write('web/src/components/__tests__/deep-alias.ts',
+                   'export {atPhoneWidth} from "@/components/__tests__/mid-alias";\n')
+        self.write('web/src/components/__tests__/pure-alias.ts', 'export const answer = 42;\n')
+        self.write('web/src/components/__tests__/alias-cycle-a.ts',
+                   'import {b} from "@/components/__tests__/alias-cycle-b";\nexport const a = b;\n')
+        self.write('web/src/components/__tests__/alias-cycle-b.ts',
+                   'import {a} from "@/components/__tests__/alias-cycle-a";\nexport const b = a;\n')
+
+        self.write('web/src/features/static-one-hop.test.tsx',
+                   'import { atPhoneWidth } from "@/components/__tests__/menu-touch-browser";\nexport const x = atPhoneWidth;\n')
+        self.write('web/src/features/static-tsx-ext.test.tsx',
+                   'import { h } from "@/components/__tests__/helper-tsx.tsx";\nexport const x = h;\n')
+        self.write('web/src/features/static-mjs-ext.test.ts',
+                   'import { m } from "@/components/__tests__/helper-mjs.mjs";\nexport const x = m;\n')
+        self.write('web/src/features/static-index.test.ts',
+                   'import { chromium } from "@/components/__tests__/browser-dir";\nexport const x = chromium;\n')
+        self.write('web/src/features/dynamic-one-hop.test.tsx',
+                   'export async function run() { const m = await import("@/components/__tests__/menu-touch-browser"); return m; }\n')
+        self.write('web/src/features/static-two-hop.test.ts',
+                   'import { atPhoneWidth } from "@/components/__tests__/mid-alias";\nexport const x = atPhoneWidth;\n')
+        self.write('web/src/features/dynamic-two-hop.test.ts',
+                   "export async function run() { return import('@/components/__tests__/mid-rel'); }\n")
+        self.write('web/src/features/rel-to-alias-two-hop.test.ts',
+                   'import { atPhoneWidth } from "../components/__tests__/mid-alias";\nexport const x = atPhoneWidth;\n')
+        self.write('web/src/features/three-hop-alias.test.ts',
+                   'import { atPhoneWidth } from "@/components/__tests__/deep-alias";\nexport const x = atPhoneWidth;\n')
+        self.write('web/src/features/alias-cycle.test.ts',
+                   'import { a } from "@/components/__tests__/alias-cycle-a";\nexport const x = a;\n')
+        self.write('web/src/features/type-only-alias.test.tsx',
+                   'import { answer } from "@/components/__tests__/pure-alias";\n'
+                   'import type { atPhoneWidth } from "@/components/__tests__/menu-touch-browser";\n'
+                   'export const x = answer;\n')
+
+        self.write('tools/bun', '#!/bin/sh\nexit 1\n')
+        (self.repo / 'tools/bun').chmod(0o755)
+        from unittest import mock
+        with mock.patch.dict(os.environ, PATH=str(self.repo / 'tools') + os.pathsep + os.environ['PATH']):
+            result = self.run_helper(
+                'web/src/features/static-one-hop.test.tsx',
+                'web/src/features/static-tsx-ext.test.tsx',
+                'web/src/features/static-mjs-ext.test.ts',
+                'web/src/features/static-index.test.ts',
+                'web/src/features/dynamic-one-hop.test.tsx',
+                'web/src/features/static-two-hop.test.ts',
+                'web/src/features/dynamic-two-hop.test.ts',
+                'web/src/features/rel-to-alias-two-hop.test.ts',
+                'web/src/features/three-hop-alias.test.ts',
+                'web/src/features/alias-cycle.test.ts',
+                'web/src/features/type-only-alias.test.tsx',
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for skipped in (
+            'src/features/static-one-hop.test.tsx',
+            'src/features/static-tsx-ext.test.tsx',
+            'src/features/static-mjs-ext.test.ts',
+            'src/features/static-index.test.ts',
+            'src/features/dynamic-one-hop.test.tsx',
+            'src/features/static-two-hop.test.ts',
+            'src/features/dynamic-two-hop.test.ts',
+            'src/features/rel-to-alias-two-hop.test.ts',
+        ):
+            self.assertIn(f'UNCHECKED: {skipped} (Playwright browser unavailable', result.stdout)
+        selected = json.loads((self.repo / 'web/selected.json').read_text())
+        self.assertEqual(selected, [
+            './src/features/alias-cycle.test.ts',
+            './src/features/three-hop-alias.test.ts',
+            './src/features/type-only-alias.test.tsx',
+        ])
+
+    def test_alias_playwright_helper_without_tsconfig_and_with_custom_paths(self):
+        self.write('app-no-tsconfig/src/helpers/pw.ts', 'import {chromium} from "playwright";\nexport const p = chromium;\n')
+        self.write('app-no-tsconfig/src/view.test.ts', 'import {p} from "@/helpers/pw";\nexport const x = p;\n')
+        self.write('app-custom/tsconfig.json', json.dumps({'compilerOptions': {'baseUrl': '.', 'paths': {'@/*': ['./app/*']}}}))
+        self.write('app-custom/app/helpers/pw.ts', 'import {test} from "@playwright/test";\nexport const p = test;\n')
+        self.write('app-custom/app/view.test.ts', 'const m = import("@/helpers/pw");\n')
+        self.write('tools/bun', '#!/bin/sh\nexit 1\n')
+        (self.repo / 'tools/bun').chmod(0o755)
+        from unittest import mock
+        with mock.patch.dict(os.environ, PATH=str(self.repo / 'tools') + os.pathsep + os.environ['PATH']):
+            no_tsconfig = self.run_helper('app-no-tsconfig/src/view.test.ts', root='app-no-tsconfig')
+            custom = self.run_helper('app-custom/app/view.test.ts', root='app-custom')
+        self.assertEqual(no_tsconfig.returncode, 0, no_tsconfig.stderr)
+        self.assertIn('UNCHECKED: src/view.test.ts (Playwright browser unavailable', no_tsconfig.stdout)
+        self.assertFalse((self.repo / 'app-no-tsconfig/selected.json').exists())
+        self.assertEqual(custom.returncode, 0, custom.stderr)
+        self.assertIn('UNCHECKED: app/view.test.ts (Playwright browser unavailable', custom.stdout)
+        self.assertFalse((self.repo / 'app-custom/selected.json').exists())
+
     def test_renamed_test_selects_configured_contract_tests(self):
         # A rename reaches the selector as the new path; the old path no longer exists.
         self.write('web/src/__tests__/mocks-contract.test.ts', '')

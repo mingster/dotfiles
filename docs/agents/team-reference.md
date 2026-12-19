@@ -304,7 +304,7 @@ All team tools live under `script/`, `.agents/skills/orca-team/`, and `bin/`.
 | `script/heavy-gate.py` | Enforces per-host slot limits, load ceiling, free memory floor, and `HEAVY_GATE_CLASS=long` reservation; logs slot waits and measure runs. |
 | `script/hw-probe.sh` | Probes host CPU cores and RAM and calibrates per-host `heavy-gate` slots and load limits into `~/.config/heavy-gate/slots.conf`. |
 | `script/remote-heavy.sh` | Syncs a commit to a remote fleet host, runs a heavy command there under that host's `heavy-gate.sh`, and copies artifacts back. |
-| `script/run-scoped-tests.py` | Selects and runs unit tests scoped to changed files and their direct importers. Reports tests that import Playwright directly or through bounded local relative helper modules (up to two hops) as `UNCHECKED` when no Playwright browser is installed. |
+| `script/run-scoped-tests.py` | Selects and runs unit tests scoped to changed files and their direct importers. Reports tests that import Playwright directly or through bounded local relative or `@/` alias helper modules (up to two hops) as `UNCHECKED` when no Playwright browser is installed. |
 
 ### Checks, review and merge
 
