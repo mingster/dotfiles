@@ -197,6 +197,80 @@ class ScopedTests(unittest.TestCase):
         self.assertIn('Scoped tests: 0', result.stdout)
         self.assertFalse((self.repo / 'web/selected.json').exists())
 
+    def test_relative_playwright_helper_is_unchecked_while_unit_test_runs(self):
+        self.write('web/src/ui/__tests__/menu-touch-browser.ts',
+                   'import {chromium} from "playwright";\nexport const openMenu = () => chromium.launch();\n')
+        self.write('web/src/ui/__tests__/dialog-touch.test.tsx',
+                   'import {openMenu} from "./menu-touch-browser";\nexport const run = openMenu;\n')
+        self.write('web/src/ui/__tests__/helper-ext.tsx',
+                   'import {test} from "@playwright/test";\nexport const helper = test;\n')
+        self.write('web/src/ui/__tests__/dialog-ext.test.tsx',
+                   'import {helper} from "./helper-ext.tsx";\nexport const run = helper;\n')
+        self.write('web/src/ui/shared/browser-driver.ts',
+                   'import {chromium} from "playwright";\nexport const driver = chromium;\n')
+        self.write('web/src/ui/__tests__/dialog-parent.test.tsx',
+                   'import {driver} from "../shared/browser-driver";\nexport const run = driver;\n')
+        self.write('web/src/ui/__tests__/pure-helper.ts', 'export const answer = 42;\n')
+        self.write('web/src/ui/__tests__/ordinary.test.tsx',
+                   'import {answer} from "./pure-helper";\nimport type {openMenu} from "./menu-touch-browser";\nexport const x = answer;\n')
+        self.write('tools/bun', '#!/bin/sh\nexit 1\n')
+        (self.repo / 'tools/bun').chmod(0o755)
+        from unittest import mock
+        with mock.patch.dict(os.environ, PATH=str(self.repo / 'tools') + os.pathsep + os.environ['PATH']):
+            result = self.run_helper(
+                'web/src/ui/__tests__/dialog-touch.test.tsx',
+                'web/src/ui/__tests__/dialog-ext.test.tsx',
+                'web/src/ui/__tests__/dialog-parent.test.tsx',
+                'web/src/ui/__tests__/ordinary.test.tsx',
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for skipped in (
+            'src/ui/__tests__/dialog-touch.test.tsx',
+            'src/ui/__tests__/dialog-ext.test.tsx',
+            'src/ui/__tests__/dialog-parent.test.tsx',
+        ):
+            self.assertIn(f'UNCHECKED: {skipped} (Playwright browser unavailable', result.stdout)
+        self.assertNotIn('UNCHECKED: src/ui/__tests__/ordinary.test.tsx', result.stdout)
+        selected = json.loads((self.repo / 'web/selected.json').read_text())
+        self.assertEqual(selected, ['./src/ui/__tests__/ordinary.test.tsx'])
+
+    def test_bounded_relative_import_depth_and_cycles(self):
+        self.write('web/src/ui/index.ts', 'export {chromium} from "playwright";\n')
+        self.write('web/src/ui/nested/mid.ts', 'export * from "..";\n')
+        self.write('web/src/ui/nested/two-hop.test.ts', 'import {chromium} from "./mid.js";\n')
+        self.write('web/src/ui/nested/menu-touch.browser.ts', 'import {chromium} from "playwright-core";\nexport const open = chromium;\n')
+        self.write('web/src/ui/nested/multiline.test.tsx',
+                   'import {\n  open,\n} from "./menu-touch.browser";\nexport const x = open;\n')
+        self.write('web/src/ui/nested/dynamic.test.ts', 'const h = import("./menu-touch.browser");\n')
+        self.write('web/src/ui/nested/cjs.test.js', 'const h = require("./menu-touch.browser");\n')
+        self.write('web/src/ui/nested/deep-a.ts', 'export * from "./mid";\n')
+        self.write('web/src/ui/nested/three-hop.test.ts', 'import {chromium} from "./deep-a";\n')
+        self.write('web/src/ui/nested/cycle-a.ts', 'import {b} from "./cycle-b";\nexport const a = b;\n')
+        self.write('web/src/ui/nested/cycle-b.ts', 'import {a} from "./cycle-a";\nexport const b = a;\n')
+        self.write('web/src/ui/nested/cycle.test.ts', 'import {a} from "./cycle-a";\n')
+        self.write('tools/bun', '#!/bin/sh\nexit 1\n')
+        (self.repo / 'tools/bun').chmod(0o755)
+        from unittest import mock
+        with mock.patch.dict(os.environ, PATH=str(self.repo / 'tools') + os.pathsep + os.environ['PATH']):
+            result = self.run_helper(
+                'web/src/ui/nested/two-hop.test.ts',
+                'web/src/ui/nested/multiline.test.tsx',
+                'web/src/ui/nested/dynamic.test.ts',
+                'web/src/ui/nested/cjs.test.js',
+                'web/src/ui/nested/three-hop.test.ts',
+                'web/src/ui/nested/cycle.test.ts',
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for skipped in (
+            'src/ui/nested/two-hop.test.ts',
+            'src/ui/nested/multiline.test.tsx',
+            'src/ui/nested/dynamic.test.ts',
+            'src/ui/nested/cjs.test.js',
+        ):
+            self.assertIn(f'UNCHECKED: {skipped} (Playwright browser unavailable', result.stdout)
+        selected = json.loads((self.repo / 'web/selected.json').read_text())
+        self.assertEqual(selected, ['./src/ui/nested/cycle.test.ts', './src/ui/nested/three-hop.test.ts'])
+
     def test_renamed_test_selects_configured_contract_tests(self):
         # A rename reaches the selector as the new path; the old path no longer exists.
         self.write('web/src/__tests__/mocks-contract.test.ts', '')
