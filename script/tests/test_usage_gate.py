@@ -3020,7 +3020,27 @@ class VerifierTable1305(unittest.TestCase):
         self.assertEqual((status, self.chosen(result)), (0, "grok"))
 
     def test_antigravity_builder_with_claude_and_grok_blocked_queues(self):
-        status, result = self.pick(avoid="gemini", claude="blocked", grok_live=2)
+        status, result = self.pick(avoid="gemini", claude="blocked", agy="blocked", grok_live=2)
+        self.assertEqual((status, result["queue"], result["selected"]), (3, True, None))
+
+    def test_antigravity_builder_with_claude_and_grok_blocked_gets_antigravity_claude(self):
+        for role in ("qa-sdet", "reviewer"):
+            with self.subTest(role=role):
+                status, result = self.pick(role=role, avoid="gemini", claude="blocked", grok_live=2)
+                selected = result["selected"]
+                self.assertEqual((status, selected["provider"], selected["model"], selected["cli_args"]),
+                                 (0, "antigravity", "claude-opus-5-5-high", ["--model", "claude-opus-5-5-high"]))
+
+    def test_antigravity_claude_is_never_offered_to_another_builder_family(self):
+        for avoid in ("claude", "grok"):
+            for claude, grok_live in ((10, 0), ("blocked", 2)):
+                with self.subTest(avoid=avoid, claude=claude):
+                    _, result = self.pick(avoid=avoid, claude=claude, grok_live=grok_live)
+                    self.assertEqual([c for c in result["candidates"] if c["provider"] == "antigravity"
+                                      and c["model"].startswith("claude-")], [])
+
+    def test_claude_builder_with_every_pool_blocked_queues(self):
+        status, result = self.pick(claude="blocked", agy="blocked", grok_live=2)
         self.assertEqual((status, result["queue"], result["selected"]), (3, True, None))
 
     # Row: Grok builder.
