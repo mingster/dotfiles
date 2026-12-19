@@ -181,7 +181,7 @@ Role instructions live at `<project>/.claude/agents/<role>.md`. Give workers the
 
 | Role | Owns |
 | --- | --- |
-| `elon` | User's window and only contact, weekly priorities, `needs-elon` exceptions, ready issue dispatch, and user decisions. |
+| `elon` | User's window and only contact, weekly priorities, `needs-elon` exceptions, autonomous backlog hygiene and supply checks, ready issue dispatch, and user decisions. |
 | `architect-pm` | Intake, one design document per feature (intent, spec and units), issue triage, the weekly non-blocker list and full `/team-audit` runs. |
 | `fullstack-dev` | Features and fixes built with tests first by TDD (Claude Opus first, then Antigravity, then Grok `grok-4.7`; sensitive work never takes Grok), running touched checks locally before pushing once and opening its PR. |
 | `qa-sdet` | Cross-family verifier Verdict (`script/post-verdict.sh`, running parent against head as a user would), Playwright proving runs and the daily/weekly pstack `swarm` live lanes. |
@@ -205,7 +205,7 @@ Other project files tell the team how this repo works:
 | `docs/agents/team.md` | Team roles, 2026-11-06 process, role changes (owner only when a safety limit loosens), orchestration, the verification rule and Opening a PR, handoffs, Bug fix, urgent (fast mode), rules and gated actions. |
 | `docs/agents/team-facts.md` | Repository, check commands, review rules and project shortcuts. |
 | `docs/agents/deploy-facts.md` | Components, hosts, stage commands, production approval and rollback steps. |
-| `docs/agents/coordinator-operations.md`, `elon-dispatch.md`, `engineering-integration.md` | Coordinator wake loop, failover, fleet placement, review tiers and merge rules. |
+| `docs/agents/coordinator-operations.md`, `elon-dispatch.md`, `engineering-integration.md` | Coordinator wake loop, failover, fleet placement, autonomous backlog hygiene and supply checks, review tiers and merge rules. |
 | `docs/agents/architect-pm-work.md`, `qa-sdet-execution.md`, `release-manager-work.md` | Role-specific work references loaded on demand to keep `.claude/agents/*.md` under the 800-word budget. |
 | `docs/agents/issue-tracker.md` | Where specs and units go and how to read or update them (including sub-issues and native blocking dependencies). |
 | `docs/agents/triage-labels.md` | The project's issue labels and what each means. |
