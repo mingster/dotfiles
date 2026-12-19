@@ -4,7 +4,8 @@
 When the last assistant reply has a line that asks the owner something about an issue (#N or
 owner/repo#N on a line with a "?", an "A or B" choice, or "needs you" wording), run
 `script/owner-decisions.sh <repo> <N>`. If the decision is recorded on that issue itself (a "#N:" or
-"asks log:" line, not one printed from an issue it links), block the reply: "already answered on #N,
+"asks log:" line, not one printed from an issue it links, and not an asks-log line that only awaits,
+negates or quotes "owner approved/answered", such as the coordinator's own new ask), block the reply: "already answered on #N,
 apply it" (#1827: progress reports and referenced issues' decisions pass). Dispatched workers (their first message is the Orca task
 preamble) and a second pass after a block (stop_hook_active) are left alone. Anything unexpected,
 including a script or gh failure, exits 0: this is a seatbelt, not a gate.
@@ -21,6 +22,10 @@ MAX_ISSUES = 5
 REF = re.compile(r"(?<![\w/])([\w.-]+/[\w.-]+)?#(\d+)")
 ASK = re.compile(r"[?？]|\bA\s*(?:/|or)\s*B\b|\bneeds? (?:you|the owner|owner)\b", re.I)
 LINE_START = re.compile(r"^(?:#\d+: |asks log: )")
+MARKER = re.compile(r"owner (?:approved|answered)", re.I)
+# A marker that is only mentioned: quoted, negated, or still awaited ("waiting until owner approved") (#2698).
+NOT_YET = re.compile(r"(?:[\"'`“「]|\b(?:not|until|unless|once|before|if|whether|await(?:s|ing)?|waiting(?: for)?|pending|"
+                     r"needs?|has|have)\b(?:\s+\w+){0,2}?\s+)owner (?:approved|answered)", re.I)
 
 
 def asked_refs(reply):
@@ -33,7 +38,10 @@ def own_decisions(out, n):
     keep, on = [], False
     for line in out.splitlines():
         if LINE_START.match(line):
-            on = line.startswith("asks log: ") or line.startswith(f"#{n}: ")
+            if line.startswith("asks log: "):
+                on = bool(MARKER.search(NOT_YET.sub("", line)))
+            else:
+                on = line.startswith(f"#{n}: ")
         if on:
             keep.append(line)
     return "\n".join(keep)
