@@ -25,6 +25,10 @@ Delivery: `median_ticket_start_to_merge_minutes` (starts when the closing issue 
 
 Orca stages, per merged PR, from the dispatch log `~/agent-state/team-dispatches.tsv` (`issue`, `dispatched_at`): queue is ready-for-agent to spawn, build is dispatch to the first Checks result, merge is that result to merge. Each stage reports median, p75, max, samples and fully verified samples. Fleet per host: `heavy_gate_median_wait_minutes_<host>` and `worktrees_over_limit_<host>` (`worktrees_over_limit_<host>` reads unknown until a fixed host list exists).
 
+## Weekly hot spot follow ups
+
+Separate from the weekly script run, which fixes nothing: check the last week for giant file growth, repeated bad patterns and performance hot spots, per the Weekly hot spot scan in `~/dotfiles/docs/agents/sdlc-skill-map.md`. File an issue for each follow up. A pattern seen twice becomes a `check-*.ts` or `check-*.sh` guard.
+
 ## 4. Output
 
 Check the report for customer data before posting; remove it. The last line of `--report` is `ROLE_RECEIPT_BASE="<head shas>"`. Record it in the report so the next audit passes it to `team-audit.sh --report`. A `worker_done` to the coordinator with the failed checks, each class with its `/correct` fix and proof, the metrics, and the known gap: only the coordinator host's transcripts are read. Make agreed edits on `mingster/team-audit-<date>` in the dotfiles template and each project, keep `team-audit.sh` clean and `agent-team.sh check` passing.
