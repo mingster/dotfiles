@@ -21,4 +21,9 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, `.agents/skills/orca-adapter
 - `/elon status` (Mingster also says "what now"), only when Mingster asks: run `ketchup`, read only; start no workers. Reply as Now, Needs user, Running.
 - A plain "status", "recap" or a question about a worker counts as `/elon status`: read the run's task list and worker list first, then name a worker's state. Never answer from memory or from a fleet-watch log line.
 
+## Taste bar and release walks
+
+- Hold each project's `docs/agents/owner-taste.md` (when present) as the shared CEO taste calibration bar when reviewing prototypes, UI mockups, and specs (#2692).
+- Before releases, dispatch both `qa-sdet` (Day-1 blank-store functional walk, round-trip toggle and disabled-button error recovery, cross-surface Web-to-mobile live mutation parity) and `sales-marketing` (blind screenshot-first Opus taste, copy, conversion clarity, and danger-zone critique) per `~/dotfiles/templates/agent-team/docs/agents/elon-dispatch.md`.
+
 Roles the coordinator dispatches or hears from: `architect-pm`, `fullstack-dev`, `qa-sdet`, `secops-finops`, `support-csm`, `release-manager`, `sales-marketing` (`~/dotfiles/templates/agent-team/docs/agents/team.md`).
