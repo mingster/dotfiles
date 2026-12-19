@@ -26,7 +26,7 @@ Verifier table (owner 2026-11-21, #1305, one lookup in `usage-gate.py`; #2640). 
 | Builder family | Verifiers, in order | When all are blocked |
 | --- | --- | --- |
 | Claude | Grok (`grok-4.7`, UI or not, while the host has under 2 live grok workers and no 402 or weekly limit; for `qa-sdet` the target host is in `grok_hosts`), then Antigravity (`gemini-4-neon-high`) | A different Claude model, tagged `same-family-different-model` |
-| Antigravity | Claude (`fable` high, then `opus` high), then Grok; with `--no-ui`: Grok, then Claude | Queue (`queue: true`, exit 3) until the earliest reset |
+| Antigravity | Claude (`fable` high, then `opus` high), then Grok; with `--no-ui`: Grok, then Claude. Last in both: Antigravity's Claude pool (`--agent antigravity --model claude-opus-5-5-high`, then `claude-sonnet-5-5-high`; #2700) | Queue (`queue: true`, exit 3) until the earliest reset |
 | Grok | Claude. Never Grok | Queue until Claude resets |
 
 `secops-finops` audits use Claude and Antigravity (chain rows: never Grok).

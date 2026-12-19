@@ -38,7 +38,7 @@ try:
         os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
         return path
 
-    def run_cli(state_dir, argv, ssh_bin="", live_map=None, local_claude_pct=100.0):
+    def run_cli(state_dir, argv, ssh_bin="", live_map=None, local_claude_pct=100.0, agy_claude_pct=None):
         live_map = live_map or {}
         fleet_cfg = os.path.join(tmp, "fleet-pull.json")
         if not os.path.exists(fleet_cfg):
@@ -55,7 +55,10 @@ try:
         ug.STATE = state_dir
         ug.SSH = ssh_bin
         ug.GROK_BLOCK_FILE = env["USAGE_GATE_GROK_FILE"]
+        agy = None if agy_claude_pct is None else {
+            "claude": {"pct": agy_claude_pct, "resets_at": fut, "observed_at": now}}
         with mock.patch.dict(os.environ, env), \
+                mock.patch.dict(ug.READERS, {"antigravity": lambda: agy}), \
                 mock.patch.object(ug, "this_host", return_value="bluedevil"), \
                 mock.patch.object(ug, "orca_claude_accounts", return_value=None), \
                 mock.patch.object(ug, "claude_switch", return_value=None), \
@@ -124,6 +127,16 @@ try:
         st3,
         ["pick", "--role", "qa-sdet", "--host", "niteking", "--avoid-family", "gemini", "--avoid-provider", "grok", "--json"],
         local_claude_pct=10.0,
+    )
+    picked = res_pick["selected"]
+    assert rc_pick == 0 and (picked["provider"], picked["model"]) == ("antigravity", "claude-opus-5-5-high"), (rc_pick, res_pick)
+
+    # With Antigravity's Claude pool exhausted too, the same pick queues.
+    rc_pick, res_pick = run_cli(
+        st3,
+        ["pick", "--role", "qa-sdet", "--host", "niteking", "--avoid-family", "gemini", "--avoid-provider", "grok", "--json"],
+        local_claude_pct=10.0,
+        agy_claude_pct=100.0,
     )
     assert rc_pick == 3 and res_pick["queue"] is True and res_pick["selected"] is None, (rc_pick, res_pick)
 

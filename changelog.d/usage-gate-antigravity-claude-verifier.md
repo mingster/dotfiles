@@ -1,0 +1,1 @@
+- A Gemini-built PR whose Claude CLI and Grok verifiers are unavailable now gets an Antigravity Claude verifier (`claude-opus-5-5-high`, then `claude-sonnet-5-5-high`) instead of waiting in the Verify queue (#2700).

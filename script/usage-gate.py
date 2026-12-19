@@ -36,7 +36,8 @@ allows (owner 2026-12-13, #2539), then the rest of the verifier order. Other rol
 The verifier of a PR (qa-sdet, reviewer) comes from VERIFIERS, one table of builder family to
 ordered verifier families (owner 2026-11-21, #1305; ADR 0003, qa-sdet only; owner 2026-11-28, #2051: the cold reviewer
 has the same order): a Claude builder gets Grok when a Grok slot is free, else Antigravity (#2439), else a
-different Claude model; an Antigravity builder gets Claude, then Grok only when Claude is blocked; a Grok builder
+different Claude model; an Antigravity builder gets Claude, then Grok only when Claude is blocked, then
+Antigravity's own claude-opus-5-5-high and claude-sonnet-5-5-high (#2700); a Grok builder
 gets Claude (owner 2026-12-02, #2300; #2640). A Grok verifier needs a free slot: under GROK_MAX_LIVE live grok workers, and the
 target host (pick --host, else any host) listed in grok_hosts of the fleet pull config when it has that key. A Grok reviewer runs on this host, so it needs the grok CLI on PATH (#2539). Usage left
 is not compared. Strong roles other than qa-sdet never select Grok.
@@ -118,6 +119,12 @@ VERIFIERS = {
 }
 # The cold reviewer (pr-review.sh) uses the same order since 2026-11-28 (#2051).
 REVIEWERS = VERIFIERS
+# A gemini builder's last resort when the Claude CLI and Grok are unavailable (#2700). Antigravity's own Claude
+# pool, so these rank after every VERIFIERS entry and are never offered for any other builder family.
+AGY_CLAUDE_VERIFIERS = (
+    {"provider": "antigravity", "model": "claude-opus-5-5-high"},
+    {"provider": "antigravity", "model": "claude-sonnet-5-5-high"},
+)
 
 
 def load_config():
@@ -1780,6 +1787,8 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         chain = order_builder_chain(chain, sensitive=sensitive, bounded=bounded, grok_last=grok_last)
     elif role in ("qa-sdet", "reviewer") and not any(entry["provider"] == "grok" for entry in chain):
         chain = [*chain, grok_entry(chain)]
+    if verifiers is not None and avoid == "gemini":
+        chain = [*chain, *(entry for entry in AGY_CLAUDE_VERIFIERS if entry not in chain)]
     if no_ui:  # a non-UI PR tries Grok first, then the rest (owner 2026-12-13, #2539)
         chain = [*(entry for entry in chain if entry["provider"] == "grok"),
                  *(entry for entry in chain if entry["provider"] != "grok")]
@@ -1835,7 +1844,8 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         if no_ui:
             first = ("grok",) if "grok" in verifiers else ()  # Grok first (#2539)
             verifiers = (*first, *(f for f in verifiers if f not in first))
-        allowed.sort(key=lambda pair: (verifiers.index(family(pair[1])), pair[0]))
+        allowed.sort(key=lambda pair: (pair[1]["provider"] == "antigravity" and family(pair[1]) == "claude",
+                                       verifiers.index(family(pair[1])), pair[0]))
     elif builder:
         # Pace ranks builder picks only: an Antigravity pool under the minimum pace goes last among the allowed.
         allowed.sort(key=lambda pair: (pair[1]["provider"] == "antigravity"
