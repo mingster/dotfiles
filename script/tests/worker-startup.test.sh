@@ -2120,5 +2120,102 @@ pr_run "$tmp/orca-pr-fork.log" "$tmp/pr-fork.err" run_pr_fork "#2511|fullstack-d
 grep -q 'PR #2511 is from a fork' "$tmp/pr-fork.err" && ok || bad "fork PR refusal names the PR ($(cat "$tmp/pr-fork.err"))"
 grep -q 'worktree create' "$tmp/orca-pr-fork.log" && bad "a fork PR must not create a worktree" || ok
 
+# --- #2704: a --run start pulls only the host the worker lands on ---
+scope="$tmp/scope-app" scope_bare="$tmp/scope-app.git"
+make_repo "$scope" "$scope_bare"
+printf '{"hosts":["host-a","host-b"],"repos":["%s"]}\n' "$scope" >"$tmp/fleet-scope.json"
+scope_tip() { git --git-dir="$scope_bare" rev-parse refs/heads/main; }
+scope_head() { git -C "$scope" rev-parse HEAD; }
+scope_run() { # <orca stub> <worker-startup args...>; sets scope_ec
+  local stub=$1; shift
+  : >"$tmp/orca-scope.log"
+  set +e
+  env -u BASH_ENV \
+    PATH="$run_path" ORCA_CLI_COMMAND="$stub" ORCA_STUB_LOG="$tmp/orca-scope.log" FLEET_PULL_TTL_SEC=0 \
+    FLEET_PULL_CONFIG="$tmp/fleet-scope.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+    bash --noprofile --norc "$script" --run run_scope --spec "$spec_file" --title "#1|fullstack-dev" --agent claude \
+    --model claude-sonnet-5-5-medium --from term_coord --name n_scope --repo "path:$rem_app" "$@" >"$tmp/scope.out" 2>"$tmp/scope.err"
+  scope_ec=$?
+  set -e
+}
+origin_commit "$scope_bare"
+origin_commit "$rem_app_bare"
+scope_before=$(scope_head)
+scope_run "$orca_remote_stub" --on rem-env
+[ "$scope_ec" = 0 ] && ok || bad "2704: --on start exits 0 ($scope_ec) $(cat "$tmp/scope.err")"
+[ "$(scope_head)" = "$scope_before" ] && ok || bad "2704: --on start must not pull the coordinator checkout"
+[ "$(git -C "$rem_app" rev-parse HEAD)" = "$(git --git-dir="$rem_app_bare" rev-parse refs/heads/main)" ] && ok \
+  || bad "2704: --on start pulls the target host"
+FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" FLEET_LOAD_SCRIPT="$tmp/load-remote-map.sh" scope_run "$orca_remote_stub" --repo id:local-app-id
+[ "$scope_ec" = 0 ] && grep -q 'worker starts on host-remote' "$tmp/scope.err" && ok \
+  || bad "2704: an auto-placed remote start skips the coordinator pull ($scope_ec) $(cat "$tmp/scope.err")"
+[ "$(scope_head)" = "$scope_before" ] && ok || bad "2704: auto-placed remote start must not pull the coordinator checkout"
+
+# The target host cannot pull (diverged): no worker starts
+git -C "$rem_app" commit -q --allow-empty -m local-only
+origin_commit "$rem_app_bare"
+scope_run "$orca_remote_stub" --on rem-env
+[ "$scope_ec" != 0 ] && ok || bad "2704: a target host that cannot pull stops the start"
+grep -q 'orchestration worker-start' "$tmp/orca-scope.log" && bad "2704: no worker-start on a stale target" || ok
+git -C "$rem_app" reset -q --hard origin/main
+
+scope_run "$orca_remote_stub" --on rem-env --force-pull
+[ "$scope_ec" = 0 ] && [ "$(scope_head)" = "$(scope_tip)" ] && ok || bad "2704: --force-pull pulls the coordinator too ($scope_ec)"
+origin_commit "$scope_bare"
+scope_run "$orca_stub"
+[ "$scope_ec" = 0 ] && [ "$(scope_head)" = "$(scope_tip)" ] && ok || bad "2704: a local start pulls this host ($scope_ec) $(cat "$tmp/scope.err")"
+
+# A local pull that fails after placement starts nothing and drops the recent-start claim
+printf '#!/bin/sh\necho "host-primary cores=8 load=1.0 1.0 1.0"\n' >"$tmp/load-scope-local.sh"
+chmod +x "$tmp/load-scope-local.sh"
+git -C "$scope" commit -q --allow-empty -m local-only
+origin_commit "$scope_bare"
+mkdir -p "$tmp/scope-recent"
+WORKER_PLACEMENT_RECENT_FILE="$tmp/scope-recent/recent.json" FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" \
+  FLEET_LOAD_SCRIPT="$tmp/load-scope-local.sh" scope_run "$orca_stub"
+[ "$scope_ec" != 0 ] && grep -q 'not fast-forward' "$tmp/scope.err" && ok || bad "2704: a failed local pull stops the start ($scope_ec) $(cat "$tmp/scope.err")"
+grep -q 'orchestration worker-start' "$tmp/orca-scope.log" && bad "2704: no worker-start after a failed local pull" || ok
+grep -q 'host=host-primary' "$tmp/scope.out" && [ -s "$tmp/scope-recent/recent.json" ] \
+  && ! grep -q host-primary "$tmp/scope-recent/recent.json" && ok \
+  || bad "2704: a failed local pull drops the claim ($(cat "$tmp/scope.out" "$tmp/scope-recent/recent.json" 2>&1))"
+git -C "$scope" reset -q --hard "$scope_before"
+
+# fleet-pull.sh --host: one host only. The ssh stub logs the host and fails for host-b.
+mkdir -p "$tmp/scope-bin"
+cat >"$tmp/scope-bin/ssh" <<EOS
+#!/bin/sh
+while [ "\$1" = -o ]; do shift 2; done
+echo "\$1" >>"$tmp/scope-ssh.log"
+cat >/dev/null
+[ "\$1" != host-b ] || exit 255
+EOS
+chmod +x "$tmp/scope-bin/ssh"
+host_pull() { # <fleet-pull args...>; sets scope_ec
+  : >"$tmp/scope-ssh.log"
+  set +e
+  PATH="$tmp/scope-bin:$PATH" AGENT_STATE_DIR="$tmp/no-state" SECRETS_GATE="$tmp/no-gate" FLEET_PULL_CONFIG="$tmp/fleet-scope.json" \
+    bash "$here/../fleet-pull.sh" "$@" >"$tmp/scope-pull.out" 2>&1
+  scope_ec=$?
+  set -e
+}
+host_pull --host host-a
+[ "$scope_ec" = 0 ] && [ "$(cat "$tmp/scope-ssh.log")" = host-a ] && [ "$(scope_head)" = "$scope_before" ] && ok \
+  || bad "2704: --host host-a pulls only host-a ($scope_ec) $(cat "$tmp/scope-pull.out")"
+host_pull --host host-b
+[ "$scope_ec" != 0 ] && grep -q 'fail host-b .*unreachable host' "$tmp/scope-pull.out" && ok \
+  || bad "2704: an unreachable --host fails ($scope_ec) $(cat "$tmp/scope-pull.out")"
+for bad_args in "--host nope" "--host host" "--host" "--host host-a --host host-b"; do
+  # shellcheck disable=SC2086
+  host_pull $bad_args
+  [ "$scope_ec" = 2 ] && [ ! -s "$tmp/scope-ssh.log" ] && [ "$(scope_head)" = "$scope_before" ] && ok \
+    || bad "2704: fleet-pull $bad_args exits 2 and pulls nothing ($scope_ec) $(cat "$tmp/scope-pull.out")"
+done
+host_pull --host local
+[ "$scope_ec" = 0 ] && [ ! -s "$tmp/scope-ssh.log" ] && [ "$(scope_head)" = "$(scope_tip)" ] && ok \
+  || bad "2704: --host local pulls only this host ($scope_ec) $(cat "$tmp/scope-pull.out")"
+host_pull
+[ "$scope_ec" != 0 ] && [ "$(tr '\n' ' ' <"$tmp/scope-ssh.log")" = "host-a host-b " ] && ok \
+  || bad "2704: no --host still pulls every host ($scope_ec) $(cat "$tmp/scope-pull.out")"
+
 echo "worker-startup: $pass passed, $fail failed"
 [ "$fail" = 0 ]
