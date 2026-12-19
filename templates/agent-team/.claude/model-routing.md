@@ -4,7 +4,7 @@
 
 ## Provider chains
 
-A start takes the first allowed entry (`usage-gate.py pick`; `~/.orca/presets.json` matches). Keep bare role names in cell one (`agent-team.sh`).
+A start takes the first allowed entry (`usage-gate.py pick`; `~/.orca/presets.json` matches). Keep bare role names in cell one.
 
 | Role | Chain |
 | --- | --- |
@@ -14,14 +14,14 @@ A start takes the first allowed entry (`usage-gate.py pick`; `~/.orca/presets.js
 | architect-pm | Claude, then Antigravity, never Grok |
 | secops-finops | Claude, then Antigravity, never Grok |
 | sales-marketing | Claude Opus high, then Antigravity `gemini-4-neon-high`, then queue. Never Sonnet, Haiku, a Light or medium model, or Grok; `usage-gate.py` drops others, even from a project preset |
-| qa-sdet | The verifier table below (also `reviewer`, `pr-review.sh`) |
+| qa-sdet | The verifier table below (also `reviewer`) |
 | Every other role | Claude, then Antigravity, then Grok `grok-4.7` (`release-manager` host SSH stays on Claude) |
 
-`--sensitive` and Strong ignore `--bounded`. Complex debugging takes Claude (`fullstack-dev-debug`). A builder takes Antigravity only when Claude is blocked. Grill and audit workers pass `--avoid-family <coordinator family>`. Host caps set how many run. Antigravity has no Claude hooks or deny list: the `AGENTS.md` strike rule guards it.
+`--sensitive` and Strong ignore `--bounded`. Complex debugging takes Claude (`fullstack-dev-debug`). A builder takes Antigravity only when Claude is blocked. Grill, root cause and audit workers pass `--avoid-family <coordinator family>`. Host caps set how many run. Antigravity has no Claude hooks or deny list: the `AGENTS.md` strike rule guards it.
 
-Grok (`--agent grok --model grok-4.7`) has no usage API: 2 live grok workers per host (`GROK_MAX_LIVE`); `--on` needs a `grok_hosts` host. With every allowed provider blocked, `pick` queues (`queue: true`, exit 3) until the earliest reset.
+Grok (`--agent grok --model grok-4.7`) has no usage API: 2 live grok workers per host; `--on` needs a `grok_hosts` host. With every allowed provider blocked, `pick` queues (exit 3) until the earliest reset.
 
-Verifier table (one lookup in `usage-gate.py`). `--no-ui` (no UI file) puts Grok first for `qa-sdet` and cold review (`pr-review.sh`); a Grok builder never gets Grok:
+Verifier table. `--no-ui` (no UI file) puts Grok first for `qa-sdet` and cold review (`pr-review.sh`); a Grok builder never gets Grok:
 
 | Builder family | Verifiers, in order | When all are blocked |
 | --- | --- | --- |
@@ -41,11 +41,11 @@ dotfiles code builds (#2703): a `dotfiles` unit changing any non-Markdown file n
 | Workhorse | Implementation, coordination, QA, release, support, drafts | fullstack-dev, release-manager, support-csm |
 | Light | Clerical subtasks, docs only units, small scripts | chosen per task |
 
-Pass `usage-gate.py pick --role <role>` flags to `orca orchestration worker-start`. Sessions are plain Claude until `/elon`, `/ceo` or `team`.
+Pass `usage-gate.py pick --role <role>` flags to `orca orchestration worker-start`.
 
 Raise one assignment a tier (never the whole role) for money, auth, tenancy or production, or after two failed attempts at a hard diagnosis (a payment PR's qa-sdet review runs Strong). Record why; no extra strike.
 
-`size:L`, `fullstack-dev-strong` and `--tier strong` go Strong: Fable high, then Opus high (`--skip-model fable`), then Antigravity `gemini-4-neon-high`, then queue. `worker-startup.sh` refuses a Workhorse or Light model on a complex builder start while a Strong one is allowed, unless `--route-override REASON`. fleet-watch routes `size:L` (also `role:ops`) this way, and starts `size:S`, unsized, then `size:L` within a priority. Rework of an unsized PR is Workhorse in round 1, Strong from round 2 (round 1 if PR or issue is `size:L`, which also gets Strong `pr-review.sh`).
+`size:L`, `fullstack-dev-strong` and `--tier strong` go Strong: Fable high, then Opus high (`--skip-model fable`), then Antigravity `gemini-4-neon-high`, then queue. `worker-startup.sh` refuses a Workhorse or Light model on a complex builder start while a Strong one is allowed, unless `--route-override REASON`. fleet-watch routes `size:L` (and `role:ops` with `size:L`) this way, and starts `size:S`, unsized, then `size:L` within a priority. Rework of an unsized PR is Workhorse in round 1, Strong from round 2 (round 1 if PR or issue is `size:L`, which also gets Strong `pr-review.sh`).
 
 Claude by size (`docs/agents/team.md`, Size lanes): `size:L` Fable, then Opus; `size:M` Opus (`--tier medium`), then Sonnet (`--skip-model opus`); `size:S` and unlabelled take the preset (`fullstack-dev` Opus, Light `haiku`). Sensitive `size:L` takes Fable. `worker-startup.sh` refuses another model on a `size:M` Claude start while the pick is allowed. A start swapped off a signed out Antigravity host takes the pick's Claude model. A verifier stays a different model (`--avoid-model`).
 
@@ -57,8 +57,6 @@ Extra Fable review (Opus when Fable built) only for money transactions (payments
 
 ## Worker flags by provider
 
-Pass on every `worker-start`.
-
 | Tier | Claude | Antigravity |
 | --- | --- | --- |
 | Strong | `--agent claude --model fable --effort high` (then `opus` high; `sales-marketing`: `opus` high only) | `--agent antigravity --model gemini-4-neon-high` |
@@ -69,7 +67,7 @@ No `--effort` for Antigravity. Compare `launch.requested` with `launch.effective
 
 ## Neon builds, Claude debugs
 
-Neon takes broad, multi step Worktree jobs. Claude (Fable for hard cases, else Sonnet) takes terminal debugging: when Neon's pushed code stalls at `bun run build` or a CLI deploy, Neon commits and reports the failing command and output, and a Claude worker in that worktree fixes only the blocker, never rewriting Neon's feature code (`fullstack-dev-debug`: `sonnet` high, `fable` high, `opus` high). No other verifier family: report the gate blocked.
+Neon takes broad, multi step Worktree jobs. Claude (Fable for hard cases, else Sonnet) takes terminal debugging: when Neon's pushed code stalls at `bun run build` or a CLI deploy, Neon commits and reports the failing command and output, and a Claude worker in that worktree fixes only the blocker, never rewriting Neon's feature code (`fullstack-dev-debug`). No other verifier family: report the gate blocked.
 
 ## Saving quota
 
@@ -99,27 +97,12 @@ Publish with `coordinator-publication.sh` (`--help`). Money rule or price accept
 
 ## Starting a worker
 
-`docs/agents/elon-dispatch.md`, Dispatch, plus:
-
-- `pick` before every `worker-start` (pace only ranks builder picks). Only `qa-sdet` among Strong roles gets Grok.
-- `usage-gate.py check --provider <p>`: exit 3 blocks only at the weekly ceiling (Claude 99%, Antigravity 95% for `--role elon`, else 90%); 4 is `unknown` (continue, report). `pauses` in `usage-gate.config.json` block until their date. Never raise a ceiling without Mingster. `USAGE_GATE_OVERRIDE='<reason>'` never bypasses it. Report resets.
-- Write a brief in its own Bash call, spawn in the next.
-- Host ssh work routes to Claude. Browser work needs `--force-host chrome-dev|line-desktop|host-file`. Another host: `bun-pin-check.sh <host> <repo>`, then `--on` with `--base-branch origin/main --setup run`.
-- Title `#<issue>|<role>[|text]` (verifier: PR number) via `--task-title`; `--worktree new-child` from a worktree with `.claude/agents`, never `--no-parent`.
-- Within 2 minutes run `worker-start-check.sh <dispatch>`; record effective model, Dispatch ID and host. On `outcome_unknown`, retry only on positive process-state evidence.
-- After a settled report, `worker-pane-close.sh --release <dispatch_id>`. Task completion never authorizes deleting source.
+`docs/agents/elon-dispatch.md`, Starting a worker.
 
 ## Watching a worker
 
-`docs/agents/coordinator-operations.md`, Wake loop; `docs/agents/team.md`, Wait limits; plus:
-
-- Wait in 15 minute slices (`orca orchestration check --run <run> --wait --types worker_done,escalation,status,question,decision_gate --timeout-ms 900000`), never poll; then `worker-watch.sh <run_id>` (exit 4: STOPPED, IDLE, BLOCKED_DIALOG, BLOCKED_APPROVAL: decide at once, LOW_CONTEXT). On IDLE or network STOPPED `terminal send` "Resume the assigned task and report its outcome." with `--enter`.
-- Tell the user only `worker_done`, escalations, questions, stopped workers. A completed dispatch rejects messages: send a new one.
-- Every spec says: at about 80% context or the 120 turn warning, commit (never push) and send `worker_done --outcome failed` "context exhausted" with what is left (`~/.agents/skills/handoff/SKILL.md`). Start a successor only after settlement or proven exit.
-- Deploy workers get 10 minute slices (development pass regression: 20); silence means stuck: restart or report.
-- A superseded dispatch or provider limit is settled or replaced only on positive process and settlement evidence (`stop_unknown` is none); keep resources in use. Long suites run in the background with a timeout; stop only your own processes, never shared servers.
-- Reach a running worker with `orca-reply.sh --to <handle> --id <msg id> --body "<text>"` and confirm it acts within 2 minutes.
+`docs/agents/elon-dispatch.md`, Watching a worker.
 
 ## Fallback when a provider is unavailable
 
-Follow the chain (verifiers skip the author's family). `worker-startup.sh` refuses `fullstack-dev` and Light on another agent unless `--route-override` (logged); sensitive starts pass `--sensitive`. On quota, rate limit, auth or outage: retry one transient error once, then `worker-start --task <id> --worktree <same> --agent <next>`, releasing the old worker only once proven stopped, or wait if the needed family resets before the deadline. Never review with the author's family or downgrade silently; record provider and model in the PR.
+Follow the chain (verifiers skip the author's family). `worker-startup.sh` refuses `fullstack-dev` and Light on another agent unless `--route-override` (logged); sensitive starts pass `--sensitive`. On quota, rate limit, auth or outage: retry one transient error once, then `worker-start --task <id> --worktree <same> --agent <next>`, releasing the old worker only once proven stopped, or wait if the needed family resets before the deadline. Never review with the author's family or downgrade silently; record provider and model in the PR. Finish where the task landed.
