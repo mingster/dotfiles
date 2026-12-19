@@ -41,7 +41,7 @@ dotfiles code builds (#2703): a `dotfiles` unit changing any non-Markdown file n
 | Workhorse | Implementation, coordination, QA, release, support, drafts | fullstack-dev, release-manager, support-csm |
 | Light | Clerical subtasks, docs only units, small scripts | chosen per task |
 
-Pass `usage-gate.py pick --role <role>` flags to `orca orchestration worker-start`.
+Pass `usage-gate.py pick --role <role>` flags to `orca orchestration worker-start`. Sessions are plain Claude until `/elon`, `/ceo` or `team`.
 
 Raise one assignment a tier (never the whole role) for money, auth, tenancy or production, or after two failed attempts at a hard diagnosis (a payment PR's qa-sdet review runs Strong). Record why; no extra strike.
 
@@ -67,7 +67,7 @@ No `--effort` for Antigravity. Compare `launch.requested` with `launch.effective
 
 ## Neon builds, Claude debugs
 
-Neon takes broad, multi step Worktree jobs. Claude (Fable for hard cases, else Sonnet) takes terminal debugging: when Neon's pushed code stalls at `bun run build` or a CLI deploy, Neon commits and reports the failing command and output, and a Claude worker in that worktree fixes only the blocker, never rewriting Neon's feature code (`fullstack-dev-debug`). No other verifier family: report the gate blocked.
+Neon takes broad, multi step Worktree jobs. Claude (Fable for hard cases, else Sonnet) takes terminal debugging: when Neon's pushed code stalls at `bun run build` or a CLI deploy, Neon commits and reports the failing command and output, and a Claude worker in that worktree fixes only the blocker, never rewriting Neon's feature code (`fullstack-dev-debug`: `sonnet` high, `fable` high, `opus` high). No other verifier family: report the gate blocked.
 
 ## Saving quota
 
