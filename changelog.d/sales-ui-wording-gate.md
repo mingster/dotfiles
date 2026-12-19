@@ -1,0 +1,1 @@
+* Sales reviews every UI and user-facing wording change before a builder starts. The coordinator no longer decides copy wording alone, and `brief-lint.sh` refuses a build brief whose Allowed files names a UI or locale file with no `Sales reviewed:` or `UI-MOCKUP: PASS` line (#2714).

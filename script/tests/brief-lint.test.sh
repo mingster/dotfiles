@@ -906,7 +906,7 @@ extra_brief "$tmp/ui-none.md" '## Allowed files\n- web/src/app/(store)/page.tsx'
 lint_case "UI brief without 390x844" "$tmp/ui-none.md" 1 "brief-lint: UI brief needs a 390x844 phone check step"
 extra_brief "$tmp/ui-comp.md" 'Allowed files: `web/src/components/cart/Button.tsx`, docs/x.md'
 lint_case "components folder is a UI brief" "$tmp/ui-comp.md" 1 "390x844"
-extra_brief "$tmp/ui-ok.md" '## Allowed files\n- web/src/app/(store)/page.tsx\n\n## Phone\n- [ ] Screenshot the page at 390x844 with the Orca browser.'
+extra_brief "$tmp/ui-ok.md" '## Allowed files\n- web/src/app/(store)/page.tsx\n\nSales reviewed: Yes (fixture)\n\n## Phone\n- [ ] Screenshot the page at 390x844 with the Orca browser.'
 lint_case "UI brief with a 390x844 step passes" "$tmp/ui-ok.md" 0 ""
 extra_brief "$tmp/ui-not.md" '## Allowed files\n- src/brief-lint.sh\n- docs/agents/team-reference.md'
 lint_case "a non-UI brief needs no 390x844 step" "$tmp/ui-not.md" 0 ""
@@ -1364,7 +1364,7 @@ for role in qa-sdet fullstack-dev fullstack-dev-strong; do
   done
 done
 for a in 'ios/App/LoginView.swift' 'apps/iOS/Model.swift'; do
-  s2501 fullstack-dev 'Login works.' "$a"
+  s2501 fullstack-dev 'Login works.' "$a" 'Sales reviewed: Yes (fixture)\n'
   if [ "$ec" -eq 1 ] && [ "$out" = "$s_msg" ]; then ok; else bad "2501: Allowed files $a without Simulator: fails (ec=$ec, out=$out)"; fi
 done
 s2501 qa-sdet 'Report the Verdict.' src/app.ts '' '```bash\nxcodebuild test -scheme App -only-testing:AppTests/One\nbash script/checks-local.sh\n```'
@@ -1488,7 +1488,7 @@ for mode in --issue-body ''; do
     if [ "$ec" -eq 1 ] && [[ "$out" == "$neg_msg"* ]]; then ok; else bad "2490: guarded $guarded ($mode) with no failure path should fail (ec=$ec, out=$out)"; fi
   done
   for plain in src/foo.sh web/src/app/page.tsx docs/guardrails.md src/authors.ts scripts.md 'docs/a.md (the script)'; do
-    g2434 "- $plain" 'it works.' '## Phone\n- [ ] Screenshot the page at 390x844.\n'
+    g2434 "- $plain" 'it works.' '## Phone\n- [ ] Screenshot the page at 390x844.\n\nSales reviewed: Yes (fixture)\n'
     g_run $mode
     if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2490: $plain ($mode) is not guarded (ec=$ec, out=$out)"; fi
   done
@@ -1538,6 +1538,57 @@ g_run --issue-body --labels ready-for-agent
 if [ "$ec" -eq 1 ] && [[ "$out" == "$size_msg"* ]]; then ok; else bad "2434: Size: L line + ready-for-agent fails (ec=$ec, out=$out)"; fi
 bash "$lint" --issue-body --labels >/dev/null 2>&1
 if [ $? -eq 2 ]; then ok; else bad "2434: --labels with no value is a usage error"; fi
+
+# 2714. A build brief whose Allowed files names UI or wording files needs a Sales review line.
+sales_msg='brief-lint: UI/wording brief requires Sales review (add Sales reviewed: or UI-MOCKUP: PASS)'
+phone2714='## Phone\n- [ ] Screenshot the page at 390x844.\n'
+s2714() { # <allowed path> <sales line> [type/role head]
+  g2434 "- $1" 'it works.' "$phone2714\nSimulator: no\n$2\n" "${3:-}"
+}
+for f in web/src/app/page.tsx 'web/src/app/(store)/page.tsx' 'src/Widget.tsx (one label)' web/src/components/cart/ ios/App/LoginView.swift ios/App/Views/Login.swift \
+  app/src/main/ui/LoginScreen.kt app/src/main/components/Card.kt web/src/app/i18n/locales/en/translation.json 'locales/{tw,en,jp}/translation.json' \
+  web/locales/tw.json translation.json ios/App/Localizable.xcstrings app/src/main/res/values/strings.xml web/content/marketing.json; do
+  s2714 "$f" ''
+  g_run
+  if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "2714: $f without a Sales line fails (ec=$ec, out=$out)"; fi
+  g_run --issue-body --labels 'ready-for-agent,role:dev'
+  if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "2714: $f issue body without a Sales line fails (ec=$ec, out=$out)"; fi
+done
+for line in 'Sales reviewed: Yes (sales-marketing 2026-12-20)' '- **Sales reviewed:** Yes (bot:sales-agent)' 'Sales reviewed: exempt (pure logic fix, zero UI or wording change)' \
+  'UI-MOCKUP: PASS' '- `UI-MOCKUP: PASS` (issue comment)'; do
+  for f in web/src/app/page.tsx web/locales/en/translation.json; do
+    s2714 "$f" "$line"
+    g_run
+    if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2714: '$line' passes for $f (ec=$ec, out=$out)"; fi
+  done
+done
+# A line that is empty, says no, or has no reason is not a review, and neither is a fence, a to-do or PASS+TWEAKS.
+for line in 'Sales reviewed:' 'Sales reviewed: TBD' 'Sales reviewed: pending' 'Sales reviewed: No' 'Sales reviewed: exempt' 'Sales reviewed: exempt ()' 'UI-MOCKUP: PASS+TWEAKS' \
+  'UI-MOCKUP: REVISE' '- [ ] UI-MOCKUP: PASS' 'Wait for UI-MOCKUP: PASS first.' '```\nSales reviewed: Yes (x)\n```'; do
+  s2714 web/src/app/page.tsx "$line"
+  g_run
+  if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "2714: '$line' is not a Sales review (ec=$ec, out=$out)"; fi
+done
+for f in web/src/actions/store/update.ts web/src/app/api/orders/route.ts web/src/app/api/orders/ src/Button.test.tsx ios/App/ReviewService.swift app/src/main/Repo.kt package.json docs/a.md; do
+  s2714 "$f" ''
+  g_run
+  if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2714: $f needs no Sales line (ec=$ec, out=$out)"; fi
+done
+# An issue body is held to it only when ready-for-agent with role:dev or role:growth.
+s2714 web/src/app/page.tsx ''
+g_run --issue-body --labels 'role:growth,ready-for-agent'
+if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "2714: role:growth issue body fails (ec=$ec, out=$out)"; fi
+for l in 'needs-triage,role:dev' 'ready-for-agent,role:ops' ready-for-agent ''; do
+  g_run --issue-body --labels "$l"
+  if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2714: labels '$l' are not checked (ec=$ec, out=$out)"; fi
+done
+s2714 web/src/app/page.tsx '' 'Role: qa-sdet\n'
+g_run
+if [ "$ec" -eq 0 ]; then ok; else bad "2714: an exempt role is not checked (ec=$ec, out=$out)"; fi
+s2714 web/src/app/page.tsx ''
+sed -i.bak 's/^Grill approved: fixture/Grill approved: fleet-watch rework of PR #7/' "$tmp/g2434.md"
+g_run
+if [ "$ec" -eq 0 ]; then ok; else bad "2714: a canned rework is not checked (ec=$ec, out=$out)"; fi
 
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
