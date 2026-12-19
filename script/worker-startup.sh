@@ -43,7 +43,7 @@
 # with FLEET_WATCH=1 an unreadable list always refuses. A builder start whose issue's last closed PR has two FAILs exits 2 until
 # ready-for-agent is added again. --close-after-fails closes such a PR and relabels its issues needs-triage.
 # A start whose dispatch exists although a later step failed prints the dispatch id and exits 0.
-# With work_order.max_workers set in the fleet config, a hand start while that many workers are live exits 2 unless
+# At work_order.max_workers live workers (default 18, the fleet-watch.py default, #2695), a hand start exits 2 unless
 # --force-over-cap REASON is given; the override is logged to force-over-cap.log. fleet-watch (FLEET_WATCH=1) applies
 # the ceiling itself, so its starts skip this check (#1957).
 # --route-override REASON logs the reason and allows that start. --agent grok --on ENV needs ENV listed under
@@ -870,14 +870,19 @@ PY
   echo "worker-startup: force-over-cap for $1 ($2 live, max_workers $3): $4" >&2
 }
 
-# work_order.max_workers is the fleet ceiling (#1957). No key: no orca call, no check. An unreadable worker
-# list lets the start go on with a warning, since the ceiling guards cost, not correctness.
+# work_order.max_workers is the fleet ceiling (#1957). A missing or invalid key takes the fleet-watch.py default,
+# 18 or the explicit target_workers or min_active when higher (#2695); work_order null or false: no check. An
+# unreadable worker list lets the start go on with a warning, since the ceiling guards cost, not correctness.
 refuse_over_max_workers() { # <title> <force reason>
   local cfg cap live
   [ "${FLEET_WATCH:-}" != 1 ] || return 0
   cfg=$(resolve_placement_config)
   [ -f "$cfg" ] || return 0
-  cap=$(jq -r '.work_order.max_workers // empty | select(type == "number" and . >= 1) | floor' "$cfg" 2>/dev/null) || cap=
+  cap=$(jq -r 'def pos: select(type == "number" and . >= 1 and . == floor);
+    if has("work_order") and (.work_order == null or .work_order == false) then empty
+    else (.work_order | if type == "object" then . else {} end) as $w
+      | ([$w.max_workers | pos] | first) // ([18, ([$w.target_workers | pos] | first // 0), ([$w.min_active | pos] | first // 0)] | max)
+    end' "$cfg" 2>/dev/null) || cap=
   [ -n "$cap" ] || return 0
   live=$("$orca" orchestration worker-list --include-remote --terminal-state active --json --limit 100 2>/dev/null \
     | jq -er 'select(.ok == true) | [.result.workers[]? | select(.liveness == "live")] | length' 2>/dev/null) || live=

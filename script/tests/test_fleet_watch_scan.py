@@ -377,6 +377,7 @@ class IssueScanPass(unittest.TestCase):
             'repo_roots': {REPO: '/tmp/app'},
         },
         'host_caps': {'local': 4},
+        'work_order': None,  # off: these scans test other behaviour, not the 12 / 18 / 18 defaults (#2695)
     }
 
     def run_pass(

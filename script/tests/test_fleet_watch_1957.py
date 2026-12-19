@@ -75,10 +75,14 @@ class Base(unittest.TestCase):
 class Settings(unittest.TestCase):
     def test_reads_a_positive_int_and_ignores_the_rest(self):
         self.assertEqual(fw.work_order_max_workers({'work_order': {'max_workers': 8}}), 8)
-        for bad in (None, 0, -1, 'x', True):
-            self.assertIsNone(fw.work_order_max_workers({'work_order': {'max_workers': bad}}), bad)
-        self.assertIsNone(fw.work_order_max_workers({'work_order': {}}))
-        self.assertIsNone(fw.work_order_max_workers({}))
+        # #2695: a bad or missing value takes the fleet default 18, never "no ceiling"; only work_order null or false turns it off.
+        with patch.object(fw, '_WORK_ORDER_WARNED', set()), patch('sys.stderr'):
+            for bad in (None, 0, -1, 'x', True):
+                self.assertEqual(fw.work_order_max_workers({'work_order': {'max_workers': bad}}), 18, bad)
+        self.assertEqual(fw.work_order_max_workers({'work_order': {}}), 18)
+        self.assertEqual(fw.work_order_max_workers({}), 18)
+        self.assertIsNone(fw.work_order_max_workers({'work_order': None}))
+        self.assertIsNone(fw.work_order_max_workers({'work_order': False}))
 
 
 class IssueScan(Base):
@@ -88,7 +92,7 @@ class IssueScan(Base):
         self.assertEqual(starts, [])
         self.assertEqual(sum(1 for b in log if b.endswith(':max_workers')), 2, log)
         gap = [n for n in notices if str(n).startswith('fill gap:')]
-        self.assertEqual(gap, ['fill gap: 8 of 10 live, 2 ready issue(s) not started (max_workers x2), at max_workers 8'])
+        self.assertEqual(gap, ['fill gap: 8 of 8 live, 2 ready issue(s) not started (max_workers x2), at max_workers 8'])
         self.assertFalse([n for n in notices if isinstance(n, fw.Urgent)])
 
     def test_the_scan_stops_once_its_own_starts_reach_the_ceiling(self):
@@ -96,7 +100,7 @@ class IssueScan(Base):
         notices, log, starts = self.scan(config(max_workers=8, target=10), issues, live(6))
         self.assertEqual(len(starts), 2)
         self.assertEqual([b for b in log if b.startswith('issue_start=')], ['issue_start=1', 'issue_start=2'])
-        self.assertIn('fill gap: 8 of 10 live, 2 ready issue(s) not started (max_workers x2), at max_workers 8', notices)
+        self.assertIn('fill gap: 8 of 8 live, 2 ready issue(s) not started (max_workers x2), at max_workers 8', notices)
 
     def test_waiting_at_the_ceiling_never_escalates(self):
         state = {'issue_scan_backlog_sweep_at': NOW}

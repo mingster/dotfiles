@@ -1,2 +1,3 @@
 - Fleet watch: the work order defaults to a floor of 12 live workers, a fill ceiling of 18 and a fleet ceiling of 18, kept in the tracked script, the example config and the team guide, so the private config no longer has to carry them (#2695).
 - Fleet watch: a work order value that is not a positive integer is ignored with a warning, values out of order clamp down, and `"work_order": null` or `false` turns the work order off.
+- Worker startup and the coordinator tick use the same defaults: a hand start is refused at 18 live workers when the config leaves out `max_workers`, and the tick reports underfill against a target of 18.
