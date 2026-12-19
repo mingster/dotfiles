@@ -6,21 +6,29 @@
 set -u
 usage() {
   cat <<'USAGE'
-Usage: fleet-pull.sh [--fix-display] [--help]
+Usage: fleet-pull.sh [--host <name>] [--fix-display] [--help]
 Pulls the state dir and each configured repo on this host and every fleet host.
 An agent host checkout is reset hard to origin/main. There is no dry run mode.
+--host <name>  Pull only that host: a name in the config's hosts list, or local for this host. Skips the secrets push.
+               A name not in the config exits 2 and pulls nothing.
 --fix-display  Before the display check, set the four Claude display keys to the fleet value in
                ~/.claude/settings.json and every Orca profile settings.json (python3, atomic, symlinks skipped).
 USAGE
 }
 fix_display=0
-case "${1:-}" in
-  '') ;;
-  --fix-display) fix_display=1 ;;
-  -h|--help) usage; exit 0 ;;
-  *) echo "fleet-pull: unknown argument: $1" >&2; usage >&2; exit 2 ;;
-esac
-[ "$#" -le 1 ] || { echo "fleet-pull: unexpected arguments: $*" >&2; usage >&2; exit 2; }
+only_host=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --fix-display) fix_display=1; shift ;;
+    --host)
+      [ -n "${2:-}" ] || { echo 'fleet-pull: --host needs a host name' >&2; usage >&2; exit 2; }
+      [ -z "$only_host" ] || { echo 'fleet-pull: --host given twice' >&2; usage >&2; exit 2; }
+      only_host=$2; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "fleet-pull: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+pulls_local() { [ -z "$only_host" ] || [ "$only_host" = local ]; }
 here=$(cd "$(dirname "$0")" && pwd)
 state_dir=${AGENT_STATE_DIR:-$HOME/agent-state}
 command -v jq >/dev/null || { echo 'fleet-pull requires jq' >&2; exit 1; }
@@ -176,8 +184,8 @@ exit "$rc"
 '
 
 status=0
-echo "local"
-if [ -e "$state_dir/.git" ]; then
+! pulls_local || echo "local"
+if pulls_local && [ -e "$state_dir/.git" ]; then
   bash -c "$remote" _ local 0 "$fix_display" "$state_dir" || status=1
 fi
 
@@ -207,6 +215,10 @@ resolve_fleet_pull_config() {
 
 cfg=$(resolve_fleet_pull_config)
 [ -f "$cfg" ] || { echo "missing $cfg (copy fleet-pull.config.example.json)" >&2; exit 1; }
+if ! pulls_local && ! jq -e --arg h "$only_host" '(.hosts // []) | index([$h])' "$cfg" >/dev/null; then
+  echo "fleet-pull: unknown host: $only_host (not in the hosts list of $cfg)" >&2
+  exit 2
+fi
 
 repos=()
 while IFS= read -r r; do
@@ -228,7 +240,7 @@ is_agent_host() {
 
 local_agent=0
 is_agent_host local && local_agent=1
-if [ "${#repos[@]}" -gt 0 ]; then
+if pulls_local && [ "${#repos[@]}" -gt 0 ]; then
   bash -c "$remote" _ local "$local_agent" "$fix_display" "${repos[@]}" || status=1
 fi
 
@@ -237,6 +249,7 @@ fi
 remote_state='~/agent-state'
 for h in $(jq -r '(.hosts // [])[]' "$cfg"); do
   [ -n "$h" ] || continue
+  [ -z "$only_host" ] || [ "$h" = "$only_host" ] || continue
   echo "$h"
   agent_flag=0
   is_agent_host "$h" && agent_flag=1
@@ -249,6 +262,8 @@ for h in $(jq -r '(.hosts // [])[]' "$cfg"); do
     for r in "$remote_state" ${repos[@]+"${repos[@]}"}; do echo "fail $h $r (unreachable host)"; done
   fi
 done
+
+[ -z "$only_host" ] || exit "$status"
 
 # Then push the secrets folder to the same hosts (skipped when the gate at /opt/secrets-gate/secrets-gate, or $SECRETS_GATE, is not installed).
 if [ -x "$here/secrets-sync.sh" ]; then

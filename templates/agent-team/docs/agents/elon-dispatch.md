@@ -13,7 +13,7 @@
 - Keep briefs in `~/agent-state/briefs/` (private repo, synced across hosts, no sensitive-path prompt) until `worker_done`.
 - Before framing, spawning or closing a Run, read the `team.md` rule table. Use Orca, never Claude subagents, within the host caps (`.claude/model-routing.md`, Starting a worker). Waiter and wakes: `~/dotfiles/templates/agent-team/docs/agents/coordinator-operations.md`, Wake loop, and fleet-watch mail (`docs/agents/fleet-watch.md`, Wake path).
 - A security gate brief states the threat model.
-- Every worker start goes through `script/worker-startup.sh`, which pulls, checks the host and lints the brief; direct `worker-start` is not allowed (`.claude/model-routing.md`, `~/.orca/presets.json`).
+- Every worker start goes through `script/worker-startup.sh`, which pulls only the host the worker lands on (a failed pull stops the start), checks that host and lints the brief; direct `worker-start` is not allowed (`.claude/model-routing.md`, `~/.orca/presets.json`).
 - A worker asking to touch a file outside its scope gets an answer at once: decide and comment "the coordinator decision <date>" on the issue.
 - A defect spotted in review becomes its own issue, never part of the PR under review.
 - Log each user approval with `show-me-your-work`: one row naming the exact head sha it covers (ORCA-ADAPTER.md).
