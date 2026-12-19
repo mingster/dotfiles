@@ -54,8 +54,47 @@ Run all six checks on each key screen:
 4. **Role job-to-be-done and flow friction.** Name the active persona (for example customer, counter, kitchen, admin) and the decision they make here. Every fact that decision needs is on screen, and no step is redundant.
 5. **Sellable-screenshot test.** The live screenshot could go on the marketing page as is. Anything you would crop or hide is a defect.
 6. **Settings-to-behavior and promise-to-product.** Customer-facing behavior matches what the settings copy says and what the public marketing pages promise.
+7. **Visual Restraint rubric (Sales Desk taste bar).** At most one primary brand accent color appears on screen, semantic tones stay muted, surfaces stay calm with hairline borders, and decorative rainbow accents are absent.
 
-The audit is complete when the walk report lists, for every key screen, the locale, the viewport, the path of the opened PNG, and a pass or a defect for each of the six checks.
+The audit is complete when the walk report lists, for every key screen, the locale, the viewport, the path of the opened PNG, and a pass or a defect for each of the seven checks.
+
+## Four-Layer Interactive Walk (Mandatory)
+
+Static screenshots of pre-seeded demo data miss onboarding friction, broken inputs, silent locked fields, inconsistent save patterns, and visual clutter. Every UI walk (including `ui-walk-mobile` and Sales Desk reviews) runs all four layers below in addition to per-step checks and the Product-Eyes visual audit.
+
+### Layer 1: Day-Zero Fresh Store or Entity Journey
+
+Never rely solely on pre-seeded demo data or existing demo stores.
+
+1. Create a fresh store or entity from scratch (with a QA prefix) and complete the onboarding wizard end to end.
+2. Tap external or preview links during setup, then switch back to the app or tab and confirm wizard and form state survive intact.
+3. Inspect initial setup progress and smart pre-filled defaults so a new merchant or user does not face an empty or confusing blank slate.
+4. Tap every next-step CTA on the post-onboarding screen and confirm each routes to the promised in-app step. Flag any unexpected WebView or browser escape or blank-slate friction as P1.
+5. Delete or void every QA entity created during this layer during lane cleanup.
+
+### Layer 2: Interactive Form Fuzzing and Locked-Field Reason
+
+On every modal, sheet, and settings form walked, interact with every visible control instead of reading the form passively.
+
+1. Clear and type new values into editable text and numeric inputs, toggle switches on and off, submit or save, and reload the screen to confirm every change persists.
+2. Inspect every `disabled` or `readOnly` field and confirm all three requirements hold: unmistakable grayed-out visual styling, a disabled pointer cursor (`cursor-not-allowed` on web, or clear native disabled appearance on mobile), and an inline explanation stating why the field is locked.
+3. Grade any silent non-editable field (missing visual cue, missing disabled cursor on web, or missing inline lock reason) as an immediate P1 defect.
+
+### Layer 3: Cross-Screen Consistency and Visual Restraint Rubric
+
+1. **Unified save model across sibling settings.** Walk sibling settings screens and confirm they use one consistent save model (never mix autosave on one sibling settings screen with an explicit Save button on another). Flag a mixed save model as a defect.
+2. **Visual Restraint taste rubric for Sales Desk reviews.** Judge every walked screen and mockup against four restraint checks: at most one primary brand accent color, muted semantic tones for badges and status states, calm hairline surfaces without heavy boxes, and zero rainbow or multi-color decorative accents.
+
+### Layer 4: Action-Sequence Screenshots
+
+Static screen captures alone do not prove interactive transitions. When submitting walk evidence for Sales Desk review, attach an action sequence alongside static captures for each interactive journey walked:
+
+1. **Before-tap:** the initial state before triggering the action, external link, or edit.
+2. **After-tap:** the immediate transition, modal, sheet, or preview destination.
+3. **After-app-return:** the screen immediately after returning from an external link, browser tab, or switched app, proving state survived.
+4. **After-edit:** the screen after clearing and typing into inputs, toggling switches, saving, and reloading, proving persistence and locked-field reasons.
+
+Open every PNG in the sequence with an image viewing tool and list each screenshot path in the walk report.
 
 ## Multi-locale Visual & Layout Pass
 
@@ -158,7 +197,7 @@ Key design decisions:
 
 Repeat until every defect in scope is closed or explicitly deferred.
 
-1. **Spot.** Save a full-resolution screenshot, the exact URL, the viewport or device, the console or network evidence, and the shortest repro.
+1. **Spot.** Save full-resolution static and Layer 4 action-sequence screenshots (before-tap, after-tap, after-app-return, and after-edit), the exact URL or screen, the viewport or device, the console or network evidence, and the shortest repro. Attach the action-sequence screenshots alongside static captures when submitting to Sales Desk.
 2. **Grade.** Use the project's severity rubric. P0 or P1 blocks release. P2 is fixed before go-live. P3 waits on the polish backlog.
 3. **Deduplicate and file one issue per fix batch.** Search open issues first. Comment fresh evidence on an existing issue that already covers the defect. Otherwise group defects that one code change can close, file one issue per batch, and label it:
    - `ready-for-agent`: the correct result is clear. This covers concrete UX, copy, locale, layout, duplicate-CTA, and missing-field defects.
