@@ -586,7 +586,7 @@ check 'LOW_DISK says the interval is 1 day' has 'LOW_DISK free_gb=69 threshold_g
 check 'LOW_DISK does not report that part not due' not_has 'npm: not due'
 check 'and the stamps advance after the cleanup' fresh_stamp
 setup; age_hours 23; low
-check 'LOW_DISK skips a part whose stamp is 23 hours old' not_has 'cache clean --force'
+check 'LOW_DISK skips a part whose stamp is 23 hours old' test ! -s "$tmp/npm.log"
 check 'LOW_DISK reports that part not due' has 'npm: not due'
 setup; age_stamp 2; clean
 check 'a healthy disk still waits 7 days: a 2 day old stamp is not due' has 'npm: not due'
