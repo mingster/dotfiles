@@ -1,0 +1,1 @@
+agent-team: add autonomous backlog hygiene and supply check rule to `elon-dispatch.md` so the coordinator proactively closes resolved or duplicate issues, fixes canonical triage labels, keeps multi-slice epics on `tracking`, and files newly unblocked child tickets without waiting for an owner prompt.

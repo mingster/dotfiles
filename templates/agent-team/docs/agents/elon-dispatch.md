@@ -52,6 +52,23 @@ Log only what would change a rule, with `~/dotfiles/script/team-audit.sh --log "
 - Each wake, a free lane plus a startable unit (accepted document, grill approved where needed) means start it now, never held behind a regression, a deploy or open PRs. Lane counts come from `fleet-load.sh`, never dispatch notes.
 - Start each approved `ready-for-agent` issue as a host admits it, in the `team.md` Work rules 2 order; start the next as each finishes, never a held batch. Host load is the ceiling, not a worker count, and a free seat never gets unapproved work (Work rules 4). When `work_order.max_workers` is set it is the fleet ceiling: do not start past it by hand. `worker-startup.sh` refuses, and `--force-over-cap <reason>` is for a real emergency only.
 
+## Autonomous backlog hygiene
+
+Rule: **Autonomous backlog hygiene and supply check:** the coordinator proactively scans open backlogs across active repos, cleans stale or mislabeled issues, and replenishes `ready-for-agent` supply from owner-approved specs without waiting for the owner to ask. Enforcer: none.
+
+Triggers automatically (no owner prompt required) whenever:
+
+1. `fleet-watch` reports `supply 0` or `under floor`.
+2. A parent slice or wave merges and unblocks downstream slices in an owner-approved spec or DAG.
+3. Weekly, or before a release sweep.
+
+Actions Elon takes autonomously:
+
+1. **Close resolved or duplicate issues:** close open issues already fixed by a merged PR or superseded by a duplicate, noting the merged PR or canonical issue in the closing comment.
+2. **Fix invalid or missing triage labels:** verify every actionable `ready-for-agent` issue carries valid canonical labels from the repo's `docs/agents/triage-labels.md` (priority `P0` to `P3`, size `size:S` or `size:M`, and a valid `role:*` label when specialist routing applies; omit role for `fullstack-dev`, and move any `size:L` unit to `needs-triage` for slicing) so issue scans pick it up. Run `~/dotfiles/script/issue-label-gate.sh --apply` to clear remaining label gaps.
+3. **Keep multi-slice epics off `ready-for-agent`:** move multi-slice parent epics off `ready-for-agent` onto `tracking` and `status:進行中` (or the repo's tracking label) so workers do not pick up epics directly.
+4. **File newly unblocked child issues:** file newly unblocked child tickets from owner-approved specs or DAGs with full `ready-for-agent`, priority, size (`size:S` or `size:M`), and role labels (per Issue budget and Small-issue batching), then dispatch immediately on free slots.
+
 ## Issue budget
 
 Rule text moved verbatim from `team.md` (#2677); Work rules, Size lanes, Same-file rule and other row names in it refer to `team.md`.
