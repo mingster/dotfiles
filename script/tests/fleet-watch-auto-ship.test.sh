@@ -46,6 +46,7 @@ CONFIG = {
     'issue_scan': {'enabled': True, 'repos': [REPO], 'run': 'r', 'from_terminal': 't', 'host': 'local',
                    'agent': 'cursor', 'model': 'm', 'repo_roots': {REPO: '/tmp/app'}},
     'host_caps': {'local': 4},
+    'work_order': None,  # off: auto ship, not the 12 / 18 / 18 defaults (#2695)
 }
 
 
