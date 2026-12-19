@@ -1,4 +1,5 @@
 """Remote launch boundary: execute preflight in a disposable target environment."""
+import fcntl
 import json
 import os
 import shutil
@@ -198,6 +199,36 @@ else: sys.exit(99)
         result = self.launch(agent='antigravity')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any(not l.startswith('git ') for l in (self.home / 'order').read_text().splitlines()))
+
+    def locked_dotfiles(self):
+        (self.bin / 'agy').write_text('#!/bin/sh\nexit 0\n')
+        (self.bin / 'git').write_text('#!/bin/sh\necho "$@" >> "$HOME/git-calls"\ncase "$*" in *show-current) echo main ;; esac\n')
+        for name in ('agy', 'git'):
+            (self.bin / name).chmod(0o700)
+        (self.bin / 'python3').symlink_to(sys.executable)
+        (self.home / 'dotfiles/.git').mkdir(parents=True)
+        return self.home / 'dotfiles/.git/fleet-pull.lock'
+
+    def test_a_busy_pull_lock_exits_4_without_a_pull_or_dispatch(self):
+        # 2702: another start is pulling this checkout. Exit 4 makes fleet-watch try again instead of parking the issue.
+        lock = self.locked_dotfiles()
+        (self.bin / 'date').write_text('#!/bin/sh\necho 0\n')  # the shared wait is already over
+        (self.bin / 'date').chmod(0o700)
+        with open(lock, 'w') as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            result = self.launch()
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertIn('pull lock busy', result.stderr)
+        self.assertNotIn(' pull ', (self.home / 'git-calls').read_text())
+        calls = [json.loads(line)[:2] for line in self.log.read_text().splitlines()]
+        self.assertEqual(calls[-1], ['terminal', 'close'])
+
+    def test_a_free_pull_lock_pulls_and_dispatches(self):
+        self.locked_dotfiles()
+        (self.bin / 'date').symlink_to('/bin/date')
+        result = self.launch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(' pull ', (self.home / 'git-calls').read_text())
 
     def test_tilde_remote_repo_expands_to_the_remote_home(self):
         (self.bin / 'agy').write_text('#!/bin/sh\nexit 0\n')

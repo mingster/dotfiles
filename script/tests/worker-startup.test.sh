@@ -2217,5 +2217,42 @@ host_pull
 [ "$scope_ec" != 0 ] && [ "$(tr '\n' ' ' <"$tmp/scope-ssh.log")" = "host-a host-b " ] && ok \
   || bad "2704: no --host still pulls every host ($scope_ec) $(cat "$tmp/scope-pull.out")"
 
+# #2702: one start at a time pulls a checkout. A held lock refuses with 4 (try again next pass) and pulls nothing.
+set +e
+lock_pull() { PATH="$bin:$PATH" FLEET_PULL_CONFIG="$tmp/fleet.json" bash "$script" --host-check; }
+origin_commit "$clean_bare"
+lock_before=$(git -C "$clean" rev-parse HEAD)
+"$python3_real" -c '
+import fcntl, sys, time
+fh = open(sys.argv[1], "w")
+fcntl.flock(fh, fcntl.LOCK_EX)
+open(sys.argv[2], "w").close()
+time.sleep(60)
+' "$clean/.git/fleet-pull.lock" "$tmp/lock-held" &
+lock_holder=$!
+for _ in $(seq 1 100); do [ -e "$tmp/lock-held" ] && break; sleep 0.1; done
+FLEET_PULL_LOCK_WAIT_SEC=1 lock_pull >"$tmp/lock.out" 2>&1
+lock_ec=$?
+[ "$lock_ec" = 4 ] && grep -q 'pull lock busy' "$tmp/lock.out" && [ "$(git -C "$clean" rev-parse HEAD)" = "$lock_before" ] && ok \
+  || bad "2702: a held pull lock exits 4 and pulls nothing ($lock_ec) $(cat "$tmp/lock.out")"
+# A start that waits gets the lock once the holder dies, though the lock file stays: nothing to clean up.
+lock_pull >"$tmp/lock2.out" 2>&1 &
+lock_waiter=$!
+sleep 1
+kill -9 "$lock_holder"
+wait "$lock_holder" 2>/dev/null
+wait "$lock_waiter"
+lock_ec=$?
+[ "$lock_ec" = 0 ] && [ "$(git -C "$clean" rev-parse HEAD)" = "$(git --git-dir="$clean_bare" rev-parse refs/heads/main)" ] && ok \
+  || bad "2702: a dead holder frees the pull lock ($lock_ec) $(cat "$tmp/lock2.out")"
+# Three starts at the same time all pull the same checkout without a git lock error.
+origin_commit "$clean_bare"
+lock_pids=()
+for n in 1 2 3; do lock_pull >"$tmp/lock-par$n.out" 2>&1 & lock_pids+=($!); done
+lock_ec=0
+for n in "${lock_pids[@]}"; do wait "$n" || lock_ec=1; done
+[ "$lock_ec" = 0 ] && [ "$(git -C "$clean" rev-parse HEAD)" = "$(git --git-dir="$clean_bare" rev-parse refs/heads/main)" ] && ok \
+  || bad "2702: three overlapping pulls all succeed $(cat "$tmp"/lock-par?.out)"
+
 echo "worker-startup: $pass passed, $fail failed"
 [ "$fail" = 0 ]
