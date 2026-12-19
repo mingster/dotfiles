@@ -21,11 +21,24 @@ Which role owns each SDLC stage and recurring job, which Matt Pocock or team ski
 | Merge conflicts | `fullstack-dev` | `resolving-merge-conflicts` | Used when rebasing or merging `origin/main` into a worker branch. |
 | Babysit and ship | `fleet-watch.py` 5 minute pass | `script/ship.sh` | One babysit pass per open PR starts one verifier when head-checks passed, the head has a cold `Review: PASS` (or the repo has no online review runner) and no Verdict. The existing fix worker still runs for a failing head. A Shipping run (`ship.sh`) still checks `git patch-id` against the Verdict head, squash merges, and reads back as `MERGED` when a passing Verdict already matches. |
 | Architecture review and prototyping | `architect-pm` | `improve-codebase-architecture`, `codebase-design`, `prototype` | Loaded on demand; competing prototypes (Exhaust the Design Space) require the coordinator's approval. |
+| Weekly architecture and performance hot spot scan | `architect-pm`, dispatched by the coordinator | `improve-codebase-architecture`, `thermo-nuclear-code-quality-review`, `benchmark-checklist`, `typescript-best-practices`, `principle-encode-lessons-in-structure` | Runs weekly alongside `team-audit`. See Weekly hot spot scan below. |
 | Retro | The coordinator / `architect-pm` | `retro` | Runs on about one session in five (failures first) and after a task fails both rework rounds. |
 | Session handoff and startup | Worker at budget or the coordinator at session start | `handoff`, `recall`, `ketchup` | Workers at 80% context or 120 turns write a `handoff` artifact; the coordinator runs `recall` then `ketchup` at session start. |
 | Deploy and swarm live lanes | `release-manager`, `qa-sdet` | `deploy`, `swarm` | Staging deploys daily at 19:00 Taiwan time, followed immediately by the pstack `swarm` live lanes and full regression; page-by-page review runs weekly; production deploys after the Playground regression while production holds only test data, and on the owner's go once a real store is live. |
 | Worktree cleanup | The coordinator / host schedule | pstack `worktree-cleanup` (`script/wrap-up.sh`) | Scheduled twice a day at 10:00 and 22:00 on each Orca host (`--daily`) and run after merges to clear finished worktrees, branches, terminals and temp files. |
 | Team audit and weekly update | Orca schedule / `architect-pm` | `team-audit` (`script/team-audit.sh`, `script/team-audit-metrics.ts`), `script/weekly-update.sh` | Orca runs the audit script and five metrics weekly for one line; `architect-pm` runs the full `/team-audit` skill on the user's word; `weekly-update.sh` opens three upstream update PRs that merge on green checks and a Verdict. |
+
+## Weekly hot spot scan
+
+Once a week, alongside the `team-audit` run, the coordinator dispatches `architect-pm` to look for recurring bad patterns, giant file growth and performance hot spots. These skills carry `disable-model-invocation`, so the worker spec names each path with "read the file and follow it":
+
+* `~/.agents/skills/improve-codebase-architecture/SKILL.md`: structure and module depth.
+* `~/.agents/skills/thermo-nuclear-code-quality-review/SKILL.md`: maintainability, giant files and tangled branching.
+* `~/.agents/skills/benchmark-checklist/SKILL.md`: before trusting or reporting a performance number.
+* `~/.agents/skills/typescript-best-practices/SKILL.md`: for TypeScript projects only.
+* `~/.agents/skills/principle-encode-lessons-in-structure/SKILL.md`: turn a pattern seen twice into a `check-*.ts` or `check-*.sh` guard.
+
+The scan reports and files issues. Fixes and new guards go through the normal issue, PR and Verdict path.
 
 ## Pre-build grill gate (user rule 2026-11-06)
 
