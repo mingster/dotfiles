@@ -1,4 +1,4 @@
-"""#2454: raise min_active default to 6, stop issue_scan at target_workers, emit under-floor notice."""
+"""#2454: stop issue_scan at target_workers, emit under-floor notice. #2695: fleet defaults 12 / 18 / 18."""
 import importlib.util
 import unittest
 from pathlib import Path
@@ -41,24 +41,27 @@ def config(**extra):
 
 
 class WorkOrderSettingsDefault(unittest.TestCase):
-    def test_min_active_default_is_6(self):
-        cfg = {'work_order': {}}
-        result = fw.work_order_settings(cfg)
-        self.assertIsNotNone(result)
-        self.assertEqual(result[0], 6)
+    """Fleet defaults live in fleet-watch.py, not the private config (#2695, owner 2026-12-19)."""
 
-    def test_target_workers_default_is_8(self):
-        cfg = {'work_order': {}}
-        result = fw.work_order_settings(cfg)
-        self.assertEqual(result[1], 8)
+    def test_min_active_default_is_12(self):
+        self.assertEqual(fw.work_order_settings({'work_order': {}})[0], 12)
+
+    def test_target_workers_default_is_18(self):
+        self.assertEqual(fw.work_order_settings({'work_order': {}})[1], 18)
 
     def test_explicit_min_active_overrides_default(self):
-        cfg = {'work_order': {'min_active': 3}}
-        result = fw.work_order_settings(cfg)
-        self.assertEqual(result[0], 3)
+        self.assertEqual(fw.work_order_settings({'work_order': {'min_active': 3}}), (3, 18))
 
-    def test_no_work_order_block_returns_none(self):
-        self.assertIsNone(fw.work_order_settings({}))
+    def test_no_work_order_block_takes_the_fleet_defaults(self):
+        self.assertEqual(fw.work_order_settings({}), (12, 18))
+        self.assertEqual(fw.work_order_max_workers({}), 18)
+
+    def test_null_or_false_block_turns_the_work_order_off(self):
+        for off in (None, False):
+            cfg = {'work_order': off}
+            self.assertIsNone(fw.work_order_settings(cfg), off)
+            self.assertIsNone(fw.work_order_max_workers(cfg), off)
+            self.assertFalse(fw.at_max_workers(cfg, live(50)), off)
 
 
 class UnderFloorNoticeDirect(unittest.TestCase):
@@ -155,9 +158,8 @@ class IssueScanTargetWorkersCeiling(Base):
         self.assertEqual(len(starts), 0)
 
     def test_no_target_workers_uses_host_cap(self):
-        # Without max_workers configured, issue_scan fills to host cap (old behavior)
+        # No work_order block: the default target 18 is above the host cap, so the host cap stops the fill
         cfg = config(host_caps={'local': 5})
-        # No work_order block: fills until host cap
         issues = {APP: [ready(n) for n in range(1, 10)]}
         notices, log, starts = self.scan(cfg, {}, issues, workers=live(0))
         self.assertEqual(len(starts), 5)  # fills to host cap
@@ -210,8 +212,15 @@ class UnderFloorNotice(unittest.TestCase):
         floor = [n for n in notices if str(n).startswith('under floor:')]
         self.assertEqual(floor, [])
 
-    def test_under_floor_not_emitted_without_work_order(self):
-        cfg = config()  # no work_order block
+    def test_under_floor_uses_default_12_without_work_order(self):
+        cfg = config()  # no work_order block: the fleet defaults apply (#2695)
+        issues = {APP: [ready(1)]}
+        notices, _log, _starts = self.scan(cfg, {}, issues, workers=live(0))
+        floor = [n for n in notices if str(n).startswith('under floor:')]
+        self.assertEqual(floor, ['under floor: 1 of 12 active (min_active)'])
+
+    def test_under_floor_not_emitted_with_work_order_off(self):
+        cfg = config(work_order=None)
         issues = {APP: [ready(1)]}
         notices, _log, _starts = self.scan(cfg, {}, issues, workers=live(0))
         floor = [n for n in notices if str(n).startswith('under floor:')]

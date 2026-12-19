@@ -7610,7 +7610,7 @@ def start_fail_pm(config, repo, pr_row, workers, start_worker, pick_fn=None, can
 
 
 def work_order_supply_line(config, now, workers, supply, host=None, admission=None, waiting=()):
-    """`work order: N live, supply S[, host load L cap C]`, S the ready-for-agent issues this pass could start, or None without a work_order block.
+    """`work order: N live, supply S[, host load L cap C]`, S the ready-for-agent issues this pass could start, or None when work_order is null or false.
 
     There is no fleet-wide count limit (#1757): starts follow each host's load and cap, so the line shows those, not N of T."""
     if work_order_settings(config, now) is None:
@@ -7643,38 +7643,73 @@ def fetch_ref_state(repo, number, run=subprocess.run):
     return state if state in ('OPEN', 'CLOSED') else None
 
 
+# Fleet floor, fill ceiling and fleet ceiling when the config leaves a key out (owner 2026-12-19, #2695).
+WORK_ORDER_DEFAULTS = {'min_active': 12, 'target_workers': 18, 'max_workers': 18}
+_WORK_ORDER_WARNED = set()
+
+
+def _work_order_warn(message):
+    """Print a work_order config fault to stderr once per process, since the limits are read many times a pass."""
+    if message not in _WORK_ORDER_WARNED:
+        _WORK_ORDER_WARNED.add(message)
+        print('fleet-watch: work_order: ' + message, file=sys.stderr)
+
+
+def work_order_limits(config):
+    """(min_active, target_workers, max_workers), or None when the config sets `work_order` to null or false (#2695).
+
+    A missing block or key takes WORK_ORDER_DEFAULTS, kept between the explicit neighbours so a default never
+    raises a ceiling the config set. A value that is not a positive integer is ignored with a warning. Explicit
+    values out of order (min_active over target_workers, target_workers over max_workers) clamp down."""
+    if not isinstance(config, dict):
+        config = {}
+    block = config.get('work_order', {})
+    if block is None or block is False:
+        return None
+    if not isinstance(block, dict):
+        _work_order_warn('block is not an object; using defaults')
+        block = {}
+    given = {}
+    for key in WORK_ORDER_DEFAULTS:
+        if key not in block:
+            continue
+        raw = block[key]
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+            _work_order_warn('%s=%r is not a positive integer; ignored' % (key, raw))
+            continue
+        given[key] = raw
+    high = given.get('max_workers') or max(WORK_ORDER_DEFAULTS['max_workers'], given.get('target_workers', 0), given.get('min_active', 0))
+    target = given.get('target_workers') or min(max(WORK_ORDER_DEFAULTS['target_workers'], given.get('min_active', 0)), high)
+    if target > high:
+        _work_order_warn('target_workers %d is over max_workers %d; using %d' % (target, high, high))
+        target = high
+    floor = given.get('min_active') or min(WORK_ORDER_DEFAULTS['min_active'], target)
+    if floor > target:
+        _work_order_warn('min_active %d is over target_workers %d; using %d' % (floor, target, target))
+        floor = target
+    return floor, target, high
+
+
 def work_order_settings(config, now=None):
-    """(min_active, target_workers) from the work_order block, or None when it is not configured (#1281).
+    """(min_active, target_workers) from work_order_limits, or None when work_order is null or false (#1281, #2695).
 
     Given `now`, keep_target_until_go_live raises min_active to target_workers before go_live_date (#1655)."""
-    block = config.get('work_order') if isinstance(config, dict) else None
-    if not isinstance(block, dict):
+    limits = work_order_limits(config)
+    if limits is None:
         return None
-    out = []
-    for key, default in (('min_active', 6), ('target_workers', 8)):
-        try:
-            out.append(int(block.get(key, default)))
-        except (TypeError, ValueError):
-            out.append(default)
+    floor, target, _high = limits
     if now is not None and work_order_keeps_target(config, now):
-        out[0] = out[1]
-    return tuple(out)
+        floor = target
+    return floor, target
 
 
 MAX_WORKERS_REASON = 'max_workers'
 
 
 def work_order_max_workers(config):
-    """work_order.max_workers, the fleet wide ceiling on live workers, or None when unset (#1957, owner 2026-11-26)."""
-    block = config.get('work_order') if isinstance(config, dict) else None
-    raw = block.get('max_workers') if isinstance(block, dict) else None
-    if raw is None or isinstance(raw, bool):
-        return None
-    try:
-        value = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return value if value > 0 else None
+    """The fleet wide ceiling on live workers from work_order_limits, or None when work_order is null or false (#1957, #2695)."""
+    limits = work_order_limits(config)
+    return None if limits is None else limits[2]
 
 
 def fleet_live_count(workers):
@@ -7683,7 +7718,7 @@ def fleet_live_count(workers):
 
 
 def at_max_workers(config, workers, slack=0):
-    """True when work_order.max_workers is set and the fleet holds that many live workers (plus `slack`)."""
+    """True when the fleet holds work_order.max_workers live workers (plus `slack`); never with work_order null or false."""
     cap = work_order_max_workers(config)
     return cap is not None and fleet_live_count(workers) >= cap + slack
 
