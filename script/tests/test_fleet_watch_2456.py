@@ -212,3 +212,74 @@ class UnderFloorWorkExistedBits(unittest.TestCase):
         self.assertEqual(before, 'under floor: 7 of 8 active (min_active)')
         after = dict(cfg, go_live_date='2000-01-01')
         self.assertIsNone(fw.under_floor_notice(after, live(7), ['issue_scan_deadline_ready'], [], now=NOW))
+
+
+class WorkOrderLimitsValidation(unittest.TestCase):
+    """Invalid or out of order work_order values never crash and never raise an explicit ceiling (#2695)."""
+
+    def setUp(self):
+        warned = patch.object(fw, '_WORK_ORDER_WARNED', set())
+        warned.start()
+        self.addCleanup(warned.stop)
+
+    def limits(self, block):
+        with patch('sys.stderr') as err:
+            result = fw.work_order_limits({'work_order': block})
+        return result, ''.join(str(c.args[0]) for c in err.write.call_args_list)
+
+    def test_non_positive_or_non_integer_values_are_ignored_with_a_warning(self):
+        for bad in (0, -3, 7.5, '9', True, [], None):
+            for key in ('min_active', 'target_workers', 'max_workers'):
+                with self.subTest(key=key, bad=bad):
+                    fw._WORK_ORDER_WARNED.clear()
+                    result, err = self.limits({key: bad})
+                    self.assertEqual(result, (12, 18, 18))
+                    self.assertIn('%s=%r is not a positive integer' % (key, bad), err)
+
+    def test_min_active_over_target_workers_clamps_down(self):
+        result, err = self.limits({'min_active': 20, 'target_workers': 10, 'max_workers': 30})
+        self.assertEqual(result, (10, 10, 30))
+        self.assertIn('min_active 20 is over target_workers 10', err)
+
+    def test_target_workers_over_max_workers_clamps_down(self):
+        result, err = self.limits({'min_active': 4, 'target_workers': 20, 'max_workers': 10})
+        self.assertEqual(result, (4, 10, 10))
+        self.assertIn('target_workers 20 is over max_workers 10', err)
+
+    def test_a_default_never_raises_an_explicit_ceiling(self):
+        self.assertEqual(self.limits({'max_workers': 3})[0], (3, 3, 3))
+        self.assertEqual(self.limits({'target_workers': 8})[0], (8, 8, 18))
+        self.assertEqual(self.limits({'min_active': 2, 'max_workers': 5})[0], (2, 5, 5))
+
+    def test_explicit_values_above_the_defaults_lift_the_missing_ones(self):
+        self.assertEqual(self.limits({'target_workers': 24})[0], (12, 24, 24))
+        self.assertEqual(self.limits({'min_active': 20})[0], (20, 20, 20))
+
+    def test_a_block_that_is_not_an_object_takes_the_defaults(self):
+        result, err = self.limits('many')
+        self.assertEqual(result, (12, 18, 18))
+        self.assertIn('block is not an object', err)
+
+    def test_a_fault_warns_once_per_process(self):
+        with patch('sys.stderr') as err:
+            for _ in range(3):
+                fw.work_order_limits({'work_order': {'max_workers': 0}})
+        self.assertEqual(sum('max_workers=0' in str(c.args[0]) for c in err.write.call_args_list), 1)
+
+
+class DefaultsWithoutWorkOrderBlock(unittest.TestCase):
+    """A private config with no work_order block fills to 18 and stops at the 18 ceiling (#2695)."""
+
+    setUp = BabysitStartsCountTowardTargetCeiling.setUp
+    scan = BabysitStartsCountTowardTargetCeiling.scan
+
+    def test_no_block_fills_to_target_18(self):
+        cfg = config(host_caps={'local': 40})
+        _notices, log, starts = self.scan(cfg, {APP: [ready(n) for n in range(1, 10)]}, live(15))
+        self.assertEqual(len(starts), 3, log)
+
+    def test_no_block_starts_nothing_at_max_18(self):
+        cfg = config(host_caps={'local': 40})
+        _notices, log, starts = self.scan(cfg, {APP: [ready(n) for n in range(1, 5)]}, live(18))
+        self.assertEqual(starts, [])
+        self.assertTrue([b for b in log if b.endswith(':max_workers')], log)

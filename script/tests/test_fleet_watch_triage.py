@@ -243,8 +243,11 @@ class WorkOrderLine(unittest.TestCase):
         text = self.notices([], workers=TriageWorker.live(self, 10))
         self.assertRegex(text, r'work order: 10 live \(10 working, 0 waiting on coordinator\), supply 0, \S+ load \d+\.\d\d cap 4')
 
-    def test_missing_work_order_prints_no_line(self):
-        self.assertNotIn('work order:', self.notices([], order=None))
+    def test_work_order_off_prints_no_line(self):
+        self.assertNotIn('work order:', self.notices([], order=None))  # scan_config sets work_order null
+
+    def test_empty_work_order_block_takes_the_defaults_and_prints_the_line(self):
+        self.assertIn('work order: 0 live', self.notices([], order={}))  # 12 / 18 / 18 defaults (#2695)
 
 
 class CoordinatorHandle(unittest.TestCase):

@@ -80,6 +80,7 @@ def receipt_fail_pr(number, head):
 
 class RedCheckLadder(unittest.TestCase):
     CONFIG = {
+        'work_order': None,  # off: the red check ladder, not the 12 / 18 / 18 defaults (#2695)
         'pr_watch': {'repos': [REPO], 'workflows': ['Checks', 'Review']},
         'issue_scan': {
             'enabled': True,

@@ -5,7 +5,7 @@ print one numbered ACTION list or `OK nothing to do`. Read only: it starts, rele
 Usage: elon-tick.sh --run <run_id> [--config <fleet-watch json>] [--state <fleet-watch state json>]
 
 Config is the private fleet-watch config (FLEET_WATCH_CONFIG, default ~/.claude/state/fleet-watch-elon.json):
-repos from pr_watch.repos, checkouts from repo_roots, target_workers from work_order. State defaults to
+repos from pr_watch.repos, checkouts from repo_roots, target_workers from work_order (fleet-watch.py default 18). State defaults to
 FLEET_WATCH_STATE, else ~/.local/state/agent-team/fleet-watch.state.json (as install-fleet-automations.sh). GitHub: one `gh pr list` and one `gh issue list` per
 repo, plus one `gh pr view` per PR with no live owner. A check whose input cannot be read prints a NOT CHECKED action, never OK.
 """
@@ -684,9 +684,14 @@ def check_supply(snap):
 
     The tick works out no reason itself: fleet-watch writes issue_scan_skips and issue_scan_stop, this only reads them.
     A seat with no ready issue is not a start problem: it points to idle_seats_mean_grill (#2212)."""
-    target = (snap['config'].get('work_order') or {}).get('target_workers')
     if isinstance(snap['workers'], Unreadable):
         return not_checked('W3', snap['workers'])
+    try:
+        fw = fleet_watch()
+    except Unreadable as e:
+        return not_checked('W3', e)
+    order = fw.work_order_settings(snap['config'])  # the 12 / 18 defaults when the block is missing (#2695)
+    target = order[1] if order else None
     listed = sum(1 for w in snap['workers'] if '_unreadable_host' not in w and worker_live(w))
     real = snap.get('real_live')
     live = listed if real is None else real
@@ -697,10 +702,6 @@ def check_supply(snap):
         return not_checked('W3', snap['tasks'])
     if isinstance(snap['state'], Unreadable):
         return not_checked('W3', snap['state'])
-    try:
-        fw = fleet_watch()
-    except Unreadable as e:
-        return not_checked('W3', e)
     for repo, entry in snap['repos'].items():
         if isinstance(entry['issues'], Unreadable):
             return not_checked('W3', entry['issues'])

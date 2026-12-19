@@ -410,6 +410,15 @@ tick
 [[ $out == *'target (Orca lists 2); every ready-for-agent issue has a live worker'* ]] || fail 'W3 all ready issues live'
 [[ $out != *'idle_seats_mean_grill'* ]] || fail 'W3 must not claim no ready issue exists'
 
+# #2695: no work_order block in the private config: W3 counts against the fleet-watch.py default target 18.
+reset; sed -i.bak 's/,"work_order":{"target_workers":1}//' "$FX/config.json"; ready_issues
+expect 'W3 default target 18 without a work_order block' '[W3] underfill: 1 live of 18 target'
+# work_order null turns the target off: no W3 line.
+reset; sed -i.bak 's/"work_order":{"target_workers":1}/"work_order":null/' "$FX/config.json"; ready_issues
+tick
+[[ $out != *'[W3]'* ]] || fail 'W3 work_order null prints no underfill'
+tests=$((tests + 1))
+
 # A fleet-watch with no recent pass has no fresh record: NOT CHECKED, and no reason line.
 under; ready_issues; fw_end 3600
 set_fw_state issue_scan_skips "{\"o/proj\": {\"44\": {\"reason\": \"zz_recorded_by_fleet_watch\", \"at\": $now}}}"

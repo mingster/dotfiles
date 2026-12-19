@@ -171,6 +171,7 @@ def scan_config(root):
         },
         'host_caps': {'local': 4},
         'config_mtime': 1,
+        'work_order': None,  # off: these scans test other behaviour, not the 12 / 18 / 18 defaults (#2695)
     }
 
 

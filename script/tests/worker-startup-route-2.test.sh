@@ -251,6 +251,10 @@ case " \$* " in
     printf '%s\n' '{"ok":true,"result":{"tasks":[{"id":"task_a","status":"dispatched","task_title":"#1745|fullstack-dev|bundle","spec":"Refs acme/app#1745\nIssues: #1745 #1746\n"},{"id":"task_old","status":"ready","task_title":"#1800|fullstack-dev"}]}}'
     exit 0 ;;
   *" orchestration worker-list "*)
+    if [ -n "\${DUP_LIVE_N:-}" ]; then
+      jq -cn --argjson n "\$DUP_LIVE_N" '{ok:true,result:{workers:[range(\$n)|{dispatchId:"ctx_n\(.)",state:"ready",liveness:"live",terminalState:"active"}]}}'
+      exit 0
+    fi
     if [ -n "\${DUP_HAND:-}" ]; then
       printf '%s\n' '{"ok":true,"result":{"workers":[{"dispatchId":"ctx_hand1","taskId":"task_h1","state":"ready","liveness":"live","terminalState":"active","workspace":"ws_1::/workspaces/app/hand"},{"dispatchId":"ctx_hand2","taskId":"task_h2","state":"ready","liveness":"live","terminalState":"active","workspace":"ws_2::/workspaces/app/b1820"}]}}'
       exit 0
@@ -380,7 +384,19 @@ FLEET_WATCH_CONFIG="$tmp/fleet-max2.json" dup_run "#1748|fullstack-dev"
 FLEET_WATCH=1 FLEET_WATCH_CONFIG="$tmp/fleet-max1.json" dup_run "#1748|fullstack-dev"
 [ "$route_ec" = 0 ] && ok || bad "1957: a fleet-watch start skips the hand ceiling (ec=$route_ec) $(cat "$tmp/route.err")"
 dup_run "#1748|fullstack-dev"
-[ "$route_ec" = 0 ] && ! grep -q 'max_workers' "$tmp/route.err" && ok || bad "1957: no max_workers key starts as today (ec=$route_ec) $(cat "$tmp/route.err")"
+[ "$route_ec" = 0 ] && ! grep -q 'max_workers' "$tmp/route.err" && ok || bad "1957: under the default ceiling starts (ec=$route_ec) $(cat "$tmp/route.err")"
+# 2695: with no max_workers key, or an invalid one, the ceiling is the fleet-watch.py default 18; work_order null turns it off.
+jq 'del(.work_order)' "$tmp/fleet-max1.json" >"$tmp/fleet-nokey.json"
+jq '.work_order = {"max_workers": 0}' "$tmp/fleet-max1.json" >"$tmp/fleet-bad.json"
+jq '.work_order = null' "$tmp/fleet-max1.json" >"$tmp/fleet-off.json"
+DUP_LIVE_N=18 FLEET_WATCH_CONFIG="$tmp/fleet-nokey.json" dup_run "#1748|fullstack-dev"
+[ "$route_ec" = 2 ] && grep -Fq 'refused: 18 workers live, at max_workers 18' "$tmp/route.err" && ok || bad "2695: no key refuses at the default 18 (ec=$route_ec) $(cat "$tmp/route.err")"
+DUP_LIVE_N=17 FLEET_WATCH_CONFIG="$tmp/fleet-nokey.json" dup_run "#1748|fullstack-dev"
+[ "$route_ec" = 0 ] && ok || bad "2695: no key starts under the default 18 (ec=$route_ec) $(cat "$tmp/route.err")"
+DUP_LIVE_N=18 FLEET_WATCH_CONFIG="$tmp/fleet-bad.json" dup_run "#1748|fullstack-dev"
+[ "$route_ec" = 2 ] && grep -Fq 'at max_workers 18' "$tmp/route.err" && ok || bad "2695: an invalid max_workers falls back to 18 (ec=$route_ec) $(cat "$tmp/route.err")"
+DUP_LIVE_N=18 FLEET_WATCH_CONFIG="$tmp/fleet-off.json" dup_run "#1748|fullstack-dev"
+[ "$route_ec" = 0 ] && ! grep -q 'max_workers' "$tmp/route.err" && ok || bad "2695: work_order null checks no ceiling (ec=$route_ec) $(cat "$tmp/route.err")"
 
 # 1839: a start whose dispatch exists although a later step failed prints the dispatch and exits 0 (#10098).
 sed 's#^  \*" orchestration task-list "\*|\*" orchestration worker-list "\*)#  *" orchestration worker-list "*) printf "%s\\n" "{\\"ok\\":true,\\"result\\":{\\"workers\\":[{\\"dispatchId\\":\\"ctx_late\\",\\"state\\":\\"ready\\",\\"liveness\\":\\"live\\",\\"terminalState\\":\\"active\\",\\"workspace\\":\\"repo::$WT_PROOF\\"}]}}"; exit 0 ;;\n  *" orchestration task-list "*)#' \

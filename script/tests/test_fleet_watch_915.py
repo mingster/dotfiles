@@ -45,6 +45,7 @@ class AdmissionSeats(unittest.TestCase):
 
 SCAN_CONFIG = {
     'issue_scan': {'enabled': True, 'host': 'local', 'repos': [], 'pr_repos': []},
+    'work_order': None,  # off: refusal notices, not the 12 / 18 / 18 defaults (#2695)
 }
 
 

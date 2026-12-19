@@ -84,11 +84,17 @@ class FillTarget(Base):
         self.assertEqual([b for b in log if b.startswith('issue_start=')], ['issue_start=1', 'issue_start=2'])
         self.assertFalse([n for n in notices if str(n).startswith('fill gap:')])
 
-    def test_no_gap_line_without_a_work_order_block(self):
+    def test_no_gap_line_with_the_work_order_off(self):
+        cfg = config(work_order=None)
+        notices, _log, _starts = self.scan(cfg, {'issue_scan_backlog_sweep_at': NOW}, {APP: [ready(n) for n in range(1, 7)]}, workers=live(5))
+        self.assertFalse([n for n in notices if str(n).startswith('fill gap:')])
+
+    def test_gap_line_counts_against_default_18_without_a_work_order_block(self):
         cfg = config()
         del cfg['work_order']
         notices, _log, _starts = self.scan(cfg, {'issue_scan_backlog_sweep_at': NOW}, {APP: [ready(n) for n in range(1, 7)]}, workers=live(5))
-        self.assertFalse([n for n in notices if str(n).startswith('fill gap:')])
+        self.assertEqual([n for n in notices if str(n).startswith('fill gap:')],
+                         ['fill gap: 8 of 18 live, 3 ready issue(s) not started (host_cap x3), elon tops up by hand'])
 
     def test_local_admission_refused_with_no_other_host_still_tells_elon(self):
         refuse = lambda _h, _c, _w: {'admitted': False, 'occupied': 5, 'reason': 'host_cap 5 of 5'}  # noqa: E731
