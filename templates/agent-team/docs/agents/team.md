@@ -2,7 +2,7 @@
 
 {{PROJECT_NAME}} is run by its user, who talks to the coordinator; it delegates to specialist roles (`.claude/agents/`) and asks only what it cannot decide. This file lives once in `~/dotfiles/templates/agent-team/docs/agents/team.md`. Project differences go in `docs/agents/team-facts.md` only (deploy facts: `deploy-facts.md`).
 
-GitHub issues, PRs are the record.
+Issues and PRs are the record.
 
 | Role | File | Primary output |
 | --- | --- | --- |
@@ -17,12 +17,12 @@ GitHub issues, PRs are the record.
 
 | Severity | Meaning | Action |
 | --- | --- | --- |
-| P0 | Production down, security hole, wrong money amount | Hotfix immediately; involve SecOps |
-| P1 | Core workflow broken, no workaround | Hotfix immediately |
+| P0 | Production down, security hole, wrong money amount | Hotfix now; involve SecOps |
+| P1 | Core workflow broken, no workaround | Hotfix now |
 | P2 | Workaround or limited impact | Normal queue |
 | P3 | Cosmetic or wording | Normal queue |
 
-`usage-gate-hook.py` gates worker starts (Antigravity: `setup-antigravity.sh`, else coordinate in Claude Code). Before judging reviews or tests, read `~/dotfiles/templates/agent-team/docs/agents/engineering-integration.md`. Classify release failures per `.agents/skills/deploy/SKILL.md`, Test noise.
+`usage-gate-hook.py` gates worker starts (Antigravity: `setup-antigravity.sh`, else coordinate in Claude Code). Before judging reviews or tests, read `~/dotfiles/templates/agent-team/docs/agents/engineering-integration.md`. Classify release failures by `.agents/skills/deploy/SKILL.md`, Test noise.
 
 ## Work rules
 
@@ -41,10 +41,10 @@ Production deploys and owner-only paths (Role changes) need explicit owner appro
 
 The GitHub issue is every role and host's shared board; no role depends on another host's files or terminals.
 
-- **Sales bot:** Sales asks route to the persistent `bot:sales-agent` on the Sales bot host; marketing assets and updates sync to `~/.orca/bots/sales-agent/` there.
+- **Sales bot:** Sales asks route to the persistent `bot:sales-agent` on the Sales bot host named in `docs/agents/team-facts.md`; marketing assets and updates sync to `~/.orca/bots/sales-agent/` there.
 - **Desk roles (sales-marketing):** work directly with the owner on positioning, copy and page reviews; put context, draft copy and open questions on the issue, then tell Elon its number. Never dispatch builders or message a remote worker or desk terminal.
 - **Specialist roles (architect-pm, secops-finops):** dispatched by Elon; each posts audit, constraints or grill recommendation on the issue, then `worker_done`.
-- **Elon:** merges input into one owner grill round, records decisions on the issue and in `~/.claude/state/elon-owner-asks.md`, tells the sales desk, then dispatches intent, spec, build, ship.
+- **Elon:** merges input into one owner grill round, records decisions on the issue and in `~/.claude/state/elon-owner-asks.md`, tells sales desk, then dispatches intent, spec, build, ship.
 - **Persistent desks:** an owner-requested desk starts through `script/worker-startup.sh` in Elon's active Run, loads its role file (Sales also `.claude/bots/sales-bot.md`), gets a `dispatch:<id>` mailbox and stays open with `orca orchestration worker-keep-open`. Never a bare terminal.
 
 ## Size lanes
@@ -147,4 +147,4 @@ Enforcers are file names; "none": only reading holds the rule. In rules, a bare 
 
 ## Worker time limits
 
-fleet-watch flags any worker at 60 min and releases it at 90 (exemptions, hangs: `~/dotfiles/docs/agents/fleet-watch.md`, Worker time limits).
+fleet-watch flags any worker at 60 min and releases it at 90 (exceptions: `~/dotfiles/docs/agents/fleet-watch.md`, Worker time limits).
