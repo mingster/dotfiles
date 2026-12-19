@@ -592,7 +592,7 @@ scheduled_round() {
     if [ "$left" -lt "$child_limit" ] && { [ -n "${WRAP_UP_PRECHECK_TIMEOUT:-}${WRAP_UP_SCHEDULED_ROUND_LIMIT:-}${WRAP_UP_SCHEDULED_REPO_LIMIT:-}" ] || [ "$((SECONDS-started))" -gt 0 ]; }; then
       child_limit=$left
     fi
-    # Daily: the repos after this one keep a minimum, so one slow repo cannot leave them no time (niteking, riben.life 416 s).
+    # Daily: the repos after this one keep a minimum, so one slow repo cannot leave them no time (a large repo used 416 s).
     if [ "$round_kind" = daily ]; then
       repo_seen=$((repo_seen+1))
       repo_reserve=$(( (${#daily_repos[@]} - repo_seen) * ${WRAP_UP_DAILY_REPO_RESERVE:-30} ))

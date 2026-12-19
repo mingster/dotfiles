@@ -303,7 +303,7 @@ check 'a board-clean timeout is named in the round line' bash -c 'last_round "$1
 check 'a board-clean timeout leaves no failure streak' test ! -s "$tmp/state/wrap-up-daily.failures"
 check 'the repo child leaves the board reserve out of its limit' test "$(head -n1 "$tmp/child-limits")" -le 180
 
-# A slow first repo cannot starve the next one (niteking: riben.life used 416 s, pstv and dotfiles were skipped). The first
+# A slow first repo cannot starve the next one (a large repo used 416 s and the repos after it were skipped). The first
 # child's limit leaves the reserve (30 s per later repo) out; the last repo gets the rest.
 mkdir -p "$tmp/extra/.agents"; : > "$tmp/extra/.agents/head-checks.conf"
 rm -f "$tmp/child-limits"

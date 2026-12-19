@@ -200,9 +200,9 @@ A package cache cleaner (`brew cleanup -s`, `bun pm cache rm`) that only runs ou
 
 ## Daily round time shares (niteking, 2026-12-19)
 
-niteking logged `repo riben.life exit 124` and skipped `pstv` and `dotfiles`, so disk stayed under the `LOW_DISK` threshold. In the log, the terminal step took 189 s before the worktree prune, and the prune stopped at its limit. Two caps now keep disk cleanup first:
+A fleet host logged a large repo timing out with exit 124 and skipped the repos after it, so disk stayed under the `LOW_DISK` threshold. In the log, the terminal step took 189 s before the worktree prune, and the prune stopped at its limit. Two caps now keep disk cleanup first:
 
 - Each repo child caps its terminal step at `WRAP_UP_SCHEDULED_TERMINAL_BUDGET` (default 60 s). Closes not reached wait for the next round.
 - The daily round keeps `WRAP_UP_DAILY_REPO_RESERVE` seconds (default 30) per later repo out of each repo's limit, so a slow first repo never leaves the others no time.
 
-Every Orca host (blueDevil, niteking, mini5, mini6) already runs `wrap-up-daily` itself, so no remote sweep is added. The coordinator's `board-done` and `board-clean` already run last with their own reserve and cap, after the weekly cache cleanup and the repos.
+Every Orca host already runs `wrap-up-daily` itself, so no remote sweep is added. The coordinator's `board-done` and `board-clean` already run last with their own reserve and cap, after the weekly cache cleanup and the repos.
