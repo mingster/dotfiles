@@ -1,6 +1,6 @@
 # Agent team
 
-{{PROJECT_NAME}}: the user talks to the coordinator, who delegates to specialist roles (`.claude/agents/`) and asks only what it cannot decide. This file lives once in `~/dotfiles/templates/agent-team/docs/agents/team.md`. Project differences go in `docs/agents/team-facts.md` only (deploy facts: `deploy-facts.md`).
+{{PROJECT_NAME}} is run by its user, who talks to the coordinator; it delegates to specialist roles (`.claude/agents/`) and asks only what it cannot decide. This file lives once in `~/dotfiles/templates/agent-team/docs/agents/team.md`. Project differences go in `docs/agents/team-facts.md` only (deploy facts: `deploy-facts.md`).
 
 GitHub issues, PRs are the record.
 
@@ -24,7 +24,7 @@ GitHub issues, PRs are the record.
 
 `usage-gate-hook.py` gates worker starts (Antigravity: `setup-antigravity.sh`, else coordinate in Claude Code). Before judging reviews or tests, read `~/dotfiles/templates/agent-team/docs/agents/engineering-integration.md`. Classify release failures per `.agents/skills/deploy/SKILL.md`, Test noise.
 
-## Work rules (owner 2026-11-30)
+## Work rules
 
 1. **Approved work:** filed issues are approved; close registered ones at once. File only for a found bug or a blocker of approved work. New features or ideas go to the owner daily as one batched question with a recommendation; none starts before a yes, except a P0 (fix at once, report in the batch).
 2. **Order:** the urgent exception, dotfiles `P0`, then the rest by priority, other dotfiles issues by P level.
@@ -61,7 +61,7 @@ qa-sdet never repeats lint, typecheck or static tests `head-checks.sh` passed; i
 
 ## UI mockup gate (owner 2026-12-19)
 
-Covers every new page, redesign, modal, form, drawer, card and user-facing layout or copy change on Web, iOS and Android; only no-UI work or a strict one line layout fix (a missing padding token) skips it. `sales-marketing` runs on Claude Opus high.
+Covers every new page, redesign, modal, form, drawer, card and user-facing layout or copy change on Web, iOS and Android; only no-UI work or a strict one line layout fix (a missing padding token) skips it.
 
 1. **Sales review:** `sales-marketing` posts a first principles review (code, merchant and customer friction, business types, localized copy) on the issue.
 2. **Owner grill:** one batched, numbered round with recommended answers; record each answer (Communication chain).
@@ -83,13 +83,13 @@ Enforcers are file names; "none": only reading holds the rule. In rules, a bare 
 | **User decisions:** never decline pricing, legal, production or irreversible data; push back to the user with evidence. | none |
 | **Plan approval:** the user approves prices and money rules before build; features and pages follow Owner pauses; the coordinator decides the rest. | none |
 | **Pre-build grill gate:** a multi role grill runs only for money (payments, billing, refunds, ledger, credits, pricing, entitlements: secops-finops, architect-pm, coordinator) and all UI work (sales-marketing, coordinator). The coordinator approves results; for money rules and prices only the green PR's merge waits for the owner. The hook keeps the gate when the title, body or labels of an issue the spec names match price, pricing, fee, refund (or refundable), payment, pay, paid, payout, charge, cost, tuition, checkout, deposit, subscription, plan, discount (or discounted), coupon, wallet, balance, top up, credit, billing, invoice, tax, membership, money, ledger, entitlement, `$` or `NT$` amounts, or 價格, 價錢, 價目, 定價, 售價, 付款, 付費, 退款, 退費, 收費, 收款, 學費, 運費, 費用, 儲值, 加值, 結帳, 金額, 訂閱, 方案, 折扣, 優惠, 點數, 金流 or 發票; the list is a reminder against mistakes, not a security boundary. Record `Grill approved: coordinator YYYY-MM-DD`, `Grill approved: owner YYYY-MM-DD` or `Grill approved: elon YYYY-MM-DD` (more names: `grill_approvers` in `guard-config.json`). All agents post as the owner, so this check (like `Elon take over`) is a speed bump, not proof of who wrote it. | `guard-bash.py` |
-| **Owner decisions are final:** an `Owner decision` comment is the answer. Before asking about an issue, run `owner-decisions.sh <owner/repo> <issue>` (0 found, 1 none, 2 failed), as do `grill-backlog`, triage and fleet-watch on a PM `needs owner`; the Stop hook blocks a question on an answered issue ("already answered on #N, apply it"). | `owner-decisions.sh`, `owner-decisions-stop.py` |
+| **Owner decisions are final:** an `Owner decision` comment is the answer. Before asking about an issue, run `owner-decisions.sh <owner/repo> <issue>` (0 found, 1 none, 2 failed), as do `grill-backlog`, triage and fleet-watch on a PM `needs owner`; the Stop hook blocks a question on an issue answered itself, not a linked one ("already answered on #N, apply it"). | `owner-decisions.sh`, `owner-decisions-stop.py` |
 | **Role changes:** the owner signs off only on intents (`docs/intent/**`) and guard logic (`.claude/hooks/*`, `protected-paths.sh`, template copies), with `Owner-approved: <approver> <date> (<where>)` added only after a yes (silence or a PASS is none). Other rule files (`.claude/agents/`, `.claude/model-routing.md`, `docs/agents/`, template `docs/agents/`) merge on a non-author PASS Verdict, listed to the owner weekly. | `team-audit.sh` (commits since 2026-11-03), `ship.sh` |
 | **Owner approval at intent:** one approval, at intent Accepted (success measure, never list, rollback trigger per `~/.agents/skills/capture-intent/SKILL.md`). Spec, ADRs and `## Owner steps` edits inherit it: commits carry `Owner-approved: intent <owner/repo>#<PR> accepted <date>`; another family confirms the spec stays inside the intent. Spec decisions take the recommended answer unless they change the outcome or never list. Features ship behind a Playground switch; a not met reading turns it off and opens a fix. Hooks, `settings.json`, approval tooling, live-store or customer actions with money, legal, privacy, or irreversible effects, and pre-store production deploys stay with the owner. | `ship.sh` (never hooks, settings, rules or intent acceptance); else none |
 | **Trailers:** `Owner-approved:`, `Co-Authored-By:`, `Refs:` and `Closes:` share the last commit message paragraph, no blank lines. | `commit-msg`, `check-commit-trailers.sh`, `ship.sh` |
 | **Gated actions:** only the user approves customer, partner or public messages, closing customer tickets, refunds, credits, discounts, coupons, subscription changes, production data writes, direct production server access, production deploys and rollbacks once a real store is live (before that, after the Playground regression), spending, force pushes, and accepting or rejecting a money rule or price intent or spec. release-manager pushes production with no go only when `git fetch origin main` then `git show refs/remotes/origin/main:docs/agents/deploy-facts.md` shows the unindented line `* Production data: production holds only test data` outside code fences and comments, and no real or live store line; a failed fetch, force push or git pointed at another repo or config keeps the go. | `guard-bash.py` (production and force push); else none |
 | **Idle seats:** before counting seats run `check-fleet-status.py`, nudge or free idle or gone workers; an open seat with no eligible ready issue gets an architect-pm triage worker (`fleet-watch.md`, Idle seats). | `fleet-watch.py` |
-| **Stuck ready issues:** each scan the coordinator fixes what blocks an unstaffed `ready-for-agent` issue (missing brief sections, host, triage questions) and starts it, in Work rules 2 order. | `fleet-watch.py`, `brief-lint.sh` |
+| **Stuck ready issues:** each scan the coordinator fixes what blocks an unstaffed `ready-for-agent` issue (missing brief sections, host, triage questions) and starts it that scan, in Work rules 2 order. | `fleet-watch.py`, `brief-lint.sh` |
 | **Orca dispatch:** only Orca orchestration, counted by fleet caps and the usage gate. | `usage-gate.py`, `usage-gate-hook.py` |
 | **Allowed scripts:** "call no scripts" bans ad hoc coordination scripts; the usage gate, `heavy-gate.sh`, `live-check-server.sh`, `ship.sh` and worker-watch stay. | `guard-bash.py` |
 | **Publication:** the builder owns its PR through rebases and fix rounds and lands it with `ship.sh` on a non-author PASS Verdict at head (or a Size lanes Review PASS). A separate PR owner only for a dead builder; fleet-watch auto-ship is the fallback. The coordinator never merges by hand and keeps a live owner worker on every open PR. | `ship.sh`, `team-audit.sh` (merge wording) |
@@ -102,7 +102,7 @@ Enforcers are file names; "none": only reading holds the rule. In rules, a bare 
 | **Release a worker:** `release-worker.sh <fragment>` on the terminal's host (`fleet-watch.md`, Release a worker). | `fleet-watch.py` |
 | **Redesign:** a second failed Verdict or Review gets `needs-redesign`, except a `Class: mechanical` Review FAIL (one more patch); a third FAIL always does, then a fresh worker on a first-principles brief (`labels.md`, Team rules). | `pr-review.sh` |
 | **Split review:** PASS and FAIL Reviews at one head count as FAIL unless a later PASS from the FAIL's model, a Countersign, or (code PRs) a newer Verdict quoting each FAIL as `> <line>` with `Does not hold: <why>` covers it. | `ship.sh` |
-| **Extra Strong review:** only money transactions, or on coordinator or user request for that issue. | `pr-review.sh` |
+| **Extra Strong review:** money transactions, or coordinator or user request only. | `pr-review.sh` |
 | **Merge host:** `ship.sh` runs on the coordinator's host; elsewhere fleet-watch auto-ship merges. | `worker-startup.sh` |
 | **Board status:** each lifecycle event moves its card (`fleet-watch.md`, Board status table). | `brief-lint.sh`, `worker-startup.sh`, `ship.sh`, `board-sweep.py` |
 | **Agent-state paths:** a `~/agent-state` path in `worker_done` names its host or commit sha. | none |
@@ -127,7 +127,7 @@ Enforcers are file names; "none": only reading holds the rule. In rules, a bare 
 | **Native copy:** fluent American `en`, natural `jp`, never word for word from `tw`; menu and button names quote the locale's real label. | none |
 | **Shortest UI path:** fewest taps and fields (prefill, default, skip the inapplicable, never ask twice); each spec names the main path and the verifier flags an avoidable step. | none |
 | **New UI page:** the owner's look uses `~/.claude/state/screenshots/<repo>/<issue>/` phone screenshots. | none |
-| **Mobile UI standards:** `~/dotfiles/docs/standards/ios-ui-standards.md` and `android-ui-standards.md` beside it, with checkers. Mobile UI reviews check the Visual Review Gate matrix and record `Design Parity: PASS` or `FAIL`. | `check-ios-ui-standards.sh`, `check-android-ui-standards.sh` |
+| **Mobile UI standards:** `~/dotfiles/docs/standards/ios-ui-standards.md` and `~/dotfiles/docs/standards/android-ui-standards.md`, with checkers. Mobile UI reviews check the Visual Review Gate matrix and record `Design Parity: PASS` or `FAIL`. | `check-ios-ui-standards.sh`, `check-android-ui-standards.sh` |
 | **`ui-walk-mobile` before every mobile release:** phone and tablet app submissions need `UI-WALK-MOBILE: PASS` from `qa-sdet` and `sales-marketing` walks (`elon-dispatch.md`, ui-walk-mobile). | none |
 | **Shared dev databases:** only release-manager pushes, only a merged schema (HEAD in `origin/main`), to dev and regression shards; others use a temp database. | `check-shared-db-write.py` |
 | **Straight to staging:** release-manager promotes trunk to staging after merges; production follows Owner pauses; Japanese homepage copy needs a native reader. | none |
