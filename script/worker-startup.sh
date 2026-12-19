@@ -17,6 +17,8 @@
 # holder pid is dead or reused, or it has no readable pid and is older than WORKER_STARTUP_LOCK_TTL_SEC (default 180). Held: exit 2 (#2452).
 # A --run start skips the repo pull when this host pulled clean within FLEET_PULL_TTL_SEC seconds (default 180, 0 always pulls)
 # for the same config and repo list; --force-pull always pulls. --host-check always pulls (#2524).
+# A --run start placed on another host skips this host's pull and pin check: start-remote-worker.sh pulls that host and refuses
+# the start when it cannot. --force-pull still pulls here too (#2704).
 # --pr N with --name and --repo checks out that open pull request's head branch (tracking origin) instead of a new branch (#2508).
 # On a remote host it fetches that branch in the host's checkout before creating the worktree. --repo owner/name is the Orca repo whose origin matches.
 # A closed, merged, or fork PR is refused. A branch already checked out by a live worker is refused, and the refusal names that worker.
@@ -101,7 +103,9 @@ WORKER_BRIEF_DIR=$(mktemp -d "${TMPDIR:-/tmp}/worker-startup.XXXXXX") || die "ca
 export WORKER_BRIEF_DIR
 STARTUP_LOCK_DIR=
 # A start's lock goes with the start, on a normal exit, an error, INT or TERM (#2452).
-trap 'release_startup_lock; rm -rf "$WORKER_BRIEF_DIR"' EXIT
+# A host check that fails after placement drops the claim placement recorded (#2704).
+claim_at_risk=
+trap '[ -z "$claim_at_risk" ] || unrecord_placed_claim; release_startup_lock; rm -rf "$WORKER_BRIEF_DIR"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -2365,7 +2369,6 @@ run_mode() {
       fi ;;
   esac
 
-  host_check
   print_worker_spread
 
   # A local-only start is judged like --on <this host>: no placement, no reason map (#2699).
@@ -2421,6 +2424,15 @@ run_mode() {
       apply_worker_placement "$spec" "$repo" --record "$agent"
     fi
     [ -n "${WORKER_STARTUP_PLACED_ENV:-}" ] && environment=$WORKER_STARTUP_PLACED_ENV
+  fi
+
+  # The host is known now, so only the host the worker lands on is pulled (#2704).
+  if [ -z "$force_pull" ] && is_other_host "$environment"; then
+    echo "fleet-pull: skipped on this host, the worker starts on $environment (pulled there before the start)" >&2
+  else
+    claim_at_risk=1
+    host_check
+    claim_at_risk=
   fi
 
   local placed_host=${environment:-${WORKER_STARTUP_PLACED_HOST:-${on_raw:-$(this_host_name)}}}

@@ -1,0 +1,1 @@
+- `worker-startup.sh --run` pulls only the host the worker lands on: a start placed on another host no longer pulls the coordinator's checkouts first. `--host-check` and the 180 second pull cache are unchanged. `fleet-pull.sh --host <name>` pulls one configured host (or `local`), and an unknown name exits 2 (#2704).
