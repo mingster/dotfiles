@@ -1,0 +1,1 @@
+- fleet-watch no longer starts a dotfiles code build on Sonnet, Haiku or Grok. It takes Claude Opus high, then Antigravity `gemini-4-neon-high`. Docs only units keep the Light tier (#2703).

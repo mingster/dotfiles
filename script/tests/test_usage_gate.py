@@ -3609,3 +3609,105 @@ class ReviewerStrong2533(unittest.TestCase):
         self.assertIsNone(self.fit.chosen("reviewer_strong", *failed, grok_live=2, agy="blocked"))
         with mock.patch.object(BuilderCursorRoute, "PRESETS", path):
             self.assertEqual(self.fit.chosen("reviewer_strong", *failed, grok_live=2), ("grok", "grok-4.7"))
+
+
+class DotfilesBuilds2703(unittest.TestCase):
+    """#2703: a dotfiles code build starts on Claude Opus high, then Neon high, never Sonnet. Docs stay Light."""
+
+    DOTFILES = "mingster/dotfiles"
+    CODE = "## Allowed files\n- `script/usage-gate.py`\n- `changelog.d/x.md`\n"
+    HOOK = "## Allowed files\n- `templates/agent-team/.claude/hooks/guard-bash.py`\n"
+    DOCS = "## Allowed files\n- `docs/agents/team-reference.md`\n- changelog.d/x.md (fragment)\n"
+
+    @classmethod
+    def setUpClass(cls):
+        path = os.path.join(os.path.dirname(__file__), "..", "fleet-watch.py")
+        fw_spec = importlib.util.spec_from_file_location("fw_2703", path)
+        cls.fw = importlib.util.module_from_spec(fw_spec)
+        fw_spec.loader.exec_module(cls.fw)
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        for name, value in (("_with_preamble", lambda text, _role: text), ("local_repo_selector", lambda root: root),
+                            ("pr_base_ref", lambda _root, branch: branch), ("run_gh", lambda *_a, **_k: 0),
+                            ("brief_lint_missing", lambda *_a, **_k: []), ("log_fleet_watch", lambda *_a, **_k: None)):
+            patcher = mock.patch.object(self.fw, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.config = {"issue_scan": {"run": "run_x", "agent": "claude", "model": "sonnet",
+                                      "repo_roots": {self.DOTFILES: self.root, "o/app": self.root}}}
+
+    def issue(self, body, *labels):
+        return {"number": 7, "title": "t", "body": body, "labels": [{"name": n} for n in labels]}
+
+    def start(self, body, *labels, repo=DOTFILES):
+        command = self.fw.build_issue_start_command(self.config, repo, self.issue(body, *labels))
+        title = command[command.index("--title") + 1]
+        return title.split("|")[1], {f for f in ("--sensitive", "--bounded", "--agent") if f in command}
+
+    def test_code_and_hook_builds_start_sensitive_whatever_their_size(self):
+        for body in (self.CODE, self.HOOK, "no file list"):
+            # worker-startup.sh reads the "builder" title as fullstack-dev when it picks
+            for labels, role in (((), "builder"), (("size:S",), "fullstack-dev"), (("size:M",), "builder")):
+                with self.subTest(body=body, labels=labels):
+                    self.assertEqual(self.start(body, *labels), (role, {"--sensitive"}))
+
+    def test_docs_only_dotfiles_keeps_the_light_tier(self):
+        self.assertEqual(self.start(self.DOCS, "size:S"), ("fullstack-dev-small", {"--bounded"}))
+
+    def test_other_repos_are_unchanged(self):
+        self.assertEqual(self.start(self.CODE, "size:S", repo="o/app"), ("fullstack-dev-small", {"--bounded"}))
+
+    def test_agent_brief_comment_file_list_wins_over_the_body(self):
+        issue = {**self.issue(self.DOCS), "comments": [{"body": "## Acceptance\n- [ ] x\n" + self.CODE}]}
+        self.assertTrue(self.fw.dotfiles_code_build(self.DOTFILES, issue))
+
+    def test_rework_of_a_code_pr_is_sensitive_and_a_docs_pr_is_not(self):
+        for path, expected in (("script/fleet-watch.py", True), ("docs/a.md", False)):
+            pr = {"number": 8, "headRefOid": "a" * 40, "files": [{"path": path}], "comments": []}
+            with self.subTest(path=path):
+                command = self.fw.build_rework_start_command(self.config, self.DOTFILES, pr)
+                self.assertEqual("--sensitive" in command, expected)
+
+    def test_the_gate_walks_opus_then_neon_high_and_never_sonnet(self):
+        fit = TaskFit2372()
+        fit.setUp()
+        self.addCleanup(fit.doCleanups)
+        for tier in ((), ("--tier", "medium")):
+            with self.subTest(tier=tier):
+                flags = ("--sensitive", *tier)
+                self.assertEqual(fit.chosen("fullstack-dev", *flags), ("claude", "opus"))
+                self.assertEqual(fit.chosen("fullstack-dev", *flags, claude="blocked"),
+                                 ("antigravity", "gemini-4-neon-high"))
+                models = [c["model"] for c in fit.pick("fullstack-dev", *flags)["candidates"]]
+                self.assertNotIn("sonnet", models)
+
+    def scan(self, repo, body):
+        picks, starts = [], []
+
+        def picker(role, **kwargs):
+            picks.append((role, kwargs.get("sensitive", False)))
+            model = "opus" if kwargs.get("sensitive") else "sonnet"
+            return {"selected": {"provider": "claude", "model": model}}
+
+        issue = {**self.issue("## Acceptance criteria\n- x\n" + body, "ready-for-agent", "role:ops", "size:S"),
+                 "createdAt": "2026-01-01T00:00:00Z"}
+        config = {"issue_scan": {**self.config["issue_scan"], "enabled": True, "repos": [repo],
+                                 "from_terminal": "term_c", "host": "local"},
+                  "host_caps": {"local": 4}, "work_order": None}
+        _notices, log = self.fw.issue_scan_pass(
+            config, {"issue_scan_backlog_sweep_at": NOW}, NOW, [], list_issues=lambda _r: [issue],
+            pr_fetch=lambda _r: [], gate_check=lambda _c: True, pick_fn=picker, inventory_ok=True,
+            admit_fn=lambda *_a: {"admitted": True, "occupied": 0},
+            start_worker=lambda command: starts.append(command) or 0, start_detached=lambda *_a, **_k: 0)
+        self.assertEqual(len(starts), 1, log)
+        return picks, starts[0][starts[0].index("--model") + 1]
+
+    def test_role_ops_code_unit_leaves_the_release_manager_sonnet(self):
+        self.assertEqual(self.scan(self.DOTFILES, self.CODE), ([("fullstack-dev", True)], "opus"))
+
+    def test_role_ops_docs_or_other_repo_keeps_the_role_pick(self):
+        for repo, body in ((self.DOTFILES, self.DOCS), (self.DOTFILES, ""), ("o/app", self.CODE)):
+            with self.subTest(repo=repo, body=body):
+                self.assertEqual(self.scan(repo, body), ([("release-manager", False)], "sonnet"))

@@ -33,6 +33,8 @@ Verifier table (owner 2026-11-21, #1305, one lookup in `usage-gate.py`; #2640). 
 
 Units that change only docs, or one small script (about 100 changed lines or less, one script plus its test, nothing touching money, sign in, hooks, merge or deploy gates), run on the Light tier.
 
+dotfiles code builds (#2703, owner 2026-12-19): a `dotfiles` unit that changes any file other than Markdown never takes Sonnet, Haiku or Grok, however small. It takes Claude Opus high, then Antigravity `gemini-4-neon-high` (`size:L` keeps the Strong chain). This overrides the small script rule above; docs only units keep the Light tier. fleet-watch starts such a builder or rework with `--sensitive`, titles a `size:S` one `fullstack-dev`, and gives a `role:ops` one the same pick. A builder issue with no `## Allowed files` counts as code. A start by hand passes `--sensitive` with `--role fullstack-dev`.
+
 Coordinator effort (#2357, #2499): `--agent antigravity --model gemini-4-neon-high`, then `--agent claude --model fable --effort medium`, then Opus medium. Verify a running session's effective model and effort separately from presets.
 
 ## Tiers
