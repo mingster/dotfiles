@@ -167,6 +167,8 @@ These are the only team tools we keep or build. Full contracts live in each proj
 
 Project hooks stay small: a command guard for production, secrets and destructive commands, the three strike stop and the worker turn limit.
 
+The coordinator Stop hook `owner-decisions-stop.py` blocks a reply that asks the owner about an issue already decided. In the asks log it counts a line only when it records "owner approved" or "owner answered". A line that only awaits, negates or quotes those words (for example the coordinator's own new ask, "waiting until owner approved") is ignored (#2698).
+
 The command guard also refuses a builder (`Worker role:` first line of the brief is `fullstack-dev`, `fullstack-dev-*` or `builder`) an Edit or Write on an owner only path from `script/lib/protected-paths.sh` unless the brief's `Allowed files:` names it. A brief with no stamp (a coordinator hand start) is not refused.
 
 ## Agent team template

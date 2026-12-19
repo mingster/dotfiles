@@ -1,0 +1,1 @@
+- The coordinator Stop hook no longer reads an unanswered owner ask (for example "waiting until owner approved") in the asks log as an owner answer (#2698).

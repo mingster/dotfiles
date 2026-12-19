@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from tmpdir_leak import setUpModule, tearDownModule
 
@@ -146,6 +147,41 @@ class OwnerDecisionsStopTest(unittest.TestCase):
             self.assertEqual(fh.read().strip(), "gh in " + os.path.realpath(cwd))
         with open(os.path.join(self.dir, "calls")) as fh:
             self.assertEqual(fh.read().split("\n")[0], "cwd/repo 7")
+
+    def run_with_real_script(self, log_lines):
+        """The real owner-decisions.sh over a fixture asks log; gh returns an issue with no comments."""
+        real = os.path.join(HOOK.split(os.sep + "templates" + os.sep)[0], "script", "owner-decisions.sh")
+        if not os.path.isfile(real) or not shutil.which("jq"):
+            self.skipTest("needs the dotfiles script/owner-decisions.sh and jq")
+        self.script = real
+        gh = os.path.join(self.dir, "gh")
+        with open(gh, "w") as fh:
+            fh.write('#!/usr/bin/env bash\necho \'{"body":"","comments":[]}\'\n')
+        os.chmod(gh, 0o755)
+        log = os.path.join(self.dir, "asks.md")
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(log_lines) + "\n")
+        path = os.environ["PATH"]
+        with mock.patch.dict(os.environ, OWNER_ASKS_LOG=log, PATH=self.dir + os.pathsep + path):
+            return self.run_hook("Should we take A or B on #7?")
+
+    def test_the_coordinators_own_unanswered_ask_is_not_an_answer(self):
+        for line in ("- Ask: #7 merge? Waiting until owner approved. State: open.",
+                     "- State: #7 not yet owner answered; grilling.",
+                     "- Ask: #7 has the owner approved the deploy?",
+                     '- Ask: #7 what marks an answer? A: the marker "owner answered" or "owner approved".'):
+            with self.subTest(line=line):
+                self.assertIsNone(self.run_with_real_script([line]))
+
+    def test_recorded_answer_on_the_same_topic_still_blocks_beside_a_new_ask(self):
+        for answer in ("- State: #7 owner approved and merged 2026-12-12.",
+                       "- Ask: #7 merge? State: owner answered A in chat.",
+                       '- #7 deploy: owner answered "yes, staging then production".'):
+            with self.subTest(answer=answer):
+                result = self.run_with_real_script(["- Ask: #7 again? Waiting until owner approved.", answer])
+                self.assertEqual(result["decision"], "block")
+                self.assertIn(answer, result["reason"])
+                self.assertNotIn("Waiting until", result["reason"])
 
 
 if __name__ == "__main__":
