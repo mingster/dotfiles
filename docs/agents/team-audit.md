@@ -21,6 +21,16 @@ Exit 0 when clean, 1 on any finding (also for `--report`), 2 on a usage error.
 
 `sync`, `budget`, `wording`, `skills` (frontmatter, skill lock, orca-team helpers, and every role `skills:` name), `labels` (an open `ready-for-agent` issue that also carries one of `CONFLICT_LABELS`), and `receipt` (role file commits after the `ROLE_RECEIPT_BASE` sha carry `Owner-approved:`). No check polls upstream repositories. A failed gh call prints a `WARN` line, which the report lists as a gap.
 
+## Receipt baseline
+
+The `receipt` check reads only commits after `ROLE_RECEIPT_BASE`. When it is unset or empty, `script/team-audit.sh` uses `eabe2342 990a0bd26e dc9cfb01c`, the HEADs the owner reviewed on 2026.12.19 (#2697). Each repo uses the first sha it contains, and a repo with none reads commits since 2026.11.03. A value set in the environment replaces the default.
+
+To bump it after an audit:
+
+1. Have the owner review the receipt findings.
+2. Take the `ROLE_RECEIPT_BASE="..."` line printed last by `team-audit.sh --report`.
+3. In a PR, put those shas in the default in `script/team-audit.sh`, update this section, and update the tag name in `script/tests/team-audit.test.sh`.
+
 ## Observation TSV format
 
 `--log` writes six tab separated columns (`date`, `finding`, `evidence`, `count`, `fix_ticket`, `status`). Logging an existing finding increments `count` and prints `promote: open a fix ticket for <finding>` once `count` reaches 2.

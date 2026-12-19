@@ -1,0 +1,1 @@
+- `team-audit.sh` now starts the receipt check at the owner reviewed HEADs of 2026.12.19 by default, so old role commits are no longer reported. `ROLE_RECEIPT_BASE` still overrides it (#2697).
