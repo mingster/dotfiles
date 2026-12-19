@@ -303,6 +303,18 @@ check 'a board-clean timeout is named in the round line' bash -c 'last_round "$1
 check 'a board-clean timeout leaves no failure streak' test ! -s "$tmp/state/wrap-up-daily.failures"
 check 'the repo child leaves the board reserve out of its limit' test "$(head -n1 "$tmp/child-limits")" -le 180
 
+# A slow first repo cannot starve the next one (a large repo used 416 s and the repos after it were skipped). The first
+# child's limit leaves the reserve (30 s per later repo) out; the last repo gets the rest.
+mkdir -p "$tmp/extra/.agents"; : > "$tmp/extra/.agents/head-checks.conf"
+rm -f "$tmp/child-limits"
+BOARD_DONE_COORDINATOR_CONF="$board_conf" WRAP_UP_BOARD_DONE="$tmp/board-done-stub" WRAP_UP_BOARD_CLEAN="$tmp/board-clean-stub" ROUND_REPO_EXTRA="$tmp/extra" \
+  WRAP_UP_SCHEDULED_WRAP_UP="$tmp/child-limit-probe" WRAP_UP_SCHEDULED_ROUND_LIMIT=300 WRAP_UP_SCHEDULED_BOARD_RESERVE=120 WRAP_UP_SCHEDULED_REPO_LIMIT=900 \
+  WRAP_UP_DAILY_REPO_RESERVE=30 bash "$root/script/wrap-up.sh" --daily > "$tmp/output" 2>&1 || true
+check 'two repos each get a child run' test "$(wc -l < "$tmp/child-limits" | tr -d ' ')" -eq 2
+check 'the first repo leaves 30 s of the round for the next one' test "$(head -n1 "$tmp/child-limits")" -le 150
+check 'the last repo may use what is left' test "$(tail -n1 "$tmp/child-limits")" -gt 0
+rm -f "$tmp/child-limits" "$tmp/state/wrap-up-daily.failures"
+
 # #1853: the prune, in a repo of its own with a fake remote. Keep set: main, production, staging, an open PR head, a live
 # worker's worktree, a dirty worktree, and (origin only) a branch checked out on a paired host. Everything else goes.
 export ROUND_REPO="$tmp/p" BOARD_DONE_COORDINATOR_CONF="$board_conf" WRAP_UP_BOARD_DONE="$tmp/board-done-stub" WRAP_UP_BOARD_CLEAN="$tmp/board-clean-stub"

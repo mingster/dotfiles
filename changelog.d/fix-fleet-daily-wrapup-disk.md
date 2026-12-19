@@ -1,0 +1,2 @@
+- wrap-up daily: a slow first repo no longer starves the repos after it (30 s reserve per later repo), and the terminal close step is capped at 60 s so the worktree prune that frees disk always gets its turn (a repo timing out with exit 124).
+- weekly-cache-clean: under `LOW_DISK` the cache cleanup interval drops from 7 days to 1 day (24 hours). A healthy disk keeps 7 days.

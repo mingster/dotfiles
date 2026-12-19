@@ -325,6 +325,15 @@ for kept in t-own t-live e1-unknown e2-live; do
 done
 grep -q 'terminals closed=6 kept=4' "$tmp/output"
 echo 'ok apply closes settled, exited and unowned local terminals; own and live kept; unknown owner on another environment kept'
+# A scheduled child caps the terminal step, so slow closes cannot starve the worktree prune that frees disk.
+rm -f "$fake/closed.log"
+echo "[$(t t-own),$(t t-done),$(t t-live),$(t t-unknown),$(t t-exited false)]" > "$fake/local.terminals"
+echo "[$(t e1-done),$(t e1-unknown),$(t e1-exited false)]" > "$fake/env-a.terminals"
+echo "[$(t e2-gone),$(t e2-live)]" > "$fake/env-b.terminals"
+WRAP_UP_SCHEDULED_CHILD=1 WRAP_UP_TERMINAL_BUDGET=0 bash "$here/wrap-up.sh" --apply > "$tmp/output" 2>&1 || true
+test ! -e "$fake/closed.log" || { echo 'terminal budget spent but a terminal was closed'; exit 1; }
+grep -Fq 'terminal closes used their time limit' "$tmp/output" || { echo 'no terminal budget warning'; exit 1; }
+echo 'ok a spent terminal budget closes nothing and leaves the rest for the next run'
 # Real orca output differs from the cases above: a released dispatch has no agentTerminalHandle, its leftover terminals
 # still report connected and writable with no agent identity, and a pane from worker-pane.sh is just such a terminal.
 # So terminals are linked to dispatches by worktree path. Every worker-list page must be read.
