@@ -5981,17 +5981,26 @@ def is_builder_scan_role(role):
     return role in _BUILDER_ROLES
 
 
-_ALLOWED_SECTION_RE = re.compile(r'^## Allowed files\b[^\n]*\n(.*?)(?=^## |\Z)', re.I | re.M | re.S)
+_ALLOWED_START_RE = re.compile(r'^(?:## Allowed files\b|(?:\*\*Allowed files:\*\*|Allowed files:)(.*))', re.I)
+_ALLOWED_STOP_RE = re.compile(r'^(?:#|(?:- )?\*\*[^*]+:\*\*|[A-Z][A-Za-z -]*: )')
 
 
 def issue_scan_allowed_paths(issue):
-    """The paths in the `## Allowed files` bullets of the brief, else of the body. A bullet gives every backticked
-    name, or its first word."""
+    """The path-like names under `## Allowed files` or an `Allowed files:` label, of the brief, else of the body.
+    Reads the forms brief-lint.sh and check-issue-overlap.sh accept."""
     for text in (issue_scan_brief_text(issue), issue.get('body') or ''):
-        section = _ALLOWED_SECTION_RE.search(text)
-        if section:
-            bullets = re.findall(r'^\s*[-*]\s+(\S.*)$', section.group(1), re.M)
-            return [path for line in bullets for path in (re.findall(r'`([^`]+)`', line) or line.split()[:1])]
+        paths, inside = [], False
+        for line in re.sub(r'^```.*?^```', '', text, flags=re.M | re.S).splitlines():
+            start = _ALLOWED_START_RE.match(line)
+            if start:
+                inside, line = True, start.group(1) or ''
+            elif _ALLOWED_STOP_RE.match(line):
+                inside = False
+            if inside:
+                names = (word.lstrip('-*([`"\'').rstrip('.,;:)]`"\'') for word in re.split(r'[\s,]+', line))
+                paths += [name for name in names if name != 'N/A' and re.search(r'/|\.[A-Za-z0-9]+$', name)]
+        if paths:
+            return paths
     return []
 
 
@@ -7318,7 +7327,10 @@ def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=
         command += ['--route-override', 'Strong rework (#1396)']
     elif strong:
         command += ['--tier', 'strong']
-    if issue_scan_sensitive(pr_row) or dotfiles_code_paths(repo, pr_file_paths(pr_row)):
+    changed = pr_file_paths(pr_row)
+    if len(changed) >= _sibling('pr_tier', 'pr-tier.py').FILES_LIMIT:
+        changed = changed + ['unlisted']  # gh cuts the file list there, so the rest may be code
+    if issue_scan_sensitive(pr_row) or dotfiles_code_paths(repo, changed):
         command.append('--sensitive')
     return [part for part in command if part]
 

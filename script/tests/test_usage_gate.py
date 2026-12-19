@@ -3663,6 +3663,25 @@ class DotfilesBuilds2703(unittest.TestCase):
         issue = {**self.issue(self.DOCS), "comments": [{"body": "## Acceptance\n- [ ] x\n" + self.CODE}]}
         self.assertTrue(self.fw.dotfiles_code_build(self.DOTFILES, issue))
 
+    def test_every_accepted_allowed_files_form_is_read(self):
+        forms = ("**Allowed files:**\n- {}\n", "**Allowed files:** {}\n", "Allowed files: {}\n",
+                 "## Allowed files\n{}\n", "## Allowed files\n- `{}` (add a `role:ops` note)\n",
+                 "## Allowed files\n- {}\n\n**Out of scope:**\n- script/other.py\n",
+                 "## Allowed files\n- {}\n\n### Notes\nscript/other.py\n",
+                 "```\n## Allowed files\n- script/example.py\n```\n## Allowed files\n- {}\n")
+        for form in forms:
+            for path, code in (("script/usage-gate.py", True), ("docs/agents/team-reference.md", False)):
+                with self.subTest(form=form, path=path):
+                    issue = self.issue(form.format(path))
+                    self.assertEqual(self.fw.dotfiles_code_build(self.DOTFILES, issue), code)
+        unbackticked = self.issue("## Allowed files\n- docs/a.md and script/foo.py\n")
+        self.assertTrue(self.fw.dotfiles_code_build(self.DOTFILES, unbackticked))
+
+    def test_a_truncated_pr_file_list_counts_as_code(self):
+        files = [{"path": "docs/%d.md" % i} for i in range(100)]
+        pr = {"number": 8, "headRefOid": "a" * 40, "files": files, "comments": []}
+        self.assertIn("--sensitive", self.fw.build_rework_start_command(self.config, self.DOTFILES, pr))
+
     def test_rework_of_a_code_pr_is_sensitive_and_a_docs_pr_is_not(self):
         for path, expected in (("script/fleet-watch.py", True), ("docs/a.md", False)):
             pr = {"number": 8, "headRefOid": "a" * 40, "files": [{"path": path}], "comments": []}
