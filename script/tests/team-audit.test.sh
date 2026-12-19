@@ -217,6 +217,20 @@ if ! echo "$out" | grep -q '(squash edit)' && echo "$out" | grep -q '(blank only
   pass=$((pass+1)); echo "ok   Owner-approved: above a blank line before Co-authored-by: is a receipt; an empty one is not"
 else fail=$((fail+1)); echo "FAIL squash receipt"; echo "$out"; fi
 
+# 2697. With ROLE_RECEIPT_BASE unset the script uses its recorded baseline. A tag named after the first default sha
+# stands in for that commit.
+setup; ( cd "$D" && git init -q ); commit "$D" base
+printf -- '---\nname: dev\n---\nbody\n' > "$D/templates/agent-team/.claude/agents/dev.md"; commit "$D" "reviewed before baseline"
+git -C "$D" tag eabe2342
+echo after >> "$D/templates/agent-team/.claude/agents/dev.md"; commit "$D" "after baseline"
+out=$(env -u ROLE_RECEIPT_BASE DOTFILES="$D" "$here/team-audit.sh" "$P" 2>&1); code=$?
+if [ "$code" = 1 ] && echo "$out" | grep -q '(after baseline)$' && [ "$(echo "$out" | grep -c '^FINDING receipt')" = 1 ]; then
+  pass=$((pass+1)); echo "ok   unset ROLE_RECEIPT_BASE uses the default baseline; later unapproved commits are findings"
+else fail=$((fail+1)); echo "FAIL default baseline (exit $code)"; echo "$out"; fi
+out=$(ROLE_RECEIPT_BASE="$(git -C "$D" rev-parse HEAD~2)" DOTFILES="$D" "$here/team-audit.sh" "$P" 2>&1)
+if echo "$out" | grep -q '(reviewed before baseline)$'; then pass=$((pass+1)); echo "ok   ROLE_RECEIPT_BASE env overrides the default"
+else fail=$((fail+1)); echo "FAIL env override"; echo "$out"; fi
+
 # --report: checks plus metrics (fake gh counts the calls), real bun runs team-audit-metrics.ts
 if ! command -v bun >/dev/null 2>&1; then fail=$((fail+1)); echo "FAIL --report tests need bun on PATH"
 else

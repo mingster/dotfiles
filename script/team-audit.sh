@@ -25,7 +25,8 @@
 #   receipt   every non-merge commit touching role files (templates/agent-team/.claude/agents/ in
 #             DOTFILES, .claude/agents/ in each project) carries an "Owner-approved:" trailer (owner
 #             rule 2026-11-02). Only commits after the baseline count: ROLE_RECEIPT_BASE holds the shas
-#             recorded at the last audit, space separated, and each repo uses the first one it contains.
+#             recorded at the last audit (unset or empty: the default set below), space separated,
+#             and each repo uses the first one it contains.
 #             A repo with none falls back to commits since 2026-11-03.
 #
 # --report runs the checks, then script/team-audit-metrics.ts per project (two gh calls each, stage
@@ -46,6 +47,8 @@ set -uo pipefail
 DOTFILES="${DOTFILES:-$HOME/dotfiles}"
 BUDGET="${ROLE_WORD_BUDGET:-800}"
 LOCAL_SKILLS="${LOCAL_SKILLS:-orca-team}"
+# Owner reviewed HEADs of 2026-12-19 (#2697). How to bump: docs/agents/team-audit.md.
+ROLE_RECEIPT_BASE="${ROLE_RECEIPT_BASE:-eabe2342 990a0bd26e dc9cfb01c}"
 HELPERS="worker-panes.sh worker-pane.sh worker-pane-close.sh worker-pane-retry.sh worker-watch.sh role-colors.tsv"
 TEMPLATE="$DOTFILES/templates/agent-team"
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -112,7 +115,7 @@ fi
 
 report=0
 case "${1:-}" in
-  -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,43p' "$0"; exit 0 ;;
   --report) report=1; shift ;;
 esac
 case "${1:-}" in -*) echo "team-audit: unknown flag $1" >&2; exit 2 ;; esac
@@ -389,7 +392,7 @@ receipt_check() { # <repo root> <role path inside it>
   local top rows sha receipt subject base range=() b
   top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || return 0
   [ "$(cd "$top" && pwd -P)" = "$(cd "$1" && pwd -P)" ] || return 0
-  for b in ${ROLE_RECEIPT_BASE:-}; do
+  for b in $ROLE_RECEIPT_BASE; do
     base=$(git -C "$1" rev-parse -q --verify "$b^{commit}" 2>/dev/null) && { range=("$base..HEAD"); break; }
   done
   [ ${#range[@]} -gt 0 ] || range=(--since="2026-11-03 00:00")
