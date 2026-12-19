@@ -1,5 +1,6 @@
 """#2454: stop issue_scan at target_workers, emit under-floor notice. #2695: fleet defaults 12 / 18 / 18."""
 import importlib.util
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -55,6 +56,11 @@ class WorkOrderSettingsDefault(unittest.TestCase):
     def test_no_work_order_block_takes_the_fleet_defaults(self):
         self.assertEqual(fw.work_order_settings({}), (12, 18))
         self.assertEqual(fw.work_order_max_workers({}), 18)
+
+    def test_example_config_records_the_same_defaults(self):
+        example = json.loads((Path(__file__).parent.parent / 'fleet-watch.config.example.json').read_text())
+        self.assertEqual({k: example['work_order'][k] for k in fw.WORK_ORDER_DEFAULTS}, fw.WORK_ORDER_DEFAULTS)
+        self.assertEqual(fw.WORK_ORDER_DEFAULTS, {'min_active': 12, 'target_workers': 18, 'max_workers': 18})
 
     def test_null_or_false_block_turns_the_work_order_off(self):
         for off in (None, False):
