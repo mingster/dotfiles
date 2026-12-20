@@ -29,5 +29,18 @@ check_maps script/fleet-watch.py 1
 dupes=$(find "$here/script" -name '*.test.sh' -exec basename {} \; | sort | uniq -d)
 [ -z "$dupes" ] || bad "shared test basenames: $dupes"
 
+review_yml="$here/.github/workflows/review.yml"
+[ -f "$review_yml" ] || bad "missing .github/workflows/review.yml"
+if [ -f "$review_yml" ]; then
+  review_code=$(grep -vE '^[[:space:]]*#' "$review_yml")
+  if grep -qE 'usage-gate\.py.*--provider([=[:space:]]|$)' <<<"$review_code"; then
+    bad "review.yml must not hardcode usage-gate.py --provider (deadlocks cross-family cold review)"
+  fi
+  grep -q 'heavy-gate\.sh' <<<"$review_code" \
+    || bad "review.yml must run pr-review.sh through heavy-gate.sh"
+  grep -q 'script/pr-review\.sh' <<<"$review_code" \
+    || bad "review.yml must invoke script/pr-review.sh"
+fi
+
 [ "$fail" -eq 0 ] && echo "pipeline-wiring: PASS"
 exit "$fail"

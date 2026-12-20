@@ -24,6 +24,5 @@ jobs:
           REVIEW_POST_STATUS: "1"
         run: |
           export PATH="$HOME/.node_modules/bin:$PATH"
-          python3 "$HOME/dotfiles/script/usage-gate.py" --provider claude check
           bash "$HOME/dotfiles/script/heavy-gate.sh" --memory-mb 1024 -- \
             bash "$HOME/dotfiles/script/pr-review.sh" "$PR" "$HEAD_SHA"
