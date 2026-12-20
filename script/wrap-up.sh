@@ -540,7 +540,7 @@ scheduled_round() {
   done < <(printf '%s' "$list_json" | jq -r '.result.repos[] | select(.kind == "git") | .path')
   if [ "$round_kind" = daily ]; then
     host_left=$((round_limit-(SECONDS-started)))
-    [ "$host_left" -le "${WRAP_UP_DAILY_HOST_BUDGET:-300}" ] || host_left=${WRAP_UP_DAILY_HOST_BUDGET:-300}
+    [ "$host_left" -le "${WRAP_UP_DAILY_HOST_BUDGET:-180}" ] || host_left=${WRAP_UP_DAILY_HOST_BUDGET:-180}
     daily_extras "$host_left" "$detail_file" || fails="${fails:+$fails; }$extras_fail"
     # Read before this round's cleanup starts: it is the outcome of the last one.
     weekly_note="weekly=$(weekly_last "$weekly_state" "$weekly_launch")"
@@ -592,13 +592,54 @@ scheduled_round() {
     if [ "$left" -lt "$child_limit" ] && { [ -n "${WRAP_UP_PRECHECK_TIMEOUT:-}${WRAP_UP_SCHEDULED_ROUND_LIMIT:-}${WRAP_UP_SCHEDULED_REPO_LIMIT:-}" ] || [ "$((SECONDS-started))" -gt 0 ]; }; then
       child_limit=$left
     fi
-    # Daily: the repos after this one keep a minimum, so one slow repo cannot leave them no time (a large repo used 416 s).
+    # Daily: fair proportional share across remaining repos, holding back WRAP_UP_DAILY_GIT_CLEAR_RESERVE for git_clear
+    # and kill_grace so even a killed child leaves the reserved floor intact for later repos and git_clear.
     if [ "$round_kind" = daily ]; then
+      local repos_left later_repos per_repo_floor git_clear_reserve avail fair_share max_child last_cap
       repo_seen=$((repo_seen+1))
-      repo_reserve=$(( (${#daily_repos[@]} - repo_seen) * ${WRAP_UP_DAILY_REPO_RESERVE:-30} ))
-      [ "$repo_reserve" -le 0 ] || [ "$((left - repo_reserve))" -lt 60 ] || [ "$child_limit" -le "$((left - repo_reserve))" ] || child_limit=$((left - repo_reserve))
+      repos_left=$(( ${#daily_repos[@]} - repo_seen + 1 ))
+      later_repos=$(( repos_left - 1 ))
+      per_repo_floor=${WRAP_UP_DAILY_REPO_RESERVE:-30}
+      git_clear_reserve=${WRAP_UP_DAILY_GIT_CLEAR_RESERVE:-60}
+      repo_reserve=$(( later_repos * per_repo_floor ))
+      [ "$later_repos" -eq 0 ] || repo_reserve=$(( repo_reserve + kill_grace ))
+      avail=$(( left - git_clear_reserve ))
+      [ "$avail" -ge "$(( repos_left * per_repo_floor ))" ] || avail=$left
+      fair_share=$(( avail / repos_left ))
+      [ "$later_repos" -eq 0 ] || fair_share=$(( fair_share - kill_grace ))
+      [ "$fair_share" -ge "$per_repo_floor" ] || fair_share=$per_repo_floor
+      max_child=$(( left - repo_reserve ))
+      if [ "$max_child" -ge "$per_repo_floor" ] && [ "$child_limit" -gt "$max_child" ]; then
+        child_limit=$max_child
+      fi
+      if [ "$later_repos" -gt 0 ] && [ "$fair_share" -gt 0 ] && [ "$child_limit" -gt "$fair_share" ]; then
+        child_limit=$fair_share
+      fi
+      if [ -n "${WRAP_UP_DAILY_REPO_MAX:-}" ] && [ "$child_limit" -gt "$WRAP_UP_DAILY_REPO_MAX" ]; then
+        child_limit=$WRAP_UP_DAILY_REPO_MAX
+      fi
+      if [ "$repos_left" -eq 1 ] && [ "$git_clear_reserve" -gt 0 ]; then
+        last_cap=$(( left - git_clear_reserve - kill_grace ))
+        [ "$last_cap" -ge "$per_repo_floor" ] || last_cap=$(( left - git_clear_reserve ))
+        if [ "$last_cap" -ge "$per_repo_floor" ] && [ "$child_limit" -gt "$last_cap" ]; then
+          child_limit=$last_cap
+        fi
+      fi
+      [ "$child_limit" -ge 1 ] || child_limit=1
     fi
     kill_limit=$((child_limit+kill_grace))
+    local child_call_timeout=${WRAP_UP_SCHEDULED_CALL_TIMEOUT:-30}
+    local child_terminal_budget=${WRAP_UP_SCHEDULED_TERMINAL_BUDGET:-60}
+    local child_worktree_budget=${WRAP_UP_SCHEDULED_WORKTREE_BUDGET:-120}
+    if [ "$round_kind" = daily ]; then
+      local t_cap=$(( child_limit / 3 )) w_cap=$(( child_limit / 2 )) c_cap=$(( child_limit / 3 ))
+      [ "$t_cap" -ge 10 ] || t_cap=$child_limit
+      [ "$w_cap" -ge 10 ] || w_cap=$child_limit
+      [ "$c_cap" -ge 5 ] || c_cap=$child_limit
+      [ "$child_terminal_budget" -le "$t_cap" ] || child_terminal_budget=$t_cap
+      [ "$child_worktree_budget" -le "$w_cap" ] || child_worktree_budget=$w_cap
+      [ "$child_call_timeout" -le "$c_cap" ] || child_call_timeout=$c_cap
+    fi
     printf '%s repo %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$repo_path" >> "$detail_file"
     # The child stops itself at its budget; the grace only kills a run hung outside its bounded calls.
     # Each slow step has its own cap so one fetch, release, pane sweep or main update cannot spend the round.
@@ -612,12 +653,12 @@ scheduled_round() {
     WRAP_UP_ROUND_LEDGER=$child_ledger WRAP_UP_SCHEDULED_CHILD=1 WRAP_UP_SKIP_HOST_WIDE=$host_wide_done WRAP_UP_TOTAL_TIMEOUT=$child_limit \
       WRAP_UP_TERMINALS_SNAPSHOT=$round_state/$round_name.terminals \
       WRAP_UP_DISPATCH_SNAPSHOT=$round_state/$round_name.dispatches \
-      WRAP_UP_CALL_TIMEOUT=${WRAP_UP_SCHEDULED_CALL_TIMEOUT:-30} \
+      WRAP_UP_CALL_TIMEOUT=$child_call_timeout \
       WRAP_UP_PANE_TIMEOUT=${WRAP_UP_SCHEDULED_PANE_TIMEOUT:-20} \
       WRAP_UP_MAIN_TIMEOUT=${WRAP_UP_SCHEDULED_MAIN_TIMEOUT:-20} \
       WRAP_UP_RELEASE_BUDGET=${WRAP_UP_SCHEDULED_RELEASE_BUDGET:-25} \
-      WRAP_UP_WORKTREE_BUDGET=${WRAP_UP_SCHEDULED_WORKTREE_BUDGET:-120} \
-      WRAP_UP_TERMINAL_BUDGET=${WRAP_UP_SCHEDULED_TERMINAL_BUDGET:-60} \
+      WRAP_UP_WORKTREE_BUDGET=$child_worktree_budget \
+      WRAP_UP_TERMINAL_BUDGET=$child_terminal_budget \
       WRAP_UP_OPTIONAL_STEP=${WRAP_UP_SCHEDULED_OPTIONAL_STEP:-20} \
       daily_child "$kill_limit" "$wrap_up" "$child_mode" "$repo_path" "$detail_file" "$repo_pipe" ${repo_env[@]+"${repo_env[@]}"}
     code=$?
@@ -1387,8 +1428,12 @@ refresh_refs() {
   git for-each-ref --format='%(refname) %(objectname)' refs/remotes/origin > "$tmp/remote-planned"
   git rev-parse --verify origin/main >/dev/null
   # One PR lookup for all local and remote branches. An open PR wins over an older closed PR.
+  local prs_len=0 prs_rc=0 n=0
   pr_ok=1
+  merged_prs_ok=0
+  open_prs_ok=1
   if ! bounded gh pr list --state all --limit 1000 --json headRefName,headRefOid,state > "$tmp/prs"; then
+    prs_rc=$bounded_rc
     echo 'Warning: PR lookup unavailable; using ancestry only, stale branches not listed.' >&2
     lookup_failed 'PR lookup' 'unavailable; closed-PR branches not cleaned this run'
     echo '[]' > "$tmp/prs"; pr_ok=0
@@ -1398,10 +1443,11 @@ refresh_refs() {
   jq -r 'group_by(.headRefName)[] | select(any(.[]; .state == "OPEN") | not) | select(any(.[]; .state == "MERGED" or .state == "CLOSED")) | .[0].headRefName' "$tmp/prs" > "$tmp/closed"
   jq -r 'group_by(.headRefName)[] | select(any(.[]; .state == "OPEN") | not) | .[] | select(.state == "MERGED") | .headRefOid // empty' "$tmp/prs" > "$tmp/merged-heads"
   jq -r '.[] | select(.state == "OPEN") | .headRefOid // empty' "$tmp/prs" | sort -u > "$tmp/open-heads"
+  prs_len=$(jq 'length' "$tmp/prs")
   # The prune deletes every branch without an open PR, so it asks for open PRs alone: the list above stops at 1000 of any state.
-  # A list that reaches its limit may be cut short, so it counts as unreadable.
-  if [ "$prune" -eq 1 ]; then
-    local n
+  # A list that reaches its limit may be cut short, so it counts as unreadable. Also needed before trusting a fallback merged list
+  # (skipped after a timeout so one slow lookup is not retried and double-deferred).
+  if [ "$prune" -eq 1 ] || { [ "$pr_ok" -eq 0 ] && [ "$prs_rc" -ne 124 ]; } || [ "$prs_len" -ge 1000 ]; then
     if bounded gh pr list --state open --limit 1000 --json headRefName,headRefOid > "$tmp/open-prs" \
       && n=$(jq -e 'if type == "array" then length else error end' "$tmp/open-prs" 2>/dev/null) && [ "$n" -lt 1000 ]; then
       { cat "$tmp/open"; jq -r '.[] | .headRefName // empty' "$tmp/open-prs"; } | sort -u > "$tmp/open.all" && mv "$tmp/open.all" "$tmp/open"
@@ -1409,9 +1455,28 @@ refresh_refs() {
     else open_prs_ok=0
     fi
   fi
+  # When the full PR list failed (not timed out) or hit its 1000-row cap, batch-fetch merged PR head SHAs so squash-merged
+  # clean worktrees are still recognized as settled once the open PR list is confirmed complete.
+  if { { [ "$pr_ok" -eq 0 ] && [ "$prs_rc" -ne 124 ]; } || [ "$prs_len" -ge 1000 ]; } && [ "$open_prs_ok" -eq 1 ]; then
+    if bounded gh pr list --state merged --limit 200 --json headRefName,headRefOid > "$tmp/merged-prs" \
+      && jq -e 'type == "array"' "$tmp/merged-prs" >/dev/null 2>&1; then
+      {
+        cat "$tmp/merged-heads"
+        jq -r --rawfile open "$tmp/open" --rawfile open_heads "$tmp/open-heads" '
+          ($open | split("\n") | map(select(. != ""))) as $ob
+          | ($open_heads | split("\n") | map(select(. != ""))) as $oh
+          | .[] | select((.headRefName // "") as $b | ($ob | index($b)) == null)
+          | (.headRefOid // "") as $h
+          | select($h != "" and ($oh | index($h)) == null)
+          | $h
+        ' "$tmp/merged-prs"
+      } | sort -u > "$tmp/merged-heads.all" && mv "$tmp/merged-heads.all" "$tmp/merged-heads"
+      merged_prs_ok=1
+    fi
+  fi
 }
 fetch_ok=1; open_prs_ok=1
-pr_ok=1
+pr_ok=1; merged_prs_ok=0
 echo '[]' > "$tmp/prs"
 : > "$tmp/open"
 : > "$tmp/closed"
@@ -1566,11 +1631,16 @@ next_page_cursor() {
 }
 # $tmp/h-local-pages keeps this host's pages: the worktree step below reuses them instead of paging the whole history again.
 read_dispatches() {
-  local eargs=() wargs run run_cursor='' cursor
+  local eargs=() wargs run run_cursor='' cursor base_call_timeout=$call_timeout
   [ -z "$1" ] || eargs=(--environment "$1")
   : > "$tmp/h-runs"
   : > "$tmp/h-cursors"
   while :; do
+    if terminal_budget_spent; then
+      echo 'Warning: terminal closes used their time limit; the rest wait for the next run.' >&2
+      defer_item 'terminals' 'time limit used; next run'; return 1
+    fi
+    terminal_cap_call_timeout "$base_call_timeout"
     wargs=(); [ -z "$run_cursor" ] || wargs=(--cursor "$run_cursor")
     if ! "$orca" orchestration run-list ${eargs[@]+"${eargs[@]}"} ${wargs[@]+"${wargs[@]}"} --full --json > "$tmp/h-page" 2>/dev/null \
       || ! jq -e '.ok != false and (.result.runs | type == "array") and (.result.truncated != true)' "$tmp/h-page" >/dev/null 2>&1 \
@@ -1586,6 +1656,11 @@ read_dispatches() {
     cursor=''
     : > "$tmp/h-cursors"
     while :; do
+      if terminal_budget_spent; then
+        echo "Warning: dispatch discovery hit terminal time limit on ${1:-local}; closing no terminals." >&2
+        defer_item 'terminals' 'time limit used; next run'; return 1
+      fi
+      terminal_cap_call_timeout "$base_call_timeout"
       wargs=(--run "$run" --limit 100); [ -z "$cursor" ] || wargs+=(--cursor "$cursor")
       if ! "$orca" orchestration worker-list ${eargs[@]+"${eargs[@]}"} "${wargs[@]}" --json > "$tmp/h-page" 2>/dev/null \
         || ! jq -e '.ok != false and (.result.workers | type == "array") and (.result.truncated != true)' "$tmp/h-page" >/dev/null 2>&1; then
@@ -1602,17 +1677,32 @@ read_dispatches() {
     done
   done 3< "$tmp/h-runs"
 }
+terminal_cap_call_timeout() { # <base call timeout>: cap call_timeout inside terminal_dispatches to remaining terminal budget
+  local base=$1 rem
+  call_timeout=$base
+  if [ -n "${WRAP_UP_SCHEDULED_CHILD:-}" ] && [ -n "${WRAP_UP_TERMINAL_BUDGET:-}" ]; then
+    rem=$((terminal_step_start + WRAP_UP_TERMINAL_BUDGET - SECONDS))
+    [ "$rem" -ge 1 ] || rem=1
+    [ "$rem" -ge "$call_timeout" ] || call_timeout=$rem
+  fi
+}
 terminal_dispatches() {
-  local env_id
+  local env_id base_call_timeout=$call_timeout
+  local call_timeout=$base_call_timeout
   : > "$tmp/h-workers"
   : > "$tmp/h-local-pages"
   : > "$tmp/h-coordinators"
   : > "$tmp/h-release-rows"
+  terminal_cap_call_timeout "$base_call_timeout"
   if ! "$orca" environment list --json > "$tmp/envs" 2>/dev/null || ! jq -e '.ok != false and (.result.environments | type == "array") and (.result.truncated != true)' "$tmp/envs" >/dev/null 2>&1; then
     echo 'Warning: Orca environment list unavailable; closing no terminals.' >&2; return 1
   fi
   read_dispatches '' || return 1
   while IFS= read -r env_id <&3; do
+    if terminal_budget_spent; then
+      echo 'Warning: terminal closes used their time limit; the rest wait for the next run.' >&2
+      defer_item 'terminals' 'time limit used; next run'; return 1
+    fi
     [ -z "$env_id" ] || read_dispatches "$env_id" || return 1
   done 3< <(jq -r '.result.environments[] | .id // .name // empty' "$tmp/envs")
 }
@@ -1855,6 +1945,7 @@ release_finished_workers() {
       | [(if $env == "" then "-" else $env end), .dispatchId, $act]]
     | unique_by([.[0], .[1]])[] | @tsv' "$tmp/h-release-rows")
 }
+terminal_step_start=$SECONDS
 if [ "$host_wide" -eq 1 ] && command -v "$orca_bin" >/dev/null 2>&1 && terminal_dispatches; then
   terminals_read=1
   terminal_step_start=$SECONDS
@@ -1866,7 +1957,11 @@ if [ "$host_wide" -eq 1 ] && command -v "$orca_bin" >/dev/null 2>&1 && terminal_
   [ -z "${WRAP_UP_SCHEDULED_CHILD:-}" ] || printf 'step terminals seconds=%s\n' "$SECONDS"
 fi
 gone_dispatches=${WRAP_UP_STATE_DIR-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team}/wrap-up-gone-dispatches
-if command -v "$orca_bin" >/dev/null 2>&1; then
+if [ "$host_wide" -eq 1 ] && [ "$terminals_read" -eq 0 ] && terminal_budget_spent; then
+  echo 'Warning: Orca dispatch discovery hit terminal time limit; retaining all worktrees this run.' >&2
+  defer_item 'worktrees' 'terminal discovery time limit used; all kept'
+  echo '*' >> "$tmp/active"
+elif command -v "$orca_bin" >/dev/null 2>&1; then
   # One terminal listing per scheduled round: the first repo's child reuses the listing its close step already made (no
   # second call), saves it, and later children read that file. A terminal this run closed or planned to close is dropped,
   # so the shared file never lists one. A terminal closed since then only keeps a worktree one more round (#1314).
@@ -2619,7 +2714,7 @@ process_worktree() {
   elif ! git -C "$path" status --porcelain --untracked-files=all > "$tmp/status"; then why='unreadable'
   elif active_worktree "$path"; then why='active or unknown Orca terminal'
   elif recent_worktree "$path"; then why="changed in the last ${WRAP_UP_RECENT_MIN:-30} minutes"
-  elif [ -n "${WRAP_UP_STRICT_KEEP:-}" ] && [ "$pr_ok" -eq 0 ]; then why='PR lookup unavailable'
+  elif [ -n "${WRAP_UP_STRICT_KEEP:-}" ] && [ "$pr_ok" -eq 0 ] && ! { [ "${merged_prs_ok:-0}" -eq 1 ] && [ "$open_prs_ok" -eq 1 ] && head_in_merged_pr "$head"; }; then why='PR lookup unavailable'
   elif [ -n "${WRAP_UP_STRICT_KEEP:-}" ] && { { [ -n "$branch" ] && grep -Fxq -- "$branch" "$tmp/open"; } || grep -Fxq -- "$head" "$tmp/open-heads"; }; then why='open PR'
   elif ! head_on_origin "$head" && ! head_in_merged_pr "$head"; then why='commits not on any remote (last copy)'
   elif [ -n "$branch" ] && ! head_in_merged_pr "$head" && local_unpushed "$branch"; then why="$unpushed_why"
