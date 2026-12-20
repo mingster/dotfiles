@@ -3026,11 +3026,9 @@ class Pauses(unittest.TestCase):
         grok = [c for c in result["candidates"] if c["provider"] == "grok"]
         self.assertEqual([c["eligible"] for c in grok], [True])
 
-    def test_the_committed_config_pauses_claude_until_2026_12_21(self):
+    def test_the_committed_config_has_no_pauses(self):
         pauses = ug.load_config()["pauses"]
-        self.assertEqual([(p["provider"], p["until"]) for p in pauses], [("claude", "2026-12-21")])
-        self.assertTrue(pauses[0]["reason"])
-        self.assertIsNot(pauses[0].get("match_family"), True)
+        self.assertEqual(pauses, [])
 
     def test_direct_claude_pause_blocks_claude_and_routes_builder_to_antigravity(self):
         during = ug.datetime(2026, 12, 20, 12, 0).timestamp()
@@ -3985,11 +3983,11 @@ class AntigravityHelium2727(unittest.TestCase):
         self.assertIsNone(result["selected"])
         self.assertEqual(result["candidates"][0]["verdict"], "model not recognized")
 
-    def test_helium_is_classified_as_strong_and_pauses_preserved(self):
+    def test_helium_is_classified_as_strong_and_pauses_cleared(self):
         with open(os.path.join(os.path.dirname(ug.__file__), "usage-gate.config.json")) as handle:
             cfg = json.load(handle)
         self.assertIn("helium", cfg["strong_models"])
-        self.assertEqual([(p["provider"], p["until"]) for p in cfg["pauses"]], [("claude", "2026-12-21")])
+        self.assertEqual(cfg["pauses"], [])
         self.assertEqual(ug.worker_weight({"model": "gemini-helium-high"}), 2.0)
 
     def test_presets_split_neon_and_helium_by_role(self):
@@ -4008,7 +4006,14 @@ class AntigravityHelium2727(unittest.TestCase):
         during = ug.datetime(2026, 12, 20, 12, 0).timestamp()
         reading = {"pct": 10, "resets_at": during + 86400, "observed_at": during}
         agy = {"gemini-pro": reading, "gemini-flash": reading, "claude": reading}
+        with open(ug.CONFIG) as handle:
+            cfg = json.load(handle)
+        cfg["pauses"] = [{"provider": "claude", "until": "2026-12-21", "reason": "test pause"}]
+        paused_cfg = os.path.join(self.tmp, "paused-usage-gate.config.json")
+        with open(paused_cfg, "w") as handle:
+            json.dump(cfg, handle)
         with mock.patch.object(ug, "STATE", self.tmp), \
+                mock.patch.object(ug, "CONFIG", paused_cfg), \
                 mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": self.PRESETS, "USAGE_GATE_PROJECT_PRESETS": ""}), \
                 mock.patch.dict(ug.READERS, {"claude": lambda: reading, "antigravity": lambda: agy}), \
                 mock.patch.object(ug, "active_pause", real_active_pause), \
