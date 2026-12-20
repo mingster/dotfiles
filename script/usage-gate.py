@@ -37,8 +37,8 @@ The verifier of a PR (qa-sdet, reviewer) comes from VERIFIERS, one table of buil
 ordered verifier families (owner 2026-11-21, #1305; ADR 0003, qa-sdet only; owner 2026-11-28, #2051: the cold reviewer
 has the same order): a Claude builder gets Grok when a Grok slot is free, else Antigravity (#2439), else a
 different Claude model; an Antigravity builder gets Claude, then Grok only when Claude is blocked, then
-Antigravity's own claude-opus-5-5-high and claude-sonnet-5-5-high (#2700); a Grok builder
-gets Claude (owner 2026-12-02, #2300; #2640). A Grok verifier needs a free slot: under GROK_MAX_LIVE live grok workers, and the
+Antigravity's own claude-opus-5-5-high and claude-sonnet-5-5-high as last resort (#2700, #2790); a Grok
+builder gets Claude, then Antigravity Gemini (owner 2026-12-02, #2300; #2640; #2790). A Grok verifier needs a free slot: under GROK_MAX_LIVE live grok workers, and the
 target host (pick --host, else any host) listed in grok_hosts of the fleet pull config when it has that key. A Grok reviewer runs on this host, so it needs the grok CLI on PATH (#2539). Usage left
 is not compared. Strong roles other than qa-sdet never select Grok.
 A Grok "402 usage balance exhausted" reply, fed to `exhausted --agent grok`, blocks Grok for 1 hour (#2224).
@@ -116,17 +116,19 @@ GROK_WEEKLY_COOLDOWN = 7 * 86400  # the screen names no reset time, so the block
 VERIFIERS = {
     "claude": ("grok", "gemini"),
     "gemini": ("claude", "grok"),
-    "grok": ("claude",),
+    "grok": ("claude", "gemini"),
 }
 # The cold reviewer (pr-review.sh) uses the same order since 2026-11-28 (#2051).
 REVIEWERS = VERIFIERS
-# A gemini builder's last resort when the Claude CLI and Grok are unavailable (#2700). Antigravity's own Claude
-# pool, so these rank after every VERIFIERS entry and are never offered for any other builder family.
+# A gemini builder's last resort when direct Claude CLI and Grok are both unavailable (#2700, #2790).
+# Antigravity's own Claude pool, so these rank strictly after every non-Claude Antigravity, direct Claude,
+# and Grok option, and are never offered for any other builder family.
 AGY_CLAUDE_VERIFIERS = (
     {"provider": "antigravity", "model": "claude-opus-5-5-high"},
     {"provider": "antigravity", "model": "claude-sonnet-5-5-high"},
 )
-# Strong Antigravity Claude subset for reviewer_strong with a Gemini builder (#2750).
+# Strong Antigravity Claude subset for reviewer_strong with a Gemini builder, strictly last resort
+# after direct Claude CLI and Grok are both unavailable (#2750, #2790).
 AGY_CLAUDE_STRONG_VERIFIERS = (
     {"provider": "antigravity", "model": "claude-opus-5-5-high"},
 )
@@ -1867,6 +1869,11 @@ def failed_pair(value):
     return provider.strip(), model.strip()
 
 
+def is_agy_claude(entry):
+    """True for Antigravity's Claude pool, which is strictly last resort after non-Claude agy, Claude CLI, and Grok."""
+    return entry["provider"] == "antigravity" and family(entry) == "claude"
+
+
 def _gated_model(entry):
     """Antigravity readings are per model; other providers share one pool."""
     if entry["provider"] == "antigravity":
@@ -1896,17 +1903,12 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     grok_last = role == "fullstack-dev" and not sensitive and not bounded
     if builder:
         chain = order_builder_chain(chain, sensitive=sensitive, bounded=bounded, grok_last=grok_last)
-    elif role in ("qa-sdet", "reviewer", REVIEWER_LIGHT_ROLE) and not any(entry["provider"] == "grok" for entry in chain):
+    elif role in ("qa-sdet", "reviewer", REVIEWER_LIGHT_ROLE, REVIEWER_STRONG_ROLE) and not any(entry["provider"] == "grok" for entry in chain):
         chain = [*chain, grok_entry(chain)]
     if role == REVIEWER_STRONG_ROLE and avoid == "gemini":
-        # Insert Strong Antigravity Claude directly after direct Claude entries so a paused/blocked direct Claude
-        # picks claude-opus-5-5-high instead of non-Strong Grok or a same-family Gemini fallback (#2750).
-        extras = [entry for entry in AGY_CLAUDE_STRONG_VERIFIERS if entry not in chain]
-        insert_at = 0
-        for idx, entry in enumerate(chain):
-            if entry["provider"] == "claude":
-                insert_at = idx + 1
-        chain = [*chain[:insert_at], *extras, *chain[insert_at:]]
+        # Append Strong Antigravity Claude after direct Claude and Grok so it is used only as last resort
+        # when both direct Claude CLI and Grok are unavailable (#2750, #2790).
+        chain = [*chain, *(entry for entry in AGY_CLAUDE_STRONG_VERIFIERS if entry not in chain)]
     elif verifiers is not None and avoid == "gemini":
         chain = [*chain, *(entry for entry in AGY_CLAUDE_VERIFIERS if entry not in chain)]
     if no_ui:  # a non-UI PR tries Grok first, then the rest (owner 2026-12-13, #2539)
@@ -1960,17 +1962,25 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         if candidate["eligible"]:
             allowed.append((index, candidate))
     chosen = None
+    if any(not is_agy_claude(pair[1]) for pair in allowed):
+        for _, candidate in allowed:
+            if is_agy_claude(candidate):
+                candidate["eligible"] = False
+        allowed = [pair for pair in allowed if not is_agy_claude(pair[1])]
     if verifiers is not None:
         if no_ui:
             first = ("grok",) if "grok" in verifiers else ()  # Grok first (#2539)
             verifiers = (*first, *(f for f in verifiers if f not in first))
-        allowed.sort(key=lambda pair: (pair[1]["provider"] == "antigravity" and family(pair[1]) == "claude",
-                                       verifiers.index(family(pair[1])), pair[0]))
+        allowed.sort(key=lambda pair: (is_agy_claude(pair[1]), verifiers.index(family(pair[1])), pair[0]))
     elif builder:
-        # Pace ranks builder picks only: an Antigravity pool under the minimum pace goes last among the allowed.
-        allowed.sort(key=lambda pair: (pair[1]["provider"] == "antigravity"
+        # Non-Claude Antigravity, direct Claude, and Grok always rank ahead of Antigravity's Claude pool;
+        # pace ranks builder picks after that: an Antigravity pool under the minimum pace goes last among the allowed.
+        allowed.sort(key=lambda pair: (is_agy_claude(pair[1]),
+                                       pair[1]["provider"] == "antigravity"
                                        and pair[1]["headroom_per_day"] is not None
                                        and pair[1]["headroom_per_day"] < ANTIGRAVITY_MIN_PACE, pair[0]))
+    else:
+        allowed.sort(key=lambda pair: (is_agy_claude(pair[1]), pair[0]))
     if allowed:
         chosen = allowed[0][1]
     if (role in ("qa-sdet", "reviewer", REVIEWER_LIGHT_ROLE) and avoid == "claude" and chosen is None

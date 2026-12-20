@@ -130,6 +130,26 @@ try:
     rc, res = run_cli(st3, ["check", "--provider", "claude", "--host", "niteking"], local_claude_pct=10.0)
     assert rc == 3 and res["verdict"] == "blocked", (rc, res)
 
+    # With remote Claude exhausted and Grok available, reviewer_strong --avoid-family gemini picks Grok, not agy Claude (#2790).
+    with mock.patch.object(ug, "grok_cli_here", return_value=True):
+        rc_grok, res_grok = run_cli(
+            st3,
+            ["pick", "--role", "reviewer_strong", "--host", "niteking", "--avoid-family", "gemini", "--json"],
+            local_claude_pct=10.0,
+            agy_claude_pct=10.0,
+        )
+    assert rc_grok == 0 and (res_grok["selected"]["provider"], res_grok["selected"]["model"]) == ("grok", "grok-4.7"), (rc_grok, res_grok)
+    assert all(not c["eligible"] for c in res_grok["candidates"] if c["provider"] == "antigravity" and c["model"].startswith("claude-")), res_grok["candidates"]
+
+    # With remote Claude exhausted and Grok builder, pick uses Antigravity non-Claude Gemini, never agy Claude (#2790).
+    rc_gb, res_gb = run_cli(
+        st3,
+        ["pick", "--role", "qa-sdet", "--host", "niteking", "--avoid-family", "grok", "--json"],
+        local_claude_pct=10.0,
+        agy_claude_pct=10.0,
+    )
+    assert rc_gb == 0 and (res_gb["selected"]["provider"], res_gb["selected"]["model"]) == ("antigravity", "gemini-4-neon-high"), (rc_gb, res_gb)
+
     rc_pick, res_pick = run_cli(
         st3,
         ["pick", "--role", "qa-sdet", "--host", "niteking", "--avoid-family", "gemini", "--avoid-provider", "grok", "--json"],

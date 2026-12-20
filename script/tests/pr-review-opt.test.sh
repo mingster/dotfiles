@@ -243,7 +243,7 @@ run_real_gate() {
   env \
     USAGE_GATE_PRESETS="$real/presets.json" \
     USAGE_GATE_PROJECT_PRESETS="" \
-    USAGE_GATE_ORCA=false \
+    USAGE_GATE_ORCA="${FAKE_ORCA:-false}" \
     USAGE_GATE_STATE="$real/state" \
     USAGE_GATE_CONFIG="$cfg" \
     USAGE_GATE_BANNER_FILE="$tmp/nonexistent-banner.json" \
@@ -252,11 +252,38 @@ run_real_gate() {
     python3 "$real/script/usage-gate.py" "$@"
 }
 
-# 1. Cross-family direct pick via usage-gate.py (claude paused -> picks antigravity/claude-opus-5-5-high for reviewer_strong --avoid-family gemini).
+# 1. Cross-family direct pick via usage-gate.py (#2750, #2790):
+#    - With direct Claude paused and no grok CLI on PATH, reviewer_strong --avoid-family gemini falls back to antigravity:claude-opus-5-5-high.
 picked_json=$(run_real_gate "$real/config-claude-paused.json" pick --role reviewer_strong --avoid-family gemini --json || true)
 picked_pair=$(jq -r 'if .selected then "\(.selected.provider):\(.selected.model)" else "NONE" end' <<<"$picked_json")
-[ "$picked_pair" = "antigravity:claude-opus-5-5-high" ] || fail "1a: expected antigravity:claude-opus-5-5-high for reviewer_strong avoid=gemini with claude paused, got $picked_pair"
-ok "1a: usage-gate picks antigravity:claude-opus-5-5-high directly for Strong Gemini PR when direct Claude paused"
+[ "$picked_pair" = "antigravity:claude-opus-5-5-high" ] || fail "1a: expected antigravity:claude-opus-5-5-high for reviewer_strong avoid=gemini with claude paused and no grok CLI, got $picked_pair"
+ok "1a: usage-gate picks antigravity:claude-opus-5-5-high as last resort when direct Claude paused and Grok unavailable"
+
+# 1a-grok. With direct Claude paused and grok CLI + Orca worker list available (0 live grok workers),
+#          reviewer_strong --avoid-family gemini MUST pick grok:grok-4.7, NOT antigravity:claude-opus-5-5-high.
+cat > "$tmp/bin/grok" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$tmp/bin/grok"
+cat > "$tmp/bin/fake-orca" <<'EOF'
+#!/usr/bin/env bash
+printf '{"ok":true,"result":{"scope":{"source":"all"},"workers":[]}}\n'
+EOF
+chmod +x "$tmp/bin/fake-orca"
+picked_grok_json=$(FAKE_ORCA="$tmp/bin/fake-orca" run_real_gate "$real/config-claude-paused.json" pick --role reviewer_strong --avoid-family gemini --json || true)
+rm -f "$tmp/bin/grok" "$tmp/bin/fake-orca"
+picked_grok_pair=$(jq -r 'if .selected then "\(.selected.provider):\(.selected.model)" else "NONE" end' <<<"$picked_grok_json")
+[ "$picked_grok_pair" = "grok:grok-4.7" ] || fail "1a-grok: expected grok:grok-4.7 ahead of antigravity:claude-opus-5-5-high, got $picked_grok_pair"
+agy_claude_elig=$(jq -r '[.candidates[] | select(.provider=="antigravity" and (.model|startswith("claude-"))) | .eligible] | any' <<<"$picked_grok_json")
+[ "$agy_claude_elig" = "false" ] || fail "1a-grok: antigravity/claude-* must not be eligible when Grok is available"
+ok "1a-grok: usage-gate picks grok:grok-4.7 before antigravity:claude-opus-5-5-high for Strong Gemini PR when direct Claude paused"
+
+# 1a-grok-builder. Grok builder with direct Claude paused picks antigravity:gemini-4-neon-high, never antigravity/claude-*.
+picked_gb_json=$(run_real_gate "$real/config-claude-paused.json" pick --role reviewer_strong --avoid-family grok --json || true)
+picked_gb_pair=$(jq -r 'if .selected then "\(.selected.provider):\(.selected.model)" else "NONE" end' <<<"$picked_gb_json")
+[ "$picked_gb_pair" = "antigravity:gemini-4-neon-high" ] || fail "1a-grok-builder: expected antigravity:gemini-4-neon-high for Grok builder with Claude paused, got $picked_gb_pair"
+ok "1a-grok-builder: usage-gate picks non-Claude Gemini for Grok builder when direct Claude paused"
 
 # 1b. pr-review.sh infers author_family=gemini from Builder line and picks claude-opus-5-5-high directly without same-family fallback.
 reset_fake

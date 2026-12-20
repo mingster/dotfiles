@@ -17,7 +17,7 @@ A start takes the first allowed entry (`usage-gate.py pick`; `~/.orca/presets.js
 | qa-sdet | The verifier table below (also `reviewer` and `reviewer_strong`, Antigravity `gemini-4-neon-high`) |
 | Every other role | Claude, then Antigravity `gemini-helium-high` (`tech-lead`, `release-manager`, `support-csm`), then Grok `grok-4.7` (`release-manager` host SSH stays on Claude) |
 
-Antigravity role split (owner 2026-12-20, #2727): Coordinator, Planner, Reviewer and Sales roles (`elon`, `architect-pm`, `secops-finops`, `qa-sdet`, `sales-marketing`, `reviewer`, `reviewer_strong`) stay on `gemini-4-neon-high`; executors and Light (`fullstack-dev`, `fullstack-dev-sensitive`, `fullstack-dev-strong`, `fullstack-dev-small` / Light, `tech-lead`, `release-manager`, `support-csm`) use `gemini-helium-high`.
+Antigravity role split (owner 2026-12-20, #2727): Coordinator, Planner, Reviewer and Sales roles (`elon`, `architect-pm`, `secops-finops`, `qa-sdet`, `sales-marketing`, `reviewer`, `reviewer_strong`) stay on `gemini-4-neon-high`; executors and Light (`fullstack-dev`, `fullstack-dev-sensitive`, `fullstack-dev-strong`, `fullstack-dev-small` / Light, `tech-lead`, `release-manager`, `support-csm`) use `gemini-helium-high`. Antigravity (`agy`) always prefers non Claude Gemini models ahead of any `antigravity/claude-*` model (owner 2026-12-21, #2790).
 
 `--sensitive` and Strong ignore `--bounded`. Complex debugging takes Claude (`fullstack-dev-debug`). A builder takes Antigravity only when Claude is blocked. Grill, root cause and audit workers pass `--avoid-family <coordinator family>`. Host caps set how many run. Antigravity has no Claude hooks or deny list: the `AGENTS.md` strike rule guards it.
 
@@ -28,8 +28,8 @@ Verifier table. `--no-ui` (no UI file) puts Grok first for `qa-sdet` and cold re
 | Builder family | Verifiers, in order | When all are blocked |
 | --- | --- | --- |
 | Claude | Grok (`grok-4.7`, while the host has under 2 live grok workers and no 402 or weekly limit; `qa-sdet` needs a `grok_hosts` host), then Antigravity (`gemini-4-neon-high`) | A different Claude model, tagged `same-family-different-model` |
-| Antigravity | Claude (`fable` high, then `opus` high), then Grok; with `--no-ui`: Grok, then Claude. Last in both: Antigravity's Claude pool (`--agent antigravity --model claude-opus-5-5-high`, then `claude-sonnet-5-5-high`) | Queue until the earliest reset |
-| Grok | Claude. Never Grok | Queue until Claude resets |
+| Antigravity | Claude (`fable` high, then `opus` high), then Grok (`grok-4.7`); with `--no-ui`: Grok, then Claude. Strictly last resort in all roles (including `reviewer_strong`) only when both direct Claude CLI and Grok are unavailable: Antigravity's Claude pool (`--agent antigravity --model claude-opus-5-5-high`, then `claude-sonnet-5-5-high`; `reviewer_strong` uses `claude-opus-5-5-high` only) | Queue until the earliest reset |
+| Grok | Claude, then Antigravity Gemini (`gemini-4-neon-high`; `reviewer_light` uses `gemini-helium-high`). Never Grok, never Antigravity Claude | Queue until the earliest reset |
 
 Docs only units and one small script (about 100 changed lines, one script plus test, nothing touching money, sign in, hooks, merge or deploy gates), run on Light.
 
@@ -76,7 +76,7 @@ Neon takes broad, multi step Worktree jobs. Claude (Fable for hard cases, else S
 - Small mechanical units (copy, one-file fixes) take the Light chain.
 - Bounded docs take `--agent grok --model grok-4.7` when a `grok_hosts` slot is free, then Claude, then Antigravity. Broad or ambiguous docs (also translation, deploys, Playground walkthroughs) start on `--agent antigravity --model gemini-4-neon-high`; before merge, audit its file list and new i18n keys (Gemini reformats files and copies English into tw and jp).
 - Sales copy, reviews, pricing and analysis stay Opus high. Neon high search grounding may supplement market research, competitor prices and Taiwan merchant lookups: a source URL per fact, spot checked by sales-marketing, else unused.
-- Antigravity's Claude models have own quota: on a startup quota message take the next provider, no retry.
+- Antigravity's Claude models have their own quota and are strictly a last resort after non Claude Antigravity Gemini models, direct Claude CLI, and Grok (`antigravity/claude-*` is never offered when any of those is available): on a startup quota message take the next provider, no retry.
 
 ## Role files and worker launch
 
