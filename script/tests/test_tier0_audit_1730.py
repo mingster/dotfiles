@@ -264,6 +264,110 @@ class Report(unittest.TestCase):
             text = ta.report(REPO, os.path.join(root, 'none.tsv'), 14, fetch=lambda *_a: [], now=time.time())
         self.assertIn('no PR picked', text)
 
+    def _run_enforce(self, statuses, unread=()):
+        sha = lambda n: ('%x' % n).rjust(40, '0')  # noqa: E731
+        with tempfile.TemporaryDirectory() as root:
+            log = os.path.join(root, 'a.tsv')
+            picks = [merged(i + 1, TEST_FILES) for i in range(len(statuses))]
+            ta.append_log(log, '2023-W46', REPO, picks, now=NOW)
+            comments = {}
+            for i, st in enumerate(statuses):
+                n = i + 1
+                if n in unread:
+                    comments[n] = None
+                elif st in ('PASS', 'FAIL'):
+                    comments[n] = [{'body': 'Audit: %s merged=%s' % (st, sha(n))}]
+                else:
+                    comments[n] = []
+            return ta.evaluate(REPO, log, 14, fetch=lambda _repo, n: comments[n], now=NOW + 3600, enforce=True)
+
+    def test_enforce_exits_zero_with_notice_when_fewer_than_five_samples(self):
+        text, code = self._run_enforce(['FAIL', 'FAIL', 'FAIL', 'FAIL'])
+        self.assertEqual(code, 0)
+        self.assertIn('insufficient samples (4/5 finished', text)
+        self.assertNotIn('BREACH', text)
+
+    def test_enforce_counts_only_finished_audits_not_pending_or_unread(self):
+        text, code = self._run_enforce(['FAIL', 'FAIL', 'FAIL', 'FAIL', 'pending', 'pending'], unread=(6,))
+        self.assertEqual(code, 0)
+        self.assertIn('insufficient samples (4/5 finished', text)
+        self.assertNotIn('BREACH', text)
+
+    def test_enforce_empty_log_exits_zero_with_insufficient_samples_notice(self):
+        with tempfile.TemporaryDirectory() as root:
+            text, code = ta.evaluate(REPO, os.path.join(root, 'none.tsv'), 14, fetch=lambda *_a: [], now=NOW, enforce=True)
+        self.assertEqual(code, 0)
+        self.assertIn('no PR picked', text)
+        self.assertIn('insufficient samples (0/5 finished', text)
+
+    def test_enforce_exits_nonzero_when_five_or_more_samples_exceed_bar(self):
+        text, code = self._run_enforce(['PASS', 'PASS', 'PASS', 'PASS', 'FAIL'])
+        self.assertEqual(code, 1)
+        breach_lines = [line for line in text.splitlines() if line.startswith('BREACH ')]
+        self.assertEqual(len(breach_lines), 1)
+        self.assertIn('tier0_audit_fail_rate', breach_lines[0])
+        self.assertIn('20.0%', breach_lines[0])
+        self.assertIn('n=5', breach_lines[0])
+
+    def test_enforce_exact_five_percent_passes_and_above_five_percent_breaches(self):
+        text_exact, code_exact = self._run_enforce(['PASS'] * 19 + ['FAIL'])
+        self.assertEqual(code_exact, 0)
+        self.assertNotIn('BREACH', text_exact)
+
+        text_over, code_over = self._run_enforce(['PASS'] * 18 + ['FAIL'])
+        self.assertEqual(code_over, 1)
+        self.assertIn('BREACH tier0_audit_fail_rate', text_over)
+        self.assertIn('n=19', text_over)
+
+    def test_enforce_zero_percent_with_five_samples_passes(self):
+        text, code = self._run_enforce(['PASS'] * 5)
+        self.assertEqual(code, 0)
+        self.assertNotIn('BREACH', text)
+        self.assertNotIn('insufficient samples', text)
+
+    def test_default_without_enforce_stays_exit_zero_on_breach(self):
+        sha = lambda n: ('%x' % n).rjust(40, '0')  # noqa: E731
+        with tempfile.TemporaryDirectory() as root:
+            log = os.path.join(root, 'a.tsv')
+            ta.append_log(log, '2023-W46', REPO, [merged(i + 1, TEST_FILES) for i in range(5)], now=NOW)
+            comments = {i + 1: [{'body': 'Audit: %s merged=%s' % ('FAIL' if i == 0 else 'PASS', sha(i + 1))}] for i in range(5)}
+            text, code = ta.evaluate(REPO, log, 14, fetch=lambda _repo, n: comments[n], now=NOW + 3600, enforce=False)
+        self.assertEqual(code, 0)
+        self.assertIn('over the bar', text)
+        self.assertNotIn('BREACH', text)
+
+    def test_cli_enforce_flag_exits_one_on_breach(self):
+        with tempfile.TemporaryDirectory() as root:
+            log = os.path.join(root, 'a.tsv')
+            ta.append_log(log, '2023-W46', REPO, [merged(i + 1, TEST_FILES) for i in range(5)], now=time.time())
+            # Fake gh on PATH returning FAIL for PR 1 and PASS for PRs 2..5
+            fake_bin = os.path.join(root, 'bin')
+            os.mkdir(fake_bin)
+            gh_path = os.path.join(fake_bin, 'gh')
+            Path(gh_path).write_text(
+                '#!/usr/bin/env python3\n'
+                'import json, sys\n'
+                'pr = int(sys.argv[3])\n'
+                'sha = ("%x" % pr).rjust(40, "0")\n'
+                'st = "FAIL" if pr == 1 else "PASS"\n'
+                'print(json.dumps({"comments": [{"body": f"Audit: {st} merged={sha}"}]}))\n',
+                encoding='utf-8',
+            )
+            os.chmod(gh_path, 0o755)
+            env = dict(os.environ, PATH=fake_bin + os.pathsep + os.environ.get('PATH', ''))
+            proc = subprocess.run(
+                ['python3', str(HERE.parent / 'tier0-audit.py'), 'report', '--repo', REPO, '--log', log, '--enforce'],
+                capture_output=True, text=True, env=env, timeout=15, check=False,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn('BREACH tier0_audit_fail_rate', proc.stdout)
+
+            proc_no_enforce = subprocess.run(
+                ['python3', str(HERE.parent / 'tier0-audit.py'), 'report', '--repo', REPO, '--log', log],
+                capture_output=True, text=True, env=env, timeout=15, check=False,
+            )
+            self.assertEqual(proc_no_enforce.returncode, 0, proc_no_enforce.stdout + proc_no_enforce.stderr)
+
 
 class AuditFamily(unittest.TestCase):
     """#1765: the auditor is another model family than the PR builders, or tagged same-family-different-model."""
