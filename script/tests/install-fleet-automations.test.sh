@@ -444,7 +444,7 @@ DOTFILES="$ta_dot" TEAM_AUDIT_DAILY_LOG="$ta_daily_log" AUTOMATION_TRACE_SUMMARY
   bash "$ta_dot/script/automation-precheck-team-audit-daily.sh"
 check 'daily precheck passes --check --auto-file' grep -q '^args=--check --auto-file$' "$ta_daily_log"
 check 'daily precheck emits structured digest line' grep -q '^digest: findings=1 warns=1 filed=1 escalated=0 circuit_breaker=0 rate_cap=0 dedup=0 cooldown=0 refused=0 digest_only=1 exit=0$' "$ta_daily_log"
-check 'daily precheck emits one-line summary' grep -q '^findings=1 filed=1 escalated=0 digest=1 dedup=0 cooldown=0 rate_cap=0 warns=1$' "$ta_daily_sum"
+check 'daily precheck emits one-line summary' grep -q '^findings=1 filed=1 escalated=0 digest=1 refused=0 circuit_breaker=0 dedup=0 cooldown=0 rate_cap=0 warns=1$' "$ta_daily_sum"
 
 : >"$ta_daily_log"; : >"$ta_daily_sum"
 DOTFILES="$ta_dot" TEAM_AUDIT_DAILY_LOG="$ta_daily_log" AUTOMATION_TRACE_SUMMARY_FILE="$ta_daily_sum" \
@@ -454,26 +454,71 @@ check 'daily precheck clean run emits clean summary' grep -q '^clean: findings=0
 
 : >"$ta_daily_log"; : >"$ta_daily_sum"
 DOTFILES="$ta_dot" TEAM_AUDIT_DAILY_LOG="$ta_daily_log" AUTOMATION_TRACE_SUMMARY_FILE="$ta_daily_sum" \
+  STUB_AUDIT_OUT=$'AUTO-FILE REFUSED fp1: brief-lint failed\nAUTO-FILE CIRCUIT-BREAKER fp2: open\nAUTO-FILE RATE-CAP fp3: cap\nAUTO-FILE DEDUP fp4: open #1\nAUTO-FILE COOLDOWN fp5: cooldown' STUB_AUDIT_EXIT=0 \
+  bash "$ta_dot/script/automation-precheck-team-audit-daily.sh"
+check 'daily precheck suppressed auto-file does not report clean' bash -c '! grep -q "^clean:" "$1"' _ "$ta_daily_sum"
+check 'daily precheck suppressed auto-file summary includes counts' grep -q '^findings=0 filed=0 escalated=0 digest=0 refused=1 circuit_breaker=1 dedup=1 cooldown=1 rate_cap=1 warns=0$' "$ta_daily_sum"
+
+: >"$ta_daily_log"; : >"$ta_daily_sum"
+DOTFILES="$ta_dot" TEAM_AUDIT_DAILY_LOG="$ta_daily_log" AUTOMATION_TRACE_SUMMARY_FILE="$ta_daily_sum" \
   STUB_AUDIT_OUT='FINDING sync: bad' STUB_AUDIT_EXIT=2 \
   bash "$ta_dot/script/automation-precheck-team-audit-daily.sh"
-check 'daily precheck nonzero exit marks summary as team-audit findings' grep -q '^team-audit findings (exit 2): findings=1 filed=0 escalated=0 digest=0 warns=0$' "$ta_daily_sum"
+check 'daily precheck nonzero exit marks summary as team-audit findings' grep -q '^team-audit findings (exit 2): findings=1 filed=0 escalated=0 digest=0 refused=0 circuit_breaker=0 warns=0$' "$ta_daily_sum"
 check 'daily precheck -h prints usage and exits 0' bash -c 'out=$(bash "$1" -h) && [ "$out" = "Usage: automation-precheck-team-audit-daily.sh [-h|--help]" ]' _ "$ta_dot/script/automation-precheck-team-audit-daily.sh"
 ta_bad_rc=0
 bash "$ta_dot/script/automation-precheck-team-audit-daily.sh" --bogus >/dev/null 2>&1 || ta_bad_rc=$?
 check 'daily precheck unknown arg exits 2' test "$ta_bad_rc" -eq 2
 
+ta_daily_log_dir="$tmp/ta-daily-is-dir"
+mkdir -p "$ta_daily_log_dir"
+: >"$ta_daily_sum"
+ta_daily_logfail_rc=0
+DOTFILES="$ta_dot" TEAM_AUDIT_DAILY_LOG="$ta_daily_log_dir" AUTOMATION_TRACE_SUMMARY_FILE="$ta_daily_sum" \
+  STUB_AUDIT_OUT='AUTO-FILE CLEAN: ok' STUB_AUDIT_EXIT=0 \
+  bash "$ta_dot/script/automation-precheck-team-audit-daily.sh" 2>/dev/null || ta_daily_logfail_rc=$?
+check 'daily precheck does not mask log write failure as exit 0' test "$ta_daily_logfail_rc" -ne 0
+
 DOTFILES="$ta_dot" TEAM_AUDIT_WEEKLY_LOG="$ta_weekly_log" AUTOMATION_TRACE_SUMMARY_FILE="$ta_weekly_sum" \
-  STUB_AUDIT_OUT=$'FINDING receipt: missing trailer\nFINDING wording: bad\nmodel-family drop detected\nWARN labels: skipped' STUB_AUDIT_EXIT=1 \
+  STUB_AUDIT_OUT=$'## Problems with evidence\n- receipt: missing trailer\n- wording: bad\n- gap, not checked: labels: skipped\n- model-family drop detected (logged 2026-12-20, count 1, evidence e1, ticket -, status open)\n\n## Proposals with a recommended option\n- receipt: missing trailer\n  Recommended: A, ask owner. B, revert.\n- wording: bad\n  Recommended: A, reword. B, allow.\n- model-family drop detected: Recommended: A, keep observing.\n\n## Stage times\nWARN tier0-audit: report failed for org/repo' STUB_AUDIT_EXIT=1 \
   bash "$ta_dot/script/automation-precheck-team-audit-weekly.sh"
 check 'weekly precheck passes --report' grep -q '^args=--report$' "$ta_weekly_log"
-check 'weekly precheck emits structured digest line' grep -q '^digest: findings=2 warns=1 receipt=1 digest_only=2 metrics=' "$ta_weekly_log"
-check 'weekly precheck nonzero exit marks summary as team-audit findings' grep -q '^team-audit findings (exit 1): findings=2 warns=1 receipt=1 digest_only=2 metrics=' "$ta_weekly_sum"
+check 'weekly precheck parses real --report without double-counting proposals' grep -q '^digest: findings=2 warns=2 receipt=1 digest_only=2 metrics=' "$ta_weekly_log"
+check 'weekly precheck nonzero exit marks summary as team-audit findings' grep -q '^team-audit findings (exit 1): findings=2 warns=2 receipt=1 digest_only=2 metrics=' "$ta_weekly_sum"
+
+: >"$ta_weekly_log"; : >"$ta_weekly_sum"
+DOTFILES="$ta_dot" TEAM_AUDIT_WEEKLY_LOG="$ta_weekly_log" AUTOMATION_TRACE_SUMMARY_FILE="$ta_weekly_sum" \
+  STUB_AUDIT_OUT=$'## Problems with evidence\n- gap, not checked: transcripts of hosts other than the coordinator' STUB_AUDIT_EXIT=0 \
+  bash "$ta_dot/script/automation-precheck-team-audit-weekly.sh"
+check 'weekly precheck rc=0 with warns does not print clean' bash -c '! grep -q "^clean:" "$1"' _ "$ta_weekly_sum"
+check 'weekly precheck rc=0 with warns emits counts summary' grep -q '^findings=0 warns=1 receipt=0 digest_only=0 metrics=' "$ta_weekly_sum"
+
+: >"$ta_weekly_log"; : >"$ta_weekly_sum"
+DOTFILES="$ta_dot" TEAM_AUDIT_WEEKLY_LOG="$ta_weekly_log" AUTOMATION_TRACE_SUMMARY_FILE="$ta_weekly_sum" \
+  STUB_AUDIT_OUT=$'## Problems with evidence\n- model-family drop detected (logged 2026-12-20, count 1, evidence e1, ticket -, status open)\n## Proposals with a recommended option\n- model-family drop detected: Recommended: A, keep observing.' STUB_AUDIT_EXIT=0 \
+  bash "$ta_dot/script/automation-precheck-team-audit-weekly.sh"
+check 'weekly precheck rc=0 with digest_only does not print clean' bash -c '! grep -q "^clean:" "$1"' _ "$ta_weekly_sum"
+check 'weekly precheck rc=0 with digest_only emits counts summary' grep -q '^findings=0 warns=0 receipt=0 digest_only=1 metrics=' "$ta_weekly_sum"
+
+: >"$ta_weekly_log"; : >"$ta_weekly_sum"
+DOTFILES="$ta_dot" TEAM_AUDIT_WEEKLY_LOG="$ta_weekly_log" AUTOMATION_TRACE_SUMMARY_FILE="$ta_weekly_sum" \
+  STUB_AUDIT_OUT=$'FINDING receipt: raw fallback\nWARN labels: raw warn' STUB_AUDIT_EXIT=1 \
+  bash "$ta_dot/script/automation-precheck-team-audit-weekly.sh"
+check 'weekly precheck keeps compatibility for raw FINDING and WARN lines' grep -q '^digest: findings=1 warns=1 receipt=1 digest_only=1 metrics=' "$ta_weekly_log"
 
 : >"$ta_weekly_log"; : >"$ta_weekly_sum"
 DOTFILES="$ta_dot" TEAM_AUDIT_WEEKLY_LOG="$ta_weekly_log" AUTOMATION_TRACE_SUMMARY_FILE="$ta_weekly_sum" \
   STUB_AUDIT_OUT='team-audit: clean' STUB_AUDIT_EXIT=0 \
   bash "$ta_dot/script/automation-precheck-team-audit-weekly.sh"
 check 'weekly precheck clean run emits clean summary' grep -q '^clean: findings=0 warns=0 receipt=0 digest_only=0 metrics=' "$ta_weekly_sum"
+
+ta_weekly_log_dir="$tmp/ta-weekly-is-dir"
+mkdir -p "$ta_weekly_log_dir"
+: >"$ta_weekly_sum"
+ta_weekly_logfail_rc=0
+DOTFILES="$ta_dot" TEAM_AUDIT_WEEKLY_LOG="$ta_weekly_log_dir" AUTOMATION_TRACE_SUMMARY_FILE="$ta_weekly_sum" \
+  STUB_AUDIT_OUT='team-audit: clean' STUB_AUDIT_EXIT=0 \
+  bash "$ta_dot/script/automation-precheck-team-audit-weekly.sh" 2>/dev/null || ta_weekly_logfail_rc=$?
+check 'weekly precheck does not mask log write failure as exit 0' test "$ta_weekly_logfail_rc" -ne 0
 
 # Through automation-precheck-wrapper.sh, daily clean exits 1 (ok) and weekly findings exit 2 (FAILED).
 ta_wrap_daily_rc=0
@@ -484,11 +529,11 @@ check 'daily via wrapper ok exits 1 with ok summary' test "$ta_wrap_daily_rc" -e
 echo "$ta_wrap_daily_out" | grep -q '^ok team-audit-daily: clean:' && check 'daily via wrapper prints clean one-line summary' true || check 'daily via wrapper prints clean one-line summary' false
 
 ta_wrap_weekly_rc=0
-ta_wrap_weekly_out=$(DOTFILES="$ta_dot" TEAM_AUDIT_WEEKLY_LOG="$ta_weekly_log" STUB_AUDIT_OUT='FINDING receipt: missing' STUB_AUDIT_EXIT=1 \
+ta_wrap_weekly_out=$(DOTFILES="$ta_dot" TEAM_AUDIT_WEEKLY_LOG="$ta_weekly_log" STUB_AUDIT_OUT=$'## Problems with evidence\n- receipt: missing\n## Proposals with a recommended option\n- receipt: missing' STUB_AUDIT_EXIT=1 \
   bash "$root/script/automation-precheck-wrapper.sh" team-audit-weekly "$ta_weekly_log" -- \
   env DOTFILES="$ta_dot" TEAM_AUDIT_WEEKLY_LOG="$ta_weekly_log" bash "$ta_dot/script/automation-precheck-team-audit-weekly.sh" 2>&1) || ta_wrap_weekly_rc=$?
 check 'weekly via wrapper findings exits 2 with FAILED summary' test "$ta_wrap_weekly_rc" -eq 2
-echo "$ta_wrap_weekly_out" | grep -q '^FAILED team-audit-weekly: team-audit findings (exit 1):' && check 'weekly via wrapper prints FAILED one-line summary' true || check 'weekly via wrapper prints FAILED one-line summary' false
+echo "$ta_wrap_weekly_out" | grep -q '^FAILED team-audit-weekly: team-audit findings (exit 1): findings=1 warns=0 receipt=1 digest_only=1 metrics=' && check 'weekly via wrapper prints FAILED one-line summary' true || check 'weekly via wrapper prints FAILED one-line summary' false
 
 weekly_pc=$(python3 -c '
 import json, os

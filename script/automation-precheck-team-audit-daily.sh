@@ -50,12 +50,14 @@ fi
 
 digest_line="digest: findings=${findings} warns=${warns} filed=${filed} escalated=${escalated} circuit_breaker=${circuit_breaker} rate_cap=${rate_cap} dedup=${dedup} cooldown=${cooldown} refused=${refused} digest_only=${digest_only} exit=${rc}"
 if [ "$rc" -ne 0 ]; then
-  summary="team-audit findings (exit ${rc}): findings=${findings} filed=${filed} escalated=${escalated} digest=${digest_only} warns=${warns}"
-elif [ "$findings" -eq 0 ] && [ "$warns" -eq 0 ] && [ "$filed" -eq 0 ] && [ "$escalated" -eq 0 ] && [ "$digest_only" -eq 0 ]; then
+  summary="team-audit findings (exit ${rc}): findings=${findings} filed=${filed} escalated=${escalated} digest=${digest_only} refused=${refused} circuit_breaker=${circuit_breaker} warns=${warns}"
+elif [ "$findings" -eq 0 ] && [ "$warns" -eq 0 ] && [ "$filed" -eq 0 ] && [ "$escalated" -eq 0 ] && [ "$digest_only" -eq 0 ] && [ "$refused" -eq 0 ] && [ "$circuit_breaker" -eq 0 ] && [ "$rate_cap" -eq 0 ] && [ "$dedup" -eq 0 ] && [ "$cooldown" -eq 0 ]; then
   summary="clean: findings=0 filed=0 escalated=0 digest=0 warns=0"
 else
-  summary="findings=${findings} filed=${filed} escalated=${escalated} digest=${digest_only} dedup=${dedup} cooldown=${cooldown} rate_cap=${rate_cap} warns=${warns}"
+  summary="findings=${findings} filed=${filed} escalated=${escalated} digest=${digest_only} refused=${refused} circuit_breaker=${circuit_breaker} dedup=${dedup} cooldown=${cooldown} rate_cap=${rate_cap} warns=${warns}"
 fi
+
+set_trace_summary "$summary"
 
 {
   printf '%s team-audit-daily\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')"
@@ -68,5 +70,3 @@ fi
   fi
   printf 'summary: %s\n' "$summary"
 } >>"$log" 2>&1
-
-set_trace_summary "$summary"
