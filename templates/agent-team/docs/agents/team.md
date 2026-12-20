@@ -120,6 +120,10 @@ Enforcer "none": only reading holds it. In rules, a bare script is in `~/dotfile
 | **Head checks:** once per head, every `.agents/head-checks.conf` command for changed files and `shellcheck --severity=error` per changed `.sh`. | `head-checks.sh` |
 | **WIP cap:** 12 open PRs per project; at 12 no new feature unit (test fix, P0 and user UI look exempt; owner-reserved count). The only start limit besides host admission and the usage gate. | `fleet-watch.py` |
 | **Starts follow host load.** A ready issue starts when a host admits it: fill to `work_order.min_active` (12), stop at `target_workers` (18), ceiling `max_workers` (18), never unapproved work; private config overrides (`fleet-watch.md`, Work order). | `fleet-watch.py`, `worker-startup.sh` |
+| **Fleet count proof:** never claim the fleet is full without reporting exact `fleet-workers.py` counts against `min_active` (12) and `max_workers` (18). | none |
+| **Backlog supply floor:** whenever unassigned `ready-for-agent` supply (excluding `status:進行中` and open PRs) drops below 12, immediately run `/to-tickets` on merged `docs/intent/*/tickets.md` or triage backlog to keep supply >= 15 (`check-backlog-floor.sh`). | `check-backlog-floor.sh` |
+| **Claim before manual dispatch:** always apply `status:進行中` (or dispatch via `worker-startup.sh`) before manual dispatch so `fleet-watch` never double spawns. | `worker-startup.sh` |
+| **Doc punctuation:** never use dashes as punctuation in docs. Use periods, commas, or parentheses. | none |
 | **Split large native screens:** two PRs within the 60 minute soft limit: API contracts, state models, unit tests; then views, gestures, locale sync, UI tests (blocked by the first). | none |
 | **One PR per fix batch** (regression run or failing area). | none |
 | **Small-issue batching:** 2 to 6 unstarted `size:S` issues sharing a file or area become one batch (`elon-dispatch.md`, Small-issue batching). | none |
