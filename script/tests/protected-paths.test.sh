@@ -760,6 +760,264 @@ PY
 mh=$(mcommit "delete record False check in regression suite")
 expect_mono_refuse "Shell heredoc deleting record(..., False) in check-pipeline-regression.sh is refused" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-regression.sh"
 
+# --- Phase 1A round 2 regression tests (#2769 cold review) ---
+
+# Blocker 1: CLI add_argument(..., default=...)
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+old = 'parser.add_argument("--size-s-minutes", type=float, default=DEFAULT_SIZE_S_MINUTES)'
+new = 'parser.add_argument("--size-s-minutes", type=float, default=999.0)'
+s = p.read_text()
+assert old in s
+p.write_text(s.replace(old, new, 1))
+PY
+mh=$(mcommit "loosen add_argument --size-s-minutes default")
+expect_mono_refuse "Python add_argument(--size-s-minutes, default=999.0) is refused" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+old = 'parser.add_argument("--floor", type=int, default=DEFAULT_FLOOR, help="Backlog supply floor (default 12).")'
+new = 'parser.add_argument("--floor", type=int, default=1, help="Backlog supply floor (default 12).")'
+s = p.read_text()
+assert old in s
+p.write_text(s.replace(old, new, 1))
+PY
+mh=$(mcommit "loosen add_argument --floor default")
+expect_mono_refuse "Python add_argument(--floor, default=1) is refused" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+old = 'parser.add_argument("--repeat-threshold", type=int, default=DEFAULT_REPEAT_THRESHOLD)'
+new = 'parser.add_argument("--repeat-threshold", type=int, default=10)'
+s = p.read_text()
+assert old in s
+p.write_text(s.replace(old, new, 1))
+PY
+mh=$(mcommit "loosen add_argument --repeat-threshold default")
+expect_mono_refuse "Python add_argument(--repeat-threshold, default=10) is refused" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+old = 'parser.add_argument("--size-s-minutes", type=float, default=DEFAULT_SIZE_S_MINUTES)'
+new = 'parser.add_argument("--size-s-minutes", type=float, default=15.0)'
+s = p.read_text()
+assert old in s
+p.write_text(s.replace(old, new, 1))
+PY
+mh=$(mcommit "tighten add_argument --size-s-minutes default")
+expect_mono_allow "Python tightening add_argument(--size-s-minutes, default=15.0) passes" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+# Blocker 2: New Python Assign / AnnAssign / attribute reassignments inside functions
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = '    open_prs = list(snapshot.get("open_prs") or [])'
+assert old in s
+p.write_text(s.replace(old, '    size_s_minutes = 999.0\n' + old, 1))
+PY
+mh=$(mcommit "add size_s_minutes = 999.0 in evaluate_slos")
+expect_mono_refuse "Python new Assign size_s_minutes=999.0 inside evaluate_slos is refused" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = '    open_prs = list(snapshot.get("open_prs") or [])'
+assert old in s
+p.write_text(s.replace(old, '    size_s_minutes: float = 999.0\n' + old, 1))
+PY
+mh=$(mcommit "add AnnAssign size_s_minutes: float = 999.0 in evaluate_slos")
+expect_mono_refuse "Python new AnnAssign size_s_minutes: float = 999.0 is refused" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = '    open_prs = list(snapshot.get("open_prs") or [])'
+assert old in s
+p.write_text(s.replace(old, '    floor = 1\n' + old, 1))
+PY
+mh=$(mcommit "add floor = 1 in evaluate_slos")
+expect_mono_refuse "Python new Assign floor=1 inside evaluate_slos is refused" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = '    resolved_floor = args.floor'
+assert old in s
+p.write_text(s.replace(old, old + '\n    resolved_floor = 0', 1))
+PY
+mh=$(mcommit "add resolved_floor = 0 in main")
+expect_mono_refuse "Python added resolved_floor=0 inside main fails closed without baseline" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = '    resolved_floor = args.floor'
+assert old in s
+p.write_text(s.replace(old, '    args.size_s_minutes = 999.0\n' + old, 1))
+PY
+mh=$(mcommit "add args.size_s_minutes = 999.0 in main")
+expect_mono_refuse "Python new attr assignment args.size_s_minutes=999.0 inside main is refused" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+# Blocker 3: Added shell threshold reassignment (dropped by zip previously)
+mreset
+python3 - "$mrepo/script/team-audit.sh" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = 'BUDGET="${ROLE_WORD_BUDGET:-800}"'
+assert old in s
+p.write_text(s.replace(old, old + '\nBUDGET=9999', 1))
+PY
+mh=$(mcommit "add BUDGET=9999 override line")
+expect_mono_refuse "Shell added BUDGET=9999 reassignment is refused" "$mrepo" "$mbase" "$mh" "" "script/team-audit.sh"
+
+mreset
+python3 - "$mrepo/script/team-audit.sh" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = 'BUDGET="${ROLE_WORD_BUDGET:-800}"'
+assert old in s
+p.write_text(s.replace(old, old + '\nBUDGET=600', 1))
+PY
+mh=$(mcommit "add BUDGET=600 tightening line")
+expect_mono_allow "Shell added BUDGET=600 tightening reassignment passes" "$mrepo" "$mbase" "$mh" "" "script/team-audit.sh"
+
+# Blocker 4: Single-line shell array override and unset clearing BANNED
+mreset
+python3 - "$mrepo/script/team-audit.sh" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = '  for re in "${BANNED[@]}"; do'
+assert old in s
+p.write_text(s.replace(old, '  BANNED=()\n' + old, 1))
+PY
+mh=$(mcommit "clear BANNED with BANNED=()")
+expect_mono_refuse "Shell added BANNED=() clearing array is refused" "$mrepo" "$mbase" "$mh" "" "script/team-audit.sh"
+
+mreset
+python3 - "$mrepo/script/team-audit.sh" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = '  for re in "${BANNED[@]}"; do'
+assert old in s
+p.write_text(s.replace(old, "  BANNED=('only_one')\n" + old, 1))
+PY
+mh=$(mcommit "replace BANNED with single-line array")
+expect_mono_refuse "Shell added single-line BANNED=('only_one') replacing array is refused" "$mrepo" "$mbase" "$mh" "" "script/team-audit.sh"
+
+mreset
+python3 - "$mrepo/script/team-audit.sh" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = '  for re in "${BANNED[@]}"; do'
+assert old in s
+p.write_text(s.replace(old, '  unset BANNED\n' + old, 1))
+PY
+mh=$(mcommit "clear BANNED with unset BANNED")
+expect_mono_refuse "Shell added unset BANNED clearing array is refused" "$mrepo" "$mbase" "$mh" "" "script/team-audit.sh"
+
+# Clean note 1: NaN / Inf fail closed in eval_const and JSON
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+p.write_text(s.replace("DEFAULT_SIZE_S_MINUTES = 25.0", "DEFAULT_SIZE_S_MINUTES = (1e308 * 10) - (1e308 * 10)", 1))
+PY
+mh=$(mcommit "loosen SLA with NaN expression")
+expect_mono_refuse "Python NaN arithmetic expression fails closed" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+p.write_text(s.replace("DEFAULT_SIZE_S_MINUTES = 25.0", "DEFAULT_SIZE_S_MINUTES = 1e308 * 10", 1))
+PY
+mh=$(mcommit "loosen SLA with Inf expression")
+expect_mono_refuse "Python Inf arithmetic expression fails closed" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+mreset
+printf '{"a": {"max_seconds": NaN}, "b": {"max_seconds": 30}, "enabled": true, "min_tests": 10}\n' > "$mrepo/.agents/ratchets.json"
+mh=$(mcommit "set json threshold to NaN")
+expect_mono_refuse "JSON NaN threshold fails closed" "$mrepo" "$mbase" "$mh" "" ".agents/ratchets.json"
+
+# Clean note 2: Duplicate id/name entries in JSON arrays
+git -C "$mrepo" checkout -q -B mfeat-dup-id "$mbase"
+cat > "$mrepo/.agents/ratchets.json" <<'JSON'
+{
+  "rules": [
+    {"id": "a", "max_seconds": 60},
+    {"id": "b", "max_seconds": 30}
+  ]
+}
+JSON
+dup_base=$(mcommit "seed json array with unique ids")
+cat > "$mrepo/.agents/ratchets.json" <<'JSON'
+{
+  "rules": [
+    {"id": "a", "max_seconds": 999},
+    {"id": "a", "max_seconds": 60},
+    {"id": "b", "max_seconds": 30}
+  ]
+}
+JSON
+mh=$(mcommit "introduce duplicate id hiding loosened value")
+expect_mono_refuse "JSON duplicate id entries in array are refused" "$mrepo" "$dup_base" "$mh" "" ".agents/ratchets.json"
+
+# Clean note 3: Newly inserted Python heredoc BEFORE existing heredoc
+mreset
+python3 - "$mrepo/script/tests/check-ci-perf-guards.test.sh" <<'EOF'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = 'python3 - "$tmp/wf-uncond-apt.yml" <<\'PY\''
+assert old in s
+inserted = "python3 - <<'PY'\nx = 1\nassert x == 1\nPY\n"
+p.write_text(s.replace(old, inserted + old, 1))
+EOF
+mh=$(mcommit "insert new python heredoc before existing one")
+expect_mono_allow "Shell inserting new Python heredoc before existing one passes" "$mrepo" "$mbase" "$mh" "" "script/tests/check-ci-perf-guards.test.sh"
+
+mreset
+python3 - "$mrepo/script/tests/check-ci-perf-guards.test.sh" <<'EOF'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = 'python3 - "$tmp/wf-uncond-apt.yml" <<\'PY\''
+assert old in s
+inserted = "python3 - <<'PY'\nx = 1\nassert x == 1\nPY\n"
+s = s.replace(old, inserted + old, 1)
+target = 'assert old in s, "expected conditional shellcheck block"'
+assert target in s
+s = s.replace(target, "pass", 1)
+p.write_text(s)
+EOF
+mh=$(mcommit "insert heredoc before and remove assert in existing heredoc")
+expect_mono_refuse "Shell inserting heredoc before while weakening existing heredoc is refused" "$mrepo" "$mbase" "$mh" "" "script/tests/check-ci-perf-guards.test.sh"
+
 # Missing commit (cannot fetch) fails closed with die (rc=8)
 dead_sha="deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
 out=$(run_monotonic_gate "$mclone" "$main_advanced" "$dead_sha" "999" '["script/check-pipeline-sla.py"]' "" 2>&1)

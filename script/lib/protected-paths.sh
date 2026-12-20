@@ -241,10 +241,13 @@ from __future__ import annotations
 
 import ast
 import collections
+import difflib
 import json
+import math
 import operator
 import pathlib
 import re
+import shlex
 import sys
 
 rel, old_path, new_path = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
@@ -295,7 +298,13 @@ def add_violation(msg: str) -> None:
 
 
 def is_number(val: object) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool)
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return True
+    if isinstance(val, float):
+        return math.isfinite(val)
+    return False
 
 
 def is_threshold_name(name: str) -> bool:
@@ -325,7 +334,11 @@ def eval_const(node: ast.AST | None, consts: dict[str, int | float]):
         operand = eval_const(node.operand, consts)
         if operand is None:
             return None
-        return UNARY_OPS[type(node.op)](operand)
+        try:
+            res = UNARY_OPS[type(node.op)](operand)
+        except (OverflowError, ZeroDivisionError, ValueError):
+            return None
+        return res if is_number(res) else None
     if isinstance(node, ast.BinOp):
         left = eval_const(node.left, consts)
         right = eval_const(node.right, consts)
@@ -569,6 +582,18 @@ def extract_python_facts(tree: ast.Module):
                 arg2 = node.args[1]
                 if isinstance(arg2, ast.Constant) and arg2.value is False:
                     record_false_count += 1
+            if cname == "add_argument":
+                flag_names = []
+                for arg in node.args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("-"):
+                        norm = arg.value.lstrip("-").replace("-", "_")
+                        if norm and is_threshold_name(norm) and norm not in flag_names:
+                            flag_names.append(norm)
+                if flag_names:
+                    for kw in node.keywords:
+                        if kw.arg == "default":
+                            for fname in flag_names:
+                                add_binding(scope, "kwarg", "add_argument", fname, kw.value)
             for kw in node.keywords:
                 if kw.arg and is_threshold_name(kw.arg):
                     add_binding(scope, "kwarg", cname or "<call>", kw.arg, kw.value)
@@ -581,6 +606,24 @@ def extract_python_facts(tree: ast.Module):
             walk(child, scope)
 
     walk(tree, ())
+    def tighten_val(current, candidate, name: str):
+        if current is None:
+            return candidate
+        return max(current, candidate) if direction_of(name) == "floor" else min(current, candidate)
+
+    name_baselines: dict[str, int | float] = {}
+    for k, v in consts.items():
+        if is_threshold_name(k) and is_number(v):
+            name_baselines[k] = tighten_val(name_baselines.get(k), v, k)
+    for (_fn, param), v in fn_defaults.items():
+        if is_number(v):
+            name_baselines[param] = tighten_val(name_baselines.get(param), v, param)
+    for (_scope, kind, owner, bname), items in bindings.items():
+        if kind == "kwarg" and owner == "add_argument":
+            for item in items:
+                if item["val"] is not None:
+                    name_baselines[bname] = tighten_val(name_baselines.get(bname), item["val"], bname)
+
     return {
         "consts": consts,
         "bindings": bindings,
@@ -591,6 +634,7 @@ def extract_python_facts(tree: ast.Module):
         "scoped_guard_calls": scoped_guard_calls,
         "guard_defs": guard_defs,
         "fn_defaults": fn_defaults,
+        "name_baselines": name_baselines,
         "record_false_count": record_false_count,
         "assert_count": assert_count,
         "trivial_asserts": trivial_asserts,
@@ -622,6 +666,20 @@ def compare_binding_entry(label: str, name: str, old_item: dict, new_item: dict)
             f"non-constant/unevaluable threshold expression changed for {label} "
             f"({old_item['src']} -> {new_item['src']})"
         )
+
+
+def find_threshold_baseline(scope: tuple[str, ...], kind: str, owner: str, name: str, old_f: dict):
+    if kind == "kwarg" and (owner, name) in old_f["fn_defaults"]:
+        return old_f["fn_defaults"][(owner, name)]
+    if scope and (scope[-1], name) in old_f["fn_defaults"]:
+        return old_f["fn_defaults"][(scope[-1], name)]
+    if name in old_f["consts"]:
+        return old_f["consts"][name]
+    old_items = old_f["bindings"].get((scope, kind, owner, name), [])
+    known = [item["val"] for item in old_items if item["val"] is not None]
+    if known:
+        return max(known) if direction_of(name) == "floor" else min(known)
+    return old_f["name_baselines"].get(name)
 
 
 def compare_python_sources(old_src: str, new_src: str, context: str = "") -> None:
@@ -657,35 +715,39 @@ def compare_python_sources(old_src: str, new_src: str, context: str = "") -> Non
                 for o_item, n_item in zip(old_list, new_list):
                     compare_binding_entry(label, name, o_item, n_item)
                 extra_items = new_list[len(old_list):]
-            # Also check any newly added bindings against known baseline value for this name.
-            baseline = None
-            if kind == "kwarg" and (owner, name) in old_f["fn_defaults"]:
-                baseline = old_f["fn_defaults"][(owner, name)]
-            elif name in old_f["consts"]:
-                baseline = old_f["consts"][name]
-            if baseline is not None:
-                direction = direction_of(name)
-                for n_item in extra_items:
-                    if n_item["val"] is None:
-                        add_violation(f"added non-constant threshold binding {label} ({n_item['src']})")
-                    elif is_loosening(direction, baseline, n_item["val"]):
-                        add_violation(f"added looser threshold binding {label} (baseline {baseline} -> {n_item['val']})")
+            # Also check any newly added bindings against known baseline value for this name;
+            # fail closed when no baseline can be proven.
+            baseline = find_threshold_baseline(scope, kind, owner, name, old_f)
+            direction = direction_of(name)
+            for n_item in extra_items:
+                if n_item["val"] is None:
+                    add_violation(f"added non-constant threshold binding {label} ({n_item['src']})")
+                elif baseline is None:
+                    add_violation(f"added threshold binding {label} without baseline ({n_item['src']})")
+                elif is_loosening(direction, baseline, n_item["val"]):
+                    add_violation(f"added looser threshold binding {label} (baseline {baseline} -> {n_item['val']})")
 
-    # Check brand-new kwargs on calls whose callee had a known threshold default in old_f.
+    # Check brand-new assign/attr/sub bindings, add_argument defaults, and kwargs on known callees.
     for key, new_list in new_f["bindings"].items():
         if key in old_f["bindings"]:
             continue
         scope, kind, owner, name = key
-        if kind == "kwarg" and (owner, name) in old_f["fn_defaults"]:
-            baseline = old_f["fn_defaults"][(owner, name)]
-            direction = direction_of(name)
-            scope_s = ".".join(scope) if scope else "<module>"
-            label = f"{pfx}{scope_s}:kwarg:{owner}.{name}"
-            for n_item in new_list:
-                if n_item["val"] is None:
-                    add_violation(f"added non-constant threshold kwarg {label} ({n_item['src']})")
-                elif is_loosening(direction, baseline, n_item["val"]):
-                    add_violation(f"added looser threshold kwarg {label} (default {baseline} -> {n_item['val']})")
+        check_new = kind in ("assign", "attr", "sub") or (
+            kind == "kwarg" and (owner == "add_argument" or (owner, name) in old_f["fn_defaults"])
+        )
+        if not check_new:
+            continue
+        baseline = find_threshold_baseline(scope, kind, owner, name, old_f)
+        direction = direction_of(name)
+        scope_s = ".".join(scope) if scope else "<module>"
+        label = f"{pfx}{scope_s}:{kind}:{owner + '.' if owner else ''}{name}"
+        for n_item in new_list:
+            if n_item["val"] is None:
+                add_violation(f"added non-constant threshold {kind} {label} ({n_item['src']})")
+            elif baseline is None:
+                add_violation(f"added threshold {kind} {label} without baseline ({n_item['src']})")
+            elif is_loosening(direction, baseline, n_item["val"]):
+                add_violation(f"added looser threshold {kind} {label} (baseline {baseline} -> {n_item['val']})")
 
     # Check AugAssign additions and changes on threshold names.
     all_aug_keys = set(old_f["aug_assigns"]) | set(new_f["aug_assigns"])
@@ -784,6 +846,11 @@ def compare_json_values(old_val, new_val, path: str, leaf_key: str) -> None:
             if old_val and all(isinstance(x, dict) and isinstance(x.get(id_key), str) for x in old_val):
                 old_ids = [x[id_key] for x in old_val]
                 if len(old_ids) == len(set(old_ids)) and all(isinstance(x, dict) and isinstance(x.get(id_key), str) for x in new_val):
+                    new_ids = [x[id_key] for x in new_val]
+                    if len(new_ids) != len(set(new_ids)):
+                        dups = sorted({k for k in new_ids if new_ids.count(k) > 1})
+                        add_violation(f"duplicate JSON {id_key} entries at {path}: {', '.join(dups)}")
+                        return
                     new_by_id = {x[id_key]: x for x in new_val}
                     for item in old_val:
                         ident = item[id_key]
@@ -818,14 +885,18 @@ def compare_json_values(old_val, new_val, path: str, leaf_key: str) -> None:
         add_violation(f"cleared JSON guard value at {path}")
 
 
+def _reject_nonfinite_json(token: str):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
 def compare_json_sources(old_src: str, new_src: str) -> None:
     try:
-        old_data = json.loads(old_src)
+        old_data = json.loads(old_src, parse_constant=_reject_nonfinite_json)
     except ValueError as exc:
         add_violation(f"cannot parse base JSON ({exc})")
         return
     try:
-        new_data = json.loads(new_src)
+        new_data = json.loads(new_src, parse_constant=_reject_nonfinite_json)
     except ValueError as exc:
         add_violation(f"cannot parse head JSON ({exc})")
         return
@@ -870,11 +941,56 @@ def strip_shell_comments(shell_src: str) -> list[str]:
     return out
 
 
+def _parse_single_line_array_body(rest: str) -> tuple[bool, set[str]]:
+    """Parse contents up to matching ')' outside quotes. Returns (closed, entries)."""
+    quote = None
+    escaped = False
+    end = None
+    for idx, ch in enumerate(rest):
+        if escaped:
+            escaped = False
+            continue
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            continue
+        if quote == '"':
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quote = None
+            continue
+        if ch == "\\":
+            escaped = True
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == ")":
+            end = idx
+            break
+    if end is None:
+        return False, set()
+    inner = rest[:end].strip()
+    if not inner:
+        return True, set()
+    try:
+        tokens = shlex.split(inner, posix=False)
+    except ValueError:
+        return True, set()
+    return True, {t for t in tokens if t}
+
+
+SH_MULTILINE_ARR_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)=\(\s*(?:#.*)?$")
+SH_SINGLE_ARR_RE = re.compile(r"(?:^\s*|[;&|]\s*)(?:(?:export|local|readonly)\s+)?([A-Za-z_][A-Za-z0-9_]*)=\((.*)")
+SH_UNSET_RE = re.compile(r"(?:^\s*|[;&|]\s*)unset\b([^;&|\n#]*)")
+SH_SCALAR_CLEAR_RE = re.compile(r"(?:^\s*|[;&|]\s*)(?:(?:export|local|readonly)\s+)?([A-Za-z_][A-Za-z0-9_]*)=(?:''|\"\"|)(?=\s|[;&|#]|$)")
+
+
 def extract_bash_array_entries(lines: list[str], array_names: set[str]) -> dict[str, set[str]]:
     arrays: dict[str, set[str]] = {}
     i = 0
     while i < len(lines):
-        m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)=\(\s*$", lines[i])
+        line = lines[i]
+        m = SH_MULTILINE_ARR_RE.match(line)
         if m and m.group(1) in array_names:
             name = m.group(1)
             entries: set[str] = set()
@@ -885,6 +1001,25 @@ def extract_bash_array_entries(lines: list[str], array_names: set[str]) -> dict[
                     entries.add(entry)
                 i += 1
             arrays[name] = entries
+            i += 1
+            continue
+        sm = SH_SINGLE_ARR_RE.search(line)
+        if sm and sm.group(1) in array_names:
+            closed, entries = _parse_single_line_array_body(sm.group(2))
+            if closed:
+                arrays[sm.group(1)] = entries
+        else:
+            cm = SH_SCALAR_CLEAR_RE.search(line)
+            if cm and cm.group(1) in array_names:
+                arrays[cm.group(1)] = set()
+        for um in SH_UNSET_RE.finditer(line):
+            for tok in um.group(1).split():
+                if tok.startswith("-"):
+                    continue
+                cleaned = tok.strip("'\"")
+                bm = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)", cleaned)
+                if bm and bm.group(1) in array_names:
+                    arrays[bm.group(1)] = set()
         i += 1
     return arrays
 
@@ -999,6 +1134,84 @@ def extract_shell_facts(shell_src: str):
     }
 
 
+def python_block_violations(old_src: str, new_src: str, context: str) -> list[str]:
+    saved = list(violations)
+    violations.clear()
+    compare_python_sources(old_src, new_src, context=context)
+    out = list(violations)
+    violations[:] = saved
+    return out
+
+
+def match_python_heredocs(old_pys: list[tuple[str, str]], new_pys: list[tuple[str, str]]) -> None:
+    if len(new_pys) == len(old_pys):
+        for idx, (o_tag, o_body) in enumerate(old_pys):
+            compare_python_sources(o_body, new_pys[idx][1], context=f"heredoc[{idx}:{o_tag}]")
+        return
+
+    # Fast path: exact body subsequence match handles pure insertions anywhere (including before existing blocks).
+    exact_pos = 0
+    exact_ok = True
+    for o_idx, (_o_tag, o_body) in enumerate(old_pys):
+        limit = len(new_pys) - (len(old_pys) - o_idx) + 1
+        found = None
+        for n_idx in range(exact_pos, limit):
+            if new_pys[n_idx][1] == o_body:
+                found = n_idx
+                break
+        if found is None:
+            exact_ok = False
+            break
+        exact_pos = found + 1
+    if exact_ok:
+        return
+
+    m, n = len(old_pys), len(new_pys)
+    if m * n > 100:
+        for idx, (o_tag, o_body) in enumerate(old_pys):
+            compare_python_sources(o_body, new_pys[idx][1], context=f"heredoc[{idx}:{o_tag}]")
+        return
+
+    # Order-preserving DP maximizing total text similarity (ties broken by fewer violations, tag match).
+    # Preferring similarity keeps an unrelated newly inserted block from masking a weakened original block.
+    pair_cache: dict[tuple[int, int], tuple[list[str], float, int]] = {}
+    for i in range(m):
+        o_tag, o_body = old_pys[i]
+        for j in range(n):
+            n_tag, n_body = new_pys[j]
+            if o_body == n_body:
+                pair_cache[(i, j)] = ([], 1.0, 0 if o_tag == n_tag else 1)
+            else:
+                vs = python_block_violations(o_body, n_body, context=f"heredoc[{i}:{o_tag}]")
+                sim = difflib.SequenceMatcher(None, o_body, n_body).ratio()
+                pair_cache[(i, j)] = (vs, sim, 0 if o_tag == n_tag else 1)
+
+    inf = (10**9, 10**9, 10**9)
+    dp: list[list[tuple[float, int, int]]] = [[inf] * (n + 1) for _ in range(m + 1)]
+    choice: list[list[int]] = [[-1] * (n + 1) for _ in range(m + 1)]
+    for j in range(n + 1):
+        dp[m][j] = (0.0, 0, 0)
+    for i in range(m - 1, -1, -1):
+        for j in range(n - (m - i), -1, -1):
+            best = inf
+            best_k = -1
+            for k in range(j, n - (m - i) + 1):
+                vs, sim, tag_pen = pair_cache[(i, k)]
+                sub = dp[i + 1][k + 1]
+                cost = (-sim + sub[0], len(vs) + sub[1], tag_pen + sub[2])
+                if cost < best:
+                    best = cost
+                    best_k = k
+            dp[i][j] = best
+            choice[i][j] = best_k
+
+    cur_j = 0
+    for i in range(m):
+        k = choice[i][cur_j]
+        violations.extend(pair_cache[(i, k)][0])
+        cur_j = k + 1
+
+
 def compare_shell_sources(old_src: str, new_src: str) -> None:
     old_sh, old_pys = split_shell_and_python_heredocs(old_src)
     new_sh, new_pys = split_shell_and_python_heredocs(new_src)
@@ -1020,6 +1233,18 @@ def compare_shell_sources(old_src: str, new_src: str) -> None:
                     add_violation(f"{kind} for shell threshold {var} ({ov} -> {nv})")
             elif o_item["src"] != n_item["src"]:
                 add_violation(f"non-constant shell threshold changed for {var} ({o_item['src']} -> {n_item['src']})")
+        if len(new_list) > len(old_list):
+            known_vals = [o_item["val"] for o_item in old_list if o_item["val"] is not None]
+            baseline = (max(known_vals) if direction == "floor" else min(known_vals)) if known_vals else None
+            for n_item in new_list[len(old_list):]:
+                nv = n_item["val"]
+                if nv is None:
+                    add_violation(f"added non-constant shell threshold reassignment for {var} ({n_item['src']})")
+                elif baseline is None:
+                    add_violation(f"added shell threshold reassignment for {var} without baseline ({n_item['src']})")
+                elif is_loosening(direction, baseline, nv):
+                    kind = "lowered floor" if direction == "floor" else "raised ceiling"
+                    add_violation(f"added {kind} reassignment for shell threshold {var} (baseline {baseline} -> {nv})")
 
     for op, old_vals in sorted(old_f["cmp_nums"].items()):
         new_vals = new_f["cmp_nums"].get(op, [])
@@ -1080,8 +1305,7 @@ def compare_shell_sources(old_src: str, new_src: str) -> None:
     if len(new_pys) < len(old_pys):
         add_violation(f"removed embedded Python block ({len(old_pys)} -> {len(new_pys)})")
     else:
-        for idx, (o_tag, o_body) in enumerate(old_pys):
-            compare_python_sources(o_body, new_pys[idx][1], context=f"heredoc[{idx}:{o_tag}]")
+        match_python_heredocs(old_pys, new_pys)
 
 
 if rel.endswith(".py"):
