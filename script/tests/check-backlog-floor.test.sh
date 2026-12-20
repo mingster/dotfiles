@@ -226,5 +226,117 @@ else
   bad "branch digit boundary (rc=$rc, $out)"
 fi
 
+# --config "" must exit 2 instead of silently falling through to default config
+mkdir -p "$HOME/.claude/state"
+cat >"$HOME/.claude/state/fleet-watch-elon.json" <<'JSON'
+{"work_order": {"min_active": 1}, "issue_scan": {"repos": ["acme/alpha"]}}
+JSON
+run --config ""
+if [ "$rc" -eq 2 ] && grep -qiF "config" <<<"$out"; then ok "--config empty string exits 2"; else bad "--config empty (rc=$rc, $out)"; fi
+rm -f "$HOME/.claude/state/fleet-watch-elon.json"
+
+# Set GitHub remote origin URL on local repo for repo_roots origin derivation
+git -C "$TMP/repo-alpha" remote set-url origin "https://github.com/acme/alpha.git"
+
+# Top-level list-form repo_roots only (real coordinator config shape)
+cat >"$TMP/config-toplevel-list.json" <<JSON
+{
+  "work_order": {"min_active": 12},
+  "repo_roots": ["$TMP/repo-alpha"]
+}
+JSON
+cat >"$FAKE/prs-acme_alpha.json" <<'JSON'
+[
+  {"number": 50, "title": "Multi close", "body": "Closes #5, #10", "headRefName": "feat/multi"},
+  {"number": 51, "title": "Numeric branch", "body": "", "headRefName": "fix/6-foo"}
+]
+JSON
+run --config "$TMP/config-toplevel-list.json"
+if [ "$rc" -eq 1 ] && grep -qF "backlog floor: 3 unassigned ready-for-agent across 1 repo(s) (floor 12, target 15)" <<<"$out" \
+  && grep -qF "acme/alpha: docs/intent/alpha-feature/tickets.md" <<<"$out" \
+  && ! grep -qF "#5 Closed by PR body" <<<"$out" \
+  && ! grep -qF "#10 Closed with full repo ref" <<<"$out" \
+  && ! grep -qF "#6 Referenced by PR branch" <<<"$out"; then
+  ok "top-level list repo_roots derives origin, reads local tickets.md, and matches multi-close and numeric branch"
+else
+  bad "top-level list repo_roots (rc=$rc, $out)"
+fi
+
+# Top-level dict-form repo_roots alongside pr_watch.repos uses local checkout
+cat >"$TMP/config-toplevel-dict.json" <<JSON
+{
+  "repo_roots": {"acme/alpha": "$TMP/repo-alpha"},
+  "pr_watch": {"repos": ["acme/alpha"]}
+}
+JSON
+run --config "$TMP/config-toplevel-dict.json"
+if [ "$rc" -eq 1 ] && grep -qF "acme/alpha: docs/intent/alpha-feature/tickets.md" <<<"$out"; then
+  ok "top-level dict repo_roots supplies local checkout alongside pr_watch.repos"
+else
+  bad "top-level dict repo_roots (rc=$rc, $out)"
+fi
+
+# List-form issue_scan.repo_roots must not crash with AttributeError / exit 1
+cat >"$TMP/config-scan-list.json" <<JSON
+{
+  "work_order": {"min_active": true},
+  "issue_scan": {
+    "repos": ["acme/alpha"],
+    "repo_roots": ["$TMP/repo-alpha"]
+  }
+}
+JSON
+run --config "$TMP/config-scan-list.json"
+if [ "$rc" -eq 1 ] && grep -qF "(floor 12, target 15)" <<<"$out" \
+  && grep -qF "acme/alpha: docs/intent/alpha-feature/tickets.md" <<<"$out" \
+  && ! grep -qF "Traceback" <<<"$out"; then
+  ok "list-form issue_scan.repo_roots works and boolean min_active falls back to 12"
+else
+  bad "list-form issue_scan.repo_roots / bool min_active (rc=$rc, $out)"
+fi
+
+# babysit.repo_roots supplies local checkout
+cat >"$TMP/config-babysit-roots.json" <<JSON
+{
+  "pr_watch": {"repos": ["acme/alpha"]},
+  "babysit": {"repo_roots": {"acme/alpha": "$TMP/repo-alpha"}}
+}
+JSON
+run --config "$TMP/config-babysit-roots.json"
+if [ "$rc" -eq 1 ] && grep -qF "acme/alpha: docs/intent/alpha-feature/tickets.md" <<<"$out"; then
+  ok "babysit.repo_roots supplies local checkout"
+else
+  bad "babysit.repo_roots (rc=$rc, $out)"
+fi
+
+# gh api tree truncation warns on stderr
+cat >"$FAKE/tree-acme_beta.json" <<'JSON'
+{"truncated": true, "tree": [{"path": "docs/intent/beta-flow/tickets.md", "type": "blob"}]}
+JSON
+run --config "$TMP/config.json" --repo acme/beta
+if [ "$rc" -eq 1 ] && grep -qiF "truncated" <<<"$out"; then
+  ok "truncated gh api tree warns on stderr"
+else
+  bad "truncated gh api tree (rc=$rc, $out)"
+fi
+
+# gh api tree invalid JSON warns on stderr
+printf 'not json\n' >"$FAKE/tree-acme_beta.json"
+run --config "$TMP/config.json" --repo acme/beta
+if [ "$rc" -eq 1 ] && grep -qiF "warning:" <<<"$out"; then
+  ok "invalid gh api tree JSON warns on stderr"
+else
+  bad "invalid gh api tree JSON (rc=$rc, $out)"
+fi
+
+# Non-list JSON from gh issue list exits 2 instead of crashing with exit 1
+printf '{"unexpected": true}\n' >"$FAKE/issues-acme_gamma.json"
+run --config "$TMP/config.json" --repo acme/gamma
+if [ "$rc" -eq 2 ] && grep -qiF "expected JSON list" <<<"$out"; then
+  ok "non-list JSON from gh issue list exits 2"
+else
+  bad "non-list JSON (rc=$rc, $out)"
+fi
+
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

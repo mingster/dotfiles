@@ -3,13 +3,14 @@
 # and list merged docs/intent/*/tickets.md files ready to convert with /to-tickets (#2744).
 # Usage: check-backlog-floor.sh [-h | --help] [--config FILE] [--repo owner/name]... [--root owner/name=/path]... [--floor N] [--target N]
 # Config discovery: --config, $FLEET_WATCH_CONFIG, ~/.claude/state/fleet-watch-elon.json,
-# or ~/.config/fleet-watch/config.json.
+# or ~/.config/fleet-watch/config.json (reads top-level repo_roots, issue_scan, pr_watch, babysit.repo_roots).
 # Exit 0: supply >= floor. Exit 1: supply < floor. Exit 2: usage, config, or gh failure.
 set -euo pipefail
 
 usage() { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit "${1:-2}"; }
 
 cfg=""
+cfg_set=0
 floor=""
 target=15
 repos=()
@@ -18,7 +19,12 @@ roots=()
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) usage 0 ;;
-    --config) [ $# -ge 2 ] || usage 2; cfg=$2; shift 2 ;;
+    --config)
+      [ $# -ge 2 ] || usage 2
+      cfg=$2
+      cfg_set=1
+      shift 2
+      ;;
     --repo) [ $# -ge 2 ] || usage 2; repos+=("$2"); shift 2 ;;
     --root)
       [ $# -ge 2 ] || usage 2
@@ -42,8 +48,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [ -n "$cfg" ]; then
-  [ -r "$cfg" ] || { echo "check-backlog-floor: cannot read config: $cfg" >&2; exit 2; }
+if [ "$cfg_set" -eq 1 ]; then
+  [ -n "$cfg" ] && [ -r "$cfg" ] || { echo "check-backlog-floor: cannot read config: $cfg" >&2; exit 2; }
 elif [ -n "${FLEET_WATCH_CONFIG:-}" ]; then
   cfg=${FLEET_WATCH_CONFIG/#\~/$HOME}
   [ -r "$cfg" ] || { echo "check-backlog-floor: cannot read config: $cfg" >&2; exit 2; }
@@ -70,17 +76,32 @@ HOLD_LABELS = frozenset((
     "needs-triage", "needs-elon", "needs-redesign",
 ))
 CLAIM_LABEL = "status:\u9032\u884c\u4e2d"
-CLOSING_RE = re.compile(
-    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)\b:?\s+((?:[\w.-]+/[\w.-]+)?#\d+)\b",
+# Capture a closing keyword followed by one or more comma/and-separated issue refs.
+CLOSING_CLAUSE_RE = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)\b:?\s+"
+    r"((?:[\w.-]+/[\w.-]+)?#\d+(?:\s*(?:,|and)\s*(?:[\w.-]+/[\w.-]+)?#\d+)*)",
     re.I,
 )
-BRANCH_ISSUE_RE = re.compile(r"\bissue-(\d+)\b", re.I)
+ISSUE_REF_RE = re.compile(r"((?:[\w.-]+/[\w.-]+)?#\d+)(?!\d)")
+BRANCH_ISSUE_RE = re.compile(r"(?<!\d)(\d+)(?!\d)")
 TICKETS_PATH_RE = re.compile(r"^docs/intent/[^/]+/tickets\.md$")
+GITHUB_URL_PREFIXES = (
+    "git@github.com:",
+    "ssh://git@github.com/",
+    "git://github.com/",
+    "https://github.com/",
+    "http://github.com/",
+)
+GH_LIMIT = 200
 
 
 def die(msg):
     print(f"check-backlog-floor: {msg}", file=sys.stderr)
     sys.exit(2)
+
+
+def warn(msg):
+    print(f"check-backlog-floor: warning: {msg}", file=sys.stderr)
 
 
 def load_config(path):
@@ -100,14 +121,81 @@ def unique_keep_order(items):
     seen = set()
     out = []
     for item in items:
-        item = (item or "").strip()
+        if not isinstance(item, str):
+            continue
+        item = item.strip()
         if item and item not in seen:
             seen.add(item)
             out.append(item)
     return out
 
 
-def run_gh_json(args, context):
+def github_repo_from_url(url):
+    text = (url or "").strip().rstrip("/")
+    rest = None
+    for prefix in GITHUB_URL_PREFIXES:
+        if text.startswith(prefix):
+            rest = text[len(prefix):]
+            break
+    if rest is None:
+        return None
+    if rest.endswith(".git"):
+        rest = rest[:-4]
+    owner, sep, name = rest.partition("/")
+    if not sep or not owner or not name or "/" in name:
+        return None
+    return f"{owner}/{name}"
+
+
+def github_repo_from_origin(path):
+    if not path or not os.path.isdir(path):
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", path, "config", "--get", "remote.origin.url"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return github_repo_from_url(proc.stdout)
+
+
+def iter_repo_root_entries(value):
+    """Yield (explicit_repo_or_none, expanded_path) from dict, list, or string repo_roots."""
+    if isinstance(value, str) and value.strip():
+        yield None, os.path.expanduser(value.strip())
+    elif isinstance(value, list):
+        for item in value:
+            yield from iter_repo_root_entries(item)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            key_repo = key.strip() if isinstance(key, str) and "/" in key else None
+            if isinstance(item, str) and item.strip():
+                yield key_repo, os.path.expanduser(item.strip())
+            else:
+                yield from iter_repo_root_entries(item)
+
+
+def repos_from_roots_value(value):
+    """Return (derived_repos, repo_to_path) matching fleet-watch.py repos_from_roots."""
+    derived_repos = []
+    mapping = {}
+    for key_repo, path in iter_repo_root_entries(value):
+        repo = key_repo or github_repo_from_origin(path)
+        if not repo:
+            continue
+        if repo not in mapping:
+            mapping[repo] = path
+            derived_repos.append(repo)
+    return derived_repos, mapping
+
+
+def run_gh_json_list(args, context):
     try:
         proc = subprocess.run(
             ["gh", *args],
@@ -122,25 +210,29 @@ def run_gh_json(args, context):
         err = (proc.stderr or proc.stdout).strip()
         die(f"gh failed for {context}: {err or f'exit {proc.returncode}'}")
     try:
-        return json.loads(proc.stdout or "null")
+        data = json.loads(proc.stdout or "null")
     except ValueError as exc:
         die(f"invalid JSON from gh for {context}: {exc}")
+    if not isinstance(data, list):
+        die(f"expected JSON list from gh for {context}, got {type(data).__name__}")
+    if len(data) >= GH_LIMIT:
+        warn(f"{context} reached --limit {GH_LIMIT}; results may be truncated")
+    return data
 
 
 def open_pr_issue_numbers(prs, repo):
     nums = set()
     repo_l = repo.lower()
-    for pr in prs or []:
+    for pr in prs:
         if not isinstance(pr, dict):
             continue
         text = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
-        for ref in CLOSING_RE.findall(text):
-            if "#" not in ref:
-                continue
-            prefix, num = ref.rsplit("#", 1)
-            if prefix and prefix.lower() != repo_l:
-                continue
-            nums.add(int(num))
+        for clause in CLOSING_CLAUSE_RE.findall(text):
+            for ref in ISSUE_REF_RE.findall(clause):
+                prefix, num = ref.rsplit("#", 1)
+                if prefix and prefix.lower() != repo_l:
+                    continue
+                nums.add(int(num))
         branch = pr.get("headRefName") or ""
         for m in BRANCH_ISSUE_RE.finditer(branch):
             nums.add(int(m.group(1)))
@@ -158,17 +250,22 @@ def merged_tickets_files(repo, root):
                     timeout=15,
                     check=False,
                 )
-            except (OSError, subprocess.SubprocessError):
+            except (OSError, subprocess.SubprocessError) as exc:
+                warn(f"git rev-parse {ref} failed in {root}: {exc}")
                 verify = None
             if verify and verify.returncode == 0:
-                tree = subprocess.run(
-                    ["git", "-C", root, "ls-tree", "-r", "--name-only", ref, "--", "docs/intent"],
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                    check=False,
-                )
-                if tree.returncode == 0:
+                try:
+                    tree = subprocess.run(
+                        ["git", "-C", root, "ls-tree", "-r", "--name-only", ref, "--", "docs/intent"],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    warn(f"git ls-tree {ref} failed in {root}: {exc}")
+                    tree = None
+                if tree and tree.returncode == 0:
                     paths = [
                         line.strip()
                         for line in tree.stdout.splitlines()
@@ -189,14 +286,23 @@ def merged_tickets_files(repo, root):
             timeout=30,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        warn(f"gh api tree lookup failed for {repo}: {exc}")
         return []
     if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        warn(f"gh api tree lookup failed for {repo}: {err or f'exit {proc.returncode}'}")
         return []
     try:
         data = json.loads(proc.stdout or "{}")
-    except ValueError:
+    except ValueError as exc:
+        warn(f"invalid JSON from gh api tree lookup for {repo}: {exc}")
         return []
+    if not isinstance(data, dict):
+        warn(f"unexpected JSON from gh api tree lookup for {repo}: expected object")
+        return []
+    if data.get("truncated"):
+        warn(f"gh api git tree for {repo} is truncated; tickets.md list may be incomplete")
     paths = [
         entry.get("path", "")
         for entry in (data.get("tree") or [])
@@ -208,34 +314,41 @@ def merged_tickets_files(repo, root):
 
 
 cfg = load_config(os.environ.get("CFG_PATH") or "")
+issue_scan_cfg = cfg.get("issue_scan") if isinstance(cfg.get("issue_scan"), dict) else {}
+pr_watch_cfg = cfg.get("pr_watch") if isinstance(cfg.get("pr_watch"), dict) else {}
+babysit_cfg = cfg.get("babysit") if isinstance(cfg.get("babysit"), dict) else {}
+work_order_cfg = cfg.get("work_order") if isinstance(cfg.get("work_order"), dict) else {}
 
-cli_repos = [line for line in os.environ.get("REPOS_LINES", "").splitlines() if line.strip()]
-if cli_repos:
-    repos = unique_keep_order(cli_repos)
-else:
-    scan_repos = (cfg.get("issue_scan") or {}).get("repos") or []
-    pr_repos = (cfg.get("pr_watch") or {}).get("repos") or []
-    repos = unique_keep_order(list(scan_repos) + list(pr_repos))
-
-if not repos:
-    die("no repos configured; pass --repo owner/name or configure issue_scan.repos / pr_watch.repos")
+top_repos, top_roots = repos_from_roots_value(cfg.get("repo_roots"))
+scan_root_repos, scan_roots = repos_from_roots_value(issue_scan_cfg.get("repo_roots"))
+babysit_root_repos, babysit_roots = repos_from_roots_value(babysit_cfg.get("repo_roots"))
 
 roots = {}
-for k, v in ((cfg.get("issue_scan") or {}).get("repo_roots") or {}).items():
-    if isinstance(k, str) and isinstance(v, str) and v.strip():
-        roots[k] = os.path.expanduser(v.strip())
+for src in (babysit_roots, scan_roots, top_roots):
+    roots.update(src)
 for line in os.environ.get("ROOTS_LINES", "").splitlines():
     if "=" in line:
         k, v = line.split("=", 1)
         if k.strip() and v.strip():
             roots[k.strip()] = os.path.expanduser(v.strip())
 
+cli_repos = [line for line in os.environ.get("REPOS_LINES", "").splitlines() if line.strip()]
+if cli_repos:
+    repos = unique_keep_order(cli_repos)
+else:
+    scan_repos = issue_scan_cfg.get("repos") if isinstance(issue_scan_cfg.get("repos"), list) else []
+    pr_repos = pr_watch_cfg.get("repos") if isinstance(pr_watch_cfg.get("repos"), list) else []
+    repos = unique_keep_order(top_repos + scan_repos + pr_repos + scan_root_repos + babysit_root_repos)
+
+if not repos:
+    die("no repos configured; pass --repo owner/name or configure repo_roots / issue_scan.repos / pr_watch.repos")
+
 floor_arg = os.environ.get("FLOOR_ARG") or ""
 if floor_arg:
     floor = int(floor_arg)
 else:
-    raw_min = (cfg.get("work_order") or {}).get("min_active")
-    floor = int(raw_min) if isinstance(raw_min, int) and raw_min >= 0 else 12
+    raw_min = work_order_cfg.get("min_active")
+    floor = raw_min if isinstance(raw_min, int) and not isinstance(raw_min, bool) and raw_min >= 0 else 12
 target = int(os.environ.get("TARGET_ARG") or "15")
 
 total_ready = 0
@@ -243,25 +356,25 @@ repo_blocks = []
 ticket_entries = []
 
 for repo in repos:
-    issues = run_gh_json(
+    issues = run_gh_json_list(
         [
             "issue", "list", "-R", repo,
             "--state", "open",
             "--label", "ready-for-agent",
-            "--limit", "200",
+            "--limit", str(GH_LIMIT),
             "--json", "number,title,labels,assignees",
         ],
         f"issues in {repo}",
-    ) or []
-    prs = run_gh_json(
+    )
+    prs = run_gh_json_list(
         [
             "pr", "list", "-R", repo,
             "--state", "open",
-            "--limit", "200",
+            "--limit", str(GH_LIMIT),
             "--json", "number,title,body,headRefName",
         ],
         f"PRs in {repo}",
-    ) or []
+    )
     pr_nums = open_pr_issue_numbers(prs, repo)
 
     eligible = []
