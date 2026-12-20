@@ -14,10 +14,11 @@ A start takes the first allowed entry (`usage-gate.py pick`; `~/.orca/presets.js
 | architect-pm | Claude, then Antigravity `gemini-4-neon-high`, never Grok |
 | secops-finops | Claude, then Antigravity `gemini-4-neon-high`, never Grok |
 | sales-marketing | Claude Opus high, then Antigravity `gemini-4-neon-high`, then queue. Never Sonnet, Haiku, a Light or medium model, or Grok; `usage-gate.py` drops others, even from a project preset |
+| ux-uat | Claude Opus high, then Antigravity `gemini-4-neon-high`, then queue. Never Sonnet, Haiku, a Light or medium model, or Grok; on-demand `role:ux` (same Strong chain as `sales-marketing`) |
 | qa-sdet | The verifier table below (also `reviewer` and `reviewer_strong`, Antigravity `gemini-4-neon-high`) |
 | Every other role | Claude, then Antigravity `gemini-helium-high` (`tech-lead`, `release-manager`, `support-csm`), then Grok `grok-4.7` (`release-manager` host SSH stays on Claude) |
 
-Antigravity role split (owner 2026-12-20, #2727): Coordinator, Planner, Reviewer and Sales roles (`elon`, `architect-pm`, `secops-finops`, `qa-sdet`, `sales-marketing`, `reviewer`, `reviewer_strong`) stay on `gemini-4-neon-high`; executors and Light (`fullstack-dev`, `fullstack-dev-sensitive`, `fullstack-dev-strong`, `fullstack-dev-small` / Light, `tech-lead`, `release-manager`, `support-csm`) use `gemini-helium-high`. Antigravity (`agy`) always prefers non Claude Gemini models ahead of any `antigravity/claude-*` model (owner 2026-12-21, #2790).
+Antigravity role split (owner 2026-12-20, #2727): Coordinator, Planner, Reviewer, Sales and UX roles (`elon`, `architect-pm`, `secops-finops`, `qa-sdet`, `sales-marketing`, `ux-uat`, `reviewer`, `reviewer_strong`) stay on `gemini-4-neon-high`; executors and Light (`fullstack-dev`, `fullstack-dev-sensitive`, `fullstack-dev-strong`, `fullstack-dev-small` / Light, `tech-lead`, `release-manager`, `support-csm`) use `gemini-helium-high`. Antigravity (`agy`) always prefers non Claude Gemini models ahead of any `antigravity/claude-*` model (owner 2026-12-21, #2790).
 
 `--sensitive` and Strong ignore `--bounded`. Complex debugging takes Claude (`fullstack-dev-debug`). A builder takes Antigravity only when Claude is blocked. Grill, root cause and audit workers pass `--avoid-family <coordinator family>`. Host caps set how many run. Antigravity has no Claude hooks or deny list: the `AGENTS.md` strike rule guards it.
 
@@ -39,7 +40,7 @@ dotfiles code builds (#2703): a `dotfiles` unit changing any non-Markdown file n
 
 | Tier | Use it for | Roles |
 | --- | --- | --- |
-| Strong reasoning | Ambiguous decisions, specs, security, financial and PR review, Sales | elon, architect-pm, secops-finops, qa-sdet, sales-marketing |
+| Strong reasoning | Ambiguous decisions, specs, security, financial and PR review, Sales, UX/UAT | elon, architect-pm, secops-finops, qa-sdet, sales-marketing, ux-uat |
 | Workhorse | Implementation, coordination, QA, release, support, drafts | fullstack-dev, release-manager, support-csm |
 | Light | Clerical subtasks, docs only units, small scripts | chosen per task |
 
@@ -61,7 +62,7 @@ Extra Fable review (Opus when Fable built) only for money transactions (payments
 
 | Tier | Claude | Antigravity |
 | --- | --- | --- |
-| Strong | `--agent claude --model fable --effort high` (then `opus` high; `sales-marketing`: `opus` high only) | `--agent antigravity --model gemini-4-neon-high` (`fullstack-dev-strong`, `fullstack-dev-sensitive`, `tech-lead`: `gemini-helium-high`) |
+| Strong | `--agent claude --model fable --effort high` (then `opus` high; `sales-marketing`, `ux-uat`: `opus` high only) | `--agent antigravity --model gemini-4-neon-high` (`fullstack-dev-strong`, `fullstack-dev-sensitive`, `tech-lead`: `gemini-helium-high`) |
 | Workhorse | `--agent claude --model sonnet --effort medium` (`fullstack-dev`: `opus` medium) | `--agent antigravity --model gemini-helium-high` |
 | Light | `--agent claude --model haiku` | `--agent antigravity --model gemini-helium-high` |
 
@@ -75,7 +76,7 @@ Neon takes broad, multi step Worktree jobs. Claude (Fable for hard cases, else S
 
 - Small mechanical units (copy, one-file fixes) take the Light chain.
 - Bounded docs take `--agent grok --model grok-4.7` when a `grok_hosts` slot is free, then Claude, then Antigravity. Broad or ambiguous docs (also translation, deploys, Playground walkthroughs) start on `--agent antigravity --model gemini-4-neon-high`; before merge, audit its file list and new i18n keys (Gemini reformats files and copies English into tw and jp).
-- Sales copy, reviews, pricing and analysis stay Opus high. Neon high search grounding may supplement market research, competitor prices and Taiwan merchant lookups: a source URL per fact, spot checked by sales-marketing, else unused.
+- Sales copy, positioning, pricing, and analysis (`bot:sales-agent`), plus blind UX/mobile walks, UI mockups (`UI-MOCKUP: PASS`), and Playground 6-vertical demo-data audits (`ux-uat`), stay Opus high (fallback Antigravity `gemini-4-neon-high`). Neon high search grounding may supplement market research, competitor prices and Taiwan merchant lookups: a source URL per fact, spot checked by sales-marketing, else unused.
 - Antigravity's Claude models have their own quota and are strictly a last resort after non Claude Antigravity Gemini models, direct Claude CLI, and Grok (`antigravity/claude-*` is never offered when any of those is available): on a startup quota message take the next provider, no retry.
 
 ## Role files and worker launch

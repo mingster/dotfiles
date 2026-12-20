@@ -40,8 +40,8 @@ flowchart TD
 
 | Step | Starts when | Who | Done when |
 | --- | --- | --- | --- |
-| Intake | A request arrives | architect-pm with the coordinator. Sales joins for UI or wording, support for support matters | Issue is ready, or closed as a duplicate |
-| Design | Intake says it is a feature | Same people, with `capture-intent`, grill, spec and units | One document; the owner approves once, when the intent is Accepted, and the spec, its ADRs and its Owner steps files inherit that approval (`team.md`, Owner approval at intent); the owner looks before production. UI work first passes the UI mockup gate (`team.md`): a clickable HTML mockup and 390x844 phone screenshots copied to the owner, signed off with `UI-MOCKUP: PASS` by `sales-marketing` on Claude Opus high |
+| Intake | A request arrives | architect-pm with the coordinator. `ux-uat` joins for UI/UX, `bot:sales-agent` for pricing/marketing copy, support for support matters | Issue is ready, or closed as a duplicate |
+| Design | Intake says it is a feature | Same people, with `capture-intent`, grill, spec and units | One document; the owner approves once, when the intent is Accepted, and the spec, its ADRs and its Owner steps files inherit that approval (`team.md`, Owner approval at intent); the owner looks before production. UI work first passes the UI mockup gate (`team.md`): a clickable HTML mockup (Dark and Light, iPad, 390x844 phone) copied to the owner, signed off with `UI-MOCKUP: PASS` by on-demand `ux-uat` (`role:ux`, Opus high or Antigravity `gemini-4-neon-high`) |
 | Build | The 5 minute run finds a ready issue that passes the gates | fullstack-dev | Touched checks green locally, PR open and pushed once |
 | Actions Checks | Push to a PR | GitHub Actions | Required checks pass (`head-checks` on app repos) |
 | Actions Review | Actions Checks pass | `script/pr-review.sh` in GitHub Actions, read only | Bot review comment and `review` status posted |
@@ -91,7 +91,8 @@ It squash merges, reads the PR back as merged and ends. If any condition fails, 
 | `qa-sdet` | Verifier Verdict, Playwright runs and the swarm live lanes |
 | `release-manager` | Staging on schedule, production after the Playground regression, or on the owner's go once a real store is live |
 | `secops-finops` | Its check is part of Strong review. Weekly reconciliation |
-| `sales-marketing` | Joins the grill for UI and wording. Sends requests to the coordinator |
+| `sales-marketing` | Always-on `bot:sales-agent` charter for positioning, public pricing and marketing copy, store listings, campaigns, and inbound leads. Sends requests to the coordinator |
+| `ux-uat` | On-demand `role:ux` (never a bot): blind UX/mobile walks (`UI-WALK-MOBILE: PASS`), interactive HTML mockups and `UI-MOCKUP: PASS`, Playground 6-vertical demo-data polishing, and UX defect audits |
 | `support-csm` | Joins the grill for support matters. Sends requests to the coordinator. Replies go out only after the owner approves |
 
 ### Team files

@@ -1,0 +1,1 @@
+agent-team: add on-demand `ux-uat` team role (`role:ux`) and move blind UX/mobile walks, UI mockup sign-off (`UI-MOCKUP: PASS`), and Playground 6-vertical demo-data polishing out of `sales-marketing` / `bot:sales-agent` (#2793).

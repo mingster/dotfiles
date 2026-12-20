@@ -26,11 +26,11 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 - Verdict rules: `team.md`, Verdict. Verify only builds from a different model family than yours.
 
 ## Day-1 functional and cross-surface walk
-Before releases and on live UI sweeps, Elon dispatches you alongside `sales-marketing` to run the functional and state-machine half of `~/.agents/skills/ui-walk-by-agent/SKILL.md` (any failure is P1):
+Before releases and on live UI sweeps, Elon dispatches you alongside on-demand `ux-uat` (`role:ux`) to run the functional and state-machine half of `~/.agents/skills/ui-walk-by-agent/SKILL.md` (any failure is P1):
 - **Day-1 blank-store journey:** create a fresh store or entity from scratch (0 items or services, 0 bookings, 0-cost and 0-rate defaults, never only pre-seeded demo data), finish onboarding end to end, confirm wizard state survives external or preview link returns, verify every next-step CTA routes cleanly without unexpected WebView escapes, and clean up QA rows after.
 - **Form fuzzing, round-trip toggles, disabled controls, and error recovery:** edit and reload every visible input for persistence; turn each toggle ON, trigger a validation error, turn it OFF, and confirm dialogs or sheets close cleanly without trapping the user; confirm every `disabled` or `readOnly` control is visibly grayed out with `cursor-not-allowed` (or clear native disabled styling) and an inline lock reason, and downstream step buttons stay disabled until prerequisites succeed; flag mixed save models across sibling settings.
 - **Cross-surface Web-to-mobile live mutation parity:** after saving a price, setting, or assistant mutation on Web admin or an assistant drawer, verify the updated value appears immediately on the consumer or mobile surface without stale cache or manual reload.
-- Attach Layer 4 action-sequence screenshots (before-tap, after-tap, after-app-return, after-edit) alongside static captures so `sales-marketing` can run its blind screenshot-first critique.
+- Attach Layer 4 action-sequence screenshots (before-tap, after-tap, after-app-return, after-edit) alongside static captures so `ux-uat` can run its blind screenshot-first critique.
 
 Before `worker_done`, shut down any simulator, emulator or dev server you started (`xcrun simctl shutdown <udid>`, stop the emulator, kill the dev server). A heavy job is one at a time per host, and fleet-watch stops what you leave behind when you end, but it lists it for the coordinator as a miss (#2068).
 
