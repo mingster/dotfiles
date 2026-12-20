@@ -2832,29 +2832,40 @@ class Pauses(unittest.TestCase):
         self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
         self.today = ug.datetime.fromtimestamp(NOW).strftime("%Y-%m-%d")
 
-    def configure(self, until, provider="grok"):
+    def configure(self, until=None, provider="grok", match_family=None, pauses=None):
         path = os.path.join(self.tmp, "config.json")
         config = ug.load_config()
-        config["pauses"] = [{"provider": provider, "until": until, "reason": "owner rule"}]
+        if pauses is not None:
+            config["pauses"] = pauses
+        else:
+            entry = {"provider": provider, "until": until, "reason": "owner rule"}
+            if match_family is not None:
+                entry["match_family"] = match_family
+            config["pauses"] = [entry]
         with open(path, "w") as f:
             json.dump(config, f)
         return mock.patch.multiple(ug, CONFIG=path, active_pause=real_active_pause)
 
-    def check(self, provider, model=None):
+    def check(self, provider, model=None, now=NOW, readers=None):
         argv = ["check", "--provider", provider] + (["--model", model] if model else [])
-        with mock.patch.object(ug.time, "time", return_value=NOW), \
+        with mock.patch.object(ug, "STATE", self.tmp), \
+                mock.patch.dict(ug.READERS, readers or {}), \
+                mock.patch.object(ug.time, "time", return_value=now), \
                 mock.patch.object(ug, "live_workers", return_value=[]), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             return ug.main(argv), json.loads(out.getvalue())
 
-    def pick(self, role, avoid=None):
-        reading = {"pct": 10, "resets_at": FUT, "observed_at": NOW}
+    def pick(self, role, avoid=None, now=NOW, grok_live=0):
+        reading = {"pct": 10, "resets_at": now + 86400, "observed_at": now}
+        agy = {"gemini-pro": reading, "gemini-flash": reading, "claude": reading}
         with mock.patch.object(ug, "STATE", self.tmp), \
                 mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": self.PRESETS}), \
-                mock.patch.dict(ug.READERS, {"claude": lambda: reading, "cursor": lambda: reading}), \
-                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.dict(ug.READERS, {"claude": lambda: reading, "cursor": lambda: reading,
+                                             "antigravity": lambda: agy}), \
+                mock.patch.object(ug, "live_workers",
+                                  side_effect=lambda p, *a: rows(grok_live) if p == "grok" else []), \
                 mock.patch.object(ug, "antigravity_models", return_value=None), \
-                mock.patch.object(ug.time, "time", return_value=NOW):
+                mock.patch.object(ug.time, "time", return_value=now):
             return ug.pick(role, avoid, None, None, None)
 
     def test_a_paused_grok_is_blocked_with_the_reason_and_end_date(self):
@@ -2865,9 +2876,11 @@ class Pauses(unittest.TestCase):
         self.assertIn("owner rule", row["reason"])
 
     def test_the_grok_pause_also_blocks_cursor_grok_models(self):
-        with self.configure("2026-12-31"):
+        with self.configure("2026-12-31", match_family=True):
             status, row = self.check("cursor", "grok-4.7-high")
         self.assertEqual((status, row["verdict"]), (3, "blocked"))
+        with self.configure("2026-12-31"):
+            self.assertIsNone(ug.active_pause("cursor", "grok-4.7-high", NOW))
 
     def test_the_grok_pause_leaves_claude_alone(self):
         with self.configure("2026-12-31"):
@@ -2896,8 +2909,68 @@ class Pauses(unittest.TestCase):
         grok = [c for c in result["candidates"] if c["provider"] == "grok"]
         self.assertEqual([c["eligible"] for c in grok], [True])
 
-    def test_the_committed_config_has_no_pause(self):
-        self.assertEqual(ug.load_config()["pauses"], [])
+    def test_the_committed_config_pauses_claude_until_2026_12_21(self):
+        pauses = ug.load_config()["pauses"]
+        self.assertEqual([(p["provider"], p["until"]) for p in pauses], [("claude", "2026-12-21")])
+        self.assertTrue(pauses[0]["reason"])
+        self.assertIsNot(pauses[0].get("match_family"), True)
+
+    def test_direct_claude_pause_blocks_claude_and_routes_builder_to_antigravity(self):
+        during = ug.datetime(2026, 12, 20, 12, 0).timestamp()
+        reading = {"pct": 10, "resets_at": during + 86400, "observed_at": during}
+        agy = {"gemini-pro": reading, "gemini-flash": reading, "claude": reading}
+        readers = {"claude": lambda: reading, "antigravity": lambda: agy}
+        with self.configure("2026-12-21", provider="claude"):
+            status, row = self.check("claude", now=during, readers=readers)
+            self.assertEqual((status, row["verdict"]), (3, "blocked"))
+            self.assertIn("paused until 2026-12-21", row["reason"])
+            for model in ("gemini-4-neon-medium", "claude-opus-5-5-high", "claude-sonnet-5-5-high"):
+                with self.subTest(model=model):
+                    agy_status, agy_row = self.check("antigravity", model=model, now=during, readers=readers)
+                    self.assertEqual((agy_status, agy_row["verdict"]), (0, "allowed"))
+            chosen = self.pick("fullstack-dev", now=during)["selected"]
+        self.assertEqual((chosen["provider"], chosen["model"]), ("antigravity", "gemini-4-neon-medium"))
+
+    def test_direct_claude_pause_still_allows_antigravity_claude_verifier(self):
+        during = ug.datetime(2026, 12, 20, 12, 0).timestamp()
+        with self.configure("2026-12-21", provider="claude"):
+            chosen = self.pick("qa-sdet", avoid="gemini", now=during, grok_live=2)["selected"]
+        self.assertEqual((chosen["provider"], chosen["model"]), ("antigravity", "claude-opus-5-5-high"))
+
+    def test_direct_claude_pause_auto_expires_on_until_date(self):
+        after = ug.datetime(2026, 12, 21, 0, 0).timestamp()
+        reading = {"pct": 10, "resets_at": after + 86400, "observed_at": after}
+        with self.configure("2026-12-21", provider="claude"):
+            status, row = self.check("claude", now=after, readers={"claude": lambda: reading})
+            chosen = self.pick("fullstack-dev", now=after)["selected"]
+        self.assertEqual((status, row["verdict"]), (0, "allowed"))
+        self.assertEqual(chosen["provider"], "claude")
+
+    def test_malformed_pauses_never_crash_and_valid_entries_still_apply(self):
+        during = ug.datetime(2026, 12, 20, 12, 0).timestamp()
+        reading = {"pct": 10, "resets_at": during + 86400, "observed_at": during}
+        agy = {"gemini-pro": reading, "gemini-flash": reading, "claude": reading}
+        readers = {"claude": lambda: reading, "antigravity": lambda: agy}
+        for bad_pauses in ("not-a-list", None, {}):
+            with self.subTest(bad_pauses=bad_pauses), self.configure(pauses=bad_pauses):
+                status, row = self.check("claude", now=during, readers=readers)
+                self.assertEqual((status, row["verdict"]), (0, "allowed"))
+        mixed = [
+            None,
+            "claude",
+            {},
+            {"provider": "claude"},
+            {"provider": 123, "until": "2026-12-21"},
+            {"provider": "claude", "until": "not-a-date"},
+            {"provider": "claude", "until": "2026-13-45"},
+            {"provider": "claude", "until": "2026-1-1"},
+            {"provider": "claude", "until": "2026-12-21", "match_family": "true"},
+        ]
+        with self.configure(pauses=mixed):
+            agy_status, agy_row = self.check("antigravity", model="claude-opus-5-5-high", now=during, readers=readers)
+            self.assertEqual((agy_status, agy_row["verdict"]), (0, "allowed"))
+            claude_status, claude_row = self.check("claude", now=during, readers=readers)
+            self.assertEqual((claude_status, claude_row["verdict"]), (3, "blocked"))
 
 
 def setUpModule():

@@ -8,5 +8,7 @@
   "last_good_margin_points": 10,
   "notice_after_min": 30,
   "notice_headroom_points": 20,
-  "pauses": []
+  "pauses": [
+    {"provider": "claude", "until": "2026-12-21", "reason": "owner pause: preserve direct Claude weekly quota until reset; use Antigravity"}
+  ]
 }

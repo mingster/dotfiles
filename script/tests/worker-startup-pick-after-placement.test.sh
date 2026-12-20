@@ -102,6 +102,8 @@ Unrelated files.
 Run bash script/checks-local.sh.
 EOS
 
+jq 'del(.pauses)' "$here/../usage-gate.config.json" >"$tmp/usage-gate-nopause.config.json"
+
 run_2374() { # <title> [extra args...]
   : >"$order_log"
   : >"$pick_args_log"
@@ -118,7 +120,7 @@ run_2374() { # <title> [extra args...]
     PYTHON="$PYTHON" USAGE_GATE_CLI="${GATE_2374:-$USAGE_GATE_CLI}" \
     USAGE_GATE_PICK="${PICK_2374:-$tmp/pick-order-2374.py}" \
     USAGE_GATE_PRESETS="$root/.orca/presets.json" \
-    USAGE_GATE_CONFIG="${GATE_CFG_2374:-$here/../usage-gate.config.json}" \
+    USAGE_GATE_CONFIG="${GATE_CFG_2374:-$tmp/usage-gate-nopause.config.json}" \
     USAGE_GATE_STATE="$tmp/ug-state-2374" \
     AGY_UNAVAILABLE_STATE="${AGY_STATE_2374:-$tmp/agy-2374.json}" \
     WORKER_STARTUP_STATE="$tmp/ws-state-2374" \

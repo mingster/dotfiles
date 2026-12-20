@@ -657,11 +657,13 @@ for cli in agy grok orca security curl; do printf '#!/bin/sh\nexit 1\n' > "$tmp/
 now=$(date +%s)
 printf '{"seven_day":{"used_percentage":10,"resets_at":%s},"_written_at":%s}' "$((now + 86400))" "$now" > "$tmp/real-state/claude-rate-limits.json"
 py=$(python3 -c 'import sys; print(sys.executable)')
+jq 'del(.pauses)' "$root/script/usage-gate.config.json" > "$tmp/real-state/usage-gate.config.json"
 cp "$tmp/review-usage-gate" "$tmp/review-usage-gate.fake"
 cat > "$tmp/review-usage-gate" <<F
 #!/usr/bin/env bash
 echo "\$*" >> "$tmp/gate-log"
 HOME="$tmp" PATH="$tmp/real-bin:\$PATH" USAGE_GATE_STATE="$tmp/real-state" USAGE_GATE_ORCA=false \\
+  USAGE_GATE_CONFIG="$tmp/real-state/usage-gate.config.json" \\
   USAGE_GATE_PRESETS="$root/.orca/presets.json" FLEET_PULL_CONFIG=/nonexistent \\
   "$py" "$root/script/usage-gate.py" "\$@" | tee -a "$tmp/real-picks"
 F
