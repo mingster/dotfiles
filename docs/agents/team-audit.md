@@ -1,25 +1,52 @@
 # Team Audit Usage
 
-`script/team-audit.sh` runs six deterministic checks across team files, records observations, and prints the audit report.
+`script/team-audit.sh` runs deterministic checks across team files, records observations, prints the audit report, and safely auto-files repeated regressions under owner approved policy caps.
 
 ## Commands
 
 ```bash
-# Run the six checks on project roots (default: script/team-audit.local.conf)
+# Run the six base checks on project roots (default: script/team-audit.local.conf)
 ~/dotfiles/script/team-audit.sh [<project-root> ...]
 
-# Checks plus metrics: problems, proposals, stage times, start and fleet-pull durations, tier 0 audit
-~/dotfiles/script/team-audit.sh --report [<project-root> ...]
+# Unified checks using fleet-watch repo_roots (falling back to team-audit.local.conf, always including mingster/dotfiles)
+~/dotfiles/script/team-audit.sh --check [--config <path>] [--now <ISO>] [<project-root> ...]
+
+# Unified checks plus metrics: problems, proposals, stage times, budget hit rate, worker starts per PR, durations, tier 0 audit
+~/dotfiles/script/team-audit.sh --report [--config <path>] [--now <ISO>] [<project-root> ...]
+
+# Auto-file eligible regressions under rate caps, cooldown, dedup, and 2-strike circuit breaker
+~/dotfiles/script/team-audit.sh --auto-file [--dry-run] [--config <path>] [--now <ISO>] [--state-file <path>] [--issue-repo <owner/name>] [<project-root> ...]
 
 # Record an observation in ${TEAM_AUDIT_LOG:-$HOME/agent-state/team-observations.tsv}
 ~/dotfiles/script/team-audit.sh --log "<finding>" "<evidence>"
 ```
 
-Exit 0 when clean, 1 on any finding (also for `--report`), 2 on a usage error.
+Exit 0 when clean, 1 on any finding (also for `--check` and `--report`), 2 on a usage error.
 
 ## Checks
 
-`sync`, `budget`, `wording`, `skills` (frontmatter, skill lock, orca-team helpers, and every role `skills:` name), `labels` (an open `ready-for-agent` issue that also carries one of `CONFLICT_LABELS`), and `receipt` (role file commits after the `ROLE_RECEIPT_BASE` sha carry `Owner-approved:`). No check polls upstream repositories. A failed gh call prints a `WARN` line, which the report lists as a gap.
+Base mode runs `sync`, `budget`, `wording`, `skills` (frontmatter, skill lock, orca-team helpers, and every role `skills:` name), `labels` (an open `ready-for-agent` issue that also carries one of `CONFLICT_LABELS`), and `receipt` (role file commits after the `ROLE_RECEIPT_BASE` sha carry `Owner-approved:`). No base check polls upstream repositories. A failed gh call prints a `WARN` line, which the report lists as a gap.
+
+`--check` (also run by `--report` and `--auto-file`) discovers repos from `repo_roots` in `FLEET_WATCH_CONFIG` (or `~/.claude/state/fleet-watch-elon.json`, then `~/.config/fleet-watch/config.json`), falls back to `script/team-audit.local.conf`, and always includes `mingster/dotfiles` (#2403). It adds four checks:
+
+1. `pipeline-regression`: runs `script/check-pipeline-regression.sh --root "$DOTFILES"`.
+2. `agent-guide`: runs `script/check-agent-guide.sh` against `DOTFILES`, plus `--project` on projects that have `.claude/skills`.
+3. `pipeline-sla`: runs `script/check-pipeline-sla.py --check --json` (or `--snapshot "$TEAM_AUDIT_SLA_SNAPSHOT"`).
+4. `ci-perf`: runs `script/check-ci-perf.py --check --json` (or `--snapshot "$TEAM_AUDIT_CI_PERF_SNAPSHOT"`).
+
+Set `TEAM_AUDIT_SKIP_LIVE_CHECKS=1` to skip live `pipeline-sla` and `ci-perf` calls when no offline snapshot env var is given.
+
+## Auto-file policy
+
+`--auto-file` applies the owner approved defaults (Decisions 1 and 4, 2026.12.20):
+
+1. Rate caps: at most 2 new `ready-for-agent` issues per 24h and 5 per 7d across all domains.
+2. Cooldown: 24h post close cooldown per regression fingerprint (checked against both local state and closed GitHub issues).
+3. Deduplication: skips filing when an open issue already exists for the fingerprint.
+4. Circuit breaker: 2-strike policy. The 3rd breach in 14 days stops `ready-for-agent` auto-filing for that fingerprint and escalates with `needs-elon` and `owner`. Strikes older than 14 days are pruned. Escalations do not consume the `ready-for-agent` rate caps.
+5. Auto-file domains: CI speed (`ci-perf`), PR and review velocity and backlog floor (`pipeline-sla`), static checks (`pipeline-regression`, `agent-guide`, `sync`, `budget`, `wording`, `skills`, `labels`), `tier0-audit` FAIL rate over the 5 percent bar, and open observation log entries with count at least 2.
+6. Digest only and `needs-elon` domains (never auto-filed with `ready-for-agent`): `receipt` findings, model-family verdict drops, and architecture hot spots.
+7. Body validation: every generated issue body is checked with `script/brief-lint.sh --issue-body --labels ...` before `gh issue create` runs. State is stored atomically in `${TEAM_AUDIT_AUTO_FILE_STATE:-$HOME/.claude/state/team-audit-auto-file.json}`. Pass `--dry-run` to preview actions without creating issues or modifying state.
 
 ## Receipt baseline
 
@@ -35,9 +62,11 @@ To bump it after an audit:
 
 `--log` writes six tab separated columns (`date`, `finding`, `evidence`, `count`, `fix_ticket`, `status`). Logging an existing finding increments `count` and prints `promote: open a fix ticket for <finding>` once `count` reaches 2.
 
-## Stage times
+## Stage times and budget hit rate
 
 `--report` runs `script/team-audit-metrics.ts --repo <owner/name>` per project with two gh calls (one GraphQL search for merged PRs, one `gh issue list`). It reads dispatch times from `${TEAM_AUDIT_DISPATCHES:-$HOME/agent-state/team-dispatches.tsv}` (columns `issue` and `dispatched_at`, header first, the earliest row per issue counts). Queue runs from `ready-for-agent` to spawn, build from dispatch to the first Checks result on the PR's first commit, merge from that result to merge. A PR with all four timestamps counts as fully verified.
+
+The same report prints `Budget hit rate:` with `budget_hit_rate_S`, `budget_hit_rate_M`, and `budget_hit_rate_L`, followed by `Worker starts per PR:` with `worker_starts_per_pr_<s|m|l>_<median|p90|max|n>`. Missing values print `unknown`, never zero.
 
 ## Worker starts per PR
 

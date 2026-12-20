@@ -239,7 +239,7 @@ else
   mkdir -p "$tmp/wsstate"
   printf '2026-11-20T10:00:00Z worker-startup run=a duration_s=10\n2026-11-20T11:00:00Z worker-startup run=b duration_s=30\n' > "$tmp/wsstate/durations.log"
   printf 'fleet-pull 2026-11-20T10:00:00Z pr=1 sha=a exit=0 duration_s=20\nok   hostA ~/dotfiles abc\nfleet-pull 2026-11-20T11:00:00Z pr=2 sha=b exit=0 duration_s=60\n' > "$tmp/fp.log"
-  rep=$(TIER0_AUDIT_LOG="$tmp/no-tier0-audit.tsv" WORKER_STARTUP_STATE="$tmp/wsstate" SHIP_FLEET_PULL_LOG="$tmp/fp.log" TEAM_AUDIT_NOW=2026-11-09T12:00:00Z TEAM_AUDIT_LOG="$tmp/obs.tsv" TEAM_AUDIT_DISPATCHES="$fx/team-audit-dispatches.tsv" \
+  rep=$(TEAM_AUDIT_SKIP_LIVE_CHECKS=1 TIER0_AUDIT_LOG="$tmp/no-tier0-audit.tsv" WORKER_STARTUP_STATE="$tmp/wsstate" SHIP_FLEET_PULL_LOG="$tmp/fp.log" TEAM_AUDIT_NOW=2026-11-09T12:00:00Z TEAM_AUDIT_LOG="$tmp/obs.tsv" TEAM_AUDIT_DISPATCHES="$fx/team-audit-dispatches.tsv" \
     DOTFILES="$D" "$here/team-audit.sh" --report "$P" 2>&1); code=$?
   rcheck() { # name regex
     if echo "$rep" | grep -qE -- "$2"; then pass=$((pass+1)); echo "ok   $1"; else fail=$((fail+1)); echo "FAIL $1"; echo "$rep"; fi
@@ -258,6 +258,8 @@ else
   rcheck "--report build runs from dispatch to first Checks" '^\| build \| 60 \| 90 \| 90 \| 2 \| 2 \|$'
   rcheck "--report merge row" '^\| merge \| 60 \| 120 \| 120 \| 3 \| 2 \|$'
   rcheck "--report delivery metrics" 'Delivery: median_ticket_start_to_merge_minutes=150, first_pass_checks_fail_rate=0.33, first_pass_verdict_rate=unknown'
+  rcheck "--report budget hit rate metrics" '^Budget hit rate: budget_hit_rate_S=.*, budget_hit_rate_M=.*, budget_hit_rate_L=.*$'
+  rcheck "--report worker starts per PR metrics" '^Worker starts per PR: worker_starts_per_pr_s_median=.*, worker_starts_per_pr_s_p90=.*, worker_starts_per_pr_s_max=.*, worker_starts_per_pr_s_n=.*worker_starts_per_pr_m_median=.*worker_starts_per_pr_l_median=.*$'
   rcheck "--report prints ROLE_RECEIPT_BASE" '^ROLE_RECEIPT_BASE="[0-9a-f]+( [0-9a-f]+)*"$'
   n=$(wc -l < "$GH_CALLS" | tr -d ' ')
   if [ "$n" -le 3 ] && grep -q '^api graphql' "$GH_CALLS" && [ "$(grep -c '^issue list' "$GH_CALLS")" = 2 ]; then
@@ -273,22 +275,22 @@ echo "ssh $*" >> "$SSH_CALLS"
 printf '2026-11-20T10:00:00Z worker-startup run=a duration_s=40\n2026-11-20T11:00:00Z worker-startup run=b duration_s=60\n'
 EOF
   chmod +x "$tmp/bin/ssh"; export SSH_CALLS="$tmp/ssh-calls"; : > "$SSH_CALLS"
-  rep=$(WORKER_STARTUP_STATE="$tmp/emptyws" TEAM_AUDIT_COORDINATOR_HOST=coord-host SHIP_FLEET_PULL_LOG="$tmp/fp.log" TEAM_AUDIT_NOW=2026-11-09T12:00:00Z TEAM_AUDIT_LOG="$tmp/obs.tsv" TEAM_AUDIT_DISPATCHES="$fx/team-audit-dispatches.tsv" \
+  rep=$(TEAM_AUDIT_SKIP_LIVE_CHECKS=1 WORKER_STARTUP_STATE="$tmp/emptyws" TEAM_AUDIT_COORDINATOR_HOST=coord-host SHIP_FLEET_PULL_LOG="$tmp/fp.log" TEAM_AUDIT_NOW=2026-11-09T12:00:00Z TEAM_AUDIT_LOG="$tmp/obs.tsv" TEAM_AUDIT_DISPATCHES="$fx/team-audit-dispatches.tsv" \
     DOTFILES="$D" "$here/team-audit.sh" --report "$P" 2>&1)
   rcheck "--report off the coordinator reads the coordinator's worker-startup log" '^\| worker-startup \| 50(\.0)? \| 60 \| 2 \|$'
   rcheck "--report names the host it read" '^worker-startup: read from coordinator host coord-host$'
   if grep -q 'coord-host' "$SSH_CALLS"; then pass=$((pass+1)); echo "ok   --report ssh'd to the configured coordinator host"; else fail=$((fail+1)); echo "FAIL no ssh to coord-host"; fi
-  rep=$(SSH_FAIL=1 WORKER_STARTUP_STATE="$tmp/emptyws" TEAM_AUDIT_COORDINATOR_HOST=coord-host SHIP_FLEET_PULL_LOG="$tmp/fp.log" TEAM_AUDIT_NOW=2026-11-09T12:00:00Z TEAM_AUDIT_LOG="$tmp/obs.tsv" TEAM_AUDIT_DISPATCHES="$fx/team-audit-dispatches.tsv" \
+  rep=$(TEAM_AUDIT_SKIP_LIVE_CHECKS=1 SSH_FAIL=1 WORKER_STARTUP_STATE="$tmp/emptyws" TEAM_AUDIT_COORDINATOR_HOST=coord-host SHIP_FLEET_PULL_LOG="$tmp/fp.log" TEAM_AUDIT_NOW=2026-11-09T12:00:00Z TEAM_AUDIT_LOG="$tmp/obs.tsv" TEAM_AUDIT_DISPATCHES="$fx/team-audit-dispatches.tsv" \
     DOTFILES="$D" "$here/team-audit.sh" --report "$P" 2>&1)
   rcheck "--report says the coordinator host is unreachable" '^worker-startup: coordinator host coord-host unreachable \(.*Connection refused\), no durations read$'
   rcheck "--report keeps unknown when the host is unreachable" '^\| worker-startup \| unknown \| unknown \| 0 \|$'
   : > "$SSH_CALLS"
-  rep=$(WORKER_STARTUP_STATE="$tmp/wsstate" TEAM_AUDIT_COORDINATOR_HOST=coord-host SHIP_FLEET_PULL_LOG="$tmp/fp.log" TEAM_AUDIT_NOW=2026-11-09T12:00:00Z TEAM_AUDIT_LOG="$tmp/obs.tsv" TEAM_AUDIT_DISPATCHES="$fx/team-audit-dispatches.tsv" \
+  rep=$(TEAM_AUDIT_SKIP_LIVE_CHECKS=1 WORKER_STARTUP_STATE="$tmp/wsstate" TEAM_AUDIT_COORDINATOR_HOST=coord-host SHIP_FLEET_PULL_LOG="$tmp/fp.log" TEAM_AUDIT_NOW=2026-11-09T12:00:00Z TEAM_AUDIT_LOG="$tmp/obs.tsv" TEAM_AUDIT_DISPATCHES="$fx/team-audit-dispatches.tsv" \
     DOTFILES="$D" "$here/team-audit.sh" --report "$P" 2>&1)
   if [ ! -s "$SSH_CALLS" ]; then pass=$((pass+1)); echo "ok   --report with a local log makes no ssh call"; else fail=$((fail+1)); echo "FAIL ssh called despite a local log"; fi
 
   setup; withremote; printf -- '---\nname: dev\nskills: [nosuch]\n---\nbody\n' > "$P/.claude/agents/dev.md"
-  rep=$(TEAM_AUDIT_NOW=2026-11-09T12:00:00Z TEAM_AUDIT_LOG="$tmp/none.tsv" DOTFILES="$D" "$here/team-audit.sh" --report "$P" 2>&1); code=$?
+  rep=$(TEAM_AUDIT_SKIP_LIVE_CHECKS=1 TEAM_AUDIT_NOW=2026-11-09T12:00:00Z TEAM_AUDIT_LOG="$tmp/none.tsv" DOTFILES="$D" "$here/team-audit.sh" --report "$P" 2>&1); code=$?
   if [ "$code" = 1 ]; then pass=$((pass+1)); echo "ok   --report with a finding exits 1"; else fail=$((fail+1)); echo "FAIL --report finding exit $code"; fi
   rcheck "--report lists the FINDING as a problem" '^- skills: .*names nosuch'
   rcheck "--report gives the finding a recommended option" '^  Recommended: A, fix the skill or role file'
@@ -304,6 +306,434 @@ fi
 setup
 out=$(DOTFILES="$D" "$here/team-audit.sh" --bogus 2>&1); code=$?
 if [ "$code" = 2 ]; then pass=$((pass+1)); echo "ok   unknown flag is a usage error"; else fail=$((fail+1)); echo "FAIL unknown flag (exit $code)"; fi
+
+# --- Phase 1C (#2761): --check unified discovery, plugged-in checks, and safe --auto-file ---
+
+assert_match() { # name actual expected_exit regex
+  local name="$1" actual="$2" code="$3" want_code="$4" re="$5"
+  if [ "$code" = "$want_code" ] && printf '%s\n' "$actual" | grep -qE -- "$re"; then
+    pass=$((pass+1)); echo "ok   $name"
+  else
+    fail=$((fail+1)); echo "FAIL $name (exit $code, want $want_code)"; printf '%s\n' "$actual"
+  fi
+}
+
+assert_not_match() { # name actual regex
+  local name="$1" actual="$2" re="$3"
+  if printf '%s\n' "$actual" | grep -qE -- "$re"; then
+    fail=$((fail+1)); echo "FAIL $name (unexpected match for $re)"; printf '%s\n' "$actual"
+  else
+    pass=$((pass+1)); echo "ok   $name"
+  fi
+}
+
+# Build clean and breaching offline snapshots for check-pipeline-sla.py and check-ci-perf.py.
+cat > "$tmp/sla-clean.json" <<'JSON'
+{
+  "repos": ["acme/project-alpha", "mingster/dotfiles"],
+  "open_prs": [],
+  "merged_prs": [],
+  "parked_rework": [],
+  "backlog": {"supply": 15, "floor": 12, "merged_tickets": []}
+}
+JSON
+
+cat > "$tmp/sla-breach.json" <<'JSON'
+{
+  "repos": ["acme/project-alpha", "mingster/dotfiles"],
+  "open_prs": [
+    {
+      "repo": "mingster/dotfiles",
+      "number": 501,
+      "state": "OPEN",
+      "isDraft": false,
+      "labels": [{"name": "size:S"}],
+      "createdAt": "2026-12-20T10:00:00Z",
+      "updatedAt": "2026-12-20T10:00:00Z",
+      "comments": []
+    }
+  ],
+  "merged_prs": [],
+  "parked_rework": [],
+  "backlog": {"supply": 15, "floor": 12, "merged_tickets": []}
+}
+JSON
+
+python3 - "$tmp/ci-clean.json" "$tmp/ci-breach.json" <<'PY'
+import json, sys
+
+clean_path, breach_path = sys.argv[1], sys.argv[2]
+base_ts = [f"2026-12-{d:02d}T10:00:00Z" for d in range(14, 21)]
+
+def make_run(idx, ts, sc_dur, test_dur, fallback=False):
+    return {
+        "repo": "mingster/dotfiles",
+        "id": 1000 + idx,
+        "event": "pull_request",
+        "status": "completed",
+        "conclusion": "success",
+        "completed_at": ts,
+        "fallback": fallback,
+        "jobs": [
+            {"id": 2000 + idx, "name": "shellcheck", "status": "completed", "conclusion": "success", "duration_s": sc_dur},
+            {"id": 3000 + idx, "name": "script-tests", "status": "completed", "conclusion": "success", "duration_s": test_dur, "fallback": fallback},
+        ],
+    }
+
+clean = {"generated_at": "2026-12-20T12:00:00Z", "repos": ["mingster/dotfiles"], "runs": [make_run(i, ts, 8, 60, False) for i, ts in enumerate(base_ts)]}
+breach = {"generated_at": "2026-12-20T12:00:00Z", "repos": ["mingster/dotfiles"], "runs": [make_run(i, ts, 35, 60, True) for i, ts in enumerate(base_ts)]}
+open(clean_path, "w").write(json.dumps(clean))
+open(breach_path, "w").write(json.dumps(breach))
+PY
+
+# 1. Unified repo discovery from fleet-watch config + always include mingster/dotfiles (#2403)
+setup; withremote
+mkdir -p "$D/templates/agent-team/docs/agents" "$D/templates/agent-team/.claude/agents"
+printf 'Guide ok.\n' > "$D/templates/agent-team/docs/agents/guide.md"
+fw_cfg="$tmp/fleet-watch.json"
+printf '{"repo_roots": {"acme/project-alpha": "%s"}}\n' "$P" > "$fw_cfg"
+export AGENT_TEAM_CALLS="$tmp/calls"; : > "$AGENT_TEAM_CALLS"
+out=$(FLEET_WATCH_CONFIG="$fw_cfg" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" \
+      TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-clean.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" \
+      DOTFILES="$D" "$here/team-audit.sh" --check 2>&1); code=$?
+assert_match "--check reads fleet-watch repo_roots and passes clean" "$out" "$code" 0 'team-audit: clean'
+if grep -qxF "check $P" "$AGENT_TEAM_CALLS"; then pass=$((pass+1)); echo "ok   --check discovered project from fleet-watch config"; else fail=$((fail+1)); echo "FAIL --check did not discover $P"; cat "$AGENT_TEAM_CALLS"; fi
+unset AGENT_TEAM_CALLS
+
+# Verify mingster/dotfiles is always passed to check-ci-perf.py even when fleet-watch config omits it.
+setup; withremote
+printf '{"repo_roots": {"acme/project-alpha": "%s"}}\n' "$P" > "$fw_cfg"
+mkdir -p "$tmp/fakegh2"
+cat > "$tmp/fakegh2/gh" <<'EOS'
+#!/usr/bin/env bash
+echo "$*" >> "$GH_CALLS"
+case "$1" in
+  api) echo '{"workflow_runs":[]}' ;;
+  *) echo '[]' ;;
+esac
+EOS
+chmod +x "$tmp/fakegh2/gh"
+: > "$GH_CALLS"
+out=$(PATH="$tmp/fakegh2:$PATH" FLEET_WATCH_CONFIG="$fw_cfg" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" \
+      DOTFILES="$D" "$here/team-audit.sh" --check 2>&1); code=$?
+if grep -q 'mingster/dotfiles' "$GH_CALLS" && grep -q 'acme/project-alpha' "$GH_CALLS"; then
+  pass=$((pass+1)); echo "ok   --check always includes mingster/dotfiles alongside fleet-watch repos"
+else
+  fail=$((fail+1)); echo "FAIL --check missing mingster/dotfiles or acme/project-alpha in gh calls"; cat "$GH_CALLS"
+fi
+
+# Fallback to team-audit.local.conf when fleet-watch config has no roots
+setup; withremote
+printf '{"repo_roots": {}}\n' > "$fw_cfg"
+printf '%s\n' "$P" > "$tmp/local.conf"
+export AGENT_TEAM_CALLS="$tmp/calls"; : > "$AGENT_TEAM_CALLS"
+out=$(FLEET_WATCH_CONFIG="$fw_cfg" TEAM_AUDIT_CONF="$tmp/local.conf" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" \
+      TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-clean.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" \
+      DOTFILES="$D" "$here/team-audit.sh" --check 2>&1); code=$?
+assert_match "--check falls back to team-audit.local.conf" "$out" "$code" 0 'team-audit: clean'
+if grep -qxF "check $P" "$AGENT_TEAM_CALLS"; then pass=$((pass+1)); echo "ok   --check fallback checked project root"; else fail=$((fail+1)); echo "FAIL --check fallback did not check $P"; fi
+unset AGENT_TEAM_CALLS
+
+# 2. Plugged-in checks: agent-guide, pipeline-sla, ci-perf
+setup; withremote
+mkdir -p "$D/templates/agent-team/docs/agents" "$D/templates/agent-team/.claude/agents"
+printf 'See `does-not-exist.sh` for details.\n' > "$D/templates/agent-team/docs/agents/broken.md"
+out=$(TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-clean.json" \
+      TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" DOTFILES="$D" "$here/team-audit.sh" --check "$P" 2>&1); code=$?
+assert_match "--check detects broken agent-guide reference" "$out" "$code" 1 'FINDING agent-guide: MISSING .*does-not-exist\.sh'
+
+setup; withremote
+out=$(TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-breach.json" \
+      TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-breach.json" DOTFILES="$D" "$here/team-audit.sh" --check "$P" 2>&1); code=$?
+assert_match "--check reports pipeline-sla breach" "$out" "$code" 1 'FINDING pipeline-sla: pr_cycle_time \(P0\)'
+assert_match "--check reports ci-perf shellcheck breach" "$out" "$code" 1 'FINDING ci-perf: shellcheck_p95 breach'
+assert_match "--check reports ci-perf fallback breach" "$out" "$code" 1 'FINDING ci-perf: pr_full_suite_fallback_rate breach'
+
+# 3. --auto-file stateful fake gh supporting list/view/create and brief-lint verification
+mkdir -p "$tmp/afbin"
+cat > "$tmp/afbin/gh" <<'EOS'
+#!/usr/bin/env python3
+import json, os, sys
+
+store_path = os.environ["FAKE_GH_STORE"]
+created_path = os.environ["FAKE_GH_CREATED"]
+
+def load_store():
+    if os.path.exists(store_path):
+        return json.load(open(store_path, encoding="utf-8"))
+    return {"next": 100, "issues": []}
+
+def save_store(data):
+    json.dump(data, open(store_path, "w", encoding="utf-8"), indent=2)
+
+args = sys.argv[1:]
+if args[:2] == ["issue", "list"]:
+    data = load_store()
+    state = "open"
+    search = ""
+    i = 2
+    while i < len(args):
+        if args[i] == "--state":
+            state = args[i + 1]; i += 2
+        elif args[i] == "--search":
+            search = args[i + 1]; i += 2
+        elif args[i] in ("--label", "--repo", "--limit", "--json"):
+            i += 2
+        else:
+            i += 1
+    rows = []
+    for iss in data["issues"]:
+        if iss["state"].lower() != state.lower():
+            continue
+        if search:
+            q = search.replace(" in:title", "").strip('"')
+            if q and q not in iss["title"]:
+                continue
+        rows.append({
+            "number": iss["number"],
+            "title": iss["title"],
+            "labels": [{"name": l} for l in iss["labels"]],
+            "closedAt": iss.get("closedAt"),
+        })
+    print(json.dumps(rows))
+elif args[:2] == ["issue", "view"]:
+    num = int(args[2])
+    data = load_store()
+    for iss in data["issues"]:
+        if iss["number"] == num:
+            print(json.dumps({
+                "number": iss["number"],
+                "state": iss["state"],
+                "closedAt": iss.get("closedAt"),
+            }))
+            sys.exit(0)
+    sys.exit(1)
+elif args[:2] == ["issue", "create"]:
+    title = ""
+    labels = []
+    body = ""
+    i = 2
+    while i < len(args):
+        if args[i] == "--title":
+            title = args[i + 1]; i += 2
+        elif args[i] == "--label":
+            labels.append(args[i + 1]); i += 2
+        elif args[i] == "--body":
+            body = args[i + 1]; i += 2
+        elif args[i] == "--body-file":
+            body = open(args[i + 1], encoding="utf-8").read(); i += 2
+        elif args[i] == "--repo":
+            i += 2
+        else:
+            i += 1
+    data = load_store()
+    num = data["next"]
+    data["next"] = num + 1
+    rec = {"number": num, "title": title, "labels": labels, "state": "OPEN", "closedAt": None, "body": body}
+    data["issues"].append(rec)
+    save_store(data)
+    with open(created_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec) + "\n")
+    print(f"https://github.com/mingster/dotfiles/issues/{num}")
+else:
+    sys.exit(1)
+EOS
+chmod +x "$tmp/afbin/gh"
+
+export FAKE_GH_STORE="$tmp/gh-store.json"
+export FAKE_GH_CREATED="$tmp/gh-created.jsonl"
+reset_af() {
+  rm -f "$FAKE_GH_STORE" "$FAKE_GH_CREATED" "$tmp/af-state.json" "$tmp/af-obs.tsv" "$tmp/af-tier0.tsv"
+  : > "$FAKE_GH_CREATED"
+}
+
+# 3a. Clean tree -> no issues created
+setup; withremote; reset_af
+out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
+      TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
+      TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-clean.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" \
+      DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code=$?
+assert_match "--auto-file clean exits 0 with no action" "$out" "$code" 0 'AUTO-FILE CLEAN'
+if [ ! -s "$FAKE_GH_CREATED" ]; then pass=$((pass+1)); echo "ok   --auto-file clean creates 0 issues"; else fail=$((fail+1)); echo "FAIL --auto-file clean created issues"; cat "$FAKE_GH_CREATED"; fi
+
+# 3b. Dry-run creates 0 issues and does not persist state
+setup; withremote; reset_af
+out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
+      TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
+      TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-breach.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-breach.json" \
+      DOTFILES="$D" "$here/team-audit.sh" --auto-file --dry-run "$P" 2>&1); code=$?
+assert_match "--auto-file --dry-run previews filing" "$out" "$code" 0 'AUTO-FILE DRY-RUN FILE'
+assert_match "--auto-file --dry-run enforces 2/day cap" "$out" "$code" 0 'AUTO-FILE RATE-CAP .*: skipped \(24h cap 2/2 reached\)'
+if [ ! -s "$FAKE_GH_CREATED" ] && [ ! -f "$tmp/af-state.json" ]; then pass=$((pass+1)); echo "ok   --auto-file --dry-run leaves gh and state untouched"; else fail=$((fail+1)); echo "FAIL --dry-run mutated gh or state"; fi
+
+# 3c. Real --auto-file enforces 2/day cap + passes brief-lint + deduplicates on re-run
+setup; withremote; reset_af
+out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
+      TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
+      TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-breach.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-breach.json" \
+      DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code=$?
+created_n=$(wc -l < "$FAKE_GH_CREATED" | tr -d ' ')
+if [ "$code" = 0 ] && [ "$created_n" = 2 ]; then pass=$((pass+1)); echo "ok   --auto-file enforces 2/24h cap (created exactly 2 of 3)"; else fail=$((fail+1)); echo "FAIL 2/24h cap created=$created_n"; echo "$out"; fi
+assert_match "--auto-file logs 24h rate-cap skip on 3rd breach" "$out" "$code" 0 'AUTO-FILE RATE-CAP .*: skipped \(24h cap 2/2 reached\)'
+
+# Verify every generated issue body passes brief-lint.sh --issue-body --labels
+bl_ok=1
+while IFS= read -r row; do
+  [ -n "$row" ] || continue
+  lbls=$(printf '%s' "$row" | python3 -c 'import json,sys; print(",".join(json.load(sys.stdin)["labels"]))')
+  printf '%s' "$row" | python3 -c 'import json,sys; sys.stdout.write(json.load(sys.stdin)["body"])' > "$tmp/bl-body.md"
+  if ! bash "$here/brief-lint.sh" --issue-body --labels "$lbls" "$tmp/bl-body.md" "$D" >/dev/null 2>&1; then
+    bl_ok=0
+    echo "FAIL brief-lint rejected auto-filed body:"
+    bash "$here/brief-lint.sh" --issue-body --labels "$lbls" "$tmp/bl-body.md" "$D" 2>&1
+  fi
+done < "$FAKE_GH_CREATED"
+if [ "$bl_ok" = 1 ]; then pass=$((pass+1)); echo "ok   --auto-file bodies pass brief-lint.sh"; else fail=$((fail+1)); fi
+
+# Re-run immediately: existing 2 open issues must deduplicate (still capped on 3rd)
+out2=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:30:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
+       TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
+       TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-breach.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-breach.json" \
+       DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code2=$?
+created_n2=$(wc -l < "$FAKE_GH_CREATED" | tr -d ' ')
+if [ "$code2" = 0 ] && [ "$created_n2" = 2 ]; then pass=$((pass+1)); echo "ok   --auto-file deduplicates open issues on re-run"; else fail=$((fail+1)); echo "FAIL dedup created=$created_n2"; echo "$out2"; fi
+assert_match "--auto-file reports DEDUP for open issues" "$out2" "$code2" 0 'AUTO-FILE DEDUP pipeline-sla:pr_cycle_time'
+
+# 3d. 5/week cap (even when 24h cap is 0/2)
+setup; withremote; reset_af
+cat > "$tmp/af-state.json" <<'JSON'
+{
+  "filed_events": [
+    {"ts": "2026-12-14T12:00:00Z", "fp": "a:1", "issue": 1, "title": "t1"},
+    {"ts": "2026-12-15T12:00:00Z", "fp": "a:2", "issue": 2, "title": "t2"},
+    {"ts": "2026-12-16T12:00:00Z", "fp": "a:3", "issue": 3, "title": "t3"},
+    {"ts": "2026-12-17T12:00:00Z", "fp": "a:4", "issue": 4, "title": "t4"},
+    {"ts": "2026-12-18T12:00:00Z", "fp": "a:5", "issue": 5, "title": "t5"}
+  ],
+  "fingerprints": {}
+}
+JSON
+out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
+      TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
+      TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-breach.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" \
+      DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code=$?
+assert_match "--auto-file enforces 5/7d global rate cap" "$out" "$code" 0 'AUTO-FILE RATE-CAP pipeline-sla:pr_cycle_time: skipped \(7d cap 5/5 reached\)'
+if [ ! -s "$FAKE_GH_CREATED" ]; then pass=$((pass+1)); echo "ok   --auto-file 7d cap creates 0 issues"; else fail=$((fail+1)); echo "FAIL 7d cap created issues"; fi
+
+# 3e. 24h post-close cooldown (blocks at 2h post-close, allows at 25h post-close)
+setup; withremote; reset_af
+cat > "$FAKE_GH_STORE" <<'JSON'
+{
+  "next": 200,
+  "issues": [
+    {
+      "number": 150,
+      "title": "team-audit: pipeline-sla pr_cycle_time",
+      "labels": ["P0", "ready-for-agent", "role:ops", "size:S"],
+      "state": "CLOSED",
+      "closedAt": "2026-12-20T10:00:00Z",
+      "body": "old"
+    }
+  ]
+}
+JSON
+out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
+      TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
+      TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-breach.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" \
+      DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code=$?
+assert_match "--auto-file blocks within 24h post-close cooldown" "$out" "$code" 0 'AUTO-FILE COOLDOWN pipeline-sla:pr_cycle_time'
+if [ ! -s "$FAKE_GH_CREATED" ]; then pass=$((pass+1)); echo "ok   --auto-file cooldown creates 0 issues"; else fail=$((fail+1)); echo "FAIL cooldown created issues"; fi
+
+# Advance clock to 25h after close (2026-12-21T11:00:00Z) -> allowed!
+out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-21T11:00:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
+      TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
+      TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-breach.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" \
+      DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code=$?
+assert_match "--auto-file files after 24h post-close cooldown expires" "$out" "$code" 0 'AUTO-FILE FILED pipeline-sla:pr_cycle_time'
+
+# 3f. 2-strike circuit breaker: 3rd breach in 14d stops auto-filing and escalates to needs-elon + owner
+setup; withremote; reset_af
+cat > "$tmp/af-state.json" <<'JSON'
+{
+  "filed_events": [],
+  "fingerprints": {
+    "pipeline-sla:pr_cycle_time": {
+      "open_issue": null,
+      "closed_at": "2026-12-18T10:00:00Z",
+      "strikes": ["2026-12-10T10:00:00Z", "2026-12-16T10:00:00Z"],
+      "circuit_broken": false,
+      "escalation_issue": null,
+      "last_title": "team-audit: pipeline-sla pr_cycle_time"
+    }
+  }
+}
+JSON
+out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
+      TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
+      TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-breach.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" \
+      DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code=$?
+assert_match "--auto-file trips 2-strike circuit breaker on 3rd breach in 14d" "$out" "$code" 0 'AUTO-FILE ESCALATE pipeline-sla:pr_cycle_time: circuit breaker tripped'
+esc_check=$(python3 - "$FAKE_GH_CREATED" "$tmp/af-state.json" <<'PY'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+state = json.load(open(sys.argv[2]))
+ok = (
+    len(rows) == 1
+    and "needs-elon" in rows[0]["labels"]
+    and "owner" in rows[0]["labels"]
+    and "ready-for-agent" not in rows[0]["labels"]
+    and state["fingerprints"]["pipeline-sla:pr_cycle_time"]["circuit_broken"] is True
+)
+print("OK" if ok else f"BAD rows={rows} state={state}")
+PY
+)
+if [ "$esc_check" = "OK" ]; then pass=$((pass+1)); echo "ok   circuit breaker labels needs-elon + owner without ready-for-agent"; else fail=$((fail+1)); echo "FAIL circuit breaker: $esc_check"; fi
+
+# Strike older than 14d is pruned and must NOT trip the circuit breaker
+setup; withremote; reset_af
+cat > "$tmp/af-state.json" <<'JSON'
+{
+  "filed_events": [],
+  "fingerprints": {
+    "pipeline-sla:pr_cycle_time": {
+      "open_issue": null,
+      "closed_at": "2026-12-18T10:00:00Z",
+      "strikes": ["2026-12-01T10:00:00Z", "2026-12-16T10:00:00Z"],
+      "circuit_broken": false,
+      "escalation_issue": null,
+      "last_title": "team-audit: pipeline-sla pr_cycle_time"
+    }
+  }
+}
+JSON
+out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
+      TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
+      TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-breach.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" \
+      DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code=$?
+assert_match "--auto-file prunes strikes older than 14d" "$out" "$code" 0 'AUTO-FILE FILED pipeline-sla:pr_cycle_time: .*strike 2/2'
+
+# 3g. Digest-only / needs-elon domain separation (receipt, verdict drop, architecture hot spot)
+setup; withremote; reset_af
+( cd "$D" && git init -q ); commit "$D" base
+printf -- '---\nname: dev\n---\nbody\n' > "$D/templates/agent-team/.claude/agents/dev.md"; commit "$D" "unapproved role edit"
+cat > "$tmp/af-obs.tsv" <<'TSV'
+date	finding	evidence	count	fix ticket	status
+2026-12-19	model-family verdict drop on gemini	PR #10, PR #11	3	-	open
+2026-12-19	architecture hot spot in dispatch loop	fleet-watch.py	2	-	open
+2026-12-19	single flake seen once	PR #12	1	-	open
+2026-12-19	repeated stale label drift	PR #13, PR #14	2	-	open
+TSV
+out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
+      TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
+      TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-clean.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" \
+      DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code=$?
+assert_match "--auto-file keeps receipt findings digest-only" "$out" "$code" 0 'AUTO-FILE DIGEST-ONLY receipt'
+assert_match "--auto-file keeps model-family verdict drop digest-only" "$out" "$code" 0 'AUTO-FILE DIGEST-ONLY verdict-drop'
+assert_match "--auto-file keeps architecture hot spot digest-only" "$out" "$code" 0 'AUTO-FILE DIGEST-ONLY architecture'
+assert_match "--auto-file files count >= 2 actionable observation" "$out" "$code" 0 'AUTO-FILE FILED observation:repeated-stale-label-drift'
+assert_not_match "--auto-file skips count=1 observation" "$out" 'single-flake-seen-once'
+sep_n=$(wc -l < "$FAKE_GH_CREATED" | tr -d ' ')
+if [ "$sep_n" = 1 ]; then pass=$((pass+1)); echo "ok   digest-only separation filed only 1 actionable issue"; else fail=$((fail+1)); echo "FAIL digest-only separation filed $sep_n issues"; cat "$FAKE_GH_CREATED"; fi
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

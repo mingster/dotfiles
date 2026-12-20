@@ -3,11 +3,13 @@
 #
 # Usage:
 #   ~/dotfiles/script/team-audit.sh [<project-root> ...]   (default: one project root per line in script/team-audit.local.conf, untracked)
-#   ~/dotfiles/script/team-audit.sh --report [<project-root> ...]
+#   ~/dotfiles/script/team-audit.sh --check [--config <path>] [--now <ISO>] [<project-root> ...]
+#   ~/dotfiles/script/team-audit.sh --report [--config <path>] [--now <ISO>] [<project-root> ...]
+#   ~/dotfiles/script/team-audit.sh --auto-file [--dry-run] [--config <path>] [--now <ISO>] [--state-file <path>] [--issue-repo <owner/name>] [<project-root> ...]
 #   ~/dotfiles/script/team-audit.sh --log <finding> <evidence>
 #   TEAM_AUDIT_RUN_METRICS=1 ~/dotfiles/script/team-audit.sh   (also prints script/team-audit-metrics.ts --repo <owner/name> per project)
 #
-# Six checks, each printed as "FINDING <check>: <detail>":
+# Six base checks (default mode), each printed as "FINDING <check>: <detail>":
 #   sync      agent-team.sh check passes for each project (a project that is DOTFILES itself is skipped)
 #   budget    every role file (.claude/agents/*.md, project and template) is at most ROLE_WORD_BUDGET words (800)
 #   wording   no banned wording in team files: implementation workers and release-manager
@@ -29,19 +31,35 @@
 #             and each repo uses the first one it contains.
 #             A repo with none falls back to commits since 2026-11-03.
 #
-# --report runs the checks, then script/team-audit-metrics.ts per project (two gh calls each, stage
+# --check adds unified repo discovery (fleet-watch repo_roots, falling back to script/team-audit.local.conf,
+# always including mingster/dotfiles per #2403) and four unified checks:
+#   pipeline-regression  script/check-pipeline-regression.sh --root DOTFILES
+#   agent-guide          script/check-agent-guide.sh (plus --project when .claude/skills exists)
+#   pipeline-sla         script/check-pipeline-sla.py --check --json (or TEAM_AUDIT_SLA_SNAPSHOT)
+#   ci-perf              script/check-ci-perf.py --check --json (or TEAM_AUDIT_CI_PERF_SNAPSHOT)
+#
+# --report runs --check, then script/team-audit-metrics.ts per project (two gh calls each, stage
 # times from the dispatch log TEAM_AUDIT_DISPATCHES, default ~/agent-state/team-dispatches.tsv, rows of
 # issue, dispatched_at, repo and, since #1839, role; 3 column rows still read) and
-# prints three sections: problems with evidence (FINDING and WARN lines plus the observation log),
-# proposals with a recommended option, and stage times (median, p75, max, samples, fully verified).
+# prints problems with evidence (FINDING and WARN lines plus the observation log),
+# proposals with a recommended option, stage times (median, p75, max, samples, fully verified),
+# budget_hit_rate_S/M/L, and worker_starts_per_pr_s/m/l_*.
 # On a host with no worker-startup durations log, --report reads the coordinator's over ssh (host from
 # TEAM_AUDIT_COORDINATOR_HOST, else coordinator_host in ship.local.json) and names the host it read, or says
 # it was unreachable.
+#
+# --auto-file runs --check plus tier0-audit FAIL rate and observation log (count >= 2), separates
+# auto-file domains from digest-only / needs-elon domains (receipt, model-family verdict drops,
+# architecture hot spots), and enforces global rate caps (2/24h, 5/7d), 24h post-close cooldown,
+# deduplication, 2-strike circuit breaker (3rd breach in 14d escalates to needs-elon + owner), and
+# brief-lint.sh validation on generated issue bodies. State lives in TEAM_AUDIT_AUTO_FILE_STATE
+# (default ~/.claude/state/team-audit-auto-file.json). Add --dry-run to preview without creating issues.
+#
 # --log appends or bumps a row of the observation log TEAM_AUDIT_LOG (default
 # ~/agent-state/team-observations.tsv: date, finding, evidence, count, fix ticket, status) and
 # prints "promote: open a fix ticket for <finding>" from count 2.
 #
-# Exit 0 when clean, 1 on any finding (also for --report), 2 on a usage error. Env: DOTFILES (default ~/dotfiles).
+# Exit 0 when clean, 1 on any finding (also for --check and --report), 2 on a usage error. Env: DOTFILES (default ~/dotfiles).
 set -uo pipefail
 
 DOTFILES="${DOTFILES:-$HOME/dotfiles}"
@@ -113,22 +131,44 @@ PY
   exit $?
 fi
 
+check_mode=0
 report=0
-case "${1:-}" in
-  -h|--help) sed -n '2,43p' "$0"; exit 0 ;;
-  --report) report=1; shift ;;
-esac
-case "${1:-}" in -*) echo "team-audit: unknown flag $1" >&2; exit 2 ;; esac
-PROJECTS=("$@")
-CONF="${TEAM_AUDIT_CONF:-$DOTFILES/script/team-audit.local.conf}"
-if [ ${#PROJECTS[@]} -eq 0 ] && [ -f "$CONF" ]; then
-  while IFS= read -r line; do
-    case "$line" in ''|'#'*) continue ;; esac
-    PROJECTS+=("${line/#\~/$HOME}")
-  done < "$CONF"
+auto_file=0
+dry_run=0
+CONFIG_OVERRIDE="${FLEET_WATCH_CONFIG:-}"
+NOW_OVERRIDE="${TEAM_AUDIT_NOW:-}"
+STATE_FILE="${TEAM_AUDIT_AUTO_FILE_STATE:-$HOME/.claude/state/team-audit-auto-file.json}"
+ISSUE_REPO="${TEAM_AUDIT_ISSUE_REPO:-mingster/dotfiles}"
+PROJECTS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) sed -n '2,60p' "$0"; exit 0 ;;
+    --check) check_mode=1; shift ;;
+    --report) report=1; shift ;;
+    --auto-file) auto_file=1; shift ;;
+    --dry-run) dry_run=1; shift ;;
+    --config)
+      [ $# -ge 2 ] && [ -n "${2:-}" ] || { echo "team-audit: --config needs a path" >&2; exit 2; }
+      CONFIG_OVERRIDE="$2"; shift 2 ;;
+    --now)
+      [ $# -ge 2 ] && [ -n "${2:-}" ] || { echo "team-audit: --now needs an ISO timestamp" >&2; exit 2; }
+      NOW_OVERRIDE="$2"; shift 2 ;;
+    --state-file)
+      [ $# -ge 2 ] && [ -n "${2:-}" ] || { echo "team-audit: --state-file needs a path" >&2; exit 2; }
+      STATE_FILE="$2"; shift 2 ;;
+    --issue-repo)
+      [ $# -ge 2 ] && [ -n "${2:-}" ] || { echo "team-audit: --issue-repo needs owner/name" >&2; exit 2; }
+      ISSUE_REPO="$2"; shift 2 ;;
+    --) shift; while [ $# -gt 0 ]; do PROJECTS+=("$1"); shift; done ;;
+    -*) echo "team-audit: unknown flag $1" >&2; exit 2 ;;
+    *) PROJECTS+=("$1"); shift ;;
+  esac
+done
+
+unified_mode=0
+if [ "$check_mode" -eq 1 ] || [ "$report" -eq 1 ] || [ "$auto_file" -eq 1 ]; then
+  unified_mode=1
 fi
-[ ${#PROJECTS[@]} -eq 0 ] && { echo "team-audit: pass project roots or list them in $CONF" >&2; exit 2; }
-[ -d "$TEMPLATE" ] || { echo "team-audit: missing $TEMPLATE (set DOTFILES)" >&2; exit 2; }
 
 repo_of() { # <project root>: owner/name of its GitHub origin, or nothing
   local url repo
@@ -137,8 +177,754 @@ repo_of() { # <project root>: owner/name of its GitHub origin, or nothing
   echo "${repo%.git}"
 }
 
+canonical_dir() { # <dir>: physical path if it exists, else echo input
+  if [ -d "$1" ]; then
+    (cd "$1" 2>/dev/null && pwd -P) || echo "$1"
+  else
+    echo "$1"
+  fi
+}
+
+fleet_watch_config_path() {
+  if [ -n "$CONFIG_OVERRIDE" ]; then
+    echo "${CONFIG_OVERRIDE/#\~/$HOME}"
+    return 0
+  fi
+  local cand
+  for cand in "$HOME/.claude/state/fleet-watch-elon.json" "$HOME/.config/fleet-watch/config.json"; do
+    if [ -f "$cand" ] && [ -r "$cand" ]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 0
+}
+
+discover_fleet_watch_entries() { # <config path>: prints "PATH<TAB><dir>" and "REPO<TAB><owner/name>"
+  local cfg="$1"
+  [ -n "$cfg" ] && [ -f "$cfg" ] || return 0
+  python3 - "$cfg" <<'PY'
+import json, os, sys
+
+cfg_path = sys.argv[1]
+try:
+    with open(cfg_path, encoding="utf-8") as fh:
+        data = json.load(fh)
+except (OSError, ValueError):
+    sys.exit(0)
+if not isinstance(data, dict):
+    sys.exit(0)
+
+paths = []
+repos = []
+seen_paths = set()
+seen_repos = set()
+
+def add_path(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return
+    p = os.path.expanduser(raw.strip())
+    if p not in seen_paths:
+        seen_paths.add(p)
+        paths.append(p)
+
+def add_repo(raw):
+    if not isinstance(raw, str):
+        return
+    r = raw.strip()
+    parts = r.split("/")
+    if len(parts) == 2 and all(parts) and not r.startswith("/") and r not in seen_repos:
+        seen_repos.add(r)
+        repos.append(r)
+
+def walk_roots(val):
+    if isinstance(val, str):
+        add_path(val)
+    elif isinstance(val, list):
+        for item in val:
+            walk_roots(item)
+    elif isinstance(val, dict):
+        for key, item in val.items():
+            if isinstance(key, str) and "/" in key and not key.startswith("/") and len(key.strip().split("/")) == 2:
+                add_repo(key)
+            if isinstance(item, str):
+                add_path(item)
+            else:
+                walk_roots(item)
+
+walk_roots(data.get("repo_roots"))
+for section in ("issue_scan", "babysit"):
+    block = data.get(section)
+    if isinstance(block, dict):
+        walk_roots(block.get("repo_roots"))
+for section in ("issue_scan", "pr_watch"):
+    block = data.get(section)
+    if isinstance(block, dict) and isinstance(block.get("repos"), list):
+        for entry in block["repos"]:
+            add_repo(entry)
+
+for p in paths:
+    print(f"PATH\t{p}")
+for r in repos:
+    print(f"REPO\t{r}")
+PY
+}
+
+CONF="${TEAM_AUDIT_CONF:-$DOTFILES/script/team-audit.local.conf}"
+FW_REPOS=()
+if [ ${#PROJECTS[@]} -eq 0 ]; then
+  if [ "$unified_mode" -eq 1 ]; then
+    fw_cfg=$(fleet_watch_config_path)
+    if [ -n "$fw_cfg" ]; then
+      while IFS=$'\t' read -r kind val; do
+        case "$kind" in
+          PATH) [ -n "$val" ] && PROJECTS+=("$val") ;;
+          REPO) [ -n "$val" ] && FW_REPOS+=("$val") ;;
+        esac
+      done < <(discover_fleet_watch_entries "$fw_cfg")
+    fi
+  fi
+  if [ ${#PROJECTS[@]} -eq 0 ] && [ -f "$CONF" ]; then
+    while IFS= read -r line; do
+      case "$line" in ''|'#'*) continue ;; esac
+      PROJECTS+=("${line/#\~/$HOME}")
+    done < "$CONF"
+  fi
+fi
+
+# Owner rule #2403: always include mingster/dotfiles in unified modes (--check, --report, --auto-file).
+if [ "$unified_mode" -eq 1 ]; then
+  dotfiles_real=$(canonical_dir "$DOTFILES")
+  has_dotfiles=0
+  for proj in "${PROJECTS[@]}"; do
+    if [ "$(canonical_dir "$proj")" = "$dotfiles_real" ]; then
+      has_dotfiles=1; break
+    fi
+    if [ "$(repo_of "$proj")" = "mingster/dotfiles" ]; then
+      has_dotfiles=1; break
+    fi
+  done
+  if [ "$has_dotfiles" -eq 0 ] && [ -d "$DOTFILES" ]; then
+    PROJECTS+=("$DOTFILES")
+  fi
+fi
+
+[ ${#PROJECTS[@]} -eq 0 ] && { echo "team-audit: pass project roots or list them in $CONF" >&2; exit 2; }
+[ -d "$TEMPLATE" ] || { echo "team-audit: missing $TEMPLATE (set DOTFILES)" >&2; exit 2; }
+
+collect_repos() { # prints unique owner/name repos across PROJECTS and FW_REPOS, always including mingster/dotfiles
+  local seen=" " r proj
+  for proj in "${PROJECTS[@]}"; do
+    [ -d "$proj" ] || continue
+    r=$(repo_of "$proj")
+    if [ -n "$r" ]; then
+      case "$seen" in *" $r "*) ;; *) seen="$seen$r "; echo "$r" ;; esac
+    fi
+  done
+  if [ ${#FW_REPOS[@]} -gt 0 ]; then
+    for r in "${FW_REPOS[@]}"; do
+      case "$seen" in *" $r "*) ;; *) seen="$seen$r "; echo "$r" ;; esac
+    done
+  fi
+  case "$seen" in *" mingster/dotfiles "*) ;; *) echo "mingster/dotfiles" ;; esac
+}
+
+if [ "$auto_file" -eq 1 ]; then
+  af_dir=$(mktemp -d); trap 'rm -rf "$af_dir"' EXIT
+  check_args=(--check)
+  [ -n "$CONFIG_OVERRIDE" ] && check_args+=(--config "$CONFIG_OVERRIDE")
+  [ -n "$NOW_OVERRIDE" ] && check_args+=(--now "$NOW_OVERRIDE")
+  checks_out=$(bash "$0" "${check_args[@]}" "${PROJECTS[@]}" 2>&1); checks_rc=$?
+  [ "$checks_rc" -le 1 ] || { echo "$checks_out" >&2; exit "$checks_rc"; }
+  printf '%s\n' "$checks_out" > "$af_dir/checks.txt"
+  cat "$af_dir/checks.txt"
+
+  : > "$af_dir/tier0.tsv"
+  if [ -f "$HERE/tier0-audit.py" ] && { [ "${TEAM_AUDIT_SKIP_LIVE_CHECKS:-0}" != "1" ] || [ -f "${TIER0_AUDIT_LOG:-$HOME/agent-state/tier0-audit.tsv}" ]; }; then
+    while IFS= read -r r; do
+      [ -n "$r" ] || continue
+      t_out=$(python3 "$HERE/tier0-audit.py" report --repo "$r" 2>/dev/null) || continue
+      if echo "$t_out" | grep -q 'over the bar'; then
+        rate_line=$(echo "$t_out" | grep 'over the bar' | head -n 1 | sed 's/^ *//')
+        printf 'tier0-audit\t%s: %s\n' "$r" "$rate_line" >> "$af_dir/tier0.tsv"
+      fi
+    done < <(collect_repos)
+  fi
+
+  python3 - "$af_dir/checks.txt" "$af_dir/tier0.tsv" "$LOG_FILE" "$STATE_FILE" "$ISSUE_REPO" \
+    "$NOW_OVERRIDE" "$dry_run" "$DOTFILES" "$HERE/brief-lint.sh" <<'AUTOFILE'
+import datetime as dt
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+(
+    checks_path,
+    tier0_path,
+    obs_path,
+    state_path,
+    issue_repo,
+    now_raw,
+    dry_run_raw,
+    dotfiles,
+    brief_lint,
+) = sys.argv[1:10]
+dry_run = dry_run_raw == "1"
+
+MAX_PER_24H = 2
+MAX_PER_7D = 5
+COOLDOWN_SECONDS = 24 * 3600
+STRIKE_WINDOW_SECONDS = 14 * 86400
+CIRCUIT_BREAKER_STRIKE = 3
+
+AUTO_FILE_DOMAINS = frozenset((
+    "ci-perf",
+    "pipeline-sla",
+    "pipeline-regression",
+    "sync",
+    "budget",
+    "wording",
+    "skills",
+    "labels",
+    "agent-guide",
+    "tier0-audit",
+    "observation",
+))
+
+DEFAULT_ALLOWED_FILE = {
+    "ci-perf": "script/check-ci-perf.py",
+    "pipeline-sla": "script/check-pipeline-sla.py",
+    "pipeline-regression": "script/check-pipeline-regression.sh",
+    "sync": "script/agent-team.sh",
+    "budget": "script/team-audit.sh",
+    "wording": "script/team-audit.sh",
+    "skills": "script/team-audit.sh",
+    "labels": "script/team-audit.sh",
+    "agent-guide": "script/check-agent-guide.sh",
+    "tier0-audit": "script/tier0-audit.py",
+    "observation": "script/team-audit.sh",
+}
+
+DEFAULT_VERIFY_CMD = {
+    "ci-perf": "python3 script/check-ci-perf.py --check",
+    "pipeline-sla": "python3 script/check-pipeline-sla.py --check",
+    "pipeline-regression": "bash script/check-pipeline-regression.sh",
+    "agent-guide": "bash script/check-agent-guide.sh",
+    "tier0-audit": "python3 script/tier0-audit.py report --repo mingster/dotfiles",
+}
+
+P0_SLOS = frozenset(("pr_cycle_time", "cold_review", "body_gate_and_parked"))
+ISSUE_NUM_RE = re.compile(r"/issues/(\d+)\b")
+SLUG_RE = re.compile(r"[^a-z0-9._-]+")
+FILE_HINT_RE = re.compile(r"(?:script|templates|docs|\.agents|\.claude)/[A-Za-z0-9._/-]+\.(?:sh|py|ts|md|json)")
+
+
+def parse_ts(val):
+    if not val or not isinstance(val, str):
+        return None
+    text = val.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def fmt_ts(val):
+    return val.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def slugify(text, limit=48):
+    s = SLUG_RE.sub("-", text.lower()).strip("-._")
+    return (s[:limit].rstrip("-._")) or "item"
+
+
+def load_state(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            data.setdefault("filed_events", [])
+            data.setdefault("fingerprints", {})
+            if not isinstance(data["filed_events"], list):
+                data["filed_events"] = []
+            if not isinstance(data["fingerprints"], dict):
+                data["fingerprints"] = {}
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"filed_events": [], "fingerprints": {}}
+
+
+def save_state_atomic(path, data):
+    target = pathlib.Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".team-audit-af-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def classify_domain(check, detail):
+    low_c = check.strip().lower()
+    low_d = detail.strip().lower()
+    if low_c == "receipt":
+        return True, "receipt"
+    if low_c in ("verdict-drop", "model-verdict"):
+        return True, "verdict-drop"
+    if low_c in ("architecture", "arch-hotspot"):
+        return True, "architecture"
+    if any(k in low_d for k in ("verdict drop", "verdict-drop", "model-family", "model family", "first_pass_verdict_rate")):
+        return True, "verdict-drop"
+    if any(k in low_d for k in ("architecture hot spot", "architecture hotspot", "arch-hotspot", "hot spot")):
+        return True, "architecture"
+    if "owner-approved:" in low_d and "receipt" in low_d:
+        return True, "receipt"
+    if low_c not in AUTO_FILE_DOMAINS:
+        return True, low_c or "unknown"
+    return False, low_c
+
+
+def make_fingerprint_and_key(domain, detail):
+    if domain == "ci-perf":
+        m = re.match(r"([a-z0-9_]+)\s+breach\b", detail)
+        key = m.group(1) if m else slugify(detail.split(":", 1)[0])
+    elif domain == "pipeline-sla":
+        m = re.match(r"([a-z0-9_]+)\s*\(", detail)
+        key = m.group(1) if m else slugify(detail.split(":", 1)[0])
+    elif domain == "pipeline-regression":
+        key = slugify(detail.split("(", 1)[0].split(":", 1)[0])
+    elif domain == "tier0-audit":
+        key = slugify(detail.split(":", 1)[0])
+    elif domain == "labels":
+        m = re.search(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+)", detail)
+        key = slugify(m.group(1)) if m else slugify(detail)
+    elif domain == "agent-guide":
+        parts = detail.split(":", 1)[0].split()
+        key = slugify(parts[-1] if parts else detail)
+    elif domain == "budget":
+        tok = detail.split(":", 1)[0].strip()
+        key = slugify(os.path.basename(tok))
+    elif domain == "wording":
+        tok = detail.split(":", 1)[0].strip()
+        key = slugify(os.path.basename(tok))
+    elif domain == "skills":
+        m = re.search(r"names\s+([A-Za-z0-9_.-]+)", detail)
+        if m:
+            key = slugify(f"missing-skill-{m.group(1)}")
+        else:
+            key = slugify(detail.split(":", 1)[0])
+    elif domain == "sync":
+        tok = detail.split(":", 1)[0].strip()
+        key = slugify(os.path.basename(tok))
+    elif domain == "observation":
+        key = slugify(detail)
+    else:
+        key = slugify(detail)
+    return f"{domain}:{key}", key
+
+
+def pick_severity(domain, short_key):
+    if domain == "pipeline-sla" and short_key in P0_SLOS:
+        return "P0"
+    return "P1"
+
+
+def pick_allowed_file(domain, detail):
+    m = FILE_HINT_RE.search(detail)
+    if m:
+        candidate = m.group(0)
+        if os.path.isfile(os.path.join(dotfiles, candidate)):
+            return candidate
+    return DEFAULT_ALLOWED_FILE.get(domain, "script/team-audit.sh")
+
+
+def build_body(domain, fp, short_key, severity, detail, checked_at, strike_num, escalation=False):
+    allowed_file = pick_allowed_file(domain, detail)
+    verify_extra = DEFAULT_VERIFY_CMD.get(domain, "bash script/team-audit.sh --check")
+    if escalation:
+        intro = (
+            f"Circuit breaker tripped for `{fp}` (breach {strike_num} in 14 days as of {checked_at}). "
+            f"Automated `ready-for-agent` filing is stopped for this fingerprint; owner and Elon review required."
+        )
+    else:
+        intro = (
+            f"Automated team-audit detected regression `{fp}` (severity {severity}, strike {strike_num}/2 in 14d, "
+            f"checked {checked_at})."
+        )
+    return (
+        f"{intro}\n\n"
+        f"Domain: `{domain}`\n"
+        f"Fingerprint: `{fp}`\n"
+        f"Size: S\n\n"
+        f"## Evidence\n\n"
+        f"```text\n{detail}\n```\n\n"
+        f"## Acceptance\n"
+        f"- [ ] `{domain}` check for `{short_key}` returns clean without reproducing this regression\n"
+        f"- [ ] Negative-path check verifies the failure condition is rejected or reported cleanly\n\n"
+        f"## Out of scope\n"
+        f"Unrelated pipeline, role, or policy changes outside `{fp}`.\n\n"
+        f"## Verify\n"
+        f"bash script/checks-local.sh\n"
+        f"{verify_extra}\n\n"
+        f"## Allowed files\n"
+        f"- {allowed_file}\n\n"
+        f"Grill approved: owner-approved team-audit auto-file policy (#2761, Decisions 1 and 4, 2026-12-20).\n\n"
+        f"<!-- team-audit-fp: {fp} -->\n"
+    )
+
+
+def gh_json(args):
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, str(exc)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip().splitlines()
+        return None, (err[-1] if err else f"exit {proc.returncode}")
+    try:
+        return json.loads(proc.stdout or "null"), ""
+    except ValueError as exc:
+        return None, f"invalid JSON: {exc}"
+
+
+def find_issue_by_title(title, state):
+    rows, err = gh_json([
+        "gh", "issue", "list", "--repo", issue_repo, "--state", state,
+        "--limit", "50", "--search", f'"{title}" in:title',
+        "--json", "number,title,closedAt",
+    ])
+    if err:
+        return None, err
+    if not isinstance(rows, list):
+        return None, ""
+    matches = [r for r in rows if isinstance(r, dict) and str(r.get("title") or "").strip() == title]
+    if not matches:
+        return None, ""
+    if state == "closed":
+        matches.sort(key=lambda r: r.get("closedAt") or "", reverse=True)
+    return matches[0], ""
+
+
+def view_issue(num):
+    data, err = gh_json([
+        "gh", "issue", "view", str(num), "--repo", issue_repo,
+        "--json", "number,state,closedAt",
+    ])
+    if err or not isinstance(data, dict):
+        return None, err
+    return data, ""
+
+
+def run_brief_lint(body, labels):
+    if not os.path.isfile(brief_lint):
+        return True, ""
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tf:
+        tf.write(body)
+        tpath = tf.name
+    try:
+        proc = subprocess.run(
+            ["bash", brief_lint, "--issue-body", "--labels", labels, tpath, dotfiles],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        out = (proc.stdout or proc.stderr or "").strip().replace("\n", " | ")
+        return proc.returncode == 0, out
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    finally:
+        try:
+            os.unlink(tpath)
+        except OSError:
+            pass
+
+
+def create_issue(title, labels_list, body):
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tf:
+        tf.write(body)
+        tpath = tf.name
+    try:
+        cmd = ["gh", "issue", "create", "--repo", issue_repo, "--title", title]
+        for lbl in labels_list:
+            cmd.extend(["--label", lbl])
+        cmd.extend(["--body-file", tpath])
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip().splitlines()
+            return None, "", (err[-1] if err else f"exit {proc.returncode}")
+        url = (proc.stdout or "").strip().splitlines()
+        url_line = url[-1] if url else ""
+        m = ISSUE_NUM_RE.search(url_line)
+        return (int(m.group(1)) if m else None), url_line, ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, "", str(exc)
+    finally:
+        try:
+            os.unlink(tpath)
+        except OSError:
+            pass
+
+
+now = parse_ts(now_raw) if now_raw else dt.datetime.now(dt.timezone.utc)
+if now is None:
+    print(f"team-audit: invalid --now timestamp: {now_raw}", file=sys.stderr)
+    sys.exit(2)
+now_str = fmt_ts(now)
+
+candidates = []
+seen_fp = {}
+
+
+def add_candidate(raw_check, detail):
+    is_digest, domain = classify_domain(raw_check, detail)
+    fp, short_key = make_fingerprint_and_key(domain, detail)
+    if fp in seen_fp:
+        prev = seen_fp[fp]
+        if detail not in prev["details"]:
+            prev["details"].append(detail)
+        return
+    rec = {
+        "digest_only": is_digest,
+        "domain": domain,
+        "fp": fp,
+        "short_key": short_key,
+        "details": [detail],
+    }
+    seen_fp[fp] = rec
+    candidates.append(rec)
+
+
+if os.path.isfile(checks_path):
+    for raw in open(checks_path, encoding="utf-8"):
+        line = raw.rstrip("\r\n")
+        if line.startswith("FINDING "):
+            rest = line[len("FINDING "):]
+            if ":" in rest:
+                chk, det = rest.split(":", 1)
+                add_candidate(chk.strip(), det.strip())
+
+if os.path.isfile(tier0_path):
+    for raw in open(tier0_path, encoding="utf-8"):
+        line = raw.rstrip("\r\n")
+        if "\t" in line:
+            chk, det = line.split("\t", 1)
+            add_candidate(chk.strip(), det.strip())
+
+if os.path.isfile(obs_path):
+    for raw in open(obs_path, encoding="utf-8"):
+        parts = raw.rstrip("\r\n").split("\t")
+        if len(parts) < 4 or parts[:2] == ["date", "finding"]:
+            continue
+        while len(parts) < 6:
+            parts.append("")
+        date_s, finding_s, ev_s, count_s, ticket_s, status_s = parts[:6]
+        if status_s and status_s.lower() not in ("open", "-"):
+            continue
+        if ticket_s and ticket_s != "-":
+            continue
+        if not count_s.isdigit() or int(count_s) < 2:
+            continue
+        add_candidate("observation", f"{finding_s} (logged {date_s}, count {count_s}, evidence {ev_s})")
+
+state = load_state(state_path)
+filed_events = state["filed_events"]
+fp_map = state["fingerprints"]
+
+print(f"## Auto-file summary ({now_str}, repo={issue_repo}, dry_run={'yes' if dry_run else 'no'})")
+if not candidates:
+    print("AUTO-FILE CLEAN: no actionable findings")
+    sys.exit(0)
+
+state_dirty = False
+for cand in candidates:
+    domain = cand["domain"]
+    fp = cand["fp"]
+    short_key = cand["short_key"]
+    detail = "\n".join(cand["details"])
+
+    if cand["digest_only"]:
+        print(f"AUTO-FILE DIGEST-ONLY {domain} ({fp}): {cand['details'][0]} (needs-elon)")
+        continue
+
+    title = f"team-audit: {domain} {short_key}"[:120]
+    esc_title = f"team-audit escalate: {domain} {short_key}"[:120]
+    fp_state = fp_map.setdefault(fp, {
+        "open_issue": None,
+        "closed_at": None,
+        "strikes": [],
+        "circuit_broken": False,
+        "escalation_issue": None,
+        "last_title": title,
+    })
+
+    # 1. Deduplication against previously recorded open issue
+    prev_num = fp_state.get("open_issue")
+    if prev_num:
+        info, err = view_issue(prev_num)
+        if err:
+            print(f"WARN auto-file: could not verify issue #{prev_num} for {fp} ({err}); skipped")
+            continue
+        if info and str(info.get("state") or "").upper() == "OPEN":
+            print(f"AUTO-FILE DEDUP {fp}: already open as #{prev_num}")
+            continue
+        if info and str(info.get("state") or "").upper() == "CLOSED":
+            fp_state["open_issue"] = None
+            if info.get("closedAt"):
+                fp_state["closed_at"] = info["closedAt"]
+            state_dirty = True
+
+    open_match, err = find_issue_by_title(title, "open")
+    if err:
+        print(f"WARN auto-file: gh open issue lookup failed for {fp} ({err}); skipped")
+        continue
+    if open_match:
+        fp_state["open_issue"] = open_match.get("number")
+        state_dirty = True
+        print(f"AUTO-FILE DEDUP {fp}: already open as #{open_match.get('number')}")
+        continue
+
+    # 2. 24h post-close cooldown per fingerprint
+    closed_at_dt = parse_ts(fp_state.get("closed_at"))
+    closed_match, err = find_issue_by_title(title, "closed")
+    if err:
+        print(f"WARN auto-file: gh closed issue lookup failed for {fp} ({err}); skipped")
+        continue
+    if closed_match:
+        remote_closed = parse_ts(closed_match.get("closedAt"))
+        if remote_closed is not None and (closed_at_dt is None or remote_closed > closed_at_dt):
+            closed_at_dt = remote_closed
+            fp_state["closed_at"] = fmt_ts(remote_closed)
+            state_dirty = True
+    if closed_at_dt is not None:
+        age_s = (now - closed_at_dt).total_seconds()
+        if age_s < COOLDOWN_SECONDS:
+            print(f"AUTO-FILE COOLDOWN {fp}: closed at {fmt_ts(closed_at_dt)} (24h cooldown active)")
+            continue
+
+    # 3. Prune strikes older than 14d; check 2-strike circuit breaker
+    active_strikes = []
+    for raw_s in fp_state.get("strikes") or []:
+        sdt = parse_ts(raw_s)
+        if sdt is not None and 0 <= (now - sdt).total_seconds() <= STRIKE_WINDOW_SECONDS:
+            active_strikes.append(fmt_ts(sdt))
+    if active_strikes != (fp_state.get("strikes") or []):
+        fp_state["strikes"] = active_strikes
+        state_dirty = True
+
+    next_strike = len(active_strikes) + 1
+    if fp_state.get("circuit_broken") or next_strike >= CIRCUIT_BREAKER_STRIKE:
+        fp_state["circuit_broken"] = True
+        state_dirty = True
+        esc_num = fp_state.get("escalation_issue")
+        if esc_num:
+            einfo, eerr = view_issue(esc_num)
+            if not eerr and einfo and str(einfo.get("state") or "").upper() == "OPEN":
+                print(f"AUTO-FILE CIRCUIT-BREAKER {fp}: auto-file stopped, already escalated as #{esc_num} (needs-elon + owner)")
+                continue
+        esc_match, eerr = find_issue_by_title(esc_title, "open")
+        if eerr:
+            print(f"WARN auto-file: gh escalation lookup failed for {fp} ({eerr}); skipped")
+            continue
+        if esc_match:
+            fp_state["escalation_issue"] = esc_match.get("number")
+            state_dirty = True
+            print(f"AUTO-FILE CIRCUIT-BREAKER {fp}: auto-file stopped, already escalated as #{esc_match.get('number')} (needs-elon + owner)")
+            continue
+
+        esc_labels = ["needs-elon", "owner", "P1", "role:ops", "size:S"]
+        esc_labels_csv = ",".join(esc_labels)
+        esc_body = build_body(domain, fp, short_key, "P1", detail, now_str, next_strike, escalation=True)
+        lint_ok, lint_out = run_brief_lint(esc_body, esc_labels_csv)
+        if not lint_ok:
+            print(f"AUTO-FILE REFUSED {fp}: brief-lint failed on escalation ({lint_out})")
+            continue
+        if dry_run:
+            print(f"AUTO-FILE DRY-RUN ESCALATE {fp}: circuit breaker tripped (breach {next_strike} in 14d), would file \"{esc_title}\" labels={esc_labels_csv}")
+            continue
+        enum, url, cerr = create_issue(esc_title, esc_labels, esc_body)
+        if cerr:
+            print(f"WARN auto-file: failed to create escalation for {fp} ({cerr})")
+            continue
+        fp_state["escalation_issue"] = enum
+        active_strikes.append(now_str)
+        fp_state["strikes"] = active_strikes
+        state_dirty = True
+        print(f"AUTO-FILE ESCALATE {fp}: circuit breaker tripped (breach {next_strike} in 14d) -> {url} (labels={esc_labels_csv})")
+        continue
+
+    # 4. Global rate caps across all domains (max 2 / 24h, max 5 / 7d)
+    recent_24h = 0
+    recent_7d = 0
+    for ev in filed_events:
+        ets = parse_ts(ev.get("ts") if isinstance(ev, dict) else None)
+        if ets is None:
+            continue
+        age_s = (now - ets).total_seconds()
+        if 0 <= age_s <= 86400:
+            recent_24h += 1
+        if 0 <= age_s <= 7 * 86400:
+            recent_7d += 1
+    if recent_24h >= MAX_PER_24H:
+        print(f"AUTO-FILE RATE-CAP {fp}: skipped (24h cap {recent_24h}/{MAX_PER_24H} reached)")
+        continue
+    if recent_7d >= MAX_PER_7D:
+        print(f"AUTO-FILE RATE-CAP {fp}: skipped (7d cap {recent_7d}/{MAX_PER_7D} reached)")
+        continue
+
+    # 5. Brief-lint validation before creating issue
+    severity = pick_severity(domain, short_key)
+    labels = [severity, "ready-for-agent", "role:ops", "size:S"]
+    labels_csv = ",".join(labels)
+    body = build_body(domain, fp, short_key, severity, detail, now_str, next_strike, escalation=False)
+    lint_ok, lint_out = run_brief_lint(body, labels_csv)
+    if not lint_ok:
+        print(f"AUTO-FILE REFUSED {fp}: brief-lint failed ({lint_out})")
+        continue
+
+    if dry_run:
+        filed_events.append({"ts": now_str, "fp": fp, "issue": None, "title": title})
+        print(f"AUTO-FILE DRY-RUN FILE {fp}: would file \"{title}\" labels={labels_csv} (strike {next_strike}/2)")
+        continue
+
+    num, url, cerr = create_issue(title, labels, body)
+    if cerr:
+        print(f"WARN auto-file: failed to create issue for {fp} ({cerr})")
+        continue
+    filed_events.append({"ts": now_str, "fp": fp, "issue": num, "title": title})
+    fp_state["open_issue"] = num
+    fp_state["last_title"] = title
+    active_strikes.append(now_str)
+    fp_state["strikes"] = active_strikes
+    state_dirty = True
+    print(f"AUTO-FILE FILED {fp}: {url} (labels={labels_csv}, strike {next_strike}/2)")
+
+if state_dirty and not dry_run:
+    save_state_atomic(state_path, state)
+AUTOFILE
+  af_rc=$?
+  exit "$af_rc"
+fi
+
 if [ "$report" -eq 1 ]; then
-  checks=$(bash "$0" "${PROJECTS[@]}" 2>&1); rc=$?
+  check_args=(--check)
+  [ -n "$CONFIG_OVERRIDE" ] && check_args+=(--config "$CONFIG_OVERRIDE")
+  [ -n "$NOW_OVERRIDE" ] && check_args+=(--now "$NOW_OVERRIDE")
+  checks=$(bash "$0" "${check_args[@]}" "${PROJECTS[@]}" 2>&1); rc=$?
   [ "$rc" -le 1 ] || { echo "$checks" >&2; exit "$rc"; }
   mdir=$(mktemp -d); trap 'rm -rf "$mdir"' EXIT
   dispatches="${TEAM_AUDIT_DISPATCHES:-$HOME/agent-state/team-dispatches.tsv}"
@@ -174,6 +960,11 @@ FIX = {
     "skills": ("fix the skill or role file named in the finding", "add the name to ORCA_SKILLS when Orca ships that skill"),
     "labels": ("remove ready-for-agent until the conflicting label is cleared", "remove the conflicting label when the issue is ready"),
     "receipt": ("ask the owner for an Owner-approved: trailer on the commit", "revert the role file change"),
+    "pipeline-regression": ("fix the failing invariant reported by check-pipeline-regression.sh", "revert the change that broke the invariant"),
+    "agent-guide": ("fix the broken reference or trim the oversized guide file", "update external allowlist in check-agent-guide.sh"),
+    "pipeline-sla": ("investigate the breaching SLO in check-pipeline-sla.py", "tune the SLO threshold with owner approval"),
+    "ci-perf": ("optimize the slow CI job or reduce full-suite fallback rate", "raise the SLO threshold with owner approval"),
+    "tier0-audit": ("audit and fix the failing tier 0 PR class", "tighten tier 0 eligibility"),
 }
 
 print("## Problems with evidence")
@@ -219,6 +1010,14 @@ for rp in repos:
     keys = ("median_ticket_start_to_merge_minutes", "first_pass_checks_fail_rate", "first_pass_verdict_rate",
             "reopened_or_hotfix_rate", "p0_filed_this_month", "p1_filed_this_month")
     print("Delivery: " + ", ".join(f"{k}={m.get(k, 'unknown')}" for k in keys))
+    budget_keys = ("budget_hit_rate_S", "budget_hit_rate_M", "budget_hit_rate_L")
+    print("Budget hit rate: " + ", ".join(f"{k}={m.get(k, 'unknown')}" for k in budget_keys))
+    start_keys = tuple(
+        f"worker_starts_per_pr_{sz}_{stat}"
+        for sz in ("s", "m", "l")
+        for stat in ("median", "p90", "max", "n")
+    )
+    print("Worker starts per PR: " + ", ".join(f"{k}={m.get(k, 'unknown')}" for k in start_keys))
 
 print("\n## Start and fleet-pull durations")
 import re, statistics
@@ -423,6 +1222,159 @@ for proj in "${PROJECTS[@]}"; do
     [ -n "$hit" ] && finding labels "$repo#$num has ready-for-agent and$hit"
   done <<< "$rows"
 done
+
+if [ "$unified_mode" -eq 1 ]; then
+  # 1. pipeline-regression (synthetic offline invariant suite)
+  reg_script="$HERE/check-pipeline-regression.sh"
+  if [ ! -f "$reg_script" ]; then
+    echo "WARN pipeline-regression: missing $reg_script; skipped"
+  elif [ ! -f "$DOTFILES/script/pr-body-gate.py" ]; then
+    echo "WARN pipeline-regression: missing $DOTFILES/script/pr-body-gate.py; skipped"
+  else
+    reg_out=$(bash "$reg_script" --root "$DOTFILES" 2>&1); reg_rc=$?
+    if [ "$reg_rc" -eq 1 ]; then
+      matched=0
+      while IFS= read -r line; do
+        case "$line" in
+          FAIL:*) finding pipeline-regression "${line#FAIL: }"; matched=1 ;;
+        esac
+      done <<< "$reg_out"
+      [ "$matched" -eq 1 ] || finding pipeline-regression "$(echo "$reg_out" | tail -n 1)"
+    elif [ "$reg_rc" -ge 2 ]; then
+      echo "WARN pipeline-regression: $(echo "$reg_out" | tail -n 1)"
+    fi
+  fi
+
+  # 2. agent-guide (broken references and size budget)
+  guide_script="$HERE/check-agent-guide.sh"
+  if [ ! -f "$guide_script" ]; then
+    echo "WARN agent-guide: missing $guide_script; skipped"
+  elif [ ! -d "$DOTFILES/templates/agent-team/docs/agents" ] && [ ! -d "$DOTFILES/templates/agent-team/.claude" ]; then
+    echo "WARN agent-guide: no guide files under $DOTFILES/templates/agent-team; skipped"
+  else
+    guide_out=$(GUIDE_ROOT="$DOTFILES" bash "$guide_script" 2>&1); guide_rc=$?
+    if [ "$guide_rc" -eq 1 ]; then
+      matched=0
+      while IFS= read -r line; do
+        case "$line" in
+          MISSING\ *|TOO\ BIG\ *|NO\ ALIAS\ *|PIN\ *is\ not\ a\ commit*) finding agent-guide "$line"; matched=1 ;;
+        esac
+      done <<< "$guide_out"
+      [ "$matched" -eq 1 ] || finding agent-guide "$(echo "$guide_out" | tail -n 1)"
+    elif [ "$guide_rc" -ge 2 ]; then
+      echo "WARN agent-guide: $(echo "$guide_out" | tail -n 1)"
+    fi
+    dotfiles_real=$(canonical_dir "$DOTFILES")
+    for proj in "${PROJECTS[@]}"; do
+      [ -d "$proj" ] || continue
+      [ "$(canonical_dir "$proj")" = "$dotfiles_real" ] && continue
+      [ -d "$proj/.claude/skills" ] || continue
+      pg_out=$(GUIDE_ROOT="$DOTFILES" bash "$guide_script" --project "$proj" 2>&1); pg_rc=$?
+      if [ "$pg_rc" -eq 1 ]; then
+        while IFS= read -r line; do
+          case "$line" in
+            NO\ ALIAS\ *|PIN\ *is\ not\ a\ commit*) finding agent-guide "$proj: $line" ;;
+          esac
+        done <<< "$pg_out"
+      elif [ "$pg_rc" -ge 2 ]; then
+        echo "WARN agent-guide: $proj: $(echo "$pg_out" | tail -n 1)"
+      fi
+    done
+  fi
+
+  # Collect unified repo list (always includes mingster/dotfiles per #2403).
+  UNIFIED_REPOS=()
+  while IFS= read -r r; do
+    [ -n "$r" ] && UNIFIED_REPOS+=("$r")
+  done < <(collect_repos)
+
+  # 3. pipeline-sla (live PR cycle time, review SLA, bounce/parked, backlog floor)
+  sla_script="$HERE/check-pipeline-sla.py"
+  if [ ! -f "$sla_script" ]; then
+    echo "WARN pipeline-sla: missing $sla_script; skipped"
+  elif [ "${TEAM_AUDIT_SKIP_LIVE_CHECKS:-0}" = "1" ] && [ -z "${TEAM_AUDIT_SLA_SNAPSHOT:-}" ]; then
+    echo "WARN pipeline-sla: skipped (TEAM_AUDIT_SKIP_LIVE_CHECKS=1)"
+  else
+    sla_args=(--check --json)
+    if [ -n "${TEAM_AUDIT_SLA_SNAPSHOT:-}" ]; then
+      sla_args+=(--snapshot "$TEAM_AUDIT_SLA_SNAPSHOT")
+    else
+      for r in "${UNIFIED_REPOS[@]}"; do sla_args+=(--repo "$r"); done
+      [ -n "$CONFIG_OVERRIDE" ] && sla_args+=(--config "$CONFIG_OVERRIDE")
+    fi
+    [ -n "$NOW_OVERRIDE" ] && sla_args+=(--now "$NOW_OVERRIDE")
+    sla_err=$(mktemp)
+    sla_out=$(python3 "$sla_script" "${sla_args[@]}" 2>"$sla_err"); sla_rc=$?
+    if [ "$sla_rc" -le 1 ] && [ -n "$sla_out" ]; then
+      while IFS= read -r fdetail; do
+        [ -n "$fdetail" ] && finding pipeline-sla "$fdetail"
+      done < <(printf '%s' "$sla_out" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+for slo in data.get("slos") or []:
+    if slo.get("status") != "PASS":
+        sid = slo.get("id", "unknown")
+        sev = slo.get("severity", "P1")
+        sname = slo.get("name", sid)
+        metrics = json.dumps(slo.get("metrics") or {}, sort_keys=True)
+        print(f"{sid} ({sev}): {sname} metrics={metrics}")
+')
+    else
+      err_line=$(tail -n 1 "$sla_err" 2>/dev/null)
+      echo "WARN pipeline-sla: ${err_line:-exit $sla_rc}"
+    fi
+    rm -f "$sla_err"
+  fi
+
+  # 4. ci-perf (GitHub Actions CI speed and fallback-rate SLOs)
+  ci_script="$HERE/check-ci-perf.py"
+  if [ ! -f "$ci_script" ]; then
+    echo "WARN ci-perf: missing $ci_script; skipped"
+  elif [ "${TEAM_AUDIT_SKIP_LIVE_CHECKS:-0}" = "1" ] && [ -z "${TEAM_AUDIT_CI_PERF_SNAPSHOT:-}" ]; then
+    echo "WARN ci-perf: skipped (TEAM_AUDIT_SKIP_LIVE_CHECKS=1)"
+  else
+    ci_args=(--check --json)
+    if [ -n "${TEAM_AUDIT_CI_PERF_SNAPSHOT:-}" ]; then
+      ci_args+=(--snapshot "$TEAM_AUDIT_CI_PERF_SNAPSHOT")
+    else
+      for r in "${UNIFIED_REPOS[@]}"; do ci_args+=(--repo "$r"); done
+    fi
+    [ -n "$NOW_OVERRIDE" ] && ci_args+=(--now "$NOW_OVERRIDE")
+    ci_err=$(mktemp)
+    ci_out=$(python3 "$ci_script" "${ci_args[@]}" 2>"$ci_err"); ci_rc=$?
+    if [ "$ci_rc" -le 1 ] && [ -n "$ci_out" ]; then
+      while IFS= read -r wdetail; do
+        [ -n "$wdetail" ] && echo "WARN ci-perf: $wdetail"
+      done < <(printf '%s' "$ci_out" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+for w in data.get("warnings") or []:
+    print(w.get("detail") or w.get("line") or "")
+')
+      while IFS= read -r fdetail; do
+        [ -n "$fdetail" ] && finding ci-perf "$fdetail"
+      done < <(printf '%s' "$ci_out" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+for f in data.get("findings") or []:
+    print(f.get("detail") or f.get("line") or "")
+')
+    else
+      err_line=$(tail -n 1 "$ci_err" 2>/dev/null)
+      echo "WARN ci-perf: ${err_line:-exit $ci_rc}"
+    fi
+    rm -f "$ci_err"
+  fi
+fi
 
 if [ "${TEAM_AUDIT_RUN_METRICS:-0}" = "1" ]; then
   if ! command -v bun >/dev/null 2>&1; then
