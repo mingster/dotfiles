@@ -34,9 +34,11 @@ fi
 
 # Tripwire (#2499 Fix round 1, test 16): the places under script/ that name a Claude model. It lives here because changed
 # file test selection goes by base name, so this test runs on every script change and test_claude_model_sites.py does not.
+# Note: script/pr-review.sh only matches builder family prefixes in review_author_family (it never picks a model).
 model_sites='script/fleet-watch.config.example.json
 script/fleet-watch.py
 script/pr-body-gate.py
+script/pr-review.sh
 script/usage-gate.config.json
 script/usage-gate.py
 script/worker-startup.sh'

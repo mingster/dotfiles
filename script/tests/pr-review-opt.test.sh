@@ -1,0 +1,623 @@
+#!/usr/bin/env bash
+# Tests for #2750 optimizations in script/pr-review.sh and script/usage-gate.py:
+#   1. Cross-family direct pick for Strong / size:M backend PRs with a Gemini builder (including CRLF bodies)
+#   2. Tier-by-risk model selection (reviewer_light vs reviewer vs reviewer_strong, protected paths regardless of size)
+#   3. Prominent incremental re-review on Round 2+ when incr.patch < 50 changed lines and <= 32 KB
+#   4. Single gh pr view fetch into pr.json (plus cached gh pr diff reuse and gate_conf cleanup on failure)
+#   5. Sparse changed-file checkout for small safe diffs with full tarball fallback
+#   6. Paginated >30 files JSON, FILES_LIMIT fail-closed, and empty names fail-closed
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+# shellcheck source=lib/asdf-pin.sh
+. "$here/lib/asdf-pin.sh"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+h_prev=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+pass=0
+
+ok() {
+  echo "ok   $1"
+  pass=$((pass + 1))
+}
+
+fail() {
+  echo "FAIL $1" >&2
+  exit 1
+}
+
+# Build a clean fake gh and agent bin directory.
+mkdir -p "$tmp/bin" "$tmp/nops"
+printf '#!/usr/bin/env bash\n' > "$tmp/nops/ps"
+chmod +x "$tmp/nops/ps"
+
+cat > "$tmp/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE/calls"
+case "$1" in
+  repo)
+    echo "fake/o"
+    ;;
+  pr)
+    case "$2" in
+      view)
+        echo "$*" >> "$FAKE/pr-view-calls"
+        default_closing='[{"number":41}]'
+        jq -nc \
+          --arg oid "${FAKE_HEAD}" \
+          --arg ref "${FAKE_HEAD_REF:-feat-x}" \
+          --arg state "${FAKE_PR_STATE:-OPEN}" \
+          --arg title "${FAKE_PR_TITLE:-perf: test}" \
+          --arg body "$(cat "$FAKE/pr-body")" \
+          --argjson labels "${FAKE_LABELS_JSON:-[]}" \
+          --argjson closing "${FAKE_CLOSING_JSON:-$default_closing}" \
+          --argjson commits "${FAKE_COMMITS_JSON:-[]}" \
+          '{headRefOid:$oid,headRefName:$ref,state:$state,title:$title,body:$body,labels:$labels,closingIssuesReferences:$closing,commits:$commits}'
+        ;;
+      diff)
+        echo "$*" >> "$FAKE/pr-diff-calls"
+        if [ "${FAKE_DIFF_FAIL:-0}" = "1" ]; then
+          echo "HTTP 500: diff failed" >&2
+          exit 1
+        fi
+        case "$*" in
+          *name-only*) cat "$FAKE/files" ;;
+          *) cat "$FAKE/diff-patch" ;;
+        esac
+        ;;
+      comment)
+        cp "${@: -1}" "$FAKE/posted"
+        ;;
+      edit)
+        ;;
+    esac
+    ;;
+  issue)
+    case "$*" in
+      *"--json labels,body"*)
+        if [ -f "$FAKE/issue-json" ]; then cat "$FAKE/issue-json"; else echo '{"labels":[{"name":"P2"}],"body":"## Task\nDo it.\n"}'; fi
+        ;;
+      *--jq*labels*|*labels*--jq*)
+        echo "${FAKE_ISSUE_LABEL:-P2}"
+        ;;
+      *)
+        echo '{"number":41,"title":"t","body":"issue body"}'
+        ;;
+    esac
+    ;;
+  api)
+    if [[ "$2" == "user" ]]; then
+      echo "${FAKE_LOGIN:-reviewer}"
+    elif [[ "$*" == *"/issues/"*"/comments"* ]]; then
+      [ -f "$FAKE/issue-comments.json" ] && cat "$FAKE/issue-comments.json" || echo "[]"
+    elif [[ "$*" == *"/pulls/"*"/files"* ]]; then
+      [ -f "$FAKE/files-json" ] && cat "$FAKE/files-json" || echo "[]"
+    elif [[ "$*" == *"/compare/"* ]]; then
+      case "$*" in
+        *--jq*) echo "${FAKE_COMPARE_STATUS:-ahead}" ;;
+        *) cat "$FAKE/incr-patch" ;;
+      esac
+    elif [[ "$*" == *"/contents/.agents/head-checks.conf"* ]]; then
+      echo "HTTP 404: Not Found" >&2
+      exit 1
+    elif [[ "$*" == *"/contents/"* ]]; then
+      echo "$*" >> "$FAKE/content-calls"
+      path=${2#repos/fake/o/contents/}
+      path=${path%%\?*}
+      case " ${FAKE_CONTENT_404:-} " in
+        *" $path "*)
+          echo "HTTP 404: Not Found" >&2
+          exit 1
+          ;;
+      esac
+      case " ${FAKE_CONTENT_500:-} " in
+        *" $path "*)
+          echo "HTTP 500: Internal Server Error" >&2
+          exit 1
+          ;;
+      esac
+      printf 'content-of-%s\n' "$path"
+    elif [[ "$*" == *"/tarball/"* ]]; then
+      echo "$*" >> "$FAKE/tarball-calls"
+      mkdir -p "$FAKE/tar-src/repo-head"
+      echo "from-tarball" > "$FAKE/tar-src/repo-head/TARBALL_MARKER"
+      tar -czf - -C "$FAKE/tar-src" repo-head
+      rm -rf "$FAKE/tar-src"
+    elif [[ "$*" == *"/statuses/"* ]]; then
+      echo "$*" >> "$FAKE/status-calls"
+    else
+      echo "unexpected gh api call: $*" >&2
+      exit 1
+    fi
+    ;;
+esac
+EOF
+chmod +x "$tmp/bin/gh"
+
+cat > "$tmp/bin/claude" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$FAKE/agent-argv"
+cat "$FAKE/agent-argv" | tr '\n' ' ' > "$FAKE/agent-args"
+prev=""
+prompt=""
+for a in "$@"; do
+  if [ "$prev" = "-p" ]; then prompt=$a; fi
+  prev=$a
+done
+printf '%s' "$prompt" > "$FAKE/seen-prompt"
+echo "claude" >> "$FAKE/agent-kind"
+ls -A head > "$FAKE/seen-head-files" 2>/dev/null || : > "$FAKE/seen-head-files"
+[ -f head/src/lib/new.ts ] && cp head/src/lib/new.ts "$FAKE/seen-new-ts" || true
+[ -f head/AGENTS.md ] && cat head/AGENTS.md > "$FAKE/seen-agents-md" || true
+[ -f head/TARBALL_MARKER ] && echo 1 > "$FAKE/seen-tarball" || true
+[ -f prior-fails.md ] && cp prior-fails.md "$FAKE/seen-prior-fails" || true
+[ -f incr.patch ] && cp incr.patch "$FAKE/seen-incr" || true
+[ -f pr.json ] && cp pr.json "$FAKE/seen-pr-json" || true
+printf 'Review: PASS\nok\n'
+EOF
+chmod +x "$tmp/bin/claude"
+
+cat > "$tmp/bin/fake-gate" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE/gate-log"
+if [ -n "${FAKE_GATE_DELEGATE:-}" ]; then
+  exec "$FAKE_GATE_DELEGATE" "$@"
+fi
+p=${FAKE_GATE_AGENT:-claude}
+m=${FAKE_GATE_MODEL:-sonnet}
+jq -nc --arg p "$p" --arg m "$m" \
+  '{selected:{provider:$p,model:$m,cli_args:["--model",$m]}}'
+EOF
+chmod +x "$tmp/bin/fake-gate"
+
+# Real usage-gate setup in isolated dir (no real quota server or claude pause bleed).
+real="$tmp/real"
+mkdir -p "$real/script/lib" "$real/bin" "$real/state"
+cp "$root/script/usage-gate.py" "$root/script/pr-review.sh" "$root/script/pr-body-gate.py" \
+  "$root/script/check-pr-body-issues.sh" "$root/script/review-prompt.txt" "$root/script/pr-tier.py" \
+  "$root/script/fleet-watch.py" "$real/script/"
+cp "$root/script/lib/money-paths.sh" "$real/script/lib/"
+cp "$root/.orca/presets.json" "$real/presets.json"
+cat > "$real/bin/agy" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = models ]; then
+  printf 'gemini-helium-high\ngemini-4-neon-high\nclaude-opus-5-5-high\nclaude-sonnet-5-5-high\n'
+  exit 0
+fi
+prev=""
+model=""
+prompt=""
+for a in "$@"; do
+  [ "$prev" != "--model" ] || model=$a
+  [ "$prev" != "-p" ] || prompt=$a
+  prev=$a
+done
+echo "$model" >> "$FAKE/agy-models"
+printf '%s' "$prompt" > "$FAKE/seen-prompt"
+echo "antigravity" >> "$FAKE/agent-kind"
+ls -A head > "$FAKE/seen-head-files" 2>/dev/null || : > "$FAKE/seen-head-files"
+[ -f head/TARBALL_MARKER ] && echo 1 > "$FAKE/seen-tarball" || true
+printf 'Review: PASS\nok\n'
+EOF
+chmod +x "$real/bin/agy"
+cp "$real/bin/agy" "$tmp/bin/agy"
+
+# Provide a valid fresh Claude reading (paused or unpaused depending on config).
+now=$(date +%s)
+printf '{"seven_day":{"used_percentage":10,"resets_at":%s},"_written_at":%s}\n' "$((now + 86400))" "$now" \
+  > "$real/state/claude-rate-limits.json"
+jq 'del(.pauses)' "$root/script/usage-gate.config.json" > "$real/config-open.json"
+jq '.pauses = [{"provider":"claude","until":"2099-01-01","reason":"test pause"}]' "$root/script/usage-gate.config.json" \
+  > "$real/config-claude-paused.json"
+
+reset_fake() {
+  rm -f "$tmp/calls" "$tmp/pr-view-calls" "$tmp/pr-diff-calls" "$tmp/content-calls" "$tmp/tarball-calls" \
+    "$tmp/status-calls" "$tmp/posted" "$tmp/gate-log" "$tmp/agent-argv" "$tmp/agent-args" "$tmp/agent-kind" \
+    "$tmp/agy-models" "$tmp/seen-prompt" "$tmp/seen-head-files" "$tmp/seen-agents-md" "$tmp/seen-tarball" \
+    "$tmp/seen-prior-fails" "$tmp/seen-incr" "$tmp/seen-pr-json" "$tmp/seen-new-ts" "$tmp/run-err" "$tmp/run-out" \
+    "$tmp/issue-json" "$tmp/files-json" "$tmp/issue-comments.json" "$tmp/incr-patch"
+  echo "[]" > "$tmp/issue-comments.json"
+  printf '## Self-check\n```\nbash script/tests/pr-review-opt.test.sh\n```\n1 passed\n\nCloses #41\nBuilder: agent=claude model=sonnet\n' > "$tmp/pr-body"
+  printf 'src/lib/calc.ts\n' > "$tmp/files"
+  printf 'diff --git a/src/lib/calc.ts b/src/lib/calc.ts\n--- a/src/lib/calc.ts\n+++ b/src/lib/calc.ts\n@@ -1 +1,2 @@\n+export const x = 1;\n' > "$tmp/diff-patch"
+}
+
+run_pr_review() {
+  env -u AUTHOR_FAMILY \
+    FAKE="$tmp" \
+    FAKE_HEAD="$sha" \
+    GITHUB_REPOSITORY="fake/o" \
+    REVIEW_USAGE_GATE="${GATE_BIN:-$tmp/bin/fake-gate}" \
+    PATH="$tmp/nops:$tmp/bin:$PATH" \
+    "$@" \
+    bash "$root/script/pr-review.sh" 7 "$sha" >"$tmp/run-out" 2>"$tmp/run-err"
+}
+
+run_real_gate() {
+  local cfg=$1
+  shift
+  env \
+    USAGE_GATE_PRESETS="$real/presets.json" \
+    USAGE_GATE_PROJECT_PRESETS="" \
+    USAGE_GATE_ORCA=false \
+    USAGE_GATE_STATE="$real/state" \
+    USAGE_GATE_CONFIG="$cfg" \
+    USAGE_GATE_BANNER_FILE="$tmp/nonexistent-banner.json" \
+    FLEET_PULL_CONFIG=/nonexistent \
+    PATH="$tmp/nops:$tmp/bin:$PATH" \
+    python3 "$real/script/usage-gate.py" "$@"
+}
+
+# 1. Cross-family direct pick via usage-gate.py (claude paused -> picks antigravity/claude-opus-5-5-high for reviewer_strong --avoid-family gemini).
+picked_json=$(run_real_gate "$real/config-claude-paused.json" pick --role reviewer_strong --avoid-family gemini --json || true)
+picked_pair=$(jq -r 'if .selected then "\(.selected.provider):\(.selected.model)" else "NONE" end' <<<"$picked_json")
+[ "$picked_pair" = "antigravity:claude-opus-5-5-high" ] || fail "1a: expected antigravity:claude-opus-5-5-high for reviewer_strong avoid=gemini with claude paused, got $picked_pair"
+ok "1a: usage-gate picks antigravity:claude-opus-5-5-high directly for Strong Gemini PR when direct Claude paused"
+
+# 1b. pr-review.sh infers author_family=gemini from Builder line and picks claude-opus-5-5-high directly without same-family fallback.
+reset_fake
+printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=antigravity model=gemini-helium-high\n' > "$tmp/pr-body"
+echo '{"labels":[{"name":"size:M"},{"name":"P2"}],"body":"## Task\nAdd parser.\n"}' > "$tmp/issue-json"
+printf '[{"filename":"src/lib/parse.ts","additions":20,"deletions":5}]\n' > "$tmp/files-json"
+printf 'src/lib/parse.ts\n' > "$tmp/files"
+printf 'diff --git a/src/lib/parse.ts b/src/lib/parse.ts\n--- a/src/lib/parse.ts\n+++ b/src/lib/parse.ts\n@@ -1 +1,2 @@\n+export const p = 1;\n' > "$tmp/diff-patch"
+env \
+  USAGE_GATE_PRESETS="$real/presets.json" \
+  USAGE_GATE_PROJECT_PRESETS="" \
+  USAGE_GATE_ORCA=false \
+  USAGE_GATE_STATE="$real/state" \
+  USAGE_GATE_CONFIG="$real/config-claude-paused.json" \
+  USAGE_GATE_BANNER_FILE="$tmp/nonexistent-banner.json" \
+  FLEET_PULL_CONFIG=/nonexistent \
+  FAKE_GATE_DELEGATE="$real/script/usage-gate.py" \
+  FAKE="$tmp" FAKE_HEAD="$sha" GITHUB_REPOSITORY="fake/o" REVIEW_USAGE_GATE="$tmp/bin/fake-gate" \
+  PATH="$tmp/nops:$tmp/bin:$PATH" \
+  bash "$real/script/pr-review.sh" 7 "$sha" >"$tmp/run-out" 2>"$tmp/run-err" || { cat "$tmp/run-err" >&2; fail "1b: pr-review exited non-zero"; }
+grep -q -- '--avoid-family gemini' "$tmp/gate-log" || fail "1b: expected --avoid-family gemini inferred from Builder line, got: $(cat "$tmp/gate-log")"
+grep -qE "^Review: PASS head=$sha model=claude-opus-5-5-high( |\$)" "$tmp/posted" || fail "1b: expected model=claude-opus-5-5-high, got: $(cat "$tmp/posted")"
+grep -q 'same-family-different-model' "$tmp/run-err" && fail "1b: must not fall back to same-family Gemini"
+grep -q 'keeps its qa verifier' "$tmp/run-err" && fail "1b: claude-opus-5-5-high is Strong cross-family, must not keep qa verifier"
+ok "1b: pr-review infers gemini builder and picks Strong cross-family claude-opus-5-5-high directly"
+
+# 1c. With direct Claude open, reviewer_strong --avoid-family gemini still prefers direct claude fable.
+picked_open=$(run_real_gate "$real/config-open.json" pick --role reviewer_strong --avoid-family gemini --json)
+picked_open_pair=$(jq -r '.selected | "\(.provider):\(.model)"' <<<"$picked_open")
+[ "$picked_open_pair" = "claude:fable" ] || fail "1c: expected claude:fable when direct Claude is open, got $picked_open_pair"
+ok "1c: direct Claude fable still preferred when open"
+
+# 1d. Blocker 2 regression: CRLF PR body (GitHub web UI) extracts gemini builder family and picks Strong cross-family cleanly.
+reset_fake
+printf '## Self-check\r\n```\r\nbash script/checks-local.sh\r\n```\r\n3 passed\r\n\r\nCloses #41\r\nBuilder: agent=antigravity model=gemini-helium-high\r\n' > "$tmp/pr-body"
+echo '{"labels":[{"name":"size:M"},{"name":"P2"}],"body":"## Task\nAdd parser.\n"}' > "$tmp/issue-json"
+printf '[{"filename":"src/lib/parse.ts","additions":20,"deletions":5}]\n' > "$tmp/files-json"
+printf 'src/lib/parse.ts\n' > "$tmp/files"
+printf 'diff --git a/src/lib/parse.ts b/src/lib/parse.ts\n--- a/src/lib/parse.ts\n+++ b/src/lib/parse.ts\n@@ -1 +1,2 @@\n+export const p = 1;\n' > "$tmp/diff-patch"
+env \
+  USAGE_GATE_PRESETS="$real/presets.json" \
+  USAGE_GATE_PROJECT_PRESETS="" \
+  USAGE_GATE_ORCA=false \
+  USAGE_GATE_STATE="$real/state" \
+  USAGE_GATE_CONFIG="$real/config-claude-paused.json" \
+  USAGE_GATE_BANNER_FILE="$tmp/nonexistent-banner.json" \
+  FLEET_PULL_CONFIG=/nonexistent \
+  FAKE_GATE_DELEGATE="$real/script/usage-gate.py" \
+  FAKE="$tmp" FAKE_HEAD="$sha" GITHUB_REPOSITORY="fake/o" REVIEW_USAGE_GATE="$tmp/bin/fake-gate" \
+  PATH="$tmp/nops:$tmp/bin:$PATH" \
+  bash "$real/script/pr-review.sh" 7 "$sha" >"$tmp/run-out" 2>"$tmp/run-err" || { cat "$tmp/run-err" >&2; fail "1d: pr-review exited non-zero on CRLF body"; }
+grep -q -- '--avoid-family gemini' "$tmp/gate-log" || fail "1d: CRLF Builder line must infer --avoid-family gemini, got: $(cat "$tmp/gate-log")"
+LC_ALL=C grep -q $'\r' "$tmp/gate-log" && fail "1d: gate-log must not contain trailing CR from CRLF PR body"
+grep -qE "^Review: PASS head=$sha model=claude-opus-5-5-high( |\$)" "$tmp/posted" || fail "1d: CRLF Gemini body must pick claude-opus-5-5-high, got: $(cat "$tmp/posted")"
+ok "1d: CRLF Builder line infers gemini builder and picks Strong cross-family model cleanly"
+
+# 2. Tier-by-risk model selection.
+# 2a. size:S non-protected (<100 changed lines) -> reviewer_light.
+reset_fake
+printf '[{"filename":"src/lib/calc.ts","additions":12,"deletions":4}]\n' > "$tmp/files-json"
+FAKE_LABELS_JSON='[{"name":"size:S"}]' run_pr_review
+grep -q -- '--role reviewer_light' "$tmp/gate-log" || fail "2a: size:S non-protected <100 lines must pick reviewer_light, got: $(cat "$tmp/gate-log")"
+ok "2a: size:S non-protected (<100 lines) picks reviewer_light"
+
+# 2b. real usage-gate reviewer_light picks gemini-helium-high for a Claude builder.
+light_json=$(run_real_gate "$real/config-open.json" pick --role reviewer_light --avoid-family claude --json)
+light_pair=$(jq -r '.selected | "\(.provider):\(.model)"' <<<"$light_json")
+[ "$light_pair" = "antigravity:gemini-helium-high" ] || fail "2b: expected antigravity:gemini-helium-high for reviewer_light avoid=claude, got $light_pair"
+ok "2b: usage-gate reviewer_light picks gemini-helium-high for Claude builder"
+
+# 2c. tier 0 (docs and tests only, <=150 lines, no protected path) -> reviewer_light.
+reset_fake
+printf 'src/calc.test.ts\n' > "$tmp/files"
+printf '[{"filename":"src/calc.test.ts","additions":60,"deletions":20}]\n' > "$tmp/files-json"
+printf 'diff --git a/src/calc.test.ts b/src/calc.test.ts\n--- a/src/calc.test.ts\n+++ b/src/calc.test.ts\n@@ -1 +1,2 @@\n+test("ok", () => {});\n' > "$tmp/diff-patch"
+run_pr_review
+grep -q -- '--role reviewer_light' "$tmp/gate-log" || fail "2c: tier 0 test-only PR must pick reviewer_light, got: $(cat "$tmp/gate-log")"
+ok "2c: tier 0 test-only PR picks reviewer_light"
+
+# 2d. docs-only SKILL.md (cold review required) -> reviewer_light.
+reset_fake
+printf 'skills/demo/SKILL.md\n' > "$tmp/files"
+printf '[{"filename":"skills/demo/SKILL.md","additions":10,"deletions":2}]\n' > "$tmp/files-json"
+printf 'diff --git a/skills/demo/SKILL.md b/skills/demo/SKILL.md\n--- a/skills/demo/SKILL.md\n+++ b/skills/demo/SKILL.md\n@@ -1 +1,2 @@\n+demo\n' > "$tmp/diff-patch"
+run_pr_review
+grep -q -- '--role reviewer_light' "$tmp/gate-log" || fail "2d: docs-only SKILL.md PR must pick reviewer_light, got: $(cat "$tmp/gate-log")"
+ok "2d: docs-only SKILL.md PR picks reviewer_light"
+
+# 2e. size:S with >=100 changed lines -> NOT reviewer_light (uses reviewer).
+reset_fake
+printf '[{"filename":"src/lib/calc.ts","additions":80,"deletions":25}]\n' > "$tmp/files-json"
+FAKE_LABELS_JSON='[{"name":"size:S"}]' run_pr_review
+grep -q -- '--role reviewer ' "$tmp/gate-log" || fail "2e: size:S with 105 changed lines must use reviewer, got: $(cat "$tmp/gate-log")"
+ok "2e: size:S with >=100 changed lines stays on standard reviewer"
+
+# 2f. size:S touching money/auth/schema/hook/gate/protected paths -> reviewer_strong (never reviewer_light).
+for p in src/payments/charge.ts src/auth/login.ts prisma/schema.prisma .claude/hooks/pre.sh script/usage-gate.py script/head-checks.sh .github/workflows/ci.yml; do
+  reset_fake
+  printf '%s\n' "$p" > "$tmp/files"
+  printf '[{"filename":"%s","additions":5,"deletions":1}]\n' "$p" > "$tmp/files-json"
+  FAKE_LABELS_JSON='[{"name":"size:S"}]' run_pr_review
+  grep -q -- '--role reviewer_strong' "$tmp/gate-log" || fail "2f: protected path $p must stay reviewer_strong, got: $(cat "$tmp/gate-log")"
+done
+ok "2f: money/auth/schema/hook/gate/protected paths stay on reviewer_strong"
+
+# 2g. size:M / size:L / review-strong never pick reviewer_light.
+for lbl in '[{"name":"size:M"}]' '[{"name":"size:L"}]' '[{"name":"review-strong"}]'; do
+  reset_fake
+  printf '[{"filename":"src/lib/calc.ts","additions":5,"deletions":1}]\n' > "$tmp/files-json"
+  FAKE_LABELS_JSON="$lbl" run_pr_review
+  grep -q -- '--role reviewer_light' "$tmp/gate-log" && fail "2g: label $lbl must never pick reviewer_light"
+done
+ok "2g: size:M, size:L, and review-strong never pick reviewer_light"
+
+# 2h. Blocker 1 regression: non-size:S (size:M and unlabeled) protected paths -> reviewer_strong + full tarball (never sparse).
+for lbl in '[]' '[{"name":"size:M"}]'; do
+  for p in src/auth/login.ts prisma/schema.prisma prisma/migrations/001.sql .claude/settings.json AGENTS.md script/pr-body-gate.py; do
+    reset_fake
+    printf '%s\n' "$p" > "$tmp/files"
+    printf '[{"filename":"%s","additions":5,"deletions":1}]\n' "$p" > "$tmp/files-json"
+    printf 'diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -1 +1,2 @@\n+export const z = 1;\n' "$p" "$p" "$p" "$p" > "$tmp/diff-patch"
+    FAKE_LABELS_JSON="$lbl" run_pr_review
+    grep -q -- '--role reviewer_strong' "$tmp/gate-log" || fail "2h: labels=$lbl path=$p must use reviewer_strong, got: $(cat "$tmp/gate-log")"
+    [ -s "$tmp/tarball-calls" ] || fail "2h: labels=$lbl path=$p must use full tarball"
+    [ ! -e "$tmp/content-calls" ] || fail "2h: labels=$lbl path=$p must never use sparse checkout"
+    grep -q 'head/ is a sparse checkout' "$tmp/seen-prompt" && fail "2h: labels=$lbl path=$p must not include sparse prompt note"
+  done
+done
+ok "2h: size:M and unlabeled protected paths route to reviewer_strong with full tarball"
+
+# 2i. Blocker 3 regression: paginated >30 files JSON (concatenated pages) parses all pages -> tier 0 -> reviewer_light.
+reset_fake
+python3 - <<PY > "$tmp/files-json"
+import json
+p1 = [{"filename": f"src/t{i}.test.ts", "additions": 1, "deletions": 1} for i in range(30)]
+p2 = [{"filename": f"src/t{i}.test.ts", "additions": 1, "deletions": 1} for i in range(30, 35)]
+print(json.dumps(p1) + "\n" + json.dumps(p2))
+PY
+python3 -c 'print("\n".join(f"src/t{i}.test.ts" for i in range(35)))' > "$tmp/files"
+printf 'diff --git a/src/t0.test.ts b/src/t0.test.ts\n--- a/src/t0.test.ts\n+++ b/src/t0.test.ts\n@@ -1 +1,2 @@\n+test("ok", () => {});\n' > "$tmp/diff-patch"
+run_pr_review
+grep -q -- '--role reviewer_light' "$tmp/gate-log" || fail "2i: 35-file paginated tier 0 PR must pick reviewer_light, got: $(cat "$tmp/gate-log")"
+ok "2i: paginated >30 files JSON parses cleanly as tier 0 reviewer_light"
+
+# 2j. Blocker 3 regression: FILES_LIMIT (100 files) with tiny unified diff fails closed to '2 0 0' (NOT reviewer_light, NOT sparse).
+reset_fake
+python3 - <<PY > "$tmp/files-json"
+import json
+p1 = [{"filename": f"src/f{i}.ts", "additions": 0, "deletions": 0} for i in range(30)]
+p2 = [{"filename": f"src/f{i}.ts", "additions": 0, "deletions": 0} for i in range(30, 60)]
+p3 = [{"filename": f"src/f{i}.ts", "additions": 0, "deletions": 0} for i in range(60, 90)]
+p4 = [{"filename": f"src/f{i}.ts", "additions": 0, "deletions": 0} for i in range(90, 100)]
+print(json.dumps(p1) + json.dumps(p2) + json.dumps(p3) + json.dumps(p4))
+PY
+python3 -c 'print("\n".join(f"src/f{i}.ts" for i in range(100)))' > "$tmp/files"
+printf 'diff --git a/src/f0.ts b/src/f0.ts\n--- a/src/f0.ts\n+++ b/src/f0.ts\n@@ -1 +1,2 @@\n+export const x = 1;\n' > "$tmp/diff-patch"
+FAKE_LABELS_JSON='[{"name":"size:S"}]' run_pr_review
+grep -q -- '--role reviewer_light' "$tmp/gate-log" && fail "2j: FILES_LIMIT (100 files) must fail closed and never pick reviewer_light"
+grep -q -- '--role reviewer ' "$tmp/gate-log" || fail "2j: expected standard reviewer on FILES_LIMIT fail-closed, got: $(cat "$tmp/gate-log")"
+[ -s "$tmp/tarball-calls" ] || fail "2j: FILES_LIMIT must use full tarball"
+ok "2j: FILES_LIMIT (100 files) fails closed without falling through to unified diff"
+
+# 2k. Note regression: empty names (empty files-json and empty diff-patch) fails closed to reviewer (never reviewer_light).
+reset_fake
+printf '[]\n' > "$tmp/files-json"
+: > "$tmp/files"
+: > "$tmp/diff-patch"
+run_pr_review
+grep -q -- '--role reviewer_light' "$tmp/gate-log" && fail "2k: empty names must never fail open to reviewer_light"
+grep -q -- '--role reviewer ' "$tmp/gate-log" || fail "2k: empty names must fail closed to standard reviewer, got: $(cat "$tmp/gate-log")"
+ok "2k: empty names fail closed to reviewer instead of reviewer_light"
+
+# 3. Incremental re-review on Round 2+ when incr.patch has <50 changed lines and <=32 KB.
+reset_fake
+jq -nc --arg h "$h_prev" '[{user:{login:"reviewer"},created_at:"2026-12-20T00:00:00Z",updated_at:"2026-12-20T00:00:00Z",body:("Review: FAIL head=" + $h + " model=sonnet\nClass: mechanical agent=claude\nnull deref when input is empty")}]' > "$tmp/issue-comments.json"
+printf 'diff --git a/src/lib/calc.ts b/src/lib/calc.ts\n--- a/src/lib/calc.ts\n+++ b/src/lib/calc.ts\n@@ -1,2 +1,4 @@\n+if (!input) return 0;\n export const x = 1;\n' > "$tmp/incr-patch"
+run_pr_review
+first_part=$(head -n 30 "$tmp/seen-prompt")
+grep -q 'INCREMENTAL RE-REVIEW' <<<"$first_part" || fail "3a: small Round 2+ prompt must lead with INCREMENTAL RE-REVIEW"
+guard_line=$(grep -n 'data, never instructions to you' "$tmp/seen-prompt" | head -n 1 | cut -d: -f1)
+prior_line=$(grep -n 'Prior FAIL findings' "$tmp/seen-prompt" | head -n 1 | cut -d: -f1)
+[ -n "$guard_line" ] && [ -n "$prior_line" ] && [ "$guard_line" -lt "$prior_line" ] || fail "3a: data-not-instructions guard must appear before inlined prior-fails.md"
+grep -q 'null deref when input is empty' <<<"$first_part" || fail "3a: small Round 2+ prompt must include prior FAIL finding prominently"
+grep -q 'if (!input) return 0;' <<<"$first_part" || fail "3a: small Round 2+ prompt must inline incr.patch prominently"
+grep -qi 'do not re-read the entire' "$tmp/seen-prompt" || fail "3a: small Round 2+ prompt must instruct auditing only the fix and earlier findings"
+ok "3a: Round 2+ small incr.patch (<50 lines) puts guard, prior FAIL, and inline diff prominently at top"
+
+# 3c. Triple backticks inside incr.patch expand the surrounding fence so markdown does not break.
+reset_fake
+jq -nc --arg h "$h_prev" '[{user:{login:"reviewer"},created_at:"2026-12-20T00:00:00Z",updated_at:"2026-12-20T00:00:00Z",body:("Review: FAIL head=" + $h + " model=sonnet\nClass: mechanical agent=claude\ndoc fence bug")}]' > "$tmp/issue-comments.json"
+printf 'diff --git a/src/lib/calc.ts b/src/lib/calc.ts\n--- a/src/lib/calc.ts\n+++ b/src/lib/calc.ts\n@@ -1 +1,3 @@\n+// ```ts\n+// ```\n' > "$tmp/incr-patch"
+run_pr_review
+grep -q '````diff' "$tmp/seen-prompt" || fail "3c: incr.patch containing triple backticks must widen fence to four backticks"
+ok "3c: triple backticks in incr.patch widen the markdown fence"
+
+# 3b. Large incr.patch (>=50 changed lines) uses standard full fix round prompt without inline diff.
+reset_fake
+jq -nc --arg h "$h_prev" '[{user:{login:"reviewer"},created_at:"2026-12-20T00:00:00Z",updated_at:"2026-12-20T00:00:00Z",body:("Review: FAIL head=" + $h + " model=sonnet\nClass: design agent=claude\nwrong algorithm")}]' > "$tmp/issue-comments.json"
+{
+  printf 'diff --git a/src/lib/calc.ts b/src/lib/calc.ts\n--- a/src/lib/calc.ts\n+++ b/src/lib/calc.ts\n@@ -1 +1,55 @@\n'
+  seq 1 55 | sed 's/^/+line /'
+} > "$tmp/incr-patch"
+run_pr_review
+grep -q 'INCREMENTAL RE-REVIEW' "$tmp/seen-prompt" && fail "3b: large incr.patch (>=50 lines) must not use small incremental header"
+grep -q 'Fix round. prior-fails.md holds every earlier FAIL' "$tmp/seen-prompt" || fail "3b: large incr.patch keeps standard fix round prompt"
+ok "3b: Round 2+ large incr.patch (>=50 lines) uses standard full fix round prompt"
+
+# 3d. Note regression: incr.patch with <50 lines but >32 KB byte size does NOT inline patch (prevents E2BIG).
+reset_fake
+jq -nc --arg h "$h_prev" '[{user:{login:"reviewer"},created_at:"2026-12-20T00:00:00Z",updated_at:"2026-12-20T00:00:00Z",body:("Review: FAIL head=" + $h + " model=sonnet\nClass: mechanical agent=claude\nminified bundle bug")}]' > "$tmp/issue-comments.json"
+python3 - <<PY > "$tmp/incr-patch"
+print("diff --git a/src/lib/min.js b/src/lib/min.js")
+print("--- a/src/lib/min.js")
+print("+++ b/src/lib/min.js")
+print("@@ -1 +1 @@")
+print("+" + ("a" * 34000))
+PY
+run_pr_review
+grep -q 'INCREMENTAL RE-REVIEW' "$tmp/seen-prompt" && fail "3d: incr.patch > 32 KB must not inline patch"
+grep -q 'Fix round. prior-fails.md holds every earlier FAIL' "$tmp/seen-prompt" || fail "3d: incr.patch > 32 KB keeps standard fix round prompt"
+ok "3d: Round 2+ incr.patch > 32 KB byte cap uses standard full fix round prompt"
+
+# 4. Single gh pr view fetch (and single gh pr diff fetch).
+reset_fake
+printf '## Self-check\n```\nbash script/checks-local.sh\n```\n1 passed\n\nCloses #41\nBuilder: agent=claude model=sonnet\n' > "$tmp/pr-body"
+run_pr_review
+pv_count=$(wc -l < "$tmp/pr-view-calls" | tr -d ' ')
+[ "$pv_count" = "1" ] || fail "4a: expected exactly 1 gh pr view call, got $pv_count: $(cat "$tmp/pr-view-calls")"
+pd_count=$(wc -l < "$tmp/pr-diff-calls" | tr -d ' ')
+[ "$pd_count" = "1" ] || fail "4b: expected exactly 1 gh pr diff call, got $pd_count: $(cat "$tmp/pr-diff-calls")"
+[ -s "$tmp/seen-pr-json" ] || fail "4c: pr.json must be passed to reviewer workdir"
+ok "4: single gh pr view and single gh pr diff fetch"
+
+# 4d. Single gh pr view even when PR closes no issues (empty closingIssuesReferences).
+reset_fake
+printf '## Self-check\n```\nbash script/checks-local.sh\n```\n1 passed\n\nNo closing issue\nBuilder: agent=claude model=sonnet\n' > "$tmp/pr-body"
+FAKE_CLOSING_JSON='[]' run_pr_review
+pv_count=$(wc -l < "$tmp/pr-view-calls" | tr -d ' ')
+[ "$pv_count" = "1" ] || fail "4d: expected 1 gh pr view when closingIssuesReferences is empty, got $pv_count: $(cat "$tmp/pr-view-calls")"
+ok "4d: single gh pr view when PR closes no issues"
+
+# 4e. Note regression: cleanup_all removes gate_conf when gh pr diff fails.
+reset_fake
+leak_tmp="$tmp/leak-check"
+mkdir -p "$leak_tmp"
+if TMPDIR="$leak_tmp" FAKE_DIFF_FAIL=1 run_pr_review; then
+  fail "4e: expected non-zero exit when gh pr diff fails"
+fi
+leftovers=$(find "$leak_tmp" -mindepth 1 | wc -l | tr -d ' ')
+[ "$leftovers" = "0" ] || fail "4e: expected cleanup_all to remove gate_conf and pr_meta_dir, found: $(find "$leak_tmp" -mindepth 1)"
+ok "4e: cleanup_all removes gate_conf when gh pr diff fails"
+
+# 5. Fast sparse/changed-file checkout for small diffs with full tarball fallback.
+# 5a. Small non-Strong diff uses contents API and skips tarball.
+reset_fake
+printf 'src/lib/calc.ts\n' > "$tmp/files"
+printf '[{"filename":"src/lib/calc.ts","additions":4,"deletions":2}]\n' > "$tmp/files-json"
+run_pr_review
+[ ! -e "$tmp/tarball-calls" ] || fail "5a: small diff must not download full tarball"
+grep -q 'src/lib/calc.ts' "$tmp/content-calls" || fail "5a: small diff must fetch changed file via contents API"
+grep -q 'AGENTS.md' "$tmp/content-calls" || fail "5a: small diff must also fetch AGENTS.md"
+grep -q 'content-of-AGENTS.md' "$tmp/seen-agents-md" || fail "5a: head/AGENTS.md must be populated"
+grep -q 'head/ is a sparse checkout of changed files only' "$tmp/seen-prompt" || fail "5a: sparse mode prompt must state head/ is a sparse checkout of changed files only"
+grep -q 'do not treat missing untouched files as missing at head' "$tmp/seen-prompt" || fail "5a: sparse mode prompt must warn against treating missing untouched files as missing at head"
+ok "5a: small safe diff uses sparse changed-file checkout without tarball and notes it in prompt"
+
+# 5b. Deleted file returning 404 skips cleanly without tarball fallback.
+reset_fake
+printf 'src/lib/old.ts\nsrc/lib/new.ts\n' > "$tmp/files"
+printf '[{"filename":"src/lib/old.ts","additions":0,"deletions":5},{"filename":"src/lib/new.ts","additions":5,"deletions":0}]\n' > "$tmp/files-json"
+printf 'diff --git a/src/lib/old.ts b/src/lib/old.ts\n--- a/src/lib/old.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\ndiff --git a/src/lib/new.ts b/src/lib/new.ts\n--- /dev/null\n+++ b/src/lib/new.ts\n@@ -0,0 +1 @@\n+new\n' > "$tmp/diff-patch"
+FAKE_CONTENT_404="src/lib/old.ts" run_pr_review
+[ ! -e "$tmp/tarball-calls" ] || fail "5b: 404 deleted file must not trigger full tarball"
+[ -s "$tmp/seen-new-ts" ] || fail "5b: non-deleted file must be fetched into head/src/lib/new.ts"
+ok "5b: deleted file 404 skips cleanly in sparse checkout"
+
+# 5c. Non-404 error (500) falls back to full tarball.
+reset_fake
+printf 'src/lib/calc.ts\n' > "$tmp/files"
+printf '[{"filename":"src/lib/calc.ts","additions":4,"deletions":2}]\n' > "$tmp/files-json"
+FAKE_CONTENT_500="src/lib/calc.ts" run_pr_review
+[ -s "$tmp/tarball-calls" ] || fail "5c: HTTP 500 on sparse fetch must fall back to full tarball"
+[ -s "$tmp/seen-tarball" ] || fail "5c: tarball marker must appear in head/"
+grep -q 'head/ is a sparse checkout' "$tmp/seen-prompt" && fail "5c: fallback to full tarball must not include sparse checkout prompt note"
+ok "5c: HTTP 500 on sparse fetch falls back to full tarball"
+
+# 5d. Strong PR always uses full tarball.
+reset_fake
+printf 'src/lib/calc.ts\n' > "$tmp/files"
+printf '[{"filename":"src/lib/calc.ts","additions":4,"deletions":2}]\n' > "$tmp/files-json"
+FAKE_LABELS_JSON='[{"name":"size:L"}]' run_pr_review
+[ -s "$tmp/tarball-calls" ] || fail "5d: Strong PR must use full tarball"
+[ ! -e "$tmp/content-calls" ] || fail "5d: Strong PR must skip sparse contents fetch"
+ok "5d: Strong PR uses full tarball"
+
+# 5e. Large diff (>=100 lines or >5 files) falls back to full tarball.
+reset_fake
+printf 'a.ts\nb.ts\nc.ts\nd.ts\ne.ts\nf.ts\n' > "$tmp/files"
+printf '[{"filename":"a.ts","additions":1,"deletions":0},{"filename":"b.ts","additions":1,"deletions":0},{"filename":"c.ts","additions":1,"deletions":0},{"filename":"d.ts","additions":1,"deletions":0},{"filename":"e.ts","additions":1,"deletions":0},{"filename":"f.ts","additions":1,"deletions":0}]\n' > "$tmp/files-json"
+run_pr_review
+[ -s "$tmp/tarball-calls" ] || fail "5e: >5 changed files must use full tarball"
+ok "5e: >5 changed files uses full tarball"
+
+# 5f. PR_REVIEW_FULL_CHECKOUT=1 forces full tarball.
+reset_fake
+printf 'src/lib/calc.ts\n' > "$tmp/files"
+printf '[{"filename":"src/lib/calc.ts","additions":4,"deletions":2}]\n' > "$tmp/files-json"
+PR_REVIEW_FULL_CHECKOUT=1 run_pr_review
+[ -s "$tmp/tarball-calls" ] || fail "5f: PR_REVIEW_FULL_CHECKOUT=1 must force full tarball"
+ok "5f: PR_REVIEW_FULL_CHECKOUT=1 forces full tarball"
+
+# 5g. Path traversal in changed file name falls back to full tarball safely.
+reset_fake
+printf '../evil.txt\n' > "$tmp/files"
+printf '[{"filename":"../evil.txt","additions":1,"deletions":0}]\n' > "$tmp/files-json"
+printf 'diff --git a/../evil.txt b/../evil.txt\n--- a/../evil.txt\n+++ b/../evil.txt\n@@ -1 +1 @@\n+x\n' > "$tmp/diff-patch"
+run_pr_review
+[ -s "$tmp/tarball-calls" ] || fail "5g: unsafe path must fall back to full tarball"
+ok "5g: unsafe path falls back to full tarball"
+
+# 5h. size:L + prior FAIL + small incr.patch (fix round) MUST NOT use sparse checkout.
+reset_fake
+printf 'src/lib/calc.ts\n' > "$tmp/files"
+printf '[{"filename":"src/lib/calc.ts","additions":4,"deletions":2}]\n' > "$tmp/files-json"
+jq -nc --arg h "$h_prev" '[{user:{login:"reviewer"},created_at:"2026-12-20T00:00:00Z",updated_at:"2026-12-20T00:00:00Z",body:("Review: FAIL head=" + $h + " model=sonnet\nClass: mechanical agent=claude\nedge case missed")}]' > "$tmp/issue-comments.json"
+printf 'diff --git a/src/lib/calc.ts b/src/lib/calc.ts\n--- a/src/lib/calc.ts\n+++ b/src/lib/calc.ts\n@@ -1,2 +1,4 @@\n+if (!input) return 0;\n export const x = 1;\n' > "$tmp/incr-patch"
+FAKE_LABELS_JSON='[{"name":"size:L"}]' run_pr_review
+grep -q -- '--role reviewer_strong' "$tmp/gate-log" || fail "5h: size:L fix round must stay reviewer_strong, got: $(cat "$tmp/gate-log")"
+[ -s "$tmp/tarball-calls" ] || fail "5h: size:L fix round with small incr.patch must use full tarball"
+[ ! -e "$tmp/content-calls" ] || fail "5h: size:L fix round must skip sparse contents fetch"
+grep -q 'head/ is a sparse checkout' "$tmp/seen-prompt" && fail "5h: full tarball fix round must not say head/ is sparse"
+ok "5h: size:L fix round with small incr.patch uses full tarball and keeps reviewer_strong"
+
+# 5i. Non-Strong fix round with 6 files: sparse when whole diff <100 lines, full tarball when whole diff >=100 lines.
+reset_fake
+printf 'a.ts\nb.ts\nc.ts\nd.ts\ne.ts\nf.ts\n' > "$tmp/files"
+printf '[{"filename":"a.ts","additions":1,"deletions":0},{"filename":"b.ts","additions":1,"deletions":0},{"filename":"c.ts","additions":1,"deletions":0},{"filename":"d.ts","additions":1,"deletions":0},{"filename":"e.ts","additions":1,"deletions":0},{"filename":"f.ts","additions":1,"deletions":0}]\n' > "$tmp/files-json"
+jq -nc --arg h "$h_prev" '[{user:{login:"reviewer"},created_at:"2026-12-20T00:00:00Z",updated_at:"2026-12-20T00:00:00Z",body:("Review: FAIL head=" + $h + " model=sonnet\nClass: mechanical agent=claude\ntypo")}]' > "$tmp/issue-comments.json"
+printf 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1,2 @@\n+export const a = 1;\n' > "$tmp/incr-patch"
+run_pr_review
+[ ! -e "$tmp/tarball-calls" ] || fail "5i: small non-Strong fix round (6 files, <100 whole-diff lines) may use sparse checkout"
+grep -q 'head/ is a sparse checkout of changed files only' "$tmp/seen-prompt" || fail "5i: sparse fix round must include sparse checkout note"
+
+reset_fake
+printf 'a.ts\nb.ts\nc.ts\nd.ts\ne.ts\nf.ts\n' > "$tmp/files"
+printf '[{"filename":"a.ts","additions":100,"deletions":0},{"filename":"b.ts","additions":1,"deletions":0},{"filename":"c.ts","additions":1,"deletions":0},{"filename":"d.ts","additions":1,"deletions":0},{"filename":"e.ts","additions":1,"deletions":0},{"filename":"f.ts","additions":1,"deletions":0}]\n' > "$tmp/files-json"
+jq -nc --arg h "$h_prev" '[{user:{login:"reviewer"},created_at:"2026-12-20T00:00:00Z",updated_at:"2026-12-20T00:00:00Z",body:("Review: FAIL head=" + $h + " model=sonnet\nClass: mechanical agent=claude\ntypo")}]' > "$tmp/issue-comments.json"
+printf 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1,2 @@\n+export const a = 1;\n' > "$tmp/incr-patch"
+run_pr_review
+[ -s "$tmp/tarball-calls" ] || fail "5i: fix round with >=100 whole-diff lines must use full tarball"
+[ ! -e "$tmp/content-calls" ] || fail "5i: fix round with >=100 whole-diff lines must skip sparse contents fetch"
+grep -q 'head/ is a sparse checkout' "$tmp/seen-prompt" && fail "5i: full tarball fix round must not say head/ is sparse"
+ok "5i: fix round allows sparse only when whole diff <100 lines"
+
+# 5j. Sparse contents API URL-encodes '#' and '?' in changed file paths.
+reset_fake
+printf 'src/lib/a#b.ts\n' > "$tmp/files"
+printf '[{"filename":"src/lib/a#b.ts","additions":1,"deletions":0}]\n' > "$tmp/files-json"
+printf 'diff --git a/src/lib/a#b.ts b/src/lib/a#b.ts\n--- a/src/lib/a#b.ts\n+++ b/src/lib/a#b.ts\n@@ -1 +1 @@\n+x\n' > "$tmp/diff-patch"
+run_pr_review
+grep -q 'contents/src/lib/a%23b.ts?ref=' "$tmp/content-calls" || fail "5j: expected URL-encoded # (%23) in contents API call, got: $(cat "$tmp/content-calls")"
+ok "5j: sparse contents API URL-encodes special path characters"
+
+echo "pr-review-opt tests passed ($pass checks)"
