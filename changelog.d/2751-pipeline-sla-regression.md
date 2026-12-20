@@ -1,0 +1,1 @@
+- Add `script/check-pipeline-regression.sh` (wired into `.agents/head-checks.conf`), `script/check-pipeline-sla.py`, tests, and `docs/agents/pipeline-sla.md` for self-regression testing and live SLA monitoring across configured repos (#2751).

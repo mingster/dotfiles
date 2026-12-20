@@ -1,0 +1,671 @@
+"""Unit tests for script/check-pipeline-sla.py (#2751)."""
+from __future__ import annotations
+
+import datetime as dt
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "script" / "check-pipeline-sla.py"
+
+
+def _load_module():
+    spec = importlib.util.spec_from_file_location("check_pipeline_sla", SCRIPT)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {SCRIPT}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _ts(minutes_ago: float, now: dt.datetime) -> str:
+    return (now - dt.timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _pr(
+    number: int,
+    *,
+    head: str = "a" * 40,
+    labels: list[str] | None = None,
+    body: str = "Closes #1\nBuilder: agent=claude model=claude-opus-5-5-high\n",
+    created_at: str = "2026-12-20T09:00:00Z",
+    updated_at: str = "2026-12-20T09:50:00Z",
+    merged_at: str | None = None,
+    state: str = "OPEN",
+    is_draft: bool = False,
+    comments: list[dict] | None = None,
+    repo: str = "owner/app",
+) -> dict:
+    return {
+        "repo": repo,
+        "number": number,
+        "title": f"PR #{number}",
+        "state": state,
+        "isDraft": is_draft,
+        "headRefOid": head,
+        "labels": [{"name": name} for name in (labels or [])],
+        "body": body,
+        "createdAt": created_at,
+        "updatedAt": updated_at,
+        "mergedAt": merged_at,
+        "comments": comments or [],
+    }
+
+
+def _comment(body: str, created_at: str, *, edited: bool = False, minimized: bool = False) -> dict:
+    return {
+        "body": body,
+        "createdAt": created_at,
+        "includesCreatedEdit": edited,
+        "isMinimized": minimized,
+    }
+
+
+class TestPipelineSla(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = _load_module()
+        cls.now = dt.datetime(2026, 12, 20, 10, 0, 0, tzinfo=dt.timezone.utc)
+
+    def _healthy_snapshot(self) -> dict:
+        head = "1" * 40
+        pr = _pr(
+            10,
+            head=head,
+            labels=["size:S"],
+            created_at=_ts(20, self.now),
+            updated_at=_ts(5, self.now),
+            comments=[
+                _comment(f"Checks: PASS head={head}", _ts(10, self.now)),
+                _comment(f"Review: PASS head={head} model=grok-4.7", _ts(5, self.now)),
+            ],
+        )
+        return {
+            "repos": ["owner/app"],
+            "open_prs": [pr],
+            "merged_prs": [
+                _pr(
+                    9,
+                    head="2" * 40,
+                    labels=["size:M"],
+                    state="MERGED",
+                    created_at=_ts(120, self.now),
+                    updated_at=_ts(90, self.now),
+                    merged_at=_ts(90, self.now),
+                    comments=[
+                        _comment("Checks: PASS head=" + "2" * 40, _ts(100, self.now)),
+                        _comment("Review: PASS head=" + "2" * 40 + " model=grok-4.7", _ts(94, self.now)),
+                    ],
+                )
+            ],
+            "parked_rework": [],
+            "backlog": {
+                "supply": 14,
+                "floor": 12,
+                "merged_tickets": ["owner/app: docs/intent/foo/tickets.md"],
+            },
+        }
+
+    def test_repo_roots_discovery_dict_list_and_string(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo_a = pathlib.Path(td) / "a"
+            repo_a.mkdir()
+            subprocess.run(["git", "-C", str(repo_a), "init", "-q"], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo_a), "remote", "add", "origin", "git@github.com:owner/from-origin.git"],
+                check=True,
+            )
+            cfg = {
+                "repo_roots": [str(repo_a)],
+                "issue_scan": {"repo_roots": {"owner/scan": "/tmp/scan"}},
+                "babysit": {"repo_roots": str(repo_a)},
+            }
+            repos, mapping = self.mod.discover_repos(cfg)
+            self.assertIn("owner/from-origin", repos)
+            self.assertIn("owner/scan", repos)
+            self.assertEqual(mapping["owner/scan"], "/tmp/scan")
+
+    def test_all_slos_pass_when_healthy(self):
+        report = self.mod.evaluate_slos(self._healthy_snapshot(), now=self.now)
+        self.assertTrue(report["ok"])
+        self.assertEqual(len(report["slos"]), 4)
+        for slo in report["slos"]:
+            self.assertEqual(slo["status"], "PASS", slo)
+
+    def test_cycle_time_breaches_size_s_and_size_m(self):
+        snap = self._healthy_snapshot()
+        snap["open_prs"] = [
+            _pr(
+                11,
+                labels=["size:S"],
+                created_at=_ts(40, self.now),
+                updated_at=_ts(26, self.now),
+            ),
+            _pr(
+                12,
+                labels=["size:M"],
+                created_at=_ts(60, self.now),
+                updated_at=_ts(46, self.now),
+            ),
+            # Draft should be ignored even when old.
+            _pr(
+                13,
+                labels=["size:S"],
+                is_draft=True,
+                created_at=_ts(99, self.now),
+                updated_at=_ts(99, self.now),
+            ),
+        ]
+        report = self.mod.evaluate_slos(snap, now=self.now)
+        self.assertFalse(report["ok"])
+        cycle = {s["id"]: s for s in report["slos"]}["pr_cycle_time"]
+        self.assertEqual(cycle["status"], "BREACH")
+        numbers = {item["pr"] for item in cycle["breaches"]}
+        self.assertEqual(numbers, {11, 12})
+
+    def test_cycle_time_uses_latest_receipt_as_progress(self):
+        snap = self._healthy_snapshot()
+        head = "3" * 40
+        snap["open_prs"] = [
+            _pr(
+                14,
+                head=head,
+                labels=["size:S"],
+                created_at=_ts(40, self.now),
+                updated_at=_ts(40, self.now),
+                comments=[_comment(f"Checks: PASS head={head}", _ts(10, self.now))],
+            )
+        ]
+        report = self.mod.evaluate_slos(snap, now=self.now)
+        cycle = {s["id"]: s for s in report["slos"]}["pr_cycle_time"]
+        self.assertEqual(cycle["status"], "PASS")
+
+    def test_cold_review_duration_breach_waiting_and_completed(self):
+        snap = self._healthy_snapshot()
+        head_a = "4" * 40
+        head_b = "5" * 40
+        snap["open_prs"] = [
+            _pr(
+                20,
+                head=head_a,
+                labels=["size:S"],
+                updated_at=_ts(5, self.now),
+                comments=[_comment(f"Checks: PASS head={head_a}", _ts(15, self.now))],
+            ),
+            _pr(
+                21,
+                head=head_b,
+                labels=["size:S"],
+                updated_at=_ts(5, self.now),
+                comments=[
+                    _comment(f"Checks: PASS head={head_b}", _ts(25, self.now)),
+                    _comment(f"Review: PASS head={head_b} model=grok-4.7", _ts(10, self.now)),
+                ],
+            ),
+        ]
+        report = self.mod.evaluate_slos(snap, now=self.now, review_sla_minutes=10)
+        cold = {s["id"]: s for s in report["slos"]}["cold_review"]
+        self.assertEqual(cold["status"], "BREACH")
+        self.assertEqual(len(cold["breaches"]), 2)
+
+    def test_duplicate_same_family_review_and_self_family_detection(self):
+        snap = self._healthy_snapshot()
+        head_a = "6" * 40
+        head_b = "7" * 40
+        snap["open_prs"] = [
+            # Duplicate same-family reviews on the same head.
+            _pr(
+                22,
+                head=head_a,
+                labels=["size:S"],
+                updated_at=_ts(2, self.now),
+                body="Closes #22\nBuilder: agent=claude model=claude-sonnet-5-5\n",
+                comments=[
+                    _comment(f"Checks: PASS head={head_a}", _ts(8, self.now)),
+                    _comment(f"Review: FAIL head={head_a} model=grok-4.7", _ts(6, self.now)),
+                    _comment(f"Review: PASS head={head_a} model=grok-4.7", _ts(3, self.now)),
+                ],
+            ),
+            # Same-family as builder without fallback tag.
+            _pr(
+                23,
+                head=head_b,
+                labels=["size:S"],
+                updated_at=_ts(2, self.now),
+                body="Closes #23\nBuilder: agent=claude model=claude-sonnet-5-5\n",
+                comments=[
+                    _comment(f"Checks: PASS head={head_b}", _ts(6, self.now)),
+                    _comment(f"Review: PASS head={head_b} model=claude-opus-5-5-high", _ts(2, self.now)),
+                ],
+            ),
+        ]
+        report = self.mod.evaluate_slos(snap, now=self.now)
+        cold = {s["id"]: s for s in report["slos"]}["cold_review"]
+        self.assertEqual(cold["status"], "BREACH")
+        kinds = {b["kind"] for b in cold["breaches"]}
+        self.assertIn("duplicate_same_family", kinds)
+        self.assertIn("same_family_as_builder", kinds)
+
+    def test_body_gate_bounce_and_parked_rework_breach(self):
+        snap = self._healthy_snapshot()
+        head = "8" * 40
+        snap["open_prs"][0]["comments"].append(
+            _comment(f"PR body gate: FAIL head={head}\nmissing Self-check", _ts(12, self.now))
+        )
+        snap["parked_rework"] = [
+            {"key": "rework:owner/app#10", "reason": "stalled rework", "parked_at": _ts(5, self.now)}
+        ]
+        report = self.mod.evaluate_slos(snap, now=self.now)
+        gate = {s["id"]: s for s in report["slos"]}["body_gate_and_parked"]
+        self.assertEqual(gate["status"], "BREACH")
+        self.assertGreater(gate["metrics"]["body_gate_bounce_rate"], 0.0)
+        self.assertEqual(gate["metrics"]["parked_rework_count"], 1)
+
+    def test_backlog_floor_only_breaches_when_merged_tickets_exist(self):
+        snap = self._healthy_snapshot()
+        snap["backlog"] = {"supply": 5, "floor": 12, "merged_tickets": []}
+        report_no_tickets = self.mod.evaluate_slos(snap, now=self.now)
+        floor_no_tickets = {s["id"]: s for s in report_no_tickets["slos"]}["backlog_floor"]
+        self.assertEqual(floor_no_tickets["status"], "PASS")
+
+        snap["backlog"]["merged_tickets"] = ["owner/app: docs/intent/x/tickets.md"]
+        report_with_tickets = self.mod.evaluate_slos(snap, now=self.now)
+        floor_with_tickets = {s["id"]: s for s in report_with_tickets["slos"]}["backlog_floor"]
+        self.assertEqual(floor_with_tickets["status"], "BREACH")
+
+    def test_weekly_rolling_median_excludes_old_prs(self):
+        snap = self._healthy_snapshot()
+        old_head = "9" * 40
+        h1, h2, h3 = "a" * 40, "b" * 40, "c" * 40
+        snap["merged_prs"] = [
+            _pr(
+                1,
+                head=h1,
+                labels=["size:S"],
+                state="MERGED",
+                created_at=_ts(60, self.now),
+                merged_at=_ts(40, self.now),  # 20m
+                comments=[
+                    _comment(f"Checks: PASS head={h1}", _ts(46, self.now)),
+                    _comment(f"Review: PASS head={h1} model=grok-4.7", _ts(42, self.now)),  # 4m
+                ],
+            ),
+            _pr(
+                2,
+                head=h2,
+                labels=["size:S"],
+                state="MERGED",
+                created_at=_ts(120, self.now),
+                merged_at=_ts(90, self.now),  # 30m
+                comments=[
+                    _comment(f"Checks: PASS head={h2}", _ts(100, self.now)),
+                    _comment(f"Review: PASS head={h2} model=grok-4.7", _ts(92, self.now)),  # 8m
+                ],
+            ),
+            _pr(
+                3,
+                head=h3,
+                labels=["size:S"],
+                state="MERGED",
+                created_at=_ts(200, self.now),
+                merged_at=_ts(190, self.now),  # 10m
+                comments=[
+                    _comment(f"Checks: PASS head={h3}", _ts(196, self.now)),
+                    _comment(f"Review: PASS head={h3} model=grok-4.7", _ts(194, self.now)),  # 2m
+                ],
+            ),
+            # 10 days old, must be excluded from 7-day window.
+            _pr(
+                4,
+                head=old_head,
+                labels=["size:S"],
+                state="MERGED",
+                created_at=_ts(15000, self.now),
+                merged_at=_ts(14400, self.now),  # 600m
+                comments=[],
+            ),
+        ]
+        weekly = self.mod.build_weekly_report(snap, now=self.now)
+        self.assertEqual(weekly["sample_size"], 3)
+        self.assertAlmostEqual(weekly["medians"]["cycle_minutes_size_s"], 20.0)
+        self.assertAlmostEqual(weekly["medians"]["cold_review_minutes"], 4.0)
+
+    def test_file_regressions_streak_and_idempotent_dedupe(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_path = pathlib.Path(td) / "sla-state.json"
+            created: list[list[str]] = []
+            open_issues: list[dict] = []
+
+            def fake_run(cmd, **kwargs):
+                if cmd[:3] == ["gh", "issue", "list"]:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(open_issues), "")
+                if cmd[:3] == ["gh", "issue", "create"]:
+                    created.append(list(cmd))
+                    title = cmd[cmd.index("--title") + 1]
+                    num = 900 + len(created)
+                    open_issues.append({"number": num, "title": title})
+                    return subprocess.CompletedProcess(cmd, 0, f"https://github.com/mingster/dotfiles/issues/{num}\n", "")
+                raise AssertionError(f"unexpected cmd: {cmd}")
+
+            snap = self._healthy_snapshot()
+            snap["backlog"] = {
+                "supply": 3,
+                "floor": 12,
+                "merged_tickets": ["owner/app: docs/intent/x/tickets.md"],
+            }
+            breach_report = self.mod.evaluate_slos(snap, now=self.now)
+
+            # Pass 1: streak hits 1 (< threshold 2), nothing filed.
+            actions1 = self.mod.file_regressions(
+                breach_report,
+                issue_repo="mingster/dotfiles",
+                state_path=str(state_path),
+                repeat_threshold=2,
+                run=fake_run,
+            )
+            self.assertEqual(len(created), 0)
+            self.assertEqual(actions1[0]["action"], "streak_incremented")
+
+            # Healthy pass resets streak back to 0.
+            healthy_report = self.mod.evaluate_slos(self._healthy_snapshot(), now=self.now)
+            self.mod.file_regressions(
+                healthy_report,
+                issue_repo="mingster/dotfiles",
+                state_path=str(state_path),
+                repeat_threshold=2,
+                run=fake_run,
+            )
+
+            # Breach again: streak 1, still nothing filed.
+            self.mod.file_regressions(
+                breach_report,
+                issue_repo="mingster/dotfiles",
+                state_path=str(state_path),
+                repeat_threshold=2,
+                run=fake_run,
+            )
+            self.assertEqual(len(created), 0)
+
+            # Consecutive breach 2: files exactly one P1 issue.
+            actions_file = self.mod.file_regressions(
+                breach_report,
+                issue_repo="mingster/dotfiles",
+                state_path=str(state_path),
+                repeat_threshold=2,
+                run=fake_run,
+            )
+            self.assertEqual(len(created), 1)
+            self.assertEqual(actions_file[0]["action"], "filed")
+            self.assertIn("P1", created[0])
+
+            # Consecutive breach 3: deduplicates against open issue, no spam.
+            actions_dedupe = self.mod.file_regressions(
+                breach_report,
+                issue_repo="mingster/dotfiles",
+                state_path=str(state_path),
+                repeat_threshold=2,
+                run=fake_run,
+            )
+            self.assertEqual(len(created), 1)
+            self.assertEqual(actions_dedupe[0]["action"], "deduplicated")
+            self.assertEqual(actions_dedupe[0]["issue"], 901)
+
+    def test_file_regressions_dry_run_never_calls_create(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_path = pathlib.Path(td) / "sla-state.json"
+            state_path.write_text(json.dumps({"streaks": {"backlog_floor": 1}}), encoding="utf-8")
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+            snap = self._healthy_snapshot()
+            snap["backlog"] = {
+                "supply": 1,
+                "floor": 12,
+                "merged_tickets": ["owner/app: docs/intent/x/tickets.md"],
+            }
+            report = self.mod.evaluate_slos(snap, now=self.now)
+            actions = self.mod.file_regressions(
+                report,
+                issue_repo="mingster/dotfiles",
+                state_path=str(state_path),
+                repeat_threshold=2,
+                dry_run=True,
+                run=fake_run,
+            )
+            self.assertEqual(actions[0]["action"], "would_file")
+            self.assertFalse(any(c[:3] == ["gh", "issue", "create"] for c in calls))
+
+    def test_cli_check_outputs_human_and_json_and_exits_nonzero(self):
+        with tempfile.TemporaryDirectory() as td:
+            snap_path = pathlib.Path(td) / "snapshot.json"
+            snap = self._healthy_snapshot()
+            snap["backlog"]["supply"] = 2
+            snap_path.write_text(json.dumps(snap), encoding="utf-8")
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = self.mod.main([
+                    "--check",
+                    "--snapshot", str(snap_path),
+                    "--now", "2026-12-20T10:00:00Z",
+                ])
+            out = buf.getvalue()
+            self.assertEqual(rc, 1)
+            self.assertIn("Pipeline SLA", out)
+            self.assertIn('"ok": false', out)
+
+            buf_ok = io.StringIO()
+            snap_path.write_text(json.dumps(self._healthy_snapshot()), encoding="utf-8")
+            with redirect_stdout(buf_ok):
+                rc_ok = self.mod.main([
+                    "--check",
+                    "--json",
+                    "--snapshot", str(snap_path),
+                    "--now", "2026-12-20T10:00:00Z",
+                ])
+            self.assertEqual(rc_ok, 0)
+            parsed = json.loads(buf_ok.getvalue())
+            self.assertTrue(parsed["ok"])
+
+    def test_extract_parked_rework_ignores_non_rework_and_expired(self):
+        state = {
+            "parked": {
+                "rework:owner/app#5": {"reason": "rework failed", "parked_at": "2026-12-20T09:55:00Z"},
+                "startup:owner/app#6": {"reason": "usage ceiling", "parked_at": "2026-12-20T09:55:00Z"},
+                "rework:owner/app#7": {
+                    "reason": "old rework",
+                    "parked_at": "2026-12-19T00:00:00Z",
+                    "until": "2026-12-19T01:00:00Z",
+                },
+            }
+        }
+        items = self.mod.extract_parked_rework(state, now=self.now)
+        self.assertEqual([i["key"] for i in items], ["rework:owner/app#5"])
+
+    def test_pr_size_reads_closing_issue_labels_and_defaults_to_m(self):
+        snap = self._healthy_snapshot()
+        snap["open_prs"] = [
+            # No size label on PR, closing issue is size:S -> breaches at 26m.
+            {
+                **_pr(30, labels=[], created_at=_ts(40, self.now), updated_at=_ts(26, self.now)),
+                "closing_issue_labels": {"30": ["size:S"]},
+            },
+            # Unlabeled PR with no closing issues defaults to M -> breaches at 46m.
+            _pr(31, labels=[], created_at=_ts(60, self.now), updated_at=_ts(46, self.now)),
+            # Multiple closing issues: largest wins (L overrides S) -> not in S/M breach list.
+            {
+                **_pr(32, labels=[], created_at=_ts(120, self.now), updated_at=_ts(120, self.now)),
+                "closing_issue_labels": {"32": ["size:S"], "33": ["size:L"]},
+            },
+        ]
+        report = self.mod.evaluate_slos(snap, now=self.now)
+        cycle = {s["id"]: s for s in report["slos"]}["pr_cycle_time"]
+        self.assertEqual(cycle["status"], "BREACH")
+        self.assertEqual({b["pr"]: b["size"] for b in cycle["breaches"]}, {30: "S", 31: "M"})
+
+    def test_collect_snapshot_fetches_closing_issue_labels(self):
+        def fake_run(cmd, **kwargs):
+            if cmd[:3] == ["gh", "pr", "list"] and "open" in cmd:
+                rows = [
+                    {
+                        **_pr(40, labels=[], body="Closes #101, #102\n"),
+                        "headRefName": "user/issue-101",
+                        "repo": "owner/app",
+                    }
+                ]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
+            if cmd[:3] == ["gh", "pr", "list"] and "merged" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            if cmd[:3] == ["gh", "issue", "list"]:
+                rows = [{"number": 101, "title": "Issue 101", "labels": [{"name": "ready-for-agent"}, {"name": "size:S"}], "assignees": []}]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
+            if cmd[:3] == ["gh", "issue", "view"] and cmd[3] == "102":
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"labels": [{"name": "size:M"}]}), "")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        snap = self.mod.collect_snapshot(["owner/app"], {}, now=self.now, run=fake_run)
+        self.assertEqual(snap["open_prs"][0]["closing_issue_labels"], {"101": ["ready-for-agent", "size:S"], "102": ["size:M"]})
+        self.assertEqual(snap["backlog"]["supply"], 0)
+
+    def test_regression_issue_body_passes_brief_lint(self):
+        brief_lint = ROOT / "script" / "brief-lint.sh"
+        with tempfile.TemporaryDirectory() as td:
+            for slo_id, severity in self.mod.SLO_SEVERITY.items():
+                slo = {"id": slo_id, "metrics": {"breach_count": 2}, "breaches": [{"kind": "test"}]}
+                body = self.mod._regression_issue_body(slo, streak=2, checked_at="2026-12-20T10:00:00Z")
+                body_path = pathlib.Path(td) / f"{slo_id}.md"
+                body_path.write_text(body, encoding="utf-8")
+                labels = f"{severity},ready-for-agent,role:ops,size:S"
+                proc = subprocess.run(
+                    ["bash", str(brief_lint), "--issue-body", "--labels", labels, str(body_path), str(ROOT)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"brief-lint failed for {slo_id}: stdout={proc.stdout} stderr={proc.stderr}",
+                )
+
+    def test_default_fleet_state_path_prefers_env_and_agent_team_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = pathlib.Path(td) / "home"
+            agent_team_state = fake_home / ".local" / "state" / "agent-team" / "fleet-watch.state.json"
+            agent_team_state.parent.mkdir(parents=True)
+            agent_team_state.write_text("{}", encoding="utf-8")
+            env_state = pathlib.Path(td) / "custom.state.json"
+
+            old_home = os.environ.get("HOME")
+            old_state = os.environ.get("FLEET_WATCH_STATE")
+            try:
+                os.environ["HOME"] = str(fake_home)
+                os.environ.pop("FLEET_WATCH_STATE", None)
+                self.assertEqual(self.mod.default_fleet_state_path(), str(agent_team_state))
+
+                os.environ["FLEET_WATCH_STATE"] = str(env_state)
+                self.assertEqual(self.mod.default_fleet_state_path(), str(env_state))
+            finally:
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
+                if old_state is None:
+                    os.environ.pop("FLEET_WATCH_STATE", None)
+                else:
+                    os.environ["FLEET_WATCH_STATE"] = old_state
+
+    def test_cold_review_checks_rerun_after_review_no_false_breach(self):
+        snap = self._healthy_snapshot()
+        head_a = "d" * 40
+        head_b = "e" * 40
+        snap["open_prs"] = [
+            # Checks PASS at T=16m ago, Review PASS at T=14m ago (2m), rerun Checks PASS at T=11m ago.
+            _pr(
+                50,
+                head=head_a,
+                labels=["size:S"],
+                updated_at=_ts(5, self.now),
+                comments=[
+                    _comment(f"Checks: PASS head={head_a}", _ts(16, self.now)),
+                    _comment(f"Review: PASS head={head_a} model=grok-4.7", _ts(14, self.now)),
+                    _comment(f"Checks: PASS head={head_a}", _ts(11, self.now)),
+                ],
+            ),
+            # Review PASS before Checks PASS must not trigger waiting_for_review.
+            _pr(
+                51,
+                head=head_b,
+                labels=["size:S"],
+                updated_at=_ts(5, self.now),
+                comments=[
+                    _comment(f"Review: PASS head={head_b} model=grok-4.7", _ts(20, self.now)),
+                    _comment(f"Checks: PASS head={head_b}", _ts(15, self.now)),
+                ],
+            ),
+        ]
+        report = self.mod.evaluate_slos(snap, now=self.now, review_sla_minutes=10)
+        cold = {s["id"]: s for s in report["slos"]}["cold_review"]
+        self.assertEqual(cold["status"], "PASS", cold)
+        self.assertEqual(cold["metrics"]["max_duration_minutes"], 2.0)
+
+        snap["merged_prs"] = [
+            {**snap["open_prs"][0], "state": "MERGED", "mergedAt": _ts(1, self.now)},
+        ]
+        weekly = self.mod.build_weekly_report(snap, now=self.now)
+        self.assertEqual(weekly["medians"]["cold_review_minutes"], 2.0)
+
+    def test_file_regressions_persists_streaks_on_later_gh_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_path = pathlib.Path(td) / "sla-state.json"
+
+            def failing_run(cmd, **kwargs):
+                raise subprocess.TimeoutExpired(cmd, 30)
+
+            snap = self._healthy_snapshot()
+            snap["open_prs"][0]["comments"].append(
+                _comment("PR body gate: FAIL head=" + "1" * 40, _ts(5, self.now))
+            )
+            snap["backlog"] = {
+                "supply": 1,
+                "floor": 12,
+                "merged_tickets": ["owner/app: docs/intent/x/tickets.md"],
+            }
+            report = self.mod.evaluate_slos(snap, now=self.now)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.mod.file_regressions(
+                    report,
+                    issue_repo="mingster/dotfiles",
+                    state_path=str(state_path),
+                    repeat_threshold=1,
+                    run=failing_run,
+                )
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["streaks"]["body_gate_and_parked"], 1)
+
+    def test_cli_handles_subprocess_timeout_with_exit_2(self):
+        from unittest.mock import patch
+
+        with patch.object(
+            self.mod,
+            "collect_snapshot",
+            side_effect=subprocess.TimeoutExpired(["gh", "pr", "list"], 60),
+        ):
+            rc = self.mod.main(["--check", "--repo", "owner/app"])
+        self.assertEqual(rc, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
