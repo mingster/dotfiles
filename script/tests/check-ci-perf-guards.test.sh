@@ -2,6 +2,7 @@
 # Self-regression guard for CI performance optimizations (#2757).
 # Checks all 4 CI speed invariants and runs negative mutation tests to prove every guard catches regressions.
 set -euo pipefail
+unset SELECT_SCRIPT_TESTS_SHARD
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)

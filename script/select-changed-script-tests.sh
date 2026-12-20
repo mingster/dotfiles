@@ -417,6 +417,8 @@ if [ -n "${SELECT_SCRIPT_TESTS_SHARD:-}" ]; then
     exit 2
   fi
 fi
+# A test that runs this selector must not inherit the caller's shard filter.
+unset SELECT_SCRIPT_TESTS_SHARD
 
 run_list=()
 while IFS= read -r test_path || [ -n "$test_path" ]; do

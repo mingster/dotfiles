@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Acceptance cases 1 to 3 for issue script test checks on hosted runners.
 set -euo pipefail
+unset SELECT_SCRIPT_TESTS_SHARD
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 tmp=$(mktemp -d)
