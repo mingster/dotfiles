@@ -1,0 +1,1 @@
+Add `team-audit-daily` (06:30 local time, `keep:1`, running `team-audit.sh --check --auto-file`) and switch `team-audit-weekly` (Monday 07:00 local time, running `team-audit.sh --report`) to `keep:1` on the coordinator host, with clean one-line summaries and structured digest lines in both precheck wrappers (#2762).

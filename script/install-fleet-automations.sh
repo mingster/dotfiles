@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install Orca automations: fleet-watch (5 min), wrap-up-daily (worktree and disk cleanup, twice a day at 10:00 and 22:00),
-# board-sweep (hourly), sync drift (daily), team-audit-weekly and weekly-update (Monday). wrap-up-daily is enabled on every Orca host;
+# board-sweep (hourly), sync drift (daily), team-audit-daily (06:30), team-audit-weekly (Monday 07:00) and weekly-update (Monday). wrap-up-daily is enabled on every Orca host;
 # the rest are enabled only on the coordinator in agent-state/coordinator.conf. The old 10 minute wrap-up-scheduled
 # round is no longer installed, and --install removes it from a host that still has it (owner decision 2026-11-23, #1533).
 # On Linux with no Orca it also manages the dotfiles-weekly-cache-clean and dotfiles-linux-daily-disk-round systemd user timers.
@@ -213,8 +213,10 @@ WRAP_UP_ISSUE_REPO=${WRAP_UP_ISSUE_REPO:-mingster/agent-state}
 WRAP_UP_DAILY_LOG=${WRAP_UP_DAILY_LOG:-$HOME/.orca/logs/wrap-up-daily.log}
 WRAP_UP_DAILY_PRECHECK_TIMEOUT=${WRAP_UP_DAILY_PRECHECK_TIMEOUT:-600}  # Orca caps a precheck at 600 s
 SYNC_DRIFT_LOG=${SYNC_DRIFT_LOG:-$HOME/.local/state/agent-team/sync-team-skills-drift.log}
+TEAM_AUDIT_DAILY_LOG=${TEAM_AUDIT_DAILY_LOG:-$HOME/.local/state/agent-team/team-audit-daily.log}
 TEAM_AUDIT_WEEKLY_LOG=${TEAM_AUDIT_WEEKLY_LOG:-$HOME/.local/state/agent-team/team-audit-weekly.log}
 SYNC_DRIFT_PRECHECK_TIMEOUT=${SYNC_DRIFT_PRECHECK_TIMEOUT:-300}
+TEAM_AUDIT_DAILY_PRECHECK_TIMEOUT=${TEAM_AUDIT_DAILY_PRECHECK_TIMEOUT:-600}
 TEAM_AUDIT_WEEKLY_PRECHECK_TIMEOUT=${TEAM_AUDIT_WEEKLY_PRECHECK_TIMEOUT:-600}
 WEEKLY_UPDATE_LOG=${WEEKLY_UPDATE_LOG:-$HOME/.local/state/agent-team/weekly-update.log}
 WEEKLY_UPDATE_PRECHECK_TIMEOUT=${WEEKLY_UPDATE_PRECHECK_TIMEOUT:-600}  # Orca caps a precheck at 600 s
@@ -225,7 +227,7 @@ BOARD_SWEEP_PRECHECK_TIMEOUT=${BOARD_SWEEP_PRECHECK_TIMEOUT:-600}  # above the t
 STAGING_DAILY_LOG=${STAGING_DAILY_LOG:-$HOME/.local/state/agent-team/staging-daily.log}
 STAGING_DAILY_PRECHECK_TIMEOUT=${STAGING_DAILY_PRECHECK_TIMEOUT:-300}
 FLEET_STAGING_DAILY_TIMEZONE=${FLEET_STAGING_DAILY_TIMEZONE:-Asia/Taipei}
-FLEET_AUTOMATION_NAMES='fleet-watch wrap-up-daily board-sweep sync-team-skills-drift team-audit-weekly weekly-update fleet-toolchain daily-program-1900'
+FLEET_AUTOMATION_NAMES='fleet-watch wrap-up-daily board-sweep sync-team-skills-drift team-audit-daily team-audit-weekly weekly-update fleet-toolchain daily-program-1900'
 
 precheck_path() {
   automation_tool_path
@@ -309,6 +311,11 @@ board_sweep_precheck() {
 sync_drift_precheck() {
   automation_wrap sync-team-skills-drift "$SYNC_DRIFT_LOG" \
     env "DOTFILES=$DOTFILES_DIR" "SYNC_DRIFT_LOG=$SYNC_DRIFT_LOG" bash "$DOTFILES_DIR/script/automation-precheck-sync-drift.sh"
+}
+
+team_audit_daily_precheck() {
+  automation_wrap team-audit-daily "$TEAM_AUDIT_DAILY_LOG" \
+    env "DOTFILES=$DOTFILES_DIR" "TEAM_AUDIT_DAILY_LOG=$TEAM_AUDIT_DAILY_LOG" bash "$DOTFILES_DIR/script/automation-precheck-team-audit-daily.sh"
 }
 
 team_audit_weekly_precheck() {
@@ -554,9 +561,14 @@ case "$action" in
     automation_by_name wrap-up-scheduled >/dev/null 2>&1 && remove_by_name wrap-up-scheduled
     ensure_automation wrap-up-daily '0 10,22 * * *' "$(wrap_up_daily_precheck)" "$WRAP_UP_DAILY_PRECHECK_TIMEOUT" 1
     ensure_automation board-sweep '20 * * * *' "$(board_sweep_precheck)" "$BOARD_SWEEP_PRECHECK_TIMEOUT" "$enabled"
-    # The owner turns these three on by hand; the installer creates them disabled and keeps the owner's choice after that.
+    # The owner turns sync-team-skills-drift and weekly-update on by hand; the installer creates them disabled and keeps the owner's choice after that.
     ensure_automation sync-team-skills-drift '0 6 * * *' "$(sync_drift_precheck)" "$SYNC_DRIFT_PRECHECK_TIMEOUT" keep
-    ensure_automation team-audit-weekly '0 7 * * 1' "$(team_audit_weekly_precheck)" "$TEAM_AUDIT_WEEKLY_PRECHECK_TIMEOUT" keep
+    # Owner decision 3 (2026-12-20, #2762): coordinator creates team-audit-daily and team-audit-weekly enabled
+    # and keeps the owner's choice after that; any other host creates them disabled.
+    team_audit_enabled=0
+    [ "$enabled" = 1 ] && team_audit_enabled=keep:1
+    ensure_automation team-audit-daily '30 6 * * *' "$(team_audit_daily_precheck)" "$TEAM_AUDIT_DAILY_PRECHECK_TIMEOUT" "$team_audit_enabled"
+    ensure_automation team-audit-weekly '0 7 * * 1' "$(team_audit_weekly_precheck)" "$TEAM_AUDIT_WEEKLY_PRECHECK_TIMEOUT" "$team_audit_enabled"
     ensure_automation weekly-update '0 8 * * 1' "$(weekly_update_precheck)" "$WEEKLY_UPDATE_PRECHECK_TIMEOUT" keep
     ensure_automation fleet-toolchain '0 5 * * *' "$(fleet_toolchain_precheck)" "$FLEET_TOOLCHAIN_PRECHECK_TIMEOUT" "$enabled"
     # Renamed from staging-daily-1900 (#834); drop the old entry when a host still has it.
