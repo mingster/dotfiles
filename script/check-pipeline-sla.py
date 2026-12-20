@@ -1,0 +1,1052 @@
+#!/usr/bin/env python3
+"""Live pipeline SLA watchdog and weekly velocity reporter (#2751).
+
+Reads open and merged PRs, comments, and fleet worker state across configured
+repos (via repo_roots in fleet-watch config) and enforces four hard SLOs:
+  1. PR cycle time (size:S > 25m, size:M > 45m without progress)
+  2. Cold review duration and duplicate same-family review detection
+  3. Body-gate bounce rate (target 0%) and parked rework count (target 0)
+  4. Backlog supply floor (unassigned ready-for-agent < 12 when merged tickets.md exist)
+
+Supports --check (human + JSON report, exit non-zero on breach), --weekly
+(7-day rolling median report), and --file-regressions (idempotently files a
+deduplicated P0/P1 regression issue when an SLO breaches repeatedly).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+CLAIM_LABEL = "status:\u9032\u884c\u4e2d"
+HOLD_LABELS = frozenset((
+    "blocked", "owner", "deferred", "tracking",
+    "needs-triage", "needs-elon", "needs-redesign",
+))
+GITHUB_URL_PREFIXES = (
+    "git@github.com:",
+    "ssh://git@github.com/",
+    "git://github.com/",
+    "https://github.com/",
+    "http://github.com/",
+)
+TICKETS_PATH_RE = re.compile(r"^docs/intent/[^/]+/tickets\.md$")
+BUILDER_LINE_RE = re.compile(r"^Builder:\s*agent=([A-Za-z0-9._-]+)\s+model=([A-Za-z0-9._:-]+)\s*$", re.M)
+MODEL_TAG_RE = re.compile(r"(?:^|\s)model=(\S+)")
+BODY_GATE_FAIL_RE = re.compile(r"^PR body gate:\s*FAIL\b", re.I)
+RECEIPT_HEAD_RE = re.compile(
+    r"^(?P<label>Checks|Review|Verdict):\s*(?P<status>\S+)\s+head=(?P<head>[0-9a-f]{40})(?:\s|$)"
+)
+CLOSING_REF_RE = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)\b:?\s+#(\d+)\b", re.I
+)
+SAME_FAMILY_FALLBACK_RE = re.compile(r"same-family-(?:different-model|fallback)", re.I)
+
+DEFAULT_ISSUE_REPO = "mingster/dotfiles"
+DEFAULT_SIZE_S_MINUTES = 25.0
+DEFAULT_SIZE_M_MINUTES = 45.0
+DEFAULT_REVIEW_SLA_MINUTES = 10.0
+DEFAULT_FLOOR = 12
+DEFAULT_REPEAT_THRESHOLD = 2
+GH_LIMIT = 200
+
+SLO_SEVERITY = {
+    "pr_cycle_time": "P0",
+    "cold_review": "P0",
+    "body_gate_and_parked": "P0",
+    "backlog_floor": "P1",
+}
+SLO_TITLES = {
+    "pr_cycle_time": "pipeline-sla: pr_cycle_time breach",
+    "cold_review": "pipeline-sla: cold_review breach",
+    "body_gate_and_parked": "pipeline-sla: body_gate_and_parked breach",
+    "backlog_floor": "pipeline-sla: backlog_floor breach",
+}
+
+_MODULE_CACHE: dict[str, object | None] = {}
+
+
+def _load_sibling(name: str, filename: str):
+    if name in _MODULE_CACHE:
+        return _MODULE_CACHE[name]
+    path = SCRIPT_DIR / filename
+    if not path.is_file():
+        _MODULE_CACHE[name] = None
+        return None
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    if spec is None or spec.loader is None:
+        _MODULE_CACHE[name] = None
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    _MODULE_CACHE[name] = mod
+    return mod
+
+
+def _parse_ts(value: str | None) -> dt.datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _format_ts(value: dt.datetime) -> str:
+    return value.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _model_family(agent: str | None, model: str | None) -> str | None:
+    ug = _load_sibling("_sla_usage_gate", "usage-gate.py")
+    if ug is not None:
+        if agent and model and hasattr(ug, "model_family"):
+            return ug.model_family(agent, model)
+        if model and hasattr(ug, "family"):
+            return ug.family({"provider": agent or "", "model": model})
+    low_m = (model or "").lower()
+    low_a = (agent or "").lower()
+    if "gemini" in low_m or low_a in ("antigravity", "agy"):
+        return "gemini"
+    if "grok" in low_m or low_a == "grok":
+        return "grok"
+    if low_m.startswith("claude") or low_a == "claude":
+        return "claude"
+    return None
+
+
+def _counted_comments(comments: list[dict] | None) -> list[dict]:
+    rs = _load_sibling("_sla_receipt_state", "receipt-state.py")
+    if rs is not None and hasattr(rs, "counted_receipt_comments"):
+        return rs.counted_receipt_comments(comments or [])
+    return [c for c in (comments or []) if isinstance(c, dict)]
+
+
+def _first_line(body: str | None) -> str:
+    return (body or "").split("\n", 1)[0]
+
+
+def _label_names(obj: dict) -> set[str]:
+    out = set()
+    for item in obj.get("labels") or []:
+        if isinstance(item, dict) and item.get("name"):
+            out.add(str(item["name"]))
+        elif isinstance(item, str) and item:
+            out.add(item)
+    return out
+
+
+def _unique_keep_order(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        item = item.strip()
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def github_repo_from_url(url: str) -> str | None:
+    text = (url or "").strip().rstrip("/")
+    rest = None
+    for prefix in GITHUB_URL_PREFIXES:
+        if text.startswith(prefix):
+            rest = text[len(prefix):]
+            break
+    if rest is None:
+        return None
+    if rest.endswith(".git"):
+        rest = rest[:-4]
+    owner, sep, name = rest.partition("/")
+    if not sep or not owner or not name or "/" in name:
+        return None
+    return f"{owner}/{name}"
+
+
+def github_repo_from_origin(path: str) -> str | None:
+    if not path or not os.path.isdir(path):
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", path, "config", "--get", "remote.origin.url"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return github_repo_from_url(proc.stdout)
+
+
+def iter_repo_root_entries(value):
+    """Yield (explicit_repo_or_none, expanded_path) from dict, list, or string repo_roots."""
+    if isinstance(value, str) and value.strip():
+        yield None, os.path.expanduser(value.strip())
+    elif isinstance(value, list):
+        for item in value:
+            yield from iter_repo_root_entries(item)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            key_repo = key.strip() if isinstance(key, str) and "/" in key else None
+            if isinstance(item, str) and item.strip():
+                yield key_repo, os.path.expanduser(item.strip())
+            else:
+                yield from iter_repo_root_entries(item)
+
+
+def discover_repos(
+    config: dict,
+    cli_repos: list[str] | None = None,
+    cli_roots: list[str] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Return (repo_list, repo_to_path) matching fleet-watch.py and check-backlog-floor.sh."""
+    repos: list[str] = []
+    mapping: dict[str, str] = {}
+
+    def add_root_value(val):
+        for key_repo, path in iter_repo_root_entries(val):
+            repo = key_repo or github_repo_from_origin(path)
+            if not repo:
+                continue
+            if repo not in mapping:
+                mapping[repo] = path
+                repos.append(repo)
+
+    for item in (cli_roots or []):
+        repo_part, sep, path_part = item.partition("=")
+        if sep and repo_part.strip() and path_part.strip():
+            r = repo_part.strip()
+            p = os.path.expanduser(path_part.strip())
+            mapping[r] = p
+            repos.append(r)
+
+    if isinstance(config, dict):
+        add_root_value(config.get("repo_roots"))
+        for section in ("issue_scan", "babysit"):
+            block = config.get(section)
+            if isinstance(block, dict):
+                add_root_value(block.get("repo_roots"))
+        for section in ("issue_scan", "pr_watch"):
+            block = config.get(section)
+            if isinstance(block, dict) and isinstance(block.get("repos"), list):
+                repos.extend(r for r in block["repos"] if isinstance(r, str))
+
+    if cli_repos:
+        repos.extend(cli_repos)
+
+    return _unique_keep_order(repos), mapping
+
+
+def default_config_path() -> str:
+    env_cfg = os.environ.get("FLEET_WATCH_CONFIG", "")
+    if env_cfg:
+        return os.path.expanduser(env_cfg)
+    for candidate in (
+        "~/.claude/state/fleet-watch-elon.json",
+        "~/.config/fleet-watch/config.json",
+    ):
+        path = os.path.expanduser(candidate)
+        if os.path.isfile(path) and os.access(path, os.R_OK):
+            return path
+    return ""
+
+
+def default_fleet_state_path() -> str:
+    for candidate in (
+        "~/.claude/state/fleet-watch-elon.state.json",
+        "~/.local/state/fleet-watch/state.json",
+    ):
+        path = os.path.expanduser(candidate)
+        if os.path.isfile(path) and os.access(path, os.R_OK):
+            return path
+    return ""
+
+
+def load_json_object(path: str, *, required: bool = False) -> dict:
+    if not path:
+        if required:
+            raise ValueError("missing required JSON file path")
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as exc:
+        if required:
+            raise ValueError(f"cannot read JSON {path}: {exc}") from exc
+        return {}
+    if not isinstance(data, dict):
+        if required:
+            raise ValueError(f"JSON {path} must be an object")
+        return {}
+    return data
+
+
+def _merged_tickets_files(path: str) -> list[str]:
+    if not path or not os.path.isdir(path):
+        return []
+    try:
+        proc = subprocess.run(
+            ["git", "-C", path, "ls-tree", "-r", "--name-only", "origin/main", "docs/intent"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    return sorted(line.strip() for line in proc.stdout.splitlines() if TICKETS_PATH_RE.match(line.strip()))
+
+
+def _run_gh_json_list(args: list[str], run=subprocess.run) -> list[dict]:
+    proc = run(args, capture_output=True, text=True, timeout=60, check=False)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"gh failed ({' '.join(args[:4])}): {err}")
+    data = json.loads(proc.stdout or "[]")
+    if not isinstance(data, list):
+        raise RuntimeError(f"expected JSON list from {' '.join(args[:4])}")
+    return [row for row in data if isinstance(row, dict)]
+
+
+def extract_parked_rework(state: dict, now: dt.datetime) -> list[dict]:
+    """Return active parked rework entries from fleet-watch state JSON."""
+    parked = state.get("parked") if isinstance(state, dict) else None
+    if not isinstance(parked, dict):
+        return []
+    active: list[dict] = []
+    for key, entry in parked.items():
+        if not isinstance(entry, dict):
+            continue
+        reason = str(entry.get("reason") or "")
+        if "rework" not in str(key).lower() and "rework" not in reason.lower():
+            continue
+        until = _parse_ts(entry.get("until"))
+        if until is not None and until <= now:
+            continue
+        active.append({
+            "key": str(key),
+            "reason": reason,
+            "parked_at": entry.get("parked_at"),
+        })
+    return active
+
+
+def collect_snapshot(
+    repos: list[str],
+    roots: dict[str, str],
+    *,
+    floor: int = DEFAULT_FLOOR,
+    state_file: str = "",
+    now: dt.datetime | None = None,
+    run=subprocess.run,
+) -> dict:
+    """Gather live PRs, comments, parked rework count, and backlog supply across repos."""
+    now_dt = now or dt.datetime.now(dt.timezone.utc)
+    open_prs: list[dict] = []
+    merged_prs: list[dict] = []
+    merged_tickets: list[str] = []
+    total_ready = 0
+
+    for repo in repos:
+        pr_fields = "number,title,state,isDraft,headRefOid,headRefName,labels,body,createdAt,updatedAt,mergedAt,comments"
+        repo_open = _run_gh_json_list(
+            ["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", str(GH_LIMIT), "--json", pr_fields],
+            run=run,
+        )
+        for pr in repo_open:
+            pr.setdefault("repo", repo)
+            open_prs.append(pr)
+
+        repo_merged = _run_gh_json_list(
+            ["gh", "pr", "list", "--repo", repo, "--state", "merged", "--limit", "100", "--json", pr_fields],
+            run=run,
+        )
+        for pr in repo_merged:
+            pr.setdefault("repo", repo)
+            merged_prs.append(pr)
+
+        pr_nums: set[int] = set()
+        for pr in repo_open:
+            for match in CLOSING_REF_RE.findall(str(pr.get("body") or "")):
+                pr_nums.add(int(match))
+
+        issues = _run_gh_json_list(
+            [
+                "gh", "issue", "list", "--repo", repo, "--state", "open",
+                "--label", "ready-for-agent", "--limit", str(GH_LIMIT),
+                "--json", "number,title,labels,assignees",
+            ],
+            run=run,
+        )
+        for issue in issues:
+            labels = _label_names(issue)
+            if CLAIM_LABEL in labels or (labels & HOLD_LABELS):
+                continue
+            if issue.get("assignees"):
+                continue
+            num = issue.get("number")
+            if isinstance(num, int) and num in pr_nums:
+                continue
+            total_ready += 1
+
+        for path in _merged_tickets_files(roots.get(repo, "")):
+            merged_tickets.append(f"{repo}: {path}")
+
+    fleet_state = load_json_object(state_file, required=False)
+    parked_rework = extract_parked_rework(fleet_state, now_dt)
+
+    return {
+        "repos": repos,
+        "open_prs": open_prs,
+        "merged_prs": merged_prs,
+        "parked_rework": parked_rework,
+        "backlog": {
+            "supply": total_ready,
+            "floor": floor,
+            "merged_tickets": merged_tickets,
+        },
+    }
+
+
+def _pr_size(pr: dict) -> str | None:
+    labels = _label_names(pr)
+    if "size:S" in labels:
+        return "S"
+    if "size:M" in labels:
+        return "M"
+    if "size:L" in labels:
+        return "L"
+    return None
+
+
+def _latest_progress_at(pr: dict) -> dt.datetime | None:
+    candidates: list[dt.datetime] = []
+    for key in ("createdAt", "updatedAt"):
+        parsed = _parse_ts(pr.get(key))
+        if parsed is not None:
+            candidates.append(parsed)
+    for comment in pr.get("comments") or []:
+        if not isinstance(comment, dict):
+            continue
+        first = _first_line(comment.get("body"))
+        if RECEIPT_HEAD_RE.match(first):
+            parsed = _parse_ts(comment.get("createdAt"))
+            if parsed is not None:
+                candidates.append(parsed)
+    return max(candidates) if candidates else None
+
+
+def _receipt_events(pr: dict, head: str) -> tuple[list[tuple[dt.datetime, dict]], list[tuple[dt.datetime, dict, str | None]]]:
+    checks_pass: list[tuple[dt.datetime, dict]] = []
+    reviews: list[tuple[dt.datetime, dict, str | None]] = []
+    for comment in _counted_comments(pr.get("comments")):
+        first = _first_line(comment.get("body"))
+        match = RECEIPT_HEAD_RE.match(first)
+        if not match or match.group("head") != head:
+            continue
+        ts = _parse_ts(comment.get("createdAt"))
+        if ts is None:
+            continue
+        label = match.group("label")
+        status = match.group("status")
+        if label == "Checks" and status == "PASS":
+            checks_pass.append((ts, comment))
+        elif label == "Review" and status in ("PASS", "FAIL"):
+            model_match = MODEL_TAG_RE.search(first)
+            model = model_match.group(1) if model_match else None
+            if model and model != "none":
+                reviews.append((ts, comment, model))
+    checks_pass.sort(key=lambda pair: pair[0])
+    reviews.sort(key=lambda pair: pair[0])
+    return checks_pass, reviews
+
+
+def _builder_family(pr: dict) -> str | None:
+    builders = BUILDER_LINE_RE.findall(str(pr.get("body") or ""))
+    if not builders:
+        return None
+    agent, model = builders[-1]
+    return _model_family(agent, model)
+
+
+def _evaluate_cycle_time(
+    open_prs: list[dict],
+    now: dt.datetime,
+    size_s_minutes: float,
+    size_m_minutes: float,
+) -> dict:
+    breaches: list[dict] = []
+    for pr in open_prs:
+        if pr.get("state", "OPEN") != "OPEN" or pr.get("isDraft"):
+            continue
+        size = _pr_size(pr)
+        if size == "S":
+            limit = size_s_minutes
+        elif size == "M":
+            limit = size_m_minutes
+        else:
+            continue
+        last_progress = _latest_progress_at(pr)
+        if last_progress is None:
+            continue
+        idle_minutes = (now - last_progress).total_seconds() / 60.0
+        if idle_minutes > limit:
+            breaches.append({
+                "repo": pr.get("repo", ""),
+                "pr": pr.get("number"),
+                "size": size,
+                "idle_minutes": round(idle_minutes, 1),
+                "limit_minutes": limit,
+            })
+    return {
+        "id": "pr_cycle_time",
+        "name": "PR cycle time",
+        "status": "BREACH" if breaches else "PASS",
+        "severity": SLO_SEVERITY["pr_cycle_time"],
+        "metrics": {
+            "open_prs_checked": len([p for p in open_prs if p.get("state", "OPEN") == "OPEN" and not p.get("isDraft")]),
+            "size_s_limit_minutes": size_s_minutes,
+            "size_m_limit_minutes": size_m_minutes,
+            "breach_count": len(breaches),
+        },
+        "breaches": breaches,
+    }
+
+
+def _evaluate_cold_review(
+    open_prs: list[dict],
+    now: dt.datetime,
+    review_sla_minutes: float,
+) -> dict:
+    breaches: list[dict] = []
+    durations: list[float] = []
+    for pr in open_prs:
+        if pr.get("state", "OPEN") != "OPEN" or pr.get("isDraft"):
+            continue
+        head = str(pr.get("headRefOid") or "")
+        if not head:
+            continue
+        checks_pass, reviews = _receipt_events(pr, head)
+        if checks_pass:
+            checks_ts = checks_pass[-1][0]
+            matching_reviews = [r for r in reviews if r[0] >= checks_ts]
+            if matching_reviews:
+                duration = (matching_reviews[0][0] - checks_ts).total_seconds() / 60.0
+                durations.append(duration)
+                if duration > review_sla_minutes:
+                    breaches.append({
+                        "kind": "slow_review",
+                        "repo": pr.get("repo", ""),
+                        "pr": pr.get("number"),
+                        "head": head[:12],
+                        "duration_minutes": round(duration, 1),
+                        "limit_minutes": review_sla_minutes,
+                    })
+            else:
+                waited = (now - checks_ts).total_seconds() / 60.0
+                durations.append(waited)
+                if waited > review_sla_minutes:
+                    breaches.append({
+                        "kind": "waiting_for_review",
+                        "repo": pr.get("repo", ""),
+                        "pr": pr.get("number"),
+                        "head": head[:12],
+                        "duration_minutes": round(waited, 1),
+                        "limit_minutes": review_sla_minutes,
+                    })
+
+        # Duplicate same-family review detection on this head.
+        fam_counts: dict[str, int] = {}
+        builder_fam = _builder_family(pr)
+        for _ts, comment, model in reviews:
+            rev_fam = _model_family(None, model)
+            if not rev_fam:
+                continue
+            fam_counts[rev_fam] = fam_counts.get(rev_fam, 0) + 1
+            body_text = str(comment.get("body") or "")
+            if builder_fam and rev_fam == builder_fam and not SAME_FAMILY_FALLBACK_RE.search(body_text):
+                breaches.append({
+                    "kind": "same_family_as_builder",
+                    "repo": pr.get("repo", ""),
+                    "pr": pr.get("number"),
+                    "head": head[:12],
+                    "family": rev_fam,
+                    "model": model,
+                })
+        for fam, count in fam_counts.items():
+            if count >= 2:
+                breaches.append({
+                    "kind": "duplicate_same_family",
+                    "repo": pr.get("repo", ""),
+                    "pr": pr.get("number"),
+                    "head": head[:12],
+                    "family": fam,
+                    "count": count,
+                })
+
+    return {
+        "id": "cold_review",
+        "name": "Cold review duration and cross-family dedup",
+        "status": "BREACH" if breaches else "PASS",
+        "severity": SLO_SEVERITY["cold_review"],
+        "metrics": {
+            "max_duration_minutes": round(max(durations), 1) if durations else 0.0,
+            "review_sla_minutes": review_sla_minutes,
+            "breach_count": len(breaches),
+        },
+        "breaches": breaches,
+    }
+
+
+def _evaluate_body_gate_and_parked(open_prs: list[dict], parked_rework: list[dict]) -> dict:
+    checked = 0
+    bounced_prs: list[dict] = []
+    for pr in open_prs:
+        if pr.get("state", "OPEN") != "OPEN" or pr.get("isDraft"):
+            continue
+        checked += 1
+        comments = pr.get("comments") or []
+        if any(BODY_GATE_FAIL_RE.match(_first_line(c.get("body"))) for c in comments if isinstance(c, dict)):
+            bounced_prs.append({"repo": pr.get("repo", ""), "pr": pr.get("number")})
+
+    bounce_rate = (len(bounced_prs) / checked) if checked else 0.0
+    breaches: list[dict] = []
+    if bounced_prs:
+        breaches.append({
+            "kind": "body_gate_bounce",
+            "count": len(bounced_prs),
+            "prs": bounced_prs,
+        })
+    if parked_rework:
+        breaches.append({
+            "kind": "parked_rework",
+            "count": len(parked_rework),
+            "items": parked_rework,
+        })
+
+    return {
+        "id": "body_gate_and_parked",
+        "name": "Body-gate bounce rate and parked rework",
+        "status": "BREACH" if breaches else "PASS",
+        "severity": SLO_SEVERITY["body_gate_and_parked"],
+        "metrics": {
+            "open_prs_checked": checked,
+            "body_gate_bounces": len(bounced_prs),
+            "body_gate_bounce_rate": round(bounce_rate, 4),
+            "parked_rework_count": len(parked_rework),
+        },
+        "breaches": breaches,
+    }
+
+
+def _evaluate_backlog_floor(backlog: dict, default_floor: int) -> dict:
+    supply = int(backlog.get("supply", 0))
+    floor = int(backlog.get("floor", default_floor))
+    tickets = list(backlog.get("merged_tickets") or [])
+    breached = supply < floor and bool(tickets)
+    breaches = (
+        [{"kind": "under_floor_with_tickets", "supply": supply, "floor": floor, "merged_tickets": tickets}]
+        if breached
+        else []
+    )
+    return {
+        "id": "backlog_floor",
+        "name": "Backlog supply floor",
+        "status": "BREACH" if breached else "PASS",
+        "severity": SLO_SEVERITY["backlog_floor"],
+        "metrics": {
+            "supply": supply,
+            "floor": floor,
+            "merged_tickets_count": len(tickets),
+        },
+        "breaches": breaches,
+    }
+
+
+def evaluate_slos(
+    snapshot: dict,
+    *,
+    now: dt.datetime | None = None,
+    size_s_minutes: float = DEFAULT_SIZE_S_MINUTES,
+    size_m_minutes: float = DEFAULT_SIZE_M_MINUTES,
+    review_sla_minutes: float = DEFAULT_REVIEW_SLA_MINUTES,
+    floor: int = DEFAULT_FLOOR,
+) -> dict:
+    """Evaluate all four hard SLOs against a snapshot dict."""
+    now_dt = now or dt.datetime.now(dt.timezone.utc)
+    open_prs = list(snapshot.get("open_prs") or [])
+    parked = list(snapshot.get("parked_rework") or [])
+    backlog = dict(snapshot.get("backlog") or {})
+
+    slos = [
+        _evaluate_cycle_time(open_prs, now_dt, size_s_minutes, size_m_minutes),
+        _evaluate_cold_review(open_prs, now_dt, review_sla_minutes),
+        _evaluate_body_gate_and_parked(open_prs, parked),
+        _evaluate_backlog_floor(backlog, floor),
+    ]
+    return {
+        "checked_at": _format_ts(now_dt),
+        "repos": list(snapshot.get("repos") or []),
+        "ok": all(s["status"] == "PASS" for s in slos),
+        "slos": slos,
+    }
+
+
+def _median_or_none(values: list[float]) -> float | None:
+    if not values:
+        return None
+    return round(float(statistics.median(values)), 1)
+
+
+def build_weekly_report(snapshot: dict, *, now: dt.datetime | None = None, days: int = 7) -> dict:
+    """Compute a rolling 7-day median report across merged PRs in snapshot."""
+    now_dt = now or dt.datetime.now(dt.timezone.utc)
+    cutoff = now_dt - dt.timedelta(days=days)
+    cycle_s: list[float] = []
+    cycle_m: list[float] = []
+    cycle_all: list[float] = []
+    review_durations: list[float] = []
+    duplicate_reviews = 0
+    bounces = 0
+    sample_size = 0
+
+    for pr in snapshot.get("merged_prs") or []:
+        merged_at = _parse_ts(pr.get("mergedAt"))
+        if merged_at is None or merged_at < cutoff or merged_at > now_dt:
+            continue
+        sample_size += 1
+        created_at = _parse_ts(pr.get("createdAt"))
+        if created_at is not None and merged_at >= created_at:
+            cycle_min = (merged_at - created_at).total_seconds() / 60.0
+            cycle_all.append(cycle_min)
+            size = _pr_size(pr)
+            if size == "S":
+                cycle_s.append(cycle_min)
+            elif size == "M":
+                cycle_m.append(cycle_min)
+
+        head = str(pr.get("headRefOid") or "")
+        if head:
+            checks_pass, reviews = _receipt_events(pr, head)
+            if checks_pass and reviews:
+                after_checks = [r for r in reviews if r[0] >= checks_pass[-1][0]]
+                if after_checks:
+                    review_durations.append((after_checks[0][0] - checks_pass[-1][0]).total_seconds() / 60.0)
+            fam_counts: dict[str, int] = {}
+            for _ts, _c, model in reviews:
+                fam = _model_family(None, model)
+                if fam:
+                    fam_counts[fam] = fam_counts.get(fam, 0) + 1
+            if any(c >= 2 for c in fam_counts.values()):
+                duplicate_reviews += 1
+
+        comments = pr.get("comments") or []
+        if any(BODY_GATE_FAIL_RE.match(_first_line(c.get("body"))) for c in comments if isinstance(c, dict)):
+            bounces += 1
+
+    backlog = snapshot.get("backlog") or {}
+    return {
+        "generated_at": _format_ts(now_dt),
+        "window_days": days,
+        "sample_size": sample_size,
+        "medians": {
+            "cycle_minutes_all": _median_or_none(cycle_all),
+            "cycle_minutes_size_s": _median_or_none(cycle_s),
+            "cycle_minutes_size_m": _median_or_none(cycle_m),
+            "cold_review_minutes": _median_or_none(review_durations),
+        },
+        "duplicate_same_family_reviews": duplicate_reviews,
+        "body_gate_bounce_rate": round(bounces / sample_size, 4) if sample_size else 0.0,
+        "parked_rework_count": len(snapshot.get("parked_rework") or []),
+        "backlog_supply": int(backlog.get("supply", 0)),
+    }
+
+
+def _find_open_regression_issue(issue_repo: str, title: str, run=subprocess.run) -> int | None:
+    proc = run(
+        [
+            "gh", "issue", "list", "--repo", issue_repo, "--state", "open",
+            "--limit", "50", "--search", f'"{title}" in:title', "--json", "number,title",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"gh issue list failed: {(proc.stderr or proc.stdout).strip()}")
+    rows = json.loads(proc.stdout or "[]")
+    if not isinstance(rows, list):
+        return None
+    for row in rows:
+        if isinstance(row, dict) and str(row.get("title") or "").strip() == title:
+            num = row.get("number")
+            if isinstance(num, int):
+                return num
+    return None
+
+
+def _regression_issue_body(slo: dict, streak: int, checked_at: str) -> str:
+    details = json.dumps(slo.get("breaches") or [], indent=2)
+    return (
+        f"Automated SLA watchdog filed this issue after {streak} consecutive breaches "
+        f"of `{slo['id']}` (last checked {checked_at}).\n\n"
+        f"Metrics: `{json.dumps(slo.get('metrics') or {})}`\n\n"
+        f"```json\n{details}\n```\n\n"
+        "## Acceptance\n"
+        f"- [ ] `{slo['id']}` returns to PASS under `python3 script/check-pipeline-sla.py --check`\n\n"
+        "## Out of scope\n"
+        "Unrelated pipeline changes outside the breaching SLO.\n\n"
+        "## Verify\n"
+        "python3 script/check-pipeline-sla.py --check\n\n"
+        "## Allowed files\n"
+        "Investigate the owning script for the breaching SLO.\n\n"
+        "Grill approved: automated SLA regression watchdog (#2751).\n"
+    )
+
+
+def _save_state_atomic(path: str, state: dict) -> None:
+    target = pathlib.Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".pipeline-sla-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def file_regressions(
+    report: dict,
+    *,
+    issue_repo: str = DEFAULT_ISSUE_REPO,
+    state_path: str = "",
+    repeat_threshold: int = DEFAULT_REPEAT_THRESHOLD,
+    dry_run: bool = False,
+    run=subprocess.run,
+) -> list[dict]:
+    """Idempotently file deduplicated P0/P1 issues on repeated SLO breaches."""
+    resolved_state = state_path or os.path.expanduser("~/.claude/state/pipeline-sla-state.json")
+    state = load_json_object(resolved_state, required=False)
+    streaks = state.setdefault("streaks", {})
+    if not isinstance(streaks, dict):
+        streaks = {}
+        state["streaks"] = streaks
+
+    actions: list[dict] = []
+    for slo in report.get("slos") or []:
+        slo_id = slo["id"]
+        if slo["status"] == "PASS":
+            streaks[slo_id] = 0
+            continue
+        streak = int(streaks.get(slo_id, 0)) + 1
+        streaks[slo_id] = streak
+        if streak < repeat_threshold:
+            actions.append({"slo": slo_id, "action": "streak_incremented", "streak": streak})
+            continue
+
+        title = SLO_TITLES[slo_id]
+        severity = SLO_SEVERITY[slo_id]
+        existing = _find_open_regression_issue(issue_repo, title, run=run)
+        if existing is not None:
+            actions.append({"slo": slo_id, "action": "deduplicated", "issue": existing, "streak": streak})
+            continue
+        if dry_run:
+            actions.append({"slo": slo_id, "action": "would_file", "severity": severity, "title": title, "streak": streak})
+            continue
+
+        body = _regression_issue_body(slo, streak, report.get("checked_at", ""))
+        proc = run(
+            [
+                "gh", "issue", "create", "--repo", issue_repo,
+                "--title", title,
+                "--label", severity,
+                "--label", "ready-for-agent",
+                "--label", "role:ops",
+                "--label", "size:S",
+                "--body", body,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"gh issue create failed for {slo_id}: {(proc.stderr or proc.stdout).strip()}")
+        actions.append({
+            "slo": slo_id,
+            "action": "filed",
+            "severity": severity,
+            "url": (proc.stdout or "").strip(),
+            "streak": streak,
+        })
+
+    if not dry_run:
+        _save_state_atomic(resolved_state, state)
+    return actions
+
+
+def format_human_check(report: dict, actions: list[dict] | None = None) -> str:
+    lines = [f"Pipeline SLA ({report['checked_at']}): {'PASS' if report['ok'] else 'BREACH'}"]
+    for slo in report["slos"]:
+        lines.append(
+            f"  [{slo['status']}] {slo['id']} ({slo['severity']}): "
+            f"{slo['name']} metrics={json.dumps(slo['metrics'], sort_keys=True)}"
+        )
+        for breach in slo["breaches"][:5]:
+            lines.append(f"    - {json.dumps(breach, sort_keys=True)}")
+    if actions:
+        lines.append("Regression actions:")
+        for action in actions:
+            lines.append(f"  - {json.dumps(action, sort_keys=True)}")
+    return "\n".join(lines)
+
+
+def format_human_weekly(weekly: dict) -> str:
+    med = weekly["medians"]
+    return "\n".join([
+        f"Pipeline SLA weekly report ({weekly['window_days']}d ending {weekly['generated_at']})",
+        f"  merged PR sample: {weekly['sample_size']}",
+        f"  median cycle (all / S / M): {med['cycle_minutes_all']} / {med['cycle_minutes_size_s']} / {med['cycle_minutes_size_m']} min",
+        f"  median cold review: {med['cold_review_minutes']} min",
+        f"  duplicate same-family reviews: {weekly['duplicate_same_family_reviews']}",
+        f"  body-gate bounce rate: {weekly['body_gate_bounce_rate']}",
+        f"  parked rework count: {weekly['parked_rework_count']}",
+        f"  backlog supply: {weekly['backlog_supply']}",
+    ])
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Live pipeline SLA watchdog and weekly velocity reporter.")
+    parser.add_argument("--check", action="store_true", help="Evaluate all four hard SLOs (exit 1 on breach).")
+    parser.add_argument("--weekly", action="store_true", help="Print 7-day rolling median report.")
+    parser.add_argument("--file-regressions", action="store_true", help="Idempotently file P0/P1 issues on repeated breaches.")
+    parser.add_argument("--json", action="store_true", dest="json_only", help="Print JSON only.")
+    parser.add_argument("--dry-run", action="store_true", help="Preview --file-regressions without creating issues.")
+    parser.add_argument("--config", default="", help="Fleet-watch config JSON path.")
+    parser.add_argument("--repo", action="append", default=[], help="Repo owner/name (repeatable).")
+    parser.add_argument("--root", action="append", default=[], help="Repo root owner/name=/path (repeatable).")
+    parser.add_argument("--snapshot", default="", help="Offline snapshot JSON file (bypasses gh).")
+    parser.add_argument("--state-file", default="", help="Fleet-watch state JSON path for parked rework.")
+    parser.add_argument("--sla-state-file", default="", help="Local streak state JSON for --file-regressions.")
+    parser.add_argument("--issue-repo", default=DEFAULT_ISSUE_REPO, help="Target repo for regression issues.")
+    parser.add_argument("--floor", type=int, default=DEFAULT_FLOOR, help="Backlog supply floor (default 12).")
+    parser.add_argument("--size-s-minutes", type=float, default=DEFAULT_SIZE_S_MINUTES)
+    parser.add_argument("--size-m-minutes", type=float, default=DEFAULT_SIZE_M_MINUTES)
+    parser.add_argument("--review-sla-minutes", type=float, default=DEFAULT_REVIEW_SLA_MINUTES)
+    parser.add_argument("--repeat-threshold", type=int, default=DEFAULT_REPEAT_THRESHOLD)
+    parser.add_argument("--now", default="", help="Override current UTC timestamp (ISO 8601).")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    if not (args.check or args.weekly or args.file_regressions):
+        args.check = True
+
+    now = _parse_ts(args.now) if args.now else dt.datetime.now(dt.timezone.utc)
+    if args.now and now is None:
+        print(f"check-pipeline-sla: invalid --now timestamp: {args.now}", file=sys.stderr)
+        return 2
+
+    resolved_floor = args.floor
+    try:
+        if args.snapshot:
+            snapshot = load_json_object(args.snapshot, required=True)
+            snap_backlog = snapshot.get("backlog") if isinstance(snapshot.get("backlog"), dict) else {}
+            if args.floor == DEFAULT_FLOOR and isinstance(snap_backlog.get("floor"), int) and not isinstance(snap_backlog.get("floor"), bool):
+                resolved_floor = snap_backlog["floor"]
+        else:
+            cfg_path = args.config or default_config_path()
+            cfg = load_json_object(cfg_path, required=bool(args.config))
+            repos, roots = discover_repos(cfg, cli_repos=args.repo, cli_roots=args.root)
+            if not repos:
+                print("check-pipeline-sla: no repos discovered from config or --repo/--root", file=sys.stderr)
+                return 2
+            work_order = cfg.get("work_order") if isinstance(cfg.get("work_order"), dict) else {}
+            if args.floor == DEFAULT_FLOOR and isinstance(work_order.get("min_active"), int) and not isinstance(work_order.get("min_active"), bool):
+                resolved_floor = work_order["min_active"]
+            state_file = args.state_file or default_fleet_state_path()
+            snapshot = collect_snapshot(repos, roots, floor=resolved_floor, state_file=state_file, now=now)
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"check-pipeline-sla: {exc}", file=sys.stderr)
+        return 2
+
+    if args.weekly and not args.check and not args.file_regressions:
+        weekly = build_weekly_report(snapshot, now=now)
+        if args.json_only:
+            print(json.dumps(weekly, indent=2))
+        else:
+            print(format_human_weekly(weekly))
+            print(json.dumps(weekly, indent=2))
+        return 0
+
+    report = evaluate_slos(
+        snapshot,
+        now=now,
+        size_s_minutes=args.size_s_minutes,
+        size_m_minutes=args.size_m_minutes,
+        review_sla_minutes=args.review_sla_minutes,
+        floor=resolved_floor,
+    )
+    actions: list[dict] = []
+    if args.file_regressions:
+        try:
+            actions = file_regressions(
+                report,
+                issue_repo=args.issue_repo,
+                state_path=args.sla_state_file,
+                repeat_threshold=args.repeat_threshold,
+                dry_run=args.dry_run,
+            )
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(f"check-pipeline-sla: {exc}", file=sys.stderr)
+            return 2
+
+    payload = dict(report)
+    if actions:
+        payload["regression_actions"] = actions
+    if args.weekly:
+        payload["weekly"] = build_weekly_report(snapshot, now=now)
+
+    if args.json_only:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(format_human_check(report, actions=actions))
+        if args.weekly:
+            print(format_human_weekly(payload["weekly"]))
+        print(json.dumps(payload, indent=2))
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

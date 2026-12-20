@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# Tests for script/check-pipeline-regression.sh (#2751).
+# Verifies the end-to-end synthetic regression suite passes on the repo and
+# fails loudly when each core pipeline invariant is mutated in a temp copy.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+runner="$repo/script/check-pipeline-regression.sh"
+
+fail=0
+bad() { echo "FAIL: $1" >&2; fail=1; }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# 1. --help exits 0 and prints usage.
+if ! out=$(bash "$runner" --help 2>&1); then
+  bad "--help exited non-zero"
+fi
+grep -qF "check-pipeline-regression.sh" <<<"$out" || bad "--help missing script name"
+
+# 2. Clean repo passes all 5 invariants.
+if ! out=$(bash "$runner" --root "$repo" 2>&1); then
+  bad "clean repo failed: $out"
+else
+  grep -qF "pipeline-regression: PASS" <<<"$out" || bad "missing PASS summary: $out"
+  for inv in pr-body-gate checks-pass-triggers-review cross-family-strong-review fleet-watch-wake-and-unpark backlog-supply-floor; do
+    grep -qF "PASS: $inv" <<<"$out" || bad "missing PASS line for $inv: $out"
+  done
+fi
+
+# Helper: copy the scripts needed by check-pipeline-regression.sh into an isolated temp root.
+make_copy() {
+  local dst=$1
+  mkdir -p "$dst/script/lib"
+  cp "$repo/script/pr-body-gate.py" "$dst/script/"
+  cp "$repo/script/pr-review.sh" "$dst/script/"
+  cp "$repo/script/head-checks.sh" "$dst/script/"
+  cp "$repo/script/receipt-state.py" "$dst/script/"
+  cp "$repo/script/usage-gate.py" "$dst/script/"
+  cp "$repo/script/usage-gate.config.json" "$dst/script/"
+  cp "$repo/script/fleet-watch.py" "$dst/script/"
+  cp "$repo/script/check-backlog-floor.sh" "$dst/script/"
+  cp "$repo/script/pr-tier.py" "$dst/script/" 2>/dev/null || true
+  if [ -d "$repo/script/lib" ]; then
+    cp -R "$repo/script/lib/." "$dst/script/lib/"
+  fi
+  chmod +x "$dst/script/"*.sh "$dst/script/"*.py 2>/dev/null || true
+}
+
+# 3. Breaking pr-body-gate.py causes non-zero exit naming pr-body-gate.
+c1="$tmp/break-body-gate"
+make_copy "$c1"
+python3 - "$c1/script/pr-body-gate.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+text = p.read_text()
+p.write_text(text.replace("def finish_block_reason(", "def _orig_finish_block_reason(") +
+             "\ndef finish_block_reason(*args, **kwargs):\n    return None\n")
+PY
+if out=$(bash "$runner" --root "$c1" 2>&1); then
+  bad "broken pr-body-gate.py should fail regression suite"
+else
+  grep -qF "FAIL: pr-body-gate" <<<"$out" || bad "broken pr-body-gate.py did not name failing invariant: $out"
+fi
+
+# 4. Breaking trigger_pr_review in head-checks.sh causes non-zero exit naming checks-pass-triggers-review.
+c2="$tmp/break-trigger"
+make_copy "$c2"
+python3 - "$c2/script/head-checks.sh" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+text = p.read_text()
+p.write_text(text.replace("trigger_pr_review()", "trigger_pr_review() {\n  return 0\n}\n_disabled_trigger_pr_review()"))
+PY
+if out=$(bash "$runner" --root "$c2" 2>&1); then
+  bad "broken trigger_pr_review should fail regression suite"
+else
+  grep -qF "FAIL: checks-pass-triggers-review" <<<"$out" || bad "broken trigger_pr_review did not name failing invariant: $out"
+fi
+
+# 5. Breaking strong_cross_family_review in fleet-watch.py causes non-zero exit naming cross-family-strong-review.
+c3="$tmp/break-cross-family"
+make_copy "$c3"
+python3 - "$c3/script/fleet-watch.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+text = p.read_text()
+p.write_text(text.replace(
+    "return bool(builder_family) and builder_family != review_family",
+    "return True",
+))
+PY
+if out=$(bash "$runner" --root "$c3" 2>&1); then
+  bad "broken strong_cross_family_review should fail regression suite"
+else
+  grep -qF "FAIL: cross-family-strong-review" <<<"$out" || bad "broken strong_cross_family_review did not name failing invariant: $out"
+fi
+
+# 6. Breaking overlap_hold in fleet-watch.py causes non-zero exit naming fleet-watch-wake-and-unpark.
+c4="$tmp/break-fleet-watch"
+make_copy "$c4"
+python3 - "$c4/script/fleet-watch.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+text = p.read_text()
+p.write_text(text.replace(
+    "if entry.get('fp') != overlap_fingerprint(row, pr_rows) or entry.get('passes', 0) >= OVERLAP_HOLD_PASSES:",
+    "if False:",
+))
+PY
+if out=$(bash "$runner" --root "$c4" 2>&1); then
+  bad "broken overlap_hold should fail regression suite"
+else
+  grep -qF "FAIL: fleet-watch-wake-and-unpark" <<<"$out" || bad "broken overlap_hold did not name failing invariant: $out"
+fi
+
+# 7. Breaking check-backlog-floor.sh causes non-zero exit naming backlog-supply-floor.
+c5="$tmp/break-backlog"
+make_copy "$c5"
+python3 - "$c5/script/check-backlog-floor.sh" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+text = p.read_text()
+p.write_text(text.replace("sys.exit(1)", "sys.exit(0)"))
+PY
+if out=$(bash "$runner" --root "$c5" 2>&1); then
+  bad "broken check-backlog-floor.sh should fail regression suite"
+else
+  grep -qF "FAIL: backlog-supply-floor" <<<"$out" || bad "broken check-backlog-floor.sh did not name failing invariant: $out"
+fi
+
+# 8. Invalid --root exits non-zero.
+if bash "$runner" --root "$tmp/does-not-exist" >/dev/null 2>&1; then
+  bad "missing --root directory should exit non-zero"
+fi
+
+[ "$fail" -eq 0 ] && echo "check-pipeline-regression.test: PASS"
+exit "$fail"
