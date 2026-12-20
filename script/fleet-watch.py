@@ -2864,11 +2864,17 @@ def start_delivered_refusal(reason):
     return 'delivered by merged PR %s' % ' '.join(re.findall(r'#\d+', match.group(1)))
 
 
+def transient_overlap_refusal(reason):
+    """True when a start refusal is transient overlap or live-worker contention (#2742)."""
+    text = str(reason or '').lower()
+    return 'overlaps other work in flight' in text or 'already has live' in text
+
+
 def start_gate_refusal(reason):
     """True when worker-startup refused on a gate that says nothing about the brief (#1170 follow-up, #1839)."""
     text = str(reason or '').lower()
-    return ('is ready and not started' in text or 'overlaps other work in flight' in text
-            or 'already has live ' in text or 'cannot read the live task list' in text
+    return ('is ready and not started' in text or transient_overlap_refusal(text)
+            or 'cannot read the live task list' in text
             or 'refused: could not read the labels of' in text)
 
 
@@ -5760,7 +5766,7 @@ def _issue_label_names(issue):
 
 def issue_scan_eligible(issue):
     labels = _issue_label_names(issue)
-    if 'ready-for-agent' not in labels or labels & ISSUE_HOLD_LABELS:
+    if 'ready-for-agent' not in labels or labels & ISSUE_HOLD_LABELS or ISSUE_CLAIM_LABEL in labels:
         return False
     if issue_scan_blocked(issue):
         return False
@@ -6641,6 +6647,35 @@ def pr_has_live_fix_worker(workers, pr_row):
 
 REWORK_EXCERPT_CAP = 20000  # head-checks.sh posts at most 20000 characters, so a receipt always fits whole
 REWORK_STEP_TAIL_LINES = 40
+
+
+_BODY_GATE_COMMENT_RE = re.compile(
+    r'(?:pr-body-gate|body[- ]gate|verifier not started:.*\bPR body\b)', re.I)
+
+
+def body_gate_comment_excerpt(pr_row):
+    """Newest active body-gate comment text on the PR, else empty string (#2742)."""
+    head = (pr_row.get('headRefOid') or '')[:8]
+    comments = pr_row.get('comments') or []
+    candidate = ''
+    candidate_raw = ''
+    for comment in reversed(comments):
+        if not isinstance(comment, dict):
+            continue
+        body = comment.get('body') or ''
+        if _BODY_GATE_COMMENT_RE.search(body):
+            candidate = _rework_comment_text(comment)
+            candidate_raw = body
+            break
+    if not candidate:
+        return ''
+    if head and head in candidate_raw:
+        return candidate
+    try:
+        reason = _sibling('pr_body_gate', 'pr-body-gate.py').finish_block_reason(pr_row.get('body') or '')
+    except Exception:
+        reason = ''
+    return candidate if reason else ''
 
 
 def _rework_comment_text(comment):
@@ -10314,12 +10349,15 @@ def park_id(kind, *parts):
 
 
 def park_is_active(state, key, config):
-    """True when this start must not run. A changed config mtime drops the row and re-arms it."""
+    """True when this start must not run. A changed config mtime or transient overlap drops the row and re-arms it."""
     parked = state.get('parked')
     if not isinstance(parked, dict):
         return False
     entry = parked.get(key)
     if not isinstance(entry, dict):
+        return False
+    if transient_overlap_refusal(entry.get('reason')):
+        parked.pop(key, None)
         return False
     current = config_mtime(config)
     saved = _mtime_value(entry.get('config_mtime'))
@@ -10330,7 +10368,9 @@ def park_is_active(state, key, config):
 
 
 def park_failure(state, key, reason, config, **meta):
-    """Record one parked start. False when that key is already parked."""
+    """Record one parked start. False when that key is already parked or the refusal is transient overlap (#2742)."""
+    if transient_overlap_refusal(reason):
+        return False
     if park_is_active(state, key, config):
         return False
     record = {'reason': reason or '', 'config_mtime': config_mtime(config)}
@@ -11104,11 +11144,91 @@ def live_builder_for_pr(workers, pr_row):
     return None
 
 
-def body_gate_blocks_verifier(pr_row, workers, state, repo, dry_run, notify_worker, lines, head, log_bits=None):
-    """True when the PR body fails pr-body-gate and a live builder can take the rework note (#1323, #1394).
+def _worker_dispatch_id(worker):
+    if not isinstance(worker, dict):
+        return ''
+    did = worker.get('dispatchId') or worker.get('dispatch_id') or ''
+    return did.strip() if isinstance(did, str) else ''
 
-    The note goes to the live, unreleased builder matched by PR number or head branch, once per reason.
-    With no such builder nobody can fix the body, so the verifier is not held back.
+
+def _worker_matches_pr_builder(worker, pr_row, closing_issues):
+    if not isinstance(worker, dict) or _worker_is_verifier(worker):
+        return False
+    number = pr_row.get('number')
+    branch = pr_row.get('headRefName') or ''
+    if number is not None and worker_pr_number(worker) == number:
+        return True
+    if branch and worker_branch_name(worker) == branch:
+        return True
+    if number is not None:
+        names = {'rework-%s' % number, 'fix-%s' % number, 'rework #%s' % number, 'fix #%s' % number}
+        proj = worker.get('projection') or {}
+        if any((worker.get(k) or proj.get(k)) in names for k in ('name', 'title')):
+            return True
+    if closing_issues:
+        title = str(worker.get('_task_title') or worker.get('title') or '').strip()
+        match = _NEW_TITLE_RE.match(title)
+        if match and match.group(1) in closing_issues:
+            return match.group(2).lower() not in ('architect-pm', 'qa', 'qa-sdet', 'reviewer', 'verifier')
+    return False
+
+
+def builder_dispatch_for_pr(workers, pr_row, allow_reopenable=True):
+    """Best builder worker for pr_row: live first, then unreleased reopenable with a dispatchId (#2742)."""
+    closing_issues = set(_CONFLICT_ISSUE_REF.findall(pr_row.get('body') or ''))
+    reopenable = None
+    for worker in workers or []:
+        if not _worker_matches_pr_builder(worker, pr_row, closing_issues):
+            continue
+        if worker_terminal_released(worker) or worker_freed_by_terminal_exit(worker):
+            continue
+        status = worker_inventory_status(worker)
+        if status in ('cancelled', 'abandoned'):
+            continue
+        if not worker_settled_kind(worker) and status not in _SETTLED_DISPATCH_STATUSES:
+            return worker
+        if allow_reopenable and reopenable is None and _worker_dispatch_id(worker):
+            reopenable = worker
+    return reopenable
+
+
+def send_to_dispatch(dispatch_id, subject, body, config=None, rpc_call=None):
+    """Send a wake handoff to a live or reopenable builder dispatch via Orca (#2742)."""
+    did = dispatch_id.strip() if isinstance(dispatch_id, str) else ''
+    if not did or not body:
+        return False
+    command = ['orchestration', 'send', '--to', 'dispatch:%s' % did]
+    sender = ''
+    if isinstance(config, dict):
+        for block in ('issue_scan', 'babysit'):
+            val = (config.get(block) or {}).get('from_terminal')
+            if isinstance(val, str) and val.strip():
+                sender = val.strip()
+                break
+        if not sender:
+            sender = fleet_watch_sender(config_runs(config))
+    if sender:
+        command += ['--from', sender]
+    command += ['--type', 'handoff', '--subject', subject or 'Rework needed', '--body', body]
+    try:
+        (rpc_call or rpc)(*command)
+    except Exception as error:
+        if not isinstance(error, SEND_ERRORS) and type(error).__name__ not in ('OrcaReadError', 'TerminalNotFound'):
+            raise
+        log_send_failed('dispatch:%s' % did, error)
+        return False
+    log_send_ok()
+    return True
+
+
+def body_gate_blocks_verifier(
+    pr_row, workers, state, repo, dry_run, notify_worker, lines, head, log_bits=None,
+    config=None, dispatch_send=None,
+):
+    """True when the PR body fails pr-body-gate and a builder can take the rework note (#1323, #1394, #2742).
+
+    Prefers waking the live or reopenable builder dispatch when dispatch_send or config is supplied,
+    falling back to terminal mail for an unsettled live builder. With no reachable builder the verifier proceeds.
     """
     number = pr_row.get('number')
     reason = _sibling('pr_body_gate', 'pr-body-gate.py').finish_block_reason(pr_row.get('body') or '')
@@ -11119,7 +11239,10 @@ def body_gate_blocks_verifier(pr_row, workers, state, repo, dry_run, notify_work
     if not reason:
         notes.pop(key, None)
         return False
-    builder = live_builder_for_pr(workers, pr_row)
+    sender = dispatch_send
+    if sender is None and config is not None:
+        sender = lambda did, subj, body: send_to_dispatch(did, subj, body, config=config, rpc_call=rpc)
+    builder = builder_dispatch_for_pr(workers, pr_row, allow_reopenable=(sender is not None))
     if builder is None:
         return False
 
@@ -11130,7 +11253,14 @@ def body_gate_blocks_verifier(pr_row, workers, state, repo, dry_run, notify_work
         return True
     if dry_run or notes.get(key) == reason:
         return blocked()
-    if not mail_worker(notify_worker, builder, 'verifier not started: ' + reason, allow_settled=False):
+    note_text = 'verifier not started: ' + reason
+    sent = False
+    did = _worker_dispatch_id(builder)
+    if sender is not None and did:
+        sent = bool(sender(did, 'PR body gate on %s #%s (%s)' % (repo, number, str(head or '')[:8]), note_text))
+    if not sent and not worker_settled_kind(builder):
+        sent = mail_worker(notify_worker, builder, note_text, allow_settled=False)
+    if not sent:
         return False
     notes[key] = reason
     return blocked()
@@ -11613,6 +11743,7 @@ def babysit_pass(
             continue
         if kind == 'verifier' and body_gate_blocks_verifier(
             pr_row, workers, state, repo, dry_run, notify_worker, lines, head, log_bits,
+            config=None if dry_run else config,
         ):
             if not dry_run and persist_state:
                 persist_state()
@@ -12535,6 +12666,8 @@ def _issue_scan_pass(
         escalated = rework_escalated.setdefault(repo, {})
         fail_noted = state.setdefault('issue_scan_fail_noted', {}).setdefault(repo, {})
         fail_mailed = state.setdefault('issue_scan_fail_mailed', {}).setdefault(repo, {})
+        rework_woken = state.setdefault('issue_scan_rework_woken', {}).setdefault(repo, {})
+        body_gate_woken = state.setdefault('issue_scan_body_gate_woken', {}).setdefault(repo, {})
         for pr_row in prs:
             if deadline_hit(log_bits, 'issue_scan_deadline'):
                 break
@@ -12663,6 +12796,23 @@ def _issue_scan_pass(
                     count_failed()
                 continue
             if pr_class != 'needs_fix':
+                bg_comment = body_gate_comment_excerpt(pr_row)
+                if bg_comment and not body_gate_woken.get(head):
+                    repo_workers = [w for w in workers or [] if isinstance(w, dict)
+                                    and (w.get('_repo') or repo_for_worker(w, config)) == repo]
+                    builder = builder_dispatch_for_pr(repo_workers, pr_row)
+                    builder_did = _worker_dispatch_id(builder)
+                    if builder_did:
+                        subject = 'PR body gate on %s #%d (%s)' % (repo, pr_num, head[:8])
+                        body = 'PR body gate needs rework on %s #%d at head %s:\n%s' % (
+                            repo, pr_num, head[:8], bg_comment)
+                        if send_to_dispatch(builder_did, subject, body, config=config, rpc_call=rpc):
+                            body_gate_woken[head] = builder_did
+                            log_bits.append('rework_wake_dispatch=%d:%s' % (pr_num, builder_did))
+                            notices.append('body-gate wake %s #%d %s -> dispatch:%s' % (
+                                repo, pr_num, head[:8], builder_did))
+                            if persist_state:
+                                persist_state()
                 continue
             if (checks_fail_is_host_fault(pr_row)
                     and not pr_has_conflict(pr_row, repo_root=root)
@@ -12679,18 +12829,27 @@ def _issue_scan_pass(
                 log_bits.append('checks_rerun_only=%d' % pr_num)
                 continue
             if review_failed_at_head(pr_row):
-                # A live builder takes the FAIL itself, once per head, with no new worker (#2252).
-                # A row with no terminal, or a send that fails, falls through to the digest line.
+                # Prefer waking the existing live or reopenable builder dispatch via orchestration send (#2742),
+                # falling back to terminal mail for an unsettled live builder (#2252).
                 # Only a builder in this repo: PR numbers repeat across repos, and an unknown repo falls to the digest.
-                builder = live_builder_for_pr(
-                    [w for w in workers or [] if isinstance(w, dict)
-                     and (w.get('_repo') or repo_for_worker(w, config)) == repo], pr_row)
+                repo_workers = [w for w in workers or [] if isinstance(w, dict)
+                                and (w.get('_repo') or repo_for_worker(w, config)) == repo]
+                builder = builder_dispatch_for_pr(repo_workers, pr_row)
                 mailed = False
-                if builder is not None and worker_terminal_handle(builder):
+                if builder is not None:
                     if not fail_mailed.get(head):
                         text = 'Review FAIL at head %s. Fix it on this PR, push, and rerun the review:\n%s' % (
                             head[:8], rework_failure_excerpt(pr_row))
-                        if (notify_worker or _send_to_terminal)(worker_terminal_handle(builder), text):
+                        did = _worker_dispatch_id(builder)
+                        sent = False
+                        if did:
+                            subject = 'Review FAIL on %s #%d (%s)' % (repo, pr_num, head[:8])
+                            sent = send_to_dispatch(did, subject, text, config=config, rpc_call=rpc)
+                            if sent:
+                                log_bits.append('rework_wake_dispatch=%d:%s' % (pr_num, did))
+                        if not sent and not worker_settled_kind(builder) and worker_terminal_handle(builder):
+                            sent = bool((notify_worker or _send_to_terminal)(worker_terminal_handle(builder), text))
+                        if sent:
                             fail_mailed[head] = True
                             if persist_state:
                                 persist_state()
@@ -12729,9 +12888,6 @@ def _issue_scan_pass(
                 continue
             if seen.get(head) or pending.get(head):
                 continue
-            if pr_has_live_fix_worker(workers, pr_row):
-                log_bits.append('rework_live=%d' % pr_num)
-                continue
             pr_key = str(pr_num)
             if escalated.get(pr_key):
                 continue
@@ -12750,6 +12906,27 @@ def _issue_scan_pass(
             park_key = park_id('rework', repo, pr_num, head, int(rounds.get(pr_key, 0)) + 1)
             if park_is_active(state, park_key, config):
                 log_bits.append('rework_parked=%d' % pr_num)
+                continue
+            # Prefer waking the existing live or reopenable builder dispatch before spawning a new rework worker (#2742).
+            repo_workers = [w for w in workers or [] if isinstance(w, dict)
+                            and (w.get('_repo') or repo_for_worker(w, config)) == repo]
+            builder = builder_dispatch_for_pr(repo_workers, pr_row)
+            builder_did = _worker_dispatch_id(builder)
+            if builder_did and not rework_woken.get(head):
+                excerpt = rework_failure_excerpt(pr_row)
+                subject = 'Rework needed on %s #%d (%s)' % (repo, pr_num, head[:8])
+                body = 'Rework needed on %s #%d at head %s. Fix it on this PR, push, and rerun checks:\n%s' % (
+                    repo, pr_num, head[:8], excerpt)
+                if send_to_dispatch(builder_did, subject, body, config=config, rpc_call=rpc):
+                    rework_woken[head] = builder_did
+                    seen[head] = True
+                    log_bits.append('rework_wake_dispatch=%d:%s' % (pr_num, builder_did))
+                    notices.append('rework wake %s #%d %s -> dispatch:%s' % (repo, pr_num, head[:8], builder_did))
+                    if persist_state:
+                        persist_state()
+                    continue
+            if pr_has_live_fix_worker(workers, pr_row):
+                log_bits.append('rework_live=%d' % pr_num)
                 continue
             if at_max_workers(config, workers):
                 log_bits.append('rework_max_workers=%d' % pr_num)
@@ -12776,7 +12953,9 @@ def _issue_scan_pass(
                 persist_state()
             started_worker = start_worker(command)
             code, reason = start_result_parts(started_worker)
-            if code in BABYSIT_DEFERRED_EXITS:
+            if code in BABYSIT_DEFERRED_EXITS or (code != 0 and (
+                    refusal_token(reason) == 'usage_gate' or start_gate_refusal(reason)
+                    or transient_overlap_refusal(reason))):
                 pending.pop(head, None)
                 if persist_state:
                     persist_state()
@@ -12855,7 +13034,7 @@ def _issue_scan_pass(
     def note_ineligible(repo, row):
         # A hold label means not ready by design and records nothing. Any other ineligible ready issue says why (#2260).
         labels = _issue_label_names(row)
-        if 'ready-for-agent' not in labels or labels & ISSUE_HOLD_LABELS:
+        if 'ready-for-agent' not in labels or labels & ISSUE_HOLD_LABELS or ISSUE_CLAIM_LABEL in labels:
             return
         native = native_blocker_labels(row, repo)
         if native or issue_scan_blocked(row):
@@ -12898,6 +13077,11 @@ def _issue_scan_pass(
         ready_queue_count += len(issues)
         for row in issues:
             labels = _issue_label_names(row)
+            if ISSUE_CLAIM_LABEL in labels:
+                ready_queue_count -= 1
+                log_bits.append('issue_claimed=%d' % row['number'])
+                note_issue_skip(state, now, repo, row['number'], 'claimed_label')
+                continue
             if 'ready-for-agent' in labels and not labels & ISSUE_HOLD_LABELS:
                 # One body lint per issue per pass, before eligibility: a bad body never starts uncommented (#2310).
                 outcome = body_lint[(repo, row['number'])] = settle_body_lint(state, now, repo, row, act, lint_issue_body)
@@ -13117,7 +13301,9 @@ def _issue_scan_pass(
             log_bits.append('issue_start_delivered=%d' % row['number'])
             defer_issue(state, now, repo, row['number'], delivered, deferred, notices, log_bits, persist_state)
             return
-        if code in BABYSIT_DEFERRED_EXITS or (code != 0 and (refusal_token(reason) == 'usage_gate' or start_gate_refusal(reason))):
+        if code in BABYSIT_DEFERRED_EXITS or (code != 0 and (
+                refusal_token(reason) == 'usage_gate' or start_gate_refusal(reason)
+                or transient_overlap_refusal(reason))):
             refused_prov = refused_provider_from_start(start_agent, reason)
             if refused_prov and 'consumer_fenced' not in (reason or ''):
                 issue_provider_refused_mark(state, repo, row['number'], row.get('updatedAt') or '', refused_prov)
