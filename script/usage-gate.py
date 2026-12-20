@@ -18,8 +18,8 @@ its existing flags. Builder roles (fullstack-dev and Light) walk Claude, then An
 is blocked, which reserves Antigravity quota for the coordinator (owner 2026-12-11, #2439). Broad fullstack-dev
 work is Claude Opus, Antigravity gemini-helium-high, then Grok on a grok_hosts host with a free slot;
 fullstack-dev --sensitive is Claude Opus high, then Antigravity gemini-helium-high, never Grok (owner 2026-12-13,
-#2509; owner 2026-12-20, #2727). A Light role takes no Grok unless --bounded. elon walks Antigravity, then Claude; sales-marketing walks only
-Claude Opus high, then Antigravity gemini-4-neon-high, and a preset naming neither exits 4 (owner 2026-12-19, #2672);
+#2509; owner 2026-12-20, #2727). A Light role takes no Grok unless --bounded. elon walks Antigravity, then Claude; sales-marketing and ux-uat walk only
+Claude Opus high, then Antigravity gemini-4-neon-high, and a preset naming neither exits 4 (owner 2026-12-19, #2672; 2026-12-21, #2794);
 every other role walks Claude, then Antigravity, then Grok grok-4.7, nothing after.
 pick --skip-model MODEL drops a Claude model that has no quota or was refused. Avoid and skip compare Claude
 models with claude_model(), so claude-fable-5-2-high is fable (#2499).
@@ -93,9 +93,11 @@ CURSOR_URGENT_MODEL = "grok-4.7-high-fast"
 CURSOR_REVIEW_MODEL = "grok-4.7-high"
 CURSOR_MODELS = (CURSOR_BUILD_MODEL, CURSOR_URGENT_MODEL, CURSOR_REVIEW_MODEL)
 STRONG_NO_GROK = ("elon", "architect-pm", "secops-finops", "fullstack-dev-strong", "fullstack-dev-sensitive",
-                  "sales-marketing")  # these roles never take Cursor or Grok
+                  "sales-marketing", "ux-uat")  # these roles never take Cursor or Grok
 SALES_ROLE = "sales-marketing"
-# Sales takes only these, so no preset or project override starts it on Sonnet or Light (owner 2026-12-19, #2672)
+UX_UAT_ROLE = "ux-uat"
+SALES_ROLES = (SALES_ROLE, UX_UAT_ROLE)
+# Sales and ux-uat take only these, so no preset or project override starts them on Sonnet or Light (owner 2026-12-19, #2672; 2026-12-21, #2794)
 SALES_MODELS = (("claude", "opus", "high"), ("antigravity", "gemini-4-neon-high", None))
 STRONG_TIER_ROLE = "fullstack-dev-strong"  # --tier strong walks this preset chain (#1396)
 SENSITIVE_ROLE = "fullstack-dev-sensitive"  # fullstack-dev --sensitive walks this preset chain, never Grok (#2509)
@@ -1674,6 +1676,9 @@ def load_presets(cwd=None):
     path = os.environ.get("USAGE_GATE_PRESETS", HOME + "/.orca/presets.json")
     with open(path) as f:
         presets = json.load(f)
+    base_roles = presets.get("roles")
+    if isinstance(base_roles, dict) and UX_UAT_ROLE not in base_roles and SALES_ROLE in base_roles:
+        presets = {**presets, "roles": {**base_roles, UX_UAT_ROLE: dict(base_roles[SALES_ROLE])}}
     proj_path = project_presets_path(cwd=cwd)
     if proj_path:
         with open(proj_path) as f:
@@ -1891,7 +1896,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         role = SENSITIVE_ROLE  # Opus high, then Antigravity Helium high, never Grok (owner 2026-12-13, #2509; #2727)
     chain, _pinned = role_chain(role)
     builder = is_builder_role(role)
-    if tier == "medium" and builder and role not in (SENSITIVE_ROLE, SALES_ROLE):
+    if tier == "medium" and builder and role not in (SENSITIVE_ROLE, *SALES_ROLES):
         # size:M on Claude takes Opus, then Sonnet when Opus has no quota (owner 2026-12-12, #2499); other providers keep their entry
         chain = [piece for entry in chain for piece in
                  ([{**entry, "model": "opus", "effort": "medium"}, {**entry, "model": "sonnet", "effort": "medium"}]
@@ -1917,10 +1922,10 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     chain = [entry for entry in chain
              if entry["provider"] != "cursor"
              and not (entry["provider"] == "grok" and role in STRONG_NO_GROK)]
-    if role == SALES_ROLE:  # last, so no flag or preset tier brings a weaker model back (#2672)
+    if role in SALES_ROLES:  # last, so no flag or preset tier brings a weaker model back (#2672, #2794)
         chain = [e for e in chain if (e["provider"], e["model"], e.get("effort")) in SALES_MODELS]
         if not chain:
-            raise ValueError("sales-marketing presets name neither Claude Opus high nor Antigravity Neon high")
+            raise ValueError(f"{role} presets name neither Claude Opus high nor Antigravity Neon high")
     rows = {}
     for entry in chain:
         key = (entry["provider"], _gated_model(entry))

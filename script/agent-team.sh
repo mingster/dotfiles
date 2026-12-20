@@ -566,6 +566,7 @@ CANONICAL_ROLES = [
     "secops-finops.md",
     "release-manager.md",
     "sales-marketing.md",
+    "ux-uat.md",
     "support-csm.md",
 ]
 

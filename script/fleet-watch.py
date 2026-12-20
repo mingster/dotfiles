@@ -5954,6 +5954,7 @@ ISSUE_ROLE_ROUTES = (
     ('role:ops', 'release-manager', 'release-manager'),
     ('role:secops', 'secops-finops', 'secops-finops'),
     ('role:growth', 'sales-marketing', 'sales-marketing'),
+    ('role:ux', 'ux-uat', 'ux-uat'),
     ('role:support', 'support-csm', 'support-csm'),
 )
 

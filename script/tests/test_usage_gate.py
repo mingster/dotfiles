@@ -3528,6 +3528,82 @@ class SalesOpusHigh2672(unittest.TestCase):
                 self.assertEqual(self.main(*extra, "--skip-model", "opus", project=opus_light)[1], "")
 
 
+class UxUatOpusHigh2794(unittest.TestCase):
+    """#2794 (owner 2026-12-21): ux-uat uses the exact same Strong Opus high + Antigravity gemini-4-neon-high
+    routing as sales-marketing; never Sonnet, Haiku, Light, Cursor, Grok, or Antigravity's Claude pool."""
+
+    OPUS_HIGH, NEON_HIGH = BuilderOrder2509.OPUS_HIGH, BuilderOrder2509.NEON_HIGH
+    setUp, pick, chosen, chain = TaskFit2372.setUp, TaskFit2372.pick, TaskFit2372.chosen, BuilderOrder2509.chain
+
+    def main(self, *extra, project=None):
+        path = ""
+        if project is not None:
+            path = os.path.join(self.tmp, "presets.project.json")
+            with open(path, "w") as handle:
+                json.dump({"roles": {"ux-uat": project}}, handle)
+        env = {"USAGE_GATE_PRESETS": BuilderCursorRoute.PRESETS, "USAGE_GATE_PROJECT_PRESETS": path}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(ug, "run", side_effect=lambda p, *a, **k: {
+                    "provider": p, "verdict": "allowed", "ceiling": 95, "weekly_used": 10, "reserve": 0}), \
+                mock.patch.object(ug, "antigravity_models", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            status = ug.main(["pick", "--role", "ux-uat", *extra])
+        return status, out.getvalue().strip()
+
+    def test_in_strong_no_grok_and_sales_roles(self):
+        self.assertIn("ux-uat", ug.STRONG_NO_GROK)
+        self.assertIn("ux-uat", ug.SALES_ROLES)
+
+    def test_walks_opus_high_then_neon_high_then_queues(self):
+        self.assertEqual(self.chain("ux-uat"), [self.OPUS_HIGH, self.NEON_HIGH])
+        self.assertEqual(self.chosen("ux-uat"), ("claude", "opus"))
+        self.assertEqual(self.chosen("ux-uat", claude="blocked"), self.NEON_HIGH[:2])
+        result = self.pick("ux-uat", claude="blocked", agy="blocked")
+        self.assertEqual((result["selected"], result["queue"]), (None, True))
+        self.assertEqual(self.main(), (0, "--agent claude --model opus --effort high"))
+
+    def test_no_flag_brings_back_sonnet_haiku_cursor_or_grok(self):
+        for extra in (("--bounded",), ("--tier", "medium"), ("--sensitive",), ("--no-ui",), ("--skip-model", "opus")):
+            with self.subTest(extra=extra):
+                for provider, model, effort in self.chain("ux-uat", *extra):
+                    self.assertIn((provider, model, effort), (self.OPUS_HIGH, self.NEON_HIGH))
+
+    def test_rejects_and_drops_downgraded_presets(self):
+        pinned = {"provider": "claude", "model": "sonnet", "effort": "medium"}
+        self.assertEqual(self.main(project=pinned), (0, "--agent claude --model opus --effort high"))
+        bad_chains = (
+            {"tier": "light", "chain": [pinned, {"provider": "claude", "model": "haiku"},
+                                        {"provider": "antigravity", "model": "gemini-3.8-flash-medium"},
+                                        {"provider": "antigravity", "model": "gemini-helium-high"},
+                                        {"provider": "antigravity", "model": "claude-opus-5-5-high"},
+                                        {"provider": "cursor", "model": "grok-4.7-high"},
+                                        {"provider": "grok", "model": "grok-4.7"}]},
+            {"tier": "workhorse", "chain": [{"provider": "grok", "model": "grok-4.7"}]},
+            {"tier": "workhorse", "chain": [{"provider": "cursor", "model": "grok-4.7-high"}]},
+            {"tier": "workhorse", "chain": [{"provider": "claude", "model": "haiku"}]},
+            {"tier": "workhorse", "chain": [{"provider": "claude", "model": "sonnet", "effort": "medium"}]},
+        )
+        for bad in bad_chains:
+            with self.subTest(bad=bad):
+                status, out = self.main(project=bad)
+                self.assertEqual((status, out), (4, ""))
+        mixed = {"tier": "strong", "chain": [
+            {"provider": "grok", "model": "grok-4.7"},
+            {"provider": "cursor", "model": "grok-4.7-high"},
+            {"provider": "claude", "model": "sonnet", "effort": "medium"},
+            {"provider": "claude", "model": "haiku"},
+            {"provider": "antigravity", "model": "claude-opus-5-5-high"},
+            {"provider": "antigravity", "model": "gemini-3.8-flash-medium"},
+            {"provider": "antigravity", "model": "gemini-4-neon-high"},
+        ]}
+        self.assertEqual(self.main(project=mixed), (0, "--agent antigravity --model gemini-4-neon-high"))
+        opus_light = {"tier": "light", "chain": [{"provider": "claude", "model": "opus", "effort": "high"}]}
+        for extra in ((), ("--tier", "medium"), ("--bounded",)):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.main(*extra, project=opus_light), (0, "--agent claude --model opus --effort high"))
+                self.assertEqual(self.main(*extra, "--skip-model", "opus", project=opus_light)[1], "")
+
+
 class PrReviewNonUi2372(unittest.TestCase):
     """The pr-review.sh file check that decides whether pick gets --no-ui."""
 
