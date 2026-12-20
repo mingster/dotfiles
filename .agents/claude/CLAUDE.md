@@ -8,6 +8,8 @@ Talk plainly. Reply in short, everyday language a non-technical reader follows. 
 
 Prefer using browser agent skill over using playwright directly.
 
+When giving the user a shell command to copy and paste, keep every line under 72 characters. Use short variables and multiple short, self-contained lines instead of one long wrapped line or a heredoc. Never emit a long single line that breaks with a zsh syntax error when wrapped.
+
 ## Writing docs / README
 
 No dashes as punctuation in docs or README files (hook `rule-checks.py` warns). Use periods, commas, or parentheses.
