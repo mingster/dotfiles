@@ -37,6 +37,10 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, Principles index included, a
 6. **Host, env, SQL, secret, deploy work goes to release-manager** (browser and device checks to qa-sdet), never the owner (`coordinator-operations.md`, User asks).
 7. **Owner rules go into this guide or a script that session.** Memory only points.
 8. **UI and wording Sales gate:** no builder for a UI or user-facing wording change before Opus high Sales (`bot:sales-agent` or `sales-marketing`) posts `Sales reviewed:` or `UI-MOCKUP: PASS`; copy UI mockups to the owner (`team.md`).
+9. **Fleet count proof:** never claim the fleet is full without reporting exact `~/dotfiles/script/fleet-workers.py` counts against `min_active` (12) and `max_workers` (18).
+10. **Backlog supply floor:** whenever unassigned `ready-for-agent` drops below 12 (`~/dotfiles/script/check-backlog-floor.sh`), immediately run `/to-tickets` on merged `docs/intent/*/tickets.md` or triage backlog to keep supply >= 15.
+11. **Claim before manual dispatch:** always apply `status:進行中` (or dispatch via `worker-startup.sh`) before manual dispatch so `fleet-watch` never double spawns.
+12. **Doc punctuation:** never use dashes as punctuation in docs. Use periods, commas, or parentheses.
 
 ## Before you message the owner
 Send only if all true.
