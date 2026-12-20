@@ -676,14 +676,35 @@ def grok_block_reason(path=None):
         return "402"
 
 
+def _grok_block_error(path=None):
+    """Short status string when the Grok block file exists but is unreadable or malformed, else None."""
+    target = path or GROK_BLOCK_FILE
+    try:
+        with open(target) as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or isinstance(data.get("until"), bool):
+            return "invalid grok-exhausted.json"
+        until = float(data["until"])
+        if not math.isfinite(until):
+            return "invalid grok-exhausted.json"
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, TypeError, KeyError):
+        return "unreadable or malformed grok-exhausted.json"
+    return None
+
+
 def grok_blocked_until(now, path=None):
     """The reset time of a live Grok exhaustion record, else None."""
     try:
         with open(path or GROK_BLOCK_FILE) as f:
-            until = float(json.load(f)["until"])
+            raw = json.load(f)["until"]
+        if isinstance(raw, bool):
+            return None
+        until = float(raw)
     except (OSError, ValueError, TypeError, KeyError):
         return None
-    return until if until > now else None
+    return until if math.isfinite(until) and until > now else None
 
 
 def _block_pool(pool, until, now, path=None):
@@ -720,6 +741,7 @@ def antigravity_models():
 
 
 READERS = {"claude": claude_reading, "cursor": cursor_reading, "antigravity": antigravity_reading}
+SHOW_PROVIDERS = ("claude", "grok", "antigravity")
 DAY_START = {"claude": claude_day_start}
 
 
@@ -1402,14 +1424,21 @@ def grok_result(host=None, max_live=None):
     """Grok gate: under max_live (a preset max_per_host, else GROK_MAX_LIVE) live grok workers on the host (this host
     unless another is named), read from Orca worker state."""
     max_live = GROK_MAX_LIVE if max_live is None else max_live
+    remote = remote_host(host)
+    live = live_workers("grok", remote) if remote else live_workers("grok")
+    running = None if live is None else len(live)
     until = grok_blocked_until(time.time())
     if until:
         return {"provider": "grok", "source": GROK_BLOCK_FILE, "reading_age_min": 0, "verdict": "blocked",
+                "running": running,
                 "reason": ("weekly limit (screen: You hit your weekly limit)" if grok_block_reason() == "weekly"
                            else "usage balance exhausted (402)"),
+                "resets_at": until, "resets_local": local(until),
                 "blocked_until": until, "blocked_until_local": local(until)}
-    remote = remote_host(host)
-    live = live_workers("grok", remote) if remote else live_workers("grok")
+    block_err = _grok_block_error()
+    if block_err:
+        return {"provider": "grok", "source": GROK_BLOCK_FILE, "reading_age_min": None,
+                "verdict": "unknown", "running": running, "reason": block_err}
     result = {"provider": "grok", "source": f"Orca worker state: live grok workers on {remote or 'this host'}",
               "reading_age_min": 0 if live is not None else None}
     if live is None:
@@ -1418,6 +1447,45 @@ def grok_result(host=None, max_live=None):
     if len(live) >= max_live:
         result.update(verdict="blocked", reason=f"{max_live} live grok workers per host")
     return result
+
+
+def _grok_host_status(host=None):
+    """Short note when the fleet pull config is unreadable/malformed or excludes the target host from grok_hosts."""
+    path = fleet_pull_path()
+    try:
+        with open(path) as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return "fleet pull config unreadable or malformed"
+    if not isinstance(data, dict):
+        return "fleet pull config unreadable or malformed"
+    if "grok_hosts" not in data or data["grok_hosts"] is None:
+        return None
+    hosts = data["grok_hosts"]
+    if not isinstance(hosts, list):
+        return "fleet pull config grok_hosts is not a list"
+    listed = {str(h).lower() for h in hosts}
+    if not listed:
+        return "grok_hosts is empty"
+    target = (remote_host(host) or this_host()).lower()
+    if target not in listed:
+        return f"{target} not in grok_hosts"
+    return None
+
+
+def _annotate_grok_show(row, host=None):
+    """Add grok_hosts and fleet pull config status to a grok show row without changing check or pick verdicts."""
+    status = _grok_host_status(host)
+    if not status:
+        return row
+    updated = dict(row)
+    if updated.get("verdict") == "allowed":
+        updated["note"] = "; ".join(filter(None, (updated.get("note"), status)))
+    else:
+        updated["reason"] = "; ".join(filter(None, (updated.get("reason"), status)))
+    return updated
 
 
 def fleet_pull_path():
@@ -1476,7 +1544,8 @@ def table(rows):
         name = "cursor included" if r["provider"] == "cursor" else r["provider"]
         if r["verdict"] == "unknown" or r.get("blind"):
             note = "not gated" if r["provider"] in NOT_GATED else r.get("reason", "no reading")
-            out.append((name, "allowed (no reading)" if r.get("blind") else "unknown", "-", "-", "-", "-", "-", ("age unknown" if r.get("reading_age_min") is None else f"{r['reading_age_min']}m ago") + ": " + note, r.get("source", "unknown"), "-", "-"))
+            running = "-" if r.get("running") is None else str(r["running"])
+            out.append((name, "allowed (no reading)" if r.get("blind") else "unknown", "-", "-", "-", "-", running, ("age unknown" if r.get("reading_age_min") is None else f"{r['reading_age_min']}m ago") + ": " + note, r.get("source", "unknown"), "-", "-"))
             continue
         age = r.get("reading_age_min")
         out.append((name, r["verdict"], f"{r['weekly_used']:g}" if "weekly_used" in r else "-",
@@ -1502,8 +1571,15 @@ def table(rows):
     order = []
     for row in ordered:
         score = pace(row, now)
-        note = f"{score:.1f} pts/day" if score is not None else (
-            "not gated" if row["provider"] in NOT_GATED else row.get("reason", "unknown"))
+        if score is not None:
+            note = f"{score:.1f} pts/day"
+        elif row["provider"] in NOT_GATED:
+            note = "not gated"
+        elif row["provider"] == "grok" and row.get("verdict") == "allowed":
+            running = "?" if row.get("running") is None else f"{row['running']} running"
+            note = f"allowed ({running}" + (f"; {row['note']}" if row.get("note") else "") + ")"
+        else:
+            note = row.get("reason", "unknown")
         if note == "no reading":
             note = "unknown"
         order.append(f"{row['provider']} {note}")
@@ -1990,10 +2066,12 @@ def main(argv=None):
                       f"{result['blocked_until_local']}", file=sys.stderr)
         open_rows = [c for c in result["candidates"] if not c["excluded_family"]] or result["candidates"]
         return 0 if result["selected"] else (3 if all(c["verdict"] == "blocked" for c in open_rows) else 4)
-    names = [a.provider] if a.provider else list(READERS)
     if a.cmd == "show" and not a.provider:
-        names += list(NOT_GATED)
+        names = list(SHOW_PROVIDERS) + list(NOT_GATED)
+    else:
+        names = [a.provider] if a.provider else list(READERS)
     out = []
+    target_host = a.host[0] if len(a.host) == 1 else None
     for name in names:
         if name == "antigravity" and a.cmd == "show":
             pools = READERS[name]() or {}
@@ -2002,8 +2080,11 @@ def main(argv=None):
                                          reserve=points, running=running)
                        for pool in ("claude", "gemini-flash", "gemini-pro"))
         else:
-            out.append(run(name, a.cap, a.ceiling, per_worker=a.reserve, model=a.model, auto=a.auto, role=a.role,
-                           **({"host": a.host[0]} if name in ("grok", "claude") and len(a.host) == 1 else {})))
+            row = run(name, a.cap, a.ceiling, per_worker=a.reserve, model=a.model, auto=a.auto, role=a.role,
+                      **({"host": target_host} if name in ("grok", "claude") and target_host else {}))
+            if a.cmd == "show" and name == "grok":
+                row = _annotate_grok_show(row, target_host)
+            out.append(row)
     if a.cmd == "show" and not a.json:
         print(table(out))
     else:

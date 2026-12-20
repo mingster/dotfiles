@@ -839,8 +839,9 @@ class Show(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(ug.main(["show"]), 0)
         text = out.getvalue()
-        for name in ("claude", "cursor", "antigravity/claude", "antigravity/gemini-flash", "antigravity/gemini-pro", "no fresh"):
+        for name in ("claude", "grok", "antigravity/claude", "antigravity/gemini-flash", "antigravity/gemini-pro", "no fresh"):
             self.assertIn(name, text)
+        self.assertNotIn("cursor included", text)
         self.assertEqual(len([l for l in text.splitlines() if l.startswith("claude")]), 1)
 
     def test_show_grok_prints_a_line_without_json(self):
@@ -852,12 +853,128 @@ class Show(unittest.TestCase):
             self.assertEqual(len(line), 1)
             self.assertIn("allowed" if live == 0 else "blocked", line[0])
 
+    def test_show_grok_weekly_and_402_blocked_display_reason_reset_and_running(self):
+        for text, expected_tag in (("You hit your weekly limit.", "weekly"),
+                                   ("402 usage balance exhausted", "402")):
+            with self.subTest(expected_tag=expected_tag), tempfile.TemporaryDirectory() as t:
+                block_file = os.path.join(t, "grok-exhausted.json")
+                until = ug.record_grok_exhausted(text, now=NOW, path=block_file)
+                with mock.patch.object(ug, "GROK_BLOCK_FILE", block_file), \
+                        mock.patch.object(ug, "live_workers", return_value=rows(1)), \
+                        mock.patch.object(ug.time, "time", return_value=NOW), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(ug.main(["show", "--provider", "grok"]), 0)
+                line = [l for l in out.getvalue().splitlines() if l.startswith("grok ")][0]
+                self.assertIn("blocked", line)
+                self.assertIn(expected_tag, line)
+                self.assertIn(block_file, line)
+                self.assertIn(" 1 ", line)
+                self.assertGreaterEqual(line.count(ug.local(until)), 2)
+                with mock.patch.object(ug, "GROK_BLOCK_FILE", block_file), \
+                        mock.patch.object(ug, "live_workers", return_value=rows(1)), \
+                        mock.patch.object(ug.time, "time", return_value=NOW), \
+                        contextlib.redirect_stdout(io.StringIO()) as out_json:
+                    self.assertEqual(ug.main(["show", "--provider", "grok", "--json"]), 0)
+                row = json.loads(out_json.getvalue())
+                self.assertEqual((row["verdict"], row["running"], row["resets_local"]), ("blocked", 1, ug.local(until)))
+
+    def test_show_grok_hosts_notes_and_matching_host(self):
+        cases = [
+            ([], "grok_hosts is empty"),
+            (["host-b"], "host-a not in grok_hosts"),
+            (["HOST-A"], None),
+        ]
+        for hosts, expected in cases:
+            with self.subTest(hosts=hosts), tempfile.TemporaryDirectory() as t:
+                cfg = os.path.join(t, "fleet-pull.json")
+                with open(cfg, "w") as handle:
+                    json.dump({"grok_hosts": hosts}, handle)
+                with mock.patch.dict(os.environ, {"FLEET_PULL_CONFIG": cfg}), \
+                        mock.patch.object(ug, "this_host", return_value="host-a"), \
+                        mock.patch.object(ug, "live_workers", return_value=rows(1)), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(ug.main(["show", "--provider", "grok"]), 0)
+                line = [l for l in out.getvalue().splitlines() if l.startswith("grok ")][0]
+                self.assertIn("allowed", line)
+                self.assertIn(" 1 ", line)
+                self.assertIn("Orca worker state", line)
+                if expected:
+                    self.assertIn(expected, line)
+                    self.assertIn(expected, out.getvalue().splitlines()[-1])
+                else:
+                    self.assertNotIn("not in grok_hosts", line)
+                    self.assertNotIn("grok_hosts is empty", line)
+
+    def test_show_grok_missing_or_malformed_block_file_degrades_safely(self):
+        bad_payloads = ["", "{bad", "[]", "{}", '{"until": true}', '{"until": "nan"}']
+        with tempfile.TemporaryDirectory() as t:
+            missing = os.path.join(t, "missing.json")
+            with mock.patch.object(ug, "GROK_BLOCK_FILE", missing), \
+                    mock.patch.object(ug, "live_workers", return_value=rows(0)), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(ug.main(["show", "--provider", "grok"]), 0)
+            self.assertIn("allowed", [l for l in out.getvalue().splitlines() if l.startswith("grok ")][0])
+            for idx, payload in enumerate(bad_payloads):
+                with self.subTest(payload=payload):
+                    bad = os.path.join(t, f"bad-{idx}.json")
+                    with open(bad, "w") as handle:
+                        handle.write(payload)
+                    with mock.patch.object(ug, "GROK_BLOCK_FILE", bad), \
+                            mock.patch.object(ug, "live_workers", return_value=rows(1)), \
+                            contextlib.redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(ug.main(["show", "--provider", "grok"]), 0)
+                    line = [l for l in out.getvalue().splitlines() if l.startswith("grok ")][0]
+                    self.assertIn("unknown", line)
+                    self.assertIn("grok-exhausted.json", line)
+                    self.assertIn(" 1 ", line)
+            with mock.patch.object(ug, "GROK_BLOCK_FILE", t), \
+                    mock.patch.object(ug, "live_workers", return_value=rows(0)), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(ug.main(["show", "--provider", "grok"]), 0)
+            self.assertIn("unknown", [l for l in out.getvalue().splitlines() if l.startswith("grok ")][0])
+
+    def test_show_grok_missing_or_malformed_fleet_pull_config_degrades_safely(self):
+        with tempfile.TemporaryDirectory() as t:
+            missing = os.path.join(t, "missing-pull.json")
+            with mock.patch.dict(os.environ, {"FLEET_PULL_CONFIG": missing}), \
+                    mock.patch.object(ug, "live_workers", return_value=rows(0)), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(ug.main(["show", "--provider", "grok"]), 0)
+            self.assertNotIn("fleet pull config", out.getvalue())
+            for idx, (payload, expected) in enumerate((
+                ("", "fleet pull config unreadable or malformed"),
+                ("{bad", "fleet pull config unreadable or malformed"),
+                ("[]", "fleet pull config unreadable or malformed"),
+                ('{"grok_hosts": "host-a"}', "fleet pull config grok_hosts is not a list"),
+            )):
+                with self.subTest(payload=payload):
+                    cfg = os.path.join(t, f"pull-{idx}.json")
+                    with open(cfg, "w") as handle:
+                        handle.write(payload)
+                    with mock.patch.dict(os.environ, {"FLEET_PULL_CONFIG": cfg}), \
+                            mock.patch.object(ug, "live_workers", return_value=rows(0)), \
+                            contextlib.redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(ug.main(["show", "--provider", "grok"]), 0)
+                    self.assertIn(expected, out.getvalue())
+            with mock.patch.dict(os.environ, {"FLEET_PULL_CONFIG": t}), \
+                    mock.patch.object(ug, "live_workers", return_value=rows(0)), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(ug.main(["show", "--provider", "grok"]), 0)
+            self.assertIn("fleet pull config unreadable or malformed", out.getvalue())
+
+    def test_show_provider_cursor_still_works(self):
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(ug, "STATE", t), \
+                mock.patch.dict(ug.READERS, {"cursor": lambda: None}), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(ug.main(["show", "--provider", "cursor"]), 0)
+        self.assertIn("cursor included", out.getvalue())
+
     def test_show_json_is_a_list(self):
         with tempfile.TemporaryDirectory() as t, mock.patch.object(ug, "STATE", t), \
                 mock.patch.dict(ug.READERS, {"claude": lambda: None}), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             ug.main(["show", "--json"])
-        self.assertEqual(sorted(r["provider"] for r in json.loads(out.getvalue())), ["antigravity/claude", "antigravity/gemini-flash", "antigravity/gemini-pro", "claude", "cursor"])
+        self.assertEqual(sorted(r["provider"] for r in json.loads(out.getvalue())), ["antigravity/claude", "antigravity/gemini-flash", "antigravity/gemini-pro", "claude", "grok"])
 
 
 def summary(pct, ends=FUT, began=NOW - 29 * 86400, enabled=True):
@@ -1532,7 +1649,7 @@ class PickOrder(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as out:
             ug.main(["show"])
         self.assertEqual(out.getvalue().splitlines()[-1],
-                         "pick order now: claude 64.0 pts/day, cursor no reliable Cursor included-usage reading; read the Cursor dashboard, antigravity/claude GetUserStatus returned no fresh valid pool quota, antigravity/gemini-flash GetUserStatus returned no fresh valid pool quota, antigravity/gemini-pro GetUserStatus returned no fresh valid pool quota")
+                         "pick order now: claude 64.0 pts/day, grok allowed (0 running), antigravity/claude GetUserStatus returned no fresh valid pool quota, antigravity/gemini-flash GetUserStatus returned no fresh valid pool quota, antigravity/gemini-pro GetUserStatus returned no fresh valid pool quota")
 
     def test_show_handles_a_stale_weekly_ceiling_without_daily_numbers(self):
         reading = {"pct": 96, "resets_at": FUT, "observed_at": NOW - ug.MAX_AGE - 1}
