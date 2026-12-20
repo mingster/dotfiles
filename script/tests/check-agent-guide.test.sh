@@ -29,11 +29,15 @@ Skip `docs/intent/<dir>/spec.md`, `active_run.md`, `intent.md`, `tickets.md`, `a
 `YYYY-MM-DD.md`, `test_*.py`, `~/.claude/state/asks.md` and [web](https://example.com/a.md).
 Skip `.sh` files, `refs/remotes/origin/main:docs/x.md`, `<for example bin/x.sh <sha>>`,
 `bin/owner-approve.sh`, `docs/SDLC.md` and `elon-wait.sh`.
+Skip `CONTEXT.md`, `SOUL.md`, `docs/agents/owner-taste.md`, `docs/agents/ui-walk-facts.md`,
+`.claude/bots/sales-bot.md`, `.claude/bots/support-bot.md` and `.claude/bots/support-<project>.md`.
 DOC
 echo 'See `docs/agents/team.md`.' >"$guide/.claude/agents/dev.md"
 
 expect "clean fixture passes" 0 "" --
 
+echo 'See `.claude/bots/gone.md`.' >"$guide/.claude/agents/dev.md"
+expect "missing non-allowlisted bot file fails" 1 ".claude/bots/gone.md" --
 echo 'See `docs/agents/gone.md`.' >"$guide/.claude/agents/dev.md"
 expect "missing backticked path fails" 1 "docs/agents/gone.md" --
 echo 'See [x](gone.md).' >"$guide/.claude/agents/dev.md"
