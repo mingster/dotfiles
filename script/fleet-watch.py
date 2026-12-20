@@ -6650,7 +6650,7 @@ REWORK_STEP_TAIL_LINES = 40
 
 
 _BODY_GATE_COMMENT_RE = re.compile(
-    r'^\s*(?:pr-body-gate|body[- ]gate)\s*:|^\s*verifier not started:.*\bPR body\b',
+    r'^\s*(?:pr[- ]body[- ]gate|body[- ]gate)\s*:|^\s*verifier not started:.*\bPR body\b',
     re.I | re.M,
 )
 _RECEIPT_HEADER_RE = re.compile(r'^\s*(?:Checks|Review|Verdict)\s*:', re.I)

@@ -156,24 +156,29 @@ class WakeExistingDispatch(unittest.TestCase):
             self.assertIn('rework_fail_builder=9', bits)
 
     def test_body_gate_comment_wakes_builder_dispatch_once_per_head(self):
-        pr = {
-            'number': 9, 'state': 'OPEN', 'isDraft': False, 'headRefOid': HEAD, 'headRefName': 'feature/x',
-            'body': 'Closes #14181\nmissing self check',
-            'comments': [BODY_GATE_COMMENT],
-            'statusCheckRollup': [{'name': 'ci', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}],
-            'labels': [],
-        }
-        with tempfile.TemporaryDirectory() as root:
-            state = {'issue_scan_backlog_sweep_at': 1}
-            starts, sent, _n, bits, state = run_scan(root, prs=[pr], workers=[builder()], state=state)
-            self.assertEqual(starts, [])
-            self.assertEqual(len(sent), 1)
-            self.assertEqual(sent[0][sent[0].index('--to') + 1], 'dispatch:ctx_b1')
-            self.assertIn('pr-body-gate', sent[0][sent[0].index('--body') + 1])
-            self.assertIn('rework_wake_dispatch=9:ctx_b1', bits)
-            # Second pass at same head does not wake again.
-            _s2, sent2, _n2, _b2, _st2 = run_scan(root, prs=[pr], workers=[builder()], state=state)
-            self.assertEqual(sent2, [])
+        for comment in (
+            BODY_GATE_COMMENT,
+            {'body': 'PR body gate: FAIL head=%s\nPR body fails pr-body-gate: missing Self-check' % HEAD,
+             'createdAt': '2026-12-20T09:05:00Z'},
+        ):
+            pr = {
+                'number': 9, 'state': 'OPEN', 'isDraft': False, 'headRefOid': HEAD, 'headRefName': 'feature/x',
+                'body': 'Closes #14181\nmissing self check',
+                'comments': [comment],
+                'statusCheckRollup': [{'name': 'ci', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}],
+                'labels': [],
+            }
+            with tempfile.TemporaryDirectory() as root:
+                state = {'issue_scan_backlog_sweep_at': 1}
+                starts, sent, _n, bits, state = run_scan(root, prs=[pr], workers=[builder()], state=state)
+                self.assertEqual(starts, [])
+                self.assertEqual(len(sent), 1, comment['body'])
+                self.assertEqual(sent[0][sent[0].index('--to') + 1], 'dispatch:ctx_b1')
+                self.assertIn('body-gate', sent[0][sent[0].index('--body') + 1].lower())
+                self.assertIn('rework_wake_dispatch=9:ctx_b1', bits)
+                # Second pass at same head does not wake again.
+                _s2, sent2, _n2, _b2, _st2 = run_scan(root, prs=[pr], workers=[builder()], state=state)
+                self.assertEqual(sent2, [])
 
     def test_stale_body_gate_comment_does_not_wake_when_body_is_valid(self):
         for comment in (
