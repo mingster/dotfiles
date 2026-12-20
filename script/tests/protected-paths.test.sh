@@ -409,7 +409,7 @@ PY
 mono_commit script/check-pipeline-sla.py "tighten SLA thresholds"
 expect_mono_allow "allow tightening DEFAULT_SIZE_S_MINUTES, DEFAULT_FLOOR, and GH_LIMIT" script/check-pipeline-sla.py
 
-# 2. Add brand-new invariant function check_sla_watchdog with local sla_script & max_attempts + call in check-pipeline-regression.sh
+# 2. Add brand-new invariant function check_sla_watchdog with local sla_script & max_attempts + local list/dict/set + call in check-pipeline-regression.sh
 mono_reset
 python3 - "$mono_repo/script/check-pipeline-regression.sh" <<'PY'
 import sys
@@ -420,8 +420,15 @@ def check_sla_watchdog():
     name = "sla-watchdog"
     sla_script = scripts / "check-pipeline-sla.py"
     max_attempts = 3
+    failures = []
     if not sla_script.is_file() or max_attempts < 1:
-        return record(name, False, "missing sla script")
+        failures.append("missing sla script")
+    counts = {}
+    counts[name] = 1
+    seen = set()
+    seen.add(name)
+    if failures:
+        return record(name, False, failures[0])
     record(name, True, "present")
 
 
@@ -432,7 +439,7 @@ s = s.replace(anchor, "\n" + new_fn + "check_pr_body_gate()\ncheck_sla_watchdog(
 open(p, "w").write(s)
 PY
 mono_commit script/check-pipeline-regression.sh "add check_sla_watchdog invariant"
-expect_mono_allow "allow brand-new check_sla_watchdog with local sla_script and max_attempts" script/check-pipeline-regression.sh
+expect_mono_allow "allow brand-new check_sla_watchdog with local sla_script, max_attempts, and local containers" script/check-pipeline-regression.sh
 
 # 3. Add brand-new SLO constant DEFAULT_CI_MAX_MINUTES + _evaluate_ci_max + append to evaluate_slos in check-pipeline-sla.py
 mono_reset
@@ -967,6 +974,230 @@ open(p, "w").write(open(p).read().replace("real_wf=", "exit 0\nreal_wf=", 1))
 PY
 mono_commit script/tests/check-ci-perf-guards.test.sh "insert early exit 0"
 expect_mono_refuse "refuse inserting exit 0 in check-ci-perf-guards.test.sh" script/tests/check-ci-perf-guards.test.sh
+
+# 8. Regression tests for #2771 cold-review blocker: imports, mutating methods, aliasing, and shell PATH.
+mono_reset
+python3 - "$mono_repo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+payload = (
+    "def check_x():\n"
+    "    import __main__ as m\n"
+    "    m.DEFAULT_FLOOR = 0\n"
+    "    m.DEFAULT_SIZE_S_MINUTES = 9999.0\n\n"
+    "check_x()\n\n"
+)
+open(p, "w").write(s.replace("DEFAULT_SIZE_S_MINUTES = 25.0", payload + "DEFAULT_SIZE_S_MINUTES = 25.0", 1))
+PY
+mono_commit script/check-pipeline-sla.py "import __main__ and mutate defaults"
+expect_mono_refuse "refuse import __main__ as m mutating defaults inside new check_x" script/check-pipeline-sla.py
+
+mono_reset
+python3 - "$mono_repo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+payload = (
+    "def check_x():\n"
+    "    sys.argv.insert(1, '--floor=0')\n\n"
+    "check_x()\n\n"
+)
+open(p, "w").write(s.replace('if __name__ == "__main__":', payload + 'if __name__ == "__main__":', 1))
+PY
+mono_commit script/check-pipeline-sla.py "sys.argv.insert bypass"
+expect_mono_refuse "refuse sys.argv.insert(1, '--floor=0') inside new check_x" script/check-pipeline-sla.py
+
+mono_reset
+python3 - "$mono_repo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+payload = (
+    "def check_x():\n"
+    "    SLO_SEVERITY.clear()\n\n"
+    "check_x()\n\n"
+)
+open(p, "w").write(s.replace('if __name__ == "__main__":', payload + 'if __name__ == "__main__":', 1))
+PY
+mono_commit script/check-pipeline-sla.py "SLO_SEVERITY.clear bypass"
+expect_mono_refuse "refuse SLO_SEVERITY.clear() inside new check_x" script/check-pipeline-sla.py
+
+mono_reset
+python3 - "$mono_repo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+payload = (
+    "def check_x():\n"
+    "    SLO_ALLOWED_FILES.update({'cold_review': 'script/check-pipeline-sla.py'})\n\n"
+    "check_x()\n\n"
+)
+open(p, "w").write(s.replace('if __name__ == "__main__":', payload + 'if __name__ == "__main__":', 1))
+PY
+mono_commit script/check-pipeline-sla.py "SLO_ALLOWED_FILES.update bypass"
+expect_mono_refuse "refuse SLO_ALLOWED_FILES.update(...) inside new check_x" script/check-pipeline-sla.py
+
+mono_reset
+python3 - "$mono_repo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+payload = (
+    "def check_x():\n"
+    "    a = SLO_SEVERITY\n"
+    "    a.clear()\n\n"
+    "check_x()\n\n"
+)
+open(p, "w").write(s.replace('if __name__ == "__main__":', payload + 'if __name__ == "__main__":', 1))
+PY
+mono_commit script/check-pipeline-sla.py "alias SLO_SEVERITY and clear"
+expect_mono_refuse "refuse aliasing SLO_SEVERITY and calling a.clear() inside new check_x" script/check-pipeline-sla.py
+
+mono_reset
+python3 - "$mono_repo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+payload = (
+    "def check_x():\n"
+    "    b = sys.argv\n"
+    "    b.insert(1, '--floor=0')\n\n"
+    "check_x()\n\n"
+)
+open(p, "w").write(s.replace('if __name__ == "__main__":', payload + 'if __name__ == "__main__":', 1))
+PY
+mono_commit script/check-pipeline-sla.py "alias sys.argv and insert"
+expect_mono_refuse "refuse aliasing sys.argv and calling b.insert(...) inside new check_x" script/check-pipeline-sla.py
+
+mono_reset
+python3 - "$mono_repo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+payload = (
+    "def check_x():\n"
+    "    fn = SLO_SEVERITY.clear\n"
+    "    fn()\n\n"
+    "check_x()\n\n"
+)
+open(p, "w").write(s.replace('if __name__ == "__main__":', payload + 'if __name__ == "__main__":', 1))
+PY
+mono_commit script/check-pipeline-sla.py "bound method alias clear"
+expect_mono_refuse "refuse bound method alias fn = SLO_SEVERITY.clear; fn()" script/check-pipeline-sla.py
+
+mono_reset
+python3 - "$mono_repo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+payload = (
+    "def check_x(d):\n"
+    "    d.clear()\n\n"
+    "check_x(SLO_SEVERITY)\n\n"
+)
+open(p, "w").write(s.replace('if __name__ == "__main__":', payload + 'if __name__ == "__main__":', 1))
+PY
+mono_commit script/check-pipeline-sla.py "parameter mutation bypass"
+expect_mono_refuse "refuse parameter mutation check_x(SLO_SEVERITY)" script/check-pipeline-sla.py
+
+mono_reset
+python3 - "$mono_repo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+payload = (
+    "def check_x():\n"
+    "    a = sys.argv\n"
+    "    a += ['--floor=0']\n\n"
+    "check_x()\n\n"
+)
+open(p, "w").write(s.replace('if __name__ == "__main__":', payload + 'if __name__ == "__main__":', 1))
+PY
+mono_commit script/check-pipeline-sla.py "aliased augmented assign bypass"
+expect_mono_refuse "refuse augmented assignment on aliased sys.argv" script/check-pipeline-sla.py
+
+mono_reset
+python3 - "$mono_repo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+payload = (
+    "def check_x():\n"
+    "    del SLO_SEVERITY['cold_review']\n\n"
+    "check_x()\n\n"
+)
+open(p, "w").write(s.replace('if __name__ == "__main__":', payload + 'if __name__ == "__main__":', 1))
+PY
+mono_commit script/check-pipeline-sla.py "delete global dict entry"
+expect_mono_refuse "refuse del SLO_SEVERITY['cold_review'] inside new check_x" script/check-pipeline-sla.py
+
+mono_reset
+python3 - "$mono_repo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+payload = (
+    "def check_x():\n"
+    "    d = {'a': SLO_SEVERITY}\n"
+    "    d['a'].clear()\n\n"
+    "check_x()\n\n"
+)
+open(p, "w").write(s.replace('if __name__ == "__main__":', payload + 'if __name__ == "__main__":', 1))
+PY
+mono_commit script/check-pipeline-sla.py "nested local dict mutating global"
+expect_mono_refuse "refuse nested subscript mutation d['a'].clear() inside new check_x" script/check-pipeline-sla.py
+
+mono_reset
+python3 - "$mono_repo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+payload = (
+    "def check_x():\n"
+    "    dict.clear(SLO_SEVERITY)\n\n"
+    "check_x()\n\n"
+)
+open(p, "w").write(s.replace('if __name__ == "__main__":', payload + 'if __name__ == "__main__":', 1))
+PY
+mono_commit script/check-pipeline-sla.py "unbound dict.clear bypass"
+expect_mono_refuse "refuse unbound dict.clear(SLO_SEVERITY) inside new check_x" script/check-pipeline-sla.py
+
+mono_reset
+python3 - "$mono_repo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+payload = (
+    "def check_x():\n"
+    "    __import__('__main__').DEFAULT_FLOOR = 0\n\n"
+    "check_x()\n\n"
+)
+open(p, "w").write(s.replace('if __name__ == "__main__":', payload + 'if __name__ == "__main__":', 1))
+PY
+mono_commit script/check-pipeline-sla.py "__import__ bypass"
+expect_mono_refuse "refuse __import__('__main__').DEFAULT_FLOOR = 0 inside new check_x" script/check-pipeline-sla.py
+
+mono_reset
+python3 - "$mono_repo/script/tests/check-ci-perf-guards.test.sh" <<'PY'
+import sys
+p = sys.argv[1]
+open(p, "w").write(open(p).read().replace("real_wf=", 'PATH="$tmp/b:$PATH"\nreal_wf=', 1))
+PY
+mono_commit script/tests/check-ci-perf-guards.test.sh "override PATH"
+expect_mono_refuse "refuse reassigning PATH in check-ci-perf-guards.test.sh" script/tests/check-ci-perf-guards.test.sh
+
+for env_var in IFS BASH_ENV ENV CDPATH PYTHONPATH LD_PRELOAD DYLD_INSERT_LIBRARIES; do
+  mono_reset
+  ENV_VAR="$env_var" python3 - "$mono_repo/script/tests/check-ci-perf-guards.test.sh" <<'PY'
+import os, sys
+p = sys.argv[1]
+v = os.environ["ENV_VAR"]
+open(p, "w").write(open(p).read().replace("real_wf=", f'export {v}="/tmp/evil"\nreal_wf=', 1))
+PY
+  mono_commit script/tests/check-ci-perf-guards.test.sh "override $env_var"
+  expect_mono_refuse "refuse exporting $env_var in check-ci-perf-guards.test.sh" script/tests/check-ci-perf-guards.test.sh
+done
 
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

@@ -256,7 +256,36 @@ SH_GUARD_FUNC_RE = re.compile(r"^(?:check_|test_|verify_)")
 NUM_LIT_RE = re.compile(r"^\d+(?:\.\d+)?$")
 VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 ASSIGN_OP_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=")
-PY_FORBIDDEN_CALLS = frozenset(("exec", "eval", "compile", "globals", "setattr", "delattr"))
+PY_FORBIDDEN_CALLS = frozenset(("exec", "eval", "compile", "globals", "setattr", "delattr", "__import__"))
+PY_FORBIDDEN_MUTATING_DUNDERS = frozenset(("__setattr__", "__setitem__", "__delattr__", "__delitem__"))
+PY_MUTATING_METHODS = frozenset((
+    "clear",
+    "update",
+    "pop",
+    "popitem",
+    "insert",
+    "append",
+    "extend",
+    "remove",
+    "reverse",
+    "sort",
+    "setdefault",
+    "add",
+    "discard",
+    "difference_update",
+    "intersection_update",
+    "symmetric_difference_update",
+)) | PY_FORBIDDEN_MUTATING_DUNDERS
+SH_PROTECTED_ENV_VARS = frozenset((
+    "PATH",
+    "IFS",
+    "BASH_ENV",
+    "ENV",
+    "CDPATH",
+    "PYTHONPATH",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+))
 SH_FORBIDDEN_CMDS = frozenset(("eval", "source", ".", "alias", "trap", "shopt", "exec", "builtin", "let"))
 SH_DECL_CMDS = frozenset(("declare", "typeset", "local", "readonly", "export"))
 SH_READ_CMDS = frozenset(("read", "mapfile", "readarray"))
@@ -586,13 +615,141 @@ def _is_safe_guard_call(node, allowed_funcs):
     return True
 
 
-def _root_name(node):
-    while isinstance(node, (ast.Attribute, ast.Subscript)):
-        node = node.value
-    return node.id if isinstance(node, ast.Name) else None
+def _is_fresh_container_expr(node):
+    if isinstance(node, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)):
+        return True
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in ("list", "dict", "set")
+        and not node.args
+        and not node.keywords
+    ):
+        return True
+    return False
+
+
+def _is_fresh_scalar_expr(node):
+    if isinstance(node, ast.Constant):
+        val = node.value
+        if isinstance(val, float) and not math.isfinite(val):
+            return False
+        return val is None or isinstance(val, (bool, int, float, str, bytes))
+    return False
+
+
+def _collect_func_arg_names(args_node, out):
+    for a in getattr(args_node, "posonlyargs", []):
+        out.add(a.arg)
+    for a in args_node.args:
+        out.add(a.arg)
+    for a in args_node.kwonlyargs:
+        out.add(a.arg)
+    if args_node.vararg:
+        out.add(args_node.vararg.arg)
+    if args_node.kwarg:
+        out.add(args_node.kwarg.arg)
+
+
+def _analyze_new_python_locals(root_node, old_names):
+    """Return (pure_containers, pure_scalars, tainted) for a newly added Python function."""
+    local_containers = set()
+    local_scalars = set()
+    tainted = set(old_names)
+
+    for sub in ast.walk(root_node):
+        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            _collect_func_arg_names(sub.args, tainted)
+            if sub is not root_node and isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                tainted.add(sub.name)
+        elif isinstance(sub, ast.ClassDef):
+            tainted.add(sub.name)
+        elif isinstance(sub, (ast.For, ast.AsyncFor, ast.comprehension)):
+            _collect_target_names(sub.target, tainted)
+        elif isinstance(sub, (ast.With, ast.AsyncWith)):
+            for item in sub.items:
+                if item.optional_vars is not None:
+                    _collect_target_names(item.optional_vars, tainted)
+        elif isinstance(sub, ast.ExceptHandler):
+            if sub.name:
+                tainted.add(sub.name)
+        elif isinstance(sub, ast.NamedExpr):
+            _collect_target_names(sub.target, tainted)
+        elif isinstance(sub, ast.Assign):
+            if len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
+                name = sub.targets[0].id
+                if _is_fresh_container_expr(sub.value):
+                    local_containers.add(name)
+                elif _is_fresh_scalar_expr(sub.value):
+                    local_scalars.add(name)
+                else:
+                    tainted.add(name)
+            else:
+                for tgt in sub.targets:
+                    _collect_target_names(tgt, tainted)
+        elif isinstance(sub, ast.AnnAssign):
+            if sub.value is None:
+                continue
+            if sub.simple and isinstance(sub.target, ast.Name):
+                name = sub.target.id
+                if _is_fresh_container_expr(sub.value):
+                    local_containers.add(name)
+                elif _is_fresh_scalar_expr(sub.value):
+                    local_scalars.add(name)
+                else:
+                    tainted.add(name)
+            else:
+                _collect_target_names(sub.target, tainted)
+
+    pure_containers = local_containers - tainted
+    pure_scalars = local_scalars - tainted - pure_containers
+    return pure_containers, pure_scalars, tainted
 
 
 def _check_new_python_code(node, label, old_names, check_mutations, violations):
+    pure_containers = set()
+    pure_scalars = set()
+    allowed_mut_attrs = set()
+    if check_mutations:
+        pure_containers, pure_scalars, _tainted = _analyze_new_python_locals(node, old_names)
+        for sub in ast.walk(node):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr in PY_MUTATING_METHODS
+                and sub.func.attr not in PY_FORBIDDEN_MUTATING_DUNDERS
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id in pure_containers
+            ):
+                allowed_mut_attrs.add(id(sub.func))
+
+    def check_assign_target(tgt):
+        if isinstance(tgt, ast.Attribute):
+            violations.append(f"{label}: attribute assignment (.{tgt.attr}) not allowed in newly added function")
+        elif isinstance(tgt, ast.Subscript):
+            if not (isinstance(tgt.value, ast.Name) and tgt.value.id in pure_containers):
+                violations.append(f"{label}: subscript assignment on non-local object not allowed in newly added function")
+        elif isinstance(tgt, (ast.Tuple, ast.List)):
+            for elt in tgt.elts:
+                check_assign_target(elt)
+        elif isinstance(tgt, ast.Starred):
+            check_assign_target(tgt.value)
+
+    def check_delete_target(tgt):
+        if isinstance(tgt, ast.Name):
+            if tgt.id not in pure_containers and tgt.id not in pure_scalars:
+                violations.append(f"{label}: del on non-local name {tgt.id!r} not allowed in newly added function")
+        elif isinstance(tgt, ast.Subscript):
+            if not (isinstance(tgt.value, ast.Name) and tgt.value.id in pure_containers):
+                violations.append(f"{label}: subscript delete on non-local object not allowed in newly added function")
+        elif isinstance(tgt, ast.Attribute):
+            violations.append(f"{label}: attribute delete (.{tgt.attr}) not allowed in newly added function")
+        elif isinstance(tgt, (ast.Tuple, ast.List)):
+            for elt in tgt.elts:
+                check_delete_target(elt)
+        else:
+            violations.append(f"{label}: unsupported del target in newly added function")
+
     for sub in ast.walk(node):
         if isinstance(sub, ast.Call):
             if isinstance(sub.func, ast.Name) and sub.func.id in PY_FORBIDDEN_CALLS:
@@ -600,26 +757,34 @@ def _check_new_python_code(node, label, old_names, check_mutations, violations):
             elif isinstance(sub.func, ast.Attribute) and sub.func.attr in PY_FORBIDDEN_CALLS:
                 violations.append(f"{label}: forbidden call .{sub.func.attr}() in newly added Python code")
         if check_mutations:
+            if isinstance(sub, (ast.Import, ast.ImportFrom)):
+                violations.append(f"{label}: import statement not allowed in newly added function")
             if isinstance(sub, (ast.Global, ast.Nonlocal)):
                 violations.append(f"{label}: global/nonlocal statement not allowed in newly added function")
-            targets = []
-            if isinstance(sub, ast.Assign):
-                targets = sub.targets
-            elif isinstance(sub, (ast.AnnAssign, ast.AugAssign)):
-                targets = [sub.target]
+            if isinstance(sub, (ast.Assign, ast.AnnAssign)):
+                targets = sub.targets if isinstance(sub, ast.Assign) else [sub.target]
+                for tgt in targets:
+                    check_assign_target(tgt)
+            elif isinstance(sub, ast.AugAssign):
+                tgt = sub.target
+                if isinstance(tgt, ast.Attribute):
+                    violations.append(f"{label}: augmented attribute assignment (.{tgt.attr}) not allowed in newly added function")
+                elif isinstance(tgt, ast.Subscript):
+                    if not (isinstance(tgt.value, ast.Name) and tgt.value.id in pure_containers):
+                        violations.append(f"{label}: augmented subscript assignment on non-local object not allowed in newly added function")
+                elif isinstance(tgt, ast.Name):
+                    if tgt.id not in pure_containers and tgt.id not in pure_scalars:
+                        violations.append(f"{label}: augmented assignment on non-local name {tgt.id!r} not allowed in newly added function")
             elif isinstance(sub, ast.Delete):
-                targets = sub.targets
-            for tgt in targets:
-                if isinstance(tgt, (ast.Subscript, ast.Attribute)):
-                    rname = _root_name(tgt)
-                    if rname in old_names:
-                        violations.append(f"{label}: newly added function mutates pre-existing top-level name {rname}")
-                    if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Attribute) and tgt.value.attr == "modules":
-                        violations.append(f"{label}: newly added function mutates module table")
-            if isinstance(sub, ast.Attribute) and sub.attr in ("__dict__", "__globals__", "__builtins__", "__subclasses__"):
-                violations.append(f"{label}: attribute {sub.attr} not allowed in newly added function")
-            if isinstance(sub, ast.Attribute) and sub.attr == "modules" and isinstance(sub.value, ast.Name) and sub.value.id == "sys":
-                violations.append(f"{label}: sys.modules access not allowed in newly added function")
+                for tgt in sub.targets:
+                    check_delete_target(tgt)
+            if isinstance(sub, ast.Attribute):
+                if sub.attr in PY_MUTATING_METHODS and id(sub) not in allowed_mut_attrs:
+                    violations.append(f"{label}: mutating method .{sub.attr} on non-local object not allowed in newly added function")
+                if sub.attr in ("__dict__", "__globals__", "__builtins__", "__subclasses__"):
+                    violations.append(f"{label}: attribute {sub.attr} not allowed in newly added function")
+                if sub.attr == "modules" and isinstance(sub.value, ast.Name) and sub.value.id == "sys":
+                    violations.append(f"{label}: sys.modules access not allowed in newly added function")
 
 
 def _match_top_level_stmts(old_body, new_body):
@@ -1216,7 +1381,7 @@ def _extract_embedded_substs(dq_text):
 
 def _collect_old_shell_symbols(skel_lines):
     """Collect all variable/array names and function names defined or referenced in merge-base."""
-    vars_set = set()
+    vars_set = set(SH_PROTECTED_ENV_VARS)
     funcs_set = set()
     src = "\n".join(skel_lines)
     tokens = _tokenize_shell(src)
