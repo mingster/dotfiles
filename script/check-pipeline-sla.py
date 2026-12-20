@@ -62,6 +62,7 @@ DEFAULT_REVIEW_SLA_MINUTES = 10.0
 DEFAULT_FLOOR = 12
 DEFAULT_REPEAT_THRESHOLD = 2
 GH_LIMIT = 200
+DEFAULT_SLO_ALLOWED_FILE = "script/fleet-watch.py"
 
 SLO_SEVERITY = {
     "pr_cycle_time": "P0",
@@ -920,7 +921,11 @@ def _find_open_regression_issue(issue_repo: str, title: str, run=subprocess.run)
 
 def _regression_issue_body(slo: dict, streak: int, checked_at: str) -> str:
     details = json.dumps(slo.get("breaches") or [], indent=2)
-    allowed_file = SLO_ALLOWED_FILES.get(slo["id"], "script/check-pipeline-sla.py")
+    allowed_file = SLO_ALLOWED_FILES.get(slo["id"], DEFAULT_SLO_ALLOWED_FILE)
+    if "check-pipeline-sla.py" in allowed_file:
+        raise ValueError(
+            f"SLO {slo['id']} Allowed files must not self-target {allowed_file}"
+        )
     return (
         f"Automated SLA watchdog filed this issue after {streak} consecutive breaches "
         f"of `{slo['id']}` (last checked {checked_at}).\n\n"

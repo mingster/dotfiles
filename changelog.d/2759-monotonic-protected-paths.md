@@ -1,0 +1,2 @@
+- Add asymmetric monotonic guard checks in `script/lib/protected-paths.sh` using merge-base vs head structural comparison (Python `ast.parse()`, JSON path comparison, and shell guard/invariant checks) so tightening/adding passes normally while loosening/deleting requires `Owner-approved:`. (#2759)
+- Change `script/check-pipeline-sla.py` unknown-SLO `Allowed files` fallback to `script/fleet-watch.py` and reject self-targeting `check-pipeline-sla.py`. (#2759)

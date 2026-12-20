@@ -306,5 +306,469 @@ else
 fi
 expect_allow "diff touching only script/worker-startup.sh passes with no trailer" "$(git -C "$repo" rev-parse HEAD)" "$startup_diff_path" ""
 
+# ---------------------------------------------------------------------------
+# Phase 1A: asymmetric monotonic guards (#2759 redesign)
+# ---------------------------------------------------------------------------
+
+monotonic_needle="monotonic-guarded"
+
+for p in script/check-pipeline-sla.py script/check-pipeline-regression.sh \
+  script/tests/check-ci-perf-guards.test.sh script/team-audit.sh .agents/ratchets.json; do
+  if monotonic_guarded_path "$p"; then ok "$p is monotonic-guarded"; else bad "$p is monotonic-guarded" "not matched"; fi
+done
+for p in script/worker-startup.sh script/check-pipeline-sla.md README.md; do
+  if monotonic_guarded_path "$p"; then bad "$p is not monotonic-guarded" "matched"; else ok "$p is not monotonic-guarded"; fi
+done
+
+# Helper to run gate in an arbitrary repo with explicit base/head/pr/files/diff.
+run_monotonic_gate() { # <repo_dir> <base_sha> <head_sha> <pr_num> <files_json> <diff_text>
+  local rdir=$1 bsha=$2 hsha=$3 pr_num=$4 fjson=$5 dtext=$6
+  # shellcheck disable=SC2034,SC2329
+  (
+    set -euo pipefail
+    cd "$rdir"
+    pr=$pr_num
+    head=$hsha
+    files=$fjson
+    diff=$dtext
+    info=$(jq -n --arg b "$bsha" '{baseRefOid:$b,comments:[]}')
+    field() { jq -r "$1" <<<"$info"; }
+    refuse() { printf 'REFUSED:%s\n' "$*"; exit 7; }
+    die() { printf 'DIE:%s\n' "$*"; exit 8; }
+    verdict_carry() { return 1; }
+    check_protected_paths
+    printf 'ALLOWED\n'
+  )
+}
+
+expect_mono_allow() { # <name> <repo_dir> <base> <head> <pr> <path>
+  local out rc fjson dtext
+  fjson=$(jq -n --arg p "$6" '[$p]')
+  dtext=$(git -C "$2" diff "$3...$4" 2>/dev/null || true)
+  out=$(run_monotonic_gate "$2" "$3" "$4" "$5" "$fjson" "$dtext" 2>&1)
+  rc=$?
+  if [ "$rc" -eq 0 ] && [ "$out" = ALLOWED ]; then ok "$1"; else bad "$1" "rc=$rc out=$out"; fi
+}
+
+expect_mono_refuse() { # <name> <repo_dir> <base> <head> <pr> <path> [needle]
+  local out rc fjson dtext needle=${7:-$monotonic_needle}
+  fjson=$(jq -n --arg p "$6" '[$p]')
+  dtext=$(git -C "$2" diff "$3...$4" 2>/dev/null || true)
+  out=$(run_monotonic_gate "$2" "$3" "$4" "$5" "$fjson" "$dtext" 2>&1)
+  rc=$?
+  if [ "$rc" -eq 7 ] && [[ "$out" == *"$needle"* ]]; then ok "$1"; else bad "$1" "rc=$rc out=$out"; fi
+}
+
+# Build a dedicated monotonic test repo seeded with real repo files + a synthetic .agents/ratchets.json.
+mrepo=$tmp/mrepo
+git init -q -b main "$mrepo"
+git -C "$mrepo" config core.hooksPath "$tmp/hooks"
+mkdir -p "$mrepo/script/tests" "$mrepo/.agents"
+cp "$root/script/check-pipeline-sla.py" "$mrepo/script/check-pipeline-sla.py"
+cp "$root/script/check-pipeline-regression.sh" "$mrepo/script/check-pipeline-regression.sh"
+cp "$root/script/tests/check-ci-perf-guards.test.sh" "$mrepo/script/tests/check-ci-perf-guards.test.sh"
+cp "$root/script/team-audit.sh" "$mrepo/script/team-audit.sh"
+cat > "$mrepo/.agents/ratchets.json" <<'JSON'
+{
+  "a": {"max_seconds": 60},
+  "b": {"max_seconds": 30},
+  "enabled": true,
+  "min_tests": 10
+}
+JSON
+git -C "$mrepo" add -A
+git -C "$mrepo" commit -q -m "seed monotonic baseline"
+mbase=$(git -C "$mrepo" rev-parse HEAD)
+
+mreset() { git -C "$mrepo" checkout -q -B mfeat "$mbase"; }
+mcommit() { # <msg>
+  git -C "$mrepo" add -A
+  git -C "$mrepo" commit -q -m "$1"
+  git -C "$mrepo" rev-parse HEAD
+}
+
+# --- Python AST checks ---
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("DEFAULT_SIZE_S_MINUTES = 25.0", "DEFAULT_SIZE_S_MINUTES = 15.0", 1)
+s = s.replace("DEFAULT_FLOOR = 12", "DEFAULT_FLOOR = 16", 1)
+s = s.replace("DEFAULT_REPEAT_THRESHOLD = 2", "DEFAULT_REPEAT_THRESHOLD = 1", 1)
+s = s.replace("GH_LIMIT = 200", "GH_LIMIT = 500", 1)
+p.write_text(s)
+PY
+mh=$(mcommit "tighten SLA thresholds and raise GH_LIMIT")
+expect_mono_allow "Python tightening ceilings, raising floor, raising GH_LIMIT passes without trailer" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("GH_LIMIT = 200", "GH_LIMIT = 50", 1)
+p.write_text(s)
+PY
+mh=$(mcommit "lower GH_LIMIT")
+expect_mono_refuse "Python lowering GH_LIMIT (floor) is refused without trailer" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("DEFAULT_SIZE_S_MINUTES = 25.0", "DEFAULT_SIZE_S_MINUTES = 25.0 * 4", 1)
+p.write_text(s)
+PY
+mh=$(mcommit "loosen SLA via constant arithmetic")
+expect_mono_refuse "Python arithmetic loosening on constant assignment is refused" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+# Multi-line trailing-comma typed default param: arithmetic (* 10)
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace(
+    "size_s_minutes: float = DEFAULT_SIZE_S_MINUTES,",
+    "size_s_minutes: float = DEFAULT_SIZE_S_MINUTES * 10,",
+    1,
+)
+p.write_text(s)
+PY
+mh=$(mcommit "loosen typed default param with * 10")
+expect_mono_refuse "Python trailing-comma typed default param arithmetic (* 10) is refused" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+# Multi-line trailing-comma typed default param: plain numeric (25.0 -> 999.0)
+mreset
+cat > "$mrepo/script/check-pipeline-sla.py" <<'PY'
+DEFAULT_SIZE_S_MINUTES = 25.0
+
+def evaluate_slos(
+    snapshot,
+    *,
+    size_s_minutes: float = 25.0,
+):
+    return evaluate_inner(
+        snapshot,
+        size_s_minutes=25.0,
+    )
+
+def evaluate_inner(snapshot, *, size_s_minutes=25.0):
+    return size_s_minutes
+PY
+py_num_base=$(mcommit "seed numeric trailing-comma fixture")
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace("size_s_minutes: float = 25.0,", "size_s_minutes: float = 999.0,", 1))
+PY
+mh=$(mcommit "loosen numeric typed default param")
+expect_mono_refuse "Python trailing-comma typed default param plain numeric (25.0 -> 999.0) is refused" "$mrepo" "$py_num_base" "$mh" "" "script/check-pipeline-sla.py"
+
+# Multi-line trailing-comma kwarg: plain numeric (25.0 -> 999.0)
+git -C "$mrepo" checkout -q -B mfeat-kw "$py_num_base"
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace("size_s_minutes=25.0,", "size_s_minutes=999.0,", 1))
+PY
+mh=$(mcommit "loosen numeric kwarg with trailing comma")
+expect_mono_refuse "Python trailing-comma kwarg plain numeric (25.0 -> 999.0) is refused" "$mrepo" "$py_num_base" "$mh" "" "script/check-pipeline-sla.py"
+
+# Multi-line trailing-comma kwarg: arithmetic (* 10)
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = "size_s_minutes=args.size_s_minutes,"
+new = "size_s_minutes=args.size_s_minutes * 10,"
+assert old in s
+p.write_text(s.replace(old, new, 1))
+PY
+mh=$(mcommit "loosen trailing-comma kwarg with non-constant * 10")
+expect_mono_refuse "Python trailing-comma kwarg non-constant arithmetic (* 10) fails closed" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+# AugAssign: += 100 on ceiling, -= 5 on floor, tightening -= 5 / += 5
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace(
+    "    open_prs = list(snapshot.get(\"open_prs\") or [])",
+    "    size_s_minutes += 100\n    open_prs = list(snapshot.get(\"open_prs\") or [])",
+    1,
+)
+p.write_text(s)
+PY
+mh=$(mcommit "AugAssign += 100 on ceiling")
+expect_mono_refuse "Python AugAssign (+= 100) on ceiling is refused" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace(
+    "    open_prs = list(snapshot.get(\"open_prs\") or [])",
+    "    floor -= 5\n    open_prs = list(snapshot.get(\"open_prs\") or [])",
+    1,
+)
+p.write_text(s)
+PY
+mh=$(mcommit "AugAssign -= 5 on floor")
+expect_mono_refuse "Python AugAssign (-= 5) on floor is refused" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace(
+    "    open_prs = list(snapshot.get(\"open_prs\") or [])",
+    "    size_s_minutes -= 5\n    floor += 2\n    open_prs = list(snapshot.get(\"open_prs\") or [])",
+    1,
+)
+p.write_text(s)
+PY
+mh=$(mcommit "tightening AugAssign on ceiling and floor")
+expect_mono_allow "Python tightening AugAssign (-= on ceiling, += on floor) passes without trailer" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+# Deleting _evaluate_cold_review call from evaluate_slos
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = "        _evaluate_cold_review(open_prs, now_dt, review_sla_minutes),\n"
+assert old in s
+p.write_text(s.replace(old, "", 1))
+PY
+mh=$(mcommit "delete _evaluate_cold_review SLO call")
+expect_mono_refuse "Python deleting _evaluate_cold_review call is refused" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+# Adding a new guard function and keeping all existing checks passes
+mreset
+cat >> "$mrepo/script/check-pipeline-sla.py" <<'PY'
+
+
+def _evaluate_extra_guard(snapshot):
+    assert snapshot is not None
+    return True
+PY
+mh=$(mcommit "add extra guard")
+expect_mono_allow "Python adding a new guard function passes without trailer" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+# Unparseable Python fails closed
+mreset
+printf 'def broken(:\n' >> "$mrepo/script/check-pipeline-sla.py"
+mh=$(mcommit "break python syntax")
+expect_mono_refuse "Python SyntaxError in head fails closed" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+# Deleting a guarded file is refused
+mreset
+git -C "$mrepo" rm -q script/check-pipeline-sla.py
+mh=$(mcommit "delete guarded file")
+expect_mono_refuse "deleting a monotonic-guarded file is refused without trailer" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+# --- Owner-approved trailer acceptance & intent rejection ---
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace("DEFAULT_SIZE_S_MINUTES = 25.0", "DEFAULT_SIZE_S_MINUTES = 40.0", 1))
+PY
+mh=$(mcommit $'loosen SLA with owner approval\n\nOwner-approved: mingster 2026-12-20 (chat)')
+expect_mono_allow "Python loosening WITH valid Owner-approved trailer passes" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+mreset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace("DEFAULT_SIZE_S_MINUTES = 25.0", "DEFAULT_SIZE_S_MINUTES = 40.0", 1))
+PY
+mh=$(mcommit $'loosen SLA with intent trailer\n\nOwner-approved: intent example/repo#77 accepted 2026-11-27')
+expect_mono_refuse "Python loosening with intent trailer does NOT qualify" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-sla.py"
+
+# --- JSON structural checks (single-line, reordered sibling, unfetched PR head, advanced main merge-base) ---
+mremote=$tmp/mremote.git
+git init -q --bare "$mremote"
+mclone=$tmp/mclone
+git clone -q "$mremote" "$mclone" 2>/dev/null || { git init -q -b main "$mclone"; git -C "$mclone" remote add origin "$mremote"; }
+git -C "$mclone" config core.hooksPath "$tmp/hooks"
+
+# Push initial baseline to remote main, then advance main on key 'c' and 'b'.
+git -C "$mrepo" checkout -q main
+git -C "$mrepo" push -q "$mremote" main:refs/heads/main
+
+# PR 101: pure tightening on 'a' (branched from mbase, before main advances)
+git -C "$mrepo" checkout -q -B pr-101 "$mbase"
+cat > "$mrepo/.agents/ratchets.json" <<'JSON'
+{
+  "a": {"max_seconds": 45},
+  "b": {"max_seconds": 30},
+  "enabled": true,
+  "min_tests": 10
+}
+JSON
+pr101_head=$(mcommit "tighten ratchet a")
+git -C "$mrepo" push -q "$mremote" "$pr101_head:refs/pull/101/head"
+
+# PR 102: single-line JSON loosening on 'b' (unfetched in mclone)
+git -C "$mrepo" checkout -q -B pr-102 "$mbase"
+printf '{"a": {"max_seconds": 60}, "b": {"max_seconds": 999}, "enabled": true, "min_tests": 10}\n' > "$mrepo/.agents/ratchets.json"
+pr102_head=$(mcommit "single-line json loosen")
+git -C "$mrepo" push -q "$mremote" "$pr102_head:refs/pull/102/head"
+
+# PR 103: reordered multi-line sibling JSON loosening (a: 60->30 swapped with b: 30->50)
+git -C "$mrepo" checkout -q -B pr-103 "$mbase"
+cat > "$mrepo/.agents/ratchets.json" <<'JSON'
+{
+  "b": {"max_seconds": 50},
+  "a": {"max_seconds": 30},
+  "enabled": true,
+  "min_tests": 10
+}
+JSON
+pr103_head=$(mcommit "reordered sibling json loosen")
+git -C "$mrepo" push -q "$mremote" "$pr103_head:refs/pull/103/head"
+
+# PR 104: reordered sibling loosening WITH Owner-approved trailer
+git -C "$mrepo" checkout -q -B pr-104 "$mbase"
+cat > "$mrepo/.agents/ratchets.json" <<'JSON'
+{
+  "b": {"max_seconds": 50},
+  "a": {"max_seconds": 30},
+  "enabled": true,
+  "min_tests": 10
+}
+JSON
+pr104_head=$(mcommit $'reordered sibling json loosen approved\n\nOwner-approved: mingster 2026-12-20 (chat)')
+git -C "$mrepo" push -q "$mremote" "$pr104_head:refs/pull/104/head"
+
+# Advance main with new key 'c' and tightened 'b' (25) AFTER PRs branched from mbase
+git -C "$mrepo" checkout -q main
+cat > "$mrepo/.agents/ratchets.json" <<'JSON'
+{
+  "a": {"max_seconds": 60},
+  "b": {"max_seconds": 25},
+  "c": {"max_seconds": 20},
+  "enabled": true,
+  "min_tests": 10
+}
+JSON
+main_advanced=$(mcommit "advance main ratchets")
+git -C "$mrepo" push -q "$mremote" main:refs/heads/main
+
+# Run checks from mclone where PR heads are NOT fetched yet!
+expect_mono_allow "unfetched PR pure tightening on a passes even after main advances on b and c" "$mclone" "$main_advanced" "$pr101_head" "101" ".agents/ratchets.json"
+expect_mono_refuse "unfetched PR single-line JSON loosening is refused without trailer" "$mclone" "$main_advanced" "$pr102_head" "102" ".agents/ratchets.json"
+expect_mono_refuse "unfetched PR reordered sibling JSON loosening (60->30 + 30->50) is refused" "$mclone" "$main_advanced" "$pr103_head" "103" ".agents/ratchets.json"
+expect_mono_allow "unfetched PR JSON loosening WITH Owner-approved trailer passes" "$mclone" "$main_advanced" "$pr104_head" "104" ".agents/ratchets.json"
+
+# JSON key removal & boolean disable
+git -C "$mrepo" checkout -q -B mfeat-json-del "$mbase"
+cat > "$mrepo/.agents/ratchets.json" <<'JSON'
+{
+  "a": {"max_seconds": 60},
+  "enabled": false,
+  "min_tests": 10
+}
+JSON
+mh=$(mcommit "remove json key and disable bool guard")
+expect_mono_refuse "JSON removing key and disabling boolean guard is refused" "$mrepo" "$mbase" "$mh" "" ".agents/ratchets.json"
+
+# --- Shell monotonic checks ---
+# Deleting receipt_check call in team-audit.sh
+mreset
+python3 - "$mrepo/script/team-audit.sh" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = 'receipt_check "$DOTFILES" templates/agent-team/.claude/agents\n'
+assert old in s
+p.write_text(s.replace(old, "", 1))
+PY
+mh=$(mcommit "delete receipt_check call")
+expect_mono_refuse "Shell deleting receipt_check call in team-audit.sh is refused" "$mrepo" "$mbase" "$mh" "" "script/team-audit.sh"
+
+# Raising ROLE_WORD_BUDGET in team-audit.sh
+mreset
+python3 - "$mrepo/script/team-audit.sh" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace('BUDGET="${ROLE_WORD_BUDGET:-800}"', 'BUDGET="${ROLE_WORD_BUDGET:-900}"', 1))
+PY
+mh=$(mcommit "raise ROLE_WORD_BUDGET")
+expect_mono_refuse "Shell raising ROLE_WORD_BUDGET ceiling is refused" "$mrepo" "$mbase" "$mh" "" "script/team-audit.sh"
+
+# Tightening ROLE_WORD_BUDGET in team-audit.sh
+mreset
+python3 - "$mrepo/script/team-audit.sh" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace('BUDGET="${ROLE_WORD_BUDGET:-800}"', 'BUDGET="${ROLE_WORD_BUDGET:-600}"', 1))
+PY
+mh=$(mcommit "tighten ROLE_WORD_BUDGET")
+expect_mono_allow "Shell tightening ROLE_WORD_BUDGET passes without trailer" "$mrepo" "$mbase" "$mh" "" "script/team-audit.sh"
+
+# Deleting an invariant branch ('|| { ... return 1; }') inside check-ci-perf-guards.test.sh
+mreset
+python3 - "$mrepo/script/tests/check-ci-perf-guards.test.sh" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = '  grep -Eq \'shard: \\[1, 2, 3, 4\\]\' "$wf" || { echo "missing 4-shard matrix in workflow"; return 1; }\n'
+assert old in s
+p.write_text(s.replace(old, "", 1))
+PY
+mh=$(mcommit "delete invariant branch from check-ci-perf-guards")
+expect_mono_refuse "Shell deleting invariant branch in check-ci-perf-guards.test.sh is refused" "$mrepo" "$mbase" "$mh" "" "script/tests/check-ci-perf-guards.test.sh"
+
+# Deleting 'fail "..."' inside expect_mutation_fails in check-ci-perf-guards.test.sh
+mreset
+python3 - "$mrepo/script/tests/check-ci-perf-guards.test.sh" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = '    fail "negative mutation did NOT fail: $label"\n'
+assert old in s
+p.write_text(s.replace(old, "    echo \"ignored: $label\"\n", 1))
+PY
+mh=$(mcommit "delete fail call from expect_mutation_fails")
+expect_mono_refuse "Shell deleting fail \"...\" in check-ci-perf-guards.test.sh is refused" "$mrepo" "$mbase" "$mh" "" "script/tests/check-ci-perf-guards.test.sh"
+
+# Adding a new mutation guard in check-ci-perf-guards.test.sh passes without trailer
+mreset
+printf '\nexpect_mutation_fails "extra test" "msg" "$real_wf" "$real_sel" "$real_sc"\n' >> "$mrepo/script/tests/check-ci-perf-guards.test.sh"
+mh=$(mcommit "add new mutation guard")
+expect_mono_allow "Shell adding a new guard test passes without trailer" "$mrepo" "$mbase" "$mh" "" "script/tests/check-ci-perf-guards.test.sh"
+
+# Deleting record(..., False, ...) inside embedded Python heredoc of check-pipeline-regression.sh
+mreset
+python3 - "$mrepo/script/check-pipeline-regression.sh" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = '        return record(name, False, "missing script/pr-body-gate.py")\n'
+assert old in s
+p.write_text(s.replace(old, "        return None\n", 1))
+PY
+mh=$(mcommit "delete record False check in regression suite")
+expect_mono_refuse "Shell heredoc deleting record(..., False) in check-pipeline-regression.sh is refused" "$mrepo" "$mbase" "$mh" "" "script/check-pipeline-regression.sh"
+
+# Missing commit (cannot fetch) fails closed with die (rc=8)
+dead_sha="deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+out=$(run_monotonic_gate "$mclone" "$main_advanced" "$dead_sha" "999" '["script/check-pipeline-sla.py"]' "" 2>&1)
+rc=$?
+if [ "$rc" -eq 8 ] && [[ "$out" == DIE:*"cannot read head"* ]]; then
+  ok "unfetchable head SHA fails closed with die (rc=8)"
+else
+  bad "unfetchable head SHA fails closed with die (rc=8)" "rc=$rc out=$out"
+fi
+
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]
