@@ -16,7 +16,7 @@ out="$("$ROOT/script/agent-team.sh" project "$TMP/proj" --dry-run --labels 2>&1)
 pass=0 fail=0
 for name in needs-triage ready-for-agent needs-redesign needs-elon P0 P1 P2 P3 size:S size:L \
   role:pm role:qa role:ops role:secops role:growth role:support blocked owner deferred tracking \
-  "status:接下來" "status:進行中" "status:等你決定"; do
+  "status:接下來" "status:進行中" "status:等你決定" "status:ideas"; do
   if grep -q "^would create label $name (" <<<"$out"; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL missing $name"; fi
 done
 for name in needs-info ready-for-human wontfix; do

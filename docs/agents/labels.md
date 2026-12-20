@@ -99,13 +99,14 @@ Who runs it: `script/worker-startup.sh` runs it with `--apply` before every hand
 
 ## Status (board view)
 
-Three labels show the state on the board in plain words. They are views of the state above, never routing inputs: fleet-watch ignores them. They sit outside the 20 issue labels.
+Four labels show the state on the board in plain words. They are views of the state above, never routing inputs: fleet-watch ignores them. They sit outside the 20 issue labels.
 
 | Label | Meaning | Set by and when | What happens next |
 | ----- | ------- | --------------- | ----------------- |
 | `status:接下來` | Ready and queued: the next batch to dispatch. | `script/issue-label-gate.sh`: added to a `ready-for-agent` issue with no hold label and not in flight, removed when the issue is no longer ready. | Goes when the worker starts. |
 | `status:進行中` | A worker is building it now. | `script/worker-startup.sh` (`claim_issue`): added before a builder start, with `needs-triage` and `ready-for-agent` removed in the same edit. A failed start puts back the labels it changed (`release_claim`). Rework and verify starts leave it alone. | The issue closes with the merged PR. If the worker dies without a PR, the coordinator removes the label and relabels the issue. |
 | `status:等你決定` | Waits on the owner. | `script/issue-label-gate.sh`: added to an issue that carries `owner`, removed when `owner` is gone. | The owner acts and the `owner` label comes off. |
+| `status:ideas` | Ideas and deferred concepts waiting for real demand. | Set by hand or the coordinator when closing a deferred idea as `NOT_PLANNED` to keep it out of `state:open`. `script/issue-label-gate.sh` never adds it to open issues, and `fleet-watch` ignores it. | Stays on the closed issue until real demand warrants reopening or filing a new issue. |
 
 ## Start order
 
@@ -132,6 +133,6 @@ These are not issue labels, but scripts read or create them.
 
 ## Setting up and migrating labels
 
-- `script/agent-team.sh project <dir> --labels` creates the 20 labels and the three `status:` labels on the GitHub remote of a new project. The names come from `issue-labels-migrate.py --print-labels`, so the two scripts never drift. It does not relabel issues; run `issue-labels-migrate.py OWNER/REPO --apply` for that.
+- `script/agent-team.sh project <dir> --labels` creates the 20 labels and the four `status:` labels on the GitHub remote of a new project. The names come from `issue-labels-migrate.py --print-labels`, so the two scripts never drift. It does not relabel issues; run `issue-labels-migrate.py OWNER/REPO --apply` for that.
 - `script/issue-labels-migrate.py OWNER/REPO` prints counts as a dry run. `--apply` creates the 20 labels and relabels open issues. `--delete-old` then deletes the retired labels (`design:architect`, `design:arena`, `review-strong`, `area:e2e`, `secops`, `needs-info`, `owner-action`, `ready-for-human`, `bug`, `hotfix`, `incident` and the rest listed in its `RETIRED` table).
 - `docs/agents/triage-labels.md` is a pointer to this page. `agent-team.sh` and a project's own `docs/agents/` expect that path, so it stays.

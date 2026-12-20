@@ -40,6 +40,7 @@ STATUS_LABELS = {
     'status:接下來': ('Ready and queued: the next batch to dispatch', '0e8a16'),
     'status:進行中': ('A worker is building it now', '1d76db'),
     'status:等你決定': ('Waits on the owner', 'e99695'),
+    'status:ideas': ('Ideas and deferred concepts waiting for real demand', 'BFD4F2'),
 }
 ALL_LABELS = {**NEW_LABELS, **STATUS_LABELS}
 PRIORITY = ('P0', 'P1', 'P2', 'P3')
