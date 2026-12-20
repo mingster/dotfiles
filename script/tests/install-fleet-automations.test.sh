@@ -86,6 +86,8 @@ echo "$dry" | grep -q 'wrap-up-scheduled' && check 'dry-run installs no 10 minut
 echo "$dry" | grep -q 'wrap-up-daily' && echo "$dry" | grep -q '0 10,22 \* \* \*' && check 'dry-run prints wrap-up-daily create at 10:00 and 22:00' true || check 'dry-run prints wrap-up-daily create at 10:00 and 22:00' false
 echo "$dry" | grep -q 'wrap-up.sh --daily' && check 'dry-run wrap-up-daily runs wrap-up.sh --daily' true || check 'dry-run wrap-up-daily runs wrap-up.sh --daily' false
 echo "$dry" | grep -q 'sync-team-skills-drift' && check 'dry-run prints sync drift create' true || check 'dry-run prints sync drift create' false
+echo "$dry" | grep -q 'team-audit-daily' && echo "$dry" | grep -q '30 6 \* \* \*' && check 'dry-run prints team-audit-daily create at 06:30' true || check 'dry-run prints team-audit-daily create at 06:30' false
+echo "$dry" | grep -q 'automation-precheck-team-audit-daily.sh' && check 'dry-run team-audit-daily runs daily precheck script' true || check 'dry-run team-audit-daily runs daily precheck script' false
 echo "$dry" | grep -q 'team-audit-weekly' && check 'dry-run prints team audit create' true || check 'dry-run prints team audit create' false
 echo "$dry" | grep -q 'weekly-update' && check 'dry-run prints weekly-update create' true || check 'dry-run prints weekly-update create' false
 echo "$dry" | grep -q 'fleet-toolchain' && check 'dry-run prints fleet-toolchain create' true || check 'dry-run prints fleet-toolchain create' false
@@ -101,6 +103,7 @@ echo "$first" | grep -q 'fleet-watch created' && check 'first install creates fl
 echo "$first" | grep -q 'wrap-up-scheduled' && check 'first install creates no wrap-up-scheduled' false || check 'first install creates no wrap-up-scheduled' true
 echo "$first" | grep -q 'wrap-up-daily created' && check 'first install creates wrap-up-daily' true || check 'first install creates wrap-up-daily' false
 echo "$first" | grep -q 'sync-team-skills-drift created' && check 'first install creates sync drift' true || check 'first install creates sync drift' false
+echo "$first" | grep -q 'team-audit-daily created' && check 'first install creates team audit daily' true || check 'first install creates team audit daily' false
 echo "$first" | grep -q 'team-audit-weekly created' && check 'first install creates team audit weekly' true || check 'first install creates team audit weekly' false
 echo "$first" | grep -q 'weekly-update created' && check 'first install creates weekly-update' true || check 'first install creates weekly-update' false
 echo "$first" | grep -q 'fleet-toolchain created' && check 'first install creates fleet-toolchain' true || check 'first install creates fleet-toolchain' false
@@ -110,6 +113,8 @@ status_off=$(bash "$script" --status)
 echo "$status_off" | grep -q 'fleet-watch: disabled' && check 'non-coordinator status disabled fleet-watch' true || check 'non-coordinator status disabled fleet-watch' false
 echo "$status_off" | grep -q 'wrap-up-scheduled' && check 'status lists no wrap-up-scheduled' false || check 'status lists no wrap-up-scheduled' true
 echo "$status_off" | grep -q 'wrap-up-daily: enabled' && check 'non-coordinator status enabled wrap-up-daily' true || check 'non-coordinator status enabled wrap-up-daily' false
+echo "$status_off" | grep -q 'team-audit-daily: disabled' && check 'non-coordinator status disabled team-audit-daily' true || check 'non-coordinator status disabled team-audit-daily' false
+echo "$status_off" | grep -q 'team-audit-weekly: disabled' && check 'non-coordinator status disabled team-audit-weekly' true || check 'non-coordinator status disabled team-audit-weekly' false
 echo "$status_off" | grep -q 'daily-program-1900: disabled' && check 'non-coordinator status disabled daily-program-1900' true || check 'non-coordinator status disabled daily-program-1900' false
 
 # Re-running the installer on a non-coordinator host fixes a stale rrule (0 */2 * * *) and a disabled entry.
@@ -194,7 +199,9 @@ echo "$coord_status" | grep -q 'wrap-up-daily: enabled' && check 'coordinator st
 echo "$coord_status" | grep -q 'fleet-toolchain: enabled' && check 'coordinator status enabled fleet-toolchain' true || check 'coordinator status enabled fleet-toolchain' false
 echo "$coord_status" | grep -q 'daily-program-1900: enabled' && check 'coordinator status enabled daily-program-1900' true || check 'coordinator status enabled daily-program-1900' false
 echo "$coord_status" | grep -q 'sync-team-skills-drift: disabled' && check 'coordinator creates sync-team-skills-drift disabled (owner opt-in)' true || check 'coordinator creates sync-team-skills-drift disabled (owner opt-in)' false
-echo "$coord_status" | grep -q 'team-audit-weekly: disabled' && check 'coordinator creates team-audit-weekly disabled (owner opt-in)' true || check 'coordinator creates team-audit-weekly disabled (owner opt-in)' false
+# Both team-audit jobs already exist disabled from the non-coordinator run, so keep:1 keeps that disabled state (#2762).
+echo "$coord_status" | grep -q 'team-audit-daily: disabled' && check 'coordinator keeps an existing disabled team-audit-daily' true || check 'coordinator keeps an existing disabled team-audit-daily' false
+echo "$coord_status" | grep -q 'team-audit-weekly: disabled' && check 'coordinator keeps an existing disabled team-audit-weekly' true || check 'coordinator keeps an existing disabled team-audit-weekly' false
 
 # An owner opt-in survives a re-install: weekly-update turned on by hand stays on.
 python3 - <<'PY'
@@ -232,8 +239,8 @@ manual_rc() { local rc=0; bash -c "$(printf '%s' "$manual_cmd" | sed "s|bash '[^
 [ "$(manual_rc 2)" -ne 0 ] && check 'manual run command exits non zero for a failed job' true || check 'manual run command exits non zero for a failed job' false
 case "$wrap_prompt" in *'"ok wrap-up-daily" or "FAILED wrap-up-daily"'*) check 'manual run prompt asks for the result line' true ;; *) check 'manual run prompt asks for the result line' false ;; esac
 echo "$coord_status" | grep -q 'weekly-update: disabled' && check 'coordinator creates weekly-update disabled (owner opt-in)' true || check 'coordinator creates weekly-update disabled (owner opt-in)' false
-[ "$(python3 -c 'import json, os; print(len(json.load(open(os.environ["FAKE_ORCA_STORE"]))["automations"]))')" -eq 8 ] \
-  && check 'coordinator install has seven automations' true || check 'coordinator install has seven automations' false
+[ "$(python3 -c 'import json, os; print(len(json.load(open(os.environ["FAKE_ORCA_STORE"]))["automations"]))')" -eq 9 ] \
+  && check 'coordinator install has nine automations' true || check 'coordinator install has nine automations' false
 
 fw_id=$(python3 -c '
 import json, os
@@ -250,6 +257,7 @@ un=$(bash "$script" --uninstall 2>&1)
 echo "$un" | grep -q 'fleet-watch removed' && check 'uninstall removes fleet-watch' true || check 'uninstall removes fleet-watch' false
 echo "$un" | grep -q 'wrap-up-daily removed' && check 'uninstall removes wrap-up-daily' true || check 'uninstall removes wrap-up-daily' false
 echo "$un" | grep -q 'sync-team-skills-drift removed' && check 'uninstall removes sync drift' true || check 'uninstall removes sync drift' false
+echo "$un" | grep -q 'team-audit-daily removed' && check 'uninstall removes team audit daily' true || check 'uninstall removes team audit daily' false
 echo "$un" | grep -q 'team-audit-weekly removed' && check 'uninstall removes team audit weekly' true || check 'uninstall removes team audit weekly' false
 echo "$un" | grep -q 'weekly-update removed' && check 'uninstall removes weekly-update' true || check 'uninstall removes weekly-update' false
 echo "$un" | grep -q 'fleet-toolchain removed' && check 'uninstall removes fleet-toolchain' true || check 'uninstall removes fleet-toolchain' false
@@ -260,27 +268,34 @@ echo "$un" | grep -q 'daily-program-1900 removed' && check 'uninstall removes da
 re=$(bash "$script" --install 2>&1)
 echo "$re" | grep -q 'created' && check 'reinstall after uninstall recreates' true || check 'reinstall after uninstall recreates' false
 # #1838: a new fleet-watch starts enabled on the coordinator; once the owner disables it, a re-install keeps it disabled.
+# #2762: team-audit-daily and team-audit-weekly also use keep:1 on the coordinator (enabled by default, honors manual toggle-off).
 fw_new=$(bash "$script" --status)
 echo "$fw_new" | grep -q 'fleet-watch: enabled' && check 'coordinator creates fleet-watch enabled' true || check 'coordinator creates fleet-watch enabled' false
+echo "$fw_new" | grep -q 'team-audit-daily: enabled' && check 'coordinator creates team-audit-daily enabled (keep:1)' true || check 'coordinator creates team-audit-daily enabled (keep:1)' false
+echo "$fw_new" | grep -q 'team-audit-weekly: enabled' && check 'coordinator creates team-audit-weekly enabled (keep:1)' true || check 'coordinator creates team-audit-weekly enabled (keep:1)' false
 python3 - <<'PY2'
 import json, os
 p = os.environ["FAKE_ORCA_STORE"]
 d = json.load(open(p))
 for a in d["automations"]:
-    if a["name"] == "fleet-watch":
+    if a["name"] in ("fleet-watch", "team-audit-daily", "team-audit-weekly"):
         a["enabled"] = False
 json.dump(d, open(p, "w"))
 PY2
 fw_keep=$(bash "$script" --install 2>&1)
 echo "$fw_keep" | grep -q 'fleet-watch unchanged' && check 're-install leaves owner disabled fleet-watch unchanged' true || check 're-install leaves owner disabled fleet-watch unchanged' false
+echo "$fw_keep" | grep -q 'team-audit-daily unchanged' && check 're-install leaves owner disabled team-audit-daily unchanged' true || check 're-install leaves owner disabled team-audit-daily unchanged' false
+echo "$fw_keep" | grep -q 'team-audit-weekly unchanged' && check 're-install leaves owner disabled team-audit-weekly unchanged' true || check 're-install leaves owner disabled team-audit-weekly unchanged' false
 fw_kept=$(bash "$script" --status)
 echo "$fw_kept" | grep -q 'fleet-watch: disabled' && check 're-install keeps fleet-watch disabled' true || check 're-install keeps fleet-watch disabled' false
+echo "$fw_kept" | grep -q 'team-audit-daily: disabled' && check 're-install keeps team-audit-daily disabled' true || check 're-install keeps team-audit-daily disabled' false
+echo "$fw_kept" | grep -q 'team-audit-weekly: disabled' && check 're-install keeps team-audit-weekly disabled' true || check 're-install keeps team-audit-weekly disabled' false
 python3 - <<'PY2'
 import json, os
 p = os.environ["FAKE_ORCA_STORE"]
 d = json.load(open(p))
 for a in d["automations"]:
-    if a["name"] == "fleet-watch":
+    if a["name"] in ("fleet-watch", "team-audit-daily", "team-audit-weekly"):
         a["enabled"] = True
 json.dump(d, open(p, "w"))
 PY2
@@ -357,16 +372,168 @@ for a in d["automations"]:
 echo "$sync_pc" | grep -q 'automation-precheck-sync-drift' && check 'sync precheck script' true || check 'sync precheck script' false
 echo "$sync_pc" | grep -q '0 6 \* \* \*' && check 'sync drift schedule daily' true || check 'sync drift schedule daily' false
 
+audit_daily_pc=$(python3 -c '
+import json, os
+d=json.load(open(os.environ["FAKE_ORCA_STORE"]))
+for a in d["automations"]:
+    if a["name"] == "team-audit-daily":
+        print(a["precheck"]["command"])
+        print(a["precheck"]["timeoutSeconds"])
+        print(a["rrule"])
+')
+echo "$audit_daily_pc" | grep -q 'automation-precheck-wrapper.sh' && check 'team-audit-daily precheck uses trace wrapper' true || check 'team-audit-daily precheck uses trace wrapper' false
+echo "$audit_daily_pc" | grep -q 'automation-precheck-team-audit-daily.sh' && check 'team-audit-daily precheck script' true || check 'team-audit-daily precheck script' false
+echo "$audit_daily_pc" | grep -q 'exit 1' && check 'team-audit-daily precheck ends with exit 1' true || check 'team-audit-daily precheck ends with exit 1' false
+echo "$audit_daily_pc" | grep -q '^30 6 \* \* \*$' && check 'team-audit-daily schedule daily 06:30' true || check 'team-audit-daily schedule daily 06:30' false
+echo "$audit_daily_pc" | grep -q '^600$' && check 'team-audit-daily timeout 600' true || check 'team-audit-daily timeout 600' false
+
 audit_pc=$(python3 -c '
 import json, os
 d=json.load(open(os.environ["FAKE_ORCA_STORE"]))
 for a in d["automations"]:
     if a["name"] == "team-audit-weekly":
         print(a["precheck"]["command"])
+        print(a["precheck"]["timeoutSeconds"])
         print(a["rrule"])
 ')
-echo "$audit_pc" | grep -q 'automation-precheck-team-audit-weekly' && check 'team audit precheck script' true || check 'team audit precheck script' false
-echo "$audit_pc" | grep -q '0 7 \* \* 1' && check 'team audit schedule weekly monday' true || check 'team audit schedule weekly monday' false
+echo "$audit_pc" | grep -q 'automation-precheck-wrapper.sh' && check 'team audit precheck uses trace wrapper' true || check 'team audit precheck uses trace wrapper' false
+echo "$audit_pc" | grep -q 'automation-precheck-team-audit-weekly.sh' && check 'team audit precheck script' true || check 'team audit precheck script' false
+echo "$audit_pc" | grep -q 'exit 1' && check 'team audit precheck ends with exit 1' true || check 'team audit precheck ends with exit 1' false
+echo "$audit_pc" | grep -q '^0 7 \* \* 1$' && check 'team audit schedule weekly monday' true || check 'team audit schedule weekly monday' false
+echo "$audit_pc" | grep -q '^600$' && check 'team audit timeout 600' true || check 'team audit timeout 600' false
+
+# Negative path: fresh install on a non-coordinator spoke creates both team-audit jobs disabled (never enabled).
+spoke_store="$tmp/spoke-automations.json"
+FAKE_HOSTNAME=spoke-host FAKE_ORCA_STORE="$spoke_store" bash "$script" --install >/dev/null 2>&1
+spoke_audit_ok=0
+if FAKE_ORCA_STORE="$spoke_store" python3 - <<'PY'
+import json, os, sys
+by_name = {a["name"]: a for a in json.load(open(os.environ["FAKE_ORCA_STORE"]))["automations"]}
+d = by_name.get("team-audit-daily") or {}
+w = by_name.get("team-audit-weekly") or {}
+if d.get("enabled") is not False or w.get("enabled") is not False:
+    sys.exit(1)
+if d.get("rrule") != "30 6 * * *" or w.get("rrule") != "0 7 * * 1":
+    sys.exit(1)
+PY
+then
+  spoke_audit_ok=1
+fi
+check 'non-coordinator spoke fresh install keeps team-audit-daily and team-audit-weekly disabled' test "$spoke_audit_ok" -eq 1
+
+# Precheck wrapper smoke tests for team-audit-daily and team-audit-weekly (#2762).
+ta_dot="$tmp/ta-dotfiles"
+mkdir -p "$ta_dot/script"
+cp "$root/script/automation-precheck-team-audit-daily.sh" "$root/script/automation-precheck-team-audit-weekly.sh" "$ta_dot/script/"
+cat >"$ta_dot/script/team-audit.sh" <<'EOS'
+#!/usr/bin/env bash
+printf 'args=%s\n' "$*"
+printf 'metrics=%s\n' "${TEAM_AUDIT_RUN_METRICS-unset}"
+printf '%s\n' "${STUB_AUDIT_OUT:-}"
+exit "${STUB_AUDIT_EXIT:-0}"
+EOS
+chmod +x "$ta_dot/script/team-audit.sh"
+: >"$ta_dot/script/team-audit-metrics.ts"
+ta_daily_log="$tmp/ta-daily.log"
+ta_daily_sum="$tmp/ta-daily.sum"
+ta_weekly_log="$tmp/ta-weekly.log"
+ta_weekly_sum="$tmp/ta-weekly.sum"
+
+DOTFILES="$ta_dot" TEAM_AUDIT_DAILY_LOG="$ta_daily_log" AUTOMATION_TRACE_SUMMARY_FILE="$ta_daily_sum" \
+  STUB_AUDIT_OUT=$'FINDING ci-perf: slow\nAUTO-FILE FILED ci-perf: https://example.test/1\nAUTO-FILE DIGEST-ONLY receipt (r1): missing trailer\nWARN labels: skipped' \
+  bash "$ta_dot/script/automation-precheck-team-audit-daily.sh"
+check 'daily precheck passes --check --auto-file' grep -q '^args=--check --auto-file$' "$ta_daily_log"
+check 'daily precheck emits structured digest line' grep -q '^digest: findings=1 warns=1 filed=1 escalated=0 circuit_breaker=0 rate_cap=0 dedup=0 cooldown=0 refused=0 digest_only=1 exit=0$' "$ta_daily_log"
+check 'daily precheck emits one-line summary' grep -q '^findings=1 filed=1 escalated=0 digest=1 refused=0 circuit_breaker=0 dedup=0 cooldown=0 rate_cap=0 warns=1$' "$ta_daily_sum"
+
+: >"$ta_daily_log"; : >"$ta_daily_sum"
+DOTFILES="$ta_dot" TEAM_AUDIT_DAILY_LOG="$ta_daily_log" AUTOMATION_TRACE_SUMMARY_FILE="$ta_daily_sum" \
+  STUB_AUDIT_OUT='AUTO-FILE CLEAN: no actionable findings' STUB_AUDIT_EXIT=0 \
+  bash "$ta_dot/script/automation-precheck-team-audit-daily.sh"
+check 'daily precheck clean run emits clean summary' grep -q '^clean: findings=0 filed=0 escalated=0 digest=0 warns=0$' "$ta_daily_sum"
+
+: >"$ta_daily_log"; : >"$ta_daily_sum"
+DOTFILES="$ta_dot" TEAM_AUDIT_DAILY_LOG="$ta_daily_log" AUTOMATION_TRACE_SUMMARY_FILE="$ta_daily_sum" \
+  STUB_AUDIT_OUT=$'AUTO-FILE REFUSED fp1: brief-lint failed\nAUTO-FILE CIRCUIT-BREAKER fp2: open\nAUTO-FILE RATE-CAP fp3: cap\nAUTO-FILE DEDUP fp4: open #1\nAUTO-FILE COOLDOWN fp5: cooldown' STUB_AUDIT_EXIT=0 \
+  bash "$ta_dot/script/automation-precheck-team-audit-daily.sh"
+check 'daily precheck suppressed auto-file does not report clean' bash -c '! grep -q "^clean:" "$1"' _ "$ta_daily_sum"
+check 'daily precheck suppressed auto-file summary includes counts' grep -q '^findings=0 filed=0 escalated=0 digest=0 refused=1 circuit_breaker=1 dedup=1 cooldown=1 rate_cap=1 warns=0$' "$ta_daily_sum"
+
+: >"$ta_daily_log"; : >"$ta_daily_sum"
+DOTFILES="$ta_dot" TEAM_AUDIT_DAILY_LOG="$ta_daily_log" AUTOMATION_TRACE_SUMMARY_FILE="$ta_daily_sum" \
+  STUB_AUDIT_OUT='FINDING sync: bad' STUB_AUDIT_EXIT=2 \
+  bash "$ta_dot/script/automation-precheck-team-audit-daily.sh"
+check 'daily precheck nonzero exit marks summary as team-audit findings' grep -q '^team-audit findings (exit 2): findings=1 filed=0 escalated=0 digest=0 refused=0 circuit_breaker=0 warns=0$' "$ta_daily_sum"
+check 'daily precheck -h prints usage and exits 0' bash -c 'out=$(bash "$1" -h) && [ "$out" = "Usage: automation-precheck-team-audit-daily.sh [-h|--help]" ]' _ "$ta_dot/script/automation-precheck-team-audit-daily.sh"
+ta_bad_rc=0
+bash "$ta_dot/script/automation-precheck-team-audit-daily.sh" --bogus >/dev/null 2>&1 || ta_bad_rc=$?
+check 'daily precheck unknown arg exits 2' test "$ta_bad_rc" -eq 2
+
+ta_daily_log_dir="$tmp/ta-daily-is-dir"
+mkdir -p "$ta_daily_log_dir"
+: >"$ta_daily_sum"
+ta_daily_logfail_rc=0
+DOTFILES="$ta_dot" TEAM_AUDIT_DAILY_LOG="$ta_daily_log_dir" AUTOMATION_TRACE_SUMMARY_FILE="$ta_daily_sum" \
+  STUB_AUDIT_OUT='AUTO-FILE CLEAN: ok' STUB_AUDIT_EXIT=0 \
+  bash "$ta_dot/script/automation-precheck-team-audit-daily.sh" 2>/dev/null || ta_daily_logfail_rc=$?
+check 'daily precheck does not mask log write failure as exit 0' test "$ta_daily_logfail_rc" -ne 0
+
+DOTFILES="$ta_dot" TEAM_AUDIT_WEEKLY_LOG="$ta_weekly_log" AUTOMATION_TRACE_SUMMARY_FILE="$ta_weekly_sum" \
+  STUB_AUDIT_OUT=$'## Problems with evidence\n- receipt: missing trailer\n- wording: bad\n- gap, not checked: labels: skipped\n- model-family drop detected (logged 2026-12-20, count 1, evidence e1, ticket -, status open)\n\n## Proposals with a recommended option\n- receipt: missing trailer\n  Recommended: A, ask owner. B, revert.\n- wording: bad\n  Recommended: A, reword. B, allow.\n- model-family drop detected: Recommended: A, keep observing.\n\n## Stage times\nWARN tier0-audit: report failed for org/repo' STUB_AUDIT_EXIT=1 \
+  bash "$ta_dot/script/automation-precheck-team-audit-weekly.sh"
+check 'weekly precheck passes --report' grep -q '^args=--report$' "$ta_weekly_log"
+check 'weekly precheck parses real --report without double-counting proposals' grep -q '^digest: findings=2 warns=2 receipt=1 digest_only=2 metrics=' "$ta_weekly_log"
+check 'weekly precheck nonzero exit marks summary as team-audit findings' grep -q '^team-audit findings (exit 1): findings=2 warns=2 receipt=1 digest_only=2 metrics=' "$ta_weekly_sum"
+
+: >"$ta_weekly_log"; : >"$ta_weekly_sum"
+DOTFILES="$ta_dot" TEAM_AUDIT_WEEKLY_LOG="$ta_weekly_log" AUTOMATION_TRACE_SUMMARY_FILE="$ta_weekly_sum" \
+  STUB_AUDIT_OUT=$'## Problems with evidence\n- gap, not checked: transcripts of hosts other than the coordinator' STUB_AUDIT_EXIT=0 \
+  bash "$ta_dot/script/automation-precheck-team-audit-weekly.sh"
+check 'weekly precheck rc=0 with warns does not print clean' bash -c '! grep -q "^clean:" "$1"' _ "$ta_weekly_sum"
+check 'weekly precheck rc=0 with warns emits counts summary' grep -q '^findings=0 warns=1 receipt=0 digest_only=0 metrics=' "$ta_weekly_sum"
+
+: >"$ta_weekly_log"; : >"$ta_weekly_sum"
+DOTFILES="$ta_dot" TEAM_AUDIT_WEEKLY_LOG="$ta_weekly_log" AUTOMATION_TRACE_SUMMARY_FILE="$ta_weekly_sum" \
+  STUB_AUDIT_OUT=$'## Problems with evidence\n- model-family drop detected (logged 2026-12-20, count 1, evidence e1, ticket -, status open)\n## Proposals with a recommended option\n- model-family drop detected: Recommended: A, keep observing.' STUB_AUDIT_EXIT=0 \
+  bash "$ta_dot/script/automation-precheck-team-audit-weekly.sh"
+check 'weekly precheck rc=0 with digest_only does not print clean' bash -c '! grep -q "^clean:" "$1"' _ "$ta_weekly_sum"
+check 'weekly precheck rc=0 with digest_only emits counts summary' grep -q '^findings=0 warns=0 receipt=0 digest_only=1 metrics=' "$ta_weekly_sum"
+
+: >"$ta_weekly_log"; : >"$ta_weekly_sum"
+DOTFILES="$ta_dot" TEAM_AUDIT_WEEKLY_LOG="$ta_weekly_log" AUTOMATION_TRACE_SUMMARY_FILE="$ta_weekly_sum" \
+  STUB_AUDIT_OUT=$'FINDING receipt: raw fallback\nWARN labels: raw warn' STUB_AUDIT_EXIT=1 \
+  bash "$ta_dot/script/automation-precheck-team-audit-weekly.sh"
+check 'weekly precheck keeps compatibility for raw FINDING and WARN lines' grep -q '^digest: findings=1 warns=1 receipt=1 digest_only=1 metrics=' "$ta_weekly_log"
+
+: >"$ta_weekly_log"; : >"$ta_weekly_sum"
+DOTFILES="$ta_dot" TEAM_AUDIT_WEEKLY_LOG="$ta_weekly_log" AUTOMATION_TRACE_SUMMARY_FILE="$ta_weekly_sum" \
+  STUB_AUDIT_OUT='team-audit: clean' STUB_AUDIT_EXIT=0 \
+  bash "$ta_dot/script/automation-precheck-team-audit-weekly.sh"
+check 'weekly precheck clean run emits clean summary' grep -q '^clean: findings=0 warns=0 receipt=0 digest_only=0 metrics=' "$ta_weekly_sum"
+
+ta_weekly_log_dir="$tmp/ta-weekly-is-dir"
+mkdir -p "$ta_weekly_log_dir"
+: >"$ta_weekly_sum"
+ta_weekly_logfail_rc=0
+DOTFILES="$ta_dot" TEAM_AUDIT_WEEKLY_LOG="$ta_weekly_log_dir" AUTOMATION_TRACE_SUMMARY_FILE="$ta_weekly_sum" \
+  STUB_AUDIT_OUT='team-audit: clean' STUB_AUDIT_EXIT=0 \
+  bash "$ta_dot/script/automation-precheck-team-audit-weekly.sh" 2>/dev/null || ta_weekly_logfail_rc=$?
+check 'weekly precheck does not mask log write failure as exit 0' test "$ta_weekly_logfail_rc" -ne 0
+
+# Through automation-precheck-wrapper.sh, daily clean exits 1 (ok) and weekly findings exit 2 (FAILED).
+ta_wrap_daily_rc=0
+ta_wrap_daily_out=$(DOTFILES="$ta_dot" TEAM_AUDIT_DAILY_LOG="$ta_daily_log" STUB_AUDIT_OUT='AUTO-FILE CLEAN: ok' STUB_AUDIT_EXIT=0 \
+  bash "$root/script/automation-precheck-wrapper.sh" team-audit-daily "$ta_daily_log" -- \
+  env DOTFILES="$ta_dot" TEAM_AUDIT_DAILY_LOG="$ta_daily_log" bash "$ta_dot/script/automation-precheck-team-audit-daily.sh" 2>&1) || ta_wrap_daily_rc=$?
+check 'daily via wrapper ok exits 1 with ok summary' test "$ta_wrap_daily_rc" -eq 1
+echo "$ta_wrap_daily_out" | grep -q '^ok team-audit-daily: clean:' && check 'daily via wrapper prints clean one-line summary' true || check 'daily via wrapper prints clean one-line summary' false
+
+ta_wrap_weekly_rc=0
+ta_wrap_weekly_out=$(DOTFILES="$ta_dot" TEAM_AUDIT_WEEKLY_LOG="$ta_weekly_log" STUB_AUDIT_OUT=$'## Problems with evidence\n- receipt: missing\n## Proposals with a recommended option\n- receipt: missing' STUB_AUDIT_EXIT=1 \
+  bash "$root/script/automation-precheck-wrapper.sh" team-audit-weekly "$ta_weekly_log" -- \
+  env DOTFILES="$ta_dot" TEAM_AUDIT_WEEKLY_LOG="$ta_weekly_log" bash "$ta_dot/script/automation-precheck-team-audit-weekly.sh" 2>&1) || ta_wrap_weekly_rc=$?
+check 'weekly via wrapper findings exits 2 with FAILED summary' test "$ta_wrap_weekly_rc" -eq 2
+echo "$ta_wrap_weekly_out" | grep -q '^FAILED team-audit-weekly: team-audit findings (exit 1): findings=1 warns=0 receipt=1 digest_only=1 metrics=' && check 'weekly via wrapper prints FAILED one-line summary' true || check 'weekly via wrapper prints FAILED one-line summary' false
 
 weekly_pc=$(python3 -c '
 import json, os
@@ -534,7 +701,7 @@ if [ -f "$FAKE_ORCA_STORE" ]; then
 import json, os, sys
 d = json.load(open(os.environ["FAKE_ORCA_STORE"]))
 autos = d.get("automations", [])
-if len(autos) != 8:
+if len(autos) != 9:
     sys.exit(1)
 want = os.environ["CANON_HOME_DOTFILES"]
 bad = os.environ["FAKE_WT"]
