@@ -295,22 +295,57 @@ else
   gate_target=(--conf "$gate_conf")
 fi
 shopt -u nocasematch
+# #2741: post one deduplicated PR comment per head SHA when pr-body-gate or check-pr-body-issues refuses the body,
+# so fleet-watch and the builder wake immediately instead of stalling silently. Never uses Review:/Verdict: prefix.
+post_body_gate_comment() {
+  local reason=$1 existing_raw head_lc marker comment_f
+  head_lc=$(printf '%s' "$head" | tr '[:upper:]' '[:lower:]')
+  marker="pr body gate: fail head=$head_lc"
+  if ! existing_raw=$(gh api --paginate "repos/$repo/issues/$pr/comments" 2>/dev/null); then
+    echo "pr-review: could not read comments to deduplicate body-gate failure on $repo#$pr" >&2
+    return 0
+  fi
+  if jq -se --arg m "$marker" \
+    'any(.[][]?; (.body // "" | split("\n")[0] | sub("\r$"; "") | ascii_downcase) == $m)' \
+    <<<"$existing_raw" >/dev/null 2>&1; then
+    return 0
+  fi
+  comment_f=$(mktemp)
+  {
+    echo "PR body gate: FAIL head=$head"
+    echo "PR body fails pr-body-gate: ${reason}"
+    echo "Fix the PR body (for example: gh pr edit $pr --repo $repo --body-file <file>), then rerun pr-review.sh."
+  } >"$comment_f"
+  gh pr comment "$pr" --repo "$repo" --body-file "$comment_f" >/dev/null ||
+    echo "pr-review: could not post body-gate failure comment on $repo#$pr" >&2
+  rm -f "$comment_f"
+}
+
 gate_diff=$(mktemp)
 gh pr diff "$pr" --repo "$repo" >"$gate_diff"
-if ! body_reason=$(gh pr view "$pr" --repo "$repo" --json body --jq .body | python3 "$PR_REVIEW_DIR/pr-body-gate.py" --diff "$gate_diff" "${gate_target[@]}" ${pr_branch:+--branch "$pr_branch"}); then
+pr_body=$(gh pr view "$pr" --repo "$repo" --json body --jq .body) || {
   rm -f "$gate_diff" ${gate_conf:+"$gate_conf"}
-  echo "PR body fails pr-body-gate: ${body_reason:-no reason given}. Fix the PR body, then rerun." >&2
+  echo "cannot read PR #$pr body" >&2
+  exit 1
+}
+if ! body_reason=$(python3 "$PR_REVIEW_DIR/pr-body-gate.py" --diff "$gate_diff" "${gate_target[@]}" ${pr_branch:+--branch "$pr_branch"} <<<"$pr_body"); then
+  rm -f "$gate_diff" ${gate_conf:+"$gate_conf"}
+  reason_text=${body_reason:-no reason given}
+  post_body_gate_comment "$reason_text"
+  echo "PR body fails pr-body-gate: ${reason_text}. Fix the PR body, then rerun." >&2
   exit 1
 fi
 rm -f "$gate_diff" ${gate_conf:+"$gate_conf"}
 # #1688: a title that names issues the body does not close or refer to, or a body closing numbers missing from this repo.
 pr_title=$(gh pr view "$pr" --repo "$repo" --json title --jq .title)
 pr_body_file=$(mktemp)
-gh pr view "$pr" --repo "$repo" --json body --jq .body >"$pr_body_file"
+printf '%s\n' "$pr_body" >"$pr_body_file"
 issue_ref_rc=0
-bash "$PR_REVIEW_DIR/check-pr-body-issues.sh" --title "$pr_title" --body-file "$pr_body_file" --pr "$pr" --repo "$repo" || issue_ref_rc=$?
+issue_ref_err=$(bash "$PR_REVIEW_DIR/check-pr-body-issues.sh" --title "$pr_title" --body-file "$pr_body_file" --pr "$pr" --repo "$repo" 2>&1) || issue_ref_rc=$?
 rm -f "$pr_body_file"
+[ -z "$issue_ref_err" ] || printf '%s\n' "$issue_ref_err" >&2
 if [ "$issue_ref_rc" -ne 0 ]; then
+  post_body_gate_comment "${issue_ref_err:-PR body does not match its title or closes numbers outside this repo}"
   echo "PR body does not match its title or closes numbers outside this repo. Fix the PR body, then rerun." >&2
   exit 1
 fi

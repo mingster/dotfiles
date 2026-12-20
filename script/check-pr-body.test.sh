@@ -207,6 +207,25 @@ if [ "$rc" -eq 1 ] && grep -qF 'acceptance lines of #5' <<<"$out" && ! grep -Eqi
   ok "/bin/bash executes the #2334 acceptance check on a missing box"; else bad "/bin/bash refuse (rc=$rc, $out)"; fi
 rm -f "$TMP/issue-5.md"
 
+# #2741: without --branch, check-pr-body.sh auto-detects the checked-out branch from --repo-dir and refuses a mismatch.
+g checkout -b mingster/issue-42
+out=$(bash "$SCRIPT" --repo-dir "$TMP/repo" "$TMP/readers.md" 2>&1); rc=$?
+if [ "$rc" -eq 1 ] && grep -qF "branch mingster/issue-42 is for issue #42 but the body closes #5" <<<"$out"; then
+  ok "no --branch: auto-detected issue branch refuses a mismatched closing line"; else bad "auto branch mismatch (rc=$rc, $out)"; fi
+sed 's/^Closes #5/Closes #42/' "$TMP/readers.md" >"$TMP/readers-42.md"
+: >"$TMP/issue-42.md"
+out=$(bash "$SCRIPT" --repo-dir "$TMP/repo" "$TMP/readers-42.md" 2>&1); rc=$?
+[ "$rc" -eq 0 ] && ok "no --branch: auto-detected issue branch passes when closing #42" || bad "auto branch match (rc=$rc, $out)"
+out=$(bash "$SCRIPT" --repo-dir "$TMP/repo" --branch feat-override "$TMP/readers.md" 2>&1); rc=$?
+[ "$rc" -eq 0 ] && ok "explicit --branch overrides the checked-out branch" || bad "branch override (rc=$rc, $out)"
+g checkout feat
+rm -f "$TMP/issue-42.md" "$TMP/readers-42.md"
+
+# #2741: refusal hint names Readers:, Perf:, and Decisions: alongside the core sections.
+run "$TMP/nosc.md"
+if [ "$rc" -eq 1 ] && grep -qF "Readers:" <<<"$out" && grep -qF "Perf:" <<<"$out" && grep -qF "Decisions:" <<<"$out"; then
+  ok "refusal hint names Readers:, Perf:, and Decisions:"; else bad "refusal hint (rc=$rc, $out)"; fi
+
 run "$TMP/missing.md"
 [ "$rc" -eq 2 ] && ok "a missing file is a usage error" || bad "missing file (rc=$rc)"
 run

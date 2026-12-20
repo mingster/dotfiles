@@ -2,7 +2,7 @@
 # The pr-body-gate check, run locally before a PR opens (#1676), so a builder fixes the body
 # before review instead of at review time. Same rules as fleet-watch and ship.sh (script/pr-body-gate.py).
 # Usage: check-pr-body.sh [--issue <n>] [--title "<PR title>"] [--repo <owner/name>] [--diff <file>] [--asked yes|no] [--repo-dir <dir>] [--branch <name>] <body file>
-# --branch <name> (#2106): a <user>/issue-<N> branch needs Closes #<N> (or Closes <owner>/<repo>#<N>) in the body; any other branch is not checked.
+# --branch <name> (#2106): a <user>/issue-<N> branch needs Closes #<N> (or Closes <owner>/<repo>#<N>) in the body; any other branch is not checked. When omitted, reads the current branch of --repo-dir (#2741).
 # Exit 0: the body may open. Exit 1: refused; the message names the missing section. Exit 2: usage.
 # Required: ## Self-check with a command and a line of its output, a Builder: line, the issue closing
 # line (Closes #<n> when --issue is given), and no unchecked Acceptance box. With --title it also runs
@@ -44,9 +44,13 @@ if [ -z "$diff" ]; then
   fi
 fi
 
+if [ -z "$branch" ]; then
+  branch=$(git -C "$repo_dir" branch --show-current 2>/dev/null || true)
+fi
+
 if ! reason=$(python3 "$here/pr-body-gate.py" ${issue:+--issue "$issue"} ${diff:+--diff "$diff"} ${asked:+--asked "$asked"} ${branch:+--branch "$branch"} --repo-dir "$repo_dir" <"$file"); then
-  echo "check-pr-body: refused: $reason" >&2
-  echo "Fix the PR body, then open the PR. Sections: closing line, Builder: line, ## Self-check (command and output tail)." >&2
+  echo "check-pr-body: refused: ${reason:-pr-body-gate failed}" >&2
+  echo "Fix the PR body, then open the PR. Sections: closing line, Builder: line, ## Self-check (command and output tail), plus Readers:, Perf:, and Decisions: when required." >&2
   exit 1
 fi
 if [ -n "$title" ]; then
