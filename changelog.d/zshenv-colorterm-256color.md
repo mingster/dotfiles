@@ -1,0 +1,1 @@
+* `.zshenv`: export `COLORTERM=truecolor` for `*256color*`, `*direct*`, and `*wezterm*` terminals when `COLORTERM` is unset and `TERM` is not empty or `dumb`, fixing `grok doctor` `terminal.limited-color` warnings over SSH (#2724).
