@@ -5,7 +5,7 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 pass=0; fail=0
 check() { if [ "$2" = 0 ]; then pass=$((pass+1)); echo "ok   $1"; else fail=$((fail+1)); echo "FAIL $1"; fi; }
 
-mkdir -p "$tmp/real" "$tmp/wrap"
+mkdir -p "$tmp/real" "$tmp/wrap" "$tmp/empty-home"
 cp "$here/agy" "$tmp/wrap/agy"
 ln -s "$tmp/wrap" "$tmp/wrap-link"
 cat > "$tmp/real/agy" <<'EOS'
@@ -14,20 +14,20 @@ echo "conn=${SSH_CONNECTION-unset} tty=${SSH_TTY-unset} client=${SSH_CLIENT-unse
 EOS
 chmod +x "$tmp/real/agy"
 
-out=$(SSH_CONNECTION='a b c d' SSH_TTY=/dev/ttys001 SSH_CLIENT='a b c' PATH="$tmp/wrap:$tmp/real:/usr/bin:/bin" "$tmp/wrap/agy" models --x 2>&1)
+out=$(HOME="$tmp/empty-home" SSH_CONNECTION='a b c d' SSH_TTY=/dev/ttys001 SSH_CLIENT='a b c' PATH="$tmp/wrap:$tmp/real:/usr/bin:/bin" "$tmp/wrap/agy" models --x 2>&1)
 check "SSH variables are unset" "$([ "$out" = 'conn=unset tty=unset client=unset args=models --x' ]; echo $?)"
 
-out=$(SSH_CONNECTION=x PATH="$tmp/wrap-link:$tmp/real:/usr/bin:/bin" "$tmp/wrap/agy" a 2>&1)
+out=$(HOME="$tmp/empty-home" SSH_CONNECTION=x PATH="$tmp/wrap-link:$tmp/real:/usr/bin:/bin" "$tmp/wrap/agy" a 2>&1)
 check "wrapper found through a symlinked PATH entry is skipped, no loop" "$([ "$out" = 'conn=unset tty=unset client=unset args=a' ]; echo $?)"
 
-out=$(PATH="$tmp/wrap:/usr/bin:/bin" "$tmp/wrap/agy" 2>&1); rc=$?
+out=$(HOME="$tmp/empty-home" PATH="$tmp/wrap:/usr/bin:/bin" "$tmp/wrap/agy" 2>&1); rc=$?
 check "no real agy exits 127" "$([ "$rc" = 127 ] && echo "$out" | grep -q 'no agy found'; echo $?)"
 
 # Run a wrapper in the background and kill it after 5s, setting out and rc (124 = timed out).
 # macOS has no timeout(1), and an alarm does not stop a script that keeps exec'ing.
 bounded() { # <PATH> <wrapper> [args...]
   local path=$1 pid i=0; shift
-  PATH="$path" "$@" >"$tmp/out" 2>&1 &
+  HOME="${AGY_TEST_HOME-$tmp/empty-home}" PATH="$path" "$@" >"$tmp/out" 2>&1 &
   pid=$!
   while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i+1)); done
   if kill -0 "$pid" 2>/dev/null; then
@@ -46,6 +46,29 @@ check "two wrappers and no real agy exits 127 without looping" "$([ "$rc" = 127 
 # A real agy behind two wrappers is still found.
 bounded "$tmp/wrap:$tmp/wrap2:$tmp/real:/usr/bin:/bin" "$tmp/wrap/agy" z
 check "real agy behind two wrappers is found" "$([ "$out" = 'conn=unset tty=unset client=unset args=z' ]; echo $?)"
+
+# Fallback to $HOME/.local/bin when $PATH omits it.
+mkdir -p "$tmp/home-real/.local/bin"
+cp "$tmp/real/agy" "$tmp/home-real/.local/bin/agy"
+out=$(HOME="$tmp/home-real" SSH_CONNECTION='a b c d' SSH_TTY=/dev/ttys001 SSH_CLIENT='a b c' PATH="$tmp/wrap:/usr/bin:/bin" "$tmp/wrap/agy" fallback-arg 2>&1); rc=$?
+check "real agy in HOME/.local/bin is found when PATH omits it" "$([ "$rc" = 0 ] && [ "$out" = 'conn=unset tty=unset client=unset args=fallback-arg' ]; echo $?)"
+
+# $PATH takes precedence over $HOME/.local/bin when both contain a real agy.
+mkdir -p "$tmp/path-real"
+printf '#!/bin/sh\necho from-path\n' > "$tmp/path-real/agy"
+chmod +x "$tmp/path-real/agy"
+out=$(HOME="$tmp/home-real" PATH="$tmp/wrap:$tmp/path-real:/usr/bin:/bin" "$tmp/wrap/agy" 2>&1); rc=$?
+check "PATH agy takes precedence over HOME/.local/bin" "$([ "$rc" = 0 ] && [ "$out" = from-path ]; echo $?)"
+
+# A wrapper copy in $HOME/.local/bin is skipped and exits 127 without looping.
+mkdir -p "$tmp/home-wrap/.local/bin"
+cp "$here/agy" "$tmp/home-wrap/.local/bin/agy"
+AGY_TEST_HOME="$tmp/home-wrap" bounded "$tmp/wrap:/usr/bin:/bin" "$tmp/wrap/agy"
+check "wrapper copy in HOME/.local/bin exits 127 without looping" "$([ "$rc" = 127 ] && echo "$out" | grep -q '(no agy found)'; echo $?)"
+
+# Empty HOME does not fall back to /.local/bin/agy and still exits 127.
+AGY_TEST_HOME="" bounded "$tmp/wrap:/usr/bin:/bin" "$tmp/wrap/agy"
+check "empty HOME with no real agy exits 127" "$([ "$rc" = 127 ] && echo "$out" | grep -q '(no agy found)'; echo $?)"
 
 # A copy from before the marker looks like a real agy, so only the re-entry guard ends this loop.
 mkdir -p "$tmp/old"

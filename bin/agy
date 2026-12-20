@@ -1,8 +1,8 @@
 #!/bin/sh
 # Run the real agy with the SSH variables removed. In an SSH session agy switches to a file
 # token store that is empty after a keychain sign-in; without them it always uses the keychain.
-# Other copies of this wrapper on PATH are skipped (see the marker), so two wrapper directories
-# with no real agy end in an error instead of running each other forever.
+# Other copies of this wrapper on PATH or fallback dirs are skipped (see the marker), so two
+# wrapper directories with no real agy end in an error instead of running each other forever.
 # An older copy has no marker, so AGY_WRAPPER_PID catches the way back: exec keeps the PID, while
 # an agy started by agy gets a new one and is not stopped.
 # marker: agy-wrapper-loop-guard
@@ -11,9 +11,12 @@ export AGY_WRAPPER_PID=$$
 unset SSH_CONNECTION SSH_TTY SSH_CLIENT
 self=$(cd "$(dirname "$0")" && pwd -P)
 real=
+search_path=$PATH
+[ -n "${HOME:-}" ] && search_path="${search_path:+$search_path:}$HOME/.local/bin"
+search_path="${search_path:+$search_path:}/opt/homebrew/bin:/usr/local/bin"
 old_ifs=$IFS
 IFS=:
-for dir in $PATH; do
+for dir in $search_path; do
   [ -n "$dir" ] || continue
   [ "$(cd "$dir" 2>/dev/null && pwd -P)" = "$self" ] && continue
   if [ -x "$dir/agy" ] && [ ! -d "$dir/agy" ] && ! grep -q 'marker: agy-wrapper-loop-guard' "$dir/agy" 2>/dev/null; then
