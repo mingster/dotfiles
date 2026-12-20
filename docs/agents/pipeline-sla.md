@@ -11,7 +11,7 @@ It verifies five invariants together:
 1. `pr-body-gate`: rejects malformed PR bodies (missing `## Self-check`, missing `Builder:` line, unchecked Acceptance box, missing issue link, missing `Readers:` on changed definitions) and accepts valid bodies. Also confirms `script/pr-review.sh` still calls `pr-body-gate.py`.
 2. `checks-pass-triggers-review`: confirms `script/head-checks.sh` launches detached `script/pr-review.sh <pr> <head>` after `Checks: PASS` posts on an open PR, and skips launching a duplicate when a cold `Review: PASS` receipt already exists at that head.
 3. `cross-family-strong-review`: confirms `script/usage-gate.py` `VERIFIERS` has no self-family mappings, `script/fleet-watch.py` `strong_cross_family_review` accepts only Strong reviews from another model family than the builder, `script/receipt-state.py` `cold_review_passed` rejects `model=none`, and `script/pr-review.sh` keeps its `head already reviewed` short-circuit.
-4. `fleet-watch-wake-and-unpark`: confirms `classify_open_pr` routes `Checks: FAIL` and `Review: FAIL` to `needs_fix`, `pr_has_live_fix_worker` deduplicates active fix workers while ignoring verifiers, and `overlap_hold` auto-clears when open PR heads change or `OVERLAP_HOLD_PASSES` is reached. When `#2742` helpers (`builder_dispatch_for_pr`, `transient_overlap_refusal`) exist on the checkout, it also asserts them directly.
+4. `fleet-watch-wake-and-unpark`: confirms `classify_open_pr` routes `Checks: FAIL` and `Review: FAIL` to `needs_fix`, `pr_has_live_fix_worker` deduplicates active fix workers while ignoring verifiers, `overlap_hold` auto-clears when open PR heads change or `OVERLAP_HOLD_PASSES` is reached, `builder_dispatch_for_pr` locates the existing builder dispatch, and `transient_overlap_refusal` identifies transient overlap and live-worker contention refusals (`#2742`).
 5. `backlog-supply-floor`: confirms `script/check-backlog-floor.sh` exits 1 with `UNDER FLOOR` when unassigned `ready-for-agent` supply is below 12, and exits 0 with `STATUS: OK` at 12 or more.
 
 Run locally:
@@ -25,14 +25,14 @@ The test suite mutates isolated copies of the scripts and verifies that breaking
 
 ## Live SLA Watchdog
 
-`script/check-pipeline-sla.py` reads live PRs, comments, and fleet worker state across configured repos discovered from `repo_roots` (`top-level`, `issue_scan.repo_roots`, and `babysit.repo_roots`, supporting dict, list, and string forms matching `script/fleet-watch.py` and `script/check-backlog-floor.sh`).
+`script/check-pipeline-sla.py` reads live PRs, comments, and fleet worker state (`$FLEET_WATCH_STATE`, else `~/.local/state/agent-team/fleet-watch.state.json`, matching `script/install-fleet-automations.sh`) across configured repos discovered from `repo_roots` (`top-level`, `issue_scan.repo_roots`, and `babysit.repo_roots`, supporting dict, list, and string forms matching `script/fleet-watch.py` and `script/check-backlog-floor.sh`). PR size labels resolve from closing GitHub issues first (largest wins, unlabeled defaults to `M`, matching `pr_budget_size` in `script/fleet-watch.py`).
 
 ### Four Hard SLOs
 
 | SLO id | Target | Severity | What breaches |
 | --- | --- | --- | --- |
 | `pr_cycle_time` | `size:S` <= 25m, `size:M` <= 45m without progress | `P0` | Open non-draft PR whose latest activity (`createdAt`, `updatedAt`, or head receipt) exceeds the size budget |
-| `cold_review` | <= 10m and cross-family single run | `P0` | Missing or slow cold `Review:` after `Checks: PASS`, two or more same-family `Review:` runs at one head, or same-family reviewer vs builder without a fallback tag |
+| `cold_review` | <= 10m and cross-family single run | `P0` | Missing or slow cold `Review:` after the first `Checks: PASS`, two or more same-family `Review:` runs at one head, or same-family reviewer vs builder without a fallback tag |
 | `body_gate_and_parked` | 0% bounce rate, 0 parked rework | `P0` | Any open non-draft PR carrying a `PR body gate: FAIL` comment, or any active non-expired parked rework entry in fleet-watch state |
 | `backlog_floor` | Supply >= 12 when merged `tickets.md` exist | `P1` | Unassigned `ready-for-agent` supply below `floor` (default `work_order.min_active` or 12) while merged `docs/intent/*/tickets.md` files exist |
 

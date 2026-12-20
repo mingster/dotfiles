@@ -494,6 +494,178 @@ class TestPipelineSla(unittest.TestCase):
         items = self.mod.extract_parked_rework(state, now=self.now)
         self.assertEqual([i["key"] for i in items], ["rework:owner/app#5"])
 
+    def test_pr_size_reads_closing_issue_labels_and_defaults_to_m(self):
+        snap = self._healthy_snapshot()
+        snap["open_prs"] = [
+            # No size label on PR, closing issue is size:S -> breaches at 26m.
+            {
+                **_pr(30, labels=[], created_at=_ts(40, self.now), updated_at=_ts(26, self.now)),
+                "closing_issue_labels": {"30": ["size:S"]},
+            },
+            # Unlabeled PR with no closing issues defaults to M -> breaches at 46m.
+            _pr(31, labels=[], created_at=_ts(60, self.now), updated_at=_ts(46, self.now)),
+            # Multiple closing issues: largest wins (L overrides S) -> not in S/M breach list.
+            {
+                **_pr(32, labels=[], created_at=_ts(120, self.now), updated_at=_ts(120, self.now)),
+                "closing_issue_labels": {"32": ["size:S"], "33": ["size:L"]},
+            },
+        ]
+        report = self.mod.evaluate_slos(snap, now=self.now)
+        cycle = {s["id"]: s for s in report["slos"]}["pr_cycle_time"]
+        self.assertEqual(cycle["status"], "BREACH")
+        self.assertEqual({b["pr"]: b["size"] for b in cycle["breaches"]}, {30: "S", 31: "M"})
+
+    def test_collect_snapshot_fetches_closing_issue_labels(self):
+        def fake_run(cmd, **kwargs):
+            if cmd[:3] == ["gh", "pr", "list"] and "open" in cmd:
+                rows = [
+                    {
+                        **_pr(40, labels=[], body="Closes #101, #102\n"),
+                        "headRefName": "user/issue-101",
+                        "repo": "owner/app",
+                    }
+                ]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
+            if cmd[:3] == ["gh", "pr", "list"] and "merged" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            if cmd[:3] == ["gh", "issue", "list"]:
+                rows = [{"number": 101, "title": "Issue 101", "labels": [{"name": "ready-for-agent"}, {"name": "size:S"}], "assignees": []}]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
+            if cmd[:3] == ["gh", "issue", "view"] and cmd[3] == "102":
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"labels": [{"name": "size:M"}]}), "")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        snap = self.mod.collect_snapshot(["owner/app"], {}, now=self.now, run=fake_run)
+        self.assertEqual(snap["open_prs"][0]["closing_issue_labels"], {"101": ["ready-for-agent", "size:S"], "102": ["size:M"]})
+        self.assertEqual(snap["backlog"]["supply"], 0)
+
+    def test_regression_issue_body_passes_brief_lint(self):
+        brief_lint = ROOT / "script" / "brief-lint.sh"
+        with tempfile.TemporaryDirectory() as td:
+            for slo_id, severity in self.mod.SLO_SEVERITY.items():
+                slo = {"id": slo_id, "metrics": {"breach_count": 2}, "breaches": [{"kind": "test"}]}
+                body = self.mod._regression_issue_body(slo, streak=2, checked_at="2026-12-20T10:00:00Z")
+                body_path = pathlib.Path(td) / f"{slo_id}.md"
+                body_path.write_text(body, encoding="utf-8")
+                labels = f"{severity},ready-for-agent,role:ops,size:S"
+                proc = subprocess.run(
+                    ["bash", str(brief_lint), "--issue-body", "--labels", labels, str(body_path), str(ROOT)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"brief-lint failed for {slo_id}: stdout={proc.stdout} stderr={proc.stderr}",
+                )
+
+    def test_default_fleet_state_path_prefers_env_and_agent_team_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = pathlib.Path(td) / "home"
+            agent_team_state = fake_home / ".local" / "state" / "agent-team" / "fleet-watch.state.json"
+            agent_team_state.parent.mkdir(parents=True)
+            agent_team_state.write_text("{}", encoding="utf-8")
+            env_state = pathlib.Path(td) / "custom.state.json"
+
+            old_home = os.environ.get("HOME")
+            old_state = os.environ.get("FLEET_WATCH_STATE")
+            try:
+                os.environ["HOME"] = str(fake_home)
+                os.environ.pop("FLEET_WATCH_STATE", None)
+                self.assertEqual(self.mod.default_fleet_state_path(), str(agent_team_state))
+
+                os.environ["FLEET_WATCH_STATE"] = str(env_state)
+                self.assertEqual(self.mod.default_fleet_state_path(), str(env_state))
+            finally:
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
+                if old_state is None:
+                    os.environ.pop("FLEET_WATCH_STATE", None)
+                else:
+                    os.environ["FLEET_WATCH_STATE"] = old_state
+
+    def test_cold_review_checks_rerun_after_review_no_false_breach(self):
+        snap = self._healthy_snapshot()
+        head_a = "d" * 40
+        head_b = "e" * 40
+        snap["open_prs"] = [
+            # Checks PASS at T=16m ago, Review PASS at T=14m ago (2m), rerun Checks PASS at T=11m ago.
+            _pr(
+                50,
+                head=head_a,
+                labels=["size:S"],
+                updated_at=_ts(5, self.now),
+                comments=[
+                    _comment(f"Checks: PASS head={head_a}", _ts(16, self.now)),
+                    _comment(f"Review: PASS head={head_a} model=grok-4.7", _ts(14, self.now)),
+                    _comment(f"Checks: PASS head={head_a}", _ts(11, self.now)),
+                ],
+            ),
+            # Review PASS before Checks PASS must not trigger waiting_for_review.
+            _pr(
+                51,
+                head=head_b,
+                labels=["size:S"],
+                updated_at=_ts(5, self.now),
+                comments=[
+                    _comment(f"Review: PASS head={head_b} model=grok-4.7", _ts(20, self.now)),
+                    _comment(f"Checks: PASS head={head_b}", _ts(15, self.now)),
+                ],
+            ),
+        ]
+        report = self.mod.evaluate_slos(snap, now=self.now, review_sla_minutes=10)
+        cold = {s["id"]: s for s in report["slos"]}["cold_review"]
+        self.assertEqual(cold["status"], "PASS", cold)
+        self.assertEqual(cold["metrics"]["max_duration_minutes"], 2.0)
+
+        snap["merged_prs"] = [
+            {**snap["open_prs"][0], "state": "MERGED", "mergedAt": _ts(1, self.now)},
+        ]
+        weekly = self.mod.build_weekly_report(snap, now=self.now)
+        self.assertEqual(weekly["medians"]["cold_review_minutes"], 2.0)
+
+    def test_file_regressions_persists_streaks_on_later_gh_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_path = pathlib.Path(td) / "sla-state.json"
+
+            def failing_run(cmd, **kwargs):
+                raise subprocess.TimeoutExpired(cmd, 30)
+
+            snap = self._healthy_snapshot()
+            snap["open_prs"][0]["comments"].append(
+                _comment("PR body gate: FAIL head=" + "1" * 40, _ts(5, self.now))
+            )
+            snap["backlog"] = {
+                "supply": 1,
+                "floor": 12,
+                "merged_tickets": ["owner/app: docs/intent/x/tickets.md"],
+            }
+            report = self.mod.evaluate_slos(snap, now=self.now)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.mod.file_regressions(
+                    report,
+                    issue_repo="mingster/dotfiles",
+                    state_path=str(state_path),
+                    repeat_threshold=1,
+                    run=failing_run,
+                )
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["streaks"]["body_gate_and_parked"], 1)
+
+    def test_cli_handles_subprocess_timeout_with_exit_2(self):
+        from unittest.mock import patch
+
+        with patch.object(
+            self.mod,
+            "collect_snapshot",
+            side_effect=subprocess.TimeoutExpired(["gh", "pr", "list"], 60),
+        ):
+            rc = self.mod.main(["--check", "--repo", "owner/app"])
+        self.assertEqual(rc, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -131,7 +131,17 @@ else
   grep -qF "FAIL: backlog-supply-floor" <<<"$out" || bad "broken check-backlog-floor.sh did not name failing invariant: $out"
 fi
 
-# 8. Invalid --root exits non-zero.
+# 8. Deleting script/pr-review.sh causes non-zero exit (no silent skip).
+c6="$tmp/missing-pr-review"
+make_copy "$c6"
+rm -f "$c6/script/pr-review.sh"
+if out=$(bash "$runner" --root "$c6" 2>&1); then
+  bad "missing pr-review.sh should fail regression suite"
+else
+  grep -qF "missing script/pr-review.sh" <<<"$out" || bad "missing pr-review.sh did not report missing file: $out"
+fi
+
+# 9. Invalid --root exits non-zero.
 if bash "$runner" --root "$tmp/does-not-exist" >/dev/null 2>&1; then
   bad "missing --root directory should exit non-zero"
 fi

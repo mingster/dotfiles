@@ -141,10 +141,11 @@ def check_pr_body_gate():
     if res_readers.returncode == 0:
         return record(name, False, "changed definition without Readers: was accepted")
 
-    if pr_review.is_file():
-        review_text = pr_review.read_text(encoding="utf-8", errors="replace")
-        if "pr-body-gate.py" not in review_text:
-            return record(name, False, "pr-review.sh no longer invokes pr-body-gate.py")
+    if not pr_review.is_file():
+        return record(name, False, "missing script/pr-review.sh")
+    review_text = pr_review.read_text(encoding="utf-8", errors="replace")
+    if "pr-body-gate.py" not in review_text:
+        return record(name, False, "pr-review.sh no longer invokes pr-body-gate.py")
 
     record(name, True, "malformed rejected, valid accepted, Readers enforced")
 
@@ -359,10 +360,11 @@ def check_cross_family_strong_review():
     ):
         return record(name, False, "cold_review_passed accepted model=none")
 
-    if pr_review.is_file():
-        text = pr_review.read_text(encoding="utf-8", errors="replace")
-        if "head already reviewed" not in text:
-            return record(name, False, "pr-review.sh missing head already reviewed dedup guard")
+    if not pr_review.is_file():
+        return record(name, False, "missing script/pr-review.sh")
+    text = pr_review.read_text(encoding="utf-8", errors="replace")
+    if "head already reviewed" not in text:
+        return record(name, False, "pr-review.sh missing head already reviewed dedup guard")
 
     record(name, True, "cross-family Strong check and cold dedup guard intact")
 
@@ -443,23 +445,23 @@ def check_fleet_watch_wake_and_unpark():
     if fw.overlap_hold(state2, "owner/app", issue_row, prs_v1):
         return record(name, False, "overlap_hold did not auto-expire after OVERLAP_HOLD_PASSES")
 
-    # When #2742 helpers are present on the checkout, verify builder wake and transient overlap unpark directly.
-    detail = "needs_fix routing, live fix dedup, overlap auto-clear ok"
-    has_wake = hasattr(fw, "builder_dispatch_for_pr")
-    has_transient = hasattr(fw, "transient_overlap_refusal")
-    if has_wake and has_transient:
-        found = fw.builder_dispatch_for_pr([verifier_only, active_builder], failing_pr)
-        if not found:
-            return record(name, False, "builder_dispatch_for_pr did not locate existing builder")
-        if not fw.transient_overlap_refusal("check-issue-overlap: overlaps open PR #10"):
-            return record(name, False, "transient_overlap_refusal missed overlap refusal")
-        if fw.transient_overlap_refusal("brief-lint: missing Acceptance"):
-            return record(name, False, "transient_overlap_refusal wrongly matched brief-lint refusal")
-        detail += "; #2742 wake/unpark helpers verified"
-    else:
-        print("INFO: fleet-watch #2742 helpers (builder_dispatch_for_pr, transient_overlap_refusal) not yet on this branch")
+    # Verify #2742 builder wake and transient overlap auto-unpark helpers directly.
+    if not hasattr(fw, "builder_dispatch_for_pr"):
+        return record(name, False, "missing fleet-watch.py builder_dispatch_for_pr")
+    if not hasattr(fw, "transient_overlap_refusal"):
+        return record(name, False, "missing fleet-watch.py transient_overlap_refusal")
 
-    record(name, True, detail)
+    found = fw.builder_dispatch_for_pr([verifier_only, active_builder], failing_pr)
+    if not found:
+        return record(name, False, "builder_dispatch_for_pr did not locate existing builder")
+    if not fw.transient_overlap_refusal("refused: overlaps other work in flight"):
+        return record(name, False, "transient_overlap_refusal missed overlap refusal")
+    if not fw.transient_overlap_refusal("refused: already has live worker"):
+        return record(name, False, "transient_overlap_refusal missed live worker contention")
+    if fw.transient_overlap_refusal("brief-lint: missing Acceptance"):
+        return record(name, False, "transient_overlap_refusal wrongly matched brief-lint refusal")
+
+    record(name, True, "needs_fix routing, live fix dedup, overlap auto-clear, #2742 wake/unpark ok")
 
 
 # ---------------------------------------------------------------------------

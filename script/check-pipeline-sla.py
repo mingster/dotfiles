@@ -46,9 +46,13 @@ BODY_GATE_FAIL_RE = re.compile(r"^PR body gate:\s*FAIL\b", re.I)
 RECEIPT_HEAD_RE = re.compile(
     r"^(?P<label>Checks|Review|Verdict):\s*(?P<status>\S+)\s+head=(?P<head>[0-9a-f]{40})(?:\s|$)"
 )
-CLOSING_REF_RE = re.compile(
-    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)\b:?\s+#(\d+)\b", re.I
+CLOSING_CLAUSE_RE = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)\b:?\s+"
+    r"((?:[\w.-]+/[\w.-]+)?#\d+(?:\s*(?:,|and)\s*(?:[\w.-]+/[\w.-]+)?#\d+)*)",
+    re.I,
 )
+ISSUE_REF_RE = re.compile(r"(?:([\w.-]+/[\w.-]+))?#(\d+)(?!\d)")
+BRANCH_ISSUE_RE = re.compile(r"(?:^|/)issue-(\d+)(?:$|-)|(?<!\d)(\d+)(?!\d)", re.I)
 SAME_FAMILY_FALLBACK_RE = re.compile(r"same-family-(?:different-model|fallback)", re.I)
 
 DEFAULT_ISSUE_REPO = "mingster/dotfiles"
@@ -70,6 +74,12 @@ SLO_TITLES = {
     "cold_review": "pipeline-sla: cold_review breach",
     "body_gate_and_parked": "pipeline-sla: body_gate_and_parked breach",
     "backlog_floor": "pipeline-sla: backlog_floor breach",
+}
+SLO_ALLOWED_FILES = {
+    "pr_cycle_time": "script/fleet-watch.py",
+    "cold_review": "script/pr-review.sh",
+    "body_gate_and_parked": "script/pr-body-gate.py",
+    "backlog_floor": "script/check-backlog-floor.sh",
 }
 
 _MODULE_CACHE: dict[str, object | None] = {}
@@ -273,7 +283,11 @@ def default_config_path() -> str:
 
 
 def default_fleet_state_path() -> str:
+    env_state = os.environ.get("FLEET_WATCH_STATE", "")
+    if env_state:
+        return os.path.expanduser(env_state)
     for candidate in (
+        "~/.local/state/agent-team/fleet-watch.state.json",
         "~/.claude/state/fleet-watch-elon.state.json",
         "~/.local/state/fleet-watch/state.json",
     ):
@@ -354,6 +368,57 @@ def extract_parked_rework(state: dict, now: dt.datetime) -> list[dict]:
     return active
 
 
+def _closing_issue_numbers(pr: dict, *, include_branch: bool = True) -> set[int]:
+    """Extract issue numbers referenced by a PR body, title, and optionally branch name."""
+    nums: set[int] = set()
+    repo = str(pr.get("repo") or "").lower()
+    for text in (str(pr.get("body") or ""), str(pr.get("title") or "")):
+        for clause in CLOSING_CLAUSE_RE.findall(text):
+            for ref_repo, num_str in ISSUE_REF_RE.findall(clause):
+                if ref_repo and repo and ref_repo.lower() != repo:
+                    continue
+                nums.add(int(num_str))
+    if include_branch:
+        branch = str(pr.get("headRefName") or "")
+        match = BRANCH_ISSUE_RE.search(branch)
+        if match:
+            raw = match.group(1) or match.group(2)
+            if raw:
+                nums.add(int(raw))
+    return nums
+
+
+def _fetch_issue_labels(repo: str, number: int, cache: dict[tuple[str, int], list[str] | None], run=subprocess.run) -> list[str] | None:
+    key = (repo, number)
+    if key in cache:
+        return cache[key]
+    try:
+        proc = run(
+            ["gh", "issue", "view", str(number), "--repo", repo, "--json", "labels"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        cache[key] = None
+        return None
+    if proc.returncode != 0:
+        cache[key] = None
+        return None
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except ValueError:
+        cache[key] = None
+        return None
+    if not isinstance(data, dict):
+        cache[key] = None
+        return None
+    labels = sorted(_label_names(data))
+    cache[key] = labels
+    return labels
+
+
 def collect_snapshot(
     repos: list[str],
     roots: dict[str, str],
@@ -368,6 +433,7 @@ def collect_snapshot(
     open_prs: list[dict] = []
     merged_prs: list[dict] = []
     merged_tickets: list[str] = []
+    issue_label_cache: dict[tuple[str, int], list[str] | None] = {}
     total_ready = 0
 
     for repo in repos:
@@ -388,11 +454,6 @@ def collect_snapshot(
             pr.setdefault("repo", repo)
             merged_prs.append(pr)
 
-        pr_nums: set[int] = set()
-        for pr in repo_open:
-            for match in CLOSING_REF_RE.findall(str(pr.get("body") or "")):
-                pr_nums.add(int(match))
-
         issues = _run_gh_json_list(
             [
                 "gh", "issue", "list", "--repo", repo, "--state", "open",
@@ -401,6 +462,28 @@ def collect_snapshot(
             ],
             run=run,
         )
+        for issue in issues:
+            num = issue.get("number")
+            if isinstance(num, int):
+                issue_label_cache[(repo, num)] = sorted(_label_names(issue))
+
+        # Populate closing issue labels so _pr_size matches fleet-watch.py pr_budget_size.
+        for pr in repo_open + repo_merged:
+            closing_nums = _closing_issue_numbers(pr, include_branch=False)
+            if not closing_nums:
+                continue
+            closing_map: dict[str, list[str]] = {}
+            for num in sorted(closing_nums):
+                lbls = _fetch_issue_labels(repo, num, issue_label_cache, run=run)
+                if lbls is not None:
+                    closing_map[str(num)] = lbls
+            if closing_map:
+                pr["closing_issue_labels"] = closing_map
+
+        pr_nums: set[int] = set()
+        for pr in repo_open:
+            pr_nums.update(_closing_issue_numbers(pr, include_branch=True))
+
         for issue in issues:
             labels = _label_names(issue)
             if CLAIM_LABEL in labels or (labels & HOLD_LABELS):
@@ -431,15 +514,41 @@ def collect_snapshot(
     }
 
 
-def _pr_size(pr: dict) -> str | None:
-    labels = _label_names(pr)
-    if "size:S" in labels:
-        return "S"
-    if "size:M" in labels:
-        return "M"
+_SIZE_RANK = {"S": 0, "M": 1, "L": 2}
+
+
+def _size_from_labels(labels: set[str]) -> str:
     if "size:L" in labels:
         return "L"
-    return None
+    if "size:S" in labels:
+        return "S"
+    return "M"
+
+
+def _pr_size(pr: dict) -> str:
+    """Resolve PR size (S/M/L) from closing issues first (largest wins), else PR labels, defaulting to M."""
+    closing_map = pr.get("closing_issue_labels")
+    if isinstance(closing_map, dict) and closing_map:
+        sizes: list[str] = []
+        for raw_labels in closing_map.values():
+            if isinstance(raw_labels, (list, set, tuple)):
+                sizes.append(_size_from_labels({str(x) for x in raw_labels}))
+        if sizes:
+            return max(sizes, key=lambda s: _SIZE_RANK[s])
+
+    issue_labels = pr.get("issue_labels")
+    if isinstance(issue_labels, list) and issue_labels:
+        sizes = []
+        for entry in issue_labels:
+            if isinstance(entry, (list, set, tuple)):
+                sizes.append(_size_from_labels({str(x) for x in entry}))
+        if sizes:
+            return max(sizes, key=lambda s: _SIZE_RANK[s])
+
+    pr_labels = _label_names(pr)
+    if pr_labels & {"size:L", "size:M", "size:S"}:
+        return _size_from_labels(pr_labels)
+    return "M"
 
 
 def _latest_progress_at(pr: dict) -> dt.datetime | None:
@@ -551,10 +660,12 @@ def _evaluate_cold_review(
             continue
         checks_pass, reviews = _receipt_events(pr, head)
         if checks_pass:
-            checks_ts = checks_pass[-1][0]
-            matching_reviews = [r for r in reviews if r[0] >= checks_ts]
-            if matching_reviews:
-                duration = (matching_reviews[0][0] - checks_ts).total_seconds() / 60.0
+            # Measure against the first Checks: PASS at this head so a rerun after a cold review
+            # never triggers a false waiting_for_review breach.
+            checks_ts = checks_pass[0][0]
+            if reviews:
+                first_review_ts = reviews[0][0]
+                duration = max(0.0, (first_review_ts - checks_ts).total_seconds() / 60.0)
                 durations.append(duration)
                 if duration > review_sla_minutes:
                     breaches.append({
@@ -752,9 +863,7 @@ def build_weekly_report(snapshot: dict, *, now: dt.datetime | None = None, days:
         if head:
             checks_pass, reviews = _receipt_events(pr, head)
             if checks_pass and reviews:
-                after_checks = [r for r in reviews if r[0] >= checks_pass[-1][0]]
-                if after_checks:
-                    review_durations.append((after_checks[0][0] - checks_pass[-1][0]).total_seconds() / 60.0)
+                review_durations.append(max(0.0, (reviews[0][0] - checks_pass[0][0]).total_seconds() / 60.0))
             fam_counts: dict[str, int] = {}
             for _ts, _c, model in reviews:
                 fam = _model_family(None, model)
@@ -811,19 +920,22 @@ def _find_open_regression_issue(issue_repo: str, title: str, run=subprocess.run)
 
 def _regression_issue_body(slo: dict, streak: int, checked_at: str) -> str:
     details = json.dumps(slo.get("breaches") or [], indent=2)
+    allowed_file = SLO_ALLOWED_FILES.get(slo["id"], "script/check-pipeline-sla.py")
     return (
         f"Automated SLA watchdog filed this issue after {streak} consecutive breaches "
         f"of `{slo['id']}` (last checked {checked_at}).\n\n"
         f"Metrics: `{json.dumps(slo.get('metrics') or {})}`\n\n"
         f"```json\n{details}\n```\n\n"
         "## Acceptance\n"
-        f"- [ ] `{slo['id']}` returns to PASS under `python3 script/check-pipeline-sla.py --check`\n\n"
+        f"- [ ] `{slo['id']}` returns to PASS under `python3 script/check-pipeline-sla.py --check`\n"
+        "- [ ] Regression test verifies the failure path returns non-zero on breach without filing duplicate issues\n\n"
         "## Out of scope\n"
         "Unrelated pipeline changes outside the breaching SLO.\n\n"
         "## Verify\n"
+        "bash script/checks-local.sh\n"
         "python3 script/check-pipeline-sla.py --check\n\n"
         "## Allowed files\n"
-        "Investigate the owning script for the breaching SLO.\n\n"
+        f"- {allowed_file}\n\n"
         "Grill approved: automated SLA regression watchdog (#2751).\n"
     )
 
@@ -863,55 +975,56 @@ def file_regressions(
         state["streaks"] = streaks
 
     actions: list[dict] = []
-    for slo in report.get("slos") or []:
-        slo_id = slo["id"]
-        if slo["status"] == "PASS":
-            streaks[slo_id] = 0
-            continue
-        streak = int(streaks.get(slo_id, 0)) + 1
-        streaks[slo_id] = streak
-        if streak < repeat_threshold:
-            actions.append({"slo": slo_id, "action": "streak_incremented", "streak": streak})
-            continue
+    try:
+        for slo in report.get("slos") or []:
+            slo_id = slo["id"]
+            if slo["status"] == "PASS":
+                streaks[slo_id] = 0
+                continue
+            streak = int(streaks.get(slo_id, 0)) + 1
+            streaks[slo_id] = streak
+            if streak < repeat_threshold:
+                actions.append({"slo": slo_id, "action": "streak_incremented", "streak": streak})
+                continue
 
-        title = SLO_TITLES[slo_id]
-        severity = SLO_SEVERITY[slo_id]
-        existing = _find_open_regression_issue(issue_repo, title, run=run)
-        if existing is not None:
-            actions.append({"slo": slo_id, "action": "deduplicated", "issue": existing, "streak": streak})
-            continue
-        if dry_run:
-            actions.append({"slo": slo_id, "action": "would_file", "severity": severity, "title": title, "streak": streak})
-            continue
+            title = SLO_TITLES[slo_id]
+            severity = SLO_SEVERITY[slo_id]
+            existing = _find_open_regression_issue(issue_repo, title, run=run)
+            if existing is not None:
+                actions.append({"slo": slo_id, "action": "deduplicated", "issue": existing, "streak": streak})
+                continue
+            if dry_run:
+                actions.append({"slo": slo_id, "action": "would_file", "severity": severity, "title": title, "streak": streak})
+                continue
 
-        body = _regression_issue_body(slo, streak, report.get("checked_at", ""))
-        proc = run(
-            [
-                "gh", "issue", "create", "--repo", issue_repo,
-                "--title", title,
-                "--label", severity,
-                "--label", "ready-for-agent",
-                "--label", "role:ops",
-                "--label", "size:S",
-                "--body", body,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"gh issue create failed for {slo_id}: {(proc.stderr or proc.stdout).strip()}")
-        actions.append({
-            "slo": slo_id,
-            "action": "filed",
-            "severity": severity,
-            "url": (proc.stdout or "").strip(),
-            "streak": streak,
-        })
-
-    if not dry_run:
-        _save_state_atomic(resolved_state, state)
+            body = _regression_issue_body(slo, streak, report.get("checked_at", ""))
+            proc = run(
+                [
+                    "gh", "issue", "create", "--repo", issue_repo,
+                    "--title", title,
+                    "--label", severity,
+                    "--label", "ready-for-agent",
+                    "--label", "role:ops",
+                    "--label", "size:S",
+                    "--body", body,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"gh issue create failed for {slo_id}: {(proc.stderr or proc.stdout).strip()}")
+            actions.append({
+                "slo": slo_id,
+                "action": "filed",
+                "severity": severity,
+                "url": (proc.stdout or "").strip(),
+                "streak": streak,
+            })
+    finally:
+        if not dry_run:
+            _save_state_atomic(resolved_state, state)
     return actions
 
 
@@ -986,8 +1099,11 @@ def main(argv: list[str] | None = None) -> int:
             if args.floor == DEFAULT_FLOOR and isinstance(snap_backlog.get("floor"), int) and not isinstance(snap_backlog.get("floor"), bool):
                 resolved_floor = snap_backlog["floor"]
         else:
-            cfg_path = args.config or default_config_path()
-            cfg = load_json_object(cfg_path, required=bool(args.config))
+            if (args.repo or args.root) and not args.config:
+                cfg = {}
+            else:
+                cfg_path = args.config or default_config_path()
+                cfg = load_json_object(cfg_path, required=bool(args.config))
             repos, roots = discover_repos(cfg, cli_repos=args.repo, cli_roots=args.root)
             if not repos:
                 print("check-pipeline-sla: no repos discovered from config or --repo/--root", file=sys.stderr)
@@ -997,7 +1113,7 @@ def main(argv: list[str] | None = None) -> int:
                 resolved_floor = work_order["min_active"]
             state_file = args.state_file or default_fleet_state_path()
             snapshot = collect_snapshot(repos, roots, floor=resolved_floor, state_file=state_file, now=now)
-    except (ValueError, RuntimeError, OSError) as exc:
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         print(f"check-pipeline-sla: {exc}", file=sys.stderr)
         return 2
 
@@ -1028,7 +1144,7 @@ def main(argv: list[str] | None = None) -> int:
                 repeat_threshold=args.repeat_threshold,
                 dry_run=args.dry_run,
             )
-        except (ValueError, RuntimeError, OSError) as exc:
+        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
             print(f"check-pipeline-sla: {exc}", file=sys.stderr)
             return 2
 
