@@ -57,13 +57,36 @@ PATH=$PATH:/usr/sbin
 lsof_bin=${WRAP_UP_NEXT_LSOF:-lsof}
 
 # Sets use to why the directory must stay, or to nothing when no process uses it.
-# lsof exits 1 both with and without a match, so its output decides. An error message or a higher exit is a failure.
-dir_use() { # <dir>
-  local pids rc=0
-  pids=$("$lsof_bin" -t +D "$1" 2>"$lsof_err") || rc=$?
-  if [ -n "$pids" ]; then use='a process is using it'
-  elif [ "$rc" -gt 1 ] || [ -s "$lsof_err" ]; then use='lsof failed'
-  else use=
+# Take one lsof -nP -Fn snapshot for the whole run instead of walking every .next tree with +D.
+lsof_snapshot=''
+lsof_snapshot_state=unread
+read_lsof_snapshot() {
+  local rc=0
+  [ "$lsof_snapshot_state" = unread ] || return 0
+  lsof_snapshot=$("$lsof_bin" -nP -Fn 2>"$lsof_err") || rc=$?
+  if [ "$rc" -gt 1 ] || [ -s "$lsof_err" ] || [ -z "$lsof_snapshot" ]; then
+    lsof_snapshot_state=failed
+  else
+    lsof_snapshot_state=ok
+  fi
+}
+dir_use() { # <dir> [alt_dir]
+  read_lsof_snapshot
+  if [ "$lsof_snapshot_state" != ok ]; then
+    use='lsof failed'
+    return 0
+  fi
+  if WANT_A="$1" WANT_B="${2:-}" awk '
+    BEGIN { a = ENVIRON["WANT_A"]; b = ENVIRON["WANT_B"] }
+    substr($0, 1, 1) == "n" {
+      n = substr($0, 2)
+      if (n == a || index(n, a "/") == 1 || (b != "" && (n == b || index(n, b "/") == 1))) { found = 1; exit }
+    }
+    END { exit !found }
+  ' <<< "$lsof_snapshot"; then
+    use='a process is using it'
+  else
+    use=
   fi
 }
 
@@ -96,7 +119,7 @@ while IFS= read -r dir; do
     */web/.next|*/marketing/.next) ;;
     *) continue ;;
   esac
-  dir_use "$cache_real"
+  dir_use "$cache_real" "$cache"
   if [ -n "$use" ]; then
     echo "skip next cache $cache_real: $use"
     continue
