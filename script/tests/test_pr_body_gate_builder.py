@@ -187,6 +187,69 @@ class ReadersGateTests(unittest.TestCase):
     def test_no_diff_keeps_the_old_behavior(self):
         self.assertIsNone(gate.finish_block_reason(GOOD))
 
+    def test_ts_object_literal_properties_with_trailing_comma_are_ignored(self):
+        obj_diff = (
+            "diff --git a/web/src/lib/query.ts b/web/src/lib/query.ts\n"
+            "--- a/web/src/lib/query.ts\n"
+            "+++ b/web/src/lib/query.ts\n"
+            "@@ -10,8 +10,8 @@ export function loadOrders() {\n"
+            "   return db.order.findMany({\n"
+            "-    where: filter,\n"
+            "-    include: { items: true },\n"
+            "-    orderBy: { createdAt: 'desc' },\n"
+            "-    status: 'PENDING',\n"
+            "-    id: orderId,   \n"
+            "+    where: nextFilter,\n"
+            "+    include: { items: true, user: true },\n"
+            "+    orderBy: { updatedAt: 'desc' },\n"
+            "+    status: 'OPEN',\n"
+            "+    id: nextOrderId,\n"
+            "   });\n"
+            " }\n"
+            "diff --git a/web/src/components/Row.tsx b/web/src/components/Row.tsx\n"
+            "--- a/web/src/components/Row.tsx\n"
+            "+++ b/web/src/components/Row.tsx\n"
+            "@@ -4,3 +4,3 @@ export function Row() {\n"
+            "   const style = {\n"
+            "-    status: 'idle',\n"
+            "+    status: 'active',\n"
+            "   };\n"
+            " }\n"
+        )
+        self.assertEqual(gate.changed_definitions(obj_diff), ['loadOrders', 'Row'])
+
+    def test_ts_object_literal_diff_without_hunk_def_needs_no_readers(self):
+        obj_diff = """diff --git a/web/src/lib/query.ts b/web/src/lib/query.ts
+--- a/web/src/lib/query.ts
++++ b/web/src/lib/query.ts
+@@ -10,6 +10,6 @@
+-    where: filter,
+-    include: { items: true },
+-    orderBy: { createdAt: 'desc' },
+-    status: 'PENDING',
++    where: nextFilter,
++    include: { items: true },
++    orderBy: { updatedAt: 'desc' },
++    status: 'OPEN',
+"""
+        self.assertEqual(gate.changed_definitions(obj_diff), [])
+        self.assertIsNone(gate.finish_block_reason(GOOD, diff=obj_diff))
+
+    def test_ts_interface_field_deletions_are_still_flagged(self):
+        iface_diff = """diff --git a/web/src/lib/types.ts b/web/src/lib/types.ts
+--- a/web/src/lib/types.ts
++++ b/web/src/lib/types.ts
+@@ -1,6 +1,2 @@ export interface Item {
+-  foo?: string;
+-  readonly count: number;
+-  metadata: Record<string, unknown>;
+-  label: string
+"""
+        self.assertEqual(
+            gate.changed_definitions(iface_diff),
+            ['foo', 'count', 'metadata', 'label'],
+        )
+
 
 class DecisionsGateTests(unittest.TestCase):
     """#1840 Part 3 item 3: a worker that sent no ask lists its choices under Decisions:."""
