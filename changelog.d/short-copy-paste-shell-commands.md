@@ -1,0 +1,1 @@
+* Global agent instructions (`.agents/claude/CLAUDE.md`) now require shell commands given to the user to copy and paste to stay under 72 characters per line, using short variables and multiple self-contained lines instead of a long wrapped line or a heredoc (#2737).
