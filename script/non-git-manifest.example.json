@@ -1,0 +1,99 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "tier": 1,
+      "label": "secrets-gate-folder",
+      "path": "/opt/secrets-gate/folder",
+      "source_host": "coordinator-host",
+      "targets": [
+        "fleet-host-1",
+        "fleet-host-2"
+      ],
+      "mode": "0700",
+      "exclude": [],
+      "sync_mode": "secrets-gate"
+    },
+    {
+      "tier": 2,
+      "label": "app-store-key",
+      "path": "~/.secrets-example/AuthKey_EXAMPLE.p8",
+      "source_host": "coordinator-host",
+      "targets": [
+        "fleet-host-1",
+        "fleet-host-2"
+      ],
+      "mode": "0600",
+      "exclude": [],
+      "sync_mode": "manual"
+    },
+    {
+      "tier": 2,
+      "label": "android-keystore",
+      "path": "~/.secrets-example/release.jks",
+      "source_host": "coordinator-host",
+      "targets": [
+        "fleet-host-1",
+        "fleet-host-2"
+      ],
+      "mode": "0600",
+      "exclude": [],
+      "sync_mode": "manual"
+    },
+    {
+      "tier": 2,
+      "label": "local-env-file",
+      "path": "~/projects/example.app/.env.local",
+      "source_host": "coordinator-host",
+      "targets": [
+        "fleet-host-1",
+        "fleet-host-2"
+      ],
+      "mode": "0600",
+      "exclude": [],
+      "sync_mode": "manual"
+    },
+    {
+      "tier": 3,
+      "label": "fileserver-sales-assets",
+      "path": "~/projects/example.app/fileServer/sales",
+      "source_host": "coordinator-host",
+      "targets": [
+        "fleet-host-1",
+        "fleet-host-2"
+      ],
+      "mode": "0755",
+      "exclude": [
+        ".DS_Store",
+        "secrets/"
+      ],
+      "sync_mode": "rsync"
+    },
+    {
+      "tier": 3,
+      "label": "fileserver-shared-assets",
+      "path": "~/projects/example.app/fileServer/assets",
+      "source_host": "coordinator-host",
+      "targets": [
+        "fleet-host-1",
+        "fleet-host-2"
+      ],
+      "mode": "0755",
+      "exclude": [
+        ".DS_Store",
+        "secrets/"
+      ],
+      "sync_mode": "rsync"
+    },
+    {
+      "tier": 4,
+      "label": "ephemeral-runtime-cache",
+      "path": "~/.cache/example-app",
+      "source_host": "coordinator-host",
+      "targets": [],
+      "mode": "",
+      "exclude": [],
+      "sync_mode": "none"
+    }
+  ]
+}

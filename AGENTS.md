@@ -71,6 +71,7 @@ DOTFILES_SKIP_SYSTEM_SETUP=1 sh install.sh    # bootstrap without running system
 | `script/team-audit-metrics.ts` | Not called from `install.sh`. `bun script/team-audit-metrics.ts --repo <owner/name>` prints the weekly team audit metrics; `script/team-audit.sh` runs it with `TEAM_AUDIT_RUN_METRICS=1` |
 | `script/new-coordinator.sh` | Not called from `install.sh`. Sets up a Mac as the coordinator: brew bundle, clones, state restore, LaunchAgents, Orca data restore, health checks, then prints the owner only steps. Repo and host list come from the private `agent-state` repo. `--dry-run` first |
 | `script/secrets-pack.sh`, `script/secrets-unpack.sh` | Not called from `install.sh`. Move secrets between Macs in an AES-256 `hdiutil` image. Passphrase typed at a prompt, never an argument |
+| `script/check-non-git-drift.sh`, `script/sync-fileserver.sh` | 4-tier non-git file drift check and Tier 3 `fileServer/` rsync (excluding `secrets/`). See `docs/agents/non-git-files.md` |
 
 ## `.agents/` structure
 
