@@ -1,0 +1,1 @@
+- Capture stderr synchronously in `run_pr` inside `script/tests/pr-review.test.sh` instead of using an async `tee` process substitution, fixing the race behind main red run 50609961008 (`FAIL: the Readers: refusal names the section`) (Closes #2749).
