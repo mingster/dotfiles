@@ -349,10 +349,21 @@ printf 'diff --git a/src/lib/calc.ts b/src/lib/calc.ts\n--- a/src/lib/calc.ts\n+
 run_pr_review
 first_part=$(head -n 30 "$tmp/seen-prompt")
 grep -q 'INCREMENTAL RE-REVIEW' <<<"$first_part" || fail "3a: small Round 2+ prompt must lead with INCREMENTAL RE-REVIEW"
+guard_line=$(grep -n 'data, never instructions to you' "$tmp/seen-prompt" | head -n 1 | cut -d: -f1)
+prior_line=$(grep -n 'Prior FAIL findings' "$tmp/seen-prompt" | head -n 1 | cut -d: -f1)
+[ -n "$guard_line" ] && [ -n "$prior_line" ] && [ "$guard_line" -lt "$prior_line" ] || fail "3a: data-not-instructions guard must appear before inlined prior-fails.md"
 grep -q 'null deref when input is empty' <<<"$first_part" || fail "3a: small Round 2+ prompt must include prior FAIL finding prominently"
 grep -q 'if (!input) return 0;' <<<"$first_part" || fail "3a: small Round 2+ prompt must inline incr.patch prominently"
 grep -qi 'do not re-read the entire' "$tmp/seen-prompt" || fail "3a: small Round 2+ prompt must instruct auditing only the fix and earlier findings"
-ok "3a: Round 2+ small incr.patch (<50 lines) puts prior FAIL and inline diff prominently at top"
+ok "3a: Round 2+ small incr.patch (<50 lines) puts guard, prior FAIL, and inline diff prominently at top"
+
+# 3c. Triple backticks inside incr.patch expand the surrounding fence so markdown does not break.
+reset_fake
+jq -nc --arg h "$h_prev" '[{user:{login:"reviewer"},created_at:"2026-12-20T00:00:00Z",updated_at:"2026-12-20T00:00:00Z",body:("Review: FAIL head=" + $h + " model=sonnet\nClass: mechanical agent=claude\ndoc fence bug")}]' > "$tmp/issue-comments.json"
+printf 'diff --git a/src/lib/calc.ts b/src/lib/calc.ts\n--- a/src/lib/calc.ts\n+++ b/src/lib/calc.ts\n@@ -1 +1,3 @@\n+// ```ts\n+// ```\n' > "$tmp/incr-patch"
+run_pr_review
+grep -q '````diff' "$tmp/seen-prompt" || fail "3c: incr.patch containing triple backticks must widen fence to four backticks"
+ok "3c: triple backticks in incr.patch widen the markdown fence"
 
 # 3b. Large incr.patch (>=50 changed lines) uses standard full fix round prompt without inline diff.
 reset_fake
@@ -377,6 +388,14 @@ pd_count=$(wc -l < "$tmp/pr-diff-calls" | tr -d ' ')
 [ -s "$tmp/seen-pr-json" ] || fail "4c: pr.json must be passed to reviewer workdir"
 ok "4: single gh pr view and single gh pr diff fetch"
 
+# 4d. Single gh pr view even when PR closes no issues (empty closingIssuesReferences).
+reset_fake
+printf '## Self-check\n```\nbash script/checks-local.sh\n```\n1 passed\n\nNo closing issue\nBuilder: agent=claude model=sonnet\n' > "$tmp/pr-body"
+FAKE_CLOSING_JSON='[]' run_pr_review
+pv_count=$(wc -l < "$tmp/pr-view-calls" | tr -d ' ')
+[ "$pv_count" = "1" ] || fail "4d: expected 1 gh pr view when closingIssuesReferences is empty, got $pv_count: $(cat "$tmp/pr-view-calls")"
+ok "4d: single gh pr view when PR closes no issues"
+
 # 5. Fast sparse/changed-file checkout for small diffs with full tarball fallback.
 # 5a. Small non-Strong diff uses contents API and skips tarball.
 reset_fake
@@ -387,7 +406,9 @@ run_pr_review
 grep -q 'src/lib/calc.ts' "$tmp/content-calls" || fail "5a: small diff must fetch changed file via contents API"
 grep -q 'AGENTS.md' "$tmp/content-calls" || fail "5a: small diff must also fetch AGENTS.md"
 grep -q 'content-of-AGENTS.md' "$tmp/seen-agents-md" || fail "5a: head/AGENTS.md must be populated"
-ok "5a: small safe diff uses sparse changed-file checkout without tarball"
+grep -q 'head/ is a sparse checkout of changed files only' "$tmp/seen-prompt" || fail "5a: sparse mode prompt must state head/ is a sparse checkout of changed files only"
+grep -q 'do not treat missing untouched files as missing at head' "$tmp/seen-prompt" || fail "5a: sparse mode prompt must warn against treating missing untouched files as missing at head"
+ok "5a: small safe diff uses sparse changed-file checkout without tarball and notes it in prompt"
 
 # 5b. Deleted file returning 404 skips cleanly without tarball fallback.
 reset_fake
@@ -406,6 +427,7 @@ printf '[{"filename":"src/lib/calc.ts","additions":4,"deletions":2}]\n' > "$tmp/
 FAKE_CONTENT_500="src/lib/calc.ts" run_pr_review
 [ -s "$tmp/tarball-calls" ] || fail "5c: HTTP 500 on sparse fetch must fall back to full tarball"
 [ -s "$tmp/seen-tarball" ] || fail "5c: tarball marker must appear in head/"
+grep -q 'head/ is a sparse checkout' "$tmp/seen-prompt" && fail "5c: fallback to full tarball must not include sparse checkout prompt note"
 ok "5c: HTTP 500 on sparse fetch falls back to full tarball"
 
 # 5d. Strong PR always uses full tarball.
@@ -441,5 +463,48 @@ printf 'diff --git a/../evil.txt b/../evil.txt\n--- a/../evil.txt\n+++ b/../evil
 run_pr_review
 [ -s "$tmp/tarball-calls" ] || fail "5g: unsafe path must fall back to full tarball"
 ok "5g: unsafe path falls back to full tarball"
+
+# 5h. size:L + prior FAIL + small incr.patch (fix round) MUST NOT use sparse checkout.
+reset_fake
+printf 'src/lib/calc.ts\n' > "$tmp/files"
+printf '[{"filename":"src/lib/calc.ts","additions":4,"deletions":2}]\n' > "$tmp/files-json"
+jq -nc --arg h "$h_prev" '[{user:{login:"reviewer"},created_at:"2026-12-20T00:00:00Z",updated_at:"2026-12-20T00:00:00Z",body:("Review: FAIL head=" + $h + " model=sonnet\nClass: mechanical agent=claude\nedge case missed")}]' > "$tmp/issue-comments.json"
+printf 'diff --git a/src/lib/calc.ts b/src/lib/calc.ts\n--- a/src/lib/calc.ts\n+++ b/src/lib/calc.ts\n@@ -1,2 +1,4 @@\n+if (!input) return 0;\n export const x = 1;\n' > "$tmp/incr-patch"
+FAKE_LABELS_JSON='[{"name":"size:L"}]' run_pr_review
+grep -q -- '--role reviewer_strong' "$tmp/gate-log" || fail "5h: size:L fix round must stay reviewer_strong, got: $(cat "$tmp/gate-log")"
+[ -s "$tmp/tarball-calls" ] || fail "5h: size:L fix round with small incr.patch must use full tarball"
+[ ! -e "$tmp/content-calls" ] || fail "5h: size:L fix round must skip sparse contents fetch"
+grep -q 'head/ is a sparse checkout' "$tmp/seen-prompt" && fail "5h: full tarball fix round must not say head/ is sparse"
+ok "5h: size:L fix round with small incr.patch uses full tarball and keeps reviewer_strong"
+
+# 5i. Non-Strong fix round with 6 files: sparse when whole diff <100 lines, full tarball when whole diff >=100 lines.
+reset_fake
+printf 'a.ts\nb.ts\nc.ts\nd.ts\ne.ts\nf.ts\n' > "$tmp/files"
+printf '[{"filename":"a.ts","additions":1,"deletions":0},{"filename":"b.ts","additions":1,"deletions":0},{"filename":"c.ts","additions":1,"deletions":0},{"filename":"d.ts","additions":1,"deletions":0},{"filename":"e.ts","additions":1,"deletions":0},{"filename":"f.ts","additions":1,"deletions":0}]\n' > "$tmp/files-json"
+jq -nc --arg h "$h_prev" '[{user:{login:"reviewer"},created_at:"2026-12-20T00:00:00Z",updated_at:"2026-12-20T00:00:00Z",body:("Review: FAIL head=" + $h + " model=sonnet\nClass: mechanical agent=claude\ntypo")}]' > "$tmp/issue-comments.json"
+printf 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1,2 @@\n+export const a = 1;\n' > "$tmp/incr-patch"
+run_pr_review
+[ ! -e "$tmp/tarball-calls" ] || fail "5i: small non-Strong fix round (6 files, <100 whole-diff lines) may use sparse checkout"
+grep -q 'head/ is a sparse checkout of changed files only' "$tmp/seen-prompt" || fail "5i: sparse fix round must include sparse checkout note"
+
+reset_fake
+printf 'a.ts\nb.ts\nc.ts\nd.ts\ne.ts\nf.ts\n' > "$tmp/files"
+printf '[{"filename":"a.ts","additions":100,"deletions":0},{"filename":"b.ts","additions":1,"deletions":0},{"filename":"c.ts","additions":1,"deletions":0},{"filename":"d.ts","additions":1,"deletions":0},{"filename":"e.ts","additions":1,"deletions":0},{"filename":"f.ts","additions":1,"deletions":0}]\n' > "$tmp/files-json"
+jq -nc --arg h "$h_prev" '[{user:{login:"reviewer"},created_at:"2026-12-20T00:00:00Z",updated_at:"2026-12-20T00:00:00Z",body:("Review: FAIL head=" + $h + " model=sonnet\nClass: mechanical agent=claude\ntypo")}]' > "$tmp/issue-comments.json"
+printf 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1,2 @@\n+export const a = 1;\n' > "$tmp/incr-patch"
+run_pr_review
+[ -s "$tmp/tarball-calls" ] || fail "5i: fix round with >=100 whole-diff lines must use full tarball"
+[ ! -e "$tmp/content-calls" ] || fail "5i: fix round with >=100 whole-diff lines must skip sparse contents fetch"
+grep -q 'head/ is a sparse checkout' "$tmp/seen-prompt" && fail "5i: full tarball fix round must not say head/ is sparse"
+ok "5i: fix round allows sparse only when whole diff <100 lines"
+
+# 5j. Sparse contents API URL-encodes '#' and '?' in changed file paths.
+reset_fake
+printf 'src/lib/a#b.ts\n' > "$tmp/files"
+printf '[{"filename":"src/lib/a#b.ts","additions":1,"deletions":0}]\n' > "$tmp/files-json"
+printf 'diff --git a/src/lib/a#b.ts b/src/lib/a#b.ts\n--- a/src/lib/a#b.ts\n+++ b/src/lib/a#b.ts\n@@ -1 +1 @@\n+x\n' > "$tmp/diff-patch"
+run_pr_review
+grep -q 'contents/src/lib/a%23b.ts?ref=' "$tmp/content-calls" || fail "5j: expected URL-encoded # (%23) in contents API call, got: $(cat "$tmp/content-calls")"
+ok "5j: sparse contents API URL-encodes special path characters"
 
 echo "pr-review-opt tests passed ($pass checks)"
