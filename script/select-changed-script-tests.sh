@@ -168,9 +168,19 @@ map_file() {
     templates/agent-team/*|.agents/claude/settings.json)
       add_if_exists "script/tests/template-doc-claims.test.sh"
       ;;
+    .github/workflows/checks.yml|script/shellcheck-dotfiles.sh|script/select-changed-script-tests.sh)
+      add_if_exists "script/tests/check-ci-perf-guards.test.sh"
+      ;;
   esac
   case "$path" in
     script/script-test-skip.list)
+      ;;
+    script/review-prompt.txt)
+      add_glob_under_root "script/tests/pr-review*.test.sh"
+      ;;
+    .agents/head-checks.conf)
+      add_glob_under_root "script/tests/head-checks*.test.sh"
+      add_glob_under_root "script/tests/check-pipeline-regression*.test.sh"
       ;;
     script/tests/*.test.sh|script/tests/*.test.py|script/tests/test_*.py|script/*.test.sh)
       add_test "$path"
@@ -359,6 +369,57 @@ IFS=$'\n'
 sorted=$(printf '%s\n' ${selected+"${selected[@]}"} | LC_ALL=C sort -u)
 unset IFS
 
+# Order a test list by SELECT_SCRIPT_TESTS_FIRST globs (in glob order, heaviest first), then remaining tests.
+order_first_tests() {
+  local -a input=("$@") first=() rest=() first_globs=()
+  if [ -z "${SELECT_SCRIPT_TESTS_FIRST:-}" ]; then
+    ordered_tests=("${input[@]+"${input[@]}"}")
+    return 0
+  fi
+  read -r -a first_globs <<<"$SELECT_SCRIPT_TESTS_FIRST"
+  local -a matched=()
+  local i=0 test_path first_glob hit
+  for ((i = 0; i < ${#input[@]}; i++)); do
+    matched[i]=0
+  done
+  for first_glob in "${first_globs[@]}"; do
+    for ((i = 0; i < ${#input[@]}; i++)); do
+      [ "${matched[i]}" -eq 1 ] && continue
+      test_path=${input[i]}
+      # shellcheck disable=SC2053 # $first_glob is meant to be a glob, so it stays unquoted.
+      if [[ "$test_path" == $first_glob ]]; then
+        first+=("$test_path")
+        matched[i]=1
+      fi
+    done
+  done
+  for ((i = 0; i < ${#input[@]}; i++)); do
+    [ "${matched[i]}" -eq 1 ] && continue
+    rest+=("${input[i]}")
+  done
+  ordered_tests=(${first[@]+"${first[@]}"} ${rest[@]+"${rest[@]}"})
+}
+
+# Validate and apply SELECT_SCRIPT_TESTS_SHARD=i/N (1-based) after ordering heaviest tests first.
+# When total selected tests <= 8, only shard 1 runs them while shards 2..N exit immediately.
+shard_idx=0
+shard_total=0
+if [ -n "${SELECT_SCRIPT_TESTS_SHARD:-}" ]; then
+  if [[ "$SELECT_SCRIPT_TESTS_SHARD" =~ ^([0-9]+)/([0-9]+)$ ]]; then
+    shard_idx=${BASH_REMATCH[1]}
+    shard_total=${BASH_REMATCH[2]}
+  else
+    echo "select-changed-script-tests: invalid SELECT_SCRIPT_TESTS_SHARD=$SELECT_SCRIPT_TESTS_SHARD (want i/N)" >&2
+    exit 2
+  fi
+  if [ "$shard_total" -lt 1 ] || [ "$shard_idx" -lt 1 ] || [ "$shard_idx" -gt "$shard_total" ]; then
+    echo "select-changed-script-tests: invalid SELECT_SCRIPT_TESTS_SHARD=$SELECT_SCRIPT_TESTS_SHARD (need 1 <= i <= N)" >&2
+    exit 2
+  fi
+fi
+# A test that runs this selector must not inherit the caller's shard filter.
+unset SELECT_SCRIPT_TESTS_SHARD
+
 run_list=()
 while IFS= read -r test_path || [ -n "$test_path" ]; do
   [ -n "$test_path" ] || continue
@@ -366,10 +427,36 @@ while IFS= read -r test_path || [ -n "$test_path" ]; do
     printf 'UNCHECKED: %s %s\n' "$test_path" "$reason"
     printf 'Skipped: %s\n' "$test_path"
   else
-    printf 'Selected: %s\n' "$test_path"
     run_list+=("$test_path")
   fi
 done <<<"$sorted"
+
+if [ "$shard_total" -gt 0 ]; then
+  total_count=${#run_list[@]}
+  if [ "$total_count" -le 8 ]; then
+    if [ "$shard_idx" -ne 1 ]; then
+      printf 'Shard: %d/%d (0 of %d; small suite <= 8 runs on shard 1)\n' "$shard_idx" "$shard_total" "$total_count"
+      run_list=()
+    else
+      printf 'Shard: %d/%d (%d of %d; small suite <= 8 runs on shard 1)\n' "$shard_idx" "$shard_total" "$total_count" "$total_count"
+    fi
+  else
+    ordered_tests=()
+    order_first_tests ${run_list[@]+"${run_list[@]}"}
+    sharded=()
+    for ((i = 0; i < ${#ordered_tests[@]}; i++)); do
+      if [ $((i % shard_total + 1)) -eq "$shard_idx" ]; then
+        sharded+=("${ordered_tests[i]}")
+      fi
+    done
+    run_list=(${sharded[@]+"${sharded[@]}"})
+    printf 'Shard: %d/%d (%d of %d)\n' "$shard_idx" "$shard_total" "${#run_list[@]}" "$total_count"
+  fi
+fi
+
+for test_path in "${run_list[@]+"${run_list[@]}"}"; do
+  printf 'Selected: %s\n' "$test_path"
+done
 
 printf 'Script tests: %d\n' "${#run_list[@]}"
 [ "$list_only" = true ] && exit 0
@@ -427,20 +514,12 @@ else
     fi
   done
   [ "${#pool_list[@]}" -gt 0 ] || exit 0
-  # SELECT_SCRIPT_TESTS_FIRST is a space separated list of globs. Those tests start first, so
-  # the longest one (wrap-up.test.sh) is not left running alone at the end of the queue.
+  # SELECT_SCRIPT_TESTS_FIRST is a space separated list of globs. Those tests start first, in
+  # the order listed (heaviest first), so the longest ones are not left running alone at the end.
   if [ -n "${SELECT_SCRIPT_TESTS_FIRST:-}" ]; then
-    first=(); rest=()
-    read -r -a first_globs <<<"$SELECT_SCRIPT_TESTS_FIRST"
-    for test_path in "${pool_list[@]}"; do
-      hit=0
-      for first_glob in "${first_globs[@]}"; do
-        # shellcheck disable=SC2053
-        [[ "$test_path" == $first_glob ]] && hit=1
-      done
-      if [ "$hit" -eq 1 ]; then first+=("$test_path"); else rest+=("$test_path"); fi
-    done
-    pool_list=(${first[@]+"${first[@]}"} ${rest[@]+"${rest[@]}"})
+    ordered_tests=()
+    order_first_tests "${pool_list[@]}"
+    pool_list=(${ordered_tests[@]+"${ordered_tests[@]}"})
   fi
   printf 'Pool order (%s jobs): %s\n' "$jobs" "${pool_list[*]}"
   # A finished slot starts the next test. Waiting on the oldest pid would hold the
