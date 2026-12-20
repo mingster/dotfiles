@@ -81,6 +81,7 @@ SLO_ALLOWED_FILES = {
     "body_gate_and_parked": "script/pr-body-gate.py",
     "backlog_floor": "script/check-backlog-floor.sh",
 }
+DEFAULT_SLO_ALLOWED_FILE = "script/fleet-watch.py"
 
 _MODULE_CACHE: dict[str, object | None] = {}
 
@@ -920,7 +921,9 @@ def _find_open_regression_issue(issue_repo: str, title: str, run=subprocess.run)
 
 def _regression_issue_body(slo: dict, streak: int, checked_at: str) -> str:
     details = json.dumps(slo.get("breaches") or [], indent=2)
-    allowed_file = SLO_ALLOWED_FILES.get(slo["id"], "script/check-pipeline-sla.py")
+    allowed_file = SLO_ALLOWED_FILES.get(slo["id"], DEFAULT_SLO_ALLOWED_FILE)
+    if pathlib.PurePosixPath(str(allowed_file).strip().replace("\\", "/")).name == "check-pipeline-sla.py":
+        raise ValueError(f"SLO {slo['id']!r} must not target script/check-pipeline-sla.py")
     return (
         f"Automated SLA watchdog filed this issue after {streak} consecutive breaches "
         f"of `{slo['id']}` (last checked {checked_at}).\n\n"

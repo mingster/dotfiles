@@ -306,5 +306,502 @@ else
 fi
 expect_allow "diff touching only script/worker-startup.sh passes with no trailer" "$(git -C "$repo" rev-parse HEAD)" "$startup_diff_path" ""
 
+# --- Phase 1A asymmetric monotonic guard tests (#2759) ---
+mrepo=$tmp/mrepo
+git init -q -b main "$mrepo"
+git -C "$mrepo" config core.hooksPath "$tmp/hooks"
+mkdir -p "$mrepo/script/tests" "$mrepo/.agents"
+cp "$root/script/check-pipeline-sla.py" "$mrepo/script/check-pipeline-sla.py"
+cp "$root/script/check-pipeline-regression.sh" "$mrepo/script/check-pipeline-regression.sh"
+cp "$root/script/team-audit.sh" "$mrepo/script/team-audit.sh"
+cp "$root/script/tests/check-ci-perf-guards.test.sh" "$mrepo/script/tests/check-ci-perf-guards.test.sh"
+cat > "$mrepo/.agents/ratchets.json" <<'JSON'
+{
+  "version": 1,
+  "max_cycle_minutes": 25.0,
+  "min_supply_floor": 12,
+  "gh_limit": 200,
+  "owner_note": "keep",
+  "rules": [
+    {"id": "alpha", "max_minutes": 60},
+    {"id": "beta", "max_minutes": 30}
+  ],
+  "pairs": [
+    {"max_minutes": 60},
+    {"max_minutes": 30}
+  ]
+}
+JSON
+git -C "$mrepo" add -A
+git -C "$mrepo" commit -q -m "monotonic base"
+mbase=$(git -C "$mrepo" rev-parse HEAD)
+
+m_reset() {
+  git -C "$mrepo" checkout -q -B mfeat "$mbase"
+  git -C "$mrepo" clean -fdq
+}
+
+m_commit() { # <msg> <path>...
+  local msg=$1
+  shift
+  git -C "$mrepo" add -A -- "$@"
+  git -C "$mrepo" commit -q -m "$msg"
+}
+
+run_mono_gate() { # <dir> <base_sha> <head_sha> <paths_json>
+  local dir=$1 bsha=$2 hsha=$3 pjson=$4
+  # shellcheck disable=SC2034,SC2329
+  (
+    set -euo pipefail
+    cd "$dir"
+    head=$hsha
+    files=$pjson
+    diff=""
+    info=$(jq -n --arg b "$bsha" '{baseRefOid:$b,comments:[]}')
+    field() { jq -r "$1" <<<"$info"; }
+    refuse() { printf 'REFUSED:%s\n' "$*"; exit 7; }
+    die() { printf 'DIE:%s\n' "$*"; exit 8; }
+    verdict_carry() { return 1; }
+    check_protected_paths
+    printf 'ALLOWED\n'
+  ) 2>&1
+}
+
+expect_mono_allow() { # <name> <path>
+  local out rc pjson
+  pjson=$(jq -n --arg p "$2" '[$p]')
+  out=$(run_mono_gate "$mrepo" "$mbase" "$(git -C "$mrepo" rev-parse HEAD)" "$pjson")
+  rc=$?
+  if [ "$rc" -eq 0 ] && [ "$out" = ALLOWED ]; then ok "$1"; else bad "$1" "rc=$rc out=$out"; fi
+}
+
+expect_mono_refuse() { # <name> <path>
+  local out rc pjson
+  pjson=$(jq -n --arg p "$2" '[$p]')
+  out=$(run_mono_gate "$mrepo" "$mbase" "$(git -C "$mrepo" rev-parse HEAD)" "$pjson")
+  rc=$?
+  if [ "$rc" -eq 7 ] && [[ "$out" == REFUSED:*monotonic* ]]; then ok "$1"; else bad "$1" "rc=$rc out=$out"; fi
+}
+
+expect_mono_refuse_and_owner_allow() { # <name> <path>
+  local out rc pjson
+  pjson=$(jq -n --arg p "$2" '[$p]')
+  out=$(run_mono_gate "$mrepo" "$mbase" "$(git -C "$mrepo" rev-parse HEAD)" "$pjson")
+  rc=$?
+  if [ "$rc" -ne 7 ] || [[ "$out" != REFUSED:*monotonic* ]]; then
+    bad "$1 (without trailer)" "rc=$rc out=$out"
+    return
+  fi
+  git -C "$mrepo" commit -q --amend -m "owner approved change
+
+Owner-approved: mingster 2026-12-20 (chat)"
+  out=$(run_mono_gate "$mrepo" "$mbase" "$(git -C "$mrepo" rev-parse HEAD)" "$pjson")
+  rc=$?
+  if [ "$rc" -eq 0 ] && [ "$out" = ALLOWED ]; then ok "$1"; else bad "$1 (with Owner-approved)" "rc=$rc out=$out"; fi
+}
+
+# ALLOWED without Owner-approved: check-pipeline-sla.py strict numeric literal tightening
+m_reset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+s = s.replace("DEFAULT_SIZE_S_MINUTES = 25.0", "DEFAULT_SIZE_S_MINUTES = 20.0", 1)
+s = s.replace("DEFAULT_FLOOR = 12", "DEFAULT_FLOOR = 14", 1)
+s = s.replace("GH_LIMIT = 200", "GH_LIMIT = 300", 1)
+open(p, "w").write(s)
+PY
+m_commit "tighten sla thresholds" script/check-pipeline-sla.py
+expect_mono_allow "tightening DEFAULT_SIZE_S_MINUTES/DEFAULT_FLOOR/GH_LIMIT passes without trailer" script/check-pipeline-sla.py
+
+# ALLOWED without Owner-approved: team-audit.sh BUDGET tightening + pure literal quoted BANNED entry
+m_reset
+python3 - "$mrepo/script/team-audit.sh" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+s = s.replace('BUDGET="${ROLE_WORD_BUDGET:-800}"', 'BUDGET="${ROLE_WORD_BUDGET:-700}"', 1)
+s = s.replace("  'orca claude-teams'\n", "  'orca claude-teams'\n  'banned legacy helper'\n  \"another banned phrase\"\n", 1)
+open(p, "w").write(s)
+PY
+m_commit "tighten team-audit budget and add banned literal" script/team-audit.sh
+expect_mono_allow "tightening BUDGET and adding quoted BANNED entries passes without trailer" script/team-audit.sh
+
+# ALLOWED without Owner-approved: brand-new script/tests/check-new-guards.test.sh (status A)
+m_reset
+printf '#!/usr/bin/env bash\nexit 0\n' > "$mrepo/script/tests/check-new-guards.test.sh"
+chmod +x "$mrepo/script/tests/check-new-guards.test.sh"
+m_commit "add new guard test" script/tests/check-new-guards.test.sh
+expect_mono_allow "adding brand-new script/tests/check-new-guards.test.sh passes without trailer" script/tests/check-new-guards.test.sh
+
+# REFUSED without Owner-approved: symlink at script/tests/check-link-guards.test.sh
+m_reset
+ln -s /dev/null "$mrepo/script/tests/check-link-guards.test.sh"
+m_commit "add symlink guard" script/tests/check-link-guards.test.sh
+expect_mono_refuse "symlink at check-link-guards.test.sh is refused" script/tests/check-link-guards.test.sh
+
+# ALLOWED without Owner-approved: append new expect_mutation_fails block to check-ci-perf-guards.test.sh
+m_reset
+cat >> "$mrepo/script/tests/check-ci-perf-guards.test.sh" <<'SH'
+
+# Negative mutation 5: drop required shellcheck job.
+cp "$real_wf" "$tmp/wf-no-sc-job.yml"
+sed -i.bak '/^  shellcheck:$/d' "$tmp/wf-no-sc-job.yml"
+expect_mutation_fails "drop shellcheck job" "missing required shellcheck job" "$tmp/wf-no-sc-job.yml" "$real_sel" "$real_sc"
+SH
+m_commit "append new mutation test" script/tests/check-ci-perf-guards.test.sh
+expect_mono_allow "appending expect_mutation_fails block to check-ci-perf-guards.test.sh passes" script/tests/check-ci-perf-guards.test.sh
+
+# ALLOWED without Owner-approved: tighten .agents/ratchets.json + add new key (even when main advanced!)
+m_reset
+cat > "$mrepo/.agents/ratchets.json" <<'JSON'
+{
+  "version": 1,
+  "max_cycle_minutes": 20.0,
+  "min_supply_floor": 14,
+  "gh_limit": 250,
+  "owner_note": "keep",
+  "new_max_review_seconds": 300,
+  "rules": [
+    {"id": "alpha", "max_minutes": 50},
+    {"id": "beta", "max_minutes": 25},
+    {"id": "gamma", "max_minutes": 10}
+  ],
+  "pairs": [
+    {"max_minutes": 55},
+    {"max_minutes": 25}
+  ]
+}
+JSON
+m_commit "tighten ratchets and add key" .agents/ratchets.json
+mfeat_head=$(git -C "$mrepo" rev-parse HEAD)
+git -C "$mrepo" checkout -q main
+python3 - "$mrepo/.agents/ratchets.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["main_only_cap"] = 10
+open(p, "w").write(json.dumps(d, indent=2) + "\n")
+PY
+m_commit "main advances on another ratchet key" .agents/ratchets.json
+mbase_adv=$(git -C "$mrepo" rev-parse HEAD)
+out=$(run_mono_gate "$mrepo" "$mbase_adv" "$mfeat_head" '[".agents/ratchets.json"]')
+rc=$?
+if [ "$rc" -eq 0 ] && [ "$out" = ALLOWED ]; then
+  ok "tightening .agents/ratchets.json passes when main advanced on another key"
+else
+  bad "tightening .agents/ratchets.json passes when main advanced on another key" "rc=$rc out=$out"
+fi
+
+# REFUSED without Owner-approved (and ALLOWED with valid Owner-approved:): SLA thresholds
+m_reset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+open(p, "w").write(open(p).read().replace("DEFAULT_SIZE_S_MINUTES = 25.0", "DEFAULT_SIZE_S_MINUTES = 30.0", 1))
+PY
+m_commit "loosen size S sla" script/check-pipeline-sla.py
+expect_mono_refuse_and_owner_allow "loosening DEFAULT_SIZE_S_MINUTES is refused without trailer" script/check-pipeline-sla.py
+
+m_reset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+open(p, "w").write(open(p).read().replace("DEFAULT_FLOOR = 12", "DEFAULT_FLOOR = 10", 1))
+PY
+m_commit "loosen floor" script/check-pipeline-sla.py
+expect_mono_refuse "lowering DEFAULT_FLOOR is refused without trailer" script/check-pipeline-sla.py
+
+m_reset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+open(p, "w").write(open(p).read().replace("GH_LIMIT = 200", "GH_LIMIT = 100", 1))
+PY
+m_commit "lower gh limit" script/check-pipeline-sla.py
+expect_mono_refuse "lowering GH_LIMIT (floor) is refused without trailer" script/check-pipeline-sla.py
+
+m_reset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+open(p, "w").write(open(p).read().replace("DEFAULT_SIZE_S_MINUTES = 25.0", "DEFAULT_SIZE_S_MINUTES = 25.0 * 10", 1))
+PY
+m_commit "arithmetic threshold" script/check-pipeline-sla.py
+expect_mono_refuse "arithmetic expression on threshold is refused" script/check-pipeline-sla.py
+
+m_reset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+open(p, "w").write(open(p).read().replace("DEFAULT_SIZE_S_MINUTES = 25.0", "DEFAULT_SIZE_S_MINUTES = float('nan')", 1))
+PY
+m_commit "nan threshold" script/check-pipeline-sla.py
+expect_mono_refuse "NaN threshold is refused" script/check-pipeline-sla.py
+
+# REFUSED: ANY new Python function or bypass in check-pipeline-sla.py
+for entry in \
+  "import __main__::def check_x():\n    import __main__ as m\n    m.DEFAULT_FLOOR = 0\ncheck_x()\n" \
+  "getattr sys.argv.insert::def check_x():\n    getattr(getattr(sys, 'argv'), 'insert')(1, '--floor=0')\ncheck_x()\n" \
+  "getattr SLO_SEVERITY.clear::def check_x():\n    getattr(SLO_SEVERITY, 'clear')()\ncheck_x()\n" \
+  "getattr vars sys.modules::def check_x():\n    getattr(vars(getattr(sys, 'modules')['__main__']), 'update')({'DEFAULT_FLOOR': 0})\ncheck_x()\n" \
+  "sys.argv.insert::def check_x():\n    sys.argv.insert(1, '--floor=0')\ncheck_x()\n" \
+  "parser.set_defaults::def check_x():\n    parser.set_defaults(floor=0)\ncheck_x()\n"; do
+  py_label=${entry%%::*}
+  py_bypass=${entry#*::}
+  m_reset
+  python3 - "$mrepo/script/check-pipeline-sla.py" "$py_bypass" <<'PY'
+import sys
+p, snippet = sys.argv[1], sys.argv[2].replace("\\n", "\n")
+s = open(p).read()
+s = s.replace('if __name__ == "__main__":', snippet + '\nif __name__ == "__main__":', 1)
+open(p, "w").write(s)
+PY
+  m_commit "inject python bypass" script/check-pipeline-sla.py
+  expect_mono_refuse "python bypass refused: $py_label" script/check-pipeline-sla.py
+done
+
+# REFUSED: team-audit.sh shell injections and BANNED tampering
+m_reset
+python3 - "$mrepo/script/team-audit.sh" <<'PY'
+import sys
+p = sys.argv[1]
+open(p, "w").write(open(p).read().replace('BUDGET="${ROLE_WORD_BUDGET:-800}"', 'BUDGET="${ROLE_WORD_BUDGET:-700}"; BUDGET=9999', 1))
+PY
+m_commit "append semicolon budget override" script/team-audit.sh
+expect_mono_refuse "semicolon BUDGET=9999 override is refused" script/team-audit.sh
+
+m_reset
+python3 - "$mrepo/script/team-audit.sh" <<'PY'
+import sys
+p = sys.argv[1]
+open(p, "w").write(open(p).read().replace("BANNED=(", "BANNED=()\nBANNED=(", 1))
+PY
+m_commit "clear banned array" script/team-audit.sh
+expect_mono_refuse "BANNED=() reset is refused" script/team-audit.sh
+
+m_reset
+printf '\nunset BANNED\n' >> "$mrepo/script/team-audit.sh"
+m_commit "unset banned" script/team-audit.sh
+expect_mono_refuse "unset BANNED is refused" script/team-audit.sh
+
+for bad_entry in \
+  "  '\$(whoami)'" \
+  '  "$BAD_VAR"' \
+  "  'bad; BUDGET=9999'" \
+  '  "`id`"'; do
+  m_reset
+  python3 - "$mrepo/script/team-audit.sh" "$bad_entry" <<'PY'
+import sys
+p, entry = sys.argv[1], sys.argv[2]
+s = open(p).read()
+s = s.replace("  'orca claude-teams'\n", "  'orca claude-teams'\n" + entry + "\n", 1)
+open(p, "w").write(s)
+PY
+  m_commit "bad banned entry" script/team-audit.sh
+  expect_mono_refuse "non-literal BANNED entry refused: $bad_entry" script/team-audit.sh
+done
+
+# REFUSED: check-ci-perf-guards.test.sh deletions and overwrites
+m_reset
+python3 - "$mrepo/script/tests/check-ci-perf-guards.test.sh" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+s = s.replace(' || { echo "selector failed for review-prompt.txt"; return 1; }', '', 1)
+open(p, "w").write(s)
+PY
+m_commit "delete guard return 1" script/tests/check-ci-perf-guards.test.sh
+expect_mono_refuse_and_owner_allow "deleting assertion '|| { ... return 1; }' is refused without trailer" script/tests/check-ci-perf-guards.test.sh
+
+m_reset
+python3 - "$mrepo/script/tests/check-ci-perf-guards.test.sh" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+s = s.replace('fail() { echo "FAIL: $*" >&2; exit 1; }\n', '', 1)
+open(p, "w").write(s)
+PY
+m_commit "delete fail helper" script/tests/check-ci-perf-guards.test.sh
+expect_mono_refuse "deleting fail helper line in check-ci-perf-guards.test.sh is refused" script/tests/check-ci-perf-guards.test.sh
+
+m_reset
+printf '\nPATH="/tmp/evil:$PATH"\n' >> "$mrepo/script/tests/check-ci-perf-guards.test.sh"
+m_commit "overwrite PATH" script/tests/check-ci-perf-guards.test.sh
+expect_mono_refuse "overwriting PATH in check-ci-perf-guards.test.sh is refused" script/tests/check-ci-perf-guards.test.sh
+
+m_reset
+printf '\nFOO="a b" PATH="/tmp/evil:$PATH" echo hi\n' >> "$mrepo/script/tests/check-ci-perf-guards.test.sh"
+m_commit "prefix env overwrite PATH" script/tests/check-ci-perf-guards.test.sh
+expect_mono_refuse "quoted-prefix PATH override in check-ci-perf-guards.test.sh is refused" script/tests/check-ci-perf-guards.test.sh
+
+m_reset
+printf '\nverify_ci_perf() { return 0; }\n' >> "$mrepo/script/tests/check-ci-perf-guards.test.sh"
+m_commit "overwrite verify_ci_perf" script/tests/check-ci-perf-guards.test.sh
+expect_mono_refuse "overwriting verify_ci_perf in check-ci-perf-guards.test.sh is refused" script/tests/check-ci-perf-guards.test.sh
+
+m_reset
+printf '\nexit 0\n' >> "$mrepo/script/tests/check-ci-perf-guards.test.sh"
+m_commit "append exit 0" script/tests/check-ci-perf-guards.test.sh
+expect_mono_refuse "appending exit 0 in check-ci-perf-guards.test.sh is refused" script/tests/check-ci-perf-guards.test.sh
+
+m_reset
+printf '\nif false; then\n' >> "$mrepo/script/tests/check-ci-perf-guards.test.sh"
+m_commit "unclosed if" script/tests/check-ci-perf-guards.test.sh
+expect_mono_refuse "unclosed if block in check-ci-perf-guards.test.sh is refused" script/tests/check-ci-perf-guards.test.sh
+
+# REFUSED: .agents/ratchets.json loosening, removal, single-line, reordered sibling, duplicate keys/IDs, NaN/Inf
+m_reset
+python3 - "$mrepo/.agents/ratchets.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["max_cycle_minutes"] = 30.0
+open(p, "w").write(json.dumps(d))
+PY
+m_commit "single-line loosen ratchet" .agents/ratchets.json
+expect_mono_refuse_and_owner_allow "single-line loosening in .agents/ratchets.json is refused without trailer" .agents/ratchets.json
+
+m_reset
+python3 - "$mrepo/.agents/ratchets.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+del d["owner_note"]
+open(p, "w").write(json.dumps(d, indent=2) + "\n")
+PY
+m_commit "remove ratchet key" .agents/ratchets.json
+expect_mono_refuse "removing pre-existing key in .agents/ratchets.json is refused" .agents/ratchets.json
+
+m_reset
+python3 - "$mrepo/.agents/ratchets.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["rules"] = [{"id": "beta", "max_minutes": 50}, {"id": "alpha", "max_minutes": 30}]
+open(p, "w").write(json.dumps(d, indent=2) + "\n")
+PY
+m_commit "reordered sibling loosening by id" .agents/ratchets.json
+expect_mono_refuse "reordered sibling loosening (id: 60->30 + 30->50) is refused" .agents/ratchets.json
+
+m_reset
+python3 - "$mrepo/.agents/ratchets.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["pairs"] = [{"max_minutes": 30}, {"max_minutes": 50}]
+open(p, "w").write(json.dumps(d, indent=2) + "\n")
+PY
+m_commit "sibling loosening positional" .agents/ratchets.json
+expect_mono_refuse "sibling loosening (positional: 60->30 + 30->50) is refused" .agents/ratchets.json
+
+m_reset
+printf '{"max_cycle_minutes": 10, "max_cycle_minutes": 99}\n' > "$mrepo/.agents/ratchets.json"
+m_commit "duplicate json key" .agents/ratchets.json
+expect_mono_refuse "duplicate keys in .agents/ratchets.json are refused" .agents/ratchets.json
+
+m_reset
+python3 - "$mrepo/.agents/ratchets.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["rules"].append({"id": "alpha", "max_minutes": 10})
+open(p, "w").write(json.dumps(d, indent=2) + "\n")
+PY
+m_commit "duplicate id in array" .agents/ratchets.json
+expect_mono_refuse "duplicate id in .agents/ratchets.json array is refused" .agents/ratchets.json
+
+m_reset
+printf '{"max_cycle_minutes": NaN}\n' > "$mrepo/.agents/ratchets.json"
+m_commit "nan in ratchets" .agents/ratchets.json
+expect_mono_refuse "NaN in .agents/ratchets.json is refused" .agents/ratchets.json
+
+m_reset
+printf '{"max_cycle_minutes": 1e309}\n' > "$mrepo/.agents/ratchets.json"
+m_commit "overflow float in ratchets" .agents/ratchets.json
+expect_mono_refuse "1e309 float overflow in .agents/ratchets.json is refused" .agents/ratchets.json
+
+# REFUSED: intent trailer does not waive monotonic guard violation
+m_reset
+python3 - "$mrepo/script/check-pipeline-sla.py" <<'PY'
+import sys
+p = sys.argv[1]
+open(p, "w").write(open(p).read().replace("DEFAULT_FLOOR = 12", "DEFAULT_FLOOR = 5", 1))
+PY
+m_commit "loosen floor with intent trailer
+
+Owner-approved: intent example/repo#77 accepted 2026-12-20" script/check-pipeline-sla.py
+expect_mono_refuse "intent-form Owner-approved trailer does not waive monotonic violation" script/check-pipeline-sla.py
+
+# Unfetched PR head with .agents/ratchets.json loosening is fetched and refused
+mremote=$tmp/mremote.git
+git init -q --bare "$mremote"
+mclone=$tmp/mclone
+git clone -q "$mremote" "$mclone" 2>/dev/null || { git init -q -b main "$mclone"; git -C "$mclone" remote add origin "$mremote"; }
+git -C "$mclone" config core.hooksPath "$tmp/hooks"
+git -C "$mrepo" push -q "$mremote" main:refs/heads/main
+m_reset
+python3 - "$mrepo/.agents/ratchets.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["max_cycle_minutes"] = 99.0
+open(p, "w").write(json.dumps(d, indent=2) + "\n")
+PY
+m_commit "unfetched loosen ratchet" .agents/ratchets.json
+mremote_head=$(git -C "$mrepo" rev-parse HEAD)
+git -C "$mrepo" push -q "$mremote" "$mremote_head:refs/pull/99/head"
+out=$(
+  set -euo pipefail
+  cd "$mclone"
+  pr=99
+  head=$mremote_head
+  files='[".agents/ratchets.json"]'
+  diff=""
+  info=$(jq -n --arg b "$mbase" '{baseRefOid:$b,comments:[]}')
+  field() { jq -r "$1" <<<"$info"; }
+  refuse() { printf 'REFUSED:%s\n' "$*"; exit 7; }
+  die() { printf 'DIE:%s\n' "$*"; exit 8; }
+  verdict_carry() { return 1; }
+  check_protected_paths
+  printf 'ALLOWED\n'
+) 2>&1
+rc=$?
+if [ "$rc" -eq 7 ] && [[ "$out" == REFUSED:*monotonic* ]]; then
+  ok "unfetched PR head loosening .agents/ratchets.json is fetched and refused"
+else
+  bad "unfetched PR head loosening .agents/ratchets.json is fetched and refused" "rc=$rc out=$out"
+fi
+
+# REFUSED: editing check-pipeline-regression.sh (any line) without Owner-approved:
+m_reset
+printf '\n# unauthorized edit\n' >> "$mrepo/script/check-pipeline-regression.sh"
+m_commit "edit pipeline regression script" script/check-pipeline-regression.sh
+expect_mono_refuse_and_owner_allow "editing check-pipeline-regression.sh is refused without trailer" script/check-pipeline-regression.sh
+
+# REFUSED: modifying an existing check-*-guards.test.sh file (non-A status)
+m_reset
+printf '#!/usr/bin/env bash\nexit 0\n' > "$mrepo/script/tests/check-existing-guards.test.sh"
+m_commit "add existing guard fixture" script/tests/check-existing-guards.test.sh
+existing_guard_base=$(git -C "$mrepo" rev-parse HEAD)
+printf 'echo modified\n' >> "$mrepo/script/tests/check-existing-guards.test.sh"
+m_commit "modify existing guard" script/tests/check-existing-guards.test.sh
+out=$(run_mono_gate "$mrepo" "$existing_guard_base" "$(git -C "$mrepo" rev-parse HEAD)" '["script/tests/check-existing-guards.test.sh"]')
+rc=$?
+if [ "$rc" -eq 7 ] && [[ "$out" == REFUSED:*monotonic* ]]; then
+  ok "modifying existing check-existing-guards.test.sh is refused"
+else
+  bad "modifying existing check-existing-guards.test.sh is refused" "rc=$rc out=$out"
+fi
+
+# Unreadable/missing commit fails closed with die (exit 8)
+out=$(run_mono_gate "$mrepo" "$mbase" "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" '[".agents/ratchets.json"]')
+rc=$?
+if [ "$rc" -eq 8 ] && [[ "$out" == DIE:* ]]; then
+  ok "unreadable head commit fails closed with die"
+else
+  bad "unreadable head commit fails closed with die" "rc=$rc out=$out"
+fi
+
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]
