@@ -23,7 +23,7 @@ _ANY_HEAD = re.compile(r'^(?:## |\*\*[^*]+:\*\*)')
 _SELF_HEAD = re.compile(r'^## Self-check\b', re.I)
 _UNCHECKED = re.compile(r'^[ \t]*- \[ \]')
 _COMMAND = re.compile(
-    r'(?:^\$\s+\S)|(?:^Command\b[^:\n]*:)|(?:(?<![\w./-])(?:bash|sh|python3?|pytest|bun|bunx|npm|npx|uv|node|gh|git)(?![\w./-]))',
+    r'(?:^\$\s+\S)|(?:^Command\b[^:\n]*:)|(?:(?<![\w./-])(?:bash|sh|python3?|pytest|bun|bunx|npm|npx|uv|node|gh|git|(?:\./)?gradlew|xcodebuild|swift|cargo|go)(?![\w./-]))',
     re.I,
 )
 _ACCEPT_ISSUE = re.compile(
@@ -44,7 +44,7 @@ _DEF_PATTERNS = (
     re.compile(r'^\s*([A-Za-z_][\w-]*)\s*\(\)\s*\{'),
 )
 _FIELD_PATTERNS = {
-    ('.ts', '.tsx'): re.compile(r'^\s*(?:readonly\s+)?([A-Za-z_$][\w$]*)\??\s*:\s*[^=(]+;?\s*$'),
+    ('.ts', '.tsx'): re.compile(r'^\s*(?:readonly\s+)?([A-Za-z_$][\w$]*)\??\s*:\s*(?![^=(]*,\s*$)[^=(]+;?\s*$'),
     ('.prisma',): re.compile(r'^\s+([a-z_]\w*)\s+[A-Z]\w*(?:\[\])?\??(?:\s|$)'),
 }
 _TEST_PATH = re.compile(r'(?:^|/)(?:tests?/|test_[^/]*$|[^/]*[._-](?:test|spec)\.[A-Za-z0-9]+$)')

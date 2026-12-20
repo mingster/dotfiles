@@ -18,6 +18,21 @@ class SelfCheckCommandTests(unittest.TestCase):
         for cmd in ('bunx playwright test e2e/a.spec.ts', 'npx vitest run', 'uv run pytest', 'node build.js'):
             self.assertTrue(check('```\n%s\n```\n3 passed\n' % cmd), cmd)
 
+    def test_mobile_and_native_commands_pass(self):
+        for cmd in (
+            './gradlew testDebugUnitTest',
+            'gradlew test',
+            'xcodebuild test -scheme App',
+            'swift test',
+            'cargo test --workspace',
+            'go test ./...',
+        ):
+            self.assertTrue(check('```\n%s\n```\n3 passed\n' % cmd), cmd)
+
+    def test_command_tokens_inside_paths_do_not_match(self):
+        for text in ('ok script/app.go', 'ok Sources/Model.swift', 'ok android/gradlew', 'ok foo-cargo', 'ok bar./gradlew'):
+            self.assertFalse(check('%s\nAll good.\n' % text), text)
+
     def test_command_heading_with_parens_passes(self):
         self.assertTrue(check('Command (from web/, with the dev server up):\n```\nmake it\n```\n3 passed\n'))
 
