@@ -76,13 +76,51 @@ check("verifier pick ignores pace: Gemini under pace still verifies a Claude bui
 fast_pools = {k: {**v, "pct": 10.0} for k, v in slow_pools.items()}
 sel = pick("qa-sdet", "claude", fast_pools, claude_ok)
 check("a healthy Antigravity verifies a Claude build when Grok is blocked", bool(sel) and sel["provider"] == "antigravity")
-# 4. builder pick: Claude first, Antigravity only when Claude is blocked (#2439)
+# 4. builder pick: Claude first, Antigravity (gemini-helium-high, #2727) only when Claude is blocked (#2439)
 claude_blocked = {**claude_ok, "verdict": "blocked", "weekly_used": 99.0}
 for role in ("fullstack-dev", "fullstack-dev-small"):
     sel = pick(role, None, fast_pools, claude_ok)
     check(role + " picks Claude while Antigravity is healthy", bool(sel) and sel["provider"] == "claude")
     sel = pick(role, None, fast_pools, claude_blocked)
-    check(role + " falls back to Antigravity when Claude is blocked", bool(sel) and sel["provider"] == "antigravity")
+    check(role + " falls back to Antigravity gemini-helium-high when Claude is blocked",
+          bool(sel) and (sel["provider"], sel["model"]) == ("antigravity", "gemini-helium-high"))
+for kwargs, label in (({"sensitive": True}, "fullstack-dev --sensitive"), ({"tier": "strong"}, "fullstack-dev --tier strong")):
+    real_run = ug.run
+    def fake_run_blocked(provider, *a, **kw):
+        return claude_blocked if provider == "claude" else real_run(provider, *a, **kw)
+    with mock.patch.dict(ug.READERS, {"antigravity": lambda: fast_pools}), \
+            mock.patch.object(ug, "run", fake_run_blocked), \
+            mock.patch.object(ug, "antigravity_models", return_value={"gemini-4-neon-high"}), \
+            mock.patch.object(ug, "running_reserve", return_value=(0, 0.0)), \
+            mock.patch.object(ug, "grok_result", return_value={"provider": "grok", "verdict": "blocked", "reason": "x"}), \
+            mock.patch.object(ug.time, "time", return_value=NOW):
+        sel = ug.pick("fullstack-dev", None, None, 95, 1, auto=True, **kwargs)["selected"]
+    check(label + " falls back to Antigravity gemini-helium-high when Claude is blocked",
+          bool(sel) and (sel["provider"], sel["model"]) == ("antigravity", "gemini-helium-high"))
+for role, avoid in (("elon", None), ("architect-pm", None), ("secops-finops", None),
+                    ("sales-marketing", None), ("qa-sdet", "claude"), ("reviewer", "claude")):
+    sel = pick(role, avoid, fast_pools, claude_blocked)
+    check(role + " selects Antigravity gemini-4-neon-high",
+          bool(sel) and (sel["provider"], sel["model"]) == ("antigravity", "gemini-4-neon-high"))
+check("antigravity_pool maps gemini-helium-high and Gemini Helium (High) to gemini-pro",
+      ug.antigravity_pool("gemini-helium-high") == "gemini-pro"
+      and ug.antigravity_pool("Gemini Helium (High)") == "gemini-pro")
+check("antigravity_pool rejects unrecognized Gemini model",
+      ug.antigravity_pool("gemini-unknown-high") is None)
+check("helium is classified as a strong model in usage-gate.config.json",
+      "helium" in ug.load_config()["strong_models"] and ug.worker_weight({"model": "gemini-helium-high"}) == 2.0)
+with tempfile.TemporaryDirectory() as t:
+    bad_presets = os.path.join(t, "presets.json")
+    with open(bad_presets, "w") as handle:
+        json.dump({"roles": {"dev": {"chain": [{"provider": "antigravity", "model": "gemini-unknown-high"}]}}}, handle)
+    with mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": bad_presets}), \
+            mock.patch.dict(ug.READERS, {"antigravity": lambda: fast_pools}), \
+            mock.patch.object(ug, "antigravity_models", return_value={"gemini-helium-high"}), \
+            mock.patch.object(ug, "running_reserve", return_value=(0, 0.0)), \
+            mock.patch.object(ug.time, "time", return_value=NOW):
+        bad_res = ug.pick("dev", None, None, 95, 1)
+check("unrecognized Gemini model is rejected by pick as model not recognized",
+      bad_res["selected"] is None and bad_res["candidates"][0]["verdict"] == "model not recognized")
 sel = pick("elon", None, fast_pools, claude_ok)
 check("elon still picks Antigravity first",
       bool(sel) and (sel["provider"], sel["model"]) == ("antigravity", "gemini-4-neon-high"))

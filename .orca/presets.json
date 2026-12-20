@@ -77,7 +77,7 @@
         },
         {
           "provider": "antigravity",
-          "model": "gemini-4-neon-medium"
+          "model": "gemini-helium-high"
         },
         {
           "provider": "grok",
@@ -97,7 +97,7 @@
         },
         {
           "provider": "antigravity",
-          "model": "gemini-4-neon-high"
+          "model": "gemini-helium-high"
         }
       ]
     },
@@ -117,7 +117,7 @@
         },
         {
           "provider": "antigravity",
-          "model": "gemini-4-neon-medium"
+          "model": "gemini-helium-high"
         }
       ]
     },
@@ -156,7 +156,7 @@
         },
         {
           "provider": "antigravity",
-          "model": "gemini-4-neon-medium"
+          "model": "gemini-helium-high"
         }
       ]
     },
@@ -186,7 +186,7 @@
         },
         {
           "provider": "antigravity",
-          "model": "gemini-4-neon-medium"
+          "model": "gemini-helium-high"
         }
       ]
     },
@@ -244,7 +244,7 @@
         },
         {
           "provider": "antigravity",
-          "model": "gemini-3.8-flash-medium"
+          "model": "gemini-helium-high"
         }
       ]
     },
@@ -285,7 +285,7 @@
         },
         {
           "provider": "antigravity",
-          "model": "gemini-4-neon-high"
+          "model": "gemini-helium-high"
         }
       ]
     }
@@ -296,7 +296,7 @@
         "model": "haiku"
       },
       "antigravity": {
-        "model": "gemini-3.8-flash-medium"
+        "model": "gemini-helium-high"
       }
     }
   }

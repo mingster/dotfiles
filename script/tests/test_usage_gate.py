@@ -1451,9 +1451,9 @@ class Pick(unittest.TestCase):
         self.assertEqual({ug.family(e) for e in chain}, {"gemini", "claude", "grok"})
 
     def test_light_preset_picks_antigravity_model_the_cli_lists(self):
-        # #2120: the Light chain named a model id agy does not list, so Antigravity was never picked.
+        # #2120, #2727: the Light chain names a model id agy lists (gemini-helium-high).
         path = os.path.join(os.path.dirname(__file__), "..", "..", ".orca", "presets.json")
-        listed = {"gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low"}
+        listed = {"gemini-helium-high", "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low"}
         def fake_run(provider, *a, **k):
             verdict = "blocked" if provider == "claude" else "allowed"
             return {"provider": provider, "verdict": verdict, "ceiling": 95, "weekly_used": 10}
@@ -1462,7 +1462,7 @@ class Pick(unittest.TestCase):
                 mock.patch.object(ug, "antigravity_models", return_value=listed):
             result = ug.pick("fullstack-dev-small", "claude", None, 95, 1)
         self.assertEqual((result["selected"]["provider"], result["selected"]["model"]),
-                         ("antigravity", "gemini-3.8-flash-medium"))
+                         ("antigravity", "gemini-helium-high"))
 
     def test_claude_authored_pr_reviewer_pick_offers_grok(self):
         path = os.path.join(os.path.dirname(__file__), "..", "..", ".orca", "presets.json")
@@ -2494,10 +2494,10 @@ class BuilderCursorRoute(unittest.TestCase):
             roles = json.load(handle)["roles"]
         for role, claude, antigravity, last in (
                 ("fullstack-dev", "--agent claude --model opus --effort medium",
-                 "--agent antigravity --model gemini-4-neon-medium", (0, self.GROK)),  # Grok is its third entry (#2509)
+                 "--agent antigravity --model gemini-helium-high", (0, self.GROK)),  # Grok is its third entry (#2509)
                 # Exit 4, not 3: Antigravity has quota, the flag is what rules it out.
                 ("fullstack-dev-small", "--agent claude --model haiku",
-                 "--agent antigravity --model gemini-3.8-flash-medium", (4, ""))):
+                 "--agent antigravity --model gemini-helium-high", (4, ""))):
             with self.subTest(role=role):
                 self.assertEqual(self.flags(role, roles, {}), (0, claude))
                 self.assertEqual(self.flags(role, roles, {"claude": 96}), (0, antigravity))
@@ -2603,12 +2603,12 @@ class BuilderCursorRoute(unittest.TestCase):
         with open(self.PRESETS) as handle:
             roles = json.load(handle)["roles"]
         fullstack = roles["fullstack-dev"]["chain"]
-        # owner 2026-12-13 (#2509): broad work is Claude Opus, Antigravity, Grok; sensitive is Opus high, Neon high
+        # owner 2026-12-13 (#2509), owner 2026-12-20 (#2727): broad work is Claude Opus, Antigravity Helium high, Grok; sensitive is Opus high, Helium high
         self.assertEqual([(entry["provider"], entry["model"]) for entry in fullstack],
-                         [("claude", "opus"), ("antigravity", "gemini-4-neon-medium"), ("grok", "grok-4.7")])
+                         [("claude", "opus"), ("antigravity", "gemini-helium-high"), ("grok", "grok-4.7")])
         self.assertEqual(roles["fullstack-dev-sensitive"]["chain"],
                          [{"provider": "claude", "model": "opus", "effort": "high"},
-                          {"provider": "antigravity", "model": "gemini-4-neon-high"}])
+                          {"provider": "antigravity", "model": "gemini-helium-high"}])
         for role in ("architect-pm", "secops-finops", "qa-sdet", "fullstack-dev-strong"):
             models = [entry["model"] for entry in roles[role]["chain"] if entry["provider"] == "claude"]
             self.assertEqual(models, ["fable", "opus"], role)  # owner 2026-12-12 (#2499): Fable, then Opus
@@ -2636,7 +2636,7 @@ class StrongTierPick(unittest.TestCase):
     PRESETS = BuilderCursorRoute.PRESETS
     FABLE = "--agent claude --model fable --effort high"
     OPUS = "--agent claude --model opus --effort high"
-    NEON = "--agent antigravity --model gemini-4-neon-high"
+    HELIUM = "--agent antigravity --model gemini-helium-high"
 
     def medium(self, weekly, extra=()):
         return self.flags("fullstack-dev", weekly, extra=("--tier", "medium", *extra))
@@ -2644,7 +2644,7 @@ class StrongTierPick(unittest.TestCase):
     def test_size_m_on_claude_picks_opus_then_sonnet_and_size_s_is_unchanged(self):
         self.assertEqual(self.medium({}), (0, "--agent claude --model opus --effort medium"))
         self.assertEqual(self.medium({}, ("--skip-model", "opus")), (0, "--agent claude --model sonnet --effort medium"))
-        self.assertEqual(self.medium({"claude": 96}), (0, "--agent antigravity --model gemini-4-neon-medium"))
+        self.assertEqual(self.medium({"claude": 96}), (0, self.HELIUM))
         self.assertEqual(self.flags("fullstack-dev", {}), (0, self.FABLE))  # size:L keeps Fable
         with mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": self.PRESETS}), \
                 mock.patch.object(ug, "run", side_effect=lambda p, *a, **k: {
@@ -2666,12 +2666,12 @@ class StrongTierPick(unittest.TestCase):
             status = ug.main(["pick", "--role", role, *(extra if "--tier" in extra else ("--tier", "strong", *extra))])
         return status, out.getvalue().strip()
 
-    def test_strong_tier_picks_fable_then_opus_then_neon_and_never_grok(self):
+    def test_strong_tier_picks_fable_then_opus_then_helium_and_never_grok(self):
         for role in ("fullstack-dev", "release-manager", "fullstack-dev-strong"):
             with self.subTest(role=role):
                 self.assertEqual(self.flags(role, {}), (0, self.FABLE))
                 self.assertEqual(self.flags(role, {}, extra=("--skip-model", "fable")), (0, self.OPUS))
-                self.assertEqual(self.flags(role, {"claude": 96}), (0, self.NEON))
+                self.assertEqual(self.flags(role, {"claude": 96}), (0, self.HELIUM))
                 self.assertEqual(self.flags(role, {"claude": 96, "antigravity": 96}), (3, ""))
 
     def test_strong_builder_role_without_the_flag_never_picks_grok(self):
@@ -2924,12 +2924,12 @@ class Pauses(unittest.TestCase):
             status, row = self.check("claude", now=during, readers=readers)
             self.assertEqual((status, row["verdict"]), (3, "blocked"))
             self.assertIn("paused until 2026-12-21", row["reason"])
-            for model in ("gemini-4-neon-medium", "claude-opus-5-5-high", "claude-sonnet-5-5-high"):
+            for model in ("gemini-helium-high", "claude-opus-5-5-high", "claude-sonnet-5-5-high"):
                 with self.subTest(model=model):
                     agy_status, agy_row = self.check("antigravity", model=model, now=during, readers=readers)
                     self.assertEqual((agy_status, agy_row["verdict"]), (0, "allowed"))
             chosen = self.pick("fullstack-dev", now=during)["selected"]
-        self.assertEqual((chosen["provider"], chosen["model"]), ("antigravity", "gemini-4-neon-medium"))
+        self.assertEqual((chosen["provider"], chosen["model"]), ("antigravity", "gemini-helium-high"))
 
     def test_direct_claude_pause_still_allows_antigravity_claude_verifier(self):
         during = ug.datetime(2026, 12, 20, 12, 0).timestamp()
@@ -3141,7 +3141,7 @@ class TaskFit2372(unittest.TestCase):
     """
 
     GROK = ("grok", "grok-4.7")
-    AGY = ("antigravity", "gemini-4-neon-medium")
+    AGY = ("antigravity", "gemini-helium-high")
     CLAUDE = ("claude", "opus")
 
     def setUp(self):
@@ -3267,6 +3267,7 @@ class BuilderOrder2509(unittest.TestCase):
     GROK, AGY = TaskFit2372.GROK, TaskFit2372.AGY
     OPUS_HIGH = ("claude", "opus", "high")
     NEON_HIGH = ("antigravity", "gemini-4-neon-high", None)
+    HELIUM_HIGH = ("antigravity", "gemini-helium-high", None)
     setUp, pick, chosen = TaskFit2372.setUp, TaskFit2372.pick, TaskFit2372.chosen
 
     def chain(self, *args, **kwargs):
@@ -3285,7 +3286,7 @@ class BuilderOrder2509(unittest.TestCase):
     def test_broad_work_walks_claude_opus_then_antigravity_then_grok_then_queues(self):
         self.assertEqual(self.line(), (0, "--agent claude --model opus --effort medium"))
         self.assertEqual(self.chain("fullstack-dev"), [("claude", "opus", "medium"),
-                                                       ("antigravity", "gemini-4-neon-medium", None),
+                                                       self.HELIUM_HIGH,
                                                        ("grok", "grok-4.7", None)])
         self.assertEqual(self.chosen("fullstack-dev"), ("claude", "opus"))
         self.assertEqual(self.chosen("fullstack-dev", claude="blocked"), self.AGY)
@@ -3298,30 +3299,30 @@ class BuilderOrder2509(unittest.TestCase):
             with self.subTest(case=case):
                 self.assertIsNone(self.chosen("fullstack-dev", **blocked, **case))
 
-    def test_sensitive_walks_claude_opus_high_then_neon_high_and_never_grok(self):
+    def test_sensitive_walks_claude_opus_high_then_helium_high_and_never_grok(self):
         self.assertEqual(self.line("--sensitive"), (0, "--agent claude --model opus --effort high"))
-        self.assertEqual(self.chain("fullstack-dev", "--sensitive"), [self.OPUS_HIGH, self.NEON_HIGH])
-        self.assertEqual(self.chosen("fullstack-dev", "--sensitive", claude="blocked"), self.NEON_HIGH[:2])
+        self.assertEqual(self.chain("fullstack-dev", "--sensitive"), [self.OPUS_HIGH, self.HELIUM_HIGH])
+        self.assertEqual(self.chosen("fullstack-dev", "--sensitive", claude="blocked"), self.HELIUM_HIGH[:2])
         result = self.pick("fullstack-dev", "--sensitive", claude="blocked", agy="blocked")
         self.assertEqual((result["selected"], result["queue"]), (None, True))
         for extra in (("--bounded",), ("--tier", "medium")):  # neither brings Grok or Sonnet back
             with self.subTest(extra=extra):
-                self.assertEqual(self.chain("fullstack-dev", "--sensitive", *extra), [self.OPUS_HIGH, self.NEON_HIGH])
+                self.assertEqual(self.chain("fullstack-dev", "--sensitive", *extra), [self.OPUS_HIGH, self.HELIUM_HIGH])
 
     def test_sensitive_and_size_l_takes_fable_first(self):
         # owner 2026-12-13: the size:L rule wins over Opus high
         self.assertEqual(self.line("--sensitive", "--tier", "strong"), (0, "--agent claude --model fable --effort high"))
         self.assertEqual(self.chain("fullstack-dev", "--sensitive", "--tier", "strong"),
-                         [("claude", "fable", "high"), self.OPUS_HIGH, self.NEON_HIGH])
+                         [("claude", "fable", "high"), self.OPUS_HIGH, self.HELIUM_HIGH])
 
     def test_unchanged_bounded_strong_coordinator_and_other_roles(self):
         self.assertEqual(self.chain("fullstack-dev", "--bounded"), [("grok", "grok-4.7", None), ("claude", "opus", "medium"),
-                                                                    ("antigravity", "gemini-4-neon-medium", None)])
+                                                                    self.HELIUM_HIGH])
         self.assertEqual(self.chain("fullstack-dev", "--tier", "strong"),
-                         [("claude", "fable", "high"), self.OPUS_HIGH, self.NEON_HIGH])
+                         [("claude", "fable", "high"), self.OPUS_HIGH, self.HELIUM_HIGH])
         self.assertEqual(self.chain("elon"), [self.NEON_HIGH, ("claude", "fable", "medium"), ("claude", "opus", "medium")])
         self.assertEqual(self.chain("fullstack-dev-small"), [("claude", "haiku", None),
-                                                             ("antigravity", "gemini-3.8-flash-medium", None)])
+                                                             self.HELIUM_HIGH])
         self.assertEqual(self.chain("fullstack-dev-small", "--sensitive"), self.chain("fullstack-dev-small"))
         self.assertEqual(self.chosen("release-manager"), ("claude", "sonnet"))
         self.assertEqual(self.chosen("architect-pm"), ("claude", "fable"))
@@ -3782,7 +3783,7 @@ class DotfilesBuilds2703(unittest.TestCase):
                 command = self.fw.build_rework_start_command(self.config, self.DOTFILES, pr)
                 self.assertEqual("--sensitive" in command, expected)
 
-    def test_the_gate_walks_opus_then_neon_high_and_never_sonnet(self):
+    def test_the_gate_walks_opus_then_helium_high_and_never_sonnet(self):
         fit = TaskFit2372()
         fit.setUp()
         self.addCleanup(fit.doCleanups)
@@ -3791,7 +3792,7 @@ class DotfilesBuilds2703(unittest.TestCase):
                 flags = ("--sensitive", *tier)
                 self.assertEqual(fit.chosen("fullstack-dev", *flags), ("claude", "opus"))
                 self.assertEqual(fit.chosen("fullstack-dev", *flags, claude="blocked"),
-                                 ("antigravity", "gemini-4-neon-high"))
+                                 ("antigravity", "gemini-helium-high"))
                 models = [c["model"] for c in fit.pick("fullstack-dev", *flags)["candidates"]]
                 self.assertNotIn("sonnet", models)
 
@@ -3823,3 +3824,101 @@ class DotfilesBuilds2703(unittest.TestCase):
         for repo, body in ((self.DOTFILES, self.DOCS), (self.DOTFILES, ""), ("o/app", self.CODE)):
             with self.subTest(repo=repo, body=body):
                 self.assertEqual(self.scan(repo, body), ([("release-manager", False)], "sonnet"))
+
+
+class AntigravityHelium2727(unittest.TestCase):
+    """#2727 (owner 2026-12-20): Coordinator, Planner, Reviewer and Sales stay on gemini-4-neon-high;
+    all remaining roles (executors and Light) switch to gemini-helium-high."""
+
+    PRESETS = BuilderCursorRoute.PRESETS
+    NEON_ROLES = ("elon", "architect-pm", "secops-finops", "qa-sdet", "sales-marketing", "reviewer", "reviewer_strong")
+    HELIUM_ROLES = ("fullstack-dev", "fullstack-dev-sensitive", "fullstack-dev-strong", "fullstack-dev-small",
+                    "tech-lead", "release-manager", "support-csm")
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_helium_pool_mapping_and_banner_and_unknown_rejection(self):
+        for name in ("gemini-helium-high", "Gemini Helium (High)", "Gemini 4 Helium (High)"):
+            with self.subTest(name=name):
+                self.assertEqual(ug.antigravity_pool(name), "gemini-pro")
+        self.assertEqual(ug.antigravity_pool("gemini-3.8-flash-medium"), "gemini-flash")
+        for bad in ("gemini-unknown-high", "Gemini Unknown (High)", "helium-high"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(ug.antigravity_pool(bad))
+        payload = {"userStatus": {"cascadeModelConfigData": {"clientModelConfigs": [
+            {"label": "Gemini Helium (High)", "quotaInfo": {"remainingFraction": 0.7,
+                                                            "resetTime": "2026-12-25T00:00:00Z"}}]}}}
+        pools = ug.antigravity_pools(fetch=lambda: payload)
+        self.assertEqual(set(pools), {"gemini-pro"})
+        self.assertAlmostEqual(pools["gemini-pro"]["pct"], 30)
+        parsed = ug.parse_quota_banner("Gemini Helium (High) quota reached. Resets in 2h", NOW)
+        self.assertEqual(parsed, ("gemini-pro", NOW + 7200))
+
+    def test_unknown_gemini_model_is_rejected_by_pick(self):
+        path = os.path.join(self.tmp, "presets.json")
+        with open(path, "w") as handle:
+            json.dump({"roles": {"dev": {"chain": [{"provider": "antigravity", "model": "gemini-unknown-high"}]}}}, handle)
+        with mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": path, "USAGE_GATE_PROJECT_PRESETS": ""}), \
+                mock.patch.object(ug, "run", return_value={"provider": "antigravity", "verdict": "allowed",
+                                                           "ceiling": 95, "weekly_used": 10, "reserve": 0}), \
+                mock.patch.object(ug, "antigravity_models", return_value={"gemini-helium-high", "gemini-4-neon-high"}):
+            result = ug.pick("dev", None, None, None, None)
+        self.assertIsNone(result["selected"])
+        self.assertEqual(result["candidates"][0]["verdict"], "model not recognized")
+
+    def test_helium_is_classified_as_strong_and_pauses_preserved(self):
+        with open(os.path.join(os.path.dirname(ug.__file__), "usage-gate.config.json")) as handle:
+            cfg = json.load(handle)
+        self.assertIn("helium", cfg["strong_models"])
+        self.assertEqual([(p["provider"], p["until"]) for p in cfg["pauses"]], [("claude", "2026-12-21")])
+        self.assertEqual(ug.worker_weight({"model": "gemini-helium-high"}), 2.0)
+
+    def test_presets_split_neon_and_helium_by_role(self):
+        with open(self.PRESETS) as handle:
+            presets = json.load(handle)
+        roles = presets["roles"]
+        for role in self.NEON_ROLES:
+            agy = [e["model"] for e in roles[role]["chain"] if e["provider"] == "antigravity"]
+            self.assertEqual(agy, ["gemini-4-neon-high"], role)
+        for role in self.HELIUM_ROLES:
+            agy = [e["model"] for e in roles[role]["chain"] if e["provider"] == "antigravity"]
+            self.assertEqual(agy, ["gemini-helium-high"], role)
+        self.assertEqual(presets["tiers"]["light"]["antigravity"]["model"], "gemini-helium-high")
+
+    def test_pick_with_claude_paused_or_blocked_selects_helium_for_executors_and_neon_for_core_roles(self):
+        during = ug.datetime(2026, 12, 20, 12, 0).timestamp()
+        reading = {"pct": 10, "resets_at": during + 86400, "observed_at": during}
+        agy = {"gemini-pro": reading, "gemini-flash": reading, "claude": reading}
+        with mock.patch.object(ug, "STATE", self.tmp), \
+                mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": self.PRESETS, "USAGE_GATE_PROJECT_PRESETS": ""}), \
+                mock.patch.dict(ug.READERS, {"claude": lambda: reading, "antigravity": lambda: agy}), \
+                mock.patch.object(ug, "active_pause", real_active_pause), \
+                mock.patch.object(ug, "live_workers",
+                                  side_effect=lambda p, *a: rows(2) if p == "grok" else []), \
+                mock.patch.object(ug, "antigravity_models", return_value={"gemini-4-neon-high"}), \
+                mock.patch.object(ug.time, "time", return_value=during):
+            for role, kwargs in (
+                ("fullstack-dev", {}),
+                ("fullstack-dev", {"sensitive": True}),
+                ("fullstack-dev", {"tier": "strong"}),
+                ("fullstack-dev-small", {}),
+                ("tech-lead", {}),
+                ("release-manager", {}),
+                ("support-csm", {}),
+            ):
+                with self.subTest(role=role, kwargs=kwargs):
+                    sel = ug.pick(role, None, None, None, None, **kwargs)["selected"]
+                    self.assertEqual((sel["provider"], sel["model"]), ("antigravity", "gemini-helium-high"))
+            for role, avoid in (
+                ("qa-sdet", "claude"),
+                ("sales-marketing", None),
+                ("reviewer", "claude"),
+                ("elon", None),
+                ("architect-pm", None),
+                ("secops-finops", None),
+            ):
+                with self.subTest(role=role, avoid=avoid):
+                    sel = ug.pick(role, avoid, None, None, None)["selected"]
+                    self.assertEqual((sel["provider"], sel["model"]), ("antigravity", "gemini-4-neon-high"))
