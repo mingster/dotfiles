@@ -1,0 +1,1 @@
+- Add `script/check-ci-perf.py` and offline tests in `script/tests/test_check_ci_perf.py` to evaluate GitHub Actions duration and PR fallback-rate SLOs with two-window confirmation (#2760).
