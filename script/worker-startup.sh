@@ -8,7 +8,7 @@
 #   worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV]
 #         [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER]
 #         [--allow-delivered REASON] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON]
-#         [--force-pull]
+#         [--force-pull] [--local-only]
 #         (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF] | --name NAME --repo SELECTOR --pr N)
 # One start per "<repo>#<issue>|<role>" at a time: an atomic mkdir lock under WORKER_STARTUP_LOCK_DIR
 # (default ~/.local/state/agent-team/startup-locks) is taken before any other check and released as soon as Orca returns the
@@ -17,6 +17,8 @@
 # holder pid is dead or reused, or it has no readable pid and is older than WORKER_STARTUP_LOCK_TTL_SEC (default 180). Held: exit 2 (#2452).
 # A --run start skips the repo pull when this host pulled clean within FLEET_PULL_TTL_SEC seconds (default 180, 0 always pulls)
 # for the same config and repo list; --force-pull always pulls. --host-check always pulls (#2524).
+# A --run start placed on another host skips this host's pull and pin check: start-remote-worker.sh pulls that host and refuses
+# the start when it cannot. --force-pull still pulls here too (#2704).
 # --pr N with --name and --repo checks out that open pull request's head branch (tracking origin) instead of a new branch (#2508).
 # On a remote host it fetches that branch in the host's checkout before creating the worktree. --repo owner/name is the Orca repo whose origin matches.
 # A closed, merged, or fork PR is refused. A branch already checked out by a live worker is refused, and the refusal names that worker.
@@ -31,6 +33,9 @@
 # The pick runs with --json (#2534): the start takes its provider and model, and forwards every cli_args flag after the
 # model pair (the gate gives only Claude an --effort, #2509) on an auto-pick, a swap to the pick's Claude model, or an
 # explicit start on the picked model whose id has no effort suffix. Every other start carries none.
+# --local-only, or --force-host host-file without --on, starts on this (coordinator) host and never consults placement or
+# worker_placement.reasons: use it when the task needs a file that exists only here. It is judged like --on <this host>.
+# --local-only with --on <another host> exits 2 (#2699).
 # --on ENV over its load limit, or naming the coordinator host past its workload budget (5 small jobs or 1 heavy job,
 # never both), exits 4 unless --force-host REASON is given. Over twice its load limit, --force-host is not enough: it exits 4
 # naming the least loaded host unless --owner-named-host REASON is given too (#2505).
@@ -98,7 +103,9 @@ WORKER_BRIEF_DIR=$(mktemp -d "${TMPDIR:-/tmp}/worker-startup.XXXXXX") || die "ca
 export WORKER_BRIEF_DIR
 STARTUP_LOCK_DIR=
 # A start's lock goes with the start, on a normal exit, an error, INT or TERM (#2452).
-trap 'release_startup_lock; rm -rf "$WORKER_BRIEF_DIR"' EXIT
+# A host check that fails after placement drops the claim placement recorded (#2704).
+claim_at_risk=
+trap '[ -z "$claim_at_risk" ] || unrecord_placed_claim; release_startup_lock; rm -rf "$WORKER_BRIEF_DIR"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -246,10 +253,37 @@ store_link_if_lock_changed() { # <repo_dir>
 
 # --- host check: fast-forward main on configured repos (this host only) ---
 
+# One start at a time pulls or prepares a checkout (#2702). fd 9 holds a kernel lock on .git/fleet-pull.lock, the file
+# start-remote-worker.sh locks too, so a dead holder frees it and nothing goes stale. Python takes it: macOS has no flock
+# command. The shell keeps fd 9 open; commands run under the lock close it, so a background git gc never holds it on.
+# All checkouts share one FLEET_PULL_LOCK_WAIT_SEC (default 30) from the first lock, then a held lock exits 4: the host is
+# busy, fleet-watch tries again next pass.
+pull_lock_end=''
+pull_lock() { # <checkout>: frees the lock held before, then takes this one
+  pull_unlock
+  [ -d "$1/.git" ] || return 0
+  pull_lock_end=${pull_lock_end:-$((SECONDS + ${FLEET_PULL_LOCK_WAIT_SEC:-30}))}
+  exec 9>"$1/.git/fleet-pull.lock" || die "cannot open the pull lock in $1/.git"
+  "$python3" -c '
+import fcntl, sys, time
+end = time.time() + float(sys.argv[1])
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.time() >= end:
+            sys.exit(1)
+        time.sleep(0.2)
+' "$((pull_lock_end - SECONDS))" || { echo "worker-startup: refused: pull lock busy, another start is refreshing $1" >&2; exit 4; }
+}
+pull_unlock() { exec 9>&-; }
+
 fleet_pull_local_repos() {
   local d b strict=${WORKER_STARTUP_STRICT_PULL:-0}
   for d in "$@"; do
     d=${d/#\~/$HOME}
+    pull_lock "$d"
     if [ ! -e "$d/.git" ]; then
       [ "$strict" = 1 ] && die "missing repo $d"
       echo "skip $d (missing)" >&2
@@ -266,8 +300,8 @@ fleet_pull_local_repos() {
       echo "skip $d (dirty)" >&2
       continue
     fi
-    git -C "$d" fetch -q origin || die "fetch failed for $d"
-    if git -C "$d" merge --ff-only -q origin/main >/dev/null 2>&1; then
+    git -C "$d" fetch -q origin 9>&- || die "fetch failed for $d"
+    if git -C "$d" merge --ff-only -q origin/main >/dev/null 2>&1 9>&-; then
       behind=$(git -C "$d" rev-list --count HEAD..origin/main 2>/dev/null || echo 1)
       [ "${behind:-1}" = 0 ] || die "repo $d still behind origin/main after pull"
       echo "ok   $d $(git -C "$d" rev-parse --short HEAD)"
@@ -275,6 +309,7 @@ fleet_pull_local_repos() {
       die "not fast-forward $d (fix manually; no merge/reset/stash here)"
     fi
   done
+  pull_unlock
 }
 
 repo_ready_for_tooling() { # <repo_dir> — same bar as fleet-pull: clean checkout on main
@@ -553,11 +588,13 @@ host_check() {
   fi
   for r in "${repos[@]}"; do
     r=${r/#\~/$HOME}
+    pull_lock "$r"
     repo_ready_for_tooling "$r" || continue
-    ensure_node_matches_pin "$r"
-    ensure_bun_matches_pin "$r"
-    store_link_if_lock_changed "$r"
+    ensure_node_matches_pin "$r" 9>&-
+    ensure_bun_matches_pin "$r" 9>&-
+    store_link_if_lock_changed "$r" 9>&-
   done
+  pull_unlock
 }
 
 # --- startup lock: one start per <repo>#<issue>|<role> at a time (#2452) ---
@@ -748,7 +785,7 @@ with_refs_line() { # <spec_file> <title>
 }
 
 usage_run() {
-  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV [--force-host REASON] [--owner-named-host REASON]] [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON] [--force-pull]" >&2
+  echo "usage: worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV [--force-host REASON] [--owner-named-host REASON]] [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON] [--force-pull] [--local-only]" >&2
   echo "          (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF] | --name NAME --repo SELECTOR --pr N)" >&2
   echo "       worker-startup.sh --run ID --task ID --retry-of DISPATCH_ID --worktree SELECTOR --agent NAME --from HANDLE [--model ID]" >&2
   exit 2
@@ -1587,7 +1624,7 @@ resolve_builder_provider() { # <placed_host> <agy_swapped>
     fi
   fi
   pick_py=${USAGE_GATE_PICK:-${USAGE_GATE_CLI:-$here/usage-gate.py}}
-  pick_err="$state_dir/pick-route.err"
+  pick_err="$WORKER_BRIEF_DIR/pick-route.err" # per start: overlapping starts must not read each other's text (#2702)
   pick_args=(pick --role "$pick_role" --json)
   [ -z "$strong" ] || pick_args+=(--tier strong)
   [ -z "$medium" ] || pick_args+=(--tier medium)
@@ -2199,7 +2236,7 @@ set_pr_upstream() { # <worktree> <branch> [environment]
 run_mode() {
   local run='' spec='' title='' agent='' model='' environment='' from=${ORCA_TERMINAL_HANDLE:-}
   local wt='' worktree_sel='' name='' repo='' base='' pr_number='' task='' retry_of='' route_override='' sensitive='' start_out=''
-  local bounded='' no_ui='' avoid_family='' avoid_provider='' tier='' force_pull=''
+  local bounded='' no_ui='' avoid_family='' avoid_provider='' tier='' force_pull='' local_only=''
   local explicit_on=0 force_host='' owner_named_host='' on_raw='' allow_delivered='' allow_overlap='' skip_dotfiles='' force_over_cap='' allow_large=''
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -2238,6 +2275,7 @@ run_mode() {
       --bounded) bounded=1; shift ;;
       --no-ui) no_ui=1; shift ;;
       --force-pull) force_pull=1; shift ;;
+      --local-only) local_only=1; shift ;;
       *) usage_run ;;
     esac
   done
@@ -2250,6 +2288,11 @@ run_mode() {
       environment=
     fi
   fi
+  if [ -n "$local_only" ] && [ -n "$environment" ]; then
+    echo "worker-startup: --local-only conflicts with --on $environment; drop one of them" >&2
+    exit 2
+  fi
+  [ "$force_host" != host-file ] || [ -n "$on_raw" ] || local_only=1
   if [ -n "$task" ] || [ -n "$retry_of" ]; then
     [ -n "$run" ] && [ -n "$task" ] && [ -n "$retry_of" ] && [ -n "$agent" ] || usage_run
     if [ -z "$worktree_sel" ] && [ -n "$wt" ]; then
@@ -2356,11 +2399,16 @@ run_mode() {
       fi ;;
   esac
 
-  host_check
   print_worker_spread
 
+  # A local-only start is judged like --on <this host>: no placement, no reason map (#2699).
+  if [ -n "$local_only" ] && [ -z "$on_raw" ] && [ -z "$wt" ]; then
+    on_raw=$(this_host_name)
+    explicit_on=1
+  fi
+
   # --force-host REASON names its host in worker_placement.reasons (fleet config), so --on is not needed.
-  if [ -z "$on_raw" ] && [ -n "$force_host" ] && [ -z "$merge_worker" ] && [ -z "$wt" ]; then
+  if [ -z "$local_only" ] && [ -z "$on_raw" ] && [ -n "$force_host" ] && [ -z "$merge_worker" ] && [ -z "$wt" ]; then
     local reason_cfg reason_target
     reason_cfg=$(resolve_placement_config)
     if [ -f "$reason_cfg" ] && reason_target=$("$python3" "$here/worker-placement.py" reason-host --reason "$force_host" --config "$reason_cfg"); then
@@ -2406,6 +2454,15 @@ run_mode() {
       apply_worker_placement "$spec" "$repo" --record "$agent"
     fi
     [ -n "${WORKER_STARTUP_PLACED_ENV:-}" ] && environment=$WORKER_STARTUP_PLACED_ENV
+  fi
+
+  # The host is known now, so only the host the worker lands on is pulled (#2704).
+  if [ -z "$force_pull" ] && is_other_host "$environment"; then
+    echo "fleet-pull: skipped on this host, the worker starts on $environment (pulled there before the start)" >&2
+  else
+    claim_at_risk=1
+    host_check
+    claim_at_risk=
   fi
 
   local placed_host=${environment:-${WORKER_STARTUP_PLACED_HOST:-${on_raw:-$(this_host_name)}}}

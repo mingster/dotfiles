@@ -1,0 +1,1 @@
+* `brief-lint.sh --issue-body` refuses an issue whose Allowed files names a Store Admin path that is not a test, unless the body has `Mobile parity: paired #<n>`, `Mobile parity: deferred #<n>` or `Mobile parity: web-only (<reason>)` (#2716).

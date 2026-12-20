@@ -13,6 +13,12 @@ spec.loader.exec_module(ug)
 
 tmp = tempfile.mkdtemp(prefix="ug-host-claude-")
 try:
+    with open(os.path.join(root, "script", "usage-gate.config.json")) as f:
+        cfg = {k: v for k, v in json.load(f).items() if k != "pauses"}
+    cfg_path = os.path.join(tmp, "usage-gate.config.json")
+    with open(cfg_path, "w") as f:
+        json.dump(cfg, f)
+    ug.CONFIG = cfg_path
     presets = os.path.join(root, ".orca", "presets.json")
     now = time.time()
     fut = now + 3 * 86400
@@ -45,6 +51,7 @@ try:
             with open(fleet_cfg, "w") as f:
                 json.dump({"grok_hosts": []}, f)
         env = {
+            "USAGE_GATE_CONFIG": cfg_path,
             "USAGE_GATE_STATE": state_dir,
             "USAGE_GATE_PRESETS": presets,
             "USAGE_GATE_PROJECT_PRESETS": "",

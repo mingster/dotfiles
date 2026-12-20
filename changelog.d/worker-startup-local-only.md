@@ -1,0 +1,1 @@
+- `worker-startup.sh --local-only`, and `--force-host host-file` without `--on`, start the worker on the coordinator host, never a remote one. `--local-only` with `--on <another host>` exits 2 (#2699).

@@ -8,10 +8,15 @@ for d in "$HOME/.node_modules/bin" "$HOME/.yarn/bin" "$HOME/.grok/bin" "$HOME/.a
 done
 export PATH
 
-# Tell tools the terminal does 24 bit color. Kitty and its peers reach us over ssh with TERM set but no COLORTERM.
+# Tell tools the terminal does 24 bit color. SSH sessions often send TERM without COLORTERM or TERM_PROGRAM.
 if [ -z "${COLORTERM:-}" ]; then
-  case "${TERM:-}:${TERM_PROGRAM:-}" in
-    *kitty*|*ghostty*|*iTerm*) export COLORTERM=truecolor ;;
+  case "${TERM:-}" in
+    ""|dumb) ;;
+    *)
+      case "${TERM:-}:${TERM_PROGRAM:-}" in
+        *kitty*|*ghostty*|*iTerm*|*256color*|*direct*|*wezterm*|*WezTerm*) export COLORTERM=truecolor ;;
+      esac
+      ;;
   esac
 fi
 

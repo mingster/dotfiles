@@ -44,8 +44,9 @@ is not compared. Strong roles other than qa-sdet never select Grok.
 A Grok "402 usage balance exhausted" reply, fed to `exhausted --agent grok`, blocks Grok for 1 hour (#2224).
 Grok has no usage API: check --provider grok allows a start only while the host has fewer than
 GROK_MAX_LIVE (2) live grok workers (Orca worker state).
-A "pauses" entry in the config (provider, until YYYY-MM-DD, reason) makes check and pick
-treat that provider as blocked until the date.
+A "pauses" entry in the config (provider, until YYYY-MM-DD, reason, optional match_family) makes check
+and pick treat that provider as blocked until the date. By default it matches only the provider name
+(not another provider serving the same model family) unless match_family is true.
 family --agent A --model M prints the model family from the one map ship.sh and
 fleet-watch share. When qa-sdet is asked to avoid claude and Grok and Antigravity are both
 blocked, pick returns a different Claude model with same_family_fallback. Any other builder
@@ -1126,12 +1127,33 @@ def antigravity_result(pools, ceiling, now, model=None, pool=None, reserve=0.0, 
 
 
 def active_pause(provider, model, now):
-    """The config pause covering this provider or its model family, or None. It lasts until local midnight starting `until`."""
-    today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
-    family_name = model_family(provider, model)
-    for pause in load_config().get("pauses", []):
-        if pause["provider"] in (provider, family_name) and today < pause["until"]:
+    """The config pause covering this provider (or its model family when match_family is true), or None.
+    It lasts until local midnight starting `until`."""
+    pauses = load_config().get("pauses", [])
+    if not isinstance(pauses, list):
+        return None
+    today = datetime.fromtimestamp(now).date()
+    family_name = None
+    for pause in pauses:
+        if not isinstance(pause, dict):
+            continue
+        target, until = pause.get("provider"), pause.get("until")
+        if not isinstance(target, str) or not isinstance(until, str):
+            continue
+        try:
+            until_dt = datetime.strptime(until, "%Y-%m-%d")
+            until_dt.timestamp()
+        except (ValueError, OverflowError, OSError):
+            continue
+        if until_dt.strftime("%Y-%m-%d") != until or today >= until_dt.date():
+            continue
+        if target == provider:
             return pause
+        if pause.get("match_family") is True:
+            if family_name is None:
+                family_name = model_family(provider, model)
+            if family_name is not None and target == family_name:
+                return pause
     return None
 
 

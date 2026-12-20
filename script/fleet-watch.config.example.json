@@ -7,6 +7,7 @@
     "min_active": 12,
     "target_workers": 18,
     "max_workers": 18,
+    "max_starts_per_pass": 6,
     "keep_target_until_go_live": false,
     "queue_groups": [
       {"name": "dotfiles", "repo": "owner/dotfiles"},

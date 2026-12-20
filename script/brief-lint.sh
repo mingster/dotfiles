@@ -52,6 +52,12 @@
 #   - an Allowed files entry that is a whole catch-all root (changelog.d/, web/src/actions/, web/src/lib/, script/) fails;
 #   - a guarded Allowed files path (script/, bin/, check-*, auth, oauth, security, parser, guard) needs a failure-path Acceptance item;
 #   - more than 8 non-test files gets a "brief-lint: warning:" line on stderr (exit code unchanged).
+# #2714, on the same build briefs: an Allowed files entry that is a UI file (.tsx, a screen, component or view .swift or .kt,
+# a web/src/app or components folder; tests and api/ do not count) or a wording file (locales/ JSON, translation.json,
+# marketing.json, .xcstrings, strings.xml) needs a line "Sales reviewed: Yes (...)", "Sales reviewed: exempt (<reason>)" or
+# "UI-MOCKUP: PASS". --issue-body checks it only when --labels has ready-for-agent and role:dev or role:growth.
+# #2716: with --issue-body, an Allowed files path under web/src/app/storeAdmin or web/src/actions/storeAdmin that is not a test
+# needs a line "Mobile parity: paired #<n>", "Mobile parity: deferred #<n>" or "Mobile parity: web-only (<reason>)".
 # --issue-body --labels <a,b,c> fails when the issue is ready-for-agent and size:L (label or "Size: L" line).
 # Usage: brief-lint.sh [--issue-body [--labels <csv>]] <file> [<target-repo-dir>]   (-h and --help print this line; an unreadable file exits 2)
 set -euo pipefail
@@ -393,6 +399,8 @@ function scope_line(line,    rest) {
     gsub(/[*_`[:space:]]/, "", rest)
     if (rest != "") has_decision_owner = 1
   }
+  if (sales_line(line)) has_sales = 1
+  if (parity_line(line)) has_parity = 1
   if (line ~ /^(- )?(\*\*)?Grill approved:(\*\*)?/) {
     rest = line
     sub(/^(- )?(\*\*)?Grill approved:(\*\*)?/, "", rest)
@@ -404,7 +412,54 @@ function scope_line(line,    rest) {
   }
 }
 
+# #2714 A UI or user-facing wording path. Names keep their case, so LoginView.swift counts and ReviewService.swift does not.
+function sales_path(t) {
+  if (t ~ /(^|\/)tests?\// || t ~ /\.(test|spec)\./) return 0
+  if (t ~ /\.tsx$/) return 1
+  if (t ~ /\.(swift|kt)$/ && (t ~ /Screen|Component|View/ || t ~ /(^|[^A-Za-z])(screen|component|view)s?([^a-z]|$)/)) return 1
+  if (t ~ /(^|\/)locales(\/(.*\.json)?)?$/ || t ~ /(^|[\/}])(translation|marketing)\.json$/ || t ~ /\.xcstrings$/ || t ~ /(^|\/)strings\.xml$/) return 1
+  # A folder entry, with or without a glob, can hold any UI file.
+  return (t !~ /\.[A-Za-z0-9]+$/ && t !~ /\/api(\/|$)/ && t ~ /(^|\/)(web\/src\/app|components)(\/|$)/)
+}
+
+# #2714 A Sales review line with a real answer. A bare "exempt" gives no reason, and PASS+TWEAKS is not signed off.
+function sales_line(line,    v) {
+  gsub(/[*`]/, "", line)
+  sub(/^[[:space:]]*(-[[:space:]]+)?/, "", line)
+  if (line ~ /^UI-MOCKUP:[[:space:]]*PASS([[:space:].,;(]|$)/) return 1
+  if (line !~ /^Sales reviewed:/) return 0
+  v = tolower(line)
+  sub(/^sales reviewed:/, "", v)
+  gsub(/[^a-z0-9]+/, " ", v)
+  gsub(/^ | $/, "", v)
+  return (v != "" && v != "exempt" && v !~ /^(no|not|none|n a|tbd|todo|pending)( |$)/)
+}
+
+# #2716 1 when the Allowed files value names a Store Admin path that is not a test.
+function store_admin_work(value,    n, i, toks, t) {
+  n = split(value, toks, /[[:space:],]+/)
+  for (i = 1; i <= n; i++) {
+    t = toks[i]
+    gsub(/^[^A-Za-z0-9_.\/]+|[]`"\047.,;:)]+$/, "", t)
+    if (t ~ /(^|\/)web\/src\/(app|actions)\/storeAdmin(\/|$)/ && t !~ /\/__tests__(\/|$)/ && t !~ /\.test\.tsx?$/) return 1
+  }
+  return 0
+}
+
+# #2716 A Mobile parity line with an issue number, or web-only with a reason that is more than spaces and punctuation.
+function parity_line(line) {
+  gsub(/[*`]/, "", line)
+  sub(/^[[:space:]]*(-[[:space:]]+)?/, "", line)
+  if (line ~ /^Mobile parity:[[:space:]]*(paired|deferred)[[:space:]]+#[0-9]+([^A-Za-z0-9_]|$)/) return 1
+  if (line !~ /^Mobile parity:[[:space:]]*web-only[[:space:]]*\(.*\)/) return 0
+  sub(/^[^(]*\(/, "", line)
+  sub(/\)[^)]*$/, "", line)
+  gsub(/[[:space:][:punct:]]/, "", line)
+  return line != ""
+}
+
 # #2434 Sets broad_root (first catch-all directory named) and guarded (a script, parser, guard or auth path).
+# #2714 Sets sales_work (a UI or wording path).
 function note_paths(value,    n, i, toks, t, norm) {
   n = split(value, toks, /[[:space:],]+/)
   for (i = 1; i <= n; i++) {
@@ -418,6 +473,7 @@ function note_paths(value,    n, i, toks, t, norm) {
     if (broad_root == "" && t != "script" && (norm == "changelog.d" || norm == "web/src/actions" || norm == "web/src/lib" || norm == "script")) broad_root = t
     if (index(t, "/") == 0 && t !~ /[^.]\.[^.]/) continue
     if (guarded_path(t)) guarded = 1
+    if (sales_path(t)) sales_work = 1
   }
 }
 
@@ -618,6 +674,9 @@ END {
   }
   nl = split(labels, label_list, /[[:space:]]*,[[:space:]]*/)
   for (i = 1; i <= nl; i++) has_label[label_list[i]] = 1
+  sales_scope = (need_refs == 1 || (("ready-for-agent" in has_label) && (("role:dev" in has_label) || ("role:growth" in has_label))))
+  if (sales_work && sales_scope && !has_sales) { print "brief-lint: UI/wording brief requires Sales review (add Sales reviewed: or UI-MOCKUP: PASS)"; rc = 1 }
+  if (need_refs == 0 && !has_parity && store_admin_work(allow_value)) { print "brief-lint: Store Admin issue needs a Mobile parity: line (paired #<n>, deferred #<n> or web-only (<reason>))"; rc = 1 }
   if (("ready-for-agent" in has_label) && (("size:L" in has_label) || size_l)) {
     print "brief-lint: missing size:L slicing (size:L cannot be ready-for-agent; use needs-triage for architect-pm to slice it, or tracking)"; rc = 1
   }

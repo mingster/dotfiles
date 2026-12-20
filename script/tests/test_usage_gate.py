@@ -2832,29 +2832,40 @@ class Pauses(unittest.TestCase):
         self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
         self.today = ug.datetime.fromtimestamp(NOW).strftime("%Y-%m-%d")
 
-    def configure(self, until, provider="grok"):
+    def configure(self, until=None, provider="grok", match_family=None, pauses=None):
         path = os.path.join(self.tmp, "config.json")
         config = ug.load_config()
-        config["pauses"] = [{"provider": provider, "until": until, "reason": "owner rule"}]
+        if pauses is not None:
+            config["pauses"] = pauses
+        else:
+            entry = {"provider": provider, "until": until, "reason": "owner rule"}
+            if match_family is not None:
+                entry["match_family"] = match_family
+            config["pauses"] = [entry]
         with open(path, "w") as f:
             json.dump(config, f)
         return mock.patch.multiple(ug, CONFIG=path, active_pause=real_active_pause)
 
-    def check(self, provider, model=None):
+    def check(self, provider, model=None, now=NOW, readers=None):
         argv = ["check", "--provider", provider] + (["--model", model] if model else [])
-        with mock.patch.object(ug.time, "time", return_value=NOW), \
+        with mock.patch.object(ug, "STATE", self.tmp), \
+                mock.patch.dict(ug.READERS, readers or {}), \
+                mock.patch.object(ug.time, "time", return_value=now), \
                 mock.patch.object(ug, "live_workers", return_value=[]), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             return ug.main(argv), json.loads(out.getvalue())
 
-    def pick(self, role, avoid=None):
-        reading = {"pct": 10, "resets_at": FUT, "observed_at": NOW}
+    def pick(self, role, avoid=None, now=NOW, grok_live=0):
+        reading = {"pct": 10, "resets_at": now + 86400, "observed_at": now}
+        agy = {"gemini-pro": reading, "gemini-flash": reading, "claude": reading}
         with mock.patch.object(ug, "STATE", self.tmp), \
                 mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": self.PRESETS}), \
-                mock.patch.dict(ug.READERS, {"claude": lambda: reading, "cursor": lambda: reading}), \
-                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.dict(ug.READERS, {"claude": lambda: reading, "cursor": lambda: reading,
+                                             "antigravity": lambda: agy}), \
+                mock.patch.object(ug, "live_workers",
+                                  side_effect=lambda p, *a: rows(grok_live) if p == "grok" else []), \
                 mock.patch.object(ug, "antigravity_models", return_value=None), \
-                mock.patch.object(ug.time, "time", return_value=NOW):
+                mock.patch.object(ug.time, "time", return_value=now):
             return ug.pick(role, avoid, None, None, None)
 
     def test_a_paused_grok_is_blocked_with_the_reason_and_end_date(self):
@@ -2865,9 +2876,11 @@ class Pauses(unittest.TestCase):
         self.assertIn("owner rule", row["reason"])
 
     def test_the_grok_pause_also_blocks_cursor_grok_models(self):
-        with self.configure("2026-12-31"):
+        with self.configure("2026-12-31", match_family=True):
             status, row = self.check("cursor", "grok-4.7-high")
         self.assertEqual((status, row["verdict"]), (3, "blocked"))
+        with self.configure("2026-12-31"):
+            self.assertIsNone(ug.active_pause("cursor", "grok-4.7-high", NOW))
 
     def test_the_grok_pause_leaves_claude_alone(self):
         with self.configure("2026-12-31"):
@@ -2896,8 +2909,68 @@ class Pauses(unittest.TestCase):
         grok = [c for c in result["candidates"] if c["provider"] == "grok"]
         self.assertEqual([c["eligible"] for c in grok], [True])
 
-    def test_the_committed_config_has_no_pause(self):
-        self.assertEqual(ug.load_config()["pauses"], [])
+    def test_the_committed_config_pauses_claude_until_2026_12_21(self):
+        pauses = ug.load_config()["pauses"]
+        self.assertEqual([(p["provider"], p["until"]) for p in pauses], [("claude", "2026-12-21")])
+        self.assertTrue(pauses[0]["reason"])
+        self.assertIsNot(pauses[0].get("match_family"), True)
+
+    def test_direct_claude_pause_blocks_claude_and_routes_builder_to_antigravity(self):
+        during = ug.datetime(2026, 12, 20, 12, 0).timestamp()
+        reading = {"pct": 10, "resets_at": during + 86400, "observed_at": during}
+        agy = {"gemini-pro": reading, "gemini-flash": reading, "claude": reading}
+        readers = {"claude": lambda: reading, "antigravity": lambda: agy}
+        with self.configure("2026-12-21", provider="claude"):
+            status, row = self.check("claude", now=during, readers=readers)
+            self.assertEqual((status, row["verdict"]), (3, "blocked"))
+            self.assertIn("paused until 2026-12-21", row["reason"])
+            for model in ("gemini-4-neon-medium", "claude-opus-5-5-high", "claude-sonnet-5-5-high"):
+                with self.subTest(model=model):
+                    agy_status, agy_row = self.check("antigravity", model=model, now=during, readers=readers)
+                    self.assertEqual((agy_status, agy_row["verdict"]), (0, "allowed"))
+            chosen = self.pick("fullstack-dev", now=during)["selected"]
+        self.assertEqual((chosen["provider"], chosen["model"]), ("antigravity", "gemini-4-neon-medium"))
+
+    def test_direct_claude_pause_still_allows_antigravity_claude_verifier(self):
+        during = ug.datetime(2026, 12, 20, 12, 0).timestamp()
+        with self.configure("2026-12-21", provider="claude"):
+            chosen = self.pick("qa-sdet", avoid="gemini", now=during, grok_live=2)["selected"]
+        self.assertEqual((chosen["provider"], chosen["model"]), ("antigravity", "claude-opus-5-5-high"))
+
+    def test_direct_claude_pause_auto_expires_on_until_date(self):
+        after = ug.datetime(2026, 12, 21, 0, 0).timestamp()
+        reading = {"pct": 10, "resets_at": after + 86400, "observed_at": after}
+        with self.configure("2026-12-21", provider="claude"):
+            status, row = self.check("claude", now=after, readers={"claude": lambda: reading})
+            chosen = self.pick("fullstack-dev", now=after)["selected"]
+        self.assertEqual((status, row["verdict"]), (0, "allowed"))
+        self.assertEqual(chosen["provider"], "claude")
+
+    def test_malformed_pauses_never_crash_and_valid_entries_still_apply(self):
+        during = ug.datetime(2026, 12, 20, 12, 0).timestamp()
+        reading = {"pct": 10, "resets_at": during + 86400, "observed_at": during}
+        agy = {"gemini-pro": reading, "gemini-flash": reading, "claude": reading}
+        readers = {"claude": lambda: reading, "antigravity": lambda: agy}
+        for bad_pauses in ("not-a-list", None, {}):
+            with self.subTest(bad_pauses=bad_pauses), self.configure(pauses=bad_pauses):
+                status, row = self.check("claude", now=during, readers=readers)
+                self.assertEqual((status, row["verdict"]), (0, "allowed"))
+        mixed = [
+            None,
+            "claude",
+            {},
+            {"provider": "claude"},
+            {"provider": 123, "until": "2026-12-21"},
+            {"provider": "claude", "until": "not-a-date"},
+            {"provider": "claude", "until": "2026-13-45"},
+            {"provider": "claude", "until": "2026-1-1"},
+            {"provider": "claude", "until": "2026-12-21", "match_family": "true"},
+        ]
+        with self.configure(pauses=mixed):
+            agy_status, agy_row = self.check("antigravity", model="claude-opus-5-5-high", now=during, readers=readers)
+            self.assertEqual((agy_status, agy_row["verdict"]), (0, "allowed"))
+            claude_status, claude_row = self.check("claude", now=during, readers=readers)
+            self.assertEqual((claude_status, claude_row["verdict"]), (3, "blocked"))
 
 
 def setUpModule():
@@ -3629,3 +3702,124 @@ class ReviewerStrong2533(unittest.TestCase):
         self.assertIsNone(self.fit.chosen("reviewer_strong", *failed, grok_live=2, agy="blocked"))
         with mock.patch.object(BuilderCursorRoute, "PRESETS", path):
             self.assertEqual(self.fit.chosen("reviewer_strong", *failed, grok_live=2), ("grok", "grok-4.7"))
+
+
+class DotfilesBuilds2703(unittest.TestCase):
+    """#2703: a dotfiles code build starts on Claude Opus high, then Neon high, never Sonnet. Docs stay Light."""
+
+    DOTFILES = "mingster/dotfiles"
+    CODE = "## Allowed files\n- `script/usage-gate.py`\n- `changelog.d/x.md`\n"
+    HOOK = "## Allowed files\n- `templates/agent-team/.claude/hooks/guard-bash.py`\n"
+    DOCS = "## Allowed files\n- `docs/agents/team-reference.md`\n- changelog.d/x.md (fragment)\n"
+
+    @classmethod
+    def setUpClass(cls):
+        path = os.path.join(os.path.dirname(__file__), "..", "fleet-watch.py")
+        fw_spec = importlib.util.spec_from_file_location("fw_2703", path)
+        cls.fw = importlib.util.module_from_spec(fw_spec)
+        fw_spec.loader.exec_module(cls.fw)
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        for name, value in (("_with_preamble", lambda text, _role: text), ("local_repo_selector", lambda root: root),
+                            ("pr_base_ref", lambda _root, branch: branch), ("run_gh", lambda *_a, **_k: 0),
+                            ("brief_lint_missing", lambda *_a, **_k: []), ("log_fleet_watch", lambda *_a, **_k: None)):
+            patcher = mock.patch.object(self.fw, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.config = {"issue_scan": {"run": "run_x", "agent": "claude", "model": "sonnet",
+                                      "repo_roots": {self.DOTFILES: self.root, "o/app": self.root}}}
+
+    def issue(self, body, *labels):
+        return {"number": 7, "title": "t", "body": body, "labels": [{"name": n} for n in labels]}
+
+    def start(self, body, *labels, repo=DOTFILES):
+        command = self.fw.build_issue_start_command(self.config, repo, self.issue(body, *labels))
+        title = command[command.index("--title") + 1]
+        return title.split("|")[1], {f for f in ("--sensitive", "--bounded", "--agent") if f in command}
+
+    def test_code_and_hook_builds_start_sensitive_whatever_their_size(self):
+        for body in (self.CODE, self.HOOK, "no file list"):
+            # worker-startup.sh reads the "builder" title as fullstack-dev when it picks
+            for labels, role in (((), "builder"), (("size:S",), "fullstack-dev"), (("size:M",), "builder")):
+                with self.subTest(body=body, labels=labels):
+                    self.assertEqual(self.start(body, *labels), (role, {"--sensitive"}))
+
+    def test_docs_only_dotfiles_keeps_the_light_tier(self):
+        self.assertEqual(self.start(self.DOCS, "size:S"), ("fullstack-dev-small", {"--bounded"}))
+
+    def test_other_repos_are_unchanged(self):
+        self.assertEqual(self.start(self.CODE, "size:S", repo="o/app"), ("fullstack-dev-small", {"--bounded"}))
+
+    def test_agent_brief_comment_file_list_wins_over_the_body(self):
+        issue = {**self.issue(self.DOCS), "comments": [{"body": "## Acceptance\n- [ ] x\n" + self.CODE}]}
+        self.assertTrue(self.fw.dotfiles_code_build(self.DOTFILES, issue))
+
+    def test_every_accepted_allowed_files_form_is_read(self):
+        forms = ("**Allowed files:**\n- {}\n", "**Allowed files:** {}\n", "Allowed files: {}\n",
+                 "## Allowed files\n{}\n", "## Allowed files\n- `{}` (add a `role:ops` note)\n",
+                 "## Allowed files\n- {}\n\n**Out of scope:**\n- script/other.py\n",
+                 "## Allowed files\n- {}\n\n### Notes\nscript/other.py\n",
+                 "```\n## Allowed files\n- script/example.py\n```\n## Allowed files\n- {}\n")
+        for form in forms:
+            for path, code in (("script/usage-gate.py", True), ("docs/agents/team-reference.md", False)):
+                with self.subTest(form=form, path=path):
+                    issue = self.issue(form.format(path))
+                    self.assertEqual(self.fw.dotfiles_code_build(self.DOTFILES, issue), code)
+        unbackticked = self.issue("## Allowed files\n- docs/a.md and script/foo.py\n")
+        self.assertTrue(self.fw.dotfiles_code_build(self.DOTFILES, unbackticked))
+
+    def test_a_truncated_pr_file_list_counts_as_code(self):
+        files = [{"path": "docs/%d.md" % i} for i in range(100)]
+        pr = {"number": 8, "headRefOid": "a" * 40, "files": files, "comments": []}
+        self.assertIn("--sensitive", self.fw.build_rework_start_command(self.config, self.DOTFILES, pr))
+
+    def test_rework_of_a_code_pr_is_sensitive_and_a_docs_pr_is_not(self):
+        for path, expected in (("script/fleet-watch.py", True), ("docs/a.md", False)):
+            pr = {"number": 8, "headRefOid": "a" * 40, "files": [{"path": path}], "comments": []}
+            with self.subTest(path=path):
+                command = self.fw.build_rework_start_command(self.config, self.DOTFILES, pr)
+                self.assertEqual("--sensitive" in command, expected)
+
+    def test_the_gate_walks_opus_then_neon_high_and_never_sonnet(self):
+        fit = TaskFit2372()
+        fit.setUp()
+        self.addCleanup(fit.doCleanups)
+        for tier in ((), ("--tier", "medium")):
+            with self.subTest(tier=tier):
+                flags = ("--sensitive", *tier)
+                self.assertEqual(fit.chosen("fullstack-dev", *flags), ("claude", "opus"))
+                self.assertEqual(fit.chosen("fullstack-dev", *flags, claude="blocked"),
+                                 ("antigravity", "gemini-4-neon-high"))
+                models = [c["model"] for c in fit.pick("fullstack-dev", *flags)["candidates"]]
+                self.assertNotIn("sonnet", models)
+
+    def scan(self, repo, body):
+        picks, starts = [], []
+
+        def picker(role, **kwargs):
+            picks.append((role, kwargs.get("sensitive", False)))
+            model = "opus" if kwargs.get("sensitive") else "sonnet"
+            return {"selected": {"provider": "claude", "model": model}}
+
+        issue = {**self.issue("## Acceptance criteria\n- x\n" + body, "ready-for-agent", "role:ops", "size:S"),
+                 "createdAt": "2026-01-01T00:00:00Z"}
+        config = {"issue_scan": {**self.config["issue_scan"], "enabled": True, "repos": [repo],
+                                 "from_terminal": "term_c", "host": "local"},
+                  "host_caps": {"local": 4}, "work_order": None}
+        _notices, log = self.fw.issue_scan_pass(
+            config, {"issue_scan_backlog_sweep_at": NOW}, NOW, [], list_issues=lambda _r: [issue],
+            pr_fetch=lambda _r: [], gate_check=lambda _c: True, pick_fn=picker, inventory_ok=True,
+            admit_fn=lambda *_a: {"admitted": True, "occupied": 0},
+            start_worker=lambda command: starts.append(command) or 0, start_detached=lambda *_a, **_k: 0)
+        self.assertEqual(len(starts), 1, log)
+        return picks, starts[0][starts[0].index("--model") + 1]
+
+    def test_role_ops_code_unit_leaves_the_release_manager_sonnet(self):
+        self.assertEqual(self.scan(self.DOTFILES, self.CODE), ([("fullstack-dev", True)], "opus"))
+
+    def test_role_ops_docs_or_other_repo_keeps_the_role_pick(self):
+        for repo, body in ((self.DOTFILES, self.DOCS), (self.DOTFILES, ""), ("o/app", self.CODE)):
+            with self.subTest(repo=repo, body=body):
+                self.assertEqual(self.scan(repo, body), ([("release-manager", False)], "sonnet"))
