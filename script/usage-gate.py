@@ -126,6 +126,10 @@ AGY_CLAUDE_VERIFIERS = (
     {"provider": "antigravity", "model": "claude-opus-5-5-high"},
     {"provider": "antigravity", "model": "claude-sonnet-5-5-high"},
 )
+# Strong Antigravity Claude subset for reviewer_strong with a Gemini builder (#2750).
+AGY_CLAUDE_STRONG_VERIFIERS = (
+    {"provider": "antigravity", "model": "claude-opus-5-5-high"},
+)
 
 
 def load_config():
@@ -1518,6 +1522,13 @@ def grok_hosts():
 
 VERIFIER_ROLES = ("reviewer", "qa-sdet")
 REVIEWER_STRONG_ROLE = "reviewer_strong"
+REVIEWER_LIGHT_ROLE = "reviewer_light"
+# Built-in chain for docs-only, tier 0, and non-protected size:S PRs (#2750), avoiding preset drift.
+REVIEWER_LIGHT_CHAIN = (
+    {"provider": "antigravity", "model": "gemini-helium-high"},
+    {"provider": "claude", "model": "haiku"},
+    {"provider": "grok", "model": "grok-4.7"},
+)
 
 
 def this_host():
@@ -1681,6 +1692,8 @@ def role_chain(role):
     roles = presets.get("roles", {})
     if role == "reviewer" and "reviewer" not in roles:
         role = "qa-sdet"
+    if role == REVIEWER_LIGHT_ROLE and role not in roles:
+        return list(REVIEWER_LIGHT_CHAIN), False
     entry = roles.get(role, {})
     if "chain" in entry:
         return entry["chain"], entry.get("pin", False)
@@ -1876,16 +1889,25 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         chain = [piece for entry in chain for piece in
                  ([{**entry, "model": "opus", "effort": "medium"}, {**entry, "model": "sonnet", "effort": "medium"}]
                   if entry["provider"] == "claude" else [entry])]
-    verifiers = {"qa-sdet": VERIFIERS, "reviewer": REVIEWERS}.get(role, {}).get(avoid)
+    verifiers = {"qa-sdet": VERIFIERS, "reviewer": REVIEWERS, REVIEWER_LIGHT_ROLE: REVIEWERS}.get(role, {}).get(avoid)
     sensitive = sensitive or role in (STRONG_TIER_ROLE, SENSITIVE_ROLE)
     bounded = bounded and builder and not sensitive
     no_ui = no_ui and role in VERIFIER_ROLES and not builder
     grok_last = role == "fullstack-dev" and not sensitive and not bounded
     if builder:
         chain = order_builder_chain(chain, sensitive=sensitive, bounded=bounded, grok_last=grok_last)
-    elif role in ("qa-sdet", "reviewer") and not any(entry["provider"] == "grok" for entry in chain):
+    elif role in ("qa-sdet", "reviewer", REVIEWER_LIGHT_ROLE) and not any(entry["provider"] == "grok" for entry in chain):
         chain = [*chain, grok_entry(chain)]
-    if verifiers is not None and avoid == "gemini":
+    if role == REVIEWER_STRONG_ROLE and avoid == "gemini":
+        # Insert Strong Antigravity Claude directly after direct Claude entries so a paused/blocked direct Claude
+        # picks claude-opus-5-5-high instead of non-Strong Grok or a same-family Gemini fallback (#2750).
+        extras = [entry for entry in AGY_CLAUDE_STRONG_VERIFIERS if entry not in chain]
+        insert_at = 0
+        for idx, entry in enumerate(chain):
+            if entry["provider"] == "claude":
+                insert_at = idx + 1
+        chain = [*chain[:insert_at], *extras, *chain[insert_at:]]
+    elif verifiers is not None and avoid == "gemini":
         chain = [*chain, *(entry for entry in AGY_CLAUDE_VERIFIERS if entry not in chain)]
     if no_ui:  # a non-UI PR tries Grok first, then the rest (owner 2026-12-13, #2539)
         chain = [*(entry for entry in chain if entry["provider"] == "grok"),
@@ -1907,7 +1929,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
                                if entry["provider"] == "grok" and "max_per_host" in entry else {}))
             if entry["provider"] == "grok" and (bounded or grok_last or (role == "qa-sdet" and (verifiers is not None or no_ui))):
                 rows[key] = grok_verifier_row(rows[key], hosts)
-            elif entry["provider"] == "grok" and role in ("reviewer", REVIEWER_STRONG_ROLE) and not grok_cli_here():
+            elif entry["provider"] == "grok" and role in ("reviewer", REVIEWER_STRONG_ROLE, REVIEWER_LIGHT_ROLE) and not grok_cli_here():
                 rows[key] = {**rows[key], "verdict": "blocked", "reason": "no grok CLI on this host"}
     known = antigravity_models() if any(e["provider"] == "antigravity" for e in chain) else None
     gated = [r for (p, _), r in rows.items() if p in READERS or p == "grok"]
@@ -1951,7 +1973,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
                                        and pair[1]["headroom_per_day"] < ANTIGRAVITY_MIN_PACE, pair[0]))
     if allowed:
         chosen = allowed[0][1]
-    if (role in ("qa-sdet", "reviewer") and avoid == "claude" and chosen is None
+    if (role in ("qa-sdet", "reviewer", REVIEWER_LIGHT_ROLE) and avoid == "claude" and chosen is None
             and _verifiers_blocked(chain, verifiers, rows)):
         fallback = _mark_claude_fallback(candidates, chain, rows, avoid_model, skip_model, failed)
         if fallback is not None:

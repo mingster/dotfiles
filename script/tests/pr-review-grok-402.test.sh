@@ -21,6 +21,24 @@ case "$1" in
       view)
         case "$*" in
           *comments*) [ -f "$FAKE/issue-comments.json" ] && cat "$FAKE/issue-comments.json" || echo "[]" ;;
+          *"--json headRefOid,headRefName,state,title,body,labels,closingIssuesReferences,commits"*)
+            if [ -f "$FAKE/pr-body" ]; then
+              body_val=$(cat "$FAKE/pr-body")
+            else
+              body_val=$(printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=%s model=%s\n' "${FAKE_BUILDER_AGENT:-claude}" "${FAKE_BUILDER_MODEL:-sonnet}")
+            fi
+            labels_val='[]'
+            [ "${FAKE_LABEL_STRONG:-}" = 1 ] && labels_val=$(jq -c '. + [{name:"review-strong"}]' <<<"$labels_val")
+            [ "${FAKE_LABEL_STRONG:-}" = L ] && labels_val=$(jq -c '. + [{name:"size:L"}]' <<<"$labels_val")
+            jq -nc \
+              --arg oid "$FAKE_HEAD" \
+              --arg ref "${FAKE_HEAD_REF:-feat-x}" \
+              --arg state "${FAKE_PR_STATE:-OPEN}" \
+              --arg title "${FAKE_PR_TITLE:-t}" \
+              --arg body "$body_val" \
+              --argjson labels "$labels_val" \
+              '{headRefOid:$oid,headRefName:$ref,state:$state,title:$title,body:$body,labels:$labels,closingIssuesReferences:[{number:41}],commits:[]}'
+            ;;
           *closingIssuesReferences*) echo 41 ;;
           *"--json body"*)
             if [ -f "$FAKE/pr-body" ]; then cat "$FAKE/pr-body"; else
@@ -77,7 +95,10 @@ case "$1" in
       echo "$FAKE_CONF_ERR" >&2
       exit 1
     elif [[ "$*" == *"/pulls/"*"/files"* ]]; then
-      [ -f "$FAKE/files-api-lines" ] && cat "$FAKE/files-api-lines"
+      {
+        [ -f "$FAKE/files" ] && cat "$FAKE/files"
+        [ -f "$FAKE/files-api-lines" ] && cat "$FAKE/files-api-lines"
+      } | jq -Rsc 'split("\n") | map(select(length > 0) | {filename:.})'
     else
       tar -czf - -T /dev/null
     fi
