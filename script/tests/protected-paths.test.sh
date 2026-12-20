@@ -657,5 +657,307 @@ printf '%s' "$owner_msg_one" > "$tmp/msg"
 commit_path script/check-pipeline-sla.py
 expect_refuse "SLA: earlier unapproved commit still refuses loosening" "$(git -C "$repo" rev-parse HEAD)" script/check-pipeline-sla.py "$loosen_sla_diff" "$mono_needle"
 
+# 4. Regression tests for #2764 cold-review blockers and notes.
+# Blocker 1: arithmetic expressions and non-finite / unevaluable expressions on thresholds.
+expect_refuse "SLA: raising DEFAULT_SIZE_S_MINUTES via multiplication refused without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -59,1 +59,1 @@
+-DEFAULT_SIZE_S_MINUTES = 25.0
++DEFAULT_SIZE_S_MINUTES = 25.0 * 10
+DIFF
+)" "$mono_needle"
+
+expect_refuse "SLA: raising DEFAULT_SIZE_S_MINUTES via addition refused without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -59,1 +59,1 @@
+-DEFAULT_SIZE_S_MINUTES = 25.0
++DEFAULT_SIZE_S_MINUTES = 20.0 + 100
+DIFF
+)" "$mono_needle"
+
+expect_refuse "SLA: lowering DEFAULT_FLOOR via subtraction refused without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -62,1 +62,1 @@
+-DEFAULT_FLOOR = 12
++DEFAULT_FLOOR = 12 - 11
+DIFF
+)" "$mono_needle"
+
+expect_refuse "SLA: loosening kwarg via arithmetic expression refused without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -800,1 +800,1 @@
+-    return evaluate_slos(snap, size_s_minutes=25.0)
++    return evaluate_slos(snap, size_s_minutes=25.0 * 4)
+DIFF
+)" "$mono_needle"
+
+expect_refuse "SLA: unevaluable arithmetic expression on assignment refused without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -59,1 +59,1 @@
+-DEFAULT_SIZE_S_MINUTES = 25.0
++DEFAULT_SIZE_S_MINUTES = 25.0 * factor
+DIFF
+)" "$mono_needle"
+
+expect_refuse "SLA: unevaluable arithmetic expression on kwarg refused without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -800,1 +800,1 @@
+-    return evaluate_slos(snap, size_s_minutes=size_s_minutes)
++    return evaluate_slos(snap, size_s_minutes=size_s_minutes * 4)
+DIFF
+)" "$mono_needle"
+
+expect_refuse "SLA: non-finite float(inf) threshold refused without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -59,1 +59,1 @@
+-DEFAULT_SIZE_S_MINUTES = 25.0
++DEFAULT_SIZE_S_MINUTES = float("inf")
+DIFF
+)" "$mono_needle"
+
+expect_allow "SLA: tightening DEFAULT_SIZE_S_MINUTES via expression passes without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -59,1 +59,1 @@
+-DEFAULT_SIZE_S_MINUTES = 25.0
++DEFAULT_SIZE_S_MINUTES = 25.0 * 0.8
+DIFF
+)"
+
+expect_refuse "team-audit: raising ROLE_WORD_BUDGET via shell arithmetic refused without trailer" "$audit_head" script/team-audit.sh "$(cat <<'DIFF'
+--- a/script/team-audit.sh
++++ b/script/team-audit.sh
+@@ -47,1 +47,1 @@
+-BUDGET="${ROLE_WORD_BUDGET:-800}"
++BUDGET="${ROLE_WORD_BUDGET:-$((800 + 200))}"
+DIFF
+)" "$mono_needle"
+
+# Blocker 2: deleting _evaluate_* SLO calls or *_check calls (including receipt_check).
+expect_refuse "SLA: deleting _evaluate_cold_review call refused without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -816,4 +816,3 @@
+     slos = [
+         _evaluate_cycle_time(open_prs, now_dt, size_s_minutes, size_m_minutes),
+-        _evaluate_cold_review(open_prs, now_dt, review_sla_minutes),
+         _evaluate_body_gate_and_parked(open_prs, parked),
+DIFF
+)" "$mono_needle"
+
+expect_refuse "team-audit: deleting standalone receipt_check call refused without trailer" "$audit_head" script/team-audit.sh "$(cat <<'DIFF'
+--- a/script/team-audit.sh
++++ b/script/team-audit.sh
+@@ -404,3 +404,2 @@
+ }
+-receipt_check "$DOTFILES" templates/agent-team/.claude/agents
+ for proj in "${PROJECTS[@]}"; do [ -d "$proj" ] && receipt_check "$proj" .claude/agents; done
+DIFF
+)" "$mono_needle"
+
+expect_refuse "team-audit: deleting loop receipt_check call refused without trailer" "$audit_head" script/team-audit.sh "$(cat <<'DIFF'
+--- a/script/team-audit.sh
++++ b/script/team-audit.sh
+@@ -405,2 +405,1 @@
+ receipt_check "$DOTFILES" templates/agent-team/.claude/agents
+-for proj in "${PROJECTS[@]}"; do [ -d "$proj" ] && receipt_check "$proj" .claude/agents; done
+DIFF
+)" "$mono_needle"
+
+expect_allow "team-audit: moving unchanged receipt_check call passes without trailer" "$audit_head" script/team-audit.sh "$(cat <<'DIFF'
+--- a/script/team-audit.sh
++++ b/script/team-audit.sh
+@@ -404,2 +404,1 @@
+ }
+-receipt_check "$DOTFILES" templates/agent-team/.claude/agents
+@@ -407,0 +406,1 @@
++receipt_check "$DOTFILES" templates/agent-team/.claude/agents
+DIFF
+)"
+
+# Blocker 3: no cross-hunk / cross-entry cancellation for same-key ratchets.
+expect_refuse "ratchets.json (diff two hunks): 60->30 and 30->50 on max_seconds refused" "$ratchet_head" .agents/ratchets.json "$(cat <<'DIFF'
+--- a/.agents/ratchets.json
++++ b/.agents/ratchets.json
+@@ -2,1 +2,1 @@
+-  "max_seconds": 60,
++  "max_seconds": 30,
+@@ -8,1 +8,1 @@
+-  "max_seconds": 30,
++  "max_seconds": 50,
+DIFF
+)" "$mono_needle"
+
+expect_refuse "ratchets.json (diff one hunk with context): 60->30 and 30->50 on max_seconds refused" "$ratchet_head" .agents/ratchets.json "$(cat <<'DIFF'
+--- a/.agents/ratchets.json
++++ b/.agents/ratchets.json
+@@ -1,8 +1,8 @@
+ {
+   "a": {
+-    "max_seconds": 60
++    "max_seconds": 30
+   },
+   "b": {
+-    "max_seconds": 30
++    "max_seconds": 50
+   }
+ }
+DIFF
+)" "$mono_needle"
+
+expect_refuse "ratchets.json (diff one block): 60->30 and 30->50 on max_seconds refused" "$ratchet_head" .agents/ratchets.json "$(cat <<'DIFF'
+--- a/.agents/ratchets.json
++++ b/.agents/ratchets.json
+@@ -2,2 +2,2 @@
+-  "max_seconds": 60,
+-  "max_seconds": 30,
++  "max_seconds": 30,
++  "max_seconds": 50,
+DIFF
+)" "$mono_needle"
+
+# Real JSON blob comparison tests (including reordered keys and array entries with name keys).
+run_gate_with_base() { # <base_sha> <head_sha> <path> <diff>
+  local b_sha=$1 h_sha=$2 path=$3 diff_text=$4
+  # shellcheck disable=SC2034,SC2329
+  (
+    set -euo pipefail
+    cd "$repo"
+    head=$h_sha
+    files=$(jq -n --arg p "$path" '[$p]')
+    diff=$diff_text
+    info=$(jq -n --arg b "$b_sha" '{baseRefOid:$b,comments:[]}')
+    field() { jq -r "$1" <<<"$info"; }
+    refuse() { printf 'REFUSED:%s\n' "$*"; exit 7; }
+    die() { printf 'DIE:%s\n' "$*"; exit 8; }
+    verdict_carry() { return 1; }
+    check_protected_paths
+    printf 'ALLOWED\n'
+  )
+}
+
+git -C "$repo" checkout -q -B json-base "$base"
+mkdir -p "$repo/.agents"
+cat > "$repo/.agents/ratchets.json" <<'JSON'
+{
+  "a": {"max_seconds": 60},
+  "b": {"max_seconds": 30},
+  "checks": [
+    {"name": "ci", "max_seconds": 60},
+    {"name": "lint", "max_seconds": 30}
+  ]
+}
+JSON
+git -C "$repo" add .agents/ratchets.json
+git -C "$repo" commit -q -m "json base"
+json_base=$(git -C "$repo" rev-parse HEAD)
+
+git -C "$repo" checkout -q -B json-loosen "$json_base"
+cat > "$repo/.agents/ratchets.json" <<'JSON'
+{
+  "b": {"max_seconds": 50},
+  "a": {"max_seconds": 30},
+  "checks": [
+    {"name": "lint", "max_seconds": 30},
+    {"name": "ci", "max_seconds": 60}
+  ]
+}
+JSON
+git -C "$repo" add .agents/ratchets.json
+git -C "$repo" commit -q -m "loosen b while reordering"
+json_loosen=$(git -C "$repo" rev-parse HEAD)
+json_loosen_diff=$(git -C "$repo" diff "$json_base..$json_loosen")
+out=$(run_gate_with_base "$json_base" "$json_loosen" .agents/ratchets.json "$json_loosen_diff" 2>&1)
+rc=$?
+if [ "$rc" -eq 7 ] && [[ "$out" == *"b.max_seconds (30 -> 50)"* ]]; then
+  ok "ratchets.json (real JSON): reordered 60->30 + 30->50 refused with exact key path"
+else
+  bad "ratchets.json (real JSON): reordered 60->30 + 30->50 refused with exact key path" "rc=$rc out=$out"
+fi
+
+git -C "$repo" checkout -q -B json-array-loosen "$json_base"
+cat > "$repo/.agents/ratchets.json" <<'JSON'
+{
+  "a": {"max_seconds": 60},
+  "b": {"max_seconds": 30},
+  "checks": [
+    {"name": "lint", "max_seconds": 50},
+    {"name": "ci", "max_seconds": 30}
+  ]
+}
+JSON
+git -C "$repo" add .agents/ratchets.json
+git -C "$repo" commit -q -m "loosen lint in array"
+json_arr_loosen=$(git -C "$repo" rev-parse HEAD)
+json_arr_diff=$(git -C "$repo" diff "$json_base..$json_arr_loosen")
+out=$(run_gate_with_base "$json_base" "$json_arr_loosen" .agents/ratchets.json "$json_arr_diff" 2>&1)
+rc=$?
+if [ "$rc" -eq 7 ] && [[ "$out" == *"checks[name=lint].max_seconds (30 -> 50)"* ]]; then
+  ok "ratchets.json (real JSON array): ci 60->30 + lint 30->50 refused with exact entry"
+else
+  bad "ratchets.json (real JSON array): ci 60->30 + lint 30->50 refused with exact entry" "rc=$rc out=$out"
+fi
+
+git -C "$repo" checkout -q -B json-tighten "$json_base"
+cat > "$repo/.agents/ratchets.json" <<'JSON'
+{
+  "b": {"max_seconds": 20},
+  "a": {"max_seconds": 30},
+  "checks": [
+    {"name": "lint", "max_seconds": 25},
+    {"name": "ci", "max_seconds": 45}
+  ]
+}
+JSON
+git -C "$repo" add .agents/ratchets.json
+git -C "$repo" commit -q -m "tighten all reordered"
+json_tighten=$(git -C "$repo" rev-parse HEAD)
+json_tighten_diff=$(git -C "$repo" diff "$json_base..$json_tighten")
+out=$(run_gate_with_base "$json_base" "$json_tighten" .agents/ratchets.json "$json_tighten_diff" 2>&1)
+rc=$?
+if [ "$rc" -eq 0 ] && [ "$out" = ALLOWED ]; then
+  ok "ratchets.json (real JSON): reordered pure tightening passes without trailer"
+else
+  bad "ratchets.json (real JSON): reordered pure tightening passes without trailer" "rc=$rc out=$out"
+fi
+
+# Note 1: GH_LIMIT is a floor (raising fetches more issues; lowering truncates).
+expect_allow "SLA: raising GH_LIMIT passes without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -64,1 +64,1 @@
+-GH_LIMIT = 200
++GH_LIMIT = 500
+DIFF
+)"
+
+expect_refuse "SLA: lowering GH_LIMIT refused without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -64,1 +64,1 @@
+-GH_LIMIT = 200
++GH_LIMIT = 50
+DIFF
+)" "$mono_needle"
+
+# Note 2: removed '-- ' and added '++ ' lines inside a hunk body must not reset the file header.
+expect_refuse "SLA: removed '-- ' and added '++ ' inside hunk do not hide loosening" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -58,2 +58,2 @@
+--- old note
+-DEFAULT_SIZE_S_MINUTES = 25.0
++++ new note
++DEFAULT_SIZE_S_MINUTES = 30.0
+DIFF
+)" "$mono_needle"
+
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]
