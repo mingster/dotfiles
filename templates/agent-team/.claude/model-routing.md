@@ -8,14 +8,16 @@ A start takes the first allowed entry (`usage-gate.py pick`; `~/.orca/presets.js
 
 | Role | Chain |
 | --- | --- |
-| fullstack-dev | Bounded non-sensitive (`--bounded`: `size:S`, `fullstack-dev-small`, docs, unit tests, single-domain CRUD with clear Allowed files): Grok `grok-4.7` when a `grok_hosts` slot is free, then Claude, then Antigravity. Broad non-sensitive (features, UI): Claude Opus medium, then Antigravity `gemini-4-neon-medium`, then Grok with a free slot, then queue. Sensitive (`--sensitive`: payments, wallet, ledger, sign-in and permissions, schema changes, Traditional Chinese UI, or two Antigravity failures; preset `fullstack-dev-sensitive`): Claude Opus high, then Antigravity `gemini-4-neon-high`, never Grok. Strong or `size:L`: see Tiers, never Grok |
-| Light | With `--bounded`: Grok `grok-4.7` when a slot is free, then Claude `haiku`, then Antigravity `gemini-3.8-flash-medium`. Without: Haiku, then Flash |
+| fullstack-dev | Bounded non-sensitive (`--bounded`: `size:S`, `fullstack-dev-small`, docs, unit tests, single-domain CRUD with clear Allowed files): Grok `grok-4.7` when a `grok_hosts` slot is free, then Claude, then Antigravity `gemini-helium-high`. Broad non-sensitive (features, UI): Claude Opus medium, then Antigravity `gemini-helium-high`, then Grok with a free slot, then queue. Sensitive (`--sensitive`: payments, wallet, ledger, sign-in and permissions, schema changes, Traditional Chinese UI, or two Antigravity failures; preset `fullstack-dev-sensitive`): Claude Opus high, then Antigravity `gemini-helium-high`, never Grok. Strong or `size:L`: see Tiers, never Grok |
+| Light | With `--bounded`: Grok `grok-4.7` when a slot is free, then Claude `haiku`, then Antigravity `gemini-helium-high`. Without: Haiku, then Helium (`fullstack-dev-small`, `tiers.light.antigravity`) |
 | elon | Antigravity `gemini-4-neon-high`, then Claude Fable medium, then Opus medium, never Grok (verify its effective model and effort) |
-| architect-pm | Claude, then Antigravity, never Grok |
-| secops-finops | Claude, then Antigravity, never Grok |
+| architect-pm | Claude, then Antigravity `gemini-4-neon-high`, never Grok |
+| secops-finops | Claude, then Antigravity `gemini-4-neon-high`, never Grok |
 | sales-marketing | Claude Opus high, then Antigravity `gemini-4-neon-high`, then queue. Never Sonnet, Haiku, a Light or medium model, or Grok; `usage-gate.py` drops others, even from a project preset |
-| qa-sdet | The verifier table below (also `reviewer`) |
-| Every other role | Claude, then Antigravity, then Grok `grok-4.7` (`release-manager` host SSH stays on Claude) |
+| qa-sdet | The verifier table below (also `reviewer` and `reviewer_strong`, Antigravity `gemini-4-neon-high`) |
+| Every other role | Claude, then Antigravity `gemini-helium-high` (`tech-lead`, `release-manager`, `support-csm`), then Grok `grok-4.7` (`release-manager` host SSH stays on Claude) |
+
+Antigravity role split (owner 2026-12-20, #2727): Coordinator, Planner, Reviewer and Sales roles (`elon`, `architect-pm`, `secops-finops`, `qa-sdet`, `sales-marketing`, `reviewer`, `reviewer_strong`) stay on `gemini-4-neon-high`; executors and Light (`fullstack-dev`, `fullstack-dev-sensitive`, `fullstack-dev-strong`, `fullstack-dev-small` / Light, `tech-lead`, `release-manager`, `support-csm`) use `gemini-helium-high`.
 
 `--sensitive` and Strong ignore `--bounded`. Complex debugging takes Claude (`fullstack-dev-debug`). A builder takes Antigravity only when Claude is blocked. Grill, root cause and audit workers pass `--avoid-family <coordinator family>`. Host caps set how many run. Antigravity has no Claude hooks or deny list: the `AGENTS.md` strike rule guards it.
 
@@ -31,7 +33,7 @@ Verifier table. `--no-ui` (no UI file) puts Grok first for `qa-sdet` and cold re
 
 Docs only units and one small script (about 100 changed lines, one script plus test, nothing touching money, sign in, hooks, merge or deploy gates), run on Light.
 
-dotfiles code builds (#2703): a `dotfiles` unit changing any non-Markdown file never takes Sonnet, Haiku or Grok, however small, overriding the small script rule: Claude Opus high, then Antigravity `gemini-4-neon-high` (`size:L`: Strong chain).  fleet-watch starts such a builder or rework with `--sensitive`, titles a `size:S` one `fullstack-dev`, gives a `role:ops` one the same models (no effort). No Allowed files list counts as code. A hand start passes `--sensitive --role fullstack-dev`.
+dotfiles code builds (#2703): a `dotfiles` unit changing any non-Markdown file never takes Sonnet, Haiku or Grok, however small, overriding the small script rule: Claude Opus high, then Antigravity `gemini-helium-high` (`size:L`: Strong chain).  fleet-watch starts such a builder or rework with `--sensitive`, titles a `size:S` one `fullstack-dev`, gives a `role:ops` one the same models (no effort). No Allowed files list counts as code. A hand start passes `--sensitive --role fullstack-dev`.
 
 ## Tiers
 
@@ -45,7 +47,7 @@ Pass `usage-gate.py pick --role <role>` flags to `orca orchestration worker-star
 
 Raise one assignment a tier (never the whole role) for money, auth, tenancy or production, or after two failed attempts at a hard diagnosis (a payment PR's qa-sdet review runs Strong). Record why; no extra strike.
 
-`size:L`, `fullstack-dev-strong` and `--tier strong` go Strong: Fable high, then Opus high (`--skip-model fable`), then Antigravity `gemini-4-neon-high`, then queue. `worker-startup.sh` refuses a Workhorse or Light model on a complex builder start while a Strong one is allowed, unless `--route-override REASON`. fleet-watch routes `size:L` (and `role:ops` with `size:L`) this way, and starts `size:S`, unsized, then `size:L` within a priority. Rework of an unsized PR is Workhorse in round 1, Strong from round 2 (round 1 if PR or issue is `size:L`, which also gets Strong `pr-review.sh`).
+`size:L`, `fullstack-dev-strong` and `--tier strong` go Strong: Fable high, then Opus high (`--skip-model fable`), then Antigravity `gemini-helium-high`, then queue. `worker-startup.sh` refuses a Workhorse or Light model on a complex builder start while a Strong one is allowed, unless `--route-override REASON`. fleet-watch routes `size:L` (and `role:ops` with `size:L`) this way, and starts `size:S`, unsized, then `size:L` within a priority. Rework of an unsized PR is Workhorse in round 1, Strong from round 2 (round 1 if PR or issue is `size:L`, which also gets Strong `pr-review.sh`).
 
 Claude by size (`docs/agents/team.md`, Size lanes): `size:L` Fable, then Opus; `size:M` Opus (`--tier medium`), then Sonnet (`--skip-model opus`); `size:S` and unlabelled take the preset (`fullstack-dev` Opus, Light `haiku`). Sensitive `size:L` takes Fable. `worker-startup.sh` refuses another model on a `size:M` Claude start while the pick is allowed. A start swapped off a signed out Antigravity host takes the pick's Claude model. A verifier stays a different model (`--avoid-model`).
 
@@ -59,9 +61,9 @@ Extra Fable review (Opus when Fable built) only for money transactions (payments
 
 | Tier | Claude | Antigravity |
 | --- | --- | --- |
-| Strong | `--agent claude --model fable --effort high` (then `opus` high; `sales-marketing`: `opus` high only) | `--agent antigravity --model gemini-4-neon-high` |
-| Workhorse | `--agent claude --model sonnet --effort medium` (`fullstack-dev`: `opus` medium) | `--agent antigravity --model gemini-4-neon-medium` |
-| Light | `--agent claude --model haiku` | `--agent antigravity --model gemini-3.8-flash-medium` |
+| Strong | `--agent claude --model fable --effort high` (then `opus` high; `sales-marketing`: `opus` high only) | `--agent antigravity --model gemini-4-neon-high` (`fullstack-dev-strong`, `fullstack-dev-sensitive`, `tech-lead`: `gemini-helium-high`) |
+| Workhorse | `--agent claude --model sonnet --effort medium` (`fullstack-dev`: `opus` medium) | `--agent antigravity --model gemini-helium-high` |
+| Light | `--agent claude --model haiku` | `--agent antigravity --model gemini-helium-high` |
 
 No `--effort` for Antigravity. Compare `launch.requested` with `launch.effective` and report the effective model.
 

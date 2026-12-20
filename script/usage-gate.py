@@ -16,9 +16,9 @@ get the note "pacing: prefer a lighter model".
 show [--json] includes the exact source and reading age; pick --role ROLE retains
 its existing flags. Builder roles (fullstack-dev and Light) walk Claude, then Antigravity only when Claude
 is blocked, which reserves Antigravity quota for the coordinator (owner 2026-12-11, #2439). Broad fullstack-dev
-work is Claude Opus, Antigravity gemini-4-neon-medium, then Grok on a grok_hosts host with a free slot;
-fullstack-dev --sensitive is Claude Opus high, then Antigravity gemini-4-neon-high, never Grok (owner 2026-12-13,
-#2509). A Light role takes no Grok unless --bounded. elon walks Antigravity, then Claude; sales-marketing walks only
+work is Claude Opus, Antigravity gemini-helium-high, then Grok on a grok_hosts host with a free slot;
+fullstack-dev --sensitive is Claude Opus high, then Antigravity gemini-helium-high, never Grok (owner 2026-12-13,
+#2509; owner 2026-12-20, #2727). A Light role takes no Grok unless --bounded. elon walks Antigravity, then Claude; sales-marketing walks only
 Claude Opus high, then Antigravity gemini-4-neon-high, and a preset naming neither exits 4 (owner 2026-12-19, #2672);
 every other role walks Claude, then Antigravity, then Grok grok-4.7, nothing after.
 pick --skip-model MODEL drops a Claude model that has no quota or was refused. Avoid and skip compare Claude
@@ -29,7 +29,7 @@ flags its own CLI takes, so callers never rewrite them. A preset entry's max_per
 When all three are blocked, pick reports queue.
 pick --bounded (task-fit routing, owner 2026-12-05, #2372): a bounded fullstack-dev or Light unit takes Grok first
 when a Grok slot is free on a grok_hosts host, then Claude, then Antigravity. --sensitive and Strong units ignore it.
-pick --tier strong (size:L) is Claude Fable, Opus, then Antigravity gemini-4-neon-high, and wins over --sensitive.
+pick --tier strong (size:L) is Claude Fable, Opus, then Antigravity gemini-helium-high, and wins over --sensitive.
 pick --tier medium (size:M) is Claude Opus, then Sonnet; --sensitive wins over it.
 pick --no-ui (same): a qa-sdet or reviewer pick for a PR with no UI file takes Grok first when its gate
 allows (owner 2026-12-13, #2539), then the rest of the verifier order. Other roles ignore it.
@@ -67,7 +67,7 @@ If the real source cannot supply a fresh reading, never infer zero usage or a st
 ceiling verdict. The reserve holds weekly percentage points per running worker (strong
 models 2, others 1; --reserve N sets a flat value); --ceiling N overrides every
 provider's configured ceiling. Cursor uses its provider billing cycle when verifiable;
-Antigravity uses separate Flash, Pro/Neon and Claude provider model pools.
+Antigravity uses separate Flash, Pro/Neon/Helium and Claude provider model pools.
 """
 import argparse, re, json, math, os, shlex, shutil, socket, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
@@ -535,7 +535,7 @@ def antigravity_pool(model):
     if model.startswith("gemini-"):
         if "flash" in model.split("-"):
             return "gemini-flash"
-        if set(model.split("-")) & {"neon", "pro"}:
+        if set(model.split("-")) & {"neon", "helium", "pro"}:
             return "gemini-pro"
     return None
 
@@ -587,7 +587,7 @@ def parse_quota_banner(text, now):
         return None
     days, hours, minutes = (int(g or 0) for g in match.groups())
     window = text[max(0, match.start() - 300):match.end()].lower()
-    named = re.search(r"\b(?:claude|gpt-oss|gemini)[\w.-]*(?:\s+(?:[\d.]+|flash|neon|pro))*", window)
+    named = re.search(r"\b(?:claude|gpt-oss|gemini)[\w.-]*(?:\s+(?:[\d.]+|flash|neon|helium|pro))*", window)
     pool = antigravity_pool(named.group()) if named else None
     if pool is None:
         return None
@@ -1792,7 +1792,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     if tier == "strong":
         role = STRONG_TIER_ROLE  # size:L wins over --sensitive (owner 2026-12-13, #2509)
     elif sensitive and role == "fullstack-dev" and SENSITIVE_ROLE in load_presets().get("roles", {}):
-        role = SENSITIVE_ROLE  # Opus high, then Antigravity Neon high, never Grok (owner 2026-12-13, #2509)
+        role = SENSITIVE_ROLE  # Opus high, then Antigravity Helium high, never Grok (owner 2026-12-13, #2509; #2727)
     chain, _pinned = role_chain(role)
     builder = is_builder_role(role)
     if tier == "medium" and builder and role not in (SENSITIVE_ROLE, SALES_ROLE):
@@ -1906,9 +1906,9 @@ def main(argv=None):
     ap.add_argument("--model", help="Antigravity model id (pool), or Cursor model checked against included usage")
     ap.add_argument("--role")
     ap.add_argument("--tier", choices=["strong", "medium"],
-                    help="medium: a size:M builder unit, Claude opus then sonnet (ignored with --sensitive). strong: a complex (size:L) unit: walk the Strong chain, fable high, opus high, then gemini-4-neon-high, never Grok; wins over --sensitive")
+                    help="medium: a size:M builder unit, Claude opus then sonnet (ignored with --sensitive). strong: a complex (size:L) unit: walk the Strong chain, fable high, opus high, then gemini-helium-high, never Grok; wins over --sensitive")
     ap.add_argument("--sensitive", action="store_true",
-                    help="a sensitive fullstack-dev unit (payments, wallet, ledger, auth, permissions, schema, Chinese UI, or two Antigravity failures): Claude opus high, then Antigravity gemini-4-neon-high, never Grok")
+                    help="a sensitive fullstack-dev unit (payments, wallet, ledger, auth, permissions, schema, Chinese UI, or two Antigravity failures): Claude opus high, then Antigravity gemini-helium-high, never Grok")
     ap.add_argument("--bounded", action="store_true",
                     help="a bounded builder unit: Grok first when a slot is free on a grok_hosts host; ignored with --sensitive or --tier strong")
     ap.add_argument("--no-ui", action="store_true",
