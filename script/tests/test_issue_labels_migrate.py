@@ -35,8 +35,9 @@ class Plan(unittest.TestCase):
 
 
 class Fake:
-    def __init__(self):
+    def __init__(self, existing_labels=None):
         self.calls = []
+        self.existing_labels = existing_labels if existing_labels is not None else [{'name': 'P0'}, {'name': 'bug'}]
 
     def __call__(self, command, **_kw):
         self.calls.append(command[1:])
@@ -47,38 +48,69 @@ class Fake:
             stdout = ''
         proc = Proc()
         if command[1:3] == ['label', 'list']:
-            proc.stdout = json.dumps([{'name': 'P0'}, {'name': 'bug'}])
+            proc.stdout = json.dumps(self.existing_labels)
         elif command[1:3] == ['issue', 'list']:
             proc.stdout = json.dumps(ISSUES)
         return proc
 
 
-def run_main(argv):
-    fake, out = Fake(), io.StringIO()
+def run_main(argv, existing_labels=None):
+    fake, out = Fake(existing_labels=existing_labels), io.StringIO()
     with redirect_stdout(out):
         code = mig.main(argv, run=fake)
     return code, out.getvalue(), fake.calls
 
 
 class Main(unittest.TestCase):
+    def test_print_labels_includes_status_ideas(self):
+        code, out, calls = run_main(['--print-labels'])
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [])
+        self.assertIn(
+            'status:ideas|BFD4F2|Ideas and deferred concepts waiting for real demand',
+            out.splitlines(),
+        )
+
     def test_dry_run_only_reads_and_prints_counts(self):
         code, out, calls = run_main(['o/r'])
         self.assertEqual(code, 0)
         self.assertTrue(all(c[1] == 'list' for c in calls))
-        self.assertIn('dry run: 6 open issues, 22 labels to create, 5 issues to relabel', out)
+        self.assertIn('dry run: 6 open issues, 23 labels to create, 5 issues to relabel', out)
         self.assertNotIn('#', out)
 
     def test_apply_creates_labels_and_edits_issues(self):
         code, out, calls = run_main(['o/r', '--apply'])
         self.assertEqual(code, 0)
-        self.assertEqual(sum(1 for c in calls if c[:2] == ['label', 'create']), 22)
+        created = [c for c in calls if c[:2] == ['label', 'create']]
+        self.assertEqual(len(created), 23)
+        self.assertIn(
+            [
+                'label', 'create', 'status:ideas', '--repo', 'o/r',
+                '--description', 'Ideas and deferred concepts waiting for real demand',
+                '--color', 'BFD4F2',
+            ],
+            created,
+        )
         self.assertEqual(sum(1 for c in calls if c[:2] == ['issue', 'edit']), 5)
         self.assertFalse(any(c[:2] == ['label', 'delete'] for c in calls))
-        self.assertIn('done: 22 created, 5 relabeled, 0 deleted', out)
+        self.assertIn('done: 23 created, 5 relabeled, 0 deleted', out)
 
     def test_delete_old_removes_retired_labels_that_exist(self):
         _c, out, calls = run_main(['o/r', '--apply', '--delete-old'])
         self.assertEqual([c[2] for c in calls if c[:2] == ['label', 'delete']], ['bug'])
+
+    def test_delete_old_never_deletes_status_ideas(self):
+        self.assertNotIn('status:ideas', mig.RETIRED)
+        code, _out, calls = run_main(
+            ['o/r', '--apply', '--delete-old'],
+            existing_labels=[{'name': 'P0'}, {'name': 'bug'}, {'name': 'status:ideas'}],
+        )
+        self.assertEqual(code, 0)
+        deleted = [c[2] for c in calls if c[:2] == ['label', 'delete']]
+        created = [c[2] for c in calls if c[:2] == ['label', 'create']]
+        self.assertEqual(deleted, ['bug'])
+        self.assertNotIn('status:ideas', deleted)
+        self.assertNotIn('status:ideas', created)
 
     def test_delete_old_needs_apply(self):
         with self.assertRaises(SystemExit):
