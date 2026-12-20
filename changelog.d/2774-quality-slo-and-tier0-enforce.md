@@ -1,0 +1,1 @@
+- `script/check-quality-slo.py`, `script/tier0-audit.py`: add offline quality, rework, and per-model-family verdict drop SLO checker (`auto_file` vs `digest_only` separation) and add `--enforce` exit gate to `tier0-audit.py report` when >= 5 finished audits exceed the 5% FAIL rate bar (#2774).

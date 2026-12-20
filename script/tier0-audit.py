@@ -3,7 +3,7 @@
 
 fleet-watch calls pick() and append_log() once a week and files one issue listing the picked PRs. The qa-sdet who takes it posts a
 comment whose first line is `Audit: PASS merged=<sha>` or `Audit: FAIL merged=<sha>` (never a `Verdict:` line).
-Usage: tier0-audit.py report --repo <owner/name> [--log FILE] [--days 14]
+Usage: tier0-audit.py report --repo <owner/name> [--log FILE] [--days 14] [--enforce]
 """
 import argparse
 import calendar
@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 COUNT = 5
+MIN_ENFORCE_SAMPLES = 5
 FAIL_RATE_BAR = 5.0  # percent, from the one week trial's success bar
 AUDIT_RE = re.compile(r'^Audit: (PASS|FAIL) merged=([0-9a-f]{40})\b')
 
@@ -105,16 +106,52 @@ def fetch_comments(repo, number, run=subprocess.run):
         return None
 
 
-def report(repo, path, days, fetch=fetch_comments, now=None):
+def _enforce_outcome(repo, passed, failed, bar=FAIL_RATE_BAR, min_samples=MIN_ENFORCE_SAMPLES):
+    """Return (status_line_or_none, exit_code) for --enforce mode."""
+    samples = passed + failed
+    if samples < min_samples:
+        return (
+            'tier 0 audit %s: insufficient samples (%d/%d finished, need >= %d to enforce %g%% bar)'
+            % (repo, samples, min_samples, min_samples, bar),
+            0,
+        )
+    if failed * 100.0 > bar * samples:
+        rate = 100.0 * failed / samples
+        return (
+            'BREACH tier0_audit_fail_rate (%s): %.1f%% (%d/%d) > %g%% bar (n=%d)'
+            % (repo, rate, failed, samples, bar, samples),
+            1,
+        )
+    return None, 0
+
+
+def evaluate(repo, path, days, fetch=fetch_comments, now=None, enforce=False):
     since = (time.time() if now is None else now) - days * 86400
     rows = read_log(path, repo, since)
     if not rows:
-        return 'tier 0 audit %s: no PR picked in the last %d days' % (repo, days)
+        text = 'tier 0 audit %s: no PR picked in the last %d days' % (repo, days)
+        if enforce:
+            note, code = _enforce_outcome(repo, 0, 0)
+            if note:
+                text += '\n' + note
+            return text, code
+        return text, 0
     comments = {pr: fetch(repo, pr) for _w, pr, _s in rows}
     unread = [pr for pr, c in comments.items() if c is None]
     results, passed, failed, rate = summarize(rows, {pr: c for pr, c in comments.items() if c is not None})
     text = render(repo, results, passed, failed, rate)
-    return text + ('\n  WARN: could not read comments of %s' % ', '.join('#%d' % pr for pr in unread) if unread else '')
+    if unread:
+        text += '\n  WARN: could not read comments of %s' % ', '.join('#%d' % pr for pr in unread)
+    if enforce:
+        note, code = _enforce_outcome(repo, passed, failed)
+        if note:
+            text += '\n' + note
+        return text, code
+    return text, 0
+
+
+def report(repo, path, days, fetch=fetch_comments, now=None):
+    return evaluate(repo, path, days, fetch=fetch, now=now, enforce=False)[0]
 
 
 def main(argv):
@@ -124,9 +161,12 @@ def main(argv):
     rep.add_argument('--repo', required=True)
     rep.add_argument('--log', default=None)
     rep.add_argument('--days', type=int, default=14)
+    rep.add_argument('--enforce', action='store_true',
+                     help='Exit non-zero when >= %d finished audits exist and FAIL rate exceeds %g%%%%' % (MIN_ENFORCE_SAMPLES, FAIL_RATE_BAR))
     args = parser.parse_args(argv)
-    print(report(args.repo, args.log or log_path(), args.days))
-    return 0
+    text, code = evaluate(args.repo, args.log or log_path(), args.days, enforce=args.enforce)
+    print(text)
+    return code
 
 
 if __name__ == '__main__':

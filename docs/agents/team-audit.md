@@ -80,7 +80,11 @@ Per host fleet metrics are out of scope for `script/team-audit-metrics.ts`.
 
 ## Tier 0 audit
 
-Last, `--report` runs `script/tier0-audit.py report --repo <owner/name>` per project: the tier 0 PRs picked for audit in the past two weeks, each Audit result, and the FAIL rate against the 5 percent bar (#1730).
+Last, `--report` runs `script/tier0-audit.py report --repo <owner/name>` per project: the tier 0 PRs picked for audit in the past two weeks, each Audit result, and the FAIL rate against the 5 percent bar (#1730). Pass `--enforce` to exit non-zero when at least 5 finished audits exist and the FAIL rate exceeds 5 percent (fewer than 5 finished audits exits 0 with an insufficient-samples notice).
+
+## Quality SLOs
+
+`script/check-quality-slo.py` (stdlib Python 3 only) reads an offline JSON snapshot via `--snapshot <file>` and prints human output or `--json`. Rates are fractions in `[0.0, 1.0]` matching `script/team-audit-metrics.ts`. It evaluates four `auto_file` SLOs (minimum sample size 5): `first_pass_checks_fail_rate` > 30 percent, `reopened_or_hotfix_rate` > 15 percent, `worker_starts_per_pr` > 3.0, and `tier0_audit_fail_rate` > 5 percent. It also evaluates `model_family_verdict_drop` as `digest_only` (per-model-family `first_pass_verdict_rate` drop of at least 20 percentage points vs 28-day baseline with n >= 6). Exit 0 when all `auto_file` SLOs pass or lack samples (even when `digest_only` breaches), 1 when any `auto_file` SLO breaches, and 2 on input errors.
 
 ## CI performance SLOs
 
