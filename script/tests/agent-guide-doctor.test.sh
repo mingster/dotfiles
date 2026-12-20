@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Guards the agent guide doctor fixes (#2523): no full-check or rerun-until-PASS builder rule, the two
 # guides stay under their byte caps with no long dash, an unlabeled issue is not sent to --tier medium,
-# bounded Light units keep the Grok, Haiku, Flash chain, the #2525 backend lane needs every closing issue labeled
+# bounded Light units keep the Grok, Haiku, Helium chain, the #2525 backend lane needs every closing issue labeled
 # size:M, qa-sdet-execution.md runs live-check-server.sh on the PR head (--ref), and the Owner approval
 # at intent row keeps the live-store or customer exception for money, legal, privacy, or irreversible effects.
 set -uo pipefail
@@ -31,8 +31,8 @@ if [ -n "$calls" ] && ! grep -v '^live-check-server\.sh --ref <head_sha> ' <<<"$
   ok "qa-sdet-execution.md passes --ref <head_sha> to live-check-server.sh"
 else bad "qa-sdet-execution.md runs live-check-server.sh without --ref <head_sha>"; fi
 light=$(grep '^| Light | With `--bounded`' "$mr")
-if grep -qF 'grok-4.7' <<<"$light" && grep -qF 'haiku' <<<"$light" && grep -qF 'gemini-3.8-flash-medium' <<<"$light"; then
-  ok "bounded Light chain is Grok, Haiku, Flash"
+if grep -qF 'grok-4.7' <<<"$light" && grep -qF 'haiku' <<<"$light" && grep -qF 'gemini-helium-high' <<<"$light"; then
+  ok "bounded Light chain is Grok, Haiku, Helium"
 else bad "bounded Light chain lost an entry"; fi
 intent=$(grep '^| \*\*Owner approval at intent:\*\*' "$tm")
 phrase='live-store or customer actions with money, legal, privacy, or irreversible effects'
