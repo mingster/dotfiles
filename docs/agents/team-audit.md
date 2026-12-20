@@ -52,3 +52,7 @@ Per host fleet metrics are out of scope for `script/team-audit-metrics.ts`.
 ## Tier 0 audit
 
 Last, `--report` runs `script/tier0-audit.py report --repo <owner/name>` per project: the tier 0 PRs picked for audit in the past two weeks, each Audit result, and the FAIL rate against the 5 percent bar (#1730).
+
+## CI performance SLOs
+
+`script/check-ci-perf.py` collects recent GitHub Actions workflow runs via `gh api` (default `mingster/dotfiles`, last 50 runs) or reads an offline JSON snapshot via `--snapshot`. It evaluates five SLOs with two window confirmation (7 day rolling median plus recent 5 runs) to suppress single run flakes: `shellcheck` p95 at or below 15s, scoped `script-tests` p95 at or below 180s, full suite `script-tests` p95 at or below 300s, PR full suite fallback rate at or below 25 percent (when sample is at least 5), and single test file outliers at or below 90s (when `Timed` lines are present). Run `--check` (exit 0 clean, 1 breach, 2 error) and `--json` for structured `FINDING` output consumable by `team-audit.sh`.
