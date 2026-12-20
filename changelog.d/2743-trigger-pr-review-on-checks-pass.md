@@ -1,0 +1,1 @@
+- `script/head-checks.sh`: after `Checks: PASS` posts on an open PR, trigger `script/pr-review.sh <pr> <head_sha>` immediately in a detached logged run with a per head lock and `receipt-state.py` deduplication, without blocking or failing `Checks: PASS` (#2743).
