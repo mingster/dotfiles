@@ -158,6 +158,120 @@ fi
 log=$(mktemp); receipt=$(mktemp)
 # Fixed cap on the posted receipt; GitHub rejects a comment body over 65536 characters.
 receipt_cap=${HEAD_CHECKS_RECEIPT_CAP:-20000}
+# Trigger cold pr-review.sh immediately after Checks: PASS posts on an open PR (#2743).
+# Runs detached with its own session, log, and lock so it never blocks head-checks.sh or flips exit 0 to non-zero.
+trigger_pr_review() {
+  local review_flag review_script review_lock_dir review_lock review_log_dir review_log
+  local pr_meta pr_state pr_head_now sha_lc pr_head_lc review_check_rc review_pid
+  review_flag=${HEAD_CHECKS_TRIGGER_REVIEW:-1}
+  case "$review_flag" in
+    0|false|no|FALSE|NO) return 0 ;;
+  esac
+  [ -n "$pr" ] && [ -n "$sha" ] || return 0
+  review_script=${HEAD_CHECKS_REVIEW_SCRIPT:-$script_dir/pr-review.sh}
+  if [ ! -f "$review_script" ]; then
+    echo "head-checks: review script not found ($review_script); skipping review trigger" >&2
+    return 0
+  fi
+  pr_meta=$(cd "$repo" && gh pr view "$pr" --json state,headRefOid,comments 2>/dev/null) || {
+    echo "head-checks: could not query PR #$pr state before review trigger; skipping" >&2
+    return 0
+  }
+  pr_state=$(jq -r '.state // empty' <<<"$pr_meta" 2>/dev/null) || pr_state=""
+  if [ "$pr_state" != "OPEN" ]; then
+    return 0
+  fi
+  pr_head_now=$(jq -r '.headRefOid // empty' <<<"$pr_meta" 2>/dev/null) || pr_head_now=""
+  sha_lc=$(printf '%s' "$sha" | tr '[:upper:]' '[:lower:]')
+  pr_head_lc=$(printf '%s' "$pr_head_now" | tr '[:upper:]' '[:lower:]')
+  if [ -n "$pr_head_lc" ] && [ "$pr_head_lc" != "$sha_lc" ]; then
+    echo "head-checks: PR #$pr moved to $pr_head_now (checked $sha); skipping review trigger" >&2
+    return 0
+  fi
+  # Skip when this head already has a Review: FAIL or a cold Review: PASS (model != none), matching receipt-state.py.
+  review_check_rc=0
+  if [ -f "$script_dir/receipt-state.py" ]; then
+    python3 -c '
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("receipt_state", sys.argv[1])
+rs = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rs)
+head = sys.argv[2]
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+comments = data.get("comments") or []
+if rs.cold_review_passed(comments, head):
+    sys.exit(10)
+if rs.newest_receipt_kind(rs.counted_receipt_comments(comments), "Review", head) == "FAIL":
+    sys.exit(10)
+sys.exit(0)
+' "$script_dir/receipt-state.py" "$sha_lc" <<<"$pr_meta" || review_check_rc=$?
+  fi
+  if [ "$review_check_rc" -eq 10 ]; then
+    echo "head-checks: review already posted for PR #$pr head ${sha:0:12}; skipping trigger" >&2
+    return 0
+  fi
+  review_lock_dir=${HEAD_CHECKS_REVIEW_LOCK_DIR:-$HOME/orca/workspaces/$name}
+  review_lock="$review_lock_dir/_review-pr${pr}-${sha:0:12}.lock"
+  mkdir -p "$review_lock_dir" 2>/dev/null || {
+    echo "head-checks: cannot create review lock dir ($review_lock_dir); skipping trigger" >&2
+    return 0
+  }
+  if ! lock_acquire "$review_lock"; then
+    echo "head-checks: review already running for PR #$pr head ${sha:0:12} (pid ${lock_holder:-unknown}); skipping trigger" >&2
+    return 0
+  fi
+  review_log_dir=${HEAD_CHECKS_LOG_DIR:-${TMPDIR:-/tmp}}
+  mkdir -p "$review_log_dir" 2>/dev/null || {
+    rm -rf "$review_lock"
+    echo "head-checks: cannot create review log dir ($review_log_dir); skipping trigger" >&2
+    return 0
+  }
+  review_log="$review_log_dir/pr-review-${name}-pr${pr}-${sha:0:12}.log"
+  if ! touch "$review_log" 2>/dev/null; then
+    rm -rf "$review_lock"
+    echo "head-checks: cannot write review log ($review_log); skipping trigger" >&2
+    return 0
+  fi
+  # Spawn in a new session with SIGTERM/SIGINT restored because finish_reaping sets trap '' TERM INT.
+  if ! review_pid=$(python3 -c '
+import signal, subprocess, sys
+lock, repo_dir, script, pr_num, head_sha, log_path = sys.argv[1:7]
+def reset_signals():
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+wrapper = """lock=$1; repo_dir=$2; script=$3; pr_num=$4; head_sha=$5
+trap "rm -rf \\"$lock\\"" EXIT
+printf "%s\\n" "$$" > "$lock/pid" 2>/dev/null || exit 0
+printf "=== head-checks triggered pr-review: pr=%s head=%s pid=%s at %s ===\\n" "$pr_num" "$head_sha" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+cd "$repo_dir" || exit 1
+bash "$script" "$pr_num" "$head_sha"
+rc=$?
+printf "=== pr-review exited rc=%s at %s ===\\n" "$rc" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+exit "$rc"
+"""
+with open(log_path, "ab") as log_fh:
+    proc = subprocess.Popen(
+        ["bash", "-c", wrapper, "_", lock, repo_dir, script, pr_num, head_sha],
+        stdin=subprocess.DEVNULL,
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+        close_fds=True,
+        start_new_session=True,
+        preexec_fn=reset_signals,
+    )
+print(proc.pid)
+' "$review_lock" "$repo" "$review_script" "$pr" "$sha" "$review_log"); then
+    rm -rf "$review_lock"
+    echo "head-checks: failed to launch pr-review for PR #$pr head ${sha:0:12}; skipping" >&2
+    return 0
+  fi
+  echo "head-checks: triggered pr-review for PR #$pr head ${sha:0:12} (pid $review_pid, log: $review_log)" >&2
+  return 0
+}
 finish() {
   local status=${1:-$?} result=${check_result:-FAIL}
   trap - EXIT
@@ -253,7 +367,11 @@ sys.stdout.write(text)
 ' "$receipt_cap" "${HEAD_CHECKS_LOG_DIR:-${TMPDIR:-/tmp}}/head-checks-${sha:0:12}.log" > "$receipt"
   cat "$receipt"
   if [ -n "$pr" ] && [ -n "$sha" ]; then
-    (cd "$repo" && gh pr comment "$pr" --body-file "$receipt") || status=1
+    if (cd "$repo" && gh pr comment "$pr" --body-file "$receipt"); then
+      [ "$status" -ne 0 ] || trigger_pr_review || true
+    else
+      status=1
+    fi
   fi
   rm -f "$log" "$receipt"
   [ -z "$changed" ] || rm -f "$changed" "$changed.unchecked"
