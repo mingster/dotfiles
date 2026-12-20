@@ -89,3 +89,33 @@ Last, `--report` runs `script/tier0-audit.py report --repo <owner/name>` per pro
 ## CI performance SLOs
 
 `script/check-ci-perf.py` collects recent GitHub Actions workflow runs via `gh api` (default `mingster/dotfiles`, last 50 runs) or reads an offline JSON snapshot via `--snapshot`. It evaluates five SLOs with two window confirmation (7 day rolling median plus recent 5 runs) to suppress single run flakes: `shellcheck` p95 at or below 15s, scoped `script-tests` p95 at or below 180s, full suite `script-tests` p95 at or below 300s, PR full suite fallback rate at or below 25 percent (when sample is at least 5), and single test file outliers at or below 90s (when `Timed` lines are present). Run `--check` (exit 0 clean, 1 breach, 2 error) and `--json` for structured `FINDING` output consumable by `team-audit.sh`.
+
+## Monotonic ratchets
+
+`.agents/ratchets.json` stores numeric high water mark ceilings enforced by `script/check-ratchets.py` (Python 3 standard library only, no network or third party imports). It is protected by `monotonic_guard_path()` in `script/lib/protected-paths.sh`: adding new entries or lowering a `ceiling` merges without `Owner-approved:`, while raising or removing an entry requires `Owner-approved:`. Keep the file free of volatile metadata such as timestamps so automated tightening PRs pass the monotonic guard cleanly.
+
+Initial baselines measured on 2026.12.20 after `#2758` (17 completed successful `checks.yml` runs and main run `50628712299`):
+
+1. `ci_shellcheck_p95_seconds`: 30 (measured p95 27.0s, max 27.0s).
+2. `ci_script_tests_p95_seconds`: 440 (measured shard wall clock span p95 396.0s).
+3. `ci_checks_p95_seconds`: 460 (measured total workflow p95 414.0s).
+4. `ci_slowest_test_file_seconds`: 250 (measured slowest test `script/tests/worker-startup.test.sh` at 223.0s).
+5. `max_role_words`: 800 (measured max 762 words in `templates/agent-team/.claude/agents/sales-marketing.md`, matching the existing `team-audit.sh` budget).
+6. `max_agent_guide_bytes`: 27500 (measured max 24752 bytes in `templates/agent-team/docs/agents/elon-dispatch.md`).
+7. Giant script line count ceilings (rounded up with about 10 percent headroom): `script/fleet-watch.py` 17300 (measured 15694), `script/wrap-up.sh` 3850 (measured 3492), `script/worker-startup.sh` 3150 (measured 2854), `script/agent-team.sh` 2950 (measured 2667), and `script/usage-gate.py` 2350 (measured 2124).
+
+```bash
+# Check local metrics offline (CI metrics are skipped when no fixture is passed)
+python3 script/check-ratchets.py --check
+
+# Check against an offline metrics fixture JSON ({"metrics": {"name": value}})
+python3 script/check-ratchets.py --check --metrics-json <path>
+
+# Preview downward tightening proposals from a 14 day continuous history JSON
+python3 script/check-ratchets.py --propose-tighten --history-json <path>
+
+# Apply proposed tightenings atomically without ever loosening a ceiling
+python3 script/check-ratchets.py --propose-tighten --history-json <path> --write
+```
+
+`--propose-tighten` requires at least 14 consecutive calendar days ending at the newest sample date in `--history-json` (`{"metrics": {"name": [{"date": "YYYY-MM-DD", "value": N}]}}`, or ISO `timestamp` instead of `date`). When every sample in that 14 day window is at or below 80 percent of the current ceiling (at least a 20 percent improvement), the script proposes a new ceiling set to the 14 day maximum plus 10 percent headroom rounded safely upward (integer ceil for integer ceilings, 0.01 ceil for fractional ceilings). Exit 0 when clean, 1 on any breach (printing exact metric name, measured value, and ceiling), and 2 on invalid usage, missing or malformed JSON, or invalid measurements.

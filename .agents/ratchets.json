@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "ratchets": {
+    "ci_shellcheck_p95_seconds": {
+      "ceiling": 30,
+      "unit": "seconds",
+      "source": "ci",
+      "description": "CI shellcheck job p95 duration"
+    },
+    "ci_script_tests_p95_seconds": {
+      "ceiling": 440,
+      "unit": "seconds",
+      "source": "ci",
+      "description": "CI script-tests shard span p95 duration"
+    },
+    "ci_checks_p95_seconds": {
+      "ceiling": 460,
+      "unit": "seconds",
+      "source": "ci",
+      "description": "CI Checks workflow total p95 duration"
+    },
+    "ci_slowest_test_file_seconds": {
+      "ceiling": 250,
+      "unit": "seconds",
+      "source": "ci",
+      "description": "Slowest single test file duration in CI"
+    },
+    "max_role_words": {
+      "ceiling": 800,
+      "unit": "words",
+      "source": "local",
+      "kind": "max_role_words",
+      "description": "Max word count across templates/agent-team/.claude/agents/*.md"
+    },
+    "max_agent_guide_bytes": {
+      "ceiling": 27500,
+      "unit": "bytes",
+      "source": "local",
+      "kind": "max_agent_guide_bytes",
+      "description": "Max byte size across agent guide files in templates/agent-team"
+    },
+    "script_lines_fleet_watch_py": {
+      "ceiling": 17300,
+      "unit": "lines",
+      "source": "local",
+      "kind": "script_lines",
+      "path": "script/fleet-watch.py",
+      "description": "Line count ceiling for script/fleet-watch.py"
+    },
+    "script_lines_wrap_up_sh": {
+      "ceiling": 3850,
+      "unit": "lines",
+      "source": "local",
+      "kind": "script_lines",
+      "path": "script/wrap-up.sh",
+      "description": "Line count ceiling for script/wrap-up.sh"
+    },
+    "script_lines_worker_startup_sh": {
+      "ceiling": 3150,
+      "unit": "lines",
+      "source": "local",
+      "kind": "script_lines",
+      "path": "script/worker-startup.sh",
+      "description": "Line count ceiling for script/worker-startup.sh"
+    },
+    "script_lines_agent_team_sh": {
+      "ceiling": 2950,
+      "unit": "lines",
+      "source": "local",
+      "kind": "script_lines",
+      "path": "script/agent-team.sh",
+      "description": "Line count ceiling for script/agent-team.sh"
+    },
+    "script_lines_usage_gate_py": {
+      "ceiling": 2350,
+      "unit": "lines",
+      "source": "local",
+      "kind": "script_lines",
+      "path": "script/usage-gate.py",
+      "description": "Line count ceiling for script/usage-gate.py"
+    }
+  }
+}
