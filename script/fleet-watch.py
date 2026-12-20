@@ -6650,32 +6650,29 @@ REWORK_STEP_TAIL_LINES = 40
 
 
 _BODY_GATE_COMMENT_RE = re.compile(
-    r'(?:pr-body-gate|body[- ]gate|verifier not started:.*\bPR body\b)', re.I)
+    r'^\s*(?:pr-body-gate|body[- ]gate)\s*:|^\s*verifier not started:.*\bPR body\b',
+    re.I | re.M,
+)
+_RECEIPT_HEADER_RE = re.compile(r'^\s*(?:Checks|Review|Verdict)\s*:', re.I)
 
 
 def body_gate_comment_excerpt(pr_row):
-    """Newest active body-gate comment text on the PR, else empty string (#2742)."""
-    head = (pr_row.get('headRefOid') or '')[:8]
-    comments = pr_row.get('comments') or []
-    candidate = ''
-    candidate_raw = ''
-    for comment in reversed(comments):
-        if not isinstance(comment, dict):
-            continue
-        body = comment.get('body') or ''
-        if _BODY_GATE_COMMENT_RE.search(body):
-            candidate = _rework_comment_text(comment)
-            candidate_raw = body
-            break
-    if not candidate:
-        return ''
-    if head and head in candidate_raw:
-        return candidate
+    """Newest active body-gate comment text when the PR body still fails pr-body-gate (#2742)."""
     try:
         reason = _sibling('pr_body_gate', 'pr-body-gate.py').finish_block_reason(pr_row.get('body') or '')
     except Exception:
-        reason = ''
-    return candidate if reason else ''
+        return ''
+    if not reason:
+        return ''
+    for comment in reversed(pr_row.get('comments') or []):
+        if not isinstance(comment, dict):
+            continue
+        body = comment.get('body') or ''
+        if _RECEIPT_HEADER_RE.match(body):
+            continue
+        if _BODY_GATE_COMMENT_RE.search(body):
+            return _rework_comment_text(comment)
+    return ''
 
 
 def _rework_comment_text(comment):
@@ -11151,8 +11148,25 @@ def _worker_dispatch_id(worker):
     return did.strip() if isinstance(did, str) else ''
 
 
+_NON_BUILDER_ROLES = frozenset((
+    'qa', 'qa-sdet', 'reviewer', 'verifier', 'secops', 'secops-finops', 'architect-pm',
+))
+
+
+def _worker_is_non_builder(worker):
+    if _worker_is_verifier(worker):
+        return True
+    proj = worker.get('projection') or {}
+    role = (proj.get('role') if isinstance(proj, dict) else '') or worker.get('role') or ''
+    if str(role).lower() in _NON_BUILDER_ROLES:
+        return True
+    title = str(worker.get('_task_title') or worker.get('title') or '').strip()
+    match = _NEW_TITLE_RE.match(title)
+    return bool(match and match.group(2).lower() in _NON_BUILDER_ROLES)
+
+
 def _worker_matches_pr_builder(worker, pr_row, closing_issues):
-    if not isinstance(worker, dict) or _worker_is_verifier(worker):
+    if not isinstance(worker, dict) or _worker_is_non_builder(worker):
         return False
     number = pr_row.get('number')
     branch = pr_row.get('headRefName') or ''
@@ -11169,7 +11183,7 @@ def _worker_matches_pr_builder(worker, pr_row, closing_issues):
         title = str(worker.get('_task_title') or worker.get('title') or '').strip()
         match = _NEW_TITLE_RE.match(title)
         if match and match.group(1) in closing_issues:
-            return match.group(2).lower() not in ('architect-pm', 'qa', 'qa-sdet', 'reviewer', 'verifier')
+            return True
     return False
 
 
@@ -11242,7 +11256,11 @@ def body_gate_blocks_verifier(
     sender = dispatch_send
     if sender is None and config is not None:
         sender = lambda did, subj, body: send_to_dispatch(did, subj, body, config=config, rpc_call=rpc)
-    builder = builder_dispatch_for_pr(workers, pr_row, allow_reopenable=(sender is not None))
+    pool = workers
+    if repo and config is not None:
+        pool = [w for w in workers or [] if isinstance(w, dict)
+                and (w.get('_repo') or repo_for_worker(w, config) or repo) == repo]
+    builder = builder_dispatch_for_pr(pool, pr_row, allow_reopenable=(sender is not None))
     if builder is None:
         return False
 
@@ -12891,7 +12909,10 @@ def _issue_scan_pass(
             pr_key = str(pr_num)
             if escalated.get(pr_key):
                 continue
-            if rounds.get(pr_key, 0) >= 2:
+            park_key = park_id('rework', repo, pr_num, head, int(rounds.get(pr_key, 0)) + 1)
+            parked = park_is_active(state, park_key, config)
+            has_live_fix = pr_has_live_fix_worker(workers, pr_row)
+            if not has_live_fix and rounds.get(pr_key, 0) >= 2:
                 if act(['gh', 'pr', 'edit', str(pr_num), '--repo', repo, '--add-label', needs_redesign]) != 0:
                     log_bits.append('rework_cap_label_fail=%d' % pr_num)
                 escalated[pr_key] = True
@@ -12903,8 +12924,7 @@ def _issue_scan_pass(
             if explicit_off:
                 log_bits.append('rework_drained=%d' % pr_num)
                 continue
-            park_key = park_id('rework', repo, pr_num, head, int(rounds.get(pr_key, 0)) + 1)
-            if park_is_active(state, park_key, config):
+            if parked:
                 log_bits.append('rework_parked=%d' % pr_num)
                 continue
             # Prefer waking the existing live or reopenable builder dispatch before spawning a new rework worker (#2742).
@@ -12912,7 +12932,7 @@ def _issue_scan_pass(
                             and (w.get('_repo') or repo_for_worker(w, config)) == repo]
             builder = builder_dispatch_for_pr(repo_workers, pr_row)
             builder_did = _worker_dispatch_id(builder)
-            if builder_did and not rework_woken.get(head):
+            if builder_did and not rework_woken.get(head) and rounds.get(pr_key, 0) < 2:
                 excerpt = rework_failure_excerpt(pr_row)
                 subject = 'Rework needed on %s #%d (%s)' % (repo, pr_num, head[:8])
                 body = 'Rework needed on %s #%d at head %s. Fix it on this PR, push, and rerun checks:\n%s' % (
@@ -12920,12 +12940,20 @@ def _issue_scan_pass(
                 if send_to_dispatch(builder_did, subject, body, config=config, rpc_call=rpc):
                     rework_woken[head] = builder_did
                     seen[head] = True
+                    conflict_only = (
+                        pr_has_conflict(pr_row, repo_root=root)
+                        and not pr_has_unresolved_threads(pr_row)
+                        and not review_failed_at_head(pr_row)
+                        and not pr_red_check_in_diff(pr_row, workflow_watch_prior, repo)
+                    )
+                    if not conflict_only:
+                        rounds[pr_key] = rounds.get(pr_key, 0) + 1
                     log_bits.append('rework_wake_dispatch=%d:%s' % (pr_num, builder_did))
                     notices.append('rework wake %s #%d %s -> dispatch:%s' % (repo, pr_num, head[:8], builder_did))
                     if persist_state:
                         persist_state()
                     continue
-            if pr_has_live_fix_worker(workers, pr_row):
+            if has_live_fix:
                 log_bits.append('rework_live=%d' % pr_num)
                 continue
             if at_max_workers(config, workers):

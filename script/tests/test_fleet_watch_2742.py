@@ -176,16 +176,88 @@ class WakeExistingDispatch(unittest.TestCase):
             self.assertEqual(sent2, [])
 
     def test_stale_body_gate_comment_does_not_wake_when_body_is_valid(self):
-        pr = {
-            'number': 9, 'state': 'OPEN', 'isDraft': False, 'headRefOid': HEAD, 'headRefName': 'feature/x',
-            'body': VALID_PR_BODY,
-            'comments': [BODY_GATE_COMMENT],
-            'statusCheckRollup': [{'name': 'ci', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}],
-            'labels': [],
-        }
+        for comment in (
+            BODY_GATE_COMMENT,
+            {'body': 'pr-body-gate: PR body needs ## Self-check head=%s' % HEAD[:8],
+             'createdAt': '2026-12-20T09:05:00Z'},
+            {'body': 'Checks: PASS head=%s\nran test_pr_body_gate_builder.py (pr-body-gate ok)' % HEAD,
+             'createdAt': '2026-12-20T09:06:00Z'},
+            {'body': 'Review: PASS head=%s\nchecked body-gate and pr-body-gate logic' % HEAD,
+             'createdAt': '2026-12-20T09:07:00Z'},
+        ):
+            pr = {
+                'number': 9, 'state': 'OPEN', 'isDraft': False, 'headRefOid': HEAD, 'headRefName': 'feature/x',
+                'body': VALID_PR_BODY,
+                'comments': [comment],
+                'statusCheckRollup': [{'name': 'ci', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}],
+                'labels': [],
+            }
+            with tempfile.TemporaryDirectory() as root:
+                _starts, sent, _n, _bits, _st = run_scan(root, prs=[pr], workers=[builder()])
+                self.assertEqual(sent, [], comment['body'])
+
+    def test_pass_receipt_mentioning_body_gate_does_not_wake_even_with_incomplete_body(self):
+        for comment in (
+            {'body': 'Checks: PASS head=%s\npr-body-gate: checked' % HEAD,
+             'createdAt': '2026-12-20T09:06:00Z'},
+            {'body': 'Review: PASS head=%s\nbody-gate: note in review' % HEAD,
+             'createdAt': '2026-12-20T09:07:00Z'},
+        ):
+            pr = {
+                'number': 9, 'state': 'OPEN', 'isDraft': False, 'headRefOid': HEAD, 'headRefName': 'feature/x',
+                'body': 'Closes #14181\nmissing self check',
+                'comments': [comment],
+                'statusCheckRollup': [{'name': 'ci', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}],
+                'labels': [],
+            }
+            with tempfile.TemporaryDirectory() as root:
+                _starts, sent, _n, _bits, _st = run_scan(root, prs=[pr], workers=[builder()])
+                self.assertEqual(sent, [], comment['body'])
+
+    def test_builder_dispatch_for_pr_ignores_non_builder_roles(self):
+        pr = checks_fail_pr(number=9, branch='feature/x')
+        for bad_worker in (
+            builder(dispatch='ctx_sec', role='secops-finops'),
+            builder(dispatch='ctx_pm', role='architect-pm'),
+            builder(dispatch='ctx_qa', role='', _task_title='#9|qa-sdet'),
+        ):
+            self.assertIsNone(fw.builder_dispatch_for_pr([bad_worker], pr), bad_worker)
+
+    def test_body_gate_blocks_verifier_ignores_other_repo_builder(self):
+        pr = {'number': 7, 'headRefName': 'mingster/b7', 'body': 'Builder: agent=claude model=sonnet\nno check'}
+        other = {'dispatchId': 'ctx_other', 'dispatchStatus': 'completed', 'workerState': 'succeeded',
+                 'branch': 'mingster/b7', '_repo': 'other/repo'}
+        dispatched, mailed, lines, bits, state = [], [], [], [], {}
+        blocked = fw.body_gate_blocks_verifier(
+            pr, [other], state, REPO, False,
+            lambda t, m: mailed.append((t, m)) or True,
+            lines, 'abc', bits,
+            config=scan_config('/work/app'),
+            dispatch_send=lambda did, subj, body: dispatched.append((did, subj, body)) or True,
+        )
+        self.assertFalse(blocked)
+        self.assertEqual((dispatched, mailed), ([], []))
+
+    def test_checks_fail_wake_increments_rounds_and_live_worker_blocks_early_redesign(self):
         with tempfile.TemporaryDirectory() as root:
-            _starts, sent, _n, _bits, _st = run_scan(root, prs=[pr], workers=[builder()])
-            self.assertEqual(sent, [])
+            state = {'issue_scan_backlog_sweep_at': 1}
+            run_scan(root, prs=[checks_fail_pr(head=HEAD)], workers=[builder()], state=state)
+            self.assertEqual(state['issue_scan_rework_rounds'][REPO]['9'], 1)
+            run_scan(root, prs=[checks_fail_pr(head=HEAD_B)], workers=[builder()], state=state)
+            self.assertEqual(state['issue_scan_rework_rounds'][REPO]['9'], 2)
+            # With live builder still running at round 2, a third failing head waits instead of escalating.
+            head_c = 'e' * 40
+            edits = []
+            _s, sent3, _n3, bits3, state = run_scan(
+                root, prs=[checks_fail_pr(head=head_c)], workers=[builder()], state=state, act_log=edits)
+            self.assertEqual(sent3, [])
+            self.assertEqual(edits, [])
+            self.assertIn('rework_live=9', bits3)
+            self.assertFalse(state.get('issue_scan_rework_escalated', {}).get(REPO, {}).get('9'))
+            # Once that builder settles, the round cap escalates to needs-redesign.
+            _s4, _sent4, _n4, bits4, state = run_scan(
+                root, prs=[checks_fail_pr(head=head_c)], workers=[], state=state, act_log=edits)
+            self.assertIn('rework_cap=9', bits4)
 
     def test_body_gate_blocks_verifier_prefers_dispatch_send_for_reopenable_builder(self):
         pr = {'number': 7, 'headRefName': 'mingster/b7', 'body': 'Builder: agent=claude model=sonnet\nno check'}
