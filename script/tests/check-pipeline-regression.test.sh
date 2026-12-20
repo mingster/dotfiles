@@ -13,6 +13,7 @@ bad() { echo "FAIL: $1" >&2; fail=1; }
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+export FLEET_WATCH_LOG_PATH="$tmp/fleet-watch.log"
 
 # 1. --help exits 0 and prints usage.
 if ! out=$(bash "$runner" --help 2>&1); then

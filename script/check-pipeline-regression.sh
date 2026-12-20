@@ -37,6 +37,7 @@ fail=0
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+export FLEET_WATCH_LOG_PATH="$tmp/fleet-watch.log"
 
 # Run all synthetic invariant checks in Python for speed, determinism, and zero network access.
 if ! python3 - "$target_root" "$tmp" <<'PY'
