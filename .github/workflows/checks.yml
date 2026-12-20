@@ -11,49 +11,41 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  script-tests:
+  script-tests-shard:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      # Same pool settings as script/checks-local.sh, with top slowest tests ordered heaviest first for balanced sharding.
+      SELECT_SCRIPT_TESTS_JOBS: 4
+      SELECT_SCRIPT_TESTS_SHARD: ${{ matrix.shard }}/4
+      SELECT_SCRIPT_TESTS_SERIAL: '*wrap-up-scheduled-cleanup.test.sh *test_rule_checks.py'
+      SELECT_SCRIPT_TESTS_FIRST: 'script/tests/worker-startup.test.sh script/tests/worker-startup-route-1.test.sh script/tests/fleet-toolchain-check.test.sh script/tests/ship.test.sh script/tests/elon-startup-coordinator.test.sh script/tests/worker-startup-route-2.test.sh script/wrap-up-guards.test.sh script/tests/wrap-up-fleet-release.test.sh script/wrap-up.test.sh script/tests/elon-startup-jobs.test.sh script/tests/wrap-up-after-merge.test.sh templates/agent-team/.claude/hooks/tests/test_guard_bash.py'
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.15.2'
-
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Run changed script tests
-        timeout-minutes: 30
+      - name: Detect changed files and test needs
+        id: detect
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_BEFORE_SHA: ${{ github.event.before }}
           GITHUB_SHA: ${{ github.sha }}
-          PROJECT_NAMES_PATTERN: ${{ secrets.PROJECT_NAMES_PATTERN }}
-          # Same pool settings as script/checks-local.sh. ubuntu-latest has 4 cores, and the tests mostly wait on forks.
-          SELECT_SCRIPT_TESTS_JOBS: 4
-          SELECT_SCRIPT_TESTS_SERIAL: '*wrap-up-scheduled-cleanup.test.sh *test_rule_checks.py'
-          SELECT_SCRIPT_TESTS_FIRST: 'templates/agent-team/.claude/hooks/tests/test_guard_bash.py script/wrap-up.test.sh script/wrap-up-guards.test.sh script/tests/ship.test.sh script/tests/worker-startup-route-*.test.sh script/tests/wrap-up-fleet-release.test.sh script/tests/wrap-up-after-merge.test.sh'
         run: |
           set -euo pipefail
-          # Secret is empty on forks or until set: no file, so the guard test skips.
-          if [ -n "${PROJECT_NAMES_PATTERN:-}" ]; then
-            NO_PROJECT_NAMES_FILE=$(mktemp)
-            trap 'rm -f "$NO_PROJECT_NAMES_FILE"' EXIT
-            printf '%s\n' "$PROJECT_NAMES_PATTERN" >"$NO_PROJECT_NAMES_FILE"
-            export NO_PROJECT_NAMES_FILE
-          fi
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             mapfile -t changed < <(git diff --diff-filter=d --name-only "$GITHUB_SHA^1" "$GITHUB_SHA")
+            mapfile -t changed_all < <(git diff --name-only "$GITHUB_SHA^1" "$GITHUB_SHA")
           else
             if [ -z "${GITHUB_BEFORE_SHA:-}" ] || [ "$GITHUB_BEFORE_SHA" = '0000000000000000000000000000000000000000' ]; then
               changed=()
             else
               mapfile -t changed < <(git diff --diff-filter=d --name-only "$GITHUB_BEFORE_SHA" "$GITHUB_SHA")
             fi
+            changed_all=(${changed[@]+"${changed[@]}"})
           fi
           # The hook tests (about 5 minutes one by one) run on a push to main, or when a hook, brief-lint.sh, this workflow or
           # the hook selector changed. A script-only pull request skips them, the same rule as script/checks-local.sh.
@@ -62,11 +54,6 @@ jobs:
           run_hook_tests=false
           [ "$GITHUB_EVENT_NAME" = pull_request ] || run_hook_tests=true
           # Deleted files count here: removing a hook can break its tests.
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            mapfile -t changed_all < <(git diff --name-only "$GITHUB_SHA^1" "$GITHUB_SHA")
-          else
-            changed_all=(${changed[@]+"${changed[@]}"})
-          fi
           for f in ${changed_all[@]+"${changed_all[@]}"}; do
             case "$f" in
               # The hook tests also read template settings, roles and docs, and source these two libs.
@@ -79,7 +66,80 @@ jobs:
           else
             echo "Hook tests skipped: no hook, brief-lint.sh or workflow change in this pull request"
           fi
+          list_out=$(bash script/select-changed-script-tests.sh --list-only "${changed[@]+"${changed[@]}"}")
+          printf '%s\n' "$list_out"
+          count=$(printf '%s\n' "$list_out" | awk '/^Script tests: [0-9]+$/ {print $3}' | tail -n 1)
+          has_tests=false
+          needs_bun=false
+          if [ "${count:-0}" -gt 0 ]; then
+            has_tests=true
+            for f in ${changed[@]+"${changed[@]}"}; do
+              case "$f" in
+                *.ts|*bun*|*team-audit*|*prepend-recent-change*) needs_bun=true ;;
+              esac
+            done
+            if [ "$needs_bun" = false ]; then
+              if printf '%s\n' "$list_out" | grep -Eq '^Selected: .*(bun|team-audit|prepend-recent-change|\.ts$)'; then
+                needs_bun=true
+              fi
+            fi
+          fi
+          {
+            echo "run_hook_tests=$run_hook_tests"
+            echo "has_tests=$has_tests"
+            echo "needs_bun=$needs_bun"
+          } >>"$GITHUB_OUTPUT"
+          : >"$RUNNER_TEMP/changed.list"
+          if [ "${#changed[@]}" -gt 0 ]; then
+            printf '%s\n' "${changed[@]}" >"$RUNNER_TEMP/changed.list"
+          fi
+
+      - name: Set up Python
+        if: steps.detect.outputs.has_tests == 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.15.2'
+
+      - name: Set up Bun
+        if: steps.detect.outputs.needs_bun == 'true'
+        uses: oven-sh/setup-bun@v2
+
+      - name: Run changed script tests
+        if: steps.detect.outputs.has_tests == 'true'
+        timeout-minutes: 30
+        env:
+          PROJECT_NAMES_PATTERN: ${{ secrets.PROJECT_NAMES_PATTERN }}
+          RUN_HOOK_TESTS: ${{ steps.detect.outputs.run_hook_tests }}
+        run: |
+          set -euo pipefail
+          # Secret is empty on forks or until set: no file, so the guard test skips.
+          if [ -n "${PROJECT_NAMES_PATTERN:-}" ]; then
+            NO_PROJECT_NAMES_FILE=$(mktemp)
+            trap 'rm -f "$NO_PROJECT_NAMES_FILE"' EXIT
+            printf '%s\n' "$PROJECT_NAMES_PATTERN" >"$NO_PROJECT_NAMES_FILE"
+            export NO_PROJECT_NAMES_FILE
+          fi
+          mapfile -t changed <"$RUNNER_TEMP/changed.list"
+          if [ "$RUN_HOOK_TESTS" = true ]; then
+            export SELECT_SCRIPT_TESTS_EXTRA='templates/agent-team/.claude/hooks/tests/test_*.py'
+          fi
           bash script/select-changed-script-tests.sh "${changed[@]+"${changed[@]}"}"
+
+  script-tests:
+    runs-on: ubuntu-latest
+    needs: [script-tests-shard]
+    if: always()
+    steps:
+      - name: Check shard results
+        env:
+          SHARD_RESULT: ${{ needs.script-tests-shard.result }}
+        run: |
+          set -euo pipefail
+          echo "script-tests-shard result: $SHARD_RESULT"
+          if [ "$SHARD_RESULT" != "success" ]; then
+            echo "ERROR: one or more script-tests shards did not succeed ($SHARD_RESULT)" >&2
+            exit 1
+          fi
 
   shellcheck:
     runs-on: ubuntu-latest
@@ -88,8 +148,13 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install ShellCheck
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+      - name: Install ShellCheck if missing
+        run: |
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck --version | head -n 2
+          else
+            sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          fi
 
       - name: Run ShellCheck
         run: bash script/shellcheck-dotfiles.sh

@@ -619,19 +619,37 @@ case31_pool_overlaps_tests
 
 # #2361: the Checks workflow uses the job pool and runs the hook suite only when a hook or its inputs changed.
 case32_workflow_pool_and_hook_gate() {
-  local wf=$root/.github/workflows/checks.yml local_first local_serial
+  local wf=$root/.github/workflows/checks.yml local_first local_serial wf_first entry
   grep -Eq '^ +SELECT_SCRIPT_TESTS_JOBS: [2-9]' "$wf" || fail "case32 workflow must set SELECT_SCRIPT_TESTS_JOBS to 2 or more"
   local_first=$(sed -n "s/^export SELECT_SCRIPT_TESTS_FIRST=\${SELECT_SCRIPT_TESTS_FIRST:-'\(.*\)'}$/\1/p" "$root/script/checks-local.sh")
   local_serial=$(sed -n "s/^export SELECT_SCRIPT_TESTS_SERIAL=\${SELECT_SCRIPT_TESTS_SERIAL:-'\(.*\)'}$/\1/p" "$root/script/checks-local.sh")
   [ -n "$local_first" ] && [ -n "$local_serial" ] || fail "case32 cannot read the pool settings from checks-local.sh"
-  grep -Fq "SELECT_SCRIPT_TESTS_FIRST: '$local_first'" "$wf" || fail "case32 workflow FIRST must match checks-local.sh"
+  wf_first=$(sed -n "s/^ *SELECT_SCRIPT_TESTS_FIRST: '\(.*\)'$/\1/p" "$wf" | head -n 1)
+  [ -n "$wf_first" ] || fail "case32 cannot read SELECT_SCRIPT_TESTS_FIRST from checks.yml"
+  for entry in $local_first; do
+    if [ "$entry" = 'script/tests/worker-startup-route-*.test.sh' ]; then
+      case " $wf_first " in
+        *' script/tests/worker-startup-route-1.test.sh '*|*' script/tests/worker-startup-route-*.test.sh '*) ;;
+        *) fail "case32 workflow FIRST missing route-1 entry from checks-local.sh" ;;
+      esac
+      case " $wf_first " in
+        *' script/tests/worker-startup-route-2.test.sh '*|*' script/tests/worker-startup-route-*.test.sh '*) ;;
+        *) fail "case32 workflow FIRST missing route-2 entry from checks-local.sh" ;;
+      esac
+    else
+      case " $wf_first " in
+        *" $entry "*) ;;
+        *) fail "case32 workflow FIRST missing $entry from checks-local.sh" ;;
+      esac
+    fi
+  done
   grep -Fq "SELECT_SCRIPT_TESTS_SERIAL: '$local_serial'" "$wf" || fail "case32 workflow SERIAL must match checks-local.sh"
   grep -Fq 'script/lib/worker-role.sh|templates/agent-team/*' "$wf" || fail "case32 workflow must also run the hook suite for template and shared lib changes"
   grep -Fq 'hooks_changed' "$wf" || fail "case32 workflow must gate the hook suite on hooks_changed"
   # #2370: the hook tests join the pool through SELECT_SCRIPT_TESTS_EXTRA, set before the selector runs.
   local extra_line select_line
-  extra_line=$(grep -n "export SELECT_SCRIPT_TESTS_EXTRA='templates/agent-team/.claude/hooks/tests/test_\*.py'" "$wf" | cut -d: -f1)
-  select_line=$(grep -n 'bash script/select-changed-script-tests.sh' "$wf" | cut -d: -f1)
+  extra_line=$(grep -n "export SELECT_SCRIPT_TESTS_EXTRA='templates/agent-team/.claude/hooks/tests/test_\*.py'" "$wf" | head -n 1 | cut -d: -f1)
+  select_line=$(grep -n 'bash script/select-changed-script-tests.sh' "$wf" | head -n 1 | cut -d: -f1)
   [ -n "$extra_line" ] && [ -n "$select_line" ] && [ "$extra_line" -lt "$select_line" ] \
     || fail "case32 workflow must set the hook tests before it runs the selector"
   grep -Fq 'unittest discover' "$wf" && fail "case32 workflow must not run the hook suite outside the pool"
@@ -744,3 +762,79 @@ case37_serial_list_runs_before_pool() {
 }
 
 case37_serial_list_runs_before_pool
+
+# #2757: script/review-prompt.txt and .agents/head-checks.conf map explicitly instead of falling back to the full suite.
+case38_explicit_mappings_no_fallback() {
+  local out count
+  out=$(list_selector_output script/review-prompt.txt)
+  grep -Fq 'Fallback:' <<<"$out" && fail "case38 review-prompt.txt must not fall back to the full suite: $out"
+  grep -Fxq 'Selected: script/tests/pr-review.test.sh' <<<"$out" \
+    || fail "case38 review-prompt.txt must select pr-review.test.sh: $out"
+  count=$(script_tests_count_from_output <<<"$out")
+  [ "${count:-0}" -lt 20 ] || fail "case38 review-prompt.txt suite too wide (${count:-0})"
+
+  out=$(list_selector_output .agents/head-checks.conf)
+  grep -Fq 'Fallback:' <<<"$out" && fail "case38 head-checks.conf must not fall back to the full suite: $out"
+  grep -Fxq 'Selected: script/tests/head-checks.test.sh' <<<"$out" \
+    || fail "case38 head-checks.conf must select head-checks.test.sh: $out"
+  count=$(script_tests_count_from_output <<<"$out")
+  [ "${count:-0}" -lt 30 ] || fail "case38 head-checks.conf suite too wide (${count:-0})"
+  ok "case38 review-prompt.txt and .agents/head-checks.conf use explicit mappings"
+}
+
+case38_explicit_mappings_no_fallback
+
+# #2757: SELECT_SCRIPT_TESTS_SHARD=i/N orders heaviest first then round-robins, and skips shards 2..N when total <= 8.
+case39_sharding_round_robin_and_small_suite() {
+  local fixture=$tmp/case39 s out total=0 seen="" t rc
+  mkdir -p "$fixture/script/tests"
+  # Small suite (8 tests): shard 1 runs all 8, shards 2..4 run 0 and exit 0.
+  local -a args=()
+  for n in 01 02 03 04 05 06 07 08; do
+    printf '#!/usr/bin/env bash\necho ok-%s\n' "$n" >"$fixture/script/tests/t$n.test.sh"
+    args+=("script/tests/t$n.test.sh")
+  done
+  out=$(SELECT_SCRIPT_TESTS_ROOT="$fixture" SELECT_SCRIPT_TESTS_SKIP=/dev/null SELECT_SCRIPT_TESTS_SHARD=1/4 \
+    bash "$root/script/select-changed-script-tests.sh" --list-only "${args[@]}" 2>&1)
+  [ "$(script_tests_count_from_output <<<"$out")" -eq 8 ] || fail "case39 small suite shard 1 must run all 8: $out"
+  for s in 2 3 4; do
+    out=$(SELECT_SCRIPT_TESTS_ROOT="$fixture" SELECT_SCRIPT_TESTS_SKIP=/dev/null SELECT_SCRIPT_TESTS_SHARD="$s/4" \
+      bash "$root/script/select-changed-script-tests.sh" "${args[@]}" 2>&1)
+    [ "$(script_tests_count_from_output <<<"$out")" -eq 0 ] || fail "case39 small suite shard $s must run 0: $out"
+  done
+
+  # Larger suite (12 tests) with 4 heavy tests: each shard gets exactly 1 heavy test and 3 tests total, disjoint union.
+  for n in 09 10 11 12; do
+    printf '#!/usr/bin/env bash\necho ok-%s\n' "$n" >"$fixture/script/tests/t$n.test.sh"
+    args+=("script/tests/t$n.test.sh")
+  done
+  local first='script/tests/t12.test.sh script/tests/t11.test.sh script/tests/t10.test.sh script/tests/t09.test.sh'
+  for s in 1 2 3 4; do
+    out=$(SELECT_SCRIPT_TESTS_ROOT="$fixture" SELECT_SCRIPT_TESTS_SKIP=/dev/null \
+      SELECT_SCRIPT_TESTS_FIRST="$first" SELECT_SCRIPT_TESTS_SHARD="$s/4" \
+      bash "$root/script/select-changed-script-tests.sh" --list-only "${args[@]}" 2>&1)
+    local heavy=$((13 - s))
+    printf -v heavy_pad '%02d' "$heavy"
+    grep -Fxq "Selected: script/tests/t${heavy_pad}.test.sh" <<<"$out" \
+      || fail "case39 shard $s must receive heavy test t${heavy_pad}.test.sh: $out"
+    local c
+    c=$(script_tests_count_from_output <<<"$out")
+    [ "$c" -eq 3 ] || fail "case39 shard $s want 3 tests got $c: $out"
+    total=$((total + c))
+    while IFS= read -r t; do
+      [ -n "$t" ] || continue
+      seen+="$t"$'\n'
+    done < <(sed -n 's/^Selected: //p' <<<"$out")
+  done
+  [ "$total" -eq 12 ] || fail "case39 shards must cover 12 tests total got $total"
+  [ "$(printf '%s' "$seen" | sort -u | grep -c .)" -eq 12 ] || fail "case39 shards must be pairwise disjoint: $seen"
+
+  # Invalid shard format exits 2.
+  rc=0
+  SELECT_SCRIPT_TESTS_ROOT="$fixture" SELECT_SCRIPT_TESTS_SKIP=/dev/null SELECT_SCRIPT_TESTS_SHARD=5/4 \
+    bash "$root/script/select-changed-script-tests.sh" --list-only "${args[@]}" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || fail "case39 invalid shard 5/4 want exit 2 got $rc"
+  ok "case39 sharding round-robins heaviest first and skips shards 2..N for <= 8 tests"
+}
+
+case39_sharding_round_robin_and_small_suite
