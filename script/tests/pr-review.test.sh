@@ -22,6 +22,25 @@ case "$1" in
       view)
         case "$*" in
           *comments*) [ -f "$FAKE/issue-comments.json" ] && cat "$FAKE/issue-comments.json" || echo "[]" ;;
+          *"--json headRefOid,headRefName,state,title,body,labels,closingIssuesReferences,commits"*)
+            if [ -f "$FAKE/pr-body" ]; then
+              body_val=$(cat "$FAKE/pr-body")
+            else
+              body_val=$(printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=sonnet\n')
+            fi
+            labels_val='[]'
+            [ "${FAKE_LABEL_STRONG:-}" = 1 ] && labels_val=$(jq -c '. + [{name:"review-strong"}]' <<<"$labels_val")
+            [ "${FAKE_LABEL_STRONG:-}" = L ] && labels_val=$(jq -c '. + [{name:"size:L"}]' <<<"$labels_val")
+            [ "${FAKE_LABEL_REDESIGN:-}" = 1 ] && labels_val=$(jq -c '. + [{name:"needs-redesign"}]' <<<"$labels_val")
+            jq -nc \
+              --arg oid "$FAKE_HEAD" \
+              --arg ref "${FAKE_HEAD_REF:-feat-x}" \
+              --arg state "${FAKE_PR_STATE:-OPEN}" \
+              --arg title "${FAKE_PR_TITLE:-t}" \
+              --arg body "$body_val" \
+              --argjson labels "$labels_val" \
+              '{headRefOid:$oid,headRefName:$ref,state:$state,title:$title,body:$body,labels:$labels,closingIssuesReferences:[{number:41}],commits:[]}'
+            ;;
           *closingIssuesReferences*) echo 41 ;;
           *"--json title,body"*) if [ -f "$FAKE/pr-body" ]; then jq -Rs '{title: "t", body: .}' "$FAKE/pr-body"; else echo "{}"; fi ;;
           *"--json title"*) echo "${FAKE_PR_TITLE:-t}" ;;
@@ -90,7 +109,9 @@ case "$1" in
         *) printf 'diff --git a/web/src/a.ts b/web/src/a.ts\nINCR-DIFF-MARK\n' ;;
       esac
     elif [[ "$*" == *"/pulls/"*"/files"* ]]; then
+      [ -f "$FAKE/files" ] && cat "$FAKE/files"
       [ -f "$FAKE/files-api-lines" ] && cat "$FAKE/files-api-lines"
+      true
     else
       tar -czf - -T /dev/null
     fi
