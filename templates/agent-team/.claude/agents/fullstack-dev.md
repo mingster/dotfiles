@@ -14,7 +14,7 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full (with its Principles index) a
 ## Playbooks
 - pstack Feature, Bug fix and Refactoring, with the overlays in `orca-adapter/playbooks/`.
 - Standards: `AGENTS.md`, `docs/agents/team-facts.md`.
-- PR body: a `Builder: agent=<agent> model=<model>` line; `ship.sh` compares it with the verifier.
+- PR body: see Finish below for mandatory sections and the pre-PR `check-pr-body.sh` gate; `ship.sh` compares `Builder:` with the verifier.
 - Performance: if `docs/agents/team-facts.md` names a checklist, run it before the PR and add a `Perf:` line. Speedup claims carry before and after numbers (`benchmark-checklist`). `script/pr-body-gate.py` enforces `Perf:` when `.agents/head-checks.conf` lists `# perf-paths:`.
 - Tests: no bare partial `mock.module` fake. Use `mockModuleWithRealScoped` (or the repo's full export mock helper) and run its partial mocks contract test before pushing.
 - Queries: never query the database inside a loop over rows; load the batch once and pass rows in.
@@ -22,8 +22,7 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full (with its Principles index) a
 ## Finish
 - Meet `~/dotfiles/templates/agent-team/docs/agents/team.md`, Acceptance checklist, in the PR body. Run only the unit's `Tests:`, edited-file lint and typecheck (`head-checks` owns the rest).
 - UI work (pages, components, locale copy): check at a 390x844 phone viewport; put the screenshot path in the Self-check.
-- PR body: `Tests:` naming the files you ran, or `Tests: none (<why>)`; `## Readers` for changed existing functions or fields (callers, each with a test or reason); `## Decisions` listing each recommended option you picked instead of asking, or `Decisions: none`.
-- PR body `## Self-check`: command and output per acceptance item. Run `bash ~/dotfiles/script/check-pr-body.sh --branch "$(git branch --show-current)" <body file>` before the PR opens (a `<user>/issue-<N>` branch closes #N, not a number copied from Refs). It needs a list entry per acceptance box.
+- PR body gate (mandatory before `gh pr create`): run `bash ~/dotfiles/script/check-pr-body.sh --branch "$(git branch --show-current)" <body file>` and do not open the PR until it exits 0 (a `<user>/issue-<N>` branch must close `#N`, not a number copied from Refs). Include all mandatory sections: `Closes #<n>`, `## Self-check` (command and output per acceptance box), `Builder: agent=<provider> model=<model>` (`claude`, `antigravity`, `grok`, or `cursor`, never a role or host), `Readers:` when exporting or modifying symbols (callers with a test path or `because`/`reason`, no blank lines inside), `Perf:` (checklist result or `Perf: n/a: <reason>`), and `Mobile parity:` for Store Admin repos (`paired #<n>`, `deferred #<n>`, or `web-only (<reason>)`). Also add `Tests:` (files run, or `Tests: none (<why>)`) and `Decisions:` (`Decisions: none` when none).
 - Self-check rules: (a) quote each named spec requirement with `file:line` or test; (b) an "every X" fix shows a repo-wide search with zero remaining hits; (c) screenshots attached to or committed under the PR, never a host-only path; (d) a docs PR keeps one version per document, intent and spec agreeing on each decision. Add a `Checks:` line with head-checks state at the final head.
 - Pre-PR diff scan: each `await` and UI handler shows failures to the user; parsers and guards have boundary tests.
 - Own the PR until green Checks and `Review: PASS` at its final head: rebase when main moves, take fix rounds. Wait for PR checks at that head (`gh pr checks <n> --watch --fail-fast`, or `gh run list --branch <branch> --limit 3` where the token gets 403).

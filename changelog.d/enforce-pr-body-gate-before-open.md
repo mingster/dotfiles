@@ -1,0 +1,1 @@
+- Enforce `bash ~/dotfiles/script/check-pr-body.sh` before `gh pr create` in `fullstack-dev.md`, `qa-sdet.md`, and `docs/agents/team-reference.md`, listing mandatory PR body sections (`Closes #<n>`, `## Self-check`, `Builder: agent=<provider> model=<model>`, `Readers:`, `Perf:`, and `Mobile parity:` for Store Admin repos) (Refs #2734).
