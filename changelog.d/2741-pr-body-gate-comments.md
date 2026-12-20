@@ -1,0 +1,1 @@
+- Auto-detect the checked-out branch in `script/check-pr-body.sh` when `--branch` is omitted, expand its refusal hint, and post one deduplicated `PR body gate: FAIL head=<sha>` comment in `script/pr-review.sh` when `pr-body-gate` or `check-pr-body-issues` refuses a PR body (Closes #2741).

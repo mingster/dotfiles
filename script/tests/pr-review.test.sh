@@ -24,6 +24,7 @@ case "$1" in
           *comments*) [ -f "$FAKE/issue-comments.json" ] && cat "$FAKE/issue-comments.json" || echo "[]" ;;
           *closingIssuesReferences*) echo 41 ;;
           *"--json title,body"*) if [ -f "$FAKE/pr-body" ]; then jq -Rs '{title: "t", body: .}' "$FAKE/pr-body"; else echo "{}"; fi ;;
+          *"--json title"*) echo "${FAKE_PR_TITLE:-t}" ;;
           *"--json body"*)
             if [ -f "$FAKE/pr-body" ]; then cat "$FAKE/pr-body"; else
               printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=claude model=sonnet\n'
@@ -334,29 +335,66 @@ HEAD_NOW=bbbb run
 sed -i.bak '2i\
 [ -z "${FAKE_GH_DOWN:-}" ] || exit 1
 ' "$tmp/gh"
-# #1480: a PR body that fails pr-body-gate stops the review before any agent runs
+# #1480 / #2741: a PR body that fails pr-body-gate stops the review before any agent runs and posts one deduplicated comment per head SHA.
 printf '## Summary\nNo self-check here.\n' > "$tmp/pr-body"
-if run; then fail "a body without ## Self-check must fail the review run"; fi
-[ ! -e "$tmp/posted" ] || fail "a failing body posts no review"
+if run >"$tmp/selfcheck.out" 2>&1; then fail "a body without ## Self-check must fail the review run"; fi
 [ ! -e "$tmp/claude-args" ] || fail "a failing body runs no review agent"
+[ -e "$tmp/posted" ] || fail "a failing body posts a PR body gate failure comment"
+! grep -qE '^(Review|Verdict): ' "$tmp/posted" || fail "a failing body posts no Review or Verdict comment"
+grep -qxF "PR body gate: FAIL head=$sha" <(head -n 1 "$tmp/posted") || fail "body-gate comment keys line 1 by head SHA: $(head -n 1 "$tmp/posted")"
+grep -qF "## Self-check" "$tmp/posted" || fail "body-gate comment names the missing ## Self-check section"
+grep -qF "PR body fails pr-body-gate:" "$tmp/selfcheck.out" || fail "failing body prints an actionable stderr message"
+# #2741: deduplication on the same head SHA (case-insensitive, ignoring trailing CR) posts no second comment.
+upper_sha=$(printf '%s' "$sha" | tr '[:lower:]' '[:upper:]')
+issue_comments_set "$(printf 'PR body gate: FAIL head=%s\r\nPR body fails pr-body-gate: earlier' "$upper_sha")"
+if run >"$tmp/selfcheck-dup.out" 2>&1; then fail "a duplicate body-gate failure must still exit non-zero"; fi
+[ ! -e "$tmp/posted" ] || fail "a second failure on the same head SHA posts no duplicate comment"
+[ ! -e "$tmp/claude-args" ] || fail "a duplicate body-gate failure runs no review agent"
+grep -qF "PR body fails pr-body-gate:" "$tmp/selfcheck-dup.out" || fail "deduplicated failure still emits the actionable stderr message"
+# #2741: a new head SHA with a still-failing body posts a fresh comment keyed by the new head SHA.
+new_sha=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+if PR_HEAD=$new_sha run >"$tmp/selfcheck-new.out" 2>&1; then fail "a new head with a failing body must exit non-zero"; fi
+[ -e "$tmp/posted" ] || fail "a new head SHA with a failing body posts a new comment"
+grep -qxF "PR body gate: FAIL head=$new_sha" <(head -n 1 "$tmp/posted") || fail "new head comment uses the new head SHA"
+issue_comments_set
 rm -f "$tmp/pr-body"
 
-# #1882: the PR diff goes to pr-body-gate, so a diff that changes a shared function needs a Readers: section
+# #1882 / #2741: the PR diff goes to pr-body-gate, so a diff that changes a shared function needs a Readers: section
 printf 'diff --git a/lib/shared.py b/lib/shared.py\n--- a/lib/shared.py\n+++ b/lib/shared.py\n@@ -1,2 +1,2 @@ def shared(x):\n-    return x\n+    return x + 1\n' > "$tmp/diff-patch"
 if run >"$tmp/readers.out" 2>&1; then fail "a shared function change without Readers: must fail the review run"; fi
 grep -qF "Readers:" "$tmp/readers.out" || fail "the Readers: refusal names the section"
-[ ! -e "$tmp/posted" ] && [ ! -e "$tmp/claude-args" ] || fail "a body without Readers: runs no review agent and posts nothing"
+[ ! -e "$tmp/claude-args" ] || fail "a body without Readers: runs no review agent"
+[ -e "$tmp/posted" ] && grep -qxF "PR body gate: FAIL head=$sha" <(head -n 1 "$tmp/posted") && grep -qF "Readers:" "$tmp/posted" \
+  || fail "a body without Readers: posts a body-gate comment naming Readers:"
+! grep -qE '^(Review|Verdict): ' "$tmp/posted" || fail "a body without Readers: posts no Review or Verdict comment"
 rm -f "$tmp/diff-patch"
 
-# #2106: a <user>/issue-<N> PR whose body closes another issue is refused at the gate, before any review agent runs.
+# #2106 / #2741: a <user>/issue-<N> PR whose body closes another issue is refused at the gate, before any review agent runs.
 printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #99\nBuilder: agent=claude model=sonnet\n' > "$tmp/pr-body"
 if FAKE_HEAD_REF=mingster/issue-41 run >"$tmp/branch-mismatch.out" 2>&1; then
   fail "a mingster/issue-41 PR that closes #99 must fail the review run"
 fi
 grep -qF 'branch mingster/issue-41 is for issue #41 but the body closes #99' "$tmp/branch-mismatch.out" \
   || fail "the branch refusal names the branch and both issue numbers"
-[ ! -e "$tmp/posted" ] && [ ! -e "$tmp/claude-args" ] || fail "a branch mismatch runs no review agent and posts nothing"
+[ ! -e "$tmp/claude-args" ] || fail "a branch mismatch runs no review agent"
+[ -e "$tmp/posted" ] && grep -qxF "PR body gate: FAIL head=$sha" <(head -n 1 "$tmp/posted") \
+  && grep -qF 'branch mingster/issue-41 is for issue #41 but the body closes #99' "$tmp/posted" \
+  || fail "a branch mismatch posts a body-gate comment naming the branch and both issues"
 rm -f "$tmp/pr-body"
+# #2741: a check-pr-body-issues.sh failure also posts a single deduplicated body-gate comment naming the missing title issue.
+if FAKE_PR_TITLE='fix: thing (#99)' run >"$tmp/title-miss.out" 2>&1; then
+  fail "a title naming #99 missing from the body must fail the review run"
+fi
+grep -qF '#99' "$tmp/title-miss.out" || fail "the title refusal names #99"
+[ ! -e "$tmp/claude-args" ] || fail "a title mismatch runs no review agent"
+[ -e "$tmp/posted" ] && grep -qxF "PR body gate: FAIL head=$sha" <(head -n 1 "$tmp/posted") && grep -qF '#99' "$tmp/posted" \
+  || fail "a title mismatch posts a body-gate comment naming #99"
+issue_comments_set "$(cat "$tmp/posted")"
+if FAKE_PR_TITLE='fix: thing (#99)' run >"$tmp/title-miss-dup.out" 2>&1; then
+  fail "a repeated title mismatch must still exit non-zero"
+fi
+[ ! -e "$tmp/posted" ] || fail "a repeated title mismatch on the same head SHA posts no duplicate comment"
+issue_comments_set
 # A matching Closes #41 passes the branch check, and a non-issue branch is not checked against the number.
 issue_comments_set
 printf 'Review: PASS\nok\n' > "$tmp/answer"
