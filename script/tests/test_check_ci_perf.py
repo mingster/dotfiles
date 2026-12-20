@@ -423,15 +423,158 @@ class TestCheckCiPerf(unittest.TestCase):
 
     def test_discover_repos_from_config(self):
         with tempfile.TemporaryDirectory() as tmp:
+            # Create a real local git checkout with a GitHub origin remote.
+            repo_dir = pathlib.Path(tmp) / "my-checkout"
+            repo_dir.mkdir()
+            subprocess.run(["git", "-C", str(repo_dir), "init", "-q"], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "remote", "add", "origin", "git@github.com:org/from-origin.git"],
+                check=True,
+            )
+
+            # Top-level dict + git URL + local checkout path.
             cfg = pathlib.Path(tmp) / "cfg.json"
             cfg.write_text(json.dumps({
-                "repo_roots": {
-                    "mingster/dotfiles": "/tmp/dotfiles",
-                    "local": "git@github.com:org/tool.git",
-                }
+                "repo_roots": [
+                    str(repo_dir),
+                    "git@github.com:org/tool.git",
+                    {"mingster/dotfiles": "/tmp/dotfiles"},
+                ]
             }), encoding="utf-8")
-            repos = self.mod.discover_repos_from_config(str(cfg))
-            self.assertEqual(repos, ["mingster/dotfiles", "org/tool"])
+            self.assertEqual(
+                self.mod.discover_repos_from_config(str(cfg)),
+                ["org/from-origin", "org/tool", "mingster/dotfiles"],
+            )
+
+            # Nested fleet-watch config (matching script/fleet-watch.config.example.json).
+            nested = pathlib.Path(tmp) / "nested.json"
+            nested.write_text(json.dumps({
+                "issue_scan": {
+                    "repo_roots": {"owner/app": str(repo_dir)},
+                    "repos": ["owner/extra"],
+                },
+                "babysit": {
+                    "repo_roots": [str(repo_dir)],
+                },
+                "pr_watch": {
+                    "repos": ["owner/pr-only"],
+                },
+            }), encoding="utf-8")
+            self.assertEqual(
+                self.mod.discover_repos_from_config(str(nested)),
+                ["owner/app", "org/from-origin", "owner/extra", "owner/pr-only"],
+            )
+
+            # Empty --config must exit 2 instead of silently falling back to mingster/dotfiles.
+            empty_cfg = pathlib.Path(tmp) / "empty.json"
+            empty_cfg.write_text(json.dumps({"repo_roots": []}), encoding="utf-8")
+            rc, _, err = self._run_cli(["--check", "--config", str(empty_cfg)])
+            self.assertEqual(rc, 2)
+            self.assertIn("no repositories discovered from config", err)
+
+    def test_job_log_expired_returns_none_and_errors_exit_2(self):
+        def make_fake_gh(log_responses):
+            idx = {"n": 0}
+
+            def fake_run(args, **_kwargs):
+                ep = args[2]
+                if ep == "repos/org/repo/actions/workflows/checks.yml/runs?per_page=50":
+                    return subprocess.CompletedProcess(args, 0, stdout=json.dumps({
+                        "workflow_runs": [{
+                            "id": 91,
+                            "name": "Checks",
+                            "event": "pull_request",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "created_at": _ts(1, self.now),
+                            "run_started_at": _ts(1, self.now),
+                            "updated_at": _ts(0.9, self.now),
+                        }]
+                    }), stderr="")
+                if ep == "repos/org/repo/actions/runs/91/jobs?per_page=100":
+                    return subprocess.CompletedProcess(args, 0, stdout=json.dumps({
+                        "jobs": [{
+                            "id": 601,
+                            "name": "script-tests",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "started_at": _ts(1, self.now),
+                            "completed_at": _ts(0.9, self.now),
+                        }]
+                    }), stderr="")
+                if ep == "repos/org/repo/actions/jobs/601/logs":
+                    resp = log_responses[idx["n"]]
+                    idx["n"] += 1
+                    return resp
+                raise AssertionError(f"unexpected endpoint: {ep}")
+
+            return fake_run
+
+        # Genuine expired log errors (404 / 410) are skipped without failing.
+        for err_msg in ("gh: Not Found (HTTP 404)", "gh: Gone (HTTP 410)"):
+            with self.subTest(expired=err_msg):
+                fake = make_fake_gh([subprocess.CompletedProcess(["gh"], 1, stdout="", stderr=err_msg)])
+                with mock.patch.object(self.mod.subprocess, "run", side_effect=fake):
+                    rc, _, err = self._run_cli(["--check", "--repo", "org/repo"])
+                self.assertEqual(rc, 0, err)
+
+        # Non-expired API / auth / server / network failures must exit 2 with clear stderr.
+        for err_msg in (
+            "gh: Bad credentials (HTTP 401)",
+            "gh: API rate limit exceeded (HTTP 403)",
+            "gh: Internal Server Error (HTTP 500)",
+            "gh: Bad Gateway (HTTP 502)",
+            "gh: Service Unavailable (HTTP 503)",
+            "dial tcp: lookup api.github.com: no such host",
+        ):
+            with self.subTest(fatal=err_msg):
+                fake = make_fake_gh([subprocess.CompletedProcess(["gh"], 1, stdout="", stderr=err_msg)])
+                with mock.patch.object(self.mod.subprocess, "run", side_effect=fake):
+                    rc, _, err = self._run_cli(["--check", "--repo", "org/repo"])
+                self.assertEqual(rc, 2)
+                self.assertIn("check-ci-perf:", err)
+                self.assertIn(err_msg, err)
+
+        # Non-expired failure on retry without --allow-escape-sequences must also exit 2.
+        fake_retry = make_fake_gh([
+            subprocess.CompletedProcess(["gh"], 1, stdout="", stderr="unknown flag: --allow-escape-sequences"),
+            subprocess.CompletedProcess(["gh"], 1, stdout="", stderr="gh: Forbidden (HTTP 403)"),
+        ])
+        with mock.patch.object(self.mod.subprocess, "run", side_effect=fake_retry):
+            rc, _, err = self._run_cli(["--check", "--repo", "org/repo"])
+        self.assertEqual(rc, 2)
+        self.assertIn("HTTP 403", err)
+
+    def test_hardened_edge_cases(self):
+        # Malformed non-list jobs field -> exit 2 with clear stderr.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = self._write_snapshot(tmp, {"generated_at": _ts(0, self.now), "runs": [{"id": 1, "status": "completed", "conclusion": "success", "updated_at": _ts(1, self.now), "jobs": 123}]})
+            rc, _, err = self._run_cli(["--snapshot", bad])
+            self.assertEqual(rc, 2)
+            self.assertIn("non-list 'jobs' field", err)
+
+            # NaN threshold -> exit 2.
+            good = self._write_snapshot(tmp, {"runs": []})
+            rc, _, err = self._run_cli(["--snapshot", good, "--shellcheck-p95", "nan"])
+            self.assertEqual(rc, 2)
+            self.assertIn("finite number", err)
+
+        # Recovered-week test outlier -> WARN (matching duration and fallback SLOs).
+        runs = [
+            _make_run(i, now=self.now, hours_ago=float(i + 1), timed_lines=[f"Timed script/tests/rec.test.sh: {30 if i < 5 else 120}s, exit 0"])
+            for i in range(11)
+        ]
+        report = self.mod.evaluate_snapshot({"generated_at": _ts(0, self.now), "runs": runs})
+        self.assertTrue(report["ok"])
+        self.assertEqual(self._slo_by_id(report, "single_test_file_outlier")["status"], "WARN")
+
+        # Skipped script-tests job inside a completed run must not pollute samples.
+        skipped_run = _make_run(1, now=self.now, hours_ago=1.0, script_tests_s=5.0, fallback=False)
+        skipped_run["jobs"][1]["conclusion"] = "skipped"
+        skipped_run["jobs"][1]["timed_lines"] = ["Timed script/tests/skip.test.sh: 200s, exit 0"]
+        report2 = self.mod.evaluate_snapshot({"generated_at": _ts(0, self.now), "runs": [skipped_run]})
+        self.assertEqual(self._slo_by_id(report2, "script_tests_scoped_p95")["metrics"]["sample_7d"], 0)
+        self.assertEqual(self._slo_by_id(report2, "single_test_file_outlier")["metrics"]["observations_7d"], 0)
 
     def test_collect_snapshot_with_mock_gh_and_fallback_endpoint(self):
         calls: list[list[str]] = []

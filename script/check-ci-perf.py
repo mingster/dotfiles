@@ -24,6 +24,7 @@ import argparse
 import datetime as dt
 import json
 import math
+import os
 import pathlib
 import re
 import statistics
@@ -170,35 +171,91 @@ def _github_repo_from_url(url: str) -> str | None:
     return None
 
 
+def _github_repo_from_origin(path: str) -> str | None:
+    if not path or not os.path.isdir(path):
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", path, "config", "--get", "remote.origin.url"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return _github_repo_from_url(proc.stdout)
+
+
+def _iter_repo_root_entries(value: Any):
+    """Yield (explicit_repo_or_none, expanded_path_or_value) from dict, list, or string repo_roots."""
+    if isinstance(value, str) and value.strip():
+        yield None, os.path.expanduser(value.strip())
+    elif isinstance(value, list):
+        for item in value:
+            yield from _iter_repo_root_entries(item)
+    elif isinstance(value, dict):
+        repo_field = value.get("repo")
+        if isinstance(repo_field, str) and "/" in repo_field and not repo_field.startswith("/"):
+            yield repo_field.strip(), ""
+            return
+        for key, item in value.items():
+            key_repo = (
+                key.strip()
+                if isinstance(key, str) and "/" in key and not key.startswith("/") and len(key.strip().split("/")) == 2
+                else None
+            )
+            if isinstance(item, str) and item.strip():
+                yield key_repo, os.path.expanduser(item.strip())
+            elif key_repo:
+                yield key_repo, ""
+            else:
+                yield from _iter_repo_root_entries(item)
+
+
 def discover_repos_from_config(config_path: str) -> list[str]:
-    """Load repo_roots from a fleet-watch JSON config file."""
+    """Discover owner/name repos from fleet-watch config formats matching check-pipeline-sla.py."""
     data = load_json_object(config_path)
-    raw_roots = data.get("repo_roots")
     repos: list[str] = []
     seen: set[str] = set()
 
     def _add(repo: str | None) -> None:
-        if repo and "/" in repo and repo not in seen:
-            seen.add(repo)
-            repos.append(repo)
+        if repo and isinstance(repo, str):
+            clean = repo.strip()
+            parts = clean.split("/")
+            if len(parts) == 2 and all(parts) and not clean.startswith("/") and clean not in seen:
+                seen.add(clean)
+                repos.append(clean)
 
-    if isinstance(raw_roots, dict):
-        for key, value in raw_roots.items():
-            if isinstance(key, str) and "/" in key and not key.startswith("/"):
-                _add(key)
-            elif isinstance(value, str):
-                _add(_github_repo_from_url(value))
-    elif isinstance(raw_roots, list):
-        for entry in raw_roots:
-            if isinstance(entry, str):
-                if "/" in entry and not entry.startswith("/") and len(entry.split("/")) == 2:
+    def _add_root_value(val: Any) -> None:
+        for key_repo, path in _iter_repo_root_entries(val):
+            if key_repo:
+                _add(key_repo)
+                continue
+            if not path:
+                continue
+            from_url = _github_repo_from_url(path)
+            if from_url:
+                _add(from_url)
+            elif "/" in path and not path.startswith("/") and len(path.split("/")) == 2 and not os.path.isdir(path):
+                _add(path)
+            else:
+                _add(_github_repo_from_origin(path))
+
+    _add_root_value(data.get("repo_roots"))
+    for section in ("issue_scan", "babysit"):
+        block = data.get(section)
+        if isinstance(block, dict):
+            _add_root_value(block.get("repo_roots"))
+    for section in ("issue_scan", "pr_watch"):
+        block = data.get(section)
+        if isinstance(block, dict) and isinstance(block.get("repos"), list):
+            for entry in block["repos"]:
+                if isinstance(entry, str):
                     _add(entry)
-                else:
-                    _add(_github_repo_from_url(entry))
-            elif isinstance(entry, dict):
-                repo = entry.get("repo")
-                if isinstance(repo, str):
-                    _add(repo)
     return repos
 
 
@@ -307,6 +364,7 @@ def _run_gh(
             args,
             capture_output=True,
             text=True,
+            errors="replace",
             check=False,
             timeout=timeout,
         )
@@ -334,7 +392,7 @@ def _gh_api_json(endpoint: str, *, run: Callable[..., Any] | None = None) -> dic
 
 def _is_expired_log_error(text: str) -> bool:
     low = text.lower()
-    return "http 404" in low or "http 410" in low or "not found" in low or "gone" in low
+    return bool(re.search(r"\bhttp\s+(?:404|410)\b|\b404\s+not\s+found\b|\b410\s+gone\b", low))
 
 
 def _gh_api_job_log(repo: str, job_id: int, *, run: Callable[..., Any] | None = None) -> str | None:
@@ -345,11 +403,14 @@ def _gh_api_job_log(repo: str, job_id: int, *, run: Callable[..., Any] | None = 
         if "unknown flag" in err.lower() and "allow-escape-sequences" in err.lower():
             proc = _run_gh(["gh", "api", endpoint], run=run)
             if proc.returncode != 0:
-                return None
+                err = (proc.stderr or proc.stdout or "").strip()
+                if _is_expired_log_error(err):
+                    return None
+                raise CheckError(f"gh api {endpoint} failed (exit {proc.returncode}): {err}")
         elif _is_expired_log_error(err):
             return None
         else:
-            return None
+            raise CheckError(f"gh api {endpoint} failed (exit {proc.returncode}): {err}")
     return proc.stdout or ""
 
 
@@ -363,7 +424,6 @@ def collect_snapshot(
     run: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Fetch recent GitHub Actions runs and jobs for each repo via ``gh api``."""
-    now_dt = now or dt.datetime.now(dt.timezone.utc)
     collected_runs: list[dict[str, Any]] = []
 
     for repo in repos:
@@ -460,6 +520,7 @@ def collect_snapshot(
                 entry["timed_tests"] = run_timed
             collected_runs.append(entry)
 
+    now_dt = now or dt.datetime.now(dt.timezone.utc)
     return {
         "generated_at": format_ts(now_dt),
         "repos": list(repos),
@@ -726,7 +787,7 @@ def _eval_test_outlier_slo(
         }
         if len(vals_7d) >= min_sample and med_7d > max_s and p95_recent > max_s:
             confirmed_outliers.append(entry)
-        elif p95_recent > max_s:
+        elif p95_recent > max_s or (len(vals_7d) >= min_sample and med_7d > max_s):
             suppressed_spikes.append(entry)
 
     metrics = {
@@ -835,12 +896,20 @@ def evaluate_snapshot(
             if run_dur is not None:
                 checks_durations_7d.append(run_dur)
 
-        jobs = [j for j in (run.get("jobs") or []) if isinstance(j, dict)]
-        for job in jobs:
+        raw_jobs = run.get("jobs")
+        if raw_jobs is None:
+            raw_jobs = []
+        elif not isinstance(raw_jobs, list):
+            raise CheckError(f"run {run.get('id')!r} has non-list 'jobs' field")
+        completed_jobs: list[dict[str, Any]] = []
+        for job in raw_jobs:
+            if not isinstance(job, dict):
+                continue
             j_status = str(job.get("status") or "completed").lower()
             j_conclusion = str(job.get("conclusion") or "success").lower()
             if j_status != "completed" or j_conclusion in IGNORED_CONCLUSIONS:
                 continue
+            completed_jobs.append(job)
             j_name = str(job.get("name") or "")
             j_dur = _job_duration_s(job)
             if j_dur is not None:
@@ -849,7 +918,7 @@ def evaluate_snapshot(
                 elif HEAD_CHECKS_JOB_RE.match(j_name) and in_window:
                     head_checks_durations_7d.append(j_dur)
 
-        st_dur, st_fb = _script_tests_sample(run, jobs)
+        st_dur, st_fb = _script_tests_sample(run, completed_jobs)
         if st_dur is not None:
             if st_fb is True:
                 full_samples.append((ts, st_dur, {"run_id": run.get("id"), "repo": repo}))
@@ -860,10 +929,10 @@ def evaluate_snapshot(
         if event == "pull_request" and st_fb is not None:
             pr_fallback_samples.append((ts, st_fb, {"run_id": run.get("id"), "repo": repo}))
 
-        # Gather timed test lines from run and jobs (dedup per run+test+duration so
+        # Gather timed test lines from run and completed jobs (dedup per run+test+duration so
         # collect_snapshot storing both job and run entries never double-counts).
         seen_timed: set[tuple[str, float]] = set()
-        for source in [run, *jobs]:
+        for source in [run, *completed_jobs]:
             blob = _extract_text_blob(source)
             for item in _extract_timed_entries(source, blob):
                 key = (item["test"], round(item["duration_s"], 3))
@@ -1026,9 +1095,15 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise CheckError("--recent-count must be > 0")
     if args.min_duration_sample <= 0 or args.min_fallback_sample <= 0 or args.min_outlier_sample <= 0:
         raise CheckError("minimum sample flags must be > 0")
-    if args.shellcheck_p95 <= 0 or args.scoped_p95 <= 0 or args.full_suite_p95 <= 0 or args.test_outlier_max <= 0:
-        raise CheckError("duration threshold flags must be > 0")
-    if not (0.0 <= args.fallback_rate_max <= 1.0):
+    for flag_name, val in (
+        ("--shellcheck-p95", args.shellcheck_p95),
+        ("--scoped-p95", args.scoped_p95),
+        ("--full-suite-p95", args.full_suite_p95),
+        ("--test-outlier-max", args.test_outlier_max),
+    ):
+        if not math.isfinite(val) or val <= 0:
+            raise CheckError(f"{flag_name} must be a finite number > 0")
+    if not math.isfinite(args.fallback_rate_max) or not (0.0 <= args.fallback_rate_max <= 1.0):
         raise CheckError("--fallback-rate-max must be between 0.0 and 1.0")
 
 
@@ -1050,7 +1125,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             repos = list(args.repo)
             if args.config:
-                for repo in discover_repos_from_config(args.config):
+                cfg_repos = discover_repos_from_config(args.config)
+                if not cfg_repos and not repos:
+                    raise CheckError(f"no repositories discovered from config {args.config}")
+                for repo in cfg_repos:
                     if repo not in repos:
                         repos.append(repo)
             if not repos:
