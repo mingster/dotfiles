@@ -1,0 +1,1 @@
+- `usage-gate.py show` now displays a live `grok` row (verdict, running count, source, exhaustion reason and local reset time, and `grok_hosts` / malformed config status) instead of the legacy `cursor included` row, while keeping explicit `--provider cursor` working.
