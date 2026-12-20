@@ -213,10 +213,11 @@ run() {
   run_pr 7
 }
 run_pr() {
-  local pr_num=$1
+  local pr_num=$1 rc=0
   rm -f "$tmp/posted" "$tmp/calls" "$tmp/claude-args" "$tmp/status-calls" "$tmp/claude-invocations" "$tmp/gate-args" "$tmp/gate-log" "$tmp/claude-models"
-  rm -f "$tmp/seen-prior-fails" "$tmp/seen-incr" "$tmp/compare-calls"
+  rm -f "$tmp/seen-prior-fails" "$tmp/seen-incr" "$tmp/compare-calls" "$tmp/run-err"
   local pr_head=${PR_HEAD:-$sha}
+  # Capture stderr synchronously so callers reading $tmp/run-err or redirecting stderr never race an async tee (#2749).
   FAKE="$tmp" FAKE_HEAD=${FAKE_HEAD:-${HEAD_NOW:-$pr_head}} PATH="$tmp:$PATH" \
     GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-fake/o}" \
     REVIEW_USAGE_GATE="$tmp/review-usage-gate" \
@@ -226,11 +227,12 @@ run_pr() {
     FAKE_DUAL_DISAGREE="${FAKE_DUAL_DISAGREE:-}" \
     FAKE_PR_STATE="${FAKE_PR_STATE:-}" \
     FAKE_HEAD_REF="${FAKE_HEAD_REF:-}" \
-    bash "$root/script/pr-review.sh" "$pr_num" "$pr_head" >/dev/null 2> >(tee "$tmp/run-err" >&2)
+    bash "$root/script/pr-review.sh" "$pr_num" "$pr_head" >/dev/null 2>"$tmp/run-err" || rc=$?
+  cat "$tmp/run-err" >&2
+  return "$rc"
 }
 fail() { echo "FAIL: $1"; exit 1; }
-# run-err is written by a tee that can finish after a failed run returns: wait up to 2s for the line.
-err_has() { local i; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do grep -q -- "$1" "$tmp/run-err" && return 0; sleep 0.1; done; return 1; }
+err_has() { grep -q -- "$1" "$tmp/run-err"; }
 issue_comments_set
 echo web/src/a.ts > "$tmp/files"
 

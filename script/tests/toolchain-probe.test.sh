@@ -2,6 +2,8 @@
 # toolchain-probe.sh with a stub grok CLI (no network, no real Orca). A fast --version reads "ok", a stalled
 # one reads "unreadable" within TOOLCHAIN_PROBE_TIMEOUT_SEC, the probe goes on to the next tool, and no sleeper is left (#2565).
 here=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=lib/asdf-pin.sh
+. "$here/tests/lib/asdf-pin.sh"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
 # A temp HOME and stub ps, launchctl and kill, as in fleet-toolchain-check.test.sh, so the probe never reads the real Orca.

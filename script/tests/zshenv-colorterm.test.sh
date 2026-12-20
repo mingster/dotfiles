@@ -4,6 +4,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=lib/asdf-pin.sh
+. "$ROOT/script/tests/lib/asdf-pin.sh"
 ZSHENV="$ROOT/.zshenv"
 
 PASS=0
