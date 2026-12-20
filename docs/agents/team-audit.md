@@ -31,22 +31,22 @@ Base mode runs `sync`, `budget`, `wording`, `skills` (frontmatter, skill lock, o
 
 1. `pipeline-regression`: runs `script/check-pipeline-regression.sh --root "$DOTFILES"`.
 2. `agent-guide`: runs `script/check-agent-guide.sh` against `DOTFILES`, plus `--project` on projects that have `.claude/skills`.
-3. `pipeline-sla`: runs `script/check-pipeline-sla.py --check --json` (or `--snapshot "$TEAM_AUDIT_SLA_SNAPSHOT"`).
-4. `ci-perf`: runs `script/check-ci-perf.py --check --json` (or `--snapshot "$TEAM_AUDIT_CI_PERF_SNAPSHOT"`).
+3. `pipeline-sla`: runs `script/check-pipeline-sla.py --check --json` (or `--snapshot "$TEAM_AUDIT_SLA_SNAPSHOT"`), passing `--config` when discovered or provided and `--root <repo>=<path>` for each project root so the `backlog_floor` SLO stays active.
+4. `ci-perf`: runs `script/check-ci-perf.py --check --json` (or `--snapshot "$TEAM_AUDIT_CI_PERF_SNAPSHOT"`), preserving each finding's severity (for example `P2` for `single_test_file_outlier`).
 
-Set `TEAM_AUDIT_SKIP_LIVE_CHECKS=1` to skip live `pipeline-sla` and `ci-perf` calls when no offline snapshot env var is given.
+Set `TEAM_AUDIT_SKIP_LIVE_CHECKS=1` to skip live `pipeline-sla`, `ci-perf`, and `--auto-file` `tier0-audit` calls when no offline snapshot env var is given.
 
 ## Auto-file policy
 
 `--auto-file` applies the owner approved defaults (Decisions 1 and 4, 2026.12.20):
 
 1. Rate caps: at most 2 new `ready-for-agent` issues per 24h and 5 per 7d across all domains.
-2. Cooldown: 24h post close cooldown per regression fingerprint (checked against both local state and closed GitHub issues).
-3. Deduplication: skips filing when an open issue already exists for the fingerprint.
-4. Circuit breaker: 2-strike policy. The 3rd breach in 14 days stops `ready-for-agent` auto-filing for that fingerprint and escalates with `needs-elon` and `owner`. Strikes older than 14 days are pruned. Escalations do not consume the `ready-for-agent` rate caps.
+2. Cooldown: 24h post close cooldown per regression fingerprint (checked against both local state and closed GitHub issues for regular and escalation titles).
+3. Deduplication: skips filing when an open issue already exists for the fingerprint. Observation fingerprints use only the stable finding text (never date, count, or evidence).
+4. Circuit breaker: 2-strike policy. The 3rd breach in 14 days stops `ready-for-agent` auto-filing for that fingerprint and escalates with `needs-elon` and `owner`. Strikes older than 14 days are pruned, and `circuit_broken` resets once active strikes drop below the threshold. Escalations do not consume the `ready-for-agent` rate caps.
 5. Auto-file domains: CI speed (`ci-perf`), PR and review velocity and backlog floor (`pipeline-sla`), static checks (`pipeline-regression`, `agent-guide`, `sync`, `budget`, `wording`, `skills`, `labels`), `tier0-audit` FAIL rate over the 5 percent bar, and open observation log entries with count at least 2.
 6. Digest only and `needs-elon` domains (never auto-filed with `ready-for-agent`): `receipt` findings, model-family verdict drops, and architecture hot spots.
-7. Body validation: every generated issue body is checked with `script/brief-lint.sh --issue-body --labels ...` before `gh issue create` runs. State is stored atomically in `${TEAM_AUDIT_AUTO_FILE_STATE:-$HOME/.claude/state/team-audit-auto-file.json}`. Pass `--dry-run` to preview actions without creating issues or modifying state.
+7. Body validation and state safety: every generated issue body is checked with `script/brief-lint.sh --issue-body --labels ...` before `gh issue create` runs. State is stored atomically in `${TEAM_AUDIT_AUTO_FILE_STATE:-$HOME/.claude/state/team-audit-auto-file.json}`. Corrupt or unreadable state fails closed (exits non-zero without overwriting state). Pass `--dry-run` to preview actions without creating issues or modifying state.
 
 ## Receipt baseline
 

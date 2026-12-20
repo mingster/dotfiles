@@ -270,19 +270,29 @@ for r in repos:
 PY
 }
 
+EXPLICIT_PROJECTS=()
+explicit_projects=0
+if [ ${#PROJECTS[@]} -gt 0 ]; then
+  EXPLICIT_PROJECTS=("${PROJECTS[@]}")
+  explicit_projects=1
+fi
+
 CONF="${TEAM_AUDIT_CONF:-$DOTFILES/script/team-audit.local.conf}"
 FW_REPOS=()
-if [ ${#PROJECTS[@]} -eq 0 ]; then
-  if [ "$unified_mode" -eq 1 ]; then
+fw_cfg=""
+if [ "$unified_mode" -eq 1 ]; then
+  if [ -n "$CONFIG_OVERRIDE" ] || [ "$explicit_projects" -eq 0 ]; then
     fw_cfg=$(fleet_watch_config_path)
-    if [ -n "$fw_cfg" ]; then
-      while IFS=$'\t' read -r kind val; do
-        case "$kind" in
-          PATH) [ -n "$val" ] && PROJECTS+=("$val") ;;
-          REPO) [ -n "$val" ] && FW_REPOS+=("$val") ;;
-        esac
-      done < <(discover_fleet_watch_entries "$fw_cfg")
-    fi
+  fi
+fi
+if [ "$explicit_projects" -eq 0 ]; then
+  if [ "$unified_mode" -eq 1 ] && [ -n "$fw_cfg" ]; then
+    while IFS=$'\t' read -r kind val; do
+      case "$kind" in
+        PATH) [ -n "$val" ] && PROJECTS+=("$val") ;;
+        REPO) [ -n "$val" ] && FW_REPOS+=("$val") ;;
+      esac
+    done < <(discover_fleet_watch_entries "$fw_cfg")
   fi
   if [ ${#PROJECTS[@]} -eq 0 ] && [ -f "$CONF" ]; then
     while IFS= read -r line; do
@@ -334,21 +344,35 @@ if [ "$auto_file" -eq 1 ]; then
   check_args=(--check)
   [ -n "$CONFIG_OVERRIDE" ] && check_args+=(--config "$CONFIG_OVERRIDE")
   [ -n "$NOW_OVERRIDE" ] && check_args+=(--now "$NOW_OVERRIDE")
-  checks_out=$(bash "$0" "${check_args[@]}" "${PROJECTS[@]}" 2>&1); checks_rc=$?
+  if [ "$explicit_projects" -eq 1 ]; then
+    checks_out=$(bash "$0" "${check_args[@]}" "${EXPLICIT_PROJECTS[@]}" 2>&1); checks_rc=$?
+  else
+    checks_out=$(bash "$0" "${check_args[@]}" 2>&1); checks_rc=$?
+  fi
   [ "$checks_rc" -le 1 ] || { echo "$checks_out" >&2; exit "$checks_rc"; }
   printf '%s\n' "$checks_out" > "$af_dir/checks.txt"
   cat "$af_dir/checks.txt"
 
   : > "$af_dir/tier0.tsv"
-  if [ -f "$HERE/tier0-audit.py" ] && { [ "${TEAM_AUDIT_SKIP_LIVE_CHECKS:-0}" != "1" ] || [ -f "${TIER0_AUDIT_LOG:-$HOME/agent-state/tier0-audit.tsv}" ]; }; then
-    while IFS= read -r r; do
-      [ -n "$r" ] || continue
-      t_out=$(python3 "$HERE/tier0-audit.py" report --repo "$r" 2>/dev/null) || continue
-      if echo "$t_out" | grep -q 'over the bar'; then
-        rate_line=$(echo "$t_out" | grep 'over the bar' | head -n 1 | sed 's/^ *//')
-        printf 'tier0-audit\t%s: %s\n' "$r" "$rate_line" >> "$af_dir/tier0.tsv"
-      fi
-    done < <(collect_repos)
+  if [ -f "$HERE/tier0-audit.py" ]; then
+    if [ "${TEAM_AUDIT_SKIP_LIVE_CHECKS:-0}" = "1" ]; then
+      echo "WARN tier0-audit: skipped (TEAM_AUDIT_SKIP_LIVE_CHECKS=1)"
+    else
+      while IFS= read -r r; do
+        [ -n "$r" ] || continue
+        t_err="$af_dir/tier0.err"
+        t_out=$(python3 "$HERE/tier0-audit.py" report --repo "$r" 2>"$t_err"); t_rc=$?
+        if [ "$t_rc" -ne 0 ]; then
+          t_err_line=$(tail -n 1 "$t_err" 2>/dev/null)
+          echo "WARN tier0-audit: report failed for $r (${t_err_line:-exit $t_rc})"
+          continue
+        fi
+        if echo "$t_out" | grep -q 'over the bar'; then
+          rate_line=$(echo "$t_out" | grep 'over the bar' | head -n 1 | sed 's/^ *//')
+          printf 'tier0-audit\t%s: %s\n' "$r" "$rate_line" >> "$af_dir/tier0.tsv"
+        fi
+      done < <(collect_repos)
+    fi
   fi
 
   python3 - "$af_dir/checks.txt" "$af_dir/tier0.tsv" "$LOG_FILE" "$STATE_FILE" "$ISSUE_REPO" \
@@ -418,6 +442,9 @@ DEFAULT_VERIFY_CMD = {
 }
 
 P0_SLOS = frozenset(("pr_cycle_time", "cold_review", "body_gate_and_parked"))
+CI_PERF_SEVERITY = {
+    "single_test_file_outlier": "P2",
+}
 ISSUE_NUM_RE = re.compile(r"/issues/(\d+)\b")
 SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 FILE_HINT_RE = re.compile(r"(?:script|templates|docs|\.agents|\.claude)/[A-Za-z0-9._/-]+\.(?:sh|py|ts|md|json)")
@@ -451,17 +478,22 @@ def load_state(path):
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
-        if isinstance(data, dict):
-            data.setdefault("filed_events", [])
-            data.setdefault("fingerprints", {})
-            if not isinstance(data["filed_events"], list):
-                data["filed_events"] = []
-            if not isinstance(data["fingerprints"], dict):
-                data["fingerprints"] = {}
-            return data
-    except (OSError, ValueError):
-        pass
-    return {"filed_events": [], "fingerprints": {}}
+    except FileNotFoundError:
+        return {"filed_events": [], "fingerprints": {}}
+    except (OSError, ValueError) as exc:
+        print(f"team-audit: cannot read auto-file state {path}: {exc}", file=sys.stderr)
+        sys.exit(2)
+    if not isinstance(data, dict):
+        print(f"team-audit: invalid auto-file state {path}: expected JSON object", file=sys.stderr)
+        sys.exit(2)
+    filed_events = data.get("filed_events", [])
+    fingerprints = data.get("fingerprints", {})
+    if not isinstance(filed_events, list) or not isinstance(fingerprints, dict):
+        print(f"team-audit: invalid auto-file state {path}: filed_events must be list and fingerprints must be object", file=sys.stderr)
+        sys.exit(2)
+    data["filed_events"] = filed_events
+    data["fingerprints"] = fingerprints
+    return data
 
 
 def save_state_atomic(path, data):
@@ -501,7 +533,7 @@ def classify_domain(check, detail):
     return False, low_c
 
 
-def make_fingerprint_and_key(domain, detail):
+def make_fingerprint_and_key(domain, detail, key_hint=None):
     if domain == "ci-perf":
         m = re.match(r"([a-z0-9_]+)\s+breach\b", detail)
         key = m.group(1) if m else slugify(detail.split(":", 1)[0])
@@ -534,15 +566,21 @@ def make_fingerprint_and_key(domain, detail):
         tok = detail.split(":", 1)[0].strip()
         key = slugify(os.path.basename(tok))
     elif domain == "observation":
-        key = slugify(detail)
+        base = key_hint if key_hint is not None else re.sub(r"\s+\(logged\s.*$", "", detail)
+        key = slugify(base)
     else:
         key = slugify(detail)
     return f"{domain}:{key}", key
 
 
-def pick_severity(domain, short_key):
+def pick_severity(domain, short_key, detail=""):
     if domain == "pipeline-sla" and short_key in P0_SLOS:
         return "P0"
+    if domain == "ci-perf":
+        m = re.search(r"\bbreach \((P[0-2])\):", detail)
+        if m:
+            return m.group(1)
+        return CI_PERF_SEVERITY.get(short_key, "P1")
     return "P1"
 
 
@@ -690,9 +728,9 @@ candidates = []
 seen_fp = {}
 
 
-def add_candidate(raw_check, detail):
+def add_candidate(raw_check, detail, key_hint=None):
     is_digest, domain = classify_domain(raw_check, detail)
-    fp, short_key = make_fingerprint_and_key(domain, detail)
+    fp, short_key = make_fingerprint_and_key(domain, detail, key_hint=key_hint)
     if fp in seen_fp:
         prev = seen_fp[fp]
         if detail not in prev["details"]:
@@ -739,7 +777,11 @@ if os.path.isfile(obs_path):
             continue
         if not count_s.isdigit() or int(count_s) < 2:
             continue
-        add_candidate("observation", f"{finding_s} (logged {date_s}, count {count_s}, evidence {ev_s})")
+        add_candidate(
+            "observation",
+            f"{finding_s} (logged {date_s}, count {count_s}, evidence {ev_s})",
+            key_hint=finding_s,
+        )
 
 state = load_state(state_path)
 filed_events = state["filed_events"]
@@ -798,25 +840,40 @@ for cand in candidates:
         print(f"AUTO-FILE DEDUP {fp}: already open as #{open_match.get('number')}")
         continue
 
-    # 2. 24h post-close cooldown per fingerprint
+    # 2. 24h post-close cooldown per fingerprint (both regular and escalation issues)
     closed_at_dt = parse_ts(fp_state.get("closed_at"))
-    closed_match, err = find_issue_by_title(title, "closed")
-    if err:
-        print(f"WARN auto-file: gh closed issue lookup failed for {fp} ({err}); skipped")
-        continue
-    if closed_match:
-        remote_closed = parse_ts(closed_match.get("closedAt"))
-        if remote_closed is not None and (closed_at_dt is None or remote_closed > closed_at_dt):
-            closed_at_dt = remote_closed
-            fp_state["closed_at"] = fmt_ts(remote_closed)
+    esc_num_prev = fp_state.get("escalation_issue")
+    if esc_num_prev:
+        einfo, eerr = view_issue(esc_num_prev)
+        if not eerr and einfo and str(einfo.get("state") or "").upper() == "CLOSED":
+            fp_state["escalation_issue"] = None
+            esc_closed = parse_ts(einfo.get("closedAt"))
+            if esc_closed is not None and (closed_at_dt is None or esc_closed > closed_at_dt):
+                closed_at_dt = esc_closed
+                fp_state["closed_at"] = fmt_ts(esc_closed)
             state_dirty = True
+    lookup_err = ""
+    for cand_title in (title, esc_title):
+        closed_match, err = find_issue_by_title(cand_title, "closed")
+        if err:
+            lookup_err = err
+            break
+        if closed_match:
+            remote_closed = parse_ts(closed_match.get("closedAt"))
+            if remote_closed is not None and (closed_at_dt is None or remote_closed > closed_at_dt):
+                closed_at_dt = remote_closed
+                fp_state["closed_at"] = fmt_ts(remote_closed)
+                state_dirty = True
+    if lookup_err:
+        print(f"WARN auto-file: gh closed issue lookup failed for {fp} ({lookup_err}); skipped")
+        continue
     if closed_at_dt is not None:
         age_s = (now - closed_at_dt).total_seconds()
         if age_s < COOLDOWN_SECONDS:
             print(f"AUTO-FILE COOLDOWN {fp}: closed at {fmt_ts(closed_at_dt)} (24h cooldown active)")
             continue
 
-    # 3. Prune strikes older than 14d; check 2-strike circuit breaker
+    # 3. Prune strikes older than 14d; reset circuit_broken once strikes expire below threshold
     active_strikes = []
     for raw_s in fp_state.get("strikes") or []:
         sdt = parse_ts(raw_s)
@@ -827,6 +884,9 @@ for cand in candidates:
         state_dirty = True
 
     next_strike = len(active_strikes) + 1
+    if fp_state.get("circuit_broken") and next_strike < CIRCUIT_BREAKER_STRIKE:
+        fp_state["circuit_broken"] = False
+        state_dirty = True
     if fp_state.get("circuit_broken") or next_strike >= CIRCUIT_BREAKER_STRIKE:
         fp_state["circuit_broken"] = True
         state_dirty = True
@@ -887,7 +947,7 @@ for cand in candidates:
         continue
 
     # 5. Brief-lint validation before creating issue
-    severity = pick_severity(domain, short_key)
+    severity = pick_severity(domain, short_key, detail)
     labels = [severity, "ready-for-agent", "role:ops", "size:S"]
     labels_csv = ",".join(labels)
     body = build_body(domain, fp, short_key, severity, detail, now_str, next_strike, escalation=False)
@@ -924,7 +984,11 @@ if [ "$report" -eq 1 ]; then
   check_args=(--check)
   [ -n "$CONFIG_OVERRIDE" ] && check_args+=(--config "$CONFIG_OVERRIDE")
   [ -n "$NOW_OVERRIDE" ] && check_args+=(--now "$NOW_OVERRIDE")
-  checks=$(bash "$0" "${check_args[@]}" "${PROJECTS[@]}" 2>&1); rc=$?
+  if [ "$explicit_projects" -eq 1 ]; then
+    checks=$(bash "$0" "${check_args[@]}" "${EXPLICIT_PROJECTS[@]}" 2>&1); rc=$?
+  else
+    checks=$(bash "$0" "${check_args[@]}" 2>&1); rc=$?
+  fi
   [ "$rc" -le 1 ] || { echo "$checks" >&2; exit "$rc"; }
   mdir=$(mktemp -d); trap 'rm -rf "$mdir"' EXIT
   dispatches="${TEAM_AUDIT_DISPATCHES:-$HOME/agent-state/team-dispatches.tsv}"
@@ -1147,7 +1211,11 @@ if [ -n "$hits" ]; then
   while IFS= read -r h; do finding wording "$h"; done <<< "$hits"
 fi
 
+seen_skill_roots=""
 for root in "$DOTFILES" "$TEMPLATE" "${PROJECTS[@]}"; do
+  root_real=$(canonical_dir "$root")
+  case "$seen_skill_roots" in *"|$root_real|"*) continue ;; esac
+  seen_skill_roots="${seen_skill_roots}|$root_real|"
   for f in "$root"/.agents/skills/*/SKILL.md; do
     [ -f "$f" ] || continue
     front=$(awk 'NR==1 && $0!="---"{exit} NR>1 && $0=="---"{exit} NR>1{print}' "$f")
@@ -1228,8 +1296,6 @@ if [ "$unified_mode" -eq 1 ]; then
   reg_script="$HERE/check-pipeline-regression.sh"
   if [ ! -f "$reg_script" ]; then
     echo "WARN pipeline-regression: missing $reg_script; skipped"
-  elif [ ! -f "$DOTFILES/script/pr-body-gate.py" ]; then
-    echo "WARN pipeline-regression: missing $DOTFILES/script/pr-body-gate.py; skipped"
   else
     reg_out=$(bash "$reg_script" --root "$DOTFILES" 2>&1); reg_rc=$?
     if [ "$reg_rc" -eq 1 ]; then
@@ -1300,20 +1366,31 @@ if [ "$unified_mode" -eq 1 ]; then
       sla_args+=(--snapshot "$TEAM_AUDIT_SLA_SNAPSHOT")
     else
       for r in "${UNIFIED_REPOS[@]}"; do sla_args+=(--repo "$r"); done
-      [ -n "$CONFIG_OVERRIDE" ] && sla_args+=(--config "$CONFIG_OVERRIDE")
+      seen_sla_roots=" "
+      for proj in "${PROJECTS[@]}"; do
+        [ -d "$proj" ] || continue
+        pr=$(repo_of "$proj")
+        [ -n "$pr" ] || continue
+        case "$seen_sla_roots" in *" $pr "*) continue ;; esac
+        seen_sla_roots="$seen_sla_roots$pr "
+        sla_args+=(--root "$pr=$proj")
+      done
+      [ -n "$fw_cfg" ] && sla_args+=(--config "$fw_cfg")
     fi
     [ -n "$NOW_OVERRIDE" ] && sla_args+=(--now "$NOW_OVERRIDE")
     sla_err=$(mktemp)
     sla_out=$(python3 "$sla_script" "${sla_args[@]}" 2>"$sla_err"); sla_rc=$?
     if [ "$sla_rc" -le 1 ] && [ -n "$sla_out" ]; then
-      while IFS= read -r fdetail; do
-        [ -n "$fdetail" ] && finding pipeline-sla "$fdetail"
-      done < <(printf '%s' "$sla_out" | python3 -c '
+      sla_parsed=$(printf '%s' "$sla_out" | python3 -c '
 import json, sys
 try:
     data = json.load(sys.stdin)
-except ValueError:
-    sys.exit(0)
+except ValueError as exc:
+    print(f"invalid JSON: {exc}", file=sys.stderr)
+    sys.exit(2)
+if not isinstance(data, dict):
+    print("invalid JSON: expected object", file=sys.stderr)
+    sys.exit(2)
 for slo in data.get("slos") or []:
     if slo.get("status") != "PASS":
         sid = slo.get("id", "unknown")
@@ -1321,7 +1398,15 @@ for slo in data.get("slos") or []:
         sname = slo.get("name", sid)
         metrics = json.dumps(slo.get("metrics") or {}, sort_keys=True)
         print(f"{sid} ({sev}): {sname} metrics={metrics}")
-')
+' 2>"$sla_err"); sla_parse_rc=$?
+      if [ "$sla_parse_rc" -ne 0 ]; then
+        err_line=$(tail -n 1 "$sla_err" 2>/dev/null)
+        echo "WARN pipeline-sla: ${err_line:-invalid JSON (exit $sla_rc)}"
+      else
+        while IFS= read -r fdetail; do
+          [ -n "$fdetail" ] && finding pipeline-sla "$fdetail"
+        done <<< "$sla_parsed"
+      fi
     else
       err_line=$(tail -n 1 "$sla_err" 2>/dev/null)
       echo "WARN pipeline-sla: ${err_line:-exit $sla_rc}"
@@ -1346,28 +1431,43 @@ for slo in data.get("slos") or []:
     ci_err=$(mktemp)
     ci_out=$(python3 "$ci_script" "${ci_args[@]}" 2>"$ci_err"); ci_rc=$?
     if [ "$ci_rc" -le 1 ] && [ -n "$ci_out" ]; then
-      while IFS= read -r wdetail; do
-        [ -n "$wdetail" ] && echo "WARN ci-perf: $wdetail"
-      done < <(printf '%s' "$ci_out" | python3 -c '
+      ci_parsed=$(printf '%s' "$ci_out" | python3 -c '
 import json, sys
 try:
     data = json.load(sys.stdin)
-except ValueError:
-    sys.exit(0)
+except ValueError as exc:
+    print(f"invalid JSON: {exc}", file=sys.stderr)
+    sys.exit(2)
+if not isinstance(data, dict):
+    print("invalid JSON: expected object", file=sys.stderr)
+    sys.exit(2)
 for w in data.get("warnings") or []:
-    print(w.get("detail") or w.get("line") or "")
-')
-      while IFS= read -r fdetail; do
-        [ -n "$fdetail" ] && finding ci-perf "$fdetail"
-      done < <(printf '%s' "$ci_out" | python3 -c '
-import json, sys
-try:
-    data = json.load(sys.stdin)
-except ValueError:
-    sys.exit(0)
+    detail = (w.get("detail") or w.get("line") or "").strip()
+    if detail:
+        print(f"W\t{detail}")
 for f in data.get("findings") or []:
-    print(f.get("detail") or f.get("line") or "")
-')
+    detail = (f.get("detail") or f.get("line") or "").strip()
+    sev = str(f.get("severity") or "").strip().upper()
+    if detail:
+        if sev in ("P0", "P1", "P2") and f"({sev})" not in detail:
+            if " breach: " in detail:
+                detail = detail.replace(" breach: ", f" breach ({sev}): ", 1)
+            else:
+                detail = f"{detail} ({sev})"
+        print(f"F\t{detail}")
+' 2>"$ci_err"); ci_parse_rc=$?
+      if [ "$ci_parse_rc" -ne 0 ]; then
+        err_line=$(tail -n 1 "$ci_err" 2>/dev/null)
+        echo "WARN ci-perf: ${err_line:-invalid JSON (exit $ci_rc)}"
+      else
+        while IFS=$'\t' read -r kind detail; do
+          [ -n "$detail" ] || continue
+          case "$kind" in
+            W) echo "WARN ci-perf: $detail" ;;
+            F) finding ci-perf "$detail" ;;
+          esac
+        done <<< "$ci_parsed"
+      fi
     else
       err_line=$(tail -n 1 "$ci_err" 2>/dev/null)
       echo "WARN ci-perf: ${err_line:-exit $ci_rc}"
