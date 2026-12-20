@@ -1,1 +1,1 @@
-perf(ci): optimize script-tests and shellcheck with explicit selector mappings, 4-shard round-robin execution, conditional setup-bun/fetch-depth/apt-get, parallel xargs -P 4 shellcheck, and self-regression CI performance guard (#2757).
+perf(ci): optimize script-tests and shellcheck with explicit selector mappings, 4-shard round-robin execution, conditional setup-bun and apt-get, parallel xargs -P 4 shellcheck, and self-regression CI performance guard (#2757).

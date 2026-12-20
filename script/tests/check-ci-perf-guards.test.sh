@@ -103,8 +103,9 @@ verify_ci_perf() {
   fi
   grep -Eq 'xargs .*-P[[:space:]]*4' "$sc" || { echo "shellcheck-dotfiles.sh must run parallel xargs -P 4"; return 1; }
 
-  # 4. Cold-start waste: fetch-depth: 2 on pull_request and conditional setup-bun.
-  grep -Eq "fetch-depth:.*pull_request.*2" "$wf" || { echo "workflow must use fetch-depth 2 on pull_request"; return 1; }
+  # 4. Cold-start waste: conditional setup-bun.
+  # fetch-depth: 0 is intentionally kept so ship.test.sh and no-project-names.test.sh have origin/main
+  # (with full commit-message leak scanning) and agent-team-project-gaps.test.sh can walk git log.
   if grep -Eq 'uses: oven-sh/setup-bun' "$wf"; then
     awk '
       /uses: oven-sh\/setup-bun/ {
@@ -182,14 +183,9 @@ cp "$real_sc" "$tmp/sc-serial.sh"
 sed -i.bak 's/ -P 4//' "$tmp/sc-serial.sh"
 expect_mutation_fails "serial shellcheck without -P 4" "xargs -P 4" "$real_wf" "$real_sel" "$tmp/sc-serial.sh"
 
-# Negative mutation 4a: revert fetch-depth to unconditional 0.
-cp "$real_wf" "$tmp/wf-depth-0.yml"
-sed -i.bak 's/fetch-depth: .*/fetch-depth: 0/' "$tmp/wf-depth-0.yml"
-expect_mutation_fails "unconditional fetch-depth 0" "fetch-depth 2" "$tmp/wf-depth-0.yml" "$real_sel" "$real_sc"
-
-# Negative mutation 4b: remove if: condition from oven-sh/setup-bun.
+# Negative mutation 4: remove if: condition from oven-sh/setup-bun.
 cp "$real_wf" "$tmp/wf-uncond-bun.yml"
 sed -i.bak "/steps.detect.outputs.needs_bun == 'true'/d" "$tmp/wf-uncond-bun.yml"
 expect_mutation_fails "unconditional setup-bun" "oven-sh/setup-bun must be gated" "$tmp/wf-uncond-bun.yml" "$real_sel" "$real_sc"
 
-echo "PASS: all CI performance guards and 9 negative mutation tests passed"
+echo "PASS: all CI performance guards and 8 negative mutation tests passed"

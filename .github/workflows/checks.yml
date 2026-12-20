@@ -26,7 +26,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          # Keep full history: ship.test.sh and no-project-names.test.sh need origin/main, and agent-team-project-gaps.test.sh walks git log.
+          fetch-depth: 0
 
       - name: Detect changed files and test needs
         id: detect
