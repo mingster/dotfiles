@@ -270,6 +270,49 @@ if [ -x "$here/secrets-sync.sh" ]; then
    "$here/secrets-sync.sh" || status=1
 fi
 
+# Sync Tier 3 non-git fileServer assets (including fileServer/sales/) non-blockingly from the coordinator host.
+if [ -f "$here/sync-fileserver.sh" ]; then
+  non_git_cfg=""
+  if [ -n "${NON_GIT_MANIFEST:-}" ] && [ -f "$NON_GIT_MANIFEST" ]; then
+    non_git_cfg=$NON_GIT_MANIFEST
+  elif [ -f "$state_dir/non-git-manifest.json" ]; then
+    non_git_cfg="$state_dir/non-git-manifest.json"
+  elif [ -f "$here/non-git-manifest.local.json" ]; then
+    non_git_cfg="$here/non-git-manifest.local.json"
+  elif [ -f "$here/non-git-manifest.json" ]; then
+    non_git_cfg="$here/non-git-manifest.json"
+  fi
+  if [ -n "$non_git_cfg" ]; then
+    bash "$here/sync-fileserver.sh" --non-blocking --config "$non_git_cfg" || status=1
+  elif [ -f "$state_dir/coordinator.conf" ]; then
+    coord_host=$(awk '$1 == "coordinator" { print $2; exit }' "$state_dir/coordinator.conf" 2>/dev/null || true)
+    this_short=$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo "")
+    this_full=$(hostname 2>/dev/null || echo "")
+    if [ -n "$coord_host" ] && { [ "$coord_host" = "$this_short" ] || [ "$coord_host" = "$this_full" ]; }; then
+      targets_json=$(jq -c '.hosts // []' "$cfg")
+      if [ "$targets_json" != "[]" ]; then
+        for r in ${repos[@]+"${repos[@]}"}; do
+          r_exp=${r/#\~/$HOME}
+          case "${r_exp%/}" in
+            */fileServer)
+              if [ -d "${r_exp%/}/sales" ]; then
+                sales_manifest=$(mktemp)
+                jq -n \
+                  --arg path "${r%/}/sales" \
+                  --argjson targets "$targets_json" \
+                  '{version:1,entries:[{tier:3,label:"fileserver-sales",path:$path,source_host:"local",targets:$targets,mode:"0755",exclude:[".DS_Store","secrets/"],sync_mode:"rsync"}]}' \
+                  >"$sales_manifest"
+                bash "$here/sync-fileserver.sh" --non-blocking --config "$sales_manifest" || status=1
+                rm -f "$sales_manifest"
+              fi
+              ;;
+          esac
+        done
+      fi
+    fi
+  fi
+fi
+
 # A host with no live_check_server entry cannot run the phone check; warn only, the exit code does not change.
 if ! jq -e '(.live_check_server // {}) | length > 0' "$here/ship.local.json" >/dev/null 2>&1; then
   echo "warning: $here/ship.local.json has no live_check_server entry, so the phone check cannot run on this host (host setup, see script/live-check-server.sh)"

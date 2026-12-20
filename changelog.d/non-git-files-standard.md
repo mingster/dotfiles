@@ -1,0 +1,1 @@
+fleet: add the 4-tier non-git file standard (`docs/agents/non-git-files.md`), manifest example (`script/non-git-manifest.example.json`), drift checker (`script/check-non-git-drift.sh`), Tier 3 `fileServer/` rsync script (`script/sync-fileserver.sh`), and automatic non-blocking `fileServer/sales/` sync in `script/fleet-pull.sh` (#2739).
