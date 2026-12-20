@@ -666,6 +666,28 @@ class TestPipelineSla(unittest.TestCase):
             rc = self.mod.main(["--check", "--repo", "owner/app"])
         self.assertEqual(rc, 2)
 
+    def test_allowed_files_never_names_check_pipeline_sla(self):
+        from unittest.mock import patch
+
+        self.assertNotEqual(self.mod.DEFAULT_SLO_ALLOWED_FILE, "script/check-pipeline-sla.py")
+        self.assertEqual(self.mod.DEFAULT_SLO_ALLOWED_FILE, "script/fleet-watch.py")
+        for slo_id, path in self.mod.SLO_ALLOWED_FILES.items():
+            self.assertNotEqual(path, "script/check-pipeline-sla.py", slo_id)
+
+        unknown_slo = {"id": "unknown_future_slo", "metrics": {}, "breaches": []}
+        body = self.mod._regression_issue_body(unknown_slo, streak=2, checked_at="2026-12-20T10:00:00Z")
+        self.assertIn(f"- {self.mod.DEFAULT_SLO_ALLOWED_FILE}\n", body)
+        self.assertNotIn("- script/check-pipeline-sla.py", body)
+
+        for bad_target in ("script/check-pipeline-sla.py", "./script/check-pipeline-sla.py", "/repo/script/check-pipeline-sla.py"):
+            with patch.dict(self.mod.SLO_ALLOWED_FILES, {"pr_cycle_time": bad_target}):
+                with self.assertRaises(ValueError):
+                    self.mod._regression_issue_body(
+                        {"id": "pr_cycle_time", "metrics": {}, "breaches": []},
+                        streak=2,
+                        checked_at="2026-12-20T10:00:00Z",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
