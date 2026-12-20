@@ -1,0 +1,1 @@
+Add asymmetric monotonic protection in `script/lib/protected-paths.sh` for SLA thresholds, ratchets, and regression suites (tightening/adding allowed via normal review; loosening/lowering floors/deleting guards requires `Owner-approved:`), and prevent `script/check-pipeline-sla.py` `SLO_ALLOWED_FILES` fallback from naming itself (#2759).

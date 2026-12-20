@@ -666,6 +666,22 @@ class TestPipelineSla(unittest.TestCase):
             rc = self.mod.main(["--check", "--repo", "owner/app"])
         self.assertEqual(rc, 2)
 
+    def test_allowed_files_never_names_check_pipeline_sla(self):
+        from unittest.mock import patch
+
+        for slo_id, path in self.mod.SLO_ALLOWED_FILES.items():
+            self.assertNotIn("check-pipeline-sla.py", path, f"{slo_id} maps to self: {path}")
+
+        unknown_slo = {"id": "unknown_future_slo", "metrics": {"breach_count": 2}, "breaches": [{"kind": "test"}]}
+        body = self.mod._regression_issue_body(unknown_slo, streak=2, checked_at="2026-12-20T10:00:00Z")
+        allowed_section = body.split("## Allowed files", 1)[1].split("\n\n", 1)[0]
+        self.assertNotIn("check-pipeline-sla.py", allowed_section)
+        self.assertIn(self.mod.DEFAULT_SLO_ALLOWED_FILE, allowed_section)
+
+        with patch.dict(self.mod.SLO_ALLOWED_FILES, {"unknown_future_slo": "script/check-pipeline-sla.py"}):
+            with self.assertRaises(ValueError):
+                self.mod._regression_issue_body(unknown_slo, streak=2, checked_at="2026-12-20T10:00:00Z")
+
 
 if __name__ == "__main__":
     unittest.main()

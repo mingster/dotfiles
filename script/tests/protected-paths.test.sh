@@ -306,5 +306,356 @@ else
 fi
 expect_allow "diff touching only script/worker-startup.sh passes with no trailer" "$(git -C "$repo" rev-parse HEAD)" "$startup_diff_path" ""
 
+# Phase 1A (#2759): asymmetric monotonic guards for SLA thresholds, ratchets, and regression suites.
+mono_needle='weakens monotonic-guarded path(s) without an Owner-approved: trailer'
+
+for p in script/check-pipeline-sla.py script/check-pipeline-regression.sh \
+  script/tests/check-ci-perf-guards.test.sh script/team-audit.sh .agents/ratchets.json; do
+  if monotonic_guarded_path "$p"; then ok "$p is monotonic-guarded"; else bad "$p is monotonic-guarded" "not matched"; fi
+  if owner_only_path "$p" || protected_path "$p"; then bad "$p is not unconditionally owner-gated" "matched"; else ok "$p is not unconditionally owner-gated"; fi
+done
+
+# 1. Tightening ceilings, raising floors, adding guards/assertions/ratchets, comments, and refactors pass without Owner-approved:.
+reset_branch
+printf 'tighten sla\n' > "$tmp/msg"
+commit_path script/check-pipeline-sla.py
+sla_head=$(git -C "$repo" rev-parse HEAD)
+
+expect_allow "SLA: lowering DEFAULT_SIZE_S_MINUTES passes without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -59,3 +59,3 @@
+-DEFAULT_SIZE_S_MINUTES = 25.0
++DEFAULT_SIZE_S_MINUTES = 20.0
+DIFF
+)"
+
+expect_allow "SLA: raising DEFAULT_FLOOR passes without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -62,1 +62,1 @@
+-DEFAULT_FLOOR = 12
++DEFAULT_FLOOR = 15
+DIFF
+)"
+
+expect_allow "SLA: lowering DEFAULT_REPEAT_THRESHOLD passes without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -63,1 +63,1 @@
+-DEFAULT_REPEAT_THRESHOLD = 2
++DEFAULT_REPEAT_THRESHOLD = 1
+DIFF
+)"
+
+expect_allow "SLA: comment edit mentioning higher threshold passes without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -1,2 +1,2 @@
+-# size:S > 25m
++# size:S > 99m (comment only)
+DIFF
+)"
+
+expect_allow "SLA: unrelated local variable refactor passes without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -10,2 +10,2 @@
+-indent = 2
++indent = 4
+DIFF
+)"
+
+expect_allow "SLA: adding a new breach assertion passes without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -600,1 +600,3 @@
++        if idle_minutes > 10:
++            breaches.append({"kind": "new_guard"})
+DIFF
+)"
+
+expect_allow "SLA: rewording record/breach error message preserves guard" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -50,1 +50,1 @@
+-    return record(name, False, "old message")
++    return record(name, False, "clearer message")
+DIFF
+)"
+
+reset_branch
+printf 'add regression check\n' > "$tmp/msg"
+commit_path script/check-pipeline-regression.sh
+reg_head=$(git -C "$repo" rev-parse HEAD)
+
+expect_allow "regression suite: adding new check function and call passes without trailer" "$reg_head" script/check-pipeline-regression.sh "$(cat <<'DIFF'
+--- a/script/check-pipeline-regression.sh
++++ b/script/check-pipeline-regression.sh
+@@ -550,0 +550,5 @@
++def check_new_invariant():
++    assert True is not False
++    record("new", True, "ok")
++
++check_new_invariant()
+DIFF
+)"
+
+reset_branch
+printf 'tighten audit budget\n' > "$tmp/msg"
+commit_path script/team-audit.sh
+audit_head=$(git -C "$repo" rev-parse HEAD)
+
+expect_allow "team-audit: lowering ROLE_WORD_BUDGET and adding BANNED entry passes without trailer" "$audit_head" script/team-audit.sh "$(cat <<'DIFF'
+--- a/script/team-audit.sh
++++ b/script/team-audit.sh
+@@ -47,1 +47,1 @@
+-BUDGET="${ROLE_WORD_BUDGET:-800}"
++BUDGET="${ROLE_WORD_BUDGET:-750}"
+@@ -270,1 +270,2 @@
+   'task_plan\.md'
++  'legacy-bad-phrase'
+DIFF
+)"
+
+reset_branch
+printf 'tighten ratchets\n' > "$tmp/msg"
+commit_path .agents/ratchets.json
+ratchet_head=$(git -C "$repo" rev-parse HEAD)
+
+expect_allow "ratchets.json: lowering max, raising min, and adding new key passes without trailer" "$ratchet_head" .agents/ratchets.json "$(cat <<'DIFF'
+--- a/.agents/ratchets.json
++++ b/.agents/ratchets.json
+@@ -1,4 +1,5 @@
+ {
+-  "max_ci_seconds": 120,
+-  "min_pass_rate": 0.90,
++  "max_ci_seconds": 100,
++  "min_pass_rate": 0.95,
++  "max_review_seconds": 300,
+   "enabled": true
+ }
+DIFF
+)"
+
+expect_allow "ratchets.json: moving unchanged keys across hunks passes without trailer" "$ratchet_head" .agents/ratchets.json "$(cat <<'DIFF'
+--- a/.agents/ratchets.json
++++ b/.agents/ratchets.json
+@@ -2,2 +2,1 @@
+-  "max_ci_seconds": 120,
+@@ -10,1 +9,2 @@
++  "max_ci_seconds": 120,
+DIFF
+)"
+
+# 2. Loosening thresholds, lowering floors/rate limits, and deleting guards/assertions are REFUSED without Owner-approved:.
+expect_refuse "SLA: raising DEFAULT_SIZE_S_MINUTES refused without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -59,1 +59,1 @@
+-DEFAULT_SIZE_S_MINUTES = 25.0
++DEFAULT_SIZE_S_MINUTES = 30.0
+DIFF
+)" "$mono_needle"
+
+expect_refuse "SLA: raising DEFAULT_REVIEW_SLA_MINUTES refused without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -61,1 +61,1 @@
+-DEFAULT_REVIEW_SLA_MINUTES = 10.0
++DEFAULT_REVIEW_SLA_MINUTES = 15.0
+DIFF
+)" "$mono_needle"
+
+expect_refuse "SLA: raising DEFAULT_REPEAT_THRESHOLD refused without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -63,1 +63,1 @@
+-DEFAULT_REPEAT_THRESHOLD = 2
++DEFAULT_REPEAT_THRESHOLD = 4
+DIFF
+)" "$mono_needle"
+
+expect_refuse "SLA: lowering DEFAULT_FLOOR refused without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -62,1 +62,1 @@
+-DEFAULT_FLOOR = 12
++DEFAULT_FLOOR = 8
+DIFF
+)" "$mono_needle"
+
+expect_refuse "SLA: deleting DEFAULT_SIZE_M_MINUTES refused without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -60,1 +60,0 @@
+-DEFAULT_SIZE_M_MINUTES = 45.0
+DIFF
+)" "$mono_needle"
+
+expect_refuse "SLA: replacing assert with assert True refused without trailer" "$sla_head" script/check-pipeline-sla.py "$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -100,1 +100,1 @@
+-    assert latency < 10
++    assert True, "skip check"
+DIFF
+)" "$mono_needle"
+
+expect_refuse "regression suite: deleting check call refused without trailer" "$reg_head" script/check-pipeline-regression.sh "$(cat <<'DIFF'
+--- a/script/check-pipeline-regression.sh
++++ b/script/check-pipeline-regression.sh
+@@ -545,2 +545,1 @@
+ check_fleet_watch_wake_and_unpark()
+-check_backlog_supply_floor()
+DIFF
+)" "$mono_needle"
+
+expect_refuse "regression suite: deleting record False guard refused without trailer" "$reg_head" script/check-pipeline-regression.sh "$(cat <<'DIFF'
+--- a/script/check-pipeline-regression.sh
++++ b/script/check-pipeline-regression.sh
+@@ -120,2 +120,0 @@
+-    if res.returncode == 0:
+-        return record(name, False, "malformed body accepted")
+DIFF
+)" "$mono_needle"
+
+expect_refuse "regression suite: deleting entire guarded file refused without trailer" "$reg_head" script/check-pipeline-regression.sh "$(cat <<'DIFF'
+--- a/script/check-pipeline-regression.sh
++++ /dev/null
+@@ -1,1 +0,0 @@
+-#!/usr/bin/env bash
+DIFF
+)" "$mono_needle"
+
+expect_refuse "regression suite: pure rename to unguarded path refused without trailer" "$reg_head" script/check-pipeline-regression.sh "$(cat <<'DIFF'
+diff --git a/script/check-pipeline-regression.sh b/script/old-regression.sh
+similarity index 100%
+rename from script/check-pipeline-regression.sh
+rename to script/old-regression.sh
+DIFF
+)" "$mono_needle"
+
+expect_refuse "team-audit: raising ROLE_WORD_BUDGET refused without trailer" "$audit_head" script/team-audit.sh "$(cat <<'DIFF'
+--- a/script/team-audit.sh
++++ b/script/team-audit.sh
+@@ -47,1 +47,1 @@
+-BUDGET="${ROLE_WORD_BUDGET:-800}"
++BUDGET="${ROLE_WORD_BUDGET:-1000}"
+DIFF
+)" "$mono_needle"
+
+expect_refuse "team-audit: deleting BANNED entry refused without trailer" "$audit_head" script/team-audit.sh "$(cat <<'DIFF'
+--- a/script/team-audit.sh
++++ b/script/team-audit.sh
+@@ -270,2 +270,1 @@
+   'open a PR and merge it'
+-  'task_plan\.md'
+DIFF
+)" "$mono_needle"
+
+expect_refuse "team-audit: deleting finding guard refused without trailer" "$audit_head" script/team-audit.sh "$(cat <<'DIFF'
+--- a/script/team-audit.sh
++++ b/script/team-audit.sh
+@@ -295,1 +295,0 @@
+-    [ "$n" -le "$BUDGET" ] || finding budget "$f: $n words (budget $BUDGET)"
+DIFF
+)" "$mono_needle"
+
+expect_refuse "ratchets.json: raising max_ci_seconds refused without trailer" "$ratchet_head" .agents/ratchets.json "$(cat <<'DIFF'
+--- a/.agents/ratchets.json
++++ b/.agents/ratchets.json
+@@ -2,1 +2,1 @@
+-  "max_ci_seconds": 120,
++  "max_ci_seconds": 180,
+DIFF
+)" "$mono_needle"
+
+expect_refuse "ratchets.json: lowering rate_limit refused without trailer" "$ratchet_head" .agents/ratchets.json "$(cat <<'DIFF'
+--- a/.agents/ratchets.json
++++ b/.agents/ratchets.json
+@@ -2,1 +2,1 @@
+-  "rate_limit": 100,
++  "rate_limit": 50,
+DIFF
+)" "$mono_needle"
+
+expect_refuse "ratchets.json: disabling boolean guard refused without trailer" "$ratchet_head" .agents/ratchets.json "$(cat <<'DIFF'
+--- a/.agents/ratchets.json
++++ b/.agents/ratchets.json
+@@ -2,1 +2,1 @@
+-  "enforce_sla": true
++  "enforce_sla": false
+DIFF
+)" "$mono_needle"
+
+expect_refuse "ratchets.json: deleting ratchet key refused without trailer" "$ratchet_head" .agents/ratchets.json "$(cat <<'DIFF'
+--- a/.agents/ratchets.json
++++ b/.agents/ratchets.json
+@@ -2,1 +2,0 @@
+-  "max_ci_seconds": 120,
+DIFF
+)" "$mono_needle"
+
+reset_branch
+printf 'touch ci perf guards\n' > "$tmp/msg"
+commit_path script/tests/check-ci-perf-guards.test.sh
+perf_head=$(git -C "$repo" rev-parse HEAD)
+
+expect_allow "ci-perf-guards: tightening shell -gt threshold passes without trailer" "$perf_head" script/tests/check-ci-perf-guards.test.sh "$(cat <<'DIFF'
+--- a/script/tests/check-ci-perf-guards.test.sh
++++ b/script/tests/check-ci-perf-guards.test.sh
+@@ -10,1 +10,1 @@
+-if [ "$elapsed" -gt 120 ]; then
++if [ "$elapsed" -gt 90 ]; then
+DIFF
+)"
+
+expect_refuse "ci-perf-guards: loosening shell -gt threshold refused without trailer" "$perf_head" script/tests/check-ci-perf-guards.test.sh "$(cat <<'DIFF'
+--- a/script/tests/check-ci-perf-guards.test.sh
++++ b/script/tests/check-ci-perf-guards.test.sh
+@@ -10,1 +10,1 @@
+-if [ "$elapsed" -gt 120 ]; then
++if [ "$elapsed" -gt 180 ]; then
+DIFF
+)" "$mono_needle"
+
+expect_refuse "ci-perf-guards: deleting bad assertion refused without trailer" "$perf_head" script/tests/check-ci-perf-guards.test.sh "$(cat <<'DIFF'
+--- a/script/tests/check-ci-perf-guards.test.sh
++++ b/script/tests/check-ci-perf-guards.test.sh
+@@ -10,3 +10,0 @@
+-if [ "$elapsed" -gt 120 ]; then
+-  bad "ci perf regressed"
+-fi
+DIFF
+)" "$mono_needle"
+
+# 3. Loosening WITH a real Owner-approved: trailer is allowed; intent trailer or missing earlier commit is refused.
+reset_branch
+printf '%s' "$owner_msg_one" > "$tmp/msg"
+commit_path script/check-pipeline-sla.py
+sla_approved_head=$(git -C "$repo" rev-parse HEAD)
+loosen_sla_diff=$(cat <<'DIFF'
+--- a/script/check-pipeline-sla.py
++++ b/script/check-pipeline-sla.py
+@@ -59,1 +59,1 @@
+-DEFAULT_SIZE_S_MINUTES = 25.0
++DEFAULT_SIZE_S_MINUTES = 30.0
+DIFF
+)
+expect_allow "SLA: loosening WITH Owner-approved: trailer is allowed" "$sla_approved_head" script/check-pipeline-sla.py "$loosen_sla_diff"
+
+reset_branch
+intent_msg 77 2026-11-27 > "$tmp/msg"
+commit_path script/check-pipeline-sla.py
+expect_refuse "SLA: loosening with intent trailer is refused" "$(git -C "$repo" rev-parse HEAD)" script/check-pipeline-sla.py "$loosen_sla_diff" "$mono_needle"
+
+reset_branch
+printf 'unapproved edit\n' > "$tmp/msg"
+commit_path script/check-pipeline-sla.py
+printf '%s' "$owner_msg_one" > "$tmp/msg"
+commit_path script/check-pipeline-sla.py
+expect_refuse "SLA: earlier unapproved commit still refuses loosening" "$(git -C "$repo" rev-parse HEAD)" script/check-pipeline-sla.py "$loosen_sla_diff" "$mono_needle"
+
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]
