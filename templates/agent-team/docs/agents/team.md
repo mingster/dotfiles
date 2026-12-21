@@ -71,6 +71,14 @@ Covers new pages, redesigns, modals, forms, drawers, cards and any user-facing l
 4. **UX sign-off loop:** `ux-uat` (`role:ux`) reviews them blind (before reading repo code) against Apple HIG (`native-ui.mdc`), the Visual Restraint rubric, danger-zone separation, natural localized copy, zero developer jargon and App Store 3.1.1: `UI-MOCKUP: PASS`, `PASS+TWEAKS` or `REVISE` with each change named, until PASS.
 5. **Lock the spec, then build:** `architect-pm` folds `ux-uat` sign-off notes and mockup into the spec PR (`intent.md`, `spec.md`, `tickets.md`) or issue brief. Builders start after the owner accepts it (an intent per Plan approval; else the step 3 look not stopped) and build against it.
 
+## UX Scar Test Rule (owner 2026-12-21)
+
+Every PR fixing a UI/UX defect filed by the owner or `ux-uat` MUST add or extend a permanent end-to-end or UI-level regression case in the project's `ux-invariants` suite (for example `web/e2e/regression/ux-invariants/` on Web, plus matching native UI invariant tests on iOS and Android when applicable). The case invokes the project's UX guard (`assertPageUxHealth`, `performAccessibilityAudit` or a Compose semantics check). A unit test on an isolated helper alone is NOT sufficient unless the brief explicitly records why an end-to-end invariant cannot run. Reviewers and verifiers reject a UI/UX bug fix PR that omits its scar test.
+
+## Changed-area UI walk on every UI release (owner 2026-12-21)
+
+A release is a UI release when `git diff --name-only <last success sha>..<deployed sha>` touches UI paths on Web, LIFF, iOS, Android or LINE OA. On every UI release Elon dispatches `ux-uat` (`role:ux`) to run `ux-ui-walk` in DELTA mode, scoped ONLY to the changed area: 390x844 phone and tablet viewports as applicable, plus Gate C (0 then 1 then N) and Gate D (Save & Use) on any touched form. Backend-only, docs-only and ops-only releases skip the walk. Staging goes `success` only after `UX-UI-WALK: PASS` for the changed area; any P0 or P1 defect blocks promotion until it is fixed and re-verified on the same area. Steps: `.agents/skills/deploy/SKILL.md`, Changed-area UX walk.
+
 ## Rule table
 
 Enforcer "none": only reading holds it. In rules, a bare script is in `~/dotfiles/script/`, a bare doc in `~/dotfiles/docs/agents/` or `~/dotfiles/templates/agent-team/docs/agents/`.
