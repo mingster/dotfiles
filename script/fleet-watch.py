@@ -6638,10 +6638,11 @@ def template_sync_pr(pr_row):
 
 
 def template_sync_mechanical_ready(pr_row):
-    """True when a template-sync-pr.sh PR has Checks: PASS and Review: PASS at its head, so ship.sh --mechanical may
-    land it with no Verdict (#2804). ship.sh's mechanical lane still refuses any diff that is not a pure substitution."""
-    return (template_sync_pr(pr_row) and checks_pass_at_head(pr_row)
-            and review_passed_at_head(pr_row) and not review_failed_at_head(pr_row))
+    """True when a template-sync-pr.sh PR has Checks: PASS, green required checks and a cold Review: PASS at its head,
+    so ship.sh --mechanical may land it with no Verdict (#2804). Review: PASS model=none is posted with no reader, so it
+    does not count. ship.sh's mechanical lane still refuses any diff that is not a pure substitution."""
+    return (template_sync_pr(pr_row) and checks_pass_at_head(pr_row) and pr_checks_all_success(pr_row)
+            and cold_review_passed_at_head(pr_row) and not review_failed_at_head(pr_row))
 
 
 def pr_has_live_fix_worker(workers, pr_row):

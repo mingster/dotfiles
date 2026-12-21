@@ -306,7 +306,7 @@ class TemplateSyncMechanicalShipTests(unittest.TestCase):
         'work_order': None,
     }
 
-    def pr(self, body=SYNC_BODY, checks='PASS', review='PASS'):
+    def pr(self, body=SYNC_BODY, checks='PASS', review='PASS', files=None):
         comments = []
         if checks:
             comments.append({'body': 'Checks: %s head=%s' % (checks, self.HEAD), 'createdAt': '2023-11-14T21:00:00Z'})
@@ -316,8 +316,8 @@ class TemplateSyncMechanicalShipTests(unittest.TestCase):
         return {
             'number': 15, 'state': 'OPEN', 'isDraft': False, 'headRefOid': self.HEAD, 'headRefName': 'template-sync',
             'mergeable': 'MERGEABLE', 'labels': [], 'body': body,
-            'files': [{'path': '.claude/agent-team-pin', 'additions': 1, 'deletions': 1},
-                      {'path': 'script/ship.sh', 'additions': 2, 'deletions': 2}],
+            'files': files or [{'path': '.claude/agent-team-pin', 'additions': 1, 'deletions': 1},
+                               {'path': 'script/ship.sh', 'additions': 2, 'deletions': 2}],
             'statusCheckRollup': [{'name': 'build', 'status': 'COMPLETED', 'conclusion': 'SUCCESS', 'isRequired': True}],
             'comments': comments,
         }
@@ -357,6 +357,21 @@ class TemplateSyncMechanicalShipTests(unittest.TestCase):
             self.assertEqual(fw.classify_open_pr(self.pr(review='FAIL'), repo='owner/app'), 'needs_fix')
             starts, _n = self.scan([self.pr(review=None)], {})
         self.assertEqual(starts, [])
+
+    def test_model_none_review_is_not_mechanical(self):
+        """pr-review.sh posts Review: PASS model=none for a docs only diff with no reader, so it never ships --mechanical."""
+        row = self.pr(review=None, files=[{'path': 'docs/agents/team.md', 'additions': 1, 'deletions': 1}])
+        row['comments'].append({'body': 'Review: PASS head=%s model=none' % self.HEAD, 'createdAt': '2023-11-14T21:00:00Z'})
+        self.assertFalse(fw.template_sync_mechanical_ready(row))
+        self.assertNotIn('--mechanical', fw.build_ship_command(self.REPO, row))
+        with patch.object(fw, 'small_lane_no_verifier', return_value=''):
+            starts, _n = self.scan([row], {})
+        self.assertEqual(starts, [])
+
+    def test_red_required_check_is_not_mechanical(self):
+        row = self.pr()
+        row['statusCheckRollup'][0]['conclusion'] = 'FAILURE'
+        self.assertFalse(fw.template_sync_mechanical_ready(row))
 
     def test_mechanical_refusal_escalates_once_and_does_not_loop(self):
         state = {}
