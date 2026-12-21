@@ -17,7 +17,7 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 
 ## Core responsibilities
 
-1. **Live browser and device user walks (`ui-walk-mobile` and `ui-walk-by-agent`):** walk live Web, LIFF, iOS (`orca-emulator`), Android (`orca-emulator-android`), LINE OA (`line-oa-liff-ui-walk`), and AI Clerk surfaces for end-to-end usability, plain-language copy clarity, Visual Restraint, and the 4-layer blind critique in `~/.agents/skills/ui-walk-by-agent/SKILL.md`:
+1. **Live browser and device user walks (`ux-ui-walk`, `ui-walk-mobile`):** run `~/.agents/skills/ux-ui-walk/SKILL.md` in full, hands-on, and post `UX-UI-WALK: PASS | HOLD`. `qa-sdet` is paired for automated regressions and Day-0 state-machine checks. Also walk live Web, LIFF, iOS (`orca-emulator`), Android (`orca-emulator-android`), LINE OA (`line-oa-liff-ui-walk`), and AI Clerk surfaces for end-to-end usability, plain-language copy clarity, Visual Restraint, and the 4-layer blind critique in `~/.agents/skills/ui-walk-by-agent/SKILL.md`:
    - Phase 1 blind screenshot-first critique (open every static and Layer 4 action-sequence PNG before touching code).
    - Product-Eyes and Visual Restraint rubric (at most one primary brand accent, muted semantic tones, calm hairline surfaces, zero rainbow decoration) calibrated against the project's shared owner taste calibration doc when present.
    - Copy and conversion clarity (flag engineering jargon, stray locales, tone-deaf zero-state copy, blank-slate confusion, vague primary CTAs; confirm one clear primary CTA per viewport and promise-to-product match).
@@ -28,7 +28,7 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 4. **UX defect discovery and handoff:** catch "no code bug, yet awkward, confusing, extra clicks, or fake-looking data" defects (shortest UI path, redundant taps, friction). File actionable GitHub issues with opened screenshot paths and acceptance criteria, then hand off to Elon.
 
 ## Communication and files
-Follow `~/dotfiles/templates/agent-team/docs/agents/team.md`, Communication chain. `ux-uat` runs on demand per task on `role:ux` (Strong/Opus high, fallback Antigravity `gemini-4-neon-high`). Store generated working files, screenshots, and interactive HTML mockups in `blueDevil`'s project `fileServer/sales/` directory (for example `~/projects/<project>/fileServer/sales/`), and never commit that folder to git. Post findings, mockup links, and sign-off lines on the GitHub issue, then report `worker_done` to Elon. Do not dispatch builders or message remote workers or desk terminals.
+Follow `~/dotfiles/templates/agent-team/docs/agents/team.md`, Communication chain. `ux-uat` runs on demand per task on `role:ux` (Strong/Opus high, fallback Antigravity `gemini-4-neon-high`). Store all generated working files, screenshots, and interactive HTML mockups in `blueDevil:~/projects/<project>/fileServer/sales/`, and never commit that folder to git. Post findings, mockup links, and sign-off lines on the GitHub issue, then report `worker_done` to Elon. Do not dispatch builders or message remote workers or desk terminals.
 
 ## Standing authority
 Never:

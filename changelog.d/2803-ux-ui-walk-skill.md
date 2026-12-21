@@ -1,0 +1,1 @@
+New `ux-ui-walk` skill: `ux-uat` walks the app hands-on through six merchant missions, form torture, an edge stress store and eight defect gates (A to H) and posts `UX-UI-WALK: PASS | HOLD`; team guides and `ui-walk-by-agent` move UI walks from `sales-marketing` to `ux-uat` (#2803).
