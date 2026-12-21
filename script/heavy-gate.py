@@ -34,14 +34,20 @@ from a killed owner does not block that reclaim. Any other hold (live group,
 malformed ledger, missing ``groups-ready``, or both ``running`` and ``quarantine``
 from interrupted cleanup) keeps capacity, is named in the wait notice, and requires
 operator
-inspection. There is no manual release.
+inspection. There is no manual release. A failed inspection alone is bounded (below).
 Reused PGIDs during reclaim may prolong a hold but never authorize killing there.
 Signals require a positively inspected live group and an unreaped direct-child
 leader, verified with waitid(WNOWAIT) before each signal when available, else ps
 of that pid (ppid ours, pgid equals pid, not zombie). Reaped or unverifiable
-leaders never authorize signals. Nested gates share the tracked ancestor group;
-their survivors keep capacity. Legacy slots without kernel authority cannot nest,
-but retain dead-PID reclaim.
+leaders never authorize killpg. When the command itself exited and was reaped,
+processes it left in its group are stopped one by one by pid and start time
+(TERM, then KILL), never killpg, and the slot is freed once none is left; a live
+pid equal to the pgid means the group was reused and is gone. Nested gates share
+the tracked ancestor group; a leftover running heavy-gate is a live nested job, so
+its survivors keep capacity. A dead owner's slot whose groups cannot be inspected
+is held for HEAVY_GATE_UNINSPECTABLE_HOLD_SECONDS (default 600), then released
+with a stderr line; a group proven live is never released by that bound.
+Legacy slots without kernel authority cannot nest, but retain dead-PID reclaim.
 Timeout and admission limits are unchanged.
 A job may declare the memory it expects to use, in MiB: --memory-mb N or
 HEAVY_GATE_MEMORY_MB (the flag wins). The amount is written as a memory file in
@@ -255,17 +261,52 @@ def recorded_groups_empty(path, members=None):
     groups = json.loads((path / 'groups').read_text())
     if not isinstance(groups, list) or any(type(pgid) is not int or pgid <= 0 for pgid in groups):
         return False
-    return all(not any(not state.startswith('Z') for state, _ in inspect(pgid)) for pgid in groups)
+    try:
+        rows = [inspect(pgid) for pgid in groups]
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise Uninspectable(exc) from exc
+    return all(not any(not state.startswith('Z') for state, _ in members) for members in rows)
+
+
+class Uninspectable(subprocess.SubprocessError):
+    """The process listing failed, so a recorded group is neither proven live nor proven empty."""
+
+
+def dead_owner_state(path, members=None):
+    """'free', 'held' or 'uninspectable' for a slot whose owner is gone. Inspect only, never signals."""
+    try:
+        if (path / 'quarantine').exists() and (path / 'running').exists():
+            return 'held'
+        return 'free' if recorded_groups_empty(path, members) else 'held'
+    except Uninspectable:
+        return 'uninspectable'
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 'held'
 
 
 def dead_owner_reclaimable(path, members=None):
     """Inspect-only reclaim when the owner is gone."""
+    return dead_owner_state(path, members) == 'free'
+
+
+def uninspectable_hold_seconds():
+    "HEAVY_GATE_UNINSPECTABLE_HOLD_SECONDS: how long an uninspectable dead-owner slot stays held, 600 when unset or invalid."
     try:
-        if (path / 'quarantine').exists() and (path / 'running').exists():
-            return False
-        return recorded_groups_empty(path, members)
-    except (OSError, ValueError, subprocess.SubprocessError):
+        seconds = float(os.environ.get('HEAVY_GATE_UNINSPECTABLE_HOLD_SECONDS', '600'))
+    except ValueError:
+        return 600.0
+    return seconds if math.isfinite(seconds) and seconds >= 0 else 600.0
+
+
+def uninspectable_hold_expired(path):
+    "Records when inspection of this slot first failed; True once that is the bound ago, so the slot never leaks forever."
+    marker = path / 'uninspectable-since'
+    try:
+        since = float(marker.read_text())
+    except (OSError, ValueError):
+        marker.write_text(repr(time.time()))
         return False
+    return time.time() - since >= uninspectable_hold_seconds()
 
 
 def groups_empty(path, members=None):
@@ -356,10 +397,16 @@ class Slots:
             if not alive(pid):
                 # prelaunch: the workload is released only after its group is
                 # published, so a dead owner here never ran anything.
-                if (not (path / 'prelaunch').exists() and (path / 'groups').exists()
-                        and not dead_owner_reclaimable(path)):
-                    self.stuck.append(path.name)
-                    continue
+                if not (path / 'prelaunch').exists() and (path / 'groups').exists():
+                    state = dead_owner_state(path)
+                    if state == 'uninspectable' and uninspectable_hold_expired(path):
+                        print(f'heavy-gate: released {path.name}: its owner is gone and its process groups could not '
+                              f'be inspected for {uninspectable_hold_seconds():g}s', file=sys.stderr, flush=True)
+                    elif state != 'free':
+                        if state == 'held':
+                            (path / 'uninspectable-since').unlink(missing_ok=True)
+                        self.stuck.append(path.name)
+                        continue
                 shutil.rmtree(path)
 
     def declared(self, paths):
@@ -503,6 +550,13 @@ def children(slots=None, nested=False):
             members = group_members(proc.pid)
             if not any(not state.startswith('Z') for state, _ in members):
                 return
+            if proc.returncode is not None:
+                # The command exited and was reaped; live members are its leftovers (#2821).
+                reason = stop_leftovers(proc.pid) if sig == signal.SIGTERM else 'leftover processes not proven stopped'
+                if reason is None:
+                    publish(absent=(proc.pid,))
+                    return
+                raise ChildProcessError(reason)
             # An unreaped direct child reserves its PID, even if it exits between
             # this check and killpg. Never reap it until the final signal is sent.
             # A saved/reaped PID or an inspection error provides no such authority.
@@ -1015,6 +1069,48 @@ def descendants(pid, lstart):
                 seen.add(child)
                 todo.append(child)
     return {(child, starts[child]) for child in seen}
+
+
+def stop_leftovers(pgid):
+    """Stop what a finished, reaped command left running in its group. None when the group is proven gone, else why not.
+
+    While a group has a member its id is never handed out as a new pid, so the members are this run's
+    descendants, and a live process whose pid is pgid is a later process in a reused group: the old
+    group is gone and nothing is signalled. A nested heavy-gate among them is a live heavy job that
+    keeps the capacity, so nothing is signalled then either. Otherwise each member is signalled by pid
+    and start time, never killpg: TERM, a 3-second grace, then KILL. Members that fork while being
+    stopped get up to three rounds."""
+    for _ in range(3):
+        live = []
+        for state, line in group_members(pgid):
+            pid = int(line.split()[1])
+            if state.startswith('Z'):
+                continue
+            if pid == pgid:
+                return None
+            start = identity(pid)
+            if start == UNKNOWN:
+                return f'cannot read the start time of leftover pid {pid}'
+            if start != GONE:
+                live.append((pid, start))
+        if not live:
+            return None
+        commands = run_ps('-p', ','.join(str(pid) for pid, _ in live), '-o', 'command=')
+        if commands is None:
+            return 'cannot read the commands of the leftover processes'
+        if re.search(r'heavy-gate\.(py|sh)\b', commands):
+            return 'a nested heavy-gate is still running'
+        print(f'heavy-gate: the command left pgid={pgid} running; stopping pids '
+              + ' '.join(str(pid) for pid, _ in live), file=sys.stderr, flush=True)
+        for pid, start in live:
+            signal_if_same(pid, start, signal.SIGTERM)
+        left = wait_gone(live, 3)
+        for pid, start in left:
+            signal_if_same(pid, start, signal.SIGKILL)
+        left = wait_gone(left, 2)
+        if left:
+            return 'still running after KILL: pids ' + ' '.join(str(pid) for pid, _ in left)
+    return 'still forking new processes after three rounds'
 
 
 def marker_path(root, key):

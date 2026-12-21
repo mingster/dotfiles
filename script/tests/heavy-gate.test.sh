@@ -165,6 +165,7 @@ with open(sys.argv[1], 'a', buffering=1) as f:
              mock.patch.object(module.subprocess, 'Popen', side_effect=popen), \
              mock.patch.object(module.os, 'waitid', return_value=None, create=True), \
              mock.patch.object(module.os, 'killpg', side_effect=killpg) as signals, \
+             mock.patch.object(module, 'stop_leftovers', return_value='fixture leftovers not stopped'), \
              mock.patch.object(module.subprocess, 'run', side_effect=run):
             if live_child:
                 # No host process is launched: this is the still-running child seam.
@@ -242,6 +243,7 @@ with open(sys.argv[1], 'a', buffering=1) as f:
                 self.cleanup_gate(PermissionError(1, 'denied'), ['S'], sig, live_child=True)
 
     def test_reaped_or_unknown_generation_never_signals_recorded_group(self):
+        # A live pid equal to a reaped leader's pgid is a reused group: nothing is signalled and the slot is freed (#2821).
         self.config(1)
         for reaped, inspection, snapshot_error in (
                 (True, None, None), (False, ChildProcessError(), None),
@@ -266,10 +268,12 @@ with open(sys.argv[1], 'a', buffering=1) as f:
                          proc if command[-1:] == ['fixture'] else real_popen(command, *a, **kw)), \
                      mock.patch.object(module.subprocess, 'run', side_effect=run), \
                      mock.patch.object(module.os, 'waitid', side_effect=inspection, create=True), \
+                     mock.patch.object(module.os, 'kill') as kill, \
                      mock.patch.object(module.os, 'killpg') as killpg:
                     self.assertEqual(module.gate(args), 7)
                     killpg.assert_not_called()
-                    self.assertTrue(list((self.root/'.cache/heavy-gate').glob('slot-*')))
+                    self.assertFalse([call for call in kill.call_args_list if call.args[1] != 0])
+                    self.assertEqual(bool(list((self.root/'.cache/heavy-gate').glob('slot-*'))), not reaped)
 
     def test_each_signal_requires_fresh_unreaped_child_authorization(self):
         self.config(1)
@@ -1289,6 +1293,54 @@ while not pathlib.Path(sys.argv[3]).exists():
         self.wait_for(done.exists)
         self.finish(self.job('after-survivor'))
         self.assertEqual(list((self.root/'.cache/heavy-gate').glob('slot-*')), [])
+
+    def test_live_heavy_job_keeps_its_slot_and_is_not_signalled(self):
+        # (a) #2821: a running gated command holds its slot; a second gate is not admitted and the job ends normally.
+        self.config(slots=1)
+        holder = self.job('holder', hold=True)
+        self.wait_for(lambda: self.events())
+        self.env['HEAVY_GATE_WAIT_CAP_SECONDS'] = '1'
+        self.finish(self.run_gate(['true']), module.WAIT_CAP_STATUS)
+        self.release('holder')
+        self.finish(holder)
+        self.assertEqual([e.split()[1] for e in self.events()], ['start', 'end'])
+        self.assertEqual(list((self.root/'.cache/heavy-gate').glob('slot-*')), [])
+
+    def test_leftover_of_finished_command_is_stopped_and_frees_the_slot(self):
+        # (b) #2821: a finished command that leaves a TERM-ignoring child behind no longer leaks its slot.
+        self.config(slots=1)
+        pidfile = self.root/'leftover'
+        _, err = self.finish(self.run_gate(['bash', '-c',
+            f'(trap "" TERM; exec sleep 300) >/dev/null 2>&1 & echo $! > {pidfile}']))
+        leftover = int(pidfile.read_text())
+        self.assertIn(f'stopping pids {leftover}', err)
+        self.assertNotIn('capacity held', err)
+        self.assertEqual(module.identity(leftover), module.GONE)
+        self.assertEqual(list((self.root/'.cache/heavy-gate').glob('slot-*')), [])
+        self.finish(self.job('after-leftover'))
+
+    def test_uninspectable_dead_owner_slot_is_released_after_the_bound(self):
+        # (b) #2821: a slot whose groups cannot be inspected is held, then released once the bound has passed.
+        slot = self.seed_slot(quarantine=True)
+        def failing(_pgid):
+            raise subprocess.CalledProcessError(1, ['ps'])
+        self.assertFalse(self.try_reclaim(failing))
+        self.assertFalse(self.try_reclaim(failing))
+        self.assertTrue(slot.exists())
+        (slot/'uninspectable-since').write_text(repr(time.time() - 601))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertTrue(self.try_reclaim(failing))
+        self.assertIn('released slot-1', err.getvalue())
+
+    def test_live_group_of_dead_owner_is_never_released_by_the_bound(self):
+        # (a) #2821: the bound covers only failed inspection; a group proven live keeps its slot.
+        slot = self.seed_slot(quarantine=True)
+        self.env['HEAVY_GATE_UNINSPECTABLE_HOLD_SECONDS'] = '0'
+        for _ in range(3):
+            self.assertFalse(self.try_reclaim(self.live_members))
+        self.assertTrue(slot.exists())
+        self.assertFalse((slot/'uninspectable-since').exists())
 
     def test_nested_gate_runs_inside_the_held_slot(self):
         self.config(slots=1)
