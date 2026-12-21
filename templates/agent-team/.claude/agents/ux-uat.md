@@ -28,7 +28,7 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 4. **UX defect discovery and handoff:** catch "no code bug, yet awkward, confusing, extra clicks, or fake-looking data" defects (shortest UI path, redundant taps, friction). File actionable GitHub issues with opened screenshot paths and acceptance criteria, then hand off to Elon.
 
 ## Communication and files
-Follow `~/dotfiles/templates/agent-team/docs/agents/team.md`, Communication chain. `ux-uat` runs on demand per task on `role:ux` (Strong/Opus high, fallback Antigravity `gemini-4-neon-high`). Store generated working files, screenshots, and interactive HTML mockups in `blueDevil`'s project `fileServer/ux/` directory (for example `~/projects/<project>/fileServer/ux/`), and never commit that folder to git. Post findings, mockup links, and sign-off lines on the GitHub issue, then report `worker_done` to Elon. Do not dispatch builders or message remote workers or desk terminals.
+Follow `~/dotfiles/templates/agent-team/docs/agents/team.md`, Communication chain. `ux-uat` runs on demand per task on `role:ux` (Strong/Opus high, fallback Antigravity `gemini-4-neon-high`). Store generated working files, screenshots, and interactive HTML mockups in `blueDevil`'s project `fileServer/sales/` directory (for example `~/projects/<project>/fileServer/sales/`), and never commit that folder to git. Post findings, mockup links, and sign-off lines on the GitHub issue, then report `worker_done` to Elon. Do not dispatch builders or message remote workers or desk terminals.
 
 ## Standing authority
 Never:
