@@ -254,6 +254,45 @@ class RuleChecksTest(unittest.TestCase):
             f.write(VALID.replace("agent=claude", "agent=anthropic"))
         self.assert_denied(self.bash(f"gh pr create --title x --body \"$(cat '{path}')\""), "Builder:")
 
+    # Row 6 regressions from the PR #2811 review: substitutions, fd redirections, <<\EOF
+    def test_command_substitution_in_other_flags_keeps_later_flags(self):
+        self.assertIsNone(self.bash(f'gh pr create --head $(git branch --show-current) --title fix --body "{VALID}"'))
+        self.assertIsNone(self.bash("gh pr create --head $(git branch --show-current) --fill"))
+        self.assertIsNone(self.bash(f'gh pr create --title "$(git log -1 --format="%s (fix)")" --body "{VALID}"'))
+        self.assert_denied(self.bash('gh pr edit 123 --title "$(git log -1 --format="%s (fix)")" --body "short"'), "Self-check")
+        self.assert_denied(self.bash('gh pr edit 123 --title "`git log -1 --format="%s; x"`" --body "short"'), "Self-check")
+
+    def test_fd_redirections_keep_later_flags(self):
+        bad = VALID.replace("agent=claude", "agent=anthropic")
+        self.assert_denied(self.bash(f"gh pr create --title fix --body-file - 2>&1 <<'EOF'\n{bad}EOF"), "Builder:")
+        self.assertIsNone(self.bash(f'gh pr create 2>&1 --title fix --body "{VALID}"'))
+        self.assert_denied(self.bash('gh pr edit 1 &>/dev/null --body "short"'), "Self-check")
+
+    def test_backslash_quoted_heredoc(self):
+        self.assertIsNone(self.bash(f"gh pr create --title fix --body-file - <<\\EOF\n{VALID}EOF"))
+        bad = VALID.replace("agent=claude", "agent=anthropic")
+        self.assert_denied(self.bash(f"gh pr create --title fix --body-file - <<\\EOF\n{bad}EOF"), "Builder:")
+        self.assertIsNone(self.bash('cat <<\\EOF\ngh pr create --title x --body "short"\nEOF'))
+
+    def test_two_heredocs_on_one_line(self):
+        bad = VALID.replace("agent=claude", "agent=anthropic")
+        self.assert_denied(self.bash(f"cat <<A >x; gh pr create --title fix --body-file - <<B\nhello\nA\n{bad}B"), "Builder:")
+
+    def test_flag_values_are_not_read_as_flags(self):
+        self.assertIsNone(self.bash("gh pr edit 123 --title -b --add-label bug"))
+
+    def test_attached_short_flags_and_ansi_c_quotes(self):
+        self.assert_denied(self.bash('gh pr edit 1 -b"short"'), "Self-check")
+        bad = VALID.replace("agent=claude", "agent=anthropic").replace("\n", "\\n")
+        self.assert_denied(self.bash(f"gh pr create --title x --body $'{bad}'"), "Builder:")
+
+    def test_non_utf8_repo_check_output_denies(self):
+        self.with_repo_check("#!/usr/bin/env bash\nprintf 'bad \\377 byte\\n'\nexit 1\n")
+        self.assert_denied(self.bash(f'gh pr create --title x --body "{VALID}"'), "bad")
+
+    def test_hook_is_executable(self):
+        self.assertTrue(os.access(HOOK, os.X_OK))
+
     def test_broken_gate_denies(self):
         path = os.path.join(self.dir, "gate")
         with open(path, "w") as f:

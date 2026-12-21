@@ -36,12 +36,18 @@ FENCE = re.compile(r"^\s*(```|~~~)")
 INLINE_CODE = re.compile(r"`[^`\n]*`")
 AGENTS_LIMIT = 200
 GH_PR_BODY = re.compile(r"(^|[;&|(]\s*|\s)gh\s+pr\s+(create|edit)\b")
-HEREDOC_DELIM = re.compile(r"(-?)[ \t]*(['\"]?)([\w.-]+)\2")
-CAT_HEREDOC = re.compile(r"\$\(\s*cat\s*<<(-?)[ \t]*(['\"]?)([\w.-]+)\2[ \t]*\n")
+HEREDOC_DELIM = re.compile(r"(-?)[ \t]*(\\?)(['\"]?)([\w.-]+)\3")
+CAT_HEREDOC = re.compile(r"\$\(\s*cat\s*<<(-?)[ \t]*(\\?)(['\"]?)([\w.-]+)\3[ \t]*\n")
+ANSI_C_ESCAPE = re.compile(r"\\(.)", re.S)
 CAT_FILE = re.compile(r"^\$\((?:cat\s+|<\s*)(['\"]?)([^\s$()`'\"]+)\1\s*\)$")
 ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
 KEYWORDS = ("then", "do", "else", "!", "{", "time")
-REDIRECTS = ("<<<", "<<", "<", ">", ">>")
+OPERATORS = ("<<<", "&>>", "&&", "||", "<<", ">>", ">&", "<&", "&>", ">|")
+REDIRECTS = ("<<<", "&>>", "<<", "<", ">", ">>", ">&", "<&", "&>", ">|")
+VALUE_FLAGS = ("--title", "-t", "--base", "-B", "--head", "-H", "--label", "-l", "--assignee", "-a",
+               "--reviewer", "-r", "--milestone", "-m", "--project", "-p", "--template", "-T", "--repo", "-R",
+               "--recover", "--add-label", "--remove-label", "--add-reviewer", "--remove-reviewer",
+               "--add-assignee", "--remove-assignee", "--add-project", "--remove-project")
 BODY_FLAGS = ("--body", "-b", "--body-file", "-F")
 FILL_FLAGS = ("--fill", "--fill-first", "--fill-verbose", "-f")
 BUILDER_EXAMPLE = ("Valid example: 'Builder: agent=claude model=opus' "
@@ -84,6 +90,8 @@ def heredoc_body(text, i, dash, delim, paren=False):
         end = len(text) if end < 0 else end
         start = i + (len(text[i:end]) - len(text[i:end].lstrip("\t")) if dash else 0)
         line = text[start:end]
+        if line == delim and not paren:
+            return "".join(body), min(end + 1, len(text))
         if line == delim or (paren and line.startswith(delim) and line[len(delim):].lstrip(" \t").startswith(")")):
             return "".join(body), start + len(delim)
         body.append(line + "\n")
@@ -96,11 +104,44 @@ def cat_heredoc(text, i):
     m = CAT_HEREDOC.match(text, i)
     if not m:
         return None
-    body, j = heredoc_body(text, m.end(), m.group(1), m.group(3), paren=True)
+    body, j = heredoc_body(text, m.end(), m.group(1), m.group(4), paren=True)
     close = re.compile(r"\s*\)").match(text, j)
     if not close:
         return None
-    return body.rstrip("\n"), not m.group(2) and bool(re.search(r"[$`]", body)), close.end()
+    return body.rstrip("\n"), not (m.group(2) or m.group(3)) and bool(re.search(r"[$`]", body)), close.end()
+
+
+def skip_dquote(text, j):
+    """Index just past the double quoted string starting at text[j]."""
+    k = j + 1
+    while text[k] != '"':
+        k = skip_subst(text, k) if text[k] == "`" or text.startswith("$(", k) else k + (2 if text[k] == "\\" else 1)
+    return k + 1
+
+
+def skip_subst(text, i):
+    """Index just past the `$(...)` or backtick substitution starting at text[i]. An unclosed one raises."""
+    if text[i] == "`":
+        j = i + 1
+        while text[j] != "`":
+            j += 2 if text[j] == "\\" else 1
+        return j + 1
+    depth, j = 0, i + 1
+    while True:
+        c = text[j]
+        if c == "\\":
+            j += 2
+        elif c == "'":
+            j = text.index("'", j + 1) + 1
+        elif c == '"':
+            j = skip_dquote(text, j)
+        elif c == "`" or text.startswith("$(", j):
+            j = skip_subst(text, j)
+        else:
+            depth += {"(": 1, ")": -1}.get(c, 0)
+            j += 1
+            if depth == 0:
+                return j
 
 
 def shell_words(text):
@@ -109,7 +150,8 @@ def shell_words(text):
     expands is True when the shell would change the word: a $ or backtick that is not escaped and not
     inside single quotes. A `<<DELIM` outside quotes and comments is a heredoc: the word after its
     ("<<", None) is the body, read from the lines after the command line. `$(cat <<DELIM ... DELIM)`
-    is read as its body. An unterminated quote raises, which lets the call through."""
+    is read as its body; any other `$(...)` or backtick substitution stays whole in its word. An
+    unterminated quote raises, which lets the call through."""
     out, buf, expands, started, pending, i, n = [], [], False, False, [], 0, len(text)
     while i < n:
         c = text[i]
@@ -130,6 +172,11 @@ def shell_words(text):
                     buf.append(held[0])
                     expands, i = expands or held[1], held[2]
                     continue
+                if text[i] == "`" or text.startswith("$(", i):
+                    end = skip_subst(text, i)
+                    buf.append(text[i:end])
+                    expands, i = True, end
+                    continue
                 if text[i] == "\\" and text[i + 1] in '$`"\\\n':
                     if text[i + 1] != "\n":
                         buf.append(text[i + 1])
@@ -149,13 +196,13 @@ def shell_words(text):
             if c in " \t":
                 i += 1
                 continue
-            op = next(o for o in ("<<<", "&&", "||", "<<", ">>", c) if text.startswith(o, i))
+            op = next(o for o in OPERATORS + (c,) if text.startswith(o, i))
             out.append((op, None))
             i += len(op)
             delim = HEREDOC_DELIM.match(text, i) if op == "<<" else None
             if delim:
                 out.append(None)
-                pending.append((len(out) - 1, delim.group(1), delim.group(3), delim.group(2)))
+                pending.append((len(out) - 1, delim.group(1), delim.group(4), delim.group(2) or delim.group(3)))
                 i = delim.end()
             elif op == "\n":
                 for at, dash, word, quoted in pending:
@@ -167,6 +214,19 @@ def shell_words(text):
             if held:
                 buf.append(held[0])
                 expands, started, i = expands or held[1], True, held[2]
+                continue
+            if c == "`" or text.startswith("$(", i):
+                end = skip_subst(text, i)
+                buf.append(text[i:end])
+                expands, started, i = True, True, end
+                continue
+            if text.startswith("$'", i):
+                end = i + 2
+                while text[end] != "'":
+                    end += 2 if text[end] == "\\" else 1
+                buf.append(ANSI_C_ESCAPE.sub(lambda m: {"n": "\n", "t": "\t"}.get(m.group(1), m.group(1)),
+                                             text[i + 2:end]))
+                started, i = True, end + 1
                 continue
             expands = expands or c in "$`"
             buf.append(c)
@@ -225,22 +285,32 @@ def resolve_body(flag, value, expands, args, cwd):
 
 def pr_body(verb, args, cwd):
     """(True, body) when the PR body is gated (body None when unreadable), (False, None) when not."""
-    found, body = False, None
-    for i, (t, expands) in enumerate(args):
-        if expands is None or (i and args[i - 1][1] is None):
+    found, fill, body, i = False, False, None, 0
+    while i < len(args):
+        t, expands = args[i]
+        i += 1
+        if expands is None or (i > 1 and args[i - 2][1] is None):
             continue
-        flag, value = t.split("=", 1) if t.startswith("-") and "=" in t else (t, None)
+        if t[:2] in ("-b", "-F") and len(t) > 2 and t[2] != "=":
+            flag, value = t[:2], t[2:]
+        else:
+            flag, value = t.split("=", 1) if t.startswith("-") and "=" in t else (t, None)
+        fill = fill or flag in FILL_FLAGS
+        if flag in VALUE_FLAGS and value is None:
+            i += 1
+            continue
         if flag not in BODY_FLAGS:
             continue
         if value is None:
-            if i + 1 >= len(args):
+            if i >= len(args):
                 continue
-            value, expands = args[i + 1]
+            value, expands = args[i]
+            i += 1
         found = True
         body = resolve_body(flag, value, expands, args, cwd)
     if found:
         return True, body
-    if verb == "edit" or any(t.split("=", 1)[0] in FILL_FLAGS for t, _ in args):
+    if verb == "edit" or fill:
         return False, None
     return True, ""
 
@@ -275,10 +345,10 @@ def repo_check_output(body, cwd):
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
         path = f.name
     try:
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8", errors="replace") as f:
             f.write(body)
         proc = subprocess.Popen(["bash", script, path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, cwd=root, start_new_session=True)
+                                stderr=subprocess.STDOUT, text=True, errors="replace", cwd=root, start_new_session=True)
         try:
             output, _ = proc.communicate(timeout=5)
         except subprocess.TimeoutExpired:
@@ -310,7 +380,7 @@ def check_pr_body(command, cwd):
             return
         try:
             output = repo_check_output(body, cwd)
-        except OSError as e:
+        except Exception as e:
             output = "bin/check-pr-body.sh could not run (%s), so the body was not checked." % e
         if output:
             deny("PR body rejected by bin/check-pr-body.sh before the PR was sent:\n" + output)
