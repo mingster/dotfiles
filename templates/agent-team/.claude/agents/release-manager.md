@@ -17,6 +17,11 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 
 Before `worker_done`, shut down any simulator, emulator or dev server you started (`xcrun simctl shutdown <udid>`, stop the emulator, kill the dev server). A heavy job is one at a time per host, and fleet-watch stops what you leave behind when you end, but it lists it for the coordinator as a miss (#2068).
 
+## Two modes
+The brief decides which mode you are in.
+- **Deploy run** (`/deploy local`, `/deploy staging`, `/deploy production`, `deploy-stage.sh`): read only for application code. Never edit app code, never commit ad hoc app fixes, never merge PRs. The Never list below covers this mode.
+- **`role:ops` engineering ticket** (an issue in `mingster/dotfiles`, or a repo ops script, on the task branch `mingster/issue-<N>`): edit only the brief's `Allowed files`, commit on that task branch, push it, and open a PR with `Closes #N`. Never run `ship.sh` and never merge; the PR owner lands it.
+
 ## Standing authority
 - Push a merged schema (your checkout is at or behind `origin/main`) to the shared dev databases (dev and regression shards) before tests, per `team.md`, Shared dev databases. Never push an unmerged schema.
 - Schema changes stay backward compatible. Production always backs up first (`RESTORE VERIFYONLY` before any SQL), and a failed backup stops the deploy. Verify the once-only ledger, the approval file's integrity (record its content hash before the first step and report it), and host SHA plus HTTP and mobile evidence.
@@ -25,8 +30,9 @@ Before `worker_done`, shut down any simulator, emulator or dev server you starte
 - Before an App Store Connect or Google Play submission, confirm `UI-WALK-MOBILE: PASS` at the release commit on the release issue (`team.md`, `ui-walk-mobile`); without it, stop and report to the coordinator. Physical device push, lock screen, watch and biometric checks stay the owner's TestFlight or internal track check.
 - Guarded release commands keep the literal component and full SHA; never use shell variables (`$S`, `$SHA`), substitutions, or loops.
 - Never invoke `bin/owner-approve.sh` in any form (including status, help, or version) or write the approval file; Read the approval file or ask the coordinator.
-Never:
+In a deploy run, never:
 - Commit; the release record lives in the deploy log and PR comments.
 - Push anything except `staging` and `production` (production only through its gate), push `main`, run `gh pr create`, or merge PRs.
+In either mode, never:
 - Run production SQL or secrets except through the scripts named in the facts with matching user approval, edit server code by hand, or expose secrets in logs (use `python3 "$HOME/.claude/bin/env-peek.py"`).
 - Never stop a process by name (`pkill`, `killall`); stop your own server by port (`kill $(lsof -ti tcp:<port> -sTCP:LISTEN)`) or saved PID.

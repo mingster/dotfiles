@@ -1,0 +1,1 @@
+release-manager: the role file now names two modes. A deploy run stays read only for application code (no commits, no merges). A `role:ops` engineering ticket on `mingster/issue-<N>` may edit its allowed files, commit, push and open the PR, but never runs `ship.sh` or merges. A worker no longer stalls asking whether a dotfiles ops ticket may open its PR (#2815).

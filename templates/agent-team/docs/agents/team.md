@@ -12,7 +12,7 @@ Issues and PRs are the record.
 | qa-sdet | `qa-sdet.md` | Verifier Verdict (`post-verdict.sh`), Playwright runs, weekly swarm live lanes |
 | secops-finops | `secops-finops.md` | Money and auth PR reviews, reconciliation |
 | support-csm | `support-csm.md` | Triage, reply drafts, pain points |
-| release-manager | `release-manager.md` | Daily staging (`daily-run.md`); production, rollback per Gated actions |
+| release-manager | `release-manager.md` | Daily staging (`daily-run.md`); production, rollback per Gated actions. Deploy runs stay read only for app code (no commits, no merges); a `role:ops` ticket commits on `mingster/issue-<N>`, pushes and opens the PR, never `ship.sh` |
 | sales-marketing | `sales-marketing.md` | Role charter for the always-on `bot:sales-agent` (positioning, self-serve acquisition, public pricing and marketing copy, store listings, campaigns, inbound sales leads; never a one-off worker) |
 | ux-uat | `ux-uat.md` | On-demand product UX and UAT role (`role:ux`; blind user walks, interactive HTML mockups and `UI-MOCKUP: PASS`, Playground 6-vertical demo-data polishing; never a persistent bot) |
 

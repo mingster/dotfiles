@@ -779,6 +779,30 @@ class GrillRecordDoc(unittest.TestCase):
             self.assertIn(needle, text)
 
 
+class ReleaseManagerModes(unittest.TestCase):
+    """release-manager.md keeps the deploy run restriction and the role:ops PR authority (#2815)."""
+    ROLE = os.path.normpath(os.path.join(
+        os.path.dirname(HOOK), "..", "agents", "release-manager.md"))
+    DEPLOY = ("**Deploy run**", "read only for application code", "Never edit app code",
+              "never commit ad hoc app fixes", "never merge PRs", "In a deploy run, never:")
+    OPS = ("**`role:ops` engineering ticket**", "`mingster/issue-<N>`", "`Allowed files`",
+           "commit on that task branch", "open a PR with `Closes #N`", "Never run `ship.sh`")
+
+    @classmethod
+    def missing(cls, text):
+        return [n for n in cls.DEPLOY + cls.OPS if n not in text]
+
+    def test_role_file_states_both_modes(self):
+        with open(self.ROLE) as f:
+            self.assertEqual(self.missing(f.read()), [])
+
+    def test_removing_the_deploy_restriction_fails(self):
+        with open(self.ROLE) as f:
+            lines = f.read().splitlines()
+        stripped = "\n".join(l for l in lines if not l.startswith("- **Deploy run**"))
+        self.assertIn("read only for application code", self.missing(stripped))
+
+
 class GrillGateRepo(Gate):
     """A spec naming dotfiles#<n> reads that issue in the dotfiles repo, not the project's own."""
     def setUp(self):
