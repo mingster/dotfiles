@@ -2,6 +2,9 @@
 
 # Dotfiles and AI agent team
 
+> [!NOTE]
+> This is a personal development environment and multi-agent engineering harness, kept public for reference. You are welcome to fork it and adapt it freely. External pull requests, issues and support requests are not actively solicited.
+
 ## What this is
 
 This repository does two things:
