@@ -2267,7 +2267,7 @@ case " \$* " in
     [ -n "\${CC_SCREEN:-}" ] || exit 1
     jq -cn --arg t "\$CC_SCREEN" '{ok:true,result:{terminal:{tail:(\$t | split("\n"))}}}'
     exit 0 ;;
-  *" orchestration worker-stop "*|*" worktree rm "*)
+  *" orchestration worker-stop "*|*" orchestration worker-release "*|*" worktree rm "*)
     printf '%s\n' "\$0 \$*" >>"\${ORCA_STUB_LOG:-/dev/null}"
     exit 0 ;;
 esac
@@ -2370,11 +2370,14 @@ for cc_screen in "Make auto mode your default permission mode?
 > 1. Yes, set auto mode as my default permission mode
   2. No, keep bypass and don't ask again" "Welcome to Claude Code
 Choose the text style that looks best with your terminal" "Select login method:
-> 1. Claude account with subscription"; do
+> 1. Claude account with subscription" "Make auto mode your default permission mode?
+❯ Yes, set auto mode as my default permission mode
+  No, keep bypass permissions" "│ ❯ 1. Yes, use auto mode next time too │" "  2. No, keep bypass permissions"; do
   CC_SCREEN=$cc_screen cc_start claude claude-sonnet-5-5-medium
   [ "$cc_ec" = 11 ] && ok || bad "2818: an interactive Claude prompt exits 11 ($cc_ec) $(cat "$tmp/cc.err")"
   tail -1 "$tmp/cc.err" | grep -q '^claude-prompt: ' && ok || bad "2818: last stderr line starts claude-prompt ($(tail -1 "$tmp/cc.err"))"
   grep -q 'orchestration worker-stop --dispatch ctx_rem' "$tmp/orca-cc.log" && ok || bad "2818: the prompt stops the dispatch ($(cat "$tmp/orca-cc.log"))"
+  grep -q 'orchestration worker-release --dispatch ctx_rem' "$tmp/orca-cc.log" && ok || bad "2818: the prompt releases the dispatch ($(cat "$tmp/orca-cc.log"))"
   grep -q 'terminal send' "$tmp/orca-cc.log" && bad "2818: nothing is typed into the prompt" || ok
 done
 # A screen with work under way passes and is not stopped, even when the brief quotes a prompt's wording.

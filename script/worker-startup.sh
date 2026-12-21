@@ -1112,8 +1112,9 @@ agy_stop_dispatch() { # <dispatch> [environment]
 # A Claude worker runs unattended (#2818). An interactive Claude prompt at start (the auto mode offer after a CLI upgrade,
 # first run onboarding, sign in, the bypass warning) takes the injected brief and leaves the worker idle at ctx 0%.
 CLAUDE_PROMPT_EXIT=11
-# Prompts match on their numbered option lines, so a brief that only quotes their wording does not.
-CLAUDE_PROMPT_RE='[0-9]\. (yes, set auto mode|yes, use auto mode|no, keep bypass|yes, i accept|claude account with subscription)|choose the text style that looks best'
+# Prompts match on their option lines (a pointer, border or number may lead), so a brief that quotes their wording
+# inside a sentence does not.
+CLAUDE_PROMPT_RE='^[^[:alnum:]]*([0-9]+\.[[:space:]]*)?(yes, set auto mode|yes, use auto mode|no, keep bypass|yes, i accept|claude account with subscription)|choose the text style that looks best'
 
 # Before a local Claude start, the Claude settings (WORKER_STARTUP_CLAUDE_CONFIG_DIR, else CLAUDE_CONFIG_DIR, else
 # ~/.claude) keep bypassPermissions as the default mode with the bypass warning skipped (owner 2026-12-21, so the
@@ -1166,6 +1167,10 @@ surface_claude_screen() { # <agent> <worker-start json> [environment]
     if grep -qiE "$CLAUDE_PROMPT_RE" <<<"$text"; then
       "$orca" orchestration worker-stop --dispatch "$dispatch" ${env:+--environment "$env"} >/dev/null 2>&1 \
         || echo "worker-startup: could not stop $dispatch after the Claude prompt" >&2
+      [ -z "$env" ] || "$orca" orchestration worker-release --dispatch "$dispatch" --environment "$env" >/dev/null 2>&1 \
+        || echo "worker-startup: could not release $dispatch on $env after the Claude prompt" >&2
+      "$orca" orchestration worker-release --dispatch "$dispatch" >/dev/null 2>&1 \
+        || echo "worker-startup: could not release $dispatch after the Claude prompt" >&2
       CLAUDE_PROMPT_SHOWN=$(grep -oiE "$CLAUDE_PROMPT_RE" <<<"$text" | head -1)
       return "$CLAUDE_PROMPT_EXIT"
     fi
