@@ -80,7 +80,7 @@ jobs:
               esac
             done
             if [ "$needs_bun" = false ]; then
-              if printf '%s\n' "$list_out" | grep -Eq '^Selected: .*(bun|team-audit|prepend-recent-change|\.ts$)'; then
+              if printf '%s\n' "$list_out" | grep -Eq '^Selected: .*(bun|team-audit|prepend-recent-change|head-checks-bash-path|\.ts$)'; then
                 needs_bun=true
               fi
             fi

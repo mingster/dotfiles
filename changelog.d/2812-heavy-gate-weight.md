@@ -1,0 +1,1 @@
+* `head-checks.sh` picks a step's heavy-gate weight from its checks line, so a changed file named `playwright.config.ts` no longer gates `shellcheck` as weight 2. `heavy-gate.py` now gives a weight above the host's slot count every slot instead of failing, so a weight 2 step runs on a 1-slot host (#2812).

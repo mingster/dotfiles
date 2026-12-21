@@ -1596,8 +1596,10 @@ def run_gate(args, job):
               'it will run alone among jobs that declare memory', file=sys.stderr, flush=True)
     settings = config()
     count = settings['slots']
-    if count < 1 or args.weight < 1 or args.weight > count:
-        raise ValueError('weight must be positive and no greater than slots')
+    if count < 1 or args.weight < 1:
+        raise ValueError('weight must be positive')
+    # A weight above this host's slots takes every slot, so a 1-slot host still runs a weight 2 job (#2812).
+    args.weight = min(args.weight, count)
     if not args.command or args.command[0] != '--' or len(args.command) < 2:
         raise ValueError('usage: heavy-gate.sh [--weight N] -- <cmd...>')
     long_job = job_class() == 'long' and count > 1
