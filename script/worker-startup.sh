@@ -59,6 +59,11 @@
 # exit 10: it falls back to claude in process. Without the variable the in process fallback is unchanged.
 # A verifier start (role qa-sdet or a Type: verify brief) on antigravity never swaps to claude: on a host signed out of agy it
 # exits 4 before the start, or undoes the start after the sign-in screen and exits 4 (#1966, agy_host_rule).
+# A local claude start sets permissions.defaultMode=bypassPermissions plus skipDangerousModePermissionPrompt in the
+# Claude settings.json (ensure_claude_worker_settings). With no claude CLI it warns and writes nothing; an unreadable or
+# malformed settings.json exits 2 and leaves the file alone. A claude start whose screen shows an interactive
+# Claude prompt within WORKER_STARTUP_CLAUDE_WAIT seconds (default 20) is stopped and exits 11, last stderr line
+# "claude-prompt: ..." (#2818).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -1102,6 +1107,69 @@ surface_antigravity_screen() { # <agent> <worker-start json> [environment] [nost
 agy_stop_dispatch() { # <dispatch> [environment]
   "$orca" orchestration worker-stop --dispatch "$1" ${2:+--environment "$2"} >/dev/null 2>&1 \
     || echo "worker-startup: could not stop $1 after the agy sign-in screen" >&2
+}
+
+# A Claude worker runs unattended (#2818). An interactive Claude prompt at start (the auto mode offer after a CLI upgrade,
+# first run onboarding, sign in, the bypass warning) takes the injected brief and leaves the worker idle at ctx 0%.
+CLAUDE_PROMPT_EXIT=11
+CLAUDE_PROMPT_RE='auto mode (as my|your) default permission mode|keep bypass|choose the text style|select login method|yes, i accept'
+
+# Before a local Claude start where the claude CLI resolves (else it warns and writes nothing: Orca reports the start), the Claude settings (WORKER_STARTUP_CLAUDE_CONFIG_DIR, else
+# CLAUDE_CONFIG_DIR, else ~/.claude) keep bypassPermissions as the default mode with the bypass warning skipped (owner
+# 2026-12-21, so the PreToolUse hooks stay the only gate). Only those two keys change, through a temp file and mv. A linked
+# settings.json is never written; an unreadable or malformed one refuses the start and stays as it was.
+ensure_claude_worker_settings() {
+  local dir f tmp set_keys
+  PATH="$PATH:$(automation_tool_path)" command -v claude >/dev/null 2>&1 \
+    || { echo "worker-startup: claude CLI not found on PATH or in ~/.local/bin, Claude settings left unchanged (#2818)" >&2; return 0; }
+  dir=${WORKER_STARTUP_CLAUDE_CONFIG_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
+  f=$dir/settings.json
+  set_keys='.permissions.defaultMode = "bypassPermissions" | .skipDangerousModePermissionPrompt = true'
+  [ -d "$dir" ] || return 0
+  if [ -L "$f" ]; then
+    jq -e '.permissions.defaultMode == "bypassPermissions"' "$f" >/dev/null 2>&1 \
+      || echo "worker-startup: $f is a link, left unchanged: its permissions.defaultMode is not bypassPermissions (#2818)" >&2
+    return 0
+  fi
+  if [ -e "$f" ]; then
+    { [ -r "$f" ] && jq -e 'type == "object"' "$f" >/dev/null 2>&1; } \
+      || { echo "worker-startup: $f is unreadable or not a JSON object, fix it before a Claude start (#2818)" >&2; return 1; }
+    jq -e '.permissions.defaultMode == "bypassPermissions" and .skipDangerousModePermissionPrompt == true' "$f" >/dev/null 2>&1 \
+      && return 0
+  fi
+  tmp=$(mktemp "$dir/.settings.json.XXXXXX") || return 1
+  if [ -e "$f" ]; then
+    cp -p "$f" "$tmp" && jq "$set_keys" "$f" >"$tmp" && mv -f "$tmp" "$f"
+  else
+    jq -n "$set_keys" >"$tmp" && mv -f "$tmp" "$f"
+  fi || { rm -f "$tmp"; echo "worker-startup: could not write $f (#2818)" >&2; return 1; }
+  echo "worker-startup: set permissions.defaultMode=bypassPermissions and skipDangerousModePermissionPrompt in $f" >&2
+}
+
+# After a Claude start, read the worker screen for up to WORKER_STARTUP_CLAUDE_WAIT seconds (default 20). An interactive
+# Claude prompt stops the dispatch and returns CLAUDE_PROMPT_EXIT; a screen with work under way, an empty screen or a
+# failed read returns 0. Nothing is typed into the prompt: answering it stays a person's step.
+surface_claude_screen() { # <agent> <worker-start json> [environment]
+  local agent=$1 start_json=$2 env=${3:-} dispatch handle screen text end
+  [ "$agent" = claude ] || return 0
+  dispatch=$(jq -r '.result.dispatchId // empty' <<<"$start_json" 2>/dev/null || true)
+  handle=$(jq -r '.result.terminal | if type == "object" then (.handle // .id // empty) else (. // empty) end' <<<"$start_json" 2>/dev/null || true)
+  [ -n "$dispatch" ] && [ -n "$handle" ] || return 0
+  end=$((SECONDS + ${WORKER_STARTUP_CLAUDE_WAIT:-20}))
+  while :; do
+    screen=$("$orca" terminal read --terminal "$handle" --screen --json ${env:+--environment "$env"} 2>/dev/null) || return 0
+    text=$(jq -r '(.result.terminal.tail // []) | if type == "array" then join("\n") else empty end' <<<"$screen" 2>/dev/null || true)
+    [ -n "$text" ] || return 0
+    if grep -qiE "$CLAUDE_PROMPT_RE" <<<"$text"; then
+      "$orca" orchestration worker-stop --dispatch "$dispatch" ${env:+--environment "$env"} >/dev/null 2>&1 \
+        || echo "worker-startup: could not stop $dispatch after the Claude prompt" >&2
+      CLAUDE_PROMPT_SHOWN=$(grep -oiE "$CLAUDE_PROMPT_RE" <<<"$text" | head -1)
+      return "$CLAUDE_PROMPT_EXIT"
+    fi
+    grep -qiE 'esc to (interrupt|cancel)' <<<"$text" && return 0
+    [ "$SECONDS" -lt "$end" ] || return 0
+    sleep 2
+  done
 }
 
 agy_host_label() { # <environment> -> the host the worker runs on
@@ -2714,6 +2782,9 @@ run_mode() {
     if [ "$agent" = grok ] && [ -z "$environment" ]; then
       grok_trust_worktree "$wt" || { echo "worker-startup: could not pre-trust $wt for grok (#1312)" >&2; start_failed 1; }
     fi
+    if [ "$agent" = claude ] && [ -z "$environment" ]; then
+      ensure_claude_worker_settings || start_failed 2
+    fi
     if [ -n "$environment" ]; then
       start_with_startup_retry bash "$here/start-remote-worker.sh" --run "$run" --spec "$brief" --agent "$agent" --model "$model" ${pick_flags[@]+"${pick_flags[@]}"} \
         --on "$environment" --worktree "path:$wt" --task-title "$title" --from "$from" --json || { ec=$?; started_despite_failure "$ec" || start_failed "$ec"; }
@@ -2744,6 +2815,10 @@ run_mode() {
     release_claim
     exit "$agy_ec"
   fi
+  local claude_ec=0
+  surface_claude_screen "$agent" "$start_out" "$environment" || claude_ec=$?
+  [ "$claude_ec" -eq 0 ] || start_failed "$claude_ec" \
+    "claude-prompt: terminal shows \"${CLAUDE_PROMPT_SHOWN:-}\" instead of the brief, dispatch stopped. Answer it once on $(agy_host_label "$environment") (keep bypass permissions), then start again"
   apply_terminal_title "$title" "$start_out" "$environment"
   # Only a worktree this start created: a reused one may hold terminals that are not ours.
   [ "$created_wt" != 1 ] || close_extra_terminals "$start_out" "$wt" "$environment"

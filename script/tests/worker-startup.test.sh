@@ -7,6 +7,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=lib/worker-startup-stubs.sh
 . "$here/lib/worker-startup-stubs.sh"
 export FLEET_WATCH_LOG_PATH
+# A claude start writes the Claude settings (#2818): never the live Claude config of the shell running these tests.
+export CLAUDE_CONFIG_DIR="$tmp/claude-config-unused"
 
 # --- red: missing config (needs stub jq on PATH so we do not hit missing jq first) ---
 set +e
@@ -2253,6 +2255,132 @@ lock_ec=0
 for n in "${lock_pids[@]}"; do wait "$n" || lock_ec=1; done
 [ "$lock_ec" = 0 ] && [ "$(git -C "$clean" rev-parse HEAD)" = "$(git --git-dir="$clean_bare" rev-parse refs/heads/main)" ] && ok \
   || bad "2702: three overlapping pulls all succeed $(cat "$tmp"/lock-par?.out)"
+
+# --- #2818: a Claude start keeps bypass permissions and fails fast on an interactive Claude prompt ---
+cc_dir="$tmp/claude-2818"
+cc_orca="$tmp/orca-2818"
+cat >"$cc_orca" <<EOS
+#!/usr/bin/env bash
+case " \$* " in
+  *" terminal read "*)
+    printf '%s\n' "\$0 \$*" >>"\${ORCA_STUB_LOG:-/dev/null}"
+    [ -n "\${CC_SCREEN:-}" ] || exit 1
+    jq -cn --arg t "\$CC_SCREEN" '{ok:true,result:{terminal:{tail:(\$t | split("\n"))}}}'
+    exit 0 ;;
+  *" orchestration worker-stop "*|*" worktree rm "*)
+    printf '%s\n' "\$0 \$*" >>"\${ORCA_STUB_LOG:-/dev/null}"
+    exit 0 ;;
+esac
+exec "$orca_remote_stub" "\$@"
+EOS
+chmod +x "$cc_orca"
+cc_start() { # <agent> <model> [PATH]; sets cc_ec; stderr in $tmp/cc.err, orca calls in $tmp/orca-cc.log
+  : >"$tmp/orca-cc.log"
+  set +e
+  env -u BASH_ENV \
+    PATH="${3:-$run_path}" ORCA_CLI_COMMAND="$cc_orca" ORCA_STUB_LOG="$tmp/orca-cc.log" \
+    FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+    FLEET_WATCH_CONFIG="$tmp/fleet-reasons.json" FLEET_LOAD_SCRIPT="$tmp/load-forced-ok.sh" \
+    WORKER_PLACEMENT_RECENT_FILE="$tmp/recent-2818.json" WORKER_STARTUP_CLAUDE_CONFIG_DIR="$cc_dir" \
+    WORKER_STARTUP_CLAUDE_WAIT=0 WORKER_STARTUP_AGY_WAIT=0 \
+    bash --noprofile --norc "$script" --run run_cc --spec "$spec_file" --title "#1|fullstack-dev" --agent "$1" \
+    --model "$2" --from term_coord --name n_cc --repo "path:$clean" --local-only 2>"$tmp/cc.err"
+  cc_ec=$?
+  set -e
+}
+cc_settings='{
+  "env": {"SECRET_TOKEN": "keep-me"},
+  "permissions": {"defaultMode": "auto", "allow": ["Bash(ls:*)"]},
+  "hooks": {"PreToolUse": [{"matcher": "Bash"}]}
+}'
+mkdir -p "$cc_dir"
+printf '%s\n' "$cc_settings" >"$cc_dir/settings.json"
+chmod 600 "$cc_dir/settings.json"
+cc_start claude claude-sonnet-5-5-medium
+[ "$cc_ec" = 0 ] && ok || bad "2818: claude start exits 0 ($cc_ec) $(cat "$tmp/cc.err")"
+jq -e '.permissions.defaultMode == "bypassPermissions" and .skipDangerousModePermissionPrompt == true' "$cc_dir/settings.json" >/dev/null \
+  && ok || bad "2818: claude start sets bypassPermissions and skips the bypass warning ($(cat "$cc_dir/settings.json"))"
+jq -e '.env.SECRET_TOKEN == "keep-me" and .permissions.allow == ["Bash(ls:*)"] and .hooks.PreToolUse[0].matcher == "Bash"' \
+  "$cc_dir/settings.json" >/dev/null && ok || bad "2818: other settings keys stay as they were ($(cat "$cc_dir/settings.json"))"
+[ "$(stat -f %Lp "$cc_dir/settings.json" 2>/dev/null || stat -c %a "$cc_dir/settings.json")" = 600 ] && ok \
+  || bad "2818: settings.json keeps its file mode"
+[ -z "$(find "$cc_dir" -name '.settings.json.*')" ] && ok || bad "2818: no temp file left behind"
+cc_sum=$(cksum <"$cc_dir/settings.json")
+cc_start claude claude-sonnet-5-5-medium
+[ "$cc_ec" = 0 ] && [ "$(cksum <"$cc_dir/settings.json")" = "$cc_sum" ] && ok \
+  || bad "2818: a second start leaves settings.json byte for byte ($cc_ec)"
+grep -q 'set permissions.defaultMode' "$tmp/cc.err" && bad "2818: a settled settings.json is not rewritten" || ok
+
+# Negative: a malformed or unreadable settings.json refuses the start and keeps its bytes.
+printf '{"permissions": {"defaultMode": "auto",\n' >"$cc_dir/settings.json"
+cc_sum=$(cksum <"$cc_dir/settings.json")
+cc_start claude claude-sonnet-5-5-medium
+[ "$cc_ec" = 2 ] && ok || bad "2818: malformed settings.json exits 2 ($cc_ec) $(cat "$tmp/cc.err")"
+grep -q 'not a JSON object' "$tmp/cc.err" && ok || bad "2818: malformed settings.json is named ($(cat "$tmp/cc.err"))"
+[ "$(cksum <"$cc_dir/settings.json")" = "$cc_sum" ] && ok || bad "2818: malformed settings.json keeps its bytes"
+grep -q 'orchestration worker-start' "$tmp/orca-cc.log" && bad "2818: malformed settings.json never reaches worker-start" || ok
+printf '%s\n' "$cc_settings" >"$cc_dir/settings.json"
+chmod 000 "$cc_dir/settings.json"
+if cat "$cc_dir/settings.json" >/dev/null 2>&1; then
+  ok # running as a user that reads a mode 000 file: the unreadable branch cannot be reached here
+else
+  cc_start claude claude-sonnet-5-5-medium
+  [ "$cc_ec" = 2 ] && grep -q 'unreadable' "$tmp/cc.err" && ok || bad "2818: unreadable settings.json exits 2 ($cc_ec) $(cat "$tmp/cc.err")"
+fi
+chmod 600 "$cc_dir/settings.json"
+[ "$(jq -r .permissions.defaultMode "$cc_dir/settings.json")" = auto ] && ok || bad "2818: unreadable settings.json stays unchanged"
+# A linked settings.json (a tracked file) is never written through.
+printf '%s\n' "$cc_settings" >"$tmp/cc-tracked.json"
+rm -f "$cc_dir/settings.json"
+ln -s "$tmp/cc-tracked.json" "$cc_dir/settings.json"
+cc_start claude claude-sonnet-5-5-medium
+[ "$cc_ec" = 0 ] && [ -L "$cc_dir/settings.json" ] && [ "$(jq -r .permissions.defaultMode "$tmp/cc-tracked.json")" = auto ] && ok \
+  || bad "2818: a linked settings.json is left as it is ($cc_ec) $(cat "$tmp/cc.err")"
+grep -q 'is a link, left unchanged' "$tmp/cc.err" && ok || bad "2818: a linked settings.json is named ($(cat "$tmp/cc.err"))"
+rm -f "$cc_dir/settings.json"
+printf '%s\n' "$cc_settings" >"$cc_dir/settings.json"
+
+# Negative: with no claude CLI the start warns, writes nothing, and leaves the start to Orca.
+cc_nobin="$tmp/cc-nobin"
+mkdir -p "$cc_nobin"
+for t in "$bin"/*; do [ "$(basename "$t")" = claude ] || ln -sf "$t" "$cc_nobin/$(basename "$t")"; done
+cc_path="$cc_nobin:$tmp/gh-default:/usr/bin:/bin"
+cc_sum=$(cksum <"$cc_dir/settings.json")
+cc_start claude claude-sonnet-5-5-medium "$cc_path"
+if PATH="$cc_path:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin" command -v claude >/dev/null 2>&1; then
+  ok # a real claude CLI on the fallback path: the missing CLI branch cannot be reached on this host
+else
+  [ "$cc_ec" = 0 ] && grep -q 'claude CLI not found' "$tmp/cc.err" && ok || bad "2818: no claude CLI warns and starts ($cc_ec) $(cat "$tmp/cc.err")"
+  [ "$(cksum <"$cc_dir/settings.json")" = "$cc_sum" ] && ok || bad "2818: no claude CLI keeps settings.json"
+fi
+
+# Non-Claude agents never check the Claude CLI or settings, even with neither usable.
+printf 'not json\n' >"$cc_dir/settings.json"
+cc_sum=$(cksum <"$cc_dir/settings.json")
+for cc_pair in "grok grok-4.7" "codex gpt-5.5-codex" "antigravity gemini-4-neon-medium"; do
+  CC_SCREEN="Choose the text style that looks best with your terminal" cc_start "${cc_pair%% *}" "${cc_pair#* }" "$cc_path"
+  grep -qE 'claude CLI not found|not a JSON object|claude-prompt' "$tmp/cc.err" \
+    && bad "2818: ${cc_pair%% *} start never checks Claude ($(cat "$tmp/cc.err"))" || ok
+  [ "$(cksum <"$cc_dir/settings.json")" = "$cc_sum" ] && ok || bad "2818: ${cc_pair%% *} start leaves the Claude settings alone"
+done
+printf '%s\n' "$cc_settings" >"$cc_dir/settings.json"
+
+# An interactive Claude prompt on the worker screen stops the dispatch and exits 11 with a clear last line.
+for cc_screen in "Make auto mode your default permission mode?
+> 1. Yes, set auto mode as my default permission mode
+  2. No, keep bypass and don't ask again" "Welcome to Claude Code
+Choose the text style that looks best with your terminal"; do
+  CC_SCREEN=$cc_screen cc_start claude claude-sonnet-5-5-medium
+  [ "$cc_ec" = 11 ] && ok || bad "2818: an interactive Claude prompt exits 11 ($cc_ec) $(cat "$tmp/cc.err")"
+  tail -1 "$tmp/cc.err" | grep -q '^claude-prompt: ' && ok || bad "2818: last stderr line starts claude-prompt ($(tail -1 "$tmp/cc.err"))"
+  grep -q 'orchestration worker-stop --dispatch ctx_rem' "$tmp/orca-cc.log" && ok || bad "2818: the prompt stops the dispatch ($(cat "$tmp/orca-cc.log"))"
+  grep -q 'terminal send' "$tmp/orca-cc.log" && bad "2818: nothing is typed into the prompt" || ok
+done
+# A screen with work under way passes and is not stopped.
+CC_SCREEN="Reading the brief
+esc to interrupt" cc_start claude claude-sonnet-5-5-medium
+[ "$cc_ec" = 0 ] && ok || bad "2818: a working Claude screen exits 0 ($cc_ec) $(cat "$tmp/cc.err")"
+grep -q 'worker-stop' "$tmp/orca-cc.log" && bad "2818: a working screen is not stopped" || ok
 
 echo "worker-startup: $pass passed, $fail failed"
 [ "$fail" = 0 ]
