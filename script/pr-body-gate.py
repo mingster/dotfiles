@@ -134,8 +134,13 @@ def branch_closes_reason(body, branch):
     if want in closed:
         return None
     if closed:
-        return 'branch %s is for issue #%d but the body closes #%s' % (branch, want, ', #'.join(str(n) for n in dict.fromkeys(closed)))
-    return 'branch %s is for issue #%d: the body needs Closes #%d' % (branch, want, want)
+        head = 'branch %s is for issue #%d but the body closes #%s' % (branch, want, ', #'.join(str(n) for n in dict.fromkeys(closed)))
+    else:
+        head = 'branch %s is for issue #%d: the body needs Closes #%d' % (branch, want, want)
+    return ('%s. Fix one of two ways: (a) if this PR finishes #%d, write Closes #%d; '
+            '(b) if it does not, open a child issue for this slice, rebuild on <user>/issue-<child>, '
+            'and write Closes #<child> plus Refs #%d followed by the concrete follow-up work left on #%d '
+            '(Refs #%d alone never passes on this branch)' % (head, want, want, want, want, want))
 
 
 def unlinked_acceptance_issue(body):

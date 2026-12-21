@@ -1,0 +1,2 @@
+- `pr-body-gate.py`: when a `<user>/issue-<N>` branch body lacks `Closes #<N>`, the refusal now names both fixes: write `Closes #<N>` when the PR finishes the issue, or split a child issue, rebuild on `<user>/issue-<child>` and write `Closes #<child>` plus `Refs #<N>` with the follow-up work. The rule itself is unchanged (#2820).
+- `team.md` rule table: a UI form or cross-platform client ticket that submits to an existing endpoint lists every server-required payload field and the inline error and focus behavior in `## Acceptance` before `ready-for-agent` (#2820).

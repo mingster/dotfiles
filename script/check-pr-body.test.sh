@@ -221,6 +221,14 @@ out=$(bash "$SCRIPT" --repo-dir "$TMP/repo" --branch feat-override "$TMP/readers
 g checkout feat
 rm -f "$TMP/issue-42.md" "$TMP/readers-42.md"
 
+# #2820: bare Refs #<N> on <user>/issue-<N> still fails, and the refusal names both fixes.
+sed 's/^Closes #5/Refs #42/' "$TMP/good.md" >"$TMP/refs-42.md"
+run --branch mingster/issue-42 "$TMP/refs-42.md"
+if [ "$rc" -eq 1 ] && grep -qF "the body needs Closes #42" <<<"$out" && grep -qF "(a) if this PR finishes #42, write Closes #42" <<<"$out" \
+  && grep -qF "Closes #<child> plus Refs #42 followed by the concrete follow-up work" <<<"$out" && grep -qF "Refs #42 alone never passes" <<<"$out"; then
+  ok "bare Refs #42 on mingster/issue-42 is refused with both fixes named"; else bad "refs hint (rc=$rc, $out)"; fi
+rm -f "$TMP/refs-42.md"
+
 # #2741: refusal hint names Readers:, Perf:, and Decisions: alongside the core sections.
 run "$TMP/nosc.md"
 if [ "$rc" -eq 1 ] && grep -qF "Readers:" <<<"$out" && grep -qF "Perf:" <<<"$out" && grep -qF "Decisions:" <<<"$out"; then
