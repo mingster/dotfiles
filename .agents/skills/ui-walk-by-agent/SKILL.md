@@ -79,7 +79,7 @@ The audit is complete when the walk report lists, for every key screen, the loca
 
 ## Four-Layer Interactive Walk (Mandatory)
 
-Static screenshots of pre-seeded demo data miss onboarding friction, broken inputs, silent locked fields, inconsistent save patterns, and visual clutter. Team walks split the four layers and five owner-defect checks cleanly between `qa-sdet` (functional and cross-surface state machines) and `ux-uat` (blind screenshot-first taste, copy, conversion, and danger-zone critique) per `## Two-Phase Blind Critique and Role Split`; a solo walk runs all of them in addition to per-step checks and the Product-Eyes visual audit.
+Static screenshots of pre-seeded demo data miss onboarding friction, broken inputs, silent locked fields, inconsistent save patterns, and visual clutter. Team walks split the four layers and five owner-defect checks cleanly between `qa-sdet` (functional and cross-surface state machines) and `ux-uat` (hands-on blind taste, copy, conversion, and danger-zone critique) per `## Two-Phase Blind Critique and Role Split`; a solo walk runs all of them in addition to per-step checks and the Product-Eyes visual audit.
 
 ### Layer 1: Day-Zero Fresh Store or Entity Journey (`qa-sdet`, copy critiqued blind by `ux-uat`)
 
@@ -104,9 +104,9 @@ On every modal, sheet, and settings form walked, interact with every visible con
 1. **Unified save model across sibling settings (`qa-sdet`).** Walk sibling settings screens and confirm they use one consistent save model (never mix autosave on one sibling settings screen with an explicit Save button on another). Flag a mixed save model as a defect.
 2. **Visual Restraint taste rubric (`ux-uat`, calibrated against `docs/agents/owner-taste.md` when present).** Judge every walked screen and mockup blind against four restraint checks: at most one primary brand accent color, muted semantic tones for badges and status states, calm hairline surfaces without heavy boxes, and zero rainbow or multi-color decorative accents.
 
-### Layer 4: Action-Sequence Screenshots (captured by `qa-sdet`, reviewed blind by `ux-uat`)
+### Layer 4: Action-Sequence Screenshots (captured by `ux-uat` and `qa-sdet`)
 
-Static screen captures alone do not prove interactive transitions. Attach an action sequence alongside static captures for each interactive journey walked so `ux-uat` can run Phase 1 blind critique without touching repo code:
+Static screen captures alone do not prove interactive transitions. Attach an action sequence alongside static captures for each interactive journey walked. `ux-uat` drives the journey and captures its own sequence, then runs Phase 1 blind critique without touching repo code. `qa-sdet` captures are extra evidence, never a substitute:
 
 1. **Before-tap:** the initial state before triggering the action, external link, or edit.
 2. **After-tap:** the immediate transition, modal, sheet, or preview destination.
@@ -226,7 +226,7 @@ Key design decisions:
 
 Repeat until every defect in scope is closed or explicitly deferred.
 
-1. **Spot.** Save full-resolution static and Layer 4 action-sequence screenshots (before-tap, after-tap, after-app-return, and after-edit), the exact URL or screen, the viewport or device, the console or network evidence, and the shortest repro. Attach the action-sequence screenshots alongside static captures when submitting to `ux-uat`.
+1. **Spot.** Save full-resolution static and Layer 4 action-sequence screenshots (before-tap, after-tap, after-app-return, and after-edit), the exact URL or screen, the viewport or device, the console or network evidence, and the shortest repro. Attach the action-sequence screenshots alongside static captures in the walk report.
 2. **Grade.** Use the project's severity rubric. P0 or P1 blocks release. P2 is fixed before go-live. P3 waits on the polish backlog.
 3. **Deduplicate and file one issue per fix batch.** Search open issues first. Comment fresh evidence on an existing issue that already covers the defect. Otherwise group defects that one code change can close, file one issue per batch, and label it:
    - `ready-for-agent`: the correct result is clear. This covers concrete UX, copy, locale, layout, duplicate-CTA, and missing-field defects.
