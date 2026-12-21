@@ -36,6 +36,9 @@
 # --local-only, or --force-host host-file without --on, starts on this (coordinator) host and never consults placement or
 # worker_placement.reasons: use it when the task needs a file that exists only here. It is judged like --on <this host>.
 # --local-only with --on <another host> exits 2 (#2699).
+# A qa-sdet or ux-uat brief that names playground-sign-in.sh or the signed-in admin starts as --local-only, because the
+# Playground password is only on this host (#2819). --on or --force-host still places it; a line that rules the sign-in
+# out ("no signed-in admin") does not count.
 # --on ENV over its load limit, or naming the coordinator host past its workload budget (5 small jobs or 1 heavy job,
 # never both), exits 4 unless --force-host REASON is given. Over twice its load limit, --force-host is not enough: it exits 4
 # naming the least loaded host unless --owner-named-host REASON is given too (#2505).
@@ -1112,6 +1115,12 @@ agy_host_label() { # <environment> -> the host the worker runs on
 
 agy_usable() { # <host>: exit 0 when antigravity may start there (agy-signin.py usable, #1966)
   "$python3" "$here/agy-signin.py" usable --agent antigravity --host "$1"
+}
+
+needs_admin_sign_in() { # <spec_file> <role>: a qa-sdet or ux-uat brief that signs in as the Playground admin (#2819)
+  case "$2" in qa-sdet|ux-uat) ;; *) return 1 ;; esac
+  local hit='playground-sign-in\.sh|signed[- ]in admin'
+  grep -iE "$hit" "$1" | grep -ivqE "(no|not|without|never)[[:space:]]+(a[[:space:]]+|the[[:space:]]+)?($hit)"
 }
 
 is_verifier_start() { # <spec_file> <title>: role qa-sdet or a Type: verify brief
@@ -2349,6 +2358,10 @@ run_mode() {
   if [ -n "$start_role" ] && [ "$start_role" != qa-sdet ]; then
     start_kind=$(role_class "$start_role") || die "cannot classify role $start_role"
     [ "$start_kind" != builder ] || start_is_builder=1
+  fi
+  if [ -z "$local_only" ] && [ -z "$on_raw" ] && [ -z "$force_host" ] && needs_admin_sign_in "$spec" "$start_role"; then
+    local_only=1
+    echo "worker-startup: signed-in admin brief: starting on this host (--local-only), where the Playground password is; pass --on <host> to place it elsewhere" >&2
   fi
   if [ "$start_is_builder" != 1 ]; then
     # #2501: a non-builder role has no preset pick, so name the missing pair instead of printing usage.

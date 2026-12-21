@@ -896,5 +896,72 @@ FLEET_PULL_TTL_SEC=abc PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude
 ttl_pulls "2524: a malformed FLEET_PULL_TTL_SEC always pulls"
 route_state=$route_state_saved
 
+# #2819: a qa-sdet or ux-uat brief that signs in as the admin stays on this host, where the Playground password
+# is; --on still forces a host, and an anonymous-only brief places normally (here on host-remote).
+cat >"$helper_dir/start-remote-worker.sh" <<EOS
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$tmp/signin-remote.args"
+printf '%s\n' '{"ok":true,"result":{"dispatchId":"ctx_signin","state":"ready"}}'
+exit 0
+EOS
+chmod +x "$helper_dir/start-remote-worker.sh"
+cat >"$tmp/load-signin.sh" <<'EOS'
+#!/usr/bin/env bash
+printf 'host-primary cores=8 load=15.0 15.0 15.0\n'
+printf 'host-remote cores=8 load=1.0 1.0 1.0\n'
+EOS
+chmod +x "$tmp/load-signin.sh"
+cat >"$tmp/fleet-signin.json" <<'EOF'
+{
+  "local_host": "host-primary",
+  "host_caps": {"host-primary": 4, "host-remote": 4},
+  "host_load_ceilings": {"host-primary": 12, "host-remote": 12},
+  "worker_placement": {"order": ["host-primary", "host-remote"],
+                       "repos": {"host-remote": {"repo_fx_clean": "id:remote-clean"}}}
+}
+EOF
+signin_spec="$tmp/signin-spec.txt"
+signin_start() { # <title> <brief text> [extra args...]; sets si_ec, logs in $tmp/orca-signin.log and $tmp/signin.err
+  { printf '%s\n\n' "$2"; tail -n +2 "$spec_file"; } >"$signin_spec"
+  : >"$tmp/orca-signin.log"
+  rm -f "$tmp/signin-remote.args"
+  set +e
+  env -u BASH_ENV \
+    PATH="$helper_dir:$run_path" ORCA_CLI_COMMAND="$orca_stub" ORCA_STUB_LOG="$tmp/orca-signin.log" \
+    FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+    FLEET_WATCH_CONFIG="$tmp/fleet-signin.json" FLEET_LOAD_SCRIPT="$tmp/load-signin.sh" \
+    WORKER_PLACEMENT_RECENT_FILE="$tmp/recent-2819.json" WORKER_STARTUP_STATE="$route_state" \
+    bash --noprofile --norc "$helper_dir/worker-startup.sh" --run run_signin --spec "$signin_spec" --title "$1" \
+    --agent claude --model claude-sonnet-5-5-medium --from term_coord --name n_signin --repo "path:$clean" "${@:3}" \
+    >"$tmp/signin.out" 2>"$tmp/signin.err"
+  si_ec=$?
+  set -e
+  rm -f "$tmp/recent-2819.json"
+}
+signin_local() { # <label>
+  [ "$si_ec" = 0 ] && ok || bad "$1 exits 0 ($si_ec) $(cat "$tmp/signin.err")"
+  grep -q 'orchestration worker-start' "$tmp/orca-signin.log" && [ ! -e "$tmp/signin-remote.args" ] && ok \
+    || bad "$1 starts on this host ($(cat "$tmp/signin-remote.args" 2>/dev/null))"
+  grep -q 'signed-in admin brief' "$tmp/signin.err" && ok || bad "$1 says why it stayed here ($(cat "$tmp/signin.err"))"
+}
+signin_remote() { # <label>
+  [ "$si_ec" = 0 ] && ok || bad "$1 exits 0 ($si_ec) $(cat "$tmp/signin.err")"
+  grep -q -- '--on host-remote' "$tmp/signin-remote.args" 2>/dev/null && ok \
+    || bad "$1 starts on host-remote ($(cat "$tmp/signin-remote.args" 2>/dev/null)) $(cat "$tmp/signin.err")"
+  grep -q 'signed-in admin brief' "$tmp/signin.err" && bad "$1 must not pin to this host" || ok
+}
+signin_start "#5|qa-sdet" "Staging smoke: run ~/dotfiles/script/playground-sign-in.sh, then walk the admin pages."
+signin_local "2819: a qa-sdet brief naming playground-sign-in.sh"
+signin_start "#5|ux-uat" "Walk staging as the Signed-in admin and check the store settings."
+signin_local "2819: a ux-uat brief naming the signed-in admin"
+signin_start "#5|qa-sdet" "Staging smoke, anonymous pages only: home, pricing, sign-up form."
+signin_remote "2819: an anonymous-only qa-sdet brief"
+signin_start "#5|qa-sdet" "Staging smoke, anonymous only, no signed-in admin and no playground-sign-in.sh."
+signin_remote "2819: a qa-sdet brief that rules out the signed-in admin"
+signin_start "#5|qa-sdet" "Staging smoke: run playground-sign-in.sh, then walk the admin pages." --on host-remote
+signin_remote "2819: --on forces a signed-in qa-sdet brief onto another host"
+signin_start "#5|fullstack-dev" "Fix the admin page; playground-sign-in.sh is how qa-sdet will check it."
+grep -q 'signed-in admin brief' "$tmp/signin.err" && bad "2819: a builder brief is not pinned" || ok
+
 echo "worker-startup-route-1: $pass passed, $fail failed"
 [ "$fail" = 0 ]

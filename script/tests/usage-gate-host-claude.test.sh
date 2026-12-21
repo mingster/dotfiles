@@ -44,7 +44,8 @@ try:
         os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
         return path
 
-    def run_cli(state_dir, argv, ssh_bin="", live_map=None, local_claude_pct=100.0, agy_claude_pct=None):
+    def run_cli(state_dir, argv, ssh_bin="", live_map=None, local_claude_pct=100.0, agy_claude_pct=None,
+                agy_gemini_pct=None):
         live_map = live_map or {}
         fleet_cfg = os.path.join(tmp, "fleet-pull.json")
         if not os.path.exists(fleet_cfg):
@@ -64,6 +65,8 @@ try:
         ug.GROK_BLOCK_FILE = env["USAGE_GATE_GROK_FILE"]
         agy = None if agy_claude_pct is None else {
             "claude": {"pct": agy_claude_pct, "resets_at": fut, "observed_at": now}}
+        if agy_gemini_pct is not None:
+            agy = {**(agy or {}), "gemini-pro": {"pct": agy_gemini_pct, "resets_at": fut, "observed_at": now}}
         with mock.patch.dict(os.environ, env), \
                 mock.patch.dict(ug.READERS, {"antigravity": lambda: agy}), \
                 mock.patch.object(ug, "this_host", return_value="bluedevil"), \
@@ -212,7 +215,46 @@ try:
     rc, res = run_cli(st8, ["check", "--provider", "claude", "--host", "../escape"], ssh_bin=ssh_probe, local_claude_pct=10.0)
     assert rc == 4 and res["verdict"] == "unknown" and not os.path.exists(bad_log), (rc, res)
 
-    print("usage-gate-host-claude: 8 passed, 0 failed")
+    # 9. Low headroom (#2819): Claude at 4 points under its ceiling is skipped for a healthy provider.
+    # A Grok builder's verifier chain is Claude, then Antigravity Gemini.
+    low_pick = ["pick", "--role", "qa-sdet", "--host", "niteking", "--avoid-family", "grok", "--json"]
+    gemini = ("antigravity", "gemini-4-neon-high")
+    st9 = os.path.join(tmp, "st9")
+    write_reading(os.path.join(st9, "hosts", "niteking", "claude-rate-limits.json"), 95.0)
+    rc, res = run_cli(st9, low_pick, local_claude_pct=10.0, agy_gemini_pct=10.0)
+    assert rc == 0 and (res["selected"]["provider"], res["selected"]["model"]) == gemini, (rc, res)
+    low = [c for c in res["candidates"] if c["provider"] == "claude"][0]
+    assert low["low_headroom"] and not low["eligible"] and "low_headroom" in low["reason"], low
+    assert not res["low_headroom"] and not res["selected"]["low_headroom"], res
+
+    # Exactly 10 points left is not low: Claude keeps its place.
+    st9b = os.path.join(tmp, "st9b")
+    write_reading(os.path.join(st9b, "hosts", "niteking", "claude-rate-limits.json"), 89.0)
+    rc, res = run_cli(st9b, low_pick, local_claude_pct=10.0, agy_gemini_pct=10.0)
+    assert rc == 0 and res["selected"]["provider"] == "claude" and not res["low_headroom"], (rc, res)
+
+    # 10. Every provider under 10 points: pick still answers, flags low_headroom, and keeps the chain order.
+    rc, res = run_cli(st9, low_pick, local_claude_pct=10.0, agy_gemini_pct=85.0)
+    assert rc == 0 and res["low_headroom"] is True and res["selected"]["provider"] == "claude", (rc, res)
+    assert "low_headroom" in res["selected"]["reason"] and res["selected"]["headroom"] > 0, res["selected"]
+
+    # A provider at its ceiling (0 points) is never the pick; the low one is, flagged.
+    st10 = os.path.join(tmp, "st10")
+    write_reading(os.path.join(st10, "hosts", "niteking", "claude-rate-limits.json"), 100.0)
+    rc, res = run_cli(st10, low_pick, local_claude_pct=10.0, agy_gemini_pct=86.0)
+    picked = res["selected"]
+    assert rc == 0 and (picked["provider"], picked["model"]) == gemini, (rc, res)
+    assert res["low_headroom"] is True and picked["headroom"] == 4.0 and "low_headroom" in picked["reason"], res
+
+    # The threshold comes from usage-gate.config.json: at 3 points, 4 left is healthy again.
+    with open(cfg_path, "w") as f:
+        json.dump({**cfg, "low_headroom_pct": 3.0}, f)
+    rc, res = run_cli(st9, low_pick, local_claude_pct=10.0, agy_gemini_pct=10.0)
+    assert rc == 0 and res["selected"]["provider"] == "claude" and not res["low_headroom"], (rc, res)
+    with open(cfg_path, "w") as f:
+        json.dump(cfg, f)
+
+    print("usage-gate-host-claude: 10 passed, 0 failed")
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 PY
