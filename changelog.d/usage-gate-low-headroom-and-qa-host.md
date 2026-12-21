@@ -1,0 +1,2 @@
+* `usage-gate.py pick`: a provider with fewer weekly points left than `low_headroom_pct` (config, default 10) is skipped when a measured healthy one is allowed; with none, the pick stays and reports `low_headroom`. Grok has no usage reading, so this does not cover Grok (#2819).
+* `worker-startup.sh`: a `qa-sdet` or `ux-uat` brief that names `playground-sign-in.sh` or the signed-in admin starts as `--local-only` on the coordinator host, unless `--on` or `--force-host` places it (#2819).

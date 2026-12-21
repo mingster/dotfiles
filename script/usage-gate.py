@@ -41,6 +41,9 @@ Antigravity's own claude-opus-5-5-high and claude-sonnet-5-5-high as last resort
 builder gets Claude, then Antigravity Gemini (owner 2026-12-02, #2300; #2640; #2790). A Grok verifier needs a free slot: under GROK_MAX_LIVE live grok workers, and the
 target host (pick --host, else any host) listed in grok_hosts of the fleet pull config when it has that key. A Grok reviewer runs on this host, so it needs the grok CLI on PATH (#2539). Usage left
 is not compared. Strong roles other than qa-sdet never select Grok.
+pick drops a provider with fewer weekly points left than low_headroom_pct (config, default 10; per account for
+combined Claude) when a measured healthy one is allowed; with none, it still picks and reports low_headroom
+(#2819). A provider with no reading (Grok, a blind Antigravity pool) is neither low nor proof of health.
 A Grok "402 usage balance exhausted" reply, fed to `exhausted --agent grok`, blocks Grok for 1 hour (#2224).
 Grok has no usage API: check --provider grok allows a start only while the host has fewer than
 GROK_MAX_LIVE (2) live grok workers (Orca worker state).
@@ -136,6 +139,9 @@ AGY_CLAUDE_STRONG_VERIFIERS = (
 )
 
 
+LOW_HEADROOM_PCT = 10.0
+
+
 def load_config():
     """The committed gate config. fleet-watch reads the notice settings from the same file."""
     with open(CONFIG) as f:
@@ -149,6 +155,11 @@ def ceiling_for(provider, role=None):
     ceiling = float(config["ceilings"].get(provider, config["default_ceiling"]))
     worker = config.get("worker_ceilings", {}).get(provider)
     return ceiling if worker is None or role == "elon" else min(ceiling, float(worker))
+
+
+def low_headroom_floor():
+    """Weekly points left under which a provider counts as low headroom (#2819, default 10)."""
+    return float(load_config().get("low_headroom_pct", LOW_HEADROOM_PCT))
 
 
 def epoch(at):
@@ -1943,6 +1954,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     fallback = all(r["verdict"] == "blocked" for r in gated)
     candidates, allowed = [], []
     now = time.time()
+    floor = low_headroom_floor()
     for index, entry in enumerate(chain):
         row = rows[(entry["provider"], _gated_model(entry))]
         room, fraction = headroom(row)
@@ -1957,9 +1969,12 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         if (entry["provider"] == "antigravity" and known is not None and entry["model"] not in known
                 and antigravity_pool(entry["model"]) is None):
             eligible, row = False, {**row, "verdict": "model not recognized"}
+        # Points left per account under the floor: low headroom. No reading (Grok, a blind pool) is not low.
+        low = room is not None and room / row.get("accounts", 1) < floor
+        reason = "; ".join(filter(None, (row.get("reason"), "low_headroom" if low else None))) or None
         candidate = {**entry, "verdict": row["verdict"], "headroom": room,
                      "headroom_fraction": fraction, "headroom_per_day": pace(row, now),
-                     "reason": row.get("reason"), "reading_age_min": row.get("reading_age_min"),
+                     "reason": reason, "low_headroom": low, "reading_age_min": row.get("reading_age_min"),
                      "last_headroom": row.get("headroom"), "excluded_family": excluded,
                      "excluded_provider": excluded_provider, "failed": failed_here, "cli_args": cli_args(entry),
                      "eligible": eligible and not excluded and not excluded_provider and not skipped and not failed_here}
@@ -1972,6 +1987,13 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
             if is_agy_claude(candidate):
                 candidate["eligible"] = False
         allowed = [pair for pair in allowed if not is_agy_claude(pair[1])]
+    # After the Antigravity Claude rule, low headroom goes only when a measured healthy provider remains (an unread one, such as Grok, proves nothing);
+    # with none, the pick stays and says low_headroom (#2819).
+    if any(pair[1]["headroom"] is not None and not pair[1]["low_headroom"] for pair in allowed):
+        for _, candidate in allowed:
+            if candidate["low_headroom"]:
+                candidate["eligible"] = False
+        allowed = [pair for pair in allowed if not pair[1]["low_headroom"]]
     if verifiers is not None:
         if no_ui:
             first = ("grok",) if "grok" in verifiers else ()  # Grok first (#2539)
@@ -1998,6 +2020,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     resets = [r["blocked_until"] for r in rows.values() if r.get("blocked_until")]
     until = min(resets) if resets else None
     return {"role": reported, "selected": chosen, "queue": chosen is None, "candidates": candidates,
+            "low_headroom": bool(chosen and chosen.get("low_headroom")),
             "blocked_until": until, "blocked_until_local": local(until)}
 
 
@@ -2007,6 +2030,8 @@ def candidate_reason(candidate):
     detail = "headroom unknown" if room is None else f"headroom {room:g}% ({fraction * 100:.1f}% of ceiling, {candidate['headroom_per_day']:.1f} pts/day)"
     note = ("excluded provider" if candidate["excluded_provider"] else
             "excluded family" if candidate["excluded_family"] else candidate["verdict"])
+    if candidate.get("low_headroom"):
+        note += ", low_headroom"
     return f"{candidate['provider']} {candidate['model']}: {detail}, {note}"
 
 
@@ -2098,6 +2123,9 @@ def main(argv=None):
                 if chosen.get("effort"):
                     flags += f" --effort {chosen['effort']}"
                 print(flags)
+                if result["low_headroom"]:
+                    print(f"low_headroom: every allowed provider is under {low_headroom_floor():g} weekly points; "
+                          f"picked {chosen['provider']} {chosen['model']} anyway", file=sys.stderr)
             else:
                 print(f"queue: Claude, Antigravity and Grok are all unavailable; earliest reset: "
                       f"{result['blocked_until_local']}", file=sys.stderr)

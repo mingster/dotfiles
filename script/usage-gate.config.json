@@ -8,5 +8,6 @@
   "last_good_margin_points": 10,
   "notice_after_min": 30,
   "notice_headroom_points": 20,
+  "low_headroom_pct": 10.0,
   "pauses": []
 }
