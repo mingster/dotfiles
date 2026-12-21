@@ -12,7 +12,8 @@ PYTHON=$(PATH="$path_no_asdf" type -P python3 2>/dev/null || true)
 [ -x "$PYTHON" ] || PYTHON="$(ASDF_DATA_DIR="${ASDF_DATA_DIR:-$HOME/.asdf}" asdf which python3 2>/dev/null || true)"
 [ -x "$PYTHON" ] || { echo "missing python3" >&2; exit 1; }
 "$PYTHON" - "$(cd "$(dirname "$0")/.." && pwd)" <<'PY'
-import importlib.util, pathlib, sys, unittest
+import importlib.util, os, pathlib, sys, unittest
+from unittest import mock
 root = pathlib.Path(sys.argv[1])
 spec = importlib.util.spec_from_file_location('fleet_watch', root/'fleet-watch.py')
 fw = importlib.util.module_from_spec(spec); spec.loader.exec_module(fw)
@@ -157,6 +158,85 @@ class HandoffRepeat(unittest.TestCase):
         self.assertIn('--type', calls[0])
         self.assertEqual(calls[0][calls[0].index('--type') + 1], 'escalation')
         self.assertFalse(fw.handoff_escalation_sender({'runs': []}, lambda *a: calls.append(a))('text'))
+
+
+class RefreshFencedHandle(unittest.TestCase):
+    """#2817: after an Orca restart the coordinator terminal changes and the old one is fenced."""
+
+    def setUp(self):
+        self._env = os.environ.pop('ORCA_TERMINAL_HANDLE', None)
+        self.config = {'runs': [{'id': 'run_x', 'terminal': 'term_old'}],
+                       'issue_scan': {'run': 'run_x', 'from_terminal': 'term_old'},
+                       'babysit': {'from_terminal': 'term_old'}}
+        self.shows = 0
+
+    def tearDown(self):
+        os.environ.pop('ORCA_TERMINAL_HANDLE', None)
+        if self._env is not None:
+            os.environ['ORCA_TERMINAL_HANDLE'] = self._env
+
+    def run_show(self, answer):
+        def call(*args):
+            self.assertEqual(args[:2], ('orchestration', 'run-show'))
+            self.shows += 1
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return mock.patch.object(fw, 'rpc', call)
+
+    def starter(self, fenced_handles):
+        seen = []
+
+        def start(_command):
+            handle = os.environ.get('ORCA_TERMINAL_HANDLE')
+            seen.append(handle)
+            if handle in fenced_handles:
+                return fw.BabysitStartResult(1, FENCED)
+            return fw.BabysitStartResult(0)
+        return start, seen
+
+    def test_stale_handle_is_refreshed_and_the_retry_starts(self):
+        start, seen = self.starter({'term_old'})
+        with self.run_show({'run': {'id': 'run_x', 'coordinator_handle': 'term_new'}}):
+            wrapped = fw.with_coordinator_handle(self.config, start)
+            self.assertEqual(wrapped(CMD), 0)
+            self.assertEqual(wrapped(CMD), 0)
+        self.assertEqual(seen, ['term_old', 'term_new', 'term_new'])
+        self.assertEqual(self.shows, 1)
+        self.assertEqual(self.config['issue_scan']['from_terminal'], 'term_new')
+        self.assertEqual(self.config['babysit']['from_terminal'], 'term_new')
+        self.assertEqual(self.config['runs'][0]['terminal'], 'term_new')
+
+    def assert_handoff_without_loop(self, answer, fenced, starts):
+        start, seen = self.starter(fenced)
+        with self.run_show(answer):
+            wrapped = fw.with_coordinator_handle(self.config, start)
+            first = wrapped(CMD)
+            second = wrapped(CMD)
+        self.assertEqual(self.shows, 1, 'run-show is read once per wrapper')
+        self.assertEqual(len(seen), starts, seen)
+        for result in (first, second):
+            self.assertNotEqual(result, 0)
+            self.assertEqual(result.reason, FENCED)
+            notice = fw.park_notice('issue', 'o/r#9', result.reason, CMD)
+            self.assertTrue(str(notice).startswith('handoff issue o/r#9'), notice)
+
+    def test_unreadable_run_show_falls_back_to_a_handoff(self):
+        self.assert_handoff_without_loop(fw.OrcaReadError('orca CLI failed'), {'term_old'}, 2)
+        self.assertEqual(self.config['issue_scan']['from_terminal'], 'term_old')
+
+    def test_same_fenced_handle_falls_back_to_a_handoff(self):
+        self.assert_handoff_without_loop({'run': {'coordinator_handle': 'term_old'}}, {'term_old'}, 2)
+
+    def test_retry_still_fenced_falls_back_to_a_handoff(self):
+        # One retry for the first start; the second start runs on the new handle and is not retried again.
+        self.assert_handoff_without_loop({'run': {'coordinator_handle': 'term_new'}}, {'term_old', 'term_new'}, 3)
+
+    def test_other_failures_are_not_retried(self):
+        start = lambda _c: fw.BabysitStartResult(3, 'usage_gate')
+        with self.run_show(AssertionError('run-show must not be read')):
+            self.assertEqual(fw.with_coordinator_handle(self.config, start)(CMD), 3)
+        self.assertEqual(self.shows, 0)
 
 
 if __name__ == '__main__':
