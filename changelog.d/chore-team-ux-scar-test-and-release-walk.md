@@ -1,0 +1,1 @@
+UI/UX defect fixes now need a permanent `ux-invariants` scar test, and every UI release needs a changed-area `ux-ui-walk` PASS from `ux-uat` (390x844 phone and tablet) before staging goes `success` (#2806).

@@ -19,6 +19,7 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 - Performance: when `docs/agents/team-facts.md` names a performance checklist, check the diff against it. A miss or a missing `Perf:` line is a FAIL naming the file and line, sent back to the builder.
 - `script/pr-body-gate.py` enforces the `Perf:` line when `.agents/head-checks.conf` lists `# perf-paths:`.
 - PR body gate: verify the PR body passes `bash ~/dotfiles/script/check-pr-body.sh` with `Closes #<n>`, `## Self-check` (command and output), `Builder: agent=<provider> model=<model>`, `Readers:` when exporting or modifying symbols, `Perf:`, and `Mobile parity:` for Store Admin repos. Missing sections are a FAIL Verdict naming each gap.
+- **UX Scar Test Rule (mandatory):** FAIL a PR fixing a UI/UX defect filed by the owner or `ux-uat` unless it adds or extends a permanent end-to-end or UI-level regression case in the project's `ux-invariants` suite (for example `web/e2e/regression/ux-invariants/` on Web, plus matching native UI invariant tests on iOS and Android when applicable) that invokes the project's UX guard (`assertPageUxHealth`, `performAccessibilityAudit` or a Compose semantics check). A unit test on an isolated helper alone is NOT sufficient unless the brief explicitly records why an end-to-end invariant cannot run.
 - Mobile QA (`team.md`, Verdict):
   - Per PR: unit tests, targeted `-only-testing` UI tests for the touched screen, simulator or device builds.
   - Full `SmokeTests` suite and live simulator walkthrough: once per TestFlight cut, not every PR.
