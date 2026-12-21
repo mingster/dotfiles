@@ -2376,11 +2376,15 @@ Choose the text style that looks best with your terminal"; do
   grep -q 'orchestration worker-stop --dispatch ctx_rem' "$tmp/orca-cc.log" && ok || bad "2818: the prompt stops the dispatch ($(cat "$tmp/orca-cc.log"))"
   grep -q 'terminal send' "$tmp/orca-cc.log" && bad "2818: nothing is typed into the prompt" || ok
 done
-# A screen with work under way passes and is not stopped.
-CC_SCREEN="Reading the brief
-esc to interrupt" cc_start claude claude-sonnet-5-5-medium
-[ "$cc_ec" = 0 ] && ok || bad "2818: a working Claude screen exits 0 ($cc_ec) $(cat "$tmp/cc.err")"
-grep -q 'worker-stop' "$tmp/orca-cc.log" && bad "2818: a working screen is not stopped" || ok
+# A screen with work under way passes and is not stopped, even when the brief quotes a prompt's wording.
+for cc_screen in "Reading the brief
+esc to interrupt" "> Claude showed (Yes, set auto mode as my default permission mode / No, keep bypass permissions)
+  Choose the text style that looks best with your terminal
+esc to interrupt" "> The prompt said: Yes, set auto mode as my default permission mode / No, keep bypass permissions"; do
+  CC_SCREEN=$cc_screen cc_start claude claude-sonnet-5-5-medium
+  [ "$cc_ec" = 0 ] && ok || bad "2818: a working or quoting Claude screen exits 0 ($cc_ec) $(cat "$tmp/cc.err")"
+  grep -q 'worker-stop' "$tmp/orca-cc.log" && bad "2818: a working or quoting screen is not stopped" || ok
+done
 
 echo "worker-startup: $pass passed, $fail failed"
 [ "$fail" = 0 ]

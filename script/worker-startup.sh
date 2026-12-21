@@ -1112,12 +1112,14 @@ agy_stop_dispatch() { # <dispatch> [environment]
 # A Claude worker runs unattended (#2818). An interactive Claude prompt at start (the auto mode offer after a CLI upgrade,
 # first run onboarding, sign in, the bypass warning) takes the injected brief and leaves the worker idle at ctx 0%.
 CLAUDE_PROMPT_EXIT=11
-CLAUDE_PROMPT_RE='auto mode (as my|your) default permission mode|keep bypass|choose the text style|select login method|yes, i accept'
+# Prompts match on their numbered option lines, so a brief that only quotes their wording does not.
+CLAUDE_PROMPT_RE='[0-9]\. (yes, set auto mode|yes, use auto mode|no, keep bypass|yes, i accept)|choose the text style that looks best|select login method'
 
-# Before a local Claude start where the claude CLI resolves (else it warns and writes nothing: Orca reports the start), the Claude settings (WORKER_STARTUP_CLAUDE_CONFIG_DIR, else
-# CLAUDE_CONFIG_DIR, else ~/.claude) keep bypassPermissions as the default mode with the bypass warning skipped (owner
-# 2026-12-21, so the PreToolUse hooks stay the only gate). Only those two keys change, through a temp file and mv. A linked
-# settings.json is never written; an unreadable or malformed one refuses the start and stays as it was.
+# Before a local Claude start, the Claude settings (WORKER_STARTUP_CLAUDE_CONFIG_DIR, else CLAUDE_CONFIG_DIR, else
+# ~/.claude) keep bypassPermissions as the default mode with the bypass warning skipped (owner 2026-12-21, so the
+# PreToolUse hooks stay the only gate). Only those two keys change, through a temp file and mv. A linked settings.json is
+# never written; an unreadable or malformed one refuses the start and stays as it was. With no claude CLI it warns and
+# writes nothing, and Orca reports the start.
 ensure_claude_worker_settings() {
   local dir f tmp set_keys
   PATH="$PATH:$(automation_tool_path)" command -v claude >/dev/null 2>&1 \
@@ -1160,13 +1162,13 @@ surface_claude_screen() { # <agent> <worker-start json> [environment]
     screen=$("$orca" terminal read --terminal "$handle" --screen --json ${env:+--environment "$env"} 2>/dev/null) || return 0
     text=$(jq -r '(.result.terminal.tail // []) | if type == "array" then join("\n") else empty end' <<<"$screen" 2>/dev/null || true)
     [ -n "$text" ] || return 0
+    grep -qiE 'esc to (interrupt|cancel)' <<<"$text" && return 0
     if grep -qiE "$CLAUDE_PROMPT_RE" <<<"$text"; then
       "$orca" orchestration worker-stop --dispatch "$dispatch" ${env:+--environment "$env"} >/dev/null 2>&1 \
         || echo "worker-startup: could not stop $dispatch after the Claude prompt" >&2
       CLAUDE_PROMPT_SHOWN=$(grep -oiE "$CLAUDE_PROMPT_RE" <<<"$text" | head -1)
       return "$CLAUDE_PROMPT_EXIT"
     fi
-    grep -qiE 'esc to (interrupt|cancel)' <<<"$text" && return 0
     [ "$SECONDS" -lt "$end" ] || return 0
     sleep 2
   done
