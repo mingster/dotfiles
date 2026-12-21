@@ -9024,16 +9024,58 @@ def with_coordinator_handle(config, start):
     """Wrap a worker start so worker-startup sees the coordinator's ORCA_TERMINAL_HANDLE.
 
     The scheduled run has no coordinator terminal in its environment, and worker-startup refuses with
-    "need --from" without one (#1640, #1655). The command stays free of --from (#1204): hand it over as the env."""
+    "need --from" without one (#1640, #1655). The command stays free of --from (#1204): hand it over as the env.
+
+    After an Orca restart the coordinator has a new terminal and the old one is fenced. A consumer_fenced start reads
+    the handle from run-show once per wrapper and, when it changed, retries that start once with it (#2817)."""
+    refresh = {'lock': threading.Lock(), 'tried': False, 'handle': ''}
+
+    def fresh_handle(stale):
+        with refresh['lock']:
+            if not refresh['tried']:
+                refresh['tried'] = True
+                refresh['handle'] = refreshed_coordinator_handle(config, stale)
+            return refresh['handle']
+
     def start_with_handle(command):
         with coordinator_handle_env(config):
             began = time.time()
             try:
+                stale = os.environ.get('ORCA_TERMINAL_HANDLE') or babysit_settings(config)[2]
+                result = start(command)
+                if result == 0 or 'consumer_fenced' not in (getattr(result, 'reason', '') or ''):
+                    return result
+                handle = fresh_handle(stale)
+                if not handle or handle == stale:
+                    return result
+                os.environ['ORCA_TERMINAL_HANDLE'] = handle
                 return start(command)
             finally:
                 if _PASS is not None:
                     _PASS.starts.append(time.time() - began)
     return start_with_handle
+
+
+def refreshed_coordinator_handle(config, stale):
+    """The run's coordinator handle from run-show, written over the stale one in config, or '' when it cannot be read
+    or is unchanged (#2817)."""
+    run_id = babysit_settings(config)[1]
+    if not run_id:
+        return ''
+    try:
+        handle = coordinator_terminal_from_show(rpc('orchestration', 'run-show', '--id', run_id, '--full'), '')
+    except (OrcaReadError, subprocess.SubprocessError, OSError, TypeError, ValueError, KeyError):
+        return ''
+    if not handle or handle == stale:
+        return ''
+    for key in ('issue_scan', 'babysit'):
+        block = config.get(key)
+        if isinstance(block, dict) and block.get('from_terminal'):
+            block['from_terminal'] = handle
+    runs = config_runs(config)
+    if runs and isinstance(runs[0], dict):
+        runs[0]['terminal'] = handle
+    return handle
 
 
 def babysit_cap(config):
