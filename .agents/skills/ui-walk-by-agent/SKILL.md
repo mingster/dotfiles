@@ -14,6 +14,8 @@ Walk the product the way a customer or staff member does, on every required lane
 
 Use `ui-walk-by-agent` for an autonomous walk. Navigate live flows, inspect console, network, layout, and copy. File one issue per fix batch, open one PR for that batch, and re-verify.
 
+For a UX or UI walk, `ux-uat` (`role:ux`) runs `ux-ui-walk` (six merchant missions and eight gates); this skill holds the shared mechanics. `sales-marketing` never runs UI walks. Working files, mockups and screenshots save to `blueDevil:~/projects/<project>/fileServer/sales/`.
+
 If the repo provides `docs/agents/ui-walk-facts.md`, read it before starting. It lists project-specific lanes, demo targets, native app steps, and cleanup rules that override the defaults in this skill.
 
 ## Safety and target boundaries
@@ -33,13 +35,13 @@ Reading source code before walking the product biases reviewers toward accepting
 1. **Phase 1 (Blind live walk and screenshot critique, NO repo code first):** Navigate the live app, tap through flows, and open every saved static and Layer 4 action-sequence PNG with an image viewing tool before reading repository source files, components, or PR diffs. Record every visual, copy, conversion, and UX defect strictly from what appears on screen.
 2. **Phase 2 (Code inspection second):** Only after Phase 1 findings are written down, inspect repository code if needed to confirm root cause, separate copy defects from state-machine bugs, or list `Allowed files` on the filed issue.
 
-### Role ownership (`qa-sdet`, `sales-marketing`, `elon`)
+### Role ownership (`qa-sdet`, `ux-uat`, `elon`)
 
 In team release walks (including `ui-walk-mobile`), Elon dispatches both specialists in parallel or sequence so neither role dilutes the other (a solo walk covers all items):
 
 - **`qa-sdet` (Day-1 functional and cross-surface walk):** owns Layer 1 Day-1 blank-store fresh entity journeys (0 items or services, 0 bookings, 0-cost and 0-rate defaults, onboarding link-return state survival, next-step CTA routing), Layer 2 interactive form fuzzing, locked-field visual/cursor/reason checks, round-trip toggle/disabled-button/error-recovery state machines (Owner-Defect Checks 1 and 2), unified save behavior across sibling settings (Layer 3), cross-surface Web-to-mobile live mutation parity (Owner-Defect Check 5), per-step console/network/overflow checks, raw i18n keys, accessibility, and capturing Layer 4 action-sequence screenshots.
-- **`sales-marketing` (Blind screenshot-first product taste and copy critique):** runs strictly in Phase 1 blind mode first (do NOT read repo code before walking screens and opening every PNG) on Claude Opus high. Owns the Product-Eyes Visual Audit, Visual Restraint rubric (Layer 3), non-tech small-business owner plain-language copy and tone (Owner-Defect Check 4), conversion clarity (single clear primary CTA per viewport, blank-slate copy, promise-to-product match), and danger-zone UX separation (Owner-Defect Check 3).
-- **`elon` (Coordinator and shared taste bar):** holds each project's `docs/agents/owner-taste.md` (when present) as the shared CEO taste calibration bar when reviewing prototypes, interactive mockups, and specs, and dispatches both `qa-sdet` and `sales-marketing` before releases.
+- **`ux-uat` (`role:ux`, hands-on blind product taste and copy critique, `ux-ui-walk`):** drives the live surfaces itself, strictly in Phase 1 blind mode first (do NOT read repo code before walking screens and opening every PNG) on Claude Opus high. Owns the Product-Eyes Visual Audit, Visual Restraint rubric (Layer 3), non-tech small-business owner plain-language copy and tone (Owner-Defect Check 4), conversion clarity (single clear primary CTA per viewport, blank-slate copy, promise-to-product match), and danger-zone UX separation (Owner-Defect Check 3).
+- **`elon` (Coordinator and shared taste bar):** holds each project's `docs/agents/owner-taste.md` (when present) as the shared CEO taste calibration bar when reviewing prototypes, interactive mockups, and specs, and dispatches both `qa-sdet` and `ux-uat` before releases.
 
 ## Per-step checks
 
@@ -71,15 +73,15 @@ Run all six checks on each key screen:
 4. **Role job-to-be-done and flow friction.** Name the active persona (for example customer, counter, kitchen, admin) and the decision they make here. Every fact that decision needs is on screen, and no step is redundant.
 5. **Sellable-screenshot test.** The live screenshot could go on the marketing page as is. Anything you would crop or hide is a defect.
 6. **Settings-to-behavior and promise-to-product.** Customer-facing behavior matches what the settings copy says and what the public marketing pages promise.
-7. **Visual Restraint rubric (Sales Desk taste bar).** At most one primary brand accent color appears on screen, semantic tones stay muted, surfaces stay calm with hairline borders, and decorative rainbow accents are absent.
+7. **Visual Restraint rubric (owner taste bar).** At most one primary brand accent color appears on screen, semantic tones stay muted, surfaces stay calm with hairline borders, and decorative rainbow accents are absent.
 
 The audit is complete when the walk report lists, for every key screen, the locale, the viewport, the path of the opened PNG, and a pass or a defect for each of the seven checks.
 
 ## Four-Layer Interactive Walk (Mandatory)
 
-Static screenshots of pre-seeded demo data miss onboarding friction, broken inputs, silent locked fields, inconsistent save patterns, and visual clutter. Team walks split the four layers and five owner-defect checks cleanly between `qa-sdet` (functional and cross-surface state machines) and `sales-marketing` (blind screenshot-first taste, copy, conversion, and danger-zone critique) per `## Two-Phase Blind Critique and Role Split`; a solo walk runs all of them in addition to per-step checks and the Product-Eyes visual audit.
+Static screenshots of pre-seeded demo data miss onboarding friction, broken inputs, silent locked fields, inconsistent save patterns, and visual clutter. Team walks split the four layers and five owner-defect checks cleanly between `qa-sdet` (functional and cross-surface state machines) and `ux-uat` (hands-on blind taste, copy, conversion, and danger-zone critique) per `## Two-Phase Blind Critique and Role Split`; a solo walk runs all of them in addition to per-step checks and the Product-Eyes visual audit.
 
-### Layer 1: Day-Zero Fresh Store or Entity Journey (`qa-sdet`, copy critiqued blind by `sales-marketing`)
+### Layer 1: Day-Zero Fresh Store or Entity Journey (`qa-sdet`, copy critiqued blind by `ux-uat`)
 
 Never rely solely on pre-seeded demo data or existing demo stores.
 
@@ -97,14 +99,14 @@ On every modal, sheet, and settings form walked, interact with every visible con
 2. Inspect every `disabled` or `readOnly` field and confirm all three requirements hold: unmistakable grayed-out visual styling, a disabled pointer cursor (`cursor-not-allowed` on web, or clear native disabled appearance on mobile), and an inline explanation stating why the field is locked.
 3. Grade any silent non-editable field (missing visual cue, missing disabled cursor on web, or missing inline lock reason) as an immediate P1 defect.
 
-### Layer 3: Cross-Screen Consistency (`qa-sdet`) and Visual Restraint Rubric (`sales-marketing`)
+### Layer 3: Cross-Screen Consistency (`qa-sdet`) and Visual Restraint Rubric (`ux-uat`)
 
 1. **Unified save model across sibling settings (`qa-sdet`).** Walk sibling settings screens and confirm they use one consistent save model (never mix autosave on one sibling settings screen with an explicit Save button on another). Flag a mixed save model as a defect.
-2. **Visual Restraint taste rubric (`sales-marketing`, calibrated against `docs/agents/owner-taste.md` when present).** Judge every walked screen and mockup blind against four restraint checks: at most one primary brand accent color, muted semantic tones for badges and status states, calm hairline surfaces without heavy boxes, and zero rainbow or multi-color decorative accents.
+2. **Visual Restraint taste rubric (`ux-uat`, calibrated against `docs/agents/owner-taste.md` when present).** Judge every walked screen and mockup blind against four restraint checks: at most one primary brand accent color, muted semantic tones for badges and status states, calm hairline surfaces without heavy boxes, and zero rainbow or multi-color decorative accents.
 
-### Layer 4: Action-Sequence Screenshots (captured by `qa-sdet`, reviewed blind by `sales-marketing`)
+### Layer 4: Action-Sequence Screenshots (captured by `ux-uat` and `qa-sdet`)
 
-Static screen captures alone do not prove interactive transitions. Attach an action sequence alongside static captures for each interactive journey walked so `sales-marketing` can run Phase 1 blind critique without touching repo code:
+Static screen captures alone do not prove interactive transitions. Attach an action sequence alongside static captures for each interactive journey walked. `ux-uat` drives the journey and captures its own sequence, then runs Phase 1 blind critique without touching repo code. `qa-sdet` captures are extra evidence, never a substitute:
 
 1. **Before-tap:** the initial state before triggering the action, external link, or edit.
 2. **After-tap:** the immediate transition, modal, sheet, or preview destination.
@@ -115,12 +117,12 @@ Open every PNG in the sequence with an image viewing tool and list each screensh
 
 ## Five Mandatory Owner-Defect Checks
 
-Across `qa-sdet` and `sales-marketing`, every release walk actively runs all five checks below (each labeled with its owning role). Record a pass or defect for each check in the walk report and grade any failure as P1 unless the project rubric classifies it higher.
+Across `qa-sdet` and `ux-uat`, every release walk actively runs all five checks below (each labeled with its owning role). Record a pass or defect for each check in the walk report and grade any failure as P1 unless the project rubric classifies it higher.
 
-1. **Blank and zero-state new-account journey (`qa-sdet` functional flow; `sales-marketing` blind copy and conversion critique).** Never walk only pre-seeded demo data. Walk a brand-new account or store in its genuine zero-data state (0 items or services, 0 bookings, 0-cost and 0-rate defaults) to catch zero-state traps, misleading default states, broken empty layouts, and tone-deaf empty copy.
+1. **Blank and zero-state new-account journey (`qa-sdet` functional flow; `ux-uat` blind copy and conversion critique).** Never walk only pre-seeded demo data. Walk a brand-new account or store in its genuine zero-data state (0 items or services, 0 bookings, 0-cost and 0-rate defaults) to catch zero-state traps, misleading default states, broken empty layouts, and tone-deaf empty copy.
 2. **Round-trip toggle, disabled-button, and error-recovery state machine (`qa-sdet`).** On every switch, form, and dialog, test the failure-and-revert path: turn a toggle ON, trigger a validation error, turn it OFF, and confirm the dialog or sheet closes cleanly without trapping the user. Confirm every disabled button or input is visibly grayed out with `cursor-not-allowed` on web (or clear native disabled styling on mobile), and confirm downstream step buttons stay disabled until prerequisite steps succeed.
-3. **Destructive-action and danger-zone separation (`sales-marketing`, blind UX critique).** Inspect every menu, settings screen, and form for destructive actions. Flag any destructive red item placed adjacent to an everyday action (such as Delete Account stacked right under Sign Out) and any delete button wedged between a toggle and its helper text. Destructive actions belong in a clearly separated danger zone.
-4. **Non-tech small-business owner plain-language and tone (`sales-marketing`, blind copy critique).** Read every visible heading, button, empty state, and dialog as a non-technical small-business owner. Flag engineering or permission jargon, vague primary CTAs (such as a bare Continue button that hides the main share or QR path), and tone-deaf celebratory copy on zero-business screens.
+3. **Destructive-action and danger-zone separation (`ux-uat`, blind UX critique).** Inspect every menu, settings screen, and form for destructive actions. Flag any destructive red item placed adjacent to an everyday action (such as Delete Account stacked right under Sign Out) and any delete button wedged between a toggle and its helper text. Destructive actions belong in a clearly separated danger zone.
+4. **Non-tech small-business owner plain-language and tone (`ux-uat`, blind copy critique).** Read every visible heading, button, empty state, and dialog as a non-technical small-business owner. Flag engineering or permission jargon, vague primary CTAs (such as a bare Continue button that hides the main share or QR path), and tone-deaf celebratory copy on zero-business screens.
 5. **Cross-surface live mutation parity (`qa-sdet`).** After saving a price, setting, or assistant mutation on one surface (such as web admin or an assistant drawer), verify the updated value immediately appears on the consumer or mobile surface without stale cache or manual page reload.
 
 ## Multi-locale Visual & Layout Pass
@@ -224,7 +226,7 @@ Key design decisions:
 
 Repeat until every defect in scope is closed or explicitly deferred.
 
-1. **Spot.** Save full-resolution static and Layer 4 action-sequence screenshots (before-tap, after-tap, after-app-return, and after-edit), the exact URL or screen, the viewport or device, the console or network evidence, and the shortest repro. Attach the action-sequence screenshots alongside static captures when submitting to Sales Desk.
+1. **Spot.** Save full-resolution static and Layer 4 action-sequence screenshots (before-tap, after-tap, after-app-return, and after-edit), the exact URL or screen, the viewport or device, the console or network evidence, and the shortest repro. Attach the action-sequence screenshots alongside static captures in the walk report.
 2. **Grade.** Use the project's severity rubric. P0 or P1 blocks release. P2 is fixed before go-live. P3 waits on the polish backlog.
 3. **Deduplicate and file one issue per fix batch.** Search open issues first. Comment fresh evidence on an existing issue that already covers the defect. Otherwise group defects that one code change can close, file one issue per batch, and label it:
    - `ready-for-agent`: the correct result is clear. This covers concrete UX, copy, locale, layout, duplicate-CTA, and missing-field defects.
