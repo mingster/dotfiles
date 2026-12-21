@@ -15,18 +15,30 @@ import unittest
 HOOKS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOOK = os.path.join(HOOKS, "rule-checks.py")
 SETTINGS = os.path.join(os.path.dirname(HOOKS), "settings.json")
+GATE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(HOOKS)))), "script", "pr-body-gate.py")
 NAME = "Claude " + "Code"
+# A body both pr-body-gate.py and a repo's bin/check-pr-body.sh accept.
+VALID = ("Closes #1\n\n## Readers\n- none because no existing function changed\n\nPerf: n/a\n"
+         "Mobile parity: ops-only\n\n## Self-check\nCommand: python3 -m unittest\nOK\n\n"
+         "Builder: agent=claude model=opus\n")
+FAKE_REPO_CHECK = """#!/usr/bin/env bash
+[ -f "$1" ] || { echo "no such file: $1"; exit 2; }
+body=$(cat "$1")
+grep -q '^## Readers' <<<"$body" || { echo 'PROBLEM: missing ## Readers section'; exit 1; }
+echo 'PR body OK'
+"""
 
 
 class RuleChecksTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="rule-checks-")
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.env = dict(os.environ, PR_BODY_GATE=GATE)
 
     def run_hook(self, event, tool, tool_input, process_cwd=None):
         payload = {"hook_event_name": event, "tool_name": tool, "tool_input": tool_input, "cwd": self.dir}
         out = subprocess.run([sys.executable, HOOK], input=json.dumps(payload), text=True,
-                             capture_output=True, timeout=20, cwd=process_cwd)
+                             capture_output=True, timeout=20, cwd=process_cwd, env=self.env)
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)["hookSpecificOutput"] if out.stdout.strip() else None
 
@@ -55,12 +67,12 @@ class RuleChecksTest(unittest.TestCase):
         self.assert_denied(self.bash(f"gh pr create --title x --body-file {path}"))
 
     def test_clean_pr_body_is_allowed(self):
-        self.assertIsNone(self.bash('gh pr create --title "x" --body "Fixes the hook"'))
+        self.assertIsNone(self.bash(f'gh pr create --title "x" --body "Fixes the hook\n{VALID}"'))
 
     def test_clean_body_file_is_allowed(self):
         path = os.path.join(self.dir, "body.md")
         with open(path, "w") as f:
-            f.write("Plain text\n")
+            f.write("Plain text\n" + VALID)
         self.assertIsNone(self.bash(f"gh pr create --title x --body-file {path}"))
 
     def test_product_name_outside_gh_text_commands_is_allowed(self):
@@ -78,7 +90,215 @@ class RuleChecksTest(unittest.TestCase):
         self.assert_denied(self.bash(f"gh pr edit 2 --body-file {path}"), "Test plan")
 
     def test_test_plan_in_prose_is_allowed(self):
-        self.assertIsNone(self.bash('gh pr create --title x --body "The test plan section is gone"'))
+        self.assertIsNone(self.bash(f'gh pr create --title x --body "The test plan section is gone\n{VALID}"'))
+
+    # Row 6: PR body gate (pr-body-gate.py, then the repo's bin/check-pr-body.sh) before the PR is sent
+    def with_repo_check(self, script=FAKE_REPO_CHECK):
+        os.mkdir(os.path.join(self.dir, ".git"))
+        os.mkdir(os.path.join(self.dir, "bin"))
+        with open(os.path.join(self.dir, "bin", "check-pr-body.sh"), "w") as f:
+            f.write(script)
+
+    def test_anthropic_builder_is_denied_naming_the_providers(self):
+        body = VALID.replace("agent=claude", "agent=anthropic")
+        result = self.bash(f'gh pr create --title x --body "{body}"')
+        self.assert_denied(result, "Builder: agent=<provider> model=<model>")
+        for provider in ("claude", "antigravity", "grok", "cursor"):
+            self.assertIn(provider, result["permissionDecisionReason"])
+        self.assertIn("Builder: agent=claude model=opus", result["permissionDecisionReason"])
+
+    def test_missing_self_check_is_denied(self):
+        body = VALID.split("## Self-check")[0] + "Builder: agent=claude model=opus\n"
+        self.assert_denied(self.bash(f'gh pr create --title x --body "{body}"'), "## Self-check")
+
+    def test_draft_pr_is_gated_too(self):
+        self.assert_denied(self.bash('gh pr create --draft --title x --body "short"'), "Self-check")
+
+    def test_missing_readers_is_denied_by_repo_check(self):
+        self.with_repo_check()
+        body = VALID.replace("## Readers\n- none because no existing function changed\n", "")
+        self.assert_denied(self.bash(f'gh pr create --title x --body "{body}"'), "missing ## Readers section")
+
+    def test_valid_body_passes_gate_and_repo_check(self):
+        self.with_repo_check()
+        self.assertIsNone(self.bash(f'gh pr create --title x --body "{VALID}"'))
+
+    def test_body_file_path_is_checked(self):
+        path = os.path.join(self.dir, "body.md")
+        with open(path, "w") as f:
+            f.write(VALID.replace("agent=claude", "agent=anthropic"))
+        self.assert_denied(self.bash("gh pr create --title x --body-file body.md"), "Builder:")
+        self.assert_denied(self.bash(f"gh pr create --title x -F {path}"), "Builder:")
+        with open(path, "w") as f:
+            f.write(VALID)
+        self.assertIsNone(self.bash(f"gh pr create --title x --body-file={path}"))
+
+    def test_body_file_stdin_heredoc_is_checked(self):
+        bad = VALID.replace("agent=claude", "agent=anthropic")
+        self.assert_denied(self.bash(f"gh pr create --title x --body-file - <<'EOF'\n{bad}EOF"), "Builder:")
+        self.assertIsNone(self.bash(f"gh pr create --title x --body-file - <<'EOF'\n{VALID}EOF"))
+
+    def test_body_command_substitution_heredoc_is_checked(self):
+        bad = VALID.replace("agent=claude", "agent=anthropic")
+        self.assert_denied(self.bash(f"gh pr create --title x --body \"$(cat <<'EOF'\n{bad}EOF\n)\""), "Builder:")
+        self.assertIsNone(self.bash(f"gh pr create --title x --body \"$(cat <<'EOF'\n{VALID}EOF\n)\""))
+
+    def test_pr_edit_with_body_is_checked(self):
+        self.assert_denied(self.bash('gh pr edit 12 --body "short"'), "Self-check")
+        self.assert_denied(self.bash('gh pr edit 12 -b "short"'), "Self-check")
+
+    def test_flags_of_other_commands_in_the_line_are_ignored(self):
+        path = os.path.join(self.dir, "body.md")
+        with open(path, "w") as f:
+            f.write(VALID)
+        self.assertIsNone(self.bash(f'git commit -F /nonexistent && gh pr create --title x --body-file {path}'))
+
+    def test_reads_and_title_edits_are_allowed(self):
+        self.with_repo_check()
+        for command in ('gh pr edit 123 --title "new"', "gh pr view 3", "gh pr list", "gh pr checks 3",
+                        'gh pr comment 3 --body "looks good"', "gh pr edit 3 --add-label bug"):
+            self.assertIsNone(self.bash(command), command)
+
+    def test_fill_without_body_is_allowed(self):
+        self.assertIsNone(self.bash("gh pr create --fill"))
+        self.assertIsNone(self.bash("gh pr create --fill-first --draft"))
+
+    def test_body_the_hook_cannot_read_is_allowed(self):
+        self.assertIsNone(self.bash('gh pr create --title x --body "$BODY"'))
+        self.assertIsNone(self.bash("cat b.md | gh pr create --title x --body-file -"))
+
+    def test_missing_gate_and_repo_check_allow(self):
+        self.env = dict(os.environ, PR_BODY_GATE="/nonexistent/gate.py", DOTFILES_DIR="/nonexistent")
+        self.assertIsNone(self.bash('gh pr create --title x --body "short"'))
+
+    def test_repo_check_error_is_denied_with_its_output(self):
+        self.with_repo_check("#!/usr/bin/env bash\necho boom >&2\nexit 2\n")
+        self.assert_denied(self.bash(f'gh pr create --title x --body "{VALID}"'), "boom")
+
+    def test_repo_check_timeout_is_denied_within_5s(self):
+        self.with_repo_check("#!/usr/bin/env bash\nsleep 30\n")
+        start = time.perf_counter()
+        self.assert_denied(self.bash(f'gh pr create --title x --body "{VALID}"'), "timed out")
+        self.assertLess(time.perf_counter() - start, 8)
+
+    # Row 6 regressions from the PR #2808 review
+    def test_literal_backticks_and_dollar_in_quoted_body_are_checked(self):
+        bad = "Closes #1\n\nFixed `ship.sh` for $5.\n\n" + VALID.replace("agent=claude", "agent=anthropic")
+        self.assert_denied(self.bash(f"gh pr create --title fix --body '{bad}'"), "Builder:")
+        escaped = bad.replace("`", "\\`").replace("$", "\\$")
+        self.assert_denied(self.bash(f'gh pr create --title fix -b "{escaped}"'), "Builder:")
+        good = "Fixed `ship.sh` for $5.\n\n```sh\necho $HOME\n```\n" + VALID
+        self.assertIsNone(self.bash(f"gh pr create --title fix --body '{good}'"))
+
+    def test_flags_on_a_later_line_do_not_leak_into_gh_pr(self):
+        self.with_repo_check()
+        self.assertIsNone(self.bash('gh pr edit 123 --title "new"\ngit checkout -b next'))
+        self.assertIsNone(self.bash(f'gh pr create --title x --body "{VALID}"\ngit checkout -b next'))
+        self.assert_denied(self.bash('gh pr create --title x --body "short"\ngit checkout -b "$BRANCH"'), "Self-check")
+
+    def test_every_gh_pr_command_in_a_chain_is_checked(self):
+        self.assert_denied(self.bash('gh pr edit 123 --title "new" && gh pr edit 123 --body "short"'), "Self-check")
+
+    def test_gh_pr_words_outside_command_position_are_ignored(self):
+        self.assertIsNone(self.bash("echo gh pr create"))
+
+    def test_heredoc_edge_cases(self):
+        self.assert_denied(self.bash("gh pr create --title x --body-file - <<'EOF'\nEOF"), "Self-check")
+        bad = "don't\n" + VALID.replace("agent=claude", "agent=anthropic")
+        self.assert_denied(self.bash(f"gh pr create --title x --body-file - <<'PR-BODY'\n{bad}PR-BODY"), "Builder:")
+        self.assertIsNone(self.bash(f"gh pr create <<'EOF' --title x --body-file -\n{VALID}EOF"))
+        early = "  EOF\n" + VALID
+        self.assertIsNone(self.bash(f"gh pr create --title x --body-file - <<'EOF'\n{early}EOF"))
+
+    def test_short_flag_equals_forms_and_short_fill(self):
+        self.assert_denied(self.bash('gh pr edit 3 -b="short"'), "Self-check")
+        path = os.path.join(self.dir, "valid.md")
+        with open(path, "w") as f:
+            f.write(VALID)
+        self.assertIsNone(self.bash(f"gh pr create --title x -F={path}"))
+        self.assertIsNone(self.bash("gh pr create -f"))
+
+    def test_quoted_path_in_cat_substitution_is_read(self):
+        path = os.path.join(self.dir, "bad.md")
+        with open(path, "w") as f:
+            f.write(VALID.replace("agent=claude", "agent=anthropic"))
+        self.assert_denied(self.bash(f'gh pr create --title x --body "$(cat "{path}")"'), "Builder:")
+
+    # Row 6 regressions from the second PR #2808 review: << in body text is not a heredoc
+    def test_heredoc_marker_inside_quoted_body_is_body_text(self):
+        bad = "Closes #1\n\nFixed bitshift 1 << 2 and <<'EOF' docs.\n\n" + VALID.replace("agent=claude", "agent=anthropic")
+        self.assert_denied(self.bash(f'gh pr create --title fix --body "{bad}"'), "Builder:")
+        single = bad.replace("<<'EOF'", "<<EOF")
+        self.assert_denied(self.bash(f"gh pr create --title fix -b '{single}'"), "Builder:")
+        self.assert_denied(self.bash(f"# like <<EOF\ngh pr create --title fix -b '{single}'"), "Builder:")
+        tail = VALID.replace("agent=claude", "agent=anthropic") + "1 << 2"
+        self.assert_denied(self.bash(f'gh pr create --title fix --body "{tail}"'), "Builder:")
+
+    def test_heredoc_example_in_valid_body_is_not_cut_out(self):
+        fence = "\\`\\`\\`"
+        good = (f"Closes #1\n\n{fence}sh\ngh pr create --body-file - <<'EOF'\nhello\nEOF\n{fence}\n\n"
+                + VALID + "1 << 2")
+        self.assertIsNone(self.bash(f'gh pr create --title docs --body "{good}"'))
+
+    def test_placeholder_text_in_body_is_body_text(self):
+        bad = "__HEREDOC0__\n" + VALID.replace("agent=claude", "agent=anthropic")
+        self.assert_denied(self.bash(f'gh pr create --title x --body "{bad}"'), "Builder:")
+
+    def test_env_prefix_and_keywords_before_gh_pr_are_checked(self):
+        self.assert_denied(self.bash('GH_REPO=a/b gh pr create --title x --body "short"'), "Self-check")
+        self.assert_denied(self.bash('if true; then gh pr edit 1 --body "short"; fi'), "Self-check")
+
+    def test_single_quoted_path_in_cat_substitution_is_read(self):
+        path = os.path.join(self.dir, "bad.md")
+        with open(path, "w") as f:
+            f.write(VALID.replace("agent=claude", "agent=anthropic"))
+        self.assert_denied(self.bash(f"gh pr create --title x --body \"$(cat '{path}')\""), "Builder:")
+
+    # Row 6 regressions from the PR #2811 review: substitutions, fd redirections, <<\EOF
+    def test_command_substitution_in_other_flags_keeps_later_flags(self):
+        self.assertIsNone(self.bash(f'gh pr create --head $(git branch --show-current) --title fix --body "{VALID}"'))
+        self.assertIsNone(self.bash("gh pr create --head $(git branch --show-current) --fill"))
+        self.assertIsNone(self.bash(f'gh pr create --title "$(git log -1 --format="%s (fix)")" --body "{VALID}"'))
+        self.assert_denied(self.bash('gh pr edit 123 --title "$(git log -1 --format="%s (fix)")" --body "short"'), "Self-check")
+        self.assert_denied(self.bash('gh pr edit 123 --title "`git log -1 --format="%s; x"`" --body "short"'), "Self-check")
+
+    def test_fd_redirections_keep_later_flags(self):
+        bad = VALID.replace("agent=claude", "agent=anthropic")
+        self.assert_denied(self.bash(f"gh pr create --title fix --body-file - 2>&1 <<'EOF'\n{bad}EOF"), "Builder:")
+        self.assertIsNone(self.bash(f'gh pr create 2>&1 --title fix --body "{VALID}"'))
+        self.assert_denied(self.bash('gh pr edit 1 &>/dev/null --body "short"'), "Self-check")
+
+    def test_backslash_quoted_heredoc(self):
+        self.assertIsNone(self.bash(f"gh pr create --title fix --body-file - <<\\EOF\n{VALID}EOF"))
+        bad = VALID.replace("agent=claude", "agent=anthropic")
+        self.assert_denied(self.bash(f"gh pr create --title fix --body-file - <<\\EOF\n{bad}EOF"), "Builder:")
+        self.assertIsNone(self.bash('cat <<\\EOF\ngh pr create --title x --body "short"\nEOF'))
+
+    def test_two_heredocs_on_one_line(self):
+        bad = VALID.replace("agent=claude", "agent=anthropic")
+        self.assert_denied(self.bash(f"cat <<A >x; gh pr create --title fix --body-file - <<B\nhello\nA\n{bad}B"), "Builder:")
+
+    def test_flag_values_are_not_read_as_flags(self):
+        self.assertIsNone(self.bash("gh pr edit 123 --title -b --add-label bug"))
+
+    def test_attached_short_flags_and_ansi_c_quotes(self):
+        self.assert_denied(self.bash('gh pr edit 1 -b"short"'), "Self-check")
+        bad = VALID.replace("agent=claude", "agent=anthropic").replace("\n", "\\n")
+        self.assert_denied(self.bash(f"gh pr create --title x --body $'{bad}'"), "Builder:")
+
+    def test_non_utf8_repo_check_output_denies(self):
+        self.with_repo_check("#!/usr/bin/env bash\nprintf 'bad \\377 byte\\n'\nexit 1\n")
+        self.assert_denied(self.bash(f'gh pr create --title x --body "{VALID}"'), "bad")
+
+    def test_hook_is_executable(self):
+        self.assertTrue(os.access(HOOK, os.X_OK))
+
+    def test_broken_gate_denies(self):
+        path = os.path.join(self.dir, "gate")
+        with open(path, "w") as f:
+            f.write("raise RuntimeError('broken')\n")
+        self.env = dict(os.environ, PR_BODY_GATE=path)
+        self.assert_denied(self.bash(f'gh pr create --title x --body "{VALID}"'), "pr-body-gate.py failed")
 
     # Row 3: dashes as punctuation in markdown
     def elsewhere(self):
