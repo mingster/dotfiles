@@ -1327,11 +1327,44 @@ while not pathlib.Path(sys.argv[3]).exists():
         self.assertFalse(self.try_reclaim(failing))
         self.assertFalse(self.try_reclaim(failing))
         self.assertTrue(slot.exists())
-        (slot/'uninspectable-since').write_text(repr(time.time() - 601))
+        now = time.time()
+        (slot/'uninspectable-since').write_text(f'{now - 601!r} {now - 1!r}')
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             self.assertTrue(self.try_reclaim(failing))
         self.assertIn('released slot-1', err.getvalue())
+
+    def test_uninspectable_clock_restarts_after_a_gap_in_failures(self):
+        # A failure long after the last one is not continuous failure: the bound starts again (#2821).
+        slot = self.seed_slot(quarantine=True)
+        now = time.time()
+        (slot/'uninspectable-since').write_text(f'{now - 7200!r} {now - 3600!r}')
+        def failing(_pgid):
+            raise subprocess.CalledProcessError(1, ['ps'])
+        self.assertFalse(self.try_reclaim(failing))
+        self.assertTrue(slot.exists())
+
+    def test_live_group_beats_another_groups_failed_inspection(self):
+        # One proven-live group holds even when another recorded group cannot be inspected (#2821).
+        slot = self.seed_slot(quarantine=True, groups=[424242, 434343])
+        self.env['HEAVY_GATE_UNINSPECTABLE_HOLD_SECONDS'] = '0'
+        def mixed(pgid):
+            if pgid == 434343:
+                raise subprocess.CalledProcessError(1, ['ps'])
+            return [('S', 'fixture-live')]
+        for _ in range(3):
+            self.assertFalse(self.try_reclaim(mixed))
+        self.assertTrue(slot.exists())
+
+    def test_leftover_with_unreadable_start_time_is_never_signalled(self):
+        # stop_leftovers refuses, and signals nothing, when a leftover's identity cannot be read (#2821).
+        with mock.patch.object(module, 'group_members', return_value=[('S', '424242 424243 1 501 S node')]), \
+             mock.patch.object(module, 'identity', return_value=module.UNKNOWN), \
+             mock.patch.object(module.os, 'kill') as kill, \
+             mock.patch.object(module.os, 'killpg') as killpg:
+            self.assertIn('424243', module.stop_leftovers(424242))
+        kill.assert_not_called()
+        killpg.assert_not_called()
 
     def test_live_group_of_dead_owner_is_never_released_by_the_bound(self):
         # (a) #2821: the bound covers only failed inspection; a group proven live keeps its slot.

@@ -261,11 +261,18 @@ def recorded_groups_empty(path, members=None):
     groups = json.loads((path / 'groups').read_text())
     if not isinstance(groups, list) or any(type(pgid) is not int or pgid <= 0 for pgid in groups):
         return False
-    try:
-        rows = [inspect(pgid) for pgid in groups]
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        raise Uninspectable(exc) from exc
-    return all(not any(not state.startswith('Z') for state, _ in members) for members in rows)
+    failed = None
+    for pgid in groups:
+        try:
+            members = inspect(pgid)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            failed = exc
+            continue
+        if any(not state.startswith('Z') for state, _ in members):
+            return False  # a group proven live holds, whatever another group's inspection did
+    if failed is not None:
+        raise Uninspectable(failed) from failed
+    return True
 
 
 class Uninspectable(subprocess.SubprocessError):
@@ -299,14 +306,19 @@ def uninspectable_hold_seconds():
 
 
 def uninspectable_hold_expired(path):
-    "Records when inspection of this slot first failed; True once that is the bound ago, so the slot never leaks forever."
-    marker = path / 'uninspectable-since'
+    """True once inspection of this slot has kept failing for the bound, so the slot never leaks forever.
+
+    The marker holds the first and the latest failed check; a latest check older than the bound means
+    the failures were not continuous, so the clock restarts."""
+    marker, now, bound = path / 'uninspectable-since', time.time(), uninspectable_hold_seconds()
     try:
-        since = float(marker.read_text())
+        since, last = map(float, marker.read_text().split())
     except (OSError, ValueError):
-        marker.write_text(repr(time.time()))
-        return False
-    return time.time() - since >= uninspectable_hold_seconds()
+        since = last = now
+    if bound and now - last > bound:
+        since = now
+    marker.write_text(f'{since!r} {now!r}')
+    return since < now and now - since >= bound
 
 
 def groups_empty(path, members=None):
@@ -545,6 +557,8 @@ def children(slots=None, nested=False):
         (path / 'quarantine').unlink(missing_ok=True)
 
     def stop_group(proc, sig):
+        if proc.returncode is not None and sig != signal.SIGTERM:
+            return  # a reaped command's leftovers are handled once, in the TERM pass (#2821)
         members = []
         try:
             members = group_members(proc.pid)
@@ -552,7 +566,7 @@ def children(slots=None, nested=False):
                 return
             if proc.returncode is not None:
                 # The command exited and was reaped; live members are its leftovers (#2821).
-                reason = stop_leftovers(proc.pid) if sig == signal.SIGTERM else 'leftover processes not proven stopped'
+                reason = stop_leftovers(proc.pid)
                 if reason is None:
                     publish(absent=(proc.pid,))
                     return
