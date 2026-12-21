@@ -148,6 +148,7 @@ Enforcer "none": only reading holds it. In rules, a bare script is in `~/dotfile
 | **Same-file rule:** never two open PRs or started issues on one file. An unstarted issue absorbs new work on its files; a started one blocks it (GitHub blocked-by) until merged. | `fleet-watch.py` (`issue_scan_blocked`) |
 | **Brief guardrails:** `elon-dispatch.md`, Brief guardrails. | `brief-lint.sh`, `worker-startup.sh`, `fleet-watch.py`, `elon-tick.py` |
 | **Issue budget:** search and check overlap before `ready-for-agent` (`elon-dispatch.md`, Issue budget). | none |
+| **Form payload fields:** a UI form or cross-platform client ticket that submits to an existing endpoint lists every server-required payload field (such as `guestName`, `guestPhone`) and the inline error and focus behavior in `## Acceptance` before `ready-for-agent`. | none |
 | **Labels:** the 20 labels in `docs/agents/triage-labels.md`; a hold label or `needs-triage` excludes `ready-for-agent` (`labels.md`, Team rules). | `team-audit.sh` (labels) |
 | **Process findings:** `team-audit.sh --log "<finding>" "<evidence>"`. | `team-audit.sh` |
 

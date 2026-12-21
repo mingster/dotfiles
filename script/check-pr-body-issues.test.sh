@@ -63,6 +63,28 @@ else
   bad "lookup failure (rc=$rc, $out)"
 fi
 
+# #2820: Refs #42 satisfies the title match here, but pr-body-gate.py still refuses it on mingster/issue-42
+# (the rule is not weakened) and its message names both fixes.
+body $'Refs #42\n'
+run --title 'fix(x): diagnose (#42)'
+[ "$rc" -eq 0 ] && ok "Refs #42 matches a title naming #42" || bad "refs title match (rc=$rc, $out)"
+gate=$(python3 "$here/pr-body-gate.py" --branch mingster/issue-42 <<'B'
+Refs #42
+
+Builder: agent=claude model=claude-opus-5-5
+
+## Self-check
+$ bash script/checks-local.sh
+all checks passed
+B
+); grc=$?
+if [ "$grc" -eq 1 ] && grep -qF "write Closes #42" <<<"$gate" && grep -qF "Closes #<child> plus Refs #42" <<<"$gate" \
+  && grep -qF "Refs #42 alone never passes" <<<"$gate"; then
+  ok "pr-body-gate refuses bare Refs #42 on mingster/issue-42 with the actionable hint"
+else
+  bad "gate refs hint (rc=$grc, $gate)"
+fi
+
 run --title 'x' --body-file "$tmp/missing.md"
 [ "$rc" -eq 2 ] && ok "a missing body file is a usage error" || bad "missing body file (rc=$rc)"
 out=$(bash "$here/check-pr-body-issues.sh" --help 2>&1); [ $? -eq 0 ] && grep -q Usage <<<"$out" && ok "--help prints usage" || bad "--help"
