@@ -1122,5 +1122,80 @@ else
   echo "skip docs toml check (this Python has no tomllib)"
 fi
 
+# 12. Opt-in android_form_error_without_focus
+fe="$tmp/form-error"
+mkdir -p "$fe/ui"
+fe_cfg="$tmp/form-error.json"
+printf '{"opt_in_rules": ["android_form_error_without_focus"]}\n' >"$fe_cfg"
+cat >"$fe/ui/SignUpScreen.kt" <<'EOF'
+@Composable
+fun SignUpScreen(errorMessage: String?) {
+    OutlinedTextField(value = "", onValueChange = {})
+    if (errorMessage != null) {
+        AlertDialog(
+            onDismissRequest = {},
+            confirmButton = {},
+            text = { Text(errorMessage) },
+        )
+    }
+}
+EOF
+out=$(bash "$checker" --root "$fe" --config "$fe_cfg" 2>&1); rc=$?
+assert_eq "form error: alert without FocusRequester fails" "$rc" 1
+assert_contains "form error: rule named at dialog line" "$out" "ui/SignUpScreen.kt:5: [android_form_error_without_focus]"
+
+out=$(bash "$checker" --root "$fe" 2>&1); rc=$?
+assert_eq "form error: rule is off without opt_in_rules" "$rc" 0
+
+bl="$tmp/form-error-baseline.json"
+bash "$checker" --root "$fe" --config "$fe_cfg" --baseline "$bl" --write-baseline >/dev/null 2>&1
+out=$(bash "$checker" --root "$fe" --config "$fe_cfg" --baseline "$bl" 2>&1); rc=$?
+assert_eq "form error: baselined screen passes" "$rc" 0
+cp "$fe/ui/SignUpScreen.kt" "$fe/ui/LoginScreen.kt"
+out=$(bash "$checker" --root "$fe" --config "$fe_cfg" --baseline "$bl" 2>&1); rc=$?
+assert_eq "form error: new unbaselined screen fails" "$rc" 1
+assert_contains "form error: regression reported" "$out" "FAIL regression: android_form_error_without_focus actual=2 > baseline=1"
+rm "$fe/ui/LoginScreen.kt"
+
+cat >"$fe/ui/SignUpScreen.kt" <<'EOF'
+@Composable
+fun SignUpScreen(errorMessage: String?) {
+    val first = remember { FocusRequester() }
+    OutlinedTextField(value = "", onValueChange = {}, modifier = Modifier.focusRequester(first))
+    if (errorMessage != null) {
+        AlertDialog(onDismissRequest = {}, confirmButton = {}, text = { Text(errorMessage) })
+    }
+}
+EOF
+out=$(bash "$checker" --root "$fe" --config "$fe_cfg" 2>&1); rc=$?
+assert_eq "form error: FocusRequester passes" "$rc" 0
+
+cat >"$fe/ui/SignUpScreen.kt" <<'EOF'
+@Composable
+fun Notice(errorMessage: String) {
+    AlertDialog(onDismissRequest = {}, confirmButton = {}, text = { Text(errorMessage) })
+}
+EOF
+out=$(bash "$checker" --root "$fe" --config "$fe_cfg" 2>&1); rc=$?
+assert_eq "form error: no text input passes" "$rc" 0
+
+cat >"$fe/ui/SignUpScreen.kt" <<'EOF'
+@Composable
+fun Confirm() {
+    TextField(value = "", onValueChange = {})
+    AlertDialog(
+        onDismissRequest = {},
+        text = { Text(stringResource(R.string.discard)) },
+        confirmButton = { TextButton(onClick = {}) { Text(stringResource(R.string.ok), color = MaterialTheme.colorScheme.error) } },
+    )
+}
+EOF
+out=$(bash "$checker" --root "$fe" --config "$fe_cfg" 2>&1); rc=$?
+assert_eq "form error: non-error dialog passes" "$rc" 0
+
+printf '{"opt_in_rules": ["android_bogus"]}\n' >"$fe_cfg"
+out=$(bash "$checker" --root "$fe" --config "$fe_cfg" 2>&1); rc=$?
+assert_eq "form error: unknown opt-in rule exits 2" "$rc" 2
+
 echo "check-android-ui-standards.test.sh: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

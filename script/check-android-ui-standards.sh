@@ -115,7 +115,10 @@ DEFAULTS = {
     "theme_file_patterns": ["Theme", "Color", "Palette", "Token", "DesignSystem"],
     "ignore_paths": [],
     "banned_url_patterns": [],
+    # Rules that run only when named here, so turning one on never breaks an existing baseline.
+    "opt_in_rules": [],
 }
+OPT_IN_RULES = {"android_form_error_without_focus"}
 
 HEX_COLOR_RE = re.compile(r"\bColor\s*\(\s*0x[0-9A-Fa-f]{6,8}\s*\)")
 TEXT_CALL_RE = re.compile(r'\bText\s*\(\s*(?:text\s*=\s*)?(?=")')
@@ -142,6 +145,11 @@ TV_TOUCH_GESTURE_RE = re.compile(
     r"\b(?:SwipeToDismissBox|SwipeToDismiss|detectHorizontalDragGestures|detectVerticalDragGestures|detectDragGestures)\b|\.(?:draggable|swipeable)\s*\("
 )
 TV_DPAD_FALLBACK_RE = re.compile(r"\b(?:onKeyEvent|onPreviewKeyEvent|KeyEvent)\b")
+TEXT_INPUT_RE = re.compile(r"\b(?:OutlinedTextField|TextField|BasicTextField)\s*\(")
+ALERT_DIALOG_RE = re.compile(r"\bAlertDialog\s*\(")
+ERROR_WORD_RE = re.compile(r"(?i)error")
+COLOR_SCHEME_RE = re.compile(r"\bcolorScheme\.\w+")
+FOCUS_MOVE_RE = re.compile(r"\bFocusRequester\b|\.focusRequester\s*\(|\bLocalFocusManager\b")
 
 
 def icon_button_spans(code, previews, rel):
@@ -169,6 +177,22 @@ def icon_button_spans(code, previews, rel):
     return spans
 
 
+def check_form_error_focus(code, text, previews, rel, add):
+    """A form that shows an error dialog must move focus to the field to fix. One finding per file."""
+    if FOCUS_MOVE_RE.search(code) or not TEXT_INPUT_RE.search(code):
+        return
+    for match in ALERT_DIALOG_RE.finditer(code):
+        line = ui.line_of(code, match.start())
+        if line in previews:
+            continue
+        block = text[match.start() : match.start() + len(ui.balanced_call(code, match.start(), rel))]
+        # colorScheme.error is a red color, often on a destructive button, not an error message.
+        if ERROR_WORD_RE.search(COLOR_SCHEME_RE.sub("", block)):
+            add("android_form_error_without_focus", rel, line,
+                "form shows an error AlertDialog but never moves focus to the field (use FocusRequester)")
+            return
+
+
 def check_kotlin(full, rel, profile, config, add):
     code, text = ui.views(ui.read_source(full, rel), "kotlin", rel)
     lines = code.split("\n")
@@ -182,6 +206,8 @@ def check_kotlin(full, rel, profile, config, add):
     has_dpad_fallback = bool(TV_DPAD_FALLBACK_RE.search(code))
 
     previews = ui.preview_lines(code, "kotlin")
+    if "android_form_error_without_focus" in config["opt_in_rules"]:
+        check_form_error_focus(code, text, previews, rel, add)
     ib_spans = icon_button_spans(code, previews, rel)
     brace_depth = 0
     paren_depth = 0
@@ -283,6 +309,9 @@ def main():
     write_baseline = sys.argv[5] == "1"
     play = sys.argv[6] == "1"
     config = ui.load_config(config_path, DEFAULTS)
+    unknown = sorted(set(config["opt_in_rules"]) - OPT_IN_RULES)
+    if unknown:
+        raise ui.CannotVerify(f"invalid config {config_path}: unknown opt_in_rules {', '.join(unknown)}")
     if baseline_path and not write_baseline:
         ui.load_baseline(baseline_path)
 
