@@ -39,7 +39,7 @@ bare_dirs=(
 )
 
 # Named by the guide but not shipped here: project scripts and documents, bot souls, host state, agent-state repo.
-external=" bin/owner-approve.sh bin/apply-production-sql.sh bin/set-production-secret.sh docs/SDLC.md elon-wait.sh fleet-load.sh sync.sh CONTEXT.md SOUL.md docs/agents/owner-taste.md docs/agents/ui-walk-facts.md .claude/bots/sales-bot.md .claude/bots/support-bot.md "
+external=" bin/owner-approve.sh bin/apply-production-sql.sh bin/set-production-secret.sh docs/SDLC.md elon-wait.sh fleet-load.sh sync.sh CONTEXT.md SOUL.md docs/agents/owner-taste.md docs/agents/ui-walk-facts.md .claude/bots/sales-bot.md .claude/bots/support-bot.md deploy-stage.sh playground-sign-in.sh "
 # Literal text as the guide writes it, never expanded by the shell.
 # shellcheck disable=SC2088
 home='~/' dotfiles='~/dotfiles/'

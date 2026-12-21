@@ -49,6 +49,14 @@ expect "a path is not matched by file name alone" 1 "lost/ship.sh" --
 printf 'See `~/dotfiles/script/gone.sh` and `a/gone.md`.\n' >"$guide/.claude/agents/dev.md"
 expect "every missing path is listed, not only the first" 1 "script/gone.sh" --
 expect "the check keeps going after a missing path" 1 "a/gone.md" --
+echo 'Run `deploy-stage.sh` and `playground-sign-in.sh`.' >"$guide/.claude/agents/dev.md"
+expect "bare project-owned scripts pass" 0 "" --
+echo 'Run `deploy-gone.sh`.' >"$guide/.claude/agents/dev.md"
+expect "a missing dotfiles script still fails" 1 "MISSING .claude/agents/dev.md: deploy-gone.sh" --
+for ref in script/deploy-stage.sh script/playground-sign-in.sh; do
+  echo "Run \`$ref\`." >"$guide/.claude/agents/dev.md"
+  expect "dotfiles path $ref still fails" 1 "MISSING .claude/agents/dev.md: $ref" --
+done
 : >"$guide/.claude/agents/dev.md"
 
 GUIDE_MAX_BYTES=10 expect "oversized guide fails" 1 "docs/agents/team.md" --
