@@ -780,7 +780,8 @@ while IFS= read -r command || [ -n "$command" ]; do
   gate_prefix=()
   while IFS= read -r token || [ -n "${token:-}" ]; do
     [ -n "${token:-}" ] && gate_prefix+=("$token")
-  done < <(head_checks_gate_wrap "$expanded" || true)
+  # The unexpanded line decides the weight: a changed file named playwright.config.ts must not gate shellcheck (#2812).
+  done < <(head_checks_gate_wrap "$command" || true)
   if [ ${#gate_prefix[@]} -gt 0 ]; then
     runner=( "${gate_prefix[@]}" "${run[@]}" )
   else

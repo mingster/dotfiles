@@ -918,7 +918,7 @@ time.sleep(30)
         self.assertEqual(len(err.splitlines()), 2, err)
         self.assertIn('heavy-gate: child exited with status 7\n', err)
         self.assertIn('using slots=2 load_max=12', err)
-        _, err = self.finish(self.job(weight=3), 1)
+        _, err = self.finish(self.job(weight=0), 1)
         self.assertIn('weight', err)
         self.set_reading('12.1 90')
         p = self.job(weight=2)
@@ -1051,11 +1051,10 @@ time.sleep(30)
         _, err = self.finish(self.job(), 1)
         self.assertIn('HEAVY_GATE_MAX_WAIT_SECONDS', err)
 
-    def test_weight_above_capacity_refuses(self):
+    def test_weight_above_capacity_takes_every_slot(self):
         self.config(1)
-        _, err = self.finish(self.job(weight=2), 1)
-        self.assertIn('weight', err)
-        self.assertEqual(self.events(), [])
+        self.finish(self.job(weight=2))
+        self.assertEqual(len(self.events()), 2)
 
     def test_stale_dead_pid_reclaimed(self):
         self.config(1)
