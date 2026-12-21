@@ -1113,7 +1113,7 @@ agy_stop_dispatch() { # <dispatch> [environment]
 # first run onboarding, sign in, the bypass warning) takes the injected brief and leaves the worker idle at ctx 0%.
 CLAUDE_PROMPT_EXIT=11
 # Prompts match on their numbered option lines, so a brief that only quotes their wording does not.
-CLAUDE_PROMPT_RE='[0-9]\. (yes, set auto mode|yes, use auto mode|no, keep bypass|yes, i accept)|choose the text style that looks best|select login method'
+CLAUDE_PROMPT_RE='[0-9]\. (yes, set auto mode|yes, use auto mode|no, keep bypass|yes, i accept|claude account with subscription)|choose the text style that looks best'
 
 # Before a local Claude start, the Claude settings (WORKER_STARTUP_CLAUDE_CONFIG_DIR, else CLAUDE_CONFIG_DIR, else
 # ~/.claude) keep bypassPermissions as the default mode with the bypass warning skipped (owner 2026-12-21, so the

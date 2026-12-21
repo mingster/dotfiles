@@ -2369,7 +2369,8 @@ printf '%s\n' "$cc_settings" >"$cc_dir/settings.json"
 for cc_screen in "Make auto mode your default permission mode?
 > 1. Yes, set auto mode as my default permission mode
   2. No, keep bypass and don't ask again" "Welcome to Claude Code
-Choose the text style that looks best with your terminal"; do
+Choose the text style that looks best with your terminal" "Select login method:
+> 1. Claude account with subscription"; do
   CC_SCREEN=$cc_screen cc_start claude claude-sonnet-5-5-medium
   [ "$cc_ec" = 11 ] && ok || bad "2818: an interactive Claude prompt exits 11 ($cc_ec) $(cat "$tmp/cc.err")"
   tail -1 "$tmp/cc.err" | grep -q '^claude-prompt: ' && ok || bad "2818: last stderr line starts claude-prompt ($(tail -1 "$tmp/cc.err"))"
