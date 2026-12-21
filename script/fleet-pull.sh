@@ -74,6 +74,12 @@ check_display() {
     rc=1
   done
 }
+# A dirty tree is never stashed, reset or discarded: name it and the uncommitted file count, then skip the repo (#2821)
+dirty_skip() {
+  local n
+  n=$(git -C "$2" status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d " ")
+  echo "fleet-pull: dirty-skip $1 ($n uncommitted files)"
+}
 for raw in "$@"; do
   d=${raw/#\~/$HOME}
   if [ ! -e "$d/.git" ]; then
@@ -116,6 +122,7 @@ for raw in "$@"; do
       continue
     fi
     if [ -n "$(git -C "$d" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+      dirty_skip "$raw" "$d"
       echo "fail $host_label $raw (not on main: detached and dirty)"
       rc=1
       continue
@@ -145,6 +152,7 @@ for raw in "$@"; do
     continue
   fi
   if [ -n "$(git -C "$d" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    dirty_skip "$raw" "$d"
     echo "fail $host_label $raw (dirty)"
     rc=1
     continue

@@ -101,6 +101,34 @@ git -C "$repo1" checkout -q -- file.txt
   && ok "dirty checkout exits non-zero and names host and repo" \
   || bad "dirty checkout should fail and name local + $repo1 (ec=$ec): $out"
 
+# 3a. A dirty skip prints one dirty-skip marker with the uncommitted file count and leaves every edit untouched (#2821)
+echo staged >"$repo1/staged.txt"
+git -C "$repo1" add staged.txt
+echo uncommitted >>"$repo1/file.txt"
+echo scratch >"$repo1/untracked.tmp"
+advance_origin "$repo1_bare" "dirty-advance"
+sum_before=$(cat "$repo1/file.txt" "$repo1/staged.txt" "$repo1/untracked.tmp" | git hash-object --stdin)
+head_before=$(git -C "$repo1" rev-parse HEAD)
+status_before=$(git -C "$repo1" status --porcelain)
+set +e
+out=$(env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+sum_after=$(cat "$repo1/file.txt" "$repo1/staged.txt" "$repo1/untracked.tmp" | git hash-object --stdin)
+if [ "$ec" -ne 0 ] && [ "$(grep -cxF "fleet-pull: dirty-skip $repo1 (2 uncommitted files)" <<<"$out")" -eq 1 ] \
+  && grep -qxF "fail local $repo1 (dirty)" <<<"$out" \
+  && [ "$sum_after" = "$sum_before" ] && [ "$(git -C "$repo1" rev-parse HEAD)" = "$head_before" ] \
+  && [ "$(git -C "$repo1" status --porcelain)" = "$status_before" ] \
+  && [ -z "$(git -C "$repo1" stash list)" ]; then
+  ok "dirty skip prints the dirty-skip marker and keeps staged, unstaged and untracked edits untouched"
+else
+  bad "dirty skip marker or preserved edits wrong (ec=$ec): $out"
+fi
+git -C "$repo1" rm -q --cached staged.txt
+rm -f "$repo1/staged.txt" "$repo1/untracked.tmp"
+git -C "$repo1" checkout -q -- file.txt
+git -C "$repo1" merge -q --ff-only origin/main
+
 # 3b. Untracked files alone do not block a fast-forward
 echo scratch >"$repo1/untracked.tmp"
 set +e
@@ -254,6 +282,7 @@ ec=$?
 set -e
 [ "$ec" -ne 0 ] \
   && grep -q "fail host-normal .*repo-dirty (dirty)" <<<"$out" \
+  && grep -qxF "fleet-pull: dirty-skip ~/repo-dirty (1 uncommitted files)" <<<"$out" \
   && grep -q "uncommitted" "$dirty_repo/file.txt" \
   && [ "$(git -C "$dirty_repo" rev-parse HEAD)" != "$dirty_tip" ] \
   && ok "normal host repo is untouched and still reported dirty" \
