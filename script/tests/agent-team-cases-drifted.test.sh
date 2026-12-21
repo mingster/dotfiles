@@ -84,9 +84,13 @@ git -C "$drifted" config user.name "Test"
 git -C "$drifted" config user.email "test@example.invalid"
 
 # Populate canonical roles with project-specific lines + stale transition clause
-for r in elon architect-pm fullstack-dev qa-sdet secops-finops release-manager sales-marketing support-csm; do
-  sed 's/{{PROJECT_NAME}}/beta-service/g' "$real_dotfiles/templates/agent-team/.claude/agents/$r.md" \
-    > "$drifted/.claude/agents/$r.md"
+for r in elon architect-pm fullstack-dev qa-sdet secops-finops release-manager sales-marketing ux-uat support-csm; do
+  if [ -f "$real_dotfiles/templates/agent-team/.claude/agents/$r.md" ]; then
+    sed 's/{{PROJECT_NAME}}/beta-service/g' "$real_dotfiles/templates/agent-team/.claude/agents/$r.md" \
+      > "$drifted/.claude/agents/$r.md"
+  else
+    printf -- '---\nname: %s\ndescription: Stub canonical role fixture.\n---\n' "$r" > "$drifted/.claude/agents/$r.md"
+  fi
   shasum -a 256 < "$drifted/.claude/agents/$r.md" | cut -d' ' -f1 > "$drifted/.claude/agent-team-baseline/$r.md.sha256"
 done
 printf '\n- Always run ./bin/beta-preflight.sh before opening a PR.\n' >> "$drifted/.claude/agents/fullstack-dev.md"
@@ -241,6 +245,7 @@ fi
 if [ ! -e "$drifted/.claude/agents/elon.md" ] \
   && [ ! -e "$drifted/.claude/agents/fullstack-dev.md" ] \
   && [ ! -e "$drifted/.claude/agents/release-manager.md" ] \
+  && [ ! -e "$drifted/.claude/agents/ux-uat.md" ] \
   && [ ! -e "$drifted/.claude/agent-team-baseline" ] \
   && [ ! -e "$drifted/.claude/hooks/guard-bash.py" ] \
   && [ ! -e "$drifted/.claude/hooks/strikes.py" ] \
@@ -291,6 +296,18 @@ if ! bash "$SCRIPT" check "$empty_repo" >/dev/null 2>&1; then
   check "check exits 1 when a canonical role file is placed in .claude/agents/" ok
 else
   check "check exits 1 when a canonical role file is placed in .claude/agents/" bad
+fi
+rm -rf "$empty_repo/.claude/agents"
+
+# 6a2. ux-uat.md is treated as a canonical role by both check and guard-bash.py (#2794)
+mkdir -p "$empty_repo/.claude/agents"
+printf '# drifted ux-uat role\n' > "$empty_repo/.claude/agents/ux-uat.md"
+if ! bash "$SCRIPT" check "$empty_repo" >/dev/null 2>&1 \
+  && python3 -c "import importlib.util, sys; s = importlib.util.spec_from_file_location('gb', sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); assert 'ux-uat.md' in m.CANONICAL_ROLES" \
+    "$real_dotfiles/templates/agent-team/.claude/hooks/guard-bash.py"; then
+  check "check flags ux-uat.md in .claude/agents/ and guard-bash.py includes ux-uat.md in CANONICAL_ROLES" ok
+else
+  check "check flags ux-uat.md in .claude/agents/ and guard-bash.py includes ux-uat.md in CANONICAL_ROLES" bad
 fi
 rm -rf "$empty_repo/.claude/agents"
 

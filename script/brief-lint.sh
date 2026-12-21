@@ -54,8 +54,9 @@
 #   - more than 8 non-test files gets a "brief-lint: warning:" line on stderr (exit code unchanged).
 # #2714, on the same build briefs: an Allowed files entry that is a UI file (.tsx, a screen, component or view .swift or .kt,
 # a web/src/app or components folder; tests and api/ do not count) or a wording file (locales/ JSON, translation.json,
-# marketing.json, .xcstrings, strings.xml) needs a line "Sales reviewed: Yes (...)", "Sales reviewed: exempt (<reason>)" or
-# "UI-MOCKUP: PASS". --issue-body checks it only when --labels has ready-for-agent and role:dev or role:growth.
+# marketing.json, .xcstrings, strings.xml) needs a line "Sales reviewed: Yes (...)", "Sales reviewed: exempt (<reason>)",
+# "UX reviewed: Yes (...)", "UX reviewed: exempt (<reason>)" or "UI-MOCKUP: PASS".
+# --issue-body checks it only when --labels has ready-for-agent and role:dev, role:growth or role:ux.
 # #2716: with --issue-body, an Allowed files path under web/src/app/storeAdmin or web/src/actions/storeAdmin that is not a test
 # needs a line "Mobile parity: paired #<n>", "Mobile parity: deferred #<n>" or "Mobile parity: web-only (<reason>)".
 # --issue-body --labels <a,b,c> fails when the issue is ready-for-agent and size:L (label or "Size: L" line).
@@ -422,14 +423,14 @@ function sales_path(t) {
   return (t !~ /\.[A-Za-z0-9]+$/ && t !~ /\/api(\/|$)/ && t ~ /(^|\/)(web\/src\/app|components)(\/|$)/)
 }
 
-# #2714 A Sales review line with a real answer. A bare "exempt" gives no reason, and PASS+TWEAKS is not signed off.
+# #2714, #2794 A Sales or UX review line with a real answer. A bare "exempt" gives no reason, and PASS+TWEAKS is not signed off.
 function sales_line(line,    v) {
   gsub(/[*`]/, "", line)
   sub(/^[[:space:]]*(-[[:space:]]+)?/, "", line)
   if (line ~ /^UI-MOCKUP:[[:space:]]*PASS([[:space:].,;(]|$)/) return 1
-  if (line !~ /^Sales reviewed:/) return 0
+  if (line !~ /^(Sales|UX) reviewed:/) return 0
   v = tolower(line)
-  sub(/^sales reviewed:/, "", v)
+  sub(/^(sales|ux) reviewed:/, "", v)
   gsub(/[^a-z0-9]+/, " ", v)
   gsub(/^ | $/, "", v)
   return (v != "" && v != "exempt" && v !~ /^(no|not|none|n a|tbd|todo|pending)( |$)/)
@@ -674,7 +675,7 @@ END {
   }
   nl = split(labels, label_list, /[[:space:]]*,[[:space:]]*/)
   for (i = 1; i <= nl; i++) has_label[label_list[i]] = 1
-  sales_scope = (need_refs == 1 || (("ready-for-agent" in has_label) && (("role:dev" in has_label) || ("role:growth" in has_label))))
+  sales_scope = (need_refs == 1 || (("ready-for-agent" in has_label) && (("role:dev" in has_label) || ("role:growth" in has_label) || ("role:ux" in has_label))))
   if (sales_work && sales_scope && !has_sales) { print "brief-lint: UI/wording brief requires Sales review (add Sales reviewed: or UI-MOCKUP: PASS)"; rc = 1 }
   if (need_refs == 0 && !has_parity && store_admin_work(allow_value)) { print "brief-lint: Store Admin issue needs a Mobile parity: line (paired #<n>, deferred #<n> or web-only (<reason>))"; rc = 1 }
   if (("ready-for-agent" in has_label) && (("size:L" in has_label) || size_l)) {

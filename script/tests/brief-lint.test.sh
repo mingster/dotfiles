@@ -1578,7 +1578,27 @@ done
 s2714 web/src/app/page.tsx ''
 g_run --issue-body --labels 'role:growth,ready-for-agent'
 if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "2714: role:growth issue body fails (ec=$ec, out=$out)"; fi
-for l in 'needs-triage,role:dev' 'ready-for-agent,role:ops' ready-for-agent ''; do
+g_run --issue-body --labels 'role:ux,ready-for-agent'
+if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "2794: role:ux issue body fails without UX/Sales review (ec=$ec, out=$out)"; fi
+for line in 'UX reviewed: Yes (ux-uat 2026-12-21)' '- **UX reviewed:** Yes (ux-uat)' 'UX reviewed: exempt (pure logic fix, zero UI or wording change)' \
+  'UI-MOCKUP: PASS'; do
+  for f in web/src/app/page.tsx web/locales/en/translation.json; do
+    s2714 "$f" "$line"
+    g_run
+    if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2794: '$line' passes for $f (ec=$ec, out=$out)"; fi
+    g_run --issue-body --labels 'role:ux,ready-for-agent'
+    if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2794: '$line' passes for role:ux $f (ec=$ec, out=$out)"; fi
+  done
+done
+for line in 'UX reviewed:' 'UX reviewed: TBD' 'UX reviewed: pending' 'UX reviewed: No' 'UX reviewed: exempt' 'UX reviewed: exempt ()' \
+  'UX reviewed: not yet' '```\nUX reviewed: Yes (ux-uat)\n```'; do
+  s2714 web/src/app/page.tsx "$line"
+  g_run
+  if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "2794: '$line' is rejected (ec=$ec, out=$out)"; fi
+  g_run --issue-body --labels 'role:ux,ready-for-agent'
+  if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "2794: '$line' is rejected for role:ux (ec=$ec, out=$out)"; fi
+done
+for l in 'needs-triage,role:dev' 'needs-triage,role:ux' 'ready-for-agent,role:ops' ready-for-agent ''; do
   g_run --issue-body --labels "$l"
   if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2714: labels '$l' are not checked (ec=$ec, out=$out)"; fi
 done

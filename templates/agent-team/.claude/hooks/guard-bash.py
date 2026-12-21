@@ -187,6 +187,7 @@ CANONICAL_ROLES = {
     "secops-finops.md",
     "release-manager.md",
     "sales-marketing.md",
+    "ux-uat.md",
     "support-csm.md",
 }
 TEMPLATE_HOOKS = {"guard-bash.py", "strikes.py", "worker-budget.py", "session-start.md"}

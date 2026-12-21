@@ -1,0 +1,1 @@
+`usage-gate.py`, `fleet-watch.py`, `agent-team.sh`, `brief-lint.sh`, and `guard-bash.py`: wire the on-demand `ux-uat` role (`role:ux`, `UX reviewed:`, and `ux-uat.md`) with the same Strong/Opus-high and Antigravity `gemini-4-neon-high` routing as `sales-marketing` (#2794).

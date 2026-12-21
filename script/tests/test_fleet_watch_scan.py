@@ -1355,5 +1355,50 @@ class LintFixSweepSizeL(unittest.TestCase):
         self.assertIsNotNone(self.t.fix(state))
 
 
+class UxUatRoute2794(unittest.TestCase):
+    """#2794: role:ux routes ready-for-agent issues to an on-demand ux-uat worker and preset role."""
+
+    def test_issue_role_routes_contains_role_ux(self):
+        self.assertIn(('role:ux', 'ux-uat', 'ux-uat'), fw.ISSUE_ROLE_ROUTES)
+
+    def test_issue_scan_route_maps_role_ux_and_respects_role_dev(self):
+        self.assertEqual(fw.issue_scan_route(issue(1, ['ready-for-agent', 'role:ux'])), ('ux-uat', 'ux-uat', None))
+        self.assertEqual(fw.issue_scan_route(issue(2, ['ready-for-agent', 'role:ux', 'size:L'])), ('ux-uat', 'ux-uat', None))
+        self.assertIsNone(fw.issue_scan_route(issue(3, ['ready-for-agent', 'role:ux', 'role:dev'])))
+
+    def test_role_ux_dispatches_ux_uat_worker(self):
+        starts, picked_roles = [], []
+        brief = (
+            'Refs #42\n'
+            'Role: ux-uat\n'
+            'Grill approved: owner 2026-12-21\n'
+            '## Allowed files\n- web/src/app/page.tsx\n'
+            '## Acceptance\n- walk passes.\n'
+            '## Out of scope\n- code edits.\n'
+            '## Verify\n- `bash script/checks-local.sh`\n'
+            '- Screenshot at 390x844.\n'
+            'UX reviewed: Yes (ux-uat 2026-12-21)\n'
+        )
+        config = {
+            'issue_scan': {'enabled': True, 'repos': [REPO], 'run': 'run_x', 'from_terminal': 'term_coord',
+                           'host': 'local', 'agent': 'claude', 'model': 'opus',
+                           'repo_roots': {REPO: '/tmp/app'}},
+            'host_caps': {'local': 4},
+        }
+        _notices, log = fw.issue_scan_pass(
+            config, {'issue_scan_backlog_sweep_at': NOW}, NOW, [],
+            list_issues=lambda _r: [issue(42, ['ready-for-agent', 'role:ux'], body=brief)],
+            pr_fetch=lambda _r: [],
+            gate_check=lambda _c: True,
+            admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 0},
+            start_worker=lambda cmd: starts.append(cmd) or 0,
+            repo_id_lookup=lambda _h, _r: 'id-local',
+            pick_fn=lambda role, **_kw: (picked_roles.append(role) or {
+                'selected': {'provider': 'claude', 'model': 'opus', 'effort': 'high', 'eligible': True}}),
+        )
+        self.assertEqual(picked_roles, ['ux-uat'], log)
+        self.assertEqual([cmd[cmd.index('--title') + 1] for cmd in starts], ['#42|ux-uat'], log)
+
+
 if __name__ == '__main__':
     unittest.main()
