@@ -1,0 +1,1 @@
+- `check-android-ui-standards.sh`: new opt-in rule `android_form_error_without_focus` flags a Compose file with a text field and an error `AlertDialog` that never uses `FocusRequester` or `LocalFocusManager`. Turn it on with `"opt_in_rules": ["android_form_error_without_focus"]` in the `--config` file; it works with `--baseline` like every other rule (#2802).
