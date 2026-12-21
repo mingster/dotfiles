@@ -2302,7 +2302,7 @@ jq -e '.permissions.defaultMode == "bypassPermissions" and .skipDangerousModePer
   && ok || bad "2818: claude start sets bypassPermissions and skips the bypass warning ($(cat "$cc_dir/settings.json"))"
 jq -e '.env.SECRET_TOKEN == "keep-me" and .permissions.allow == ["Bash(ls:*)"] and .hooks.PreToolUse[0].matcher == "Bash"' \
   "$cc_dir/settings.json" >/dev/null && ok || bad "2818: other settings keys stay as they were ($(cat "$cc_dir/settings.json"))"
-[ "$(stat -f %Lp "$cc_dir/settings.json" 2>/dev/null || stat -c %a "$cc_dir/settings.json")" = 600 ] && ok \
+[ "$(stat -c %a "$cc_dir/settings.json" 2>/dev/null || stat -f %Lp "$cc_dir/settings.json")" = 600 ] && ok \
   || bad "2818: settings.json keeps its file mode"
 [ -z "$(find "$cc_dir" -name '.settings.json.*')" ] && ok || bad "2818: no temp file left behind"
 cc_sum=$(cksum <"$cc_dir/settings.json")
