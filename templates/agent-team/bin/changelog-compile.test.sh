@@ -66,4 +66,44 @@ d="$(new_repo)"; mv "$d/CHANGELOG.md" "$d/CL.md"; mkdir "$d/frags"; printf -- '-
 (cd "$d" && CHANGELOG=CL.md FRAGMENTS_DIR=frags bash "$SCRIPT" >/dev/null); rc=$?
 [ "$rc" -eq 0 ] && grep -q -- '- env' "$d/CL.md" && [ ! -e "$d/frags/1.md" ] && pass "env vars honored" || bad "env vars honored"
 
+# 7. --max-files caps one run: first N in file name order merged and deleted, the rest kept and counted
+frags_n() { for i in $(seq 1 "$2"); do printf -- '- f%04d\n' "$i" > "$1/changelog.d/$(printf '%04d' "$i").md"; done; }
+left_n() { find "$1/changelog.d" -name '*.md' ! -name README.md | wc -l | tr -d ' '; }
+d="$(new_repo)"; frags_n "$d" 201
+out="$(run "$d")"; rc=$?
+[ "$rc" -eq 0 ] && [ "$(left_n "$d")" = 1 ] && [ -e "$d/changelog.d/0201.md" ] && [ ! -e "$d/changelog.d/0001.md" ] \
+  && grep -q -- '- f0200' "$d/CHANGELOG.md" && ! grep -q -- '- f0201' "$d/CHANGELOG.md" \
+  && echo "$out" | grep -q 'merged 200 fragment' && echo "$out" | grep -q '1 fragment(s) remain' \
+  && pass "default cap 200, remaining count" || bad "default cap 200, remaining count: $out"
+out="$(run "$d")"; rc=$?
+[ "$rc" -eq 0 ] && [ "$(left_n "$d")" = 0 ] && grep -q -- '- f0201' "$d/CHANGELOG.md" && ! echo "$out" | grep -q remain \
+  && pass "second run drains the rest" || bad "second run drains the rest: $out"
+d="$(new_repo)"; frags_n "$d" 5
+out="$(cd "$d" && bash "$SCRIPT" --max-files 2 2>&1)"; rc=$?
+[ "$rc" -eq 0 ] && [ "$(left_n "$d")" = 3 ] && [ ! -e "$d/changelog.d/0002.md" ] && [ -e "$d/changelog.d/0003.md" ] \
+  && [ "$(grep -c -- '- f000' "$d/CHANGELOG.md")" = 2 ] && echo "$out" | grep -q '3 fragment(s) remain' \
+  && pass "--max-files 2" || bad "--max-files 2: $out"
+d="$(new_repo)"; frags_n "$d" 3
+out="$(cd "$d" && bash "$SCRIPT" --max-files 3 2>&1)"; rc=$?
+[ "$rc" -eq 0 ] && [ "$(left_n "$d")" = 0 ] && ! echo "$out" | grep -q remain \
+  && pass "--max-files equal to count prints no remainder" || bad "--max-files equal to count: $out"
+d="$(new_repo)"; frags_n "$d" 250
+out="$(cd "$d" && bash "$SCRIPT" --max-files 0 2>&1)"; rc=$?
+[ "$rc" -eq 0 ] && [ "$(left_n "$d")" = 0 ] && grep -q -- '- f0250' "$d/CHANGELOG.md" && ! echo "$out" | grep -q remain \
+  && pass "--max-files 0 is unlimited" || bad "--max-files 0 is unlimited: $out"
+# 8. bad --max-files value: usage on stderr, exit 2, nothing changed or deleted
+for val in abc -1 1.5 ''; do
+  d="$(new_repo)"; frags_n "$d" 2; before="$(cat "$d/CHANGELOG.md")"
+  out="$(cd "$d" && bash "$SCRIPT" --max-files "$val" 2>&1 >/dev/null)"; rc=$?
+  [ "$rc" -eq 2 ] && echo "$out" | grep -q '^Usage:' && [ "$(left_n "$d")" = 2 ] && [ "$before" = "$(cat "$d/CHANGELOG.md")" ] \
+    && pass "--max-files '$val' exits 2" || bad "--max-files '$val' exits 2"
+done
+for args in "--max-files" "--max-files 2 extra"; do
+  d="$(new_repo)"; frags_n "$d" 2; before="$(cat "$d/CHANGELOG.md")"
+  # shellcheck disable=SC2086
+  out="$(cd "$d" && bash "$SCRIPT" $args 2>&1 >/dev/null)"; rc=$?
+  [ "$rc" -eq 2 ] && echo "$out" | grep -q '^Usage:' && [ "$(left_n "$d")" = 2 ] && [ "$before" = "$(cat "$d/CHANGELOG.md")" ] \
+    && pass "'$args' exits 2" || bad "'$args' exits 2"
+done
+
 exit "$fail"
