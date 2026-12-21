@@ -7,14 +7,17 @@ PreToolUse Bash: `gh pr|issue create|edit|comment` is denied when its title, bod
   names the assistant product, or has a "Test plan" heading.
 PreToolUse Bash: `gh pr create` (drafts too; skipped for --fill with no body) and `gh pr edit` with a
   body are denied when script/pr-body-gate.py finish_block_reason or the repo's bin/check-pr-body.sh
-  rejects the body (#2805). A body the hook cannot read (a shell variable, a pipe) is let through.
+  rejects the body (#2805). Every such command in a chain or on a later line is checked. A body the
+  shell would expand (a variable, command output) or a pipe into --body-file - is let through.
 PreToolUse Write|Edit: an edit to CHANGELOG.md is denied when the repo has changelog.d/.
 PostToolUse Write|Edit: a warning for a spaced dash between two words in written markdown
   (outside code), and for an AGENTS.md over 200 lines.
 
 Anything unexpected exits 0 and lets the call through: this is a seatbelt, not a gate. The one
-exception is bin/check-pr-body.sh failing or timing out, which denies, since the body went unchecked.
+exception is pr-body-gate.py raising or bin/check-pr-body.sh failing or timing out, which denies,
+since the body went unchecked.
 """
+import importlib.machinery
 import importlib.util
 import json
 import os
@@ -23,6 +26,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 
 GH_TEXT = re.compile(r"(^|[;&|(]\s*|\s)gh\s+(pr|issue)\s+(create|edit|comment)\b")
 PRODUCT = re.compile("claude" + r"[\s-]*code", re.I)
@@ -32,11 +36,12 @@ FENCE = re.compile(r"^\s*(```|~~~)")
 INLINE_CODE = re.compile(r"`[^`\n]*`")
 AGENTS_LIMIT = 200
 GH_PR_BODY = re.compile(r"(^|[;&|(]\s*|\s)gh\s+pr\s+(create|edit)\b")
-HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*(?=\n|\)|$)", re.S)
+HEREDOC_START = re.compile(r"(?<!<)<<(-?)[ \t]*(['\"]?)([\w.-]+)\2(?!<)")
 HEREDOC_REF = re.compile(r"__HEREDOC(\d+)__")
 CAT_FILE = re.compile(r"^\$\((?:cat\s+|<\s*)([^\s$()`]+)\s*\)$")
-OPERATORS = ("&&", "||", ";", "|", "&", "(", ")")
+REDIRECTS = ("<<", "<", ">", ">>")
 BODY_FLAGS = ("--body", "-b", "--body-file", "-F")
+FILL_FLAGS = ("--fill", "--fill-first", "--fill-verbose", "-f")
 BUILDER_EXAMPLE = ("Valid example: 'Builder: agent=claude model=opus' "
                    "(agent is the provider: claude, antigravity, grok or cursor).")
 
@@ -66,26 +71,98 @@ def body_files(command, cwd):
     return paths
 
 
-def gh_pr_args(command):
-    """Verb and arguments of the first `gh pr create|edit` in command, plus the heredoc texts it holds."""
-    heredocs = []
+def hold_heredocs(command):
+    """command with each heredoc body cut out and its `<<DELIM` turned into `<< __HEREDOC<n>__`, and the bodies."""
+    lines, out, bodies, i = command.split("\n"), [], [], 0
+    while i < len(lines):
+        starts = []
 
-    def hold(match):
-        heredocs.append(match.group(3))
-        return "<< __HEREDOC%d__" % (len(heredocs) - 1)
+        def hold(match):
+            starts.append((match.group(1), match.group(3)))
+            return "<< __HEREDOC%d__" % (len(bodies) + len(starts) - 1)
 
-    lexer = shlex.shlex(HEREDOC.sub(hold, command), posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    tokens = list(lexer)
-    for i in range(len(tokens) - 2):
-        if tokens[i:i + 2] == ["gh", "pr"] and tokens[i + 2] in ("create", "edit"):
-            args = []
-            for t in tokens[i + 3:]:
-                if t in OPERATORS:
+        out.append(HEREDOC_START.sub(hold, lines[i]))
+        i += 1
+        for dash, delim in starts:
+            body = []
+            while i < len(lines):
+                text = lines[i].lstrip("\t") if dash else lines[i]
+                i += 1
+                if text == delim or text.startswith(delim + ")"):
+                    out.append(text[len(delim):])
                     break
-                args.append(t)
-            return tokens[i + 2], args, heredocs
-    return None, [], heredocs
+                body.append(text + "\n")
+            bodies.append("".join(body))
+    return "\n".join(out), bodies
+
+
+def shell_words(text):
+    """(word, expands) for each shell word, quotes removed; separators and redirections come as (op, None).
+
+    expands is True when the shell would change the word: a $ or backtick that is not escaped and not
+    inside single quotes. An unterminated quote raises, which lets the call through."""
+    out, buf, expands, started, i, n = [], [], False, False, 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\" and i + 1 < n:
+            if text[i + 1] != "\n":
+                buf.append(text[i + 1])
+                started = True
+            i += 2
+        elif c == "'":
+            end = text.index("'", i + 1)
+            buf.append(text[i + 1:end])
+            started, i = True, end + 1
+        elif c == '"':
+            i += 1
+            while text[i] != '"':
+                if text[i] == "\\" and text[i + 1] in '$`"\\\n':
+                    if text[i + 1] != "\n":
+                        buf.append(text[i + 1])
+                    i += 2
+                    continue
+                expands = expands or text[i] in "$`"
+                buf.append(text[i])
+                i += 1
+            started, i = True, i + 1
+        elif c == "#" and not started:
+            while i < n and text[i] != "\n":
+                i += 1
+        elif c in " \t\n;&|()<>":
+            if started:
+                out.append(("".join(buf), expands))
+                buf, expands, started = [], False, False
+            if c in " \t":
+                i += 1
+                continue
+            op = text[i:i + 2] if text[i:i + 2] in ("&&", "||", "<<", ">>") else c
+            out.append((op, None))
+            i += len(op)
+        else:
+            expands = expands or c in "$`"
+            buf.append(c)
+            started, i = True, i + 1
+    if started:
+        out.append(("".join(buf), expands))
+    return out
+
+
+def gh_pr_commands(command):
+    """(verb, args) of every `gh pr create|edit` in command, args as shell_words pairs, and the heredoc bodies."""
+    text, heredocs = hold_heredocs(command)
+    words = shell_words(text)
+    found = []
+    for i in range(len(words) - 2):
+        at_start = i == 0 or (words[i - 1][1] is None and words[i - 1][0] not in REDIRECTS)
+        if (at_start and words[i] == ("gh", False) and words[i + 1] == ("pr", False)
+                and words[i + 2][0] in ("create", "edit") and words[i + 2][1] is not None):
+            args = []
+            for word in words[i + 3:]:
+                if word[1] is None and word[0] not in REDIRECTS:
+                    break
+                args.append(word)
+            found.append((words[i + 2][0], args))
+    return found, heredocs
 
 
 def read_file(path, cwd):
@@ -96,41 +173,39 @@ def read_file(path, cwd):
         return None
 
 
-def resolve_body(flag, value, args, heredocs, cwd):
+def resolve_body(flag, value, expands, args, heredocs, cwd):
     """The body text a body flag gives, or None when it comes from somewhere the hook cannot see."""
     held = HEREDOC_REF.search(value)
     if held:
         return heredocs[int(held.group(1))]
     if flag in ("--body-file", "-F"):
         if value != "-":
-            return read_file(value, cwd)
-        stdin = [args[j + 1] for j in range(len(args) - 1) if args[j] == "<<" and HEREDOC_REF.fullmatch(args[j + 1])]
+            return None if expands else read_file(value, cwd)
+        stdin = [args[j + 1][0] for j in range(len(args) - 1)
+                 if args[j] == ("<<", None) and HEREDOC_REF.fullmatch(args[j + 1][0])]
         return heredocs[int(HEREDOC_REF.fullmatch(stdin[0]).group(1))] if stdin else None
     cat = CAT_FILE.match(value)
     if cat:
         return read_file(cat.group(1), cwd)
-    return None if "$" in value or "`" in value else value
+    return None if expands else value
 
 
-def pr_body(command, cwd):
+def pr_body(verb, args, heredocs, cwd):
     """(True, body) when the PR body is gated (body None when unreadable), (False, None) when not."""
-    verb, args, heredocs = gh_pr_args(command)
-    if verb is None:
-        return False, None
     found, body = False, None
-    for i, t in enumerate(args):
-        flag, value = t.split("=", 1) if t.startswith("--") and "=" in t else (t, None)
+    for i, (t, expands) in enumerate(args):
+        flag, value = t.split("=", 1) if t.startswith("-") and "=" in t else (t, None)
         if flag not in BODY_FLAGS:
             continue
         if value is None:
             if i + 1 >= len(args):
                 continue
-            value = args[i + 1]
+            value, expands = args[i + 1]
         found = True
-        body = resolve_body(flag, value, args, heredocs, cwd)
+        body = resolve_body(flag, value, expands, args, heredocs, cwd)
     if found:
         return True, body
-    if verb == "edit" or any(a.split("=", 1)[0] in ("--fill", "--fill-first", "--fill-verbose") for a in args):
+    if verb == "edit" or any(t.split("=", 1)[0] in FILL_FLAGS for t, _ in args):
         return False, None
     return True, ""
 
@@ -150,9 +225,9 @@ def gate_reason(body):
     path = os.environ.get("PR_BODY_GATE") or os.path.join(dotfiles, "script", "pr-body-gate.py")
     if not os.path.isfile(path):
         return None
-    spec = importlib.util.spec_from_file_location("pr_body_gate", path)
-    gate = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(gate)
+    loader = importlib.machinery.SourceFileLoader("pr_body_gate", path)
+    gate = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_body_gate", loader))
+    loader.exec_module(gate)
     return gate.finish_block_reason(body)
 
 
@@ -162,30 +237,45 @@ def repo_check_output(body, cwd):
     script = os.path.join(root, "bin", "check-pr-body.sh") if root else None
     if not script or not os.path.isfile(script):
         return None
-    proc = subprocess.Popen(["bash", script, "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, cwd=root, start_new_session=True)
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
+        f.write(body)
     try:
-        output, _ = proc.communicate(body, timeout=5)
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        proc.communicate()
-        return "bin/check-pr-body.sh timed out after 5s, so the body was not checked."
+        proc = subprocess.Popen(["bash", script, f.name], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, cwd=root, start_new_session=True)
+        try:
+            output, _ = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            return "bin/check-pr-body.sh timed out after 5s, so the body was not checked."
+    finally:
+        os.unlink(f.name)
     if proc.returncode == 0:
         return None
     return output.strip() or "bin/check-pr-body.sh exited %d" % proc.returncode
 
 
 def check_pr_body(command, cwd):
-    gated, body = pr_body(command, cwd)
-    if not gated or body is None:
-        return
-    reason = gate_reason(body)
-    if reason:
-        deny("PR body rejected by pr-body-gate.py before the PR was sent: %s. %s" % (reason, BUILDER_EXAMPLE))
-        return
-    output = repo_check_output(body, cwd)
-    if output:
-        deny("PR body rejected by bin/check-pr-body.sh before the PR was sent:\n" + output)
+    commands, heredocs = gh_pr_commands(command)
+    for verb, args in commands:
+        gated, body = pr_body(verb, args, heredocs, cwd)
+        if not gated or body is None:
+            continue
+        try:
+            reason = gate_reason(body)
+        except Exception as e:
+            deny("pr-body-gate.py failed (%s: %s), so the PR body was not checked." % (type(e).__name__, e))
+            return
+        if reason:
+            deny("PR body rejected by pr-body-gate.py before the PR was sent: %s. %s" % (reason, BUILDER_EXAMPLE))
+            return
+        output = repo_check_output(body, cwd)
+        if output:
+            deny("PR body rejected by bin/check-pr-body.sh before the PR was sent:\n" + output)
+            return
 
 
 def check_bash(data):
