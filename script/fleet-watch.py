@@ -6622,9 +6622,27 @@ def classify_open_pr(pr_row, workflow_watch_state=None, repo='', repo_root=None)
                  or (pr_tier(pr_row) == 0 and cold_review_passed_at_head(pr_row))
                  # So does a PR whose closing issues are all size:S (#2259); ship.sh reads the size the same way.
                  # And a non-protected dotfiles size:M PR (ship.sh dotfiles_m_lane).
-                 or (repo and cold_review_passed_at_head(pr_row) and small_lane_no_verifier(repo, pr_row)))):
+                 or (repo and cold_review_passed_at_head(pr_row) and small_lane_no_verifier(repo, pr_row))
+                 # A template-sync-pr.sh PR has no builder family for a verifier, so it ships --mechanical (#2804).
+                 or template_sync_mechanical_ready(pr_row))):
         return 'ready'
     return 'waiting'
+
+
+TEMPLATE_SYNC_BUILDER = ('script', 'template-sync-pr.sh')
+
+
+def template_sync_pr(pr_row):
+    """True when template-sync-pr.sh opened this PR: its body's Builder line is agent=script model=template-sync-pr.sh."""
+    return builder_pair_from_body(pr_row) == TEMPLATE_SYNC_BUILDER
+
+
+def template_sync_mechanical_ready(pr_row):
+    """True when a template-sync-pr.sh PR has Checks: PASS, green required checks and a cold Review: PASS at its head,
+    so ship.sh --mechanical may land it with no Verdict (#2804). Review: PASS model=none is posted with no reader, so it
+    does not count. ship.sh's mechanical lane still refuses any diff that is not a pure substitution."""
+    return (template_sync_pr(pr_row) and checks_pass_at_head(pr_row) and pr_checks_all_success(pr_row)
+            and cold_review_passed_at_head(pr_row) and not review_failed_at_head(pr_row))
 
 
 def pr_has_live_fix_worker(workers, pr_row):
@@ -6870,6 +6888,8 @@ def ship_retry_due(retries, pr_num, head, now):
 def build_ship_command(repo, pr_row, root=None):
     script = str(Path(__file__).with_name('ship.sh'))
     command = ['bash', script, '--repo', repo, '--pr', str(pr_row['number'])]
+    if template_sync_mechanical_ready(pr_row):
+        command.append('--mechanical')
     if root:
         # ship.sh refuses a cwd that is not the repo checkout (#1326), so start it from there.
         return ['bash', '-c', 'cd "$1" || exit 1; shift; exec "$@"', 'ship-in-checkout', root] + command
@@ -11734,6 +11754,10 @@ def babysit_pass(
             if not qa_fail and tier0_ship_pending(config, state, repo, pr_row):
                 lines.append(_babysit_line(repo, number, head, 'skip', 'tier0-ship'))
                 continue
+            # A template-sync-pr.sh PR has no builder family, so it waits for the --mechanical auto-ship (#2804).
+            if not qa_fail and template_sync_mechanical_ready(pr_row) and auto_ship_pending(config, state, repo, pr_row):
+                lines.append(_babysit_line(repo, number, head, 'skip', 'template-sync-ship'))
+                continue
             # A size:S PR never gets a verifier: it ships on a cold Review PASS and green Checks (#2259). A Review PASS
             # model=none is no review, so it waits for the builder to rerun pr-review.sh; stage_budget flags it if that stalls.
             # Like tier 0, a verifier starts once the auto-ship tried this head or when this repo is not auto-shipped.
@@ -12808,9 +12832,12 @@ def _issue_scan_pass(
                     # A gate refusal waits for a new head or gate fingerprint. A transient one retries up to
                     # SHIP_RETRY_MAX times, SHIP_RETRY_AFTER apart, so the loop is bounded.
                     left = SHIP_RETRY_MAX - tries if str(pr_num) in ship_retries else 0
-                    notices.append('ship refused %s #%d %s: %s%s' % (
+                    refusal = 'ship refused %s #%d %s: %s%s' % (
                         repo, pr_num, head[:8], reason or 'exit %d' % code,
-                        ' (retry in %dm, %d left)' % (SHIP_RETRY_AFTER // 60, left) if left > 0 else ''))
+                        ' (retry in %dm, %d left)' % (SHIP_RETRY_AFTER // 60, left) if left > 0 else '')
+                    # A refused --mechanical ship has no verifier to fall back on, so the coordinator must act (#2804).
+                    mechanical = '--mechanical' in command and not left
+                    notices.append(Urgent(refusal + '; template-sync PR, land it by hand') if mechanical else refusal)
                     log_bits.append('ship_fail=%d' % pr_num)
                     count_failed()
                 continue

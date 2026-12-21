@@ -1,0 +1,1 @@
+fleet-watch ships a template-sync-pr.sh PR with `ship.sh --mechanical` once Checks and Review pass at its head, instead of skipping Verify because the PR has no builder family. A refused mechanical ship is reported once as urgent for the coordinator (#2804).
