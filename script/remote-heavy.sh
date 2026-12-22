@@ -14,11 +14,13 @@
 # The caller declares the job's memory with --memory-mb or HEAVY_GATE_MEMORY_MB (the flag wins);
 # it is forwarded to the remote heavy-gate, which counts it while the job runs. No default here.
 # --max-wait caps the remote heavy-gate wait: past it the exit status is 75 and the command never ran.
+# The command can be hundreds of KiB, past the 128 KiB Linux allows one argument (sshd hands the whole ssh command
+# to the login shell as one), so it travels as the first stdin line, ahead of the bundle (#2841).
 # Every ssh call runs a base64 transported script and frames its stdout between tagged
 # markers, so lines a login shell prints around the command never reach the caller.
 # Fetches use remote Python 3 globbing and OpenSSH scp (SFTP); files land by basename
 # in --into, so select unique artifact names when fetching from multiple directories.
-# The remote command does not inherit the caller's stdin: the remote shell's stdin is the bundle stream.
+# The remote command does not inherit the caller's stdin: the remote shell's stdin is the command and bundle stream.
 set -euo pipefail
 print_usage() { sed -n '2,/^[^#]/{/^#/s/^# \{0,1\}//p;}' "${BASH_SOURCE[0]}"; }
 for a in ${1+"$@"}; do case "$a" in -h|--help) print_usage; exit 0 ;; --) break ;; esac; done
@@ -76,16 +78,20 @@ cmd=$(printf '%q ' "$@")
 b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
 tag="remote-heavy-$$-$RANDOM"
 # The remote login shell may not be bash (fish eats a heredoc on stdin), so the script
-# and every argument travel as base64 inside one plain word list.
+# and every argument but the command travel as base64 inside one plain word list.
 remote=$(cat "$(dirname "${BASH_SOURCE[0]}")/lib/node-modules-store.sh"; cat <<'REMOTE'
 set -euo pipefail
 d() { printf '%s' "$1" | base64 -d; }
-dir=$(d "$1") sha=$(d "$2") sub=$(d "$3") weight=$(d "$4") gate=$(d "$5") cmd=$(d "$6") repo_dir=$(d "$7") tag=$(d "$8") memory=$(d "${9}") max_wait=$(d "${10}")
+dir=$(d "$1") sha=$(d "$2") sub=$(d "$3") weight=$(d "$4") gate=$(d "$5") repo_dir=$(d "$6") tag=$(d "$7") memory=$(d "$8") max_wait=$(d "$9")
 max_wait=${max_wait#m}
 memory=${memory#m} # the leading m keeps an empty value from vanishing in the ssh word list
-# The bundle on stdin carries HEAD, so no git transport shares stdout with the login shell.
+# Stdin is one base64 line with the command, then the base64 bundle. read takes no byte past its line.
+IFS= read -r cmd64
+cmd=$(d "$cmd64")
+# The bundle carries HEAD, so no git transport shares stdout with the login shell.
 bundle=$(mktemp)
-trap 'rm -f "$bundle"' EXIT
+cmd_file=""
+trap 'rm -f "$bundle" ${cmd_file:+"$cmd_file"}' EXIT
 base64 -d > "$bundle"
 # The bundle holds only commits past main, so the remote needs main first; a full bundle does not.
 git -C "$repo_dir" fetch -q origin main 2>/dev/null || true
@@ -119,9 +125,17 @@ if nm_store_lockfile . >/dev/null; then
   fi
 fi
 [ -f next-env.d.ts ] || [ ! -f next.config.ts ] || bunx next typegen >/dev/null 2>&1 || true
+# A large command cannot be one argument of bash -c, so it runs from a file. A small one stays text, which the
+# gate reads (for example to spot playwright).
+job=(-c "$cmd")
+if [ "$(printf '%s' "$cmd" | wc -c)" -ge 100000 ]; then
+  cmd_file=$(mktemp)
+  printf '%s\n' "$cmd" > "$cmd_file"
+  job=("$cmd_file")
+fi
 printf '%s\n' "@@begin-$tag@@"
 status=0
-"$gate" --weight "$weight" ${memory:+--memory-mb "$memory"} ${max_wait:+--max-wait "$max_wait"} -- bash -c "$cmd" || status=$?
+"$gate" --weight "$weight" ${memory:+--memory-mb "$memory"} ${max_wait:+--max-wait "$max_wait"} -- bash "${job[@]}" || status=$?
 printf '\n%s\n' "@@end-$tag-$status@@"
 REMOTE
 )
@@ -140,9 +154,9 @@ AWK
 status_file=$(mktemp)
 trap 'rm -f "$status_file"' EXIT
 # shellcheck disable=SC2029
-{ git bundle create - "${bundle_range[@]}" 2>/dev/null | base64 | tr -d '\n'; } \
+{ b64 "$cmd"; echo; git bundle create - "${bundle_range[@]}" 2>/dev/null | base64 | tr -d '\n'; } \
   | ssh "$host" bash -c "\"\$(echo $(b64 "$remote") | base64 -d)\"" remote-heavy \
-    "$(b64 "$dir")" "$(b64 "$sha")" "$(b64 "$sub")" "$(b64 "$weight")" "$(b64 "$gate")" "$(b64 "$cmd")" "$(b64 "$repo_dir")" "$(b64 "$tag")" "$(b64 "m$memory")" "$(b64 "m$max_wait")" \
+    "$(b64 "$dir")" "$(b64 "$sha")" "$(b64 "$sub")" "$(b64 "$weight")" "$(b64 "$gate")" "$(b64 "$repo_dir")" "$(b64 "$tag")" "$(b64 "m$memory")" "$(b64 "m$max_wait")" \
   | awk -v tag="$tag" -v sf="$status_file" "$framed" || true
 # No end marker means the remote setup failed before the command ran.
 status=$(cat "$status_file")

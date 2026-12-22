@@ -86,6 +86,23 @@ class Env(unittest.TestCase):
             self.assertEqual(result.returncode, 64, result.stderr)
             self.assertIn('remote-heavy: %s needs a value' % flag, result.stderr)
             self.assertNotIn('unbound variable', result.stderr)
+    def test_large_command_does_not_travel_on_argv(self):
+        # Spaces double under %q, so 180 KB of arguments is a command of over 300 KB (#2841).
+        args = [' ' * 60000] * 3
+        # Linux caps one argument at 128 KiB: sshd hands the whole ssh command to the login shell as one, and the
+        # remote gate gets the job as arguments. Both stubs enforce the cap on every host.
+        cap = '[ "$(printf %%s "%s" | wc -c)" -lt 131072 ] || { echo "Argument list too long" >&2; exit 1; }\n'
+        self.stub('ssh', '#!/bin/sh\nshift\n' + cap % '$*' + 'exec /bin/sh -c "$*"\n')
+        self.gate = self.stub('gate', '#!/bin/sh\nshift 3\nfor a; do ' + cap % '$a' + 'done\nexec "$@"\n')
+        result = self.run_heavy(['sh', '-c', 'printf %s "$*" | wc -c', 'sh', *args])
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertEqual(result.stdout.strip(), '180002')
+    def test_small_command_still_reaches_the_gate_as_text(self):
+        # heavy-gate reads the command text (for example to spot playwright).
+        self.gate = self.stub('gate', '#!/bin/sh\nshift 3\nprintf "%s\\n" "$@" > "$GATE_OUT"\nexec "$@"\n')
+        result = self.run_heavy(['echo', 'playwright'])
+        self.assertEqual(result.stdout, 'playwright\n', result.stderr)
+        self.assertEqual(self.args.read_text().splitlines(), ['bash', '-c', 'echo playwright '])
 if __name__ == '__main__':
     unittest.main(argv=['x'], verbosity=1)
 PY
