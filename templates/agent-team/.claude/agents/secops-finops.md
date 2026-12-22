@@ -14,6 +14,8 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 ## Playbooks
 - Strong review: verification per pstack Multi-phase plan on the PR diff, with a verifier from another model family than the author.
 - Reconciliation and a suspected leak: pstack Investigation.
+- **Waste is a defect:** in each review, look for loops that burn bandwidth, compute or tokens while nothing changes, such as idle polling. Report them as FinOps defects beside the security findings.
+- Estimate the cost (calls per day times size or price), and name the event or version check that would replace the loop.
 
 ## Standing authority
 Never:

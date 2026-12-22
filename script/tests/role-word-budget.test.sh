@@ -83,6 +83,20 @@ for r in ux-uat qa-sdet; do
   has "$T/.claude/agents/$r.md" 'signed out' "$r starts a lane signed out"
   has "$T/.claude/agents/$r.md" 'UITestStub' "$r never relies on stubs alone"
 done
+# Every role carries its own anti-laziness line.
+while IFS='|' read -r r line; do
+  has "$T/.claude/agents/$r.md" "$line" "$r holds: $line"
+done <<'ROLES'
+elon|Challenge lazy band-aids
+architect-pm|Never specify brute force by default
+fullstack-dev|Reject blind polling and band-aids
+ux-uat|Skeptical owner mindset
+qa-sdet|Heavy and slow data
+sales-marketing|Start from real merchant pain
+secops-finops|Waste is a defect
+release-manager|Verify the real artifact users receive
+support-csm|Never hand out a workaround alone
+ROLES
 W="$here/.agents/skills/ux-ui-walk/SKILL.md"
 for f in "$W" "$T/.claude/agents/ux-uat.md"; do
   n=$(basename "$(dirname "$f")")/$(basename "$f")
