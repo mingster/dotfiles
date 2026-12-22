@@ -71,15 +71,10 @@ ceiling verdict. The reserve holds weekly percentage points per running worker (
 models 2, others 1; --reserve N sets a flat value); --ceiling N overrides every
 provider's configured ceiling. Cursor uses its provider billing cycle when verifiable;
 Antigravity uses separate Flash, Pro/Neon/Helium and Claude provider model pools.
-On macOS, claude_credentials() prefers the Keychain entry (the GUI account) over
-~/.claude/.credentials.json; it falls back to the file only when Keychain is locked
-or absent (headless SSH). Rate-limit files include org_uuid from ~/.claude.json so
-coordinators can match same-org peers. When a remote host's SSH refresh fails or
-returns a non-authoritative reading, remote_claude_result() falls back to a fresh
-same-org peer (source: same-org-peer:<host>); when candidates disagree on resets_at
-by more than 3600s the fallback is suppressed. account_mismatch: true is added when
-the host's reading disagrees with same-org peers on resets_at (split-brain credentials,
-owner 2026-12-22, #2843).
+On macOS, claude_credentials() prefers the Keychain entry over the credentials file
+(headless SSH falls back to file). Rate-limit files include org_uuid; remote_claude_result()
+falls back to a same-org peer when SSH fails; account_mismatch is set when resets_at
+disagrees with same-org peers by >3600s (#2843).
 """
 import argparse, re, json, math, os, shlex, shutil, socket, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
@@ -797,9 +792,6 @@ def reading_source(provider, refresh=False):
 
 
 def claude_credentials():
-    """Return Claude OAuth credentials. macOS: Keychain first (the GUI account); fall back to
-    ~/.claude/.credentials.json only when Keychain is locked or absent (headless SSH). An expired
-    Keychain entry is not locked: renew_claude_token handles it. Never log tokens or secrets."""
     path = HOME + "/.claude/.credentials.json"
     if sys.platform == "darwin":
         try:
@@ -895,10 +887,12 @@ def publish(hosts):
     if not reading:
         print("publish: no fresh reading", file=sys.stderr)
         return 4
-    if reading.get("account_mismatch"):
-        print("publish: skipped — account mismatch flagged on this host", file=sys.stderr)
-        return 4
     org_uuid = reading.get("org_uuid") or read_claude_json().get("org_uuid")
+    mismatch = _check_org_mismatch(reading.get("resets_at"), org_uuid, time.time())
+    if mismatch or reading.get("account_mismatch"):
+        print(f"publish: skipped, account mismatch: {mismatch or 'flagged on reading'}",
+              file=sys.stderr)
+        return 4
     body = {"_written_at": int(reading["observed_at"]),
             "seven_day": {"used_percentage": reading["pct"], "resets_at": reading["resets_at"]}}
     if org_uuid:
@@ -1291,13 +1285,10 @@ def _host_cache_raw(path):
 
 
 def find_same_org_peer_reading(failed_host, now):
-    """Return (reading, peer_name) from a same-org peer cache that has a fresh reading.
+    """Return (reading, peer_name) from a same-org peer cache with a fresh reading, or (None, None).
 
-    Reads org_uuid from the failed host's own cache. Scans all other per-host caches and
-    this host's own claude-rate-limits.json. When candidates disagree on resets_at by more
-    than 3600s they cannot be from the same org account; returns (None, None) in that case too.
-    Never returns a reading tagged account_mismatch or missing org_uuid.
-    """
+    Skips readings tagged account_mismatch or missing org_uuid. Returns (None, None) when
+    candidates disagree on resets_at by more than 3600s."""
     failed_path = remote_claude_path(failed_host)
     failed_raw = _host_cache_raw(failed_path) if failed_path else None
     target_org = (failed_raw or {}).get("org_uuid")
@@ -1326,7 +1317,8 @@ def find_same_org_peer_reading(failed_host, now):
                 candidates.append((reading, peer))
     # include this coordinator's own local reading if it has matching org_uuid
     local_raw = _host_cache_raw(STATE + "/claude-rate-limits.json")
-    if (local_raw and local_raw.get("org_uuid") == target_org
+    local_org = (local_raw or {}).get("org_uuid") or read_claude_json().get("org_uuid")
+    if (local_raw and local_org == target_org
             and not local_raw.get("account_mismatch")):
         w = local_raw.get("seven_day", {})
         local_r = {"pct": float(w["used_percentage"]), "resets_at": w.get("resets_at"),
@@ -1345,10 +1337,7 @@ def find_same_org_peer_reading(failed_host, now):
 
 
 def _check_org_mismatch(resets_at, org_uuid, now, exclude_host=None):
-    """Return a hint string when a fresh same-org peer disagrees on resets_at by >3600s, else None.
-
-    Uses the same 3600s jitter threshold as the weekly reset jitter check in decide().
-    Both resets_at values must be in the future (no week-rollover false positives)."""
+    """Return a hint when a same-org peer disagrees on resets_at by >3600s (both future), else None."""
     if not org_uuid or not resets_at:
         return None
     target_resets = epoch(resets_at)
@@ -1361,19 +1350,25 @@ def _check_org_mismatch(resets_at, org_uuid, now, exclude_host=None):
         peers = os.listdir(hosts_dir)
     except OSError:
         return None
-    for peer in peers:
-        if exclude_host and peer.lower() == exclude_host.lower():
+    local_raw = _host_cache_raw(STATE + "/claude-rate-limits.json")
+    local_org = (local_raw or {}).get("org_uuid") or read_claude_json().get("org_uuid")
+    to_check = [(os.path.join(hosts_dir, p, "claude-rate-limits.json"), p, None) for p in peers
+                if not (exclude_host and p.lower() == exclude_host.lower())]
+    if local_raw:
+        to_check.append((None, "local", local_org))
+    for path, name, org_override in to_check:
+        raw = local_raw if name == "local" else _host_cache_raw(path)
+        if not raw or raw.get("account_mismatch"):
             continue
-        raw = _host_cache_raw(os.path.join(hosts_dir, peer, "claude-rate-limits.json"))
-        if not raw or raw.get("org_uuid") != org_uuid or raw.get("account_mismatch"):
+        if (org_override or raw.get("org_uuid")) != org_uuid:
             continue
         obs = raw.get("_written_at")
         if obs is None or now - float(obs) > 2 * 3600:
-            continue  # peer too stale to compare
-        peer_resets = epoch((raw.get("seven_day") or {}).get("resets_at"))
-        if peer_resets and peer_resets > now and abs(peer_resets - target_resets) > 3600:
-            diff_h = abs(peer_resets - target_resets) / 3600
-            return (f"resets_at differs from same-org peer {peer} by {diff_h:.1f}h; "
+            continue
+        pr = epoch((raw.get("seven_day") or {}).get("resets_at"))
+        if pr and pr > now and abs(pr - target_resets) > 3600:
+            dh = abs(pr - target_resets) / 3600
+            return (f"resets_at differs from same-org peer {name} by {dh:.1f}h; "
                     f"check ~/.claude/.credentials.json vs ~/.claude.json account")
     return None
 
@@ -1418,12 +1413,8 @@ def fetch_remote_claude(host, cap=None, ceiling=None, per_worker=None, auto=Fals
 
 
 def remote_claude_result(remote, cap, ceiling, now, per_worker=None, auto=False, role=None):
-    """Evaluate Claude on another host using that host's own reading, never this host's local account (#2642).
-
-    When SSH refresh fails or returns unknown/carried, falls back to a fresh same-org peer reading
-    tagged source: same-org-peer:<peer>. Never reuses a reading from a different org_uuid or one
-    flagged account_mismatch. When the remote's reading disagrees with same-org peers on resets_at
-    by more than 3600s, sets account_mismatch: true with a diagnostic hint (#2843)."""
+    """Evaluate Claude on a remote host. Falls back to a same-org peer when SSH fails or returns
+    unknown/carried. Sets account_mismatch when resets_at disagrees with peers by >3600s (#2843)."""
     host_dir = _host_state_dir(remote)
     if host_dir is None:
         return {"provider": "claude", "host": remote, "verdict": "unknown",
@@ -1431,7 +1422,6 @@ def remote_claude_result(remote, cap, ceiling, now, per_worker=None, auto=False,
     host_path = os.path.join(host_dir, "claude-rate-limits.json")
     raw = claude_reading(path=host_path)
     reading = fresh(raw, now)
-    # treat a non-authoritative SSH result (unknown or carried) the same as no payload (#2843)
     _non_authoritative = False
     if not reading:
         payload, failure = fetch_remote_claude(remote, cap=cap, ceiling=ceiling, per_worker=per_worker,
@@ -1440,17 +1430,17 @@ def remote_claude_result(remote, cap, ceiling, now, per_worker=None, auto=False,
             pct = _percent_used(payload.get("weekly_used"))
             age_min = payload.get("reading_age_min")
             org_uuid = payload.get("org_uuid")
-            if (payload.get("verdict") == "allowed" and pct is not None and not payload.get("carried")
-                    and (age_min is None or (isinstance(age_min, (int, float)) and 0 <= age_min * 60 <= MAX_AGE))):
-                observed = now - (float(age_min) * 60 if isinstance(age_min, (int, float)) else 0.0)
-                save_remote_claude_reading(remote, pct, payload.get("resets_at"), observed, org_uuid=org_uuid)
             if payload.get("verdict") == "unknown" or payload.get("carried"):
                 _non_authoritative = True
                 failure = payload.get("reason") or "remote returned non-authoritative reading"
             else:
-                # check for mismatch even on a good payload
                 mismatch_hint = _check_org_mismatch(
-                    payload.get("resets_at"), payload.get("org_uuid"), now, exclude_host=remote)
+                    payload.get("resets_at"), org_uuid, now, exclude_host=remote)
+                if (not mismatch_hint and not payload.get("account_mismatch")
+                        and payload.get("verdict") == "allowed" and pct is not None
+                        and (age_min is None or (isinstance(age_min, (int, float)) and 0 <= age_min * 60 <= MAX_AGE))):
+                    observed = now - (float(age_min) * 60 if isinstance(age_min, (int, float)) else 0.0)
+                    save_remote_claude_reading(remote, pct, payload.get("resets_at"), observed, org_uuid=org_uuid)
                 result = {**payload, "provider": "claude", "host": remote,
                           "source": f"ssh:{remote} ({payload.get('source') or 'usage-gate'})"}
                 if mismatch_hint:
@@ -1613,11 +1603,9 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
             detail["blocked_until"], detail["blocked_until_local"] = until, local(until)
     result = {"provider": provider, "verdict": verdict, **detail}
     if provider == "claude" and reading:
-        # Include org_uuid from ~/.claude.json so peers and coordinators can identify same-org readings.
         org_uuid = reading.get("org_uuid") or read_claude_json().get("org_uuid")
         if org_uuid:
             result["org_uuid"] = org_uuid
-        # Detect account split-brain: if our resets_at disagrees with fresh same-org peers by >3600s.
         mismatch_hint = _check_org_mismatch(result.get("resets_at"), result.get("org_uuid"), now)
         if mismatch_hint:
             result["account_mismatch"] = True

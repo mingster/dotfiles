@@ -4500,3 +4500,95 @@ class AccountMismatch2843(unittest.TestCase):
             with open(path) as f:
                 body = json.load(f)
         self.assertEqual(body.get("org_uuid"), "org-x")
+
+
+class MismatchNotCached(unittest.TestCase):
+    """Mismatch readings must NOT be cached before the mismatch check (#2843)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.old_state = ug.STATE
+        ug.STATE = self.tmp
+
+    def tearDown(self):
+        ug.STATE = self.old_state
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_peer(self, host, resets_at, org_uuid="org-x"):
+        host_dir = os.path.join(self.tmp, "hosts", host)
+        os.makedirs(host_dir, exist_ok=True)
+        body = {"_written_at": int(NOW), "org_uuid": org_uuid,
+                "seven_day": {"used_percentage": 30.0, "resets_at": resets_at}}
+        with open(os.path.join(host_dir, "claude-rate-limits.json"), "w") as f:
+            json.dump(body, f)
+
+    def test_mismatched_payload_not_written_to_cache(self):
+        # peer disagrees on resets_at -> mismatch -> should NOT save to remote cache
+        self._write_peer("peer-a", FUT + 10 * 3600)
+        payload = {"verdict": "allowed", "weekly_used": 30.0,
+                   "resets_at": FUT, "org_uuid": "org-x",
+                   "reading_age_min": 0.5}
+        with mock.patch.object(ug, "fetch_remote_claude", return_value=(payload, None)):
+            result = ug.remote_claude_result("test-host", 100, 99, NOW,
+                                             per_worker=1, auto=False)
+        # result must have account_mismatch
+        self.assertTrue(result.get("account_mismatch"))
+        # the cache for test-host must NOT exist (mismatch suppressed write)
+        cache_path = os.path.join(self.tmp, "hosts", "test-host", "claude-rate-limits.json")
+        self.assertFalse(os.path.exists(cache_path))
+
+    def test_clean_payload_still_cached(self):
+        # no peer mismatch -> cache should be written
+        self._write_peer("peer-a", FUT + 60)  # within 3600s jitter
+        payload = {"verdict": "allowed", "weekly_used": 30.0,
+                   "resets_at": FUT, "org_uuid": "org-x",
+                   "reading_age_min": 0.5}
+        with mock.patch.object(ug, "fetch_remote_claude", return_value=(payload, None)):
+            result = ug.remote_claude_result("test-host2", 100, 99, NOW,
+                                             per_worker=1, auto=False)
+        self.assertFalse(result.get("account_mismatch"))
+        cache_path = os.path.join(self.tmp, "hosts", "test-host2", "claude-rate-limits.json")
+        self.assertTrue(os.path.exists(cache_path))
+
+
+class PublishMismatchGuard(unittest.TestCase):
+    """publish() must call _check_org_mismatch() to block split-brain writes (#2843)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.old_state = ug.STATE
+        ug.STATE = self.tmp
+
+    def tearDown(self):
+        ug.STATE = self.old_state
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_peer(self, host, resets_at, org_uuid="org-x"):
+        host_dir = os.path.join(self.tmp, "hosts", host)
+        os.makedirs(host_dir, exist_ok=True)
+        body = {"_written_at": int(time.time()), "org_uuid": org_uuid,
+                "seven_day": {"used_percentage": 30.0, "resets_at": resets_at}}
+        with open(os.path.join(host_dir, "claude-rate-limits.json"), "w") as f:
+            json.dump(body, f)
+
+    def _fresh_reading(self, resets_at):
+        return {"pct": 30.0, "resets_at": resets_at, "observed_at": time.time(), "org_uuid": "org-x"}
+
+    def test_publish_blocked_when_check_org_mismatch_fires(self):
+        # peer disagrees on resets_at -> _check_org_mismatch returns a hint -> publish blocked
+        fut = time.time() + 86400
+        self._write_peer("peer-b", fut + 10 * 3600)
+        reading = self._fresh_reading(fut)
+        with mock.patch.object(ug, "claude_reading", return_value=reading):
+            rc = ug.publish(["somehost"])
+        self.assertEqual(rc, 4)
+
+    def test_publish_allowed_when_no_mismatch(self):
+        # peers agree -> publish proceeds (scp will fail but rc is 1 not 4)
+        fut = time.time() + 86400
+        self._write_peer("peer-c", fut + 60)
+        reading = self._fresh_reading(fut)
+        with mock.patch.object(ug, "claude_reading", return_value=reading), \
+                mock.patch.object(ug.subprocess, "run", return_value=mock.Mock(returncode=0)):
+            rc = ug.publish(["somehost"])
+        self.assertNotEqual(rc, 4)

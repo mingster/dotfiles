@@ -72,7 +72,7 @@
       "description": "Line count ceiling for script/agent-team.sh"
     },
     "script_lines_usage_gate_py": {
-      "ceiling": 2400,
+      "ceiling": 2350,
       "unit": "lines",
       "source": "local",
       "kind": "script_lines",

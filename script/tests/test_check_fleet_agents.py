@@ -131,3 +131,104 @@ class StateFile(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PublishToStale(unittest.TestCase):
+    def test_publishes_to_stale_same_org_peer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # write a fresh local reading with org_uuid
+            local_body = {
+                "_written_at": int(NOW),
+                "org_uuid": "org-x",
+                "seven_day": {"used_percentage": 30.0, "resets_at": NOW + 86400},
+            }
+            os.makedirs(tmp, exist_ok=True)
+            with open(os.path.join(tmp, "claude-rate-limits.json"), "w") as f:
+                import json
+                json.dump(local_body, f)
+            # write a stale peer cache (same org)
+            peer_dir = os.path.join(tmp, "hosts", "stale-peer")
+            os.makedirs(peer_dir, exist_ok=True)
+            peer_body = {
+                "_written_at": int(NOW - 20 * 60),  # 20 min old = stale
+                "org_uuid": "org-x",
+                "seven_day": {"used_percentage": 25.0, "resets_at": NOW + 86400},
+            }
+            with open(os.path.join(peer_dir, "claude-rate-limits.json"), "w") as f:
+                json.dump(peer_body, f)
+            published = []
+            def fake_run(cmd, **kwargs):
+                published.append(cmd)
+                return type("R", (), {"stdout": "", "returncode": 0})()
+            with mock.patch.object(cfa, "_run", wraps=lambda cmd, timeout=20: ("", 0)):
+                result = cfa.publish_to_stale(tmp, NOW)
+            self.assertIn("stale-peer", result)
+
+    def test_skips_fresh_peer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local_body = {
+                "_written_at": int(NOW),
+                "org_uuid": "org-x",
+                "seven_day": {"used_percentage": 30.0, "resets_at": NOW + 86400},
+            }
+            with open(os.path.join(tmp, "claude-rate-limits.json"), "w") as f:
+                import json
+                json.dump(local_body, f)
+            peer_dir = os.path.join(tmp, "hosts", "fresh-peer")
+            os.makedirs(peer_dir, exist_ok=True)
+            peer_body = {
+                "_written_at": int(NOW - 5 * 60),  # 5 min old = still fresh
+                "org_uuid": "org-x",
+                "seven_day": {"used_percentage": 25.0, "resets_at": NOW + 86400},
+            }
+            with open(os.path.join(peer_dir, "claude-rate-limits.json"), "w") as f:
+                json.dump(peer_body, f)
+            result = cfa.publish_to_stale(tmp, NOW)
+            self.assertEqual(result, [])
+
+    def test_skips_mismatched_org_peer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local_body = {
+                "_written_at": int(NOW),
+                "org_uuid": "org-x",
+                "seven_day": {"used_percentage": 30.0, "resets_at": NOW + 86400},
+            }
+            with open(os.path.join(tmp, "claude-rate-limits.json"), "w") as f:
+                import json
+                json.dump(local_body, f)
+            peer_dir = os.path.join(tmp, "hosts", "other-org-peer")
+            os.makedirs(peer_dir, exist_ok=True)
+            peer_body = {
+                "_written_at": int(NOW - 20 * 60),
+                "org_uuid": "org-y",  # different org
+                "seven_day": {"used_percentage": 25.0, "resets_at": NOW + 86400},
+            }
+            with open(os.path.join(peer_dir, "claude-rate-limits.json"), "w") as f:
+                json.dump(peer_body, f)
+            result = cfa.publish_to_stale(tmp, NOW)
+            self.assertEqual(result, [])
+
+
+class FleetConfigPathDiscovery(unittest.TestCase):
+    def test_fleet_config_preferred_over_fleet_pull(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fleet_cfg = os.path.join(tmp, "fleet-config.json")
+            fleet_pull = os.path.join(tmp, "fleet-pull.json")
+            with open(fleet_cfg, "w") as f:
+                f.write("{}")
+            with open(fleet_pull, "w") as f:
+                f.write("{}")
+            with mock.patch.dict(os.environ, {"AGENT_STATE_DIR": tmp},
+                                 clear=False):
+                result = cfa._fleet_config_path()
+        self.assertEqual(result, fleet_cfg)
+
+    def test_env_override_wins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "my-config.json")
+            with open(cfg, "w") as f:
+                f.write("{}")
+            with mock.patch.dict(os.environ, {"FLEET_WATCH_CONFIG": cfg},
+                                 clear=False):
+                result = cfa._fleet_config_path()
+        self.assertEqual(result, cfg)

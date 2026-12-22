@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 PROBE_EVERY = 30 * 60  # seconds between per-host probes
 DEFAULT_STATE = os.environ.get("USAGE_GATE_STATE",
@@ -31,11 +32,17 @@ AGY_SIGNIN = os.path.join(SCRIPT_DIR, "agy-signin.py")
 def _fleet_config_path(override=None):
     if override:
         return override
+    env = os.environ.get("FLEET_WATCH_CONFIG")
+    if env and os.path.isfile(env):
+        return env
     agent_state = os.environ.get("AGENT_STATE_DIR") or os.path.expanduser("~/agent-state")
-    for name in ("fleet-pull.json", "fleet-config.json"):
+    for name in ("fleet-config.json", "fleet-pull.json"):
         p = os.path.join(agent_state, name)
         if os.path.isfile(p):
             return p
+    cfg = os.path.expanduser("~/.config/fleet-watch/config.json")
+    if os.path.isfile(cfg):
+        return cfg
     return None
 
 
@@ -114,9 +121,12 @@ def check_agy(host, config_path):
 
 
 def probe_host(host, config_path, now):
-    """Check one host. Returns a result dict with 'claude' and 'agy' keys."""
-    claude = check_claude(host, now)
-    agy = check_agy(host, config_path)
+    """Check one host. Runs claude and agy checks in parallel. Returns a result dict."""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_claude = pool.submit(check_claude, host, now)
+        f_agy = pool.submit(check_agy, host, config_path)
+        claude = f_claude.result()
+        agy = f_agy.result()
     alerts = []
     if claude is None:
         alerts.append("claude_check_failed")
@@ -233,7 +243,9 @@ def main(argv=None):
         hosts_map, config_path, state_dir, state, now, force=force)
     _write_state(state_dir, state)
 
-    published = publish_to_stale(state_dir, now)
+    # skip publish_to_stale in single-host mode; it iterates all stale peers
+    # and would blow the fleet-watch per-host timeout
+    published = [] if a.host else publish_to_stale(state_dir, now)
 
     if a.json:
         print(json.dumps({
