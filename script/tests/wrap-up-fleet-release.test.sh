@@ -35,8 +35,8 @@ case "$*" in
   'terminal show'*) exit 1 ;;
   'orchestration run-list --environment '*) if [ -e "$FAKE_DIR/runs-truncated" ]; then echo '{"ok":true,"result":{"runs":[{"id":"run-env"}],"truncated":true}}'; exit 0; fi; echo '{"ok":true,"result":{"runs":[{"id":"run-env"}]}}' ;;
   'orchestration run-list '*) echo '{"ok":true,"result":{"runs":[{"id":"run-local"}]}}' ;;
-  'orchestration worker-list --environment env-a --run run-env '*) cat "$FAKE_DIR/workers-env" ;;
-  'orchestration worker-list --run run-local '*) cat "$FAKE_DIR/workers-local" ;;
+  'orchestration worker-list --environment env-a '*) cat "$FAKE_DIR/workers-env" ;;
+  'orchestration worker-list --terminal-state '*|'orchestration worker-list --limit '*) cat "$FAKE_DIR/workers-local" ;;
   'orchestration worker-list '*) echo '{"ok":true,"result":{"workers":[]}}' ;;
   'orchestration worker-show '*) echo '{"ok":true,"result":{"state":"ready","liveness":"live"}}' ;;
   'orchestration worker-release --dispatch '*)
@@ -210,20 +210,22 @@ grep -o '^Close terminal [^ ]* ([^,]*' "$tmp/output" | sed 's/^Close terminal \(
 run --apply
 sort "$tmp/closed" | cmp - "$tmp/planned" || { echo 'FAIL apply closed other than the plan'; cat "$tmp/closed"; exit 1; }
 echo 'ok 6 leftover terminals close on every environment; live, agent, never dispatched, no-worktree and own terminals stay'
-# A truncated run list or worker page cannot prove which dispatches are live, so no terminal closes.
+# A truncated run list or worker page cannot prove which dispatches are live, so nothing closes on that host (#2836).
 touch "$tmp/runs-truncated"
 run --dry-run
 rm -f "$tmp/runs-truncated"
-! grep -q '^Close terminal ' "$tmp/output" || { echo 'FAIL closed a terminal on a truncated run list'; cat "$tmp/output"; exit 1; }
-grep -Fq 'closing no terminals' "$tmp/errors" || { echo 'FAIL no warning for a truncated run list'; cat "$tmp/errors"; exit 1; }
-echo 'ok 6 a truncated run list closes no terminals'
+! grep -Eq '^(Close terminal e-|Release worker .*env-a)' "$tmp/output" || { echo 'FAIL acted on env-a with a truncated run list'; cat "$tmp/output"; exit 1; }
+grep -q '^Close terminal l-' "$tmp/output" || { echo 'FAIL env-a held back the local closes'; cat "$tmp/output"; exit 1; }
+grep -Fq 'closing no terminals there' "$tmp/errors" || { echo 'FAIL no warning for a truncated run list'; cat "$tmp/errors"; exit 1; }
+echo 'ok 6 a truncated run list on a paired host holds back only that host'
 cp "$tmp/workers-env" "$tmp/workers-env.bak"
 jq '.result.truncated = true' "$tmp/workers-env.bak" > "$tmp/workers-env"
 run --dry-run
 cp "$tmp/workers-env.bak" "$tmp/workers-env"
-! grep -q '^Close terminal ' "$tmp/output" || { echo 'FAIL closed a terminal on a truncated worker list'; cat "$tmp/output"; exit 1; }
-grep -Fq 'closing no terminals' "$tmp/errors" || { echo 'FAIL no warning for a truncated worker list'; cat "$tmp/errors"; exit 1; }
-echo 'ok 6 a truncated worker list closes no terminals'
+! grep -Eq '^(Close terminal e-|Release worker .*env-a)' "$tmp/output" || { echo 'FAIL acted on env-a with a truncated worker list'; cat "$tmp/output"; exit 1; }
+grep -q '^Close terminal l-' "$tmp/output" || { echo 'FAIL env-a held back the local closes'; cat "$tmp/output"; exit 1; }
+grep -Fq 'closing no terminals there' "$tmp/errors" || { echo 'FAIL no warning for a truncated worker list'; cat "$tmp/errors"; exit 1; }
+echo 'ok 6 a truncated worker list on a paired host holds back only that host'
 # A truncated environment list may hide an environment that holds a live dispatch, so no terminal closes.
 touch "$tmp/envs-truncated"
 run --dry-run

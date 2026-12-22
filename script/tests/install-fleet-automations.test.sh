@@ -767,7 +767,20 @@ check 'unmanaged unit is left as it was' grep -qx 'ExecStart=/usr/bin/true' "$un
 check 'status names the unmanaged unit' grep -qx "$weekly.timer: unmanaged" <<<"$(linux_install --status)"
 linux_install --uninstall >/dev/null
 check 'uninstall keeps the unmanaged unit and removes ours' test -f "$units/$weekly.timer" -a ! -e "$units/$daily.timer"
+# #2836: a headless Orca host also runs wrap-up twice a day; a host with no Orca CLI does not.
+wrap=dotfiles-wrap-up
 rm -rf "$units"
+linux_install --install >/dev/null
+check 'no wrap-up timer without an Orca CLI' test ! -e "$units/$wrap.timer"
+mkdir -p "$tmp/linux-home/.orca/cli/bin"
+printf '#!/bin/sh\n' >"$tmp/linux-home/.orca/cli/bin/orca"; chmod +x "$tmp/linux-home/.orca/cli/bin/orca"
+linux_install --install >/dev/null
+check 'wrap-up service runs the daily round' grep -qx "ExecStart=/usr/bin/env bash $root/script/wrap-up.sh --daily" "$units/$wrap.service"
+check 'wrap-up timer fires at 10:00 and 22:00 Taipei' grep -qx 'OnCalendar=\*-\*-\* 10,22:00:00 Asia/Taipei' "$units/$wrap.timer"
+check 'linux status reports the wrap-up timer' grep -qx "$wrap.timer: installed" <<<"$(linux_install --status)"
+linux_install --uninstall >/dev/null
+check 'linux uninstall removes the wrap-up timer' test ! -e "$units/$wrap.timer" -a ! -e "$units/$wrap.service"
+rm -rf "$units" "$tmp/linux-home/.orca/cli"
 printf '#!/bin/sh\ncase "$*" in *daily-disk-round*) exit 1 ;; esac\n' >"$tmp/linux-bin/systemctl"
 fail_rc=0
 fail_out=$(linux_install --install) || fail_rc=$?

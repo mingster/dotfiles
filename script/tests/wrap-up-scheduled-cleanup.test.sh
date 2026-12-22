@@ -29,6 +29,13 @@ cat > "$tmp/bin/orca" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_DIR/calls"
 case "$*" in
+  # An Orca without --terminal-state rejects it; $FAKE_DIR/states turns on the current one.
+  *--terminal-state*) [ -e "$FAKE_DIR/states" ] || { echo '{"ok":false,"error":{"code":"invalid_argument","message":"Unknown flag --terminal-state for command: orchestration worker-list"}}'; exit 1; }
+    case "$*" in
+      *'--environment '*) echo '{"ok":true,"result":{"workers":[],"scope":{"source":"all"}}}' ;;
+      *'--terminal-state reclaimable '*) jq '.result.scope={source:"all"}' "$FAKE_DIR/workers-local" ;;
+      *) echo '{"ok":true,"result":{"workers":[],"scope":{"source":"all"}}}' ;;
+    esac ;;
   'environment list --json') echo '{"ok":true,"result":{"environments":[{"id":"env-a"}]}}' ;;
   'terminal list --json'|'terminal list --environment env-a --json') echo '{"ok":true,"result":{"terminals":[]}}' ;;
   'orchestration run-list '*) echo '{"ok":true,"result":{"runs":[{"id":"run-1"}]}}' ;;
@@ -84,6 +91,13 @@ clean_round
 echo 'ok 1 already released workers are not released again, so terminals, protection and worktrees are all read'
 echo 'ok 2 a 404 from the pages API is no Pages branch, and the protection lookup runs'
 echo 'ok 3 environment worktree lists are read in a scheduled sized time limit'
+touch "$tmp/states"
+run --apply
+[ "$(releases)" = 1 ] || fail "state filtered read released $(releases) workers, want only d-reclaim"
+! grep -q -- 'worker-list.*--run' "$tmp/calls" || fail 'looped over past Runs'
+clean_round
+rm "$tmp/states"
+echo 'ok a reclaimable worker is found by the state filtered read, without a Run loop'
 
 # Items 1 to 3, the guard: many real releases stop at half the time limit so the cleanup after them still runs.
 export WRAP_UP_TOTAL_TIMEOUT=8 FAKE_GH_SLEEP=0

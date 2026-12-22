@@ -172,13 +172,18 @@ delete is written first to `~/agent-state/branch-prune/<date>.log`. Preview with
 
 ## Disk timers on Linux
 
-On Linux with no Orca, `install-fleet-automations.sh --install` manages two user timers from the `systemd/` folder:
+On Linux with no Orca, `install-fleet-automations.sh --install` manages these user timers from the `systemd/` folder:
 
 - `dotfiles-weekly-cache-clean.timer` triggers daily and runs `script/weekly-cache-clean.sh --apply`, whose own stamps
   keep each part weekly.
 - `dotfiles-linux-daily-disk-round.timer` (daily) runs `script/linux-daily-disk-round.sh --apply`: it rotates and prunes
   `~/.orca/logs`, prunes the node-modules-store, removes `~/.bun-*` copies untouched for 7 days (only when
   `~/.bun/bin/bun --version` works), vacuums the user journal to 500M and prints a `LOW_DISK` line under 100 GB free.
+
+- `dotfiles-wrap-up.timer` (10:00 and 22:00 Asia/Taipei) runs `script/wrap-up.sh --daily`. It is installed only where
+  a headless Orca has put a CLI at `~/.orca/cli/bin/orca`, so the round can ask Orca which worktrees are in use. Run
+  the installer from a plain shell. One where `orca` is on `PATH` sets up Orca automations instead of these timers.
+  Log: `~/.orca/logs/wrap-up-daily.log`.
 
 A hand installed unit that runs the same script is replaced. Any other unit with the same name is refused and left.
 `--status` reports each timer. Preview the round by running its script with no argument.

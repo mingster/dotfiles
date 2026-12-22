@@ -3,7 +3,8 @@
 # board-sweep (hourly), sync drift (daily), team-audit-daily (06:30), team-audit-weekly (Monday 07:00) and weekly-update (Monday). wrap-up-daily is enabled on every Orca host;
 # the rest are enabled only on the coordinator in agent-state/coordinator.conf. The old 10 minute wrap-up-scheduled
 # round is no longer installed, and --install removes it from a host that still has it (owner decision 2026-11-23, #1533).
-# On Linux with no Orca it also manages the dotfiles-weekly-cache-clean and dotfiles-linux-daily-disk-round systemd user timers.
+# On Linux with no Orca app it also manages the dotfiles-weekly-cache-clean and dotfiles-linux-daily-disk-round systemd user
+# timers, and dotfiles-wrap-up (wrap-up.sh --daily) where a headless Orca has put a CLI in ~/.orca/cli/bin (#2836).
 # Private paths: env vars or ~/.config/fleet-watch/automations.env (no secrets in this repo).
 #
 # Usage: install-fleet-automations.sh --status
@@ -22,7 +23,7 @@ dry=0
 action=""
 
 usage() {
-  sed -n '2,11p' "$0"
+  sed -n '2,12p' "$0"
   printf '\n'
   printf '  --status     Print enabled/disabled for each fleet automation\n'
   printf '  --install    Create or update automations (idempotent by name)\n'
@@ -161,7 +162,7 @@ linux_unit_write() { # <unit dir> <name>
 linux_disk_timers() {
   local dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user name file rc=0
   [ "$(uname -s)" = Linux ] && command -v systemctl >/dev/null 2>&1 || return 0
-  for name in dotfiles-weekly-cache-clean dotfiles-linux-daily-disk-round; do
+  for name in dotfiles-weekly-cache-clean dotfiles-linux-daily-disk-round dotfiles-wrap-up; do
     if [ "$action" = status ]; then
       echo "$name.timer: $(linux_unit_state "$dir" "$name")"
       continue
@@ -173,6 +174,8 @@ linux_disk_timers() {
     fi
     case "$action" in
       install)
+        # Without an Orca CLI, wrap-up --daily fails every round and opens an issue.
+        [ "$name" != dotfiles-wrap-up ] || [ -x "$HOME/.orca/cli/bin/orca" ] || continue
         if [ "$dry" = 1 ]; then echo "install-fleet-automations: would install $name.timer in $dir"; continue; fi
         # Called with ||, so set -e is off in here: each step is checked.
         if ! linux_unit_write "$dir" "$name"; then

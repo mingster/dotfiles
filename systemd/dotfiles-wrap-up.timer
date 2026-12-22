@@ -1,0 +1,10 @@
+# Managed by dotfiles (script/install-fleet-automations.sh). Edits here are overwritten.
+[Unit]
+Description=Dotfiles daily wrap-up
+
+[Timer]
+OnCalendar=*-*-* 10,22:00:00 Asia/Taipei
+Persistent=true
+
+[Install]
+WantedBy=timers.target

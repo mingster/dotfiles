@@ -24,6 +24,13 @@ cat > "$tmp/bin/orca" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_DIR/calls"
 case "$*" in
+  # An Orca without --terminal-state rejects it; $FAKE_DIR/states turns on the current one.
+  *--terminal-state*) [ -e "$FAKE_DIR/states" ] || { echo '{"ok":false,"error":{"code":"invalid_argument","message":"Unknown flag --terminal-state for command: orchestration worker-list"}}'; exit 1; }
+    case "$*" in
+      *--environment*) echo '{"ok":true,"result":{"workers":[],"scope":{"source":"all"}}}' ;;
+      *'--terminal-state retained '*) jq '.result.scope={source:"all"}' "$FAKE_DIR/page1" ;;
+      *) echo '{"ok":true,"result":{"workers":[],"scope":{"source":"all"}}}' ;;
+    esac ;;
   'environment list --json') echo '{"ok":true,"result":{"environments":[{"id":"env-a"}]}}' ;;
   'terminal list --json') echo '{"ok":true,"result":{"terminals":[]}}' ;;
   'terminal list --environment env-a --json') cat "$FAKE_DIR/terminals" ;;
@@ -108,6 +115,12 @@ run --apply
 printf '%s\n' t-agent t-handle t-path > "$tmp/expected"
 sort "$tmp/closed" | cmp - "$tmp/expected"
 echo 'ok apply closes only the eligible remote terminals through their environment'
+rm "$tmp/closed"; touch "$tmp/states"; : > "$tmp/calls"
+run --apply
+sort "$tmp/closed" | cmp - "$tmp/expected"
+! grep -q -- 'worker-list.*--run' "$tmp/calls" || { echo 'FAIL looped over past Runs'; cat "$tmp/calls"; exit 1; }
+rm "$tmp/states"
+echo 'ok the state filtered read closes the same remote terminals without a Run loop'
 # Newest-first pages: the live owner is older than a settled attempt on the same path.
 cp "$tmp/page1" "$tmp/original"
 jq '.result.page={hasMore:true,nextCursor:"c2"}' "$tmp/original" > "$tmp/page1"
