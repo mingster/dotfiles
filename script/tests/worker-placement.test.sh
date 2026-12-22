@@ -845,4 +845,50 @@ ec=0; out=$(solo "$tmp/heavy-brief.md" --record) || ec=$?
 ec=0; out=$(solo "$tmp/light-brief.md" --record) || ec=$?
 [ "$ec" = 1 ] || fail "a small job is held beside a heavy job (ec=$ec): $out"
 
+# #2851: worker-startup.sh refuses an iOS release on a host outside ios_release_hosts before any worktree or agent, whatever
+# flag chose the host. The subshell keeps the shared startup stubs (their own tmp, HOME and trap) out of this file.
+(
+  real_python=$(python3 -c 'import sys; print(sys.executable)')
+  # shellcheck source=lib/worker-startup-stubs.sh
+  . "$here/lib/worker-startup-stubs.sh"
+  setup_shard_fixtures
+  # The fixtures stub asdf, so an asdf python3 shim behind the python3 stub would print nothing. Use the real binary.
+  python_stub=$(sed "s#^exec .*#exec \"$real_python\" \"\$@\"#" "$bin/python3")
+  printf '%s\n' "$python_stub" >"$bin/python3"
+  printf '#!/bin/sh\necho "${FAKE_HOST:-plainhost}"\n' >"$bin/hostname"
+  chmod +x "$bin/hostname"
+  jq '.local_host = "plainhost" | .host_caps = {"plainhost": 4, "signhost": 4}
+    | .host_load_ceilings = {"plainhost": 12, "signhost": 12} | .worker_placement = {} | .ios_release_hosts = ["signhost"]' \
+    "$tmp/fleet-placement.json" >"$tmp/release.json"
+  jq 'del(.ios_release_hosts)' "$tmp/release.json" >"$tmp/release-unset.json"
+  printf '#!/bin/sh\necho "plainhost cores=8 load=1.0 1.0 1.0"\necho "signhost cores=8 load=1.0 1.0 1.0"\n' >"$tmp/release-load.sh"
+  cp "$spec_file" "$tmp/release-brief.txt"
+  printf '\nRun `bun bin/ios-publish.ts --apply`.\n' >>"$tmp/release-brief.txt"
+  release_start() { # <config> <spec> <args...>; sets rel_ec, logs in $tmp/release.log and $tmp/release.err
+    local cfg=$1 brief=$2; shift 2
+    : >"$tmp/release.log"
+    rel_ec=0
+    env -u BASH_ENV PATH="$run_path" ORCA_CLI_COMMAND="$orca_stub" ORCA_STUB_LOG="$tmp/release.log" \
+      FLEET_PULL_CONFIG="$tmp/fleet.json" FLEET_WATCH_CONFIG="$cfg" FLEET_LOAD_SCRIPT="$tmp/release-load.sh" \
+      bash --noprofile --norc "$script" --run run_rel --spec "$brief" --title "#1|release-manager" --agent claude \
+      --model claude-sonnet-5-5-medium --from term_coord "$@" >/dev/null 2>"$tmp/release.err" || rel_ec=$?
+  }
+  started() { grep -Eq 'worktree create|worker-start ' "$tmp/release.log"; }
+  new=(--name n_rel --repo "path:$clean")
+  for args in "--local-only" "--on plainhost" "--on otherhost" "--local-only --force-host because" "--force-host host-file"; do
+    # shellcheck disable=SC2086
+    release_start "$tmp/release.json" "$tmp/release-brief.txt" "${new[@]}" $args
+    [ "$rel_ec" = 4 ] && grep -Fq 'ios_release_hosts: signhost' "$tmp/release.err" && ! started \
+      || fail "an iOS release with $args is refused before any start (ec=$rel_ec): $(cat "$tmp/release.err" "$tmp/release.log")"
+  done
+  release_start "$tmp/release.json" "$tmp/release-brief.txt" --worktree-path "$clean" --local-only
+  [ "$rel_ec" = 4 ] && ! started || fail "an iOS release in an existing worktree is refused (ec=$rel_ec): $(cat "$tmp/release.err")"
+  FAKE_HOST=signhost release_start "$tmp/release.json" "$tmp/release-brief.txt" "${new[@]}" --local-only
+  [ "$rel_ec" = 0 ] && started || fail "an iOS release on the signing host starts (ec=$rel_ec): $(cat "$tmp/release.err")"
+  release_start "$tmp/release-unset.json" "$tmp/release-brief.txt" "${new[@]}" --local-only
+  [ "$rel_ec" = 0 ] && started || fail "no ios_release_hosts key keeps --local-only working (ec=$rel_ec): $(cat "$tmp/release.err")"
+  release_start "$tmp/release.json" "$spec_file" "${new[@]}" --local-only
+  [ "$rel_ec" = 0 ] && started || fail "a release-manager brief with no iOS release starts (ec=$rel_ec): $(cat "$tmp/release.err")"
+) || exit 1
+
 echo "worker-placement.test.sh passed"
