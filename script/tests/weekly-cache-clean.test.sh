@@ -8,6 +8,7 @@ script="$root/script/weekly-cache-clean.sh"
 tmp=$(mktemp -d)
 trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 unset NODE_MODULES_STORE # every case uses the temp HOME's default store, never the host's
+unset NODE_MODULES_STORE_RETIRED_MINUTES NODE_MODULES_STORE_LOW_DISK_RETIRED_MINUTES NM_STORE_LSOF
 fails=0
 check() { local name=$1; shift; if "$@"; then echo "ok: $name"; else echo "FAIL: $name"; fails=$((fails+1)); sed 's/^/  | /' "$tmp/output"; fi; }
 has() { grep -qF -- "$1" "$tmp/output"; }
@@ -613,6 +614,16 @@ check 'a failed npm part leaves the other parts stamped' parts_fresh_except npm
 store_fixture; age_stamp 1; clean
 check 'with fresh weekly stamps the store prune still removes the old key' test ! -e "$old"
 check 'with fresh weekly stamps the weekly parts are not due' has 'npm: not due'
+
+# #2835: a low disk cuts the retired/ age from 24 hours to 60 minutes.
+ago_touch() { local at=$(($(date +%s) - $1 * 60)); touch -t "$(date -r "$at" +%Y%m%d%H%M.%S 2>/dev/null || date -d "@$at" +%Y%m%d%H%M.%S)" "$2"; }
+retired_fixture() { setup; rt=$HOME/.node-modules-store/retired; mkdir -p "$rt/two-hours" "$rt/half-hour"; ago_touch 120 "$rt/two-hours"; ago_touch 30 "$rt/half-hour"; }
+retired_fixture; clean
+check 'a healthy disk keeps a 2 hour old retired entry' test -d "$rt/two-hours" -a -d "$rt/half-hour"
+retired_fixture; low
+check 'LOW_DISK removes a 2 hour old retired entry and keeps a 30 minute one' test ! -e "$rt/two-hours" -a -d "$rt/half-hour"
+retired_fixture; NODE_MODULES_STORE_LOW_DISK_RETIRED_MINUTES=180 low
+check 'the LOW_DISK retired age can be set' test -d "$rt/two-hours"
 
 # #2583 D: age-based Library/Caches part (macOS). Stale entries are targeted; fresh, in-use and linked entries are kept.
 lib_fixture() {

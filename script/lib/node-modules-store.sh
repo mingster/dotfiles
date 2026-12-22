@@ -5,8 +5,9 @@
 # lockfile hash plus the Prisma schema hash), building the entry once under a per key lock. The clone carries a
 # .node-modules-store-key stamp. A missing node_modules, a symbolic link, or a clone of another key is (re)cloned, the
 # old clone moving into <store>/retired/; a real folder with no stamp stays unless --relink-real, which also moves it
-# there. A retired/ entry is kept for 7 days, then the weekly cleanup prunes it. After a new clone the project's own
-# postinstall runs in the package dir.
+# there. A retired/ entry is kept for NODE_MODULES_STORE_RETIRED_MINUTES (default 1440, 24 hours; weekly-cache-clean.sh
+# passes 60 on a low disk), and longer while a process has it open. After a new clone the project's own postinstall runs
+# in the package dir.
 # nm_store_prune [--dry-run|--apply] (default dry run) is that cleanup (#2386), called by weekly-cache-clean.sh.
 # Store root: NODE_MODULES_STORE, default ~/.node-modules-store. An entry is <store>/<project>/<key>/, a copy of the
 # project's files with node_modules beside them, so links the postinstall writes inside node_modules resolve there.
@@ -295,8 +296,17 @@ nm_store_prune_project() { # <dry: 0|1> <project store dir>: 0 done, 1 a removal
   [ "$refused" = 0 ] || return 2
 }
 
+# <entry> <lsof -Fn output>: 0 when an open file or a working directory lies in the entry. lsof reports resolved paths.
+nm_store_in_use() {
+  local real
+  real=$(cd -P "$1" 2>/dev/null && pwd -P) || real=$1
+  awk -v d="$real" 'substr($0, 1, 1) == "n" { p = substr($0, 2); if (p == d || index(p, d "/") == 1) { f = 1; exit } } END { exit !f }' <<< "$2"
+}
+
 nm_store_prune() { # [--dry-run|--apply]: 0 done, 1 a removal failed, 2 something was refused, 64 bad argument
-  local dry=1 root link path entry rc failed=0 refused=0
+  local dry=1 root link path entry rc failed=0 refused=0 open='' listed=''
+  local minutes=${NODE_MODULES_STORE_RETIRED_MINUTES:-1440} lsof=${NM_STORE_LSOF:-lsof}
+  case "$minutes" in ''|*[!0-9]*) minutes=1440 ;; esac
   case "${1:-}" in
     ''|--dry-run) ;;
     --apply) dry=0 ;;
@@ -319,7 +329,17 @@ nm_store_prune() { # [--dry-run|--apply]: 0 done, 1 a removal failed, 2 somethin
       for entry in "$path"/* "$path"/.[!.]*; do
         [ -e "$entry" ] || [ -L "$entry" ] || continue
         if nm_store_prune_refuse "$entry"; then refused=1; continue; fi
-        nm_store_older "$entry" $((7 * 24 * 60)) || continue
+        nm_store_older "$entry" "$minutes" || continue
+        # Open files are listed once, at the first old enough entry. A list lsof could not make proves nothing: keep.
+        if command -v "$lsof" >/dev/null 2>&1; then
+          if [ -z "$listed" ]; then
+            if open=$("$lsof" -nP -Fn 2>/dev/null) && [ -n "$open" ]; then listed=1; else listed=0; fi
+          fi
+          if [ "$listed" = 0 ]; then
+            echo "Skip node-modules-store: cannot list open files, kept $entry"; refused=1; continue
+          fi
+          if nm_store_in_use "$entry" "$open"; then echo "keep $entry (in use)"; continue; fi
+        fi
         nm_store_prune_rm "$dry" "$entry" || failed=1
       done
     else

@@ -285,9 +285,18 @@ moving the changed clone to `retired/`.
 `node_modules` must not show in `git status`. When the project's own ignore rule does not cover it, the helper appends
 `/<folder>/node_modules` to the repo's shared `info/exclude`, once.
 
-### Cleaning up (owner only)
+### Cleaning up
 
-Nothing deletes store entries or retired folders automatically. Unused entries are only reported.
+`nm_store_prune` (run by `weekly-cache-clean.sh` on every daily round, and by the Linux daily disk round) removes, per
+project, all but the two newest key entries, old temp folders, dead locks, and old `retired/` folders:
+
+- A `retired/` folder goes after `NODE_MODULES_STORE_RETIRED_MINUTES` (default 1440, 24 hours).
+- While free space is under `WRAP_UP_LOW_DISK_GB`, `weekly-cache-clean.sh` uses
+  `NODE_MODULES_STORE_LOW_DISK_RETIRED_MINUTES` instead (default 60).
+- A `retired/` folder that a process has a file or working directory open in stays. When `lsof` fails, all of them stay
+  and the run reports it. A host with no `lsof` goes by age alone.
+
+By hand:
 
 - An old clone or real `node_modules` moves to `<store>/retired/<project>-<timestamp>.XXXXXX/node_modules`.
 - To remove an entry or a retired folder, make it writable first: `chmod -R u+w <path> && rm -rf <path>`.
