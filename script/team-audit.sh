@@ -69,7 +69,7 @@ BUDGET="${ROLE_WORD_BUDGET:-800}"
 LOCAL_SKILLS="${LOCAL_SKILLS:-orca-team}"
 # Owner reviewed HEADs of 2026-12-19 (#2697). How to bump: docs/agents/team-audit.md.
 ROLE_RECEIPT_BASE="${ROLE_RECEIPT_BASE:-eabe2342 990a0bd26e dc9cfb01c}"
-HELPERS="worker-panes.sh worker-pane.sh worker-pane-close.sh worker-pane-retry.sh worker-watch.sh role-colors.tsv"
+HELPERS="worker-pane-close.sh worker-pane-retry.sh worker-watch.sh role-colors.tsv"
 TEMPLATE="$DOTFILES/templates/agent-team"
 HERE=$(cd "$(dirname "$0")" && pwd)
 

@@ -1,0 +1,1 @@
+orca-team: retired the worker mirror panes (`worker-panes.sh`, `worker-pane.sh` and their tests). `worker-pane-close.sh` still closes ended worker terminals and any legacy `~/.cache/orca-worker-panes/` record, and exits 0 when that state dir is missing or a record is empty. `team-audit.sh` no longer requires the pane scripts.
