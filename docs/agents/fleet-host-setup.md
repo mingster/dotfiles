@@ -28,7 +28,7 @@ Do the steps in this order on a new Mac. Each one needs the one before it.
 | FileVault, auto login, Lock Screen, Software Update UI | Defaults written by `mac/install_mac_server.sh` | Verify in System Settings for headless hosts |
 | Accounts, SSH keys (`ssh-keygen`, `ssh-copy-id`), Orca pairing, Keychain secret | None | Complete interactively once per host (see [Step 4a](#step-4a-ssh-access-and-key-copy)) |
 | Repo clones and `orca repo add` registration | None | Clone each repo, then register it per host |
-| Per-host config (`ship.local.json`, fleet pull, fleet watch, `ios_hosts`, `host_caps`) | None | Fill in the private config files outside git |
+| Per-host config (`ship.local.json`, fleet pull, fleet watch, `ios_hosts`, `ios_release_hosts`, `host_caps`) | None | Fill in the private config files outside git |
 | End-to-end onboarding check (`worker-placement.py seats`, `worker-startup.sh --host-check`, one live dispatch) | `bash script/check-fleet-host.sh` covers the local part | Run the coordinator side and one live worker test |
 
 ## Step 0: Command Line Tools (brand new Mac)
@@ -200,7 +200,7 @@ These files hold private host names and settings. They live outside git. Copy th
 | --- | --- | --- |
 | `ship.local.json` | Git-ignored `script/ship.local.json` on the coordinator, and on any host that runs `script/live-check-server.sh` (that host needs only `live_check_server`) | See the key table below |
 | Fleet pull config (`script/fleet-pull.config.example.json` is the template) | Coordinator | `hosts`, `agent_hosts`, `grok_hosts`, `repos` |
-| Fleet watch config (`~/.claude/state/fleet-watch-elon.json`) | Coordinator | `ios_hosts` (hosts that run the iOS simulator), `light_only_hosts`, `android_hosts`, `host_caps` (the seat cap per host: the number of workers it can run at once) |
+| Fleet watch config (`~/.claude/state/fleet-watch-elon.json`) | Coordinator | `ios_hosts` (hosts that run the iOS simulator), `ios_release_hosts` (hosts that can sign an iOS release), `light_only_hosts`, `android_hosts`, `host_caps` (the seat cap per host: the number of workers it can run at once) |
 | `usage-gate.config.json` | Repo (not per host) | Provider ceilings. Do not edit per host. |
 
 Keys in `ship.local.json`:
@@ -219,6 +219,8 @@ Keys in `ship.local.json`:
 Rules for these keys:
 
 - `ios_hosts` lists only hosts with Xcode. A non-iOS host stays out of `ios_hosts`. With no `ios_hosts` key the simulator starts are held, so an empty or missing key is the safe default.
+- `ios_release_hosts` (optional) lists only hosts whose login Keychain holds the Apple Distribution certificate. A TestFlight or App Store release starts only on a listed host. `--on`, `--local-only` or `--worktree-path` on any other host is refused before a worktree or agent starts, and `--force-host` does not lift it. With no key (or an empty list), placement prefers `ios_hosts` for a release and refuses nothing. When `browser_hosts` is set, a signing host must be in that list too, because every `release-manager` start needs a browser host.
+- A brief counts as an iOS release when it has a `Host role: ios-release` line, or when a `release-manager` brief (or one with no `Worker role:` line) names `ios-publish.ts`, `ios-testflight.sh`, `ios-consumer-testflight.sh` or an `xcodebuild` archive. A builder or verifier brief that only names those scripts is placed as usual.
 - `host_caps` sets the seat cap for the new host. Set it after the host passes the readiness check in Step 4f. Check the result with `worker-placement.py seats`.
 - `live_check_server` needs an entry for each repo (or a `default`) whose `qa-sdet` verifier uses a browser. When the coordinator's `ship.local.json` exists without one, placement refuses that start.
 
@@ -229,6 +231,7 @@ Rules for these keys:
 1. Run `sudo xcodebuild -license accept` and `sudo xcodebuild -runFirstLaunch` once, or open Xcode once and finish its first launch setup. Check with `xcodebuild -checkFirstLaunchStatus` (exit 0 means done). Until it returns 0, `simctl` lists no simulators, and the heavy gate skips it.
 2. Add the host to `ios_hosts` in the fleet watch config. Do this only for a host that passed step 1. A non-iOS host stays out of `ios_hosts`.
 3. Download the required iOS Simulator runtimes in Xcode (`Settings > Components`) or via `xcodebuild -downloadPlatform iOS`, and verify `xcrun simctl list devices`.
+4. For a host that signs releases, install the Apple Distribution certificate with its private key, check that `security find-identity -v -p codesigning` lists an `Apple Distribution` identity, then add the host to `ios_release_hosts`.
 
 ### Android host
 

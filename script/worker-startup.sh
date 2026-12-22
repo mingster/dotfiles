@@ -42,6 +42,8 @@
 # --on ENV over its load limit, or naming the coordinator host past its workload budget (5 small jobs or 1 heavy job,
 # never both), exits 4 unless --force-host REASON is given. Over twice its load limit, --force-host is not enough: it exits 4
 # naming the least loaded host unless --owner-named-host REASON is given too (#2505).
+# An iOS release brief started with --on, --local-only, --force-host or --worktree-path on a host outside the fleet config's
+# ios_release_hosts exits 4 naming that list, and --force-host does not lift it (#2851).
 # A fullstack-dev brief whose issue (the "#<n>|" title number) a merged PR already closed (Closes, Fixes, Resolves)
 # is refused unless --allow-delivered REASON is given (#1158, #1811).
 # A builder start for another repo is refused while a dotfiles issue labeled ready-for-agent (no hold label, with
@@ -500,6 +502,20 @@ check_forced_host() { # <host> <spec_file> <repo_selector> <force_reason> [owner
   else
     echo 'worker-startup: pass --force-host REASON to start there anyway' >&2
   fi
+  exit 4
+}
+
+# An iOS release starts only on an ios_release_hosts host (worker-placement.py owns the rule, #2851). It covers every start
+# that skips placement, a --worktree-path start included, and no flag lifts it: a reason cannot supply the certificate.
+refuse_unsigned_ios_release() { # <host> <spec_file>
+  local cfg json ec=0
+  cfg=$(resolve_placement_config)
+  [ -f "$cfg" ] || return 0
+  json=$("$python3" "$here/worker-placement.py" check-host --ios-release-only --host "$1" --spec "$2" --config "$cfg") || ec=$?
+  [ -n "$json" ] || die "worker-placement failed (fleet config unreadable or malformed)"
+  [ "$ec" -ne 0 ] || return 0
+  printf '%s\n' "$(jq -r '.line' <<<"$json")" >&2
+  echo 'worker-startup: drop --on, --local-only, --force-host and --worktree-path to let placement pick a signing host; --force-host does not lift this' >&2
   exit 4
 }
 
@@ -2565,6 +2581,9 @@ run_mode() {
     fi
   fi
 
+  if [ -n "$on_raw$wt" ]; then
+    refuse_unsigned_ios_release "${on_raw:-$(this_host_name)}" "$spec"
+  fi
   if [ -n "$on_raw" ] && [ -z "$merge_worker" ]; then
     check_forced_host "$on_raw" "$spec" "$repo" "$force_host" "$owner_named_host"
   fi

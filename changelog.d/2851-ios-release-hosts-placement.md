@@ -1,0 +1,1 @@
+Fleet placement: an iOS TestFlight or App Store release starts only on a host listed in the new optional `ios_release_hosts` fleet config key, and a start forced onto any other host is refused before a worktree or agent starts (#2851).

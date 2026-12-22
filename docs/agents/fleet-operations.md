@@ -23,6 +23,7 @@ These are the only team tools we keep or build. Full contracts live in each proj
 | Test selection | Compares with the last green staging commit and follows real imports | Every swarm live lanes run |
 | Weekly update | Matt Pocock and pstack upstream, bun and Node. Three tested PRs, a skill-impact draft on the skill PR branches, and report-only software lines in the stdout summary. Merged automatically on green checks and a Verdict | Weekly |
 | [`team-audit.sh`](../../script/team-audit.sh) | Checks team files and reports the target numbers. `--check` also runs `runner-capability`: 2 or more failed `head-checks` receipts in 24 hours on one repository that name the same missing capability (Playwright browser, tool, database host or Xcode) are one finding, which `--auto-file` can file. The receipt names what the runner lacks, not always what failed, so read the host split and the PRs first | Weekly one line result, full audit on the user's word |
+| [`self-regression-daily-brief.py`](../../script/self-regression-daily-brief.py) | Writes the daily self-regression brief after the `team-audit-daily` run and tells the coordinator where it is | Daily, see [Daily self-regression brief](#daily-self-regression-brief) |
 | `/elon status` | "what now": waiting on the user, running, problems. "recap": merged, deployed, problems and numbers | Only on request |
 | Agent state backup | Private repository with memory, schedules and host config, used to rebuild the coordinator | Every 10 minutes |
 
@@ -274,6 +275,19 @@ Each automation runs a shell precheck that exits `1` when done, so Orca starts n
 | `sync-team-skills-drift` | `0 6 * * *` | Created disabled for the user to turn on |
 | `team-audit-weekly` | `0 7 * * 1` | Created disabled for the user to turn on |
 | `weekly-update` | `0 8 * * 1` | Created disabled for the user to turn on |
+
+### Daily self-regression brief
+
+`team-audit-daily` (06:30, coordinator only) runs `script/automation-precheck-team-audit-daily.sh`. When the audit ends, that script passes its output to `script/self-regression-daily-brief.py`, which covers the last 24 hours in every repository of the fleet-watch config and in `mingster/dotfiles`:
+
+* Findings by check and severity, and the checks that only gave a warning.
+* Issues the audit filed, and merged pull requests about self-regression, audits, guards or ratchets (by title, or because they close such an issue).
+* Every item that got no issue, with its reason: `rate_cap`, `cooldown`, `digest_only`, `dedup`, `circuit_breaker` or `refused`.
+* The open self-regression backlog count and its top five items.
+
+The newest brief is `~/.local/state/agent-team/self-regression-daily.md`. Dated copies are in `~/.local/state/agent-team/self-regression-briefs/`. The coordinator gets a status message with the counts and the path, and briefs the owner from it. The automation's summary line ends with `brief=<path> notice=<sent|skipped|failed>`.
+
+A failed `gh` call, a missing coordinator run or an audit that did not finish shows under "Degraded mode". Counts that could not be read say `unknown` or `at least N`, never 0. A brief failure shows as `brief=failed` or `brief=unsaved` and never fails the audit job.
 
 Readiness checklist for a fleet host:
 
