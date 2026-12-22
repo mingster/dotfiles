@@ -1,0 +1,1 @@
+- Support bot mail sorting now archives consumer and promo mail from official domains (Google Play Points, Find Hub, newsletters, bulk mail) unless the subject is urgent or about developer, billing, verification or domain work (#2839).
