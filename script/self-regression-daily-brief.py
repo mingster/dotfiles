@@ -220,6 +220,11 @@ def github_count(rows, github, repos):
     return str(len(rows)) if github.read == len(repos) else f"at least {len(rows)}"
 
 
+def filed_count(filed, github, repos):
+    """The audit's own filings are known even when gh was not read."""
+    return f"at least {len(filed)}" if filed and github.read == 0 else github_count(filed, github, repos)
+
+
 def render(audit, github, repos, notes, delivery, now):
     filed = filed_lines(audit, github)
     unread = "Unknown, gh could not be read." if github.read == 0 else None
@@ -238,7 +243,7 @@ def render(audit, github, repos, notes, delivery, now):
     if audit.warnings:
         out += [f"### Checks with warnings: {len(audit.warnings)}", "", *bullets(audit.warnings, ""), ""]
 
-    out += [f"## Issues auto-filed today: {len(filed)}", "", *bullets(filed, unread or "None."), ""]
+    out += [f"## Issues auto-filed today: {filed_count(filed, github, repos)}", "", *bullets(filed, unread or "None."), ""]
     out += [f"## Self-regression PRs merged: {github_count(github.merged, github, repos)}", "",
             *bullets([link(row) for row in github.merged], unread or "None."), ""]
 
@@ -259,7 +264,7 @@ def notice(audit, github, repos, notes, path):
     lines = [
         "Brief the owner on today's self-regression work.",
         f"Findings: {finding_count(audit)}.",
-        f"Issues auto-filed: {len(filed_lines(audit, github))}. "
+        f"Issues auto-filed: {filed_count(filed_lines(audit, github), github, repos)}. "
         f"PRs merged: {github_count(github.merged, github, repos)}.",
         f"Suppressed: {held}.",
         f"Open backlog: {github_count(github.backlog, github, repos)}.",

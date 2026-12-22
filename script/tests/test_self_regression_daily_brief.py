@@ -198,6 +198,14 @@ class DailyBriefTest(unittest.TestCase):
         self.assertIn("## Open self-regression backlog: unknown\n", text)
         self.assertIn("issues/7 ", self.section(text, "Issues auto-filed"))
 
+    def test_filed_count_is_never_a_plain_number_when_gh_was_not_read(self):
+        self.github({"fail": ["mingster/dotfiles", "example-org/app"]})
+        self.assertIn("## Issues auto-filed today: unknown\n", self.brief(CLEAN))
+        self.assertIn("Issues auto-filed: unknown.", self.call.read_text())
+        self.assertIn("## Issues auto-filed today: at least ", self.brief(BUSY))
+        self.github({"fail": ["example-org/app"]})
+        self.assertIn("## Issues auto-filed today: at least 0\n", self.brief(CLEAN))
+
     def test_one_unread_repo_makes_the_counts_a_minimum(self):
         self.github({"fail": ["example-org/app"], "mingster/dotfiles": {"issue open": [issue(1, "team-audit: sync a")]}})
         self.assertIn("## Open self-regression backlog: at least 1\n", self.brief(CLEAN))
