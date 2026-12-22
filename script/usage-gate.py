@@ -71,6 +71,10 @@ ceiling verdict. The reserve holds weekly percentage points per running worker (
 models 2, others 1; --reserve N sets a flat value); --ceiling N overrides every
 provider's configured ceiling. Cursor uses its provider billing cycle when verifiable;
 Antigravity uses separate Flash, Pro/Neon/Helium and Claude provider model pools.
+On macOS, claude_credentials() prefers the Keychain entry over the credentials file
+(headless SSH falls back to file). Rate-limit files include org_uuid; remote_claude_result()
+falls back to a same-org peer when SSH fails; account_mismatch is set when resets_at
+disagrees with same-org peers by >3600s (#2843).
 """
 import argparse, re, json, math, os, shlex, shutil, socket, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
@@ -789,16 +793,39 @@ def reading_source(provider, refresh=False):
 
 def claude_credentials():
     path = HOME + "/.claude/.credentials.json"
-    credentials = None
+    if sys.platform == "darwin":
+        try:
+            result = subprocess.run(
+                ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+                capture_output=True, text=True, timeout=2, check=True)
+            creds = json.loads(result.stdout)
+            if isinstance(creds, dict) and isinstance(creds.get("claudeAiOauth"), dict):
+                return creds  # Keychain available; expired token is handled by renew_claude_token
+        except subprocess.CalledProcessError:
+            pass  # Keychain entry absent or locked — fall through to file
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            pass  # Keychain unavailable — fall through to file
     if os.path.isfile(path):
-        with open(path) as f:
-            credentials = json.load(f)
-    expires_at = credentials["claudeAiOauth"].get("expiresAt") if credentials else None
-    if sys.platform == "darwin" and (credentials is None or (expires_at and expires_at / 1000 < time.time())):
-        result = subprocess.run(["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
-                                capture_output=True, text=True, timeout=2, check=True)
-        credentials = json.loads(result.stdout)
-    return credentials
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def read_claude_json():
+    """Read ~/.claude.json for account metadata (org UUID and email). Never logs secrets."""
+    try:
+        with open(HOME + "/.claude.json") as f:
+            data = json.load(f)
+        account = data.get("oauthAccount") or {}
+        org = account.get("organizationUuid")
+        email = account.get("emailAddress")
+        return {"org_uuid": org if isinstance(org, str) and org else None,
+                "email": email if isinstance(email, str) and email else None}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
 
 
 def claude_refresh():
@@ -818,8 +845,12 @@ def claude_refresh():
         "Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20"})
     with urllib.request.urlopen(request, timeout=5) as response:
         weekly = json.load(response)["seven_day"]
-    return {"pct": float(weekly["utilization"]), "resets_at": epoch(weekly.get("resets_at")),
-            "observed_at": time.time()}
+    reading = {"pct": float(weekly["utilization"]), "resets_at": epoch(weekly.get("resets_at")),
+               "observed_at": time.time()}
+    org = read_claude_json().get("org_uuid")
+    if org:
+        reading["org_uuid"] = org
+    return reading
 
 
 def refresh_reading(provider):
@@ -843,7 +874,8 @@ def renew_claude_token():
 
 
 def publish(hosts):
-    """Copy the Claude reading, numbers only, to hosts that cannot read it themselves."""
+    """Copy the Claude reading, numbers only, to hosts that share the same org. Never publishes a
+    mismatch-flagged reading (a split-brain host must not spread wrong numbers); an unknown org still publishes."""
     try:
         reading = fresh(claude_reading(), time.time())
         if not reading:
@@ -855,8 +887,16 @@ def publish(hosts):
     if not reading:
         print("publish: no fresh reading", file=sys.stderr)
         return 4
+    org_uuid = reading.get("org_uuid") or read_claude_json().get("org_uuid")
+    mismatch = _check_org_mismatch(reading.get("resets_at"), org_uuid, time.time(), exclude_local=True)
+    if mismatch or reading.get("account_mismatch"):
+        print(f"publish: skipped, account mismatch: {mismatch or 'flagged on reading'}",
+              file=sys.stderr)
+        return 4
     body = {"_written_at": int(reading["observed_at"]),
             "seven_day": {"used_percentage": reading["pct"], "resets_at": reading["resets_at"]}}
+    if org_uuid:
+        body["org_uuid"] = org_uuid
     def copy(name, host):
         failed = subprocess.run(["scp", "-q", "-o", "ConnectTimeout=10", name,
                                  host + ":.claude/state/usage-gate/claude-rate-limits.json"],
@@ -1218,19 +1258,60 @@ def remote_claude_path(host):
     return os.path.join(host_dir, "claude-rate-limits.json") if host_dir else None
 
 
-def save_remote_claude_reading(host, pct, resets_at, observed_at):
+def save_remote_claude_reading(host, pct, resets_at, observed_at, org_uuid=None):
     """Cache a fresh remote Claude reading (numbers only) under STATE/hosts/<host>/claude-rate-limits.json."""
     path = remote_claude_path(host)
     if not path:
         return
     body = {"_written_at": int(observed_at),
             "seven_day": {"used_percentage": float(pct), "resets_at": resets_at}}
+    if org_uuid:
+        body["org_uuid"] = org_uuid
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as f:
             json.dump(body, f)
     except OSError:
         pass
+
+
+def _peers():
+    """script/lib/usage_gate_peers.py, loaded only once an org is known. None, with a warning, when this script
+    was copied without it: a gate that knows no peers still answers."""
+    lib = os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib")
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import usage_gate_peers
+    except ImportError:
+        print("usage-gate: script/lib/usage_gate_peers.py is missing, so no same-org peer check", file=sys.stderr)
+        return None
+    return usage_gate_peers
+
+
+def find_same_org_peer_reading(failed_host, now, target_org=None):
+    """Return (reading, peer_name) from the freshest same-org peer cache, or (None, None).
+    target_org is the org the host itself reported; without it, the org in this host's cache of it counts."""
+    failed_path = remote_claude_path(failed_host)
+    if not target_org and not (failed_path and os.path.isfile(failed_path)):
+        return None, None
+    peers = _peers()
+    target_org = peers and (target_org or (peers.read_cache(failed_path) or {}).get("org_uuid"))
+    if not target_org:
+        return None, None
+    caches = peers.same_org_caches(STATE, target_org, read_claude_json().get("org_uuid"), this_host(), failed_host)
+    return peers.freshest_reading(caches, now, epoch, fresh)
+
+
+def _check_org_mismatch(resets_at, org_uuid, now, exclude_host=None, exclude_local=False):
+    """Return a hint when a same-org peer disagrees on resets_at by >3600s (both future), else None.
+    exclude_local: the reading is this host's own, so its older local cache is not a peer."""
+    peers = _peers() if org_uuid and resets_at else None
+    if not peers:
+        return None
+    caches = peers.same_org_caches(STATE, org_uuid, read_claude_json().get("org_uuid"),
+                                   None if exclude_local else "local", exclude_host)
+    return peers.mismatch_hint(caches, resets_at, now, epoch)
 
 
 def fetch_remote_claude(host, cap=None, ceiling=None, per_worker=None, auto=False, role=None):
@@ -1273,7 +1354,9 @@ def fetch_remote_claude(host, cap=None, ceiling=None, per_worker=None, auto=Fals
 
 
 def remote_claude_result(remote, cap, ceiling, now, per_worker=None, auto=False, role=None):
-    """Evaluate Claude on another host using that host's own reading, never this host's local account (#2642)."""
+    """Evaluate Claude on a remote host. Falls back to a same-org peer when SSH fails or returns
+    unknown/carried; a carried reading stands when no peer is fresh. Sets account_mismatch when
+    resets_at disagrees with peers by >3600s (#2843)."""
     host_dir = _host_state_dir(remote)
     if host_dir is None:
         return {"provider": "claude", "host": remote, "verdict": "unknown",
@@ -1284,17 +1367,49 @@ def remote_claude_result(remote, cap, ceiling, now, per_worker=None, auto=False,
     if not reading:
         payload, failure = fetch_remote_claude(remote, cap=cap, ceiling=ceiling, per_worker=per_worker,
                                                auto=auto, role=role)
-        if payload is not None:
+        org_uuid = (payload or {}).get("org_uuid")
+        known = payload is not None and payload["verdict"] != "unknown"
+        carried = known and bool(payload.get("carried"))
+        peer_reading = peer_host = None
+        if not known or carried:  # no current reading from the host itself: try a same-org peer (#2843)
+            peer_reading, peer_host = find_same_org_peer_reading(remote, now, target_org=org_uuid)
+        if known and not peer_reading:
             pct = _percent_used(payload.get("weekly_used"))
             age_min = payload.get("reading_age_min")
-            if (payload.get("verdict") == "allowed" and pct is not None and not payload.get("carried")
+            mismatch_hint = _check_org_mismatch(
+                payload.get("resets_at"), org_uuid, now, exclude_host=remote)
+            if (not carried and not mismatch_hint and not payload.get("account_mismatch")
+                    and payload.get("verdict") == "allowed" and pct is not None
                     and (age_min is None or (isinstance(age_min, (int, float)) and 0 <= age_min * 60 <= MAX_AGE))):
                 observed = now - (float(age_min) * 60 if isinstance(age_min, (int, float)) else 0.0)
-                save_remote_claude_reading(remote, pct, payload.get("resets_at"), observed)
-            source = payload.get("source") or "usage-gate"
-            return {**payload, "provider": "claude", "host": remote, "source": f"ssh:{remote} ({source})"}
+                save_remote_claude_reading(remote, pct, payload.get("resets_at"), observed, org_uuid=org_uuid)
+            result = {**payload, "provider": "claude", "host": remote,
+                      "source": f"ssh:{remote} ({payload.get('source') or 'usage-gate'})"}
+            if mismatch_hint:
+                result["account_mismatch"] = True
+                result["account_mismatch_hint"] = mismatch_hint
+            return result
+        if peer_reading:
+            today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+            running, points = running_reserve("claude", per_worker, host=remote)
+            reserve = round(points, 1)
+            verdict, detail, _ = decide(peer_reading, None, today, now, cap, ceiling,
+                                        reserve, None, auto, daily_cap=False)
+            t = epoch(peer_reading.get("observed_at"))
+            detail["source"] = f"same-org-peer:{peer_host}"
+            detail["host"] = remote
+            detail["reading_age_min"] = round((now - t) / 60) if t is not None else None
+            detail["running"] = running
+            detail["headroom"] = round(max(ceiling - peer_reading["pct"] - reserve, 0.0), 1)
+            detail["resets_local"] = local(detail.get("resets_at"))
+            if verdict == "blocked":
+                until = blocked_until(detail, now)
+                detail["blocked_until"], detail["blocked_until_local"] = until, local(until)
+            return {"provider": "claude", "verdict": verdict, **detail}
         prev_t = epoch((raw or {}).get("observed_at"))
-        return {"provider": "claude", "host": remote, "verdict": "unknown", "reason": failure,
+        reason = failure if payload is None else (
+            f"non-authoritative: {payload.get('reason') or 'remote returned non-authoritative reading'}")
+        return {"provider": "claude", "host": remote, "verdict": "unknown", "reason": reason,
                 "source": host_path,
                 "reading_age_min": round((now - prev_t) / 60, 1) if prev_t is not None else None}
     today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
@@ -1428,6 +1543,14 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
             until = blocked_until(detail, now)
             detail["blocked_until"], detail["blocked_until_local"] = until, local(until)
     result = {"provider": provider, "verdict": verdict, **detail}
+    if provider == "claude":
+        org_uuid = (reading or {}).get("org_uuid") or read_claude_json().get("org_uuid")
+        if org_uuid:  # also without a reading: the coordinator needs it to find a same-org peer
+            result["org_uuid"] = org_uuid
+        mismatch_hint = reading and _check_org_mismatch(result.get("resets_at"), org_uuid, now, exclude_local=True)
+        if mismatch_hint:
+            result["account_mismatch"] = True
+            result["account_mismatch_hint"] = mismatch_hint
     measured = (reading or {}).get("models")
     unmeasured = (provider == "cursor" and model and result["verdict"] == "allowed"
                   and (model not in CURSOR_MODELS or (measured is not None and model not in measured)))

@@ -4480,6 +4480,76 @@ def agy_probe_notices(config, state, now, probe=None):
     return notices
 
 
+CLAUDE_HEALTH_PROBE_EVERY = 30 * 60  # once per 30 minutes per host (#2843)
+_CHECK_FLEET_AGENTS = Path(__file__).resolve().parent / 'check-fleet-agents.py'
+
+
+_ALERT_COOLDOWN = 6 * 3600  # re-emit each alert at most once per 6h per host
+
+
+def claude_health_probe_notices(config, state, now):
+    """Probe one host_caps host per pass with check-fleet-agents.py, at most every 30 minutes (#2843).
+
+    Calls the sibling script with --host <host> --json for the host probed longest ago. A crash of the script
+    is logged and leaves the host due, behind the due hosts that did not crash.
+    Returns coordinator notices for account_mismatch, claude_unknown and claude_check_failed.
+    Deduplicates each alert type per host with a 6h cooldown; never emits agy_unavailable
+    (agy_probe_notices handles that with its own 6h dedup)."""
+    if not _CHECK_FLEET_AGENTS.is_file():
+        return []
+    cache = state.setdefault('claude_health_probe', {})
+    cfg_path = config.get('_config_path')
+    due = []
+    for host in sorted(h for h in (config.get('host_caps') or {}) if isinstance(h, str) and h):
+        last = cache.get(host) if isinstance(cache.get(host), dict) else {}
+        at = last.get('at') if isinstance(last.get('at'), (int, float)) else None
+        if at is None or now - at >= CLAUDE_HEALTH_PROBE_EVERY:
+            due.append((last.get('crashed_at') or 0, at if at is not None else float('-inf'), host))
+    if not due:
+        return []
+    host = sorted(due)[0][-1]
+    # mark host probed now so a timeout does not stall the next pass
+    last_entry = cache.get(host) if isinstance(cache.get(host), dict) else {}
+    cache[host] = {**{k: v for k, v in last_entry.items() if k != 'crashed_at'}, 'at': now}
+    cmd = [sys.executable, str(_CHECK_FLEET_AGENTS), '--host', host, '--json']
+    if cfg_path:
+        cmd += ['--fleet-config', cfg_path]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+    except Exception as error:
+        print('fleet-watch: claude health probe on %s skipped: %s' % (host, type(error).__name__),
+              file=sys.stderr)
+        return []
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):  # a crash prints no result
+        print('fleet-watch: claude health probe on %s crashed: %s'
+              % (host, ((result.stderr or '').strip().splitlines() or ['no output'])[-1][:200]), file=sys.stderr)
+        cache[host] = {**last_entry, 'crashed_at': now}
+        return []
+    emitted = last_entry.get('emitted') if isinstance(last_entry.get('emitted'), dict) else {}
+    alerts = []
+    for probe_result in (payload.get('probed') or []):
+        for alert in (probe_result.get('alerts') or []):
+            if alert == 'agy_unavailable':
+                continue  # agy_probe_notices deduplicates this with a 6h cooldown
+            last_emitted = emitted.get(alert, 0)
+            if now - last_emitted < _ALERT_COOLDOWN:
+                continue  # already alerted within cooldown window
+            emitted[alert] = now
+            if alert == 'account_mismatch':
+                hint = ((probe_result.get('claude') or {}).get('account_mismatch_hint') or
+                        'check ~/.claude/.credentials.json vs ~/.claude.json account')
+                alerts.append('%s: Claude account mismatch detected (%s); re-login may be needed'
+                              % (host, hint))
+            elif alert in ('claude_unknown', 'claude_check_failed'):
+                alerts.append('%s: claude health probe failed (%s)' % (host, alert))
+    cache[host]['emitted'] = emitted
+    return alerts
+
+
 def start_unknown_reaper(config, state, now, rows, rpc_call, release, act=None):
     """A worker still start_unknown after 10 minutes gets its brief once more; at 20 minutes, with the resend
     done, it is released and its issue put back to ready-for-agent, with one Urgent (#1962). The book is
@@ -15267,6 +15337,7 @@ def _main():
     if adopted is not None:
         print('fleet-watch: using coordinator config %s' % adopted, file=sys.stderr)
     remember_config_mtime(config, adopted or args.config)
+    config['_config_path'] = str(adopted or args.config)
 
     if args.sweep_dry_run:
         # Read only: no state file needed, and no pass lock, so it never blocks or skips a real pass.
@@ -15526,6 +15597,13 @@ def _main():
             print('fleet-watch: agy probe skipped: %s' % (repr(error),), file=sys.stderr)
             return []
 
+    def claude_health_probe_phase():
+        try:
+            return claude_health_probe_notices(config, state, now)
+        except Exception as error:
+            print('fleet-watch: claude health probe skipped: %s' % (repr(error),), file=sys.stderr)
+            return []
+
     def heavy_jobs_phase():
         try:
             heavy_jobs_pass(config, state, now, workers, rpc)
@@ -15542,6 +15620,7 @@ def _main():
 
     # Before the first phase that can start a worker, so a signed out host is marked first (#1968).
     notices += run_phase('agy_probe', agy_probe_phase, [])
+    notices += run_phase('claude_health_probe', claude_health_probe_phase, [])
     idle_extra, idle_log = run_phase('idle_seat', idle_seat, ([], []))
     notices += idle_extra
     if inventory_ok:

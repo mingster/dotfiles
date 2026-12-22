@@ -1875,6 +1875,12 @@ class RealReadingPolicy(unittest.TestCase):
 
 class Publish(unittest.TestCase):
     def setUp(self):
+        tmp = tempfile.TemporaryDirectory()  # this host's real readings and account never leak in
+        self.addCleanup(tmp.cleanup)
+        for name in ("STATE", "HOME"):
+            patcher = mock.patch.object(ug, name, tmp.name)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.reading = {"pct": 42.0, "resets_at": FUT, "observed_at": NOW}
         self.sent = []
 
@@ -1896,7 +1902,11 @@ class Publish(unittest.TestCase):
         self.assertEqual(self.publish(self.reading), 0)
         self.assertEqual(sorted(to for to, _ in self.sent), ["runner-%s:.claude/state/usage-gate/claude-rate-limits.json" % h for h in "ab"])
         body = json.loads(self.sent[0][1])
-        self.assertEqual(body, {"_written_at": NOW, "seven_day": {"used_percentage": 42.0, "resets_at": FUT}})
+        self.assertEqual(body["_written_at"], NOW)
+        self.assertEqual(body["seven_day"], {"used_percentage": 42.0, "resets_at": FUT})
+        # org_uuid may be present (not a secret); no other keys allowed
+        allowed = {"_written_at", "seven_day", "org_uuid"}
+        self.assertLessEqual(set(body.keys()), allowed)
         self.assertNotIn("secret", self.sent[0][1])
 
     def test_copied_file_reads_as_fresh_on_the_runner(self):
@@ -4267,3 +4277,474 @@ class AgyNonClaudePriority2790(unittest.TestCase):
                 agy_claude = [c for c in result["candidates"] if ug.is_agy_claude(c)]
                 self.assertTrue(agy_claude)
                 self.assertTrue(all(not c["eligible"] for c in agy_claude))
+
+
+
+class KeychainFirst2843(unittest.TestCase):
+    """macOS Keychain is tried before .credentials.json (#2843)."""
+
+    def _credentials_file(self, tmp, token="file-token"):
+        """Write a credentials file at $HOME/.claude/.credentials.json."""
+        dot_claude = os.path.join(tmp, ".claude")
+        os.makedirs(dot_claude, exist_ok=True)
+        path = os.path.join(dot_claude, ".credentials.json")
+        t = int(time.time() * 1000) + 3_600_000
+        with open(path, "w") as f:
+            json.dump({"claudeAiOauth": {"accessToken": token, "expiresAt": t}}, f)
+        return path
+
+    def test_keychain_wins_over_file_on_darwin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._credentials_file(tmp)
+            t = int(time.time() * 1000) + 3_600_000
+            kc = {"claudeAiOauth": {"accessToken": "keychain-token", "expiresAt": t}}
+            with mock.patch.object(ug.sys, "platform", "darwin"), \
+                    mock.patch.object(ug.subprocess, "run") as mock_run, \
+                    mock.patch.object(ug, "HOME", tmp):
+                mock_run.return_value = mock.Mock(returncode=0, stdout=json.dumps(kc))
+                result = ug.claude_credentials()
+        self.assertEqual(result["claudeAiOauth"]["accessToken"], "keychain-token")
+
+    def test_locked_keychain_falls_back_to_file(self):
+        import subprocess as _sp
+        with tempfile.TemporaryDirectory() as tmp:
+            self._credentials_file(tmp)
+            with mock.patch.object(ug.sys, "platform", "darwin"), \
+                    mock.patch.object(ug.subprocess, "run") as mock_run, \
+                    mock.patch.object(ug, "HOME", tmp):
+                mock_run.side_effect = _sp.CalledProcessError(44, "security")
+                result = ug.claude_credentials()
+        self.assertEqual(result["claudeAiOauth"]["accessToken"], "file-token")
+
+    def test_unavailable_keychain_falls_back_to_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._credentials_file(tmp)
+            with mock.patch.object(ug.sys, "platform", "darwin"), \
+                    mock.patch.object(ug.subprocess, "run") as mock_run, \
+                    mock.patch.object(ug, "HOME", tmp):
+                mock_run.side_effect = OSError("no security binary")
+                result = ug.claude_credentials()
+        self.assertEqual(result["claudeAiOauth"]["accessToken"], "file-token")
+
+    def test_non_darwin_uses_file_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._credentials_file(tmp)
+            with mock.patch.object(ug.sys, "platform", "linux"), \
+                    mock.patch.object(ug.subprocess, "run") as mock_run, \
+                    mock.patch.object(ug, "HOME", tmp):
+                result = ug.claude_credentials()
+            mock_run.assert_not_called()
+        self.assertEqual(result["claudeAiOauth"]["accessToken"], "file-token")
+
+    def test_read_claude_json_returns_org_uuid_and_email(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, ".claude.json"), "w") as f:
+                json.dump({"oauthAccount": {"organizationUuid": "org-abc",
+                                            "emailAddress": "user@example.org"}}, f)
+            with mock.patch.object(ug, "HOME", tmp):
+                result = ug.read_claude_json()
+        self.assertEqual(result["org_uuid"], "org-abc")
+        self.assertEqual(result["email"], "user@example.org")
+
+    def test_read_claude_json_missing_file_returns_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(ug, "HOME", tmp):
+                result = ug.read_claude_json()
+        self.assertEqual(result, {})
+
+    def test_keychain_json_that_is_not_an_object_falls_through_to_file(self):
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(home + "/.claude")
+            with open(home + "/.claude/.credentials.json", "w") as f:
+                json.dump({"claudeAiOauth": {"accessToken": "from-file"}}, f)
+            for stdout in ("[1]", '"x"', "7", "null"):
+                with self.subTest(stdout=stdout), mock.patch.object(ug, "HOME", home), \
+                        mock.patch.object(ug.sys, "platform", "darwin"), \
+                        mock.patch.object(ug.subprocess, "run", return_value=mock.Mock(stdout=stdout)):
+                    creds = ug.claude_credentials()
+                self.assertEqual(creds["claudeAiOauth"]["accessToken"], "from-file")
+
+
+class SameOrgPeerFallback2843(unittest.TestCase):
+    """Same-org peer reuse when remote SSH fails (#2843)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.old_state = ug.STATE
+        ug.STATE = self.tmp
+
+    def tearDown(self):
+        ug.STATE = self.old_state
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_host_cache(self, host, pct, resets_at, org_uuid=None,
+                          observed_at=None, account_mismatch=False):
+        host_dir = os.path.join(self.tmp, "hosts", host)
+        os.makedirs(host_dir, exist_ok=True)
+        body = {"_written_at": int(observed_at if observed_at is not None else NOW),
+                "seven_day": {"used_percentage": pct, "resets_at": resets_at}}
+        if org_uuid:
+            body["org_uuid"] = org_uuid
+        if account_mismatch:
+            body["account_mismatch"] = True
+        with open(os.path.join(host_dir, "claude-rate-limits.json"), "w") as f:
+            json.dump(body, f)
+
+    def test_peer_reuse_on_ssh_failure(self):
+        # failed-host cache is STALE so SSH is attempted; SSH fails; peer-host has same org
+        self._write_host_cache("failed-host", 50.0, FUT, org_uuid="org-x",
+                               observed_at=NOW - 2000)
+        self._write_host_cache("peer-host", 40.0, FUT, org_uuid="org-x",
+                               observed_at=NOW - 100)
+        with mock.patch.object(ug, "fetch_remote_claude", return_value=(None, "ssh failed")), \
+                mock.patch.object(ug, "running_reserve", return_value=(0, 0.0)):
+            result = ug.remote_claude_result("failed-host", None, 95.0, NOW)
+        self.assertIn("same-org-peer:peer-host", result.get("source", ""))
+        self.assertIn(result["verdict"], ("allowed", "blocked"))
+
+    def test_different_org_not_reused(self):
+        self._write_host_cache("failed-host", 50.0, FUT, org_uuid="org-x",
+                               observed_at=NOW - 2000)
+        self._write_host_cache("other-host", 40.0, FUT, org_uuid="org-y",
+                               observed_at=NOW - 100)
+        with mock.patch.object(ug, "fetch_remote_claude", return_value=(None, "ssh failed")), \
+                mock.patch.object(ug, "running_reserve", return_value=(0, 0.0)):
+            result = ug.remote_claude_result("failed-host", None, 95.0, NOW)
+        self.assertEqual(result["verdict"], "unknown")
+        self.assertNotIn("same-org-peer", result.get("source", ""))
+
+    def test_disagreeing_peers_not_reused(self):
+        self._write_host_cache("failed-host", 50.0, FUT, org_uuid="org-x",
+                               observed_at=NOW - 2000)
+        self._write_host_cache("peer-a", 40.0, FUT, org_uuid="org-x",
+                               observed_at=NOW - 100)
+        self._write_host_cache("peer-b", 40.0, FUT + 7200, org_uuid="org-x",
+                               observed_at=NOW - 100)
+        with mock.patch.object(ug, "fetch_remote_claude", return_value=(None, "ssh failed")), \
+                mock.patch.object(ug, "running_reserve", return_value=(0, 0.0)):
+            result = ug.remote_claude_result("failed-host", None, 95.0, NOW)
+        self.assertEqual(result["verdict"], "unknown")
+
+    def test_mismatch_flagged_peer_not_reused(self):
+        self._write_host_cache("failed-host", 50.0, FUT, org_uuid="org-x",
+                               observed_at=NOW - 2000)
+        self._write_host_cache("bad-peer", 40.0, FUT, org_uuid="org-x",
+                               observed_at=NOW - 100, account_mismatch=True)
+        with mock.patch.object(ug, "fetch_remote_claude", return_value=(None, "ssh failed")), \
+                mock.patch.object(ug, "running_reserve", return_value=(0, 0.0)):
+            result = ug.remote_claude_result("failed-host", None, 95.0, NOW)
+        self.assertEqual(result["verdict"], "unknown")
+
+    def test_non_authoritative_payload_triggers_peer_fallback(self):
+        # SSH succeeds but returns unknown verdict (locked keychain over SSH)
+        self._write_host_cache("failed-host", 50.0, FUT, org_uuid="org-x",
+                               observed_at=NOW - 2000)
+        self._write_host_cache("peer-host", 40.0, FUT, org_uuid="org-x",
+                               observed_at=NOW - 100)
+        unknown_payload = {"verdict": "unknown",
+                           "reason": "refresh failed: CalledProcessError",
+                           "org_uuid": "org-x", "source": "...", "reading_age_min": None}
+        with mock.patch.object(ug, "fetch_remote_claude",
+                               return_value=(unknown_payload, None)), \
+                mock.patch.object(ug, "running_reserve", return_value=(0, 0.0)):
+            result = ug.remote_claude_result("failed-host", None, 95.0, NOW)
+        self.assertIn("same-org-peer:peer-host", result.get("source", ""))
+
+    def _remote(self, payload, failure=None, host="failed-host"):
+        with mock.patch.object(ug, "fetch_remote_claude", return_value=(payload, failure)), \
+                mock.patch.object(ug, "running_reserve", return_value=(0, 0.0)):
+            return ug.remote_claude_result(host, None, 95.0, NOW)
+
+    def test_reported_org_finds_a_peer_without_a_coordinator_cache(self):
+        self._write_host_cache("peer-host", 40.0, FUT, org_uuid="org-x", observed_at=NOW - 100)
+        result = self._remote({"verdict": "unknown", "reason": "locked", "org_uuid": "org-x"})
+        self.assertEqual((result["verdict"], result["source"]), ("allowed", "same-org-peer:peer-host"))
+
+    def test_reported_org_wins_over_the_cached_one(self):
+        self._write_host_cache("failed-host", 50.0, FUT, org_uuid="org-old", observed_at=NOW - 2000)
+        self._write_host_cache("old-peer", 10.0, FUT, org_uuid="org-old", observed_at=NOW - 100)
+        self._write_host_cache("new-peer", 40.0, FUT, org_uuid="org-x", observed_at=NOW - 100)
+        result = self._remote({"verdict": "unknown", "reason": "locked", "org_uuid": "org-x"})
+        self.assertEqual(result["source"], "same-org-peer:new-peer")
+
+    def test_run_reports_org_uuid_without_a_reading(self):
+        def boom(provider):
+            raise ValueError("locked")
+        for carried in ((None, None, False), ({**D(30.0), "observed_at": NOW - 3000}, 50.0, True)):
+            with self.subTest(carried=carried[2]), \
+                    mock.patch.dict(ug.READERS, {"claude": lambda: None}), \
+                    mock.patch.object(ug, "refresh_reading", boom), \
+                    mock.patch.object(ug, "last_good", return_value=carried), \
+                    mock.patch.object(ug, "claude_switch", return_value=None), \
+                    mock.patch.object(ug, "claude_combined", return_value=None), \
+                    mock.patch.object(ug, "running_reserve", return_value=(0, 0.0)), \
+                    mock.patch.object(ug, "read_claude_json", return_value={"org_uuid": "org-x"}):
+                result = ug.run("claude", None, 95.0, now=NOW)
+            self.assertEqual(result["verdict"], "allowed" if carried[2] else "unknown")
+            self.assertEqual(result["org_uuid"], "org-x")
+
+    CARRIED = {"verdict": "allowed", "carried": True, "weekly_used": 30.0, "resets_at": FUT,
+               "org_uuid": "org-x", "reading_age_min": 50.0}
+
+    def test_carried_reading_kept_without_a_fresh_peer(self):
+        self._write_host_cache("stale-peer", 40.0, FUT, org_uuid="org-x", observed_at=NOW - 2000)
+        result = self._remote(self.CARRIED)
+        self.assertEqual((result["verdict"], result["host"]), ("allowed", "failed-host"))
+        self.assertTrue(result["carried"])
+        self.assertFalse(os.path.exists(ug.remote_claude_path("failed-host")))  # never cached as fresh
+
+    def test_fresh_peer_beats_a_carried_reading(self):
+        self._write_host_cache("peer-host", 40.0, FUT, org_uuid="org-x", observed_at=NOW - 100)
+        self.assertEqual(self._remote(self.CARRIED)["source"], "same-org-peer:peer-host")
+
+    def test_malformed_caches_are_skipped(self):
+        week = {"used_percentage": 40.0, "resets_at": FUT}
+        good = {"_written_at": NOW - 100, "org_uuid": "org-x"}
+        bad = [[], "x", 7, {**good}, {**good, "seven_day": None}, {**good, "seven_day": []},
+               {**good, "seven_day": {"resets_at": FUT}},
+               {**good, "seven_day": {**week, "used_percentage": "n/a"}},
+               {**good, "seven_day": week, "_written_at": "garbage"},
+               {**good, "seven_day": week, "_written_at": {}}]
+        paths = [os.path.join(self.tmp, "claude-rate-limits.json"), ug.remote_claude_path("bad-peer"),
+                 ug.remote_claude_path("failed-host")]
+        os.makedirs(os.path.dirname(paths[1]))
+        os.makedirs(os.path.dirname(paths[2]))
+        unknown = {"verdict": "unknown", "reason": "locked", "org_uuid": "org-x"}
+        for body in bad:
+            with self.subTest(body=body):
+                for path in paths:
+                    with open(path, "w") as f:
+                        json.dump(body, f)
+                self.assertEqual(self._remote(unknown)["verdict"], "unknown")
+                ug._check_org_mismatch(FUT + 9 * 3600, "org-x", NOW)  # must not raise
+                self._write_host_cache("good-peer", 40.0, FUT, org_uuid="org-x", observed_at=NOW - 100)
+                self.assertEqual(self._remote(unknown)["source"], "same-org-peer:good-peer")
+                shutil.rmtree(os.path.join(self.tmp, "hosts", "good-peer"))
+
+    def test_iso_resets_at_peer_is_evaluated(self):
+        iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(FUT))
+        self._write_host_cache("peer-host", 40.0, iso, org_uuid="org-x", observed_at=NOW - 100)
+        result = self._remote({"verdict": "unknown", "reason": "locked", "org_uuid": "org-x"})
+        self.assertEqual(result["verdict"], "allowed")
+        self.assertAlmostEqual(result["resets_at"], FUT, delta=1)
+
+    def test_freshest_peer_wins(self):
+        self._write_host_cache("a-older", 10.0, FUT, org_uuid="org-x", observed_at=NOW - 600)
+        self._write_host_cache("b-newer", 40.0, FUT, org_uuid="org-x", observed_at=NOW - 60)
+        result = self._remote({"verdict": "unknown", "reason": "locked", "org_uuid": "org-x"})
+        self.assertEqual(result["source"], "same-org-peer:b-newer")
+
+    def test_gate_copied_without_its_helper_still_answers(self):
+        self._write_host_cache("peer-host", 40.0, FUT, org_uuid="org-x", observed_at=NOW - 100)
+        err = io.StringIO()
+        with mock.patch.dict(sys.modules, {"usage_gate_peers": None}), contextlib.redirect_stderr(err):
+            self.assertEqual(self._remote({"verdict": "unknown", "org_uuid": "org-x"})["verdict"], "unknown")
+            self.assertEqual(self._remote(self.CARRIED)["verdict"], "allowed")
+        self.assertIn("usage_gate_peers.py is missing", err.getvalue())
+
+
+class AccountMismatch2843(unittest.TestCase):
+    """account_mismatch flagged when resets_at differs from same-org peers (#2843)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.old_state = ug.STATE
+        ug.STATE = self.tmp
+
+    def tearDown(self):
+        ug.STATE = self.old_state
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_peer(self, host, resets_at, org_uuid="org-x", observed_at=None):
+        host_dir = os.path.join(self.tmp, "hosts", host)
+        os.makedirs(host_dir, exist_ok=True)
+        body = {"_written_at": int(observed_at if observed_at is not None else NOW),
+                "seven_day": {"used_percentage": 30.0, "resets_at": resets_at},
+                "org_uuid": org_uuid}
+        with open(os.path.join(host_dir, "claude-rate-limits.json"), "w") as f:
+            json.dump(body, f)
+
+    def test_mismatch_detected_when_resets_at_differs_from_peer(self):
+        peer_resets = FUT + 10 * 3600
+        self._write_peer("good-peer", peer_resets)
+        hint = ug._check_org_mismatch(FUT, "org-x", NOW)
+        self.assertIsNotNone(hint)
+        self.assertIn("good-peer", hint)
+
+    def test_no_mismatch_within_jitter_threshold(self):
+        peer_resets = FUT + 1800
+        self._write_peer("jitter-peer", peer_resets)
+        hint = ug._check_org_mismatch(FUT, "org-x", NOW)
+        self.assertIsNone(hint)
+
+    def test_different_org_peer_ignored(self):
+        self._write_peer("other-org", FUT + 10 * 3600, org_uuid="org-y")
+        hint = ug._check_org_mismatch(FUT, "org-x", NOW)
+        self.assertIsNone(hint)
+
+    def test_stale_peer_ignored(self):
+        self._write_peer("stale-peer", FUT + 5 * 3600, observed_at=NOW - 3 * 3600)
+        hint = ug._check_org_mismatch(FUT, "org-x", NOW)
+        self.assertIsNone(hint)
+
+    def _write_local(self, resets_at, observed_at=NOW):
+        with open(os.path.join(self.tmp, "claude-rate-limits.json"), "w") as f:
+            json.dump({"_written_at": observed_at, "org_uuid": "org-x",
+                       "seven_day": {"used_percentage": 30.0, "resets_at": resets_at}}, f)
+
+    def test_local_run_is_not_compared_with_its_own_older_reading(self):
+        os.makedirs(os.path.join(self.tmp, "hosts"))
+        self._write_local(FUT + 10 * 3600, observed_at=NOW - 3600)
+        reading = {**D(30.0), "observed_at": NOW, "org_uuid": "org-x"}
+        with mock.patch.dict(ug.READERS, {"claude": lambda: reading}), \
+                mock.patch.object(ug, "claude_switch", return_value=None), \
+                mock.patch.object(ug, "claude_combined", return_value=None), \
+                mock.patch.object(ug, "running_reserve", return_value=(0, 0.0)):
+            result = ug.run("claude", None, 95.0, now=NOW)
+        self.assertEqual(result["org_uuid"], "org-x")
+        self.assertNotIn("account_mismatch", result)
+
+    def test_publish_is_not_compared_with_its_own_older_reading(self):
+        os.makedirs(os.path.join(self.tmp, "hosts"))
+        self._write_local(FUT + 10 * 3600, observed_at=NOW - 3600)
+        reading = {**D(30.0), "observed_at": NOW, "org_uuid": "org-x"}
+        with mock.patch.object(ug, "claude_reading", return_value=reading), \
+                mock.patch.object(ug.time, "time", return_value=NOW), \
+                mock.patch.object(ug.subprocess, "run", return_value=mock.Mock(returncode=0)):
+            self.assertEqual(ug.publish(["somehost"]), 0)
+
+    def test_remote_host_is_compared_with_local_when_hosts_dir_is_missing(self):
+        self._write_local(FUT + 10 * 3600)
+        payload = {"verdict": "allowed", "weekly_used": 30.0, "resets_at": FUT,
+                   "org_uuid": "org-x", "reading_age_min": 0.5}
+        with mock.patch.object(ug, "fetch_remote_claude", return_value=(payload, None)):
+            result = ug.remote_claude_result("first-host", 100, 99, NOW, per_worker=1)
+        self.assertTrue(result.get("account_mismatch"))
+        self.assertIn("peer local", result["account_mismatch_hint"])
+
+    def test_future_or_unreadable_written_at_ignored(self):
+        os.makedirs(os.path.join(self.tmp, "hosts"))
+        for written_at in (NOW + 301, "garbage", None):
+            with self.subTest(written_at=written_at):
+                self._write_local(FUT + 10 * 3600, observed_at=written_at)
+                self.assertIsNone(ug._check_org_mismatch(FUT, "org-x", NOW))
+
+    def test_written_at_within_clock_skew_still_compared(self):
+        self._write_local(FUT + 10 * 3600, observed_at=NOW + 300)
+        self.assertIsNotNone(ug._check_org_mismatch(FUT, "org-x", NOW))
+
+    def test_no_org_uuid_suppresses_mismatch(self):
+        self._write_peer("peer", FUT + 5 * 3600)
+        hint = ug._check_org_mismatch(FUT, None, NOW)
+        self.assertIsNone(hint)
+
+    def test_publish_skips_mismatch_reading(self):
+        now_ts = time.time()
+        mismatch_reading = {"pct": 100.0, "resets_at": now_ts + 86400,
+                            "observed_at": now_ts, "account_mismatch": True}
+        with mock.patch.object(ug, "claude_reading", return_value=mismatch_reading):
+            rc = ug.publish(["somehost"])
+        self.assertEqual(rc, 4)
+
+    def test_org_uuid_included_in_peer_cache(self):
+        """save_remote_claude_reading stores org_uuid in the JSON body."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(ug, "STATE", tmp):
+                ug.save_remote_claude_reading(
+                    "peer-box", 30.0, FUT, NOW - 60, org_uuid="org-x")
+            path = os.path.join(tmp, "hosts", "peer-box", "claude-rate-limits.json")
+            with open(path) as f:
+                body = json.load(f)
+        self.assertEqual(body.get("org_uuid"), "org-x")
+
+
+class MismatchNotCached(unittest.TestCase):
+    """Mismatch readings must NOT be cached before the mismatch check (#2843)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.old_state = ug.STATE
+        ug.STATE = self.tmp
+
+    def tearDown(self):
+        ug.STATE = self.old_state
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_peer(self, host, resets_at, org_uuid="org-x"):
+        host_dir = os.path.join(self.tmp, "hosts", host)
+        os.makedirs(host_dir, exist_ok=True)
+        body = {"_written_at": int(NOW), "org_uuid": org_uuid,
+                "seven_day": {"used_percentage": 30.0, "resets_at": resets_at}}
+        with open(os.path.join(host_dir, "claude-rate-limits.json"), "w") as f:
+            json.dump(body, f)
+
+    def test_mismatched_payload_not_written_to_cache(self):
+        # peer disagrees on resets_at -> mismatch -> should NOT save to remote cache
+        self._write_peer("peer-a", FUT + 10 * 3600)
+        payload = {"verdict": "allowed", "weekly_used": 30.0,
+                   "resets_at": FUT, "org_uuid": "org-x",
+                   "reading_age_min": 0.5}
+        with mock.patch.object(ug, "fetch_remote_claude", return_value=(payload, None)):
+            result = ug.remote_claude_result("test-host", 100, 99, NOW,
+                                             per_worker=1, auto=False)
+        # result must have account_mismatch
+        self.assertTrue(result.get("account_mismatch"))
+        # the cache for test-host must NOT exist (mismatch suppressed write)
+        cache_path = os.path.join(self.tmp, "hosts", "test-host", "claude-rate-limits.json")
+        self.assertFalse(os.path.exists(cache_path))
+
+    def test_clean_payload_still_cached(self):
+        # no peer mismatch -> cache should be written
+        self._write_peer("peer-a", FUT + 60)  # within 3600s jitter
+        payload = {"verdict": "allowed", "weekly_used": 30.0,
+                   "resets_at": FUT, "org_uuid": "org-x",
+                   "reading_age_min": 0.5}
+        with mock.patch.object(ug, "fetch_remote_claude", return_value=(payload, None)):
+            result = ug.remote_claude_result("test-host2", 100, 99, NOW,
+                                             per_worker=1, auto=False)
+        self.assertFalse(result.get("account_mismatch"))
+        cache_path = os.path.join(self.tmp, "hosts", "test-host2", "claude-rate-limits.json")
+        self.assertTrue(os.path.exists(cache_path))
+
+
+class PublishMismatchGuard(unittest.TestCase):
+    """publish() must call _check_org_mismatch() to block split-brain writes (#2843)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.old_state = ug.STATE
+        ug.STATE = self.tmp
+
+    def tearDown(self):
+        ug.STATE = self.old_state
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_peer(self, host, resets_at, org_uuid="org-x"):
+        host_dir = os.path.join(self.tmp, "hosts", host)
+        os.makedirs(host_dir, exist_ok=True)
+        body = {"_written_at": int(time.time()), "org_uuid": org_uuid,
+                "seven_day": {"used_percentage": 30.0, "resets_at": resets_at}}
+        with open(os.path.join(host_dir, "claude-rate-limits.json"), "w") as f:
+            json.dump(body, f)
+
+    def _fresh_reading(self, resets_at):
+        return {"pct": 30.0, "resets_at": resets_at, "observed_at": time.time(), "org_uuid": "org-x"}
+
+    def test_publish_blocked_when_check_org_mismatch_fires(self):
+        # peer disagrees on resets_at -> _check_org_mismatch returns a hint -> publish blocked
+        fut = time.time() + 86400
+        self._write_peer("peer-b", fut + 10 * 3600)
+        reading = self._fresh_reading(fut)
+        with mock.patch.object(ug, "claude_reading", return_value=reading):
+            rc = ug.publish(["somehost"])
+        self.assertEqual(rc, 4)
+
+    def test_publish_allowed_when_no_mismatch(self):
+        # peers agree -> publish proceeds (scp will fail but rc is 1 not 4)
+        fut = time.time() + 86400
+        self._write_peer("peer-c", fut + 60)
+        reading = self._fresh_reading(fut)
+        with mock.patch.object(ug, "claude_reading", return_value=reading), \
+                mock.patch.object(ug.subprocess, "run", return_value=mock.Mock(returncode=0)):
+            rc = ug.publish(["somehost"])
+        self.assertNotEqual(rc, 4)
