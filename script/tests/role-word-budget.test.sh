@@ -118,6 +118,12 @@ for f in "$T/.claude/agents/ux-uat.md" "$W"; do
   has "$f" 'zero friction notes' "$(basename "$f") distrusts a clean PASS"
   has "$f" 'the test passed' "$(basename "$f") never defends bad UX"
 done
+# #2858: a theme or refactor approval never silently overwrites an approved screen spec.
+for f in "$T"/docs/agents/team.md "$T"/.claude/agents/{fullstack-dev,ux-uat}.md; do
+  has "$f" 'No Silent Spec Overwrite' "$(basename "$f") holds No Silent Spec Overwrite"
+  has "$f" 'superseded baseline' "$(basename "$f") deletes a superseded baseline"
+done
+has "$T/docs/agents/team.md" 'before and after screenshots' "team.md asks for before and after hero screenshots"
 has "$T/docs/agents/team.md" 'Class: mechanical' "team.md Redesign row follows the review Class line"
 has "$T/.claude/agents/qa-sdet.md" 'every fix as its own' "qa-sdet keeps the full FAIL list"
 has "$T/docs/agents/engineering-integration.md" 'even a new spec no worker could run' "merge rules keep rerun of a new spec"

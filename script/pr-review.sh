@@ -713,9 +713,18 @@ fi
 gh api "repos/$repo/pulls/$pr/files" --paginate >"$pr_files_raw" 2>/dev/null || : >"$pr_files_raw"
 names=$(review_extract_names "$pr_diff_file" "$pr_files_raw")
 
+# #2858: a visual baseline or shared design token change needs the untouched sibling baselines, specs and token
+# consumers in head/ for the Kind (7) No Silent Spec Overwrite check, so it gets a full checkout and never docs_only.
+REVIEW_VISUAL_BASELINE='stitch-baseline|^docs/MOBILE/|^docs/.*\.(png|jpe?g|webp|svg)$'
+REVIEW_DESIGN_TOKEN='Theme\.swift$|Theme\.kt$|Colors?\.kt$|[Tt]heme.*\.ts$|tokens|(^|/)globals\.css$'
+visual_baseline=0
+if [ -n "$names" ] && grep -qE "$REVIEW_VISUAL_BASELINE" <<<"$names"; then visual_baseline=1; fi
+needs_full_head=$visual_baseline
+if [ -n "$names" ] && grep -qE "$REVIEW_DESIGN_TOKEN" <<<"$names"; then needs_full_head=1; fi
+
 # Fail closed when names is empty: docs_only is 0 unless at least one changed file exists and all are docs/changelog.d.
 docs_only=0
-if [ -n "$names" ]; then
+if [ -n "$names" ] && [ "$visual_baseline" -eq 0 ]; then
   docs_only=1
   while IFS= read -r f || [ -n "$f" ]; do
     [ -z "$f" ] && continue
@@ -918,10 +927,10 @@ REVIEW_MODEL_IS_LIGHT=$is_light_tier
 review_role_pick
 
 # #2750: use fast sparse changed-file checkout for small safe diffs; fall back to full tarball on Strong, dual,
-# protected, or large diffs.
+# protected, visual baseline, design token or large diffs.
 use_sparse=0
 if [ "$REVIEW_ROLE" != reviewer_strong ] && [ "${REVIEW_MODEL_DUAL:-0}" -eq 0 ] \
-  && [ "$has_protected" -eq 0 ] && [ "$file_count" -gt 0 ] \
+  && [ "$has_protected" -eq 0 ] && [ "$needs_full_head" -eq 0 ] && [ "$file_count" -gt 0 ] \
   && [ "$diff_lines_known" -eq 1 ] && [ "$diff_lines" -lt 100 ]; then
   if [ "$file_count" -le 5 ]; then
     use_sparse=1
