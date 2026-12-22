@@ -1,0 +1,1 @@
+start-remote-worker.sh refuses (exit 2) a missing or malformed `#<issue>|<role>` title or an unknown role, with the same form rule as worker-startup.sh, and passes `--title` on as `--task-title` (#2845).
