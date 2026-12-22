@@ -541,6 +541,10 @@ class IosReleaseHostsRouting(unittest.TestCase):
             self.assertEqual(picked.get('host'), 'host-a')
             self.assertTrue(checked_a['ok'])
 
+    def test_the_ios_hosts_fallback_never_empties_browser_hosts(self):
+        picked, _, _ = self._run(self.RELEASE, {'ios_hosts': ['host-a'], 'browser_hosts': ['host-b']})
+        self.assertEqual(picked.get('host'), 'host-b')
+
     def test_no_eligible_signing_host_holds_the_start_and_names_the_list(self):
         picked, _, _ = self._run(self.RELEASE, {'ios_release_hosts': ['host-gone']})
         self.assertFalse(picked['ok'])

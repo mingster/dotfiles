@@ -965,21 +965,19 @@ def _pick_host(
     if not order:
         return {'ok': False, 'reason': 'no worker_placement order or host_caps in fleet config'}
     hosts = eligible_hosts(order, config, kind, roles)
+    browser = browser_hosts(config) if needs_browser_host(spec_path) else None
+    if browser is not None:
+        hosts = [h for h in hosts if h.lower() in browser]
+        if not hosts:
+            return {'ok': False, 'reason': 'no eligible fleet host is listed under browser_hosts'}
     if needs_ios_release(spec_path):
         release = ios_release_hosts(config)
         listed = {h.lower() for h in release} or ios_hosts(config) or set()
         signing = [h for h in hosts if h.lower() in listed]
         if release and not signing:
-            return {'ok': False, 'reason': 'no eligible fleet host is listed under ios_release_hosts: %s' % ', '.join(release)}
+            return {'ok': False, 'reason': 'no eligible fleet host is listed under %sios_release_hosts: %s' % (
+                'browser_hosts and ' if browser is not None else '', ', '.join(release))}
         hosts = signing or hosts  # the ios_hosts fallback only prefers: with none eligible, placement is as before
-    browser = browser_hosts(config) if needs_browser_host(spec_path) else None
-    if browser is not None:
-        hosts = [h for h in hosts if h.lower() in browser]
-        if not hosts:
-            reason = 'no eligible fleet host is listed under browser_hosts'
-            if needs_ios_release(spec_path) and ios_release_hosts(config):
-                reason += ' and ios_release_hosts: %s' % ', '.join(ios_release_hosts(config))
-            return {'ok': False, 'reason': reason}
     live = live_check_refusal(spec_path)
     if live:
         return {'ok': False, 'reason': live}
