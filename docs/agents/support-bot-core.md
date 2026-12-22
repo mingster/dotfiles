@@ -132,7 +132,10 @@ In every other case send the fixed reply from the script. It is the same whether
 
 Check the sender first, then the noise headers.
 
-1. Mail from Apple, Google, PayPal, PayUni, a domain or SSL provider or a payment processor always goes to a human. A subject about a dispute, a locked, disabled or restricted account, suspension, expiry, failure or security is Urgent, the rest is L1. A bulk header or spam flag never changes this.
+1. Mail from Apple, Google, PayPal, PayUni, a domain or SSL provider or a payment processor is checked first. A subject about a dispute, a locked, disabled or restricted account, suspension, expiry, failure or security is always Urgent.
+   * The rest is archived when it comes from a consumer or marketing sender (Google Play, Find Hub, Google community and Google Alerts no reply addresses, or a name ending in `marketing`, `newsletter` or `promotions`), or carries `List-Unsubscribe`, `List-ID` or `Precedence: bulk`.
+   * It stays L1 even then when the subject is about developer or console work, cloud or workspace, billing, invoices, receipts, payments, payouts, verification, review or approval, or a domain or certificate.
+   * All other mail from these senders is L1. A spam flag or `Auto-Submitted` header alone never archives it.
 2. An automatic mail about a domain or SSL certificate lapsing from a sender not on the list goes to L1, with a note to check that it is real.
 3. Archive the rest without a reply or an Item when it has `Auto-Submitted` (any value but `no`), `Precedence: bulk`, a mailer-daemon sender or the mail provider's spam flag. The adapter adds it to the weekly count.
 

@@ -54,6 +54,23 @@ URGENT_NOTICE = re.compile(
 DOMAIN_OR_SSL = re.compile(r'\b(?:ssl|tls|domain|certificate)\b|網域|憑證|ドメイン|証明書', re.I)
 LAPSE = re.compile(r'expir|renew|suspen|revo[ck]|到期|過期|續約|續期|停用|撤銷|期限|更新|失効', re.I)
 
+# Official domains also send consumer promos (#2839). These are archived unless the subject is urgent or
+# matches OPERATIONAL, which covers developer, billing and account work the owner has to see.
+CONSUMER_SENDERS = (
+    'googleplay-noreply@google.com', 'noreply-findhub@google.com',
+    'googlecommunityteam-noreply@google.com', 'googlealerts-noreply@google.com',
+)
+MARKETING_LOCAL = re.compile(r'(?:.*[-_.])?(?:marketing|newsletters?|promotions?)')
+OPERATIONAL = re.compile(
+    r'console|app store connect|developer|\bcloud\b|workspace|\bapi\b|policy'
+    r'|billing|invoice|receipt|payment|payout|settlement|refund|transaction|\borders?\b'
+    r'|verif|review|approv|reject|\b(?:ssl|tls|dns|domain|certificate)\b'
+    r'|開發人員|開發者|政策|帳單|發票|收據|付款|扣款|款項|撥款|請款|結算|對帳|退款|交易|訂單'
+    r'|驗證|認證|審查|審核|核准|網域|憑證'
+    r'|請求|領収|支払|審査|承認|認証|ドメイン|証明書',
+    re.I,
+)
+
 BUTTONS = ('Send draft', 'Edit', 'Ignore')
 LANGS = ('tw', 'en', 'jp')
 HAN = re.compile(r'[一-鿿]')
@@ -177,8 +194,9 @@ def route(level, topic, risk, auto_turns, sentiment, human_requested):
 def classify(headers, spam=False, official_domains=()):
     """Sort one inbound mail: archive (count only), L1, urgent, or customer (go on to route).
 
-    An official sender is checked first, so a bulk header never hides it. official_domains adds the
-    project's own registrar and payment gateway. A forged sender still only reaches a human, never a reply.
+    An official sender is checked first. An urgent subject is never filtered; a consumer or bulk mail with no
+    operational subject is archived. official_domains adds the project's own registrar and payment gateway.
+    A forged sender still only reaches a human, never a reply.
     """
     head = {str(k).lower(): str(v).strip() for k, v in headers.items()}
     address = parseaddr(head.get('from', ''))[1].lower()
@@ -186,7 +204,18 @@ def classify(headers, spam=False, official_domains=()):
     subject = head.get('subject', '')
     known = OFFICIAL_DOMAINS + tuple(d.lower() for d in official_domains)
     if any(domain == d or domain.endswith('.' + d) for d in known):
-        return {'action': 'urgent' if URGENT_NOTICE.search(subject) else 'L1', 'reason': 'official sender: %s' % domain}
+        promo = None
+        if address in CONSUMER_SENDERS or MARKETING_LOCAL.fullmatch(local):
+            promo = 'consumer or marketing sender'
+        elif head.get('list-unsubscribe') or head.get('list-id') or head.get('precedence', '').lower() == 'bulk':
+            promo = 'bulk mail'
+        if URGENT_NOTICE.search(subject):
+            action = 'urgent'
+        elif promo and not OPERATIONAL.search(subject):
+            return {'action': 'archive', 'reason': '%s on an official domain: %s' % (promo, domain)}
+        else:
+            action = 'L1'
+        return {'action': action, 'reason': 'official sender: %s' % domain}
 
     noise = None
     if head.get('auto-submitted', 'no').lower() != 'no':

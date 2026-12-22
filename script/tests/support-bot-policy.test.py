@@ -115,10 +115,13 @@ class Classify(unittest.TestCase):
 
     def test_official_notices_are_never_archived(self):
         noise = {'Auto-Submitted': 'auto-generated', 'Precedence': 'bulk', 'Return-Path': '<>'}
+        # Spam flags and automatic headers never archive an official sender.
+        automatic = {'Auto-Submitted': 'auto-generated', 'Return-Path': '<>'}
         for domain in ('apple.com', 'email.apple.com', 'google.com', 'accounts.google.com', 'paypal.com',
                        'payuni.com.tw', 'letsencrypt.org', 'godaddy.com', 'stripe.com'):
             sender = 'Notice <no-reply@%s>' % domain
-            self.assertEqual(self.action(sender, 'Monthly report', spam=True, **noise), 'L1', domain)
+            self.assertEqual(self.action(sender, 'Monthly report', spam=True, **automatic), 'L1', domain)
+            self.assertEqual(self.action(sender, 'Your invoice is ready', spam=True, **noise), 'L1', domain)
             self.assertEqual(self.action(sender, 'Your account is suspended', spam=True, **noise), 'urgent', domain)
         self.assertEqual(self.action('no-reply@payuni.com.tw', '交易爭議通知', **noise), 'urgent')
 
@@ -135,7 +138,51 @@ class Classify(unittest.TestCase):
     def test_project_can_add_its_own_official_sender(self):
         headers = {'Precedence': 'bulk'}
         self.assertEqual(self.action('a@gateway.example', **headers), 'archive')
-        self.assertEqual(self.action('a@gateway.example', official_domains=['gateway.example'], **headers), 'L1')
+        self.assertEqual(
+            self.action('a@gateway.example', 'Payout report', official_domains=['gateway.example'], **headers), 'L1')
+
+    def test_archives_google_play_points_welcome(self):
+        self.assertEqual(
+            self.action('Google Play <googleplay-noreply@google.com>', '歡迎使用 Google Play Points'), 'archive')
+
+    def test_archives_find_hub_opt_in(self):
+        self.assertEqual(
+            self.action('Google 的尋找中心 <noreply-findhub@google.com>', '加入 Google 尋找中心網路'), 'archive')
+
+    def test_archives_consumer_and_marketing_senders(self):
+        for sender in ('googlecommunityteam-noreply@google.com', 'googlealerts-noreply@google.com',
+                       'store-marketing@google.com', 'newsletter@paypal.com', 'promotions@email.apple.com'):
+            self.assertEqual(self.action(sender, 'News for you'), 'archive', sender)
+
+    def test_archives_bulk_promo_from_an_official_domain(self):
+        for header in ({'List-Unsubscribe': '<https://google.com/u>'}, {'List-ID': 'offers.google.com'},
+                       {'Precedence': 'bulk'}):
+            self.assertEqual(self.action('no-reply@google.com', 'Discover new features', **header), 'archive', header)
+
+    def test_operational_subject_is_kept_despite_consumer_sender_or_bulk_headers(self):
+        for subject in ('Verify your identity for Google Play Console', 'App Store Connect: your app status',
+                        'Google Cloud: monthly notice', 'Google Workspace changes', 'Your billing summary',
+                        'Invoice 1001', 'Your receipt from Apple', 'App Review result', 'Your app was approved',
+                        'Search Console: new issue', 'Your domain settings', 'SSL certificate notice',
+                        'Payout sent', 'Settlement report', '撥款通知', '您的電子發票', '商店審核結果', '身分驗證'):
+            for sender in ('googleplay-noreply@google.com', 'no-reply@stripe.com'):
+                self.assertEqual(
+                    self.action(sender, subject, **{'List-Unsubscribe': '<mailto:u@a.example>'}), 'L1', subject)
+
+    def test_urgent_notice_is_never_filtered(self):
+        headers = {'List-Unsubscribe': '<mailto:u@a.example>', 'Precedence': 'bulk'}
+        self.assertEqual(self.action('no-reply@accounts.google.com', 'Security alert', **headers), 'urgent')
+        self.assertEqual(self.action('googleplay-noreply@google.com', '您的帳號已停用', **headers), 'urgent')
+        self.assertEqual(self.action('no-reply@newebpay.com', '扣款失敗通知', **headers), 'urgent')
+
+    def test_real_official_notices_reach_the_owner(self):
+        for sender, subject in (
+                ('googleplay-developer-noreply@google.com', 'Verify your identity to keep publishing'),
+                ('no_reply@email.apple.com', 'App Store Connect: your submission is complete'),
+                ('service@ecpay.com.tw', '特店審核通知'), ('service@newebpay.com', '信用卡服務核准通知'),
+                ('receipts@stripe.com', 'Your receipt'), ('no-reply@payuni.com.tw', '撥款通知'),
+                ('noreply@cloudflare.com', 'Your domain was added')):
+            self.assertEqual(self.action(sender, subject), 'L1', sender)
 
     def test_archives_noise(self):
         self.assertEqual(self.action('a@b.example', **{'auto-submitted': 'auto-replied'}), 'archive')
