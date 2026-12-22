@@ -5,8 +5,14 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / 'lib'))
+import asdf_pin  # noqa: E402
+
+asdf_pin.pin()  # before any test sets HOME
 
 SCRIPT = Path(__file__).resolve().parents[1]
 READER = '''#!/usr/bin/env bash
