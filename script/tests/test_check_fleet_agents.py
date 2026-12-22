@@ -1,5 +1,7 @@
 """Tests for check-fleet-agents.py (#2843)."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -129,10 +131,6 @@ class StateFile(unittest.TestCase):
         self.assertAlmostEqual(loaded["host-c"]["at"], NOW)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PublishToStale(unittest.TestCase):
     def test_publishes_to_stale_same_org_peer(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -144,7 +142,6 @@ class PublishToStale(unittest.TestCase):
             }
             os.makedirs(tmp, exist_ok=True)
             with open(os.path.join(tmp, "claude-rate-limits.json"), "w") as f:
-                import json
                 json.dump(local_body, f)
             # write a stale peer cache (same org)
             peer_dir = os.path.join(tmp, "hosts", "stale-peer")
@@ -156,11 +153,7 @@ class PublishToStale(unittest.TestCase):
             }
             with open(os.path.join(peer_dir, "claude-rate-limits.json"), "w") as f:
                 json.dump(peer_body, f)
-            published = []
-            def fake_run(cmd, **kwargs):
-                published.append(cmd)
-                return type("R", (), {"stdout": "", "returncode": 0})()
-            with mock.patch.object(cfa, "_run", wraps=lambda cmd, timeout=20: ("", 0)):
+            with mock.patch.object(cfa, "_run", return_value=("", 0)):
                 result = cfa.publish_to_stale(tmp, NOW)
             self.assertIn("stale-peer", result)
 
@@ -199,7 +192,6 @@ class PublishToStale(unittest.TestCase):
                 "seven_day": {"used_percentage": 30.0, "resets_at": NOW + 86400},
             }
             with open(os.path.join(tmp, "claude-rate-limits.json"), "w") as f:
-                import json
                 json.dump(local_body, f)
             peer_dir = os.path.join(tmp, "hosts", "fresh-peer")
             os.makedirs(peer_dir, exist_ok=True)
@@ -221,7 +213,6 @@ class PublishToStale(unittest.TestCase):
                 "seven_day": {"used_percentage": 30.0, "resets_at": NOW + 86400},
             }
             with open(os.path.join(tmp, "claude-rate-limits.json"), "w") as f:
-                import json
                 json.dump(local_body, f)
             peer_dir = os.path.join(tmp, "hosts", "other-org-peer")
             os.makedirs(peer_dir, exist_ok=True)
@@ -234,6 +225,56 @@ class PublishToStale(unittest.TestCase):
                 json.dump(peer_body, f)
             result = cfa.publish_to_stale(tmp, NOW)
             self.assertEqual(result, [])
+
+    def _state(self, tmp, local=None, **peers):
+        """Write the local cache and one cache per peer; a body that is not a dict is written as it is."""
+        week = {"used_percentage": 30.0, "resets_at": NOW + 86400}
+        base = {"_written_at": NOW, "org_uuid": "org-x", "seven_day": week}
+        for path, body in [("", local or {})] + [("hosts/" + p, b) for p, b in peers.items()]:
+            os.makedirs(os.path.join(tmp, path), exist_ok=True)
+            with open(os.path.join(tmp, path, "claude-rate-limits.json"), "w") as f:
+                json.dump({**base, **body} if isinstance(body, dict) else body, f)
+
+    def _published(self, tmp, **kwargs):
+        with mock.patch.object(cfa, "_run", return_value=("", 0)) as run:
+            return cfa.publish_to_stale(tmp, NOW, **kwargs), run
+
+    def test_target_hosts_limits_the_publish_and_passes_the_state_dir(self):
+        stale = {"_written_at": NOW - 1200}
+        with tempfile.TemporaryDirectory() as tmp:
+            self._state(tmp, mini1=stale, mini2=stale)
+            published, run = self._published(tmp, target_hosts=["Mini1"])
+        self.assertEqual(published, ["Mini1"])
+        self.assertEqual(run.call_args.args[0][-3:], ["publish", "--host", "Mini1"])
+        self.assertEqual(run.call_args.kwargs["env"]["USAGE_GATE_STATE"], tmp)
+        self.assertEqual(run.call_count, 1)
+
+    def test_malformed_caches_do_not_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._state(tmp, list_peer=[1], text_peer="x", garbage_peer={"_written_at": "garbage"},
+                        none_peer={"_written_at": None}, future_peer={"_written_at": NOW + 9999})
+            self.assertEqual(sorted(self._published(tmp)[0]), ["future_peer", "garbage_peer", "none_peer"])
+            for local in ([1], "x", {"_written_at": "garbage"}, {"_written_at": {}},
+                          {"_written_at": NOW + 9999}, {"_written_at": NOW - 1200}):
+                with self.subTest(local=local):
+                    self._state(tmp, local=local)
+                    self.assertEqual(self._published(tmp)[0], [])
+
+    def test_single_host_mode_publishes_to_that_host_only(self):
+        """fleet-watch always calls with --host, so this is the only automatic publish."""
+        healthy = {"host": "mini1", "at": NOW, "claude": {"verdict": "allowed"}, "agy_usable": True, "alerts": []}
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_config(tmp, ["mini1", "mini2"])
+            stale = {"_written_at": NOW - 1200}
+            self._state(tmp, mini1=stale, mini2=stale)
+            out = io.StringIO()
+            with mock.patch.object(cfa, "probe_host", return_value=healthy), \
+                    mock.patch.object(cfa.time, "time", return_value=NOW), \
+                    mock.patch.object(cfa, "_run", return_value=("", 0)), \
+                    contextlib.redirect_stdout(out):
+                rc = cfa.main(["--host", "mini1", "--state", tmp, "--fleet-config", cfg, "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out.getvalue())["published_to"], ["mini1"])
 
 
 class FleetConfigPathDiscovery(unittest.TestCase):
@@ -260,3 +301,7 @@ class FleetConfigPathDiscovery(unittest.TestCase):
                                  clear=False):
                 result = cfa._fleet_config_path()
         self.assertEqual(result, cfg)
+
+
+if __name__ == "__main__":
+    unittest.main()

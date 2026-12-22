@@ -81,10 +81,10 @@ def _write_state(state_dir, state):
         pass
 
 
-def _run(cmd, timeout=20):
+def _run(cmd, timeout=20, env=None):
     """Run a command, return (stdout, returncode). Never raises."""
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
         return r.stdout, r.returncode
     except (OSError, subprocess.SubprocessError):
         return "", -1
@@ -156,48 +156,45 @@ def _claude_json_org():
         return None
 
 
-def publish_to_stale(state_dir, now):
-    """Publish this host's reading to same-org peers that are stale.
-    Calls usage-gate.py publish --host <stale-host> for each."""
-    hosts_dir = os.path.join(state_dir, "hosts")
-    if not os.path.isdir(hosts_dir):
-        return []
-    local_raw_path = os.path.join(state_dir, "claude-rate-limits.json")
+def _read_cache(path):
+    """A claude-rate-limits.json cache as a dict, or {} when missing, unreadable or not an object."""
     try:
-        with open(local_raw_path) as f:
-            local_raw = json.load(f)
+        with open(path) as f:
+            raw = json.load(f)
     except (OSError, ValueError):
-        return []
-    local_org = local_raw.get("org_uuid") or _claude_json_org()  # statusline.sh writes no org_uuid
-    local_obs = local_raw.get("_written_at")
-    if not local_org or not local_obs:
-        return []
-    # local reading must be fresh (< 15 min)
-    if now - float(local_obs) > 15 * 60:
-        return []
-    published = []
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _is_recent(raw, now):
+    """True when the cache was written under 15 minutes ago (up to 5 minutes ahead counts as clock skew)."""
     try:
-        peers = os.listdir(hosts_dir)
+        return -300 <= now - float(raw.get("_written_at")) < 15 * 60
+    except (TypeError, ValueError):
+        return False
+
+
+def publish_to_stale(state_dir, now, target_hosts=None):
+    """Publish this host's reading to same-org peers that are stale, only those in target_hosts when given.
+    Calls usage-gate.py publish --host <stale-host> for each."""
+    local_raw = _read_cache(os.path.join(state_dir, "claude-rate-limits.json"))
+    local_org = local_raw.get("org_uuid") or _claude_json_org()  # statusline.sh writes no org_uuid
+    if not local_org or not _is_recent(local_raw, now):
+        return []
+    hosts_dir = os.path.join(state_dir, "hosts")
+    try:
+        peers = sorted(os.listdir(hosts_dir))
     except OSError:
         return []
+    if target_hosts is not None:  # cache folders are lower case; keep the name the caller gave
+        peers = [host for host in target_hosts if host.lower() in peers]
+    published = []
     for peer in peers:
-        peer_path = os.path.join(hosts_dir, peer, "claude-rate-limits.json")
-        try:
-            with open(peer_path) as f:
-                peer_raw = json.load(f)
-        except (OSError, ValueError):
+        peer_raw = _read_cache(os.path.join(hosts_dir, peer.lower(), "claude-rate-limits.json"))
+        if peer_raw.get("org_uuid") != local_org or peer_raw.get("account_mismatch") or _is_recent(peer_raw, now):
             continue
-        if peer_raw.get("org_uuid") != local_org:
-            continue
-        if peer_raw.get("account_mismatch"):
-            continue
-        obs = peer_raw.get("_written_at")
-        if obs is not None and now - float(obs) < 15 * 60:
-            continue  # already fresh
-        stdout, rc = _run(
-            [sys.executable, USAGE_GATE, "publish", "--host", peer],
-            timeout=35,
-        )
+        _, rc = _run([sys.executable, USAGE_GATE, "publish", "--host", peer], timeout=35,
+                     env={**os.environ, "USAGE_GATE_STATE": state_dir})
         if rc == 0:
             published.append(peer)
     return published
@@ -252,9 +249,9 @@ def main(argv=None):
         hosts_map, config_path, state_dir, state, now, force=force)
     _write_state(state_dir, state)
 
-    # skip publish_to_stale in single-host mode; it iterates all stale peers
-    # and would blow the fleet-watch per-host timeout
-    published = [] if a.host else publish_to_stale(state_dir, now)
+    # single-host mode publishes to that host only: the probe (25s) and one publish (35s)
+    # stay inside the 90s fleet-watch gives a host
+    published = publish_to_stale(state_dir, now, target_hosts=[a.host] if a.host else None)
 
     if a.json:
         print(json.dumps({

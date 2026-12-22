@@ -1,5 +1,7 @@
 """Tests for claude_health_probe_notices in fleet-watch.py (#2843)."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -112,6 +114,35 @@ class ClaudeHealthProbeNotices(unittest.TestCase):
         cache = state.get("claude_health_probe", {})
         self.assertIn("host-a", cache)
         self.assertEqual(cache["host-a"].get("at"), NOW)
+
+    def _pass(self, config, state, now, stdout, stderr=''):
+        """One pass; returns (host probed, notices, stderr text)."""
+        err = io.StringIO()
+        with mock.patch.object(fw, '_CHECK_FLEET_AGENTS', self._fake_cfa()), \
+                mock.patch.object(fw.subprocess, 'run',
+                                  return_value=mock.Mock(stdout=stdout, stderr=stderr)) as run, \
+                contextlib.redirect_stderr(err):
+            notices = fw.claude_health_probe_notices(config, state, now)
+        cmd = run.call_args.args[0]
+        return cmd[cmd.index('--host') + 1], notices, err.getvalue()
+
+    def test_crash_is_logged_and_keeps_the_probe_due(self):
+        for stdout in ('', 'not json', '[]'):
+            with self.subTest(stdout=stdout):
+                state = {'claude_health_probe': {'host-a': {'at': NOW - 7200, 'emitted': {'x': 1}}}}
+                _host, notices, err = self._pass(self._config(['host-a']), state, NOW, stdout,
+                                                 'Traceback\nValueError: boom\n')
+                self.assertEqual(notices, [])
+                self.assertIn('ValueError: boom', err)
+                entry = state['claude_health_probe']['host-a']
+                self.assertEqual((entry['at'], entry['emitted']), (NOW - 7200, {'x': 1}))
+
+    def test_a_crashing_host_does_not_starve_the_others(self):
+        config, state = self._config(['host-a', 'host-b']), {}
+        probed = [self._pass(config, state, NOW + i * 300, '', 'boom')[0] for i in range(4)]
+        self.assertEqual(probed, ['host-a', 'host-b', 'host-a', 'host-b'])
+        self._pass(config, state, NOW + 1200, json.dumps(_probe_payload('host-a')))
+        self.assertEqual(state['claude_health_probe']['host-a'], {'at': NOW + 1200, 'emitted': {}})
 
 
 if __name__ == "__main__":

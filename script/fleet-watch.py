@@ -4490,7 +4490,8 @@ _ALERT_COOLDOWN = 6 * 3600  # re-emit each alert at most once per 6h per host
 def claude_health_probe_notices(config, state, now):
     """Probe one host_caps host per pass with check-fleet-agents.py, at most every 30 minutes (#2843).
 
-    Calls the sibling script with --host <host> --json for the host probed longest ago.
+    Calls the sibling script with --host <host> --json for the host probed longest ago. A crash of the script
+    is logged and leaves the host due, behind the due hosts that did not crash.
     Returns coordinator notices for account_mismatch, claude_unknown and claude_check_failed.
     Deduplicates each alert type per host with a 6h cooldown; never emits agy_unavailable
     (agy_probe_notices handles that with its own 6h dedup)."""
@@ -4503,22 +4504,30 @@ def claude_health_probe_notices(config, state, now):
         last = cache.get(host) if isinstance(cache.get(host), dict) else {}
         at = last.get('at') if isinstance(last.get('at'), (int, float)) else None
         if at is None or now - at >= CLAUDE_HEALTH_PROBE_EVERY:
-            due.append((at if at is not None else float('-inf'), host))
+            due.append((last.get('crashed_at') or 0, at if at is not None else float('-inf'), host))
     if not due:
         return []
-    _at, host = sorted(due)[0]
-    # mark host probed now so a timeout or failure does not stall the next pass
+    host = sorted(due)[0][-1]
+    # mark host probed now so a timeout does not stall the next pass
     last_entry = cache.get(host) if isinstance(cache.get(host), dict) else {}
-    cache[host] = {**last_entry, 'at': now}
+    cache[host] = {**{k: v for k, v in last_entry.items() if k != 'crashed_at'}, 'at': now}
     cmd = [sys.executable, str(_CHECK_FLEET_AGENTS), '--host', host, '--json']
     if cfg_path:
         cmd += ['--fleet-config', cfg_path]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
-        payload = json.loads(result.stdout) if result.stdout else {}
     except Exception as error:
         print('fleet-watch: claude health probe on %s skipped: %s' % (host, type(error).__name__),
               file=sys.stderr)
+        return []
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):  # a crash prints no result
+        print('fleet-watch: claude health probe on %s crashed: %s'
+              % (host, ((result.stderr or '').strip().splitlines() or ['no output'])[-1][:200]), file=sys.stderr)
+        cache[host] = {**last_entry, 'crashed_at': now}
         return []
     emitted = last_entry.get('emitted') if isinstance(last_entry.get('emitted'), dict) else {}
     alerts = []
