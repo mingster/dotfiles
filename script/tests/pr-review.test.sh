@@ -108,6 +108,9 @@ case "$1" in
         *--jq*) echo "${FAKE_COMPARE_STATUS:-ahead}" ;;
         *) printf 'diff --git a/web/src/a.ts b/web/src/a.ts\nINCR-DIFF-MARK\n' ;;
       esac
+    elif [[ "$*" == *"/pulls/"*"/files"* && -f "$FAKE/files-json" ]]; then
+      # #2858: line counts make the diff size known, so a small PR can take the sparse checkout.
+      cat "$FAKE/files-json"
     elif [[ "$*" == *"/pulls/"*"/files"* ]]; then
       {
         [ -f "$FAKE/files" ] && cat "$FAKE/files"
@@ -1043,6 +1046,33 @@ printf '%s\n%s\n' docs/a.md web/src/a.ts > "$tmp/files"
 printf 'Review: PASS\n.\n' > "$tmp/answer"
 run
 [ -e "$tmp/claude-args" ] || fail "mixed docs and code calls the agent"
+
+# #2858: a design token or visual baseline PR gets a full head/ checkout, and a baseline image is never docs_only.
+used_sparse() { grep -q '/contents/.*?ref=' "$tmp/calls" && ! grep -q '/tarball/' "$tmp/calls"; }
+one_file() { # <path>: a small 1-file PR whose diff size is known
+  echo "$1" > "$tmp/files"
+  jq -nc --arg f "$1" '[{filename: $f, additions: 2, deletions: 1}]' > "$tmp/files-json"
+  issue_comments_set
+}
+printf 'Review: PASS\n.\n' > "$tmp/answer"
+one_file ios/StoreAdmin/Resources/Theme.swift
+run
+used_sparse && fail "a 1-file design token PR must use the full head checkout"
+grep -q '/tarball/' "$tmp/calls" || fail "a 1-file design token PR fetches the tarball"
+one_file docs/MOBILE/stitch-baseline/orders-kds.png
+run
+[ -e "$tmp/claude-args" ] || fail "a visual baseline image PR is not docs_only and gets an agent review"
+grep -q 'model=none' "$tmp/posted" && fail "a visual baseline image PR never posts the model=none docs PASS"
+used_sparse && fail "a 1-file visual baseline PR must use the full head checkout"
+grep -q '/tarball/' "$tmp/calls" || fail "a 1-file visual baseline PR fetches the tarball"
+one_file web/src/a.ts
+run
+used_sparse || fail "an ordinary 1-file code PR keeps the sparse checkout"
+one_file docs/a.md
+run
+[ ! -e "$tmp/claude-args" ] || fail "an ordinary 1-file docs PR stays docs_only"
+grep -q 'model=none' "$tmp/posted" || fail "an ordinary 1-file docs PR posts the model=none docs PASS"
+rm -f "$tmp/files-json"
 
 # Rename into docs: PR files API `previous_filename` is required (`gh pr diff --name-only` is new path only)
 issue_comments_set
