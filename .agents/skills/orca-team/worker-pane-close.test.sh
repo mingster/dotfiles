@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for worker-pane-close.sh and the state file worker-panes.sh writes, with a fake orca (no live Orca needed).
+# Tests for worker-pane-close.sh and the legacy pane records in its state dir, with a fake orca (no live Orca needed).
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 cat > "$tmp/orca" <<'FAKE'
@@ -164,10 +164,6 @@ else:
     print(json.dumps(payload))
 LIST
     ;;
-  "terminal split"*) if [ -f "$FAKE_DIR/split.json" ]; then
-    cp "$FAKE_DIR/split-after.json" "$FAKE_DIR/terminals.json"
-    cat "$FAKE_DIR/split.json"; exit 0
-    fi; echo '{"result":{"terminal":{"handle":"term_new"}}}' ;;
   *) exit 1 ;;
 esac
 FAKE
@@ -191,24 +187,29 @@ sys.exit(0 if all(t["handle"]!=sys.argv[2] for t in terms) else 1)
 TP
 }
 
-"$here/worker-panes.sh" run_x term_coordinator dnew >/dev/null 2>&1
-check "worker-panes records the pane handle" "$([ "$(cat "$tmp/state/dnew" 2>/dev/null)" = term_new ]; echo $?)"
-rm "$tmp/state/dnew"
+# Negative paths: no state dir, an empty record and a record naming the caller never error and never close the caller.
+nostate="$tmp/no-such-state"
+ORCA_PANE_STATE_DIR="$nostate" "$here/worker-pane-close.sh" >/dev/null 2>&1; rc=$?
+check "sweep with no state dir exits 0" "$([ "$rc" = 0 ]; echo $?)"
+echo completed > "$tmp/status.dnone"
+ORCA_PANE_STATE_DIR="$nostate" "$here/worker-pane-close.sh" dnone >/dev/null 2>&1; rc=$?
+check "close by id with no state dir exits 0" "$([ "$rc" = 0 ]; echo $?)"
+echo '{"result":{"terminals":[{"handle":"term_coordinator"}]}}' > "$tmp/terminals.json"
+: > "$tmp/state/dempty"; echo term_coordinator > "$tmp/state/dself"
+echo completed > "$tmp/status.dempty"; echo completed > "$tmp/status.dself"
+: > "$tmp/closes.log"
+"$here/worker-pane-close.sh" dempty dself >/dev/null 2>&1; rc=$?
+check "empty and self records exit 0" "$([ "$rc" = 0 ]; echo $?)"
+check "a record naming the caller never closes it" "$(! grep -qx term_coordinator "$tmp/closes.log" && ! term_absent term_coordinator; echo $?)"
+rm -f "$tmp/state/dempty" "$tmp/state/dself" "$tmp/status.dempty" "$tmp/status.dself" "$tmp/status.dnone" "$tmp/terminals.json" "$tmp/closes.log"
 
+# A legacy pane record left by the retired worker-panes.sh is still closed.
 # The anchor is a separate main checkout shell, not the caller of cleanup.
 cat > "$tmp/terminals.json" <<JSON
 {"result":{"terminals":[{"handle":"term_anchor","title":"elon","tabId":"t1","worktreePath":"$tmp/main"},
  {"handle":"term_worker","tabId":"t2","worktreePath":"$tmp/linked"},
- {"handle":"term_setup","tabId":"t2","worktreePath":"$tmp/linked"}]}}
-JSON
-python3 - "$tmp/terminals.json" "$tmp/split-after.json" <<'SPLIT'
-import json,sys
-r=json.load(open(sys.argv[1]))
-r["result"]["terminals"].append({"handle":"term_pane","tabId":"t1"})
-json.dump(r,open(sys.argv[2],"w"))
-SPLIT
-cat > "$tmp/split.json" <<'JSON'
-{"result":{"parent":{"handle":"term_anchor"},"terminal":{"handle":"term_pane"}}}
+ {"handle":"term_setup","tabId":"t2","worktreePath":"$tmp/linked"},
+ {"handle":"term_pane","tabId":"t1"}]}}
 JSON
 cat > "$tmp/show.anchor_case" <<JSON
 {"result":{"dispatch":{"status":"released","assigneeHandle":"term_worker"},"worker":{
@@ -216,7 +217,7 @@ cat > "$tmp/show.anchor_case" <<JSON
  {"kind":"worktree","action":"reused","id":"wt1::$tmp/linked"},
  {"kind":"terminal","action":"created","id":"term_setup"}]}}}
 JSON
-"$here/worker-panes.sh" run_x term_anchor anchor_case >/dev/null 2>&1
+echo term_pane > "$tmp/state/anchor_case"
 "$here/worker-pane-close.sh" anchor_case >/dev/null
 check "split parent anchor survives cleanup from another terminal" "$(python3 - "$tmp/terminals.json" <<'ANCHOR'
 import json,sys
@@ -226,7 +227,7 @@ ANCHOR
 echo $?
 )"
 check "split cleanup clears worker terminals via native release only" "$(no_generic_close && term_absent term_pane && term_absent term_worker && term_absent term_setup && grep -q 'worker-release --dispatch anchor_case' "$tmp/rpc.log"; echo $?)"
-rm -f "$tmp/split.json" "$tmp/split-after.json" "$tmp/show.anchor_case" "$tmp/terminals.json" "$tmp/closes.log" "$tmp/state/anchor_case"
+rm -f "$tmp/show.anchor_case" "$tmp/terminals.json" "$tmp/closes.log" "$tmp/state/anchor_case"
 
 echo completed > "$tmp/status.d1"
 echo term_a > "$tmp/state/d1"; echo term_b > "$tmp/state/d2"

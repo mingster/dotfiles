@@ -17,7 +17,7 @@ if grep -rqs 'hand edit' "$2/.agents/skills"; then echo "drift: $2/.agents/skill
 EOS
   printf -- '---\nname: elon\ndescription: Elon protocol.\n---\n\nThe Tech Lead pushes and merges.\n' > "$D/templates/agent-team/.agents/skills/elon/SKILL.md"
   printf -- '---\nname: orca-team\ndescription: Orca workers.\n---\n' > "$D/.agents/skills/orca-team/SKILL.md"
-  for h in worker-panes.sh worker-pane.sh worker-pane-close.sh worker-pane-retry.sh worker-watch.sh role-colors.tsv; do
+  for h in worker-pane-close.sh worker-pane-retry.sh worker-watch.sh role-colors.tsv; do
     touch "$D/.agents/skills/orca-team/$h"
   done
   printf '{"version": 3, "skills": {"orca-cli": {"source": "stablyai/orca"}}}\n' > "$D/.agents/.skill-lock.json"
@@ -160,8 +160,8 @@ check "official orchestration may be tracked" 0 'team-audit: clean'
 setup; printf '{"version": 3, "skills": {"orca-team": {"source": "stablyai/orca"}}}\n' > "$D/.agents/.skill-lock.json"
 check "lock tracking our orca-team" 1 'FINDING skills: .*tracks orca-team'
 
-setup; rm "$D/.agents/skills/orca-team/worker-panes.sh"
-check "missing orca-team helper" 1 'FINDING skills: missing .*worker-panes.sh'
+setup; rm "$D/.agents/skills/orca-team/worker-watch.sh"
+check "missing orca-team helper" 1 'FINDING skills: missing .*worker-watch.sh'
 
 setup; rm "$D/.agents/skills/orca-team/worker-pane-retry.sh"
 check "missing pane retry helper" 1 'FINDING skills: missing .*worker-pane-retry.sh'
