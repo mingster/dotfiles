@@ -1065,6 +1065,9 @@ run
 grep -q 'model=none' "$tmp/posted" && fail "a visual baseline image PR never posts the model=none docs PASS"
 used_sparse && fail "a 1-file visual baseline PR must use the full head checkout"
 grep -q '/tarball/' "$tmp/calls" || fail "a 1-file visual baseline PR fetches the tarball"
+one_file docs/MOBILE/orders-kds.md
+run
+[ -e "$tmp/claude-args" ] || fail "a docs/MOBILE spec PR is not docs_only and gets an agent review"
 one_file web/src/a.ts
 run
 used_sparse || fail "an ordinary 1-file code PR keeps the sparse checkout"
