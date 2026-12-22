@@ -278,6 +278,7 @@ for phrase in 'data loss or corruption' 'a security or permission hole' 'a main 
   "'Class: mechanical'" "'Class: repeat'" "'Class: design'" 'When unsure, design.' \
   "'Class: lazy-test'" 'unit test of a pure helper' 'mocks away the screen' 'empty or invalid state' \
   'collapses distinct failure causes' 'except blocker kind (6)' \
+  'friction alone is never a FAIL' \
   'When unsure whether data or money can be lost, FAIL.' 'A note must never hide a blocker.'; do
   grep -Fq -- "$phrase" "$tmp/claude-args" || fail "prompt names: $phrase"
 done

@@ -2,23 +2,22 @@
 
 Read this before adding or changing lint rules, biome config, or eslint config in a web project bootstrapped with agent-team.sh, and before opening or verifying a PR that changes an interactive control or a validation error on any platform.
 
-## Real UI proof (owner 2026-12-22)
+## Owner mindset and four questions (owner 2026-12-22)
 
-A PR that adds or changes an interactive control (button, form, dialog, sheet, picker) proves it on the real rendered UI with XCUITest, Playwright or a Simulator tap. A unit test of a pure helper never counts, and neither does a test that mocks away the screen. Put this list in the PR body under `## Self-check`:
+Your job is not to make tests green or tick boxes. Prove the owner will NOT hit an obvious bug in the first 30 seconds on a real phone or iPad. Assume your first version has a glaring flaw a 5 second user would hit, and hunt it down before the PR opens.
 
-- [ ] `Buttons tapped:` each button or control by its exact label, the screen it is on, and the test or walk that tapped it.
-- [ ] `Empty or invalid tap:` what the user saw after tapping submit with empty or invalid input. "Nothing happened" is a defect. When the control is disabled, show the visible reason.
-- [ ] `Screenshots:` before and after each tap, attached to or committed under the PR.
-- [ ] `Front door:` for a sign-in change or a walk, the lane that started signed out and used the real sign-in screen. Stubs and pre-seeded tokens do not count for this lane. Otherwise `n/a` with a reason.
+Before you finish a UI change, a validation change or a walk, answer these honestly in plain words:
 
-## No Lying Errors (owner 2026-12-22)
+1. **Q1 Real user from zero:** did I do what a real user does, with no stubs, no shortcuts and no pure helper substitutes?
+2. **Q2 Honest reaction:** when I do the wrong thing (empty, invalid, conflicting), does the app visibly react AND tell the truth against what is on screen?
+3. **Q3 Annoyance:** does anything feel annoying, slow, flickering or broken in the background, even if nothing crashed?
+4. **Q4 Owner's 5 seconds:** if the owner opens this tomorrow, what is the FIRST thing that would piss them off?
 
-- Each distinct failure cause has its own message that names the factual cause. Example: staff scheduled at another facility must not read as "outside business hours".
-- Never stand in for a cause with a fake value, such as returning all closed hours for a facility mismatch.
-- Each cause has a negative-path test that triggers it and checks its message.
-- A sign-in failure may stay generic where naming the cause would reveal whether an account exists. Say so in the PR body.
+A builder answers under `## Self-check` with evidence: the exact buttons tapped on the real rendered UI (XCUITest, Playwright or Simulator), what an empty or invalid tap showed, and screenshots. For a validation change with no UI, answer Q2.
 
-`script/pr-review.sh` rejects a PR that breaks either gate with `Review: FAIL` and `Class: lazy-test`. That class follows the same path as `design`: the builder stops and reports, and a second such FAIL makes Redesign due.
+**No Lying Errors:** each failure cause has its own factual message and a negative-path test. Never a generic catch-all or a fake value, such as all closed hours for a facility mismatch. A sign-in error may stay generic where the cause would reveal whether an account exists.
+
+`script/pr-review.sh` rejects helper-only or mocked-out UI proof, and lying errors, with `Review: FAIL` and `Class: lazy-test`. The builder then stops and reports, as for `design`.
 
 ## Pre-PR check script
 
