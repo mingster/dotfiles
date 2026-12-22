@@ -875,7 +875,7 @@ def renew_claude_token():
 
 def publish(hosts):
     """Copy the Claude reading, numbers only, to hosts that share the same org. Never publishes a
-    mismatch-flagged reading or one with no org_uuid (a split-brain host must not spread wrong numbers)."""
+    mismatch-flagged reading (a split-brain host must not spread wrong numbers); an unknown org still publishes."""
     try:
         reading = fresh(claude_reading(), time.time())
         if not reading:
@@ -888,7 +888,7 @@ def publish(hosts):
         print("publish: no fresh reading", file=sys.stderr)
         return 4
     org_uuid = reading.get("org_uuid") or read_claude_json().get("org_uuid")
-    mismatch = _check_org_mismatch(reading.get("resets_at"), org_uuid, time.time())
+    mismatch = _check_org_mismatch(reading.get("resets_at"), org_uuid, time.time(), exclude_local=True)
     if mismatch or reading.get("account_mismatch"):
         print(f"publish: skipped, account mismatch: {mismatch or 'flagged on reading'}",
               file=sys.stderr)
@@ -1336,21 +1336,20 @@ def find_same_org_peer_reading(failed_host, now):
     return candidates[0]
 
 
-def _check_org_mismatch(resets_at, org_uuid, now, exclude_host=None):
-    """Return a hint when a same-org peer disagrees on resets_at by >3600s (both future), else None."""
+def _check_org_mismatch(resets_at, org_uuid, now, exclude_host=None, exclude_local=False):
+    """Return a hint when a same-org peer disagrees on resets_at by >3600s (both future), else None.
+    exclude_local: the reading is this host's own, so its older local cache is not a peer."""
     if not org_uuid or not resets_at:
         return None
     target_resets = epoch(resets_at)
     if not target_resets or target_resets <= now:
         return None
     hosts_dir = os.path.join(STATE, "hosts")
-    if not os.path.isdir(hosts_dir):
-        return None
     try:
         peers = os.listdir(hosts_dir)
     except OSError:
-        return None
-    local_raw = _host_cache_raw(STATE + "/claude-rate-limits.json")
+        peers = []  # no remote host cached yet
+    local_raw = None if exclude_local else _host_cache_raw(STATE + "/claude-rate-limits.json")
     local_org = (local_raw or {}).get("org_uuid") or read_claude_json().get("org_uuid")
     to_check = [(os.path.join(hosts_dir, p, "claude-rate-limits.json"), p, None) for p in peers
                 if not (exclude_host and p.lower() == exclude_host.lower())]
@@ -1362,8 +1361,8 @@ def _check_org_mismatch(resets_at, org_uuid, now, exclude_host=None):
             continue
         if (org_override or raw.get("org_uuid")) != org_uuid:
             continue
-        obs = raw.get("_written_at")
-        if obs is None or now - float(obs) > 2 * 3600:
+        obs = epoch(raw.get("_written_at"))
+        if obs is None or not (-300 <= now - obs <= 2 * 3600):
             continue
         pr = epoch((raw.get("seven_day") or {}).get("resets_at"))
         if pr and pr > now and abs(pr - target_resets) > 3600:
@@ -1606,7 +1605,7 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
         org_uuid = reading.get("org_uuid") or read_claude_json().get("org_uuid")
         if org_uuid:
             result["org_uuid"] = org_uuid
-        mismatch_hint = _check_org_mismatch(result.get("resets_at"), result.get("org_uuid"), now)
+        mismatch_hint = _check_org_mismatch(result.get("resets_at"), result.get("org_uuid"), now, exclude_local=True)
         if mismatch_hint:
             result["account_mismatch"] = True
             result["account_mismatch_hint"] = mismatch_hint

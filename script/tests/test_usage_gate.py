@@ -1875,6 +1875,12 @@ class RealReadingPolicy(unittest.TestCase):
 
 class Publish(unittest.TestCase):
     def setUp(self):
+        tmp = tempfile.TemporaryDirectory()  # this host's real readings and account never leak in
+        self.addCleanup(tmp.cleanup)
+        for name in ("STATE", "HOME"):
+            patcher = mock.patch.object(ug, name, tmp.name)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.reading = {"pct": 42.0, "resets_at": FUT, "observed_at": NOW}
         self.sent = []
 
@@ -4476,6 +4482,52 @@ class AccountMismatch2843(unittest.TestCase):
         self._write_peer("stale-peer", FUT + 5 * 3600, observed_at=NOW - 3 * 3600)
         hint = ug._check_org_mismatch(FUT, "org-x", NOW)
         self.assertIsNone(hint)
+
+    def _write_local(self, resets_at, observed_at=NOW):
+        with open(os.path.join(self.tmp, "claude-rate-limits.json"), "w") as f:
+            json.dump({"_written_at": observed_at, "org_uuid": "org-x",
+                       "seven_day": {"used_percentage": 30.0, "resets_at": resets_at}}, f)
+
+    def test_local_run_is_not_compared_with_its_own_older_reading(self):
+        os.makedirs(os.path.join(self.tmp, "hosts"))
+        self._write_local(FUT + 10 * 3600, observed_at=NOW - 3600)
+        reading = {**D(30.0), "observed_at": NOW, "org_uuid": "org-x"}
+        with mock.patch.dict(ug.READERS, {"claude": lambda: reading}), \
+                mock.patch.object(ug, "claude_switch", return_value=None), \
+                mock.patch.object(ug, "claude_combined", return_value=None), \
+                mock.patch.object(ug, "running_reserve", return_value=(0, 0.0)):
+            result = ug.run("claude", None, 95.0, now=NOW)
+        self.assertEqual(result["org_uuid"], "org-x")
+        self.assertNotIn("account_mismatch", result)
+
+    def test_publish_is_not_compared_with_its_own_older_reading(self):
+        os.makedirs(os.path.join(self.tmp, "hosts"))
+        self._write_local(FUT + 10 * 3600, observed_at=NOW - 3600)
+        reading = {**D(30.0), "observed_at": NOW, "org_uuid": "org-x"}
+        with mock.patch.object(ug, "claude_reading", return_value=reading), \
+                mock.patch.object(ug.time, "time", return_value=NOW), \
+                mock.patch.object(ug.subprocess, "run", return_value=mock.Mock(returncode=0)):
+            self.assertEqual(ug.publish(["somehost"]), 0)
+
+    def test_remote_host_is_compared_with_local_when_hosts_dir_is_missing(self):
+        self._write_local(FUT + 10 * 3600)
+        payload = {"verdict": "allowed", "weekly_used": 30.0, "resets_at": FUT,
+                   "org_uuid": "org-x", "reading_age_min": 0.5}
+        with mock.patch.object(ug, "fetch_remote_claude", return_value=(payload, None)):
+            result = ug.remote_claude_result("first-host", 100, 99, NOW, per_worker=1)
+        self.assertTrue(result.get("account_mismatch"))
+        self.assertIn("peer local", result["account_mismatch_hint"])
+
+    def test_future_or_unreadable_written_at_ignored(self):
+        os.makedirs(os.path.join(self.tmp, "hosts"))
+        for written_at in (NOW + 301, "garbage", None):
+            with self.subTest(written_at=written_at):
+                self._write_local(FUT + 10 * 3600, observed_at=written_at)
+                self.assertIsNone(ug._check_org_mismatch(FUT, "org-x", NOW))
+
+    def test_written_at_within_clock_skew_still_compared(self):
+        self._write_local(FUT + 10 * 3600, observed_at=NOW + 300)
+        self.assertIsNotNone(ug._check_org_mismatch(FUT, "org-x", NOW))
 
     def test_no_org_uuid_suppresses_mismatch(self):
         self._write_peer("peer", FUT + 5 * 3600)

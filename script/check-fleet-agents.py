@@ -19,7 +19,7 @@ import os
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 
 PROBE_EVERY = 30 * 60  # seconds between per-host probes
 DEFAULT_STATE = os.environ.get("USAGE_GATE_STATE",
@@ -147,6 +147,15 @@ def probe_host(host, config_path, now):
     }
 
 
+def _claude_json_org():
+    """Org UUID of the signed-in Claude account from ~/.claude.json, or None."""
+    try:
+        with open(os.path.expanduser("~/.claude.json")) as f:
+            return json.load(f)["oauthAccount"]["organizationUuid"]
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
 def publish_to_stale(state_dir, now):
     """Publish this host's reading to same-org peers that are stale.
     Calls usage-gate.py publish --host <stale-host> for each."""
@@ -159,7 +168,7 @@ def publish_to_stale(state_dir, now):
             local_raw = json.load(f)
     except (OSError, ValueError):
         return []
-    local_org = local_raw.get("org_uuid")
+    local_org = local_raw.get("org_uuid") or _claude_json_org()  # statusline.sh writes no org_uuid
     local_obs = local_raw.get("_written_at")
     if not local_org or not local_obs:
         return []

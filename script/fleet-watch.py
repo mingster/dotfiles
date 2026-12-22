@@ -4491,7 +4491,7 @@ def claude_health_probe_notices(config, state, now):
     """Probe one host_caps host per pass with check-fleet-agents.py, at most every 30 minutes (#2843).
 
     Calls the sibling script with --host <host> --json for the host probed longest ago.
-    Returns coordinator notices when account_mismatch or agy_unavailable is detected.
+    Returns coordinator notices for account_mismatch, claude_unknown and claude_check_failed.
     Deduplicates each alert type per host with a 6h cooldown; never emits agy_unavailable
     (agy_probe_notices handles that with its own 6h dedup)."""
     if not _CHECK_FLEET_AGENTS.is_file():

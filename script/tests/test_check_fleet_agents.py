@@ -164,6 +164,33 @@ class PublishToStale(unittest.TestCase):
                 result = cfa.publish_to_stale(tmp, NOW)
             self.assertIn("stale-peer", result)
 
+    def _publish_without_local_org(self, claude_json):
+        """statusline.sh writes the local reading without org_uuid; the peer cache has org-x."""
+        with tempfile.TemporaryDirectory() as tmp:
+            week = {"used_percentage": 30.0, "resets_at": NOW + 86400}
+            peer_dir = os.path.join(tmp, "hosts", "stale-peer")
+            os.makedirs(peer_dir)
+            with open(os.path.join(tmp, "claude-rate-limits.json"), "w") as f:
+                json.dump({"_written_at": int(NOW), "seven_day": week}, f)
+            with open(os.path.join(peer_dir, "claude-rate-limits.json"), "w") as f:
+                json.dump({"_written_at": int(NOW - 20 * 60), "org_uuid": "org-x", "seven_day": week}, f)
+            if claude_json is not None:
+                with open(os.path.join(tmp, ".claude.json"), "w") as f:
+                    f.write(claude_json)
+            with mock.patch.dict(os.environ, {"HOME": tmp}), \
+                    mock.patch.object(cfa, "_run", return_value=("", 0)):
+                return cfa.publish_to_stale(tmp, NOW)
+
+    def test_local_org_falls_back_to_claude_json(self):
+        self.assertEqual(self._publish_without_local_org(
+            '{"oauthAccount": {"organizationUuid": "org-x"}}'), ["stale-peer"])
+
+    def test_no_publish_when_local_org_differs_or_is_unknown(self):
+        for claude_json in ('{"oauthAccount": {"organizationUuid": "org-y"}}',
+                            '{"oauthAccount": null}', "[]", "not json", None):
+            with self.subTest(claude_json=claude_json):
+                self.assertEqual(self._publish_without_local_org(claude_json), [])
+
     def test_skips_fresh_peer(self):
         with tempfile.TemporaryDirectory() as tmp:
             local_body = {
@@ -220,6 +247,7 @@ class FleetConfigPathDiscovery(unittest.TestCase):
                 f.write("{}")
             with mock.patch.dict(os.environ, {"AGENT_STATE_DIR": tmp},
                                  clear=False):
+                os.environ.pop("FLEET_WATCH_CONFIG", None)  # patch.dict restores it
                 result = cfa._fleet_config_path()
         self.assertEqual(result, fleet_cfg)
 
