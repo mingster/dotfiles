@@ -1,0 +1,285 @@
+"""Offline tests for script/self-regression-daily-brief.py and its daily precheck wiring (#2850).
+
+Each test runs the real script in a temp HOME, with fake `gh` and `orca` commands first on PATH.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "script" / "self-regression-daily-brief.py"
+PRECHECK = ROOT / "script" / "automation-precheck-team-audit-daily.sh"
+NOW = dt.datetime.now(dt.timezone.utc)
+
+FAKE_GH = """#!{python}
+import json, os, sys
+args = sys.argv[1:]
+repo = args[args.index("--repo") + 1]
+data = json.load(open(os.environ["FAKE_GH_DATA"]))
+if repo in data.get("fail", []):
+    sys.exit("HTTP 401: Bad credentials")
+print(json.dumps(data.get(repo, {{}}).get(args[0] + " " + args[args.index("--state") + 1], [])))
+"""
+FAKE_ORCA = """#!{python}
+import json, os, sys
+if os.environ.get("FAKE_ORCA_FAIL"):
+    sys.exit("run_not_found")
+json.dump(sys.argv[1:], open(os.environ["FAKE_ORCA_CALL"], "w"))
+"""
+FAKE_AUDIT = """#!/usr/bin/env bash
+cat "$FAKE_AUDIT_OUT"
+exit "${{FAKE_AUDIT_EXIT:-0}}"
+"""
+
+CLEAN = "team-audit: clean\n## Auto-file summary (x, repo=o/r, dry_run=no)\nAUTO-FILE CLEAN: no actionable findings\n"
+BUSY = """\
+FINDING pipeline-sla: cold_review (P0): Cold review metrics=p50 9m
+FINDING ci-perf: shellcheck_p95 breach (P1): 40s
+FINDING ci-perf: single_test_file_outlier breach (P2): 120s
+FINDING sync: skill drift
+WARN labels: skipped
+team-audit: 4 finding(s)
+## Auto-file summary (x, repo=o/r, dry_run=no)
+AUTO-FILE FILED pipeline-sla:cold_review: https://example.test/home/issues/7 (labels=P0,ready-for-agent, strike 1/2)
+AUTO-FILE RATE-CAP ci-perf:shellcheck_p95: skipped (24h cap 2/2 reached)
+AUTO-FILE COOLDOWN ci-perf:single: closed at 2026-01-01T00:00:00Z (24h cooldown active)
+AUTO-FILE DIGEST-ONLY sync (sync:skill): skill drift (needs-elon)
+AUTO-FILE DEDUP agent-guide:a: already open as #5
+AUTO-FILE REFUSED agent-guide:b: brief-lint failed (no Files)
+"""
+
+
+def ago(hours):
+    return (NOW - dt.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def issue(number, title, hours=100, label="P2", repo="home"):
+    return {"number": number, "title": title, "url": f"https://example.test/{repo}/issues/{number}",
+            "createdAt": ago(hours), "labels": [{"name": label}, {"name": "size:S"}]}
+
+
+def pull(number, title, hours=2, closes=()):
+    return {"number": number, "title": title, "url": f"https://example.test/pull/{number}", "mergedAt": ago(hours),
+            "closingIssuesReferences": [{"url": url} for url in closes]}
+
+
+class DailyBriefTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = pathlib.Path(temp.name)
+        self.state = self.home / ".local/state/agent-team"
+        self.latest = self.state / "self-regression-daily.md"
+        self.call = self.home / "orca-call.json"
+        (self.home / "bin").mkdir()
+        for name, body in (("gh", FAKE_GH), ("orca", FAKE_ORCA)):
+            self.executable(self.home / "bin" / name, body)
+        self.env = {"HOME": str(self.home), "PATH": f"{self.home / 'bin'}:{os.environ['PATH']}",
+                    "FAKE_GH_DATA": str(self.home / "gh.json"), "FAKE_ORCA_CALL": str(self.call),
+                    "FLEET_WATCH_CONFIG": str(self.home / "fleet.json")}
+        self.configure({"runs": [{"id": "run_1", "terminal": "term_1"}], "pr_watch": {"repos": ["example-org/app"]}})
+        self.github({})
+
+    def executable(self, path, body):
+        path.write_text(body.format(python=sys.executable))
+        path.chmod(0o755)
+
+    def configure(self, config):
+        (self.home / "fleet.json").write_text(json.dumps(config))
+
+    def github(self, data):
+        (self.home / "gh.json").write_text(json.dumps(data))
+
+    def brief(self, audit, audit_exit=0, **env):
+        proc = subprocess.run([sys.executable, str(SCRIPT), "--audit-exit", str(audit_exit)], input=audit,
+                              capture_output=True, text=True, env={**self.env, **env}, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.stdout = proc.stdout.strip()
+        return self.latest.read_text() if self.latest.is_file() else ""
+
+    def section(self, text, heading):
+        """Body of the `## heading...` section."""
+        for part in text.split("\n## ")[1:]:
+            if part.startswith(heading):
+                return part
+        self.fail(f"no section {heading!r} in:\n{text}")
+
+    def test_findings_are_grouped_by_check_and_severity(self):
+        text = self.brief(BUSY)
+        found = self.section(text, "Findings today")
+        self.assertTrue(found.startswith("Findings today: 4 findings\n"))
+        headings = [line for line in found.splitlines() if line.startswith("### ")]
+        self.assertEqual(headings, ["### pipeline-sla (P0): 1", "### ci-perf (P1): 1", "### sync (P1): 1",
+                                    "### ci-perf (P2): 1", "### Checks with warnings: 1"])
+        self.assertIn("- labels: skipped", found)
+        self.assertNotIn("Degraded mode", text)
+
+    def test_every_suppressed_item_is_listed_with_its_reason(self):
+        held = self.section(self.brief(BUSY), "Suppressed")
+        self.assertTrue(held.startswith("Suppressed, no issue filed: 5\n"))
+        for line in ("- `rate_cap` ci-perf:shellcheck_p95: skipped (24h cap 2/2 reached)", "- `cooldown` ci-perf:single",
+                     "- `digest_only` sync (sync:skill): skill drift", "- `dedup` agent-guide:a", "- `refused` agent-guide:b"):
+            self.assertIn(line, held)
+
+    def test_filed_issues_come_from_the_audit_and_github_without_repeats(self):
+        self.github({"mingster/dotfiles": {
+            "issue open": [issue(7, "pipeline-sla: cold_review breach", hours=1), issue(70, "team-audit: sync a", hours=3),
+                           issue(8, "team-audit: sync old", hours=30)],
+            "issue closed": [issue(9, "team-audit: sync closed today", hours=5)]}})
+        filed = self.section(self.brief(BUSY), "Issues auto-filed")
+        self.assertTrue(filed.startswith("Issues auto-filed today: 3\n"))
+        self.assertEqual(filed.count("issues/7 "), 1)
+        self.assertIn("mingster/dotfiles#70", filed)
+        self.assertIn("mingster/dotfiles#9", filed)
+
+    def test_merged_prs_cover_configured_repos_and_only_self_regression_work(self):
+        self.github({
+            "mingster/dotfiles": {
+                "issue closed": [issue(9, "team-audit: ci-perf slow")],
+                "pr merged": [pull(1, "feat(audit): add a check"), pull(2, "guard(ship): allowlist"),
+                              pull(3, "fix(ci): trim team.md under its ratchet"), pull(4, "feat(audit): old", hours=30),
+                              pull(5, "fix(ci): split a shard", closes=["https://example.test/home/issues/9"])]},
+            "example-org/app": {"pr merged": [
+                pull(6, "test(sla): self-regression suite"), pull(11, "fix(booking): guard against null"),
+                pull(12, "feat(audit-log): export"), pull(13, "docs: audit trail wording")]}})
+        merged = self.section(self.brief(CLEAN), "Self-regression PRs")
+        self.assertTrue(merged.startswith("Self-regression PRs merged: 5\n"), merged)
+        for number in (1, 2, 3, 5, 6):
+            self.assertIn(f"/pull/{number})", merged)
+        self.assertIn("[example-org/app#6]", merged)
+
+    def test_backlog_counts_all_and_shows_the_top_five_by_priority_then_age(self):
+        rows = [issue(20 + n, f"team-audit: sync {n}", hours=100 + n) for n in range(5)]
+        rows += [issue(30, "pipeline-sla: cold_review breach", label="P0"), issue(31, "team-audit: x", label="none"),
+                 issue(32, "feat(shop): coupons", label="P0")]
+        self.github({"mingster/dotfiles": {"issue open": rows}})
+        backlog = self.section(self.brief(CLEAN), "Open self-regression backlog")
+        self.assertTrue(backlog.startswith("Open self-regression backlog: 7\n"))
+        shown = [line.split("#")[1].split("]")[0] for line in backlog.splitlines() if line.startswith("- ")]
+        self.assertEqual(shown, ["30", "24", "23", "22", "21"])
+
+    def test_latest_and_dated_copy_match(self):
+        text = self.brief(CLEAN)
+        dated = list((self.state / "self-regression-briefs").iterdir())
+        self.assertEqual([path.read_text() for path in dated], [text])
+        self.assertRegex(dated[0].name, r"^\d{4}-\d\d-\d\d\.md$")
+
+    def test_notice_goes_to_the_coordinator_run_with_the_brief_path(self):
+        text = self.brief(BUSY)
+        call = json.loads(self.call.read_text())
+        option = dict(zip(call[2::2], call[3::2]))
+        self.assertEqual(call[:2], ["orchestration", "send"])
+        self.assertEqual((option["--to"], option["--run"], option["--from"], option["--type"]),
+                         ("run:run_1", "run_1", "term_1", "status"))
+        self.assertIn("Findings: 4 findings.", option["--body"])
+        self.assertIn("rate_cap 1", option["--body"])
+        self.assertIn(f"Full brief: {self.latest}", option["--body"])
+        self.assertIn("Coordinator notice: sent to run:run_1.", text)
+        self.assertEqual(self.stdout, f"brief={self.latest} notice=sent")
+
+    def test_clean_day_says_zero_findings(self):
+        text = self.brief(CLEAN)
+        self.assertIn("## Findings today: 0 findings\n\n0 findings.", text)
+        self.assertIn("## Open self-regression backlog: 0\n", text)
+        self.assertNotIn("Degraded mode", text)
+
+    def test_gh_failure_reads_as_unknown_not_zero(self):
+        self.github({"fail": ["mingster/dotfiles", "example-org/app"]})
+        text = self.brief(BUSY)
+        self.assertIn("gh: mingster/dotfiles was not read (HTTP 401: Bad credentials).", self.section(text, "Degraded mode"))
+        self.assertIn("## Self-regression PRs merged: unknown\n\nUnknown, gh could not be read.", text)
+        self.assertIn("## Open self-regression backlog: unknown\n", text)
+        self.assertIn("issues/7 ", self.section(text, "Issues auto-filed"))
+
+    def test_one_unread_repo_makes_the_counts_a_minimum(self):
+        self.github({"fail": ["example-org/app"], "mingster/dotfiles": {"issue open": [issue(1, "team-audit: sync a")]}})
+        self.assertIn("## Open self-regression backlog: at least 1\n", self.brief(CLEAN))
+
+    def test_missing_gh_command_is_degraded(self):
+        (self.home / "bin/gh").unlink()
+        text = self.brief(CLEAN, PATH=str(self.home / "bin"))
+        self.assertIn("backlog: unknown", text)
+
+    def test_no_active_run_still_writes_the_brief(self):
+        self.configure({"runs": []})
+        text = self.brief(CLEAN)
+        self.assertIn("no active coordinator run is configured", self.section(text, "Degraded mode"))
+        self.assertFalse(self.call.exists())
+        self.assertEqual(self.stdout, f"brief={self.latest} notice=skipped")
+
+    def test_orca_failure_still_writes_the_brief(self):
+        text = self.brief(CLEAN, FAKE_ORCA_FAIL="1")
+        self.assertIn("not sent, orca exit 1: run_not_found", self.section(text, "Degraded mode"))
+        self.assertEqual(self.stdout, f"brief={self.latest} notice=failed")
+
+    def test_unreadable_config_is_degraded(self):
+        (self.home / "fleet.json").write_text("{")
+        self.assertIn("Only mingster/dotfiles was read.", self.section(self.brief(CLEAN), "Degraded mode"))
+
+    def test_unfinished_audit_never_reads_as_clean(self):
+        for output, code in (("bash: team-audit.sh: No such file\n", 127), ("", 0), (CLEAN, 2)):
+            with self.subTest(code=code, output=output):
+                text = self.brief(output, audit_exit=code)
+                self.assertIn("## Findings today: 0 findings, audit incomplete\n", text)
+                self.assertIn("this is not a clean result", text)
+                self.assertIn(f"did not finish (exit {code})", self.section(text, "Degraded mode"))
+
+    def test_unwritable_state_folder_exits_zero_and_sends_nothing(self):
+        self.state.parent.mkdir(parents=True)
+        self.state.write_text("a file where the folder should be")
+        self.brief(CLEAN)
+        self.assertEqual(self.stdout, "brief=unsaved")
+        self.assertFalse(self.call.exists())
+
+    def precheck(self, brief_script, audit=CLEAN, audit_exit=0):
+        """Run the real precheck against a dotfiles tree with a stub audit. Return (exit code, summary, log)."""
+        tree = self.home / "dotfiles"
+        (tree / "script").mkdir(parents=True)
+        self.executable(tree / "script/team-audit.sh", FAKE_AUDIT)
+        (self.home / "audit.txt").write_text(audit)
+        target = tree / "script/self-regression-daily-brief.py"
+        if isinstance(brief_script, pathlib.Path):
+            target.symlink_to(brief_script)
+        elif brief_script:
+            target.write_text(brief_script)
+        summary, log = self.home / "summary.txt", self.home / "daily.log"
+        proc = subprocess.run(["bash", str(PRECHECK)], capture_output=True, text=True, timeout=60, env={
+            **self.env, "DOTFILES": str(tree), "TEAM_AUDIT_DAILY_LOG": str(log), "FAKE_AUDIT_EXIT": str(audit_exit),
+            "FAKE_AUDIT_OUT": str(self.home / "audit.txt"), "AUTOMATION_TRACE_SUMMARY_FILE": str(summary)})
+        return proc.returncode, summary.read_text().strip(), log.read_text()
+
+    def test_precheck_puts_the_brief_path_in_the_trace_summary(self):
+        code, summary, _ = self.precheck(SCRIPT, BUSY)
+        self.assertEqual(code, 0)
+        self.assertTrue(summary.startswith("findings=4 filed=1 "), summary)
+        self.assertTrue(summary.endswith(f" brief={self.latest} notice=sent"), summary)
+        self.assertIn("4 findings", self.latest.read_text())
+
+    def test_precheck_passes_the_audit_exit_code_on(self):
+        code, summary, _ = self.precheck(SCRIPT, "", 2)
+        self.assertEqual(code, 0)
+        self.assertTrue(summary.startswith("team-audit findings (exit 2): "), summary)
+        self.assertIn("did not finish (exit 2)", self.latest.read_text())
+
+    def test_precheck_survives_a_crashing_brief(self):
+        code, summary, log = self.precheck("raise SystemExit('boom')\n")
+        self.assertEqual(code, 0)
+        self.assertEqual(summary, "clean: findings=0 filed=0 escalated=0 digest=0 warns=0 brief=failed")
+        self.assertIn("boom", log)
+
+    def test_precheck_without_the_brief_script_keeps_its_summary(self):
+        code, summary, log = self.precheck(None)
+        self.assertEqual(code, 0)
+        self.assertEqual(summary, "clean: findings=0 filed=0 escalated=0 digest=0 warns=0")
+        self.assertIn("brief=missing", log)
+
+
+if __name__ == "__main__":
+    unittest.main()

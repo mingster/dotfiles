@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Append team-audit.sh --check --auto-file output for fleet automations and emit a one-line summary plus digest.
+# Then self-regression-daily-brief.py turns that output into the owner's daily brief. A brief failure never fails the audit job.
 set -uo pipefail
 usage='Usage: automation-precheck-team-audit-daily.sh [-h|--help]'
 if [ $# -gt 0 ]; then
@@ -70,3 +71,15 @@ set_trace_summary "$summary"
   fi
   printf 'summary: %s\n' "$summary"
 } >>"$log" 2>&1
+log_rc=$?
+
+# After the log, so a brief stopped by Orca's 600 second cap loses no audit output.
+brief_script="$DOTFILES/script/self-regression-daily-brief.py"
+if [ -f "$brief_script" ]; then
+  brief=$(printf '%s\n' "$output" | python3 "$brief_script" --audit-exit "$rc" 2>>"$log") || brief="brief=failed"
+  set_trace_summary "$summary ${brief:-brief=failed}"
+  printf '%s\n' "${brief:-brief=failed}" >>"$log"
+else
+  printf 'brief=missing %s\n' "$brief_script" >>"$log"
+fi
+exit "$log_rc"
