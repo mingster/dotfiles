@@ -1,0 +1,1 @@
+- `remote-heavy.sh`: a large command (the database step on a PR with hundreds of files) no longer fails with "Argument list too long". It travels over stdin instead of the ssh command line, and runs from a file on the remote host when it is too big for one argument.

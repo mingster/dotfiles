@@ -36,6 +36,12 @@ passes the cap to the remote gate. `head-checks.sh` gives a database step
 The receipt shows `Remote wait: Ns` for each database step, so the audit can
 separate wait time from run time.
 
+`remote-heavy.sh` sends the command over stdin, not on the `ssh` command line,
+because Linux allows one argument at most 128 KiB (#2841). A command of 100 KB or
+more also runs from a file on the remote host, so the gate cannot read its text
+(declare `--memory-mb` for such a job). One argument inside the command, such as
+a single `bash -c` script, is still held to 128 KiB by a Linux host.
+
 Slot waits still log `stamp host=H wait_s=S` lines to
 `~/.orca/logs/heavy-gate-wait.log` for `fleet-watch.py` and team audit metrics.
 

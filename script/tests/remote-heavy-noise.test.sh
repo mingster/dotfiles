@@ -4,7 +4,7 @@
 # No network: a fake ssh wraps every remote command in login-shell noise on stdout.
 set -euo pipefail
 python3 - "$(cd "$(dirname "$0")/.." && pwd)" <<'PY'
-import os, pathlib, subprocess, sys, tempfile, unittest
+import base64, os, pathlib, subprocess, sys, tempfile, unittest
 scripts = pathlib.Path(sys.argv[1])
 class NoisyRemoteTests(unittest.TestCase):
     def setUp(self):
@@ -67,7 +67,8 @@ cat > "$HOME/stdin.b64"
 ''')
         result=self.run_heavy([],['sh','-c','echo ok'])
         self.assertEqual(result.returncode,0,result.stderr)
-        bundle=subprocess.run(['base64','-d','-i',str(self.root/'stdin.b64')],capture_output=True).stdout
+        # The first line is the command; the bundle follows it.
+        bundle=base64.b64decode((self.root/'stdin.b64').read_bytes().split(b'\n',1)[1])
         header=bundle.split(b'\n\n',1)[0].decode()
         self.assertTrue(any(l.startswith('-') for l in header.splitlines()),header)
         ref=subprocess.run(['git','-C',str(self.remote),'rev-parse',f'refs/heavy/{head}'],env=self.env,text=True,capture_output=True)
