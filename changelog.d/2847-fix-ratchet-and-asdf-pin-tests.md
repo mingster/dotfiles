@@ -1,0 +1,1 @@
+- Trim repeated wording in the agent team guide so it is back under its size ceiling, with no rule changed, and pin asdf in the three tests that change `HOME` without it (`agy-wrapper.test.sh`, `test_head_checks.py`, `test_heavy_gate.py`), so the script tests pass on `main` again (#2847).

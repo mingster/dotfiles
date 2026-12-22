@@ -3,8 +3,14 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / 'lib'))
+import asdf_pin  # noqa: E402
+
+asdf_pin.pin()  # before any test sets HOME
 
 SCRIPT = Path(__file__).resolve().parents[1]
 # heavy-gate reads its sensors through this stub, so a log line means the step went through the gate.
