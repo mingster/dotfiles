@@ -1,0 +1,1 @@
+- `script/team-audit.sh --check`: add the `runner-capability` check. When 2 or more failed `head-checks` receipts in 24h on one repo name the same missing runner capability (Playwright browser, tool, database host or Xcode), it prints a finding that `--auto-file` can file. A GitHub API failure is a `WARN` (#2849).
