@@ -280,6 +280,42 @@ def android_hosts(config: dict) -> set[str] | None:
     return {str(h).lower() for h in hosts}
 
 
+# #2851: only a host holding the distribution certificate can sign a TestFlight or App Store upload.
+IOS_RELEASE_ROLE_LINE = re.compile(r'^Host role:\s*ios-release\s*$', re.IGNORECASE | re.MULTILINE)
+IOS_RELEASE_COMMAND = re.compile(
+    r'\bios-publish\.ts\b|\bios-testflight\.sh\b|\bios-consumer-testflight\.sh\b|\bxcodebuild\b[^\n]*archive', re.IGNORECASE)
+
+
+def needs_ios_release(spec_path: Path | None) -> bool:
+    """True for a `Host role: ios-release` line, or a release command in a brief stamped release-manager or not stamped.
+
+    Another role that names a release script edits or reviews it, so its brief is not a release."""
+    if spec_path is None or not spec_path.is_file():
+        return False
+    try:
+        text = spec_path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return False
+    if IOS_RELEASE_ROLE_LINE.search(text):
+        return True
+    role = ROLE_STAMP.search(text)
+    return (role is None or role.group(1) == 'release-manager') and bool(IOS_RELEASE_COMMAND.search(text))
+
+
+def ios_release_hosts(config: dict) -> list[str]:
+    """ios_release_hosts of the fleet config as written; empty when the key is absent or lists nothing (no rule)."""
+    hosts = config.get('ios_release_hosts')
+    return [str(h) for h in hosts] if isinstance(hosts, list) else []
+
+
+def ios_release_refusal(config: dict, host: str, spec_path: Path | None) -> str | None:
+    """Why an iOS release cannot start on a host the caller chose, or None. The ios_hosts fallback never refuses."""
+    listed = ios_release_hosts(config)
+    if not listed or host.lower() in {h.lower() for h in listed} or not needs_ios_release(spec_path):
+        return None
+    return 'not an ios_release_hosts host, an iOS release cannot be signed there; ios_release_hosts: %s' % ', '.join(listed)
+
+
 def light_only_hosts(config: dict) -> set[str]:
     """Lowercase light_only_hosts of the fleet config; empty when the key is absent (#1965)."""
     hosts = config.get('light_only_hosts')
@@ -929,11 +965,21 @@ def _pick_host(
     if not order:
         return {'ok': False, 'reason': 'no worker_placement order or host_caps in fleet config'}
     hosts = eligible_hosts(order, config, kind, roles)
+    if needs_ios_release(spec_path):
+        release = ios_release_hosts(config)
+        listed = {h.lower() for h in release} or ios_hosts(config) or set()
+        signing = [h for h in hosts if h.lower() in listed]
+        if release and not signing:
+            return {'ok': False, 'reason': 'no eligible fleet host is listed under ios_release_hosts: %s' % ', '.join(release)}
+        hosts = signing or hosts  # the ios_hosts fallback only prefers: with none eligible, placement is as before
     browser = browser_hosts(config) if needs_browser_host(spec_path) else None
     if browser is not None:
         hosts = [h for h in hosts if h.lower() in browser]
         if not hosts:
-            return {'ok': False, 'reason': 'no eligible fleet host is listed under browser_hosts'}
+            reason = 'no eligible fleet host is listed under browser_hosts'
+            if needs_ios_release(spec_path) and ios_release_hosts(config):
+                reason += ' and ios_release_hosts: %s' % ', '.join(ios_release_hosts(config))
+            return {'ok': False, 'reason': reason}
     live = live_check_refusal(spec_path)
     if live:
         return {'ok': False, 'reason': live}
@@ -1142,7 +1188,7 @@ def check_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
     """Judge a host the caller already chose (--on). A refused host whose 1 minute load is over twice its limit
     carries over_double and least_loaded: --force-host alone cannot start there (#2505)."""
     result = judge_host(config, host, spec_path, repo_selector, coordinator, repo_path, tier)
-    if result.get('ok') or result.get('heavy_rule'):  # the heavy job refusal names its own reason
+    if result.get('ok') or result.get('heavy_rule') or result.get('ios_release_rule'):  # these name their own reason
         return result
     name = {h.lower(): h for h in (config.get('host_caps') or {})}.get(host.lower())
     ceiling = ceiling_for(name, config) if name else None
@@ -1164,6 +1210,9 @@ def check_host(config: dict, host: str, spec_path: Path | None, repo_selector: s
 def judge_host(config: dict, host: str, spec_path: Path | None, repo_selector: str | None,
                coordinator: bool, repo_path: str | None, tier: str | None = None) -> dict:
     """Same load rule as pick_host, without the twice the limit mark."""
+    unsigned = ios_release_refusal(config, host, spec_path)
+    if unsigned:
+        return {'ok': False, 'host': host, 'reason': unsigned, 'ios_release_rule': True}
     browser = browser_hosts(config) if needs_browser_host(spec_path) else None
     if browser is not None and host.lower() not in browser:
         return {'ok': False, 'host': host, 'reason': 'not listed under browser_hosts, a browser test gate cannot run there'}
@@ -1353,8 +1402,12 @@ def cmd_check(args: argparse.Namespace) -> int:
     except FleetConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    result = check_host(cfg, args.host, Path(args.spec) if args.spec else None, args.repo, args.coordinator,
-                        repo_path=args.repo_path, tier=args.tier)
+    spec = Path(args.spec) if args.spec else None
+    if args.ios_release_only:
+        reason = ios_release_refusal(cfg, args.host, spec)
+        result = {'ok': reason is None, 'host': args.host, 'reason': reason}
+    else:
+        result = check_host(cfg, args.host, spec, args.repo, args.coordinator, repo_path=args.repo_path, tier=args.tier)
     result['line'] = format_check_line(result)
     print(json.dumps(result, separators=(',', ':')))
     return 0 if result['ok'] else 1
@@ -1425,6 +1478,7 @@ def main() -> int:
     check.add_argument('--config', default=None)
     check.add_argument('--coordinator', action='store_true', help='The host is the one this script runs on')
     check.add_argument('--tier', default=None, help='Builder tier; strong makes a builder job heavy weight (#2671)')
+    check.add_argument('--ios-release-only', action='store_true', help='Judge only the ios_release_hosts rule (#2851)')
     check.set_defaults(func=cmd_check)
     reason = sub.add_parser('reason-host', help='Host a --force-host reason maps to')
     reason.add_argument('--reason', required=True)

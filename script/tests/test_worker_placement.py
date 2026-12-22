@@ -496,6 +496,69 @@ class AndroidHostsRouting(unittest.TestCase):
         self.assertIn('ios_hosts', checked_b['reason'])
 
 
+class IosReleaseHostsRouting(unittest.TestCase):
+    """#2851: an iOS release starts only on an ios_release_hosts host, the one holding the distribution certificate."""
+
+    _run = AndroidHostsRouting._run
+    RELEASE = 'Worker role: release-manager\nRefs o/r#1\n\n1. Run `bun bin/ios-publish.ts --apply`.\n'
+
+    def test_each_release_marker_routes_to_the_signing_host(self):
+        stamp = 'Worker role: release-manager\n'
+        for text in (
+            self.RELEASE,
+            stamp + 'bash bin/ios-testflight.sh\n',
+            stamp + 'bash bin/ios-consumer-testflight.sh\n',
+            stamp + 'xcodebuild -scheme App archive\n',
+            'Run bin/ios-testflight.sh\n',
+            'Worker role: fullstack-dev\nHost role: ios-release\n',
+        ):
+            picked, checked_a, checked_b = self._run(text, {'ios_hosts': ['host-a'], 'ios_release_hosts': ['Host-B']})
+            self.assertEqual(picked.get('host'), 'host-b', text)
+            self.assertFalse(checked_a['ok'], text)
+            self.assertIn('ios_release_hosts: Host-B', checked_a['reason'])
+            self.assertTrue(checked_b['ok'], text)
+
+    def test_other_briefs_are_unaffected(self):
+        for text in (
+            'Worker role: release-manager\nRefs o/r#1\nDeploy web to production.\n',
+            'Worker role: fullstack-dev\nRefs o/r#1\nFix `bin/ios-testflight.sh` and `bin/ios-publish.ts`.\n',
+            'Worker role: qa-sdet\nRefs o/r#1\nThe PR changes bin/ios-publish.ts.\n',
+            'Worker role: fullstack-dev\nDetect an explicit `Host role: ios-release` line.\n',
+        ):
+            picked, checked_a, _ = self._run(text, {'ios_release_hosts': ['host-b']})
+            self.assertEqual(picked.get('host'), 'host-a', text)
+            self.assertTrue(checked_a['ok'], text)
+
+    def test_without_the_key_placement_uses_ios_hosts_and_a_chosen_host_is_not_refused(self):
+        for extra in ({}, {'ios_release_hosts': []}):
+            picked, checked_a, _ = self._run(self.RELEASE, {'ios_hosts': ['host-b'], **extra})
+            self.assertEqual(picked.get('host'), 'host-b')
+            self.assertTrue(checked_a['ok'])
+
+    def test_without_either_list_placement_is_unchanged(self):
+        for extra in ({}, {'ios_hosts': []}, {'ios_hosts': ['host-gone']}):
+            picked, checked_a, _ = self._run(self.RELEASE, extra)
+            self.assertEqual(picked.get('host'), 'host-a')
+            self.assertTrue(checked_a['ok'])
+
+    def test_no_eligible_signing_host_holds_the_start_and_names_the_list(self):
+        picked, _, _ = self._run(self.RELEASE, {'ios_release_hosts': ['host-gone']})
+        self.assertFalse(picked['ok'])
+        self.assertIn('ios_release_hosts: host-gone', picked['reason'])
+
+    def test_a_signing_host_outside_browser_hosts_is_held_naming_both_lists(self):
+        picked, checked_a, checked_b = self._run(self.RELEASE, {'browser_hosts': ['host-a'], 'ios_release_hosts': ['host-b']})
+        self.assertFalse(picked['ok'])
+        self.assertIn('browser_hosts and ios_release_hosts: host-b', picked['reason'])
+        self.assertIn('ios_release_hosts', checked_a['reason'])
+        self.assertIn('browser_hosts', checked_b['reason'])
+
+    def test_the_refusal_is_not_hidden_by_a_load_over_twice_the_limit(self):
+        _, checked_a, _ = self._run(self.RELEASE, {'host_load_ceilings': {'host-a': 0.05, 'host-b': 8, 'host-c': 8},
+                                                   'ios_release_hosts': ['host-b']})
+        self.assertIn('ios_release_hosts: host-b', wp.format_check_line(checked_a))
+
+
 class JobWeightClassification(unittest.TestCase):
     """#2671: heavy weight is a routing axis beside `Heavy: yes`. A command counts where a command starts."""
 
