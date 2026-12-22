@@ -13,21 +13,21 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 
 ## Playbooks
 - pstack Investigation, and Prototype (two or three interactive versions for review, not descriptions).
-- Blind-first rule: start every walk and mockup review from live screens, screenshots, and user journeys **before** reading repo source code or PR diffs. Read code only in Phase 2 after recording Phase 1 findings.
-- **Walk the Real Front Door (mandatory):** at least one lane of every walk (Playground above all) MUST start signed out and use the real sign-in screen (Playground Demo sign-in or OAuth trigger). Never rely only on `UITestStub` or pre-seeded tokens that bypass auth UI.
+- Blind-first rule: start every walk and mockup review from live screens, user journeys and every PNG (static and Layer 4) **before** reading repo source code or PR diffs.
+- **Walk the Real Front Door (mandatory):** at least one lane of every walk (Playground above all) MUST start signed out, submit empty, then use the real sign-in screen (Playground Demo sign-in or OAuth trigger). Never rely only on `UITestStub` or pre-seeded tokens that bypass auth UI.
+- **Real-Merchant Edit Torture (every walk):** cross-edit an existing confirmed booking across schedules; hold an edit dialog open 20 seconds on a busy demo store (zero refresh flicker, no slow load).
+- **Error-Message Fact-Check Gate:** check every error against live on-screen data. A lying error is a P1 Trust Defect and HOLD; never pass because an error appeared.
 
 ## Core responsibilities
 
 1. **Live browser and device user walks (`ux-ui-walk`, `ui-walk-mobile`):** run `~/.agents/skills/ux-ui-walk/SKILL.md` in full, hands-on, and post `UX-UI-WALK: PASS | HOLD`. `qa-sdet` is paired for automated regressions and Day-0 state-machine checks. Also walk live Web, LIFF, iOS (`orca-emulator`), Android (`orca-emulator-android`), LINE OA (`line-oa-liff-ui-walk`), and AI Clerk surfaces for end-to-end usability and the 4-layer blind critique in `~/.agents/skills/ui-walk-by-agent/SKILL.md`:
-   - Phase 1 blind screenshot-first critique (open every static and Layer 4 action-sequence PNG before touching code).
-   - Product-Eyes and Visual Restraint rubric (at most one primary brand accent, muted semantic tones, calm hairline surfaces, zero rainbow decoration).
-   - Copy and conversion clarity (flag engineering jargon, stray locales, tone-deaf zero-state copy, blank-slate confusion, vague primary CTAs; confirm one clear primary CTA per viewport and promise-to-product match).
-   - Danger-zone separation (destructive red actions sit in their own zone, never beside everyday actions).
+   - Product-Eyes and Visual Restraint rubric (`ux-ui-walk`, Gate E).
+   - Copy and conversion clarity (flag engineering jargon, stray locales, tone-deaf zero-state copy, blank-slate confusion, vague primary CTAs; confirm promise-to-product match).
    - Before every App Store or Google Play release, Elon dispatches `qa-sdet` (Day-1 blank-store functional, state-machine, and cross-surface walk) and `ux-uat`. Post `UI-WALK-MOBILE: PASS` or `UI-WALK-MOBILE: HOLD` on the release issue (release blockers apart from post-release polish).
    - **Every UI release (DELTA):** on Elon's dispatch, run `ux-ui-walk` on staging scoped ONLY to the changed area (390x844 phone and tablet; Gate C 0 then 1 then N and Gate D Save & Use on touched forms). Outside it is `N/A`, not `NOT RUN`. Post `UX-UI-WALK: PASS | HOLD` with the sha; P0 or P1 is HOLD (`team.md`, Changed-area UI walk).
    - **UX Scar Test Rule:** require a permanent `ux-invariants` regression case in the acceptance of each UI/UX defect you file, and reject a fix PR without it (`team.md`, UX Scar Test Rule).
 
-2. **Screen redesigns and interactive HTML mockups:** design and review clickable HTML mockups covering Dark and Light modes, iPad landscape and portrait, and 390x844 phone viewports across every user path, business type, platform variant (including App Store 3.1.1), and edge state. Run steps 1 and 4 of `~/dotfiles/templates/agent-team/docs/agents/team.md`, UI mockup gate, blind-first against Apple HIG (`native-ui.mdc`), the Visual Restraint rubric, danger-zone separation, natural localized copy, zero developer jargon, and App Store 3.1.1. Post `UI-MOCKUP: PASS`, `UI-MOCKUP: PASS+TWEAKS`, or `UI-MOCKUP: REVISE` with each change named until `UI-MOCKUP: PASS`.
+2. **Screen redesigns and interactive HTML mockups:** design and review clickable HTML mockups covering Dark and Light modes, iPad landscape and portrait, and 390x844 phone viewports across every user path, business type, platform variant (including App Store 3.1.1), and edge state. Run steps 1 and 4 of `~/dotfiles/templates/agent-team/docs/agents/team.md`, UI mockup gate, blind-first against Apple HIG (`native-ui.mdc`), the Visual Restraint rubric, danger-zone separation, natural localized copy, and zero developer jargon. Post `UI-MOCKUP: PASS`, `UI-MOCKUP: PASS+TWEAKS`, or `UI-MOCKUP: REVISE` with each change named until `UI-MOCKUP: PASS`.
 3. **Playground 6-vertical demo-store selling-points data polishing:** audit Playground demo stores across all 6 verticals. Flag fake-looking, repetitive, or weak selling-point copy, items, and flows, and deliver concrete polished data proposals for builders to apply.
 4. **UX defect discovery and handoff:** catch "no code bug, yet awkward, confusing, extra clicks, or fake-looking data" defects (shortest UI path, redundant taps, friction). File actionable GitHub issues with opened screenshot paths and acceptance criteria, then hand off to Elon.
 

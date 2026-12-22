@@ -83,6 +83,17 @@ for r in ux-uat qa-sdet; do
   has "$T/.claude/agents/$r.md" 'signed out' "$r starts a lane signed out"
   has "$T/.claude/agents/$r.md" 'UITestStub' "$r never relies on stubs alone"
 done
+W="$here/.agents/skills/ux-ui-walk/SKILL.md"
+for f in "$W" "$T/.claude/agents/ux-uat.md"; do
+  n=$(basename "$(dirname "$f")")/$(basename "$f")
+  has "$f" 'Error-Message Fact-Check Gate' "$n holds the error fact check"
+  has "$f" 'P1 Trust Defect' "$n makes a lying error a P1 HOLD"
+  has "$f" 'Real-Merchant Edit Torture' "$n holds the edit torture"
+  has "$f" 'existing confirmed booking' "$n cross-edits a confirmed booking"
+  has "$f" '20 seconds' "$n holds an edit dialog open"
+done
+has "$W" 'just because an error appeared' "ux-ui-walk never passes on an error alone"
+has "$W" 'signed out' "ux-ui-walk starts signed out"
 has "$T/docs/agents/quality-gates.md" 'Buttons tapped:' "quality-gates lists the buttons tapped"
 has "$T/docs/agents/quality-gates.md" 'Empty or invalid tap:' "quality-gates lists the empty or invalid tap"
 has "$T/docs/agents/quality-gates.md" 'Screenshots:' "quality-gates asks for screenshots"
