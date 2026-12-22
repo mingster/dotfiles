@@ -255,6 +255,7 @@ mkdir "$tmp/nolock"; echo '{}' > "$tmp/nolock/package.json"
 nm_store_link "$tmp/nolock" 2>/dev/null && [ ! -e "$tmp/nolock/node_modules" ] && ok || bad "no lockfile links nothing"
 
 # #2386: nm_store_prune. HOME is a temp folder, so the real store is out of reach.
+unset NODE_MODULES_STORE_RETIRED_MINUTES NM_STORE_LSOF
 ago() { # <minutes> <path>...: set the mtime that many minutes back (BSD date, else GNU date)
   local at=$(($(date +%s) - $1 * 60)) stamp
   stamp=$(date -r "$at" +%Y%m%d%H%M.%S 2>/dev/null) || stamp=$(date -d "@$at" +%Y%m%d%H%M.%S)
@@ -278,7 +279,7 @@ fixture() {
   ago 100 "$p/$k1"; ago 200 "$p/$k2"; ago 300 "$p/$k3"; ago 400 "$p/$k4"; ago 500 "$p/$k5" "$p/notakey"
   ago 90 "$p/.tmp-$k6.old" "$p/.tmp-$k6.old.log" "$p/.tmp-$k5.busy" "$p/.tmp-$k5.busy.log" "$p/.tmp-$k6.ro" \
     "$p/.lock-$k5" "$p/.lock-dead" "$p/.lock-nopid" "$p/.lock-alive"
-  ago $((8 * 1440)) "$ps/retired/old"; ago $((6 * 1440)) "$ps/retired/recent"
+  ago $((25 * 60)) "$ps/retired/old"; ago $((23 * 60)) "$ps/retired/recent"
 }
 prune() { rc=0; ( HOME=${PH:-$ph} NODE_MODULES_STORE=${PS:-$ps}; nm_store_prune "$@" ) > "$tmp/prune.out" 2>&1 || rc=$?; }
 snapshot() { find "$ph" -exec ls -ld {} + | nm_store_sum; }
@@ -334,6 +335,56 @@ for bad_root in "$ph" "$ph/" "$tmp/store" "$ph/store/../store"; do
   [ "$rc" = 2 ] && [ "$(find "$bad_root" | nm_store_sum)" = "$before" ] && ok || bad "a store at $bad_root is refused ($rc)"
 done
 chmod -R u+w "$ph"
+
+# #2835: the retired/ age is NODE_MODULES_STORE_RETIRED_MINUTES, and an entry a process holds open stays.
+r="$ps/retired"
+retired_fixture() {
+  chmod -R u+w "$ph" 2>/dev/null; rm -rf "$ph"
+  mkdir -p "$r/two-hours/node_modules" "$r/half-hour/node_modules"
+  ago 120 "$r/two-hours"; ago 30 "$r/half-hour"
+}
+retired_fixture; prune --apply
+[ "$rc" = 0 ] && [ -d "$r/two-hours" ] && [ -d "$r/half-hour" ] && ok || bad "the default keeps entries under 24 hours ($rc)"
+NODE_MODULES_STORE_RETIRED_MINUTES=60 prune --dry-run
+grep -qF "would remove $r/two-hours (" "$tmp/prune.out" && ! grep -qF "$r/half-hour" "$tmp/prune.out" \
+  && [ -d "$r/two-hours" ] && ok || bad "a 60 minute dry run reports the old entry only and removes nothing"
+NODE_MODULES_STORE_RETIRED_MINUTES=60 prune --apply
+[ "$rc" = 0 ] && [ ! -e "$r/two-hours" ] && [ -d "$r/half-hour" ] && ok || bad "60 minutes removes 2 hours and keeps 30 minutes ($rc)"
+retired_fixture; NODE_MODULES_STORE_RETIRED_MINUTES=soon prune --apply
+[ -d "$r/two-hours" ] && ok || bad "a value that is not a number falls back to 24 hours"
+
+# The fake lsof lists one open path (FAKE_OPEN), by its resolved name as the real one does.
+cat > "$tmp/bin/fake-lsof" <<'STUB'
+#!/bin/sh
+printf 'p1\nn/\n'
+[ -z "${FAKE_OPEN:-}" ] || printf 'n%s\n' "$FAKE_OPEN"
+exit "${FAKE_LSOF_RC:-0}"
+STUB
+chmod +x "$tmp/bin/fake-lsof"
+for held in two-hours two-hours/node_modules/addon.node; do
+  retired_fixture; real=$(cd -P "$r" && pwd -P)
+  for mode in --dry-run --apply; do
+    FAKE_OPEN="$real/$held" NM_STORE_LSOF="$tmp/bin/fake-lsof" NODE_MODULES_STORE_RETIRED_MINUTES=60 prune $mode
+    [ "$rc" = 0 ] && [ -d "$r/two-hours" ] && grep -qF "keep $r/two-hours (in use)" "$tmp/prune.out" \
+      && ! grep -qF "remove $r/two-hours" "$tmp/prune.out" && ok || bad "an open $held is kept in $mode ($rc)"
+  done
+done
+retired_fixture; real=$(cd -P "$r" && pwd -P)
+FAKE_OPEN="$real/two-hours-other/f" NM_STORE_LSOF="$tmp/bin/fake-lsof" NODE_MODULES_STORE_RETIRED_MINUTES=60 prune --apply
+[ ! -e "$r/two-hours" ] && ok || bad "an open sibling with a longer name does not hold the entry"
+retired_fixture
+FAKE_LSOF_RC=1 NM_STORE_LSOF="$tmp/bin/fake-lsof" NODE_MODULES_STORE_RETIRED_MINUTES=60 prune --apply
+[ "$rc" = 2 ] && [ -d "$r/two-hours" ] && grep -qF 'cannot list open files' "$tmp/prune.out" && ok || bad "a failed lsof keeps the entry ($rc)"
+NM_STORE_LSOF="$tmp/no-such-lsof" NODE_MODULES_STORE_RETIRED_MINUTES=60 prune --apply
+[ "$rc" = 0 ] && [ ! -e "$r/two-hours" ] && ok || bad "with no lsof the age alone decides ($rc)"
+# The real lsof sees a working directory inside an entry.
+if command -v lsof >/dev/null 2>&1; then
+  retired_fixture; (cd "$r/two-hours/node_modules" && exec sleep 600) & held=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do lsof -a -p "$held" -d cwd -Fn 2>/dev/null | grep -q two-hours && break; sleep 1; done
+  NODE_MODULES_STORE_RETIRED_MINUTES=60 prune --apply
+  [ -d "$r/two-hours" ] && ok || bad "a real process working in an entry keeps it"
+  kill "$held"; wait "$held" 2>/dev/null
+fi
 
 echo "node-modules-store: $pass passed, $fail failed"
 [ "$fail" = 0 ]
