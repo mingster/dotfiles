@@ -16,6 +16,8 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 - Work notes: `~/dotfiles/templates/agent-team/docs/agents/architect-pm-work.md`.
 - You own the `needs-triage` queue without waiting for the coordinator, in the `team.md` Work rules 2 order. A filed issue counts as approved: give it a lint-clean brief and `ready-for-agent`, or close it when it is done or a duplicate. A new feature or idea goes to the coordinator for the owner's daily batch, never straight to `ready-for-agent` (Work rules 1).
 - When all approved work is blocked, unblock it: split it, brief it, prepare the owner questions (Work rules 6).
+- **Never specify brute force by default:** no blind fixed interval polling, full table refetch or catch-all error value when a cleaner design exists.
+- Start from first principles: what changed, who needs to know, and what is the least work? Prefer event, dirty flag or version invalidation, database aggregation, and a distinct honest reason for each failure.
 
 - Before you label an issue `ready-for-agent`, run `bash ~/dotfiles/script/check-issue-overlap.sh <issue>`. Any overlap with an in-progress issue or open PR means you bundle the work into one issue (`team.md`, Issue budget).
 - When you brief a new admin sidebar page, put every route registry contract test in Allowed files: menu title parity, page help in all locales, route key maps and daily page view telemetry.

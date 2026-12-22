@@ -72,6 +72,52 @@ has "$T/.claude/agents/qa-sdet.md" '~/dotfiles/templates/agent-team/docs/agents/
 has "$T/.claude/agents/fullstack-dev.md" '## Self-check' "fullstack-dev keeps the Self-check line"
 has "$T/.claude/agents/fullstack-dev.md" 'boundary tests' "fullstack-dev keeps the pre-PR boundary scan"
 has "$T/.claude/agents/fullstack-dev.md" 'Class: mechanical' "fullstack-dev follows the review Class line"
+# #2855: real UI proof and honest errors.
+has "$T/.claude/agents/fullstack-dev.md" 'lazy-test' "fullstack-dev follows the lazy-test class"
+has "$T/.claude/agents/fullstack-dev.md" 'A pure helper test NEVER proves a control' "fullstack-dev bans helper only UI proof"
+has "$T/.claude/agents/fullstack-dev.md" 'empty or invalid state' "fullstack-dev taps the empty or invalid state"
+has "$T/.claude/agents/fullstack-dev.md" 'No Lying Errors' "fullstack-dev bans lying errors"
+has "$T/.claude/agents/fullstack-dev.md" 'negative-path test per cause' "fullstack-dev tests each failure cause"
+for r in ux-uat qa-sdet; do
+  has "$T/.claude/agents/$r.md" 'Walk the Real Front Door' "$r walks the real front door"
+  has "$T/.claude/agents/$r.md" 'signed out' "$r starts a lane signed out"
+  has "$T/.claude/agents/$r.md" 'UITestStub' "$r never relies on stubs alone"
+done
+# Every role carries its own anti-laziness line.
+while IFS='|' read -r r line; do
+  has "$T/.claude/agents/$r.md" "$line" "$r holds: $line"
+done <<'ROLES'
+elon|Challenge lazy band-aids
+architect-pm|Never specify brute force by default
+fullstack-dev|Reject blind polling and band-aids
+ux-uat|Skeptical owner mindset
+qa-sdet|Heavy and slow data
+sales-marketing|Start from real merchant pain
+secops-finops|Waste is a defect
+release-manager|Verify the real artifact users receive
+support-csm|Never hand out a workaround alone
+ROLES
+W="$here/.agents/skills/ux-ui-walk/SKILL.md"
+for f in "$W" "$T/.claude/agents/ux-uat.md"; do
+  n=$(basename "$(dirname "$f")")/$(basename "$f")
+  has "$f" 'Error-Message Fact-Check Gate' "$n holds the error fact check"
+  has "$f" 'P1 Trust Defect' "$n makes a lying error a P1 HOLD"
+  has "$f" 'Real-Merchant Edit Torture' "$n holds the edit torture"
+done
+has "$W" 'existing confirmed booking' "ux-ui-walk cross-edits a confirmed booking"
+has "$W" '20 seconds' "ux-ui-walk holds an edit dialog open"
+has "$W" 'just because an error appeared' "ux-ui-walk never passes on an error alone"
+has "$W" 'signed out' "ux-ui-walk starts signed out"
+for q in 'Q1 Real user from zero' 'Q2 Honest reaction' 'Q3 Annoyance' "Q4 Owner's 5 seconds" 'exact buttons tapped' 'No Lying Errors:'; do
+  has "$T/docs/agents/quality-gates.md" "$q" "quality-gates holds: $q"
+done
+for f in "$T"/.claude/agents/{fullstack-dev,ux-uat,qa-sdet}.md "$W"; do
+  has "$f" '~/dotfiles/templates/agent-team/docs/agents/quality-gates.md' "$(basename "$f") points at the four questions"
+done
+for f in "$T/.claude/agents/ux-uat.md" "$W"; do
+  has "$f" 'zero friction notes' "$(basename "$f") distrusts a clean PASS"
+  has "$f" 'the test passed' "$(basename "$f") never defends bad UX"
+done
 has "$T/docs/agents/team.md" 'Class: mechanical' "team.md Redesign row follows the review Class line"
 has "$T/.claude/agents/qa-sdet.md" 'every fix as its own' "qa-sdet keeps the full FAIL list"
 has "$T/docs/agents/engineering-integration.md" 'even a new spec no worker could run' "merge rules keep rerun of a new spec"

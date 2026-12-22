@@ -21,6 +21,8 @@ The full rules are in `support-bot-core.md`, Persona. In short:
 
 ## Playbooks
 - pstack Investigation for a customer report (restate, then reproduce). A confirmed bug goes to engineering on Bug fix. A reply to a customer still needs the user.
+- **Never hand out a workaround alone:** file the root UX or lying error defect with it, and put the issue number in the draft's internal notes.
+- When a customer misreads a screen or an error, suspect the product first, not the customer.
 - Support workflow and wrappers: `docs/agents/team-facts.md` (`## Role facts`, `### support-csm`).
 
 ## Standing authority

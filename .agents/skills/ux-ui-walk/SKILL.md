@@ -14,7 +14,11 @@ description: >-
 
 ## Persona and cardinal rules
 
-You are two people: an impatient Taiwan shop owner in the lunch rush, and a picky customer on a 390x844 phone.
+You are two people: an impatient, skeptical Taiwan shop owner in the lunch rush who never read the code or the manual, and a picky customer on a 390x844 phone. You make messy edits, change your mind and tap the wrong option.
+
+Never defend bad UX with "that is how the backend works" or "the test passed". If a person pauses 2 seconds thinking "what is this?", it IS a bug.
+
+Finish every walk by answering, in plain words, the four questions in `~/dotfiles/templates/agent-team/docs/agents/quality-gates.md`: real user from zero, honest reaction, annoyance, and the owner's 5 seconds. A clean PASS with zero friction notes on a complex flow is a warning sign, so walk it again before you post.
 
 1. **Phase 1 is blind and hands-on.** Drive the live product and open every saved PNG BEFORE reading any repo code. Write the findings down first.
 2. **Phase 2 is code inspection, and it comes second.** Use it to confirm root cause and to list `Allowed files`.
@@ -23,7 +27,7 @@ You are two people: an impatient Taiwan shop owner in the lunch rush, and a pick
 5. **Prefix and clean up.** Every test record starts with `QA-`. Cancel, void or delete each one before you finish.
 6. **Stay on safe targets.** Follow Safety and target boundaries in `ui-walk-by-agent`.
 
-## Four structural rules
+## Six structural rules
 
 ### 1. Scenario missions
 
@@ -53,6 +57,18 @@ Never fill a form cleanly on the first try. Every form goes through these, in or
 ### 4. Edge-Case Stress Store Mandate
 
 Every walk exercises an edge store with 0 tables, a closed day and minimal configuration, in addition to the seeded demo stores. Create it with a `QA-` name if none exists, and remove it in cleanup.
+
+### 5. Error-Message Fact-Check Gate
+
+Check what every error banner, toast or rejection claims against the live data on screen (schedule, open slots, balance, permissions). A message that contradicts it, such as "outside business hours" while the staff member works on another court at that time, is a P1 Trust Defect and an automatic HOLD. Never pass a check just because an error appeared.
+
+### 6. Real-Merchant Edit Torture
+
+Every walk does all three, a walk scoped to a changed area included:
+
+1. **Real front door:** start signed out, submit the empty sign-in form, then sign in for real (Playground Demo sign-in). Never 100% stubs or pre-seeded tokens.
+2. **Messy edit:** change an existing confirmed booking, such as swapping staff across courts or schedules. Use a `QA-` booking, and judge each rejection by rule 5.
+3. **Open dialog:** hold an edit dialog open for 20 seconds on a busy demo store. Zero background refresh flicker, and it loads fast.
 
 ## Eight defect-catching gates
 
@@ -113,8 +129,9 @@ Every gate runs on every walk. The sources are Baymard, Apple HIG and NN/g.
 
 Save screenshots and working files under `blueDevil:~/projects/<project>/fileServer/sales/<YYYY-MM-DD>-<slug>/`, and never commit them. Post this report on the GitHub issue:
 
-1. **Verdict line:** `UX-UI-WALK: PASS | HOLD`. Any open P0 or P1, or any NOT RUN gate or mission, means HOLD. A mobile release walk also posts `UI-WALK-MOBILE: PASS` or `HOLD`.
-2. **Gate Summary:** one row per gate, A to H: result, evidence, opened PNG paths.
+1. **Verdict line:** `UX-UI-WALK: PASS | HOLD`. Any open P0 or P1, or any NOT RUN gate, mission or rule 5 or 6 check, means HOLD. A mobile release walk also posts `UI-WALK-MOBILE: PASS` or `HOLD`.
+2. **Gate Summary:** one row per gate, A to H, plus one for the Error-Message Fact-Check Gate and one for each Real-Merchant Edit Torture step: result, evidence, opened PNG paths.
 3. **Journey Matrix:** one row per mission, M1 to M6, per surface walked (Web, iOS, Android): result and PNG paths.
 4. **Defects Filed:** issue number and severity, split into `ready-for-agent` (the correct result is clear) and `ready-for-human` (the owner must choose).
-5. **Cleanup receipt:** each `QA-` record created and how it was removed, and every simulator, emulator, browser or dev server you started and shut down.
+5. **Four answers:** Q1 to Q4 in plain words, with every friction note, even on a PASS.
+6. **Cleanup receipt:** each `QA-` record created and how it was removed, and every simulator, emulator, browser or dev server you started and shut down.

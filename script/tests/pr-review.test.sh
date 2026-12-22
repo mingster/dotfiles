@@ -276,6 +276,9 @@ grep -qi 'changelog' "$tmp/claude-args" || fail "prompt says changelog-only clai
 for phrase in 'data loss or corruption' 'a security or permission hole' 'a main user flow that breaks' \
   'an acceptance line that is not met' 'a failed write (create, update, delete, payment)' "'Notes:' heading" \
   "'Class: mechanical'" "'Class: repeat'" "'Class: design'" 'When unsure, design.' \
+  "'Class: lazy-test'" 'unit test of a pure helper' 'mocks away the screen' 'empty or invalid state' \
+  'collapses distinct failure causes' 'except blocker kind (6)' \
+  'friction alone is never a FAIL' \
   'When unsure whether data or money can be lost, FAIL.' 'A note must never hide a blocker.'; do
   grep -Fq -- "$phrase" "$tmp/claude-args" || fail "prompt names: $phrase"
 done
@@ -798,6 +801,28 @@ printf 'Review: FAIL\nBroken in web/src/a.ts.\n' > "$tmp/answer"
 run
 [ "$(line2)" = "Class: design agent=claude" ] || fail "a FAIL with no class records design: $(line2)"
 
+# #2855: lazy-test is its own class, bare or in markdown; a word that is not a class still records design.
+for stated in 'Class: lazy-test' '**Class: lazy-test**' '- Class: `lazy-test`'; do
+  printf 'Review: FAIL\n%s\nOnly a helper test covers the sign-in button.\n' "$stated" > "$tmp/answer"
+  run
+  [ "$(line2)" = "Class: lazy-test agent=claude" ] || fail "($stated) records lazy-test: $(line2)"
+  [ "$(grep -c 'Class:' "$tmp/posted")" -eq 1 ] || fail "($stated) leaves one Class line"
+  ! grep -q 'needs-redesign' "$tmp/calls" || fail "a first lazy-test FAIL adds no label"
+done
+for stated in 'Class: lazy' 'Class: lazytest' 'Class: lazy-tests' 'Class: test' 'Class: mechanical-ish'; do
+  printf 'Review: FAIL\n%s\nDefect.\n' "$stated" > "$tmp/answer"
+  run
+  [ "$(line2)" = "Class: design agent=claude" ] || fail "an unknown class ($stated) records design: $(line2)"
+done
+# An earlier lazy-test FAIL keeps its class and its reviewer in the fix round.
+issue_comments_set "$(printf 'Review: FAIL head=%s model=opus\nClass: lazy-test agent=claude\nno tap' "$h1")"
+printf 'Review: FAIL\nClass: mechanical\nNew miss.\n' > "$tmp/answer"
+FAKE_GATE_SEQ="claude:sonnet claude:opus" run
+[ "$(cat "$tmp/claude-models")" = opus ] || fail "the fix round runs the lazy-test FAIL's reviewer: $(cat "$tmp/claude-models")"
+grep -q '^## Earlier FAIL 1 (recorded class: lazy-test)' "$tmp/seen-prior-fails" || fail "an earlier lazy-test FAIL keeps its class"
+grep -q 'Third patch allowed' "$tmp/posted" || fail "a mechanical FAIL after a lazy-test FAIL allows a third patch"
+grep -q 'or the earlier finding was blocker kind (6)' "$tmp/claude-args" || fail "a fix round never waives the missing real UI test"
+
 # A second FAIL with Class: mechanical gets one more patch, and a later head still reviews.
 issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: design agent=claude\nfirst defect' "$h1")"
 printf 'Review: FAIL\n**Class: mechanical**\nNew miss.\n' > "$tmp/answer"
@@ -813,7 +838,7 @@ PR_HEAD=$hN run
 grep -q "^Review: PASS head=$hN" "$tmp/posted" || fail "the third patch PASS is posted"
 
 # A second FAIL that is design, repeat, unclassed, or mechanical with a Still broken line: Redesign due.
-for second in 'Class: design' 'Class: repeat' 'no class here' $'Class: mechanical\nStill broken: the guard: still empty'; do
+for second in 'Class: design' 'Class: repeat' 'Class: lazy-test' 'no class here' $'Class: mechanical\nStill broken: the guard: still empty'; do
   issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: mechanical agent=claude\nfirst' "$h1")"
   printf 'Review: FAIL\n%s\nDefect.\n' "$second" > "$tmp/answer"
   run
@@ -936,6 +961,14 @@ printf 'Review: FAIL\nClass: mechanical\nfirst.\n' > "$tmp/answer"
 printf 'Review: FAIL\nClass: repeat\nsecond.\n' > "$tmp/answer2"
 FAKE_DUAL_DISAGREE=1 run
 [ "$(line2)" = "Class: repeat agent=claude" ] || fail "two FAIL money runs record the worst class: $(line2)"
+# #2855: lazy-test sits between mechanical and design.
+for pair in 'mechanical lazy-test lazy-test' 'lazy-test mechanical lazy-test' 'lazy-test design design' 'repeat lazy-test repeat'; do
+  read -r one two want <<<"$pair"
+  printf 'Review: FAIL\nClass: %s\nfirst.\n' "$one" > "$tmp/answer"
+  printf 'Review: FAIL\nClass: %s\nsecond.\n' "$two" > "$tmp/answer2"
+  FAKE_DUAL_DISAGREE=1 run
+  [ "$(line2)" = "Class: $want agent=claude" ] || fail "money runs $one and $two record $want: $(line2)"
+done
 rm -f "$tmp/answer2"
 echo web/src/a.ts > "$tmp/files"
 

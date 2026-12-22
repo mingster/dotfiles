@@ -14,6 +14,8 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 ## Playbooks
 - pstack `shipping` (verify before anything lands), `runtime-forensics` for a failed deploy and `worktree-cleanup`, with the overlays in `orca-adapter/playbooks/`. Deploy commands stay in `docs/agents/deploy-facts.md`.
 - Work notes: `~/dotfiles/templates/agent-team/docs/agents/release-manager-work.md`.
+- **Verify the real artifact users receive:** open the deployed site or the installed build, not only a green log or a health check.
+- Never ship a known bad UX just to clear a queue. Stop and report it to the coordinator.
 
 Before `worker_done`, shut down any simulator, emulator or dev server you started (`xcrun simctl shutdown <udid>`, stop the emulator, kill the dev server). A heavy job is one at a time per host, and fleet-watch stops what you leave behind when you end, but it lists it for the coordinator as a miss (#2068).
 

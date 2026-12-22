@@ -1,6 +1,23 @@
 # Quality gates for web projects
 
-Read this before adding or changing lint rules, biome config, or eslint config in a web project bootstrapped with agent-team.sh.
+Read this before adding or changing lint rules, biome config, or eslint config in a web project bootstrapped with agent-team.sh, and before opening or verifying a PR that changes an interactive control or a validation error on any platform.
+
+## Owner mindset and four questions (owner 2026-12-22)
+
+Your job is not to make tests green or tick boxes. Prove the owner will NOT hit an obvious bug in the first 30 seconds on a real phone or iPad. Assume your first version has a glaring flaw a 5 second user would hit, and hunt it down before the PR opens.
+
+Before you finish a UI change, a validation change or a walk, answer these honestly in plain words:
+
+1. **Q1 Real user from zero:** did I do what a real user does, with no stubs, no shortcuts and no pure helper substitutes?
+2. **Q2 Honest reaction:** when I do the wrong thing (empty, invalid, conflicting), does the app visibly react AND tell the truth against what is on screen?
+3. **Q3 Annoyance:** does anything feel annoying, slow, flickering or broken in the background, even if nothing crashed?
+4. **Q4 Owner's 5 seconds:** if the owner opens this tomorrow, what is the FIRST thing that would piss them off?
+
+A builder answers under `## Self-check` with evidence: the exact buttons tapped on the real rendered UI (XCUITest, Playwright or Simulator), what an empty or invalid tap showed, and screenshots. For a validation change with no UI, answer Q2.
+
+**No Lying Errors:** each failure cause has its own factual message and a negative-path test. Never a generic catch-all or a fake value, such as all closed hours for a facility mismatch. A sign-in error may stay generic where the cause would reveal whether an account exists.
+
+`script/pr-review.sh` rejects helper-only or mocked-out UI proof, and lying errors, with `Review: FAIL` and `Class: lazy-test`. The builder then stops and reports, as for `design`.
 
 ## Pre-PR check script
 
