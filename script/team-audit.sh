@@ -32,11 +32,13 @@
 #             A repo with none falls back to commits since 2026-11-03.
 #
 # --check adds unified repo discovery (fleet-watch repo_roots, falling back to script/team-audit.local.conf,
-# always including mingster/dotfiles per #2403) and four unified checks:
+# always including mingster/dotfiles per #2403) and five unified checks:
 #   pipeline-regression  script/check-pipeline-regression.sh --root DOTFILES
 #   agent-guide          script/check-agent-guide.sh (plus --project when .claude/skills exists)
 #   pipeline-sla         script/check-pipeline-sla.py --check --json (or TEAM_AUDIT_SLA_SNAPSHOT)
 #   ci-perf              script/check-ci-perf.py --check --json (or TEAM_AUDIT_CI_PERF_SNAPSHOT)
+#   runner-capability    script/lib/audit_runner_capability.py: 2 or more failed head-checks receipts in 24h that name a
+#                        capability the runner lacks (Playwright browser, tool, database host, Xcode)
 #
 # --report runs --check, then script/team-audit-metrics.ts per project (two gh calls each, stage
 # times from the dispatch log TEAM_AUDIT_DISPATCHES, default ~/agent-state/team-dispatches.tsv, rows of
@@ -142,7 +144,7 @@ ISSUE_REPO="${TEAM_AUDIT_ISSUE_REPO:-mingster/dotfiles}"
 PROJECTS=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    -h|--help) sed -n '2,60p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,62p' "$0"; exit 0 ;;
     --check) check_mode=1; shift ;;
     --report) report=1; shift ;;
     --auto-file) auto_file=1; shift ;;
@@ -417,6 +419,7 @@ AUTO_FILE_DOMAINS = frozenset((
     "agent-guide",
     "tier0-audit",
     "observation",
+    "runner-capability",
 ))
 
 DEFAULT_ALLOWED_FILE = {
@@ -431,6 +434,7 @@ DEFAULT_ALLOWED_FILE = {
     "agent-guide": "script/check-agent-guide.sh",
     "tier0-audit": "script/tier0-audit.py",
     "observation": "script/team-audit.sh",
+    "runner-capability": "script/head-checks.sh",
 }
 
 DEFAULT_VERIFY_CMD = {
@@ -568,6 +572,10 @@ def make_fingerprint_and_key(domain, detail, key_hint=None):
     elif domain == "observation":
         base = key_hint if key_hint is not None else re.sub(r"\s+\(logged\s.*$", "", detail)
         key = slugify(base)
+    elif domain == "runner-capability":
+        # Repo and pattern only: the count, hosts and PRs change between runs.
+        m = re.match(r"(\S+): .*\(([a-z-]+);", detail)
+        key = slugify(f"{m.group(2)}-{m.group(1)}") if m else slugify(detail.split(":", 1)[0])
     else:
         key = slugify(detail)
     return f"{domain}:{key}", key
@@ -1473,6 +1481,28 @@ for f in data.get("findings") or []:
       echo "WARN ci-perf: ${err_line:-exit $ci_rc}"
     fi
     rm -f "$ci_err"
+  fi
+
+  # 5. runner-capability (repeated head-checks failures on a runner that lacks a needed capability, #2849)
+  rc_script="$HERE/lib/audit_runner_capability.py"
+  if [ ! -f "$rc_script" ]; then
+    echo "WARN runner-capability: missing $rc_script; skipped"
+  elif [ "${TEAM_AUDIT_SKIP_LIVE_CHECKS:-0}" = "1" ]; then
+    echo "WARN runner-capability: skipped (TEAM_AUDIT_SKIP_LIVE_CHECKS=1)"
+  else
+    cap_args=()
+    for r in "${UNIFIED_REPOS[@]}"; do cap_args+=(--repo "$r"); done
+    [ -n "$NOW_OVERRIDE" ] && cap_args+=(--now "$NOW_OVERRIDE")
+    if cap_out=$(python3 "$rc_script" "${cap_args[@]}" 2>&1); then
+      while IFS=$'\t' read -r kind detail; do
+        case "$kind" in
+          W) echo "WARN runner-capability: $detail" ;;
+          F) finding runner-capability "$detail" ;;
+        esac
+      done <<< "$cap_out"
+    else
+      echo "WARN runner-capability: $(echo "$cap_out" | tail -n 1)"
+    fi
   fi
 fi
 
