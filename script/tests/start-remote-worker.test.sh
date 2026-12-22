@@ -73,6 +73,12 @@ refuses 'malformed title' --task-title '123|fullstack-dev'
 refuses 'malformed title' --task-title '#123|qa-sdet|'
 refuses "unknown role 'unknown-role'" --task-title '#123|unknown-role'
 
+refuses "malformed title 'Fix bug'" --task task_1 --retry-of ctx_1 --task-title 'Fix bug'
+refuses 'no title given' --task task_1
+start --task task_1 --retry-of ctx_1
+[ "$ec" = 0 ] && grep -q '^orchestration worker-start .*--task task_1 --retry-of ctx_1' "$tmp/orca.log" && ok \
+  || bad "a retry of an existing task needs no title (ec=$ec) $(cat "$tmp/err")"
+
 start --title '#123|qa-sdet' --task-title 'Fix bug'
 [ "$ec" = 2 ] && grep -q 'title given twice' "$tmp/err" && ok || bad "two titles should exit 2 (ec=$ec) $(cat "$tmp/err")"
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Same arguments as Orca worker-start, requiring --on, --agent and --task-title (or --title, passed on as --task-title).
 # Usage: start-remote-worker.sh --on <environment> --agent <agent> --task-title "#<issue>|<role>[|<suffix>]" [--worktree <selector>] [--model <model>] [--json] [other worker-start flags]
-# Refused (exit 2): --terminal, --environment, --pairing-code, a missing or malformed title, an unknown role (#2845). -h and --help print the usage and exit 0.
+# Refused (exit 2): --terminal, --environment, --pairing-code, a missing or malformed title, an unknown role (#2845). A --retry-of start needs no title. -h and --help print the usage and exit 0.
 # Exit 4: --agent antigravity on a host marked signed out of agy (agy-signin.py usable), or a pull lock still held there.
 # Probe the execution environment's login-shell PATH before creating a worker.
 set -euo pipefail
@@ -10,10 +10,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/lib/pr-review-gates.sh"
 orca=${ORCA_CLI_COMMAND:-orca}
 usage='Usage: start-remote-worker.sh --on <environment> --agent <agent> --task-title "#<issue>|<role>[|<suffix>]" [--worktree <selector>] [--model <model>] [--json] [other worker-start flags]
-Refused with exit 2: --terminal, --environment, --pairing-code, a missing or malformed title, an unknown role.'
+Refused with exit 2: --terminal, --environment, --pairing-code, a missing or malformed title, an unknown role. A --retry-of start needs no title.'
 case "${1:-}" in -h|--help) printf '%s\n' "$usage"; exit 0 ;; esac
 args=("$@")
-environment='' agent='' worktree='' model='' title=''
+environment='' agent='' worktree='' model='' title='' retry_of=''
 while [ $# -gt 0 ]; do
   case "$1" in
     --on|--agent|--worktree|--model)
@@ -33,6 +33,7 @@ while [ $# -gt 0 ]; do
       title=$2
       args[${#args[@]} - $#]=--task-title # Orca knows only this name
       shift 2 ;;
+    --retry-of) [ $# -ge 2 ] || { echo "start-remote-worker: $1 needs a value" >&2; exit 2; }; retry_of=$2; shift 2 ;;
     *) [ $# -ge 2 ] || { echo "start-remote-worker: $1 needs a value" >&2; exit 2; }; shift 2 ;;
   esac
 done
@@ -50,11 +51,14 @@ known_role() { # <role>: a row in role-colors.tsv, a team role file, or a builde
   [ -f "$root/templates/agent-team/.claude/agents/$1.md" ] \
     || awk -F'\t' -v r="$1" '$1 == r { f = 1 } END { exit !f }' "$root/.agents/skills/orca-team/role-colors.tsv"
 }
-[ -n "$title" ] || refuse_title 'no title given'
-[[ $title =~ ^#[0-9]+\|[a-z][a-z-]*(\|.+)?$ ]] || refuse_title "malformed title '$title'"
-title_role=${title#*|}
-title_role=${title_role%%|*}
-known_role "$title_role" || refuse_title "unknown role '$title_role' in title '$title'"
+# A --retry-of start reuses a task that already has its title, and worker-startup.sh sends none for it.
+if [ -n "$title" ] || [ -z "$retry_of" ]; then
+  [ -n "$title" ] || refuse_title 'no title given'
+  [[ $title =~ ^#[0-9]+\|[a-z][a-z-]*(\|.+)?$ ]] || refuse_title "malformed title '$title'"
+  title_role=${title#*|}
+  title_role=${title_role%%|*}
+  known_role "$title_role" || refuse_title "unknown role '$title_role' in title '$title'"
+fi
 # A host signed out of agy cannot start antigravity: refuse before any Orca call (#1966).
 if [ "$agent" = antigravity ] && ! python3 "$here/agy-signin.py" usable --agent "$agent" --host "$environment"; then
   echo "start-remote-worker: refused: $environment is not signed in to agy" >&2; exit 4
