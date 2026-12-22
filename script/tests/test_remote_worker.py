@@ -73,7 +73,8 @@ else: sys.exit(99)
     def launch(self, agent='antigravity', worktree='path:/srv/fixture'):
         return subprocess.run(['bash', str(ROOT / 'script/start-remote-worker.sh'),
                                '--on', 'fixture-environment', '--agent', agent,
-                               '--worktree', worktree, '--spec', 'Fixture task'],
+                               '--worktree', worktree, '--spec', 'Fixture task',
+                               '--task-title', '#123|fullstack-dev'],
                               env=self.env, capture_output=True, text=True)
 
     def run_args(self, *argv):
@@ -100,7 +101,7 @@ else: sys.exit(99)
             with self.subTest(flag=flag):
                 result = self.run_args(flag)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                for name in ('--on', '--agent', '--worktree', '--model', '--json',
+                for name in ('--on', '--agent', '--task-title', '--worktree', '--model', '--json',
                              '--terminal', '--environment', '--pairing-code'):
                     self.assertIn(name, result.stdout)
                 self.assertFalse(self.log.exists())
@@ -109,7 +110,8 @@ else: sys.exit(99)
         (self.bin / 'agy').write_text('#!/bin/sh\nexit 0\n')
         (self.bin / 'agy').chmod(0o700)
         result = self.run_args('--on', 'fixture-environment', '--agent', 'antigravity',
-                               '--worktree', 'path:/srv/fixture', '--spec', 'x')
+                               '--worktree', 'path:/srv/fixture', '--spec', 'x',
+                               '--task-title', '#123|fullstack-dev')
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_antigravity_on_a_host_signed_out_of_agy_exits_4_before_any_orca_call(self):

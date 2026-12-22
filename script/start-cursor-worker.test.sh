@@ -44,7 +44,7 @@ esac
 STUB
 chmod +x "$ORCA_CLI_COMMAND"
 printf 'Do the fixture task.\n' > "$tmp/spec"
-launch() { bash "$root/script/start-cursor-worker.sh" --run run_fixture --spec "$tmp/spec" --title 'fullstack-dev - fixture' --model composer-2.5 --from term_fixture "$@"; }
+launch() { bash "$root/script/start-cursor-worker.sh" --run run_fixture --spec "$tmp/spec" --title '#123|fullstack-dev' --model composer-2.5 --from term_fixture "$@"; }
 for strong in elon architect-pm secops-finops; do
   : > "$CURSOR_TEST_LOG"
   if launch --title "$strong - fixture job" --worktree-path '/tmp/example.repo/work tree.v1' >"$tmp/result" 2>&1; then

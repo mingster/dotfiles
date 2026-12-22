@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # bin/agy with a fake agy: the SSH variables are gone, arguments pass through, no agy is an error.
 here=$(cd "$(dirname "$0")/../../bin" && pwd)
+# shellcheck source=lib/asdf-pin.sh
+. "$here/../script/tests/lib/asdf-pin.sh"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 pass=0; fail=0
 check() { if [ "$2" = 0 ]; then pass=$((pass+1)); echo "ok   $1"; else fail=$((fail+1)); echo "FAIL $1"; fi; }
