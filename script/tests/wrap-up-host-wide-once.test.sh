@@ -23,6 +23,7 @@ printf '%s\n' "$*" >> "$ORCA_LOG"
 case "$*" in
   'terminal list --json') echo '{"ok":true,"result":{"terminals":[]}}' ;;
   'environment list --json') echo '{"ok":true,"result":{"environments":[]}}' ;;
+  'orchestration run-list'*) echo '{"ok":true,"result":{"runs":[],"page":{"hasMore":false}}}' ;;
   *) echo '{"ok":true,"result":{"workers":[],"worktrees":[],"page":{"hasMore":false}}}' ;;
 esac
 FAKE

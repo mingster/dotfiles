@@ -583,3 +583,48 @@ WRAP_UP_CLONE_ROOT="$croot/" bash "$here/wrap-up.sh" --apply > "$tmp/output"
 [ -d "$tmp/darwin/X/com.google.Chrome.dev.code_sign_clone/code_sign_clone.x-held" ] || { echo 'held X clone removed'; exit 1; }
 rm -f "$tmp/bin/lsof"
 echo 'ok chrome clones in the sibling X dir are removed unless held open'
+
+# #2836: dispatch discovery reads the states that are not released, never one list per past Run, asks each paired host once,
+# and a paired host that hangs leaves this host's closes and worktree prune alone.
+rm -rf "$fake"; mkdir -p "$fake"
+git worktree add -q --detach "$tmp/idle-2836" main
+cat > "$tmp/bin/orca-2836" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s|%s\n' "${ORCA_TERMINAL_HANDLE:-}" "$*" >> "$FAKE_DIR/calls"
+case "$*" in
+  'environment list'*) echo '{"ok":true,"result":{"environments":[{"id":"env-a","name":"miniu"},{"id":"env-dup","name":"MiniU"},{"id":"local","name":"local"},{"id":"env-slow","name":"slow"}]}}' ;;
+  *--environment\ env-slow*) exec sleep 30 ;;
+  *'terminal list --environment'*) echo '{"ok":true,"result":{"terminals":[]}}' ;;
+  *'terminal list'*) echo '{"ok":true,"result":{"terminals":[{"handle":"t-shell","worktreePath":"/nowhere/x","connected":true,"writable":true}]}}' ;;
+  *'terminal show'*) exit 1 ;;
+  *'terminal close'*) ;;
+  *run-list*) echo '{"ok":true,"result":{"runs":[{"id":"run-1"},{"id":"run-2"},{"id":"run-3"}]}}' ;;
+  *worker-list*--terminal-state*) [ -z "${FAKE_OLD_ORCA:-}" ] || { echo '{"ok":false,"error":{"code":"invalid_argument","message":"Unknown flag --terminal-state for command: orchestration worker-list"}}'; exit 1; }
+    echo '{"ok":true,"result":{"workers":[],"scope":{"source":"all"}}}' ;;
+  *worker-list*--cursor*) echo '{"ok":true,"result":{"workers":[],"scope":{"source":"all"}}}' ;;
+  # The per-Run fallback ends on its first page. The unfiltered list has a next page: history that must not be followed.
+  *worker-list*--run*) echo '{"ok":true,"result":{"workers":[],"scope":{"source":"flag"}}}' ;;
+  *worker-list*) echo '{"ok":true,"result":{"workers":[{"dispatchId":"d-old","state":"released","terminalState":"released"}],"nextCursor":"c2","scope":{"source":"all"}}}' ;;
+  *'worktree list'*) echo '{"ok":true,"result":{"worktrees":[]}}' ;;
+esac
+FAKE
+chmod +x "$tmp/bin/orca-2836"
+export ORCA_CLI_COMMAND="$tmp/bin/orca-2836" ORCA_TERMINAL_HANDLE=t-own
+WRAP_UP_CALL_TIMEOUT=2 bash "$here/wrap-up.sh" --dry-run > "$tmp/output" 2> "$tmp/stderr" || true
+! grep -q -- 'worker-list.*--run' "$fake/calls" || { echo 'FAIL looped over past Runs'; cat "$fake/calls"; exit 1; }
+for state in active reclaimable retained release_pending release_unknown; do
+  grep -q "^|orchestration worker-list --terminal-state $state " "$fake/calls" || { echo "FAIL $state not read, or read with a bound handle"; cat "$fake/calls"; exit 1; }
+done
+[ "$(grep -c 'run-list --environment env-a ' "$fake/calls")" -eq 1 ] || { echo 'FAIL paired host not read once'; cat "$fake/calls"; exit 1; }
+! grep -Eq -- '--environment (env-dup|local)' "$fake/calls" || { echo 'FAIL read a duplicate or the local environment'; cat "$fake/calls"; exit 1; }
+! grep -q -- '--cursor' "$fake/calls" || { echo 'FAIL paged the released history'; cat "$fake/calls"; exit 1; }
+echo 'ok non-released workers are read without a Run loop, each paired host once'
+grep -Fq 'closing no terminals there' "$tmp/stderr" || { echo 'FAIL no warning for the slow host'; cat "$tmp/stderr"; exit 1; }
+grep -Fq "Remove worktree $real/idle-2836" "$tmp/output" || { echo 'FAIL a slow paired host stopped the local prune'; cat "$tmp/output" "$tmp/stderr"; exit 1; }
+grep -Fq 'Close terminal t-shell (local, ' "$tmp/output" || { echo 'FAIL a slow paired host stopped the local closes'; cat "$tmp/output"; exit 1; }
+echo 'ok a paired host that times out does not block the local worktree prune'
+rm -f "$fake/calls"
+FAKE_OLD_ORCA=1 WRAP_UP_CALL_TIMEOUT=2 bash "$here/wrap-up.sh" --dry-run > "$tmp/output" 2> "$tmp/stderr" || true
+grep -q 'worker-list --run run-3 ' "$fake/calls" || { echo 'FAIL no per-Run fallback'; cat "$fake/calls"; exit 1; }
+grep -Fq "Remove worktree $real/idle-2836" "$tmp/output" || { echo 'FAIL fallback kept the idle worktree'; cat "$tmp/output" "$tmp/stderr"; exit 1; }
+echo 'ok an Orca without --terminal-state falls back to the per-Run read'

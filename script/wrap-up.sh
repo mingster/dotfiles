@@ -1564,8 +1564,10 @@ orca=orca_call
 # by this run: a second pass over the environments, after the worktree step, closes those. Only a shell with no running
 # agent, at a path the environment no longer reports; scheduled rounds close those too. A running agent in a removed
 # worktree stays open until its dispatch settles (the gap: a manual run closes it).
-# worker-list without --run covers only the Run bound to the caller, and a Run can live on any Orca. So the inventory reads
-# every Run on this Orca and on every environment, and one inventory serves all of them; if any of it is unread, nothing closes.
+# worker-list without --run covers every Run only when the caller has no terminal handle, so the reads clear it. They ask for
+# the non released states plus the newest page, not one list per past Run (#2836). A Run can live on any Orca, so one inventory
+# of this Orca and the paired ones serves all of them. An unread local Orca closes nothing. An unread paired Orca (#2836)
+# only loses its own closes and releases: this host's closes and worktree prune go on without its records.
 # Each Orca is read directly, so no --include-remote: with it one unreachable host makes a whole Run answer ok:false.
 term_closed=0; term_kept=0
 main_path=$(git worktree list --porcelain | sed -n '1s/^worktree //p'); main_path=$(cd "$main_path" 2>/dev/null && pwd -P || printf '%s' "$main_path")
@@ -1629,53 +1631,126 @@ next_page_cursor() {
     elif (.workers | length) < 100 then ""
     else error("full page without a cursor") end' "$1" 2>/dev/null
 }
-# $tmp/h-local-pages keeps this host's pages: the worktree step below reuses them instead of paging the whole history again.
+# One worker-list page into $tmp/h-page. Clearing the terminal handle makes the list cover every Run, never only a bound one.
+# Returns 1 when the call failed and 2 when the answer is not a whole list: of every Run, or of the one --run names.
+worker_page() { # <env> [worker-list args...]
+  local env=$1 eargs=() scope=all
+  shift
+  [ "${1:-}" != --run ] || scope=flag
+  [ -z "$env" ] || eargs=(--environment "$env")
+  ORCA_TERMINAL_HANDLE='' "$orca" orchestration worker-list ${eargs[@]+"${eargs[@]}"} "$@" --json > "$tmp/h-page" 2>/dev/null || return 1
+  jq -e '.ok != false and (.result.workers | type == "array") and (.result.truncated != true)
+    and ((.result.scope.source // $scope) == $scope)' --arg scope "$scope" "$tmp/h-page" >/dev/null 2>&1 || return 2
+}
+# Appends every page of the states that are not released to $2: a worker that has not ended is in one of them. Returns 9
+# when this Orca has no --terminal-state, 1 or 2 as worker_page does, 3 on bad paging, 4 when the terminal budget is spent.
+read_open_workers() { # <env> <out> <1 when the terminal budget applies> [base call timeout]
+  local state cursor args rc
+  for state in active reclaimable retained release_pending release_unknown; do
+    cursor=''
+    : > "$tmp/h-cursors"
+    while :; do
+      if [ "$3" = 1 ]; then
+        ! terminal_budget_spent || return 4
+        terminal_cap_call_timeout "$4"
+      fi
+      args=(--terminal-state "$state" --limit 100); [ -z "$cursor" ] || args+=(--cursor "$cursor")
+      rc=0; worker_page "$1" "${args[@]}" || rc=$?
+      if [ "$rc" -ne 0 ]; then
+        ! jq -e '.error | .code == "invalid_argument" and (.message | test("terminal-state"))' "$tmp/h-page" >/dev/null 2>&1 || return 9
+        return "$rc"
+      fi
+      cat "$tmp/h-page" >> "$2"
+      cursor=$(next_page_cursor "$tmp/h-page") || return 3
+      [ -n "$cursor" ] || break
+      ! grep -Fxq -- "$cursor" "$tmp/h-cursors" || return 3
+      printf '%s\n' "$cursor" >> "$tmp/h-cursors"
+    done
+  done
+}
+# For an Orca without --terminal-state: every page of every Run in $tmp/h-runs, appended to $2.
+read_run_workers() { # <env> <out> <base call timeout>
+  local run cursor args
+  while IFS= read -r run <&3; do
+    cursor=''
+    : > "$tmp/h-cursors"
+    while :; do
+      ! terminal_budget_spent || return 4
+      terminal_cap_call_timeout "$3"
+      args=(--run "$run" --limit 100); [ -z "$cursor" ] || args+=(--cursor "$cursor")
+      worker_page "$1" "${args[@]}" || return 1
+      cat "$tmp/h-page" >> "$2"
+      cursor=$(next_page_cursor "$tmp/h-page") || return 3
+      [ -n "$cursor" ] || break
+      ! grep -Fxq -- "$cursor" "$tmp/h-cursors" || return 3
+      printf '%s\n' "$cursor" >> "$tmp/h-cursors"
+    done
+  done 3< "$tmp/h-runs"
+}
+# One Orca's dispatches. Nothing is added to the shared files unless the whole read succeeds, so a paired Orca that fails
+# half way leaves no partial record behind. $tmp/h-local-pages keeps this host's rows: the worktree step below reuses them.
 read_dispatches() {
-  local eargs=() wargs run run_cursor='' cursor base_call_timeout=$call_timeout
+  local eargs=() wargs run_cursor='' base_call_timeout=$call_timeout rc=0
   [ -z "$1" ] || eargs=(--environment "$1")
   : > "$tmp/h-runs"
   : > "$tmp/h-cursors"
+  : > "$tmp/h-run-coordinators"
+  : > "$tmp/h-env-pages"
+  # The Run list is for the coordinator terminals, which are never closed.
   while :; do
     if terminal_budget_spent; then
       echo 'Warning: terminal closes used their time limit; the rest wait for the next run.' >&2
-      defer_item 'terminals' 'time limit used; next run'; return 1
+      defer_item "terminals${1:+ on $1}" 'time limit used; next run'; return 1
     fi
     terminal_cap_call_timeout "$base_call_timeout"
     wargs=(); [ -z "$run_cursor" ] || wargs=(--cursor "$run_cursor")
     if ! "$orca" orchestration run-list ${eargs[@]+"${eargs[@]}"} ${wargs[@]+"${wargs[@]}"} --full --json > "$tmp/h-page" 2>/dev/null \
       || ! jq -e '.ok != false and (.result.runs | type == "array") and (.result.truncated != true)' "$tmp/h-page" >/dev/null 2>&1 \
       || ! run_cursor=$(next_page_cursor "$tmp/h-page") || grep -Fxq -- "$run_cursor" "$tmp/h-cursors"; then
-      echo "Warning: Run list incomplete on ${1:-local}; closing no terminals." >&2; return 1
+      echo "Warning: Run list incomplete on ${1:-local}; closing no terminals there." >&2; return 1
     fi
     jq -r '.result.runs[].id' "$tmp/h-page" >> "$tmp/h-runs"
-    jq -r '.result.runs[].coordinator_handle // empty' "$tmp/h-page" >> "$tmp/h-coordinators"
+    jq -r '.result.runs[].coordinator_handle // empty' "$tmp/h-page" >> "$tmp/h-run-coordinators"
     [ -n "$run_cursor" ] || break
     printf '%s\n' "$run_cursor" >> "$tmp/h-cursors"
   done
-  while IFS= read -r run <&3; do
-    cursor=''
-    : > "$tmp/h-cursors"
-    while :; do
-      if terminal_budget_spent; then
-        echo "Warning: dispatch discovery hit terminal time limit on ${1:-local}; closing no terminals." >&2
-        defer_item 'terminals' 'time limit used; next run'; return 1
-      fi
+  read_open_workers "$1" "$tmp/h-env-pages" 1 "$base_call_timeout" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    # The newest page adds a worker whose terminal is still starting, and the recently released ones whose leftover
+    # terminals still look connected.
+    if terminal_budget_spent; then rc=4
+    else
       terminal_cap_call_timeout "$base_call_timeout"
-      wargs=(--run "$run" --limit 100); [ -z "$cursor" ] || wargs+=(--cursor "$cursor")
-      if ! "$orca" orchestration worker-list ${eargs[@]+"${eargs[@]}"} "${wargs[@]}" --json > "$tmp/h-page" 2>/dev/null \
-        || ! jq -e '.ok != false and (.result.workers | type == "array") and (.result.truncated != true)' "$tmp/h-page" >/dev/null 2>&1; then
-        echo 'Warning: coordinator dispatch discovery failed; closing no terminals.' >&2; lookup_failed 'terminals' 'dispatch discovery failed; none closed'; return 1
-      fi
-      cat "$tmp/h-page" >> "$tmp/h-workers"
-      [ -n "$1" ] || cat "$tmp/h-page" >> "$tmp/h-local-pages"
-      jq -c --arg env "$1" '.result.workers[] | {env: $env, row: .}' "$tmp/h-page" >> "$tmp/h-release-rows" 2>/dev/null || true
-      if ! cursor=$(next_page_cursor "$tmp/h-page") || grep -Fxq -- "$cursor" "$tmp/h-cursors"; then
-        echo 'Warning: coordinator dispatch pagination incomplete; closing no terminals.' >&2; return 1
-      fi
-      [ -n "$cursor" ] || break
-      printf '%s\n' "$cursor" >> "$tmp/h-cursors"
-    done
-  done 3< "$tmp/h-runs"
+      worker_page "$1" --limit 100 || rc=$?
+      [ "$rc" -ne 0 ] || cat "$tmp/h-page" >> "$tmp/h-env-pages"
+    fi
+  elif [ "$rc" -eq 9 ]; then
+    rc=0; : > "$tmp/h-env-pages"
+    read_run_workers "$1" "$tmp/h-env-pages" "$base_call_timeout" || rc=$?
+  fi
+  case "$rc" in
+    0) ;;
+    3) echo "Warning: coordinator dispatch pagination incomplete on ${1:-local}; closing no terminals there." >&2; return 1 ;;
+    4) echo "Warning: dispatch discovery hit terminal time limit on ${1:-local}; closing no terminals there." >&2
+       defer_item "terminals${1:+ on $1}" 'time limit used; next run'; return 1 ;;
+    *) echo "Warning: coordinator dispatch discovery failed on ${1:-local}; closing no terminals there." >&2
+       lookup_failed "terminals${1:+ on $1}" 'dispatch discovery failed; none closed'; return 1 ;;
+  esac
+  # One row per dispatch: the state pages and the newest page overlap.
+  jq -s -c '{ok: true, result: {workers: ([.[].result.workers[]] | unique_by(.dispatchId // tojson))}}' "$tmp/h-env-pages" > "$tmp/h-env-rows" || return 1
+  cat "$tmp/h-run-coordinators" >> "$tmp/h-coordinators"
+  cat "$tmp/h-env-rows" >> "$tmp/h-workers"
+  [ -n "$1" ] || cat "$tmp/h-env-rows" >> "$tmp/h-local-pages"
+  jq -c --arg env "$1" '.result.workers[] | {env: $env, row: .}' "$tmp/h-env-rows" >> "$tmp/h-release-rows"
+}
+# Paired environments, once each by name, else id, ignoring case. This host's own entry is left out.
+remote_env_ids() {
+  jq -r --arg host "$(host_short)" '($host | ascii_downcase) as $h
+    | [.result.environments[]
+       | {id: (.id // .name // ""), key: ((.name // .id // "") | ascii_downcase), own: ((.id // "") | ascii_downcase)}
+       | select(.id != "" and .own != "local" and .key != "local" and ($h == "" or .key != $h))]
+    | reduce .[] as $e ([]; if any(.[]; .key == $e.key or .id == $e.id) then . else . + [$e] end)
+    | .[].id' "$tmp/envs"
 }
 terminal_cap_call_timeout() { # <base call timeout>: cap call_timeout inside terminal_dispatches to remaining terminal budget
   local base=$1 rem
@@ -1693,18 +1768,23 @@ terminal_dispatches() {
   : > "$tmp/h-local-pages"
   : > "$tmp/h-coordinators"
   : > "$tmp/h-release-rows"
+  : > "$tmp/env-ids"
+  # This host first: its rows protect the worktrees whatever the paired hosts do.
+  read_dispatches '' || return 1
+  local_dispatches_ok=1
   terminal_cap_call_timeout "$base_call_timeout"
   if ! "$orca" environment list --json > "$tmp/envs" 2>/dev/null || ! jq -e '.ok != false and (.result.environments | type == "array") and (.result.truncated != true)' "$tmp/envs" >/dev/null 2>&1; then
     echo 'Warning: Orca environment list unavailable; closing no terminals.' >&2; return 1
   fi
-  read_dispatches '' || return 1
+  # A paired Orca that cannot be read is left out of env-ids, so nothing is closed or released there.
   while IFS= read -r env_id <&3; do
+    [ -n "$env_id" ] || continue
     if terminal_budget_spent; then
-      echo 'Warning: terminal closes used their time limit; the rest wait for the next run.' >&2
-      defer_item 'terminals' 'time limit used; next run'; return 1
+      echo "Warning: terminal closes used their time limit; $env_id waits for the next run." >&2
+      defer_item "terminals on $env_id" 'time limit used; next run'; continue
     fi
-    [ -z "$env_id" ] || read_dispatches "$env_id" || return 1
-  done 3< <(jq -r '.result.environments[] | .id // .name // empty' "$tmp/envs")
+    if read_dispatches "$env_id"; then printf '%s\n' "$env_id" >> "$tmp/env-ids"; fi
+  done 3< <(remote_env_ids)
 }
 # A scheduled child gives the terminal step its own budget, so slow remote listings and closes cannot spend the repo's time
 # before the worktree prune, which is the step that frees disk. What is left waits for the next round.
@@ -1946,6 +2026,7 @@ release_finished_workers() {
     | unique_by([.[0], .[1]])[] | @tsv' "$tmp/h-release-rows")
 }
 terminal_step_start=$SECONDS
+local_dispatches_ok=0
 if [ "$host_wide" -eq 1 ] && command -v "$orca_bin" >/dev/null 2>&1 && terminal_dispatches; then
   terminals_read=1
   terminal_step_start=$SECONDS
@@ -1953,11 +2034,11 @@ if [ "$host_wide" -eq 1 ] && command -v "$orca_bin" >/dev/null 2>&1 && terminal_
   while IFS= read -r env_id; do
     [ -z "$env_id" ] || ! terminal_budget_spent || { defer_item "terminals on $env_id" 'time limit used; next run'; continue; }
     [ -z "$env_id" ] || close_finished_terminals "$env_id"
-  done < <(jq -r '.result.environments[] | .id // .name // empty' "$tmp/envs")
+  done < "$tmp/env-ids"
   [ -z "${WRAP_UP_SCHEDULED_CHILD:-}" ] || printf 'step terminals seconds=%s\n' "$SECONDS"
 fi
 gone_dispatches=${WRAP_UP_STATE_DIR-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team}/wrap-up-gone-dispatches
-if [ "$host_wide" -eq 1 ] && [ "$terminals_read" -eq 0 ] && terminal_budget_spent; then
+if [ "$host_wide" -eq 1 ] && [ "$local_dispatches_ok" -eq 0 ] && terminal_budget_spent; then
   echo 'Warning: Orca dispatch discovery hit terminal time limit; retaining all worktrees this run.' >&2
   defer_item 'worktrees' 'terminal discovery time limit used; all kept'
   echo '*' >> "$tmp/active"
@@ -1992,15 +2073,35 @@ elif command -v "$orca_bin" >/dev/null 2>&1; then
     if [ -n "$snapshot" ] && [ -s "$snapshot.pages" ] && cp "$snapshot.pages" "$tmp/worker-pages" && cp "$snapshot.active" "$tmp/active"; then
       cached="$tmp/worker-pages" from_snapshot=1
       [ ! -s "$snapshot.run" ] || dispatch_run=1
-    elif [ "$terminals_read" -eq 1 ] && [ -s "$tmp/h-local-pages" ]; then
+    elif [ "$local_dispatches_ok" -eq 1 ] && [ -s "$tmp/h-local-pages" ]; then
       cp "$tmp/h-local-pages" "$tmp/worker-pages"; cached="$tmp/worker-pages"
       resolve_dispatch_rows "$tmp/worker-pages"
     fi
     [ -z "$cached" ] || { cp "$cached" "$tmp/workers-cached"; cached="$tmp/workers-cached"; }
+    # The states that are not released first. With them read, the newest page is enough (#2836): following it would walk
+    # every released dispatch. An Orca without the filter pages the whole list as before.
+    : > "$tmp/open-pages"
+    open_rc=0; read_open_workers '' "$tmp/open-pages" 0 || open_rc=$?
+    case "$open_rc" in
+      0)
+        jq -s -c --slurpfile old "${cached:-/dev/null}" '([$old[].result.workers[] | {key: (.dispatchId // ""), value: .}] | from_entries) as $seen
+          | {ok: true, result: {workers: ([.[].result.workers[] | select($seen[.dispatchId // ""] != .)] | unique_by(.dispatchId // tojson))}}' "$tmp/open-pages" > "$tmp/open-new"
+        cat "$tmp/open-new" >> "$tmp/worker-pages"
+        resolve_dispatch_rows "$tmp/open-new"
+        # So the newest page below does not ask about the same rows again.
+        cat "$tmp/open-new" >> "$tmp/workers-cached"; cached="$tmp/workers-cached" ;;
+      9) ;;
+      3) echo 'Warning: worker-list paging incomplete; retaining all worktrees.' >&2; fail_item 'worktrees' 'worker-list paging incomplete; all kept'
+         echo '*' >> "$tmp/active" ;;
+      2) echo 'Warning: unexpected worker-list page shape; retaining all worktrees.' >&2; fail_item 'worktrees' 'worker-list page unreadable; all kept'
+         echo '*' >> "$tmp/active" ;;
+      *) echo 'Warning: dispatch discovery failed; retaining all worktrees.' >&2; lookup_failed 'worktrees' 'dispatch discovery failed; all kept'
+         echo '*' >> "$tmp/active" ;;
+    esac
     cursor=''
-    while :; do
+    while [ "$open_rc" -eq 0 ] || [ "$open_rc" -eq 9 ]; do
       args=(); [ -z "$cursor" ] || args=(--cursor "$cursor")
-      if ! "$orca" orchestration worker-list ${args[@]+"${args[@]}"} --json > "$tmp/workers"; then
+      if ! ORCA_TERMINAL_HANDLE='' "$orca" orchestration worker-list ${args[@]+"${args[@]}"} --json > "$tmp/workers"; then
         echo 'Warning: dispatch discovery failed; retaining all worktrees.' >&2; lookup_failed 'worktrees' 'dispatch discovery failed; all kept'
         echo '*' >> "$tmp/active"; break
       fi
@@ -2019,6 +2120,7 @@ elif command -v "$orca_bin" >/dev/null 2>&1; then
         cat "$tmp/workers" >> "$tmp/worker-pages"
         resolve_dispatch_rows "$tmp/workers"
       fi
+      [ "$open_rc" -ne 0 ] || break
       if ! cursor=$(next_page_cursor "$tmp/workers") || grep -Fxq -- "$cursor" "$tmp/w-cursors"; then
         echo 'Warning: worker-list paging incomplete; retaining all worktrees.' >&2; fail_item 'worktrees' 'worker-list paging incomplete; all kept'
         echo '*' >> "$tmp/active"; break
@@ -2793,7 +2895,7 @@ if [ "$terminals_read" -eq 1 ] && [ -s "$tmp/removed-paths" ]; then
   while IFS= read -r env_id; do
     [ -z "$env_id" ] || ! terminal_budget_spent || continue
     [ -z "$env_id" ] || close_finished_terminals "$env_id" 1
-  done < <(jq -r '.result.environments[] | .id // .name // empty' "$tmp/envs")
+  done < "$tmp/env-ids"
 fi
 [ -z "${WRAP_UP_SCHEDULED_CHILD:-}" ] || printf 'step worktrees seconds=%s\n' "$SECONDS"
 # Release is after terminal and worktree cleanup. A failed release is recorded and does not undo a close.
