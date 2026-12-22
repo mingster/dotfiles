@@ -1,6 +1,24 @@
 # Quality gates for web projects
 
-Read this before adding or changing lint rules, biome config, or eslint config in a web project bootstrapped with agent-team.sh.
+Read this before adding or changing lint rules, biome config, or eslint config in a web project bootstrapped with agent-team.sh, and before opening or verifying a PR that changes an interactive control or a validation error on any platform.
+
+## Real UI proof (owner 2026-12-22)
+
+A PR that adds or changes an interactive control (button, form, dialog, sheet, picker) proves it on the real rendered UI with XCUITest, Playwright or a Simulator tap. A unit test of a pure helper never counts, and neither does a test that mocks away the screen. Put this list in the PR body under `## Self-check`:
+
+- [ ] `Buttons tapped:` each button or control by its exact label, the screen it is on, and the test or walk that tapped it.
+- [ ] `Empty or invalid tap:` what the user saw after tapping submit with empty or invalid input. "Nothing happened" is a defect. When the control is disabled, show the visible reason.
+- [ ] `Screenshots:` before and after each tap, attached to or committed under the PR.
+- [ ] `Front door:` for a sign-in change or a walk, the lane that started signed out and used the real sign-in screen. Stubs and pre-seeded tokens do not count for this lane. Otherwise `n/a` with a reason.
+
+## No Lying Errors (owner 2026-12-22)
+
+- Each distinct failure cause has its own message that names the factual cause. Example: staff scheduled at another facility must not read as "outside business hours".
+- Never stand in for a cause with a fake value, such as returning all closed hours for a facility mismatch.
+- Each cause has a negative-path test that triggers it and checks its message.
+- A sign-in failure may stay generic where naming the cause would reveal whether an account exists. Say so in the PR body.
+
+`script/pr-review.sh` rejects a PR that breaks either gate with `Review: FAIL` and `Class: lazy-test`. That class follows the same path as `design`: the builder stops and reports, and a second such FAIL makes Redesign due.
 
 ## Pre-PR check script
 

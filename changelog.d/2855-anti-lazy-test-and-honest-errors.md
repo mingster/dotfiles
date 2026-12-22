@@ -1,0 +1,1 @@
+Builders must now prove a changed button, form, dialog, sheet or picker by tapping it on the real screen, including an empty or invalid submit, and each validation error must name its real cause. Walks need one lane that starts signed out and uses the real sign-in screen. The PR reviewer fails a PR that breaks the UI proof or error rule with `Class: lazy-test`.

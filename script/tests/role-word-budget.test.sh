@@ -72,6 +72,24 @@ has "$T/.claude/agents/qa-sdet.md" '~/dotfiles/templates/agent-team/docs/agents/
 has "$T/.claude/agents/fullstack-dev.md" '## Self-check' "fullstack-dev keeps the Self-check line"
 has "$T/.claude/agents/fullstack-dev.md" 'boundary tests' "fullstack-dev keeps the pre-PR boundary scan"
 has "$T/.claude/agents/fullstack-dev.md" 'Class: mechanical' "fullstack-dev follows the review Class line"
+# #2855: real UI proof and honest errors.
+has "$T/.claude/agents/fullstack-dev.md" 'lazy-test' "fullstack-dev follows the lazy-test class"
+has "$T/.claude/agents/fullstack-dev.md" 'No Helper-Only UI Proof' "fullstack-dev bans helper only UI proof"
+has "$T/.claude/agents/fullstack-dev.md" 'empty or invalid state' "fullstack-dev taps the empty or invalid state"
+has "$T/.claude/agents/fullstack-dev.md" 'No Lying Errors' "fullstack-dev bans lying errors"
+has "$T/.claude/agents/fullstack-dev.md" 'negative-path test per cause' "fullstack-dev tests each failure cause"
+for r in ux-uat qa-sdet; do
+  has "$T/.claude/agents/$r.md" 'Walk the Real Front Door' "$r walks the real front door"
+  has "$T/.claude/agents/$r.md" 'signed out' "$r starts a lane signed out"
+  has "$T/.claude/agents/$r.md" 'UITestStub' "$r never relies on stubs alone"
+done
+has "$T/docs/agents/quality-gates.md" 'Buttons tapped:' "quality-gates lists the buttons tapped"
+has "$T/docs/agents/quality-gates.md" 'Empty or invalid tap:' "quality-gates lists the empty or invalid tap"
+has "$T/docs/agents/quality-gates.md" 'Screenshots:' "quality-gates asks for screenshots"
+has "$T/docs/agents/quality-gates.md" '## No Lying Errors' "quality-gates holds the No Lying Errors gate"
+for f in "$T"/.claude/agents/{fullstack-dev,qa-sdet}.md; do
+  has "$f" '~/dotfiles/templates/agent-team/docs/agents/quality-gates.md' "$(basename "$f") points at quality-gates"
+done
 has "$T/docs/agents/team.md" 'Class: mechanical' "team.md Redesign row follows the review Class line"
 has "$T/.claude/agents/qa-sdet.md" 'every fix as its own' "qa-sdet keeps the full FAIL list"
 has "$T/docs/agents/engineering-integration.md" 'even a new spec no worker could run' "merge rules keep rerun of a new spec"
