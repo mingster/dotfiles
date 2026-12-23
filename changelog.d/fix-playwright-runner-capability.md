@@ -1,0 +1,1 @@
+`fleet-toolchain-check.sh` now fails and names each head checks host whose Playwright Chromium does not match the version a project pins, with the install command. A host left out of `browser_hosts` is exempt. A `Checks: FAIL` receipt that lists skipped browser tests now says the skip did not cause the failure (#2866).

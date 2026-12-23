@@ -721,6 +721,58 @@ check "2431 host_caps 0 does not name a missing E2E_SHARD" "$(echo "$cap_out" | 
 check "2431 a non zero host_caps still fails a missing E2E_SHARD" \
   "$([ "$cap_rc" != 0 ] && echo "$cap_out" | grep -q 'coord-a runtime.conf has no E2E_SHARD'; echo $?)"
 
+# 2866: a head checks host without the browser its project pins fails the check, unless browser_hosts leaves it out
+browser_run() { # <worker-a browser lines, JSON> [fleet-config JSON]
+  [ -z "${2:-}" ] || printf '%s\n' "$2" >"$tmp/state/fleet-config.json"
+  br_out=$(FLEET_TOOLCHAIN_VERSIONS="{
+    \"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\", \"browser_lines\": [\"playwright_browser ok chromium-1260 /w/app/_checks/web\"]},
+    \"worker-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\", \"browser_lines\": $1}
+  }" FLEET_TOOLCHAIN_LATEST_ORCA=1.4.253 "$here/fleet-toolchain-check.sh" 2>&1); br_rc=$?
+  rm -f "$tmp/state/fleet-config.json"
+}
+br_missing='["playwright_browser ok chromium-1260 /w/one/_checks", "playwright_browser missing chromium-1260 /w/two/_checks/web"]'
+browser_run "$br_missing"
+check "2866 a missing browser names host, revision, folder and fix" \
+  "$(grep -qF 'worker-a has no Playwright chromium-1260 for /w/two/_checks/web; on that host run: cd /w/two/_checks/web && bunx playwright install chromium' <<<"$br_out"; echo $?)"
+check "2866 a missing browser fails the check" "$([ "$br_rc" = 1 ]; echo $?)"
+check "2866 an installed browser is quiet" "$([ "$(grep -c Playwright <<<"$br_out")" = 1 ]; echo $?)"
+browser_run '["playwright_browser unreadable - /w/two/_checks/web"]'
+check "2866 an unreadable browser fails the check" "$([ "$br_rc" = 1 ] && grep -q 'worker-a Playwright browser unreadable for /w/two/_checks/web' <<<"$br_out"; echo $?)"
+browser_run "$br_missing" '{"browser_hosts":["coord-a"]}'
+check "2866 a host left out of browser_hosts does not fail" "$([ "$br_rc" = 0 ] && ! grep -q 'worker-a has no Playwright' <<<"$br_out"; echo $?)"
+browser_run "$br_missing" '{"browser_hosts":["Worker-A"]}'
+check "2866 a host listed in browser_hosts fails" "$([ "$br_rc" = 1 ]; echo $?)"
+
+# 2866: the real probe, over the ssh path, on checkouts with and without the browser
+br_ws="$tmp/br-ws"; br_bin="$tmp/br-bin"
+mkdir -p "$br_bin" "$br_ws/no-playwright/_checks/web"
+for d in has/_checks/web lacks/_checks broken/_checks not-checks/other; do
+  mkdir -p "$br_ws/$d/node_modules/playwright"; echo '{}' >"$br_ws/$d/node_modules/playwright/package.json"
+done
+cat >"$br_bin/bun" <<'EOS'
+#!/bin/sh
+[ "$1" = -e ] || { echo 1.4.4; exit 0; }
+# A head checks step runs without this variable, so the probe must too
+[ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ] || { echo "ok chromium-999"; exit 0; }
+case "$PWD" in */has/*) echo "ok chromium-1260" ;; */lacks/*) echo "missing chromium-1260" ;; *) exit 1 ;; esac
+EOS
+printf '#!/usr/bin/env bash\nshift 5\nbash -c "$1"\n' >"$tmp/br-ssh"
+chmod +x "$br_bin/bun" "$tmp/br-ssh"
+br_real() { # <ssh stub>
+  PLAYWRIGHT_BROWSERS_PATH=/elsewhere FLEET_DRIFT_WORKSPACES="$br_ws" FLEET_TOOLCHAIN_PATH="$br_bin:/usr/bin:/bin" FLEET_TOOLCHAIN_RUN="$1" \
+    FLEET_TOOLCHAIN_VERSIONS="{\"coord-a\": {$base_tools, \"orca\": \"1.4.253\", \"bun\": \"1.4.4\", \"node\": \"24.22.1\"}}" \
+    "$here/fleet-toolchain-check.sh" 2>&1 | grep -E "Playwright|unreachable"
+}
+br_want="fleet-toolchain-check: worker-a Playwright browser unreadable for $br_ws/broken/_checks
+fleet-toolchain-check: worker-a has no Playwright chromium-1260 for $br_ws/lacks/_checks; on that host run: cd $br_ws/lacks/_checks && bunx playwright install chromium"
+check "2866 the probe reads each head checks checkout with Playwright" "$([ "$(br_real "$tmp/br-ssh")" = "$br_want" ]; echo $?)"
+if command -v zsh >/dev/null 2>&1; then
+  printf '#!/usr/bin/env bash\nshift 5\n%s -f -c "$1"\n' "$(command -v zsh)" >"$tmp/br-zsh"; chmod +x "$tmp/br-zsh"
+  check "2866 the probe reads the same under zsh" "$([ "$(br_real "$tmp/br-zsh")" = "$br_want" ]; echo $?)"
+  rm -rf "$br_ws"; mkdir -p "$br_ws"
+  check "2866 a host with no head checks checkout is quiet under zsh" "$([ -z "$(br_real "$tmp/br-zsh")" ]; echo $?)"
+fi
+
 # 1075: the real probe reports the shard line without printing any value
 rt_home="$tmp/rt"; mkdir -p "$rt_home"
 printf 'SECRET_KEY=hunter2\nE2E_SHARD=s2\n' >"$rt_home/runtime.conf"
