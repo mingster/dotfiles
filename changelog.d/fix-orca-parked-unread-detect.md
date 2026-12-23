@@ -1,0 +1,1 @@
+fleet-watch now sends one urgent `parked_unread` alert when a live Claude worker sits idle at its prompt while mail to it has been unread for more than 2 minutes. The alert names the dispatch, host, worktree and the command that relaunches the worker. It repeats after 30 minutes while the mail stays unread, and never types into the worker's terminal (#2867).
