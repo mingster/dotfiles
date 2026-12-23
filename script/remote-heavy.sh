@@ -14,6 +14,8 @@
 # The caller declares the job's memory with --memory-mb or HEAVY_GATE_MEMORY_MB (the flag wins);
 # it is forwarded to the remote heavy-gate, which counts it while the job runs. No default here.
 # --max-wait caps the remote heavy-gate wait: past it the exit status is 75 and the command never ran.
+# One job at a time uses --dir, whichever host sent it: the remote shell holds <dir>.lock from the checkout to the end
+# of the command (#2881). The wait for it is capped by --max-wait too (1800 seconds without one), with the same exit 75.
 # The command can be hundreds of KiB, past the 128 KiB Linux allows one argument (sshd hands the whole ssh command
 # to the login shell as one), so it travels as the first stdin line, ahead of the bundle (#2841).
 # Every ssh call runs a base64 transported script and frames its stdout between tagged
@@ -75,14 +77,18 @@ base=$(git merge-base HEAD origin/main 2>/dev/null || true)
 if [ -n "$base" ] && git rev-parse -q --verify "$base^" > /dev/null; then bundle_range=(HEAD "^$base^"); fi
 
 cmd=$(printf '%q ' "$@")
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# head-checks.sh owns the lock function; send that one copy.
+lock_fn=$(sed -n '/^lock_acquire() {/,/^}/p' "$script_dir/head-checks.sh")
+[ -n "$lock_fn" ] || { echo "remote-heavy: lock_acquire not found in $script_dir/head-checks.sh" >&2; exit 1; }
 b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
 tag="remote-heavy-$$-$RANDOM"
 # The remote login shell may not be bash (fish eats a heredoc on stdin), so the script
 # and every argument but the command travel as base64 inside one plain word list.
-remote=$(cat "$(dirname "${BASH_SOURCE[0]}")/lib/node-modules-store.sh"; cat <<'REMOTE'
+remote=$(cat "$script_dir/lib/node-modules-store.sh"; printf '%s\n' "$lock_fn"; cat <<'REMOTE'
 set -euo pipefail
 d() { printf '%s' "$1" | base64 -d; }
-dir=$(d "$1") sha=$(d "$2") sub=$(d "$3") weight=$(d "$4") gate=$(d "$5") repo_dir=$(d "$6") tag=$(d "$7") memory=$(d "$8") max_wait=$(d "$9")
+dir=$(d "$1") sha=$(d "$2") sub=$(d "$3") weight=$(d "$4") gate=$(d "$5") repo_dir=$(d "$6") tag=$(d "$7") memory=$(d "$8") max_wait=$(d "$9") caller=$(d "${10}")
 max_wait=${max_wait#m}
 memory=${memory#m} # the leading m keeps an empty value from vanishing in the ssh word list
 # Stdin is one base64 line with the command, then the base64 bundle. read takes no byte past its line.
@@ -90,9 +96,32 @@ IFS= read -r cmd64
 cmd=$(d "$cmd64")
 # The bundle carries HEAD, so no git transport shares stdout with the login shell.
 bundle=$(mktemp)
-cmd_file=""
-trap 'rm -f "$bundle" ${cmd_file:+"$cmd_file"}' EXIT
+cmd_file="" checkout_lock=""
+cleanup() {
+  rm -f "$bundle" ${cmd_file:+"$cmd_file"}
+  [ -z "$checkout_lock" ] || rm -rf "$checkout_lock"
+}
+trap cleanup EXIT
+# With a trap set, bash handles a signal only after the running command ends, so the lock outlives the job.
+trap 'exit 143' TERM HUP; trap 'exit 130' INT
 base64 -d > "$bundle"
+# The lock lives on this host because every calling host shares this checkout. The pid is this shell's, so a lock left
+# by a killed shell is taken over.
+lock_path="${dir%/}.lock" lock_limit=${max_wait:-1800} lock_said=""
+mkdir -p "$(dirname "$lock_path")"
+until lock_acquire "$lock_path"; do
+  holder="caller $(cat "$lock_path/caller" 2>/dev/null || echo unknown), pid ${lock_holder:-unknown} on $(uname -n)"
+  if [ "$SECONDS" -ge "$lock_limit" ]; then
+    echo "remote-heavy: wait cap of ${lock_limit}s reached, not admitted: checkout $dir is held by $holder" >&2
+    printf '%s\n\n%s\n' "@@begin-$tag@@" "@@end-$tag-75@@"
+    exit 0
+  fi
+  [ -n "$lock_said" ] || { lock_said=1; echo "remote-heavy: waiting for checkout $dir, held by $holder" >&2; }
+  sleep 0.5
+done
+checkout_lock=$lock_path
+printf '%s\n' "$caller" > "$checkout_lock/caller"
+printf '%s\n' "$$" > "$checkout_lock/pid"
 # The bundle holds only commits past main, so the remote needs main first; a full bundle does not.
 git -C "$repo_dir" fetch -q origin main 2>/dev/null || true
 git -C "$repo_dir" fetch -q "$bundle" "+HEAD:refs/heavy/$sha" \
@@ -156,7 +185,7 @@ trap 'rm -f "$status_file"' EXIT
 # shellcheck disable=SC2029
 { b64 "$cmd"; echo; git bundle create - "${bundle_range[@]}" 2>/dev/null | base64 | tr -d '\n'; } \
   | ssh "$host" bash -c "\"\$(echo $(b64 "$remote") | base64 -d)\"" remote-heavy \
-    "$(b64 "$dir")" "$(b64 "$sha")" "$(b64 "$sub")" "$(b64 "$weight")" "$(b64 "$gate")" "$(b64 "$repo_dir")" "$(b64 "$tag")" "$(b64 "m$memory")" "$(b64 "m$max_wait")" \
+    "$(b64 "$dir")" "$(b64 "$sha")" "$(b64 "$sub")" "$(b64 "$weight")" "$(b64 "$gate")" "$(b64 "$repo_dir")" "$(b64 "$tag")" "$(b64 "m$memory")" "$(b64 "m$max_wait")" "$(b64 "$(uname -n)")" \
   | awk -v tag="$tag" -v sf="$status_file" "$framed" || true
 # No end marker means the remote setup failed before the command ran.
 status=$(cat "$status_file")

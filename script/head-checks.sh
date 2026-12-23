@@ -94,7 +94,7 @@ check_dir_held() {
 }
 # A non-login ssh run has a bare PATH; keep this line the same as in remote-heavy.sh.
 export PATH="$HOME/.bun/bin:$HOME/.asdf/shims:$PATH"
-repo="" pr="" ref="" sha="" worktree="" lock="" db_lock="" refused="" train_heads=""
+repo="" pr="" ref="" sha="" worktree="" lock="" db_lock="" browser_lock="" refused="" train_heads=""
 override="" changed="" explicit_base="" main_sha="" check_result="" gate_tool="" gate_text="" result_note=""
 usage() { echo "head-checks: $*" >&2; exit 1; }
 need_value() { echo "head-checks: $1 needs a value" >&2; exit 2; }
@@ -278,6 +278,7 @@ finish() {
   set +e
   [ -z "$lock" ] || rm -rf "$lock"
   [ -z "$db_lock" ] || rm -rf "$db_lock"
+  [ -z "$browser_lock" ] || rm -rf "$browser_lock"
   [ -z "$refused" ] || { rm -f "$log" "$receipt"; exit 1; }
   printf '\nTotal: %ss\n' "$SECONDS" >> "$log"
   [ "$status" -ne 0 ] || result=PASS
@@ -708,7 +709,7 @@ db_step_runner() {
 # db_wait_receipt <step output>: the remote heavy-gate's wait for admission, so the audit can split wait from run time.
 db_wait_receipt() {
   local waited
-  waited=$(logsed -n 's/^heavy-gate: waited \([0-9]*\)s for admission$/\1/p; s/^heavy-gate: wait cap of \([0-9.]*\)s reached.*/\1/p' "$1" | tail -1)
+  waited=$(logsed -n 's/^heavy-gate: waited \([0-9]*\)s for admission$/\1/p; s/^heavy-gate: wait cap of \([0-9.]*\)s reached.*/\1/p; s/^remote-heavy: wait cap of \([0-9]*\)s reached.*/\1/p' "$1" | tail -1)
   [ -z "$waited" ] || printf 'Remote wait: %ss\n' "$waited"
 }
 # db_lock_acquire: one run at a time may use the remote database-step checkout, like the local _checks lock.
@@ -725,6 +726,40 @@ db_lock_acquire() {
     db_lock=""
     [ "$attempt" -lt $((limit * 2)) ] || return 1
     attempt=$((attempt+1)); sleep 0.5
+  done
+}
+# A browser step serves the app on one fixed port (127.0.0.1:3001 by default in the projects), so one run at a time on
+# this host may be in such a step, whatever its check slot or repo (#2881). The names are matched on the unexpanded line,
+# like the gate weight, so a changed file named playwright.config.ts does not count.
+browser_port=${HEAD_CHECKS_BROWSER_PORT:-3001}
+is_browser_step() {
+  case "$1" in
+    *playwright*|*test:regression*|*select-affected-specs*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+browser_port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$browser_port") 2>/dev/null; }
+# browser_lock_acquire: take the host's browser port lock, then wait until nothing listens on the port (a server started
+# outside head-checks holds no lock). Waits up to HEAD_CHECKS_BROWSER_WAIT_SECONDS; returns 1 with the reason in browser_busy.
+browser_lock_acquire() {
+  local dir="$HOME/.cache/head-checks/browser-port-$browser_port.lock" limit=${HEAD_CHECKS_BROWSER_WAIT_SECONDS:-1200} begun=$SECONDS
+  [[ "$limit" =~ ^[0-9]+$ ]] || usage "HEAD_CHECKS_BROWSER_WAIT_SECONDS must be a whole number"
+  [[ "$browser_port" =~ ^[0-9]+$ ]] || usage "HEAD_CHECKS_BROWSER_PORT must be a port number"
+  mkdir -p "${dir%/*}"
+  while :; do
+    if [ -z "$browser_lock" ] && lock_acquire "$dir"; then
+      browser_lock=$dir
+      printf '%s\n' "$$" > "$dir/pid"
+    fi
+    if [ -z "$browser_lock" ]; then
+      browser_busy="another head-checks run on $(uname -n) (pid ${lock_holder:-unknown}) holds browser port $browser_port"
+    elif browser_port_open; then
+      browser_busy="a process on $(uname -n) outside head-checks listens on browser port $browser_port"
+    else
+      return 0
+    fi
+    [ $((SECONDS - begun)) -lt "$limit" ] || return 1
+    sleep 0.5
   done
 }
 # An asdf shim looks for .tool-versions under the caller's HOME and exits 126 when a test sets its own, so steps get
@@ -778,7 +813,9 @@ while IFS= read -r command || [ -n "$command" ]; do
   printf '\nCommand: %s\n' "$expanded" >> "$log"
   output=$(mktemp); started=$SECONDS
   step_env=(LANG="${LANG:-C}" DOTFILES_DIR="${DOTFILES_DIR:-}" HEAD_CHECK_SHA="$sha" HEAD_CHECK_BASE="$base" HEAD_CHECKS_TSC_CACHE_DIR="$tsc_cache_dir")
-  run=(env -i PATH="$step_path" HOME="$HOME" "${step_env[@]}" "$bash_bin" -euo pipefail -c "$expanded")
+  browser_env=()
+  ! is_browser_step "$command" || browser_env=(PLAYWRIGHT_BASE_URL="http://127.0.0.1:$browser_port" PORT="$browser_port")
+  run=(env -i PATH="$step_path" HOME="$HOME" "${step_env[@]}" ${browser_env[@]+"${browser_env[@]}"} "$bash_bin" -euo pipefail -c "$expanded")
   gate_prefix=()
   while IFS= read -r token || [ -n "${token:-}" ]; do
     [ -n "${token:-}" ] && gate_prefix+=("$token")
@@ -810,6 +847,17 @@ while IFS= read -r command || [ -n "$command" ]; do
     rm -f "$output"
     exit 1
   fi
+  # A step sent to the database host uses that host's ports, not this one's.
+  if [ ${#db_prefix[@]} -eq 0 ] && is_browser_step "$command"; then
+    if ! browser_lock_acquire; then
+      check_result=INFRA
+      printf 'Result: host busy; %s and the wait ran out, so the browser step did not run. Not a verdict on the code; rerun Checks.\nDuration: %ss\n' "$browser_busy" "$((SECONDS - started))" >> "$log"
+      rm -f "$output"
+      exit 1
+    fi
+    printf 'Browser port wait: %ss\n' "$((SECONDS - started))" >> "$log"
+    started=$SECONDS
+  fi
   tsc_attempt=0
   while :; do
     tsc_attempt=$((tsc_attempt + 1))
@@ -834,6 +882,7 @@ while IFS= read -r command || [ -n "$command" ]; do
       [ -z "$summary" ] || printf '%s\n' "$summary" >> "$log"
       rm -f "$output"
       [ -z "$db_lock" ] || { rm -rf "$db_lock"; db_lock=""; }
+      [ -z "$browser_lock" ] || { rm -rf "$browser_lock"; browser_lock=""; }
       break
     else
       status=$step_status
@@ -844,11 +893,11 @@ while IFS= read -r command || [ -n "$command" ]; do
       failing_tests "$output" >> "$log"
       if [ ${#db_prefix[@]} -gt 0 ]; then
         db_wait_receipt "$output" >> "$log"
-        # Exit 75 is the remote heavy-gate giving up on admission: the step never ran.
-        if [ "$status" -eq 75 ] && grep -q '^heavy-gate: wait cap' "$output"; then
-          gate_reason=$(logsed -n 's/^heavy-gate: wait cap of [0-9.]*s reached, not admitted: //p' "$output" | tail -1)
+        # Exit 75 is the remote heavy-gate, or remote-heavy.sh waiting for the checkout lock, giving up: the step never ran.
+        if [ "$status" -eq 75 ] && grep -qE '^(heavy-gate|remote-heavy): wait cap' "$output"; then
+          gate_reason=$(logsed -nE 's/^(heavy-gate|remote-heavy): wait cap of [0-9.]*s reached, not admitted: //p' "$output" | tail -1)
           check_result=INFRA
-          printf 'Result: host busy; the database host heavy-gate did not admit the step within its wait cap (%s), so the database step did not run. Not a verdict on the code; rerun Checks.\nDuration: %ss\n' "${gate_reason:-no reason reported}" "$((SECONDS - started))" >> "$log"
+          printf 'Result: host busy; the database host did not admit the step within its wait cap (%s), so the database step did not run. Not a verdict on the code; rerun Checks.\nDuration: %ss\n' "${gate_reason:-no reason reported}" "$((SECONDS - started))" >> "$log"
           rm -f "$output"
           exit 1
         fi

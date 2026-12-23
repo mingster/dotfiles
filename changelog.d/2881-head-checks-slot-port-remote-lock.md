@@ -1,0 +1,1 @@
+Two head checks runs no longer break each other. Browser steps take turns on one host (they share port 3001), and jobs from different hosts take turns in the shared checkout on the database host. A run that waits too long reports `Checks: INFRA` and names the holder.
