@@ -9,7 +9,10 @@ mf_setup; trap mf_teardown EXIT
 # shellcheck source=lib/asdf-pin.sh
 . "$here/tests/lib/asdf-pin.sh"
 export HOME="$MF_DIR/home" ORCA_CLI_COMMAND="$MF_BIN/orca" MF_TOPLEVEL="$MF_DIR/home/orca/workspaces/proj/lead-x"
-mkdir -p "$MF_TOPLEVEL"
+mkdir -p "$MF_TOPLEVEL" "$HOME/.config/dotfiles"
+# ship.sh refuses when the name pattern file is missing, and the temp HOME has none. Made-up token.
+export NO_PROJECT_NAMES_FILE="$HOME/.config/dotfiles/project-names.pattern"
+echo 'zorkmid' >"$NO_PROJECT_NAMES_FILE"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$MF_BIN/cleanup"; chmod +x "$MF_BIN/cleanup"
 mf_orca_add_run run_a
 mf_orca_add_worker run_a ctx_verify completed /w/v

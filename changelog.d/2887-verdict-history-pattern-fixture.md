@@ -1,0 +1,1 @@
+`verdict-history.test.sh` seeds a made-up name pattern in its temporary `HOME`, so `ship.sh` no longer refuses its fixture PRs with "pattern file missing" and the suite passes inside a `head-checks.sh` run (#2887).
