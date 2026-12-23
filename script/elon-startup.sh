@@ -31,14 +31,14 @@ repos=$(jq -r '(.repos // [])[]' "$cfg" | tr '\n' ' ')
 problems=0
 flag() { echo "PROBLEM $*"; problems=$((problems + 1)); }
 
-# Runs a command with a time limit (macOS has no timeout). Usage: run_limited <seconds> cmd...
+# Runs a command with a time limit (macOS has no timeout), exit 124 when it fires. Usage: run_limited <seconds> cmd...
+# The limit is an alarm, not a background sleep, so nothing outlives the call and holds a piped stdout open (#2873).
+# The command gets its own process group, so its children stop with it: TERM first, KILL a second later.
 run_limited() {
-  local secs=$1 pid watcher rc; shift
-  "$@" >/dev/null 2>&1 & pid=$!
-  ( sleep "$secs"; kill "$pid" 2>/dev/null ) & watcher=$!
-  wait "$pid" 2>/dev/null; rc=$?
-  kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null
-  return "$rc"
+  perl -e 'my $t = shift; my $pid = fork(); defined $pid or exit 127;
+    if (!$pid) { setpgrp(0, 0); exec(@ARGV) or exit 127; }
+    $SIG{ALRM} = $SIG{INT} = $SIG{TERM} = sub { kill("TERM", -$pid); sleep 1; kill("KILL", -$pid); waitpid($pid, 0); exit 124 };
+    alarm($t); waitpid($pid, 0); exit($? & 127 ? 128 + ($? & 127) : $? >> 8);' "$@" >/dev/null 2>&1
 }
 
 # May this host dispatch? Reports only. Every failure is a flag plus a NO DISPATCH line.

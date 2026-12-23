@@ -36,15 +36,12 @@ setup() {
 age_sync() { python3 -c "import os,time,sys; t=time.time()-int(sys.argv[2])*60; os.utime(sys.argv[1],(t,t))" "$work/state/.sync-ok" "$1"; }
 
 OUT=''
-# Output goes to a file: the time limit watcher in elon-startup.sh leaves its 10 second sleep behind, and that
-# sleep would hold a $(...) pipe open for the full 10 seconds on every run (#2868).
 run() { # run <host>
   set +e
-  (cd "$work/cwd" && FAKE_HOST="$1" HOME="$work/home" PATH="$work/bin:$PATH" AGENT_STATE_DIR="$work/state" \
-    FLEET_PULL_CONFIG="$work/fleet.json" GIT_TERMINAL_PROMPT=0 bash "$work/script/elon-startup.sh" --no-pull) >"$work/run.out" 2>&1
+  OUT=$(cd "$work/cwd" && FAKE_HOST="$1" HOME="$work/home" PATH="$work/bin:$PATH" AGENT_STATE_DIR="$work/state" \
+    FLEET_PULL_CONFIG="$work/fleet.json" GIT_TERMINAL_PROMPT=0 bash "$work/script/elon-startup.sh" --no-pull 2>&1)
   RC=$?
   set -e
-  OUT=$(cat "$work/run.out")
 }
 check() { # check <name> <grep -F pattern, required> [absent pattern]
   local name=$1 want=$2 absent=${3:-}
@@ -54,6 +51,29 @@ check() { # check <name> <grep -F pattern, required> [absent pattern]
     fail=$((fail + 1)); echo "FAIL $name (want: $want; absent: $absent; rc=$RC)"; echo "$OUT" | sed -n '1,12p' | sed 's/^/     /'
   fi
 }
+
+# #2873: run_limited, read from the real script, leaves no process behind that holds a piped stdout open.
+eval "$(sed -n '/^run_limited() {/,/^}/p' "$root/script/elon-startup.sh")"
+verdict() { # verdict <name> <command...>
+  local name=$1; shift
+  if "$@"; then pass=$((pass + 1)); echo "ok   $name"; else fail=$((fail + 1)); echo "FAIL $name (rc=$RC, ${took}s)"; fi
+}
+limited() { # limited <seconds> cmd... ; sets RC and took, reading through a pipe as a caller would
+  local t0=$SECONDS
+  RC=$( (run_limited "$@" && echo 0 || echo $?) | cat)
+  took=$((SECONDS - t0))
+}
+no_nap() { ! pgrep -f "sleep $nap" >/dev/null; }
+nap=47.$$ # a length only this test uses, so pgrep finds only its own sleeps
+limited 20 sleep 0.5 # long enough for a watcher, if there is one, to start its own sleep
+verdict "a fast command passes" [ "$RC" = 0 ]
+verdict "a fast command does not hold the pipe until the limit" [ "$took" -lt 10 ]
+limited 20 bash -c 'exit 3'
+verdict "a failing command keeps its exit code" [ "$RC" = 3 ]
+limited 1 bash -c "sleep $nap; true"
+verdict "a timed out command exits non-zero" [ "$RC" -ne 0 ]
+verdict "a timed out command stops near its limit" [ "$took" -lt 10 ]
+verdict "a timed out command leaves no orphan sleep" no_nap
 
 setup; run coordinator-a
 check "all pass" "ok coordinator coordinator-a, state fresh" "NO DISPATCH"

@@ -41,7 +41,7 @@ Set `TEAM_AUDIT_SKIP_LIVE_CHECKS=1` to skip live `pipeline-sla`, `ci-perf`, `run
 
 `--auto-file` applies the owner approved defaults (Decisions 1 and 4, 2026.12.20):
 
-1. Rate caps: at most 2 new `ready-for-agent` issues per 24h and 5 per 7d across all domains.
+1. Rate caps: at most 2 new `ready-for-agent` issues per 24h and 5 per 7d across all domains, applied to P2 and P3 findings. A P0 or P1 finding is always filed, even past a cap, and its log line says so. It still counts toward the caps, and rules 2 to 4 still apply to it (#2873).
 2. Cooldown: 24h post close cooldown per regression fingerprint (checked against both local state and closed GitHub issues for regular and escalation titles).
 3. Deduplication: skips filing when an open issue already exists for the fingerprint. Observation fingerprints use only the stable finding text (never date, count, or evidence).
 4. Circuit breaker: 2-strike policy. The 3rd breach in 14 days stops `ready-for-agent` auto-filing for that fingerprint and escalates with `needs-elon` and `owner`. Strikes older than 14 days are pruned, and `circuit_broken` resets once active strikes drop below the threshold. Escalations do not consume the `ready-for-agent` rate caps.

@@ -52,7 +52,7 @@
 #
 # --auto-file runs --check plus tier0-audit FAIL rate and observation log (count >= 2), separates
 # auto-file domains from digest-only / needs-elon domains (receipt, model-family verdict drops,
-# architecture hot spots), and enforces global rate caps (2/24h, 5/7d), 24h post-close cooldown,
+# architecture hot spots), and enforces global rate caps on P2/P3 (2/24h, 5/7d; P0/P1 always file), 24h post-close cooldown,
 # deduplication, 2-strike circuit breaker (3rd breach in 14d escalates to needs-elon + owner), and
 # brief-lint.sh validation on generated issue bodies. State lives in TEAM_AUDIT_AUTO_FILE_STATE
 # (default ~/.claude/state/team-audit-auto-file.json). Add --dry-run to preview without creating issues.
@@ -403,6 +403,7 @@ dry_run = dry_run_raw == "1"
 
 MAX_PER_24H = 2
 MAX_PER_7D = 5
+RATE_CAP_EXEMPT = frozenset(("P0", "P1"))
 COOLDOWN_SECONDS = 24 * 3600
 STRIKE_WINDOW_SECONDS = 14 * 86400
 CIRCUIT_BREAKER_STRIKE = 3
@@ -935,7 +936,8 @@ for cand in candidates:
         print(f"AUTO-FILE ESCALATE {fp}: circuit breaker tripped (breach {next_strike} in 14d) -> {url} (labels={esc_labels_csv})")
         continue
 
-    # 4. Global rate caps across all domains (max 2 / 24h, max 5 / 7d)
+    # 4. Global rate caps across all domains (max 2 / 24h, max 5 / 7d). P0 and P1 are filed past them (#2873).
+    severity = pick_severity(domain, short_key, detail)
     recent_24h = 0
     recent_7d = 0
     for ev in filed_events:
@@ -947,15 +949,17 @@ for cand in candidates:
             recent_24h += 1
         if 0 <= age_s <= 7 * 86400:
             recent_7d += 1
+    cap_hit = ""
     if recent_24h >= MAX_PER_24H:
-        print(f"AUTO-FILE RATE-CAP {fp}: skipped (24h cap {recent_24h}/{MAX_PER_24H} reached)")
+        cap_hit = f"24h cap {recent_24h}/{MAX_PER_24H}"
+    elif recent_7d >= MAX_PER_7D:
+        cap_hit = f"7d cap {recent_7d}/{MAX_PER_7D}"
+    if cap_hit and severity not in RATE_CAP_EXEMPT:
+        print(f"AUTO-FILE RATE-CAP {fp}: skipped ({cap_hit} reached)")
         continue
-    if recent_7d >= MAX_PER_7D:
-        print(f"AUTO-FILE RATE-CAP {fp}: skipped (7d cap {recent_7d}/{MAX_PER_7D} reached)")
-        continue
+    past_cap = f", {severity} filed past the {cap_hit}" if cap_hit else ""
 
     # 5. Brief-lint validation before creating issue
-    severity = pick_severity(domain, short_key, detail)
     labels = [severity, "ready-for-agent", "role:ops", "size:S"]
     labels_csv = ",".join(labels)
     body = build_body(domain, fp, short_key, severity, detail, now_str, next_strike, escalation=False)
@@ -966,7 +970,7 @@ for cand in candidates:
 
     if dry_run:
         filed_events.append({"ts": now_str, "fp": fp, "issue": None, "title": title})
-        print(f"AUTO-FILE DRY-RUN FILE {fp}: would file \"{title}\" labels={labels_csv} (strike {next_strike}/2)")
+        print(f"AUTO-FILE DRY-RUN FILE {fp}: would file \"{title}\" labels={labels_csv} (strike {next_strike}/2{past_cap})")
         continue
 
     num, url, cerr = create_issue(title, labels, body)
@@ -979,7 +983,7 @@ for cand in candidates:
     active_strikes.append(now_str)
     fp_state["strikes"] = active_strikes
     state_dirty = True
-    print(f"AUTO-FILE FILED {fp}: {url} (labels={labels_csv}, strike {next_strike}/2)")
+    print(f"AUTO-FILE FILED {fp}: {url} (labels={labels_csv}, strike {next_strike}/2{past_cap})")
 
 if state_dirty and not dry_run:
     save_state_atomic(state_path, state)
