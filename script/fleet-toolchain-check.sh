@@ -17,6 +17,8 @@
 # --drift adds the install drift report below (the size scan runs on every host). Only the wrap-up fleet round passes it; elon-startup.sh does not, because any output there counts as a problem.
 # A host with a regression runtime.conf and no E2E_SHARD line fails the check, because the regression fleet skips it.
 # A host whose host_caps is 0 in agent-state/fleet-config.json never runs that regression, so a missing shard is not a failure.
+# A host with a head checks checkout (_checks) fails the check when the Playwright installed there has no matching Chromium (#2866):
+# head checks skip browser tests on that host, so nobody runs them. A host left out of browser_hosts in fleet-config.json lacks it on purpose.
 # An action run (--apply, --prune-orca-stale, --update-agy) runs the coordinator first and probes it again, then, after all
 # actions, probes every host again. Its last line is `fleet-toolchain-check: clean` (exit 0) or `fleet-toolchain-check: left
 # for the owner: ...` (exit 1), built from that fresh reading and the failures of the actions. Every failure goes through
@@ -24,7 +26,7 @@
 # A deferred upgrade (a peer behind the coordinator, or an Orca upgrade held back by running work) is listed as deferred=, exit 0.
 # Config: FLEET_PULL_CONFIG or fleet-pull.config.json (same hosts as fleet-pull).
 # Install drift (#2221): per host node_modules, free disk and drift lines; an issue in FLEET_ISSUE_REPO (default WRAP_UP_ISSUE_REPO, private only) over FLEET_NM_LIMIT_GB (40) or under FLEET_FREE_MIN_GB (50). Reports only, deletes nothing.
-# Tests: FLEET_ORCA_APP (Orca.app path), FLEET_TOOLCHAIN_RUN, FLEET_TOOLCHAIN_LATEST_{ORCA,BUN,NODE,PYTHON3}, FLEET_TOOLCHAIN_NODE_INDEX (path), FLEET_TOOLCHAIN_VERSIONS (json; a host may carry "drift": ["drift_nm_kb 123", ...] and "orca_lines": ["orca_probe_error ...", ...]),
+# Tests: FLEET_ORCA_APP (Orca.app path), FLEET_TOOLCHAIN_RUN, FLEET_TOOLCHAIN_LATEST_{ORCA,BUN,NODE,PYTHON3}, FLEET_TOOLCHAIN_NODE_INDEX (path), FLEET_TOOLCHAIN_VERSIONS (json; a host may carry "drift": ["drift_nm_kb 123", ...] and "orca_lines": ["orca_probe_error ...", ...], "browser_lines": ["playwright_browser missing ...", ...]),
 # FLEET_TOOLCHAIN_VERSIONS_AFTER (same shape, read by the probes of an action run once its actions start).
 set -u
 usage='Usage: fleet-toolchain-check.sh [--apply] [--drift] [--update-agy] [--prune-orca-stale]'
@@ -138,7 +140,28 @@ latest_python3() {
   norm_ver "$(read_pin python)"
 }
 
-probe_shell() { [ "$drift" = 1 ] && echo "FLEET_DRIFT=1"; cat "$here/lib/app-path.sh" "$here/lib/orca-daemon.sh" "$here/lib/toolchain-probe.sh"; }
+# Prints "playwright_browser ok|missing|unreadable <browser-revision> <app folder>" for each head checks checkout with Playwright.
+# The question is the one run-scoped-tests.py asks before it skips a browser test, without the variables a head checks step never
+# sees. It runs in a subshell before toolchain-probe.sh, in the host's login shell (zsh on a Mac). perl's alarm stops a stalled bun.
+browser_probe() {
+  cat <<'EOS'
+(
+[ -n "${ZSH_VERSION:-}" ] && emulate -L sh
+export PATH="${FLEET_TOOLCHAIN_PATH:-$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH}"
+unset PLAYWRIGHT_BROWSERS_PATH XDG_CACHE_HOME
+ws=${FLEET_DRIFT_WORKSPACES:-$HOME/orca/workspaces}
+for d in "$ws"/*/_checks "$ws"/*/_checks/*; do
+  [ -f "$d/node_modules/playwright/package.json" ] || continue
+  cd "$d" || continue
+  r=$(perl -e 'alarm 10; exec @ARGV' bun -e 'const {chromium}=await import("playwright"); const p=chromium.executablePath(); console.log(require("fs").existsSync(p)?"ok":"missing", p.match(/chromium[^\/\\]*-\d+/)?.[0]??"chromium")' 2>/dev/null)
+  case "$r" in "ok "* | "missing "*) ;; *) r="unreadable -" ;; esac
+  echo "playwright_browser $r $d"
+done
+)
+EOS
+}
+
+probe_shell() { [ "$drift" = 1 ] && echo "FLEET_DRIFT=1"; browser_probe; cat "$here/lib/app-path.sh" "$here/lib/orca-daemon.sh" "$here/lib/toolchain-probe.sh"; }
 
 probe_dir=$(mktemp -d)
 trap 'rm -rf "$probe_dir"' EXIT
@@ -164,7 +187,7 @@ probe_host() { # <host>
     if jq -e --arg h "$h" '.[$h] | has("e2e_shard")' <<<"$fake" >/dev/null 2>&1; then
       echo "e2e_shard $(jq -r --arg h "$h" '.[$h].e2e_shard' <<<"$fake")" >>"$f"
     fi
-    jq -r --arg h "$h" '.[$h] | .drift[]?, .orca_lines[]?' <<<"$fake" >>"$f"
+    jq -r --arg h "$h" '.[$h] | .drift[]?, .orca_lines[]?, .browser_lines[]?' <<<"$fake" >>"$f"
     return 0
   fi
   if same_host "$h" "$me"; then
@@ -277,6 +300,33 @@ host_takes_no_workers() { # <host> true when host_caps is 0
   done <<<"$host_caps_text"
   return 1
 }
+browser_hosts_text=''
+if [ -f "$state_dir/fleet-config.json" ]; then
+  browser_hosts_text=$(jq -r '.browser_hosts[]?' "$state_dir/fleet-config.json" 2>/dev/null || true)
+fi
+host_needs_browser() { # <host> true when browser_hosts names it, or when there is no such list
+  local name
+  [ -n "$browser_hosts_text" ] || return 0
+  while IFS= read -r name; do
+    ! same_host "$name" "$1" || return 0
+  done <<<"$browser_hosts_text"
+  return 1
+}
+browser_host() { # <host>
+  local h=$1 key state browser dir
+  host_needs_browser "$h" || return 0
+  while read -r key state browser dir; do
+    [ "$key" = playwright_browser ] || continue
+    case "$state" in
+      missing)
+        echo "fleet-toolchain-check: $h has no Playwright $browser for $dir; on that host run: cd $dir && bunx playwright install chromium" >&2
+        fail "$h Playwright $browser missing" ;;
+      unreadable)
+        echo "fleet-toolchain-check: $h Playwright browser unreadable for $dir" >&2
+        fail "$h Playwright browser unreadable" ;;
+    esac
+  done <"$probe_dir/$h"
+}
 # Drift fails only the verdict of an action run; a report-only run just prints it
 drift_found() { # <host> <report text> <closing line entry>
   echo "fleet-toolchain-check: $1 $2"
@@ -294,6 +344,7 @@ check_host() { # <host>
     echo "fleet-toolchain-check: $h runtime.conf has no E2E_SHARD" >&2
     fail "$h E2E_SHARD missing"
   fi
+  browser_host "$h"
   for t in $TOOLS; do
     st=$(host_tool_state "$h" "$t")
     case "$st" in

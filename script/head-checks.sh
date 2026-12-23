@@ -292,6 +292,8 @@ finish() {
     if [ -n "$changed" ]; then
       unchecked_paths=$(logsed -n 's/^UNCHECKED: //p' "$changed.unchecked" 2>/dev/null | sort -u | paste -sd ',' - | sed 's/,/, /g')
       [ -z "$unchecked_paths" ] || printf 'Unchecked paths: %s\n\n' "$unchecked_paths"
+      # Readers took a skip named here for the cause of the FAIL (#2866).
+      [ -z "$unchecked_paths" ] || [ "$result" != FAIL ] || printf 'Skipped, not failed: the unchecked paths above did not run, so they did not cause this FAIL. See the Result line that is not exit 0.\n\n'
     fi
     cat "$log"
   } | python3 -c '
@@ -318,7 +320,7 @@ if len(text)>cap:
     failure_duration={i:d for i in failures if (d:=next((j for j in range(i+1,len(lines)) if j in duration_seconds),None)) is not None}
     failure_durations=list(failure_duration.values())
     execution=[i for i,l in enumerate(lines) if l.startswith(("Tests executed: ","Load errors: "))]
-    metadata=[i for i,l in enumerate(lines) if l.startswith(("Unchecked paths: ","Checklist: ","blocked by red gate "))]
+    metadata=[i for i,l in enumerate(lines) if l.startswith(("Unchecked paths: ","Skipped, not failed: ","Checklist: ","blocked by red gate "))]
     results=[i for i,l in enumerate(lines) if l.startswith("Result: exit 0")]
     nice=[i for i,l in enumerate(lines) if l.startswith(("Command: ","Scoped tests: ","Selected: ")) or i>=len(lines)-40]
     cut=lambda l: l if len(l)<=300 else l[:300]+"[... line cut]"
