@@ -9,6 +9,18 @@ wp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wp)
 
 
+def setUpModule():
+    """Pin HOME: placement on the local host reads ~/orca/workspaces/*/_checks.lock and ~/.cache/heavy-gate (#2885)."""
+    import os
+    from unittest import mock
+
+    home = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(home.cleanup)
+    patcher = mock.patch.dict(os.environ, {'HOME': home.name})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 class NeedsBrowserHost(unittest.TestCase):
     def needs(self, text):
         with tempfile.TemporaryDirectory() as tmp:
