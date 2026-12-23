@@ -1,0 +1,1 @@
+- `script/team-audit.sh --check`: `runner-capability` counts a missing Playwright browser only when the failing step reports it. A failed `head-checks` receipt that only lists skipped browser tests no longer counts (#2871).

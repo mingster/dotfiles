@@ -11,7 +11,9 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "script" / "lib" / "audit_runner_capability.py"
 NOW = "2026-12-22T12:00:00Z"
-BROWSER = "Unchecked paths: src/a.test.tsx (Playwright browser unavailable; rerun on browser host)"
+SKIP = "src/a.test.tsx (Playwright browser unavailable; rerun on browser host)"
+# What playwright-core throws at launch when the pinned browser is not installed.
+BROWSER = "error: browserType.launch: Executable doesn't exist at /ms-playwright/chromium-1260/chrome-linux/chrome"
 LINUX = "Checklist: abc  /home/me/_checks/.agents/head-checks.conf"
 MAC = "Checklist: abc  /Users/me/_checks/.agents/head-checks.conf"
 
@@ -67,7 +69,7 @@ class RunnerCapabilityTest(unittest.TestCase):
         self.assertIn("2 head-checks runs", self.run_check([comment(1, BROWSER), edge]))
 
     def test_only_failed_receipts_on_prs_that_report_the_skip_count(self):
-        quoted = "Result: exit 1; see 'Playwright browser unavailable; rerun on browser host'"
+        quoted = f"Result: exit 1; see '{SKIP}'"
         self.assertEqual(self.run_check([
             comment(1, BROWSER),
             comment(2, BROWSER, result="PASS"),
@@ -75,6 +77,33 @@ class RunnerCapabilityTest(unittest.TestCase):
             comment(4, BROWSER, kind="issues"),
             comment(5, "Result: exit 1; remaining checks stopped"),
         ]), "")
+
+    def test_skipped_browser_tests_are_not_a_failure_cause(self):
+        note = ("Skipped, not failed: the unchecked paths above did not run, so they did not cause this FAIL. "
+                "See the Result line that is not exit 0.")
+        for name, lines in (
+            ("Unchecked paths", [f"Unchecked paths: {SKIP}"]),
+            ("UNCHECKED", [f"UNCHECKED: {SKIP}"]),
+            ("Skipped, not failed", [f"Unchecked paths: {SKIP}", "", note]),
+        ):
+            with self.subTest(name):
+                body = [*lines, "Command: bun test", "(fail) adds tax", "Result: exit 1; remaining checks stopped"]
+                self.assertEqual(self.run_check([comment(1, *body), comment(2, *body)]), "")
+
+    def test_failing_step_without_a_browser_is_counted(self):
+        skip = f"Unchecked paths: {SKIP}"
+        passed = ["Command: bun run lint", "Result: exit 0", "Duration: 3s"]
+        failed = "Result: exit 1; remaining checks stopped"
+        full = comment(1, skip, *passed, "Command: bun test", BROWSER, failed)
+        # A receipt cut to fit prints the failing Result first, away from the output of its step.
+        cut = comment(2, failed, skip, *passed, "Command: bun test", BROWSER)
+        self.assertIn("2 head-checks runs failed with runner capability mismatch in 24h (playwright-browser;",
+                      self.run_check([full, cut]))
+
+    def test_browser_error_printed_by_a_passed_step_is_not_counted(self):
+        body = ["Command: bun test", BROWSER, "Result: exit 0", "Command: bun run lint",
+                "Result: exit 1; remaining checks stopped"]
+        self.assertEqual(self.run_check([comment(1, *body), comment(2, *body)]), "")
 
     def test_each_other_mismatch_is_detected(self):
         for name, line in (

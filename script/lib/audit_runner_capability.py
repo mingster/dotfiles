@@ -7,8 +7,9 @@ Reads the `Checks: FAIL` receipts that head-checks.sh posted on PRs in the last 
 result for team-audit.sh: `F<TAB><detail>` for a finding, `W<TAB><detail>` when a repo could not be read.
 Always exits 0 unless the arguments are wrong.
 
-A receipt names a missing capability, not the cause of the failure: head-checks skips such tests and may
-fail on another step. The detail therefore gives the host split so a reader can judge.
+A missing browser counts only when the failing step reports it, never when head-checks skipped the browser
+tests (#2871). The other patterns name a missing capability, not always the cause of the failure. The detail
+gives the host split so a reader can judge.
 """
 import argparse
 import collections
@@ -22,10 +23,11 @@ WINDOW = dt.timedelta(hours=24)
 THRESHOLD = 2
 MAX_PRS = 5
 
-# Anchored to the lines head-checks.sh and run-scoped-tests.py write, so a PR that only quotes the text does not count.
+# Matched to the lines the checks write, so a receipt that only names a skipped browser test does not count.
 PATTERNS = (
     ("playwright-browser", re.compile(
-        r"^(?:UNCHECKED|Unchecked paths): .*Playwright browser unavailable; rerun on browser host", re.M)),
+        # Playwright's own launch error. Checks stop at the failing step, so no passed step may follow it.
+        r"Executable doesn't exist at (?![\s\S]*^Result: exit 0)", re.M)),
     ("missing-tool", re.compile(r"^SKIPPED: .*not on this host; rerun on a host that has it", re.M)),
     ("database-host", re.compile(r"^Result: host fault; this host has no reachable local Postgres", re.M)),
     ("runner-os", re.compile(r"^.*\b(?:xcodebuild|xcrun): (?:command )?not found", re.M)),
