@@ -247,6 +247,7 @@ run_real_gate() {
     USAGE_GATE_STATE="$real/state" \
     USAGE_GATE_CONFIG="$cfg" \
     USAGE_GATE_BANNER_FILE="$tmp/nonexistent-banner.json" \
+    USAGE_GATE_GROK_FILE="$tmp/nonexistent-grok.json" \
     FLEET_PULL_CONFIG=/nonexistent \
     PATH="$tmp/nops:$tmp/bin:$PATH" \
     python3 "$real/script/usage-gate.py" "$@"
@@ -306,6 +307,7 @@ env \
   USAGE_GATE_STATE="$real/state" \
   USAGE_GATE_CONFIG="$real/config-claude-paused.json" \
   USAGE_GATE_BANNER_FILE="$tmp/nonexistent-banner.json" \
+  USAGE_GATE_GROK_FILE="$tmp/nonexistent-grok.json" \
   FLEET_PULL_CONFIG=/nonexistent \
   FAKE_GATE_DELEGATE="$real/script/usage-gate.py" \
   FAKE="$tmp" FAKE_HEAD="$sha" GITHUB_REPOSITORY="fake/o" REVIEW_USAGE_GATE="$tmp/bin/fake-gate" \
@@ -337,6 +339,7 @@ env \
   USAGE_GATE_STATE="$real/state" \
   USAGE_GATE_CONFIG="$real/config-claude-paused.json" \
   USAGE_GATE_BANNER_FILE="$tmp/nonexistent-banner.json" \
+  USAGE_GATE_GROK_FILE="$tmp/nonexistent-grok.json" \
   FLEET_PULL_CONFIG=/nonexistent \
   FAKE_GATE_DELEGATE="$real/script/usage-gate.py" \
   FAKE="$tmp" FAKE_HEAD="$sha" GITHUB_REPOSITORY="fake/o" REVIEW_USAGE_GATE="$tmp/bin/fake-gate" \
