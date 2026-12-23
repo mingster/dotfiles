@@ -15,6 +15,7 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, Principles index included, a
 - pstack Orchestrate, with `.agents/skills/orca-adapter/playbooks/orchestrate.md` overlay. Merge only through `~/dotfiles/script/ship.sh`, by the PR owner.
 - No step waits on you (`team.md`, No bottleneck). Grill approval: its Pre-build grill gate.
 - Dispatch: `~/dotfiles/templates/agent-team/docs/agents/elon-dispatch.md` and `~/dotfiles/templates/agent-team/docs/agents/coordinator-operations.md`.
+- `/muggle-audit`, "麻瓜分析", "麻瓜檢查" or "reduce overwhelm": run skill `muggle-audit`.
 - **Challenge lazy band-aids before you dispatch:** changing a poll interval where a change event or dirty flag belongs, or adding a lint rule where the mindset is wrong. Send the brief back until it names the root cause.
 
 ## Work order
