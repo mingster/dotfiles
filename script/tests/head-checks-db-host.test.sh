@@ -217,6 +217,21 @@ else
   check "a database step the gate never admitted is INFRA with the gate reason" bad
 fi
 
+# The same for a checkout another calling host holds: INFRA, naming the holder (#2881).
+cat > "$tmp/remote-heavy-held.sh" <<'EOF2'
+#!/usr/bin/env bash
+echo 'remote-heavy: wait cap of 600s reached, not admitted: checkout /srv/checks is held by caller host-a, pid 42 on db-host-849' >&2
+exit 75
+EOF2
+chmod +x "$tmp/remote-heavy-held.sh"
+run_hc LEAD_MERGE_REMOTE_HOST=db-host-849 LEAD_MERGE_REMOTE_REPO_DIR=/srv/repo LEAD_MERGE_REMOTE_DIR=/srv/checks HEAD_CHECKS_REMOTE_HEAVY="$tmp/remote-heavy-held.sh"; rc=$?
+if [ "$rc" -ne 0 ] && grep -q '^Checks: INFRA' "$tmp/out" && grep -q '^Result: host busy; .*held by caller host-a, pid 42' "$tmp/out" \
+  && grep -qx 'Remote wait: 600s' "$tmp/out"; then
+  check "a remote checkout another host holds past the cap is INFRA naming the holder" ok
+else
+  check "a remote checkout another host holds past the cap is INFRA naming the holder" bad
+fi
+
 # The receipt carries the wait seconds of an admitted remote step.
 cat > "$tmp/remote-heavy-waited.sh" <<'EOF2'
 #!/usr/bin/env bash

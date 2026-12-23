@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# shellcheck source=lib/asdf-pin.sh
+. "$(cd "$(dirname "$0")" && pwd)/lib/asdf-pin.sh"
+# Two check slots on one host never run a browser step together, since both serve the same fixed port (#2881).
+set -euo pipefail
+python3 - "$(cd "$(dirname "$0")/.." && pwd)/head-checks.sh" <<'PY'
+import os, pathlib, socket, subprocess, sys, tempfile, time, unittest
+runner = sys.argv[1]
+# Binds the port the way a project's server does, so an overlap fails with EADDRINUSE.
+SERVER = '''import pathlib, socket, sys, time
+port, started, go = int(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", port)); s.listen()
+with started.open("a") as f: f.write("run\\n")
+while not go.exists(): time.sleep(0.05)
+'''
+class Browser(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+        self.repo = self.root/'fixture'; (self.repo/'.agents').mkdir(parents=True)
+        self.home = self.root/'home'; self.home.mkdir()
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', 0)); self.port = s.getsockname()[1]
+        self.started, self.go = self.root/'started', self.root/'go'
+        server = self.root/'select-affected-specs.py'; server.write_text(SERVER)
+        self.step = 'python3 %s %d %s %s' % (server, self.port, self.started, self.go)
+        self.lock = self.home/('.cache/head-checks/browser-port-%d.lock' % self.port)
+        self.git('init', '-q'); self.commit('true')
+        self.base = self.git('rev-parse', 'HEAD')
+        self.commit(self.step)
+        self.env = dict(os.environ, HOME=str(self.home), HEAD_CHECKS_SLOTS='2', HEAD_CHECKS_WAIT_SECONDS='0', HEAD_CHECKS_BROWSER_PORT=str(self.port))
+    def git(self, *args):
+        return subprocess.check_output(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args], cwd=self.repo, text=True, stderr=subprocess.DEVNULL).strip()
+    def commit(self, line):
+        (self.repo/'.agents/head-checks.conf').write_text(line+'\n'); self.git('add', '.'); self.git('commit', '-qm', line)
+    def start(self, wait='60'):
+        return subprocess.Popen(['bash', runner, '--repo', str(self.repo), '--ref', 'HEAD', '--base', self.base],
+                                env=dict(self.env, HEAD_CHECKS_BROWSER_WAIT_SECONDS=wait), text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    def wait_for(self, path):
+        deadline = time.time() + 30
+        while not path.exists():
+            self.assertLess(time.time(), deadline, '%s never appeared' % path); time.sleep(0.05)
+    def runs(self):
+        return self.started.read_text().count('run') if self.started.exists() else 0
+    def hold(self, pid):
+        self.lock.mkdir(parents=True); (self.lock/'pid').write_text('%s\n' % pid)
+    def test_two_slots_take_turns_on_the_port(self):
+        first = self.start(); self.wait_for(self.started)
+        second = self.start(); self.wait_for(self.home/'orca/workspaces/fixture/_checks-2/.agents')
+        time.sleep(2)  # room for the second run to reach its browser step
+        self.assertIsNone(second.poll()); self.assertEqual(self.runs(), 1)
+        self.go.touch()
+        for proc in (first, second):
+            out, _ = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, out); self.assertIn('Checks: PASS', out)
+        self.assertEqual(self.runs(), 2)
+        self.assertRegex(out, r'Browser port wait: [1-9]\d*s')
+        self.assertFalse(self.lock.exists())
+    def test_dead_holder_is_taken_over(self):
+        dead = subprocess.Popen(['true']); dead.wait(); self.hold(dead.pid); self.go.touch()
+        proc = self.start('0'); out, _ = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertFalse(self.lock.exists())
+    def test_live_holder_past_the_cap_is_infra_and_named(self):
+        self.hold(os.getpid())
+        proc = self.start('1'); out, _ = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 1, out); self.assertIn('Checks: INFRA', out)
+        self.assertRegex(out, r'Result: host busy; another head-checks run on \S+ \(pid %d\) holds browser port %d' % (os.getpid(), self.port))
+        self.assertEqual(self.runs(), 0); self.assertTrue(self.lock.exists())
+    def test_a_server_outside_head_checks_is_waited_for(self):
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', self.port)); s.listen()
+            proc = self.start('1'); out, _ = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 1, out); self.assertIn('Checks: INFRA', out)
+        self.assertIn('outside head-checks listens on browser port %d' % self.port, out)
+        self.assertFalse(self.lock.exists())
+    def test_a_failing_browser_step_releases_the_lock(self):
+        self.commit('false # playwright')
+        proc = self.start(); out, _ = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 1, out); self.assertIn('Checks: FAIL', out)
+        self.assertFalse(self.lock.exists())
+    def test_the_step_gets_the_locked_port(self):
+        self.commit('echo "$PLAYWRIGHT_BASE_URL $PORT" > %s # playwright' % self.started)
+        proc = self.start(); out, _ = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertEqual(self.started.read_text(), 'http://127.0.0.1:%d %d\n' % (self.port, self.port))
+    def test_other_steps_do_not_wait(self):
+        self.commit('true # other'); self.hold(os.getpid())
+        proc = self.start('0'); out, _ = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 0, out)
+if __name__ == '__main__':
+    unittest.main(argv=['x'], verbosity=1)
+PY

@@ -42,6 +42,25 @@ more also runs from a file on the remote host, so the gate cannot read its text
 (declare `--memory-mb` for such a job). One argument inside the command, such as
 a single `bash -c` script, is still held to 128 KiB by a Linux host.
 
+**Shared checkout lock.** `remote-heavy.sh` runs one job at a time in a `--dir`,
+whichever host sent it (#2881). The shell on the remote host takes `<dir>.lock`
+before the checkout and removes it when the command ends. The lock holds that
+shell's `pid` and the `caller` host, and a lock whose pid is dead is taken over.
+The wait uses the `--max-wait` cap (1800 seconds without one). Past it the job
+prints `remote-heavy: wait cap of Ns reached, not admitted:` with the holder and
+exits 75, which `head-checks.sh` posts as `Checks: INFRA`. A `--fetch` copy runs
+after the lock is released.
+
+**Browser port lock.** Projects serve browser tests on `127.0.0.1:3001`, so
+`head-checks.sh` runs one browser step at a time per host, across check slots and
+repos (#2881). A step counts when its checks line names `playwright`,
+`test:regression` or `select-affected-specs`. The lock is
+`~/.cache/head-checks/browser-port-3001.lock`. The run also waits while another
+process listens on the port. After 1200 seconds
+(`HEAD_CHECKS_BROWSER_WAIT_SECONDS`) it posts `Checks: INFRA` naming the holder.
+The receipt shows `Browser port wait: Ns`. The step gets the locked port as
+`PLAYWRIGHT_BASE_URL` and `PORT`; `HEAD_CHECKS_BROWSER_PORT` changes it.
+
 Slot waits still log `stamp host=H wait_s=S` lines to
 `~/.orca/logs/heavy-gate-wait.log` for `fleet-watch.py` and team audit metrics.
 
