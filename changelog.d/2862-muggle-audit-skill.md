@@ -1,0 +1,1 @@
+* Agent team: new Tier 2 skill `muggle-audit` (`/muggle-audit`, "麻瓜分析", "麻瓜檢查", "reduce overwhelm"). The coordinator scopes a surface, runs two blind audits in parallel (`ux-uat` and `sales-marketing`), sends the owner one decision brief, and hands the approved cut to `architect-pm` for a spec and tickets (#2862).
