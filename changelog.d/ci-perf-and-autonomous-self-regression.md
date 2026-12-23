@@ -1,0 +1,2 @@
+* Tests: `elon-startup-coordinator.test.sh` and `pr-review.test.sh` finish much sooner with every assertion kept. The first no longer waits on a leftover `sleep`, the second runs its cases as isolated parts at the same time (#2868).
+* Agent team: `elon.md` triages self-regression at 08:00 and 18:00 Asia/Taipei and dispatches non-destructive internal CI, toolchain, flake and performance fixes without owner approval. `architect-pm.md` no longer specifies custom data deletion pipelines unless law or a technical need requires one (#2868).

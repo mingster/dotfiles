@@ -36,12 +36,15 @@ setup() {
 age_sync() { python3 -c "import os,time,sys; t=time.time()-int(sys.argv[2])*60; os.utime(sys.argv[1],(t,t))" "$work/state/.sync-ok" "$1"; }
 
 OUT=''
+# Output goes to a file: the time limit watcher in elon-startup.sh leaves its 10 second sleep behind, and that
+# sleep would hold a $(...) pipe open for the full 10 seconds on every run (#2868).
 run() { # run <host>
   set +e
-  OUT=$(cd "$work/cwd" && FAKE_HOST="$1" HOME="$work/home" PATH="$work/bin:$PATH" AGENT_STATE_DIR="$work/state" \
-    FLEET_PULL_CONFIG="$work/fleet.json" GIT_TERMINAL_PROMPT=0 bash "$work/script/elon-startup.sh" --no-pull 2>&1)
+  (cd "$work/cwd" && FAKE_HOST="$1" HOME="$work/home" PATH="$work/bin:$PATH" AGENT_STATE_DIR="$work/state" \
+    FLEET_PULL_CONFIG="$work/fleet.json" GIT_TERMINAL_PROMPT=0 bash "$work/script/elon-startup.sh" --no-pull) >"$work/run.out" 2>&1
   RC=$?
   set -e
+  OUT=$(cat "$work/run.out")
 }
 check() { # check <name> <grep -F pattern, required> [absent pattern]
   local name=$1 want=$2 absent=${3:-}
