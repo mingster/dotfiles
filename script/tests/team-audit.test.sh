@@ -579,18 +579,19 @@ out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_A
       TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-breach.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-breach.json" \
       DOTFILES="$D" "$here/team-audit.sh" --auto-file --dry-run "$P" 2>&1); code=$?
 assert_match "--auto-file --dry-run previews filing" "$out" "$code" 0 'AUTO-FILE DRY-RUN FILE'
-assert_match "--auto-file --dry-run enforces 2/day cap" "$out" "$code" 0 'AUTO-FILE RATE-CAP .*: skipped \(24h cap 2/2 reached\)'
+assert_not_match "--auto-file --dry-run never caps P0/P1 findings" "$out" 'AUTO-FILE RATE-CAP'
 if [ ! -s "$FAKE_GH_CREATED" ] && [ ! -f "$tmp/af-state.json" ]; then pass=$((pass+1)); echo "ok   --auto-file --dry-run leaves gh and state untouched"; else fail=$((fail+1)); echo "FAIL --dry-run mutated gh or state"; fi
 
-# 3c. Real --auto-file enforces 2/day cap + passes brief-lint + deduplicates on re-run
+# 3c. Real --auto-file files every P0/P1 past the 2/day cap (#2873) + passes brief-lint + deduplicates on re-run
 setup; withremote; with_pipeline; reset_af
 out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
       TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
       TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-breach.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-breach.json" \
       DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code=$?
 created_n=$(wc -l < "$FAKE_GH_CREATED" | tr -d ' ')
-if [ "$code" = 0 ] && [ "$created_n" = 2 ]; then pass=$((pass+1)); echo "ok   --auto-file enforces 2/24h cap (created exactly 2 of 3)"; else fail=$((fail+1)); echo "FAIL 2/24h cap created=$created_n"; echo "$out"; fi
-assert_match "--auto-file logs 24h rate-cap skip on 3rd breach" "$out" "$code" 0 'AUTO-FILE RATE-CAP .*: skipped \(24h cap 2/2 reached\)'
+if [ "$code" = 0 ] && [ "$created_n" = 3 ]; then pass=$((pass+1)); echo "ok   --auto-file files all 3 P0/P1 breaches past the 2/24h cap"; else fail=$((fail+1)); echo "FAIL P0/P1 past 24h cap created=$created_n"; echo "$out"; fi
+assert_match "--auto-file says a P1 went past the 24h cap" "$out" "$code" 0 'AUTO-FILE FILED ci-perf:.*labels=P1,.*past the 24h cap 2/2'
+assert_not_match "--auto-file never caps a P0/P1 breach" "$out" 'AUTO-FILE RATE-CAP'
 
 # Verify every generated issue body passes brief-lint.sh --issue-body --labels
 bl_ok=1
@@ -606,16 +607,16 @@ while IFS= read -r row; do
 done < "$FAKE_GH_CREATED"
 if [ "$bl_ok" = 1 ]; then pass=$((pass+1)); echo "ok   --auto-file bodies pass brief-lint.sh"; else fail=$((fail+1)); fi
 
-# Re-run immediately: existing 2 open issues must deduplicate (still capped on 3rd)
+# Re-run immediately: the 3 open P0/P1 issues must deduplicate
 out2=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:30:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
        TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
        TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-breach.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-breach.json" \
        DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code2=$?
 created_n2=$(wc -l < "$FAKE_GH_CREATED" | tr -d ' ')
-if [ "$code2" = 0 ] && [ "$created_n2" = 2 ]; then pass=$((pass+1)); echo "ok   --auto-file deduplicates open issues on re-run"; else fail=$((fail+1)); echo "FAIL dedup created=$created_n2"; echo "$out2"; fi
+if [ "$code2" = 0 ] && [ "$created_n2" = 3 ]; then pass=$((pass+1)); echo "ok   --auto-file deduplicates open issues on re-run"; else fail=$((fail+1)); echo "FAIL dedup created=$created_n2"; echo "$out2"; fi
 assert_match "--auto-file reports DEDUP for open issues" "$out2" "$code2" 0 'AUTO-FILE DEDUP pipeline-sla:pr_cycle_time'
 
-# 3d. 5/week cap (even when 24h cap is 0/2)
+# 3d. A P0 is filed past the 5/week cap (24h cap is 0/2); R9 covers the P2 that stays capped
 setup; withremote; with_pipeline; reset_af
 cat > "$tmp/af-state.json" <<'JSON'
 {
@@ -633,8 +634,8 @@ out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_A
       TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
       TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-breach.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" \
       DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code=$?
-assert_match "--auto-file enforces 5/7d global rate cap" "$out" "$code" 0 'AUTO-FILE RATE-CAP pipeline-sla:pr_cycle_time: skipped \(7d cap 5/5 reached\)'
-if [ ! -s "$FAKE_GH_CREATED" ]; then pass=$((pass+1)); echo "ok   --auto-file 7d cap creates 0 issues"; else fail=$((fail+1)); echo "FAIL 7d cap created issues"; fi
+assert_match "--auto-file files a P0 past the 5/7d cap" "$out" "$code" 0 'AUTO-FILE FILED pipeline-sla:pr_cycle_time: .*labels=P0,.*past the 7d cap 5/5'
+if [ "$(wc -l < "$FAKE_GH_CREATED" | tr -d ' ')" = 1 ]; then pass=$((pass+1)); echo "ok   --auto-file past the 7d cap creates the P0 issue"; else fail=$((fail+1)); echo "FAIL P0 past the 7d cap not created once"; fi
 
 # 3e. 24h post-close cooldown (blocks at 2h post-close, allows at 25h post-close)
 setup; withremote; with_pipeline; reset_af
@@ -1107,6 +1108,25 @@ out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_A
       TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-clean.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-outlier.json" \
       DOTFILES="$D" "$here/team-audit.sh" --auto-file --dry-run "$P" 2>&1); code=$?
 assert_match "--auto-file labels single_test_file_outlier as P2" "$out" "$code" 0 'AUTO-FILE DRY-RUN FILE ci-perf:single_test_file_outlier: .*labels=P2,ready-for-agent,role:ops,size:S'
+
+# R9. #2873: the rate caps still hold back a P2, at both limits, and create nothing
+cap_p2() { # cap_p2 <name> <expected cap text> <filed_events timestamp>...
+  local name=$1 want=$2; shift 2
+  setup; withremote; with_pipeline; reset_af
+  python3 - "$tmp/af-state.json" "$@" <<'PY'
+import json, sys
+events = [{"ts": ts, "fp": f"a:{i}", "issue": i, "title": f"t{i}"} for i, ts in enumerate(sys.argv[2:], 1)]
+json.dump({"filed_events": events, "fingerprints": {}}, open(sys.argv[1], "w"))
+PY
+  out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
+        TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
+        TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-clean.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-outlier.json" \
+        DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code=$?
+  assert_match "$name" "$out" "$code" 0 "AUTO-FILE RATE-CAP ci-perf:single_test_file_outlier: skipped .$want reached"
+  if [ ! -s "$FAKE_GH_CREATED" ]; then pass=$((pass+1)); echo "ok   $name, 0 issues created"; else fail=$((fail+1)); echo "FAIL $name created issues"; cat "$FAKE_GH_CREATED"; fi
+}
+cap_p2 "P2 stays under the 24h cap" "24h cap 2/2" 2026-12-20T08:00:00Z 2026-12-20T09:00:00Z
+cap_p2 "P2 stays under the 7d cap" "7d cap 5/5" 2026-12-14T12:00:00Z 2026-12-15T12:00:00Z 2026-12-16T12:00:00Z 2026-12-17T12:00:00Z 2026-12-18T12:00:00Z
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

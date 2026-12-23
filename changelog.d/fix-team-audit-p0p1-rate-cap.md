@@ -1,0 +1,1 @@
+* `team-audit.sh --auto-file` files P0 and P1 findings even when the 24 hour or 7 day rate cap is reached, and says so in its log line. P2 and P3 findings stay capped, and open issues are still not duplicated. The time limit in `elon-startup.sh` no longer leaves a 10 second sleep behind that held a piped output open (#2873).
