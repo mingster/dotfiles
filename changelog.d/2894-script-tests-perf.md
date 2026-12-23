@@ -1,0 +1,1 @@
+Checks now splits the script tests over 8 runners instead of 4, with the slowest tests spread by their current CI times, to bring a full run back under its 300 second target. A new test proves that every test runs on exactly one shard. The selector now refuses shard values such as `08/8` or a very long number, which used to run all or none of the tests.
