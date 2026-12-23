@@ -732,5 +732,48 @@ class LightHeavyRouting(unittest.TestCase):
         self.assertTrue(self._run(self.LIGHT, loads={'host-small': 5.0}, on='host-small')['ok'])
 
 
+class LocalChecksLock(unittest.TestCase):
+    """#2885: head-checks.sh runs this file while it holds ~/orca/workspaces/<repo>/_checks.lock itself."""
+
+    CHILD = 'WORKER_PLACEMENT_TEST_UNDER_LOCK'
+
+    def setUp(self):
+        import os
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+        self.pid = Path(tmp.name) / 'orca/workspaces/dotfiles/_checks.lock/pid'
+        self.pid.parent.mkdir(parents=True)
+        self.pid.write_text(str(os.getpid()))
+
+    def test_this_file_passes_while_head_checks_holds_the_lock(self):
+        import os
+        import subprocess
+        import sys
+
+        if os.environ.get(self.CHILD):
+            self.skipTest('already the child run')
+        child = subprocess.run([sys.executable, __file__], env={**os.environ, 'HOME': self.home, self.CHILD: '1'},
+                               capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(child.returncode, 0, child.stderr)
+
+    def test_a_held_lock_still_blocks_the_local_host(self):
+        import os
+        from unittest import mock
+
+        def pick():
+            return ProviderHostFiltering()._run_pick({'grok_hosts': ['host-primary']}, agent='grok')
+
+        with mock.patch.dict(os.environ, {'HOME': self.home}):
+            held = pick()
+            self.pid.unlink()
+            free = pick()
+        self.assertFalse(held['ok'], held)
+        self.assertEqual(held['refusals'], {'host-primary': 'heavy_lock'})
+        self.assertTrue(free['ok'], free)
+        self.assertEqual(free['host'], 'host-primary')
+
+
 if __name__ == '__main__':
     unittest.main()
