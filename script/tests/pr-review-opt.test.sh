@@ -272,12 +272,19 @@ printf '{"ok":true,"result":{"scope":{"source":"all"},"workers":[]}}\n'
 EOF
 chmod +x "$tmp/bin/fake-orca"
 picked_grok_json=$(FAKE_ORCA="$tmp/bin/fake-orca" run_real_gate "$real/config-claude-paused.json" pick --role reviewer_strong --avoid-family gemini --json || true)
+# 1a-grok-home (#2882). The same pick with a live Grok cooldown in HOME, as on a host after a real Grok 402.
+mkdir -p "$tmp/cooldown-home/.claude/state"
+printf '{"until": %s, "reason": "402"}\n' "$((now + 3600))" > "$tmp/cooldown-home/.claude/state/grok-exhausted.json"
+picked_home_json=$(export HOME="$tmp/cooldown-home"; FAKE_ORCA="$tmp/bin/fake-orca" run_real_gate "$real/config-claude-paused.json" pick --role reviewer_strong --avoid-family gemini --json || true)
 rm -f "$tmp/bin/grok" "$tmp/bin/fake-orca"
 picked_grok_pair=$(jq -r 'if .selected then "\(.selected.provider):\(.selected.model)" else "NONE" end' <<<"$picked_grok_json")
 [ "$picked_grok_pair" = "grok:grok-4.7" ] || fail "1a-grok: expected grok:grok-4.7 ahead of antigravity:claude-opus-5-5-high, got $picked_grok_pair"
 agy_claude_elig=$(jq -r '[.candidates[] | select(.provider=="antigravity" and (.model|startswith("claude-"))) | .eligible] | any' <<<"$picked_grok_json")
 [ "$agy_claude_elig" = "false" ] || fail "1a-grok: antigravity/claude-* must not be eligible when Grok is available"
 ok "1a-grok: usage-gate picks grok:grok-4.7 before antigravity:claude-opus-5-5-high for Strong Gemini PR when direct Claude paused"
+picked_home_pair=$(jq -r 'if .selected then "\(.selected.provider):\(.selected.model)" else "NONE" end' <<<"$picked_home_json")
+[ "$picked_home_pair" = "grok:grok-4.7" ] || fail "1a-grok-home: a Grok cooldown in HOME leaked into the test, got $picked_home_pair"
+ok "1a-grok-home: a live Grok cooldown in HOME does not change the pick"
 
 # 1a-grok-builder. Grok builder with direct Claude paused picks antigravity:gemini-4-neon-high, never antigravity/claude-*.
 picked_gb_json=$(run_real_gate "$real/config-claude-paused.json" pick --role reviewer_strong --avoid-family grok --json || true)
