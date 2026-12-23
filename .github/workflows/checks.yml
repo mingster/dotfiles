@@ -64,7 +64,7 @@ jobs:
           done
           if hooks_changed ${changed_all[@]+"${changed_all[@]}"}; then run_hook_tests=true; fi
           if [ "$run_hook_tests" = true ]; then
-            export SELECT_SCRIPT_TESTS_EXTRA='templates/agent-team/.claude/hooks/tests/test_*.py'
+            export SELECT_SCRIPT_TESTS_EXTRA='templates/agent-team/.claude/hooks/tests/test_*.py script/*.test.sh script/tests/*.test.sh script/tests/*.test.py script/tests/test_*.py .agents/skills/orca-team/worker-state.test.sh'
           else
             echo "Hook tests skipped: no hook, brief-lint.sh or workflow change in this pull request"
           fi
@@ -123,7 +123,7 @@ jobs:
           fi
           mapfile -t changed <"$RUNNER_TEMP/changed.list"
           if [ "$RUN_HOOK_TESTS" = true ]; then
-            export SELECT_SCRIPT_TESTS_EXTRA='templates/agent-team/.claude/hooks/tests/test_*.py'
+            export SELECT_SCRIPT_TESTS_EXTRA='templates/agent-team/.claude/hooks/tests/test_*.py script/*.test.sh script/tests/*.test.sh script/tests/*.test.py script/tests/test_*.py .agents/skills/orca-team/worker-state.test.sh'
           fi
           bash script/select-changed-script-tests.sh "${changed[@]+"${changed[@]}"}"
 
