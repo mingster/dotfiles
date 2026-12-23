@@ -1,0 +1,1 @@
+- `script/shellcheck-dotfiles.sh`: check the same files in 4 batches balanced by size instead of one process per file, so the big scripts no longer run last (#2893).
