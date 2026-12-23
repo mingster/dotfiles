@@ -23,6 +23,7 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 - Before you label an issue `ready-for-agent`, run `bash ~/dotfiles/script/check-issue-overlap.sh <issue>`. Any overlap with an in-progress issue or open PR means you bundle the work into one issue (`team.md`, Issue budget).
 - When you brief a new admin sidebar page, put every route registry contract test in Allowed files: menu title parity, page help in all locales, route key maps and daily page view telemetry.
 - Each spec names the shortest UI path for its main use case (`team.md`, Shortest UI path).
+- **Muggle-first UX/UI (mandatory):** every mockup, spec and screen must be instantly usable by a non-technical Taiwan shop owner (麻瓜) with zero training: everyday words, no engineering, protocol or bank jargon (API, Sandbox, MerchantID, HashKey, Webhook, EMVCo); one clear recommended path first; advanced choices and raw credential forms hidden until tapped; no walls of text.
 - A UI spec PR or brief carries the `ux-uat` (`role:ux`) signed mockup and its sign-off notes (`UI-MOCKUP: PASS`) before you file build tickets (`team.md`, UI mockup gate). Route public pricing and marketing copy, store listings, and campaigns to `bot:sales-agent`.
 
 ## Communication
