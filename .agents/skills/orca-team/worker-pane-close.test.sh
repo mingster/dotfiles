@@ -330,6 +330,27 @@ echo '{"ok":true,"result":{"worktrees":[{"path":"/remote/wt","projectId":"github
 : > "$tmp/board.log"; : > "$tmp/rpc.log"; : > "$tmp/gh.log"
 FAKE_PR_COUNT=0 "$here/worker-pane-close.sh" --stop --environment host2 dnopr >/dev/null 2>&1
 check "--stop on a remote worker sets the card on its host" "$([ "$(cat "$tmp/board.log")" = "worktree set --worktree path:/remote/wt --workspace-status completed --environment host2" ] && grep -q 'worker-stop --dispatch dnopr --environment host2' "$tmp/rpc.log" && grep -q -- '--repo acme/app --head feat-r --state open' "$tmp/gh.log"; echo $?)"
+# #2864: the flags are read in any order. --environment first used to exit 0 with nothing stopped.
+flag_calls() { # <args...> -> exit code, every RPC and every card move
+  printf '{"result":{"dispatch":{"status":"completed"},"worker":{"effects":[{"kind":"worktree","action":"created_child","id":"wt1::/remote/wt"}]}}}' > "$tmp/show.dnopr"
+  : > "$tmp/board.log"; : > "$tmp/rpc.log"
+  FAKE_PR_COUNT=0 "$here/worker-pane-close.sh" "$@" >/dev/null 2>"$tmp/flags.err"; echo "rc=$?"; cat "$tmp/rpc.log" "$tmp/board.log"
+}
+for mode in --stop --release; do
+  want=$(flag_calls "$mode" --environment host2 dnopr)
+  check "$mode before --environment acts on the host" "$(grep -q '^rc=0' <<< "$want" && grep -q -- 'worker-release --dispatch dnopr --environment host2' <<< "$want"; echo $?)"
+  check "--environment before $mode does the same" "$([ "$(flag_calls --environment host2 "$mode" dnopr)" = "$want" ]; echo $?)"
+  check "flags after the dispatch id do the same for $mode" "$([ "$(flag_calls dnopr --environment host2 "$mode")" = "$want" ]; echo $?)"
+done
+refused() { [ "$(flag_calls "$@")" = "rc=2" ] && [ -s "$tmp/flags.err" ]; echo $?; } # exit 2, a message, and no RPC
+check "an unknown flag exits 2" "$(refused --stop --enviroment host2 dnopr)"
+check "an unknown flag after the id exits 2" "$(refused --stop dnopr --force)"
+check "an unknown flag alone exits 2" "$(refused --ended)"
+check "--environment without a value exits 2" "$(refused --stop dnopr --environment)"
+check "--environment followed by a flag exits 2" "$(refused --environment --stop dnopr)"
+check "--environment without --release or --stop exits 2" "$(refused --environment host2 dnopr)"
+check "--release with --stop exits 2" "$(refused --release --stop dnopr)"
+check "--stop without a dispatch id exits 2" "$(refused --environment host2 --stop)"
 rm -f "$tmp/remote-trees.json" "$tmp/gh.log"
 rm -f "$tmp/bin/gh" "$tmp/show.dnopr" "$tmp/terminals.json" "$tmp/closes.log"
 

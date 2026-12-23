@@ -3,6 +3,7 @@
 # Usage: worker-pane-close.sh <dispatch_id> [...]   close those workers' panes and leftover terminals
 #        worker-pane-close.sh --release [--environment <env>] <dispatch_id> [...]   worker-release, mark released, then close
 #        worker-pane-close.sh --stop [--environment <env>] <dispatch_id> [...]      worker-stop, then as --release
+#        Flags may come in any order, before or after the ids. An unknown flag exits 2 and changes nothing.
 #        worker-pane-close.sh                       sweep recorded panes and discover ended workers in the caller's Run
 # The sweep closes a settled dispatch only once its linked worktree is gone: a dispatch settles at its first
 # worker_done, and the worker may still be on a correction pass in that worktree. Explicit ids skip that check,
@@ -414,15 +415,26 @@ except Exception: print("")' "$here")
   fi
   return 0
 }
-if [ "${1:-}" = --release ] || [ "${1:-}" = --stop ]; then
-  mode=$1
+# Every argument is read before any call to Orca, so a mistyped command changes nothing.
+usage_error() { echo "worker-pane-close: $*" >&2; exit 2; }
+mode="" release_env="" ids=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --release|--stop)
+      [ -z "$mode" ] || [ "$mode" = "$1" ] || usage_error "use --release or --stop, not both"
+      mode=$1 ;;
+    --environment)
+      case "${2:-}" in ''|-*) usage_error "--environment needs a value" ;; esac
+      release_env=$2; shift ;;
+    -*) usage_error "unknown flag $1" ;;
+    *) ids+=("$1") ;;
+  esac
   shift
-  release_env=""
-  if [ "${1:-}" = --environment ]; then
-    release_env=${2:?--environment needs a value}
-    shift 2
-  fi
-  [ "$#" -gt 0 ] || { echo "worker-pane-close: $mode requires a dispatch id" >&2; exit 2; }
+done
+[ -z "$release_env" ] || [ -n "$mode" ] || usage_error "--environment needs --release or --stop"
+set -- ${ids[@]+"${ids[@]}"}
+if [ -n "$mode" ]; then
+  [ "$#" -gt 0 ] || usage_error "$mode requires a dispatch id"
   for d in "$@"; do
     if [ "$mode" = --stop ]; then
       close_rpc orchestration worker-stop --dispatch "$d" ${release_env:+--environment "$release_env"} --json >/dev/null \

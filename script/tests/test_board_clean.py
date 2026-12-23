@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 import tempfile
 import textwrap
 import time
@@ -52,10 +53,15 @@ def working(path="/w/a"):
     return {"state": "ready", "outcome": "in_progress", "liveness": "live", "terminalState": "active", "workspace": "repo::" + path}
 
 
-def facts(dirty=False, unpushed=False, unmerged=False, pr=None):
-    found = {"dirty": dirty, "unpushed": unpushed, "unmerged": unmerged}
+HEAD = "a" * 40
+OTHER = "b" * 40
+
+
+def facts(dirty=False, unpushed=False, unmerged=False, pr=None, head=None, pr_heads=None):
+    found = {"dirty": dirty, "unpushed": unpushed, "unmerged": unmerged, "head": head}
     if pr is not None:
         found["pr"] = pr
+        found["pr_heads"] = pr_heads or []
     return found
 
 
@@ -133,6 +139,37 @@ class KeepOrClean(unittest.TestCase):
     def test_squash_merged_or_closed_pr_branch_is_cleaned(self):
         for pr in ("merged", "closed"):
             self.assertIsNone(decide(tree(), [released()], facts(unmerged=True, pr=pr)), pr)
+
+    def test_squash_merged_pr_whose_remote_branch_is_gone_is_cleaned(self):
+        found = facts(unpushed=True, unmerged=True, pr="merged", head=HEAD, pr_heads=[HEAD])
+        self.assertIsNone(decide(tree(), [released()], found))
+
+    def test_closed_pr_whose_remote_branch_is_gone_is_cleaned(self):
+        found = facts(unpushed=True, unmerged=True, pr="closed", head=HEAD, pr_heads=[HEAD])
+        self.assertIsNone(decide(tree(), [released()], found))
+
+    def test_local_commits_after_the_pr_head_stay(self):
+        for pr in ("merged", "closed"):
+            found = facts(unpushed=True, unmerged=True, pr=pr, head=OTHER, pr_heads=[HEAD])
+            self.assertEqual(decide(tree(), [released()], found), "commits after PR head", pr)
+
+    def test_unpushed_commits_with_no_pr_or_an_open_pr_stay(self):
+        for pr in ("none", "open", None):
+            found = facts(unpushed=True, unmerged=True, pr=pr, head=HEAD, pr_heads=[HEAD])
+            self.assertEqual(decide(tree(), [released()], found), "commits not on any remote", pr)
+
+    def test_unpushed_commits_stay_when_either_head_is_unknown(self):
+        for head, pr_heads in ((None, [HEAD]), (HEAD, []), (None, [])):
+            found = facts(unpushed=True, unmerged=True, pr="merged", head=head, pr_heads=pr_heads)
+            self.assertEqual(decide(tree(), [released()], found), "commits not on any remote")
+
+    def test_a_matching_pr_head_never_overrides_the_other_guards(self):
+        found = facts(unpushed=True, unmerged=True, pr="merged", head=HEAD, pr_heads=[HEAD])
+        self.assertEqual(decide(tree(), [released()], dict(found, dirty=True)), "unsaved changes")
+        self.assertEqual(decide(tree(), [working()], found), "unreleased worker")
+        self.assertEqual(decide(tree(path="/w/lead-1"), [released("/w/lead-1")], found), "lead worktree")
+        self.assertEqual(decide(tree(coordinator=True), [released()], found), "coordinator worktree")
+        self.assertEqual(decide(tree(branch="refs/heads/staging"), [released()], found), "protected branch")
 
     def test_rm_worktree_stays_until_release_of_a_throwaway_branch(self):
         self.assertEqual(
@@ -229,13 +266,15 @@ class Probe(unittest.TestCase):
 
     def test_parse_probe(self):
         self.assertEqual(
-            clean.parse_probe("dirty:0\nunpushed:4\nunmerged:4\n"),
-            {"dirty": False, "unpushed": True, "unmerged": True, "done": True},
+            clean.parse_probe("dirty:0\nunpushed:4\nhead:%s\nunmerged:4\n" % HEAD),
+            {"dirty": False, "unpushed": True, "unmerged": True, "head": HEAD, "done": True},
         )
         self.assertEqual(
             clean.parse_probe("dirty:2\nunpushed:unknown\n"),
-            {"dirty": True, "unpushed": None, "unmerged": None, "done": False},
+            {"dirty": True, "unpushed": None, "unmerged": None, "head": None, "done": False},
         )
+        for bad in ("unknown", "%s", HEAD[:12], HEAD + "z"):
+            self.assertIsNone(clean.parse_probe("head:" + bad)["head"], bad)
         self.assertEqual(clean.parse_probe("unmerged:unknown")["done"], True)
 
     def test_probe_command_keeps_the_shell_open(self):
@@ -253,7 +292,7 @@ class Probe(unittest.TestCase):
                   'terminal create '*) echo '{"ok":true,"result":{"terminal":{"handle":"probe-1"}}}' ;;
                   'terminal read '*)
                     if [ -f "$reads" ]; then
-                      echo '{"ok":true,"result":{"terminal":{"handle":"probe-1","status":"running","tail":["$ d=...","dirty:0","unpushed:2","unmerged:2","",">"]}}}'
+                      echo '{"ok":true,"result":{"terminal":{"handle":"probe-1","status":"running","tail":["$ d=...","dirty:0","unpushed:2","head:%s","unmerged:2","",">"]}}}'
                     else
                       touch "$reads"
                       echo '{"ok":true,"result":{"terminal":{"handle":"probe-1","status":"running","tail":["$ d=..."]}}}'
@@ -261,7 +300,7 @@ class Probe(unittest.TestCase):
                   'terminal close '*) echo '{"ok":true,"result":{}}' ;;
                   *) echo "unexpected $*" >&2; exit 1 ;;
                 esac
-                """))
+                """).replace("head:%s", "head:" + HEAD))
             fake.chmod(0o755)
             previous = os.environ.get("ORCA_CLI_COMMAND")
             os.environ["ORCA_CLI_COMMAND"] = str(fake)
@@ -277,13 +316,17 @@ class Probe(unittest.TestCase):
                 else:
                     os.environ["ORCA_CLI_COMMAND"] = previous
                 os.environ.pop("ORCA_LOG", None)
-            self.assertEqual(found, {"dirty": False, "unpushed": True, "unmerged": True})
+            self.assertEqual(found, {"dirty": False, "unpushed": True, "unmerged": True, "head": HEAD})
             text = log.read_text()
             self.assertEqual(text.count("terminal read "), 2)
             self.assertIn("terminal create --worktree path:/remote/verify --command", text)
             self.assertIn("--environment up", text)
             self.assertIn("terminal close --terminal probe-1 --environment up", text)
             self.assertNotIn("unexpected", text)
+
+
+def sha(repo, ref="HEAD"):
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", ref], check=True, capture_output=True, text=True).stdout.strip()
 
 
 class LocalGit(unittest.TestCase):
@@ -300,24 +343,24 @@ class LocalGit(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo), "push", "-q", "-u", "origin", "main"], check=True)
             subprocess.run(["git", "-C", str(repo), "switch", "-qc", "feat"], check=True)
             self.assertEqual(
-                clean.local_git_facts(str(repo)), {"dirty": False, "unpushed": False, "unmerged": False},
+                clean.local_git_facts(str(repo)), {"dirty": False, "unpushed": False, "unmerged": False, "head": sha(repo)},
             )
             (repo / "note").write_text("dirty\n")
             self.assertEqual(clean.local_git_facts(str(repo))["dirty"], True)
             (repo / "note").unlink()
             subprocess.run(["git", "-C", str(repo), "commit", "-qm", "local", "--allow-empty"], check=True)
             self.assertEqual(
-                clean.local_git_facts(str(repo)), {"dirty": False, "unpushed": True, "unmerged": True},
+                clean.local_git_facts(str(repo)), {"dirty": False, "unpushed": True, "unmerged": True, "head": sha(repo)},
             )
             # Pushed but never merged: on a remote ref, yet only on its own.
             subprocess.run(["git", "-C", str(repo), "push", "-q", "-u", "origin", "feat"], check=True)
             self.assertEqual(
-                clean.local_git_facts(str(repo)), {"dirty": False, "unpushed": False, "unmerged": True},
+                clean.local_git_facts(str(repo)), {"dirty": False, "unpushed": False, "unmerged": True, "head": sha(repo)},
             )
             subprocess.run(["git", "-C", str(repo), "push", "-q", "origin", "feat:main"], check=True)
             subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin"], check=True)
             self.assertEqual(
-                clean.local_git_facts(str(repo)), {"dirty": False, "unpushed": False, "unmerged": False},
+                clean.local_git_facts(str(repo)), {"dirty": False, "unpushed": False, "unmerged": False, "head": sha(repo)},
             )
 
     def test_remote_probe_command_agrees_with_local_facts(self):
@@ -337,7 +380,120 @@ class LocalGit(unittest.TestCase):
             out = subprocess.run(
                 ["bash", "-c", clean.PROBE_COMMAND], cwd=repo, capture_output=True, text=True, check=True,
             ).stdout
-            self.assertEqual(out, "dirty:0\nunpushed:0\nunmerged:1\n")
+            self.assertEqual(out, "dirty:0\nunpushed:0\nhead:%s\nunmerged:1\n" % sha(repo))
+
+
+class PullRequestLookup(unittest.TestCase):
+    def lookup(self, rows):
+        with unittest.mock.patch.object(clean.board(), "gh_json", return_value=rows) as gh:
+            found = clean.pr_facts("acme/app", "feat")
+        self.assertIn("state,headRefOid", gh.call_args[0][0])
+        return found
+
+    def test_finished_prs_report_their_heads(self):
+        rows = [{"state": "MERGED", "headRefOid": HEAD}, {"state": "CLOSED", "headRefOid": OTHER}]
+        self.assertEqual(self.lookup(rows), {"pr": "merged", "pr_heads": [HEAD, OTHER]})
+
+    def test_an_open_pr_on_the_branch_wins(self):
+        rows = [{"state": "MERGED", "headRefOid": HEAD}, {"state": "OPEN", "headRefOid": HEAD}]
+        self.assertEqual(self.lookup(rows)["pr"], "open")
+
+    def test_no_pr_and_an_unreadable_answer(self):
+        self.assertEqual(self.lookup([]), {"pr": "none", "pr_heads": []})
+        self.assertEqual(self.lookup(None), {"pr": None, "pr_heads": []})
+
+    def test_a_pr_without_a_head_proves_nothing(self):
+        self.assertEqual(self.lookup([{"state": "MERGED"}]), {"pr": "merged", "pr_heads": []})
+
+
+class SquashMergedWorktree(unittest.TestCase):
+    """The whole script on a real repo: the PR was squash merged and its remote branch deleted."""
+
+    def setUp(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.root = pathlib.Path(holder.name).resolve()
+        self.repo, self.wt = self.root / "repo", self.root / "feat"
+        env = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+        for who in ("AUTHOR", "COMMITTER"):
+            env.update({"GIT_%s_NAME" % who: "T", "GIT_%s_EMAIL" % who: "t@example.invalid"})
+        self.env = dict(os.environ, **env)
+        self.env.pop("BOARD_CLEAN_FACTS", None)
+        self.git(self.root, "init", "-q", "--bare", "origin")
+        self.git(self.root, "init", "-q", "-b", "main", "repo")
+        self.git(self.repo, "commit", "-qm", "initial", "--allow-empty")
+        self.git(self.repo, "remote", "add", "origin", str(self.root / "origin"))
+        self.git(self.repo, "push", "-qu", "origin", "main")
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat", str(self.wt))
+        (self.wt / "work").write_text("work\n")
+        self.git(self.wt, "add", "work")
+        self.git(self.wt, "commit", "-qm", "work")
+        self.git(self.wt, "push", "-qu", "origin", "feat")
+        self.pr_head = sha(self.wt)
+        # The squash is another commit on main, and the remote branch and its tracking ref go.
+        self.git(self.repo, "merge", "-q", "--squash", "feat")
+        self.git(self.repo, "commit", "-qm", "squash")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "push", "-q", "origin", "--delete", "feat")
+        self.git(self.repo, "fetch", "-q", "--prune", "origin")
+
+    def git(self, where, *args):
+        subprocess.run(["git", "-C", str(where), *args], check=True, env=self.env, capture_output=True)
+
+    def run_clean(self, state):
+        cards = [tree(path=str(self.repo), branch="refs/heads/main", isMainWorktree=True, workspaceStatus="in-progress"),
+                 tree(path=str(self.wt))]
+        (self.root / "trees.json").write_text(json.dumps({"ok": True, "result": {"truncated": False, "worktrees": cards}}))
+        (self.root / "prs.json").write_text(json.dumps([{"state": state, "headRefOid": self.pr_head}]))
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text('#!/usr/bin/env bash\ncat "%s/prs.json"\n' % self.root)
+        (bin_dir / "orca").write_text(textwrap.dedent("""\
+            #!/usr/bin/env bash
+            case "$*" in
+              'worktree list --json') cat "ROOT/trees.json" ;;
+              'orchestration worker-list '*) echo '{"ok":true,"result":{"workers":[],"scope":{"source":"all"}}}' ;;
+              'terminal list '*) echo '{"ok":true,"result":{"terminals":[]}}' ;;
+              'worktree rm '*) git -C "ROOT/repo" worktree remove "ROOT/feat" && echo '{"ok":true,"result":{}}' ;;
+              *) echo '{"ok":true,"result":{}}' ;;
+            esac
+            """).replace("ROOT", str(self.root)))
+        for tool in bin_dir.iterdir():
+            tool.chmod(0o755)
+        env = dict(self.env, PATH="%s:%s" % (bin_dir, os.environ["PATH"]), ORCA_CLI_COMMAND=str(bin_dir / "orca"),
+                   BOARD_DONE_STAMP=str(self.root / "stamps.json"), BOARD_CLEAN_NOW_MS=str(NOW))
+        done = subprocess.run([sys.executable, str(ROOT / "script" / "board-clean.py"), "--apply"],
+                              env=env, capture_output=True, text=True, check=True)
+        return done.stdout + done.stderr
+
+    def branches(self):
+        return subprocess.run(["git", "-C", str(self.repo), "branch", "--format=%(refname:short)"],
+                              check=True, capture_output=True, text=True).stdout.split()
+
+    def test_the_worktree_and_its_local_branch_go(self):
+        out = self.run_clean("MERGED")
+        self.assertIn("clean %s " % self.wt, out)
+        self.assertFalse(self.wt.exists())
+        self.assertEqual(self.branches(), ["main"])
+        self.assertNotIn("failed", out)
+
+    def test_a_commit_made_after_the_merge_keeps_both(self):
+        self.git(self.wt, "commit", "-qm", "later", "--allow-empty")
+        out = self.run_clean("MERGED")
+        self.assertIn("keep %s (commits after PR head)" % self.wt, out)
+        self.assertTrue(self.wt.exists())
+        self.assertIn("feat", self.branches())
+
+    def test_an_open_pr_keeps_both(self):
+        self.assertIn("keep %s (commits not on any remote)" % self.wt, self.run_clean("OPEN"))
+        self.assertTrue(self.wt.exists())
+
+    def test_a_commit_made_during_the_clean_keeps_the_branch(self):
+        self.git(self.wt, "commit", "-qm", "raced", "--allow-empty")
+        self.git(self.repo, "worktree", "remove", str(self.wt))
+        with contextlib.redirect_stderr(io.StringIO()):
+            clean.delete_local_branches(str(self.repo), "feat", False, self.pr_head)
+        self.assertIn("feat", self.branches())
 
 
 class WorkerInventory(unittest.TestCase):
@@ -432,6 +588,11 @@ class Report(unittest.TestCase):
     def test_dry_run_names_the_card(self):
         line = clean.report_line(False, "keep", "/w/a", "unsaved changes", "blueDevil")
         self.assertEqual(line, "[dry-run] would keep /w/a (unsaved changes) environment=blueDevil")
+
+    def test_a_proven_branch_is_deleted_only_at_its_proven_commit(self):
+        # The remote branch is gone or holds other commits, so nothing is pushed.
+        self.assertEqual(clean.branch_script("/remote/main", "feat", False, HEAD),
+                         "git -C '/remote/main' update-ref -d 'refs/heads/feat' '%s'; exit" % HEAD)
 
     def test_shell_quote_rejects_a_quote(self):
         self.assertIsNone(clean.shell_quote("bad'name"))

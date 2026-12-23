@@ -17,7 +17,10 @@ case "$*" in
   'status --json') echo '{"ok":true,"result":{"runtime":{"state":"ready"}}}' ;;
   'repo list --json') cat "$FAKE_DIR/repos.json" ;;
   'orchestration worker-list '*)
-    [ -z "${FAKE_WORKERS_FAIL:-}" ] || exit 1
+    if [ -n "${FAKE_WORKERS_FAIL:-}" ]; then
+      echo x >> "$FAKE_DIR/worker-fails"
+      if [ "$(wc -l < "$FAKE_DIR/worker-fails")" -le "$FAKE_WORKERS_FAIL" ]; then echo '{"ok":false,"error":{"code":"runtime_busy","message":"database is locked"}}'; exit 1; fi
+    fi
     sleep "${FAKE_WORKERS_SLEEP:-0}"
     state='' cursor=''
     while [ $# -gt 0 ]; do case "$1" in --terminal-state) state=$2; shift ;; --cursor) cursor=$2; shift ;; esac; shift; done
@@ -42,6 +45,7 @@ export FAKE_DIR="$tmp" PATH="$tmp/bin:$PATH" HOME="$tmp/home" ORCA_CLI_COMMAND="
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export WRAP_UP_STATE_DIR="$tmp/state" WRAP_UP_DAILY_LOG="$tmp/round.log" WRAP_UP_SCHEDULED_LOG="$tmp/scheduled.log"
 export WRAP_UP_EXTRA_BIN='' WRAP_UP_ORCA_APP_BIN="$tmp/no-app" WRAP_UP_WORKSPACES_ROOT="$tmp/workspaces" AGENT_STATE_DIR="$tmp/agent-state"
+export WRAP_UP_PAGE_RETRY_WAIT=0
 export WRAP_UP_LOW_DISK_GB=0 WRAP_UP_SCHEDULED_LOAD_CMD='echo 0.1' WRAP_UP_SCHEDULED_CORES_CMD='echo 4'
 export WRAP_UP_SCHEDULED_WRAP_UP="$tmp/child.sh" WRAP_UP_NEXT_PRUNE="$tmp/noop.sh" WRAP_UP_WEEKLY_CLEAN="$tmp/noop.sh"
 
@@ -107,9 +111,14 @@ no_workers; worker active '' '.result.workers[0] |= del(.workspace)'
 wrap --daily
 check 'a live worker with no path stops every clear' bash -c '! grep -q "^clear" "$1"' _ "$tmp/order"
 no_workers
-FAKE_WORKERS_FAIL=1 wrap --daily
+FAKE_WORKERS_FAIL=2 wrap --daily
+check 'a worker list that fails twice is read on the third try' in_order "clear $tmp/conf"
+rm -f "$tmp/worker-fails"
+FAKE_WORKERS_FAIL=999 wrap --daily
 check 'an unreadable worker list stops every clear' bash -c '! grep -q "^clear" "$1" && ! test -s "$2"' _ "$tmp/order" "$tmp/git.log"
 check 'an unreadable worker list is logged' detail_has "Skip git clear $tmp/conf: live worker list unreadable"
+check 'the failing page and its reason are logged' detail_has 'worker-list read failed on local (state=newest page=1, try 3 of 3): runtime_busy: database is locked'
+check 'it is tried 3 times for each repo' test "$(wc -l < "$tmp/worker-fails" | tr -d ' ')" -eq 6
 worker active "$tmp/elsewhere" '.result.scope.source = "bound"'
 wrap --daily
 check 'a list of one Run only stops every clear' bash -c '! grep -q "^clear" "$1"' _ "$tmp/order"
