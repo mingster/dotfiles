@@ -4742,6 +4742,110 @@ def reaper_owned(state):
     return set(state.get('start_unknown') or {}) | open_quiet
 
 
+PARKED_UNREAD_SECONDS = 2 * 60
+PARKED_UNREAD_REPEAT_SECONDS = 30 * 60
+PARKED_UNREAD_CONFIRM_SECONDS = 3
+# A running turn: the footer hint, or the live spinner line, which ends in `…` or `… (12s · ...)`.
+_CLAUDE_BUSY_RE = re.compile(r'esc to interrupt|^\s*[✻✽✶✳✢·]\s+\S[^…]*…\s*(\(.*)?$|^\s*[⏺●]\s+(\S+…\s*$|\S[^…]*…\s*\()', re.M)
+
+
+def claude_prompt_idle(text, agent):
+    """True when a Claude screen shows its input box and no running turn (#2867). Unlike screen_class, a finished
+    turn above the box is idle here. Only the lines after the last prompt the worker got decide. Any other agent
+    or screen (a permission menu, a failed read) is False."""
+    if agent != 'claude' or not isinstance(text, str):
+        return False
+    lines = text.splitlines()
+    boxes = [i for i, line in enumerate(lines) if i and _CLAUDE_INPUT_RE.match(line) and _CLAUDE_RULE_RE.match(lines[i - 1])]
+    if not boxes:
+        return False
+    start = max((i for i in range(boxes[-1]) if _CLAUDE_INPUT_RE.match(lines[i])), default=0)
+    return not _CLAUDE_BUSY_RE.search('\n'.join(lines[start:]))
+
+
+def _parked_unread_recovery(w, host):
+    """The command that relaunches a parked worker on its own host and worktree, for the coordinator to run.
+    A row without the start details gives the inspect command instead."""
+    did, run, task = w['dispatchId'], run_id_for_stall_restart(w), worker_task_id(w)
+    path = worker_checkout_path({'workspace': w.get('_host_workspace')} if w.get('_host_workspace') else w)
+    agent, _, model = worker_agent_id(w).partition('/')
+    model = model or worker_model_id(w)
+    if not (run and task and path and agent):
+        return shlex.join(['orca', 'orchestration', 'worker-show', '--dispatch', did])
+    start = ['orca', 'orchestration', 'worker-start', '--run', run, '--task', task, '--retry-of', did,
+             '--worktree', 'path:' + path, '--agent', agent]
+    start += (['--model', model] if model else []) + (['--on', host] if w.get('_host') else ['--environment', 'local'])
+    stop = ['bash', str(Path(__file__).with_name('release-worker.sh')), '--live', did]
+    return shlex.join(stop) + ' && ' + shlex.join(start)
+
+
+def parked_unread_pass(config, state, now, rows, rpc_call, sleep=time.sleep):
+    """One Urgent alert for a live worker idle at its prompt while mail to it sat unread over 2 minutes (#2867).
+
+    Orca stores a worker's mail under `dispatch:<id>` in the inbox of the worker's host, so that inbox is read, not
+    the pass's. A hit is read again a few seconds later, since Orca hands queued mail over as a turn ends. This only
+    reads: it never types into a terminal. state['parked_unread'] holds the last alert time by dispatch. It repeats
+    after 30 minutes while the mail is unread; it clears when the mail is read or the dispatch is gone."""
+    book = state.setdefault('parked_unread', {})
+    live = {w['dispatchId']: w for w in rows or [] if isinstance(w, dict) and w.get('dispatchId') and holds_pass_terminal(w)}
+    for did in list(book):
+        if did not in live:
+            book.pop(did)
+    due = [w for did, w in live.items() if w.get('_host_read') is not False and _start_unknown_agent(w) == 'claude']
+
+    def handle_of(w):
+        return w.get('_host_terminal') or worker_terminal_handle(w)
+
+    def read_inboxes(workers):
+        boxes = {}
+        for host in {w.get('_host') or '' for w in workers}:
+            try:
+                inbox = rpc_call('orchestration', 'inbox', '--limit', str(INBOX_LIMIT), '--full', *_env_args(host))
+                boxes[host] = [m for m in inbox['messages'] if isinstance(m, dict)]
+            except (*SEND_ERRORS, TypeError) as error:
+                log_fleet_watch('parked_unread: inbox of %s not read: %r' % (host or 'this host', error))
+        return boxes
+
+    def stale_mail(w, messages):
+        handle = handle_of(w)
+        targets = {'dispatch:' + w['dispatchId'], handle} - {''}
+        return [m for m in messages if m.get('to_handle') in targets and not m.get('read') and m.get('from_handle') != handle
+                and (wait_log_line_age_seconds(str(m.get('created_at')), now) or 0) > PARKED_UNREAD_SECONDS]
+
+    def parked(workers):
+        boxes, found = read_inboxes(workers), []
+        for w in workers:
+            host, handle = w.get('_host') or '', handle_of(w)
+            if host not in boxes:
+                continue
+            mail = stale_mail(w, boxes[host])
+            if not mail:
+                book.pop(w['dispatchId'], None)
+            elif (handle and now - book.get(w['dispatchId'], float('-inf')) >= PARKED_UNREAD_REPEAT_SECONDS
+                    and claude_prompt_idle(_quiet_ready_screen(rpc_call, handle, host), 'claude')):
+                found.append((w, mail))
+        return found
+
+    found = parked(due)
+    if found:
+        sleep(PARKED_UNREAD_CONFIRM_SECONDS)
+        found = parked([w for w, _mail in found])
+    names = environment_name_by_id() if any(w.get('_host') for w, _mail in found) else {}
+    notices = []
+    for w, mail in found:
+        did, host = w['dispatchId'], w.get('_host') or ''
+        shown = names.get(host, host) or config.get('local_host') or 'local'
+        path = worker_checkout_path({'workspace': w.get('_host_workspace')} if w.get('_host_workspace') else w)
+        waited = max(wait_log_line_age_seconds(m['created_at'], now) for m in mail)
+        line = 'HIGH parked_unread %s on %s in %s: idle at its prompt with %d unread message(s) for %d minutes (%s); a relaunch gets a new dispatch, so send it that mail again; recover: %s' % (
+            did, shown, path or 'unknown worktree', len(mail), waited // 60, ', '.join(str(m.get('id')) for m in mail),
+            _parked_unread_recovery(w, shown))
+        book[did] = now
+        log_fleet_watch(line)
+        notices.append(Urgent(line))
+    return notices
+
+
 ACTIVE_WORKER_PAGES = 10
 
 
@@ -15627,6 +15731,7 @@ def _main():
         # Without the pass rows every worker looks gone: no reap, no sweep, and the reaper book is kept.
         notices += run_phase('reap', lambda: start_unknown_reaper(config, state, now, workers, rpc, _release_row), [])
         notices += run_phase('quiet_ready', lambda: quiet_ready_reaper(config, state, now, workers, rpc, _release_row, messages=inv['messages'], holds_ok=holds_ok), [], catch=True)
+        notices += run_phase('parked_unread', lambda: parked_unread_pass(config, state, now, workers, rpc), [], catch=True)
         swept = run_phase('sweep', lambda: orphan_terminal_sweep(config, now, rpc, sweep_hosts(config), workers), [])
         if swept:
             print('fleet-watch: closed %d orphan terminal(s): %s' % (len(swept), ' '.join(swept)))
