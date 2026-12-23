@@ -18,6 +18,7 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, including its Principles ind
 - When all approved work is blocked, unblock it: split it, brief it, prepare the owner questions (Work rules 6).
 - **Never specify brute force by default:** no blind fixed interval polling, full table refetch or catch-all error value when a cleaner design exists.
 - Start from first principles: what changed, who needs to know, and what is the least work? Prefer event, dirty flag or version invalidation, database aggregation, and a distinct honest reason for each failure.
+- **No overbuilt data deletion:** never specify a custom multi-file retention or erasure pipeline (the #15856 mistake) unless law or a technical need requires it, and name that need in the spec. Default: clear privacy policy and consent wording, plus deletion by hand through the project's support address.
 
 - Before you label an issue `ready-for-agent`, run `bash ~/dotfiles/script/check-issue-overlap.sh <issue>`. Any overlap with an in-progress issue or open PR means you bundle the work into one issue (`team.md`, Issue budget).
 - When you brief a new admin sidebar page, put every route registry contract test in Allowed files: menu title parity, page help in all locales, route key maps and daily page view telemetry.

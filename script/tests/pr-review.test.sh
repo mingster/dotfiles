@@ -258,6 +258,15 @@ run_pr() {
 }
 fail() { echo "FAIL: $1"; exit 1; }
 err_has() { grep -q -- "$1" "$tmp/run-err"; }
+
+# The cases run as parts at the same time (#2868), each in its own copy of the fakes ($tmp), so no part sees
+# another's files. Inside a part the cases stay in order. The runner is at the end of this file.
+short_prompt() { # the prompt text has its own cases in part_gate; bash 3.2 needs 6 seconds a run to read the real one
+  echo "Review PR {{PR}}." > "$tmp/short-prompt.txt"
+  export REVIEW_PROMPT_FILE="$tmp/short-prompt.txt"
+}
+
+part_gate() {
 issue_comments_set
 echo web/src/a.ts > "$tmp/files"
 
@@ -317,6 +326,7 @@ fi
 [ ! -e "$tmp/posted" ] && [ ! -e "$tmp/claude-args" ] || fail "empty review-prompt.txt fails closed before invoking agent or posting"
 [ -s "$tmp/empty-prompt.out" ] && [ "$(wc -l <"$tmp/empty-prompt.out" | tr -d ' ')" -eq 1 ] \
   || fail "empty review-prompt.txt prints a one-line reason"
+short_prompt
 run
 
 grep -q 'issue 41 asks for a refund button' "$tmp/seen-issues" || fail "the reviewer gets the linked issue text"
@@ -499,6 +509,10 @@ run
 grep -q '^Only after verdict\.$' "$tmp/posted" || fail "preamble plus verdict keeps only lines after verdict"
 ! grep -q '^Intro line\.$' "$tmp/posted" || fail "text before verdict must not appear in posted body"
 
+}
+
+part_strong() {
+short_prompt
 issue_comments_set
 printf 'Review: PASS\n' > "$tmp/answer"
 echo src/lib/payment/x.ts > "$tmp/files"
@@ -591,6 +605,10 @@ for builder_id in fable opus; do
 done
 rm -f "$tmp/pr-body"
 
+}
+
+part_backend() {
+short_prompt
 # #2525: a size:M pure backend PR gets a Strong reviewer (Fable for a Sonnet build), skips Grok and never carries a PASS.
 # UI, money, auth, schema, protected and *.database.test.* paths, and an issue that is not size:M or asks for design
 # review, keep the normal reviewer. Same refused paths as script/tests/test_fleet_watch_2525.py REFUSED_PATHS.
@@ -662,6 +680,10 @@ done
 rm -f "$tmp/issue-json"
 echo web/src/a.ts > "$tmp/files"
 
+}
+
+part_fallback() {
+short_prompt
 # #2534: a Strong reviewer that refuses (no verdict, non-zero) is marked --failed and the gate picks the next one
 issue_comments_set
 printf 'Review: PASS\n' > "$tmp/answer"
@@ -787,6 +809,10 @@ run
 if grep -qE 'needs-(elon|redesign)' "$tmp/calls"; then fail "first failed round gets no label"; fi
 if grep -q 'Redesign due' "$tmp/posted"; then fail "first failed round gets no redesign message"; fi
 
+}
+
+part_rounds() {
+short_prompt
 # #2559: Class line 2, the cap, the refusal and the fix round.
 h1=1111111111111111111111111111111111111111
 h2=2222222222222222222222222222222222222222
@@ -977,6 +1003,10 @@ done
 rm -f "$tmp/answer2"
 echo web/src/a.ts > "$tmp/files"
 
+}
+
+part_carry() {
+short_prompt
 # REVIEW_POST_STATUS=1: PASS posts success status at head sha (status before comment)
 issue_comments_set
 echo web/src/a.ts > "$tmp/files"
@@ -1223,6 +1253,11 @@ echo web/src/a.ts > "$tmp/files"
 FAKE_PATCH_ID=$pid FAKE_LABEL_STRONG=1 run
 [ -e "$tmp/claude-args" ] || fail "review-strong at same patch forces agent"
 
+}
+
+part_agents() {
+short_prompt
+echo web/src/a.ts > "$tmp/files"
 # Real git: indentation-only diff yields different ids with patch-id --verbatim
 whitespace_patch_id_differs() {
   local d x y
@@ -1327,7 +1362,7 @@ chmod +x "$tmp/agy-usage-gate"
 printf 'Review: PASS\nok\n' > "$tmp/answer"
 for call in script/pr-review.sh "$rel/script/pr-review.sh"; do
   rm -f "$tmp/agy-args" "$tmp/posted"
-  (cd "$rel" && FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o \
+  (unset REVIEW_PROMPT_FILE; cd "$rel" && FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o \
     REVIEW_USAGE_GATE="$tmp/agy-usage-gate" AUTHOR_FAMILY=claude \
     bash "$call" 7 "$sha" >"$tmp/rel.out" 2>&1) || { cat "$tmp/rel.out"; fail "antigravity review via $call exits 0"; }
   [ -s "$tmp/agy-args" ] || fail "antigravity review via $call runs bin/agy"
@@ -1514,4 +1549,25 @@ F
   fi
 fi
 
+}
+
+parts="gate strong backend fallback rounds carry agents"
+base=$tmp
+pids=()
+for part in $parts; do
+  mkdir "$base/$part"
+  cp "$base/gh" "$base/claude" "$base/git" "$base/review-usage-gate" "$base/$part/"
+  # set -e stays on in here, so do not call the part from an if, && or ||. The last line proves it ran to the end.
+  ( tmp=$base/$part; "part_$part"; echo "part $part done" ) >"$base/$part.log" 2>&1 &
+  pids+=($!)
+done
+failed=0 i=0
+for part in $parts; do
+  rc=0; wait "${pids[$i]}" || rc=$?
+  i=$((i + 1))
+  if [ "$rc" -ne 0 ] || [ "$(tail -n 1 "$base/$part.log")" != "part $part done" ]; then
+    failed=1; echo "FAILED part $part (exit $rc)"; cat "$base/$part.log"
+  fi
+done
+[ "$failed" -eq 0 ] || exit 1
 echo "pr-review tests passed"
