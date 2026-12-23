@@ -1,57 +1,72 @@
 ---
 name: muggle-audit
-description: Muggle (麻瓜) audit that reduces overwhelm on a product surface for non-technical users, from two blind audits to an owner decision and tickets. Use with /muggle-audit, "麻瓜分析", "麻瓜檢查", "reduce overwhelm", or "simplify <area> for non-technical users".
+description: Muggle (麻瓜) audit that reduces overwhelm on a product surface for non-technical users, from a green Area Gate and two code-blind muggle walks to an owner decision and tickets. Use with /muggle-audit, "麻瓜分析", "麻瓜檢查", "reduce overwhelm", or "simplify <area> for non-technical users".
 ---
 
 # Muggle audit
 
-Run by the coordinator, in order. A muggle (麻瓜) is a smart, busy person on their first day with the product who knows no SaaS jargon. Product facts come from the project's `docs/agents/team-facts.md` and the audit issue.
+Run by the coordinator, in order. The Audit asks one question: is this area too hard for a muggle? A muggle (麻瓜) is a smart, busy person on their first day with the product who knows no SaaS jargon. It is the third test of Gate, Walk, Audit (`~/dotfiles/templates/agent-team/docs/agents/team.md`, Testing standard). Product facts come from the project's `docs/agents/team-facts.md` and the audit issue.
 
 ## Phase 1: Scope and persona
 
 Open one audit issue that states:
 
 - **Surface:** the screen or journey, with its start point and the moment the user has succeeded.
-- **Persona:** a first-day merchant or a first-day customer, their trade, and what they came to do. Pick the one the surface serves; audit both only when both use it.
-- **Platforms:** each client in scope (web, iOS, Android, chat app), and each one left out with the reason.
+- **Persona:** one persona card from the project's `docs/agents/ui-walk-facts.md` (a first-day merchant or a first-day customer, their trade, and what they came to do). Audit two cards only when both use the surface.
+- **Platforms:** each client in scope (iOS, Android, chat app, web), and each one left out with the reason. Web is an extra surface, never a replacement for a phone the product ships on.
+- **Jobs:** the jobs the persona came to do, in their words.
 
-Take what the request and repo already answer. Done when both auditors could start from the issue alone.
+Take what the request and repo already answer. Done when both muggles could start from the persona, the jobs and a device alone.
 
-## Phase 2: Two blind audits in parallel
+## Phase 2: Area Gate, stop if red
 
-Dispatch both at once through `~/dotfiles/script/worker-startup.sh`. Each runs on a Strong model, Claude Opus high or Antigravity `gemini-4-neon-high`, never a light model: queue when neither is free. Where team facts name a Sales bot host, hand the `sales-marketing` audit to `bot:sales-agent` there.
+Have `qa-sdet` run the project's Area Gate command for this area, named in `docs/agents/team-facts.md`. It is scripts only and answers "is it broken?".
 
-Blind means each auditor gets the Phase 1 scope and its own list below, and reports only to you. Say so in each brief, because both roles post to the issue by default. Post both reports on the issue once both are in. Both audits are read only: zero code edits, no fix PRs.
+- **Red (broken function): stop.** Nobody audits a broken screen. File the failures, fix them, and run the gate again.
+- **Warnings** (anything short of broken function) do not stop the audit. Report them to Elon and the owner.
+- **Override:** only with an issue number that names who accepted the red result and why, written on the audit issue.
+- No Area Gate command in the facts: stop and tell the owner. Never audit without one.
 
-**`ux-uat`** walks the live screens on every platform in scope first, then reads the code:
+Then `qa-sdet` stages the Audit: the build installed on a real iOS Simulator and Android Emulator, a **Day-0** store (empty, minimal settings) and a **rush-hour** store (busy, slow connection), and signed out devices.
 
-1. Parity table: one row per step or control, one column per platform, each difference marked.
-2. Friction and dead ends: every step that stalls, loops, or hides the next action, with a screenshot.
-3. Real bugs: each place the UI and backend disagree, confirmed in code with file path and line. Mark an unconfirmed one as a suspicion.
+## Phase 3: Two blind muggles in parallel
 
-**`sales-marketing`** walks the same flow strictly as the persona, from screens alone:
+Start two `muggle` workers at once with `~/dotfiles/script/worker-startup.sh --title '#<issue>|muggle' --agent <agent> --model <id> --worktree-path <scratch folder>`, each in its own scratch folder outside any repo.
 
-1. Day-0 cut: sort every step and field into must have on Day 0, or defer or fold. Target at most 3 to 4 Day-0 steps, and say what breaks if a deferred one is skipped.
-2. Jargon and anxiety triggers: quote each one beside its rewrite in everyday words, in the product's own language.
-3. The three simplifications with the highest leverage, ranked, each with the pain it removes.
+- **Two model families.** One runs on Claude Opus high and the other on another family (Antigravity `gemini-4-neon-high`), never a light model: queue when one is not free. The read hook holds only the Claude muggle (#1940), so the other one's blindness rests on its brief and its empty folder: give it nothing else.
+- **Blind brief.** Each gets the persona card, the jobs, the device, the sha and the test values. No code, PR, issue, diff, spec or expected answer, and neither sees the other's report. `sales-marketing` and `ux-uat` do not audit.
+- **Real screens only.** Each walks the Simulator or Emulator itself. No code reading, no screenshots taken by someone else.
 
-Done when both reports cover every item for every platform in scope. Send an incomplete report back to its auditor.
+Each muggle reports, for every platform in scope:
 
-## Phase 3: Synthesis and owner decision
+1. **Both slices:** every job once on the Day-0 store and once on the rush-hour store.
+2. **Scoreboard (before):** taps and screens each job took, per slice.
+3. **Friction and dead ends:** every step that stalls, loops or hides the next action, with before and after screenshots.
+4. **Words:** each jargon or anxiety trigger quoted letter for letter, beside the words the persona would use.
+5. **Fat-finger and undo test:** on every screen that saves, sends or deletes, tap the wrong thing, then try to take it back. Say what happened.
+6. **Sketch:** the screen as the persona wishes it were, in plain words or boxes: what to see first, what to hide until later.
+7. **Three changes** that would help most, ranked, each with the pain it removes.
 
-1. Have every claimed bug and every deferred step checked against the code. Drop what the code disproves. A step the backend requires is deferrable only with the change that makes it optional.
-2. Where the reports conflict, pick one side and give the reason, or make it a decision for the owner.
-3. Run `~/dotfiles/script/owner-decisions.sh <owner/repo> <issue>` and apply any answer it prints. Exit 2 means the check failed: fix that before you ask.
-4. Send the owner ONE concise brief in Traditional Chinese (Taiwan), in everyday words:
+Done when both reports cover every item for every platform in scope. Send an incomplete report back to its muggle.
+
+## Phase 4: Synthesis and owner decision
+
+1. `qa-sdet` repeats every finding on the device and checks every claimed bug and every step proposed for removal against the code. Drop what cannot be repeated. A step the backend requires is deferrable only with the change that makes it optional.
+2. Build the parity table (one row per step, one column per platform) and the **scoreboard (after):** taps and screens per job in the proposed flow, beside the before numbers.
+3. **Archetype check:** walk the proposed flow on paper for every store archetype the facts list (such as cafe, salon, court). A cut that breaks one archetype is not a cut.
+4. Where the reports conflict, pick one side and give the reason, or make it a decision for the owner.
+5. Run `~/dotfiles/script/owner-decisions.sh <owner/repo> <issue>` and apply any answer it prints. Exit 2 means the check failed: fix that before you ask.
+6. Send the owner ONE concise brief in Traditional Chinese (Taiwan), in everyday words:
+   - The scoreboard, before beside after, and the sketch.
    - Parity gaps between platforms.
    - Real bugs, confirmed in code.
-   - Proposed cut: Day-0 steps beside deferred steps.
+   - Proposed cut: Day-0 steps beside deferred steps (target at most 3 to 4 Day-0 steps).
    - Numbered decisions, each lettered: A is your recommendation and the default, with one line of why, and B is the alternative with its cost.
    - A one-shot reply that approves every A (for example 「全部照 A」).
 
-Wait for the owner's explicit answer. Silence approves nothing. Record the answer on the issue as an `Owner decision` comment. Confirmed bugs that need no product decision can go to triage now.
+Wait for the owner's explicit answer. Silence approves nothing. Record the answer on the issue as an `Owner decision` comment, and post both reports there. Confirmed bugs that need no product decision can go to triage now.
 
-## Phase 4: Spec and tickets
+## Phase 5: Spec and tickets
 
 Only after the owner approves, dispatch `architect-pm` with the issue, both reports and the recorded decisions to write `docs/intent/<YYYY-MM-DD>-<slug>/{intent.md, spec.md, tickets.md}`:
 

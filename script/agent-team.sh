@@ -568,6 +568,7 @@ CANONICAL_ROLES = [
     "sales-marketing.md",
     "ux-uat.md",
     "support-csm.md",
+    "muggle.md",
 ]
 
 SHARED_HOOKS = [

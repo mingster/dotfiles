@@ -40,6 +40,11 @@ ROLE_GRANTS = {
         ("test_guard_bash", "CalibrateCoordinatorOnly", "test_coordinator_session_calibrates"),
         ("test_guard_bash", "CalibrateCoordinatorOnly", "test_a_worker_cannot_calibrate"),
     ),
+    "Muggle is blind": (
+        "muggle",
+        ("test_muggle_blind", "ReadsStayInScratch", "test_reading_inside_the_scratch_folder_is_allowed"),
+        ("test_muggle_blind", "ReadsStayInScratch", "test_reading_a_repo_source_file_is_denied"),
+    ),
 }
 # Rows that grant a role an action the named guard does not implement. Fixing one edits a hook, which needs the owner.
 UNENFORCED = {}

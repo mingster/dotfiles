@@ -1331,8 +1331,61 @@ with_pr_branch_line() { # <spec_file> <pr number> <branch>
   printf '%s\n' "$out"
 }
 
+# A muggle walks the product with no code in reach (#2878), so its brief is the dispatcher's text under two lines.
+# It gets no Finish block, issue reference, owner decisions or pstack preamble: each of those names code or a PR.
+muggle_brief_spec() { # <spec_file> <title> -> prints the brief copy's path
+  local out
+  out=$(mktemp "${WORKER_BRIEF_DIR:-${TMPDIR:-/tmp}}/worker-startup-muggle.XXXXXX") || { echo "cannot write the spec copy" >&2; return 1; }
+  {
+    printf 'Read %s before anything else. It is the only file outside this folder you may open.\n' "$HOME/.claude/agents/muggle.md"
+    printf 'This folder is your scratch folder: save your screenshots and report.md here.\n\n'
+    cat "$1"
+  } >"$out"
+  stamp_worker_role "$out" "$2"
+}
+
+# brief-lint.sh checks a code brief (Refs, Allowed files, Verify). A muggle brief is checked for the opposite: it
+# must stay blind, so a link to the code host, an issue or PR reference line, or a diff is refused.
+muggle_brief_lint() { # <spec_file>: prints the offending lines and returns 1
+  local hits
+  hits=$(grep -n -i -E 'github\.com|gitlab\.com|/pull/[0-9]|^(Refs|Closes|Fixes|Resolves) |^```diff|^diff --git|^@@ ' "$1" | head -5) || return 0
+  printf 'muggle brief is not blind: name the screens and the jobs only, no PR, issue, diff or code link\n%s\n' "$hits"
+  return 1
+}
+
+# The scratch folder a muggle starts in: on this host, existing and outside every git repo.
+muggle_scratch_check() { # <scratch> <environment>
+  local scratch=$1 role_file="$HOME/.claude/agents/muggle.md" guard="$HOME/.claude/hooks/guard-bash.py"
+  [ -n "$scratch" ] || die "a muggle starts in a scratch folder outside any repo: pass --worktree-path <folder>"
+  [ -z "$2" ] || die "a muggle starts on this host only, not --on $2: the scratch folder and its hook entry are local"
+  case "$scratch" in /*) ;; *) die "worktree path must be absolute" ;; esac
+  [ -d "$scratch" ] || die "the muggle scratch folder does not exist: $scratch"
+  ! git -C "$scratch" rev-parse --git-dir >/dev/null 2>&1 \
+    || die "refused: the muggle scratch folder $scratch is inside a git repo, where the code is in reach"
+  [ -f "$role_file" ] && [ -f "$guard" ] \
+    || die "no $role_file or $guard on this host: run ~/dotfiles/script/agent-team.sh machine first"
+}
+
+# The folder gets its own hook entry: the host's entry covers Bash and the file tools only, and the muggle policy must
+# also see Glob, Grep and every other tool. MUGGLE_SCRATCH makes guard-bash.py apply that policy whatever the brief
+# says. Orca takes the folder as a folder workspace (adding it twice is fine). Only Claude runs these hooks (#1940).
+muggle_scratch_setup() { # <scratch> <agent>
+  local scratch=$1 cmd
+  cmd="MUGGLE_SCRATCH=$(printf '%q' "$scratch") python3 $(printf '%q' "$HOME/.claude/hooks/guard-bash.py")"
+  mkdir -p "$scratch/.claude" || die "cannot write $scratch/.claude"
+  jq -n --arg cmd "$cmd" '{hooks: {PreToolUse: [{matcher: "*", hooks: [{type: "command", command: $cmd}]}]}}' \
+    >"$scratch/.claude/settings.json" || die "cannot write $scratch/.claude/settings.json"
+  "$orca" repo add --path "$scratch" --kind folder --json >/dev/null 2>&1 \
+    || die "Orca did not take $scratch as a folder workspace (orca repo add --kind folder)"
+  [ "$2" = claude ] || echo "worker-startup: WARNING: a $2 muggle is not held by the read hook (only Claude runs it, #1940)" >&2
+}
+
 build_brief_spec() { # <orig_spec> <run> <title> <agent> <model>
   local s
+  if [ "$(role_from_title "$3" || true)" = muggle ]; then
+    muggle_brief_spec "$1" "$3"
+    return
+  fi
   s=$(with_finish_block "$1" "$2" "$4" "$5")
   s=$(with_refs_line "$s" "$3")
   s=$(with_owner_decisions "$s" "$3" "$4")
@@ -1926,7 +1979,7 @@ claim_issue() { # <spec_file> <title> [<repo_sel> <worktree>]
   claimed_ref=
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
-  [ "$role" = qa-sdet ] && return 0 # a verifier start never edits the issue labels (#1271)
+  case "$role" in qa-sdet|muggle) return 0 ;; esac # a verifier or muggle start never edits the issue labels (#1271)
   btype=$(sed -n 's/^Type:[[:space:]]*//p' "$spec_file" | head -1)
   case "$btype" in rework|verify) return 0 ;; esac
   ref=$(started_issue_ref "$spec_file" "$title")
@@ -2514,6 +2567,7 @@ run_mode() {
     # #2501: a non-builder role has no preset pick, so name the missing pair instead of printing usage.
     [ -n "$agent" ] && [ -n "$model" ] \
       || die "$start_role is not a builder: pass --agent and --model (see .orca/presets.json)"
+    [ "$start_role" != muggle ] || muggle_scratch_check "$wt" "$environment"
   elif [ -n "$route_override" ]; then
     [ -n "$agent" ] && [ -n "$model" ] || usage_run
   elif { [ -n "$agent" ] && [ -z "$model" ]; } || { [ -z "$agent" ] && [ -n "$model" ]; }; then
@@ -2541,7 +2595,11 @@ run_mode() {
       /*|.*|~*) lint_dir=$repo ;;
     esac
   fi
-  lint_out=$(bash "$here/brief-lint.sh" "$spec" "$lint_dir" 2>&1) || die "$lint_out"
+  if [ "$start_role" = muggle ]; then
+    lint_out=$(muggle_brief_lint "$orig_spec") || die "$lint_out"
+  else
+    lint_out=$(bash "$here/brief-lint.sh" "$spec" "$lint_dir" 2>&1) || die "$lint_out"
+  fi
   [ -z "$lint_out" ] || printf '%s\n' "$lint_out" >&2
   [ -n "$from" ] || die "need --from or ORCA_TERMINAL_HANDLE"
 
@@ -2834,8 +2892,10 @@ run_mode() {
   local brief
   brief=$(cat "$spec")
   pr_review_gates_launch_record_worktree "$wt" "$agent" "$model"
-  case "$agent" in
-    antigravity|grok)
+  [ "$start_role" != muggle ] || muggle_scratch_setup "$wt" "$agent"
+  case "$agent:$start_role" in
+    *:muggle) ;; # a scratch folder has no git hooks to install
+    antigravity:*|grok:*)
       if [ -z "$environment" ]; then
         install_agent_hooks "$wt" || echo "worker-startup: WARNING: git hooks not installed in $wt" >&2
       else

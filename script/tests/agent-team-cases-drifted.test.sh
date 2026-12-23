@@ -84,7 +84,7 @@ git -C "$drifted" config user.name "Test"
 git -C "$drifted" config user.email "test@example.invalid"
 
 # Populate canonical roles with project-specific lines + stale transition clause
-for r in elon architect-pm fullstack-dev qa-sdet secops-finops release-manager sales-marketing ux-uat support-csm; do
+for r in elon architect-pm fullstack-dev qa-sdet secops-finops release-manager sales-marketing ux-uat support-csm muggle; do
   if [ -f "$real_dotfiles/templates/agent-team/.claude/agents/$r.md" ]; then
     sed 's/{{PROJECT_NAME}}/beta-service/g' "$real_dotfiles/templates/agent-team/.claude/agents/$r.md" \
       > "$drifted/.claude/agents/$r.md"
@@ -246,6 +246,7 @@ if [ ! -e "$drifted/.claude/agents/elon.md" ] \
   && [ ! -e "$drifted/.claude/agents/fullstack-dev.md" ] \
   && [ ! -e "$drifted/.claude/agents/release-manager.md" ] \
   && [ ! -e "$drifted/.claude/agents/ux-uat.md" ] \
+  && [ ! -e "$drifted/.claude/agents/muggle.md" ] \
   && [ ! -e "$drifted/.claude/agent-team-baseline" ] \
   && [ ! -e "$drifted/.claude/hooks/guard-bash.py" ] \
   && [ ! -e "$drifted/.claude/hooks/strikes.py" ] \
@@ -299,17 +300,19 @@ else
 fi
 rm -rf "$empty_repo/.claude/agents"
 
-# 6a2. ux-uat.md is treated as a canonical role by both check and guard-bash.py (#2794)
-mkdir -p "$empty_repo/.claude/agents"
-printf '# drifted ux-uat role\n' > "$empty_repo/.claude/agents/ux-uat.md"
-if ! bash "$SCRIPT" check "$empty_repo" >/dev/null 2>&1 \
-  && python3 -c "import importlib.util, sys; s = importlib.util.spec_from_file_location('gb', sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); assert 'ux-uat.md' in m.CANONICAL_ROLES" \
-    "$real_dotfiles/templates/agent-team/.claude/hooks/guard-bash.py"; then
-  check "check flags ux-uat.md in .claude/agents/ and guard-bash.py includes ux-uat.md in CANONICAL_ROLES" ok
-else
-  check "check flags ux-uat.md in .claude/agents/ and guard-bash.py includes ux-uat.md in CANONICAL_ROLES" bad
-fi
-rm -rf "$empty_repo/.claude/agents"
+# 6a2. ux-uat.md (#2794) and muggle.md (#2878) are canonical roles to both check and guard-bash.py
+for canon in ux-uat muggle; do
+  mkdir -p "$empty_repo/.claude/agents"
+  printf '# drifted %s role\n' "$canon" > "$empty_repo/.claude/agents/$canon.md"
+  if ! bash "$SCRIPT" check "$empty_repo" >/dev/null 2>&1 \
+    && python3 -c "import importlib.util, sys; s = importlib.util.spec_from_file_location('gb', sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); assert sys.argv[2] + '.md' in m.CANONICAL_ROLES" \
+      "$real_dotfiles/templates/agent-team/.claude/hooks/guard-bash.py" "$canon"; then
+    check "check flags $canon.md in .claude/agents/ and guard-bash.py includes $canon.md in CANONICAL_ROLES" ok
+  else
+    check "check flags $canon.md in .claude/agents/ and guard-bash.py includes $canon.md in CANONICAL_ROLES" bad
+  fi
+  rm -rf "$empty_repo/.claude/agents"
+done
 
 # 6b. settings.project.json weakens a template deny entry
 cp "$empty_repo/.claude/settings.project.json" "$tmp/sp.bak"

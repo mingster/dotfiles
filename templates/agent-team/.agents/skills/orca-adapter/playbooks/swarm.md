@@ -1,6 +1,5 @@
 # Swarm, swarm live lanes (Orca gates)
 
-Read the shared playbook first: pstack `swarm/SKILL.md`. These gates win on conflict.
+Read the shared playbook first: pstack `swarm/SKILL.md`.
 
-- Live lanes against staging cover tw, en and jp and the target devices.
-- Every live lane goes through `~/dotfiles/script/heavy-gate.sh`.
+The Orca gates moved into `.agents/skills/deploy/SKILL.md` (staging, the `success` line): what the live lanes cover, the heavy gate, and what a staging deploy waits for (#2878). That file wins on conflict.

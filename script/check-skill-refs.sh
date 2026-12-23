@@ -12,13 +12,16 @@ dir=${1:-}
 dir=${dir%/}
 dotfiles=${DOTFILES:-$(cd "$(dirname "$0")/.." && pwd)}
 
-# Retired team skills and what replaced them (CHANGELOG: they repeated pstack).
+# Retired team skills and what replaced them (CHANGELOG: they repeated pstack; #2878 folded the walks into ux-ui-walk).
 retired_replacement() {
   case "$1" in
     staging-review) echo "pstack swarm with the staging overlay" ;;
     crew) echo "/elon (pstack Orchestrate)" ;;
     team-grill-backlog) echo "/grill-backlog" ;;
     wrap-up) echo "pstack worktree-cleanup (script/wrap-up.sh stays)" ;;
+    ui-walk-by-agent) echo "/ux-ui-walk" ;;
+    ui-walk-mobile) echo "/ux-ui-walk (platform: ios or android in the same verdict)" ;;
+    run-smoke-tests) echo "the Smoke passed check in /deploy (rule 6)" ;;
     *) return 1 ;;
   esac
 }

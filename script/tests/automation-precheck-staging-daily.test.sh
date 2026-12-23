@@ -129,7 +129,8 @@ check 'wake message names ahead repo' grep -q 'repo-a' "$ORCA_LOG"
 check 'ahead wake names the kickoff file' grep -q 'docs/agents/daily-run.md' "$ORCA_LOG"
 check 'ahead wake asks for the staging deploy' grep -q '/deploy staging' "$ORCA_LOG"
 check 'wake message instructs coordinator to dispatch release-manager' grep -q 'release-manager' "$ORCA_LOG"
-check 'wake message instructs coordinator to run swarm with the staging overlay' grep -q 'playbooks/swarm.md' "$ORCA_LOG"
+check 'wake message asks for the swarm live lanes' grep -q 'swarm live lanes' "$ORCA_LOG"
+check 'wake message asks for the Walk on a UI release and names the deploy skill' grep -q 'the Walk (.agents/skills/deploy/SKILL.md' "$ORCA_LOG"
 check 'wake message states production deploy remains gated on owner approval' grep -qi 'production.*owner' "$ORCA_LOG"
 
 # go_live_date (#1281): before it production is promoted at once, on or after it production waits for the owner.

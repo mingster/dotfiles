@@ -14,7 +14,8 @@ Issues and PRs are the record.
 | support-csm | `support-csm.md` | Triage, reply drafts, pain points |
 | release-manager | `release-manager.md` | Daily staging (`daily-run.md`); production, rollback per Gated actions. Deploy runs stay read only for app code (no commits, no merges); a `role:ops` ticket commits on `mingster/issue-<N>`, pushes and opens the PR, never `ship.sh` |
 | sales-marketing | `sales-marketing.md` | Role charter for the always-on `bot:sales-agent` (Communication chain, Sales bot) |
-| ux-uat | `ux-uat.md` | On-demand product UX and UAT (Communication chain, UX/UAT) |
+| ux-uat | `ux-uat.md` | On-demand UI mockups (Communication chain, UX/UAT) |
+| muggle | `muggle.md` | Blind walker |
 
 | Severity | Meaning | Action |
 | --- | --- | --- |
@@ -43,7 +44,7 @@ Production deploys and owner-only paths (Role changes) need explicit owner appro
 The issue is the shared board; no role depends on another host's files or terminals.
 
 - **Sales bot:** ALL sales work (`role:growth`, positioning, self-serve acquisition, public pricing and marketing copy, App Store and Play Store listings and marketing assets, LINE Rich Menu and campaigns, and inbound sales leads) routes exclusively to the project's always-on `bot:sales-agent` on the Sales bot host named in `docs/agents/team-facts.md` (`orca orchestration send --on <sales-bot-host> --to bot:sales-agent --type handoff ...`). Never spawn one-off `sales-marketing` workers. Marketing assets and updates sync to its `~/.orca/bots/sales-agent/`.
-- **UX/UAT (ux-uat):** an on-demand team role (`role:ux`, Strong/Opus high or Antigravity `gemini-4-neon-high`, never a persistent Orca bot). Owns blind live UX and mobile walks (`ux-ui-walk`, `ui-walk-mobile`; `qa-sdet` paired for regressions and Day-0 checks), interactive HTML mockups and `UI-MOCKUP: PASS` sign-off, Playground 6-vertical demo-data polishing, and UX defect filing/handoff to Elon. Working files, screenshots and mockups live in `blueDevil:~/projects/<project>/fileServer/sales/` (never in git).
+- **UX/UAT (ux-uat):** an on-demand team role (`role:ux`, Strong/Opus high or Antigravity `gemini-4-neon-high`, never a persistent Orca bot). Owns HTML mockups and `UI-MOCKUP: PASS` sign-off, design token review, Playground 6-vertical demo-data polishing and Walk screenshot taste review. The `muggle` walks live screens. Working files, screenshots and mockups live in `blueDevil:~/projects/<project>/fileServer/sales/` (never in git).
 - **Desk roles (sales-marketing):** the persistent `bot:sales-agent` desk; works with the owner on that sales work, puts context, draft copy and open questions on the issue, then tells Elon its number. Never dispatch builders or message remote workers or desk terminals.
 - **Specialist roles (architect-pm, secops-finops):** Elon dispatches; each posts audit, constraints or grill recommendation on the issue, then `worker_done`.
 - **Elon:** merges input into one owner grill round, records decisions on the issue and in `~/.claude/state/elon-owner-asks.md`, tells sales desk, then dispatches intent, spec, build, ship.
@@ -79,9 +80,11 @@ Every PR fixing a UI/UX defect filed by the owner or `ux-uat` MUST add or extend
 
 A broad theme, cleanup or refactor approval never permits removing, merging or weakening an approved screen-level visual distinction or spec requirement (such as status lane colors). A PR that changes shared design tokens (`Theme.swift`, `OpsStatus`, the app theme type, Android theme colors, Web CSS or theme tokens) lists every affected approved baseline and screen in its body, attaches before and after screenshots of each affected hero screen, and asks the owner explicitly before collapsing or changing any approved color or hierarchy distinction. An owner-approved baseline change replaces or deletes the superseded baseline image in the same PR, so conflicting baselines never coexist. The cold review (`pr-review.sh`, blocker kind 7) fails a breach.
 
-## Changed-area UI walk on every UI release
+## Testing standard: Gate, Walk, Audit
 
-A UI release: `git diff --name-only <last success sha>..<deployed sha>` touches UI paths on Web, LIFF, iOS, Android or LINE OA. On each, Elon dispatches `ux-uat` to run `ux-ui-walk` in DELTA mode, scoped ONLY to the changed area: 390x844 phone and tablet viewports as applicable, plus Gate C (0 then 1 then N) and Gate D (Save & Use) on any touched form. Backend, docs and ops only releases skip it. Staging goes `success` only after `UX-UI-WALK: PASS` for the changed area; a P0 or P1 defect blocks promotion until fixed and re-verified there. Steps: `.agents/skills/deploy/SKILL.md`, Changed-area UX walk.
+- **Gate:** `qa-sdet` scripts on each PR and deploy, plus the Area Gate before an Audit.
+- **Walk:** a code-blind `muggle` runs `ux-ui-walk`, staged and confirmed by `qa-sdet`. DELTA on every UI release; FULL weekly and before a major or store release (store submission: `mode: full`). It waits for `Smoke passed` only, beside regression. `qa-sdet` posts per platform `UX-UI-WALK: PASS | HOLD` with `mode: delta|full`, `platform: web|ios|android|line` and `sha: <sha>`. HOLD on confirmed confusion on a changed screen, or stuck or lost anywhere; the rest only warns Elon and the owner.
+- **Audit (`muggle-audit`):** two muggles on different model families after a green Area Gate; the owner decides.
 
 ## Rule table
 
@@ -146,7 +149,8 @@ Enforcer "none": only reading holds it. In rules, a bare script is in `~/dotfile
 | **Shortest UI path:** fewest taps and fields (prefill, default, skip the inapplicable, never ask twice); each spec names the main path and the verifier flags an avoidable step. | none |
 | **New UI page:** the owner's look uses `~/.claude/state/screenshots/<repo>/<issue>/` phone screenshots. | none |
 | **Mobile UI standards:** `ios-ui-standards.md` and `android-ui-standards.md` in `~/dotfiles/docs/standards/`. Mobile UI reviews check the Visual Review Gate matrix and record `Design Parity: PASS` or `FAIL`. | `check-ios-ui-standards.sh`, `check-android-ui-standards.sh` |
-| **`ui-walk-mobile` before every mobile release:** phone and tablet app submissions need `UI-WALK-MOBILE: PASS` from `qa-sdet` and on-demand `ux-uat` (`ux-ui-walk` blind UX/taste critique and Playground 6-vertical demo-data QA; never `bot:sales-agent` or `sales-marketing`; `elon-dispatch.md`, ui-walk-mobile). | none |
+| **Muggle is blind:** a `muggle` touches only its scratch folder, device and browser; no `gh`, `git`, `curl` or `ssh`. Claude only (#1940). | `guard-bash.py`, `worker-startup.sh` |
+| **Elon and PM on different model families:** start `architect-pm` with `--avoid-family`. | none |
 | **Shared dev databases:** only release-manager pushes, only a merged schema (HEAD in `origin/main`), to dev and regression shards; others use a temp database. | `check-shared-db-write.py` |
 | **Straight to staging:** release-manager promotes merged trunk to staging; production follows Owner pauses; Japanese homepage copy needs a native reader. | none |
 | **Heavy jobs:** Playwright, production builds via `heavy-gate.sh --weight 2` (`HEAVY_GATE_CLASS=long` for long regressions, `--measure` for full `tsc`); only the coordinator runs `hw-probe.sh --calibrate`. | `guard-bash.py`, `heavy-gate.sh` |

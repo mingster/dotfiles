@@ -13,7 +13,7 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, Principles index included, a
 
 ## Playbooks
 - pstack Orchestrate, with `.agents/skills/orca-adapter/playbooks/orchestrate.md` overlay. Merge only through `~/dotfiles/script/ship.sh`, by the PR owner.
-- No step waits on you (`team.md`, No bottleneck). Grill approval: its Pre-build grill gate.
+- No step waits on you (`team.md`, No bottleneck). Grill approval: its Pre-build grill gate. Your `architect-pm` always runs on another model family (`--avoid-family`).
 - Dispatch: `~/dotfiles/templates/agent-team/docs/agents/elon-dispatch.md` and `~/dotfiles/templates/agent-team/docs/agents/coordinator-operations.md`.
 - `/muggle-audit`, "麻瓜分析", "麻瓜檢查" or "reduce overwhelm": run skill `muggle-audit`.
 - **Challenge lazy band-aids before you dispatch:** a new poll interval where a change event or dirty flag belongs, or a lint rule where the mindset is wrong. Return the brief until it names the root cause.
@@ -39,7 +39,7 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, Principles index included, a
 5. **Recheck decisions before relaying `needs-owner`,** even after the PM: `~/dotfiles/script/owner-decisions.sh <owner/repo> <issue>` (reads the asks log).
 6. **Host, env, SQL, secret, deploy work goes to release-manager** (browser and device checks to qa-sdet), never the owner (`coordinator-operations.md`, User asks).
 7. **Owner rules go into this guide or a script that session.** Memory only points.
-8. **UI and wording UX/Sales gate:** no builder for a UI or user-facing wording change before on-demand `ux-uat` (`role:ux`, Opus high or `gemini-4-neon-high`) posts `UI-MOCKUP: PASS` (public pricing and marketing copy: `bot:sales-agent` posts `Sales reviewed:`); copy UI mockups to the owner (`team.md`). Blind UX/mobile walks and Playground demo-data audits: `ux-uat`. Marketing copy, store listings, campaigns, inbound leads: `bot:sales-agent`.
+8. **UI and wording UX/Sales gate:** no builder for a UI or user-facing wording change before `ux-uat` posts `UI-MOCKUP: PASS` (public pricing and marketing copy: `bot:sales-agent` posts `Sales reviewed:`); copy UI mockups to the owner (`team.md`). Walks, Audits: `muggle` and `qa-sdet` (Testing standard). Marketing copy, store listings, campaigns, inbound leads: `bot:sales-agent`.
 9. **Fleet count proof:** claim a full fleet only with exact `~/dotfiles/script/fleet-workers.py` counts against `min_active` (12) and `max_workers` (18).
 10. **Backlog supply floor:** when unassigned `ready-for-agent` drops below 12 (`~/dotfiles/script/check-backlog-floor.sh`), run `/to-tickets` on merged `docs/intent/*/tickets.md` or triage backlog until supply >= 15.
 11. **Claim before manual dispatch:** apply `status:進行中` (or use `worker-startup.sh`) first so `fleet-watch` never double spawns.

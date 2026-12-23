@@ -49,7 +49,7 @@ flowchart TD
 | Babysit | 5 minute babysit pass on each open PR in `check` mode | `fleet-watch.py` | Starts one verifier when head-checks passed, the head has a cold `Review: PASS` (or the repo has no online review runner) and no Verdict. The existing fix worker and a Shipping run still cover a failing head and a passing Verdict |
 | Shipping run | Checks pass and verifier Verdict matches head `git patch-id` | `script/ship.sh` | Squash merge (`gh pr merge --squash`) and PR read back as merged |
 | Worktree cleanup | Twice a day at 10:00 and 22:00 on each Orca host (`--daily`) | Orca automation (`script/wrap-up.sh`) | Finished worktrees, terminals and merged branches read back as gone |
-| Staging and review | Daily at 19:00 Taiwan time | `release-manager`, then `qa-sdet` and full regression | Latest trunk deployed, swarm live lanes and regression green (or issue opened) |
+| Staging and review | Daily at 19:00 Taiwan time | `release-manager`, then `qa-sdet`, full regression and, on a UI release, a `muggle` Walk | Latest trunk deployed, swarm live lanes and regression green, `UX-UI-WALK: PASS` on a UI release (or issue opened) |
 | Production | Playground regression while production holds only test data; the user's go once a real store is live | `release-manager` | Backup, deploy and smoke pass, or code rolls back |
 
 **Babysit.** Every 5 minutes fleet-watch looks at each open PR once and puts it in one group.
@@ -88,11 +88,12 @@ It squash merges, reads the PR back as merged and ends. If any condition fails, 
 | The coordinator | The user's window and only contact. Off the main line: the lifecycle runs without it. Answers "what now" and "recap", handles exceptions, sets priorities weekly |
 | `architect-pm` | Intake, the design document, the weekly list, full audits |
 | `fullstack-dev` | Builds one unit with tests by TDD |
-| `qa-sdet` | Verifier Verdict, Playwright runs and the swarm live lanes |
+| `qa-sdet` | Verifier Verdict, Playwright runs, the Gate scripts, the Walk stage and verdict, and the swarm live lanes |
 | `release-manager` | Staging on schedule, production after the Playground regression, or on the owner's go once a real store is live |
 | `secops-finops` | Its check is part of Strong review. Weekly reconciliation |
 | `sales-marketing` | Always-on `bot:sales-agent` charter for positioning, public pricing and marketing copy, store listings, campaigns, and inbound leads. Sends requests to the coordinator |
-| `ux-uat` | On-demand `role:ux` (never a bot): blind UX/mobile walks (`UI-WALK-MOBILE: PASS`), interactive HTML mockups and `UI-MOCKUP: PASS`, Playground 6-vertical demo-data polishing, and UX defect audits |
+| `ux-uat` | On-demand `role:ux` (never a bot): interactive HTML mockups and `UI-MOCKUP: PASS`, design system review, the taste review of Walk screenshots, and Playground 6-vertical demo-data polishing. Walks no live screen |
+| `muggle` | On-demand, no label, started by hand: the code-blind walker for the Walk and the Audit. Reports findings to the coordinator; `qa-sdet` confirms and files them |
 | `support-csm` | Joins the grill for support matters. Sends requests to the coordinator. Replies go out only after the owner approves |
 
 ### Team files
