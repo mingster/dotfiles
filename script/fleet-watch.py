@@ -4772,8 +4772,9 @@ def _parked_unread_recovery(w, host):
     model = model or worker_model_id(w)
     if not (run and task and path and agent):
         return shlex.join(['orca', 'orchestration', 'worker-show', '--dispatch', did])
-    start = ['orca', 'orchestration', 'worker-start', '--run', run, '--task', task, '--retry-of', did,
-             '--worktree', 'path:' + path, '--agent', agent]
+    # usage-gate-hook.py refuses a direct remote worker-start.
+    start = ['bash', str(Path(__file__).with_name('start-remote-worker.sh'))] if w.get('_host') else ['orca', 'orchestration', 'worker-start']
+    start += ['--run', run, '--task', task, '--retry-of', did, '--worktree', 'path:' + path, '--agent', agent]
     start += (['--model', model] if model else []) + (['--on', host] if w.get('_host') else ['--environment', 'local'])
     stop = ['bash', str(Path(__file__).with_name('release-worker.sh')), '--live', did]
     return shlex.join(stop) + ' && ' + shlex.join(start)
@@ -4801,6 +4802,8 @@ def parked_unread_pass(config, state, now, rows, rpc_call, sleep=time.sleep):
         for host in {w.get('_host') or '' for w in workers}:
             try:
                 inbox = rpc_call('orchestration', 'inbox', '--limit', str(INBOX_LIMIT), '--full', *_env_args(host))
+                if not isinstance(inbox['messages'], list):
+                    raise TypeError('messages is not a list')
                 boxes[host] = [m for m in inbox['messages'] if isinstance(m, dict)]
             except (*SEND_ERRORS, TypeError) as error:
                 log_fleet_watch('parked_unread: inbox of %s not read: %r' % (host or 'this host', error))

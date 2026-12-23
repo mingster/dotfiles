@@ -160,6 +160,13 @@ class ParkedUnread(unittest.TestCase):
         self.fleet.inbox[''] = [mail('msg_9')]
         self.assertEqual(len(self.run_pass(NOW + 180)), 1)
 
+    def test_a_malformed_inbox_keeps_the_cooldown(self):
+        self.run_pass()
+        for bad in ({}, 'text', None):
+            self.fleet.inbox[''] = bad
+            self.assertEqual(self.run_pass(NOW + 60), [])
+            self.assertEqual(self.state['parked_unread'], {'ctx_p': NOW})
+
     def test_a_dispatch_gone_from_the_inventory_leaves_the_book(self):
         self.run_pass()
         self.run_pass(NOW + 60, rows=[])
@@ -171,8 +178,13 @@ class ParkedUnread(unittest.TestCase):
         notices = self.run_pass(rows=[remote])
         self.assertEqual(len(notices), 1)
         self.assertIn('ctx_p on mac-b in /remote/wt:', notices[0])
-        self.assertIn('--worktree path:/remote/wt', notices[0])
-        self.assertIn('--on mac-b', notices[0])
+        # usage-gate-hook.py refuses a direct remote worker-start, so the start script is named.
+        words = shlex.split(notices[0].split('; recover: ', 1)[1])[5:]
+        self.assertEqual(words[0], 'bash')
+        self.assertTrue(words[1].endswith('/start-remote-worker.sh') and Path(words[1]).exists(), words)
+        self.assertEqual(words[2:], [
+            '--run', 'run_1', '--task', 'task_p', '--retry-of', 'ctx_p', '--worktree', 'path:/remote/wt',
+            '--agent', 'claude', '--model', 'claude-opus-5-6', '--on', 'mac-b'])
         self.assertTrue(all(c[c.index('--environment') + 1] == 'env_1' for c in self.fleet.calls))
 
     def test_a_row_without_start_details_prints_the_inspect_command(self):
