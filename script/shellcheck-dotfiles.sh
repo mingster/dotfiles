@@ -44,13 +44,30 @@ files=(
   script/lib/*.sh
 )
 
-# Run in parallel with xargs -P 4, recording failures so macOS BSD xargs cannot swallow a non-zero child exit.
-err_file=$(mktemp)
-trap 'rm -f "$err_file"' EXIT
-printf '%s\0' "${files[@]}" | xargs -0 -P 4 -n 1 bash -c '
-  err_file=$1; shift
-  shellcheck -x --severity=error "$@" || printf "1\n" >>"$err_file"
-' _ "$err_file"
-if [ -s "$err_file" ]; then
+# Split the files into 4 batches, one ShellCheck process each. A few big scripts take most of the time, so the
+# biggest go first and each file joins the lightest batch. Cost grows faster than size, hence size^1.5 (#2893).
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+wc -c "${files[@]}" | sed '$d' | sort -rn | awk -v out="$work/batch." '{
+  size = $1; sub(/^ *[0-9]+ /, "")
+  min = 1; for (i = 2; i <= 4; i++) if (load[i] < load[min]) min = i
+  load[min] += size ^ 1.5
+  print > (out min)
+}'
+batched=$(cat "$work"/batch.* | wc -l)
+if [ "$batched" -ne "${#files[@]}" ]; then
+  echo "shellcheck-dotfiles.sh: batched $((batched)) of ${#files[@]} files" >&2
+  exit 1
+fi
+
+# Record failures in a file so macOS BSD xargs cannot swallow a non-zero child exit. Each batch writes its own
+# output file, because parallel writes to one pipe cut messages in half.
+printf '%s\0' "$work"/batch.* | xargs -0 -P 4 -n 1 bash -c '
+  batch=()
+  while IFS= read -r f; do batch+=("$f"); done <"$2"
+  shellcheck -x --severity=error "${batch[@]}" >"$2.out" 2>&1 || printf "1\n" >>"$1"
+' _ "$work/failed"
+cat "$work"/batch.*.out
+if [ -s "$work/failed" ]; then
   exit 1
 fi
