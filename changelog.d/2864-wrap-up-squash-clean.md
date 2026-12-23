@@ -1,0 +1,4 @@
+- `script/board-clean.py`: a Done card whose PR was squash merged or closed is now cleaned after GitHub deletes the remote branch, when the worktree is at exactly the last commit of that PR. Commits made after the PR head keep the card (`commits after PR head`), and so does an open PR on the same branch (#2864).
+- `script/wrap-up.sh`: the daily round clears caches before it searches for old logs, limits that search, and keeps time for each later step. On a nearly full disk the search spent the whole budget and no cache was cleaned (#2864).
+- `script/wrap-up.sh`: a worker list that ends on exactly 100 rows is read as complete, where it used to keep every worktree. A failed page read is tried 3 times, and the detail log names the page and the reason (#2864).
+- `worker-pane-close.sh`: `--release`, `--stop` and `--environment <env>` work in any order, and an unknown flag exits 2 (#2864).

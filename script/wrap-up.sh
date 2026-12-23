@@ -263,33 +263,36 @@ guarded_daily_log_rm() { # <path>: a regular file under one of the four log root
   esac
   rm -f -- "$1"
 }
+# Sets limit for one daily_extras step, at most WRAP_UP_DAILY_TOOL_TIMEOUT. Each later step keeps WRAP_UP_DAILY_STEP_RESERVE
+# seconds, so one slow cleaner cannot spend the host budget; a tight budget still offers 10 s. <later steps>
+extras_limit() {
+  local now=$((left - (SECONDS - t0) - 10))
+  limit=$((now - $1 * ${WRAP_UP_DAILY_STEP_RESERVE:-15}))
+  [ "$limit" -ge 10 ] || limit=$((now < 10 ? now : 10))
+  [ "$limit" -le "${WRAP_UP_DAILY_TOOL_TIMEOUT:-120}" ] || limit=${WRAP_UP_DAILY_TOOL_TIMEOUT:-120}
+}
 # Sets extras_note and extras_fail; returns 1 when a package cache cleaner failed. <budget seconds left> <detail file>
+# The caches go first: they free the most, and the log search can take minutes on a full disk (#2864).
 daily_extras() {
-  local left=$1 f kb n=0 total=0 limit rc fail='' tool t0=$SECONDS
+  local left=$1 f kb n=0 total=0 limit rc fail='' tool t0=$SECONDS late='' later=5 logs
   daily_detail=$2; extras_note=''; extras_fail=''
-  while IFS= read -r f; do
-    { [ -f "$f" ] && [ ! -L "$f" ]; } || continue
-    kb=$(du -k -- "$f" 2>/dev/null | cut -f1); kb=${kb:-0}
-    daily_say "Remove log $f ($kb KB)"
-    if [ "${scheduled_dry:-0}" = 1 ] || guarded_daily_log_rm "$f"; then n=$((n+1)); total=$((total+kb)); fi
-  done < <(daily_log_candidates)
-  extras_note="logs=$n ($(kb_gb "$total"))"
   for tool in 'brew cleanup -s' 'bun pm cache rm'; do
+    later=$((later-1))
     # shellcheck disable=SC2086
     set -- $tool
     command -v "$1" >/dev/null 2>&1 || { daily_say "Skip $tool: $1 is not installed"; continue; }
     if [ "${scheduled_dry:-0}" = 1 ]; then daily_say "[dry-run] $tool"; continue; fi
-    limit=$((left - (SECONDS - t0) - 10)); [ "$limit" -le "${WRAP_UP_DAILY_TOOL_TIMEOUT:-120}" ] || limit=${WRAP_UP_DAILY_TOOL_TIMEOUT:-120}
+    extras_limit "$later"
     if [ "$limit" -lt 10 ]; then daily_say "Skip $tool: round budget spent"; round_defer "$tool" 'round budget spent'; continue; fi
     run_limited "$limit" "$@" >> "$daily_detail" 2>&1; rc=$?
     daily_say "$tool: exit $rc"
     # Out of time is not a failure: the cache stays and tomorrow's run retries it (#1533).
-    if [ "$rc" -eq 124 ]; then extras_note="$extras_note, $tool timed out"; round_defer "$tool" 'timed out'
+    if [ "$rc" -eq 124 ]; then late="$late, $tool timed out"; round_defer "$tool" 'timed out'
     elif [ "$rc" -ne 0 ]; then fail="${fail:+$fail, }$tool exit $rc"; fi
   done
   # Node versions outside the keep set (#2218): one line per version kept or uninstalled; skipped when asdf is missing.
   local node_args=() node_out node_rc=0 r
-  limit=$((left - (SECONDS - t0) - 10)); [ "$limit" -le "${WRAP_UP_DAILY_TOOL_TIMEOUT:-120}" ] || limit=${WRAP_UP_DAILY_TOOL_TIMEOUT:-120}
+  extras_limit 2
   for r in ${daily_repos[@]+"${daily_repos[@]}"}; do node_args+=(--repo "$r"); done
   [ "${scheduled_dry:-0}" != 1 ] || node_args+=(--dry-run)
   if [ ! -x "$here/prune-node-versions.sh" ]; then :
@@ -302,7 +305,7 @@ daily_extras() {
   fi
   # web/.next and marketing/.next stay while any next process runs, and go when the host is idle (#2435).
   local next_script next_out next_rc=0 next_mode=--apply next_root=${WRAP_UP_NEXT_ROOT:-${WRAP_UP_WORKSPACES_ROOT:-$HOME/orca/workspaces}}
-  limit=$((left - (SECONDS - t0) - 10)); [ "$limit" -le "${WRAP_UP_DAILY_TOOL_TIMEOUT:-120}" ] || limit=${WRAP_UP_DAILY_TOOL_TIMEOUT:-120}
+  extras_limit 1
   next_script=${WRAP_UP_NEXT_PRUNE:-$here/wrap-up-fleet.sh}
   [ "${scheduled_dry:-0}" != 1 ] || next_mode=--dry-run
   if [ ! -x "$next_script" ]; then :
@@ -313,7 +316,35 @@ daily_extras() {
     if [ "$next_rc" -eq 124 ]; then round_defer 'next cache prune' 'timed out'
     elif [ "$next_rc" -ne 0 ]; then fail="${fail:+$fail, }wrap-up-fleet exit $next_rc"; fi
   fi
+  # The log search walks every worktree, at low I/O priority when the disk is low. It gets what is left, and the logs it
+  # found before its limit still go.
+  extras_limit 0
+  if [ "$limit" -lt 10 ]; then daily_say 'Skip old logs: round budget spent'; round_defer 'old logs' 'round budget spent'
+  else
+    export -f daily_log_candidates
+    rc=0; logs=$(run_limited "$limit" bash -c daily_log_candidates 2>/dev/null) || rc=$?
+    [ "$rc" -ne 124 ] || { daily_say "old logs: search timed out after ${limit}s"; round_defer 'old logs' 'timed out'; }
+    while IFS= read -r f; do
+      { [ -f "$f" ] && [ ! -L "$f" ]; } || continue
+      kb=$(du -k -- "$f" 2>/dev/null | cut -f1); kb=${kb:-0}
+      daily_say "Remove log $f ($kb KB)"
+      if [ "${scheduled_dry:-0}" = 1 ] || guarded_daily_log_rm "$f"; then n=$((n+1)); total=$((total+kb)); fi
+    done <<< "$logs"
+  fi
+  extras_note="logs=$n ($(kb_gb "$total"))$late"
   [ -z "$fail" ] || { extras_fail=$fail; return 1; }
+}
+# Why a worker-list answer (stdin) cannot be used, on one line (#2864). <text for an answer that is not JSON>
+page_fail_reason() {
+  local why
+  why=$(jq -r 'if (.error | type) == "object" then "\(.error.code // "error"): \(.error.message // "")"
+    else "not a whole list: ok=\(.ok) truncated=\(.result.truncated) scope=\(.result.scope.source) workers=\(.result.workers | type)" end' 2>/dev/null) || why=''
+  why=${why:-${1:-no answer}}
+  printf '%.300s' "${why//$'\n'/ }"
+}
+# Asking again cannot change this answer (stdin): a rejected argument, or a whole page of another scope.
+page_answer_final() {
+  jq -e '.error.code == "invalid_argument" or (.ok != false and (.result.workers | type) == "array" and .result.truncated != true)' >/dev/null 2>&1
 }
 # Git clear (#2625): after the worktree cleanup, a daily round compacts every git repo Orca lists, with or without
 # .agents/head-checks.conf. bin/git_clear.sh runs only with no live worker and no second worktree. With a second
@@ -322,17 +353,25 @@ daily_extras() {
 git_clear_live() { # <deadline>: prints the path of each live worker, '*' for one with no path; fails when a list is unreadable or late
   # A worker that has not ended can be in any terminal state but released. One whose terminal is still starting may have no
   # state yet, so the newest rows are read unfiltered too. Reading every row would page through thousands of released ones.
-  local state cursor page args pages t
+  local state cursor page args pages t try rc why
   for state in '' active retained reclaimable release_pending release_unknown; do
     cursor='' pages=0
     while :; do
       args=(--limit 100); [ -z "$state" ] || args+=(--terminal-state "$state"); [ -z "$cursor" ] || args+=(--cursor "$cursor")
-      t=$(($1 - SECONDS)); [ "$t" -le "$call_timeout" ] || t=$call_timeout
-      [ "$t" -gt 0 ] || return 1
-      # Without a terminal handle the list covers every Run.
-      page=$(ORCA_TERMINAL_HANDLE='' run_limited "$t" orca orchestration worker-list "${args[@]}" --json 2>/dev/null) || return 1
-      printf '%s' "$page" | jq -e '.ok != false and (.result.workers | type == "array") and .result.truncated != true
-        and .result.scope.source == "all"' >/dev/null 2>&1 || return 1
+      try=1
+      while :; do # a failed read is tried 3 times, a timed out one is not (#2864)
+        t=$(($1 - SECONDS)); [ "$t" -le "$call_timeout" ] || t=$call_timeout
+        [ "$t" -gt 0 ] || return 1
+        # Without a terminal handle the list covers every Run.
+        rc=0; page=$(ORCA_TERMINAL_HANDLE='' run_limited "$t" orca orchestration worker-list "${args[@]}" --json 2>> "$daily_detail") || rc=$?
+        if [ "$rc" -eq 0 ] && printf '%s' "$page" | jq -e '.ok != false and (.result.workers | type == "array") and .result.truncated != true
+          and .result.scope.source == "all"' >/dev/null 2>&1; then break; fi
+        if [ "$rc" -eq 124 ]; then why="timed out after ${t}s"; else why=$(printf '%s' "$page" | page_fail_reason "exit $rc"); fi
+        printf 'worker-list read failed on local (state=%s page=%s, try %s of 3): %s\n' "${state:-newest}" "$((pages+1))" "$try" "$why" >> "$daily_detail"
+        { [ "$rc" -ne 124 ] && [ "$try" -lt 3 ]; } || return 1
+        ! page_answer_final <<< "$page" || return 1
+        sleep "$((try * ${WRAP_UP_PAGE_RETRY_WAIT:-1}))"; try=$((try+1))
+      done
       printf '%s' "$page" | jq -r "$(jq_dispatch_ended_def)"'.result.workers[] | select(ended | not) | . as $row | '"$(jq_worker_row_path_expr)"' as $p
         | if $p != "" then $p elif ($row | live_of) == "live" then "*" else empty end' || return 1
       cursor=$(printf '%s' "$page" | jq -r '.result.page.nextCursor // .result.nextCursor // empty')
@@ -1633,23 +1672,47 @@ next_page_cursor() {
 }
 # One worker-list page into $tmp/h-page. Clearing the terminal handle makes the list cover every Run, never only a bound one.
 # Returns 1 when the call failed and 2 when the answer is not a whole list: of every Run, or of the one --run names.
+# A failed read is tried 3 times and each failure is logged with $page_label (#2864). A timeout is not retried (bounded has
+# spent the time and listed it), nor is an answer that page_answer_final knows. page_scope=any skips the scope check.
+page_label='' page_scope=''
+page_read_warn() { echo "Warning: worker-list read failed on ${1:-local} ($2): $3" >&2; }
+# The last answer says this Orca has no --terminal-state.
+no_state_filter() { jq -e '.error | .code == "invalid_argument" and (.message | test("terminal-state"))' "$tmp/h-page" >/dev/null 2>&1; }
 worker_page() { # <env> [worker-list args...]
-  local env=$1 eargs=() scope=all
+  local env=$1 eargs=() scope=${page_scope:-all} try=1 rc why
   shift
   [ "${1:-}" != --run ] || scope=flag
   [ -z "$env" ] || eargs=(--environment "$env")
-  ORCA_TERMINAL_HANDLE='' "$orca" orchestration worker-list ${eargs[@]+"${eargs[@]}"} "$@" --json > "$tmp/h-page" 2>/dev/null || return 1
-  jq -e '.ok != false and (.result.workers | type == "array") and (.result.truncated != true)
-    and ((.result.scope.source // $scope) == $scope)' --arg scope "$scope" "$tmp/h-page" >/dev/null 2>&1 || return 2
+  while :; do
+    rc=0
+    ORCA_TERMINAL_HANDLE='' "$orca" orchestration worker-list ${eargs[@]+"${eargs[@]}"} "$@" --json > "$tmp/h-page" 2> "$tmp/h-page-err" || rc=1
+    [ "$rc" -ne 0 ] || jq -e '.ok != false and (.result.workers | type == "array") and (.result.truncated != true)
+      and ($scope == "any" or (.result.scope.source // $scope) == $scope)' --arg scope "$scope" "$tmp/h-page" >/dev/null 2>&1 || rc=2
+    [ "$rc" -ne 0 ] || return 0
+    ! no_state_filter || return "$rc"
+    if [ "$bounded_rc" -eq 124 ]; then why='timed out or out of time'; else why=$(page_fail_reason "$(head -n 1 "$tmp/h-page-err")" < "$tmp/h-page"); fi
+    page_read_warn "$env" "${page_label:-newest page}, try $try of 3" "$why"
+    { [ "$bounded_rc" -ne 124 ] && [ "$try" -lt 3 ]; } || return "$rc"
+    ! page_answer_final < "$tmp/h-page" || return "$rc"
+    sleep "$((try * ${WRAP_UP_PAGE_RETRY_WAIT:-1}))"; try=$((try+1))
+  done
+}
+# A full page without a cursor is the last page when the rows end exactly there (#2864: 200 and 2100 retained workers kept
+# every worktree on two hosts). Proof: this Orca gives a cursor when it leaves rows out, which one row less per page shows.
+full_page_is_last() { # <env> <state>
+  jq -e '(.result | has("page") | not) and .result.nextCursor == null and (.result.workers | length) == 100' "$tmp/h-page" >/dev/null 2>&1 || return 1
+  worker_page "$1" --terminal-state "$2" --limit 99 || return 1
+  jq -e '(.result.workers | length) == 99 and (.result.nextCursor | type == "string" and length > 0)' "$tmp/h-page" >/dev/null 2>&1
 }
 # Appends every page of the states that are not released to $2: a worker that has not ended is in one of them. Returns 9
 # when this Orca has no --terminal-state, 1 or 2 as worker_page does, 3 on bad paging, 4 when the terminal budget is spent.
 read_open_workers() { # <env> <out> <1 when the terminal budget applies> [base call timeout]
-  local state cursor args rc
+  local state cursor args rc page page_label
   for state in active reclaimable retained release_pending release_unknown; do
-    cursor=''
+    cursor='' page=0
     : > "$tmp/h-cursors"
     while :; do
+      page=$((page+1)); page_label="state=$state page=$page"
       if [ "$3" = 1 ]; then
         ! terminal_budget_spent || return 4
         terminal_cap_call_timeout "$4"
@@ -1657,13 +1720,16 @@ read_open_workers() { # <env> <out> <1 when the terminal budget applies> [base c
       args=(--terminal-state "$state" --limit 100); [ -z "$cursor" ] || args+=(--cursor "$cursor")
       rc=0; worker_page "$1" "${args[@]}" || rc=$?
       if [ "$rc" -ne 0 ]; then
-        ! jq -e '.error | .code == "invalid_argument" and (.message | test("terminal-state"))' "$tmp/h-page" >/dev/null 2>&1 || return 9
+        ! no_state_filter || return 9
         return "$rc"
       fi
       cat "$tmp/h-page" >> "$2"
-      cursor=$(next_page_cursor "$tmp/h-page") || return 3
+      if ! cursor=$(next_page_cursor "$tmp/h-page"); then
+        ! full_page_is_last "$1" "$state" || break
+        page_read_warn "$1" "$page_label" 'full page without a cursor, or a bad cursor'; return 3
+      fi
       [ -n "$cursor" ] || break
-      ! grep -Fxq -- "$cursor" "$tmp/h-cursors" || return 3
+      if grep -Fxq -- "$cursor" "$tmp/h-cursors"; then page_read_warn "$1" "$page_label" 'repeated cursor'; return 3; fi
       printf '%s\n' "$cursor" >> "$tmp/h-cursors"
     done
   done
@@ -2101,11 +2167,13 @@ elif command -v "$orca_bin" >/dev/null 2>&1; then
     cursor=''
     while [ "$open_rc" -eq 0 ] || [ "$open_rc" -eq 9 ]; do
       args=(); [ -z "$cursor" ] || args=(--cursor "$cursor")
-      if ! ORCA_TERMINAL_HANDLE='' "$orca" orchestration worker-list ${args[@]+"${args[@]}"} --json > "$tmp/workers"; then
+      page_rc=0; page_scope=any worker_page '' ${args[@]+"${args[@]}"} || page_rc=$?
+      cp "$tmp/h-page" "$tmp/workers"
+      if [ "$page_rc" -eq 1 ]; then
         echo 'Warning: dispatch discovery failed; retaining all worktrees.' >&2; lookup_failed 'worktrees' 'dispatch discovery failed; all kept'
         echo '*' >> "$tmp/active"; break
       fi
-      if ! jq -e '.ok != false and (.result.workers | type == "array") and (.result.truncated != true)' "$tmp/workers" >/dev/null; then
+      if [ "$page_rc" -ne 0 ]; then
         echo 'Warning: unexpected worker-list page shape; retaining all worktrees.' >&2; fail_item 'worktrees' 'worker-list page unreadable; all kept'
         echo '*' >> "$tmp/active"; break
       fi

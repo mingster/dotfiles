@@ -10,7 +10,9 @@ next round. It is not treated as gone. A round cut off by BOARD_CLEAN_BUDGET_S
 resumes next time with the cards it has not looked at for longest.
 
 Guards that keep a card, with a board comment naming the reason: unsaved
-changes, commits that are not on main and not on any remote, a pushed branch
+changes, commits that are not on main and not on any remote (unless HEAD is
+exactly the last commit of a merged or closed PR: a squash merge deletes the
+remote branch, and GitHub keeps the commits of the PR), a pushed branch
 whose commits are on no other origin ref and that has an open PR or no PR
 (cleaning deletes origin/<branch>, its only copy), an unreleased
 worker, the coordinator's own worktree, a lead-* worktree, an rm-* worktree,
@@ -281,7 +283,11 @@ def keep_reason(
         return "rm worktree"
     if unpushed is None:
         return "commit reachability unreadable"
+    pr = facts.get("pr")
     if unpushed:
+        pr_heads = facts.get("pr_heads")
+        if pr in ("merged", "closed") and facts.get("head") and pr_heads:
+            return None if facts["head"] in pr_heads else "commits after PR head"
         return "commits not on any remote"
     unmerged = facts.get("unmerged")
     if unmerged is None:
@@ -289,7 +295,6 @@ def keep_reason(
     if not unmerged:
         return None
     # The work lives only on origin/<branch>, which cleaning deletes.
-    pr = facts.get("pr")
     if pr in ("merged", "closed"):
         return None
     if pr == "open":
@@ -306,14 +311,19 @@ def report_line(apply: bool, action: str, path: str, detail: str, environment: s
     return "[dry-run] would %s %s (%s) environment=%s" % (action, path, detail, host)
 
 
+UNKNOWN_FACTS = {"dirty": None, "unpushed": None, "unmerged": None, "head": None}
+
+
 def parse_probe(text: str) -> dict:
-    """Read the probe's dirty/unpushed/unmerged lines. done: the last line arrived."""
-    found = {"dirty": None, "unpushed": None, "unmerged": None, "done": False}
+    """Read the probe's dirty/unpushed/head/unmerged lines. done: the last line arrived."""
+    found = {**UNKNOWN_FACTS, "done": False}
     for line in text.splitlines():
         if ":" not in line:
             continue
         key, raw = line.split(":", 1)
         key, raw = key.strip(), raw.strip()
+        if key == "head" and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", raw):
+            found["head"] = raw
         if key not in ("dirty", "unpushed", "unmerged"):
             continue
         if raw.isdigit():
@@ -399,13 +409,12 @@ def _count(text: str | None) -> bool | None:
 
 def local_git_facts(path: str) -> dict:
     """dirty: unsaved changes. unpushed: commits on no origin ref.
-    unmerged: commits on no origin ref except the branch's own origin/<branch>."""
-    unknown = {"dirty": None, "unpushed": None, "unmerged": None}
+    unmerged: commits on no origin ref except the branch's own origin/<branch>. head: the commit checked out."""
     if not os.path.isdir(path):
-        return unknown
+        return dict(UNKNOWN_FACTS)
     status = _git(path, "status", "--porcelain", "--untracked-files=all")
     if status is None:
-        return unknown
+        return dict(UNKNOWN_FACTS)
     branch = _git(path, "symbolic-ref", "--short", "-q", "HEAD") or ""
     return {
         "dirty": bool(status),
@@ -414,21 +423,25 @@ def local_git_facts(path: str) -> dict:
             path, "rev-list", "--count", "HEAD", "--not",
             "--exclude=origin/%s" % branch, "--remotes=origin",
         )),
+        "head": _git(path, "rev-parse", "HEAD"),
     }
 
 
-def pr_state(repo: str, branch: str) -> str | None:
-    """merged, open, closed or none for the branch's PRs; None when gh cannot tell."""
+def pr_facts(repo: str, branch: str) -> dict:
+    """pr: open, merged, closed or none for the branch's PRs, None when gh cannot tell.
+    pr_heads: the last commit of each merged or closed one. An open PR wins, since cleaning would close it."""
+    found: dict = {"pr": None, "pr_heads": []}
     if not repo or not branch:
-        return None
-    rows = board().gh_json(["pr", "list", "--repo", repo, "--head", branch, "--state", "all", "--json", "state"])
+        return found
+    rows = board().gh_json(
+        ["pr", "list", "--repo", repo, "--head", branch, "--state", "all", "--json", "state,headRefOid"])
     if not isinstance(rows, list):
-        return None
-    states = {str(row.get("state") or "").upper() for row in rows if isinstance(row, dict)}
-    for state in ("MERGED", "OPEN", "CLOSED"):
-        if state in states:
-            return state.lower()
-    return "none"
+        return found
+    prs = [(str(row.get("state") or "").upper(), row.get("headRefOid")) for row in rows if isinstance(row, dict)]
+    states = {state for state, _head in prs}
+    found["pr"] = next((state.lower() for state in ("OPEN", "MERGED", "CLOSED") if state in states), "none")
+    found["pr_heads"] = [head for state, head in prs if state in ("MERGED", "CLOSED") and head]
+    return found
 
 
 PROBE_COMMAND = (
@@ -437,7 +450,8 @@ PROBE_COMMAND = (
     "b=$(git symbolic-ref --short -q HEAD); "
     "m=$(git rev-list --count HEAD --not --exclude=\"origin/$b\" --remotes=origin 2>/dev/null"
     " || echo unknown); "
-    "printf 'dirty:%s\\nunpushed:%s\\nunmerged:%s\\n' \"$d\" \"$u\" \"$m\""
+    "h=$(git rev-parse HEAD 2>/dev/null || echo unknown); "
+    "printf 'dirty:%s\\nunpushed:%s\\nhead:%s\\nunmerged:%s\\n' \"$d\" \"$u\" \"$h\" \"$m\""
 )
 PROBE_READS = 15
 
@@ -452,10 +466,9 @@ def remote_facts(path: str, environment: str) -> dict:
     The shell stays open (no `exit`): an exited terminal reads back an empty
     tail. A plain shell never reaches tui-idle, so poll the read instead.
     """
-    unknown = {"dirty": None, "unpushed": None, "unmerged": None}
     data, _err = call(environment, "terminal", "create", "--worktree", "path:%s" % path, "--command", PROBE_COMMAND)
     if data is None:
-        return unknown
+        return dict(UNKNOWN_FACTS)
     handle = handle_of(data)
     parsed = parse_probe(text_from_read(data))
     if handle:
@@ -469,18 +482,20 @@ def remote_facts(path: str, environment: str) -> dict:
                 parsed = parse_probe(text_from_read(read))
         call(environment, "terminal", "close", "--terminal", handle)
     if parsed["dirty"] is None and parsed["unpushed"] is None:
-        return unknown
-    return {key: parsed[key] for key in unknown}
+        return dict(UNKNOWN_FACTS)
+    return {key: parsed[key] for key in UNKNOWN_FACTS}
 
 
 def facts_for(path: str, environment: str, table: dict | None) -> dict:
     if table is not None:
         row = table.get(path)
         if not isinstance(row, dict):
-            return {"dirty": None, "unpushed": None, "unmerged": None}
+            return dict(UNKNOWN_FACTS)
         found = {key: tri(row.get(key)) for key in ("dirty", "unpushed", "unmerged")}
         if isinstance(row.get("pr"), str):
             found["pr"] = row["pr"]
+            found["pr_heads"] = row.get("pr_heads")
+        found["head"] = row.get("head")
         return found
     if normalize(environment) == "local":
         return local_git_facts(path)
@@ -493,13 +508,16 @@ def shell_quote(value: str) -> str | None:
     return "'%s'" % value
 
 
-def branch_script(main: str, branch: str, throwaway: bool) -> str | None:
+def branch_script(main: str, branch: str, throwaway: bool, proven_head: str = "") -> str | None:
     if not main or not branch:
         return None
     quoted_main = shell_quote(main)
     quoted_branch = shell_quote(branch)
     if not quoted_main or not quoted_branch:
         return None
+    if proven_head:
+        return "git -C %s update-ref -d %s %s; exit" % (
+            quoted_main, shell_quote("refs/heads/" + branch), shell_quote(proven_head))
     flag = "-D" if throwaway else "-d"
     return "git -C %s branch %s %s; git -C %s push origin --delete %s; exit" % (
         quoted_main, flag, quoted_branch, quoted_main, quoted_branch,
@@ -545,8 +563,14 @@ def sessions_closed(path: str, environment: str) -> bool:
     return True
 
 
-def delete_local_branches(main: str, branch: str, throwaway: bool) -> None:
+def delete_local_branches(main: str, branch: str, throwaway: bool, proven_head: str = "") -> None:
+    """proven_head: the finished PR's last commit, on no remote ref. git branch -d refuses such a branch, so it is
+    deleted only while it still points at that commit. The remote branch is gone or holds other commits: not touched."""
     if not main or not branch or not os.path.isdir(main):
+        return
+    if proven_head:
+        if _git(main, "update-ref", "-d", "refs/heads/" + branch, proven_head) is None:
+            print("board-clean: local branch delete failed for %s" % branch, file=sys.stderr)
         return
     flag = "-D" if throwaway else "-d"
     try:
@@ -561,8 +585,8 @@ def delete_local_branches(main: str, branch: str, throwaway: bool) -> None:
         print("board-clean: remote branch delete failed for %s" % branch, file=sys.stderr)
 
 
-def delete_remote_branches(environment: str, main: str, branch: str, throwaway: bool) -> None:
-    script = branch_script(main, branch, throwaway)
+def delete_remote_branches(environment: str, main: str, branch: str, throwaway: bool, proven_head: str = "") -> None:
+    script = branch_script(main, branch, throwaway, proven_head)
     if script is None:
         if branch:
             print("board-clean: branch delete skipped for %s" % branch, file=sys.stderr)
@@ -578,7 +602,8 @@ def delete_remote_branches(environment: str, main: str, branch: str, throwaway: 
     call(environment, "terminal", "close", "--terminal", handle)
 
 
-def act_clean(path: str, environment: str, branch: str, main: str, throwaway: bool) -> str | None:
+def act_clean(path: str, environment: str, branch: str, main: str, throwaway: bool,
+              proven_head: str = "") -> str | None:
     if not sessions_closed(path, environment):
         return "terminal close failed"
     data, err = call(environment, "worktree", "rm", "--worktree", "path:%s" % path, "--delete-branch")
@@ -586,9 +611,9 @@ def act_clean(path: str, environment: str, branch: str, main: str, throwaway: bo
         print("board-clean: could not remove %s (%s)" % (path, err or "failed"), file=sys.stderr)
         return "remove failed"
     if normalize(environment) == "local":
-        delete_local_branches(main, branch, throwaway)
+        delete_local_branches(main, branch, throwaway, proven_head)
     else:
-        delete_remote_branches(environment, main, branch, throwaway)
+        delete_remote_branches(environment, main, branch, throwaway, proven_head)
     return None
 
 
@@ -700,6 +725,7 @@ def consider(tree: dict, listed: str, grouped: dict[str, list[dict]] | None, tre
     if apply and board().stamp_key(listed, path) not in stamps:
         board().remember_done(listed, path, since)
         stamps[board().stamp_key(listed, path)] = since
+    card_facts: dict = {}
     if blocked:
         reason = blocked
     elif host in unreachable:
@@ -709,7 +735,7 @@ def consider(tree: dict, listed: str, grouped: dict[str, list[dict]] | None, tre
         if reason is None:
             card_facts = facts_for(path, host, table)
             if card_facts.get("unmerged") and "pr" not in card_facts:
-                card_facts["pr"] = pr_state(board().github_repo(tree.get("projectId")), plain_branch(tree))
+                card_facts.update(pr_facts(board().github_repo(tree.get("projectId")), plain_branch(tree)))
             reason = keep_reason(tree, workers, card_facts, now, since, limit)
     if reason:
         print(report_line(apply, "keep", path, reason, host))
@@ -729,7 +755,9 @@ def consider(tree: dict, listed: str, grouped: dict[str, list[dict]] | None, tre
     if not apply:
         print(report_line(False, "clean", path, CLEAN_DETAIL, host))
         return "clean"
-    failed = act_clean(path, host, branch, main, throwaway)
+    # Unpushed work is cleaned only for a throwaway branch or when a finished PR holds this exact commit.
+    proven_head = card_facts["head"] if card_facts.get("unpushed") and not throwaway else ""
+    failed = act_clean(path, host, branch, main, throwaway, proven_head)
     if failed:
         print(report_line(True, "keep", path, failed, host))
         comment(path, host, failed, tree.get("comment"))

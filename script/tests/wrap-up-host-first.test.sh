@@ -76,10 +76,12 @@ check 'the log search that ran out of time is deferred' grep -Fq 'old logs: time
 check 'the logs it found before that are removed' test ! -e "$HOME/Library/Logs/old.log"
 # A cleaner that hangs leaves a share to each later step.
 printf '#!/usr/bin/env bash\necho brew >> "$FAKE_DIR/order"\nsleep 60\n' > "$tmp/slow/brew"; rm "$tmp/slow/find"; chmod +x "$tmp/slow/brew"
+cp -p "$tmp/bin/brew" "$tmp/quick-brew"; mv "$tmp/slow/brew" "$tmp/bin/brew"
 PATH="$tmp/slow:$PATH" WRAP_UP_LOW_DISK_GB=100 WRAP_UP_DAILY_HOST_BUDGET=90 WRAP_UP_DAILY_STEP_RESERVE=15 daily
 wait_weekly || true
 check 'a hung brew is deferred' grep -Fq 'brew cleanup -s: timed out' "$tmp/round.log"
 for step in bun next; do check "a hung brew leaves $step its time" grep -qx "$step" "$tmp/order"; done
+mv "$tmp/quick-brew" "$tmp/bin/brew"
 
 # No state file, then junk: the round still ends and says unknown.
 # Every junk line carries the current launch id, so only its own fault can reject it.

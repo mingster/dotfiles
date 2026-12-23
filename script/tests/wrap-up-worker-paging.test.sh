@@ -41,6 +41,7 @@ if [ "$state" = retained ] && [ "$cursor" = 100 ] && [ -n "${FAKE_BAD:-}" ]; the
     case "$FAKE_BAD" in
       error) echo '{"ok":false,"error":{"code":"runtime_busy","message":"database is locked"}}'; exit 1 ;;
       silent) echo 'socket closed' >&2; exit 1 ;;
+      scope) echo '{"ok":true,"result":{"workers":[],"scope":{"source":"bound"}}}'; exit ;;
       shape) echo '{"ok":true,"result":{"workers":[],"truncated":true,"scope":{"source":"all"}}}'; exit ;;
     esac
   fi
@@ -69,7 +70,7 @@ not_said() { ! said "$1"; }
 bad_reads() { wc -l < "$tmp/bad" | tr -d ' '; }
 # A merged, clean worktree: it goes when the worker list is whole and stays when it is not.
 round() {
-  [ -d "$tmp/wt" ] || git -C "$tmp/repo" worktree add -q -B done "$tmp/wt" main
+  [ -d "$tmp/wt" ] || git -C "$tmp/repo" worktree add -q -B merged "$tmp/wt" main
   find "$tmp/wt" "$tmp/repo/.git/worktrees/wt" -exec touch -t 202601010000 {} +
   : > "$tmp/bad"; : > "$tmp/calls"
   bash "$root/script/wrap-up.sh" --worktrees-only --apply --repo "$tmp/repo" > "$tmp/output" 2>&1 || true
@@ -91,8 +92,12 @@ for bad in error silent shape; do
   check "the failed tries are logged ($bad)" said '(state=retained page=2, try 2 of 3)'
   FAKE_ROWS=136 FAKE_BAD=$bad round
   check "a page that keeps failing ($bad) keeps the worktree" test -d "$tmp/wt"
-  check "a page that keeps failing ($bad) is tried 3 times" test "$(bad_reads)" -eq 3
+  # The terminal step and the worktree step each read the list.
+  check "a page that keeps failing ($bad) is tried 3 times per read" test "$(bad_reads)" -eq 6
 done
+FAKE_ROWS=136 FAKE_BAD=scope round
+check 'a page of one Run only keeps the worktree' test -d "$tmp/wt"
+check 'and is not asked for again' test "$(bad_reads)" -eq 2
 FAKE_ROWS=136 FAKE_BAD=error round
 check 'an Orca error is named' said '(state=retained page=2, try 3 of 3): runtime_busy: database is locked'
 FAKE_ROWS=136 FAKE_BAD=silent round
