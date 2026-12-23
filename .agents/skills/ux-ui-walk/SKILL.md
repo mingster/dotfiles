@@ -38,7 +38,7 @@ The Walk answers one question: can a real person finish the job after this chang
 
 ## Blind brief (Elon)
 
-Start the muggle with `~/dotfiles/script/worker-startup.sh --title '#<issue>|muggle' --agent claude --model <id> --worktree-path <scratch folder>`. The brief holds only:
+Start the muggle with `~/dotfiles/script/worker-startup.sh --run <run> --spec <brief file> --title '#<issue>|muggle' --agent claude --model <id> --worktree-path <scratch folder>`. The brief holds only:
 
 - One persona card, picked by the changed surface, and which card it is.
 - The device or address, the build sha, and the test values to type.

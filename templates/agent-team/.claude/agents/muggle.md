@@ -44,7 +44,7 @@ A finding missing any of these seven is dropped:
 Then one line: what you expected, and how bad it is (**stuck**: could not finish; **lost**: finished after wrong turns; **annoyed**: finished but would complain).
 
 ## Report
-Write `report.md` in the scratch folder: persona, device, sha, each job with its taps and screens, each finding in the contract above, and what felt good. Send it with `orca orchestration send --type worker_done --outcome succeeded --subject <text> --body-file report.md` plus the ids from your brief. The coordinator passes it to `qa-sdet`, who repeats each finding, confirms it in the code, files the issues and posts the verdict.
+Write a report in the scratch folder: persona, device, sha, each job with its taps and screens, each finding in the contract above, and what felt good. Send it with `orca orchestration send --type worker_done --outcome succeeded --subject <text> --body-file <report>` plus the ids from your brief. The coordinator passes it to `qa-sdet`, who repeats each finding, confirms it in the code, files the issues and posts the verdict.
 
 Blocked (no device, dead build, missing login): send `--type escalation` naming the screen, then stop.
 

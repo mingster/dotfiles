@@ -2,7 +2,8 @@
 # #2878: a muggle starts in a plain scratch folder outside any repo. worker-startup.sh registers the folder with Orca,
 # writes the folder's own hook entry (so guard-bash.py also sees Glob, Grep and every other tool), and sends a brief
 # that names no code: no Finish block, no pstack preamble, only the role file. A scratch folder inside a repo, a
-# missing folder, a start without --worktree-path and a start on another host are refused.
+# missing folder, a start without --worktree-path and a start on another host are refused. Two muggles on one issue
+# start side by side (the Audit's pair, one Walk per platform), and a brief with a large pasted diff is still refused.
 # Home and state files stay under $tmp.
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -39,8 +40,12 @@ for a in "$@"; do
 done
 printf '%s\n' "${line[*]}" >>"$ORCA_LOG"
 case "$*" in
-  "orchestration worker-list"*) printf '{"result":{"workers":[]}}'; exit 0 ;;
-  "orchestration task-list"*) printf '{"ok":true,"result":{"tasks":[]}}'; exit 0 ;;
+  "orchestration worker-list"*)
+    [ -z "${LIVE_MUGGLE:-}" ] || { printf '{"ok":true,"result":{"workers":[{"dispatchId":"ctx_first","taskId":"task_first","state":"ready","liveness":"live","terminalState":"active","workspace":"folder_1::%s"}]}}' "$LIVE_MUGGLE"; exit 0; }
+    printf '{"result":{"workers":[]}}'; exit 0 ;;
+  "orchestration task-list"*)
+    [ -z "${LIVE_MUGGLE:-}" ] || { printf '{"ok":true,"result":{"tasks":[{"id":"task_first","status":"dispatched","task_title":"#1|muggle","spec":"Walk the booking screen."}]}}'; exit 0; }
+    printf '{"ok":true,"result":{"tasks":[]}}'; exit 0 ;;
   "repo add"*) printf '{"ok":true,"result":{"repo":{"id":"folder_1","kind":"folder"}}}'; exit "${REPO_ADD_RC:-0}" ;;
   "worktree list"*) printf '{"result":{"worktrees":[]}}'; exit 0 ;;
   "orchestration worker-start"*)
@@ -109,7 +114,16 @@ check "that hook entry allows a device tap" "$(ask Bash '{"command":"orca emulat
 start --agent claude --worktree-path "$tmp/scratch"
 check "a second start in the same folder still works" "$(started)" 1
 
-start --agent antigravity --worktree-path "$tmp/scratch"
+# The Audit runs two muggles on one issue, a Walk one per platform: a live '#1|muggle' must not refuse the next one.
+mkdir -p "$tmp/scratch2"
+LIVE_MUGGLE="$tmp/scratch" start --agent claude --worktree-path "$tmp/scratch2"
+check "a second muggle on the same issue starts beside a live one ($(tail -2 "$tmp/out.log" | tr '\n' ' '))" "$(started)" 1
+check "it starts in its own folder" "$(grep -c "^orchestration worker-start .*--worktree path:$tmp/scratch2" "$tmp/orca.log")" 1
+ln -s "$tmp/scratch2" "$tmp/link"
+start --agent claude --worktree-path "$tmp/link"
+check "a linked scratch path is started by its real path" "$(grep -c "^orchestration worker-start .*--worktree path:$tmp/scratch2" "$tmp/orca.log")" 1
+
+WORKER_STARTUP_AGY_WAIT=0 start --agent antigravity --worktree-path "$tmp/scratch"
 check "another agent still starts" "$(started)" 1
 check "another agent is warned as not held by the hook" "$(grep -c 'not held by the read hook' "$tmp/out.log")" 1
 
@@ -131,6 +145,10 @@ cp "$tmp/brief.md" "$tmp/blind.md"
 cp "$tmp/leaky.md" "$tmp/brief.md"
 start --agent claude --worktree-path "$tmp/scratch"
 refused "a brief that links a PR" 'not blind'
+# Enough matching lines to fill the pipe: the old `grep | head -5` died on the closed pipe and let the brief through.
+awk 'BEGIN { print "Walk the booking screen."; for (i = 1; i <= 20000; i++) printf "@@ -%d,7 +%d,7 @@ function line\n", i, i }' >"$tmp/brief.md"
+start --agent claude --worktree-path "$tmp/scratch"
+refused "a brief with a large pasted diff" 'not blind'
 cp "$tmp/blind.md" "$tmp/brief.md"
 REPO_ADD_RC=1 start --agent claude --worktree-path "$tmp/scratch"
 refused "a folder Orca will not take" 'Orca did not take'

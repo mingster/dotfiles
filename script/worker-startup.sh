@@ -1347,8 +1347,11 @@ muggle_brief_spec() { # <spec_file> <title> -> prints the brief copy's path
 # brief-lint.sh checks a code brief (Refs, Allowed files, Verify). A muggle brief is checked for the opposite: it
 # must stay blind, so a link to the code host, an issue or PR reference line, or a diff is refused.
 muggle_brief_lint() { # <spec_file>: prints the offending lines and returns 1
-  local hits
-  hits=$(grep -n -i -E 'github\.com|gitlab\.com|/pull/[0-9]|^(Refs|Closes|Fixes|Resolves) |^```diff|^diff --git|^@@ ' "$1" | head -5) || return 0
+  local hits rc=0
+  # No pipe: under pipefail a `| head` that closes early kills grep, and a failed pipeline must not read as "blind".
+  # grep exits 1 only when nothing matched; a hit (0) or an unreadable brief (2) both refuse.
+  hits=$(grep -m 5 -n -i -E 'github\.com|gitlab\.com|/pull/[0-9]|^(Refs|Closes|Fixes|Resolves) |^```diff|^diff --git|^@@ ' "$1") || rc=$?
+  [ "$rc" -ne 1 ] || return 0
   printf 'muggle brief is not blind: name the screens and the jobs only, no PR, issue, diff or code link\n%s\n' "$hits"
   return 1
 }
@@ -1550,10 +1553,12 @@ refuse_overlapping_issue() { # <spec_file> <title> <allow_reason> [<run>]
 # (worker-list joined to task-list by taskId) has the same role class and either side's title issue is in the other's set.
 # The role class is builder for every builder role, else the role name. Fails closed: an unreadable task or worker list
 # refuses; a hand start may pass --allow-overlap REASON, a FLEET_WATCH=1 start cannot. --allow-overlap also starts a duplicate.
+# A muggle is never refused here (#2878): the Audit runs two on one issue and a Walk one per platform, each in its own folder.
 refuse_live_duplicate() { # <spec_file> <title> <run> <allow_reason>
   local spec_file=$1 title=$2 run=$3 allow=$4 role kind tasks='' workers='' hit=''
   role=$(role_from_title "$title")
   [ -n "$role" ] || return 0
+  [ "$role" != muggle ] || return 0
   kind=$(role_class "$role") || kind=other
   [ "$kind" = builder ] || kind=$role
   if ! tasks=$("$orca" orchestration task-list --run "$run" --full --json) \
@@ -2567,7 +2572,10 @@ run_mode() {
     # #2501: a non-builder role has no preset pick, so name the missing pair instead of printing usage.
     [ -n "$agent" ] && [ -n "$model" ] \
       || die "$start_role is not a builder: pass --agent and --model (see .orca/presets.json)"
-    [ "$start_role" != muggle ] || muggle_scratch_check "$wt" "$environment"
+    if [ "$start_role" = muggle ]; then
+      muggle_scratch_check "$wt" "$environment"
+      wt=$(cd "$wt" && pwd -P) # the real path, so Orca and the hook entry name one folder (/tmp is a link on macOS)
+    fi
   elif [ -n "$route_override" ]; then
     [ -n "$agent" ] && [ -n "$model" ] || usage_run
   elif { [ -n "$agent" ] && [ -z "$model" ]; } || { [ -z "$agent" ] && [ -n "$model" ]; }; then
