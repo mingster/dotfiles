@@ -21,7 +21,7 @@ Take what the request and repo already answer. Done when both auditors could sta
 
 Dispatch both at once through `~/dotfiles/script/worker-startup.sh`. Each runs on a Strong model, Claude Opus high or Antigravity `gemini-4-neon-high`, never a light model: queue when neither is free. Where team facts name a Sales bot host, hand the `sales-marketing` audit to `bot:sales-agent` there.
 
-Blind means each auditor gets the Phase 1 scope and its own list below, and reports only to you. Post both reports on the issue once both are in. Both audits are read only: zero code edits, no fix PRs.
+Blind means each auditor gets the Phase 1 scope and its own list below, and reports only to you. Say so in each brief, because both roles post to the issue by default. Post both reports on the issue once both are in. Both audits are read only: zero code edits, no fix PRs.
 
 **`ux-uat`** walks the live screens on every platform in scope first, then reads the code:
 
@@ -41,7 +41,7 @@ Done when both reports cover every item for every platform in scope. Send an inc
 
 1. Have every claimed bug and every deferred step checked against the code. Drop what the code disproves. A step the backend requires is deferrable only with the change that makes it optional.
 2. Where the reports conflict, pick one side and give the reason, or make it a decision for the owner.
-3. Run `~/dotfiles/script/owner-decisions.sh <owner/repo> <issue>` and apply any answer it prints.
+3. Run `~/dotfiles/script/owner-decisions.sh <owner/repo> <issue>` and apply any answer it prints. Exit 2 means the check failed: fix that before you ask.
 4. Send the owner ONE concise brief in Traditional Chinese (Taiwan), in everyday words:
    - Parity gaps between platforms.
    - Real bugs, confirmed in code.
