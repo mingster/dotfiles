@@ -414,7 +414,8 @@ host=\$1
 shift
 echo "\$host" >>"$bi/ssh.log"
 [ -d "$bi/\$host" ] || exit 255
-cd "$bi/\$host" && HOME="$bi/\$host" exec sh -c "\$*"
+# A non-login ssh has a bare PATH, so on a Mac the far end is the system openrsync, not the Homebrew rsync.
+cd "$bi/\$host" && HOME="$bi/\$host" PATH=/usr/bin:/bin:/usr/sbin:/sbin exec sh -c "\$*"
 EOS
 chmod +x "$bi_bin/hostname" "$bi_bin/ssh"
 
