@@ -1,0 +1,1 @@
+fleet: `script/sync-fileserver.sh` syncs Tier 3 entries with `"bidirectional": true` both ways from the source host or any target host (newer wins, nothing deleted, no secret named files), for the central bot folders `fileServer/support/` and `fileServer/sales/`. A manifest path that starts with `~/` now resolves to the home folder instead of failing as missing (#2936).
