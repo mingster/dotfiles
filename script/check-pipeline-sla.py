@@ -6,7 +6,7 @@ repos (via repo_roots in fleet-watch config) and enforces four hard SLOs:
   1. PR cycle time (size:S > 25m, size:M > 45m without progress)
   2. Cold review duration and duplicate same-family review detection
   3. Body-gate bounce rate (target 0%) and parked rework count (target 0)
-  4. Backlog supply floor (unassigned ready-for-agent < 10 when merged tickets.md exist)
+  4. Backlog supply floor (unassigned ready-for-agent < 6 when merged tickets.md exist)
 
 Supports --check (human + JSON report, exit non-zero on breach), --weekly
 (7-day rolling median report), and --file-regressions (idempotently files a
@@ -1122,7 +1122,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-file", default="", help="Fleet-watch state JSON path for parked rework.")
     parser.add_argument("--sla-state-file", default="", help="Local streak state JSON for --file-regressions.")
     parser.add_argument("--issue-repo", default=DEFAULT_ISSUE_REPO, help="Target repo for regression issues.")
-    parser.add_argument("--floor", type=int, default=None, help="Backlog supply floor (default work_order.backlog_floor, else 10).")
+    parser.add_argument("--floor", type=int, default=None, help="Backlog supply floor (default work_order.backlog_floor, else 6).")
     parser.add_argument("--size-s-minutes", type=float, default=DEFAULT_SIZE_S_MINUTES)
     parser.add_argument("--size-m-minutes", type=float, default=DEFAULT_SIZE_M_MINUTES)
     parser.add_argument("--review-sla-minutes", type=float, default=DEFAULT_REVIEW_SLA_MINUTES)
