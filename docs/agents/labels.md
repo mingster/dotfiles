@@ -34,13 +34,13 @@ An open issue without a hold label carries `needs-triage` or `ready-for-agent`, 
 | `needs-redesign` | A PR failed Verdict or Review twice with a repeated defect or a design flaw, or failed three times. | Automation only. `script/fleet-watch.py` adds it to the PR when the second rework round is spent and the head is still red. `script/pr-review.sh` adds it when it posts a `Review: FAIL` that is the third FAIL on the PR, or the second with a class other than `mechanical` (#2559). A second FAIL with `Class: mechanical` gets no label and one more patch on the same PR (`Third patch allowed`). Every Review or Verdict FAIL by the reviewer login counts, edited ones included. Once the label is on, a `Redesign due:` line was posted, or the PR has three FAIL comments, `pr-review.sh` refuses every later review on the PR: it posts nothing, runs no reviewer and exits 3. | The coordinator closes the PR with the lesson and dispatches a redesign. fleet-watch skips a PR that carries it. |
 | `needs-elon` | An automation cap was reached. | Read by `script/fleet-watch.py` (the name comes from `worker_stall.needs_elon_label` in `script/fleet-watch.config.example.json`) and skipped for rework. No script adds it today (the "failed twice" issue was retired, see `docs/agents/fleet-watch-design.md`), so a person or a role applies it. | The coordinator decides and removes it. |
 
-An issue body whose `## Allowed files` names a Store Admin path (`web/src/app/storeAdmin/` or `web/src/actions/storeAdmin/`) also fails `script/brief-lint.sh --issue-body`, with any labels, until it has one of these lines (#2716):
+An issue body whose `## Allowed files` names a page or server action of an admin app that also ships on mobile (the path pattern is in `script/brief-lint.sh`, Mobile parity) also fails `script/brief-lint.sh --issue-body`, with any labels, until it has one of these lines (#2716):
 
 - `Mobile parity: paired #1234` (the iOS and Android work is in that issue)
 - `Mobile parity: deferred #1234` (the mobile work comes later, in that issue)
 - `Mobile parity: web-only (reason)` (the reason cannot be empty)
 
-Test files (under `__tests__/`, or ending in `.test.ts` or `.test.tsx`) do not count as Store Admin paths. Other pages, such as `/s/`, `/shop/`, `/liff/` and `sysAdmin/`, need no line.
+Test files (under `__tests__/`, or ending in `.test.ts` or `.test.tsx`) do not count as admin paths. Other pages need no line.
 
 `script/team-audit.sh` (the `labels` check) reports any open `ready-for-agent` issue that also carries `blocked`, `owner`, `deferred`, `tracking`, `needs-triage`, `needs-elon` or `needs-redesign`. The remedy is to remove `ready-for-agent` until the conflicting label is cleared.
 
