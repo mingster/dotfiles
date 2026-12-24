@@ -23,6 +23,7 @@ Do the steps in this order on a new Mac. Each one needs the one before it.
 | Android SDK and AVD (Android hosts only) | `bash ~/dotfiles/script/setup-android-sdk.sh` (plus `--create-avd <name>`, `--check`) | None (CLI only, no Android Studio) |
 | Fleet automations (Orca schedules or Linux systemd timer) | `bash script/install-fleet-automations.sh --install` | Verify with `--status` after Orca is signed in |
 | Read only host readiness check | `bash script/check-fleet-host.sh` (optional `--probe-tcp <host>:<port>`) | Fix any `FAIL` item reported |
+| Read only health check of every fleet host (JSON and Markdown reports) | `bash script/fleet-health-check.sh` (run on the coordinator, `--help` lists the options) | Fix any P0 or P1 alert reported |
 | macOS TCC permissions (Local Network, Full Disk Access, Developer Tools, Accessibility, Screen Recording) | None (no CLI on macOS) | Toggle in System Settings |
 | Sharing (Remote Login, Screen Sharing, File Sharing) | `mac/install_mac_server.sh` turns all three on (`systemsetup -f` and `launchctl`) and prints a System Settings hint for any macOS refuses | Remote Login full disk access flag, plus any service the script could not turn on |
 | FileVault, auto login, Lock Screen, Software Update UI | Defaults written by `mac/install_mac_server.sh` | Verify in System Settings for headless hosts |
