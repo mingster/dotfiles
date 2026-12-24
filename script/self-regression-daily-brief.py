@@ -54,6 +54,27 @@ FILED_TITLE_RE = re.compile(r"^(?:team-audit(?: escalate)?|pipeline-sla):", re.I
 SCOPE_RE = re.compile(r"\b(?:audit(?![-_ ]?(?:logs?|trail)\b)|guards?|ratchets?|sla|slo|self-regression)\b", re.I)
 PHRASE_RE = re.compile(r"\b(?:self-regression|team-audit|ratchets?|(?:regression|perf) guards?)\b", re.I)
 
+# Standing full-capacity target (owner 2026-12-25, #2938).
+CAPACITY_TARGET = ("11 to 13 concurrent workers whenever ready work allows: 2 to 3 builders per remote host, "
+                   "2 warm cross-family verifiers on the coordinator, and one release or walk lane.")
+READY_FLOOR = 6
+READY_LABEL = "ready-for-agent"
+# Audit findings and warnings that hold the fleet under capacity, each with the fix to dispatch.
+BOTTLENECKS = (
+    (re.compile(r"pr_cycle_time", re.I), "pr_cycle_time",
+     "find the slowest PR stage and dispatch a fix for it (rebase, split the PR, or speed up the stuck check)"),
+    (re.compile(r"body_gate|parked", re.I), "body_gate_and_parked",
+     "fix PR bodies that fail check-pr-body.sh and restart parked rework"),
+    (re.compile(r"backlog_floor", re.I), "backlog_floor",
+     f"architect-pm grooms and briefs approved issues until {READY_LABEL} is {READY_FLOOR} or more"),
+    (re.compile(r"single_test_file_outlier", re.I), "single_test_file_outlier",
+     "split the slow test file so one shard stops gating every PR"),
+    (re.compile(r"pr[-_ ]review.*time[ -]?out|time[ -]?out.*pr[-_ ]review|cold_review", re.I), "pr_review_slow",
+     "check the pr-review.sh budget and the reviewer provider, then rerun the cold review"),
+    (re.compile(r"\bdisk\b|LOW_DISK|headroom", re.I), "disk_headroom",
+     "run fleet-disk-audit and free space on the named host before it refuses workers"),
+)
+
 
 @dataclass
 class Audit:
@@ -73,6 +94,9 @@ class GitHub:
     backlog: list = field(default_factory=list)
     read: int = 0
     notes: list = field(default_factory=list)
+    ready: int = 0  # open ready-for-agent issues in the repos read
+    conflicts: list = field(default_factory=list)  # open PRs GitHub marks CONFLICTING
+    conflicts_read: int = 0
 
 
 def parse_audit(text, exit_code):
@@ -173,6 +197,15 @@ def read_github(repos, now):
             result.notes.append(f"gh: {repo} was not read ({exc}).")
             continue
         result.read += 1
+        result.ready += sum(1 for row in opened if READY_LABEL in {label.get("name") for label in row.get("labels") or []})
+        try:
+            prs = gh_list(["pr", "list", "--repo", repo, "--state", "open", "--json",
+                           "number,title,url,headRefName,mergeable"], deadline)
+        except RuntimeError as exc:
+            result.notes.append(f"gh: open PRs in {repo} were not read for conflicts ({exc}).")
+        else:
+            result.conflicts_read += 1
+            result.conflicts += [{**row, "repo": repo} for row in prs if row.get("mergeable") == "CONFLICTING"]
         if LIST_LIMIT in (len(opened), len(closed), len(merged)):
             result.notes.append(f"gh: {repo} hit the {LIST_LIMIT} row limit, so its counts may be low.")
         for row in opened + closed:
@@ -225,6 +258,41 @@ def filed_count(filed, github, repos):
     return f"at least {len(filed)}" if filed and github.read == 0 else github_count(filed, github, repos)
 
 
+def bottlenecks(audit, github):
+    """(name, evidence, remedy) for each bottleneck seen today, in BOTTLENECKS order."""
+    texts = [f"{check}: {detail}" for check, _, detail in audit.findings] + audit.warnings
+    found = []
+    for pattern, name, remedy in BOTTLENECKS:
+        hits = [text for text in texts if pattern.search(text)]
+        if hits:
+            found.append((name, "; ".join(hits)[:300], remedy))
+    if github.read and github.ready < READY_FLOOR and not any(name == "backlog_floor" for name, _, _ in found):
+        remedy = next(remedy for _, name, remedy in BOTTLENECKS if name == "backlog_floor")
+        found.append(("backlog_floor", f"{github.ready} open {READY_LABEL} issues, floor {READY_FLOOR}", remedy))
+    for row in github.conflicts:
+        found.append(("conflicting_pr", f"{link(row)} on `{row.get('headRefName') or '?'}`",
+                      "tell its builder to merge origin/main now; CI does not run on a conflicting PR"))
+    return found
+
+
+def capacity_lines(audit, github, repos):
+    out = [f"Target: {CAPACITY_TARGET} Ready work floor: {READY_LABEL} at {READY_FLOOR} or more.", ""]
+    if github.read == 0:
+        out.append("Ready work: unknown, gh could not be read.")
+    else:
+        prefix = "" if github.read == len(repos) else "at least "
+        state = "meets" if github.ready >= READY_FLOOR else "is under"
+        out.append(f"Ready work: {prefix}{github.ready} open {READY_LABEL} issues, which {state} the floor.")
+    if github.conflicts_read == 0:
+        out.append("Conflicting PRs: unknown, open PRs could not be read.")
+    found = bottlenecks(audit, github)
+    out += ["", f"Bottlenecks: {len(found)}", ""]
+    out += bullets([f"`{name}` {evidence}. Fix: {remedy}." for name, evidence, remedy in found],
+                   "None seen." if audit.finished else "None seen, but the audit did not finish.")
+    out += ["", "The coordinator dispatches a fix for each bottleneck above every cycle (team.md, Fleet capacity)."]
+    return out
+
+
 def render(audit, github, repos, notes, delivery, now):
     filed = filed_lines(audit, github)
     unread = "Unknown, gh could not be read." if github.read == 0 else None
@@ -254,6 +322,7 @@ def render(audit, github, repos, notes, delivery, now):
 
     out += [f"## Open self-regression backlog: {github_count(github.backlog, github, repos)}", ""]
     out += bullets([f"{priority(row)}: {link(row)}" for row in github.backlog[:TOP_BACKLOG]], unread or "None.")
+    out += ["", "## Fleet capacity and bottlenecks", "", *capacity_lines(audit, github, repos)]
     out += ["", f"Coordinator notice: {delivery}", ""]
     return "\n".join(out)
 
@@ -268,6 +337,7 @@ def notice(audit, github, repos, notes, path):
         f"PRs merged: {github_count(github.merged, github, repos)}.",
         f"Suppressed: {held}.",
         f"Open backlog: {github_count(github.backlog, github, repos)}.",
+        f"Fleet bottlenecks: {len(bottlenecks(audit, github))}.",
     ]
     if notes:
         lines.append(f"Degraded: {len(notes)} notes, see the brief.")

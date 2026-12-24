@@ -23,7 +23,7 @@ import json, os, sys
 args = sys.argv[1:]
 repo = args[args.index("--repo") + 1]
 data = json.load(open(os.environ["FAKE_GH_DATA"]))
-if repo in data.get("fail", []):
+if repo in data.get("fail", []) or repo in data.get("fail " + args[0] + " " + args[args.index("--state") + 1], []):
     sys.exit("HTTP 401: Bad credentials")
 print(json.dumps(data.get(repo, {{}}).get(args[0] + " " + args[args.index("--state") + 1], [])))
 """
@@ -238,6 +238,49 @@ class DailyBriefTest(unittest.TestCase):
                 self.assertIn("## Findings today: 0 findings, audit incomplete\n", text)
                 self.assertIn("this is not a clean result", text)
                 self.assertIn(f"did not finish (exit {code})", self.section(text, "Degraded mode"))
+
+    def test_capacity_section_states_the_target_and_ready_work(self):
+        ready = [{**issue(40 + n, f"feat: unit {n}"), "labels": [{"name": "ready-for-agent"}]} for n in range(6)]
+        self.github({"mingster/dotfiles": {"issue open": ready}})
+        cap = self.section(self.brief(CLEAN), "Fleet capacity and bottlenecks")
+        self.assertIn("11 to 13 concurrent workers", cap)
+        self.assertIn("2 warm cross-family verifiers", cap)
+        self.assertIn("Ready work: 6 open ready-for-agent issues, which meets the floor.", cap)
+        self.assertIn("Bottlenecks: 0\n\nNone seen.", cap)
+        self.assertIn("dispatches a fix for each bottleneck", cap)
+
+    def test_bottlenecks_carry_evidence_and_a_fix(self):
+        audit = BUSY.replace("WARN labels: skipped", "WARN fleet-disk: LOW_DISK hostA 4 GB free\n"
+                             "FINDING pipeline-sla: pr_cycle_time breach (P1): p50 3h") + "FINDING pr-review: timeout after 600s\n"
+        self.github({"example-org/app": {"pr open": [
+            {"number": 41, "title": "feat: x", "url": "https://example.test/pull/41", "headRefName": "dev/41",
+             "mergeable": "CONFLICTING"},
+            {"number": 42, "title": "feat: y", "url": "https://example.test/pull/42", "headRefName": "dev/42",
+             "mergeable": "MERGEABLE"}]}})
+        text = self.brief(audit)
+        cap = self.section(text, "Fleet capacity and bottlenecks")
+        names = [line.split("`")[1] for line in cap.splitlines() if line.startswith("- `")]
+        self.assertEqual(names, ["pr_cycle_time", "single_test_file_outlier", "pr_review_slow", "disk_headroom",
+                                 "backlog_floor", "conflicting_pr"])
+        self.assertIn("[example-org/app#41](https://example.test/pull/41) feat: x on `dev/41`", cap)
+        self.assertNotIn("#42", cap)
+        self.assertIn("Fix: tell its builder to merge origin/main", cap)
+        self.assertIn("0 open ready-for-agent issues, floor 6", cap)
+        self.assertIn("Fleet bottlenecks: 6.", self.call.read_text())
+
+    def test_capacity_section_degrades_when_gh_fails(self):
+        self.github({"fail": ["mingster/dotfiles", "example-org/app"]})
+        cap = self.section(self.brief("", audit_exit=1), "Fleet capacity and bottlenecks")
+        self.assertIn("Ready work: unknown, gh could not be read.", cap)
+        self.assertIn("Conflicting PRs: unknown", cap)
+        self.assertIn("None seen, but the audit did not finish.", cap)
+        self.assertEqual(self.stdout, f"brief={self.latest} notice=sent")
+
+    def test_open_pr_failure_is_a_note_and_keeps_the_repo_counts(self):
+        self.github({"fail pr open": ["mingster/dotfiles"], "mingster/dotfiles": {"issue open": [issue(1, "team-audit: a")]}})
+        text = self.brief(CLEAN)
+        self.assertIn("open PRs in mingster/dotfiles were not read for conflicts", self.section(text, "Degraded mode"))
+        self.assertIn("## Open self-regression backlog: 1\n", text)
 
     def test_unwritable_state_folder_exits_zero_and_sends_nothing(self):
         self.state.parent.mkdir(parents=True)

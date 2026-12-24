@@ -28,6 +28,15 @@ print(json.dumps({"ok": True, "result": {"terminal": {"tail": open(sys.argv[1]).
 esac
 FAKE
 chmod +x "$tmp/bin/orca"
+# Fake gh: prints prs.json (default no PRs), fails with FAKE_GH_FAIL, hangs with FAKE_GH_SLEEP.
+cat > "$tmp/bin/gh" <<'FAKE'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE_DIR/gh.log"
+[ -z "${FAKE_GH_FAIL:-}" ] || { echo "HTTP 401" >&2; exit 1; }
+[ -z "${FAKE_GH_SLEEP:-}" ] || sleep "$FAKE_GH_SLEEP"
+if [ -f "$FAKE_DIR/prs.json" ]; then cat "$FAKE_DIR/prs.json"; else echo '[]'; fi
+FAKE
+chmod +x "$tmp/bin/gh"
 export PATH="$tmp/bin:$PATH" FAKE_DIR="$tmp"
 
 pass=0; fail=0
@@ -232,6 +241,36 @@ check "flat rows: live worker is watched" 0 'ctx_flat term_flat OK'
 out=$(cd "$tmp" && timeout 60 "$here/worker-watch.sh" run_x 2>&1)
 if ! printf '%s' "$out" | grep -q ctx_done; then pass=$((pass+1)); echo "ok   flat rows: succeeded worker is skipped"
 else fail=$((fail+1)); echo "FAIL flat rows: succeeded worker is skipped"; echo "$out"; fi
+
+# CONFLICTING PR watch
+workers ctx_a:term_a:in_progress
+printf 'Working\n' > "$tmp/term_a.txt"
+cat > "$tmp/prs.json" <<'EOF'
+[{"number":41,"headRefName":"mingster/issue-41","mergeable":"CONFLICTING","url":"https://github.com/o/r/pull/41"},
+ {"number":42,"headRefName":"mingster/issue-42","mergeable":"MERGEABLE","url":"https://github.com/o/r/pull/42"},
+ {"number":43,"headRefName":"mingster/issue-43","mergeable":"UNKNOWN","url":"https://github.com/o/r/pull/43"}]
+EOF
+check "conflicting PR flagged with repo and branch" 4 'CONFLICTING_PR o/r#41 mingster/issue-41'
+out=$("$here/worker-watch.sh" run_x 2>&1)
+if echo "$out" | grep -q 'ctx_a term_a OK' && ! echo "$out" | grep -qE '#4[23]'; then
+  pass=$((pass+1)); echo "ok   mergeable and unknown PRs not flagged, workers still listed"
+else fail=$((fail+1)); echo "FAIL mergeable and unknown PRs"; echo "$out"; fi
+: > "$tmp/gh.log"
+WORKER_WATCH_PR_REPOS="o/r x/y" "$here/worker-watch.sh" run_x >/dev/null 2>&1
+if grep -q -- '--repo o/r' "$tmp/gh.log" && grep -q -- '--repo x/y' "$tmp/gh.log"; then
+  pass=$((pass+1)); echo "ok   configured repos each read"
+else fail=$((fail+1)); echo "FAIL configured repos"; cat "$tmp/gh.log"; fi
+: > "$tmp/gh.log"
+WORKER_WATCH_SKIP_PR_CONFLICTS=1 check "skip flag: no gh call, workers OK" 0 'ctx_a term_a OK'
+if [ ! -s "$tmp/gh.log" ]; then pass=$((pass+1)); echo "ok   skip flag never calls gh"
+else fail=$((fail+1)); echo "FAIL skip flag called gh"; fi
+FAKE_GH_FAIL=1 check "gh failure degrades to a note, exit 0" 0 'PR conflict check skipped'
+FAKE_GH_SLEEP=5 WORKER_WATCH_GH_TIMEOUT=1 check "gh timeout degrades to a note, exit 0" 0 'PR conflict check skipped'
+echo 'not json' > "$tmp/prs.json"
+check "unreadable gh output degrades, exit 0" 0 'unreadable gh output'
+rm -f "$tmp/prs.json"
+printf 'Working\nopus | ctx: 85%%\n' > "$tmp/term_a.txt"
+FAKE_GH_FAIL=1 check "gh failure keeps a real worker finding" 4 'ctx_a term_a LOW_CONTEXT'
 
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

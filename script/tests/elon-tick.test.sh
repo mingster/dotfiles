@@ -184,6 +184,9 @@ expect 'M6 no waiter' '[M6] no inbox waiter for run_t'
 reset; printf '#!/usr/bin/env bash\necho "ctx_a term_a IDLE > "\nexit 4\n' > "$FX/ww.sh"
 expect 'W2 idle worker' '[W2] worker ctx_a is IDLE'
 
+reset; printf '#!/usr/bin/env bash\necho "ctx_a term_a OK"\necho "CONFLICTING_PR o/r#41 mingster/issue-41"\nexit 4\n' > "$FX/ww.sh"
+expect 'W2 conflicting PR' '[W2] PR o/r#41 (mingster/issue-41) has merge conflicts; tell its builder to merge origin/main now'
+
 reset; heavy_state "$now" '{}' '[]' "{\"msg_1\":{\"at\":$((now - 3600)),\"dispatch\":\"ctx_a\",\"answered\":false}}"
 expect 'W5 unanswered ask' '[W5] unanswered ask msg_1 from ctx_a for 60 minutes'
 

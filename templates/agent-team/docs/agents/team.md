@@ -39,6 +39,15 @@ Issues and PRs are the record.
 
 Production deploys and owner-only paths (Role changes) need explicit owner approval, except Gated actions' test data case.
 
+## Fleet capacity
+
+Owner directive (2026-12-25, #2938): run the fleet at full capacity at all times when enough ready work exists, and keep looking for what holds it back.
+
+- **Full-capacity goal:** 11 to 13 concurrent workers whenever ready work allows: 2 to 3 builders per remote host, 2 warm cross-family verifiers on the coordinator host, and one release or walk lane. Keep `ready-for-agent` at 6 or more so a free seat always has approved work. The goal never lifts host load limits, the `work_order` start rules (Rule table) or Work rules 1 and 4.
+- **Continuous bottleneck review:** the daily self-regression brief (`script/self-regression-daily-brief.py`) has a `Fleet capacity and bottlenecks` section. It lists each bottleneck the audit or the open PR scan found (such as `pr_cycle_time`, `body_gate_and_parked`, `backlog_floor`, `single_test_file_outlier`, a slow or timed out cold review, low disk, or a `CONFLICTING` PR) with its fix. The coordinator dispatches a fix for each one every cycle, so the same bottleneck does not return the next day.
+- **Conflicting PRs:** GitHub runs no CI on a PR that no longer merges. A builder waits for its checks with `~/dotfiles/script/wait-pr-checks.sh <pr>`, which exits 3 in seconds with `CONFLICTING: merge origin/main first` instead of waiting on checks that never start. As a safety net `worker-watch.sh` prints `CONFLICTING_PR <repo>#<pr> <branch>`, and the coordinator tells that builder to merge `origin/main` at once.
+- **Conflict-free by design:** parallel builders must not collide on one file. Never add a shared append only index file or a global sequential counter; use one immutable file per issue instead, such as `changelog.d/<issue>-<slug>.md` or `ux-<issue>-<slug>.spec.ts`. Self-regression fixes the root cause of a recurring conflict or bottleneck (the shared file, the slow step) rather than adding another watch loop workaround.
+
 ## Communication chain
 
 The issue is the shared board; no role depends on another host's files or terminals.

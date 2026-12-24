@@ -671,8 +671,10 @@ def check_watch(snap):
     if isinstance(snap['watch'], Unreadable):
         return not_checked('W2', snap['watch'])
     out = []
-    for d, _, v in snap['watch']:
-        if v.startswith('UNKNOWN_COVERAGE'):
+    for d, h, v in snap['watch']:
+        if d == 'CONFLICTING_PR':  # worker-watch.sh: CONFLICTING_PR <repo>#<pr> <branch> (#2938)
+            out.append('[W2] PR %s (%s) has merge conflicts; tell its builder to merge origin/main now' % (h, v[:120]))
+        elif v.startswith('UNKNOWN_COVERAGE'):
             out += not_checked('W2', 'worker %s screen unreadable' % d)
         elif not v.startswith('OK'):
             out.append('[W2] worker %s is %s; act on it per pstack Orchestrate' % (d, v[:160]))
