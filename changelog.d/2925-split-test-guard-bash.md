@@ -1,0 +1,1 @@
+tests: `test_guard_bash.py` is split into three files (`test_guard_bash.py`, `test_guard_bash_git.py`, `test_guard_bash_paths.py`) so each runs well under 90s in CI. The same 347 tests run and `guard-bash.py` is unchanged (#2925).
