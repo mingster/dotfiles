@@ -6,7 +6,7 @@ repos (via repo_roots in fleet-watch config) and enforces four hard SLOs:
   1. PR cycle time (size:S > 25m, size:M > 45m without progress)
   2. Cold review duration and duplicate same-family review detection
   3. Body-gate bounce rate (target 0%) and parked rework count (target 0)
-  4. Backlog supply floor (unassigned ready-for-agent < 12 when merged tickets.md exist)
+  4. Backlog supply floor (unassigned ready-for-agent < 6 when merged tickets.md exist)
 
 Supports --check (human + JSON report, exit non-zero on breach), --weekly
 (7-day rolling median report), and --file-regressions (idempotently files a
@@ -59,7 +59,7 @@ DEFAULT_ISSUE_REPO = "mingster/dotfiles"
 DEFAULT_SIZE_S_MINUTES = 25.0
 DEFAULT_SIZE_M_MINUTES = 45.0
 DEFAULT_REVIEW_SLA_MINUTES = 10.0
-DEFAULT_FLOOR = 12
+DEFAULT_FLOOR = 6
 DEFAULT_REPEAT_THRESHOLD = 2
 GH_LIMIT = 200
 
@@ -1075,7 +1075,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-file", default="", help="Fleet-watch state JSON path for parked rework.")
     parser.add_argument("--sla-state-file", default="", help="Local streak state JSON for --file-regressions.")
     parser.add_argument("--issue-repo", default=DEFAULT_ISSUE_REPO, help="Target repo for regression issues.")
-    parser.add_argument("--floor", type=int, default=DEFAULT_FLOOR, help="Backlog supply floor (default 12).")
+    parser.add_argument("--floor", type=int, default=None, help="Backlog supply floor (default work_order.backlog_floor, else 6).")
     parser.add_argument("--size-s-minutes", type=float, default=DEFAULT_SIZE_S_MINUTES)
     parser.add_argument("--size-m-minutes", type=float, default=DEFAULT_SIZE_M_MINUTES)
     parser.add_argument("--review-sla-minutes", type=float, default=DEFAULT_REVIEW_SLA_MINUTES)
@@ -1094,12 +1094,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"check-pipeline-sla: invalid --now timestamp: {args.now}", file=sys.stderr)
         return 2
 
-    resolved_floor = args.floor
+    resolved_floor = DEFAULT_FLOOR if args.floor is None else args.floor
     try:
         if args.snapshot:
             snapshot = load_json_object(args.snapshot, required=True)
             snap_backlog = snapshot.get("backlog") if isinstance(snapshot.get("backlog"), dict) else {}
-            if args.floor == DEFAULT_FLOOR and isinstance(snap_backlog.get("floor"), int) and not isinstance(snap_backlog.get("floor"), bool):
+            if args.floor is None and isinstance(snap_backlog.get("floor"), int) and not isinstance(snap_backlog.get("floor"), bool):
                 resolved_floor = snap_backlog["floor"]
         else:
             if (args.repo or args.root) and not args.config:
@@ -1112,8 +1112,9 @@ def main(argv: list[str] | None = None) -> int:
                 print("check-pipeline-sla: no repos discovered from config or --repo/--root", file=sys.stderr)
                 return 2
             work_order = cfg.get("work_order") if isinstance(cfg.get("work_order"), dict) else {}
-            if args.floor == DEFAULT_FLOOR and isinstance(work_order.get("min_active"), int) and not isinstance(work_order.get("min_active"), bool):
-                resolved_floor = work_order["min_active"]
+            cfg_floor = work_order.get("backlog_floor")
+            if args.floor is None and isinstance(cfg_floor, int) and not isinstance(cfg_floor, bool) and cfg_floor >= 0:
+                resolved_floor = cfg_floor
             state_file = args.state_file or default_fleet_state_path()
             snapshot = collect_snapshot(repos, roots, floor=resolved_floor, state_file=state_file, now=now)
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:

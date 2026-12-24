@@ -115,7 +115,7 @@ printf '# Ticket\n' > "$P/docs/intent/sample/tickets.md"
 ( cd "$P" && git add -A && git -c user.name=t -c user.email=t@t commit -qm "add tickets" && git update-ref refs/remotes/origin/main HEAD )
 cat > "$tmp/fw-backlog.json" <<JSON
 {
-  "work_order": {"min_active": 20},
+  "work_order": {"backlog_floor": 20},
   "repo_roots": {"acme/project-alpha": "$P"},
   "pr_watch": {"repos": ["acme/pr-only"]},
   "issue_scan": {"repos": ["acme/issue-only"]}
