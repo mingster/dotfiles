@@ -1,0 +1,1 @@
+Worker placement starts no more heavy weight jobs on a host than its heavy gate has slots (`~/.config/heavy-gate/slots.conf`). A full host is refused with `heavy_slots(<running>/<slots>)`, the pick tries the next one, and `--force-host` lifts it. The new read only `heavy-gate.py slots` prints the number (#2941).
