@@ -1,0 +1,1 @@
+- fleet-watch: ready issues start with dotfiles first, then the project repos in their configured order, and inside a project repo Web goes before iOS and iOS before Android at the same P label. Red main, red gate and P0 or bug still go first in any repo. The coordinator guide records this order and a status report that covers today only, 00:00 to 24:00 local time (#2915).

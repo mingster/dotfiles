@@ -270,6 +270,23 @@ reset; m8
 expect 'M8 hand started ready issue' '[M8] ctx_h runs ready issue o/proj#44, which fleet-watch did not start'
 [[ $out == *'[M8] next by the fleet-watch queue key: o/proj#46;'* ]] || fail 'M8 prints the next issue by the queue key'
 
+# The next issue follows the configured repo order, then Web before Android, as fleet-watch does (#2915).
+# o/dot #60 is P1 and older, but o/proj is configured first. With the repos swapped, #60 comes first.
+m8_order() {
+  m8
+  printf '[{"number":40,"title":"bug","body":"","labels":[]},
+    {"number":44,"title":"a","body":"## Acceptance\\n- [ ] done","labels":[{"name":"status:進行中"}]},
+    {"number":45,"title":"feat(android): b","body":"## Acceptance\\n- [ ] done","labels":[{"name":"ready-for-agent"},{"name":"P2"}],"createdAt":"2026-11-02T00:00:00Z"},
+    {"number":46,"title":"feat(web): c","body":"## Acceptance\\n- [ ] done","labels":[{"name":"ready-for-agent"},{"name":"P2"}],"createdAt":"2026-11-03T00:00:00Z"}]' \
+    > "$FX/gh-issue-o_proj.json"
+  printf '[{"number":60,"title":"d","body":"## Acceptance\\n- [ ] done","labels":[{"name":"ready-for-agent"},{"name":"P1"}],"createdAt":"2026-11-01T00:00:00Z"}]' \
+    > "$FX/gh-issue-o_dot.json"
+}
+reset; m8_order
+expect 'M8 next issue in configured repo and platform order' '[M8] next by the fleet-watch queue key: o/proj#46;'
+reset; m8_order; sed -i.bak 's#"o/proj","o/dot"#"o/dot","o/proj"#' "$FX/config.json"
+expect 'M8 next issue with the repos swapped' '[M8] next by the fleet-watch queue key: o/dot#60;'
+
 reset; m8; printf '{"open_asks":{},"heavy_jobs":{"at":%d,"hosts":{},"unread":[]},"own_dispatches":{"ctx_h":{"kind":"issue"}}}' "$now" > "$FX/home/.local/state/agent-team/fleet-watch.state.json"
 tick; [[ $out == "OK nothing to do" ]] || fail 'M8 a worker fleet-watch started is not flagged'
 tests=$((tests + 1))
