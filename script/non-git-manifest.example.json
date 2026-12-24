@@ -55,9 +55,9 @@
     },
     {
       "tier": 3,
-      "label": "fileserver-sales-assets",
-      "path": "~/projects/example.app/fileServer/sales",
-      "source_host": "coordinator-host",
+      "label": "fileserver-support-assets",
+      "path": "~/projects/example.app/fileServer/support",
+      "source_host": "bot-host",
       "targets": [
         "fleet-host-1",
         "fleet-host-2"
@@ -67,7 +67,25 @@
         ".DS_Store",
         "secrets/"
       ],
-      "sync_mode": "rsync"
+      "sync_mode": "rsync",
+      "bidirectional": true
+    },
+    {
+      "tier": 3,
+      "label": "fileserver-sales-assets",
+      "path": "~/projects/example.app/fileServer/sales",
+      "source_host": "bot-host",
+      "targets": [
+        "fleet-host-1",
+        "fleet-host-2"
+      ],
+      "mode": "0755",
+      "exclude": [
+        ".DS_Store",
+        "secrets/"
+      ],
+      "sync_mode": "rsync",
+      "bidirectional": true
     },
     {
       "tier": 3,
