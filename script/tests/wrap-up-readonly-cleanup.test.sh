@@ -67,7 +67,7 @@ readonly_tree() { # <folder>: a store clone, folders 0555 and files 0444
   for i in 1 2 3; do mkdir -p "$1/pkg$i/lib"; echo x > "$1/pkg$i/lib/index.js"; chmod 0444 "$1/pkg$i/lib/index.js"; done
   chmod -R a-w "$1"
 }
-run_wrap() { rc=0; bash "$wrap_up" --repo "$d/repo" --apply "$@" > "$d/out" 2>&1 || rc=$?; }
+run_wrap() { rc=0; bash "$wrap_up" --repo "$d/repo" --apply > "$d/out" 2>&1 || rc=$?; }
 
 # --- Removal ---
 for kind in plain strict prune; do
