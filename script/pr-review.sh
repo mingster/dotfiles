@@ -1218,9 +1218,9 @@ kill_tree() { # $1 pid, $2 signal
 run_reviewer_walled() {
   local limit=$REVIEW_RUN_LIMIT outf pid started rc=0
   outf=$(mktemp)
+  started=$(now_s)
   review_run_invoke >"$outf" &
   pid=$!
-  started=$(now_s)
   while kill -0 "$pid" 2>/dev/null; do
     if [ $(($(now_s) - started)) -ge "$limit" ]; then
       kill_tree "$pid" TERM
