@@ -1,0 +1,1 @@
+`worker-startup.sh --on <host>` (also `--local-only` and `--force-host`) now records the same placement claim an auto placed start does, so later starts count it toward `heavy_slots(<running>/<slots>)`. A start that ends without a worker drops its claim, whichever way the host was chosen (#2945).

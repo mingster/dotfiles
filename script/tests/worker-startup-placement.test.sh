@@ -156,7 +156,7 @@ env -u BASH_ENV \
 ec_explicit=$?
 set -e
 [ "$ec_explicit" = 0 ] && ok || bad "explicit --on run exits 0 despite all-over load sensor ($ec_explicit)"
-grep -q 'worker-placement:' "$tmp/explicit-on.err" && bad "explicit --on must not run placement" || ok
+grep -q 'worker-placement: host=' "$tmp/explicit-on.err" && bad "explicit --on must not run placement" || ok
 
 # Local host: 0.75 load per core (9 on 12) is over — overflow wins under ceiling
 cat >"$tmp/load-local-percore.sh" <<'EOS'
@@ -554,7 +554,7 @@ set -e
 grep -q 'worktree create' "$tmp/orca-own-host.log" && ok || bad "own-host start creates a worktree ($(cat "$tmp/orca-own-host.log"))"
 grep -q 'orchestration worker-start' "$tmp/orca-own-host.log" && ok || bad "own-host start reaches worker-start"
 grep -q -- '--environment' "$tmp/orca-own-host.log" && bad "own-host start must not pass --environment ($(cat "$tmp/orca-own-host.log"))" || ok
-grep -q 'worker-placement:' "$tmp/own-host.err" && bad "own-host --on must not run placement" || ok
+grep -q 'worker-placement: host=' "$tmp/own-host.err" && bad "own-host --on must not run placement" || ok
 # 2474: a bare Orca repo id (no id: prefix) on the local host is an id, not a folder path.
 bare_uuid=c4009797-3242-469c-8e8f-b59a8c39c777
 : >"$tmp/orca-bare-id.log"

@@ -42,7 +42,7 @@ cc_run() { # <PATH> worker-startup args...; sets cc_ec; stderr in $tmp/cc.err, o
   local p=$1
   shift
   : >"$tmp/orca-cc.log"
-  rm -f "$tmp/cc-reads"
+  rm -f "$tmp/cc-reads" "$tmp/recent-2818.json" # each start is judged alone, not against the 5 small job budget
   set +e
   env -u BASH_ENV \
     PATH="$p" ORCA_CLI_COMMAND="$cc_orca" ORCA_STUB_LOG="$tmp/orca-cc.log" \

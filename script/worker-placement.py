@@ -882,6 +882,56 @@ def unrecord_start(config: dict, host: str, claim_id: str | None = None) -> bool
     return edit_recent(config, drop)
 
 
+def claim_row(host: str, spec_path: Path | None, tier: str | None) -> dict:
+    """The recent-start claim of one start: its host, and whether it holds a heavy slot."""
+    row = {'host': host, 'at': time.time(), 'id': uuid.uuid4().hex}
+    if heavy_start(spec_path):
+        row['heavy'] = True
+    elif spec_weight(spec_path, tier) == 'heavy':
+        row['weight'] = 'heavy'
+    return row
+
+
+def configured_host(config: dict, host: str) -> str:
+    """The host_caps spelling of a host named with --on: claims are matched by exact name."""
+    return {h.lower(): h for h in (config.get('host_caps') or {})}.get(host.lower(), host)
+
+
+def record_start(config: dict, host: str, spec_path: Path | None, tier: str | None = None) -> dict:
+    """Claim a host without judging it: a --force-host start lifted the refusal and still takes the slot (#2945)."""
+    row = claim_row(configured_host(config, host), spec_path, tier)
+
+    def add(rows: list[dict]) -> bool:
+        rows.append(row)
+        return True
+    if not edit_recent(config, add):
+        print('worker-placement: could not record start', file=sys.stderr)
+        return {'host': row['host']}
+    return {'host': row['host'], 'claim': row['id']}
+
+
+def check_and_record(config: dict, host: str, spec_path: Path | None, repo_selector: str | None = None,
+                     coordinator: bool = False, repo_path: str | None = None, tier: str | None = None) -> dict:
+    """check_host, and claim an accepted host under the lock pick uses, so two starts never share the last slot (#2945)."""
+    result: dict = {}
+    row: dict = {}
+
+    def judge(rows: list[dict]) -> bool:
+        result.update(check_host(config, host, spec_path, repo_selector, coordinator, repo_path, tier))
+        if not result.get('ok'):
+            return False
+        row.update(claim_row(configured_host(config, host), spec_path, tier))
+        rows.append(row)
+        return True
+    if edit_recent(config, judge):
+        result['host'], result['claim'] = row['host'], row['id']
+    elif not result:  # the lock cannot be opened: judge without recording, as pick does
+        result = check_host(config, host, spec_path, repo_selector, coordinator, repo_path, tier)
+    if result.get('ok') and 'claim' not in result:
+        print('worker-placement: could not record start', file=sys.stderr)
+    return result
+
+
 def bind_start(config: dict, claim_id: str, dispatch_id: str) -> bool:
     """Tie a recent-start claim to the dispatch it created, so the claim stops counting once the inventory lists it (#1411)."""
     def bind(rows: list[dict]) -> bool:
@@ -981,13 +1031,9 @@ def pick_host(
         rows = read_recent(path, window, time.time())
         result = _pick_host(config, spec_path, repo_selector, rows, agent, repo_path=repo_path, tier=tier)
         if result.get('ok'):
-            result['claim'] = uuid.uuid4().hex
-            claim_row = {'host': result['host'], 'at': time.time(), 'id': result['claim']}
-            if heavy_start(spec_path):
-                claim_row['heavy'] = True
-            elif result.get('weight') == 'heavy':
-                claim_row['weight'] = 'heavy'
-            rows.append(claim_row)
+            row = claim_row(result['host'], spec_path, tier)
+            result['claim'] = row['id']
+            rows.append(row)
             tmp = path.with_name(path.name + '.tmp')
             try:
                 tmp.write_text(json.dumps({'starts': rows}), encoding='utf-8')
@@ -1431,6 +1477,17 @@ def cmd_unrecord(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_record(args: argparse.Namespace) -> int:
+    try:
+        cfg = load_config(config_path(args.config))
+    except FleetConfigError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    spec = Path(args.spec) if args.spec else None
+    print(json.dumps(record_start(cfg, args.host, spec, args.tier), separators=(',', ':')))
+    return 0
+
+
 def cmd_bind(args: argparse.Namespace) -> int:
     try:
         cfg = load_config(config_path(args.config))
@@ -1466,7 +1523,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         reason = ios_release_refusal(cfg, args.host, spec)
         result = {'ok': reason is None, 'host': args.host, 'reason': reason}
     else:
-        result = check_host(cfg, args.host, spec, args.repo, args.coordinator, repo_path=args.repo_path, tier=args.tier)
+        judge = check_and_record if args.record else check_host
+        result = judge(cfg, args.host, spec, args.repo, args.coordinator, repo_path=args.repo_path, tier=args.tier)
     result['line'] = format_check_line(result)
     print(json.dumps(result, separators=(',', ':')))
     return 0 if result['ok'] else 1
@@ -1517,9 +1575,15 @@ def main() -> int:
     pick.set_defaults(func=cmd_pick)
     unrecord = sub.add_parser('unrecord', help='Forget the newest recorded start on a host (a start that failed early)')
     unrecord.add_argument('--host', required=True)
-    unrecord.add_argument('--claim', default=None, help='Claim id from pick --record; drops that claim only')
+    unrecord.add_argument('--claim', default=None, help='Claim id of a recorded start; drops that claim only')
     unrecord.add_argument('--config', default=None)
     unrecord.set_defaults(func=cmd_unrecord)
+    record = sub.add_parser('record', help='Record a start on a host the caller forced, without judging it (#2945)')
+    record.add_argument('--host', required=True)
+    record.add_argument('--spec', default=None)
+    record.add_argument('--tier', default=None)
+    record.add_argument('--config', default=None)
+    record.set_defaults(func=cmd_record)
     bind = sub.add_parser('bind', help='Tie a recorded start to the dispatch it created')
     bind.add_argument('--claim', required=True)
     bind.add_argument('--dispatch', required=True)
@@ -1537,6 +1601,7 @@ def main() -> int:
     check.add_argument('--config', default=None)
     check.add_argument('--coordinator', action='store_true', help='The host is the one this script runs on')
     check.add_argument('--tier', default=None, help='Builder tier; strong makes a builder job heavy weight (#2671)')
+    check.add_argument('--record', action='store_true', help='Remember an accepted start, as pick --record does (#2945)')
     check.add_argument('--ios-release-only', action='store_true', help='Judge only the ios_release_hosts rule (#2851)')
     check.set_defaults(func=cmd_check)
     reason = sub.add_parser('reason-host', help='Host a --force-host reason maps to')
