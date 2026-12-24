@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Shared stubs and fixtures for worker-startup.test.sh and worker-startup-route-*.test.sh (#2373).
+# Shared stubs and fixtures for worker-startup.test.sh and worker-startup-*.test.sh (#2373).
 # Source it with $here set by this file to the caller's directory (script/tests).
 set -uo pipefail
 # A gh that answers every call with no output and exit 0, so `issue view --json labels` reads as an unlabelled issue
@@ -356,7 +356,178 @@ fail_start() { # <log> [extra args...]
 }
 }
 
-# What a route shard inherits from the sections that run before it in worker-startup.test.sh:
+# A bun that logs each install to BUN_LOG.
+write_bun_stub() {
+cat >"$bin/bun" <<'EOS'
+#!/usr/bin/env bash
+if [ "$1" = --version ] || [ "$1" = -v ]; then echo 1.0.0; exit 0; fi
+echo "install $(pwd) $*" >>"${BUN_LOG:?}"
+exit 0
+EOS
+chmod +x "$bin/bun"
+}
+
+# This host is named "thishost".
+write_thishost_stub() {
+cat >"$bin/hostname" <<'EOS'
+#!/bin/sh
+if [ "${1:-}" = "-s" ]; then
+  printf '%s\n' thishost
+else
+  printf '%s\n' thishost.local
+fi
+EOS
+chmod +x "$bin/hostname"
+}
+
+# A remote host with its own dotfiles, state dir and app checkout, each one commit behind its origin, the orca stub that
+# runs commands there, and the load and placement files the remote and forced starts share.
+setup_remote_fixtures() {
+rem_home="$tmp/rem-home"
+mkdir -p "$rem_home"
+rem_dotfiles="$rem_home/dotfiles"
+rem_dotfiles_bare="$tmp/rem-dotfiles.git"
+make_repo "$rem_dotfiles" "$rem_dotfiles_bare"
+mkdir -p "$rem_dotfiles/script"
+cp "$script" "$rem_dotfiles/script/worker-startup.sh"
+cp "$here/../worker-preamble.py" "$rem_dotfiles/script/worker-preamble.py"
+chmod +x "$rem_dotfiles/script/worker-startup.sh"
+git -C "$rem_dotfiles" add script/worker-startup.sh script/worker-preamble.py
+git -C "$rem_dotfiles" commit -qm add-startup
+git -C "$rem_dotfiles" push -q origin main
+
+rem_state="$rem_home/agent-state"
+rem_state_bare="$tmp/rem-state.git"
+make_repo "$rem_state" "$rem_state_bare"
+rem_app="$tmp/rem-app"
+rem_app_bare="$tmp/rem-app.git"
+make_repo "$rem_app" "$rem_app_bare"
+cat >"$rem_state/fleet-pull.json" <<EOF
+{"hosts":[],"repos":["$rem_dotfiles","$rem_app"]}
+EOF
+git -C "$rem_state" add fleet-pull.json
+git -C "$rem_state" commit -qm rem-cfg
+git -C "$rem_state" push -q origin main
+
+origin_commit "$rem_dotfiles_bare"
+origin_commit "$rem_state_bare"
+origin_commit "$rem_app_bare"
+rem_dotfiles_tip=$(git --git-dir="$rem_dotfiles_bare" rev-parse refs/heads/main)
+rem_state_tip=$(git --git-dir="$rem_state_bare" rev-parse refs/heads/main)
+rem_app_tip=$(git --git-dir="$rem_app_bare" rev-parse refs/heads/main)
+
+orca_remote_stub="$tmp/orca-remote"
+cat >"$orca_remote_stub" <<EOS
+#!/usr/bin/env bash
+set -e
+log="\${ORCA_STUB_LOG:-/dev/null}"
+printf '%s\n' "\$0 \$*" >>"\$log"
+case " \$* " in
+  *" repo list "*)
+    for d in "$tmp"/*/; do printf '{"id":"repo_fx_%s","path":"%s"}\n' "\$(basename "\$d")" "\${d%/}"; done | jq -cs '{ok:true,result:{repos:.}}'
+    exit 0
+    ;;
+  *" worktree create "*)
+    printf '%s\n' "{\"ok\":true,\"result\":{\"worktree\":{\"path\":\"$wt_proof\"}}}"
+    exit 0
+    ;;
+  *" terminal create "*)
+    cmd=""
+    while [ \$# -gt 0 ]; do
+      if [ "\$1" = "--command" ]; then cmd=\$2; break; fi
+      shift
+    done
+    set +e
+    HOME="$rem_home" AGENT_STATE_DIR="$rem_state" FLEET_PULL_CONFIG="" PATH="$bin:/usr/bin:/bin" bash -c "\$cmd" >"$tmp/rem-term.out" 2>&1
+    rc=\$?
+    set -e
+    printf '%s' "\$rc" >"$tmp/rem-term.rc"
+    printf '%s\n' '{"ok":true,"result":{"terminal":{"handle":"term_rem_1"}}}'
+    exit 0
+    ;;
+  *" terminal wait "*)
+    rc=\$(cat "$tmp/rem-term.rc")
+    printf '%s\n' "{\"ok\":true,\"result\":{\"wait\":{\"satisfied\":true,\"status\":\"exited\",\"exitCode\":\$rc}}}"
+    exit 0
+    ;;
+  *" terminal close "*)
+    printf '%s\n' '{"ok":true,"result":{}}'
+    exit 0
+    ;;
+  *" orchestration worker-start "*)
+    printf '%s\n' '{"ok":true,"result":{"dispatchId":"ctx_rem","state":"ready","terminal":"term_rem_worker"}}'
+    exit 0
+    ;;
+  *" terminal rename "*|*" terminal set-pane-title "*)
+    printf '%s\n' '{"ok":true,"result":{}}'
+    exit 0
+    ;;
+  *" terminal list "*)
+    printf '%s\n' '{"ok":true,"result":{"terminals":[{"handle":"term_rem_worker","worktreePath":"$wt_proof"},{"handle":"term_rem_extra","worktreePath":"$wt_proof"},{"handle":"term_rem_other","worktreePath":"/elsewhere/other"}]}}'
+    exit 0
+    ;;
+  *" orchestration task-list "*|*" orchestration worker-list "*)
+    printf '%s\n' '{"ok":true,"result":{"tasks":[],"workers":[]}}'
+    exit 0
+    ;;
+esac
+exit 99
+EOS
+chmod +x "$orca_remote_stub"
+
+cat >"$tmp/load-remote-map.sh" <<'EOS'
+#!/usr/bin/env bash
+printf 'host-primary cores=8 load=15.0 15.0 15.0\n'
+printf 'host-remote cores=8 load=1.0 1.0 1.0\n'
+EOS
+chmod +x "$tmp/load-remote-map.sh"
+cat >"$tmp/load-forced-ok.sh" <<'EOS'
+#!/usr/bin/env bash
+printf 'host-primary cores=8 load=1.0 1.0 1.0\n'
+printf 'host-overflow cores=8 load=2.0 2.0 2.0\n'
+EOS
+chmod +x "$tmp/load-forced-ok.sh"
+cat >"$tmp/fleet-reasons.json" <<'EOS'
+{
+  "local_host": "host-primary",
+  "host_caps": {"host-primary": 4, "host-overflow": 4},
+  "host_load_ceilings": {"host-primary": 12, "host-overflow": 8},
+  "worker_placement": {
+    "order": ["host-primary", "host-overflow"],
+    "reasons": {"chrome-dev": "host-overflow", "line-desktop": "host-overflow", "host-file": "host-overflow"}
+  }
+}
+EOS
+}
+
+# A hand start on the coordinator host "thishost": a hostname stub, and a gh stub in $ghbin (not yet on run_path)
+# whose answers the GH_STUB_* variables set. $ready_issue is one ready dotfiles issue.
+setup_hand_start_fixtures() {
+ghbin="$tmp/ghbin"
+mkdir -p "$ghbin"
+spec_saved=$(cat "$spec_file")
+run_path_saved=$run_path
+export GH_STUB_LOG="$tmp/gh-stub.log"
+write_thishost_stub
+cat >"$ghbin/gh" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GH_STUB_LOG"
+case "$*" in *"--json labels --jq"*) [ -n "${GH_STUB_VIEW:-}" ] || exit 0 ;; esac # the size check reads the labels (#2434)
+[ "${GH_STUB_FAIL:-}" != 1 ] || exit 1
+view_default='{"labels":[],"title":"feat: x"}'
+case "$1 $2" in
+  "issue list") printf '%s\n' "$GH_STUB_ISSUES" ;;
+  "api repos/"*) case "$*" in *"--jq .state"*) printf '%s\n' "${GH_STUB_BLOCKER_STATE:-CLOSED}" ;; *) exit 1 ;; esac ;;
+  "issue view") case "$*" in *"--json labels --jq"*) ;; *) [ "${GH_STUB_VIEW_FAIL:-}" != 1 ] || exit 1 ;; esac
+    case "$*" in *"--json state"*) printf '%s\n' "${GH_STUB_BLOCKER_STATE:-CLOSED}" ;; *) printf '%s\n' "${GH_STUB_VIEW:-$view_default}" ;; esac ;;
+  "pr list") printf '[]\n' | jq -r "${@: -1}" ;;
+esac
+EOS
+ready_issue='[{"number":5,"body":"## Acceptance\n- [ ] x","labels":[{"name":"ready-for-agent"},{"name":"P2"}]}]'
+chmod +x "$ghbin/gh"
+}
+
+# What a shard inherits from the sections that run before it in worker-startup.test.sh:
 # a clean repo with its fleet config, the later tool stubs, and the launch state.
 setup_shard_fixtures() {
   clean="$tmp/clean"

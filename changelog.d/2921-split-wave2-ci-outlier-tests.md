@@ -1,0 +1,1 @@
+Tests: three slow CI test files are split so each file finishes in under 90 seconds. `test_guard_bash.py` is now three files, `worker-startup.test.sh` is three, and `worker-startup-route-2.test.sh` is three. No test case or check was removed (#2921).
