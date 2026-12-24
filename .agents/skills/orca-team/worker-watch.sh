@@ -3,9 +3,13 @@
 # Flags Orca workers stopped by a provider limit or network error (STOPPED), at an
 # empty input prompt without busy markers (IDLE), waiting on a dialog (BLOCKED_DIALOG) or a
 # tool approval prompt (BLOCKED_APPROVAL)
-# or near full context (LOW_CONTEXT).
+# or near full context (LOW_CONTEXT). It also lists open PRs GitHub marks CONFLICTING
+# (CONFLICTING_PR <repo>#<pr> <branch>), so the builder merges origin/main at once instead of
+# waiting on CI that never runs. Repos: WORKER_WATCH_PR_REPOS (space separated), else the repo of
+# the current folder. A gh error or timeout (WORKER_WATCH_GH_TIMEOUT, default 20s) only prints a
+# note; WORKER_WATCH_SKIP_PR_CONFLICTS=1 skips the check.
 # Heartbeats and a live terminal do not prove progress, so read the screen.
-# Exit 0 all OK, 4 any STOPPED, IDLE, BLOCKED_DIALOG or LOW_CONTEXT, 2 usage or orca error.
+# Exit 0 all OK, 4 any STOPPED, IDLE, BLOCKED_DIALOG, LOW_CONTEXT or CONFLICTING_PR, 2 usage or orca error.
 # fleet-watch acts on a stall by itself (#1842): it nudges a stalled worker once after 2 stall
 # windows with no new commit, then after 3 windows stops and releases it, sets its card to archived
 # and puts its issue back in ready-for-agent. A worker with unpushed commits or changed files is
@@ -145,5 +149,39 @@ print("OK")
   echo "$dispatch $handle $verdict"
   case "$verdict" in OK) ;; *) status=4 ;; esac
 done <<< "$rows"
+
+# Open PRs with merge conflicts. Never fails the watch: a gh problem is a note on stderr.
+pr_conflicts() {
+  local limit=${WORKER_WATCH_GH_TIMEOUT:-20} repo out
+  local tcmd=()
+  command -v timeout >/dev/null 2>&1 && tcmd=(timeout "$limit")
+  for repo in ${WORKER_WATCH_PR_REPOS:-.}; do
+    local rargs=()
+    [ "$repo" = "." ] || rargs=(--repo "$repo")
+    if ! out=$(${tcmd[@]+"${tcmd[@]}"} gh pr list ${rargs[@]+"${rargs[@]}"} --state open --limit 100 \
+        --json number,headRefName,mergeable,url 2>/dev/null); then
+      echo "worker-watch: PR conflict check skipped for $repo (gh failed or timed out)" >&2
+      continue
+    fi
+    printf '%s' "$out" | python3 -c '
+import json, re, sys
+try:
+    rows = json.load(sys.stdin)
+except ValueError:
+    sys.exit(3)
+for r in rows if isinstance(rows, list) else []:
+    if r.get("mergeable") == "CONFLICTING":
+        m = re.search(r"github\.com/([^/]+/[^/]+)/pull/", r.get("url") or "")
+        print("CONFLICTING_PR %s#%s %s" % (m.group(1) if m else sys.argv[1], r.get("number"), r.get("headRefName") or "?"))
+' "$repo" || echo "worker-watch: PR conflict check skipped for $repo (unreadable gh output)" >&2
+  done
+}
+if [ "${WORKER_WATCH_SKIP_PR_CONFLICTS:-0}" != 1 ] && command -v gh >/dev/null 2>&1; then
+  conflicts=$(pr_conflicts)
+  if [ -n "$conflicts" ]; then
+    printf '%s\n' "$conflicts"
+    status=4
+  fi
+fi
 
 exit $status

@@ -99,7 +99,7 @@ def gather(args, config):
     snap['fleet_watch'] = fleet_watch_status()
     snap['waiter'] = waiter_alive(args.run)
     snap['real_live'] = real_live_count()
-    attempt('watch', lambda: worker_watch(args.run))
+    attempt('watch', lambda: worker_watch(args.run, repos))
     snap['mail'] = {}
     roots = config.get('repo_roots') or {}
     for repo, entry in snap['repos'].items():
@@ -206,9 +206,12 @@ def real_live_count():
     return int(text) if out.returncode == 0 and text.isdigit() else None
 
 
-def worker_watch(run):
+def worker_watch(run, repos=()):
     script = os.environ.get('ELON_TICK_WORKER_WATCH') or str(HERE.parent / '.agents/skills/orca-team/worker-watch.sh')
-    out = subprocess.run(['bash', script, run], capture_output=True, text=True, check=False)
+    env = dict(os.environ)
+    if repos:  # the configured repos, not the folder the tick runs in, are checked for CONFLICTING PRs (#2938)
+        env['WORKER_WATCH_PR_REPOS'] = ' '.join(repos)
+    out = subprocess.run(['bash', script, run], capture_output=True, text=True, check=False, env=env)
     if out.returncode not in (0, 4):
         raise Unreadable('worker-watch.sh exit %d: %s' % (out.returncode, out.stderr.strip()[:200]))
     return [line.split(None, 2) for line in out.stdout.splitlines() if len(line.split(None, 2)) == 3]
@@ -671,8 +674,10 @@ def check_watch(snap):
     if isinstance(snap['watch'], Unreadable):
         return not_checked('W2', snap['watch'])
     out = []
-    for d, _, v in snap['watch']:
-        if v.startswith('UNKNOWN_COVERAGE'):
+    for d, h, v in snap['watch']:
+        if d == 'CONFLICTING_PR':  # worker-watch.sh: CONFLICTING_PR <repo>#<pr> <branch> (#2938)
+            out.append('[W2] PR %s (%s) has merge conflicts; tell its builder to merge origin/main now' % (h, v[:120]))
+        elif v.startswith('UNKNOWN_COVERAGE'):
             out += not_checked('W2', 'worker %s screen unreadable' % d)
         elif not v.startswith('OK'):
             out.append('[W2] worker %s is %s; act on it per pstack Orchestrate' % (d, v[:160]))

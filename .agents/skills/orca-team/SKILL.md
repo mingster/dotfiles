@@ -21,6 +21,7 @@ human-owner approval or required independent review.
 `worker-watch.sh <run_id>` next to this file flags STOPPED (provider limit or network error),
 IDLE (empty input prompt without busy markers), BLOCKED_DIALOG (trust dialog), BLOCKED_APPROVAL (pending tool approval prompt) and LOW_CONTEXT;
 each exits 4, while OK exits 0. Run it as `~/.claude/skills/orca-team/worker-watch.sh`.
+It also prints `CONFLICTING_PR <repo>#<pr> <branch>` (exit 4) for an open PR GitHub marks CONFLICTING, read from `WORKER_WATCH_PR_REPOS` or the current repo; tell that builder to merge `origin/main` at once. A gh error or timeout only prints a note, and `WORKER_WATCH_SKIP_PR_CONFLICTS=1` skips the check.
 On IDLE or network STOPPED, send the worker a resume message with
 `orca terminal send --terminal <handle> --text "Resume the assigned task and report its outcome." --enter`
 at once; never leave it waiting.
