@@ -326,6 +326,16 @@ if len(text)>cap:
     failure_duration={i:d for i in failures if (d:=next((j for j in range(i+1,len(lines)) if j in duration_seconds),None)) is not None}
     failure_durations=list(failure_duration.values())
     execution=[i for i,l in enumerate(lines) if l.startswith(("Tests executed: ","Load errors: "))]
+    # The output of the failing step, so a long Selected list cannot push out the test that failed (#2949):
+    # summary lines first, then its Failing tests list and the 25 lines before that list (or before its Result).
+    summary=re.compile(r"\(fail\) |Failing tests:|FAIL|Error:|error:")
+    summaries=[]; context=[]
+    for i in failures:
+        start=next((j+1 for j in range(i-1,-1,-1) if lines[j].startswith("Result: ")),0)
+        step=[j for j in range(start,i) if not lines[j].startswith("Selected: ")]
+        listed=next((j for j in step if lines[j]=="Failing tests:"),i)
+        summaries+=[j for j in step if summary.search(lines[j])]
+        context+=[j for j in reversed(step) if j>=listed-25]
     metadata=[i for i,l in enumerate(lines) if l.startswith(("Unchecked paths: ","Skipped, not failed: ","Checklist: ","blocked by red gate "))]
     results=[i for i,l in enumerate(lines) if l.startswith("Result: exit 0")]
     nice=[i for i,l in enumerate(lines) if l.startswith(("Command: ","Scoped tests: ","Selected: ")) or i>=len(lines)-40]
@@ -341,7 +351,7 @@ if len(text)>cap:
         footer="\nReceipt cut to fit %d characters. Full log path too long to show.\n" % cap
     budget-=len(footer)
     chosen={}; kept_durations=0
-    for group in (failures,failure_durations,execution,metadata,results,dur_idx,nice):
+    for group in (failures,failure_durations,execution,summaries,context,metadata,results,dur_idx,nice):
         for i in group:
             if i in chosen: continue
             line=cut(lines[i])+"\n"

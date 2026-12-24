@@ -54,6 +54,10 @@ Goal, principles, lifecycle, roles, user decisions and review: [Pipeline gates](
 
 [Agent team setup](fleet-operations.md#agent-team-setup).
 
+### Head checks receipt
+
+A `script/head-checks.sh` receipt over 20,000 characters is cut. It keeps each failing `Result:` with its duration and the test counts first, then the failing step's error lines and its `Failing tests:` list with the 25 lines before it (or before the `Result:` when there is no list). Passing steps, durations and `Selected:` files fill what is left. The `Full log:` line names the uncut log on the runner host.
+
 ### Fleet readiness
 
 [Fleet readiness](fleet-operations.md#fleet-readiness).
