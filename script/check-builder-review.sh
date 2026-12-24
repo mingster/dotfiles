@@ -42,6 +42,10 @@ else
   json=$(gh "${gh_args[@]}" 2>/dev/null) || { echo "check-builder-review: cannot read PR $pr" >&2; exit 1; }
 fi
 
+# Comments ready for first line matching: no carriage returns, and no empty bodies ("" has no first line, so jq capture
+# would fail). Keep in step with pr-review.sh read_pr_comments.
+json=$(jq '.comments = [.comments[]? | .body = ((.body // "") | split("\r") | join("")) | select(.body != "")]' <<<"$json")
+
 head=$(jq -r '.headRefOid // empty' <<<"$json" | tr '[:upper:]' '[:lower:]')
 [ -n "$pr" ] || pr=$(jq -r '.number // empty' <<<"$json")
 [ -n "$sha" ] || sha=$head
@@ -78,11 +82,11 @@ if [ "$verdict" = PASS ]; then
   exit 0
 fi
 # The newest qa Verdict decides, in the shape ship.sh parses (verdict_re). Keep in step with pr-review.sh qa_verdict_pass.
-# An edited FAIL counts, an edited PASS does not. A Review FAIL at the head still needs a fix.
+# An edited or minimized FAIL counts, an edited or minimized PASS does not. A Review FAIL at the head still needs a fix.
 if [ -n "$head" ] && [ "$head_review" != FAIL ] && jq -e --arg h "$head" '
-  [.comments[] | (.includesCreatedEdit // false) as $edited | (.body // "" | split("\n")[0])
+  [.comments[] | ((.includesCreatedEdit // false) or (.isMinimized // false)) as $flagged | (.body // "" | split("\n")[0])
     | capture("^Verdict: (?<r>PASS\\+NOTES|PASS|FAIL) head=(?<h>[0-9a-f]{40}) verifier=(?<v>[a-zA-Z0-9_-]+) author=(?<a>[a-zA-Z0-9_-]+)(?<by> agent=[A-Za-z0-9._-]+ model=[A-Za-z0-9._:-]+)?$")
-    | select(.r == "FAIL" or ($edited | not))] | last // {}
+    | select(.r == "FAIL" or ($flagged | not))] | last // {}
   | .h == $h and .r != "FAIL" and .by != null and .v != .a' <<<"$json" >/dev/null; then
   exit 0
 fi

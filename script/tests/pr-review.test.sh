@@ -233,6 +233,11 @@ issue_comments_set() {
   fi
   jq -s '.' "$tmp/ic-lines.ndjson" >"$dest"
 }
+# Changes the comments issue_comments_set wrote with one jq filter.
+ic_edit() {
+  jq "$1" "$tmp/issue-comments.json" >"$tmp/ic-edited"
+  mv "$tmp/ic-edited" "$tmp/issue-comments.json"
+}
 
 run() {
   run_pr 7
@@ -1244,7 +1249,7 @@ done
 issue_comments_set "Verdict: PASS head=$sha $who" "Verdict: FAIL head=$sha $who"
 run
 [ -e "$tmp/posted" ] || fail "a later Verdict FAIL cancels a Verdict PASS: the head is reviewed"
-jq '.[1].updated_at = "2026-01-02T00:00:00Z"' "$tmp/issue-comments.json" > "$tmp/ic-edited" && mv "$tmp/ic-edited" "$tmp/issue-comments.json"
+ic_edit '.[1].updated_at = "2026-01-02T00:00:00Z"'
 run
 [ -e "$tmp/posted" ] || fail "a later edited Verdict FAIL still cancels a Verdict PASS"
 issue_comments_set "Review: PASS head=$sha model=sonnet" "Verdict: FAIL head=$sha $who"
@@ -1255,7 +1260,44 @@ printf '%s\n' docs/a.md > "$tmp/files"
 issue_comments_set "Verdict: FAIL head=$sha $who"
 run
 grep -q "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "a docs only head with a Verdict FAIL gets a cold review"
+# An edited FAIL (Verdict or Review) still keeps it off the model=none PASS.
+for v in "Verdict: FAIL head=$sha $who" "Review: FAIL head=$sha model=sonnet"; do
+  issue_comments_set "$v"
+  ic_edit '.[0].updated_at = "2026-01-02T00:00:00Z"'
+  run
+  grep -q "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "a docs only head with an edited '$v' gets a cold review"
+done
 echo web/src/a.ts > "$tmp/files"
+# A minimized (hidden) Verdict PASS settles nothing, a minimized FAIL still counts, as in ship.sh. REST reports
+# "minimized" as null or an object.
+for r in PASS PASS+NOTES; do
+  issue_comments_set "Verdict: $r head=$sha $who"
+  ic_edit '.[0].minimized = null'
+  run
+  [ ! -e "$tmp/posted" ] || fail "a Verdict $r with minimized null settles the head"
+  ic_edit '.[0].minimized = {reason: "outdated"}'
+  run
+  grep -q "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "a minimized Verdict $r does not settle the head"
+done
+issue_comments_set "Verdict: PASS head=$sha $who" "Verdict: FAIL head=$sha $who"
+ic_edit '.[1].minimized = {reason: "outdated"}'
+run
+[ -e "$tmp/posted" ] || fail "a later minimized Verdict FAIL still cancels a Verdict PASS"
+# An empty comment body or CRLF line endings neither abort the run nor hide a comment.
+issue_comments_set ""
+run
+grep -q "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "a PR with only an empty comment gets its Review"
+for v in "Verdict: PASS head=$sha $who" "Review: PASS head=$sha model=sonnet"; do
+  issue_comments_set "" "$v" ""
+  run
+  [ ! -e "$tmp/posted" ] || fail "'$v' between empty comments settles the head"
+  issue_comments_set "$v"$'\r\n'"Command: x"$'\r\n'
+  run
+  [ ! -e "$tmp/posted" ] || fail "'$v' with CRLF line endings settles the head"
+done
+issue_comments_set "Verdict: PASS head=$sha $who" "Verdict: FAIL head=$sha $who"$'\r\n'"Command: x"
+run
+[ -e "$tmp/posted" ] || fail "a later CRLF Verdict FAIL cancels a Verdict PASS"
 # A Verdict posted while the reviewer runs does not drop its Review.
 issue_comments_set "Verdict: FAIL head=$sha $who"
 cp "$tmp/issue-comments.json" "$tmp/race-verdict.json"
