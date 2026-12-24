@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""heavy-gate.py admits a weight above the host's slot count by taking every slot (#2812)."""
+"""heavy-gate.py admits a weight above the host's slot count by taking every slot (#2812), and prints that count (#2941)."""
 import hashlib
 import json
 import os
@@ -63,6 +63,29 @@ class WeightAboveSlots(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('weight must be positive', result.stderr)
         self.assertFalse(ran)
+
+    def files(self):
+        return {str(p): p.read_bytes() for p in self.root.rglob('*') if p.is_file()}, sorted(map(str, self.root.rglob('*')))
+
+    def assert_slots(self, expected):
+        before = self.files()
+        result = subprocess.run(['python3', str(SCRIPT / 'heavy-gate.py'), 'slots'], env=self.env, text=True,
+                                capture_output=True, timeout=60)
+        self.assertEqual((result.returncode, result.stdout), (0, '%d\n' % expected), result.stderr)
+        self.assertEqual(self.files(), before)  # no file changed and no slot taken
+
+    def test_slots_prints_the_configured_number_and_changes_nothing(self):
+        self.configure(3)
+        self.assert_slots(3)
+
+    def test_slots_prints_2_without_a_config(self):
+        self.assert_slots(2)
+
+    def test_slots_prints_2_when_the_fingerprint_differs(self):
+        self.configure(3)
+        path = self.root / '.config/heavy-gate/slots.conf'
+        path.write_text(path.read_text().replace('# fingerprint=', '# fingerprint=0'))
+        self.assert_slots(2)
 
 
 if __name__ == '__main__':

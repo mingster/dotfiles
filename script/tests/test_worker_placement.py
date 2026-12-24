@@ -744,6 +744,197 @@ class LightHeavyRouting(unittest.TestCase):
         self.assertTrue(self._run(self.LIGHT, loads={'host-small': 5.0}, on='host-small')['ok'])
 
 
+class HeavySlots(unittest.TestCase):
+    """#2941: a host takes no more heavy weight jobs than its own heavy gate has slots."""
+
+    HEAVY = LightHeavyRouting.GRADLE
+    LIGHT = LightHeavyRouting.LIGHT
+
+    def setUp(self):
+        import json
+        import os
+        from unittest import mock
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.ssh_log = self.tmp / 'ssh.log'
+        self.recent = self.tmp / 'recent.json'
+        sensor = self.tmp / 'load.sh'
+        sensor.write_text('#!/usr/bin/env bash\n' + ''.join(
+            'printf "%s cores=20 load=%s %s %s\\n"\n' % (h, v, v, v) for h, v in (('host-a', 1.0), ('host-b', 3.0), ('host-l', 1.0))))
+        self.cfg = {
+            'local_host': 'host-l',
+            'host_caps': {'host-a': 9, 'host-b': 9},
+            'host_load_ceilings': {'host-a': 18, 'host-b': 18, 'host-l': 18},
+            'worker_placement': {'order': ['host-a', 'host-b'], 'load_sensor': str(sensor),
+                                 'recent_file': str(self.recent), 'repos': {}},
+        }
+        self.config_file = self.tmp / 'config.json'
+        self.config_file.write_text(json.dumps(self.cfg))
+        self.ssh('echo 3')
+        env = {'WORKER_PLACEMENT_SHIP_LOCAL': str(self.tmp / 'none.json'), 'WORKER_PLACEMENT_COUNT_WORKERS': '0',
+               'PATH': '%s:%s' % (self.tmp / 'bin', os.environ['PATH'])}
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def ssh(self, body):
+        """A fake ssh that logs its arguments, then runs body."""
+        path = self.tmp / 'bin/ssh'
+        path.parent.mkdir(exist_ok=True)
+        path.write_text('#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"%s"\n%s\n' % (self.ssh_log, body))
+        path.chmod(0o755)
+
+    def claims(self, *hosts, **extra):
+        import json
+        import time
+
+        rows = [{'host': h, 'at': time.time(), 'id': 'c%d' % i, 'dispatch': 'd%d' % i, 'weight': 'heavy', **extra}
+                for i, h in enumerate(hosts)]
+        self.recent.write_text(json.dumps({'starts': rows}))
+
+    def spec(self, text):
+        path = self.tmp / 'spec.md'
+        path.write_text(text)
+        return path
+
+    def pick(self, text=HEAVY, **kwargs):
+        return wp.pick_host(self.cfg, self.spec(text), **kwargs)
+
+    def check(self, host='host-a', text=HEAVY, **kwargs):
+        return wp.check_host(self.cfg, host, self.spec(text), **kwargs)
+
+    def ssh_calls(self):
+        return self.ssh_log.read_text().splitlines() if self.ssh_log.exists() else []
+
+    def only(self, host):
+        self.cfg['host_caps'] = {host: 9}
+
+    def test_two_of_three_slots_leave_room_for_a_third(self):
+        self.only('host-a')
+        self.claims('host-a', 'host-a')
+        self.assertEqual(self.pick().get('host'), 'host-a')
+        self.assertTrue(self.check()['ok'])
+        self.assertIn('BatchMode=yes', self.ssh_calls()[0])
+        self.assertIn('ConnectTimeout=', self.ssh_calls()[0])
+
+    def test_one_claim_fills_a_one_slot_host(self):
+        self.only('host-a')
+        self.ssh('echo 1')
+        self.claims('host-a')
+        self.assertEqual(self.pick()['refusals'], {'host-a': 'heavy_slots(1/1)'})
+        self.assertEqual(self.check().get('reason'), 'heavy_slots(1/1)')
+
+    def test_a_full_host_is_refused_and_the_pick_takes_another(self):
+        # By worker share host-a wins (3/9 against 2/3), as the light brief shows. Only its full slots send the start away.
+        self.claims('host-a', 'host-a', 'host-a', *['host-b'] * 2)
+        self.cfg['host_caps'] = {'host-a': 9, 'host-b': 3}
+        self.assertEqual(self.pick(self.LIGHT).get('host'), 'host-a')
+        self.assertEqual(self.pick().get('host'), 'host-b')
+        checked = self.check()
+        self.assertFalse(checked['ok'])
+        self.assertEqual(checked['reason'], 'heavy_slots(3/3)')
+        self.assertNotIn('heavy_rule', checked)  # --force-host lifts it
+        self.assertIn('heavy_slots(3/3)', wp.format_check_line(checked))
+        self.assertTrue(self.check('host-b')['ok'])
+
+    def test_every_host_full_defers_with_the_heavy_slots_reason_and_records_nothing(self):
+        self.claims(*['host-a'] * 3, *['host-b'] * 4)
+        before = self.recent.read_text()
+        res = self.pick(record=True)
+        self.assertFalse(res['ok'])
+        self.assertIn('heavy_slots', res['reason'])
+        self.assertEqual(res['refusals'], {'host-a': 'heavy_slots(3/3)', 'host-b': 'heavy_slots(4/3)'})
+        self.assertIn('host-a=heavy_slots(3/3)', wp.format_line(res))
+        self.assertEqual(self.recent.read_text(), before)
+
+    def test_the_forced_check_holds_when_the_load_is_unknown(self):
+        self.claims(*['host-a'] * 3)
+        self.cfg['worker_placement']['load_sensor'] = str(self.tmp / 'gone.sh')
+        self.assertEqual(self.check().get('reason'), 'heavy_slots(3/3)')
+        del self.cfg['host_load_ceilings']['host-a']
+        self.assertEqual(self.check().get('reason'), 'heavy_slots(3/3)')
+
+    def test_a_light_brief_is_placed_on_a_full_host_without_ssh(self):
+        self.only('host-a')
+        self.claims(*['host-a'] * 3)
+        self.assertEqual(self.pick(self.LIGHT).get('host'), 'host-a')
+        self.assertTrue(self.check(text=self.LIGHT)['ok'])
+        self.assertEqual(self.ssh_calls(), [])
+
+    def test_a_host_without_a_heavy_claim_is_not_asked(self):
+        self.assertTrue(self.pick()['ok'])
+        self.assertTrue(self.check()['ok'])
+        self.assertEqual(self.ssh_calls(), [])
+
+    def test_a_heavy_yes_claim_takes_a_slot_too(self):
+        self.only('host-a')
+        self.claims(*['host-a'] * 3, heavy=True, weight=None)
+        self.assertEqual(self.pick()['refusals'], {'host-a': 'heavy_slots(3/3)'})
+
+    def test_released_and_unlisted_claims_do_not_count(self):
+        import time
+        from unittest import mock
+
+        self.only('host-a')
+        old = time.time() - wp.DEFAULT_RECENT_START_SECONDS - 60
+        self.claims(*['host-a'] * 3, at=old)
+        for known, released, ok in (({'d0', 'd1', 'd2'}, set(), False), ({'d0', 'd1', 'd2'}, {'d1'}, True),
+                                    ({'d0', 'd2'}, set(), True)):
+            with mock.patch.object(wp, 'live_worker_counts', return_value=({'host-a': 3}, known, released)):
+                self.assertEqual(self.pick()['ok'], ok, (known, released))
+                self.assertEqual(self.check()['ok'], ok, (known, released))
+
+    def test_two_starts_at_once_cannot_both_take_the_last_slot(self):
+        import json
+        import subprocess
+        import sys
+
+        self.only('host-a')
+        self.config_file.write_text(json.dumps(self.cfg))
+        self.claims('host-a', 'host-a')
+        self.ssh('sleep 0.5; echo 3')
+        argv = [sys.executable, str(Path(wp.__file__)), 'pick', '--record', '--json', '--config', str(self.config_file),
+                '--spec', str(self.spec(self.HEAVY))]
+        runs = [subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) for _ in range(2)]
+        results = [json.loads(run.communicate(timeout=60)[0]) for run in runs]
+        self.assertEqual(sorted(r['ok'] for r in results), [False, True])
+        self.assertIn({'host-a': 'heavy_slots(3/3)'}, [r.get('refusals') for r in results])
+
+    def test_an_unreadable_slot_count_is_2_with_one_line_naming_the_host(self):
+        import contextlib
+        import io
+        from unittest import mock
+
+        self.only('host-a')
+        for body in ('exec sleep 30', 'echo "usage: heavy-gate.py" >&2; echo "invalid choice" >&2; exit 2', 'exit 255',
+                     'echo 0', 'echo -1', 'echo 2.5', 'echo many', 'true', 'echo 3; exit 1'):
+            self.ssh(body)
+            err = io.StringIO()
+            with mock.patch.object(wp, 'HEAVY_SLOTS_TIMEOUT_SECONDS', 1 if 'sleep' in body else 10), \
+                    contextlib.redirect_stderr(err):
+                self.claims('host-a')
+                one = self.check()
+                lines = err.getvalue().splitlines()
+                self.claims('host-a', 'host-a')
+                two = self.check()
+            self.assertTrue(one['ok'], body)
+            self.assertEqual(len(lines), 1, (body, lines))
+            self.assertIn('host-a', lines[0])
+            self.assertEqual(two.get('reason'), 'heavy_slots(2/2)', body)
+
+    def test_the_local_host_is_read_without_ssh(self):
+        # HOME holds no slots.conf, so the local gate answers its default of 2.
+        self.cfg['host_caps'] = {'host-l': 9}
+        self.claims('host-l')
+        self.assertTrue(self.check('host-l')['ok'])
+        self.claims('host-l', 'host-l')
+        self.assertEqual(self.check('host-l').get('reason'), 'heavy_slots(2/2)')
+        self.assertEqual(self.pick()['refusals'], {'host-l': 'heavy_slots(2/2)'})
+        self.assertEqual(self.ssh_calls(), [])
+
+
 class LocalChecksLock(unittest.TestCase):
     """#2885: head-checks.sh runs this file while it holds ~/orca/workspaces/<repo>/_checks.lock itself."""
 

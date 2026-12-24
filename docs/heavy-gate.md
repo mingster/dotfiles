@@ -42,6 +42,18 @@ more also runs from a file on the remote host, so the gate cannot read its text
 (declare `--memory-mb` for such a job). One argument inside the command, such as
 a single `bash -c` script, is still held to 128 KiB by a Linux host.
 
+**Placement reads the same number (#2941).** `heavy-gate.py slots` prints this
+host's `slots` value from `slots.conf` (2 when the file is missing or the
+hardware fingerprint differs). It changes nothing and takes no slot.
+`worker-placement.py` counts the live heavy weight claims on a host and refuses
+one more with `heavy_slots(<running>/<slots>)` when none is free. The pick then
+tries the next host, and the start is deferred when none fits. `--on` follows the
+same rule, and `--force-host REASON` lifts it like a load limit. The number is
+read only for a heavy weight job on a host that already has a heavy claim, over
+ssh for a remote host. A host that gives no usable answer counts as 2, with one
+stderr line naming it. So a dispatch leaves out `--on` unless the task needs a
+named host: with `--on` a full host refuses instead of passing the job on.
+
 **Shared checkout lock.** `remote-heavy.sh` runs one job at a time in a `--dir`,
 whichever host sent it (#2881). The shell on the remote host takes `<dir>.lock`
 before the checkout and removes it when the command ends. The lock holds that

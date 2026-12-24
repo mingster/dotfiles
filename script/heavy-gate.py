@@ -152,6 +152,12 @@ def config():
     return values
 
 
+def print_slots(_args):
+    """Print this host's slot count for worker-placement.py. Read only: no file changes and no slot is taken (#2941)."""
+    print(config()['slots'])
+    return 0
+
+
 def override_read(kind):
     reader = os.environ.get('HEAVY_GATE_READER')
     if reader:
@@ -1894,6 +1900,7 @@ def main():
     stop = commands.add_parser('release', description='Stop the queued or running gates of one worker and what they started.')
     stop.add_argument('--dispatch', default='', help='the worker dispatch id the gates were started under')
     stop.add_argument('--terminal', default='', help='the worker terminal handle the gates were started under')
+    commands.add_parser('slots', description='Print how many slots this host has (slots.conf, else 2). Read only.')
     inspect = commands.add_parser('probe')
     inspect.add_argument('--calibrate', nargs='?', const='', metavar='CMD')
     inspect.add_argument('--force', action='store_true')
@@ -1901,7 +1908,7 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupted)
     try:
-        return {'gate': gate, 'release': release, 'probe': probe}[args.mode](args)
+        return {'gate': gate, 'release': release, 'slots': print_slots, 'probe': probe}[args.mode](args)
     except Interrupted as exc:
         return 128 + exc.signum
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
