@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # fleet-health-check.sh against fake hosts. The fake ssh runs the real probe on this machine, with a home folder and
 # stub commands per host, so nothing leaves the machine. Stubs print secret-looking text that must never come out.
-# shellcheck disable=SC2016 # the stubs expand their own variables
+# shellcheck disable=SC2016,SC2088 # the stubs and the script under test expand these themselves
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -46,7 +46,7 @@ stub df 'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"; echo 
 stub ps 'case "$*" in *pid=*) cat "$HOME/ps" ;; *) sed -E "s/^[0-9]+ [0-9]+ //" "$HOME/ps" ;; esac'
 login='echo "Token: ghp_PLANTEDSECRET1234567890 sk-ant-PLANTEDSECRET1234567890"'
 stub gh "$login"'; [ ! -f "$HOME/gh.out" ]'
-stub claude "$login"'; [ ! -f "$HOME/claude.out" ]'
+stub claude "$login"'; [ ! -f "$HOME/claude.rc" ] || exit "$(cat "$HOME/claude.rc")"'
 for tool in node bun git orca agy; do stub "$tool" "echo $tool v1.2.3"; done
 chmod +x "$tmp/ssh" "$tmp/agents" "$tmp"/bin/*
 
@@ -94,12 +94,16 @@ said() { grep -Fq -- "$1" "$tmp/out/fleet-health-daily.md" || { cat "$tmp/out/fl
 # --- All healthy: exit 0, both reports, nothing to say with --check.
 healthy hosta
 healthy hostb
+# hostc is such a Mac too, and its usage reading comes from the cache of an earlier run.
+healthy hostc
+echo 1 > "$FAKE_HOSTS/hostc/claude.rc"
+agents hostc allowed "/state/usage-gate/hosts/hostc/claude-rate-limits.json" false true ""
 # hostb is a Mac whose keychain ssh cannot read, and a Linux timer host that logs no phase=end line.
-: > "$FAKE_HOSTS/hostb/claude.out"
+echo 1 > "$FAKE_HOSTS/hostb/claude.rc"
 echo "$two_hours wrap-up-daily [7] round ok: repos=1 seconds=9" > "$FAKE_HOSTS/hostb/.orca/logs/wrap-up-daily.log"
 echo '{"hosts":["hosta","hostb"],"repos":["~/repo"]}' > "$tmp/config.json"
 export FLEET_HEALTH_CONFIG="$tmp/config.json"
-FLEET_HEALTH_HOSTS="hosta hostb" FLEET_HEALTH_DB_PROBE="db.test:5432" run --check
+FLEET_HEALTH_HOSTS="hosta hostb hostc" FLEET_HEALTH_DB_PROBE="db.test:5432" run --check
 [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "healthy fleet exits $rc"; }
 [ ! -s "$tmp/stdout" ] || fail "--check prints on a healthy fleet"
 [ -z "$(alerts)" ] || fail "healthy fleet has alerts: $(alerts)"
@@ -112,7 +116,7 @@ if grep -Eq ' --? |–|—' "$tmp/out/fleet-health-daily.md"; then fail "dash us
 [ "$(find "$tmp/out" -type f | wc -l | tr -d ' ')" = 2 ] || fail "leftover files in the report folder"
 
 # --- Every failure at once: each host and check is named, and only those.
-for host in down lowdisk fulldisk wrapfail wrapold wrapnone claudeacct claudeout claudeexp ghout agyout codexout daemon power runner db busy; do healthy "$host"; done
+for host in down lowdisk fulldisk wrapfail wrapold wrapnone claudeacct claudeout claudeexp claudehang ghout agyout codexout daemon power runner db busy; do healthy "$host"; done
 f=$FAKE_HOSTS
 : > "$f/down/unreachable"
 echo 104857599 > "$f/lowdisk/disk_kb" # 1 KB under 100 GB
@@ -121,8 +125,9 @@ wrap_end wrapfail "$two_hours" 1
 wrap_end wrapold "$seventeen_hours" 0
 rm "$f/wrapnone/.orca/logs/wrap-up-daily.log"
 agents claudeacct allowed "ssh:claudeacct" true true '"account_mismatch"'
-: > "$f/claudeout/claude.out" # signed out, and the usage reading came from another host
+echo 1 > "$f/claudeout/claude.rc" # signed out, and the usage reading came from another host
 agents claudeout allowed "same-org-peer:hosta" false true ""
+echo 142 > "$f/claudehang/claude.rc" # hit the time limit: a fresh usage reading must not hide it
 agents claudeexp unknown "ssh:claudeexp" false true '"claude_unknown"'
 : > "$f/ghout/gh.out"
 agents agyout allowed "ssh:agyout" false false '"agy_unavailable"'
@@ -145,6 +150,7 @@ P0 fulldisk disk
 P1 agyout agy
 P1 claudeacct claude
 P1 claudeexp claude
+P1 claudehang claude
 P1 claudeout claude
 P1 codexout codex
 P1 daemon orca_daemon
@@ -192,9 +198,22 @@ mkdir -p "$tmp/copy/script"
 cp "$root/script/fleet-health-check.sh" "$tmp/copy/script/"
 healthy coord
 cp "$f/coord/dotfiles/script/"*.sh "$tmp/copy/script/"
-HOME="$f/coord" FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" bash "$tmp/copy/script/fleet-health-check.sh" --out-dir "$tmp/out" > "$tmp/stdout" 2>&1 ||
+cp "$tmp/config.json" "$f/coord/config.json"
+HOME="$f/coord" FLEET_HEALTH_CONFIG='~/config.json' FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" bash "$tmp/copy/script/fleet-health-check.sh" --out-dir "$tmp/out" > "$tmp/stdout" 2>&1 ||
   { cat "$tmp/stdout" >&2; fail "config hosts plus this host should be healthy"; }
 grep -Fq "fleet health: healthy, 3 hosts" "$tmp/stdout" || fail "this host was not added to the config hosts"
+
+# --- The probe's own PATH: a bare one still finds node in the asdf shims, and Orca.app wins over an old copy.
+bare="$tmp/bare"
+mkdir -p "$bare/.asdf/shims" "$bare/.local/bin" "$bare/app" "$bare/dotfiles/script"
+cp -R "$root/script/lib" "$bare/dotfiles/script/"
+printf '#!/bin/sh\necho v77.1.2\n' > "$bare/.asdf/shims/node"
+printf '#!/bin/sh\necho 77.3.4\n' > "$bare/app/orca"
+printf '#!/bin/sh\necho 0.0.1\n' > "$bare/.local/bin/orca"
+chmod +x "$bare/.asdf/shims/node" "$bare/app/orca" "$bare/.local/bin/orca"
+env -i HOME="$bare" PATH=/usr/bin:/bin FLEET_ORCA_APP_BIN="$bare/app" bash "$root/script/fleet-health-check.sh" --probe "" > "$tmp/probe"
+grep -Fxq "version node 77.1.2" "$tmp/probe" || fail "node in the asdf shims is not found: $(grep 'version node' "$tmp/probe")"
+grep -Fxq "version orca 77.3.4" "$tmp/probe" || fail "an old orca copy wins: $(grep 'version orca' "$tmp/probe")"
 
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>

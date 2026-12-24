@@ -131,7 +131,7 @@ probe_host_check() { # <dotfiles> <db targets>
 }
 
 probe_main() { # <db targets> <repo>...
-  local db=$1 dotfiles=${FLEET_HEALTH_DOTFILES:-$HOME/dotfiles} os orca_dir part work
+  local db=$1 dotfiles=${FLEET_HEALTH_DOTFILES:-$HOME/dotfiles} os orca_dir part work shims
   shift
   export LC_ALL=C
   export PATH="${FLEET_HEALTH_PATH:-$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH}"
@@ -139,8 +139,11 @@ probe_main() { # <db targets> <repo>...
     # shellcheck source=script/lib/find-orca-dir.sh disable=SC1091
     . "$dotfiles/script/lib/find-orca-dir.sh"
     orca_dir=$(find_orca_dir)
-    [ -z "$orca_dir" ] || PATH="$PATH:$orca_dir"
+    [ -z "$orca_dir" ] || PATH="$orca_dir:$PATH" # ahead of an old copy in ~/.local/bin
   fi
+  # node comes from asdf on fleet hosts, and a scheduled run or plain ssh may start without the shims.
+  shims="${ASDF_DATA_DIR:-$HOME/.asdf}/shims"
+  [ -n "${FLEET_HEALTH_PATH:-}" ] || [ ! -d "$shims" ] || PATH="$shims:$PATH"
   os=$(uname -s)
   echo "os $os"
   # All parts run at once. Each prints in one write when it ends, so a slow part never costs the host the others.
@@ -213,7 +216,7 @@ def clean(text):
 def load_config():
     """The fleet-pull config (hosts, repos), or {} when no file exists."""
     state = ENV.get("AGENT_STATE_DIR") or os.path.expanduser("~/agent-state")
-    named = ENV.get("FLEET_HEALTH_CONFIG") or ENV.get("FLEET_PULL_CONFIG")
+    named = os.path.expanduser(ENV.get("FLEET_HEALTH_CONFIG") or ENV.get("FLEET_PULL_CONFIG") or "")
     paths = [named] if named else [
         os.path.expanduser("~/.claude/state/fleet-pull.config.json"),
         os.path.join(state, "fleet-pull.json"),
@@ -251,7 +254,10 @@ def run(cmd, timeout, stdin=None, env=None):
     try:
         return p.communicate(stdin, timeout=timeout)[0], p.returncode
     except subprocess.TimeoutExpired:
-        os.killpg(p.pid, signal.SIGKILL)
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass  # it ended right at the time limit
         return p.communicate()[0], None
 
 
@@ -383,8 +389,12 @@ def check_claude(got, host, agents):
     verdict = gate.get("verdict")
     if verdict not in ("allowed", "blocked"):
         return "P1", f"{detail}, usage gate has no reading (login expired or usage unreadable)"
-    if level != "ok" and got["os"] == ["Darwin"] and host.lower() != LOCAL.lower() \
-            and not gate.get("carried") and str(gate.get("source", "")).startswith("ssh:"):
+    # usage-gate.py names a reading from the host itself "ssh:<host> ...", and its cached copy by the host's own file. One
+    # borrowed from another host is "same-org-peer:<other>" and proves nothing about this login.
+    source = str(gate.get("source", ""))
+    own_reading = source.startswith("ssh:") or source.endswith(f"/hosts/{host}/claude-rate-limits.json")
+    if got.get("login_claude") == ["out"] and got["os"] == ["Darwin"] and host.lower() != LOCAL.lower() \
+            and own_reading and not gate.get("carried"):
         # ssh cannot open a Mac's login keychain, so "logged out" proves nothing there. The host's own fresh reading does.
         return "ok", f"fresh usage reading from the host, usage gate {verdict} (ssh cannot read the Mac keychain)"
     return level, f"{detail}, usage gate {verdict}"
@@ -430,7 +440,8 @@ def check_toolchain(got, facts):
     facts["versions"] = versions
     broken = [t for t in ("node", "bun", "git", "orca") if versions.get(t, "unreadable") in ("missing", "unreadable")]
     if broken:
-        return "P1", "; ".join(f"{t} {versions.get(t, 'unreadable')}" for t in broken)
+        return "P1", "; ".join(f"{t} is not installed" if versions.get(t) == "missing"
+                               else f"{t} does not run: `{t} --version` gives no version" for t in broken)
     return "ok", ", ".join(f"{t} {v}" for t, v in versions.items())
 
 
