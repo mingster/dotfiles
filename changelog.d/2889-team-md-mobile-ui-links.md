@@ -1,0 +1,1 @@
+Name the iOS and Android UI standards in `templates/agent-team/docs/agents/team.md` by full path so `script/check-agent-guide.sh` finds them, and run that check on the shipped guide in `script/tests/check-agent-guide.test.sh` (#2889).
