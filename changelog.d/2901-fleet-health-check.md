@@ -1,0 +1,1 @@
+- `script/fleet-health-check.sh` checks every configured fleet host in one run: ssh, load, RAM, disk, the last wrap-up round, dead worktrees, orphan headless browsers, claude, agy, gh and codex logins, host readiness, tool versions, GitHub runners and the dev database port. It writes `fleet-health-daily.json` and `fleet-health-daily.md` and exits 1 on any P0 or P1 alert. (#2901)
