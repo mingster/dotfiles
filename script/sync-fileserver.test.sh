@@ -447,6 +447,8 @@ bi_manifest "$bi/m-false.json" "~/$bi_rel" false
 bi_manifest "$bi/m-omit.json" "~/$bi_rel" omit
 secret_globs=('.[eE][nN][vV]*' '*[sS][eE][cC][rR][eE][tT]*' '*[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL]*'
   '*[tT][oO][kK][eE][nN]*' '*.[kK][eE][yY]' '*.[pP][eE][mM]')
+# The planned commands in $out. Newer bash versions print host:~/ as host:\~/, so drop that backslash.
+plans() { sed -n 's/\\~/~/g; /^dry-run: rsync -rtum /p' <<<"$out"; }
 # Every printed command leads with the mandatory excludes, carries all secret patterns and never deletes.
 plans_are_safe() {
   local line glob
@@ -462,7 +464,7 @@ plans_are_safe() {
 # 11. --dry-run on source_host plans a pull and a push for every target and contacts no host
 bi_reset
 bi_run bot-host --dry-run --config "$bi/m.json"
-plan=$(grep '^dry-run: rsync -rtum ' <<<"$out" || true)
+plan=$(plans)
 if [ "$rc" -eq 0 ] && [ "$(grep -c . <<<"$plan")" -eq 4 ] && plans_are_safe "$plan" && [ ! -e "$bi/ssh.log" ] \
   && grep -qF -- "-- peer-a:~/$bi_rel/ $bi/bot-host/$bi_rel/" <<<"$plan" \
   && grep -qF -- "-- $bi/bot-host/$bi_rel/ peer-a:~/$bi_rel/" <<<"$plan" \
@@ -477,7 +479,7 @@ fi
 FAKE_NAME=Peer-A
 bi_run peer-a --dry-run --config "$bi/m.json"
 FAKE_NAME=""
-plan=$(grep '^dry-run: rsync -rtum ' <<<"$out" || true)
+plan=$(plans)
 if [ "$rc" -eq 0 ] && [ "$(grep -c . <<<"$plan")" -eq 2 ] && plans_are_safe "$plan" && [ ! -e "$bi/ssh.log" ] \
   && grep -qF -- "-- $bi/peer-a/$bi_rel/ bot-host:~/$bi_rel/" <<<"$(head -n 1 <<<"$plan")" \
   && grep -qF -- "-- bot-host:~/$bi_rel/ $bi/peer-a/$bi_rel/" <<<"$(tail -n 1 <<<"$plan")"; then
@@ -622,6 +624,40 @@ if [ "$rc_far" -eq 1 ] && grep -q 'refused bot-support (path on peer-a resolves'
   ok "bidirectional refuses a folder that links into secrets/ on either side"
 else
   bad "link into secrets/ should be refused (rc=$rc_far/$rc): $out_far / $out"
+fi
+
+# 19b. Negative: a link written as "Secrets" is refused too, since macOS opens the same folder for either case
+rm -rf "${bi:?}/peer-a/$bi_rel"
+mkdir -p "$bi/peer-a/projects/example.app/Secrets"
+ln -s ../Secrets "$bi/peer-a/$bi_rel"
+for m in m m-local-one-way; do
+  [ "$m" = m ] || jq '.entries[0] |= (.bidirectional = false | .source_host = "local" | .targets = ["bot-host"])' \
+    "$bi/m.json" >"$bi/$m.json"
+  bi_run peer-a --non-blocking --config "$bi/$m.json"
+  if [ "$rc" -eq 1 ] && grep -q 'refused bot-support (resolved path' <<<"$out" && [ ! -e "$bi/ssh.log" ] \
+    && [ ! -e "$bi/bot-host/$bi_rel/plain.txt" ]; then
+    ok "refuses a local link into Secrets/ in another case ($m)"
+  else
+    bad "link into Secrets/ should be refused ($m, rc=$rc): $out"
+  fi
+done
+
+# 19c. A local folder that cannot be created is reported, and the next entry still syncs
+bi_reset
+rm -rf "${bi:?}/peer-a/$bi_rel"
+ln -s missing-folder/sub "$bi/peer-a/$bi_rel"
+mkdir -p "$bi/peer-a/projects/example.app/fileServer/sales"
+printf 'from a\n' >"$bi/peer-a/projects/example.app/fileServer/sales/s.txt"
+jq '.entries += [.entries[0] | .label = "bot-sales" | .path |= sub("support$"; "sales")]' "$bi/m.json" >"$bi/m-two.json"
+bi_run peer-a --non-blocking --config "$bi/m-two.json"
+rc_nb=$rc out_nb=$out
+bi_run peer-a --config "$bi/m-two.json"
+if [ "$rc_nb" -eq 0 ] && grep -q '^warn: .*cannot create .* for bot-support' <<<"$out_nb" \
+  && grep -q '^ok   bot-sales' <<<"$out_nb" && [ -f "$bi/bot-host/projects/example.app/fileServer/sales/s.txt" ] \
+  && [ "$rc" -eq 1 ] && grep -q '^fail: .*cannot create .* for bot-support' <<<"$out"; then
+  ok "a local folder that cannot be created is reported and later entries still sync"
+else
+  bad "local mkdir failure (rc=$rc_nb/$rc): $out_nb / $out"
 fi
 
 # 20. Negative: an unsafe source_host name is refused on a peer

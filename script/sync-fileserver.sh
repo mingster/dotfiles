@@ -84,8 +84,12 @@ collapse_slashes() {
   printf '%s\n' "$1" | sed -E 's|/+|/|g; s|(.+)/$|\1|'
 }
 
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+# Any case: on macOS "Secrets" opens the same folder as "secrets", and a resolved link keeps the case it was written in.
 is_forbidden_path() {
-  local norm=$1
+  local norm
+  norm=$(lower "$1")
   case "$norm" in
     /opt/secrets-gate|/opt/secrets-gate/*) return 0 ;;
   esac
@@ -138,8 +142,6 @@ host_is_local_any_case() {
   full_h=$(hostname 2>/dev/null || echo "")
   [ -n "$want" ] && { [ "$want" = "$(lower "$short_h")" ] || [ "$want" = "$(lower "$full_h")" ]; }
 }
-
-lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 
 # rsync has no case insensitive filter, so spell out both cases of each letter.
 any_case() {
@@ -266,8 +268,8 @@ while [ "$i" -lt "$entry_count" ]; do
   # A bidirectional path also goes to a remote shell as an rsync source, so allow only plain characters.
   if [ "$bidirectional" -eq 1 ]; then
     plain_path='^~?/[A-Za-z0-9/._-]+$'
-    if ! [[ "$raw_path" =~ $plain_path ]] || is_forbidden_path "$(lower "$raw_norm")"; then
-      echo "sync-fileserver: refused $label (unsafe or forbidden bidirectional path: $raw_path)" >&2
+    if ! [[ "$raw_path" =~ $plain_path ]]; then
+      echo "sync-fileserver: refused $label (unsafe bidirectional path: $raw_path)" >&2
       overall_rc=1
       i=$((i + 1))
       continue
@@ -290,7 +292,12 @@ while [ "$i" -lt "$entry_count" ]; do
   fi
 
   if [ -e "$local_path" ] || [ -L "$local_path" ] || [ "$bidirectional" -eq 1 ]; then
-    real_path=$(resolve_realpath "$local_path")
+    if ! real_path=$(resolve_realpath "$local_path"); then
+      echo "sync-fileserver: refused $label (cannot resolve $raw_path)" >&2
+      overall_rc=1
+      i=$((i + 1))
+      continue
+    fi
     real_norm=$(collapse_slashes "$real_path")
     if is_forbidden_path "$real_norm"; then
       echo "sync-fileserver: refused $label (resolved path lies inside secrets/ or /opt/secrets-gate/: $raw_path)" >&2
@@ -332,7 +339,11 @@ while [ "$i" -lt "$entry_count" ]; do
 
   if [ "$bidirectional" -eq 1 ] && [ ! -e "$local_path" ]; then
     if [ -d "$(checkout_dir "$local_path")" ]; then
-      [ "$dry_run" -eq 1 ] || mkdir -p -- "$local_path"
+      if [ "$dry_run" -eq 0 ] && ! mkdir -p -- "$local_path" 2>/dev/null; then
+        host_failure "cannot create $raw_path on this host for $label"
+        i=$((i + 1))
+        continue
+      fi
     elif [ "$on_peer" -eq 1 ]; then
       echo "skip $label (no checkout at $(checkout_dir "$raw_path") on this host)"
       i=$((i + 1))
