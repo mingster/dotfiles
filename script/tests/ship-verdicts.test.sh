@@ -1,0 +1,562 @@
+#!/usr/bin/env bash
+# Which Reviews and Verdicts ship.sh counts: --verdict-from, a mergeable reread, an answered Review FAIL, and the
+# secops-finops Verdict.
+# Split from ship.test.sh so the parts run on different CI shards (#2900).
+# The fixture copies ship.config.example.json: a change to it selects the tests that name it, so keep the name here.
+set -uo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=script/tests/lib/asdf-pin.sh disable=SC1091
+. "$here/tests/lib/asdf-pin.sh"
+# shellcheck source=script/tests/lib/ship-fixture.sh disable=SC1091
+. "$here/tests/lib/ship-fixture.sh"
+
+# --verdict-from: generated team copies land on the Verdict of the matching MERGED dotfiles PR (ported from the old merge script)
+{
+  ship_generated_copies_setup
+  src MERGED "$(one "$GOOD")"
+  vf "verdict-from refuses without local config" 1 "no configured verdict_from_repos"
+  printf '{"verdict_from_repos":["example/repo","acme/project-beta"]}\n' > "$fx/script/ship.local.json"
+  vf "generated copies land on the dotfiles PR Verdict" 0 "generated team copies"
+  vf "verdict-from refuses an unconfigured repo" 1 "repo is not configured" other/repo
+  src OPEN "$(one "$GOOD")";  vf "verdict-from refuses an unmerged dotfiles PR" 1 "not MERGED"
+  src MERGED "$(one "$BADF")"; vf "verdict-from refuses a FAIL Verdict" 1 "no passing Verdict"
+  src MERGED "$(one "${GOOD//$DH/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}")"; vf "verdict-from refuses a Verdict for another head" 1 "no passing Verdict"
+  src MERGED "$(jq -nc --arg g "$GOOD" --arg f "$BADF" '[{body:$g},{body:$f}]')"; vf "verdict-from: a newer FAIL beats an older PASS" 1 "FAIL Verdict"
+  src MERGED "$(jq -nc --arg g "$GOOD" --arg f "$BADF" '[{body:$f},{body:$g}]')"; vf "verdict-from: an older FAIL beside a newer PASS refuses" 1 "FAIL Verdict"
+  src MERGED "$(jq -nc --arg g "$GOOD" '[{body:$g,edited:true}]')"; vf "verdict-from: an edited Verdict is refused" 1 "edited or minimized"
+  src MERGED "$(jq -nc --arg g "$GOOD" '[{body:$g,minimized:true}]')"; vf "verdict-from: a minimized Verdict is refused" 1 "edited or minimized"
+  src MERGED "$(jq -nc --arg g "$GOOD" '[{body:$g,edited:true},{body:$g}]')"; vf "verdict-from: a fresh Verdict after an edited one lands" 0 "generated team copies"
+  src MERGED "$(jq -nc --arg g "$GOOD" --arg f "$BADF" '[{body:$f,edited:true},{body:$g}]')"; vf "verdict-from: an edited FAIL still refuses" 1 "FAIL Verdict"
+  src MERGED "$(one "Verdict: PASS head=$DH verifier=ctx_verify author=ctx_verify agent=claude model=opus")"; vf "verdict-from: author equal to verifier is refused" 1 "author cannot supply"
+  src MERGED "$(one "Verdict: PASS head=$DH verifier=ctx_verify author=ctx_author")"; vf "verdict-from: a Verdict without agent and model is refused" 1 "does not record the verifier agent and model"
+  src MERGED "$(one "$GOOD")" "Builder: agent=claude model=opus"; vf "verdict-from: verifier with the builder's agent and model is refused" 1 "same agent and model as the builder"
+  src MERGED "$(one "$GOOD")" "no builder here"; vf "verdict-from: a source PR without a Builder line is refused" 1 "no 'Builder: agent=<agent> model=<model>' line"
+  src MERGED "$(one "$GOOD")"
+  # The sync result equals the origin/main render, so the verdict lane does not call it a hand edit.
+  # The Verdict gate still applies.
+  : > "$MF_GH_LOG"; SHIP_OUT=$(bash "$fx/script/ship.sh" --repo example/repo --pr 200 2>&1); SHIP_RC=$?
+  if [ "$SHIP_RC" -ne 0 ] && grep -Fq "missing Verdict comment" <<<"$SHIP_OUT" && ! grep -Fq "edits generated team copy" <<<"$SHIP_OUT"; then
+    ok "render-equal generated copies pass the verdict lane and still need a Verdict"
+  else
+    bad "render-equal generated copies pass the verdict lane and still need a Verdict" "rc=$SHIP_RC out=$SHIP_OUT"
+  fi
+  # Header string alone is not a generated copy
+  g checkout -q -B feat-gen "$base_sha"
+  printf '<!-- Generated from dotfiles templates/agent-team/.agents/skills/x by script/sync-team-skills.sh, do not edit. -->\n' > "$MF_REPO/spoof.md"
+  g add -A && g commit -qm spoof && sp=$(g rev-parse HEAD)
+  mkpr 200 "$sp" '["spoof.md"]' "Body"; set_checks 200 "$green_checks"
+  vf "verdict-from refuses a file that only carries the header string" 1 "spoof.md is not"
+  # Hand edited generated copy fails agent-team.sh check
+  g checkout -q -B feat-gen "$base_sha"; echo "hand edit" >> "$MF_REPO/docs/agents/team.md"
+  g add -A && g commit -qm edit && he=$(g rev-parse HEAD)
+  mkpr 200 "$he" '["docs/agents/team.md"]' "Body"; set_checks 200 "$green_checks"
+  vf "verdict-from refuses a hand edited generated copy" 1 "agent-team.sh check fails"
+  # Symlink in a managed path
+  g checkout -q -B feat-gen "$base_sha"; ln -sf /etc/passwd "$MF_REPO/docs/agents/team.md"
+  g add -A && g commit -qm link && ln_h=$(g rev-parse HEAD)
+  mkpr 200 "$ln_h" '["docs/agents/team.md"]' "Body"; set_checks 200 "$green_checks"
+  vf "verdict-from refuses a symlink inside a managed path" 1 "refuses symlink"
+  # Unmerged template edits must not vouch for themselves
+  echo "unmerged template edit" >> "$fx/templates/agent-team/docs/agents/team.md"
+  vf "verdict-from refuses when the dotfiles tree differs from origin/main for templates/agent-team" 1 "not at origin/main"
+  "$MF_REAL_GIT" -C "$fx" checkout -q -- templates/agent-team
+  echo untracked > "$fx/templates/agent-team/untracked-template.md"
+  vf "verdict-from refuses an untracked file under templates/agent-team" 1 "not at origin/main"
+  rm -f "$fx/templates/agent-team/untracked-template.md"
+
+  # Pinned bump PRs (#1247): the copies are checked against the template at the head's .claude/agent-team-pin.
+  fxg() { "$MF_REAL_GIT" -C "$fx" -c user.name=t -c user.email=t@example.invalid "$@"; }
+  fx_tpl="$fx/templates/agent-team/docs/agents/team.md"
+  pin_p=$(fxg rev-parse HEAD)
+  pin_branch() { # <dotfiles dir to sync from> -> sets pin_head, pin_files
+    g checkout -q -B feat-gen "$base_sha"
+    DOTFILES="$1" bash "$1/script/agent-team.sh" sync "$MF_REPO" --project-name acme >/dev/null 2>&1
+  }
+  pin_commit() {
+    g add -A && g commit -qm bump && g push -q -f origin feat-gen
+    pin_head=$(g rev-parse HEAD)
+    pin_files=$(g diff --name-only "$base_sha" "$pin_head" | jq -Rsc 'split("\n")[:-1]')
+    mkpr 200 "$pin_head" "$pin_files" "Body"; set_checks 200 "$green_checks"
+  }
+  pin_branch "$fx"; pin_commit
+  if [ "$(g show "$pin_head:.claude/agent-team-pin")" = "$pin_p" ]; then
+    vf "verdict-from: a bump PR with pin = origin/main passes" 0 "generated team copies"
+  else
+    bad "verdict-from: a bump PR with pin = origin/main passes" "pin not written: $(g show "$pin_head:.claude/agent-team-pin" 2>&1)"
+  fi
+  # A template change lands on dotfiles main: the bump PR pinned at the older commit still passes.
+  printf '\nA later template change.\n' >> "$fx_tpl"
+  fxg commit -qam 'template change'; fxg update-ref refs/remotes/origin/main HEAD
+  vf "verdict-from: a bump PR pinned before a later template change still passes" 0 "generated team copies"
+  # A pin that is not an ancestor of dotfiles origin/main.
+  pin_branch "$fx"; printf '%s\n' 0123456789abcdef0123456789abcdef01234567 > "$MF_REPO/.claude/agent-team-pin"; pin_commit
+  vf "verdict-from: a non-ancestor pin is refused" 1 "not an ancestor of dotfiles origin/main"
+  # Copies rendered from the newer template but pinned at the older commit do not match the render at the pin.
+  pin_branch "$fx"; printf '%s\n' "$pin_p" > "$MF_REPO/.claude/agent-team-pin"; pin_commit
+  vf "verdict-from: a copy that does not match the render at the pin is refused" 1 "agent-team.sh check fails"
+  fxg checkout -q "$pin_p" -- templates; fxg commit -qam "restore template"; fxg update-ref refs/remotes/origin/main HEAD
+  g checkout -q -B feat-gen "$base_sha"
+} </dev/null
+
+# GitHub reports mergeable UNKNOWN until it has calculated the merge. ship.sh rereads, then refuses.
+mergeable_pr() { # <number> <branch>
+  mf_pr_add "$1" "$2" "Body"
+  local h
+  h=$(jq -r .headRefOid "$MF_GH_DIR/pr-$1.json")
+  mf_self_review "$1" "$h"
+  set_checks "$1" "$green_checks"
+  post_verdict "$1" PASS "$h"
+  jq '.mergeable = "UNKNOWN"' "$MF_GH_DIR/pr-$1.json" > "$MF_GH_DIR/pr-$1.json.tmp" && mv "$MF_GH_DIR/pr-$1.json.tmp" "$MF_GH_DIR/pr-$1.json"
+}
+
+mkdir -p "$MF_DIR/flipbin"
+cat > "$MF_DIR/gh-flip" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-} ${2:-}" = "pr view" ]; then
+  n=0
+  [ -f "$MERGEABLE_VIEWS" ] && n=$(cat "$MERGEABLE_VIEWS")
+  n=$((n + 1))
+  printf '%s\n' "$n" > "$MERGEABLE_VIEWS"
+  if [ "$n" -ge 2 ] && [ -n "${MERGEABLE_FLIP_PR:-}" ]; then
+    f="$MF_GH_DIR/pr-${MERGEABLE_FLIP_PR}.json"
+    jq '.mergeable = "MERGEABLE"' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+  fi
+fi
+exec "$MF_BIN/gh" "$@"
+EOF
+chmod +x "$MF_DIR/gh-flip"
+ln -sf "$MF_DIR/gh-flip" "$MF_DIR/flipbin/gh"
+
+mergeable_pr 3019 feat-unknown-then-mergeable
+: > "$MF_GH_LOG"
+: > "$MF_DIR/mergeable-views"
+SHIP_OUT=$(
+  SHIP_MERGEABLE_WAIT=0 SHIP_MERGEABLE_REREADS=3 \
+  MERGEABLE_VIEWS="$MF_DIR/mergeable-views" MERGEABLE_FLIP_PR=3019 \
+  PATH="$MF_DIR/flipbin:$PATH" \
+  bash "$here/ship.sh" --repo example/repo --pr 3019 2>&1
+)
+SHIP_RC=$?
+views_before_merge=$(awk '/gh pr view / { n++ } /gh pr merge / { print n; exit }' "$MF_GH_LOG")
+if [ "$SHIP_RC" -eq 0 ] && [[ "$SHIP_OUT" =~ ^shipped\ PR\ 3019\ as\ [0-9a-f]{40}$ ]] \
+  && [ "${views_before_merge:-0}" -ge 2 ] \
+  && grep -q "gh pr merge 3019 --repo example/repo --squash --match-head-commit" "$MF_GH_LOG"; then
+  ok "UNKNOWN mergeable rereads and then merges"
+else
+  bad "UNKNOWN mergeable rereads and then merges" "rc=$SHIP_RC views=${views_before_merge:-0} out=$SHIP_OUT"
+fi
+
+mergeable_pr 3020 feat-unknown-stays
+: > "$MF_GH_LOG"
+SHIP_OUT=$(SHIP_MERGEABLE_WAIT=0 SHIP_MERGEABLE_REREADS=3 bash "$here/ship.sh" --repo example/repo --pr 3020 2>&1)
+SHIP_RC=$?
+unknown_views=$(grep -c 'gh pr view 3020 ' "$MF_GH_LOG" || true)
+if [ "$SHIP_RC" -ne 0 ] && [ "$unknown_views" -ge 2 ] && [ "$unknown_views" -le 5 ] \
+  && grep -Fq "mergeable=UNKNOWN" <<<"$SHIP_OUT" && ! grep -q "pr merge" "$MF_GH_LOG"; then
+  ok "UNKNOWN mergeable rereads a few times and then refuses"
+else
+  bad "UNKNOWN mergeable rereads a few times and then refuses" "rc=$SHIP_RC views=$unknown_views out=$SHIP_OUT"
+fi
+
+# 1200. The default wait is 4 s and 15 rereads (60 s in all), not 20 s and 3.
+mergeable_pr 3021 feat-unknown-default-wait
+: > "$MF_GH_LOG"
+mkdir -p "$MF_DIR/sleepbin"
+printf '#!/usr/bin/env bash\necho "$1" >> "%s/sleeps"\n' "$MF_DIR" > "$MF_DIR/sleepbin/sleep"
+chmod +x "$MF_DIR/sleepbin/sleep"
+: > "$MF_DIR/sleeps"
+SHIP_OUT=$(env -u SHIP_MERGEABLE_WAIT -u SHIP_MERGEABLE_REREADS PATH="$MF_DIR/sleepbin:$PATH" bash "$here/ship.sh" --repo example/repo --pr 3021 2>&1)
+SHIP_RC=$?
+if [ "$SHIP_RC" -ne 0 ] && [ "$(wc -l <"$MF_DIR/sleeps" | tr -d ' ')" = 15 ] && [ "$(sort -u "$MF_DIR/sleeps")" = 4 ]; then
+  ok "default mergeable wait is 4 s with 15 rereads"
+else
+  bad "default mergeable wait is 4 s with 15 rereads" "rc=$SHIP_RC sleeps=$(tr '\n' ' ' <"$MF_DIR/sleeps") out=$SHIP_OUT"
+fi
+
+# A Review: FAIL at the merge head blocks the merge. A later Verdict: PASS does not
+# cover it. A later Review: PASS for that head, or a Countersign, does (#1070).
+code_head() { # <pr> <branch>
+  mf_pr_add "$1" "$2" "Body"
+  local h
+  h=$(jq -r .headRefOid "$MF_GH_DIR/pr-$1.json")
+  mf_self_review "$1" "$h"
+  set_checks "$1" "$green_checks"
+  printf '%s\n' "$h"
+}
+
+h1070=$(code_head 1070 feat-review-fail-verdict)
+gh pr comment 1070 --repo example/repo --body "Review: FAIL head=$h1070" >/dev/null
+post_verdict 1070 PASS "$h1070"
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1070
+if [ "$SHIP_RC" -ne 0 ] && [ "$(wc -l <<<"$SHIP_OUT" | tr -d ' ')" -eq 1 ] \
+  && grep -Fq "Review: FAIL at head ${h1070:0:12}" <<<"$SHIP_OUT" \
+  && ! grep -q "pr merge" "$MF_GH_LOG"; then
+  ok "Review FAIL at head then Verdict PASS refuses"
+else
+  bad "Review FAIL at head then Verdict PASS refuses" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+h1071=$(code_head 1071 feat-review-pass-only)
+gh pr comment 1071 --repo example/repo --body "Review: PASS head=$h1071" >/dev/null
+post_verdict 1071 PASS "$h1071"
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1071
+if [ "$SHIP_RC" -eq 0 ] && [[ "$SHIP_OUT" =~ ^shipped\ PR\ 1071\ as\ [0-9a-f]{40}$ ]] \
+  && grep -q "gh pr merge 1071 --repo example/repo --squash --match-head-commit $h1071" "$MF_GH_LOG"; then
+  ok "a PR whose only Review at the head is PASS still merges"
+else
+  bad "a PR whose only Review at the head is PASS still merges" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+h1072=$(code_head 1072 feat-review-fail-then-pass)
+gh pr comment 1072 --repo example/repo --body "Review: FAIL head=$h1072 model=opus" >/dev/null
+gh pr comment 1072 --repo example/repo --body "Review: PASS head=$h1072 model=opus" >/dev/null
+post_verdict 1072 PASS "$h1072"
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1072
+if [ "$SHIP_RC" -eq 0 ] && grep -q "gh pr merge 1072 --repo example/repo --squash --match-head-commit $h1072" "$MF_GH_LOG"; then
+  ok "a later Review PASS for the same head covers an earlier Review FAIL"
+else
+  bad "a later Review PASS for the same head covers an earlier Review FAIL" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+h1073=$(code_head 1073 feat-review-fail-countersign)
+gh pr comment 1073 --repo example/repo --body "Review: FAIL head=$h1073" >/dev/null
+gh pr comment 1073 --repo example/repo --body "Countersign: Elon head=$h1073 reason=covered the review fail" >/dev/null
+post_verdict 1073 PASS "$h1073"
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1073
+if [ "$SHIP_RC" -eq 0 ] && grep -q "gh pr merge 1073 --repo example/repo --squash --match-head-commit $h1073" "$MF_GH_LOG"; then
+  ok "a Countersign covers a Review FAIL at the head"
+else
+  bad "a Countersign covers a Review FAIL at the head" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+h1074=$(code_head 1074 feat-review-fail-other-head)
+other1074=$(printf 'd%.0s' {1..40})
+gh pr comment 1074 --repo example/repo --body "Review: FAIL head=$other1074" >/dev/null
+post_verdict 1074 PASS "$h1074"
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1074
+if [ "$SHIP_RC" -eq 0 ] && grep -q "gh pr merge 1074 --repo example/repo --squash --match-head-commit $h1074" "$MF_GH_LOG"; then
+  ok "a Review FAIL at another head does not block"
+else
+  bad "a Review FAIL at another head does not block" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+h1075=$(code_head 1075 feat-review-fail-again)
+gh pr comment 1075 --repo example/repo --body "Review: FAIL head=$h1075 model=opus" >/dev/null
+gh pr comment 1075 --repo example/repo --body "Review: PASS head=$h1075 model=opus" >/dev/null
+gh pr comment 1075 --repo example/repo --body "Review: FAIL head=$h1075 model=opus" >/dev/null
+post_verdict 1075 PASS "$h1075"
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1075
+if [ "$SHIP_RC" -ne 0 ] && grep -Fq "Review: FAIL at head ${h1075:0:12}" <<<"$SHIP_OUT" \
+  && ! grep -q "pr merge" "$MF_GH_LOG"; then
+  ok "a Review FAIL after a Review PASS still refuses"
+else
+  bad "a Review FAIL after a Review PASS still refuses" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+h1076=$(code_head 1076 feat-review-edited-pass)
+gh pr comment 1076 --repo example/repo --body "Review: FAIL head=$h1076 model=opus" >/dev/null
+gh pr comment 1076 --repo example/repo --body "Review: PASS head=$h1076 model=opus" >/dev/null
+mf_comment_flag 1076 1 edited true
+post_verdict 1076 PASS "$h1076"
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1076
+if [ "$SHIP_RC" -ne 0 ] && grep -Fq "Review: FAIL at head ${h1076:0:12}" <<<"$SHIP_OUT" \
+  && ! grep -q "pr merge" "$MF_GH_LOG"; then
+  ok "an edited Review PASS does not cover a Review FAIL"
+else
+  bad "an edited Review PASS does not cover a Review FAIL" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+# A Review PASS from another model does not cover a Review FAIL at the head (#1770).
+h1770=$(code_head 1770 feat-split-review)
+gh pr comment 1770 --repo example/repo --body "Review: FAIL head=$h1770 model=gemini" >/dev/null
+gh pr comment 1770 --repo example/repo --body "Review: PASS head=$h1770 model=opus" >/dev/null
+post_verdict 1770 PASS "$h1770"
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1770
+if [ "$SHIP_RC" -ne 0 ] && grep -Fq "Review: FAIL at head ${h1770:0:12}" <<<"$SHIP_OUT" \
+  && ! grep -q "pr merge" "$MF_GH_LOG"; then
+  ok "a Review PASS from another model does not cover a Review FAIL"
+else
+  bad "a Review PASS from another model does not cover a Review FAIL" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+h1771=$(code_head 1771 feat-split-review-same-model)
+gh pr comment 1771 --repo example/repo --body "Review: FAIL head=$h1771 model=gemini" >/dev/null
+gh pr comment 1771 --repo example/repo --body "Review: PASS head=$h1771 model=gemini" >/dev/null
+post_verdict 1771 PASS "$h1771"
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1771
+if [ "$SHIP_RC" -eq 0 ] && grep -q "gh pr merge 1771 --repo example/repo --squash --match-head-commit $h1771" "$MF_GH_LOG"; then
+  ok "a later Review PASS from the model that posted the FAIL covers it"
+else
+  bad "a later Review PASS from the model that posted the FAIL covers it" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+h1772=$(code_head 1772 feat-split-review-answered)
+gh pr comment 1772 --repo example/repo --body "Review: FAIL head=$h1772 model=gemini
+- the total ignores the discount" >/dev/null
+gh pr comment 1772 --repo example/repo --body "Review: PASS head=$h1772 model=opus" >/dev/null
+gh pr comment 1772 --repo example/repo --body "Verdict: PASS head=$h1772 verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+> Review: FAIL head=$h1772 model=gemini
+Does not hold: the discount is applied in cart.php line 40, the test covers it." >/dev/null
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1772
+if [ "$SHIP_RC" -eq 0 ] && grep -q "gh pr merge 1772 --repo example/repo --squash --match-head-commit $h1772" "$MF_GH_LOG"; then
+  ok "a Verdict that quotes the Review FAIL and says why it does not hold ships"
+else
+  bad "a Verdict that quotes the Review FAIL and says why it does not hold ships" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+h1773=$(code_head 1773 feat-split-review-quote-no-reason)
+gh pr comment 1773 --repo example/repo --body "Review: FAIL head=$h1773 model=gemini" >/dev/null
+gh pr comment 1773 --repo example/repo --body "Review: PASS head=$h1773 model=opus" >/dev/null
+gh pr comment 1773 --repo example/repo --body "Verdict: PASS head=$h1773 verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+> Review: FAIL head=$h1773 model=gemini" >/dev/null
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1773
+if [ "$SHIP_RC" -ne 0 ] && grep -Fq "Review: FAIL at head ${h1773:0:12}" <<<"$SHIP_OUT" \
+  && ! grep -q "pr merge" "$MF_GH_LOG"; then
+  ok "a Verdict that quotes the Review FAIL with no reason does not cover it"
+else
+  bad "a Verdict that quotes the Review FAIL with no reason does not cover it" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+# Every FAIL at the head needs covering, and only the newest Verdict can answer one (#1770).
+h1774=$(code_head 1774 feat-two-fails)
+gh pr comment 1774 --repo example/repo --body "Review: FAIL head=$h1774 model=gemini" >/dev/null
+gh pr comment 1774 --repo example/repo --body "Review: FAIL head=$h1774 model=opus" >/dev/null
+gh pr comment 1774 --repo example/repo --body "Review: PASS head=$h1774 model=opus" >/dev/null
+post_verdict 1774 PASS "$h1774"
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1774
+if [ "$SHIP_RC" -ne 0 ] && grep -Fq "Review: FAIL at head ${h1774:0:12}" <<<"$SHIP_OUT" \
+  && ! grep -q "pr merge" "$MF_GH_LOG"; then
+  ok "covering only the newest of two Review FAILs still refuses"
+else
+  bad "covering only the newest of two Review FAILs still refuses" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+h1775b=$(code_head 1777 feat-superseded-answer)
+gh pr comment 1777 --repo example/repo --body "Review: FAIL head=$h1775b model=gemini" >/dev/null
+gh pr comment 1777 --repo example/repo --body "Verdict: PASS head=$h1775b verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+> Review: FAIL head=$h1775b model=gemini
+Does not hold: covered by the cart test." >/dev/null
+post_verdict 1777 PASS "$h1775b"
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1777
+if [ "$SHIP_RC" -ne 0 ] && grep -Fq "Review: FAIL at head ${h1775b:0:12}" <<<"$SHIP_OUT" \
+  && ! grep -q "pr merge" "$MF_GH_LOG"; then
+  ok "an older answering Verdict superseded by a plain Verdict does not cover the FAIL"
+else
+  bad "an older answering Verdict superseded by a plain Verdict does not cover the FAIL" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+# One Does not hold line answers only the FAIL it follows (#1770).
+h1778=$(code_head 1778 feat-two-fails-one-reason)
+gh pr comment 1778 --repo example/repo --body "Review: FAIL head=$h1778 model=gemini" >/dev/null
+gh pr comment 1778 --repo example/repo --body "Review: FAIL head=$h1778 model=opus" >/dev/null
+gh pr comment 1778 --repo example/repo --body "Verdict: PASS head=$h1778 verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+> Review: FAIL head=$h1778 model=gemini
+Does not hold: covered by the cart test.
+> Review: FAIL head=$h1778 model=opus" >/dev/null
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1778
+if [ "$SHIP_RC" -ne 0 ] && grep -Fq "Review: FAIL at head ${h1778:0:12}" <<<"$SHIP_OUT" \
+  && ! grep -q "pr merge" "$MF_GH_LOG"; then
+  ok "one Does not hold line does not answer a second quoted Review FAIL"
+else
+  bad "one Does not hold line does not answer a second quoted Review FAIL" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+# Split review in reverse order: Review: PASS (opus) first, then Review: FAIL (gemini) at the same head (#1772 note 3).
+h1779=$(code_head 1779 feat-split-review-pass-first)
+gh pr comment 1779 --repo example/repo --body "Review: PASS head=$h1779 model=opus" >/dev/null
+gh pr comment 1779 --repo example/repo --body "Review: FAIL head=$h1779 model=gemini
+- the total ignores the discount" >/dev/null
+post_verdict 1779 PASS "$h1779"
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1779
+if [ "$SHIP_RC" -ne 0 ] && grep -Fq "Review: FAIL at head ${h1779:0:12}" <<<"$SHIP_OUT" \
+  && ! grep -q "pr merge" "$MF_GH_LOG"; then
+  ok "a plain Verdict does not cover a Review FAIL posted after an earlier Review PASS from another model"
+else
+  bad "a plain Verdict does not cover a Review FAIL posted after an earlier Review PASS from another model" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+h1780=$(code_head 1780 feat-split-review-pass-first-answered)
+gh pr comment 1780 --repo example/repo --body "Review: PASS head=$h1780 model=opus" >/dev/null
+gh pr comment 1780 --repo example/repo --body "Review: FAIL head=$h1780 model=gemini
+- the total ignores the discount" >/dev/null
+gh pr comment 1780 --repo example/repo --body "Verdict: PASS head=$h1780 verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+> Review: FAIL head=$h1780 model=gemini
+Does not hold: the discount is applied in cart.php line 40, the test covers it." >/dev/null
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1780
+if [ "$SHIP_RC" -eq 0 ] && grep -q "gh pr merge 1780 --repo example/repo --squash --match-head-commit $h1780" "$MF_GH_LOG"; then
+  ok "a Verdict that quotes a Review FAIL posted after an earlier Review PASS from another model ships"
+else
+  bad "a Verdict that quotes a Review FAIL posted after an earlier Review PASS from another model ships" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+# A role= Verdict (secops-finops) is ignored by the Review FAIL cover check, like load_newest_verdict (#2361).
+h1781=$(code_head 1781 feat-review-fail-roled-later)
+gh pr comment 1781 --repo example/repo --body "Review: FAIL head=$h1781 model=gemini" >/dev/null
+gh pr comment 1781 --repo example/repo --body "Review: PASS head=$h1781 model=opus" >/dev/null
+gh pr comment 1781 --repo example/repo --body "Verdict: PASS head=$h1781 verifier=ctx_verifier author=ctx_author agent=claude model=opus
+
+> Review: FAIL head=$h1781 model=gemini
+Does not hold: covered by the cart test." >/dev/null
+gh pr comment 1781 --repo example/repo --body "Verdict: PASS head=$h1781 verifier=ctx_secops author=ctx_author agent=claude model=opus role=secops-finops" >/dev/null
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1781
+if [ "$SHIP_RC" -eq 0 ] && grep -q "gh pr merge 1781 --repo example/repo --squash --match-head-commit $h1781" "$MF_GH_LOG"; then
+  ok "a later role=secops-finops Verdict does not hide the qa Verdict's Does not hold override"
+else
+  bad "a later role=secops-finops Verdict does not hide the qa Verdict's Does not hold override" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+h1782=$(code_head 1782 feat-review-fail-roled-waive)
+gh pr comment 1782 --repo example/repo --body "Review: FAIL head=$h1782 model=gemini" >/dev/null
+gh pr comment 1782 --repo example/repo --body "Review: PASS head=$h1782 model=opus" >/dev/null
+post_verdict 1782 PASS "$h1782"
+gh pr comment 1782 --repo example/repo --body "Verdict: PASS head=$h1782 verifier=ctx_secops author=ctx_author agent=claude model=opus role=secops-finops
+
+> Review: FAIL head=$h1782 model=gemini
+Does not hold: covered by the cart test." >/dev/null
+: > "$MF_GH_LOG"
+run_ship --repo example/repo --pr 1782
+if [ "$SHIP_RC" -ne 0 ] && grep -Fq "Review: FAIL at head ${h1782:0:12}" <<<"$SHIP_OUT" \
+  && ! grep -q "pr merge" "$MF_GH_LOG"; then
+  ok "a role=secops-finops Verdict does not waive an uncovered Review FAIL"
+else
+  bad "a role=secops-finops Verdict does not waive an uncovered Review FAIL" "rc=$SHIP_RC out=$SHIP_OUT"
+fi
+
+# #2142: a PR that needs secops merges only with a role=secops-finops Verdict at its head.
+so_n=2100
+so_case() { # <body> [path]: opens a PR, ready except for Verdicts; sets so_pr, so_head
+  so_n=$((so_n + 1)); so_pr=$so_n
+  mf_pr_add "$so_pr" "feat-so-$so_pr" "$1" "${2:-so-$so_pr.txt}"
+  so_head=$(jq -r .headRefOid "$MF_GH_DIR/pr-$so_pr.json")
+  mf_self_review "$so_pr" "$so_head"; set_checks "$so_pr" "$green_checks"
+}
+so_secops() { # <pr> <result> <head> [verifier] [author] [agent/model, default claude/opus]
+  local am=${6:-claude/opus}
+  gh pr comment "$1" --repo example/repo --body "Verdict: $2 head=$3 verifier=${4:-ctx_secops} author=${5:-ctx_author} agent=${am%%/*} model=${am#*/} role=secops-finops" >/dev/null
+}
+so_expect() { # <name> <merged|refused> [message]
+  if [ "$2" = merged ]; then
+    if [ "$SHIP_RC" -eq 0 ] && [ "$(jq -r .state "$MF_GH_DIR/pr-$so_pr.json")" = MERGED ]; then ok "$1"; else bad "$1" "rc=$SHIP_RC out=$SHIP_OUT"; fi
+  elif [ "$SHIP_RC" -ne 0 ] && [ "$(jq -r .state "$MF_GH_DIR/pr-$so_pr.json")" = OPEN ] && grep -q -- "$3" <<<"$SHIP_OUT"; then ok "$1"; else bad "$1" "rc=$SHIP_RC out=$SHIP_OUT"; fi
+}
+printf 'Secops: required\nmore text\n' > "$so_dir/issue-900.txt"
+printf 'plain issue\nSecops: required later\n' > "$so_dir/issue-901.txt"
+
+so_case "Closes #900"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "Secops: required issue with only a qa Verdict refuses" refused 'needs secops-finops Verdict'
+run_ship --repo example/repo --pr "$so_pr" --dry-run; so_expect "dry-run reports the secops refusal the same way" refused "needs secops-finops Verdict at ${so_head:0:12}"
+
+so_case "Body" web/src/payments/x.ts; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "money path with only a qa Verdict refuses" refused 'needs secops-finops Verdict'
+
+so_case "Closes #900"; post_verdict "$so_pr" PASS "$so_head"; so_secops "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "qa PASS then secops PASS merges" merged
+
+so_case "Closes #900"; so_secops "$so_pr" PASS+NOTES "$so_head"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "secops PASS+NOTES then qa PASS merges" merged
+
+so_case "Closes #900"; so_secops "$so_pr" PASS "$(jq -r .baseRefOid "$MF_GH_DIR/pr-$so_pr.json")"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "secops PASS at an older head refuses" refused 'needs secops-finops Verdict'
+
+so_case "Closes #900"; so_secops "$so_pr" PASS "$so_head"; post_verdict "$so_pr" PASS "$so_head"; mf_comment_flag "$so_pr" 0 edited true
+run_ship --repo example/repo --pr "$so_pr"; so_expect "an edited secops PASS refuses" refused 'needs secops-finops Verdict'
+so_case "Closes #900"; so_secops "$so_pr" PASS "$so_head"; post_verdict "$so_pr" PASS "$so_head"; mf_comment_flag "$so_pr" 0 minimized true
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a minimized secops PASS refuses" refused 'needs secops-finops Verdict'
+
+so_case "Closes #900"; post_verdict "$so_pr" PASS "$so_head"; so_secops "$so_pr" PASS "$so_head" ctx_same ctx_same
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a secops PASS whose verifier is its author refuses" refused 'author cannot supply verifier verdict\|needs secops-finops'
+
+so_case "Closes #901"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a Secops line that is not exact does not need secops" merged
+
+so_case "Body"; post_verdict "$so_pr" PASS "$so_head" ctx_verifier ctx_author none
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a Verdict without agent and model still refuses as before" refused 'does not record the verifier agent'
+
+so_case "Closes #902"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a Closes line whose issue cannot be read refuses" refused 'cannot read linked issue #902'
+
+so_case "Body"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a PR that needs no secops merges on a qa PASS" merged
+
+# #2142 redesign: one bug class (an early exit grep in a pipeline under pipefail read as "no match"), plus the reviewer's gaps.
+# A long issue body with the Secops line first, and a long file list with the money path first, must not switch the gate off.
+{ echo 'Secops: required'; for i in $(seq 1 6000); do echo "filler line $i of a long issue body"; done; } > "$so_dir/issue-903.txt"
+so_case "Closes #903"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a long issue body with Secops: required first still refuses" refused 'needs secops-finops Verdict'
+so_case "Body" web/payments/x.ts; post_verdict "$so_pr" PASS "$so_head"
+jq '.files += [range(0; 6000) | {path: ("docs/long/f\(.).md"), filename: ("docs/long/f\(.).md"), additions: 1, deletions: 0}]' "$MF_GH_DIR/pr-$so_pr.json" > "$MF_GH_DIR/pr-$so_pr.tmp" && mv "$MF_GH_DIR/pr-$so_pr.tmp" "$MF_GH_DIR/pr-$so_pr.json"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a long file list with a money path first still refuses" refused 'needs secops-finops Verdict'
+
+# A later secops FAIL at the same head beats an older secops PASS.
+so_case "Closes #900"; so_secops "$so_pr" PASS "$so_head"; so_secops "$so_pr" FAIL "$so_head"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a later secops FAIL beats an older secops PASS" refused 'needs secops-finops Verdict'
+# A secops FAIL newest is read as the newest Verdict (the role field parses).
+so_case "Closes #900"; post_verdict "$so_pr" PASS "$so_head"; so_secops "$so_pr" FAIL "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a role=secops-finops FAIL newest still refuses, though the qa lane no longer reads it" refused 'needs secops-finops Verdict'
+# A role Verdict that is newest goes through the builder check like any Verdict.
+so_case "Closes #900"; post_verdict "$so_pr" PASS "$so_head"; so_secops "$so_pr" PASS "$so_head" ctx_secops ctx_author cursor/grok-4.7-high
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a secops Verdict from the builder's own agent and model refuses" refused 'same agent and model as the builder'
+# Verifier equals author: the secops PASS is older, so only the gate's own check can refuse it.
+so_case "Closes #900"; so_secops "$so_pr" PASS "$so_head" ctx_same ctx_same; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "an older secops PASS whose verifier is its author does not count" refused 'needs secops-finops Verdict'
+
+# A FAIL from one role blocks until a later Verdict from that role passes, whatever the other role posts (#2241).
+so_case "Closes #900"; post_verdict "$so_pr" FAIL "$so_head"; so_secops "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "qa FAIL then secops PASS at one head refuses" refused 'newest Verdict on PR .* is FAIL\|not answered by a later Verdict from the same role'
+so_case "Closes #900"; post_verdict "$so_pr" FAIL "$so_head"; so_secops "$so_pr" PASS "$so_head"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "qa FAIL, secops PASS, qa PASS merges" merged
+# An edited qa PASS does not clear the qa FAIL before it, and an edited qa FAIL still blocks (#2241).
+so_case "Closes #900"; post_verdict "$so_pr" FAIL "$so_head"; post_verdict "$so_pr" PASS "$so_head"; mf_comment_flag "$so_pr" 1 edited true; so_secops "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "an edited qa PASS does not clear an earlier qa FAIL" refused 'newest Verdict on PR .* is FAIL\|not answered by a later Verdict from the same role'
+so_case "Closes #900"; post_verdict "$so_pr" FAIL "$so_head"; mf_comment_flag "$so_pr" 0 edited true; so_secops "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "an edited qa FAIL still blocks" refused 'newest Verdict on PR .* is FAIL\|not answered by a later Verdict from the same role'
+so_case "Closes #900"; post_verdict "$so_pr" FAIL "$so_head"; post_verdict "$so_pr" PASS "$so_head"; mf_comment_flag "$so_pr" 1 minimized true; so_secops "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a minimized qa PASS does not clear an earlier qa FAIL" refused 'newest Verdict on PR .* is FAIL\|not answered by a later Verdict from the same role'
+# A rename away from a money path is gated on its old path (#2241).
+so_case "Body" web/app/x.ts; post_verdict "$so_pr" PASS "$so_head"
+jq '.files[0].previous_filename = "web/payments/x.ts"' "$MF_GH_DIR/pr-$so_pr.json" > "$MF_GH_DIR/pr-$so_pr.tmp" && mv "$MF_GH_DIR/pr-$so_pr.tmp" "$MF_GH_DIR/pr-$so_pr.json"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a rename away from a money path needs secops" refused 'needs secops-finops Verdict'
+
+# Link forms GitHub accepts: "Closes: #N" and a full issue URL.
+so_case "Closes: #900"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "Closes: #N is checked for Secops: required" refused 'needs secops-finops Verdict'
+so_case "Fixes https://github.com/example/repo/issues/900"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a full issue URL is checked for Secops: required" refused 'needs secops-finops Verdict'
+so_case "Closes: #902"; post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "Closes: #N with an unreadable issue refuses" refused 'cannot read linked issue #902'
+
+# 13i. A role= Verdict never satisfies the un-roled qa Verdict (4a). 4b still reads secops-finops.
+so_case "Closes #900"; so_secops "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "Secops: required with only a role=secops-finops PASS refuses until a qa Verdict is posted" refused 'missing Verdict comment'
+post_verdict "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "the same PR merges once the un-roled qa PASS is posted" merged
+so_case "Body"; so_secops "$so_pr" PASS "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a role=secops-finops PASS alone does not satisfy the qa lane on a plain PR" refused 'missing Verdict comment'
+so_case "Closes #900"; post_verdict "$so_pr" PASS "$so_head"; so_secops "$so_pr" FAIL "$so_head"
+run_ship --repo example/repo --pr "$so_pr"; so_expect "a role=secops-finops FAIL still blocks beside a qa PASS" refused 'needs secops-finops Verdict\|Verdict FAIL from secops-finops'
+
+rm -rf "$so_dir"
+echo "passed $pass, failed $fail"
+[ "$fail" -eq 0 ]

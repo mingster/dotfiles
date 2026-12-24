@@ -148,12 +148,19 @@ case9_sync_team_skills_agent_team() {
 }
 
 case10_script_plus_already_selected_test() {
-  local out count
+  local out count want f
   out=$(SELECT_SCRIPT_TESTS_ROOT="$root" SELECT_SCRIPT_TESTS_SKIP=/dev/null \
     bash "$root/script/select-changed-script-tests.sh" --list-only script/ship.sh script/tests/ship.test.sh 2>&1)
   grep -Fq 'Fallback:' <<<"$out" && fail "case10 must not fall back when test path is already selected"
   count=$(grep -E '^Script tests: [0-9]+$' <<<"$out" | awk '{print $3}')
-  [ "${count:-0}" -eq 3 ] || fail "case10 want Script tests: 3 got ${count:-0}"
+  want=3
+  for f in "$root"/script/tests/ship-*.test.sh; do
+    [ -e "$f" ] || continue
+    grep -Fq "Selected: script/tests/$(basename "$f")" <<<"$out" \
+      || fail "case10 must select $(basename "$f") for ship.sh"
+    want=$((want + 1))
+  done
+  [ "${count:-0}" -eq "$want" ] || fail "case10 want Script tests: $want got ${count:-0}"
   out=$(SELECT_SCRIPT_TESTS_ROOT="$root" SELECT_SCRIPT_TESTS_SKIP=/dev/null \
     bash "$root/script/select-changed-script-tests.sh" --list-only script/pr-review.sh script/tests/pr-review.test.sh 2>&1)
   grep -Fq 'Fallback:' <<<"$out" && fail "case10 pr-review mix must not fall back"

@@ -36,6 +36,34 @@ Slowest 6 test files in the baseline:
 3. **Fast parallel ShellCheck (`script/shellcheck-dotfiles.sh` and `checks.yml`)**: The workflow checks `command -v shellcheck` before calling `apt-get`, and `script/shellcheck-dotfiles.sh` runs `xargs -0 -P 4` over the exact same file list. Failure markers in a temporary file preserve non zero exit codes on both macOS BSD `xargs` and Linux GNU `xargs`.
 4. **Lower cold start overhead**: `oven-sh/setup-bun@v2` runs only when a changed file or selected test uses `bun`, `team-audit`, `prepend-recent-change`, or `.ts`. `actions/checkout@v7` intentionally keeps `fetch-depth: 0` because `script/tests/ship.test.sh` requires `origin/main`, `script/tests/agent-team-project-gaps.test.sh` walks `git log` history for `templates/agent-team/.claude/model-routing.md`, and `script/tests/no-project-names.test.sh` needs `origin/main` and full PR commit history for commit message leak scanning (shallow depth 2 silently skips that check).
 
+## Split outlier test files (#2900)
+
+A shard can never finish before its longest test file. These three suites are now 9 files. Each file runs alone, and the shared setup of a suite is in `script/tests/lib/<suite>-fixture.sh`.
+
+| Suite | Files | Cases before | Cases after |
+|-------|-------|--------------|-------------|
+| `fleet-toolchain-check` | `fleet-toolchain-check.test.sh`, `fleet-toolchain-check-probe.test.sh`, `fleet-toolchain-check-orca-daemon.test.sh`, `fleet-toolchain-check-verdict.test.sh` | 395 | 395 (99, 104, 166, 26) |
+| `ship` | `ship.test.sh`, `ship-verdicts.test.sh`, `ship-generated-copies.test.sh` | 270 | 270 (144, 79, 47) |
+| `team-audit` | `team-audit.test.sh`, `team-audit-regressions.test.sh` | 146 | 146 (109, 37) |
+
+The counts are from a Mac. The fleet suite has 4 cases that do not run on the Linux runner, so CI shows 391 before and after.
+
+Times in CI, one run each: 51515822151 (full run on main, before) and 51522063630 (pull request, after).
+
+| Suite | Before | After, each file |
+|-------|--------|------------------|
+| `fleet-toolchain-check` | 166s | 54s, 27s, 63s, 55s |
+| `ship` | 127s | 73s, 57s, 45s |
+| `team-audit` | 160s | 76s, 71s |
+
+The split alone does not bring a full run under 150s. In run 51515822151 three other files took longer than that: `test_guard_bash.py` (217s), `worker-startup.test.sh` (189s) and `worker-startup-route-2.test.sh` (176s). The new files are not in `SELECT_SCRIPT_TESTS_FIRST`, so the selector shares them out with the rest.
+
+Rules for a new part:
+
+1. Name it `script/tests/<suite>-<part>.test.sh`. The selector then runs it for every change to `script/<suite>.sh`.
+2. The selector also picks tests by the file names they contain. When a case moves, check that a change to each file it covers still selects its new home. `script/pr-body-gate.py` selects only `ship.test.sh`, and `script/team-audit-metrics.ts` selects only `team-audit.test.sh`, so their cases stay there.
+3. A file that sets `HOME` must source `script/tests/lib/asdf-pin.sh` itself. `script/tests/asdf-pin-coverage.test.sh` does not look inside the shared setup.
+
 ## Self regression guard
 
 `script/tests/check-ci-perf-guards.test.sh` enforces the invariants above (conditional `setup-bun`, explicit mappings, 8 shard matrix with `SELECT_SCRIPT_TESTS_FIRST`, conditional `apt-get`, and parallel `xargs -P 4`), verifies that required check names (`script-tests` and `shellcheck`) stay intact, and runs 8 negative mutation tests to prove every guard catches regressions. It runs automatically in CI whenever `.github/workflows/checks.yml`, `script/shellcheck-dotfiles.sh`, or `script/select-changed-script-tests.sh` changes.
