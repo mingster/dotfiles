@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Uninstalls asdf node versions outside the keep set (#2218, #2215 decision 2A). Called from the wrap-up daily run.
-# Keep set: every pinned version in the .tool-versions of each given repo, each live worktree of it and $HOME; the highest
-# installed version below each pin (the previous pin); and any version a running process uses. Only asdf versions are
-# touched, so a system or brew node is never removed.
+# Keep set: every pinned version in the .tool-versions files (root and subdirectories) of each given repo, each live
+# worktree of it and $HOME; the highest installed version below each pin (the previous pin); and any version a running
+# process uses. Only asdf versions are touched, so a system or brew node is never removed.
 # Usage: prune-node-versions.sh [--dry-run] [--keep-set] [--repo <path>]...   (no --repo: the repo of the current directory)
 set -euo pipefail
 # Version order without sort -V, which the stock macOS sort lacks (the daily automation PATH uses it).
@@ -23,11 +23,17 @@ installed=$(asdf list nodejs 2>/dev/null | sed 's/^[ *]*//; s/[ ]*$//' | grep -E
 if [ -z "$installed" ]; then echo 'prune-node-versions: skipped, no asdf node versions installed'; exit 0; fi
 [ "${#repos[@]}" -gt 0 ] || repos=("$(git rev-parse --show-toplevel 2>/dev/null || pwd)")
 
-# Every .tool-versions to read: the repo, each of its worktrees, and the home file.
+# Every .tool-versions to read: the home file, and the root and tracked subdirectory files of each repo and worktree (#2907).
 files=("${HOME}/.tool-versions")
+add_dir() {
+  local f
+  files+=("$1/.tool-versions")
+  while IFS= read -r -d '' f; do files+=("$1/$f"); done \
+    < <(git -C "$1" ls-files -z -- '**/.tool-versions' ':(exclude,glob)**/node_modules/**' 2>/dev/null)
+}
 for r in "${repos[@]}"; do
-  files+=("$r/.tool-versions")
-  while IFS= read -r w; do files+=("$w/.tool-versions"); done < <(git -C "$r" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
+  add_dir "$r"
+  while IFS= read -r w; do add_dir "$w"; done < <(git -C "$r" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
 done
 pins=$(for f in "${files[@]}"; do
   [ -f "$f" ] && awk '$1 == "nodejs" { for (i = 2; i <= NF; i++) print $i }' "$f"
@@ -48,7 +54,7 @@ while IFS= read -r p; do
 done <<< "$pins"
 procs=$(ps -axo command= 2>/dev/null || true)
 while IFS= read -r v; do
-  if printf '%s\n' "$procs" | grep -qF "/installs/nodejs/$v/"; then mark "$v" 'used by a running process'; fi
+  if grep -qF "/installs/nodejs/$v/" <<< "$procs"; then mark "$v" 'used by a running process'; fi
 done <<< "$installed"
 
 if [ "$list_only" = 1 ]; then cut -f1 "$keep" | vsort; exit 0; fi

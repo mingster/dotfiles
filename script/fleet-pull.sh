@@ -316,6 +316,8 @@ if [ -f "$here/sync-fileserver.sh" ]; then
               ;;
           esac
         done
+        # A project repo keeps signed UI mockups in its own gitignored fileServer/sales/ (#2902). An offline peer is only a warning.
+        FLEET_PULL_CONFIG="$cfg" bash "$here/sync-fleet-mockups.sh" || echo "warning: mockup sync did not run"
       fi
     fi
   fi

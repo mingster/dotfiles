@@ -839,3 +839,27 @@ case39_sharding_round_robin_and_small_suite() {
 }
 
 case39_sharding_round_robin_and_small_suite
+
+# A guide file change runs the broken reference check on the shipped guide (#2910).
+case40_guide_docs_select_check_agent_guide() {
+  local path out
+  for path in templates/agent-team/docs/agents/team.md templates/agent-team/docs/agents/quality-gates.md; do
+    out=$(SELECT_SCRIPT_TESTS_ROOT="$root" SELECT_SCRIPT_TESTS_SKIP=/dev/null \
+      bash "$root/script/select-changed-script-tests.sh" --list-only "$path" 2>&1)
+    grep -Fxq 'Selected: script/tests/check-agent-guide.test.sh' <<<"$out" \
+      || fail "case40 $path must select check-agent-guide.test.sh: $out"
+    grep -Fxq 'Selected: script/tests/template-doc-claims.test.sh' <<<"$out" \
+      || fail "case40 $path must still select template-doc-claims.test.sh: $out"
+    grep -Fq 'Fallback:' <<<"$out" && fail "case40 $path must not fall back to the full suite: $out"
+  done
+  for path in README.md docs/agents/ci-performance.md; do
+    out=$(SELECT_SCRIPT_TESTS_ROOT="$root" SELECT_SCRIPT_TESTS_SKIP=/dev/null \
+      bash "$root/script/select-changed-script-tests.sh" --list-only "$path" 2>&1)
+    grep -Eq '^Script tests: [0-9]+$' <<<"$out" || fail "case40 $path selector did not finish: $out"
+    grep -Fq 'check-agent-guide.test.sh' <<<"$out" \
+      && fail "case40 $path must not select check-agent-guide.test.sh: $out"
+  done
+  ok "case40 guide docs select check-agent-guide and unrelated docs do not"
+}
+
+case40_guide_docs_select_check_agent_guide

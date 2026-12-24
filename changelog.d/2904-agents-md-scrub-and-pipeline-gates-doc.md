@@ -1,0 +1,1 @@
+docs: `AGENTS.md` no longer lists project names or uses dashes as punctuation; `pipeline-gates.md`, `fleet-operations.md` and `agent-team-architecture.md` state the 90% Antigravity worker ceiling, and `pipeline-gates.md` lists the `lazy-test` review class (#2904).

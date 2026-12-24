@@ -83,4 +83,19 @@ expect "no pin is reported" 0 "no .claude/agent-team-pin" -- --project "$repo"
 expect "--project with no folder is a usage error" 2 "needs a repo folder" -- --project
 expect "unknown project dir is a usage error" 2 "" -- --project "$tmp/nope"
 
+# Mobile UI standards live in docs/standards, which is not a bare name folder: team.md needs the full path (#2889).
+mkdir -p "$root/docs/standards"
+echo 'See `ios-ui-standards.md` and `android-ui-standards.md` in `~/dotfiles/docs/standards/`.' >"$guide/docs/agents/team.md"
+touch "$root/docs/standards/ios-ui-standards.md" "$root/docs/standards/android-ui-standards.md"
+expect "bare iOS standards name in team.md fails" 1 "MISSING docs/agents/team.md: ios-ui-standards.md" --
+expect "bare Android standards name in team.md fails" 1 "MISSING docs/agents/team.md: android-ui-standards.md" --
+echo 'See `~/dotfiles/docs/standards/ios-ui-standards.md` and `~/dotfiles/docs/standards/android-ui-standards.md`.' >"$guide/docs/agents/team.md"
+expect "full standards paths in team.md pass" 0 "ok   agent guide" --
+rm "$root/docs/standards/ios-ui-standards.md"
+expect "a deleted standards file fails" 1 "MISSING docs/agents/team.md: ~/dotfiles/docs/standards/ios-ui-standards.md" --
+
+# The shipped guide itself has no broken reference (#2889).
+root=$(cd "$here/../.." && pwd)
+expect "the shipped guide passes" 0 "ok   agent guide" --
+
 exit "$fail"
