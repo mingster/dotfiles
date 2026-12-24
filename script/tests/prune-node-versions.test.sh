@@ -34,6 +34,10 @@ printf '%s\n' "$out" | grep -q 'uninstalled 18.20.0'; check 'N1 logs the uninsta
 
 : > "$tmp/log"; FAKE_PS='/h/.asdf/installs/nodejs/18.20.0/bin/node server.js' run --repo "$tmp/a" --repo "$tmp/b" >/dev/null
 [ ! -s "$tmp/log" ]; check 'N2 a version a running process uses is kept' $?
+# A long process list with the match first: grep stops early, which must not lose the match (#2907).
+: > "$tmp/log"; FAKE_PS="/h/.asdf/installs/nodejs/18.20.0/bin/node server.js
+$(awk 'BEGIN { for (i = 0; i < 4000; i++) print "/usr/bin/some-other-process --with-a-long-argument " i }')" run --repo "$tmp/a" --repo "$tmp/b" >/dev/null 2>&1
+[ ! -s "$tmp/log" ]; check 'N2 the running version is kept with a long process list' $?
 
 git -C "$tmp/a" worktree add -q "$tmp/wt" -b wt; echo 'nodejs 18.20.0' > "$tmp/wt/.tool-versions"
 : > "$tmp/log"; run --repo "$tmp/a" --repo "$tmp/b" >/dev/null
