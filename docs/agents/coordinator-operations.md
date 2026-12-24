@@ -66,7 +66,7 @@ Host names, 1-minute load ceilings and roles live in the private fleet-watch con
 2. **First overflow host:** next choice while 1-minute load < 8.
 3. **Second overflow host:** next choice while 1-minute load < 12.
 4. **Browser host:** used when the kickoff includes `Host role: browser` (not for ordinary code that merely mentions secrets or checkouts in prose).
-5. **Release-manager host:** runs only on a host named in the project's `docs/agents/deploy-facts.md`.
+5. **Release-manager host:** runs only on a host named in the project's `docs/agents/deploy-facts.md`. An iOS TestFlight or App Store release starts only on a host listed in `ios_release_hosts` (the hosts that hold the signing certificate). A start forced onto another host is refused, and `--force-host` does not lift it (#2851, [Fleet host setup](fleet-host-setup.md)).
 6. **Database and heavy host:** runs the dev database and the `head-checks.sh` steps that need Postgres, via `script/remote-heavy.sh`; never runs interactive agent workers or Playwright. Playwright and regression runs go to fleet hosts against the dev database. `head-checks.sh` may also run on the least loaded host that has the repository and `~/dotfiles`.
 
 `script/check-fleet-host.sh` allows any non negative `displaysleep` and does not require `autorestart` on a macOS laptop (`pmset -g batt` shows an internal battery, or `FLEET_CHECK_IS_LAPTOP=1`). `sleep` 0 and `disksleep` 0 stay required on every Mac, and a desktop keeps `displaysleep` 0 and `autorestart` 1.
@@ -79,7 +79,16 @@ Host names, 1-minute load ceilings and roles live in the private fleet-watch con
 - **Load band target:** host caps are a ceiling, never a target. Fill an idle host up to its cap before any host with queued work waits, and keep each active host between `0.4` and `0.7` load per core.
 - **Counted slots:** count PR owners, verifiers, child dispatches and finished committers still holding a pending-push slot.
 - **Heavy job gate (`script/heavy-gate.sh` and `script/heavy-gate.py`):** Playwright and production builds wait on slots (weight 2, at most 2 per host unless calibrated). Full `tsc` uses `--measure` with no slot. Unit tests and lint do not use the gate. Load and free memory rules unchanged; `HEAVY_GATE_CLASS=long` leaves 1 slot free.
-- **Claude reading across hosts (`script/usage-gate.py publish --host <host>`):** the coordinator copies the Claude seven day reading to `~/.claude/state/usage-gate/claude-rate-limits.json` on each named host, so remote hooks enforce the same Claude ceiling (`script/usage-gate.config.json`). Claude is the only provider copied; the Antigravity readings stay on the host that took them.
+- **Claude reading across hosts (`script/usage-gate.py publish --host <host>`):** the coordinator copies the Claude seven day reading to `~/.claude/state/usage-gate/claude-rate-limits.json` on each named host, so remote hooks enforce the same Claude ceiling (`script/usage-gate.config.json`). Claude is the only provider copied; the Antigravity readings stay on the host that took them. A reading flagged `account_mismatch` (its weekly reset differs by over an hour from another host on the same Claude organization) is never published. When a host cannot be read, the gate uses the freshest reading of a host on the same organization (#2843).
+
+## Walk and Audit dispatch
+
+The coordinator starts each `muggle` by hand, with no label, in a scratch folder on its own host: one per platform for a Walk, two on different model families for an Audit. The start command and the blind brief rules are in `templates/agent-team/docs/agents/elon-dispatch.md`, Walk and Audit dispatch. The order of the tests, and what stops a release, is the flowchart in [Pipeline gates](pipeline-gates.md#testing-process-gate-walk-audit).
+
+* `release-manager` sends `Ready for Walk: staging <sha>` after `Smoke passed` on a UI release. Start the Walk then; do not wait for regression.
+* Pass each `muggle` report to `qa-sdet`, who confirms the findings, files the fixes and posts `UX-UI-WALK: PASS` or `UX-UI-WALK: HOLD`.
+* Warnings come to you and the owner. They never hold a release.
+* Start `architect-pm` with `--avoid-family <your family>` whenever you grill or plan with it.
 
 ## Taking over the coordinator
 
@@ -138,7 +147,7 @@ Each failure prints a `PROBLEM` line and a `NO DISPATCH: <reason>` line. A missi
 
 ## Board status
 
-Each lifecycle event moves its own card. The table is in `templates/agent-team/docs/agents/team.md`, Board status. To stop a worker run `~/.claude/skills/orca-team/worker-pane-close.sh --stop [--environment <env>] <dispatch_id>`, which stops, releases and completes the card when no PR is open. The rest of this section is the sweep for cards no event moved.
+Each lifecycle event moves its own card. The table is in [Fleet watch](fleet-watch.md), Board status table. To stop a worker run `~/.claude/skills/orca-team/worker-pane-close.sh --stop [--environment <env>] <dispatch_id>`, which stops, releases and completes the card when no PR is open. The rest of this section is the sweep for cards no event moved.
 
 A card is Done (`workspaceStatus=completed`) when any one holds: its pull request is merged or closed, its linked issue is closed, its worker is released and the worktree has no pull request, or its worker failed or stopped. A worker that is still live stays, unless a pull request or issue rule already applies. An open pull request stays In review when a worker on that worktree was released, even if another worker there failed or stopped. A card whose workers only failed or stopped goes to Done. A worker with a pull request sets `in-review` before `worker_done`. A worker with no pull request sets `completed`.
 
@@ -159,7 +168,7 @@ Once a `completed` (Done) or `archived` card is 30 minutes old, `script/board-cl
 | `script/orca-reply.sh` | Replies to a worker's orchestration message and nudges its terminal so an idle session wakes up. |
 | `script/settle-orphan-task.sh` | `--run <run_id> --task <task_id> [--dry-run]` settles a dispatched task whose dispatch record is gone on every server. Refuses when any server shows a dispatch. |
 | `script/fleet-pull.sh` | Fast-forwards clean `main` checkouts across fleet hosts (for hosts in `agent_hosts`, resets configured repositories to `origin/main` and cleans untracked files while keeping ignored files and fast-forwarding `~/agent-state` only) and runs `secrets-sync.sh`. |
-| `script/fleet-watch.py` | 5-minute watchdog checking inbox waiters, host caps, stalled workers, backup freshness, PR checks, `heavy-gate` wait times, `wrap-up` freshness and `coordinator_watch` (see [Fleet watch](fleet-watch.md)). A start that would end the pass past 140 seconds is held and logs `<site>_budget=<id>` in `~/.orca/logs/fleet-watch.log`; the next pass starts it (about two starts per pass). |
+| `script/fleet-watch.py` | 5-minute watchdog checking inbox waiters, host caps, stalled workers, backup freshness, PR checks, `heavy-gate` wait times, `wrap-up` freshness, Claude account health, workers parked with unread mail and `coordinator_watch` (see [Fleet watch](fleet-watch.md)). A start that would end the pass past 140 seconds is held and logs `<site>_budget=<id>` in `~/.orca/logs/fleet-watch.log`; the next pass starts it (about two starts per pass). |
 | `script/reap-orphan-tests.sh` | Orphan test runners are reaped by reap-orphan-tests; do not kill by hand unless it fails. Fleet-watch and `wrap-up.sh` run it (`--dry-run` lists only). |
 | `script/release-worker.sh` | Hand release of one worker: give a dispatch, task or terminal id fragment (`--live` for a live worker). Release means stop plus close: it stops and releases the dispatch on its host and here, closes its terminal on that host and confirms the terminal is gone. It never closes the coordinator's terminal or another live worker's terminal (#1958). |
 | `script/agy-signin.py`, `script/agy-signin-host.sh` | `agy-signin.py usable --agent <a> --host <h>` is the one placement check for antigravity (exit 0 when usable). `agy-signin-host.sh <host>` opens an Orca terminal on the host for the owner's agy sign in, probes it and clears the mark (#1966, #1967). |

@@ -26,7 +26,22 @@ Think of a small software company where every employee is an AI agent:
 * **The coordinator** acts like a manager. It reads the to do list, hands out work and answers questions, so the owner is not interrupted.
 * **Builders** each take one task, work on their own copy of the code so they never get in each other's way, and hand back a finished change.
 * **Reviewers** check every change. A reviewer always uses a different AI model from the one that wrote the change, so no one grades their own work.
-* **Release and test roles** put the newest version on a test site every day and check it the way a user would.
+* **Release and test roles** put the newest version on a test site every day and check it the way a user would. One of them, the **muggle**, plays an ordinary first-day customer who never sees the code.
+
+The team has ten roles:
+
+| Role | Everyday job |
+| --- | --- |
+| `elon` | The coordinator: the owner's only contact, sets priorities and hands out work |
+| `architect-pm` | The planner: turns a request into a clear design and small tasks. Always a different AI model from the coordinator, so they do not share a blind spot |
+| `fullstack-dev` | The builder: makes one change with its own tests and sees it through to the merge |
+| `qa-sdet` | The tester: gives the pass or fail on a change, runs the test scripts and confirms what the muggle found |
+| `secops-finops` | The security and money checker |
+| `release-manager` | Puts versions on the test site and the live site |
+| `ux-uat` | The designer: clickable mockups and design review before anything is built |
+| `muggle` | The ordinary person: uses the finished app on a real screen, blind to the code, and says what was confusing |
+| `sales-marketing` | Positioning, public prices and marketing copy, store listings |
+| `support-csm` | Sorts customer messages and drafts replies the owner approves |
 
 The agents run inside [Orca](https://github.com/stablyai/orca), a desktop app that starts them, shows them side by side and lets them message each other. Work is tracked as GitHub issues and pull requests.
 
@@ -37,10 +52,11 @@ An agent team, run inside Orca, that follows the [Matt Pocock](https://github.co
 * **Orca first:** Orca starts every agent and runs every schedule. One 5 minute Orca job (fleet watch) starts builders, reviewers and fixers. GitHub Actions runs only the automatic checks and one cold code review.
 * **Skills first:** the Matt Pocock and pstack skills are the base process, used as they are. The team changes them only when it must, and records why.
 * **Measured results:** half of all tasks go from start to merge in 60 minutes or less, checks fail on the first try 15% of the time or less, 2% or less of merged changes are reopened or need a hotfix, and no top priority (P0) bug reaches production in a month. A weekly audit measures these numbers.
-* **Independent review:** no role reviews its own work. Every change gets a cold review and a pass or fail from a reviewer of a different AI model family. (A one week trial, ending 2026-12-01, lets small changes to only docs or tests merge on the cold review alone, with a weekly spot check.)
+* **Independent review:** no role reviews its own work. Every change gets a cold review and a pass or fail from a reviewer of a different AI model family. Small changes (only docs or tests, or a task sized small) merge on the cold review alone, with a weekly spot check of the docs and tests ones.
 * **AI usage gate:** every way of starting an agent passes one gate, which refuses when a provider is near its weekly limit. With no recent reading it refuses (Antigravity is the one exception). When a provider runs out, the work moves to the next one (Claude, then Antigravity, then Grok) on the same branch. Limits on how busy each computer may get still apply.
-* **Wrap-up:** when a change merges, its agent stops, its copy of the code and its branches are deleted, and its terminals close. A cleanup runs once a day at 04:00 on every computer to catch anything missed. Unmerged work is never deleted.
+* **Wrap-up:** when a change merges, its agent stops, its copy of the code and its branches are deleted, and its terminals close. A cleanup runs twice a day, at 10:00 and 22:00, on every computer to catch anything missed. Unmerged work is never deleted.
 * **Daily staging:** every day at 19:00 Taiwan time, when the test site is behind, the newest version goes to the test site (staging). Automatic tests and a check of the changed pages at phone size run right after. Every page gets checked once a week.
+* **Gate, Walk, Audit:** scripts check that nothing is broken, then a muggle checks that a real person can finish the job. Confirmed confusion on a changed screen holds the release. See [How changes are tested](#how-changes-are-tested).
 * **Production:** a change reaches the live site only after staging tests pass. While the live site holds only test data, a full regression run must pass first. Once a real store is live, nothing goes to production without the owner's go. Production always takes a backup first.
 * **Owner's time:** the owner decides only money rules and prices, spending and contracts, customer messages, deleting data for good, going to production once a real store is live, and one look at a new feature or page. The coordinator decides the rest and writes the decision down.
 
@@ -67,22 +83,52 @@ flowchart TD
     Req["Request from the owner or the coordinator"] --> Intake["Intake: the planner asks questions until it is clear"]
     Intake --> Design["Design, features only: one document, one owner approval"]
     Intake & Design --> Ready["Issue is ready: it says what done means"]
-    Ready --> Build["Builder: writes the test first, makes the change, opens a pull request"]
+    Ready --> Build["Builder: makes the change with its own tests, opens a pull request"]
     Build --> Checks["Automatic checks and cold review"]
     Checks --> Verdict["Pass or fail from a reviewer of another model family"]
     Verdict -->|"Fix needed"| Build
     Verdict --> Ship["Merge, then read it back"]
     Ship --> Wrap["Wrap-up: the agent stops, its copy and branches are deleted"]
-    Ship --> Staging["Test site: daily at 19:00, automatic tests and a phone size check"]
-    Staging --> Gates["Gates: regression pass, owner's go once a real store is live"] --> Prod["Production: backup, deploy, quick check"]
+    Ship --> Staging["Test site: daily at 19:00, automatic tests, and a muggle walk when screens changed"]
+    Staging --> Gates["Gates: regression and walk pass, owner's go once a real store is live"] --> Prod["Production: backup, deploy, quick check"]
 ```
 
 1. Someone writes an issue that says what "done" looks like.
 2. The coordinator starts one builder on it, in its own copy of the code.
 3. The builder makes the change, tests it and opens a pull request.
-4. Automatic checks and a cold review run. Then a reviewer from a different model family gives a pass or fail.
+4. Automatic checks and a cold review run. Then a reviewer from a different model family gives a pass or fail (small changes skip this second step).
 5. On a pass, the change merges and the builder cleans up after itself.
 6. Each evening the newest version goes to the test site and gets tested. Production follows once the gates above are met.
+
+## How changes are tested
+
+Three tests, each with its own question:
+
+* **Gate: is it broken?** Scripts run on every change, and a full regression run follows every test site update.
+* **Walk: can a real person finish the job?** After each update that changes a screen, a muggle uses the app on a phone simulator or in a browser. The tester confirms each finding, then posts pass or hold. The full walk runs every week and before a major or app store release.
+* **Audit: is this part too hard for a first-day user?** On demand, two muggles on different AI models try the same area on real simulators. It starts only when the scripts for that area are green, and it ends in one decision for the owner.
+
+```mermaid
+flowchart TD
+    Change["Builder opens a change"] --> Gate["Gate: automatic checks, cold review, pass or fail"]
+    Gate -->|"Fail"| Change
+    Gate -->|"Pass"| Site["Merge, then the test site"]
+    Site --> Reg["Full regression run"]
+    Site --> Walk["Walk: a muggle uses the changed screens, blind to the code"]
+    Walk --> Conf{"Confirmed confusion or failure?"}
+    Conf -->|"Yes: HOLD"| Change
+    Conf -->|"No: PASS, the rest is reported as warnings"| Both{"Regression and Walk both green?"}
+    Reg --> Both
+    Both -->|"No"| Change
+    Both -->|"Yes"| Prod["Production, with the owner's go once a real store is live"]
+    Ask["Audit on demand"] --> Area{"Area Gate: do the scripts for this area pass?"}
+    Area -->|"No: stop and fix first"| Change
+    Area -->|"Yes"| Two["Two muggles on different AI models, real simulators"]
+    Two --> Owner["One owner decision, then new tasks"]
+    Owner --> Change
+```
+
+The full flowchart, with every role, status and stop rule, is in [Pipeline gates](docs/agents/pipeline-gates.md#testing-process-gate-walk-audit).
 
 ## Get started
 
@@ -137,6 +183,7 @@ Pass `--help` for all options, including `--check` (read-only verification), `--
 * [iOS and iPadOS UI standards](docs/standards/ios-ui-standards.md) and [Android UI standards](docs/standards/android-ui-standards.md): shared SwiftUI and Jetpack Compose (mobile and TV) fail criteria, visual review gates (`Design Parity: PASS/FAIL`), Play Store compliance, and standalone ratcheting linters (`script/check-ios-ui-standards.sh`, `script/check-android-ui-standards.sh`).
 * [Fleet host setup guide](docs/agents/fleet-host-setup.md): automated CLI setup (`mac/install_mac_server.sh`), read-only host check (`script/check-fleet-host.sh`), and the human GUI checklist for macOS and Linux fleet machines.
 * [Agent team reference](docs/agents/team-reference.md): every role, rule, target and tool in full.
+* [Pipeline gates](docs/agents/pipeline-gates.md): every check between a change and production, with the Gate, Walk and Audit flowchart.
 * [Coordinator operations](docs/agents/coordinator-operations.md) and [Agent team architecture](docs/agents/agent-team-architecture.md): how the coordinator runs the team.
 * [RELEASE-NOTES.md](RELEASE-NOTES.md): what changed each week, in plain language.
 * [CHANGELOG.md](CHANGELOG.md): the full technical list of changes.

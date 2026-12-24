@@ -26,7 +26,22 @@
 * **協調者**像經理。它讀待辦清單、分派工作、回答問題，讓負責人不被打擾。
 * **開發者代理**每次只接一個任務，在自己的程式碼副本上工作，彼此不會互相干擾，完成後交回一份改動。
 * **審查者**檢查每一份改動。審查者一定使用和作者不同的 AI 模型，所以沒有人替自己的作業打分數。
-* **發布與測試角色**每天把最新版本放到測試網站，並像使用者一樣實際檢查。
+* **發布與測試角色**每天把最新版本放到測試網站，並像使用者一樣實際檢查。其中的**麻瓜（muggle）**扮演第一天使用的普通客人，完全看不到程式碼。
+
+團隊共有十個角色：
+
+| 角色 | 日常工作 |
+| --- | --- |
+| `elon` | 協調者：負責人唯一的窗口，決定優先順序並分派工作 |
+| `architect-pm` | 規劃者：把需求變成清楚的設計和小任務。一定使用和協調者不同的 AI 模型，避免有相同的盲點 |
+| `fullstack-dev` | 開發者：完成一項改動並附上測試，一路負責到合併 |
+| `qa-sdet` | 測試者：對改動給出通過或不通過、執行測試腳本，並確認麻瓜的發現 |
+| `secops-finops` | 安全與金錢的檢查者 |
+| `release-manager` | 把版本放上測試網站和正式網站 |
+| `ux-uat` | 設計者：開發前製作可點擊的原型並審查設計 |
+| `muggle` | 普通人：在真實畫面上使用完成的 app，看不到程式碼，說出哪裡讓人困惑 |
+| `sales-marketing` | 產品定位、公開價格與行銷文案、商店頁面 |
+| `support-csm` | 整理客戶訊息，草擬回覆，由負責人核准 |
 
 代理都在 [Orca](https://github.com/stablyai/orca) 裡執行。Orca 是一個桌面應用程式，負責啟動代理、把它們並排顯示，並讓它們互相傳訊息。工作以 GitHub 的 issue 和 pull request 追蹤。
 
@@ -37,10 +52,11 @@
 * **Orca 優先：** Orca 啟動每一個代理，也執行每一個排程。一個每 5 分鐘執行的 Orca 工作（fleet watch）負責啟動開發者、審查者和修正者。GitHub Actions 只執行自動檢查和一次冷審查（cold review）。
 * **技能優先：** Matt Pocock 和 pstack 的技能是基本流程，原樣使用。團隊只在必要時修改，並記錄原因。
 * **用數字衡量：** 一半的任務從開始到合併在 60 分鐘以內，第一次檢查失敗的比例在 15% 以下，合併後被重開或需要緊急修正的改動在 2% 以下，每個月沒有最高優先（P0）的錯誤進到正式環境。每週的稽核會量測這些數字。
-* **獨立審查：** 沒有角色審查自己的工作。每份改動都有一次冷審查，以及一位不同 AI 模型家族的審查者給出通過或不通過。（一個到 2026-12-01 結束、為期一週的試行，讓只改文件或測試的小改動可以只靠冷審查合併，並每週抽查。）
+* **獨立審查：** 沒有角色審查自己的工作。每份改動都有一次冷審查，以及一位不同 AI 模型家族的審查者給出通過或不通過。小改動（只改文件或測試，或標為小型的任務）只靠冷審查就能合併，其中只改文件或測試的改動每週會抽查。
 * **AI 用量閘門：** 每一種啟動代理的方式都要通過同一個閘門，當某家供應商接近每週上限時就拒絕。沒有近期的用量讀數時也會拒絕（Antigravity 是唯一的例外）。某家供應商用完時，工作會在同一個分支上交給下一家（Claude，接著 Antigravity，再來是 Grok）。每台電腦的負載上限照樣有效。
-* **收尾：** 改動合併後，它的代理會停止，程式碼副本和分支會被刪除，終端機會關閉。每台電腦每天 04:00 會做一次清理，補上漏掉的部分。尚未合併的工作永遠不會被刪除。
+* **收尾：** 改動合併後，它的代理會停止，程式碼副本和分支會被刪除，終端機會關閉。每台電腦每天 10:00 和 22:00 各做一次清理，補上漏掉的部分。尚未合併的工作永遠不會被刪除。
 * **每日測試站：** 每天台灣時間 19:00，如果測試網站落後，最新版本就會放上測試網站（staging）。接著馬上執行自動測試，並用手機尺寸檢查有改動的頁面。每個頁面每週都會檢查一次。
+* **Gate、Walk、Audit：** 腳本先確認沒有東西壞掉，再由麻瓜確認一般人真的能把事情做完。改動過的畫面只要有一處確認讓人困惑，就暫停發布。請看[改動怎麼測試](#改動怎麼測試)。
 * **正式環境：** 改動要等測試網站的測試通過，才會進到正式網站。在正式網站只有測試資料的期間，必須先通過完整的回歸測試。一旦真正的商店上線，沒有負責人同意，任何東西都不會進到正式環境。正式環境每次都會先備份。
 * **負責人的時間：** 負責人只決定金錢規則和價格、支出和合約、給客戶的訊息、永久刪除資料、真正的商店上線後的正式部署，以及新功能或新頁面上線前看一眼。其他的都由協調者決定並記錄下來。
 
@@ -67,22 +83,52 @@ flowchart TD
     Req["負責人或協調者提出需求"] --> Intake["受理：規劃者把問題問清楚"]
     Intake --> Design["設計（只有新功能）：一份文件，負責人核准一次"]
     Intake & Design --> Ready["Issue 就緒：寫清楚怎樣算完成"]
-    Ready --> Build["開發者：先寫測試，做出改動，開 pull request"]
+    Ready --> Build["開發者：做出改動並附上測試，開 pull request"]
     Build --> Checks["自動檢查與冷審查"]
     Checks --> Verdict["另一個模型家族的審查者給出通過或不通過"]
     Verdict -->|"需要修正"| Build
     Verdict --> Ship["合併，並回頭確認"]
     Ship --> Wrap["收尾：代理停止，刪除它的程式碼副本與分支"]
-    Ship --> Staging["測試網站：每天 19:00，自動測試與手機尺寸檢查"]
-    Staging --> Gates["關卡：回歸測試通過；有真實店家後需負責人同意"] --> Prod["正式環境：備份、部署、快速檢查"]
+    Ship --> Staging["測試網站：每天 19:00，自動測試；畫面有改動時由麻瓜走查"]
+    Staging --> Gates["關卡：回歸測試與走查通過；有真實店家後需負責人同意"] --> Prod["正式環境：備份、部署、快速檢查"]
 ```
 
 1. 有人開一個 issue，寫清楚怎樣算「完成」。
 2. 協調者派一位開發者處理，它在自己的程式碼副本上工作。
 3. 開發者做出改動、測試，然後開一個 pull request。
-4. 自動檢查和冷審查先執行，接著由不同模型家族的審查者給出通過或不通過。
+4. 自動檢查和冷審查先執行，接著由不同模型家族的審查者給出通過或不通過（小改動略過這第二步）。
 5. 通過後改動合併，開發者自己清理收尾。
 6. 每天晚上最新版本會放上測試網站並接受測試。符合上面的關卡後才會進正式環境。
+
+## 改動怎麼測試
+
+三種測試，各自回答一個問題：
+
+* **Gate（關卡）：有沒有壞掉？** 每份改動都會執行腳本，測試網站每次更新後會跑完整的回歸測試。
+* **Walk（走查）：一般人能不能把事情做完？** 每次更新只要改到畫面，就由麻瓜在手機模擬器或瀏覽器上實際使用。測試者確認每個發現，再公布通過或暫停。完整走查每週一次，重大版本或上架商店前也會執行。
+* **Audit（體檢）：這個部分對第一天使用的人會不會太難？** 需要時才做，由兩個使用不同 AI 模型的麻瓜在真實模擬器上試用同一區域。該區域的腳本全部通過才會開始，最後整理成一個決定交給負責人。
+
+```mermaid
+flowchart TD
+    Change["開發者送出改動"] --> Gate["Gate：自動檢查、冷審查、通過或不通過"]
+    Gate -->|"不通過"| Change
+    Gate -->|"通過"| Site["合併後放上測試網站"]
+    Site --> Reg["完整回歸測試"]
+    Site --> Walk["Walk：麻瓜使用改動過的畫面，看不到程式碼"]
+    Walk --> Conf{"確認有困惑或失敗？"}
+    Conf -->|"有：HOLD（暫停）"| Change
+    Conf -->|"沒有：PASS，其餘發現列為提醒"| Both{"回歸測試與 Walk 都通過？"}
+    Reg --> Both
+    Both -->|"否"| Change
+    Both -->|"是"| Prod["正式環境；有真實店家後需負責人同意"]
+    Ask["需要時啟動 Audit"] --> Area{"Area Gate：這個區域的腳本都通過？"}
+    Area -->|"否：停止，先修好"| Change
+    Area -->|"是"| Two["兩個不同 AI 模型的麻瓜，使用真實模擬器"]
+    Two --> Owner["負責人做一個決定，再開新任務"]
+    Owner --> Change
+```
+
+包含每個角色、狀態和停止規則的完整流程圖在 [Pipeline gates](docs/agents/pipeline-gates.md#testing-process-gate-walk-audit)（英文）。
 
 ## 開始使用
 
@@ -109,13 +155,15 @@ sh install.sh
 
 ### 機群電腦（macOS 伺服器或工作主機）
 
-替團隊執行代理的 Mac（工作主機或協調者）改用伺服器安裝程式。它只安裝代理團隊需要的東西，讓 Mac 保持清醒，並開啟遠端登入、螢幕共享和檔案共享。它只在開始時詢問一次 `sudo` 密碼，不會問任何是或否的問題。機群電腦不要執行 `sh install.sh`：那是桌面安裝程式（會裝桌面 app、執行 `softwareupdate`、互動式的 `gh auth login`）。伺服器安裝程式會自己把 `~/dotfiles` 連到 clone，並執行 `agent-team.sh machine`：
+替團隊執行代理的 Mac（工作主機或協調者）改用伺服器安裝程式。它只安裝代理團隊需要的東西，讓 Mac 保持清醒，並開啟遠端登入、螢幕共享和檔案共享。它只在開始時詢問一次 `sudo` 密碼，不會問任何是或否的問題。機群電腦不要執行 `sh install.sh`：那是桌面安裝程式（會裝桌面 app、執行 `softwareupdate`、互動式的 `gh auth login`）。伺服器安裝程式會自己把 `~/dotfiles` 連到 clone，並執行 `agent-team.sh machine`。它也會安裝 `lazygit`，並連結儲存庫裡的 `lazygit` 和 `starship` 設定：
 
 ```bash
 cd ~/GitHub/dotfiles
 bash mac/install_mac_server.sh --dry-run   # 先看它會做什麼
 bash mac/install_mac_server.sh
 ```
+
+`sh install.sh --server`（或 `DOTFILES_MAC_SERVER=1 sh install.sh`）也會執行伺服器安裝程式，接著設定 Claude Code、Cursor、Orca、Antigravity 和 Grok，並略過桌面 app（Claude Desktop、Obsidian、VS Code、Zed）。
 
 接著從[機群主機設定](docs/agents/fleet-host-setup.md)（英文）的 Step 2 依序進行：先登入各 CLI 並配對 Orca，再完成腳本無法代勞的系統設定，最後設定 SSH 金鑰、註冊儲存庫並做第一次實際測試。
 
@@ -135,6 +183,7 @@ bash ~/dotfiles/script/setup-android-sdk.sh
 * [iOS 與 iPadOS UI 標準](docs/standards/ios-ui-standards.md)與 [Android UI 標準](docs/standards/android-ui-standards.md)：共用的 SwiftUI 與 Jetpack Compose（手機與 TV）檢查標準、視覺審查關卡（`Design Parity: PASS/FAIL`）、Play Store 合規項目，以及獨立的基準線檢查腳本（`script/check-ios-ui-standards.sh`、`script/check-android-ui-standards.sh`）。
 * [機群主機設定指南](docs/agents/fleet-host-setup.md)：自動化 CLI 設定（`mac/install_mac_server.sh`）、唯讀主機檢查（`script/check-fleet-host.sh`），以及 macOS 與 Linux 機群電腦的人工 GUI 設定清單。
 * [代理團隊參考](docs/agents/team-reference.md)：每個角色、規則、目標和工具的完整說明。
+* [Pipeline gates](docs/agents/pipeline-gates.md)：從改動到正式環境的每一道檢查，包含 Gate、Walk、Audit 流程圖。
 * [協調者運作](docs/agents/coordinator-operations.md)和[代理團隊架構](docs/agents/agent-team-architecture.md)：協調者如何帶領團隊。
 * [RELEASE-NOTES.md](RELEASE-NOTES.md)：每週的改動，用白話寫成。
 * [CHANGELOG.md](CHANGELOG.md)：完整的技術改動清單。

@@ -22,7 +22,13 @@ One **coordinator agent** holds the CEO role. It reads the issue tracker, plans 
 
 The **user** is the human who approves a feature once, when its intent is Accepted (the spec and its gated file edits inherit that approval), and who approves money rules and prices, spending, customer messages, irreversible data deletion, production once a real store is live, and one look at a new feature or page before production. Agents run the rest without waiting on chat.
 
-Full role names and boundaries live in [Agent team reference](agents/team-reference.md).
+The team has ten roles: `elon` (the coordinator), `architect-pm`, `fullstack-dev`, `qa-sdet`, `secops-finops`, `release-manager`, `ux-uat`, `muggle`, `sales-marketing` and `support-csm`. Three rules shape who does what:
+
+* **Elon and the PM never share a model.** `architect-pm` always starts on a different model family than the coordinator (`--avoid-family`).
+* **`ux-uat` works before the build.** It owns mockups (`UI-MOCKUP: PASS`) and design review, and walks no live screen.
+* **`muggle` is blind to the code.** It uses the live app from a scratch folder, and a hook denies a Claude `muggle` every read outside that folder and every `gh`, `git`, `curl` and `ssh` call. `qa-sdet` confirms what it reports.
+
+One line per role is in [Agent team reference](agents/team-reference.md#the-ten-roles), and full boundaries are in [Agent team architecture](agents/agent-team-architecture.md#2-responsibilities-and-decision-boundaries).
 
 ## How one task runs
 
@@ -31,10 +37,21 @@ Full role names and boundaries live in [Agent team reference](agents/team-refere
 3. **Worker start.** The coordinator runs `script/worker-startup.sh` (or the matching Orca helper). That checks that the host is ready and that the usage quota allows another worker, then starts one worker in a fresh worktree.
 4. **Build.** The worker implements the ticket, runs local checks, commits, pushes once and opens a pull request.
 5. **Checks and review.** GitHub Actions runs required checks. A read only bot review and a separate verifier model post a **Verdict** (`PASS`, `PASS+NOTES` or `FAIL`) via `script/post-verdict.sh`.
-6. **Merge.** When checks and Verdict match the PR head, `script/ship.sh` (the only merge path) may squash merge. After it merges a dotfiles PR it pulls the latest dotfiles to every fleet host. A periodic babysit pass starts a verifier when the Verdict is missing. The existing fix worker and `script/ship.sh` stay in place for a failing head and a head that already passed.
+6. **Merge.** When checks and Verdict match the PR head (docs, tier 0 and `size:S` PRs need only green checks and a cold `Review: PASS`), `script/ship.sh` (the only merge path) may squash merge. After it merges a dotfiles PR it pulls the latest dotfiles to every fleet host. A periodic babysit pass starts a verifier when the Verdict is missing. The existing fix worker and `script/ship.sh` stay in place for a failing head and a head that already passed.
 7. **Cleanup.** `script/wrap-up.sh` removes finished worktrees and merged branches. The issue closes when the PR merges.
+8. **Staging, Walk and production.** The daily deploy puts trunk on staging. The full regression run and, on a UI release, a `muggle` Walk run side by side, and both must pass before production.
 
 Orca orchestration details, gates and failure limits are in [Coordinator operations](agents/coordinator-operations.md) and [Agent team architecture](agents/agent-team-architecture.md).
+
+## Testing process
+
+| Test | Question | When |
+| --- | --- | --- |
+| Gate | Is it broken? Scripts only | Every PR, every staging deploy, and before an Audit (the Area Gate) |
+| Walk | Can a real person finish the job? One code-blind `muggle` per platform | DELTA on every UI release, FULL weekly and before a major or store release |
+| Audit | Is it too hard for a first-day user? Two `muggle` workers on different model families | On demand, only after a green Area Gate |
+
+`qa-sdet` posts `UX-UI-WALK: PASS` or `UX-UI-WALK: HOLD`. Confirmed confusion on a changed screen is a HOLD; smaller findings go to Elon and the owner as warnings. The flowchart is in [Pipeline gates](agents/pipeline-gates.md#testing-process-gate-walk-audit).
 
 ## Set up
 
@@ -93,13 +110,13 @@ See [Agent team setup](agents/team-reference.md#agent-team-setup) for owner logi
 
 The **fleet** is several computers paired in Orca. One host runs the coordinator agent. Other hosts run builders, reviewers, browser work and heavy checks.
 
-Placement follows the order and per host limits in [Coordinator operations](agents/coordinator-operations.md): primary code host (also the coordinator host), then first overflow host, then second overflow host. Browser and secrets work stays on its dedicated host. The database host runs the dev database and the `head-checks.sh` steps that need Postgres, never interactive workers or Playwright.
+Placement follows the per host limits in [Coordinator operations](agents/coordinator-operations.md); the configured host order only breaks ties. Browser and secrets work stays on its dedicated host. The database host runs the dev database and the `head-checks.sh` steps that need Postgres, never interactive workers or Playwright.
 
-The **usage gate** (`script/usage-gate.py` and provider hooks) blocks dispatch for a provider at its weekly quota ceiling. The **coordinator overload gate** lives in `script/fleet-watch.py` (`COORDINATOR_MAX_LOAD_PER_CORE`). When the coordinator host's load per core or free memory crosses its limit, no new local worker starts there, and the run points to an overflow host with free room. The coordinator must not dispatch past `NO DISPATCH` lines from `script/elon-startup.sh`.
+The **usage gate** (`script/usage-gate.py` and provider hooks) blocks dispatch for a provider at its weekly quota ceiling. On macOS it reads the Claude sign-in from the Keychain first, and when a host cannot be read it uses a fresh reading from another host on the same Claude organization. The **coordinator overload gate** lives in `script/fleet-watch.py` (`COORDINATOR_MAX_LOAD_PER_CORE`). When the coordinator host's load per core or free memory crosses its limit, no new local worker starts there, and the run points to an overflow host with free room. The coordinator must not dispatch past `NO DISPATCH` lines from `script/elon-startup.sh`.
 
-`script/worker-startup.sh` checks host readiness and the usage gate, then starts the worker. Placement is automatic (`script/worker-placement.py` ranks hosts by workers per host cap first, then load per core, the coordinator host included). A reason flag (`--force-host chrome-dev|line-desktop|host-file`) sends the start to the host the fleet config maps that reason to. `--on <environment>` remains only as a test or debug override, still gated by the host's load limit. The coordinator host has no fixed refusal: it takes up to 5 small jobs or exactly 1 heavy job at a time, never both, and the coordinator session does not count (#2229). `--force-host` lifts the 5 small job limit, never the heavy rule.
+`script/worker-startup.sh` checks host readiness and the usage gate, then starts the worker. Placement is automatic (`script/worker-placement.py` ranks hosts by workers per host cap first, then load per core, the coordinator host included). A reason flag (`--force-host chrome-dev|line-desktop|host-file`) sends the start to the host the fleet config maps that reason to. An iOS store release starts only on a host in `ios_release_hosts`, which hold the signing certificate. `--on <environment>` remains only as a test or debug override, still gated by the host's load limit. The coordinator host has no fixed refusal: it takes up to 5 small jobs or exactly 1 heavy job at a time, never both, and the coordinator session does not count (#2229). `--force-host` lifts the 5 small job limit, never the heavy rule.
 
-`script/fleet-watch.py` is the 5 minute pass that starts verifiers, fix workers and ready issues, and reruns host fault checks. Its one scheduler is the Orca automation `fleet-watch` on the coordinator host, registered by `script/install-fleet-automations.sh` (see [Fleet watchdog](agents/fleet-watch.md)). Issues are picked by label: [Labels](agents/labels.md).
+`script/fleet-watch.py` is the 5 minute pass that starts verifiers, fix workers and ready issues, and reruns host fault checks. It also alerts on a worker parked at its prompt with unread mail and on a host signed in to the wrong Claude account. Its one scheduler is the Orca automation `fleet-watch` on the coordinator host, registered by `script/install-fleet-automations.sh` (see [Fleet watchdog](agents/fleet-watch.md)). Issues are picked by label: [Labels](agents/labels.md).
 
 Host names, caps and roles come from private fleet configuration, not from hard coded values in this public repo.
 
@@ -107,7 +124,7 @@ Host names, caps and roles come from private fleet configuration, not from hard 
 
 ### Goal
 
-An agent team that follows the [Matt Pocock](https://github.com/mattpocock/skills) and [pstack](https://github.com/cursor/plugins/tree/main/pstack) skill design inside Orca. Every role works through pstack `poteto-mode` with our gates in `templates/agent-team/.agents/skills/orca-adapter/ORCA-ADAPTER.md`. A ready unit reaches merge without message relay between agents. Each day at 19:00 Taiwan time the `daily-program-1900` automation wakes the coordinator to run the standing program (`templates/agent-team/docs/agents/daily-run.md`), which deploys staging when it is behind trunk and then runs the pstack `swarm` live lanes. Production needs green live lanes, then the Playground regression while production holds only test data, or the user's go once a real store is live.
+An agent team that follows the [Matt Pocock](https://github.com/mattpocock/skills) and [pstack](https://github.com/cursor/plugins/tree/main/pstack) skill design inside Orca. Every role works through pstack `poteto-mode` with our gates in `templates/agent-team/.agents/skills/orca-adapter/ORCA-ADAPTER.md`. A ready unit reaches merge without message relay between agents. Each day at 19:00 Taiwan time the `daily-program-1900` automation wakes the coordinator to run the standing program (`templates/agent-team/docs/agents/daily-run.md`), which deploys staging when it is behind trunk and then runs the pstack `swarm` live lanes. Production needs green live lanes, a passing Walk on a UI release, then the Playground regression while production holds only test data, or the user's go once a real store is live.
 
 Principles, targets, the full lifecycle diagram, babysit and shipping rules, role table, owner decisions and review depth are in [Agent team reference](agents/team-reference.md#team-guideline). Per project policy lives in each repo's `docs/agents/team.md`.
 
@@ -138,12 +155,14 @@ Shortcuts: a typo or config tweak goes straight to `/tdd` or an edit. A bug star
 
 ## Shared skills
 
-All skills live in `.agents/skills/<name>/`, and `install.sh` links them into Claude Code, Cursor and Antigravity. Change one here and every tool gets it.
+General skills live in `.agents/skills/<name>/` and team skills in `templates/agent-team/.agents/skills/<name>/`. `install.sh` links both into Claude Code, Cursor and Antigravity. Change one here and every tool gets it.
 
 * **Planning:** `capture-intent`, `grill-me`, `grilling`, `grill-with-docs`, `write-spec`, `to-spec`, `to-tickets`, `wayfinder`, `triage`, `domain-modeling`, `codebase-design`.
-* **Building:** `tdd`, `tdd-bugfix`, `implement`, `code-review`, `diagnosing-bugs`, `prototype`, `improve-codebase-architecture`, `resolving-merge-conflicts`, `laravel-inertia-react-structure`, `create-pr`.
+* **Building:** `tdd`, `implement`, `code-review`, `diagnosing-bugs`, `prototype`, `improve-codebase-architecture`, `resolving-merge-conflicts`, `laravel-inertia-react-structure`, `create-pr`.
 * **Research and docs:** `research`, `retro`, `handoff`, `writing-for-agents`.
-* **Environment:** `setup-matt-pocock-skills`, `agent-browser`, `orca-team`, `wizard`. Orca's own skills come from `orca skills install --all`.
+* **Testing:** `ux-ui-walk` (the Walk), `agent-browser`.
+* **Team skills:** `elon`, `ceo`, `deploy`, `grill-backlog`, `muggle-audit` (the Audit), `team-audit`, and the vendored pstack skills (such as `poteto-mode`, `swarm` and `tdd-bugfix`).
+* **Environment:** `setup-matt-pocock-skills`, `orca-team`, `fleet-disk-audit`, `tune-agent-docs`, `wizard`. Orca's own skills come from `orca skills install --all`.
 
 ## Release notes and changelog
 

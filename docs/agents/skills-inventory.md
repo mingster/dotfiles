@@ -8,11 +8,22 @@ Skills are split into three tiers so general engineering skills load everywhere 
 
 | Tier | What | Canonical source | How a project sees it |
 | --- | --- | --- | --- |
-| **Tier 1: General** | 21 vendored Matt Pocock skills (`.agents/skills/.mattpocock-upstream`), dotfiles shared skills (`agent-browser`, `capture-intent`, `create-pr`, `fleet-disk-audit`, `laravel-inertia-react-structure`, `orca-team`, `tune-agent-docs`, `ux-ui-walk` (`ui-walk-by-agent` is a retired pointer to it), `write-spec`), and Orca-installed skills (`orchestration`, `orca-cli`, `orca-per-workspace-env`, `orca-computer-use`, `orca-emulator`, `orca-emulator-android`, `orca-jira`, `orca-linear`, `jira-tickets`, `linear-tickets`) | `~/dotfiles/.agents/skills/<name>/` (tracked) and `orca skills install --all` (untracked in home skill dirs) | Individual symlinks in `~/.agents/skills/<name>` and `~/.claude/skills/<name>` created by `script/setup-agent-skills.sh` (`install.sh`). No project copy. |
+| **Tier 1: General** | 21 vendored Matt Pocock skills (`.agents/skills/.mattpocock-upstream`), dotfiles shared skills (`agent-browser`, `capture-intent`, `create-pr`, `fleet-disk-audit`, `laravel-inertia-react-structure`, `orca-team`, `resolving-merge-conflicts`, `tune-agent-docs`, `ux-ui-walk`, `write-spec`), and Orca-installed skills (`orchestration`, `orca-cli`, `orca-per-workspace-env`, `orca-computer-use`, `orca-emulator`, `orca-emulator-android`, `orca-jira`, `orca-linear`, `jira-tickets`, `linear-tickets`) | `~/dotfiles/.agents/skills/<name>/` (tracked) and `orca skills install --all` (untracked in home skill dirs) | Individual symlinks in `~/.agents/skills/<name>` and `~/.claude/skills/<name>` created by `script/setup-agent-skills.sh` (`install.sh`). No project copy. |
 | **Tier 2: Team** | Team workflow skills (`elon`, `ceo`, `deploy`, `grill-backlog`, `muggle-audit`, `team-audit`) and vendored pstack skills (`poteto-mode` with `ORCA-ADAPTER.md` and playbooks, `ketchup`, `recall`, `show-me-your-work`, `correct`, `unslop`, `bro`, `benchmark-checklist`, and the 25 `principle-*` skills) | `~/dotfiles/templates/agent-team/.agents/skills/<name>/` | Not copied into a project. Linked on each machine into `~/.claude/skills` and `~/.agents/skills` by `script/setup-agent-skills.sh`. `agent-team.sh check` reports a copy or link in a project as drift. |
-| **Tier 3: Project** | Product-specific skills (for example `action-scaffold`, `e2e-test-scaffold`, `i18n-sync`, `payment-plugin`, `store-admin-crud` in <project-a>; `roku-qa`, `jellyfin-web-port`, `paypal-webhooks` in <project-b>) | `<project>/.agents/skills/<name>/`, tracked in that repo | Tracked relative symlinks `.claude/skills/<name>` and `.cursor/skills/<name>` pointing to `../../.agents/skills/<name>`. |
+| **Tier 3: Project** | Product-specific skills (for example a scaffold for the project's own code patterns, a translation sync, or a walk of one of its own devices) | `<project>/.agents/skills/<name>/`, tracked in that repo | Tracked relative symlinks `.claude/skills/<name>` and `.cursor/skills/<name>` pointing to `../../.agents/skills/<name>`. |
 
-Tier 2 skills are kept out of `~/dotfiles/.agents/skills/` so they do not load into unrelated repositories on the Mac. Product facts never live inside Tier 2 skills; they live in the project's `docs/agents/team-facts.md`, `docs/agents/deploy-facts.md` and `docs/agents/daily-run.md`.
+Tier 2 skills are kept out of `~/dotfiles/.agents/skills/` so they do not load into unrelated repositories on the Mac. Product facts never live inside Tier 2 skills; they live in the project's `docs/agents/team-facts.md`, `docs/agents/deploy-facts.md` and, for the Walk and the Audit, `docs/agents/ui-walk-facts.md`.
+
+### Testing skills
+
+| Skill | Tier | Used for |
+| --- | --- | --- |
+| `ux-ui-walk` | 1 | The Walk, for every platform (web, iOS, Android and chat app) in one verdict |
+| `muggle-audit` | 2 | The Audit: Area Gate, two blind walks, one owner decision, spec and tickets |
+| `deploy` | 2 | The smoke check and the release gates that read the Walk verdict |
+| `swarm` (pstack) | 2 | The staging live lanes |
+
+Flowchart: [Pipeline gates](pipeline-gates.md#testing-process-gate-walk-audit).
 
 ## How each IDE and CLI loads skills
 

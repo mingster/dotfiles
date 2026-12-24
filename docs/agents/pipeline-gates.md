@@ -80,31 +80,118 @@ It squash merges, reads the PR back as merged and ends. If any condition fails, 
 
 **Deploy safety.** Schema changes stay backward compatible. Production always backs up first, and a failed backup stops the deploy. If smoke fails, code rolls back by itself, and the database waits for the user.
 
+### Testing process: Gate, Walk, Audit
+
+Three tests, each with its own question. The rule is `team.md`, Testing standard; the steps are the `ux-ui-walk` and `muggle-audit` skills.
+
+| Test | Question | Who | When | Result |
+| --- | --- | --- | --- | --- |
+| Gate | Is it broken? | Scripts, owned by `qa-sdet` | Every PR (`head-checks`), the full regression run beside each staging deploy, and the Area Gate before an Audit | Pass or fail. A red PR does not merge, a red regression blocks production of that sha, a red Area Gate stops the Audit |
+| Walk | Can a real person finish the job after this change? | One code-blind `muggle` per platform. `qa-sdet` stages the device, confirms each finding and posts the verdict | DELTA on every UI release, FULL weekly and before a major or store release | `UX-UI-WALK: PASS` or `UX-UI-WALK: HOLD` per platform, with `mode:`, `platform:` and `sha:` |
+| Audit | Is this area too hard for a first-day user? | Two `muggle` workers on different model families, on a real Simulator and Emulator | On demand, after a green Area Gate | One owner decision brief, then a spec and tickets |
+
+```mermaid
+flowchart TD
+    subgraph PRE["Design and build"]
+        Intent["Intent and grill (Elon and architect-pm on different model families)"]
+        Mock["UI mockup gate, UI work only (ux-uat: UI-MOCKUP: PASS)"]
+        Dev["Build with its own tests (fullstack-dev)"]
+        Intent --> Mock --> Dev
+    end
+
+    subgraph PRGATE["Gate on every PR"]
+        HC["head-checks (unit, contract and static checks)"]
+        Rev["Cold review on another model (Review: PASS)"]
+        Ver["Verdict from another model family (qa-sdet, plus secops-finops for money and auth)"]
+        Ship["ship.sh merges to main"]
+        HC --> Rev --> Ver --> Ship
+    end
+
+    subgraph REL["Release: regression and Walk in parallel"]
+        Stg["Deploy to staging (deploy/staging: pending)"]
+        Reg["Full regression run on the same sha"]
+        Smoke["Smoke check (qa-sdet: Smoke passed)"]
+        Lanes["swarm live lanes (no open P0 or P1)"]
+        IsUI{"UI release?"}
+        Prep["qa-sdet stages signed out devices and test stores"]
+        Walk["Walk by a code-blind muggle, one per platform (DELTA per UI release, FULL weekly and before a major or store release)"]
+        Conf{"Confirmed confusion on a changed screen, stuck or lost anywhere, or an open P0 or P1?"}
+        Warn["UX-UI-WALK: PASS. Other findings are warnings to Elon and the owner"]
+        Hold["HOLD or red: qa-sdet files the confirmed fix"]
+        Join{"Everything green on this sha?"}
+        Go["deploy/staging: success"]
+        Prod["Production, after the Playground regression, or the owner's go once a real store is live"]
+        Stg --> Reg --> Join
+        Stg --> Smoke --> Lanes --> Join
+        Smoke --> IsUI
+        IsUI -->|"No"| Join
+        IsUI -->|"Yes"| Prep --> Walk --> Conf
+        Conf -->|"Yes (UX-UI-WALK: HOLD)"| Hold
+        Conf -->|"No"| Warn --> Join
+        Join -->|"No"| Hold
+        Join -->|"Yes"| Go --> Prod
+    end
+
+    subgraph AUD["Audit on demand (/muggle-audit)"]
+        Scope["Phase 1: scope, persona, platforms and jobs"]
+        Area["Phase 2: Area Gate scripts (qa-sdet)"]
+        AreaOk{"Broken function?"}
+        Stop["Stop: nobody audits a broken screen"]
+        Stage["Green: warnings go to Elon and the owner, qa-sdet stages a Day-0 and a rush-hour store"]
+        Two["Phase 3: two blind muggles on different model families, real Simulator and Emulator"]
+        Syn["Phase 4: qa-sdet confirms in code, then one owner decision"]
+        Spec["Phase 5: spec and tickets (architect-pm)"]
+        Scope --> Area --> AreaOk
+        AreaOk -->|"Red"| Stop
+        AreaOk -->|"Green"| Stage --> Two --> Syn --> Spec
+    end
+
+    Dev --> HC
+    HC -->|"Fail"| Dev
+    Rev -->|"Fail"| Dev
+    Ver -->|"Fail"| Dev
+    Ship --> Stg
+    Hold --> Dev
+    Stop -->|"Fix, then run the Area Gate again"| Dev
+    Spec --> Dev
+```
+
+* **Confusion holds the release.** One confirmed moment of confusion on a changed screen is a HOLD, not a note. So is a stuck or lost finding on any screen, an open P0 or P1, or a required check that was not run. Every other confirmed finding is a warning: it goes to Elon and the owner and blocks nothing.
+* **The Walk does not wait for regression.** Both start from the same staging deploy (the Walk after `Smoke passed`) and both must pass before `deploy/staging` turns `success`. A failure blocks production of that sha only; staging stays up.
+* **Stop if red.** A red Area Gate stops the Audit until the function works again. The only override is an issue number that names who accepted the red result and why. A project with no Area Gate command in its `docs/agents/team-facts.md` gets no Audit.
+* **The walker is blind.** A `muggle` starts in an empty scratch folder with a persona, the jobs, a device and the sha. A hook denies a Claude `muggle` every read outside that folder and every `gh`, `git`, `curl` and `ssh` call (#1940), so the Walk always runs on Claude. The second Audit `muggle` runs on another family and is held by its brief and its empty folder.
+* **Store submission.** An App Store or Google Play submission needs `UX-UI-WALK: PASS` with `mode: full` for its platform at the release sha.
+* **Not every PR needs a Verdict.** Docs, tier 0 and `size:S` PRs, and the `size:M` cases that `team.md` lists under Size lanes, merge on `Review: PASS` and green Checks.
+
+"Playground" in these docs is the shared templates' name for a project's staging site. Each project names its own site, devices, persona cards and Area Gate command in `docs/agents/team-facts.md`, `docs/agents/deploy-facts.md` and `docs/agents/ui-walk-facts.md`.
+
 ### Roles
 
 | Role | Job |
 | --- | --- |
 | User | Decides the items listed under User decisions |
-| The coordinator | The user's window and only contact. Off the main line: the lifecycle runs without it. Answers "what now" and "recap", handles exceptions, sets priorities weekly |
-| `architect-pm` | Intake, the design document, the weekly list, full audits |
+| The coordinator (`elon`) | The user's window and only contact. Off the main line: the lifecycle runs without it. Answers "what now" and "recap", handles exceptions, sets priorities weekly |
+| `architect-pm` | Intake, the design document, the weekly list, full audits. Always on another model family than the coordinator (`--avoid-family`) |
 | `fullstack-dev` | Builds one unit with tests by TDD |
 | `qa-sdet` | Verifier Verdict, Playwright runs, the Gate scripts, the Walk stage and verdict, and the swarm live lanes |
 | `release-manager` | Staging on schedule, production after the Playground regression, or on the owner's go once a real store is live |
 | `secops-finops` | Its check is part of Strong review. Weekly reconciliation |
 | `sales-marketing` | Always-on `bot:sales-agent` charter for positioning, public pricing and marketing copy, store listings, campaigns, and inbound leads. Sends requests to the coordinator |
-| `ux-uat` | On-demand `role:ux` (never a bot): interactive HTML mockups and `UI-MOCKUP: PASS`, design system review, the taste review of Walk screenshots, and Playground 6-vertical demo-data polishing. Walks no live screen |
+| `ux-uat` | On-demand `role:ux` (never a bot): interactive HTML mockups and `UI-MOCKUP: PASS`, design system review, the taste review of Walk screenshots, and demo store data polishing. Walks no live screen |
 | `muggle` | On-demand, no label, started by hand: the code-blind walker for the Walk and the Audit. Reports findings to the coordinator; `qa-sdet` confirms and files them |
 | `support-csm` | Joins the grill for support matters. Sends requests to the coordinator. Replies go out only after the owner approves |
 
 ### Team files
 
-The team docs live once, in `~/dotfiles/templates/agent-team/`. Role files and skills read them there by path, and no project keeps a copy.
+The team docs live once, in `~/dotfiles/templates/agent-team/`. Role files and skills read them there by path.
 
-A project's `docs/agents/` holds only five files, because shared skills, scripts and hooks read them by a fixed path:
+A project owns five files in its `docs/agents/`, because shared skills, scripts and hooks read them by a fixed path:
 
 * `issue-tracker.md`, `triage-labels.md`, `domain.md`: read by the Matt Pocock skills and `script/agent-team.sh project`.
 * `team-facts.md`: the project's own team facts, such as hosts, lanes, times and its differences from `team.md`.
 * `deploy-facts.md`: deploy targets and production hosts, read by the deploy skill.
+
+`agent-team.sh sync` also renders `team.md`, `elon-dispatch.md` and `release-manager-work.md` there. They are generated: never edit them in the project, `agent-team.sh check` reports a changed one as drift.
 
 Anything else in a project's `docs/agents/` is a special case that needs the coordinator's approval, recorded in an ADR. Area notes go in `docs/<area>/`, history stays in git and GitHub, and learnings go to auto memory.
 
@@ -122,7 +209,7 @@ Shipping follows the Verdict at once: the verifier passes `--ship` to `post-verd
 
 **Red main hold stays (#1732).** A PR that does not touch the files the red run tested still waits for a green main run. In the 48 hours to 2026-11-24 only 1 of 112 PRs overlapped a red main run (#1663, 62.3 minutes, the longest wait), and main was red in 2 of 122 runs. A push run on main tests only the files that push changed, so a green run after an unrelated merge would hide the red one, and the next fixer would chase a failure with a second suspect. The cost is rare and short, so `ship.sh` step 2b keeps refusing every PR except one that carries `Fixes main: <run id>` and touches what that run tested. Reopen this when `script/verdict-to-merge.py` shows more than 5% of PRs with the `main-red` cause in a week.
 
-A PR owner never reviews its own PR. Review has two layers after Actions Checks pass: the read only bot review in Actions (`script/pr-review.sh`) and the verifier Verdict (`qa-sdet` from another model family running the change as a user would, parent against head, posted via `script/post-verdict.sh`). Review checks the diff against `## Scope` and answers three questions: does the diff meet each acceptance line, is there a real bug, would the new test go red without the fix. The first round lists every finding; later rounds check only earlier points plus the new diff. Style is never a FAIL. A flake reruns the job once, never an empty commit.
+A PR owner never reviews its own PR. Review has two layers after Actions Checks pass: the read only bot review in Actions (`script/pr-review.sh`) and the verifier Verdict (`qa-sdet` from another model family running the change as a user would, parent against head, posted via `script/post-verdict.sh`). Review checks the diff against `## Scope` and answers three questions: does the diff meet each acceptance line, is there a real bug, would the new test go red without the fix. The first round lists every finding; later rounds check only earlier points plus the new diff. Style is never a FAIL. The review prompt (`script/review-prompt.txt`) also fails a PR that breaks No Silent Spec Overwrite: a theme, cleanup or refactor that weakens an approved screen distinction or spec requirement (`team.md`, #2858). A flake reruns the job once, never an empty commit.
 
 Standard depth is one read. Strong depth adds a stronger model and the security check for money, sign-in, schema, hooks and workflows. A script picks the depth from the file list. Changes only to docs and changelog, and tier 0 PRs, take the docs lane: `ship.sh` lands them on a cold `Review: PASS model=<name>` at the head. `Review: PASS` with `model=none` (or no model) is not a cold review. Such a PR needs a `Verdict: PASS` (or `PASS+NOTES`) at the head before `ship.sh` merges, and fleet-watch starts that verifier (#2025).
 

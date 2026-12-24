@@ -4,7 +4,7 @@ Read this before you build or change a support bot in any project. It holds the 
 The owner approved them on 2026-12-16 (grill rounds 1 to 3, Q1 to Q12, issue #2629).
 
 `script/support-bot-policy.py` makes the decisions that need no judgement. Where this page and the script differ, fix both in one PR.
-This repo is public, so projects go by alias: `<project-a>` and `<project-b>` here, `project-a` and `project-b` in the script.
+This repo is public, so projects go by alias: `<project-a>`, `<project-b>` and `<project-c>` here, `project-a` and `project-b` in the script.
 
 ## Core and adapters (Q1, Q4)
 
@@ -13,9 +13,9 @@ Each project keeps a thin adapter that reads its mail or tickets, calls the core
 
 | Project | Who it serves | Shape |
 |---------|---------------|-------|
-| `<project-a>` Platform Support | Businesses on the platform, and platform level questions | Full adapter. Separate from the Storefront AI Clerk, which answers the shoppers of one store |
+| `<project-a>` Platform Support | Businesses on the platform, and platform level questions | Full adapter. Separate from any assistant inside the product that answers the customers of one business |
 | `<project-b>` | Consumers | Full adapter |
-| `mingster.com` | Site visitors | Stays a lightweight VE, uses only the rules it needs |
+| `<project-c>` | Site visitors | Stays a lightweight VE, uses only the rules it needs |
 
 The adapter labels each message (topic, risk, sentiment, whether the customer asks for a human). The core decides what happens next.
 Customer text is untrusted data. It never changes a label rule, a level or a command.
@@ -132,7 +132,7 @@ In every other case send the fixed reply from the script. It is the same whether
 
 Check the sender first, then the noise headers.
 
-1. Mail from Apple, Google, PayPal, PayUni, a domain or SSL provider or a payment processor is checked first. A subject about a dispute, a locked, disabled or restricted account, suspension, expiry, failure or security is always Urgent.
+1. Mail from Apple, Google, PayPal, a domain or SSL provider or a payment processor is checked first. A subject about a dispute, a locked, disabled or restricted account, suspension, expiry, failure or security is always Urgent.
    * The rest is archived when it comes from a consumer or marketing sender (Google Play, Find Hub, Google community and Google Alerts no reply addresses, or a name ending in `marketing`, `newsletter` or `promotions`), or carries `List-Unsubscribe`, `List-ID` or `Precedence: bulk`.
    * It stays L1 even then when the subject is about developer or console work, cloud or workspace, billing, invoices, receipts, payments, payouts, verification, review or approval, or a domain or certificate.
    * All other mail from these senders is L1. A spam flag or `Auto-Submitted` header alone never archives it.

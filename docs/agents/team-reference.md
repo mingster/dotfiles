@@ -4,8 +4,11 @@ Index only. Open just the doc your task needs.
 
 | Doc | Read when |
 | --- | --- |
-| [Pipeline gates](pipeline-gates.md) | PR checks, reviews, Verdicts, `ship.sh`, protected paths, owner gates, lifecycle, roles, builder gates, blocked scripts |
+| [Pipeline gates](pipeline-gates.md) | PR checks, reviews, Verdicts, `ship.sh`, protected paths, owner gates, lifecycle, the Gate, Walk and Audit testing flowchart, roles, builder gates, blocked scripts |
 | [Fleet operations](fleet-operations.md) | `fleet-watch`, work orders, host placement, `heavy-gate`, stalls, `worker-startup`, remote hosts, setup and adoption, team tools |
+| [Agent team architecture](agent-team-architecture.md) | The ten roles in full, decision boundaries, providers, host placement |
+| [SDLC skill map](sdlc-skill-map.md) and [Skills inventory](skills-inventory.md) | Which role runs which skill at each stage, and where each skill lives |
+| [Coordinator operations](coordinator-operations.md), [Fleet watch](fleet-watch.md) and [Orca automations](orca-automations.md) | Remote starts, failover, the 5 minute pass, scheduled jobs |
 | [Memory and audit](memory-and-audit.md) | Notes and memory, skills, targets and metrics, `team-audit`, wrap-up, weekly maintenance |
 
 Size lanes and Redesign rules: [team.md](../../templates/agent-team/docs/agents/team.md).
@@ -20,7 +23,24 @@ Required PR body sections:
 - `Builder: agent=<provider> model=<model>` (provider `claude`, `antigravity`, `grok`, or `cursor`, never a role or host)
 - `Readers:` when exporting or modifying symbols (callers with a test path or `because`/`reason`, no blank lines inside)
 - `Perf:` (checklist result or `Perf: n/a: <reason>`)
-- `Mobile parity:` for Store Admin repos (`paired #<n>`, `deferred #<n>`, or `web-only (<reason>)`)
+- `Mobile parity:` for repos whose admin app also ships on mobile (`paired #<n>`, `deferred #<n>`, or `web-only (<reason>)`)
+
+## The ten roles
+
+| Role | Job in one line |
+| --- | --- |
+| `elon` | The coordinator: the owner's only contact, priorities and dispatch |
+| `architect-pm` | Intake, the design document, tickets and triage. Always on another model family than `elon` |
+| `fullstack-dev` | Builds one unit with its own tests and owns its PR to the merge |
+| `qa-sdet` | The verifier Verdict, the Gate scripts, staging the Walk and its verdict |
+| `secops-finops` | Money, sign-in and permission reviews, weekly reconciliation |
+| `release-manager` | Staging on schedule, production through its gate |
+| `ux-uat` | UI mockups and design review before the build. Walks no live screen |
+| `muggle` | The code-blind walker for the Walk and the Audit |
+| `sales-marketing` | Positioning, public pricing and marketing copy, store listings (always-on `bot:sales-agent`) |
+| `support-csm` | Ticket triage and reply drafts the owner approves |
+
+Role files: `templates/agent-team/.claude/agents/`. Testing process: [Gate, Walk, Audit](pipeline-gates.md#testing-process-gate-walk-audit).
 
 ## Team guideline
 
