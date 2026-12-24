@@ -6107,21 +6107,52 @@ def issue_queue_group(repo, issue, config=None):
     return len(groups)
 
 
-def issue_scan_queue_key(repo, issue, config=None):
-    """Queue order: red main or red gate fix, then P0 or `bug` in any repo, then the rest, by queue group in each tier, then the sort key.
+# Dispatch order of the platforms in a project repo (owner 2026-12-24, #2915). An issue that names none is Web.
+ISSUE_PLATFORMS = tuple(re.compile(r'(?<![a-z0-9])(?:%s)(?![a-z0-9])' % words, re.IGNORECASE)
+                        for words in (r'web\d*', r'ios|iphone|ipad(?:os)?', r'android'))
 
-    Owner rules 2026-11-20 (dotfiles first), 2026-11-25 (P0 and bug first, #1791) and 2026-12-13 (work_order.queue_groups, #2500)."""
+
+def issue_platform_rank(repo, issue):
+    """Web 0, iOS 1, Android 2. Always 0 in dotfiles, which ships no app.
+
+    The labels decide, then the title before its first colon (`feat(ios): ...`), then the whole title. The first of
+    them that names a platform wins, so `fix(android): match iOS` is Android. One that names several takes the earliest."""
+    if _is_dotfiles_repo(repo):
+        return 0
+    title = str(issue.get('title') or '')
+    for text in (' '.join(str(name) for name in _issue_label_names(issue)), title.partition(':')[0], title):
+        for rank, pattern in enumerate(ISSUE_PLATFORMS):
+            if pattern.search(text):
+                return rank
+    return 0
+
+
+def issue_repo_rank(repo, repos):
+    """dotfiles 0, then each repo by its place in ``repos`` (the configured order), then a repo not listed."""
+    if _is_dotfiles_repo(repo):
+        return 0
+    repos = list(repos)
+    return 1 + (repos.index(repo) if repo in repos else len(repos))
+
+
+def issue_scan_queue_key(repo, issue, config=None, repos=()):
+    """Queue order: red main or red gate fix, then P0 or `bug` in any repo, then the rest. In each tier: queue group,
+    repo order, P label, platform, then the rest of the sort key.
+
+    Owner rules 2026-11-20 (dotfiles first), 2026-11-25 (P0 and bug first, #1791), 2026-12-13 (work_order.queue_groups,
+    #2500) and 2026-12-24 (``repos`` order, then Web, iOS, Android, #2915)."""
     group = issue_queue_group(repo, issue, config)
     # A red main fix and a red gate fix go before everything else, in any repo (#1677, #1746).
     main_red_first = 0 if str(issue.get('title') or '').startswith((MAIN_RED_TITLE_PREFIX, RED_GATE_TITLE_PREFIX)) else 1
     urgent_first = 0 if issue_scan_priority(issue) == 0 else 1
-    return (main_red_first, urgent_first, group) + issue_scan_sort_key(issue)
+    priority, *rest = issue_scan_sort_key(issue)
+    return (main_red_first, urgent_first, group, issue_repo_rank(repo, repos), priority, issue_platform_rank(repo, issue), *rest)
 
 
 def next_ready_issue(repos, list_issues, config=None):
     """(repo, issue) an eligible ready issue first in queue order across ``repos``, or None. Same key as the issue scan."""
     pairs = [(repo, row) for repo in repos for row in (list_issues(repo) or []) if issue_scan_eligible(row)]
-    return min(pairs, key=lambda pair: issue_scan_queue_key(*pair, config)) if pairs else None
+    return min(pairs, key=lambda pair: issue_scan_queue_key(*pair, config, repos)) if pairs else None
 
 
 # role label -> (worker title role, usage-gate preset role). No role label means fullstack-dev.
@@ -13499,7 +13530,7 @@ def _issue_scan_pass(
             log_bits.append('issue_scan_none')
         return notices, log_bits
 
-    candidates.sort(key=lambda pair: issue_scan_queue_key(*pair, config))
+    candidates.sort(key=lambda pair: issue_scan_queue_key(*pair, config, repos))
     if at_max_workers(config, workers):
         count_refused(MAX_WORKERS_REASON)
         for repo, row in candidates:

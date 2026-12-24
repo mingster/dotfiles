@@ -591,7 +591,7 @@ def ready_queue(snap):
                     or any((not r or r == repo) and int(b) in opened for r, b in blockers(issue.get('body')))):
                 continue
             rows.append((repo, issue))
-    return sorted(rows, key=lambda pair: fw.issue_scan_queue_key(*pair))
+    return sorted(rows, key=lambda pair: fw.issue_scan_queue_key(*pair, snap['config'], list(snap['repos'])))
 
 
 def next_issue_text(snap, queue=None):

@@ -52,6 +52,14 @@ class DotfilesFirst(unittest.TestCase):
         self.assertEqual((repo, issue['number']), ('owner/dotfiles', 3))
         self.assertIsNone(fw.next_ready_issue(['x/y'], lambda r: []))
 
+    def test_dotfiles_first_wherever_it_sits_in_the_configured_order(self):
+        listed = {'owner/app': [row(1, ('P1',)), row(2, ('P1',))], 'owner/dotfiles': [row(3, ('P3',))]}
+        for issues in listed.values():
+            for issue in issues:
+                issue['labels'].append({'name': 'ready-for-agent'})
+        for repos in (['owner/app', 'owner/dotfiles'], ['owner/dotfiles', 'owner/app']):
+            self.assertEqual(fw.next_ready_issue(repos, listed.get)[1]['number'], 3, repos)
+
     def test_name_must_match_whole_repo_name(self):
         self.assertEqual(fw.issue_scan_queue_key('owner/my-dotfiles', row(1, ()))[2], 1)
 
