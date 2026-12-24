@@ -87,9 +87,10 @@ def auto_ship(held):
 
 
 def backlog_sweep(held):
+    # The refill holds on the pass end like the issue start, not the start line (#2943).
     starts, state = [], {}
     before = copy.deepcopy(state)
-    with spent() if held else patch.object(fw, 'start_allowed', return_value=True):
+    with patch.object(fw, 'start_fits_pass', return_value=not held):
         _t, bits, state = triage_run([], backlog=0, state=state, starts_out=starts)
     return starts, bits, before, state
 
@@ -103,7 +104,7 @@ def triage(held):
 
 
 def rework(held):
-    starts, state = [], {'issue_scan_backlog_sweep_at': 1}
+    starts, state = [], {'issue_scan_backlog_sweep_at': 1_700_000_000.0}
     before = copy.deepcopy(state)
     head = 'a' * 40
     prs = [plain_pr(1, head=head, comments=[{'body': 'Checks: FAIL head=%s' % head}])]
@@ -271,6 +272,12 @@ class StartBudget(unittest.TestCase):
                 starts, bits = scenario(False)[:2]
                 self.assertTrue(starts, (site, bits))
                 self.assertFalse([b for b in bits if '_budget=' in b and not b.startswith('triage')], (site, bits))
+
+    def test_a_refill_110_seconds_into_the_pass_still_starts(self):  # #2943
+        with patch.object(fw, '_PASS_BEGAN', 1000.0), patch.object(fw.time, 'time', return_value=1110.0):
+            starts, state = [], {}
+            _t, bits, _state = triage_run([], backlog=0, state=state, starts_out=starts)
+        self.assertEqual(len(starts), 1, bits)
 
     def test_new_start_call_site_needs_a_row_in_the_table(self):  # case 6
         self.assertEqual(start_call_sites(), START_SITES)

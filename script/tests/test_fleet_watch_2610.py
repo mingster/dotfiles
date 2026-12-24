@@ -22,6 +22,8 @@ class Scan:
         self.fail = fail  # gh issue verbs that fail
         self.ready = list(ready)
         self.acts, self.starts, self.listed = [], [], []
+        self.state = {'issue_scan_backlog_sweep_at': NOW}
+        self.notices = []  # of the last run
 
     def act(self, command):
         self.acts.append(command)
@@ -35,8 +37,8 @@ class Scan:
         return self.blocked.get(repo, []) if isinstance(self.blocked, dict) else self.blocked
 
     def run(self, config=CONFIG):
-        _, log = fw.issue_scan_pass(
-            config, {'issue_scan_backlog_sweep_at': NOW}, NOW, [],
+        self.notices, log = fw.issue_scan_pass(
+            config, self.state, NOW, [],
             list_issues=lambda repo: self.ready if repo == REPO else [], list_blocked=self.list_blocked,
             pr_fetch=lambda _repo: [], gate_check=lambda _cfg: True,
             admit_fn=lambda _host, _cfg, _workers: {'admitted': True, 'occupied': 0},
@@ -58,6 +60,13 @@ class Unblocks(unittest.TestCase):
         self.assertEqual(scan.acts[1][:6], ['gh', 'issue', 'comment', '7', '--repo', REPO])
         self.assertIn('#5, owner/other#6', scan.acts[1][-1])
         self.assertIn('issue_unblocked=7', log)
+
+    def test_a_gate_code_or_an_owner_repo_ref_is_not_a_person(self):  # #2943
+        for text in ('#12 (G1)', 'owner/other#12'):
+            with self.subTest(text=text):
+                scan = Scan([issue(7, ['blocked'], blocked_body('Blocked by: ' + text))])
+                scan.run()
+                self.assertEqual(scan.acts[0], EDIT)
 
     def test_section_items_are_read(self):
         scan = Scan([issue(7, ['blocked'], blocked_body('## Blocked by', '', '- #5', '- #6'))])
@@ -127,6 +136,62 @@ class KeepsTheHold(unittest.TestCase):
     def test_lint_tool_error(self):
         with patch.object(fw, 'lint_issue_body', return_value=('tool_error', [])):
             self.assert_held(issue(7, ['blocked'], blocked_body('Blocked by: #5')), 'lint tool_error')
+
+    def test_a_blocker_line_that_asks_for_a_person(self):  # #2943
+        for text in ("#5 and the owner's approval", '#5, Elon says go', '#5 plus sign-off', '#5 (signed off by QA)',
+                     '#5 and a written answer from the bank', '#5, then set by hand', '#5 approved by legal'):
+            with self.subTest(text=text):
+                self.assert_held(issue(7, ['blocked'], blocked_body('Blocked by: ' + text)), 'blocker line needs a person')
+        self.assert_held(issue(7, ['blocked'], blocked_body('## Blocked by', '- #5', '- #6 and owner approval')),
+                         'blocker line needs a person: owner')
+
+    def test_a_gate_named_only_in_words(self):
+        self.assert_held(issue(7, ['blocked'], blocked_body("Blocked by: the owner's approval")), 'no blocker number')
+
+
+class NamesTheRefusal(unittest.TestCase):
+    """#2943: a refusal the step can never clear gives one notice per issue body."""
+
+    def refused(self, scan):
+        scan.run()
+        self.assertEqual(scan.acts, [])
+        return [str(n) for n in scan.notices if str(n).startswith('unblock refused')]
+
+    def test_each_body_refusal_gives_one_notice_until_the_body_changes(self):
+        bodies = {
+            'no blocker number': blocked_body('Blocked by: None'),
+            'blocker line without a number': blocked_body('Blocked by: #5', 'Blocked by: the vendor'),
+            'lint fail': 'Blocked by: #5\n\n## Acceptance\n- [ ] prove it\n',
+        }
+        for reason, body in bodies.items():
+            with self.subTest(reason=reason):
+                scan = Scan([issue(7, ['blocked'], body)])
+                line, = self.refused(scan)
+                self.assertIn('%s #7: %s' % (REPO, reason), line)
+                scan.state = json.loads(json.dumps(scan.state))  # the state file round trip
+                self.assertEqual([self.refused(scan) for _ in range(3)], [[], [], []])
+                scan.blocked = [issue(7, ['blocked'], body + '\nedited\n')]
+                self.assertEqual(len(self.refused(scan)), 1)
+                self.assertEqual(self.refused(scan), [])
+
+    def test_a_refusal_that_can_clear_itself_gives_no_notice(self):
+        row = issue(7, ['blocked'], blocked_body('Blocked by: #5'))
+        self.assertEqual(self.refused(Scan([row], {(REPO, 5): 'OPEN'})), [])
+        self.assertEqual(self.refused(Scan([row], {(REPO, 5): None})), [])
+        self.assertEqual(self.refused(Scan([issue(7, ['blocked', 'owner'], BRIEF)])), [])
+        with patch.object(fw, 'lint_issue_body', return_value=('tool_error', [])):
+            self.assertEqual(self.refused(Scan([row])), [])
+
+    def test_a_failed_list_keeps_the_book_and_a_gone_issue_leaves_it(self):
+        scan = Scan({REPO: [issue(7, ['blocked'], blocked_body('Blocked by: None'))]})
+        self.assertEqual(len(self.refused(scan)), 1)
+        rows, scan.blocked = scan.blocked, {REPO: None}
+        self.assertEqual(self.refused(scan), [])
+        scan.blocked = rows
+        self.assertEqual(self.refused(scan), [])
+        scan.blocked = {REPO: []}
+        scan.run()
+        self.assertEqual(scan.state['issue_unblock_refused'], {REPO: {}})
 
 
 class FailuresAndLimits(unittest.TestCase):

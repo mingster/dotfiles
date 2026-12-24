@@ -1,0 +1,2 @@
+- fleet-watch: the ready issue floor is now 10 (was 6), in `check-pipeline-sla.py` and `check-backlog-floor.sh` too. Under it, one architect-pm files the missing tickets of accepted specs up to a supply of 15, after the pass's issue starts and on any host with a free seat (#2943).
+- fleet-watch: a blocked issue the unblock step can never free (no blocker number, a blocker line without a number, a lint failure) now gives one notice per issue body, and a blocker line that also asks for a person stays blocked when its issue number closes (#2943).

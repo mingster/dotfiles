@@ -2,6 +2,7 @@
 import contextlib
 import importlib.util
 import io
+import re
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -75,21 +76,21 @@ class BacklogFloor(unittest.TestCase):
         return count
 
     def test_supply_at_or_over_the_floor_is_quiet(self):
-        self.assertIsNone(self.low(ready(6)))
-        self.assertIsNone(self.low(ready(7)))
+        self.assertIsNone(self.low(ready(10)))
+        self.assertIsNone(self.low(ready(11)))
 
     def test_supply_under_the_floor_alerts(self):
-        self.assertEqual(self.low(ready(5)), 5)
+        self.assertEqual(self.low(ready(9)), 9)
         self.assertEqual(self.low([]), 0)
 
     def test_the_line_names_the_count_the_floor_and_the_rule(self):
         line = lines(scan(ready(2)), 'backlog_floor_low')[0]
-        self.assertIn('ready_supply=2 floor=6', line)
+        self.assertIn('ready_supply=2 floor=10', line)
         self.assertIn('Backlog supply floor', line)
 
     def test_supply_is_the_total_across_repos(self):
-        self.assertIsNone(self.low({REPO: ready(3), OTHER: ready(3, first=11)}))
-        self.assertEqual(self.low({REPO: ready(3), OTHER: ready(2, first=11)}), 5)
+        self.assertIsNone(self.low({REPO: ready(5), OTHER: ready(5, first=11)}))
+        self.assertEqual(self.low({REPO: ready(5), OTHER: ready(4, first=11)}), 9)
 
     def test_ten_blocked_and_two_ready_still_alerts(self):
         self.assertEqual(self.low(ready(2) + [issue(n, 'blocked') for n in range(20, 30)]), 2)
@@ -104,13 +105,13 @@ class BacklogFloor(unittest.TestCase):
         self.assertEqual(self.low(ready(2) + bare), 2)
 
     def test_an_open_blocker_does_not_count_and_a_closed_one_does(self):
-        rows = [issue(n, body='Blocked by #99\n' + row(n)['body']) for n in range(1, 7)]
+        rows = [issue(n, body='Blocked by #99\n' + row(n)['body']) for n in range(1, 11)]
         self.assertEqual(self.low(rows, issue_state=lambda _r, _n: 'OPEN'), 0)
         self.assertIsNone(self.low(rows, issue_state=lambda _r, _n: 'CLOSED'))
 
     def test_a_native_blocker_link_does_not_count(self):
         link = {'nodes': [{'number': 99, 'state': 'OPEN'}]}
-        self.assertEqual(self.low(ready(5) + [issue(6, blockedBy=link)]), 5)
+        self.assertEqual(self.low(ready(9) + [issue(10, blockedBy=link)]), 9)
 
     def test_an_unreadable_list_is_no_alert(self):
         self.assertIsNone(self.low({REPO: ready(1), OTHER: None}))
@@ -128,8 +129,137 @@ class BacklogFloor(unittest.TestCase):
     def test_a_bad_floor_keeps_the_default(self):
         for bad in (-1, True, '3', None):
             with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(fw.backlog_floor({'work_order': {'backlog_floor': bad}}), 6)
-        self.assertEqual(fw.backlog_floor({}), 6)
+                self.assertEqual(fw.backlog_floor({'work_order': {'backlog_floor': bad}}), 10)
+        self.assertEqual(fw.backlog_floor({}), 10)
+
+    def test_the_three_scripts_share_one_default(self):  # #2943
+        scripts = Path(__file__).parent.parent
+        sla = re.search(r'^DEFAULT_FLOOR = (\d+)$', (scripts / 'check-pipeline-sla.py').read_text(encoding='utf-8'), re.M)
+        shell = re.search(r'raw_floor >= 0 else (\d+)$', (scripts / 'check-backlog-floor.sh').read_text(encoding='utf-8'), re.M)
+        self.assertEqual((int(sla.group(1)), int(shell.group(1))), (fw.BACKLOG_FLOOR, fw.BACKLOG_FLOOR))
+
+
+def flag(command, name):
+    return command[command.index(name) + 1]
+
+
+class Refill(unittest.TestCase):
+    """#2943: supply under the floor starts one architect-pm after the pass's issue starts, on any host with a seat."""
+    CAPS = {'local': 4, 'host-b': 6, 'host-c': 6}
+
+    def setUp(self):
+        fw.end_pass_clock()
+        self.state = {}
+
+    def run_pass(self, issues, order=None, workers=(), occupied=None, refused=(), caps=None, rc=0, now=NOW, gate=None, lookup=None):
+        """(start commands, log bits) of one pass. `refused` hosts admit nothing; rc is the refill's exit code."""
+        lists = issues if isinstance(issues, dict) else {REPO: issues}
+        config = scan_config('/work/app')
+        config.update({'work_order': {} if order is None else order, 'host_caps': caps or self.CAPS})
+        config['issue_scan'].update({'repos': list(lists), 'pr_repos': list(lists), 'repo_roots': {r: '/work/app' for r in lists}})
+        starts = []
+
+        def start(command):
+            starts.append(command)
+            return rc if '#0|architect-pm' in command else 0
+
+        def admit(host, *_a):
+            return {'admitted': host not in refused, 'reason': 'load', 'occupied': (occupied or {}).get(host, 0)}
+
+        with patch.object(fw, 'rpc', side_effect=fake_rpc), patch.object(fw, 'admit', side_effect=admit):
+            fw.begin_pass_counts()
+            _, log = fw.issue_scan_pass(
+                config, self.state, now, list(workers), pr_fetch=lambda _r: [], list_issues=lambda r: lists[r],
+                issue_state=lambda _r, _n: 'CLOSED', gate_check=gate or (lambda _c: True), start_worker=start,
+                act=lambda _c: 0, repo_id_lookup=lookup or (lambda _h, _r: 'repo-id'), admit_fn=admit,
+                pick_fn=triage.pick, list_backlog=lambda _r: 0)
+        return starts, log
+
+    def refills(self, starts):
+        return [c for c in starts if flag(c, '--name') == 'backlog-architect-pm']
+
+    def test_supply_nine_refills_last_with_issues_left_over_and_ten_does_not(self):
+        for refused in ((), ('local',)):
+            with self.subTest(refused=refused):
+                self.state = {}
+                starts, log = self.run_pass(ready(9), refused=refused)
+                self.assertIn('backlog_floor_low=9', log)
+                self.assertEqual(len(starts), 7, log)  # 6 issues, the per pass limit, then the refill
+                self.assertEqual(self.refills(starts), starts[-1:])
+                self.state = {}
+                starts, log = self.run_pass(ready(10), refused=refused)
+                self.assertEqual((self.refills(starts), [b for b in log if 'floor_low' in b]), ([], []))
+
+    def test_no_ready_issue_and_a_refused_local_host_refills_on_a_remote_one(self):
+        starts, _log = self.run_pass([], refused=('local', 'host-b'))
+        self.assertEqual(len(starts), 1)
+        self.assertEqual((flag(starts[0], '--on'), flag(starts[0], '--repo')), ('host-c', 'id:repo-id'))
+
+    def test_a_host_without_the_repo_is_passed_over(self):
+        starts, _log = self.run_pass([], refused=('local',), lookup=lambda h, _r: 'id-c' if h == 'host-c' else None)
+        self.assertEqual((flag(starts[0], '--on'), flag(starts[0], '--repo')), ('host-c', 'id:id-c'))
+
+    def test_a_free_local_seat_is_used_first(self):
+        starts, _log = self.run_pass([])
+        self.assertEqual(len(starts), 1)
+        self.assertNotIn('--on', starts[0])
+
+    def test_ready_issues_take_the_last_seats_and_the_interval_does_not_begin(self):
+        full = {'local': 4, 'host-b': 6, 'host-c': 4}  # two seats left in the fleet
+        starts, log = self.run_pass(ready(2), occupied=full)
+        self.assertEqual((len(starts), self.refills(starts)), (2, []), log)
+        self.assertNotIn('issue_scan_backlog_sweep_at', self.state)
+        self.state = {}
+        self.assertEqual(len(self.refills(self.run_pass(ready(1), occupied=full)[0])), 1)
+
+    def test_the_fleet_ceilings_hold_the_refill(self):
+        live = triage.TriageWorker.live(None, 2, title='#99|fullstack-dev')
+        for order in ({'max_workers': 3}, {'target_workers': 3}):
+            with self.subTest(order=order):
+                self.state = {}
+                starts, log = self.run_pass(ready(1), order=order, workers=live)
+                self.assertEqual((len(starts), self.refills(starts)), (1, []), log)
+                self.assertNotIn('issue_scan_backlog_sweep_at', self.state)
+
+    def test_one_refill_in_two_hours_and_one_live_worker(self):
+        self.assertEqual(len(self.refills(self.run_pass(ready(1))[0])), 1)
+        self.assertEqual(self.refills(self.run_pass(ready(1, first=50), now=NOW + 7199)[0]), [])
+        live = triage.TriageWorker.live(None, 1, title='#0|architect-pm')
+        starts, log = self.run_pass(ready(1, first=60), now=NOW + 7200, workers=live)
+        self.assertEqual(self.refills(starts), [])
+        self.assertIn('backlog_sweep_skip_live', log)
+        self.assertEqual(len(self.refills(self.run_pass(ready(1, first=70), now=NOW + 7200)[0])), 1)
+
+    def test_floor_zero_turns_the_refill_off(self):
+        starts, log = self.run_pass([], order={'backlog_floor': 0})
+        self.assertEqual((starts, [b for b in log if 'floor_low' in b]), ([], []))
+
+    def test_no_work_order_keeps_the_old_trigger(self):
+        self.assertEqual(self.refills(self.run_pass(ready(1), order=False)[0]), [])
+        self.assertEqual(len(self.refills(self.run_pass([], order=False)[0])), 1)
+        self.state = {}
+        self.assertEqual(self.run_pass([], order=False, occupied={'local': 4})[0], [])  # never on another host
+
+    def test_an_unreadable_list_starts_no_refill_and_gives_no_number(self):
+        for rows in ([], ready(1)):
+            with self.subTest(rows=len(rows)):
+                self.state = {}
+                starts, log = self.run_pass({REPO: rows, OTHER: None})
+                self.assertEqual((self.refills(starts), [b for b in log if 'floor_low' in b]), ([], []))
+                self.assertIn('backlog_sweep_list_failed', log)
+
+    def test_a_failed_start_is_tried_again_on_the_next_pass(self):
+        starts, log = self.run_pass([], refused=('local',), rc=1)
+        self.assertEqual(len(starts), 1)
+        self.assertIn('backlog_sweep_fail=architect-pm', log)
+        self.assertNotIn('issue_scan_backlog_sweep_at', self.state)
+        self.assertEqual(len(self.run_pass([], refused=('local',), now=NOW + 300)[0]), 1)
+
+    def test_a_usage_gate_that_closes_after_the_issue_starts_holds_the_refill(self):
+        answers = iter([True])
+        starts, log = self.run_pass(ready(1), gate=lambda _c: next(answers, False))
+        self.assertEqual((len(starts), self.refills(starts)), (1, []))
+        self.assertIn('backlog_sweep_gate', log)
 
 
 class FreeSlots(unittest.TestCase):
