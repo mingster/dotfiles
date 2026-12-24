@@ -1,0 +1,1 @@
+pr-review and check-builder-review: both now accept the same `Verdict: PASS` or `PASS+NOTES` at the exact head, so a builder whose PR got its Verdict before its Review can send `worker_done`. A `Verdict: FAIL`, or a Verdict at another head, no longer makes `pr-review.sh` skip the review (#2931).
