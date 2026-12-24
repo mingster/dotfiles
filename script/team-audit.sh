@@ -372,7 +372,7 @@ if [ "$auto_file" -eq 1 ]; then
           echo "WARN tier0-audit: report failed for $r (${t_err_line:-exit $t_rc})"
           continue
         fi
-        if echo "$t_out" | grep -q 'over the bar'; then
+        if grep -q 'over the bar' <<<"$t_out"; then
           rate_line=$(echo "$t_out" | grep 'over the bar' | head -n 1 | sed 's/^ *//')
           printf 'tier0-audit\t%s: %s\n' "$r" "$rate_line" >> "$af_dir/tier0.tsv"
         fi
@@ -1257,8 +1257,9 @@ for root in "$DOTFILES" "$TEMPLATE" "${PROJECTS[@]}"; do
   for f in "$root"/.agents/skills/*/SKILL.md; do
     [ -f "$f" ] || continue
     front=$(awk 'NR==1 && $0!="---"{exit} NR>1 && $0=="---"{exit} NR>1{print}' "$f")
-    echo "$front" | grep -qE '^name: *[^ ]' || finding skills "$f: no name in frontmatter"
-    echo "$front" | grep -qE '^description: *[^ ]' || finding skills "$f: no description in frontmatter"
+    # A here-string, not echo |: grep -q exits at the first match and pipefail would report the SIGPIPE (#2917).
+    grep -qE '^name: *[^ ]' <<<"$front" || finding skills "$f: no name in frontmatter"
+    grep -qE '^description: *[^ ]' <<<"$front" || finding skills "$f: no description in frontmatter"
   done
 done
 
@@ -1291,7 +1292,9 @@ done
 # GitHub's squash merge can put a blank line before Co-authored-by:, which pushes Owner-approved: out of
 # git's trailer block. The line is still a receipt (#1200).
 owner_approved_line() { # <repo root> <sha>
-  git -C "$1" log -1 --format=%B "$2" 2>/dev/null | grep -Eq '^Owner-approved:[[:space:]]*[^[:space:]]'
+  local msg
+  msg=$(git -C "$1" log -1 --format=%B "$2" 2>/dev/null) || return 1
+  grep -Eq '^Owner-approved:[[:space:]]*[^[:space:]]' <<<"$msg"
 }
 receipt_check() { # <repo root> <role path inside it>
   local top rows sha receipt subject base range=() b
