@@ -91,7 +91,7 @@ sweep_log_removal() { # <path> <branch> <head> <pr_num> <pr_state>
 # Sets sweep_reason to why the worktree stays and returns 0, or sets sweep_pr ("<number> <state>") and returns 1 when it
 # may go. Idle terminals in it are listed in $tmp/sweep-close. <path> is canonical, <alt> the spelling Orca reported.
 finished_keep_reason() { # <path> <alt> <orca id>
-  local wt=$1 alt=$2 oid=${3:-} gd branch head status_out prs n pr_found ended=0 settled=''
+  local wt=$1 alt=$2 oid=${3:-} why='' gd branch head status_out prs n pr_found ended=0 settled=''
   sweep_pr=''; sweep_reason=''; sweep_note=''; sweep_leftover=0; sweep_archive=0; : > "$tmp/sweep-close"
   if ! GIT_CEILING_DIRECTORIES=$(dirname "$wt") git -C "$wt" rev-parse --git-dir >/dev/null 2>&1; then
     if ! sweep_safe_workspace_dir "$alt" || sweep_is_registered_worktree "$wt"; then
@@ -126,6 +126,8 @@ finished_keep_reason() { # <path> <alt> <orca id>
   fi
   head=$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null) || { sweep_reason='unreadable'; return 0; }
   branch=$(git -C "$wt" symbolic-ref --short -q HEAD 2>/dev/null) || branch=''
+  # Orca also lists the worktrees remote-heavy.sh made, lead-train included; wrap-up's own rule for them holds here (#2898).
+  if orca_rh_kept "$wt" "$head"; then sweep_reason=$why; return 0; fi
   # A live worker: an unsettled dispatch names it or a folder inside it, or an agent runs in one of its terminals.
   if awk -v w="$wt" '$0 == w || index($0, w "/") == 1 { f = 1 } END { exit !f }' "$tmp/sweep-dispatch-paths" \
     || { [ -n "$oid" ] && grep -Fxq -- "$oid" "$tmp/sweep-dispatch-ids"; }; then

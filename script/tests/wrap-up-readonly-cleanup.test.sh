@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# #2898: a dead worktree with a read only (0555) store clone is removed at the first try, a kept worktree is never touched,
+# ~/orca-rh rules, the per repo time share, and WRAP_UP_ISSUE_REPO in the Linux timer. Disposable repos and fakes only.
+# shellcheck source=lib/asdf-pin.sh
+. "$(cd "$(dirname "$0")" && pwd)/lib/asdf-pin.sh"
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd -P)
+wrap_up=${WRAP_UP_UNDER_TEST:-$root/script/wrap-up.sh}
+tmp=$(mktemp -d); tmp=$(cd "$tmp" && pwd -P)
+# A detached weekly cleanup can still write here, so a failed remove is retried.
+trap 'for _ in 1 2 3; do chmod -R u+rwx "$tmp" 2>/dev/null; rm -rf "$tmp" 2>/dev/null && break; sleep 1; done' EXIT
+passed=0; failed=0
+check() { if "${@:2}"; then printf 'ok %s\n' "$1"; passed=$((passed+1)); else printf 'FAIL %s\n' "$1"; failed=$((failed+1)); cat "$d/out" 2>/dev/null; fi; }
+not() { ! "$@"; }
+# A folder's mode, on macOS and Linux.
+mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+has_mode() { [ "$(mode_of "$1")" = "$2" ]; }
+
+mkdir -p "$tmp/bin" "$tmp/home"
+cat > "$tmp/bin/gh" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  'repo view --json defaultBranchRef') echo '{"defaultBranchRef":{"name":"main"}}' ;;
+  'api repos/{owner}/{repo}/pages') echo '{"source":null}' ;;
+  'api --paginate repos/{owner}/{repo}/branches?protected=true&per_page=100') echo '[]' ;;
+  'pr list --state open '*) printf '%s' "${FAKE_PRS:-[]}" | jq '[.[] | select(.state == "OPEN")]' ;;
+  *) printf '%s\n' "${FAKE_PRS:-[]}" ;;
+esac
+FAKE
+# worktree rm acts like the app: a plain recursive delete that stops at a read only folder.
+cat > "$tmp/bin/orca" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  'worktree list --json') printf '{"ok":true,"result":{"worktrees":%s,"truncated":false}}\n' "${FAKE_WTS:-[]}" ;;
+  'worktree rm --worktree id:'*) echo "$*" >> "$RM_LOG"; rm -rf "${4#id:}" ;;
+  'worktree rm --worktree path:'*) echo "$*" >> "$RM_LOG"; [ "${FAKE_ORCA_RM:-ok}" = ok ] || exit 1; rm -rf "${4#path:}" 2>> "$RM_LOG" ;;
+  'terminal list --json') echo '{"ok":true,"result":{"terminals":[]}}' ;;
+  'environment list'*) echo '{"ok":true,"result":{"environments":[]}}' ;;
+  *run-list*) echo '{"ok":true,"result":{"runs":[{"id":"run-1"}]}}' ;;
+  *worker-list*) echo '{"ok":true,"result":{"workers":[],"page":{"hasMore":false}}}' ;;
+  *) exit 1 ;;
+esac
+FAKE
+chmod +x "$tmp/bin/"*
+export PATH="$tmp/bin:$PATH" ORCA_CLI_COMMAND="$tmp/bin/orca" HOME="$tmp/home" AGENT_STATE_DIR="$tmp/agent-state"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 WRAP_UP_RECENT_MIN=0 WRAP_UP_STATE_DIR="$tmp/state"
+export WRAP_UP_SCRATCH_ROOT="$tmp/no-scratch" WRAP_UP_LOOSE_ROOT="$tmp/no-loose" WRAP_UP_CLONE_ROOT="$tmp/no-clones" WRAP_UP_WORKSPACES_ROOT="$tmp/no-ws"
+export WRAP_UP_ORCA_RH_ROOT="$tmp/orca-rh"
+
+n=0
+fixture() { # a repo with a shared store entry next to it
+  n=$((n+1)); d="$tmp/case$n"; mkdir -p "$d"
+  export RM_LOG="$d/rm.log" FAKE_PRS='[]'; : > "$RM_LOG"
+  git init -q --bare "$d/origin"
+  git init -q -b main "$d/repo"
+  git -C "$d/repo" config user.email t@example.invalid; git -C "$d/repo" config user.name T
+  printf 'node_modules\n' > "$d/repo/.gitignore"; mkdir "$d/repo/web"; echo app > "$d/repo/web/app.ts"
+  git -C "$d/repo" add -A; git -C "$d/repo" commit -qm initial
+  git -C "$d/repo" remote add origin "$d/origin"; git -C "$d/repo" push -q -u origin main
+  mkdir -p "$d/store/pkg"; echo x > "$d/store/pkg/index.js"; chmod 0444 "$d/store/pkg/index.js"; chmod 0555 "$d/store/pkg" "$d/store"
+}
+merged_worktree() { # <branch> <path>: at a commit already in main
+  git -C "$d/repo" branch "$1"; git -C "$d/repo" push -q origin "$1"; git -C "$d/repo" worktree add -q "$2" "$1"
+}
+readonly_tree() { # <folder>: a store clone, folders 0555 and files 0444
+  local i
+  for i in 1 2 3; do mkdir -p "$1/pkg$i/lib"; echo x > "$1/pkg$i/lib/index.js"; chmod 0444 "$1/pkg$i/lib/index.js"; done
+  chmod -R a-w "$1"
+}
+run_wrap() { rc=0; bash "$wrap_up" --repo "$d/repo" --apply "$@" > "$d/out" 2>&1 || rc=$?; }
+
+# --- Removal ---
+for kind in plain strict prune; do
+  fixture; merged_worktree dead "$d/dead"
+  readonly_tree "$d/dead/web/.node_modules.store-tmp.123"
+  readonly_tree "$d/dead/node_modules"
+  ln -s "$d/store" "$d/dead/web/node_modules"
+  case "$kind" in
+    plain) run_wrap ;;
+    strict) WRAP_UP_STRICT_KEEP=1 run_wrap ;;
+    prune) WRAP_UP_STRICT_KEEP=1 WRAP_UP_DAILY_PRUNE=local run_wrap ;;
+  esac
+  check "$kind: a dead worktree with 0555 module folders is gone" test ! -e "$d/dead"
+  check "$kind: the run ends ok" test "$rc" -eq 0
+  check "$kind: no Permission denied line" not grep -q 'Permission denied' "$d/out" "$RM_LOG"
+  check "$kind: one remove call" test "$(grep -c 'worktree rm' "$RM_LOG")" -eq 1
+  check "$kind: git no longer lists it" bash -c '! git -C "$1/repo" worktree list | grep -q "$1/dead"' _ "$d"
+  check "$kind: the linked store keeps its mode" has_mode "$d/store/pkg" 555
+  check "$kind: the linked store keeps its files" test -f "$d/store/pkg/index.js"
+done
+
+# Orca refuses: git's own remove finishes the job.
+fixture; merged_worktree dead "$d/dead"; readonly_tree "$d/dead/web/.node_modules.store-tmp.9"
+FAKE_ORCA_RM=fail run_wrap
+check 'git removes it when Orca fails' test ! -e "$d/dead"
+check 'and the run ends ok' test "$rc" -eq 0
+
+# Out of time while the module folders go: tracked files are whole, so the next round can finish.
+fixture; merged_worktree dead "$d/dead"; readonly_tree "$d/dead/node_modules"
+mkdir -p "$d/slow"; printf '#!/bin/sh\ncase "$*" in *node_modules*) sleep 60 ;; esac\nexec /bin/rm "$@"\n' > "$d/slow/rm"; chmod +x "$d/slow/rm"
+SECONDS=0; PATH="$d/slow:$PATH" WRAP_UP_TOTAL_TIMEOUT=12 run_wrap
+check 'a removal past the limit stops' test "$SECONDS" -lt 45
+check 'it is deferred, not failed' test "$rc" -eq 0
+check 'it says why' grep -q 'removal ran out of time' "$d/out"
+check 'the worktree is still clean' test -z "$(git -C "$d/dead" status --porcelain)"
+run_wrap
+check 'the next run removes it' test ! -e "$d/dead"
+
+# --- Kept worktrees are not touched ---
+# <label> <reason in the output>: the read only folder in $d/kept is still there with its mode.
+kept_untouched() {
+  check "$1: kept" test -f "$d/kept/node_modules/pkg1/lib/index.js"
+  check "$1: mode unchanged" has_mode "$d/kept/node_modules/pkg1" 555
+  check "$1: reason" grep -Eq "Kept worktree $d/kept \(.*$2" "$d/out"
+}
+for prune_mode in '' local; do
+  tag=${prune_mode:+prune }
+  fixture; merged_worktree live "$d/kept"; readonly_tree "$d/kept/node_modules"; echo edit >> "$d/kept/web/app.ts"
+  WRAP_UP_STRICT_KEEP=1 WRAP_UP_DAILY_PRUNE=$prune_mode run_wrap
+  kept_untouched "${tag}uncommitted edit" 'uncommitted changes'
+
+  fixture; merged_worktree live "$d/kept"; readonly_tree "$d/kept/node_modules"; echo new > "$d/kept/web/new.ts"
+  readonly_tree "$d/kept/web/.node_modules.store-tmp.5"
+  WRAP_UP_STRICT_KEEP=1 WRAP_UP_DAILY_PRUNE=$prune_mode run_wrap
+  kept_untouched "${tag}untracked file beside a store-tmp folder" 'uncommitted changes'
+  check "${tag}its store-tmp folder keeps its mode" has_mode "$d/kept/web/.node_modules.store-tmp.5" 555
+
+  fixture; merged_worktree live "$d/kept"; readonly_tree "$d/kept/node_modules"
+  (cd "$d/kept" && exec sleep 120) & holder=$!
+  WRAP_UP_STRICT_KEEP=1 WRAP_UP_DAILY_PRUNE=$prune_mode run_wrap
+  kill "$holder"; wait "$holder" 2>/dev/null
+  kept_untouched "${tag}a process runs in it" 'held open'
+
+  fixture; merged_worktree live "$d/kept"; readonly_tree "$d/kept/node_modules"
+  FAKE_PRS='[{"headRefName":"live","headRefOid":"x","state":"OPEN"}]' 
+  WRAP_UP_STRICT_KEEP=1 WRAP_UP_DAILY_PRUNE=$prune_mode run_wrap
+  kept_untouched "${tag}open PR" 'open PR'
+done
+fixture; merged_worktree live "$d/kept"; readonly_tree "$d/kept/node_modules"
+rc=0; bash "$wrap_up" --repo "$d/repo" --dry-run > "$d/out" 2>&1 || rc=$?
+check 'dry run: nothing is made writable' has_mode "$d/kept/node_modules/pkg1" 555
+
+# --- ~/orca-rh ---
+age() { # <worktree>: everything in it and its git folder is 2 days old
+  local gd; gd=$(git -C "$1" rev-parse --absolute-git-dir)
+  find "$1" "$gd" -exec touch -h -t "$(date -v-2d +%Y%m%d%H%M 2>/dev/null || date -d '2 days ago' +%Y%m%d%H%M)" {} +
+}
+fixture
+for name in stale fresh locked lead-train; do git -C "$d/repo" worktree add -q --detach "$tmp/orca-rh/$name" main; done
+git -C "$d/repo" worktree add -q --detach "$tmp/orca-rh/unmerged" main
+git -C "$tmp/orca-rh/unmerged" commit -qm wip --allow-empty
+git -C "$d/repo" worktree add -q --detach "$tmp/orca-rh/squashed" main
+git -C "$tmp/orca-rh/squashed" commit -qm part --allow-empty
+part=$(git -C "$tmp/orca-rh/squashed" rev-parse HEAD)
+merged_head=$(git -C "$d/repo" commit-tree -p "$part" -m last "$part^{tree}")
+FAKE_PRS="[{\"headRefName\":\"gone\",\"headRefOid\":\"$merged_head\",\"state\":\"MERGED\"}]"
+for name in stale locked lead-train unmerged squashed; do age "$tmp/orca-rh/$name"; done
+mkdir "$tmp/orca-rh/locked.lock"
+WRAP_UP_STRICT_KEEP=1 WRAP_UP_DAILY_PRUNE=local run_wrap
+check 'orca-rh: a merged one idle for 2 days goes' test ! -e "$tmp/orca-rh/stale"
+check 'orca-rh: a commit inside a merged PR counts as merged' test ! -e "$tmp/orca-rh/squashed"
+check 'orca-rh: a fresh one stays' test -d "$tmp/orca-rh/fresh"
+check 'orca-rh: one with a run lock stays' test -d "$tmp/orca-rh/locked"
+check 'orca-rh: an unmerged one stays' test -d "$tmp/orca-rh/unmerged"
+check 'orca-rh: lead-train stays' test -d "$tmp/orca-rh/lead-train"
+check 'orca-rh: lead-train is named' grep -q 'orca-rh/lead-train (lead worktree)' "$d/out"
+
+# Orca lists these worktrees too, so the finished worktree sweep sees them. A merged PR at the same commit makes both settled.
+fixture; rm -rf "$tmp/orca-rh"
+for name in lead-train other; do git -C "$d/repo" worktree add -q --detach "$tmp/orca-rh/$name" main; age "$tmp/orca-rh/$name"; done
+head=$(git -C "$d/repo" rev-parse main)
+git init -q -b main "$d/elsewhere" # wrap-up walks this repo, so only the sweep can reach the two
+git -C "$d/elsewhere" -c user.name=T -c user.email=t@example.invalid commit -qm c --allow-empty
+git -C "$d/elsewhere" remote add origin "$d/origin2"; git init -q --bare "$d/origin2"; git -C "$d/elsewhere" push -q -u origin main
+git -C "$d/elsewhere" fetch -q "$d/repo" main; git -C "$d/elsewhere" push -q -f origin "$head:refs/heads/main"
+FAKE_PRS="[{\"number\":7,\"headRefName\":\"gone\",\"headRefOid\":\"$head\",\"state\":\"MERGED\"}]"
+export FAKE_WTS="[{\"id\":\"$tmp/orca-rh/lead-train\",\"path\":\"$tmp/orca-rh/lead-train\"},{\"id\":\"$tmp/orca-rh/other\",\"path\":\"$tmp/orca-rh/other\"}]"
+rc=0; bash "$wrap_up" --repo "$d/elsewhere" --apply > "$d/out" 2>&1 || rc=$?
+unset FAKE_WTS
+check 'sweep: a merged idle remote run worktree goes' test ! -e "$tmp/orca-rh/other"
+check 'sweep: lead-train is never swept' test -d "$tmp/orca-rh/lead-train"
+check 'sweep: lead-train is named' grep -q 'Kept finished worktree .*/lead-train (lead worktree)' "$d/out"
+
+# --- Time share per repo ---
+d="$tmp/share"; mkdir -p "$d/bin"
+printf '#!/usr/bin/env bash\necho weekly >> "%s/order"\necho "weekly-cache-clean: ran, freed 0.0G"\n' "$d" > "$d/weekly.sh"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$d/noop.sh"
+printf '#!/usr/bin/env bash\necho "$(basename "${@: -1}") $WRAP_UP_TOTAL_TIMEOUT" >> "%s/order"\n' "$d" > "$d/child.sh"
+for r in big small tiny; do
+  git init -q -b main "$d/$r"; git -C "$d/$r" -c user.name=T -c user.email=t@example.invalid commit -qm c --allow-empty
+  mkdir "$d/$r/.agents"; : > "$d/$r/.agents/head-checks.conf"
+done
+for i in $(seq 1 20); do git -C "$d/big" worktree add -q --detach "$d/wt$i" main; done
+cat > "$d/bin/orca" <<FAKE
+#!/usr/bin/env bash
+case "\$*" in
+  'status --json') echo '{"ok":true,"result":{"runtime":{"state":"ready"}}}' ;;
+  'repo list --json') echo '{"ok":true,"result":{"repos":[{"path":"$d/big","kind":"git"},{"path":"$d/small","kind":"git"},{"path":"$d/tiny","kind":"git"}]}}' ;;
+  *) echo '{"ok":true,"result":{}}' ;;
+esac
+FAKE
+for tool in brew bun; do cp "$d/noop.sh" "$d/bin/$tool"; done
+chmod +x "$d/bin/"* "$d/"*.sh
+PATH="$d/bin:$PATH" WRAP_UP_DAILY_LOG="$d/round.log" WRAP_UP_EXTRA_BIN='' WRAP_UP_ORCA_APP_BIN="$d/bin" WRAP_UP_LOW_DISK_GB=0 \
+  WRAP_UP_SCHEDULED_LOAD_CMD='echo 0.1' WRAP_UP_SCHEDULED_CORES_CMD='echo 4' WRAP_UP_SCHEDULED_WRAP_UP="$d/child.sh" \
+  WRAP_UP_NEXT_PRUNE="$d/noop.sh" WRAP_UP_WEEKLY_CLEAN="$d/weekly.sh" WRAP_UP_GIT_CLEAR="$d/noop.sh" WRAP_UP_SCHEDULED_ROUND_LIMIT=360 \
+  bash "$wrap_up" --daily > "$d/out" 2>&1
+for _ in $(seq 1 50); do grep -q weekly "$d/order" && break; sleep 0.1; done
+share() { awk -v r="$1" '$1 == r { print $2 }' "$d/order"; }
+# Equal shares gave 70 s here: (360 - 60) / 3 - 30.
+check 'the repo with 21 worktrees gets most of the round' test "$(share big)" -ge 150
+check 'and still leaves the later repos their floor' test "$(share big)" -le 210
+check 'the small repos keep at least 30 s' test "$(share small)" -ge 30 -a "$(share tiny)" -ge 30
+check 'the weekly cleanup starts after the repos' test "$(tail -n 1 "$d/order")" = weekly
+
+# --- Linux timer ---
+d="$tmp/linux"; mkdir -p "$d/bin" "$d/home/.orca/cli/bin"
+printf '#!/bin/sh\necho Linux\n' > "$d/bin/uname"; printf '#!/bin/sh\nexit 0\n' > "$d/bin/systemctl"; cp "$d/bin/systemctl" "$d/home/.orca/cli/bin/orca"
+chmod +x "$d/bin/"* "$d/home/.orca/cli/bin/orca"
+service="$d/home/.config/systemd/user/dotfiles-wrap-up.service"
+installer() { env -u ORCA_CLI_COMMAND -u XDG_CONFIG_HOME -u WRAP_UP_ISSUE_REPO FLEET_ORCA_APP_BIN="$d/no-app" HOME="$d/home" PATH="$d/bin:/usr/bin:/bin" DOTFILES_DIR="$root" bash "$root/script/install-fleet-automations.sh" "$@" > "$d/out" 2>&1; }
+installer --install
+check 'linux: with no setting the unit names the private default' grep -qx 'Environment=WRAP_UP_ISSUE_REPO=mingster/agent-state' "$service"
+mkdir -p "$d/home/.config/fleet-watch"; echo 'WRAP_UP_ISSUE_REPO=owner/private-issues' > "$d/home/.config/fleet-watch/automations.env"
+installer --status
+check 'linux: a changed setting reads as outdated' grep -qx 'dotfiles-wrap-up.timer: outdated' "$d/out"
+installer --install
+check 'linux: the unit carries automations.env' grep -qx 'Environment=WRAP_UP_ISSUE_REPO=owner/private-issues' "$service"
+check 'linux: it is set once, in [Service]' test "$(awk '/^\[/ { s = $0 } /WRAP_UP_ISSUE_REPO/ { print s }' "$service")" = '[Service]'
+check 'linux: the PATH line is kept' grep -q '^Environment=PATH=' "$service"
+installer --status
+check 'linux: status reads installed' grep -qx 'dotfiles-wrap-up.timer: installed' "$d/out"
+check 'linux: no other unit gets it' test "$(grep -rl WRAP_UP_ISSUE_REPO "$d/home/.config/systemd/user" | wc -l | tr -d ' ')" -eq 1
+printf 'WRAP_UP_ISSUE_REPO="owner/x\nExecStart=/bin/false"\n' > "$d/home/.config/fleet-watch/automations.env"
+cp "$service" "$d/before"
+check 'linux: a value that is not owner/name is refused' not installer --install
+check 'linux: and the unit stays as it was' cmp -s "$service" "$d/before"
+
+printf '%s passed, %s failed\n' "$passed" "$failed"
+[ "$failed" -eq 0 ]
