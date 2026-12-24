@@ -341,7 +341,7 @@ run
 [ ! -e "$tmp/posted" ] && [ ! -e "$tmp/claude-args" ] || fail "FAIL at current head settles without agent or new comment"
 
 # Verdict PASS at this head: settled (newest line wins); no second review
-issue_comments_set "Verdict: PASS head=$sha model=x"
+issue_comments_set "Verdict: PASS head=$sha verifier=ctx_v author=ctx_a agent=grok model=grok-5"
 run
 [ ! -e "$tmp/posted" ] && [ ! -e "$tmp/claude-args" ] || fail "Verdict PASS at current head settles without agent or new comment"
 
@@ -645,7 +645,7 @@ for prior in sonnet haiku gemini-4-neon-high; do
     || fail "a size:M backend head with only a model=$prior PASS gets the Strong cross-family review"
 done
 # A Strong cross-family PASS, a FAIL, or a qa Verdict at this head still settles it.
-for prior in "Review: PASS head=$sha model=fable" "Review: FAIL head=$sha model=sonnet" "Verdict: PASS head=$sha model=fable"; do
+for prior in "Review: PASS head=$sha model=fable" "Review: FAIL head=$sha model=sonnet" "Verdict: PASS head=$sha verifier=ctx_v author=ctx_a agent=grok model=grok-5"; do
   issue_comments_set "$prior"
   FAKE_GATE_AGENT=claude FAKE_GATE_MODEL=fable run
   [ ! -f "$tmp/posted" ] || fail "a size:M backend head with '$prior' is already reviewed"
@@ -1227,9 +1227,41 @@ PR_HEAD=$hC run
 # Verdict FAIL then Verdict PASS+NOTES at this head: skip on rerun
 issue_comments_set \
   "Verdict: FAIL head=$sha model=x" \
-  "Verdict: PASS+NOTES head=$sha model=x"
+  "Verdict: PASS+NOTES head=$sha verifier=ctx_v author=ctx_a agent=grok model=grok-5"
 run
 [ ! -e "$tmp/claude-args" ] || fail "Verdict FAIL then PASS+NOTES at this head skips on rerun"
+
+# #2931: only the qa Verdict PASS that check-builder-review.sh accepts settles a head. Any other Verdict gets a Review,
+# or the builder would be told "head already reviewed" and still be refused.
+who="verifier=ctx_v author=ctx_a agent=grok model=grok-5"
+printf 'Review: PASS\nok\n' > "$tmp/answer"
+for v in "Verdict: FAIL head=$sha $who" "Verdict: PASS head=$hA $who" "Verdict: PASS head=$sha $who role=secops-finops" \
+  "Verdict: PASS head=$sha verifier=ctx_v author=ctx_a" "Verdict: PASS head=$sha verifier=ctx_a author=ctx_a agent=grok model=grok-5"; do
+  issue_comments_set "$v"
+  run
+  grep -q "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "'$v' does not settle the head: a Review is posted"
+done
+issue_comments_set "Verdict: PASS head=$sha $who" "Verdict: FAIL head=$sha $who"
+run
+[ -e "$tmp/posted" ] || fail "a later Verdict FAIL cancels a Verdict PASS: the head is reviewed"
+jq '.[1].updated_at = "2026-01-02T00:00:00Z"' "$tmp/issue-comments.json" > "$tmp/ic-edited" && mv "$tmp/ic-edited" "$tmp/issue-comments.json"
+run
+[ -e "$tmp/posted" ] || fail "a later edited Verdict FAIL still cancels a Verdict PASS"
+issue_comments_set "Review: PASS head=$sha model=sonnet" "Verdict: FAIL head=$sha $who"
+run
+[ ! -e "$tmp/posted" ] || fail "a Review PASS at the head still settles it after a Verdict FAIL"
+# A docs only PR with a Verdict FAIL at the head gets a real review, not the model=none PASS.
+printf '%s\n' docs/a.md > "$tmp/files"
+issue_comments_set "Verdict: FAIL head=$sha $who"
+run
+grep -q "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "a docs only head with a Verdict FAIL gets a cold review"
+echo web/src/a.ts > "$tmp/files"
+# A Verdict posted while the reviewer runs does not drop its Review.
+issue_comments_set "Verdict: FAIL head=$sha $who"
+cp "$tmp/issue-comments.json" "$tmp/race-verdict.json"
+issue_comments_set
+FAKE_RACE_COMMENTS="$tmp/race-verdict.json" run
+[ -e "$tmp/posted" ] || fail "a Verdict FAIL posted during the review does not drop the Review"
 
 # FAIL then newest PASS at this head (matching patch): skip (settled)
 issue_comments_set \
