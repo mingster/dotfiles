@@ -1,0 +1,2 @@
+- Daily wrap-up: `script/prune-node-versions.sh` now also reads `.tool-versions` files in subdirectories of each repo and worktree (such as `web/.tool-versions`), so it no longer uninstalls a Node version a project still pins there (#2907).
+- Daily wrap-up: a Node version a running process uses is no longer uninstalled when the host has a long process list (#2907).

@@ -34,6 +34,10 @@ printf '%s\n' "$out" | grep -q 'uninstalled 18.20.0'; check 'N1 logs the uninsta
 
 : > "$tmp/log"; FAKE_PS='/h/.asdf/installs/nodejs/18.20.0/bin/node server.js' run --repo "$tmp/a" --repo "$tmp/b" >/dev/null
 [ ! -s "$tmp/log" ]; check 'N2 a version a running process uses is kept' $?
+# A long process list with the match first: grep stops early, which must not lose the match (#2907).
+: > "$tmp/log"; FAKE_PS="/h/.asdf/installs/nodejs/18.20.0/bin/node server.js
+$(awk 'BEGIN { for (i = 0; i < 4000; i++) print "/usr/bin/some-other-process --with-a-long-argument " i }')" run --repo "$tmp/a" --repo "$tmp/b" >/dev/null 2>&1
+[ ! -s "$tmp/log" ]; check 'N2 the running version is kept with a long process list' $?
 
 git -C "$tmp/a" worktree add -q "$tmp/wt" -b wt; echo 'nodejs 18.20.0' > "$tmp/wt/.tool-versions"
 : > "$tmp/log"; run --repo "$tmp/a" --repo "$tmp/b" >/dev/null
@@ -60,5 +64,23 @@ printf '#!/usr/bin/env bash\nfor a in "$@"; do case "$a" in *V*) echo "sort: ill
 FAKE_NODES='16.0.0 18.20.0 20.18.0'; echo 'nodejs 20.18.0' > "$tmp/b/.tool-versions"; : > "$tmp/log"; run --repo "$tmp/b" >/dev/null
 [ "$(cat "$tmp/log")" = 16.0.0 ]; check 'works when sort rejects -V' $?
 rm -f "$tmp/bin/sort"
+# A pin in a subdirectory of the repo counts, even when the home file pins a newer version (#2907).
+mk "$tmp/n"; mkdir -p "$tmp/n/web" "$tmp/n/a/b" "$tmp/n/x/node_modules/dep"
+echo 'nodejs 26.13.1' > "$tmp/n/web/.tool-versions"; echo 'nodejs 24.5.0' > "$tmp/n/a/b/.tool-versions"
+echo 'nodejs 18.20.0' > "$tmp/n/x/node_modules/dep/.tool-versions"
+git -C "$tmp/n" add -f .
+echo 'nodejs 26.15.1' > "$HOME/.tool-versions"
+FAKE_NODES='16.0.0 18.20.0 24.5.0 26.13.1 26.14.0 26.15.1'; : > "$tmp/log"
+[ "$(run --keep-set --repo "$tmp/n" | paste -sd' ' -)" = '18.20.0 24.5.0 26.13.1 26.14.0 26.15.1' ]; check 'subdirectory pins are in the keep set' $?
+run --repo "$tmp/n" >/dev/null
+[ "$(cat "$tmp/log")" = 16.0.0 ]; check 'subdirectory pins stay, the unpinned older version is uninstalled' $?
+# Without the a/b pin, 18.20.0 is pinned only inside node_modules, which does not count.
+git -C "$tmp/n" rm -qf a/b/.tool-versions; : > "$tmp/log"; run --repo "$tmp/n" >/dev/null
+[ "$(paste -sd' ' - < "$tmp/log")" = '16.0.0 18.20.0' ]; check 'a pin inside node_modules does not count' $?
+# A subdirectory pin that only a live worktree has.
+git -C "$tmp/n" worktree add -q "$tmp/nwt" -b nwt; mkdir "$tmp/nwt/web"; echo 'nodejs 18.20.0' > "$tmp/nwt/web/.tool-versions"; git -C "$tmp/nwt" add .
+: > "$tmp/log"; run --repo "$tmp/n" >/dev/null
+[ ! -s "$tmp/log" ]; check 'a subdirectory pin of a live worktree is kept' $?
+rm -f "$HOME/.tool-versions"
 [ "$fail" = 0 ] || { echo "$fail failed"; exit 1; }
 echo "all $pass passed"
