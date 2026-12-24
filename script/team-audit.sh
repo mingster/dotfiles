@@ -424,6 +424,7 @@ AUTO_FILE_DOMAINS = frozenset((
     "tier0-audit",
     "observation",
     "runner-capability",
+    "fleet-health",
 ))
 
 DEFAULT_ALLOWED_FILE = {
@@ -439,6 +440,7 @@ DEFAULT_ALLOWED_FILE = {
     "tier0-audit": "script/tier0-audit.py",
     "observation": "script/team-audit.sh",
     "runner-capability": "script/head-checks.sh",
+    "fleet-health": "script/fleet-health-check.sh",
 }
 
 DEFAULT_VERIFY_CMD = {
@@ -447,6 +449,7 @@ DEFAULT_VERIFY_CMD = {
     "pipeline-regression": "bash script/check-pipeline-regression.sh",
     "agent-guide": "bash script/check-agent-guide.sh",
     "tier0-audit": "python3 script/tier0-audit.py report --repo mingster/dotfiles",
+    "fleet-health": "bash script/fleet-health-check.sh --check",
 }
 
 P0_SLOS = frozenset(("pr_cycle_time", "cold_review", "body_gate_and_parked"))
@@ -580,12 +583,29 @@ def make_fingerprint_and_key(domain, detail, key_hint=None):
         # Repo and pattern only: the count, hosts and PRs change between runs.
         m = re.match(r"(\S+): .*\(([a-z-]+);", detail)
         key = slugify(f"{m.group(2)}-{m.group(1)}") if m else slugify(detail.split(":", 1)[0])
+    elif domain == "fleet-health":
+        # Two issues at most: the report itself, and unhealthy hosts. Hosts and checks change between runs.
+        key = "report" if re.match(r"report (missing|malformed|stale) ", detail) else "hosts"
     else:
         key = slugify(detail)
     return f"{domain}:{key}", key
 
 
+def fleet_health_public(short_key, details):
+    """Issue text for fleet-health. The issue repo is public, so hosts are counted, never named."""
+    if short_key == "report":
+        return "\n".join(details)
+    hosts = {}
+    for line in details:
+        check, _, rest = line.partition(": ")
+        hosts.setdefault(check, set()).add(rest.split(" ", 1)[0])
+    lines = [f"{check}: unhealthy on {len(names)} fleet host(s)" for check, names in sorted(hosts.items())]
+    return "\n".join([*lines, "Host names are in self-regression-daily.md on the coordinator."])
+
+
 def pick_severity(domain, short_key, detail=""):
+    if domain == "fleet-health":
+        return "P0" if "(P0)" in detail else "P1"
     if domain == "pipeline-sla" and short_key in P0_SLOS:
         return "P0"
     if domain == "ci-perf":
@@ -810,6 +830,8 @@ for cand in candidates:
     fp = cand["fp"]
     short_key = cand["short_key"]
     detail = "\n".join(cand["details"])
+    if domain == "fleet-health":
+        detail = fleet_health_public(short_key, cand["details"])
 
     if cand["digest_only"]:
         print(f"AUTO-FILE DIGEST-ONLY {domain} ({fp}): {cand['details'][0]} (needs-elon)")
@@ -1044,6 +1066,7 @@ FIX = {
     "pipeline-sla": ("investigate the breaching SLO in check-pipeline-sla.py", "tune the SLO threshold with owner approval"),
     "ci-perf": ("optimize the slow CI job or reduce full-suite fallback rate", "raise the SLO threshold with owner approval"),
     "tier0-audit": ("audit and fix the failing tier 0 PR class", "tighten tier 0 eligibility"),
+    "fleet-health": ("fix the host, or run fleet-health-check.sh again when the report is missing, malformed or stale", "take the host out of the fleet config"),
 }
 
 print("## Problems with evidence")
@@ -1531,6 +1554,80 @@ for f in data.get("findings") or []:
     else
       echo "WARN wrap-up: $(echo "$wu_out" | tail -n 1)"
     fi
+  fi
+
+  # 7. fleet-health (the daily fleet-health-check.sh report on this host, #2906). A line names the host, the check and the
+  # level only. The report beside the JSON has the detail.
+  if [ "${TEAM_AUDIT_SKIP_LIVE_CHECKS:-0}" = "1" ] && [ -z "${TEAM_AUDIT_FLEET_HEALTH_JSON:-}" ]; then
+    echo "WARN fleet-health: skipped (TEAM_AUDIT_SKIP_LIVE_CHECKS=1)"
+  elif fh_out=$(python3 -c '
+import datetime as dt, json, os, re, sys
+
+MAX_AGE_HOURS = 26
+report_path, config_path, now_raw = sys.argv[1:4]
+
+
+def finish(*lines):
+    print("\n".join(lines))
+    sys.exit(0)
+
+
+if not report_path:
+    # The job runs where the fleet-watch config names the fleet. Any other host has no report to read.
+    try:
+        with open(config_path, encoding="utf-8") as fh:
+            config = json.load(fh)
+    except (OSError, ValueError):
+        config = None
+    if not (isinstance(config, dict) and config.get("host_caps")):
+        finish("W\tno fleet hosts configured (host_caps in the fleet-watch config); skipped")
+    report_path = os.path.expanduser("~/.local/state/agent-team/fleet-health-daily.json")
+
+# Never print the content or the parser message of a broken file: it can hold anything.
+try:
+    with open(report_path, encoding="utf-8") as fh:
+        report = json.load(fh)
+except FileNotFoundError:
+    finish("F\treport missing (P1): fleet-health-daily.json is not on this host")
+except (OSError, ValueError, RecursionError):
+    finish("F\treport malformed (P1): fleet-health-daily.json is not readable JSON")
+
+now = dt.datetime.fromisoformat(now_raw.replace("Z", "+00:00")) if now_raw else dt.datetime.now(dt.timezone.utc)
+if now.tzinfo is None:
+    now = now.replace(tzinfo=dt.timezone.utc)
+bad = []
+try:
+    age = (now - dt.datetime.fromisoformat(report["generated_at"].replace("Z", "+00:00"))).total_seconds() / 3600
+    if age < -1 or not report["hosts"]:
+        raise ValueError
+    for row in report["hosts"]:
+        host, status = row["host"], row["status"]
+        checks = [(check["name"], check["level"]) for check in row["checks"]]
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@-]*", host) or status not in ("healthy", "degraded") or not checks:
+            raise ValueError
+        for name, level in checks:
+            if not re.fullmatch(r"[a-z0-9_]+", name) or level not in ("ok", "skip", "P0", "P1", "P2"):
+                raise ValueError
+        failing = [(name, level) for name, level in checks if level in ("P0", "P1")]
+        if status == "degraded" and not failing:
+            failing = [("status", "P1")]
+        bad += [f"F\t{name} ({level}): {host} is unhealthy, see fleet-health-daily.md" for name, level in failing]
+    if report["status"] not in ("healthy", "degraded") or (report["status"] == "degraded" and not bad):
+        raise ValueError
+except (KeyError, TypeError, ValueError, AttributeError):
+    finish("F\treport malformed (P1): fleet-health-daily.json does not have the expected fields")
+if age > MAX_AGE_HOURS:
+    finish(f"F\treport stale (P1): fleet-health-daily.json is {age:.1f} hours old (limit {MAX_AGE_HOURS})")
+finish(*bad)
+' "${TEAM_AUDIT_FLEET_HEALTH_JSON:-}" "$fw_cfg" "$NOW_OVERRIDE" 2>&1); then
+    while IFS=$'\t' read -r kind detail; do
+      case "$kind" in
+        W) echo "WARN fleet-health: $detail" ;;
+        F) finding fleet-health "$detail" ;;
+      esac
+    done <<< "$fh_out"
+  else
+    echo "WARN fleet-health: $(echo "$fh_out" | tail -n 1)"
   fi
 fi
 
