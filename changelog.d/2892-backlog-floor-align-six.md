@@ -1,0 +1,1 @@
+check-pipeline-sla, check-backlog-floor: the default backlog floor is now 6 unassigned `ready-for-agent` issues instead of 12, the same default `fleet-watch` uses for its `backlog_floor_low` alert. A `work_order.min_active` value in the config still overrides it (#2892).

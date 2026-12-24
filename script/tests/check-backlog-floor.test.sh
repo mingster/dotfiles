@@ -287,10 +287,10 @@ cat >"$TMP/config-scan-list.json" <<JSON
 }
 JSON
 run --config "$TMP/config-scan-list.json"
-if [ "$rc" -eq 1 ] && grep -qF "(floor 12, target 15)" <<<"$out" \
+if [ "$rc" -eq 1 ] && grep -qF "(floor 6, target 15)" <<<"$out" \
   && grep -qF "acme/alpha: docs/intent/alpha-feature/tickets.md" <<<"$out" \
   && ! grep -qF "Traceback" <<<"$out"; then
-  ok "list-form issue_scan.repo_roots works and boolean min_active falls back to 12"
+  ok "list-form issue_scan.repo_roots works and boolean min_active falls back to 6"
 else
   bad "list-form issue_scan.repo_roots / bool min_active (rc=$rc, $out)"
 fi
@@ -327,6 +327,30 @@ if [ "$rc" -eq 1 ] && grep -qiF "warning:" <<<"$out"; then
   ok "invalid gh api tree JSON warns on stderr"
 else
   bad "invalid gh api tree JSON (rc=$rc, $out)"
+fi
+
+# Default floor is 6 when the config sets no work_order (#2892): 6 passes, 5 with merged tickets.md is under floor
+cat >"$TMP/config-default-floor.json" <<JSON
+{"repo_roots": {"acme/delta": "$TMP/repo-alpha"}}
+JSON
+ready_issues() {
+  python3 -c 'import json, sys
+print(json.dumps([{"number": n, "title": f"Ready {n}", "labels": [{"name": "ready-for-agent"}], "assignees": []} for n in range(1, int(sys.argv[1]) + 1)]))' "$1"
+}
+ready_issues 6 >"$FAKE/issues-acme_delta.json"
+run --config "$TMP/config-default-floor.json"
+if [ "$rc" -eq 0 ] && grep -qF "(floor 6, target 15)" <<<"$out" && grep -qF "STATUS: OK (supply 6 >= floor 6)" <<<"$out"; then
+  ok "supply 6 meets the default floor and exits 0"
+else
+  bad "supply 6 at default floor (rc=$rc, $out)"
+fi
+ready_issues 5 >"$FAKE/issues-acme_delta.json"
+run --config "$TMP/config-default-floor.json"
+if [ "$rc" -eq 1 ] && grep -qF "STATUS: UNDER FLOOR (supply 5 < floor 6;" <<<"$out" \
+  && grep -qF "acme/delta: docs/intent/alpha-feature/tickets.md" <<<"$out"; then
+  ok "supply 5 with merged tickets.md is under the default floor and exits 1"
+else
+  bad "supply 5 at default floor (rc=$rc, $out)"
 fi
 
 # Non-list JSON from gh issue list exits 2 instead of crashing with exit 1

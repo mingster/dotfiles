@@ -282,6 +282,25 @@ class TestPipelineSla(unittest.TestCase):
         floor_with_tickets = {s["id"]: s for s in report_with_tickets["slos"]}["backlog_floor"]
         self.assertEqual(floor_with_tickets["status"], "BREACH")
 
+    def test_cli_default_backlog_floor_is_six(self):
+        cases = ((6, 0, "PASS"), (5, 1, "BREACH"))
+        for supply, want_rc, want_status in cases:
+            with self.subTest(supply=supply), tempfile.TemporaryDirectory() as td:
+                snap = self._healthy_snapshot()
+                # No floor in the snapshot, so the script default applies.
+                snap["backlog"] = {"supply": supply, "merged_tickets": ["owner/app: docs/intent/x/tickets.md"]}
+                snap_path = pathlib.Path(td) / "snapshot.json"
+                snap_path.write_text(json.dumps(snap), encoding="utf-8")
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = self.mod.main([
+                        "--check", "--json", "--snapshot", str(snap_path), "--now", "2026-12-20T10:00:00Z",
+                    ])
+                slo = {s["id"]: s for s in json.loads(buf.getvalue())["slos"]}["backlog_floor"]
+                self.assertEqual(rc, want_rc)
+                self.assertEqual(slo["status"], want_status)
+                self.assertEqual(slo["metrics"]["floor"], 6)
+
     def test_weekly_rolling_median_excludes_old_prs(self):
         snap = self._healthy_snapshot()
         old_head = "9" * 40
