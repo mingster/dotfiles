@@ -91,7 +91,7 @@ sweep_log_removal() { # <path> <branch> <head> <pr_num> <pr_state>
 # Sets sweep_reason to why the worktree stays and returns 0, or sets sweep_pr ("<number> <state>") and returns 1 when it
 # may go. Idle terminals in it are listed in $tmp/sweep-close. <path> is canonical, <alt> the spelling Orca reported.
 finished_keep_reason() { # <path> <alt> <orca id>
-  local wt=$1 alt=$2 oid=${3:-} gd branch head status_out prs n pr_found ended=0 settled=''
+  local wt=$1 alt=$2 oid=${3:-} why='' gd branch head status_out prs n pr_found ended=0 settled=''
   sweep_pr=''; sweep_reason=''; sweep_note=''; sweep_leftover=0; sweep_archive=0; : > "$tmp/sweep-close"
   if ! GIT_CEILING_DIRECTORIES=$(dirname "$wt") git -C "$wt" rev-parse --git-dir >/dev/null 2>&1; then
     if ! sweep_safe_workspace_dir "$alt" || sweep_is_registered_worktree "$wt"; then
@@ -126,6 +126,8 @@ finished_keep_reason() { # <path> <alt> <orca id>
   fi
   head=$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null) || { sweep_reason='unreadable'; return 0; }
   branch=$(git -C "$wt" symbolic-ref --short -q HEAD 2>/dev/null) || branch=''
+  # Orca also lists the worktrees remote-heavy.sh made, lead-train included; wrap-up's own rule for them holds here (#2898).
+  if orca_rh_kept "$wt" "$head"; then sweep_reason=$why; return 0; fi
   # A live worker: an unsettled dispatch names it or a folder inside it, or an agent runs in one of its terminals.
   if awk -v w="$wt" '$0 == w || index($0, w "/") == 1 { f = 1 } END { exit !f }' "$tmp/sweep-dispatch-paths" \
     || { [ -n "$oid" ] && grep -Fxq -- "$oid" "$tmp/sweep-dispatch-ids"; }; then
@@ -265,9 +267,11 @@ guarded_finished_worktree_rm() { # <orca id> <path>
     printf 'Kept finished worktree %s (removal log write failed)\n' "$wt"; return 1
   fi
   while IFS= read -r link; do rm -f -- "$link"; done < <(find "$wt" -maxdepth 3 -name node_modules -type l 2>/dev/null)
-  # An interrupted store clone leaves a .node_modules.store-tmp.* folder with read only folders that rm cannot delete (#2281).
-  while IFS= read -r link; do chmod -R u+w -- "$link" 2>/dev/null; rm -rf -- "$link"; done \
-    < <(find "$wt" -maxdepth 3 -type d -name '.node_modules.store-tmp.*' -prune 2>/dev/null)
+  # A store clone, finished or interrupted, has read only folders that rm cannot delete (#2281, #2898).
+  if ! guarded_clear_modules "$wt"; then
+    defer_item "finished worktree $wt" 'removal ran out of time'
+    printf 'Kept finished worktree %s (removal ran out of time, next round)\n' "$wt"; return 1
+  fi
   if orca_call worktree rm --worktree "id:$id" --force >/dev/null 2>&1; then
     printf 'Removed finished worktree %s\n' "$wt"; printf '%s\n' "$wt" >> "$tmp/removed-paths"; return 0
   fi
@@ -355,7 +359,8 @@ sweep_collect_git_state() { # <wt_json>
 }
 sweep_handle_worktree() { # <orca id or empty> <path>
   local id=$1 path=$2 wt='' reason handle why _
-  if [ ! -d "$path" ]; then reason='missing'
+  if [ "$SECONDS" -ge "$deadline" ]; then reason='time limit reached, next round' # each check costs time the repo no longer has (#2898)
+  elif [ ! -d "$path" ]; then reason='missing'
   else
     if ! wt=$(real "$path" 2>/dev/null); then reason='unreadable'
     else

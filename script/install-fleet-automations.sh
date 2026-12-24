@@ -65,6 +65,11 @@ if [ ! -f "$DOTFILES_DIR/script/fleet-watch.py" ]; then
   echo "install-fleet-automations: missing $DOTFILES_DIR/script/fleet-watch.py" >&2
   exit 1
 fi
+# Issue 855: failed rounds open an issue on the private fleet state repo. wrap-up.sh refuses a public one, since titles name hosts.
+WRAP_UP_ISSUE_REPO=${WRAP_UP_ISSUE_REPO:-mingster/agent-state}
+case "$WRAP_UP_ISSUE_REPO" in
+  *[!A-Za-z0-9._/-]*) echo "install-fleet-automations: WRAP_UP_ISSUE_REPO must be owner/name" >&2; exit 2 ;;
+esac
 orca_app_bin=${FLEET_ORCA_APP_BIN:-$(app_path Orca.app)/Contents/Resources/bin}
 resolve_orca_cli() {
   if [ -n "${ORCA_CLI_COMMAND:-}" ]; then
@@ -130,7 +135,12 @@ UNIT
 }
 # Linux systemd user timers rendered from $DOTFILES_DIR/systemd (#2591). An existing unit is replaced only when it carries
 # the managed marker or its service runs the same script (a hand installed copy); anything else is left and refused.
-linux_render() { sed "s|@DOTFILES_DIR@|$DOTFILES_DIR|g" "$DOTFILES_DIR/systemd/$1"; }
+# The wrap-up service also gets WRAP_UP_ISSUE_REPO (#2898): without it a failed round on a Linux host opened no issue.
+linux_render() {
+  sed "s|@DOTFILES_DIR@|$DOTFILES_DIR|g" "$DOTFILES_DIR/systemd/$1" | awk -v unit="$1" -v repo="$WRAP_UP_ISSUE_REPO" '
+    { print }
+    unit == "dotfiles-wrap-up.service" && $0 == "[Service]" { print "Environment=WRAP_UP_ISSUE_REPO=" repo }'
+}
 linux_unit_ours() { # <unit dir> <name>: 0 when both files of the pair are absent or ours
   local file runs=0 script=${2#dotfiles-}.sh
   if grep -qE "^ExecStart=.*/script/$script( |\$)" "$1/$2.service" 2>/dev/null; then runs=1; fi
@@ -211,8 +221,6 @@ FLEET_AUTOMATIONS_TIMEZONE=${FLEET_AUTOMATIONS_TIMEZONE:-${TZ:-}}
 FLEET_AUTOMATIONS_PROVIDER=${FLEET_AUTOMATIONS_PROVIDER:-claude}
 FLEET_WATCH_PRECHECK_TIMEOUT=${FLEET_WATCH_PRECHECK_TIMEOUT:-280}
 WRAP_UP_SCHEDULED_REPO_LIMIT=${WRAP_UP_SCHEDULED_REPO_LIMIT:-600}  # the round budget still caps it
-# Issue 855: failed rounds open an issue on the private fleet state repo. wrap-up.sh refuses a public one, since titles name hosts.
-WRAP_UP_ISSUE_REPO=${WRAP_UP_ISSUE_REPO:-mingster/agent-state}
 WRAP_UP_DAILY_LOG=${WRAP_UP_DAILY_LOG:-$HOME/.orca/logs/wrap-up-daily.log}
 WRAP_UP_DAILY_PRECHECK_TIMEOUT=${WRAP_UP_DAILY_PRECHECK_TIMEOUT:-600}  # Orca caps a precheck at 600 s
 SYNC_DRIFT_LOG=${SYNC_DRIFT_LOG:-$HOME/.local/state/agent-team/sync-team-skills-drift.log}

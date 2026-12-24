@@ -68,6 +68,10 @@ fail_item() {
     wrap_up_failed=1
   fi
 }
+# #2898: a read only folder (a node-modules-store clone is 0555) blocks every unlink inside it, so a delete printed tens of
+# thousands of "Permission denied" lines and spent the round. Real folders only: a link into the shared store is never
+# followed, and a file needs no write bit to be unlinked. Call it only on a worktree that passed every keep check.
+dirs_writable() { find "$1" -type d ! -perm -u=rwx -exec chmod u+rwx {} + 2>/dev/null || true; } # <path>
 worktree_present_after_remove() { # <path>
   local wt=$1 rwt p
   [ ! -d "$wt" ] || return 0
@@ -572,10 +576,13 @@ scheduled_round() {
   # Host-wide disk steps run before the repo children (#2589), so a slow repo never leaves them without round budget.
   # The node prune needs every repo first. Their own cap leaves the rest of the round to the repos.
   local free_note='' weekly_note='' weekly_state="$round_state/weekly-cache-clean.last" host_left
-  local weekly_launch="$round_state/weekly-cache-clean.launch" weekly_id
+  local weekly_launch="$round_state/weekly-cache-clean.launch" weekly_id repo_weight weight_left=0 daily_weights=()
   while IFS= read -r repo_path; do
     { [ -n "$repo_path" ] && [ -f "$repo_path/.agents/head-checks.conf" ]; } || continue
     daily_repos+=("$repo_path")
+    repo_weight=$(git -C "$repo_path" worktree list --porcelain 2>/dev/null | grep -c '^worktree ')
+    [ "${repo_weight:-0}" -ge 1 ] || repo_weight=1
+    daily_weights+=("$repo_weight"); weight_left=$((weight_left + repo_weight))
   done < <(printf '%s' "$list_json" | jq -r '.result.repos[] | select(.kind == "git") | .path')
   if [ "$round_kind" = daily ]; then
     host_left=$((round_limit-(SECONDS-started)))
@@ -583,36 +590,6 @@ scheduled_round() {
     daily_extras "$host_left" "$detail_file" || fails="${fails:+$fails; }$extras_fail"
     # Read before this round's cleanup starts: it is the outcome of the last one.
     weekly_note="weekly=$(weekly_last "$weekly_state" "$weekly_launch")"
-  fi
-  # Weekly cache cleanup (#2219). An apply takes minutes, more than the round has left, so it runs in its own session with its
-  # own limit and writes its own result line. Its output leaves the round's pipes, or the caller would wait for it.
-  weekly_id="$(date +%s)-$$"
-  if [ "$round_kind" = daily ] && [ "$child_mode" = --apply ] && ! weekly_mark_launch "$weekly_launch" "$weekly_id"; then
-    round_log "weekly-cache-clean: not started, cannot record the launch in $weekly_launch"
-  elif [ "$round_kind" = daily ] && [ "$child_mode" = --apply ]; then
-    export -f run_limited
-    perl -MPOSIX=setsid -e 'exit 0 if fork; setsid(); exec @ARGV' bash -c '
-      out=$(run_limited "$1" bash "$2" --apply 2>&1); rc=$?
-      printf "%s\n" "$out" >> "$3"
-      [ "$rc" -ne 124 ] || { out="weekly-cache-clean: failed, timed out after $1s"; printf "%s\n" "$out" >> "$3"; }
-      last=$(printf "%s\n" "$out" | tail -n 1)
-      # The outcome the next round reports (#2589).
-      status=failed
-      case "$last" in "weekly-cache-clean: ran,"*) status=ran ;; "weekly-cache-clean: partial,"*) status=partial ;; esac
-      [ "$rc" -eq 0 ] || status=failed
-      freed=$(printf "%s\n" "$last" | sed -n "s/.*freed \([0-9][0-9]*\.[0-9]G\).*/\1/p")
-      { printf "%s %s %s %s\n" "$8" "$status" "${freed:--}" "$(date +%s)" > "$7.tmp" && mv -f "$7.tmp" "$7"; } 2>/dev/null \
-        || printf "%s %s [%s] weekly-cache-clean: cannot save the outcome to %s\n" "$(date +%Y-%m-%dT%H:%M:%S%z)" "$4" "$5" "$7" >> "$6"
-      printf "%s %s [%s] %s\n" "$(date +%Y-%m-%dT%H:%M:%S%z)" "$4" "$5" "$last" >> "$6"
-    ' _ "${WRAP_UP_WEEKLY_CLEAN_LIMIT:-1800}" "${WRAP_UP_WEEKLY_CLEAN:-$here/weekly-cache-clean.sh}" "$detail_file" \
-      "$round_name" "$$" "$log_file" "$weekly_state" "$weekly_id" </dev/null >/dev/null 2>&1
-  elif [ "$round_kind" = daily ]; then # a dry run waits for its listing; out of time is not a failure
-    local weekly weekly_rc t=$((round_limit-(SECONDS-started)))
-    weekly=$(run_limited "$((t < 10 ? 10 : t > 120 ? 120 : t))" bash "${WRAP_UP_WEEKLY_CLEAN:-$here/weekly-cache-clean.sh}" "$child_mode" 2>&1); weekly_rc=$?
-    printf '%s\n' "$weekly" >> "$detail_file"
-    [ "$weekly_rc" -ne 124 ] || { weekly='weekly-cache-clean: timed out, retried next run'; weekly_rc=0; round_defer weekly-cache-clean 'timed out'; }
-    [ "$weekly_rc" -eq 0 ] || fails="${fails:+$fails; }weekly-cache-clean exit $weekly_rc"
-    round_log "${weekly##*$'\n'}"
   fi
   [ "$sync_stuck" = 0 ] || fails="${fails:+$fails; }$sync_deferred"
   host_wide_done=
@@ -631,7 +608,8 @@ scheduled_round() {
     if [ "$left" -lt "$child_limit" ] && { [ -n "${WRAP_UP_PRECHECK_TIMEOUT:-}${WRAP_UP_SCHEDULED_ROUND_LIMIT:-}${WRAP_UP_SCHEDULED_REPO_LIMIT:-}" ] || [ "$((SECONDS-started))" -gt 0 ]; }; then
       child_limit=$left
     fi
-    # Daily: fair proportional share across remaining repos, holding back WRAP_UP_DAILY_GIT_CLEAR_RESERVE for git_clear
+    # Daily: a share by worktree count across the remaining repos (#2898: equal shares gave the repo with every dead worktree
+    # 69 s and left 200 s of the round unused), holding back WRAP_UP_DAILY_GIT_CLEAR_RESERVE for git_clear
     # and kill_grace so even a killed child leaves the reserved floor intact for later repos and git_clear.
     if [ "$round_kind" = daily ]; then
       local repos_left later_repos per_repo_floor git_clear_reserve avail fair_share max_child last_cap
@@ -644,7 +622,12 @@ scheduled_round() {
       [ "$later_repos" -eq 0 ] || repo_reserve=$(( repo_reserve + kill_grace ))
       avail=$(( left - git_clear_reserve ))
       [ "$avail" -ge "$(( repos_left * per_repo_floor ))" ] || avail=$left
-      fair_share=$(( avail / repos_left ))
+      fair_share=$(( avail * ${daily_weights[repo_seen-1]:-1} / (weight_left > 0 ? weight_left : 1) ))
+      weight_left=$(( weight_left - ${daily_weights[repo_seen-1]:-1} ))
+      # The first repo also does the host-wide work, the sweep of every repo's finished worktrees included: never under an equal share.
+      if [ -z "$host_wide_done" ] && [ "$fair_share" -lt "$(( avail / repos_left ))" ]; then fair_share=$(( avail / repos_left )); fi
+      # A large share still leaves each later repo its floor and git_clear its reserve.
+      [ "$later_repos" -eq 0 ] || [ "$fair_share" -le "$(( avail - later_repos * per_repo_floor ))" ] || fair_share=$(( avail - later_repos * per_repo_floor ))
       [ "$later_repos" -eq 0 ] || fair_share=$(( fair_share - kill_grace ))
       [ "$fair_share" -ge "$per_repo_floor" ] || fair_share=$per_repo_floor
       max_child=$(( left - repo_reserve ))
@@ -676,7 +659,8 @@ scheduled_round() {
       [ "$w_cap" -ge 10 ] || w_cap=$child_limit
       [ "$c_cap" -ge 5 ] || c_cap=$child_limit
       [ "$child_terminal_budget" -le "$t_cap" ] || child_terminal_budget=$t_cap
-      [ "$child_worktree_budget" -le "$w_cap" ] || child_worktree_budget=$w_cap
+      # Half the repo's time, also above the 120 s default: a repo with many worktrees got its time for them (#2898).
+      if [ -z "${WRAP_UP_SCHEDULED_WORKTREE_BUDGET:-}" ] || [ "$child_worktree_budget" -gt "$w_cap" ]; then child_worktree_budget=$w_cap; fi
       [ "$child_call_timeout" -le "$c_cap" ] || child_call_timeout=$c_cap
     fi
     printf '%s repo %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$repo_path" >> "$detail_file"
@@ -714,6 +698,37 @@ scheduled_round() {
     count=$((count+1))
     [ "$code" -eq 0 ] || fails="${fails:+$fails; }repo $repo_path exit $code"
   done < <(printf '%s' "$list_json" | jq -r '.result.repos[] | select(.kind == "git") | .path')
+  # Weekly cache cleanup (#2219). An apply takes minutes, more than the round has left, so it runs in its own session with its
+  # own limit and writes its own result line. Its output leaves the round's pipes, or the caller would wait for it.
+  # It starts after the repos (#2898), so its deletes never run beside theirs.
+  weekly_id="$(date +%s)-$$"
+  if [ "$round_kind" = daily ] && [ "$child_mode" = --apply ] && ! weekly_mark_launch "$weekly_launch" "$weekly_id"; then
+    round_log "weekly-cache-clean: not started, cannot record the launch in $weekly_launch"
+  elif [ "$round_kind" = daily ] && [ "$child_mode" = --apply ]; then
+    export -f run_limited
+    perl -MPOSIX=setsid -e 'exit 0 if fork; setsid(); exec @ARGV' bash -c '
+      out=$(run_limited "$1" bash "$2" --apply 2>&1); rc=$?
+      printf "%s\n" "$out" >> "$3"
+      [ "$rc" -ne 124 ] || { out="weekly-cache-clean: failed, timed out after $1s"; printf "%s\n" "$out" >> "$3"; }
+      last=$(printf "%s\n" "$out" | tail -n 1)
+      # The outcome the next round reports (#2589).
+      status=failed
+      case "$last" in "weekly-cache-clean: ran,"*) status=ran ;; "weekly-cache-clean: partial,"*) status=partial ;; esac
+      [ "$rc" -eq 0 ] || status=failed
+      freed=$(printf "%s\n" "$last" | sed -n "s/.*freed \([0-9][0-9]*\.[0-9]G\).*/\1/p")
+      { printf "%s %s %s %s\n" "$8" "$status" "${freed:--}" "$(date +%s)" > "$7.tmp" && mv -f "$7.tmp" "$7"; } 2>/dev/null \
+        || printf "%s %s [%s] weekly-cache-clean: cannot save the outcome to %s\n" "$(date +%Y-%m-%dT%H:%M:%S%z)" "$4" "$5" "$7" >> "$6"
+      printf "%s %s [%s] %s\n" "$(date +%Y-%m-%dT%H:%M:%S%z)" "$4" "$5" "$last" >> "$6"
+    ' _ "${WRAP_UP_WEEKLY_CLEAN_LIMIT:-1800}" "${WRAP_UP_WEEKLY_CLEAN:-$here/weekly-cache-clean.sh}" "$detail_file" \
+      "$round_name" "$$" "$log_file" "$weekly_state" "$weekly_id" </dev/null >/dev/null 2>&1
+  elif [ "$round_kind" = daily ]; then # a dry run waits for its listing; out of time is not a failure
+    local weekly weekly_rc t=$((round_limit-(SECONDS-started)))
+    weekly=$(run_limited "$((t < 10 ? 10 : t > 120 ? 120 : t))" bash "${WRAP_UP_WEEKLY_CLEAN:-$here/weekly-cache-clean.sh}" "$child_mode" 2>&1); weekly_rc=$?
+    printf '%s\n' "$weekly" >> "$detail_file"
+    [ "$weekly_rc" -ne 124 ] || { weekly='weekly-cache-clean: timed out, retried next run'; weekly_rc=0; round_defer weekly-cache-clean 'timed out'; }
+    [ "$weekly_rc" -eq 0 ] || fails="${fails:+$fails; }weekly-cache-clean exit $weekly_rc"
+    round_log "${weekly##*$'\n'}"
+  fi
 
   if [ "$round_kind" = daily ]; then
     local git_cleared=0 git_listed=0 git_clear_fail=''
@@ -842,6 +857,7 @@ settled() {
 }
 guarded_merged_worktree_remove() { # <path> <label>: after free_worktree's checks
   local rc=0
+  dirs_writable "$1"
   limited git worktree remove -- "$1" >/dev/null 2>&1 || rc=$?
   if [ $rc != 0 ]; then echo "Kept worktree $1 ($2, removal failed)"; return 1; fi
   git worktree prune
@@ -1075,6 +1091,7 @@ guarded_finish_remove() { # <path>: after every check in finish_worker
     echo "[dry-run] git worktree prune"
     return 0
   fi
+  dirs_writable "$1"
   if ! git worktree remove -- "$1"; then
     echo "wrap-up: worktree remove failed; kept $1" >&2
     exit 1
@@ -2295,9 +2312,10 @@ last_copy() { # <sha> <branch>
 }
 # True when every status line is an untracked image (screenshot dirt).
 # A worktree counts as clean when every changed path is an untracked image or the hook state file continual-learning.json
-# (modified or untracked). Any other change keeps it dirty.
+# (modified or untracked), or sits in the .node_modules.store-tmp.* folder an interrupted store clone left (#2898). Any other
+# change keeps it dirty.
 only_ignorable_changes() {
-  ! grep -qviE '^\?\? .*\.(png|jpe?g|gif|webp)"?$|^\?\? (.*/)?\.remote-heavy-lock-sha$|^.. \.cursor/hooks/state/continual-learning\.json$' "$1"
+  ! grep -qviE '^\?\? "?([^"]*/)?\.node_modules\.store-tmp\.|^\?\? .*\.(png|jpe?g|gif|webp)"?$|^\?\? (.*/)?\.remote-heavy-lock-sha$|^.. \.cursor/hooks/state/continual-learning\.json$' "$1"
 }
 # A worktree HEAD is safe to drop when it is already in origin/main or named by a remote tracking branch.
 head_on_origin() {
@@ -2559,11 +2577,31 @@ guarded_orca_worktree_rm() { # <counter> <label> <path> [hostId]
   guard_keep "$counter" "$label" 'orca worktree rm failed'
   return 1
 }
+# Makes a dead worktree deletable and drops its module folders and build caches first, within the time left (#2898). They are
+# nearly all of the files and ignored by git, so a delete cut short here leaves a clean worktree for the next round. Orca's or
+# git's own remove cut short leaves tracked files missing, which every later round keeps as uncommitted changes. Returns 124
+# when the time ran out.
+guarded_clear_modules() { # <path>: only from guarded_worktree_remove and guarded_finished_worktree_rm, after their checks
+  local left=$((deadline-SECONDS)) rc=0
+  [ "$left" -ge 1 ] || return 124
+  export -f dirs_writable
+  run_limited "$left" bash -c 'dirs_writable "$1"
+    find "$1" -name .git -prune -o -type d \( -name node_modules -o -name ".node_modules.store-tmp.*" -o -name .next \) -prune -exec rm -rf -- {} + 2>/dev/null
+    exit 0' _ "$1" || rc=$?
+  [ "$rc" -ne 124 ] || return 124
+}
 guarded_worktree_remove() { # <counter> <label> <path> [--force]
-  local orca_rm orca_ok=0 remove_rc=0
+  local orca_rm orca_ok=0 remove_rc=0 left
   guard_paths "$1" "$2" "$3" || return
   if [ "$prune" -eq 1 ] && [ -n "${prune_head:-}" ]; then
     printf 'worktree\t%s\t%s\n' "$3" "$prune_head" | prune_record || { prune_log_failed "$1" "$2"; return 1; }
+  fi
+  # Without --force the caller saw a clean tree. One that changed since is live, so nothing in it is touched.
+  if [ "${4:-}" != --force ] && [ -n "$(git -C "$3" status --porcelain --untracked-files=all 2>/dev/null || echo unreadable)" ]; then
+    guard_keep "$1" "$2" 'changed before removal'; return 1
+  fi
+  if ! guarded_clear_modules "$3"; then
+    defer_item "$2" 'removal ran out of time'; guard_keep "$1" "$2" 'removal ran out of time, next round'; return 1
   fi
   if [ "$inventory_read" -eq 1 ] && command -v "$orca_bin" >/dev/null 2>&1; then
     orca_rm=(worktree rm --worktree "path:$3")
@@ -2580,10 +2618,18 @@ guarded_worktree_remove() { # <counter> <label> <path> [--force]
     fi
   fi
   # A non-zero exit after the worktree is already gone is a finished remove, not a failure.
-  git worktree remove ${4:+"$4"} -- "$3" || remove_rc=$?
+  # Past the deadline it is not started. A started one gets at least 10 s, so it is not cut off mid delete.
+  left=$((deadline-SECONDS))
+  if [ "$left" -lt 1 ] && [ -d "$3" ]; then remove_rc=124
+  else
+    [ "$left" -ge 10 ] || left=10
+    run_limited "$left" git worktree remove ${4:+"$4"} -- "$3" || remove_rc=$?
+  fi
   git worktree prune
   if worktree_present_after_remove "$3"; then
-    if [ "$remove_rc" -ne 0 ]; then
+    if [ "$remove_rc" -eq 124 ]; then
+      defer_item "$2" 'removal ran out of time'; guard_keep "$1" "$2" 'removal ran out of time, next round'
+    elif [ "$remove_rc" -ne 0 ]; then
       echo "Warning: could not remove $2; kept." >&2; fail_item "$2" 'remove failed'; guard_keep "$1" "$2" 'remove failed'
     else
       echo "Warning: $2 still present after remove; kept." >&2
@@ -2774,11 +2820,33 @@ worktree_budget_spent() {
   [ -n "${WRAP_UP_SCHEDULED_CHILD:-}" ] && [ -n "${WRAP_UP_WORKTREE_BUDGET:-}" ] \
     && [ $((SECONDS - worktree_step_start)) -ge "$WRAP_UP_WORKTREE_BUDGET" ]
 }
+# Worktrees that remote-heavy.sh made under ~/orca-rh for a run on this host (#2898). Any of them goes only when its commit is
+# merged and nothing in it changed for 24 hours; a lead-* one (lead-train) is reused by every train and always stays.
+orca_rh_root=$(real "${WRAP_UP_ORCA_RH_ROOT:-$HOME/orca-rh}")
+# Asked in the worktree's own repo, since the sweep sees every repo's. merged-heads holds this run's repo only, so the sweep keeps
+# another repo's squash merged one for that repo's own run.
+commit_merged() { # <worktree> <sha>: in origin/main, or part of a merged PR
+  local m
+  git -C "$1" merge-base --is-ancestor "$2" origin/main 2>/dev/null && return 0
+  while IFS= read -r m; do
+    git -C "$1" merge-base --is-ancestor "$2" "$m" 2>/dev/null && return 0
+  done < "$tmp/merged-heads"
+  return 1
+}
+orca_rh_kept() { # <path> <head>: true with why set when it stays; false leaves it to the other rules
+  case "$1" in "$orca_rh_root"/*) ;; *) return 1 ;; esac
+  case "${1#"$orca_rh_root"/}" in lead-*) why='lead worktree'; return 0 ;; esac
+  if [ -e "$1.lock" ]; then why='a remote run holds its lock'; return 0; fi
+  if WRAP_UP_RECENT_MIN=1440 recent_worktree "$1"; then why='remote run worktree changed in the last 24 hours'; return 0; fi
+  if ! commit_merged "$1" "$2"; then why='remote run worktree not merged'; return 0; fi
+  return 1
+}
 # The prune keeps only active work and the race guards; the policy keeps of the chain below do not apply (#1853).
 prune_worktree_why() { # sets why, or reason for a removal
   reason='not active work'
   if [ -n "$prune_block" ]; then why="prune stopped: $prune_block"
   elif worktree_budget_spent; then why='worktree step budget spent, next round'
+  elif orca_rh_kept "$path" "$head"; then :
   elif [ -z "$branch" ] && case "${path##*/}" in _*) true ;; *) false ;; esac; then why='script-owned _ worktree'
   elif protected "$branch"; then why=$protected_reason
   elif [ "$locked" -eq 1 ]; then why='locked'
@@ -2873,6 +2941,7 @@ process_worktree() {
   elif automation_run_idle "$path" "$branch" "$head"; then clean_automation_run "$path" "$branch" "$head"; return 0
   elif [ "$prune" -eq 1 ]; then prune_worktree_why
   elif worktree_budget_spent; then why='worktree step budget spent, next round'
+  elif orca_rh_kept "$path" "$head"; then :
   elif [ -z "$branch" ] && case "${path##*/}" in _*) true ;; *) false ;; esac; then why='script-owned _ worktree'
   elif protected "$branch"; then why=$protected_reason
   elif archive_branch "$branch"; then why='archive branch'
@@ -3554,8 +3623,11 @@ printf 'chrome clones removed=%s kept=%s\n' "$clone_removed" "$clone_kept"
 printf 'temp removed=%s kept=%s bytes=%s\n' "$temp_removed" "$temp_kept" "$temp_bytes"
 missing_lsof_summary
 # Leftover worktrees whose work is merged or abandoned (#1188). Read only; prints nothing when clean.
-if [ -x "$here/check-stale-worktrees.sh" ]; then
-  stale_out=$(run_limited "${WRAP_UP_STALE_CHECK_TIMEOUT:-120}" "$here/check-stale-worktrees.sh" "$repo" 2>/dev/null) || true
+# It only lists, so it gets what is left of the repo's time: its own 120 s ran a child into the round's kill (exit 124, #2898).
+stale_limit=${WRAP_UP_STALE_CHECK_TIMEOUT:-120}
+[ "$((deadline-SECONDS))" -ge "$stale_limit" ] || stale_limit=$((deadline-SECONDS))
+if [ -x "$here/check-stale-worktrees.sh" ] && [ "$stale_limit" -ge 1 ]; then
+  stale_out=$(run_limited "$stale_limit" "$here/check-stale-worktrees.sh" "$repo" 2>/dev/null) || true
   [ -z "$stale_out" ] || { echo 'Stale worktrees left behind (path reason dirty-count):'; echo "$stale_out"; }
 fi
 pane_script=${WORKER_PANE_CLOSE:-$HOME/.claude/skills/orca-team/worker-pane-close.sh}

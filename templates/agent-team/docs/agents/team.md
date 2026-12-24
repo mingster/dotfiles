@@ -148,7 +148,7 @@ Enforcer "none": only reading holds it. In rules, a bare script is in `~/dotfile
 | **Native copy:** fluent American `en`, natural `jp`, never word for word from `tw`; menu and button names quote the locale's real label. | none |
 | **Shortest UI path:** fewest taps and fields (prefill, default, skip the inapplicable, never ask twice); each spec names the main path and the verifier flags an avoidable step. | none |
 | **New UI page:** the owner's look uses `~/.claude/state/screenshots/<repo>/<issue>/` phone screenshots. | none |
-| **Mobile UI standards:** `~/dotfiles/docs/standards/ios-ui-standards.md` and `~/dotfiles/docs/standards/android-ui-standards.md`. Mobile UI reviews check the Visual Review Gate matrix and record `Design Parity: PASS` or `FAIL`. | `check-ios-ui-standards.sh`, `check-android-ui-standards.sh` |
+| **Mobile UI standards:** `~/dotfiles/docs/standards/ios-ui-standards.md` and `~/dotfiles/docs/standards/android-ui-standards.md`. Reviews check the Visual Review Gate matrix and record `Design Parity: PASS` or `FAIL`. | `check-ios-ui-standards.sh`, `check-android-ui-standards.sh` |
 | **Muggle is blind:** a `muggle` touches only its scratch folder, device and browser; no `gh`, `git`, `curl` or `ssh`. Claude only (#1940). | `guard-bash.py`, `worker-startup.sh` |
 | **Elon and PM on different model families:** start `architect-pm` with `--avoid-family`. | none |
 | **Shared dev databases:** only release-manager pushes, only a merged schema (HEAD in `origin/main`), to dev and regression shards; others use a temp database. | `check-shared-db-write.py` |

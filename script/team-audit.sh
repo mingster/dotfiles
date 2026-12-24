@@ -32,13 +32,16 @@
 #             A repo with none falls back to commits since 2026-11-03.
 #
 # --check adds unified repo discovery (fleet-watch repo_roots, falling back to script/team-audit.local.conf,
-# always including mingster/dotfiles per #2403) and five unified checks:
+# always including mingster/dotfiles per #2403) and six unified checks:
 #   pipeline-regression  script/check-pipeline-regression.sh --root DOTFILES
 #   agent-guide          script/check-agent-guide.sh (plus --project when .claude/skills exists)
 #   pipeline-sla         script/check-pipeline-sla.py --check --json (or TEAM_AUDIT_SLA_SNAPSHOT)
 #   ci-perf              script/check-ci-perf.py --check --json (or TEAM_AUDIT_CI_PERF_SNAPSHOT)
 #   runner-capability    script/lib/audit_runner_capability.py: 2 or more failed head-checks receipts in 24h that name a
 #                        capability the runner lacks (Playwright browser, tool, database host, Xcode)
+#   wrap-up              script/lib/audit_wrap_up.py: P1 when a fleet host's newest wrap-up-daily round failed, is over 16
+#                        hours old or missing, or its disk is low (LOW_DISK). An unreadable host is a WARN. Digest only,
+#                        never auto-filed: the issue repo is public, and wrap-up.sh files its own issue in the private one
 #
 # --report runs --check, then script/team-audit-metrics.ts per project (two gh calls each, stage
 # times from the dispatch log TEAM_AUDIT_DISPATCHES, default ~/agent-state/team-dispatches.tsv, rows of
@@ -144,7 +147,7 @@ ISSUE_REPO="${TEAM_AUDIT_ISSUE_REPO:-mingster/dotfiles}"
 PROJECTS=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    -h|--help) sed -n '2,62p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,65p' "$0"; exit 0 ;;
     --check) check_mode=1; shift ;;
     --report) report=1; shift ;;
     --auto-file) auto_file=1; shift ;;
@@ -1506,6 +1509,27 @@ for f in data.get("findings") or []:
       done <<< "$cap_out"
     else
       echo "WARN runner-capability: $(echo "$cap_out" | tail -n 1)"
+    fi
+  fi
+
+  # 6. wrap-up (daily cleanup result and free disk space per fleet host, #2898)
+  wu_script="$HERE/lib/audit_wrap_up.py"
+  if [ ! -f "$wu_script" ]; then
+    echo "WARN wrap-up: missing $wu_script; skipped"
+  elif [ "${TEAM_AUDIT_SKIP_LIVE_CHECKS:-0}" = "1" ] && [ -z "${TEAM_AUDIT_WRAP_UP_PROBE:-}" ]; then
+    echo "WARN wrap-up: skipped (TEAM_AUDIT_SKIP_LIVE_CHECKS=1)"
+  else
+    wu_args=(--config "$fw_cfg")
+    [ -n "$NOW_OVERRIDE" ] && wu_args+=(--now "$NOW_OVERRIDE")
+    if wu_out=$(python3 "$wu_script" "${wu_args[@]}" 2>&1); then
+      while IFS=$'\t' read -r kind detail; do
+        case "$kind" in
+          W) echo "WARN wrap-up: $detail" ;;
+          F) finding wrap-up "$detail" ;;
+        esac
+      done <<< "$wu_out"
+    else
+      echo "WARN wrap-up: $(echo "$wu_out" | tail -n 1)"
     fi
   fi
 fi

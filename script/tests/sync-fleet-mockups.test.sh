@@ -2,6 +2,8 @@
 # Tests for script/sync-fleet-mockups.sh and its hook in fleet-pull.sh (#2902).
 # ssh and rsync are stubs, so no host is contacted. A peer is a folder under $t/peers. The rsync stub runs the real
 # rsync into that folder, so the filters are tested by what arrives, not by how the command is spelled.
+# shellcheck source=lib/asdf-pin.sh
+. "$(cd "$(dirname "$0")" && pwd)/lib/asdf-pin.sh"
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 script="$here/sync-fleet-mockups.sh"
