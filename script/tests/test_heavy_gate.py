@@ -24,7 +24,7 @@ esac
 '''
 
 
-class SlotCount(unittest.TestCase):
+class WeightAboveSlots(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

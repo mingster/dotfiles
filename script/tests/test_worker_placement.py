@@ -819,6 +819,13 @@ class HeavySlots(unittest.TestCase):
         self.assertIn('BatchMode=yes', self.ssh_calls()[0])
         self.assertIn('ConnectTimeout=', self.ssh_calls()[0])
 
+    def test_one_claim_fills_a_one_slot_host(self):
+        self.only('host-a')
+        self.ssh('echo 1')
+        self.claims('host-a')
+        self.assertEqual(self.pick()['refusals'], {'host-a': 'heavy_slots(1/1)'})
+        self.assertEqual(self.check().get('reason'), 'heavy_slots(1/1)')
+
     def test_a_full_host_is_refused_and_the_pick_takes_another(self):
         # By worker share host-a wins (3/9 against 2/3), as the light brief shows. Only its full slots send the start away.
         self.claims('host-a', 'host-a', 'host-a', *['host-b'] * 2)
