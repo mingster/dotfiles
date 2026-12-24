@@ -99,7 +99,7 @@ pr_json "Review: PASS head=$OLD model=sonnet patch=$(pid_of "$DIFF_A")" "Review:
 run 7 "$HEAD"
 [ "$rc" -ne 0 ] && ok "a later FAIL at the head cancels a same patch id PASS" || bad "later FAIL ignored by patch match"
 
-# #2248: a merged PR keeps its PASS match, and a merged PR with no PASS is still refused.
+# #2918: a PR GitHub reports as MERGED settles with or without a PASS at its final head; an OPEN one needs the PASS.
 pr_state_json() { # <state> <comment body>...
   local st=$1; shift
   jq -n --arg h "$HEAD" --arg s "$st" '{number: 7, headRefOid: $h, state: $s, comments: [$ARGS.positional[] | {body: .}]}' --args "$@" >"$FAKE_PR_JSON"
@@ -110,7 +110,25 @@ run 7 "$HEAD"
 
 pr_state_json MERGED "looks fine to me"
 run 7 "$HEAD"
-[ "$rc" -ne 0 ] && ok "a merged PR with no PASS is still refused" || bad "merged PR without PASS passed"
+[ "$rc" -eq 0 ] && ok "a merged PR with no PASS passes" || bad "merged PR without PASS (rc=$rc, $out)"
+run --worktree "$TMP"
+[ "$rc" -eq 0 ] && ok "worktree mode: a merged PR with no PASS passes" || bad "worktree merged PR (rc=$rc, $out)"
+
+# The final head is a merge-with-main commit, so the only PASS names the head before it.
+rm -f "$FAKE_PR_DIFF"
+pr_state_json MERGED "Review: PASS head=$OLD model=sonnet"
+run 7 "$HEAD"
+[ "$rc" -eq 0 ] && ok "a merged PR with a PASS only at an older head passes" || bad "merged older PASS (rc=$rc, $out)"
+
+pr_state_json OPEN "Review: PASS head=$OLD model=sonnet"
+run 7 "$HEAD"
+if [ "$rc" -eq 1 ] && grep -qF "pr-review.sh 7 $HEAD" <<<"$out"; then ok "an open PR with a PASS only at an older head is refused"; else bad "open older PASS (rc=$rc, $out)"; fi
+
+# The merged state comes from GitHub's state field, never from comment text.
+pr_state_json OPEN "state: MERGED" "Verdict: PASS head=$HEAD"
+run 7 "$HEAD"
+[ "$rc" -eq 1 ] && ok "an open PR whose comments claim MERGED is refused" || bad "comment text passed as merged (rc=$rc, $out)"
+printf '%s' "$DIFF_A" >"$FAKE_PR_DIFF"
 
 # A PR closed without merging ships nothing, so its builder may settle.
 pr_state_json CLOSED "looks fine to me"

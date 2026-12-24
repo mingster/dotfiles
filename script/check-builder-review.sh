@@ -4,7 +4,7 @@
 # Usage: check-builder-review.sh [--repo owner/name] <pr> <head sha>
 #        check-builder-review.sh [--repo owner/name] --worktree <dir>   (PR and head come from the branch in <dir>)
 #        --outcome <value> is the worker_done outcome; blocked ships nothing, so it needs no review (#2248).
-# Exit 0: the review exists, the outcome is blocked, the PR is closed unmerged (nothing can ship), or --worktree finds no PR for the branch.
+# Exit 0: the review exists, the outcome is blocked, the PR is merged or closed on GitHub (nothing left to hold), or --worktree finds no PR for the branch.
 # Exit 1: no PASS at that head. The message names the fix: bash ~/dotfiles/script/pr-review.sh <pr> <sha>.
 # Exit 2: usage. pr-review.sh starts a fresh cold reviewer, so a builder may and must run it itself.
 set -euo pipefail
@@ -46,7 +46,8 @@ head=$(jq -r '.headRefOid // empty' <<<"$json" | tr '[:upper:]' '[:lower:]')
 sha=$(tr '[:upper:]' '[:lower:]' <<<"$sha")
 fix="bash ~/dotfiles/script/pr-review.sh $pr $sha"
 # A PR closed without merging ships nothing, so there is no review to demand (#2248, #11689).
-[ "$(jq -r '.state // empty' <<<"$json")" = CLOSED ] && exit 0
+# A merged PR has already shipped, so refusing here only strands the builder's slot (#2918).
+case "$(jq -r '.state // empty' <<<"$json")" in CLOSED|MERGED) exit 0 ;; esac
 
 # The sha must be the head or a prefix of it (7 or more characters); a PASS for any other head does not count.
 case "$head" in "$sha"*) [ "${#sha}" -ge 7 ] || head="" ;; *) head="" ;; esac

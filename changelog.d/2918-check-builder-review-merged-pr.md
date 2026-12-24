@@ -1,0 +1,1 @@
+check-builder-review: a builder can send `worker_done` once GitHub reports its PR as merged, even when the final head has no `Review: PASS` comment. An open PR still needs a `Review: PASS` at its current head (#2918).
