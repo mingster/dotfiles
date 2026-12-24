@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for worker-startup.sh, route shard 4: duplicate workers and the max_workers ceiling.
+# Tests for worker-startup.sh: duplicate workers and the max_workers ceiling.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=lib/worker-startup-stubs.sh
@@ -193,5 +193,5 @@ DUP_LIVE_N=18 FLEET_WATCH_CONFIG="$tmp/fleet-bad.json" dup_run "#1748|fullstack-
 DUP_LIVE_N=18 FLEET_WATCH_CONFIG="$tmp/fleet-off.json" dup_run "#1748|fullstack-dev"
 [ "$route_ec" = 0 ] && ! grep -q 'max_workers' "$tmp/route.err" && ok || bad "2695: work_order null checks no ceiling (ec=$route_ec) $(cat "$tmp/route.err")"
 
-echo "worker-startup-route-4: $pass passed, $fail failed"
+echo "worker-startup-duplicates: $pass passed, $fail failed"
 [ "$fail" = 0 ]

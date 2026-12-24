@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for worker-startup.sh, route shard 3: a hand start waits for ready dotfiles issues.
+# Tests for worker-startup.sh: a hand start waits for ready dotfiles issues.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=lib/worker-startup-stubs.sh
@@ -76,5 +76,5 @@ printf '{"dotfiles_deferred":{"6":%s}}\n' "$(date +%s)" >"$deferred_state"
 FLEET_WATCH_STATE=$deferred_state GH_STUB_ISSUES=$ready_issue DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude claude-sonnet-5-5-medium
 [ "$route_ec" -ne 0 ] && ok || bad "a deferral of another dotfiles issue must not lift the rule for issue 5 (ec=$route_ec)"
 
-echo "worker-startup-route-3: $pass passed, $fail failed"
+echo "worker-startup-hand-start: $pass passed, $fail failed"
 [ "$fail" = 0 ]
