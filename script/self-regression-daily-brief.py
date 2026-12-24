@@ -66,7 +66,7 @@ BOTTLENECKS = (
     (re.compile(r"body_gate|parked", re.I), "body_gate_and_parked",
      "fix PR bodies that fail check-pr-body.sh and restart parked rework"),
     (re.compile(r"backlog_floor", re.I), "backlog_floor",
-     f"architect-pm grooms and briefs approved issues until {READY_LABEL} is {READY_FLOOR} or more"),
+     "architect-pm grooms and briefs approved issues per the Backlog supply floor rule (team.md, Rule table)"),
     (re.compile(r"single_test_file_outlier", re.I), "single_test_file_outlier",
      "split the slow test file so one shard stops gating every PR"),
     (re.compile(r"pr[-_ ]review.*time[ -]?out|time[ -]?out.*pr[-_ ]review|cold_review", re.I), "pr_review_slow",
@@ -276,7 +276,7 @@ def bottlenecks(audit, github):
 
 
 def capacity_lines(audit, github, repos):
-    out = [f"Target: {CAPACITY_TARGET} Ready work floor: {READY_LABEL} at {READY_FLOOR} or more.", ""]
+    out = [f"Target: {CAPACITY_TARGET} Full capacity needs {READY_LABEL} at {READY_FLOOR} or more.", ""]
     if github.read == 0:
         out.append("Ready work: unknown, gh could not be read.")
     else:
