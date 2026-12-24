@@ -167,5 +167,74 @@ local_start "conflict" --local-only --on host-overflow
 grep -q -- '--local-only conflicts with --on host-overflow' "$tmp/local.err" && ok || bad "2699 conflict message ($(cat "$tmp/local.err"))"
 [ ! -s "$tmp/orca-local.log" ] && ok || bad "2699 conflict must not reach orca ($(cat "$tmp/orca-local.log"))"
 
+# #2945: a start that names its host records the claim a placed one does, and drops it when no worker starts.
+claims_file="$tmp/recent-2945.json"
+claims() { jq -c '[.starts[]? | {host, weight, dispatch}]' "$claims_file" 2>/dev/null || echo '[]'; }
+sed 's/^## Acceptance$/Size: L\n\n&/' "$spec_file" >"$tmp/spec-2945.txt" # a size L builder start is heavy weight
+printf '#!/bin/sh\necho "host-overflow cores=16 load=2.0 2.0 2.0"\n' >"$tmp/load-2945.sh"; chmod +x "$tmp/load-2945.sh"
+claim_orca="$tmp/orca-2945"
+cat >"$claim_orca" <<EOS
+#!/usr/bin/env bash
+case " \$* " in
+  *" \${FAIL_2945:-nothing-fails} "*)
+    cp "$claims_file" "$tmp/claims-at-fail.json" 2>/dev/null
+    [ -z "\${KILL_2945:-}" ] || { kill -TERM "\$(cat "$tmp/pid-2945")"; sleep 0.2; }
+    echo boom >&2; exit 1 ;;
+esac
+exec "$orca_remote_stub" "\$@"
+EOS
+chmod +x "$claim_orca"
+claim_start() { # <load script> <--on host> [extra args...]: one heavy start on an empty claims file unless KEEP_2945 is set
+  [ -n "${KEEP_2945:-}" ] || rm -f "$claims_file"
+  rm -f "$tmp/claims-at-fail.json"
+  local load=$1 on=$2; shift 2
+  set +e
+  # The inner shell writes its pid, then becomes the start, so the stub can signal it.
+  # shellcheck disable=SC2016
+  env -u BASH_ENV PATH="$run_path" ORCA_CLI_COMMAND="$claim_orca" ORCA_STUB_LOG="$tmp/orca-2945.log" \
+    FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="${PYTHON_2945:-$PYTHON}" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+    FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" FLEET_LOAD_SCRIPT="$load" WORKER_PLACEMENT_RECENT_FILE="$claims_file" \
+    bash --noprofile --norc -c 'echo $$ >"$1"; shift; exec bash --noprofile --norc "$@"' _ "$tmp/pid-2945" \
+    "$script" --run run_2945 --spec "$tmp/spec-2945.txt" --title "#1|fullstack-dev" --agent claude \
+    --model claude-sonnet-5-5-medium --from term_coord --on "$on" --name n_2945 --repo "path:$rem_app" "$@" \
+    >"$tmp/claim.out" 2>"$tmp/claim.err"
+  claim_ec=$?
+  set -e
+}
+bound='[{"host":"host-overflow","weight":"heavy","dispatch":"ctx_rem"}]'
+claim_start "$tmp/load-2945.sh" HOST-overflow
+[ "$claim_ec" = 0 ] && [ "$(claims)" = "$bound" ] && ok \
+  || bad "2945: --on records a heavy claim bound to its dispatch ($claim_ec) $(claims) $(cat "$tmp/claim.err")"
+claim_start "$tmp/load-forced-hot.sh" host-overflow --force-host "owner asked"
+[ "$claim_ec" = 0 ] && [ "$(claims)" = "$bound" ] && ok \
+  || bad "2945: a forced start records its claim too ($claim_ec) $(claims) $(cat "$tmp/claim.err")"
+claim_start "$tmp/load-forced-hot.sh" host-overflow
+[ "$claim_ec" = 4 ] && [ "$(claims)" = '[]' ] && ok || bad "2945: a refused start records nothing ($claim_ec) $(claims)"
+# Two claims fill the two default heavy slots (no ssh answer here), so the third heavy start is refused.
+printf '#!/bin/sh\nexit 255\n' >"$bin/ssh"; chmod +x "$bin/ssh"
+claim_start "$tmp/load-2945.sh" host-overflow
+printf '{"starts":[%s,%s]}\n' "$(jq -c '.starts[0]' "$claims_file")" "$(jq -c '.starts[0] | .id = "other"' "$claims_file")" >"$tmp/two.json"
+cp "$tmp/two.json" "$claims_file"
+KEEP_2945=1 claim_start "$tmp/load-2945.sh" host-overflow
+[ "$claim_ec" = 4 ] && grep -q 'heavy_slots(2/2)' "$tmp/claim.err" && cmp -s "$tmp/two.json" "$claims_file" && ok \
+  || bad "2945: earlier --on claims refuse the next heavy start ($claim_ec) $(claims) $(cat "$tmp/claim.err")"
+# Each way a start ends without a worker gives the slot back. claims-at-fail.json proves the claim was there first.
+cat >"$tmp/deny-2945" <<EOS
+#!/usr/bin/env bash
+case "\$1" in *.py) [ "\${2:-}" = check ] && exit 1 ;; esac
+exec "$PYTHON" "\$@"
+EOS
+chmod +x "$tmp/deny-2945"
+PYTHON_2945="$tmp/deny-2945" claim_start "$tmp/load-2945.sh" host-overflow
+[ "$claim_ec" = 3 ] && [ "$(claims)" = '[]' ] && [ -s "$claims_file" ] && ok || bad "2945: a usage gate refusal drops the claim ($claim_ec) $(claims)"
+for step in "worktree create" "orchestration worker-start"; do
+  FAIL_2945=$step claim_start "$tmp/load-2945.sh" host-overflow
+  [ "$claim_ec" != 0 ] && [ "$(jq '.starts | length' "$tmp/claims-at-fail.json")" = 1 ] && [ "$(claims)" = '[]' ] && ok \
+    || bad "2945: a failed $step drops the claim ($claim_ec) $(claims) $(cat "$tmp/claim.err")"
+done
+FAIL_2945="worktree create" KILL_2945=1 claim_start "$tmp/load-2945.sh" host-overflow
+[ "$claim_ec" = 143 ] && [ "$(jq '.starts | length' "$tmp/claims-at-fail.json")" = 1 ] && [ "$(claims)" = '[]' ] && ok \
+  || bad "2945: a killed start drops the claim ($claim_ec) $(claims) $(cat "$tmp/claim.err")"
+
 echo "worker-startup-forced-host: $pass passed, $fail failed"
 [ "$fail" = 0 ]

@@ -112,7 +112,7 @@ WORKER_BRIEF_DIR=$(mktemp -d "${TMPDIR:-/tmp}/worker-startup.XXXXXX") || die "ca
 export WORKER_BRIEF_DIR
 STARTUP_LOCK_DIR=
 # A start's lock goes with the start, on a normal exit, an error, INT or TERM (#2452).
-# A host check that fails after placement drops the claim placement recorded (#2704).
+# A start that ends between its placement claim and its worker drops that claim (#2704, #2945).
 claim_at_risk=
 trap '[ -z "$claim_at_risk" ] || unrecord_placed_claim; release_startup_lock; rm -rf "$WORKER_BRIEF_DIR"' EXIT
 trap 'exit 130' INT
@@ -448,13 +448,24 @@ apply_worker_placement() { # <spec_file> [repo_selector] [--record] [agent] -> W
     WORKER_STARTUP_PLACED_HOST=$(printf '%s' "$json" | jq -r '.host // empty')
     WORKER_STARTUP_PLACED_CFG=$cfg
     WORKER_STARTUP_PLACED_CLAIM=$(printf '%s' "$json" | jq -r '.claim // empty')
+    claim_at_risk=1
   fi
+}
+
+# A start that names its host keeps the same claim a placed one does, so bind and unrecord treat both alike (#2945).
+keep_forced_claim() { # <claim json: host, claim> <config>
+  WORKER_STARTUP_PLACED_CLAIM=$(jq -r '.claim // empty' <<<"$1")
+  [ -n "$WORKER_STARTUP_PLACED_CLAIM" ] || return 0
+  WORKER_STARTUP_PLACED_HOST=$(jq -r '.host // empty' <<<"$1")
+  WORKER_STARTUP_PLACED_CFG=$2
+  claim_at_risk=1
 }
 
 # --on skips placement, so judge the named host by the same load rule (worker-placement.py owns it).
 # Over its limit: exit 4 naming the host placement would pick, unless --force-host gave a reason.
 # The coordinator host (the host this script runs on, read from hostname) is judged by its workload budget, up to 5 small
 # jobs or exactly 1 heavy job, never both (#2229). Its refusal is also lifted by --force-host.
+# An accepted host is claimed in the same call, and a forced one after its refusal is lifted, so later starts count this one (#2945).
 # A host over twice its load limit (worker-placement.py marks it over_double) needs --owner-named-host REASON as well as --force-host; the owner flag lifts nothing else (#2505).
 check_forced_host() { # <host> <spec_file> <repo_selector> <force_reason> [owner_reason]
   local host=$1 spec_file=$2 repo_sel=$3 reason=$4 owner=${5:-} cfg json ec check_args=() me orig_repo_path='' repo_dir repo_json repo_id
@@ -469,7 +480,7 @@ check_forced_host() { # <host> <spec_file> <repo_selector> <force_reason> [owner
       [ -z "$repo_id" ] || repo_sel="id:$repo_id"
     fi
   fi
-  check_args=(check-host --host "$host" --spec "$spec_file" --config "$cfg")
+  check_args=(check-host --record --host "$host" --spec "$spec_file" --config "$cfg")
   # The coordinator host (the host this script runs on) is judged by its workload budget: 5 small jobs or 1 heavy job (#2229).
   [ -z "$me" ] || [ "$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')" != "$me" ] || check_args+=(--coordinator)
   [ -z "$repo_sel" ] || check_args+=(--repo "$repo_sel")
@@ -481,7 +492,10 @@ check_forced_host() { # <host> <spec_file> <repo_selector> <force_reason> [owner
   set -e
   [ "$ec" -eq 2 ] && die "worker-placement failed (fleet config unreadable or malformed)"
   [ -n "$json" ] || die "worker-placement failed"
-  [ "$(printf '%s' "$json" | jq -r '.ok')" != true ] || return 0
+  if [ "$(printf '%s' "$json" | jq -r '.ok')" = true ]; then
+    keep_forced_claim "$json" "$cfg"
+    return 0
+  fi
   if [ "$(printf '%s' "$json" | jq -r '.over_double // false')" = true ] && [ "$(printf '%s' "$json" | jq -r '.heavy_rule // false')" != true ]; then
     if [ -z "$owner" ]; then
       printf '%s\n' "$(printf '%s' "$json" | jq -r '.line')" >&2
@@ -494,6 +508,9 @@ check_forced_host() { # <host> <spec_file> <repo_selector> <force_reason> [owner
   # --force-host lifts a load or small job limit, never the heavy rule (a heavy job runs alone on the coordinator host, #2229).
   if [ -n "$reason" ] && [ "$(printf '%s' "$json" | jq -r '.heavy_rule // false')" != true ]; then
     echo "worker-startup: force-host: $reason ($(printf '%s' "$json" | jq -r '.line'))" >&2
+    json=$("$python3" "$here/worker-placement.py" record --host "$host" --spec "$spec_file" --config "$cfg" ${tier:+--tier "$tier"}) \
+      || json='{}'
+    keep_forced_claim "$json" "$cfg"
     return 0
   fi
   printf '%s\n' "$(printf '%s' "$json" | jq -r '.line')" >&2
@@ -977,6 +994,7 @@ unrecord_placed_claim() { # drop the recent-start claim if placement recorded on
     ${WORKER_STARTUP_PLACED_CFG:+--config "$WORKER_STARTUP_PLACED_CFG"} >/dev/null 2>&1 || true
   WORKER_STARTUP_PLACED_HOST=
   WORKER_STARTUP_PLACED_CLAIM=
+  claim_at_risk=
 }
 
 # The start line of the worker duration log (#1978). title and agent come from run_mode. Never fails a start.
@@ -993,6 +1011,7 @@ run_captured() { # command... ; print its stdout, return its status. start_out i
   start_out=$("$@") || ec=$?
   printf '%s\n' "$start_out"
   bind_placed_claim "$start_out"
+  [ "$ec" -ne 0 ] || claim_at_risk= # the worker exists, so its claim stays
   log_worker_start "$start_out"
   return "$ec"
 }
@@ -2689,9 +2708,7 @@ run_mode() {
   if [ -z "$force_pull" ] && is_other_host "$environment"; then
     echo "fleet-pull: skipped on this host, the worker starts on $environment (pulled there before the start)" >&2
   else
-    claim_at_risk=1
     host_check
-    claim_at_risk=
   fi
 
   local placed_host=${environment:-${WORKER_STARTUP_PLACED_HOST:-${on_raw:-$(this_host_name)}}}
@@ -2936,6 +2953,7 @@ run_mode() {
     [ -n "$dispatch" ] || return 1
     echo "worker-startup: dispatch $dispatch exists although a later start step failed (exit $ec); not starting again" >&2
     printf '%s\n' "$dispatch"
+    claim_at_risk= # the worker runs, so its claim stays
     exit 0
   }
   start_agent_worker() { # starts the worker for the current agent, model and brief

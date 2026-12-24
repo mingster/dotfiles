@@ -902,6 +902,84 @@ class HeavySlots(unittest.TestCase):
         self.assertEqual(sorted(r['ok'] for r in results), [False, True])
         self.assertIn({'host-a': 'heavy_slots(3/3)'}, [r.get('refusals') for r in results])
 
+    def cli(self, *args):
+        """Run worker-placement.py the way worker-startup.sh does. -> (exit code, JSON or None)"""
+        import json
+        import subprocess
+        import sys
+
+        self.config_file.write_text(json.dumps(self.cfg))
+        run = subprocess.run([sys.executable, str(Path(wp.__file__)), *args, '--config', str(self.config_file)],
+                             capture_output=True, text=True, timeout=60)
+        return run.returncode, json.loads(run.stdout) if run.stdout.strip() else None
+
+    def rows(self):
+        import json
+
+        return json.loads(self.recent.read_text())['starts'] if self.recent.exists() else []
+
+    def test_a_named_host_start_records_the_claim_a_pick_would(self):
+        # #2945: --on skips the pick, so check-host --record writes the claim.
+        self.only('host-a')
+        builder = 'Worker role: fullstack-dev\n\n# Small change\n'
+        for text, tier, kind in ((self.HEAVY, None, {'weight': 'heavy'}), ('Heavy: yes\n', None, {'heavy': True}),
+                                 (builder, 'strong', {'weight': 'heavy'}), (self.LIGHT, None, {})):
+            extra = ['--tier', tier] if tier else []
+            shapes = []
+            for command in (['pick', '--json'], ['check-host', '--host', 'HOST-A']):
+                self.recent.unlink(missing_ok=True)
+                code, result = self.cli(*command, '--record', '--spec', str(self.spec(text)), *extra)
+                self.assertEqual(code, 0, result)
+                (row,) = self.rows()
+                self.assertEqual(row.pop('id'), result['claim'])
+                row.pop('at')
+                shapes.append(row)
+            self.assertEqual(shapes, [{'host': 'host-a', **kind}] * 2, text)
+
+    def test_named_host_claims_fill_the_slots_for_the_next_pick_and_check(self):
+        self.only('host-a')
+        args = ('check-host', '--record', '--host', 'host-a', '--spec', str(self.spec(self.HEAVY)))
+        claims = [self.cli(*args)[1]['claim'] for _ in range(3)]
+        before = self.recent.read_text()
+        code, refused = self.cli(*args)
+        self.assertEqual((code, refused['reason']), (1, 'heavy_slots(3/3)'))
+        self.assertNotIn('claim', refused)
+        self.assertEqual(self.recent.read_text(), before)
+        self.assertEqual(self.pick()['refusals'], {'host-a': 'heavy_slots(3/3)'})
+        # A failed start gives its slot back.
+        self.cli('unrecord', '--host', 'host-a', '--claim', claims[1])
+        self.assertEqual([row['id'] for row in self.rows()], [claims[0], claims[2]])
+        self.assertTrue(self.check()['ok'])
+
+    def test_a_check_without_record_writes_no_claim(self):
+        code, result = self.cli('check-host', '--host', 'host-a', '--spec', str(self.spec(self.HEAVY)))
+        self.assertEqual(code, 0)
+        self.assertNotIn('claim', result)
+        self.assertEqual(self.rows(), [])
+
+    def test_a_forced_start_records_its_claim_on_a_full_host(self):
+        self.only('host-a')
+        self.claims(*['host-a'] * 3)
+        code, result = self.cli('record', '--host', 'HOST-A', '--spec', str(self.spec(self.HEAVY)))
+        self.assertEqual((code, result['host']), (0, 'host-a'))
+        self.assertEqual(self.rows()[-1]['id'], result['claim'])
+        self.assertEqual(self.check()['reason'], 'heavy_slots(4/3)')
+
+    def test_two_named_host_starts_at_once_cannot_both_take_the_last_slot(self):
+        import json
+        import subprocess
+        import sys
+
+        self.config_file.write_text(json.dumps(self.cfg))
+        self.claims('host-a', 'host-a')
+        self.ssh('sleep 0.5; echo 3')
+        argv = [sys.executable, str(Path(wp.__file__)), 'check-host', '--record', '--host', 'host-a',
+                '--config', str(self.config_file), '--spec', str(self.spec(self.HEAVY))]
+        runs = [subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) for _ in range(2)]
+        results = [json.loads(run.communicate(timeout=60)[0]) for run in runs]
+        self.assertEqual(sorted(r['ok'] for r in results), [False, True])
+        self.assertEqual(len(self.rows()), 3)
+
     def test_an_unreadable_slot_count_is_2_with_one_line_naming_the_host(self):
         import contextlib
         import io
