@@ -268,6 +268,17 @@ class DailyBriefTest(unittest.TestCase):
         self.assertIn("0 open ready-for-agent issues, floor 6", cap)
         self.assertIn("Fleet bottlenecks: 6.", self.call.read_text())
 
+    def test_partial_read_never_claims_the_backlog_floor_was_missed(self):
+        self.github({"fail": ["example-org/app"],
+                     "mingster/dotfiles": {"issue open": [{**issue(40, "feat: a"), "labels": [{"name": "ready-for-agent"}]}]}})
+        text = self.brief(CLEAN)
+        cap = self.section(text, "Fleet capacity and bottlenecks")
+        self.assertIn("Ready work: at least 1 open ready-for-agent issues. The floor cannot be checked until every repo "
+                      "is read (1 of 2 read).", cap)
+        self.assertNotIn("under the floor", cap)
+        self.assertNotIn("backlog_floor", cap)
+        self.assertIn("Fleet bottlenecks: 0.", self.call.read_text())
+
     def test_capacity_section_degrades_when_gh_fails(self):
         self.github({"fail": ["mingster/dotfiles", "example-org/app"]})
         cap = self.section(self.brief("", audit_exit=1), "Fleet capacity and bottlenecks")

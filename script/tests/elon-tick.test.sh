@@ -187,6 +187,11 @@ expect 'W2 idle worker' '[W2] worker ctx_a is IDLE'
 reset; printf '#!/usr/bin/env bash\necho "ctx_a term_a OK"\necho "CONFLICTING_PR o/r#41 mingster/issue-41"\nexit 4\n' > "$FX/ww.sh"
 expect 'W2 conflicting PR' '[W2] PR o/r#41 (mingster/issue-41) has merge conflicts; tell its builder to merge origin/main now'
 
+# worker-watch checks the configured pr_watch repos for conflicts, not the folder the tick runs in.
+reset; printf '#!/usr/bin/env bash\necho "ctx_a term_a OK"\necho "$WORKER_WATCH_PR_REPOS" > "%s/ww-repos"\n' "$FX" > "$FX/ww.sh"
+tick; [[ "$(cat "$FX/ww-repos")" == "o/proj o/dot" ]] || fail "worker-watch gets pr_watch repos (got $(cat "$FX/ww-repos"))"
+tests=$((tests + 1))
+
 reset; heavy_state "$now" '{}' '[]' "{\"msg_1\":{\"at\":$((now - 3600)),\"dispatch\":\"ctx_a\",\"answered\":false}}"
 expect 'W5 unanswered ask' '[W5] unanswered ask msg_1 from ctx_a for 60 minutes'
 

@@ -258,7 +258,7 @@ def filed_count(filed, github, repos):
     return f"at least {len(filed)}" if filed and github.read == 0 else github_count(filed, github, repos)
 
 
-def bottlenecks(audit, github):
+def bottlenecks(audit, github, repos):
     """(name, evidence, remedy) for each bottleneck seen today, in BOTTLENECKS order."""
     texts = [f"{check}: {detail}" for check, _, detail in audit.findings] + audit.warnings
     found = []
@@ -266,7 +266,9 @@ def bottlenecks(audit, github):
         hits = [text for text in texts if pattern.search(text)]
         if hits:
             found.append((name, "; ".join(hits)[:300], remedy))
-    if github.read and github.ready < READY_FLOOR and not any(name == "backlog_floor" for name, _, _ in found):
+    # A partial read is only a lower bound, so it never proves the floor was missed.
+    if github.read and github.read == len(repos) and github.ready < READY_FLOOR \
+            and not any(name == "backlog_floor" for name, _, _ in found):
         remedy = next(remedy for _, name, remedy in BOTTLENECKS if name == "backlog_floor")
         found.append(("backlog_floor", f"{github.ready} open {READY_LABEL} issues, floor {READY_FLOOR}", remedy))
     for row in github.conflicts:
@@ -280,12 +282,17 @@ def capacity_lines(audit, github, repos):
     if github.read == 0:
         out.append("Ready work: unknown, gh could not be read.")
     else:
-        prefix = "" if github.read == len(repos) else "at least "
-        state = "meets" if github.ready >= READY_FLOOR else "is under"
-        out.append(f"Ready work: {prefix}{github.ready} open {READY_LABEL} issues, which {state} the floor.")
+        if github.ready >= READY_FLOOR:
+            prefix = "" if github.read == len(repos) else "at least "
+            out.append(f"Ready work: {prefix}{github.ready} open {READY_LABEL} issues, which meets the floor.")
+        elif github.read == len(repos):
+            out.append(f"Ready work: {github.ready} open {READY_LABEL} issues, which is under the floor.")
+        else:
+            out.append(f"Ready work: at least {github.ready} open {READY_LABEL} issues. The floor cannot be checked "
+                       f"until every repo is read ({github.read} of {len(repos)} read).")
     if github.conflicts_read == 0:
         out.append("Conflicting PRs: unknown, open PRs could not be read.")
-    found = bottlenecks(audit, github)
+    found = bottlenecks(audit, github, repos)
     out += ["", f"Bottlenecks: {len(found)}", ""]
     out += bullets([f"`{name}` {evidence}. Fix: {remedy}." for name, evidence, remedy in found],
                    "None seen." if audit.finished else "None seen, but the audit did not finish.")
@@ -337,7 +344,7 @@ def notice(audit, github, repos, notes, path):
         f"PRs merged: {github_count(github.merged, github, repos)}.",
         f"Suppressed: {held}.",
         f"Open backlog: {github_count(github.backlog, github, repos)}.",
-        f"Fleet bottlenecks: {len(bottlenecks(audit, github))}.",
+        f"Fleet bottlenecks: {len(bottlenecks(audit, github, repos))}.",
     ]
     if notes:
         lines.append(f"Degraded: {len(notes)} notes, see the brief.")
