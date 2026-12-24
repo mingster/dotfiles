@@ -66,7 +66,7 @@ if [ "$rc" -eq 2 ]; then ok "missing config exits 2"; else bad "missing config (
 
 # Empty repos in config exits 2
 cat >"$TMP/empty.json" <<'JSON'
-{"work_order": {"min_active": 12}}
+{"work_order": {"backlog_floor": 12}}
 JSON
 run --config "$TMP/empty.json"
 if [ "$rc" -eq 2 ]; then ok "config with no repos exits 2"; else bad "empty repos (rc=$rc, $out)"; fi
@@ -94,7 +94,7 @@ make_git_repo "$TMP/repo-alpha"
 # Config with two repos (issue_scan.repos + pr_watch.repos, with duplicate acme/alpha)
 cat >"$TMP/config.json" <<JSON
 {
-  "work_order": {"min_active": 12},
+  "work_order": {"backlog_floor": 12},
   "issue_scan": {
     "repos": ["acme/alpha"],
     "repo_roots": {"acme/alpha": "$TMP/repo-alpha"}
@@ -183,18 +183,18 @@ else
   bad "at floor (rc=$rc, $out)"
 fi
 
-# Config work_order.min_active drives default floor when --floor is omitted
+# Config work_order.backlog_floor drives default floor when --floor is omitted
 cat >"$TMP/config-low.json" <<'JSON'
 {
-  "work_order": {"min_active": 3},
+  "work_order": {"backlog_floor": 3},
   "issue_scan": {"repos": ["acme/alpha"]}
 }
 JSON
 run --config "$TMP/config-low.json"
 if [ "$rc" -eq 0 ] && grep -qF "(floor 3, target 15)" <<<"$out"; then
-  ok "reads work_order.min_active from config"
+  ok "reads work_order.backlog_floor from config"
 else
-  bad "config min_active (rc=$rc, $out)"
+  bad "config backlog_floor (rc=$rc, $out)"
 fi
 
 # Explicit --repo overrides config and --root overrides repo root
@@ -229,7 +229,7 @@ fi
 # --config "" must exit 2 instead of silently falling through to default config
 mkdir -p "$HOME/.claude/state"
 cat >"$HOME/.claude/state/fleet-watch-elon.json" <<'JSON'
-{"work_order": {"min_active": 1}, "issue_scan": {"repos": ["acme/alpha"]}}
+{"work_order": {"backlog_floor": 1}, "issue_scan": {"repos": ["acme/alpha"]}}
 JSON
 run --config ""
 if [ "$rc" -eq 2 ] && grep -qiF "config" <<<"$out"; then ok "--config empty string exits 2"; else bad "--config empty (rc=$rc, $out)"; fi
@@ -241,7 +241,7 @@ git -C "$TMP/repo-alpha" remote set-url origin "https://github.com/acme/alpha.gi
 # Top-level list-form repo_roots only (real coordinator config shape)
 cat >"$TMP/config-toplevel-list.json" <<JSON
 {
-  "work_order": {"min_active": 12},
+  "work_order": {"backlog_floor": 12},
   "repo_roots": ["$TMP/repo-alpha"]
 }
 JSON
@@ -279,7 +279,7 @@ fi
 # List-form issue_scan.repo_roots must not crash with AttributeError / exit 1
 cat >"$TMP/config-scan-list.json" <<JSON
 {
-  "work_order": {"min_active": true},
+  "work_order": {"backlog_floor": true},
   "issue_scan": {
     "repos": ["acme/alpha"],
     "repo_roots": ["$TMP/repo-alpha"]
@@ -290,9 +290,9 @@ run --config "$TMP/config-scan-list.json"
 if [ "$rc" -eq 1 ] && grep -qF "(floor 6, target 15)" <<<"$out" \
   && grep -qF "acme/alpha: docs/intent/alpha-feature/tickets.md" <<<"$out" \
   && ! grep -qF "Traceback" <<<"$out"; then
-  ok "list-form issue_scan.repo_roots works and boolean min_active falls back to 6"
+  ok "list-form issue_scan.repo_roots works and boolean backlog_floor falls back to 6"
 else
-  bad "list-form issue_scan.repo_roots / bool min_active (rc=$rc, $out)"
+  bad "list-form issue_scan.repo_roots / bool backlog_floor (rc=$rc, $out)"
 fi
 
 # babysit.repo_roots supplies local checkout
@@ -352,6 +352,19 @@ if [ "$rc" -eq 1 ] && grep -qF "STATUS: UNDER FLOOR (supply 5 < floor 6;" <<<"$o
 else
   bad "supply 5 at default floor (rc=$rc, $out)"
 fi
+
+# work_order.min_active is a worker count and never moves the floor (#2892)
+for workers in 3 20; do
+  cat >"$TMP/config-min-active.json" <<JSON
+{"work_order": {"min_active": $workers}, "repo_roots": {"acme/delta": "$TMP/repo-alpha"}}
+JSON
+  run --config "$TMP/config-min-active.json"
+  if [ "$rc" -eq 1 ] && grep -qF "STATUS: UNDER FLOOR (supply 5 < floor 6;" <<<"$out"; then
+    ok "min_active $workers is ignored and the floor stays 6"
+  else
+    bad "min_active $workers should be ignored (rc=$rc, $out)"
+  fi
+done
 
 # Non-list JSON from gh issue list exits 2 instead of crashing with exit 1
 printf '{"unexpected": true}\n' >"$FAKE/issues-acme_gamma.json"

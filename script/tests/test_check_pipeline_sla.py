@@ -301,6 +301,38 @@ class TestPipelineSla(unittest.TestCase):
                 self.assertEqual(slo["status"], want_status)
                 self.assertEqual(slo["metrics"]["floor"], 6)
 
+    def test_cli_floor_comes_from_backlog_floor_not_min_active(self):
+        from unittest.mock import patch
+
+        cases = (
+            ({"min_active": 3}, [], 6),
+            ({"min_active": 20}, [], 6),
+            ({"min_active": 3, "backlog_floor": 9}, [], 9),
+            ({"backlog_floor": 0}, [], 0),
+            ({"backlog_floor": True}, [], 6),
+            ({"backlog_floor": -1}, [], 6),
+            ({"backlog_floor": 9}, ["--floor", "6"], 6),
+        )
+        for work_order, extra, want in cases:
+            with self.subTest(work_order=work_order, extra=extra), tempfile.TemporaryDirectory() as td:
+                cfg = pathlib.Path(td) / "config.json"
+                cfg.write_text(json.dumps({"work_order": work_order, "pr_watch": {"repos": ["owner/app"]}}), encoding="utf-8")
+
+                def fake_collect(repos, roots, *, floor, **kwargs):
+                    snap = self._healthy_snapshot()
+                    snap["backlog"] = {"supply": 5, "floor": floor, "merged_tickets": ["owner/app: docs/intent/x/tickets.md"]}
+                    return snap
+
+                buf = io.StringIO()
+                with patch.object(self.mod, "collect_snapshot", side_effect=fake_collect), redirect_stdout(buf):
+                    rc = self.mod.main([
+                        "--check", "--json", "--config", str(cfg), "--now", "2026-12-20T10:00:00Z", *extra,
+                    ])
+                slo = {s["id"]: s for s in json.loads(buf.getvalue())["slos"]}["backlog_floor"]
+                self.assertEqual(slo["metrics"]["floor"], want)
+                self.assertEqual(slo["status"], "BREACH" if 5 < want else "PASS")
+                self.assertEqual(rc, 1 if 5 < want else 0)
+
     def test_weekly_rolling_median_excludes_old_prs(self):
         snap = self._healthy_snapshot()
         old_head = "9" * 40
