@@ -728,9 +728,7 @@ grep -q 'Read these files before any work' "$cursor_spec" && ok || bad "cursor s
 grep -q 'workspace-status completed' "$cursor_spec" && ok || bad "cursor Finish should set completed when there is no PR"
 grep -q 'no pull request' "$cursor_spec" && ok || bad "cursor Finish should name the no-PR case"
 
-# Placement and own host cases are in worker-startup-placement.test.sh, remote retry, --pr, pull scope and Claude
-# settings cases in worker-startup-remote.test.sh, and the route, antigravity, live verifier and duplicate start cases
-# in worker-startup-route-{1,2,3,4}.test.sh.
+# The other worker-startup.sh cases are in worker-startup-*.test.sh. Line 2 of each file names what it covers.
 setup_route_fixtures
 write_thishost_stub
 cat >"$bin/claude" <<'EOS'
