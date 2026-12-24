@@ -8069,6 +8069,45 @@ def issue_starts_per_pass(config):
     return raw
 
 
+BACKLOG_FLOOR = 6
+
+
+def backlog_floor(config):
+    """Fewest unblocked ready issues before the coordinator is told: work_order.backlog_floor, default BACKLOG_FLOOR (#2920).
+
+    0 turns the alert off. None when the config sets `work_order` to null or false."""
+    block = config.get('work_order', {}) if isinstance(config, dict) else {}
+    if block is None or block is False:
+        return None
+    raw = block.get('backlog_floor', BACKLOG_FLOOR) if isinstance(block, dict) else BACKLOG_FLOOR
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        _work_order_warn('backlog_floor=%r is not zero or a positive integer; ignored' % (raw,))
+        return BACKLOG_FLOOR
+    return raw
+
+
+def ready_supply(rows, blocked):
+    """How many (repo, issue) rows are unblocked ready-for-agent work nobody has claimed (#2920).
+
+    blocked(repo, issue) answers for the blockers the body names; GitHub's own blocked-by link is read here."""
+    off = ISSUE_HOLD_LABELS | {'ready-for-human', ISSUE_CLAIM_LABEL}
+    count = 0
+    for repo, issue in rows:
+        labels = _issue_label_names(issue)
+        if 'ready-for-agent' in labels and not labels & off and not issue_scan_blocked(issue) and not blocked(repo, issue):
+            count += 1
+    return count
+
+
+def backlog_floor_line(config, supply):
+    """The `backlog_floor_low` line when supply is under backlog_floor, else None. elon-tick prints the same line (#2920)."""
+    floor = backlog_floor(config)
+    if floor is None or supply >= floor:
+        return None
+    return ('backlog_floor_low: ready_supply=%d floor=%d across the scanned repos; audit every open issue now '
+            '(elon-dispatch.md, Backlog supply floor)' % (supply, floor))
+
+
 def work_order_keeps_target(config, now):
     """True when work_order.keep_target_until_go_live is on and today (Asia/Taipei) is before go_live_date (#1655).
 
@@ -12795,8 +12834,32 @@ def _deferred_reasons(deferred):
     return ', '.join('%s x%d' % (r, n) for r, n in sorted(reasons.items()))
 
 
+def free_slots_line(config, workers, log_bits):
+    """`free slots: N under target T (...)` while hosts can still take workers under target_workers, else None (#2920).
+
+    Per host counts come from the inventory at pass start, so the workers this pass started come off the total.
+    A host that admits nothing has no free slot, and a scan that could start nothing prints no line."""
+    order = work_order_settings(config)
+    if order is None or any(bit.startswith(('issue_scan_off', 'issue_scan_inventory_failed', 'issue_scan_gate='))
+                            for bit in log_bits):
+        return None
+    free = {}
+    for host in config.get('host_caps') or {}:
+        receipt = admit(host, config, workers)
+        cap = receipt.get('cap')
+        room = (config['host_caps'][host] if cap is None else cap) - (receipt.get('occupied') or 0)
+        if receipt.get('admitted') and room > 0:
+            free[host] = room
+    started = _PASS.worker_starts if _PASS is not None else 0
+    total = min(sum(free.values()), order[1] - active_worker_count(workers)) - started
+    if total <= 0:
+        return None
+    return 'free slots: %d under target %d (at pass start: %s; started since: %d), backfill now in queue order' % (
+        total, order[1], ', '.join('%s %d' % pair for pair in free.items()), started)
+
+
 def issue_scan_pass(config, state, now, workers, *args, **kwargs):
-    """The pass of `_issue_scan_pass`, plus fill-gap and under-floor lines when starts fell short (#1778, #2454)."""
+    """The pass of `_issue_scan_pass`, plus fill-gap, under-floor and free-slot lines when starts fell short (#1778, #2454, #2920)."""
     deferred = []
     notices, log_bits = _issue_scan_pass(config, state, now, workers, *args, deferred=deferred, **kwargs)
     floor = under_floor_notice(config, workers, log_bits, deferred, now=now)
@@ -12805,6 +12868,9 @@ def issue_scan_pass(config, state, now, workers, *args, **kwargs):
     gap = fill_gap_notice(config, now, workers, log_bits, deferred)
     if gap:
         notices.append(gap)
+    slots = free_slots_line(config, workers, log_bits)
+    if slots:
+        notices.append(slots)
     return notices, log_bits
 
 
@@ -13371,6 +13437,7 @@ def _issue_scan_pass(
     list_failed = False
     body_lint = {}  # (repo, number) -> this pass's settle_body_lint outcome, read again by the start path (#2310)
     ready_numbers = {}  # repo -> numbers on this pass's ready list, for the lint sweep
+    ready_rows = []  # every (repo, row) listed this pass, for the backlog floor (#2920)
     for repo in repos:
         if deadline_hit(log_bits, 'issue_scan_deadline'):
             note_scan_stop(state, now, 'deadline')
@@ -13381,6 +13448,7 @@ def _issue_scan_pass(
             list_failed = True
             continue
         ready_queue_count += len(issues)
+        ready_rows += [(repo, row) for row in issues]
         for row in issues:
             labels = _issue_label_names(row)
             if ISSUE_CLAIM_LABEL in labels:
@@ -13500,6 +13568,12 @@ def _issue_scan_pass(
     supply_line = None if list_failed else work_order_supply_line(config, now, workers, len(candidates), host, admission, waiting_on_coordinator(state, workers))
     if supply_line:
         notices.append(supply_line)
+    if repos and all(repo in ready_numbers for repo in repos):  # a list that failed or was cut off by the deadline proves nothing
+        ready_count = ready_supply(ready_rows, lambda repo, row: any(issue_open_blockers(row, repo, issue_state, blocker_states)))
+        low = backlog_floor_line(config, ready_count)
+        if low:
+            notices.append(low)
+            log_bits.append('backlog_floor_low=%d' % ready_count)
 
     if refused and not remote_hosts:
         # Local admission refused and no other host exists: every ready issue is deferred, and elon hears the gap (#1778).

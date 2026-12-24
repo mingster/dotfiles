@@ -89,7 +89,7 @@ def gather(args, config):
         except Unreadable as e:
             entry['prs'] = e
         try:
-            entry['issues'] = gh_list('issue', repo, 'number,title,body,labels,createdAt', ISSUE_LIMIT)
+            entry['issues'] = gh_list('issue', repo, 'number,title,body,labels,createdAt,blockedBy', ISSUE_LIMIT)
         except Unreadable as e:
             entry['issues'] = e
         snap['repos'][repo] = entry
@@ -742,6 +742,26 @@ def check_supply(snap):
     return ['\n'.join([head] + ['     ' + line for line in lines])]
 
 
+def check_backlog_floor(snap):
+    """W3: fewer unblocked ready issues than work_order.backlog_floor, by fleet-watch's own count and line (#2920)."""
+    try:
+        fw = fleet_watch()
+    except Unreadable as e:
+        return not_checked('W3', e)
+    if not fw.backlog_floor(snap['config']):
+        return []
+    repos = (snap['config'].get('issue_scan') or {}).get('repos') or list(snap['repos'])
+    opened = {repo: open_numbers(snap, repo) for repo in repos}
+    unread = [repo for repo in repos if opened[repo] is None]
+    if unread:
+        return not_checked('W3', 'backlog floor: %s issue or PR list unreadable' % ', '.join(unread))
+    rows = [(repo, issue) for repo in repos for issue in snap['repos'][repo]['issues']]
+    # A blocker in a repo this tick does not read counts as closed, as in ready_queue.
+    line = fw.backlog_floor_line(snap['config'], fw.ready_supply(
+        rows, lambda repo, issue: any(int(n) in opened.get(r or repo, ()) for r, n in blockers(issue.get('body')))))
+    return ['[W3] ' + line] if line else []
+
+
 def check_queues(snap):
     """W4: needs-triage and ready-for-human issues waiting."""
     out = []
@@ -891,7 +911,7 @@ def check_heavy(snap):
 
 
 CHECKS = (check_fleet_watch, check_m6, check_watch, check_asks, check_m1, check_m2, check_m7, check_m5,
-          check_m4, check_m8, check_m3, check_heavy, check_supply, check_queues, check_tracking)
+          check_m4, check_m8, check_m3, check_heavy, check_supply, check_backlog_floor, check_queues, check_tracking)
 
 
 def main(argv):

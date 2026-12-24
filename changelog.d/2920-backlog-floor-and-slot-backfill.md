@@ -1,0 +1,1 @@
+- fleet-watch, elon-tick: the coordinator gets a `backlog_floor_low` line when fewer than 6 unblocked `ready-for-agent` issues are left across the scanned repos (`work_order.backlog_floor`, 0 turns it off), and fleet-watch lists free host slots after its starts. The coordinator guide records the backlog supply floor and the immediate slot backfill rule (#2920).
