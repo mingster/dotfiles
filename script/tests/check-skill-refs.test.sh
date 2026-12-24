@@ -43,6 +43,12 @@ for n in crew wrap-up team-grill-backlog; do
   printf '%s' "$out" | grep -q "/$n" && ok "retired /$n is reported" || bad "retired /$n not reported"
 done
 
+# #2878: the walk names folded into ux-ui-walk, and the unused smoke skill is gone.
+printf 'Run /ui-walk-mobile before the store release, then /run-smoke-tests.\n' >"$P/docs/notes.md"
+check; out=$(cat "$TMP/check.log")
+grep -q '/ui-walk-mobile is a retired skill, use /ux-ui-walk' <<<"$out" && ok "retired /ui-walk-mobile points at ux-ui-walk" || bad "retired /ui-walk-mobile not reported: $out"
+grep -q '/run-smoke-tests is a retired skill, use the Smoke passed check' <<<"$out" && ok "retired /run-smoke-tests points at the smoke check" || bad "retired /run-smoke-tests not reported: $out"
+
 printf 'Run /nonesuch now.\n' >"$P/docs/notes.md"
 if check; then bad "an unknown /nonesuch passes"; else grep -q '/nonesuch' "$TMP/check.log" && ok "an unknown skill name is reported" || bad "unknown name not reported"; fi
 

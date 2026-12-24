@@ -5,7 +5,7 @@
 # (from FLEET_STAGING_REPOS or fleet-pull.json), fetches origin, and compares origin/main with
 # origin/staging (or configured <component>/staging branches in .claude/hooks/guard-config.json).
 # Only the staging deploy step is skipped when staging equals main; otherwise the wake asks for
-# release-manager staging deploy and the pstack swarm live lanes (production follows go_live_date in the fleet-watch config).
+# release-manager staging deploy, the pstack swarm live lanes and the Walk on a UI release (production follows go_live_date in the fleet-watch config).
 set -uo pipefail
 usage='Usage: automation-precheck-staging-daily.sh [-h|--help]'
 if [ $# -gt 0 ]; then
@@ -245,7 +245,7 @@ if [ "${#ahead_items[@]}" -eq 0 ]; then
 else
   ahead_summary=$(printf '%s; ' "${ahead_items[@]}")
   ahead_summary="${ahead_summary%; }"
-  staging_step="origin/main is ahead of staging for ${ahead_summary}: dispatch release-manager for staging deploy (/deploy staging), then the pstack swarm live lanes (.agents/skills/orca-adapter/playbooks/swarm.md)."
+  staging_step="origin/main is ahead of staging for ${ahead_summary}: dispatch release-manager for staging deploy (/deploy staging), then the pstack swarm live lanes and, on a UI release, the Walk (.agents/skills/deploy/SKILL.md, staging)."
   summary="program; staging ahead: ${ahead_summary}"
 fi
 

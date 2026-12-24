@@ -100,11 +100,12 @@ CURSOR_URGENT_MODEL = "grok-4.7-high-fast"
 CURSOR_REVIEW_MODEL = "grok-4.7-high"
 CURSOR_MODELS = (CURSOR_BUILD_MODEL, CURSOR_URGENT_MODEL, CURSOR_REVIEW_MODEL)
 STRONG_NO_GROK = ("elon", "architect-pm", "secops-finops", "fullstack-dev-strong", "fullstack-dev-sensitive",
-                  "sales-marketing", "ux-uat")  # these roles never take Cursor or Grok
+                  "sales-marketing", "ux-uat", "muggle")  # these roles never take Cursor or Grok
 SALES_ROLE = "sales-marketing"
 UX_UAT_ROLE = "ux-uat"
-SALES_ROLES = (SALES_ROLE, UX_UAT_ROLE)
-# Sales and ux-uat take only these, so no preset or project override starts them on Sonnet or Light (owner 2026-12-19, #2672; 2026-12-21, #2794)
+MUGGLE_ROLE = "muggle"  # the blind walker routes like ux-uat; an Audit's two muggles take one model each (#2878)
+SALES_ROLES = (SALES_ROLE, UX_UAT_ROLE, MUGGLE_ROLE)
+# Sales, ux-uat and muggle take only these, so no preset or project override starts them on Sonnet or Light (owner 2026-12-19, #2672; 2026-12-21, #2794)
 SALES_MODELS = (("claude", "opus", "high"), ("antigravity", "gemini-4-neon-high", None))
 STRONG_TIER_ROLE = "fullstack-dev-strong"  # --tier strong walks this preset chain (#1396)
 SENSITIVE_ROLE = "fullstack-dev-sensitive"  # fullstack-dev --sensitive walks this preset chain, never Grok (#2509)
@@ -1811,8 +1812,9 @@ def load_presets(cwd=None):
     with open(path) as f:
         presets = json.load(f)
     base_roles = presets.get("roles")
-    if isinstance(base_roles, dict) and UX_UAT_ROLE not in base_roles and SALES_ROLE in base_roles:
-        presets = {**presets, "roles": {**base_roles, UX_UAT_ROLE: dict(base_roles[SALES_ROLE])}}
+    if isinstance(base_roles, dict) and SALES_ROLE in base_roles:
+        copies = {role: dict(base_roles[SALES_ROLE]) for role in (UX_UAT_ROLE, MUGGLE_ROLE) if role not in base_roles}
+        presets = {**presets, "roles": {**base_roles, **copies}}
     proj_path = project_presets_path(cwd=cwd)
     if proj_path:
         with open(proj_path) as f:

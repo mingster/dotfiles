@@ -238,8 +238,7 @@
     "weekly-review": "off",
     "what-did-i-get-done": "off",
     "make-pr-easy-to-review": "off",
-    "fix-ci": "off",
-    "run-smoke-tests": "off"
+    "fix-ci": "off"
   },
   "enabledPlugins": {
     "mattpocock-skills@mattpocock": false

@@ -3578,6 +3578,17 @@ class UxUatOpusHigh2794(unittest.TestCase):
                 for provider, model, effort in self.chain("ux-uat", *extra):
                     self.assertIn((provider, model, effort), (self.OPUS_HIGH, self.NEON_HIGH))
 
+    def test_muggle_routes_like_ux_uat_with_no_preset_of_its_own(self):
+        """#2878: the blind walker takes Opus high, then Antigravity gemini-4-neon-high, so an Audit can put its
+        two muggles on two model families. It never takes Sonnet, Light, Cursor or Grok."""
+        self.assertIn("muggle", ug.STRONG_NO_GROK)
+        self.assertIn("muggle", ug.SALES_ROLES)
+        self.assertEqual(self.chain("muggle"), [self.OPUS_HIGH, self.NEON_HIGH])
+        self.assertEqual(self.chosen("muggle", claude="blocked"), self.NEON_HIGH[:2])
+        for extra in (("--bounded",), ("--tier", "medium"), ("--sensitive",)):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.chain("muggle", *extra), [self.OPUS_HIGH, self.NEON_HIGH])
+
     def test_rejects_and_drops_downgraded_presets(self):
         pinned = {"provider": "claude", "model": "sonnet", "effort": "medium"}
         self.assertEqual(self.main(project=pinned), (0, "--agent claude --model opus --effort high"))

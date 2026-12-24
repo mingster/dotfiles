@@ -15,6 +15,7 @@ done
 
 # Moved detail must still be reachable: role file names the doc, the doc holds the detail.
 has() { grep -qF -- "$2" "$1" && ok "$3" || bad "$3"; }
+lacks() { grep -qF -- "$2" "$1" && bad "$3" || ok "$3"; }
 has "$T/docs/agents/deploy-facts.md" 'Host preflight' "host preflight lives in deploy-facts"
 has "$T/docs/agents/release-manager-work.md" 'Production job order' "release-manager-work holds the production job order pointer"
 has "$T/docs/agents/coordinator-operations.md" 'Small task method' "small task method lives in coordinator-operations"
@@ -78,11 +79,17 @@ has "$T/.claude/agents/fullstack-dev.md" 'A pure helper test NEVER proves a cont
 has "$T/.claude/agents/fullstack-dev.md" 'empty or invalid state' "fullstack-dev taps the empty or invalid state"
 has "$T/.claude/agents/fullstack-dev.md" 'No Lying Errors' "fullstack-dev bans lying errors"
 has "$T/.claude/agents/fullstack-dev.md" 'negative-path test per cause' "fullstack-dev tests each failure cause"
-for r in ux-uat qa-sdet; do
-  has "$T/.claude/agents/$r.md" 'Walk the Real Front Door' "$r walks the real front door"
+# #2878: the muggle walks and qa-sdet scripts and stages, so the front door rules sit with those two. ux-uat walks nothing.
+has "$T/.claude/agents/qa-sdet.md" 'Walk the Real Front Door' "qa-sdet scripts the real front door"
+has "$T/.claude/agents/qa-sdet.md" 'UITestStub' "qa-sdet never relies on stubs alone"
+for r in muggle qa-sdet; do
   has "$T/.claude/agents/$r.md" 'signed out' "$r starts a lane signed out"
-  has "$T/.claude/agents/$r.md" 'UITestStub' "$r never relies on stubs alone"
 done
+has "$T/.claude/agents/muggle.md" 'Never ask for a token, a test login or a shortcut' "muggle takes no shortcut past sign-in"
+has "$T/.claude/agents/muggle.md" 'zero findings means look again' "muggle distrusts a clean walk"
+has "$T/.claude/agents/muggle.md" 'never straight to GitHub' "muggle files nothing itself"
+lacks "$T/.claude/agents/ux-uat.md" 'UI-WALK-MOBILE' "ux-uat posts no retired walk token"
+has "$T/.claude/agents/ux-uat.md" 'Walk a live build or post `UX-UI-WALK`' "ux-uat is told it walks no live build"
 # Every role carries its own anti-laziness line.
 while IFS='|' read -r r line; do
   has "$T/.claude/agents/$r.md" "$line" "$r holds: $line"
@@ -98,12 +105,14 @@ release-manager|Verify the real artifact users receive
 support-csm|Never hand out a workaround alone
 ROLES
 W="$here/.agents/skills/ux-ui-walk/SKILL.md"
-for f in "$W" "$T/.claude/agents/ux-uat.md"; do
-  n=$(basename "$(dirname "$f")")/$(basename "$f")
-  has "$f" 'Error-Message Fact-Check Gate' "$n holds the error fact check"
-  has "$f" 'P1 Trust Defect' "$n makes a lying error a P1 HOLD"
-  has "$f" 'Real-Merchant Edit Torture' "$n holds the edit torture"
-done
+has "$W" 'Error-Message Fact-Check Gate' "ux-ui-walk holds the error fact check"
+has "$W" 'P1 Trust Defect' "ux-ui-walk makes a lying error a P1 HOLD"
+has "$W" 'Real-Merchant Edit Torture' "ux-ui-walk holds the edit torture"
+has "$W" 'mode: delta' "ux-ui-walk verdict carries the mode"
+has "$W" 'platform: web' "ux-ui-walk verdict carries the platform"
+has "$W" 'any confirmed confusion on a changed screen' "ux-ui-walk holds on confusion on a changed screen (5B)"
+has "$W" 'Warnings never block' "ux-ui-walk reports warnings without blocking"
+lacks "$W" 'UI-WALK-MOBILE: PASS' "ux-ui-walk posts no separate mobile token"
 has "$W" 'existing confirmed booking' "ux-ui-walk cross-edits a confirmed booking"
 has "$W" '20 seconds' "ux-ui-walk holds an edit dialog open"
 has "$W" 'just because an error appeared' "ux-ui-walk never passes on an error alone"
@@ -114,10 +123,9 @@ done
 for f in "$T"/.claude/agents/{fullstack-dev,ux-uat,qa-sdet}.md "$W"; do
   has "$f" '~/dotfiles/templates/agent-team/docs/agents/quality-gates.md' "$(basename "$f") points at the four questions"
 done
-for f in "$T/.claude/agents/ux-uat.md" "$W"; do
-  has "$f" 'zero friction notes' "$(basename "$f") distrusts a clean PASS"
-  has "$f" 'the test passed' "$(basename "$f") never defends bad UX"
-done
+has "$T/.claude/agents/ux-uat.md" 'zero friction notes' "ux-uat.md distrusts a clean PASS"
+has "$W" 'zero friction notes' "ux-ui-walk distrusts a clean PASS"
+has "$W" 'the test passed' "ux-ui-walk never defends bad UX"
 # #2858: a theme or refactor approval never silently overwrites an approved screen spec.
 for f in "$T"/docs/agents/team.md "$T"/.claude/agents/{fullstack-dev,ux-uat}.md; do
   has "$f" 'No Silent Spec Overwrite' "$(basename "$f") holds No Silent Spec Overwrite"

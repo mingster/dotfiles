@@ -1,50 +1,80 @@
 ---
 name: ux-ui-walk
 description: >-
-  Walk the app hands-on as a Taiwan shop owner and phone customer: six merchant
-  missions, form torture, an edge stress store and eight defect gates (A to H),
-  ending in a PASS or HOLD verdict. Use for any UX or UI walk owned by ux-uat.
+  The Walk: a code-blind muggle walks the live app as a Taiwan shop owner and phone
+  customer (six merchant missions, form torture, an edge stress store, eight defect
+  gates A to H), then qa-sdet confirms the findings and posts UX-UI-WALK PASS or HOLD.
+  Use for every UI release walk (DELTA) and every weekly, major or store release walk (FULL).
 ---
 
 # ux-ui-walk
 
-`ux-uat` (`role:ux`) owns this walk. `qa-sdet` is paired for automated regressions and Day-0 state-machine checks. `sales-marketing` and `bot:sales-agent` never run UI walks.
+The Walk answers one question: can a real person finish the job after this change? It is the middle test of Gate, Walk, Audit (`~/dotfiles/templates/agent-team/docs/agents/team.md`, Testing standard). Read the repo's `docs/agents/ui-walk-facts.md` (lanes, devices, persona cards, cleanup), `docs/agents/owner-taste.md` and its mission doc first when they exist.
 
-`ui-walk-by-agent` holds the shared mechanics this walk also runs: per-step checks, the Product-Eyes audit, the raw key scan, the axe helper, and the file, fix and re-verify loop. When the repo has `docs/agents/ui-walk-facts.md`, `docs/agents/owner-taste.md` or a project mission doc, read them first.
+## Who does what
+
+| Step | Who | What |
+| --- | --- | --- |
+| 1. Stage | `qa-sdet` | Install the build at the release sha, seed the stores, hand over a signed out device per platform. |
+| 2. Brief | Elon | Write the blind brief and start one `muggle` per platform by hand. |
+| 3. Walk | `muggle` | Walk the jobs, save screenshots, report findings to the coordinator. Reads no code and files nothing. |
+| 4. Confirm | `qa-sdet` | Repeat each finding, find the cause in code, run the script checks, file the issues. |
+| 5. Taste | `ux-uat` | Review the muggle's screenshots against Gate E. Does not walk. |
+| 6. Verdict | `qa-sdet` | Post `UX-UI-WALK: PASS` or `HOLD` per platform. |
+
+`sales-marketing` and `bot:sales-agent` never take part. A `muggle` cannot open this file: everything it needs reaches it through the brief.
+
+## Mode
+
+- **DELTA** (every UI release): the changed screens, the missions that pass through them, and all three steps of rule 6.
+- **FULL** (weekly, and before a major or store release): all six missions on each platform the project ships (Web, iOS, Android, LINE), the edge stress store, and every gate.
+
+## Stage (`qa-sdet`)
+
+1. Target local dev, staging or the playground only. Production stays out unless the project allows it. Sandbox payments only.
+2. Install the build at the release sha on the iOS Simulator and the Android AVD, and note the web address.
+3. Seed two stores with a `QA-` name: a **Day-0** store (0 items, 0 bookings, 0 tables, one closed day, minimal settings) and a **rush-hour** store (busy, on a slow connection). A richly seeded demo store alone hides first day traps.
+4. Sign every device out. The muggle starts at the real front door, never on a stub or a pre-seeded token.
+
+## Blind brief (Elon)
+
+Start the muggle with `~/dotfiles/script/worker-startup.sh --run <run> --spec <brief file> --title '#<issue>|muggle' --agent claude --model <id> --worktree-path <scratch folder>`. The brief holds only:
+
+- One persona card, picked by the changed surface, and which card it is.
+- The device or address, the build sha, and the test values to type.
+- The screens and the jobs in a shop owner's words ("book Ms. Lin for Friday, then move her to Saturday"), taken from the missions and rules below.
+- No PR, issue, diff, file name, expected answer or hint about what changed in the code. `worker-startup.sh` refuses a brief that links one.
 
 ## Persona and cardinal rules
 
-You are two people: an impatient, skeptical Taiwan shop owner in the lunch rush who never read the code or the manual, and a picky customer on a 390x844 phone. You make messy edits, change your mind and tap the wrong option.
+The muggle is two people: an impatient, skeptical Taiwan shop owner in the lunch rush who never read the manual, and a picky customer on a 390x844 phone. They make messy edits, change their mind and tap the wrong option.
 
-Never defend bad UX with "that is how the backend works" or "the test passed". If a person pauses 2 seconds thinking "what is this?", it IS a bug.
+Nobody defends bad UX with "that is how the backend works" or "the test passed". If a person pauses 2 seconds thinking "what is this?", it IS a finding.
 
-Finish every walk by answering, in plain words, the four questions in `~/dotfiles/templates/agent-team/docs/agents/quality-gates.md`: real user from zero, honest reaction, annoyance, and the owner's 5 seconds. A clean PASS with zero friction notes on a complex flow is a warning sign, so walk it again before you post.
-
-1. **Phase 1 is blind and hands-on.** Drive the live product and open every saved PNG BEFORE reading any repo code. Write the findings down first.
-2. **Phase 2 is code inspection, and it comes second.** Use it to confirm root cause and to list `Allowed files`.
-3. **Never rely on a richly seeded demo store alone.** It hides first day traps.
-4. **Zero silent passes.** Every gate and mission gets PASS, HOLD, or NOT RUN with the reason. NOT RUN is not a pass.
-5. **Prefix and clean up.** Every test record starts with `QA-`. Cancel, void or delete each one before you finish.
-6. **Stay on safe targets.** Follow Safety and target boundaries in `ui-walk-by-agent`.
+1. **The walk is blind.** The muggle never sees code. `qa-sdet` reads code only after the muggle's report is in, to confirm cause and list `Allowed files`.
+2. **Zero silent passes.** Every gate and mission gets PASS, HOLD, or NOT RUN with the reason. NOT RUN is not a pass.
+3. **Distrust a clean report.** A PASS with zero friction notes on a complex flow is a warning sign: send the muggle back before posting.
+4. **Prefix and clean up.** Every test record starts with `QA-`. `qa-sdet` cancels, voids or deletes each one after the verdict.
+5. **Four answers.** The report ends with the four questions in `~/dotfiles/templates/agent-team/docs/agents/quality-gates.md`: real user from zero, honest reaction, annoyance, and the owner's 5 seconds.
 
 ## Six structural rules
 
 ### 1. Scenario missions
 
-Walk whole jobs a merchant does in a real day, not isolated 10 second screen checkboxes. All six missions are mandatory. A project that lacks a mission's feature records N/A with the reason.
+Walk whole jobs a merchant does in a real day, not isolated screen checkboxes. A project that lacks a mission's feature records N/A with the reason.
 
 | Mission | Story and required steps |
 | --- | --- |
-| M1 Takeout boss on a closed day | Edge stress store. With 0 tables, dine-in is hidden. On a closed day, the order defaults to the next open day. Torture the checkout blank, then partial, then full (0 then 1 then N). Add a customer inline and check out immediately. |
+| M1 Takeout boss on a closed day | Day-0 store. With 0 tables, dine-in is hidden. On a closed day, the order defaults to the next open day. Torture the checkout blank, then partial, then full (0 then 1 then N). Add a customer inline and check out immediately. |
 | M2 Busy salon month planning | Month View gives the month's density in a 3 second glance. Jump to pending bookings, quick confirm, then add a booking on a future empty day with no false outside-hours warning. |
-| M3 Cafe shift | Open the shift, take a counter order, see it sync live to the kitchen display (KDS), refund it, close the shift. |
+| M3 Cafe shift | Open the shift, take a counter order, see it reach the kitchen display (KDS), refund it, close the shift. |
 | M4 Daily promo broadcast | Write a `最新動態` post, preview it on the storefront and on each channel, and confirm the copy is plain. |
 | M5 Multi-store switch and reload | Switch store, then reload or relaunch. Web, iOS and Android each remember the last used store. |
 | M6 Fresh settings, then AI Clerk truth check | Edit opening hours and a price, then immediately check AI Clerk Readiness and ask the AI Clerk. Answers are current with zero stale prompts. |
 
 ### 2. Anti-Politeness Mandate
 
-Never fill a form cleanly on the first try. Every form goes through these, in order, BEFORE the happy path:
+No form is filled cleanly on the first try. Every form goes through these, in order, BEFORE the happy path:
 
 1. Submit with 0 fields filled.
 2. Submit with 1 field filled.
@@ -52,42 +82,41 @@ Never fill a form cleanly on the first try. Every form goes through these, in or
 
 ### 3. Anti-Pass-Bias and hands-on driving
 
-`ux-uat` drives the live browser, the iOS Simulator (`orca-emulator`) and the Android AVD (`orca-emulator-android`) directly. Rubber-stamping PNGs that someone else captured is not a walk. Every screen faces the Boss Swear Test: "Would a real shop owner swear at this tomorrow?" A yes is a defect.
+The muggle drives the live browser (`agent-browser`), the iOS Simulator (`orca-emulator`) and the Android AVD (`orca-emulator-android`) itself. Rubber-stamping PNGs that someone else captured is not a walk. Every screen faces the Boss Swear Test: "Would a real shop owner swear at this tomorrow?" A yes is a finding.
 
 ### 4. Edge-Case Stress Store Mandate
 
-Every walk exercises an edge store with 0 tables, a closed day and minimal configuration, in addition to the seeded demo stores. Create it with a `QA-` name if none exists, and remove it in cleanup.
+Every FULL walk, and every DELTA walk whose change touches ordering, booking or settings, uses the Day-0 store as well as the rush-hour store.
 
 ### 5. Error-Message Fact-Check Gate
 
-Check what every error banner, toast or rejection claims against the live data on screen (schedule, open slots, balance, permissions). A message that contradicts it, such as "outside business hours" while the staff member works on another court at that time, is a P1 Trust Defect and an automatic HOLD. Never pass a check just because an error appeared.
+Check what every error banner, toast or rejection claims against the live data on screen (schedule, open slots, balance, permissions). A message that contradicts it, such as "outside business hours" while the staff member works on another court at that time, is a P1 Trust Defect and an automatic HOLD. Never pass a check just because an error appeared. The muggle reports the words and what the screen showed; `qa-sdet` confirms against the data.
 
 ### 6. Real-Merchant Edit Torture
 
-Every walk does all three, a walk scoped to a changed area included:
+Every walk does all three, a DELTA walk included:
 
-1. **Real front door:** start signed out, submit the empty sign-in form, then sign in for real (Playground Demo sign-in). Never 100% stubs or pre-seeded tokens.
+1. **Real front door:** start signed out, submit the empty sign-in form, then sign in for real (Playground Demo sign-in).
 2. **Messy edit:** change an existing confirmed booking, such as swapping staff across courts or schedules. Use a `QA-` booking, and judge each rejection by rule 5.
-3. **Open dialog:** hold an edit dialog open for 20 seconds on a busy demo store. Zero background refresh flicker, and it loads fast.
+3. **Open dialog:** hold an edit dialog open for 20 seconds on the rush-hour store. Zero background refresh flicker, and it loads fast.
 
 ## Eight defect-catching gates
 
-Every gate runs on every walk. The sources are Baymard, Apple HIG and NN/g.
+Every gate runs on a FULL walk; a DELTA walk runs each gate on the changed screens. The sources are Baymard, Apple HIG and NN/g. Gates A to F come from the muggle's findings and screenshots. `qa-sdet` runs G and H by script.
 
 ### Gate A: Capability and configuration mismatch
 
 - An option that is disabled or has no resource behind it (dine-in with 0 tables) is hidden.
-- Gray out only a field that is enabled for this store but temporarily locked, and show the reason beside it.
+- A field that is enabled for this store but temporarily locked is grayed out with the reason beside it. A silent locked field is P1.
 
 ### Gate B: Smart context defaults and session memory
 
 - Date, time, store, service and staff default to what the context implies (a closed day moves to the next open day).
-- The last used store, view and choices survive reload, relaunch and back navigation.
+- The last used store, view and choices survive reload, relaunch and back navigation. A one-time prompt never comes back.
 
 ### Gate C: Form validation torture test
 
-- All missing fields are reported at once.
-- Errors sit inline beside their fields. No blocking Alert.
+- All missing fields are reported at once, inline beside their fields. No blocking Alert.
 - Focus moves to the first invalid field and the view scrolls to it.
 - Phone fields open the tel keyboard and amounts open the decimal keyboard.
 - Error recovery round trip: fail, fix, submit, succeed. Turning off the option that caused the error also clears it, and the dialog closes cleanly.
@@ -96,42 +125,53 @@ Every gate runs on every walk. The sources are Baymard, Apple HIG and NN/g.
 
 - "Save & Immediately Use": a record created inline is selected and usable at once, without reload.
 - Double-tap idempotency: tapping Save or Pay twice makes one row, one message and one charge.
+- Sibling settings screens share one save model, never autosave on one and a Save button on the next.
 
-### Gate E: 3 second shift glance and visual density
+### Gate E: 3 second shift glance and visual density (`ux-uat` reviews)
 
-- Each working screen, Month View included, answers "what needs me now?" in 3 seconds.
-- One primary CTA per viewport.
+- Each working screen, Month View included, answers "what needs me now?" in 3 seconds, without scrolling on a phone.
+- One primary CTA per viewport, sticky and floating bars included, and each does what its label says.
 - Visual Restraint: at most one brand accent, muted semantic tones, calm hairline surfaces, no rainbow decoration.
+- Sellable-screenshot test: the screenshot could go on a sales page as is. Anything you would crop is a defect.
 - Check 390x844, iPad landscape and portrait, and Dark and Light.
 
 ### Gate F: Copy, raw keys and danger zone
 
-- Copy is plain language a Taiwan shop owner uses. No engineering jargon.
-- Open every picker, toast, modal and the accessibility tree, and scan for raw i18n keys and placeholders.
+- Copy is plain language a Taiwan shop owner uses, in the active locale only (dates, weekdays and units included). No engineering jargon, no tone-deaf cheer on an empty store.
+- Open every picker, toast and modal and look for raw keys (`store_type_sports_coach`) and placeholders (`%@`, `{{...}}`, `t('...')`). Each hit is P1. On a FULL walk, check every supported locale.
 - Destructive actions sit in a separate danger zone, never beside everyday actions.
 
-### Gate G: Cross-surface live sync
+### Gate G: Cross-surface live sync (`qa-sdet`)
 
-- Two actors in two sessions: the second sees the first's change through SSE or push without a manual refresh.
+- Two actors in two sessions: the second sees the first's change through SSE or push without a manual refresh, and a value saved on Web admin shows at once on the consumer or mobile surface.
 - Each outbound email and LINE message meets the channel contract: right recipient, no raw keys, no inline base64 images, links that resolve.
-- Playground sellable-screenshot test: the screen could go on a sales page as is.
 
-### Gate H: Dead ends and technical cleanliness
+### Gate H: Dead ends and technical cleanliness (`qa-sdet`)
 
-- Every screen has a way forward and back, and loading ends.
-- No unintended escape to a WebView or external browser.
-- Every paid, enabled or activated state has a reverse path.
-- 0 console errors and 0 responses with 4xx or 5xx. An error a test provokes on purpose is noted with its step.
+- Every screen has a way forward and back, and loading ends. No unintended escape to a WebView or external browser.
+- Every paid, enabled or activated state has a reverse path. Every saved value survives a reload and a route revisit.
+- 0 console errors, 0 responses with 4xx or 5xx, and no horizontal overflow. An error a test provokes on purpose is noted with its step.
 - Touch targets are at least 44px (iOS and web) or 48dp (Android).
-- Run axe on web, the Apple Accessibility Audit on iOS and Compose accessibility checks on Android.
+- Run the project's axe helper on web (keyboard and ARIA rules only, `color-contrast` off), the Apple Accessibility Audit on iOS and Compose accessibility checks on Android. Scan the accessibility tree for raw keys.
 
-## Output format (mandatory)
+## Confirm and file (`qa-sdet`)
 
-Save screenshots and working files under `blueDevil:~/projects/<project>/fileServer/sales/<YYYY-MM-DD>-<slug>/`, and never commit them. Post this report on the GitHub issue:
+1. Repeat each finding from its taps on the same device. A finding you cannot repeat goes back to the coordinator with what you saw.
+2. Find the cause in code and grade it with the project's severity rubric.
+3. Search open issues first, then file one issue per fix batch: exact screen and device, steps, screenshot paths, evidence, `Allowed files`, acceptance and a `ux-invariants` regression case. Label `ready-for-agent` when the correct result is clear and `ready-for-human` when the owner must choose.
+4. After the fix lands, a `muggle` walks the same flow on the same device again.
 
-1. **Verdict line:** `UX-UI-WALK: PASS | HOLD`. Any open P0 or P1, or any NOT RUN gate, mission or rule 5 or 6 check, means HOLD. A mobile release walk also posts `UI-WALK-MOBILE: PASS` or `HOLD`.
-2. **Gate Summary:** one row per gate, A to H, plus one for the Error-Message Fact-Check Gate and one for each Real-Merchant Edit Torture step: result, evidence, opened PNG paths.
-3. **Journey Matrix:** one row per mission, M1 to M6, per surface walked (Web, iOS, Android): result and PNG paths.
-4. **Defects Filed:** issue number and severity, split into `ready-for-agent` (the correct result is clear) and `ready-for-human` (the owner must choose).
-5. **Four answers:** Q1 to Q4 in plain words, with every friction note, even on a PASS.
-6. **Cleanup receipt:** each `QA-` record created and how it was removed, and every simulator, emulator, browser or dev server you started and shut down.
+## Verdict (`qa-sdet`)
+
+Copy the muggle's screenshots and report to `blueDevil:~/projects/<project>/fileServer/sales/<YYYY-MM-DD>-<slug>/`, and never commit them. Post this report on the release issue, one per platform:
+
+1. **Verdict line:** `UX-UI-WALK: PASS` or `UX-UI-WALK: HOLD`, then `mode: delta` or `mode: full`, `platform: web`, `ios`, `android` or `line`, and `sha: <sha>`.
+2. **HOLD when:** any confirmed confusion on a changed screen; a confirmed stuck or lost finding on any screen; an open P0 or P1; or a gate, mission or rule 5 or 6 check that is NOT RUN.
+3. **Warnings:** every other confirmed finding, listed under the verdict and sent to Elon and the owner. Warnings never block.
+4. **Gate Summary:** one row per gate, A to H, plus rule 5 and each rule 6 step: result, evidence, opened PNG paths.
+5. **Journey Matrix:** one row per mission walked: result, taps, screens and PNG paths.
+6. **Defects Filed:** issue number and severity.
+7. **Four answers:** Q1 to Q4 in plain words, with every friction note, even on a PASS.
+8. **Cleanup receipt:** each `QA-` record and how it was removed, and every simulator, emulator, browser or dev server shut down.
+
+Retired names: `ui-walk-by-agent` and `ui-walk-mobile` are this skill now. A mobile walk is `platform: ios` or `platform: android` in the same verdict, never a separate token.

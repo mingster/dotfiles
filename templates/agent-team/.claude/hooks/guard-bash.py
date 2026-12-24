@@ -189,6 +189,7 @@ CANONICAL_ROLES = {
     "sales-marketing.md",
     "ux-uat.md",
     "support-csm.md",
+    "muggle.md",
 }
 TEMPLATE_HOOKS = {"guard-bash.py", "strikes.py", "worker-budget.py", "session-start.md"}
 TEMPLATE_BINS = {"env-peek.py", "state-of-play.sh"}
@@ -5406,6 +5407,177 @@ def check_command(command):
             deny(RUN_GUARD_DENY)
 
 
+# The muggle is blind to the code (#2878). It walks the product as a person who never saw the repo, so unlike the
+# rest of this guard its rules fail closed: a tool, program or path they do not name is refused. A session is a
+# muggle when the first `Worker role:` line of its brief (the stamp worker-startup.sh writes, below Orca's own
+# preamble) says muggle, or when the hook entry in its scratch folder sets MUGGLE_SCRATCH. A hook is weaker than a
+# separate OS user: it cannot see what an allowed driver does on the device or in the page.
+WORKER_STAMP_LINE = re.compile(r"(?m)^Worker role: ([a-z0-9-]+)\r?$")
+MUGGLE_PATH_KEYS = {"Read": "file_path", "Glob": "path", "Grep": "path", "Write": "file_path", "Edit": "file_path",
+                    "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
+MUGGLE_PLAIN_TOOLS = {"TodoWrite", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "ToolSearch"}
+MUGGLE_SKILLS = {"orca-emulator", "orca-emulator-android", "agent-browser"}
+MUGGLE_CODE_FETCHERS = ("gh", "git", "curl", "ssh")
+MUGGLE_FILE_COMMANDS = {"ls", "mkdir", "pwd", "sleep", "date"}
+MUGGLE_ORCA = {
+    "emulator": {"list", "devices", "attach", "tap", "gesture", "type", "button", "rotate", "ax", "kill", "shutdown"},
+    "skills": {"get"},
+    "orchestration": {"check", "ask", "send", "task-update"},
+}
+MUGGLE_BROWSER = {
+    "open", "goto", "navigate", "back", "forward", "reload", "click", "dblclick", "type", "fill", "press", "keyboard",
+    "hover", "focus", "check", "uncheck", "select", "scroll", "scrollintoview", "wait", "screenshot", "snapshot",
+    "tap", "get", "is", "find", "set", "tab", "close",
+}
+MUGGLE_SEPARATORS = {"&&", "||", ";", "|"}
+MUGGLE_WHY = ("You are the muggle: you judge only what the screen shows, so you never see the code. "
+              "Work only inside your scratch folder `{scratch}`. ")
+
+
+def muggle_scratch():
+    """The muggle's scratch folder, or nothing when this session is not a muggle."""
+    named = os.environ.get("MUGGLE_SCRATCH", "")
+    brief = first_brief(HOOK_INPUT.get("transcript_path") if isinstance(HOOK_INPUT, dict) else "")
+    stamp = WORKER_STAMP_LINE.search(brief or "")
+    if not named and not (stamp and stamp.group(1) == "muggle"):
+        return ""
+    return os.path.realpath(named or os.environ.get("CLAUDE_PROJECT_DIR") or GATE_CWD)
+
+
+def muggle_inside(path, scratch, cwd):
+    """True when the path, after links and `..`, is the scratch folder or below it."""
+    if not isinstance(path, str) or not path or path.startswith("~"):
+        return False
+    full = os.path.realpath(os.path.join(cwd, path))
+    return full == scratch or full.startswith(scratch + os.sep)
+
+
+def muggle_deny(scratch, what):
+    deny(MUGGLE_WHY.format(scratch=scratch) + what)
+
+
+def muggle_segments(command):
+    """The command as lists of words, one per program run. Anything the shell could read another way is None."""
+    if not command.strip() or re.search(r"[$`\n\r\\]", command):
+        return None
+    lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    try:
+        words = list(lex)
+    except ValueError:
+        return None
+    segments = [[]]
+    for word in words:
+        if word in MUGGLE_SEPARATORS:
+            segments.append([])
+        elif not word.strip("();<>|&"):
+            return None
+        else:
+            segments[-1].append(word)
+    return segments if all(segments) else None
+
+
+def muggle_driver_allowed(words):
+    """True when an orca, agent-browser or screen capture command is one of the shapes the walk needs."""
+    name, args = words[0], words[1:]
+    if name == "orca":
+        if not args or args[0] not in MUGGLE_ORCA:
+            return False
+        if len(args) < 2 or args[1] not in MUGGLE_ORCA[args[0]]:
+            return False
+        return args[0] != "skills" or (len(args) > 2 and args[2] in MUGGLE_SKILLS)
+    if name == "agent-browser":
+        if len(args) > 2 and args[0] == "--session":
+            args = args[2:]
+        if args[:2] == ["skills", "get"]:
+            return True
+        return bool(args) and args[0] in MUGGLE_BROWSER
+    if name == "xcrun":
+        return len(args) == 5 and args[:2] == ["simctl", "io"] and args[3] == "screenshot"
+    if name == "adb":
+        if args[:1] == ["-s"]:
+            args = args[2:]
+        device_file = r"/sdcard/[\w.-]+"
+        if args[:3] == ["shell", "screencap", "-p"]:
+            return len(args) == 4 and bool(re.fullmatch(device_file, args[3]))
+        return len(args) == 3 and args[0] == "pull" and bool(re.fullmatch(device_file, args[1]))
+    return False
+
+
+def check_muggle_command(command, scratch, cwd):
+    if not muggle_inside(".", scratch, cwd):
+        muggle_deny(scratch, "This command runs outside the scratch folder.")
+    segments = muggle_segments(command)
+    if segments is None:
+        muggle_deny(scratch, "Run one plain command per call: no `$`, backticks, backslashes, redirects, `&`, "
+                    "brackets or line breaks. Put a long message in a file with the Write tool and send it "
+                    "with `--body-file`.")
+    for words in segments:
+        name = words[0]
+        if os.path.basename(name) in MUGGLE_CODE_FETCHERS:
+            muggle_deny(scratch, f"A muggle never runs `{os.path.basename(name)}` (nor any of `gh`, `git`, `curl`, "
+                        "`ssh`): they fetch code. Hand findings to `qa-sdet`, who confirms and files them.")
+        is_file_command = name in MUGGLE_FILE_COMMANDS
+        if not is_file_command and not muggle_driver_allowed(words):
+            muggle_deny(scratch, f"`{' '.join(words[:3])}` is not on the muggle's list. Use `orca emulator` (not `exec`), "
+                        "`agent-browser`, `xcrun simctl io <device> screenshot <file>`, "
+                        "`adb shell screencap -p /sdcard/<file>`, `adb pull /sdcard/<file> <file>`, "
+                        "`orca orchestration check|ask|send|task-update`, and `ls`, `mkdir`, `pwd`, `sleep`, `date`.")
+        device_file = {"pull": words[-2], "screencap": words[-1]}.get(words[-3]) if name == "adb" else None
+        for word in words[1:]:
+            if re.search(r"(?i)\b(file|view-source):", word):
+                muggle_deny(scratch, "A `file:` or `view-source:` address shows files, not the product.")
+            if "{" in word:
+                try:
+                    json.loads(word)
+                except ValueError:
+                    muggle_deny(scratch, "Braces are allowed only in a quoted JSON value.")
+                continue
+            for part in word.split("="):
+                looks_like_path = part.startswith(("/", "~", ".")) or "/.." in part
+                if part is device_file or part.startswith("-") or not (is_file_command or looks_like_path):
+                    continue
+                if not muggle_inside(part, scratch, cwd):
+                    muggle_deny(scratch, f"`{part}` is outside the scratch folder.")
+
+
+def check_muggle(tool, tool_input, scratch):
+    """Refuse everything a muggle session does outside its scratch folder. Returns only when the call is allowed."""
+    cwd = os.path.realpath(GATE_CWD)
+    if git_root_of(os.path.join(scratch, "x")):
+        muggle_deny(scratch, "That folder is inside a git repo, so nothing runs here. Ask the coordinator to start "
+                    "you again in an empty folder outside any repo.")
+    if tool in MUGGLE_PLAIN_TOOLS:
+        return
+    if tool == "Skill":
+        if tool_input.get("skill") in MUGGLE_SKILLS:
+            return
+        muggle_deny(scratch, "A muggle loads only these skills: " + ", ".join(sorted(MUGGLE_SKILLS)) + ".")
+    if tool == "Bash":
+        raw = tool_input.get("command")
+        check_muggle_command(raw if isinstance(raw, str) else "", scratch, cwd)
+        return
+    key = MUGGLE_PATH_KEYS.get(tool)
+    if not key:
+        muggle_deny(scratch, f"The {tool} tool can reach outside it, so a muggle does not use it.")
+    path = tool_input.get(key)
+    if tool in ("Glob", "Grep"):
+        path = path or "."
+        for extra in (tool_input.get("pattern") if tool == "Glob" else None, tool_input.get("glob")):
+            if isinstance(extra, str) and (extra.startswith(("/", "~")) or ".." in extra):
+                muggle_deny(scratch, f"The pattern `{extra}` points outside the scratch folder.")
+    if tool == "Read" and isinstance(path, str) and path:
+        role_file = os.path.realpath(os.path.expanduser("~/.claude/agents/muggle.md"))
+        if os.path.realpath(os.path.join(cwd, path)) == role_file:
+            return
+    if not muggle_inside(path, scratch, cwd):
+        muggle_deny(scratch, f"{tool} on `{path}` is outside the scratch folder. Ask `qa-sdet` for anything you "
+                    "need that is not on the screen.")
+    if tool in EDIT_TOOLS and muggle_inside(path, os.path.join(scratch, ".claude"), cwd):
+        muggle_deny(scratch, "The `.claude` folder there holds your own rules and stays as it is.")
+
+
 def main():
     try:
         data = json.load(sys.stdin)
@@ -5422,6 +5594,11 @@ def main():
     session_role.cached = None
     raw_cwd = data.get("cwd")
     GATE_CWD = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else os.getcwd()
+    scratch = muggle_scratch()
+    if scratch:
+        check_muggle(tool, tool_input, scratch)
+        if tool not in EDIT_TOOLS and tool not in ("Read", "Bash"):
+            return
     load_guard_config(GATE_CWD)
     if tool in EDIT_TOOLS:
         path = tool_input.get("file_path") or tool_input.get("notebook_path") or ""
