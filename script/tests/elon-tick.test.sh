@@ -60,13 +60,14 @@ chmod +x "$work/bin/"*
 
 now=$(date +%s)
 
-# Healthy fixture: one live owner on PR o/proj#50 (Closes #40) with Review PASS, nothing else waiting.
+# Healthy fixture: one live owner on PR o/proj#50 (Closes #40) with Review PASS, nothing else waiting. It has no ready issue,
+# so the backlog floor is off here; the #2920 cases turn it back on.
 reset() {
   FX="$work/fx"
   rm -rf "$FX"; mkdir -p "$FX/root/.claude/bin"
   export FX
   cat > "$FX/config.json" <<EOF
-{"pr_watch":{"repos":["o/proj","o/dot"]},"repo_roots":{"o/proj":"$FX/root"},"work_order":{"target_workers":1}}
+{"pr_watch":{"repos":["o/proj","o/dot"]},"repo_roots":{"o/proj":"$FX/root"},"work_order":{"target_workers":1,"backlog_floor":0}}
 EOF
   mkdir -p "$FX/home/.local/state/agent-team"
   heavy_state "$now" '{}' '[]'
@@ -428,13 +429,50 @@ tick
 [[ $out != *'idle_seats_mean_grill'* ]] || fail 'W3 must not claim no ready issue exists'
 
 # #2695: no work_order block in the private config: W3 counts against the fleet-watch.py default target 18.
-reset; sed -i.bak 's/,"work_order":{"target_workers":1}//' "$FX/config.json"; ready_issues
+reset; sed -i.bak 's/,"work_order":{[^}]*}//' "$FX/config.json"; ready_issues
 expect 'W3 default target 18 without a work_order block' '[W3] underfill: 1 live of 18 target'
 # work_order null turns the target off: no W3 line.
-reset; sed -i.bak 's/"work_order":{"target_workers":1}/"work_order":null/' "$FX/config.json"; ready_issues
+reset; sed -i.bak 's/"work_order":{[^}]*}/"work_order":null/' "$FX/config.json"; ready_issues
 tick
 [[ $out != *'[W3]'* ]] || fail 'W3 work_order null prints no underfill'
 tests=$((tests + 1))
+
+# #2920: fewer than six unblocked ready issues across the repos prints backlog_floor_low, even with every seat filled.
+floor_on() { reset; sed -i.bak 's/,"backlog_floor":0//' "$FX/config.json"; }
+supply() { # <repo file> <count> <extra labels json> [body] [first number]: append ready-for-agent issues to a repo's list
+  python3 - "$FX/gh-issue-$1.json" "$2" "$3" "${4:-}" "${5:-100}" <<'PY'
+import json, os, sys
+path, count, extra, body, first = sys.argv[1], int(sys.argv[2]), json.loads(sys.argv[3]), sys.argv[4], int(sys.argv[5])
+rows = json.load(open(path)) if os.path.exists(path) else []
+rows += [{'number': n, 'title': 'r', 'body': body, 'labels': [{'name': l} for l in ['ready-for-agent'] + extra]}
+         for n in range(first, first + count)]
+json.dump(rows, open(path, 'w'))
+PY
+}
+floor_on; supply o_proj 4 '[]'; supply o_dot 2 '[]'
+tick
+[[ $out == "OK nothing to do" ]] || fail 'W3 six ready issues across two repos meet the floor'
+tests=$((tests + 1))
+floor_on; supply o_proj 3 '[]'; supply o_dot 2 '[]'
+expect 'W3 five ready issues are under the floor' '[W3] backlog_floor_low: ready_supply=5 floor=6'
+for label in blocked ready-for-human needs-triage status:進行中; do
+  floor_on; supply o_proj 2 '[]'; supply o_proj 10 "[\"$label\"]" '' 200
+  expect "W3 ten $label issues do not count" '[W3] backlog_floor_low: ready_supply=2 floor=6'
+done
+# Issue 40 is open, 999 is not, so only the first blocker holds.
+floor_on; supply o_proj 2 '[]'; supply o_proj 10 '[]' 'Blocked by #40' 200
+expect 'W3 an open blocker does not count' '[W3] backlog_floor_low: ready_supply=2 floor=6'
+floor_on; supply o_proj 6 '[]' 'Blocked by #999'
+tick
+[[ $out == "OK nothing to do" ]] || fail 'W3 a closed blocker counts as ready'
+tests=$((tests + 1))
+floor_on; sed -i.bak 's/"target_workers":1/"target_workers":1,"backlog_floor":2/' "$FX/config.json"; supply o_proj 2 '[]'
+tick
+[[ $out == "OK nothing to do" ]] || fail 'W3 the configured floor wins over the default'
+tests=$((tests + 1))
+floor_on; touch "$FX/gh-issue-o_dot.json.fail"
+expect 'W3 an unreadable list is not a low supply' '[W3] NOT CHECKED: backlog floor: o/dot issue or PR list unreadable'
+[[ $out != *backlog_floor_low* ]] || fail 'W3 an unreadable list never reads as low supply'
 
 # A fleet-watch with no recent pass has no fresh record: NOT CHECKED, and no reason line.
 under; ready_issues; fw_end 3600
@@ -543,7 +581,7 @@ merge='ACTION [W4] owner merge: mingster/dotfiles#50 ready to merge'
 # dot_orphan <repo> <draft> <comments json> <checks json> [head]: orphan PR #50 lives in <repo>, with this gh pr view detail.
 dot_orphan() {
   orphan
-  printf '{"pr_watch":{"repos":["%s"]},"repo_roots":{},"work_order":{"target_workers":1}}' "$1" > "$FX/config.json"
+  printf '{"pr_watch":{"repos":["%s"]},"repo_roots":{},"work_order":{"target_workers":1,"backlog_floor":0}}' "$1" > "$FX/config.json"
   mv "$FX/gh-pr-o_proj.json" "$FX/gh-pr-${1//\//_}.json"
   printf '{"files":[{"path":"script/x.sh"}],"isDraft":%s,"createdAt":"2026-12-02T01:00:00Z","headRefOid":"%s","comments":%s,"statusCheckRollup":%s}' \
     "$2" "${5:-$H}" "$3" "$4" > "$FX/gh-view-${1//\//_}-50.json"
