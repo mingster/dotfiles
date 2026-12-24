@@ -6,7 +6,7 @@ Private paths, timezone, and optional `WRAP_UP_ISSUE_REPO` live in `~/.config/fl
 
 Orca's own listings are slow under load (terminals and worktrees can take minutes), so a scheduled wrap-up round lists terminals once. The first repo's child reuses the listing its terminal close step already made for the worktree check and the idle worktree sweep, and saves it (without the terminals it closed) as `wrap-up-scheduled.terminals` in the state directory; later repos read that file. The first repo reads the whole worktree list once and reuses it in the sweep (it lists again only when the run removed worktrees in between). Each later repo asks only for its own worktrees (`orca worktree list --repo path:<repo>`), falls back to the whole list when that fails, and does not fall back when it timed out. Refs #1314.
 
-The per worktree loop of a scheduled child has its own budget (`WRAP_UP_SCHEDULED_WORKTREE_BUDGET`, default 120 s) so slow per worktree git, gh and process checks cannot spend the repo's 300 s before branch cleanup and the cache step run (#1535, the `exit 124` rounds on one fleet host). A worktree reached after the budget is kept with `worktree step budget spent, next round` and checked again by the next round. The child prints `step worktrees seconds=<n>` when the loop ends.
+The per worktree loop of a scheduled child has its own budget (`WRAP_UP_SCHEDULED_WORKTREE_BUDGET`, default 120 s, or half of the repo's time in the daily round) so slow per worktree git, gh and process checks cannot spend the repo's 300 s before branch cleanup and the cache step run (#1535, the `exit 124` rounds on one fleet host). A worktree reached after the budget is kept with `worktree step budget spent, next round` and checked again by the next round. The child prints `step worktrees seconds=<n>` when the loop ends.
 
 ## Why Orca shows every run as an error
 
@@ -76,7 +76,7 @@ and terminal close runs before those steps.
 
 `script/wrap-up.sh --daily [--dry-run|--apply]` is one round of the same machinery, twice a day at 10:00 and 22:00 on every Orca host (issue #1533; owner 2026-11-26). It takes its own lock, log, detail log and failure streak (`wrap-up-daily.*`), so it never blocks or counts against the 10 minute round. A dry run prints everything it would delete and removes nothing: run `~/dotfiles/script/wrap-up.sh --daily --dry-run` on any host. The default with no flag is `--apply`, like `--scheduled`.
 
-How a round splits its time (#2898): each repo gets a share by its number of worktrees, at least 30 seconds each, so the repo with the most to clean gets the most time. The weekly cache cleanup starts after the repos, so it does not compete with their deletes.
+How a round splits its time (#2898): each repo gets a share by its number of worktrees, at least 30 seconds each, so the repo with the most to clean gets the most time. The weekly cache cleanup starts after the repos, so it does not run beside their deletes.
 
 A dead worktree is removed in this order (#2898): its read only folders are made writable (real folders only, never through a link into the shared store), its `node_modules` and `.node_modules.store-tmp.*` folders go, then Orca or git removes the rest. When time runs out during the module folders, the worktree is still clean and the next round finishes it. A kept worktree is never changed this way.
 

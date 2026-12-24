@@ -106,6 +106,16 @@ echo '{' > "$tmp/fw.json"
 out=$(python3 "$here/lib/audit_wrap_up.py" --config "$tmp/fw.json" 2>&1); code=$?
 check 'a broken config is an error, not a clean result' test "$code" -eq 2
 
+# The real read, on this host: a log that just moved to .1 still counts.
+mkdir -p "$HOME/.orca/logs"; echo "$ok_line" > "$HOME/.orca/logs/wrap-up-daily.log.1"
+self=$(python3 -c 'import socket; print(socket.gethostname().split(".")[0])')
+local_read() { out=$(TEAM_AUDIT_WRAP_UP_HOSTS="$self" TEAM_AUDIT_LOW_DISK_GB=0 python3 "$here/lib/audit_wrap_up.py" --now "$now" 2>&1); }
+local_read
+check 'a round in the rotated log counts' test -z "$out"
+echo '2026-12-24T01:00:00+0800 wrap-up-daily [2] round failed: brew exit 1' > "$HOME/.orca/logs/wrap-up-daily.log"
+local_read
+check 'the newer log wins over the rotated one' has 'failed \(P1\): .*brew exit 1'
+
 # The issue repo is public, so a finding with host names reaches the brief and never an issue.
 out=$(TEAM_AUDIT_WRAP_UP_HOSTS=full DOTFILES="$tmp/dot" TEAM_AUDIT_WRAP_UP_PROBE="$tmp/probe" bash "$here/team-audit.sh" --auto-file --dry-run \
   --now "$now" --state-file "$tmp/state.json" "$tmp/dot" 2>&1)

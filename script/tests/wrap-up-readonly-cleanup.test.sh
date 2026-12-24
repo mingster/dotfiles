@@ -129,7 +129,7 @@ for prune_mode in '' local; do
   (cd "$d/kept" && exec sleep 120) & holder=$!
   WRAP_UP_STRICT_KEEP=1 WRAP_UP_DAILY_PRUNE=$prune_mode run_wrap
   kill "$holder"; wait "$holder" 2>/dev/null
-  kept_untouched "${tag}a process runs in it" 'held open'
+  kept_untouched "${tag}a process runs in it" '' # the reason differs by host tool: lsof, fuser or /proc
 
   fixture; merged_worktree live "$d/kept"; readonly_tree "$d/kept/node_modules"
   FAKE_PRS='[{"headRefName":"live","headRefOid":"x","state":"OPEN"}]' 
@@ -169,6 +169,7 @@ check 'orca-rh: lead-train is named' grep -q 'orca-rh/lead-train (lead worktree)
 fixture; rm -rf "$tmp/orca-rh"
 for name in lead-train other; do git -C "$d/repo" worktree add -q --detach "$tmp/orca-rh/$name" main; age "$tmp/orca-rh/$name"; done
 head=$(git -C "$d/repo" rev-parse main)
+readonly_tree "$tmp/orca-rh/other/node_modules"; age "$tmp/orca-rh/other"
 git init -q -b main "$d/elsewhere" # wrap-up walks this repo, so only the sweep can reach the two
 git -C "$d/elsewhere" -c user.name=T -c user.email=t@example.invalid commit -qm c --allow-empty
 git -C "$d/elsewhere" remote add origin "$d/origin2"; git init -q --bare "$d/origin2"; git -C "$d/elsewhere" push -q -u origin main
@@ -177,7 +178,7 @@ FAKE_PRS="[{\"number\":7,\"headRefName\":\"gone\",\"headRefOid\":\"$head\",\"sta
 export FAKE_WTS="[{\"id\":\"$tmp/orca-rh/lead-train\",\"path\":\"$tmp/orca-rh/lead-train\"},{\"id\":\"$tmp/orca-rh/other\",\"path\":\"$tmp/orca-rh/other\"}]"
 rc=0; bash "$wrap_up" --repo "$d/elsewhere" --apply > "$d/out" 2>&1 || rc=$?
 unset FAKE_WTS
-check 'sweep: a merged idle remote run worktree goes' test ! -e "$tmp/orca-rh/other"
+check 'sweep: a merged idle one goes, 0555 node_modules included' test ! -e "$tmp/orca-rh/other"
 check 'sweep: lead-train is never swept' test -d "$tmp/orca-rh/lead-train"
 check 'sweep: lead-train is named' grep -q 'Kept finished worktree .*/lead-train (lead worktree)' "$d/out"
 
@@ -185,7 +186,7 @@ check 'sweep: lead-train is named' grep -q 'Kept finished worktree .*/lead-train
 d="$tmp/share"; mkdir -p "$d/bin"
 printf '#!/usr/bin/env bash\necho weekly >> "%s/order"\necho "weekly-cache-clean: ran, freed 0.0G"\n' "$d" > "$d/weekly.sh"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$d/noop.sh"
-printf '#!/usr/bin/env bash\necho "$(basename "${@: -1}") $WRAP_UP_TOTAL_TIMEOUT" >> "%s/order"\n' "$d" > "$d/child.sh"
+printf '#!/usr/bin/env bash\necho "$(basename "${@: -1}") $WRAP_UP_TOTAL_TIMEOUT $WRAP_UP_WORKTREE_BUDGET" >> "%s/order"\n' "$d" > "$d/child.sh"
 for r in big small tiny; do
   git init -q -b main "$d/$r"; git -C "$d/$r" -c user.name=T -c user.email=t@example.invalid commit -qm c --allow-empty
   mkdir "$d/$r/.agents"; : > "$d/$r/.agents/head-checks.conf"
@@ -209,6 +210,7 @@ for _ in $(seq 1 50); do grep -q weekly "$d/order" && break; sleep 0.1; done
 share() { awk -v r="$1" '$1 == r { print $2 }' "$d/order"; }
 # Equal shares gave 70 s here: (360 - 60) / 3 - 30.
 check 'the repo with 21 worktrees gets most of the round' test "$(share big)" -ge 150
+check 'half of that is for its worktrees' test "$(awk '$1 == "big" { print $3 }' "$d/order")" -eq "$(($(share big) / 2))"
 check 'and still leaves the later repos their floor' test "$(share big)" -le 210
 check 'the small repos keep at least 30 s' test "$(share small)" -ge 30 -a "$(share tiny)" -ge 30
 check 'the weekly cleanup starts after the repos' test "$(tail -n 1 "$d/order")" = weekly

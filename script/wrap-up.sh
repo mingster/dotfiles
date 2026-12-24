@@ -657,7 +657,8 @@ scheduled_round() {
       [ "$w_cap" -ge 10 ] || w_cap=$child_limit
       [ "$c_cap" -ge 5 ] || c_cap=$child_limit
       [ "$child_terminal_budget" -le "$t_cap" ] || child_terminal_budget=$t_cap
-      [ "$child_worktree_budget" -le "$w_cap" ] || child_worktree_budget=$w_cap
+      # Half the repo's time, also above the 120 s default: a repo with many worktrees got its time for them (#2898).
+      if [ -z "${WRAP_UP_SCHEDULED_WORKTREE_BUDGET:-}" ] || [ "$child_worktree_budget" -gt "$w_cap" ]; then child_worktree_budget=$w_cap; fi
       [ "$child_call_timeout" -le "$c_cap" ] || child_call_timeout=$c_cap
     fi
     printf '%s repo %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$repo_path" >> "$detail_file"
@@ -697,7 +698,7 @@ scheduled_round() {
   done < <(printf '%s' "$list_json" | jq -r '.result.repos[] | select(.kind == "git") | .path')
   # Weekly cache cleanup (#2219). An apply takes minutes, more than the round has left, so it runs in its own session with its
   # own limit and writes its own result line. Its output leaves the round's pipes, or the caller would wait for it.
-  # It starts after the repos (#2898), so it never competes with their deletes for the disk.
+  # It starts after the repos (#2898), so its deletes never run beside theirs.
   weekly_id="$(date +%s)-$$"
   if [ "$round_kind" = daily ] && [ "$child_mode" = --apply ] && ! weekly_mark_launch "$weekly_launch" "$weekly_id"; then
     round_log "weekly-cache-clean: not started, cannot record the launch in $weekly_launch"

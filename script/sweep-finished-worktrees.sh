@@ -270,6 +270,7 @@ guarded_finished_worktree_rm() { # <orca id> <path>
   # An interrupted store clone leaves a .node_modules.store-tmp.* folder with read only folders that rm cannot delete (#2281).
   while IFS= read -r link; do chmod -R u+w -- "$link" 2>/dev/null; rm -rf -- "$link"; done \
     < <(find "$wt" -maxdepth 3 -type d -name '.node_modules.store-tmp.*' -prune 2>/dev/null)
+  dirs_writable "$wt" # a real node_modules can be a read only store clone too (#2898)
   if orca_call worktree rm --worktree "id:$id" --force >/dev/null 2>&1; then
     printf 'Removed finished worktree %s\n' "$wt"; printf '%s\n' "$wt" >> "$tmp/removed-paths"; return 0
   fi

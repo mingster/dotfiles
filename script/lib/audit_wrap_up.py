@@ -25,7 +25,8 @@ import sys
 STALE_HOURS = 16  # two rounds a day, 12 hours apart
 PROBE = r"""p=/; [ ! -d /System/Volumes/Data ] || p=/System/Volumes/Data
 printf 'free_kb=%s\n' "$(df -Pk "$p" 2>/dev/null | awk 'NR == 2 { print $4 }')"
-tail -n 2000 "$HOME/.orca/logs/wrap-up-daily.log" 2>/dev/null || true"""
+log="$HOME/.orca/logs/wrap-up-daily.log" # a log that grew moves to .1, so the last round may be there
+cat "$log.1" "$log" 2>/dev/null | tail -n 2000"""
 STAMP = r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4}) "
 # wrap-up.sh writes the round line on every host. Only an Orca automation adds the wrapper's end line with the exit code.
 # "skip: Orca not ready" is left out on purpose: a host that never gets past it must turn stale.
