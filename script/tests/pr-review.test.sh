@@ -233,6 +233,11 @@ issue_comments_set() {
   fi
   jq -s '.' "$tmp/ic-lines.ndjson" >"$dest"
 }
+# Changes the comments issue_comments_set wrote with one jq filter.
+ic_edit() {
+  jq "$1" "$tmp/issue-comments.json" >"$tmp/ic-edited"
+  mv "$tmp/ic-edited" "$tmp/issue-comments.json"
+}
 
 run() {
   run_pr 7
@@ -341,7 +346,7 @@ run
 [ ! -e "$tmp/posted" ] && [ ! -e "$tmp/claude-args" ] || fail "FAIL at current head settles without agent or new comment"
 
 # Verdict PASS at this head: settled (newest line wins); no second review
-issue_comments_set "Verdict: PASS head=$sha model=x"
+issue_comments_set "Verdict: PASS head=$sha verifier=ctx_v author=ctx_a agent=grok model=grok-5"
 run
 [ ! -e "$tmp/posted" ] && [ ! -e "$tmp/claude-args" ] || fail "Verdict PASS at current head settles without agent or new comment"
 
@@ -645,7 +650,7 @@ for prior in sonnet haiku gemini-4-neon-high; do
     || fail "a size:M backend head with only a model=$prior PASS gets the Strong cross-family review"
 done
 # A Strong cross-family PASS, a FAIL, or a qa Verdict at this head still settles it.
-for prior in "Review: PASS head=$sha model=fable" "Review: FAIL head=$sha model=sonnet" "Verdict: PASS head=$sha model=fable"; do
+for prior in "Review: PASS head=$sha model=fable" "Review: FAIL head=$sha model=sonnet" "Verdict: PASS head=$sha verifier=ctx_v author=ctx_a agent=grok model=grok-5"; do
   issue_comments_set "$prior"
   FAKE_GATE_AGENT=claude FAKE_GATE_MODEL=fable run
   [ ! -f "$tmp/posted" ] || fail "a size:M backend head with '$prior' is already reviewed"
@@ -1227,9 +1232,78 @@ PR_HEAD=$hC run
 # Verdict FAIL then Verdict PASS+NOTES at this head: skip on rerun
 issue_comments_set \
   "Verdict: FAIL head=$sha model=x" \
-  "Verdict: PASS+NOTES head=$sha model=x"
+  "Verdict: PASS+NOTES head=$sha verifier=ctx_v author=ctx_a agent=grok model=grok-5"
 run
 [ ! -e "$tmp/claude-args" ] || fail "Verdict FAIL then PASS+NOTES at this head skips on rerun"
+
+# #2931: only the qa Verdict PASS that check-builder-review.sh accepts settles a head. Any other Verdict gets a Review,
+# or the builder would be told "head already reviewed" and still be refused.
+who="verifier=ctx_v author=ctx_a agent=grok model=grok-5"
+printf 'Review: PASS\nok\n' > "$tmp/answer"
+for v in "Verdict: FAIL head=$sha $who" "Verdict: PASS head=$hA $who" "Verdict: PASS head=$sha $who role=secops-finops" \
+  "Verdict: PASS head=$sha verifier=ctx_v author=ctx_a" "Verdict: PASS head=$sha verifier=ctx_a author=ctx_a agent=grok model=grok-5"; do
+  issue_comments_set "$v"
+  run
+  grep -q "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "'$v' does not settle the head: a Review is posted"
+done
+issue_comments_set "Verdict: PASS head=$sha $who" "Verdict: FAIL head=$sha $who"
+run
+[ -e "$tmp/posted" ] || fail "a later Verdict FAIL cancels a Verdict PASS: the head is reviewed"
+ic_edit '.[1].updated_at = "2026-01-02T00:00:00Z"'
+run
+[ -e "$tmp/posted" ] || fail "a later edited Verdict FAIL still cancels a Verdict PASS"
+issue_comments_set "Review: PASS head=$sha model=sonnet" "Verdict: FAIL head=$sha $who"
+run
+[ ! -e "$tmp/posted" ] || fail "a Review PASS at the head still settles it after a Verdict FAIL"
+# A docs only PR with a Verdict FAIL at the head gets a real review, not the model=none PASS.
+printf '%s\n' docs/a.md > "$tmp/files"
+issue_comments_set "Verdict: FAIL head=$sha $who"
+run
+grep -q "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "a docs only head with a Verdict FAIL gets a cold review"
+# An edited FAIL (Verdict or Review) still keeps it off the model=none PASS.
+for v in "Verdict: FAIL head=$sha $who" "Review: FAIL head=$sha model=sonnet"; do
+  issue_comments_set "$v"
+  ic_edit '.[0].updated_at = "2026-01-02T00:00:00Z"'
+  run
+  grep -q "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "a docs only head with an edited '$v' gets a cold review"
+done
+echo web/src/a.ts > "$tmp/files"
+# A minimized (hidden) Verdict PASS settles nothing, a minimized FAIL still counts, as in ship.sh. REST reports
+# "minimized" as null or an object.
+for r in PASS PASS+NOTES; do
+  issue_comments_set "Verdict: $r head=$sha $who"
+  ic_edit '.[0].minimized = null'
+  run
+  [ ! -e "$tmp/posted" ] || fail "a Verdict $r with minimized null settles the head"
+  ic_edit '.[0].minimized = {reason: "outdated"}'
+  run
+  grep -q "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "a minimized Verdict $r does not settle the head"
+done
+issue_comments_set "Verdict: PASS head=$sha $who" "Verdict: FAIL head=$sha $who"
+ic_edit '.[1].minimized = {reason: "outdated"}'
+run
+[ -e "$tmp/posted" ] || fail "a later minimized Verdict FAIL still cancels a Verdict PASS"
+# An empty comment body or CRLF line endings neither abort the run nor hide a comment.
+issue_comments_set ""
+run
+grep -q "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "a PR with only an empty comment gets its Review"
+for v in "Verdict: PASS head=$sha $who" "Review: PASS head=$sha model=sonnet"; do
+  issue_comments_set "" "$v" ""
+  run
+  [ ! -e "$tmp/posted" ] || fail "'$v' between empty comments settles the head"
+  issue_comments_set "$v"$'\r\n'"Command: x"$'\r\n'
+  run
+  [ ! -e "$tmp/posted" ] || fail "'$v' with CRLF line endings settles the head"
+done
+issue_comments_set "Verdict: PASS head=$sha $who" "Verdict: FAIL head=$sha $who"$'\r\n'"Command: x"
+run
+[ -e "$tmp/posted" ] || fail "a later CRLF Verdict FAIL cancels a Verdict PASS"
+# A Verdict posted while the reviewer runs does not drop its Review.
+issue_comments_set "Verdict: FAIL head=$sha $who"
+cp "$tmp/issue-comments.json" "$tmp/race-verdict.json"
+issue_comments_set
+FAKE_RACE_COMMENTS="$tmp/race-verdict.json" run
+[ -e "$tmp/posted" ] || fail "a Verdict FAIL posted during the review does not drop the Review"
 
 # FAIL then newest PASS at this head (matching patch): skip (settled)
 issue_comments_set \

@@ -650,15 +650,24 @@ fi
 # settles a head nor carries to another one.
 cold_review_def='def not_cold: (.body // "" | split("\n")[0]) | test("^Review: PASS ") and ((test(" model=(?!none( |$))[^ ]") | not));'
 
-comments_raw=$(gh api --paginate "repos/$repo/issues/$pr/comments") || comments_raw='[]'
+# Every PR comment as one array, ready for first line matching: no carriage returns, and no empty bodies ("" splits to
+# no line at all, which makes jq test and capture fail). flagged is an edited or minimized comment, as in ship.sh; REST
+# reports minimized as null or an object. A flagged Verdict PASS never counts, a flagged FAIL does.
+read_pr_comments() {
+  gh api --paginate "repos/$repo/issues/$pr/comments" | jq -s '[.[][]?
+    | .body = ((.body // "") | split("\r") | join("")) | select(.body != "")
+    | .flagged = (.created_at != .updated_at or (.minimized // false) != false)]'
+}
+comments_raw=$(read_pr_comments) || comments_raw='[]'
 issue_comments_json=$(
   jq --arg login "$review_me" \
-    "$cold_review_def"'[.[] | select(.user.login == $login) | select(.created_at == .updated_at) | select(not_cold | not)] | sort_by(.created_at)' <<<"$comments_raw"
+    "$cold_review_def"'[.[] | select(.user.login == $login) | select(.created_at == .updated_at) | select(not_cold | not)
+      | select((.flagged and (.body | startswith("Verdict: PASS"))) | not)] | sort_by(.created_at)' <<<"$comments_raw"
 ) || issue_comments_json='[]'
 # #2559: every comment by the reviewer login, edited ones included. The FAIL count, the Redesign due refusal, the fix
 # round and the Class line read this list, so editing a FAIL never removes it from the count.
 all_comments_json=$(
-  jq -s --arg login "$review_me" '[.[][]? | select(.user.login == $login)] | sort_by(.created_at)' <<<"$comments_raw"
+  jq --arg login "$review_me" '[.[] | select(.user.login == $login)] | sort_by(.created_at)' <<<"$comments_raw"
 ) || all_comments_json='[]'
 # The class an earlier FAIL recorded: line 2 'Class: <class> agent=<agent>' of a Review FAIL; anything else is design.
 fail_class_def='def fail_class: (.body // "" | split("\n")) as $ls
@@ -678,9 +687,9 @@ newest_head_verdict_json=$(
         (try ($line | capture("head=(?<h>[0-9a-fA-F]{40})") | .h | ascii_downcase) catch "" // "") as $h |
         if ($h | length) == 40 then
           if ($line | test("^Review: FAIL|^Verdict: FAIL")) then
-            .[$h] = { kind: "FAIL", line: $line }
+            .[$h] = { kind: "FAIL" }
           elif ($line | test("^Review: PASS|^Verdict: PASS")) then
-            .[$h] = { kind: "PASS", line: $line }
+            .[$h] = { kind: "PASS" }
           else
             .
           end
@@ -742,23 +751,34 @@ if [ "$docs_only" -eq 0 ] && [ "$has_review_strong" -eq 0 ] && review_size_m_bac
   size_m_backend=1
 fi
 
-nv_kind=$(jq -r --arg h "$head" '.[$h | ascii_downcase].kind // empty' <<<"$newest_head_verdict_json")
+# #2931: a head is settled by a cold Review at it, or by the qa Verdict PASS or PASS+NOTES that ship.sh merges on and
+# check-builder-review.sh accepts. Any other Verdict (FAIL, another head, role=, no verifier agent and model) settles nothing.
+nv_line=$(jq -r --arg h "$head" '[.[] | (.body // "" | split("\n")[0])
+  | select(test("^Review: (PASS|FAIL)") and (ascii_downcase | contains("head=" + ($h | ascii_downcase))))] | last // ""' <<<"$issue_comments_json")
+nv_kind=$(sed -nE 's/^Review: (PASS|FAIL).*/\1/p' <<<"$nv_line")
+# The newest qa Verdict decides, in the shape ship.sh parses (verdict_re). Keep in step with check-builder-review.sh.
+# An edited or minimized FAIL counts, an edited or minimized PASS does not.
+qa_verdict_pass=$(jq -r --arg h "$head" '[.[] | .flagged as $flagged | (.body // "" | split("\n")[0])
+    | capture("^Verdict: (?<r>PASS\\+NOTES|PASS|FAIL) head=(?<h>[0-9a-f]{40}) verifier=(?<v>[a-zA-Z0-9_-]+) author=(?<a>[a-zA-Z0-9_-]+)(?<by> agent=[A-Za-z0-9._-]+ model=[A-Za-z0-9._:-]+)?$")
+    | select(.r == "FAIL" or ($flagged | not))] | last // {}
+  | if .h == ($h | ascii_downcase) and .r != "FAIL" and .by != null and .v != .a then 1 else 0 end' <<<"$all_comments_json")
 # #2525: on the size:M backend lane a PASS settles the head only when a Strong reviewer of another family than the
 # Builder line wrote it; any other PASS at this head gets the Strong cross-family review now.
-nv_line=$(jq -r --arg h "$head" '.[$h | ascii_downcase].line // ""' <<<"$newest_head_verdict_json")
-if [ "${nv_kind:-}" = PASS ] && [ "$size_m_backend" -eq 1 ] && [[ "$nv_line" == "Review: PASS "* ]]; then
+if [ "$nv_kind" = PASS ] && [ "$size_m_backend" -eq 1 ] && [ "$qa_verdict_pass" -eq 0 ]; then
   nv_model=$(sed -n 's/.* model=\([^ ]*\).*/\1/p' <<<"$nv_line")
   if ! review_strong_cross_family "$nv_model" "$pr_body"; then
     echo "size:M backend: the PASS at this head (model=${nv_model:-none}) is not a Strong cross-family review; reviewing again" >&2
     nv_kind=
   fi
 fi
-case "${nv_kind:-}" in
-  FAIL | PASS)
-    echo "head already reviewed" >&1
-    exit 0
-    ;;
-esac
+if [ -n "$nv_kind" ] || [ "$qa_verdict_pass" -eq 1 ]; then
+  echo "head already reviewed"
+  exit 0
+fi
+# Nothing settles the head, so any FAIL at it, edited or minimized ones included, keeps a docs only PR off the
+# model=none PASS below.
+verdict_fail_at_head=$(jq -r --arg h "$head" "$fail_class_def"'if any(.[]; is_fail
+    and (.body | split("\n")[0] | ascii_downcase | contains("head=" + ($h | ascii_downcase)))) then 1 else 0 end' <<<"$all_comments_json")
 
 # #2559: Redesign due stops every later review on this PR, before anything is posted. There is no bypass.
 prior_fail_count=$(jq "$fail_class_def"'[.[] | select(is_fail)] | length' <<<"$all_comments_json")
@@ -781,7 +801,7 @@ fi
 # counts only ones posted since.
 head_reviews_before=$(jq -r --arg h "$head" '
   [.[] | (.body // "" | split("\n")[0])
-    | select(test("^(Review|Verdict): ") and (ascii_downcase | contains("head=" + ($h | ascii_downcase))))] | length' <<<"$issue_comments_json")
+    | select(test("^Review: ") and (ascii_downcase | contains("head=" + ($h | ascii_downcase))))] | length' <<<"$issue_comments_json")
 
 last_pass_patch_id=
 pass_line_num=0
@@ -837,7 +857,7 @@ if [ "$docs_only" -eq 1 ] && jq -e --arg login "$review_me" --arg h "$head" --ar
     | length > 0' <<<"$comments_raw" >/dev/null; then
   none_at_head=1
 fi
-if [ "$docs_only" -eq 1 ] && [ "$none_at_head" -eq 0 ] && [ -n "$names" ] && ! grep -qE "$skill_md" <<<"$names" && [ "$has_review_strong" -eq 0 ]; then
+if [ "$docs_only" -eq 1 ] && [ "$none_at_head" -eq 0 ] && [ "$verdict_fail_at_head" -eq 0 ] && [ -n "$names" ] && ! grep -qE "$skill_md" <<<"$names" && [ "$has_review_strong" -eq 0 ]; then
   post_review_status success
   review_f=$(mktemp)
   docs_patch=$(git patch-id --verbatim <"$pr_diff_file" | awk 'NF { print $1; exit }')
@@ -1234,11 +1254,11 @@ fi
 
 # #1841: two runs on one head both pass the "head already reviewed" check while neither has posted. The later one
 # drops its result, so one head never carries two cold Reviews (a duplicate FAIL would count toward needs-redesign).
-if gh api --paginate "repos/$repo/issues/$pr/comments" |
+if read_pr_comments |
   jq -e --arg login "$review_me" --arg h "$head" --argjson before "${head_reviews_before:-0}" "$cold_review_def"'
     [.[] | select(.user.login == $login) | select(.created_at == .updated_at) | select(not_cold | not)
       | (.body // "" | split("\n")[0])
-      | select(test("^(Review|Verdict): ") and (ascii_downcase | contains("head=" + ($h | ascii_downcase))))]
+      | select(test("^Review: ") and (ascii_downcase | contains("head=" + ($h | ascii_downcase))))]
     | length > $before' >/dev/null; then
   echo "head reviewed by another run meanwhile; dropping this result"
   exit 0
