@@ -1,0 +1,1 @@
+* `head-checks.sh` gives `bun test` a 15000 ms per-test timeout in database steps, instead of Bun's own 5000 ms, so a slow network round trip to the test database no longer fails a good test. Set `HEAD_CHECKS_DB_TIMEOUT_MS` to change it; a value that is not a positive whole number stops the run with a clear error (#2897).

@@ -12,6 +12,7 @@
 # for a script that calls createdb itself. A line `# app-dir: web` in the checks file names the app sub directory (lockfile, prisma/) the database host installs and regenerates in. A literal createdb/dropdb/psql/pg_dump/pg_restore in the command also counts.
 # Optional preflight (#1745): a "# db-preflight: <command>" line runs once before the first database step. A non-zero exit
 # ends the run as INFRA with "infra: shared database behind main, not this PR", which files "red gate: test-database" (#1746).
+# HEAD_CHECKS_DB_TIMEOUT_MS (default 15000): the per-test timeout `bun test` gets in a database step, instead of Bun's own 5000 (#2897).
 set -euo pipefail
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # Step output is arbitrary bytes. BSD sed aborts with "illegal byte sequence" when the locale cannot read them (#1633).
@@ -155,6 +156,8 @@ else
   slots=2
 fi
 [[ "$slots" =~ ^[1-9][0-9]*$ ]] || usage "HEAD_CHECKS_SLOTS must be a positive number"
+db_timeout_ms=${HEAD_CHECKS_DB_TIMEOUT_MS:-15000}
+[[ "$db_timeout_ms" =~ ^[1-9][0-9]*$ ]] || usage "HEAD_CHECKS_DB_TIMEOUT_MS must be a positive whole number of milliseconds"
 log=$(mktemp); receipt=$(mktemp)
 # Fixed cap on the posted receipt; GitHub rejects a comment body over 65536 characters.
 receipt_cap=${HEAD_CHECKS_RECEIPT_CAP:-20000}
@@ -813,6 +816,11 @@ while IFS= read -r command || [ -n "$command" ]; do
   printf '\nCommand: %s\n' "$expanded" >> "$log"
   output=$(mktemp); started=$SECONDS
   step_env=(LANG="${LANG:-C}" DOTFILES_DIR="${DOTFILES_DIR:-}" HEAD_CHECK_SHA="$sha" HEAD_CHECK_BASE="$base" HEAD_CHECKS_TSC_CACHE_DIR="$tsc_cache_dir")
+  # A database step starts bun inside the project's own script, so the flag travels in BUN_OPTIONS, which every bun below
+  # the step reads. A --timeout the project passes itself still wins.
+  if [[ "$expanded" =~ $db_marker_re || "$expanded" =~ $db_step_re ]]; then
+    step_env+=(BUN_OPTIONS="--timeout=$db_timeout_ms")
+  fi
   browser_env=()
   ! is_browser_step "$command" || browser_env=(PLAYWRIGHT_BASE_URL="http://127.0.0.1:$browser_port" PORT="$browser_port")
   run=(env -i PATH="$step_path" HOME="$HOME" "${step_env[@]}" ${browser_env[@]+"${browser_env[@]}"} "$bash_bin" -euo pipefail -c "$expanded")
