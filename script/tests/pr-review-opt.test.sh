@@ -6,6 +6,7 @@
 #   4. Single gh pr view fetch into pr.json (plus cached gh pr diff reuse and gate_conf cleanup on failure)
 #   5. Sparse changed-file checkout for small safe diffs with full tarball fallback
 #   6. Paginated >30 files JSON, FILES_LIMIT fail-closed, and empty names fail-closed
+#   7. Full tree from a local clone, GitHub as fallback, the scope rule and the review_timing line (#2942)
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -123,6 +124,7 @@ case "$1" in
       printf 'content-of-%s\n' "$path"
     elif [[ "$*" == *"/tarball/"* ]]; then
       echo "$*" >> "$FAKE/tarball-calls"
+      [ -z "${FAKE_TARBALL_FAIL:-}" ] || { echo "HTTP 502" >&2; exit 1; }
       mkdir -p "$FAKE/tar-src/repo-head"
       echo "from-tarball" > "$FAKE/tar-src/repo-head/TARBALL_MARKER"
       tar -czf - -C "$FAKE/tar-src" repo-head
@@ -154,10 +156,13 @@ ls -A head > "$FAKE/seen-head-files" 2>/dev/null || : > "$FAKE/seen-head-files"
 [ -f head/src/lib/new.ts ] && cp head/src/lib/new.ts "$FAKE/seen-new-ts" || true
 [ -f head/AGENTS.md ] && cat head/AGENTS.md > "$FAKE/seen-agents-md" || true
 [ -f head/TARBALL_MARKER ] && echo 1 > "$FAKE/seen-tarball" || true
+rm -rf "$FAKE/seen-tree"
+cp -R head "$FAKE/seen-tree"
 [ -f prior-fails.md ] && cp prior-fails.md "$FAKE/seen-prior-fails" || true
 [ -f incr.patch ] && cp incr.patch "$FAKE/seen-incr" || true
 [ -f pr.json ] && cp pr.json "$FAKE/seen-pr-json" || true
-printf 'Review: PASS\nok\n'
+answer=${FAKE_ANSWER:-'Review: PASS\nok\n'}
+printf '%b' "$answer"
 EOF
 chmod +x "$tmp/bin/claude"
 
@@ -215,6 +220,7 @@ jq '.pauses = [{"provider":"claude","until":"2099-01-01","reason":"test pause"}]
   > "$real/config-claude-paused.json"
 
 reset_fake() {
+  rm -rf "$tmp/seen-tree"
   rm -f "$tmp/calls" "$tmp/pr-view-calls" "$tmp/pr-diff-calls" "$tmp/content-calls" "$tmp/tarball-calls" \
     "$tmp/status-calls" "$tmp/posted" "$tmp/gate-log" "$tmp/agent-argv" "$tmp/agent-args" "$tmp/agent-kind" \
     "$tmp/agy-models" "$tmp/seen-prompt" "$tmp/seen-head-files" "$tmp/seen-agents-md" "$tmp/seen-tarball" \
@@ -253,6 +259,8 @@ run_real_gate() {
     python3 "$real/script/usage-gate.py" "$@"
 }
 
+# The sections run side by side, each on its own copy of the fakes.
+part_pick() {
 # 1. Cross-family direct pick via usage-gate.py (#2750, #2790):
 #    - With direct Claude paused and no grok CLI on PATH, reviewer_strong --avoid-family gemini falls back to antigravity:claude-opus-5-5-high.
 picked_json=$(run_real_gate "$real/config-claude-paused.json" pick --role reviewer_strong --avoid-family gemini --json || true)
@@ -350,6 +358,9 @@ LC_ALL=C grep -q $'\r' "$tmp/gate-log" && fail "1d: gate-log must not contain tr
 grep -qE "^Review: PASS head=$sha model=claude-opus-5-5-high( |\$)" "$tmp/posted" || fail "1d: CRLF Gemini body must pick claude-opus-5-5-high, got: $(cat "$tmp/posted")"
 ok "1d: CRLF Builder line infers gemini builder and picks Strong cross-family model cleanly"
 
+}
+
+part_tier() {
 # 2. Tier-by-risk model selection.
 # 2a. size:S non-protected (<100 changed lines) -> reviewer_light.
 reset_fake
@@ -389,6 +400,9 @@ FAKE_LABELS_JSON='[{"name":"size:S"}]' run_pr_review
 grep -q -- '--role reviewer ' "$tmp/gate-log" || fail "2e: size:S with 105 changed lines must use reviewer, got: $(cat "$tmp/gate-log")"
 ok "2e: size:S with >=100 changed lines stays on standard reviewer"
 
+}
+
+part_guarded() {
 # 2f. size:S touching money/auth/schema/hook/gate/protected paths -> reviewer_strong (never reviewer_light).
 for p in src/payments/charge.ts src/auth/login.ts prisma/schema.prisma .claude/hooks/pre.sh script/usage-gate.py script/head-checks.sh .github/workflows/ci.yml; do
   reset_fake
@@ -399,6 +413,9 @@ for p in src/payments/charge.ts src/auth/login.ts prisma/schema.prisma .claude/h
 done
 ok "2f: money/auth/schema/hook/gate/protected paths stay on reviewer_strong"
 
+}
+
+part_labels() {
 # 2g. size:M / size:L / review-strong never pick reviewer_light.
 for lbl in '[{"name":"size:M"}]' '[{"name":"size:L"}]' '[{"name":"review-strong"}]'; do
   reset_fake
@@ -408,8 +425,11 @@ for lbl in '[{"name":"size:M"}]' '[{"name":"size:L"}]' '[{"name":"review-strong"
 done
 ok "2g: size:M, size:L, and review-strong never pick reviewer_light"
 
+}
+
 # 2h. Blocker 1 regression: non-size:S (size:M and unlabeled) protected paths -> reviewer_strong + full tarball (never sparse).
-for lbl in '[]' '[{"name":"size:M"}]'; do
+protected_paths() { # <labels JSON>
+  local lbl=$1 p
   for p in src/auth/login.ts prisma/schema.prisma prisma/migrations/001.sql .claude/settings.json AGENTS.md script/pr-body-gate.py; do
     reset_fake
     printf '%s\n' "$p" > "$tmp/files"
@@ -421,9 +441,12 @@ for lbl in '[]' '[{"name":"size:M"}]'; do
     [ ! -e "$tmp/content-calls" ] || fail "2h: labels=$lbl path=$p must never use sparse checkout"
     grep -q 'head/ is a sparse checkout' "$tmp/seen-prompt" && fail "2h: labels=$lbl path=$p must not include sparse prompt note"
   done
-done
-ok "2h: size:M and unlabeled protected paths route to reviewer_strong with full tarball"
+  ok "2h: protected paths with labels=$lbl route to reviewer_strong with full tarball"
+}
+part_unlabeled() { protected_paths '[]'; }
+part_size_m() { protected_paths '[{"name":"size:M"}]'; }
 
+part_pages() {
 # 2i. Blocker 3 regression: paginated >30 files JSON (concatenated pages) parses all pages -> tier 0 -> reviewer_light.
 reset_fake
 python3 - <<PY > "$tmp/files-json"
@@ -466,6 +489,9 @@ grep -q -- '--role reviewer_light' "$tmp/gate-log" && fail "2k: empty names must
 grep -q -- '--role reviewer ' "$tmp/gate-log" || fail "2k: empty names must fail closed to standard reviewer, got: $(cat "$tmp/gate-log")"
 ok "2k: empty names fail closed to reviewer instead of reviewer_light"
 
+}
+
+part_rounds() {
 # 3. Incremental re-review on Round 2+ when incr.patch has <50 changed lines and <=32 KB.
 reset_fake
 jq -nc --arg h "$h_prev" '[{user:{login:"reviewer"},created_at:"2026-12-20T00:00:00Z",updated_at:"2026-12-20T00:00:00Z",body:("Review: FAIL head=" + $h + " model=sonnet\nClass: mechanical agent=claude\nnull deref when input is empty")}]' > "$tmp/issue-comments.json"
@@ -546,6 +572,9 @@ leftovers=$(find "$leak_tmp" -mindepth 1 | wc -l | tr -d ' ')
 [ "$leftovers" = "0" ] || fail "4e: expected cleanup_all to remove gate_conf and pr_meta_dir, found: $(find "$leak_tmp" -mindepth 1)"
 ok "4e: cleanup_all removes gate_conf when gh pr diff fails"
 
+}
+
+part_sparse() {
 # 5. Fast sparse/changed-file checkout for small diffs with full tarball fallback.
 # 5a. Small non-Strong diff uses contents API and skips tarball.
 reset_fake
@@ -597,6 +626,9 @@ run_pr_review
 [ -s "$tmp/tarball-calls" ] || fail "5e: >5 changed files must use full tarball"
 ok "5e: >5 changed files uses full tarball"
 
+}
+
+part_full() {
 # 5f. PR_REVIEW_FULL_CHECKOUT=1 forces full tarball.
 reset_fake
 printf 'src/lib/calc.ts\n' > "$tmp/files"
@@ -657,4 +689,247 @@ run_pr_review
 grep -q 'contents/src/lib/a%23b.ts?ref=' "$tmp/content-calls" || fail "5j: expected URL-encoded # (%23) in contents API call, got: $(cat "$tmp/content-calls")"
 ok "5j: sparse contents API URL-encodes special path characters"
 
+}
+
+# 7. #2942: the full tree comes from a local clone. $up is the GitHub side, $clone a checkout that lacks the PR head.
+clone_setup() {
+export GIT_CONFIG_GLOBAL=/dev/null GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
+up="$tmp/up/fake/o.git"
+seed="$tmp/seed"
+home="$tmp/home"
+clone="$home/projects/o"
+mkdir -p "$home/projects" "$tmp/up/fake" "$tmp/plain"
+git init -q -b main "$seed"
+printf 'rules\n' > "$seed/AGENTS.md"
+printf 'untouched\n' > "$seed/other.ts"
+git -C "$seed" add -A
+git -C "$seed" commit -qm base
+git clone -q --bare "$seed" "$up"
+git clone -q "$up" "$clone"
+mkdir -p "$seed/src/lib"
+printf 'export const x = 1;\n' > "$seed/src/lib/calc.ts"
+printf '#!/bin/sh\n' > "$seed/run.sh"
+chmod +x "$seed/run.sh"
+ln -s other.ts "$seed/link.ts"
+git -C "$seed" add -A
+git -C "$seed" commit -qm head
+git -C "$seed" push -q "$up" HEAD:refs/heads/feat-x
+pr_sha=$(git -C "$seed" rev-parse HEAD)
+# Local state a review must not touch: another branch, a staged file, an edited file, an untracked file, FETCH_HEAD.
+git -C "$clone" fetch -q origin main
+git -C "$clone" switch -qc mine
+echo staged > "$clone/staged.ts"
+git -C "$clone" add staged.ts
+echo edited >> "$clone/other.ts"
+echo untracked > "$clone/untracked.ts"
+
+}
+
+small_json='[{"filename":"src/lib/calc.ts","additions":1,"deletions":0}]'
+big_pr() { # 10 files, 645 changed lines
+  reset_fake
+  seq 1 10 | sed 's/.*/src\/lib\/f&.ts/' > "$tmp/files"
+  jq -Rnc '[inputs | {filename: ., additions: (if . == "src/lib/f1.ts" then 195 else 50 end), deletions: 0}]' "$tmp/files" > "$tmp/files-json"
+  sed 's/.*/diff --git a\/& b\/&/' "$tmp/files" > "$tmp/diff-patch"
+}
+clone_state() { # every byte a checkout, fetch or index write would change
+  (
+    cd "$1"
+    cat .git/HEAD .git/FETCH_HEAD
+    git for-each-ref
+    cksum .git/index
+    find . -path ./.git -prune -o -type f -exec cksum {} + | sort
+  )
+}
+review_in() { # <cwd> [VAR=value ...]: a review of $pr_sha started in <cwd>
+  local cwd=$1
+  shift
+  (cd "$cwd" && sha=$pr_sha && run_pr_review HOME="$home" FLEET_WATCH_CONFIG="$tmp/fleet.json" "$@")
+}
+timing_line() { # <case> <text the one timing line holds>
+  [ "$(grep -c review_timing "$tmp/run-err")" -eq 1 ] || fail "$1: exactly one timing line, got: $(cat "$tmp/run-err")"
+  grep -Eq '^review_timing pr=[0-9]+ head=[0-9a-f]{8} checkout=(small|full) source=(clone|api|tarball) files=[0-9]+ lines=[0-9]+ fetch_s=[0-9]+ pick_s=[0-9]+ invoke_s=[0-9]+ total_s=[0-9]+ attempts=[0-9]+ timeouts=[0-9]+ agent=[^ ]+ model=[^ ]+ result=(pass|fail|timeout|no_reviewer|error)$' "$tmp/run-err" \
+    || fail "$1: timing line shape, got: $(grep review_timing "$tmp/run-err")"
+  grep review_timing "$tmp/run-err" | grep -Fq -- "$2" || fail "$1: timing line has $2, got: $(grep review_timing "$tmp/run-err")"
+}
+from_clone() { # <case>: the reviewer saw exactly the head commit, with no GitHub download
+  [ ! -e "$tmp/tarball-calls" ] || fail "$1: no tarball download, got: $(cat "$tmp/run-err")"
+  diff -r --exclude=.git "$seed" "$tmp/seen-tree" >/dev/null || fail "$1: the reviewed tree equals the head commit"
+  [ -x "$tmp/seen-tree/run.sh" ] && [ -L "$tmp/seen-tree/link.ts" ] || fail "$1: modes and links are kept"
+  timing_line "$1" "checkout=full source=clone"
+}
+from_github() { # <case>
+  [ -s "$tmp/tarball-calls" ] && [ -e "$tmp/seen-tarball" ] || fail "$1: the review uses the GitHub tarball"
+  [ ! -e "$tmp/seen-tree/other.ts" ] || fail "$1: nothing from the clone is reviewed"
+  grep -q 'no usable local clone of fake/o; downloading the full tree from GitHub' "$tmp/run-err" || fail "$1: the fallback is said on stderr"
+  timing_line "$1" "checkout=full source=tarball"
+}
+
+part_clone() {
+clone_setup
+# 7a. ~/projects/<name>: the missing head is fetched, and the clone's own state stays the same.
+big_pr
+before=$(clone_state "$clone")
+review_in "$tmp/plain"
+from_clone 7a
+timing_line 7a "files=10 lines=645"
+timing_line 7a "attempts=1 timeouts=0 agent=claude model=sonnet result=pass"
+[ "$(clone_state "$clone")" = "$before" ] || fail "7a: the clone's branch, HEAD, index, files and FETCH_HEAD stay the same"
+ok "7a: a 645 line PR gets the head tree from ~/projects and leaves the clone alone"
+
+# 7b. The clone the script runs in, then issue_scan.repo_roots, then the top level repo_roots.
+mv "$clone" "$tmp/elsewhere"
+big_pr
+review_in "$tmp/elsewhere"
+from_clone "7b current repo"
+jq -nc --arg p "$tmp/elsewhere" '{issue_scan: {repo_roots: {"fake/o": $p}}}' > "$tmp/fleet.json"
+big_pr
+review_in "$tmp/plain"
+from_clone "7b issue_scan.repo_roots"
+jq -nc --arg p "$tmp/elsewhere" '{repo_roots: ["/nonexistent", $p]}' > "$tmp/fleet.json"
+big_pr
+review_in "$tmp/plain"
+from_clone "7b repo_roots"
+rm -f "$tmp/fleet.json"
+ok "7b: the current repo and the fleet config roots are used"
+
+}
+
+part_github() {
+clone_setup
+# 7c. GitHub is the source with no clone, a wrong origin, a failed fetch, a shallow clone or an id that is not the commit.
+mv "$clone" "$tmp/elsewhere"
+big_pr
+review_in "$tmp/plain"
+from_github "7c no clone"
+mv "$tmp/elsewhere" "$clone"
+git -C "$clone" remote set-url origin https://github.com/fake/other.git
+big_pr
+review_in "$tmp/plain"
+from_github "7c wrong origin"
+mv "$clone" "$tmp/kept"
+git clone -q --no-local --single-branch "$up" "$clone"
+git -C "$clone" remote set-url origin "$tmp/gone/fake/o.git"
+big_pr
+review_in "$tmp/plain"
+from_github "7c failed fetch"
+grep -q "could not fetch $pr_sha into the clone" "$tmp/run-err" || fail "7c: a failed fetch is said on stderr"
+rm -rf "$clone"
+git clone -q --depth 1 --single-branch "file://$up" "$clone"
+big_pr
+review_in "$tmp/plain"
+from_github "7c shallow clone"
+rm -rf "$clone"
+mv "$tmp/kept" "$clone"
+git -C "$clone" remote set-url origin "$up"
+git -C "$clone" fetch -q origin feat-x
+git -C "$clone" tag -a -m t v1 "$pr_sha"
+tag_sha=$(git -C "$clone" rev-parse v1)
+big_pr
+(pr_sha=$tag_sha; review_in "$tmp/plain")
+from_github "7c not the head commit"
+grep -q "does not hold the reviewed head $tag_sha" "$tmp/run-err" || fail "7c: an id that is not the commit is said on stderr"
+ok "7c: GitHub is the fallback, and only the reviewed head is ever exported"
+
+}
+
+part_need_full() {
+clone_setup
+# 7d. Strong, dual, protected and unknown size PRs, and PR_REVIEW_FULL_CHECKOUT=1, get the full tree from the clone too.
+reset_fake
+echo "$small_json" > "$tmp/files-json"
+review_in "$tmp/plain" 'FAKE_LABELS_JSON=[{"name":"review-strong"}]'
+from_clone "7d strong"
+reset_fake
+printf 'src/lib/payment/pay.ts\n' > "$tmp/files"
+printf '[{"filename":"src/lib/payment/pay.ts","additions":1,"deletions":0}]\n' > "$tmp/files-json"
+review_in "$tmp/plain"
+from_clone "7d dual"
+timing_line "7d dual" "attempts=2"
+reset_fake
+printf 'prisma/schema.prisma\n' > "$tmp/files"
+printf '[{"filename":"prisma/schema.prisma","additions":1,"deletions":0}]\n' > "$tmp/files-json"
+review_in "$tmp/plain"
+from_clone "7d protected"
+reset_fake
+printf '[{"filename":"src/lib/calc.ts"}]\n' > "$tmp/files-json"
+: > "$tmp/diff-patch"
+review_in "$tmp/plain"
+from_clone "7d unknown size"
+reset_fake
+echo "$small_json" > "$tmp/files-json"
+review_in "$tmp/plain" PR_REVIEW_FULL_CHECKOUT=1
+from_clone "7d forced"
+ok "7d: every PR that needs the full tree gets it from the clone"
+
+}
+
+part_prompt() {
+clone_setup
+big_pr
+review_in "$tmp/plain"
+# 7e. The scope rule is in a full tree, a small checkout, a fix round and a small fix round prompt.
+scope_rule() {
+  local phrase
+  for phrase in 'start from diff.patch' 'Open another file only to check a named suspicion about a caller, a callee or a rule' \
+    'Do not read the tree file by file'; do
+    grep -Fq "$phrase" "$tmp/seen-prompt" || fail "7e $1: the prompt says: $phrase"
+  done
+}
+missing_note="A file missing from head/ is not a defect: name it under 'Notes:'"
+scope_rule "full tree"
+! grep -Fq "$missing_note" "$tmp/seen-prompt" || fail "7e: a full tree prompt has no missing file note"
+reset_fake
+echo "$small_json" > "$tmp/files-json"
+review_in "$tmp/plain"
+scope_rule "small checkout"
+grep -Fq "$missing_note" "$tmp/seen-prompt" || fail "7e: a small checkout prompt says a missing file is a note"
+timing_line 7e "checkout=small source=api files=1 lines=1"
+for lines in 1 60; do
+  big_pr
+  jq -nc --arg h "$h_prev" '[{user:{login:"reviewer"},created_at:"2026-12-20T00:00:00Z",updated_at:"2026-12-20T00:00:00Z",body:("Review: FAIL head=" + $h + " model=sonnet\nClass: mechanical agent=claude\ntypo")}]' > "$tmp/issue-comments.json"
+  { printf 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1,%s @@\n' "$lines"; seq 1 "$lines" | sed 's/^/+/'; } > "$tmp/incr-patch"
+  review_in "$tmp/plain"
+  grep -q 'Fix round. prior-fails.md' "$tmp/seen-prompt" || fail "7e: a fix round of $lines lines is a fix round"
+  scope_rule "fix round of $lines lines"
+done
+ok "7e: every prompt has the scope rule"
+
+# 7f. One timing line on a FAIL, a malformed answer and a failed fetch, with no answer or prompt text in it.
+big_pr
+review_in "$tmp/plain" 'FAKE_ANSWER=Review: FAIL\nleaked-answer-text\nClass: mechanical\n'
+timing_line "7f fail" "result=fail"
+! grep review_timing "$tmp/run-err" | grep -q leaked || fail "7f: the timing line has no answer text"
+big_pr
+if review_in "$tmp/plain" 'FAKE_ANSWER=no verdict\n'; then fail "7f: a malformed answer exits non-zero"; fi
+timing_line "7f malformed" "attempts=2 timeouts=0 agent=claude model=sonnet result=error"
+big_pr
+rm -rf "$clone"
+if review_in "$tmp/plain" FAKE_TARBALL_FAIL=1; then fail "7f: a failed download exits non-zero"; fi
+timing_line "7f failed fetch" "attempts=0 timeouts=0 agent=none model=none result=error"
+[ ! -e "$tmp/posted" ] && [ ! -e "$tmp/agent-kind" ] || fail "7f: a failed download reviews and posts nothing"
+ok "7f: a run that reached the fetch prints one timing line"
+}
+
+parts="pick tier guarded labels unlabeled size_m pages rounds sparse full clone github need_full prompt"
+base=$tmp
+pids=()
+for part in $parts; do
+  mkdir "$base/$part"
+  cp -R "$base/bin" "$base/nops" "$base/real" "$base/$part/"
+  # set -e stays on in here, so do not call the part from an if, && or ||. The last line proves it ran to the end.
+  ( tmp=$base/$part; real=$tmp/real; "part_$part"; echo "part $part done" ) >"$base/$part.log" 2>&1 &
+  pids+=($!)
+done
+failed=0 i=0
+for part in $parts; do
+  rc=0; wait "${pids[$i]}" || rc=$?
+  i=$((i + 1))
+  if [ "$rc" -ne 0 ] || [ "$(tail -n 1 "$base/$part.log")" != "part $part done" ]; then
+    failed=1; echo "FAILED part $part (exit $rc)"
+  fi
+  cat "$base/$part.log"
+  pass=$((pass + $(grep -c '^ok ' "$base/$part.log" || true)))
+done
+[ "$failed" -eq 0 ] || exit 1
 echo "pr-review-opt tests passed ($pass checks)"

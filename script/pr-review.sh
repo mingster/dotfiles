@@ -322,7 +322,7 @@ print("claude")
 PY
 }
 
-# #2750: sparse changed-file checkout for small safe diffs; falls back to full tarball on any unsafe path,
+# #2750: sparse changed-file checkout for small safe diffs; falls back to the full tree on any unsafe path,
 # non-404 API error, large/cross-file/Strong diff, or PR_REVIEW_FULL_CHECKOUT=1.
 review_fetch_head_sparse() { # <repo> <head> <dest_dir> <names>
   local repo=$1 head=$2 dest_dir=$3 names=$4 p dest err encoded
@@ -331,7 +331,7 @@ review_fetch_head_sparse() { # <repo> <head> <dest_dir> <names>
     [ -z "$p" ] && continue
     case "$p" in
       /* | *..*)
-        echo "pr-review: unsafe path '$p' for sparse checkout; falling back to full tarball" >&2
+        echo "pr-review: unsafe path '$p' for sparse checkout; falling back to the full tree" >&2
         return 1
         ;;
     esac
@@ -347,14 +347,87 @@ review_fetch_head_sparse() { # <repo> <head> <dest_dir> <names>
       if grep -q 'HTTP 404' <<<"$err"; then
         continue
       fi
-      echo "pr-review: sparse fetch failed for $p ($(head -n 1 <<<"$err")); falling back to full tarball" >&2
+      echo "pr-review: sparse fetch failed for $p ($(head -n 1 <<<"$err")); falling back to the full tree" >&2
       return 1
     fi
   done
   return 0
 }
 
+# #2942: checkouts that may hold <repo>, one path per line: the repo this script runs in, the fleet config's
+# issue_scan.repo_roots (fleet-watch.py fills it from the top level repo_roots, so both are read), ~/projects/<name>.
+review_clone_candidates() { # <repo>
+  git rev-parse --show-toplevel 2>/dev/null || true
+  python3 - "${FLEET_WATCH_CONFIG:-$HOME/.config/fleet-watch/config.json}" <<'PY' || true
+import json, os, sys
+try:
+    with open(os.path.expanduser(sys.argv[1]), encoding="utf-8") as fh:
+        config = json.load(fh)
+except (OSError, ValueError):
+    raise SystemExit(0)
+
+def paths(value):
+    if isinstance(value, str) and value.strip():
+        yield os.path.expanduser(value.strip())
+    elif isinstance(value, (list, dict)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from paths(item)
+
+if isinstance(config, dict):
+    scan = config.get("issue_scan")
+    for roots in (scan.get("repo_roots") if isinstance(scan, dict) else None, config.get("repo_roots")):
+        for path in paths(roots):
+            print(path)
+PY
+  printf '%s\n' "$HOME/projects/${1##*/}"
+}
+
+# #2942: exports the full tree at <head> from a local clone of <repo>. Only the clone's object store may change: no
+# checkout, ref, index, working file or FETCH_HEAD. Returns 1 when no clone can give exactly <head>.
+review_fetch_head_clone() { # <repo> <head> <dest_dir>
+  local dest_dir=$3 repo_lc head_lc clone common origin seen="|"
+  repo_lc=$(tr '[:upper:]' '[:lower:]' <<<"$1")
+  head_lc=$(tr '[:upper:]' '[:lower:]' <<<"$2")
+  while IFS= read -r clone; do
+    [ -n "$clone" ] && [ -d "$clone" ] || continue
+    common=$(git -C "$clone" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || continue
+    case "$seen" in *"|$common|"*) continue ;; esac
+    seen+="$common|"
+    origin=$(git -C "$clone" remote get-url origin 2>/dev/null | tr '[:upper:]' '[:lower:]') || continue
+    origin=${origin%/}
+    origin=${origin%.git}
+    [[ "$origin" == *[:/]"$repo_lc" ]] || continue
+    if ! git -C "$clone" cat-file -e "$head_lc^{commit}" 2>/dev/null; then
+      # A shallow clone would pull the branch's whole history or move its shallow boundary.
+      if [ "$(git -C "$clone" rev-parse --is-shallow-repository 2>/dev/null)" != false ]; then
+        echo "pr-review: the clone $clone is shallow and lacks $head_lc" >&2
+        continue
+      fi
+      if ! GIT_TERMINAL_PROMPT=0 git -C "$clone" fetch --quiet --no-tags --no-write-fetch-head --no-auto-maintenance \
+        --no-recurse-submodules origin "$head_lc" </dev/null >&2; then
+        echo "pr-review: could not fetch $head_lc into the clone $clone" >&2
+        continue
+      fi
+    fi
+    if [ "$(git -C "$clone" rev-parse --verify --quiet "$head_lc^{commit}" 2>/dev/null)" != "$head_lc" ]; then
+      echo "pr-review: the clone $clone does not hold the reviewed head $head_lc" >&2
+      continue
+    fi
+    # Same bytes as the GitHub tarball: no replace refs, no user line ending or attribute settings, LFS pointers kept.
+    if GIT_NO_REPLACE_OBJECTS=1 GIT_LFS_SKIP_SMUDGE=1 git -C "$clone" -c core.autocrlf=false -c core.eol=lf \
+      -c core.attributesFile=/dev/null archive --format=tar "$head_lc" | tar -xf - -C "$dest_dir"; then
+      echo "pr-review: full tree exported from the clone $clone" >&2
+      return 0
+    fi
+    echo "pr-review: could not export $head_lc from the clone $clone" >&2
+    rm -rf "$dest_dir"
+    mkdir -p "$dest_dir"
+  done <<<"$(review_clone_candidates "$1")"
+  return 1
+}
+
 HEAD_IS_SPARSE=0
+HEAD_SOURCE=tarball # clone, api or tarball, for the review_timing line
 review_fetch_head() { # <repo> <head> <dest_dir> <names> <use_sparse>
   local repo=$1 head=$2 dest_dir=$3 names=$4 use_sparse=${5:-0}
   HEAD_IS_SPARSE=0
@@ -363,12 +436,18 @@ review_fetch_head() { # <repo> <head> <dest_dir> <names> <use_sparse>
   if [ "$use_sparse" -eq 1 ] && [ "${PR_REVIEW_FULL_CHECKOUT:-0}" != "1" ]; then
     if review_fetch_head_sparse "$repo" "$head" "$dest_dir" "$names"; then
       HEAD_IS_SPARSE=1
+      HEAD_SOURCE=api
       echo "pr-review: sparse checkout complete" >&2
       return 0
     fi
     rm -rf "$dest_dir"
     mkdir -p "$dest_dir"
   fi
+  if review_fetch_head_clone "$repo" "$head" "$dest_dir"; then
+    HEAD_SOURCE=clone
+    return 0
+  fi
+  echo "pr-review: no usable local clone of $repo; downloading the full tree from GitHub" >&2
   gh api "repos/$repo/tarball/$head" | tar -xz --strip-components=1 -C "$dest_dir"
 }
 
@@ -464,8 +543,34 @@ review_run_invoke() {
   esac
 }
 
+now_s() { date +%s; }
+
+# #2942: one line per run that reached the fetch, printed by the EXIT trap so a failed run has it too. Numbers and
+# names only, never prompt, diff or answer text. lines is 0 when GitHub gave no usable count.
+timing_started=0
+timing_result=error
+fetch_s=0
+pick_s=0
+invoke_s=0
+attempts=0
+timeouts=0
+print_review_timing() { # <exit code>
+  local checkout=full agent=${review_agent:-none} used_model=${review_model:-none}
+  [ "$timing_started" -eq 1 ] || return 0
+  [ "$HEAD_IS_SPARSE" -eq 0 ] || checkout=small
+  case "$timing_result" in
+    pass | fail)
+      agent=$answer_agent
+      used_model=$answer_model
+      [ "$1" -eq 0 ] || timing_result=error # a verdict that was not posted
+      ;;
+  esac
+  echo "review_timing pr=$pr head=${head:0:8} checkout=$checkout source=$HEAD_SOURCE files=$file_count lines=$diff_lines fetch_s=$fetch_s pick_s=$pick_s invoke_s=$invoke_s total_s=$(($(now_s) - run_started)) attempts=$attempts timeouts=$timeouts agent=$agent model=$used_model result=$timing_result" >&2
+}
+
 print_usage() { sed -n '/^# Usage:/,/^[^#]/{/^#/s/^# \{0,1\}//p;}' "${BASH_SOURCE[0]}"; }
 case "${1:-}" in -h|--help) print_usage; exit 0 ;; esac
+run_started=$(now_s)
 pr=${1:-}
 head=${2:-}
 [[ -z "$pr" || "$pr" =~ ^[0-9]+$ ]] || { print_usage >&2; exit 2; }
@@ -537,6 +642,8 @@ gate_conf=""
 work=""
 review_f=""
 cleanup_all() {
+  local rc=$?
+  print_review_timing "$rc" || true
   rm -rf "$pr_meta_dir" ${gate_conf:+"$gate_conf"} ${work:+"$work"} ${review_f:+"$review_f"}
 }
 trap cleanup_all EXIT
@@ -946,7 +1053,7 @@ REVIEW_MODEL_HAS_PROTECTED=$has_protected
 REVIEW_MODEL_IS_LIGHT=$is_light_tier
 review_role_pick
 
-# #2750: use fast sparse changed-file checkout for small safe diffs; fall back to full tarball on Strong, dual,
+# #2750: use fast sparse changed-file checkout for small safe diffs; use the full tree on Strong, dual,
 # protected, visual baseline, design token or large diffs.
 use_sparse=0
 if [ "$REVIEW_ROLE" != reviewer_strong ] && [ "${REVIEW_MODEL_DUAL:-0}" -eq 0 ] \
@@ -958,7 +1065,19 @@ if [ "$REVIEW_ROLE" != reviewer_strong ] && [ "${REVIEW_MODEL_DUAL:-0}" -eq 0 ] 
     use_sparse=1
   fi
 fi
-review_fetch_head "$repo" "$head" "$work/head" "$names" "$use_sparse"
+# Built before the fetch, so a missing prompt file costs no download.
+REVIEW_PROMPT_PR="$pr"
+review_prompt_build
+
+timing_started=1
+phase_started=$(now_s)
+fetch_rc=0
+review_fetch_head "$repo" "$head" "$work/head" "$names" "$use_sparse" || fetch_rc=$?
+fetch_s=$(($(now_s) - phase_started))
+if [ "$fetch_rc" -ne 0 ]; then
+  echo "pr-review: could not fetch the tree of $repo at $head" >&2
+  exit "$fetch_rc"
+fi
 
 author_family=$(review_author_family "$repo" "$pr" "$pr_meta_json")
 gate=${REVIEW_USAGE_GATE:-$HOME/dotfiles/script/usage-gate.py}
@@ -1000,6 +1119,7 @@ pick_reviewer() {
   fi
   if [ -z "$pick" ]; then
     [ "${pick_soft:-0}" -eq 0 ] || return 1
+    timing_result=no_reviewer
     echo "cross-family reviewer unavailable; no cold review" >&2
     exit 1
   fi
@@ -1010,6 +1130,7 @@ pick_reviewer() {
     echo "size:M backend: reviewer $review_agent/$review_model is not a Strong reviewer of another family than the builder; the PR keeps its qa verifier" >&2
   fi
 }
+phase_started=$(now_s)
 pick_reviewer
 # #2559: a fix round prefers the reviewer of the newest earlier Review FAIL. The gate still decides: the walk only
 # marks other pairs --failed, at most 4 pick calls, and keeps the first pick when the gate never returns it.
@@ -1028,14 +1149,13 @@ if [ -n "$prefer_pair" ] && [ "$review_agent:$review_model" != "$prefer_pair" ];
     echo "fix round: same reviewer $prefer_pair as the earlier FAIL" >&2
   fi
 fi
+pick_s=$(($(now_s) - phase_started))
 
-REVIEW_PROMPT_PR="$pr"
-review_prompt_build
 prompt=$REVIEW_PROMPT
 if [ "${HEAD_IS_SPARSE:-0}" -eq 1 ]; then
   prompt+="
 
-Note: head/ is a sparse checkout of changed files only (not the full repo tree). It holds only the files changed in this PR plus AGENTS.md and CLAUDE.md (deleted files are omitted). Read diff.patch for context and do not treat missing untouched files as missing at head."
+Note: head/ is a sparse checkout of changed files only (not the full repo tree). It holds only the files changed in this PR plus AGENTS.md and CLAUDE.md (deleted files are omitted). Read diff.patch for context and do not treat missing untouched files as missing at head. A file missing from head/ is not a defect: name it under 'Notes:'."
 fi
 if [ "$fix_round" -eq 1 ]; then
   if [ -f "$work/incr.patch" ]; then
@@ -1076,7 +1196,18 @@ In order: (a) For each earlier finding write one line 'Fixed: <finding>' or 'Sti
   fi
 fi
 
-# #2450: one reviewer call gets PR_REVIEW_WALL_TIMEOUT_SEC (default 480). On timeout the CLI and every process it
+# #2942: seconds for one reviewer call: PR_REVIEW_WALL_TIMEOUT_SEC when given, else 300 on the small checkout and 480 on
+# the full tree. Every attempt of one cold review (fallbacks and the malformed answer retry) shares REVIEW_BUDGET_SEC, and
+# a later attempt needs REVIEW_MIN_LEFT_SEC. Each side of a dual review has its own budget.
+REVIEW_BUDGET_SEC=900
+REVIEW_MIN_LEFT_SEC=120
+call_limit=${PR_REVIEW_WALL_TIMEOUT_SEC:-}
+if [ -z "$call_limit" ]; then
+  call_limit=480
+  [ "$HEAD_IS_SPARSE" -eq 0 ] || call_limit=300
+fi
+
+# #2450: one reviewer call gets REVIEW_RUN_LIMIT seconds. On timeout the CLI and every process it
 # started are killed (children first), then 124 is returned. No GNU timeout needed.
 kill_tree() { # $1 pid, $2 signal
   local child
@@ -1085,12 +1216,13 @@ kill_tree() { # $1 pid, $2 signal
 }
 
 run_reviewer_walled() {
-  local limit=${PR_REVIEW_WALL_TIMEOUT_SEC:-480} outf pid ticks=0 rc=0
+  local limit=$REVIEW_RUN_LIMIT outf pid started rc=0
   outf=$(mktemp)
   review_run_invoke >"$outf" &
   pid=$!
+  started=$(now_s)
   while kill -0 "$pid" 2>/dev/null; do
-    if [ "$ticks" -ge $((limit * 5)) ]; then
+    if [ $(($(now_s) - started)) -ge "$limit" ]; then
       kill_tree "$pid" TERM
       sleep 1
       kill_tree "$pid" KILL
@@ -1100,7 +1232,6 @@ run_reviewer_walled() {
       return 124
     fi
     sleep 0.2
-    ticks=$((ticks + 1))
   done
   wait "$pid" || rc=$?
   cat "$outf"
@@ -1117,24 +1248,48 @@ run_cold_review() {
   run_reviewer_walled
 }
 
+# #2942: true for the first attempt of this cold review, and for a later one with enough of the shared time left.
+budget_allows_attempt() {
+  local left=$((REVIEW_BUDGET_SEC - ($(now_s) - review_started)))
+  [ "$side_attempts" -gt 0 ] && [ "$left" -lt "$REVIEW_MIN_LEFT_SEC" ] || return 0
+  timing_result=timeout
+  echo "$left s left of the ${REVIEW_BUDGET_SEC}s for this review, under the $REVIEW_MIN_LEFT_SEC s a new attempt needs; no cold review" >&2
+  return 1
+}
+
 # #2534: a reviewer call that fails (a refusal, an exhausted pool the gate blocked, exit 75) or hits the wall timeout
 # (124) adds its pair to --failed, and the gate picks the next candidate. No candidate left, or the gate naming a pair
 # that already failed, ends the review non-zero.
 cold_review() {
-  local rc
+  local rc left
   while :; do
+    budget_allows_attempt || return 1
+    left=$((REVIEW_BUDGET_SEC - ($(now_s) - review_started)))
+    REVIEW_RUN_LIMIT=$((call_limit < left ? call_limit : left))
+    side_attempts=$((side_attempts + 1))
+    attempts=$((attempts + 1))
     rc=0
+    phase_started=$(now_s)
     answer=$(run_cold_review) || rc=$?
+    invoke_s=$((invoke_s + $(now_s) - phase_started))
     [ "$rc" -ne 0 ] || return 0
     review_failed+=(--failed "$review_agent:$review_model")
+    timing_result=no_reviewer
     if [ "$rc" -eq 124 ]; then
+      timeouts=$((timeouts + 1))
+      timing_result=timeout
       echo "reviewer $review_agent $review_model timed out; falling back to the next reviewer" >&2
     elif [ "$rc" -eq 75 ]; then
       echo "reviewer pool exhausted ($review_agent $review_model); re-picking once without it" >&2
     else
       echo "reviewer $review_agent $review_model failed (exit $rc); falling back to the next reviewer" >&2
     fi
-    pick_soft=1 pick_reviewer || {
+    budget_allows_attempt || return 1
+    phase_started=$(now_s)
+    rc=0
+    pick_soft=1 pick_reviewer || rc=$?
+    pick_s=$((pick_s + $(now_s) - phase_started))
+    [ "$rc" -eq 0 ] || {
       echo "no other reviewer to fall back to; no cold review" >&2
       return 1
     }
@@ -1179,6 +1334,8 @@ worse_class() {
 # still lists a 'Still broken:' line is malformed too.
 reviewed() {
   local try
+  review_started=$(now_s)
+  side_attempts=0
   for try in 1 2; do
     cold_review || exit $?
     answer=$(plain_verdict <<<"$answer")
@@ -1187,6 +1344,7 @@ reviewed() {
         return 0
       fi
     fi
+    timing_result=error
     [ "$try" -eq 2 ] || echo "malformed review answer; retrying once" >&2
   done
   return 1
@@ -1251,6 +1409,9 @@ if [ "${REVIEW_MODEL_DUAL:-0}" -eq 1 ]; then
     answer_agent=$review_agent
   fi
 fi
+
+timing_result=pass
+[ "$verdict" = "Review: PASS" ] || timing_result=fail
 
 # #1841: two runs on one head both pass the "head already reviewed" check while neither has posted. The later one
 # drops its result, so one head never carries two cold Reviews (a duplicate FAIL would count toward needs-redesign).
