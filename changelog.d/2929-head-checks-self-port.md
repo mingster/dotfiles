@@ -1,0 +1,1 @@
+Head checks no longer wait for port 3001 when a project's browser step picks its own port. End the step's line in `.agents/head-checks.conf` with `# self-port`. A port set with `HEAD_CHECKS_BROWSER_PORT` now reaches the step.

@@ -10,6 +10,8 @@
 # Database steps: a .agents/head-checks.conf line that needs Postgres runs on the head_checks_remote host when this
 # host has no reachable local Postgres (pg_isready finds no server; having the client tools is not enough). Mark it with a trailing "# db" (bash reads it as a comment), e.g. `bash bin/head-checks-db.sh # db`,
 # for a script that calls createdb itself. A line `# app-dir: web` in the checks file names the app sub directory (lockfile, prisma/) the database host installs and regenerates in. A literal createdb/dropdb/psql/pg_dump/pg_restore in the command also counts.
+# Browser steps: one at a time per host, on port 3001 or HEAD_CHECKS_BROWSER_PORT (#2881). End the line with "# self-port"
+# ("# self-port # db" for a database step) when the step picks and locks its own free port, and it starts at once (#2929).
 # Optional preflight (#1745): a "# db-preflight: <command>" line runs once before the first database step. A non-zero exit
 # ends the run as INFRA with "infra: shared database behind main, not this PR", which files "red gate: test-database" (#1746).
 # HEAD_CHECKS_DB_TIMEOUT_MS (default 15000): the per-test timeout `bun test` gets in a database step, instead of Bun's own 5000 (#2897).
@@ -741,6 +743,8 @@ is_browser_step() {
     *) return 1 ;;
   esac
 }
+# A step whose line ends in "# self-port" picks and locks its own free port, so it takes no lock and no wait here (#2929).
+self_port_re='[[:space:]]#[[:space:]]*self-port([[:space:]]+#[[:space:]]*db)?[[:space:]]*$'
 browser_port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$browser_port") 2>/dev/null; }
 # browser_lock_acquire: take the host's browser port lock, then wait until nothing listens on the port (a server started
 # outside head-checks holds no lock). Waits up to HEAD_CHECKS_BROWSER_WAIT_SECONDS; returns 1 with the reason in browser_busy.
@@ -822,7 +826,14 @@ while IFS= read -r command || [ -n "$command" ]; do
     step_env+=(BUN_OPTIONS="--timeout=$db_timeout_ms")
   fi
   browser_env=()
-  ! is_browser_step "$command" || browser_env=(PLAYWRIGHT_BASE_URL="http://127.0.0.1:$browser_port" PORT="$browser_port")
+  if is_browser_step "$command"; then
+    # The step's environment is cleared, so pass the caller's own choice on: 3001 set by hand differs from the default.
+    [ -z "${HEAD_CHECKS_BROWSER_PORT:-}" ] || browser_env=(HEAD_CHECKS_BROWSER_PORT="$HEAD_CHECKS_BROWSER_PORT")
+    # Without a caller's port, a self-port step gets none: this run did not reserve 3001 for it.
+    if [ -n "${HEAD_CHECKS_BROWSER_PORT:-}" ] || ! [[ "$command" =~ $self_port_re ]]; then
+      browser_env+=(PLAYWRIGHT_BASE_URL="http://127.0.0.1:$browser_port" PORT="$browser_port")
+    fi
+  fi
   run=(env -i PATH="$step_path" HOME="$HOME" "${step_env[@]}" ${browser_env[@]+"${browser_env[@]}"} "$bash_bin" -euo pipefail -c "$expanded")
   gate_prefix=()
   while IFS= read -r token || [ -n "${token:-}" ]; do
@@ -856,7 +867,7 @@ while IFS= read -r command || [ -n "$command" ]; do
     exit 1
   fi
   # A step sent to the database host uses that host's ports, not this one's.
-  if [ ${#db_prefix[@]} -eq 0 ] && is_browser_step "$command"; then
+  if [ ${#db_prefix[@]} -eq 0 ] && is_browser_step "$command" && ! [[ "$command" =~ $self_port_re ]]; then
     if ! browser_lock_acquire; then
       check_result=INFRA
       printf 'Result: host busy; %s and the wait ran out, so the browser step did not run. Not a verdict on the code; rerun Checks.\nDuration: %ss\n' "$browser_busy" "$((SECONDS - started))" >> "$log"

@@ -59,7 +59,17 @@ repos (#2881). A step counts when its checks line names `playwright`,
 process listens on the port. After 1200 seconds
 (`HEAD_CHECKS_BROWSER_WAIT_SECONDS`) it posts `Checks: INFRA` naming the holder.
 The receipt shows `Browser port wait: Ns`. The step gets the locked port as
-`PLAYWRIGHT_BASE_URL` and `PORT`; `HEAD_CHECKS_BROWSER_PORT` changes it.
+`PLAYWRIGHT_BASE_URL` and `PORT`; `HEAD_CHECKS_BROWSER_PORT` changes it. The step
+also gets `HEAD_CHECKS_BROWSER_PORT` itself, only when the caller set it.
+
+**Self port steps.** A project whose browser step picks and locks its own free
+port ends that line in `.agents/head-checks.conf` with `# self-port` (#2929), for
+example `bash bin/browser-checks.sh playwright {files} # self-port`. A step that
+is also a database step ends with `# self-port # db`, in that order.
+`head-checks.sh` then takes no port lock and does not wait for port 3001, so the
+receipt has no `Browser port wait` line. The step gets `PLAYWRIGHT_BASE_URL` and
+`PORT` only when the caller set `HEAD_CHECKS_BROWSER_PORT`, and it must handle a
+busy port itself. A line without the marker keeps the lock and the wait.
 
 Slot waits still log `stamp host=H wait_s=S` lines to
 `~/.orca/logs/heavy-gate-wait.log` for `fleet-watch.py` and team audit metrics.

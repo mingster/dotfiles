@@ -4,7 +4,7 @@
 # Two check slots on one host never run a browser step together, since both serve the same fixed port (#2881).
 set -euo pipefail
 python3 - "$(cd "$(dirname "$0")/.." && pwd)/head-checks.sh" <<'PY'
-import os, pathlib, socket, subprocess, sys, tempfile, time, unittest
+import json, os, pathlib, socket, subprocess, sys, tempfile, time, unittest
 runner = sys.argv[1]
 # Binds the port the way a project's server does, so an overlap fails with EADDRINUSE.
 SERVER = '''import pathlib, socket, sys, time
@@ -84,6 +84,41 @@ class Browser(unittest.TestCase):
         proc = self.start(); out, _ = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 0, out)
         self.assertEqual(self.started.read_text(), 'http://127.0.0.1:%d %d\n' % (self.port, self.port))
+    def step_env(self, marker, **caller):
+        # The port variables one browser step sees, with only `caller` set by whoever starts head-checks.
+        self.commit('''python3 -c 'import json, os; print(json.dumps({k: os.environ[k] for k in ("HEAD_CHECKS_BROWSER_PORT", "PLAYWRIGHT_BASE_URL", "PORT") if k in os.environ}))' > %s # playwright%s''' % (self.started, marker))
+        for key in ('HEAD_CHECKS_BROWSER_PORT', 'PLAYWRIGHT_BASE_URL', 'PORT'): self.env.pop(key, None)
+        self.env.update(caller)
+        proc = self.start(); out, _ = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 0, out)
+        return json.loads(self.started.read_text())
+    def test_a_self_port_step_ignores_a_listener_and_a_held_lock(self):
+        for marker in ('# self-port', '# self-port # db'):
+            with self.subTest(marker), socket.socket() as s:
+                s.bind(('127.0.0.1', self.port)); s.listen()
+                self.lock.mkdir(parents=True, exist_ok=True); (self.lock/'pid').write_text('%d\n' % os.getpid())
+                self.started.unlink(missing_ok=True)
+                self.commit('echo run >> %s # playwright %s' % (self.started, marker))
+                self.env['HEAD_CHECKS_DB_PROBE'] = 'true'
+                proc = self.start('0'); out, _ = proc.communicate(timeout=60)
+                self.assertEqual(proc.returncode, 0, out); self.assertEqual(self.runs(), 1)
+                self.assertNotIn('Browser port wait', out)
+                self.assertEqual((self.lock/'pid').read_text(), '%d\n' % os.getpid())
+    def test_a_self_port_step_gets_only_a_port_the_caller_set(self):
+        self.assertEqual(self.step_env(' # self-port'), {})
+    def test_a_self_port_step_gets_the_callers_port(self):
+        self.assertEqual(self.step_env(' # self-port', HEAD_CHECKS_BROWSER_PORT='3001'),
+                         {'HEAD_CHECKS_BROWSER_PORT': '3001', 'PLAYWRIGHT_BASE_URL': 'http://127.0.0.1:3001', 'PORT': '3001'})
+    def test_an_undeclared_step_gets_the_callers_port(self):
+        port = str(self.port)
+        self.assertEqual(self.step_env('', HEAD_CHECKS_BROWSER_PORT=port),
+                         {'HEAD_CHECKS_BROWSER_PORT': port, 'PLAYWRIGHT_BASE_URL': 'http://127.0.0.1:' + port, 'PORT': port})
+    def test_an_undeclared_step_without_a_caller_port_keeps_the_default(self):
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try: s.bind(('127.0.0.1', 3001))
+            except OSError: self.skipTest('port 3001 is in use on this host')
+        self.assertEqual(self.step_env(''), {'PLAYWRIGHT_BASE_URL': 'http://127.0.0.1:3001', 'PORT': '3001'})
     def test_other_steps_do_not_wait(self):
         self.commit('true # other'); self.hold(os.getpid())
         proc = self.start('0'); out, _ = proc.communicate(timeout=60)
