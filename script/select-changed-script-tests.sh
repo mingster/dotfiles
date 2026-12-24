@@ -170,6 +170,7 @@ map_file() {
       ;;
     .github/workflows/checks.yml|script/shellcheck-dotfiles.sh|script/select-changed-script-tests.sh)
       add_if_exists "script/tests/check-ci-perf-guards.test.sh"
+      add_if_exists "script/tests/checks-sharding.test.sh"
       ;;
   esac
   case "$path" in
@@ -405,7 +406,8 @@ order_first_tests() {
 shard_idx=0
 shard_total=0
 if [ -n "${SELECT_SCRIPT_TESTS_SHARD:-}" ]; then
-  if [[ "$SELECT_SCRIPT_TESTS_SHARD" =~ ^([0-9]+)/([0-9]+)$ ]]; then
+  # No leading zero (bash reads it as octal) and at most 4 digits (longer ones overflow the range check).
+  if [[ "$SELECT_SCRIPT_TESTS_SHARD" =~ ^(0|[1-9][0-9]{0,3})/(0|[1-9][0-9]{0,3})$ ]]; then
     shard_idx=${BASH_REMATCH[1]}
     shard_total=${BASH_REMATCH[2]}
   else

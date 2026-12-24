@@ -16,13 +16,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     env:
-      # Same pool settings as script/checks-local.sh, with top slowest tests ordered heaviest first for balanced sharding.
+      # Same pool settings as script/checks-local.sh, with the slowest tests first. Each group of 8 puts one test on every
+      # shard: the first group is the 8 heaviest, later groups give the lightest ones to the busiest shard (#2894).
       SELECT_SCRIPT_TESTS_JOBS: 4
-      SELECT_SCRIPT_TESTS_SHARD: ${{ matrix.shard }}/4
+      SELECT_SCRIPT_TESTS_SHARD: ${{ matrix.shard }}/8
       SELECT_SCRIPT_TESTS_SERIAL: '*wrap-up-scheduled-cleanup.test.sh *test_rule_checks.py'
-      SELECT_SCRIPT_TESTS_FIRST: 'script/tests/worker-startup.test.sh script/tests/worker-startup-route-1.test.sh script/tests/fleet-toolchain-check.test.sh script/tests/ship.test.sh script/tests/elon-startup-coordinator.test.sh script/tests/worker-startup-route-2.test.sh script/wrap-up-guards.test.sh script/tests/wrap-up-fleet-release.test.sh script/wrap-up.test.sh script/tests/elon-startup-jobs.test.sh script/tests/wrap-up-after-merge.test.sh templates/agent-team/.claude/hooks/tests/test_guard_bash.py'
+      SELECT_SCRIPT_TESTS_FIRST: 'script/tests/worker-startup.test.sh script/tests/worker-startup-route-1.test.sh script/tests/fleet-toolchain-check.test.sh templates/agent-team/.claude/hooks/tests/test_guard_bash.py script/tests/ship.test.sh script/tests/wrap-up-daily.test.sh script/tests/team-audit.test.sh script/tests/worker-startup-route-2.test.sh script/tests/test_fleet_watch_2078.py script/tests/wrap-up-host-first.test.sh templates/agent-team/.claude/hooks/tests/test_team_gates.py script/tests/select-changed-script-tests.test.sh script/wrap-up.test.sh script/tests/wrap-up-fleet-release.test.sh script/wrap-up-guards.test.sh templates/agent-team/.claude/hooks/tests/test_guard_regression.py script/tests/worker-startup-pick-after-placement.test.sh script/tests/wrap-up-scheduled.test.sh script/tests/sweep-finished-worktrees.test.sh script/tests/pr-review.test.sh script/tests/wrap-up-git-clear.test.sh script/tests/pr-review-opt.test.sh script/tests/coordinator-publication.test.sh script/tests/weekly-cache-clean.test.sh script/tests/elon-startup-coordinator.test.sh script/tests/elon-startup-jobs.test.sh script/tests/wrap-up-after-merge.test.sh'
     steps:
       - uses: actions/checkout@v7
         with:

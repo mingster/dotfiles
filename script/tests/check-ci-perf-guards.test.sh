@@ -50,7 +50,7 @@ verify_ci_perf() {
     return 1
   }
 
-  # 2. Slowest tests listed in SELECT_SCRIPT_TESTS_FIRST, 4-shard matrix, and preserved 'script-tests' summary job.
+  # 2. Slowest tests listed in SELECT_SCRIPT_TESTS_FIRST, 8-shard matrix, and preserved 'script-tests' summary job.
   local wf_first t
   wf_first=$(sed -n "s/^ *SELECT_SCRIPT_TESTS_FIRST: '\(.*\)'$/\1/p" "$wf" | head -n 1)
   [ -n "$wf_first" ] || { echo "missing SELECT_SCRIPT_TESTS_FIRST in workflow"; return 1; }
@@ -70,8 +70,8 @@ verify_ci_perf() {
       return 1
     fi
   done
-  grep -Eq 'shard: \[1, 2, 3, 4\]' "$wf" || { echo "missing 4-shard matrix in workflow"; return 1; }
-  grep -Fq 'SELECT_SCRIPT_TESTS_SHARD: ${{ matrix.shard }}/4' "$wf" || { echo "missing SELECT_SCRIPT_TESTS_SHARD in workflow"; return 1; }
+  grep -Eq 'shard: \[1, 2, 3, 4, 5, 6, 7, 8\]' "$wf" || { echo "missing 8-shard matrix in workflow"; return 1; }
+  grep -Fq 'SELECT_SCRIPT_TESTS_SHARD: ${{ matrix.shard }}/8' "$wf" || { echo "missing SELECT_SCRIPT_TESTS_SHARD in workflow"; return 1; }
   grep -Eq '^  script-tests:$' "$wf" || { echo "missing required script-tests summary job"; return 1; }
   awk '
     /^  script-tests:$/ { in_job=1; next }
