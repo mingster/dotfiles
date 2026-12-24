@@ -236,6 +236,26 @@ esac
     result,_=run('selection remains visible after verbose tests', "printf 'Scoped tests: 3\\nSelected: ./notification-service.test.ts\\nSelected: ./no-update-many-claims-contract.test.ts\\nSelected: ./route.test.ts\\n'; for i in {1..30}; do echo test-output; done",0)
     if all(name in comments.read_text().splitlines() for name in ['Scoped tests: 3','Selected: ./notification-service.test.ts','Selected: ./no-update-many-claims-contract.test.ts','Selected: ./route.test.ts']): passed+=1; print('ok   scoped selection survives output tail')
     else: failed+=1; print('FAIL scoped selection was truncated')
+    # #2949: hundreds of Selected lines must not push the failing test and its assertion out of a cut receipt.
+    selected='for i in {1..250}; do echo "Selected: ./src/modules/orders/components/checkout/summary/some-long-component-name-$i.test.tsx"; done; '
+    def cut_ok(text,head,verdict):
+        rows=text.splitlines()
+        return (len(text)<=20000 and 'Receipt cut to fit' in text and rows[0].startswith('Checks: '+verdict+' head='+head) and rows[-1].startswith('Total: ')
+                and any(r.startswith('[... ') and r.endswith(' lines omitted]') for r in rows)
+                and 'Tests executed: 41' in rows and 'Load errors: 0' in rows and 0<sum(r.startswith('Selected: ') for r in rows)<250)
+    block=['error: expect(received).toBe(expected)','Expected: 3','Received: 4','      at total (./src/orders/total.test.ts:12:5)']
+    names=['orders > case %d keeps the total' % i for i in range(1,31)]
+    shown="".join("echo '(fail) %s'; " % n for n in names)+"".join("echo '%s'; " % l for l in block)+"echo '(fail) orders > last case'; echo ' 10 pass'; echo ' 31 fail'; "
+    _,cut_head=run('cut failing receipt with 250 selected files',"echo 'bun test v1.0.0'; "+selected+shown+'exit 1',1)
+    text=comments.read_text(); rows=text.splitlines()
+    result_at=rows.index('Result: exit 1; remaining checks stopped')
+    if cut_ok(text,cut_head,'FAIL') and rows[result_at+1].startswith('Duration: ') and all(l in rows for l in block+names+['Failing tests:','(fail) orders > last case']):
+        passed+=1; print('ok   cut failing receipt keeps the failing tests and the assertion')
+    else: failed+=1; print('FAIL cut failing receipt',len(text),[l for l in block+names if l not in rows],rows[:6],rows[-6:])
+    _,cut_head=run('cut passing receipt with 250 selected files',"echo 'bun test v1.0.0'; "+selected+"echo ' 41 pass'",0)
+    text=comments.read_text()
+    if cut_ok(text,cut_head,'PASS') and 'Result: exit 0' in text.splitlines(): passed+=1; print('ok   cut passing receipt keeps its shape')
+    else: failed+=1; print('FAIL cut passing receipt',len(text),text[:600],text[-600:])
     # Run both real repository checklists against committed component fixtures.
     tools_home=root/'home/dotfiles/script'; tools_home.mkdir(parents=True,exist_ok=True)
     (tools_home/'run-scoped-tests.py').symlink_to(pathlib.Path(runner).with_name('run-scoped-tests.py'))
