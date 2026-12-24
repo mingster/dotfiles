@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install Orca automations: fleet-watch (5 min), wrap-up-daily (worktree and disk cleanup, twice a day at 10:00 and 22:00),
-# board-sweep (hourly), sync drift (daily), team-audit-daily (06:30), team-audit-weekly (Monday 07:00) and weekly-update (Monday). wrap-up-daily is enabled on every Orca host;
+# board-sweep (hourly), sync drift (daily), fleet-health-daily (04:00), team-audit-daily (06:30), team-audit-weekly (Monday 07:00) and weekly-update (Monday). wrap-up-daily is enabled on every Orca host;
 # the rest are enabled only on the coordinator in agent-state/coordinator.conf. The old 10 minute wrap-up-scheduled
 # round is no longer installed, and --install removes it from a host that still has it (owner decision 2026-11-23, #1533).
 # On Linux with no Orca app it also manages the dotfiles-weekly-cache-clean and dotfiles-linux-daily-disk-round systemd user
@@ -233,12 +233,21 @@ WEEKLY_UPDATE_LOG=${WEEKLY_UPDATE_LOG:-$HOME/.local/state/agent-team/weekly-upda
 WEEKLY_UPDATE_PRECHECK_TIMEOUT=${WEEKLY_UPDATE_PRECHECK_TIMEOUT:-600}  # Orca caps a precheck at 600 s
 FLEET_TOOLCHAIN_LOG=${FLEET_TOOLCHAIN_LOG:-$HOME/.local/state/agent-team/fleet-toolchain.log}
 FLEET_TOOLCHAIN_PRECHECK_TIMEOUT=${FLEET_TOOLCHAIN_PRECHECK_TIMEOUT:-600}
+FLEET_HEALTH_DAILY_LOG=${FLEET_HEALTH_DAILY_LOG:-$HOME/.local/state/agent-team/fleet-health-daily.log}
+FLEET_HEALTH_DAILY_PRECHECK_TIMEOUT=${FLEET_HEALTH_DAILY_PRECHECK_TIMEOUT:-600}
+# The value is stored in the automation command, so a URL with a password is refused here and never printed.
+for db_target in $(printf '%s' "${FLEET_HEALTH_DB_PROBE:-}" | tr ',' ' '); do
+  [[ "$db_target" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*:[0-9]{1,5}$ ]] || {
+    echo "install-fleet-automations: FLEET_HEALTH_DB_PROBE must be host:port only" >&2
+    exit 2
+  }
+done
 BOARD_SWEEP_LOG=${BOARD_SWEEP_LOG:-$HOME/.local/state/agent-team/board-sweep.log}
 BOARD_SWEEP_PRECHECK_TIMEOUT=${BOARD_SWEEP_PRECHECK_TIMEOUT:-600}  # above the two step limits in board-sweep.py
 STAGING_DAILY_LOG=${STAGING_DAILY_LOG:-$HOME/.local/state/agent-team/staging-daily.log}
 STAGING_DAILY_PRECHECK_TIMEOUT=${STAGING_DAILY_PRECHECK_TIMEOUT:-300}
 FLEET_STAGING_DAILY_TIMEZONE=${FLEET_STAGING_DAILY_TIMEZONE:-Asia/Taipei}
-FLEET_AUTOMATION_NAMES='fleet-watch wrap-up-daily board-sweep sync-team-skills-drift team-audit-daily team-audit-weekly weekly-update fleet-toolchain daily-program-1900'
+FLEET_AUTOMATION_NAMES='fleet-watch wrap-up-daily board-sweep sync-team-skills-drift fleet-health-daily team-audit-daily team-audit-weekly weekly-update fleet-toolchain daily-program-1900'
 
 precheck_path() {
   automation_tool_path
@@ -322,6 +331,15 @@ board_sweep_precheck() {
 sync_drift_precheck() {
   automation_wrap sync-team-skills-drift "$SYNC_DRIFT_LOG" \
     env "DOTFILES=$DOTFILES_DIR" "SYNC_DRIFT_LOG=$SYNC_DRIFT_LOG" bash "$DOTFILES_DIR/script/automation-precheck-sync-drift.sh"
+}
+
+fleet_health_daily_precheck() {
+  # team-audit.sh reads the report from this folder. The script itself would follow XDG_STATE_HOME.
+  local env_args=("AGENT_STATE_DIR=$state_dir")
+  [ -n "${FLEET_HEALTH_DB_PROBE:-}" ] && env_args+=("FLEET_HEALTH_DB_PROBE=$FLEET_HEALTH_DB_PROBE")
+  automation_wrap fleet-health-daily "$FLEET_HEALTH_DAILY_LOG" \
+    env "${env_args[@]}" \
+    bash "$DOTFILES_DIR/script/fleet-health-check.sh" --out-dir "$HOME/.local/state/agent-team"
 }
 
 team_audit_daily_precheck() {
@@ -574,6 +592,9 @@ case "$action" in
     ensure_automation board-sweep '20 * * * *' "$(board_sweep_precheck)" "$BOARD_SWEEP_PRECHECK_TIMEOUT" "$enabled"
     # The owner turns sync-team-skills-drift and weekly-update on by hand; the installer creates them disabled and keeps the owner's choice after that.
     ensure_automation sync-team-skills-drift '0 6 * * *' "$(sync_drift_precheck)" "$SYNC_DRIFT_PRECHECK_TIMEOUT" keep
+    # Before team-audit-daily, which reads the report (#2906). At 06:30 a report from 04:00 the day before is 26.5 hours old,
+    # over the audit's 26 hour limit, so one missed run shows the same morning.
+    ensure_automation fleet-health-daily '0 4 * * *' "$(fleet_health_daily_precheck)" "$FLEET_HEALTH_DAILY_PRECHECK_TIMEOUT" "$enabled"
     # Owner decision 3 (2026-12-20, #2762): coordinator creates team-audit-daily and team-audit-weekly enabled
     # and keeps the owner's choice after that; any other host creates them disabled.
     team_audit_enabled=0

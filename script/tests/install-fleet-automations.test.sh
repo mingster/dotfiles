@@ -239,8 +239,8 @@ manual_rc() { local rc=0; bash -c "$(printf '%s' "$manual_cmd" | sed "s|bash '[^
 [ "$(manual_rc 2)" -ne 0 ] && check 'manual run command exits non zero for a failed job' true || check 'manual run command exits non zero for a failed job' false
 case "$wrap_prompt" in *'"ok wrap-up-daily" or "FAILED wrap-up-daily"'*) check 'manual run prompt asks for the result line' true ;; *) check 'manual run prompt asks for the result line' false ;; esac
 echo "$coord_status" | grep -q 'weekly-update: disabled' && check 'coordinator creates weekly-update disabled (owner opt-in)' true || check 'coordinator creates weekly-update disabled (owner opt-in)' false
-[ "$(python3 -c 'import json, os; print(len(json.load(open(os.environ["FAKE_ORCA_STORE"]))["automations"]))')" -eq 9 ] \
-  && check 'coordinator install has nine automations' true || check 'coordinator install has nine automations' false
+[ "$(python3 -c 'import json, os; print(len(json.load(open(os.environ["FAKE_ORCA_STORE"]))["automations"]))')" -eq 10 ] \
+  && check 'coordinator install has ten automations' true || check 'coordinator install has ten automations' false
 
 fw_id=$(python3 -c '
 import json, os
@@ -574,6 +574,40 @@ echo "$staging_pc" | grep -q 'exit 1' && check 'daily-program-1900 precheck ends
 echo "$staging_pc" | grep -q '^0 19 \* \* \*$' && check 'daily-program-1900 schedule is 0 19 * * *' true || check 'daily-program-1900 schedule is 0 19 * * *' false
 echo "$staging_pc" | grep -q '^Asia/Taipei$' && check 'daily-program-1900 timezone defaults to Asia/Taipei' true || check 'daily-program-1900 timezone defaults to Asia/Taipei' false
 
+# #2906: fleet-health-daily writes the report team-audit-daily reads, so it runs first and only on the coordinator.
+fh_row() { python3 -c '
+import json, os
+for a in json.load(open(os.environ["FAKE_ORCA_STORE"]))["automations"]:
+    if a["name"] == "fleet-health-daily":
+        print(a["id"], a["rrule"], a["enabled"], a["precheck"]["timeoutSeconds"], a["precheck"]["command"], sep="\n")'; }
+rm -f "$FAKE_ORCA_STORE"
+FAKE_HOSTNAME=spoke bash "$script" --install >/dev/null 2>&1
+check 'fleet-health-daily is disabled off the coordinator' test "$(fh_row | sed -n 3p)" = False
+FAKE_HOSTNAME=coord-host bash "$script" --install >/dev/null 2>&1
+fh_first=$(fh_row)
+check 'fleet-health-daily is enabled on the coordinator' test "$(sed -n 3p <<<"$fh_first")" = True
+check 'fleet-health-daily runs daily at 04:00' test "$(sed -n 2p <<<"$fh_first")" = '0 4 * * *'
+check 'fleet-health-daily fits the Orca 600s cap' test "$(sed -n 4p <<<"$fh_first")" -le 600
+check 'fleet-health-daily uses the trace wrapper' grep -q 'automation-precheck-wrapper.sh' <<<"$fh_first"
+check 'fleet-health-daily writes where team-audit.sh reads' grep -qF "script/fleet-health-check.sh --out-dir $HOME/.local/state/agent-team" <<<"$fh_first"
+check 'fleet-health-daily passes no database probe by default' bash -c '! grep -q FLEET_HEALTH_DB_PROBE <<<"$1"' _ "$fh_first"
+fh_again=$(FAKE_HOSTNAME=coord-host bash "$script" --install 2>&1)
+check 'a second install leaves fleet-health-daily unchanged' grep -q 'fleet-health-daily unchanged' <<<"$fh_again"
+check 'a second install keeps the same fleet-health-daily entry' test "$(fh_row)" = "$fh_first"
+FAKE_HOSTNAME=coord-host FLEET_HEALTH_DB_PROBE='db.example:5432, db2.example:5433' bash "$script" --install >/dev/null 2>&1
+check 'fleet-health-daily passes the database targets' bash -c 'grep -q "FLEET_HEALTH_DB_PROBE=db.example:5432.*db2.example:5433" <<<"$1"' _ "$(fh_row)"
+fh_before=$(cat "$FAKE_ORCA_STORE"); fh_rc=0
+fh_bad=$(FAKE_HOSTNAME=coord-host FLEET_HEALTH_DB_PROBE='postgres://app:PLANTEDSECRET@db.example:5432/x' bash "$script" --install 2>&1) || fh_rc=$?
+check 'a database URL is refused' test "$fh_rc" -eq 2
+check 'the refusal never prints the URL' bash -c '[[ "$1" == *"host:port only"* && "$1" != *PLANTEDSECRET* ]]' _ "$fh_bad"
+check 'the refusal changes no automation' test "$(cat "$FAKE_ORCA_STORE")" = "$fh_before"
+for fh_round in 1 2; do
+  fh_un=$(FAKE_HOSTNAME=coord-host bash "$script" --uninstall 2>&1)
+  if [ "$fh_round" = 1 ]; then fh_want=removed; else fh_want='not installed'; fi
+  check "uninstall round $fh_round: fleet-health-daily $fh_want" grep -q "fleet-health-daily $fh_want" <<<"$fh_un"
+done
+check 'uninstall leaves no fleet-health-daily' test -z "$(fh_row)"
+
 symlink_dir="$tmp/dotfiles-link"
 ln -sfn "$root" "$symlink_dir"
 canonical_root=$(cd "$root" && pwd -P)
@@ -701,7 +735,7 @@ if [ -f "$FAKE_ORCA_STORE" ]; then
 import json, os, sys
 d = json.load(open(os.environ["FAKE_ORCA_STORE"]))
 autos = d.get("automations", [])
-if len(autos) != 9:
+if len(autos) != 10:
     sys.exit(1)
 want = os.environ["CANON_HOME_DOTFILES"]
 bad = os.environ["FAKE_WT"]

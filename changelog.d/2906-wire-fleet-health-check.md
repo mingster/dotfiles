@@ -1,0 +1,1 @@
+- The fleet health check now runs every day at 04:00 on the coordinator (`fleet-health-daily` in `install-fleet-automations.sh`). `team-audit.sh` reads its report, so an unhealthy host, or a missing, broken or stale report, shows in the daily self-regression brief and opens one issue. The issue counts hosts and never names them. (#2906)
