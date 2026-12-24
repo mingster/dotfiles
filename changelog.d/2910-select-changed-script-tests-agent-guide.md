@@ -1,0 +1,1 @@
+`select-changed-script-tests.sh` now selects `script/tests/check-agent-guide.test.sh` when a file under `templates/agent-team/docs/` changes, so a broken reference in a guide file fails the PR checks instead of reaching `main` (#2910).
