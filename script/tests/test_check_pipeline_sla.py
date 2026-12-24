@@ -189,6 +189,53 @@ class TestPipelineSla(unittest.TestCase):
         cycle = {s["id"]: s for s in report["slos"]}["pr_cycle_time"]
         self.assertEqual(cycle["status"], "PASS")
 
+    def _cycle_numbers(self, prs: list[dict]) -> set[int]:
+        report = self.mod.evaluate_slos({**self._healthy_snapshot(), "open_prs": prs}, now=self.now)
+        cycle = {s["id"]: s for s in report["slos"]}["pr_cycle_time"]
+        self.assertEqual(cycle["status"], "BREACH" if cycle["breaches"] else "PASS")
+        return {item["pr"] for item in cycle["breaches"]}
+
+    def _idle_pr(self, number: int, receipts: list[str], *, labels: tuple[str, ...] = (), edited: bool = False) -> dict:
+        """A size:S PR idle for 100 minutes, with one comment per receipt line, oldest first."""
+        comments = [
+            _comment(line, _ts(130 - i, self.now), edited=edited) for i, line in enumerate(receipts)
+        ]
+        return _pr(
+            number, head="a" * 40, labels=["size:S", *labels], comments=comments,
+            created_at=_ts(140, self.now), updated_at=_ts(100, self.now),
+        )
+
+    def test_cycle_time_skips_prs_waiting_only_on_owner_merge(self):
+        head = "a" * 40
+        checks = f"Checks: PASS head={head} main={'b' * 40}"
+        review = f"Review: PASS head={head} model=grok-4.7 patch=abc"
+        self.assertEqual(self._cycle_numbers([
+            self._idle_pr(50, [checks, review, f"Verdict: PASS head={head} verifier=ctx_1"]),
+            self._idle_pr(51, [checks, review, f"Verdict: PASS+NOTES head={head} verifier=ctx_1"]),
+            self._idle_pr(52, [], labels=("owner",)),
+        ]), set())
+
+    def test_cycle_time_still_flags_prs_not_fully_verified(self):
+        head, old = "a" * 40, "c" * 40
+        checks = f"Checks: PASS head={head}"
+        review = f"Review: PASS head={head} model=grok-4.7"
+        verdict = f"Verdict: PASS head={head} verifier=ctx_1"
+        stuck = {
+            60: [],
+            61: [review, verdict],
+            62: [checks, verdict],
+            63: [checks, review],
+            64: [line.replace(head, old) for line in (checks, review, verdict)],
+            65: [checks, review, verdict, f"Verdict: FAIL head={head} verifier=ctx_2"],
+            66: [checks, review, verdict, f"Checks: FAIL head={head}"],
+            67: [checks, f"Review: PASS head={head} model=none", verdict],
+            68: [checks, review, f"{verdict} role=secops-finops"],
+        }
+        prs = [self._idle_pr(number, receipts) for number, receipts in stuck.items()]
+        prs.append(self._idle_pr(69, [checks, review, verdict], edited=True))
+        prs.append(self._idle_pr(70, [f"Review: FAIL head={head} model=grok-4.7"], labels=("owner",)))
+        self.assertEqual(self._cycle_numbers(prs), {*stuck, 69, 70})
+
     def test_cold_review_duration_breach_waiting_and_completed(self):
         snap = self._healthy_snapshot()
         head_a = "4" * 40
@@ -544,6 +591,41 @@ class TestPipelineSla(unittest.TestCase):
         }
         items = self.mod.extract_parked_rework(state, now=self.now)
         self.assertEqual([i["key"] for i in items], ["rework:owner/app#5"])
+
+    def _parked_keys(self, open_rows: list[dict], parked: dict) -> list[str]:
+        """Parked rework keys left after collect_snapshot reads owner/app with these open PRs."""
+        def fake_run(cmd, **kwargs):
+            rows = open_rows if cmd[:3] == ["gh", "pr", "list"] and "open" in cmd else []
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
+
+        with tempfile.TemporaryDirectory() as td:
+            state = pathlib.Path(td) / "state.json"
+            state.write_text(json.dumps({"parked": parked}), encoding="utf-8")
+            snap = self.mod.collect_snapshot(["owner/app"], {}, state_file=str(state), now=self.now, run=fake_run)
+        gate = {s["id"]: s for s in self.mod.evaluate_slos(snap, now=self.now)["slos"]}["body_gate_and_parked"]
+        self.assertEqual(gate["status"], "BREACH" if snap["parked_rework"] else "PASS")
+        self.assertEqual(gate["metrics"]["parked_rework_count"], len(snap["parked_rework"]))
+        return [item["key"] for item in snap["parked_rework"]]
+
+    def test_parked_rework_drops_closed_prs_and_keeps_open_ones(self):
+        def entry(**meta):
+            return {"reason": "start failed", "config_mtime": 1, **meta}
+
+        closed = {"rework|owner/app|13618|abc|1": entry(repo="owner/app", pr=13618, head="abc")}
+        still_parked = {
+            "rework|owner/app|40|abc|1": entry(repo="owner/app", pr=40, head="abc"),
+            # Not provably closed: a repo this run did not read, and an entry that names no PR.
+            "rework|owner/other|13618|abc|1": entry(repo="owner/other", pr=13618, head="abc"),
+            "issue|owner/app|7|x": {**entry(repo="owner/app", issue=7), "reason": "rework start failed"},
+        }
+        rows = [_pr(40, body="")]
+        self.assertEqual(self._parked_keys(rows, closed), [])
+        self.assertEqual(self._parked_keys(rows, {**closed, **still_parked}), list(still_parked))
+
+    def test_parked_rework_kept_when_open_pr_list_is_truncated(self):
+        parked = {"rework|owner/app|5|abc|1": {"reason": "start failed", "repo": "owner/app", "pr": 5}}
+        rows = [_pr(1000 + n, body="") for n in range(self.mod.GH_LIMIT)]
+        self.assertEqual(self._parked_keys(rows, parked), list(parked))
 
     def test_pr_size_reads_closing_issue_labels_and_defaults_to_m(self):
         snap = self._healthy_snapshot()

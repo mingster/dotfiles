@@ -28,8 +28,9 @@ import tempfile
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 CLAIM_LABEL = "status:\u9032\u884c\u4e2d"
+OWNER_LABEL = "owner"
 HOLD_LABELS = frozenset((
-    "blocked", "owner", "deferred", "tracking",
+    "blocked", OWNER_LABEL, "deferred", "tracking",
     "needs-triage", "needs-elon", "needs-redesign",
 ))
 GITHUB_URL_PREFIXES = (
@@ -369,6 +370,24 @@ def extract_parked_rework(state: dict, now: dt.datetime) -> list[dict]:
     return active
 
 
+def _drop_closed_pr_entries(state: dict, open_by_repo: dict[str, set[int]]) -> dict:
+    """Copy of the fleet state without parked entries whose PR is no longer open (#2891).
+
+    An entry that names no PR, or a repo missing from open_by_repo, cannot be proved closed and stays.
+    """
+    parked = state.get("parked")
+    if not isinstance(parked, dict):
+        return state
+
+    def is_closed(entry) -> bool:
+        if not isinstance(entry, dict) or not isinstance(entry.get("pr"), int):
+            return False
+        open_numbers = open_by_repo.get(str(entry.get("repo") or ""))
+        return open_numbers is not None and entry["pr"] not in open_numbers
+
+    return {**state, "parked": {key: entry for key, entry in parked.items() if not is_closed(entry)}}
+
+
 def _closing_issue_numbers(pr: dict, *, include_branch: bool = True) -> set[int]:
     """Extract issue numbers referenced by a PR body, title, and optionally branch name."""
     nums: set[int] = set()
@@ -435,6 +454,7 @@ def collect_snapshot(
     merged_prs: list[dict] = []
     merged_tickets: list[str] = []
     issue_label_cache: dict[tuple[str, int], list[str] | None] = {}
+    open_by_repo: dict[str, set[int]] = {}
     total_ready = 0
 
     for repo in repos:
@@ -446,6 +466,9 @@ def collect_snapshot(
         for pr in repo_open:
             pr.setdefault("repo", repo)
             open_prs.append(pr)
+        # A list cut off at the limit does not prove that a missing PR is closed.
+        if len(repo_open) < GH_LIMIT:
+            open_by_repo[repo] = {pr["number"] for pr in repo_open if isinstance(pr.get("number"), int)}
 
         repo_merged = _run_gh_json_list(
             ["gh", "pr", "list", "--repo", repo, "--state", "merged", "--limit", "100", "--json", pr_fields],
@@ -500,7 +523,7 @@ def collect_snapshot(
             merged_tickets.append(f"{repo}: {path}")
 
     fleet_state = load_json_object(state_file, required=False)
-    parked_rework = extract_parked_rework(fleet_state, now_dt)
+    parked_rework = extract_parked_rework(_drop_closed_pr_entries(fleet_state, open_by_repo), now_dt)
 
     return {
         "repos": repos,
@@ -602,6 +625,25 @@ def _builder_family(pr: dict) -> str | None:
     return _model_family(agent, model)
 
 
+def _awaiting_owner_merge(pr: dict) -> bool:
+    """True when only the owner's merge is left (#2890).
+
+    Either Checks, cold Review and Verdict all pass at the current head, or the PR carries the
+    `owner` label. A FAIL as the newest receipt of any kind at the head always means more work.
+    """
+    rs = _load_sibling("_sla_receipt_state", "receipt-state.py")
+    head = str(pr.get("headRefOid") or "")
+    if rs is None or not head:
+        return False
+    comments = rs.counted_receipt_comments(pr.get("comments"))
+    kinds = [rs.newest_receipt_kind(comments, label, head) for label in ("Checks", "Review", "Verdict")]
+    if "FAIL" in kinds:
+        return False
+    if OWNER_LABEL in _label_names(pr):
+        return True
+    return kinds == ["PASS"] * 3 and rs.cold_review_passed(comments, head)
+
+
 def _evaluate_cycle_time(
     open_prs: list[dict],
     now: dt.datetime,
@@ -609,8 +651,12 @@ def _evaluate_cycle_time(
     size_m_minutes: float,
 ) -> dict:
     breaches: list[dict] = []
+    awaiting_owner = 0
     for pr in open_prs:
         if pr.get("state", "OPEN") != "OPEN" or pr.get("isDraft"):
+            continue
+        if _awaiting_owner_merge(pr):
+            awaiting_owner += 1
             continue
         size = _pr_size(pr)
         if size == "S":
@@ -638,6 +684,7 @@ def _evaluate_cycle_time(
         "severity": SLO_SEVERITY["pr_cycle_time"],
         "metrics": {
             "open_prs_checked": len([p for p in open_prs if p.get("state", "OPEN") == "OPEN" and not p.get("isDraft")]),
+            "awaiting_owner_merge": awaiting_owner,
             "size_s_limit_minutes": size_s_minutes,
             "size_m_limit_minutes": size_m_minutes,
             "breach_count": len(breaches),

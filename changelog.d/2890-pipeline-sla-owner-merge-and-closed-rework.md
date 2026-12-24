@@ -1,0 +1,1 @@
+check-pipeline-sla: an open PR that waits only on the owner's merge (Checks, Review and Verdict pass at the head, or the `owner` label) no longer counts as a `pr_cycle_time` breach (#2890), and parked rework entries whose PR is closed or merged no longer count in `body_gate_and_parked` (#2891).

@@ -31,10 +31,15 @@ The test suite mutates isolated copies of the scripts and verifies that breaking
 
 | SLO id | Target | Severity | What breaches |
 | --- | --- | --- | --- |
-| `pr_cycle_time` | `size:S` <= 25m, `size:M` <= 45m without progress | `P0` | Open non-draft PR whose latest activity (`createdAt`, `updatedAt`, or head receipt) exceeds the size budget |
+| `pr_cycle_time` | `size:S` <= 25m, `size:M` <= 45m without progress | `P0` | Open non-draft PR whose latest activity (`createdAt`, `updatedAt`, or head receipt) exceeds the size budget, unless it waits only on the owner's merge (see below) |
 | `cold_review` | <= 10m and cross-family single run | `P0` | Missing or slow cold `Review:` after the first `Checks: PASS`, two or more same-family `Review:` runs at one head, or same-family reviewer vs builder without a fallback tag |
-| `body_gate_and_parked` | 0% bounce rate, 0 parked rework | `P0` | Any open non-draft PR carrying a `PR body gate: FAIL` comment, or any active non-expired parked rework entry in fleet-watch state |
+| `body_gate_and_parked` | 0% bounce rate, 0 parked rework | `P0` | Any open non-draft PR carrying a `PR body gate: FAIL` comment, or any active non-expired parked rework entry in fleet-watch state whose PR is still open (see below) |
 | `backlog_floor` | Supply >= 6 when merged `tickets.md` exist | `P1` | Unassigned `ready-for-agent` supply below `floor` (`work_order.backlog_floor`, default 6, `0` turns it off, the same setting `script/fleet-watch.py` uses for `backlog_floor_low`; the worker count `work_order.min_active` does not affect it) while merged `docs/intent/*/tickets.md` files exist |
+
+Two states are not breaches:
+
+* A PR that waits only on the owner's merge (`#2890`). `Checks: PASS`, a cold `Review: PASS` and `Verdict: PASS` (or `PASS+NOTES`) all sit at the current head, or the PR carries the `owner` label. A newest `FAIL` receipt at the head cancels both. `pr_cycle_time` counts these PRs in the `awaiting_owner_merge` metric.
+* A parked rework entry whose PR is closed or merged (`#2891`). The check compares `repo` and `pr` in the entry with the open PRs it just read. An entry stays counted when it names no PR, when its repo was not read, or when the open PR list reached the 200 row limit, because none of those prove the PR is closed.
 
 ### Modes
 
