@@ -117,6 +117,7 @@ cat > "$tmp/gate" <<'F'
 #!/usr/bin/env bash
 echo "$*" >> "$FAKE/gate-calls"
 say() { printf '{"selected": {"provider": "%s", "model": "%s", "cli_args": ["--model", "%s"]}}\n' "$1" "$2" "$2"; }
+[ -z "${FAKE_GATE_EMPTY:-}" ] || exit 1
 case "$*" in
   *"--failed cursor:composer-test"*) say claude sonnet ;;
   *"--failed claude:sonnet"*) say cursor composer-test ;;
@@ -221,6 +222,11 @@ timing "spent budget" "attempts=2 timeouts=2 agent=cursor model=composer-test re
 }
 
 part_left() {
+# No reviewer at all: non-zero, no post, and still one timing line.
+if FAKE_GATE_EMPTY=1 run; then fail "no reviewer must exit non-zero"; fi
+[ ! -e "$tmp/posted" ] || fail "no reviewer posts nothing"
+timing "no reviewer" "attempts=0 timeouts=0 agent=none model=none result=no_reviewer"
+
 # 6. Under 120 s left no new attempt starts, after a timeout and after a malformed answer.
 if WALL=800 FAKE_CLAUDE_SKIP=801 run; then fail "under 120 s left must exit non-zero"; fi
 [ ! -e "$tmp/agent-calls" ] && [ ! -e "$tmp/posted" ] || fail "under 120 s left starts no fallback and posts nothing"
