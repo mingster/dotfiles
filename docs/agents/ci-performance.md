@@ -46,6 +46,18 @@ A shard can never finish before its longest test file. These three suites are no
 | `ship` | `ship.test.sh`, `ship-verdicts.test.sh`, `ship-generated-copies.test.sh` | 270 | 270 (144, 79, 47) |
 | `team-audit` | `team-audit.test.sh`, `team-audit-regressions.test.sh` | 146 | 146 (109, 37) |
 
+The counts are from a Mac. The fleet suite has 4 cases that do not run on the Linux runner, so CI shows 391 before and after.
+
+Times in CI, one run each: 51515822151 (full run on main, before) and 51522063630 (pull request, after).
+
+| Suite | Before | After, each file |
+|-------|--------|------------------|
+| `fleet-toolchain-check` | 166s | 54s, 27s, 63s, 55s |
+| `ship` | 127s | 73s, 57s, 45s |
+| `team-audit` | 160s | 76s, 71s |
+
+The split alone does not bring a full run under 150s. In run 51515822151 three other files took longer than that: `test_guard_bash.py` (217s), `worker-startup.test.sh` (189s) and `worker-startup-route-2.test.sh` (176s). The new files are not in `SELECT_SCRIPT_TESTS_FIRST`, so the selector shares them out with the rest.
+
 Rules for a new part:
 
 1. Name it `script/tests/<suite>-<part>.test.sh`. The selector then runs it for every change to `script/<suite>.sh`.
