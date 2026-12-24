@@ -4,9 +4,9 @@ This file orients humans and coding agents working **in this repository** (`$HOM
 
 ## Read first
 
-1. [README.md](README.md) — install flow and overview.
-2. [.github/copilot-instructions.md](.github/copilot-instructions.md) — conventions for GitHub Copilot on this repo.
-3. [install.sh](install.sh) — creates `~/dotfiles` symlink, refreshes home dotfile and per-skill symlinks, then delegates to the platform `system_setup.sh` (detected via `$OSTYPE`). Use `DOTFILES_SKIP_SYSTEM_SETUP=1` to skip software install.
+1. [README.md](README.md): install flow and overview.
+2. [.github/copilot-instructions.md](.github/copilot-instructions.md): conventions for GitHub Copilot on this repo.
+3. [install.sh](install.sh): creates `~/dotfiles` symlink, refreshes home dotfile and per-skill symlinks, then delegates to the platform `system_setup.sh` (detected via `$OSTYPE`). Use `DOTFILES_SKIP_SYSTEM_SETUP=1` to skip software install.
 
 ## Architecture
 
@@ -109,9 +109,6 @@ overwrites a file that already exists. Use
 `--dry-run` first. For a repo that needs judgement (monorepo, non-GitHub tracker), run the
 `setup-matt-pocock-skills` skill instead.
 
-Configured so far: `<project-a>`, `mingster.com`, `dotfiles`, `<project-b>/web2`, `<project-b>/fileServer`,
-`<project-b>/jellyfin`, `<project-b>/<project-b>_op`, `<project-b>/streaminator`.
-
 ## Agent instruction file convention
 
 `AGENTS.md` is the single source in every repo; `CLAUDE.md` is a one line `@AGENTS.md` pointer.
@@ -127,8 +124,8 @@ Context is loaded in three tiers to keep sessions lean:
 | Tier | Location | Loaded how |
 |------|----------|------------|
 | **Project instructions** | `AGENTS.md` / `CLAUDE.md` in the project root | Always (auto at session start) |
-| **Quick reference notes** | `~/.claude/notes/` (source: `.agents/claude/notes/`) | On demand — `@`-include when needed for a task |
-| **Deep docs and memory** | Obsidian vault `~/Documents/Obsidian` | On demand — `obsidian` MCP |
+| **Quick reference notes** | `~/.claude/notes/` (source: `.agents/claude/notes/`) | On demand (`@`-include when needed for a task) |
+| **Deep docs and memory** | Obsidian vault `~/Documents/Obsidian` | On demand (`obsidian` MCP) |
 
 Vault sync setup lives in `script/setup-obsidian.sh` (header comment lists the steps). Read it before changing the vault structure or the sync configuration.
 
@@ -155,13 +152,13 @@ To load a note in a specific project, add this to the project's `CLAUDE.md`:
 ## Restoring on a new machine
 
 ```bash
-# Full bootstrap (first run — brew not yet installed)
+# Full bootstrap (first run, brew not yet installed)
 sh install.sh
 
 # Refresh dotfile symlinks only (brew already installed)
 sh install.sh
 
-# Install Claude Code marketplace plugins (manual — see .agents/claude/plugins.md)
+# Install Claude Code marketplace plugins (manual, see .agents/claude/plugins.md)
 ```
 
 ## Browser use
