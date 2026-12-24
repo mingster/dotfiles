@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests the per-reviewer wall timeout, the fallback and the diff-scope FAIL rule of script/pr-review.sh (#2450).
+# Tests the per-reviewer wall timeout, the shared time budget (#2942), the fallback and the diff-scope FAIL rule of script/pr-review.sh (#2450).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -95,6 +95,7 @@ case "$1" in
       echo "$FAKE_CONF_ERR" >&2
       exit 1
     elif [[ "$*" == *"/pulls/"*"/files"* ]]; then
+      if [ -f "$FAKE/files-json" ]; then cat "$FAKE/files-json"; exit 0; fi
       {
         [ -f "$FAKE/files" ] && cat "$FAKE/files"
         [ -f "$FAKE/files-api-lines" ] && cat "$FAKE/files-api-lines"
@@ -116,6 +117,7 @@ cat > "$tmp/gate" <<'F'
 #!/usr/bin/env bash
 echo "$*" >> "$FAKE/gate-calls"
 say() { printf '{"selected": {"provider": "%s", "model": "%s", "cli_args": ["--model", "%s"]}}\n' "$1" "$2" "$2"; }
+[ -z "${FAKE_GATE_EMPTY:-}" ] || exit 1
 case "$*" in
   *"--failed cursor:composer-test"*) say claude sonnet ;;
   *"--failed claude:sonnet"*) say cursor composer-test ;;
@@ -127,6 +129,9 @@ cat > "$tmp/bin/claude" <<'F'
 #!/usr/bin/env bash
 echo "$*" > "$FAKE/claude-args"
 [ -z "${FAKE_CLAUDE_FAST:-}" ] || { printf 'Review: PASS\nok\n'; exit 0; }
+[ -z "${FAKE_CLAUDE_SKIP:-}" ] || skip-clock "$FAKE_CLAUDE_SKIP"
+[ -z "${FAKE_CLAUDE_MALFORMED:-}" ] || { echo "no verdict"; exit 0; }
+[ -z "${FAKE_CLAUDE_LATE:-}" ] || { printf 'Review: PASS\nok\n'; exit 0; }
 sleep 300 &
 echo "$!" >> "$FAKE/sleep-pids"
 wait
@@ -134,8 +139,20 @@ F
 cat > "$tmp/bin/agent" <<'F'
 #!/usr/bin/env bash
 echo agent >> "$FAKE/agent-calls"
+[ -z "${FAKE_AGENT_SKIP:-}" ] || skip-clock "$FAKE_AGENT_SKIP"
 [ -z "${FAKE_AGENT_SLOW:-}" ] || { sleep 300 & echo "$!" >> "$FAKE/sleep-pids"; wait; }
 printf 'Review: PASS\nfallback ok\n'
+F
+# The script reads the time with `date +%s`: skip-clock moves that clock ahead, so 480 s pass in no time.
+cat > "$tmp/bin/date" <<'F'
+#!/usr/bin/env bash
+[ "$*" = +%s ] || exec /bin/date "$@"
+echo $(($(/bin/date +%s) + $(cat "$FAKE/clock" 2>/dev/null || echo 0)))
+F
+cat > "$tmp/bin/skip-clock" <<'F'
+#!/usr/bin/env bash
+echo $(($(cat "$FAKE/clock" 2>/dev/null || echo 0) + $1)) > "$FAKE/clock.new"
+mv "$FAKE/clock.new" "$FAKE/clock"
 F
 chmod +x "$tmp"/bin/* "$tmp/gate"
 # A first run of a fresh script can stall for seconds on a host with an exec scanner: warm every fake up first.
@@ -145,9 +162,9 @@ FAKE="$tmp" "$tmp/bin/agent" >/dev/null
 echo web/src/a.ts > "$tmp/files"
 echo '[]' > "$tmp/issue-comments.json"
 run() {
-  rm -f "$tmp/posted" "$tmp/gate-calls" "$tmp/agent-calls" "$tmp/sleep-pids" "$tmp/claude-args"
+  rm -f "$tmp/clock" "$tmp/posted" "$tmp/gate-calls" "$tmp/agent-calls" "$tmp/sleep-pids" "$tmp/claude-args"
   FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp/bin:$PATH" GITHUB_REPOSITORY=fake/o \
-    REVIEW_USAGE_GATE="$tmp/gate" AUTHOR_FAMILY=gpt PR_REVIEW_WALL_TIMEOUT_SEC="${WALL:-2}" \
+    REVIEW_USAGE_GATE="$tmp/gate" AUTHOR_FAMILY=gpt PR_REVIEW_WALL_TIMEOUT_SEC="${WALL-2}" \
     bash "$root/script/pr-review.sh" 7 "$sha" >"$tmp/out" 2>&1
 }
 orphans() {
@@ -157,6 +174,7 @@ orphans() {
   return 1
 }
 
+part_walls() {
 # 1. A slow primary is killed and the next reviewer answers.
 run || { cat "$tmp/out"; fail "timeout falls back and exits 0"; }
 grep -q "wall timeout" "$tmp/out" || fail "the timeout is logged"
@@ -184,4 +202,73 @@ grep -qE "^Review: PASS head=$sha model=sonnet" "$tmp/posted" || fail "a fast re
 grep -qi 'only for defects the PR diff introduces or exposes' "$tmp/claude-args" || fail "prompt has the diff-scope FAIL rule"
 grep -qi 'untouched code already on main is a non-blocking note' "$tmp/claude-args" || fail "prompt makes pre-existing defects a note"
 
+}
+
+# 5. #2942: with no PR_REVIEW_WALL_TIMEOUT_SEC a full tree review gets 480 s, and the fallback only what is left of 900.
+timing() { # <case> <text>
+  [ "$(grep -c review_timing "$tmp/out")" -eq 1 ] || { cat "$tmp/out"; fail "$1: exactly one timing line"; }
+  grep review_timing "$tmp/out" | grep -Fq -- "$2" || { cat "$tmp/out"; fail "$1: the timing line has $2"; }
+}
+part_budget() {
+WALL='' FAKE_CLAUDE_SKIP=481 run || { cat "$tmp/out"; fail "a fallback with time left passes"; }
+grep -q "claude sonnet hit the 480s wall timeout" "$tmp/out" || fail "a full tree review gets 480 s"
+timing "fallback" "attempts=2 timeouts=1 agent=cursor model=composer-test result=pass"
+if WALL='' FAKE_CLAUDE_SKIP=481 FAKE_AGENT_SKIP=425 FAKE_AGENT_SLOW=1 run; then fail "a spent budget must exit non-zero"; fi
+grep -qE "cursor composer-test hit the 4[01][0-9]s wall timeout" "$tmp/out" || { cat "$tmp/out"; fail "the fallback gets only the time left"; }
+grep -q "of the 900s for this review" "$tmp/out" || fail "a spent budget names the reason"
+[ ! -e "$tmp/posted" ] || fail "a spent budget posts no Review"
+timing "spent budget" "attempts=2 timeouts=2 agent=cursor model=composer-test result=timeout"
+
+}
+
+part_left() {
+# No reviewer at all: non-zero, no post, and still one timing line.
+if FAKE_GATE_EMPTY=1 run; then fail "no reviewer must exit non-zero"; fi
+[ ! -e "$tmp/posted" ] || fail "no reviewer posts nothing"
+timing "no reviewer" "attempts=0 timeouts=0 agent=none model=none result=no_reviewer"
+
+# 6. Under 120 s left no new attempt starts, after a timeout and after a malformed answer.
+if WALL=800 FAKE_CLAUDE_SKIP=801 run; then fail "under 120 s left must exit non-zero"; fi
+[ ! -e "$tmp/agent-calls" ] && [ ! -e "$tmp/posted" ] || fail "under 120 s left starts no fallback and posts nothing"
+timing "under 120 s" "attempts=1 timeouts=1 agent=claude model=sonnet result=timeout"
+if WALL=890 FAKE_CLAUDE_SKIP=800 FAKE_CLAUDE_MALFORMED=1 run; then fail "a malformed answer under 120 s left must exit non-zero"; fi
+[ ! -e "$tmp/posted" ] || fail "a malformed answer posts nothing"
+timing "malformed under 120 s" "attempts=1 timeouts=0 agent=claude model=sonnet result=timeout"
+
+}
+
+part_sides() {
+# 7. The small checkout gets 300 s.
+echo '[{"filename":"web/src/a.ts","additions":1,"deletions":0}]' > "$tmp/files-json"
+WALL='' FAKE_CLAUDE_SKIP=301 run || { cat "$tmp/out"; fail "a small checkout fallback passes"; }
+grep -q "claude sonnet hit the 300s wall timeout" "$tmp/out" || { cat "$tmp/out"; fail "a small checkout review gets 300 s"; }
+timing "small checkout" "checkout=small source=api files=1 lines=1"
+rm -f "$tmp/files-json"
+
+# 8. Each side of a dual review (a money path) has its own 900 s: 850 s on the first side leave the second its full limit.
+echo web/src/lib/payment/pay.ts > "$tmp/files"
+WALL=890 FAKE_CLAUDE_SKIP=850 FAKE_CLAUDE_LATE=1 run || { cat "$tmp/out"; fail "a dual review counts each side alone"; }
+timing "dual" "attempts=2 timeouts=0"
+}
+
+parts="walls budget left sides"
+base=$tmp
+pids=()
+for part in $parts; do
+  mkdir "$base/$part"
+  cp -R "$base/bin" "$base/gate" "$base/files" "$base/issue-comments.json" "$base/$part/"
+  # set -e stays on in here, so do not call the part from an if, && or ||. The last line proves it ran to the end.
+  ( tmp=$base/$part; "part_$part"; echo "part $part done" ) >"$base/$part.log" 2>&1 &
+  pids+=($!)
+done
+failed=0 i=0
+for part in $parts; do
+  rc=0; wait "${pids[$i]}" || rc=$?
+  i=$((i + 1))
+  if [ "$rc" -ne 0 ] || [ "$(tail -n 1 "$base/$part.log")" != "part $part done" ]; then
+    failed=1; echo "FAILED part $part (exit $rc)"
+  fi
+  [ "$failed" -eq 0 ] || cat "$base/$part.log"
+done
+[ "$failed" -eq 0 ] || exit 1
 echo "pr-review-timeout tests passed"
