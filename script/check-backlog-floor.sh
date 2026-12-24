@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check unassigned ready-for-agent supply against the fleet floor (work_order.backlog_floor, default 6)
+# Check unassigned ready-for-agent supply against the fleet floor (work_order.backlog_floor, default 10)
 # and list merged docs/intent/*/tickets.md files ready to convert with /to-tickets (#2744).
 # Usage: check-backlog-floor.sh [-h | --help] [--config FILE] [--repo owner/name]... [--root owner/name=/path]... [--floor N] [--target N]
 # Config discovery: --config, $FLEET_WATCH_CONFIG, ~/.claude/state/fleet-watch-elon.json,
@@ -348,7 +348,7 @@ if floor_arg:
     floor = int(floor_arg)
 else:
     raw_floor = work_order_cfg.get("backlog_floor")
-    floor = raw_floor if isinstance(raw_floor, int) and not isinstance(raw_floor, bool) and raw_floor >= 0 else 6
+    floor = raw_floor if isinstance(raw_floor, int) and not isinstance(raw_floor, bool) and raw_floor >= 0 else 10
 target = int(os.environ.get("TARGET_ARG") or "15")
 
 total_ready = 0

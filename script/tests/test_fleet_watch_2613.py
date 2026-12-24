@@ -1,4 +1,4 @@
-"""#2613: the backlog sweep starts one read only architect-pm with a lint clean brief and the role's picked model."""
+"""#2613: the backlog sweep starts one architect-pm with a lint clean brief and the role's picked model."""
 import os
 import subprocess
 import sys
@@ -82,12 +82,26 @@ class BacklogSweep(unittest.TestCase):
                     proc = subprocess.run(['bash', str(LINT), spec, *target], capture_output=True, text=True, env=env, check=False)
                     self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, '', ''))
 
-    def test_the_brief_is_read_only_and_names_the_four_holds(self):
+    def brief(self):
+        return Path(arg(self.starts[0], '--spec')).read_text(encoding='utf-8')
+
+    def test_the_brief_names_the_four_holds_and_leaves_held_issues_alone(self):
         self.run_pass()
-        text = Path(arg(self.starts[0], '--spec')).read_text(encoding='utf-8')
         for part in ('`blocked`', '`deferred`', '`tracking`', '`owner`', 'Refs #0', 'Setup: none',
-                     '## Allowed files\nNone', 'No label, issue or file was changed'):
-            self.assertIn(part, text)
+                     '## Allowed files\nNone', 'No issue that was open before this run was changed',
+                     'Do not answer an owner decision'):
+            self.assertIn(part, self.brief())
+
+    def test_the_brief_files_accepted_specs_up_to_the_target_behind_both_checks(self):  # #2943
+        self.run_pass()
+        for part in ('Ready supply is 0', 'The target is 15', 'at most 15 tickets', 'says Accepted', '3 or 4 groups',
+                     'brief-lint.sh --issue-body', 'check-issue-overlap.sh', 'file nothing', 'Never invent work'):
+            self.assertIn(part, self.brief())
+        self.assertNotIn('{', self.brief())
+
+    def test_the_brief_target_never_ends_under_a_raised_floor(self):  # #2943
+        self.assertIn('at most 3 tickets', fw.backlog_sweep_brief({}, 12))
+        self.assertIn('The target is 20, so file at most 18 tickets', fw.backlog_sweep_brief({'work_order': {'backlog_floor': 20}}, 2))
 
     def test_no_pick_starts_nothing_and_counts_no_failure(self):
         for pick in (None, {'selected': None, 'candidates': []}):
