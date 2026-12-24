@@ -76,9 +76,9 @@ and terminal close runs before those steps.
 
 `script/wrap-up.sh --daily [--dry-run|--apply]` is one round of the same machinery, twice a day at 10:00 and 22:00 on every Orca host (issue #1533; owner 2026-11-26). It takes its own lock, log, detail log and failure streak (`wrap-up-daily.*`), so it never blocks or counts against the 10 minute round. A dry run prints everything it would delete and removes nothing: run `~/dotfiles/script/wrap-up.sh --daily --dry-run` on any host. The default with no flag is `--apply`, like `--scheduled`.
 
-How a round splits its time (#2898): each repo gets a share by its number of worktrees, at least 30 seconds each, so the repo with the most to clean gets the most time. The weekly cache cleanup starts after the repos, so it does not run beside their deletes.
+How a round splits its time (#2898): each repo gets a share by its number of worktrees, at least 30 seconds each, so the repo with the most to clean gets the most time. The first repo also does the host-wide work, so it never gets less than an equal share. The weekly cache cleanup starts after the repos, so it does not run beside their deletes.
 
-A dead worktree is removed in this order (#2898): its read only folders are made writable (real folders only, never through a link into the shared store), its `node_modules` and `.node_modules.store-tmp.*` folders go, then Orca or git removes the rest. When time runs out during the module folders, the worktree is still clean and the next round finishes it. A kept worktree is never changed this way.
+A dead worktree is removed in this order (#2898): its read only folders are made writable (real folders only, never through a link into the shared store), its `node_modules`, `.node_modules.store-tmp.*` and `.next` folders go, then Orca or git removes the rest. When time runs out during those folders, the worktree is still clean and the next round finishes it. No remove starts after the time limit, and running out of time does not fail the round. The finished worktree sweep works the same way. A kept worktree is never changed this way.
 
 What a round does, in order:
 

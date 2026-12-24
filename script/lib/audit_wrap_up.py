@@ -141,7 +141,11 @@ def main(argv=None):
             reason = "timed out" if isinstance(exc, subprocess.TimeoutExpired) else " ".join(str(exc).split())[:160]
             print(f"W\t{host} could not be read ({reason}); its wrap-up and disk are unknown")
             continue
-        for kind, detail in judge(host, free_kb, log, args.now):
+        try:
+            results = list(judge(host, free_kb, log, args.now))
+        except ValueError as exc:  # a damaged log line must not stop the other hosts
+            results = [("W", f"{host} has an unreadable time in its wrap-up log ({exc}); its wrap-up is unknown")]
+        for kind, detail in results:
             print(f"{kind}\t{detail}")
     return 0
 

@@ -33,7 +33,8 @@ cat > "$tmp/bin/orca" <<'FAKE'
 case "$*" in
   'worktree list --json') printf '{"ok":true,"result":{"worktrees":%s,"truncated":false}}\n' "${FAKE_WTS:-[]}" ;;
   'worktree rm --worktree id:'*) echo "$*" >> "$RM_LOG"; rm -rf "${4#id:}" ;;
-  'worktree rm --worktree path:'*) echo "$*" >> "$RM_LOG"; [ "${FAKE_ORCA_RM:-ok}" = ok ] || exit 1; rm -rf "${4#path:}" 2>> "$RM_LOG" ;;
+  'worktree rm --worktree path:'*) echo "$*" >> "$RM_LOG"; [ ! -e "${4#path:}/web/.next" ] || echo 'build cache left' >> "$RM_LOG"
+    case "${FAKE_ORCA_RM:-ok}" in ok) ;; slow) sleep 60 ;; *) exit 1 ;; esac; rm -rf "${4#path:}" 2>> "$RM_LOG" ;;
   'terminal list --json') echo '{"ok":true,"result":{"terminals":[]}}' ;;
   'environment list'*) echo '{"ok":true,"result":{"environments":[]}}' ;;
   *run-list*) echo '{"ok":true,"result":{"runs":[{"id":"run-1"}]}}' ;;
@@ -54,7 +55,7 @@ fixture() { # a repo with a shared store entry next to it
   git init -q --bare "$d/origin"
   git init -q -b main "$d/repo"
   git -C "$d/repo" config user.email t@example.invalid; git -C "$d/repo" config user.name T
-  printf 'node_modules\n' > "$d/repo/.gitignore"; mkdir "$d/repo/web"; echo app > "$d/repo/web/app.ts"
+  printf 'node_modules\n.next\n' > "$d/repo/.gitignore"; mkdir "$d/repo/web"; echo app > "$d/repo/web/app.ts"
   git -C "$d/repo" add -A; git -C "$d/repo" commit -qm initial
   git -C "$d/repo" remote add origin "$d/origin"; git -C "$d/repo" push -q -u origin main
   mkdir -p "$d/store/pkg"; echo x > "$d/store/pkg/index.js"; chmod 0444 "$d/store/pkg/index.js"; chmod 0555 "$d/store/pkg" "$d/store"
@@ -75,6 +76,7 @@ for kind in plain strict prune; do
   readonly_tree "$d/dead/web/.node_modules.store-tmp.123"
   readonly_tree "$d/dead/node_modules"
   ln -s "$d/store" "$d/dead/web/node_modules"
+  mkdir "$d/dead/web/.next"; echo x > "$d/dead/web/.next/cache"
   case "$kind" in
     plain) run_wrap ;;
     strict) WRAP_UP_STRICT_KEEP=1 run_wrap ;;
@@ -84,6 +86,7 @@ for kind in plain strict prune; do
   check "$kind: the run ends ok" test "$rc" -eq 0
   check "$kind: no Permission denied line" not grep -q 'Permission denied' "$d/out" "$RM_LOG"
   check "$kind: one remove call" test "$(grep -c 'worktree rm' "$RM_LOG")" -eq 1
+  check "$kind: the build cache goes before Orca's remove" not grep -q 'build cache left' "$RM_LOG"
   check "$kind: git no longer lists it" bash -c '! git -C "$1/repo" worktree list | grep -q "$1/dead"' _ "$d"
   check "$kind: the linked store keeps its mode" has_mode "$d/store/pkg" 555
   check "$kind: the linked store keeps its files" test -f "$d/store/pkg/index.js"
@@ -105,6 +108,21 @@ check 'it says why' grep -q 'removal ran out of time' "$d/out"
 check 'the worktree is still clean' test -z "$(git -C "$d/dead" status --porcelain)"
 run_wrap
 check 'the next run removes it' test ! -e "$d/dead"
+
+# Orca's remove uses up the time: git's own remove is not started after the deadline, so nothing is cut off mid delete.
+fixture; merged_worktree dead "$d/dead"
+FAKE_ORCA_RM=slow WRAP_UP_CALL_TIMEOUT=60 WRAP_UP_TOTAL_TIMEOUT=12 run_wrap
+check 'past the deadline: the worktree is kept whole' test -f "$d/dead/web/app.ts"
+check 'past the deadline: still clean' test -z "$(git -C "$d/dead" status --porcelain 2>&1)"
+check 'past the deadline: deferred, not failed' test "$rc" -eq 0
+check 'past the deadline: it says why' grep -q 'removal ran out of time' "$d/out"
+
+# git's remove itself times out: deferred too.
+fixture; merged_worktree dead "$d/dead"; real_git=$(command -v git)
+mkdir -p "$d/slow"; printf '#!/bin/sh\ncase "$*" in "worktree remove"*) sleep 60 ;; esac\nexec "%s" "$@"\n' "$real_git" > "$d/slow/git"; chmod +x "$d/slow/git"
+PATH="$d/slow:$PATH" FAKE_ORCA_RM=fail WRAP_UP_TOTAL_TIMEOUT=12 run_wrap
+check 'a git remove that times out is deferred, not failed' test "$rc" -eq 0
+check 'and it says so' grep -q 'removal ran out of time' "$d/out"
 
 # --- Kept worktrees are not touched ---
 # <label> <reason in the output>: the read only folder in $d/kept is still there with its mode.
@@ -167,18 +185,29 @@ check 'orca-rh: lead-train is named' grep -q 'orca-rh/lead-train (lead worktree)
 
 # Orca lists these worktrees too, so the finished worktree sweep sees them. A merged PR at the same commit makes both settled.
 fixture; rm -rf "$tmp/orca-rh"
-for name in lead-train other; do git -C "$d/repo" worktree add -q --detach "$tmp/orca-rh/$name" main; age "$tmp/orca-rh/$name"; done
+for name in lead-train other wip; do git -C "$d/repo" worktree add -q --detach "$tmp/orca-rh/$name" main; done
+git -C "$tmp/orca-rh/wip" commit -qm wip --allow-empty
+readonly_tree "$tmp/orca-rh/other/node_modules"
+for name in lead-train other wip; do age "$tmp/orca-rh/$name"; done
 head=$(git -C "$d/repo" rev-parse main)
-readonly_tree "$tmp/orca-rh/other/node_modules"; age "$tmp/orca-rh/other"
-git init -q -b main "$d/elsewhere" # wrap-up walks this repo, so only the sweep can reach the two
+# wrap-up walks this other repo, which has none of those commits, so only the sweep can reach the worktrees.
+git init -q -b main "$d/elsewhere"
 git -C "$d/elsewhere" -c user.name=T -c user.email=t@example.invalid commit -qm c --allow-empty
 git -C "$d/elsewhere" remote add origin "$d/origin2"; git init -q --bare "$d/origin2"; git -C "$d/elsewhere" push -q -u origin main
-git -C "$d/elsewhere" fetch -q "$d/repo" main; git -C "$d/elsewhere" push -q -f origin "$head:refs/heads/main"
 FAKE_PRS="[{\"number\":7,\"headRefName\":\"gone\",\"headRefOid\":\"$head\",\"state\":\"MERGED\"}]"
-export FAKE_WTS="[{\"id\":\"$tmp/orca-rh/lead-train\",\"path\":\"$tmp/orca-rh/lead-train\"},{\"id\":\"$tmp/orca-rh/other\",\"path\":\"$tmp/orca-rh/other\"}]"
-rc=0; bash "$wrap_up" --repo "$d/elsewhere" --apply > "$d/out" 2>&1 || rc=$?
+FAKE_WTS=$(for name in lead-train other wip; do printf '{"id":"%s","path":"%s"}\n' "$tmp/orca-rh/$name" "$tmp/orca-rh/$name"; done | jq -sc .); export FAKE_WTS
+run_elsewhere() { rc=0; bash "$wrap_up" --repo "$d/elsewhere" --apply > "$d/out" 2>&1 || rc=$?; }
+mkdir -p "$d/slow"; cp "$tmp"/case*/slow/rm "$d/slow/rm"
+PATH="$d/slow:$PATH" WRAP_UP_TOTAL_TIMEOUT=12 run_elsewhere
+check 'sweep out of time: deferred, not failed' test "$rc" -eq 0
+check 'sweep out of time: the worktree is still clean' test -z "$(git -C "$tmp/orca-rh/other" status --porcelain 2>&1)"
+check 'sweep out of time: it says why' grep -q 'Kept finished worktree .*/other (removal ran out of time, next round)' "$d/out"
+check 'sweep out of time: the next one is not started' grep -q 'Kept finished worktree .*/wip (time limit reached, next round)' "$d/out"
+age "$tmp/orca-rh/other"
+run_elsewhere
 unset FAKE_WTS
-check 'sweep: a merged idle one goes, 0555 node_modules included' test ! -e "$tmp/orca-rh/other"
+check 'sweep: one not merged in its own repo stays' test -d "$tmp/orca-rh/wip"
+check 'sweep: a merged idle one of another repo goes, 0555 node_modules included' test ! -e "$tmp/orca-rh/other"
 check 'sweep: lead-train is never swept' test -d "$tmp/orca-rh/lead-train"
 check 'sweep: lead-train is named' grep -q 'Kept finished worktree .*/lead-train (lead worktree)' "$d/out"
 
@@ -196,17 +225,21 @@ cat > "$d/bin/orca" <<FAKE
 #!/usr/bin/env bash
 case "\$*" in
   'status --json') echo '{"ok":true,"result":{"runtime":{"state":"ready"}}}' ;;
-  'repo list --json') echo '{"ok":true,"result":{"repos":[{"path":"$d/big","kind":"git"},{"path":"$d/small","kind":"git"},{"path":"$d/tiny","kind":"git"}]}}' ;;
+  'repo list --json') printf '{"path":"$d/%s","kind":"git"}\n' \$REPO_ORDER | jq -sc '{ok: true, result: {repos: .}}' ;;
   *) echo '{"ok":true,"result":{}}' ;;
 esac
 FAKE
 for tool in brew bun; do cp "$d/noop.sh" "$d/bin/$tool"; done
 chmod +x "$d/bin/"* "$d/"*.sh
-PATH="$d/bin:$PATH" WRAP_UP_DAILY_LOG="$d/round.log" WRAP_UP_EXTRA_BIN='' WRAP_UP_ORCA_APP_BIN="$d/bin" WRAP_UP_LOW_DISK_GB=0 \
-  WRAP_UP_SCHEDULED_LOAD_CMD='echo 0.1' WRAP_UP_SCHEDULED_CORES_CMD='echo 4' WRAP_UP_SCHEDULED_WRAP_UP="$d/child.sh" \
-  WRAP_UP_NEXT_PRUNE="$d/noop.sh" WRAP_UP_WEEKLY_CLEAN="$d/weekly.sh" WRAP_UP_GIT_CLEAR="$d/noop.sh" WRAP_UP_SCHEDULED_ROUND_LIMIT=360 \
-  bash "$wrap_up" --daily > "$d/out" 2>&1
-for _ in $(seq 1 50); do grep -q weekly "$d/order" && break; sleep 0.1; done
+daily_round() { # <repo order>
+  rm -f "$d/order"
+  REPO_ORDER=$1 PATH="$d/bin:$PATH" WRAP_UP_DAILY_LOG="$d/round.log" WRAP_UP_EXTRA_BIN='' WRAP_UP_ORCA_APP_BIN="$d/bin" WRAP_UP_LOW_DISK_GB=0 \
+    WRAP_UP_SCHEDULED_LOAD_CMD='echo 0.1' WRAP_UP_SCHEDULED_CORES_CMD='echo 4' WRAP_UP_SCHEDULED_WRAP_UP="$d/child.sh" \
+    WRAP_UP_NEXT_PRUNE="$d/noop.sh" WRAP_UP_WEEKLY_CLEAN="$d/weekly.sh" WRAP_UP_GIT_CLEAR="$d/noop.sh" WRAP_UP_SCHEDULED_ROUND_LIMIT=360 \
+    bash "$wrap_up" --daily > "$d/out" 2>&1
+  for _ in $(seq 1 50); do grep -q weekly "$d/order" && break; sleep 0.1; done
+}
+daily_round 'big small tiny'
 share() { awk -v r="$1" '$1 == r { print $2 }' "$d/order"; }
 # Equal shares gave 70 s here: (360 - 60) / 3 - 30.
 check 'the repo with 21 worktrees gets most of the round' test "$(share big)" -ge 150
@@ -214,6 +247,11 @@ check 'half of that is for its worktrees' test "$(awk '$1 == "big" { print $3 }'
 check 'and still leaves the later repos their floor' test "$(share big)" -le 210
 check 'the small repos keep at least 30 s' test "$(share small)" -ge 30 -a "$(share tiny)" -ge 30
 check 'the weekly cleanup starts after the repos' test "$(tail -n 1 "$d/order")" = weekly
+# The first repo also does the host-wide work, so a small one keeps the equal share (a second or two of the round is gone).
+daily_round 'small big tiny'
+check 'a small repo listed first gets at least the equal share' test "$(share small)" -ge 65
+check 'and the big one still gets most of the rest' test "$(share big)" -ge 120
+check 'and the last one its floor' test "$(share tiny)" -ge 30
 
 # --- Linux timer ---
 d="$tmp/linux"; mkdir -p "$d/bin" "$d/home/.orca/cli/bin"

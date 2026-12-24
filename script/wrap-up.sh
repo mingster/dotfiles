@@ -624,6 +624,8 @@ scheduled_round() {
       [ "$avail" -ge "$(( repos_left * per_repo_floor ))" ] || avail=$left
       fair_share=$(( avail * ${daily_weights[repo_seen-1]:-1} / (weight_left > 0 ? weight_left : 1) ))
       weight_left=$(( weight_left - ${daily_weights[repo_seen-1]:-1} ))
+      # The first repo also does the host-wide work, the sweep of every repo's finished worktrees included: never under an equal share.
+      if [ -z "$host_wide_done" ] && [ "$fair_share" -lt "$(( avail / repos_left ))" ]; then fair_share=$(( avail / repos_left )); fi
       # A large share still leaves each later repo its floor and git_clear its reserve.
       [ "$later_repos" -eq 0 ] || [ "$fair_share" -le "$(( avail - later_repos * per_repo_floor ))" ] || fair_share=$(( avail - later_repos * per_repo_floor ))
       [ "$later_repos" -eq 0 ] || fair_share=$(( fair_share - kill_grace ))
@@ -2575,15 +2577,16 @@ guarded_orca_worktree_rm() { # <counter> <label> <path> [hostId]
   guard_keep "$counter" "$label" 'orca worktree rm failed'
   return 1
 }
-# Makes a dead worktree deletable and drops its module folders first, within the time left (#2898). They are nearly all of
-# the files and ignored by git, so a delete cut short here leaves a clean worktree for the next round. Orca's or git's own
-# remove cut short leaves tracked files missing, which every later round keeps as uncommitted changes. Returns 124 when the time ran out.
-guarded_clear_modules() { # <path>: only from guarded_worktree_remove, after its checks
+# Makes a dead worktree deletable and drops its module folders and build caches first, within the time left (#2898). They are
+# nearly all of the files and ignored by git, so a delete cut short here leaves a clean worktree for the next round. Orca's or
+# git's own remove cut short leaves tracked files missing, which every later round keeps as uncommitted changes. Returns 124
+# when the time ran out.
+guarded_clear_modules() { # <path>: only from guarded_worktree_remove and guarded_finished_worktree_rm, after their checks
   local left=$((deadline-SECONDS)) rc=0
   [ "$left" -ge 1 ] || return 124
   export -f dirs_writable
   run_limited "$left" bash -c 'dirs_writable "$1"
-    find "$1" -name .git -prune -o -type d \( -name node_modules -o -name ".node_modules.store-tmp.*" \) -prune -exec rm -rf -- {} + 2>/dev/null
+    find "$1" -name .git -prune -o -type d \( -name node_modules -o -name ".node_modules.store-tmp.*" -o -name .next \) -prune -exec rm -rf -- {} + 2>/dev/null
     exit 0' _ "$1" || rc=$?
   [ "$rc" -ne 124 ] || return 124
 }
@@ -2615,11 +2618,18 @@ guarded_worktree_remove() { # <counter> <label> <path> [--force]
     fi
   fi
   # A non-zero exit after the worktree is already gone is a finished remove, not a failure.
-  left=$((deadline-SECONDS)); [ "$left" -ge 10 ] || left=10
-  run_limited "$left" git worktree remove ${4:+"$4"} -- "$3" || remove_rc=$?
+  # Past the deadline it is not started. A started one gets at least 10 s, so it is not cut off mid delete.
+  left=$((deadline-SECONDS))
+  if [ "$left" -lt 1 ] && [ -d "$3" ]; then remove_rc=124
+  else
+    [ "$left" -ge 10 ] || left=10
+    run_limited "$left" git worktree remove ${4:+"$4"} -- "$3" || remove_rc=$?
+  fi
   git worktree prune
   if worktree_present_after_remove "$3"; then
-    if [ "$remove_rc" -ne 0 ]; then
+    if [ "$remove_rc" -eq 124 ]; then
+      defer_item "$2" 'removal ran out of time'; guard_keep "$1" "$2" 'removal ran out of time, next round'
+    elif [ "$remove_rc" -ne 0 ]; then
       echo "Warning: could not remove $2; kept." >&2; fail_item "$2" 'remove failed'; guard_keep "$1" "$2" 'remove failed'
     else
       echo "Warning: $2 still present after remove; kept." >&2
@@ -2813,11 +2823,13 @@ worktree_budget_spent() {
 # Worktrees that remote-heavy.sh made under ~/orca-rh for a run on this host (#2898). Any of them goes only when its commit is
 # merged and nothing in it changed for 24 hours; a lead-* one (lead-train) is reused by every train and always stays.
 orca_rh_root=$(real "${WRAP_UP_ORCA_RH_ROOT:-$HOME/orca-rh}")
-commit_merged() { # <sha>: in origin/main, or part of a merged PR
+# Asked in the worktree's own repo, since the sweep sees every repo's. merged-heads holds this run's repo only, so the sweep keeps
+# another repo's squash merged one for that repo's own run.
+commit_merged() { # <worktree> <sha>: in origin/main, or part of a merged PR
   local m
-  git merge-base --is-ancestor "$1" origin/main 2>/dev/null && return 0
+  git -C "$1" merge-base --is-ancestor "$2" origin/main 2>/dev/null && return 0
   while IFS= read -r m; do
-    git merge-base --is-ancestor "$1" "$m" 2>/dev/null && return 0
+    git -C "$1" merge-base --is-ancestor "$2" "$m" 2>/dev/null && return 0
   done < "$tmp/merged-heads"
   return 1
 }
@@ -2826,7 +2838,7 @@ orca_rh_kept() { # <path> <head>: true with why set when it stays; false leaves 
   case "${1#"$orca_rh_root"/}" in lead-*) why='lead worktree'; return 0 ;; esac
   if [ -e "$1.lock" ]; then why='a remote run holds its lock'; return 0; fi
   if WRAP_UP_RECENT_MIN=1440 recent_worktree "$1"; then why='remote run worktree changed in the last 24 hours'; return 0; fi
-  if ! commit_merged "$2"; then why='remote run worktree not merged'; return 0; fi
+  if ! commit_merged "$1" "$2"; then why='remote run worktree not merged'; return 0; fi
   return 1
 }
 # The prune keeps only active work and the race guards; the policy keeps of the chain below do not apply (#1853).

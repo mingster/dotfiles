@@ -94,6 +94,10 @@ audit gone garbled
 check 'an unreachable host is a warning' has '^WARN wrap-up: gone could not be read \(ssh: connect'
 check 'an unreadable disk is a warning' has '^WARN wrap-up: garbled disk space unreadable'
 check 'neither is a finding' hasnt '^FINDING'
+host broken "$(gb 200)" "${ok_line/2026-12-23T/2026-13-99T}"
+audit broken full
+check 'a bad timestamp is a warning for that host' has '^WARN wrap-up: broken .*unreadable time'
+check 'and the hosts after it are still checked' has '^FINDING wrap-up: full LOW_DISK'
 audit '-oProxyCommand=x'
 check 'a host name that looks like an option is refused' has 'WARN wrap-up: bad host name'
 
