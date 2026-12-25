@@ -365,7 +365,7 @@ cmd_receive() {
       dest=$hdir/$rel
       [ -L "$dest" ] && rm -f -- "$dest"
       [ ! -L "$hdir" ] && [ -d "$hdir" ] && [ "$(cd -P -- "$hdir" && pwd -P)" = "$hdir" ] || fail "receive: helpers folder path changed"
-      mv -f -- "$hpayload/$rel" "$dest" && chmod -- 755 "$dest" || fail "receive: cannot install helper $rel"
+      chmod -- 755 "$hpayload/$rel" && mv -f -- "$hpayload/$rel" "$dest" || fail "receive: cannot install helper $rel"
     done < <(cd "$hpayload" && find -P . -mindepth 1 -type f -print0)
   fi
 }
