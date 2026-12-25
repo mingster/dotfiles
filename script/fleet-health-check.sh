@@ -204,8 +204,27 @@ launchagent_jobs() { # <launchctl> <uid>
   done <<< "$list"
 }
 
+# Prints "<label><tab><program>" for one plist, both empty when it cannot be read. plutil is only on a Mac.
+# launchd accepts "--" inside an XML comment and the Python parser does not, so comments go first.
+launchagent_plist() { # <file>
+  bounded 8 python3 -c '
+import plistlib, re, sys
+try:
+    with open(sys.argv[1], "rb") as f:
+        data = f.read()
+    if not data.startswith(b"bplist"):
+        data = re.sub(rb"<!--.*?-->", b"", data, flags=re.S)
+    job = plistlib.loads(data)
+    program = (job.get("ProgramArguments") or [job.get("Program")])[0]
+    fields = [v if isinstance(v, str) else "" for v in (job.get("Label"), program)]
+except Exception:
+    fields = ["", ""]
+sys.stdout.buffer.write("\t".join(fields).encode() + b"\n")
+' "$1" 2>/dev/null
+}
+
 launchagent_files() { # <LaunchAgents dir>
-  local dir=$1 file base label program
+  local dir=$1 file base label program fields
   for file in "$dir"/*; do
     [ -e "$file" ] || continue
     base=${file##*/}
@@ -220,14 +239,13 @@ launchagent_files() { # <LaunchAgents dir>
     case "$base" in
       com.apple.* | *.disabled | *.bak | *.bak[!a-zA-Z]*) continue ;;
     esac
-    label=$(plutil -extract Label raw -o - -- "$file" 2>/dev/null) || label=""
+    fields=$(launchagent_plist "$file") || { echo "launchagent P2 python3: cannot read plist files"; return 0; }
+    label=${fields%%$'\t'*} program=${fields#*$'\t'}
     if [ -z "$label" ]; then
       echo "launchagent P2 $base: no Label"
       continue
     fi
     case "$label" in com.apple.*) continue ;; esac
-    program=$(plutil -extract ProgramArguments.0 raw -o - -- "$file" 2>/dev/null) || program=""
-    [ -n "$program" ] || program=$(plutil -extract Program raw -o - -- "$file" 2>/dev/null) || program=""
     [ -n "$program" ] || continue
     launchagent_program_exists "$program" || echo "launchagent P2 $label: program missing $program"
   done

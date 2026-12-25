@@ -286,7 +286,7 @@ Each automation runs a shell precheck that exits `1` when done, so Orca starts n
 
 ### LaunchAgents
 
-The `launchagents` check reads `~/Library/LaunchAgents` on a Mac and the jobs `launchctl list` shows for that user. It is read only. It never deletes, unloads, or rewrites a job, and it never calls `osascript` or `sfltool`. A host that is not a Mac, or a Mac with no `launchctl` or no such folder, is OK.
+The `launchagents` check reads `~/Library/LaunchAgents` on a Mac and the jobs `launchctl list` shows for that user. It is read only. It never deletes, unloads, or rewrites a job, and it never calls `osascript` or `sfltool`. It reads each plist with `python3`, and a Mac where `python3` does not run gets a P2 that says so. A host that is not a Mac, or a Mac with no `launchctl` or no such folder, is OK.
 
 P1 means a loaded job is in a crash loop: `state` is `spawn scheduled`, or the last exit code is not zero and `runs` is 20 or more, or a KeepAlive job has exited and started again more than once. P2 means a loaded job that is not running whose last exit code is not zero, a plist whose `Program` or first `ProgramArguments` file is not on disk, a plist with no `Label`, or a leftover `.disabled` or `.bak` file in that folder (including `.bak` with a suffix, such as `.bak1`). Labels under `com.apple.*` are skipped. A job that is running is healthy even when an older exit code was not zero, unless it is already a crash loop. When every job is healthy and nothing is left over, the check is OK.
 

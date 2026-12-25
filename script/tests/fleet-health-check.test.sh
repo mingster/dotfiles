@@ -379,7 +379,9 @@ esac
 EOF
   printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$*" >> "$HOME/forbidden.log"; exit 9' > "$FAKE_HOSTS/$1/bin/osascript"
   cp "$FAKE_HOSTS/$1/bin/osascript" "$FAKE_HOSTS/$1/bin/sfltool"
-  chmod +x "$FAKE_HOSTS/$1/bin/launchctl" "$FAKE_HOSTS/$1/bin/osascript" "$FAKE_HOSTS/$1/bin/sfltool"
+  # Linux has no plutil, so a Mac run must not lean on it either.
+  printf '%s\n' '#!/usr/bin/env bash' 'exit 127' > "$FAKE_HOSTS/$1/bin/plutil"
+  chmod +x "$FAKE_HOSTS/$1/bin/"{launchctl,osascript,sfltool,plutil}
   printf '%s\n' "PID Status Label" > "$FAKE_HOSTS/$1/launchctl.list"
 }
 agent_job() { # <host> <pid> <status> <label> <print body>
@@ -403,7 +405,15 @@ no_agent_mutate() { # <host>
 agent_home laok
 agent_job laok - 0 com.example.healthy $'state = running\nruns = 2\nlast exit code = 1\nproperties = runatload'
 agent_job laok - 9 com.apple.fixture $'state = spawn scheduled\nruns = 40\nlast exit code = 9'
-agent_plist laok com.example.healthy.plist com.example.healthy /bin/echo
+printf '%s\n' '#!/usr/bin/env bash' > "$tmp/agent-program"
+chmod +x "$tmp/agent-program"
+agent_plist laok com.example.healthy.plist com.example.healthy "$tmp/agent-program"
+# launchd accepts a comment with two dashes, which strict XML does not.
+printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict><!-- runs with --quiet -->' \
+  '<key>Label</key><string>com.example.comment</string>' \
+  "<key>Program</key><string>$tmp/agent-program</string>" '</dict></plist>' > "$FAKE_HOSTS/laok/Library/LaunchAgents/com.example.comment.plist"
+python3 -c 'import plistlib, sys; plistlib.dump({"Label": "com.example.binary", "Program": sys.argv[1]}, open(sys.argv[2], "wb"), fmt=plistlib.FMT_BINARY)' \
+  "$tmp/agent-program" "$FAKE_HOSTS/laok/Library/LaunchAgents/com.example.binary.plist"
 agent_plist laok com.apple.fixture.plist com.apple.fixture /no/such/apple-program
 FLEET_HEALTH_HOSTS=laok run --check
 [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "healthy LaunchAgents exit $rc"; }
@@ -472,6 +482,15 @@ FLEET_HEALTH_LAUNCHCTL="$tmp/no-such-launchctl" FLEET_HEALTH_HOSTS=lamiss run --
 [ "$rc" = 0 ] || fail "missing launchctl exits $rc"
 said "| launchagents | ok | OK |"
 [ ! -s "$FAKE_HOSTS/lamiss/launchctl.log" ] || fail "a missing launchctl was still called"
+
+# A host whose python3 does not run says so, not that every plist lacks a Label.
+agent_home lanopy
+agent_plist lanopy com.example.healthy.plist com.example.healthy "$tmp/agent-program"
+printf '%s\n' '#!/usr/bin/env bash' 'exit 127' > "$FAKE_HOSTS/lanopy/bin/python3"
+chmod +x "$FAKE_HOSTS/lanopy/bin/python3"
+FLEET_HEALTH_HOSTS=lanopy run
+said "python3: cannot read plist files"
+if grep -Fq "no Label" "$tmp/out/fleet-health-daily.md"; then fail "a broken python3 reads as a missing Label"; fi
 
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>
