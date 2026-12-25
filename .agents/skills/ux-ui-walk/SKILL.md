@@ -28,6 +28,7 @@ A `muggle` cannot open this file: everything it needs reaches it through the bri
 
 - **DELTA** (every UI release): the changed screens, the missions that pass through them, all three steps of rule 6, the five Skeptic Operator moves, and the four trust checks.
 - **FULL** (weekly, and before a major or store release): all six missions on each platform the project ships (Web, iOS, Android, LINE), the edge stress store, every gate, the five Skeptic Operator moves, and the four trust checks.
+- **Embedded or mini-app webviews (such as LIFF), both modes:** walk each one the project ships as its own surface. Its interface differs from Web, iOS and Android, so a PASS there never covers it.
 
 ## Stage (`qa-sdet`)
 
