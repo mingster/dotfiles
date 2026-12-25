@@ -32,7 +32,7 @@
 #             A repo with none falls back to commits since 2026-11-03.
 #
 # --check adds unified repo discovery (fleet-watch repo_roots, falling back to script/team-audit.local.conf,
-# always including mingster/dotfiles per #2403) and these unified checks:
+# always including mingster/dotfiles per #2403) and six unified checks:
 #   pipeline-regression  script/check-pipeline-regression.sh --root DOTFILES
 #   agent-guide          script/check-agent-guide.sh (plus --project when .claude/skills exists)
 #   pipeline-sla         script/check-pipeline-sla.py --check --json (or TEAM_AUDIT_SLA_SNAPSHOT)
