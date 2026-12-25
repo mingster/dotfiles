@@ -5420,7 +5420,8 @@ MUGGLE_SKILLS = {"orca-emulator", "orca-emulator-android", "agent-browser"}
 MUGGLE_CODE_FETCHERS = ("gh", "git", "curl", "ssh")
 MUGGLE_FILE_COMMANDS = {"ls", "mkdir", "pwd", "sleep", "date"}
 MUGGLE_ORCA = {
-    "emulator": {"list", "devices", "attach", "tap", "gesture", "type", "button", "rotate", "ax", "kill", "shutdown"},
+    "emulator": {"list", "devices", "attach", "tap", "gesture", "type", "button", "rotate", "ax", "kill", "shutdown",
+                 "screenshot"},
     "skills": {"get"},
     "orchestration": {"check", "ask", "send", "task-update"},
 }
@@ -5494,7 +5495,11 @@ def muggle_driver_allowed(words):
             return True
         return bool(args) and args[0] in MUGGLE_BROWSER
     if name == "xcrun":
-        return len(args) == 5 and args[:2] == ["simctl", "io"] and args[3] == "screenshot"
+        if len(args) != 5 or args[0] != "simctl":
+            return False
+        if args[1] == "ui":  # light and dark only (#2953): no other display setting, flag or extra word
+            return bool(re.fullmatch(r"\w[\w-]*", args[2])) and args[3] == "appearance" and args[4] in ("dark", "light")
+        return args[1] == "io" and args[3] == "screenshot"
     if name == "adb":
         if args[:1] == ["-s"]:
             args = args[2:]
@@ -5522,10 +5527,15 @@ def check_muggle_command(command, scratch, cwd):
         if not is_file_command and not muggle_driver_allowed(words):
             muggle_deny(scratch, f"`{' '.join(words[:3])}` is not on the muggle's list. Use `orca emulator` (not `exec`), "
                         "`agent-browser`, `xcrun simctl io <device> screenshot <file>`, "
+                        "`xcrun simctl ui <device> appearance dark|light`, "
                         "`adb shell screencap -p /sdcard/<file>`, `adb pull /sdcard/<file> <file>`, "
                         "`orca orchestration check|ask|send|task-update`, and `ls`, `mkdir`, `pwd`, `sleep`, `date`.")
         device_file = {"pull": words[-2], "screencap": words[-1]}.get(words[-3]) if name == "adb" else None
+        # Every word of an Orca screenshot may be its output file, so each is held to the folder, a flag glued to a path too.
+        is_shot = words[:3] == ["orca", "emulator", "screenshot"]
         for word in words[1:]:
+            if is_shot and word.startswith("-") and "/" in word.split("=")[0]:
+                muggle_deny(scratch, f"Give the screenshot file as its own word, not inside `{word}`.")
             if re.search(r"(?i)\b(file|view-source):", word):
                 muggle_deny(scratch, "A `file:` or `view-source:` address shows files, not the product.")
             if "{" in word:
@@ -5536,7 +5546,7 @@ def check_muggle_command(command, scratch, cwd):
                 continue
             for part in word.split("="):
                 looks_like_path = part.startswith(("/", "~", ".")) or "/.." in part
-                if part is device_file or part.startswith("-") or not (is_file_command or looks_like_path):
+                if part is device_file or part.startswith("-") or not (is_file_command or is_shot or looks_like_path):
                     continue
                 if not muggle_inside(part, scratch, cwd):
                     muggle_deny(scratch, f"`{part}` is outside the scratch folder.")
