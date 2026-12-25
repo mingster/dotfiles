@@ -19,8 +19,36 @@ set_trace_summary() {
 }
 
 script_path="$DOTFILES/script/team-audit.sh"
-rc=0
-output=$(DOTFILES="$DOTFILES" bash "$script_path" --check --auto-file 2>&1) || rc=$?
+# Orca kills this job at 600 seconds and the brief needs up to 110, so the audit gets 480 at most. team-audit.sh plans
+# its own stages inside that budget; this stops the whole process group when it still runs at the end of it. The output
+# goes to a file, so what the audit printed before a stop is kept.
+budget=${TEAM_AUDIT_TIME_BUDGET_S:-480}
+case "$budget" in ''|*[!0-9]*|0*|????*) budget=480 ;; esac
+[ "$budget" -le 480 ] || budget=480
+audit_out=$(mktemp)
+set -m # the audit gets its own process group
+DOTFILES="$DOTFILES" TEAM_AUDIT_TIME_BUDGET_S="$budget" bash "$script_path" --check --auto-file >"$audit_out" 2>&1 </dev/null &
+audit_pid=$!
+set +m
+trap 'rm -f "$audit_out"' EXIT
+trap 'kill -TERM -- "-$audit_pid" 2>/dev/null; exit 143' TERM INT
+stopped=0
+while kill -0 "$audit_pid" 2>/dev/null; do
+  if [ "$SECONDS" -ge "$budget" ]; then
+    stopped=1
+    kill -TERM -- "-$audit_pid" 2>/dev/null
+    sleep 2
+    kill -KILL -- "-$audit_pid" 2>/dev/null
+    break
+  fi
+  sleep 0.2
+done
+wait "$audit_pid" 2>/dev/null
+rc=$?
+[ "$stopped" -eq 0 ] || rc=124
+output=$(cat "$audit_out")
+# 124: a check ran into a time limit, or the audit was stopped above. The brief prints every WARN line.
+[ "$rc" -ne 124 ] || output="$output"$'\n'"WARN team-audit: incomplete (audit time limit reached)"
 
 findings=0
 warns=0

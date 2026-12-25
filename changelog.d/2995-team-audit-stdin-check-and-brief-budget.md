@@ -1,0 +1,1 @@
+`team-audit.sh --check` reports scripts under `bin/` and `script/` that ignore a file argument and wait on stdin (`stdin-scripts`), and the daily audit stops at 480 seconds so the self-regression brief is always written, marked `incomplete (audit time limit reached)` when the audit was cut short (#2995).

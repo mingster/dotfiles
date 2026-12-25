@@ -8,9 +8,11 @@ import datetime as dt
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -36,6 +38,13 @@ json.dump(sys.argv[1:], open(os.environ["FAKE_ORCA_CALL"], "w"))
 FAKE_AUDIT = """#!/usr/bin/env bash
 cat "$FAKE_AUDIT_OUT"
 exit "${{FAKE_AUDIT_EXIT:-0}}"
+"""
+# Prints its findings, then hangs with a child that ignores TERM and holds the output open.
+HUNG_AUDIT = """#!/usr/bin/env bash
+cat "$FAKE_AUDIT_OUT"
+echo "budget=$TEAM_AUDIT_TIME_BUDGET_S"
+echo $$ >"$HOME/audit.pid"
+bash -c 'trap "" TERM; echo $$ >"$HOME/child.pid"; while :; do sleep 1; done'
 """
 
 CLEAN = "team-audit: clean\n## Auto-file summary (x, repo=o/r, dry_run=no)\nAUTO-FILE CLEAN: no actionable findings\n"
@@ -300,11 +309,11 @@ class DailyBriefTest(unittest.TestCase):
         self.assertEqual(self.stdout, "brief=unsaved")
         self.assertFalse(self.call.exists())
 
-    def precheck(self, brief_script, audit=CLEAN, audit_exit=0):
+    def precheck(self, brief_script, audit=CLEAN, audit_exit=0, audit_script=FAKE_AUDIT, **env):
         """Run the real precheck against a dotfiles tree with a stub audit. Return (exit code, summary, log)."""
         tree = self.home / "dotfiles"
         (tree / "script").mkdir(parents=True)
-        self.executable(tree / "script/team-audit.sh", FAKE_AUDIT)
+        self.executable(tree / "script/team-audit.sh", audit_script)
         (self.home / "audit.txt").write_text(audit)
         target = tree / "script/self-regression-daily-brief.py"
         if isinstance(brief_script, pathlib.Path):
@@ -314,7 +323,8 @@ class DailyBriefTest(unittest.TestCase):
         summary, log = self.home / "summary.txt", self.home / "daily.log"
         proc = subprocess.run(["bash", str(PRECHECK)], capture_output=True, text=True, timeout=60, env={
             **self.env, "DOTFILES": str(tree), "TEAM_AUDIT_DAILY_LOG": str(log), "FAKE_AUDIT_EXIT": str(audit_exit),
-            "FAKE_AUDIT_OUT": str(self.home / "audit.txt"), "AUTOMATION_TRACE_SUMMARY_FILE": str(summary)})
+            "FAKE_AUDIT_OUT": str(self.home / "audit.txt"), "AUTOMATION_TRACE_SUMMARY_FILE": str(summary),
+            **env})
         return proc.returncode, summary.read_text().strip(), log.read_text()
 
     def test_precheck_puts_the_brief_path_in_the_trace_summary(self):
@@ -329,6 +339,40 @@ class DailyBriefTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(summary.startswith("team-audit findings (exit 2): "), summary)
         self.assertIn("did not finish (exit 2)", self.latest.read_text())
+
+    def test_an_audit_over_its_time_budget_is_stopped_and_the_brief_is_still_delivered(self):
+        start = time.monotonic()
+        code, summary, log = self.precheck(SCRIPT, BUSY, audit_script=HUNG_AUDIT, TEAM_AUDIT_TIME_BUDGET_S="3")
+        self.assertLess(time.monotonic() - start, 40)
+        self.assertEqual(code, 0)
+        text = self.latest.read_text()
+        self.assertIn("incomplete (audit time limit reached)", text)
+        self.assertIn("## Findings today: 4 findings, audit incomplete\n", text)  # printed before the stop, so kept
+        self.assertIn("did not finish (exit 124)", self.section(text, "Degraded mode"))
+        self.assertIn("audit incomplete", self.call.read_text())
+        self.assertTrue(summary.startswith("team-audit findings (exit 124): findings=4 "), summary)
+        self.assertTrue(summary.endswith(f" brief={self.latest} notice=sent"), summary)
+        self.assertIn("WARN team-audit: incomplete (audit time limit reached)", log)
+        for name in ("audit.pid", "child.pid"):
+            with self.assertRaises(ProcessLookupError, msg=f"{name} is still running"):
+                os.kill(int((self.home / name).read_text()), 0)
+
+    def test_an_audit_that_dropped_a_check_marks_the_brief_as_time_limited(self):
+        self.precheck(SCRIPT, "WARN ci-perf: timed out, so its findings are missing\n" + CLEAN, 124)
+        self.assertIn("- team-audit: incomplete (audit time limit reached)", self.latest.read_text())
+
+    def test_a_finished_audit_is_never_marked_as_time_limited(self):
+        self.precheck(SCRIPT, BUSY)
+        self.assertNotIn("time limit reached", self.latest.read_text())
+
+    def test_the_audit_budget_never_goes_past_the_default(self):
+        for value in ("", "0", "900", "99999", "ten"):
+            with self.subTest(value=value):
+                _, _, log = self.precheck(None, audit_script='#!/usr/bin/env bash\necho "budget=$TEAM_AUDIT_TIME_BUDGET_S"\n',
+                                          TEAM_AUDIT_TIME_BUDGET_S=value)
+                self.assertIn("\nbudget=480\n", log)
+                shutil.rmtree(self.home / "dotfiles")
+                (self.home / "daily.log").unlink()
 
     def test_precheck_survives_a_crashing_brief(self):
         code, summary, log = self.precheck("raise SystemExit('boom')\n")

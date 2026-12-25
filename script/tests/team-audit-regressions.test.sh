@@ -442,5 +442,142 @@ PY
 if [ "$sync_check" = "OK" ]; then pass=$((pass+1)); echo "ok   sync issue is ready-for-agent, only the non-sync one goes to the owner"; else fail=$((fail+1)); echo "FAIL sync labels: $sync_check"; fi
 sync_run
 assert_match "an open sync issue is still deduplicated" "$out" "$code" 0 'AUTO-FILE DEDUP sync:proj: already open as #'
+
+# R11. #2995: a script that reads all of stdin and ignores its file argument is a finding, a safe one is not
+setup; withremote; with_pipeline; reset_af
+mkdir -p "$P/bin/tests" "$P/script"
+put() { cat > "$P/$1"; }
+# Flagged: bad-*
+put bin/bad-ts.ts <<'EOS'
+// Usage: bun bin/bad-ts.ts < body   (process.argv[2] is not read)
+const body = await Bun.stdin.text();
+if (!body) process.exit(1);
+EOS
+put bin/bad-fd.mjs <<'EOS'
+import fs from "node:fs";
+const conf = fs.readFileSync("conf.json", "utf8");
+const strict = process.argv.includes("--strict");
+console.log(conf, strict, fs.readFileSync(0, "utf8"));
+EOS
+put bin/bad-tty.ts <<'EOS'
+if (process.stdin.isTTY) console.log("waiting for input");
+console.log(await Bun.stdin.text());
+EOS
+put script/bad-py.py <<'EOS'
+import argparse, sys
+parser = argparse.ArgumentParser()
+parser.add_argument("cmd", choices=["a", "b"])
+parser.add_argument("--conf")
+args = parser.parse_args()
+print(open(args.conf).read(), sys.stdin.read())
+EOS
+put script/bad-json.py <<'EOS'
+import json, sys
+print(json.load(sys.stdin))
+EOS
+put script/bad-sh.sh <<'EOS'
+#!/usr/bin/env bash
+name=$1
+body="$(cat)"
+echo "$name $body"
+EOS
+put bin/bad-plain <<'EOS'
+#!/usr/bin/env bash
+cat > "$TMPDIR/copy"
+EOS
+# Safe: ok-*
+put bin/ok-argv.ts <<'EOS'
+const file = process.argv[2];
+const body = file ? await Bun.file(file).text() : await Bun.stdin.text();
+EOS
+put bin/ok-tty.ts <<'EOS'
+if (process.stdin.isTTY) {
+  console.error("Usage: bun bin/ok-tty.ts < body");
+  process.exit(2);
+}
+console.log(await Bun.stdin.text());
+EOS
+put script/ok-argv.py <<'EOS'
+import argparse, sys
+parser = argparse.ArgumentParser()
+parser.add_argument("file", nargs="?")
+args = parser.parse_args()
+print(open(args.file).read() if args.file else sys.stdin.read())
+EOS
+put script/ok-tty.py <<'EOS'
+import sys
+if sys.stdin.isatty():
+    sys.exit("usage: ok-tty.py < body")
+print(sys.stdin.read())
+EOS
+put script/ok-argv.sh <<'EOS'
+file=${1:-}
+if [ -n "$file" ]; then body=$(cat "$file"); else body=$(cat); fi
+EOS
+put script/ok-tty.sh <<'EOS'
+[ ! -t 0 ] || { echo "usage: ok-tty.sh < body" >&2; exit 2; }
+body=$(cat)
+EOS
+put script/ok-fed.sh <<'EOS'
+# body=$(cat) in a comment
+cat > "$TMPDIR/a" <<'INNER'
+body=$(cat)
+INNER
+cat >&2 <<<"$1"
+echo "$1" | cat
+echo "$1" |
+  cat > "$TMPDIR/b"
+echo '{}' | python3 -c 'import json, sys; print(json.load(sys.stdin))'
+EOS
+put bin/tests/ok-skipped.ts <<'EOS'
+console.log(await Bun.stdin.text());
+EOS
+put script/ok-listed.py <<'EOS'
+import sys
+print(sys.stdin.read())
+EOS
+put script/stdin-filters.list <<'EOS'
+# path, then the reason
+script/ok-listed.py a git hook feeds it
+script/bad-json.py
+EOS
+audit_p() {
+  out=$(TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-clean.json" \
+        TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" DOTFILES="$D" "$here/team-audit.sh" --check "$P" 2>&1); code=$?
+}
+audit_p
+flagged=$(sed -nE 's/^FINDING stdin-scripts: ([^ ]+) in .*/\1/p' <<<"$out" | LC_ALL=C sort | tr '\n' ' ')
+want="bin/bad-fd.mjs bin/bad-plain bin/bad-ts.ts bin/bad-tty.ts script/bad-json.py script/bad-py.py script/bad-sh.sh "
+if [ "$code" = 1 ] && [ "$flagged" = "$want" ]; then
+  pass=$((pass+1)); echo "ok   only scripts that ignore a file argument and wait on stdin are flagged"
+else
+  fail=$((fail+1)); echo "FAIL stdin-scripts (exit $code) got: $flagged"; echo "     want: $want"
+fi
+out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
+      TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
+      TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-clean.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" \
+      DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code=$?
+assert_match "a stdin-scripts finding is digest only" "$out" "$code" 0 '^AUTO-FILE DIGEST-ONLY stdin-scripts '
+if [ ! -s "$FAKE_GH_CREATED" ]; then pass=$((pass+1)); echo "ok   stdin-scripts opens no public issue"; else fail=$((fail+1)); echo "FAIL stdin-scripts opened an issue"; cat "$FAKE_GH_CREATED"; fi
+rm "$P"/bin/bad-* "$P"/script/bad-*
+audit_p
+assert_match "safe scripts and this repo's own scripts leave the audit clean" "$out" "$code" 0 '^team-audit: clean$'
+printf 'def broken(:\n' > "$P/script/ok-argv.py"
+audit_p
+assert_match "a script that cannot be parsed is a WARN" "$out" "$code" 0 '^WARN stdin-scripts: script/ok-argv.py in .* was not checked \(SyntaxError\)$'
+
+# R12. #2995: a small time budget stops the slow check early and the audit still ends inside that budget
+slow="$tmp/slow"; mkdir -p "$slow"
+ln -s "$here/team-audit.sh" "$slow/team-audit.sh"
+printf 'import time\ntime.sleep(300)\n' > "$slow/check-ci-perf.py"
+setup; withremote; reset_af
+start=$SECONDS
+out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_TIME_BUDGET_S=24 TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" \
+      TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" TEAM_AUDIT_LOG="$tmp/af-obs.tsv" \
+      TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" DOTFILES="$D" bash "$slow/team-audit.sh" --auto-file "$P" 2>&1); code=$?
+took=$((SECONDS - start))
+assert_match "a slow check is left out when the budget runs low" "$out" "$code" 124 '^WARN (ci-perf|team-audit): timed out'
+if [ "$took" -le 24 ]; then pass=$((pass+1)); echo "ok   the audit ends inside its budget (${took}s of 24s)"; else fail=$((fail+1)); echo "FAIL the audit took ${took}s of 24s"; fi
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
