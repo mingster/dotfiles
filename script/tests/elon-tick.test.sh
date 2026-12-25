@@ -123,11 +123,15 @@ workers() {
   printf '{"ok":true,"result":{"workers":[%s]}}' "$rows"
 }
 
-# fw_end <seconds ago>: the wrapper log holds one phase=end line that old, stamped in local time like the wrapper.
+# fw_end <seconds ago> [message]: the log of one pass that ended then: fleet-watch's own UTC line (default `pass ok`), then
+# the wrapper's phase=end line in local time.
 fw_end() {
-  printf '%s host=h automation=fleet-watch run=r phase=end exit=0 duration=30s summary=ok\n' \
-    "$(python3 -c 'import sys, time; print(time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(time.time() - int(sys.argv[1]))))' "$1")" \
-    > "$FX/fw.log"
+  python3 -c '
+import sys, time
+at, message = time.time() - int(sys.argv[1]), sys.argv[2]
+print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at)), message)
+print(time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(at)), "host=h automation=fleet-watch run=r phase=end exit=0 duration=30s summary=ok")
+' "$1" "${2:-pass ok 30.0s; live=1; started=0}" > "$FX/fw.log"
 }
 
 tick() {
@@ -169,11 +173,20 @@ expect 'W1 automation disabled' '[W1] Orca automation fleet-watch is disabled'
 reset; printf 'wrap-up-daily: enabled\n' > "$FX/fw.status"
 expect 'W1 automation missing' '[W1] Orca automation fleet-watch is missing'
 reset; fw_end 1200
-expect 'W1 no pass for 10 minutes' '[W1] Orca automation fleet-watch finished no pass in the last 10 minutes'
+expect 'W1 no pass for 10 minutes' '[W1] Orca automation fleet-watch finished no real pass (pass ok) in the last 10 minutes'
 reset; rm "$FX/fw.log"
-expect 'W1 no log' '[W1] Orca automation fleet-watch finished no pass in the last 10 minutes'
+expect 'W1 no log' '[W1] Orca automation fleet-watch finished no real pass (pass ok) in the last 10 minutes'
 
-# fleet-watch writes long head-checks receipts into the same log, after the phase=end line (#2014).
+# A pass that found no coordinator ends too, and watches nothing (#2997).
+reset; fw_end 60 'no coordinator run live=0 started=0'
+expect 'W1 only empty passes' '[W1] Orca automation fleet-watch finished no real pass (pass ok) in the last 10 minutes'
+# One real pass inside the window keeps it healthy, whatever ended after it.
+reset; fw_end 400; cp "$FX/fw.log" "$FX/fw.first"; fw_end 60 'no coordinator run live=0 started=0'
+cat "$FX/fw.first" "$FX/fw.log" > "$FX/fw.both"; mv "$FX/fw.both" "$FX/fw.log"; tick
+[[ $out == "OK nothing to do" && $rc -eq 0 ]] || fail "W1 a pass ok 400 seconds ago is still fresh"
+tests=$((tests + 1))
+
+# fleet-watch writes long head-checks receipts into the same log, after the pass lines (#2014).
 reset; for i in $(seq 300); do echo "  receipt line $i"; done >> "$FX/fw.log"; tick
 [[ $out == "OK nothing to do" && $rc -eq 0 ]] || fail "W1 fresh pass followed by 300 receipt lines is not stale"
 tests=$((tests + 1))

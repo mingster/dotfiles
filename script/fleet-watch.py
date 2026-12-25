@@ -9,7 +9,8 @@ remote of a repo_roots path. Issue scan is on when that Run exists. Fleet watch
 restarts only a verifier, rework worker, or scanned issue it started. A failed
 restart is parked once. A stall it did not start is reported once and not stopped.
 A pass that finds no coordinator Run logs `no coordinator run`,
-leaves notices queued, and exits 0.
+leaves notices queued, and exits 0. When a Run whose coordinator terminal is gone still has live workers, it alerts
+once per Run and exits 1 (#2997).
 The same pass dispatches one verifier when head-checks succeeded and the head has no Verdict, and no other Run of the
 coordinator terminal has a live verifier on that PR (#2359),
 once per head (babysit.per_pass_cap, default 2). Fix workers and shipping runs stay in issue_scan.
@@ -8931,12 +8932,13 @@ def coordinator_terminal_from_show(shown, fallback_handle):
     return ''
 
 
-def read_coordinator_run():
+def read_coordinator_run(stale_runs=None):
     """('run', {id, terminal, waiter_pattern}), ('no-run', None), or ('unread', None).
 
     unread means Orca did not answer, or a terminal check failed for another reason. That is not an
     empty run list, so the caller keeps the loaded file. A run whose terminal Orca no longer has is
-    dropped and the next local run is tried (#2611). No run left is no-run.
+    dropped and the next local run is tried (#2611). No run left is no-run. The dropped runs are added to
+    `stale_runs`, newest first, when the caller gives a list (#2997).
     """
     try:
         runs = []
@@ -8955,6 +8957,8 @@ def read_coordinator_run():
             rpc('terminal', 'show', '--terminal', chosen['coordinator_handle'].strip())
         except TerminalNotFound:
             candidates = [run for run in candidates if run is not chosen]
+            if stale_runs is not None:
+                stale_runs.append(chosen)
             continue
         except (OrcaReadError, subprocess.SubprocessError, OSError, TypeError, ValueError, KeyError):
             return 'unread', None
@@ -8979,6 +8983,40 @@ def read_coordinator_run():
     }
 
 
+STALE_RUNS_CHECKED = 10  # newest Runs with a gone coordinator terminal whose workers one pass reads (#2997)
+
+
+def stale_coordinator_parts(config, state, stale_runs):
+    """Log parts for the Runs that lost their coordinator terminal and may still have live workers (#2997).
+
+    Empty when every such Run has none. Alerts once per Run id, kept in state['stale_run_alerted']. It only reports:
+    a rebind here could leave two coordinators on one Run. An unreadable worker list is reported and not alerted."""
+    parts = []
+    for run in stale_runs[:STALE_RUNS_CHECKED]:
+        rid, terminal = run['id'].strip(), run['coordinator_handle'].strip()
+        try:
+            workers = deduplicate_workers(run_workers(rid))
+            gone_remote_dispatch_notices(workers, {}, rpc)  # marks remote rows whose terminal is gone
+            live = active_worker_count(workers)
+        except SEND_ERRORS as error:
+            print('fleet-watch: workers of stale run %s unavailable: %r' % (rid, error), file=sys.stderr)
+            live = 'unread'
+        if not live:
+            continue
+        parts.append('stale_run=%s terminal=%s live_workers=%s' % (rid, terminal, live))
+        alerted = state.setdefault('stale_run_alerted', [])
+        if live == 'unread' or rid in alerted:
+            continue
+        text = ('coordinator terminal %s of run %s is gone and %d worker(s) are still live; nothing watches them. '
+                'Start a coordinator and take the run over by hand' % (terminal, rid, live))
+        print('fleet-watch: ALERT ' + text, file=sys.stderr)
+        log_fleet_watch('ALERT ' + text)
+        command = (config.get('coordinator_watch') or {}).get('alert_command') or desktop_alert_command()
+        if run_alert(command, text):
+            alerted.append(rid)
+    return parts
+
+
 def _arm_fault_repo(config, key, armed):
     block = config.get(key)
     if not isinstance(block, dict) or not armed(block):
@@ -8992,11 +9030,15 @@ def bind_pass_config(config, read_run=None, origin_of=None):
 
     issue_scan.enabled false is kept. The pass still checks and ships PRs, and starts no new issue or rework worker.
 
-    Returns 'run', 'no-run', or 'unread'. unread leaves config unchanged.
+    Returns 'run', 'no-run', or 'unread'. unread leaves config unchanged. no-run keeps the runs whose
+    coordinator terminal is gone in config['_stale_runs'] (#2997).
     """
     if not isinstance(config, dict):
         return 'unread'
-    status, run = (read_run or read_coordinator_run)()
+    stale_runs = []
+    status, run = read_run() if read_run else read_coordinator_run(stale_runs)
+    if status == 'no-run':
+        config['_stale_runs'] = stale_runs
     if status != 'run':
         return status
     config['runs'] = [{
@@ -14311,6 +14353,14 @@ def run_alert(command, text):
         return False
 
 
+def desktop_alert_command():
+    """A macOS notification on this computer that shows its last argument; empty elsewhere, where the log is the alert."""
+    if sys.platform != 'darwin':
+        return []
+    return ['osascript', '-e', 'on run argv', '-e', 'display notification (item 1 of argv) with title "fleet-watch"',
+            '-e', 'end run']
+
+
 def this_host():
     return subprocess.run(['hostname', '-s'], capture_output=True, text=True, timeout=5).stdout.strip()
 
@@ -15766,13 +15816,20 @@ def _main():
         if done:
             finish_pass('coordinator watch')
             return 0
+    stale_parts = []
     status = bind_pass_config(config)
+    if status == 'run':
+        state.pop('stale_run_alerted', None)
     if status == 'no-run':
         config['runs'] = []
-        print('fleet-watch: ' + NO_COORDINATOR_RUN, file=sys.stderr)
-        finish_pass(NO_COORDINATOR_RUN)
+        stale_parts = stale_coordinator_parts(config, state, config.pop('_stale_runs', []))
+        message = '; '.join([NO_COORDINATOR_RUN] + stale_parts)
+        print('fleet-watch: ' + message, file=sys.stderr)
+        finish_pass(message)
+        if stale_parts:
+            save_state(args.state, state)
         if not config.get('coordinator_watch'):
-            return 0
+            return 1 if stale_parts else 0
     apply_active_run(config)
     if not config_runs(config) and not config.get('coordinator_watch'):
         watched = adopted or args.config
@@ -15783,7 +15840,7 @@ def _main():
     coordinator, done = coordinator_stage(config, state, args.state)
     if done:
         finish_pass('coordinator watch')
-        return 0
+        return 1 if stale_parts else 0
     pass_start = time.time()
     now = pass_start
 
