@@ -234,7 +234,7 @@ stub fakekill "$log"'grep -v "^$1 " "$HOME/ps" > "$HOME/ps.new"; mv "$HOME/ps.ne
 stub open "$log"'echo "fleet-host-check: 9 passed, 0 failed" > "$HOME/hostcheck"'
 stub usage-gate "$log"
 stub ps 'case "$*" in
-  "-o comm=,args= -p "*) awk -v p="${*: -1}" "\$1 == p { \$1 = \$2 = \"\"; print; f = 1 } END { exit !f }" "$HOME/ps" ;;
+  "-ww -o args= -p "*) awk -v p="${*: -1}" "\$1 == p { \$1 = \$2 = \"\"; sub(/^ +/, \"\"); print; f = 1 } END { exit !f }" "$HOME/ps" ;;
   *pid=*) cat "$HOME/ps" ;;
   *) sed -E "s/^[0-9]+ [0-9]+ //" "$HOME/ps" ;;
 esac'
@@ -324,6 +324,14 @@ FLEET_HEALTH_HOSTS=hacct FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" run --auto-h
 [ "$(alerts)" = "P1 hacct claude" ] || fail "an alert that is still true was cleared"
 said "but the check still fails"
 [ "$(grep -c 'account select' "$HEAL_LOG")" = 1 ] || fail "a failed heal was tried again"
+
+# Two dead runners, one comes back: only the other one counts as failed.
+sick
+mkdir -p "$f/hrunner/actions-runner-two"; : > "$f/hrunner/actions-runner-two/.runner"
+FLEET_HEALTH_HOSTS=hrunner FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" run --auto-heal
+[ "$(alerts)" = "P1 hrunner runners" ] || fail "the second dead runner lost its alert"
+said "* healed: hrunner runners, restart GitHub runner actions-runner-app."
+said "* failed: hrunner runners, restart GitHub runner actions-runner-two."
 
 # A host that is gone after the pass was never confirmed, so nothing on it counts as healed.
 sick

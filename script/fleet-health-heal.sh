@@ -171,8 +171,9 @@ heal_runner() { # <folder name>
 
 is_orca_daemon() { # <pid>: true only when that process is Orca's terminal host
   local line
-  line=$(ps -o comm=,args= -p "$1" 2>/dev/null) || return 1
-  case "$line" in */orca/daemon-host/*/terminal-host-*/bin/orca-terminal-host*) return 0 ;; esac
+  line=$(ps -ww -o args= -p "$1" 2>/dev/null) || return 1
+  # Its own program path, from the first letter: another process may name the path in an argument.
+  case "$line" in "${FLEET_ORCA_SUPPORT_DIR:-$HOME/Library/Application Support/orca}"/daemon-host/*/terminal-host-*/bin/orca-terminal-host*) return 0 ;; esac
   return 1
 }
 
@@ -212,7 +213,7 @@ is_coordinator() { # the caller said so, or coordinator.conf names this host
 }
 
 heal_orca_daemon() {
-  local action="restart Orca and end the old terminal daemon" why n=0 app killed="it ended with Orca"
+  local action="restart Orca and end the old terminal daemon" why n=0 app reopened killed="it ended with Orca"
   if is_coordinator; then say orca_daemon deferred "$action" "this host is the coordinator"; return; fi
   [ "$os" = Darwin ] || { say orca_daemon deferred "$action" "only done on macOS"; return; }
   [[ "$daemon_pid" =~ ^[1-9][0-9]*$ ]] || { say orca_daemon deferred "$action" "the alert names no PID"; return; }
@@ -244,9 +245,9 @@ heal_orca_daemon() {
     done
   fi
   limited 10 open -a Orca >/dev/null 2>&1
-  n=0
+  n=0 reopened=$SECONDS
   until limited 5 orca terminal list --limit 500 --json 2>/dev/null | orca_rows terminals >/dev/null; do
-    [ "$n" -lt 15 ] || { say orca_daemon failed "$action" "Orca did not answer within 15 seconds after it was reopened"; return; }
+    [ "$n" -lt 15 ] && [ $((SECONDS - reopened)) -lt 15 ] || { say orca_daemon failed "$action" "Orca did not answer within 15 seconds after it was reopened"; return; }
     sleep 1; n=$((n + 1))
   done
   [ -n "$killed" ] || { say orca_daemon failed "$action" "PID $daemon_pid did not end"; return; }
@@ -314,7 +315,7 @@ heal_wrap_up() {
   after=$(last_round "$log")
   if [ "$rc" = 142 ]; then say "$check" failed "$action" "the round hit its time limit"
   elif [ "$rc" != 0 ]; then say "$check" failed "$action" "the round failed (exit $rc)"
-  elif [ "$before" = "$after" ]; then say "$check" deferred "$action" "the round was skipped, the host is busy or another round runs"
+  elif [ -z "$after" ] || [ "$before" = "$after" ]; then say "$check" deferred "$action" "the round was skipped, the host is busy or another round runs"
   else say "$check" healed "$action" "the round finished"
   fi
 }

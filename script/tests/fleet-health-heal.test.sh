@@ -39,7 +39,7 @@ stub open 'echo "open $*" >> "$LOG"; rm -f "$HOME/quit"'
 stub fakekill 'echo "kill $*" >> "$LOG"; [ -f "$HOME/unkillable" ] || { grep -v "^$1 " "$HOME/ps" > "$HOME/ps.new"; mv "$HOME/ps.new" "$HOME/ps"; }'
 stub ps '
 case "$*" in
-  "-o comm=,args= -p "*) awk -v p="${*: -1}" "\$1 == p { \$1 = \$2 = \"\"; print; f = 1 } END { exit !f }" "$HOME/ps" ;;
+  "-ww -o args= -p "*) awk -v p="${*: -1}" "\$1 == p { \$1 = \$2 = \"\"; sub(/^ +/, \"\"); print; f = 1 } END { exit !f }" "$HOME/ps" ;;
   *pid=*) cat "$HOME/ps" ;;
   *) sed -E "s/^[0-9]+ [0-9]+ //" "$HOME/ps" ;;
 esac'
@@ -51,7 +51,7 @@ reset() { # a healthy idle Mac
   : > "$LOG"
   echo Darwin > "$HOME/os"
   export FLEET_PROBE_OS=Darwin
-  printf '%s\n' "1 0 /sbin/launchd" "42 1 $daemon" "43 1 $tmp/apps/Orca.app/Contents/MacOS/Orca" "44 1 /usr/bin/vim orca.txt" > "$HOME/ps"
+  printf '%s\n' "1 0 /sbin/launchd" "42 1 $daemon" "43 1 $tmp/apps/Orca.app/Contents/MacOS/Orca" "44 1 /usr/bin/vim $daemon" > "$HOME/ps"
   echo '{"ok":true,"result":{"workers":[],"scope":{"source":"all"}}}' > "$HOME/workers"
   echo '{"ok":true,"result":{"terminals":[],"truncated":false}}' > "$HOME/terminals"
   printf '%s\n' 'echo "wrap-up $*" >> "$LOG"' 'echo "removed worktrees=2 orca records=0 deleted local=0"' > "$FLEET_HEALTH_DOTFILES/script/wrap-up.sh"
@@ -135,7 +135,7 @@ got orca_daemon healed "PID 42 was ended"
 reset; run --coordinator --daemon-pid 42 orca_daemon; got orca_daemon deferred "coordinator"; untouched
 reset; mkdir "$HOME/agent-state"; echo "coordinator ThisHost" > "$HOME/agent-state/coordinator.conf"
 run --daemon-pid 42 orca_daemon; got orca_daemon deferred "coordinator"; untouched
-for pid in 44 1 999; do # an editor that only names orca, launchd, and nothing
+for pid in 44 1 999; do # an editor that has the daemon path as an argument, launchd, and nothing
   reset; run --daemon-pid "$pid" orca_daemon; got orca_daemon deferred "PID $pid is not an Orca terminal daemon"; untouched
 done
 reset; run orca_daemon; got orca_daemon deferred "names no PID"; untouched
@@ -153,6 +153,9 @@ reset; : > "$HOME/stuck"; run --daemon-pid 42 orca_daemon
 got orca_daemon failed "did not quit"; not_logged '^kill '
 reset; : > "$HOME/unkillable"; run --daemon-pid 42 orca_daemon; got orca_daemon failed "PID 42 did not end"; logged "open -a Orca"
 reset; stub open 'exit 1'; run --daemon-pid 42 orca_daemon; got orca_daemon failed "did not answer"
+reset; stub orca 'case "$1" in orchestration) cat "$HOME/workers" ;; *) [ ! -f "$HOME/opened" ] || exec /bin/sleep 30; cat "$HOME/terminals" ;; esac'
+stub open ': > "$HOME/opened"'; begin=$SECONDS; run --daemon-pid 42 orca_daemon # an Orca that hangs
+got orca_daemon failed "did not answer"; [ $((SECONDS - begin)) -lt 30 ] || fail "the wait after the reopen is not bounded"
 
 # --- disk, worktrees, wrap_up
 fake_wrap_up() { printf '%s\n' 'echo "wrap-up $*" >> "$LOG"' "$1" > "$FLEET_HEALTH_DOTFILES/script/wrap-up.sh"; }
@@ -172,6 +175,8 @@ got worktrees healed "2 of 2 repos"; not_logged "--daily"
 reset; repos; fake_wrap_up 'exit 75'; cleanup worktrees; got worktrees deferred "0 of 2 repos finished, the next run"
 reset; repos; fake_wrap_up 'exit 1'; cleanup wrap_up; got wrap_up failed "2 failed"; got wrap_up failed "round failed .exit 1."
 reset; repos; fake_wrap_up 'exit 0'; cleanup wrap_up; got wrap_up deferred "round was skipped" # no new round line
+reset; repos; echo "2026-01-01T00:00:00+0000 wrap-up-daily [7] round ok: repos=1" > "$HOME/.orca/logs/wrap-up-daily.log"
+fake_wrap_up ': > "$WRAP_UP_DAILY_LOG"'; cleanup wrap_up; got wrap_up deferred "round was skipped" # the log was rotated, no round ran
 reset; repos; fake_wrap_up "$round"; run --budget 60 --repo '~/repo' wrap_up; got wrap_up deferred "no time left"; not_logged "--daily"
 reset; repos; fake_wrap_up 'echo "$WRAP_UP_STRICT_KEEP $WRAP_UP_SCHEDULED_CHILD $((WRAP_UP_WORKTREE_BUDGET < WRAP_UP_TOTAL_TIMEOUT))" >> "$LOG"'
 cleanup worktrees; logged "1 1 1" # the strict keep rules, and a budget that ends before the limit

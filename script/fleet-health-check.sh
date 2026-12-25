@@ -603,6 +603,8 @@ def confirm(heals, again):
             h["status"], h["detail"] = "failed", h["detail"] + ", but the host could not be checked again"
         elif h["check"] not in RECOVERABLE[h["host"]]:
             continue
+        elif h["check"] == "runners" and h["action"].split()[-1] not in RECOVERABLE[h["host"]]["runners"]:
+            continue  # this runner is back, another one is still dead
         elif h["check"] in ("disk", "worktrees", "wrap_up"):
             h["status"], h["detail"] = "deferred", h["detail"] + ", the check still finds work, the next run goes on"
         else:
