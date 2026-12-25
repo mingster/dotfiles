@@ -98,9 +98,9 @@ class WorkerStallHelpers(unittest.TestCase):
         notices, log_bits = fw.worker_stall_pass(
             stall_test_config(), state, T0, [remote_row], {}, lambda *_a: {},
         )
-        self.assertIn('remote_stall_check=ctx_remote_1:silent', log_bits)
-        self.assertEqual(len(notices), 1)
-        self.assertIn('ctx_remote_1', notices[0])
+        # A reply with no transcript says nothing about activity: unknown, never silent (#2996).
+        self.assertIn('remote_stall_check=ctx_remote_1:unknown', log_bits)
+        self.assertEqual(notices, [])
 
     def test_terminal_branch_map_from_refs_heads(self):
         result = {
@@ -382,7 +382,8 @@ class WorkerStallPass(unittest.TestCase):
             stall_test_config(), {}, T0, [w], term_times, rpc)
         self.assertEqual(calls[0][:2], ('orchestration', 'worker-read'))
         self.assertIn('--environment', calls[0])
-        self.assertTrue(any(b.startswith('remote_stall_check=disp_fixture:silent') for b in bits))
+        self.assertEqual(bits, ['remote_stall_check=disp_fixture:unknown'])
+        self.assertEqual(notices, [])
 
     def test_stall_no_sender_terminal_skips_restart_and_logs(self):
         """Without runs[].terminal for the resolved run, do not stop; log and keep trying next pass."""
@@ -1389,3 +1390,672 @@ class TestLogIsolation(unittest.TestCase):
                 result = subprocess.run(cmd, cwd=self.TESTS, env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, '%s failed:\n%s' % (name, result.stderr[-2000:]))
             self.assertFalse((Path(home) / '.orca' / 'logs' / 'fleet-watch.log').exists())
+
+
+# Recorded from Orca on 2026-12-26 (#2996), with ids, paths and host names replaced.
+# `worker-read --limit 100` on a live Claude worker: the first page ends with a cursor, and the page that cursor
+# returns is empty and carries the same cursor again. That empty page is the end of the transcript.
+RECORDED_CURSOR = 'owr1_eyJ2IjoxLCJkIjoiY3R4X2ZpeHR1cmUiLCJzIjoidHJhbnNjcmlwdCJ9'
+
+
+def recorded_transcript_pages(newest_ms):
+    status = {'worker': 'ready', 'terminal': 'running', 'liveness': 'live'}
+    first = {
+        'dispatchId': 'ctx_fixture', 'source': 'transcript', 'sourceIdentity': 'nk5bViyn', 'provider': 'claude',
+        'transcript': {
+            'messages': [
+                {'id': 'ebfcde8f', 'role': 'tool', 'blocks': [{'type': 'tool-result'}],
+                 'timestamp': newest_ms - 7006, 'source': 'transcript', 'parentId': 'a3ace127'},
+                {'id': '9d9b92e0', 'role': 'assistant', 'blocks': [{'type': 'tool-call'}],
+                 'timestamp': newest_ms, 'source': 'transcript', 'parentId': 'cc596158'},
+            ],
+            'nextCursor': RECORDED_CURSOR, 'limited': True, 'returnedMessageCount': 2},
+        'cursor': RECORDED_CURSOR, 'status': status, 'fallbackReason': None,
+        'warnings': ['Oversized tool input was clipped.'], 'sourceExact': True, 'contentComplete': False,
+        'clipping': ['transcript_payload'],
+    }
+    last = {
+        'dispatchId': 'ctx_fixture', 'source': 'transcript', 'sourceIdentity': 'nk5bViyn', 'provider': 'claude',
+        'transcript': {'messages': [], 'nextCursor': RECORDED_CURSOR, 'limited': False, 'returnedMessageCount': 0},
+        'cursor': RECORDED_CURSOR, 'status': status, 'fallbackReason': None, 'warnings': [], 'sourceExact': True,
+        'contentComplete': True,
+    }
+    return first, last
+
+
+# `worker-read --source terminal`: what an agent with no transcript file answers. There is no transcript key.
+RECORDED_TERMINAL_ONLY = {
+    'dispatchId': 'ctx_fixture', 'source': 'terminal', 'sourceIdentity': '6k7_oVTP', 'fallbackReason': None,
+    'status': {'worker': 'ready', 'terminal': 'running', 'liveness': 'live'},
+    'contentComplete': True, 'sourceExact': True, 'warnings': [], 'cursor': '3',
+    'terminal': {'handle': 'term_host_b', 'status': 'running', 'tail': ['', '  Working (4m 12s)', ''],
+                 'truncated': False, 'limited': True, 'oldestCursor': '0', 'nextCursor': '3', 'latestCursor': '3',
+                 'returnedLineCount': 3, 'tailRows': 3, 'source': 'screen'},
+}
+
+
+def recorded_coordinator_row(**kw):
+    """The coordinator's worker-list row for a worker on another host: no terminal, no projection."""
+    row = {'dispatchId': 'ctx_remote', 'taskId': 'task_remote', 'state': 'ready', 'host': 'host-b',
+           'asOf': '2026-12-25T17:49:45Z'}
+    row.update(kw)
+    return row
+
+
+# The same worker on its own host: worker-show and one terminal list row.
+RECORDED_HOST_SHOW = {
+    'dispatchId': 'ctx_remote', 'taskId': 'task_remote', 'runId': 'run_host_b', 'state': 'ready',
+    'stage': 'input_accepted', 'liveness': 'live', 'activity': 'working', 'lastActivity': 'just now',
+    'terminal': 'term_host_b', 'terminalState': 'active', 'workspace': 'repo-b::/w/dev-77', 'coordinatedFrom': 'host-a',
+}
+
+
+def recorded_host_terminal(last_output_ms):
+    return {'handle': 'term_host_b', 'title': '#77|fullstack-dev', 'lastOutputAt': last_output_ms, 'connected': True,
+            'verdict': 'live', 'orphaned': False, 'executionHostId': 'local', 'writable': True,
+            'branch': 'refs/heads/dev-77', 'worktreeId': 'repo-b::/w/dev-77', 'worktreePath': '/w/dev-77',
+            'tabId': 'tab_1', 'leafId': 'leaf_1', 'ptyId': 'pty_1'}
+
+
+def remote_row(last_output_ms, **kw):
+    """recorded_coordinator_row as the pass holds it once its host's terminal list was read."""
+    row = recorded_coordinator_row(_host='host-b', _host_terminal='term_host_b', _host_last_output=last_output_ms,
+                                   title='#77|fullstack-dev')
+    row.update(kw)
+    return row
+
+
+STOP_CALLS = ('worker-stop', 'worker-release', 'close', 'interrupt', 'kill')
+
+
+def stops_in(calls):
+    return [c for c in calls if any(word in c for word in STOP_CALLS) or (c and c[0] == 'bash')]
+
+
+class RemoteTranscriptRecorded(unittest.TestCase):
+    """remote_last_activity on the replies Orca really gives (#2996)."""
+
+    def paged(self, pages, calls):
+        def rpc(*a):
+            calls.append(a)
+            return pages[min(len(calls), len(pages)) - 1]
+        return rpc
+
+    def test_empty_last_page_with_a_cursor_ends_the_transcript(self):
+        calls = []
+        pages = recorded_transcript_pages(int((T0 - 60) * 1000))
+        self.assertEqual(fw.remote_last_activity(self.paged(pages, calls), 'ctx_fixture', 'host-b', T0, WINDOW),
+                         ('active', T0 - 60))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][-2:], ('--cursor', RECORDED_CURSOR))
+
+    def test_old_activity_before_that_empty_page_is_silent(self):
+        pages = recorded_transcript_pages(int((T0 - 2 * WINDOW) * 1000))
+        self.assertEqual(fw.remote_last_activity(self.paged(pages, []), 'ctx_fixture', 'host-b', T0, WINDOW),
+                         ('silent', T0 - 2 * WINDOW))
+
+    def test_a_cursor_that_does_not_move_ends_the_transcript(self):
+        calls = []
+        first, _last = recorded_transcript_pages(int((T0 - 60) * 1000))
+        self.assertEqual(fw.remote_last_activity(self.paged([first, first], calls), 'd', 'host-b', T0, WINDOW)[0],
+                         'active')
+        self.assertEqual(len(calls), 2)
+
+    def test_terminal_only_agent_is_unknown_never_silent(self):
+        self.assertEqual(fw.remote_last_activity(lambda *a: RECORDED_TERMINAL_ONLY, 'ctx_fixture', 'host-b', T0, WINDOW),
+                         ('unknown', None))
+
+    def test_no_dated_tool_activity_is_unknown(self):
+        text_only = {'transcript': {'messages': [{'role': 'assistant', 'blocks': [{'type': 'text'}],
+                                                  'timestamp': OLD_MS}], 'nextCursor': None}}
+        self.assertEqual(fw.remote_last_activity(lambda *a: text_only, 'd', 'host-b', T0, WINDOW), ('unknown', None))
+        empty = {'transcript': {'messages': [], 'nextCursor': None}}
+        self.assertEqual(fw.remote_last_activity(lambda *a: empty, 'd', 'host-b', T0, WINDOW), ('unknown', None))
+
+    def test_a_transcript_past_the_page_cap_is_still_unknown(self):
+        calls = []
+
+        def rpc(*a):
+            calls.append(a)
+            return {'transcript': {'messages': [tool_message(OLD_MS)], 'nextCursor': 'c%d' % len(calls)}}
+
+        self.assertEqual(fw.remote_last_activity(rpc, 'd', 'host-b', T0, WINDOW), ('unknown', None))
+        self.assertEqual(len(calls), fw.REMOTE_READ_MAX_PAGES)
+
+    def test_a_terminal_only_worker_is_not_flagged_by_the_stall_pass(self):
+        calls = []
+
+        def rpc(*a):
+            calls.append(a)
+            return RECORDED_TERMINAL_ONLY if a[:2] == ('orchestration', 'worker-read') else {}
+
+        notices, bits = fw.worker_stall_pass(
+            stall_test_config(), {}, T0, [remote_worker()], {'term_fix': OLD_MS}, rpc)
+        self.assertEqual(notices, [])
+        self.assertIn('remote_stall_check=disp_fixture:unknown', bits)
+        self.assertEqual(stops_in(calls), [])
+
+
+class RemoteHostClock(unittest.TestCase):
+    """A worker on another host is judged by its own host's lastOutputAt and reached on its own terminal (#2996)."""
+
+    def host_rpc(self, calls, last_output_ms, show=RECORDED_HOST_SHOW):
+        def rpc(*a):
+            calls.append(a)
+            if a[:2] == ('terminal', 'list'):
+                return {'terminals': [recorded_host_terminal(last_output_ms)], 'truncated': False,
+                        'hostScope': {'hostIds': ['local'], 'omittedHostIds': []}}
+            if a[:2] == ('orchestration', 'worker-show'):
+                return show
+            return {}
+        return rpc
+
+    def test_the_host_terminal_list_gives_the_row_its_handle_and_clock(self):
+        calls, row = [], recorded_coordinator_row()
+        stamp = int((T0 - 60) * 1000)
+        self.assertEqual(fw.gone_remote_dispatch_notices([row], {}, self.host_rpc(calls, stamp)), [])
+        self.assertEqual((row['_host_terminal'], row['_host_last_output']), ('term_host_b', stamp))
+        self.assertEqual(fw.worker_output_clock(row, {}), ('term_host_b', T0 - 60))
+        self.assertIn(('terminal', 'list', '--environment', 'host-b'), calls)
+
+    def test_a_row_whose_terminal_is_gone_keeps_no_clock(self):
+        row = recorded_coordinator_row()
+        gone = dict(RECORDED_HOST_SHOW, terminal='term_other')
+        notices = fw.gone_remote_dispatch_notices([row], {}, self.host_rpc([], OLD_MS, show=gone))
+        self.assertEqual(len(notices), 1)
+        self.assertNotIn('_host_last_output', row)
+
+    def test_local_rows_read_the_local_terminal_list(self):
+        self.assertEqual(fw.worker_output_clock(base_worker(), {'term_fix': OLD_MS}), ('term_fix', OLD_MS / 1000))
+        self.assertEqual(fw.worker_output_clock(base_worker(), {}), ('term_fix', None))
+        self.assertEqual(fw.worker_output_clock(recorded_coordinator_row(), {}), ('', None))
+
+    def test_a_busy_remote_worker_is_never_flagged_and_its_transcript_is_not_read(self):
+        calls = []
+        row = remote_row(int((T0 - 30) * 1000))
+        for now in (T0, T0 + 300, T0 + 600):
+            row['_host_last_output'] = int((now - 30) * 1000)
+            notices, bits = fw.worker_stall_pass(
+                stall_test_config(), {}, now, [row], {}, lambda *a: calls.append(a) or {})
+            self.assertEqual((notices, bits), ([], []))
+        self.assertEqual(calls, [])
+
+    def test_a_silent_remote_worker_is_flagged_from_its_host_clock(self):
+        calls = []
+        row = remote_row(int((T0 - 2 * WINDOW) * 1000))
+        notices, bits = fw.worker_stall_pass(
+            stall_test_config(), {}, T0, [row], {}, lambda *a: calls.append(a) or {})
+        self.assertIn('remote_stall_check=ctx_remote:silent', bits)
+        self.assertIn('stall_report=ctx_remote', bits)
+        self.assertEqual(len(notices), 1)
+        self.assertFalse(any(c[:2] == ('orchestration', 'worker-read') for c in calls))
+
+    def test_no_output_time_from_the_host_is_unknown_never_silent(self):
+        for value in (None, 0):
+            notices, bits = fw.worker_stall_pass(
+                stall_test_config(), {}, T0, [remote_row(value)], {}, lambda *a: {})
+            self.assertEqual(notices, [])
+            self.assertEqual(bits, ['remote_stall_check=ctx_remote:unknown'])
+
+    def test_the_ladder_nudge_reaches_the_remote_terminal(self):
+        calls, state = [], {}
+        start = T0 - WINDOW - 60
+        row = remote_row(int(start * 1000))
+
+        def run(now):
+            return fw.worker_stall_pass(stall_test_config(), state, now, [row], {}, lambda *a: calls.append(a) or {},
+                                        head_of=lambda _w: 'sha1', holds_work=lambda _w: False)
+
+        run(T0)
+        _, bits = run(start + 2 * WINDOW)
+        self.assertIn('stall_nudge=ctx_remote', bits)
+        sends = [c for c in calls if c[:2] == ('terminal', 'send')]
+        self.assertEqual(len(sends), 1)
+        self.assertEqual(sends[0][2:4], ('--terminal', 'term_host_b'))
+        self.assertEqual(sends[0][-2:], ('--environment', 'host-b'))
+        notices, bits = run(start + 3 * WINDOW + 1)
+        self.assertIn('stall_hold=ctx_remote', bits)
+        self.assertEqual(stops_in(calls), [])
+
+    def test_a_silent_remote_verifier_fleet_watch_started_is_never_stopped(self):
+        calls = []
+        state = mark_own({}, 'ctx_remote')
+        row = remote_row(int((T0 - 4 * WINDOW) * 1000), title='#99|qa-sdet')
+        notices, bits = fw.worker_stall_pass(
+            stall_test_config(), state, T0, [row], {}, lambda *a: calls.append(a) or {})
+        self.assertEqual(stops_in(calls), [])
+        self.assertIn('stall_hold=ctx_remote', bits)
+        self.assertEqual(len(notices), 1)
+        self.assertIn('did not stop or restart', notices[0])
+        again, _ = fw.worker_stall_pass(
+            stall_test_config(), state, T0 + 300, [row], {}, lambda *a: calls.append(a) or {})
+        self.assertEqual(again, [])
+        self.assertEqual(stops_in(calls), [])
+
+    def test_the_signal_pass_reads_the_remote_clock(self):
+        row = remote_row(int((T0 - 3600) * 1000))
+        state = {}
+        notices, bits = fw.worker_signal_pass({}, state, T0, [row], {}, runs_fn=lambda *_a: None)
+        self.assertEqual(notices, [])
+        notices, bits = fw.worker_signal_pass({}, state, T0 + 3600, [row], {}, runs_fn=lambda *_a: None)
+        self.assertEqual(bits, ['signal_idle=ctx_remote'])
+        unknown = remote_row(None, dispatchId='ctx_unknown')
+        for now in (T0, T0 + 7200):
+            self.assertEqual(fw.worker_signal_pass({}, {}, now, [unknown], {}, runs_fn=lambda *_a: None), ([], []))
+
+    def test_a_remote_worker_its_own_host_says_finished_is_left_alone(self):
+        # The coordinator's row still says ready; the terminal it left behind has been quiet for hours.
+        calls = []
+        row = remote_row(int((T0 - 6 * WINDOW) * 1000), _state='succeeded')
+        rpc = lambda *a: calls.append(a) or {}  # noqa: E731
+        self.assertEqual(fw.worker_stall_pass(stall_test_config(), {}, T0, [row], {}, rpc), ([], []))
+        state = {}
+        for now in (T0, T0 + 7200):
+            self.assertEqual(fw.worker_signal_pass({}, state, now, [row], {}, runs_fn=lambda *_a: None), ([], []))
+        self.assertEqual(fw.worker_budget_pass(stall_test_config(), {}, T0, [row], {}, rpc), ([], []))
+        self.assertEqual(fw.unread_nudge_pass({}, T0, [row], {}, [{'id': 'm1', 'to': 'term_host_b'}], rpc), [])
+        self.assertEqual(calls, [])
+
+    def test_the_unread_nudge_is_sent_on_the_workers_host(self):
+        calls = []
+        row = remote_row(int((T0 - 3600) * 1000))
+        bits = fw.unread_nudge_pass({}, T0, [row], {}, [{'id': 'm1', 'to': 'term_host_b'}],
+                                    lambda *a: calls.append(a) or {})
+        self.assertEqual(bits, ['nudged=term_host_b'])
+        self.assertEqual(calls[0][2:4], ('--terminal', 'term_host_b'))
+        self.assertEqual(calls[0][-2:], ('--environment', 'host-b'))
+
+
+def sized_worker(size_class, **kw):
+    title = '#99|qa-sdet' if size_class == 'verifier' else '#77|fullstack-dev'
+    return base_worker(dispatchId='disp_' + size_class, githubPullRequestNumber=None, title=title, **kw)
+
+
+def labels_for(size_class):
+    return lambda _repo, _number: [] if size_class in ('L', 'verifier') else ['P1', 'size:' + size_class]
+
+
+class SizeBudgets(unittest.TestCase):
+    """Silence and runtime budgets by task size (#2996, owner 2026-12-26). Messages only, never a stop."""
+
+    TABLE = {'S': (10, 15, 25), 'M': (20, 30, 45), 'L': (30, 45, 75), 'verifier': (15, 25, 30)}
+
+    def setUp(self):
+        self.calls = []
+
+    def rpc(self, *a):
+        self.calls.append(a)
+        return {}
+
+    def sends(self):
+        return [c for c in self.calls if c[:2] == ('terminal', 'send')]
+
+    def run_pass(self, state, now, w, last_s, size_class='L', config=None, **kw):
+        kw.setdefault('holds_work', lambda _w: False)
+        kw.setdefault('labels_of', labels_for(size_class))
+        term = {} if last_s is None else {'term_fix': int(last_s * 1000)}
+        return fw.worker_budget_pass(config or stall_test_config(), state, now, [w], term, self.rpc, **kw)
+
+    def test_default_budgets_and_overrides(self):
+        for size_class, minutes in self.TABLE.items():
+            self.assertEqual(fw.stall_budget_seconds({}, size_class), tuple(m * 60 for m in minutes))
+        config = stall_test_config({'budgets': {'S': {'nudge_minutes': 5, 'runtime_minutes': 'soon'},
+                                                'verifier': {'urgent_minutes': 0}}})
+        self.assertEqual(fw.stall_budget_seconds(config, 'S'), (300, 900, 1500))
+        self.assertEqual(fw.stall_budget_seconds(config, 'verifier'), (900, 1500, 1800))
+        self.assertEqual(fw.stall_budget_seconds(config, 'M'), (1200, 1800, 2700))
+
+    def test_class_comes_from_the_size_label_or_the_verifier_role(self):
+        cfg = stall_test_config()
+        for labels, want in ((['size:S'], 'S'), (['P1', 'size:M'], 'M'), (['size:L'], 'L'), (['P1'], 'L'),
+                             (['size:S', 'size:L'], 'L')):
+            self.assertEqual(fw.stall_budget_class(sized_worker('x'), {}, cfg, lambda _r, _n, got=labels: got), want)
+        never = lambda _r, _n: self.fail('a verifier needs no label read')  # noqa: E731
+        self.assertEqual(fw.stall_budget_class(sized_worker('verifier'), {}, cfg, never), 'verifier')
+        secops = base_worker(dispatchId='d2', title='#12|secops-finops')
+        self.assertEqual(fw.stall_budget_class(secops, {}, cfg, never), 'verifier')
+        own = base_worker(dispatchId='d3', title='')
+        self.assertEqual(fw.stall_budget_class(own, mark_own({}, 'd3'), cfg, never), 'verifier')
+        no_issue = base_worker(dispatchId='d4', title='', githubPullRequestNumber=None)
+        self.assertEqual(fw.stall_budget_class(no_issue, {}, cfg, never), 'L')
+
+    def test_unread_labels_get_the_lenient_budget_and_are_asked_again(self):
+        asked, state, cfg = [], {}, stall_test_config()
+
+        def labels_of(repo, number):
+            asked.append((repo, number))
+            return None if len(asked) == 1 else ['size:S']
+
+        w = sized_worker('S')
+        self.assertEqual(fw.stall_budget_class(w, state, cfg, labels_of), 'L')
+        self.assertEqual(fw.stall_budget_class(w, state, cfg, labels_of), 'S')
+        self.assertEqual(fw.stall_budget_class(w, state, cfg, labels_of), 'S')
+        self.assertEqual(asked, [('o/r', 77), ('o/r', 77)])
+
+    def test_each_size_nudges_then_escalates_at_its_own_thresholds(self):
+        for size_class, (nudge, urgent, _runtime) in self.TABLE.items():
+            with self.subTest(size=size_class):
+                self.calls = []
+                state, w = {}, sized_worker(size_class)
+                quiet_from = T0
+                notices, bits = self.run_pass(state, quiet_from + nudge * 60 - 30, w, quiet_from, size_class)
+                self.assertEqual((notices, bits, self.sends()), ([], [], []))
+                at_nudge = quiet_from + nudge * 60
+                notices, bits = self.run_pass(state, at_nudge, w, quiet_from, size_class)
+                self.assertEqual(bits, ['budget_nudge=disp_' + size_class])
+                self.assertEqual(len(notices), 1)
+                self.assertNotIsInstance(notices[0], fw.Urgent)
+                self.assertIn('size %s nudge budget of %d min' % (size_class, nudge), notices[0])
+                self.assertIn('nudged in its terminal', notices[0])
+                self.assertEqual(len(self.sends()), 1)
+                self.assertIn('--enter', self.sends()[0])
+                # The nudge itself prints in the terminal: that output must not restart the silence.
+                echo = at_nudge + 5
+                notices, bits = self.run_pass(state, quiet_from + urgent * 60 - 30, w, echo, size_class)
+                self.assertEqual((notices, bits), ([], []))
+                notices, bits = self.run_pass(state, quiet_from + urgent * 60, w, echo, size_class)
+                self.assertEqual(bits, ['budget_urgent=disp_%s:silence' % size_class])
+                self.assertEqual(len(notices), 1)
+                self.assertIsInstance(notices[0], fw.Urgent)
+                self.assertIn('size %s urgent budget of %d min' % (size_class, urgent), notices[0])
+                notices, bits = self.run_pass(state, quiet_from + urgent * 60 + 600, w, echo, size_class)
+                self.assertEqual((notices, bits), ([], []))
+                self.assertEqual(len(self.sends()), 1)
+                self.assertEqual(stops_in(self.calls), [])
+
+    def test_runtime_budget_validates_a_worker_that_is_still_printing(self):
+        for size_class, (_nudge, _urgent, runtime) in self.TABLE.items():
+            with self.subTest(size=size_class):
+                self.calls = []
+                state, w = {}, sized_worker(size_class)
+                self.run_pass(state, T0, w, T0 - 5, size_class)
+                before = T0 + runtime * 60 - 30
+                self.assertEqual(self.run_pass(state, before, w, before - 5, size_class), ([], []))
+                over = T0 + runtime * 60
+                notices, bits = self.run_pass(state, over, w, over - 5, size_class)
+                self.assertEqual(bits, ['budget_urgent=disp_%s:runtime' % size_class])
+                self.assertEqual(len(notices), 1)
+                self.assertIsInstance(notices[0], fw.Urgent)
+                self.assertIn('running %d min, past its size %s runtime budget of %d min' % (
+                    runtime, size_class, runtime), notices[0])
+                self.assertIn('terminal silent 0 min', notices[0])
+                self.assertEqual(len(self.sends()), 1)
+                self.assertEqual(self.run_pass(state, over + 600, w, over + 595, size_class), ([], []))
+                self.assertEqual(len(self.sends()), 1)
+                self.assertEqual(stops_in(self.calls), [])
+
+    def test_a_busy_worker_inside_its_budgets_gets_nothing(self):
+        state, w = {}, sized_worker('S')
+        asked = []
+        for minute in range(0, 24, 4):
+            now = T0 + minute * 60
+            self.assertEqual(self.run_pass(state, now, w, now - 20, labels_of=lambda r, n: asked.append(n)), ([], []))
+        self.assertEqual((self.calls, asked), ([], []))
+
+    def test_output_after_the_nudge_ends_the_silence_and_a_new_one_nudges_again(self):
+        state, w = {}, sized_worker('S')
+        self.run_pass(state, T0 + 600, w, T0, 'S')
+        self.assertEqual(len(self.sends()), 1)
+        working = T0 + 600 + 240
+        self.assertEqual(self.run_pass(state, working + 60, w, working, 'S'), ([], []))
+        self.assertNotIn('nudged_at', state['stall_budget']['disp_S'])
+        notices, bits = self.run_pass(state, working + 600, w, working, 'S')
+        self.assertEqual(bits, ['budget_nudge=disp_S'])
+        self.assertEqual(len(self.sends()), 2)
+
+    def test_unknown_output_time_is_never_silence(self):
+        state, w = {}, sized_worker('S')
+        for now in (T0, T0 + 900, T0 + 1200):
+            self.assertEqual(self.run_pass(state, now, w, None, 'S'), ([], []))
+        notices, bits = self.run_pass(state, T0 + 1500, w, None, 'S')
+        self.assertEqual(bits, ['budget_urgent=disp_S:runtime'])
+        self.assertIn('terminal output time unknown', notices[0])
+        self.assertFalse(any('silent' in bit for bit in bits))
+
+    def test_an_undelivered_nudge_is_said_and_tried_again(self):
+        state, w = {}, sized_worker('S')
+        fail = {'on': True}
+
+        def rpc(*a):
+            self.calls.append(a)
+            if fail['on'] and a[:2] == ('terminal', 'send'):
+                raise fw.OrcaReadError('terminal_not_writable')
+            return {}
+
+        kw = dict(labels_of=labels_for('S'), holds_work=lambda _w: True)
+        notices, bits = fw.worker_budget_pass(stall_test_config(), state, T0 + 600, [w],
+                                              {'term_fix': T0 * 1000}, rpc, **kw)
+        self.assertEqual(bits, ['budget_nudge_undelivered=disp_S'])
+        self.assertIn('the nudge could not be delivered', notices[0])
+        self.assertIn('checkout holds unpushed commits or changed files', notices[0])
+        fail['on'] = False
+        notices, bits = fw.worker_budget_pass(stall_test_config(), state, T0 + 900, [w],
+                                              {'term_fix': T0 * 1000}, rpc, **kw)
+        self.assertEqual(bits, ['budget_urgent=disp_S:silence', 'budget_nudge=disp_S'])
+        self.assertEqual(stops_in(self.calls), [])
+
+    def test_the_nudge_reaches_a_worker_on_another_host(self):
+        state = {}
+        row = remote_row(int(T0 * 1000))
+        notices, bits = fw.worker_budget_pass(
+            stall_test_config(), state, T0 + 1800, [row], {}, self.rpc, labels_of=labels_for('L'),
+            children={'ctx_remote': 'not read'})
+        self.assertEqual(bits, ['budget_nudge=ctx_remote'])
+        self.assertEqual(self.sends()[0][2:4], ('--terminal', 'term_host_b'))
+        self.assertEqual(self.sends()[0][-2:], ('--environment', 'host-b'))
+        self.assertIn('checkout on another host, not read', notices[0])
+        self.assertIn('child processes not read', notices[0])
+        row['_host_last_output'] = int((T0 + 1805) * 1000)
+        notices, bits = fw.worker_budget_pass(
+            stall_test_config(), state, T0 + 2700, [row], {}, self.rpc, labels_of=labels_for('L'))
+        self.assertEqual(bits, ['budget_urgent=ctx_remote:silence'])
+        self.assertEqual(stops_in(self.calls), [])
+
+    def test_a_worker_waiting_on_its_coordinator_is_not_silent(self):
+        state, w = {}, sized_worker('S')
+        self.assertEqual(self.run_pass(state, T0 + 1200, w, T0, 'S', waiting={'disp_S'}), ([], []))
+        self.assertEqual(self.calls, [])
+
+    def test_held_reaper_and_exempt_workers_are_left_alone(self):
+        w = sized_worker('S')
+        self.assertEqual(self.run_pass({}, T0 + 1200, w, T0, 'S', skip={'disp_S'}), ([], []))
+        manager = base_worker(dispatchId='disp_rm', title='#5|release-manager')
+        state = {'stall_budget': {'disp_rm': {'first_seen': T0 - 9000}}}
+        self.assertEqual(self.run_pass(state, T0, manager, T0 - 9000), ([], []))
+        self.assertEqual(self.calls, [])
+
+    def test_no_stall_config_means_no_validation(self):
+        w = sized_worker('S')
+        self.assertEqual(fw.worker_budget_pass({}, {}, T0 + 9000, [w], {'term_fix': T0 * 1000}, self.rpc), ([], []))
+        self.assertEqual(self.calls, [])
+
+    def test_a_gone_worker_leaves_the_book(self):
+        state, w = {}, sized_worker('S')
+        self.run_pass(state, T0 + 600, w, T0, 'S')
+        self.assertIn('disp_S', state['stall_budget'])
+        fw.worker_budget_pass(stall_test_config(), state, T0 + 900, [], {}, self.rpc)
+        self.assertEqual(state['stall_budget'], {})
+
+
+# `ps -axww -o pid=,ppid=,pcpu=,etime=,command=` under one Claude worker, recorded 2026-12-26 (#2996) and cut to the
+# rows that matter; paths and names replaced. 900 is the agent. 910 is a tool command stuck at a prompt under the
+# agent's moving spinner. The rest are what an agent keeps open or a worker starts on purpose.
+RECORDED_PS = '''\
+  900   800   3.1    41:10 claude --dangerously-skip-permissions
+  910   900   0.0    21:40 /bin/zsh -c source /home/dev/.claude/shell-snapshots/snapshot-zsh-akiw.sh 2>/dev/null || true && eval 'npx create-thing demo'
+  911   910   0.0    21:40 npm exec create-thing demo
+  912   911   0.0    21:39 node /home/dev/.npm/_npx/6583/node_modules/.bin/create-thing demo
+  920   900   0.0    41:05 npm exec @modelcontextprotocol/server-pdf --stdio
+  921   920   0.0    41:04 node /home/dev/.npm/_npx/6583/node_modules/.bin/mcp-pdf-server --stdio
+  930   900   0.0    00:38 caffeinate -i -t 300
+  940   900   0.0    51:49 /bin/sh -c exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; wait $watcher; kill $stopper sh /opt/homebrew/bin/git -c protocol.ext.allow=never cat-file --batch
+  950   900   0.0    08:48 /bin/zsh -c source /home/dev/.claude/shell-snapshots/snapshot-zsh-akiw.sh 2>/dev/null || true && eval 'bash both.sh'
+  951   950   0.0    08:48 /home/dev/.asdf/installs/python/3.15.2/bin/python3 /home/dev/dotfiles/script/heavy-gate.py gate --weight 2 -- both.sh
+  960   900   0.0    30:02 /bin/zsh -c source /home/dev/.claude/shell-snapshots/snapshot-zsh-akiw.sh 2>/dev/null || true && eval 'bun run dev'
+  961   960   0.0    30:02 bun run dev
+  970   900   0.0    30:02 /bin/zsh -c source /home/dev/.claude/shell-snapshots/snapshot-zsh-akiw.sh 2>/dev/null || true && eval 'npx tsc --noEmit --watch'
+  971   970   0.0    30:02 node /w/dev-77/node_modules/.bin/tsc --noEmit --watch
+  980   900   0.0    12:00 /bin/zsh -c source /home/dev/.claude/shell-snapshots/snapshot-zsh-akiw.sh 2>/dev/null || true && eval 'sleep 900; gh pr checks 12'
+  981   980   0.0    12:00 sleep 900
+  990   900   0.0    15:00 /bin/zsh -c source /home/dev/.claude/shell-snapshots/snapshot-zsh-akiw.sh 2>/dev/null || true && eval 'grok -p review'
+  991   990   0.0    15:00 grok -p review
+  995   900  12.5    02:00 /bin/zsh -c source /home/dev/.claude/shell-snapshots/snapshot-zsh-akiw.sh 2>/dev/null || true && eval 'bun test'
+  996   995  88.0    02:00 bun test
+  300     1   0.0 1-02:27:30 /usr/libexec/somed
+'''
+
+
+def recorded_ps_run(calls=None, ps=RECORDED_PS, ps_code=0):
+    def run(argv, **_kw):
+        if calls is not None:
+            calls.append(argv)
+        if argv[0] == 'ps':
+            return subprocess.CompletedProcess(argv, ps_code, stdout=ps, stderr='')
+        return subprocess.CompletedProcess(argv, 0, stdout='p900\nfcwd\nn/w/dev-77\n', stderr='')
+    return run
+
+
+class HungChild(unittest.TestCase):
+    """A tool command at 0% CPU under a moving spinner is reported, and nothing is killed (#2996)."""
+
+    ROW = {'dispatchId': 'ctx_kid', 'terminal': 'term_kid', 'state': 'ready', 'liveness': 'live',
+           'terminalState': 'active', 'workspace': 'repo-b::/w/dev-77', 'host': 'local', 'title': '#77|fullstack-dev',
+           '_repo': 'o/r'}
+
+    def proc(self, **changes):
+        return dict({'pid': 912, 'cpu': 0.0, 'age': 5000, 'cwd': '/w/dev-77',
+                     'command': 'node /home/dev/.npm/_npx/6583/node_modules/.bin/create-thing demo'}, **changes)
+
+    def run_pass(self, state, now, procs, row=None, config=None, size_class='S'):
+        calls = []
+        notices, findings = fw.hung_child_pass(
+            config or {}, state, now, [row or self.ROW], lambda *a: calls.append(a),
+            processes=lambda _rpc, _host: procs, labels_of=labels_for(size_class), env_names={'env-b': 'host-b'})
+        return notices, findings, calls
+
+    def test_the_lister_keeps_only_the_stuck_command_and_the_busy_one(self):
+        calls = []
+        records = fw.worker_child_processes(run=recorded_ps_run(calls))
+        self.assertEqual(records, [
+            {'pid': 912, 'cpu': 0.0, 'age': 21 * 60 + 39, 'cwd': '/w/dev-77',
+             'command': 'node /home/dev/.npm/_npx/6583/node_modules/.bin/create-thing demo'},
+            {'pid': 996, 'cpu': 100.5, 'age': 120, 'cwd': '/w/dev-77', 'command': 'bun test'},
+        ])
+        self.assertEqual([c[0] for c in calls], ['ps', 'lsof'])
+        self.assertEqual(calls[1][:4], ['lsof', '-a', '-p', '900'])
+
+    def test_dev_servers_watchers_and_waits_are_skipped(self):
+        for command in ('bun run dev', 'npm run dev', 'next dev --turbo', 'vite preview', 'php artisan serve',
+                        'node node_modules/.bin/tsc --noEmit --watch', 'fswatch -o src', 'tail -f log.txt',
+                        'sleep 900', 'gh pr checks 12 --watch', 'gh run watch 77', 'python3 heavy-gate.py gate -- t.sh',
+                        'xcodebuild test -scheme App', 'npm exec prisma mcp', 'caffeinate -i -t 300',
+                        'docker compose up', 'python3 -m http.server 8000', 'orca orchestration check --wait'):
+            self.assertTrue(fw.HUNG_CHILD_SKIP_RE.search(command), command)
+        for command in ('npx create-thing demo', 'gh auth login', 'git commit', 'bun test', 'npm install',
+                        'python3 manage.py migrate', 'ssh host-b uptime'):
+            self.assertFalse(fw.HUNG_CHILD_SKIP_RE.search(command), command)
+
+    def test_unreadable_ps_is_none(self):
+        self.assertIsNone(fw.worker_child_processes(run=recorded_ps_run(ps_code=1)))
+
+        def boom(*_a, **_kw):
+            raise OSError('no ps')
+
+        self.assertIsNone(fw.worker_child_processes(run=boom))
+
+    def test_reported_once_after_the_silence_window_with_nothing_killed(self):
+        state = {}
+        self.assertEqual(self.run_pass(state, T0, [self.proc()])[0], [])
+        self.assertEqual(self.run_pass(state, T0 + 300, [self.proc()])[:2], ([], {}))
+        notices, findings, calls = self.run_pass(state, T0 + 600, [self.proc()])
+        self.assertEqual(len(notices), 1)
+        self.assertIsInstance(notices[0], fw.Urgent)
+        self.assertIn('hung command, worker ctx_kid: PID 912', notices[0])
+        self.assertIn('at 0% CPU for 10 minutes', notices[0])
+        self.assertIn('Nothing was killed', notices[0])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:4], ('terminal', 'send', '--terminal', 'term_kid'))
+        self.assertIn('PID 912', findings['ctx_kid'])
+        notices, findings, calls = self.run_pass(state, T0 + 900, [self.proc()])
+        self.assertEqual((notices, calls), ([], []))
+        self.assertIn('at 0% CPU for 15 minutes', findings['ctx_kid'])
+
+    def test_any_cpu_use_starts_the_count_again(self):
+        state = {}
+        self.run_pass(state, T0, [self.proc()])
+        self.run_pass(state, T0 + 300, [self.proc(cpu=0.4)])
+        self.assertEqual(self.run_pass(state, T0 + 600, [self.proc()])[0], [])
+        self.assertEqual(self.run_pass(state, T0 + 900, [self.proc()])[0], [])
+        self.assertEqual(len(self.run_pass(state, T0 + 1200, [self.proc()])[0]), 1)
+
+    def test_a_young_process_a_reused_pid_or_no_owner_is_not_hung(self):
+        state = {}
+        self.run_pass(state, T0, [self.proc()])
+        self.assertEqual(self.run_pass(state, T0 + 600, [self.proc(age=30)])[0], [])
+        self.assertEqual(self.run_pass({}, T0 + 600, [self.proc(cwd='/w/other')])[0], [])
+        state = {'hung_child': {':912': {'since': T0 - 9000, 'age': 9000}}}
+        self.assertEqual(len(self.run_pass(state, T0, [self.proc(age=9300)])[0]), 1)
+
+    def test_the_window_is_the_workers_own_nudge_budget(self):
+        state = {}
+        for minute in (0, 10, 20, 25):
+            self.assertEqual(self.run_pass(state, T0 + minute * 60, [self.proc()], size_class='L')[0], [])
+        self.assertEqual(len(self.run_pass(state, T0 + 30 * 60, [self.proc()], size_class='L')[0]), 1)
+
+    def test_a_remote_host_is_read_only_when_listed_and_told_on_that_host(self):
+        row = dict(self.ROW, _host='env-b', _host_terminal='term_remote_kid')
+        state = {}
+        notices, findings, _calls = self.run_pass(state, T0 + 600, [self.proc()], row=row)
+        self.assertEqual((notices, findings), ([], {'ctx_kid': 'not read'}))
+        config = {'hung_child': {'hosts': ['host-b']}}
+        self.run_pass(state, T0, [self.proc()], row=row, config=config)
+        notices, _findings, calls = self.run_pass(state, T0 + 600, [self.proc()], row=row, config=config)
+        self.assertIn('worker ctx_kid on host-b', notices[0])
+        self.assertEqual(calls[0][2:4], ('--terminal', 'term_remote_kid'))
+        self.assertEqual(calls[0][-2:], ('--environment', 'env-b'))
+
+    def test_an_unread_host_keeps_the_clock_and_says_not_read(self):
+        state = {}
+        self.run_pass(state, T0, [self.proc()])
+        notices, findings, _calls = self.run_pass(state, T0 + 300, None)
+        self.assertEqual((notices, findings), ([], {'ctx_kid': 'not read'}))
+        self.assertEqual(len(self.run_pass(state, T0 + 600, [self.proc()])[0]), 1)
+
+    def test_disabled_by_config(self):
+        self.assertEqual(self.run_pass({}, T0, [self.proc()], config={'hung_child': {'enabled': False}})[:2], ([], {}))
+
+    def test_a_hung_command_under_a_moving_spinner_reaches_the_validation(self):
+        # The spinner keeps lastOutputAt fresh, so only the runtime budget and the child check can see this worker.
+        state, calls = {}, []
+        rpc = lambda *a: calls.append(a) or {}  # noqa: E731
+        procs = lambda _rpc, _host: [self.proc()]  # noqa: E731
+        config = stall_test_config()
+        row = dict(self.ROW)
+        for minute in (0, 5, 10, 15, 20, 25):
+            now = T0 + minute * 60
+            hung, findings = fw.hung_child_pass(config, state, now, [row], rpc, processes=procs,
+                                                labels_of=labels_for('S'))
+            notices, bits = fw.worker_budget_pass(
+                config, state, now, [row], {'term_kid': int((now - 2) * 1000)}, rpc, children=findings,
+                labels_of=labels_for('S'), holds_work=lambda _w: False)
+            if minute == 10:
+                self.assertEqual(len(hung), 1)
+            if minute < 25:
+                self.assertEqual(notices, [])
+        self.assertEqual(bits, ['budget_urgent=ctx_kid:runtime'])
+        self.assertIn('terminal silent 0 min', notices[0])
+        self.assertIn('child processes PID 912', notices[0])
+        self.assertIn('at 0% CPU for 25 minutes', notices[0])
+        self.assertEqual(stops_in(calls), [])
+
+    def test_the_remote_listing_is_the_format_the_host_read_parses(self):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with patch.object(fw, 'worker_child_processes', return_value=[self.proc(cpu=0.0, age=1299)]), \
+                patch('sys.argv', ['fleet-watch', '--list-worker-children']), contextlib.redirect_stdout(out):
+            self.assertEqual(fw.main(), 0)
+        self.assertTrue(out.getvalue().endswith('SIM-END\n'))
+        with patch.object(fw, 'reap_orphan_remote_lines', return_value=out.getvalue().splitlines()) as read:
+            self.assertEqual(fw.hung_child_processes('rpc', 'host-b'), [self.proc(age=1299)])
+        self.assertEqual(read.call_args.args, ('rpc', 'host-b', fw.CHILD_LIST_REMOTE))

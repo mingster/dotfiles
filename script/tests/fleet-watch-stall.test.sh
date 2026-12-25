@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # No orca: a recorded own worker stalls, is restarted once, then parked. Others are not stopped.
+# A silent worker on another host is nudged on its own host, then escalated, and never stopped (#2996).
 set -euo pipefail
 # Keep fixture lines out of ~/.orca/logs/fleet-watch.log (#1864).
 if [ -z "$(printf %s "${FLEET_WATCH_LOG_PATH:-}" | tr -d '[:space:]')" ]; then
@@ -213,6 +214,76 @@ class Stall(unittest.TestCase):
             watch.main()
 
         self.assertFalse(any(c[:2] == ('orchestration', 'worker-stop') for c in calls))
+
+    def test_silent_remote_worker_is_nudged_on_its_host_then_escalated_and_never_stopped(self):
+        # #2996. Rows recorded from Orca on 2026-12-26, ids and host names replaced: the coordinator's row for a
+        # worker on another host has no terminal, and the worker's own host lists its terminal and output time.
+        calls, delivered = [], []
+        clock = {'now': T0}
+        host_terminal = {'handle': 'term_host_b', 'title': '#77|fullstack-dev', 'connected': True, 'verdict': 'live',
+                         'lastOutputAt': int((T0 - 31 * 60) * 1000), 'worktreePath': '/w/dev-77'}
+        coordinator_row = {'dispatchId': 'ctx_remote', 'taskId': 'task_remote', 'state': 'ready', 'host': 'host-b',
+                           'asOf': '2026-12-25T17:49:45Z'}
+        host_row = {'dispatchId': 'ctx_remote', 'taskId': 'task_remote', 'state': 'ready', 'outcome': 'in_progress',
+                    'liveness': 'live', 'agent': 'claude/claude-opus-5-6', 'terminal': 'term_host_b',
+                    'terminalState': 'active', 'workspace': 'repo-b::/w/dev-77', 'host': 'local',
+                    'coordinatedFrom': 'host-a'}
+
+        def rpc(*args):
+            calls.append(args)
+            remote = '--environment' in args
+            if args[:2] == ('environment', 'list'):
+                return {'environments': [{'id': 'env-b', 'name': 'host-b'}]}
+            if args[1] == 'inbox':
+                return {'messages': []}
+            if args[1] == 'worker-list':
+                return {'workers': [host_row if remote else coordinator_row]}
+            if args[1] == 'worker-show':
+                return dict(host_row, stage='input_accepted') if remote else dict(coordinator_row, stage='server_record')
+            if args[:2] == ('terminal', 'list'):
+                return {'terminals': [host_terminal] if remote else []}
+            return {}
+
+        config = self.home / 'config.json'
+        state = self.home / 'state.json'
+        config.write_text(json.dumps({
+            'runs': [{'id': 'r1', 'terminal': 'tcoord', 'waiter_pattern': 'waiter-r1'}],
+            'worker_stall': {'label_repo': 'owner/repo', 'label_cooldown_seconds': 0},
+        }))
+
+        with isolated_main_env(str(self.home)), \
+                patch('sys.argv', ['fleet-watch', '--config', str(config), '--state', str(state)]), \
+                patch.object(watch, 'rpc', side_effect=rpc), \
+                patch.object(watch, 'run_gh', return_value=0), \
+                patch.object(watch, 'issue_label_names_or_none', return_value=[]), \
+                patch.object(watch, 'pr_notices', return_value=[]), \
+                patch.object(watch, 'usage_notices', return_value=[]), \
+                patch.object(watch, 'deliver_notices', side_effect=lambda _c, _s, new, *a, **k: delivered.extend(new)), \
+                patch.object(watch.time, 'time', side_effect=lambda: clock['now']):
+            watch.main()
+            sends = [c for c in calls if c[:2] == ('terminal', 'send')]
+            self.assertEqual(len(sends), 1, sends)
+            self.assertEqual(sends[0][2:4], ('--terminal', 'term_host_b'))
+            self.assertEqual(sends[0][-2:], ('--environment', 'host-b'))
+            self.assertIn('no terminal output for 31 minutes', sends[0][5])
+            self.assertTrue(any('past its size L nudge budget of 30 min; nudged in its terminal' in n
+                                for n in delivered), delivered)
+            # The nudge itself prints on the worker's screen. Fifteen minutes on, nothing else has.
+            host_terminal['lastOutputAt'] = int((T0 + 5) * 1000)
+            clock['now'] = T0 + 15 * 60
+            watch.main()
+
+        urgent = [n for n in delivered if 'past its size L urgent budget of 45 min' in n]
+        self.assertEqual(len(urgent), 1, delivered)
+        self.assertIsInstance(urgent[0], watch.Urgent)
+        self.assertIn('checkout on another host, not read', urgent[0])
+        self.assertEqual(len([c for c in calls if c[:2] == ('terminal', 'send')]), 1)
+        stopped = [c for c in calls if c[0] == 'bash' or any(
+            word in c for word in ('worker-stop', 'worker-release', 'close', 'interrupt', 'kill'))]
+        self.assertEqual(stopped, [])
+        log = self.log_path.read_text()
+        self.assertIn('budget_nudge=ctx_remote', log)
+        self.assertIn('budget_urgent=ctx_remote:silence', log)
 
 
 if __name__ == '__main__':
