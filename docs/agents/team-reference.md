@@ -52,7 +52,11 @@ Role files: `templates/agent-team/.claude/agents/`. Testing process: [Gate, Walk
 
 Any failed or unclear step refuses the start. The muggle rules are the same on every host.
 
-For a screenshot on that host, the muggle runs `xcrun simctl io <device> screenshot <file>` with the file inside its folder.
+**Dark Mode and screenshots.** On the simulator's host a muggle may run:
+
+- `xcrun simctl ui <device> appearance dark` and `xcrun simctl ui <device> appearance light`. Every other `simctl ui` setting, flag or extra word is denied.
+- `xcrun simctl io <device> screenshot <file>`, with the file inside its folder.
+- `orca emulator screenshot <file>`, with the file inside its folder. The hook allows it, but Orca has no such command as of December 2026, so use `xcrun simctl io` until it does.
 
 ## Team guideline
 

@@ -1,0 +1,1 @@
+A `muggle` may switch the simulator between light and dark with `xcrun simctl ui <device> appearance dark|light`, and the hook allows `orca emulator screenshot` into its own folder. Every other display setting stays denied (#2953).

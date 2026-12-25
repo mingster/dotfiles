@@ -147,6 +147,36 @@ class CodeFetchingProgramsAreDenied(MuggleCase):
                 self.assertDenied(self.bash(command), "scratch folder")
         self.assertDenied(self.bash("ls", cwd=REPO), "scratch folder")
 
+    def test_light_and_dark_mode_are_the_only_display_settings(self):
+        udid = "0A1B2C3D-1111-2222-3333-444455556666"
+        for command in (f"xcrun simctl ui {udid} appearance dark", f"xcrun simctl ui {udid} appearance light",
+                        "xcrun simctl ui booted appearance dark"):
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command), "")
+        for command in (f"xcrun simctl ui {udid} increase_contrast enabled", f"xcrun simctl ui {udid} content_size large",
+                        f"xcrun simctl ui {udid} appearance", f"xcrun simctl ui {udid} appearance sepia",
+                        f"xcrun simctl ui {udid} appearance dark light", f"xcrun simctl ui {udid} appearance dark --set x",
+                        "xcrun simctl ui --set appearance dark", "xcrun simctl --set x ui booted appearance dark",
+                        f"xcrun simctl boot {udid}", f"xcrun simctl boot {udid} a b", f"xcrun simctl spawn {udid} appearance dark",
+                        f"xcrun simctl ui {udid} appearance dark && git status",
+                        f"xcrun simctl ui {udid} appearance dark > x", f"xcrun simctl ui {udid} appearance $MODE"):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+
+    def test_an_orca_screenshot_is_saved_in_scratch_only(self):
+        shot = os.path.join(self.scratch, "shots", "dark.png")
+        for command in (f"orca emulator screenshot {shot}", "orca emulator screenshot shots/dark.png --json",
+                        f"orca emulator screenshot --output={shot}", f"orca emulator screenshot --output {shot}"):
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command), "")
+        os.symlink(self.home, os.path.join(self.scratch, "shots", "out"))
+        for command in ("orca emulator screenshot /tmp/outside.png", "orca emulator screenshot ../outside.png",
+                        "orca emulator screenshot ~/outside.png", "orca emulator screenshot --output=/tmp/outside.png",
+                        "orca emulator screenshot --output /tmp/outside.png", "orca emulator screenshot -o/tmp/outside.png",
+                        "orca emulator screenshot shots/out/outside.png", "orca emulator screenshot > x.png"):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+
     def test_the_device_and_report_commands_it_needs_are_allowed(self):
         shot = os.path.join(self.scratch, "shots", "before.png")
         for command in ("orca emulator list --json", "orca emulator tap 0.5 0.8", "orca emulator type 'QA-王小明'",
