@@ -553,8 +553,40 @@ printf 'import sys\nprint("check-ci-perf: gh api failed (HTTP 502)", file=sys.st
 out=$(run_hung --check); code=$?
 assert_match "a failed fetch reports its error" "$out" "$code" 0 '^WARN ci-perf: check-ci-perf: gh api failed \(HTTP 502\)$'
 
-# CI selects *.test.sh only, so the daily job test runs from here.
-if bash "$here/tests/test_automation_precheck_team_audit_daily.sh"; then pass=$((pass+1)); else fail=$((fail+1)); fi
+# 5. The daily job with a hung check: the real precheck, team-audit.sh and brief on fake gh and orca. The brief is still
+# written, whole, and marked incomplete (#2969)
+# shellcheck source=script/tests/lib/asdf-pin.sh disable=SC1091
+. "$here/tests/lib/asdf-pin.sh"
+day="$tmp/daily"; day_dot="$day/dotfiles"; day_state="$day/home/.local/state/agent-team"; brief="$day_state/self-regression-daily.md"
+mkdir -p "$day_state" "$day/bin" "$day/proj" "$day_dot/script" "$day_dot/templates/agent-team"
+printf '#!/usr/bin/env bash\necho "[]"\n' > "$day/bin/gh"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$day/bin/orca"
+chmod +x "$day/bin/gh" "$day/bin/orca"
+cp "$here/team-audit.sh" "$here/automation-precheck-team-audit-daily.sh" "$here/self-regression-daily-brief.py" \
+  "$here/check-pipeline-sla.py" "$here/brief-lint.sh" "$day_dot/script/"
+echo "$day/proj" > "$day_dot/script/team-audit.local.conf"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$day_dot/script/agent-team.sh"
+daily() {
+  env -u TEAM_AUDIT_SKIP_LIVE_CHECKS -u TEAM_AUDIT_SLA_SNAPSHOT -u TEAM_AUDIT_CI_PERF_SNAPSHOT -u TEAM_AUDIT_AUTO_FILE_STATE \
+    -u TEAM_AUDIT_LOG HOME="$day/home" DOTFILES="$day_dot" PATH="$day/bin:$PATH" ORCA_CLI_COMMAND="$day/bin/orca" \
+    TEAM_AUDIT_DAILY_LOG="$day/daily.log" AUTOMATION_TRACE_SUMMARY_FILE="$day/summary" TEAM_AUDIT_CHECK_TIMEOUT_S=5 \
+    bash "$day_dot/script/automation-precheck-team-audit-daily.sh"
+}
+printf 'print("{}")\n' > "$day_dot/script/check-ci-perf.py"
+daily; code=$?
+assert_match "a finished daily job writes its brief" "$(cat "$brief")" "$code" 0 '^Coordinator notice: '
+assert_not_match "a finished daily job is not marked incomplete" "$(cat "$brief")" 'audit incomplete'
+
+echo "yesterday" > "$brief"
+printf 'import time\ntime.sleep(300)\n' > "$day_dot/script/check-ci-perf.py"
+daily; code=$?
+assert_match "the daily log keeps the WARN" "$(cat "$day/daily.log")" "$code" 0 '^WARN ci-perf: timed out'
+assert_match "the daily summary is not clean" "$(cat "$day/summary")" "$code" 0 '^team-audit findings \(exit 124\)'
+assert_match "the brief is marked incomplete" "$(cat "$brief")" "$code" 0 'audit incomplete'
+assert_match "the brief says why" "$(cat "$brief")" "$code" 0 'did not finish \(exit 124\)'
+assert_match "the brief is whole, down to its last line" "$(cat "$brief")" "$code" 0 '^Coordinator notice: '
+assert_not_match "the old brief is replaced" "$(cat "$brief")" '^yesterday$'
+if [ -z "$(find "$day_state" -name '*.tmp')" ]; then pass=$((pass+1)); echo "ok   no partial brief file is left"; else fail=$((fail+1)); echo "FAIL a partial brief file is left"; fi
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
