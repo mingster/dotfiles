@@ -1,0 +1,1 @@
+`Sweep:` briefs: `brief-lint.sh` requires Size M, at most 15 named non-test files, a guard test, one platform in one repo and one pattern sentence. `ship.sh` refuses a PR closing a `Sweep:` issue over 15 non-test files or 150 non-test changed lines, and a UI sweep always needs a Verdict. `ship.sh --mechanical` now needs a cold `Review: PASS` at the exact PR head (#2971).

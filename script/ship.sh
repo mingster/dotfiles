@@ -19,13 +19,15 @@
 # and no changed path, old names of renames included, is in dotfiles_m_protected (#2361, owner approved 2026-12-04);
 # a PR in any repo takes the same lane when every closing issue is labeled size:M, no changed path is UI, sensitive,
 # protected, money or *.database.test.*, and the newest Review at the head is a Strong cross-family PASS (#2525);
-# --mechanical lands a pure substitution or deletion diff with no Verdict; --verdict-from lands generated team
-# copies on the Verdict of the matching MERGED dotfiles PR. That lane also accepts a pure deletion of a path
+# --mechanical lands a pure substitution or deletion diff with no Verdict, on a cold Review: PASS at the exact head (#2971);
+# --verdict-from lands generated team copies on the Verdict of the matching MERGED dotfiles PR. That lane also accepts a pure deletion of a path
 # agent-team.sh check flags as a canonical role file or an unkept shared hook copy. The verdict lane accepts
 # a generated copy whose blob at the PR head equals the template render at the head's .claude/agent-team-pin
 # (dotfiles origin/main when the head has no pin; the same {{PROJECT_NAME}} substitution agent-team.sh uses),
 # and a deletion of a generated copy that check demands. Any other generated copy still needs --verdict-from.
 # A pin must be an ancestor of dotfiles origin/main and must not move behind the base's pin.
+# A PR that closes an issue with a line starting "Sweep:" (the brief-lint.sh form) is refused over 15 non-test files or 150
+# non-test changed lines, in every lane. When it touches a UI path it always needs the verdict lane (#2971).
 # A PR whose base is not the default branch merges only while an open PR still has that base as its head (a live
 # stack). Otherwise it refuses and asks for a retarget to the default branch and a rebase (#1952). No auto retarget.
 # After a dotfiles merge that touched the team template, template-sync-pr.sh opens the pin bump PRs (#1247).
@@ -891,6 +893,65 @@ sys.exit(0 if ok else 1)
 PY
 }
 
+# Linked issues, each read once: the "Secops: required" line (4b) and the "Sweep:" line (#2971). An unreadable one refuses after the lane check.
+secops_issue="" sweep_issue="" unread_issue=""
+while IFS= read -r ref; do
+  [ -n "$ref" ] || continue
+  issue_repo=$repo issue_num=${ref##*#}
+  [[ "$ref" != */* ]] || issue_repo=${ref%#*}
+  if ! issue_text=$(gh issue view "$issue_num" --repo "$issue_repo" --json body -q .body 2>/dev/null); then
+    unread_issue=${unread_issue:-$issue_num}
+    continue
+  fi
+  issue_text=$(tr -d '\r' <<<"$issue_text")
+  if grep -x 'Secops: required' >/dev/null <<<"$issue_text"; then secops_issue=$issue_num; fi
+  # Same line as brief-lint.sh: at the start of a line, outside a fence, so prose that mentions `Sweep:` does not count.
+  if awk '/^[[:space:]]*```/ { fence = !fence; next } !fence && /^(- )?(\*\*)?Sweep:/ { hit = 1 } END { exit !hit }' <<<"$issue_text"; then
+    sweep_issue=$issue_num
+  fi
+done < <(grep -oiE '(^|[^A-Za-z0-9_])(close[sd]?|fix(e[sd])?|resolve[sd]?):? +(https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/|([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#)[0-9]+' <<<"$pr_body" \
+  | sed -E -e 's|^.*https://github\.com/([^/]+/[^/]+)/issues/([0-9]+)$|\1#\2|' -e 's/^.*[[:space:]]//' | sort -u)
+
+SWEEP_MAX_FILES=15
+SWEEP_MAX_LINES=150
+# "<files> <lines>" of the PR outside tests and changelog.d/, the files brief-lint.sh counts. A renamed file counts unless
+# both names are tests. Fails when a line count is missing.
+sweep_size() {
+  jq -rs 'def skipped: test("(^|/)changelog\\.d/|(^|/)tests?/|\\.(test|spec)\\.|_test\\.|_spec\\.");
+    [.[][] | select([(.filename // .path), (.previous_filename // empty)] | all(.[]; skipped) | not)]
+    | if all(.[]; (.additions | type) == "number" and (.deletions | type) == "number")
+      then "\(length) \(map(.additions + .deletions) | add // 0)" else error("no line count") end' <<<"$file_pages"
+}
+# True when a changed path is UI by the fleet-watch.py rules, or when they cannot be read.
+touches_ui() {
+  python3 - "$ship_dir/fleet-watch.py" "$files_money" <<'PY'
+import importlib.util, json, sys
+try:
+    spec = importlib.util.spec_from_file_location("fleet_watch", sys.argv[1])
+    fw = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fw)
+    is_ui = fw._sibling("pr_tier", "pr-tier.py").is_ui
+    ui = any(is_ui(p) or fw._SIZE_M_BACKEND_UI.search(p) for p in json.loads(sys.argv[2]))
+except Exception as err:
+    print("ship: cannot tell whether the sweep touches UI (%s), so it needs a Verdict" % err, file=sys.stderr)
+    ui = True
+sys.exit(0 if ui else 1)
+PY
+}
+sweep_ui=false
+if [ -n "$sweep_issue" ] && touches_ui; then sweep_ui=true; fi
+
+# PASS, FAIL or none: the newest Review at the head. An edited or minimized PASS never counts, and a PASS with model=none
+# (or no model) is not a cold review, so it reads as none (#1730 follow-up).
+cold_review_at_head() {
+  jq -r --arg h "$head" '
+    [.comments[]? | (.body // "" | split("\n")[0]) as $line
+      | select($line | test("^Review: (PASS|FAIL) head=" + $h + "( main=[0-9a-f]{40})?($| )"))
+      | {r: ($line | capture("^Review: (?<r>PASS|FAIL)").r), m: ([$line | capture("(^| )model=(?<m>[^ ]+)") | .m][0] // ""), f: ((.includesCreatedEdit // false) or (.isMinimized // false))}
+      | select(.r == "FAIL" or .f == false)] | last // {r: "none", m: ""}
+    | if .r == "PASS" and (.m == "" or .m == "none") then "none" else .r end' <<<"$info"
+}
+
 lane=verdict
 lane_deletions=""
 lane_why=size:S
@@ -922,6 +983,10 @@ else
   if [ "$lane" = verdict ] && size_m_backend_lane; then
     lane=small lane_why="size:M backend"
     echo "ship: size:M backend (#2525), Strong cross-family Review PASS and green Checks at the head"
+  fi
+  # A UI sweep keeps its cross-family verifier whatever its size label says (#2971, owner Q2A).
+  if [ "$sweep_ui" = true ] && [ "$lane" != verdict ]; then
+    lane=verdict; echo "ship: issue #$sweep_issue is a UI sweep (#2971), so it needs a Verdict"
   fi
 fi
 
@@ -1022,18 +1087,16 @@ mechanical)
     /^\+/ { plus++ } /^-/ { minus++ }
     END { flush() }' <<<"$diff")
   [ -z "$bad" ] || refuse "--mechanical needs a pure substitution or deletion diff: $bad"
+  [ "$sweep_ui" = false ] || refuse "--mechanical cannot land a UI sweep (issue #$sweep_issue); it needs a cross-family Verdict"
+  review=$(cold_review_at_head) || refuse "cannot read Review comments on PR $pr"
+  [ "$review" = PASS ] \
+    || refuse "--mechanical needs a cold 'Review: PASS head=$head model=<name>' as the newest Review at that head (found: $review)"
   echo "ship: mechanical lane, Verdict not required"
   ;;
 docs|small)
   # Docs only (markdown or changelog.d): a cold "Review: PASS head=<head>" at the head, or a Verdict (below). Newest Review at the head decides;
   # an edited or minimized PASS never counts.
-  # A PASS with model=none (or no model) is not a cold review: it reads as none, so the Verdict branch below decides (#1730 follow-up).
-  review=$(jq -r --arg h "$head" '
-    [.comments[]? | (.body // "" | split("\n")[0]) as $line
-      | select($line | test("^Review: (PASS|FAIL) head=" + $h + "( main=[0-9a-f]{40})?($| )"))
-      | {r: ($line | capture("^Review: (?<r>PASS|FAIL)").r), m: ([$line | capture("(^| )model=(?<m>[^ ]+)") | .m][0] // ""), f: ((.includesCreatedEdit // false) or (.isMinimized // false))}
-      | select(.r == "FAIL" or .f == false)] | last // {r: "none", m: ""}
-    | if .r == "PASS" and (.m == "" or .m == "none") then "none" else .r end' <<<"$info")
+  review=$(cold_review_at_head)
   # A Verdict from post-verdict.sh at the exact head also counts, with the same author and builder checks as the verdict
   # lane. A Verdict at another head does not count; a FAIL Review or FAIL Verdict at the head refuses.
   load_newest_verdict
@@ -1071,6 +1134,16 @@ verdict)
   ;;
 esac
 
+[ -z "$unread_issue" ] || refuse "cannot read linked issue #$unread_issue for the secops and sweep checks"
+
+# 4a. Sweep caps (#2971), in every lane.
+if [ -n "$sweep_issue" ]; then
+  sweep_count=$(sweep_size) || refuse "cannot count the changed lines of PR $pr for the sweep cap"
+  read -r sweep_files sweep_lines <<<"$sweep_count"
+  { [ "$sweep_files" -le "$SWEEP_MAX_FILES" ] && [ "$sweep_lines" -le "$SWEEP_MAX_LINES" ]; } \
+    || refuse "issue #$sweep_issue is a sweep and PR $pr changes $sweep_files non-test files and $sweep_lines non-test lines; the cap is $SWEEP_MAX_FILES files and $SWEEP_MAX_LINES lines, so split it"
+fi
+
 # 4b. Secops (#2142). A PR needs a Verdict PASS or PASS+NOTES with role=secops-finops at this head, from a verifier other than
 # its author, when a linked issue has a line "Secops: required" or a changed path is a money path. Any lane but --verdict-from.
 # A Closes line whose issue cannot be read refuses (fail closed). The qa Verdict and the secops Verdict may come in either order.
@@ -1079,15 +1152,7 @@ if [ "$lane" != generated ]; then
   # No grep -m1: it closes the pipe early and pipefail would then read a large file list as "no match".
   money_hit=$(jq -r '.[]' <<<"$files_money" | grep -iE -- "$REVIEW_MODEL_MONEY" | head -n 1 || true)
   [ -z "$money_hit" ] || secops_why="money path $money_hit"
-  while IFS= read -r ref; do
-    [ -n "$ref" ] || continue
-    issue_repo=$repo issue_num=${ref##*#}
-    [[ "$ref" != */* ]] || issue_repo=${ref%#*}
-    issue_text=$(gh issue view "$issue_num" --repo "$issue_repo" --json body -q .body 2>/dev/null) \
-      || refuse "cannot read linked issue #$issue_num for the secops check"
-    if tr -d '\r' <<<"$issue_text" | grep -x 'Secops: required' >/dev/null; then secops_why="issue #$issue_num says Secops: required"; fi
-  done < <(grep -oiE '(^|[^A-Za-z0-9_])(close[sd]?|fix(e[sd])?|resolve[sd]?):? +(https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/|([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#)[0-9]+' <<<"$pr_body" \
-    | sed -E -e 's|^.*https://github\.com/([^/]+/[^/]+)/issues/([0-9]+)$|\1#\2|' -e 's/^.*[[:space:]]//' | sort -u)
+  [ -z "$secops_issue" ] || secops_why="issue #$secops_issue says Secops: required"
   if [ -n "$secops_why" ]; then
     # The newest secops Verdict at this head decides: a FAIL (even edited) counts, a PASS counts when unedited and its verifier is not its author.
     secops_pick=$(jq -r --arg h "$head" '[.comments[]? | (.includesCreatedEdit // false) as $e | (.isMinimized // false) as $mn

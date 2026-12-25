@@ -1650,5 +1650,61 @@ g2434 '- web/src/actions/storeAdmin/a.ts'
 g_run
 m_passes 'a start brief without a parity line'
 
+# 2971. A brief with a Sweep: line is one same-platform batch: Size M, 15 named files, a guard test, one platform, one pattern.
+sweep_ok='Sweep: replace the old spinner with the shared one\n'
+guard_ok='Tests: src/tests/spinner.test.ts\n'
+sweep_files() { local i; for i in $(seq 1 "$1"); do printf -- '- src/f%s.ts\\n' "$i"; done; }
+s2971() { # <label> <expected message, empty to pass> ; lints the brief g2434 wrote as a start brief and as an issue body
+  local mode
+  for mode in '' --issue-body; do
+    g_run $mode
+    if [ -z "$2" ]; then
+      if [ "$ec" -eq 0 ] && [ -z "$out" ] && [ -z "$err" ]; then ok; else bad "2971: $1 ($mode) passes (ec=$ec, out=$out, err=$err)"; fi
+    elif [ "$ec" -eq 1 ] && [ "$(wc -l <<<"$out" | tr -d ' ')" -eq 1 ] && [[ "$out" == *"$2"* ]]; then ok
+    else bad "2971: $1 ($mode) fails with only '$2' (ec=$ec, out=$out)"; fi
+  done
+}
+g2434 "$(sweep_files 15)- src/tests/spinner.test.ts\n- changelog.d/2971-x.md" '' "${sweep_ok}Size: M\n$guard_ok"
+s2971 '15 files plus a test and a fragment, with no split warning' ''
+g2434 "$(sweep_files 3)" '' "- **Sweep:** replace the old spinner with the shared one.\n**Size:** M\n$guard_ok"
+s2971 'a bold Sweep: line' ''
+# The five invalid shapes of #2971, each alone.
+g2434 "$(sweep_files 3)" '' "${sweep_ok}Size: S\n$guard_ok"
+s2971 'Size: S' 'must be Size: M'
+g2434 "$(sweep_files 16)" '' "${sweep_ok}Size: M\n$guard_ok"
+s2971 '16 files' 'names 16 non-test files'
+g2434 "$(sweep_files 3)" '' "${sweep_ok}Size: M\n"
+s2971 'no guard test' 'needs a guard test'
+g2434 '- ios/App/Spinner.txt\n- android/app/Spinner.txt' '' "${sweep_ok}Size: M\n$guard_ok"
+s2971 'an iOS and Android mix' 'one platform in one repo'
+for line in 'Sweep:' 'Sweep: TBD' 'Sweep: spinner' 'Sweep: replace the spinner. Also rename the button.' "${sweep_ok}Sweep: rename the save button"; do
+  g2434 "$(sweep_files 3)" '' "$line\nSize: M\n$guard_ok"
+  s2971 "'$line'" 'one pattern in a single sentence'
+done
+g2434 "$(sweep_files 3)" '' "$sweep_ok$guard_ok"
+s2971 'no Size line' 'must be Size: M'
+g2434 "$(sweep_files 3)" '' "$sweep_ok${guard_ok}Size: L\n"
+s2971 'Size: L' 'must be Size: M'
+for f in src/lists/ 'src/lists/**'; do
+  g2434 "- $f" '' "${sweep_ok}Size: M\n$guard_ok"
+  s2971 "the uncountable entry $f" 'not a folder or glob'
+done
+g2434 "$(sweep_files 3)" '' "${sweep_ok}Size: M\n${guard_ok}Repo: example/one\nRepo: example/two\n"
+s2971 'two repos' 'one platform in one repo'
+# The size label stands in for the line, and a size:S label beats a Size: M line.
+g2434 "$(sweep_files 3)" '' "$sweep_ok$guard_ok"
+g_run --issue-body --labels 'size:M,role:dev'
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2971: a size:M label is Size M (ec=$ec, out=$out)"; fi
+g2434 "$(sweep_files 3)" '' "${sweep_ok}Size: M\n$guard_ok"
+g_run --issue-body --labels 'size:S,role:dev'
+if [ "$ec" -eq 1 ] && [[ "$out" == *'must be Size: M'* ]]; then ok; else bad "2971: a size:S label fails (ec=$ec, out=$out)"; fi
+# Prose or a fence that mentions Sweep: is not a sweep, and neither is a verify brief of one.
+for line in '- `Sweep:` briefs must declare Size M.' 'Enforce the Sweep: lane.' '```\nSweep: TBD\n```'; do
+  g2434 "- docs/a.md" '' "$line\nSize: S\n"
+  s2971 "'$line' is not a Sweep line" ''
+done
+g2434 "$(sweep_files 3)" '' "Sweep: TBD\nVerdict: PASS head=x\n" 'Type: verify\n'
+s2971 'a verify brief' ''
+
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

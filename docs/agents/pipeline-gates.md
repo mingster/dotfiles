@@ -67,12 +67,23 @@ flowchart TD
 * The Verdict covers this head, or a rebase of it with the same patch id.
 * Changes to intents and the guard logic carry the owner's `Owner-approved:` trailer. Role files, `model-routing.md` and `docs/agents/` merge on a passing Verdict with no trailer (owner decision 2026-11-28).
 * Owner-only paths (hooks, `.claude/settings.json`, `*.rules`, `script/lib/protected-paths.sh` and their template copies) wait for the owner. `bin/owner-approve.sh` is never waived.
+* A PR that closes a `Sweep:` issue stays within the sweep caps (Sweep lane below).
 
 It squash merges, reads the PR back as merged and ends. If any condition fails, it prints one line saying why and merges nothing.
 
 **Who can send a request.** The user and the coordinator. Sales and support send requests to the coordinator, and the coordinator passes it to architect-pm; only an owner pause in it (money rules and prices, spending) waits on the user.
 
 **Start rule.** An issue starts when it has `ready-for-agent`, evidence and predicate and no blocker, and the usage and load gates pass. The issue scan order is in [Labels](labels.md): a red main or red gate fix, then `P0` or `bug` issues in any repo, then the rest, dotfiles first in each group, then priority, size and age. The owner's order is Work rules 2 in `templates/agent-team/docs/agents/team.md`; the scan does not read the go-live lists yet (#2212). A worker starts only from a complete brief: `Refs` to the issue, evidence and predicate, out of scope, verify and finish. The issue scan takes the newest Agent Brief comment (else the issue body) and adds `Refs`, verify and finish itself. `script/worker-startup.sh` runs `script/brief-lint.sh` once per start (Verify must call `script/checks-local.sh`, which runs the Checks workflow for the changed files) and appends the fixed Finish block; and an issue that fails gets `needs-triage` instead of a worker. A builder brief whose `Allowed files` names an owner gated path (`script/lib/protected-paths.sh`) passes with a `brief-lint: warning:` line that `worker-startup.sh` prints to stderr. A change to the brief goes to the issue, never in a message after the worker is done.
+
+**Sweep lane (#2971).** A sweep repeats one pattern over many files of one platform in one PR. The brief or issue declares it with a line that starts `Sweep: <the pattern in one sentence>`; a mention in prose or in a code fence does not count. `script/brief-lint.sh` exits 1 unless a sweep:
+
+* is `Size: M` (the line or the `size:M` label), never S or L,
+* names at most 15 non-test files one by one, with no folder or glob (tests and `changelog.d/` do not count),
+* has a `Tests:` line naming the guard test that covers the swept files,
+* stays on one platform (Web, iOS or Android, read from the file paths) in one repo,
+* names one pattern in one sentence.
+
+Verify briefs and the briefs fleet-watch writes itself are not checked. `script/ship.sh` reads the same line from each issue the PR closes and refuses, in every lane, a diff over 15 non-test files or 150 non-test changed lines (added plus deleted). A sweep that touches a UI path always needs its cross-family verifier's Verdict: `--mechanical` refuses it, and a `size:S` label does not waive it.
 
 **Failure.** A worker with no progress for 30 minutes restarts once. The same error fixed 3 times stops the work. Review sends a PR back at most 2 times. Past any limit a label goes to the coordinator.
 
@@ -226,7 +237,7 @@ Standard depth is one read. Strong depth adds a stronger model and the security 
 | `script/dotfiles-sync.sh` | Fast-forwards `~/dotfiles` when it is on main, clean and behind, with the rule `session-sync.sh` uses; a dirty, diverged or offline checkout prints one line and the job still runs. A project workflow that runs `$HOME/dotfiles/script/head-checks.sh` (or any other dotfiles script) on a self-hosted runner calls `bash "$HOME/dotfiles/script/dotfiles-sync.sh"` as its first step. |
 | `script/head-checks-tsc.sh` | TypeScript check helper invoked by `head-checks.sh` profiles. |
 | `script/post-verdict.sh` | Validates and posts a canonical `Verdict: PASS|PASS+NOTES|FAIL head=<sha> verifier=<id> author=<id>` comment and `review` status on a PR, refusing self-review and a stale head (#1386). `--ship` runs `ship.sh` after a PASS, in the repo's own checkout (#1836). |
-| `script/ship.sh` | Shipping run: verifies required checks and matching `git patch-id` Verdict, merges with `gh pr merge --squash`, and reads the PR back as `MERGED`. |
+| `script/ship.sh` | Shipping run: verifies required checks and matching `git patch-id` Verdict, merges with `gh pr merge --squash`, and reads the PR back as `MERGED`. Holds a `Sweep:` PR to 15 non-test files and 150 non-test lines, and `--mechanical` to a cold `Review: PASS` at the head (#2971). |
 
 ### Gates, approvals, overlays and installers
 
@@ -269,6 +280,8 @@ Closing these would need the guard to run or rewrite the command (a realpath che
 The PR owner runs `script/ship.sh --repo owner/name --pr N` on its own PR; a stack lands bottom up
 (add `--mechanical` for a pure substitution or deletion, `--verdict-from <owner/dotfiles#N>` for
 generated team copies that are not the current template render). No merge worker is dispatched.
+`--mechanical` needs no Verdict, but the newest Review at the exact PR head must be a cold `Review: PASS model=<name>`
+(#2971). No Review, `model=none`, a PASS at another head, an edited or minimized PASS, or a newer FAIL refuses.
 Some project files are merged by sync, not copied: `.claude/hooks/guard-config.json` (project keys kept, template
 defaults filled in) and `.claude/settings.json` (compiled from the template and `.claude/settings.project.json`).
 `.claude/settings.project.json` may also carry `enabledPlugins` and `skillOverrides` objects. Sync merges them over the template's values, so a project can turn off a plugin or a skill without editing the compiled file (#1403).
