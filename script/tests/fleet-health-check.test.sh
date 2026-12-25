@@ -364,6 +364,115 @@ said "* deferred: coord orca_daemon"
 said "this host is the coordinator"
 [ ! -s "$HEAL_LOG" ] || fail "Orca was touched on the coordinator"
 
+# --- LaunchAgents (#3006): read only. Healthy is OK. A crash loop is P1. A failed job, a missing program, or a leftover is P2.
+agent_home() { # <host>
+  healthy "$1"
+  mkdir -p "$FAKE_HOSTS/$1/bin" "$FAKE_HOSTS/$1/Library/LaunchAgents"
+  cat > "$FAKE_HOSTS/$1/bin/launchctl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$HOME/launchctl.log"
+case "$1" in
+  list) cat "$HOME/launchctl.list" ;;
+  print) cat "$HOME/launchctl.print.${2##*/}" 2>/dev/null || true ;;
+  *) printf '%s\n' "forbidden $*" >> "$HOME/launchctl.log"; exit 9 ;;
+esac
+EOF
+  printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$*" >> "$HOME/forbidden.log"; exit 9' > "$FAKE_HOSTS/$1/bin/osascript"
+  cp "$FAKE_HOSTS/$1/bin/osascript" "$FAKE_HOSTS/$1/bin/sfltool"
+  chmod +x "$FAKE_HOSTS/$1/bin/launchctl" "$FAKE_HOSTS/$1/bin/osascript" "$FAKE_HOSTS/$1/bin/sfltool"
+  printf '%s\n' "PID Status Label" > "$FAKE_HOSTS/$1/launchctl.list"
+}
+agent_job() { # <host> <pid> <status> <label> <print body>
+  printf '%s %s %s\n' "$2" "$3" "$4" >> "$FAKE_HOSTS/$1/launchctl.list"
+  printf '%s\n' "$5" > "$FAKE_HOSTS/$1/launchctl.print.$4"
+}
+agent_plist() { # <host> <filename> <label or -> <program or ->
+  local program="" label=""
+  [ "$3" = - ] || label="  <key>Label</key><string>$3</string>"
+  [ "$4" = - ] || program="  <key>ProgramArguments</key><array><string>$4</string></array>"
+  printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict>' \
+    "$label" "$program" '</dict></plist>' > "$FAKE_HOSTS/$1/Library/LaunchAgents/$2"
+}
+no_agent_mutate() { # <host>
+  if [ -s "$FAKE_HOSTS/$1/forbidden.log" ]; then fail "$1 called osascript or sfltool"; fi
+  if grep -Eq 'bootout|bootstrap|kickstart|enable|disable|remove' "$FAKE_HOSTS/$1/launchctl.log" 2>/dev/null; then
+    fail "$1 changed a LaunchAgent"
+  fi
+}
+
+agent_home laok
+agent_job laok - 0 com.example.healthy $'state = running\nruns = 2\nlast exit code = 1\nproperties = runatload'
+agent_job laok - 9 com.apple.fixture $'state = spawn scheduled\nruns = 40\nlast exit code = 9'
+agent_plist laok com.example.healthy.plist com.example.healthy /bin/echo
+agent_plist laok com.apple.fixture.plist com.apple.fixture /no/such/apple-program
+FLEET_HEALTH_HOSTS=laok run --check
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "healthy LaunchAgents exit $rc"; }
+[ -z "$(alerts)" ] || fail "healthy LaunchAgents have alerts: $(alerts)"
+said "| launchagents | ok | OK |"
+if grep -q 'com.apple.fixture' "$FAKE_HOSTS/laok/launchctl.log"; then fail "an Apple label was inspected"; fi
+no_agent_mutate laok
+if grep -Eq ' --? |–|—' "$tmp/out/fleet-health-daily.md"; then fail "dash used as punctuation in the LaunchAgents report"; fi
+
+agent_home lacrash
+agent_job lacrash - 1 com.example.crash $'state = spawn scheduled\nruns = 4\nlast exit code = 1'
+agent_job lacrash 8 7 com.example.loop $'state = running\nruns = 20\nlast exit code = 7\nproperties = runatload'
+agent_job lacrash - 1 com.example.alive $'state = not running\nruns = 3\nlast exit code = 1\nproperties = keepalive | runatload'
+FLEET_HEALTH_HOSTS=lacrash run --check
+[ "$rc" = 1 ] || fail "crash looping LaunchAgents exit $rc"
+alerts | grep -Fxq "P1 lacrash launchagents" || { alerts >&2; fail "crash loop is not P1"; }
+for text in "com.example.crash: crash loop, state spawn scheduled" \
+  "com.example.loop: crash loop, exit 7 after 20 runs" \
+  "com.example.alive: crash loop, KeepAlive exited after 3 runs"; do
+  said "$text"
+done
+no_agent_mutate lacrash
+
+agent_home lafail
+agent_job lafail - 23 com.example.failed $'state = not running\nruns = 1\nlast exit code = 23\nproperties = runatload'
+agent_job lafail - 5 com.example.once $'state = not running\nruns = 1\nlast exit code = 5\nproperties = keepalive | runatload'
+agent_plist lafail com.example.missing.plist com.example.missing /no/such/program
+printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict>' \
+  '  <key>Label</key><string>com.example.other</string>' \
+  '  <key>Program</key><string>/no/such/other</string>' \
+  '</dict></plist>' > "$FAKE_HOSTS/lafail/Library/LaunchAgents/com.example.other.plist"
+agent_plist lafail empty.plist - -
+: > "$FAKE_HOSTS/lafail/Library/LaunchAgents/blank.plist"
+: > "$FAKE_HOSTS/lafail/Library/LaunchAgents/old.disabled"
+: > "$FAKE_HOSTS/lafail/Library/LaunchAgents/old.bak"
+: > "$FAKE_HOSTS/lafail/Library/LaunchAgents/old.bak1"
+FLEET_HEALTH_HOSTS=lafail run
+[ "$rc" = 0 ] || fail "LaunchAgent notes alone exit $rc"
+alerts | grep -Fxq "P2 lafail launchagents" || { alerts >&2; fail "failed LaunchAgent is not P2"; }
+for text in "com.example.failed: exit 23" "com.example.once: exit 5" \
+  "com.example.missing: program missing /no/such/program" \
+  "com.example.other: program missing /no/such/other" "empty.plist: no Label" "blank.plist: no Label" \
+  "old.disabled: leftover file" "old.bak: leftover file" "old.bak1: leftover file"; do
+  said "$text"
+done
+if grep -Fq "com.example.once: crash loop" "$tmp/out/fleet-health-daily.md"; then fail "one KeepAlive exit is a crash loop"; fi
+FLEET_HEALTH_HOSTS=lafail run --check
+[ "$rc" = 0 ] || fail "P2 LaunchAgents fail --check"
+[ ! -s "$tmp/stdout" ] || fail "--check prints a LaunchAgent note"
+no_agent_mutate lafail
+if grep -Eq ' --? |–|—' "$tmp/out/fleet-health-daily.md"; then fail "dash used as punctuation in the LaunchAgent notes"; fi
+
+agent_home lalinux
+printf '%s\n' '#!/usr/bin/env bash' 'echo Linux' > "$FAKE_HOSTS/lalinux/bin/uname"
+chmod +x "$FAKE_HOSTS/lalinux/bin/uname"
+: > "$FAKE_HOSTS/lalinux/Library/LaunchAgents/old.disabled"
+agent_job lalinux - 1 com.example.crash $'state = spawn scheduled\nruns = 30\nlast exit code = 1'
+FLEET_HEALTH_HOSTS=lalinux run --check
+[ "$rc" = 0 ] || fail "Linux LaunchAgents exit $rc"
+said "| launchagents | ok | OK |"
+[ ! -s "$FAKE_HOSTS/lalinux/launchctl.log" ] || fail "Linux called launchctl"
+
+agent_home lamiss
+: > "$FAKE_HOSTS/lamiss/Library/LaunchAgents/old.disabled"
+FLEET_HEALTH_LAUNCHCTL="$tmp/no-such-launchctl" FLEET_HEALTH_HOSTS=lamiss run --check
+[ "$rc" = 0 ] || fail "missing launchctl exits $rc"
+said "| launchagents | ok | OK |"
+[ ! -s "$FAKE_HOSTS/lamiss/launchctl.log" ] || fail "a missing launchctl was still called"
+
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>
   [ "$rc" = 2 ] || fail "$1 exits $rc, expected 2"

@@ -13,8 +13,9 @@
 #
 # Levels: P0 host unreachable, or root disk under 50 GB free. P1 root disk under 100 GB, a failed, missing or older than
 # 16 hours wrap-up-daily, a broken claude, agy, gh or codex login, a FAIL from check-fleet-host.sh (it covers
-# orca_daemon_mismatch), a dead GitHub runner, an unreachable database, or a reading that is missing.
-# P2 high load, low free RAM, dead worktrees, orphan headless browsers.
+# orca_daemon_mismatch), a dead GitHub runner, an unreachable database, a reading that is missing, or a LaunchAgent in
+# a crash loop. P2 high load, low free RAM, dead worktrees, orphan headless browsers, a LaunchAgent that is not running
+# whose last exit is not zero, a plist program that is not on disk, a plist with no Label, or a leftover disabled or bak file.
 #
 # --auto-heal runs script/fleet-health-heal.sh once on each host with a recoverable finding: a Claude account of another
 # organization, at 99 percent or with no reading, a Node that is missing or not the pinned one, dead worktrees, LOW_DISK,
@@ -31,7 +32,8 @@
 #   FLEET_HEALTH_HEAL_TIMEOUT  seconds allowed for the recovery pass of one host (default 280). Two checks, the pass and
 #                            the copy of the usage reading stay inside the 600 seconds Orca gives the automation
 # Test seams: FLEET_HEALTH_SSH (ssh), FLEET_HEALTH_AGENTS_CMD (check-fleet-agents.py), FLEET_HEALTH_LOCAL_HOST (this
-# host's name), FLEET_HEALTH_PATH (PATH of the probe), FLEET_HEALTH_USAGE_GATE (usage-gate.py).
+# host's name), FLEET_HEALTH_PATH (PATH of the probe), FLEET_HEALTH_USAGE_GATE (usage-gate.py),
+# FLEET_HEALTH_LAUNCHCTL (launchctl).
 #
 # The same file is the probe: it is sent over ssh on stdin and run as `bash -s -- --probe <db targets> <repo>...`.
 # The probe prints "<key> <value>" lines and never prints what a login command said, so no token leaves a host.
@@ -141,6 +143,113 @@ probe_node_pin() {
   case "$(cd "$HOME" && bounded 15 node --version 2>/dev/null)" in "v$pin") echo "node_pin agree" ;; *) echo "node_pin differ" ;; esac
 }
 
+# One field of `launchctl print` ("state", "runs", "last exit code", "properties").
+launchagent_field() {
+  printf '%s\n' "$1" | awk -F ' = ' -v k="$2" '$1 ~ "^[[:space:]]*" k "$" { print $2; exit }'
+}
+
+launchagent_program_exists() {
+  case "$1" in
+    */*) [ -e "$1" ] ;;
+    *) command -v "$1" >/dev/null 2>&1 ;;
+  esac
+}
+
+# P1 is a crash loop. P2 is a failed job that is not running. A running job keeps an old non zero exit.
+launchagent_classify() { # <label> <list status> <print text>
+  local label=$1 status=$2 text=$3 state runs exitc props nruns nexit
+  state=$(launchagent_field "$text" state)
+  runs=$(launchagent_field "$text" runs)
+  exitc=$(launchagent_field "$text" "last exit code")
+  props=$(launchagent_field "$text" properties | tr '|' ' ')
+  case $runs in '' | *[!0-9]*) nruns=0 ;; *) nruns=$runs ;; esac
+  case $exitc in '' | *[!0-9]*) nexit=-1 ;; *) nexit=$exitc ;; esac
+  if [ -z "$text" ]; then
+    case $status in '' | 0 | - | *[!0-9]*) return 0 ;; esac
+    echo "launchagent P2 $label: exit $status"
+    return 0
+  fi
+  if [ "$state" = "spawn scheduled" ]; then
+    echo "launchagent P1 $label: crash loop, state spawn scheduled"
+    return 0
+  fi
+  if [ "$nexit" -gt 0 ] && [ "$nruns" -ge 20 ]; then
+    echo "launchagent P1 $label: crash loop, exit $nexit after $nruns runs"
+    return 0
+  fi
+  case " $props " in
+    *" keepalive "*)
+      if [ "$state" != "running" ] && [ "$nruns" -ge 2 ]; then
+        echo "launchagent P1 $label: crash loop, KeepAlive exited after $nruns runs"
+        return 0
+      fi
+      ;;
+  esac
+  if [ "$nexit" -gt 0 ] && [ "$state" != "running" ]; then
+    echo "launchagent P2 $label: exit $nexit"
+  fi
+}
+
+launchagent_jobs() { # <launchctl> <uid>
+  local cmd=$1 uid=$2 list pid status label print
+  list=$(bounded 8 "$cmd" list 2>/dev/null) || { echo "launchagent P2 launchctl: list failed"; return 0; }
+  [ -n "$list" ] || { echo "launchagent P2 launchctl: list failed"; return 0; }
+  while read -r pid status label; do
+    [ "$pid" = PID ] && continue
+    [ -n "${label:-}" ] || continue
+    case "$label" in com.apple.*) continue ;; esac
+    print=$(bounded 5 "$cmd" print "gui/$uid/$label" 2>/dev/null) || print=""
+    [ -n "$print" ] || print=$(bounded 5 "$cmd" print "user/$uid/$label" 2>/dev/null) || print=""
+    launchagent_classify "$label" "$status" "$print"
+  done <<< "$list"
+}
+
+launchagent_files() { # <LaunchAgents dir>
+  local dir=$1 file base label program
+  for file in "$dir"/*; do
+    [ -e "$file" ] || continue
+    base=${file##*/}
+    case "$base" in
+      com.apple.*) continue ;;
+      *.disabled | *.bak | *.bak[!a-zA-Z]*) echo "launchagent P2 $base: leftover file" ;;
+    esac
+  done
+  for file in "$dir"/*.plist; do
+    [ -f "$file" ] || continue
+    base=${file##*/}
+    case "$base" in
+      com.apple.* | *.disabled | *.bak | *.bak[!a-zA-Z]*) continue ;;
+    esac
+    label=$(plutil -extract Label raw -o - -- "$file" 2>/dev/null) || label=""
+    if [ -z "$label" ]; then
+      echo "launchagent P2 $base: no Label"
+      continue
+    fi
+    case "$label" in com.apple.*) continue ;; esac
+    program=$(plutil -extract ProgramArguments.0 raw -o - -- "$file" 2>/dev/null) || program=""
+    [ -n "$program" ] || program=$(plutil -extract Program raw -o - -- "$file" 2>/dev/null) || program=""
+    [ -n "$program" ] || continue
+    launchagent_program_exists "$program" || echo "launchagent P2 $label: program missing $program"
+  done
+}
+
+# Read only. Never bootout, bootstrap, kickstart, or delete. com.apple.* is skipped. No osascript, no sfltool.
+probe_launchagents() { # <uname -s>
+  local dir=$HOME/Library/LaunchAgents cmd=${FLEET_HEALTH_LAUNCHCTL:-launchctl} found uid
+  if [ "$1" != Darwin ] || [ ! -d "$dir" ] || ! command -v "$cmd" >/dev/null 2>&1; then
+    printf '%s\n' "launchagents ok" "launchagents_read 1"
+    return 0
+  fi
+  uid=$(id -u)
+  found=$({ launchagent_jobs "$cmd" "$uid"; launchagent_files "$dir"; } | sort -u)
+  if [ -z "$found" ]; then
+    echo "launchagents ok"
+  else
+    printf '%s\n' "$found"
+  fi
+  echo "launchagents_read 1"
+}
+
 probe_host_check() { # <dotfiles> <db targets>
   local dotfiles=$1 target args=()
   for target in $2; do args+=(--probe-tcp "$target"); done
@@ -166,6 +275,7 @@ probe_main() { # <db targets> <repo>...
   echo "os $os"
   # All parts run at once. Each prints in one write when it ends, so a slow part never costs the host the others.
   for part in "probe_resources $os" probe_wrap_up probe_browsers probe_runners probe_versions probe_node_pin \
+    "probe_launchagents $os" \
     "probe_login claude claude auth status" "probe_login gh gh auth status" "probe_login codex codex login status"; do
     # shellcheck disable=SC2086 # the parts above are fixed words
     { work=$($part 2>/dev/null); [ -z "$work" ] || printf '%s\n' "$work"; } &
@@ -387,6 +497,17 @@ def check_worktrees(got, facts):
     return ("P2" if dead else "ok"), detail
 
 
+def check_launchagents(got):
+    """One launchagents row. Findings are 'P1 <label>: <reason>' lines from the probe."""
+    if "launchagents_read" not in got:
+        return "P2", "LaunchAgents check did not finish"
+    rows = [v for v in got.get("launchagent", []) if v.startswith(("P1 ", "P2 "))]
+    if not rows:
+        return "ok", "OK"
+    level = "P1" if any(v.startswith("P1 ") for v in rows) else "P2"
+    return level, "; ".join(v.split(" ", 1)[1] for v in rows)
+
+
 def check_browsers(got, facts):
     count = number(got, "orphan_browsers")
     if count is None:
@@ -502,6 +623,7 @@ def check_all(host):
         rows.append(("wrap_up", *check_wrap_up(got, facts)))
         rows.append(("worktrees", *check_worktrees(got, facts)))
         rows.append(("browsers", *check_browsers(got, facts)))
+        rows.append(("launchagents", *check_launchagents(got)))
         rows.append(("claude", *check_claude(got, host, agents)))
         rows.append(("agy", *check_agy(got, agents)))
         rows.append(("gh", *login(got, "gh", "gh auth status")))

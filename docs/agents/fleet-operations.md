@@ -147,7 +147,7 @@ All team tools live under `script/`, `.agents/skills/orca-team/`, and `bin/`.
 | `script/orca-reply.sh` | Sends `orca orchestration reply` to a worker and nudges its terminal so an idle session wakes up immediately. |
 | `script/fleet-pull.sh` | Fast-forwards clean `main` checkouts across configured fleet hosts (for hosts in `agent_hosts`, resets configured repositories to `origin/main` and cleans untracked files while keeping ignored files and fast-forwarding `~/agent-state` only) and triggers `secrets-sync.sh`. |
 | `script/fleet-watch.py` | Independent 5-minute watchdog: monitors inbox waiters, host caps, lead panes, stalled workers (`worker_stall`), backup freshness (`backup`), failed PR checks (`pr_watch`), `heavy_gate` wait medians, `wrap_up` freshness, `coordinator_watch` on backup hosts, Claude account health per host (`claude_health_probe`), workers parked at their prompt with unread mail (`parked_unread`), and `issue_scan` auto-dispatch. |
-| `script/fleet-health-check.sh` | Health report of every configured fleet host in `fleet-health-daily.json` and `fleet-health-daily.md`. Read only, unless `--auto-heal` is given. Exits 0 healthy, 1 with a P0 or P1 alert, 2 on a usage or config error. |
+| `script/fleet-health-check.sh` | Health report of every configured fleet host in `fleet-health-daily.json` and `fleet-health-daily.md`. Read only, unless `--auto-heal` is given. Exits 0 healthy, 1 with a P0 or P1 alert, 2 on a usage or config error. The `launchagents` check is described under [LaunchAgents](#launchagents). |
 | `script/fleet-health-heal.sh` | One bounded recovery pass on one host, started by `fleet-health-check.sh --auto-heal`. Rules under [Automatic recovery](#automatic-recovery). |
 | `script/check-fleet-agents.py` | Probes each `host_caps` host for Claude usage-gate health (account mismatch) and agy sign-in status. Throttled to once every 30 minutes per host. Publishes the coordinator's fresh same-org reading to stale peers (with `--host`, to that host only). Called by `fleet-watch.py` with `--host <host> --json`; also runs standalone with `--fleet-config`. Exits 0 all healthy, 1 alert found, 2 config error. |
 | `script/fleet-workers.py` | Counts live, in progress dispatched workers across local and remote fleet environments. |
@@ -283,6 +283,12 @@ Each automation runs a shell precheck that exits `1` when done, so Orca starts n
 | `team-audit-weekly` | `0 7 * * 1` | Coordinator only; a later pause by the owner is kept |
 | `sync-team-skills-drift` | `0 6 * * *` | Created disabled for the user to turn on |
 | `weekly-update` | `0 8 * * 1` | Created disabled for the user to turn on |
+
+### LaunchAgents
+
+The `launchagents` check reads `~/Library/LaunchAgents` on a Mac and the jobs `launchctl list` shows for that user. It is read only. It never deletes, unloads, or rewrites a job, and it never calls `osascript` or `sfltool`. A host that is not a Mac, or a Mac with no `launchctl` or no such folder, is OK.
+
+P1 means a loaded job is in a crash loop: `state` is `spawn scheduled`, or the last exit code is not zero and `runs` is 20 or more, or a KeepAlive job has exited and started again more than once. P2 means a loaded job that is not running whose last exit code is not zero, a plist whose `Program` or first `ProgramArguments` file is not on disk, a plist with no `Label`, or a leftover `.disabled` or `.bak` file in that folder (including `.bak` with a suffix, such as `.bak1`). Labels under `com.apple.*` are skipped. A job that is running is healthy even when an older exit code was not zero, unless it is already a crash loop. When every job is healthy and nothing is left over, the check is OK.
 
 ### Automatic recovery
 
