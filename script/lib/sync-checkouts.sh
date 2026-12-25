@@ -47,6 +47,26 @@ sync_count() {
   n=$((n + 1)); echo "$n" > "$1"
   [ "$n" -lt 2 ] || sync_stuck=1
 }
+# Untracked files that origin/main tracks stop the fast forward (#2992). They are moved, never deleted, to a dated folder
+# in the state directory. All of them move or none does: a symlink, a name git has to quote, a path that leaves the
+# checkout or a copy already saved there refuses the lot.
+sync_move_untracked() { # <checkout>
+  local d=$1 rel hits dir dest
+  dir="$sync_state/agent-state-untracked-$(date +%Y-%m-%d)"
+  hits=$(LC_ALL=C comm -12 \
+    <(git -C "$d" -c core.quotePath=false ls-files --others --exclude-standard | LC_ALL=C sort) \
+    <(git -C "$d" -c core.quotePath=false ls-tree -r --name-only origin/main | LC_ALL=C sort))
+  [ -n "$hits" ] && [ ! -L "$dir" ] || return 1
+  while IFS= read -r rel; do
+    case "/$rel/" in /\"*|//*|*/../*) return 1 ;; esac
+    [ -f "$d/$rel" ] && [ ! -L "$d/$rel" ] && [ ! -e "$dir/$rel" ] && [ ! -L "$dir/$rel" ] || return 1
+  done <<<"$hits"
+  while IFS= read -r rel; do
+    dest="$dir/$rel"
+    mkdir -p -- "${dest%/*}" && mv -- "$d/$rel" "$dest" || return 1
+    echo "agent-state: moved untracked $rel to $(sync_short "$dest")"
+  done <<<"$hits"
+}
 # A peer's agent-state is fast forwarded only when it is on main, has no tracked edits and no commits of its own.
 # Otherwise it is left as it is, and copies of those commits and edits go to the state directory.
 sync_agent_state() { # <checkout>
@@ -61,7 +81,8 @@ sync_agent_state() { # <checkout>
   fi
   branch=$(git -C "$d" symbolic-ref --quiet --short HEAD || true)
   if [ "$branch" = main ] && [ -z "$dirty" ] && [ "$ahead" = 0 ]; then
-    if sync_git -C "$d" merge -q --ff-only origin/main >/dev/null 2>&1; then
+    if sync_git -C "$d" merge -q --ff-only origin/main >/dev/null 2>&1 \
+      || { sync_move_untracked "$d" && sync_git -C "$d" merge -q --ff-only origin/main >/dev/null 2>&1; }; then
       guarded_sync_rm "$count"
       echo "agent-state: at $(git -C "$d" rev-parse --short HEAD)"
     else sync_count "$count"; sync_defer 'fast forward failed'; fi

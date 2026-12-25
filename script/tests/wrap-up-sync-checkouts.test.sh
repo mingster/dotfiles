@@ -136,12 +136,12 @@ check 'an untracked file that does not collide stays' test "$(cat "$tmp/agent-st
 check 'each moved path is logged' eval 'has "$out" "moved untracked blocker" && has "$out" "moved untracked dir/deep"'
 check 'the recovery ends the streak' test "$rc" -eq 0 -a ! -e "$tmp/state/agent-state-sync.rounds"
 
-collide link
+collide zlink
 echo target > "$tmp/target"
-ln -s "$tmp/target" "$tmp/agent-state/link"
+ln -s "$tmp/target" "$tmp/agent-state/zlink"
 sync
 check 'an untracked symlink in the way refuses the move' refused
-check 'the symlink and its target are untouched' test -L "$tmp/agent-state/link" -a "$(cat "$tmp/target")" = target
+check 'the symlink and its target are untouched' test -L "$tmp/agent-state/zlink" -a "$(cat "$tmp/target")" = target
 check 'a refused move saves nothing' test ! -e "$moved_dir"
 sync
 check 'a refused move counts toward the streak' test "$rc" -eq 1
