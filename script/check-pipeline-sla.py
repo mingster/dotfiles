@@ -25,6 +25,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 CLAIM_LABEL = "status:\u9032\u884c\u4e2d"
@@ -63,6 +64,7 @@ DEFAULT_REVIEW_SLA_MINUTES = 10.0
 DEFAULT_FLOOR = 10
 DEFAULT_REPEAT_THRESHOLD = 2
 GH_LIMIT = 200
+FETCH_WORKERS = 8  # gh calls in flight at once
 
 SLO_SEVERITY = {
     "pr_cycle_time": "P0",
@@ -408,10 +410,16 @@ def _closing_issue_numbers(pr: dict, *, include_branch: bool = True) -> set[int]
     return nums
 
 
-def _fetch_issue_labels(repo: str, number: int, cache: dict[tuple[str, int], list[str] | None], run=subprocess.run) -> list[str] | None:
-    key = (repo, number)
-    if key in cache:
-        return cache[key]
+def _fetch_all(fetch, items: list) -> list:
+    """Run fetch over items on at most FETCH_WORKERS threads. Results keep the order of items.
+
+    The first failure in that order is raised, and fetches that have not started are cancelled.
+    """
+    with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
+        return list(pool.map(fetch, items))
+
+
+def _fetch_issue_labels(repo: str, number: int, run=subprocess.run) -> list[str] | None:
     try:
         proc = run(
             ["gh", "issue", "view", str(number), "--repo", repo, "--json", "labels"],
@@ -421,22 +429,16 @@ def _fetch_issue_labels(repo: str, number: int, cache: dict[tuple[str, int], lis
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        cache[key] = None
         return None
     if proc.returncode != 0:
-        cache[key] = None
         return None
     try:
         data = json.loads(proc.stdout or "{}")
     except ValueError:
-        cache[key] = None
         return None
     if not isinstance(data, dict):
-        cache[key] = None
         return None
-    labels = sorted(_label_names(data))
-    cache[key] = labels
-    return labels
+    return sorted(_label_names(data))
 
 
 def collect_snapshot(
@@ -457,39 +459,44 @@ def collect_snapshot(
     open_by_repo: dict[str, set[int]] = {}
     total_ready = 0
 
+    pr_fields = "number,title,state,isDraft,headRefOid,headRefName,labels,body,createdAt,updatedAt,mergedAt,comments"
+    list_calls: list[list[str]] = []
     for repo in repos:
-        pr_fields = "number,title,state,isDraft,headRefOid,headRefName,labels,body,createdAt,updatedAt,mergedAt,comments"
-        repo_open = _run_gh_json_list(
+        list_calls += [
             ["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", str(GH_LIMIT), "--json", pr_fields],
-            run=run,
-        )
-        for pr in repo_open:
-            pr.setdefault("repo", repo)
-            open_prs.append(pr)
-        # A list cut off at the limit does not prove that a missing PR is closed.
-        if len(repo_open) < GH_LIMIT:
-            open_by_repo[repo] = {pr["number"] for pr in repo_open if isinstance(pr.get("number"), int)}
-
-        repo_merged = _run_gh_json_list(
             ["gh", "pr", "list", "--repo", repo, "--state", "merged", "--limit", "100", "--json", pr_fields],
-            run=run,
-        )
-        for pr in repo_merged:
-            pr.setdefault("repo", repo)
-            merged_prs.append(pr)
-
-        issues = _run_gh_json_list(
             [
                 "gh", "issue", "list", "--repo", repo, "--state", "open",
                 "--label", "ready-for-agent", "--limit", str(GH_LIMIT),
                 "--json", "number,title,labels,assignees",
             ],
-            run=run,
-        )
+        ]
+    lists = _fetch_all(lambda args: _run_gh_json_list(args, run=run), list_calls)
+    lists_by_repo = list(zip(repos, lists[0::3], lists[1::3], lists[2::3]))
+
+    for repo, repo_open, repo_merged, issues in lists_by_repo:
+        for pr in repo_open + repo_merged:
+            pr.setdefault("repo", repo)
         for issue in issues:
             num = issue.get("number")
             if isinstance(num, int):
                 issue_label_cache[(repo, num)] = sorted(_label_names(issue))
+    # A dict, not a set, so each issue is read once and in a stable order.
+    missing = list(dict.fromkeys(
+        (repo, num)
+        for repo, repo_open, repo_merged, _ in lists_by_repo
+        for pr in repo_open + repo_merged
+        for num in sorted(_closing_issue_numbers(pr, include_branch=False))
+        if (repo, num) not in issue_label_cache
+    ))
+    issue_label_cache.update(zip(missing, _fetch_all(lambda key: _fetch_issue_labels(*key, run=run), missing)))
+
+    for repo, repo_open, repo_merged, issues in lists_by_repo:
+        open_prs.extend(repo_open)
+        merged_prs.extend(repo_merged)
+        # A list cut off at the limit does not prove that a missing PR is closed.
+        if len(repo_open) < GH_LIMIT:
+            open_by_repo[repo] = {pr["number"] for pr in repo_open if isinstance(pr.get("number"), int)}
 
         # Populate closing issue labels so _pr_size matches fleet-watch.py pr_budget_size.
         for pr in repo_open + repo_merged:
@@ -498,7 +505,7 @@ def collect_snapshot(
                 continue
             closing_map: dict[str, list[str]] = {}
             for num in sorted(closing_nums):
-                lbls = _fetch_issue_labels(repo, num, issue_label_cache, run=run)
+                lbls = issue_label_cache[(repo, num)]
                 if lbls is not None:
                     closing_map[str(num)] = lbls
             if closing_map:

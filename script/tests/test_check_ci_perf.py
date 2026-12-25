@@ -9,6 +9,8 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
@@ -646,6 +648,74 @@ class TestCheckCiPerf(unittest.TestCase):
         self.assertEqual(run77["jobs"][1]["duration_s"], 80.0)
         # Cancelled run 78 should not fetch jobs.
         self.assertFalse(any("runs/78/jobs" in c[2] for c in calls))
+
+    def _recorded_gh(self, fail: str = ""):
+        """Fake gh for two repos of 12 runs. Later calls answer sooner, so completion order differs from call order."""
+        lock = threading.Lock()
+        seen = {"calls": [], "live": 0, "peak": 0}
+
+        def answer(args, ep):
+            if fail and fail in ep:
+                return subprocess.CompletedProcess(args, 1, stdout="", stderr="gh: server error (HTTP 502)")
+            repo = "/".join(ep.split("/")[1:3])
+            base = 100 if repo == "org/a" else 200
+            if "/workflows/" in ep:
+                runs = [{"id": base + i, "event": "pull_request", "status": "completed", "conclusion": "success",
+                         "created_at": _ts(1 + i, self.now), "run_started_at": _ts(1 + i, self.now),
+                         "updated_at": _ts(0.9 + i, self.now)} for i in range(12)]
+                return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"workflow_runs": runs}), stderr="")
+            if ep.endswith("/logs"):
+                job_id = int(ep.split("/")[-2])
+                line = f"Timed script/tests/t{job_id}.test.sh: {job_id % 90 + 80}s, exit 0\n"
+                return subprocess.CompletedProcess(args, 0, stdout=line, stderr="")
+            run_id = int(ep.split("/")[-2])
+            names = ["shellcheck"] if run_id % 3 == 0 else ["shellcheck", "script-tests"]
+            jobs = [{"id": run_id * 10 + i, "name": name, "status": "completed", "conclusion": "success",
+                     "started_at": _ts(1, self.now), "completed_at": _ts(0.99, self.now)} for i, name in enumerate(names)]
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"jobs": jobs}), stderr="")
+
+        def fake_run(args, **_kwargs):
+            ep = next(a for a in args if a.startswith("repos/"))
+            with lock:
+                seen["calls"].append(ep)
+                order = len(seen["calls"])
+                seen["live"] += 1
+                seen["peak"] = max(seen["peak"], seen["live"])
+            time.sleep(0.002 * (9 - order % 9))
+            with lock:
+                seen["live"] -= 1
+            return answer(args, ep)
+
+        return fake_run, seen
+
+    def _collect(self, workers: int):
+        fake_run, seen = self._recorded_gh()
+        with mock.patch.object(self.mod, "FETCH_WORKERS", workers):
+            snap = self.mod.collect_snapshot(["org/a", "org/b"], log_limit=3, now=self.now, run=fake_run)
+        return snap, seen
+
+    def test_parallel_fetch_matches_serial_and_stays_within_eight_calls(self):
+        self.assertEqual(self.mod.FETCH_WORKERS, 8)
+        serial, serial_seen = self._collect(1)
+        parallel, seen = self._collect(8)
+        self.assertEqual(serial_seen["peak"], 1)
+        self.assertEqual(json.dumps(parallel), json.dumps(serial))
+        self.assertEqual(self.mod.evaluate_snapshot(parallel), self.mod.evaluate_snapshot(serial))
+        self.assertEqual(sorted(seen["calls"]), sorted(serial_seen["calls"]))
+        self.assertGreater(seen["peak"], 1)
+        self.assertLessEqual(seen["peak"], 8)
+        self.assertEqual([r["id"] for r in parallel["runs"]], [*range(100, 112), *range(200, 212)])
+        # log_limit counts runs that have a test job, newest first, for each repo on its own.
+        with_logs = [r["id"] for r in parallel["runs"] if r.get("timed_tests")]
+        self.assertEqual(with_logs, [100, 101, 103, 200, 202, 203])
+
+    def test_failed_parallel_fetch_exits_2_and_names_the_endpoint(self):
+        fake_run, _ = self._recorded_gh(fail="runs/205/jobs")
+        with mock.patch.object(self.mod.subprocess, "run", fake_run):
+            code, out, err = self._run_cli(["--check", "--json", "--repo", "org/a", "--repo", "org/b"])
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("runs/205/jobs", err)
+        self.assertIn("HTTP 502", err)
 
     def test_error_exit_2_cases(self):
         with tempfile.TemporaryDirectory() as tmp:

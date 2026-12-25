@@ -510,5 +510,83 @@ assert_not_match "--auto-file skips count=1 observation" "$out" 'single-flake-se
 sep_n=$(wc -l < "$FAKE_GH_CREATED" | tr -d ' ')
 if [ "$sep_n" = 1 ]; then pass=$((pass+1)); echo "ok   digest-only separation filed only 1 actionable issue"; else fail=$((fail+1)); echo "FAIL digest-only separation filed $sep_n issues"; cat "$FAKE_GH_CREATED"; fi
 
+# 4. A hung check is stopped with its children, gives a WARN, and is never a clean pass (#2969)
+setup; withremote; with_pipeline; reset_af
+hung="$tmp/hung"; mkdir -p "$hung"
+for f in team-audit.sh check-pipeline-regression.sh check-agent-guide.sh check-pipeline-sla.py check-ci-perf.py brief-lint.sh; do
+  ln -s "$here/$f" "$hung/$f"
+done
+cat > "$hung/stuck" <<'PY'
+import os, signal, subprocess, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child = subprocess.Popen(["sleep", "300"])  # holds the output pipe open
+with open(os.environ["HUNG_PIDS"], "a") as fh:
+    fh.write(f"{os.getpid()}\n{child.pid}\n")
+time.sleep(300)
+PY
+export HUNG_PIDS="$tmp/hung-pids"; : > "$HUNG_PIDS"
+run_hung() { # <args...>
+  PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
+    TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" TEAM_AUDIT_FLEET_HEALTH_JSON="" \
+    TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-clean.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" \
+    DOTFILES="$D" bash "$hung/team-audit.sh" "$@" "$P" 2>&1
+}
+rm "$hung/check-ci-perf.py"; cp "$hung/stuck" "$hung/check-ci-perf.py"
+start=$SECONDS
+out=$(TEAM_AUDIT_CHECK_TIMEOUT_S=5 run_hung --check); code=$?
+assert_match "a hung check is a WARN and exits 1" "$out" "$code" 1 '^WARN ci-perf: timed out, so its findings are missing$'
+assert_match "a hung check marks the run incomplete" "$out" "$code" 1 '^team-audit: incomplete, 1 check\(s\) timed out$'
+assert_not_match "a hung check is never a clean pass" "$out" 'team-audit: clean'
+if [ $((SECONDS - start)) -lt 60 ]; then pass=$((pass+1)); echo "ok   a hung check ends at its limit"; else fail=$((fail+1)); echo "FAIL a hung check took $((SECONDS - start))s"; fi
+left=0; while read -r pid; do kill -0 "$pid" 2>/dev/null && left=$((left+1)); done < "$HUNG_PIDS"
+if [ -s "$HUNG_PIDS" ] && [ "$left" = 0 ]; then pass=$((pass+1)); echo "ok   the hung check and its child are stopped"; else fail=$((fail+1)); echo "FAIL $left hung process(es) left"; fi
+
+out=$(TEAM_AUDIT_CHECK_TIMEOUT_S=5 run_hung --auto-file); code=$?
+assert_match "--auto-file with a hung check exits 124" "$out" "$code" 124 '^WARN ci-perf: timed out'
+assert_match "--auto-file still finishes its summary" "$out" "$code" 124 '^## Auto-file summary'
+
+out=$(TEAM_AUDIT_CHECK_BUDGET_S=0 run_hung --check); code=$?
+assert_match "a check past the shared budget is a WARN, not skipped silently" "$out" "$code" 1 '^WARN pipeline-sla: timed out'
+
+rm "$hung/check-ci-perf.py"
+printf 'import sys\nprint("check-ci-perf: gh api failed (HTTP 502)", file=sys.stderr)\nsys.exit(2)\n' > "$hung/check-ci-perf.py"
+out=$(run_hung --check); code=$?
+assert_match "a failed fetch reports its error" "$out" "$code" 0 '^WARN ci-perf: check-ci-perf: gh api failed \(HTTP 502\)$'
+
+# 5. The daily job with a hung check: the real precheck, team-audit.sh and brief on fake gh and orca. The brief is still
+# written, whole, and marked incomplete (#2969)
+# shellcheck source=script/tests/lib/asdf-pin.sh disable=SC1091
+. "$here/tests/lib/asdf-pin.sh"
+day="$tmp/daily"; day_dot="$day/dotfiles"; day_state="$day/home/.local/state/agent-team"; brief="$day_state/self-regression-daily.md"
+mkdir -p "$day_state" "$day/bin" "$day/proj" "$day_dot/script" "$day_dot/templates/agent-team"
+printf '#!/usr/bin/env bash\necho "[]"\n' > "$day/bin/gh"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$day/bin/orca"
+chmod +x "$day/bin/gh" "$day/bin/orca"
+cp "$here/team-audit.sh" "$here/automation-precheck-team-audit-daily.sh" "$here/self-regression-daily-brief.py" \
+  "$here/check-pipeline-sla.py" "$here/brief-lint.sh" "$day_dot/script/"
+echo "$day/proj" > "$day_dot/script/team-audit.local.conf"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$day_dot/script/agent-team.sh"
+daily() {
+  env -u TEAM_AUDIT_SKIP_LIVE_CHECKS -u TEAM_AUDIT_SLA_SNAPSHOT -u TEAM_AUDIT_CI_PERF_SNAPSHOT -u TEAM_AUDIT_AUTO_FILE_STATE \
+    -u TEAM_AUDIT_LOG HOME="$day/home" DOTFILES="$day_dot" PATH="$day/bin:$PATH" ORCA_CLI_COMMAND="$day/bin/orca" \
+    TEAM_AUDIT_DAILY_LOG="$day/daily.log" AUTOMATION_TRACE_SUMMARY_FILE="$day/summary" TEAM_AUDIT_CHECK_TIMEOUT_S=5 \
+    bash "$day_dot/script/automation-precheck-team-audit-daily.sh"
+}
+printf 'print("{}")\n' > "$day_dot/script/check-ci-perf.py"
+daily; code=$?
+assert_match "a finished daily job writes its brief" "$(cat "$brief")" "$code" 0 '^Coordinator notice: '
+assert_not_match "a finished daily job is not marked incomplete" "$(cat "$brief")" 'audit incomplete'
+
+echo "yesterday" > "$brief"
+printf 'import time\ntime.sleep(300)\n' > "$day_dot/script/check-ci-perf.py"
+daily; code=$?
+assert_match "the daily log keeps the WARN" "$(cat "$day/daily.log")" "$code" 0 '^WARN ci-perf: timed out'
+assert_match "the daily summary is not clean" "$(cat "$day/summary")" "$code" 0 '^team-audit findings \(exit 124\)'
+assert_match "the brief is marked incomplete" "$(cat "$brief")" "$code" 0 'audit incomplete'
+assert_match "the brief says why" "$(cat "$brief")" "$code" 0 'did not finish \(exit 124\)'
+assert_match "the brief is whole, down to its last line" "$(cat "$brief")" "$code" 0 '^Coordinator notice: '
+assert_not_match "the old brief is replaced" "$(cat "$brief")" '^yesterday$'
+if [ -z "$(find "$day_state" -name '*.tmp')" ]; then pass=$((pass+1)); echo "ok   no partial brief file is left"; else fail=$((fail+1)); echo "FAIL a partial brief file is left"; fi
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

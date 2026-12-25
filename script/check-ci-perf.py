@@ -30,6 +30,8 @@ import re
 import statistics
 import subprocess
 import sys
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 DEFAULT_REPO = "mingster/dotfiles"
@@ -49,6 +51,7 @@ DEFAULT_FALLBACK_RATE_MAX = 0.25
 DEFAULT_TEST_OUTLIER_MAX_S = 90.0
 
 DEFAULT_TIMEOUT_S = 30
+FETCH_WORKERS = 8  # gh calls in flight at once
 
 LOG_LINE_PREFIX = r"^\s*(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+)?"
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -414,6 +417,61 @@ def _gh_api_job_log(repo: str, job_id: int, *, run: Callable[..., Any] | None = 
     return proc.stdout or ""
 
 
+def _fetch_all(fetch: Callable[[Any], Any], items: list[Any]) -> list[Any]:
+    """Run fetch over items on at most FETCH_WORKERS threads. Results keep the order of items.
+
+    The first failure in that order is raised, and fetches that have not started are cancelled.
+    """
+    with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
+        return list(pool.map(fetch, items))
+
+
+def _fetch_workflow_runs(
+    repo: str, workflow: str, limit: int, *, run: Callable[..., Any] | None = None
+) -> list[dict[str, Any]]:
+    wf_endpoint = f"repos/{repo}/actions/workflows/{workflow}/runs?per_page={limit}"
+    proc = _run_gh(["gh", "api", wf_endpoint], run=run)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        if workflow and ("http 404" in err.lower() or "not found" in err.lower()):
+            payload = _gh_api_json(f"repos/{repo}/actions/runs?per_page={limit}", run=run)
+        else:
+            raise CheckError(f"gh api {wf_endpoint} failed (exit {proc.returncode}): {err}")
+    else:
+        try:
+            payload = json.loads(proc.stdout or "")
+        except json.JSONDecodeError as exc:
+            raise CheckError(f"invalid JSON from gh api {wf_endpoint}: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise CheckError(f"expected JSON object from gh api {wf_endpoint}, got {type(payload).__name__}")
+
+    raw_runs = payload.get("workflow_runs")
+    if not isinstance(raw_runs, list):
+        raise CheckError(f"missing workflow_runs list for {repo}")
+    return [r for r in raw_runs if isinstance(r, dict) and isinstance(r.get("id"), int)]
+
+
+def _fetch_jobs(repo: str, raw_run: dict[str, Any], *, run: Callable[..., Any] | None = None) -> list[dict[str, Any]]:
+    status = str(raw_run.get("status") or "").lower()
+    conclusion = str(raw_run.get("conclusion") or "").lower()
+    if status != "completed" or conclusion in IGNORED_CONCLUSIONS:
+        return []
+    run_id = raw_run["id"]
+    raw_jobs = _gh_api_json(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100", run=run).get("jobs")
+    if not isinstance(raw_jobs, list):
+        raise CheckError(f"missing jobs list for {repo} run {run_id}")
+    return [j for j in raw_jobs if isinstance(j, dict)]
+
+
+def _test_job_ids(jobs: list[dict[str, Any]]) -> list[int]:
+    ids: list[int] = []
+    for job in jobs:
+        name = str(job.get("name") or "")
+        if isinstance(job.get("id"), int) and (SHARD_JOB_RE.match(name) or SCRIPT_TESTS_JOB_RE.match(name)):
+            ids.append(job["id"])
+    return ids
+
+
 def collect_snapshot(
     repos: list[str],
     *,
@@ -424,101 +482,70 @@ def collect_snapshot(
     run: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Fetch recent GitHub Actions runs and jobs for each repo via ``gh api``."""
+    runs_by_repo = _fetch_all(lambda repo: _fetch_workflow_runs(repo, workflow, limit, run=run), repos)
+    all_runs = [(repo, raw_run) for repo, raw_runs in zip(repos, runs_by_repo) for raw_run in raw_runs]
+    jobs_by_run = _fetch_all(lambda item: _fetch_jobs(*item, run=run), all_runs)
+
+    # Logs are large, so only the first log_limit runs of each repo that have a test job are read.
+    log_jobs: list[tuple[str, int]] = []
+    runs_with_logs: Counter[str] = Counter()
+    for (repo, _), raw_jobs in zip(all_runs, jobs_by_run):
+        job_ids = _test_job_ids(raw_jobs)
+        if job_ids and runs_with_logs[repo] < log_limit:
+            runs_with_logs[repo] += 1
+            log_jobs.extend((repo, job_id) for job_id in job_ids)
+    logs = dict(zip(log_jobs, _fetch_all(lambda item: _gh_api_job_log(*item, run=run), log_jobs)))
+
     collected_runs: list[dict[str, Any]] = []
-
-    for repo in repos:
-        wf_endpoint = f"repos/{repo}/actions/workflows/{workflow}/runs?per_page={limit}"
-        proc = _run_gh(["gh", "api", wf_endpoint], run=run)
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "").strip()
-            if workflow and ("http 404" in err.lower() or "not found" in err.lower()):
-                payload = _gh_api_json(f"repos/{repo}/actions/runs?per_page={limit}", run=run)
-            else:
-                raise CheckError(f"gh api {wf_endpoint} failed (exit {proc.returncode}): {err}")
-        else:
-            try:
-                payload = json.loads(proc.stdout or "")
-            except json.JSONDecodeError as exc:
-                raise CheckError(f"invalid JSON from gh api {wf_endpoint}: {exc}") from exc
-            if not isinstance(payload, dict):
-                raise CheckError(f"expected JSON object from gh api {wf_endpoint}, got {type(payload).__name__}")
-
-        raw_runs = payload.get("workflow_runs")
-        if not isinstance(raw_runs, list):
-            raise CheckError(f"missing workflow_runs list for {repo}")
-
-        logs_fetched = 0
-        for raw_run in raw_runs:
-            if not isinstance(raw_run, dict):
-                continue
-            run_id = raw_run.get("id")
-            if not isinstance(run_id, int):
-                continue
-            status = str(raw_run.get("status") or "").lower()
-            conclusion = str(raw_run.get("conclusion") or "").lower()
-            jobs_out: list[dict[str, Any]] = []
-            run_fallback: bool | None = None
-            run_timed: list[dict[str, Any]] = []
-
-            if status == "completed" and conclusion not in IGNORED_CONCLUSIONS:
-                jobs_payload = _gh_api_json(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100", run=run)
-                raw_jobs = jobs_payload.get("jobs")
-                if not isinstance(raw_jobs, list):
-                    raise CheckError(f"missing jobs list for {repo} run {run_id}")
-                fetched_this_run = False
-                for raw_job in raw_jobs:
-                    if not isinstance(raw_job, dict):
-                        continue
-                    name = str(raw_job.get("name") or "")
-                    job_id = raw_job.get("id")
-                    job_entry: dict[str, Any] = {
-                        "id": job_id,
-                        "name": name,
-                        "status": raw_job.get("status"),
-                        "conclusion": raw_job.get("conclusion"),
-                        "started_at": raw_job.get("started_at"),
-                        "completed_at": raw_job.get("completed_at"),
-                        "duration_s": _job_duration_s(raw_job),
-                    }
-                    is_test_job = bool(SHARD_JOB_RE.match(name) or SCRIPT_TESTS_JOB_RE.match(name))
-                    if is_test_job and isinstance(job_id, int) and logs_fetched < log_limit:
-                        log_text = _gh_api_job_log(repo, job_id, run=run)
-                        fetched_this_run = True
-                        if log_text:
-                            fb = detect_fallback_from_text(log_text)
-                            if fb is not None:
-                                job_entry["fallback"] = fb
-                                if fb is True:
-                                    run_fallback = True
-                                elif run_fallback is None:
-                                    run_fallback = False
-                            timed = parse_timed_tests(log_text)
-                            if timed:
-                                job_entry["timed_tests"] = timed
-                                run_timed.extend(timed)
-                    jobs_out.append(job_entry)
-                if fetched_this_run:
-                    logs_fetched += 1
-
-            entry: dict[str, Any] = {
-                "repo": repo,
-                "id": run_id,
-                "name": raw_run.get("name"),
-                "event": raw_run.get("event"),
-                "status": raw_run.get("status"),
-                "conclusion": raw_run.get("conclusion"),
-                "head_branch": raw_run.get("head_branch"),
-                "created_at": raw_run.get("created_at"),
-                "run_started_at": raw_run.get("run_started_at"),
-                "updated_at": raw_run.get("updated_at"),
-                "html_url": raw_run.get("html_url"),
-                "jobs": jobs_out,
+    for (repo, raw_run), raw_jobs in zip(all_runs, jobs_by_run):
+        jobs_out: list[dict[str, Any]] = []
+        run_fallback: bool | None = None
+        run_timed: list[dict[str, Any]] = []
+        for raw_job in raw_jobs:
+            job_id = raw_job.get("id")
+            job_entry: dict[str, Any] = {
+                "id": job_id,
+                "name": str(raw_job.get("name") or ""),
+                "status": raw_job.get("status"),
+                "conclusion": raw_job.get("conclusion"),
+                "started_at": raw_job.get("started_at"),
+                "completed_at": raw_job.get("completed_at"),
+                "duration_s": _job_duration_s(raw_job),
             }
-            if run_fallback is not None:
-                entry["fallback"] = run_fallback
-            if run_timed:
-                entry["timed_tests"] = run_timed
-            collected_runs.append(entry)
+            log_text = logs.get((repo, job_id)) if isinstance(job_id, int) else None
+            if log_text:
+                fb = detect_fallback_from_text(log_text)
+                if fb is not None:
+                    job_entry["fallback"] = fb
+                    if fb is True:
+                        run_fallback = True
+                    elif run_fallback is None:
+                        run_fallback = False
+                timed = parse_timed_tests(log_text)
+                if timed:
+                    job_entry["timed_tests"] = timed
+                    run_timed.extend(timed)
+            jobs_out.append(job_entry)
+
+        entry: dict[str, Any] = {
+            "repo": repo,
+            "id": raw_run["id"],
+            "name": raw_run.get("name"),
+            "event": raw_run.get("event"),
+            "status": raw_run.get("status"),
+            "conclusion": raw_run.get("conclusion"),
+            "head_branch": raw_run.get("head_branch"),
+            "created_at": raw_run.get("created_at"),
+            "run_started_at": raw_run.get("run_started_at"),
+            "updated_at": raw_run.get("updated_at"),
+            "html_url": raw_run.get("html_url"),
+            "jobs": jobs_out,
+        }
+        if run_fallback is not None:
+            entry["fallback"] = run_fallback
+        if run_timed:
+            entry["timed_tests"] = run_timed
+        collected_runs.append(entry)
 
     now_dt = now or dt.datetime.now(dt.timezone.utc)
     return {
