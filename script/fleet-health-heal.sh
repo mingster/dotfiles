@@ -1,0 +1,383 @@
+#!/usr/bin/env bash
+# One bounded recovery pass on one fleet host (#2991). fleet-health-check.sh --auto-heal sends this file to the host over
+# ssh stdin, or runs it here for its own host. Each check named gets at most one attempt; nothing is retried or looped.
+#
+# Usage: fleet-health-heal.sh [option]... <check>...
+#        fleet-health-heal.sh --active-org
+#   <check>               claude, runners, orca_daemon, toolchain, disk, worktrees or wrap_up
+#   --active-org          print the organization UUID of the Claude account active on this host, then exit
+#   --coordinator         this host is the coordinator: Orca is never restarted here
+#   --budget <seconds>    time for the whole pass (default 280)
+#   --org <uuid>          the coordinator's Claude organization
+#   --claude-reason <r>   mismatch, exhausted or no-reading
+#   --daemon-pid <pid>    the PID from orca_daemon_mismatch
+#   --runner <folder>     a dead runner's folder name under the home folder (repeatable)
+#   --repo <dir>          a repo whose dead worktrees may go (repeatable)
+# Exit 0 the pass ran (read the lines for each result), 1 --active-org found none, 2 usage error.
+#
+# Prints one line per attempt: heal<TAB>check<TAB>healed|failed|deferred<TAB>action<TAB>detail. The texts are fixed words
+# and counts. What a command said is never printed, so no token or email leaves the host.
+#
+# It never signs in, never touches a credential, never deletes a Time Machine snapshot, and removes files only through
+# nm_store_prune and wrap-up.sh, which keep every worktree with a live terminal, open PR, uncommitted or unpushed work.
+# Test seams: FLEET_HEALTH_DOTFILES, FLEET_HEALTH_PATH, and those of lib/orca-daemon.sh.
+set -uo pipefail
+
+usage() { sed -n '/^# Usage:/,/^# Exit /s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; }
+die() { echo "fleet-health-heal: $*" >&2; exit 2; }
+say() { printf 'heal\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4"; } # <check> <status> <action> <detail>
+left() { echo $((budget - SECONDS)); }
+at_most() { if [ "$(left)" -lt "$1" ]; then left; else echo "$1"; fi; } # <seconds>: that, or what the pass has left
+
+# Runs a command with a time limit and ends its whole process group at the limit (exit 142): TERM, then KILL after 5 s.
+limited() {
+  [ "$1" -gt 0 ] || return 142
+  perl -e '
+    my $limit = shift; my $pid = fork; defined $pid or exit 127;
+    if (!$pid) { setpgrp(0, 0); exec @ARGV or exit 127 }
+    $SIG{ALRM} = sub {
+      kill TERM => -$pid;
+      for (1 .. 50) { waitpid($pid, 1); last unless kill 0 => -$pid; select undef, undef, undef, 0.1 }
+      kill KILL => -$pid; exit 142;
+    };
+    alarm $limit; waitpid $pid, 0;
+    exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' "$@"
+}
+
+# --- claude: select the account of the coordinator's organization.
+
+# Reads `orca account list --json`. "org" prints the active organization. "pick <org> <reason>" prints the account to
+# select (system or an id), "none" when no account belongs to that organization, "full" when each one is used up.
+claude_accounts() {
+  limited "$(at_most 20)" orca account list --json 2>/dev/null | python3 -c '
+import json, sys
+CEILING = 99
+try:
+    result = json.load(sys.stdin)["result"]
+    claude, limits = result["claude"], result.get("rateLimits") or {}
+    accounts = claude.get("accounts") or []
+except (ValueError, KeyError, TypeError):
+    sys.exit(1)
+active = claude.get("activeAccountId") or "system"
+orgs = {"system": claude.get("systemDefaultOrganizationUuid")}
+orgs.update({a["id"]: a.get("organizationUuid") for a in accounts})
+if sys.argv[1] == "org":
+    print(orgs.get(active) or "")
+    sys.exit(0 if orgs.get(active) else 1)
+def used(row):
+    try:
+        return float(row["weekly"]["usedPercent"])
+    except (KeyError, TypeError, ValueError):
+        return None
+weekly = {active: used(limits.get("claude"))}
+for row in limits.get("inactiveClaudeAccounts") or []:
+    weekly[row.get("accountId") or "system"] = used(row.get("rateLimits"))
+org, reason = sys.argv[2:4]
+same = [k for k, v in orgs.items() if v and v == org]
+if not same:
+    print("none")
+    sys.exit()
+if reason == "exhausted":
+    same = [k for k in same if k != active]
+# The own sign in of the host may have no reading. A managed account needs one, except the account already in use.
+free = [k for k in same if (weekly.get(k) is None and k in ("system", active)) or
+        (weekly.get(k) is not None and weekly[k] < CEILING)]
+free.sort(key=lambda k: (k != "system", weekly.get(k) if weekly.get(k) is not None else 0))
+print(free[0] if free else "full")' "$@"
+}
+
+heal_claude() {
+  local action="select the Claude account of the coordinator's organization" pick kind
+  [ -n "$org" ] || { say claude failed "$action" "the coordinator's organization could not be read"; return; }
+  pick=$(claude_accounts pick "$org" "$reason") || pick=''
+  case "$pick" in
+    '') say claude failed "$action" "the Orca account list could not be read"; return ;;
+    none) say claude failed "$action" "no account of that organization on this host, a person must sign in"; return ;;
+    full) say claude failed "$action" "every other account of that organization is at the weekly limit or has no reading"; return ;;
+    system) kind="the host's own sign in" ;;
+    *) kind="a managed account" ;;
+  esac
+  if ! limited "$(at_most 20)" orca account select --agent claude --account "$pick" >/dev/null 2>&1; then
+    say claude failed "$action" "orca account select failed for $kind"; return
+  fi
+  if ! rm -f "${USAGE_GATE_STATE:-$HOME/.claude/state/usage-gate}/claude-accounts.last-good.json"; then
+    say claude failed "$action" "selected $kind, but the old usage reading could not be removed"; return
+  fi
+  say claude healed "$action" "selected $kind and removed the old usage reading"
+}
+
+# --- toolchain: install the pinned Node.
+
+heal_toolchain() {
+  local action="install the pinned Node with asdf" asdf pin rc=0
+  asdf=$(command -v asdf) || asdf="$HOME/.asdf/bin/asdf"
+  [ -x "$asdf" ] || { say toolchain failed "$action" "asdf is not installed"; return; }
+  pin=$(awk '$1 == "nodejs" { print $2; exit }' "$HOME/.tool-versions" 2>/dev/null)
+  [[ "$pin" =~ ^[0-9]+(\.[0-9]+)*$ ]] || { say toolchain failed "$action" "the home .tool-versions pins no Node version"; return; }
+  action="install Node $pin with asdf"
+  (cd "$HOME" && limited "$(at_most 200)" "$asdf" install nodejs "$pin") >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) say toolchain healed "$action" "asdf install finished" ;;
+    142) say toolchain failed "$action" "asdf install hit its time limit" ;;
+    *) say toolchain failed "$action" "asdf install failed (exit $rc)" ;;
+  esac
+}
+
+# --- runners: restart the service that is already configured. A runner without one is a person's step.
+
+runner_service() { # <runner folder>: prints the LaunchAgent label or the systemd unit
+  local dir=$1 file name='' found=''
+  if [ -f "$dir/.service" ]; then
+    name=$(sed -n 1p "$dir/.service")
+  elif [ "$os" = Darwin ]; then
+    for file in "$HOME"/Library/LaunchAgents/actions.runner.*.plist; do
+      [ -f "$file" ] && grep -Eq "[>/]${dir##*/}[</]" "$file" && found=$file && break
+    done
+    name=$found
+  else
+    for file in "$HOME"/.config/systemd/user/*.service; do
+      [ -f "$file" ] && grep -Eq "/${dir##*/}(/|$)" "$file" && found=$file && break
+    done
+    name=$found
+  fi
+  name=${name##*/}
+  [ "$os" != Darwin ] || name=${name%.plist}
+  [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9@._-]*$ ]] && printf '%s\n' "$name"
+}
+
+runner_alive() { # <runner folder>
+  case "$(ps -A -ww -o args=)" in *"$1/bin"*/Runner.Listener*) return 0 ;; esac
+  return 1
+}
+
+heal_runner() { # <folder name>
+  local dir="$HOME/$1" action="restart GitHub runner $1" service n=0
+  [ -f "$dir/.runner" ] || { say runners failed "$action" "no configured runner in that folder"; return; }
+  service=$(runner_service "$dir") || { say runners failed "$action" "no service is installed for it"; return; }
+  if [ "$os" = Darwin ]; then
+    limited "$(at_most 20)" launchctl kickstart -k "gui/$(id -u)/$service" >/dev/null 2>&1
+  else
+    XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} \
+      limited "$(at_most 20)" systemctl --user restart "$service" >/dev/null 2>&1
+  fi || { say runners failed "$action" "the service did not restart"; return; }
+  until runner_alive "$dir"; do
+    [ "$n" -lt 10 ] || { say runners failed "$action" "the service restarted but no listener came up"; return; }
+    sleep 1; n=$((n + 1))
+  done
+  say runners healed "$action" "the listener runs again"
+}
+
+# --- orca_daemon: restart Orca around a leftover terminal daemon, only on a proven idle host.
+
+is_orca_daemon() { # <pid>: true only when that process is Orca's terminal host
+  local line
+  line=$(ps -o comm=,args= -p "$1" 2>/dev/null) || return 1
+  case "$line" in */orca/daemon-host/*/terminal-host-*/bin/orca-terminal-host*) return 0 ;; esac
+  return 1
+}
+
+orca_rows() { # <workers|terminals>, JSON on stdin: prints how many are active; fails when the list is not complete
+  python3 -c '
+import json, sys
+kind = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+    result = data["result"]
+    rows = result[kind]
+    whole = result["scope"]["source"] == "all" if kind == "workers" else result["truncated"] is False
+    if data["ok"] is not True or not whole or result.get("nextCursor"):
+        sys.exit(1)
+    print(len(rows) if kind == "workers" else sum(r.get("connected") is not False for r in rows))
+except (ValueError, KeyError, TypeError, AttributeError):
+    sys.exit(1)' "$1"
+}
+
+host_idle() { # prints why not
+  local n why
+  n=$(limited "$(at_most 15)" orca orchestration worker-list --terminal-state active --limit 100 --json 2>/dev/null | orca_rows workers) ||
+    { echo "the Orca worker list could not be read"; return 1; }
+  [ "$n" = 0 ] || { echo "active workers: $n"; return 1; }
+  n=$(limited "$(at_most 15)" orca terminal list --limit 500 --json 2>/dev/null | orca_rows terminals) ||
+    { echo "the Orca terminal list could not be read"; return 1; }
+  [ "$n" = 0 ] || { echo "active terminals: $n"; return 1; }
+  # A leftover daemon can hold a terminal that Orca no longer lists, so the processes under it count too.
+  why=$(orca_terminals_idle 2>/dev/null) || { echo "$why"; return 1; }
+}
+
+is_coordinator() { # the caller said so, or coordinator.conf names this host
+  local name
+  [ "$coordinator" = 0 ] || return 0
+  name=$(awk '$1 == "coordinator" { print $2; exit }' "${AGENT_STATE_DIR:-$HOME/agent-state}/coordinator.conf" 2>/dev/null)
+  [ -n "$name" ] && [ "$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')" = "$(hostname -s | tr '[:upper:]' '[:lower:]')" ]
+}
+
+heal_orca_daemon() {
+  local action="restart Orca and end the old terminal daemon" why n=0 app killed="it ended with Orca"
+  if is_coordinator; then say orca_daemon deferred "$action" "this host is the coordinator"; return; fi
+  [ "$os" = Darwin ] || { say orca_daemon deferred "$action" "only done on macOS"; return; }
+  [[ "$daemon_pid" =~ ^[1-9][0-9]*$ ]] || { say orca_daemon deferred "$action" "the alert names no PID"; return; }
+  if ! is_orca_daemon "$daemon_pid"; then
+    say orca_daemon deferred "$action" "PID $daemon_pid is not an Orca terminal daemon, nothing was stopped"; return
+  fi
+  if [ ! -f "$dotfiles/script/lib/orca-daemon.sh" ] || [ ! -f "$dotfiles/script/lib/app-path.sh" ]; then
+    say orca_daemon deferred "$action" "the dotfiles checkout on the host has no Orca helpers"; return
+  fi
+  # shellcheck source=script/lib/orca-daemon.sh disable=SC1091
+  . "$dotfiles/script/lib/orca-daemon.sh"
+  # shellcheck source=script/lib/app-path.sh disable=SC1091
+  . "$dotfiles/script/lib/app-path.sh"
+  [ "$(left)" -ge 60 ] || { say orca_daemon deferred "$action" "no time left in this pass"; return; }
+  why=$(host_idle) || { say orca_daemon deferred "$action" "the host is busy or unknown: $why"; return; }
+  app=$(app_path Orca.app)
+  # A failed quit is not trusted either way: the process reading decides.
+  limited 10 osascript -e 'tell application "Orca" to quit' >/dev/null 2>&1 || true
+  if ! orca_wait_app_gone "$app" 10 >/dev/null 2>&1; then
+    limited 10 open -a Orca >/dev/null 2>&1
+    say orca_daemon failed "$action" "Orca did not quit within 10 seconds, nothing was killed"; return
+  fi
+  if is_orca_daemon "$daemon_pid"; then # read again: the PID may be another process by now
+    killed="PID $daemon_pid was ended"
+    "${FLEET_PROBE_KILL_CMD:-kill}" "$daemon_pid" >/dev/null 2>&1
+    while is_orca_daemon "$daemon_pid"; do
+      [ "$n" -lt 5 ] || { killed=''; break; }
+      sleep 1; n=$((n + 1))
+    done
+  fi
+  limited 10 open -a Orca >/dev/null 2>&1
+  n=0
+  until limited 5 orca terminal list --limit 500 --json 2>/dev/null | orca_rows terminals >/dev/null; do
+    [ "$n" -lt 15 ] || { say orca_daemon failed "$action" "Orca did not answer within 15 seconds after it was reopened"; return; }
+    sleep 1; n=$((n + 1))
+  done
+  [ -n "$killed" ] || { say orca_daemon failed "$action" "PID $daemon_pid did not end"; return; }
+  say orca_daemon healed "$action" "$killed and Orca answers again"
+}
+
+# --- disk, worktrees, wrap_up: one shared cleanup. Every delete goes through the tools that own the rules.
+
+flagged() { case " $checks " in *" $1 "*) return 0 ;; esac; return 1; }
+first_flagged() { local c; for c in "$@"; do if flagged "$c"; then echo "$c"; return; fi; done; }
+
+heal_store() {
+  local check action="remove retired node_modules snapshots" rc=0
+  check=$(first_flagged disk worktrees wrap_up)
+  # shellcheck disable=SC2016 # expanded by the inner bash
+  limited "$(at_most 60)" bash -c '. "$1"; nm_store_prune --apply' _ "$dotfiles/script/lib/node-modules-store.sh" >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) say "$check" healed "$action" "the store holds no retired snapshot that can go" ;;
+    2) say "$check" deferred "$action" "some snapshots are in use or were refused" ;;
+    142) say "$check" deferred "$action" "the time limit came first, the next run goes on" ;;
+    *) say "$check" failed "$action" "a removal failed" ;;
+  esac
+}
+
+# wrap-up.sh takes worktrees one at a time, stops at its budget and remembers where it was, so a long list shrinks each run.
+heal_worktrees() { # <seconds for all repos>
+  local check action="remove finished worktrees" until=$((SECONDS + $1)) raw dir share out n rc removed=0 done=0 busy=0 bad=0 todo=0
+  check=$(first_flagged worktrees disk wrap_up)
+  for raw in ${repos[@]+"${repos[@]}"}; do [ ! -e "${raw/#\~\//$HOME/}/.git" ] || todo=$((todo + 1)); done
+  [ "$todo" -gt 0 ] || { say "$check" deferred "$action" "no configured repo on this host"; return; }
+  for raw in "${repos[@]}"; do
+    dir=${raw/#\~\//$HOME/}
+    [ -e "$dir/.git" ] || continue
+    share=$(((until - SECONDS) / (todo - done - busy - bad) - 10)) # 10 s for the child to end by itself
+    if [ "$share" -lt 15 ]; then busy=$((busy + 1)); continue; fi
+    rc=0
+    out=$(limited "$((share + 5))" env WRAP_UP_SCHEDULED_CHILD=1 WRAP_UP_STRICT_KEEP=1 WRAP_UP_SKIP_HOST_WIDE=1 WRAP_UP_RECENT_MIN=180 \
+      WRAP_UP_CALL_TIMEOUT=30 WRAP_UP_PANE_TIMEOUT=20 WRAP_UP_TOTAL_TIMEOUT="$share" WRAP_UP_WORKTREE_BUDGET="$((share * 2 / 3))" \
+      WRAP_UP_TERMINAL_BUDGET="$((share / 3))" \
+      bash "$dotfiles/script/wrap-up.sh" --worktrees-only --apply --repo "$dir" 2>/dev/null) || rc=$?
+    n=$(printf '%s\n' "$out" | sed -n 's/^removed worktrees=\([0-9][0-9]*\) .*/\1/p' | tail -n 1)
+    removed=$((removed + ${n:-0}))
+    case "$rc" in 0) done=$((done + 1)) ;; 75 | 142) busy=$((busy + 1)) ;; *) bad=$((bad + 1)) ;; esac
+  done
+  out="removed $removed worktrees, $done of $todo repos finished"
+  if [ "$bad" -gt 0 ]; then say "$check" failed "$action" "$out, $bad failed"
+  elif [ "$busy" -gt 0 ]; then say "$check" deferred "$action" "$out, the next run goes on"
+  else say "$check" healed "$action" "$out"
+  fi
+}
+
+last_round() { grep -E '^[^ ]+ wrap-up-daily \[[0-9]+\] round (ok|failed):' "$1" 2>/dev/null | tail -n 1; }
+
+# Run without automation-precheck-wrapper.sh on purpose: it logs exit=0 for a round that was skipped, and that would clear
+# the alert with no work done. Only a new "round ok" line counts here.
+heal_wrap_up() {
+  local check action="run wrap-up-daily" log="$HOME/.orca/logs/wrap-up-daily.log" before after limit rc=0
+  check=$(first_flagged wrap_up disk)
+  [ -n "$check" ] || return 0 # dead worktrees alone need no full round
+  limit=$(left)
+  [ "$limit" -ge 90 ] || { say "$check" deferred "$action" "no time left in this pass"; return; }
+  before=$(last_round "$log")
+  limited "$((limit - 5))" env WRAP_UP_DAILY_LOG="$log" WRAP_UP_PRECHECK_TIMEOUT="$((limit - 10))" \
+    bash "$dotfiles/script/wrap-up.sh" --daily >/dev/null 2>&1 || rc=$?
+  after=$(last_round "$log")
+  if [ "$rc" = 142 ]; then say "$check" failed "$action" "the round hit its time limit"
+  elif [ "$rc" != 0 ]; then say "$check" failed "$action" "the round failed (exit $rc)"
+  elif [ "$before" = "$after" ]; then say "$check" deferred "$action" "the round was skipped, the host is busy or another round runs"
+  else say "$check" healed "$action" "the round finished"
+  fi
+}
+
+heal_cleanup() {
+  local time
+  [ -f "$dotfiles/script/wrap-up.sh" ] ||
+    { say "$(first_flagged disk worktrees wrap_up)" failed "clean up" "no dotfiles checkout on this host"; return; }
+  heal_store
+  time=$(left)
+  if flagged disk || flagged wrap_up; then time=$((time / 2)); fi
+  heal_worktrees "$time"
+  heal_wrap_up
+}
+
+main() {
+  local runner orca_dir shims active_org=0
+  budget=280 coordinator=0 org='' reason=no-reading daemon_pid='' checks='' runners=() repos=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --active-org) active_org=1; shift ;;
+      --coordinator) coordinator=1; shift ;;
+      --budget | --org | --claude-reason | --daemon-pid | --runner | --repo)
+        [ $# -ge 2 ] || die "$1 needs a value"
+        case "$1" in
+          --budget) [[ "$2" =~ ^[1-9][0-9]{0,3}$ ]] || die "--budget needs a number of seconds"; budget=$2 ;;
+          --org) org=$2 ;;
+          --claude-reason)
+            case "$2" in mismatch | exhausted | no-reading) reason=$2 ;; *) die "unknown --claude-reason" ;; esac ;;
+          --daemon-pid) daemon_pid=$2 ;;
+          --runner) [[ "$2" =~ ^actions-runner[A-Za-z0-9._-]*$ ]] || die "--runner needs a runner folder name"; runners+=("$2") ;;
+          --repo) repos+=("$2") ;;
+        esac
+        shift 2 ;;
+      -h | --help) usage; exit 0 ;;
+      claude | runners | orca_daemon | toolchain | disk | worktrees | wrap_up) checks="$checks $1"; shift ;;
+      *) echo "fleet-health-heal: unknown argument" >&2; usage >&2; exit 2 ;;
+    esac
+  done
+  [ "$active_org" = 1 ] || [ -n "$checks" ] || die "name at least one check"
+  export LC_ALL=C
+  dotfiles=${FLEET_HEALTH_DOTFILES:-$HOME/dotfiles}
+  # The same PATH as the probe of fleet-health-check.sh.
+  export PATH="${FLEET_HEALTH_PATH:-$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH}"
+  if [ -f "$dotfiles/script/lib/find-orca-dir.sh" ]; then
+    # shellcheck source=script/lib/find-orca-dir.sh disable=SC1091
+    . "$dotfiles/script/lib/find-orca-dir.sh"
+    orca_dir=$(find_orca_dir)
+    [ -z "$orca_dir" ] || PATH="$orca_dir:$PATH"
+  fi
+  shims="${ASDF_DATA_DIR:-$HOME/.asdf}/shims"
+  [ -n "${FLEET_HEALTH_PATH:-}" ] || [ ! -d "$shims" ] || PATH="$shims:$PATH"
+  os=$(uname -s)
+  if [ "$active_org" = 1 ]; then claude_accounts org; exit; fi
+  # Short steps first. The cleanup takes whatever time is left.
+  if flagged claude; then heal_claude; fi
+  if flagged runners; then
+    for runner in ${runners[@]+"${runners[@]}"}; do heal_runner "$runner"; done
+  fi
+  if flagged orca_daemon; then heal_orca_daemon; fi
+  if flagged toolchain; then heal_toolchain; fi
+  if flagged disk || flagged worktrees || flagged wrap_up; then heal_cleanup; fi
+}
+
+main "$@" </dev/null
+exit 0

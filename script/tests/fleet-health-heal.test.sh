@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# fleet-health-heal.sh on a fake host: a home folder, stub commands and the real Orca helpers. The stubs log what they were
+# asked to do, and print secret-looking text that must never come out.
+# shellcheck disable=SC2016,SC2088 # the stubs, and the heal itself, expand these
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+fail() { echo "FAIL: $*" >&2; [ ! -f "$tmp/out" ] || cat "$tmp/out" >&2; exit 1; }
+
+unset USAGE_GATE_STATE AGENT_STATE_DIR ASDF_DATA_DIR FLEET_ORCA_SUPPORT_DIR FLEET_ORCA_WAIT_SECS XDG_RUNTIME_DIR \
+  FLEET_PROBE_PS_CMD FLEET_PROBE_LAUNCHCTL_CMD NODE_MODULES_STORE_ROOT
+export PATH="/usr/bin:/bin:$PATH" # an asdf python3 finds no version in the fake home
+export HOME="$tmp/home" LOG="$tmp/log" FLEET_HEALTH_DOTFILES="$tmp/dotfiles" FLEET_PROBE_OS=Darwin
+export FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" FLEET_ORCA_APP_BIN="$tmp/bin" APP_PATH_DIRS="$tmp/apps"
+export FLEET_PROBE_KILL_CMD="$tmp/bin/fakekill"
+mkdir -p "$tmp/bin" "$FLEET_HEALTH_DOTFILES/script"
+cp -R "$root/script/lib" "$FLEET_HEALTH_DOTFILES/script/"
+
+stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" > "$tmp/bin/$1"; chmod +x "$tmp/bin/$1"; }
+secret='ghp_PLANTEDSECRET1234567890 someone@private.test'
+stub uname 'cat "$HOME/os"'
+stub hostname 'echo thishost'
+stub sleep ':' # waits are counted, not timed
+stub orca '
+case "$1 $2" in
+  "account list") cat "$HOME/accounts" ;;
+  "account select") echo "'"$secret"'"; echo "orca $*" >> "$LOG"; exit "$(cat "$HOME/select.rc" 2>/dev/null || echo 0)" ;;
+  "orchestration worker-list") cat "$HOME/workers" ;;
+  "terminal list") [ ! -f "$HOME/quit" ] || exit 1; cat "$HOME/terminals" ;;
+esac'
+stub asdf 'echo "'"$secret"'"; echo "asdf $*" >> "$LOG"; exit "$(cat "$HOME/asdf.rc" 2>/dev/null || echo 0)"'
+stub launchctl 'if [ "$1" = list ]; then echo "PID Status Label"; exit; fi; echo "launchctl $*" >> "$LOG"; [ ! -f "$HOME/revive" ] || cat "$HOME/revive" >> "$HOME/ps"'
+stub systemctl 'echo "systemctl $*" >> "$LOG"; cat "$HOME/revive" >> "$HOME/ps"'
+stub osascript 'echo "osascript $*" >> "$LOG"; [ -f "$HOME/stuck" ] || { : > "$HOME/quit"; grep -v "Orca.app/Contents/MacOS" "$HOME/ps" > "$HOME/ps.new"; mv "$HOME/ps.new" "$HOME/ps"; }'
+stub open 'echo "open $*" >> "$LOG"; rm -f "$HOME/quit"'
+stub fakekill 'echo "kill $*" >> "$LOG"; [ -f "$HOME/unkillable" ] || { grep -v "^$1 " "$HOME/ps" > "$HOME/ps.new"; mv "$HOME/ps.new" "$HOME/ps"; }'
+stub ps '
+case "$*" in
+  "-o comm=,args= -p "*) awk -v p="${*: -1}" "\$1 == p { \$1 = \$2 = \"\"; print; f = 1 } END { exit !f }" "$HOME/ps" ;;
+  *pid=*) cat "$HOME/ps" ;;
+  *) sed -E "s/^[0-9]+ [0-9]+ //" "$HOME/ps" ;;
+esac'
+for tool in tmutil sudo security; do stub "$tool" "echo \"$tool \$*\" >> \"\$LOG\""; done
+
+daemon="$HOME/Library/Application Support/orca/daemon-host/macos/terminal-host-old/bin/orca-terminal-host --listen x"
+reset() { # a healthy idle Mac
+  rm -rf "$HOME"; mkdir -p "$HOME/.orca/logs" "$HOME/.claude/state/usage-gate"
+  : > "$LOG"
+  echo Darwin > "$HOME/os"
+  export FLEET_PROBE_OS=Darwin
+  printf '%s\n' "1 0 /sbin/launchd" "42 1 $daemon" "43 1 $tmp/apps/Orca.app/Contents/MacOS/Orca" "44 1 /usr/bin/vim orca.txt" > "$HOME/ps"
+  echo '{"ok":true,"result":{"workers":[],"scope":{"source":"all"}}}' > "$HOME/workers"
+  echo '{"ok":true,"result":{"terminals":[],"truncated":false}}' > "$HOME/terminals"
+  printf '%s\n' 'echo "wrap-up $*" >> "$LOG"' 'echo "removed worktrees=2 orca records=0 deleted local=0"' > "$FLEET_HEALTH_DOTFILES/script/wrap-up.sh"
+}
+run() { bash "$root/script/fleet-health-heal.sh" "$@" > "$tmp/out" 2>&1 || fail "exit $? for $*"
+  if grep -Eq 'PLANTEDSECRET|private.test' "$tmp/out"; then fail "a secret came out"; fi; }
+got() { grep -Eq "^heal	$1	$2	.*$3" "$tmp/out" || fail "no line: $1 $2 $3"; } # <check> <status> <text>
+logged() { grep -Fxq -- "$1" "$LOG" || { cat "$LOG" >&2; fail "not run: $1"; }; }
+not_logged() { if grep -Eq -- "$1" "$LOG"; then cat "$LOG" >&2; fail "ran: $1"; fi; }
+
+# --- claude
+accounts() { # <active id or null> <system org> <system pct or null> <m1 org> <m1 pct> <m2 org> <m2 pct>
+  python3 - "$@" > "$HOME/accounts" <<'PY'
+import json, sys
+active, *rest = [None if a == "null" else a for a in sys.argv[1:]]
+used = {None: rest[1], "m1": rest[3], "m2": rest[5]}
+row = lambda v: {"weekly": {"usedPercent": float(v)}} if v else {}
+print(json.dumps({"ok": True, "result": {
+    "claude": {"activeAccountId": active, "systemDefaultOrganizationUuid": rest[0],
+               "accounts": [{"id": "m1", "email": "someone@private.test", "organizationUuid": rest[2]},
+                            {"id": "m2", "email": "someone@private.test", "organizationUuid": rest[4]}]},
+    "rateLimits": {"claude": row(used[active]),
+                   "inactiveClaudeAccounts": [{"accountId": k, "rateLimits": row(v)} for k, v in used.items() if k != active]}}}))
+PY
+}
+last_good="$HOME/.claude/state/usage-gate/claude-accounts.last-good.json"
+claude() { : > "$last_good"; run --org ORG --claude-reason "$1" claude; }
+
+reset; accounts m1 ORG null other 10 ORG 20; claude mismatch
+got claude healed "own sign in"; logged "orca account select --agent claude --account system"
+[ ! -e "$last_good" ] || fail "the old usage reading stayed"
+reset; accounts m1 other null other 10 ORG 20; claude mismatch
+got claude healed "a managed account"; logged "orca account select --agent claude --account m2"
+reset; accounts null ORG 99 ORG 60 ORG 30; claude exhausted # the least used one
+logged "orca account select --agent claude --account m2"
+reset; accounts null ORG 99 ORG 99 other 5; claude exhausted
+got claude failed "weekly limit"; not_logged "account select"
+[ -e "$last_good" ] || fail "a failed heal removed the usage reading"
+reset; accounts null other 5 other 10 other 20; claude no-reading
+got claude failed "a person must sign in"; not_logged "account select"
+reset; accounts m1 ORG null other 10 other 20; echo 1 > "$HOME/select.rc"; claude mismatch
+got claude failed "account select failed"; [ -e "$last_good" ] || fail "a failed select removed the usage reading"
+reset; echo "not json" > "$HOME/accounts"; claude mismatch; got claude failed "could not be read"
+run claude; got claude failed "organization could not be read"
+accounts m2 other null other 10 ORG 20
+[ "$(bash "$root/script/fleet-health-heal.sh" --active-org)" = ORG ] || fail "--active-org is wrong"
+
+# --- toolchain
+reset; printf 'python 3.1\nnodejs 77.1.2\n' > "$HOME/.tool-versions"; run toolchain
+got toolchain healed "Node 77.1.2"; logged "asdf install nodejs 77.1.2"
+echo 1 > "$HOME/asdf.rc"; run toolchain; got toolchain failed "exit 1"
+reset; echo 'nodejs latest; rm x' > "$HOME/.tool-versions"; run toolchain
+got toolchain failed "pins no Node version"; not_logged asdf
+reset; echo 'nodejs 77.1.2' > "$HOME/.tool-versions"; stub asdf 'exec /bin/sleep 30'
+begin=$SECONDS; run --budget 1 toolchain; got toolchain failed "time limit"
+[ $((SECONDS - begin)) -lt 20 ] || fail "asdf install is not bounded"
+mv "$tmp/bin/asdf" "$tmp/asdf.off"; run toolchain; got toolchain failed "asdf is not installed"
+
+# --- runners
+runner="$HOME/actions-runner-app"
+reset; mkdir -p "$runner" "$HOME/Library/LaunchAgents"; : > "$runner/.runner"
+run --runner actions-runner-app runners; got runners failed "no service is installed"
+echo "<string>$runner</string>" > "$HOME/Library/LaunchAgents/actions.runner.o-r.n.plist"
+echo "<string>$runner-two</string>" > "$HOME/Library/LaunchAgents/actions.runner.a.plist" # a longer name is another runner
+echo "50 1 $runner/bin.2/Runner.Listener run" > "$HOME/revive"
+run --runner actions-runner-app runners
+got runners healed "listener runs again"; logged "launchctl kickstart -k gui/$(id -u)/actions.runner.o-r.n"
+reset; mkdir -p "$runner"; : > "$runner/.runner"; echo "/x/LaunchAgents/actions.runner.svc.plist" > "$runner/.service"
+run --runner actions-runner-app runners
+got runners failed "no listener came up"; logged "launchctl kickstart -k gui/$(id -u)/actions.runner.svc"
+reset; echo Linux > "$HOME/os"; mkdir -p "$runner"; : > "$runner/.runner"; echo "actions.runner.o-r.n.service" > "$runner/.service"
+echo "50 1 $runner/bin/Runner.Listener run" > "$HOME/revive"
+run --runner actions-runner-app runners
+got runners healed "listener runs again"; logged "systemctl --user restart actions.runner.o-r.n.service"
+
+# --- orca_daemon: the restart, then every refusal, which must stop nothing.
+untouched() { not_logged '^(kill|osascript|open) '; }
+reset; run --daemon-pid 42 orca_daemon
+got orca_daemon healed "PID 42 was ended"
+[ "$(cat "$LOG")" = "$(printf '%s\n' 'osascript -e tell application "Orca" to quit' 'kill 42' 'open -a Orca')" ] || { cat "$LOG" >&2; fail "wrong restart order"; }
+reset; run --coordinator --daemon-pid 42 orca_daemon; got orca_daemon deferred "coordinator"; untouched
+reset; mkdir "$HOME/agent-state"; echo "coordinator ThisHost" > "$HOME/agent-state/coordinator.conf"
+run --daemon-pid 42 orca_daemon; got orca_daemon deferred "coordinator"; untouched
+for pid in 44 1 999; do # an editor that only names orca, launchd, and nothing
+  reset; run --daemon-pid "$pid" orca_daemon; got orca_daemon deferred "PID $pid is not an Orca terminal daemon"; untouched
+done
+reset; run orca_daemon; got orca_daemon deferred "names no PID"; untouched
+reset; echo '{"ok":true,"result":{"workers":[{}],"scope":{"source":"all"}}}' > "$HOME/workers"
+run --daemon-pid 42 orca_daemon; got orca_daemon deferred "active workers: 1"; untouched
+reset; echo '{"ok":true,"result":{"workers":[],"scope":{"source":"run"}}}' > "$HOME/workers" # not the whole list
+run --daemon-pid 42 orca_daemon; got orca_daemon deferred "worker list could not be read"; untouched
+reset; echo '{"ok":true,"result":{"terminals":[{"connected":true}],"truncated":false}}' > "$HOME/terminals"
+run --daemon-pid 42 orca_daemon; got orca_daemon deferred "active terminals: 1"; untouched
+reset; echo '{"ok":true,"result":{"terminals":[],"truncated":true}}' > "$HOME/terminals"
+run --daemon-pid 42 orca_daemon; got orca_daemon deferred "terminal list could not be read"; untouched
+reset; echo "45 42 /usr/local/bin/agent" >> "$HOME/ps" # held by the old daemon, unknown to Orca
+run --daemon-pid 42 orca_daemon; got orca_daemon deferred "live terminals: agent"; untouched
+reset; : > "$HOME/stuck"; run --daemon-pid 42 orca_daemon
+got orca_daemon failed "did not quit"; not_logged '^kill '
+reset; : > "$HOME/unkillable"; run --daemon-pid 42 orca_daemon; got orca_daemon failed "PID 42 did not end"; logged "open -a Orca"
+reset; stub open 'exit 1'; run --daemon-pid 42 orca_daemon; got orca_daemon failed "did not answer"
+
+# --- disk, worktrees, wrap_up
+fake_wrap_up() { printf '%s\n' 'echo "wrap-up $*" >> "$LOG"' "$1" > "$FLEET_HEALTH_DOTFILES/script/wrap-up.sh"; }
+round='[ "$1" != --daily ] || echo "$(date +%s)$RANDOM wrap-up-daily [7] round ok: repos=1" >> "$WRAP_UP_DAILY_LOG"; echo "removed worktrees=3 orca records=0"'
+retired="$HOME/.node-modules-store/retired/snap"
+cleanup() { run --repo '~/repo' --repo '~/other repo' --repo '~/absent' "$@"; }
+repos() { mkdir -p "$HOME/repo/.git" "$HOME/other repo/.git" "$retired"; touch -t 202001010000 "$retired"; }
+
+reset; repos; fake_wrap_up "$round"; echo keep > "$HOME/mine.txt"; cleanup disk worktrees wrap_up
+got disk healed "no retired snapshot"; got worktrees healed "removed 6 worktrees, 2 of 2 repos"; got wrap_up healed "round finished"
+[ ! -e "$retired" ] || fail "the retired snapshot stayed"
+[ -f "$HOME/mine.txt" ] || fail "a user file is gone"
+logged "wrap-up --worktrees-only --apply --repo $HOME/repo"; logged "wrap-up --worktrees-only --apply --repo $HOME/other repo"
+logged "wrap-up --daily"; not_logged '^(tmutil|sudo|security) '
+reset; repos; fake_wrap_up "$round"; cleanup worktrees # dead worktrees alone start no full round
+got worktrees healed "2 of 2 repos"; not_logged "--daily"
+reset; repos; fake_wrap_up 'exit 75'; cleanup worktrees; got worktrees deferred "0 of 2 repos finished, the next run"
+reset; repos; fake_wrap_up 'exit 1'; cleanup wrap_up; got wrap_up failed "2 failed"; got wrap_up failed "round failed .exit 1."
+reset; repos; fake_wrap_up 'exit 0'; cleanup wrap_up; got wrap_up deferred "round was skipped" # no new round line
+reset; repos; fake_wrap_up "$round"; run --budget 60 --repo '~/repo' wrap_up; got wrap_up deferred "no time left"; not_logged "--daily"
+reset; repos; fake_wrap_up 'echo "$WRAP_UP_STRICT_KEEP $WRAP_UP_SCHEDULED_CHILD $((WRAP_UP_WORKTREE_BUDGET < WRAP_UP_TOTAL_TIMEOUT))" >> "$LOG"'
+cleanup worktrees; logged "1 1 1" # the strict keep rules, and a budget that ends before the limit
+
+# --- usage
+for bad in "" "nope" "--runner ../x runners" "--budget 0 disk" "--claude-reason x claude" "--org"; do
+  rc=0
+  # shellcheck disable=SC2086 # words on purpose
+  bash "$root/script/fleet-health-heal.sh" $bad > "$tmp/out" 2>&1 || rc=$?
+  [ "$rc" = 2 ] || fail "'$bad' exits $rc, expected 2"
+done
+bash "$root/script/fleet-health-heal.sh" --help | grep -F "Usage: fleet-health-heal.sh" >/dev/null || fail "--help prints no usage"
+# The rules in one search: the script calls no snapshot tool and no sign in.
+if grep -Ev '^ *#' "$root/script/fleet-health-heal.sh" | grep -E 'tmutil|deletelocalsnapshots|auth login|account add|security ' >/dev/null; then fail "a forbidden command is in the script"; fi
+
+echo "PASS: fleet-health-heal"

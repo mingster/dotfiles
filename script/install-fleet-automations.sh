@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install Orca automations: fleet-watch (5 min), wrap-up-daily (worktree and disk cleanup, twice a day at 10:00 and 22:00),
-# board-sweep (hourly), sync drift (daily), fleet-health-daily (04:00), team-audit-daily (06:30), team-audit-weekly (Monday 07:00) and weekly-update (Monday). wrap-up-daily is enabled on every Orca host;
+# board-sweep (hourly), sync drift (daily), fleet-health-daily (04:00 and 16:00), team-audit-daily (06:30), team-audit-weekly (Monday 07:00) and weekly-update (Monday). wrap-up-daily is enabled on every Orca host;
 # the rest are enabled only on the coordinator in agent-state/coordinator.conf. The old 10 minute wrap-up-scheduled
 # round is no longer installed, and --install removes it from a host that still has it (owner decision 2026-11-23, #1533).
 # On Linux with no Orca app it also manages the dotfiles-weekly-cache-clean and dotfiles-linux-daily-disk-round systemd user
@@ -339,7 +339,7 @@ fleet_health_daily_precheck() {
   [ -n "${FLEET_HEALTH_DB_PROBE:-}" ] && env_args+=("FLEET_HEALTH_DB_PROBE=$FLEET_HEALTH_DB_PROBE")
   automation_wrap fleet-health-daily "$FLEET_HEALTH_DAILY_LOG" \
     env "${env_args[@]}" \
-    bash "$DOTFILES_DIR/script/fleet-health-check.sh" --out-dir "$HOME/.local/state/agent-team"
+    bash "$DOTFILES_DIR/script/fleet-health-check.sh" --out-dir "$HOME/.local/state/agent-team" --auto-heal
 }
 
 team_audit_daily_precheck() {
@@ -592,9 +592,9 @@ case "$action" in
     ensure_automation board-sweep '20 * * * *' "$(board_sweep_precheck)" "$BOARD_SWEEP_PRECHECK_TIMEOUT" "$enabled"
     # The owner turns sync-team-skills-drift and weekly-update on by hand; the installer creates them disabled and keeps the owner's choice after that.
     ensure_automation sync-team-skills-drift '0 6 * * *' "$(sync_drift_precheck)" "$SYNC_DRIFT_PRECHECK_TIMEOUT" keep
-    # Before team-audit-daily, which reads the report (#2906). At 06:30 a report from 04:00 the day before is 26.5 hours old,
-    # over the audit's 26 hour limit, so one missed run shows the same morning.
-    ensure_automation fleet-health-daily '0 4 * * *' "$(fleet_health_daily_precheck)" "$FLEET_HEALTH_DAILY_PRECHECK_TIMEOUT" "$enabled"
+    # Before team-audit-daily, which reads the report (#2906). Twice a day, with recovery (#2991). When the 04:00 run is
+    # missed the audit reads the 16:00 report, 14.5 hours old and under its 26 hour limit, so it flags two missed runs, not one.
+    ensure_automation fleet-health-daily '0 4,16 * * *' "$(fleet_health_daily_precheck)" "$FLEET_HEALTH_DAILY_PRECHECK_TIMEOUT" "$enabled"
     # Owner decision 3 (2026-12-20, #2762): coordinator creates team-audit-daily and team-audit-weekly enabled
     # and keeps the owner's choice after that; any other host creates them disabled.
     team_audit_enabled=0

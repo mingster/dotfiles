@@ -147,6 +147,8 @@ All team tools live under `script/`, `.agents/skills/orca-team/`, and `bin/`.
 | `script/orca-reply.sh` | Sends `orca orchestration reply` to a worker and nudges its terminal so an idle session wakes up immediately. |
 | `script/fleet-pull.sh` | Fast-forwards clean `main` checkouts across configured fleet hosts (for hosts in `agent_hosts`, resets configured repositories to `origin/main` and cleans untracked files while keeping ignored files and fast-forwarding `~/agent-state` only) and triggers `secrets-sync.sh`. |
 | `script/fleet-watch.py` | Independent 5-minute watchdog: monitors inbox waiters, host caps, lead panes, stalled workers (`worker_stall`), backup freshness (`backup`), failed PR checks (`pr_watch`), `heavy_gate` wait medians, `wrap_up` freshness, `coordinator_watch` on backup hosts, Claude account health per host (`claude_health_probe`), workers parked at their prompt with unread mail (`parked_unread`), and `issue_scan` auto-dispatch. |
+| `script/fleet-health-check.sh` | Health report of every configured fleet host in `fleet-health-daily.json` and `fleet-health-daily.md`. Read only, unless `--auto-heal` is given. Exits 0 healthy, 1 with a P0 or P1 alert, 2 on a usage or config error. |
+| `script/fleet-health-heal.sh` | One bounded recovery pass on one host, started by `fleet-health-check.sh --auto-heal`. Rules under [Automatic recovery](#automatic-recovery). |
 | `script/check-fleet-agents.py` | Probes each `host_caps` host for Claude usage-gate health (account mismatch) and agy sign-in status. Throttled to once every 30 minutes per host. Publishes the coordinator's fresh same-org reading to stale peers (with `--host`, to that host only). Called by `fleet-watch.py` with `--host <host> --json`; also runs standalone with `--fleet-config`. Exits 0 all healthy, 1 alert found, 2 config error. |
 | `script/fleet-workers.py` | Counts live, in progress dispatched workers across local and remote fleet environments. |
 | `script/count-agents.sh` | Counts active coding agent CLI processes (`claude` only when invoked bare, so path qualified helpers are skipped; `agy` and `grok` bare or by path) from a process snapshot. |
@@ -263,7 +265,7 @@ Roles live in `~/agent-state/coordinator.conf` with one `coordinator <name>` lin
 | `script/fix-display-settings.sh <settings.json>...` | Sets the same four display keys to the fleet value with python3 (no jq), writing each file atomically and only when a key differs. Other keys are untouched, a symlink prints `skip`, and invalid JSON prints `fail` and is never overwritten. `fleet-pull.sh --fix-display` runs it on each host before the display check and prints `fix <host> <repo> (display keys set in <file>)` |
 | `script/fleet-toolchain-check.sh` | Compare each fleet host's CLI versions against the coordinator in `coordinator.conf`, and the coordinator against the latest release (`-h` or `--help` prints the usage and any other argument but `--apply` exits 2; add `--apply` to align `.tool-versions` pins and upgrade supported tools; peers move to the coordinator's claude, bun and Orca, never past it, and each failed step prints `<host> apply: <step> failed: <error>`. Orca is upgraded only on a host with no live claude, agent, agy or grok process, since the upgrade restarts Orca; a busy host prints `<host> apply: orca upgrade skipped, live agents: <names>`. macOS replaces `Orca.app` (found in /Applications, else the old folder) from the release zip, Arch installs `stably-orca-bin` only when the AUR has the target version) |
 | `script/install-fleet-automations.sh --dry-run --install` | Print the planned `orca automations` commands without changing Orca |
-| `script/install-fleet-automations.sh --install` | Create or update the nine fleet automations on this host (safe to run again) |
+| `script/install-fleet-automations.sh --install` | Create or update the fleet automations on this host (safe to run again) |
 | `script/install-fleet-automations.sh --status` | Print enabled or disabled status for each fleet automation on this host |
 | `script/worker-startup.sh --host-check` | Verify `~/dotfiles`, Orca presets, repository checkouts and runtime pins before the host takes work |
 
@@ -273,6 +275,7 @@ Each automation runs a shell precheck that exits `1` when done, so Orca starts n
 | --- | --- | --- |
 | `fleet-watch` | `*/5 * * * *` | Coordinator only |
 | `fleet-toolchain` | `0 5 * * *` | Coordinator only |
+| `fleet-health-daily` | `0 4,16 * * *` | Coordinator only |
 | `wrap-up-daily` | `0 10,22 * * *` | Every Orca host (a headless Linux host uses a systemd timer, [Fleet install](fleet-install.md#disk-timers-on-linux)) |
 | `board-sweep` | `20 * * * *` | Coordinator only |
 | `daily-program-1900` | `0 19 * * *` (`Asia/Taipei`) | Coordinator only |
@@ -280,6 +283,32 @@ Each automation runs a shell precheck that exits `1` when done, so Orca starts n
 | `team-audit-weekly` | `0 7 * * 1` | Coordinator only; a later pause by the owner is kept |
 | `sync-team-skills-drift` | `0 6 * * *` | Created disabled for the user to turn on |
 | `weekly-update` | `0 8 * * 1` | Created disabled for the user to turn on |
+
+### Automatic recovery
+
+`fleet-health-daily` runs `script/fleet-health-check.sh --auto-heal` at 04:00 and 16:00. Without that flag the check changes nothing on any host.
+
+With it, each host that has a recoverable finding gets one pass of `script/fleet-health-heal.sh` (280 seconds, `FLEET_HEALTH_HEAL_TIMEOUT`), and is then checked again. The reports show the state after that second check, so an alert goes away only when the check agrees. Nothing is tried twice in one run.
+
+| Finding | What the pass does |
+| --- | --- |
+| `claude`: another organization, 99 percent or more used, or no reading | Selects an account of the coordinator's organization that is under 99 percent, removes the old usage reading, and sends the coordinator's reading. With no reading on the host it sends none, since that would hide a real sign out |
+| `toolchain`: Node is missing or is not the one in `~/.tool-versions` | Runs `asdf install nodejs <version>` |
+| `runners`: a configured GitHub runner is not running | Restarts its LaunchAgent, or its systemd user unit on Linux |
+| `orca_daemon`: `orca_daemon_mismatch` | Quits Orca, ends the old daemon and opens Orca again, on an idle Mac only |
+| `disk`, `worktrees`, `wrap_up`: `LOW_DISK`, dead worktrees, a failed or old `wrap-up-daily` | Removes retired `node_modules` snapshots, cleans each repository with `wrap-up.sh --worktrees-only --apply` inside a time share, then runs `wrap-up-daily` when `disk` or `wrap_up` is flagged. A long list gets shorter with each run |
+
+Every attempt is in `heals` in the JSON (`host`, `check`, `action`, `status`, `detail`) and under `## Auto-recovery` in the Markdown:
+
+* `healed`: the action worked and the second check agrees.
+* `failed`: the action did not work, or the finding is still there. The alert stays open for a person.
+* `deferred`: it was not safe or there was no time. The next run looks again.
+
+Limits that must stay:
+
+* Orca is never restarted on the coordinator, nor on a host where Orca reports a worker or a terminal, a process still runs under a terminal daemon, or one of these cannot be read. A PID that is not an Orca terminal daemon is never stopped.
+* The pass never signs in, never touches a credential, and prints no command output. A login that expired needs a person.
+* It never deletes a Time Machine snapshot, or a file outside the managed worktrees and caches.
 
 ### Daily self-regression brief
 
