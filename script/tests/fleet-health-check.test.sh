@@ -426,18 +426,21 @@ if grep -Eq ' --? |–|—' "$tmp/out/fleet-health-daily.md"; then fail "dash us
 agent_home lacrash
 agent_job lacrash - 1 com.example.crash $'state = spawn scheduled\nruns = 4\nlast exit code = 1'
 agent_job lacrash 8 7 com.example.loop $'state = running\nruns = 20\nlast exit code = 7\nproperties = runatload'
+agent_job lacrash - 78 com.example.named $'state = not running\nruns = 500\nlast exit code = 78: EX_CONFIG'
 agent_job lacrash - 1 com.example.alive $'state = not running\nruns = 3\nlast exit code = 1\nproperties = keepalive | runatload'
 FLEET_HEALTH_HOSTS=lacrash run --check
 [ "$rc" = 1 ] || fail "crash looping LaunchAgents exit $rc"
 alerts | grep -Fxq "P1 lacrash launchagents" || { alerts >&2; fail "crash loop is not P1"; }
 for text in "com.example.crash: crash loop, state spawn scheduled" \
   "com.example.loop: crash loop, exit 7 after 20 runs" \
+  "com.example.named: crash loop, exit 78 after 500 runs" \
   "com.example.alive: crash loop, KeepAlive exited after 3 runs"; do
   said "$text"
 done
 no_agent_mutate lacrash
 
 agent_home lafail
+agent_job lafail - 78 com.example.named $'state = not running\nruns = 1\nlast exit code = 78: EX_CONFIG\nproperties = runatload'
 agent_job lafail - 23 com.example.failed $'state = not running\nruns = 1\nlast exit code = 23\nproperties = runatload'
 agent_job lafail - 5 com.example.once $'state = not running\nruns = 1\nlast exit code = 5\nproperties = keepalive | runatload'
 agent_plist lafail com.example.missing.plist com.example.missing /no/such/program
@@ -445,6 +448,10 @@ printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><di
   '  <key>Label</key><string>com.example.other</string>' \
   '  <key>Program</key><string>/no/such/other</string>' \
   '</dict></plist>' > "$FAKE_HOSTS/lafail/Library/LaunchAgents/com.example.other.plist"
+printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict>' \
+  '  <key>Label</key><string>com.example.both</string>' '  <key>Program</key><string>/no/such/both</string>' \
+  '  <key>ProgramArguments</key><array><string>/bin/sh</string></array>' \
+  '</dict></plist>' > "$FAKE_HOSTS/lafail/Library/LaunchAgents/com.example.both.plist"
 agent_plist lafail empty.plist - -
 : > "$FAKE_HOSTS/lafail/Library/LaunchAgents/blank.plist"
 : > "$FAKE_HOSTS/lafail/Library/LaunchAgents/old.disabled"
@@ -453,7 +460,7 @@ agent_plist lafail empty.plist - -
 FLEET_HEALTH_HOSTS=lafail run
 [ "$rc" = 0 ] || fail "LaunchAgent notes alone exit $rc"
 alerts | grep -Fxq "P2 lafail launchagents" || { alerts >&2; fail "failed LaunchAgent is not P2"; }
-for text in "com.example.failed: exit 23" "com.example.once: exit 5" \
+for text in "com.example.failed: exit 23" "com.example.named: exit 78" "com.example.both: program missing /no/such/both" "com.example.once: exit 5" \
   "com.example.missing: program missing /no/such/program" \
   "com.example.other: program missing /no/such/other" "empty.plist: no Label" "blank.plist: no Label" \
   "old.disabled: leftover file" "old.bak: leftover file" "old.bak1: leftover file"; do

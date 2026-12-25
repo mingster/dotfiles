@@ -161,6 +161,7 @@ launchagent_classify() { # <label> <list status> <print text>
   state=$(launchagent_field "$text" state)
   runs=$(launchagent_field "$text" runs)
   exitc=$(launchagent_field "$text" "last exit code")
+  exitc=${exitc%%:*} # launchctl names some codes: "78: EX_CONFIG"
   props=$(launchagent_field "$text" properties | tr '|' ' ')
   case $runs in '' | *[!0-9]*) nruns=0 ;; *) nruns=$runs ;; esac
   case $exitc in '' | *[!0-9]*) nexit=-1 ;; *) nexit=$exitc ;; esac
@@ -215,7 +216,7 @@ try:
     if not data.startswith(b"bplist"):
         data = re.sub(rb"<!--.*?-->", b"", data, flags=re.S)
     job = plistlib.loads(data)
-    program = (job.get("ProgramArguments") or [job.get("Program")])[0]
+    program = job.get("Program") or (job.get("ProgramArguments") or [""])[0]
     fields = [v if isinstance(v, str) else "" for v in (job.get("Label"), program)]
 except Exception:
     fields = ["", ""]
