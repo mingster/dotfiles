@@ -42,8 +42,6 @@
 #   wrap-up              script/lib/audit_wrap_up.py: P1 when a fleet host's newest wrap-up-daily round failed, is over 16
 #                        hours old or missing, or its disk is low (LOW_DISK). An unreadable host is a WARN. Digest only,
 #                        never auto-filed: the issue repo is public, and wrap-up.sh files its own issue in the private one
-#   fleet-watch          P1 when workers are live and the last `pass ok` line in fleet-watch.log is over 30 minutes old or
-#                        missing (#2997). TEAM_AUDIT_FLEET_WATCH_LOG and TEAM_AUDIT_LIVE_COUNT replace the log and the count
 #
 # --report runs --check, then script/team-audit-metrics.ts per project (two gh calls each, stage
 # times from the dispatch log TEAM_AUDIT_DISPATCHES, default ~/agent-state/team-dispatches.tsv, rows of
@@ -480,7 +478,6 @@ AUTO_FILE_DOMAINS = frozenset((
     "observation",
     "runner-capability",
     "fleet-health",
-    "fleet-watch",
 ))
 
 DEFAULT_ALLOWED_FILE = {
@@ -497,7 +494,6 @@ DEFAULT_ALLOWED_FILE = {
     "observation": "script/team-audit.sh",
     "runner-capability": "script/head-checks.sh",
     "fleet-health": "script/fleet-health-check.sh",
-    "fleet-watch": "script/fleet-watch.py",
 }
 
 DEFAULT_VERIFY_CMD = {
@@ -643,9 +639,6 @@ def make_fingerprint_and_key(domain, detail, key_hint=None):
     elif domain == "fleet-health":
         # Two issues at most: the report itself, and unhealthy hosts. Hosts and checks change between runs.
         key = "report" if re.match(r"report (missing|malformed|stale) ", detail) else "hosts"
-    elif domain == "fleet-watch":
-        # The worker count and the age change between runs.
-        key = slugify(detail.split(" (", 1)[0])
     else:
         key = slugify(detail)
     return f"{domain}:{key}", key
@@ -1137,7 +1130,6 @@ FIX = {
     "pipeline-sla": ("investigate the breaching SLO in check-pipeline-sla.py", "tune the SLO threshold with owner approval"),
     "ci-perf": ("optimize the slow CI job or reduce full-suite fallback rate", "raise the SLO threshold with owner approval"),
     "tier0-audit": ("audit and fix the failing tier 0 PR class", "tighten tier 0 eligibility"),
-    "fleet-watch": ("start a coordinator, take the run over by hand, then check that fleet-watch logs pass ok", "release the live workers when the run is abandoned"),
     "fleet-health": ("fix the host, or run fleet-health-check.sh again when the report is missing, malformed or stale", "take the host out of the fleet config"),
 }
 
@@ -1721,82 +1713,6 @@ finish(*bad)
     done <<< "$fh_out"
   else
     echo "WARN fleet-health: $(echo "$fh_out" | tail -n 1)"
-  fi
-
-  # 8. fleet-watch (live workers and no real pass, #2997). An empty pass ends too, so only its `pass ok` line counts. The issue
-  # repo is public: the line names no host, run or terminal.
-  if [ "${TEAM_AUDIT_SKIP_LIVE_CHECKS:-0}" = "1" ] && [ -z "${TEAM_AUDIT_FLEET_WATCH_LOG:-}" ]; then
-    echo "WARN fleet-watch: skipped (TEAM_AUDIT_SKIP_LIVE_CHECKS=1)"
-  else
-    fp_out=$(bounded_check python3 -c '
-import datetime as dt, json, os, shlex, subprocess, sys
-
-MAX_AGE_MINUTES = 30
-log_path, config_path, now_raw, count_script = sys.argv[1:5]
-
-
-def finish(line=""):
-    print(line)
-    sys.exit(0)
-
-
-if not log_path:
-    # Only the coordinator runs fleet-watch over the fleet; a backup host only watches the coordinator.
-    try:
-        with open(config_path, encoding="utf-8") as fh:
-            config = json.load(fh)
-    except (OSError, ValueError):
-        config = None
-    if not (isinstance(config, dict) and config.get("host_caps")):
-        finish("W\tno fleet hosts configured (host_caps in the fleet-watch config); skipped")
-    if "coordinator_watch" in config:
-        finish("W\tthis is a backup host (coordinator_watch in the fleet-watch config); skipped")
-    log_path = os.path.expanduser("~/.orca/logs/fleet-watch.log")
-
-last = None
-try:
-    with open(log_path, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            stamp, _, message = line.partition(" ")
-            if message.startswith("pass ok "):
-                try:
-                    last = dt.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S%z")
-                except ValueError:
-                    continue
-except OSError:
-    pass
-now = dt.datetime.fromisoformat(now_raw.replace("Z", "+00:00")) if now_raw else dt.datetime.now(dt.timezone.utc)
-if now.tzinfo is None:
-    now = now.replace(tzinfo=dt.timezone.utc)
-minutes = (now - last).total_seconds() / 60 if last else None
-if minutes is not None and minutes <= MAX_AGE_MINUTES:
-    finish()
-
-# Workers really working. Exit 1 means a host could not be read, so its count is a lower limit.
-command = shlex.split(os.environ.get("TEAM_AUDIT_LIVE_COUNT", "")) or [sys.executable, count_script, "--count"]
-counted = subprocess.run(command, capture_output=True, text=True)
-try:
-    live = int(counted.stdout.strip())
-except ValueError:
-    finish("W\tlive workers cannot be counted; skipped")
-if live:
-    age = f"the last pass ok is {minutes:.0f} minutes old" if last else "the log has no pass ok"
-    finish(f"F\tno real pass (P1): {live} live worker(s) and {age} (limit {MAX_AGE_MINUTES}); see fleet-watch.log on the coordinator")
-if counted.returncode:
-    finish("W\tno live worker found, but a host could not be read")
-' "${TEAM_AUDIT_FLEET_WATCH_LOG:-}" "$fw_cfg" "$NOW_OVERRIDE" "$HERE/check-fleet-status.py" 2>&1); fp_rc=$?
-    if [ "$fp_rc" -eq 124 ]; then
-      timed_out fleet-watch
-    elif [ "$fp_rc" -eq 0 ]; then
-      while IFS=$'\t' read -r kind detail; do
-        case "$kind" in
-          W) echo "WARN fleet-watch: $detail" ;;
-          F) finding fleet-watch "$detail" ;;
-        esac
-      done <<< "$fp_out"
-    else
-      echo "WARN fleet-watch: $(echo "$fp_out" | tail -n 1)"
-    fi
   fi
 fi
 
