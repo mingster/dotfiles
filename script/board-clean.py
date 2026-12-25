@@ -9,6 +9,9 @@ terminals and session. A host that cannot be reached is skipped and tried again
 next round. It is not treated as gone. A round cut off by BOARD_CLEAN_BUDGET_S
 resumes next time with the cards it has not looked at for longest.
 
+--fleet gives each host its own worker, so a slow or unreachable host holds up
+only its own cards. One host still cleans one card at a time.
+
 Guards that keep a card, with a board comment naming the reason: unsaved
 changes, commits that are not on main and not on any remote (unless HEAD is
 exactly the last commit of a merged or closed PR: a squash merge deletes the
@@ -24,13 +27,17 @@ Dry run is the default and names every Done card it would clean or keep.
 """
 from __future__ import annotations
 
+import builtins
 import importlib.util
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 
 CLEAN_DETAIL = "worktree, local branch, remote branch, terminals, session"
@@ -40,6 +47,14 @@ _MODULE = None
 DEADLINE: float | None = None
 MIN_CALL_S = 1.0
 BUDGET_LINE = "board-clean: time budget spent; the cards left are cleaned next round"
+STATE_LOCK = threading.Lock()  # the stamp and seen files, and the Round fields
+PRINT_LOCK = threading.Lock()
+
+
+def print(text: str, file=None) -> None:
+    """Write a whole line at once, so lines from two hosts never mix."""
+    with PRINT_LOCK:
+        builtins.print(text + "\n", end="", file=file)
 
 
 class OutOfTime(Exception):
@@ -722,9 +737,10 @@ def consider(tree: dict, listed: str, grouped: dict[str, list[dict]] | None, tre
     else:
         host, blocked = dispatch_environment(workers, listed)
     since = resolve_since(tree, listed, stamps, now)
-    if apply and board().stamp_key(listed, path) not in stamps:
-        board().remember_done(listed, path, since)
-        stamps[board().stamp_key(listed, path)] = since
+    with STATE_LOCK:
+        if apply and board().stamp_key(listed, path) not in stamps:
+            board().remember_done(listed, path, since)
+            stamps[board().stamp_key(listed, path)] = since
     card_facts: dict = {}
     if blocked:
         reason = blocked
@@ -766,6 +782,98 @@ def consider(tree: dict, listed: str, grouped: dict[str, list[dict]] | None, tre
     return "clean"
 
 
+@dataclass(frozen=True)
+class Card:
+    key: str
+    tree: dict
+    listed: str
+    host: str  # where the cleanup runs, from the dispatch record
+    grouped: dict[str, list[dict]] | None
+    trees: list[dict]
+
+
+@dataclass
+class Round:
+    """What the host workers share. Writes hold STATE_LOCK."""
+    apply: bool
+    now: int
+    limit: int
+    table: dict | None
+    stamps: dict[str, int]
+    seen: dict[str, int]
+    unreachable: set[str] = field(default_factory=set)
+    deferred: list[Card] = field(default_factory=list)
+    turn: int = 0
+    cleaned: int = 0
+    kept: int = 0
+    out_of_time: bool = False
+
+
+def host_cards(environment: str, state: Round) -> list[Card]:
+    """The Done and archived cards one host lists. An unreachable host has none."""
+    check_budget()
+    label = normalize(environment)
+    trees, err = board().worktrees_for(environment)
+    if trees is None:
+        with STATE_LOCK:
+            state.unreachable.add(label)
+        print("board-clean: skip %s (unreachable), retry next round" % label)
+        if err:
+            print("board-clean: %s: %s" % (label, err), file=sys.stderr)
+        return []
+    workers, werr = workers_for_host(environment)
+    if workers is None:
+        print("board-clean: worker list unavailable on %s; cards stay this round" % label, file=sys.stderr)
+        if werr:
+            print("board-clean: %s: %s" % (label, werr), file=sys.stderr)
+    grouped = None if workers is None else workers_by_path(workers)
+    cards = []
+    for tree in trees:
+        if (tree.get("workspaceStatus") or "") not in ("completed", "archived"):
+            continue
+        path = tree.get("path") or tree.get("workspacePath") or ""
+        if not isinstance(path, str) or not path:
+            continue
+        host = label if grouped is None else dispatch_environment(grouped.get(path, []), label)[0]
+        cards.append(Card(board().stamp_key(label, path), tree, label, host, grouped, trees))
+    return cards
+
+
+def clean_cards(cards: list[Card], state: Round) -> None:
+    """One card at a time. Longest unvisited first, so a round cut off by the budget is resumed, not restarted."""
+    for card in sorted(cards, key=lambda card: state.seen.get(card.key, 0)):
+        check_budget()
+        if state.apply:
+            with STATE_LOCK:
+                state.seen[card.key] = state.now + state.turn
+                state.turn += 1
+                save_seen(state.seen)
+        outcome = consider(card.tree, card.listed, card.grouped, card.trees, state.stamps, state.table,
+                           state.apply, state.now, state.limit, state.unreachable)
+        with STATE_LOCK:
+            if outcome == "clean":
+                state.cleaned += 1
+            else:
+                state.kept += 1
+
+
+def host_worker(environment: str, state: Round) -> None:
+    """List one host and clean its own cards. A card whose cleanup runs on another host is deferred:
+    that host has its own worker, and may not have answered yet."""
+    label = normalize(environment)
+    try:
+        cards = host_cards(environment, state)
+        with STATE_LOCK:
+            if label not in state.unreachable:
+                listed = {card.key for card in cards}
+                for key in [key for key in state.seen if key.startswith(label + "\t") and key not in listed]:
+                    del state.seen[key]
+            state.deferred.extend(card for card in cards if card.host != label)
+        clean_cards([card for card in cards if card.host == label], state)
+    except OutOfTime:
+        state.out_of_time = True
+
+
 def main(argv: list[str] | None = None) -> int:
     start_budget()
     import argparse
@@ -782,9 +890,7 @@ def main(argv: list[str] | None = None) -> int:
         print("board-clean: --fleet and --environment are exclusive", file=sys.stderr)
         return 2
     apply = args.apply
-    cleaned = 0
-    kept = 0
-    skipped = 0
+    state = Round(apply, clock_ms(), window_ms(), load_fact_table(), board().load_stamps(), load_seen())
     try:
         targets = [args.environment]
         if args.fleet:
@@ -796,59 +902,18 @@ def main(argv: list[str] | None = None) -> int:
                     print("board-clean: %s" % err, file=sys.stderr)
             else:
                 targets.extend(ids)
-        table = load_fact_table()
-        stamps = board().load_stamps()
-        now = clock_ms()
-        limit = window_ms()
-        unreachable: set[str] = set()
-        gathered: list[tuple[str, list[dict], list[dict] | None]] = []
-        for environment in targets:
-            check_budget()
-            label = normalize(environment)
-            trees, err = board().worktrees_for(environment)
-            if trees is None:
-                unreachable.add(label)
-                skipped += 1
-                print("board-clean: skip %s (unreachable), retry next round" % label)
-                if err:
-                    print("board-clean: %s: %s" % (label, err), file=sys.stderr)
-                continue
-            workers, werr = workers_for_host(environment)
-            if workers is None:
-                print("board-clean: worker list unavailable on %s; cards stay this round" % label, file=sys.stderr)
-                if werr:
-                    print("board-clean: %s: %s" % (label, werr), file=sys.stderr)
-                gathered.append((label, trees, None))
-            else:
-                gathered.append((label, trees, workers))
-        cards = []
-        for label, trees, workers in gathered:
-            grouped = None if workers is None else workers_by_path(workers)
-            for tree in trees:
-                if (tree.get("workspaceStatus") or "") not in ("completed", "archived"):
-                    continue
-                path = tree.get("path") or tree.get("workspacePath") or ""
-                if not isinstance(path, str) or not path:
-                    continue
-                cards.append((board().stamp_key(label, path), tree, label, grouped, trees))
-        # Longest unvisited first, so a round cut off by the budget is resumed, not restarted on the same cards.
-        seen = load_seen()
-        cards.sort(key=lambda card: seen.get(card[0], 0))
-        seen = {card[0]: seen[card[0]] for card in cards if card[0] in seen}
-        for turn, (key, tree, label, grouped, trees) in enumerate(cards):
-            check_budget()
-            if apply:
-                seen[key] = now + turn
-                save_seen(seen)
-            outcome = consider(tree, label, grouped, trees, stamps, table, apply, now, limit, unreachable)
-            if outcome == "clean":
-                cleaned += 1
-            else:
-                kept += 1
+        targets = list(dict.fromkeys(targets))
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            workers = [pool.submit(host_worker, environment, state) for environment in targets]
+        for worker in workers:
+            worker.result()
+        clean_cards(state.deferred, state)
     except OutOfTime:
+        state.out_of_time = True
+    if state.out_of_time:
         print(BUDGET_LINE)
     mode = "applied" if apply else "dry-run"
-    print("%s: clean=%s keep=%s skipped_hosts=%s" % (mode, cleaned, kept, skipped))
+    print("%s: clean=%s keep=%s skipped_hosts=%s" % (mode, state.cleaned, state.kept, len(state.unreachable)))
     return 0
 
 
