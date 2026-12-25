@@ -10,66 +10,42 @@
 #         [--allow-delivered REASON] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON]
 #         [--force-pull] [--local-only]
 #         (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF] | --name NAME --repo SELECTOR --pr N)
-# One start per "<repo>#<issue>|<role>" at a time: an atomic mkdir lock under WORKER_STARTUP_LOCK_DIR
-# (default ~/.local/state/agent-team/startup-locks) is taken before any other check and released as soon as Orca returns the
-# dispatch id (any earlier exit frees it too). The key is a sha256 of "<canonical repo>#<issue>|<role>", so id:, path: and a
-# plain path for one repo share a lock. A live holder is never reaped, however slow its start. A lock is reaped only when its
-# holder pid is dead or reused, or it has no readable pid and is older than WORKER_STARTUP_LOCK_TTL_SEC (default 180). Held: exit 2 (#2452).
-# A --run start skips the repo pull when this host pulled clean within FLEET_PULL_TTL_SEC seconds (default 180, 0 always pulls)
-# for the same config and repo list; --force-pull always pulls. --host-check always pulls (#2524).
-# A --run start placed on another host skips this host's pull and pin check: start-remote-worker.sh pulls that host and refuses
-# the start when it cannot. --force-pull still pulls here too (#2704).
-# --pr N with --name and --repo checks out that open pull request's head branch (tracking origin) instead of a new branch (#2508).
-# On a remote host it fetches that branch in the host's checkout before creating the worktree. --repo owner/name is the Orca repo whose origin matches.
-# A closed, merged, or fork PR is refused. A branch already checked out by a live worker is refused, and the refusal names that worker.
-# --title must be "#<issue>|<role>" (for example "#123|qa-sdet"; a verifier uses its PR number), else exit 2.
-# After start the title is also set on the worker terminal and pane.
-# For a builder title ("#<issue>|<role>") without --route-override, worker-startup.sh is the single caller of
-# usage-gate.py pick and runs it once after placement with --host <placed host> and forwarded task-fit flags
-# (--bounded, --no-ui, --sensitive, --avoid-family, --avoid-provider, --tier; #2374). Omitting --agent/--model lets
-# worker-startup.sh adopt the picked pair; passing an explicit --agent/--model that disagrees with the pick is refused.
+# One start per "<repo>#<issue>|<role>" at a time: a mkdir lock under WORKER_STARTUP_LOCK_DIR (default
+# ~/.local/state/agent-team/startup-locks), taken before any other check and freed when Orca returns the dispatch id or on any
+# earlier exit. Held: exit 2 (#2452).
+# A --run start skips the repo pull after a recent clean one (#2524); --host-check always pulls. Placed on another host it skips
+# this host's pull and pin check: start-remote-worker.sh pulls that host or refuses the start (#2704). --force-pull always pulls here.
+# --pr N with --name and --repo checks out that open pull request's head branch (tracking origin) instead of a new branch (#2508),
+# fetched in the remote host's checkout first when placed there. --repo owner/name is the Orca repo whose origin matches.
+# A closed, merged, or fork PR is refused, and so is a branch a live worker has checked out (the refusal names that worker).
+# --title must be "#<issue>|<role>" (a verifier uses its PR number), else exit 2. It is also set on the worker terminal and pane.
+# A builder title without --route-override: this script is the single caller of usage-gate.py pick, once, after placement, with
+# --host <placed host> and the task-fit flags (--bounded, --no-ui, --sensitive, --avoid-family, --avoid-provider, --tier; #2374).
+# Omitting --agent/--model adopts the picked pair; an explicit pair that disagrees with the pick is refused.
 # --tier strong (or a size:L issue) asks for the Strong pick and --tier medium (or a size:M issue) for the medium one;
 # strong wins over medium. A size:M Claude start must run the model the pick names (#2499).
-# The pick runs with --json (#2534): the start takes its provider and model, and forwards every cli_args flag after the
-# model pair (the gate gives only Claude an --effort, #2509) on an auto-pick, a swap to the pick's Claude model, or an
-# explicit start on the picked model whose id has no effort suffix. Every other start carries none.
-# --local-only, or --force-host host-file without --on, starts on this (coordinator) host and never consults placement or
-# worker_placement.reasons: use it when the task needs a file that exists only here. It is judged like --on <this host>.
-# --local-only with --on <another host> exits 2 (#2699).
-# A qa-sdet or ux-uat brief that names playground-sign-in.sh or the signed-in admin starts as --local-only, because the
-# Playground password is only on this host (#2819). --on or --force-host still places it; a line that rules the sign-in
-# out ("no signed-in admin") does not count.
+# --local-only, or --force-host host-file without --on, starts on this (coordinator) host without placement, for a task that needs
+# a file that exists only here. It is judged like --on <this host>. With --on <another host> it exits 2 (#2699).
+# A qa-sdet or ux-uat brief that names playground-sign-in.sh or the signed-in admin starts as --local-only (#2819). --on or
+# --force-host still places it; a line that rules the sign-in out ("no signed-in admin") does not count.
 # --on ENV over its load limit, or naming the coordinator host past its workload budget (5 small jobs or 1 heavy job,
-# never both), exits 4 unless --force-host REASON is given. Over twice its load limit, --force-host is not enough: it exits 4
-# naming the least loaded host unless --owner-named-host REASON is given too (#2505).
-# An iOS release brief started with --on, --local-only, --force-host or --worktree-path on a host outside the fleet config's
-# ios_release_hosts exits 4 naming that list, and --force-host does not lift it (#2851).
-# A fullstack-dev brief whose issue (the "#<n>|" title number) a merged PR already closed (Closes, Fixes, Resolves)
-# is refused unless --allow-delivered REASON is given (#1158, #1811).
-# A builder start for another repo is refused while a dotfiles issue labeled ready-for-agent (no hold label, with
-# acceptance criteria) waits, unless --skip-dotfiles-first REASON is given; the reason is logged (docs/agents/labels.md, Start order). A failed gh call lets it go on.
-# A start whose issue (the title issue, or any #N on the brief's Issues: or Refs: lines) already has a live worker of the same
-# role class in the run exits 2, and so does an unreadable task list (#1839). --allow-overlap REASON overrides on a hand start;
-# with FLEET_WATCH=1 an unreadable list always refuses. A builder start whose issue's last closed PR has two FAILs exits 2 until
-# ready-for-agent is added again. --close-after-fails closes such a PR and relabels its issues needs-triage.
+# never both), exits 4 unless --force-host REASON is given; over twice the limit --owner-named-host REASON is needed too (#2505).
+# An iOS release brief that skips placement onto a host outside ios_release_hosts exits 4; no flag lifts it (#2851).
+# A fullstack-dev brief whose title issue a merged PR already closed is refused unless --allow-delivered REASON is given (#1158, #1811).
+# A builder start for another repo is refused while a dotfiles issue labeled ready-for-agent (no hold label, with acceptance
+# criteria) waits, unless --skip-dotfiles-first REASON is given, which is logged (docs/agents/labels.md, Start order).
+# A start whose issue already has a live worker of the same role class in the run exits 2; --allow-overlap REASON overrides (#1839).
+# A builder start whose issue's last closed PR has two FAILs exits 2 until ready-for-agent is added again. --close-after-fails
+# closes such a PR and relabels its issues needs-triage.
 # A start whose dispatch exists although a later step failed prints the dispatch id and exits 0.
-# At work_order.max_workers live workers (default 18, the fleet-watch.py default, #2695), a hand start exits 2 unless
-# --force-over-cap REASON is given; the override is logged to force-over-cap.log. fleet-watch (FLEET_WATCH=1) applies
-# the ceiling itself, so its starts skip this check (#1957).
-# --route-override REASON logs the reason and allows that start. --agent grok --on ENV needs ENV listed under
-# grok_hosts in the fleet config (the hosts that have the Grok CLI).
+# At work_order.max_workers live workers a hand start (not FLEET_WATCH=1) exits 2 unless --force-over-cap REASON is given (#1957).
+# --route-override REASON logs the reason and allows that start. --agent grok --on ENV needs ENV under grok_hosts in the fleet config.
 # WORKER_STARTUP_AGY_SIGNIN=exit (fleet watch issue starts only, #1832): an antigravity start that lands on the sign-in screen after
-# the 60 s wait marks the host, stops the dispatch, releases it on the remote host and here, puts the issue labels back, removes the
-# worktree it created and exits 10. The last stderr line is "agy-signin: host=<h> notify" or "... known". A failed mark does not
-# exit 10: it falls back to claude in process. Without the variable the in process fallback is unchanged.
-# A verifier start (role qa-sdet or a Type: verify brief) on antigravity never swaps to claude: on a host signed out of agy it
-# exits 4 before the start, or undoes the start after the sign-in screen and exits 4 (#1966, agy_host_rule).
-# Every claude start, on this host or --on another, first pins permissions.defaultMode=bypassPermissions and
-# skipDangerousModePermissionPrompt in that host's Claude settings.json (claude_settings_pin, #2818). An unreadable or
-# malformed settings.json exits 2 and keeps its bytes. After the start, an interactive Claude prompt on the worker screen
-# (the auto mode offer, trust, onboarding, sign in) stops the dispatch and exits 11, last stderr line "claude-prompt: ...".
-# A muggle start needs --worktree-path <scratch folder>, outside any git repo. With --on ENV that folder is on ENV, which must
-# also be the host's ssh name: the folder is checked and its hook entry written and tried there over ssh, else no start (#2953).
+# the 60 s wait is undone and exits 10, last stderr line "agy-signin: host=<h> notify" or "... known". Without the variable, or
+# when marking the host fails, it falls back to claude in process. A verifier never swaps: it exits 4 (#1966, agy_host_rule).
+# Every claude start first pins its permission settings on the worker's host; an unreadable or malformed settings.json exits 2
+# (claude_settings_pin, #2818). An interactive Claude prompt after the start stops the dispatch and exits 11, last stderr line "claude-prompt: ...".
+# A muggle start needs --worktree-path <scratch folder>, outside any git repo; with --on ENV (also its ssh name) it is on ENV (#2953).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
