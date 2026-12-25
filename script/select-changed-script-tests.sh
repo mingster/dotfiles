@@ -188,7 +188,12 @@ map_file() {
       add_glob_under_root "script/tests/check-pipeline-regression*.test.sh"
       ;;
     script/tests/*.test.sh|script/tests/*.test.py|script/tests/test_*.py|script/*.test.sh)
-      add_test "$path"
+      if [ -f "$ROOT/$path" ]; then
+        add_test "$path"
+      else
+        # A deleted or renamed test file no longer exists on disk and should not trigger a full-suite fallback.
+        PATH_MAP_HITS=$((PATH_MAP_HITS + 1))
+      fi
       ;;
     script/prepend-recent-change.ts)
       add_if_exists "script/tests/prepend-recent-change.test.sh"
