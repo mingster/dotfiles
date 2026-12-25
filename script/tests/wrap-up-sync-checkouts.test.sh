@@ -97,19 +97,94 @@ echo new > "$tmp/agent-state/untracked"
 sync
 check 'untracked files do not block the fast forward' test "$(head_of "$tmp/agent-state")" = "$(tip agent-state)"
 
+# #2992: origin/main starts tracking a path the peer already holds as an untracked file.
+moved_dir="$tmp/state/agent-state-untracked-$(date +%Y-%m-%d)"
+upstream_adds() { # <path>...
+  local p
+  for p in "$@"; do
+    mkdir -p "$(dirname "$tmp/agent-state.writer/$p")"
+    commit "$tmp/agent-state.writer" "$p" theirs
+  done
+  git -C "$tmp/agent-state.writer" push -q origin main
+}
+# [<path>...]: a peer holding the untracked file "plain", which origin/main now tracks along with each <path>.
+collide() {
+  reset_case
+  echo mine > "$tmp/agent-state/plain"
+  upstream_adds plain "$@"
+  before=$(head_of "$tmp/agent-state")
+}
+# The move was refused: the file is still in the checkout, which stays behind and is deferred as before.
+refused() {
+  has "$out" 'deferred agent-state fast forward failed' && [ "$(cat "$tmp/agent-state/plain")" = mine ] \
+    && [ "$(head_of "$tmp/agent-state")" = "$before" ]
+}
+
 reset_case
+mkdir -p "$tmp/agent-state/dir" "$tmp/state"
 echo mine > "$tmp/agent-state/blocker"
-echo theirs > "$tmp/agent-state.writer/blocker"
-git -C "$tmp/agent-state.writer" add blocker
-commit "$tmp/agent-state.writer" blocker theirs
-git -C "$tmp/agent-state.writer" push -q origin main
-before=$(head_of "$tmp/agent-state")
-printf 'mine\n' > "$tmp/agent-state/blocker"
+echo mine-deep > "$tmp/agent-state/dir/deep"
+echo other > "$tmp/agent-state/untracked"
+echo 1 > "$tmp/state/agent-state-sync.rounds"
+upstream_adds blocker dir/deep
 sync
-check 'a failed fast forward is deferred' has "$out" 'deferred agent-state fast forward failed'
+check 'colliding untracked files are moved aside and the peer is fast forwarded' \
+  test "$(head_of "$tmp/agent-state")" = "$(tip agent-state)" -a "$(cat "$tmp/agent-state/blocker")" = theirs
+check 'moved files keep their content and relative path' \
+  test "$(cat "$moved_dir/blocker" 2>/dev/null)" = mine -a "$(cat "$moved_dir/dir/deep" 2>/dev/null)" = mine-deep
+check 'an untracked file that does not collide stays' test "$(cat "$tmp/agent-state/untracked")" = other -a ! -e "$moved_dir/untracked"
+check 'each moved path is logged' eval 'has "$out" "moved untracked blocker" && has "$out" "moved untracked dir/deep"'
+check 'the recovery ends the streak' test "$rc" -eq 0 -a ! -e "$tmp/state/agent-state-sync.rounds"
+
+collide link
+echo target > "$tmp/target"
+ln -s "$tmp/target" "$tmp/agent-state/link"
 sync
-check 'a failed fast forward counts toward the streak' test "$rc" -eq 1
-check 'the file in the way is untouched' test "$(cat "$tmp/agent-state/blocker")" = mine -a "$(head_of "$tmp/agent-state")" = "$before"
+check 'an untracked symlink in the way refuses the move' refused
+check 'the symlink and its target are untouched' test -L "$tmp/agent-state/link" -a "$(cat "$tmp/target")" = target
+check 'a refused move saves nothing' test ! -e "$moved_dir"
+sync
+check 'a refused move counts toward the streak' test "$rc" -eq 1
+
+collide
+mkdir -p "$tmp/state"
+echo keep > "$moved_dir"
+sync
+check 'a backup folder that cannot be made refuses the move' eval 'refused && [ "$(cat "$moved_dir")" = keep ]'
+
+collide
+mkdir -p "$tmp/state" "$tmp/elsewhere"
+ln -s "$tmp/elsewhere" "$moved_dir"
+sync
+check 'a symlinked backup folder refuses the move' eval 'refused && [ -z "$(ls -A "$tmp/elsewhere")" ]'
+
+collide
+mkdir -p "$moved_dir"
+echo earlier > "$moved_dir/plain"
+sync
+check 'a copy saved earlier is never overwritten' eval 'refused && [ "$(cat "$moved_dir/plain")" = earlier ]'
+
+collide 'od"d'
+echo mine > "$tmp/agent-state/od\"d"
+sync
+check 'a name git has to quote refuses the move' eval 'refused && [ "$(cat "$tmp/agent-state/od\"d")" = mine ]'
+
+collide
+echo local-edit > "$tmp/agent-state/file"
+sync
+check 'a dirty peer keeps its untracked file' \
+  eval 'has "$out" "deferred agent-state dirty (patch " && [ "$(cat "$tmp/agent-state/plain")" = mine ] && [ ! -e "$moved_dir" ]'
+
+collide
+commit "$tmp/agent-state" local mine
+sync
+check 'a diverged peer keeps its untracked file' \
+  eval 'has "$out" "deferred agent-state diverged (bundle " && [ "$(cat "$tmp/agent-state/plain")" = mine ] && [ ! -e "$moved_dir" ]'
+
+collide
+git -C "$tmp/agent-state" fetch -q origin main
+sync --dry-run
+check 'dry run moves no untracked file' test "$(cat "$tmp/agent-state/plain")" = mine -a ! -e "$moved_dir"
 
 reset_case
 printf 'coordinator %s\n' "$(hostname -s 2>/dev/null || uname -n | cut -d. -f1)" > "$tmp/coordinator.conf"
