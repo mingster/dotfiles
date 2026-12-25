@@ -78,13 +78,14 @@ How the numbers are read:
 
 1. Checks results come from GitHub Actions runs and from `Checks:` comments. When a PR has both, the larger count is used, so one run is not counted twice.
 2. A median, p95, average or cancelled share needs at least 5 samples before it can alert. The number itself is always reported.
-3. A push after a FAIL comment on the same head is a needed fix, not churn.
+3. A push after a `Review: FAIL` or `Verdict: FAIL` on the same head is a needed fix, not churn.
 4. When a `size:S` PR waits only for the owner to merge it, the clock stops at its last receipt.
 5. When GitHub does not return runs or commits for a repo, those values stay unknown and the other checks still run.
+6. Latency is measured only when the push time and the first PASS are known. A run that was started again is left out, because GitHub keeps only the time of its last attempt.
 
 ### Review of a `size:S` PR over 30 minutes
 
-`--file-regressions` files one review issue on the first breach. Later slow PRs are added to the open issue as a comment, and each PR is reported once. Each entry has the minutes, commits, `Checks` comments, `Review` comments and Checks runs. The review answers three questions:
+`--file-regressions` files one review issue on the first breach. Later slow PRs are added to the open issue as a comment, and a PR is reported once while it stays over the limit. Each entry has the minutes, commits, `Checks` comments, `Review` comments and Checks runs. The review answers three questions:
 
 1. Performance: which stage took the time, and what makes it faster?
 2. Guide tune-up: which guide, brief or role file was missing, wrong or too long?

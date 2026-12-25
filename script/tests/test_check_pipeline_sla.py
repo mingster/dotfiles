@@ -964,6 +964,16 @@ class TestPipelineSla(unittest.TestCase):
         self.assertEqual([b["kind"] for b in self._latency([1, 1, 7, 7, 8])["breaches"]], ["median_over_limit"])
         self.assertEqual([b["kind"] for b in self._latency([1, 1, 1, 1, 13])["breaches"]], ["p95_over_limit"])
 
+    def test_checks_latency_does_not_round_before_the_limit(self):
+        self.assertEqual([b["kind"] for b in self._latency([1, 1, 6.04, 7, 12.04])["breaches"]], ["median_over_limit", "p95_over_limit"])
+
+    def test_checks_latency_skips_heads_without_a_known_first_pass_or_push(self):
+        head = "c" * 40
+        rerun = {**self._size_s_pr(71, 20, head=head), "checks_runs": [{**self._run(head, 30, 11), "attempt": 2}]}
+        moved = {**self._size_s_pr(72, 20, head=head, comments=[_comment(f"Checks: PASS head={head}", _ts(12, self.now))]),
+                 "commits": [{"oid": "d" * 40, "committedDate": _ts(31, self.now)}, {"oid": head, "committedDate": _ts(25, self.now)}]}
+        self.assertEqual(self._slos(merged_prs=[rerun, moved])["checks_latency"]["metrics"]["samples"], 0)
+
     def test_checks_latency_reports_but_does_not_alert_on_few_samples(self):
         slo = self._latency([20, 20, 20, 20])
         self.assertEqual((slo["status"], slo["metrics"]["samples"], slo["metrics"]["median_minutes"]), ("PASS", 4, 20.0))
@@ -993,6 +1003,8 @@ class TestPipelineSla(unittest.TestCase):
         expected = [{"kind": "push_after_full_pass", "repo": "owner/app", "pr": 80, "passed_head": "a" * 12, "pushed_head": "b" * 12}]
         self.assertEqual(self._repushed(review), expected)
         self.assertEqual(self._repushed(("Checks: PASS HEAD", 25), review, source="commits"), expected)
+        self.assertEqual(self._repushed(("Checks: FAIL HEAD", 27), review), expected)
+        self.assertEqual(self._repushed(review, ("Review: FAIL HEAD model=grok-4.7", 13)), expected)
 
     def test_push_after_review_fail_or_before_full_pass_is_not_churn(self):
         passed = ("Review: PASS HEAD model=grok-4.7", 20)
@@ -1053,6 +1065,9 @@ class TestPipelineSla(unittest.TestCase):
         snap, pr = collect()
         self.assertEqual([r["headSha"] for r in pr["checks_runs"]], [head])
         self.assertEqual((pr["commit_count"], len(snap["checks_runs"])), (3, 3))
+        commits["nodes"].append({"commit": None})
+        answers["api"] = json.dumps({"data": {"repository": {"pullRequests": {"nodes": [{"number": 7, "commits": commits}]}}}})
+        self.assertEqual(len(collect()[1]["commits"]), 1)
         for bad in ("", "[]", "{}", '{"data": null}', "not json"):
             answers.update(run=bad, api=bad)
             snap, pr = collect()
@@ -1104,6 +1119,11 @@ class TestPipelineSla(unittest.TestCase):
             self.assertNotIn("owner/private", writes[0][-1])
             self.assertNotIn("#51", writes[0][-1])
             self.assertEqual(file([first, private]), (["deduplicated"], []))
+            state_file = pathlib.Path(td) / "sla.json"
+            state = state_file.read_text(encoding="utf-8")
+            state_file.write_text('{"reviewed_prs": 5}', encoding="utf-8")
+            self.assertEqual(file([first], dry_run=True), (["would_update"], []))
+            state_file.write_text(state, encoding="utf-8")
             # A closed issue is not filed again for PRs that were already reported.
             open_issues.clear()
             self.assertEqual(file([first, private]), (["deduplicated"], []))

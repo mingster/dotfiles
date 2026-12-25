@@ -118,7 +118,7 @@ cat > "$tmp/sla-breach.json" <<'JSON'
       "number": 501,
       "state": "OPEN",
       "isDraft": false,
-      "labels": [{"name": "size:S"}],
+      "labels": [{"name": "size:M"}],
       "createdAt": "2026-12-20T10:00:00Z",
       "updatedAt": "2026-12-20T10:00:00Z",
       "comments": []

@@ -481,7 +481,7 @@ def _fetch_checks_runs(repo: str, run=subprocess.run) -> list[dict]:
             [
                 "gh", "run", "list", "--repo", repo, "--workflow", CHECKS_WORKFLOW,
                 "--event", "pull_request", "--limit", str(GH_LIMIT),
-                "--json", "headSha,headBranch,status,conclusion,createdAt,updatedAt",
+                "--json", "headSha,headBranch,status,conclusion,createdAt,updatedAt,attempt",
             ],
             run=run,
         )
@@ -510,7 +510,7 @@ def _fetch_pr_commits(repo: str, run=subprocess.run) -> dict[int, dict]:
         return {
             node["number"]: {
                 "commit_count": node["commits"]["totalCount"],
-                "commits": [entry["commit"] for entry in node["commits"]["nodes"]],
+                "commits": [entry["commit"] for entry in node["commits"]["nodes"] if entry["commit"]],
             }
             for node in nodes
         }
@@ -986,36 +986,37 @@ def _checks_run_count(pr: dict) -> int:
 
 
 def _push_times(pr: dict) -> dict[str, dt.datetime]:
-    """Push time by head, oldest first.
-
-    An Actions run starts at the push, so its time is used when known. Otherwise the commit date
-    stands in. That is never later than the push, so it cannot invent a push after a PASS.
-    """
+    """Known push time by head, oldest first. An Actions run starts at the push."""
     created = _parse_ts(pr.get("createdAt"))
     times: dict[str, dt.datetime] = {}
     for item in pr.get("checks_runs") or []:
         ts = _parse_ts(item.get("createdAt"))
         if ts is not None:
             times[item["headSha"]] = min(ts, times.get(item["headSha"], ts))
-    if not times:
-        for commit in pr.get("commits") or []:
-            ts = _parse_ts(commit.get("committedDate"))
-            if ts is not None and commit.get("oid"):
-                times[commit["oid"]] = max(ts, created) if created else ts
     if not times and created and pr.get("headRefOid"):
-        # Nothing but receipts: only a PR that never moved off one head has a known push time.
-        if {head for _ts, _label, _status, head in _receipts(pr)} <= {pr["headRefOid"]}:
+        # Without runs, only a PR that never moved off its first head has a known push time.
+        one_head = {head for _ts, _label, _status, head in _receipts(pr)} <= {pr["headRefOid"]}
+        if one_head and all(ts <= created for ts in _commit_times(pr).values()):
             times[pr["headRefOid"]] = created
     return dict(sorted(times.items(), key=lambda item: item[1]))
 
 
+def _commit_times(pr: dict) -> dict[str, dt.datetime]:
+    """Commit time by head, oldest first. Never later than the push, so it cannot invent a late push."""
+    times = {c["oid"]: _parse_ts(c.get("committedDate")) for c in pr.get("commits") or [] if c.get("oid")}
+    return dict(sorted(((oid, ts) for oid, ts in times.items() if ts), key=lambda item: item[1]))
+
+
 def _first_passes(pr: dict, label: str) -> dict[str, dt.datetime]:
-    """Time of the first PASS of this label by head, from receipts and, for Checks, Actions runs."""
+    """Time of the first PASS of this label by head, from receipts and, for Checks, Actions runs.
+
+    A rerun overwrites updatedAt, so a run with more than one attempt has no known first PASS.
+    """
     passes = [(ts, head) for ts, kind, status, head in _receipts(pr) if kind == label and status == "PASS"]
     if label == "Checks":
         for item in pr.get("checks_runs") or []:
             ts = _parse_ts(item.get("updatedAt"))
-            if item.get("conclusion") == "success" and ts is not None:
+            if item.get("conclusion") == "success" and ts is not None and (item.get("attempt") or 1) == 1:
                 passes.append((ts, item["headSha"]))
     first: dict[str, dt.datetime] = {}
     for ts, head in sorted(passes):
@@ -1073,11 +1074,12 @@ def _evaluate_checks_latency(recent_prs: list[dict], now: dt.datetime) -> dict:
         for head, passed in _first_passes(pr, "Checks").items():
             if head in pushes and max(cutoff, pushes[head]) <= passed <= now:
                 minutes = (passed - pushes[head]).total_seconds() / 60.0
-                samples.append({"repo": pr.get("repo", ""), "pr": pr.get("number"), "head": head[:12], "minutes": round(minutes, 1)})
+                samples.append({"repo": pr.get("repo", ""), "pr": pr.get("number"), "head": head[:12], "minutes": minutes})
     samples.sort(key=lambda s: -s["minutes"])
     ordered = [s["minutes"] for s in reversed(samples)]
-    median = _median_or_none(ordered)
+    median = statistics.median(ordered) if ordered else None
     p95 = ordered[math.ceil(0.95 * len(ordered)) - 1] if ordered else None
+    slowest = [{**s, "minutes": round(s["minutes"], 2)} for s in samples[:5]]
     breaches: list[dict] = []
     if len(ordered) >= MIN_RATE_SAMPLES:
         for kind, value, limit in (
@@ -1085,7 +1087,7 @@ def _evaluate_checks_latency(recent_prs: list[dict], now: dt.datetime) -> dict:
             ("p95_over_limit", p95, CHECKS_P95_LIMIT_MINUTES),
         ):
             if value > limit:
-                breaches.append({"kind": kind, "minutes": value, "limit_minutes": limit, "slowest": samples[:5]})
+                breaches.append({"kind": kind, "minutes": round(value, 2), "limit_minutes": limit, "slowest": slowest})
     return {
         "id": "checks_latency",
         "name": "Push to Checks PASS latency",
@@ -1093,8 +1095,8 @@ def _evaluate_checks_latency(recent_prs: list[dict], now: dt.datetime) -> dict:
         "severity": SLO_SEVERITY["checks_latency"],
         "metrics": {
             "samples": len(ordered),
-            "median_minutes": median,
-            "p95_minutes": p95,
+            "median_minutes": None if median is None else round(median, 2),
+            "p95_minutes": None if p95 is None else round(p95, 2),
             "median_limit_minutes": CHECKS_MEDIAN_LIMIT_MINUTES,
             "p95_limit_minutes": CHECKS_P95_LIMIT_MINUTES,
         },
@@ -1103,13 +1105,15 @@ def _evaluate_checks_latency(recent_prs: list[dict], now: dt.datetime) -> dict:
 
 
 def _pushes_after_full_pass(pr: dict) -> list[dict]:
-    """Pushes that replaced a head which already had Checks and Review PASS and no FAIL receipt."""
-    pushes = list(_push_times(pr).items())
+    """Pushes that replaced a head with Checks and Review PASS and no Review or Verdict FAIL before the push."""
+    pushes = list((_push_times(pr) if pr.get("checks_runs") else _commit_times(pr)).items())
     checks, reviews = _first_passes(pr, "Checks"), _first_passes(pr, "Review")
-    failed = {head for _ts, _label, status, head in _receipts(pr) if status == "FAIL"}
+    fails = [(ts, head) for ts, label, status, head in _receipts(pr) if status == "FAIL" and label != "Checks"]
     wasted = []
     for (head, _pushed), (next_head, next_pushed) in zip(pushes, pushes[1:]):
-        if head in checks and head in reviews and head not in failed and next_pushed > max(checks[head], reviews[head]):
+        if head not in checks or head not in reviews or any(h == head and ts <= next_pushed for ts, h in fails):
+            continue
+        if next_pushed > max(checks[head], reviews[head]):
             wasted.append({
                 "kind": "push_after_full_pass",
                 "repo": pr.get("repo", ""),
@@ -1374,8 +1378,8 @@ def file_regressions(
 ) -> list[dict]:
     """Idempotently file deduplicated P0/P1 issues on repeated SLO breaches.
 
-    size_s_review names PRs, not a trend, so it files on the first breach and reports each PR once:
-    in a new issue, or as a comment on the open one.
+    size_s_review names PRs, not a trend, so it files on the first breach and reports a PR once while
+    it stays over the limit: in a new issue, or as a comment on the open one.
     """
     resolved_state = state_path or os.path.expanduser("~/.claude/state/pipeline-sla-state.json")
     state = load_json_object(resolved_state, required=False)
@@ -1397,7 +1401,8 @@ def file_regressions(
             streak = int(streaks.get(slo_id, 0)) + 1
             streaks[slo_id] = streak
             if is_review:
-                known = state.get("reviewed_prs") or []
+                known = state.get("reviewed_prs")
+                known = known if isinstance(known, list) else []
                 keys = [f"{b['repo']}#{b['pr']}" for b in slo["breaches"]]
                 state["reviewed_prs"] = [key for key in keys if key in known]
                 new = [b for b, key in zip(slo["breaches"], keys) if key not in known]
