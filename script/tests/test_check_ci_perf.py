@@ -649,6 +649,53 @@ class TestCheckCiPerf(unittest.TestCase):
         # Cancelled run 78 should not fetch jobs.
         self.assertFalse(any("runs/78/jobs" in c[2] for c in calls))
 
+    def _full_suite_slo_for_partial_rerun(self, rerun_shard_s: int, run_attempt: int = 2) -> dict:
+        """Collect 4 full runs where shard 2 started 60s after the 240s shard 1 ended, and return the full-suite SLO."""
+        def fake_run(args, **_kwargs):
+            endpoint = args[2]
+            if "/workflows/" in endpoint:
+                body = json.dumps({"workflow_runs": [
+                    {"id": i, "event": "push", "status": "completed", "conclusion": "success",
+                     "run_attempt": run_attempt, "updated_at": _ts(i, self.now)}
+                    for i in range(1, 5)
+                ]})
+            elif endpoint.endswith("/logs"):
+                body = "Fallback: script/x changed -> full suite\n"
+            else:
+                run_id = int(endpoint.split("/runs/")[1].split("/")[0])
+                began = self.now - dt.timedelta(hours=run_id + 1)
+
+                def shard(number: int, start_s: int, end_s: int) -> dict:
+                    return {
+                        "id": run_id * 10 + number,
+                        "name": f"script-tests-shard ({number})",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "started_at": (began + dt.timedelta(seconds=start_s)).isoformat(),
+                        "completed_at": (began + dt.timedelta(seconds=end_s)).isoformat(),
+                    }
+
+                body = json.dumps({"jobs": [shard(1, 0, 240), shard(2, 300, 300 + rerun_shard_s)]})
+            return subprocess.CompletedProcess(args, 0, stdout=body, stderr="")
+
+        snapshot = self.mod.collect_snapshot(["mingster/dotfiles"], now=self.now, run=fake_run)
+        return self._slo_by_id(self.mod.evaluate_snapshot(snapshot, now=self.now), "script_tests_full_suite_p95")
+
+    def test_partial_rerun_does_not_count_idle_time_between_attempts(self):
+        slo = self._full_suite_slo_for_partial_rerun(rerun_shard_s=235)
+        self.assertEqual(slo["status"], "PASS", slo["reason"])
+        self.assertEqual(slo["metrics"]["median_7d"], 240.0)
+
+    def test_partial_rerun_with_a_slow_shard_still_breaches(self):
+        slo = self._full_suite_slo_for_partial_rerun(rerun_shard_s=400)
+        self.assertEqual(slo["status"], "BREACH", slo["reason"])
+        self.assertEqual(slo["metrics"]["median_7d"], 400.0)
+
+    def test_first_attempt_still_counts_the_wait_between_shards(self):
+        slo = self._full_suite_slo_for_partial_rerun(rerun_shard_s=235, run_attempt=1)
+        self.assertEqual(slo["status"], "BREACH", slo["reason"])
+        self.assertEqual(slo["metrics"]["median_7d"], 535.0)
+
     def _recorded_gh(self, fail: str = ""):
         """Fake gh for two repos of 12 runs. Later calls answer sooner, so completion order differs from call order."""
         lock = threading.Lock()
