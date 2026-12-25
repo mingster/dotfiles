@@ -60,13 +60,18 @@ if [ "$batched" -ne "${#files[@]}" ]; then
   exit 1
 fi
 
+# Dataflow analysis takes over half the time. At error level it only adds SC2218 (function called before it is
+# defined), so skip it (#3017). ShellCheck before 0.10.0 has no such flag and would refuse to run.
+flow_flag=
+case "$(shellcheck --help 2>&1 || true)" in *--extended-analysis*) flow_flag=--extended-analysis=false ;; esac
+
 # Record failures in a file so macOS BSD xargs cannot swallow a non-zero child exit. Each batch writes its own
 # output file, because parallel writes to one pipe cut messages in half.
 printf '%s\0' "$work"/batch.* | xargs -0 -P 4 -n 1 bash -c '
   batch=()
-  while IFS= read -r f; do batch+=("$f"); done <"$2"
-  shellcheck -x --severity=error "${batch[@]}" >"$2.out" 2>&1 || printf "1\n" >>"$1"
-' _ "$work/failed"
+  while IFS= read -r f; do batch+=("$f"); done <"$3"
+  shellcheck -x ${2:+"$2"} --severity=error "${batch[@]}" >"$3.out" 2>&1 || printf "1\n" >>"$1"
+' _ "$work/failed" "$flow_flag"
 cat "$work"/batch.*.out
 if [ -s "$work/failed" ]; then
   exit 1
