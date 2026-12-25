@@ -1,0 +1,1 @@
+elon watch: each tick now closes finished Orca workers and hides empty muggle folders on every host with `worker-pane-close.sh --sweep-settled <run_id>`, and `elon-tick.sh` names any that are left. Workers with an open PR and desks marked Keep open stay (#3004).

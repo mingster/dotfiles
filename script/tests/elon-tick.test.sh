@@ -31,6 +31,7 @@ cat > "$work/bin/orca" <<'ORCA'
 echo "orca $*" >> "$FX/calls"
 case "$1 $2" in
   "environment list") cat "$FX/envs.json" ;;
+  "repo list") echo '{"ok":true,"result":{"repos":[]}}' ;;
   "orchestration task-list")
     if [[ " $* " == *" --full "* ]]; then cat "$FX/tasks-full.json"; else cat "$FX/tasks.json"; fi ;;
   "orchestration worker-list")

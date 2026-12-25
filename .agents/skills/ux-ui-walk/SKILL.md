@@ -40,7 +40,12 @@ A `muggle` cannot open this file: everything it needs reaches it through the bri
 
 ## Blind brief (Elon)
 
-Start the muggle with `~/dotfiles/script/worker-startup.sh --run <run> --spec <brief file> --title '#<issue>|muggle' --agent claude --model <id> --worktree-path <scratch folder>`. The brief holds only:
+Start the muggle with `~/dotfiles/script/worker-startup.sh --run <run> --spec <brief file> --title '#<issue>|muggle' --agent claude --model <id> --worktree-path <scratch folder>`.
+
+- **One fixed scratch folder per host**, such as `~/muggle/walk-1`, for every walk. Never make a new one or run `orca repo add` per walk: Orca keeps each folder in its sidebar as a project. Before a walk, move earlier walks' subdirectories out of it, make one for this walk (`<YYYY-MM-DD>-<issue>`), and name it in the brief as the place for screenshots and the report. Muggles running side by side each get their own fixed folder (`walk-2`).
+- **Close it.** Once the report is validated, always run `bash ~/.claude/skills/orca-team/worker-pane-close.sh --release <dispatch_id>` (`--environment <host>` for a paired host). Hide any one-off muggle folder left inactive with `orca repo hide --repo <id>`; its files stay on disk.
+
+The brief holds only:
 
 - One persona card, picked by the changed surface, and which card it is.
 - The device or address, the build sha, and the test values to type.

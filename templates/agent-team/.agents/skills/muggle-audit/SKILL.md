@@ -31,7 +31,7 @@ Then `qa-sdet` stages the Audit: the build installed on a real iOS Simulator and
 
 ## Phase 3: Two blind muggles in parallel
 
-Start two `muggle` workers at once with `~/dotfiles/script/worker-startup.sh --run <run> --spec <brief file> --title '#<issue>|muggle' --agent <agent> --model <id> --worktree-path <scratch folder>`, each in its own scratch folder outside any repo.
+Start two `muggle` workers at once with `~/dotfiles/script/worker-startup.sh --run <run> --spec <brief file> --title '#<issue>|muggle' --agent <agent> --model <id> --worktree-path <scratch folder>`, each in its own fixed scratch folder outside any repo (`~/muggle/walk-1` and `walk-2` on that host). Reuse those two for every audit, with one subdirectory per audit named in the brief and earlier ones moved out first. Never run `orca repo add` for a new folder per audit.
 
 - **Two model families.** One runs on Claude Opus high and the other on another family (Antigravity `gemini-4-neon-high`), never a light model: queue when one is not free. The read hook holds only the Claude muggle (#1940), so the other one's blindness rests on its brief and its empty folder: give it nothing else.
 - **Blind brief.** Each gets the persona card, the jobs, the device, the sha and the test values. No code, PR, issue, diff, spec or expected answer, and neither sees the other's report. `sales-marketing` and `ux-uat` do not audit.
@@ -48,6 +48,8 @@ Each muggle reports, for every platform in scope:
 7. **Three changes** that would help most, ranked, each with the pain it removes.
 
 Done when both reports cover every item for every platform in scope. Send an incomplete report back to its muggle.
+
+Once a report is validated, always close its muggle with `bash ~/.claude/skills/orca-team/worker-pane-close.sh --release <dispatch_id>` (`--environment <host>` for a paired host), and hide any one-off inactive muggle folder with `orca repo hide --repo <id>`. Its files stay on disk.
 
 ## Phase 4: Synthesis and owner decision
 
