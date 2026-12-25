@@ -69,7 +69,7 @@ Host names, 1-minute load ceilings and roles live in the private fleet-watch con
 5. **Release-manager host:** runs only on a host named in the project's `docs/agents/deploy-facts.md`. An iOS TestFlight or App Store release starts only on a host listed in `ios_release_hosts` (the hosts that hold the signing certificate). A start forced onto another host is refused, and `--force-host` does not lift it (#2851, [Fleet host setup](fleet-host-setup.md)).
 6. **Database and heavy host:** runs the dev database and the `head-checks.sh` steps that need Postgres, via `script/remote-heavy.sh`; never runs interactive agent workers or Playwright. Playwright and regression runs go to fleet hosts against the dev database. `head-checks.sh` may also run on the least loaded host that has the repository and `~/dotfiles`.
 
-`script/check-fleet-host.sh` allows any non negative `displaysleep` and does not require `autorestart` on a macOS laptop (`pmset -g batt` shows an internal battery, or `FLEET_CHECK_IS_LAPTOP=1`). `sleep` 0 and `disksleep` 0 stay required on every Mac, and a desktop keeps `displaysleep` 0 and `autorestart` 1.
+`script/check-fleet-host.sh` allows any non negative `displaysleep` on a Mac with a built in display: a laptop (`pmset -g batt` shows an internal battery, or `FLEET_CHECK_IS_LAPTOP=1`) or an iMac (read from the model, or `FLEET_CHECK_HAS_BUILTIN_DISPLAY=1`). A headless desktop keeps `displaysleep` 0. Only a laptop skips `autorestart` 1. `sleep` 0 and `disksleep` 0 stay required on every Mac.
 
 `script/fleet-toolchain-check.sh` does not fail a missing `E2E_SHARD` for a host whose `host_caps` is 0 in `agent-state/fleet-config.json`. A host with a regression `runtime.conf` and a cap that is not 0 still fails that check.
 
