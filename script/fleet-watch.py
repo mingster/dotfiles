@@ -5783,6 +5783,7 @@ HUNG_CHILD_SKIP_RE = re.compile('|'.join((
     r'\bmcp\b|mcp-|\bcaffeinate\b|protocol\.ext\.allow=never',
     r'(?:^|[\s/;&|(])sleep\s|heavy-gate|\bxcodebuild\b|build-and-test\.sh|\bsimctl\b',
     r'\bgh (?:pr checks|run watch)\b|\borca orchestration (?:check|ask|wait)\b|\btail -[fF]\b',
+    r'\bpr-review\.sh\b',
     r'--watch\b|\btsc\b.*\s-w\b|\b(?:fswatch|watchman|chokidar|watchexec|inotifywait|entr|nodemon)\b',
     r'\b(?:npm|pnpm|yarn|bun)(?: run)? (?:dev|start|serve|watch|storybook|preview)\b',
     r'\b(?:next|vite|nuxt|astro|remix|expo|webpack|parcel|turbo|ng|storybook) (?:dev|start|serve|preview)\b',

@@ -1960,7 +1960,8 @@ class HungChild(unittest.TestCase):
                         'node node_modules/.bin/tsc --noEmit --watch', 'fswatch -o src', 'tail -f log.txt',
                         'sleep 900', 'gh pr checks 12 --watch', 'gh run watch 77', 'python3 heavy-gate.py gate -- t.sh',
                         'xcodebuild test -scheme App', 'npm exec prisma mcp', 'caffeinate -i -t 300',
-                        'docker compose up', 'python3 -m http.server 8000', 'orca orchestration check --wait'):
+                        'docker compose up', 'python3 -m http.server 8000', 'orca orchestration check --wait',
+                        'bash /home/dev/dotfiles/script/pr-review.sh 12 abc123'):
             self.assertTrue(fw.HUNG_CHILD_SKIP_RE.search(command), command)
         for command in ('npx create-thing demo', 'gh auth login', 'git commit', 'bun test', 'npm install',
                         'python3 manage.py migrate', 'ssh host-b uptime'):
