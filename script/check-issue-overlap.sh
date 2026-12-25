@@ -13,6 +13,7 @@
 # ~/.config/fleet-watch/config.json) names files every feature appends to, such as locale files. An overlap on one of
 # them is ignored and printed. A glob's * also matches across /, so **/translation.json does not match a root-level file.
 # Locale dictionaries (locales/*/translation.json, at any depth) are shared without any config (#2521).
+# The changelog.d/ directory entry (at any depth) is shared without config (#2982); exact fragment paths still collide.
 set -euo pipefail
 usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
@@ -42,9 +43,9 @@ allowed_files() { # reads a body on stdin
     | grep -E '/|\.[A-Za-z0-9]+$' | awk '!seen[$0]++' || true
 }
 
-# Shared append-only globs: locale dictionaries (#2521), plus the fleet-watch config (#2050). A missing or bad
-# config file adds none.
-shared=('locales/*/translation.json' '*/locales/*/translation.json')
+# Shared append-only globs: locale dictionaries (#2521), changelog.d/ directory entries (#2982), plus the
+# fleet-watch config (#2050). A missing or bad config file adds none.
+shared=('locales/*/translation.json' '*/locales/*/translation.json' 'changelog.d/' '*/changelog.d/')
 cfg=${FLEET_WATCH_CONFIG:-$HOME/.config/fleet-watch/config.json}
 if [ -f "$cfg" ]; then
   while IFS= read -r g; do [ -n "$g" ] && shared+=("$g"); done < <(jq -r '.overlap_shared_paths[]? // empty' "$cfg" 2>/dev/null || true)
