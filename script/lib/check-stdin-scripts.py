@@ -11,12 +11,14 @@ Python, JavaScript, TypeScript and shell script under bin/ and script/ that read
       of any other repo. Only a script that is always fed by a pipe or a hook belongs there.
 
 Each finding is one "F<TAB>detail" line, each file that could not be checked one "W<TAB>detail" line. Exit 1 when there
-is a finding, 0 when there is none (a W line alone is still 0), 2 on a usage error. This reads source text and runs nothing: a `while read` loop, and Python or JavaScript
-written inside a shell script, are not looked at.
+is a finding, 0 when there is none (a W line alone is still 0), 2 on a usage error or when a repo root is missing or
+unreadable (the other roots are still checked). This reads source text and runs nothing: a `while read` loop, and
+Python or JavaScript written inside a shell script, are not looked at.
 """
 from __future__ import annotations
 
 import ast
+import os
 import pathlib
 import re
 import sys
@@ -199,12 +201,19 @@ def main(argv):
     if not argv or argv[0].startswith("-"):
         print("Usage: check-stdin-scripts.py <repo root>...", file=sys.stderr)
         return 2
-    found = False
-    for root in argv:
-        for line in scan(pathlib.Path(root)):
+    found = broken = False
+    for root in map(pathlib.Path, argv):
+        try:
+            for folder in (root, *(root / top for top in ("bin", "script") if (root / top).exists())):
+                os.listdir(folder)  # rglob finds nothing in a missing or unreadable folder and says nothing
+        except OSError as exc:
+            print(f"W\t{root} was not checked ({type(exc).__name__})")
+            broken = True
+            continue
+        for line in scan(root):
             print(line)
             found |= line.startswith("F\t")
-    return 1 if found else 0
+    return 2 if broken else 1 if found else 0
 
 
 if __name__ == "__main__":

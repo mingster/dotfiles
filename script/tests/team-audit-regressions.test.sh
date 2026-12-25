@@ -562,11 +562,21 @@ else
 fi
 scan_p
 assert_match "no repo root is a usage error" "$out" "$code" 2 '^Usage: '
+Q="$tmp/next-repo"; mkdir -p "$Q/bin"; printf 'console.log(await Bun.stdin.text());\n' > "$Q/bin/bad-next.ts"
+scan_p "$tmp/no-such-repo"
+assert_match "a missing repo path fails instead of passing silently" "$out" "$code" 2 '^W.*/no-such-repo was not checked \(FileNotFoundError\)$'
+scan_p "$tmp/no-such-repo" "$Q"
+assert_match "the repo after a missing one is still checked" "$out" "$code" 2 '^F.bin/bad-next.ts in '
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir -p "$tmp/locked/bin"; chmod 000 "$tmp/locked/bin"
+  scan_p "$tmp/locked"
+  chmod 700 "$tmp/locked/bin"
+  assert_match "an unreadable repo folder fails" "$out" "$code" 2 '^W.*/locked was not checked \(PermissionError\)$'
+fi
 printf 'def broken(:\n' > "$P/script/ok-argv.py"
 scan_p "$P"
 assert_match "a script that cannot be parsed is a warning" "$out" "$code" 0 '^W.script/ok-argv.py in .* was not checked \(SyntaxError\)$'
 printf '\377\n' > "$P/script/stdin-filters.list"
-Q="$tmp/next-repo"; mkdir -p "$Q/bin"; printf 'console.log(await Bun.stdin.text());\n' > "$Q/bin/bad-next.ts"
 scan_p "$P" "$Q"
 assert_match "an unreadable allowlist is a warning" "$out" "$code" 1 '^W.script/stdin-filters.list in .* was not read'
 assert_match "the repo after an unreadable allowlist is still checked" "$out" "$code" 1 '^F.bin/bad-next.ts in '

@@ -327,7 +327,7 @@ The audit has a time budget of 480 seconds, because Orca stops the whole job at 
 
 ### Scripts that wait on stdin
 
-A worker that runs a script with a file path hangs when the script ignores the path and reads stdin. `python3 script/lib/check-stdin-scripts.py <repo root>...` reads the Python, JavaScript, TypeScript and shell scripts under `bin/` and `script/` of each repository you name. It exits 1 when it finds one and 0 when it finds none. `script/team-audit.sh` does not run it yet (#2999), so run it by hand until then. It reports each one that reads all of stdin, unless the script does one of these:
+A worker that runs a script with a file path hangs when the script ignores the path and reads stdin. `python3 script/lib/check-stdin-scripts.py <repo root>...` reads the Python, JavaScript, TypeScript and shell scripts under `bin/` and `script/` of each repository you name. It exits 1 when it finds one, 0 when it finds none, and 2 when a repository path is missing or cannot be read. `script/team-audit.sh` does not run it yet (#2999), so run it by hand until then. It reports each one that reads all of stdin, unless the script does one of these:
 
 * It opens a file named by a positional argument.
 * It exits non-zero with its usage when stdin is a terminal (`isTTY`, `isatty()` or `[ -t 0 ]`).
