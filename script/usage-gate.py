@@ -1380,7 +1380,7 @@ def remote_claude_result(remote, cap, ceiling, now, per_worker=None, auto=False,
             mismatch_hint = _check_org_mismatch(
                 payload.get("resets_at"), org_uuid, now, exclude_host=remote)
             if (not carried and not mismatch_hint and not payload.get("account_mismatch")
-                    and payload.get("verdict") == "allowed" and pct is not None
+                    and pct is not None
                     and (age_min is None or (isinstance(age_min, (int, float)) and 0 <= age_min * 60 <= MAX_AGE))):
                 observed = now - (float(age_min) * 60 if isinstance(age_min, (int, float)) else 0.0)
                 save_remote_claude_reading(remote, pct, payload.get("resets_at"), observed, org_uuid=org_uuid)

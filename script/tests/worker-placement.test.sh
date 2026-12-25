@@ -710,9 +710,10 @@ agy_state="$tmp/agy-unavailable.json"
 rm -f "$agy_state"
 AGY_UNAVAILABLE_STATE="$agy_state" FLEET_WATCH_CONFIG="$tmp/agy.json" python3 "$(dirname "$py")/agy-signin.py" mark hostb >/dev/null
 agy_pick() { # <agent>
-  AGY_UNAVAILABLE_STATE="$agy_state" FLEET_LOAD_SCRIPT="$tmp/load-agy.sh" FLEET_WATCH_CONFIG="$tmp/agy.json" \
+  USAGE_GATE_CLI="$tmp/gate-allow.py" AGY_UNAVAILABLE_STATE="$agy_state" FLEET_LOAD_SCRIPT="$tmp/load-agy.sh" FLEET_WATCH_CONFIG="$tmp/agy.json" \
     python3 "$py" pick --spec "$tmp/light-brief.md" --json --agent "$1"
 }
+printf 'import sys\nsys.exit(0)\n' >"$tmp/gate-allow.py"
 out=$(agy_pick antigravity 2>"$tmp/agy.err") || fail "antigravity must place on the signed in host: $out"
 [ "$(jq -r '.host' <<<"$out")" = hostc ] || fail "antigravity skips the marked host: $out"
 grep -Fq 'worker-placement: skip hostb (not signed in to agy)' "$tmp/agy.err" || fail "skip line missing: $(cat "$tmp/agy.err")"

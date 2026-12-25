@@ -711,94 +711,21 @@ def load_usage_gate():
     return module
 
 
-def _normalize_provider(agent: str | None) -> str | None:
-    if not agent or not isinstance(agent, str):
-        return None
-    raw = agent.strip().lower().split('/', 1)[0]
-    if raw == 'agy':
-        return 'antigravity'
-    return raw or None
+GATE_CHECK_TIMEOUT = 30
 
 
-def _spec_role(spec_path: Path | None) -> str | None:
-    if spec_path is None or not spec_path.is_file():
-        return None
+def claude_gate_verdict(environment: str | None) -> str | None:
+    """allowed, blocked or unknown from the same usage gate check the start runs; None, with a warning, when it broke."""
+    cli = os.environ.get('USAGE_GATE_CLI') or str(Path(__file__).resolve().parent / 'usage-gate.py')
+    cmd = [sys.executable, cli, 'check', '--provider', 'claude'] + (['--host', environment] if environment else [])
     try:
-        match = ROLE_STAMP.search(spec_path.read_text(encoding='utf-8', errors='replace'))
-    except OSError:
-        return None
-    return match.group(1) if match else None
-
-
-def _fresh_claude_reading(ug, host: str, local_host: str | None, now: float) -> dict | None:
-    """Freshest cached Claude weekly reading on disk for host, or None when missing, stale, or expired."""
-    paths: list[str] = []
-    local_name = local_host or ug.this_host()
-    if local_name and host.lower() == local_name.lower():
-        paths.append(os.path.join(ug.STATE, 'claude-rate-limits.json'))
-    host_path = ug.remote_claude_path(host)
-    if host_path:
-        paths.append(host_path)
-    readings = []
-    for path in paths:
-        reading = ug.fresh(ug.claude_reading(path=path), now)
-        if reading is not None:
-            readings.append(reading)
-    if not readings:
-        return None
-    return max(readings, key=lambda r: ug.epoch(r.get('observed_at')) or -math.inf)
-
-
-def provider_headroom(
-    host: str,
-    agent: str | None,
-    local_host: str | None = None,
-    ug=None,
-    now: float | None = None,
-    role: str | None = None,
-) -> float | None:
-    """Cached per-host usage-gate headroom (ceiling - weekly_used) for agent, or None when unknown or stale.
-
-    Reads only local state files under USAGE_GATE_STATE (~/.claude/state/usage-gate); never invokes SSH or network.
-    Returns <= 0.0 when the host's fresh reading is at or over the provider ceiling (#2981).
-    """
-    provider = _normalize_provider(agent)
-    if provider != 'claude':
-        return None
-    try:
-        gate = ug if ug is not None else load_usage_gate()
-        ts = time.time() if now is None else now
-        reading = _fresh_claude_reading(gate, host, local_host, ts)
-        if reading is None:
-            return None
-        ceiling = float(gate.ceiling_for(provider, role))
-        return max(ceiling - float(reading['pct']), 0.0)
-    except Exception:
-        return None
-
-
-def usage_gate_blocked_hosts(
-    hosts: list[str],
-    agent: str | None,
-    local_host: str | None,
-    now: float,
-    role: str | None = None,
-) -> set[str]:
-    """Hosts whose fresh cached usage-gate reading for agent has headroom <= 0 (#2981)."""
-    provider = _normalize_provider(agent)
-    if provider != 'claude' or not hosts:
-        return set()
-    try:
-        gate = load_usage_gate()
-    except Exception as exc:
-        print('worker-placement: usage-gate headroom unavailable (%s); placing without it' % exc, file=sys.stderr)
-        return set()
-    blocked: set[str] = set()
-    for host in hosts:
-        room = provider_headroom(host, provider, local_host, ug=gate, now=now, role=role)
-        if room is not None and room <= 0.0:
-            blocked.add(host)
-    return blocked
+        code = subprocess.run(cmd, stdout=subprocess.DEVNULL, timeout=GATE_CHECK_TIMEOUT).returncode
+    except subprocess.TimeoutExpired:
+        return 'unknown'
+    verdict = {0: 'allowed', 3: 'blocked', 4: 'unknown'}.get(code)
+    if verdict is None:
+        print('worker-placement: warning: usage gate check failed (exit %s); placing by load only' % code, file=sys.stderr)
+    return verdict
 
 
 def load_agy_signin():
@@ -1105,8 +1032,8 @@ def pick_host(
     tier: str | None = None,
 ) -> dict:
     """Pick a host. With record, hold a lock and remember the start for the recent window.
-    With agent, a host that agent cannot start on (antigravity signed out, outside grok_hosts, or zero cached
-    usage-gate headroom when another eligible host has headroom) is skipped (#1966, #2374, #2981)."""
+    With agent, a host that agent cannot start on (antigravity signed out, outside grok_hosts, or failing the
+    claude usage gate when another candidate passes) is skipped (#1966, #2374, #2981)."""
     if not record:
         return _pick_host(config, spec_path, repo_selector, [], agent, repo_path=repo_path, tier=tier)
     path = recent_file_path(config)
@@ -1314,20 +1241,18 @@ def _pick_host(
         reason = 'heavy start held (light-only hosts: %s)' % ', '.join(held_light)
         print('worker-placement: ' + reason, file=sys.stderr)
         return {'ok': False, 'reason': reason, 'refusals': refusals}
-    if candidates:
-        provider = _normalize_provider(agent)
-        blocked_quota = usage_gate_blocked_hosts(
-            [c[4] for c in candidates], provider, local_host, now, _spec_role(spec_path),
-        )
-        if blocked_quota and len(blocked_quota) < len(candidates):
-            for name in sorted(blocked_quota):
-                print('worker-placement: skip %s (%s usage-gate blocked: headroom=0)' % (name, provider),
-                      file=sys.stderr)
-                refusals[name] = 'usage_gate_blocked(%s)' % provider
-            candidates = [c for c in candidates if c[4] not in blocked_quota]
-        elif blocked_quota:
-            print('worker-placement: all eligible hosts have zero %s usage-gate headroom; falling back to load order'
-                  % provider, file=sys.stderr)
+    if (agent or '').lower().split('/', 1)[0] == 'claude' and len(candidates) > 1:
+        for candidate in sorted(candidates):
+            name = candidate[4]
+            verdict = claude_gate_verdict(None if name == local_host else name)
+            if verdict is None:
+                break
+            if verdict == 'allowed':
+                candidates = [candidate]
+                break
+            print('worker-placement: skip %s (claude usage gate: %s)' % (name, verdict), file=sys.stderr)
+        else:
+            print('worker-placement: no eligible host passes the claude usage gate; placing by load', file=sys.stderr)
     if weight_heavy and any(c[9] >= BIG_HOST_CORES for c in candidates):
         # #2671: a heavy job leaves small hosts to light work while a big host has room.
         candidates = [c for c in candidates if not c[0]]
@@ -1677,7 +1602,7 @@ def main() -> int:
     pick.add_argument('--record', action='store_true', help='Remember this start so the next pick counts it')
     pick.add_argument(
         '--agent', default=None,
-        help='Skip hosts this agent cannot start on (antigravity signed out, grok_hosts, or zero usage-gate headroom)',
+        help='Skip hosts this agent cannot start on (antigravity signed out, grok_hosts, or claude usage gate)',
     )
     pick.add_argument('--tier', default=None, help='Builder tier; strong makes a builder job heavy weight (#2671)')
     pick.set_defaults(func=cmd_pick)

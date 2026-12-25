@@ -4717,6 +4717,42 @@ class MismatchNotCached(unittest.TestCase):
         cache_path = os.path.join(self.tmp, "hosts", "test-host2", "claude-rate-limits.json")
         self.assertTrue(os.path.exists(cache_path))
 
+    def test_blocked_payload_written_to_cache(self):
+        payload = {"verdict": "blocked", "reason": "weekly ceiling", "weekly_used": 100.0,
+                   "resets_at": FUT, "org_uuid": "org-x", "reading_age_min": 0.5}
+        with mock.patch.object(ug, "fetch_remote_claude", return_value=(payload, None)):
+            result = ug.remote_claude_result("host-a", 100, 99, NOW, per_worker=1, auto=False)
+        self.assertEqual(result["verdict"], "blocked")
+        cache_path = os.path.join(self.tmp, "hosts", "host-a", "claude-rate-limits.json")
+        self.assertTrue(os.path.isfile(cache_path))
+        with open(cache_path) as f:
+            cached = json.load(f)
+        self.assertEqual(cached["seven_day"]["used_percentage"], 100.0)
+
+    def test_blocked_carried_mismatched_missing_pct_and_stale_not_cached(self):
+        self._write_peer("peer-a", FUT + 10 * 3600)
+        cases = [
+            ("carried", {"verdict": "blocked", "carried": True, "weekly_used": 100.0,
+                         "resets_at": FUT, "org_uuid": "org-y", "reading_age_min": 0.5}),
+            ("peer_mismatch", {"verdict": "blocked", "weekly_used": 100.0,
+                               "resets_at": FUT, "org_uuid": "org-x", "reading_age_min": 0.5}),
+            ("flagged_mismatch", {"verdict": "blocked", "account_mismatch": True, "weekly_used": 100.0,
+                                  "resets_at": FUT, "org_uuid": "org-y", "reading_age_min": 0.5}),
+            ("missing_pct", {"verdict": "blocked", "resets_at": FUT,
+                             "org_uuid": "org-y", "reading_age_min": 0.5}),
+            ("stale_age", {"verdict": "blocked", "weekly_used": 100.0, "resets_at": FUT,
+                           "org_uuid": "org-y", "reading_age_min": 16}),
+            ("negative_age", {"verdict": "blocked", "weekly_used": 100.0, "resets_at": FUT,
+                              "org_uuid": "org-y", "reading_age_min": -1}),
+        ]
+        for label, payload in cases:
+            with self.subTest(case=label):
+                host = f"blocked-{label}"
+                with mock.patch.object(ug, "fetch_remote_claude", return_value=(payload, None)):
+                    ug.remote_claude_result(host, 100, 99, NOW, per_worker=1, auto=False)
+                cache_path = os.path.join(self.tmp, "hosts", host, "claude-rate-limits.json")
+                self.assertFalse(os.path.exists(cache_path), label)
+
 
 class PublishMismatchGuard(unittest.TestCase):
     """publish() must call _check_org_mismatch() to block split-brain writes (#2843)."""
