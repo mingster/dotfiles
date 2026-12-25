@@ -1,0 +1,1 @@
+board-clean: `--fleet` now works on every host at the same time, one card at a time per host, so a slow or unreachable host no longer uses up the round for the others. The keep guards are unchanged (#2970).

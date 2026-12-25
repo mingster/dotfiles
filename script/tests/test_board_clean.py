@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 import unittest.mock
@@ -647,6 +648,201 @@ class RoundBudget(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn(clean.BUDGET_LINE, out.getvalue())
         self.assertIn("dry-run: clean=0 keep=0", out.getvalue())
+
+
+class FleetRound(unittest.TestCase):
+    """main --fleet with a fake Orca. Hosts wait on events, never on sleeps, so a serial round fails by timeout."""
+    WAIT_S = 10
+
+    def setUp(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.state = pathlib.Path(holder.name)
+        env = {"BOARD_DONE_STAMP": str(self.state / "stamps.json"), "BOARD_CLEAN_NOW_MS": str(NOW)}
+        self.start(unittest.mock.patch.dict(os.environ, env))
+        for name in ("BOARD_CLEAN_BUDGET_S", "BOARD_CLEAN_FACTS", "BOARD_CLEAN_DONE_MS"):
+            os.environ.pop(name, None)
+        self.trees, self.workers, self.facts = {}, {}, {}
+        self.calls = []
+        self.start(unittest.mock.patch.object(clean, "call", self.fake_call))
+        self.start(unittest.mock.patch.object(clean, "facts_for", self.fake_facts))
+        self.start(unittest.mock.patch.object(clean.board(), "worktrees_for", self.fake_trees))
+        self.start(unittest.mock.patch.object(
+            clean.board(), "environment_ids", lambda: ([host for host in self.trees if host != "local"], "")))
+        self.on_list = self.on_probe = lambda host, path="": None
+
+    def start(self, patcher):
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def host(self, name, *cards, workers=()):
+        self.trees[name], self.workers[name] = list(cards), list(workers)
+
+    def fake_trees(self, environment):
+        host = environment or "local"
+        self.on_list(host)
+        return (None, "timed out") if self.trees[host] == [None] else (self.trees[host], "")
+
+    def fake_facts(self, path, host, _table):
+        self.on_probe(host, path)
+        return self.facts.get(path, facts())
+
+    def fake_call(self, environment, *args):
+        host = environment or "local"
+        self.calls.append((host, args))
+        if args[:2] == ("orchestration", "worker-list"):
+            if self.workers[host] == [None]:
+                return None, "unreadable"
+            return {"result": {"scope": {"source": "all"}, "workers": self.workers[host]}}, ""
+        if args[:2] == ("terminal", "list"):
+            return {"result": {"terminals": []}}, ""
+        return {"result": {}}, ""
+
+    def removed(self):
+        return sorted((host, args[3][len("path:"):]) for host, args in self.calls if args[:2] == ("worktree", "rm"))
+
+    def run_main(self, mode="--apply"):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(clean.main(["--fleet", mode]), 0)
+        return out.getvalue()
+
+    def reached(self, event):
+        self.assertTrue(event.wait(self.WAIT_S), "the other host never got there")
+
+    def test_hosts_are_cleaned_at_the_same_time(self):
+        self.host("local")
+        self.host("host-a", tree(path="/a/1"))
+        self.host("host-b", tree(path="/b/1"))
+        both = threading.Barrier(2)
+        self.on_probe = lambda host, path: both.wait(self.WAIT_S)
+        self.assertIn("applied: clean=2 keep=0 skipped_hosts=0", self.run_main())
+        self.assertEqual(self.removed(), [("host-a", "/a/1"), ("host-b", "/b/1")])
+
+    def test_one_host_cleans_one_card_at_a_time(self):
+        # host-a also lists cards whose dispatch record names host-b, by a known id and by an unknown name.
+        elsewhere = [dict(released("/a/on-b"), host="host-b"), dict(released("/a/on-alias"), host="alias")]
+        self.host("local")
+        self.host("host-a", tree(path="/a/on-b"), tree(path="/a/on-alias"),
+                  *(tree(path="/a/%s" % n) for n in range(4)), workers=elsewhere)
+        self.host("host-b", *(tree(path="/b/%s" % n) for n in range(4)))
+        busy, most, lock = {}, {}, threading.Lock()
+        real = clean.consider
+
+        def counted(card, listed, grouped, *rest):
+            host = "host-b" if card["path"].startswith("/b/") or "on-" in card["path"] else "host-a"
+            with lock:
+                busy[host] = busy.get(host, 0) + 1
+                most[host] = max(most.get(host, 0), busy[host])
+            time.sleep(0.02)
+            try:
+                return real(card, listed, grouped, *rest)
+            finally:
+                with lock:
+                    busy[host] -= 1
+
+        with unittest.mock.patch.object(clean, "consider", counted):
+            self.assertIn("clean=10 keep=0", self.run_main())
+        self.assertEqual(most, {"host-a": 1, "host-b": 1})
+        self.assertIn(("host-b", "/a/on-b"), self.removed())
+
+    def test_a_host_that_never_answers_does_not_hold_up_the_others(self):
+        self.host("local")
+        self.host("host-down", None)
+        self.host("host-b", tree(path="/b/1"), tree(path="/b/2"))
+        finished = threading.Event()
+        real = clean.act_clean
+
+        def cleaned(path, *rest):
+            result = real(path, *rest)
+            if path == "/b/2":
+                finished.set()
+            return result
+
+        self.on_list = lambda host: self.reached(finished) if host == "host-down" else None
+        with unittest.mock.patch.object(clean, "act_clean", cleaned):
+            out = self.run_main()
+        self.assertIn("board-clean: skip host-down (unreachable), retry next round\n", out)
+        self.assertIn("applied: clean=2 keep=0 skipped_hosts=1", out)
+        self.assertEqual({host for host, _path in self.removed()}, {"host-b"})
+
+    def test_a_card_that_runs_on_an_unreachable_host_stays(self):
+        self.host("local")
+        self.host("host-a", tree(path="/a/1"), workers=[dict(released("/a/1"), host="host-down")])
+        self.host("host-down", None)
+        listed = threading.Event()
+        self.on_list = lambda host: self.reached(listed) if host == "host-down" else None
+        real = clean.workers_for_host
+
+        def workers(environment):
+            found = real(environment)
+            if environment == "host-a":
+                listed.set()
+            return found
+
+        with unittest.mock.patch.object(clean, "workers_for_host", workers):
+            out = self.run_main()
+        self.assertIn("keep /a/1 (host unreachable, retry next round) environment=host-down", out)
+        self.assertEqual(self.removed(), [])
+
+    def test_every_guard_still_holds_with_hosts_in_parallel(self):
+        self.host("local")
+        self.host("host-a", tree(path="/a/dirty"), tree(path="/a/unpushed"), tree(path="/a/ok"))
+        self.host("host-b", tree(path="/b/busy"), tree(path="/b/young", lastActivityAt=NOW - 60_000),
+                  workers=[working("/b/busy")])
+        self.host("host-c", tree(path="/c/1"), workers=[None])
+        self.facts = {"/a/dirty": facts(dirty=True), "/a/unpushed": facts(unpushed=True, pr="none")}
+        out = self.run_main()
+        for line in ("/a/dirty (unsaved changes)", "/a/unpushed (commits not on any remote)",
+                     "/b/busy (unreleased worker)", "/b/young (Done for less than 30 minutes)",
+                     "/c/1 (worker list unavailable)"):
+            self.assertIn("keep " + line, out)
+        self.assertEqual(self.removed(), [("host-a", "/a/ok")])
+
+    def test_a_dry_run_removes_nothing(self):
+        self.host("local", tree(path="/l/1"))
+        self.host("host-a", tree(path="/a/1"))
+        self.assertIn("dry-run: clean=2 keep=0", self.run_main("--dry-run"))
+        self.assertEqual(self.removed(), [])
+        self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_every_host_records_its_stamps_and_visits(self):
+        paths = {host: ["/%s/%s" % (host, n) for n in range(8)] for host in ("host-a", "host-b", "host-c")}
+        self.host("local")
+        for host, cards in paths.items():
+            self.host(host, *(tree(path=path) for path in cards))
+        self.run_main()
+        keys = {"%s\t%s" % (host, path) for host, cards in paths.items() for path in cards}
+        for name in ("stamps.json", "board-clean-seen.json"):
+            self.assertEqual(set(json.loads((self.state / name).read_text())), keys, name)
+
+    def test_a_host_starts_with_its_longest_unvisited_card_and_forgets_only_its_own_gone_cards(self):
+        seen = {"host-a\t/a/1": 9, "host-a\t/a/2": 5, "host-a\t/a/gone": 1, "host-down\t/d/1": 3}
+        (self.state / "board-clean-seen.json").write_text(json.dumps(seen))
+        self.host("local")
+        self.host("host-a", tree(path="/a/1"), tree(path="/a/2"), tree(path="/a/new"))
+        self.host("host-down", None)
+        order = []
+        self.on_probe = lambda host, path: order.append(path)
+        self.run_main()
+        self.assertEqual(order, ["/a/new", "/a/2", "/a/1"])
+        left = json.loads((self.state / "board-clean-seen.json").read_text())
+        self.assertEqual(set(left), {"host-a\t/a/1", "host-a\t/a/2", "host-a\t/a/new", "host-down\t/d/1"})
+
+    def test_a_host_cut_by_the_budget_keeps_the_counts_of_the_others(self):
+        self.host("local")
+        self.host("host-a", tree(path="/a/1"))
+        self.host("host-b", tree(path="/b/1"))
+
+        def probe(host, _path):
+            if host == "host-a":
+                raise clean.OutOfTime()
+
+        self.on_probe = probe
+        out = self.run_main()
+        self.assertEqual(out.count(clean.BUDGET_LINE), 1)
+        self.assertIn("applied: clean=1 keep=0", out)
+        self.assertEqual(self.removed(), [("host-b", "/b/1")])
 
 
 if __name__ == "__main__":
