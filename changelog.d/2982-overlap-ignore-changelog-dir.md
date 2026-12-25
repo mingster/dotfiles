@@ -1,0 +1,1 @@
+- `check-issue-overlap.sh`: ignore directory level overlaps on `changelog.d/` (at any depth) against distinct fragment filenames or another `changelog.d/` entry, while still refusing exact duplicate fragment filenames and all other directory overlaps (#2982).
