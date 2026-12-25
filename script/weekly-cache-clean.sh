@@ -473,11 +473,7 @@ clean_library_caches() {
 clean_node_modules_store() {
   local rc=0 mode=--apply
   [ "$dry" = 0 ] || mode=--dry-run
-  if [ "$low_disk" = 1 ]; then # #2835: retired copies pile up in hours, so a low disk keeps them 60 minutes
-    NODE_MODULES_STORE_RETIRED_MINUTES=${NODE_MODULES_STORE_LOW_DISK_RETIRED_MINUTES:-60} nm_store_prune "$mode" || rc=$?
-  else
-    nm_store_prune "$mode" || rc=$?
-  fi
+  nm_store_prune "$mode" || rc=$?
   case "$rc" in
     0) ;;
     2) skipped="${skipped:+$skipped, }node-modules-store skipped" ;;

@@ -255,7 +255,7 @@ mkdir "$tmp/nolock"; echo '{}' > "$tmp/nolock/package.json"
 nm_store_link "$tmp/nolock" 2>/dev/null && [ ! -e "$tmp/nolock/node_modules" ] && ok || bad "no lockfile links nothing"
 
 # #2386: nm_store_prune. HOME is a temp folder, so the real store is out of reach.
-unset NODE_MODULES_STORE_RETIRED_MINUTES NM_STORE_LSOF
+unset NODE_MODULES_STORE_RETIRED_MINUTES NM_STORE_LSOF WRAP_UP_WORKSPACES_ROOT WRAP_UP_PROJECTS_ROOT WRAP_UP_ORCA_RH_ROOT
 ago() { # <minutes> <path>...: set the mtime that many minutes back (BSD date, else GNU date)
   local at=$(($(date +%s) - $1 * 60)) stamp
   stamp=$(date -r "$at" +%Y%m%d%H%M.%S 2>/dev/null) || stamp=$(date -d "@$at" +%Y%m%d%H%M.%S)
@@ -279,12 +279,12 @@ fixture() {
   ago 100 "$p/$k1"; ago 200 "$p/$k2"; ago 300 "$p/$k3"; ago 400 "$p/$k4"; ago 500 "$p/$k5" "$p/notakey"
   ago 90 "$p/.tmp-$k6.old" "$p/.tmp-$k6.old.log" "$p/.tmp-$k5.busy" "$p/.tmp-$k5.busy.log" "$p/.tmp-$k6.ro" \
     "$p/.lock-$k5" "$p/.lock-dead" "$p/.lock-nopid" "$p/.lock-alive"
-  ago $((25 * 60)) "$ps/retired/old"; ago $((23 * 60)) "$ps/retired/recent"
+  ago 16 "$ps/retired/old"; ago 13 "$ps/retired/recent"
 }
 prune() { rc=0; ( HOME=${PH:-$ph} NODE_MODULES_STORE=${PS:-$ps}; nm_store_prune "$@" ) > "$tmp/prune.out" 2>&1 || rc=$?; }
 snapshot() { find "$ph" -exec ls -ld {} + | nm_store_sum; }
-gone="$p/$k3 $p/$k4 $p/.tmp-$k6.old $p/.tmp-$k6.old.log $p/.tmp-$k6.ro $p/.lock-dead $p/.lock-nopid $ps/retired/old"
-stay="$p/$k1 $p/$k2 $p/$k5 $p/notakey $p/.tmp-$k6.new $p/.tmp-$k6.new.log $p/.tmp-$k5.busy $p/.tmp-$k5.busy.log
+gone="$p/$k2 $p/$k3 $p/$k4 $p/.tmp-$k6.old $p/.tmp-$k6.old.log $p/.tmp-$k6.ro $p/.lock-dead $p/.lock-nopid $ps/retired/old"
+stay="$p/$k1 $p/$k5 $p/notakey $p/.tmp-$k6.new $p/.tmp-$k6.new.log $p/.tmp-$k5.busy $p/.tmp-$k5.busy.log
   $p/.lock-$k5 $p/.lock-fresh $p/.lock-alive $ps/retired/recent"
 
 fixture; before=$(snapshot)
@@ -301,10 +301,10 @@ for f in $stay; do [ -e "$f" ] && ok || bad "prune keeps $f"; done
 [ -z "$(find "$p" -maxdepth 1 -name '.tmp-*.prune*')" ] && ok || bad "prune leaves no renamed key behind"
 kill "$live"; wait "$live" 2>/dev/null
 prune --apply
-[ ! -e "$p/$k5" ] && [ ! -e "$p/.lock-$k5" ] && [ ! -e "$p/.tmp-$k5.busy" ] && [ -d "$p/$k1" ] && [ -d "$p/$k2" ] && ok \
+[ ! -e "$p/$k5" ] && [ ! -e "$p/.lock-$k5" ] && [ ! -e "$p/.tmp-$k5.busy" ] && [ -d "$p/$k1" ] && ok \
   || bad "once the builder dies its old lock, temp folder and old key go"
 
-# A project with no more than two keys, empty folders and a missing store are fine.
+# A project whose keys are all under 15 minutes old (a checkout may be cloning one right now), empty folders and a missing store are fine.
 chmod -R u+w "$ph"; rm -rf "$ph"; mkdir -p "$ps/empty" "$ps/retired" "$ps/two/$k1" "$ps/two/$k2"
 prune --apply
 [ "$rc" = 0 ] && [ ! -s "$tmp/prune.out" ] && [ -d "$ps/two/$k1" ] && [ -d "$ps/two/$k2" ] && ok || bad "nothing to prune is quiet ($rc)"
@@ -344,14 +344,15 @@ retired_fixture() {
   ago 120 "$r/two-hours"; ago 30 "$r/half-hour"
 }
 retired_fixture; prune --apply
-[ "$rc" = 0 ] && [ -d "$r/two-hours" ] && [ -d "$r/half-hour" ] && ok || bad "the default keeps entries under 24 hours ($rc)"
+[ "$rc" = 0 ] && [ ! -e "$r/two-hours" ] && [ ! -e "$r/half-hour" ] && ok || bad "the default removes entries over 15 minutes ($rc)"
+retired_fixture
 NODE_MODULES_STORE_RETIRED_MINUTES=60 prune --dry-run
 grep -qF "would remove $r/two-hours (" "$tmp/prune.out" && ! grep -qF "$r/half-hour" "$tmp/prune.out" \
   && [ -d "$r/two-hours" ] && ok || bad "a 60 minute dry run reports the old entry only and removes nothing"
 NODE_MODULES_STORE_RETIRED_MINUTES=60 prune --apply
 [ "$rc" = 0 ] && [ ! -e "$r/two-hours" ] && [ -d "$r/half-hour" ] && ok || bad "60 minutes removes 2 hours and keeps 30 minutes ($rc)"
-retired_fixture; NODE_MODULES_STORE_RETIRED_MINUTES=soon prune --apply
-[ -d "$r/two-hours" ] && ok || bad "a value that is not a number falls back to 24 hours"
+retired_fixture; ago 10 "$r/half-hour"; NODE_MODULES_STORE_RETIRED_MINUTES=soon prune --apply
+[ ! -e "$r/two-hours" ] && [ -d "$r/half-hour" ] && ok || bad "a value that is not a number falls back to 15 minutes"
 
 # The fake lsof lists one open path (FAKE_OPEN), by its resolved name as the real one does.
 cat > "$tmp/bin/fake-lsof" <<'STUB'
@@ -385,6 +386,36 @@ if command -v lsof >/dev/null 2>&1; then
   [ -d "$r/two-hours" ] && ok || bad "a real process working in an entry keeps it"
   kill "$held"; wait "$held" 2>/dev/null
 fi
+
+# #2972: a key a checkout references stays, however old: by the stamp of its clone, by a legacy link, or by its lockfile alone.
+refs_fixture() {
+  chmod -R u+w "$ph" 2>/dev/null; rm -rf "$ph"
+  local ws="$ph/orca/workspaces/app" main="$ph/projects/app" out="$ph/elsewhere/tree"
+  mkdir -p "$ws/feature/web/node_modules" "$ws/legacy" "$main" "$ph/orca-rh/run" "$ph/elsewhere"
+  echo "app-web/$k2" > "$ws/feature/web/node_modules/.node-modules-store-key"
+  ln -s "$ps/app/$k3/node_modules" "$ws/legacy/node_modules"
+  echo lock-main > "$main/bun.lock"; lk=$(nm_store_key "$main")
+  g "$main" init -q; g "$main" add bun.lock; g "$main" commit -qm base
+  g "$main" worktree add -q --detach "$out"; echo lock-out > "$out/bun.lock"; ok_out=$(nm_store_key "$out")
+  for k in $k1 $k2 $k3 $k4 "$lk" "$ok_out"; do mkdir -p "$ps/app/$k/node_modules/pkg"; echo x > "$ps/app/$k/node_modules/pkg/f"; done
+  chmod -R a-w "$ps/app/$k4/node_modules"
+  ago 100 "$ps/app/$k1"; ago 5000 "$ps/app/$k2"; ago 5000 "$ps/app/$k3"; ago 200 "$ps/app/$k4"; ago 5000 "$ps/app/$lk"; ago 5000 "$ps/app/$ok_out"
+}
+refs_fixture; prune --apply
+[ "$rc" = 0 ] && [ ! -e "$ps/app/$k4" ] && ok || { bad "an unreferenced key that is not the newest goes ($rc)"; cat "$tmp/prune.out"; }
+for k in "$k1 newest" "$k2 clone-stamp" "$k3 legacy-link" "$lk main-checkout-lockfile" "$ok_out worktree-elsewhere-lockfile"; do
+  [ -d "$ps/app/${k%% *}/node_modules/pkg" ] && ok || bad "prune keeps the key: ${k#* }"
+done
+refs_fixture; chmod 000 "$ph/projects"; prune --apply; chmod 755 "$ph/projects"
+if [ "$(id -u)" != 0 ]; then
+  [ "$rc" = 2 ] && [ -d "$ps/app/$k4" ] && grep -qF 'cannot list checkouts' "$tmp/prune.out" && ok || bad "an unreadable checkout root keeps every key ($rc)"
+fi
+refs_fixture; real=$(cd -P "$ps" && pwd -P)
+FAKE_OPEN="$real/app/$k4/node_modules/pkg/f" NM_STORE_LSOF="$tmp/bin/fake-lsof" prune --apply
+[ "$rc" = 0 ] && [ -d "$ps/app/$k4" ] && grep -qF "keep $ps/app/$k4 (in use)" "$tmp/prune.out" && ok || bad "a key a process holds open stays ($rc)"
+FAKE_LSOF_RC=1 NM_STORE_LSOF="$tmp/bin/fake-lsof" prune --apply
+[ "$rc" = 2 ] && [ -d "$ps/app/$k4" ] && ok || bad "a failed lsof keeps the key ($rc)"
+chmod -R u+w "$ph"
 
 echo "node-modules-store: $pass passed, $fail failed"
 [ "$fail" = 0 ]
