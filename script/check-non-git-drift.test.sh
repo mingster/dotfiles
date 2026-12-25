@@ -5,6 +5,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 script="$here/check-non-git-drift.sh"
 example="$here/non-git-manifest.example.json"
+# shellcheck source=tests/lib/asdf-pin.sh
+. "$here/tests/lib/asdf-pin.sh"
 
 pass=0
 fail=0

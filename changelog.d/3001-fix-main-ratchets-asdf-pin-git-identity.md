@@ -1,0 +1,1 @@
+Checks that failed on main again pass on full-suite PRs: `team.md` and `elon-dispatch.md` are back under the guide size limit and `worker-startup.sh` under its line limit with no rule or behavior change, four tests pin asdf before they change `HOME`, and `pr-review-opt.test.sh` no longer exports a git identity or fails its Grok pick on a busy Mac (#3001).
