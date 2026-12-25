@@ -1,0 +1,1 @@
+* Synced the vendored pstack template skills to upstream `3f7f415a`. `statechart` can now draw Lean 4 proofs, the `poteto-mode` eval playbook has stricter controls, and three upstream skills are new: `no-prose`, `reframe` and `run-smoke-tests` (#3027).

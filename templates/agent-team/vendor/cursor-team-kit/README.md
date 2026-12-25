@@ -21,6 +21,7 @@ Internal-style workflows for CI, code review, shipping, and test reliability. Th
 | `control-cli` | Build or adapt a local harness to drive and profile interactive CLIs or TUIs |
 | `control-ui` | Build or adapt a local browser/CDP harness for web or Electron UIs |
 | `make-pr-easy-to-review` | Clean noisy PR history, improve descriptions, and add reviewer guidance |
+| `run-smoke-tests` | Run Playwright smoke tests and triage failures |
 | `fix-ci` | Find failing CI jobs, inspect logs, and apply focused fixes |
 | `new-branch-and-pr` | Create a fresh branch, complete work, and open a pull request |
 | `get-pr-comments` | Fetch and summarize review comments from the active pull request |
