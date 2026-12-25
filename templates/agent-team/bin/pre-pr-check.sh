@@ -3,6 +3,8 @@
 # Includes uncommitted (staged/unstaged) and untracked changes. Exits non-zero on first failure.
 # Copy to bin/pre-pr-check.sh in your project and implement the hook functions below.
 # Usage: pre-pr-check.sh [--base <ref>] [--pr-body <file>]
+# Run it with --pr-body before `gh pr create`: the body must pass the shared gate (check-pr-body.sh in
+# ${DOTFILES:-~/dotfiles}/script, which runs pr-body-gate.py) and this repo's bin/check-pr-body.sh when it has one.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,6 +20,7 @@ while [[ $# -gt 0 ]]; do
 			BASE="$2"; shift 2 ;;
 		--pr-body)
 			[[ $# -ge 2 ]] || { echo "pre-pr-check: --pr-body requires a value" >&2; exit 1; }
+			[[ -f "$2" ]] || { echo "pre-pr-check: no PR body file at '$2'" >&2; exit 1; }
 			PR_BODY="$2"; shift 2 ;;
 		*) echo "Unknown option: $1" >&2; exit 1 ;;
 	esac
@@ -164,15 +167,22 @@ fi
 
 [[ "${PASS}" == true ]] || { echo; echo "pre-pr-check FAILED (extra checks)"; exit 1; }
 
-# -- 4. PR body rules (optional)
+# -- 4. PR body rules: the shared gate, then the repo's own check. Both run, so one pass shows every problem.
 if [[ -n "${PR_BODY}" ]]; then
-	echo "==> check-pr-body..."
+	echo "==> shared PR body gate..."
+	shared_gate="${DOTFILES:-${HOME}/dotfiles}/script/check-pr-body.sh"
+	if [[ ! -f "${shared_gate}" ]]; then
+		echo "FAIL: shared PR body gate not found at ${shared_gate}" >&2; PASS=false
+	elif ! bash "${shared_gate}" --repo-dir "${REPO_ROOT}" "${PR_BODY}" 2>&1; then
+		echo "FAIL: shared PR body gate" >&2; PASS=false
+	fi
+	echo "==> bin/check-pr-body.sh..."
 	if [[ -f "${REPO_ROOT}/bin/check-pr-body.sh" ]]; then
 		if ! bash "${REPO_ROOT}/bin/check-pr-body.sh" "${PR_BODY}" 2>&1; then
 			echo "FAIL: check-pr-body" >&2; PASS=false
 		fi
 	else
-		echo "pre-pr-check: bin/check-pr-body.sh not found, skipping pr-body check" >&2
+		echo "pre-pr-check: this repo has no bin/check-pr-body.sh, only the shared gate applies"
 	fi
 fi
 
@@ -180,3 +190,6 @@ fi
 
 echo
 echo "pre-pr-check PASSED on ${#CHANGED[@]} changed file(s) vs ${BASE}"
+if [[ -z "${PR_BODY}" ]]; then
+	echo "PR body NOT checked: run again with --pr-body <file> before gh pr create"
+fi

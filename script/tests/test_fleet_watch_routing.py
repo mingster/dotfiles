@@ -292,6 +292,16 @@ class Preamble(unittest.TestCase):
             self.assertLess(text.find('poteto-mode/SKILL.md'), text.find('Refs o/r#1'))
             self.assertEqual(preamble.prepend(text, 'qa-sdet', home=str(home)), text)
 
+    def test_every_brief_carries_both_pr_body_checks_once(self):
+        # #3016: only Claude has a hook for these, so the brief must name them, even one that already lists the paths.
+        listed = 'Read:\n- /x/poteto-mode/SKILL.md\n- /x/ORCA-ADAPTER.md\n\nRefs o/r#1\n'
+        for brief in ('Refs o/r#1\n', listed):
+            text = preamble.prepend(brief, 'fullstack-dev')
+            self.assertIn('Refs o/r#1\n', text)
+            for command in ('bash ~/dotfiles/script/check-pr-body.sh', 'bash bin/check-pr-body.sh <body file>'):
+                self.assertEqual(text.count(command), 1, command)
+            self.assertEqual(preamble.prepend(text, 'fullstack-dev'), text)
+
     def test_every_brief_builder_names_the_three_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / 'home'

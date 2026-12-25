@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
-"""Resolved poteto-mode, ORCA-ADAPTER, and role-file paths for a worker brief."""
+"""Resolved poteto-mode, ORCA-ADAPTER, and role-file paths for a worker brief, plus the PR body rule."""
 import argparse
 import os
 import sys
+
+# Claude's rule-checks.py hook runs both checks on `gh pr create`; other agents have no such hook (#3016).
+PR_BODY_RULE = """Before `gh pr create`, or `gh pr edit` with a new body, run both checks on the body file and fix it until each exits 0. No hook does this for you outside Claude:
+- `bash ~/dotfiles/script/check-pr-body.sh --branch "$(git branch --show-current)" <body file>` (runs `pr-body-gate.py`)
+- `bash bin/check-pr-body.sh <body file>` from the repo root, when the repo has that file
+"""
 
 
 def _existing(paths):
@@ -46,12 +52,12 @@ def block(role, home=None, dotfiles=None):
         lines.append('- %s' % adapter)
     if role_file:
         lines.append('- %s' % role_file)
-    return '\n'.join(lines) + '\n'
+    return '\n'.join(lines) + '\n\n' + PR_BODY_RULE
 
 
 def prepend(text, role, home=None, dotfiles=None):
     if 'poteto-mode/SKILL.md' in text and 'ORCA-ADAPTER.md' in text:
-        return text
+        return text if PR_BODY_RULE in text else text.rstrip('\n') + '\n\n' + PR_BODY_RULE
     return block(role, home, dotfiles) + '\n' + text
 
 

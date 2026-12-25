@@ -1,0 +1,1 @@
+- Every worker brief from `script/worker-preamble.py` now says to run the shared PR body gate and the repo's own `bin/check-pr-body.sh` before `gh pr create`, since only Claude has a hook for it. The template `bin/pre-pr-check.sh --pr-body <file>` runs both, fails when the body file or the shared gate is missing, and says so when no body was given (Closes #3016).
