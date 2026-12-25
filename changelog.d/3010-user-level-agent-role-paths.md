@@ -1,0 +1,1 @@
+Team docs and the elon skill point role reads at `~/.claude/agents/`, where the shared role files live, instead of a repo-relative `.claude/agents/` that worktrees do not have. `script-docs-coverage.test.sh` fails when a repo-relative role path comes back (#3010).
