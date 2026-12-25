@@ -383,5 +383,64 @@ PY
 }
 cap_p2 "P2 stays under the 24h cap" "24h cap 2/2" 2026-12-20T08:00:00Z 2026-12-20T09:00:00Z
 cap_p2 "P2 stays under the 7d cap" "7d cap 5/5" 2026-12-14T12:00:00Z 2026-12-15T12:00:00Z 2026-12-16T12:00:00Z 2026-12-17T12:00:00Z 2026-12-18T12:00:00Z
+
+# R10. #2951: sync drift is expected after a template merge, so it keeps filing and never escalates to the owner.
+# A non-sync fingerprint with the same history in the same run still trips the breaker.
+setup; withremote; with_pipeline; reset_af
+echo 'hand edit' >> "$P/.agents/skills/elon/SKILL.md"
+cat > "$tmp/af-state.json" <<'JSON'
+{
+  "filed_events": [],
+  "fingerprints": {
+    "sync:proj": {
+      "open_issue": null,
+      "closed_at": "2026-12-18T10:00:00Z",
+      "strikes": ["2026-12-10T10:00:00Z", "2026-12-14T10:00:00Z", "2026-12-16T10:00:00Z"],
+      "circuit_broken": true,
+      "escalation_issue": null,
+      "last_title": "team-audit: sync proj"
+    },
+    "pipeline-sla:pr_cycle_time": {
+      "open_issue": null,
+      "closed_at": "2026-12-18T10:00:00Z",
+      "strikes": ["2026-12-10T10:00:00Z", "2026-12-16T10:00:00Z"],
+      "circuit_broken": false,
+      "escalation_issue": null,
+      "last_title": "team-audit: pipeline-sla pr_cycle_time"
+    }
+  }
+}
+JSON
+sync_run() {
+  out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
+        TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
+        TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-breach.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" \
+        DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code=$?
+}
+sync_run
+assert_match "sync drift on the 4th breach in 14d still files" "$out" "$code" 0 'AUTO-FILE FILED sync:proj: '
+assert_not_match "sync drift never trips the circuit breaker" "$out" 'AUTO-FILE (ESCALATE|CIRCUIT-BREAKER) sync:'
+assert_match "a non-sync fingerprint still trips the breaker on strike 3" "$out" "$code" 0 'AUTO-FILE ESCALATE pipeline-sla:pr_cycle_time: circuit breaker tripped'
+sync_check=$(python3 - "$FAKE_GH_CREATED" "$tmp/af-state.json" <<'PY'
+import json, sys
+rows = {r["title"]: r for r in (json.loads(l) for l in open(sys.argv[1]) if l.strip())}
+state = json.load(open(sys.argv[2]))["fingerprints"]
+sync = rows.get("team-audit: sync proj", {"labels": [], "body": ""})
+esc = rows.get("team-audit escalate: pipeline-sla pr_cycle_time", {"labels": []})
+ok = (
+    len(rows) == 2
+    and "ready-for-agent" in sync["labels"]
+    and not {"needs-elon", "owner"} & set(sync["labels"])
+    and "/2 in 14d" not in sync["body"]
+    and {"needs-elon", "owner"} <= set(esc["labels"])
+    and state["sync:proj"]["circuit_broken"] is False
+    and state["pipeline-sla:pr_cycle_time"]["circuit_broken"] is True
+)
+print("OK" if ok else f"BAD rows={rows} state={state}")
+PY
+)
+if [ "$sync_check" = "OK" ]; then pass=$((pass+1)); echo "ok   sync issue is ready-for-agent, only the non-sync one goes to the owner"; else fail=$((fail+1)); echo "FAIL sync labels: $sync_check"; fi
+sync_run
+assert_match "an open sync issue is still deduplicated" "$out" "$code" 0 'AUTO-FILE DEDUP sync:proj: already open as #'
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
