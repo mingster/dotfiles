@@ -168,7 +168,7 @@ LIST
 esac
 FAKE
 chmod +x "$tmp/orca"
-export ORCA_TERMINAL_HANDLE=term_coordinator ORCA_CLI_COMMAND="$tmp/orca" FAKE_DIR="$tmp" ORCA_PANE_STATE_DIR="$tmp/state"
+export ORCA_TERMINAL_HANDLE=term_coordinator ORCA_CLI_COMMAND="$tmp/orca" FAKE_DIR="$tmp" ORCA_PANE_STATE_DIR="$tmp/state" LIVE_CHECK_STATE_ROOT="$tmp/live-check"
 mkdir -p "$tmp/state" "$tmp/bin" "$tmp/linked" "$tmp/main/.git"
 printf 'gitdir: /fixture/worktrees/linked\n' > "$tmp/linked/.git"
 # The fake lists the coordinator at the cwd; run outside any git checkout so the script's project root matches it.
@@ -1231,5 +1231,50 @@ touch -t 202001010000 "$F2/state/long_done" "$F2/state/long_run"
 check "920: a long running worker's split pane is closed before its record is pruned" "$(grep -qx 't_split' "$F2/closes.log"; echo $?)"
 check "920: a running dispatch's record is refreshed, so it ages from its end" "$([ -n "$(find "$F2/state/long_run" -mmin -5)" ]; echo $?)"
 unset F2
+
+# #2965: ending a dispatch removes the live-check locks it left on this host and no others.
+export ORCA_CLI_COMMAND="$tmp/orca" ORCA_PANE_STATE_DIR="$tmp/state"
+lc_lock() { # <name> <mode> <pid> [dispatch]
+  mkdir -p "$LIVE_CHECK_STATE_ROOT/$1/lock"
+  { echo "mode=$2"; echo "pid=$3"; [ -z "${4:-}" ] || echo "dispatch=$4"; } > "$LIVE_CHECK_STATE_ROOT/$1/lock/owner"
+}
+lc_held() { [ -d "$LIVE_CHECK_STATE_ROOT/$1/lock" ]; }
+sh -c 'exit 0' & dead_pid=$!; wait "$dead_pid"
+lc_lock leaked acquire "$dead_pid" lc1; echo 4242 > "$LIVE_CHECK_STATE_ROOT/leaked/server.pid"
+lc_lock deadrun run "$dead_pid" lc1
+lc_lock liverun run "$$" lc1
+lc_lock longer acquire "$dead_pid" lc10
+lc_lock unnamed acquire "$dead_pid"
+echo '{"result":{"terminals":[]}}' > "$tmp/terminals.json"
+echo running > "$tmp/status.lc1"
+"$here/worker-pane-close.sh" --release lc1 >/dev/null 2>&1; rc=$?
+check "2965: a refused --release of a running dispatch keeps its lock" "$([ "$rc" != 0 ] && lc_held leaked; echo $?)"
+echo completed > "$tmp/status.lc1"
+"$here/worker-pane-close.sh" --release lc1 >/dev/null 2>&1
+check "2965: --release removes the acquire lock of its dispatch" "$(! lc_held leaked; echo $?)"
+check "2965: --release leaves the shared server's state alone" "$([ -f "$LIVE_CHECK_STATE_ROOT/leaked/server.pid" ]; echo $?)"
+check "2965: --release removes a run lock whose process is dead" "$(! lc_held deadrun; echo $?)"
+check "2965: --release keeps a run lock whose process is alive" "$(lc_held liverun; echo $?)"
+check "2965: another dispatch's lock and an unnamed lock are kept" "$(lc_held longer && lc_held unnamed; echo $?)"
+lc_lock stopped acquire "$dead_pid" lc2
+echo '{"result":{"dispatch":{"status":"running"}}}' > "$tmp/show.lc2"
+FAKE_STOP_FAIL=1 "$here/worker-pane-close.sh" --stop lc2 >/dev/null 2>&1
+check "2965: a failed --stop keeps the lock" "$(lc_held stopped; echo $?)"
+"$here/worker-pane-close.sh" --stop lc2 >/dev/null 2>&1
+check "2965: --stop removes the acquire lock of its dispatch" "$(! lc_held stopped; echo $?)"
+
+# Orca exports the terminal handle but no dispatch ID, so a lock may name only its terminal.
+lc_term() { lc_lock "$1" acquire "$dead_pid" "${3:-}"; echo "terminal=$2" >> "$LIVE_CHECK_STATE_ROOT/$1/lock/owner"; }
+lc_term byterm t_lc3; lc_term otherterm t_lc33; lc_term otherdispatch t_lc3 lc9; lc_term caller term_coordinator
+echo '{"result":{"state":"succeeded","terminal":"t_lc3"}}' > "$tmp/show.lc3"
+echo '{"result":{"workers":[{"dispatchId":"lc4","state":"running","terminal":"t_lc3"}],"page":{"hasMore":false}}}' > "$tmp/workers.json"
+"$here/worker-pane-close.sh" --release lc3 >/dev/null 2>&1
+check "2965: a terminal reused by a live dispatch keeps its lock" "$(lc_held byterm; echo $?)"
+echo '{"result":{"workers":[],"page":{"hasMore":false}}}' > "$tmp/workers.json"
+FAKE_RUNLIST_FAILS=1 "$here/worker-pane-close.sh" --release lc3 >/dev/null 2>&1
+check "2965: an unreadable Run list keeps a lock matched only by terminal" "$(lc_held byterm; echo $?)"
+"$here/worker-pane-close.sh" --release lc3 >/dev/null 2>&1
+check "2965: --release removes a lock that names only the worker's terminal" "$(! lc_held byterm; echo $?)"
+check "2965: locks of another terminal, another dispatch or the caller are kept" "$(lc_held otherterm && lc_held otherdispatch && lc_held caller; echo $?)"
 
 echo "$pass passed, $fail failed"; [ "$fail" = 0 ]
