@@ -2442,6 +2442,7 @@ def sim_stall_pass(config, state, now, workers, rpc_call, processes=sim_stall_pr
                 try:
                     rpc_call('terminal', 'send', '--terminal', handle, '--text', text, '--enter', *_env_args(env))
                     entry['told'] = True
+                    note_remote_typing(state, owner, now)
                 except SEND_ERRORS as error:
                     log_send_failed(handle, error)
             notices.append(Urgent('iOS simulator stall, worker %s%s: %s' % (
@@ -3456,17 +3457,44 @@ def terminal_last_output_map(result):
     return out
 
 
-def worker_output_clock(w, term_times):
+NUDGE_ECHO_SECONDS = 90  # output this soon after a line fleet-watch typed is that line, not the worker resuming
+
+
+def remote_own_output(state, w):
+    """A remote worker's own last terminal output in epoch seconds, or None when it is unknown (#2996).
+
+    A line fleet-watch types into the terminal moves the output time its host reports. Output up to
+    NUDGE_ECHO_SECONDS after such a line (note_remote_typing) is the line itself, so the time from before it
+    stands. Later output is the worker's own."""
+    last_s = _normalize_terminal_time_ms(w.get('_host_last_output'))
+    typed = (state.get('remote_typed') or {}).get(w.get('dispatchId'))
+    if last_s is None or not typed or last_s > typed['at'] + NUDGE_ECHO_SECONDS:
+        return last_s
+    return typed['before']
+
+
+def note_remote_typing(state, w, now):
+    """Record that fleet-watch typed a line into a remote worker's terminal, for remote_own_output.
+
+    Nothing is recorded for a local row, or while the output time is unknown: there is no earlier time to keep."""
+    before = remote_own_output(state, w)
+    if before is not None:
+        state.setdefault('remote_typed', {})[w['dispatchId']] = {'at': now, 'before': before}
+
+
+def worker_output_clock(w, term_times, state):
     """(terminal handle, last terminal output in epoch seconds or None) for one pass row (#2996).
 
     A worker on another host has no terminal in the coordinator's row, so its handle and output time are the ones
     its own host listed (`_host_terminal`, `_host_last_output`, kept by gone_remote_dispatch_notices). That handle
-    belongs to its host: a send to it takes `--environment`. None is an unknown output time (the host was not
-    read, or the terminal has printed nothing yet); a caller never reads it as silence."""
+    belongs to its host: a send to it takes `--environment`. Its output time is its own output
+    (remote_own_output), so no pass reads a line fleet-watch typed there as the worker resuming. None is an
+    unknown output time (the host was not read, or the terminal has printed nothing yet); a caller never reads it
+    as silence."""
     w = w or {}
     handle = w.get('_host_terminal') or worker_terminal_handle(w)
     if '_host_last_output' in w:
-        return handle, _normalize_terminal_time_ms(w['_host_last_output'])
+        return handle, remote_own_output(state, w)
     return handle, _normalize_terminal_time_ms((term_times or {}).get(handle)) if handle else None
 
 
@@ -5466,6 +5494,8 @@ def worker_stall_pass(config, state, now, workers, term_times, rpc_call, act=Non
 
         Terminal output after the nudge does not reset the count, since the nudge itself makes output.
         Only a new commit does. A worker that holds unpushed commits or changed files is never stopped.
+        A worker on another host has no head to read here: its own output (remote_own_output) resets the count,
+        and it is never stopped.
         """
         laddered.add(did)
         if did in waiting or worker_settled_kind(w) or worker_terminal_released(w):
@@ -5509,6 +5539,7 @@ def worker_stall_pass(config, state, now, workers, term_times, rpc_call, act=Non
                 log_send_failed(term, error)
                 return
             rec['nudged_at'] = now
+            note_remote_typing(state, w, now)
             log_bits.append('stall_nudge=%s' % did)
             return
         if windows < STALL_RELEASE_WINDOWS or now - float(rec['nudged_at']) < stall_limit:
@@ -5565,8 +5596,12 @@ def worker_stall_pass(config, state, now, workers, term_times, rpc_call, act=Non
         if host_id != 'local':
             on_ladder = use_ladder and did in ladder
             if '_host_last_output' in w:
-                # Its own host's terminal list was read this pass: that output time is the clock (#2996).
-                newest = _normalize_terminal_time_ms(w['_host_last_output'])
+                # Its own host's terminal list was read this pass: its own output there is the clock (#2996).
+                newest = remote_own_output(state, w)
+                if on_ladder and newest is not None and newest > float(ladder[did]['since']):
+                    # It printed after the output this stall counts from: that stall is over.
+                    ladder.pop(did)
+                    on_ladder = False
                 activity = 'unknown' if newest is None else 'silent' if now - newest >= stall_limit else 'active'
                 if activity == 'active' and not on_ladder:
                     continue
@@ -5601,6 +5636,9 @@ def worker_stall_pass(config, state, now, workers, term_times, rpc_call, act=Non
     for did in list(ladder):
         if did not in laddered:
             ladder.pop(did, None)
+    typed = state.get('remote_typed') or {}
+    for did in set(typed) - {w.get('dispatchId') for w in workers}:
+        typed.pop(did)
     return notices, log_bits
 
 
@@ -5609,7 +5647,6 @@ def worker_stall_pass(config, state, now, workers, term_times, rpc_call, act=Non
 STALL_BUDGET_MINUTES = {'S': (10, 15, 25), 'M': (20, 30, 45), 'L': (30, 45, 75), 'verifier': (15, 25, 30)}
 STALL_BUDGET_KEYS = ('nudge_minutes', 'urgent_minutes', 'runtime_minutes')
 VERIFIER_BUDGET_ROLES = ('qa-sdet', 'secops-finops')
-BUDGET_NUDGE_ECHO_SECONDS = 90  # output this soon after a nudge is the nudge being typed, not the worker resuming
 BUDGET_NUDGE_TEXT = ('fleet-watch: no terminal output for %d minutes, past the %d minute budget for a size %s task. '
                      'If you are stuck or waiting on input, say what blocks you. Otherwise commit and push your '
                      'progress and carry on.')
@@ -5666,19 +5703,19 @@ def worker_budget_pass(config, state, now, workers, term_times, rpc_call, childr
     Silence is the time since the terminal's last output (worker_output_clock). Runtime counts from the first pass
     that saw the worker. Past the nudge budget: one notice, and one nudge typed into the worker's own terminal, on
     its own host. Past the urgent budget, or past the runtime budget: one urgent line for the coordinator. Each
-    line says what was inspected: the silence, the child processes (`children`, from hung_child_pass) and the
-    checkout. Output right after the nudge is the nudge itself, so the silence keeps counting through it; later
-    output ends the episode, and a new one nudges again. The first pass over a budget only nudges, so the urgent
-    line always comes at least one pass after the nudge. An unknown output time is reported as unknown, never as
-    silence. A worker in `waiting` (it asked the coordinator something) is not counted silent, and one in `skip`
-    (the start_unknown reaper owns it, or it already sent worker_done) is left alone.
+    line says what was inspected: the silence, the child processes (`children`, from hung_child_pass; None when
+    that check did not run, which reads as not read) and the checkout. Output right after the nudge is the nudge
+    itself, so the silence keeps counting through it; later output ends the episode, and a new one nudges again.
+    The first pass over a budget only nudges, so the urgent line always comes at least one pass after the nudge.
+    An unknown output time is reported as unknown, never as silence. A worker in `waiting` (it asked the
+    coordinator something) is not counted silent, and one in `skip` (the start_unknown reaper owns it, or it
+    already sent worker_done) is left alone.
     This pass only writes messages: it never stops, releases, interrupts or kills a worker.
     It runs under the same config as worker_stall_pass. Returns (notices, log_bits)."""
     cfg = config.get('worker_stall') or {}
     if not (isinstance(cfg.get('label_repo'), str) and cfg['label_repo'].strip()) and not cfg.get('from_system'):
         return [], []
     holds_work = holds_work or stall_holds_work
-    children = children or {}
     book = state.setdefault('stall_budget', {})
     floor_nudge, _urgent, floor_runtime = (min(stall_budget_seconds(config, name)[i] for name in STALL_BUDGET_MINUTES)
                                            for i in range(3))
@@ -5696,11 +5733,13 @@ def worker_budget_pass(config, state, now, workers, term_times, rpc_call, childr
         except SEND_ERRORS as error:
             log_send_failed(handle, error)
             return False
+        note_remote_typing(state, w, now)
         return True
 
     def inspected(w, did, quiet):
         parts = ['terminal output time unknown' if quiet is None else 'terminal silent %d min' % (quiet // 60),
-                 'child processes %s' % (children.get(did) or 'show no hung command')]
+                 'child processes %s' % (
+                     'not read' if children is None else children.get(did) or 'show no hung command')]
         if w.get('_host') or worker_execution_host_id(w) != 'local':
             parts.append('checkout on another host, not read')
         elif holds_work(w):
@@ -5721,9 +5760,9 @@ def worker_budget_pass(config, state, now, workers, term_times, rpc_call, childr
         if (did in skip or did in standing or release_held(state, did) or _builder_role(w) in EXEMPT_WORKER_ROLES
                 or 'regression' in title.lower()):
             continue
-        handle, last_s = worker_output_clock(w, term_times)
+        handle, last_s = worker_output_clock(w, term_times, state)
         nudged_at = rec.get('nudged_at')
-        if nudged_at and last_s is not None and last_s > nudged_at + BUDGET_NUDGE_ECHO_SECONDS:
+        if nudged_at and last_s is not None and last_s > nudged_at + NUDGE_ECHO_SECONDS:
             for key in ('nudged_at', 'quiet_since', 'noticed', 'urgent'):
                 rec.pop(key, None)  # it printed again after the nudge: this silence is over
             nudged_at = None
@@ -5807,7 +5846,8 @@ def _etime_seconds(text):
 
 
 def worker_child_processes(run=subprocess.run):
-    """The tool commands running under an agent CLI on this host, or None when ps cannot be read (#2996). Read only.
+    """The tool commands running under an agent CLI on this host, or None when ps or lsof cannot be read (#2996).
+    Read only.
 
     A tool command is a direct child of a claude, agy or grok process. Each is one record: the %CPU of
     the command and everything under it, the agent's directory (the worker's checkout), and the pid, age and command
@@ -5849,6 +5889,9 @@ def worker_child_processes(run=subprocess.run):
                 except (OSError, subprocess.SubprocessError):
                     return None
                 cwd = next((n[1:] for n in (found.stdout or '').splitlines() if n.startswith('n')), '')
+                if not cwd:
+                    # A command with no directory belongs to no worker, which would read as "nothing hung".
+                    return None
             records.append({'pid': tree[-1], 'cpu': sum(procs[q]['cpu'] for q in tree), 'age': procs[tree[-1]]['age'],
                             'cwd': cwd, 'command': commands[-1][:160]})
     return records
@@ -5871,10 +5914,11 @@ def hung_child_pass(config, state, now, workers, rpc_call, processes=hung_child_
     use starts the count again. Nothing is stopped or killed.
     This host is always read; a remote host only when the config lists it under hung_child.hosts, and
     `"hung_child": {"enabled": false}` turns the check off.
-    Returns (notices, {dispatch id: what the check found, for worker_budget_pass})."""
+    Returns (notices, {dispatch id: what the check found, for worker_budget_pass}), or (notices, None) when the
+    check is off."""
     block = config.get('hung_child') if isinstance(config.get('hung_child'), dict) else {}
     if block.get('enabled') is False:
-        return [], {}
+        return [], None
     remote_hosts = {str(h).lower() for h in block.get('hosts') or []}
     by_host, findings = {}, {}
     for row in workers or []:
@@ -5927,6 +5971,7 @@ def hung_child_pass(config, state, now, workers, rpc_call, processes=hung_child_
                 try:
                     rpc_call('terminal', 'send', '--terminal', handle, '--text', HUNG_CHILD_TEXT % text, '--enter',
                              *_env_args(env))
+                    note_remote_typing(state, owner, now)
                 except SEND_ERRORS as error:
                     log_send_failed(handle, error)
             notices.append(Urgent('hung command, worker %s%s: %s, likely waiting on input that never comes. '
@@ -5985,7 +6030,7 @@ def worker_signal_pass(config, state, now, workers, term_times, terminal_branche
         did = w.get('dispatchId')
         if not isinstance(did, str) or not did or not holds_pass_terminal(w):
             continue
-        term, last_out = worker_output_clock(w, term_times)
+        term, last_out = worker_output_clock(w, term_times, state)
         branch = worker_branch_name(w) or (terminal_branches or {}).get(term) or ''
         repo = repo_of(w) if repo_of else repo_for_worker(w, config)
         if not (last_out is not None or (branch and repo)):
@@ -10300,7 +10345,7 @@ def unread_nudge_pass(state, now, workers, term_times, messages, rpc_call):
     for w in workers:
         if not holds_pass_terminal(w) or worker_liveness_verdict(w) == 'live':
             continue
-        handle, last = worker_output_clock(w, term_times)
+        handle, last = worker_output_clock(w, term_times, state)
         ids = unread.get(handle)
         if not ids:
             continue
@@ -10325,6 +10370,7 @@ def unread_nudge_pass(state, now, workers, term_times, messages, rpc_call):
                     log_send_failed(handle, error)
                 break
             bucket[mid] = {'count': row['count'] + 1, 'at': now}
+            note_remote_typing(state, w, now)
             log_bits.append('nudged=%s' % handle)
             break
     return log_bits
@@ -16079,7 +16125,12 @@ def _main():
 
     if args.list_worker_children:
         # The records sim_stall_processes parses, so a coordinator reads them from this host's terminal.
-        for proc in worker_child_processes() or []:
+        children = worker_child_processes()
+        if children is None:
+            # No SIM-END: the coordinator reads this host as not read, never as a host with nothing hung.
+            print('SIM-UNREADABLE')
+            return 1
+        for proc in children:
             print('SIM|%d|%.1f|%d|%s|%s|EOR' % (proc['pid'], proc['cpu'], proc['age'], proc['cwd'], proc['command']))
         print('SIM-END')
         return 0
@@ -16562,7 +16613,7 @@ def _main():
             hung_notices, children = hung_child_pass(config, state, now, workers, rpc)
         except Exception as error:
             print('fleet-watch: hung command check skipped: %s' % (repr(error),), file=sys.stderr)
-            hung_notices, children = [], {}
+            hung_notices, children = [], None
         done = {_message_payload(m).get('dispatchId')
                 for m in inv['messages'] if isinstance(m, dict) and m.get('type') == 'worker_done'}
         extra, bits = worker_budget_pass(

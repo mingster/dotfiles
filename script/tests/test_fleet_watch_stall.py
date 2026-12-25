@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -1555,7 +1557,7 @@ class RemoteHostClock(unittest.TestCase):
         stamp = int((T0 - 60) * 1000)
         self.assertEqual(fw.gone_remote_dispatch_notices([row], {}, self.host_rpc(calls, stamp)), [])
         self.assertEqual((row['_host_terminal'], row['_host_last_output']), ('term_host_b', stamp))
-        self.assertEqual(fw.worker_output_clock(row, {}), ('term_host_b', T0 - 60))
+        self.assertEqual(fw.worker_output_clock(row, {}, {}), ('term_host_b', T0 - 60))
         self.assertIn(('terminal', 'list', '--environment', 'host-b'), calls)
 
     def test_a_row_whose_terminal_is_gone_keeps_no_clock(self):
@@ -1566,9 +1568,9 @@ class RemoteHostClock(unittest.TestCase):
         self.assertNotIn('_host_last_output', row)
 
     def test_local_rows_read_the_local_terminal_list(self):
-        self.assertEqual(fw.worker_output_clock(base_worker(), {'term_fix': OLD_MS}), ('term_fix', OLD_MS / 1000))
-        self.assertEqual(fw.worker_output_clock(base_worker(), {}), ('term_fix', None))
-        self.assertEqual(fw.worker_output_clock(recorded_coordinator_row(), {}), ('', None))
+        self.assertEqual(fw.worker_output_clock(base_worker(), {'term_fix': OLD_MS}, {}), ('term_fix', OLD_MS / 1000))
+        self.assertEqual(fw.worker_output_clock(base_worker(), {}, {}), ('term_fix', None))
+        self.assertEqual(fw.worker_output_clock(recorded_coordinator_row(), {}, {}), ('', None))
 
     def test_a_busy_remote_worker_is_never_flagged_and_its_transcript_is_not_read(self):
         calls = []
@@ -1597,7 +1599,9 @@ class RemoteHostClock(unittest.TestCase):
             self.assertEqual(notices, [])
             self.assertEqual(bits, ['remote_stall_check=ctx_remote:unknown'])
 
-    def test_the_ladder_nudge_reaches_the_remote_terminal(self):
+    def nudged_remote_worker(self):
+        """A remote worker silent for two windows, right after its ladder nudge: its host now reports the typed
+        nudge as the terminal's newest output. Returns (calls, state, row, run, start, nudged)."""
         calls, state = [], {}
         start = T0 - WINDOW - 60
         row = remote_row(int(start * 1000))
@@ -1607,15 +1611,153 @@ class RemoteHostClock(unittest.TestCase):
                                         head_of=lambda _w: 'sha1', holds_work=lambda _w: False)
 
         run(T0)
-        _, bits = run(start + 2 * WINDOW)
+        nudged = start + 2 * WINDOW
+        _, bits = run(nudged)
         self.assertIn('stall_nudge=ctx_remote', bits)
-        sends = [c for c in calls if c[:2] == ('terminal', 'send')]
+        row['_host_last_output'] = int((nudged + 2) * 1000)
+        return calls, state, row, run, start, nudged
+
+    def nudges_in(self, calls):
+        return [c for c in calls if c[:2] == ('terminal', 'send')]
+
+    def test_the_ladder_nudge_reaches_the_remote_terminal(self):
+        calls, state, _row, run, start, nudged = self.nudged_remote_worker()
+        sends = self.nudges_in(calls)
         self.assertEqual(len(sends), 1)
         self.assertEqual(sends[0][2:4], ('--terminal', 'term_host_b'))
         self.assertEqual(sends[0][-2:], ('--environment', 'host-b'))
+        # The pass after the nudge reads the nudge's own echo. The worker is still silent and still on the ladder.
+        notices, bits = run(nudged + 300)
+        self.assertEqual((notices, bits), ([], ['remote_stall_check=ctx_remote:silent']))
+        self.assertEqual(state['stall_ladder']['ctx_remote']['nudged_at'], nudged)
         notices, bits = run(start + 3 * WINDOW + 1)
         self.assertIn('stall_hold=ctx_remote', bits)
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(len(self.nudges_in(calls)), 1)
         self.assertEqual(stops_in(calls), [])
+
+    def test_the_nudge_echo_keeps_a_silent_remote_worker_on_the_ladder_until_it_is_escalated(self):
+        calls, state, _row, run, start, nudged = self.nudged_remote_worker()
+        notices, bits = [], []
+        for now in range(nudged + 300, start + 4 * WINDOW, 300):
+            more, log = run(now)
+            self.assertIn('ctx_remote', state['stall_ladder'], now - nudged)
+            if 'stall_hold=ctx_remote' in log:
+                self.assertGreaterEqual(now, start + 3 * WINDOW)
+            notices += more
+            bits += log
+        self.assertEqual(bits.count('stall_hold=ctx_remote'), 1)
+        self.assertEqual(len(notices), 1)
+        self.assertIsInstance(notices[0], fw.Urgent)
+        self.assertIn('fleet-watch did not stop it', notices[0])
+        self.assertEqual(len(self.nudges_in(calls)), 1)
+        self.assertEqual(stops_in(calls), [])
+
+    def test_output_of_its_own_after_the_nudge_takes_a_remote_worker_off_the_ladder(self):
+        calls, state, row, run, start, nudged = self.nudged_remote_worker()
+        printed = nudged + 240  # later than the echo of the nudge: the worker itself printed
+        row['_host_last_output'] = int(printed * 1000)
+        self.assertEqual(run(nudged + 300), ([], []))
+        self.assertNotIn('ctx_remote', state['stall_ladder'])
+        for now in range(nudged + 600, start + 4 * WINDOW, 300):
+            row['_host_last_output'] = int((now - 20) * 1000)
+            self.assertEqual(run(now), ([], []))
+        self.assertEqual(len(self.nudges_in(calls)), 1)
+        # Silent again: a new stall, counted from its last output, with its own nudge two windows in.
+        last = row['_host_last_output'] / 1000
+        _, bits = run(last + WINDOW)
+        self.assertNotIn('stall_nudge=ctx_remote', bits)
+        self.assertEqual(state['stall_ladder']['ctx_remote'], {'since': last, 'head': ''})
+        _, bits = run(last + 2 * WINDOW)
+        self.assertIn('stall_nudge=ctx_remote', bits)
+        self.assertEqual(len(self.nudges_in(calls)), 2)
+        self.assertEqual(stops_in(calls), [])
+
+    def test_output_after_the_nudge_that_is_first_seen_late_starts_the_count_again(self):
+        calls, state, row, run, start, nudged = self.nudged_remote_worker()
+        printed = nudged + 240
+        row['_host_last_output'] = int(printed * 1000)
+        # No pass ran while it printed. By now it is silent again, past the old third window and the nudge window.
+        notices, bits = run(printed + WINDOW + 60)
+        self.assertGreater(printed + WINDOW + 60, start + 3 * WINDOW)
+        self.assertNotIn('stall_hold=ctx_remote', bits)
+        self.assertEqual(notices, [])
+        self.assertEqual(state['stall_ladder']['ctx_remote'], {'since': printed, 'head': ''})
+        self.assertEqual(len(self.nudges_in(calls)), 1)
+
+    def test_a_budget_nudge_echo_does_not_restart_the_remote_ladder(self):
+        calls, state = [], {}
+        start = T0 - WINDOW - 60
+        row = remote_row(int(start * 1000))
+        rpc = lambda *a: calls.append(a) or {}  # noqa: E731
+
+        def run(now):
+            _, stall_bits = fw.worker_stall_pass(stall_test_config(), state, now, [row], {}, rpc,
+                                                 head_of=lambda _w: 'sha1', holds_work=lambda _w: False)
+            _, budget_bits = fw.worker_budget_pass(stall_test_config(), state, now, [row], {}, rpc,
+                                                   labels_of=labels_for('L'), holds_work=lambda _w: False)
+            return stall_bits + budget_bits
+
+        self.assertIn('budget_nudge=ctx_remote', run(T0))
+        row['_host_last_output'] = int((T0 + 2) * 1000)  # the budget nudge, as its host reports it
+        self.assertIn('remote_stall_check=ctx_remote:silent', run(T0 + 300))
+        self.assertEqual(state['stall_ladder']['ctx_remote']['since'], start)
+        self.assertIn('stall_nudge=ctx_remote', run(start + 2 * WINDOW))
+        row['_host_last_output'] = int((start + 2 * WINDOW + 2) * 1000)
+        self.assertIn('stall_hold=ctx_remote', run(start + 3 * WINDOW + 1))
+        self.assertEqual(stops_in(calls), [])
+
+    def test_the_runtime_line_printing_on_a_remote_screen_does_not_start_a_new_silence(self):
+        calls, state = [], {}
+        row = remote_row(int(T0 * 1000))
+
+        def run(minutes):
+            typed = len(calls)
+            bits = fw.worker_budget_pass(stall_test_config(), state, T0 + minutes * 60, [row], {},
+                                         lambda *a: calls.append(a) or {}, labels_of=labels_for('L'))[1]
+            if len(calls) > typed:
+                row['_host_last_output'] = int((T0 + minutes * 60 + 2) * 1000)  # the line, as its host reports it
+            return bits
+
+        self.assertEqual(run(0), [])
+        self.assertEqual(run(30), ['budget_nudge=ctx_remote'])
+        self.assertEqual(run(45), ['budget_urgent=ctx_remote:silence'])
+        self.assertEqual(run(75), ['budget_urgent=ctx_remote:runtime'])
+        self.assertEqual(run(106), [])
+        self.assertEqual(len([c for c in calls if c[:2] == ('terminal', 'send')]), 2)
+        row['_host_last_output'] = int((T0 + 110 * 60) * 1000)  # the worker itself
+        self.assertEqual(run(111), [])
+        self.assertEqual(run(141), ['budget_nudge=ctx_remote'])
+        self.assertEqual(stops_in(calls), [])
+
+    def test_a_line_typed_over_an_unknown_output_time_is_never_an_earlier_silence(self):
+        state = {}
+        row = remote_row(None)
+        fw.note_remote_typing(state, row, T0)
+        self.assertNotIn('remote_typed', state)
+        self.assertIsNone(fw.remote_own_output(state, row))
+        notices, bits = fw.worker_stall_pass(stall_test_config(), state, T0 + 300, [row], {}, lambda *a: {})
+        self.assertEqual((notices, bits), ([], ['remote_stall_check=ctx_remote:unknown']))
+        # With no earlier time to fall back on, the typed line is the clock: silence counts from it, not before.
+        row['_host_last_output'] = int((T0 + 2) * 1000)
+        self.assertEqual(fw.worker_stall_pass(stall_test_config(), state, T0 + WINDOW, [row], {}, lambda *a: {}),
+                         ([], []))
+        fw.worker_stall_pass(stall_test_config(), state, T0 + 2 + WINDOW, [row], {}, lambda *a: {})
+        self.assertEqual(state['stall_ladder']['ctx_remote']['since'], T0 + 2)
+
+    def test_a_line_typed_into_a_local_terminal_leaves_no_record(self):
+        state = {}
+        fw.note_remote_typing(state, base_worker(), T0)
+        self.assertEqual(state, {})
+
+    def test_the_typing_record_leaves_with_the_worker(self):
+        state = {}
+        row = remote_row(int((T0 - 60) * 1000))
+        fw.note_remote_typing(state, row, T0)
+        self.assertEqual(state['remote_typed'], {'ctx_remote': {'at': T0, 'before': T0 - 60}})
+        other = remote_row(int((T0 + 290) * 1000), dispatchId='ctx_other')
+        fw.worker_stall_pass(stall_test_config(), state, T0 + 300, [other], {}, lambda *a: {})
+        self.assertEqual(state['remote_typed'], {})
 
     def test_a_silent_remote_verifier_fleet_watch_started_is_never_stopped(self):
         calls = []
@@ -1851,6 +1993,13 @@ class SizeBudgets(unittest.TestCase):
         self.assertEqual(bits, ['budget_urgent=ctx_remote:silence'])
         self.assertEqual(stops_in(self.calls), [])
 
+    def test_a_child_check_that_did_not_run_is_not_read_never_no_hung_command(self):
+        w = sized_worker('S')
+        notices, _bits = self.run_pass({}, T0 + 600, w, T0, size_class='S')
+        self.assertIn('child processes not read', notices[0])
+        notices, _bits = self.run_pass({}, T0 + 600, w, T0, size_class='S', children={})
+        self.assertIn('child processes show no hung command', notices[0])
+
     def test_a_worker_waiting_on_its_coordinator_is_not_silent(self):
         state, w = {}, sized_worker('S')
         self.assertEqual(self.run_pass(state, T0 + 1200, w, T0, 'S', waiting={'disp_S'}), ([], []))
@@ -1916,13 +2065,16 @@ RECORDED_PS = '''\
 '''
 
 
-def recorded_ps_run(calls=None, ps=RECORDED_PS, ps_code=0):
+RECORDED_LSOF = 'p900\nfcwd\nn/w/dev-77\n'
+
+
+def recorded_ps_run(calls=None, ps=RECORDED_PS, ps_code=0, lsof=RECORDED_LSOF, lsof_code=0):
     def run(argv, **_kw):
         if calls is not None:
             calls.append(argv)
         if argv[0] == 'ps':
             return subprocess.CompletedProcess(argv, ps_code, stdout=ps, stderr='')
-        return subprocess.CompletedProcess(argv, 0, stdout='p900\nfcwd\nn/w/dev-77\n', stderr='')
+        return subprocess.CompletedProcess(argv, lsof_code, stdout=lsof, stderr='')
     return run
 
 
@@ -1974,6 +2126,47 @@ class HungChild(unittest.TestCase):
             raise OSError('no ps')
 
         self.assertIsNone(fw.worker_child_processes(run=boom))
+
+    def test_unreadable_lsof_is_none_never_a_command_that_belongs_to_nobody(self):
+        # Without the agent's directory a command matches no worker, which reads as "no hung command".
+        self.assertIsNone(fw.worker_child_processes(run=recorded_ps_run(lsof='', lsof_code=1)))
+        self.assertIsNone(fw.worker_child_processes(run=recorded_ps_run(lsof='p900\nfcwd\n')))
+
+        def run(argv, **kw):
+            if argv[0] == 'lsof':
+                raise subprocess.TimeoutExpired(argv, 10)
+            return recorded_ps_run()(argv, **kw)
+
+        self.assertIsNone(fw.worker_child_processes(run=run))
+
+    def list_worker_children(self, children):
+        """What `fleet-watch.py --list-worker-children` prints and returns on a host whose read gave `children`."""
+        out = io.StringIO()
+        with patch.object(fw, 'worker_child_processes', return_value=children), \
+                patch('sys.argv', ['fleet-watch', '--list-worker-children']), contextlib.redirect_stdout(out):
+            code = fw.main()
+        return code, out.getvalue()
+
+    def test_a_host_that_cannot_read_its_processes_says_so_and_is_not_read(self):
+        code, printed = self.list_worker_children(None)
+        self.assertEqual(code, 1)
+        self.assertEqual(printed, 'SIM-UNREADABLE\n')
+        row = dict(self.ROW, host='remote', _host='host-b', _host_terminal='term_host_b')
+        state = {'hung_child': {'host-b:912': {'since': T0 - 5000, 'age': 5000}}}
+        calls = []
+        with patch.object(fw, 'reap_orphan_remote_lines', return_value=printed.splitlines()):
+            self.assertIsNone(fw.hung_child_processes('rpc', 'host-b'))
+            notices, findings = fw.hung_child_pass(
+                {'hung_child': {'hosts': ['host-b']}}, state, T0, [row], lambda *a: calls.append(a) or {},
+                labels_of=labels_for('S'), env_names={})
+        self.assertEqual((notices, findings, calls), ([], {'ctx_kid': 'not read'}, []))
+        self.assertEqual(state['hung_child'], {'host-b:912': {'since': T0 - 5000, 'age': 5000}})
+
+    def test_a_host_with_no_tool_command_running_lists_none(self):
+        code, printed = self.list_worker_children([])
+        self.assertEqual((code, printed), (0, 'SIM-END\n'))
+        with patch.object(fw, 'reap_orphan_remote_lines', return_value=printed.splitlines()):
+            self.assertEqual(fw.hung_child_processes('rpc', 'host-b'), [])
 
     def test_reported_once_after_the_silence_window_with_nothing_killed(self):
         state = {}
@@ -2034,7 +2227,7 @@ class HungChild(unittest.TestCase):
         self.assertEqual(len(self.run_pass(state, T0 + 600, [self.proc()])[0]), 1)
 
     def test_disabled_by_config(self):
-        self.assertEqual(self.run_pass({}, T0, [self.proc()], config={'hung_child': {'enabled': False}})[:2], ([], {}))
+        self.assertEqual(self.run_pass({}, T0, [self.proc()], config={'hung_child': {'enabled': False}})[:2], ([], None))
 
     def test_a_hung_command_under_a_moving_spinner_reaches_the_validation(self):
         # The spinner keeps lastOutputAt fresh, so only the runtime budget and the child check can see this worker.
@@ -2061,8 +2254,6 @@ class HungChild(unittest.TestCase):
         self.assertEqual(stops_in(calls), [])
 
     def test_the_remote_listing_is_the_format_the_host_read_parses(self):
-        import contextlib
-        import io
         out = io.StringIO()
         with patch.object(fw, 'worker_child_processes', return_value=[self.proc(cpu=0.0, age=1299)]), \
                 patch('sys.argv', ['fleet-watch', '--list-worker-children']), contextlib.redirect_stdout(out):
