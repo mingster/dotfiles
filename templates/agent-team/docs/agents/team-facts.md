@@ -10,7 +10,7 @@ Product facts read by the generated team skills, which hold none themselves. Thi
 ## Worker start
 
 * Extra `orca orchestration worker-start` flags: none.
-* Role files: worker worktrees hold `.claude/agents/` and `AGENTS.md`, so relative paths work.
+* Shared role files: `~/.claude/agents/<role>.md` on every host, not in the worktree. `AGENTS.md` is in the worktree, so its relative path works.
 
 ## Checks
 

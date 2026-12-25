@@ -1,6 +1,6 @@
 # Agent team
 
-{{PROJECT_NAME}} is run by its user through the coordinator, which delegates to `.claude/agents/` and asks only what it cannot decide. Canonical copy: `~/dotfiles/templates/agent-team/docs/agents/`. Project differences go in `docs/agents/team-facts.md` only (deploy: `deploy-facts.md`).
+{{PROJECT_NAME}} is run by its user through the coordinator, which delegates to `~/.claude/agents/` and asks only what it cannot decide. Canonical copy: `~/dotfiles/templates/agent-team/docs/agents/`. Project differences go in `docs/agents/team-facts.md` only (deploy: `deploy-facts.md`).
 
 Issues and PRs are the record.
 
