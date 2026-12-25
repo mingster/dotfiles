@@ -532,6 +532,7 @@ def collect_snapshot(
             "id": raw_run["id"],
             "name": raw_run.get("name"),
             "event": raw_run.get("event"),
+            "run_attempt": raw_run.get("run_attempt"),
             "status": raw_run.get("status"),
             "conclusion": raw_run.get("conclusion"),
             "head_branch": raw_run.get("head_branch"),
@@ -560,6 +561,8 @@ def _script_tests_sample(run: dict[str, Any], jobs: list[dict[str, Any]]) -> tup
 
     Supports both the legacy single ``script-tests`` job and the sharded
     ``script-tests-shard`` matrix with a lightweight ``script-tests`` summary job.
+    A re-run keeps the first attempt's times on shards it did not run again, so the span
+    would count the idle time between attempts. Its duration is the longest shard (#3018).
     """
     shard_jobs = [j for j in jobs if SHARD_JOB_RE.match(str(j.get("name") or ""))]
     summary_jobs = [j for j in jobs if SCRIPT_TESTS_JOB_RE.match(str(j.get("name") or ""))]
@@ -569,11 +572,13 @@ def _script_tests_sample(run: dict[str, Any], jobs: list[dict[str, Any]]) -> tup
 
     duration: float | None = None
     if shard_jobs:
+        attempt = run.get("run_attempt")
+        rerun = _is_number(attempt) and attempt > 1
         starts = [parse_ts(j.get("started_at")) for j in shard_jobs]
         ends = [parse_ts(j.get("completed_at")) for j in shard_jobs]
         valid_starts = [t for t in starts if t is not None]
         valid_ends = [t for t in ends if t is not None]
-        if valid_starts and valid_ends:
+        if valid_starts and valid_ends and not rerun:
             span = (max(valid_ends) - min(valid_starts)).total_seconds()
             if span >= 0:
                 duration = span

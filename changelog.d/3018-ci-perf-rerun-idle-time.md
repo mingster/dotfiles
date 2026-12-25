@@ -1,0 +1,1 @@
+- `script/check-ci-perf.py` no longer counts the idle time between attempts when part of a CI run was run again. A re-run now counts as its longest `script-tests` shard, so the full suite check stops reporting a slow suite that was not slow (#3018).
