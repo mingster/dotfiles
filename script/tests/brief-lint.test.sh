@@ -1691,6 +1691,28 @@ for f in src/lists/ 'src/lists/**'; do
 done
 g2434 "$(sweep_files 3)" '' "${sweep_ok}Size: M\n${guard_ok}Repo: example/one\nRepo: example/two\n"
 s2971 'two repos' 'one platform in one repo'
+# Every Allowed files form brief-lint.sh reads is held to the file, folder and platform rules (Review of PR #2975).
+s2971_form() { # <heading> <allowed lines> ; the g2434 brief with the Allowed files list under another heading
+  g2434 "$2" '' "${sweep_ok}Size: M\n$guard_ok"
+  sed -i.bak "s/^## Allowed files\$/$1/" "$tmp/g2434.md"
+}
+for head in '## Allowed files' '**Allowed files:**' 'Allowed files:'; do
+  s2971_form "$head" "$(sweep_files 15)"; s2971 "15 files under '$head'" ''
+  s2971_form "$head" "$(sweep_files 16)"; s2971 "16 files under '$head'" 'names 16 non-test files'
+  s2971_form "$head" '- src/lists/**'; s2971 "a glob under '$head'" 'not a folder or glob'
+  s2971_form "$head" '- ios/App/A.txt\n- android/app/A.txt'; s2971 "two platforms under '$head'" 'one platform in one repo'
+done
+g2434 '- src/{a,b}.ts' '' "${sweep_ok}Size: M\n$guard_ok"
+s2971 'a brace glob' 'not a folder or glob'
+g2434 '- **src/a.ts**\n- `src/b.ts` (new)' '' "${sweep_ok}Size: M\n$guard_ok"
+s2971 'bold and backtick paths' ''
+# The lines after the list are not files, whatever paths they hold.
+g2434 "$(sweep_files 15)" '' "Repo: example/one\nSweep: match the ios/App spinner in src/* and web/src/b.ts\nSize: M\n$guard_ok"
+s2971 'Repo: and a Sweep: sentence with paths after 15 files' ''
+g2434 "$(sweep_files 15)- Sweep: match the ios/App spinner in android/app\nSize: M\n$guard_ok"
+s2971 'a bullet Sweep: line right after the list' ''
+g2434 "$(sweep_files 3)" '' "${sweep_ok}Size: M\n${guard_ok}Repo: example/one, example/two\n"
+s2971 'two repos on one line' 'one platform in one repo'
 # Not every caller passes labels, so a size:M label does not stand in for the line. A size:S label beats a Size: M line.
 g2434 "$(sweep_files 3)" '' "$sweep_ok$guard_ok"
 g_run --issue-body --labels 'size:M,role:dev'

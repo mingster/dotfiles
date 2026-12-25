@@ -922,7 +922,7 @@ sweep_size() {
     | if all(.[]; (.additions | type) == "number" and (.deletions | type) == "number")
       then "\(length) \(map(.additions + .deletions) | add // 0)" else error("no line count") end' <<<"$file_pages"
 }
-# True when a changed path is UI by the fleet-watch.py rules, or when they cannot be read.
+# Exit 3 when no changed path is UI by the fleet-watch.py rules. Any other exit, a python that did not run included, reads as UI.
 touches_ui() {
   python3 - "$ship_dir/fleet-watch.py" "$files_money" <<'PY'
 import importlib.util, json, sys
@@ -935,17 +935,21 @@ try:
 except Exception as err:
     print("ship: cannot tell whether the sweep touches UI (%s), so it needs a Verdict" % err, file=sys.stderr)
     ui = True
-sys.exit(0 if ui else 1)
+sys.exit(0 if ui else 3)
 PY
 }
 sweep_ui=false
-if [ -n "$sweep_issue" ] && touches_ui; then sweep_ui=true; fi
+if [ -n "$sweep_issue" ]; then
+  ui_rc=0
+  touches_ui || ui_rc=$?
+  [ "$ui_rc" -eq 3 ] || sweep_ui=true
+fi
 
 # PASS, FAIL or none: the newest Review at the head. An edited or minimized PASS never counts, and a PASS with model=none
 # (or no model) is not a cold review, so it reads as none (#1730 follow-up).
 cold_review_at_head() {
   jq -r --arg h "$head" '
-    [.comments[]? | (.body // "" | split("\n")[0]) as $line
+    [.comments[]? | (.body // "" | split("\n")[0] | rtrimstr("\r")) as $line
       | select($line | test("^Review: (PASS|FAIL) head=" + $h + "( main=[0-9a-f]{40})?($| )"))
       | {r: ($line | capture("^Review: (?<r>PASS|FAIL)").r), m: ([$line | capture("(^| )model=(?<m>[^ ]+)") | .m][0] // ""), f: ((.includesCreatedEdit // false) or (.isMinimized // false))}
       | select(.r == "FAIL" or .f == false)] | last // {r: "none", m: ""}

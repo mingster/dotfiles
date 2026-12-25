@@ -840,6 +840,7 @@ no_review="needs a cold 'Review: PASS head="
 mech_case 1500 refuse "mechanical substitution with no Review refuses" "$no_review" "$SUBST" "" none
 mech_case 1510 refuse "mechanical whole file deletion with no Review refuses" "$no_review" "$SUBST"$'diff --git a/old.txt b/old.txt\ndeleted file mode 100644\n--- a/old.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b\n' "" none
 mech_case 1501 refuse "mechanical refuses Review: PASS model=none" "$no_review" "$SUBST" "" "Review: PASS head=@HEAD@ model=none"
+mech_case 1506 refuse "mechanical refuses a CRLF Review: PASS model=none" "$no_review" "$SUBST" "" $'Review: PASS head=@HEAD@ model=none\r\nbody'
 mech_case 1502 refuse "mechanical refuses a Review: PASS with no model" "$no_review" "$SUBST" "" "Review: PASS head=@HEAD@"
 mech_case 1503 refuse "mechanical refuses a Review: PASS at another head" "$no_review" "$SUBST" "" "Review: PASS head=dddddddddddddddddddddddddddddddddddddddd model=opus"
 mech_case 1504 refuse "mechanical refuses a Review: FAIL at the head" "(found: FAIL)" "$SUBST" "" "Review: FAIL head=@HEAD@ model=opus"

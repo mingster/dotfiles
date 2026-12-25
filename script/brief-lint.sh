@@ -363,7 +363,7 @@ function harvest_installers(line,    rest, chunk, pre, prose, low, cmd, bare, rs
   note_installer(bare)
 }
 
-function note_allowed(text,    n, i, toks, t, p) {
+function note_allowed(text,    n, i, toks, t) {
   gsub(/[,`"\047]/, " ", text)
   n = split(text, toks, /[[:space:]]+/)
   for (i = 1; i <= n; i++) {
@@ -371,15 +371,6 @@ function note_allowed(text,    n, i, toks, t, p) {
     sub(/^\.\//, "", t)
     if (t ~ /(^|\/)web\/src\/app(\/|$)/ || t ~ /(^|\/)components(\/|$)/) ui_brief = 1
     if (tolower(t) ~ /(^|\/)ios\//) ios_work = 1
-    # #2971 Read only when the brief is a sweep.
-    if (t ~ /\// && t !~ /(^|\/)changelog\.d\// && t !~ /(^|\/)tests?\// && t !~ /\.(test|spec)\.|_test\.|_spec\./) {
-      p = t
-      gsub(/^\*\*|\*\*$/, "", p)
-      if (p ~ /\/$|\*/) sweep_folder = t
-      if (tolower(t) ~ /(^|\/)ios\/|\.swift$/) sweep_platforms["ios"] = 1
-      else if (tolower(t) ~ /(^|\/)android\/|\.kt$/) sweep_platforms["android"] = 1
-      else if (tolower(t) ~ /(^|\/)web\/|\.tsx$/) sweep_platforms["web"] = 1
-    }
     if (t ~ /(\/|\.[A-Za-z0-9]+$)/ && t !~ /(^|\/)changelog\.d\// && t !~ /(^|\/)tests?\// && t !~ /\.(test|spec)\.|_test\.|_spec\./ && !(t in size_files)) {
       size_files[t] = 1
       nfiles++
@@ -390,7 +381,7 @@ function note_allowed(text,    n, i, toks, t, p) {
 # #2277 Steps 2 and 4, and the Role of Step 1, on one line outside a fence.
 function scope_line(line,    rest) {
   if (allow_on) {
-    if (line ~ /^#/ || line ~ /^(- )?\*\*[^*]+:\*\*/ || line ~ /^[A-Z][A-Za-z -]*: /) allow_on = 0
+    if (line ~ /^#/ || line ~ /^(- )?(\*\*)?Sweep:/ || line ~ /^(- )?\*\*[^*]+:\*\*/ || line ~ /^[A-Z][A-Za-z -]*: /) allow_on = 0
     else allow_value = allow_value " " line
   }
   if (line ~ /^## Allowed files/) {
@@ -420,10 +411,13 @@ function scope_line(line,    rest) {
   }
   if (line ~ /^(\*\*)?Repo:(\*\*)?[[:space:]]+[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/) {
     rest = line
-    sub(/^(\*\*)?Repo:(\*\*)?[[:space:]]+/, "", rest)
-    sub(/[^A-Za-z0-9_.\/-].*$/, "", rest)
-    if (!(rest in sweep_repos)) { sweep_repos[rest] = 1; nrepos++ }
+    while (match(rest, /[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/)) {
+      sweep_repos[substr(rest, RSTART, RLENGTH)] = 1
+      rest = substr(rest, RSTART + RLENGTH)
+    }
   }
+  # Read in any section: a plain "Allowed files:" line does not end Out of scope, where has_tests is not set.
+  if (line ~ /^(- )?(\*\*)?Tests:/ && tolower(line) ~ /[^[:space:],`]*(test|spec)[^[:space:],`]*\.[a-z0-9]+/) sweep_guard = 1
   if (sales_line(line)) has_sales = 1
   if (parity_line(line)) has_parity = 1
   if (line ~ /^(- )?(\*\*)?Grill approved:(\*\*)?/) {
@@ -481,6 +475,27 @@ function parity_line(line) {
   sub(/\)[^)]*$/, "", line)
   gsub(/[[:space:][:punct:]]/, "", line)
   return line != ""
+}
+
+# #2971 The sweep facts of the Allowed files value (every form scope_line reads): sweep_files, sweep_folder, sweep_platforms.
+function note_sweep(value,    n, i, toks, t, lt, seen) {
+  gsub(/[`"\047]/, " ", value)
+  n = split(value, toks, /[[:space:],]+/)
+  for (i = 1; i <= n; i++) {
+    t = toks[i]
+    gsub(/^[-([]+|[].;:)]+$/, "", t)
+    if (t ~ /^\*\*.+\*\*$/) t = substr(t, 3, length(t) - 4)
+    sub(/^\.\//, "", t)
+    if (t !~ /\/|[^.]\.[A-Za-z0-9]+$/ || t in seen) continue
+    seen[t] = 1
+    if (t ~ /(^|\/)changelog\.d\// || t ~ /(^|\/)tests?\// || t ~ /\.(test|spec)\.|_test\.|_spec\./) continue
+    sweep_files++
+    if (t ~ /\/$|[*{]/) sweep_folder = t
+    lt = tolower(t)
+    if (lt ~ /(^|\/)ios\/|\.swift$/) sweep_platforms["ios"] = 1
+    else if (lt ~ /(^|\/)android\/|\.kt$/) sweep_platforms["android"] = 1
+    else if (lt ~ /(^|\/)web\/|\.tsx$/) sweep_platforms["web"] = 1
+  }
 }
 
 # #2971 A sweep names its one pattern in one sentence of two words or more.
@@ -711,12 +726,15 @@ END {
   nl = split(labels, label_list, /[[:space:]]*,[[:space:]]*/)
   for (i = 1; i <= nl; i++) has_label[label_list[i]] = 1
   if (nsweep && kind != "verify" && !canned_brief) {
+    note_sweep(allow_value)
     if (!size_m || size_s || size_l || ("size:S" in has_label) || ("size:L" in has_label)) { print "brief-lint: a Sweep: brief must declare Size: M on its own line, never S or L"; rc = 1 }
-    if (nfiles > 15) { print "brief-lint: a Sweep: brief names " nfiles " non-test files; the cap is 15 files and 150 changed lines, so split it"; rc = 1 }
+    if (sweep_files > 15) { print "brief-lint: a Sweep: brief names " sweep_files " non-test files; the cap is 15 files and 150 changed lines, so split it"; rc = 1 }
     if (sweep_folder != "") { print "brief-lint: a Sweep: brief names each swept file, not a folder or glob (" sweep_folder ")"; rc = 1 }
-    if (!has_tests) { print "brief-lint: a Sweep: brief needs a guard test covering the swept files (a Tests: line naming the test file)"; rc = 1 }
+    if (!sweep_guard) { print "brief-lint: a Sweep: brief needs a guard test covering the swept files (a Tests: line naming the test file)"; rc = 1 }
     nplatforms = 0
+    nrepos = 0
     for (s in sweep_platforms) nplatforms++
+    for (s in sweep_repos) nrepos++
     if (nplatforms > 1 || nrepos > 1) { print "brief-lint: a Sweep: brief covers one platform in one repo; file one brief per platform"; rc = 1 }
     if (nsweep > 1 || !sweep_sentence(sweep_value)) { print "brief-lint: the Sweep: line must name its one pattern in a single sentence"; rc = 1 }
   }
