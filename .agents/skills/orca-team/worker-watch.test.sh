@@ -5,7 +5,8 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/bin"
 cat > "$tmp/bin/orca" <<'FAKE'
 #!/usr/bin/env bash
-# FAKE_DIR holds workers.json, terminals.json and <handle>.txt (one screen line per line).
+# FAKE_DIR holds workers.json, terminals.json (terminals-<environment>.json for another host), show-<dispatch>.json
+# and <handle>.txt (one screen line per line).
 case "$*" in
   "orchestration worker-list"*)
     if [[ "$*" == *"--cursor page2"* ]]; then
@@ -13,7 +14,14 @@ case "$*" in
     else
       cat "$FAKE_DIR/workers.json"
     fi ;;
-  "terminal list"*) cat "$FAKE_DIR/terminals.json" ;;
+  "orchestration worker-show"*)
+    echo "$*" >> "$FAKE_DIR/worker-shows.log"
+    d=$(echo "$*" | sed -E 's/.*--dispatch ([^ ]+).*/\1/')
+    cat "$FAKE_DIR/show-$d.json" 2>/dev/null || exit 1 ;;
+  "terminal list"*)
+    e=$(echo "$*" | sed -nE 's/.*--environment ([^ ]+).*/\1/p')
+    if [ -n "$e" ]; then cat "$FAKE_DIR/terminals-$e.json" 2>/dev/null || exit 1
+    else cat "$FAKE_DIR/terminals.json"; fi ;;
   "terminal read"*)
     echo "$*" >> "$FAKE_DIR/terminal-reads.log"
     if [[ "$*" == *"--environment down"* ]]; then
@@ -34,6 +42,7 @@ cat > "$tmp/bin/gh" <<'FAKE'
 echo "$*" >> "$FAKE_DIR/gh.log"
 [ -z "${FAKE_GH_FAIL:-}" ] || { echo "HTTP 401" >&2; exit 1; }
 [ -z "${FAKE_GH_SLEEP:-}" ] || sleep "$FAKE_GH_SLEEP"
+case "$*" in "issue view"*) cat "$FAKE_DIR/labels.txt" 2>/dev/null; exit 0 ;; esac
 if [ -f "$FAKE_DIR/prs.json" ]; then cat "$FAKE_DIR/prs.json"; else echo '[]'; fi
 FAKE
 chmod +x "$tmp/bin/gh"
@@ -271,6 +280,93 @@ check "unreadable gh output degrades, exit 0" 0 'unreadable gh output'
 rm -f "$tmp/prs.json"
 printf 'Working\nopus | ctx: 85%%\n' > "$tmp/term_a.txt"
 FAKE_GH_FAIL=1 check "gh failure keeps a real worker finding" 4 'ctx_a term_a LOW_CONTEXT'
+
+# Empty environment field (#2996): a local row has no environment, and a tab split handed it the next field ("0").
+workers ctx_a:term_a:in_progress
+printf 'Working\n' > "$tmp/term_a.txt"
+: > "$tmp/terminal-reads.log"
+check "local row reads cleanly" 0 'ctx_a term_a OK'
+if ! grep -q -- '--environment' "$tmp/terminal-reads.log"; then pass=$((pass+1)); echo "ok   local row is read with no --environment"
+else fail=$((fail+1)); echo "FAIL local row was read with an environment"; cat "$tmp/terminal-reads.log"; fi
+
+# A worker on another host (#2996). The row is what the coordinator's `worker-list --include-remote` returned for
+# it (recorded 2026-12-26, ids and host name replaced): no terminal, no projection. Its handle comes from its host.
+remote_row() { # dispatch host
+  printf '{"ok":true,"result":{"workers":[{"dispatchId":"%s","taskId":"task_rh","state":"ready","host":"%s","asOf":"2026-12-25T17:49:45Z"}]}}\n' "$1" "$2" > "$tmp/workers.json"
+}
+remote_row ctx_rh hostb
+cat > "$tmp/show-ctx_rh.json" <<'EOF'
+{"ok":true,"result":{"dispatchId":"ctx_rh","taskId":"task_rh","state":"ready","stage":"input_accepted","liveness":"live","activity":"working","terminal":"term_rh","terminalState":"active","workspace":"repo1::/w/x","coordinatedFrom":"hosta"}}
+EOF
+printf 'Remote worker active\n' > "$tmp/term_rh.txt"
+: > "$tmp/terminal-reads.log"; : > "$tmp/worker-shows.log"
+check "remote row without a local handle is read on its host" 0 'ctx_rh term_rh OK'
+if grep -q -- '--dispatch ctx_rh --environment hostb' "$tmp/worker-shows.log" \
+    && grep -q -- '--environment hostb --terminal term_rh' "$tmp/terminal-reads.log"; then
+  pass=$((pass+1)); echo "ok   remote handle is asked of and read on the worker's host"
+else fail=$((fail+1)); echo "FAIL remote handle lookup"; cat "$tmp/worker-shows.log" "$tmp/terminal-reads.log"; fi
+remote_row ctx_gone hostb
+check "remote row with no handle on its host is unknown coverage, not dropped" 4 'ctx_gone - UNKNOWN_COVERAGE'
+remote_row ctx_ended hostb
+echo '{"ok":true,"result":{"dispatchId":"ctx_ended","state":"stopped","liveness":"exited","terminal":"term_e","terminalState":"released"}}' > "$tmp/show-ctx_ended.json"
+out=$("$here/worker-watch.sh" run_x 2>&1); code=$?
+if [ "$code" = 0 ] && ! printf '%s' "$out" | grep -q ctx_ended; then pass=$((pass+1)); echo "ok   remote row its host says has ended is skipped"
+else fail=$((fail+1)); echo "FAIL ended remote row (exit $code)"; echo "$out"; fi
+workers ctx_a:term_a:in_progress ctx_nofile:term_nofile:in_progress
+check "unreadable local screen is unknown coverage and the rest is still read" 4 'ctx_nofile term_nofile UNKNOWN_COVERAGE'
+check "readable row beside an unreadable one" 4 'ctx_a term_a OK'
+
+# SILENT <minutes> (#2996): the screen reads OK but the terminal printed nothing for the worker's limit.
+quiet_terminal() { # file handle minutes_ago title [worktreePath]
+  python3 -c '
+import json, sys, time
+f, handle, minutes, title, path = sys.argv[1:6]
+last = int((time.time() - float(minutes) * 60) * 1000) if minutes != "none" else 0
+print(json.dumps({"ok": True, "result": {"terminals": [
+    {"handle": handle, "title": title, "worktreePath": path, "lastOutputAt": last, "connected": True}]}}))
+' "$1" "$2" "$3" "$4" "${5:-}" > "$tmp/$1"
+}
+workers ctx_a:term_a:in_progress
+quiet_terminal terminals.json term_a 40 '#77|fullstack-dev'
+check "silent past the default 30 minutes" 4 'ctx_a term_a SILENT 40$'
+quiet_terminal terminals.json term_a 25 '#77|fullstack-dev'
+check "quiet inside the default limit is OK" 0 'ctx_a term_a OK'
+quiet_terminal terminals.json term_a 16 '#77|qa-sdet'
+check "verifier limit is 15 minutes" 4 'ctx_a term_a SILENT 16$'
+quiet_terminal terminals.json term_a 14 '#77|secops-finops'
+check "verifier quiet inside 15 minutes is OK" 0 'ctx_a term_a OK'
+quiet_terminal terminals.json term_a 6 '#77|fullstack-dev'
+WORKER_WATCH_SILENT_MINUTES=5 check "WORKER_WATCH_SILENT_MINUTES sets the limit" 4 'ctx_a term_a SILENT 6$'
+quiet_terminal terminals.json term_a none '#77|fullstack-dev'
+check "no known output time is never silent" 0 'ctx_a term_a OK'
+quiet_terminal terminals.json term_a 90 '#77|fullstack-dev'
+printf 'Working\nopus | ctx: 85%%\n' > "$tmp/term_a.txt"
+check "silence never replaces a more specific verdict" 4 'ctx_a term_a LOW_CONTEXT'
+printf 'Working\n' > "$tmp/term_a.txt"
+# Size label: read only for a checkout on this machine, from the repo of its origin remote.
+mkdir "$tmp/checkout"
+git -C "$tmp/checkout" init -q
+git -C "$tmp/checkout" remote add origin git@github.com:o/r.git
+quiet_terminal terminals.json term_a 12 '#77|fullstack-dev' "$tmp/checkout"
+: > "$tmp/gh.log"; echo 'size:S' > "$tmp/labels.txt"
+check "size:S limit is 10 minutes" 4 'ctx_a term_a SILENT 12$'
+if grep -q -- 'issue view 77 --repo o/r' "$tmp/gh.log"; then pass=$((pass+1)); echo "ok   size label is read from the checkout's repo"
+else fail=$((fail+1)); echo "FAIL size label lookup"; cat "$tmp/gh.log"; fi
+printf 'P1\nsize:M\n' > "$tmp/labels.txt"
+check "size:M quiet 12 minutes is OK" 0 'ctx_a term_a OK'
+quiet_terminal terminals.json term_a 22 '#77|fullstack-dev' "$tmp/checkout"
+check "size:M limit is 20 minutes" 4 'ctx_a term_a SILENT 22$'
+echo 'size:L' > "$tmp/labels.txt"
+check "size:L quiet 22 minutes is OK" 0 'ctx_a term_a OK'
+rm -f "$tmp/labels.txt"
+check "no size label quiet 22 minutes is OK" 0 'ctx_a term_a OK'
+FAKE_GH_FAIL=1 check "unreadable labels keep the 30 minute limit" 0 'ctx_a term_a OK'
+# A worker on another host: its own host's terminal list gives the clock.
+remote_row ctx_rh hostb
+quiet_terminal terminals-hostb.json term_rh 45 '#78|fullstack-dev' /w/x
+check "silent worker on another host" 4 'ctx_rh term_rh SILENT 45$'
+rm -f "$tmp/terminals-hostb.json"
+check "host whose terminal list cannot be read is never silent" 0 'ctx_rh term_rh OK'
 
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

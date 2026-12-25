@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # No orca: a recorded own worker stalls, is restarted once, then parked. Others are not stopped.
+# A silent worker on another host is nudged on its own host, then escalated, and never stopped (#2996).
 set -euo pipefail
 # Keep fixture lines out of ~/.orca/logs/fleet-watch.log (#1864).
 if [ -z "$(printf %s "${FLEET_WATCH_LOG_PATH:-}" | tr -d '[:space:]')" ]; then
@@ -12,10 +13,12 @@ PYTHON=$(PATH="$path_no_asdf" type -P python3 2>/dev/null || true)
 [ -x "$PYTHON" ] || PYTHON="$(ASDF_DATA_DIR="${ASDF_DATA_DIR:-$HOME/.asdf}" asdf which python3 2>/dev/null || true)"
 [ -x "$PYTHON" ] || { echo "missing python3" >&2; exit 1; }
 "$PYTHON" - "$(cd "$(dirname "$0")/.." && pwd)" <<'PY'
+import contextlib
 import importlib.util
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -213,6 +216,191 @@ class Stall(unittest.TestCase):
             watch.main()
 
         self.assertFalse(any(c[:2] == ('orchestration', 'worker-stop') for c in calls))
+
+    def remote_worker_fleet(self):
+        """A coordinator whose one worker runs on another host, silent for 31 minutes at T0 (#2996).
+
+        Rows recorded from Orca on 2026-12-26, ids and host names replaced: the coordinator's row for a worker on
+        another host has no terminal, and the worker's own host lists its terminal and output time. A line typed
+        into that terminal prints on the worker's screen, so its host reports it as output.
+        Returns (run_pass, calls, delivered, host_terminal)."""
+        calls, delivered = [], []
+        clock = {'now': T0}
+        host_terminal = {'handle': 'term_host_b', 'title': '#77|fullstack-dev', 'connected': True, 'verdict': 'live',
+                         'lastOutputAt': int((T0 - 31 * 60) * 1000), 'worktreePath': '/w/dev-77'}
+        coordinator_row = {'dispatchId': 'ctx_remote', 'taskId': 'task_remote', 'state': 'ready', 'host': 'host-b',
+                           'asOf': '2026-12-25T17:49:45Z'}
+        host_row = {'dispatchId': 'ctx_remote', 'taskId': 'task_remote', 'state': 'ready', 'outcome': 'in_progress',
+                    'liveness': 'live', 'agent': 'claude/claude-opus-5-6', 'terminal': 'term_host_b',
+                    'terminalState': 'active', 'workspace': 'repo-b::/w/dev-77', 'host': 'local',
+                    'coordinatedFrom': 'host-a'}
+
+        def rpc(*args):
+            calls.append(args)
+            remote = '--environment' in args
+            if args[:2] == ('environment', 'list'):
+                return {'environments': [{'id': 'env-b', 'name': 'host-b'}]}
+            if args[1] == 'inbox':
+                return {'messages': []}
+            if args[1] == 'worker-list':
+                return {'workers': [host_row if remote else coordinator_row]}
+            if args[1] == 'worker-show':
+                return dict(host_row, stage='input_accepted') if remote else dict(coordinator_row, stage='server_record')
+            if args[:2] == ('terminal', 'list'):
+                return {'terminals': [host_terminal] if remote else []}
+            if args[:2] == ('terminal', 'send'):
+                host_terminal['lastOutputAt'] = int((clock['now'] + 5) * 1000)
+            return {}
+
+        config = self.home / 'config.json'
+        self.state_path = self.home / 'state.json'
+        config.write_text(json.dumps({
+            'runs': [{'id': 'r1', 'terminal': 'tcoord', 'waiter_pattern': 'waiter-r1'}],
+            'worker_stall': {'label_repo': 'owner/repo', 'label_cooldown_seconds': 0},
+        }))
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        for active in (
+                isolated_main_env(str(self.home)),
+                patch('sys.argv', ['fleet-watch', '--config', str(config), '--state', str(self.state_path)]),
+                patch.object(watch, 'rpc', side_effect=rpc),
+                patch.object(watch, 'run_gh', return_value=0),
+                patch.object(watch, 'issue_label_names_or_none', return_value=[]),
+                patch.object(watch, 'pr_notices', return_value=[]),
+                patch.object(watch, 'usage_notices', return_value=[]),
+                patch.object(watch, 'deliver_notices',
+                             side_effect=lambda _c, _s, new, *a, **k: delivered.extend(new)),
+                patch.object(watch.time, 'time', side_effect=lambda: clock['now'])):
+            stack.enter_context(active)
+
+        def run_pass(minutes):
+            clock['now'] = T0 + minutes * 60
+            watch.main()
+
+        return run_pass, calls, delivered, host_terminal
+
+    def assert_nothing_stopped(self, calls):
+        stopped = [c for c in calls if c[0] == 'bash' or any(
+            word in c for word in ('worker-stop', 'worker-release', 'close', 'interrupt', 'kill'))]
+        self.assertEqual(stopped, [])
+
+    def test_silent_remote_worker_is_nudged_on_its_host_then_escalated_and_never_stopped(self):
+        run_pass, calls, delivered, _host_terminal = self.remote_worker_fleet()
+        run_pass(0)
+        sends = [c for c in calls if c[:2] == ('terminal', 'send')]
+        self.assertEqual(len(sends), 1, sends)
+        self.assertEqual(sends[0][2:4], ('--terminal', 'term_host_b'))
+        self.assertEqual(sends[0][-2:], ('--environment', 'host-b'))
+        self.assertIn('no terminal output for 31 minutes', sends[0][5])
+        self.assertTrue(any('past its size L nudge budget of 30 min; nudged in its terminal' in n
+                            for n in delivered), delivered)
+        # The nudge itself printed on the worker's screen. Fifteen minutes on, nothing else has.
+        run_pass(15)
+
+        urgent = [n for n in delivered if 'past its size L urgent budget of 45 min' in n]
+        self.assertEqual(len(urgent), 1, delivered)
+        self.assertIsInstance(urgent[0], watch.Urgent)
+        self.assertIn('checkout on another host, not read', urgent[0])
+        self.assertEqual(len([c for c in calls if c[:2] == ('terminal', 'send')]), 1)
+        self.assert_nothing_stopped(calls)
+        log = self.log_path.read_text()
+        self.assertIn('budget_nudge=ctx_remote', log)
+        self.assertIn('budget_urgent=ctx_remote:silence', log)
+
+    def test_a_child_check_that_failed_is_not_read_never_no_hung_command(self):
+        run_pass, _calls, delivered, _host_terminal = self.remote_worker_fleet()
+        with patch.object(watch, 'hung_child_pass', side_effect=RuntimeError('ps: not found')):
+            run_pass(0)
+        nudged = [n for n in delivered if 'past its size L nudge budget of 30 min' in n]
+        self.assertEqual(len(nudged), 1, delivered)
+        self.assertIn('child processes not read', nudged[0])
+        self.assertNotIn('show no hung command', nudged[0])
+
+    def ladder_nudged_remote_worker(self):
+        """The fleet above, taken to the pass that types the ladder nudge: two stall windows of silence."""
+        run_pass, calls, delivered, host_terminal = self.remote_worker_fleet()
+        for minutes in (0, 15, 29):
+            run_pass(minutes)
+        sends = [c for c in calls if c[:2] == ('terminal', 'send')]
+        self.assertEqual(len(sends), 2, sends)
+        self.assertIn('no new commit', sends[1][5])
+        self.assertEqual(sends[1][-2:], ('--environment', 'host-b'))
+        self.assertEqual(host_terminal['lastOutputAt'], int((T0 + 29 * 60 + 5) * 1000))
+        return run_pass, calls, delivered, host_terminal
+
+    def test_the_ladder_nudge_printing_on_a_remote_screen_is_not_the_worker_resuming(self):
+        run_pass, calls, delivered, _host_terminal = self.ladder_nudged_remote_worker()
+        for minutes in (34, 45, 58):
+            run_pass(minutes)
+        held = [n for n in delivered if 'stalled worker ctx_remote: no new commit for 3 windows after a nudge' in n]
+        self.assertEqual(held, [])
+        run_pass(60)
+
+        held = [n for n in delivered if 'stalled worker ctx_remote: no new commit for 3 windows after a nudge' in n]
+        self.assertEqual(len(held), 1, delivered)
+        self.assertIsInstance(held[0], watch.Urgent)
+        self.assertIn('fleet-watch did not stop it', held[0])
+        log = self.log_path.read_text()
+        self.assertEqual(log.count('stall_nudge=ctx_remote'), 1, log)
+        self.assertEqual(log.count('stall_hold=ctx_remote'), 1, log)
+        self.assertEqual(len([c for c in calls if c[:2] == ('terminal', 'send')]), 2)
+        self.assert_nothing_stopped(calls)
+
+    def test_a_remote_worker_that_prints_after_the_ladder_nudge_is_off_the_ladder(self):
+        run_pass, calls, delivered, host_terminal = self.ladder_nudged_remote_worker()
+        host_terminal['lastOutputAt'] = int((T0 + 33 * 60) * 1000)  # the worker itself, four minutes on
+        run_pass(34)
+        self.assertEqual(json.loads(self.state_path.read_text())['stall_ladder'], {})
+        for minutes in (45, 60, 62):
+            run_pass(minutes)
+
+        self.assertEqual([n for n in delivered if 'did not stop it' in n], [])
+        self.assertNotIn('stall_hold=ctx_remote', self.log_path.read_text())
+        self.assertEqual(len([c for c in calls if c[:2] == ('terminal', 'send')]), 2)
+        self.assert_nothing_stopped(calls)
+
+
+RECORDED_PS = '\n'.join((
+    '  900   800   3.1    41:10 claude --dangerously-skip-permissions',
+    "  910   900   0.0    21:40 /bin/zsh -c eval 'npx create-thing demo'",
+    '  911   910   0.0    21:40 npm exec create-thing demo',
+    '  300     1   0.0 1-02:27:30 /usr/libexec/somed',
+))
+
+
+class ListWorkerChildren(unittest.TestCase):
+    """`fleet-watch.py --list-worker-children` as a coordinator runs it on another host (#2996).
+
+    The script runs for real, against a `ps` and an `lsof` on PATH that answer as recorded or fail."""
+
+    def listing(self, ps='', ps_code=0, lsof='p900\nfcwd\nn/w/dev-77\n', lsof_code=0):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for name, text, code in (('ps', ps, ps_code), ('lsof', lsof, lsof_code)):
+            tool = pathlib.Path(tmp.name) / name
+            (pathlib.Path(tmp.name) / (name + '.out')).write_text(text)
+            tool.write_text('#!/bin/sh\ncat "$0.out"\nexit %d\n' % code)
+            tool.chmod(0o755)
+        done = subprocess.run([sys.executable, str(root / 'fleet-watch.py'), '--list-worker-children'],
+                              env=dict(os.environ, PATH=tmp.name + os.pathsep + os.environ['PATH']),
+                              capture_output=True, text=True, timeout=60)
+        with patch.object(watch, 'reap_orphan_remote_lines', return_value=done.stdout.splitlines()):
+            return done.returncode, done.stdout, watch.hung_child_processes('rpc', 'host-b')
+
+    def test_a_readable_host_lists_its_commands_and_ends_the_list(self):
+        code, printed, read = self.listing(ps=RECORDED_PS)
+        self.assertEqual(code, 0)
+        self.assertEqual(printed, 'SIM|911|0.0|1300|/w/dev-77|npm exec create-thing demo|EOR\nSIM-END\n')
+        self.assertEqual(read, [{'pid': 911, 'cpu': 0.0, 'age': 1300, 'cwd': '/w/dev-77',
+                                 'command': 'npm exec create-thing demo'}])
+        self.assertEqual(self.listing(ps='  300     1   0.0 1-02:27:30 /usr/libexec/somed\n'), (0, 'SIM-END\n', []))
+
+    def test_a_host_whose_ps_fails_is_unreadable_never_an_empty_list(self):
+        self.assertEqual(self.listing(ps='', ps_code=1), (1, 'SIM-UNREADABLE\n', None))
+
+    def test_a_host_whose_lsof_fails_is_unreadable_never_an_empty_list(self):
+        self.assertEqual(self.listing(ps=RECORDED_PS, lsof='', lsof_code=1), (1, 'SIM-UNREADABLE\n', None))
+        self.assertEqual(self.listing(ps=RECORDED_PS, lsof='p900\nfcwd\n'), (1, 'SIM-UNREADABLE\n', None))
 
 
 if __name__ == '__main__':
