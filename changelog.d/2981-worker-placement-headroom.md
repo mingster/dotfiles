@@ -1,0 +1,1 @@
+- `worker-placement.py` and `worker-startup.sh`: skip hosts whose cached per-host Claude usage-gate reading has zero headroom when another eligible host has headroom, and fall back to normal load order when every eligible host is blocked or state files are missing or stale (#2981).

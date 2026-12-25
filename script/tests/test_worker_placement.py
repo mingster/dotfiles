@@ -1056,5 +1056,319 @@ class LocalChecksLock(unittest.TestCase):
         self.assertEqual(free['host'], 'host-primary')
 
 
+class UsageGateHeadroomFiltering(unittest.TestCase):
+    """#2981: placement skips hosts whose requested provider has zero cached usage-gate headroom."""
+
+    def _write_claude_state(self, state_dir, host, pct, observed_at=None, resets_at=None, local_top=False):
+        import json
+        import time
+
+        now = time.time()
+        path = (
+            Path(state_dir) / 'claude-rate-limits.json'
+            if local_top
+            else Path(state_dir) / 'hosts' / host.lower() / 'claude-rate-limits.json'
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            '_written_at': int(now if observed_at is None else observed_at),
+            'seven_day': {
+                'used_percentage': pct,
+                'resets_at': now + 86400 if resets_at is None else resets_at,
+            },
+        }))
+        return path
+
+    def _run_pick(self, state_dir, agent='claude', loads=None, spec_text=None, extra_cfg=None,
+                  usage_cfg=None, local_host='host-primary', cores=None):
+        import contextlib
+        import io
+        import json
+        import os
+        from unittest import mock
+
+        loads = loads or {'host-primary': 4.0, 'host-a': 0.5, 'host-b': 3.0}
+        cores = cores or {h: 8 for h in loads}
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sensor = tmp_path / 'load.sh'
+            sensor.write_text('#!/usr/bin/env bash\n' + ''.join(
+                'printf "%s cores=%d load=%s %s %s\\n"\n' % (h, cores[h], v, v, v) for h, v in loads.items()
+            ))
+            cfg = {
+                'host_caps': {h: 4 for h in loads},
+                'host_load_ceilings': {h: 12 for h in loads},
+                'worker_placement': {
+                    'order': list(loads.keys()),
+                    'load_sensor': str(sensor),
+                    'recent_file': str(tmp_path / 'recent.json'),
+                    'repos': {},
+                },
+            }
+            if local_host is not None:
+                cfg['local_host'] = local_host
+            cfg.update(extra_cfg or {})
+            spec_path = None
+            if spec_text is not None:
+                spec_path = tmp_path / 'spec.md'
+                spec_path.write_text(spec_text)
+            env = {
+                'USAGE_GATE_STATE': str(state_dir),
+                'WORKER_PLACEMENT_COUNT_WORKERS': '0',
+                'WORKER_PLACEMENT_SHIP_LOCAL': str(tmp_path / 'none.json'),
+            }
+            if usage_cfg is not None:
+                cfg_file = tmp_path / 'usage-gate.config.json'
+                cfg_file.write_text(json.dumps(usage_cfg))
+                env['USAGE_GATE_CONFIG'] = str(cfg_file)
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stderr(err):
+                res = wp.pick_host(cfg, spec_path, agent=agent)
+            return res, err.getvalue()
+
+    def test_skips_lower_load_host_at_zero_claude_headroom_for_host_with_positive_headroom(self):
+        with tempfile.TemporaryDirectory() as state:
+            # host-a has lowest load (0.5) but is at 100% (headroom 0); host-b (load 3.0) has positive headroom.
+            self._write_claude_state(state, 'host-primary', 100.0, local_top=True)
+            self._write_claude_state(state, 'host-a', 99.0)
+            self._write_claude_state(state, 'host-b', 25.0)
+            res, err = self._run_pick(state, agent='claude')
+        self.assertTrue(res.get('ok'), res)
+        self.assertEqual(res.get('host'), 'host-b')
+        self.assertIn('skip host-a (claude usage-gate blocked: headroom=0)', err)
+        self.assertIn('skip host-primary (claude usage-gate blocked: headroom=0)', err)
+
+    def test_skips_blocked_local_host_using_top_level_state_file(self):
+        with tempfile.TemporaryDirectory() as state:
+            self._write_claude_state(state, 'host-primary', 100.0, local_top=True)
+            self._write_claude_state(state, 'host-a', 40.0)
+            res, err = self._run_pick(
+                state, agent='claude', loads={'host-primary': 0.4, 'host-a': 3.5},
+            )
+        self.assertTrue(res.get('ok'), res)
+        self.assertEqual(res.get('host'), 'host-a')
+        self.assertIn('skip host-primary (claude usage-gate blocked: headroom=0)', err)
+
+    def test_skips_blocked_remote_host_in_favor_of_healthy_local_host(self):
+        with tempfile.TemporaryDirectory() as state:
+            self._write_claude_state(state, 'host-primary', 10.0, local_top=True)
+            self._write_claude_state(state, 'host-a', 99.0)
+            res, err = self._run_pick(
+                state, agent='claude', loads={'host-primary': 3.0, 'host-a': 0.5},
+            )
+        self.assertTrue(res.get('ok'), res)
+        self.assertEqual(res.get('host'), 'host-primary')
+        self.assertIn('skip host-a (claude usage-gate blocked: headroom=0)', err)
+
+    def test_local_host_also_reads_hosts_subdir_when_top_level_file_is_absent(self):
+        with tempfile.TemporaryDirectory() as state:
+            self._write_claude_state(state, 'host-primary', 100.0, local_top=False)
+            self._write_claude_state(state, 'host-a', 20.0)
+            res, _ = self._run_pick(
+                state, agent='claude', loads={'host-primary': 0.4, 'host-a': 3.0},
+            )
+        self.assertTrue(res.get('ok'), res)
+        self.assertEqual(res.get('host'), 'host-a')
+
+    def test_skips_blocked_host_in_favor_of_host_with_missing_state(self):
+        with tempfile.TemporaryDirectory() as state:
+            self._write_claude_state(state, 'host-a', 100.0)
+            res, err = self._run_pick(
+                state, agent='claude', loads={'host-a': 0.5, 'host-b': 3.0}, local_host=None,
+            )
+        self.assertTrue(res.get('ok'), res)
+        self.assertEqual(res.get('host'), 'host-b')
+        self.assertIn('skip host-a', err)
+
+    def test_negative_path_all_hosts_blocked_falls_back_to_load_order(self):
+        with tempfile.TemporaryDirectory() as state:
+            self._write_claude_state(state, 'host-primary', 100.0, local_top=True)
+            self._write_claude_state(state, 'host-a', 99.0)
+            self._write_claude_state(state, 'host-b', 100.0)
+            res, err = self._run_pick(state, agent='claude')
+        self.assertTrue(res.get('ok'), res)
+        self.assertEqual(res.get('host'), 'host-a')
+        self.assertIn('all eligible hosts have zero claude usage-gate headroom', err)
+
+    def test_negative_path_missing_stale_expired_and_malformed_state_files_preserve_load_order(self):
+        import time
+
+        now = time.time()
+        # 1. Missing directory / files
+        with tempfile.TemporaryDirectory() as state:
+            res, err = self._run_pick(Path(state) / 'nonexistent', agent='claude')
+            self.assertTrue(res.get('ok'), res)
+            self.assertEqual(res.get('host'), 'host-a')
+            self.assertNotIn('usage-gate', err)
+
+        # 2. Stale reading (> 15m old) does not falsely block host-a
+        with tempfile.TemporaryDirectory() as state:
+            self._write_claude_state(state, 'host-a', 100.0, observed_at=now - 1800)
+            self._write_claude_state(state, 'host-b', 10.0, observed_at=now)
+            res, _ = self._run_pick(state, agent='claude')
+            self.assertTrue(res.get('ok'), res)
+            self.assertEqual(res.get('host'), 'host-a')
+
+        # 3. Expired week (resets_at in the past) does not falsely block host-a
+        with tempfile.TemporaryDirectory() as state:
+            self._write_claude_state(state, 'host-a', 100.0, observed_at=now, resets_at=now - 60)
+            self._write_claude_state(state, 'host-b', 10.0, observed_at=now)
+            res, _ = self._run_pick(state, agent='claude')
+            self.assertTrue(res.get('ok'), res)
+            self.assertEqual(res.get('host'), 'host-a')
+
+        # 4. Malformed JSON does not crash and preserves load order
+        with tempfile.TemporaryDirectory() as state:
+            bad = Path(state) / 'hosts' / 'host-a' / 'claude-rate-limits.json'
+            bad.parent.mkdir(parents=True, exist_ok=True)
+            bad.write_text('{not valid json')
+            self._write_claude_state(state, 'host-b', 10.0, observed_at=now)
+            res, _ = self._run_pick(state, agent='claude')
+            self.assertTrue(res.get('ok'), res)
+            self.assertEqual(res.get('host'), 'host-a')
+
+    def test_non_claude_or_unspecified_agent_ignores_claude_headroom(self):
+        with tempfile.TemporaryDirectory() as state:
+            self._write_claude_state(state, 'host-primary', 100.0, local_top=True)
+            self._write_claude_state(state, 'host-a', 100.0)
+            self._write_claude_state(state, 'host-b', 10.0)
+            for agent in (None, 'antigravity'):
+                with self.subTest(agent=agent):
+                    res, err = self._run_pick(state, agent=agent)
+                    self.assertTrue(res.get('ok'), res)
+                    self.assertEqual(res.get('host'), 'host-a')
+                    self.assertNotIn('usage-gate', err)
+
+    def test_respects_custom_ceiling_from_usage_gate_config(self):
+        with tempfile.TemporaryDirectory() as state:
+            self._write_claude_state(state, 'host-a', 91.0)
+            self._write_claude_state(state, 'host-b', 50.0)
+            custom = {'ceilings': {'claude': 90}, 'default_ceiling': 95}
+            res, _ = self._run_pick(
+                state, agent='claude', loads={'host-a': 0.5, 'host-b': 3.0},
+                local_host=None, usage_cfg=custom,
+            )
+        self.assertTrue(res.get('ok'), res)
+        self.assertEqual(res.get('host'), 'host-b')
+
+    def test_heavy_weight_skips_quota_blocked_big_host_for_healthy_small_host(self):
+        with tempfile.TemporaryDirectory() as state:
+            self._write_claude_state(state, 'host-big', 100.0)
+            self._write_claude_state(state, 'host-small', 20.0)
+            res, _ = self._run_pick(
+                state,
+                agent='claude',
+                loads={'host-big': 1.0, 'host-small': 1.0},
+                cores={'host-big': 20, 'host-small': 8},
+                spec_text=LightHeavyRouting.GRADLE,
+                local_host=None,
+            )
+        self.assertTrue(res.get('ok'), res)
+        self.assertEqual(res.get('host'), 'host-small')
+
+    def test_cli_pick_with_agent_claude_skips_blocked_host(self):
+        import json
+        import os
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state = tmp_path / 'ug-state'
+            self._write_claude_state(state, 'host-a', 100.0)
+            self._write_claude_state(state, 'host-b', 20.0)
+            sensor = tmp_path / 'load.sh'
+            sensor.write_text(
+                '#!/usr/bin/env bash\n'
+                'printf "host-a cores=8 load=0.5 0.5 0.5\\n"\n'
+                'printf "host-b cores=8 load=3.0 3.0 3.0\\n"\n'
+            )
+            cfg_path = tmp_path / 'fleet.json'
+            cfg_path.write_text(json.dumps({
+                'host_caps': {'host-a': 4, 'host-b': 4},
+                'host_load_ceilings': {'host-a': 12, 'host-b': 12},
+                'worker_placement': {
+                    'order': ['host-a', 'host-b'],
+                    'load_sensor': str(sensor),
+                    'recent_file': str(tmp_path / 'recent.json'),
+                    'repos': {},
+                },
+            }))
+            env = {
+                **os.environ,
+                'USAGE_GATE_STATE': str(state),
+                'WORKER_PLACEMENT_COUNT_WORKERS': '0',
+                'WORKER_PLACEMENT_SHIP_LOCAL': str(tmp_path / 'none.json'),
+            }
+            proc = subprocess.run(
+                [sys.executable, str(Path(wp.__file__)), 'pick', '--json', '--agent', 'claude', '--config', str(cfg_path)],
+                capture_output=True, text=True, env=env, timeout=30, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = json.loads(proc.stdout)
+            self.assertEqual(out.get('host'), 'host-b')
+            self.assertIn('skip host-a (claude usage-gate blocked: headroom=0)', proc.stderr)
+
+    def test_provider_headroom_normalizes_slash_variant_and_rejects_invalid_host(self):
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as state:
+            self._write_claude_state(state, 'host-a', 100.0)
+            self._write_claude_state(state, 'host-b', 20.0)
+            res, _ = self._run_pick(
+                state, agent='claude/opus', loads={'host-a': 0.5, 'host-b': 3.0}, local_host=None,
+            )
+            self.assertTrue(res.get('ok'), res)
+            self.assertEqual(res.get('host'), 'host-b')
+            with mock.patch.dict(os.environ, {'USAGE_GATE_STATE': state}):
+                self.assertIsNone(wp.provider_headroom('../escape', 'claude'))
+
+    def test_worker_startup_pick_host_only_forwards_agent(self):
+        import json
+        import os
+        import subprocess
+
+        startup = Path(wp.__file__).parent / 'worker-startup.sh'
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state = tmp_path / 'ug-state'
+            self._write_claude_state(state, 'host-a', 100.0)
+            self._write_claude_state(state, 'host-b', 25.0)
+            sensor = tmp_path / 'load.sh'
+            sensor.write_text(
+                '#!/usr/bin/env bash\n'
+                'printf "host-a cores=8 load=0.5 0.5 0.5\\n"\n'
+                'printf "host-b cores=8 load=3.0 3.0 3.0\\n"\n'
+            )
+            cfg_path = tmp_path / 'fleet.json'
+            cfg_path.write_text(json.dumps({
+                'host_caps': {'host-a': 4, 'host-b': 4},
+                'host_load_ceilings': {'host-a': 12, 'host-b': 12},
+                'worker_placement': {
+                    'order': ['host-a', 'host-b'],
+                    'load_sensor': str(sensor),
+                    'recent_file': str(tmp_path / 'recent.json'),
+                    'repos': {},
+                },
+            }))
+            spec_path = tmp_path / 'spec.md'
+            spec_path.write_text('Worker role: fullstack-dev\n\nSimple task.\n')
+            env = {
+                **os.environ,
+                'FLEET_WATCH_CONFIG': str(cfg_path),
+                'USAGE_GATE_STATE': str(state),
+                'WORKER_PLACEMENT_COUNT_WORKERS': '0',
+                'WORKER_PLACEMENT_SHIP_LOCAL': str(tmp_path / 'none.json'),
+            }
+            proc = subprocess.run(
+                ['bash', str(startup), '--pick-host-only', '--spec', str(spec_path), '--agent', 'claude'],
+                capture_output=True, text=True, env=env, timeout=30, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn('worker-placement: host=host-b', proc.stdout)
+            self.assertIn('skip host-a (claude usage-gate blocked: headroom=0)', proc.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()

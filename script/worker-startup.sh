@@ -3,7 +3,7 @@
 # Config: FLEET_PULL_CONFIG or script/fleet-pull.config.json (copy from fleet-pull.config.example.json).
 # Usage:
 #   worker-startup.sh --host-check
-#   worker-startup.sh --pick-host-only --spec FILE
+#   worker-startup.sh --pick-host-only --spec FILE [--repo SELECTOR] [--agent NAME]
 #   worker-startup.sh --close-after-fails --repo owner/name --pr N --comment-file FILE
 #   worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV]
 #         [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER]
@@ -549,7 +549,7 @@ print_worker_spread() {
 }
 
 pick_host_only() {
-  local spec='' repo=''
+  local spec='' repo='' agent=''
   while [ $# -gt 0 ]; do
     case "$1" in
       --spec)
@@ -560,12 +560,16 @@ pick_host_only() {
         [ $# -ge 2 ] || die "need --repo SELECTOR"
         repo=$2
         shift 2 ;;
-      *) die "usage: worker-startup.sh --pick-host-only --spec FILE [--repo SELECTOR]" ;;
+      --agent)
+        [ $# -ge 2 ] || die "need --agent NAME"
+        agent=$2
+        shift 2 ;;
+      *) die "usage: worker-startup.sh --pick-host-only --spec FILE [--repo SELECTOR] [--agent NAME]" ;;
     esac
   done
   [ -f "$spec" ] || die "spec file not found: $spec"
   refuse_short_repo_id "$repo"
-  apply_worker_placement "$spec" "$repo"
+  apply_worker_placement "$spec" "$repo" '' "$agent"
 }
 
 # --- fleet-pull cache: a --run start within FLEET_PULL_TTL_SEC (default 180) of the last clean pull skips the pull (#2524) ---
