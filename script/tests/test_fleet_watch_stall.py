@@ -1864,6 +1864,17 @@ class SizeBudgets(unittest.TestCase):
         self.assertEqual(self.run_pass(state, T0, manager, T0 - 9000), ([], []))
         self.assertEqual(self.calls, [])
 
+    def test_a_standing_verifier_waiting_at_its_prompt_is_left_alone(self):
+        w = sized_worker('verifier')
+        state = {'standing_verifiers': {'host-b': {'dispatch_id': 'disp_verifier'}},
+                 'stall_budget': {'disp_verifier': {'first_seen': T0 - 9000}}}
+        self.assertEqual(self.run_pass(state, T0, w, T0 - 9000, 'verifier'), ([], []))
+        self.assertEqual(self.calls, [])
+        # The same row with no standing record is past every verifier budget.
+        del state['standing_verifiers']
+        _notices, bits = self.run_pass(state, T0, w, T0 - 9000, 'verifier')
+        self.assertEqual(bits, ['budget_nudge=disp_verifier', 'budget_urgent=disp_verifier:runtime'])
+
     def test_no_stall_config_means_no_validation(self):
         w = sized_worker('S')
         self.assertEqual(fw.worker_budget_pass({}, {}, T0 + 9000, [w], {'term_fix': T0 * 1000}, self.rpc), ([], []))

@@ -5683,6 +5683,9 @@ def worker_budget_pass(config, state, now, workers, term_times, rpc_call, childr
     floor_nudge, _urgent, floor_runtime = (min(stall_budget_seconds(config, name)[i] for name in STALL_BUDGET_MINUTES)
                                            for i in range(3))
     notices, log_bits, live = [], [], set()
+    # A standing verifier waits at its prompt between PRs by design: no silence or runtime budget fits it.
+    standing = {rec.get('dispatch_id') for rec in (state.get('standing_verifiers') or {}).values()
+                if isinstance(rec, dict)}
 
     def send(w, handle, text):
         if not handle:
@@ -5715,7 +5718,7 @@ def worker_budget_pass(config, state, now, workers, term_times, rpc_call, childr
         rec.setdefault('first_seen', now)
         title = str(w.get('_task_title') or w.get('title') or '').strip()
         # A held dispatch is left alone, as in worker_stall_pass. The roles the worker limits exempt carry no size.
-        if (did in skip or release_held(state, did) or _builder_role(w) in EXEMPT_WORKER_ROLES
+        if (did in skip or did in standing or release_held(state, did) or _builder_role(w) in EXEMPT_WORKER_ROLES
                 or 'regression' in title.lower()):
             continue
         handle, last_s = worker_output_clock(w, term_times)
