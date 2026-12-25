@@ -586,7 +586,8 @@ check 'fleet-health-daily is disabled off the coordinator' test "$(fh_row | sed 
 FAKE_HOSTNAME=coord-host bash "$script" --install >/dev/null 2>&1
 fh_first=$(fh_row)
 check 'fleet-health-daily is enabled on the coordinator' test "$(sed -n 3p <<<"$fh_first")" = True
-check 'fleet-health-daily runs daily at 04:00' test "$(sed -n 2p <<<"$fh_first")" = '0 4 * * *'
+check 'fleet-health-daily runs at 04:00 and 16:00' test "$(sed -n 2p <<<"$fh_first")" = '0 4,16 * * *'
+check 'fleet-health-daily recovers what it can' grep -q -- '--auto-heal' <<<"$fh_first"
 check 'fleet-health-daily fits the Orca 600s cap' test "$(sed -n 4p <<<"$fh_first")" -le 600
 check 'fleet-health-daily uses the trace wrapper' grep -q 'automation-precheck-wrapper.sh' <<<"$fh_first"
 check 'fleet-health-daily writes where team-audit.sh reads' grep -qF "script/fleet-health-check.sh --out-dir $HOME/.local/state/agent-team" <<<"$fh_first"

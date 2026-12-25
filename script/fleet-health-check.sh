@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Daily health check of every configured fleet host (#2901). Read only on the hosts: it never repairs anything.
+# Health check of every configured fleet host, run twice a day (#2901, #2991). Read only on the hosts: it repairs nothing
+# unless --auto-heal is given.
 # Writes fleet-health-daily.json and fleet-health-daily.md, then prints one summary.
 #
-# Usage: fleet-health-check.sh [--json | --md | --check] [--out-dir <dir>]
+# Usage: fleet-health-check.sh [--json | --md | --check] [--auto-heal] [--out-dir <dir>]
 #   (no flag)        print one line per host and one per alert
 #   --check          print only the P0 and P1 alerts, nothing when all is healthy
 #   --json, --md     print that report
+#   --auto-heal      one recovery pass per host with a recoverable finding, then a new check of that host
 #   --out-dir <dir>  where the two reports go (default ${XDG_STATE_HOME:-~/.local/state}/agent-team)
 # Exit 0 healthy (P2 notes allowed), 1 at least one P0 or P1 alert, 2 usage, config or write error.
 #
@@ -14,14 +16,22 @@
 # orca_daemon_mismatch), a dead GitHub runner, an unreachable database, or a reading that is missing.
 # P2 high load, low free RAM, dead worktrees, orphan headless browsers.
 #
+# --auto-heal runs script/fleet-health-heal.sh once on each host with a recoverable finding: a Claude account of another
+# organization, at 99 percent or with no reading, a Node that is missing or not the pinned one, dead worktrees, LOW_DISK,
+# a bad wrap-up-daily, orca_daemon_mismatch on an idle host, a dead runner. Each such host is then checked again, so the
+# reports show the state after it. The JSON gets heals [{host, check, action, status, detail}] with status healed, failed
+# or deferred, and the Markdown gets "## Auto-recovery".
+#
 # Hosts and repos: the first of FLEET_HEALTH_CONFIG, FLEET_PULL_CONFIG, ~/.claude/state/fleet-pull.config.json,
 # ${AGENT_STATE_DIR:-~/agent-state}/fleet-pull.json and script/fleet-pull.config.json. This host is always added.
 # Env:
 #   FLEET_HEALTH_HOSTS       host names (space or comma separated) in place of the config's; nothing is added
 #   FLEET_HEALTH_DB_PROBE    host:port targets every host must reach over TCP. Never a URL, never a password
 #   FLEET_HEALTH_TIMEOUT     seconds allowed for one host (default 90)
+#   FLEET_HEALTH_HEAL_TIMEOUT  seconds allowed for the recovery pass of one host (default 280). Two checks, the pass and
+#                            the copy of the usage reading stay inside the 600 seconds Orca gives the automation
 # Test seams: FLEET_HEALTH_SSH (ssh), FLEET_HEALTH_AGENTS_CMD (check-fleet-agents.py), FLEET_HEALTH_LOCAL_HOST (this
-# host's name), FLEET_HEALTH_PATH (PATH of the probe).
+# host's name), FLEET_HEALTH_PATH (PATH of the probe), FLEET_HEALTH_USAGE_GATE (usage-gate.py).
 #
 # The same file is the probe: it is sent over ssh on stdin and run as `bash -s -- --probe <db targets> <repo>...`.
 # The probe prints "<key> <value>" lines and never prints what a login command said, so no token leaves a host.
@@ -123,6 +133,14 @@ probe_versions() {
   done
 }
 
+# "node_pin agree|differ": the node of the home folder against the nodejs line of ~/.tool-versions. Only --auto-heal reads it.
+probe_node_pin() {
+  local pin
+  pin=$(awk '$1 == "nodejs" { print $2; exit }' "$HOME/.tool-versions" 2>/dev/null)
+  case "$pin" in '' | *[!0-9.]*) return 0 ;; esac
+  case "$(cd "$HOME" && bounded 15 node --version 2>/dev/null)" in "v$pin") echo "node_pin agree" ;; *) echo "node_pin differ" ;; esac
+}
+
 probe_host_check() { # <dotfiles> <db targets>
   local dotfiles=$1 target args=()
   for target in $2; do args+=(--probe-tcp "$target"); done
@@ -147,7 +165,7 @@ probe_main() { # <db targets> <repo>...
   os=$(uname -s)
   echo "os $os"
   # All parts run at once. Each prints in one write when it ends, so a slow part never costs the host the others.
-  for part in "probe_resources $os" probe_wrap_up probe_browsers probe_runners probe_versions \
+  for part in "probe_resources $os" probe_wrap_up probe_browsers probe_runners probe_versions probe_node_pin \
     "probe_login claude claude auth status" "probe_login gh gh auth status" "probe_login codex codex login status"; do
     # shellcheck disable=SC2086 # the parts above are fixed words
     { work=$($part 2>/dev/null); [ -z "$work" ] || printf '%s\n' "$work"; } &
@@ -167,12 +185,14 @@ usage() { sed -n '/^# Usage:/,/^# Exit /s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; }
 die() { echo "fleet-health-check: $*" >&2; exit 2; }
 
 view=summary
+auto_heal=0
 out_dir=${XDG_STATE_HOME:-$HOME/.local/state}/agent-team
 while [ $# -gt 0 ]; do
   case "$1" in
     --json | --md | --check)
       [ "$view" = summary ] || die "use only one of --json, --md and --check"
       view=${1#--}; shift ;;
+    --auto-heal) auto_heal=1; shift ;;
     --out-dir)
       [ -n "${2:-}" ] || die "--out-dir needs a folder"
       out_dir=$2; shift 2 ;;
@@ -183,16 +203,19 @@ done
 command -v python3 >/dev/null 2>&1 || die "python3 is required"
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-python3 - "$here" "$view" "$out_dir" <<'PY'
+python3 - "$here" "$view" "$out_dir" "$auto_heal" <<'PY'
 import json, os, re, shlex, signal, socket, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 HERE, VIEW, OUT_DIR = sys.argv[1:4]
+AUTO_HEAL = sys.argv[4] == "1"
 ENV = os.environ
 DISK_P0_GB, DISK_P1_GB, WRAP_UP_MAX_HOURS = 50, 100, 16
+CLAUDE_CEILING, PUBLISH_TIMEOUT = 99, 35
 LOAD_PER_CORE, RAM_MIN_GB = 2, 1
 HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]*")
+RUNNER_RE = re.compile(r"actions-runner[A-Za-z0-9._-]*")
 TARGET_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*:[0-9]{1,5}")
 SECRET_RE = re.compile(
     r"\b(?:gh[a-z]_|github_pat_|sk-|xox[a-z]-|AKIA|ya29\.|eyJ)[A-Za-z0-9._\-]+"
@@ -261,18 +284,25 @@ def run(cmd, timeout, stdin=None, env=None):
         return p.communicate()[0], None
 
 
+def is_local(host):
+    return host.lower() == LOCAL.lower()
+
+
+def run_on(host, name, args, timeout):
+    """Run a script of this folder on the host, sent on stdin. Returns what run() returns."""
+    with open(os.path.join(HERE, name)) as f:
+        script = f.read()
+    cmd = ["bash", "-s", "--", *args]
+    if is_local(host):
+        return run(cmd, timeout, script, {**ENV, "FLEET_HEALTH_DOTFILES": os.path.dirname(HERE)})
+    remote = " ".join(shlex.quote(a) for a in cmd)
+    return run([ENV.get("FLEET_HEALTH_SSH") or "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, remote],
+               timeout, script)
+
+
 def probe(host):
     """Run this script's --probe on the host. Returns (lines by key, problem or None)."""
-    args = ["--probe", " ".join(DB_TARGETS), *REPOS]
-    with open(os.path.join(HERE, "fleet-health-check.sh")) as f:
-        script = f.read()
-    if host.lower() == LOCAL.lower():
-        out, rc = run(["bash", "-s", "--", *args], TIMEOUT, script,
-                      {**ENV, "FLEET_HEALTH_DOTFILES": os.path.dirname(HERE)})
-    else:
-        remote = " ".join(shlex.quote(a) for a in ["bash", "-s", "--", *args])
-        out, rc = run([ENV.get("FLEET_HEALTH_SSH") or "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, remote],
-                      TIMEOUT, script)
+    out, rc = run_on(host, "fleet-health-check.sh", ["--probe", " ".join(DB_TARGETS), *REPOS], TIMEOUT)
     got = {}
     for line in out.splitlines():
         key, _, value = line.partition(" ")
@@ -393,7 +423,7 @@ def check_claude(got, host, agents):
     # borrowed from another host is "same-org-peer:<other>" and proves nothing about this login.
     source = str(gate.get("source", ""))
     own_reading = source.startswith("ssh:") or source.endswith(f"/hosts/{host}/claude-rate-limits.json")
-    if got.get("login_claude") == ["out"] and got["os"] == ["Darwin"] and host.lower() != LOCAL.lower() \
+    if got.get("login_claude") == ["out"] and got["os"] == ["Darwin"] and not is_local(host) \
             and own_reading and not gate.get("carried"):
         # ssh cannot open a Mac's login keychain, so "logged out" proves nothing there. The host's own fresh reading does.
         return "ok", f"fresh usage reading from the host, usage gate {verdict} (ssh cannot read the Mac keychain)"
@@ -480,7 +510,105 @@ def check_all(host):
         rows.append(("toolchain", *check_toolchain(got, facts)))
         rows.append(("runners", *check_runners(got, facts)))
     checks = [{"name": n, "level": level, "detail": clean(detail)} for n, level, detail in rows]
+    RECOVERABLE[host] = {} if problem else recoverable(got, agents, facts, checks)
     return {"host": host, "status": status_of(checks), "reachable": problem is None, "facts": facts, "checks": checks}
+
+
+def claude_reason(got, agents, level):
+    """Why another Claude account may help this host, or None."""
+    if agents is None or got.get("login_claude") in (["missing"], ["timeout"]):
+        return None
+    gate = agents.get("claude")
+    gate = gate if isinstance(gate, dict) else {}
+    if "account_mismatch" in agents["alerts"]:
+        return "mismatch"
+    if level == "P1":
+        return "no-reading"
+    used = gate.get("weekly_used")
+    return "exhausted" if isinstance(used, (int, float)) and used >= CLAUDE_CEILING else None
+
+
+def recoverable(got, agents, facts, checks):
+    """{check: arguments for fleet-health-heal.sh} for the findings it can work on."""
+    row = {c["name"]: c for c in checks}
+    alert = lambda name: row[name]["level"] in ("P0", "P1")
+    found = {}
+    reason = claude_reason(got, agents, row["claude"]["level"])
+    if reason:
+        found["claude"] = ["--claude-reason", reason]
+    if facts["versions"].get("node") in ("missing", "unreadable") or got.get("node_pin") == ["differ"]:
+        found["toolchain"] = []
+    if alert("disk") and "disk_free_gb" in facts:
+        found["disk"] = []
+    if facts.get("dead_worktrees"):
+        found["worktrees"] = []
+    if alert("wrap_up"):
+        found["wrap_up"] = []
+    pid = re.search(r"orca_daemon_mismatch \S+ \S+ (\d+)\.", row["orca_daemon"]["detail"])
+    if pid:
+        found["orca_daemon"] = ["--daemon-pid", pid[1]]
+    dead = [name for name, state in facts.get("runners", {}).items() if state == "dead" and RUNNER_RE.fullmatch(name)]
+    if dead:
+        found["runners"] = [arg for name in dead for arg in ("--runner", name)]
+    return found
+
+
+def share_reading(host, reason):
+    """After an account switch: drop this host's cached reading of the other one and send it the coordinator's."""
+    state = ENV.get("USAGE_GATE_STATE") or os.path.expanduser("~/.claude/state/usage-gate")
+    try:
+        os.unlink(os.path.join(state, "hosts", host.lower(), "claude-rate-limits.json"))
+    except OSError:
+        pass  # no cached reading
+    if is_local(host):
+        return ""
+    if reason == "no-reading":
+        # A sent reading looks like the host's own, so it would hide a login that is really gone.
+        return ", no shared reading sent"
+    gate = ENV.get("FLEET_HEALTH_USAGE_GATE") or os.path.join(HERE, "usage-gate.py")
+    _, rc = run([gate, "publish", "--host", host], PUBLISH_TIMEOUT)
+    return ", shared reading sent" if rc == 0 else ", the shared reading could not be sent"
+
+
+def heal(host):
+    """One recovery pass on the host. Returns its heals."""
+    found = RECOVERABLE[host]
+    args = ["--budget", str(HEAL_TIMEOUT), "--org", ORG, *(["--coordinator"] if is_local(host) else [])]
+    if set(found) & {"disk", "worktrees", "wrap_up"}:
+        args += [arg for repo in REPOS for arg in ("--repo", repo)]
+    out, _ = run_on(host, "fleet-health-heal.sh", args + [arg for extra in found.values() for arg in extra] + list(found),
+                    HEAL_TIMEOUT + 15)
+    heals = []
+    for line in out.splitlines():
+        part = line.split("\t")
+        if len(part) != 5 or part[0] != "heal" or part[1] not in found or part[2] not in ("healed", "failed", "deferred"):
+            continue
+        _, check, status, action, detail = part
+        if check == "claude" and status == "healed":
+            detail += share_reading(host, found["claude"][1])
+        heals.append({"host": host, "check": check, "action": clean(action), "status": status, "detail": clean(detail)})
+    for check in found:
+        if not any(h["check"] == check for h in heals):
+            heals.append({"host": host, "check": check, "action": "recovery pass", "status": "failed",
+                          "detail": "the pass gave no result for this check"})
+    return heals
+
+
+def confirm(heals, again):
+    """A heal counts only when the new check agrees."""
+    for h in heals:
+        if h["status"] != "healed":
+            continue
+        if not again[h["host"]]["reachable"]:
+            h["status"], h["detail"] = "failed", h["detail"] + ", but the host could not be checked again"
+        elif h["check"] not in RECOVERABLE[h["host"]]:
+            continue
+        elif h["check"] == "runners" and h["action"].split()[-1] not in RECOVERABLE[h["host"]]["runners"]:
+            continue  # this runner is back, another one is still dead
+        elif h["check"] in ("disk", "worktrees", "wrap_up"):
+            h["status"], h["detail"] = "deferred", h["detail"] + ", the check still finds work, the next run goes on"
+        else:
+            h["status"], h["detail"] = "failed", h["detail"] + ", but the check still fails"
 
 
 def status_of(items):
@@ -494,6 +622,8 @@ def summary_lines(report):
                           (("disk_gb", "disk_free_gb"), ("ram_gb", "ram_free_gb"), ("load", "load1")) if key in f)
         yield f"{h['host']}: {h['status']}{numbers}"
     yield from alert_lines(report["alerts"])
+    for h in report.get("heals", []):
+        yield f"{h['status']} {h['host']} {h['check']}: {h['action']}, {h['detail']}"
 
 
 def alert_lines(alerts):
@@ -504,6 +634,10 @@ def markdown(report):
     cell = lambda text: text.replace("|", "\\|")
     lines = ["# Fleet health", "", f"{report['generated_at']}: **{report['status']}**", "", "## Alerts", ""]
     lines += [f"* {line}" for line in alert_lines(report["alerts"])] or ["No alerts."]
+    if "heals" in report:
+        lines += ["", "## Auto-recovery", ""]
+        lines += [f"* {h['status']}: {h['host']} {h['check']}, {h['action']}. Result: {h['detail']}." for h in report["heals"]] or \
+            ["Nothing to recover."]
     for h in report["hosts"]:
         lines += ["", f"## {h['host']}: {h['status']}", "", "| Check | Level | Detail |", "| :-- | :-- | :-- |"]
         lines += [f"| {c['name']} | {c['level']} | {cell(c['detail'])} |" for c in h["checks"]]
@@ -536,19 +670,40 @@ if not all(HOST_RE.fullmatch(h) for h in HOSTS):
 DB_TARGETS = words(ENV.get("FLEET_HEALTH_DB_PROBE"))
 if not all(TARGET_RE.fullmatch(t) for t in DB_TARGETS):
     die("FLEET_HEALTH_DB_PROBE must be host:port only")  # the value may hold a password, so it is never printed
-try:
-    TIMEOUT = float(ENV.get("FLEET_HEALTH_TIMEOUT") or 90)
-    if not 0 < TIMEOUT <= 3600:
-        raise ValueError
-except ValueError:
-    die("FLEET_HEALTH_TIMEOUT must be a number of seconds from 1 to 3600")
+
+
+def seconds(name, default):
+    try:
+        value = float(ENV.get(name) or default)
+        if not 0 < value <= 3600:
+            raise ValueError
+    except ValueError:
+        die(f"{name} must be a number of seconds from 1 to 3600")
+    return value
+
+
+TIMEOUT = seconds("FLEET_HEALTH_TIMEOUT", 90)
+HEAL_TIMEOUT = max(int(seconds("FLEET_HEALTH_HEAL_TIMEOUT", 280)), 1)
+RECOVERABLE = {}  # host: what recoverable() found in its last check
 
 with ThreadPoolExecutor(max_workers=len(HOSTS)) as pool:
     hosts = list(pool.map(check_all, HOSTS))
+    heals = []
+    sick = [host for host in HOSTS if RECOVERABLE[host]] if AUTO_HEAL else []
+    if sick:
+        # The organization every host should use is the one of the Claude account active on this host.
+        ORG = run_on(LOCAL, "fleet-health-heal.sh", ["--active-org"], 25)[0].strip() \
+            if any("claude" in RECOVERABLE[host] for host in sick) else ""
+        heals = [h for rows in pool.map(heal, sick) for h in rows]
+        again = dict(zip(sick, pool.map(check_all, sick)))
+        hosts = [again.get(h["host"], h) for h in hosts]
+        confirm(heals, again)
 alerts = sorted(({"level": c["level"], "host": h["host"], "check": c["name"], "detail": c["detail"]}
                  for h in hosts for c in h["checks"] if c["level"].startswith("P")), key=lambda a: a["level"])
 report = {"schema": 1, "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
           "status": status_of(alerts), "hosts": hosts, "alerts": alerts}
+if AUTO_HEAL:
+    report["heals"] = heals
 as_json, as_md = json.dumps(report, indent=2) + "\n", markdown(report)
 try:
     os.makedirs(OUT_DIR, exist_ok=True)

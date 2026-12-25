@@ -215,6 +215,155 @@ env -i HOME="$bare" PATH=/usr/bin:/bin FLEET_ORCA_APP_BIN="$bare/app" bash "$roo
 grep -Fxq "version node 77.1.2" "$tmp/probe" || fail "node in the asdf shims is not found: $(grep 'version node' "$tmp/probe")"
 grep -Fxq "version orca 77.3.4" "$tmp/probe" || fail "an old orca copy wins: $(grep 'version orca' "$tmp/probe")"
 
+# --- --auto-heal (#2991): one pass per host with a recoverable finding, a new check, and only solved alerts go away.
+export FLEET_ORCA_APP_BIN="$tmp/app" APP_PATH_DIRS="$tmp/apps" FLEET_PROBE_OS=Darwin FLEET_PROBE_KILL_CMD="$tmp/bin/fakekill"
+export FLEET_HEALTH_USAGE_GATE="$tmp/bin/usage-gate" HEAL_LOG="$tmp/heal.log"
+unset USAGE_GATE_STATE FLEET_ORCA_SUPPORT_DIR FLEET_ORCA_WAIT_SECS FLEET_PROBE_PS_CMD FLEET_PROBE_LAUNCHCTL_CMD NODE_MODULES_STORE_ROOT
+log='echo "$(basename "$HOME") $(basename "$0") $*" >> "$HEAL_LOG"; '
+stub orca 'case "$1 $2" in
+  "account list") cat "$HOME/accounts" ;;
+  "account select") '"$log"'cp "$HOME/agents.healed" "$HOME/agents.json"; [ ! -f "$HOME/leaves" ] || : > "$HOME/unreachable" ;;
+  "orchestration worker-list") cat "$HOME/workers" ;;
+  "terminal list") echo "{\"ok\":true,\"result\":{\"terminals\":[],\"truncated\":false}}" ;;
+  *) echo orca v1.2.3 ;;
+esac'
+stub asdf "$log"'printf "#!/bin/sh\necho v77.1.2\n" > "$HOME/bin/node"'
+stub launchctl '[ "$1" != list ] || { echo "PID Status Label"; exit; }; '"$log"'cp "$HOME/ps.healed" "$HOME/ps"'
+stub osascript "$log"
+stub fakekill "$log"'grep -v "^$1 " "$HOME/ps" > "$HOME/ps.new"; mv "$HOME/ps.new" "$HOME/ps"'
+stub open "$log"'echo "fleet-host-check: 9 passed, 0 failed" > "$HOME/hostcheck"'
+stub usage-gate "$log"
+stub ps 'case "$*" in
+  "-ww -o args= -p "*) awk -v p="${*: -1}" "\$1 == p { \$1 = \$2 = \"\"; sub(/^ +/, \"\"); print; f = 1 } END { exit !f }" "$HOME/ps" ;;
+  *pid=*) cat "$HOME/ps" ;;
+  *) sed -E "s/^[0-9]+ [0-9]+ //" "$HOME/ps" ;;
+esac'
+chmod +x "$tmp"/bin/*
+mkdir -p "$tmp/app"; cp "$tmp/bin/orca" "$tmp/app/orca"
+accounts() { # <file> <own org>
+  printf '{"ok":true,"result":{"claude":{"accounts":[],"activeAccountId":null,"systemDefaultOrganizationUuid":"%s"},"rateLimits":{"claude":{"weekly":{"usedPercent":5}}},"note":"%s"}}\n' "$2" "$secret" > "$1"
+}
+accounts "$HOME/accounts" ORG
+sick() { # every host broken in the way its name says
+  : > "$HEAL_LOG"
+  local host daemon
+  for host in hacct hout hnode hrunner hdaemon hbusy hdisk hwell; do
+    rm -rf "${f:?}/$host"; healthy "$host"
+    cp -R "$root/script/lib" "$f/$host/dotfiles/script/"
+    echo '{"ok":true,"result":{"workers":[],"scope":{"source":"all"}}}' > "$f/$host/workers"
+    accounts "$f/$host/accounts" ORG
+  done
+  cp "$f/hacct/agents.json" "$f/hacct/agents.healed"
+  agents hacct allowed "ssh:hacct" true true '"account_mismatch"'
+  echo 1 > "$f/hout/claude.rc" # signed out: no account of the organization, a person must sign in
+  agents hout unknown "ssh:hout" false true '"claude_unknown"'
+  accounts "$f/hout/accounts" other
+  echo 'nodejs 77.1.2' > "$f/hnode/.tool-versions"
+  printf '#!/bin/sh\nexit 126\n' > "$f/hnode/bin/node"; chmod +x "$f/hnode/bin/node"
+  cp "$f/hrunner/ps" "$f/hrunner/ps.healed"
+  echo "1 0 /sbin/launchd" > "$f/hrunner/ps"
+  echo "gui/actions.runner.x.plist" > "$f/hrunner/actions-runner-app/.service"
+  for host in hdaemon hbusy; do
+    daemon="$f/$host/Library/Application Support/orca/daemon-host/macos/terminal-host-old/bin/orca-terminal-host"
+    echo "42 1 $daemon --listen x" >> "$f/$host/ps"
+    printf '%s\n' "FAIL orca-daemon: orca_daemon_mismatch app-old app-new 42. Reopen Orca" "fleet-host-check: 8 passed, 1 failed" > "$f/$host/hostcheck"
+  done
+  echo '{"ok":true,"result":{"workers":[{}],"scope":{"source":"all"}}}' > "$f/hbusy/workers"
+  echo 52428799 > "$f/hdisk/disk_kb"
+  echo "stale tree" > "$f/hdisk/stale"
+  wrap_end hdisk "$two_hours" 1
+  printf '%s\n' 'echo "$(basename "$HOME") wrap-up $*" >> "$HEAL_LOG"; : > "$HOME/stale"; echo 209715200 > "$HOME/disk_kb"' \
+    '[ "$1" != --daily ] || echo "$(date +%Y-%m-%dT%H:%M:%S%z) wrap-up-daily [7] round ok: repos=1" >> "$WRAP_UP_DAILY_LOG"' > "$f/hdisk/dotfiles/script/wrap-up.sh"
+}
+heal_run() { FLEET_HEALTH_HOSTS="hacct hout hnode hrunner hdaemon hbusy hdisk hwell" FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" run "$@"; }
+
+sick
+heal_run
+[ "$rc" = 1 ] || { cat "$tmp/stderr" >&2; fail "broken fleet exits $rc"; }
+[ ! -s "$HEAL_LOG" ] || { cat "$HEAL_LOG" >&2; fail "the check changed a host without --auto-heal"; }
+if grep -Eq '"heals"|Auto-recovery|node_pin' "$tmp/out/"*; then fail "the default report mentions recovery"; fi
+for want in "P0 hdisk disk" "P1 hacct claude" "P1 hbusy orca_daemon" "P1 hdaemon orca_daemon" "P1 hdisk wrap_up" "P1 hout claude" "P1 hrunner runners"; do
+  alerts | grep -Fx "$want" >/dev/null || fail "not broken as planned: $want"
+done
+
+heal_run --auto-heal
+[ "$rc" = 1 ] || { cat "$tmp/stderr" >&2; fail "--auto-heal exits $rc with two alerts left"; }
+[ "$(alerts)" = "$(printf '%s\n' "P1 hbusy orca_daemon" "P1 hout claude")" ] || { cat "$tmp/out/fleet-health-daily.md" >&2; fail "wrong alerts after --auto-heal"; }
+python3 -c 'import json,sys
+report = json.load(open(sys.argv[1]))
+for h in report["heals"]:
+    assert sorted(h) == ["action", "check", "detail", "host", "status"], h
+    print(h["host"], h["check"], h["status"])' "$tmp/out/fleet-health-daily.json" | sort -u > "$tmp/got"
+cat > "$tmp/want" <<'WANT'
+hacct claude healed
+hbusy orca_daemon deferred
+hdaemon orca_daemon healed
+hdisk disk healed
+hdisk worktrees healed
+hdisk wrap_up healed
+hnode toolchain healed
+hout claude failed
+hrunner runners healed
+WANT
+diff "$tmp/want" "$tmp/got" >&2 || { cat "$tmp/out/fleet-health-daily.md" >&2; fail "heals differ from the expected list"; }
+for want in "hacct orca account select --agent claude --account system" "hnode asdf install nodejs 77.1.2" "hdaemon fakekill 42" "hdisk wrap-up --daily"; do
+  [ "$(grep -Fxc "$want" "$HEAL_LOG")" = 1 ] || { cat "$HEAL_LOG" >&2; fail "not run exactly once: $want"; }
+done
+[ "$(grep -c 'usage-gate publish' "$HEAL_LOG")" = 1 ] && grep -F "usage-gate publish --host hacct" "$HEAL_LOG" >/dev/null || fail "the shared reading must go to hacct only"
+if grep -Eq '^(hwell|hbusy) ' "$HEAL_LOG"; then fail "a healthy or a busy host was changed"; fi
+said "## Auto-recovery"
+said "* healed: hdaemon orca_daemon, restart Orca and end the old terminal daemon. Result:"
+said "active workers: 1"
+if grep -Eq ' --? |–|—|^- ' "$tmp/out/fleet-health-daily.md"; then fail "dash used as punctuation in the recovery report"; fi
+no_leak auto-heal
+
+# A heal that ran but changed nothing is a failure, and it is tried once only.
+sick
+cp "$f/hacct/agents.json" "$f/hacct/agents.healed"
+FLEET_HEALTH_HOSTS=hacct FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" run --auto-heal
+[ "$(alerts)" = "P1 hacct claude" ] || fail "an alert that is still true was cleared"
+said "but the check still fails"
+[ "$(grep -c 'account select' "$HEAL_LOG")" = 1 ] || fail "a failed heal was tried again"
+
+# Two dead runners, one comes back: only the other one counts as failed.
+sick
+mkdir -p "$f/hrunner/actions-runner-two"; : > "$f/hrunner/actions-runner-two/.runner"
+FLEET_HEALTH_HOSTS=hrunner FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" run --auto-heal
+[ "$(alerts)" = "P1 hrunner runners" ] || fail "the second dead runner lost its alert"
+said "* healed: hrunner runners, restart GitHub runner actions-runner-app."
+said "* failed: hrunner runners, restart GitHub runner actions-runner-two."
+
+# A host that is gone after the pass was never confirmed, so nothing on it counts as healed.
+sick
+: > "$f/hacct/leaves"
+FLEET_HEALTH_HOSTS=hacct FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" run --auto-heal
+[ "$(alerts)" = "P0 hacct ssh" ] || fail "the host that left has the wrong alerts"
+said "* failed: hacct claude"
+said "but the host could not be checked again"
+
+# A host with no reading at all gets no shared one: it would look like the host's own and hide a real sign out.
+sick
+cp "$f/hout/agents.json" "$f/hacct/agents.json"; cp "$f/hout/agents.json" "$f/hacct/agents.healed"
+FLEET_HEALTH_HOSTS=hacct FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" run --auto-heal
+[ "$(alerts)" = "P1 hacct claude" ] || fail "a host with no usage reading lost its alert"
+grep -F "account select" "$HEAL_LOG" >/dev/null || fail "the matching account was not selected"
+if grep -F publish "$HEAL_LOG" >/dev/null; then fail "a shared reading was sent to a host with no reading"; fi
+
+# Nothing to do: the section says so, and an unreachable host is left alone.
+FLEET_HEALTH_HOSTS="hwell down" FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" run --auto-heal
+said "Nothing to recover."
+[ "$(alerts)" = "P0 down ssh" ] || fail "the unreachable host lost its alert"
+
+# This host is the coordinator: a stale daemon here is never restarted.
+sick
+cp "$f/hdaemon/"{ps,hostcheck,workers} "$f/coord/"
+cp -R "$root/script/lib" "$root/script/fleet-health-heal.sh" "$tmp/copy/script/"
+rc=0
+HOME="$f/coord" FLEET_HEALTH_HOSTS=coord FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" bash "$tmp/copy/script/fleet-health-check.sh" --auto-heal --out-dir "$tmp/out" > "$tmp/stdout" 2>&1 || rc=$?
+said "* deferred: coord orca_daemon"
+said "this host is the coordinator"
+[ ! -s "$HEAL_LOG" ] || fail "Orca was touched on the coordinator"
+
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>
   [ "$rc" = 2 ] || fail "$1 exits $rc, expected 2"
