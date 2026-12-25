@@ -164,14 +164,15 @@ for mode in --apply --dry-run; do
   out=$(FAKE_LIST_SLEEP=12 FAKE_RM_SLEEP=5 BOARD_CLEAN_BUDGET_S=5 python3 "$here/board-clean.py" --fleet "$mode" 2>&1); rc=$?
   [ "$rc" -eq 0 ] && ok "budget $mode: slow discovery exits 0" || bad "budget $mode: slow discovery exits 0" "rc=$rc $out"
   grep -Fxq "$budget_line" <<<"$out" && ok "budget $mode: prints the budget line" || bad "budget $mode: prints the budget line" "$out"
-  grep -Eq '^(applied|dry-run): clean=0 keep=0' <<<"$out" && ok "budget $mode: prints the summary" || bad "budget $mode: prints the summary" "$out"
+  # The host that answers is still looked at: its card is counted in a dry run, and --apply is cut inside its slow rm.
+  grep -Eq '^(applied: clean=0|dry-run: clean=1) keep=0' <<<"$out" && ok "budget $mode: prints the summary" || bad "budget $mode: prints the summary" "$out"
   [ "$SECONDS" -lt 15 ] && ok "budget $mode: ends under the 15s step cap" || bad "budget $mode: ends under the 15s step cap" "${SECONDS}s"
 done
 
 : > "$ORCA_LOG"
 out=$(FAKE_LIST_SLEEP=4 BOARD_CLEAN_BUDGET_S=3 python3 "$here/board-clean.py" --fleet --dry-run 2>&1); rc=$?
 [ "$rc" -eq 0 ] && ok 'budget: slow first host exits 0' || bad 'budget: slow first host exits 0' "rc=$rc $out"
-grep -Fq -- '--environment up' "$ORCA_LOG" && bad 'budget: the second host is never contacted' "$(cat "$ORCA_LOG")" || ok 'budget: the second host is never contacted'
+grep -Fq -- '--environment up' "$ORCA_LOG" && ok 'budget: a slow host does not hold up the second host' || bad 'budget: a slow host does not hold up the second host' "$(cat "$ORCA_LOG")"
 
 # The budget ends inside worktree rm: no comment, exit 0, and the next round cleans the card.
 only="$tmp/only-clean.json"
