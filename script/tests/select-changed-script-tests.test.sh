@@ -902,3 +902,70 @@ case41_deleted_test_path_does_not_fallback() {
 }
 
 case41_deleted_test_path_does_not_fallback
+
+# #3008: script/lib/*.py maps by name and by reference. No match still runs the full suite.
+case42_lib_py_maps_or_falls_back() {
+  local out count rc full_suite fixture stem missing
+  out=$(list_selector_output script/lib/check-stdin-scripts.py)
+  grep -Fq 'Fallback:' <<<"$out" \
+    && fail "case42 referenced lib py must not fall back to the full suite: $out"
+  grep -Fxq 'Selected: script/tests/team-audit-regressions.test.sh' <<<"$out" \
+    || fail "case42 check-stdin-scripts.py must select team-audit-regressions.test.sh: $out"
+  count=$(script_tests_count_from_output <<<"$out")
+  full_suite=$(script_tests_count_from_output <<<"$(list_selector_output script/unmapped-helper.sh)")
+  [ "${count:-0}" -gt 0 ] || fail "case42 referenced lib py selected nothing"
+  [ "${count:-0}" -lt "${full_suite:-0}" ] \
+    || fail "case42 referenced lib py looks like the full suite ($count of $full_suite)"
+
+  # The path is built here so this file does not itself name the helper.
+  stem='zz-unreferenced-helper'
+  missing="script/lib/${stem}.py"
+  rc=0
+  out=$(list_selector_output "$missing") || rc=$?
+  [ "$rc" -eq 0 ] || fail "case42 missing unreferenced lib py must exit 0, got $rc: $out"
+  grep -Fq "Fallback: ${missing} -> full suite" <<<"$out" \
+    || fail "case42 unreferenced lib py must fall back to the full suite: $out"
+  count=$(script_tests_count_from_output <<<"$out")
+  [ "${count:-0}" -eq "${full_suite:-0}" ] \
+    || fail "case42 unreferenced want full suite $full_suite got ${count:-0}"
+
+  fixture=$(mktemp -d)
+  trap 'rm -rf "$fixture"' RETURN
+  mkdir -p "$fixture/script/tests/lib"
+  printf '#!/usr/bin/env bash\necho ok\n' >"$fixture/script/tests/widget.test.sh"
+  printf '#!/usr/bin/env bash\necho other\n' >"$fixture/script/tests/other.test.sh"
+  printf '#!/usr/bin/env bash\n. "$here/lib/relay.sh"\n' >"$fixture/script/tests/relay-user.test.sh"
+  printf '%s\n' 'cp "$root/script/lib/relay-helper.py" "$work/lib/"' >"$fixture/script/tests/lib/relay.sh"
+  printf '#!/usr/bin/env bash\necho direct\n# lib/direct-helper.py\n' >"$fixture/script/tests/direct-user.test.sh"
+
+  rc=0
+  out=$(SELECT_SCRIPT_TESTS_ROOT="$fixture" SELECT_SCRIPT_TESTS_SKIP=/dev/null \
+    bash "$root/script/select-changed-script-tests.sh" --list-only script/lib/widget.py 2>&1) || rc=$?
+  [ "$rc" -eq 0 ] || fail "case42 missing name-matched lib py must exit 0, got $rc: $out"
+  grep -Fxq 'Selected: script/tests/widget.test.sh' <<<"$out" \
+    || fail "case42 missing lib py must select its name-matched test: $out"
+  grep -Fq 'other.test.sh' <<<"$out" \
+    && fail "case42 name-matched lib py must not pull unrelated tests: $out"
+  grep -Fq 'Fallback:' <<<"$out" && fail "case42 name-matched lib py must not fall back: $out"
+
+  rc=0
+  out=$(SELECT_SCRIPT_TESTS_ROOT="$fixture" SELECT_SCRIPT_TESTS_SKIP=/dev/null \
+    bash "$root/script/select-changed-script-tests.sh" --list-only script/lib/relay-helper.py 2>&1) || rc=$?
+  [ "$rc" -eq 0 ] || fail "case42 missing relay lib py must exit 0, got $rc: $out"
+  grep -Fxq 'Selected: script/tests/relay-user.test.sh' <<<"$out" \
+    || fail "case42 lib py named only by a test lib must select that lib's tests: $out"
+  grep -Fq 'other.test.sh' <<<"$out" \
+    && fail "case42 test-lib path must not pull unrelated tests: $out"
+  grep -Fq 'Fallback:' <<<"$out" && fail "case42 test-lib path must not fall back: $out"
+
+  rc=0
+  out=$(SELECT_SCRIPT_TESTS_ROOT="$fixture" SELECT_SCRIPT_TESTS_SKIP=/dev/null \
+    bash "$root/script/select-changed-script-tests.sh" --list-only script/lib/direct-helper.py 2>&1) || rc=$?
+  [ "$rc" -eq 0 ] || fail "case42 missing direct lib py must exit 0, got $rc: $out"
+  grep -Fxq 'Selected: script/tests/direct-user.test.sh' <<<"$out" \
+    || fail "case42 lib py named by a test must select that test: $out"
+  grep -Fq 'Fallback:' <<<"$out" && fail "case42 directly referenced lib py must not fall back: $out"
+  ok "case42 script/lib python helpers map by name and reference, else the full suite"
+}
+
+case42_lib_py_maps_or_falls_back
