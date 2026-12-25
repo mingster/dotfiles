@@ -10,6 +10,8 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 
@@ -671,6 +673,70 @@ class TestPipelineSla(unittest.TestCase):
         snap = self.mod.collect_snapshot(["owner/app"], {}, now=self.now, run=fake_run)
         self.assertEqual(snap["open_prs"][0]["closing_issue_labels"], {"101": ["ready-for-agent", "size:S"], "102": ["size:M"]})
         self.assertEqual(snap["backlog"]["supply"], 0)
+
+    def _recorded_gh(self, fail: str = ""):
+        """Fake gh for two repos. Later calls answer sooner, so completion order differs from call order."""
+        lock = threading.Lock()
+        seen = {"calls": [], "live": 0, "peak": 0}
+
+        def answer(cmd):
+            joined = " ".join(cmd)
+            if fail and fail in joined:
+                return subprocess.CompletedProcess(cmd, 1, "", "HTTP 502")
+            if cmd[1:3] == ["issue", "view"]:
+                num = int(cmd[3])
+                if num % 7 == 0:  # an unreadable issue is left out, as before
+                    return subprocess.CompletedProcess(cmd, 1, "", "not found")
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"labels": [{"name": f"size:{'SM'[num % 2]}"}]}), "")
+            if cmd[1:3] == ["issue", "list"]:
+                rows = [{"number": n, "title": "t", "labels": [{"name": "ready-for-agent"}], "assignees": []} for n in (3, 90)]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
+            first, state = (100, "OPEN") if "open" in cmd else (200, "MERGED")
+            rows = [_pr(first + i, state=state, labels=[], body=f"Closes #{i + 1}, #{i + 2}\n",
+                        merged_at="2026-12-20T09:55:00Z" if state == "MERGED" else None) for i in range(12)]
+            for row in rows:
+                row.pop("repo", None)  # gh does not return it
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
+
+        def fake_run(cmd, **_kwargs):
+            with lock:
+                seen["calls"].append(" ".join(cmd))
+                order = len(seen["calls"])
+                seen["live"] += 1
+                seen["peak"] = max(seen["peak"], seen["live"])
+            time.sleep(0.002 * (9 - order % 9))
+            with lock:
+                seen["live"] -= 1
+            return answer(cmd)
+
+        return fake_run, seen
+
+    def _collect(self, workers: int):
+        from unittest.mock import patch
+
+        fake_run, seen = self._recorded_gh()
+        with patch.object(self.mod, "FETCH_WORKERS", workers):
+            return self.mod.collect_snapshot(["org/a", "org/b"], {}, now=self.now, run=fake_run), seen
+
+    def test_parallel_fetch_matches_serial_and_stays_within_eight_calls(self):
+        self.assertEqual(self.mod.FETCH_WORKERS, 8)
+        serial, serial_seen = self._collect(1)
+        parallel, seen = self._collect(8)
+        self.assertEqual(serial_seen["peak"], 1)
+        self.assertEqual(json.dumps(parallel), json.dumps(serial))
+        self.assertEqual(self.mod.evaluate_slos(parallel, now=self.now), self.mod.evaluate_slos(serial, now=self.now))
+        self.assertEqual(sorted(seen["calls"]), sorted(serial_seen["calls"]))
+        self.assertEqual(len(seen["calls"]), len(set(seen["calls"])), "each issue is read once")
+        self.assertGreater(seen["peak"], 1)
+        self.assertLessEqual(seen["peak"], 8)
+        self.assertEqual([(p["repo"], p["number"]) for p in parallel["open_prs"]],
+                         [(repo, n) for repo in ("org/a", "org/b") for n in range(100, 112)])
+        self.assertEqual(parallel["open_prs"][5]["closing_issue_labels"], {"6": ["size:S"]})
+
+    def test_failed_parallel_list_raises_instead_of_a_partial_snapshot(self):
+        fake_run, _ = self._recorded_gh(fail="pr list --repo org/b --state merged")
+        with self.assertRaisesRegex(RuntimeError, "HTTP 502"):
+            self.mod.collect_snapshot(["org/a", "org/b"], {}, now=self.now, run=fake_run)
 
     def test_regression_issue_body_passes_brief_lint(self):
         brief_lint = ROOT / "script" / "brief-lint.sh"

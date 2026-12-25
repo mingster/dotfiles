@@ -64,7 +64,12 @@
 # ~/agent-state/team-observations.tsv: date, finding, evidence, count, fix ticket, status) and
 # prints "promote: open a fix ticket for <finding>" from count 2.
 #
-# Exit 0 when clean, 1 on any finding (also for --check and --report), 2 on a usage error. Env: DOTFILES (default ~/dotfiles).
+# Time limits: a check that runs gh or another script is stopped with its children after
+# TEAM_AUDIT_CHECK_TIMEOUT_S (default 120), and all of them share TEAM_AUDIT_CHECK_BUDGET_S (default 170). A stopped
+# check prints "WARN <check>: timed out" and the run is never clean.
+#
+# Exit 0 when clean, 1 on any finding or timed out check (also for --check and --report), 2 on a usage error,
+# 124 when --auto-file ran but a check timed out. Env: DOTFILES (default ~/dotfiles).
 set -uo pipefail
 
 DOTFILES="${DOTFILES:-$HOME/dotfiles}"
@@ -147,7 +152,7 @@ ISSUE_REPO="${TEAM_AUDIT_ISSUE_REPO:-mingster/dotfiles}"
 PROJECTS=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    -h|--help) sed -n '2,65p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,72p' "$0"; exit 0 ;;
     --check) check_mode=1; shift ;;
     --report) report=1; shift ;;
     --auto-file) auto_file=1; shift ;;
@@ -344,19 +349,64 @@ collect_repos() { # prints unique owner/name repos across PROJECTS and FW_REPOS,
   case "$seen" in *" mingster/dotfiles "*) ;; *) echo "mingster/dotfiles" ;; esac
 }
 
+# Run a command in its own process group and stop the whole group after <seconds>, so a hung grandchild cannot hold the
+# output pipe open. Exit 124 on the limit, else the command's own exit. A TERM or INT to this helper stops the group too.
+bounded() { # <seconds> <command...>
+  perl -e '
+    use POSIX ":sys_wait_h";
+    my $limit = shift;
+    my $pid = fork;
+    exit 127 unless defined $pid;
+    if (!$pid) { setpgrp(0, 0); exec { $ARGV[0] } @ARGV; exit 127 }
+    setpgrp($pid, $pid);
+    my $stop = sub {
+      my ($code, $ticks) = @_;
+      kill "TERM", -$pid;
+      for (1 .. $ticks) { last if waitpid($pid, WNOHANG) != 0; select(undef, undef, undef, 0.1) }
+      kill "KILL", -$pid;
+      exit $code;
+    };
+    $SIG{ALRM} = sub { $stop->(124, 20) };
+    $SIG{TERM} = sub { $stop->(143, 2) };
+    $SIG{INT} = sub { $stop->(130, 2) };
+    alarm $limit;
+    waitpid($pid, 0);
+    exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
+  ' "$@"
+}
+
+CHECK_TIMEOUT="${TEAM_AUDIT_CHECK_TIMEOUT_S:-120}"
+CHECK_BUDGET="${TEAM_AUDIT_CHECK_BUDGET_S:-170}"
+bounded_check() { # <command...>: the per check limit, or what is left of the shared budget when that is less
+  local limit=$((CHECK_BUDGET - SECONDS))
+  [ "$limit" -gt 0 ] || return 124
+  [ "$limit" -le "$CHECK_TIMEOUT" ] || limit=$CHECK_TIMEOUT
+  bounded "$limit" "$@"
+}
+timeouts=0
+timed_out() { echo "WARN $1: timed out${2:+ for $2}, so its findings are missing"; timeouts=$((timeouts + 1)); }
+
 if [ "$auto_file" -eq 1 ]; then
+  # Limits in seconds from the start: checks end by 200, tier0-audit by 240, filing by 300. The brief needs up to 110
+  # more, so the daily job ends before Orca stops it at 600.
+  CHECK_BUDGET=240
   af_dir=$(mktemp -d); trap 'rm -rf "$af_dir"' EXIT
   check_args=(--check)
   [ -n "$CONFIG_OVERRIDE" ] && check_args+=(--config "$CONFIG_OVERRIDE")
   [ -n "$NOW_OVERRIDE" ] && check_args+=(--now "$NOW_OVERRIDE")
   if [ "$explicit_projects" -eq 1 ]; then
-    checks_out=$(bash "$0" "${check_args[@]}" "${EXPLICIT_PROJECTS[@]}" 2>&1); checks_rc=$?
+    checks_out=$(bounded 200 bash "$0" "${check_args[@]}" "${EXPLICIT_PROJECTS[@]}" 2>&1); checks_rc=$?
   else
-    checks_out=$(bash "$0" "${check_args[@]}" 2>&1); checks_rc=$?
+    checks_out=$(bounded 200 bash "$0" "${check_args[@]}" 2>&1); checks_rc=$?
+  fi
+  if [ "$checks_rc" -eq 124 ]; then
+    checks_out="$checks_out"$'\n'"$(timed_out team-audit)"
+    checks_rc=1
   fi
   [ "$checks_rc" -le 1 ] || { echo "$checks_out" >&2; exit "$checks_rc"; }
   printf '%s\n' "$checks_out" > "$af_dir/checks.txt"
   cat "$af_dir/checks.txt"
+  timeouts=$(grep -c '^WARN [^:]*: timed out' "$af_dir/checks.txt")
 
   : > "$af_dir/tier0.tsv"
   if [ -f "$HERE/tier0-audit.py" ]; then
@@ -366,7 +416,8 @@ if [ "$auto_file" -eq 1 ]; then
       while IFS= read -r r; do
         [ -n "$r" ] || continue
         t_err="$af_dir/tier0.err"
-        t_out=$(python3 "$HERE/tier0-audit.py" report --repo "$r" 2>"$t_err"); t_rc=$?
+        t_out=$(bounded_check python3 "$HERE/tier0-audit.py" report --repo "$r" 2>"$t_err"); t_rc=$?
+        if [ "$t_rc" -eq 124 ]; then timed_out tier0-audit "$r"; continue; fi
         if [ "$t_rc" -ne 0 ]; then
           t_err_line=$(tail -n 1 "$t_err" 2>/dev/null)
           echo "WARN tier0-audit: report failed for $r (${t_err_line:-exit $t_rc})"
@@ -380,7 +431,7 @@ if [ "$auto_file" -eq 1 ]; then
     fi
   fi
 
-  python3 - "$af_dir/checks.txt" "$af_dir/tier0.tsv" "$LOG_FILE" "$STATE_FILE" "$ISSUE_REPO" \
+  PYTHONUNBUFFERED=1 bounded $((300 - SECONDS)) python3 - "$af_dir/checks.txt" "$af_dir/tier0.tsv" "$LOG_FILE" "$STATE_FILE" "$ISSUE_REPO" \
     "$NOW_OVERRIDE" "$dry_run" "$DOTFILES" "$HERE/brief-lint.sh" <<'AUTOFILE'
 import datetime as dt
 import json
@@ -967,6 +1018,7 @@ for cand in candidates:
         active_strikes.append(now_str)
         fp_state["strikes"] = active_strikes
         state_dirty = True
+        save_state_atomic(state_path, state)  # now, so a stop at the time limit keeps this filing
         print(f"AUTO-FILE ESCALATE {fp}: circuit breaker tripped (breach {next_strike} in 14d) -> {url} (labels={esc_labels_csv})")
         continue
 
@@ -1017,12 +1069,15 @@ for cand in candidates:
     active_strikes.append(now_str)
     fp_state["strikes"] = active_strikes
     state_dirty = True
+    save_state_atomic(state_path, state)  # now, so a stop at the time limit keeps this filing
     print(f"AUTO-FILE FILED {fp}: {url} (labels={labels_csv}, {strike_text(domain, next_strike)}{past_cap})")
 
 if state_dirty and not dry_run:
     save_state_atomic(state_path, state)
 AUTOFILE
   af_rc=$?
+  [ "$af_rc" -ne 124 ] || timed_out auto-file
+  if [ "$af_rc" -eq 0 ] && [ "$timeouts" -gt 0 ]; then af_rc=124; fi
   exit "$af_rc"
 fi
 
@@ -1231,8 +1286,9 @@ for proj in "${PROJECTS[@]}"; do
   # dotfiles is the template source, not a consumer: skip the sync check, keep the other checks
   [ "$(cd "$proj" 2>/dev/null && pwd -P)" = "$(cd "$DOTFILES" 2>/dev/null && pwd -P)" ] && continue
   # shellcheck disable=SC2097,SC2098
-  out=$(DOTFILES="$DOTFILES" bash "$DOTFILES/script/agent-team.sh" check "$proj" 2>&1) \
-    || finding sync "$proj: $(echo "$out" | head -3 | tr '\n' ' ')"
+  out=$(DOTFILES="$DOTFILES" bounded_check bash "$DOTFILES/script/agent-team.sh" check "$proj" 2>&1); sync_rc=$?
+  if [ "$sync_rc" -eq 124 ]; then timed_out sync "$proj"
+  elif [ "$sync_rc" -ne 0 ]; then finding sync "$proj: $(echo "$out" | head -3 | tr '\n' ' ')"; fi
 done
 
 ROOTS=("$TEMPLATE" "${PROJECTS[@]}")
@@ -1327,8 +1383,9 @@ CONFLICT_LABELS="${CONFLICT_LABELS:-blocked owner deferred tracking needs-triage
 for proj in "${PROJECTS[@]}"; do
   [ -d "$proj" ] || continue
   repo=$(repo_of "$proj"); [ -n "$repo" ] || continue
-  if ! rows=$(gh issue list --repo "$repo" --label ready-for-agent --state open --limit 500 --json number,labels 2>/dev/null \
-      | python3 -c 'import json, sys; [print(i["number"], *[l["name"] for l in i["labels"]], sep="\t") for i in json.load(sys.stdin)]'); then
+  ready=$(bounded_check gh issue list --repo "$repo" --label ready-for-agent --state open --limit 500 --json number,labels 2>/dev/null); ready_rc=$?
+  if [ "$ready_rc" -eq 124 ]; then timed_out labels "$repo"; continue; fi
+  if [ "$ready_rc" -ne 0 ] || ! rows=$(printf '%s' "$ready" | python3 -c 'import json, sys; [print(i["number"], *[l["name"] for l in i["labels"]], sep="\t") for i in json.load(sys.stdin)]'); then
     echo "WARN labels: could not list ready-for-agent issues for $repo (gh or network); skipped"
     continue
   fi
@@ -1347,8 +1404,10 @@ if [ "$unified_mode" -eq 1 ]; then
   if [ ! -f "$reg_script" ]; then
     echo "WARN pipeline-regression: missing $reg_script; skipped"
   else
-    reg_out=$(bash "$reg_script" --root "$DOTFILES" 2>&1); reg_rc=$?
-    if [ "$reg_rc" -eq 1 ]; then
+    reg_out=$(bounded_check bash "$reg_script" --root "$DOTFILES" 2>&1); reg_rc=$?
+    if [ "$reg_rc" -eq 124 ]; then
+      timed_out pipeline-regression
+    elif [ "$reg_rc" -eq 1 ]; then
       matched=0
       while IFS= read -r line; do
         case "$line" in
@@ -1368,8 +1427,10 @@ if [ "$unified_mode" -eq 1 ]; then
   elif [ ! -d "$DOTFILES/templates/agent-team/docs/agents" ] && [ ! -d "$DOTFILES/templates/agent-team/.claude" ]; then
     echo "WARN agent-guide: no guide files under $DOTFILES/templates/agent-team; skipped"
   else
-    guide_out=$(GUIDE_ROOT="$DOTFILES" bash "$guide_script" 2>&1); guide_rc=$?
-    if [ "$guide_rc" -eq 1 ]; then
+    guide_out=$(GUIDE_ROOT="$DOTFILES" bounded_check bash "$guide_script" 2>&1); guide_rc=$?
+    if [ "$guide_rc" -eq 124 ]; then
+      timed_out agent-guide
+    elif [ "$guide_rc" -eq 1 ]; then
       matched=0
       while IFS= read -r line; do
         case "$line" in
@@ -1385,8 +1446,10 @@ if [ "$unified_mode" -eq 1 ]; then
       [ -d "$proj" ] || continue
       [ "$(canonical_dir "$proj")" = "$dotfiles_real" ] && continue
       [ -d "$proj/.claude/skills" ] || continue
-      pg_out=$(GUIDE_ROOT="$DOTFILES" bash "$guide_script" --project "$proj" 2>&1); pg_rc=$?
-      if [ "$pg_rc" -eq 1 ]; then
+      pg_out=$(GUIDE_ROOT="$DOTFILES" bounded_check bash "$guide_script" --project "$proj" 2>&1); pg_rc=$?
+      if [ "$pg_rc" -eq 124 ]; then
+        timed_out agent-guide "$proj"
+      elif [ "$pg_rc" -eq 1 ]; then
         while IFS= read -r line; do
           case "$line" in
             NO\ ALIAS\ *|PIN\ *is\ not\ a\ commit*) finding agent-guide "$proj: $line" ;;
@@ -1429,8 +1492,10 @@ if [ "$unified_mode" -eq 1 ]; then
     fi
     [ -n "$NOW_OVERRIDE" ] && sla_args+=(--now "$NOW_OVERRIDE")
     sla_err=$(mktemp)
-    sla_out=$(python3 "$sla_script" "${sla_args[@]}" 2>"$sla_err"); sla_rc=$?
-    if [ "$sla_rc" -le 1 ] && [ -n "$sla_out" ]; then
+    sla_out=$(bounded_check python3 "$sla_script" "${sla_args[@]}" 2>"$sla_err"); sla_rc=$?
+    if [ "$sla_rc" -eq 124 ]; then
+      timed_out pipeline-sla
+    elif [ "$sla_rc" -le 1 ] && [ -n "$sla_out" ]; then
       sla_parsed=$(printf '%s' "$sla_out" | python3 -c '
 import json, sys
 try:
@@ -1479,8 +1544,10 @@ for slo in data.get("slos") or []:
     fi
     [ -n "$NOW_OVERRIDE" ] && ci_args+=(--now "$NOW_OVERRIDE")
     ci_err=$(mktemp)
-    ci_out=$(python3 "$ci_script" "${ci_args[@]}" 2>"$ci_err"); ci_rc=$?
-    if [ "$ci_rc" -le 1 ] && [ -n "$ci_out" ]; then
+    ci_out=$(bounded_check python3 "$ci_script" "${ci_args[@]}" 2>"$ci_err"); ci_rc=$?
+    if [ "$ci_rc" -eq 124 ]; then
+      timed_out ci-perf
+    elif [ "$ci_rc" -le 1 ] && [ -n "$ci_out" ]; then
       ci_parsed=$(printf '%s' "$ci_out" | python3 -c '
 import json, sys
 try:
@@ -1535,7 +1602,10 @@ for f in data.get("findings") or []:
     cap_args=()
     for r in "${UNIFIED_REPOS[@]}"; do cap_args+=(--repo "$r"); done
     [ -n "$NOW_OVERRIDE" ] && cap_args+=(--now "$NOW_OVERRIDE")
-    if cap_out=$(python3 "$rc_script" "${cap_args[@]}" 2>&1); then
+    cap_out=$(bounded_check python3 "$rc_script" "${cap_args[@]}" 2>&1); cap_rc=$?
+    if [ "$cap_rc" -eq 124 ]; then
+      timed_out runner-capability
+    elif [ "$cap_rc" -eq 0 ]; then
       while IFS=$'\t' read -r kind detail; do
         case "$kind" in
           W) echo "WARN runner-capability: $detail" ;;
@@ -1556,7 +1626,10 @@ for f in data.get("findings") or []:
   else
     wu_args=(--config "$fw_cfg")
     [ -n "$NOW_OVERRIDE" ] && wu_args+=(--now "$NOW_OVERRIDE")
-    if wu_out=$(python3 "$wu_script" "${wu_args[@]}" 2>&1); then
+    wu_out=$(bounded_check python3 "$wu_script" "${wu_args[@]}" 2>&1); wu_rc=$?
+    if [ "$wu_rc" -eq 124 ]; then
+      timed_out wrap-up
+    elif [ "$wu_rc" -eq 0 ]; then
       while IFS=$'\t' read -r kind detail; do
         case "$kind" in
           W) echo "WARN wrap-up: $detail" ;;
@@ -1657,6 +1730,7 @@ if [ "${TEAM_AUDIT_RUN_METRICS:-0}" = "1" ]; then
   fi
 fi
 
-if [ "$findings" -eq 0 ]; then echo "team-audit: clean"; exit 0; fi
+if [ "$timeouts" -gt 0 ]; then echo "team-audit: incomplete, $timeouts check(s) timed out"; fi
+if [ "$findings" -eq 0 ] && [ "$timeouts" -eq 0 ]; then echo "team-audit: clean"; exit 0; fi
 echo "team-audit: $findings finding(s)"
 exit 1

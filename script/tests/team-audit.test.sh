@@ -510,5 +510,51 @@ assert_not_match "--auto-file skips count=1 observation" "$out" 'single-flake-se
 sep_n=$(wc -l < "$FAKE_GH_CREATED" | tr -d ' ')
 if [ "$sep_n" = 1 ]; then pass=$((pass+1)); echo "ok   digest-only separation filed only 1 actionable issue"; else fail=$((fail+1)); echo "FAIL digest-only separation filed $sep_n issues"; cat "$FAKE_GH_CREATED"; fi
 
+# 4. A hung check is stopped with its children, gives a WARN, and is never a clean pass (#2969)
+setup; withremote; with_pipeline; reset_af
+hung="$tmp/hung"; mkdir -p "$hung"
+for f in team-audit.sh check-pipeline-regression.sh check-agent-guide.sh check-pipeline-sla.py check-ci-perf.py brief-lint.sh; do
+  ln -s "$here/$f" "$hung/$f"
+done
+cat > "$hung/stuck" <<'PY'
+import os, signal, subprocess, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child = subprocess.Popen(["sleep", "300"])  # holds the output pipe open
+with open(os.environ["HUNG_PIDS"], "a") as fh:
+    fh.write(f"{os.getpid()}\n{child.pid}\n")
+time.sleep(300)
+PY
+export HUNG_PIDS="$tmp/hung-pids"; : > "$HUNG_PIDS"
+run_hung() { # <args...>
+  PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
+    TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" TEAM_AUDIT_FLEET_HEALTH_JSON="" \
+    TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-clean.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" \
+    DOTFILES="$D" bash "$hung/team-audit.sh" "$@" "$P" 2>&1
+}
+rm "$hung/check-ci-perf.py"; cp "$hung/stuck" "$hung/check-ci-perf.py"
+start=$SECONDS
+out=$(TEAM_AUDIT_CHECK_TIMEOUT_S=5 run_hung --check); code=$?
+assert_match "a hung check is a WARN and exits 1" "$out" "$code" 1 '^WARN ci-perf: timed out, so its findings are missing$'
+assert_match "a hung check marks the run incomplete" "$out" "$code" 1 '^team-audit: incomplete, 1 check\(s\) timed out$'
+assert_not_match "a hung check is never a clean pass" "$out" 'team-audit: clean'
+if [ $((SECONDS - start)) -lt 60 ]; then pass=$((pass+1)); echo "ok   a hung check ends at its limit"; else fail=$((fail+1)); echo "FAIL a hung check took $((SECONDS - start))s"; fi
+left=0; while read -r pid; do kill -0 "$pid" 2>/dev/null && left=$((left+1)); done < "$HUNG_PIDS"
+if [ -s "$HUNG_PIDS" ] && [ "$left" = 0 ]; then pass=$((pass+1)); echo "ok   the hung check and its child are stopped"; else fail=$((fail+1)); echo "FAIL $left hung process(es) left"; fi
+
+out=$(TEAM_AUDIT_CHECK_TIMEOUT_S=5 run_hung --auto-file); code=$?
+assert_match "--auto-file with a hung check exits 124" "$out" "$code" 124 '^WARN ci-perf: timed out'
+assert_match "--auto-file still finishes its summary" "$out" "$code" 124 '^## Auto-file summary'
+
+out=$(TEAM_AUDIT_CHECK_BUDGET_S=0 run_hung --check); code=$?
+assert_match "a check past the shared budget is a WARN, not skipped silently" "$out" "$code" 1 '^WARN pipeline-sla: timed out'
+
+rm "$hung/check-ci-perf.py"
+printf 'import sys\nprint("check-ci-perf: gh api failed (HTTP 502)", file=sys.stderr)\nsys.exit(2)\n' > "$hung/check-ci-perf.py"
+out=$(run_hung --check); code=$?
+assert_match "a failed fetch reports its error" "$out" "$code" 0 '^WARN ci-perf: check-ci-perf: gh api failed \(HTTP 502\)$'
+
+# CI selects *.test.sh only, so the daily job test runs from here.
+if bash "$here/tests/test_automation_precheck_team_audit_daily.sh"; then pass=$((pass+1)); else fail=$((fail+1)); fi
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
