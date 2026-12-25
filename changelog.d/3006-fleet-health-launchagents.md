@@ -1,0 +1,1 @@
+The daily fleet health report now includes a read only LaunchAgents check, so a crash loop, a failed job, a missing program, or a leftover plist file on a Mac shows up as P1 or P2 instead of staying silent (#3006).

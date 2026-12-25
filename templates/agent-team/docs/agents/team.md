@@ -1,6 +1,6 @@
 # Agent team
 
-{{PROJECT_NAME}} is run by its user through the coordinator, which delegates to `.claude/agents/` and asks only what it cannot decide. Canonical copy: `~/dotfiles/templates/agent-team/docs/agents/`. Project differences go in `docs/agents/team-facts.md` only (deploy: `deploy-facts.md`).
+{{PROJECT_NAME}} is run by its user through the coordinator, which delegates to `~/.claude/agents/` and asks only what it cannot decide. Canonical copy: `~/dotfiles/templates/agent-team/docs/agents/`. Project differences go in `docs/agents/team-facts.md` only (deploy: `deploy-facts.md`).
 
 Issues and PRs are the record.
 
@@ -181,5 +181,7 @@ Enforcer "none": reading only. Bare scripts live in `~/dotfiles/script/`; bare d
 | **Process findings:** `team-audit.sh --log "<finding>" "<evidence>"`. | `team-audit.sh` |
 
 ## Worker time limits
+
+**Self-regression review:** review any `size:S` task or PR taking more than 30 minutes on three axes: performance (CI queue, selector fallback, slow build/test), guide tune-up (stale doc paths, missing brief allowlist items, post-PASS churn) and error check (repeated tool errors, hook denials, flaky retries).
 
 fleet-watch flags workers at 60 min and releases at 90 (exceptions: `~/dotfiles/docs/agents/fleet-watch.md`, Worker time limits).

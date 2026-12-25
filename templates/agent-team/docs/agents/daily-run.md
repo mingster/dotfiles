@@ -1,6 +1,6 @@
 # Daily program kickoff
 
-The `daily-program-1900` Orca automation wakes the coordinator daily at 19:00 Taiwan time, saying whether staging is behind `origin/main`. Run time, digest query and its read only database URL: the project's `docs/agents/team-facts.md` (Daily run). Spawn each step to its owning role through Orca (`.agents/skills/orca-adapter/ORCA-ADAPTER.md`); do not do their work. It is a schedule, not a gate (`team.md`, No bottleneck). Otherwise follow `.claude/agents/elon.md`.
+The `daily-program-1900` Orca automation wakes the coordinator daily at 19:00 Taiwan time, saying whether staging is behind `origin/main`. Run time, digest query and its read only database URL: the project's `docs/agents/team-facts.md` (Daily run). Spawn each step to its owning role through Orca (`.agents/skills/orca-adapter/ORCA-ADAPTER.md`); do not do their work. It is a schedule, not a gate (`team.md`, No bottleneck). Otherwise follow `~/.claude/agents/elon.md`.
 
 Take yesterday's state from PRs, issues and the task list, never chat memory. Do the steps in order. Message the user at the end only when a step needs a user decision.
 

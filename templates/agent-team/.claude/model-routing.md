@@ -83,7 +83,7 @@ Neon takes broad, multi step Worktree jobs. Claude (Fable for hard cases, else S
 
 A role file's `model:` and `effort:` (its tier's Claude row) apply only to a Claude Code subagent or `claude --agent <role>`; `worker-start` workers ignore them, so set `--model` and `--effort` every time.
 
-1. **Default:** the spec says "read `<repo root>/.claude/agents/<role>.md` first and follow it" (absolute path, main checkout). `tools:` is not enforced, so check read only roles' (secops-finops, support-csm) diffs.
+1. **Default:** the spec says "read `~/.claude/agents/<role>.md` first and follow it" (user level, on every host). `tools:` is not enforced, so check read only roles' (secops-finops, support-csm) diffs.
 2. **Role enforced (untested):** `orca terminal create --worktree <worktree> --command "claude --agent <role>" --json`, then `worker-start --terminal <handle> --spec "<task spec>" --worktree <worktree> --json` (no `--model` or `--effort` with `--terminal`).
 
 Never change the customer facing AI model catalog or billing to route agents.

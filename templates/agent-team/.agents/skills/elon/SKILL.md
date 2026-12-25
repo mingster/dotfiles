@@ -5,7 +5,7 @@ model: claude-opus-5-5
 effort: medium
 ---
 
-Read `.agents/skills/poteto-mode/SKILL.md` in full, `.agents/skills/orca-adapter/ORCA-ADAPTER.md` and `.claude/agents/elon.md`, then act as the coordinator for the rest of this session. Our gates win on conflict.
+Read `.agents/skills/poteto-mode/SKILL.md` in full, `.agents/skills/orca-adapter/ORCA-ADAPTER.md` and `~/.claude/agents/elon.md`, then act as the coordinator for the rest of this session. Our gates win on conflict.
 
 ## Start (every `/elon`, before anything else)
 

@@ -31,7 +31,7 @@ Slowest 6 test files in the baseline:
 
 ## Implemented optimizations (#2757)
 
-1. **Explicit selector mappings (`script/select-changed-script-tests.sh`)**: `script/review-prompt.txt` maps to `script/tests/pr-review*.test.sh`, and `.agents/head-checks.conf` maps to `script/tests/head-checks*.test.sh` plus `script/tests/check-pipeline-regression*.test.sh`. Unknown scripts under `script/*` still fall back safely to the full suite.
+1. **Explicit selector mappings (`script/select-changed-script-tests.sh`)**: `script/review-prompt.txt` maps to `script/tests/pr-review*.test.sh`, and `.agents/head-checks.conf` maps to `script/tests/head-checks*.test.sh` plus `script/tests/check-pipeline-regression*.test.sh`. A helper under `script/lib/*.py` maps the same way as `script/lib/*.sh`: tests named after the helper, tests that name the file (`lib/<name>.py` or `<name>.py`), and tests reached through `script/tests/lib`. When none of those match, the selector still falls back to the full suite. Unknown scripts under `script/*` still fall back safely to the full suite.
 2. **Balanced 8 shard execution and slow test ordering**: `SELECT_SCRIPT_TESTS_FIRST` lists the 24 slowest tests in groups of 8, one test per shard. The first group is the 8 heaviest, and later groups give the lightest tests to the busiest shard (#2894, average times of 4 full runs on 2026-12-23). Two full runs with 8 shards took 249s and 268s, down from 404s to 526s in recent runs with 4. `worker-startup.test.sh` alone takes about 232s, so more shards will not go much lower until that file is split. `script/select-changed-script-tests.sh` orders matched globs in that exact sequence before applying round robin sharding (`SELECT_SCRIPT_TESTS_SHARD=i/N`). When total selected tests are 8 or fewer, only shard 1 executes them while shards 2 through 8 exit 0 immediately without setting up Python or Bun. A lightweight `script-tests` summary job (`needs: [script-tests-shard]`, `if: always()`) preserves the exact required status check name for branch protection and `ship.sh`.
 3. **Fast parallel ShellCheck (`script/shellcheck-dotfiles.sh` and `checks.yml`)**: The workflow checks `command -v shellcheck` before calling `apt-get`, and `script/shellcheck-dotfiles.sh` runs `xargs -0 -P 4` over the exact same file list. Failure markers in a temporary file preserve non zero exit codes on both macOS BSD `xargs` and Linux GNU `xargs`.
 4. **Lower cold start overhead**: `oven-sh/setup-bun@v2` runs only when a changed file or selected test uses `bun`, `team-audit`, `prepend-recent-change`, or `.ts`. `actions/checkout@v7` intentionally keeps `fetch-depth: 0` because `script/tests/ship.test.sh` requires `origin/main`, `script/tests/agent-team-project-gaps.test.sh` walks `git log` history for `templates/agent-team/.claude/model-routing.md`, and `script/tests/no-project-names.test.sh` needs `origin/main` and full PR commit history for commit message leak scanning (shallow depth 2 silently skips that check).
@@ -92,6 +92,11 @@ How the numbers are read:
 3. Error check: which failed checks, failed reviews or repeated errors happened, and what stops them next time?
 
 The issue repo is public, so the names of the other configured repos are replaced with `(another repository)` in issues and comments.
+
+## Post-PASS push churn and slow `size:S` work
+
+1. Once a PR head has both `Checks: PASS` and `Review: PASS`, do not push optional or non-blocking follow-ups. A new head voids both and queues CI again. Put the notes in the PR summary or handoff comment. Push only on `Review: FAIL`, failing checks or a merge conflict.
+2. A `size:S` task or PR that takes more than 30 minutes gets a review on three axes: performance (CI queue, selector fallback, slow build or test), guide tune-up (stale doc paths, missing brief allowlist items, post-PASS churn) and error check (repeated tool errors, hook denials, flaky retries). The rule is in `templates/agent-team/docs/agents/team.md`, Worker time limits.
 
 ## Self regression guard
 

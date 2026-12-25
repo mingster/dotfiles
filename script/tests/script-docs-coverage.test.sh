@@ -51,4 +51,31 @@ else
   diff <(printf '%s\n' "$model_sites") <(printf '%s\n' "$found") | sed 's/^/  /'
   rc=1
 fi
+
+# Shared role files live at user level, so a doc that sends a worker to a repo-relative .claude/agents/*.md costs it a
+# failed read (#3010). The template source path (templates/agent-team/.claude/agents/) is a real repo path and passes.
+stale_role_paths() {
+  grep -rnF '.claude/agents/' "$@" \
+    | sed -E 's#(~|templates/agent-team)/\.claude/agents/##g' \
+    | grep -E '\.claude/agents/[^[:space:]`]*\.md'
+}
+stale=$(stale_role_paths templates/agent-team/docs/agents templates/agent-team/.agents/skills/elon/SKILL.md \
+  templates/agent-team/.claude/model-routing.md)
+if [ -z "$stale" ]; then
+  echo "ok   team docs point role reads at ~/.claude/agents/"
+else
+  echo "FAIL team docs send workers to a repo-relative role file (write ~/.claude/agents/<role>.md):"
+  printf '%s\n' "$stale" | sed 's/^/  /'
+  rc=1
+fi
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+echo 'Follow .claude/agents/elon.md' >"$tmp/bad.md"
+echo 'Follow ~/.claude/agents/elon.md' >"$tmp/good.md"
+if [ -n "$(stale_role_paths "$tmp/bad.md")" ] && [ -z "$(stale_role_paths "$tmp/good.md")" ]; then
+  echo "ok   the role path check rejects a repo-relative path and accepts ~/.claude/agents/"
+else
+  echo "FAIL the role path check does not tell .claude/agents/elon.md from ~/.claude/agents/elon.md"
+  rc=1
+fi
 exit "$rc"
