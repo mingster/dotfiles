@@ -1,0 +1,1 @@
+A `muggle` can start on another host with `--on <host>`. `worker-startup.sh` checks the scratch folder there over ssh, writes the folder's hook entry and refuses the start unless that hook really denies a search outside the folder (#2953).

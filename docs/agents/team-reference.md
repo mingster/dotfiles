@@ -42,6 +42,18 @@ Required PR body sections:
 
 Role files: `templates/agent-team/.claude/agents/`. Testing process: [Gate, Walk, Audit](pipeline-gates.md#testing-process-gate-walk-audit).
 
+### Muggle on another host
+
+`script/worker-startup.sh --title '#<issue>|muggle' --worktree-path <folder> --on <host>` starts a `muggle` on the host that runs the simulator (the other flags are in `templates/agent-team/docs/agents/elon-dispatch.md`, Walk and Audit dispatch). `<host>` must be both the paired Orca environment name and the ssh name, and ssh must sign in without a prompt.
+
+1. **Check over ssh.** The folder must already exist on that host, as an absolute path outside every git repo. The host must have `~/.claude/agents/muggle.md` and `~/.claude/hooks/guard-bash.py`.
+2. **Hook entry.** The start writes the folder's `.claude/settings.json` there, with that host's own paths, then tries the hook. It must deny a search outside the folder and allow one inside it, or the start stops. The usual cause is no `python3` or an old `guard-bash.py`. Pull `~/dotfiles` on that host and start again.
+3. **Start.** The folder is added to that host's Orca, and the worker starts in it.
+
+Any failed or unclear step refuses the start. The muggle rules are the same on every host.
+
+For a screenshot on that host, the muggle runs `xcrun simctl io <device> screenshot <file>` with the file inside its folder.
+
 ## Team guideline
 
 Goal, principles, lifecycle, roles, user decisions and review: [Pipeline gates](pipeline-gates.md#team-guideline). Targets: [Memory and audit](memory-and-audit.md#targets).

@@ -2,7 +2,8 @@
 # #2878: a muggle starts in a plain scratch folder outside any repo. worker-startup.sh registers the folder with Orca,
 # writes the folder's own hook entry (so guard-bash.py also sees Glob, Grep and every other tool), and sends a brief
 # that names no code: no Finish block, no pstack preamble, only the role file. A scratch folder inside a repo, a
-# missing folder, a start without --worktree-path and a start on another host are refused. Two muggles on one issue
+# missing folder and a start without --worktree-path are refused. With --on the same checks and the hook entry run on that
+# host over ssh, here a stub with its own home (#2953). Two muggles on one issue
 # start side by side (the Audit's pair, one Walk per platform), and a brief with a large pasted diff is still refused.
 # Home and state files stay under $tmp.
 set -uo pipefail
@@ -47,6 +48,8 @@ case "$*" in
     [ -z "${LIVE_MUGGLE:-}" ] || { printf '{"ok":true,"result":{"tasks":[{"id":"task_first","status":"dispatched","task_title":"#1|muggle","spec":"Walk the booking screen."}]}}'; exit 0; }
     printf '{"ok":true,"result":{"tasks":[]}}'; exit 0 ;;
   "repo add"*) printf '{"ok":true,"result":{"repo":{"id":"folder_1","kind":"folder"}}}'; exit "${REPO_ADD_RC:-0}" ;;
+  "terminal create"*) printf '{"result":{"terminal":{"handle":"term_pre"}}}'; exit 0 ;;
+  "terminal wait"*) printf '{"result":{"wait":{"satisfied":true,"status":"exited","exitCode":0}}}'; exit 0 ;;
   "worktree list"*) printf '{"result":{"worktrees":[]}}'; exit 0 ;;
   "orchestration worker-start"*)
     printf '{"result":{"dispatchId":"ctx_m","terminal":{"handle":"term_m"}}}'; exit 0 ;;
@@ -54,6 +57,27 @@ esac
 exit 0
 EOS
 chmod +x "$tmp/orca"
+# The other host: the same disk, but its own home and PATH. SSH_MODE breaks it in one way per case.
+remote_home="$tmp/remote-home"
+mkdir -p "$remote_home/.claude/agents" "$remote_home/.claude/hooks" "$tmp/remote-bin" "$tmp/far"
+cp "$HOME/.claude/agents/muggle.md" "$remote_home/.claude/agents/muggle.md"
+ln -s "$guard" "$remote_home/.claude/hooks/guard-bash.py"
+printf '#!/bin/sh\necho "git: broken" >&2\nexit 1\n' >"$tmp/remote-bin/git"
+chmod +x "$tmp/remote-bin/git"
+cat >"$tmp/bin/ssh" <<EOS
+#!/usr/bin/env bash
+printf 'ssh %s\n' "\$*" >>"\$ORCA_LOG"
+case "\${SSH_MODE:-}" in
+  down) echo 'ssh: connect to host: timed out' >&2; exit 255 ;;
+  mute) cat >/dev/null; exit 0 ;;
+  no-git) PATH="$tmp/remote-bin:\$PATH" ;;
+esac
+while [ "\$1" != -- ]; do shift; done
+shift 2
+echo 'a login banner'
+HOME="$remote_home" exec "\$@"
+EOS
+chmod +x "$tmp/bin/ssh"
 printf 'import sys\nsys.exit(0)\n' >"$tmp/gate.py"
 printf '{"hosts":["remote-host"],"repos":["%s"],"host_caps":{"remote-host":4}}' "$tmp/repo" >"$tmp/cfg.json"
 git init -q -b main "$tmp/origin"
@@ -98,9 +122,9 @@ check "the brief names no code, PR or pstack file" \
 settings="$tmp/scratch/.claude/settings.json"
 check "the scratch folder gets a hook entry for every tool" "$(jq -r '.hooks.PreToolUse[0].matcher' "$settings" 2>/dev/null)" "*"
 hook_cmd=$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$settings" 2>/dev/null)
-ask() { # <tool> <tool_input json> -> deny|allow, from the scratch folder's own hook command with no brief at all
+ask() { # <tool> <tool_input json> [folder] -> deny|allow, from the scratch folder's own hook command with no brief at all
   local out
-  out=$(printf '{"tool_name":"%s","tool_input":%s,"cwd":"%s"}' "$1" "$2" "$tmp/scratch" | bash -c "$hook_cmd" 2>/dev/null)
+  out=$(printf '{"tool_name":"%s","tool_input":%s,"cwd":"%s"}' "$1" "$2" "${3:-$tmp/scratch}" | bash -c "$hook_cmd" 2>/dev/null)
   if grep -q '"permissionDecision": "deny"' <<<"$out"; then echo deny; else echo allow; fi
 }
 check "that hook entry denies a read of repo source" "$(ask Read "{\"file_path\":\"$here/worker-startup.sh\"}")" deny
@@ -134,8 +158,66 @@ start --agent claude --worktree-path "$tmp/nowhere"
 refused "a missing scratch folder" 'does not exist'
 start --agent claude --name n --repo "path:$tmp/repo"
 refused "a muggle start without --worktree-path" 'scratch folder'
-start --agent claude --worktree-path "$tmp/scratch" --on remote-host
-refused "a muggle start on another host" 'this host only'
+
+# --on: the folder, the role file and the hook are the other host's (#2953).
+ln -s "$tmp/far" "$tmp/far-link"
+start --agent claude --worktree-path "$tmp/far-link" --on remote-host
+check "a muggle start on another host exits 0 ($(tail -3 "$tmp/out.log" | tr '\n' ' '))" "$?" 0
+check "it starts there in the folder's real path" \
+  "$(grep -c "^orchestration worker-start .*--on remote-host --worktree path:$tmp/far " "$tmp/orca.log")" 1
+check "that host's Orca gets the folder" "$(grep -c "^repo add --path $tmp/far --kind folder --environment remote-host" "$tmp/orca.log")" 1
+check "ssh, then the folder, then the start" \
+  "$(grep -o -E '^(ssh|repo add|orchestration worker-start)' "$tmp/orca.log" | tr '\n' ',')" "ssh,ssh,repo add,orchestration worker-start,"
+check "ssh never asks and names the host" "$(grep -c '^ssh -o BatchMode=yes .* -- remote-host bash -s$' "$tmp/orca.log")" 2
+check "the remote brief names that host's role file" "$(grep -c "$remote_home/.claude/agents/muggle.md" "$tmp/sent.md")" 1
+hook_cmd=$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$tmp/far/.claude/settings.json" 2>/dev/null)
+check "the remote hook entry covers every tool" "$(jq -r '.hooks.PreToolUse[0].matcher' "$tmp/far/.claude/settings.json")" "*"
+check "the remote hook entry is that host's guard on that folder" "$hook_cmd" \
+  "MUGGLE_SCRATCH='$tmp/far' python3 '$remote_home/.claude/hooks/guard-bash.py'"
+check "the remote hook entry denies source, git and ssh, and allows the folder" \
+  "$(ask Read "{\"file_path\":\"$here/worker-startup.sh\"}" "$tmp/far") $(ask Bash '{"command":"git log -1"}' "$tmp/far") $(ask Bash '{"command":"ssh host ls"}' "$tmp/far") $(ask Write "{\"file_path\":\"$tmp/far/report.md\"}" "$tmp/far")" \
+  "deny deny deny allow"
+
+# macOS bash 3.2 splits a Chinese character when it quotes it under a UTF-8 locale, so the entry is run, not only read.
+odd="$tmp/it's far 店"
+mkdir -p "$odd"
+for where in "" remote-host; do
+  rm -rf "$odd/.claude"
+  LC_ALL=en_US.UTF-8 start --agent claude --worktree-path "$odd" ${where:+--on "$where"}
+  check "a folder with a quote, a space and Chinese in its name starts (${where:-this host})" "$(started)" 1
+  hook_cmd=$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$odd/.claude/settings.json" 2>/dev/null)
+  check "its hook entry allows that folder and denies the repo (${where:-this host})" \
+    "$(ask Write "{\"file_path\":\"$odd/report.md\"}" "$odd") $(ask Read "{\"file_path\":\"$here/worker-startup.sh\"}" "$odd")" "allow deny"
+done
+
+start --agent claude --worktree-path "$tmp/repo/inside" --on remote-host
+refused "a remote scratch folder inside a git repo" 'inside a git repo'
+check "nothing is written into the remote repo" "$([ -e "$tmp/repo/inside/.claude" ] && echo written || echo clean)" clean
+start --agent claude --worktree-path "$tmp/nowhere" --on remote-host
+refused "a missing remote scratch folder" 'does not exist'
+start --agent claude --worktree-path far --on remote-host
+refused "a relative remote scratch folder" 'must be absolute'
+check "a relative folder never reaches ssh" "$(grep -c '^ssh' "$tmp/orca.log")" 0
+SSH_MODE=down start --agent claude --worktree-path "$tmp/far" --on remote-host
+refused "a host ssh cannot reach" 'check failed on remote-host'
+SSH_MODE=mute start --agent claude --worktree-path "$tmp/far" --on remote-host
+refused "a host that answers nothing" 'no clear answer'
+SSH_MODE=no-git start --agent claude --worktree-path "$tmp/far" --on remote-host
+refused "a host whose git does not run" 'git could not tell'
+REPO_ADD_RC=1 start --agent claude --worktree-path "$tmp/far" --on remote-host
+refused "a remote folder Orca will not take" 'Orca did not take'
+rm "$remote_home/.claude/hooks/guard-bash.py"
+start --agent claude --worktree-path "$tmp/far" --on remote-host
+refused "a remote host without the guard" 'agent-team.sh machine'
+printf 'import sys\nsys.exit(0)\n' >"$remote_home/.claude/hooks/guard-bash.py"
+start --agent claude --worktree-path "$tmp/far" --on remote-host
+refused "a remote host whose guard is too old for a muggle" 'does not hold a muggle'
+ln -sf "$guard" "$remote_home/.claude/hooks/guard-bash.py"
+rm "$remote_home/.claude/agents/muggle.md"
+start --agent claude --worktree-path "$tmp/far" --on remote-host
+refused "a remote host without the muggle role file" 'agent-team.sh machine'
+hook_cmd=$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$settings")
+
 rm "$HOME/.claude/agents/muggle.md"
 start --agent claude --worktree-path "$tmp/scratch"
 refused "a host without the muggle role file" 'agent-team.sh machine'
