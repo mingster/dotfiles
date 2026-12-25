@@ -184,6 +184,9 @@ try:
     })
     rc, res = run_cli(st4, ["check", "--provider", "claude", "--host", "niteking"], ssh_bin=ssh_blocked, local_claude_pct=10.0)
     assert rc == 3 and res["verdict"] == "blocked", (rc, res)
+    assert os.path.isfile(os.path.join(st4, "hosts", "niteking", "claude-rate-limits.json")), "expected cached blocked remote reading"
+    rc4b, res4b = run_cli(st4, ["check", "--provider", "claude", "--host", "niteking"], ssh_bin="", local_claude_pct=10.0)
+    assert rc4b == 3 and res4b["verdict"] == "blocked", (rc4b, res4b)
 
     # 5. Negative case: remote reading missing and SSH unreachable -> unknown (rc=4), never silently allows.
     st5 = os.path.join(tmp, "st5")

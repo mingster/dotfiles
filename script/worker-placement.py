@@ -711,6 +711,23 @@ def load_usage_gate():
     return module
 
 
+GATE_CHECK_TIMEOUT = 30
+
+
+def claude_gate_verdict(environment: str | None) -> str | None:
+    """allowed, blocked or unknown from the same usage gate check the start runs; None, with a warning, when it broke."""
+    cli = os.environ.get('USAGE_GATE_CLI') or str(Path(__file__).resolve().parent / 'usage-gate.py')
+    cmd = [sys.executable, cli, 'check', '--provider', 'claude'] + (['--host', environment] if environment else [])
+    try:
+        code = subprocess.run(cmd, stdout=subprocess.DEVNULL, timeout=GATE_CHECK_TIMEOUT).returncode
+    except subprocess.TimeoutExpired:
+        return 'unknown'
+    verdict = {0: 'allowed', 3: 'blocked', 4: 'unknown'}.get(code)
+    if verdict is None:
+        print('worker-placement: warning: usage gate check failed (exit %s); placing by load only' % code, file=sys.stderr)
+    return verdict
+
+
 def load_agy_signin():
     path = Path(__file__).resolve().parent / 'agy-signin.py'
     spec = importlib.util.spec_from_file_location('agy_signin_for_placement', path)
@@ -1015,7 +1032,8 @@ def pick_host(
     tier: str | None = None,
 ) -> dict:
     """Pick a host. With record, hold a lock and remember the start for the recent window.
-    With agent, a host that agent cannot start on (antigravity on a host signed out of agy) is skipped (#1966)."""
+    With agent, a host that agent cannot start on (antigravity signed out, outside grok_hosts, or failing the
+    claude usage gate when another candidate passes) is skipped (#1966, #2374, #2981)."""
     if not record:
         return _pick_host(config, spec_path, repo_selector, [], agent, repo_path=repo_path, tier=tier)
     path = recent_file_path(config)
@@ -1223,6 +1241,18 @@ def _pick_host(
         reason = 'heavy start held (light-only hosts: %s)' % ', '.join(held_light)
         print('worker-placement: ' + reason, file=sys.stderr)
         return {'ok': False, 'reason': reason, 'refusals': refusals}
+    if (agent or '').lower().split('/', 1)[0] == 'claude' and len(candidates) > 1:
+        for candidate in sorted(candidates):
+            name = candidate[4]
+            verdict = claude_gate_verdict(None if name == local_host else name)
+            if verdict is None:
+                break
+            if verdict == 'allowed':
+                candidates = [candidate]
+                break
+            print('worker-placement: skip %s (claude usage gate: %s)' % (name, verdict), file=sys.stderr)
+        else:
+            print('worker-placement: no eligible host passes the claude usage gate; placing by load', file=sys.stderr)
     if weight_heavy and any(c[9] >= BIG_HOST_CORES for c in candidates):
         # #2671: a heavy job leaves small hosts to light work while a big host has room.
         candidates = [c for c in candidates if not c[0]]
@@ -1570,7 +1600,10 @@ def main() -> int:
     pick.add_argument('--config', default=None, help='Fleet-watch JSON config')
     pick.add_argument('--json', action='store_true', help='Emit JSON instead of one line')
     pick.add_argument('--record', action='store_true', help='Remember this start so the next pick counts it')
-    pick.add_argument('--agent', default=None, help='Skip hosts this agent cannot start on (antigravity signed out)')
+    pick.add_argument(
+        '--agent', default=None,
+        help='Skip hosts this agent cannot start on (antigravity signed out, grok_hosts, or claude usage gate)',
+    )
     pick.add_argument('--tier', default=None, help='Builder tier; strong makes a builder job heavy weight (#2671)')
     pick.set_defaults(func=cmd_pick)
     unrecord = sub.add_parser('unrecord', help='Forget the newest recorded start on a host (a start that failed early)')
