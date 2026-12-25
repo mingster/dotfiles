@@ -870,3 +870,35 @@ case40_guide_docs_select_check_agent_guide() {
 }
 
 case40_guide_docs_select_check_agent_guide
+
+# A deleted or renamed test file passed in {files} (for example by head-checks.sh) must not fall back to the full suite.
+case41_deleted_test_path_does_not_fallback() {
+  local fixture out
+  fixture=$(mktemp -d)
+  trap 'rm -rf "$fixture"' RETURN
+  mkdir -p "$fixture/script/tests"
+  printf '#!/usr/bin/env bash\necho ok\n' >"$fixture/script/tests/renamed-new.test.sh"
+  printf '#!/usr/bin/env bash\necho unrelated\n' >"$fixture/script/tests/unrelated.test.sh"
+
+  out=$(SELECT_SCRIPT_TESTS_ROOT="$fixture" SELECT_SCRIPT_TESTS_SKIP=/dev/null \
+    bash "$root/script/select-changed-script-tests.sh" --list-only \
+    script/tests/deleted-old.test.sh script/tests/renamed-new.test.sh 2>&1)
+  grep -Fxq 'Selected: script/tests/renamed-new.test.sh' <<<"$out" \
+    || fail "case41 renamed test must be selected: $out"
+  grep -Fq 'deleted-old.test.sh' <<<"$out" \
+    && fail "case41 deleted test must not be selected: $out"
+  grep -Fq 'unrelated.test.sh' <<<"$out" \
+    && fail "case41 deleted test must not select unrelated tests via full-suite fallback: $out"
+  grep -Fq 'Fallback:' <<<"$out" \
+    && fail "case41 deleted test must not fall back to the full suite: $out"
+
+  # A deleted non-test script without a mapped test still falls back to the full suite.
+  out=$(SELECT_SCRIPT_TESTS_ROOT="$fixture" SELECT_SCRIPT_TESTS_SKIP=/dev/null \
+    bash "$root/script/select-changed-script-tests.sh" --list-only \
+    script/deleted-unmapped.sh 2>&1)
+  grep -Fq 'Fallback: script/deleted-unmapped.sh -> full suite' <<<"$out" \
+    || fail "case41 deleted non-test script must still fall back to full suite: $out"
+  ok "case41 deleted or renamed test path does not fall back to the full suite"
+}
+
+case41_deleted_test_path_does_not_fallback

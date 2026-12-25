@@ -98,7 +98,8 @@ extra_excludes=("$@")
 
 case "$raw_path" in
   "~") p=$HOME ;;
-  "~/"*) p="$HOME/${raw_path#~/}" ;;
+  # Escape the tilde: bash expands a bare one in the pattern, so nothing would be stripped.
+  "~/"*) p="$HOME/${raw_path#\~/}" ;;
   *) p=$raw_path ;;
 esac
 

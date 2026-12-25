@@ -3,11 +3,12 @@
 # (root, mode 755) next to its config. The folder is root 700 inside a root controlled path, so this is the only way in.
 # Fixed command list, anything else is refused (exit 2):
 #   fingerprint <file>      size and 8 hex fingerprint of one file in the folder, never its content
-#   sync [--dry-run]        source host: mirror the folder to root@<host> of every fleet host over ssh, prints file names
-#                           only. A file or folder removed here is removed on every receiver.
+#   sync [--dry-run]        source host: mirror the folder and helpers/ (when present) to root@<host> of every fleet
+#                           host over ssh, prints file names only. A file or helper removed here is removed on every receiver.
 #   receive                 receiver host: the rsync server side. Runs ONLY as the forced command of the gate key in
 #                           root's authorized_keys (restrict,command=...). No sudoers entry, no argument, no caller option.
-#                           Its folder ends up holding only what was pushed. A failed or empty push deletes nothing.
+#                           Its folder (0700) and helpers/ (0755 regular files only) mirror what was pushed. A failed or
+#                           empty push deletes nothing.
 #   deploy-read <name>      print one file from the DEPLOY allow list, for a deploy step
 #   check-path <path>       exit 0 when the path and every parent is root controlled (setup uses it), prints why not
 #   run <helper> [args...]  run one fixed helper from helpers/ next to the config (root owned, no group or other write,
@@ -156,6 +157,10 @@ cmd_deploy_read() {
   cat -- "$f"
 }
 
+valid_helper_name() {
+  case $1 in ''|[.-]*|*[!A-Za-z0-9._-]*) return 1 ;; esac
+}
+
 cmd_sync() {
   local dry=0 a
   for a in "$@"; do
@@ -165,6 +170,31 @@ cmd_sync() {
     esac
   done
   [ -n "$HOSTS" ] || fail "config has no HOSTS"
+  [ ! -e "$DIR/.secrets-gate-helpers" ] && [ ! -L "$DIR/.secrets-gate-helpers" ] || fail "sync: reserved name .secrets-gate-helpers inside folder"
+  local hdir=$gate_dir/helpers has_helpers=0 helper_names=() hf hrel hids hmode hwhy
+  if [ -L "$hdir" ]; then
+    fail "sync: helpers folder is a symlink"
+  elif [ -e "$hdir" ] && [ ! -d "$hdir" ]; then
+    fail "sync: helpers is not a directory"
+  elif [ -d "$hdir" ]; then
+    hwhy=$(path_trusted "$hdir") || fail "sync: helpers folder not trusted: $hwhy"
+    hids=$(stat_of "$hdir") || fail "sync: cannot stat helpers folder"
+    [ "${hids% *}" = "$trust_uid" ] || fail "sync: helpers folder is not owned by uid $trust_uid"
+    [ -r "$hdir" ] && [ -x "$hdir" ] || fail "sync: cannot list helpers folder"
+    has_helpers=1
+    while IFS= read -r -d '' hf; do
+      hrel=${hf#"$hdir"/}
+      [ ! -L "$hf" ] || fail "sync: helper $hrel is a symlink"
+      [ -f "$hf" ] || fail "sync: helper $hrel is not a regular file"
+      valid_helper_name "$hrel" || fail "sync: helper name '$hrel' is not a plain file name"
+      hids=$(stat_of "$hf") || fail "sync: cannot stat helper $hrel"
+      [ "${hids% *}" = "$trust_uid" ] || fail "sync: helper $hrel is not owned by uid $trust_uid"
+      hmode=$(printf '%04d' "$((10#${hids#* }))")
+      [ "$(( (8#${hmode:2:1} & 2) | (8#${hmode:3:1} & 2) ))" -eq 0 ] || fail "sync: helper $hrel is writable by group or others"
+      [ -r "$hf" ] || fail "sync: cannot read helper $hrel"
+      helper_names+=("$hrel")
+    done < <(find -P "$hdir" -mindepth 1 -print0)
+  fi
   local key=$gate_dir/id_ed25519 known=$gate_dir/known_hosts
   local count
   count=$(find -P "$DIR" -type f ! -name .DS_Store | wc -l | tr -d ' ')
@@ -172,6 +202,12 @@ cmd_sync() {
     # The receiver ignores every client option, so a real rsync dry run cannot be asked of it. List the plan instead.
     echo "would push $count files to: $HOSTS"
     (cd "$DIR" && find -P . -type f ! -name .DS_Store | sed 's#^\./#  #')
+    if [ "$has_helpers" -eq 1 ]; then
+      echo "would push ${#helper_names[@]} helpers to: $HOSTS"
+      for hrel in ${helper_names[@]+"${helper_names[@]}"}; do
+        echo "  helpers/$hrel"
+      done
+    fi
     echo "receivers drop anything not in this list"
     return 0
   fi
@@ -184,6 +220,20 @@ cmd_sync() {
     [ -r "$f" ] || fail "sync: cannot read ${f#"$DIR"/}"
   done <<<"$files"
   [ -f "$key" ] && [ -f "$known" ] || fail "no ssh key or known_hosts next to the config (rerun secrets-gate-setup.sh)"
+  local sync_stage="" src_dirs=("$DIR"/)
+  if [ "$has_helpers" -eq 1 ]; then
+    sync_stage=$(mktemp -d) || fail "sync: cannot create helpers staging folder"
+    # shellcheck disable=SC2064
+    trap "rm -rf -- '$sync_stage'" EXIT
+    chmod -- 700 "$sync_stage"
+    mkdir -- "$sync_stage/.secrets-gate-helpers" || fail "sync: cannot create helpers payload dir"
+    chmod -- 755 "$sync_stage/.secrets-gate-helpers"
+    for hrel in ${helper_names[@]+"${helper_names[@]}"}; do
+      cp -- "$hdir/$hrel" "$sync_stage/.secrets-gate-helpers/$hrel" || fail "sync: cannot stage helper $hrel"
+      chmod -- 755 "$sync_stage/.secrets-gate-helpers/$hrel"
+    done
+    src_dirs+=("$sync_stage"/)
+  fi
   # ssh ignores every user editable file: no config (-F /dev/null), one root owned key, one root owned known_hosts.
   local rsh="ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=10 -o IdentitiesOnly=yes -o IdentityFile=$key"
   rsh="$rsh -o UserKnownHostsFile=$known -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes"
@@ -194,10 +244,14 @@ cmd_sync() {
     echo "$h"
     # The far end ignores the path and every option: its forced command receives into its own folder.
     # -rt only: no links, owners or devices travel. -i lists changed names.
-    "$rsync_bin" -rt -i --exclude .DS_Store --exclude '.stage.*' -e "$rsh" -- "$DIR"/ "root@$h:folder/" 2>&1 \
+    "$rsync_bin" -rt -i --exclude .DS_Store --exclude '.stage.*' -e "$rsh" -- "${src_dirs[@]}" "root@$h:folder/" 2>&1 \
       | sed 's/^/  /' || echo "warn push to $h failed"
   done
-  echo "secrets-sync done ($count files at source)"
+  if [ "$has_helpers" -eq 1 ]; then
+    echo "secrets-sync done ($count files, ${#helper_names[@]} helpers at source)"
+  else
+    echo "secrets-sync done ($count files at source)"
+  fi
 }
 
 # Create a relative directory inside the folder one component at a time; fail if any component is a link.
@@ -217,8 +271,8 @@ safe_mkdir() {
 
 # lands <relative path>: true when receive would move a staged file of this name into the folder.
 lands() {
-  case "/$1/" in */../*|*/./*|*//*|*/.stage.*) return 1 ;; esac
-  case $1 in .DS_Store|*/.DS_Store) return 1 ;; esac
+  case "/$1/" in */../*|*/./*|*//*|*/.stage.*|*/.secrets-gate-helpers/*) return 1 ;; esac
+  case $1 in .DS_Store|*/.DS_Store|.secrets-gate-helpers) return 1 ;; esac
 }
 
 # The rsync server side. Reached only through the forced command in root's authorized_keys. Its arguments and the
@@ -226,7 +280,9 @@ lands() {
 # -D, --delete, no caller path) into a fresh staging folder inside the root 700 folder. Only regular files are then
 # moved into place; links and anything else are dropped. The folder mirrors the push: whatever is not a regular file
 # also in the staging folder is removed (links are removed, never followed), then empty directories. Other .stage.*
-# folders are left alone. When rsync fails or nothing landable is staged, nothing is deleted and the exit is not zero.
+# folders are left alone. When a .secrets-gate-helpers/ payload directory is staged, every entry is validated (plain
+# name, regular file, no symlink, no subdirectory) before anything is changed, and gate_dir/helpers is mirrored as
+# mode 0755 regular files. When rsync fails or nothing landable is staged, nothing is deleted and the exit is not zero.
 cmd_receive() {
   [ "$#" -eq 0 ] || refuse "receive takes no argument"
   local stage f rel d dest n=0
@@ -238,6 +294,28 @@ cmd_receive() {
     lands "${f#./}" && n=$((n + 1))
   done < <(cd "$stage" && find -P . -type f -print0)
   [ "$n" -gt 0 ] || fail "receive: no file was pushed, nothing changed"
+  local hpayload=$stage/.secrets-gate-helpers hdir=$gate_dir/helpers has_helpers=0 hwhy hids hrel
+  if [ -L "$hpayload" ]; then
+    fail "receive: helpers payload is a symlink"
+  elif [ -e "$hpayload" ] && [ ! -d "$hpayload" ]; then
+    fail "receive: helpers payload is not a directory"
+  elif [ -d "$hpayload" ]; then
+    has_helpers=1
+    while IFS= read -r -d '' f; do
+      hrel=${f#"$hpayload"/}
+      [ ! -L "$f" ] || fail "receive: helper $hrel is a symlink"
+      [ -f "$f" ] || fail "receive: helper $hrel is not a regular file"
+      valid_helper_name "$hrel" || fail "receive: helper name '$hrel' is not a plain file name"
+    done < <(find -P "$hpayload" -mindepth 1 -print0)
+    hwhy=$(path_trusted "$gate_dir") || fail "receive: gate folder not trusted: $hwhy"
+    [ ! -L "$hdir" ] || fail "receive: helpers folder is a symlink"
+    { [ ! -e "$hdir" ] || [ -d "$hdir" ]; } || fail "receive: helpers is not a directory"
+    if [ -d "$hdir" ]; then
+      hwhy=$(path_trusted "$hdir") || fail "receive: helpers folder not trusted: $hwhy"
+      hids=$(stat_of "$hdir") || fail "receive: cannot stat helpers folder"
+      [ "${hids% *}" = "$trust_uid" ] || fail "receive: helpers folder is not owned by uid $trust_uid"
+    fi
+  fi
   # Remove before moving in: the stage still lists every source file, and a name that turned from a folder into a
   # file (or back) is free by the time it moves.
   while IFS= read -r -d '' f; do
@@ -264,6 +342,32 @@ cmd_receive() {
     [ "$d" = . ] || [ "$(cd -P -- "$real_dir/$d" && pwd -P)" = "$real_dir/$d" ] || continue
     mv -f -- "$stage/$rel" "$dest" && chmod -- 600 "$dest"
   done < <(cd "$stage" && find -P . -type f -print0)
+  if [ "$has_helpers" -eq 1 ]; then
+    if [ ! -d "$hdir" ]; then
+      mkdir -- "$hdir" || fail "receive: cannot create helpers folder"
+      chmod -- 755 "$hdir"
+      hwhy=$(path_trusted "$hdir") || fail "receive: helpers folder not trusted: $hwhy"
+    else
+      chmod -- 755 "$hdir"
+    fi
+    [ "$(cd -P -- "$hdir" && pwd -P)" = "$hdir" ] || fail "receive: helpers folder path changed"
+    while IFS= read -r -d '' f; do
+      rel=${f#./}
+      dest=$hdir/$rel
+      [ ! -L "$dest" ] && [ -f "$dest" ] && [ -f "$hpayload/$rel" ] && [ ! -L "$hpayload/$rel" ] && continue
+      rm -f -- "$dest" || fail "receive: cannot remove helper $rel"
+    done < <(cd "$hdir" && find -P . -mindepth 1 ! -type d -print0)
+    while IFS= read -r -d '' f; do
+      rmdir -- "$hdir/${f#./}" 2>/dev/null || fail "receive: cannot remove helper dir ${f#./}"
+    done < <(cd "$hdir" && find -P . -mindepth 1 -depth -type d -print0)
+    while IFS= read -r -d '' f; do
+      rel=${f#./}
+      dest=$hdir/$rel
+      [ -L "$dest" ] && rm -f -- "$dest"
+      [ ! -L "$hdir" ] && [ -d "$hdir" ] && [ "$(cd -P -- "$hdir" && pwd -P)" = "$hdir" ] || fail "receive: helpers folder path changed"
+      chmod -- 755 "$hpayload/$rel" && mv -f -- "$hpayload/$rel" "$dest" || fail "receive: cannot install helper $rel"
+    done < <(cd "$hpayload" && find -P . -mindepth 1 -type f -print0)
+  fi
 }
 
 # The helper must be a plain name for a regular executable file in helpers/ next to the config, owned by the trusted
@@ -272,7 +376,7 @@ cmd_run() {
   [ "$#" -ge 1 ] || refuse "run takes a helper name"
   local name=$1 hdir=$gate_dir/helpers h why ids mode
   shift
-  case $name in ''|[.-]*|*[!A-Za-z0-9._-]*) refuse "run: bad helper name" ;; esac
+  valid_helper_name "$name" || refuse "run: bad helper name"
   why=$(path_trusted "$hdir") || refuse "run: helpers folder not trusted: $why"
   h=$hdir/$name
   [ ! -L "$h" ] || refuse "run: $name is a symlink"

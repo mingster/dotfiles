@@ -273,52 +273,138 @@ done
 
 [ -z "$only_host" ] || exit "$status"
 
-# Then push the secrets folder to the same hosts (skipped when the gate at /opt/secrets-gate/secrets-gate, or $SECRETS_GATE, is not installed).
-if [ -x "$here/secrets-sync.sh" ]; then
-   "$here/secrets-sync.sh" || status=1
+non_git_cfg=""
+if [ -n "${NON_GIT_MANIFEST:-}" ] && [ -f "$NON_GIT_MANIFEST" ]; then
+  non_git_cfg=$NON_GIT_MANIFEST
+elif [ -f "$state_dir/non-git-manifest.json" ]; then
+  non_git_cfg="$state_dir/non-git-manifest.json"
+elif [ -f "$here/non-git-manifest.local.json" ]; then
+  non_git_cfg="$here/non-git-manifest.local.json"
+elif [ -f "$here/non-git-manifest.json" ]; then
+  non_git_cfg="$here/non-git-manifest.json"
 fi
 
-# Sync Tier 3 non-git fileServer assets (including fileServer/sales/) non-blockingly from the coordinator host.
-if [ -f "$here/sync-fileserver.sh" ]; then
-  non_git_cfg=""
-  if [ -n "${NON_GIT_MANIFEST:-}" ] && [ -f "$NON_GIT_MANIFEST" ]; then
-    non_git_cfg=$NON_GIT_MANIFEST
-  elif [ -f "$state_dir/non-git-manifest.json" ]; then
-    non_git_cfg="$state_dir/non-git-manifest.json"
-  elif [ -f "$here/non-git-manifest.local.json" ]; then
-    non_git_cfg="$here/non-git-manifest.local.json"
-  elif [ -f "$here/non-git-manifest.json" ]; then
-    non_git_cfg="$here/non-git-manifest.json"
+valid_fleet_host() {
+  local h=$1
+  [[ "$h" =~ ^[A-Za-z0-9._-]+$ ]] && [[ "$h" != -* ]]
+}
+
+host_is_local() {
+  local want short_h full_h
+  want=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  case "$want" in ''|local|localhost) return 0 ;; esac
+  short_h=$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo "")
+  full_h=$(hostname 2>/dev/null || echo "")
+  [ "$want" = "$(printf '%s' "$short_h" | tr '[:upper:]' '[:lower:]')" ] \
+    || [ "$want" = "$(printf '%s' "$full_h" | tr '[:upper:]' '[:lower:]')" ]
+}
+
+is_coordinator_host() {
+  local coord_host
+  [ -f "$state_dir/coordinator.conf" ] || return 1
+  coord_host=$(awk '$1 == "coordinator" { print $2; exit }' "$state_dir/coordinator.conf" 2>/dev/null || true)
+  [ -n "$coord_host" ] && host_is_local "$coord_host"
+}
+
+is_secrets_source_host() {
+  local gate conf k v hosts_val=""
+  gate=${SECRETS_GATE:-/opt/secrets-gate/secrets-gate}
+  [ -x "$gate" ] || return 1
+  conf=${SECRETS_GATE_CONF:-${gate%/*}/secrets-gate.conf}
+  # When no config sits beside a test fake gate, treat this host as the source host so SECRETS_GATE tests run.
+  [ -r "$conf" ] || return 0
+  while IFS='=' read -r k v; do
+    [ "$k" = "HOSTS" ] && hosts_val=$v
+  done <"$conf"
+  [ -n "${hosts_val// /}" ]
+}
+
+# Push the credential folder and helpers from the secrets-gate source host.
+# On a non-source host (gate absent or HOSTS= empty in secrets-gate.conf), trigger secrets-sync.sh
+# on the manifest's Tier 1 source_host over SSH (non-blocking), skipping cleanly if offline or unconfigured.
+if is_secrets_source_host; then
+  if [ -x "$here/secrets-sync.sh" ]; then
+    "$here/secrets-sync.sh" || status=1
   fi
+else
+  t1_triggered=0
+  if [ -n "$non_git_cfg" ]; then
+    while IFS= read -r t1_host; do
+      [ -n "$t1_host" ] || continue
+      host_is_local "$t1_host" && continue
+      if ! valid_fleet_host "$t1_host"; then
+        echo "warn: fleet-pull: invalid Tier 1 source_host '$t1_host', skipping remote secrets-sync"
+        continue
+      fi
+      t1_triggered=1
+      t1_rc=0
+      # shellcheck disable=SC2016
+      t1_out=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$t1_host" \
+        'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"; if [ -x "$HOME/dotfiles/script/secrets-sync.sh" ]; then bash "$HOME/dotfiles/script/secrets-sync.sh"; else echo "secrets-sync: missing on remote host, skipped"; fi' 2>&1) || t1_rc=$?
+      if [ "$t1_rc" -eq 0 ]; then
+        [ -n "$t1_out" ] && printf '%s\n' "$t1_out"
+      elif [ "$t1_rc" -eq 255 ]; then
+        echo "warn: fleet-pull: Tier 1 source_host $t1_host unreachable, skipping remote secrets-sync"
+      else
+        echo "warn: fleet-pull: remote secrets-sync on $t1_host failed (exit $t1_rc): $(printf '%s\n' "$t1_out" | tail -n 1)"
+      fi
+    done < <(jq -r '[.entries[] | select(.tier == 1 and (.source_host // "") != "") | .source_host] | unique[]' "$non_git_cfg" 2>/dev/null || true)
+  fi
+  if [ "$t1_triggered" -eq 0 ] && [ -x "$here/secrets-sync.sh" ]; then
+    "$here/secrets-sync.sh" || status=1
+  fi
+fi
+
+# Sync Tier 3 non-git fileServer assets (including fileServer/sales/ and fileServer/marketing/) non-blockingly.
+if [ -f "$here/sync-fileserver.sh" ]; then
   if [ -n "$non_git_cfg" ]; then
     bash "$here/sync-fileserver.sh" --non-blocking --config "$non_git_cfg" || status=1
-  elif [ -f "$state_dir/coordinator.conf" ]; then
-    coord_host=$(awk '$1 == "coordinator" { print $2; exit }' "$state_dir/coordinator.conf" 2>/dev/null || true)
-    this_short=$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo "")
-    this_full=$(hostname 2>/dev/null || echo "")
-    if [ -n "$coord_host" ] && { [ "$coord_host" = "$this_short" ] || [ "$coord_host" = "$this_full" ]; }; then
-      targets_json=$(jq -c '.hosts // []' "$cfg")
-      if [ "$targets_json" != "[]" ]; then
-        for r in ${repos[@]+"${repos[@]}"}; do
-          r_exp=${r/#\~/$HOME}
-          case "${r_exp%/}" in
-            */fileServer)
-              if [ -d "${r_exp%/}/sales" ]; then
-                sales_manifest=$(mktemp)
+    if is_coordinator_host; then
+      while IFS= read -r t3_host; do
+        [ -n "$t3_host" ] || continue
+        host_is_local "$t3_host" && continue
+        if ! valid_fleet_host "$t3_host"; then
+          echo "warn: fleet-pull: invalid Tier 3 source_host '$t3_host', skipping remote sync-fileserver"
+          continue
+        fi
+        t3_rc=0
+        # shellcheck disable=SC2016
+        t3_out=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$t3_host" \
+          'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"; if [ -f "$HOME/dotfiles/script/sync-fileserver.sh" ]; then bash "$HOME/dotfiles/script/sync-fileserver.sh" --non-blocking; else echo "warn: sync-fileserver.sh missing on remote host, skipped"; fi' 2>&1) || t3_rc=$?
+        if [ "$t3_rc" -eq 0 ]; then
+          [ -n "$t3_out" ] && printf '%s\n' "$t3_out"
+        elif [ "$t3_rc" -eq 255 ]; then
+          echo "warn: fleet-pull: Tier 3 source_host $t3_host unreachable, skipping remote sync-fileserver"
+        else
+          echo "warn: fleet-pull: remote sync-fileserver on $t3_host failed (exit $t3_rc): $(printf '%s\n' "$t3_out" | tail -n 1)"
+        fi
+      done < <(jq -r '[.entries[] | select(.tier == 3 and (.sync_mode // "") == "rsync" and (.source_host // "") != "") | .source_host] | unique[]' "$non_git_cfg" 2>/dev/null || true)
+    fi
+  elif is_coordinator_host; then
+    targets_json=$(jq -c '.hosts // []' "$cfg")
+    if [ "$targets_json" != "[]" ]; then
+      for r in ${repos[@]+"${repos[@]}"}; do
+        r_exp=${r/#\~/$HOME}
+        case "${r_exp%/}" in
+          */fileServer)
+            for sub in sales marketing; do
+              if [ -d "${r_exp%/}/$sub" ]; then
+                sub_manifest=$(mktemp)
                 jq -n \
-                  --arg path "${r%/}/sales" \
+                  --arg label "fileserver-$sub" \
+                  --arg path "${r%/}/$sub" \
                   --argjson targets "$targets_json" \
-                  '{version:1,entries:[{tier:3,label:"fileserver-sales",path:$path,source_host:"local",targets:$targets,mode:"0755",exclude:[".DS_Store","secrets/"],sync_mode:"rsync"}]}' \
-                  >"$sales_manifest"
-                bash "$here/sync-fileserver.sh" --non-blocking --config "$sales_manifest" || status=1
-                rm -f "$sales_manifest"
+                  '{version:1,entries:[{tier:3,label:$label,path:$path,source_host:"local",targets:$targets,mode:"0755",exclude:[".DS_Store","secrets/"],sync_mode:"rsync"}]}' \
+                  >"$sub_manifest"
+                bash "$here/sync-fileserver.sh" --non-blocking --config "$sub_manifest" || status=1
+                rm -f "$sub_manifest"
               fi
-              ;;
-          esac
-        done
-        # A project repo keeps signed UI mockups in its own gitignored fileServer/sales/ (#2902). An offline peer is only a warning.
-        FLEET_PULL_CONFIG="$cfg" bash "$here/sync-fleet-mockups.sh" || echo "warning: mockup sync did not run"
-      fi
+            done
+            ;;
+        esac
+      done
+      # A project repo keeps signed UI mockups in its own gitignored fileServer/sales/ (#2902). An offline peer is only a warning.
+      FLEET_PULL_CONFIG="$cfg" bash "$here/sync-fleet-mockups.sh" || echo "warning: mockup sync did not run"
     fi
   fi
 fi

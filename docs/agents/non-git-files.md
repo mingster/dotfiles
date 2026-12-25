@@ -8,14 +8,14 @@ Never commit private hostnames, project names, or secret values to this public r
 
 | Tier | Name | Examples | Mode | Canonical source | Sync command | Drift check |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | Secret gate | `/opt/secrets-gate/folder` | `0700` (root owned) | Coordinator host | `bash script/secrets-sync.sh` (via `sudo -n /opt/secrets-gate/secrets-gate sync`) | Directory presence and mode metadata only |
+| 1 | Secret gate | `/opt/secrets-gate/folder` and `/opt/secrets-gate/helpers` | `0700` (`folder`), `0755` (`helpers`, root owned) | Secrets gate source host | `bash script/secrets-sync.sh` (via `sudo -n /opt/secrets-gate/secrets-gate sync`) | Directory presence and mode metadata only |
 | 2 | Owner signing keys and local envs | `.p8`, `.p12`, `.jks`, `play-publisher.json`, `.env*` | `0600` (owner only) | Coordinator host | Manual owner transfer (for example `script/secrets-pack.sh` and `script/secrets-unpack.sh`) | Presence, owner, mode (`0600`), and SHA-256 hash comparison (never contents) |
-| 3 | Large uncommitted assets | `fileServer/` subdirectories (excluding `secrets/`), including `fileServer/support/` and `fileServer/sales/` | `0755` (dirs) | Coordinator host (bot host for `support/` and `sales/`) | `bash script/sync-fileserver.sh` (`rsync -a --exclude=.DS_Store --exclude=secrets/`, or `rsync -rtum` for bidirectional entries) | Presence, mode, and directory digest hash comparison excluding `.DS_Store` and `secrets/` |
+| 3 | Large uncommitted assets | `fileServer/` subdirectories (excluding `secrets/`), including `fileServer/support/`, `fileServer/sales/`, and `fileServer/marketing/` | `0755` (dirs) | Coordinator host (bot host for `support/`, `sales/`, and `marketing/`) | `bash script/sync-fileserver.sh` (`rsync -a --exclude=.DS_Store --exclude=secrets/`, or `rsync -rtum` for bidirectional entries) | Presence, mode, and directory digest hash comparison excluding `.DS_Store` and `secrets/` |
 | 4 | Ephemeral runtime state | Caches, logs, sockets, locks, PID files, scratch outputs | Unenforced | Local host only | Never synced | Skipped |
 
 ### Tier 1: Secret gate (`/opt/secrets-gate/`)
 
-Root owns `/opt/secrets-gate/folder` at mode `0700`. Agent workers cannot read inside it. `docs/agents/credential-folder.md` covers the full root gate design, forced SSH command, sudoers rules, and owner setup steps. `script/secrets-sync.sh` mirrors this folder from the coordinator host to receiver hosts. `script/check-non-git-drift.sh` checks only directory presence and `0700` mode metadata and never tries to read inside it.
+Root owns `/opt/secrets-gate/folder` at mode `0700` and `/opt/secrets-gate/helpers` (root owned regular files at mode `0755`). Agent workers cannot read inside `folder/`. `docs/agents/credential-folder.md` covers the full root gate design, forced SSH command, sudoers rules, and owner setup steps. `script/secrets-sync.sh` mirrors both `folder/` and `helpers/` from the secrets gate source host to receiver hosts, and skips cleanly on receiver hosts (`HOSTS=` empty). When `script/fleet-pull.sh` runs on a non-source host and the manifest's Tier 1 `source_host` is reachable over SSH, it triggers `secrets-sync.sh` on that source host non-blockingly. `script/check-non-git-drift.sh` checks only directory presence and mode metadata and never tries to read inside `folder/`.
 
 ### Tier 2: Owner signing keys and local envs
 
@@ -33,9 +33,9 @@ Safety boundaries enforced by `script/sync-fileserver.sh`:
 - Refuses paths containing `..` segments or shell metacharacters.
 - Validates target hostnames before calling `ssh` or `rsync`.
 
-#### Central bot folders (`fileServer/support/` and `fileServer/sales/`)
+#### Central bot folders (`fileServer/support/`, `fileServer/sales/`, and `fileServer/marketing/`)
 
-Owner decision (2026-12-24): the support bot saves its files in `fileServer/support/` and the sales bot in `fileServer/sales/`. Both folders live centrally on the bot host, sync across the fleet, and are never committed to git. List both in the project's `.gitignore`. Without that line a file can be committed by mistake, and `script/fleet-pull.sh` deletes it on an agent host, because it runs `git clean -fd` there.
+Owner decisions (2026-12-24 and 2026-12-25): the support bot saves its files in `fileServer/support/`, and central gitignored sales and marketing assets live in `fileServer/sales/` and `fileServer/marketing/`. All three folders live centrally on the bot host, sync across the fleet, and are never committed to git. List all three in the project's `.gitignore`. Without that line a file can be committed by mistake, and `script/fleet-pull.sh` deletes it on an agent host, because it runs `git clean -fd` there.
 
 In the manifest, each folder is a Tier 3 `rsync` entry with the bot host as `source_host`, the other fleet hosts as `targets`, and `"bidirectional": true`. `script/sync-fileserver.sh` then uses `rsync -rtum`:
 
@@ -47,15 +47,15 @@ In the manifest, each folder is a Tier 3 `rsync` entry with the bot host as `sou
 - A host without the project checkout (the folder above `fileServer/`) is skipped. Creating the folder there would block a later `git clone`.
 - The path must be a directory, start with `/` or `~/`, and use only letters, digits, `.`, `_`, `-` and `/`. A path on the other host that resolves inside `secrets/` or `/opt/secrets-gate/` is refused.
 
-`script/fleet-pull.sh` runs this sync, without blocking, for the host it is started on. Started on a target host, it brings only that host and the bot host level. To reach every host, run it (or `script/sync-fileserver.sh`) on the bot host.
+`script/fleet-pull.sh` runs `sync-fileserver.sh --non-blocking` locally, and when running on the coordinator host it also triggers `sync-fileserver.sh --non-blocking` over SSH on each remote Tier 3 manifest `source_host` (such as the bot host) so all reachable fleet hosts stay level in a single coordinator run.
 
-#### Automatic sales asset sync
+#### Automatic sales and marketing asset sync
 
-Owner addendum (2026-12-20): `fileServer/sales/` (all Sales bot generated assets, screenshots, previews, and galleries) always syncs automatically from its source host to every fleet Mac inside `script/fleet-pull.sh`. The source host is the bot host when the manifest has the central bot entries above, and the coordinator host when no manifest exists.
+Owner addenda (2026-12-20 and 2026-12-25): `fileServer/sales/` and `fileServer/marketing/` (generated sales and marketing assets, screenshots, previews, and galleries) always sync automatically from their source host to every fleet Mac inside `script/fleet-pull.sh`. The source host is the bot host when the manifest has the central bot entries above, and the coordinator host when no manifest exists.
 
-- When a non-git manifest exists, `script/fleet-pull.sh` invokes `script/sync-fileserver.sh --non-blocking --config <manifest>` after repo pulls complete.
-- When no manifest exists yet, if `coordinator.conf` identifies the current host as the coordinator and a configured repo ends in `/fileServer` with a `sales/` subdirectory, `script/fleet-pull.sh` generates a temporary Tier 3 manifest for that `sales/` directory and calls `script/sync-fileserver.sh --non-blocking`.
-- Offline target hosts log a warning and do not fail the pull.
+- When a non-git manifest exists, `script/fleet-pull.sh` invokes `script/sync-fileserver.sh --non-blocking --config <manifest>` after repo pulls complete, and on the coordinator host also triggers `script/sync-fileserver.sh --non-blocking` on each remote Tier 3 `source_host`.
+- When no manifest exists yet, if `coordinator.conf` identifies the current host as the coordinator and a configured repo ends in `/fileServer` with a `sales/` or `marketing/` subdirectory, `script/fleet-pull.sh` generates a temporary Tier 3 manifest for each present subdirectory and calls `script/sync-fileserver.sh --non-blocking`.
+- Offline target or source hosts log a warning and do not fail the pull.
 - `secrets/` and `/opt/secrets-gate/` are never synced.
 
 ### Tier 4: Ephemeral runtime state

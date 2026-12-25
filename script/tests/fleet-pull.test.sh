@@ -719,5 +719,103 @@ else
   bad "fleet-pull live_check_server warning (ec=$ec31a/$ec31b warn=$warn31a/$warn31b): $out31a"
 fi
 
+# 32 (#2985): non-source host (HOSTS= empty in secrets-gate.conf) triggers secrets-sync.sh on Tier 1 source_host (non-blocking)
+#             and coordinator triggers sync-fileserver.sh --non-blocking on Tier 3 manifest source_hosts
+state32="$tmp/state32"
+mkdir -p "$state32" "$tmp/ssh32" "$tmp/gate32"
+printf '{"hosts":[],"repos":[]}\n' >"$state32/fleet-pull.json"
+printf 'coordinator %s\n' "$(hostname -s)" >"$state32/coordinator.conf"
+printf '#!/usr/bin/env bash\necho "local-gate $*" >>"%s"\n' "$tmp/local-gate32.log" >"$tmp/gate32/secrets-gate"
+chmod +x "$tmp/gate32/secrets-gate"
+printf 'DIR=%s\nHOSTS=\nDEPLOY=\n' "$tmp/gate32/folder" >"$tmp/gate32/secrets-gate.conf"
+cat >"$state32/non-git-manifest.json" <<'EOF'
+{
+  "version": 1,
+  "entries": [
+    {
+      "tier": 1,
+      "label": "secrets-gate-folder",
+      "path": "/opt/secrets-gate/folder",
+      "source_host": "secrets-host",
+      "targets": ["fleet-host-1"],
+      "mode": "0700",
+      "exclude": [],
+      "sync_mode": "secrets-gate"
+    },
+    {
+      "tier": 3,
+      "label": "fileserver-marketing-assets",
+      "path": "~/projects/example.app/fileServer/marketing",
+      "source_host": "bot-host",
+      "targets": ["fleet-host-1"],
+      "mode": "0755",
+      "exclude": [".DS_Store", "secrets/"],
+      "sync_mode": "rsync",
+      "bidirectional": true
+    }
+  ]
+}
+EOF
+cat >"$tmp/ssh32/ssh" <<EOS
+#!/usr/bin/env bash
+host=""
+while [ \$# -gt 0 ]; do
+  case "\$1" in -o) shift 2 ;; -*) shift ;; *) host=\$1; shift; break ;; esac
+done
+printf '%s | %s\n' "\$host" "\$*" >>"$tmp/ssh32.log"
+if [ "\${SSH32_OFFLINE:-0}" = 1 ]; then exit 255; fi
+echo "remote-ok \$host"
+exit 0
+EOS
+chmod +x "$tmp/ssh32/ssh"
+rm -f "$tmp/ssh32.log" "$tmp/local-gate32.log"
+set +e
+out32=$(env -u FLEET_PULL_CONFIG -u NON_GIT_MANIFEST PATH="$tmp/ssh32:$PATH" AGENT_STATE_DIR="$state32" \
+  SECRETS_GATE="$tmp/gate32/secrets-gate" SECRETS_GATE_CONF="$tmp/gate32/secrets-gate.conf" \
+  bash "$pull_script" 2>&1)
+ec32=$?
+set -e
+if [ "$ec32" -eq 0 ] \
+  && grep -q '^secrets-host | .*secrets-sync\.sh' "$tmp/ssh32.log" \
+  && grep -q '^bot-host | .*sync-fileserver\.sh" --non-blocking' "$tmp/ssh32.log" \
+  && [ ! -e "$tmp/local-gate32.log" ]; then
+  ok "fleet-pull triggers remote secrets-sync on Tier 1 source_host and sync-fileserver on Tier 3 source_host"
+else
+  bad "fleet-pull remote Tier 1/Tier 3 trigger failed (ec=$ec32): $out32 / log=$(cat "$tmp/ssh32.log" 2>/dev/null || true)"
+fi
+
+# 32b: offline Tier 1 and Tier 3 source_hosts warn non-blockingly and exit 0
+rm -f "$tmp/ssh32.log"
+set +e
+out32b=$(env -u FLEET_PULL_CONFIG -u NON_GIT_MANIFEST SSH32_OFFLINE=1 PATH="$tmp/ssh32:$PATH" AGENT_STATE_DIR="$state32" \
+  SECRETS_GATE="$tmp/gate32/secrets-gate" SECRETS_GATE_CONF="$tmp/gate32/secrets-gate.conf" \
+  bash "$pull_script" 2>&1)
+ec32b=$?
+set -e
+if [ "$ec32b" -eq 0 ] \
+  && grep -q 'warn: fleet-pull: Tier 1 source_host secrets-host unreachable' <<<"$out32b" \
+  && grep -q 'warn: fleet-pull: Tier 3 source_host bot-host unreachable' <<<"$out32b"; then
+  ok "offline Tier 1 and Tier 3 source_hosts warn non-blockingly without failing fleet-pull"
+else
+  bad "offline Tier 1/Tier 3 source_hosts failed (ec=$ec32b): $out32b"
+fi
+
+# 32c: non-coordinator host does not fan out remote sync-fileserver to Tier 3 source_hosts
+printf 'coordinator other-coordinator\n' >"$state32/coordinator.conf"
+rm -f "$tmp/ssh32.log"
+set +e
+out32c=$(env -u FLEET_PULL_CONFIG -u NON_GIT_MANIFEST PATH="$tmp/ssh32:$PATH" AGENT_STATE_DIR="$state32" \
+  SECRETS_GATE="$tmp/gate32/secrets-gate" SECRETS_GATE_CONF="$tmp/gate32/secrets-gate.conf" \
+  bash "$pull_script" 2>&1)
+ec32c=$?
+set -e
+if [ "$ec32c" -eq 0 ] \
+  && grep -q '^secrets-host | .*secrets-sync\.sh' "$tmp/ssh32.log" \
+  && ! grep -q '^bot-host | .*sync-fileserver\.sh' "$tmp/ssh32.log"; then
+  ok "non-coordinator host still triggers remote secrets-sync without Tier 3 coordinator fan-out"
+else
+  bad "non-coordinator fan-out check failed (ec=$ec32c): $out32c / log=$(cat "$tmp/ssh32.log" 2>/dev/null || true)"
+fi
+
 echo "fleet-pull: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

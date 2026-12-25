@@ -27,9 +27,9 @@ The gate commands (anything else is refused with exit 2):
 | Command | What it does | Approval |
 |---|---|---|
 | `fingerprint <file>` | Size and 8 hex fingerprint of one regular file in the folder. Never the content. | Touch ID or password |
-| `sync` | Mirrors the folder to `root@<host>` for each fleet host, removals included. Prints file names only. | Passwordless (the one entry) |
-| `sync --dry-run` | Lists the files and hosts. Contacts no host (the receiver ignores client options, so a real rsync dry run cannot be asked of it). | Touch ID or password |
-| `receive` | The rsync server side. Only as the forced command. Takes no argument. Ignores the client's command line. | Forced command only |
+| `sync` | Mirrors `folder/` and `helpers/` (when present) to `root@<host>` for each fleet host, removals included. Prints file names only. | Passwordless (the one entry) |
+| `sync --dry-run` | Lists the files, helpers, and hosts. Contacts no host (the receiver ignores client options, so a real rsync dry run cannot be asked of it). | Touch ID or password |
+| `receive` | The rsync server side. Only as the forced command. Takes no argument. Ignores the client's command line. Mirrors `folder/` (`0700` dirs, `0600` files) and validated `helpers/` (`0755` regular files only). | Forced command only |
 | `deploy-read <name>` | Prints one file named on the config's deploy list. | Touch ID or password |
 | `check-path <path>` | Exit 0 when the path is root controlled. Setup uses it. | none, prints no content |
 | `run <helper> [args...]` | Runs `/opt/secrets-gate/helpers/<helper>` with the args, in an empty environment holding `PATH`, `SECRETS_GATE_FOLDER` (the folder) and, from sudo, `SECRETS_GATE_CALLER_UID`, `SECRETS_GATE_CALLER_USER` and `SECRETS_GATE_CALLER_HOME`. The helper prints what it chooses. | Passwordless (`run *`, every host) |
@@ -41,6 +41,7 @@ The gate commands (anything else is refused with exit 2):
 - Every use checks the folder first: the path and every parent is a real directory (no link) owned by root and not writable by group or others, the folder is root mode 700, and no symbolic link sits anywhere inside it. A parent the owner account can write would let a worker rename the folder and plant a link, so such a path is refused. This is why the folder does not stay under a home folder.
 - `receive` starts `rsync --server -rt` itself with a fixed list (no `-l`, `-K`, `-L`, `-o`, `-g`, `-D`, `--delete`) into a fresh staging folder inside the root 700 folder, then moves regular files only into place with `mv -f --`. Directories are made one component at a time and the parent is checked again just before each move. Links and special files are dropped.
 - The receiver folder mirrors the push (issue 1926, owner decision). Before moving files in, `receive` removes everything that is not a regular file also in the staging folder (a link is removed, its target untouched), then empty directories. Other `.stage.*` folders are left alone. When rsync fails or no file is staged, nothing is deleted and `receive` exits non zero.
+- When the source host has a `helpers/` directory next to the config, `sync` validates that `helpers/` is a trusted root owned directory containing only plain named (`[A-Za-z0-9._-]`, no leading dot or dash), root owned, non group/world writable regular files (no symlinks, subdirectories, or special files), and sends them in the same single forced-command rsync stream under the reserved payload directory `.secrets-gate-helpers/`. On the receiver, `receive` validates every staged helper entry and the receiver `helpers/` path before modifying either `folder/` or `helpers/`, then mirrors `helpers/` at mode `0755` (root owned regular files only) while keeping `.secrets-gate-helpers/` out of `folder/`. If the source has no `helpers/` directory, receiver helpers are left untouched.
 - The gate starts as `#!/bin/bash`, calls `/usr/bin/id`, and under root re-executes itself with an empty environment and `PATH=/usr/bin:/bin:/usr/sbin:/sbin` before anything else. `SECRETS_GATE_CONF`, `SG_RSYNC` and `SG_TRUST_UID` are ignored under root. The sudoers drop in sets `env_reset` and `secure_path` too. Globbing is off, and every `mv`, `mkdir`, `rm`, `cat` and `chmod` puts `--` before names.
 - The sync's ssh reads nothing the worker account can edit: `-F /dev/null`, one root owned key, one root owned `known_hosts`, `StrictHostKeyChecking=yes`, `ProxyCommand=none`, and host names checked against a plain pattern (no leading dash, no `user@`).
 
@@ -48,7 +49,7 @@ The gate commands (anything else is refused with exit 2):
 
 - A worker can run the passwordless `sync`. It prints file names, never contents, and sends only to the configured hosts with the pinned host keys.
 - A worker can run any installed helper as root with arguments, stdin and a working directory it chooses. Each helper must be safe on its own: check its arguments, print only safe output (a fingerprint, a yes or no, a result), and never print a credential or write where the caller points. Review a helper like a sudoers entry before installing it.
-- Setup adds and updates helpers but never removes one. A helper dropped from `--helpers <dir>` stays runnable until the owner removes it with `sudo rm /opt/secrets-gate/helpers/<name>`.
+- Setup adds and updates helpers on a host without removing older ones. Once `sync` runs from a source host that has a `helpers/` directory, receiver `helpers/` mirrors the source host (so adding, updating, or removing a helper on the source mirrors to receivers on the next sync). To remove a helper everywhere, remove it on the source host with `sudo rm /opt/secrets-gate/helpers/<name>` and run `secrets-sync.sh`.
 - The sync mirrors. A file that exists only in a receiver's folder is removed on the next sync, so keep host only files somewhere else. A file removed or lost on the source is removed everywhere too.
 - The wipe guard sees only what the receiver's rsync reports. With the macOS built in rsync, a source file that is listed but cannot be opened (a disk error, or a file renamed during the push) does not make the receiver's rsync fail, so the receiver drops its copy of that one file. The next good sync puts it back.
 - A receiver runs its installed copy of the gate. It mirrors only after the owner reruns setup there with the new script.
@@ -91,7 +92,7 @@ Undo on a host: `sudo chown -R "$USER" <folder> && sudo chmod -R u+rwX,go-rwx <f
 
 ## Scripts moved onto the gate
 
-`script/secrets-sync.sh` calls `sudo -n gate sync` (flags use plain `sudo`). `env-peek.py`, when it cannot open a file, asks `sudo gate fingerprint <file>`, so the fingerprint covers the whole file and there are no per key lines. `script/secrets-pack.sh` and `script/secrets-unpack.sh` are not moved: after setup the owner runs them with `sudo`.
+`script/secrets-sync.sh` calls `sudo -n gate sync` on the source host (flags use plain `sudo`), mirroring both `folder/` and `helpers/`, and skips cleanly without `sudo` on receiver hosts where `HOSTS=` is empty in `secrets-gate.conf`. `script/fleet-pull.sh` triggers `secrets-sync.sh` on the manifest's Tier 1 `source_host` over SSH (non-blocking) when run on a non-source host. `env-peek.py`, when it cannot open a file, asks `sudo gate fingerprint <file>`, so the fingerprint covers the whole file and there are no per key lines. `script/secrets-pack.sh` and `script/secrets-unpack.sh` are not moved: after setup the owner runs them with `sudo`.
 
 ## Searching for who uses the folder
 
