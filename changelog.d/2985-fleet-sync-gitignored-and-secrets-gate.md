@@ -1,0 +1,3 @@
+- Fix `script/check-non-git-drift.sh` `~/` tilde stripping so Tier 3 manifest entries resolve cleanly under `--local-only` (#2985).
+- Mirror `/opt/secrets-gate/helpers/` alongside `/opt/secrets-gate/folder/` in `script/secrets-gate.sh` (`sync` and `receive`) while preserving root-owned `0755` regular-file validation and symlink/traversal rejection, and skip receiver hosts cleanly in `script/secrets-sync.sh` (#2985).
+- Update `script/fleet-pull.sh` to trigger `secrets-sync.sh` on the manifest Tier 1 `source_host` from non-source hosts (non-blocking) and fan out `sync-fileserver.sh --non-blocking` to Tier 3 manifest `source_host`s on the coordinator, and document `fileServer/marketing/` alongside `fileServer/sales/` (#2985).

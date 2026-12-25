@@ -669,12 +669,12 @@ else
   bad "unsafe source_host should be refused (rc=$rc): $out"
 fi
 
-# 21. The example manifest shows both central bot folders as bidirectional
+# 21. The example manifest shows all three central bot folders as bidirectional
 if jq -e '[.entries[] | select(.bidirectional == true and .tier == 3 and .sync_mode == "rsync" and .source_host == "bot-host")
-  | .path | sub(".*/"; "")] | sort == ["sales","support"]' "$here/non-git-manifest.example.json" >/dev/null; then
-  ok "example manifest has bidirectional support and sales entries"
+  | .path | sub(".*/"; "")] | sort == ["marketing","sales","support"]' "$here/non-git-manifest.example.json" >/dev/null; then
+  ok "example manifest has bidirectional marketing, sales, and support entries"
 else
-  bad "example manifest lacks the bidirectional support and sales entries"
+  bad "example manifest lacks the bidirectional marketing, sales, and support entries"
 fi
 
 # 22. fleet-pull.sh hook calls sync-fileserver.sh --non-blocking when manifest exists in AGENT_STATE_DIR

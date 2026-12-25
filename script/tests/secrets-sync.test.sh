@@ -36,6 +36,31 @@ if [ "$out" = "FAKEGATE sync --dry-run" ] && [ "$(cat "$TMP/sudo.log")" = "sudo 
   ok "flags go through plain sudo (Touch ID)"; else bad "dry run: $out / $(cat "$TMP/sudo.log")"; fi
 if ! grep -qE 'rsync|find |jq ' "$SYNC"; then ok "secrets-sync.sh no longer reads the folder itself"; else bad "secrets-sync.sh still touches the folder"; fi
 
+# receiver host (empty HOSTS= in secrets-gate.conf) skips cleanly without calling sudo
+rm -f "$TMP/sudo.log"
+printf 'DIR=%s\nHOSTS=\nDEPLOY=\n' "$TMP/folder" >"$TMP/recv.conf"
+out=$(SECRETS_GATE="$TMP/gate" SECRETS_GATE_CONF="$TMP/recv.conf" PATH="$TMP/bin:$PATH" bash "$SYNC" 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && grep -q "skipped" <<<"$out" && [ ! -e "$TMP/sudo.log" ]; then
+  ok "receiver host (empty HOSTS=) skips cleanly without sudo"
+else
+  bad "receiver host skip: rc $rc out=$out sudo=$(cat "$TMP/sudo.log" 2>/dev/null || true)"
+fi
+out=$(SECRETS_GATE="$TMP/gate" SECRETS_GATE_CONF="$TMP/recv.conf" PATH="$TMP/bin:$PATH" bash "$SYNC" --dry-run 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && grep -q "skipped" <<<"$out" && [ ! -e "$TMP/sudo.log" ]; then
+  ok "receiver host --dry-run skips cleanly without sudo"
+else
+  bad "receiver host dry-run skip: rc $rc out=$out"
+fi
+# source host (non-empty HOSTS= in secrets-gate.conf) invokes sudo -n gate sync
+printf 'DIR=%s\nHOSTS=hostA hostB\nDEPLOY=\n' "$TMP/folder" >"$TMP/src.conf"
+out=$(SECRETS_GATE="$TMP/gate" SECRETS_GATE_CONF="$TMP/src.conf" PATH="$TMP/bin:$PATH" bash "$SYNC" 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && [ "$out" = "FAKEGATE sync" ] && [ "$(cat "$TMP/sudo.log")" = "sudo -n $TMP/gate sync" ]; then
+  ok "source host (non-empty HOSTS=) runs sudo -n gate sync"
+else
+  bad "source host sync: rc $rc out=$out sudo=$(cat "$TMP/sudo.log" 2>/dev/null || true)"
+fi
+rm -f "$TMP/sudo.log"
+
 # env-peek.py falls back to the gate when the file cannot be opened
 printf 'PLAIN=1\n' >"$TMP/readable.env"
 printf 'x\n' >"$TMP/locked"

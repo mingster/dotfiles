@@ -399,5 +399,123 @@ if [ -z "$(grep -E '(^|[^A-Za-z_-])(mv|mkdir|rm|cat|chmod) ' "$GATE" | grep -vE 
   ok "every mv, mkdir, rm, cat and chmod has -- before the names"
 else bad "a command lacks --: $(grep -E '(^|[^A-Za-z_-])(mv|mkdir|rm|cat|chmod) ' "$GATE" | grep -vE -- '--' | head -3)"; fi
 
+# Helpers mirroring across separate sender and receiver gate directories (#2985)
+HSEND="$TMP/hsend"
+HRECV="$TMP/hrecv"
+mkdir -p "$HSEND/folder" "$HSEND/helpers" "$HRECV/folder" "$TMP/hbin"
+chmod 700 "$HSEND" "$HRECV" "$HSEND/folder" "$HRECV/folder"
+chmod 755 "$HSEND/helpers"
+printf 'cred-one\n' >"$HSEND/folder/one.key"
+printf '#!/bin/sh\necho "helper-one folder=${SECRETS_GATE_FOLDER:-} args=$*"\n' >"$HSEND/helpers/h1"
+printf '#!/bin/sh\necho "helper-two"\n' >"$HSEND/helpers/h2"
+chmod 755 "$HSEND/helpers/h1" "$HSEND/helpers/h2"
+printf 'DIR=%s\nHOSTS=hostB\nDEPLOY=\n' "$HSEND/folder" >"$HSEND/secrets-gate.conf"
+printf 'DIR=%s\nHOSTS=\nDEPLOY=\n' "$HRECV/folder" >"$HRECV/secrets-gate.conf"
+printf 'fake-key\n' >"$HSEND/id_ed25519"
+printf 'hostB ssh-ed25519 AAAAfake\n' >"$HSEND/known_hosts"
+printf '%s\n' '#!/bin/sh' \
+  "echo \"\$*\" >>\"$TMP/hssh.log\"" \
+  'while [ "$#" -gt 0 ]; do' \
+  '  case "$1" in -o|-F) shift 2 ;; -*) shift ;; *) break ;; esac' \
+  'done' \
+  'shift' \
+  "SSH_ORIGINAL_COMMAND=\"\$*\" SECRETS_GATE_CONF=\"$HRECV/secrets-gate.conf\" exec bash \"$GATE\" receive" >"$TMP/hbin/ssh"
+chmod +x "$TMP/hbin/ssh"
+
+hg() { SECRETS_GATE_CONF="$HSEND/secrets-gate.conf" PATH="$TMP/hbin:$PATH" timeout "$TMO" bash "$GATE" "$@"; }
+hr() { SECRETS_GATE_CONF="$HRECV/secrets-gate.conf" timeout "$TMO" bash "$GATE" "$@"; }
+hfr() { SG_FAKE="$1" SG_RSYNC="$TMP/stagersync" SECRETS_GATE_CONF="$HRECV/secrets-gate.conf" timeout "$TMO" bash "$GATE" receive; }
+
+# Dry-run lists both folder files and helpers without calling ssh
+: >"$TMP/hssh.log"
+expect_rc "helpers sync dry run succeeds" 0 hg sync --dry-run
+[[ "$LAST_OUT" == *"helpers/h1"* && "$LAST_OUT" == *"helpers/h2"* && "$LAST_OUT" == *"one.key"* ]] \
+  && ok "dry run lists folder files and helpers" || bad "helpers dry run output: $LAST_OUT"
+[[ ! -s "$TMP/hssh.log" ]] && ok "helpers dry run contacts no host" || bad "helpers dry run called ssh"
+
+# Sync mirrors folder (0700/0600) and helpers (0755/0755) to a fresh receiver
+expect_rc "sync mirrors folder and helpers to receiver" 0 hg sync
+[[ -f "$HRECV/folder/one.key" && "$(mode "$HRECV/folder")" == 700 && "$(mode "$HRECV/folder/one.key")" == 600 ]] \
+  && ok "receiver folder keeps 0700 dir and 0600 file" || bad "receiver folder mode wrong"
+[[ ! -e "$HRECV/folder/.secrets-gate-helpers" ]] \
+  && ok "helpers payload never lands inside folder/" || bad "helpers payload leaked into folder/"
+[[ -d "$HRECV/helpers" && "$(mode "$HRECV/helpers")" == 755 && -f "$HRECV/helpers/h1" && "$(mode "$HRECV/helpers/h1")" == 755 && -f "$HRECV/helpers/h2" && "$(mode "$HRECV/helpers/h2")" == 755 ]] \
+  && ok "receiver helpers dir and files landed with mode 0755" || bad "receiver helpers missing or wrong mode"
+expect_rc "synced helper runs on receiver through secrets-gate run" 0 hr run h1 arg1
+[[ "$LAST_OUT" == "helper-one folder=$HRECV/folder args=arg1" ]] \
+  && ok "synced helper executes with receiver SECRETS_GATE_FOLDER" || bad "receiver helper run: $LAST_OUT"
+
+# Updates and removals in helpers mirror cleanly
+printf '#!/bin/sh\necho "helper-one-v2"\n' >"$HSEND/helpers/h1"
+chmod 755 "$HSEND/helpers/h1"
+rm -f "$HSEND/helpers/h2"
+printf '#!/bin/sh\necho "stale"\n' >"$HRECV/helpers/stale-only"
+chmod 755 "$HRECV/helpers/stale-only"
+expect_rc "sync updates changed helper and removes deleted/stale helpers" 0 hg sync
+expect_rc "updated helper runs new version on receiver" 0 hr run h1
+[[ "$LAST_OUT" == "helper-one-v2" && ! -e "$HRECV/helpers/h2" && ! -e "$HRECV/helpers/stale-only" ]] \
+  && ok "receiver helpers updated and pruned to match source" || bad "helper mirror update failed: $LAST_OUT"
+
+# Negative (sync): symlinks, leading-dot, leading-dash, subdirs, FIFOs, group-writable, symlinked helpers dir
+hsnap() { (cd "$HRECV" && find -P . | LC_ALL=C sort); }
+hbefore=$(hsnap)
+: >"$TMP/hssh.log"
+ln -s "$TMP/outside/o.key" "$HSEND/helpers/badlink"
+expect_rc "sync refuses symlink in helpers/" 1 hg sync
+rm -f "$HSEND/helpers/badlink"
+printf '#!/bin/sh\n' >"$HSEND/helpers/.hidden"; chmod 755 "$HSEND/helpers/.hidden"
+expect_rc "sync refuses leading-dot file in helpers/" 1 hg sync
+rm -f "$HSEND/helpers/.hidden"
+printf '#!/bin/sh\n' >"$HSEND/helpers/-evil"; chmod 755 "$HSEND/helpers/-evil"
+expect_rc "sync refuses leading-dash file in helpers/" 1 hg sync
+rm -f "$HSEND/helpers/-evil"
+mkdir -p "$HSEND/helpers/nested"; printf '#!/bin/sh\n' >"$HSEND/helpers/nested/x"
+expect_rc "sync refuses subdirectory in helpers/" 1 hg sync
+rm -rf "$HSEND/helpers/nested"
+mkfifo "$HSEND/helpers/pipe"
+expect_rc "sync refuses FIFO (non-regular file) in helpers/" 1 hg sync
+rm -f "$HSEND/helpers/pipe"
+chmod 775 "$HSEND/helpers/h1"
+expect_rc "sync refuses group-writable helper in helpers/" 1 hg sync
+chmod 755 "$HSEND/helpers/h1"
+mv "$HSEND/helpers" "$TMP/helpers.moved"; ln -s "$TMP/helpers.moved" "$HSEND/helpers"
+expect_rc "sync refuses symlinked helpers/ folder" 1 hg sync
+rm -f "$HSEND/helpers"; mv "$TMP/helpers.moved" "$HSEND/helpers"
+mkdir -p "$HSEND/folder/.secrets-gate-helpers"
+expect_rc "sync refuses reserved .secrets-gate-helpers inside folder/" 1 hg sync
+rmdir "$HSEND/folder/.secrets-gate-helpers"
+[[ ! -s "$TMP/hssh.log" && "$(hsnap)" == "$hbefore" ]] \
+  && ok "invalid source helpers never contact a host or alter receiver" || bad "invalid source helpers called ssh or changed receiver"
+
+# Negative (receive): staged malicious payloads in .secrets-gate-helpers fail before mutating receiver
+hbefore=$(hsnap)
+expect_rc "receive refuses symlink in staged helpers" 1 hfr 'printf x >"${s}one.key"; mkdir "${s}.secrets-gate-helpers"; ln -s /etc/passwd "${s}.secrets-gate-helpers/link"'
+expect_rc "receive refuses leading-dot file in staged helpers" 1 hfr 'printf x >"${s}one.key"; mkdir "${s}.secrets-gate-helpers"; printf x >"${s}.secrets-gate-helpers/.dot"'
+expect_rc "receive refuses leading-dash file in staged helpers" 1 hfr 'printf x >"${s}one.key"; mkdir "${s}.secrets-gate-helpers"; printf x >"${s}.secrets-gate-helpers/-dash"'
+expect_rc "receive refuses nested subdir/path in staged helpers" 1 hfr 'printf x >"${s}one.key"; mkdir -p "${s}.secrets-gate-helpers/sub"; printf x >"${s}.secrets-gate-helpers/sub/x"'
+expect_rc "receive refuses FIFO (non-regular file) in staged helpers" 1 hfr 'printf x >"${s}one.key"; mkdir "${s}.secrets-gate-helpers"; mkfifo "${s}.secrets-gate-helpers/pipe"'
+expect_rc "receive refuses symlinked .secrets-gate-helpers payload" 1 hfr 'printf x >"${s}one.key"; ln -s /tmp "${s}.secrets-gate-helpers"'
+expect_rc "receive refuses regular-file .secrets-gate-helpers payload" 1 hfr 'printf x >"${s}one.key"; printf x >"${s}.secrets-gate-helpers"'
+[[ "$(hsnap)" == "$hbefore" && "$(cat "$HRECV/folder/one.key")" == "cred-one" ]] \
+  && ok "refused helper payloads leave receiver folder and helpers untouched" || bad "refused helper payload mutated receiver"
+
+# Negative (receive): receiver with symlinked helpers/ folder is refused and target stays untouched
+mkdir -p "$TMP/hlink-target"; printf 'keep\n' >"$TMP/hlink-target/keep"
+mv "$HRECV/helpers" "$HRECV/helpers.bak"
+ln -s "$TMP/hlink-target" "$HRECV/helpers"
+expect_rc "receive refuses symlinked receiver helpers/ folder" 1 hfr 'printf x >"${s}one.key"; mkdir "${s}.secrets-gate-helpers"; printf x >"${s}.secrets-gate-helpers/h1"'
+[[ -f "$TMP/hlink-target/keep" ]] && ok "symlinked receiver helpers target untouched" || bad "symlinked receiver helpers target touched"
+rm -f "$HRECV/helpers"; mv "$HRECV/helpers.bak" "$HRECV/helpers"
+
+# Empty helpers/ dir on source clears receiver helpers; absent helpers/ dir leaves receiver helpers untouched
+rm -f "$HSEND/helpers/h1"
+expect_rc "sync with empty helpers/ dir clears receiver helpers" 0 hg sync
+[[ -d "$HRECV/helpers" && -z "$(ls -A "$HRECV/helpers")" ]] \
+  && ok "empty source helpers/ leaves receiver helpers/ empty at 0755" || bad "empty helpers sync failed"
+printf '#!/bin/sh\necho local\n' >"$HRECV/helpers/local-keep"; chmod 755 "$HRECV/helpers/local-keep"
+rmdir "$HSEND/helpers"
+expect_rc "sync without source helpers/ dir leaves receiver helpers untouched" 0 hg sync
+[[ -f "$HRECV/helpers/local-keep" ]] && ok "absent source helpers/ preserves receiver helpers" || bad "absent source helpers wiped receiver"
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

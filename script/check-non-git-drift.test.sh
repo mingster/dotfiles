@@ -354,5 +354,47 @@ else
   bad "unreachable target host should fail (rc=$rc_un): $out_un"
 fi
 
+# 13. Regression (#2985): Tier 3 manifest entry with leading ~/ resolves cleanly under --local-only
+tilde_home="$tmp/tilde-home"
+mkdir -p "$tilde_home/projects/example.app/fileServer/sales"
+chmod 755 "$tilde_home/projects/example.app/fileServer/sales"
+cat >"$tmp/m-tilde.json" <<'EOF'
+{
+  "version": 1,
+  "entries": [
+    {
+      "tier": 3,
+      "label": "tilde-sales",
+      "path": "~/projects/example.app/fileServer/sales",
+      "source_host": "local",
+      "targets": ["remote-a"],
+      "mode": "0755",
+      "exclude": [".DS_Store", "secrets/"],
+      "sync_mode": "rsync"
+    }
+  ]
+}
+EOF
+set +e
+out_ti=$(HOME="$tilde_home" PATH="$ssh_trap:$PATH" bash "$script" --config "$tmp/m-tilde.json" --local-only 2>&1); rc_ti=$?
+set -e
+if [ "$rc_ti" -eq 0 ] && grep -q 'ok   tier=3 label=tilde-sales host=local (ok mode=0755' <<<"$out_ti" \
+  && ! grep -q '(missing)' <<<"$out_ti"; then
+  ok "Tier 3 ~/ path resolves cleanly under --local-only"
+else
+  bad "Tier 3 ~/ path failed under --local-only (rc=$rc_ti): $out_ti"
+fi
+
+# 13b. Missing ~/ path still reports (missing)
+rm -rf "$tilde_home/projects/example.app/fileServer/sales"
+set +e
+out_ti_miss=$(HOME="$tilde_home" bash "$script" --config "$tmp/m-tilde.json" --local-only 2>&1); rc_ti_miss=$?
+set -e
+if [ "$rc_ti_miss" -ne 0 ] && grep -q 'fail tier=3 label=tilde-sales host=local (missing)' <<<"$out_ti_miss"; then
+  ok "missing ~/ path still reports (missing)"
+else
+  bad "missing ~/ path should report (missing) (rc=$rc_ti_miss): $out_ti_miss"
+fi
+
 echo "check-non-git-drift: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

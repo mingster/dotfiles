@@ -15,6 +15,19 @@
       "sync_mode": "secrets-gate"
     },
     {
+      "tier": 1,
+      "label": "secrets-gate-helpers",
+      "path": "/opt/secrets-gate/helpers",
+      "source_host": "coordinator-host",
+      "targets": [
+        "fleet-host-1",
+        "fleet-host-2"
+      ],
+      "mode": "0755",
+      "exclude": [],
+      "sync_mode": "secrets-gate"
+    },
+    {
       "tier": 2,
       "label": "app-store-key",
       "path": "~/.secrets-example/AuthKey_EXAMPLE.p8",
@@ -74,6 +87,23 @@
       "tier": 3,
       "label": "fileserver-sales-assets",
       "path": "~/projects/example.app/fileServer/sales",
+      "source_host": "bot-host",
+      "targets": [
+        "fleet-host-1",
+        "fleet-host-2"
+      ],
+      "mode": "0755",
+      "exclude": [
+        ".DS_Store",
+        "secrets/"
+      ],
+      "sync_mode": "rsync",
+      "bidirectional": true
+    },
+    {
+      "tier": 3,
+      "label": "fileserver-marketing-assets",
+      "path": "~/projects/example.app/fileServer/marketing",
       "source_host": "bot-host",
       "targets": [
         "fleet-host-1",
