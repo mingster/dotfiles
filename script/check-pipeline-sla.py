@@ -2,11 +2,14 @@
 """Live pipeline SLA watchdog and weekly velocity reporter (#2751).
 
 Reads open and merged PRs, comments, and fleet worker state across configured
-repos (via repo_roots in fleet-watch config) and enforces four hard SLOs:
+repos (via repo_roots in fleet-watch config) and enforces seven hard SLOs:
   1. PR cycle time (size:S > 25m, size:M > 45m without progress)
   2. Cold review duration and duplicate same-family review detection
   3. Body-gate bounce rate (target 0%) and parked rework count (target 0)
   4. Backlog supply floor (unassigned ready-for-agent < 6 when merged tickets.md exist)
+  5. size:S review trigger (end to end > 30m asks for a structured review) (#3012)
+  6. Checks latency (push to Checks: PASS, median > 6m or p95 > 12m) (#3012)
+  7. CI churn (runs per merged PR, pushes after a full PASS, cancelled runs) (#3012)
 
 Supports --check (human + JSON report, exit non-zero on breach), --weekly
 (7-day rolling median report), and --file-regressions (idempotently files a
@@ -18,6 +21,7 @@ import argparse
 import datetime as dt
 import importlib.util
 import json
+import math
 import os
 import pathlib
 import re
@@ -66,23 +70,52 @@ DEFAULT_REPEAT_THRESHOLD = 2
 GH_LIMIT = 200
 FETCH_WORKERS = 8  # gh calls in flight at once
 
+SIZE_S_REVIEW_MINUTES = 30.0
+CHECKS_MEDIAN_LIMIT_MINUTES = 6.0
+CHECKS_P95_LIMIT_MINUTES = 12.0
+MAX_CHECKS_RUNS_PER_PR = 2.0
+MAX_CANCELLED_SHARE = 0.25
+RECENT_HOURS = 24  # how far back merged PRs, passes and runs count as recent
+MIN_RATE_SAMPLES = 5  # below this a median, average or share is reported but never alerts
+CHECKS_WORKFLOW = "checks.yml"
+REVIEW_CHECKLIST = {
+    "performance": "Which stage took the time (build, checks, review, rework), and what makes it faster?",
+    "guide_tune_up": "Which guide, brief or role file was missing, wrong or too long for this task?",
+    "error_check": "Which failed checks, failed reviews or repeated errors happened, and what stops them next time?",
+}
+OTHER_REPO = "(another repository)"
+PR_COMMITS_QUERY = (
+    "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){"
+    "pullRequests(first:100,states:[OPEN,MERGED],orderBy:{field:UPDATED_AT,direction:DESC}){"
+    "nodes{number commits(last:50){totalCount nodes{commit{oid committedDate}}}}}}}"
+)
+
 SLO_SEVERITY = {
     "pr_cycle_time": "P0",
     "cold_review": "P0",
     "body_gate_and_parked": "P0",
     "backlog_floor": "P1",
+    "size_s_review": "P1",
+    "checks_latency": "P1",
+    "ci_churn": "P1",
 }
 SLO_TITLES = {
     "pr_cycle_time": "pipeline-sla: pr_cycle_time breach",
     "cold_review": "pipeline-sla: cold_review breach",
     "body_gate_and_parked": "pipeline-sla: body_gate_and_parked breach",
     "backlog_floor": "pipeline-sla: backlog_floor breach",
+    "size_s_review": "pipeline-sla: size_s_review breach",
+    "checks_latency": "pipeline-sla: checks_latency breach",
+    "ci_churn": "pipeline-sla: ci_churn breach",
 }
 SLO_ALLOWED_FILES = {
     "pr_cycle_time": "script/fleet-watch.py",
     "cold_review": "script/pr-review.sh",
     "body_gate_and_parked": "script/pr-body-gate.py",
     "backlog_floor": "script/check-backlog-floor.sh",
+    "size_s_review": "docs/agents/ci-performance.md",
+    "checks_latency": ".github/workflows/checks.yml",
+    "ci_churn": "script/fleet-watch.py",
 }
 DEFAULT_SLO_ALLOWED_FILE = "script/fleet-watch.py"
 
@@ -441,6 +474,67 @@ def _fetch_issue_labels(repo: str, number: int, run=subprocess.run) -> list[str]
     return sorted(_label_names(data))
 
 
+def _fetch_checks_runs(repo: str, run=subprocess.run) -> list[dict]:
+    """Recent pull request runs of the Checks workflow. Empty when the repo has none or gh fails."""
+    try:
+        rows = _run_gh_json_list(
+            [
+                "gh", "run", "list", "--repo", repo, "--workflow", CHECKS_WORKFLOW,
+                "--event", "pull_request", "--limit", str(GH_LIMIT),
+                "--json", "headSha,headBranch,status,conclusion,createdAt,updatedAt",
+            ],
+            run=run,
+        )
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return []
+    return [{**row, "repo": repo} for row in rows if row.get("headSha") and _parse_ts(row.get("createdAt"))]
+
+
+def _fetch_pr_commits(repo: str, run=subprocess.run) -> dict[int, dict]:
+    """Commit count and dates by PR number. Empty when gh fails.
+
+    `gh pr list --json commits` cannot be used: it goes over the GraphQL node limit at 60 PRs.
+    """
+    owner, _, name = repo.partition("/")
+    try:
+        proc = run(
+            ["gh", "api", "graphql", "-f", f"query={PR_COMMITS_QUERY}", "-f", f"owner={owner}", "-f", f"name={name}"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return {}
+        nodes = json.loads(proc.stdout or "{}")["data"]["repository"]["pullRequests"]["nodes"]
+        return {
+            node["number"]: {
+                "commit_count": node["commits"]["totalCount"],
+                "commits": [entry["commit"] for entry in node["commits"]["nodes"]],
+            }
+            for node in nodes
+        }
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {}
+
+
+def _runs_of_pr(pr: dict, runs: list[dict]) -> list[dict]:
+    """The runs of this PR, or none when a full list may have cut off its first runs."""
+    created = _parse_ts(pr.get("createdAt"))
+    branch = pr.get("headRefName")
+    if created is None or not branch or not runs:
+        return []
+    if len(runs) >= GH_LIMIT and created < min(_parse_ts(r["createdAt"]) for r in runs):
+        return []
+    merged = _parse_ts(pr.get("mergedAt"))
+    return [
+        r for r in runs
+        if r.get("headBranch") == branch
+        and _parse_ts(r["createdAt"]) >= created
+        and (merged is None or _parse_ts(r["createdAt"]) <= merged)
+    ]
+
+
 def collect_snapshot(
     repos: list[str],
     roots: dict[str, str],
@@ -460,23 +554,28 @@ def collect_snapshot(
     total_ready = 0
 
     pr_fields = "number,title,state,isDraft,headRefOid,headRefName,labels,body,createdAt,updatedAt,mergedAt,comments"
-    list_calls: list[list[str]] = []
+    fetches: list[tuple] = []
     for repo in repos:
-        list_calls += [
-            ["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", str(GH_LIMIT), "--json", pr_fields],
-            ["gh", "pr", "list", "--repo", repo, "--state", "merged", "--limit", "100", "--json", pr_fields],
-            [
+        fetches += [
+            (_run_gh_json_list, ["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", str(GH_LIMIT), "--json", pr_fields]),
+            (_run_gh_json_list, ["gh", "pr", "list", "--repo", repo, "--state", "merged", "--limit", "100", "--json", pr_fields]),
+            (_run_gh_json_list, [
                 "gh", "issue", "list", "--repo", repo, "--state", "open",
                 "--label", "ready-for-agent", "--limit", str(GH_LIMIT),
                 "--json", "number,title,labels,assignees",
-            ],
+            ]),
+            (_fetch_checks_runs, repo),
+            (_fetch_pr_commits, repo),
         ]
-    lists = _fetch_all(lambda args: _run_gh_json_list(args, run=run), list_calls)
-    lists_by_repo = list(zip(repos, lists[0::3], lists[1::3], lists[2::3]))
+    fetched = _fetch_all(lambda item: item[0](item[1], run=run), fetches)
+    lists_by_repo = list(zip(repos, fetched[0::5], fetched[1::5], fetched[2::5]))
+    checks_runs = [row for rows in fetched[3::5] for row in rows]
 
-    for repo, repo_open, repo_merged, issues in lists_by_repo:
+    for (repo, repo_open, repo_merged, issues), repo_runs, commits in zip(lists_by_repo, fetched[3::5], fetched[4::5]):
         for pr in repo_open + repo_merged:
             pr.setdefault("repo", repo)
+            pr["checks_runs"] = _runs_of_pr(pr, repo_runs)
+            pr.update(commits.get(pr.get("number"), {}))
         for issue in issues:
             num = issue.get("number")
             if isinstance(num, int):
@@ -536,6 +635,7 @@ def collect_snapshot(
         "repos": repos,
         "open_prs": open_prs,
         "merged_prs": merged_prs,
+        "checks_runs": checks_runs,
         "parked_rework": parked_rework,
         "backlog": {
             "supply": total_ready,
@@ -852,6 +952,212 @@ def _evaluate_backlog_floor(backlog: dict, default_floor: int) -> dict:
     }
 
 
+def _recent_prs(open_prs: list[dict], merged_prs: list[dict], now: dt.datetime) -> list[dict]:
+    """Open non-draft PRs, plus PRs merged in the last RECENT_HOURS."""
+    cutoff = now - dt.timedelta(hours=RECENT_HOURS)
+    recent = [pr for pr in open_prs if pr.get("state", "OPEN") == "OPEN" and not pr.get("isDraft")]
+    for pr in merged_prs:
+        merged_at = _parse_ts(pr.get("mergedAt"))
+        if merged_at is not None and cutoff <= merged_at <= now:
+            recent.append(pr)
+    return recent
+
+
+def _receipts(pr: dict) -> list[tuple[dt.datetime, str, str, str]]:
+    """Counted receipts at any head as (time, label, status, head), oldest first."""
+    out = []
+    for comment in _counted_comments(pr.get("comments")):
+        match = RECEIPT_HEAD_RE.match(_first_line(comment.get("body")))
+        ts = _parse_ts(comment.get("createdAt"))
+        if match and ts is not None:
+            out.append((ts, match.group("label"), match.group("status"), match.group("head")))
+    return sorted(out)
+
+
+def _comment_count(pr: dict, label: str) -> int:
+    comments = [c for c in pr.get("comments") or [] if isinstance(c, dict)]
+    return sum(1 for c in comments if _first_line(c.get("body")).startswith(f"{label}:"))
+
+
+def _checks_run_count(pr: dict) -> int:
+    """Checks runs of a PR. A repo may use Actions, receipts or both for one run, so take the larger."""
+    receipts = sum(1 for _ts, label, status, _head in _receipts(pr) if label == "Checks" and status != "SKIPPED")
+    return max(receipts, len(pr.get("checks_runs") or []))
+
+
+def _push_times(pr: dict) -> dict[str, dt.datetime]:
+    """Push time by head, oldest first.
+
+    An Actions run starts at the push, so its time is used when known. Otherwise the commit date
+    stands in. That is never later than the push, so it cannot invent a push after a PASS.
+    """
+    created = _parse_ts(pr.get("createdAt"))
+    times: dict[str, dt.datetime] = {}
+    for item in pr.get("checks_runs") or []:
+        ts = _parse_ts(item.get("createdAt"))
+        if ts is not None:
+            times[item["headSha"]] = min(ts, times.get(item["headSha"], ts))
+    if not times:
+        for commit in pr.get("commits") or []:
+            ts = _parse_ts(commit.get("committedDate"))
+            if ts is not None and commit.get("oid"):
+                times[commit["oid"]] = max(ts, created) if created else ts
+    if not times and created and pr.get("headRefOid"):
+        # Nothing but receipts: only a PR that never moved off one head has a known push time.
+        if {head for _ts, _label, _status, head in _receipts(pr)} <= {pr["headRefOid"]}:
+            times[pr["headRefOid"]] = created
+    return dict(sorted(times.items(), key=lambda item: item[1]))
+
+
+def _first_passes(pr: dict, label: str) -> dict[str, dt.datetime]:
+    """Time of the first PASS of this label by head, from receipts and, for Checks, Actions runs."""
+    passes = [(ts, head) for ts, kind, status, head in _receipts(pr) if kind == label and status == "PASS"]
+    if label == "Checks":
+        for item in pr.get("checks_runs") or []:
+            ts = _parse_ts(item.get("updatedAt"))
+            if item.get("conclusion") == "success" and ts is not None:
+                passes.append((ts, item["headSha"]))
+    first: dict[str, dt.datetime] = {}
+    for ts, head in sorted(passes):
+        first.setdefault(head, ts)
+    return first
+
+
+def _evaluate_size_s_review(recent_prs: list[dict], now: dt.datetime) -> dict:
+    checked = 0
+    breaches: list[dict] = []
+    for pr in recent_prs:
+        created = _parse_ts(pr.get("createdAt"))
+        if created is None or _pr_size(pr) != "S":
+            continue
+        checked += 1
+        ended = _parse_ts(pr.get("mergedAt")) or now
+        if not pr.get("mergedAt") and _awaiting_owner_merge(pr):
+            # The team is done at its last receipt. Time spent waiting for the owner is not theirs.
+            ended = max((r[0] for r in _receipts(pr) if r[3] == pr.get("headRefOid")), default=now)
+        minutes = (ended - created).total_seconds() / 60.0
+        if minutes > SIZE_S_REVIEW_MINUTES:
+            breaches.append({
+                "kind": "size_s_over_limit",
+                "repo": pr.get("repo", ""),
+                "pr": pr.get("number"),
+                "state": "merged" if pr.get("mergedAt") else "open",
+                "minutes": round(minutes, 1),
+                "limit_minutes": SIZE_S_REVIEW_MINUTES,
+                "commits": pr.get("commit_count"),
+                "checks_comments": _comment_count(pr, "Checks"),
+                "review_comments": _comment_count(pr, "Review"),
+                "checks_runs": _checks_run_count(pr),
+                "review_checklist": REVIEW_CHECKLIST,
+            })
+    breaches.sort(key=lambda b: -b["minutes"])
+    return {
+        "id": "size_s_review",
+        "name": "size:S structured review trigger",
+        "status": "BREACH" if breaches else "PASS",
+        "severity": SLO_SEVERITY["size_s_review"],
+        "metrics": {
+            "size_s_prs_checked": checked,
+            "limit_minutes": SIZE_S_REVIEW_MINUTES,
+            "breach_count": len(breaches),
+        },
+        "breaches": breaches,
+    }
+
+
+def _evaluate_checks_latency(recent_prs: list[dict], now: dt.datetime) -> dict:
+    cutoff = now - dt.timedelta(hours=RECENT_HOURS)
+    samples: list[dict] = []
+    for pr in recent_prs:
+        pushes = _push_times(pr)
+        for head, passed in _first_passes(pr, "Checks").items():
+            if head in pushes and max(cutoff, pushes[head]) <= passed <= now:
+                minutes = (passed - pushes[head]).total_seconds() / 60.0
+                samples.append({"repo": pr.get("repo", ""), "pr": pr.get("number"), "head": head[:12], "minutes": round(minutes, 1)})
+    samples.sort(key=lambda s: -s["minutes"])
+    ordered = [s["minutes"] for s in reversed(samples)]
+    median = _median_or_none(ordered)
+    p95 = ordered[math.ceil(0.95 * len(ordered)) - 1] if ordered else None
+    breaches: list[dict] = []
+    if len(ordered) >= MIN_RATE_SAMPLES:
+        for kind, value, limit in (
+            ("median_over_limit", median, CHECKS_MEDIAN_LIMIT_MINUTES),
+            ("p95_over_limit", p95, CHECKS_P95_LIMIT_MINUTES),
+        ):
+            if value > limit:
+                breaches.append({"kind": kind, "minutes": value, "limit_minutes": limit, "slowest": samples[:5]})
+    return {
+        "id": "checks_latency",
+        "name": "Push to Checks PASS latency",
+        "status": "BREACH" if breaches else "PASS",
+        "severity": SLO_SEVERITY["checks_latency"],
+        "metrics": {
+            "samples": len(ordered),
+            "median_minutes": median,
+            "p95_minutes": p95,
+            "median_limit_minutes": CHECKS_MEDIAN_LIMIT_MINUTES,
+            "p95_limit_minutes": CHECKS_P95_LIMIT_MINUTES,
+        },
+        "breaches": breaches,
+    }
+
+
+def _pushes_after_full_pass(pr: dict) -> list[dict]:
+    """Pushes that replaced a head which already had Checks and Review PASS and no FAIL receipt."""
+    pushes = list(_push_times(pr).items())
+    checks, reviews = _first_passes(pr, "Checks"), _first_passes(pr, "Review")
+    failed = {head for _ts, _label, status, head in _receipts(pr) if status == "FAIL"}
+    wasted = []
+    for (head, _pushed), (next_head, next_pushed) in zip(pushes, pushes[1:]):
+        if head in checks and head in reviews and head not in failed and next_pushed > max(checks[head], reviews[head]):
+            wasted.append({
+                "kind": "push_after_full_pass",
+                "repo": pr.get("repo", ""),
+                "pr": pr.get("number"),
+                "passed_head": head[:12],
+                "pushed_head": next_head[:12],
+            })
+    return wasted
+
+
+def _evaluate_ci_churn(recent_prs: list[dict], checks_runs: list[dict], now: dt.datetime) -> dict:
+    cutoff = now - dt.timedelta(hours=RECENT_HOURS)
+    breaches: list[dict] = []
+
+    counts = [n for n in (_checks_run_count(pr) for pr in recent_prs if pr.get("mergedAt")) if n]
+    average = round(statistics.mean(counts), 2) if counts else None
+    if len(counts) >= MIN_RATE_SAMPLES and statistics.mean(counts) > MAX_CHECKS_RUNS_PER_PR:
+        breaches.append({"kind": "checks_runs_per_pr", "average": average, "limit": MAX_CHECKS_RUNS_PER_PR, "merged_prs": len(counts)})
+
+    finished = [
+        r for r in checks_runs
+        if r.get("status") == "completed" and cutoff <= (_parse_ts(r.get("createdAt")) or cutoff) <= now
+    ]
+    cancelled = sum(1 for r in finished if r.get("conclusion") == "cancelled")
+    share = cancelled / len(finished) if finished else 0.0
+    if len(finished) >= MIN_RATE_SAMPLES and share > MAX_CANCELLED_SHARE:
+        breaches.append({"kind": "cancelled_runs", "cancelled": cancelled, "runs": len(finished), "limit_share": MAX_CANCELLED_SHARE})
+
+    wasted = [push for pr in recent_prs for push in _pushes_after_full_pass(pr)]
+    breaches.extend(wasted)
+    return {
+        "id": "ci_churn",
+        "name": "CI churn and pushes after a full PASS",
+        "status": "BREACH" if breaches else "PASS",
+        "severity": SLO_SEVERITY["ci_churn"],
+        "metrics": {
+            "merged_prs_with_checks": len(counts),
+            "average_checks_runs": average,
+            "average_limit": MAX_CHECKS_RUNS_PER_PR,
+            "pushes_after_full_pass": len(wasted),
+            "finished_runs": len(finished),
+            "cancelled_share": round(share, 4),
+            "cancelled_share_limit": MAX_CANCELLED_SHARE,
+        },
+        "breaches": breaches,
+    }
+
+
 def evaluate_slos(
     snapshot: dict,
     *,
@@ -861,9 +1167,10 @@ def evaluate_slos(
     review_sla_minutes: float = DEFAULT_REVIEW_SLA_MINUTES,
     floor: int = DEFAULT_FLOOR,
 ) -> dict:
-    """Evaluate all four hard SLOs against a snapshot dict."""
+    """Evaluate all seven hard SLOs against a snapshot dict."""
     now_dt = now or dt.datetime.now(dt.timezone.utc)
     open_prs = list(snapshot.get("open_prs") or [])
+    recent_prs = _recent_prs(open_prs, list(snapshot.get("merged_prs") or []), now_dt)
     parked = list(snapshot.get("parked_rework") or [])
     backlog = dict(snapshot.get("backlog") or {})
 
@@ -872,6 +1179,9 @@ def evaluate_slos(
         _evaluate_cold_review(open_prs, now_dt, review_sla_minutes),
         _evaluate_body_gate_and_parked(open_prs, parked),
         _evaluate_backlog_floor(backlog, floor),
+        _evaluate_size_s_review(recent_prs, now_dt),
+        _evaluate_checks_latency(recent_prs, now_dt),
+        _evaluate_ci_churn(recent_prs, list(snapshot.get("checks_runs") or []), now_dt),
     ]
     return {
         "checked_at": _format_ts(now_dt),
@@ -973,8 +1283,37 @@ def _find_open_regression_issue(issue_repo: str, title: str, run=subprocess.run)
     return None
 
 
+def _hide_other_repos(text: str, report: dict, issue_repo: str) -> str:
+    """Replace the names of other repos, because the issue repo is public."""
+    for repo in report.get("repos") or []:
+        if repo != issue_repo:
+            text = re.sub(rf"{re.escape(repo)}(?![\w-])", OTHER_REPO, text)
+    return text
+
+
+def _size_s_review_lines(slo: dict) -> str:
+    """One line per slow size:S PR, for the review issue and its follow-up comments."""
+    lines = []
+    for breach in slo["breaches"]:
+        commits = "unknown" if breach["commits"] is None else breach["commits"]
+        lines.append(
+            f"- {breach['repo']}#{breach['pr']} ({breach['state']}): {breach['minutes']} minutes "
+            f"(limit {breach['limit_minutes']}), commits {commits}, Checks comments {breach['checks_comments']}, "
+            f"Review comments {breach['review_comments']}, Checks runs {breach['checks_runs']}"
+        )
+    return "\n".join(lines)
+
+
 def _regression_issue_body(slo: dict, streak: int, checked_at: str) -> str:
-    details = json.dumps(slo.get("breaches") or [], indent=2)
+    if slo["id"] == "size_s_review":
+        details = _size_s_review_lines(slo)
+        acceptance = "".join(f"- [ ] {key}: {question}\n" for key, question in REVIEW_CHECKLIST.items())
+    else:
+        details = f"```json\n{json.dumps(slo.get('breaches') or [], indent=2)}\n```"
+        acceptance = (
+            f"- [ ] `{slo['id']}` returns to PASS under `python3 script/check-pipeline-sla.py --check`\n"
+            "- [ ] Regression test verifies the failure path returns non-zero on breach without filing duplicate issues\n"
+        )
     allowed_file = SLO_ALLOWED_FILES.get(slo["id"], DEFAULT_SLO_ALLOWED_FILE)
     if pathlib.PurePosixPath(str(allowed_file).strip().replace("\\", "/")).name == "check-pipeline-sla.py":
         raise ValueError(f"SLO {slo['id']!r} must not target script/check-pipeline-sla.py")
@@ -982,10 +1321,8 @@ def _regression_issue_body(slo: dict, streak: int, checked_at: str) -> str:
         f"Automated SLA watchdog filed this issue after {streak} consecutive breaches "
         f"of `{slo['id']}` (last checked {checked_at}).\n\n"
         f"Metrics: `{json.dumps(slo.get('metrics') or {})}`\n\n"
-        f"```json\n{details}\n```\n\n"
-        "## Acceptance\n"
-        f"- [ ] `{slo['id']}` returns to PASS under `python3 script/check-pipeline-sla.py --check`\n"
-        "- [ ] Regression test verifies the failure path returns non-zero on breach without filing duplicate issues\n\n"
+        f"{details}\n\n"
+        f"## Acceptance\n{acceptance}\n"
         "## Out of scope\n"
         "Unrelated pipeline changes outside the breaching SLO.\n\n"
         "## Verify\n"
@@ -1014,6 +1351,18 @@ def _save_state_atomic(path: str, state: dict) -> None:
         raise
 
 
+def _comment_on_issue(issue: int, body: str, issue_repo: str, run=subprocess.run) -> None:
+    proc = run(
+        ["gh", "issue", "comment", str(issue), "--repo", issue_repo, "--body", body],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"gh issue comment failed for #{issue}: {(proc.stderr or proc.stdout).strip()}")
+
+
 def file_regressions(
     report: dict,
     *,
@@ -1023,7 +1372,11 @@ def file_regressions(
     dry_run: bool = False,
     run=subprocess.run,
 ) -> list[dict]:
-    """Idempotently file deduplicated P0/P1 issues on repeated SLO breaches."""
+    """Idempotently file deduplicated P0/P1 issues on repeated SLO breaches.
+
+    size_s_review names PRs, not a trend, so it files on the first breach and reports each PR once:
+    in a new issue, or as a comment on the open one.
+    """
     resolved_state = state_path or os.path.expanduser("~/.claude/state/pipeline-sla-state.json")
     state = load_json_object(resolved_state, required=False)
     streaks = state.setdefault("streaks", {})
@@ -1035,18 +1388,40 @@ def file_regressions(
     try:
         for slo in report.get("slos") or []:
             slo_id = slo["id"]
+            is_review = slo_id == "size_s_review"
             if slo["status"] == "PASS":
                 streaks[slo_id] = 0
+                if is_review:
+                    state["reviewed_prs"] = []
                 continue
             streak = int(streaks.get(slo_id, 0)) + 1
             streaks[slo_id] = streak
-            if streak < repeat_threshold:
+            if is_review:
+                known = state.get("reviewed_prs") or []
+                keys = [f"{b['repo']}#{b['pr']}" for b in slo["breaches"]]
+                state["reviewed_prs"] = [key for key in keys if key in known]
+                new = [b for b, key in zip(slo["breaches"], keys) if key not in known]
+                if not new:
+                    actions.append({"slo": slo_id, "action": "deduplicated", "streak": streak})
+                    continue
+                slo = {**slo, "breaches": new}
+            elif streak < repeat_threshold:
                 actions.append({"slo": slo_id, "action": "streak_incremented", "streak": streak})
                 continue
 
             title = SLO_TITLES[slo_id]
             severity = SLO_SEVERITY[slo_id]
             existing = _find_open_regression_issue(issue_repo, title, run=run)
+            if existing is not None and is_review:
+                if not dry_run:
+                    text = f"More size:S PRs over the limit (last checked {report.get('checked_at', '')}):\n\n{_size_s_review_lines(slo)}\n"
+                    _comment_on_issue(existing, _hide_other_repos(text, report, issue_repo), issue_repo, run=run)
+                    state["reviewed_prs"] = keys
+                actions.append({
+                    "slo": slo_id, "action": "would_update" if dry_run else "updated",
+                    "issue": existing, "prs": len(new), "streak": streak,
+                })
+                continue
             if existing is not None:
                 actions.append({"slo": slo_id, "action": "deduplicated", "issue": existing, "streak": streak})
                 continue
@@ -1054,7 +1429,7 @@ def file_regressions(
                 actions.append({"slo": slo_id, "action": "would_file", "severity": severity, "title": title, "streak": streak})
                 continue
 
-            body = _regression_issue_body(slo, streak, report.get("checked_at", ""))
+            body = _hide_other_repos(_regression_issue_body(slo, streak, report.get("checked_at", "")), report, issue_repo)
             proc = run(
                 [
                     "gh", "issue", "create", "--repo", issue_repo,
@@ -1072,6 +1447,8 @@ def file_regressions(
             )
             if proc.returncode != 0:
                 raise RuntimeError(f"gh issue create failed for {slo_id}: {(proc.stderr or proc.stdout).strip()}")
+            if is_review:
+                state["reviewed_prs"] = keys
             actions.append({
                 "slo": slo_id,
                 "action": "filed",
@@ -1117,7 +1494,7 @@ def format_human_weekly(weekly: dict) -> str:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Live pipeline SLA watchdog and weekly velocity reporter.")
-    parser.add_argument("--check", action="store_true", help="Evaluate all four hard SLOs (exit 1 on breach).")
+    parser.add_argument("--check", action="store_true", help="Evaluate all seven hard SLOs (exit 1 on breach).")
     parser.add_argument("--weekly", action="store_true", help="Print 7-day rolling median report.")
     parser.add_argument("--file-regressions", action="store_true", help="Idempotently file P0/P1 issues on repeated breaches.")
     parser.add_argument("--json", action="store_true", dest="json_only", help="Print JSON only.")

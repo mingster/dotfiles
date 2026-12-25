@@ -139,7 +139,7 @@ class TestPipelineSla(unittest.TestCase):
     def test_all_slos_pass_when_healthy(self):
         report = self.mod.evaluate_slos(self._healthy_snapshot(), now=self.now)
         self.assertTrue(report["ok"])
-        self.assertEqual(len(report["slos"]), 4)
+        self.assertEqual(len(report["slos"]), 7)
         for slo in report["slos"]:
             self.assertEqual(slo["status"], "PASS", slo)
 
@@ -668,6 +668,8 @@ class TestPipelineSla(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
             if cmd[:3] == ["gh", "issue", "view"] and cmd[3] == "102":
                 return subprocess.CompletedProcess(cmd, 0, json.dumps({"labels": [{"name": "size:M"}]}), "")
+            if cmd[:3] in (["gh", "run", "list"], ["gh", "api", "graphql"]):
+                return subprocess.CompletedProcess(cmd, 1, "", "not found")
             raise AssertionError(f"unexpected cmd: {cmd}")
 
         snap = self.mod.collect_snapshot(["owner/app"], {}, now=self.now, run=fake_run)
@@ -743,6 +745,8 @@ class TestPipelineSla(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             for slo_id, severity in self.mod.SLO_SEVERITY.items():
                 slo = {"id": slo_id, "metrics": {"breach_count": 2}, "breaches": [{"kind": "test"}]}
+                if slo_id == "size_s_review":
+                    slo = self._slos(merged_prs=[self._size_s_pr(51, 35)])[slo_id]
                 body = self.mod._regression_issue_body(slo, streak=2, checked_at="2026-12-20T10:00:00Z")
                 body_path = pathlib.Path(td) / f"{slo_id}.md"
                 body_path.write_text(body, encoding="utf-8")
@@ -890,6 +894,227 @@ class TestPipelineSla(unittest.TestCase):
                     streak=2,
                     checked_at="2026-12-20T00:00:00Z",
                 )
+
+
+    # Performance and churn checks (#3012)
+
+    def _size_s_pr(self, number: int, minutes: float, *, merged: bool = True, **kwargs) -> dict:
+        """A size:S PR that took this many minutes and ended 10 minutes ago (still open: ends now)."""
+        ended = 10 if merged else 0
+        return _pr(
+            number,
+            labels=["size:S"],
+            state="MERGED" if merged else "OPEN",
+            created_at=_ts(minutes + ended, self.now),
+            updated_at=_ts(ended, self.now),
+            merged_at=_ts(10, self.now) if merged else None,
+            **kwargs,
+        )
+
+    def _run(self, head: str, start: float, end: float, conclusion: str = "success") -> dict:
+        return {
+            "headSha": head, "headBranch": "b", "status": "completed", "conclusion": conclusion,
+            "createdAt": _ts(start, self.now), "updatedAt": _ts(end, self.now),
+        }
+
+    def _slos(self, *, open_prs=(), merged_prs=(), checks_runs=()) -> dict[str, dict]:
+        snap = {**self._healthy_snapshot(), "open_prs": list(open_prs), "merged_prs": list(merged_prs),
+                "checks_runs": list(checks_runs)}
+        return {s["id"]: s for s in self.mod.evaluate_slos(snap, now=self.now)["slos"]}
+
+    def test_size_s_merged_in_20_minutes_has_no_breaches(self):
+        head = "a" * 40
+        pr = self._size_s_pr(50, 20, head=head, comments=[
+            _comment(f"Checks: PASS head={head}", _ts(26, self.now)),
+            _comment(f"Review: PASS head={head} model=grok-4.7", _ts(20, self.now)),
+        ])
+        for slo in self._slos(merged_prs=[pr]).values():
+            self.assertEqual(slo["breaches"], [], slo["id"])
+
+    def test_size_s_over_30_minutes_asks_for_structured_review(self):
+        pr = {**self._size_s_pr(51, 35, comments=[
+            _comment("Checks: FAIL head=" + "a" * 40, _ts(40, self.now)),
+            _comment("Checks: PASS head=" + "b" * 40, _ts(30, self.now)),
+            _comment("Review: PASS head=" + "b" * 40 + " model=grok-4.7", _ts(20, self.now)),
+        ]), "commit_count": 2}
+        slo = self._slos(merged_prs=[pr], open_prs=[self._size_s_pr(52, 31, merged=False)])["size_s_review"]
+        self.assertEqual([(b["pr"], b["state"]) for b in slo["breaches"]], [(51, "merged"), (52, "open")])
+        breach = slo["breaches"][0]
+        self.assertEqual((breach["minutes"], breach["commits"], breach["checks_comments"], breach["review_comments"]), (35.0, 2, 2, 1))
+        self.assertEqual(list(breach["review_checklist"]), ["performance", "guide_tune_up", "error_check"])
+
+    def test_size_s_review_skips_other_sizes_drafts_old_merges_and_exactly_30_minutes(self):
+        medium = {**self._size_s_pr(53, 90), "labels": [{"name": "size:M"}]}
+        draft = {**self._size_s_pr(54, 90, merged=False), "isDraft": True}
+        old = {**self._size_s_pr(55, 90), "createdAt": _ts(3000, self.now), "mergedAt": _ts(2000, self.now)}
+        slo = self._slos(merged_prs=[medium, old, self._size_s_pr(56, 30)], open_prs=[draft])["size_s_review"]
+        self.assertEqual(slo["breaches"], [])
+
+    def _latency(self, minutes: list[float]) -> dict:
+        prs = []
+        for n, took in enumerate(minutes):
+            head = f"{n:040x}"
+            pr = {**self._size_s_pr(60 + n, 28, head=head), "checks_runs": [self._run(head, 38, 38 - took)]}
+            prs.append(pr)
+        return self._slos(merged_prs=prs)["checks_latency"]
+
+    def test_checks_latency_alerts_on_median_and_p95(self):
+        fine = self._latency([2, 3, 6, 6, 12])
+        self.assertEqual((fine["status"], fine["metrics"]["median_minutes"], fine["metrics"]["p95_minutes"]), ("PASS", 6.0, 12.0))
+        self.assertEqual([b["kind"] for b in self._latency([1, 1, 7, 7, 8])["breaches"]], ["median_over_limit"])
+        self.assertEqual([b["kind"] for b in self._latency([1, 1, 1, 1, 13])["breaches"]], ["p95_over_limit"])
+
+    def test_checks_latency_reports_but_does_not_alert_on_few_samples(self):
+        slo = self._latency([20, 20, 20, 20])
+        self.assertEqual((slo["status"], slo["metrics"]["samples"], slo["metrics"]["median_minutes"]), ("PASS", 4, 20.0))
+
+    def test_checks_latency_reads_receipts_when_there_are_no_runs(self):
+        head = "c" * 40
+        pr = self._size_s_pr(70, 20, head=head, comments=[_comment(f"Checks: PASS head={head}", _ts(23, self.now))])
+        self.assertEqual(self._slos(merged_prs=[pr])["checks_latency"]["metrics"]["median_minutes"], 7.0)
+        # A second head without commit data has no known push time, so nothing is measured.
+        pr["comments"].insert(0, _comment("Checks: FAIL head=" + "d" * 40, _ts(28, self.now)))
+        self.assertEqual(self._slos(merged_prs=[pr])["checks_latency"]["metrics"]["samples"], 0)
+
+    def _repushed(self, *receipts: tuple[str, float], source: str = "checks_runs") -> list[dict]:
+        """Head a passes its checks 25 minutes ago, then head b is pushed 15 minutes ago."""
+        a, b = "a" * 40, "b" * 40
+        pr = self._size_s_pr(80, 25, head=b, comments=[
+            _comment(text.replace("HEAD", f"head={a}"), _ts(ago, self.now)) for text, ago in receipts
+        ])
+        if source == "checks_runs":
+            pr["checks_runs"] = [self._run(a, 30, 25), self._run(b, 15, 12)]
+        else:
+            pr["commits"] = [{"oid": a, "committedDate": _ts(40, self.now)}, {"oid": b, "committedDate": _ts(15, self.now)}]
+        return self._slos(merged_prs=[pr])["ci_churn"]["breaches"]
+
+    def test_push_after_checks_and_review_pass_is_churn(self):
+        review = ("Review: PASS HEAD model=grok-4.7", 20)
+        expected = [{"kind": "push_after_full_pass", "repo": "owner/app", "pr": 80, "passed_head": "a" * 12, "pushed_head": "b" * 12}]
+        self.assertEqual(self._repushed(review), expected)
+        self.assertEqual(self._repushed(("Checks: PASS HEAD", 25), review, source="commits"), expected)
+
+    def test_push_after_review_fail_or_before_full_pass_is_not_churn(self):
+        passed = ("Review: PASS HEAD model=grok-4.7", 20)
+        self.assertEqual(self._repushed(("Review: FAIL HEAD model=grok-4.7", 20)), [])
+        self.assertEqual(self._repushed(passed, ("Review: FAIL HEAD model=claude-opus-5-6", 18)), [])
+        self.assertEqual(self._repushed(("Review: PASS HEAD model=grok-4.7", 13)), [])
+        self.assertEqual(self._repushed(), [])
+
+    def test_average_checks_runs_over_two_is_churn(self):
+        def prs(counts):
+            return [{**self._size_s_pr(90 + n, 28), "checks_runs": [self._run(f"{n}{i}", 30 - i, 29 - i) for i in range(count)]}
+                    for n, count in enumerate(counts)]
+
+        self.assertEqual(self._slos(merged_prs=prs([2, 2, 2, 2, 2]))["ci_churn"]["breaches"], [])
+        self.assertEqual(self._slos(merged_prs=prs([9, 9, 9, 9]))["ci_churn"]["breaches"], [])
+        breaches = self._slos(merged_prs=prs([2, 2, 2, 2, 3]))["ci_churn"]["breaches"]
+        self.assertEqual([(b["kind"], b["average"]) for b in breaches], [("checks_runs_per_pr", 2.2)])
+
+    def test_cancelled_share_over_a_quarter_is_churn(self):
+        def runs(cancelled, passed):
+            return [self._run("e", 30, 29, "cancelled")] * cancelled + [self._run("e", 30, 29)] * passed
+
+        self.assertEqual(self._slos(checks_runs=runs(2, 6))["ci_churn"]["breaches"], [])
+        breaches = self._slos(checks_runs=runs(3, 5) + [{**self._run("e", 30, 29, ""), "status": "in_progress"}])["ci_churn"]["breaches"]
+        self.assertEqual([(b["kind"], b["cancelled"], b["runs"]) for b in breaches], [("cancelled_runs", 3, 8)])
+
+    def test_missing_or_partial_data_does_not_crash(self):
+        partial = self._size_s_pr(95, 35)
+        partial["comments"] = [None, "text", {}, {"body": None, "createdAt": None}, {"body": "Checks: PASS"},
+                               {"body": "Review: PASS head=" + "a" * 40, "createdAt": "not a date"}]
+        bare = {"number": 96, "mergedAt": _ts(10, self.now), "comments": None, "checks_runs": None, "commits": [{}]}
+        slos = self._slos(merged_prs=[partial, bare, {}], open_prs=[{"number": 97}])
+        breach = slos["size_s_review"]["breaches"][0]
+        self.assertEqual((breach["pr"], breach["commits"], breach["checks_comments"], breach["review_comments"]), (95, None, 1, 1))
+        self.assertEqual(slos["checks_latency"]["metrics"]["samples"], 0)
+        self.assertEqual(slos["ci_churn"]["breaches"], [])
+
+    def test_collect_snapshot_attaches_runs_and_commits_and_survives_bad_answers(self):
+        head = "f" * 40
+        own = {**self._run(head, 30, 25), "headBranch": "user/x"}
+        earlier = {**self._run("0" * 40, 500, 490), "headBranch": "user/x"}
+        commits = {"totalCount": 3, "nodes": [{"commit": {"oid": head, "committedDate": _ts(31, self.now)}}]}
+        answers = {
+            "run": json.dumps([own, earlier, {**own, "headBranch": "user/y"}]),
+            "api": json.dumps({"data": {"repository": {"pullRequests": {"nodes": [{"number": 7, "commits": commits}]}}}}),
+        }
+
+        def collect():
+            def fake_run(cmd, **_kwargs):
+                if cmd[1] in answers:
+                    return subprocess.CompletedProcess(cmd, 0 if answers[cmd[1]] else 1, answers[cmd[1]], "boom")
+                rows = [{**self._size_s_pr(7, 35, body=""), "headRefName": "user/x"}] if "merged" in cmd else []
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
+
+            snap = self.mod.collect_snapshot(["owner/app"], {}, now=self.now, run=fake_run)
+            return snap, snap["merged_prs"][0]
+
+        snap, pr = collect()
+        self.assertEqual([r["headSha"] for r in pr["checks_runs"]], [head])
+        self.assertEqual((pr["commit_count"], len(snap["checks_runs"])), (3, 3))
+        for bad in ("", "[]", "{}", '{"data": null}', "not json"):
+            answers.update(run=bad, api=bad)
+            snap, pr = collect()
+            self.assertEqual((pr["checks_runs"], pr.get("commit_count"), snap["checks_runs"]), ([], None, []), bad)
+
+    def test_truncated_run_list_leaves_older_prs_without_runs(self):
+        run = {**self._run("a" * 40, 30, 25), "headBranch": "user/x"}
+        pr = {**self._size_s_pr(7, 35), "headRefName": "user/x"}
+        self.assertEqual(len(self.mod._runs_of_pr(pr, [run])), 1)
+        self.assertEqual(self.mod._runs_of_pr(pr, [run] * self.mod.GH_LIMIT), [])
+
+    def test_size_s_review_files_once_then_updates_the_open_issue(self):
+        calls, open_issues = [], []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            if cmd[1:3] == ["issue", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(open_issues), "")
+            if cmd[1:3] == ["issue", "create"]:
+                open_issues.append({"number": 77, "title": self.mod.SLO_TITLES["size_s_review"]})
+                return subprocess.CompletedProcess(cmd, 0, "https://github.com/owner/app/issues/77\n", "")
+            if cmd[1:3] == ["issue", "comment"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        first = self._size_s_pr(51, 35)
+        private = self._size_s_pr(52, 45, repo="owner/private")
+        with tempfile.TemporaryDirectory() as td:
+            def file(prs, dry_run=False):
+                calls.clear()
+                snap = {**self._healthy_snapshot(), "repos": ["owner/app", "owner/private"], "open_prs": [], "merged_prs": prs}
+                actions = self.mod.file_regressions(
+                    self.mod.evaluate_slos(snap, now=self.now), state_path=str(pathlib.Path(td) / "sla.json"),
+                    issue_repo="owner/app", dry_run=dry_run, run=fake_run,
+                )
+                return [a["action"] for a in actions], [c for c in calls if c[2] in ("create", "comment")]
+
+            self.assertEqual(file([first], dry_run=True), (["would_file"], []))
+            actions, writes = file([first])
+            self.assertEqual((actions, len(writes)), (["filed"], 1))
+            body = " ".join(writes[0])
+            for text in ("- owner/app#51 (merged): 35.0 minutes", "- [ ] performance", "- [ ] guide_tune_up", "- [ ] error_check"):
+                self.assertIn(text, body)
+            self.assertEqual(file([first]), (["deduplicated"], []))
+            self.assertEqual(file([first, private], dry_run=True), (["would_update"], []))
+            actions, writes = file([first, private])
+            self.assertEqual((actions, writes[0][2:4]), (["updated"], ["comment", "77"]))
+            self.assertIn("(another repository)#52 (merged): 45.0 minutes", writes[0][-1])
+            self.assertNotIn("owner/private", writes[0][-1])
+            self.assertNotIn("#51", writes[0][-1])
+            self.assertEqual(file([first, private]), (["deduplicated"], []))
+            # A closed issue is not filed again for PRs that were already reported.
+            open_issues.clear()
+            self.assertEqual(file([first, private]), (["deduplicated"], []))
+            self.assertEqual(file([first, self._size_s_pr(53, 40)])[0], ["filed"])
+
+    def test_issue_text_hides_the_names_of_other_repos(self):
+        text = 'owner/app#1 "owner/app-web" rework|owner/app-web|5 owner/app-web: docs/x owner/app-web-2'
+        report = {"repos": ["owner/app", "owner/app-web"]}
+        hidden = self.mod.OTHER_REPO
+        self.assertEqual(self.mod._hide_other_repos(text, report, "owner/app"),
+                         f'owner/app#1 "{hidden}" rework|{hidden}|5 {hidden}: docs/x owner/app-web-2')
 
 
 if __name__ == "__main__":
