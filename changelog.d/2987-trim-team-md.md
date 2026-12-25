@@ -1,1 +1,1 @@
-- Trim prose in `templates/agent-team/docs/agents/team.md` from 30,777 bytes to 28,107 bytes (under the 29,000 byte cap enforced by `script/tests/agent-guide-doctor.test.sh`) while keeping every rule, gate, role contract, table row, and cross-reference intact (Closes #2987).
+- Trim prose in `templates/agent-team/docs/agents/team.md` from 30,777 bytes to 28,039 bytes (under the 29,000 byte cap enforced by `script/tests/agent-guide-doctor.test.sh`) while keeping every rule, gate, role contract, table row, and cross-reference intact (Closes #2987).
