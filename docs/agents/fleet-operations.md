@@ -325,9 +325,15 @@ A failed `gh` call, a missing coordinator run or an audit that did not finish sh
 
 The audit has a time budget of 480 seconds, because Orca stops the whole job at 600 and the brief needs up to 110. `script/team-audit.sh` leaves out a check that runs past its own time limit. If the audit still runs at the end of the budget, the job stops it, keeps the findings it already printed and writes the brief. In both cases the brief says `incomplete (audit time limit reached)` and the summary line says `exit 124`. `TEAM_AUDIT_TIME_BUDGET_S` sets a smaller budget for tests. A larger value is ignored.
 
+### Live workers that nothing watches
+
+`script/team-audit.sh --check` reads `~/.orca/logs/fleet-watch.log` (`FLEET_WATCH_LOG_PATH` names another file). When the newest `pass ok` line is over 30 minutes old or missing, it counts the live workers on every fleet host with `script/check-fleet-status.py --json`. An idle worker counts, one whose terminal is gone does not. With at least one live worker it prints one P1 `FINDING fleet-watch`. A `no coordinator run` pass watches no worker, so it does not count as a pass (#2997).
+
+It is a `WARN` when the log is stale and the workers cannot be read, or when the fleet-watch config has no `host_caps`. The log exists only on the host that runs fleet-watch, so run the audit on the coordinator. The finding is in the daily brief and is never auto-filed, because a person has to start the coordinator again. `TEAM_AUDIT_SKIP_LIVE_CHECKS=1` skips this check (#2999).
+
 ### Scripts that wait on stdin
 
-A worker that runs a script with a file path hangs when the script ignores the path and reads stdin. `python3 script/lib/check-stdin-scripts.py <repo root>...` reads the Python, JavaScript, TypeScript and shell scripts under `bin/` and `script/` of each repository you name. It exits 1 when it finds one, 0 when it finds none, and 2 when a repository path is missing or cannot be read. `script/team-audit.sh` does not run it yet (#2999), so run it by hand until then. It reports each one that reads all of stdin, unless the script does one of these:
+A worker that runs a script with a file path hangs when the script ignores the path and reads stdin. `python3 script/lib/check-stdin-scripts.py <repo root>...` reads the Python, JavaScript, TypeScript and shell scripts under `bin/` and `script/` of each repository you name. It exits 1 when it finds one, 0 when it finds none, and 2 when a repository path is missing or cannot be read. `script/team-audit.sh --check` runs it on every audited repository and prints each result as `FINDING stdin-scripts` or `WARN stdin-scripts`. These findings show in the daily brief and are never auto-filed. The check reports each one that reads all of stdin, unless the script does one of these:
 
 * It opens a file named by a positional argument.
 * It exits non-zero with its usage when stdin is a terminal (`isTTY`, `isatty()` or `[ -t 0 ]`).

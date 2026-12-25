@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Find scripts that wait on stdin without warning (#2995). team-audit.sh does not run this yet (#2999).
+"""Find scripts that wait on stdin without warning (#2995). team-audit.sh --check runs it (#2999).
 
 Usage: check-stdin-scripts.py <repo root>...
 

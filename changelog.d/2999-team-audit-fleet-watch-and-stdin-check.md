@@ -1,0 +1,1 @@
+`team-audit.sh --check` reports a P1 `fleet-watch` finding when workers are live and the newest `pass ok` is missing or over 30 minutes old. It also runs `script/lib/check-stdin-scripts.py` on every audited repository. Both findings show in the daily brief and are never auto-filed (#2999).
