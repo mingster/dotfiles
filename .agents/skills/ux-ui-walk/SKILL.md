@@ -2,8 +2,8 @@
 name: ux-ui-walk
 description: >-
   The Walk: a code-blind muggle walks the live app as a Taiwan shop owner and phone
-  customer (six merchant missions, form torture, an edge stress store, eight defect
-  gates A to H), then qa-sdet confirms the findings and posts UX-UI-WALK PASS or HOLD.
+  customer (six merchant missions, five Skeptic Operator moves, form torture, an edge
+  stress store, eight defect gates A to H), then qa-sdet confirms the findings and posts UX-UI-WALK PASS or HOLD.
   Use for every UI release walk (DELTA) and every weekly, major or store release walk (FULL).
 ---
 
@@ -26,15 +26,15 @@ A `muggle` cannot open this file: everything it needs reaches it through the bri
 
 ## Mode
 
-- **DELTA** (every UI release): the changed screens, the missions that pass through them, all three steps of rule 6, and the four trust checks.
-- **FULL** (weekly, and before a major or store release): all six missions on each platform the project ships (Web, iOS, Android, LINE), the edge stress store, every gate, and the four trust checks.
+- **DELTA** (every UI release): the changed screens, the missions that pass through them, all three steps of rule 6, the five Skeptic Operator moves, and the four trust checks.
+- **FULL** (weekly, and before a major or store release): all six missions on each platform the project ships (Web, iOS, Android, LINE), the edge stress store, every gate, the five Skeptic Operator moves, and the four trust checks.
 
 ## Stage (`qa-sdet`)
 
 1. Target local dev, staging or the playground only. Production stays out unless the project allows it. Sandbox payments only.
 2. Install the build at the release sha on the iOS Simulator and the Android AVD, and note the web address.
-3. Seed two stores with a `QA-` name: a **Day-0** store (0 items, 0 bookings, 0 tables, one closed day, minimal settings) and a **rush-hour** store (busy, on a slow connection). A richly seeded demo store alone hides first day traps.
-4. Set up the trust checks: turn on prepay before fulfillment with one unpaid `QA-` order, make one table, room, staff member or slot unavailable, and leave the receipt printer unpaired.
+3. Seed two stores with a `QA-` name: a **Day-0** store (0 items, 0 bookings, 0 tables, one closed day, minimal settings) and a **rush-hour** store (on a slow connection, dense with existing bookings, several staff and members). A richly seeded demo store alone hides first day traps, and an empty store alone hides conflicts.
+4. Set up the trust checks and the conflict probe on the rush-hour store: turn on prepay before fulfillment with one unpaid `QA-` order, make one table, room, staff member or slot unavailable, book one slot full, and leave the receipt printer unpaired.
 5. Sign every device out. The muggle starts at the real front door, never on a stub or a pre-seeded token.
 
 ## Blind brief (Elon)
@@ -43,7 +43,7 @@ Start the muggle with `~/dotfiles/script/worker-startup.sh --run <run> --spec <b
 
 - One persona card, picked by the changed surface, and which card it is.
 - The device or address, the build sha, and the test values to type.
-- The screens and the jobs in a shop owner's words ("book Ms. Lin for Friday, then move her to Saturday"), taken from the missions, rules and trust checks below.
+- The screens and the jobs in a shop owner's words ("book Ms. Lin for Friday, then move her to Saturday"), taken from the missions, rules, moves and trust checks below. Name the store for each job. When admin surfaces change, list the admin jobs for the Desktop 1280x800 pass, without saying that they changed.
 - No PR, issue, diff, file name, expected answer or hint about what changed in the code. `worker-startup.sh` refuses a brief that links one.
 
 ## Persona and cardinal rules
@@ -54,9 +54,23 @@ Nobody defends bad UX with "that is how the backend works" or "the test passed".
 
 1. **The walk is blind.** The muggle never sees code. `qa-sdet` reads code only after the muggle's report is in, to confirm cause and list `Allowed files`.
 2. **Zero silent passes.** Every gate and mission gets PASS, HOLD, or NOT RUN with the reason. NOT RUN is not a pass.
-3. **Distrust a clean report.** A PASS with zero friction notes on a complex flow is a warning sign: send the muggle back before posting.
+3. **Distrust a clean report.** A PASS with zero friction notes on a complex flow is a warning sign: send the muggle back before posting. A report with zero findings on a non-trivial surface counts only when it lists the exact bluff, dirty state, conflict and count probes it ran (move 5).
 4. **Prefix and clean up.** Every test record starts with `QA-`. `qa-sdet` cancels, voids or deletes each one after the verdict.
 5. **Four answers.** The report ends with the four questions in `~/dotfiles/templates/agent-team/docs/agents/quality-gates.md`: real user from zero, honest reaction, annoyance, and the owner's 5 seconds.
+
+## Skeptic Operator Protocol
+
+A walk is a live hunt, not a screenshot tour. The muggle makes these five moves on every interactive form and admin workflow in the brief, DELTA included, and saves a screenshot before and after each probe. A move with nothing to act on (no conditional field, no second count) is N/A with the reason.
+
+| Move | The muggle does | PASS when |
+| --- | --- | --- |
+| S1 Call its bluff (literal label test) | Whenever a button, radio, toggle or hint claims a behavior (search or lookup, prepaid first, available only), test that exact claim live with real existing store data, such as looking up a member who is already there. | The control does what its words say. Wording alone is never evidence. |
+| S2 Dirty state torture (error, switch, recover) | On every form with radio buttons, tabs, switches or conditional fields, trigger a red validation error in branch A, switch to branch B, then finish and submit. | The stale error disappears at once on the switch, and the recovered form submits cleanly. |
+| S3 Conflict probe on dense data | Walk the admin flows on the rush-hour store, never only on the Day-0 store. Try an occupied slot, an unavailable resource and an unpaid prepaid order. | The UI hides or refuses each invalid choice and gives the true reason (rule 5). |
+| S4 Number and badge math check | Compare every two counts on the same screen or sidebar: header total and confirm-all button, badge and list, subtotal and total. | The counts reconcile, or the screen itself explains the gap. |
+| S5 Bug bounty and desktop pass | Hunt bugs that would frustrate a real operator; a smooth happy path earns nothing. Whenever admin surfaces change, repeat the admin jobs at Desktop 1280x800 with keyboard basics: ESC closes the dialog, and Save works from the keyboard. | The desktop pass is done, and a report with zero findings lists the exact S1 to S4 probes run: screen, control, value tried and what happened. |
+
+`qa-sdet` sends back a zero finding report without that list. Until the list arrives, S5 is NOT RUN.
 
 ## Six structural rules
 
@@ -178,9 +192,9 @@ Every walk, DELTA included, runs all four. The muggle opens the screens and save
 Copy the muggle's screenshots and report to `blueDevil:~/projects/<project>/fileServer/sales/<YYYY-MM-DD>-<slug>/`, and never commit them. Post this report on the release issue, one per platform:
 
 1. **Verdict line:** `UX-UI-WALK: PASS` or `UX-UI-WALK: HOLD`, then `mode: delta` or `mode: full`, `platform: web`, `ios`, `android` or `line`, and `sha: <sha>`.
-2. **HOLD when:** any confirmed confusion on a changed screen; a confirmed stuck or lost finding on any screen; an open P0 or P1; or a gate, mission, trust check or rule 5 or 6 check that is NOT RUN. A failed trust check counts as confirmed confusion.
+2. **HOLD when:** any confirmed confusion on a changed screen; a confirmed stuck or lost finding on any screen; an open P0 or P1; or a gate, mission, trust check, Skeptic Operator move or rule 5 or 6 check that is NOT RUN. A failed trust check or Skeptic Operator move counts as confirmed confusion.
 3. **Warnings:** every other confirmed finding, listed under the verdict and sent to Elon and the owner. Warnings never block.
-4. **Gate Summary:** one row per gate, A to H, plus rule 5, each rule 6 step and trust checks T1 to T4: result, evidence, opened PNG paths.
+4. **Gate Summary:** one row per gate, A to H, plus rule 5, each rule 6 step, moves S1 to S5 and trust checks T1 to T4: result, evidence, opened PNG paths.
 5. **Journey Matrix:** one row per mission walked: result, taps, screens and PNG paths.
 6. **Defects Filed:** issue number and severity.
 7. **Four answers:** Q1 to Q4 in plain words, with every friction note, even on a PASS.
