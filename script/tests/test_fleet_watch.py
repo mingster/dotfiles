@@ -384,3 +384,97 @@ class TemplateSyncMechanicalShipTests(unittest.TestCase):
             starts, notices = self.scan([self.pr()], state, code=1, reason=reason)
         self.assertEqual(starts, [])
         self.assertFalse(any('ship refused' in str(n) for n in notices))
+
+
+class UiSweepVerifierTests(unittest.TestCase):
+    """A UI `Sweep:` PR gets a cross-family verifier on every lane that skips one, as ship.sh needs its Verdict (#2978)."""
+    APP = 'owner/app'
+    DOT = 'owner/dotfiles'
+    HEAD = 'd' * 40
+    SWEEP = '## Task\nSweep: replace the raw spinner with the shared one\n'
+    UI = 'web/src/components/Card.tsx'
+
+    def pr(self, path=UI, body='Closes #7'):
+        return {
+            'number': 9, 'state': 'OPEN', 'isDraft': False, 'headRefOid': self.HEAD, 'headRefName': 'sweep',
+            'mergeable': 'MERGEABLE', 'mergeStateStatus': 'CLEAN', 'labels': [],
+            'body': body + '\nBuilder: agent=claude model=opus\n',
+            'files': [{'path': path, 'additions': 30, 'deletions': 30}],
+            'statusCheckRollup': [{'name': 'head-checks', 'context': 'head-checks', 'status': 'COMPLETED',
+                                   'state': 'SUCCESS', 'conclusion': 'SUCCESS', 'isRequired': True}],
+            'comments': [{'body': 'Checks: PASS head=' + self.HEAD, 'createdAt': '2023-11-14T21:00:00Z'},
+                         {'body': 'Review: PASS head=%s model=opus' % self.HEAD, 'createdAt': '2023-11-14T21:00:00Z'}],
+        }
+
+    def outcome(self, repo, row, size, issue_body):
+        """(classify_open_pr result, verifier start commands, babysit lines) with no ship tried yet at this head."""
+        starts, avoided = [], []
+
+        def pick(_role, avoid_family=None, *_args, **_kwargs):
+            avoided.append(avoid_family)
+            return {'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high', 'eligible': True}}
+
+        found = None if issue_body is None else ([size], issue_body)
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(fw, 'issue_label_names_or_none', lambda _r, _n: [size]), \
+                patch.object(fw, 'issue_labels_and_body_or_none', lambda _r, _n: found), \
+                patch.object(fw, 'fetch_lint_issue', lambda _r, _n: {'body': issue_body or '', 'comments': []}):
+            config = {
+                'runs': [{'id': 'r', 'terminal': 't'}],
+                'issue_scan': {'enabled': True, 'repos': [repo], 'run': 'r', 'from_terminal': 't', 'host': 'local',
+                               'agent': 'cursor', 'model': 'm', 'repo_roots': {repo: root}},
+                'babysit': {'enabled': True, 'repos': [repo], 'per_pass_cap': 2},
+                'host_caps': {'local': 4}, 'work_order': None,
+            }
+            ready = fw.classify_open_pr(row, repo=repo)
+            _n, lines, _log = fw.babysit_pass(
+                config, {}, [], pr_fetch=lambda _r: [row],
+                start_worker=lambda cmd: (starts.append(cmd), fw.BabysitStartResult(0))[1],
+                pick=pick, owner_check=lambda _pr, **_kw: None)
+        if starts:
+            self.assertEqual(set(avoided), {'claude'}, 'the verifier avoids the builder family')
+        return ready, starts, lines
+
+    def assert_verifier(self, *args):
+        ready, starts, lines = self.outcome(*args)
+        self.assertEqual(ready, 'waiting', 'no ship without a Verdict')
+        self.assertEqual(len(starts), 1, lines)
+        self.assertTrue(any(' action=verifier' in line for line in lines), lines)
+
+    def assert_no_verifier(self, *args):
+        ready, starts, lines = self.outcome(*args)
+        self.assertEqual((ready, starts), ('ready', []), lines)
+
+    def test_ui_sweep_gets_a_verifier_on_each_lane_that_skips_one(self):
+        self.assert_verifier(self.APP, self.pr(), 'size:S', self.SWEEP)
+        self.assert_verifier(self.DOT, self.pr(), 'size:M', self.SWEEP)
+        self.assert_verifier(self.APP, self.pr('web/src/components/Card.test.tsx'), 'size:M', self.SWEEP)  # tier 0
+
+    def test_sweep_line_forms_and_other_repo_reference(self):
+        for line in ('- Sweep: one pattern', '**Sweep:** one pattern', 'x\r\nSweep: one pattern\r\n'):
+            self.assert_verifier(self.APP, self.pr(), 'size:S', line)
+        row = self.pr(body='Closes #7\nCloses owner/other#8')
+        with patch.object(fw, 'issue_labels_and_body_or_none',
+                          lambda repo, _n: ([], self.SWEEP if repo == 'owner/other' else 'x')):
+            self.assertTrue(fw.ui_sweep(self.APP, row))
+
+    def test_unreadable_issue_keeps_the_verifier(self):
+        self.assert_verifier(self.APP, self.pr(), 'size:S', None)
+
+    def test_ui_pr_that_is_not_a_sweep_still_skips_the_verifier(self):
+        for body in ('## Task\nFix it.\n', 'The `Sweep:` line is new.\n', '```\nSweep: an example\n```\n'):
+            self.assert_no_verifier(self.APP, self.pr(), 'size:S', body)
+
+    def test_sweep_with_no_ui_path_still_skips_the_verifier(self):
+        self.assert_no_verifier(self.APP, self.pr('src/lib/parse.ts'), 'size:S', self.SWEEP)
+        self.assert_no_verifier(self.DOT, self.pr('script/foo.sh'), 'size:M', self.SWEEP)
+
+    def test_file_renamed_away_from_a_ui_path_counts_as_ui(self):
+        row = self.pr('src/lib/card.ts')
+        row['files'][0]['previous_filename'] = self.UI
+        self.assert_verifier(self.APP, row, 'size:S', self.SWEEP)
+
+    def test_cut_off_file_list_counts_as_ui(self):
+        row = self.pr()
+        row['files'] = [{'path': 'src/lib/f%d.ts' % i, 'additions': 1, 'deletions': 0} for i in range(100)]
+        self.assert_verifier(self.APP, row, 'size:S', self.SWEEP)

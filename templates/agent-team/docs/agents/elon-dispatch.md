@@ -40,6 +40,17 @@ Before filing a `size:S` issue, run this checklist. It stops one worker, one wor
 5. Superseded single-item issues that are still unstarted: close each with a comment naming the batch issue. A started item is never relabeled or closed; it stays out of the batch. If its files overlap the batch, add a GitHub blocked-by on the batch (Same-file rule).
 6. Before the batch starts, check the done condition of every item still applies at the current head. Drop an item already fixed on `main` from the checklist and say so in the batch comment.
 
+## Sweep batches
+
+A sweep repeats one pattern over many files of one platform in one repo, as one PR (#2971). The issue body declares it with a line starting `Sweep: <the pattern in one sentence>`.
+
+- Caps: at most 15 non-test files and 150 non-test changed lines (added plus deleted). Split a larger one.
+- Size: a `Size: M` line and `size:M`, never `size:S` or `size:L`.
+- Brief: name each swept file (no folder or glob) and, on the `Tests:` line, the guard test that covers them.
+- A UI sweep always needs a cross-family Verdict; no size, tier or `--mechanical` lane waives it. fleet-watch starts that verifier.
+
+Enforcer: `script/brief-lint.sh`, `script/ship.sh`, `script/fleet-watch.py` (`ui_sweep`).
+
 ## Monitor, do not relay
 
 - Step in only for a stalled or failed worker, a host or provider cap, a user ask, or a bottleneck the counts show. Workers push, diagnose Checks and fix failures (`elon.md`).
