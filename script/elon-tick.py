@@ -161,7 +161,9 @@ def list_pages(cmd, key='workers', row_id='dispatchId'):
     rows, cursor, seen = [], None, set()
     while True:
         result = orca(*(cmd + (['--cursor', cursor] if cursor else [])))
-        rows += [w for w in result.get(key) or [] if isinstance(w, dict) and w.get(row_id)]
+        if not isinstance(result.get(key), list):
+            raise Unreadable('%s: no %s' % (cmd[1], key))
+        rows += [w for w in result[key] if isinstance(w, dict) and w.get(row_id)]
         cursor = result.get('nextCursor')
         if not cursor:
             return rows
@@ -189,8 +191,17 @@ def cleanup_plan(run, rows):
     settled = [w for w in rows if '_unreadable_host' not in w and is_settled_retained(w)]
     if not settled and not any(folders.values()):
         return plan
-    used = in_use([w for w in rows if '_unreadable_host' not in w])
+    used, runs = in_use('coordinator', [w for w in rows if '_unreadable_host' not in w])
+    for host in hosts[1:]:
+        if host not in down and (folders.get(host) or any(w['_host'] == host for w in settled)):
+            try:
+                used |= in_use(host, runs=runs)[0]
+            except Unreadable as e:
+                plan.append(('unread', host, 'live workers: %s' % e))
+                down.add(host)
     for host in hosts:
+        if host in down:
+            continue
         found = [w for w in settled if w['_host'] == host]
         try:
             plan += [('release', host, w['dispatchId']) for w in releasable(run, host, found, used)]
@@ -216,20 +227,24 @@ def is_settled_retained(w):
     return w.get('terminalState') == 'retained' and bool(row_states(w)) and row_states(w) <= SETTLED
 
 
-def in_use(rows):
-    """Terminals and workspaces that belong to someone still at work, in any Run: every unsettled dispatch, every Run's
-    coordinator and the caller. A Run that cannot be read raises, because its live workers are then unknown."""
-    used = {os.environ.get('ORCA_TERMINAL_HANDLE')}
-    runs = list_pages(['orchestration', 'run-list', '--full'], 'runs', 'id')
-    used |= {r.get('coordinator_handle') for r in runs}
-    for r in runs:
-        rows = rows + list_pages(['orchestration', 'worker-list', '--run', r['id'], '--limit', '100'])
+def in_use(host, rows=(), runs=()):
+    """(terminals and workspaces that belong to someone still at work on `host`, the Run ids read). That is every unsettled
+    dispatch, every Run's coordinator and the caller. Reads each Run the host lists and each in `runs`, plus `rows`.
+    A Run that cannot be read raises, because its live workers are then unknown."""
+    listed = list_pages(['orchestration', 'run-list', '--full'] + on_host(host), 'runs', 'id')
+    used = {os.environ.get('ORCA_TERMINAL_HANDLE')} | {r.get('coordinator_handle') for r in listed}
+    ids = {r['id'] for r in listed} | set(runs)
+    rows = list(rows)
+    for run in sorted(ids):
+        rows += list_pages(['orchestration', 'worker-list', '--run', run, '--limit', '100'] + on_host(host))
     for w in rows:
         if not row_states(w) or row_states(w) - SETTLED - {'released', 'stopped'}:
-            held = w.get('resource') or {}
-            used |= {w.get('terminal'), w.get('agentTerminalHandle'), held.get('terminalHandle'),
-                     w.get('workspace'), held.get('worktreeId')}
-    return used - {None, ''}
+            used |= handles(w) | {w.get('workspace'), (w.get('resource') or {}).get('worktreeId')}
+    return used - {None, ''}, ids
+
+
+def handles(w):
+    return {w.get('terminal'), w.get('agentTerminalHandle'), (w.get('resource') or {}).get('terminalHandle')} - {None, ''}
 
 
 def releasable(run, host, found, used):
@@ -245,14 +260,14 @@ def releasable(run, host, found, used):
         row = full.get(w['dispatchId']) or {}
         held = row.get('resource') or {}
         stage = (row.get('projection') or {}).get('stage') or {}
-        terminal = w.get('terminal') or held.get('terminalHandle')
-        if (terminal in used or held.get('ownershipState') != 'owned' or not row_states(row) <= SETTLED
+        terminals = handles(w) | handles(row)
+        if (terminals & used or held.get('ownershipState') != 'owned' or not row_states(row) <= SETTLED
                 or stage.get('activity') in BUSY_ACTIVITY or stage.get('backgroundWait')):
             continue
         if held.get('retainedReason') == 'user_requested':
             if listed is None:
                 listed = {t.get('handle') for t in whole_list('terminals', 'terminal', 'list', *on_host(host))}
-            if terminal in listed:
+            if terminals & listed:
                 continue
         out.append(w)
     return out

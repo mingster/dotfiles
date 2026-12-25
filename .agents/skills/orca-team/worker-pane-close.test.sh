@@ -1290,6 +1290,7 @@ def wrote():
     open(sw + "/writes.log", "a").write(" ".join(x for x in a if x != "--json") + "\n")
     json.dump(st, open(path, "w"))
 if verb + "@" + host in st.get("down", []): sys.exit(1)
+if verb in st.get("raw", {}): print(st["raw"][verb]); sys.exit(st.get("rawrc", 0))
 workers = st["workers"]
 if verb == "environment list": reply({"environments": [{"name": h} for h in st["hosts"]]})
 if verb == "orchestration run-list": reply({"runs": [{"id": "run_s", "coordinator_handle": "term_coordinator"}, {"id": "run_o"}]})
@@ -1356,6 +1357,8 @@ worker("s_ok"); worker("s_fail", "failed"); worker("s_far", host="blue")
 worker("s_live", "ready", "active"); worker("s_unknown", "stop_unknown")
 worker("s_shared", term="t_reused"); worker("s_retry", "ready", "active", run="run_o", term="t_reused")
 worker("s_other", run="run_o")
+worker("s_farshared", host="blue", term="t_far"); worker("s_farlive", "ready", "active", host="blue", run="run_o", term="t_far")
+folder("m_farbusy", "/tmp/muggle-6", host="blue"); worker("s_farstart", "starting", "active", host="blue", run="run_o", ws="m_farbusy::/tmp/muggle-6")
 folder("m_done", "/tmp/muggle-1"); folder("m_far", "/tmp/muggle-2", host="blue")
 folder("m_busy", "/tmp/muggle-3", "working"); folder("m_hidden", "/tmp/muggle-4", hiddenAt=1)
 folder("home", "/Users/someone"); folder("m_git", "/src/muggle-app", kind="git")'
@@ -1363,7 +1366,7 @@ sweep; rc=$?
 check "3004: a clean sweep exits 0" "$([ "$rc" = 0 ]; echo $?)"
 check "3004: settled retained workers on this host are released" "$(wrote 'orchestration worker-release --dispatch s_ok' && wrote 'orchestration worker-release --dispatch s_fail'; echo $?)"
 check "3004: a settled worker on a paired host is released there and here" "$(wrote 'orchestration worker-release --dispatch s_far --environment blue' && wrote 'orchestration worker-release --dispatch s_far'; echo $?)"
-check "3004: live, stop_unknown, reused terminal and other Run's workers are never released" "$(! grep -Eq 's_(live|unknown|shared|retry|other)' "$SW/writes.log"; echo $?)"
+check "3004: live, stop_unknown, reused terminal and other Run's workers are never released" "$(! grep -Eq 's_(live|unknown|shared|retry|other|farshared|farlive|farstart)' "$SW/writes.log"; echo $?)"
 check "3004: inactive muggle folders are hidden on their own host" "$(wrote 'repo hide --repo m_done' && wrote 'repo hide --repo m_far --environment blue'; echo $?)"
 check "3004: busy or hidden muggle folders, other folders and git repos are never hidden" "$([ "$(grep -c 'repo hide' "$SW/writes.log")" = 2 ]; echo $?)"
 check "3004: no terminal is closed directly and nothing unexpected runs" "$(! grep -Eq 'terminal close|UNEXPECTED' "$SW/writes.log"; echo $?)"
@@ -1403,6 +1406,21 @@ check "3004: one failed release does not stop the next" "$([ "$rc" = 1 ] && wrot
 sweep_state 'st["down"] = ["orchestration worker-list@blue"]; worker("s_ok"); worker("s_far", host="blue")'
 sweep; rc=$?
 check "3004: an unreadable paired host is reported and this host is still swept" "$([ "$rc" = 1 ] && grep -q 'blue not swept' "$SW/out" && wrote 'orchestration worker-release --dispatch s_ok' && ! grep -q s_far "$SW/writes.log"; echo $?)"
+sweep_state 'st["down"] = ["orchestration run-list@blue"]; worker("s_ok"); worker("s_far", host="blue"); folder("m_far", "/tmp/muggle-2", host="blue")'
+sweep; rc=$?
+check "3004: a paired host whose Runs cannot be read is left alone, and this host is still swept" "$([ "$rc" = 1 ] && grep -q 'blue not swept' "$SW/out" && wrote 'orchestration worker-release --dispatch s_ok' && ! grep -Eq 's_far|m_far' "$SW/writes.log"; echo $?)"
+for bad in '{"ok": false, "error": {"code": "x"}}' '{"ok": true, "resu' '{"ok": true, "result": {}}' '[]'; do
+  sweep_state 'worker("s_farpr", host="blue", ws="repo::/remote/wt")'
+  python3 -c 'import json,sys; p=sys.argv[1]; st=json.load(open(p)); st["raw"]={"orchestration worker-show": sys.argv[2]}; json.dump(st, open(p,"w"))' "$SW/orca.json" "$bad"
+  sweep; rc=$?
+  check "3004: a worker whose details cannot be read is kept with exit 1: $bad" "$([ "$rc" = 1 ] && [ ! -s "$SW/writes.log" ] && grep -q 'kept s_farpr' "$SW/out"; echo $?)"
+done
+for bad in '{"ok": false, "error": {"code": "x"}}' 'not json' '' '{"ok": true}'; do # the last one exits 1
+  sweep_state 'folder("m1", "/tmp/muggle-5"); folder("m2", "/tmp/muggle-6", host="blue")'
+  python3 -c 'import json,sys; p=sys.argv[1]; st=json.load(open(p)); st["raw"]={"repo hide": sys.argv[2]}; st["rawrc"]=int("true" in sys.argv[2]); json.dump(st, open(p,"w"))' "$SW/orca.json" "$bad"
+  sweep; rc=$?
+  check "3004: a refused hide is never reported as hidden: ${bad:-empty reply}" "$([ "$rc" = 1 ] && [ "$(grep -c 'could not hide' "$SW/out")" = 2 ] && ! grep -q '^hid ' "$SW/out"; echo $?)"
+done
 sweep_state 'st["down"] = ["orchestration run-list@local"]; worker("s_ok")'
 sweep; rc=$?
 check "3004: an unreadable Run list releases nothing" "$([ "$rc" = 1 ] && [ ! -s "$SW/writes.log" ]; echo $?)"

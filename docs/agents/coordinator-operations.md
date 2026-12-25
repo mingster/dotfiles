@@ -151,7 +151,7 @@ Each failure prints a `PROBLEM` line and a `NO DISPATCH: <reason>` line. A missi
 
 Each lifecycle event moves its own card. The table is in [Fleet watch](fleet-watch.md), Board status table. To stop a worker run `~/.claude/skills/orca-team/worker-pane-close.sh --stop [--environment <env>] <dispatch_id>`, which stops, releases and completes the card when no PR is open.
 
-On every `/elon watch` tick run `bash ~/.claude/skills/orca-team/worker-pane-close.sh --sweep-settled <run_id>` beside `elon-tick.sh --run <run_id>` (#3004). On this host and every paired host it releases each finished worker of that Run that still holds its terminal, then hides each muggle folder project nobody is in. It keeps a worker whose branch has an open PR, a desk marked Keep open while its terminal is open, and any terminal another dispatch still uses. `--release <dispatch_id>` still closes the first two when you mean it. It exits 1 and names what it could not read or close.
+On every `/elon watch` tick run `bash ~/.claude/skills/orca-team/worker-pane-close.sh --sweep-settled <run_id>` beside `elon-tick.sh --run <run_id>` (#3004). On this host and every paired host it releases each finished worker of that Run that still holds its terminal, then hides each muggle folder project nobody is in. It keeps a worker whose branch has an open PR, a desk marked Keep open while its terminal is open, and any terminal another dispatch still uses, in any Run on that host. A host whose Runs or workers it cannot read is left alone. `--release <dispatch_id>` still closes the first two when you mean it. It exits 1 and names what it could not read or close.
 
 The rest of this section is the sweep for cards no event moved.
 

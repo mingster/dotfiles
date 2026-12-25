@@ -109,14 +109,14 @@ worker_prs() { # <worker-show json> [environment] -> "<n>\t<worktree path>": ope
   local IFS=$' \t\n' # bash 3.2 runs a caller's `IFS=x read <<<"$(worker_prs)"` with that IFS in here
   path=$(SHOW="$1" python3 -c '
 import os,json
-try: r=json.loads(os.environ["SHOW"])["result"]; w=r.get("worker") or {}
-except Exception: r={}; w={}
+d=json.loads(os.environ["SHOW"]); r=d["result"]; w=r.get("worker") or {}
+if d.get("ok") is False or not (w or r.get("dispatchId")): raise SystemExit(1)
 path=""
 for e in w.get("effects") or []:
   if e.get("kind")=="worktree": path=(e.get("id") or "").split("::",1)[-1]
 if not path: path=(w.get("worktreeId") or "").split("::",1)[-1]
 if not path and isinstance(r.get("workspace"),str): path=r["workspace"].split("::",1)[-1]
-print(path)') || path=""
+print(path)' 2>/dev/null) || { echo unknown; return; }
   [ -n "$path" ] || { echo gone; return; }
   if [ -n "$env" ]; then
     listed=$(close_rpc worktree list --environment "$env" --json 2>/dev/null) || { echo unknown; return; }
@@ -464,7 +464,7 @@ release_live_check_locks() { # <dispatch_id> <worker-show json> -> removes the l
   done
 }
 sweep_settled() { # <run_id> -> releases, then hides, what the plan names; rc 1 when any part failed
-  local run=$1 step plan kind host id path show prs rc=0 env
+  local run=$1 step plan kind host id path show prs hidden rc=0 env
   for step in release hide; do # the plan is read again before hiding: a release may have emptied a folder
     plan=$(python3 "$(cd "$here" && pwd -P)/../../../script/elon-tick.py" --run "$run" --sweep-plan) \
       || { echo "worker-pane-close: no cleanup plan for $run; stopped before $step" >&2; return 1; }
@@ -476,7 +476,8 @@ sweep_settled() { # <run_id> -> releases, then hides, what the plan names; rc 1 
         *) continue ;;
       esac
       if [ "$step" = hide ]; then
-        if close_rpc repo hide --repo "$id" ${env[@]+"${env[@]}"} --json >/dev/null; then echo "hid $path on $host"
+        if hidden=$(close_rpc repo hide --repo "$id" ${env[@]+"${env[@]}"} --json) && printf '%s' "$hidden" \
+          | python3 -c 'import sys,json; sys.exit(json.load(sys.stdin)["ok"] is not True)' 2>/dev/null; then echo "hid $path on $host"
         else echo "worker-pane-close: could not hide $path on $host" >&2; rc=1; fi
         continue
       fi

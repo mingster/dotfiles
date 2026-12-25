@@ -18,9 +18,9 @@ class FakeOrca:
     """Answers the reads the cleanup check makes. Any other verb fails the test, so a write cannot slip in."""
 
     def __init__(self):
-        self.envs, self.runs = [], {'run_t': 'term_coord'}
+        self.envs, self.runs, self.host_runs = [], {'run_t': 'term_coord'}, {}  # host_runs: Runs only a paired host lists
         self.rows, self.repos, self.spaces, self.terminals = {}, {}, {}, {}
-        self.down, self.truncated = set(), set()
+        self.down, self.truncated, self.keyless = set(), set(), set()
 
     def worker(self, did, state='succeeded', terminal_state='retained', host='coordinator', run='run_t', **over):
         row = {'dispatchId': did, 'taskId': 't_' + did, 'state': state, 'outcome': state, 'liveness': 'exited',
@@ -29,7 +29,8 @@ class FakeOrca:
         extra.update({k: over.pop(k) for k in list(over) if k in extra})
         row.update(over)
         self.rows.setdefault((run, host), []).append((row, extra))
-        self.runs.setdefault(run, 'term_coord_' + run)
+        if run not in self.host_runs.get(host, {}):
+            self.runs.setdefault(run, 'term_coord_' + run)
 
     def folder(self, rid, path, host='coordinator', kind='folder', space=(), **over):
         self.repos.setdefault(host, []).append(dict({'id': rid, 'path': path, 'kind': kind}, **over))
@@ -42,12 +43,15 @@ class FakeOrca:
         flag = {a: args[i + 1] for i, a in enumerate(args[:-1]) if a.startswith('--')}
         host = flag.get('--on') or flag.get('--environment') or 'coordinator'
         verb = ' '.join(args[:2])
-        if (verb, host) in self.down:
+        if (verb, host) in self.down or (verb, host, flag.get('--run')) in self.down:
             raise tick.Unreadable('orca %s: down' % verb)
+        if (verb, host) in self.keyless:
+            return {}
         if verb == 'environment list':
             return {'environments': [{'name': e} for e in self.envs]}
         if verb == 'orchestration run-list':
-            return {'runs': [{'id': r, 'coordinator_handle': c} for r, c in self.runs.items()]}
+            return {'runs': [{'id': r, 'coordinator_handle': c} for r, c in
+                             (self.runs if host == 'coordinator' else self.host_runs.get(host, {})).items()]}
         if verb == 'orchestration worker-list':
             rows = self.rows.get((flag['--run'], host), [])
             rows = [(r, x) for r, x in rows if flag.get('--terminal-state') in (None, r['terminalState'])]
@@ -114,6 +118,20 @@ class CleanupCheck(unittest.TestCase):
         self.orca.worker('ctx_coord', terminal='term_coord_run_other')
         self.assertEqual(self.lines(), [])
 
+    def test_a_paired_host_terminal_another_run_uses_is_never_named(self):
+        self.orca.envs = ['blue']
+        self.orca.host_runs['blue'] = {'run_blue': 'term_coord_blue'}
+        for run in ('run_blue', 'run_other'):  # one only the paired host lists, one only the coordinator lists
+            self.orca.worker('ctx_old_' + run, host='blue', terminal='term_shared_' + run)
+            self.orca.worker('ctx_live_' + run, 'ready', 'active', host='blue', run=run, terminal='term_shared_' + run)
+        self.orca.worker('ctx_coord', host='blue', terminal='term_coord_blue')
+        self.assertEqual(self.lines(), [])
+
+    def test_every_terminal_handle_of_a_finished_worker_is_checked(self):
+        self.orca.worker('ctx_old', agentTerminalHandle='term_shared')
+        self.orca.worker('ctx_live', 'ready', 'active', run='run_other', terminal='term_shared')
+        self.assertEqual(self.lines(), [])
+
     def test_a_worker_back_at_work_or_not_owned_is_never_named(self):
         self.orca.worker('ctx_fixing', activity='working')
         self.orca.worker('ctx_external', owned='external')
@@ -154,6 +172,15 @@ class CleanupCheck(unittest.TestCase):
         self.orca.worker('ctx_live', 'starting', 'active', workspace='f1::/tmp/muggle-1')
         self.assertEqual(self.lines(), [])
 
+    def test_a_paired_host_folder_a_live_worker_was_started_in_is_never_hidden(self):
+        self.orca.envs = ['blue']
+        self.orca.host_runs['blue'] = {'run_blue': 'term_coord_blue'}
+        self.orca.folder('f1', '/tmp/muggle-1', host='blue')
+        self.orca.folder('f2', '/tmp/muggle-2', host='blue')
+        self.orca.worker('ctx_other', 'starting', 'active', host='blue', run='run_blue', workspace='f1::/tmp/muggle-1')
+        self.orca.worker('ctx_early', 'starting', 'pending', host='blue', workspace='f2::/tmp/muggle-2')
+        self.assertEqual(self.lines(), [])
+
     def test_a_cut_off_workspace_list_hides_nothing_and_says_so(self):
         self.orca.folder('f1', '/tmp/muggle-1')
         self.orca.truncated.add('coordinator')
@@ -169,6 +196,25 @@ class CleanupCheck(unittest.TestCase):
         self.assertEqual(len(out), 2)
         self.assertIn('NOT CHECKED: host blue', out[0])
         self.assertIn('ctx_here', out[1])
+
+    def test_a_paired_host_whose_live_workers_cannot_be_read_gets_no_command(self):
+        self.orca.envs = ['blue']
+        self.orca.host_runs['blue'] = {'run_blue': 'term_coord_blue'}
+        self.orca.worker('ctx_far', host='blue')
+        self.orca.folder('f_far', '/tmp/muggle-far', host='blue')
+        self.orca.worker('ctx_here')
+        self.orca.folder('f_here', '/tmp/muggle-here')
+        for down, keyless in (({('orchestration run-list', 'blue')}, set()),
+                              ({('orchestration worker-list', 'blue', 'run_blue')}, set()),
+                              (set(), {('orchestration run-list', 'blue')})):
+            with self.subTest(down=down, keyless=keyless):
+                self.orca.down, self.orca.keyless = down, keyless
+                out = '\n'.join(self.lines())
+                self.assertIn('NOT CHECKED: host blue', out)
+                self.assertNotIn('ctx_far', out)
+                self.assertNotIn('f_far', out)
+                self.assertIn('ctx_here', out)
+                self.assertIn('--repo f_here', out)
 
     def test_an_unreadable_run_list_names_no_worker(self):
         self.orca.worker('ctx_here')
