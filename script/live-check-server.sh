@@ -5,6 +5,10 @@
 # (default latest origin/main), starts it once when down or on a different
 # commit, and releases the lock on exit without stopping the shared server.
 # An unresolvable --ref fails before that server is stopped.
+# lock/owner records mode=run|acquire, pid, and dispatch and terminal when ORCA_DISPATCH_ID and
+# ORCA_TERMINAL_HANDLE are set (Orca sets the second in every worker terminal).
+# A run lock whose pid is dead is reaped on the next poll. An acquire lock outlives its
+# process, so it ends by release, by its lease, or by worker-pane-close.sh for its dispatch.
 #
 # Per-host config lives in untracked script/ship.local.json under
 # "live_check_server" (overlaid onto script/ship.config.example.json via
@@ -52,7 +56,7 @@ Options:
   --wait-seconds <sec>     Lock wait limit in seconds before failing (default: 1800 = 30m)
   --poll-seconds <sec>     Lock poll interval in seconds (default: 2)
   --ready-seconds <sec>    Server readiness timeout in seconds (default: 120)
-  --lease-seconds <sec>    Lease length for acquire before the lock counts as stale (default: 3600)
+  --lease-seconds <sec>    Lease length for acquire before the lock counts as stale (default: 600)
   --token <token>          Owner token printed by acquire; release must present it (or LIVE_CHECK_TOKEN)
   --ref <sha|ref>          Commit or ref to serve (default: origin/main, or LIVE_CHECK_REF)
 EOF
@@ -182,7 +186,7 @@ for k in ("host", "dir", "sub", "port", "url", "start_cmd", "state_dir", "wait_s
   [ -n "$wait_seconds" ] || wait_seconds="${cfg_wait_seconds:-1800}"
   [ -n "$poll_seconds" ] || poll_seconds="${cfg_poll_seconds:-2}"
   [ -n "$ready_seconds" ] || ready_seconds="${cfg_ready_seconds:-120}"
-  [ -n "$lease_seconds" ] || lease_seconds=3600
+  [ -n "$lease_seconds" ] || lease_seconds=600
 }
 
 load_config
@@ -219,10 +223,13 @@ if is_remote_host; then
     remote_cmd+=("$action")
   fi
   quoted=""
+  # ssh drops the environment, and the remote lock must name the worker that holds it.
+  [ -z "${ORCA_DISPATCH_ID:-}" ] || quoted="ORCA_DISPATCH_ID=$(printf '%q' "$ORCA_DISPATCH_ID") "
+  [ -z "${ORCA_TERMINAL_HANDLE:-}" ] || quoted="${quoted}ORCA_TERMINAL_HANDLE=$(printf '%q' "$ORCA_TERMINAL_HANDLE") "
   for arg in "${remote_cmd[@]}"; do
     # shellcheck disable=SC2088 # literal ~ on purpose: matches the unexpanded remote command
     if [ "$arg" = "~/dotfiles/script/live-check-server.sh" ]; then
-      quoted="\$HOME/dotfiles/script/live-check-server.sh"
+      quoted="$quoted\$HOME/dotfiles/script/live-check-server.sh"
     else
       quoted="$quoted $(printf '%q' "$arg")"
     fi
@@ -249,8 +256,18 @@ sha_file="$state_dir/server.sha"
 log_file="$state_dir/server.log"
 lock_token=""
 
+owner_field() {
+  sed -n "s/^$1=//p" "$lock_dir/owner" 2>/dev/null || true
+}
+
 lock_is_stale() {
   local expires holder
+  if [ "$(owner_field mode)" = "run" ]; then
+    holder=$(owner_field pid)
+    [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null || return 1
+    echo "live-check-server: warning: reaping stale lock: run holder pid $holder is dead" >&2
+    return 0
+  fi
   expires=$(cat "$lock_dir/expires" 2>/dev/null || true)
   if [ -n "$expires" ]; then
     [ "$(date +%s)" -ge "$expires" ]
@@ -292,6 +309,12 @@ acquire_lock() {
     sleep "$poll_seconds"
     waited=$((waited + poll_seconds))
   done
+  {
+    if [ "$mode" = "lease" ]; then echo "mode=acquire"; else echo "mode=run"; fi
+    echo "pid=$$"
+    [ -z "${ORCA_DISPATCH_ID:-}" ] || printf 'dispatch=%s\n' "$ORCA_DISPATCH_ID"
+    [ -z "${ORCA_TERMINAL_HANDLE:-}" ] || printf 'terminal=%s\n' "$ORCA_TERMINAL_HANDLE"
+  } > "$lock_dir/owner"
   new_token="$$-$(date +%s)-$RANDOM$RANDOM"
   printf '%s\n' "$new_token" > "$lock_dir/token"
   if [ "$mode" = "lease" ]; then

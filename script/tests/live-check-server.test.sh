@@ -410,6 +410,79 @@ else
   bad "remote --ref forwarding (out=$ssh_out17)"
 fi
 
+# 18. A run lock records its holder, and a killed holder's lock is reaped at once with one warning (#2965)
+sut=(bash "$SUT" --host local --dir "$checkout_dir" --port "$port" --url "$url"
+  --state-dir "$state_dir" --start-cmd "$start_cmd" --poll-seconds 1)
+ORCA_DISPATCH_ID=ctx_run ORCA_TERMINAL_HANDLE=term_run "${sut[@]}" -- sleep 30 2>/dev/null &
+run_pid=$!
+for _ in $(seq 1 100); do
+  [ -f "$state_dir/lock/pid" ] && break
+  sleep 0.1
+done
+owner18=$(cat "$state_dir/lock/owner" 2>/dev/null || true)
+set +e
+"${sut[@]}" --wait-seconds 1 -- true 2>"$tmp/err18live"
+rc18live=$?
+set -e
+held18=$(cat "$state_dir/lock/owner" 2>/dev/null || true)
+child18=$(pgrep -P "$run_pid" 2>/dev/null || true)
+kill -9 "$run_pid" 2>/dev/null || true
+wait "$run_pid" 2>/dev/null || true
+[ -z "$child18" ] || kill "$child18" 2>/dev/null || true
+# An unexpired lease on the dead run lock must not delay the reap.
+[ ! -d "$state_dir/lock" ] || echo $(($(date +%s) + 3600)) > "$state_dir/lock/expires"
+set +e
+"${sut[@]}" --wait-seconds 0 -- true 2>"$tmp/err18"
+rc18=$?
+set -e
+if [ "$owner18" = "$(printf 'mode=run\npid=%s\ndispatch=ctx_run\nterminal=term_run' "$run_pid")" ] \
+  && [ "$rc18live" -eq 75 ] && [ "$held18" = "$owner18" ]; then
+  ok "a live run holder is recorded in lock/owner and its lock is never stolen"
+else
+  bad "live run holder (rc=$rc18live owner=$owner18 held=$held18 err=$(cat "$tmp/err18live"))"
+fi
+if [ "$rc18" -eq 0 ] && [ "$(grep -c "reaping stale lock: run holder pid $run_pid is dead" "$tmp/err18")" -eq 1 ] \
+  && [ ! -d "$state_dir/lock" ]; then
+  ok "a dead run holder's lock is reaped without waiting for expires"
+else
+  bad "dead run holder reap (rc=$rc18 err=$(cat "$tmp/err18"))"
+fi
+rm -rf "$state_dir/lock"
+
+# 19. acquire defaults to a 600s lease, names its dispatch, and is not reaped though its process has exited
+before19=$(date +%s)
+tok19=$(env -u LIVE_CHECK_LEASE_SECONDS ORCA_DISPATCH_ID=ctx_acq ORCA_TERMINAL_HANDLE=term_acq "${sut[@]}" acquire 2>/dev/null | sed -n 's/^LIVE_CHECK_TOKEN=//p')
+after19=$(date +%s)
+owner19=$(cat "$state_dir/lock/owner" 2>/dev/null || true)
+expires19=$(cat "$state_dir/lock/expires" 2>/dev/null || echo 0)
+set +e
+"${sut[@]}" --wait-seconds 1 -- true 2>"$tmp/err19"
+rc19=$?
+set -e
+if [[ "$owner19" == "mode=acquire"$'\n'"pid="*$'\n'"dispatch=ctx_acq"$'\n'"terminal=term_acq" ]] \
+  && [ "$expires19" -ge $((before19 + 600)) ] && [ "$expires19" -le $((after19 + 600)) ] \
+  && [ "$rc19" -eq 75 ] && [ -d "$state_dir/lock" ]; then
+  ok "acquire records its dispatch and holds an unexpired 600s lease after its process exits"
+else
+  bad "acquire owner or lease (rc=$rc19 owner=$owner19 expires=$expires19 err=$(cat "$tmp/err19"))"
+fi
+"${sut[@]}" --token "$tok19" release || true
+env -u ORCA_DISPATCH_ID -u ORCA_TERMINAL_HANDLE "${sut[@]}" acquire >"$tmp/acq19" 2>/dev/null
+if [ -f "$state_dir/lock/owner" ] && ! grep -Eq '^(dispatch|terminal)=' "$state_dir/lock/owner"; then
+  ok "no dispatch or terminal line is written when Orca sets neither"
+else
+  bad "dispatch or terminal line without the Orca variables"
+fi
+"${sut[@]}" --token "$(sed -n 's/^LIVE_CHECK_TOKEN=//p' "$tmp/acq19")" release || true
+
+# 20. The dispatch and terminal reach the remote host, where the lock is written
+ssh_out20=$(ORCA_DISPATCH_ID=ctx_remote ORCA_TERMINAL_HANDLE=term_remote PATH="$tmp/bin:$PATH" bash "$SUT" --host "remote-box" --repo "example-org/sample-web" acquire)
+if [[ "$ssh_out20" == *"SSH_CMD=ORCA_DISPATCH_ID=ctx_remote ORCA_TERMINAL_HANDLE=term_remote \$HOME/dotfiles/script/live-check-server.sh --host local"* ]]; then
+  ok "forwards the dispatch ID and terminal to the remote live-check host"
+else
+  bad "remote dispatch forwarding (out=$ssh_out20)"
+fi
+
 bash "$SUT" --state-dir "$state_dir" stop >/dev/null 2>&1 || true
 
 echo "$pass passed, $fail failed"

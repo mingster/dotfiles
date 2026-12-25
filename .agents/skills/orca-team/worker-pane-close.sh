@@ -18,6 +18,8 @@
 # terminals are not errors. Release closes at most the agent terminal; after a confirmed release the remaining
 # handles are closed here (never the agent terminal or the caller's own $ORCA_TERMINAL_HANDLE). State: $ORCA_PANE_STATE_DIR (default ~/.cache/orca-worker-panes/<dispatch_id>),
 # one handle per line, retained until verified gone. Failed or lingering closes retry for up to 30 minutes.
+# --release and --stop remove any live-check-server.sh lock on this host whose lock/owner names the dispatch or its terminal
+# ($LIVE_CHECK_STATE_ROOT, default ~/.local/state/live-check), except a run lock whose process is alive.
 # --release and --stop also set the worktree board status to completed unless its branch has an open PR (a merge
 # sets it through ship.sh). A detached HEAD counts as no PR. Best effort: a missing worktree or gh answer leaves the
 # status alone. --environment names the host of a remote worker: its worktree and card are read and set there.
@@ -415,6 +417,40 @@ except Exception: print("")' "$here")
   fi
   return 0
 }
+worker_handles() { # worker-show json on stdin -> the terminal handles Orca made for the worker
+  python3 -c '
+import json,sys
+sys.path.insert(0, sys.argv[1]); import worker_state as ws
+try: r=json.load(sys.stdin)["result"]; w=r.get("worker") or {}
+except Exception: sys.exit(0)
+hs=[ws.terminal(r), w.get("agentTerminalHandle"), (r.get("dispatch") or {}).get("assigneeHandle")]
+hs+=[e.get("id") for e in w.get("effects") or [] if e.get("kind")=="terminal" and e.get("action")=="created"]
+for h in hs:
+  if h: print(h)' "$here"
+}
+release_live_check_locks() { # <dispatch_id> <worker-show json> -> removes the live-check locks on this host that the ended dispatch left behind
+  local d=$1 owner pid term handles busy
+  handles=$(printf '%s' "$2" | worker_handles)
+  for owner in "${LIVE_CHECK_STATE_ROOT:-$HOME/.local/state/live-check}"/*/lock/owner; do
+    [ -f "$owner" ] || continue
+    if ! grep -Fqx "dispatch=$d" "$owner"; then
+      # A lock that names another dispatch is not ours. One with only a terminal is ours unless a live dispatch
+      # (a retry) reuses that terminal; if the live dispatches cannot be read, the lock stays.
+      ! grep -q '^dispatch=' "$owner" || continue
+      term=$(sed -n 's/^terminal=//p' "$owner")
+      [ -n "$term" ] && [ "$term" != "${ORCA_TERMINAL_HANDLE:-}" ] || continue
+      printf '%s\n' "$handles" | grep -Fqx "$term" || continue
+      busy=$(busy_handles "$d") || continue
+      ! printf '%s\n' "$busy" | grep -Fqx "$term" || continue
+    fi
+    # A run lock belongs to a process that releases it on exit: leave it while that process lives.
+    if grep -qx 'mode=run' "$owner"; then
+      pid=$(sed -n 's/^pid=//p' "$owner")
+      ! kill -0 "$pid" 2>/dev/null || continue
+    fi
+    rm -rf "${owner%/owner}" && echo "worker-pane-close: removed live-check lock ${owner%/owner} left by $d" >&2
+  done
+}
 # Every argument is read before any call to Orca, so a mistyped command changes nothing.
 usage_error() { echo "worker-pane-close: $*" >&2; exit 2; }
 mode="" release_env="" ids=()
@@ -447,6 +483,7 @@ if [ -n "$mode" ]; then
     case "$mode:$final" in *:1|--stop:*) ;;
       *) echo "worker-pane-close: refusing --release $d (status=${status:-unknown}); settle it, or use --stop" >&2; exit 1 ;;
     esac
+    release_live_check_locks "$d" "$show"
     release_out=$(close_rpc orchestration worker-release --dispatch "$d" --json) || release_rc=$?
     release_parsed=$(parse_release_strict "$release_out" "${release_rc:-0}" "$d") || {
       echo "worker-pane-close: could not parse worker-release for $d; retaining terminals" >&2

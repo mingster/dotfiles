@@ -1,0 +1,1 @@
+live-check-server: the lock records its holder (mode, pid, dispatch, terminal) in `lock/owner`, also over ssh. A lock left by a dead `run` process is reaped on the next poll with a warning, and `acquire` holds a 600 second lease by default (was 3600). `worker-pane-close.sh --release` and `--stop` remove a live-check lock the ended dispatch left on the same host (#2965).
