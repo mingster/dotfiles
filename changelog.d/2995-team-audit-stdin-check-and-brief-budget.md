@@ -1,0 +1,1 @@
+`script/lib/check-stdin-scripts.py` reports scripts under `bin/` and `script/` that ignore a file argument and wait on stdin, and exits 1 when it finds one (`team-audit.sh` will run it with #2999). The daily audit stops at 480 seconds so the self-regression brief is always written, marked `incomplete (audit time limit reached)` when the audit was cut short (#2995).

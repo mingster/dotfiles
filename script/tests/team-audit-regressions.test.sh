@@ -442,5 +442,144 @@ PY
 if [ "$sync_check" = "OK" ]; then pass=$((pass+1)); echo "ok   sync issue is ready-for-agent, only the non-sync one goes to the owner"; else fail=$((fail+1)); echo "FAIL sync labels: $sync_check"; fi
 sync_run
 assert_match "an open sync issue is still deduplicated" "$out" "$code" 0 'AUTO-FILE DEDUP sync:proj: already open as #'
+
+# R11. #2995: a script that reads all of stdin and ignores its file argument is a finding, a safe one is not
+setup
+mkdir -p "$P/bin/tests" "$P/script"
+put() { cat > "$P/$1"; }
+# Flagged: bad-*
+put bin/bad-ts.ts <<'EOS'
+// Usage: bun bin/bad-ts.ts < body   (process.argv[2] is not read)
+const body = await Bun.stdin.text();
+if (!body) process.exit(1);
+EOS
+put bin/bad-fd.mjs <<'EOS'
+import fs from "node:fs";
+const conf = fs.readFileSync("conf.json", "utf8");
+const strict = process.argv.includes("--strict");
+console.log(conf, strict, fs.readFileSync(0, "utf8"));
+EOS
+put bin/bad-tty.ts <<'EOS'
+if (process.stdin.isTTY) console.log("waiting for input");
+console.log(await Bun.stdin.text());
+EOS
+put script/bad-py.py <<'EOS'
+import argparse, sys
+parser = argparse.ArgumentParser()
+parser.add_argument("cmd", choices=["a", "b"])
+parser.add_argument("--conf")
+args = parser.parse_args()
+print(open(args.conf).read(), sys.stdin.read())
+EOS
+put script/bad-json.py <<'EOS'
+import json, sys
+print(json.load(sys.stdin))
+EOS
+put script/bad-dev.py <<'EOS'
+print(open("/dev/stdin").read())
+EOS
+put script/bad-sh.sh <<'EOS'
+#!/usr/bin/env bash
+name=$1
+body="$(cat)"
+echo "$name $body"
+EOS
+put bin/bad-plain <<'EOS'
+#!/usr/bin/env bash
+cat > "$TMPDIR/copy"
+EOS
+# Safe: ok-*
+put bin/ok-argv.ts <<'EOS'
+const file = process.argv[2];
+const body = file ? await Bun.file(file).text() : await Bun.stdin.text();
+EOS
+put bin/ok-tty.ts <<'EOS'
+if (process.stdin.isTTY) {
+  console.error("Usage: bun bin/ok-tty.ts < body");
+  process.exit(2);
+}
+console.log(await Bun.stdin.text());
+EOS
+put script/ok-argv.py <<'EOS'
+import argparse, sys
+parser = argparse.ArgumentParser()
+parser.add_argument("file", nargs="?")
+args = parser.parse_args()
+print(open(args.file).read() if args.file else sys.stdin.read())
+EOS
+put script/ok-tty.py <<'EOS'
+import sys
+if sys.stdin.isatty():
+    sys.exit("usage: ok-tty.py < body")
+print(sys.stdin.read())
+EOS
+put script/ok-argv.sh <<'EOS'
+file=${1:-}
+if [ -n "$file" ]; then body=$(cat "$file"); else body=$(cat); fi
+EOS
+put script/ok-tty.sh <<'EOS'
+[ ! -t 0 ] || { echo "usage: ok-tty.sh < body" >&2; exit 2; }
+body=$(cat)
+EOS
+put script/ok-fed.sh <<'EOS'
+# body=$(cat) in a comment
+cat > "$TMPDIR/a" <<'INNER'
+body=$(cat)
+INNER
+cat >&2 <<<"$1"
+echo "$1" | cat
+echo "$1" |
+  cat > "$TMPDIR/b"
+echo '{}' | python3 -c 'import json, sys; print(json.load(sys.stdin))'
+EOS
+put bin/tests/ok-skipped.ts <<'EOS'
+console.log(await Bun.stdin.text());
+EOS
+put script/ok-listed.py <<'EOS'
+import sys
+print(sys.stdin.read())
+EOS
+put script/stdin-filters.list <<'EOS'
+# path, then the reason
+script/ok-listed.py a git hook feeds it
+script/bad-json.py
+EOS
+scan_p() { out=$(python3 "$here/lib/check-stdin-scripts.py" "$@" 2>&1 </dev/null); code=$?; }
+scan_p "$P"
+flagged=$(sed -nE 's/^F.([^ ]+) in .*/\1/p' <<<"$out" | LC_ALL=C sort | tr '\n' ' ')
+want="bin/bad-fd.mjs bin/bad-plain bin/bad-ts.ts bin/bad-tty.ts script/bad-dev.py script/bad-json.py script/bad-py.py script/bad-sh.sh "
+if [ "$code" = 1 ] && [ "$flagged" = "$want" ]; then
+  pass=$((pass+1)); echo "ok   only scripts that ignore a file argument and wait on stdin are flagged (exit 1)"
+else
+  fail=$((fail+1)); echo "FAIL check-stdin-scripts (exit $code) got: $flagged"; echo "     want: $want"
+fi
+rm "$P"/bin/bad-* "$P"/script/bad-*
+scan_p "$P" "$here/.."
+if [ "$code" = 0 ] && [ -z "$out" ]; then
+  pass=$((pass+1)); echo "ok   safe scripts and this repo's own scripts pass (exit 0, no output)"
+else
+  fail=$((fail+1)); echo "FAIL safe scripts (exit $code): $out"
+fi
+scan_p
+assert_match "no repo root is a usage error" "$out" "$code" 2 '^Usage: '
+Q="$tmp/next-repo"; mkdir -p "$Q/bin"; printf 'console.log(await Bun.stdin.text());\n' > "$Q/bin/bad-next.ts"
+scan_p "$tmp/no-such-repo"
+assert_match "a missing repo path fails instead of passing silently" "$out" "$code" 2 '^W.*/no-such-repo was not checked \(FileNotFoundError\)$'
+scan_p "$tmp/no-such-repo" "$Q"
+assert_match "the repo after a missing one is still checked" "$out" "$code" 2 '^F.bin/bad-next.ts in '
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir -p "$tmp/locked/bin"; chmod 000 "$tmp/locked/bin"
+  scan_p "$tmp/locked"
+  chmod 700 "$tmp/locked/bin"
+  assert_match "an unreadable repo folder fails" "$out" "$code" 2 '^W.*/locked was not checked \(PermissionError\)$'
+fi
+printf 'def broken(:\n' > "$P/script/ok-argv.py"
+scan_p "$P"
+assert_match "a script that cannot be parsed is a warning" "$out" "$code" 0 '^W.script/ok-argv.py in .* was not checked \(SyntaxError\)$'
+printf '\377\n' > "$P/script/stdin-filters.list"
+scan_p "$P" "$Q"
+assert_match "an unreadable allowlist is a warning" "$out" "$code" 1 '^W.script/stdin-filters.list in .* was not read'
+assert_match "the repo after an unreadable allowlist is still checked" "$out" "$code" 1 '^F.bin/bad-next.ts in '
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
