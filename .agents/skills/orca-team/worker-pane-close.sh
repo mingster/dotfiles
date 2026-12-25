@@ -3,6 +3,10 @@
 # Usage: worker-pane-close.sh <dispatch_id> [...]   close those workers' panes and leftover terminals
 #        worker-pane-close.sh --release [--environment <env>] <dispatch_id> [...]   worker-release, mark released, then close
 #        worker-pane-close.sh --stop [--environment <env>] <dispatch_id> [...]      worker-stop, then as --release
+#        worker-pane-close.sh --sweep-settled <run_id>   on this host and every paired host: --release each finished worker of
+#          that Run still holding a terminal, then `orca repo hide` each muggle folder project nobody is in (#3004). What is
+#          safe comes from `script/elon-tick.py --sweep-plan`, so the sweep and the tick agree. Held: a worker whose branch
+#          has an open PR. Exits 1 when a host, a PR lookup, a release or a hide failed; the rest is still done.
 #        Flags may come in any order, before or after the ids. An unknown flag exits 2 and changes nothing.
 #        worker-pane-close.sh                       sweep recorded panes and discover ended workers in the caller's Run
 # The sweep closes a settled dispatch only once its linked worktree is gone: a dispatch settles at its first
@@ -100,8 +104,9 @@ if not path:
   if option.startswith("path:"): path=option[len("path:"):]
 sys.exit(0 if path and not os.path.exists(path) else 1)'
 }
-complete_if_no_pr() { # <worker-show json> [environment] -> card completed unless the worker's branch has an open PR (ship.sh completes it on merge)
+worker_prs() { # <worker-show json> [environment] -> "<n>\t<worktree path>": open PRs of the worker's branch (0 when detached), "gone" without a linked worktree, "unknown" when a lookup failed
   local env=${2:-} path branch="" repo="" listed row count
+  local IFS=$' \t\n' # bash 3.2 runs a caller's `IFS=x read <<<"$(worker_prs)"` with that IFS in here
   path=$(SHOW="$1" python3 -c '
 import os,json
 try: r=json.loads(os.environ["SHOW"])["result"]; w=r.get("worker") or {}
@@ -111,34 +116,41 @@ for e in w.get("effects") or []:
   if e.get("kind")=="worktree": path=(e.get("id") or "").split("::",1)[-1]
 if not path: path=(w.get("worktreeId") or "").split("::",1)[-1]
 if not path and isinstance(r.get("workspace"),str): path=r["workspace"].split("::",1)[-1]
-print(path)') || return 0
-  [ -n "$path" ] || return 0
+print(path)') || path=""
+  [ -n "$path" ] || { echo gone; return; }
   if [ -n "$env" ]; then
-    listed=$(close_rpc worktree list --environment "$env" --json 2>/dev/null) || return 0
+    listed=$(close_rpc worktree list --environment "$env" --json 2>/dev/null) || { echo unknown; return; }
     # "<owner/repo> <branch>" of the linked (never the main) worktree; a detached HEAD has no branch.
     row=$(printf '%s' "$listed" | python3 -c '
 import sys,json
-for t in json.load(sys.stdin)["result"]["worktrees"]:
+r=json.load(sys.stdin)["result"]
+if r.get("truncated"): sys.exit(1)
+for t in r["worktrees"]:
   if t.get("path")==sys.argv[1] and not t.get("isMainWorktree"):
     p=t.get("projectId") or ""
     if p.startswith("github:"): print(p[7:], (t.get("branch") or "").replace("refs/heads/","",1))
-    break' "$path" 2>/dev/null) || return 0
-    [ -n "$row" ] || return 0
+    break' "$path" 2>/dev/null) || { echo unknown; return; }
+    [ -n "$row" ] || { echo gone; return; }
     read -r repo branch <<<"$row"
   else
-    [ -f "$path/.git" ] || return 0
+    [ -f "$path/.git" ] || { echo gone; return; }
     # A detached HEAD (a verifier on a PR head) has no branch and no PR of its own: it is done with the release.
     branch=$(git -C "$path" symbolic-ref --short -q HEAD) || branch=""
   fi
   if [ -n "$branch" ]; then
     if [ -n "$repo" ]; then
-      count=$(gh pr list --repo "$repo" --head "$branch" --state open --json number --jq length 2>/dev/null) || return 0
+      count=$(gh pr list --repo "$repo" --head "$branch" --state open --json number --jq length 2>/dev/null) || count=unknown
     else
-      count=$(cd "$path" && gh pr list --head "$branch" --state open --json number --jq length 2>/dev/null) || return 0
+      count=$(cd "$path" && gh pr list --head "$branch" --state open --json number --jq length 2>/dev/null) || count=unknown
     fi
-    [ "$count" = 0 ] || return 0
   fi
-  board_status_set "path:$path" completed "$env"
+  printf '%s\t%s\n' "${count:-0}" "$path"
+}
+complete_if_no_pr() { # <worker-show json> [environment] -> card completed unless the worker's branch has an open PR (ship.sh completes it on merge)
+  local prs path
+  IFS=$'\t' read -r prs path <<<"$(worker_prs "$1" "${2:-}")"
+  [ "$prs" = 0 ] || return 0
+  board_status_set "path:$path" completed "${2:-}"
 }
 run_coordinators() { # -> every Run's coordinator handle (the caller, leads, other Runs); rc 1 if the Run list cannot be read
   local cursor="" args runs page next
@@ -451,9 +463,40 @@ release_live_check_locks() { # <dispatch_id> <worker-show json> -> removes the l
     rm -rf "${owner%/owner}" && echo "worker-pane-close: removed live-check lock ${owner%/owner} left by $d" >&2
   done
 }
+sweep_settled() { # <run_id> -> releases, then hides, what the plan names; rc 1 when any part failed
+  local run=$1 step plan kind host id path show prs rc=0 env
+  for step in release hide; do # the plan is read again before hiding: a release may have emptied a folder
+    plan=$(python3 "$(cd "$here" && pwd -P)/../../../script/elon-tick.py" --run "$run" --sweep-plan) \
+      || { echo "worker-pane-close: no cleanup plan for $run; stopped before $step" >&2; return 1; }
+    while IFS=$'\t' read -r kind host id path <&3; do
+      env=(); [ "$host" = coordinator ] || env=(--environment "$host")
+      case "$kind" in
+        unread) echo "worker-pane-close: $host not swept: $id" >&2; rc=1; continue ;;
+        "$step") ;;
+        *) continue ;;
+      esac
+      if [ "$step" = hide ]; then
+        if close_rpc repo hide --repo "$id" ${env[@]+"${env[@]}"} --json >/dev/null; then echo "hid $path on $host"
+        else echo "worker-pane-close: could not hide $path on $host" >&2; rc=1; fi
+        continue
+      fi
+      show=$(close_rpc orchestration worker-show --dispatch "$id" --json) || show=""
+      prs=unknown; [ -z "$show" ] || IFS=$'\t' read -r prs _ <<<"$(worker_prs "$show" "${env[1]:-}")"
+      case "$prs" in
+        0|gone) ;;
+        unknown) echo "worker-pane-close: kept $id on $host: cannot tell whether its branch has an open PR" >&2; rc=1; continue ;;
+        *) echo "worker-pane-close: kept $id on $host: its branch has an open PR; use --release once the PR has a live owner" >&2; continue ;;
+      esac
+      # One process per dispatch: a failed release stops only its own.
+      if "$here/worker-pane-close.sh" --release ${env[@]+"${env[@]}"} "$id" 3<&-; then echo "release done for $id on $host"
+      else rc=1; fi
+    done 3<<<"$plan"
+  done
+  return "$rc"
+}
 # Every argument is read before any call to Orca, so a mistyped command changes nothing.
 usage_error() { echo "worker-pane-close: $*" >&2; exit 2; }
-mode="" release_env="" ids=()
+mode="" release_env="" sweep_run="" ids=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --release|--stop)
@@ -462,11 +505,18 @@ while [ $# -gt 0 ]; do
     --environment)
       case "${2:-}" in ''|-*) usage_error "--environment needs a value" ;; esac
       release_env=$2; shift ;;
+    --sweep-settled)
+      case "${2:-}" in ''|-*) usage_error "--sweep-settled needs a Run id" ;; esac
+      sweep_run=$2; shift ;;
     -*) usage_error "unknown flag $1" ;;
     *) ids+=("$1") ;;
   esac
   shift
 done
+if [ -n "$sweep_run" ]; then
+  [ -z "$mode$release_env" ] && [ "${#ids[@]}" -eq 0 ] || usage_error "--sweep-settled takes only a Run id"
+  sweep_settled "$sweep_run"; exit
+fi
 [ -z "$release_env" ] || [ -n "$mode" ] || usage_error "--environment needs --release or --stop"
 set -- ${ids[@]+"${ids[@]}"}
 if [ -n "$mode" ]; then

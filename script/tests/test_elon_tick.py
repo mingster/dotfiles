@@ -1,0 +1,195 @@
+"""elon-tick.py cleanup check (#3004): which finished workers and muggle folders it names, and which it never does.
+The rest of the tick is tested in elon-tick.test.sh."""
+import contextlib
+import importlib.util
+import io
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location('elon_tick', Path(__file__).resolve().parent.parent / 'elon-tick.py')
+tick = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tick)
+
+RELEASE = 'bash ~/.claude/skills/orca-team/worker-pane-close.sh --release '
+
+
+class FakeOrca:
+    """Answers the reads the cleanup check makes. Any other verb fails the test, so a write cannot slip in."""
+
+    def __init__(self):
+        self.envs, self.runs = [], {'run_t': 'term_coord'}
+        self.rows, self.repos, self.spaces, self.terminals = {}, {}, {}, {}
+        self.down, self.truncated = set(), set()
+
+    def worker(self, did, state='succeeded', terminal_state='retained', host='coordinator', run='run_t', **over):
+        row = {'dispatchId': did, 'taskId': 't_' + did, 'state': state, 'outcome': state, 'liveness': 'exited',
+               'terminal': 'term_' + did, 'terminalState': terminal_state, 'workspace': 'repo::/w/' + did}
+        extra = {'reason': 'user_requested', 'owned': 'owned', 'activity': 'unknown'}
+        extra.update({k: over.pop(k) for k in list(over) if k in extra})
+        row.update(over)
+        self.rows.setdefault((run, host), []).append((row, extra))
+        self.runs.setdefault(run, 'term_coord_' + run)
+
+    def folder(self, rid, path, host='coordinator', kind='folder', space=(), **over):
+        self.repos.setdefault(host, []).append(dict({'id': rid, 'path': path, 'kind': kind}, **over))
+        if space is not None:
+            row = {'repoId': rid, 'path': path, 'status': 'inactive', 'liveTerminalCount': 0,
+                   'unverifiableTerminalCount': 0, 'hasAttachedPty': False}
+            self.spaces.setdefault(host, []).append(dict(row, **dict(space)))
+
+    def __call__(self, *args):
+        flag = {a: args[i + 1] for i, a in enumerate(args[:-1]) if a.startswith('--')}
+        host = flag.get('--on') or flag.get('--environment') or 'coordinator'
+        verb = ' '.join(args[:2])
+        if (verb, host) in self.down:
+            raise tick.Unreadable('orca %s: down' % verb)
+        if verb == 'environment list':
+            return {'environments': [{'name': e} for e in self.envs]}
+        if verb == 'orchestration run-list':
+            return {'runs': [{'id': r, 'coordinator_handle': c} for r, c in self.runs.items()]}
+        if verb == 'orchestration worker-list':
+            rows = self.rows.get((flag['--run'], host), [])
+            rows = [(r, x) for r, x in rows if flag.get('--terminal-state') in (None, r['terminalState'])]
+            if '--full' not in args:
+                return {'workers': [r for r, _ in rows]}
+            return {'workers': [{
+                'dispatchId': r['dispatchId'], 'workerState': r['state'], 'dispatchStatus': r['state'],
+                'resource': {'ownershipState': x['owned'], 'retainedReason': x['reason'], 'terminalHandle': r['terminal']},
+                'projection': {'stage': {'activity': x['activity']}}} for r, x in rows]}
+        if verb == 'repo list':
+            return {'repos': self.repos.get(host, [])}
+        if verb == 'worktree ps':
+            return {'worktrees': self.spaces.get(host, []), 'truncated': host in self.truncated}
+        if verb == 'terminal list':
+            return {'terminals': [{'handle': h} for h in self.terminals.get(host, [])], 'truncated': False}
+        raise AssertionError('elon-tick called orca ' + ' '.join(args))
+
+
+class CleanupCheck(unittest.TestCase):
+    def setUp(self):
+        self.orca = FakeOrca()
+        for p in (patch.object(tick, 'orca', self.orca),
+                  patch.dict('os.environ', {'ORCA_TERMINAL_HANDLE': 'term_me'})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def lines(self, prs=(), tasks=None):
+        try:
+            rows = tick.workers('run_t')
+            plan = tick.cleanup_plan('run_t', rows)
+        except tick.Unreadable as e:
+            rows, plan = [], e
+        return tick.check_cleanup({'cleanup': plan, 'workers': rows, 'tasks': tasks or {},
+                                   'repos': {'o/proj': {'prs': prs, 'issues': []}}})
+
+    def test_every_settled_state_on_the_coordinator_gets_a_release_line(self):
+        for state in ('succeeded', 'failed', 'cancelled', 'completed'):
+            self.orca.worker('ctx_' + state, state)
+        out = self.lines()
+        self.assertEqual(len(out), 4)
+        for state in ('succeeded', 'failed', 'cancelled', 'completed'):
+            self.assertTrue(any(line.endswith(RELEASE + 'ctx_' + state) for line in out), out)
+
+    def test_paired_host_lines_name_the_host(self):
+        self.orca.envs = ['blue']
+        self.orca.worker('ctx_far', host='blue')
+        self.orca.folder('f1', '/tmp/muggle-1', host='blue')
+        out = self.lines()
+        self.assertEqual(len(out), 2)
+        self.assertTrue(out[0].endswith(RELEASE + 'ctx_far --environment blue'), out)
+        self.assertTrue(out[1].endswith('orca repo hide --repo f1 --environment blue'), out)
+
+    def test_unsettled_or_released_workers_are_never_named(self):
+        for state in ('ready', 'running', 'starting', 'working', 'stop_unknown'):
+            self.orca.worker('ctx_' + state, state)
+        self.orca.worker('ctx_active', terminal_state='active')
+        self.orca.worker('ctx_reclaimable', terminal_state='reclaimable')
+        self.assertEqual(self.lines(), [])
+
+    def test_a_terminal_someone_else_uses_is_never_named(self):
+        self.orca.worker('ctx_reused', terminal='term_shared')
+        self.orca.worker('ctx_live', 'ready', 'active', run='run_other', terminal='term_shared')
+        self.orca.worker('ctx_caller', terminal='term_me')
+        self.orca.worker('ctx_coord', terminal='term_coord_run_other')
+        self.assertEqual(self.lines(), [])
+
+    def test_a_worker_back_at_work_or_not_owned_is_never_named(self):
+        self.orca.worker('ctx_fixing', activity='working')
+        self.orca.worker('ctx_external', owned='external')
+        self.assertEqual(self.lines(), [])
+
+    def test_a_kept_open_desk_is_held_only_while_its_terminal_is_open(self):
+        self.orca.worker('ctx_desk')
+        self.orca.worker('ctx_gone')
+        self.orca.terminals['coordinator'] = ['term_ctx_desk']
+        out = self.lines()
+        self.assertEqual(len(out), 1)
+        self.assertIn('ctx_gone', out[0])
+
+    def test_a_worker_that_owns_an_open_pr_is_left_to_m2(self):
+        self.orca.worker('ctx_owner', workspace='repo::/w/workspaces/proj/issue-40')
+        tasks = {'t_ctx_owner': {'id': 't_ctx_owner', 'task_title': '#40|fullstack-dev', 'spec': 'Refs o/proj#40'}}
+        pr = {'number': 50, 'title': 'fix 40', 'body': 'Closes #40', 'headRefName': 'mingster/issue-40'}
+        self.assertEqual(self.lines([pr], tasks), [])
+        self.assertEqual(len(self.lines([], tasks)), 1)
+        self.assertEqual(self.lines(tick.Unreadable('gh down'), tasks), [])
+
+    def test_only_inactive_shown_muggle_folders_get_a_hide_line(self):
+        self.orca.folder('done', '/tmp/muggle-done')
+        self.orca.folder('hidden', '/tmp/muggle-hidden', hiddenAt=1)
+        self.orca.folder('active', '/tmp/muggle-active', space={'status': 'active'})
+        self.orca.folder('working', '/tmp/muggle-working', space={'status': 'working'})
+        self.orca.folder('shell', '/tmp/muggle-shell', space={'liveTerminalCount': 1})
+        self.orca.folder('unproven', '/tmp/muggle-unproven', space={'unverifiableTerminalCount': 1})
+        self.orca.folder('unlisted', '/tmp/muggle-unlisted', space=None)
+        self.orca.folder('home', '/Users/someone')
+        self.orca.folder('git', '/src/muggle-app', kind='git')
+        out = self.lines()
+        self.assertEqual(len(out), 1)
+        self.assertTrue(out[0].endswith('orca repo hide --repo done'), out)
+
+    def test_a_folder_a_live_worker_was_started_in_is_never_hidden(self):
+        self.orca.folder('f1', '/tmp/muggle-1')
+        self.orca.worker('ctx_live', 'starting', 'active', workspace='f1::/tmp/muggle-1')
+        self.assertEqual(self.lines(), [])
+
+    def test_a_cut_off_workspace_list_hides_nothing_and_says_so(self):
+        self.orca.folder('f1', '/tmp/muggle-1')
+        self.orca.truncated.add('coordinator')
+        out = self.lines()
+        self.assertEqual(len(out), 1)
+        self.assertIn('NOT CHECKED', out[0])
+
+    def test_an_unreadable_paired_host_is_reported_and_the_rest_still_checked(self):
+        self.orca.envs = ['blue']
+        self.orca.down.add(('orchestration worker-list', 'blue'))
+        self.orca.worker('ctx_here')
+        out = self.lines()
+        self.assertEqual(len(out), 2)
+        self.assertIn('NOT CHECKED: host blue', out[0])
+        self.assertIn('ctx_here', out[1])
+
+    def test_an_unreadable_run_list_names_no_worker(self):
+        self.orca.worker('ctx_here')
+        self.orca.down.add(('orchestration run-list', 'coordinator'))
+        out = self.lines()
+        self.assertEqual(len(out), 1)
+        self.assertIn('NOT CHECKED', out[0])
+
+    def test_sweep_plan_prints_tab_separated_rows(self):
+        self.orca.worker('ctx_done')
+        self.orca.folder('f1', '/tmp/muggle-1')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(tick.main(['--run', 'run_t', '--sweep-plan']), 0)
+        self.assertEqual(out.getvalue(), 'release\tcoordinator\tctx_done\nhide\tcoordinator\tf1\t/tmp/muggle-1\n')
+
+    def test_sweep_plan_fails_when_the_coordinator_cannot_be_read(self):
+        self.orca.down.add(('orchestration worker-list', 'coordinator'))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(tick.main(['--run', 'run_t', '--sweep-plan']), 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

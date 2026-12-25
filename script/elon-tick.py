@@ -8,6 +8,9 @@ Config is the private fleet-watch config (FLEET_WATCH_CONFIG, default ~/.claude/
 repos from pr_watch.repos, checkouts from repo_roots, target_workers from work_order (fleet-watch.py default 18). State defaults to
 FLEET_WATCH_STATE, else ~/.local/state/agent-team/fleet-watch.state.json (as install-fleet-automations.sh). GitHub: one `gh pr list` and one `gh issue list` per
 repo, plus one `gh pr view` per PR with no live owner. A check whose input cannot be read prints a NOT CHECKED action, never OK.
+
+`--run <run_id> --sweep-plan` prints only what `worker-pane-close.sh --sweep-settled` acts on (#3004), one tab separated line each:
+release <host> <dispatch> | hide <host> <repo id> <path> | unread <host> <why>. It reads no config and no GitHub.
 """
 import argparse
 import importlib.util
@@ -33,6 +36,9 @@ BLOCKED_HEADING_RE = re.compile(r'^#{1,6}\s*blocked by\b:?(.*)$', re.I)
 HEADING_RE = re.compile(r'^#{1,6}\s')
 WAITING_RE = re.compile(r'^\s*waiting on:\s*(.+?)(?:\s+since\s+(\d{4}-\d{2}-\d{2}))?\s*$', re.I | re.M)
 RECEIPT_RE = re.compile(r'^(Review|Verdict): (PASS\+NOTES|PASS|FAIL) head=([0-9a-f]{40})\b')
+SETTLED = {'succeeded', 'failed', 'cancelled', 'completed'}  # the only states a retained worker is swept in (#3004)
+BUSY_ACTIVITY = {'working', 'waiting', 'blocked'}
+WORKSPACE_LIMIT = 1000
 QA_ROLE_RE = re.compile(r'^\s*(?:Worker role|Role):\s*qa-sdet\b', re.I | re.M)
 
 
@@ -95,6 +101,7 @@ def gather(args, config):
         snap['repos'][repo] = entry
     attempt('tasks', lambda: tasks(args.run))
     attempt('workers', lambda: workers(args.run))
+    attempt('cleanup', lambda: cleanup_plan(args.run, snap['workers']))
     attempt('state', lambda: read_json(args.state))
     snap['fleet_watch'] = fleet_watch_status()
     snap['waiter'] = waiter_alive(args.run)
@@ -149,18 +156,140 @@ def workers(run):
     return rows
 
 
-def list_pages(cmd):
-    """Every worker row of a worker-list, following nextCursor."""
+def list_pages(cmd, key='workers', row_id='dispatchId'):
+    """Every row of a paged list (worker-list unless told otherwise), following nextCursor."""
     rows, cursor, seen = [], None, set()
     while True:
         result = orca(*(cmd + (['--cursor', cursor] if cursor else [])))
-        rows += [w for w in result.get('workers') or [] if isinstance(w, dict) and w.get('dispatchId')]
+        rows += [w for w in result.get(key) or [] if isinstance(w, dict) and w.get(row_id)]
         cursor = result.get('nextCursor')
         if not cursor:
             return rows
         if cursor in seen:
-            raise Unreadable('worker-list cursor repeated')
+            raise Unreadable('%s cursor repeated' % cmd[1])
         seen.add(cursor)
+
+
+def cleanup_plan(run, rows):
+    """What is safe to clean up (#3004), for check_cleanup and `worker-pane-close.sh --sweep-settled`: rows of
+    ('release', host, dispatch), ('hide', host, repo id, path) and ('unread', host, why). `rows` is workers(run)."""
+    if isinstance(rows, Unreadable):
+        raise rows
+    plan = [('unread', w['_unreadable_host'], 'worker list unreadable') for w in rows if '_unreadable_host' in w]
+    down = {host for _, host, _ in plan}
+    hosts = ['coordinator'] + [e['name'] for e in orca('environment', 'list').get('environments') or [] if e.get('name')]
+    folders = {}
+    for host in hosts:
+        if host in down:
+            continue
+        try:
+            folders[host] = shown_muggle_folders(host)
+        except Unreadable as e:
+            plan.append(('unread', host, 'muggle folders: %s' % e))
+    settled = [w for w in rows if '_unreadable_host' not in w and is_settled_retained(w)]
+    if not settled and not any(folders.values()):
+        return plan
+    used = in_use([w for w in rows if '_unreadable_host' not in w])
+    for host in hosts:
+        found = [w for w in settled if w['_host'] == host]
+        try:
+            plan += [('release', host, w['dispatchId']) for w in releasable(run, host, found, used)]
+        except Unreadable as e:
+            plan.append(('unread', host, 'finished workers: %s' % e))
+        try:
+            plan += [('hide', host, r['id'], r['path']) for r in inactive_folders(host, folders.get(host), used)]
+        except Unreadable as e:
+            plan.append(('unread', host, 'muggle folders: %s' % e))
+    return plan
+
+
+def on_host(host, flag='--environment'):
+    return [] if host == 'coordinator' else [flag, host]
+
+
+def row_states(w):
+    return {w[k] for k in ('state', 'workerState', 'dispatchStatus') if w.get(k)}
+
+
+def is_settled_retained(w):
+    """Every state the row carries is settled, so a stop_unknown worker or a live one never counts."""
+    return w.get('terminalState') == 'retained' and bool(row_states(w)) and row_states(w) <= SETTLED
+
+
+def in_use(rows):
+    """Terminals and workspaces that belong to someone still at work, in any Run: every unsettled dispatch, every Run's
+    coordinator and the caller. A Run that cannot be read raises, because its live workers are then unknown."""
+    used = {os.environ.get('ORCA_TERMINAL_HANDLE')}
+    runs = list_pages(['orchestration', 'run-list', '--full'], 'runs', 'id')
+    used |= {r.get('coordinator_handle') for r in runs}
+    for r in runs:
+        rows = rows + list_pages(['orchestration', 'worker-list', '--run', r['id'], '--limit', '100'])
+    for w in rows:
+        if not row_states(w) or row_states(w) - SETTLED - {'released', 'stopped'}:
+            held = w.get('resource') or {}
+            used |= {w.get('terminal'), w.get('agentTerminalHandle'), held.get('terminalHandle'),
+                     w.get('workspace'), held.get('worktreeId')}
+    return used - {None, ''}
+
+
+def releasable(run, host, found, used):
+    """The settled retained workers whose terminal is only theirs. Kept: a terminal someone else uses, one Orca does not
+    own, a worker back at work on a fix, and a Keep open whose terminal is still there (an owner desk, team.md)."""
+    if not found:
+        return []
+    full = {w['dispatchId']: w for w in list_pages(
+        ['orchestration', 'worker-list', '--run', run, '--terminal-state', 'retained', '--limit', '100', '--full']
+        + on_host(host, '--on'))}
+    out, listed = [], None
+    for w in found:
+        row = full.get(w['dispatchId']) or {}
+        held = row.get('resource') or {}
+        stage = (row.get('projection') or {}).get('stage') or {}
+        terminal = w.get('terminal') or held.get('terminalHandle')
+        if (terminal in used or held.get('ownershipState') != 'owned' or not row_states(row) <= SETTLED
+                or stage.get('activity') in BUSY_ACTIVITY or stage.get('backgroundWait')):
+            continue
+        if held.get('retainedReason') == 'user_requested':
+            if listed is None:
+                listed = {t.get('handle') for t in whole_list('terminals', 'terminal', 'list', *on_host(host))}
+            if terminal in listed:
+                continue
+        out.append(w)
+    return out
+
+
+def shown_muggle_folders(host):
+    """Folder projects still in the sidebar whose path names a muggle. Never a git repo."""
+    repos = orca('repo', 'list', *on_host(host)).get('repos')
+    if not isinstance(repos, list):
+        raise Unreadable('repo list: no repos')
+    return [r for r in repos if r.get('id') and r.get('kind') == 'folder' and not r.get('hiddenAt')
+            and 'muggle' in (r.get('path') or '')]
+
+
+def inactive_folders(host, folders, used):
+    """The folders with nobody in them. One that `worktree ps` does not list is not proven empty, so it stays."""
+    if not folders:
+        return []
+    spaces = whole_list('worktrees', 'worktree', 'ps', '--limit', str(WORKSPACE_LIMIT), *on_host(host))
+    busy = {ws.split('::', 1)[0] for ws in used if '::' in ws}
+    out = []
+    for r in folders:
+        mine = [s for s in spaces if s.get('repoId') == r['id']]
+        if mine and r['id'] not in busy and all(
+                s.get('status') == 'inactive' and not s.get('liveTerminalCount') and not s.get('unverifiableTerminalCount')
+                and not s.get('hasAttachedPty')
+                for s in mine):
+            out.append(r)
+    return out
+
+
+def whole_list(key, *cmd):
+    """The rows of a list that Orca says is complete. A cut off list hides a live terminal, so it raises."""
+    result = orca(*cmd)
+    if not isinstance(result.get(key), list) or result.get('truncated') is not False:
+        raise Unreadable('orca %s: list may be cut off' % ' '.join(cmd[:2]))
+    return result[key]
 
 
 def fleet_watch_status():
@@ -917,7 +1046,32 @@ def check_heavy(snap):
     return out
 
 
-CHECKS = (check_fleet_watch, check_m6, check_watch, check_asks, check_m1, check_m2, check_m7, check_m5,
+PANE_CLOSE = 'bash ~/.claude/skills/orca-team/worker-pane-close.sh'
+
+
+def check_cleanup(snap):
+    """Finished workers still holding a terminal, and muggle folders nobody is in, on every host (#3004).
+    A worker M2 says to keep gets no release line, and none is printed while M2 cannot be checked."""
+    if isinstance(snap['cleanup'], Unreadable):
+        return not_checked('cleanup', snap['cleanup'])
+    m2 = check_m2(snap)
+    keep = set(' '.join(m2).split())
+    m2_unread = any('NOT CHECKED' in line for line in m2)
+    out = []
+    for kind, host, *what in snap['cleanup']:
+        env = ''.join(' ' + shlex.quote(a) for a in on_host(host))
+        if kind == 'unread':
+            out += not_checked('cleanup', 'host %s %s' % (host, what[0]))
+        elif kind == 'hide':
+            out.append('[cleanup] muggle folder %s on %s has no worker and is still in the sidebar; hide it: '
+                       'orca repo hide --repo %s%s' % (what[1], host, what[0], env))
+        elif not m2_unread and what[0] not in keep:
+            out.append('[cleanup] finished worker %s on %s still holds its terminal; release it: %s --release %s%s'
+                       % (what[0], host, PANE_CLOSE, what[0], env))
+    return out
+
+
+CHECKS = (check_fleet_watch, check_m6, check_watch, check_asks, check_m1, check_m2, check_cleanup, check_m7, check_m5,
           check_m4, check_m8, check_m3, check_heavy, check_supply, check_backlog_floor, check_queues, check_tracking)
 
 
@@ -927,7 +1081,17 @@ def main(argv):
     p.add_argument('--config', default=os.environ.get('FLEET_WATCH_CONFIG')
                    or str(Path.home() / '.claude/state/fleet-watch-elon.json'))
     p.add_argument('--state', default=os.environ.get('FLEET_WATCH_STATE'))
+    p.add_argument('--sweep-plan', action='store_true', help='print the worker-pane-close.sh --sweep-settled plan only')
     args = p.parse_args(argv)
+    if args.sweep_plan:
+        try:
+            plan = cleanup_plan(args.run, workers(args.run))
+        except Unreadable as e:
+            print('elon-tick: %s' % e, file=sys.stderr)
+            return 1
+        for row in plan:
+            print('\t'.join(' '.join(str(field).split()) for field in row))
+        return 0
     if not args.state:
         args.state = str(Path.home() / '.local/state/agent-team/fleet-watch.state.json')
     try:

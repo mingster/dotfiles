@@ -1277,4 +1277,145 @@ check "2965: an unreadable Run list keeps a lock matched only by terminal" "$(lc
 check "2965: --release removes a lock that names only the worker's terminal" "$(! lc_held byterm; echo $?)"
 check "2965: locks of another terminal, another dispatch or the caller are kept" "$(lc_held otherterm && lc_held otherdispatch && lc_held caller; echo $?)"
 
+# #3004: --sweep-settled releases the finished workers of a Run and hides empty muggle folders, on this host and paired hosts.
+# This fake keeps its state in $SW/orca.json, applies releases and hides to it, and logs every write in $SW/writes.log.
+cat > "$tmp/orca-sweep" <<'FAKE'
+#!/usr/bin/env python3
+import json, os, sys
+a = sys.argv[1:]; sw = os.environ["SW"]; path = sw + "/orca.json"; st = json.load(open(path))
+flag = {k: a[i + 1] for i, k in enumerate(a[:-1]) if k.startswith("--")}
+host = flag.get("--on") or flag.get("--environment") or "local"; verb = " ".join(a[:2])
+def reply(result): print(json.dumps({"ok": True, "result": result})); sys.exit(0)
+def wrote():
+    open(sw + "/writes.log", "a").write(" ".join(x for x in a if x != "--json") + "\n")
+    json.dump(st, open(path, "w"))
+if verb + "@" + host in st.get("down", []): sys.exit(1)
+workers = st["workers"]
+if verb == "environment list": reply({"environments": [{"name": h} for h in st["hosts"]]})
+if verb == "orchestration run-list": reply({"runs": [{"id": "run_s", "coordinator_handle": "term_coordinator"}, {"id": "run_o"}]})
+if verb == "orchestration worker-list":
+    out = []
+    for w in workers:
+        if w["run"] != flag["--run"] or w["host"] != host or flag.get("--terminal-state", w["ts"]) != w["ts"]: continue
+        flat = {"dispatchId": w["id"], "state": w["state"], "terminal": w["term"], "terminalState": w["ts"], "workspace": w["ws"]}
+        out.append({"dispatchId": w["id"], "workerState": w["state"], "projection": {},
+                    "resource": {"ownershipState": "owned", "retainedReason": w["why"], "terminalHandle": w["term"]}} if "--full" in a else flat)
+    reply({"workers": out})
+if verb == "orchestration worker-show":
+    w = next(w for w in workers if w["id"] == flag["--dispatch"])
+    reply({"dispatchId": w["id"], "state": w["state"], "terminal": w["term"], "workspace": w["ws"]})
+if verb == "orchestration worker-release":
+    w = next(w for w in workers if w["id"] == flag["--dispatch"])
+    if w["id"] in st.get("unknown", []): wrote(); print(json.dumps({"ok": True, "result": {"dispatchId": w["id"], "state": "release_unknown"}})); sys.exit(1)
+    if host == "local": w["ts"] = "released"; st["terms"] = [t for t in st["terms"] if t["handle"] != w["term"]]
+    wrote(); reply({"dispatchId": w["id"], "state": "released", "processAction": "closed_agent_terminal"})
+if verb == "terminal list": reply({"terminals": st["terms"], "truncated": False, "hostScope": {"hostIds": ["local"], "omittedHostIds": []}})
+if verb == "terminal close": st["terms"] = [t for t in st["terms"] if t["handle"] != flag["--terminal"]]; wrote(); reply({})
+if verb == "repo list": reply({"repos": [r for r in st["repos"] if r["host"] == host]})
+if verb == "repo hide":
+    for r in st["repos"]:
+        if r["id"] == flag["--repo"]: r["hiddenAt"] = 1
+    wrote(); reply({})
+if verb == "worktree ps":
+    reply({"truncated": False, "worktrees": [{"repoId": r["id"], "path": r["path"], "status": r["status"], "liveTerminalCount":
+        sum(t.get("worktreePath") == r["path"] for t in st["terms"])} for r in st["repos"] if r["host"] == host]})
+if verb == "worktree list": reply({"worktrees": st.get("trees", []), "truncated": st.get("cut", False)})
+if verb == "worktree set": wrote(); reply({})
+open(sw + "/writes.log", "a").write("UNEXPECTED " + " ".join(a) + "\n"); sys.exit(9)
+FAKE
+chmod +x "$tmp/orca-sweep"
+export SW="$tmp/sweep"; mkdir -p "$SW/state" "$SW/linked"
+printf 'gitdir: /fixture/worktrees/linked\n' > "$SW/linked/.git"
+printf '#!/bin/sh\necho "$*" >> "$SW/gh.log"\n[ ! -e "$SW/gh.fail" ] || exit 1\ncat "$SW/prs"\n' > "$tmp/bin/gh"; chmod +x "$tmp/bin/gh"
+# Named so the local worktree reads as a branch; every other git call is the real one.
+cat > "$tmp/bin/git" <<GIT
+#!/bin/sh
+[ "\$3" != symbolic-ref ] || { echo feat-s; exit 0; }
+exec $(command -v git) "\$@"
+GIT
+chmod +x "$tmp/bin/git"
+sweep_state() { # python that edits st, on top of the base fixture
+  rm -f "$SW/writes.log" "$SW/gh.fail" "$SW/gh.log"; : > "$SW/writes.log"; echo 0 > "$SW/prs"
+  python3 - "$1" <<'SETUP'
+import json, os, sys
+def worker(id, state="succeeded", ts="retained", host="local", run="run_s", term=None, ws=None, why="user_requested"):
+    st["workers"].append(dict(id=id, state=state, ts=ts, host=host, run=run, term=term or "t_" + id, ws=ws or "repo::/gone/" + id, why=why))
+def folder(id, path, status="inactive", host="local", kind="folder", **k):
+    st["repos"].append(dict(id=id, path=path, status=status, host=host, kind=kind, **k))
+sw = os.environ["SW"]
+st = {"hosts": ["blue"], "workers": [], "repos": [], "terms": [{"handle": "term_coordinator", "worktreePath": "/coord"}]}
+exec(sys.argv[1])
+json.dump(st, open(sw + "/orca.json", "w"))
+SETUP
+}
+sweep() { ORCA_CLI_COMMAND="$tmp/orca-sweep" ORCA_PANE_STATE_DIR="$SW/state" "$here/worker-pane-close.sh" --sweep-settled run_s > "$SW/out" 2>&1; }
+wrote() { grep -qxF -- "$1" "$SW/writes.log"; }
+
+sweep_state '
+worker("s_ok"); worker("s_fail", "failed"); worker("s_far", host="blue")
+worker("s_live", "ready", "active"); worker("s_unknown", "stop_unknown")
+worker("s_shared", term="t_reused"); worker("s_retry", "ready", "active", run="run_o", term="t_reused")
+worker("s_other", run="run_o")
+folder("m_done", "/tmp/muggle-1"); folder("m_far", "/tmp/muggle-2", host="blue")
+folder("m_busy", "/tmp/muggle-3", "working"); folder("m_hidden", "/tmp/muggle-4", hiddenAt=1)
+folder("home", "/Users/someone"); folder("m_git", "/src/muggle-app", kind="git")'
+sweep; rc=$?
+check "3004: a clean sweep exits 0" "$([ "$rc" = 0 ]; echo $?)"
+check "3004: settled retained workers on this host are released" "$(wrote 'orchestration worker-release --dispatch s_ok' && wrote 'orchestration worker-release --dispatch s_fail'; echo $?)"
+check "3004: a settled worker on a paired host is released there and here" "$(wrote 'orchestration worker-release --dispatch s_far --environment blue' && wrote 'orchestration worker-release --dispatch s_far'; echo $?)"
+check "3004: live, stop_unknown, reused terminal and other Run's workers are never released" "$(! grep -Eq 's_(live|unknown|shared|retry|other)' "$SW/writes.log"; echo $?)"
+check "3004: inactive muggle folders are hidden on their own host" "$(wrote 'repo hide --repo m_done' && wrote 'repo hide --repo m_far --environment blue'; echo $?)"
+check "3004: busy or hidden muggle folders, other folders and git repos are never hidden" "$([ "$(grep -c 'repo hide' "$SW/writes.log")" = 2 ]; echo $?)"
+check "3004: no terminal is closed directly and nothing unexpected runs" "$(! grep -Eq 'terminal close|UNEXPECTED' "$SW/writes.log"; echo $?)"
+: > "$SW/writes.log"; sweep; rc=$?
+check "3004: a second sweep has nothing to do" "$([ "$rc" = 0 ] && ! grep -Eq 'worker-release --dispatch s_(ok|fail)|repo hide' "$SW/writes.log"; echo $?)"
+
+# The muggle's own open terminal keeps its folder busy until the release, so the hide reads the plan again.
+sweep_state 'worker("s_mug", ws="m1::/tmp/muggle-5", why="no_worktree"); folder("m1", "/tmp/muggle-5")
+st["terms"].append({"handle": "t_s_mug", "worktreePath": "/tmp/muggle-5"})'
+sweep; rc=$?
+check "3004: a finished muggle is released, then its folder is hidden in the same sweep" "$([ "$rc" = 0 ] && wrote 'orchestration worker-release --dispatch s_mug' && wrote 'repo hide --repo m1'; echo $?)"
+
+# Holds: an owner desk marked Keep open with its terminal still open, and a worker whose branch has an open PR.
+sweep_state 'worker("s_desk"); st["terms"].append({"handle": "t_s_desk", "worktreePath": "/desk"})'
+sweep; rc=$?
+check "3004: a kept open desk with an open terminal is left alone" "$([ "$rc" = 0 ] && [ ! -s "$SW/writes.log" ]; echo $?)"
+sweep_state 'worker("s_pr", ws="repo::" + sw + "/linked"); worker("s_ok")'; echo 1 > "$SW/prs"
+sweep; rc=$?
+check "3004: a worker whose branch has an open PR is kept, the others are released" "$([ "$rc" = 0 ] && ! grep -q s_pr "$SW/writes.log" && wrote 'orchestration worker-release --dispatch s_ok' && grep -q 'kept s_pr' "$SW/out" && grep -q -- '--head feat-s' "$SW/gh.log"; echo $?)"
+echo 0 > "$SW/prs"; sweep
+check "3004: it is released once the PR is closed" "$(wrote 'orchestration worker-release --dispatch s_pr'; echo $?)"
+sweep_state 'worker("s_pr", ws="repo::" + sw + "/linked")'; : > "$SW/gh.fail"
+sweep; rc=$?
+check "3004: a failed PR lookup keeps the worker and exits 1" "$([ "$rc" = 1 ] && [ ! -s "$SW/writes.log" ]; echo $?)"
+sweep_state 'worker("s_farpr", host="blue", ws="repo::/remote/wt")
+st["trees"] = [{"path": "/remote/wt", "projectId": "github:acme/app", "branch": "refs/heads/feat-r"}]'; echo 1 > "$SW/prs"
+sweep
+check "3004: a paired host's worker with an open PR is kept" "$([ ! -s "$SW/writes.log" ] && grep -q -- '--repo acme/app --head feat-r' "$SW/gh.log"; echo $?)"
+sweep_state 'st["cut"] = True; worker("s_farpr", host="blue", ws="repo::/remote/wt")'
+sweep; rc=$?
+check "3004: a cut off worktree list on a paired host keeps the worker" "$([ "$rc" = 1 ] && [ ! -s "$SW/writes.log" ]; echo $?)"
+
+# Failures: each is reported with exit 1, and the rest of the sweep still runs.
+sweep_state 'st["unknown"] = ["s_bad"]; worker("s_bad"); worker("s_ok")'
+sweep; rc=$?
+check "3004: one failed release does not stop the next" "$([ "$rc" = 1 ] && wrote 'orchestration worker-release --dispatch s_ok'; echo $?)"
+sweep_state 'st["down"] = ["orchestration worker-list@blue"]; worker("s_ok"); worker("s_far", host="blue")'
+sweep; rc=$?
+check "3004: an unreadable paired host is reported and this host is still swept" "$([ "$rc" = 1 ] && grep -q 'blue not swept' "$SW/out" && wrote 'orchestration worker-release --dispatch s_ok' && ! grep -q s_far "$SW/writes.log"; echo $?)"
+sweep_state 'st["down"] = ["orchestration run-list@local"]; worker("s_ok")'
+sweep; rc=$?
+check "3004: an unreadable Run list releases nothing" "$([ "$rc" = 1 ] && [ ! -s "$SW/writes.log" ]; echo $?)"
+sweep_state 'st["down"] = ["orchestration worker-list@local"]; worker("s_ok"); folder("m1", "/tmp/muggle-5")'
+sweep; rc=$?
+check "3004: an unreadable worker list changes nothing" "$([ "$rc" = 1 ] && [ ! -s "$SW/writes.log" ]; echo $?)"
+sweep_state 'worker("s_ok")'
+bad=0
+for args in "--sweep-settled" "--sweep-settled run_s s_ok" "--sweep-settled run_s --release" "--sweep-settled run_s --environment blue"; do
+  # shellcheck disable=SC2086 # each case is a list of arguments
+  ORCA_CLI_COMMAND="$tmp/orca-sweep" "$here/worker-pane-close.sh" $args >/dev/null 2>&1; [ "$?" = 2 ] || bad=1
+done
+check "3004: a mistyped sweep exits 2 and changes nothing" "$([ "$bad" = 0 ] && [ ! -s "$SW/writes.log" ]; echo $?)"
+rm -f "$tmp/bin/gh" "$tmp/bin/git"; unset SW
+
 echo "$pass passed, $fail failed"; [ "$fail" = 0 ]
