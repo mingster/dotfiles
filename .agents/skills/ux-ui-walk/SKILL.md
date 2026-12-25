@@ -19,22 +19,23 @@ The Walk answers one question: can a real person finish the job after this chang
 | 2. Brief | Elon | Write the blind brief and start one `muggle` per platform by hand. |
 | 3. Walk | `muggle` | Walk the jobs, save screenshots, report findings to the coordinator. Reads no code and files nothing. |
 | 4. Confirm | `qa-sdet` | Repeat each finding, find the cause in code, run the script checks, file the issues. |
-| 5. Taste | `ux-uat` | Review the muggle's screenshots against Gate E. Does not walk. |
+| 5. Review | `ux-uat` and `bot:sales-agent` (`sales-marketing` charter) | On every walk Elon sends both the muggle's screenshots. `ux-uat` reviews Gate E and trust checks T1 to T4, sales reviews T3 and T4. Each sends `qa-sdet` a result per check. Neither walks. |
 | 6. Verdict | `qa-sdet` | Post `UX-UI-WALK: PASS` or `HOLD` per platform. |
 
-`sales-marketing` and `bot:sales-agent` never take part. A `muggle` cannot open this file: everything it needs reaches it through the brief.
+A `muggle` cannot open this file: everything it needs reaches it through the brief.
 
 ## Mode
 
-- **DELTA** (every UI release): the changed screens, the missions that pass through them, and all three steps of rule 6.
-- **FULL** (weekly, and before a major or store release): all six missions on each platform the project ships (Web, iOS, Android, LINE), the edge stress store, and every gate.
+- **DELTA** (every UI release): the changed screens, the missions that pass through them, all three steps of rule 6, and the four trust checks.
+- **FULL** (weekly, and before a major or store release): all six missions on each platform the project ships (Web, iOS, Android, LINE), the edge stress store, every gate, and the four trust checks.
 
 ## Stage (`qa-sdet`)
 
 1. Target local dev, staging or the playground only. Production stays out unless the project allows it. Sandbox payments only.
 2. Install the build at the release sha on the iOS Simulator and the Android AVD, and note the web address.
 3. Seed two stores with a `QA-` name: a **Day-0** store (0 items, 0 bookings, 0 tables, one closed day, minimal settings) and a **rush-hour** store (busy, on a slow connection). A richly seeded demo store alone hides first day traps.
-4. Sign every device out. The muggle starts at the real front door, never on a stub or a pre-seeded token.
+4. Set up the trust checks: turn on prepay before fulfillment with one unpaid `QA-` order, make one table, room, staff member or slot unavailable, and leave the receipt printer unpaired.
+5. Sign every device out. The muggle starts at the real front door, never on a stub or a pre-seeded token.
 
 ## Blind brief (Elon)
 
@@ -42,7 +43,7 @@ Start the muggle with `~/dotfiles/script/worker-startup.sh --run <run> --spec <b
 
 - One persona card, picked by the changed surface, and which card it is.
 - The device or address, the build sha, and the test values to type.
-- The screens and the jobs in a shop owner's words ("book Ms. Lin for Friday, then move her to Saturday"), taken from the missions and rules below.
+- The screens and the jobs in a shop owner's words ("book Ms. Lin for Friday, then move her to Saturday"), taken from the missions, rules and trust checks below.
 - No PR, issue, diff, file name, expected answer or hint about what changed in the code. `worker-startup.sh` refuses a brief that links one.
 
 ## Persona and cardinal rules
@@ -154,6 +155,17 @@ Every gate runs on a FULL walk; a DELTA walk runs each gate on the changed scree
 - Touch targets are at least 44px (iOS and web) or 48dp (Android).
 - Run the project's axe helper on web (keyboard and ARIA rules only, `color-contrast` off), the Apple Accessibility Audit on iOS and Compose accessibility checks on Android. Scan the accessibility tree for raw keys.
 
+## Four trust checks (`ux-uat` and `sales-marketing`)
+
+Every walk, DELTA included, runs all four. The muggle opens the screens and saves a screenshot of each step, the reviewers judge them, and `qa-sdet` confirms against the store's settings and data. A project without the feature records N/A with the reason. A missing screenshot is NOT RUN.
+
+| Check | Reviewer | The muggle does | PASS when |
+| --- | --- | --- | --- |
+| T1 Status and timeline honesty | `ux-uat` | Open the unpaid order as the customer and as staff. | Every status badge and progress timeline agrees with the store's rules and payment gates. With prepay on and payment unpaid, step 1 says awaiting payment, never preparing or in progress. |
+| T2 Picker honesty | `ux-uat` | Open each table, room, staff and slot picker, pick an option and submit. | It lists only options that are free and valid for that time slot and assigned staff. No unavailable clutter, and no option that fails on submit. |
+| T3 Overflow menu (`...`) fallback | `ux-uat` and `sales-marketing` | With no receipt printer, open `...` on an order and look for the receipt. | Essential actions stay reachable without the optional hardware, such as viewing the receipt or printing it through the system or browser. None is silently removed. |
+| T4 Void and refund audit trail | `sales-marketing` and `ux-uat` | Cancel, void or remove an unpaid `QA-` order, refund a paid one, then open the daily close and the history. | The wording says void, cancel or refund, never "delete". The record keeps who and why. Void totals show in the daily close and history, so nobody can skim cash unseen. |
+
 ## Confirm and file (`qa-sdet`)
 
 1. Repeat each finding from its taps on the same device. A finding you cannot repeat goes back to the coordinator with what you saw.
@@ -166,9 +178,9 @@ Every gate runs on a FULL walk; a DELTA walk runs each gate on the changed scree
 Copy the muggle's screenshots and report to `blueDevil:~/projects/<project>/fileServer/sales/<YYYY-MM-DD>-<slug>/`, and never commit them. Post this report on the release issue, one per platform:
 
 1. **Verdict line:** `UX-UI-WALK: PASS` or `UX-UI-WALK: HOLD`, then `mode: delta` or `mode: full`, `platform: web`, `ios`, `android` or `line`, and `sha: <sha>`.
-2. **HOLD when:** any confirmed confusion on a changed screen; a confirmed stuck or lost finding on any screen; an open P0 or P1; or a gate, mission or rule 5 or 6 check that is NOT RUN.
+2. **HOLD when:** any confirmed confusion on a changed screen; a confirmed stuck or lost finding on any screen; an open P0 or P1; or a gate, mission, trust check or rule 5 or 6 check that is NOT RUN. A failed trust check counts as confirmed confusion.
 3. **Warnings:** every other confirmed finding, listed under the verdict and sent to Elon and the owner. Warnings never block.
-4. **Gate Summary:** one row per gate, A to H, plus rule 5 and each rule 6 step: result, evidence, opened PNG paths.
+4. **Gate Summary:** one row per gate, A to H, plus rule 5, each rule 6 step and trust checks T1 to T4: result, evidence, opened PNG paths.
 5. **Journey Matrix:** one row per mission walked: result, taps, screens and PNG paths.
 6. **Defects Filed:** issue number and severity.
 7. **Four answers:** Q1 to Q4 in plain words, with every friction note, even on a PASS.

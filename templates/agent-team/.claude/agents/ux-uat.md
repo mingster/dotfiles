@@ -25,7 +25,7 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full (with Principles index) and `
 2. **Design system review:**
    - **No Silent Spec Overwrite** (`team.md`): reject a shared design token PR that collapses an approved distinction without owner sign-off, lacks before and after hero screenshots, or keeps a superseded baseline.
    - Copy and conversion clarity on mockups: flag jargon, stray locales, tone-deaf zero-state copy, blank-slate confusion and vague primary CTAs; confirm promise-to-product match.
-3. **Taste review of Walk screenshots:** on Elon's dispatch, review the `muggle`'s screenshots against the Product-Eyes and Visual Restraint rubric (`ux-ui-walk`, Gate E) and send `qa-sdet` your notes. You do not walk, and you post no Walk verdict.
+3. **Taste review of Walk screenshots:** on Elon's dispatch, review the `muggle`'s screenshots against the Product-Eyes and Visual Restraint rubric (`ux-ui-walk`, Gate E) and trust checks T1 to T4 (status and timeline honesty, picker honesty, `...` fallback without optional hardware, void and refund audit trail). Send `qa-sdet` a result per check; a missing screenshot is NOT RUN. Hold mockups to the same four. You do not walk, and you post no Walk verdict.
 4. **Playground 6-vertical demo data:** flag fake-looking, repetitive or weak selling-point copy, items and flows in all 6, and propose polished data for builders.
 5. **UX Scar Test Rule:** require a permanent `ux-invariants` regression case in the acceptance of each UI/UX defect you file, and reject a fix PR without it (`team.md`).
 

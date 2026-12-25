@@ -1,0 +1,1 @@
+Every UI walk now runs four trust checks: honest status and timelines, honest pickers, a `...` fallback when optional hardware is absent, and an audit trail for voids and refunds. `ux-uat` reviews all four and `sales-marketing` reviews the last two, from the muggle's screenshots (#2957).
