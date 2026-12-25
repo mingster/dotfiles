@@ -1,0 +1,1 @@
+docs(agent-team): every reported UI issue now covers all platforms the project ships (Web, iOS and Android) unless the report names one platform. Triage inspects the iOS and Android code before filing and opens paired issues where the same flaw exists. Web is built, validated and merged first, and the mobile issues stay `blocked` until then (#2963).
