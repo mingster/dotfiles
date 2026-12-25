@@ -1,0 +1,1 @@
+- fleet-watch: a pass that finds no live coordinator while workers still run now alerts once per run and exits 1. `elon-tick.py` counts only a real `pass ok` line as a healthy watchdog (#2997).
