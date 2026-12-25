@@ -581,5 +581,30 @@ scan_p "$P" "$Q"
 assert_match "an unreadable allowlist is a warning" "$out" "$code" 1 '^W.script/stdin-filters.list in .* was not read'
 assert_match "the repo after an unreadable allowlist is still checked" "$out" "$code" 1 '^F.bin/bad-next.ts in '
 
+# The audit runs that check on every project and keeps it for the digest: a finding names files, and issues are public (#2999).
+setup; withremote; with_pipeline; reset_af
+mkdir -p "$P/bin" "$P/script"
+audit_p() { # <flag>...
+  out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
+        TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" TEAM_AUDIT_SKIP_LIVE_CHECKS=1 \
+        TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-clean.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" \
+        DOTFILES="$D" "$here/team-audit.sh" "$@" 2>&1); code=$?
+}
+audit_p --check "$P"
+assert_match "--check with no stdin script stays clean" "$out" "$code" 0 '^team-audit: clean$'
+assert_not_match "--check with no stdin script prints no stdin-scripts line" "$out" 'stdin-scripts'
+printf 'def broken(:\n' > "$P/script/broken.py"
+audit_p --check "$P"
+assert_match "--check prints a stdin-scripts warning, which is not a finding" "$out" "$code" 0 '^WARN stdin-scripts: script/broken.py in .* was not checked \(SyntaxError\)$'
+printf 'console.log(await Bun.stdin.text());\n' > "$P/bin/bad.ts"
+audit_p --check "$P"
+assert_match "--check reports a script that waits on stdin" "$out" "$code" 1 '^FINDING stdin-scripts: bin/bad.ts in .* reads all of stdin'
+audit_p --check "$tmp/no-such-repo" "$P"
+assert_match "--check warns about a missing repo (exit 2 of the check)" "$out" "$code" 1 '^WARN stdin-scripts: .*/no-such-repo was not checked'
+assert_match "--check still reports the repo after a missing one" "$out" "$code" 1 '^FINDING stdin-scripts: bin/bad.ts in '
+audit_p --auto-file "$P"
+assert_match "--auto-file keeps a stdin-scripts finding for the digest" "$out" "$code" 0 'AUTO-FILE.*DIGEST.*stdin-scripts'
+if [ ! -s "$FAKE_GH_CREATED" ]; then pass=$((pass+1)); echo "ok   --auto-file files no issue for stdin-scripts"; else fail=$((fail+1)); echo "FAIL stdin-scripts was filed"; cat "$FAKE_GH_CREATED"; fi
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

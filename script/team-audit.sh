@@ -32,7 +32,7 @@
 #             A repo with none falls back to commits since 2026-11-03.
 #
 # --check adds unified repo discovery (fleet-watch repo_roots, falling back to script/team-audit.local.conf,
-# always including mingster/dotfiles per #2403) and six unified checks:
+# always including mingster/dotfiles per #2403) and these unified checks:
 #   pipeline-regression  script/check-pipeline-regression.sh --root DOTFILES
 #   agent-guide          script/check-agent-guide.sh (plus --project when .claude/skills exists)
 #   pipeline-sla         script/check-pipeline-sla.py --check --json (or TEAM_AUDIT_SLA_SNAPSHOT)
@@ -42,6 +42,10 @@
 #   wrap-up              script/lib/audit_wrap_up.py: P1 when a fleet host's newest wrap-up-daily round failed, is over 16
 #                        hours old or missing, or its disk is low (LOW_DISK). An unreadable host is a WARN. Digest only,
 #                        never auto-filed: the issue repo is public, and wrap-up.sh files its own issue in the private one
+#   fleet-watch          P1 when workers are live and the newest `pass ok` in the fleet-watch log is over 30 minutes old or
+#                        missing. A `no coordinator run` pass watches nothing, so it does not count. Digest only
+#   stdin-scripts        script/lib/check-stdin-scripts.py: scripts of the projects that ignore a file argument and wait on
+#                        stdin. Digest only, never auto-filed: a finding names files and the issue repo is public
 #
 # --report runs --check, then script/team-audit-metrics.ts per project (two gh calls each, stage
 # times from the dispatch log TEAM_AUDIT_DISPATCHES, default ~/agent-state/team-dispatches.tsv, rows of
@@ -152,7 +156,7 @@ ISSUE_REPO="${TEAM_AUDIT_ISSUE_REPO:-mingster/dotfiles}"
 PROJECTS=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    -h|--help) sed -n '2,72p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,76p' "$0"; exit 0 ;;
     --check) check_mode=1; shift ;;
     --report) report=1; shift ;;
     --auto-file) auto_file=1; shift ;;
@@ -1713,6 +1717,104 @@ finish(*bad)
     done <<< "$fh_out"
   else
     echo "WARN fleet-health: $(echo "$fh_out" | tail -n 1)"
+  fi
+
+  # 8. fleet-watch (live workers that nothing watches, #2999). Only `pass ok` proves a pass watched the workers (#2997).
+  # Workers are counted as fleet-watch counts them: an idle one is live, one whose terminal is gone is not.
+  if [ "${TEAM_AUDIT_SKIP_LIVE_CHECKS:-0}" = "1" ]; then
+    echo "WARN fleet-watch: skipped (TEAM_AUDIT_SKIP_LIVE_CHECKS=1)"
+  else
+    fp_out=$(bounded_check python3 -c '
+import datetime as dt, json, subprocess, sys
+
+MAX_AGE_MINUTES = 30
+log_path, config_path, now_raw, status_script = sys.argv[1:5]
+
+
+def finish(line=""):
+    print(line)
+    sys.exit(0)
+
+
+def when(text):
+    parsed = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
+
+
+# Fleet-watch runs where its config names the fleet. Any other host has no log to read.
+try:
+    with open(config_path, encoding="utf-8") as fh:
+        config = json.load(fh)
+except (OSError, ValueError):
+    config = None
+if not (isinstance(config, dict) and config.get("host_caps")):
+    finish("W\tno fleet hosts configured (host_caps in the fleet-watch config); skipped")
+
+newest = None
+try:
+    with open(log_path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            stamp, _, message = line.partition(" ")
+            if message.startswith("pass ok "):
+                try:
+                    newest = max(filter(None, (newest, when(stamp))))
+                except ValueError:
+                    continue
+except OSError:
+    pass
+now = when(now_raw) if now_raw else dt.datetime.now(dt.timezone.utc)
+age = None if newest is None else (now - newest).total_seconds() / 60
+if age is not None and age <= MAX_AGE_MINUTES:
+    finish()
+why = "no pass ok in the fleet-watch log" if age is None else f"the newest pass ok is {int(age)} minutes old"
+
+# It exits 1 on any idle worker, so only its JSON tells whether the read worked.
+out = subprocess.run([sys.executable, status_script, "--json"], stdout=subprocess.PIPE, text=True).stdout
+try:
+    hosts = json.loads(out)
+    live = sum(h["reported"] - sum(m["kind"] == "gone" for m in h["mismatches"]) for h in hosts)
+    unread = sum(not h["listed"] for h in hosts)
+except (KeyError, TypeError, ValueError):
+    finish(f"W\t{why}, and the live workers could not be read")
+if live:
+    finish(f"F\tstale pass (P1): {why} (limit {MAX_AGE_MINUTES}) with {live} live worker(s), so nothing watches them. "
+           "Read ~/.orca/logs/fleet-watch.log")
+if unread:
+    finish(f"W\t{why}, and the workers of {unread} host(s) could not be read")
+' "${FLEET_WATCH_LOG_PATH:-$HOME/.orca/logs/fleet-watch.log}" "$fw_cfg" "$NOW_OVERRIDE" "$HERE/check-fleet-status.py" 2>&1); fp_rc=$?
+    if [ "$fp_rc" -eq 124 ]; then
+      timed_out fleet-watch
+    elif [ "$fp_rc" -eq 0 ]; then
+      while IFS=$'\t' read -r kind detail; do
+        case "$kind" in
+          W) echo "WARN fleet-watch: $detail" ;;
+          F) finding fleet-watch "$detail" ;;
+        esac
+      done <<< "$fp_out"
+    else
+      echo "WARN fleet-watch: $(echo "$fp_out" | tail -n 1)"
+    fi
+  fi
+
+  # 9. stdin-scripts (scripts that ignore a file argument and wait on stdin, #2995). Exit 2 means a repo path could not be
+  # read; the others are still checked and printed.
+  if [ ! -f "$HERE/lib/check-stdin-scripts.py" ]; then
+    echo "WARN stdin-scripts: missing $HERE/lib/check-stdin-scripts.py; skipped"
+  else
+    si_out=$(bounded_check python3 "$HERE/lib/check-stdin-scripts.py" "${PROJECTS[@]}" 2>&1); si_rc=$?
+    if [ "$si_rc" -eq 124 ]; then
+      timed_out stdin-scripts
+    else
+      matched=0
+      while IFS=$'\t' read -r kind detail; do
+        case "$kind" in
+          W) echo "WARN stdin-scripts: $detail"; matched=1 ;;
+          F) finding stdin-scripts "$detail"; matched=1 ;;
+        esac
+      done <<< "$si_out"
+      # A crash also exits 1, with no result line.
+      [ "$si_rc" -eq 0 ] || [ "$matched" -eq 1 ] || echo "WARN stdin-scripts: $(echo "$si_out" | tail -n 1)"
+    fi
   fi
 fi
 
