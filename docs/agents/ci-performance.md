@@ -64,6 +64,35 @@ Rules for a new part:
 2. The selector also picks tests by the file names they contain. When a case moves, check that a change to each file it covers still selects its new home. `script/pr-body-gate.py` selects only `ship.test.sh`, and `script/team-audit-metrics.ts` selects only `team-audit.test.sh`, so their cases stay there.
 3. A file that sets `HOME` must source `script/tests/lib/asdf-pin.sh` itself. `script/tests/asdf-pin-coverage.test.sh` does not look inside the shared setup.
 
+## Pipeline speed and churn checks (#3012)
+
+`script/check-pipeline-sla.py --check` reports three checks over all configured repos. It looks at open PRs that are not drafts and at PRs merged in the last 24 hours. All three are P1.
+
+| Check | Alerts when |
+|-------|-------------|
+| `size_s_review` | A `size:S` PR takes more than 30 minutes from creation to merge (or to now, when it is still open) |
+| `checks_latency` | The time from a push to `Checks: PASS` has a median over 6 minutes or a p95 over 12 minutes |
+| `ci_churn` | Merged PRs average more than 2.0 Checks runs, or more than 25% of finished Checks runs were cancelled, or a PR got a new commit after its head already had both `Checks: PASS` and `Review: PASS` |
+
+How the numbers are read:
+
+1. Checks results come from GitHub Actions runs and from `Checks:` comments. When a PR has both, the larger count is used, so one run is not counted twice.
+2. A median, p95, average or cancelled share needs at least 5 samples before it can alert. The number itself is always reported.
+3. A push after a `Review: FAIL` or `Verdict: FAIL` on the same head is a needed fix, not churn.
+4. When a `size:S` PR waits only for the owner to merge it, the clock stops at its last receipt.
+5. When GitHub does not return runs or commits for a repo, those values stay unknown and the other checks still run.
+6. Latency is measured only when the push time and the first PASS are known. A run that was started again is left out, because GitHub keeps only the time of its last attempt.
+
+### Review of a `size:S` PR over 30 minutes
+
+`--file-regressions` files one review issue on the first breach. Later slow PRs are added to the open issue as a comment, and a PR is reported once while it stays over the limit. Each entry has the minutes, commits, `Checks` comments, `Review` comments and Checks runs. The review answers three questions:
+
+1. Performance: which stage took the time, and what makes it faster?
+2. Guide tune-up: which guide, brief or role file was missing, wrong or too long?
+3. Error check: which failed checks, failed reviews or repeated errors happened, and what stops them next time?
+
+The issue repo is public, so the names of the other configured repos are replaced with `(another repository)` in issues and comments.
+
 ## Post-PASS push churn and slow `size:S` work
 
 1. Once a PR head has both `Checks: PASS` and `Review: PASS`, do not push optional or non-blocking follow-ups. A new head voids both and queues CI again. Put the notes in the PR summary or handoff comment. Push only on `Review: FAIL`, failing checks or a merge conflict.
@@ -79,4 +108,6 @@ Rules for a new part:
 bash script/tests/select-changed-script-tests.test.sh
 bash script/tests/check-ci-perf-guards.test.sh
 bash script/shellcheck-dotfiles.sh
+python3 -m unittest script/tests/test_check_pipeline_sla.py
+python3 script/check-pipeline-sla.py --check
 ```
