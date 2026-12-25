@@ -22,6 +22,11 @@ printf '#!/usr/bin/env bash\necho "    1     0 /sbin/launchd"\n' >"$TMP/safe-bin
 printf '#!/usr/bin/env bash\necho "PID Status Label"\n' >"$TMP/safe-bin/launchctl"
 chmod +x "$TMP/safe-bin"/*
 export FLEET_CHECK_PS_CMD="$TMP/safe-bin/ps" FLEET_CHECK_LAUNCHCTL_CMD="$TMP/safe-bin/launchctl"
+# A headless desktop model, so no result depends on the Mac that runs the tests.
+printf '#!/usr/bin/env bash\necho "Mac17,4"\n' >"$TMP/safe-bin/sysctl"
+printf '#!/usr/bin/env bash\necho "      Model Name: Mac mini"\n' >"$TMP/safe-bin/system_profiler"
+chmod +x "$TMP/safe-bin"/*
+export FLEET_CHECK_SYSCTL_CMD="$TMP/safe-bin/sysctl" FLEET_CHECK_SYSTEM_PROFILER_CMD="$TMP/safe-bin/system_profiler"
 export FLEET_ORCA_SUPPORT_DIR="$TMP/orca-support" FLEET_ORCA_REMOTE_DIR="$TMP/orca-remote"
 
 if [ ! -x "$SCRIPT" ]; then
@@ -189,6 +194,66 @@ if [ "$rc" -ne 0 ] && grep -q 'FAIL pmset displaysleep' <<<"$out" && grep -q 'FA
 else
   bad "desktop UPS charge is not a laptop and fails both keys (rc=$rc, out=$out)"
 fi
+
+# 3c. A desktop with a built-in display may sleep the display and still needs autorestart.
+# A headless desktop keeps displaysleep 0.
+T_IMAC="$TMP/mac-imac"
+make_stub_env "$T_IMAC"
+printf '#!/usr/bin/env bash\necho "iMac21,1"\n' >"$T_IMAC/bin/sysctl-imac"
+printf '#!/usr/bin/env bash\necho "      Model Name: iMac"\n' >"$T_IMAC/bin/profiler-imac"
+printf '#!/usr/bin/env bash\nexit 1\n' >"$T_IMAC/bin/fails"
+chmod +x "$T_IMAC/bin/sysctl-imac" "$T_IMAC/bin/profiler-imac" "$T_IMAC/bin/fails"
+desktop_run() { # <displaysleep, empty for unset> <autorestart> <sleep> [VAR=value]...
+  local display_line=""
+  [ -z "$1" ] || display_line=" displaysleep $1"
+  cat >"$T_IMAC/bin/pmset" <<EOF
+#!/usr/bin/env bash
+if [ "\${2:-}" = batt ]; then echo "Now drawing from 'AC Power'"; exit 0; fi
+cat <<'OUT'
+Currently in use:
+ womp                 1
+ autorestart          $2
+ powernap             0
+$display_line
+ disksleep            0
+ sleep                $3
+ tcpkeepalive         1
+ ttyskeepawake        1
+OUT
+EOF
+  chmod +x "$T_IMAC/bin/pmset"
+  shift 3
+  env HOME="$T_IMAC/home" PATH="$T_IMAC/bin:/usr/bin:/bin" FLEET_CHECK_OS=Darwin "$@" bash "$SCRIPT" 2>&1
+}
+desktop_case() { # <name> <expected FAIL line, empty for a full pass> <desktop_run args>...
+  local name="$1" want="$2" want_rc=0 out rc fails
+  [ -z "$want" ] || want_rc=1
+  shift 2
+  out="$(desktop_run "$@")"
+  rc=$?
+  fails="$(grep '^FAIL' <<<"$out")"
+  if [ "$fails" = "$want" ] && [ "$rc" -eq "$want_rc" ]; then
+    ok "$name"
+  else
+    bad "$name (rc=$rc, out=$out)"
+  fi
+}
+BUILTIN=FLEET_CHECK_HAS_BUILTIN_DISPLAY=1
+HEADLESS=FLEET_CHECK_HAS_BUILTIN_DISPLAY=0
+IMAC="FLEET_CHECK_SYSCTL_CMD=$T_IMAC/bin/sysctl-imac"
+IMAC_NAME="FLEET_CHECK_SYSTEM_PROFILER_CMD=$T_IMAC/bin/profiler-imac"
+STRICT="FAIL pmset displaysleep: expected 0, got 5"
+desktop_case "built-in display override allows displaysleep 5" "" 5 1 0 "$BUILTIN"
+desktop_case "iMac hw.model allows displaysleep 5" "" 5 1 0 "$IMAC"
+desktop_case "iMac allows displaysleep 0" "" 0 1 0 "$IMAC"
+desktop_case "iMac with a Mac hw.model is found by its model name" "" 5 1 0 "$IMAC_NAME"
+desktop_case "iMac with displaysleep 5 fails only autorestart 0" "FAIL pmset autorestart: expected 1, got 0" 5 0 0 "$IMAC"
+desktop_case "iMac with displaysleep 5 fails only sleep 10" "FAIL pmset sleep: expected 0, got 10" 5 1 10 "$IMAC"
+desktop_case "iMac with a non-numeric displaysleep fails" "FAIL pmset displaysleep: expected a non-negative integer, got never" never 1 0 "$IMAC"
+desktop_case "iMac with an unset displaysleep fails" "FAIL pmset displaysleep: expected a non-negative integer, got unset" "" 1 0 "$BUILTIN"
+desktop_case "headless desktop model with displaysleep 5 fails" "$STRICT" 5 1 0
+desktop_case "headless override beats an iMac model" "$STRICT" 5 1 0 "$HEADLESS" "$IMAC"
+desktop_case "unreadable model stays strict" "$STRICT" 5 1 0 "FLEET_CHECK_SYSCTL_CMD=$T_IMAC/bin/fails" "FLEET_CHECK_SYSTEM_PROFILER_CMD=$T_IMAC/bin/fails"
 
 # 4. macOS fails when pmset sleep is non-zero or powernap is 1
 T_PMSET_BAD="$TMP/mac-pmset-bad"

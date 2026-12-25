@@ -9,6 +9,9 @@
 #   FLEET_CHECK_OS             Override uname -s (Darwin or Linux)
 #   FLEET_CHECK_PMSET_CMD      Override pmset command (default: pmset)
 #   FLEET_CHECK_IS_LAPTOP      1 laptop, 0 desktop. Unset reads `pmset -g batt`.
+#   FLEET_CHECK_HAS_BUILTIN_DISPLAY  1 built-in display, 0 headless. Unset reads the Mac model.
+#   FLEET_CHECK_SYSCTL_CMD     Override sysctl command (default: sysctl)
+#   FLEET_CHECK_SYSTEM_PROFILER_CMD  Override system_profiler command (default: system_profiler)
 #   FLEET_CHECK_SYSTEMCTL_CMD  Override systemctl command (default: systemctl)
 #   FLEET_CHECK_SLOTS_CONF     Override slots.conf path (default: ~/.config/heavy-gate/slots.conf)
 #   FLEET_CHECK_REQUIRED_CLIS  Override space-separated CLI list
@@ -19,7 +22,7 @@
 set -euo pipefail
 
 usage() {
-  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 probes=()
@@ -47,6 +50,8 @@ done
 
 os_name="${FLEET_CHECK_OS:-$(uname -s)}"
 pmset_cmd="${FLEET_CHECK_PMSET_CMD:-pmset}"
+sysctl_cmd="${FLEET_CHECK_SYSCTL_CMD:-sysctl}"
+system_profiler_cmd="${FLEET_CHECK_SYSTEM_PROFILER_CMD:-system_profiler}"
 systemctl_cmd="${FLEET_CHECK_SYSTEMCTL_CMD:-systemctl}"
 slots_conf="${FLEET_CHECK_SLOTS_CONF:-$HOME/.config/heavy-gate/slots.conf}"
 required_clis="${FLEET_CHECK_REQUIRED_CLIS:-git gh jq bun node python3 orca}"
@@ -64,6 +69,16 @@ record_pass() {
 record_fail() {
   fail_count=$((fail_count + 1))
   printf 'FAIL %s: %s\n' "$1" "$2"
+}
+
+# An older iMac has an iMac* hw.model. A newer one has a Mac* hw.model that a headless Mac
+# shares, so its model name decides. No reading means no built-in display.
+is_imac() {
+  local model
+  model="$("$sysctl_cmd" -n hw.model 2>/dev/null || true)"
+  [[ "$model" == iMac* ]] && return 0
+  model="$("$system_profiler_cmd" SPHardwareDataType 2>/dev/null || true)"
+  [[ "$model" == *"Model Name: iMac"* ]]
 }
 
 check_macos_pmset() {
@@ -92,6 +107,13 @@ check_macos_pmset() {
     fi
   fi
 
+  local builtin_display="$laptop"
+  case "${FLEET_CHECK_HAS_BUILTIN_DISPLAY:-}" in
+    1) builtin_display=1 ;;
+    0) ;;
+    *) if [ "$laptop" = 0 ] && is_imac; then builtin_display=1; fi ;;
+  esac
+
   local spec key expected actual
   for spec in \
     "sleep:0" \
@@ -108,7 +130,7 @@ check_macos_pmset() {
     if [ "$laptop" = 1 ] && [ "$key" = autorestart ]; then
       continue
     fi
-    if [ "$laptop" = 1 ] && [ "$key" = displaysleep ]; then
+    if [ "$builtin_display" = 1 ] && [ "$key" = displaysleep ]; then
       if [[ "$actual" =~ ^[0-9]+$ ]]; then
         record_pass "pmset $key" "$actual"
       else

@@ -1,0 +1,1 @@
+`script/check-fleet-host.sh` allows display sleep on an iMac, as it does on a laptop. An iMac still needs `sleep` 0, `disksleep` 0 and `autorestart` 1, and a headless Mac desktop still needs `displaysleep` 0 (#2989).
