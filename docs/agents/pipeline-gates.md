@@ -77,13 +77,13 @@ It squash merges, reads the PR back as merged and ends. If any condition fails, 
 
 **Sweep lane (#2971).** A sweep repeats one pattern over many files of one platform in one PR. The brief or issue declares it with a line that starts `Sweep: <the pattern in one sentence>`; a mention in prose or in a code fence does not count. `script/brief-lint.sh` exits 1 unless a sweep:
 
-* is `Size: M` (the line or the `size:M` label), never S or L,
+* has a `Size: M` line (a label alone is not enough), never S or L by line or label,
 * names at most 15 non-test files one by one, with no folder or glob (tests and `changelog.d/` do not count),
 * has a `Tests:` line naming the guard test that covers the swept files,
 * stays on one platform (Web, iOS or Android, read from the file paths) in one repo,
 * names one pattern in one sentence.
 
-Verify briefs and the briefs fleet-watch writes itself are not checked. `script/ship.sh` reads the same line from each issue the PR closes and refuses, in every lane, a diff over 15 non-test files or 150 non-test changed lines (added plus deleted). A sweep that touches a UI path always needs its cross-family verifier's Verdict: `--mechanical` refuses it, and a `size:S` label does not waive it.
+Verify briefs and the briefs fleet-watch writes itself are not checked. `script/ship.sh` reads the same line from the body of each issue the PR closes (not from its comments, so put it in the body) and refuses, in every lane, a diff over 15 non-test files or 150 non-test changed lines (added plus deleted). A sweep that touches a UI path always needs its cross-family verifier's Verdict: `--mechanical` refuses it, and a `size:S` label does not waive it.
 
 **Failure.** A worker with no progress for 30 minutes restarts once. The same error fixed 3 times stops the work. Review sends a PR back at most 2 times. Past any limit a label goes to the coordinator.
 

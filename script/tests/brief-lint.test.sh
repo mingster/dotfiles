@@ -1670,7 +1670,7 @@ g2434 "$(sweep_files 3)" '' "- **Sweep:** replace the old spinner with the share
 s2971 'a bold Sweep: line' ''
 # The five invalid shapes of #2971, each alone.
 g2434 "$(sweep_files 3)" '' "${sweep_ok}Size: S\n$guard_ok"
-s2971 'Size: S' 'must be Size: M'
+s2971 'Size: S' 'must declare Size: M'
 g2434 "$(sweep_files 16)" '' "${sweep_ok}Size: M\n$guard_ok"
 s2971 '16 files' 'names 16 non-test files'
 g2434 "$(sweep_files 3)" '' "${sweep_ok}Size: M\n"
@@ -1682,22 +1682,22 @@ for line in 'Sweep:' 'Sweep: TBD' 'Sweep: spinner' 'Sweep: replace the spinner. 
   s2971 "'$line'" 'one pattern in a single sentence'
 done
 g2434 "$(sweep_files 3)" '' "$sweep_ok$guard_ok"
-s2971 'no Size line' 'must be Size: M'
+s2971 'no Size line' 'must declare Size: M'
 g2434 "$(sweep_files 3)" '' "$sweep_ok${guard_ok}Size: L\n"
-s2971 'Size: L' 'must be Size: M'
+s2971 'Size: L' 'must declare Size: M'
 for f in src/lists/ 'src/lists/**'; do
   g2434 "- $f" '' "${sweep_ok}Size: M\n$guard_ok"
   s2971 "the uncountable entry $f" 'not a folder or glob'
 done
 g2434 "$(sweep_files 3)" '' "${sweep_ok}Size: M\n${guard_ok}Repo: example/one\nRepo: example/two\n"
 s2971 'two repos' 'one platform in one repo'
-# The size label stands in for the line, and a size:S label beats a Size: M line.
+# Not every caller passes labels, so a size:M label does not stand in for the line. A size:S label beats a Size: M line.
 g2434 "$(sweep_files 3)" '' "$sweep_ok$guard_ok"
 g_run --issue-body --labels 'size:M,role:dev'
-if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2971: a size:M label is Size M (ec=$ec, out=$out)"; fi
+if [ "$ec" -eq 1 ] && [[ "$out" == *'must declare Size: M'* ]]; then ok; else bad "2971: a size:M label with no Size line fails (ec=$ec, out=$out)"; fi
 g2434 "$(sweep_files 3)" '' "${sweep_ok}Size: M\n$guard_ok"
 g_run --issue-body --labels 'size:S,role:dev'
-if [ "$ec" -eq 1 ] && [[ "$out" == *'must be Size: M'* ]]; then ok; else bad "2971: a size:S label fails (ec=$ec, out=$out)"; fi
+if [ "$ec" -eq 1 ] && [[ "$out" == *'must declare Size: M'* ]]; then ok; else bad "2971: a size:S label fails (ec=$ec, out=$out)"; fi
 # Prose or a fence that mentions Sweep: is not a sweep, and neither is a verify brief of one.
 for line in '- `Sweep:` briefs must declare Size M.' 'Enforce the Sweep: lane.' '```\nSweep: TBD\n```'; do
   g2434 "- docs/a.md" '' "$line\nSize: S\n"

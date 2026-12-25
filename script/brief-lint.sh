@@ -60,8 +60,8 @@
 # #2716: with --issue-body, an Allowed files path under web/src/app/storeAdmin or web/src/actions/storeAdmin that is not a test
 # needs a line "Mobile parity: paired #<n>", "Mobile parity: deferred #<n>" or "Mobile parity: web-only (<reason>)".
 # #2971: a line starting "Sweep: <pattern>" (optional "- " or bold, not in a fence) makes the brief a same-platform sweep. ship.sh
-# reads the same line from the closing issue. Every kind but verify and the canned briefs above then needs: Size M (line or
-# size:M label, never S or L), at most 15 non-test files named one by one (tests and changelog.d/ do not count), a Tests: line
+# reads the same line from the closing issue. Every kind but verify and the canned briefs above then needs: a Size: M line
+# (never S or L, by line or label), at most 15 non-test files named one by one (tests and changelog.d/ do not count), a Tests: line
 # naming the guard test, one platform (ios/ or .swift, android/ or .kt, web/ or .tsx) in one repo, and the pattern in one sentence.
 # --issue-body --labels <a,b,c> fails when the issue is ready-for-agent and size:L (label or "Size: L" line).
 # Usage: brief-lint.sh [--issue-body [--labels <csv>]] <file> [<target-repo-dir>]   (-h and --help print this line; an unreadable file exits 2)
@@ -711,7 +711,7 @@ END {
   nl = split(labels, label_list, /[[:space:]]*,[[:space:]]*/)
   for (i = 1; i <= nl; i++) has_label[label_list[i]] = 1
   if (nsweep && kind != "verify" && !canned_brief) {
-    if (!(size_m || ("size:M" in has_label)) || size_s || size_l || ("size:S" in has_label) || ("size:L" in has_label)) { print "brief-lint: a Sweep: brief must be Size: M, never S or L"; rc = 1 }
+    if (!size_m || size_s || size_l || ("size:S" in has_label) || ("size:L" in has_label)) { print "brief-lint: a Sweep: brief must declare Size: M on its own line, never S or L"; rc = 1 }
     if (nfiles > 15) { print "brief-lint: a Sweep: brief names " nfiles " non-test files; the cap is 15 files and 150 changed lines, so split it"; rc = 1 }
     if (sweep_folder != "") { print "brief-lint: a Sweep: brief names each swept file, not a folder or glob (" sweep_folder ")"; rc = 1 }
     if (!has_tests) { print "brief-lint: a Sweep: brief needs a guard test covering the swept files (a Tests: line naming the test file)"; rc = 1 }
