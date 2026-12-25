@@ -1,0 +1,1 @@
+`agent-team.sh check` no longer reads `.claude/worktrees/`, so an old checkout there cannot fail the retired skill check. `team-audit.sh --auto-file` keeps filing `ready-for-agent` issues for `sync` drift and never escalates it to the owner; every other finding still escalates on the third breach in 14 days (#2951).

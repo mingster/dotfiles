@@ -56,7 +56,7 @@
 # --auto-file runs --check plus tier0-audit FAIL rate and observation log (count >= 2), separates
 # auto-file domains from digest-only / needs-elon domains (receipt, model-family verdict drops,
 # architecture hot spots), and enforces global rate caps on P2/P3 (2/24h, 5/7d; P0/P1 always file), 24h post-close cooldown,
-# deduplication, 2-strike circuit breaker (3rd breach in 14d escalates to needs-elon + owner), and
+# deduplication, 2-strike circuit breaker (3rd breach in 14d escalates to needs-elon + owner; sync is exempt), and
 # brief-lint.sh validation on generated issue bodies. State lives in TEAM_AUDIT_AUTO_FILE_STATE
 # (default ~/.claude/state/team-audit-auto-file.json). Add --dry-run to preview without creating issues.
 #
@@ -410,6 +410,8 @@ RATE_CAP_EXEMPT = frozenset(("P0", "P1"))
 COOLDOWN_SECONDS = 24 * 3600
 STRIKE_WINDOW_SECONDS = 14 * 86400
 CIRCUIT_BREAKER_STRIKE = 3
+# Sync drift is expected after every template merge, so it never goes to the owner (#2951).
+CIRCUIT_BREAKER_EXEMPT = frozenset(("sync",))
 
 AUTO_FILE_DOMAINS = frozenset((
     "ci-perf",
@@ -625,6 +627,12 @@ def pick_allowed_file(domain, detail):
     return DEFAULT_ALLOWED_FILE.get(domain, "script/team-audit.sh")
 
 
+def strike_text(domain, strike_num):
+    if domain in CIRCUIT_BREAKER_EXEMPT:
+        return f"breach {strike_num} in 14d"
+    return f"strike {strike_num}/2 in 14d"
+
+
 def build_body(domain, fp, short_key, severity, detail, checked_at, strike_num, escalation=False):
     allowed_file = pick_allowed_file(domain, detail)
     verify_extra = DEFAULT_VERIFY_CMD.get(domain, "bash script/team-audit.sh --check")
@@ -635,7 +643,7 @@ def build_body(domain, fp, short_key, severity, detail, checked_at, strike_num, 
         )
     else:
         intro = (
-            f"Automated team-audit detected regression `{fp}` (severity {severity}, strike {strike_num}/2 in 14d, "
+            f"Automated team-audit detected regression `{fp}` (severity {severity}, {strike_text(domain, strike_num)}, "
             f"checked {checked_at})."
         )
     return (
@@ -918,10 +926,11 @@ for cand in candidates:
         state_dirty = True
 
     next_strike = len(active_strikes) + 1
-    if fp_state.get("circuit_broken") and next_strike < CIRCUIT_BREAKER_STRIKE:
+    breaker_exempt = domain in CIRCUIT_BREAKER_EXEMPT
+    if fp_state.get("circuit_broken") and (breaker_exempt or next_strike < CIRCUIT_BREAKER_STRIKE):
         fp_state["circuit_broken"] = False
         state_dirty = True
-    if fp_state.get("circuit_broken") or next_strike >= CIRCUIT_BREAKER_STRIKE:
+    if not breaker_exempt and (fp_state.get("circuit_broken") or next_strike >= CIRCUIT_BREAKER_STRIKE):
         fp_state["circuit_broken"] = True
         state_dirty = True
         esc_num = fp_state.get("escalation_issue")
@@ -995,7 +1004,7 @@ for cand in candidates:
 
     if dry_run:
         filed_events.append({"ts": now_str, "fp": fp, "issue": None, "title": title})
-        print(f"AUTO-FILE DRY-RUN FILE {fp}: would file \"{title}\" labels={labels_csv} (strike {next_strike}/2{past_cap})")
+        print(f"AUTO-FILE DRY-RUN FILE {fp}: would file \"{title}\" labels={labels_csv} ({strike_text(domain, next_strike)}{past_cap})")
         continue
 
     num, url, cerr = create_issue(title, labels, body)
@@ -1008,7 +1017,7 @@ for cand in candidates:
     active_strikes.append(now_str)
     fp_state["strikes"] = active_strikes
     state_dirty = True
-    print(f"AUTO-FILE FILED {fp}: {url} (labels={labels_csv}, strike {next_strike}/2{past_cap})")
+    print(f"AUTO-FILE FILED {fp}: {url} (labels={labels_csv}, {strike_text(domain, next_strike)}{past_cap})")
 
 if state_dirty and not dry_run:
     save_state_atomic(state_path, state)

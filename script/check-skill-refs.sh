@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Report each /<skill> a project doc names that has no skill behind it (#1476).
 # Usage: check-skill-refs.sh <project-dir>
-# Scans AGENTS.md, docs/ and .claude/ (Markdown). A name counts when a skill of that name sits under the
+# Scans AGENTS.md, docs/ and .claude/ (Markdown), but not .claude/worktrees/ (other checkouts, #2951). A name counts when a skill of that name sits under the
 # project, the user or the dotfiles trees. Built in commands, URL paths and file paths are not names.
 # A name needs two letters (so sed's /g is skipped). An unknown name counts only when written as the command (right after run/invoke/type, bare right after use, or right before "skill"), because a web route such as /account looks the same.
 # Exit: 0 clean, 1 a name has no skill, 2 usage.
@@ -50,7 +50,7 @@ files=()
 [ -f "$dir/AGENTS.md" ] && files+=("$dir/AGENTS.md")
 for sub in docs .claude; do
   [ -d "$dir/$sub" ] || continue
-  while IFS= read -r f; do files+=("$f"); done < <(find "$dir/$sub" -name '*.md' -type f -not -path "$dir/$sub/skills/*" -not -path "$dir/.claude/skills/*" | sort)
+  while IFS= read -r f; do files+=("$f"); done < <(find "$dir/$sub" -name '*.md' -type f -not -path "$dir/$sub/skills/*" -not -path "$dir/.claude/skills/*" -not -path "$dir/.claude/worktrees/*" | sort)
 done
 
 # Doubled blanks keep a leading blank for the next name after a match eats its trailing one.

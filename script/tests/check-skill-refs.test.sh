@@ -57,6 +57,18 @@ printf 'Fine.\n' >"$P/docs/notes.md"
 check; grep -q '\.claude/notes.md:1: /staging-review' "$TMP/check.log" && ok "a .claude file is scanned" || bad "a .claude file is not scanned"
 rm "$P/.claude/notes.md"
 
+# #2951: a worktree under .claude/worktrees is another checkout, so its old text is not this project's drift.
+mkdir -p "$P/.claude/worktrees/foo/docs"
+printf 'Run /staging-review now.\n' | tee "$P/.claude/worktrees/foo/CHANGELOG.md" >"$P/.claude/worktrees/foo/docs/notes.md"
+check && ok "a retired skill inside .claude/worktrees passes" || bad ".claude/worktrees is scanned: $(tail -3 "$TMP/check.log")"
+printf 'Run /staging-review now.\n' >"$P/docs/notes.md"
+if check; then bad "a retired skill outside .claude/worktrees passes"; else
+  grep -q ' docs/notes.md:1: /staging-review' "$TMP/check.log" && ! grep -q 'worktrees/foo' "$TMP/check.log" \
+    && ok "a retired skill outside .claude/worktrees still fails, and only that file is named" || bad "wrong files named: $(tail -3 "$TMP/check.log")"
+fi
+rm -r "$P/.claude/worktrees"
+printf 'Fine.\n' >"$P/docs/notes.md"
+
 printf 'Run /staging-review now.\n' >>"$P/AGENTS.md"
 check; grep -q 'AGENTS.md:[0-9]*: /staging-review' "$TMP/check.log" && ok "AGENTS.md is scanned" || bad "AGENTS.md is not scanned"
 sed -i.bak '/staging-review/d' "$P/AGENTS.md" && rm "$P/AGENTS.md.bak"
