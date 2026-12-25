@@ -13,7 +13,7 @@ Open one audit issue that states:
 
 - **Surface:** the screen or journey, with its start point and the moment the user has succeeded.
 - **Persona:** one persona card from the project's `docs/agents/ui-walk-facts.md` (a first-day merchant or a first-day customer, their trade, and what they came to do). Audit two cards only when both use the surface.
-- **Platforms:** each client in scope (iOS, Android, chat app, web), and each one left out with the reason. Web is an extra surface, never a replacement for a phone the product ships on.
+- **Platforms:** each client in scope (iOS, Android, chat app, web), and each one left out with the reason. An embedded or mini-app webview the project ships (such as LIFF) is always in scope when it shows this surface: its interface differs from Web, iOS and Android. Web is an extra surface, never a replacement for a phone the product ships on.
 - **Jobs:** the jobs the persona came to do, in their words.
 
 Take what the request and repo already answer. Done when both muggles could start from the persona, the jobs and a device alone.
