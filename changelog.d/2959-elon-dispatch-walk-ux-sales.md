@@ -1,0 +1,1 @@
+The coordinator guide now sends every UI walk's screenshots to `ux-uat` (trust checks T1 to T4, plus Gate E when a screen changes) and to `bot:sales-agent` (T3 and T4), and `qa-sdet` waits for both before a PASS (#2959).
