@@ -1,0 +1,1 @@
+- `script/shellcheck-dotfiles.sh`: skip ShellCheck's dataflow analysis when the installed version allows it, which cuts the scan time by about half. SC2218 (function called before it is defined) no longer fails the run (#3017).

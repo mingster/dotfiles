@@ -50,6 +50,10 @@ if [ "$rc" -eq 2 ]; then ok "unexpected argument exits 2"; else bad "unexpected 
 # A stub ShellCheck records its arguments: every file once, both flags, at most 4 processes.
 cat >"$tmp/bin/shellcheck" <<'STUB'
 #!/usr/bin/env bash
+if [ "$1" = --help ]; then
+  [ -n "${STUB_OLD:-}" ] || echo '  --extended-analysis=mode   Perform dataflow analysis'
+  exit 0
+fi
 log=$(mktemp "$STUB_LOG/call.XXXXXX")
 printf '%s\n' "$@" >"$log"
 [ -z "${STUB_KILL:-}" ] || kill -9 $$
@@ -71,6 +75,18 @@ for log in "$tmp"/log/call.*; do
 done
 if [ "$calls" -eq 4 ]; then ok "4 ShellCheck processes"; else bad "$calls ShellCheck processes, want 4"; fi
 if $flags; then ok "every process gets -x --severity=error"; else bad "a process misses -x or --severity=error"; fi
+if [ "$(cat "$tmp"/log/call.* | grep -Fxc -- '--extended-analysis=false')" -eq 4 ]; then
+  ok "every process skips dataflow analysis"
+else
+  bad "a process misses --extended-analysis=false"
+fi
+
+# ShellCheck before 0.10.0 does not know the flag: it must not be passed, and every file is still checked.
+mkdir "$tmp/log-old"
+if ! PATH="$tmp/bin:$PATH" STUB_LOG="$tmp/log-old" STUB_OLD=1 run >/dev/null 2>&1; then bad "old ShellCheck run exits non-zero"; fi
+if grep -Fq -- '--extended-analysis' "$tmp"/log-old/call.*; then bad "old ShellCheck gets the flag"; else ok "old ShellCheck does not get the flag"; fi
+cat "$tmp"/log-old/call.* | grep -v '^-' | sort >"$tmp/got-old"
+if diff "$tmp/want" "$tmp/got-old"; then ok "old ShellCheck still checks every file"; else bad "old ShellCheck checked files differ"; fi
 
 if PATH="$tmp/bin:$PATH" STUB_LOG="$tmp/log" STUB_KILL=1 run >/dev/null 2>&1; then
   bad "killed ShellCheck exits 0"
