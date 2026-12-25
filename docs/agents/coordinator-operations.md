@@ -83,7 +83,7 @@ Host names, 1-minute load ceilings and roles live in the private fleet-watch con
 
 ## Walk and Audit dispatch
 
-The coordinator starts each `muggle` by hand, with no label, in a scratch folder on its own host: one per platform for a Walk, two on different model families for an Audit. The start command and the blind brief rules are in `templates/agent-team/docs/agents/elon-dispatch.md`, Walk and Audit dispatch. The order of the tests, and what stops a release, is the flowchart in [Pipeline gates](pipeline-gates.md#testing-process-gate-walk-audit).
+The coordinator starts each `muggle` by hand, with no label, in a scratch folder on its own host or, with `--on <host>`, on the host that runs the simulator: one per platform for a Walk, two on different model families for an Audit. The start command and the blind brief rules are in `templates/agent-team/docs/agents/elon-dispatch.md`, Walk and Audit dispatch. The order of the tests, and what stops a release, is the flowchart in [Pipeline gates](pipeline-gates.md#testing-process-gate-walk-audit).
 
 * `release-manager` sends `Ready for Walk: staging <sha>` after `Smoke passed` on a UI release. Start the Walk then; do not wait for regression.
 * Pass each `muggle` report to `qa-sdet`, who confirms the findings, files the fixes and posts `UX-UI-WALK: PASS` or `UX-UI-WALK: HOLD`.

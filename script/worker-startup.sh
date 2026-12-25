@@ -68,6 +68,8 @@
 # skipDangerousModePermissionPrompt in that host's Claude settings.json (claude_settings_pin, #2818). An unreadable or
 # malformed settings.json exits 2 and keeps its bytes. After the start, an interactive Claude prompt on the worker screen
 # (the auto mode offer, trust, onboarding, sign in) stops the dispatch and exits 11, last stderr line "claude-prompt: ...".
+# A muggle start needs --worktree-path <scratch folder>, outside any git repo. With --on ENV that folder is on ENV, which must
+# also be the host's ssh name: the folder is checked and its hook entry written and tried there over ssh, else no start (#2953).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -1356,7 +1358,7 @@ muggle_brief_spec() { # <spec_file> <title> -> prints the brief copy's path
   local out
   out=$(mktemp "${WORKER_BRIEF_DIR:-${TMPDIR:-/tmp}}/worker-startup-muggle.XXXXXX") || { echo "cannot write the spec copy" >&2; return 1; }
   {
-    printf 'Read %s before anything else. It is the only file outside this folder you may open.\n' "$HOME/.claude/agents/muggle.md"
+    printf 'Read %s before anything else. It is the only file outside this folder you may open.\n' "${muggle_home:-$HOME}/.claude/agents/muggle.md"
     printf 'This folder is your scratch folder: save your screenshots and report.md here.\n\n'
     cat "$1"
   } >"$out"
@@ -1375,12 +1377,61 @@ muggle_brief_lint() { # <spec_file>: prints the offending lines and returns 1
   return 1
 }
 
-# The scratch folder a muggle starts in: on this host, existing and outside every git repo.
+# Runs one of the two functions below on another host. The function and its arguments go over stdin, so that host needs no
+# new script and its login shell never reads the arguments.
+muggle_ssh() { # <host> <function> <arg>...
+  local host=$1 fn=$2
+  shift 2
+  ssh -o BatchMode=yes -o ConnectTimeout=10 -- "$host" bash -s <<<"$(declare -f "$fn"); $fn$(printf ' %q' "$@")"
+}
+
+# The checks of muggle_scratch_check on the host itself. Prints its home and the folder's real path.
+muggle_remote_check() { # <scratch>
+  local real git_says
+  real=$(cd "$1" 2>/dev/null && pwd -P) || { echo "the muggle scratch folder does not exist there: $1" >&2; return 1; }
+  if git_says=$(LC_ALL=C git -C "$real" rev-parse --git-dir 2>&1); then
+    echo "refused: the muggle scratch folder $real is inside a git repo, where the code is in reach" >&2
+    return 1
+  fi
+  # Only this answer means "no repo": a missing git or a repo another user owns also fails.
+  case "$git_says" in
+    *"not a git repository"*) ;;
+    *) echo "refused: git could not tell whether $real is inside a repo: $git_says" >&2; return 1 ;;
+  esac
+  if [ ! -f "$HOME/.claude/agents/muggle.md" ] || [ ! -f "$HOME/.claude/hooks/guard-bash.py" ]; then
+    echo "no $HOME/.claude/agents/muggle.md or guard-bash.py there: run ~/dotfiles/script/agent-team.sh machine on that host first" >&2
+    return 1
+  fi
+  printf 'muggle-home=%s\nmuggle-scratch=%s\n' "$HOME" "$real"
+}
+
+# Writes the hook entry, then runs it once on a search of /, which only the muggle rules deny. A host with no python3 or an
+# older guard-bash.py would let everything through, so no denial means no start.
+muggle_remote_write() { # <scratch> <settings json> <hook command>
+  local answer
+  mkdir -p "$1/.claude" && printf '%s\n' "$2" >"$1/.claude/settings.json" || return 1
+  answer=$(cd "$1" && printf '{"tool_name":"Grep","tool_input":{"pattern":"x","path":"/"},"cwd":"%s"}' "$1" | sh -c "$3")
+  case "$answer" in
+    *'"permissionDecision": "deny"'*) ;;
+    *) echo "the hook entry does not hold a muggle there: check python3 and pull ~/dotfiles on that host" >&2; return 1 ;;
+  esac
+}
+
+# The scratch folder a muggle starts in: existing and outside every git repo, on this host or on the --on host (#2953).
+# A remote check sets muggle_home and muggle_scratch to that host's own paths.
+muggle_home='' muggle_scratch=''
 muggle_scratch_check() { # <scratch> <environment>
   local scratch=$1 role_file="$HOME/.claude/agents/muggle.md" guard="$HOME/.claude/hooks/guard-bash.py"
   [ -n "$scratch" ] || die "a muggle starts in a scratch folder outside any repo: pass --worktree-path <folder>"
-  [ -z "$2" ] || die "a muggle starts on this host only, not --on $2: the scratch folder and its hook entry are local"
   case "$scratch" in /*) ;; *) die "worktree path must be absolute" ;; esac
+  if [ -n "$2" ]; then
+    local seen
+    seen=$(muggle_ssh "$2" muggle_remote_check "$scratch") || die "the muggle scratch folder check failed on $2 (over ssh)"
+    muggle_home=$(sed -n 's/^muggle-home=//p' <<<"$seen")
+    muggle_scratch=$(sed -n 's/^muggle-scratch=//p' <<<"$seen")
+    case "$muggle_home:$muggle_scratch" in /*:/*) return 0 ;; esac
+    die "the muggle scratch folder check on $2 gave no clear answer"
+  fi
   [ -d "$scratch" ] || die "the muggle scratch folder does not exist: $scratch"
   ! git -C "$scratch" rev-parse --git-dir >/dev/null 2>&1 \
     || die "refused: the muggle scratch folder $scratch is inside a git repo, where the code is in reach"
@@ -1391,13 +1442,19 @@ muggle_scratch_check() { # <scratch> <environment>
 # The folder gets its own hook entry: the host's entry covers Bash and the file tools only, and the muggle policy must
 # also see Glob, Grep and every other tool. MUGGLE_SCRATCH makes guard-bash.py apply that policy whatever the brief
 # says. Orca takes the folder as a folder workspace (adding it twice is fine). Only Claude runs these hooks (#1940).
-muggle_scratch_setup() { # <scratch> <agent>
-  local scratch=$1 cmd
-  cmd="MUGGLE_SCRATCH=$(printf '%q' "$scratch") python3 $(printf '%q' "$HOME/.claude/hooks/guard-bash.py")"
-  mkdir -p "$scratch/.claude" || die "cannot write $scratch/.claude"
-  jq -n --arg cmd "$cmd" '{hooks: {PreToolUse: [{matcher: "*", hooks: [{type: "command", command: $cmd}]}]}}' \
-    >"$scratch/.claude/settings.json" || die "cannot write $scratch/.claude/settings.json"
-  "$orca" repo add --path "$scratch" --kind folder --json >/dev/null 2>&1 \
+muggle_scratch_setup() { # <scratch> <agent> <environment>
+  local scratch=$1 cmd json
+  cmd="MUGGLE_SCRATCH=$(printf '%q' "$scratch") python3 $(printf '%q' "${muggle_home:-$HOME}/.claude/hooks/guard-bash.py")"
+  json=$(jq -n --arg cmd "$cmd" '{hooks: {PreToolUse: [{matcher: "*", hooks: [{type: "command", command: $cmd}]}]}}') \
+    || die "cannot build the muggle hook entry"
+  if [ -n "$3" ]; then
+    muggle_ssh "$3" muggle_remote_write "$scratch" "$json" "$cmd" >&2 \
+      || die "cannot set up the muggle hook entry in $scratch on $3"
+  else
+    mkdir -p "$scratch/.claude" || die "cannot write $scratch/.claude"
+    printf '%s\n' "$json" >"$scratch/.claude/settings.json" || die "cannot write $scratch/.claude/settings.json"
+  fi
+  "$orca" repo add --path "$scratch" --kind folder ${3:+--environment "$3"} --json >/dev/null 2>&1 \
     || die "Orca did not take $scratch as a folder workspace (orca repo add --kind folder)"
   [ "$2" = claude ] || echo "worker-startup: WARNING: a $2 muggle is not held by the read hook (only Claude runs it, #1940)" >&2
 }
@@ -2593,7 +2650,7 @@ run_mode() {
       || die "$start_role is not a builder: pass --agent and --model (see .orca/presets.json)"
     if [ "$start_role" = muggle ]; then
       muggle_scratch_check "$wt" "$environment"
-      wt=$(cd "$wt" && pwd -P) # the real path, so Orca and the hook entry name one folder (/tmp is a link on macOS)
+      wt=${muggle_scratch:-$(cd "$wt" && pwd -P)} # the real path, so Orca and the hook entry name one folder (/tmp is a link on macOS)
     fi
   elif [ -n "$route_override" ]; then
     [ -n "$agent" ] && [ -n "$model" ] || usage_run
@@ -2917,7 +2974,7 @@ run_mode() {
   local brief
   brief=$(cat "$spec")
   pr_review_gates_launch_record_worktree "$wt" "$agent" "$model"
-  [ "$start_role" != muggle ] || muggle_scratch_setup "$wt" "$agent"
+  [ "$start_role" != muggle ] || muggle_scratch_setup "$wt" "$agent" "$environment"
   case "$agent:$start_role" in
     *:muggle) ;; # a scratch folder has no git hooks to install
     antigravity:*|grok:*)
