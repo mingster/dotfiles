@@ -1,0 +1,1 @@
+ux-ui-walk and the quality gates guide now require decoding every camera-facing QR code as rendered and opening its URL live. A QR that was not decoded is NOT RUN, and a bare code or broken link is a P1 HOLD (#2973).

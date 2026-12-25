@@ -1,6 +1,6 @@
 # Quality gates for web projects
 
-Read this before adding or changing lint rules, biome config, or eslint config in a web project bootstrapped with agent-team.sh, and before opening or verifying a PR that changes an interactive control or a validation error on any platform.
+Read this before adding or changing lint rules, biome config, or eslint config in a web project bootstrapped with agent-team.sh, and before opening or verifying a PR that changes an interactive control, a validation error or a QR code on any platform.
 
 ## Owner mindset and four questions (owner 2026-12-22)
 
@@ -18,6 +18,14 @@ A builder answers under `## Self-check` with evidence: the exact buttons tapped 
 **No Lying Errors:** each failure cause has its own factual message and a negative-path test. Never a generic catch-all or a fake value, such as all closed hours for a facility mismatch. A sign-in error may stay generic where the cause would reveal whether an account exists.
 
 `script/pr-review.sh` rejects helper-only or mocked-out UI proof, and lying errors, with `Review: FAIL` and `Class: lazy-test`. The builder then stops and reports, as for `design`.
+
+## Real QR Payload Proof
+
+A camera-facing QR code is one a phone or tablet camera scans. It must hold an absolute URL that opens the intended page.
+
+- **Builder tests:** assert the exact payload is a valid absolute URL with the intended origin and path. Never mock the QR renderer to assert a bare code or short string.
+- **E2E and QA:** on every screen that shows a QR code, decode the rendered SVG or image with no mock, then open the decoded URL live. It must land on the intended page: no wrong origin, no 404, no empty path, no `localhost` on a deployed host. Not decoded and opened is NOT RUN, never PASS.
+- **In-app scanner tokens:** a bare token is allowed only when the app's own scanner reads it and the project's allowlist names it. Still decode it and match it to that entry. Every other QR counts as camera-facing.
 
 ## Pre-PR check script
 

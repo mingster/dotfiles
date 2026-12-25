@@ -73,6 +73,14 @@ A walk is a live hunt, not a screenshot tour. The muggle makes these five moves 
 
 `qa-sdet` sends back a zero finding report without that list. Until the list arrives, S5 is NOT RUN.
 
+**QR Code Decode & Live Open (S1, mandatory):** a QR code claims "scan me and you get there". On every screen in the walk, form or not, that shows a QR code meant for a phone or tablet camera:
+
+1. Decode the QR as rendered, from the live screen or its screenshot. Never pass it on looks, or on a link printed beside it. A muggle with no decoder saves the screenshot, and `qa-sdet` decodes it and opens the URL in Gate G.
+2. Open the decoded URL live and save a screenshot of the page it lands on. It must be the page the screen promises: never a bare code or number, an empty path, a 404, or `localhost` on a deployed host.
+3. Report the screen, the decoded text and the landing page for each QR.
+
+A camera-facing QR that was not decoded and opened is NOT RUN, never PASS. One that holds a bare code, a broken URL, the wrong origin or a 404 is P1 and an automatic HOLD. A token read only by the app's own scanner may be a bare code only when the project allowlists it; still decode it and match it to that entry.
+
 ## Six structural rules
 
 ### 1. Scenario missions
@@ -161,6 +169,7 @@ Every gate runs on a FULL walk; a DELTA walk runs each gate on the changed scree
 
 - Two actors in two sessions: the second sees the first's change through SSE or push without a manual refresh, and a value saved on Web admin shows at once on the consumer or mobile surface.
 - Each outbound email and LINE message meets the channel contract: right recipient, no raw keys, no inline base64 images, links that resolve.
+- Each camera-facing QR code passes QR Code Decode & Live Open (S1): `qa-sdet` decodes it again and confirms the origin and destination. Not decoded and opened is NOT RUN; a bare code, broken URL, wrong origin or 404 is P1 HOLD.
 
 ### Gate H: Dead ends and technical cleanliness (`qa-sdet`)
 
