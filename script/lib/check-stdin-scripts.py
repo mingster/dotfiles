@@ -171,7 +171,11 @@ def allowlist(root):
 
 
 def scan(root):
-    allowed = allowlist(root)
+    try:
+        allowed = allowlist(root)
+    except (OSError, ValueError) as exc:
+        yield f"W\t{LIST_FILE} in {root} was not read, so its repo was not checked ({type(exc).__name__})"
+        return
     for top in ("bin", "script"):
         for path in sorted((root / top).rglob("*")):
             rel = path.relative_to(root)

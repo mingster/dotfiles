@@ -45,6 +45,7 @@ while kill -0 "$audit_pid" 2>/dev/null; do
 done
 wait "$audit_pid" 2>/dev/null
 rc=$?
+trap - TERM INT # the audit is gone, so its PID may belong to another process
 [ "$stopped" -eq 0 ] || rc=124
 output=$(cat "$audit_out")
 # 124: a check ran into a time limit, or the audit was stopped above. The brief prints every WARN line.

@@ -565,6 +565,9 @@ assert_match "safe scripts and this repo's own scripts leave the audit clean" "$
 printf 'def broken(:\n' > "$P/script/ok-argv.py"
 audit_p
 assert_match "a script that cannot be parsed is a WARN" "$out" "$code" 0 '^WARN stdin-scripts: script/ok-argv.py in .* was not checked \(SyntaxError\)$'
+printf '\377\n' > "$P/script/stdin-filters.list"
+out=$(python3 "$here/lib/check-stdin-scripts.py" "$P" "$here/.." 2>&1); code=$?
+assert_match "an unreadable allowlist is a WARN and the next repo is still checked" "$out" "$code" 0 '^W.script/stdin-filters.list in .* was not read'
 
 # R12. #2995: a small time budget stops the slow check early and the audit still ends inside that budget
 slow="$tmp/slow"; mkdir -p "$slow"
