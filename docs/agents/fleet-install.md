@@ -118,7 +118,7 @@ If a daemon ignores that signal, look at it before doing anything stronger.
 `script/weekly-cache-clean.sh`, called by `wrap-up.sh --daily` (#2215 decision 5A). Each part (npm, playwright, bun,
 caches, yay, xcode, simulators, tmp) acts when its own stamp (`weekly-cache-clean-<part>.stamp` in the agent-team state
 folder) is 7 or more days old, so a missed day runs next time. Free space under `WRAP_UP_LOW_DISK_GB` (default 100)
-makes every part due after 1 day (24 hours) instead of 7, so a low disk is cleaned daily but never on every round (owner decision). The node-modules-store prune runs on every daily round. On macOS the caches part
+makes every part due after 1 day (24 hours) instead of 7, so a low disk is cleaned daily but never on every round (owner decision). The node-modules-store prune runs on every daily round, and once more at the start of it (see "Cleaning up" below). On macOS the caches part
 also removes Library/Caches entries untouched for 30 days, unless a process uses them or they are links.
 The daily round log gets one line: ran (with the space freed), not due, partial (with what was skipped) or failed.
 The full listing is in the daily detail log.
@@ -292,20 +292,69 @@ moving the changed clone to `retired/`.
 
 ### Cleaning up
 
-`nm_store_prune` (run by `weekly-cache-clean.sh` on every daily round, and by the Linux daily disk round) removes, per
-project, all but the two newest key entries, old temp folders, dead locks, and old `retired/` folders:
+`nm_store_prune` removes key entries no checkout needs, old temp folders, dead locks, and old `retired/` folders. It runs
+at the start of every `wrap-up.sh --daily` round, before the Orca and load checks that can end a round early (at most
+`WRAP_UP_STORE_PRUNE_LIMIT` seconds, default 60), again in `weekly-cache-clean.sh` at the end of the round, and in the
+Linux daily disk round.
 
-- A `retired/` folder goes after `NODE_MODULES_STORE_RETIRED_MINUTES` (default 1440, 24 hours).
-- While free space is under `WRAP_UP_LOW_DISK_GB`, `weekly-cache-clean.sh` uses
-  `NODE_MODULES_STORE_LOW_DISK_RETIRED_MINUTES` instead (default 60).
-- A `retired/` folder that a process has a file or working directory open in stays. When `lsof` fails, all of them stay
-  and the run reports it. A host with no `lsof` goes by age alone.
+- Per project the newest key entry stays, and so does every key a checkout on this host references: the stamp of its
+  clone, a legacy link, or the key its lockfile gives now. Checkouts are the worktrees under the workspaces root and
+  `~/orca-rh`, the repos under `~/projects`, and every other worktree git lists for those. When one of these roots cannot
+  be read, no key entry goes.
+- A `retired/` folder goes after `NODE_MODULES_STORE_RETIRED_MINUTES` (default 15). A key entry younger than that stays
+  too, because a checkout may still be cloning it.
+- An entry that a process has a file or working directory open in stays. When `lsof` fails, all of them stay and the run
+  reports it. A host with no `lsof` goes by age alone.
+
+Removing an entry never breaks a checkout, because its `node_modules` is a clone. The next checkout on that lockfile
+installs the entry again.
 
 By hand:
 
 - An old clone or real `node_modules` moves to `<store>/retired/<project>-<timestamp>.XXXXXX/node_modules`.
 - To remove an entry or a retired folder, make it writable first: `chmod -R u+w <path> && rm -rf <path>`.
 - Remove an entry only when no worktree uses it: `find <worktrees> -maxdepth 3 -name .node-modules-store-key -path '*/node_modules/*' -exec cat {} +`.
+
+### Sharing the store with a main checkout
+
+A main checkout under `~/projects/<repo>` whose `node_modules` came from a plain `bun install` holds its own full copy.
+Swap it for a clone of the store entry, once per package folder, while nothing runs in that checkout:
+
+```bash
+. ~/dotfiles/script/lib/node-modules-store.sh
+nm_store_link --relink-real ~/projects/<repo>/web
+```
+
+The old folder moves to `retired/`, and the prune deletes it after 15 minutes. Copy out anything you changed inside it by
+hand first. From then on a new lockfile gets a new clone the next time `worker-startup.sh --host-check` runs.
+
+## Idle build output, check worktrees and main checkouts
+
+`script/wrap-up-fleet.sh`, called by `wrap-up.sh --daily` (#2435, #2972). Preview with
+`WRAP_UP_PROJECTS_ROOT=~/projects bash script/wrap-up-fleet.sh`. Only `--apply` removes. Three steps:
+
+1. Dead review locks. A `_review-pr*.lock` folder in `~/orca/workspaces/<repo>/` goes when it is over 2 hours old and its
+   pid is dead or was never written. A lock with a live pid always stays.
+2. Build and test output, at the top level or one folder down:
+
+   | Where | Removed |
+   |-------|---------|
+   | Check worktrees (`~/orca/workspaces/<repo>/_checks`, `_checks-N`) | `.next`, `test-results`, `playwright-report`, `node_modules/.cache` |
+   | Main checkouts (`~/projects/<repo>` with a `.agents/head-checks.conf`) | the same, plus `android/.gradle` and `android/app/build` |
+
+3. `web/.next` and `marketing/.next` in the other worktrees, only while no Next server or build runs on the host.
+
+What step 2 never touches:
+
+- A check worktree whose lock is held. The script takes the lock `head-checks.sh` uses and keeps it while it deletes.
+- Output in a package folder (`web/`, or the whole checkout for output at the top level) that a process works in or has a
+  file open in. While any Next process runs on the host, or the process list cannot be read, the whole checkout must be free.
+- A checkout with uncommitted edits to tracked files, output git does not ignore, output with a tracked file in it, and
+  links.
+- Everything, when `lsof` is missing or fails.
+
+Main checkouts are cleaned only when the caller sets `WRAP_UP_PROJECTS_ROOT`. The daily round sets it to `~/projects`
+unless it is already set.
 
 ## Finished worktree removal
 

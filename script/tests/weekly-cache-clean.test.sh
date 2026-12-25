@@ -8,7 +8,7 @@ script="$root/script/weekly-cache-clean.sh"
 tmp=$(mktemp -d)
 trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 unset NODE_MODULES_STORE # every case uses the temp HOME's default store, never the host's
-unset NODE_MODULES_STORE_RETIRED_MINUTES NODE_MODULES_STORE_LOW_DISK_RETIRED_MINUTES NM_STORE_LSOF
+unset NODE_MODULES_STORE_RETIRED_MINUTES NM_STORE_LSOF
 fails=0
 check() { local name=$1; shift; if "$@"; then echo "ok: $name"; else echo "FAIL: $name"; fails=$((fails+1)); sed 's/^/  | /' "$tmp/output"; fi; }
 has() { grep -qF -- "$1" "$tmp/output"; }
@@ -501,7 +501,7 @@ check 'dry run lists the old retired entry' has "would remove $st/retired/gone (
 check 'dry run keeps the store' test -d "$old" -a -d "$st/retired/gone" -a ! -w "$old/node_modules/pkg"
 store_fixture; clean
 check 'apply removes the old read only key and retired entry' test ! -e "$old" -a ! -e "$st/retired/gone"
-check 'apply keeps the newest two keys' test -d "$st/proj/111111111111111111111111" -a -d "$st/proj/222222222222222222222222"
+check 'apply keeps only the newest unreferenced key' test -d "$st/proj/111111111111111111111111" -a ! -e "$st/proj/222222222222222222222222"
 check 'apply with the store prune advances the stamp' fresh_stamp
 store_fixture; rm -rf "$tmp/external5"; mv "$st" "$tmp/external5"; ln -s "$tmp/external5" "$st"; clean
 check 'a linked store is left alone' test -d "$tmp/external5/proj/333333333333333333333333" -a -d "$tmp/external5/retired/gone"
@@ -615,15 +615,15 @@ store_fixture; age_stamp 1; clean
 check 'with fresh weekly stamps the store prune still removes the old key' test ! -e "$old"
 check 'with fresh weekly stamps the weekly parts are not due' has 'npm: not due'
 
-# #2835: a low disk cuts the retired/ age from 24 hours to 60 minutes.
+# #2972: the retired/ age is 15 minutes, on a low disk or not.
 ago_touch() { local at=$(($(date +%s) - $1 * 60)); touch -t "$(date -r "$at" +%Y%m%d%H%M.%S 2>/dev/null || date -d "@$at" +%Y%m%d%H%M.%S)" "$2"; }
 retired_fixture() { setup; rt=$HOME/.node-modules-store/retired; mkdir -p "$rt/two-hours" "$rt/half-hour"; ago_touch 120 "$rt/two-hours"; ago_touch 30 "$rt/half-hour"; }
 retired_fixture; clean
-check 'a healthy disk keeps a 2 hour old retired entry' test -d "$rt/two-hours" -a -d "$rt/half-hour"
+check 'a healthy disk removes retired entries over 15 minutes old' test ! -e "$rt/two-hours" -a ! -e "$rt/half-hour"
 retired_fixture; low
-check 'LOW_DISK removes a 2 hour old retired entry and keeps a 30 minute one' test ! -e "$rt/two-hours" -a -d "$rt/half-hour"
-retired_fixture; NODE_MODULES_STORE_LOW_DISK_RETIRED_MINUTES=180 low
-check 'the LOW_DISK retired age can be set' test -d "$rt/two-hours"
+check 'and so does LOW_DISK' test ! -e "$rt/two-hours" -a ! -e "$rt/half-hour"
+retired_fixture; NODE_MODULES_STORE_RETIRED_MINUTES=60 low
+check 'the retired age can be set' test ! -e "$rt/two-hours" -a -d "$rt/half-hour"
 
 # #2583 D: age-based Library/Caches part (macOS). Stale entries are targeted; fresh, in-use and linked entries are kept.
 lib_fixture() {

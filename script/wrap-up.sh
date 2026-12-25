@@ -275,6 +275,23 @@ extras_limit() {
   [ "$limit" -ge 10 ] || limit=$((now < 10 ? now : 10))
   [ "$limit" -le "${WRAP_UP_DAILY_TOOL_TIMEOUT:-120}" ] || limit=${WRAP_UP_DAILY_TOOL_TIMEOUT:-120}
 }
+# The node-modules-store prune at the start of a daily round. What its limit cuts off waits for the weekly cleanup at the end
+# of the round, which runs the same prune. A link or an unreadable list it refuses (2) is named in the detail log.
+daily_store_prune() {
+  local mode=--apply out rc=0 line
+  [ -d "${NODE_MODULES_STORE:-$HOME/.node-modules-store}" ] || return 0
+  [ "${scheduled_dry:-0}" != 1 ] || mode=--dry-run
+  daily_detail=$detail_file
+  # shellcheck disable=SC2016 # $1 and $2 belong to the child
+  out=$(run_limited "${WRAP_UP_STORE_PRUNE_LIMIT:-60}" bash -c '. "$1"; nm_store_prune "$2"' _ \
+    "$here/lib/node-modules-store.sh" "$mode" 2>&1) || rc=$?
+  while IFS= read -r line; do [ -z "$line" ] || daily_say "store: $line"; done <<< "$out"
+  case "$rc" in
+    0|2) ;;
+    124) round_defer 'store prune' 'timed out' ;;
+    *) round_log "node-modules-store prune exit $rc" ;; # logged only, like the same prune in the weekly cleanup
+  esac
+}
 # Sets extras_note and extras_fail; returns 1 when a package cache cleaner failed. <budget seconds left> <detail file>
 # The caches go first: they free the most, and the log search can take minutes on a full disk (#2864).
 daily_extras() {
@@ -307,7 +324,8 @@ daily_extras() {
     if [ "$node_rc" -eq 124 ]; then round_defer 'node prune' 'timed out'
     elif [ "$node_rc" -ne 0 ]; then fail="${fail:+$fail, }prune-node-versions exit $node_rc"; fi
   fi
-  # web/.next and marketing/.next stay while any next process runs, and go when the host is idle (#2435).
+  # Idle build and test output under the workspaces root (#2435), its check worktrees and the main checkouts under
+  # ~/projects, and dead review locks (#2972). The script alone never touches ~/projects: the root is handed over here.
   local next_script next_out next_rc=0 next_mode=--apply next_root=${WRAP_UP_NEXT_ROOT:-${WRAP_UP_WORKSPACES_ROOT:-$HOME/orca/workspaces}}
   extras_limit 1
   next_script=${WRAP_UP_NEXT_PRUNE:-$here/wrap-up-fleet.sh}
@@ -315,7 +333,8 @@ daily_extras() {
   if [ ! -x "$next_script" ]; then :
   elif [ "$limit" -lt 10 ]; then daily_say 'Skip next cache prune: round budget spent'; round_defer 'next cache prune' 'round budget spent'
   else
-    next_out=$(run_limited "$limit" "$next_script" "$next_mode" "$next_root" 2>&1) || next_rc=$?
+    next_out=$(WRAP_UP_PROJECTS_ROOT=${WRAP_UP_PROJECTS_ROOT:-$HOME/projects} \
+      run_limited "$limit" "$next_script" "$next_mode" "$next_root" 2>&1) || next_rc=$?
     while IFS= read -r f; do [ -z "$f" ] || daily_say "next: $f"; done <<< "$next_out"
     if [ "$next_rc" -eq 124 ]; then round_defer 'next cache prune' 'timed out'
     elif [ "$next_rc" -ne 0 ]; then fail="${fail:+$fail, }wrap-up-fleet exit $next_rc"; fi
@@ -517,6 +536,8 @@ scheduled_round() {
     if [ "${scheduled_dry:-0}" = 1 ]; then sync_checkouts "$round_state" 1
     else sync_checkouts "$round_state" 0 >> "$detail_file" 2>&1; fi
     [ -z "$sync_deferred$sync_kept" ] || round_log "sync: $sync_deferred${sync_deferred:+${sync_kept:+; }}$sync_kept"
+    # Here, not only in the weekly cleanup at the end, so a round that stops at Orca or load still frees the store (#2972).
+    daily_store_prune
   fi
 
   orca_dir=$(find_orca_dir)

@@ -5,10 +5,10 @@
 # lockfile hash plus the Prisma schema hash), building the entry once under a per key lock. The clone carries a
 # .node-modules-store-key stamp. A missing node_modules, a symbolic link, or a clone of another key is (re)cloned, the
 # old clone moving into <store>/retired/; a real folder with no stamp stays unless --relink-real, which also moves it
-# there. A retired/ entry is kept for NODE_MODULES_STORE_RETIRED_MINUTES (default 1440, 24 hours; weekly-cache-clean.sh
-# passes 60 on a low disk), and longer while a process has it open. After a new clone the project's own postinstall runs
-# in the package dir.
-# nm_store_prune [--dry-run|--apply] (default dry run) is that cleanup (#2386), called by weekly-cache-clean.sh.
+# there. A retired/ entry is kept for NODE_MODULES_STORE_RETIRED_MINUTES (default 15), and longer while a process has it
+# open. After a new clone the project's own postinstall runs in the package dir.
+# nm_store_prune [--dry-run|--apply] (default dry run) is that cleanup (#2386, #2972), called by wrap-up.sh --daily and
+# weekly-cache-clean.sh. Per project it keeps the newest key and every key a checkout on this host references.
 # Store root: NODE_MODULES_STORE, default ~/.node-modules-store. An entry is <store>/<project>/<key>/, a copy of the
 # project's files with node_modules beside them, so links the postinstall writes inside node_modules resolve there.
 # Plain bash 3.2: the remote heavy check sends this file's text to the remote host ahead of its own script.
@@ -264,8 +264,43 @@ nm_store_prune_rm() {
   [ ! -e "$target" ] || { echo "could not remove $target"; return 1; }
 }
 
-nm_store_prune_project() { # <dry: 0|1> <project store dir>: 0 done, 1 a removal failed, 2 a link was refused
-  local dry=$1 dir=$2 path name key kept=0 failed=0 refused=0
+# Checkouts on this host whose packages may come from the store: every worktree under the workspaces root and ~/orca-rh,
+# every repo under the projects root, and whatever else git lists as a worktree of one of those.
+nm_store_checkouts() {
+  local ws=${WRAP_UP_WORKSPACES_ROOT:-$HOME/orca/workspaces} projects=${WRAP_UP_PROJECTS_ROOT:-$HOME/projects}
+  local rh=${WRAP_UP_ORCA_RH_ROOT:-$HOME/orca-rh} dir
+  for dir in "$ws" "$projects" "$rh"; do
+    [ ! -d "$dir" ] || [ -r "$dir" ] && continue
+    echo "node-modules-store: cannot read $dir" >&2; return 1
+  done
+  for dir in "$ws"/*/ "$ws"/*/*/ "$projects"/*/ "$rh"/*/ "$rh"/*/*/; do
+    [ -d "$dir" ] || continue
+    printf '%s\n' "${dir%/}"
+    [ ! -e "$dir/.git" ] || git -C "$dir" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p'
+  done | sort -u
+}
+
+# Prints each key a checkout references: the stamp of its clone, its legacy link into the store, and the key its lockfile
+# gives now. The package folder is the checkout itself or one folder down, as in nm_store_link. Fails when a root is unreadable.
+nm_store_refs() {
+  local list dir pkg nm to
+  list=$(nm_store_checkouts) || return 1
+  while IFS= read -r dir; do
+    for pkg in "$dir" "$dir"/*/; do
+      pkg=${pkg%/}; nm=$pkg/node_modules
+      if [ -L "$nm" ]; then to=$(readlink "$nm"); to=${to%/node_modules}; printf '%s\n' "${to##*/}"
+      elif [ -f "$nm/.node-modules-store-key" ]; then to=$(cat "$nm/.node-modules-store-key"); printf '%s\n' "${to##*/}"
+      fi
+      if nm_store_lockfile "$pkg" >/dev/null; then nm_store_key "$pkg"; fi
+    done
+  done <<< "$list"
+  return 0
+}
+
+# <dry: 0|1> <project store dir>: 0 done, 1 a removal failed, 2 something was refused. Reads minutes, refs and refs_ok of
+# nm_store_prune. A key younger than minutes stays too: a checkout may still be cloning it, so none carries its stamp yet.
+nm_store_prune_project() {
+  local dry=$1 dir=$2 path name key kept=0 failed=0 refused=0 rc
   for path in "$dir"/.tmp-*; do
     [ -e "$path" ] || [ -L "$path" ] || continue
     if nm_store_prune_refuse "$path"; then refused=1; continue; fi
@@ -281,8 +316,13 @@ nm_store_prune_project() { # <dry: 0|1> <project store dir>: 0 done, 1 a removal
     path=$dir/$name
     if nm_store_prune_refuse "$path"; then refused=1; continue; fi
     [ -d "$path" ] || continue
-    if [ "$kept" -lt 2 ]; then kept=$((kept + 1)); continue; fi
+    if [ "$kept" = 0 ]; then kept=1; continue; fi
+    nm_store_older "$path" "$minutes" || continue
     nm_store_lock_active "$dir/.lock-$name" && continue
+    if [ "$refs_ok" = 0 ]; then echo "Skip node-modules-store: cannot list checkouts, kept $path"; refused=1; continue; fi
+    if grep -qxF -- "$name" <<< "$refs"; then continue; fi
+    rc=0; nm_store_held "$path" || rc=$?
+    case "$rc" in 0) continue ;; 2) refused=1; continue ;; esac
     nm_store_prune_rm "$dry" "$path" "$dir/.tmp-$name.prune$$" || failed=1
   done < <(ls -t "$dir" 2>/dev/null)
   for path in "$dir"/.lock-*; do
@@ -303,10 +343,22 @@ nm_store_in_use() {
   awk -v d="$real" 'substr($0, 1, 1) == "n" { p = substr($0, 2); if (p == d || index(p, d "/") == 1) { f = 1; exit } } END { exit !f }' <<< "$2"
 }
 
+# <entry>: 0 a process uses it, 1 it is free, 2 lsof could not tell. Uses the locals of nm_store_prune: open files are listed
+# once, at the first entry asked about. A list lsof could not make proves nothing, so that entry stays. No lsof at all: free.
+nm_store_held() {
+  command -v "$lsof" >/dev/null 2>&1 || return 1
+  if [ -z "$listed" ]; then
+    if open=$("$lsof" -nP -Fn 2>/dev/null) && [ -n "$open" ]; then listed=1; else listed=0; fi
+  fi
+  if [ "$listed" = 0 ]; then echo "Skip node-modules-store: cannot list open files, kept $1"; return 2; fi
+  nm_store_in_use "$1" "$open" || return 1
+  echo "keep $1 (in use)"
+}
+
 nm_store_prune() { # [--dry-run|--apply]: 0 done, 1 a removal failed, 2 something was refused, 64 bad argument
-  local dry=1 root link path entry rc failed=0 refused=0 open='' listed=''
-  local minutes=${NODE_MODULES_STORE_RETIRED_MINUTES:-1440} lsof=${NM_STORE_LSOF:-lsof}
-  case "$minutes" in ''|*[!0-9]*) minutes=1440 ;; esac
+  local dry=1 root link path entry rc failed=0 refused=0 open='' listed='' refs='' refs_ok=1
+  local minutes=${NODE_MODULES_STORE_RETIRED_MINUTES:-15} lsof=${NM_STORE_LSOF:-lsof}
+  case "$minutes" in ''|*[!0-9]*) minutes=15 ;; esac
   case "${1:-}" in
     ''|--dry-run) ;;
     --apply) dry=0 ;;
@@ -321,6 +373,7 @@ nm_store_prune() { # [--dry-run|--apply]: 0 done, 1 a removal failed, 2 somethin
   esac
   if link=$(nm_store_prune_link "$root"); then echo "Skip node-modules-store: $link is a link"; return 2; fi
   [ -d "$root" ] || return 0
+  refs=$(nm_store_refs) || refs_ok=0
   for path in "$root"/* "$root"/.[!.]*; do
     [ -e "$path" ] || [ -L "$path" ] || continue
     if nm_store_prune_refuse "$path"; then refused=1; continue; fi
@@ -330,16 +383,8 @@ nm_store_prune() { # [--dry-run|--apply]: 0 done, 1 a removal failed, 2 somethin
         [ -e "$entry" ] || [ -L "$entry" ] || continue
         if nm_store_prune_refuse "$entry"; then refused=1; continue; fi
         nm_store_older "$entry" "$minutes" || continue
-        # Open files are listed once, at the first old enough entry. A list lsof could not make proves nothing: keep.
-        if command -v "$lsof" >/dev/null 2>&1; then
-          if [ -z "$listed" ]; then
-            if open=$("$lsof" -nP -Fn 2>/dev/null) && [ -n "$open" ]; then listed=1; else listed=0; fi
-          fi
-          if [ "$listed" = 0 ]; then
-            echo "Skip node-modules-store: cannot list open files, kept $entry"; refused=1; continue
-          fi
-          if nm_store_in_use "$entry" "$open"; then echo "keep $entry (in use)"; continue; fi
-        fi
+        rc=0; nm_store_held "$entry" || rc=$?
+        case "$rc" in 0) continue ;; 2) refused=1; continue ;; esac
         nm_store_prune_rm "$dry" "$entry" || failed=1
       done
     else
