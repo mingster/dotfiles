@@ -59,6 +59,10 @@
 # --issue-body checks it only when --labels has ready-for-agent and role:dev, role:growth or role:ux.
 # #2716: with --issue-body, an Allowed files path under web/src/app/storeAdmin or web/src/actions/storeAdmin that is not a test
 # needs a line "Mobile parity: paired #<n>", "Mobile parity: deferred #<n>" or "Mobile parity: web-only (<reason>)".
+# #2971: a line starting "Sweep: <pattern>" (optional "- " or bold, not in a fence) makes the brief a same-platform sweep. ship.sh
+# reads the same line from the closing issue. Every kind but verify and the canned briefs above then needs: a Size: M line
+# (never S or L, by line or label), at most 15 non-test files named one by one (tests and changelog.d/ do not count), a Tests: line
+# naming the guard test, one platform (ios/ or .swift, android/ or .kt, web/ or .tsx) in one repo, and the pattern in one sentence.
 # --issue-body --labels <a,b,c> fails when the issue is ready-for-agent and size:L (label or "Size: L" line).
 # Usage: brief-lint.sh [--issue-body [--labels <csv>]] <file> [<target-repo-dir>]   (-h and --help print this line; an unreadable file exits 2)
 set -euo pipefail
@@ -377,7 +381,7 @@ function note_allowed(text,    n, i, toks, t) {
 # #2277 Steps 2 and 4, and the Role of Step 1, on one line outside a fence.
 function scope_line(line,    rest) {
   if (allow_on) {
-    if (line ~ /^#/ || line ~ /^(- )?\*\*[^*]+:\*\*/ || line ~ /^[A-Z][A-Za-z -]*: /) allow_on = 0
+    if (line ~ /^#/ || line ~ /^(- )?(\*\*)?Sweep:/ || line ~ /^(- )?\*\*[^*]+:\*\*/ || line ~ /^[A-Z][A-Za-z -]*: /) allow_on = 0
     else allow_value = allow_value " " line
   }
   if (line ~ /^## Allowed files/) {
@@ -400,6 +404,20 @@ function scope_line(line,    rest) {
     gsub(/[*_`[:space:]]/, "", rest)
     if (rest != "") has_decision_owner = 1
   }
+  if (line ~ /^(- )?(\*\*)?Sweep:/) {
+    nsweep++
+    sweep_value = line
+    sub(/^(- )?(\*\*)?Sweep:(\*\*)?/, "", sweep_value)
+  }
+  if (line ~ /^(\*\*)?Repo:(\*\*)?[[:space:]]+[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/) {
+    rest = line
+    while (match(rest, /[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/)) {
+      sweep_repos[substr(rest, RSTART, RLENGTH)] = 1
+      rest = substr(rest, RSTART + RLENGTH)
+    }
+  }
+  # Read in any section: a plain "Allowed files:" line does not end Out of scope, where has_tests is not set.
+  if (line ~ /^(- )?(\*\*)?Tests:/ && tolower(line) ~ /[^[:space:],`]*(test|spec)[^[:space:],`]*\.[a-z0-9]+/) sweep_guard = 1
   if (sales_line(line)) has_sales = 1
   if (parity_line(line)) has_parity = 1
   if (line ~ /^(- )?(\*\*)?Grill approved:(\*\*)?/) {
@@ -457,6 +475,35 @@ function parity_line(line) {
   sub(/\)[^)]*$/, "", line)
   gsub(/[[:space:][:punct:]]/, "", line)
   return line != ""
+}
+
+# #2971 The sweep facts of the Allowed files value (every form scope_line reads): sweep_files, sweep_folder, sweep_platforms.
+function note_sweep(value,    n, i, toks, t, lt, seen) {
+  gsub(/[`"\047]/, " ", value)
+  n = split(value, toks, /[[:space:],]+/)
+  for (i = 1; i <= n; i++) {
+    t = toks[i]
+    gsub(/^[-([]+|[].;:)]+$/, "", t)
+    if (t ~ /^\*\*.+\*\*$/) t = substr(t, 3, length(t) - 4)
+    sub(/^\.\//, "", t)
+    if (t !~ /\/|[^.]\.[A-Za-z0-9]+$/ || t in seen) continue
+    seen[t] = 1
+    if (t ~ /(^|\/)changelog\.d\// || t ~ /(^|\/)tests?\// || t ~ /\.(test|spec)\.|_test\.|_spec\./) continue
+    sweep_files++
+    if (t ~ /\/$|[*{]/) sweep_folder = t
+    lt = tolower(t)
+    if (lt ~ /(^|\/)ios\/|\.swift$/) sweep_platforms["ios"] = 1
+    else if (lt ~ /(^|\/)android\/|\.kt$/) sweep_platforms["android"] = 1
+    else if (lt ~ /(^|\/)web\/|\.tsx$/) sweep_platforms["web"] = 1
+  }
+}
+
+# #2971 A sweep names its one pattern in one sentence of two words or more.
+function sweep_sentence(v) {
+  gsub(/[*_`]/, "", v)
+  gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+  if (v !~ /[^[:space:]][[:space:]]+[^[:space:]]/ || tolower(v) ~ /^(tbd|todo|none|n\/a|pending)([^a-z]|$)/) return 0
+  return v !~ /[.!?;][[:space:]]+[A-Z]/
 }
 
 # #2434 Sets broad_root (first catch-all directory named) and guarded (a script, parser, guard or auth path).
@@ -594,6 +641,9 @@ function harvest_searches(line,    rest, chunk, bare) {
 /^(\*\*)?Size:(\*\*)?[[:space:]]*L([^A-Za-z0-9_]|$)/ {
   size_l = 1
 }
+/^(\*\*)?Size:(\*\*)?[[:space:]]*M([^A-Za-z0-9_]|$)/ {
+  size_m = 1
+}
 /^(\*\*)?Size:(\*\*)?[[:space:]]*S([^A-Za-z0-9_]|$)/ {
   size_s = 1
 }
@@ -671,10 +721,23 @@ END {
     note_paths(allow_value)
     if (broad_root != "") { print "brief-lint: missing narrow Allowed files (" broad_root " is a whole directory; name files or a subfolder, such as changelog.d/<issue>-<slug>.md)"; rc = 1 }
     if (guarded && !has_negative) { print "brief-lint: missing negative-path Acceptance item (a script, parser, guard or auth change states what it rejects or how it fails)"; rc = 1 }
-    if (nfiles > 8) print "brief-lint: warning: Allowed files names " nfiles " non-test files; more than 8 is usually two units, so slice it" > "/dev/stderr"
+    if (nfiles > 8 && !nsweep) print "brief-lint: warning: Allowed files names " nfiles " non-test files; more than 8 is usually two units, so slice it" > "/dev/stderr"
   }
   nl = split(labels, label_list, /[[:space:]]*,[[:space:]]*/)
   for (i = 1; i <= nl; i++) has_label[label_list[i]] = 1
+  if (nsweep && kind != "verify" && !canned_brief) {
+    note_sweep(allow_value)
+    if (!size_m || size_s || size_l || ("size:S" in has_label) || ("size:L" in has_label)) { print "brief-lint: a Sweep: brief must declare Size: M on its own line, never S or L"; rc = 1 }
+    if (sweep_files > 15) { print "brief-lint: a Sweep: brief names " sweep_files " non-test files; the cap is 15 files and 150 changed lines, so split it"; rc = 1 }
+    if (sweep_folder != "") { print "brief-lint: a Sweep: brief names each swept file, not a folder or glob (" sweep_folder ")"; rc = 1 }
+    if (!sweep_guard) { print "brief-lint: a Sweep: brief needs a guard test covering the swept files (a Tests: line naming the test file)"; rc = 1 }
+    nplatforms = 0
+    nrepos = 0
+    for (s in sweep_platforms) nplatforms++
+    for (s in sweep_repos) nrepos++
+    if (nplatforms > 1 || nrepos > 1) { print "brief-lint: a Sweep: brief covers one platform in one repo; file one brief per platform"; rc = 1 }
+    if (nsweep > 1 || !sweep_sentence(sweep_value)) { print "brief-lint: the Sweep: line must name its one pattern in a single sentence"; rc = 1 }
+  }
   sales_scope = (need_refs == 1 || (("ready-for-agent" in has_label) && (("role:dev" in has_label) || ("role:growth" in has_label) || ("role:ux" in has_label))))
   if (sales_work && sales_scope && !has_sales) { print "brief-lint: UI/wording brief requires Sales review (add Sales reviewed: or UI-MOCKUP: PASS)"; rc = 1 }
   if (need_refs == 0 && !has_parity && store_admin_work(allow_value)) { print "brief-lint: Store Admin issue needs a Mobile parity: line (paired #<n>, deferred #<n> or web-only (<reason>))"; rc = 1 }

@@ -811,13 +811,15 @@ rm -rf x
 outro' ship "a prose edit outside an existing code fence still ships" "" "$fence_doc"
 wording_case 71 feat-word-claude CLAUDE.md "@AGENTS.md" refuse "a top level CLAUDE.md change is refused"
 
-# --mechanical: pure substitution or deletion lands with no Verdict (ported from the old merge script)
-mech_case() { # <pr> <expect ship|refuse> <label> <text> <diff body>; the fake gh serves a PR diff of the file list, so fixtures use a wrapper
-  local n=$1 expect=$2 label=$3 text=$4 diff=$5 h
-  mf_pr_add "$n" "feat-mech-$n" "Body" "${6:-script/mech-$n.sh}"
+# --mechanical: pure substitution or deletion lands with no Verdict, on a cold Review: PASS at the head (#2971)
+mech_case() { # <pr> <expect ship|refuse> <label> <text> <diff body> [file] [Review line, default a PASS at @HEAD@; "none" posts none] [PR body]; the fake gh serves a PR diff of the file list, so fixtures use a wrapper
+  local n=$1 expect=$2 label=$3 text=$4 diff=$5 review=${7:-Review: PASS head=@HEAD@ model=opus} h
+  mf_pr_add "$n" "feat-mech-$n" "${8:-Body}" "${6:-script/mech-$n.sh}"
   h=$(jq -r .headRefOid "$MF_GH_DIR/pr-$n.json"); set_checks "$n" "$green_checks"
+  [ "$review" = none ] || gh pr comment "$n" --repo example/repo --body "${review//@HEAD@/$h}" >/dev/null
+  [ -z "${MECH_EDITED:-}" ] || mf_comment_flag "$n" 0 edited true
   mkdir -p "$MF_DIR/mech-$n"
-  printf '#!/usr/bin/env bash\nif [ "$1 $2" = "pr diff" ]; then printf %%s "$MECH_DIFF"; exit 0; fi\nexec "%s/gh" "$@"\n' "$MF_BIN" > "$MF_DIR/mech-$n/gh"; chmod +x "$MF_DIR/mech-$n/gh"
+  printf '#!/usr/bin/env bash\nif [ "$1 $2" = "pr diff" ]; then printf %%s "$MECH_DIFF"; exit 0; fi\nexec "%s/bin/gh" "$@"\n' "$so_dir" > "$MF_DIR/mech-$n/gh"; chmod +x "$MF_DIR/mech-$n/gh"
   : > "$MF_GH_LOG"
   SHIP_OUT=$(MECH_DIFF="$diff" PATH="$MF_DIR/mech-$n:$PATH" bash "$here/ship.sh" --repo example/repo --pr "$n" --mechanical 2>&1); SHIP_RC=$?
   if [ "$expect" = ship ]; then
@@ -825,14 +827,24 @@ mech_case() { # <pr> <expect ship|refuse> <label> <text> <diff body>; the fake g
   elif [ "$SHIP_RC" -ne 0 ] && grep -Fq "$text" <<<"$SHIP_OUT" && ! grep -q "pr merge" "$MF_GH_LOG"; then ok "$label"; else bad "$label" "rc=$SHIP_RC out=$SHIP_OUT"; fi
 }
 SUBST=$'diff --git a/script/foo.sh b/script/foo.sh\n--- a/script/foo.sh\n+++ b/script/foo.sh\n@@ -1 +1 @@\n-echo old\n+echo new\n'
-mech_case 150 ship "mechanical substitution needs no Verdict" "" "$SUBST"
-mech_case 151 ship "mechanical allows whole file deletion" "" "$SUBST"$'diff --git a/old.txt b/old.txt\ndeleted file mode 100644\n--- a/old.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b\n'
+mech_case 150 ship "mechanical substitution lands on a cold Review: PASS with no Verdict" "" "$SUBST"
+mech_case 151 ship "mechanical allows whole file deletion on a cold Review: PASS" "" "$SUBST"$'diff --git a/old.txt b/old.txt\ndeleted file mode 100644\n--- a/old.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b\n'
 mech_case 152 refuse "mechanical refuses an added logic line" "pure substitution" $'diff --git a/script/foo.sh b/script/foo.sh\n--- a/script/foo.sh\n+++ b/script/foo.sh\n@@ -1 +1,2 @@\n echo hi\n+rm -rf "$x"\n'
 mech_case 153 refuse "mechanical names a path with spaces" 'script/a b/c.sh: 0 removed, 1 added' $'diff --git a/script/a b/c.sh b/script/a b/c.sh\n--- a/script/a b/c.sh\n+++ b/script/a b/c.sh\n@@ -1 +1,2 @@\n echo hi\n+rm -rf "$x"\n'
 mech_case 154 refuse "mechanical refuses a new script" "new file" $'diff --git a/script/new.sh b/script/new.sh\nnew file mode 100755\n--- /dev/null\n+++ b/script/new.sh\n@@ -0,0 +1 @@\n+echo hi\n'
 mech_case 155 refuse "mechanical refuses a rename" "renames" $'diff --git a/a b/b\nsimilarity index 90%\nrename from a\nrename to b\n'
 mech_case 156 refuse "mechanical still refuses protected paths" "owner through Elon" "$SUBST" .claude/settings.json
 mech_case 157 refuse "mechanical gate file still needs countersign" "Countersign" "$SUBST" script/ship.sh
+# #2971: no cold Review: PASS at the exact head, no merge.
+no_review="needs a cold 'Review: PASS head="
+mech_case 1500 refuse "mechanical substitution with no Review refuses" "$no_review" "$SUBST" "" none
+mech_case 1510 refuse "mechanical whole file deletion with no Review refuses" "$no_review" "$SUBST"$'diff --git a/old.txt b/old.txt\ndeleted file mode 100644\n--- a/old.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b\n' "" none
+mech_case 1501 refuse "mechanical refuses Review: PASS model=none" "$no_review" "$SUBST" "" "Review: PASS head=@HEAD@ model=none"
+mech_case 1506 refuse "mechanical refuses a CRLF Review: PASS model=none" "$no_review" "$SUBST" "" $'Review: PASS head=@HEAD@ model=none\r\nbody'
+mech_case 1502 refuse "mechanical refuses a Review: PASS with no model" "$no_review" "$SUBST" "" "Review: PASS head=@HEAD@"
+mech_case 1503 refuse "mechanical refuses a Review: PASS at another head" "$no_review" "$SUBST" "" "Review: PASS head=dddddddddddddddddddddddddddddddddddddddd model=opus"
+mech_case 1504 refuse "mechanical refuses a Review: FAIL at the head" "(found: FAIL)" "$SUBST" "" "Review: FAIL head=@HEAD@ model=opus"
+MECH_EDITED=1 mech_case 1505 refuse "mechanical refuses an edited Review: PASS" "$no_review" "$SUBST"
 # Template copies of owner only paths are gated too (issue #954)
 mech_case 159 refuse "template hook copy waits for the owner" "owner through Elon" "$SUBST" templates/agent-team/.claude/hooks/guard-bash.py
 mech_case 160 refuse "template settings copy waits for the owner" "owner through Elon" "$SUBST" templates/agent-team/.claude/settings.json
@@ -904,6 +916,46 @@ for mb_path in src/app/page.ts src/components/Button.ts web/src/view.tsx web/sty
     script/lib/protected-paths.sh .github/workflows/ci.yml src/lib/order.database.test.ts; do
   mb_case 25250 "$mb_path" gemini-4-neon-high claude/opus refuse "a size:M PR touching $mb_path needs a qa Verdict"
 done
+
+# 13k. Sweep caps (#2971): a PR closing an issue with a Sweep: line stays within 15 non-test files and 150 non-test lines.
+echo size:M > "$so_dir/issue-29710.labels"; printf 'Sweep: replace the old spinner\r\nSize: M\r\n' > "$so_dir/issue-29710.txt"
+echo size:S > "$so_dir/issue-29711.labels"; cp "$so_dir/issue-29710.txt" "$so_dir/issue-29711.txt"
+echo size:M > "$so_dir/issue-29712.labels"; printf -- '- `Sweep:` briefs must declare Size M\n```\nSweep: example\n```\n' > "$so_dir/issue-29712.txt"
+sw_n=29720
+sw_case() { # <issue> <files json> <Verdict result or none> <expect ship|refuse> <label> [text]
+  local issue=$1 files=$2 res=$3 expect=$4 label=$5 text=${6:-} h n
+  sw_n=$((sw_n + 1)); n=$sw_n
+  mf_pr_add "$n" "feat-sw-$n" "Closes #$issue" "$(jq -r '.[0].filename' <<<"$files")"
+  jq --argjson f "$files" '.files = $f' "$MF_GH_DIR/pr-$n.json" > "$MF_GH_DIR/pr-$n.tmp" && mv "$MF_GH_DIR/pr-$n.tmp" "$MF_GH_DIR/pr-$n.json"
+  h=$(jq -r .headRefOid "$MF_GH_DIR/pr-$n.json"); mf_self_review "$n" "$h" cursor/grok-4.7-high; set_checks "$n" "$green_checks"
+  gh pr comment "$n" --repo example/repo --body "Review: PASS head=$h model=opus" >/dev/null
+  [ "$res" = none ] || post_verdict "$n" "$res" "$h"
+  : > "$MF_GH_LOG"
+  run_ship --repo example/repo --pr "$n"
+  if [ "$expect" = ship ]; then
+    if [ "$SHIP_RC" -eq 0 ] && grep -q "pr merge $n" "$MF_GH_LOG"; then ok "$label"; else bad "$label" "rc=$SHIP_RC out=$SHIP_OUT"; fi
+  elif [ "$SHIP_RC" -ne 0 ] && grep -Fq "$text" <<<"$SHIP_OUT" && ! grep -q "pr merge" "$MF_GH_LOG"; then ok "$label"; else bad "$label" "rc=$SHIP_RC out=$SHIP_OUT"; fi
+}
+sw_files() { # <count> <lines in the first file> [extra rows]: one line in each other file
+  jq -nc --argjson n "$1" --argjson l "$2" --argjson x "${3:-[]}" \
+    '[range($n) | {filename: "notes/sw\($n)-\($l)-\(.).sh", additions: (if . == 0 then $l else 1 end), deletions: 0}] + $x'
+}
+sw_extra='[{"filename":"src/tests/spinner.test.ts","additions":400,"deletions":0},{"filename":"changelog.d/1-x.md","additions":3,"deletions":0}]'
+sw_case 29710 "$(sw_files 15 136 "$sw_extra")" PASS ship "a sweep of 15 files and 150 lines ships, its test and fragment not counted"
+sw_case 29710 "$(sw_files 16 1)" PASS refuse "a sweep of 16 files refuses" "changes 16 non-test files"
+sw_case 29710 "$(sw_files 15 137)" PASS refuse "a sweep of 151 lines refuses" "151 non-test lines"
+sw_case 29710 '[{"filename":"notes/a.sh","additions":75,"deletions":76}]' PASS refuse "deleted lines count toward the sweep cap" "151 non-test lines"
+sw_case 29710 '[{"filename":"notes/a.sh"}]' PASS refuse "a sweep with no line counts refuses" "cannot count the changed lines"
+sw_case 29710 "$(sw_files 15 1 '[{"filename":"src/tests/f.sh","previous_filename":"src/f.sh","additions":0,"deletions":0}]')" PASS refuse "a file renamed into tests counts toward the sweep cap" "changes 16 non-test files"
+sw_case 29712 "$(sw_files 16 200)" PASS ship "an issue that only mentions Sweep: in prose or a fence has no cap"
+sw_case 29711 '[{"filename":"notes/sw-small.sh","additions":1,"deletions":1}]' none ship "a size:S sweep with no UI path keeps the size:S lane"
+# Q2A: a UI sweep needs a cross-family verifier in every lane.
+sw_ui='[{"filename":"web/src/view.tsx","additions":1,"deletions":1}]'
+sw_case 29710 "$sw_ui" none refuse "a size:M UI sweep with no Verdict refuses" "missing Verdict comment"
+sw_case 29711 "$sw_ui" none refuse "a size:S UI sweep with no Verdict refuses" "missing Verdict comment"
+sw_case 29711 "$sw_ui" PASS ship "a UI sweep with a cross-family Verdict ships"
+mech_case 29790 refuse "mechanical cannot land a UI sweep" "cannot land a UI sweep" "$SUBST" web/src/view.tsx "" "Closes #29710"
+mech_case 29791 ship "mechanical lands a sweep with no UI path" "" "$SUBST" "" "" "Closes #29710"
 
 # #1325: an unreachable dotfiles remote adds nothing to ship output.
 run_ship --repo example/repo --pr 1
