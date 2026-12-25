@@ -227,6 +227,14 @@ map_file() {
       map_tests_referencing "$(basename "$path")"
       map_through_test_libs "$(basename "$path")"
       ;;
+    script/lib/*.py)
+      base=$(basename "$path")
+      base=${base%.py}
+      map_script_py_base "$base"
+      map_tests_referencing "lib/$(basename "$path")"
+      map_tests_referencing "$(basename "$path")"
+      map_through_test_libs "$(basename "$path")"
+      ;;
     script/agent-hooks/*.sh)
       add_if_exists "script/tests/non-claude-commit-guard.test.sh"
       add_if_exists "script/tests/protected-paths.test.sh"
