@@ -164,8 +164,9 @@ def list_pages(cmd):
 
 
 def fleet_watch_status():
-    """The Orca automation fleet-watch (#1838): None when it is enabled and finished a pass in the last
-    FW_PASS_SECONDS, else why not ('disabled', 'missing' or 'stale')."""
+    """The Orca automation fleet-watch (#1838): None when it is enabled and logged `pass ok` in the last
+    FW_PASS_SECONDS, else why not ('disabled', 'missing' or 'stale'). The wrapper's phase=end line proves nothing: a pass
+    that found no coordinator Run ends too, and watches no worker (#2997)."""
     cmd = shlex.split(os.environ.get('ELON_TICK_FW_STATUS', '')) or [
         'bash', str(HERE / 'install-fleet-automations.sh'), '--status']
     out = subprocess.run(cmd, capture_output=True, text=True, check=False).stdout
@@ -178,10 +179,11 @@ def fleet_watch_status():
     except OSError:
         return 'stale'
     for line in reversed(lines):
-        if ' phase=end ' not in line:
+        stamp, _, message = line.partition(' ')
+        if not message.startswith('pass ok '):
             continue
         try:
-            at = datetime.strptime(line.split(' ', 1)[0], '%Y-%m-%dT%H:%M:%S%z').timestamp()
+            at = datetime.strptime(stamp, '%Y-%m-%dT%H:%M:%S%z').timestamp()
         except ValueError:
             continue
         return None if time.time() - at <= FW_PASS_SECONDS else 'stale'
@@ -658,13 +660,13 @@ def check_m8(snap):
 
 
 def check_fleet_watch(snap):
-    """W1: the Orca automation fleet-watch is enabled and finished a pass in the last 10 minutes."""
+    """W1: the Orca automation fleet-watch is enabled and finished a real pass in the last 10 minutes."""
     why = snap['fleet_watch']
     if why is None:
         return []
     if why == 'stale':
-        return ['[W1] Orca automation fleet-watch finished no pass in the last 10 minutes; read ~/.orca/logs/fleet-watch.log '
-                '(coordinator-operations.md)']
+        return ['[W1] Orca automation fleet-watch finished no real pass (pass ok) in the last 10 minutes; read '
+                '~/.orca/logs/fleet-watch.log (coordinator-operations.md)']
     return ['[W1] Orca automation fleet-watch is %s; enable it in Orca Automations or run '
             'script/install-fleet-automations.sh --install (coordinator-operations.md)' % why]
 

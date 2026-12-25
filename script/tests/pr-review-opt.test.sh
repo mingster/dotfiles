@@ -13,6 +13,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 # shellcheck source=lib/asdf-pin.sh
 . "$here/lib/asdf-pin.sh"
+# shellcheck source=lib/git-identity.sh
+. "$here/lib/git-identity.sh"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -280,6 +282,7 @@ cat > "$tmp/bin/fake-orca" <<'EOF'
 printf '{"ok":true,"result":{"scope":{"source":"all"},"workers":[]}}\n'
 EOF
 chmod +x "$tmp/bin/fake-orca"
+"$tmp/bin/fake-orca" >/dev/null # macOS scans a new file on its first run, which can outlast the 5 s worker-list timeout
 picked_grok_json=$(FAKE_ORCA="$tmp/bin/fake-orca" run_real_gate "$real/config-claude-paused.json" pick --role reviewer_strong --avoid-family gemini --json || true)
 # 1a-grok-home (#2882). The same pick with a live Grok cooldown in HOME, as on a host after a real Grok 402.
 mkdir -p "$tmp/cooldown-home/.claude/state"
@@ -693,7 +696,7 @@ ok "5j: sparse contents API URL-encodes special path characters"
 
 # 7. #2942: the full tree comes from a local clone. $up is the GitHub side, $clone a checkout that lacks the PR head.
 clone_setup() {
-export GIT_CONFIG_GLOBAL=/dev/null GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
+use_test_git_identity "$tmp"
 up="$tmp/up/fake/o.git"
 seed="$tmp/seed"
 home="$tmp/home"
