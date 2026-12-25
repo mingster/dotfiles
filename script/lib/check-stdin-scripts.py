@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Find scripts that wait on stdin without warning (#2995). team-audit.sh runs this as its stdin-scripts check.
+"""Find scripts that wait on stdin without warning (#2995). team-audit.sh does not run this yet (#2999).
 
 Usage: check-stdin-scripts.py <repo root>...
 
@@ -10,8 +10,8 @@ Python, JavaScript, TypeScript and shell script under bin/ and script/ that read
   (c) is on the allowlist: FILTERS below for this repo, or one `<path> <reason>` per line in script/stdin-filters.list
       of any other repo. Only a script that is always fed by a pipe or a hook belongs there.
 
-Each finding is one "F<TAB>detail" line, each file that could not be checked one "W<TAB>detail" line. Exit 0 either
-way, 2 on a usage error. This reads source text and runs nothing: a `while read` loop, and Python or JavaScript
+Each finding is one "F<TAB>detail" line, each file that could not be checked one "W<TAB>detail" line. Exit 1 when there
+is a finding, 0 when there is none (a W line alone is still 0), 2 on a usage error. This reads source text and runs nothing: a `while read` loop, and Python or JavaScript
 written inside a shell script, are not looked at.
 """
 from __future__ import annotations
@@ -60,7 +60,7 @@ SH_ARG = re.compile(r"""\b(\w+)=["']?\$(?:[1-9@*]|\{[1-9@*])""")
 def python_reads(tree):
     def is_stdin(node):
         text = ast.unparse(node)
-        return text in ("sys.stdin", "sys.stdin.buffer") or re.fullmatch(r"open\((?:0|'/dev/stdin')\b.*\)", text)
+        return text in ("sys.stdin", "sys.stdin.buffer") or re.fullmatch(r"open\((?:0|'/dev/stdin')(?:, .*)?\)", text)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -199,10 +199,12 @@ def main(argv):
     if not argv or argv[0].startswith("-"):
         print("Usage: check-stdin-scripts.py <repo root>...", file=sys.stderr)
         return 2
+    found = False
     for root in argv:
         for line in scan(pathlib.Path(root)):
             print(line)
-    return 0
+            found |= line.startswith("F\t")
+    return 1 if found else 0
 
 
 if __name__ == "__main__":

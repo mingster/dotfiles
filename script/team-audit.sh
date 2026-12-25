@@ -32,7 +32,7 @@
 #             A repo with none falls back to commits since 2026-11-03.
 #
 # --check adds unified repo discovery (fleet-watch repo_roots, falling back to script/team-audit.local.conf,
-# always including mingster/dotfiles per #2403) and these unified checks:
+# always including mingster/dotfiles per #2403) and six unified checks:
 #   pipeline-regression  script/check-pipeline-regression.sh --root DOTFILES
 #   agent-guide          script/check-agent-guide.sh (plus --project when .claude/skills exists)
 #   pipeline-sla         script/check-pipeline-sla.py --check --json (or TEAM_AUDIT_SLA_SNAPSHOT)
@@ -42,8 +42,6 @@
 #   wrap-up              script/lib/audit_wrap_up.py: P1 when a fleet host's newest wrap-up-daily round failed, is over 16
 #                        hours old or missing, or its disk is low (LOW_DISK). An unreadable host is a WARN. Digest only,
 #                        never auto-filed: the issue repo is public, and wrap-up.sh files its own issue in the private one
-#   stdin-scripts        script/lib/check-stdin-scripts.py: a script under bin/ or script/ that reads all of stdin and ignores a
-#                        file argument. Digest only: a finding names files of private repos
 #
 # --report runs --check, then script/team-audit-metrics.ts per project (two gh calls each, stage
 # times from the dispatch log TEAM_AUDIT_DISPATCHES, default ~/agent-state/team-dispatches.tsv, rows of
@@ -69,8 +67,6 @@
 # Time limits: a check that runs gh or another script is stopped with its children after
 # TEAM_AUDIT_CHECK_TIMEOUT_S (default 120), and all of them share TEAM_AUDIT_CHECK_BUDGET_S (default 170). A stopped
 # check prints "WARN <check>: timed out" and the run is never clean.
-# TEAM_AUDIT_TIME_BUDGET_S (default 480) is the budget of a whole --auto-file run. Its three stages (checks, tier0-audit,
-# filing) end at 200, 240 and 300 seconds of the default, and a smaller budget shrinks them in proportion.
 #
 # Exit 0 when clean, 1 on any finding or timed out check (also for --check and --report), 2 on a usage error,
 # 124 when --auto-file ran but a check timed out. Env: DOTFILES (default ~/dotfiles).
@@ -156,7 +152,7 @@ ISSUE_REPO="${TEAM_AUDIT_ISSUE_REPO:-mingster/dotfiles}"
 PROJECTS=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    -h|--help) sed -n '2,76p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,72p' "$0"; exit 0 ;;
     --check) check_mode=1; shift ;;
     --report) report=1; shift ;;
     --auto-file) auto_file=1; shift ;;
@@ -391,22 +387,17 @@ timeouts=0
 timed_out() { echo "WARN $1: timed out${2:+ for $2}, so its findings are missing"; timeouts=$((timeouts + 1)); }
 
 if [ "$auto_file" -eq 1 ]; then
-  # Limits in seconds from the start: checks end by 200, tier0-audit by 240, filing by 300 of a 480 second budget. The
-  # brief needs up to 110 more, so the daily job ends before Orca stops it at 600.
-  audit_budget="${TEAM_AUDIT_TIME_BUDGET_S:-480}"
-  stage_end() { echo $(($1 * audit_budget / 480)); }
-  stage_left() { local left=$(($(stage_end "$1") - SECONDS)); echo $((left > 0 ? left : 1)); } # 0 would mean no limit
-  child_budget=$(stage_end 170)
-  [ "$CHECK_BUDGET" -ge "$child_budget" ] || child_budget=$CHECK_BUDGET
-  CHECK_BUDGET=$(stage_end 240)
+  # Limits in seconds from the start: checks end by 200, tier0-audit by 240, filing by 300. The brief needs up to 110
+  # more, so the daily job ends before Orca stops it at 600.
+  CHECK_BUDGET=240
   af_dir=$(mktemp -d); trap 'rm -rf "$af_dir"' EXIT
   check_args=(--check)
   [ -n "$CONFIG_OVERRIDE" ] && check_args+=(--config "$CONFIG_OVERRIDE")
   [ -n "$NOW_OVERRIDE" ] && check_args+=(--now "$NOW_OVERRIDE")
   if [ "$explicit_projects" -eq 1 ]; then
-    checks_out=$(TEAM_AUDIT_CHECK_BUDGET_S=$child_budget bounded "$(stage_left 200)" bash "$0" "${check_args[@]}" "${EXPLICIT_PROJECTS[@]}" 2>&1); checks_rc=$?
+    checks_out=$(bounded 200 bash "$0" "${check_args[@]}" "${EXPLICIT_PROJECTS[@]}" 2>&1); checks_rc=$?
   else
-    checks_out=$(TEAM_AUDIT_CHECK_BUDGET_S=$child_budget bounded "$(stage_left 200)" bash "$0" "${check_args[@]}" 2>&1); checks_rc=$?
+    checks_out=$(bounded 200 bash "$0" "${check_args[@]}" 2>&1); checks_rc=$?
   fi
   if [ "$checks_rc" -eq 124 ]; then
     checks_out="$checks_out"$'\n'"$(timed_out team-audit)"
@@ -440,7 +431,7 @@ if [ "$auto_file" -eq 1 ]; then
     fi
   fi
 
-  PYTHONUNBUFFERED=1 bounded "$(stage_left 300)" python3 - "$af_dir/checks.txt" "$af_dir/tier0.tsv" "$LOG_FILE" "$STATE_FILE" "$ISSUE_REPO" \
+  PYTHONUNBUFFERED=1 bounded $((300 - SECONDS)) python3 - "$af_dir/checks.txt" "$af_dir/tier0.tsv" "$LOG_FILE" "$STATE_FILE" "$ISSUE_REPO" \
     "$NOW_OVERRIDE" "$dry_run" "$DOTFILES" "$HERE/brief-lint.sh" <<'AUTOFILE'
 import datetime as dt
 import json
@@ -1139,7 +1130,6 @@ FIX = {
     "pipeline-sla": ("investigate the breaching SLO in check-pipeline-sla.py", "tune the SLO threshold with owner approval"),
     "ci-perf": ("optimize the slow CI job or reduce full-suite fallback rate", "raise the SLO threshold with owner approval"),
     "tier0-audit": ("audit and fix the failing tier 0 PR class", "tighten tier 0 eligibility"),
-    "stdin-scripts": ("make the script take a file path, or exit non-zero on a terminal", "list a pure filter in script/stdin-filters.list"),
     "fleet-health": ("fix the host, or run fleet-health-check.sh again when the report is missing, malformed or stale", "take the host out of the fleet config"),
 }
 
@@ -1723,26 +1713,6 @@ finish(*bad)
     done <<< "$fh_out"
   else
     echo "WARN fleet-health: $(echo "$fh_out" | tail -n 1)"
-  fi
-
-  # 8. stdin-scripts (a script that ignores its file argument and waits on stdin hangs a live worker, #2995)
-  si_script="$HERE/lib/check-stdin-scripts.py"
-  if [ ! -f "$si_script" ]; then
-    echo "WARN stdin-scripts: missing $si_script; skipped"
-  else
-    si_out=$(bounded_check python3 "$si_script" "${PROJECTS[@]}" 2>&1); si_rc=$?
-    if [ "$si_rc" -eq 124 ]; then
-      timed_out stdin-scripts
-    elif [ "$si_rc" -eq 0 ]; then
-      while IFS=$'\t' read -r kind detail; do
-        case "$kind" in
-          W) echo "WARN stdin-scripts: $detail" ;;
-          F) finding stdin-scripts "$detail" ;;
-        esac
-      done <<< "$si_out"
-    else
-      echo "WARN stdin-scripts: $(echo "$si_out" | tail -n 1)"
-    fi
   fi
 fi
 

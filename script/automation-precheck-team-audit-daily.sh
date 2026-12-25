@@ -19,9 +19,9 @@ set_trace_summary() {
 }
 
 script_path="$DOTFILES/script/team-audit.sh"
-# Orca kills this job at 600 seconds and the brief needs up to 110, so the audit gets 480 at most. team-audit.sh plans
-# its own stages inside that budget; this stops the whole process group when it still runs at the end of it. The output
-# goes to a file, so what the audit printed before a stop is kept.
+# Orca kills this job at 600 seconds and the brief needs up to 110, so the audit gets 480 at most. This stops
+# the whole process group when it still runs at the end of that budget. The output goes to a file, so what the audit
+# printed before a stop is kept.
 budget=${TEAM_AUDIT_TIME_BUDGET_S:-480}
 case "$budget" in ''|*[!0-9]*|0*|????*) budget=480 ;; esac
 [ "$budget" -le 480 ] || budget=480

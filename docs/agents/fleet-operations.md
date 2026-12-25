@@ -23,7 +23,7 @@ These are the only team tools we keep or build. Full contracts live in each proj
 | Walk (`ux-ui-walk`) and Audit (`muggle-audit`) | A code-blind `muggle` uses the live app; `qa-sdet` confirms and posts `UX-UI-WALK: PASS` or `HOLD`. Flowchart: [Pipeline gates](pipeline-gates.md#testing-process-gate-walk-audit) | Walk on every UI release, FULL weekly and before a major or store release. Audit on demand |
 | Test selection | Compares with the last green staging commit and follows real imports | Every swarm live lanes run |
 | Weekly update | Matt Pocock and pstack upstream, bun and Node. Three tested PRs, a skill-impact draft on the skill PR branches, and report-only software lines in the stdout summary. Merged automatically on green checks and a Verdict | Weekly |
-| [`team-audit.sh`](../../script/team-audit.sh) | Checks team files and reports the target numbers. `--check` also runs `runner-capability`: 2 or more failed `head-checks` receipts in 24 hours on one repository that name the same missing capability (Playwright browser, tool, database host or Xcode) are one finding, which `--auto-file` can file. The receipt names what the runner lacks, not always what failed, so read the host split and the PRs first. `--check` also runs `stdin-scripts`, see [Scripts that wait on stdin](#scripts-that-wait-on-stdin) | Weekly one line result, full audit on the user's word |
+| [`team-audit.sh`](../../script/team-audit.sh) | Checks team files and reports the target numbers. `--check` also runs `runner-capability`: 2 or more failed `head-checks` receipts in 24 hours on one repository that name the same missing capability (Playwright browser, tool, database host or Xcode) are one finding, which `--auto-file` can file. The receipt names what the runner lacks, not always what failed, so read the host split and the PRs first. | Weekly one line result, full audit on the user's word |
 | [`self-regression-daily-brief.py`](../../script/self-regression-daily-brief.py) | Writes the daily self-regression brief after the `team-audit-daily` run and tells the coordinator where it is | Daily, see [Daily self-regression brief](#daily-self-regression-brief) |
 | `/elon status` | "what now": waiting on the user, running, problems. "recap": merged, deployed, problems and numbers | Only on request |
 | Agent state backup | Private repository with memory, schedules and host config, used to rebuild the coordinator | Every 10 minutes |
@@ -323,11 +323,11 @@ The newest brief is `~/.local/state/agent-team/self-regression-daily.md`. Dated 
 
 A failed `gh` call, a missing coordinator run or an audit that did not finish shows under "Degraded mode". Counts that could not be read say `unknown` or `at least N`, never 0. A brief failure shows as `brief=failed` or `brief=unsaved` and never fails the audit job.
 
-The audit has a time budget of 480 seconds, because Orca stops the whole job at 600 and the brief needs up to 110. `script/team-audit.sh` ends its own stages well before that and leaves out a check that is still running. If the audit still runs at the end of the budget, the job stops it, keeps the findings it already printed and writes the brief. In both cases the brief says `incomplete (audit time limit reached)` and the summary line says `exit 124`. `TEAM_AUDIT_TIME_BUDGET_S` sets a smaller budget for tests. A larger value is ignored.
+The audit has a time budget of 480 seconds, because Orca stops the whole job at 600 and the brief needs up to 110. `script/team-audit.sh` leaves out a check that runs past its own time limit. If the audit still runs at the end of the budget, the job stops it, keeps the findings it already printed and writes the brief. In both cases the brief says `incomplete (audit time limit reached)` and the summary line says `exit 124`. `TEAM_AUDIT_TIME_BUDGET_S` sets a smaller budget for tests. A larger value is ignored.
 
 ### Scripts that wait on stdin
 
-A worker that runs a script with a file path hangs when the script ignores the path and reads stdin. The `stdin-scripts` check of `script/team-audit.sh --check` (`script/lib/check-stdin-scripts.py`) reads the Python, JavaScript, TypeScript and shell scripts under `bin/` and `script/` of every audited repository. It reports each one that reads all of stdin, unless the script does one of these:
+A worker that runs a script with a file path hangs when the script ignores the path and reads stdin. `python3 script/lib/check-stdin-scripts.py <repo root>...` reads the Python, JavaScript, TypeScript and shell scripts under `bin/` and `script/` of each repository you name. It exits 1 when it finds one and 0 when it finds none. `script/team-audit.sh` does not run it yet (#2999), so run it by hand until then. It reports each one that reads all of stdin, unless the script does one of these:
 
 * It opens a file named by a positional argument.
 * It exits non-zero with its usage when stdin is a terminal (`isTTY`, `isatty()` or `[ -t 0 ]`).
@@ -335,7 +335,7 @@ A worker that runs a script with a file path hangs when the script ignores the p
 
 The allowlist of this repository is `FILTERS` in the check itself. Any other repository keeps its own in `script/stdin-filters.list`, one path and one reason per line, separated by a space. A line with no reason does not count.
 
-The check reads the source and runs nothing. It does not look at `while read` loops, at test files, or at Python and JavaScript written inside a shell script. Findings appear in the daily brief and never open an issue, since the issue repository is public and a finding names files of other repositories. Each repository fixes its own scripts.
+The check reads the source and runs nothing. It does not look at `while read` loops, at test files, or at Python and JavaScript written inside a shell script. A finding names files of other repositories, so never paste one into a public issue. Each repository fixes its own scripts.
 
 Readiness checklist for a fleet host:
 

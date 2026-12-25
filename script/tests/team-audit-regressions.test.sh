@@ -444,7 +444,7 @@ sync_run
 assert_match "an open sync issue is still deduplicated" "$out" "$code" 0 'AUTO-FILE DEDUP sync:proj: already open as #'
 
 # R11. #2995: a script that reads all of stdin and ignores its file argument is a finding, a safe one is not
-setup; withremote; with_pipeline; reset_af
+setup
 mkdir -p "$P/bin/tests" "$P/script"
 put() { cat > "$P/$1"; }
 # Flagged: bad-*
@@ -474,6 +474,9 @@ EOS
 put script/bad-json.py <<'EOS'
 import json, sys
 print(json.load(sys.stdin))
+EOS
+put script/bad-dev.py <<'EOS'
+print(open("/dev/stdin").read())
 EOS
 put script/bad-sh.sh <<'EOS'
 #!/usr/bin/env bash
@@ -541,46 +544,32 @@ put script/stdin-filters.list <<'EOS'
 script/ok-listed.py a git hook feeds it
 script/bad-json.py
 EOS
-audit_p() {
-  out=$(TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-clean.json" \
-        TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" DOTFILES="$D" "$here/team-audit.sh" --check "$P" 2>&1); code=$?
-}
-audit_p
-flagged=$(sed -nE 's/^FINDING stdin-scripts: ([^ ]+) in .*/\1/p' <<<"$out" | LC_ALL=C sort | tr '\n' ' ')
-want="bin/bad-fd.mjs bin/bad-plain bin/bad-ts.ts bin/bad-tty.ts script/bad-json.py script/bad-py.py script/bad-sh.sh "
+scan_p() { out=$(python3 "$here/lib/check-stdin-scripts.py" "$@" 2>&1 </dev/null); code=$?; }
+scan_p "$P"
+flagged=$(sed -nE 's/^F.([^ ]+) in .*/\1/p' <<<"$out" | LC_ALL=C sort | tr '\n' ' ')
+want="bin/bad-fd.mjs bin/bad-plain bin/bad-ts.ts bin/bad-tty.ts script/bad-dev.py script/bad-json.py script/bad-py.py script/bad-sh.sh "
 if [ "$code" = 1 ] && [ "$flagged" = "$want" ]; then
-  pass=$((pass+1)); echo "ok   only scripts that ignore a file argument and wait on stdin are flagged"
+  pass=$((pass+1)); echo "ok   only scripts that ignore a file argument and wait on stdin are flagged (exit 1)"
 else
-  fail=$((fail+1)); echo "FAIL stdin-scripts (exit $code) got: $flagged"; echo "     want: $want"
+  fail=$((fail+1)); echo "FAIL check-stdin-scripts (exit $code) got: $flagged"; echo "     want: $want"
 fi
-out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" \
-      TEAM_AUDIT_LOG="$tmp/af-obs.tsv" TIER0_AUDIT_LOG="$tmp/af-tier0.tsv" \
-      TEAM_AUDIT_SLA_SNAPSHOT="$tmp/sla-clean.json" TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" \
-      DOTFILES="$D" "$here/team-audit.sh" --auto-file "$P" 2>&1); code=$?
-assert_match "a stdin-scripts finding is digest only" "$out" "$code" 0 '^AUTO-FILE DIGEST-ONLY stdin-scripts '
-if [ ! -s "$FAKE_GH_CREATED" ]; then pass=$((pass+1)); echo "ok   stdin-scripts opens no public issue"; else fail=$((fail+1)); echo "FAIL stdin-scripts opened an issue"; cat "$FAKE_GH_CREATED"; fi
 rm "$P"/bin/bad-* "$P"/script/bad-*
-audit_p
-assert_match "safe scripts and this repo's own scripts leave the audit clean" "$out" "$code" 0 '^team-audit: clean$'
+scan_p "$P" "$here/.."
+if [ "$code" = 0 ] && [ -z "$out" ]; then
+  pass=$((pass+1)); echo "ok   safe scripts and this repo's own scripts pass (exit 0, no output)"
+else
+  fail=$((fail+1)); echo "FAIL safe scripts (exit $code): $out"
+fi
+scan_p
+assert_match "no repo root is a usage error" "$out" "$code" 2 '^Usage: '
 printf 'def broken(:\n' > "$P/script/ok-argv.py"
-audit_p
-assert_match "a script that cannot be parsed is a WARN" "$out" "$code" 0 '^WARN stdin-scripts: script/ok-argv.py in .* was not checked \(SyntaxError\)$'
+scan_p "$P"
+assert_match "a script that cannot be parsed is a warning" "$out" "$code" 0 '^W.script/ok-argv.py in .* was not checked \(SyntaxError\)$'
 printf '\377\n' > "$P/script/stdin-filters.list"
-out=$(python3 "$here/lib/check-stdin-scripts.py" "$P" "$here/.." 2>&1); code=$?
-assert_match "an unreadable allowlist is a WARN and the next repo is still checked" "$out" "$code" 0 '^W.script/stdin-filters.list in .* was not read'
-
-# R12. #2995: a small time budget stops the slow check early and the audit still ends inside that budget
-slow="$tmp/slow"; mkdir -p "$slow"
-ln -s "$here/team-audit.sh" "$slow/team-audit.sh"
-printf 'import time\ntime.sleep(300)\n' > "$slow/check-ci-perf.py"
-setup; withremote; reset_af
-start=$SECONDS
-out=$(PATH="$tmp/afbin:$PATH" TEAM_AUDIT_TIME_BUDGET_S=24 TEAM_AUDIT_NOW="2026-12-20T12:00:00Z" \
-      TEAM_AUDIT_AUTO_FILE_STATE="$tmp/af-state.json" TEAM_AUDIT_LOG="$tmp/af-obs.tsv" \
-      TEAM_AUDIT_CI_PERF_SNAPSHOT="$tmp/ci-clean.json" DOTFILES="$D" bash "$slow/team-audit.sh" --auto-file "$P" 2>&1); code=$?
-took=$((SECONDS - start))
-assert_match "a slow check is left out when the budget runs low" "$out" "$code" 124 '^WARN (ci-perf|team-audit): timed out'
-if [ "$took" -le 24 ]; then pass=$((pass+1)); echo "ok   the audit ends inside its budget (${took}s of 24s)"; else fail=$((fail+1)); echo "FAIL the audit took ${took}s of 24s"; fi
+Q="$tmp/next-repo"; mkdir -p "$Q/bin"; printf 'console.log(await Bun.stdin.text());\n' > "$Q/bin/bad-next.ts"
+scan_p "$P" "$Q"
+assert_match "an unreadable allowlist is a warning" "$out" "$code" 1 '^W.script/stdin-filters.list in .* was not read'
+assert_match "the repo after an unreadable allowlist is still checked" "$out" "$code" 1 '^F.bin/bad-next.ts in '
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
