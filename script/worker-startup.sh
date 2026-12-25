@@ -1405,13 +1405,17 @@ muggle_remote_check() { # <scratch>
   printf 'muggle-home=%s\nmuggle-scratch=%s\n' "$HOME" "$real"
 }
 
-# Writes the hook entry, then runs it once on a search of /, which only the muggle rules deny. A host with no python3 or an
-# older guard-bash.py would let everything through, so no denial means no start.
+# Writes the hook entry, then runs it on two searches: / must be denied and the folder itself must not. A host with no
+# python3 or an older guard-bash.py would let everything through, and a wrong folder in the entry would block all work.
 muggle_remote_write() { # <scratch> <settings json> <hook command>
-  local answer
+  local outside inside
   mkdir -p "$1/.claude" && printf '%s\n' "$2" >"$1/.claude/settings.json" || return 1
-  answer=$(cd "$1" && printf '{"tool_name":"Grep","tool_input":{"pattern":"x","path":"/"},"cwd":"%s"}' "$1" | sh -c "$3")
-  case "$answer" in
+  outside=$(cd "$1" && echo '{"tool_name":"Grep","tool_input":{"pattern":"x","path":"/"}}' | sh -c "$3")
+  inside=$(cd "$1" && echo '{"tool_name":"Grep","tool_input":{"pattern":"x","path":"."}}' | sh -c "$3")
+  case "$inside" in
+    *'"permissionDecision": "deny"'*) echo "the hook entry there blocks its own folder $1" >&2; return 1 ;;
+  esac
+  case "$outside" in
     *'"permissionDecision": "deny"'*) ;;
     *) echo "the hook entry does not hold a muggle there: check python3 and pull ~/dotfiles on that host" >&2; return 1 ;;
   esac
@@ -1444,7 +1448,9 @@ muggle_scratch_check() { # <scratch> <environment>
 # says. Orca takes the folder as a folder workspace (adding it twice is fine). Only Claude runs these hooks (#1940).
 muggle_scratch_setup() { # <scratch> <agent> <environment>
   local scratch=$1 cmd json
-  cmd="MUGGLE_SCRATCH=$(printf '%q' "$scratch") python3 $(printf '%q' "${muggle_home:-$HOME}/.claude/hooks/guard-bash.py")"
+  # jq quotes the paths: printf %q in macOS bash 3.2 breaks a Chinese character (#2953).
+  cmd=$(jq -rn --arg dir "$scratch" --arg guard "${muggle_home:-$HOME}/.claude/hooks/guard-bash.py" \
+    '"MUGGLE_SCRATCH=\($dir | @sh) python3 \($guard | @sh)"') || die "cannot build the muggle hook entry"
   json=$(jq -n --arg cmd "$cmd" '{hooks: {PreToolUse: [{matcher: "*", hooks: [{type: "command", command: $cmd}]}]}}') \
     || die "cannot build the muggle hook entry"
   if [ -n "$3" ]; then

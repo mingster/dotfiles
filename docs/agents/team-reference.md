@@ -47,7 +47,7 @@ Role files: `templates/agent-team/.claude/agents/`. Testing process: [Gate, Walk
 `script/worker-startup.sh --title '#<issue>|muggle' --worktree-path <folder> --on <host>` starts a `muggle` on the host that runs the simulator (the other flags are in `templates/agent-team/docs/agents/elon-dispatch.md`, Walk and Audit dispatch). `<host>` must be both the paired Orca environment name and the ssh name, and ssh must sign in without a prompt.
 
 1. **Check over ssh.** The folder must already exist on that host, as an absolute path outside every git repo. The host must have `~/.claude/agents/muggle.md` and `~/.claude/hooks/guard-bash.py`.
-2. **Hook entry.** The start writes the folder's `.claude/settings.json` there, with that host's own paths, then runs the hook once. If the hook does not deny a search outside the folder (no `python3`, or an old `guard-bash.py`), the start stops. Pull `~/dotfiles` on that host and start again.
+2. **Hook entry.** The start writes the folder's `.claude/settings.json` there, with that host's own paths, then tries the hook. It must deny a search outside the folder and allow one inside it, or the start stops. The usual cause is no `python3` or an old `guard-bash.py`. Pull `~/dotfiles` on that host and start again.
 3. **Start.** The folder is added to that host's Orca, and the worker starts in it.
 
 Any failed or unclear step refuses the start. The muggle rules are the same on every host.

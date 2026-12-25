@@ -173,15 +173,22 @@ check "the remote brief names that host's role file" "$(grep -c "$remote_home/.c
 hook_cmd=$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$tmp/far/.claude/settings.json" 2>/dev/null)
 check "the remote hook entry covers every tool" "$(jq -r '.hooks.PreToolUse[0].matcher' "$tmp/far/.claude/settings.json")" "*"
 check "the remote hook entry is that host's guard on that folder" "$hook_cmd" \
-  "MUGGLE_SCRATCH=$tmp/far python3 $remote_home/.claude/hooks/guard-bash.py"
+  "MUGGLE_SCRATCH='$tmp/far' python3 '$remote_home/.claude/hooks/guard-bash.py'"
 check "the remote hook entry denies source, git and ssh, and allows the folder" \
   "$(ask Read "{\"file_path\":\"$here/worker-startup.sh\"}" "$tmp/far") $(ask Bash '{"command":"git log -1"}' "$tmp/far") $(ask Bash '{"command":"ssh host ls"}' "$tmp/far") $(ask Write "{\"file_path\":\"$tmp/far/report.md\"}" "$tmp/far")" \
   "deny deny deny allow"
 
-mkdir -p "$tmp/far space 店"
-start --agent claude --worktree-path "$tmp/far space 店" --on remote-host
-check "a remote folder with a space and Chinese in its name starts" "$(started)" 1
-check "its hook entry is in that folder" "$([ -s "$tmp/far space 店/.claude/settings.json" ] && echo yes)" yes
+# macOS bash 3.2 splits a Chinese character when it quotes it under a UTF-8 locale, so the entry is run, not only read.
+odd="$tmp/it's far 店"
+mkdir -p "$odd"
+for where in "" remote-host; do
+  rm -rf "$odd/.claude"
+  LC_ALL=en_US.UTF-8 start --agent claude --worktree-path "$odd" ${where:+--on "$where"}
+  check "a folder with a quote, a space and Chinese in its name starts (${where:-this host})" "$(started)" 1
+  hook_cmd=$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$odd/.claude/settings.json" 2>/dev/null)
+  check "its hook entry allows that folder and denies the repo (${where:-this host})" \
+    "$(ask Write "{\"file_path\":\"$odd/report.md\"}" "$odd") $(ask Read "{\"file_path\":\"$here/worker-startup.sh\"}" "$odd")" "allow deny"
+done
 
 start --agent claude --worktree-path "$tmp/repo/inside" --on remote-host
 refused "a remote scratch folder inside a git repo" 'inside a git repo'
