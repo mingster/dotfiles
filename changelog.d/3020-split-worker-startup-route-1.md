@@ -1,0 +1,1 @@
+Tests: `worker-startup-route-1.test.sh`, the slowest CI test file (204s to 275s), is split into five files (`worker-startup-route-1`, `-3`, `-4`, `-5` and `-6`) that run on separate shards. All 242 checks are kept (#3020).

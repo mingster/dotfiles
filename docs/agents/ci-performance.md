@@ -32,7 +32,7 @@ Slowest 6 test files in the baseline:
 ## Implemented optimizations (#2757)
 
 1. **Explicit selector mappings (`script/select-changed-script-tests.sh`)**: `script/review-prompt.txt` maps to `script/tests/pr-review*.test.sh`, and `.agents/head-checks.conf` maps to `script/tests/head-checks*.test.sh` plus `script/tests/check-pipeline-regression*.test.sh`. A helper under `script/lib/*.py` maps the same way as `script/lib/*.sh`: tests named after the helper, tests that name the file (`lib/<name>.py` or `<name>.py`), and tests reached through `script/tests/lib`. When none of those match, the selector still falls back to the full suite. Unknown scripts under `script/*` still fall back safely to the full suite.
-2. **Balanced 8 shard execution and slow test ordering**: `SELECT_SCRIPT_TESTS_FIRST` lists the 24 slowest tests in groups of 8, one test per shard. The first group is the 8 heaviest, and later groups give the lightest tests to the busiest shard (#2894, average times of 4 full runs on 2026-12-23). Two full runs with 8 shards took 249s and 268s, down from 404s to 526s in recent runs with 4. `worker-startup.test.sh` alone takes about 232s, so more shards will not go much lower until that file is split. `script/select-changed-script-tests.sh` orders matched globs in that exact sequence before applying round robin sharding (`SELECT_SCRIPT_TESTS_SHARD=i/N`). When total selected tests are 8 or fewer, only shard 1 executes them while shards 2 through 8 exit 0 immediately without setting up Python or Bun. A lightweight `script-tests` summary job (`needs: [script-tests-shard]`, `if: always()`) preserves the exact required status check name for branch protection and `ship.sh`.
+2. **Balanced 8 shard execution and slow test ordering**: `SELECT_SCRIPT_TESTS_FIRST` lists the slowest tests in groups of 8, one test per shard. The first group is the 8 heaviest, and later groups give the lightest tests to the busiest shard (#2894, average times of 4 full runs on 2026-12-23). Two full runs with 8 shards took 249s and 268s, down from 404s to 526s in recent runs with 4. `worker-startup.test.sh` alone takes about 232s, so more shards will not go much lower until that file is split. `script/select-changed-script-tests.sh` orders matched globs in that exact sequence before applying round robin sharding (`SELECT_SCRIPT_TESTS_SHARD=i/N`). When total selected tests are 8 or fewer, only shard 1 executes them while shards 2 through 8 exit 0 immediately without setting up Python or Bun. A lightweight `script-tests` summary job (`needs: [script-tests-shard]`, `if: always()`) preserves the exact required status check name for branch protection and `ship.sh`.
 3. **Fast parallel ShellCheck (`script/shellcheck-dotfiles.sh` and `checks.yml`)**: The workflow checks `command -v shellcheck` before calling `apt-get`, and `script/shellcheck-dotfiles.sh` runs `xargs -0 -P 4` over the exact same file list. Failure markers in a temporary file preserve non zero exit codes on both macOS BSD `xargs` and Linux GNU `xargs`. It passes `--extended-analysis=false` when the installed ShellCheck has that flag (0.10.0 and later), which cuts the scan time by about half (#3017). The cost is one error level check: SC2218 (function called before it is defined) no longer fails the run. To look for it by hand, run `shellcheck -x --severity=error <file>`.
 4. **Lower cold start overhead**: `oven-sh/setup-bun@v2` runs only when a changed file or selected test uses `bun`, `team-audit`, `prepend-recent-change`, or `.ts`. `actions/checkout@v7` intentionally keeps `fetch-depth: 0` because `script/tests/ship.test.sh` requires `origin/main`, `script/tests/agent-team-project-gaps.test.sh` walks `git log` history for `templates/agent-team/.claude/model-routing.md`, and `script/tests/no-project-names.test.sh` needs `origin/main` and full PR commit history for commit message leak scanning (shallow depth 2 silently skips that check).
 
@@ -57,6 +57,20 @@ Times in CI, one run each: 51515822151 (full run on main, before) and 5152206363
 | `team-audit` | 160s | 76s, 71s |
 
 The split alone does not bring a full run under 150s. In run 51515822151 three other files took longer than that: `test_guard_bash.py` (217s), `worker-startup.test.sh` (189s) and `worker-startup-route-2.test.sh` (176s). The new files are not in `SELECT_SCRIPT_TESTS_FIRST`, so the selector shares them out with the rest.
+
+### `worker-startup-route-1` (#3020)
+
+`worker-startup-route-1.test.sh` took 204s, 220s and 275s in three full runs on main (51838059547, 51854831366, 51848077614). Its 242 checks are now in 5 files. The cases moved unchanged, and each file sets up its own stubs.
+
+| File | Covers | Checks |
+|------|--------|--------|
+| `worker-startup-route-1.test.sh` | Effort forwarding, builder refusals and overrides, merged, delivered and overlapping issues | 55 |
+| `worker-startup-route-3.test.sh` | Issue claims, Strong and medium picks | 40 |
+| `worker-startup-route-4.test.sh` | Builder order, `size:L` and unreadable labels, a start without `--from` | 34 |
+| `worker-startup-route-5.test.sh` | Grok starts, antigravity sign-in and empty prompt screens | 79 |
+| `worker-startup-route-6.test.sh` | Symlinked repo, fleet pull TTL, signed-in admin briefs | 34 |
+
+All 5 are in `SELECT_SCRIPT_TESTS_FIRST`, each on its own shard. An entry's position picks its shard, so adding one in the middle moves every later entry. Check the time of each shard before you add one. `script/tests/select-changed-script-tests.test.sh` fails when a `worker-startup-route-*.test.sh` file is missing from the list.
 
 Rules for a new part:
 

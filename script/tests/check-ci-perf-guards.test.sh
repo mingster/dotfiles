@@ -57,6 +57,10 @@ verify_ci_perf() {
   for t in \
     worker-startup.test.sh \
     worker-startup-route-1.test.sh \
+    worker-startup-route-3.test.sh \
+    worker-startup-route-4.test.sh \
+    worker-startup-route-5.test.sh \
+    worker-startup-route-6.test.sh \
     fleet-toolchain-check.test.sh \
     ship.test.sh \
     elon-startup-coordinator.test.sh \

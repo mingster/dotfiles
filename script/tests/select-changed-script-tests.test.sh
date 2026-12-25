@@ -315,7 +315,8 @@ case13_lib_maps_referencing_tests() {
   grep -Fq 'Selected: script/tests/install-fleet-automations.test.sh' <<<"$out" \
     || fail "lib helper must select installer tests"
   count=$(grep -E '^Script tests: [0-9]+$' <<<"$out" | awk '{print $3}')
-  [ "${count:-0}" -lt 20 ] || fail "lib helper suite too wide (${count:-0})"
+  # 22 since #3020: the worker-startup suite is split into more files, all behind the shared stubs lib. The full suite is over 500.
+  [ "${count:-0}" -lt 30 ] || fail "lib helper suite too wide (${count:-0})"
   ok "case13 script/lib maps tests that reference the helper"
 }
 
@@ -627,7 +628,7 @@ case31_pool_overlaps_tests
 
 # #2361: the Checks workflow uses the job pool and runs the hook suite only when a hook or its inputs changed.
 case32_workflow_pool_and_hook_gate() {
-  local wf=$root/.github/workflows/checks.yml local_first local_serial wf_first entry
+  local wf=$root/.github/workflows/checks.yml local_first local_serial wf_first entry t
   grep -Eq '^ +SELECT_SCRIPT_TESTS_JOBS: [2-9]' "$wf" || fail "case32 workflow must set SELECT_SCRIPT_TESTS_JOBS to 2 or more"
   local_first=$(sed -n "s/^export SELECT_SCRIPT_TESTS_FIRST=\${SELECT_SCRIPT_TESTS_FIRST:-'\(.*\)'}$/\1/p" "$root/script/checks-local.sh")
   local_serial=$(sed -n "s/^export SELECT_SCRIPT_TESTS_SERIAL=\${SELECT_SCRIPT_TESTS_SERIAL:-'\(.*\)'}$/\1/p" "$root/script/checks-local.sh")
@@ -636,14 +637,12 @@ case32_workflow_pool_and_hook_gate() {
   [ -n "$wf_first" ] || fail "case32 cannot read SELECT_SCRIPT_TESTS_FIRST from checks.yml"
   for entry in $local_first; do
     if [ "$entry" = 'script/tests/worker-startup-route-*.test.sh' ]; then
-      case " $wf_first " in
-        *' script/tests/worker-startup-route-1.test.sh '*|*' script/tests/worker-startup-route-*.test.sh '*) ;;
-        *) fail "case32 workflow FIRST missing route-1 entry from checks-local.sh" ;;
-      esac
-      case " $wf_first " in
-        *' script/tests/worker-startup-route-2.test.sh '*|*' script/tests/worker-startup-route-*.test.sh '*) ;;
-        *) fail "case32 workflow FIRST missing route-2 entry from checks-local.sh" ;;
-      esac
+      for t in "$root"/script/tests/worker-startup-route-*.test.sh; do
+        case " $wf_first " in
+          *" script/tests/${t##*/} "*) ;;
+          *) fail "case32 workflow FIRST missing ${t##*/}, which checks-local.sh lists" ;;
+        esac
+      done
     else
       case " $wf_first " in
         *" $entry "*) ;;
@@ -733,8 +732,13 @@ case35_fleet_watch_modules_select_fleet_watch_set
 case36_test_lib_selects_sourcing_tests() {
   local out t
   out=$(list_selector_output script/tests/lib/worker-startup-stubs.sh)
-  for t in worker-startup.test.sh worker-startup-route-1.test.sh worker-startup-route-2.test.sh; do
+  for t in worker-startup.test.sh worker-startup-route-{1,2,3,4,5,6}.test.sh; do
     grep -Fxq "Selected: script/tests/$t" <<<"$out" || fail "case36 test lib must select $t: $out"
+  done
+  # #3020: a change to worker-startup.sh runs every route shard.
+  out=$(list_selector_output script/worker-startup.sh)
+  for t in worker-startup-route-{1,2,3,4,5,6}.test.sh; do
+    grep -Fxq "Selected: script/tests/$t" <<<"$out" || fail "case36 worker-startup.sh must select $t: $out"
   done
   # A helper that only a test lib names (copied or sourced there) still selects the tests behind that lib.
   for t in script/lib/automation-path.sh script/tests/lib/git-identity.sh; do
