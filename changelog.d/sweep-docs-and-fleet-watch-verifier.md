@@ -1,0 +1,1 @@
+fleet-watch starts a cross-family verifier for a UI `Sweep:` PR on the `size:S`, dotfiles `size:M` and tier 0 lanes instead of trying a ship that `ship.sh` refuses. The team docs and `labels.md` now state the sweep caps and the cold `Review: PASS` that `ship.sh --mechanical` needs (#2978).

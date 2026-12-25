@@ -153,6 +153,8 @@ Enforcer "none": only reading holds it. In rules, a bare script is in `~/dotfile
 | **Split large native screens:** two PRs within the 60 minute soft limit: API contracts, state models, unit tests; then views, gestures, locale sync, UI tests (blocked by the first). | none |
 | **One PR per fix batch** (regression run or failing area). | none |
 | **Small-issue batching:** 2 to 6 unstarted `size:S` issues sharing a file or area become one batch (`elon-dispatch.md`, Small-issue batching). | none |
+| **Sweep batch (#2971):** one pattern over many same-platform files is one `size:M` PR, never `size:S`: at most 15 non-test files and 150 non-test changed lines. A UI sweep always needs a cross-family Verdict (`elon-dispatch.md`, Sweep batches). | `brief-lint.sh`, `ship.sh`, `fleet-watch.py` |
+| **Mechanical ship (#2971):** `ship.sh --mechanical` needs no Verdict, but a cold `Review: PASS` at the exact head; it refuses a UI sweep. | `ship.sh` |
 | **Copy at the spec:** exact new tw, en and jp strings in spec and units, in the owner's look. | none |
 | **Native copy:** fluent American `en`, natural `jp`, never word for word from `tw`; menu and button names quote the locale's real label. | none |
 | **Shortest UI path:** fewest taps and fields (prefill, default, skip the inapplicable, never ask twice); each spec names the main path and the verifier flags an avoidable step. | none |

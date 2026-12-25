@@ -6463,16 +6463,53 @@ def size_m_backend_no_verifier(repo, pr_row, issue_of=None):
     return strong_cross_family_review(model, pr_row.get('body'))
 
 
+# The line ship.sh and brief-lint.sh read: at the start of a line, outside a code fence.
+_SWEEP_LINE = re.compile(r'(?:- )?(?:\*\*)?Sweep:')
+
+
+def declares_sweep(body):
+    """True when an issue body has a `Sweep:` line outside a code fence."""
+    fenced = False
+    for line in (body or '').splitlines():
+        if line.lstrip().startswith('```'):
+            fenced = not fenced
+        elif not fenced and _SWEEP_LINE.match(line):
+            return True
+    return False
+
+
+def ui_sweep(repo, pr_row, issue_of=None):
+    """True when a PR closes a `Sweep:` issue and touches a UI path, so ship.sh takes only a cross-family Verdict (#2971).
+    A file list that is empty or may be cut off (100 files) counts as UI, and an unreadable issue as a sweep."""
+    if not repo:
+        return False
+    paths = pr_file_paths(pr_row)
+    paths += [old for row in pr_row.get('files') or [] if isinstance(row, dict)
+              for old in (row.get('previous_filename') or row.get('previousFilename'),) if old]
+    is_ui = _sibling('pr_tier', 'pr-tier.py').is_ui
+    if paths and len(paths) < 100 and not any(is_ui(path) or _SIZE_M_BACKEND_UI.search(path) for path in paths):
+        return False
+    for issue_repo, number in closing_issue_refs(repo, pr_row.get('body')):
+        found = (issue_of or issue_labels_and_body_or_none)(issue_repo, number)
+        if found is None or declares_sweep(found[1]):
+            return True
+    return False
+
+
 def small_lane_no_verifier(repo, pr_row, labels_of=None, issue_of=None):
-    """'size-s', 'size-m-dotfiles', 'size-m-backend' or '': the lane that ships on a cold Review PASS with no qa verifier."""
+    """'size-s', 'size-m-dotfiles', 'size-m-backend' or '': the lane that ships on a cold Review PASS with no qa verifier.
+    A UI sweep has no such lane (#2978)."""
     if not repo:
         return ''
     size = pr_budget_size(repo, pr_row, labels_of)
+    lane = ''
     if size == 'S':
-        return 'size-s'
-    if size == 'M' and dotfiles_m_no_verifier(repo, pr_row, labels_of):
-        return 'size-m-dotfiles'
-    return 'size-m-backend' if size == 'M' and size_m_backend_no_verifier(repo, pr_row, issue_of) else ''
+        lane = 'size-s'
+    elif size == 'M' and dotfiles_m_no_verifier(repo, pr_row, labels_of):
+        lane = 'size-m-dotfiles'
+    elif size == 'M' and size_m_backend_no_verifier(repo, pr_row, issue_of):
+        return 'size-m-backend'  # this lane takes no UI path
+    return '' if lane and ui_sweep(repo, pr_row, issue_of) else lane
 
 
 def rework_needs_strong(repo, pr, rounds_done):
@@ -6841,7 +6878,7 @@ def classify_open_pr(pr_row, workflow_watch_state=None, repo='', repo_root=None)
             and not uncovered_verdict_fails(pr_row)
             and (pr_verdict_valid_for_head(pr_row, repo_root=repo_root)
                  # Tier 0 (tests and docs only, #1730) ships on Review PASS at the head, with no Verdict.
-                 or (pr_tier(pr_row) == 0 and cold_review_passed_at_head(pr_row))
+                 or (pr_tier(pr_row) == 0 and cold_review_passed_at_head(pr_row) and not ui_sweep(repo, pr_row))
                  # So does a PR whose closing issues are all size:S (#2259); ship.sh reads the size the same way.
                  # And a non-protected dotfiles size:M PR (ship.sh dotfiles_m_lane).
                  or (repo and cold_review_passed_at_head(pr_row) and small_lane_no_verifier(repo, pr_row))
@@ -11449,10 +11486,10 @@ def tier0_ship_pending(config, state, repo, pr_row):
     """True when a tier 0 PR with Review PASS at its head waits for the auto-ship, so no verifier starts.
 
     Once the auto-ship has tried this head and the PR is still open, or when fleet-watch does not auto-ship
-    this repo, the old rule applies and a verifier starts."""
+    this repo, the old rule applies and a verifier starts. A UI sweep always gets its verifier (#2978)."""
     if pr_tier(pr_row) != 0 or not cold_review_passed_at_head(pr_row):
         return False
-    return auto_ship_pending(config, state, repo, pr_row)
+    return auto_ship_pending(config, state, repo, pr_row) and not ui_sweep(repo, pr_row)
 
 
 def tier0_auto_ship_on(config, repo):
