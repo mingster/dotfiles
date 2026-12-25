@@ -182,4 +182,6 @@ Enforcer "none": reading only. Bare scripts live in `~/dotfiles/script/`; bare d
 
 ## Worker time limits
 
+**Self-regression review:** review any `size:S` task or PR taking more than 30 minutes on three axes: performance (CI queue, selector fallback, slow build/test), guide tune-up (stale doc paths, missing brief allowlist items, post-PASS churn) and error check (repeated tool errors, hook denials, flaky retries).
+
 fleet-watch flags workers at 60 min and releases at 90 (exceptions: `~/dotfiles/docs/agents/fleet-watch.md`, Worker time limits).

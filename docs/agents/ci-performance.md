@@ -64,6 +64,11 @@ Rules for a new part:
 2. The selector also picks tests by the file names they contain. When a case moves, check that a change to each file it covers still selects its new home. `script/pr-body-gate.py` selects only `ship.test.sh`, and `script/team-audit-metrics.ts` selects only `team-audit.test.sh`, so their cases stay there.
 3. A file that sets `HOME` must source `script/tests/lib/asdf-pin.sh` itself. `script/tests/asdf-pin-coverage.test.sh` does not look inside the shared setup.
 
+## Post-PASS push churn and slow `size:S` work
+
+1. Once a PR head has both `Checks: PASS` and `Review: PASS`, do not push optional or non-blocking follow-ups. A new head voids both and queues CI again. Put the notes in the PR summary or handoff comment. Push only on `Review: FAIL`, failing checks or a merge conflict.
+2. A `size:S` task or PR that takes more than 30 minutes gets a review on three axes: performance (CI queue, selector fallback, slow build or test), guide tune-up (stale doc paths, missing brief allowlist items, post-PASS churn) and error check (repeated tool errors, hook denials, flaky retries). The rule is in `templates/agent-team/docs/agents/team.md`, Worker time limits.
+
 ## Self regression guard
 
 `script/tests/check-ci-perf-guards.test.sh` enforces the invariants above (conditional `setup-bun`, explicit mappings, 8 shard matrix with `SELECT_SCRIPT_TESTS_FIRST`, conditional `apt-get`, and parallel `xargs -P 4`), verifies that required check names (`script-tests` and `shellcheck`) stay intact, and runs 8 negative mutation tests to prove every guard catches regressions. It runs automatically in CI whenever `.github/workflows/checks.yml`, `script/shellcheck-dotfiles.sh`, or `script/select-changed-script-tests.sh` changes.

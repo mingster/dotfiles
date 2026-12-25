@@ -1,0 +1,1 @@
+- Builder guide: no optional pushes after checks and review pass, and subdirectory commands run in a subshell. Team rules: review any `size:S` task that takes more than 30 minutes (#3011).
