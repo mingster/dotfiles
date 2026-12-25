@@ -289,7 +289,7 @@ daily_store_prune() {
   case "$rc" in
     0|2) ;;
     124) round_defer 'store prune' 'timed out' ;;
-    *) fails="${fails:+$fails; }node-modules-store prune exit $rc" ;;
+    *) round_log "node-modules-store prune exit $rc" ;; # logged only, like the same prune in the weekly cleanup
   esac
 }
 # Sets extras_note and extras_fail; returns 1 when a package cache cleaner failed. <budget seconds left> <detail file>
