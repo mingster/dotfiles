@@ -24,6 +24,8 @@
 - A defect spotted in review becomes its own issue, never part of the PR under review.
 - Log each user approval with `show-me-your-work`: one row naming the exact head sha it covers (ORCA-ADAPTER.md).
 - File issues per Issue budget below and `team.md`, Same-file rule.
+- **UI issues cover all platforms (owner 2026-12-25, #2963):** every UI issue reported by the owner or any teammate defaults to all platforms the project ships (Web, iOS and Android), unless the report explicitly narrows it to one platform, such as desktop-only keyboard shortcuts. Before filing, triage (`architect-pm`, or you when you file it yourself) inspects the matching code on each of those platforms and opens paired issues wherever the same flaw exists (`Mobile parity: paired #<n>`). Never mark it `web-only` or `deferred` without that inspection; name the files checked in the issue. Enforcer: none.
+- **Web first, then mobile, for UI issues (owner 2026-12-25, #2963):** build the Web fix first, validate and test it, then build iOS and Android. Each paired mobile issue carries `blocked` and a `Blocked by: #<web issue>` line, without `ready-for-agent`, until the Web fix is validated, tested and merged. When the flaw is not on Web, no Web issue exists and the mobile issues start normally. Enforcer: none.
 
 ## Small-issue batching
 
