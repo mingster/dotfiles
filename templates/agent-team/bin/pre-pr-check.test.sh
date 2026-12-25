@@ -122,6 +122,46 @@ out="$(run_check "$d")"; rc=$?
 	|| bad "multi-cmd hook: first command failure exits non-zero: rc=$rc out=$out"
 rm -rf "$d"
 
+# 9-14. PR body: the shared gate and the repo's own check both run, and either one fails the script (#3016).
+dotfiles_root="$(cd "$(dirname "$0")/../../.." && pwd)"
+body_repo() {
+	local d
+	d="$(new_repo)"
+	printf 'x\n' > "$d/file.txt"
+	# The repo's own rule: a line the shared gate knows nothing about.
+	printf '#!/usr/bin/env bash\ngrep -q "^Extra:" "$1" || { echo "body needs an Extra: line"; exit 1; }\n' > "$d/bin/check-pr-body.sh"
+	git -C "$d" add . && git -C "$d" commit -qm "add file"
+	echo "$d"
+}
+good_body='## Self-check
+$ bash x.test.sh
+ok 3 passed
+
+Builder: agent=grok model=grok-4.7-high
+Extra: yes'
+# body_case <label> <want rc: 0|1> <text the output must hold> <body> [dotfiles root]
+body_case() {
+	local d
+	d="$(body_repo)"
+	printf '%s\n' "$4" > "$d/.git/body.md"
+	out="$(DOTFILES="${5:-$dotfiles_root}" run_check "$d" --pr-body "$d/.git/body.md")"; rc=$?
+	[ "$rc" -eq "$2" ] && grep -qF -- "$3" <<<"$out" && pass "$1" || bad "$1: rc=$rc out=$out"
+	rm -rf "$d"
+}
+body_case "a body both checks accept passes" 0 "PASSED" "$good_body"
+body_case "a body only the repo check rejects fails" 1 "body needs an Extra: line" "$(grep -v '^Extra:' <<<"$good_body")"
+body_case "a body only the shared gate rejects fails" 1 "PR body needs a 'Builder:" "$(grep -v '^Builder:' <<<"$good_body")"
+body_case "a missing shared gate fails" 1 "shared PR body gate not found" "$good_body" /nonexistent
+
+d="$(body_repo)"
+out="$(run_check "$d" --pr-body "$d/none.md")"; rc=$?
+[ "$rc" -ne 0 ] && grep -q "no PR body file" <<<"$out" \
+	&& pass "a missing body file fails" || bad "a missing body file fails: rc=$rc out=$out"
+out="$(run_check "$d")"; rc=$?
+[ "$rc" -eq 0 ] && grep -q "PR body NOT checked" <<<"$out" \
+	&& pass "no --pr-body says the body was not checked" || bad "no --pr-body reminder: rc=$rc out=$out"
+rm -rf "$d"
+
 echo
 if [ "$fail" -eq 0 ]; then
 	echo "All tests passed."

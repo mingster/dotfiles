@@ -388,6 +388,24 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.run_cli(['--bogus', 'x'], GOOD)[0], 2)
         self.assertEqual(self.run_cli([], GOOD)[0], 0)
 
+    def test_script_rejects_malformed_bodies_with_one_reason_and_no_traceback(self):
+        import subprocess
+        import sys
+        ok = body('Builder: agent=claude model=sonnet')
+        cases = {
+            'empty': (b'', 'Self-check'),
+            'not utf-8': (b'\xff\xfe\x00', 'Self-check'),
+            'no self-check': (ok.replace('## Self-check', '## Notes').encode(), 'Self-check'),
+            'no builder': (body('').encode(), 'Builder:'),
+            'unchecked box': (ok.replace('[x]', '[ ]').encode(), 'unchecked Acceptance'),
+        }
+        for name, (raw, want) in cases.items():
+            with self.subTest(name):
+                proc = subprocess.run([sys.executable, str(base / 'pr-body-gate.py')], input=raw, capture_output=True)
+                self.assertEqual((proc.returncode, proc.stderr), (1, b''))
+                self.assertEqual(len(proc.stdout.splitlines()), 1)
+                self.assertIn(want, proc.stdout.decode())
+
 
 class BuilderPairTests(unittest.TestCase):
     def pair(self, line):
