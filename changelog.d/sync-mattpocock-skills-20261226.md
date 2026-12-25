@@ -1,0 +1,1 @@
+- Matt Pocock skills: synced the 21 vendored skills to upstream `688f28b1` and refitted `.agents/skills/.mattpocock-local.patch`, so `script/sync-mattpocock-skills.sh` applies again. The patch now also holds the `Allowed files` and `Grill approved` lines of the triage agent brief, which a sync would have removed (#3026).
