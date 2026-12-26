@@ -310,67 +310,95 @@ esac
     explicit=subprocess.run(['bash',runner,'--repo',str(repo),'--ref',env['GH_HEAD'],'--base',base,'--config',str(conf)],env=env,text=True,capture_output=True)
     if explicit.returncode==0: passed+=1; print('ok   historical ref with explicit base')
     else: failed+=1; print('FAIL explicit base',explicit.stdout,explicit.stderr)
-    # The check worktree persists: ignored caches survive a rerun, untracked files do not, and a held lock refuses a second run.
-    wt=root/'home/orca/workspaces/fixture/_checks'
-    (repo/'.git/info/exclude').write_text('node_modules\n'); (wt/'node_modules').mkdir(exist_ok=True); (wt/'node_modules/cache').write_text('kept'); (wt/'stray.txt').write_text('gone')
-    conf.write_text(line('reuse')+'\n'); git('add','.agents/head-checks.conf'); git('commit','-qm','reuse config')
-    reuse=subprocess.run(['bash',runner,'--repo',str(repo),'--ref',git('rev-parse','HEAD'),'--base',base,'--config',str(conf)],env=env,text=True,capture_output=True)
-    if reuse.returncode==0 and (wt/'node_modules/cache').exists() and not (wt/'stray.txt').exists(): passed+=1; print('ok   check worktree reused, caches kept')
-    else: failed+=1; print('FAIL worktree reuse',reuse.stdout,reuse.stderr)
-    lock=pathlib.Path(str(wt)+'.lock'); lock.mkdir(); (lock/'pid').write_text(str(os.getppid()))
-    second=subprocess.run(['bash',runner,'--repo',str(repo),'--ref',git('rev-parse','HEAD'),'--base',base,'--config',str(conf)],env=env,text=True,capture_output=True)
-    if second.returncode==0 and pathlib.Path(str(wt)+'-2').exists() and lock.exists(): passed+=1; print('ok   locked worktree sends a second run to the next slot')
-    else: failed+=1; print('FAIL second slot',second.stdout,second.stderr)
-    locked=subprocess.run(['bash',runner,'--repo',str(repo),'--ref',git('rev-parse','HEAD'),'--base',base,'--config',str(conf)],env={**env,'HEAD_CHECKS_SLOTS':'1'},text=True,capture_output=True)
-    if locked.returncode==1 and 'in use' in locked.stdout+locked.stderr and 'Checks:' not in locked.stdout and lock.exists(): passed+=1; print('ok   all slots busy refuses without a verdict')
-    else: failed+=1; print('FAIL lock',locked.stdout,locked.stderr)
-    # T18: with every check worktree held, wait HEAD_CHECKS_WAIT_SECONDS, then refuse with no verdict.
-    comments.unlink(missing_ok=True); started=time.monotonic()
-    waited=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1','HEAD_CHECKS_WAIT_SECONDS':'2','GH_HEAD':git('rev-parse','HEAD')},text=True,capture_output=True,timeout=30)
-    elapsed=time.monotonic()-started
-    if waited.returncode!=0 and elapsed>=2 and 'Checks:' not in waited.stdout and not comments.exists() and lock.exists(): passed+=1; print('ok   busy worktrees wait, then refuse with no comment')
-    else: failed+=1; print('FAIL busy wait',waited.returncode,elapsed,waited.stdout,waited.stderr)
-    # A run killed while it waits checked nothing, so it posts no verdict.
-    comments.unlink(missing_ok=True)
-    killed=subprocess.Popen(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1','HEAD_CHECKS_WAIT_SECONDS':'20','GH_HEAD':git('rev-parse','HEAD')},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
-    # Kill only once the run sleeps in the wait loop; a fixed delay raced setup on a loaded host.
-    for _ in range(150):
-        if subprocess.run(['pgrep','-P',str(killed.pid),'sleep'],capture_output=True).returncode==0: break
-        time.sleep(0.1)
-    killed.terminate(); out=killed.communicate(timeout=30)[0]
-    if killed.returncode!=0 and 'Checks:' not in out and not comments.exists() and lock.exists(): passed+=1; print('ok   a run killed while waiting posts no comment')
-    else: failed+=1; print('FAIL killed wait',killed.returncode,out)
-    # A worktree freed during the wait is taken instead of refusing.
-    releaser=subprocess.Popen(['bash','-c','sleep 1; rm -rf "$0"',str(lock)])
-    freed=subprocess.run(['bash',runner,'--repo',str(repo),'--ref',git('rev-parse','HEAD'),'--base',base,'--config',str(conf)],env={**env,'HEAD_CHECKS_SLOTS':'1','HEAD_CHECKS_WAIT_SECONDS':'20'},text=True,capture_output=True,timeout=30)
-    releaser.wait()
-    if freed.returncode==0: passed+=1; print('ok   worktree freed during the wait is used')
-    else: failed+=1; print('FAIL freed wait',freed.stdout,freed.stderr)
-    lock.mkdir(); (lock/'pid').write_text(str(os.getppid()))
-    import shutil; shutil.rmtree(lock)
-    # Persisted limits govern both worktree selection and the shared machine budget.
+    # #3038: each run has its own worktree. Two runs meet inside their steps, so neither waited for the other, even with a
+    # live _checks.lock left by an older version, and both worktrees are gone afterwards.
+    import re
+    ws=root/'home/orca/workspaces/fixture'; run_name=re.compile(r'_checks-run-(\d+)-[A-Za-z0-9]+')
+    leftovers=lambda: sorted(p.name for p in ws.glob('_checks-run-*'))
+    def commit(text,message):
+        conf.write_text(text+'\n'); git('add','.'); git('commit','-qm',message); env['GH_HEAD']=git('rev-parse','HEAD')
+    def start(extra=None):
+        return subprocess.Popen(['bash',runner,'--repo',str(repo),'--ref','HEAD','--base',base],env={**env,**(extra or {})},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+    def check(extra=None):
+        proc=start(extra); out=proc.communicate(timeout=60)[0]; return proc.returncode,out
+    expect('earlier runs left no worktree',leftovers()==[] and len(git('worktree','list').splitlines())==1,leftovers())
+    meet=root/'meet'; meet.mkdir()
+    commit('pwd > "'+str(meet)+'/$$"; for _ in $(seq 1 300); do [ "$(ls "'+str(meet)+'" | wc -l)" -lt 2 ] || exit 0; sleep 0.1; done; exit 1','meet')
+    legacy=ws/'_checks.lock'; legacy.mkdir(); (legacy/'pid').write_text(str(os.getpid()))
+    procs=[start(),start()]; outs=[p.communicate(timeout=90)[0] for p in procs]
+    shutil.rmtree(legacy)
+    places=[pathlib.Path(p.read_text().strip()) for p in meet.iterdir()]
+    expect('two runs execute at the same time',[p.returncode for p in procs]==[0,0],outs)
+    expect('each run has its own worktree, named after its pid',len(set(places))==2 and sorted(int(run_name.fullmatch(p.name).group(1)) for p in places)==sorted(p.pid for p in procs),places)
+    expect('both worktrees are removed on exit',leftovers()==[] and len(git('worktree','list').splitlines())==1,leftovers())
+    commit('exit 4','failing'); code,out=check()
+    expect('a failing run removes its worktree',code==1 and leftovers()==[],out)
+    running=root/'running'; commit('touch "'+str(running)+'"; sleep 60','cancelled'); proc=start(); deadline=time.time()+30
+    while not running.exists() and time.time()<deadline: time.sleep(0.05)
+    during=leftovers(); proc.terminate(); out=proc.communicate(timeout=60)[0]
+    expect('a cancelled run removes its worktree',running.exists() and len(during)==1 and proc.returncode!=0 and leftovers()==[],(during,leftovers(),out))
+    # The startup sweep: a dead pid's directory goes; a live pid's, a symlink and any other name stay.
+    dead=subprocess.Popen(['true']); dead.wait()
+    git('worktree','add','-q','--detach',str(ws/f'_checks-run-{dead.pid}-git'),'HEAD')
+    git('worktree','lock',str(ws/f'_checks-run-{dead.pid}-git'))
+    sealed=ws/f'_checks-run-{dead.pid}-sealed'; (sealed/'ro').mkdir(parents=True); (sealed/'ro/file').write_text('x'); (sealed/'ro').chmod(0o555)
+    staging=ws/f'_checks-nm-cache/.tmp-{dead.pid}-old'; staging.mkdir(parents=True)
+    outside=root/'outside'; outside.mkdir(); (outside/'keep').write_text('keep')
+    kept=[ws/f'_checks-run-{os.getpid()}-live',ws/'_checks',ws/f'_checks-run-{dead.pid}',ws/'_checks-run-x-1',ws/f'_checks-nm-cache/.tmp-{os.getpid()}-live']
+    for path in kept: path.mkdir(parents=True,exist_ok=True); (path/'keep').write_text('keep')
+    link=ws/f'_checks-run-{dead.pid}-link'; link.symlink_to(outside)
+    commit(line('sweep'),'sweep'); code,out=check()
+    expect('directories of a dead pid are swept',code==0 and not any(p.exists() for p in (ws/f'_checks-run-{dead.pid}-git',sealed,staging)) and len(git('worktree','list').splitlines())==1,out)
+    expect('a live pid and other names are left alone',all((p/'keep').is_file() for p in kept),[str(p) for p in kept if not (p/'keep').is_file()])
+    expect('a symlink is not followed or removed',link.is_symlink() and (outside/'keep').is_file())
+    link.unlink()
+    for path in kept: shutil.rmtree(path)
+    # The node_modules cache. The step installs only when node_modules is missing, then spoils its own copy.
+    cache=ws/'_checks-nm-cache'; shutil.rmtree(cache); installs=root/'installs'; copies=root/'copies'
+    (binpath/'cp').write_text('#!/bin/sh\necho "$*" >> "'+str(copies)+'"\nexec /bin/cp "$@"\n'); (binpath/'cp').chmod(0o755)
+    install='[ -d web/node_modules/pkg ] || { mkdir -p web/node_modules/pkg web/node_modules/.cache; echo good > web/node_modules/pkg/a; echo x >> "'+str(installs)+'"; }; [ "$(cat web/node_modules/pkg/a)" = good ]; echo bad > web/node_modules/pkg/a.new; '
+    def lockfile(text,step=install+'true',message='lock'):
+        (repo/'web').mkdir(exist_ok=True); (repo/'web/bun.lock').write_text(text); commit('# app-dir: web\n'+step,message+' '+text)
+        return cache/('web-'+hashlib.sha256(text.encode()).hexdigest())
+    count=lambda: len(installs.read_text().split()) if installs.exists() else 0
+    entries=lambda: sorted(p.name for p in cache.iterdir()) if cache.exists() else []
+    one=lockfile('one',install+'exit 5'); code,out=check()
+    expect('a failing run saves no cache entry',code==1 and count()==1 and entries()==[],entries())
+    one=lockfile('one'); code,out=check({'HEAD_CHECKS_NM_CACHE':'0'})
+    expect('HEAD_CHECKS_NM_CACHE=0 saves nothing',code==0 and count()==2 and entries()==[],out)
+    code,out=check()
+    expect('the first passing run saves the entry, without .cache',code==0 and count()==3 and entries()==[one.name] and (one/'node_modules/pkg/a').read_text()=='good\n' and not (one/'node_modules/.cache').exists() and 'node_modules cache: miss '+one.name in out,(out,entries()))
+    # The saving run's own files moved with it; from here on the entry must not change.
+    lockfile('one',install.replace('a.new','a')+'echo more > web/node_modules/pkg/b','mutate')
+    tree=lambda top: {str(p.relative_to(top)):p.read_text() for p in top.rglob('*') if p.is_file()}
+    before=tree(one); copies.unlink(missing_ok=True); code,out=check()
+    expect('the next run clones the entry and does not install',code==0 and count()==3 and 'node_modules cache: hit '+one.name in out,out)
+    expect('a run that changes its clone leaves the entry as it was',tree(one)==before,tree(one))
+    flags='-Rc ' if sys.platform=='darwin' else '-a --reflink=auto '
+    expect('the clone is copy-on-write',copies.exists() and any(l.startswith(flags) for l in copies.read_text().splitlines()),copies.read_text() if copies.exists() else '')
+    code,out=check({'HEAD_CHECKS_NM_CACHE':'0'})
+    expect('HEAD_CHECKS_NM_CACHE=0 ignores an entry',code==0 and count()==4 and 'node_modules cache' not in out,out)
+    two=lockfile('two'); check(); lockfile('one'); check(); three=lockfile('three'); code,out=check()
+    expect('only the two most recently used lockfiles are kept',code==0 and entries()==sorted([one.name,three.name]),entries())
+    (three/'bun.lock').write_text('spoiled'); code,out=check()
+    expect('an entry that fails validation is replaced, not used',code==0 and count()==7 and (three/'bun.lock').read_text()=='three' and entries()==sorted([one.name,three.name]),(count(),entries(),out))
+    lockfile('four',install+'echo changed > web/bun.lock'); code,out=check()
+    expect('a run that rewrites bun.lock saves nothing',code==0 and entries()==sorted([one.name,three.name]),entries())
+    shutil.rmtree(cache); cache.symlink_to(outside); lockfile('one'); code,out=check()
+    expect('a symlinked cache directory is never written',code==0 and sorted(p.name for p in outside.iterdir())==['keep'],out)
+    cache.unlink(); (binpath/'cp').unlink()
+    git('rm','-rq','web'); (repo/'bun.lock').write_text('root'); commit('mkdir -p node_modules/pkg','root lock'); code,out=check()
+    expect('a root bun.lock needs no app-dir line',code==0 and entries()==['root-'+hashlib.sha256(b'root').hexdigest()],(out,entries()))
+    git('rm','-q','bun.lock'); commit(line('reuse'),'reuse config')
+    expect('no cache run left a worktree',leftovers()==[],leftovers())
+    # The persisted machine budget.
     settings=root/'home/.config/heavy-gate/slots.conf'; settings.parent.mkdir(parents=True)
     fingerprint=hashlib.sha256(json.dumps({'hw.model':'fixture','hw.ncpu':12,'hw.memsize':1024**3},sort_keys=True).encode()).hexdigest()
     def limits(slots):
         settings.write_text(f'slots={slots}\nload_max=12\n# fingerprint={fingerprint}\n')
     def invoke(extra=None):
         return subprocess.run(['bash',runner,'--repo',str(repo),'--ref',git('rev-parse','HEAD'),'--base',base,'--config',str(conf)],env={**env,**(extra or {})},text=True,capture_output=True,timeout=30)
-    limits(1); lock.mkdir(); (lock/'pid').write_text(str(os.getpid()))
-    limited=invoke()
-    if limited.returncode==1 and 'in use' in limited.stdout+limited.stderr:
-        passed+=1; print('ok   persisted slot count limits check worktrees')
-    else: failed+=1; print('FAIL persisted count',limited.stdout,limited.stderr)
-    overridden=invoke({'HEAD_CHECKS_SLOTS':'2'})
-    if overridden.returncode==0:
-        passed+=1; print('ok   explicit HEAD_CHECKS_SLOTS overrides persisted count')
-    else: failed+=1; print('FAIL persisted override',overridden.stdout,overridden.stderr)
     limits(3)
-    lock2=pathlib.Path(str(wt)+'-2.lock'); lock2.mkdir(); (lock2/'pid').write_text(str(os.getpid()))
-    third=invoke()
-    if third.returncode==0 and pathlib.Path(str(wt)+'-3').is_dir():
-        passed+=1; print('ok   calibrated third slot can select third worktree')
-    else: failed+=1; print('FAIL calibrated third slot',third.stdout,third.stderr)
-    shutil.rmtree(lock); shutil.rmtree(lock2)
     order.unlink(missing_ok=True)
     ungated=invoke()
     if ungated.returncode==0 and order.exists():
@@ -411,137 +439,6 @@ esac
     finally:
         if heavy.poll() is None: heavy.terminate()
         heavy.communicate(timeout=10)
-    # A _checks gitfile that points at a deleted repo is replaced and the checks run.
-    # A gitfile that still points at a live repo is left in place and posts no receipt.
-    shutil.rmtree(wt, ignore_errors=True)
-    subprocess.run(['git','-C',str(repo),'worktree','prune'],check=True)
-    conf.write_text(line('orphan recovered')+'\n')
-    git('add','.agents/head-checks.conf'); git('commit','-qm','orphan checklist')
-    orphan_head=git('rev-parse','HEAD'); env['GH_HEAD']=orphan_head
-    scratch=root/'scratch-orphan'; scratch.mkdir()
-    for args in (['init','-q'],['config','user.email','fixture@example.invalid'],['config','user.name','Fixture']):
-        subprocess.run(['git','-C',str(scratch),*args],check=True)
-    (scratch/'s.txt').write_text('scratch\n')
-    subprocess.run(['git','-C',str(scratch),'add','.'],check=True)
-    subprocess.run(['git','-C',str(scratch),'commit','-qm','scratch'],check=True)
-    subprocess.run(['git','-C',str(scratch),'worktree','add','--detach',str(wt),'HEAD'],check=True)
-    (wt/'orphan-marker').write_text('old\n')
-    dead_gitdir=pathlib.Path((wt/'.git').read_text().split(' ',1)[1].strip())
-    shutil.rmtree(scratch)
-    if dead_gitdir.exists():
-        failed+=1; print('FAIL orphan setup',dead_gitdir)
-    else:
-        order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
-        recovered=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
-        same=subprocess.run(['git','-C',str(wt),'rev-parse','--path-format=absolute','--git-common-dir'],text=True,capture_output=True)
-        repo_common=subprocess.run(['git','-C',str(repo),'rev-parse','--path-format=absolute','--git-common-dir'],text=True,capture_output=True)
-        if (recovered.returncode==0 and comments.exists() and comments.read_text().startswith('Checks: PASS head='+orphan_head)
-                and order.read_text()=='orphan recovered\n' and not (wt/'orphan-marker').exists()
-                and same.returncode==0 and same.stdout.strip()==repo_common.stdout.strip()):
-            passed+=1; print('ok   orphan check worktree is replaced and checks run')
-        else:
-            failed+=1; print('FAIL orphan check worktree',recovered.returncode,recovered.stdout,comments.read_text() if comments.exists() else '',same.stdout,same.stderr)
-    foreign=root/'scratch-live'; foreign.mkdir()
-    for args in (['init','-q'],['config','user.email','fixture@example.invalid'],['config','user.name','Fixture']):
-        subprocess.run(['git','-C',str(foreign),*args],check=True)
-    (foreign/'f.txt').write_text('live\n')
-    subprocess.run(['git','-C',str(foreign),'add','.'],check=True)
-    subprocess.run(['git','-C',str(foreign),'commit','-qm','live'],check=True)
-    foreign_wt=root/'foreign-wt'
-    subprocess.run(['git','-C',str(foreign),'worktree','add','--detach',str(foreign_wt),'HEAD'],check=True)
-    (foreign_wt/'live-marker').write_text('stay\n')
-    wt.mkdir(parents=True, exist_ok=True)
-    (wt/'kept-marker').write_text('stay\n')
-    (wt/'.git').write_text((foreign_wt/'.git').read_text())
-    order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
-    refused=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1'},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
-    if (refused.returncode==1 and 'cannot replace unusable check worktree' in refused.stdout and 'Checks:' not in refused.stdout
-            and not comments.exists() and not order.exists() and (wt/'kept-marker').is_file() and (foreign_wt/'live-marker').is_file()):
-        passed+=1; print('ok   unusable check worktree refuses with no receipt')
-    else:
-        failed+=1; print('FAIL unusable check worktree receipt',refused.returncode,refused.stdout,comments.exists(),order.exists(),(wt/'kept-marker').exists(),(foreign_wt/'live-marker').exists())
-    # A non-git _checks directory with read-only cache files is removed and the checks run.
-    shutil.rmtree(wt, ignore_errors=True)
-    subprocess.run(['git','-C',str(repo),'worktree','prune'],check=True)
-    ro=wt/'web'/'node_modules'/'.cache'/'head-checks-tsc'
-    ro.mkdir(parents=True)
-    (ro/'cache').write_text('stale\n')
-    os.chmod(ro/'cache', 0o400)
-    os.chmod(ro, 0o500)
-    locked=wt/'locked'; locked.mkdir(); (locked/'f').write_text('x\n'); os.chmod(locked, 0o000)
-    order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
-    healed=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1'},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
-    if (healed.returncode==0 and comments.exists() and comments.read_text().startswith('Checks: PASS head='+orphan_head)
-            and not (ro/'cache').exists() and (wt/'.git').exists()):
-        passed+=1; print('ok   read-only non-git _checks directory is replaced')
-    else:
-        failed+=1; print('FAIL read-only non-git _checks',healed.returncode,healed.stdout,comments.exists())
-    # A live process inside _checks, and a _checks path that is not really a check slot, are left in place.
-    shutil.rmtree(wt, ignore_errors=True)
-    subprocess.run(['git','-C',str(repo),'worktree','prune'],check=True)
-    held=wt/'held'; held.mkdir(parents=True)
-    (held/'stay').write_text('stay\n')
-    os.chmod(held, 0o500)
-    sleeper=subprocess.Popen(['sleep','60'],cwd=str(held))
-    try:
-        order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
-        live=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1'},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
-        if (live.returncode==1 and 'cannot replace unusable check worktree' in live.stdout and (held/'stay').is_file() and not comments.exists()):
-            passed+=1; print('ok   live process in _checks is not removed')
-        else:
-            failed+=1; print('FAIL live _checks',live.returncode,live.stdout,(held/'stay').exists())
-    finally:
-        sleeper.terminate(); sleeper.wait(timeout=5)
-        os.chmod(held, 0o700)
-    # Without lsof nobody can tell whether the directory is held, so it stays.
-    shutil.rmtree(wt, ignore_errors=True)
-    wt.mkdir(); (wt/'stay').write_text('stay\n')
-    nolsof=root/'no-lsof.sh'
-    nolsof.write_text('command() { [ "$*" != "-v lsof" ] && builtin command "$@"; }\n')
-    order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
-    blind=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1','BASH_ENV':str(nolsof)},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
-    if (blind.returncode==1 and 'cannot replace unusable check worktree' in blind.stdout and (wt/'stay').is_file() and not comments.exists()):
-        passed+=1; print('ok   without lsof the _checks directory is not removed')
-    else:
-        failed+=1; print('FAIL no lsof',blind.returncode,blind.stdout,(wt/'stay').exists())
-    # An lsof that fails cannot say the directory is free, so it stays. lsof exits 1 with no match too, so
-    # an error message or a higher exit code is what marks a failure.
-    for label, body in (('prints an error', 'echo "lsof: boom" >&2; return 1'), ('exits 2', 'return 2')):
-        badlsof=root/'bad-lsof.sh'
-        badlsof.write_text('lsof() { '+body+'; }\n')
-        shutil.rmtree(wt, ignore_errors=True)
-        wt.mkdir(); (wt/'stay').write_text('stay\n')
-        order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
-        failing=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1','BASH_ENV':str(badlsof)},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
-        if (failing.returncode==1 and 'cannot replace unusable check worktree' in failing.stdout and (wt/'stay').is_file() and not comments.exists()):
-            passed+=1; print('ok   when lsof '+label+' the _checks directory is not removed')
-        else:
-            failed+=1; print('FAIL lsof '+label,failing.returncode,failing.stdout,(wt/'stay').exists())
-    other=root/'not-a-check-slot'; other.mkdir()
-    (other/'keep').write_text('keep\n')
-    shutil.rmtree(wt, ignore_errors=True)
-    wt.symlink_to(other)
-    order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
-    linked=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1'},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
-    if (linked.returncode==1 and 'cannot replace unusable check worktree' in linked.stdout and (other/'keep').is_file() and wt.is_symlink() and not comments.exists()):
-        passed+=1; print('ok   a _checks path outside the check slot is not removed')
-    else:
-        failed+=1; print('FAIL non-checks path',linked.returncode,linked.stdout,(other/'keep').exists(),wt.is_symlink())
-    wt.unlink()
-    # A worktree whose git status fails may hold edits nobody can see, so it stays.
-    git('worktree','prune')
-    git('worktree','add','-q','--detach',str(wt),orphan_head)
-    (wt/'.agents/head-checks.conf').write_text('uncommitted edit\n')
-    badgit=root/'bad-git.sh'
-    badgit.write_text('git() { if [ "$1" = -C ] && [ "$2" = "'+str(wt)+'" ]; then case "$3" in rev-parse|status) return 128 ;; esac; fi; command git "$@"; }\n')
-    order.unlink(missing_ok=True); comments.unlink(missing_ok=True)
-    broken=subprocess.run(['bash',runner,'--repo',str(repo),'--pr','7'],env={**env,'HEAD_CHECKS_SLOTS':'1','BASH_ENV':str(badgit)},text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
-    edit=wt/'.agents/head-checks.conf'
-    if (broken.returncode==1 and 'cannot replace unusable check worktree' in broken.stdout
-            and edit.is_file() and edit.read_text()=='uncommitted edit\n' and not comments.exists()):
-        passed+=1; print('ok   a _checks worktree whose git status fails is not removed')
-    else:
-        failed+=1; print('FAIL broken git status',broken.returncode,broken.stdout,edit.exists())
 print(f'passed {passed}, failed {failed}')
 sys.exit(bool(failed))
 PY

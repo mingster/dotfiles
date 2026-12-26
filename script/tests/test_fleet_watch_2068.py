@@ -200,8 +200,9 @@ class Report(unittest.TestCase):
         self.assertEqual(out['hosts']['host-a']['orphans'], [])
 
     def test_head_checks_job_is_named(self):
-        out = self.report([self.res(cwd='/h/orca/workspaces/app/_checks-2/src', kind='tsc')], workers=[])
-        self.assertEqual(out['hosts']['host-a']['jobs'][0]['worker'], 'head-checks')
+        for folder in ('_checks-run-4321-aB3xYz', '_checks-2', '_checks'):
+            out = self.report([self.res(cwd='/h/orca/workspaces/app/%s/src' % folder, kind='tsc')], workers=[])
+            self.assertEqual(out['hosts']['host-a']['jobs'][0]['worker'], 'head-checks', folder)
 
     def test_a_simulator_and_dev_server_with_no_live_worker_are_orphans(self):
         found = [self.res(type='sim', id='AAAA', name='verify-10779-se', kind='simulator', cwd='', age=0),
@@ -233,6 +234,50 @@ class Report(unittest.TestCase):
         with patch.object(fw, 'sweep_hosts', return_value=['']):
             out = fw.heavy_job_report({'local_host': 'host-a'}, 1, [], None, lister=lambda _r, _h: None)
         self.assertEqual(out['unread'], ['host-a'])
+
+
+class HeadChecksRunning(unittest.TestCase):
+    """#3038: a live run is a _checks-run-<pid>-<rand> directory; a held _checks*.lock is an older runner."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.workspace = Path(tmp.name) / 'orca/workspaces/app'
+        self.workspace.mkdir(parents=True)
+        home = patch.dict(os.environ, {'HOME': tmp.name})
+        home.start()
+        self.addCleanup(home.stop)
+        child = subprocess.Popen(['true'])
+        child.wait()
+        self.dead = child.pid
+
+    def assert_live(self, path):
+        self.assertEqual(fw.head_checks_running(), str(path) if path else None)
+        # /repos/app is no git repository, so its folder name names the workspace.
+        self.assertEqual(fw.head_checks_lock_live('/repos/app'), bool(path))
+        self.assertFalse(fw.head_checks_lock_live('/repos/other'))
+
+    def test_a_live_run_directory_is_a_running_check(self):
+        run = self.workspace / ('_checks-run-%d-aB3' % os.getpid())
+        run.mkdir()
+        self.assert_live(run)
+
+    def test_a_held_lock_of_the_older_runner_still_counts(self):
+        lock = self.workspace / '_checks-2.lock'
+        lock.mkdir()
+        (lock / 'pid').write_text(str(os.getpid()))
+        self.assert_live(lock)
+
+    def test_dead_runs_and_other_names_do_not_count(self):
+        (self.workspace / ('_checks-run-%d-aB3' % self.dead)).mkdir()
+        (self.workspace / ('_checks-run-%d' % os.getpid())).mkdir()
+        (self.workspace / '_checks-run-x-aB3').mkdir()
+        (self.workspace / '_checks-nm-cache').mkdir()
+        (self.workspace / ('_checks-run-%d-link' % os.getpid())).symlink_to(self.workspace / '_checks-nm-cache')
+        lock = self.workspace / '_checks.lock'
+        lock.mkdir()
+        (lock / 'pid').write_text(str(self.dead))
+        self.assert_live(None)
 
 
 _wp_spec = importlib.util.spec_from_file_location('worker_placement_2068', Path(__file__).parent.parent / 'worker-placement.py')
