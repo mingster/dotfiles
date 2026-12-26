@@ -1546,7 +1546,7 @@ s2714() { # <allowed path> <sales line> [type/role head]
   g2434 "- $1" 'it works.' "$phone2714\nSimulator: no\n$2\n" "${3:-}"
 }
 for f in web/src/app/page.tsx 'web/src/app/(store)/page.tsx' 'src/Widget.tsx (one label)' web/src/components/cart/ ios/App/LoginView.swift ios/App/Views/Login.swift \
-  app/src/main/ui/LoginScreen.kt app/src/main/components/Card.kt web/src/app/i18n/locales/en/translation.json 'locales/{tw,en,jp}/translation.json' \
+  app/src/main/ui/LoginScreen.kt app/src/main/components/Card.kt web/src/app/i18n/locales/en/translation.json locales/tw/translation.json \
   web/locales/tw.json translation.json ios/App/Localizable.xcstrings app/src/main/res/values/strings.xml web/content/marketing.json; do
   s2714 "$f" ''
   g_run
@@ -1702,8 +1702,8 @@ for head in '## Allowed files' '**Allowed files:**' 'Allowed files:'; do
   s2971_form "$head" '- src/lists/**'; s2971 "a glob under '$head'" 'not a folder or glob'
   s2971_form "$head" '- ios/App/A.txt\n- android/app/A.txt'; s2971 "two platforms under '$head'" 'one platform in one repo'
 done
-g2434 '- src/{a,b}.ts' '' "${sweep_ok}Size: M\n$guard_ok"
-s2971 'a brace glob' 'not a folder or glob'
+g2434 '- src/{slug}.ts' '' "${sweep_ok}Size: M\n$guard_ok"
+s2971 'a brace placeholder' 'not a folder or glob'
 g2434 '- **src/a.ts**\n- `src/b.ts` (new)' '' "${sweep_ok}Size: M\n$guard_ok"
 s2971 'bold and backtick paths' ''
 # The lines after the list are not files, whatever paths they hold.
@@ -1727,6 +1727,46 @@ for line in '- `Sweep:` briefs must declare Size M.' 'Enforce the Sweep: lane.' 
 done
 g2434 "$(sweep_files 3)" '' "Sweep: TBD\nVerdict: PASS head=x\n" 'Type: verify\n'
 s2971 'a verify brief' ''
+
+# 3058. Shell brace expansion in Allowed files fails and names the entry: check-issue-overlap.sh splits entries on commas.
+brace_msg() { printf 'brief-lint: Allowed files uses shell brace expansion (%s); list each explicit path on its own line' "$1"; }
+b3058() { # <label> <entry the message names, empty to pass> ; lints the brief in g2434.md as a start brief and as an issue body
+  local mode
+  for mode in '' --issue-body; do
+    g_run $mode
+    if [ -z "$2" ]; then
+      if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "3058: $1 ($mode) passes (ec=$ec, out=$out)"; fi
+    elif [ "$ec" -eq 1 ] && [ "$out" = "$(brace_msg "$2")" ]; then ok
+    else bad "3058: $1 ($mode) fails naming '$2' (ec=$ec, out=$out)"; fi
+  done
+}
+ui3058="$phone2714\nSales reviewed: Yes (fixture)\n"
+for f in 'web/src/app/i18n/locales/{tw,en,jp}/translation.json' 'src/{a,b}.ts' '{src,lib}/a.ts' 'docs/part{1..3}.md' 'src/{a..c}/x.ts' 'src/{a,{b,c}}.ts' \
+  'locales/{tw, en, jp}/translation.json' 'src/[storeId]/{page,layout}.tsx' 'src/{slug}/{a,b}.ts'; do
+  want=$f
+  [ "$f" != 'src/{a,{b,c}}.ts' ] || want='{b,c}}.ts'
+  for entry in "- $f" "- \`$f\` (new)" "- docs/a.md\n- $f"; do
+    g2434 "$entry" '' "$ui3058"
+    b3058 "'$entry'" "$want"
+  done
+done
+for head in '\*\*Allowed files:\*\*' 'Allowed files:'; do
+  g2434 '- src/{a,b}.ts'
+  sed -i.bak "s/^## Allowed files\$/$head/" "$tmp/g2434.md"
+  b3058 "a brace entry under '$head'" 'src/{a,b}.ts'
+done
+g2434 '- src/{a,b}.ts' '' '' 'Role: qa-sdet\n'
+b3058 'a brace entry in an exempt role brief' 'src/{a,b}.ts'
+# Explicit and bracketed paths pass, and so does a brace with no list in it.
+for f in 'web/src/app/s/[storeId]/page.tsx' 'web/src/app/(dashboard)/page.tsx' 'web/src/app/(root)/[storeId]/[...slug]/page.tsx' 'web/src/app/[[...slug]]/page.tsx' \
+  'locales/tw/translation.json\n- locales/en/translation.json\n- locales/jp/translation.json' 'locales/tw/translation.json, locales/en/translation.json' \
+  'src/{slug}/a.ts, src/{id}/b.ts' 'docs/a.md, docs/b.md'; do
+  g2434 "- $f" '' "$ui3058"
+  b3058 "'$f'" ''
+done
+# Braces outside Allowed files are not paths.
+g2434 '- docs/a.md' 'Handles locales/{tw,en,jp}/translation.json.' 'Refs: see src/{a,b}.ts\n'
+b3058 'a brace list outside Allowed files' ''
 
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

@@ -25,6 +25,10 @@ Required PR body sections:
 - `Perf:` (checklist result or `Perf: n/a: <reason>`)
 - `Mobile parity:` for repos whose admin app also ships on mobile (`paired #<n>`, `deferred #<n>`, or `web-only (<reason>)`)
 
+## Allowed files paths
+
+List each path under `## Allowed files` on its own line. `script/brief-lint.sh` refuses shell brace expansion there (`locales/{tw,en,jp}/translation.json`, `part{1..3}.md`), because `script/check-issue-overlap.sh` splits entries on commas and would compare broken fragments. Route segments such as `[storeId]` and `(dashboard)` pass.
+
 ## The ten roles
 
 | Role | Job in one line |
