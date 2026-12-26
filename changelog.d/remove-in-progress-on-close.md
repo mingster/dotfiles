@@ -1,0 +1,1 @@
+- **fix(labels):** a merge through `ship.sh` removes `status:進行中` from every issue the PR closes, and `issue-label-gate.sh` removes it from closed issues, 50 a run (#3059).
