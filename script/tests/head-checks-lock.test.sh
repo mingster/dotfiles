@@ -3,6 +3,8 @@
 # checks_own_path and sweep_dead_runs (#3038): only this repo's own run and cache directories may be deleted.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
+# shellcheck disable=SC1091
+. "$root/script/tests/lib/asdf-pin.sh"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 pass=0 fail=0
