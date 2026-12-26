@@ -11,6 +11,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCRIPT="$ROOT/script/agent-team.sh"
 SKILLS_SCRIPT="$ROOT/script/setup-agent-skills.sh"
 CLAUDE_SCRIPT="$ROOT/script/setup-claude-code.sh"
+# Never look for orca in the real /Applications (#3030).
+export ORCA_FALLBACK_BINS=
 
 TMP="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$TMP"' EXIT

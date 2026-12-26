@@ -22,6 +22,8 @@ chmod +x "$tmp/bin/orca"
 # PATH without any real orca, with only the tools the scripts need.
 base_path="/usr/bin:/bin"
 export ORCA_LOG="$tmp/orca.log"
+# No app bundle fallback unless a case sets one: never look in the real /Applications.
+export ORCA_FALLBACK_BINS=
 
 # Fixture dotfiles tree: one tracked skill, one untracked skill named like an Orca bundled one.
 D="$tmp/dotfiles"
@@ -109,5 +111,60 @@ for dst in "$HOME/.agents/skills" "$HOME/.claude/skills"; do
   check "retired skill link removed in $dst" test ! -L "$dst/retired"
   check "foreign dangling link kept in $dst" test -L "$dst/gone"
 done
+
+# 10. #3030: orca only in a macOS app bundle: missing, non-executable and directory entries are passed over.
+app="$tmp/Orca Dev.app/Contents/Resources/bin"; mkdir -p "$app" "$tmp/dir-orca"
+cp "$tmp/bin/orca" "$app/orca"
+cp "$tmp/bin/orca" "$tmp/noexec-orca"; chmod -x "$tmp/noexec-orca"
+unusable="$tmp/missing-orca:$tmp/noexec-orca:$tmp/dir-orca"
+export HOME="$tmp/home6"; mkdir -p "$HOME"
+: > "$ORCA_LOG"
+ORCA_FALLBACK_BINS="$unusable:$app/orca" PATH="$base_path" DOTFILES="$D" \
+  bash "$ROOT/script/setup-agent-skills.sh" > "$tmp/setup6.out" 2>&1; rc=$?
+check "setup with fallback orca exits 0" test "$rc" -eq 0
+check "setup uses orca from a fallback path" has 'skills install --all' "$ORCA_LOG"
+check "setup with fallback orca prints no missing line" lacks 'orca not found' "$tmp/setup6.out"
+
+# 11. only unusable fallback paths: the usual skip line, no error, links still made.
+export HOME="$tmp/home7"; mkdir -p "$HOME"
+: > "$ORCA_LOG"
+ORCA_FALLBACK_BINS="$unusable" PATH="$base_path" DOTFILES="$D" \
+  bash "$ROOT/script/setup-agent-skills.sh" > "$tmp/setup7.out" 2>&1; rc=$?
+check "setup with unusable fallbacks exits 0" test "$rc" -eq 0
+check "setup with unusable fallbacks prints one skip line" test "$(grep -c 'orca not found, skipping bundled Orca skills' "$tmp/setup7.out")" -eq 1
+check "setup with unusable fallbacks runs no orca" test ! -s "$ORCA_LOG"
+check "setup with unusable fallbacks prints no shell error" lacks 'setup-agent-skills.sh: line' "$tmp/setup7.out"
+check "setup with unusable fallbacks still links" test -L "$HOME/.claude/skills/tdd"
+
+# 12. precedence: PATH, then the home cli dir, then the fallbacks in order.
+named_orca() { mkdir -p "$(dirname "$1")"; printf '#!/bin/sh\necho "%s $*" >> "$ORCA_LOG"\n' "$2" > "$1"; chmod +x "$1"; }
+named_orca "$tmp/named/path/orca" from-path
+named_orca "$tmp/named/fb1/orca" from-fallback-1
+named_orca "$tmp/named/fb2/orca" from-fallback-2
+export HOME="$tmp/home8"; named_orca "$HOME/.orca/cli/bin/orca" from-home
+used() {
+  : > "$ORCA_LOG"
+  ORCA_FALLBACK_BINS="$tmp/named/fb1/orca:$tmp/named/fb2/orca" PATH="$1" DOTFILES="$D" \
+    bash "$ROOT/script/setup-agent-skills.sh" > /dev/null 2>&1
+  sed -n 's/ skills install --all$//p' "$ORCA_LOG"
+}
+check "PATH orca wins" test "$(used "$tmp/named/path:$base_path")" = from-path
+check "home cli orca wins over fallbacks" test "$(used "$base_path")" = from-home
+rm "$HOME/.orca/cli/bin/orca"
+check "first fallback wins over the second" test "$(used "$base_path")" = from-fallback-1
+
+# 13. ORCA_FALLBACK_BINS unset: app_path finds the app in either app folder; with no app the skip line stays.
+default_run() { # <home> <app dirs> <output>
+  : > "$ORCA_LOG"
+  (unset ORCA_FALLBACK_BINS
+    export HOME="$1" APP_PATH_DIRS="$2"; mkdir -p "$HOME"
+    PATH="$base_path" DOTFILES="$D" bash "$ROOT/script/setup-agent-skills.sh" > "$3" 2>&1)
+}
+named_orca "$tmp/apps-old/Orca.app/Contents/Resources/bin/orca" from-old-folder
+default_run "$tmp/home9" "$tmp/apps-new $tmp/apps-old" "$tmp/setup9.out"
+check "default lookup finds the app in the second app folder" has 'from-old-folder skills install --all' "$ORCA_LOG"
+default_run "$tmp/home10" "$tmp/apps-new" "$tmp/setup10.out"; rc=$?
+check "default lookup with no app exits 0" test "$rc" -eq 0
+check "default lookup with no app prints the skip line" has 'orca not found, skipping bundled Orca skills' "$tmp/setup10.out"
 
 [ "$fails" -eq 0 ] && echo "PASS" || { echo "$fails failure(s)"; exit 1; }

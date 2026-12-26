@@ -106,6 +106,20 @@ materialize "$HOME/.claude/skills" skills
 orca_bundled=
 orca_bin=$(command -v orca 2>/dev/null || true)
 [ -n "$orca_bin" ] || { [ -x "$HOME/.orca/cli/bin/orca" ] && orca_bin="$HOME/.orca/cli/bin/orca"; }
+# A non-login SSH shell often lacks the macOS app bundle on PATH. ORCA_FALLBACK_BINS (colon separated, empty for none)
+# replaces the app_path lookup, so tests never look in the real /Applications.
+if [ -z "$orca_bin" ]; then
+  if [ -z "${ORCA_FALLBACK_BINS+set}" ]; then
+    # shellcheck disable=SC1091
+    . "$(cd "$(dirname "$0")" && pwd)/lib/app-path.sh"
+    ORCA_FALLBACK_BINS="$(app_path Orca.app)/Contents/Resources/bin/orca"
+  fi
+  while IFS= read -r -d : candidate; do
+    [ -f "$candidate" ] && [ -x "$candidate" ] || continue
+    orca_bin="$candidate"
+    break
+  done <<< "$ORCA_FALLBACK_BINS:"
+fi
 if [ -n "$orca_bin" ]; then
   orca_bundled=$("$orca_bin" skills list 2>/dev/null | sed -n 's/^\([A-Za-z0-9][A-Za-z0-9_-]*\):.*/\1/p')
   "$orca_bin" skills install --all || echo "agent-skills: orca skills install --all failed" >&2

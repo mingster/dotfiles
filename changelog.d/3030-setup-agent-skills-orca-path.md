@@ -1,0 +1,1 @@
+- `script/setup-agent-skills.sh` finds `orca` in the macOS app bundle when it is not on `PATH`, so a fleet sync over non-login SSH no longer skips the bundled Orca skills (#3030).

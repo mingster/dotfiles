@@ -197,6 +197,8 @@ A hand installed unit that runs the same script is replaced. Any other unit with
 - `claude` and `grok` move to the target. One that does not is named on stderr, and the exit code stays 0 so `install.sh` goes on.
 - `agy` is only reported, never updated (#2323, a new binary loses the sign-in).
 
+`script/setup-agent-skills.sh` looks for `orca` on `PATH`, then at `~/.orca/cli/bin/orca`, then inside the macOS app bundle that `app_path Orca.app` (`script/lib/app-path.sh`) finds, at `Contents/Resources/bin/orca` (`ORCA_FALLBACK_BINS`, colon separated, replaces that last lookup).
+
 ## Disk audit
 
 When the low disk alert (`LOW_DISK`, or the `toolchain: free disk under 50 GB on <host>` issue) fires, or the owner asks,
