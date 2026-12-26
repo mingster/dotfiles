@@ -18,6 +18,8 @@
 # An empty or malformed filter fails the run before any line starts. A line without a filter always runs.
 # Optional preflight (#1745): a "# db-preflight: <command>" line runs once before the first database step. A non-zero exit
 # ends the run as INFRA with "infra: shared database behind main, not this PR", which files "red gate: test-database" (#1746).
+# Worktree (#3038): each run gets its own _checks-run-<pid>-<rand> worktree and removes it on exit, so runs never wait for each other here.
+# HEAD_CHECKS_NM_CACHE=0 turns off the node_modules cache, which is keyed by the sha256 of the app dir's bun.lock.
 # HEAD_CHECKS_DB_TIMEOUT_MS (default 15000): the per-test timeout `bun test` gets in a database step, instead of Bun's own 5000 (#2897).
 set -euo pipefail
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -50,58 +52,41 @@ head_checks_gate_wrap() {
       ;;
   esac
 }
-orphan_check_worktree() {
-  local gitfile gitdir_line gitdir
-  gitfile="$1/.git"
-  [ -f "$gitfile" ] || return 1
-  gitdir_line=""
-  IFS= read -r gitdir_line < "$gitfile" || true
-  case "$gitdir_line" in
-    "gitdir: "*) ;;
-    *) return 1 ;;
-  esac
-  gitdir=${gitdir_line#"gitdir: "}
-  gitdir=${gitdir%$'\r'}
-  case "$gitdir" in
-    /*) ;;
-    *) gitdir="$1/$gitdir" ;;
-  esac
-  [ -n "$gitdir" ] && [ ! -e "$gitdir" ]
-}
-# A check slot is this repo's _checks or _checks-N directory, and that path on disk, never a symlink to somewhere else.
-checks_slot_path() {
-  local path=$1 real
-  case "$path" in
-    "$HOME/orca/workspaces/$name"/_checks|"$HOME/orca/workspaces/$name"/_checks-[0-9]*) ;;
-    *) return 1 ;;
-  esac
-  [ -L "$path" ] && return 1
-  [ -d "$path" ] || return 1
-  real=$(cd "$path" && pwd -P) || return 1
-  case "$real" in
-    */_checks|*/_checks-[0-9]*) ;;
+# checks_own_path <path>: true only for a real directory this script made for this repo: a _checks-run-<pid>-<rand>
+# worktree, or an entry or .tmp-<pid>-<rand> directory in _checks-nm-cache. Never a symlink. Every delete asks it first.
+checks_own_path() {
+  local path=$1 base=${1##*/} ws="$HOME/orca/workspaces/$name"
+  local run_re='^_checks-run-[0-9]+-[A-Za-z0-9]+$' cache_re='^(\.tmp-[0-9]+-[A-Za-z0-9]+|[A-Za-z0-9._-]+-[0-9a-f]{64})$'
+  [ ! -L "$path" ] && [ -d "$path" ] || return 1
+  case "${path%/*}" in
+    "$ws") [[ "$base" =~ $run_re ]] ;;
+    "$ws/_checks-nm-cache") [ ! -L "$ws/_checks-nm-cache" ] && [[ "$base" =~ $cache_re ]] ;;
     *) return 1 ;;
   esac
 }
-# True when some other process has the directory open, or when lsof is missing or fails and so cannot tell.
-# lsof exits 1 both with and without a match, so its output decides. An error message or a higher exit is a failure.
-check_dir_held() {
-  local dir=$1 pids pid errfile rc=0 held=1
-  command -v lsof >/dev/null 2>&1 || return 0
-  # lsof cannot look inside a directory its owner cannot read.
-  chmod -R u+rX "$dir" 2>/dev/null || true
-  errfile=$(mktemp) || return 0
-  pids=$(lsof -t +D "$dir" 2>"$errfile") || rc=$?
-  if [ "$rc" -gt 1 ] || [ -s "$errfile" ]; then held=0; fi
-  rm -f "$errfile"
-  for pid in $pids; do
-    [ "$pid" = "$$" ] || held=0
+checks_remove() {
+  checks_own_path "$1" || return 1
+  # Forced twice: a run killed inside "worktree add" leaves its worktree locked.
+  case "${1##*/}" in _checks-run-*) git -C "$repo" worktree remove --force --force "$1" >/dev/null 2>&1 && return 0 ;; esac
+  # Read-only caches need the chmod.
+  rm -rf "$1" 2>/dev/null || { chmod -R u+rwX "$1" 2>/dev/null; rm -rf "$1"; }
+  git -C "$repo" worktree prune >/dev/null 2>&1 || true
+  [ ! -e "$1" ]
+}
+# A KILLed run runs no trap, so the next run removes what a dead pid left behind. A live pid's directory is never touched.
+sweep_dead_runs() {
+  local dir pid ws="$HOME/orca/workspaces/$name"
+  for dir in "$ws"/_checks-run-* "$ws"/_checks-nm-cache/.tmp-*; do
+    checks_own_path "$dir" || continue
+    pid=${dir##*/}; pid=${pid#_checks-run-}; pid=${pid#.tmp-}; pid=${pid%%-*}
+    # kill -0 also fails for another user's live process, so ps has the last word.
+    if kill -0 "$pid" 2>/dev/null || ps -p "$pid" >/dev/null 2>&1; then continue; fi
+    checks_remove "$dir" || echo "head-checks: could not remove $dir, left by dead pid $pid" >&2
   done
-  return "$held"
 }
 # A non-login ssh run has a bare PATH; keep this line the same as in remote-heavy.sh.
 export PATH="$HOME/.bun/bin:$HOME/.asdf/shims:$PATH"
-repo="" pr="" ref="" sha="" worktree="" lock="" db_lock="" browser_lock="" refused="" train_heads=""
+repo="" pr="" ref="" sha="" worktree="" nm_key="" nm_app="" db_lock="" browser_lock="" refused="" train_heads=""
 override="" changed="" explicit_base="" main_sha="" check_result="" gate_tool="" gate_text="" result_note=""
 usage() { echo "head-checks: $*" >&2; exit 1; }
 need_value() { echo "head-checks: $1 needs a value" >&2; exit 2; }
@@ -154,14 +139,6 @@ repo=$(cd "$repo" && git rev-parse --show-toplevel)
 remote=$(git -C "$repo" config --get remote.origin.url || true)
 name=$(basename "${remote:-$repo}" .git)
 [[ "$name" =~ ^[a-zA-Z0-9._-]+$ ]] || usage "invalid repository name"
-if [ -n "${HEAD_CHECKS_SLOTS:-}" ]; then
-  slots="$HEAD_CHECKS_SLOTS"
-elif [ "$name" != dotfiles ] && [ -f "$HOME/.config/heavy-gate/slots.conf" ]; then
-  slots=$(python3 -c 'import importlib.util,sys; spec=importlib.util.spec_from_file_location("hg",sys.argv[1]); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); print(m.config()["slots"])' "$script_dir/heavy-gate.py")
-else
-  slots=2
-fi
-[[ "$slots" =~ ^[1-9][0-9]*$ ]] || usage "HEAD_CHECKS_SLOTS must be a positive number"
 db_timeout_ms=${HEAD_CHECKS_DB_TIMEOUT_MS:-15000}
 [[ "$db_timeout_ms" =~ ^[1-9][0-9]*$ ]] || usage "HEAD_CHECKS_DB_TIMEOUT_MS must be a positive whole number of milliseconds"
 log=$(mktemp); receipt=$(mktemp)
@@ -285,10 +262,9 @@ finish() {
   local status=${1:-$?} result=${check_result:-FAIL}
   trap - EXIT
   set +e
-  [ -z "$lock" ] || rm -rf "$lock"
   [ -z "$db_lock" ] || rm -rf "$db_lock"
   [ -z "$browser_lock" ] || rm -rf "$browser_lock"
-  [ -z "$refused" ] || { rm -f "$log" "$receipt"; exit 1; }
+  [ -z "$refused" ] || { [ -z "$worktree" ] || checks_remove "$worktree"; rm -f "$log" "$receipt"; exit 1; }
   printf '\nTotal: %ss\n' "$SECONDS" >> "$log"
   [ "$status" -ne 0 ] || result=PASS
   # A broken gate gets one deduped `red gate: <tool>` issue; the receipt names it so the PR waits on it (#1746).
@@ -397,7 +373,84 @@ sys.stdout.write(text)
   fi
   rm -f "$log" "$receipt"
   [ -z "$changed" ] || rm -f "$changed" "$changed.unchecked"
+  # Last, so a slow delete never holds back the verdict. A run killed in here is swept by the next one.
+  [ "$status" -ne 0 ] || nm_cache_save
+  [ -z "$worktree" ] || checks_remove "$worktree" || echo "head-checks: could not remove $worktree" >&2
   [ "$status" -eq 0 ] || exit 1
+}
+# node_modules cache (#3038): _checks-nm-cache/<app dir>-<sha256 of bun.lock>/ holds bun.lock and node_modules. An entry is
+# renamed into place whole and never written again; a run works on its own copy-on-write clone.
+nm_cache="$HOME/orca/workspaces/$name/_checks-nm-cache"
+sha256_of() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1"; else sha256sum "$1"; fi | cut -d' ' -f1; }
+nm_cache_valid() {
+  checks_own_path "$1" && [ -d "$1/node_modules" ] && [ ! -L "$1/node_modules" ] && [ -f "$1/bun.lock" ] \
+    && [ "$(sha256_of "$1/bun.lock")" = "${1##*-}" ]
+}
+# nm_cache_restore: clone the entry for this bun.lock into the worktree. No entry or a failed clone means a normal install.
+nm_cache_restore() {
+  local app real entry rc=0
+  [ "${HEAD_CHECKS_NM_CACHE:-1}" != 0 ] || return 0
+  app=$(db_app_dir)
+  real=$(cd "$worktree/$app" 2>/dev/null && pwd -P) || return 0
+  # An app dir that is a symlink out of the worktree gets no cache.
+  case "$real/" in "$(cd "$worktree" && pwd -P)"/*) ;; *) return 0 ;; esac
+  [ -f "$real/bun.lock" ] && [ ! -L "$real/bun.lock" ] || return 0
+  [ ! -e "$real/node_modules" ] && [ ! -L "$real/node_modules" ] || return 0
+  [ "$app" != . ] || app=root
+  nm_app=$real nm_key="${app//\//_}-$(sha256_of "$real/bun.lock")"
+  entry="$nm_cache/$nm_key"
+  nm_cache_valid "$entry" || { printf 'node_modules cache: miss %s\n' "$nm_key" >> "$log"; return 0; }
+  # Its own process group, like a step, so a cancel stops the copy at once.
+  set -m
+  if [ "$(uname -s)" = Darwin ]; then cp -Rc "$entry/node_modules" "$real/node_modules" >> "$log" 2>&1 &
+  else cp -a --reflink=auto "$entry/node_modules" "$real/node_modules" >> "$log" 2>&1 &
+  fi
+  step_pid=$!
+  set +m
+  wait "$step_pid" 2>/dev/null || rc=$?
+  step_pid=""
+  # Pruning renames an entry before it deletes it, so an entry still in place was whole during the copy.
+  if [ "$rc" -eq 0 ] && nm_cache_valid "$entry"; then
+    touch "$entry" 2>/dev/null || true # marks it as recently used for the prune
+    printf 'node_modules cache: hit %s\n' "$nm_key" >> "$log"
+  else
+    rm -rf "$real/node_modules"
+    printf 'node_modules cache: clone failed %s\n' "$nm_key" >> "$log"
+  fi
+}
+# nm_cache_drop <entry>: rename the entry aside, then delete it.
+nm_cache_drop() {
+  local aside
+  checks_own_path "$1" && aside=$(mktemp -d "$nm_cache/.tmp-$$-XXXXXX") || return 1
+  mv "$1" "$aside/" 2>/dev/null
+  checks_remove "$aside"
+}
+# nm_cache_save: after a passing run without an entry, move node_modules out of the worktree, which is deleted next anyway.
+nm_cache_save() {
+  local entry="$nm_cache/$nm_key" staging old
+  [ -n "$nm_key" ] && [ -d "$nm_app/node_modules" ] && [ ! -L "$nm_app/node_modules" ] || return 0
+  # A step that rewrote bun.lock installed something else.
+  [ "$(sha256_of "$nm_app/bun.lock")" = "${nm_key##*-}" ] || return 0
+  ! nm_cache_valid "$entry" || return 0
+  # .cache holds this run's work files (head-checks-tsc.sh makes one even with nothing installed).
+  rm -rf "$nm_app/node_modules/.cache"
+  [ -n "$(ls -A "$nm_app/node_modules")" ] || return 0
+  [ ! -L "$nm_cache" ] && mkdir -p "$nm_cache" && lock_acquire "$entry.lock" || return 0
+  printf '%s\n' "$$" > "$entry.lock/pid"
+  if ! nm_cache_valid "$entry" && staging=$(mktemp -d "$nm_cache/.tmp-$$-XXXXXX"); then
+    [ ! -e "$entry" ] || nm_cache_drop "$entry"
+    # mv into an existing directory would nest, so the entry must be gone.
+    if ! { cp "$nm_app/bun.lock" "$staging/bun.lock" && mv "$nm_app/node_modules" "$staging/node_modules" \
+        && [ ! -e "$entry" ] && [ ! -L "$entry" ] && mv "$staging" "$entry"; }; then
+      echo "head-checks: could not save the node_modules cache entry $nm_key" >&2
+      checks_remove "$staging"
+    fi
+  fi
+  rm -rf "$entry.lock"
+  # Keep the two most recently used entries.
+  # The pattern allows only names this script writes, so parsing ls is safe.
+  # shellcheck disable=SC2010,SC2012
+  ls -1t "$nm_cache" | grep -E -- '-[0-9a-f]{64}$' | tail -n +3 | while IFS= read -r old; do nm_cache_drop "$nm_cache/$old"; done
 }
 # A cancelled run must not leave its step running: the next job would start beside it.
 # Each step runs in its own process group, and reap_step signals the whole group.
@@ -537,65 +590,14 @@ fi
 wait_seconds="${HEAD_CHECKS_WAIT_SECONDS:-600}"
 [[ "$wait_seconds" =~ ^[0-9]+$ ]] || usage "HEAD_CHECKS_WAIT_SECONDS must be a whole number"
 mkdir -p "$HOME/orca/workspaces/$name"
-# Each check worktree persists so installed packages survive between runs; one run at a time may use each.
-# Until a worktree is held nothing is checked, so a run killed while waiting posts no verdict.
-worktree="" busy="" attempt=0 refused=1
-while :; do
-  busy=""
-  for i in $(seq 1 "$slots"); do
-    candidate="$HOME/orca/workspaces/$name/_checks"; [ "$i" -eq 1 ] || candidate="$candidate-$i"
-    lock="$candidate.lock"
-    if ! lock_acquire "$lock"; then
-      [ -z "$lock_holder" ] || busy="$busy $lock_holder"
-      lock=""; continue
-    fi
-    worktree="$candidate"; break
-  done
-  # Wait for a worktree to free up, polling twice a second.
-  [ -z "$worktree" ] && [ "$attempt" -lt $((wait_seconds * 2)) ] || break
-  attempt=$((attempt+1)); sleep 0.5
-done
-# A busy refusal checked nothing, so it posts no Checks verdict.
-[ -n "$worktree" ] || usage "every check worktree is in use by pid$busy"
+# Until the worktree exists nothing is checked, so a run killed before that posts no verdict.
+refused=1
+sweep_dead_runs
+worktree=$(mktemp -d "$HOME/orca/workspaces/$name/_checks-run-$$-XXXXXX")
 refused=""
-printf '%s\n' "$$" > "$lock/pid"
 # Incremental tsc cache is shared by every check worktree of this repo on this host (see head-checks-tsc.sh).
 tsc_cache_dir="$HOME/orca/workspaces/$name/tsc-cache"
-common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)
-if [ -e "$worktree" ] && [ "$(git -C "$worktree" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" = "$common" ] \
-    && [ -z "$(git -C "$worktree" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
-  git -C "$worktree" checkout -q --detach "$sha" >> "$log" 2>&1
-  git -C "$worktree" clean -fdq -e node_modules >> "$log" 2>&1
-else
-  if [ -e "$worktree" ] || [ -L "$worktree" ]; then
-    # A gitfile whose gitdir is gone belongs to a deleted repo. A directory with no .git is an
-    # interrupted run (read-only caches included). Both are this slot's own path, so delete them
-    # and create the worktree again. A live process, uncommitted work, or any other path stays.
-    if ! checks_slot_path "$worktree" || check_dir_held "$worktree"; then
-      refused=1
-      usage "cannot replace unusable check worktree: $worktree"
-    fi
-    # A git status that fails cannot show there is no uncommitted work, unless the repo behind it is gone.
-    if { [ -e "$worktree/.git" ] || [ -L "$worktree/.git" ]; } && ! orphan_check_worktree "$worktree"; then
-      if ! dirty=$(git -C "$worktree" status --porcelain --untracked-files=no 2>/dev/null) || [ -n "$dirty" ]; then
-        refused=1
-        usage "cannot replace unusable check worktree: $worktree"
-      fi
-    fi
-    if ! git -C "$repo" worktree remove --force "$worktree" >/dev/null 2>&1; then
-      if [ ! -e "$worktree/.git" ] || orphan_check_worktree "$worktree"; then
-        chmod -R u+rwX "$worktree" 2>/dev/null || true
-        rm -rf "$worktree" || true
-      fi
-      if [ -e "$worktree" ] || [ -L "$worktree" ]; then
-        refused=1
-        usage "cannot replace unusable check worktree: $worktree"
-      fi
-    fi
-  fi
-  git -C "$repo" worktree prune
-  git -C "$repo" worktree add --detach "$worktree" "$sha" >> "$log" 2>&1
-fi
+git -C "$repo" worktree add --detach "$worktree" "$sha" >> "$log" 2>&1
 # Test the head as it will land: merge main into the check worktree only, never the caller's checkout.
 if ! merge_out=$(git -C "$worktree" -c user.name=head-checks -c user.email=head-checks@localhost.invalid \
     merge --no-edit "$main_sha" 2>&1); then
@@ -782,7 +784,7 @@ db_wait_receipt() {
   waited=$(logsed -n 's/^heavy-gate: waited \([0-9]*\)s for admission$/\1/p; s/^heavy-gate: wait cap of \([0-9.]*\)s reached.*/\1/p; s/^remote-heavy: wait cap of \([0-9]*\)s reached.*/\1/p' "$1" | tail -1)
   [ -z "$waited" ] || printf 'Remote wait: %ss\n' "$waited"
 }
-# db_lock_acquire: one run at a time may use the remote database-step checkout, like the local _checks lock.
+# db_lock_acquire: one run at a time may use the remote database-step checkout.
 # Waits up to HEAD_CHECKS_DB_WAIT_SECONDS (default HEAD_CHECKS_WAIT_SECONDS); returns 1 when it stays busy.
 db_lock_acquire() {
   local key attempt=0 limit
@@ -799,7 +801,7 @@ db_lock_acquire() {
   done
 }
 # A browser step serves the app on one fixed port (127.0.0.1:3001 by default in the projects), so one run at a time on
-# this host may be in such a step, whatever its check slot or repo (#2881). The names are matched on the unexpanded line,
+# this host may be in such a step, whatever its worktree or repo (#2881). The names are matched on the unexpanded line,
 # like the gate weight, so a changed file named playwright.config.ts does not count.
 browser_port=${HEAD_CHECKS_BROWSER_PORT:-3001}
 is_browser_step() {
@@ -859,6 +861,7 @@ else
   path_dir="$(dirname "$bash_bin")"
   export PATH="$path_dir:$PATH"
 fi
+nm_cache_restore
 count=0
 while IFS= read -r command || [ -n "$command" ]; do
   case "$command" in ''|\#*) continue ;; esac

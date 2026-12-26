@@ -957,6 +957,25 @@ sleep 1
 hc_after=$(grep -c 'head-checks' "$COORDINATOR_PUBLICATION_POST_LOG" 2>/dev/null || true)
 [ "$hc_after" -eq "$hc_count" ] && ok "Checks receipt prevents duplicate head-checks" || bad "duplicate head-checks lines"
 
+# A live head-checks run of this repo stops a second start; one left by a dead pid does not (#3038).
+hc_ws="$HOME/orca/workspaces/$(basename "$("$MF_TEST_GIT" -C "$MF_REPO" config --get remote.origin.url)" .git)"
+true & hc_dead=$!; wait "$hc_dead"
+mkdir -p "$hc_ws/_checks-run-$$-aB3" "$hc_ws/_checks-run-$hc_dead-aB3" "$hc_ws/_checks-2.lock"
+echo "$hc_dead" > "$hc_ws/_checks-2.lock/pid"
+hc_started() { # <branch>: publish it and say whether head-checks started
+  : > "$COORDINATOR_PUBLICATION_POST_LOG"
+  make_feature "$1"
+  pub "$1" --run run_x --author-family claude --from term_fixture >/dev/null || { echo "publish failed"; return; }
+  sleep 1
+  if grep -q 'head-checks --repo' "$COORDINATOR_PUBLICATION_POST_LOG"; then echo yes; else echo no; fi
+}
+out=$(hc_started feat-live-run); [ "$out" = no ] && ok "a live check run stops a second start" || bad "live check run: $out"
+rmdir "$hc_ws/_checks-run-$$-aB3"
+out=$(hc_started feat-dead-run); [ "$out" = yes ] && ok "a dead run and a dead lock do not stop a start" || bad "dead check run: $out"
+echo "$$" > "$hc_ws/_checks-2.lock/pid"
+out=$(hc_started feat-old-lock); [ "$out" = no ] && ok "a held lock of the older runner stops a second start" || bad "older runner lock: $out"
+rm -rf "$hc_ws"
+
 out=$(bash "$here/coordinator-publication.sh" --help 2>&1); code=$?
 [ "$code" -eq 0 ] && [[ "$out" == *--author-model* && "$out" == *--force* && "$out" == *ignored* ]] && ok "--help lists every flag and marks the ignored ones" || bad "--help: $code $out"
 
