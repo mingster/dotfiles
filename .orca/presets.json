@@ -175,6 +175,36 @@
         }
       ]
     },
+    "ux-uat": {
+      "tier": "strong",
+      "description": "Product UX and design reviewer. Same models as sales-marketing (owner 2026-12-21, dotfiles#2794)",
+      "chain": [
+        {
+          "provider": "claude",
+          "model": "opus",
+          "effort": "high"
+        },
+        {
+          "provider": "antigravity",
+          "model": "gemini-4-neon-high"
+        }
+      ]
+    },
+    "muggle": {
+      "tier": "strong",
+      "description": "Blind walker of the live product. Same models as ux-uat, and an Audit's two muggles take one model each (dotfiles#2878)",
+      "chain": [
+        {
+          "provider": "claude",
+          "model": "opus",
+          "effort": "high"
+        },
+        {
+          "provider": "antigravity",
+          "model": "gemini-4-neon-high"
+        }
+      ]
+    },
     "support-csm": {
       "tier": "workhorse",
       "description": "Customer support triage and telemetry diagnosis",
