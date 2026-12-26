@@ -6402,9 +6402,9 @@ def issue_needs_hand_dispatch(issue):
 
 
 def hand_dispatch_line(repo, number):
-    """The digest line. elon-tick prints the same one."""
-    return ('hand dispatch %s#%d (role:muggle): start the muggle yourself in its scratch folder, then remove ready-for-agent '
-            '(elon-dispatch.md, Walk and Audit dispatch)' % (repo, number))
+    """The digest line. elon-tick prints the same one. With no state label, issue-label-gate.sh would add needs-triage."""
+    return ('hand dispatch %s#%d (role:muggle): start the muggle yourself in its scratch folder, then swap ready-for-agent '
+            'for %s (elon-dispatch.md, Walk and Audit dispatch)' % (repo, number, ISSUE_CLAIM_LABEL))
 
 
 def issue_scan_eligible(issue):

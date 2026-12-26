@@ -1467,6 +1467,11 @@ class MuggleHandDispatch3045(unittest.TestCase):
         state, told, _log, starts, _picked, _acts = self.scan([issue(42, self.WALK + ['owner'], self.BRIEF)])
         self.assertEqual((told, starts, state.get('issue_scan_skips', {})), ([], [], {}))
 
+    def test_a_claimed_walk_is_quiet(self):
+        state, told, _log, starts, _picked, _acts = self.scan([issue(42, self.WALK + [fw.ISSUE_CLAIM_LABEL], self.BRIEF)])
+        self.assertEqual((told, starts), ([], []))
+        self.assertEqual(state['issue_scan_skips'][REPO]['42']['reason'], 'claimed_label')
+
     def test_a_dotfiles_walk_does_not_hold_other_repos(self):
         repo = 'owner/dotfiles'
         self.assertTrue(fw._is_dotfiles_repo(repo))
@@ -1502,11 +1507,12 @@ class ElonTickHandDispatch3045(unittest.TestCase):
         self.assertIn('no ready-for-agent issue', supply)
         self.assertNotIn('#42', supply)
 
-    def test_quiet_when_held_blocked_or_plain(self):
+    def test_quiet_when_held_blocked_claimed_or_plain(self):
         snap = self.snap([
             issue(9, []), issue(41, ['ready-for-agent']), issue(42, ['ready-for-agent', 'role:muggle', 'owner']),
             issue(43, ['ready-for-agent', 'role:muggle'], blocked=True),
             issue(44, ['ready-for-agent', 'role:muggle'], 'Blocked by: #9'),
+            issue(45, ['role:muggle', fw.ISSUE_CLAIM_LABEL]),
         ])
         self.assertEqual(self.tick.check_hand_dispatch(snap), [])
 
