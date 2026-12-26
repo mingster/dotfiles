@@ -189,6 +189,18 @@ post_merge_schema_hook() { # <pr> <merge sha> <head sha> <changed files json>
   fi
   rm -f "$tmp"
 }
+
+# GitHub closes the issues but keeps their labels, so a merge takes status:進行中 off each one (#3059). A failure only warns.
+clear_in_progress_after_merge() { # <refs, one #n or owner/repo#n per line>
+  local ref issue_repo
+  while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
+    issue_repo=${ref%#*}
+    issue_repo=${issue_repo:-$repo}
+    gh issue edit "${ref##*#}" --repo "$issue_repo" --remove-label 'status:進行中' >/dev/null 2>&1 </dev/null \
+      || echo "ship: could not remove status:進行中 from $issue_repo#${ref##*#}" >&2
+  done <<<"$1"
+}
 repo="" pr="" dry_run=false mechanical=false verdict_from="" ship_environment=""
 sync_dir=""
 trap '[ -z "$sync_dir" ] || rm -rf "$sync_dir"' EXIT
@@ -893,6 +905,9 @@ sys.exit(0 if ok else 1)
 PY
 }
 
+# Issues the PR body closes, one "#n" or "owner/repo#n" per line. Empty when it closes none.
+closing_refs=$(grep -oiE '(^|[^A-Za-z0-9_])(close[sd]?|fix(e[sd])?|resolve[sd]?):? +(https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/|([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#)[0-9]+' <<<"$pr_body" \
+  | sed -E -e 's|^.*https://github\.com/([^/]+/[^/]+)/issues/([0-9]+)$|\1#\2|' -e 's/^.*[[:space:]]//' | sort -u) || closing_refs=""
 # Linked issues, each read once: the "Secops: required" line (4b) and the "Sweep:" line (#2971). An unreadable one refuses after the lane check.
 secops_issue="" sweep_issue="" unread_issue=""
 while IFS= read -r ref; do
@@ -909,8 +924,7 @@ while IFS= read -r ref; do
   if awk '/^[[:space:]]*```/ { fence = !fence; next } !fence && /^(- )?(\*\*)?Sweep:/ { hit = 1 } END { exit !hit }' <<<"$issue_text"; then
     sweep_issue=$issue_num
   fi
-done < <(grep -oiE '(^|[^A-Za-z0-9_])(close[sd]?|fix(e[sd])?|resolve[sd]?):? +(https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/|([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#)[0-9]+' <<<"$pr_body" \
-  | sed -E -e 's|^.*https://github\.com/([^/]+/[^/]+)/issues/([0-9]+)$|\1#\2|' -e 's/^.*[[:space:]]//' | sort -u)
+done <<<"$closing_refs"
 
 SWEEP_MAX_FILES=15
 SWEEP_MAX_LINES=150
@@ -1218,6 +1232,7 @@ final=$(gh pr view "$pr" --repo "$repo" --json state,mergeCommit) || refuse "can
 merge_sha=$(jq -r '.mergeCommit.oid // empty' <<<"$final")
 [ -n "$merge_sha" ] || refuse "MERGED read-back for PR $pr has no merge commit"
 echo "shipped PR $pr as $merge_sha"
+clear_in_progress_after_merge "$closing_refs"
 post_merge_schema_hook "$pr" "$merge_sha" "$head" "$files"
 if [ "$repo" = "${SHIP_FLEET_PULL_REPO:-mingster/dotfiles}" ]; then
   fleet_pull_after_merge "$pr" "$merge_sha"
