@@ -14,16 +14,10 @@ cat >"$tmp/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_LOG"
 [ "${GH_FAIL:-}" != 1 ] || exit 1
-[ "$1 $2" != "issue edit" ] || [ "${GH_FAIL_EDIT:-}" != 1 ] || exit 1
-[ "$1 $2" = "issue list" ] || exit 0
-case " $* " in
-  *" --state closed "*) [ "${GH_FAIL_CLOSED:-}" != 1 ] || exit 1; cat "$GH_CLOSED" ;;
-  *) cat "$GH_ISSUES" ;;
-esac
+[ "$1 $2" != "issue list" ] || cat "$GH_ISSUES"
 EOF
 chmod +x "$tmp/bin/gh"
-export GH_LOG="$tmp/gh.log" GH_ISSUES="$tmp/issues.json" GH_CLOSED="$tmp/closed.json"
-echo '[]' >"$GH_CLOSED"
+export GH_LOG="$tmp/gh.log" GH_ISSUES="$tmp/issues.json"
 run() { # [args...] ; sets out and ec
   : >"$GH_LOG"
   set +e
@@ -77,29 +71,6 @@ grep -Fxq '#14 -status:等你決定' <<<"$out" && ok || bad "status:等你決定
 printf '[%s]\n' "$(label_json 15 ready-for-agent blocked P2)" >"$GH_ISSUES"
 run
 grep -q 'status:接下來' <<<"$out" && bad "a held ready issue is not next ($out)" || ok
-
-# A closed issue loses status:進行中, 50 a run (#3059). An open one keeps it.
-printf '[%s]\n' "$(label_json 20 status:進行中 P2)" >"$GH_ISSUES"
-printf '[{"number":21},{"number":22}]\n' >"$GH_CLOSED"
-run
-grep -Fxq '#21 -status:進行中' <<<"$out" && grep -Fxq '#22 -status:進行中' <<<"$out" && ok || bad "a dry run prints the closed removals ($out)"
-grep -q '#20' <<<"$out" && bad "an open in flight issue keeps its label ($out)" || ok
-grep -q 'issue edit' "$GH_LOG" && bad "a dry run must not edit closed issues" || ok
-grep -q 'dry run, pass --apply' <<<"$out" && ok || bad "a dry run with only closed removals says so ($out)"
-grep -Fxq 'issue list --repo acme/dots --state closed --label status:進行中 --limit 50 --json number' "$GH_LOG" && ok || bad "the closed scan is capped at 50 ($(cat "$GH_LOG"))"
-run --apply
-[ "$(grep 'issue edit' "$GH_LOG")" = 'issue edit 21 22 --repo acme/dots --remove-label status:進行中' ] && ok || bad "apply clears the closed issues only ($(cat "$GH_LOG"))"
-
-# Open and closed changes land in one run, and a failed edit or closed list only warns.
-printf '[%s]\n' "$(label_json 23)" >"$GH_ISSUES"
-run --apply
-grep -q 'issue edit 23 .*--add-label needs-triage,P2' "$GH_LOG" && grep -q 'issue edit 21 22 ' "$GH_LOG" && ok || bad "open and closed edits both run ($(cat "$GH_LOG"))"
-GH_FAIL_EDIT=1 run --apply
-[ "$ec" = 0 ] && ok || bad "a failed edit exits 0 ($ec)"
-grep -q 'could not edit acme/dots#23' "$tmp/err" && grep -q 'could not remove status:進行中 .*acme/dots.*21 22' "$tmp/err" && ok || bad "failed edits warn ($(cat "$tmp/err"))"
-GH_FAIL_CLOSED=1 run --apply
-[ "$ec" = 0 ] && grep -q 'could not list closed issues' "$tmp/err" && grep -q 'issue edit 23 ' "$GH_LOG" && ok || bad "a failed closed list warns and open issues still get labels ($ec $(cat "$tmp/err"))"
-echo '[]' >"$GH_CLOSED"
 
 # A failed gh call never blocks work.
 GH_FAIL=1 run --apply

@@ -6,7 +6,6 @@
 #   no P0..P3 label                                                            -> add P2
 #   status:進行中 beats a leftover needs-triage or ready-for-agent                 -> remove those
 #   ready-for-agent without a hold label  <-> status:接下來; owner <-> status:等你決定
-#   a closed issue                                                             -> remove status:進行中 (50 issues a run)
 # One line per changed issue on stdout. A failed gh call warns and exits 0: the gate never blocks work.
 set -uo pipefail
 apply=0 repo=${DOTFILES_REPO:-}
@@ -41,10 +40,7 @@ plan=$(printf '%s' "$issues" | jq -r '
       (if ($l | index("status:等你決定") != null) and ($l | index("owner") == null) then "status:等你決定" else empty end) ] as $rm
   | select(($add | length) + ($rm | length) > 0)
   | "\(.number)|\($add | join(","))|\($rm | join(","))"')
-# Closed issues, 50 a run (owner, #3059): thousands carry the label, and one pass must not spend the API rate limit.
-closed=$(gh issue list --repo "$repo" --state closed --label 'status:進行中' --limit 50 --json number 2>/dev/null | jq -r '.[].number') \
-  || { echo "issue-label-gate: could not list closed issues for $repo; skipped" >&2; closed=""; }
-[ -n "$plan$closed" ] || { echo "issue-label-gate: $repo ok"; exit 0; }
+[ -n "$plan" ] || { echo "issue-label-gate: $repo ok"; exit 0; }
 while IFS='|' read -r num add rm; do
   [ -n "$num" ] || continue
   echo "#$num${add:+ +${add//,/ +}}${rm:+ -${rm//,/ -}}"
@@ -54,15 +50,5 @@ while IFS='|' read -r num add rm; do
   [ -z "$rm" ] || args+=(--remove-label "$rm")
   gh "${args[@]}" >/dev/null 2>&1 || echo "issue-label-gate: could not edit $repo#$num" >&2
 done <<<"$plan"
-if [ -n "$closed" ]; then
-  nums=()
-  while IFS= read -r num; do
-    echo "#$num -status:進行中"
-    nums+=("$num")
-  done <<<"$closed"
-  # One call for all of them: a worker start waits for this script.
-  [ "$apply" -eq 0 ] || gh issue edit "${nums[@]}" --repo "$repo" --remove-label 'status:進行中' >/dev/null 2>&1 \
-    || echo "issue-label-gate: could not remove status:進行中 from some closed issues in $repo: ${nums[*]}" >&2
-fi
 [ "$apply" -eq 1 ] || echo "issue-label-gate: dry run, pass --apply to write"
 exit 0
