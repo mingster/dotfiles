@@ -187,6 +187,19 @@ pid_h=$!
 for _ in $(seq 1 100); do [ "$(nlocks)" -ge 1 ] && break; sleep 0.1; done
 kill -TERM "$pid_h" 2>/dev/null; wait "$pid_h" 2>/dev/null
 check "lock is gone after TERM" "$(nlocks)" 0
+# TERM between the mkdir of the lock and its pid write: a slow ps holds the start in that gap, and the lock still goes (#3051).
+mkdir -p "$tmp/slow-ps"
+printf '#!/bin/sh\nsleep 1\nexec /bin/ps "$@"\n' >"$tmp/slow-ps/ps"
+chmod +x "$tmp/slow-ps/ps"
+PATH="$tmp/slow-ps:$PATH" ORCA_CLI_COMMAND="$tmp/orca" ORCA_LOG="$tmp/orca.log" WT_PATH="$tmp/wt" USAGE_GATE_CLI="$tmp/gate.py" \
+  bash "$here/worker-startup.sh" --run run_x --spec "$tmp/brief.md" --title '#7|fullstack-dev' \
+  --agent claude --model m --from term_x --name n --repo path:"$tmp/wt" >"$tmp/p.out" 2>&1 &
+pid_p=$!
+for _ in $(seq 1 200); do [ "$(nlocks)" -ge 1 ] && break; sleep 0.05; done
+check "the lock has no pid yet" "$([ -e "$locks/$key/pid" ] && echo pid || echo none)" none
+kill -TERM "$pid_p" 2>/dev/null; wait "$pid_p" 2>/dev/null
+check "lock is gone after TERM before its pid is written" "$(nlocks)" 0
+rm -rf "$locks/$key"
 
 # 7. One lock per repo: id: and path: for the same repo collide, /work/a/b and /work/a_b do not.
 : >"$tmp/orca.log"
