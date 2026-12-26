@@ -25,6 +25,16 @@ Required PR body sections:
 - `Perf:` (checklist result or `Perf: n/a: <reason>`)
 - `Mobile parity:` for repos whose admin app also ships on mobile (`paired #<n>`, `deferred #<n>`, or `web-only (<reason>)`)
 
+## Same family Verdict tag
+
+`script/ship.sh` refuses a qa Verdict from the builder's own model family unless the Verdict is tagged. The tag counts in three places only:
+
+- `Tag: same-family-different-model` on its own line (with `post-verdict.sh`, put it on its own line in `--notes`). Prefer this form.
+- `same-family-different-model` alone on its own line. Spaces around it are fine.
+- `same-family-different-model` as the last word of the first `Verdict:` line.
+
+A mention inside a sentence, such as "not tagged same-family-different-model", does not count.
+
 ## Allowed files paths
 
 List each path under `## Allowed files` on its own line. `script/brief-lint.sh` refuses shell brace expansion there (`locales/{tw,en,jp}/translation.json`, `part{1..3}.md`), because `script/check-issue-overlap.sh` splits entries on commas and would compare broken fragments. Route segments such as `[storeId]` and `(dashboard)` pass.

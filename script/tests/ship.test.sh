@@ -225,7 +225,7 @@ mf_pr_add 3030 feat-family-tag "Body"
 h3030=$(jq -r .headRefOid "$MF_GH_DIR/pr-3030.json")
 mf_self_review 3030 "$h3030" claude/sonnet
 set_checks 3030 "$green_checks"
-gh pr comment 3030 --repo example/repo --body "$(printf 'Verdict: PASS head=%s verifier=ctx_verifier author=ctx_author agent=claude model=opus\nsame-family-different-model\n' "$h3030")" >/dev/null
+gh pr comment 3030 --repo example/repo --body "$(printf 'Verdict: PASS head=%s verifier=ctx_verifier author=ctx_author agent=claude model=opus\nTag: same-family-different-model\n' "$h3030")" >/dev/null
 : > "$MF_GH_LOG"
 run_ship --repo example/repo --pr 3030
 if [ "$SHIP_RC" -eq 0 ] && grep -q '^shipped PR' <<<"$SHIP_OUT"; then
@@ -234,11 +234,40 @@ else
   bad "tagged same-family different model ships" "rc=$SHIP_RC out=$SHIP_OUT"
 fi
 
+# #3062: the tag counts only as the last word of the Verdict line or alone on a line, with or without "Tag:", never inside other text.
+tag_case() { # <pr> <ship|refuse> <name> <verdict line suffix> <rest of the comment>
+  local n=$1 want=$2 name=$3 h
+  mf_pr_add "$n" "feat-tag-$n" "Body"
+  h=$(jq -r .headRefOid "$MF_GH_DIR/pr-$n.json")
+  mf_self_review "$n" "$h" claude/sonnet
+  set_checks "$n" "$green_checks"
+  gh pr comment "$n" --repo example/repo \
+    --body "Verdict: PASS head=$h verifier=ctx_verifier author=ctx_author agent=claude model=opus$4"$'\n'"$5" >/dev/null
+  : > "$MF_GH_LOG"
+  run_ship --repo example/repo --pr "$n"
+  if [ "$want" = ship ] && [ "$SHIP_RC" -eq 0 ] && grep -q "pr merge $n " "$MF_GH_LOG"; then
+    ok "$name"
+  elif [ "$want" = refuse ] && [ "$SHIP_RC" -ne 0 ] && grep -Fq "same model family" <<<"$SHIP_OUT" && ! grep -q "pr merge" "$MF_GH_LOG"; then
+    ok "$name"
+  else
+    bad "$name" "rc=$SHIP_RC out=$SHIP_OUT"
+  fi
+}
+tag_case 30621 refuse "prose that says the Verdict is not tagged refuses" "" \
+  $'\nNote: it is not tagged same-family-different-model, because another family is available.'
+tag_case 30622 refuse "a Tag: line with more text after the tag refuses" "" $'Tag: same-family-different-model was not used'
+tag_case 30623 refuse "a Tag: phrase in the middle of a line refuses" "" $'Note: no Tag: same-family-different-model'
+tag_case 30624 ship "the bare tag alone on a line ships" "" $'Command: true\n\n  same-family-different-model \r\nNote: checked.'
+tag_case 30627 refuse "a line that starts with the bare tag and goes on refuses" "" $'same-family-different-model was not used'
+tag_case 30628 refuse "a sentence that ends with the tag refuses" "" $'Note: not tagged same-family-different-model'
+tag_case 30625 ship "the tag at the end of the Verdict line ships" " same-family-different-model" ""
+tag_case 30626 ship "a Tag: line below the notes ships" "" $'Command: true\n\nNote: checked.\nTag: same-family-different-model\r'
+
 mf_pr_add 3028 feat-tagged-same "Body"
 h3028=$(jq -r .headRefOid "$MF_GH_DIR/pr-3028.json")
 mf_self_review 3028 "$h3028" claude/opus
 set_checks 3028 "$green_checks"
-gh pr comment 3028 --repo example/repo --body "$(printf 'Verdict: PASS head=%s verifier=ctx_verifier author=ctx_author agent=claude model=opus\nsame-family-different-model\n' "$h3028")" >/dev/null
+gh pr comment 3028 --repo example/repo --body "$(printf 'Verdict: PASS head=%s verifier=ctx_verifier author=ctx_author agent=claude model=opus\nTag: same-family-different-model\n' "$h3028")" >/dev/null
 run_ship --repo example/repo --pr 3028
 if [ "$SHIP_RC" -ne 0 ] && grep -Fq "same agent and model" <<<"$SHIP_OUT"; then
   ok "exact pair still refuses when the Verdict is tagged"
