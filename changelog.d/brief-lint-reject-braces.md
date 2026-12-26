@@ -1,0 +1,1 @@
+- `script/brief-lint.sh` fails a brief or issue body whose `Allowed files` uses shell brace expansion (`{tw,en,jp}` or `{1..3}`) and asks for each path on its own line. The commas used to break the overlap check in `script/check-issue-overlap.sh` (#3058).

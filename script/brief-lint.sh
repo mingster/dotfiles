@@ -63,6 +63,8 @@
 # reads the same line from the closing issue. Every kind but verify and the canned briefs above then needs: a Size: M line
 # (never S or L, by line or label), at most 15 non-test files named one by one (tests and changelog.d/ do not count), a Tests: line
 # naming the guard test, one platform (ios/ or .swift, android/ or .kt, web/ or .tsx) in one repo, and the pattern in one sentence.
+# #3058: an Allowed files entry with shell brace expansion ({a,b} or {1..3}) exits 1 on every kind of brief, because
+# check-issue-overlap.sh splits entries on commas. A brace with no list in it ({slug}) passes.
 # --issue-body --labels <a,b,c> fails when the issue is ready-for-agent and size:L (label or "Size: L" line).
 # Usage: brief-lint.sh [--issue-body [--labels <csv>]] <file> [<target-repo-dir>]   (-h and --help print this line; an unreadable file exits 2)
 set -euo pipefail
@@ -716,6 +718,7 @@ END {
   verdict = has_allowed ? allowed_verdict(allow_value) : "empty"
   none_ok = (kind == "verify" || (kind == "build" && exempt))
   if (verdict == "empty" || (verdict == "none" && !none_ok)) { print "brief-lint: missing Allowed files"; rc = 1 }
+  if (match(allow_value, /[^[:space:],`"\047]*[{][^{}]*(,|[.][.])[^{}]*[}][^[:space:],`"\047]*/)) { print "brief-lint: Allowed files uses shell brace expansion (" substr(allow_value, RSTART, RLENGTH) "); list each explicit path on its own line"; rc = 1 }
   if (kind == "build" && !exempt && !grill_filled) { print "brief-lint: missing Grill approved"; rc = 1 }
   if (kind == "build" && !exempt && !canned_brief) {
     note_paths(allow_value)
