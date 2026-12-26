@@ -1,8 +1,12 @@
 # shellcheck shell=bash disable=SC2154
 # Finished worktree sweep (#2220, #2215 decision 4B). Sourced by wrap-up.sh, never run on its own: it reuses wrap-up's
 # in_use check, Orca inventory ($tmp/terminals, $tmp/worker-pages, $tmp/active), bounded calls and fail_item.
-# A non main Orca worktree is removed, its branch kept, only when every check below passes. Each kept worktree is printed
-# with its reason; a dry run prints "Remove" for the rest and changes nothing. Rules and log: docs/agents/fleet-install.md.
+# A non main Orca worktree is removed only when every check below passes. Each kept worktree is printed with its reason; a dry
+# run prints "Remove" for the rest and changes nothing. Rules and log: docs/agents/fleet-install.md.
+# Merged (#3053): HEAD is the head commit of a merged PR (a squash merge leaves it on no remote ref), or HEAD is in origin/main
+# or origin/master. A merged worktree needs no pushed branch, and its local branch goes with it. Without a merged or closed PR
+# or an ended dispatch it still waits 72 hours, so a new worktree with no commit yet stays. main, master, staging and
+# production never go.
 # Settled (#2296): a merged or closed PR, or an ended dispatch (failed, stopped, settled) with no open PR, skips the 72 hour
 # idle wait (terminal output and file age). Every other check stays: live dispatch, coordinator terminal, running agent,
 # uncommitted edits, commits not on a remote, and in use.
@@ -91,8 +95,8 @@ sweep_log_removal() { # <path> <branch> <head> <pr_num> <pr_state>
 # Sets sweep_reason to why the worktree stays and returns 0, or sets sweep_pr ("<number> <state>") and returns 1 when it
 # may go. Idle terminals in it are listed in $tmp/sweep-close. <path> is canonical, <alt> the spelling Orca reported.
 finished_keep_reason() { # <path> <alt> <orca id>
-  local wt=$1 alt=$2 oid=${3:-} why='' gd branch head status_out prs n pr_found ended=0 settled=''
-  sweep_pr=''; sweep_reason=''; sweep_note=''; sweep_leftover=0; sweep_archive=0; : > "$tmp/sweep-close"
+  local wt=$1 alt=$2 oid=${3:-} why='' gd branch head status_out prs n pr_found ended=0 settled='' ref
+  sweep_pr=''; sweep_reason=''; sweep_note=''; sweep_leftover=0; sweep_archive=0; sweep_merged=''; sweep_head=''; : > "$tmp/sweep-close"
   if ! GIT_CEILING_DIRECTORIES=$(dirname "$wt") git -C "$wt" rev-parse --git-dir >/dev/null 2>&1; then
     if ! sweep_safe_workspace_dir "$alt" || sweep_is_registered_worktree "$wt"; then
       sweep_reason='unreadable'; return 0
@@ -125,7 +129,9 @@ finished_keep_reason() { # <path> <alt> <orca id>
     return 1
   fi
   head=$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null) || { sweep_reason='unreadable'; return 0; }
+  sweep_head=$head
   branch=$(git -C "$wt" symbolic-ref --short -q HEAD 2>/dev/null) || branch=''
+  if sweep_protected_branch "$branch"; then sweep_reason='protected branch'; return 0; fi
   # Orca also lists the worktrees remote-heavy.sh made, lead-train included; wrap-up's own rule for them holds here (#2898).
   if orca_rh_kept "$wt" "$head"; then sweep_reason=$why; return 0; fi
   # A live worker: an unsettled dispatch names it or a folder inside it, or an agent runs in one of its terminals.
@@ -175,9 +181,16 @@ finished_keep_reason() { # <path> <alt> <orca id>
     none) [ "$ended" -ne 1 ] || settled='dispatch settled' ;;
     *) settled="PR $pr_found"; [ "$ended" -ne 1 ] || settled="$settled, dispatch settled" ;;
   esac
-  # Unpushed work is named before any idle wait, so it keeps the worktree with its own reason.
+  if printf '%s' "$prs" | jq -e --arg h "$head" 'type == "array" and any(.[]; .state == "MERGED" and .headRefOid == $h)' >/dev/null 2>&1; then
+    sweep_merged='merged PR head'
+  else
+    for ref in origin/main origin/master; do
+      ! git -C "$wt" merge-base --is-ancestor "$head" "refs/remotes/$ref" 2>/dev/null || { sweep_merged="in $ref"; break; }
+    done
+  fi
+  # Unpushed work is named before any idle wait, so it keeps the worktree with its own reason. Merged work is not unpushed.
   n=$(git -C "$wt" rev-list -n 1 HEAD --not --remotes 2>/dev/null) || { sweep_reason='unpushed check failed'; return 0; }
-  if [ -n "$n" ]; then
+  if [ -n "$n" ] && [ -z "$sweep_merged" ]; then
     sweep_verifier_archivable "$wt" "$branch" "$pr_found" || { sweep_reason='commits not on the remote'; return 0; }
     sweep_archive=1
   fi
@@ -201,10 +214,11 @@ finished_keep_reason() { # <path> <alt> <orca id>
   case "$pr_found" in
     open) sweep_reason='open PR'; return 0 ;;
     unavailable) sweep_reason='PR lookup unavailable'; return 0 ;;
-    none) [ -n "$settled" ] || { sweep_reason='no PR'; return 0; } ;;
+    none) [ -n "$settled$sweep_merged" ] || { sweep_reason='no PR'; return 0; } ;;
   esac
-  sweep_pr=$pr_found; [ "$pr_found" != none ] || sweep_pr='none ENDED'
-  sweep_note=$settled
+  sweep_pr=$pr_found
+  if [ "$pr_found" = none ]; then sweep_pr='none ENDED'; [ -n "$settled" ] || sweep_pr='none IN_MAIN'; fi
+  sweep_note=${settled:-$sweep_merged}
   [ "$sweep_archive" -eq 0 ] || sweep_note="$settled; archives local commits first"
   # A process with its cwd, an open file or its command line here. With idle terminals still to close, their shells would
   # count, so the check waits for apply, after the close.
@@ -246,10 +260,33 @@ sweep_archive_commits() { # <path> <archive root>
   git -C "$wt" --no-optional-locks status --porcelain > "$sweep_archive_dest/status.txt" 2>/dev/null || return 1
   git -C "$wt" rev-parse HEAD > "$sweep_archive_dest/head.txt" 2>/dev/null || return 1
 }
+sweep_protected_branch() { case "$1" in main|master|staging|production) return 0 ;; esac; return 1; }
+# The local branch of a merged worktree goes with it (#3053): the sweep and wrap-up's per repo walk both end here, after the
+# worktree is gone and its commit is in the removal log. A preview prints the plan. The branch stays when it is protected,
+# under archive/, has moved since the check, or is checked out in another worktree.
+merged_branch_step() { # <git common dir> <branch> <head> <removed worktree>
+  if [ -z "$1" ] || [ -z "$2" ] || sweep_protected_branch "$2" || archive_branch "$2"; then return 0; fi
+  [ "$(git --git-dir="$1" rev-parse -q --verify "refs/heads/$2" 2>/dev/null)" = "$3" ] || return 0
+  if git --git-dir="$1" worktree list --porcelain 2>/dev/null | awk -v b="branch refs/heads/$2" -v gone="$4" '
+      /^worktree /{ p = substr($0, 10) } $0 == b && p != gone { f = 1 } END { exit !f }'; then
+    printf 'Kept local branch %s (checked out in another worktree)\n' "$2"
+  elif [ "$apply" -eq 0 ]; then
+    printf 'Delete local branch %s (merged, with worktree %s)\n' "$2" "$4"; local_deleted=$((local_deleted+1))
+  elif guarded_merged_branch_rm "$1" "$2"; then
+    printf 'Deleted local branch %s (merged, was %s)\n' "$2" "$3"; local_deleted=$((local_deleted+1))
+  else
+    printf 'Kept local branch %s (delete failed)\n' "$2"; fail_item "local branch $2" 'merged, but the delete failed'
+  fi
+}
+# git itself refuses a branch that a worktree has checked out. The wait is for a git gc that holds the packed refs.
+guarded_merged_branch_rm() { # <git common dir> <branch>
+  ! sweep_protected_branch "$2" || return 1
+  git --git-dir="$1" -c core.packedRefsTimeout=10000 branch -D -- "$2" >/dev/null 2>&1
+}
 # Last step before the delete: re-check the tree, write and sync the log line, drop a node_modules link (never what it
-# points to), then remove the worktree with its branch kept. A failed check or log write keeps it.
+# points to), then remove the worktree, and its branch when it is merged. A failed check or log write keeps it.
 guarded_finished_worktree_rm() { # <orca id> <path>
-  local id=$1 wt=$2 branch head link
+  local id=$1 wt=$2 branch head link common
   if [ -n "$(git -C "$wt" --no-optional-locks status --porcelain 2>/dev/null || echo unreadable)" ]; then
     printf 'Kept finished worktree %s (changed before removal)\n' "$wt"; return 1
   fi
@@ -261,7 +298,10 @@ guarded_finished_worktree_rm() { # <orca id> <path>
     printf 'Archived local commits of %s to %s\n' "$wt" "$sweep_archive_dest"
   fi
   head=$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null) || head=''
+  if [ "$head" != "$sweep_head" ]; then printf 'Kept finished worktree %s (changed before removal)\n' "$wt"; return 1; fi
+  common=$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=''
   branch=$(git -C "$wt" symbolic-ref --short -q HEAD 2>/dev/null) || branch=''
+  if sweep_protected_branch "$branch"; then printf 'Kept finished worktree %s (protected branch)\n' "$wt"; return 1; fi
   if ! sweep_log_removal "$wt" "${branch:-(detached)}" "$head" "${sweep_pr% *}" "${sweep_pr#* }"; then
     fail_item "finished worktree $wt" "could not write $sweep_log; kept"
     printf 'Kept finished worktree %s (removal log write failed)\n' "$wt"; return 1
@@ -273,7 +313,9 @@ guarded_finished_worktree_rm() { # <orca id> <path>
     printf 'Kept finished worktree %s (removal ran out of time, next round)\n' "$wt"; return 1
   fi
   if orca_call worktree rm --worktree "id:$id" --force >/dev/null 2>&1; then
-    printf 'Removed finished worktree %s\n' "$wt"; printf '%s\n' "$wt" >> "$tmp/removed-paths"; return 0
+    printf 'Removed finished worktree %s\n' "$wt"; printf '%s\n' "$wt" >> "$tmp/removed-paths"
+    [ -z "$sweep_merged" ] || merged_branch_step "$common" "$branch" "$head" "$wt"
+    return 0
   fi
   echo "Warning: could not remove finished worktree $wt." >&2; fail_item "finished worktree $wt" 'orca worktree rm failed'; return 1
 }
@@ -358,7 +400,7 @@ sweep_collect_git_state() { # <wt_json>
   [ "$checked" -gt 0 ] || sweep_reg_ok=0
 }
 sweep_handle_worktree() { # <orca id or empty> <path>
-  local id=$1 path=$2 wt='' reason handle why _
+  local id=$1 path=$2 wt='' reason handle why branch _
   if [ "$SECONDS" -ge "$deadline" ]; then reason='time limit reached, next round' # each check costs time the repo no longer has (#2898)
   elif [ ! -d "$path" ]; then reason='missing'
   else
@@ -374,6 +416,9 @@ sweep_handle_worktree() { # <orca id or empty> <path>
   if [ "$apply" -eq 0 ]; then
     if [ -s "$tmp/sweep-close" ]; then printf 'Remove finished worktree %s (%s; closes %s idle terminals first)\n' "$path" "${sweep_note:-PR $sweep_pr}" "$(wc -l < "$tmp/sweep-close" | tr -d ' ')"
     else printf 'Remove finished worktree %s (%s)\n' "$path" "${sweep_note:-PR $sweep_pr}"; fi
+    if [ -n "$sweep_merged" ] && branch=$(git -C "$wt" symbolic-ref --short -q HEAD 2>/dev/null); then
+      merged_branch_step "$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" "$branch" "$sweep_head" "$wt"
+    fi
     echo remove >> "$counts"; return 0
   fi
   why=''

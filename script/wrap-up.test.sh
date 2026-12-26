@@ -220,16 +220,22 @@ bash "$here/wrap-up.sh" --apply > "$tmp/output"
 cmp "$HOME/.orca/presets.json" .orca/presets.json
 grep -lq '"local":true' "$HOME"/.orca/presets.json.bak*
 echo 'ok a differing preset is backed up before it is replaced'
+# #3053: the folder name alone no longer keeps a worktree. Unmerged or unsaved work in a lead-* one still does.
 git worktree add -qb lq-merged "$tmp/lead-queue"
-bash "$here/wrap-up.sh" --apply > "$tmp/output"
-test -d "$tmp/lead-queue"
-git show-ref --verify --quiet refs/heads/lq-merged
-echo 'ok lead-queue worktree kept even when merged and clean'
 git worktree add -qb lx-merged "$tmp/lead-x"
+git worktree add -qb ly-dirty "$tmp/lead-y"; echo wip > "$tmp/lead-y/wip.txt"
+git worktree add -qb lz-open "$tmp/lead-z"
+echo z > "$tmp/lead-z/z.txt"; git -C "$tmp/lead-z" add z.txt; git -C "$tmp/lead-z" commit -qm z; git -C "$tmp/lead-z" push -q origin lz-open
 bash "$here/wrap-up.sh" --apply > "$tmp/output"
-test -d "$tmp/lead-x"
-git show-ref --verify --quiet refs/heads/lx-merged
-echo 'ok lead-* worktree kept even when merged and clean'
+test ! -e "$tmp/lead-queue"
+test ! -e "$tmp/lead-x"
+if git show-ref --verify --quiet refs/heads/lq-merged || git show-ref --verify --quiet refs/heads/lx-merged; then echo 'FAIL a merged lead-* branch stays'; exit 1; fi
+test -f "$tmp/lead-y/wip.txt"
+test -d "$tmp/lead-z"
+grep -q 'lead-y (lead worktree with unmerged or unsaved work)' "$tmp/output"
+grep -q 'lead-z (lead worktree with unmerged or unsaved work)' "$tmp/output"
+git worktree remove --force "$tmp/lead-y"; git worktree remove --force "$tmp/lead-z"; git branch -qD ly-dirty lz-open; git push -q origin --delete lz-open
+echo 'ok a merged and clean lead-* worktree goes with its branch, a dirty or unmerged one stays'
 git worktree add -q --detach "$tmp/live-merge" HEAD
 WRAP_UP_RECENT_MIN=30 bash "$here/wrap-up.sh" --apply > "$tmp/output"
 test -d "$tmp/live-merge"

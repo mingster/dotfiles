@@ -148,7 +148,7 @@ done
 for n in w5 w6 w7 w8 w8id w9 w11 w11c w12; do [ -d "$tmp/wt/$n" ] || { echo "FAIL apply removed $n"; failed=1; }; done
 grep -Fxq t-w10 "$FAKE_DIR/close.log" && echo 'ok W10 shell closed before removal' || { echo 'FAIL W10 shell not closed'; failed=1; }
 ! grep -Fxq t-own "$FAKE_DIR/close.log" || { echo 'FAIL the own terminal was closed'; failed=1; }
-git -C "$repo" rev-parse -q --verify refs/heads/w1 > /dev/null || { echo 'FAIL branch w1 deleted'; failed=1; }
+! git -C "$repo" rev-parse -q --verify refs/heads/w1 > /dev/null || { echo 'FAIL merged branch w1 stays'; failed=1; }
 
 # F1: --finish-worker on worktree A runs the sweep for its repo, so settled worktree B goes in the same run.
 add() { # <name>: a fresh pushed worktree, added to the Orca list

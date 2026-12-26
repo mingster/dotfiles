@@ -214,6 +214,7 @@ echo 'ok a removal log that cannot be written keeps the worktree'
 # R1, R2, R6, R11, R13: apply removes exactly the finished ones, closing their idle terminals first.
 : > "$FAKE_DIR/close.log"
 : > "$FAKE_DIR/late-armed"
+r1_sha=$(git -C "$repo" rev-parse r1)
 run --apply
 sort "$FAKE_DIR/rm.log" > "$tmp/rm-got"
 printf 'worktree rm --worktree id:w-%s --force\n' lead-idle r1 r1detached r13clone r13link r2 r6idle s1settled | sort > "$tmp/rm-want"
@@ -229,12 +230,13 @@ kept lead-closefail 'terminal still open after close: t-lead-closefail'
 ! grep -Fxq t-own "$FAKE_DIR/close.log" || fail 'this run closed its own terminal'
 kept r11shell 'held open by a running process'
 kept r6late 'changed before removal'
-for n in r1 r2 r6idle r13link r13clone lead-idle; do git -C "$repo" rev-parse -q --verify "refs/heads/$n" > /dev/null || fail "branch $n was deleted"; done
-echo 'ok R1 R2 R6 R11 merged or closed, idle, clean and pushed worktrees go with branches kept; a busy one stays after its shell closes, and one that changed after its checks stays'
+git -C "$repo" rev-parse -q --verify refs/heads/r2 > /dev/null || fail 'branch r2 (closed PR) was deleted'
+for n in r1 r6idle r13link r13clone lead-idle; do ! git -C "$repo" rev-parse -q --verify "refs/heads/$n" > /dev/null || fail "merged branch $n stays"; done
+echo 'ok R1 R2 R6 R11 merged or closed, idle, clean and pushed worktrees go, a merged one with its branch; a busy one stays after its shell closes, and one that changed after its checks stays'
 
 log="$WRAP_UP_STATE_DIR/worktree-removals.log"
 [ "$(wc -l < "$log" | tr -d ' ')" = 8 ] || fail "expected 8 removal log lines: $(cat "$log")"
-awk -F '\t' -v p="$tmp/wt/r1" -v h="$(git -C "$repo" rev-parse r1)" '
+awk -F '\t' -v p="$tmp/wt/r1" -v h="$r1_sha" '
   $2 == p && $3 == "r1" && $4 == h && $5 == "101" && $6 == "MERGED" && $1 ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}T/ { f = 1 } END { exit !f }' "$log" \
   || fail "the r1 log line is wrong: $(cat "$log")"
 awk -F '\t' -v p="$tmp/wt/r2" '$2 == p && $5 == "102" && $6 == "CLOSED" { f = 1 } END { exit !f }' "$log" || fail 'the r2 log line is wrong'
