@@ -146,13 +146,13 @@ cat >"$FAKE/tree-acme_beta.json" <<'JSON'
 JSON
 
 run --config "$TMP/config.json"
-if [ "$rc" -eq 1 ] && grep -qF "backlog floor: 4 unassigned ready-for-agent across 2 repo(s) (floor 12, target 15)" <<<"$out"; then
+if [ "$rc" -eq 1 ] && grep -qF "backlog floor: 4 unassigned ready-for-agent across 2 repo(s) (floor 12, target 24)" <<<"$out"; then
   ok "counts 4 eligible issues across deduplicated repos and exits 1 under floor 12"
 else
   bad "under floor count (rc=$rc, $out)"
 fi
-if grep -qF "STATUS: UNDER FLOOR" <<<"$out" && grep -qF "/to-tickets" <<<"$out" && grep -qF ">= 15" <<<"$out"; then
-  ok "reports UNDER FLOOR status with /to-tickets and target 15"
+if grep -qF "STATUS: UNDER FLOOR" <<<"$out" && grep -qF "/to-tickets" <<<"$out" && grep -qF ">= 24" <<<"$out"; then
+  ok "reports UNDER FLOOR status with /to-tickets and target 24"
 else
   bad "UNDER FLOOR message ($out)"
 fi
@@ -191,7 +191,7 @@ cat >"$TMP/config-low.json" <<'JSON'
 }
 JSON
 run --config "$TMP/config-low.json"
-if [ "$rc" -eq 0 ] && grep -qF "(floor 3, target 15)" <<<"$out"; then
+if [ "$rc" -eq 0 ] && grep -qF "(floor 3, target 24)" <<<"$out"; then
   ok "reads work_order.backlog_floor from config"
 else
   bad "config backlog_floor (rc=$rc, $out)"
@@ -252,7 +252,7 @@ cat >"$FAKE/prs-acme_alpha.json" <<'JSON'
 ]
 JSON
 run --config "$TMP/config-toplevel-list.json"
-if [ "$rc" -eq 1 ] && grep -qF "backlog floor: 3 unassigned ready-for-agent across 1 repo(s) (floor 12, target 15)" <<<"$out" \
+if [ "$rc" -eq 1 ] && grep -qF "backlog floor: 3 unassigned ready-for-agent across 1 repo(s) (floor 12, target 24)" <<<"$out" \
   && grep -qF "acme/alpha: docs/intent/alpha-feature/tickets.md" <<<"$out" \
   && ! grep -qF "#5 Closed by PR body" <<<"$out" \
   && ! grep -qF "#10 Closed with full repo ref" <<<"$out" \
@@ -287,7 +287,7 @@ cat >"$TMP/config-scan-list.json" <<JSON
 }
 JSON
 run --config "$TMP/config-scan-list.json"
-if [ "$rc" -eq 1 ] && grep -qF "(floor 14, target 15)" <<<"$out" \
+if [ "$rc" -eq 1 ] && grep -qF "(floor 14, target 24)" <<<"$out" \
   && grep -qF "acme/alpha: docs/intent/alpha-feature/tickets.md" <<<"$out" \
   && ! grep -qF "Traceback" <<<"$out"; then
   ok "list-form issue_scan.repo_roots works and boolean backlog_floor falls back to 14"
@@ -339,7 +339,7 @@ print(json.dumps([{"number": n, "title": f"Ready {n}", "labels": [{"name": "read
 }
 ready_issues 14 >"$FAKE/issues-acme_delta.json"
 run --config "$TMP/config-default-floor.json"
-if [ "$rc" -eq 0 ] && grep -qF "(floor 14, target 15)" <<<"$out" && grep -qF "STATUS: OK (supply 14 >= floor 14)" <<<"$out"; then
+if [ "$rc" -eq 0 ] && grep -qF "(floor 14, target 24)" <<<"$out" && grep -qF "STATUS: OK (supply 14 >= floor 14)" <<<"$out"; then
   ok "supply 14 meets the default floor and exits 0"
 else
   bad "supply 14 at default floor (rc=$rc, $out)"

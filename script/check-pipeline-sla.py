@@ -1511,7 +1511,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-file", default="", help="Fleet-watch state JSON path for parked rework.")
     parser.add_argument("--sla-state-file", default="", help="Local streak state JSON for --file-regressions.")
     parser.add_argument("--issue-repo", default=DEFAULT_ISSUE_REPO, help="Target repo for regression issues.")
-    parser.add_argument("--floor", type=int, default=None, help="Backlog supply floor (default work_order.backlog_floor, else 14).")
+    parser.add_argument("--floor", type=int, default=None, help="Backlog supply floor (default work_order.backlog_floor, else 6).")
     parser.add_argument("--size-s-minutes", type=float, default=DEFAULT_SIZE_S_MINUTES)
     parser.add_argument("--size-m-minutes", type=float, default=DEFAULT_SIZE_M_MINUTES)
     parser.add_argument("--review-sla-minutes", type=float, default=DEFAULT_REVIEW_SLA_MINUTES)
