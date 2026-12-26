@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run a heavy job (Playwright or production build) for the current commit on a remote host.
 # Usage:
-#   remote-heavy.sh --host <ssh host> --repo-dir <remote checkout> --dir <remote worktree>
+#   remote-heavy.sh --host <ssh host> --repo-dir <remote checkout> --dir <remote worktree> [--dir <another> ...]
 #                   [--sub <subdir>] [--weight N] [--memory-mb MIB] [--gate <remote heavy-gate.sh>] [--max-wait SECONDS]
 #                   [--fetch <worktree-relative path/glob> ... --into <local dir>] -- <command>
 #   -h and --help print this text.
@@ -16,6 +16,8 @@
 # --max-wait caps the remote heavy-gate wait: past it the exit status is 75 and the command never ran.
 # One job at a time uses --dir, whichever host sent it: the remote shell holds <dir>.lock from the checkout to the end
 # of the command (#2881). The wait for it is capped by --max-wait too (1800 seconds without one), with the same exit 75.
+# With more than one --dir the job takes the first free one in that order, and waits only while all are held (#3039).
+# --fetch takes one --dir, since the caller does not learn which one was used.
 # The command can be hundreds of KiB, past the 128 KiB Linux allows one argument (sshd hands the whole ssh command
 # to the login shell as one), so it travels as the first stdin line, ahead of the bundle (#2841).
 # Every ssh call runs a base64 transported script and frames its stdout between tagged
@@ -30,9 +32,10 @@ for a in ${1+"$@"}; do case "$a" in -h|--help) print_usage; exit 0 ;; --) break 
 trap '[ "$?" -ne 64 ] || echo "infra: remote-heavy: usage error (exit 64), the gate did not run the command" >&2' EXIT
 
 # shellcheck disable=SC2016 # expanded on the remote host
-host="" repo_dir="" dir="" sub=. weight=1 memory="${HEAVY_GATE_MEMORY_MB:-}" gate='${DOTFILES_DIR:-$HOME/dotfiles}/script/heavy-gate.sh' max_wait=""
+host="" repo_dir="" dir="" dir_count=0 sub=. weight=1 memory="${HEAVY_GATE_MEMORY_MB:-}" gate='${DOTFILES_DIR:-$HOME/dotfiles}/script/heavy-gate.sh' max_wait=""
 fetches=()
 into=""
+nl=$'\n' # joins the --dir values, one per line
 while [ $# -gt 0 ]; do
   case "$1" in
     --fetch|--into|--host|--repo-dir|--dir|--sub|--weight|--memory-mb|--gate|--max-wait)
@@ -43,7 +46,7 @@ while [ $# -gt 0 ]; do
     --into) into="$2"; shift 2 ;;
     --host) host="$2"; shift 2 ;;
     --repo-dir) repo_dir="$2"; shift 2 ;;
-    --dir) dir="$2"; shift 2 ;;
+    --dir) dir="$dir${dir:+$nl}$2"; dir_count=$((dir_count + 1)); shift 2 ;;
     --sub) sub="$2"; shift 2 ;;
     --weight) weight="$2"; shift 2 ;;
     --memory-mb) memory="$2"; shift 2 ;;
@@ -62,6 +65,7 @@ case "$host" in -*|*[!A-Za-z0-9._-]*) echo "remote-heavy: bad host $host" >&2; e
 if [ "${#fetches[@]}" -gt 0 ] || [ -n "$into" ]; then
   [ "${#fetches[@]}" -gt 0 ] && [ -n "$into" ] \
     || { echo 'remote-heavy: --fetch and --into are required together' >&2; exit 64; }
+  [ "$dir_count" -eq 1 ] || { echo 'remote-heavy: --fetch takes one --dir' >&2; exit 64; }
   for pattern in "${fetches[@]}"; do
     case "/$pattern/" in
       //*|*/../*) echo 'remote-heavy: fetch paths must be relative without ..' >&2; exit 64 ;;
@@ -88,7 +92,7 @@ tag="remote-heavy-$$-$RANDOM"
 remote=$(cat "$script_dir/lib/node-modules-store.sh"; printf '%s\n' "$lock_fn"; cat <<'REMOTE'
 set -euo pipefail
 d() { printf '%s' "$1" | base64 -d; }
-dir=$(d "$1") sha=$(d "$2") sub=$(d "$3") weight=$(d "$4") gate=$(d "$5") repo_dir=$(d "$6") tag=$(d "$7") memory=$(d "$8") max_wait=$(d "$9") caller=$(d "${10}")
+dirs=$(d "$1") sha=$(d "$2") sub=$(d "$3") weight=$(d "$4") gate=$(d "$5") repo_dir=$(d "$6") tag=$(d "$7") memory=$(d "$8") max_wait=$(d "$9") caller=$(d "${10}")
 max_wait=${max_wait#m}
 memory=${memory#m} # the leading m keeps an empty value from vanishing in the ssh word list
 # Stdin is one base64 line with the command, then the base64 bundle. read takes no byte past its line.
@@ -107,24 +111,30 @@ trap 'exit 143' TERM HUP; trap 'exit 130' INT
 base64 -d > "$bundle"
 # The lock lives on this host because every calling host shares this checkout. The pid is this shell's, so a lock left
 # by a killed shell is taken over.
-lock_path="${dir%/}.lock" lock_limit=${max_wait:-1800} lock_said=""
-mkdir -p "$(dirname "$lock_path")"
-until lock_acquire "$lock_path"; do
-  holder="caller $(cat "$lock_path/caller" 2>/dev/null || echo unknown), pid ${lock_holder:-unknown} on $(uname -n)"
+lock_limit=${max_wait:-1800} lock_said=""
+while :; do
+  held=""
+  while IFS= read -r dir; do
+    lock_path="${dir%/}.lock"
+    mkdir -p "$(dirname "$lock_path")"
+    if lock_acquire "$lock_path"; then checkout_lock=$lock_path; break 2; fi
+    held="${held:+$held; }checkout $dir is held by caller $(cat "$lock_path/caller" 2>/dev/null || echo unknown), pid ${lock_holder:-unknown} on $(uname -n)"
+  done <<< "$dirs"
   if [ "$SECONDS" -ge "$lock_limit" ]; then
-    echo "remote-heavy: wait cap of ${lock_limit}s reached, not admitted: checkout $dir is held by $holder" >&2
+    echo "remote-heavy: wait cap of ${lock_limit}s reached, not admitted: $held" >&2
     printf '%s\n\n%s\n' "@@begin-$tag@@" "@@end-$tag-75@@"
     exit 0
   fi
-  [ -n "$lock_said" ] || { lock_said=1; echo "remote-heavy: waiting for checkout $dir, held by $holder" >&2; }
+  [ -n "$lock_said" ] || { lock_said=1; echo "remote-heavy: waiting for ${held// is held by/, held by}" >&2; }
   sleep 0.5
 done
-checkout_lock=$lock_path
 printf '%s\n' "$caller" > "$checkout_lock/caller"
 printf '%s\n' "$$" > "$checkout_lock/pid"
 # The bundle holds only commits past main, so the remote needs main first; a full bundle does not.
 git -C "$repo_dir" fetch -q origin main 2>/dev/null || true
-git -C "$repo_dir" fetch -q "$bundle" "+HEAD:refs/heavy/$sha" \
+# Jobs in other checkouts fetch into this repo too, and git fails when two want one ref lock, so try once more (#3039).
+git -C "$repo_dir" fetch -q "$bundle" "+HEAD:refs/heavy/$sha" 2>/dev/null \
+  || { sleep 1; git -C "$repo_dir" fetch -q "$bundle" "+HEAD:refs/heavy/$sha"; } \
   || { echo "remote-heavy: the remote checkout lacks the base commit of the bundle (its origin/main is behind this one); update origin/main there and retry" >&2; exit 1; }
 # Keep the PATH part the same as in head-checks.sh.
 export PATH="$HOME/.bun/bin:$HOME/.asdf/shims:$PATH" LANG="${LANG:-en_US.UTF-8}"

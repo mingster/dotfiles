@@ -173,11 +173,13 @@ else
   check "a database step with 0 tests executed is a host fault" bad
 fi
 
-# Two runs at once share one remote checkout: the second waits for the first, and each reports its own result.
+# With one slot, two runs at once share one remote checkout: the second waits for the first, and each reports its own result.
 cat > "$tmp/remote-heavy-slow.sh" <<'EOF2'
 #!/usr/bin/env bash
-echo "start $$" >> "$SLOW_LOG"
-sleep 2
+dirs=""
+while [ "$1" != -- ]; do [ "$1" != --dir ] || dirs="$dirs $2"; shift; done
+echo "start $$$dirs" >> "$SLOW_LOG"
+sleep "${SLOW_SECONDS:-2}"
 echo "end $$" >> "$SLOW_LOG"
 exec true
 EOF2
@@ -188,17 +190,46 @@ git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -qm concurr
 rm -f "$tmp/slow.log"
 conc_env=(env -u LEAD_MERGE_REMOTE_HOST HEAD_CHECKS_DB_PROBE=no-such-db-client-849 HEAD_CHECKS_WAIT_SECONDS=30 SLOW_LOG="$tmp/slow.log"
   LEAD_MERGE_REMOTE_HOST=db-host-849 LEAD_MERGE_REMOTE_REPO_DIR=/srv/repo LEAD_MERGE_REMOTE_DIR=/srv/checks HEAD_CHECKS_REMOTE_HEAVY="$tmp/remote-heavy-slow.sh")
-"${conc_env[@]}" bash "$runner" --repo "$repo" --ref HEAD --base "$base" >"$tmp/out1" 2>&1 & pid1=$!
+"${conc_env[@]}" HEAD_CHECKS_DB_SLOTS=1 bash "$runner" --repo "$repo" --ref HEAD --base "$base" >"$tmp/out1" 2>&1 & pid1=$!
 sleep 0.5
-"${conc_env[@]}" bash "$runner" --repo "$repo" --ref HEAD --base "$base" >"$tmp/out2" 2>&1 & pid2=$!
+"${conc_env[@]}" HEAD_CHECKS_DB_SLOTS=1 bash "$runner" --repo "$repo" --ref HEAD --base "$base" >"$tmp/out2" 2>&1 & pid2=$!
 wait "$pid1"; rc1=$?; wait "$pid2"; rc2=$?
 order=$(awk '{print $1}' "$tmp/slow.log" 2>/dev/null | paste -sd, -)
 if [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] && [ "$order" = start,end,start,end ] \
   && grep -q '^Checks: PASS' "$tmp/out1" && grep -q '^Checks: PASS' "$tmp/out2"; then
-  check "two concurrent runs use the remote checkout one after the other and each passes" ok
+  check "with one slot, two concurrent runs use the remote checkout one after the other and each passes" ok
 else
-  check "two concurrent runs use the remote checkout one after the other and each passes" bad
+  check "with one slot, two concurrent runs use the remote checkout one after the other and each passes" bad
 fi
+
+# Two slots by default (#3039): the first two runs overlap, each with its own checkout first and the other one as the
+# fallback for the database host. A third run starts only after one of them ends.
+rm -f "$tmp/slow.log"
+pids=()
+for n in 1 2 3; do
+  "${conc_env[@]}" SLOW_SECONDS=5 bash "$runner" --repo "$repo" --ref HEAD --base "$base" >"$tmp/slot$n" 2>&1 & pids+=($!)
+done
+slot_rc=0
+for p in "${pids[@]}"; do wait "$p" || slot_rc=1; done
+order=$(awk '{print $1}' "$tmp/slow.log" 2>/dev/null | paste -sd, -)
+if [ "$slot_rc" -eq 0 ] && [ "$(sed -n 1,2p "$tmp/slow.log" | cut -d' ' -f3- | sort | paste -sd, -)" = '/srv/checks /srv/checks-2,/srv/checks-2 /srv/checks' ]; then
+  check "two concurrent runs take slot 1 and slot 2 by default" ok
+else
+  check "two concurrent runs take slot 1 and slot 2 by default" bad
+fi
+case "$slot_rc,$order" in
+  0,start,start,end,start,end,end|0,start,start,end,end,start,end) check "a third run waits until a slot frees" ok ;;
+  *) check "a third run waits until a slot frees" bad ;;
+esac
+
+for slots in 0 -1 abc 1.5; do
+  run_hc LEAD_MERGE_REMOTE_HOST=db-host-849 LEAD_MERGE_REMOTE_REPO_DIR=/srv/repo LEAD_MERGE_REMOTE_DIR=/srv/checks HEAD_CHECKS_DB_SLOTS="$slots"; rc=$?
+  if [ "$rc" -eq 1 ] && grep -q 'HEAD_CHECKS_DB_SLOTS must be a positive whole number' "$tmp/out" && ! grep -q '^Command:' "$tmp/out" && [ ! -f "$tmp/remote.log" ]; then
+    check "HEAD_CHECKS_DB_SLOTS=$slots is refused before any step runs" ok
+  else
+    check "HEAD_CHECKS_DB_SLOTS=$slots is refused before any step runs" bad
+  fi
+done
 
 # The database host's heavy-gate refusing admission within the wait cap is INFRA, naming the gate reason; the cap is passed on.
 cat > "$tmp/remote-heavy-cap.sh" <<'EOF2'
@@ -246,19 +277,44 @@ else
   check "the receipt logs the remote wait seconds" bad
 fi
 
-# When the wait runs out the run reports host busy (INFRA), not FAIL, and the holder is untouched.
+# When every slot stays held and the wait runs out, the run reports host busy (INFRA), not FAIL, and the holders are untouched.
 mkdir -p "$HOME/orca/workspaces/repo"
 held="$HOME/orca/workspaces/repo/"
 sleep 300 & holder=$!
 key=$(printf '%s_%s' db-host-849 /srv/checks | tr -c 'A-Za-z0-9._\n' '_')
-mkdir -p "${held}_db-$key.lock"; echo "$holder" > "${held}_db-$key.lock/pid"
+for lock in "${held}_db-$key.lock" "${held}_db-${key}_2.lock"; do mkdir -p "$lock"; echo "$holder" > "$lock/pid"; done
+rm -f "$tmp/slow.log"
 "${conc_env[@]}" HEAD_CHECKS_DB_WAIT_SECONDS=1 bash "$runner" --repo "$repo" --ref HEAD --base "$base" >"$tmp/out3" 2>&1; rc3=$?
 kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
-if [ "$rc3" -ne 0 ] && grep -q '^Checks: INFRA' "$tmp/out3" && grep -q '^Result: host busy' "$tmp/out3" && ! grep -q '^Checks: FAIL' "$tmp/out3"; then
-  check "a busy remote checkout reports host busy, not FAIL" ok
+if [ "$rc3" -ne 0 ] && grep -q '^Checks: INFRA' "$tmp/out3" && grep -q '^Result: host busy' "$tmp/out3" && ! grep -q '^Checks: FAIL' "$tmp/out3" \
+  && [ ! -f "$tmp/slow.log" ] && [ "$(cat "${held}_db-$key.lock/pid" "${held}_db-${key}_2.lock/pid" | paste -sd, -)" = "$holder,$holder" ]; then
+  check "all slots busy reports host busy, not FAIL, and leaves the held slots alone" ok
 else
-  check "a busy remote checkout reports host busy, not FAIL" bad
+  check "all slots busy reports host busy, not FAIL, and leaves the held slots alone" bad
 fi
+
+# A run cancelled in the middle of trying a held slot leaves that lock alone. This cat stands in for the cancel: it sends
+# TERM to the run at the moment the run reads the holder's pid.
+mkdir -p "$tmp/cancel-bin"
+cat > "$tmp/cancel-bin/cat" <<'EOF2'
+#!/bin/sh
+case "$1" in */_db-*.lock/pid)
+  while [ ! -s "$RUN_PID_FILE" ]; do sleep 0.1; done
+  touch "$RUN_PID_FILE.sent"; kill -TERM "$(/bin/cat "$RUN_PID_FILE")" ;;
+esac
+exec /bin/cat "$@"
+EOF2
+chmod +x "$tmp/cancel-bin/cat"
+for lock in "${held}_db-$key.lock" "${held}_db-${key}_2.lock"; do echo "$$" > "$lock/pid"; done
+"${conc_env[@]}" RUN_PID_FILE="$tmp/run.pid" PATH="$tmp/cancel-bin:$PATH" bash "$runner" --repo "$repo" --ref HEAD --base "$base" >"$tmp/out4" 2>&1 & run_pid=$!
+echo "$run_pid" > "$tmp/run.pid"
+wait "$run_pid"; rc4=$?
+if [ "$rc4" -ne 0 ] && [ -f "$tmp/run.pid.sent" ] && [ "$(cat "${held}_db-$key.lock/pid" "${held}_db-${key}_2.lock/pid" | paste -sd, -)" = "$$,$$" ]; then
+  check "a run cancelled while it waits leaves the held slots alone" ok
+else
+  check "a run cancelled while it waits leaves the held slots alone" bad
+fi
+rm -rf "${held}_db-$key.lock" "${held}_db-${key}_2.lock"
 
 # The receipt names failing tests past the 20 line tail, and the app sub dir comes from the checks file (#1725).
 cat > "$tmp/remote-heavy-names.sh" <<'EOF2'
@@ -300,8 +356,8 @@ for step in 'bash bin/head-checks-db.sh # db # when: web/*' 'bash bin/head-check
   fi
 done
 commit_conf 'bash bin/head-checks-db.sh # db # when: bin/*'
-run_hc "${db_host[@]}"; rc=$?
-if [ "$rc" -ne 0 ] && grep -q 'another run holds the database host checkout' "$tmp/out" && [ ! -f "$tmp/remote.log" ]; then
+run_hc "${db_host[@]}" HEAD_CHECKS_DB_SLOTS=1; rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'other runs hold every database host checkout' "$tmp/out" && [ ! -f "$tmp/remote.log" ]; then
   check "a matched filter still waits for the database checkout lock" ok
 else
   check "a matched filter still waits for the database checkout lock" bad
