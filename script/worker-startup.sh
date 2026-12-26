@@ -30,6 +30,8 @@
 # --force-host still places it; a line that rules the sign-in out ("no signed-in admin") does not count.
 # --on ENV over its load limit, or naming the coordinator host past its workload budget (5 small jobs or 1 heavy job,
 # never both), exits 4 unless --force-host REASON is given; over twice the limit --owner-named-host REASON is needed too (#2505).
+# Placement leaves out a macOS host where check-local-network.sh finds the Local Network permission fault and picks again; a host
+# named with --on gets the warning line and still starts (#3051).
 # An iOS release brief that skips placement onto a host outside ios_release_hosts exits 4; no flag lifts it (#2851).
 # A fullstack-dev brief whose title issue a merged PR already closed is refused unless --allow-delivered REASON is given (#1158, #1811).
 # A builder start for another repo is refused while a dotfiles issue labeled ready-for-agent (no hold label, with acceptance
@@ -359,8 +361,18 @@ resolve_abs_local_path() { # <path> -> absolute path with ~ expanded and trailin
   printf '%s\n' "${p%/}"
 }
 
+# Exit 0 when check-local-network.sh finds the macOS Local Network fault on the host, after logging its line (#3051).
+# Any other answer (no lan_endpoints, an endpoint down, no terminal) never holds a host out.
+lan_tcc_blocks() { # <host>
+  local line ec=0
+  [ -f "$here/check-local-network.sh" ] || return 1
+  line=$(bash "$here/check-local-network.sh" --host "$1") || ec=$?
+  [ "$ec" -eq 20 ] || return 1
+  printf '%s\n' "$line" >&2
+}
+
 apply_worker_placement() { # <spec_file> [repo_selector] [--record] [agent] -> WORKER_STARTUP_PLACED_ENV, WORKER_STARTUP_PLACED_REPO
-  local spec_file=$1 repo_sel=${2:-} record=${3:-} agent_sel=${4:-} json line env_name placed_repo pick_args=() cfg
+  local spec_file=$1 repo_sel=${2:-} record=${3:-} agent_sel=${4:-} json line env_name placed_repo pick_args=() cfg pick_cfg host
   WORKER_STARTUP_PLACED_ENV=
   WORKER_STARTUP_PLACED_REPO=
   WORKER_STARTUP_PLACED_HOST=
@@ -391,7 +403,8 @@ apply_worker_placement() { # <spec_file> [repo_selector] [--record] [agent] -> W
       [ -z "$repo_id" ] || repo_sel="id:$repo_id"
     fi
   fi
-  pick_args=(pick --spec "$spec_file" --json --config "$cfg")
+  pick_cfg=$cfg
+  pick_args=(pick --spec "$spec_file" --json)
   [ -z "$repo_sel" ] || pick_args+=(--repo "$repo_sel")
   [ -z "$orig_repo_path" ] || pick_args+=(--repo-path "$orig_repo_path")
   # A real start records itself so the next pick counts it before its load shows.
@@ -399,15 +412,31 @@ apply_worker_placement() { # <spec_file> [repo_selector] [--record] [agent] -> W
   [ -z "$agent_sel" ] || pick_args+=(--agent "$agent_sel")
   # A strong builder start is heavy weight: it prefers a big host (#2671).
   [ -z "${tier:-}" ] || pick_args+=(--tier "$tier")
-  set +e
-  json=$("$python3" "$here/worker-placement.py" "${pick_args[@]}")
-  local ec=$?
-  set -e
-  [ "$ec" -eq 2 ] && die "worker-placement failed (fleet config unreadable or malformed)"
-  [ -n "$json" ] || die "worker-placement failed"
-  if [ "$(printf '%s' "$json" | jq -r '.skipped // false')" = true ]; then
-    return 0
-  fi
+  while :; do
+    set +e
+    json=$("$python3" "$here/worker-placement.py" "${pick_args[@]}" --config "$pick_cfg")
+    local ec=$?
+    set -e
+    [ "$ec" -eq 2 ] && die "worker-placement failed (fleet config unreadable or malformed)"
+    [ -n "$json" ] || die "worker-placement failed"
+    if [ "$(printf '%s' "$json" | jq -r '.skipped // false')" = true ]; then
+      return 0
+    fi
+    host=$(printf '%s' "$json" | jq -r 'if .ok then .host // empty else empty end')
+    if [ -n "$host" ] && [ "$record" = --record ]; then
+      WORKER_STARTUP_PLACED_HOST=$host
+      WORKER_STARTUP_PLACED_CFG=$cfg
+      WORKER_STARTUP_PLACED_CLAIM=$(printf '%s' "$json" | jq -r '.claim // empty')
+      claim_at_risk=1
+    fi
+    if [ -z "$host" ] || ! lan_tcc_blocks "$host"; then break; fi
+    # Pick again without this host: cap 0 in a copy of the config is how placement leaves a host out (#3051).
+    echo "worker-placement: skip $host (local-network-tcc)" >&2
+    unrecord_placed_claim
+    jq --arg h "$host" '.host_caps[$h] = 0' "$pick_cfg" >"$WORKER_BRIEF_DIR/placement.json.new"
+    mv -f "$WORKER_BRIEF_DIR/placement.json.new" "$WORKER_BRIEF_DIR/placement.json"
+    pick_cfg="$WORKER_BRIEF_DIR/placement.json"
+  done
   line=$(placement_line_from_json "$json")
   if [ "$(printf '%s' "$json" | jq -r '.ok')" != true ]; then
     echo "$line" >&2
@@ -422,12 +451,6 @@ apply_worker_placement() { # <spec_file> [repo_selector] [--record] [agent] -> W
   WORKER_STARTUP_PLACED_ENV=$env_name
   placed_repo=$(printf '%s' "$json" | jq -r '.repo // empty')
   WORKER_STARTUP_PLACED_REPO=$placed_repo
-  if [ "$record" = --record ]; then
-    WORKER_STARTUP_PLACED_HOST=$(printf '%s' "$json" | jq -r '.host // empty')
-    WORKER_STARTUP_PLACED_CFG=$cfg
-    WORKER_STARTUP_PLACED_CLAIM=$(printf '%s' "$json" | jq -r '.claim // empty')
-    claim_at_risk=1
-  fi
 }
 
 # A start that names its host keeps the same claim a placed one does, so bind and unrecord treat both alike (#2945).
@@ -2710,6 +2733,7 @@ run_mode() {
   fi
   if [ -n "$on_raw" ] && [ -z "$merge_worker" ]; then
     check_forced_host "$on_raw" "$spec" "$repo" "$force_host" "$owner_named_host"
+    lan_tcc_blocks "$on_raw" || true # a named host still starts, with the warning line
   fi
 
   # An explicit remote host (--on or a --force-host reason) maps a local repo id or path through

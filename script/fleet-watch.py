@@ -4618,6 +4618,34 @@ def claude_health_probe_notices(config, state, now):
     return alerts
 
 
+LAN_CHECK_EVERY = 30 * 60
+LAN_CHECK_TCC_EXIT = 20  # script/check-local-network.sh, which owns the verdict
+_CHECK_LOCAL_NETWORK = Path(__file__).resolve().parent / 'check-local-network.sh'
+
+
+def local_network_notices(config, state, now):
+    """Check one host_caps host per pass for the macOS Local Network fault, the one checked longest ago, each at
+    most every 30 minutes (#3051). One line per host when the fault appears; a clean check re-arms it. An
+    answer that is neither (an endpoint down, no terminal) changes nothing."""
+    cache = state.setdefault('local_network', {})
+    due = [(cache.get(host, {}).get('at') or 0, host) for host in (config.get('host_caps') or {})
+           if isinstance(host, str) and host]
+    due = sorted(row for row in due if now - row[0] >= LAN_CHECK_EVERY)
+    if not due:
+        return []
+    host = due[0][1]
+    entry = cache.setdefault(host, {})
+    entry['at'] = now
+    done = subprocess.run(['bash', str(_CHECK_LOCAL_NETWORK), '--host', host], capture_output=True, text=True,
+                          timeout=90)
+    if done.returncode == 0:
+        entry['alerted'] = False
+    if done.returncode != LAN_CHECK_TCC_EXIT or entry.get('alerted'):
+        return []
+    entry['alerted'] = True
+    return [done.stdout.strip()]
+
+
 def start_unknown_reaper(config, state, now, rows, rpc_call, release, act=None):
     """A worker still start_unknown after 10 minutes gets its brief once more; at 20 minutes, with the resend
     done, it is released and its issue put back to ready-for-agent, with one Urgent (#1962). The book is
@@ -16555,6 +16583,13 @@ def _main():
             print('fleet-watch: claude health probe skipped: %s' % (repr(error),), file=sys.stderr)
             return []
 
+    def local_network_phase():
+        try:
+            return local_network_notices(config, state, now)
+        except Exception as error:
+            print('fleet-watch: local network check skipped: %s' % (repr(error),), file=sys.stderr)
+            return []
+
     def heavy_jobs_phase():
         try:
             heavy_jobs_pass(config, state, now, workers, rpc)
@@ -16572,6 +16607,7 @@ def _main():
     # Before the first phase that can start a worker, so a signed out host is marked first (#1968).
     notices += run_phase('agy_probe', agy_probe_phase, [])
     notices += run_phase('claude_health_probe', claude_health_probe_phase, [])
+    notices += run_phase('local_network', local_network_phase, [])
     idle_extra, idle_log = run_phase('idle_seat', idle_seat, ([], []))
     notices += idle_extra
     if inventory_ok:

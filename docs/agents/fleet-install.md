@@ -4,7 +4,8 @@ Read this before changing how a host installs or cleans node, bun, npm or Playwr
 the install step of `script/worktree-setup.sh`, `script/worker-startup.sh`, `script/remote-heavy.sh`,
 `script/prune-node-versions.sh`, `script/weekly-cache-clean.sh`, `script/prune-merged-branches.sh`,
 `script/install-agent-clis.sh`, `script/fleet-toolchain-check.sh` or `script/lib/orca-daemon.sh`, or before
-cleaning a host's store. For full machine setup (never sleep settings, macOS GUI permissions, sign-ins, and `script/check-fleet-host.sh`), see [Fleet host setup guide](fleet-host-setup.md).
+cleaning a host's store. Read "LAN access on macOS" before changing `script/check-local-network.sh` or
+`script/setup-db-tunnel.sh`, or when a worker gets `no route to host` for a LAN address. For full machine setup (never sleep settings, macOS GUI permissions, sign-ins, and `script/check-fleet-host.sh`), see [Fleet host setup guide](fleet-host-setup.md).
 
 ## Where software goes
 
@@ -210,6 +211,69 @@ The weekly cleanup above covers only the npm cache and Playwright browsers. Ever
 call. For snapshots the audit prints `tmutil thinlocalsnapshots / 100000000000 4` and the owner runs it by hand. The
 skill never deletes, and it lists the protected paths (`~/bin2`, `~/backup`, `~/MEGA`, `~/.Trash`, `~/Downloads`,
 `Claude/vm_bundles`, `Cursor/User`, active worktrees) that need explicit owner confirmation.
+
+## LAN access on macOS
+
+macOS 15 and later ask for a Local Network permission per app. `node`, `bun` and `python3` started in a terminal use the
+permission of the terminal app. After that app updates, macOS can show the switch as on and still refuse LAN addresses with
+`EHOSTUNREACH` (`no route to host`). Apple's own `/usr/bin/ssh` and `/usr/bin/nc` keep working (#3051). There are two safeguards.
+Both read the fleet pull config (`script/fleet-pull.config.example.json` is the template).
+
+### Database tunnel (`script/setup-db-tunnel.sh`)
+
+A LaunchAgent on each Mac runs `/usr/bin/ssh` and forwards `127.0.0.1:<local_port>` to the database port on the database
+host. Apps then connect to loopback only, which the permission does not cover.
+
+1. Check that `ssh <ssh-host-name> true` works with a key and no prompt.
+2. Set `db_tunnel` in the fleet pull config, or pass `--host`, `--local-port` and `--remote-port`:
+
+   ```json
+   "db_tunnel": {"host": "ssh-host-name", "local_port": 15432, "remote_port": 5432}
+   ```
+
+3. Preview with `bash ~/dotfiles/script/setup-db-tunnel.sh --dry-run`, then run it without `--dry-run`. A second run changes
+   nothing.
+4. In the project's `.env.local`, change the database host and port to `127.0.0.1:<local_port>`. The script prints the line and
+   never edits the file:
+
+   ```text
+   DATABASE_URL=<scheme>://<user>:<password>@127.0.0.1:<local_port>/<database>
+   ```
+
+Pick a local port that nothing on the Mac uses. A Mac that runs its own Postgres already holds 5432, and ssh then exits
+(`ExitOnForwardFailure=yes`) and launchd starts it again, over and over. The tunnel listens on `127.0.0.1` only, and the script
+refuses any other bind address. The database must accept connections from `127.0.0.1` on its own host.
+
+Check it with `launchctl print gui/$(id -u)/<label>` (the default label is `local.db-tunnel.<host>.<local_port>`). Remove it with
+`launchctl bootout gui/$(id -u)/<label>`, then delete `~/Library/LaunchAgents/<label>.plist`.
+
+### Permission check (`script/check-local-network.sh`)
+
+List LAN services that are always up in `lan_endpoints`:
+
+```json
+"lan_endpoints": ["db.example:5432"]
+```
+
+With no list, nothing is checked. Entries are `host:port` with a name or an IPv4 address. The script connects with a `python3`
+from outside `/usr/bin` and a 1 second timeout. Only `EHOSTUNREACH` twice, with `nc` getting through in between, counts as the
+permission fault. It then exits 20 and prints:
+
+```text
+local-network-tcc: host=<h> needs System Settings -> Privacy & Security -> Local Network toggle
+```
+
+To fix it on that Mac, turn the switch for the terminal app off and on again in that settings page. If the check still fails,
+quit and reopen the app.
+
+`--host <name>` runs the check in a new Orca terminal on that host and closes it afterwards. A check over ssh would not run under
+the Orca app and would miss the fault. The host needs this script in `~/dotfiles`. An endpoint that is down, or a host that does
+not answer, exits 1 and never holds a host out.
+
+- `script/worker-startup.sh` checks the host that placement picked. On the fault it logs the line, leaves that host out and picks
+  again, and with no host left it exits 4. A host named with `--on` gets the line as a warning and still starts.
+- `script/fleet-watch.py` checks one host per pass, each at most every 30 minutes, and puts the line in the digest once. A clean
+  check re-arms it.
 
 ## Node versions
 

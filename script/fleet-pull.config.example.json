@@ -2,5 +2,7 @@
   "hosts": ["ssh-host-name"],
   "agent_hosts": [],
   "grok_hosts": [],
-  "repos": ["~/path/to/checkout"]
+  "repos": ["~/path/to/checkout"],
+  "lan_endpoints": ["db.example:5432"],
+  "db_tunnel": {"host": "ssh-host-name", "local_port": 15432, "remote_port": 5432}
 }
