@@ -10,6 +10,7 @@
 #   skill=<upstream skill dir>           one skill into .agents/skills/<basename>
 #   rename=<upstream name> <local name>  a vendored skill lands under another name (its name: line and every
 #                                        /name, **name**, `name` and name/SKILL.md in the copied Markdown follow)
+#   skip=<name>                          a skill (by local name) that is never vendored, and removed if it was
 # Written by the script: sha= and skills= (the vendored skill names, used to prune skills gone upstream).
 # Copies are exact (rsync --delete), so local files never live in a vendored directory. An upstream
 # skill that shares a name with a Tier 1 skill in .agents/skills replaces it: the Tier 1 copy is deleted
@@ -31,7 +32,7 @@ DRY=0
 
 case "${1:-}" in
   --dry-run) DRY=1 ;;
-  -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
   "") ;;
   *) echo "sync-pstack-template-skills: unknown flag $1" >&2; exit 2 ;;
 esac
@@ -42,6 +43,7 @@ die() { echo "sync-pstack-template-skills: $*" >&2; exit "${2:-1}"; }
 trees=$(sed -n 's/^tree=//p' "$STATE")
 skill_dirs=$(sed -n 's/^skill=//p' "$STATE")
 renames=$(sed -n 's/^rename=//p' "$STATE")
+skips=$(sed -n 's/^skip=//p' "$STATE")
 old_names=$(sed -n 's/^skills=//p' "$STATE")
 [ -n "$trees$skill_dirs" ] || die "state has no tree= or skill= entry" 2
 
@@ -88,6 +90,12 @@ for up in $skill_dirs; do
   printf '%s %s\n' "$(basename "$up")" "$tmp/up/$up" >>"$tmp/skills"
 done
 
+for n in $skips; do
+  awk -v n="$n" '$1 == n { f = 1 } END { exit !f }' "$tmp/skills" || echo "sync-pstack-template-skills: skip=$n matches no upstream skill"
+  awk -v n="$n" '$1 != n' "$tmp/skills" >"$tmp/kept"
+  mv "$tmp/kept" "$tmp/skills"
+done
+
 dup=$(cut -d' ' -f1 "$tmp/skills" | sort | uniq -d | head -1)
 [ -z "$dup" ] || die "two upstream entries ship skill $dup"
 new_names=$(cut -d' ' -f1 "$tmp/skills" | sort | tr '\n' ' ' | sed 's/ $//')
@@ -129,7 +137,7 @@ done <"$tmp/skills"
 for n in $old_names; do
   case " $new_names " in *" $n "*) continue ;; esac
   rm -rf "${TEMPLATE_SKILLS:?}/$n"
-  echo "sync-pstack-template-skills: removed $n (gone upstream)"
+  echo "sync-pstack-template-skills: removed $n (gone upstream or skipped)"
 done
 
 sed -i.bak -e "s/^sha=.*/sha=$new/" -e "s/^skills=.*/skills=$new_names/" "$STATE"

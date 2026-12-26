@@ -86,6 +86,22 @@ git -C "$U" -c user.name=t -c user.email=t@t commit -qm elon
 out=$(sync)
 code=$?
 t "refuses to replace a local template skill" '[ "$code" != 0 ] && grep -q elon "$T/.agents/skills/elon/SKILL.md" && echo "$out" | grep -q "local template skill"'
+
+# skip= keeps an upstream skill out: elon no longer clashes, and a skill vendored earlier is pruned.
+state="$D/script/.pstack-template-upstream"
+printf 'skip=elon\nskip=deslop\nskip=nope\n' >>"$state"
+out=$(sync)
+code=$?
+t "skip=: exits 0 and leaves a local skill of that name alone" '[ "$code" = 0 ] && grep -qx elon "$T/.agents/skills/elon/SKILL.md"'
+t "skip=: a skill vendored earlier is removed" '[ ! -e "$T/.agents/skills/deslop" ]'
+t "skip=: other skills stay" '[ -f "$T/.agents/skills/tdd-bugfix/SKILL.md" ] && [ -f "$T/.agents/skills/poteto-mode/SKILL.md" ]'
+t "skip=: skipped names are not recorded, skip lines are kept" 'grep -qx "skills=poteto-mode principle-the-algorithm tdd-bugfix" "$state" && [ "$(grep -c "^skip=" "$state")" = 3 ]'
+t "skip=: a name upstream does not ship is reported" 'echo "$out" | grep -q "skip=nope matches no upstream skill" && ! echo "$out" | grep -q "skip=elon matches"'
+git -C "$D" add -A
+git -C "$D" -c user.name=t -c user.email=t@t commit -qm skipped
+out=$(sync)
+t "skip=: a second run changes nothing" '[ -z "$(git -C "$D" status --porcelain)" ]'
+
 # An upstream skills/ folder with files only: no skill, no literal * directory, nothing written, exit 1.
 U2="$tmp/up2"
 D2="$tmp/dotfiles2"
