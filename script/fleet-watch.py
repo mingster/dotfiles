@@ -6691,7 +6691,7 @@ def issue_scan_allowed_paths(issue):
 
 def dotfiles_code_paths(repo, paths):
     """True when a dotfiles unit names a file that is not Markdown. Such a build never takes Sonnet, Haiku or Grok:
-    it starts --sensitive, Claude Opus high then Antigravity gemini-4-neon-high (#2703)."""
+    it starts --sensitive, Claude Opus high then Antigravity gemini-helium-high (#2703, #2727)."""
     is_doc = _sibling('pr_tier', 'pr-tier.py').is_doc
     return _is_dotfiles_repo(repo) and any(not is_doc(path) for path in paths)
 

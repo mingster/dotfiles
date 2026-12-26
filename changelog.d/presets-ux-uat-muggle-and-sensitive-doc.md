@@ -1,0 +1,1 @@
+`.orca/presets.json` now lists `ux-uat` and `muggle` with the models they already ran on: Claude Opus high, then Antigravity `gemini-4-neon-high`. The Orca adapter guide and a `fleet-watch.py` docstring now name `gemini-helium-high` as the Antigravity fallback for `--sensitive`, as #2727 set (#3049).

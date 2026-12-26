@@ -3545,19 +3545,19 @@ class UxUatOpusHigh2794(unittest.TestCase):
     OPUS_HIGH, NEON_HIGH = BuilderOrder2509.OPUS_HIGH, BuilderOrder2509.NEON_HIGH
     setUp, pick, chosen, chain = TaskFit2372.setUp, TaskFit2372.pick, TaskFit2372.chosen, BuilderOrder2509.chain
 
-    def main(self, *extra, project=None):
+    def main(self, *extra, project=None, role="ux-uat"):
         path = ""
         if project is not None:
             path = os.path.join(self.tmp, "presets.project.json")
             with open(path, "w") as handle:
-                json.dump({"roles": {"ux-uat": project}}, handle)
+                json.dump({"roles": {role: project}}, handle)
         env = {"USAGE_GATE_PRESETS": BuilderCursorRoute.PRESETS, "USAGE_GATE_PROJECT_PRESETS": path}
         with mock.patch.dict(os.environ, env), \
                 mock.patch.object(ug, "run", side_effect=lambda p, *a, **k: {
                     "provider": p, "verdict": "allowed", "ceiling": 95, "weekly_used": 10, "reserve": 0}), \
                 mock.patch.object(ug, "antigravity_models", return_value=None), \
                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
-            status = ug.main(["pick", "--role", "ux-uat", *extra])
+            status = ug.main(["pick", "--role", role, *extra])
         return status, out.getvalue().strip()
 
     def test_in_strong_no_grok_and_sales_roles(self):
@@ -3578,7 +3578,7 @@ class UxUatOpusHigh2794(unittest.TestCase):
                 for provider, model, effort in self.chain("ux-uat", *extra):
                     self.assertIn((provider, model, effort), (self.OPUS_HIGH, self.NEON_HIGH))
 
-    def test_muggle_routes_like_ux_uat_with_no_preset_of_its_own(self):
+    def test_muggle_routes_like_ux_uat(self):
         """#2878: the blind walker takes Opus high, then Antigravity gemini-4-neon-high, so an Audit can put its
         two muggles on two model families. It never takes Sonnet, Light, Cursor or Grok."""
         self.assertIn("muggle", ug.STRONG_NO_GROK)
@@ -3588,6 +3588,42 @@ class UxUatOpusHigh2794(unittest.TestCase):
         for extra in (("--bounded",), ("--tier", "medium"), ("--sensitive",)):
             with self.subTest(extra=extra):
                 self.assertEqual(self.chain("muggle", *extra), [self.OPUS_HIGH, self.NEON_HIGH])
+
+    def test_the_shipped_presets_name_both_roles_with_the_sales_models(self):
+        """#3049: read from the file itself, because load_presets() copies sales-marketing when a role is missing."""
+        with open(BuilderCursorRoute.PRESETS) as handle:
+            roles = json.load(handle)["roles"]
+        for role in ("ux-uat", "muggle"):
+            with self.subTest(role=role):
+                self.assertIn(role, roles)
+                self.assertEqual(roles[role]["tier"], "strong")
+                self.assertEqual(tuple((e["provider"], e["model"], e.get("effort")) for e in roles[role]["chain"]),
+                                 ug.SALES_MODELS)
+
+    def test_an_older_preset_file_without_the_roles_still_routes_them(self):
+        with open(BuilderCursorRoute.PRESETS) as handle:
+            presets = json.load(handle)
+        for role in ("ux-uat", "muggle"):
+            del presets["roles"][role]
+        path = os.path.join(self.tmp, "presets.json")
+        with open(path, "w") as handle:
+            json.dump(presets, handle)
+        with mock.patch.object(BuilderCursorRoute, "PRESETS", path):
+            for role in ("ux-uat", "muggle"):
+                with self.subTest(role=role):
+                    self.assertEqual(self.main(role=role), (0, "--agent claude --model opus --effort high"))
+
+    def test_a_preset_with_no_allowed_model_is_refused_for_both_roles(self):
+        sonnet = {"provider": "claude", "model": "sonnet", "effort": "medium"}
+        grok = {"provider": "grok", "model": "grok-4.7"}
+        neon = {"provider": "antigravity", "model": "gemini-4-neon-high"}
+        for role in ("ux-uat", "muggle"):
+            for chain in ([sonnet], [grok], [sonnet, grok], []):
+                with self.subTest(role=role, chain=chain):
+                    self.assertEqual(self.main(role=role, project={"chain": chain}), (4, ""))
+            with self.subTest(role=role, chain="sonnet and grok before Neon high"):
+                self.assertEqual(self.main(role=role, project={"chain": [sonnet, grok, neon]}),
+                                 (0, "--agent antigravity --model gemini-4-neon-high"))
 
     def test_rejects_and_drops_downgraded_presets(self):
         pinned = {"provider": "claude", "model": "sonnet", "effort": "medium"}
