@@ -472,21 +472,21 @@ clean_library_caches() {
 }
 
 # Merged worktrees of every repo in Orca (#3053). The rules live in one place, wrap-up.sh's finished worktree sweep, which covers
-# the whole host from any one repo, so it runs from the first repo the daily round cleans, with that round's strict keeps.
+# the whole host from any one repo, so it runs from the first repo the daily round cleans. --sweep-only
+# leaves out that repo's own, looser per repo rules, so every repo gets the same ones.
 # WEEKLY_CLEAN_SWEPT: the caller's own round has just listed the same sweep.
 clean_worktrees() {
   local repos path repo='' rc=0 mode=--apply
   [ "$dry" = 0 ] || mode=--dry-run
   [ -z "${WEEKLY_CLEAN_SWEPT:-}" ] || { echo 'worktrees: swept by this round already'; return 0; }
   [ -n "$orca_cli" ] || { echo 'worktrees: no Orca on this host'; return 0; }
-  repos=$("$orca_cli" repo list --json 2>/dev/null | jq -r '.result.repos[] | select(.kind == "git") | .path' 2>/dev/null) \
+  repos=$("$orca_cli" repo list --json 2>/dev/null | jq -r 'if .ok == false or .result.truncated == true then error("incomplete") else .result.repos[] end | select(.kind == "git") | .path' 2>/dev/null) \
     || { skip worktrees 'cannot read orca repo list'; return 0; }
   while IFS= read -r path; do
     if [ -n "$path" ] && [ -f "$path/.agents/head-checks.conf" ]; then repo=$path; break; fi
   done <<< "$repos"
   [ -n "$repo" ] || { echo 'worktrees: no configured repo on this host'; return 0; }
-  WRAP_UP_STRICT_KEEP=1 WRAP_UP_RECENT_MIN=180 WRAP_UP_TOTAL_TIMEOUT=600 WRAP_UP_PANE_TIMEOUT=60 \
-    bash "$here/wrap-up.sh" --worktrees-only "$mode" --repo "$repo" || rc=$?
+  WRAP_UP_TOTAL_TIMEOUT=600 bash "$here/wrap-up.sh" --sweep-only "$mode" --repo "$repo" || rc=$?
   case "$rc" in
     0) ;;
     75) skip worktrees 'another wrap-up run holds the lock' ;;

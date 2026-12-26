@@ -1382,6 +1382,7 @@ esac
 apply=0
 fleet=0
 worktrees_only=0
+sweep_only=0
 main_update=0
 repo=.
 while [ $# -gt 0 ]; do
@@ -1391,10 +1392,11 @@ while [ $# -gt 0 ]; do
     --stale) : ;; # Accepted for compatibility; stale cleanup is part of every apply.
     --fleet) fleet=1 ;;
     --worktrees-only) worktrees_only=1 ;;
+    --sweep-only) sweep_only=1; worktrees_only=1 ;; # Only the host wide finished worktree sweep (#3053): the same rules for every repo.
     --main-update) main_update=1 ;; # With --worktrees-only: also update main and install the preset (used per fleet host).
     --repo) [ $# -ge 2 ] || { echo 'Missing --repo path' >&2; exit 2; }; repo=$2; shift ;;
     -h|--help)
-      echo 'Usage: wrap-up.sh [--dry-run|--apply] [--stale] [--fleet] [--repo <path>] | --scheduled [--dry-run] | --daily [--dry-run] | --sync-checkouts [--dry-run] | --branch <name> [--head-sha <sha>] ... | --finish-worker --worktree <path>'
+      echo 'Usage: wrap-up.sh [--dry-run|--apply] [--stale] [--fleet|--sweep-only] [--repo <path>] | --scheduled [--dry-run] | --daily [--dry-run] | --sync-checkouts [--dry-run] | --branch <name> [--head-sha <sha>] ... | --finish-worker --worktree <path>'
       echo 'Worst case runtime: a dry run takes about 5 minutes for one repo. --apply is bounded by WRAP_UP_TOTAL_TIMEOUT (default 900 s), then'
       echo 'the pane close step may add up to WRAP_UP_PANE_TIMEOUT (default 1800 s), each of its calls limited to WRAP_UP_PANE_CALL_TIMEOUT (default 10 s).'
       echo 'The summary counts print before the pane step, so a caller that times out there has them. Only one --apply runs at a time (exit 75 names the holder).'
@@ -1404,6 +1406,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 [ "$fleet" -eq 0 ] || [ "$worktrees_only" -eq 0 ] || { echo 'wrap-up: --fleet and --worktrees-only exclude each other' >&2; exit 2; }
+[ "$main_update" -eq 0 ] || [ "$sweep_only" -eq 0 ] || { echo 'wrap-up: --main-update and --sweep-only exclude each other' >&2; exit 2; }
 [ "$main_update" -eq 0 ] || [ "$worktrees_only" -eq 1 ] || { echo 'wrap-up: --main-update needs --worktrees-only' >&2; exit 2; }
 # A fake orca CLI means a test: never let --apply reach the real temp roots from there.
 if [ "$apply" -eq 1 ] && [ -n "${ORCA_CLI_COMMAND:-}" ] && { [ -z "${WRAP_UP_SCRATCH_ROOT+x}" ] || [ -z "${WRAP_UP_LOOSE_ROOT+x}" ]; }; then
@@ -2127,7 +2130,8 @@ release_finished_workers() {
 }
 terminal_step_start=$SECONDS
 local_dispatches_ok=0
-if [ "$host_wide" -eq 1 ] && command -v "$orca_bin" >/dev/null 2>&1 && terminal_dispatches; then
+# A sweep only run reads the dispatches and coordinators here, and closes or releases nothing.
+if [ "$host_wide" -eq 1 ] && command -v "$orca_bin" >/dev/null 2>&1 && terminal_dispatches && [ "$sweep_only" -eq 0 ]; then
   terminals_read=1
   terminal_step_start=$SECONDS
   close_finished_terminals ''
@@ -2617,6 +2621,10 @@ guarded_worktree_remove() { # <counter> <label> <path> [--force]
   if [ "${4:-}" != --force ] && [ -n "$(git -C "$3" status --porcelain --untracked-files=all 2>/dev/null || echo unreadable)" ]; then
     guard_keep "$1" "$2" 'changed before removal'; return 1
   fi
+  # process_worktree sets merged_state for a merged worktree (#3053): its removal goes to the sweep's log first.
+  if [ -n "${merged_state:-}" ] && ! sweep_log_removal "$3" "${branch:-(detached)}" "$head" - "$merged_state"; then
+    fail_item "$2" "could not write $sweep_log; kept"; guard_keep "$1" "$2" 'removal log write failed'; return 1
+  fi
   if ! guarded_clear_modules "$3"; then
     defer_item "$2" 'removal ran out of time'; guard_keep "$1" "$2" 'removal ran out of time, next round'; return 1
   fi
@@ -2799,6 +2807,7 @@ if [ "$inventory_read" -eq 1 ] && command -v "$orca_bin" >/dev/null 2>&1; then
 fi
 keep() { printf 'Kept %s (%s)\n' "$1" "$2"; kept=$((kept+1)); }
 : > "$tmp/kept-branches"
+: > "$tmp/merged-branches"
 : > "$tmp/kept-worktrees"
 : > "$tmp/stale-ok"
 refresh_refs
@@ -2820,6 +2829,9 @@ fi
 git worktree list --porcelain -z > "$tmp/worktrees"
 main_checkout=''
 path=''; branch=''; head=''; locked=0
+# The finished worktree sweep, and the removal log and merged branch delete that process_worktree shares with it (#3053).
+# shellcheck source=sweep-finished-worktrees.sh
+. "$here/sweep-finished-worktrees.sh"
 # A settled dispatch is not a dead session: the lead and correction-pass workers keep working after their first
 # worker_done (2026-10-26: a lead's clean detached worktree was removed mid-edit). Keep a worktree whose git
 # HEAD or index, or any file outside node_modules, .next and .git, changed in the last WRAP_UP_RECENT_MIN minutes.
@@ -2858,6 +2870,12 @@ orca_rh_kept() { # <path> <head>: true with why set when it stays; false leaves 
   if ! commit_merged "$1" "$2"; then why='remote run worktree not merged'; return 0; fi
   return 1
 }
+if [ "$sweep_only" -eq 1 ]; then # nothing of the per repo cleanup below runs, for this repo either (#3053)
+  sweep_finished_worktrees
+  if [ "$apply" -eq 0 ]; then echo 'Planned counts (nothing deleted):'; else echo 'Completed counts:'; fi
+  printf 'finished worktrees removed=%s deleted local=%s\n' "$(grep -cx remove "$tmp/sweep-counts" 2>/dev/null || true)" "$local_deleted"
+  finish
+fi
 # The prune keeps only active work and the race guards; the policy keeps of the chain below do not apply (#1853).
 prune_worktree_why() { # sets why, or reason for a removal
   reason='not active work'
@@ -2952,7 +2970,7 @@ clean_automation_run() { # <path> <branch> <head>
   printf '%s\n' "$2" >> "$tmp/kept-branches"
 }
 process_worktree() {
-  local why='' force='' dest=''
+  local why='' force='' dest='' merged_state=''
   reason='on a remote branch'
   if [ -z "$main_checkout" ]; then main_checkout=$path; why='main checkout'
   elif automation_run_idle "$path" "$branch" "$head"; then clean_automation_run "$path" "$branch" "$head"; return 0
@@ -2996,11 +3014,21 @@ process_worktree() {
     [ -z "$branch" ] || printf '%s\n' "$branch" >> "$tmp/kept-branches"
   else
     printf 'Remove worktree %s (%s)\n' "$path" "$reason"
+    if head_in_merged_pr "$head"; then merged_state=MERGED
+    elif git merge-base --is-ancestor "$head" origin/main 2>/dev/null; then merged_state=IN_MAIN
+    fi
     prune_head=$head
     if [ "$apply" -eq 0 ] || guarded_worktree_remove kept "worktree $path" "$path" "$force"; then
       prune_head=''
       removed=$((removed+1))
       printf '%s\n' "$path" >> "$tmp/removed-paths"
+      # A squash merged branch goes here: its commits are on no remote ref, so the branch step below would keep it as unpushed.
+      # That step takes a branch in origin/main, and the prune takes every branch by its own rules. An open PR, or a PR list
+      # that may be cut short, leaves the branch.
+      if [ "$prune" -eq 0 ] && [ "$merged_state" = MERGED ] && [ -n "$branch" ] && [ "$open_prs_ok" -eq 1 ] && ! grep -Fxq -- "$branch" "$tmp/open"; then
+        merged_branch_step "$(git rev-parse --path-format=absolute --git-common-dir)" "$branch" "$head" "$path"
+        [ "$apply" -eq 1 ] || printf '%s\n' "$branch" >> "$tmp/merged-branches"
+      fi
     else
       prune_head=''
       printf '%s\n' "$path" >> "$tmp/kept-worktrees"
@@ -3094,6 +3122,7 @@ while IFS=' ' read -r branch branch_sha branch_time; do
     else
       printf '%s\n' "$branch" >> "$tmp/kept-branches"
     fi
+  elif grep -Fxq -- "$branch" "$tmp/merged-branches"; then : # a preview named it with its worktree above
   elif protected "$branch"; then
     keep "local $branch" "$protected_reason"
   elif archive_branch "$branch"; then
@@ -3342,8 +3371,7 @@ if [ "$host_wide" -eq 1 ] && [ "$browser_sweep" -eq 1 ] && [ -z "${WRAP_UP_PS_CM
 fi
 # Finished worktrees (#2220, #3053): merged, or settled and pushed; clean and no live worker. Runs on a fleet host
 # too, ahead of its early exit below. Rules: script/sweep-finished-worktrees.sh and docs/agents/fleet-install.md.
-# shellcheck source=sweep-finished-worktrees.sh
-[ "$host_wide" -eq 0 ] || { . "$here/sweep-finished-worktrees.sh"; sweep_finished_worktrees; }
+[ "$host_wide" -eq 0 ] || sweep_finished_worktrees
 # A fleet host runs worktrees and local branches only: the coordinator run deletes remote branches once. With
 # --main-update it also fast forwards a clean main checkout and installs the merged preset.
 if [ "$worktrees_only" -eq 1 ]; then

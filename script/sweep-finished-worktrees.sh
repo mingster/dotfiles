@@ -261,16 +261,27 @@ sweep_archive_commits() { # <path> <archive root>
   git -C "$wt" rev-parse HEAD > "$sweep_archive_dest/head.txt" 2>/dev/null || return 1
 }
 sweep_protected_branch() { case "$1" in main|master|staging|production) return 0 ;; esac; return 1; }
-# Deletes the local branch of a merged worktree that was just removed (#3053), its commit already in the removal log. Kept when
-# it is protected, under archive/, has moved since the check, or is checked out in another worktree (git refuses that one).
-guarded_finished_branch_rm() { # <git common dir> <branch> <head>
-  local common=$1 branch=$2 head=$3
-  if [ -z "$common" ] || [ -z "$branch" ] || sweep_protected_branch "$branch" || archive_branch "$branch"; then return 0; fi
-  [ "$(git --git-dir="$common" rev-parse -q --verify "refs/heads/$branch" 2>/dev/null)" = "$head" ] || return 0
-  if git --git-dir="$common" branch -D -- "$branch" >/dev/null 2>&1; then
-    printf 'Deleted local branch %s (merged, was %s)\n' "$branch" "$head"; local_deleted=$((local_deleted+1))
-  else printf 'Kept local branch %s (checked out in another worktree, or the delete failed)\n' "$branch"
+# The local branch of a merged worktree goes with it (#3053): the sweep and wrap-up's per repo walk both end here, after the
+# worktree is gone and its commit is in the removal log. A preview prints the plan. The branch stays when it is protected,
+# under archive/, has moved since the check, or is checked out in another worktree.
+merged_branch_step() { # <git common dir> <branch> <head> <removed worktree>
+  if [ -z "$1" ] || [ -z "$2" ] || sweep_protected_branch "$2" || archive_branch "$2"; then return 0; fi
+  [ "$(git --git-dir="$1" rev-parse -q --verify "refs/heads/$2" 2>/dev/null)" = "$3" ] || return 0
+  if git --git-dir="$1" worktree list --porcelain 2>/dev/null | awk -v b="branch refs/heads/$2" -v gone="$4" '
+      /^worktree /{ p = substr($0, 10) } $0 == b && p != gone { f = 1 } END { exit !f }'; then
+    printf 'Kept local branch %s (checked out in another worktree)\n' "$2"
+  elif [ "$apply" -eq 0 ]; then
+    printf 'Delete local branch %s (merged, with worktree %s)\n' "$2" "$4"; local_deleted=$((local_deleted+1))
+  elif guarded_merged_branch_rm "$1" "$2"; then
+    printf 'Deleted local branch %s (merged, was %s)\n' "$2" "$3"; local_deleted=$((local_deleted+1))
+  else
+    printf 'Kept local branch %s (delete failed)\n' "$2"; fail_item "local branch $2" 'merged, but the delete failed'
   fi
+}
+# git itself refuses a branch that a worktree has checked out. The wait is for a git gc that holds the packed refs.
+guarded_merged_branch_rm() { # <git common dir> <branch>
+  ! sweep_protected_branch "$2" || return 1
+  git --git-dir="$1" -c core.packedRefsTimeout=10000 branch -D -- "$2" >/dev/null 2>&1
 }
 # Last step before the delete: re-check the tree, write and sync the log line, drop a node_modules link (never what it
 # points to), then remove the worktree, and its branch when it is merged. A failed check or log write keeps it.
@@ -290,6 +301,7 @@ guarded_finished_worktree_rm() { # <orca id> <path>
   if [ "$head" != "$sweep_head" ]; then printf 'Kept finished worktree %s (changed before removal)\n' "$wt"; return 1; fi
   common=$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=''
   branch=$(git -C "$wt" symbolic-ref --short -q HEAD 2>/dev/null) || branch=''
+  if sweep_protected_branch "$branch"; then printf 'Kept finished worktree %s (protected branch)\n' "$wt"; return 1; fi
   if ! sweep_log_removal "$wt" "${branch:-(detached)}" "$head" "${sweep_pr% *}" "${sweep_pr#* }"; then
     fail_item "finished worktree $wt" "could not write $sweep_log; kept"
     printf 'Kept finished worktree %s (removal log write failed)\n' "$wt"; return 1
@@ -302,7 +314,7 @@ guarded_finished_worktree_rm() { # <orca id> <path>
   fi
   if orca_call worktree rm --worktree "id:$id" --force >/dev/null 2>&1; then
     printf 'Removed finished worktree %s\n' "$wt"; printf '%s\n' "$wt" >> "$tmp/removed-paths"
-    [ -z "$sweep_merged" ] || guarded_finished_branch_rm "$common" "$branch" "$head"
+    [ -z "$sweep_merged" ] || merged_branch_step "$common" "$branch" "$head" "$wt"
     return 0
   fi
   echo "Warning: could not remove finished worktree $wt." >&2; fail_item "finished worktree $wt" 'orca worktree rm failed'; return 1
@@ -404,8 +416,8 @@ sweep_handle_worktree() { # <orca id or empty> <path>
   if [ "$apply" -eq 0 ]; then
     if [ -s "$tmp/sweep-close" ]; then printf 'Remove finished worktree %s (%s; closes %s idle terminals first)\n' "$path" "${sweep_note:-PR $sweep_pr}" "$(wc -l < "$tmp/sweep-close" | tr -d ' ')"
     else printf 'Remove finished worktree %s (%s)\n' "$path" "${sweep_note:-PR $sweep_pr}"; fi
-    if [ -n "$sweep_merged" ] && branch=$(git -C "$wt" symbolic-ref --short -q HEAD 2>/dev/null) && ! archive_branch "$branch"; then
-      printf 'Delete local branch %s (merged, with worktree %s)\n' "$branch" "$path"
+    if [ -n "$sweep_merged" ] && branch=$(git -C "$wt" symbolic-ref --short -q HEAD 2>/dev/null); then
+      merged_branch_step "$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" "$branch" "$sweep_head" "$wt"
     fi
     echo remove >> "$counts"; return 0
   fi

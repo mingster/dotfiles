@@ -133,9 +133,10 @@ stays the round line (with LOW_DISK or the failure reason). A cleanup cut off at
 | npm | `npm cache clean --force`, then `~/.npm/_npx` (entries in use stay) | an npm install runs, or an npm or npx process younger than 10 minutes |
 | Playwright | browser revision folders no main checkout needs | a Playwright command, test worker or cached browser runs |
 
-The worktrees part (#3053) removes merged worktrees of every repo in Orca. It runs `wrap-up.sh --worktrees-only` once, from
-the first repo in `orca repo list` that has `.agents/head-checks.conf`, so the rules are the ones in "Finished worktree
-removal" below. A preview passes `--dry-run`. It is skipped, and retried the next day, while another wrap-up run holds the
+The worktrees part (#3053) removes merged worktrees of every repo in Orca. It runs `wrap-up.sh --sweep-only` once, from
+the first repo in `orca repo list` that has `.agents/head-checks.conf`. That mode runs only the host wide sweep, so every
+repo, that first one too, gets the rules in "Finished worktree removal" below. It closes no other terminal and cleans no
+branch, cache or browser. A preview passes `--dry-run`. It is skipped, and retried the next day, while another wrap-up run holds the
 lock. A host with no Orca CLI or no such repo has nothing to do.
 
 An older `npm exec` or `npx` process is a server (an MCP server, for example) and does not block. An `_npx` entry
@@ -463,6 +464,10 @@ and never the store entry it points at.
 The local branch of a merged worktree is deleted right after the worktree (#3053). It stays when it is protected, is under
 `archive/`, has moved, or is checked out in another worktree. The branch of a worktree that was only settled (a closed PR,
 or an ended dispatch with pushed commits outside main) also stays. The sweep never deletes a branch on origin.
+
+A plain, `--scheduled` or `--daily` run first walks the worktrees of each repo it cleans, by that walk's own rules, and then
+runs the sweep. The walk writes the same log line before it removes a merged worktree, and deletes the branch of a squash
+merged one with the same step. It leaves the branch when the open PR list could not be read whole.
 
 A verifier worktree with local-only commits is archived before its removal (#2590): `git format-patch` writes one patch per
 commit under `<wt-archive>/<repo>_<folder>/patches/`, with `status.txt` and `head.txt` beside them, where `<wt-archive>` is

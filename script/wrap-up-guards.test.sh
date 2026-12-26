@@ -1200,11 +1200,63 @@ mkept fresh 'idle under 72 hours (git)'
 { [ ! -e "$m/wt/shared" ] && [ -d "$m/wt/shared2" ] && mbranch b-shared; } || merged_fail 'a branch checked out elsewhere must stay'
 unset FAKE_PRS
 echo 'ok merged worktrees go with their branch; protected, dirty, unmerged, open PR, live and fresh ones stay'
+# #3053: the same in the repo passed to --repo, where the per repo walk gets to a worktree before the sweep does. --sweep-only
+# leaves that walk out, so a pushed unmerged branch and a new worktree keep the sweep's rules there too.
+m="$tmp/same3053"; mkdir -p "$m/wt"; m=$(cd "$m" && pwd -P)
+git init -q -b main "$m/repo"; git -C "$m/repo" config user.email test@example.invalid; git -C "$m/repo" config user.name Test
+echo m > "$m/repo/file"; git -C "$m/repo" add file; git -C "$m/repo" commit -qm initial
+git init -q --bare "$m/origin"; git -C "$m/repo" remote add origin "$m/origin"; git -C "$m/repo" push -q -u origin main
+for n in squash squash2 moved pushed; do mw "$n" "b-$n"; mc "$n"; done
+mw ancestor b-ancestor; mw new b-new
+git -C "$m/wt/pushed" push -q origin b-pushed
+moved_pr=$(mhead moved); echo more >> "$m/wt/moved/moved.txt"; git -C "$m/wt/moved" commit -qam 'after the merge'
+squash_sha=$(mhead squash); ancestor_sha=$(mhead ancestor)
+export FAKE_PRS="[$(mpr 51 b-squash "$squash_sha" MERGED),$(mpr 52 b-squash2 "$(mhead squash2)" MERGED),$(mpr 53 b-moved "$moved_pr" MERGED)]"
+{ printf '{"id":"m-main","path":"%s","isMainWorktree":true}\n' "$m/repo"
+  for n in "$m"/wt/*; do printf '{"id":"m-%s","path":"%s"}\n' "${n##*/}" "$n"; done
+} | jq -sc '{ok:true,result:{worktrees:.}}' > "$m/wts.json"
+echo '{"ok":true,"result":{"terminals":[]}}' > "$m/terms.json"
+same_run() { FAKE_DIR="$m" MERGED_BASE="$tmp/bin/orca-idle953" ORCA_CLI_COMMAND="$tmp/bin/orca-merged" WRAP_UP_STATE_DIR="$m/state" WRAP_UP_STRICT_KEEP=1 WRAP_UP_RECENT_MIN=0 \
+  bash "$here/wrap-up.sh" "$@" --repo "$m/repo" > "$tmp/output" 2> "$tmp/stderr" || true; }
+mlogged() { awk -F '\t' -v p="$m/wt/$1" -v b="b-$1" -v h="$2" '$2 == p && $3 == b && $4 == h { f = 1 } END { exit !f }' "$m/state/worktree-removals.log" 2>/dev/null; }
+: > "$m/rm.log"
+backdate "$m/wt/ancestor"
+same_run --sweep-only --dry-run
+{ [ ! -s "$m/rm.log" ] && [ -d "$m/wt/squash" ] && mbranch b-squash; } || merged_fail 'a sweep only dry run changed something'
+has "Remove finished worktree $m/wt/squash (PR 51 MERGED)" || merged_fail 'the sweep only preview does not name the squash merged worktree'
+echo keep > "$m/wt/squash/note.txt" # holds this one back for the per repo walk below
+same_run --sweep-only --apply
+for n in squash2 ancestor; do { [ ! -e "$m/wt/$n" ] && ! mbranch "b-$n"; } || merged_fail "sweep only: $n or its branch stays"; done
+for n in pushed new moved squash; do { [ -d "$m/wt/$n" ] && mbranch "b-$n"; } || merged_fail "sweep only: $n was removed by the per repo rules"; done
+! grep -Eq '^(Remove worktree|Kept worktree|Delete local|Kept local b-|browsers closed)' "$tmp/output" || merged_fail 'sweep only ran a step of the per repo cleanup'
+mlogged ancestor "$ancestor_sha" || merged_fail 'sweep only: the removal log misses the worktree in origin/main'
+rm "$m/wt/squash/note.txt"
+mw ancestor2 b-ancestor2; ancestor_sha=$(mhead ancestor2)
+same_run --worktrees-only --dry-run
+{ has "Remove worktree $m/wt/squash (PR merged at this commit)" && has "Delete local branch b-squash (merged, with worktree $m/wt/squash)"; } || merged_fail 'the preview does not name the squash merged branch'
+! grep -Fq 'Kept local b-squash ' "$tmp/output" || merged_fail 'the preview also says the squash merged branch stays'
+{ [ -d "$m/wt/squash" ] && mbranch b-squash && ! mlogged squash "$squash_sha"; } || merged_fail 'a dry run of the per repo walk changed something'
+same_run --worktrees-only --apply
+{ [ ! -e "$m/wt/squash" ] && ! mbranch b-squash; } || merged_fail 'the per repo walk left the squash merged worktree or its branch'
+mlogged squash "$squash_sha" || merged_fail 'the per repo walk did not log the squash merged worktree'
+{ [ ! -e "$m/wt/ancestor2" ] && ! mbranch b-ancestor2 && mlogged ancestor2 "$ancestor_sha"; } || merged_fail 'the per repo walk left or did not log the worktree in origin/main'
+{ [ -d "$m/wt/moved" ] && mbranch b-moved; } || merged_fail 'a commit made after the merge was lost'
+mw cut b-cut; mc cut # 1000 rows: the list may be cut short, so an open PR on the branch could be missing from it
+export FAKE_PRS; FAKE_PRS=$(jq -nc --argjson pr "$(mpr 55 b-cut "$(mhead cut)" MERGED)" '[$pr] + [range(999) | {headRefName: "x\(.)", headRefOid: "0", state: "CLOSED"}]')
+same_run --worktrees-only --apply
+mbranch b-cut || merged_fail 'a branch was deleted on a PR list that may be cut short'
+mw late b-late; mc late
+export FAKE_PRS="[$(mpr 54 b-late "$(mhead late)" MERGED)]"
+rm -f "$m/state/worktree-removals.log"; mkdir "$m/state/worktree-removals.log" # a log that cannot be written
+same_run --worktrees-only --apply
+{ [ -d "$m/wt/late" ] && mbranch b-late && has "Kept worktree $m/wt/late (removal log write failed)"; } || merged_fail 'a failed removal log write did not keep the worktree'
+unset FAKE_PRS
+echo 'ok the repo passed to --repo loses merged worktrees with their branch and a log line; --sweep-only skips its per repo rules'
 # #3053: the weekly cleanup runs the same sweep once from the first configured repo, in its own mode. A held lock is a skip
 # and a failure is a failure, and neither stamps the part. Sourced, so no other part of the cleanup runs here.
 wk="$tmp/weekly3053"; mkdir -p "$wk/script" "$wk/bin" "$wk/plain" "$wk/conf/.agents"; : > "$wk/conf/.agents/head-checks.conf"
 cp "$here/weekly-cache-clean.sh" "$wk/script/"; ln -s "$here/lib" "$wk/script/lib"
-printf '#!/usr/bin/env bash\necho "$* strict=$WRAP_UP_STRICT_KEEP" >> "%s/calls"\nexit "${FAKE_SWEEP_RC:-0}"\n' "$wk" > "$wk/script/wrap-up.sh"
+printf '#!/usr/bin/env bash\necho "$*" >> "%s/calls"\nexit "${FAKE_SWEEP_RC:-0}"\n' "$wk" > "$wk/script/wrap-up.sh"
 printf '#!/usr/bin/env bash\n[ -z "${FAKE_REPOS_FAIL:-}" ] || exit 1\necho '\''{"result":{"repos":[{"kind":"git","path":"%s"},{"kind":"git","path":"%s"}]}}'\''\n' "$wk/plain" "$wk/conf" > "$wk/bin/orca"
 chmod +x "$wk/bin/orca"
 weekly_part() { # <mode>: runs only the worktree part
@@ -1216,10 +1268,10 @@ weekly_fail() { echo "FAIL weekly worktree sweep (#3053): $1"; tail -8 "$tmp/out
 stamp="$wk/state/weekly-cache-clean-worktrees.stamp"
 grep -q '^run_part worktrees clean_worktrees' "$here/weekly-cache-clean.sh" || weekly_fail 'the cleanup does not run the part'
 weekly_part --apply
-[ "$(cat "$wk/calls")" = "--worktrees-only --apply --repo $wk/conf strict=1" ] || weekly_fail 'apply did not run the sweep once from the configured repo'
+[ "$(cat "$wk/calls")" = "--sweep-only --apply --repo $wk/conf" ] || weekly_fail 'apply did not run the sweep once from the configured repo'
 { has 'failed=0 skipped=' && [ -f "$stamp" ]; } || weekly_fail 'a finished sweep did not stamp the part'
 weekly_part --dry-run
-[ "$(cat "$wk/calls")" = "--worktrees-only --dry-run --repo $wk/conf strict=1" ] || weekly_fail 'a dry run did not stay a dry run'
+[ "$(cat "$wk/calls")" = "--sweep-only --dry-run --repo $wk/conf" ] || weekly_fail 'a dry run did not stay a dry run'
 [ ! -f "$stamp" ] || weekly_fail 'a dry run stamped the part'
 FAKE_SWEEP_RC=75 weekly_part --apply
 { has 'failed=0 skipped=worktrees skipped' && [ ! -f "$stamp" ]; } || weekly_fail 'a held lock is not a skip'
