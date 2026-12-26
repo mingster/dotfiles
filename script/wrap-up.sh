@@ -744,7 +744,7 @@ scheduled_round() {
       "$round_name" "$$" "$log_file" "$weekly_state" "$weekly_id" </dev/null >/dev/null 2>&1
   elif [ "$round_kind" = daily ]; then # a dry run waits for its listing; out of time is not a failure
     local weekly weekly_rc t=$((round_limit-(SECONDS-started)))
-    weekly=$(run_limited "$((t < 10 ? 10 : t > 120 ? 120 : t))" bash "${WRAP_UP_WEEKLY_CLEAN:-$here/weekly-cache-clean.sh}" "$child_mode" 2>&1); weekly_rc=$?
+    weekly=$(WEEKLY_CLEAN_SWEPT=1 run_limited "$((t < 10 ? 10 : t > 120 ? 120 : t))" bash "${WRAP_UP_WEEKLY_CLEAN:-$here/weekly-cache-clean.sh}" "$child_mode" 2>&1); weekly_rc=$?
     printf '%s\n' "$weekly" >> "$detail_file"
     [ "$weekly_rc" -ne 124 ] || { weekly='weekly-cache-clean: timed out, retried next run'; weekly_rc=0; round_defer weekly-cache-clean 'timed out'; }
     [ "$weekly_rc" -eq 0 ] || fails="${fails:+$fails; }weekly-cache-clean exit $weekly_rc"
@@ -836,7 +836,7 @@ daily_prune_listed() { # <repo path>
 # 2. Every worktree whose Orca dispatches are all released, whose terminals have all ended (the
 #    released workers' panes are closed first), that is clean, and whose commits are all in origin/main.
 #    Its branch goes with it.
-# A worktree is also kept when it is the current one, named lead-* or rm-*, or when removing it fails.
+# A worktree is also kept when it is the current one, or when removing it fails.
 # A branch is kept when any worktree still has it checked out. Never touches main, master, staging,
 # production, the current branch or origin/ refs. Never releases a dispatch. Unsaved changes are kept and listed.
 # Every external call (git fetch and push, orca, the pane close helper) is bounded by
@@ -911,10 +911,6 @@ free_worktree() {
   local wt=$1 label=$2 sha=${3:-} rc
   wt=$(real "$wt")
   if [ "$wt" = "$top" ]; then echo "Kept worktree $wt (current)"; return 1; fi
-  case "${wt##*/}" in
-    lead-*) echo "protected: kept worktree $wt (lead worktree)"; return 1 ;;
-    rm-*) echo "protected: kept worktree $wt (rm-* worktree)"; return 1 ;;
-  esac
   if [ $inventory_ok = 0 ]; then echo "Kept worktree $wt ($label, Orca inventory unavailable)"; return 1; fi
   owner_of "$wt"
   case "$owner_state" in
@@ -2966,13 +2962,15 @@ process_worktree() {
   elif [ -z "$branch" ] && case "${path##*/}" in _*) true ;; *) false ;; esac; then why='script-owned _ worktree'
   elif protected "$branch"; then why=$protected_reason
   elif archive_branch "$branch"; then why='archive branch'
-  elif case "${path##*/}" in lead-*) true ;; *) false ;; esac; then why='lead worktree'
   elif [ "$locked" -eq 1 ]; then why='locked'
   elif worktree_orca_pin_unknown; then why='Orca pin lookup failed'
   elif worktree_pinned_in_orca "$path"; then why='pinned in Orca'
   elif worktree_board_open "$path"; then why='Orca board status is not completed'
   elif ! git -C "$path" status --porcelain --untracked-files=all > "$tmp/status"; then why='unreadable'
   elif active_worktree "$path"; then why='active or unknown Orca terminal'
+  # A coordinator's worktree goes only when it is merged and clean (#3053); the pushed or archived removals below are not for it.
+  elif case "${path##*/}" in lead-*) true ;; *) false ;; esac && { [ -s "$tmp/status" ] || ! commit_merged "$path" "$head"; }; then
+    why='lead worktree with unmerged or unsaved work'
   elif recent_worktree "$path"; then why="changed in the last ${WRAP_UP_RECENT_MIN:-30} minutes"
   elif [ -n "${WRAP_UP_STRICT_KEEP:-}" ] && [ "$pr_ok" -eq 0 ] && ! { [ "${merged_prs_ok:-0}" -eq 1 ] && [ "$open_prs_ok" -eq 1 ] && head_in_merged_pr "$head"; }; then why='PR lookup unavailable'
   elif [ -n "${WRAP_UP_STRICT_KEEP:-}" ] && { { [ -n "$branch" ] && grep -Fxq -- "$branch" "$tmp/open"; } || grep -Fxq -- "$head" "$tmp/open-heads"; }; then why='open PR'
@@ -3342,7 +3340,7 @@ if [ "$host_wide" -eq 1 ] && [ "$browser_sweep" -eq 1 ] && [ -z "${WRAP_UP_PS_CM
   reap_args=(); [ "$apply" -eq 1 ] || reap_args=(--dry-run)
   bash "$here/reap-orphan-tests.sh" ${reap_args[@]+"${reap_args[@]}"} || echo 'Warning: reap-orphan-tests failed.' >&2
 fi
-# Finished worktrees (#2220): merged or closed PR, idle 72 hours, clean, pushed and no live worker. Runs on a fleet host
+# Finished worktrees (#2220, #3053): merged, or settled and pushed; clean and no live worker. Runs on a fleet host
 # too, ahead of its early exit below. Rules: script/sweep-finished-worktrees.sh and docs/agents/fleet-install.md.
 # shellcheck source=sweep-finished-worktrees.sh
 [ "$host_wide" -eq 0 ] || { . "$here/sweep-finished-worktrees.sh"; sweep_finished_worktrees; }

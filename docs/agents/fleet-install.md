@@ -117,7 +117,7 @@ If a daemon ignores that signal, look at it before doing anything stronger.
 ## Weekly cache cleanup
 
 `script/weekly-cache-clean.sh`, called by `wrap-up.sh --daily` (#2215 decision 5A). Each part (npm, playwright, bun,
-caches, yay, xcode, simulators, tmp) acts when its own stamp (`weekly-cache-clean-<part>.stamp` in the agent-team state
+caches, yay, xcode, simulators, tmp, worktrees) acts when its own stamp (`weekly-cache-clean-<part>.stamp` in the agent-team state
 folder) is 7 or more days old, so a missed day runs next time. Free space under `WRAP_UP_LOW_DISK_GB` (default 100)
 makes every part due after 1 day (24 hours) instead of 7, so a low disk is cleaned daily but never on every round (owner decision). The node-modules-store prune runs on every daily round, and once more at the start of it (see "Cleaning up" below). On macOS the caches part
 also removes Library/Caches entries untouched for 30 days, unless a process uses them or they are links.
@@ -132,6 +132,11 @@ stays the round line (with LOW_DISK or the failure reason). A cleanup cut off at
 |------|---------|---------------|
 | npm | `npm cache clean --force`, then `~/.npm/_npx` (entries in use stay) | an npm install runs, or an npm or npx process younger than 10 minutes |
 | Playwright | browser revision folders no main checkout needs | a Playwright command, test worker or cached browser runs |
+
+The worktrees part (#3053) removes merged worktrees of every repo in Orca. It runs `wrap-up.sh --worktrees-only` once, from
+the first repo in `orca repo list` that has `.agents/head-checks.conf`, so the rules are the ones in "Finished worktree
+removal" below. A preview passes `--dry-run`. It is skipped, and retried the next day, while another wrap-up run holds the
+lock. A host with no Orca CLI or no such repo has nothing to do.
 
 An older `npm exec` or `npx` process is a server (an MCP server, for example) and does not block. An `_npx` entry
 stays when a process runs from it, or a running `npm exec` or `npx` asked for one of its packages.
@@ -429,23 +434,35 @@ which worktrees a host removes.
 
 A worktree other than the main checkout is removed only when all of these hold:
 
-- it is settled: its PR is merged or closed, or an ended dispatch (see Ended workers below) names it by path, worktree id
-  or terminal and it has no PR (an open PR keeps it, and so does no PR with no dispatch record, as "no PR");
+- its branch is not `main`, `master`, `staging` or `production` ("protected branch");
+- it is merged or settled. Merged (#3053) means its HEAD is the head commit of a merged PR, or its HEAD is in `origin/main`
+  or `origin/master`. Settled means its PR is merged or closed, or it has no PR and an ended dispatch (see Ended workers
+  below) names it by path, worktree id or terminal. An open PR always keeps it. No PR, no dispatch record and commits
+  outside main keep it too, as "no PR";
 - the PR lookup worked (a failed lookup keeps it);
 - a settled worktree has no idle wait (#2296). Any other worktree waits 72 hours idle: no git change, no file change
-  outside `node_modules`, `.next` and `.git`, no terminal output;
+  outside `node_modules`, `.next` and `.git`, no terminal output. A new worktree with no commit yet is also in
+  `origin/main`, so this wait is what keeps it;
 - `git status --porcelain` is empty, untracked files included;
-- it has no commits that are not on the remote, unless it is a verify, rebuild or publish worktree (by branch or folder name)
+- it has no commits that are not on the remote, unless it is merged (a squash merge that deletes the remote branch leaves the
+  commits on no remote branch, and the merged PR's head commit proves they landed) or it is a verify, rebuild or publish worktree (by branch or folder name)
   whose dispatches all ended more than 72 hours ago, with no open PR and a clean tree. Its local commits are archived first
   (#2590, see the next paragraph);
 - no live worker uses it: no unsettled dispatch for its path or its terminal, no agent in its terminals, no process with its
   current folder or an open file inside it, and no coordinator or own terminal there.
 
+The folder name does not matter: a merged and idle `lead-*`, `rm-*`, `verify-*` or `smoke-*` worktree goes like any other
+(#3053). One exception stays: the reused `lead-train` workspace under `~/orca-rh`.
+
 The sweep is skipped, keeping everything, when the Orca terminal list or the dispatch list could not be read whole.
 
 Idle terminals in the worktree close first (for a settled worktree that includes a shell with recent output; an agent, a coordinator or own terminal, and a terminal of unknown age still keep it). When a close fails the worktree is kept. Just before the delete the sweep checks
-again that the tree is clean and nothing uses it. The branch is never deleted. Removal deletes the `node_modules` link
+again that the tree is clean, HEAD has not moved and nothing uses it. Removal deletes the `node_modules` link
 and never the store entry it points at.
+
+The local branch of a merged worktree is deleted right after the worktree (#3053). It stays when it is protected, is under
+`archive/`, has moved, or is checked out in another worktree. The branch of a worktree that was only settled (a closed PR,
+or an ended dispatch with pushed commits outside main) also stays. The sweep never deletes a branch on origin.
 
 A verifier worktree with local-only commits is archived before its removal (#2590): `git format-patch` writes one patch per
 commit under `<wt-archive>/<repo>_<folder>/patches/`, with `status.txt` and `head.txt` beside them, where `<wt-archive>` is
@@ -453,23 +470,26 @@ commit under `<wt-archive>/<repo>_<folder>/patches/`, with `status.txt` and `hea
 worktree only when they match. Its dispatch end time is `dispatch.completedAt` from `worker-show --full`; a missing time keeps it.
 
 Each removal first appends one line to `worktree-removals.log` in the agent-team state folder, then deletes. A log write
-that fails keeps the worktree. Fields are tab separated: time, path, branch, head sha, PR number, PR state (`none`
-and `ENDED` for a worktree with no PR that an ended dispatch settled).
+that fails keeps the worktree. Fields are tab separated: time, path, branch, head sha, PR number, PR state. With no PR the
+last two are `none` and `ENDED` (an ended dispatch settled it) or `none` and `IN_MAIN` (its HEAD is in main). To bring a
+deleted branch back, run `git branch <branch> <head sha>` in the repo.
 
 ```text
 2026-12-01T03:00:00+0000	<worktrees>/<repo>/<name>	<branch>	<sha>	123	MERGED
 ```
 
-`wrap-up.sh --dry-run` prints `Remove finished worktree <path> (PR <n> <state>[, dispatch settled])`, or `(dispatch settled)` when there is no PR, or `Kept finished worktree <path> (<reason>)`
-for each worktree, then one `finished worktrees:` line with the count per reason. It deletes nothing and writes no log.
+`wrap-up.sh --dry-run` prints `Remove finished worktree <path> (PR <n> <state>[, dispatch settled])`, or `(dispatch settled)` or `(in origin/main)` when there is no PR, or `Kept finished worktree <path> (<reason>)`
+for each worktree, a `Delete local branch <branch> (merged, with worktree <path>)` line when the branch goes too, then one `finished worktrees:` line with the count per reason. It deletes nothing and writes no log.
 
 The sweep runs in every host wide mode: `--scheduled`, `--daily`, a plain run, and `--fleet` (each fleet host on its own
 Orca). `--finish-worker` does its own release and removal, then runs `wrap-up.sh --worktrees-only --apply --repo <repo>`
 for its repo (`--dry-run` under `DRY_RUN=1`). A failure there prints a warning and never fails the finish;
 `WRAP_UP_FINISH_NO_SWEEP=1` skips it.
 
-A merged PR whose remote branch was deleted (common after a squash merge) shows as "commits not on the remote" and is
-kept. Remove it by hand after checking.
+The weekly cache cleanup runs the same sweep once a week (see "Weekly cache cleanup" above), in case a daily round ran out of
+time before it.
+
+A worktree with commits added after its PR merged shows as "commits not on the remote" and is kept. Check it by hand.
 
 ### Unregistered leftovers and Orca trash
 

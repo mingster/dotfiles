@@ -2,7 +2,8 @@
 # Weekly npm, npx, Playwright, IDE, updater, bun and yay cache cleanup (#2215 5A, #2384), and on macOS Xcode DerivedData,
 # CoreSimulator caches and shut down worker simulators (#2385), old /tmp DerivedData copies and agent scratch dirs (#2594,
 # clean_tmp), and old node-modules-store entries (#2386, nm_store_prune
-# in lib/node-modules-store.sh) and on macOS stale Library/Caches entries (#2583 D). wrap-up.sh --daily calls it. Each part
+# in lib/node-modules-store.sh) and on macOS stale Library/Caches entries (#2583 D). It also runs wrap-up.sh's merged worktree
+# sweep once a week (#3053). wrap-up.sh --daily calls it. Each part
 # has its own stamp (weekly-cache-clean-<part>.stamp) and runs when that stamp is 7 or more days old, so a missed day runs
 # next time. Free space under WRAP_UP_LOW_DISK_GB shortens that to 1 day (24 hours). The node-modules-store prune runs every round.
 # The last output line is the summary for the round log.
@@ -470,6 +471,29 @@ clean_library_caches() {
   done
 }
 
+# Merged worktrees of every repo in Orca (#3053). The rules live in one place, wrap-up.sh's finished worktree sweep, which covers
+# the whole host from any one repo, so it runs from the first repo the daily round cleans, with that round's strict keeps.
+# WEEKLY_CLEAN_SWEPT: the caller's own round has just listed the same sweep.
+clean_worktrees() {
+  local repos path repo='' rc=0 mode=--apply
+  [ "$dry" = 0 ] || mode=--dry-run
+  [ -z "${WEEKLY_CLEAN_SWEPT:-}" ] || { echo 'worktrees: swept by this round already'; return 0; }
+  [ -n "$orca_cli" ] || { echo 'worktrees: no Orca on this host'; return 0; }
+  repos=$("$orca_cli" repo list --json 2>/dev/null | jq -r '.result.repos[] | select(.kind == "git") | .path' 2>/dev/null) \
+    || { skip worktrees 'cannot read orca repo list'; return 0; }
+  while IFS= read -r path; do
+    if [ -n "$path" ] && [ -f "$path/.agents/head-checks.conf" ]; then repo=$path; break; fi
+  done <<< "$repos"
+  [ -n "$repo" ] || { echo 'worktrees: no configured repo on this host'; return 0; }
+  WRAP_UP_STRICT_KEEP=1 WRAP_UP_RECENT_MIN=180 WRAP_UP_TOTAL_TIMEOUT=600 WRAP_UP_PANE_TIMEOUT=60 \
+    bash "$here/wrap-up.sh" --worktrees-only "$mode" --repo "$repo" || rc=$?
+  case "$rc" in
+    0) ;;
+    75) skip worktrees 'another wrap-up run holds the lock' ;;
+    *) echo "worktrees: wrap-up.sh exit $rc"; failed=1 ;;
+  esac
+}
+
 clean_node_modules_store() {
   local rc=0 mode=--apply
   [ "$dry" = 0 ] || mode=--dry-run
@@ -516,6 +540,7 @@ run_part yay clean_yay
 run_part xcode clean_xcode
 run_part simulators clean_simulators
 run_part tmp clean_tmp
+run_part worktrees clean_worktrees # before the store prune: a removed worktree frees store entries
 run_part node-modules-store clean_node_modules_store always
 
 if [ "$dry" = 1 ]; then

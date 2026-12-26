@@ -1,0 +1,1 @@
+wrap-up: the daily and weekly cleanup now remove every merged and idle worktree with its local branch, including squash merged ones, ones already in `origin/main` with no PR, and `lead-*` or `rm-*` folders. `main`, `master`, `staging`, `production`, and any worktree with a live worker, unsaved files, unmerged commits or an open PR stay (#3053).

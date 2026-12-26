@@ -59,8 +59,8 @@ clean_run() { run bash "$cleanup" --branch merged-head --head-sha "$headsha" "$@
 G checkout -q -b merged-head origin/main; echo h > h.txt; G add h.txt; G commit -qm head; G push -q origin merged-head
 G checkout -q main; land merged-head; headsha=$(G rev-parse merged-head)
 
-# T4: a branch name carrying a date number never selects another worktree.
-wt rm-x-1027 rm-x-1027; dispatch rm-x-1027 released
+# T4: a branch name carrying a date number never selects another worktree. It has a live terminal, since an idle one goes (#3053).
+wt rm-x-1027 rm-x-1027; dispatch rm-x-1027 released; mf_orca_add_terminal term-x-1027 "$(path rm-x-1027)"
 G branch -q merge-process-1027 main; G push -q origin merge-process-1027
 run bash "$cleanup" --branch merge-process-1027 --head-sha "$(G rev-parse main)"
 rc_is 0 && kept rm-x-1027 rm-x-1027 && has_remote rm-x-1027 && ok || bad "T4 rm worktree and branch kept"
@@ -125,12 +125,11 @@ echo a2 > a2.txt; G add a2.txt; G commit -qm a2; G push -q origin ahead; G reset
 run bash "$cleanup" --branch ahead --head-sha "$aheadsha"
 has_remote ahead && says 'Kept remote ahead' && ok || bad "remote head with a later commit kept"
 
-# T29 and T23: an idle rm-* or lead-* worktree with a released dispatch and all commits in main is kept.
+# T29 and T23: an idle rm-* or lead-* worktree with a released dispatch and all commits in main goes (#3053).
 wt rm-keep rm-keep; dispatch rm-keep released
 wt lead-keep lead-keep; dispatch lead-keep released
 clean_run
-kept rm-keep rm-keep && kept lead-keep lead-keep && ok || bad "T29/T23 rm-* and lead-* kept"
-says 'protected: kept worktree .*lead-keep' && ok || bad "T23 lead-* protected message"
+gone rm-keep rm-keep && gone lead-keep lead-keep && ok || bad "T29/T23 merged rm-* and lead-* removed"
 
 # Unsaved changes in a released, merged worktree: kept and listed (open question 3).
 wt wip wip; dispatch wip released; echo wip > "$MF_DIR/wt/wip/w.txt"
