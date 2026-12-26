@@ -6527,8 +6527,9 @@ def issue_scan_size(issue):
 
 
 def issue_scan_sort_key(issue):
-    return (issue_scan_priority(issue), issue_scan_size(issue),
-            issue.get('createdAt') or '', int(issue.get('number') or 0))
+    """Priority, then the older issue, then the lower number, then size (owner 2026-12-26, #3047)."""
+    return (issue_scan_priority(issue), issue.get('createdAt') or '', int(issue.get('number') or 0),
+            issue_scan_size(issue))
 
 
 def _queue_group_matches(entry, repo, title):
@@ -6575,13 +6576,13 @@ def issue_queue_group(repo, issue, config=None):
     return len(groups)
 
 
-# Dispatch order of the platforms in a project repo (owner 2026-12-24, #2915). An issue that names none is Web.
+# Dispatch order of the platforms in a project repo (owner 2026-12-26, #3047). An issue that names none is Web.
 ISSUE_PLATFORMS = tuple(re.compile(r'(?<![a-z0-9])(?:%s)(?![a-z0-9])' % words, re.IGNORECASE)
-                        for words in (r'web\d*', r'ios|iphone|ipad(?:os)?', r'android'))
+                        for words in (r'web\d*', r'liff', r'ios|iphone|ipad(?:os)?', r'android'))
 
 
 def issue_platform_rank(repo, issue):
-    """Web 0, iOS 1, Android 2. Always 0 in dotfiles, which ships no app.
+    """Web 0, LIFF 1, iOS 2, Android 3. Always 0 in dotfiles, which ships no app.
 
     The labels decide, then the title before its first colon (`feat(ios): ...`), then the whole title. The first of
     them that names a platform wins, so `fix(android): match iOS` is Android. One that names several takes the earliest."""
@@ -6608,7 +6609,7 @@ def issue_scan_queue_key(repo, issue, config=None, repos=()):
     repo order, P label, platform, then the rest of the sort key.
 
     Owner rules 2026-11-20 (dotfiles first), 2026-11-25 (P0 and bug first, #1791), 2026-12-13 (work_order.queue_groups,
-    #2500) and 2026-12-24 (``repos`` order, then Web, iOS, Android, #2915)."""
+    #2500), 2026-12-24 (``repos`` order, #2915) and 2026-12-26 (Web, LIFF, iOS, Android, then oldest first, #3047)."""
     group = issue_queue_group(repo, issue, config)
     # A red main fix and a red gate fix go before everything else, in any repo (#1677, #1746).
     main_red_first = 0 if str(issue.get('title') or '').startswith((MAIN_RED_TITLE_PREFIX, RED_GATE_TITLE_PREFIX)) else 1

@@ -45,7 +45,7 @@ class SortOrder(unittest.TestCase):
     def numbers(self, rows):
         return [r['number'] for r in sorted(fw.issue_scan_sorted_eligible(rows), key=fw.issue_scan_sort_key)]
 
-    def test_priority_then_size_then_created_then_number(self):
+    def test_priority_then_created_then_number_before_size(self):
         rows = [
             row(1, ('ready-for-agent', 'P3')),
             row(2, ('ready-for-agent', 'P2', 'size:L')),
@@ -56,7 +56,20 @@ class SortOrder(unittest.TestCase):
             row(7, ('ready-for-agent',), created='2026-01-01T00:00:00Z'),
             row(8, ('ready-for-agent', 'P2'), created='2025-12-31T00:00:00Z'),
         ]
-        self.assertEqual(self.numbers(rows), [6, 5, 4, 8, 3, 7, 2, 1])
+        self.assertEqual(self.numbers(rows), [6, 5, 8, 2, 3, 4, 7, 1])
+
+    def test_older_issue_goes_before_a_newer_small_one(self):
+        # Owner 2026-12-26 (#3047).
+        for size in ((), ('size:M',), ('size:L',)):
+            with self.subTest(size=size):
+                rows = [row(1, ('ready-for-agent', 'P2', 'size:S'), created='2026-01-02T00:00:00Z'),
+                        row(2, ('ready-for-agent', 'P2') + size, created='2026-01-01T00:00:00Z')]
+                self.assertEqual(self.numbers(rows), [2, 1])
+
+    def test_missing_created_at_does_not_raise(self):
+        no_key, null = row(4), row(3, created=None)
+        del no_key['createdAt']
+        self.assertEqual(self.numbers([row(1), no_key, null]), [3, 4, 1])
 
     def test_number_breaks_a_full_tie(self):
         rows = [row(9), row(3), row(5)]

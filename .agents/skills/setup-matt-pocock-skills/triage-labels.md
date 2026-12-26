@@ -70,7 +70,7 @@ A hold label keeps fleet-watch from starting the issue and never sits with `read
 
 ## Start order
 
-fleet-watch starts eligible issues by priority (`P0` first, no P label counts as `P2`), then size (`size:S`, no size label, `size:L`), then oldest first, then lowest number.
+fleet-watch starts eligible issues by priority (`P0` first, no P label counts as `P2`), then platform in a project repo (Web, LIFF, iOS, Android), then oldest first, then lowest number, then size (`size:S`, no size label, `size:L`).
 
 ## Migration
 
