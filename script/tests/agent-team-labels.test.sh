@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# agent-team.sh --labels seeds the 20 label set from issue-labels-migrate.py plus the board
+# agent-team.sh --labels seeds the 22 label set from issue-labels-migrate.py plus the board
 # status labels, not the retired Matt Pocock role names (needs-info, ready-for-human, wontfix).
 # shellcheck source=script/tests/lib/asdf-pin.sh
 . "$(cd "$(dirname "$0")" && pwd)/lib/asdf-pin.sh"
@@ -15,7 +15,7 @@ git -C "$TMP/proj" remote add origin "https://github.com/example-org/labels.git"
 out="$("$ROOT/script/agent-team.sh" project "$TMP/proj" --dry-run --labels 2>&1)"
 pass=0 fail=0
 for name in needs-triage ready-for-agent needs-redesign needs-elon P0 P1 P2 P3 size:S size:L \
-  role:pm role:qa role:ops role:secops role:growth role:support blocked owner deferred tracking \
+  role:pm role:qa role:ops role:secops role:growth role:ux role:support role:muggle blocked owner deferred tracking \
   "status:接下來" "status:進行中" "status:等你決定" "status:ideas"; do
   if grep -q "^would create label $name (" <<<"$out"; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL missing $name"; fi
 done

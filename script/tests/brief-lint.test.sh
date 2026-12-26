@@ -1598,7 +1598,7 @@ for line in 'UX reviewed:' 'UX reviewed: TBD' 'UX reviewed: pending' 'UX reviewe
   g_run --issue-body --labels 'role:ux,ready-for-agent'
   if [ "$ec" -eq 1 ] && [ "$out" = "$sales_msg" ]; then ok; else bad "2794: '$line' is rejected for role:ux (ec=$ec, out=$out)"; fi
 done
-for l in 'needs-triage,role:dev' 'needs-triage,role:ux' 'ready-for-agent,role:ops' ready-for-agent ''; do
+for l in 'needs-triage,role:dev' 'needs-triage,role:ux' 'ready-for-agent,role:ops' 'ready-for-agent,role:muggle' ready-for-agent ''; do
   g_run --issue-body --labels "$l"
   if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "2714: labels '$l' are not checked (ec=$ec, out=$out)"; fi
 done

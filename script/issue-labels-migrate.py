@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Move one repo to the 20 label issue set (dotfiles#1216).
+"""Move one repo to the 22 label issue set (dotfiles#1216).
 
 usage: issue-labels-migrate.py OWNER/REPO [--apply] [--delete-old]
 
@@ -29,13 +29,15 @@ NEW_LABELS = {
     'role:ops': ('Routes to release-manager', '1d76db'),
     'role:secops': ('Routes to secops-finops', '1d76db'),
     'role:growth': ('Routes to sales-marketing', '1d76db'),
+    'role:ux': ('Routes to ux-uat', '1d76db'),
     'role:support': ('Routes to support-csm', '1d76db'),
+    'role:muggle': ('Routes to code-blind muggle (coordinator scratch-folder dispatch)', '1d76db'),
     'blocked': ('Waiting on an external dependency or reporter detail', 'e99695'),
     'owner': ('Waiting on the owner', 'e99695'),
     'deferred': ('Parked until a later milestone', 'cccccc'),
     'tracking': ('Umbrella issue; never dispatched to one builder', 'cccccc'),
 }
-# Board status labels (docs/agents/labels.md, Status). Created with the 20 set, never assigned here.
+# Board status labels (docs/agents/labels.md, Status). Created with the 22 set, never assigned here.
 STATUS_LABELS = {
     'status:接下來': ('Ready and queued: the next batch to dispatch', '0e8a16'),
     'status:進行中': ('A worker is building it now', '1d76db'),

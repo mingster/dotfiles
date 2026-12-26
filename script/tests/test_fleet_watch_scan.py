@@ -1400,5 +1400,126 @@ class UxUatRoute2794(unittest.TestCase):
         self.assertEqual([cmd[cmd.index('--title') + 1] for cmd in starts], ['#42|ux-uat'], log)
 
 
+class MuggleHandDispatch3045(unittest.TestCase):
+    """#3045: a ready role:muggle issue is started only by the coordinator, never by the scan and never as a builder."""
+    BRIEF = ('Refs #43\nGrill approved: owner 2026-12-26\n## Allowed files\n- src/foo.sh\n## Acceptance\n- it works.\n'
+             '## Out of scope\n- none.\n## Verify\n- `bash script/checks-local.sh`\n')
+    WALK = ['ready-for-agent', 'role:muggle', 'size:S', 'P1']
+
+    def setUp(self):
+        fleet_env.guard_gh_writes(self)
+
+    def scan(self, rows, state=None, now=NOW, repo=REPO, workers=()):
+        state = {} if state is None else state
+        state['issue_scan_backlog_sweep_at'] = now
+        starts, picked, acts = [], [], []
+        config = {
+            'issue_scan': {'enabled': True, 'repos': [repo], 'run': 'run_x', 'from_terminal': 'term_coord',
+                           'host': 'local', 'agent': 'claude', 'model': 'opus', 'repo_roots': {repo: '/tmp/app'}},
+            'host_caps': {'local': 4},
+        }
+        notices, log = fw.issue_scan_pass(
+            config, state, now, list(workers), list_issues=lambda _r: rows, pr_fetch=lambda _r: [],
+            gate_check=lambda _c: True, admit_fn=lambda _h, _c, _w: {'admitted': True, 'occupied': 0},
+            start_worker=lambda cmd: starts.append(cmd) or 0, repo_id_lookup=lambda _h, _r: 'id-local',
+            act=lambda cmd: acts.append(cmd) or 0, issue_state=lambda _r, _n: 'OPEN',
+            pick_fn=lambda role, **_kw: picked.append(role))
+        return state, [n for n in notices if n.startswith('hand dispatch ')], log, starts, picked, acts
+
+    def test_route_is_never_a_builder(self):
+        for extra in ([], ['size:S'], ['size:L'], ['role:dev'], ['role:ux', 'size:S']):
+            with self.subTest(extra=extra):
+                row = issue(1, ['ready-for-agent', 'role:muggle'] + extra, self.BRIEF)
+                self.assertFalse(fw.is_builder_scan_role(fw.issue_scan_route(row)[0]))
+                self.assertFalse(fw.issue_scan_bounded(row))
+                self.assertFalse(fw.issue_scan_eligible(row))
+
+    def test_scan_leaves_the_walk_and_starts_the_rest(self):
+        # The walk has no brief-lint sections on purpose: it must get no lint comment and no relabel either.
+        rows = [issue(42, self.WALK, 'Walk the checkout.'), issue(43, ['ready-for-agent'], self.BRIEF)]
+        state, told, log, starts, picked, acts = self.scan(rows)
+        self.assertEqual([cmd[cmd.index('--title') + 1].split('|')[0] for cmd in starts], ['#43'], log)
+        self.assertEqual(picked, [])
+        self.assertEqual([cmd for cmd in acts if '42' in cmd], [])
+        self.assertEqual(state['issue_scan_skips'][REPO]['42']['reason'], 'muggle_hand_dispatch')
+        self.assertEqual(told, [fw.hand_dispatch_line(REPO, 42)])
+        self.assertNotIsInstance(told[0], fw.Urgent)
+
+    def test_notice_repeats_only_after_six_hours(self):
+        rows = [issue(42, self.WALK, self.BRIEF)]
+        state = self.scan(rows)[0]
+        self.assertEqual(self.scan(rows, state, NOW + 300)[1], [])
+        self.assertEqual(len(self.scan(rows, state, NOW + 6 * 3600)[1]), 1)
+
+    def test_no_notice_while_blocked_or_walked(self):
+        for row, workers in (
+            (issue(42, self.WALK, self.BRIEF, blocked=True), ()),
+            (issue(42, self.WALK, self.BRIEF + '\nBlocked by #9\n'), ()),
+            (issue(42, self.WALK, self.BRIEF), [{'dispatchId': 'ctx_m', '_task_title': '#42|muggle', 'state': 'running',
+                                                'dispatchStatus': 'dispatched', 'terminalState': 'active'}]),
+        ):
+            with self.subTest(row=row['body'][-20:], workers=len(workers)):
+                state, told, log, starts, _picked, _acts = self.scan([row], workers=workers)
+                self.assertEqual((told, starts), ([], []), log)
+                self.assertEqual(state['issue_scan_skips'][REPO]['42']['reason'], 'muggle_hand_dispatch')
+
+    def test_a_held_walk_records_nothing(self):
+        state, told, _log, starts, _picked, _acts = self.scan([issue(42, self.WALK + ['owner'], self.BRIEF)])
+        self.assertEqual((told, starts, state.get('issue_scan_skips', {})), ([], [], {}))
+
+    def test_a_dotfiles_walk_does_not_hold_other_repos(self):
+        repo = 'owner/dotfiles'
+        self.assertTrue(fw._is_dotfiles_repo(repo))
+        self.assertEqual(self.scan([issue(42, self.WALK, self.BRIEF)], repo=repo)[0]['dotfiles_deferred'], {'42': NOW})
+
+    def test_supply_and_next_issue_leave_it_out(self):
+        rows = [issue(42, self.WALK, self.BRIEF), issue(43, ['ready-for-agent'], self.BRIEF)]
+        self.assertEqual(fw.ready_supply([(REPO, r) for r in rows], lambda *_a: False), 1)
+        self.assertEqual(fw.next_ready_issue([REPO], lambda _r: rows)[1]['number'], 43)
+
+
+class ElonTickHandDispatch3045(unittest.TestCase):
+    """#3045: elon-tick names a ready role:muggle issue as the coordinator's own start, not as unhandled builder work."""
+
+    def setUp(self):
+        tick_spec = importlib.util.spec_from_file_location('elon_tick_3045', Path(__file__).parent.parent / 'elon-tick.py')
+        self.tick = importlib.util.module_from_spec(tick_spec)
+        tick_spec.loader.exec_module(self.tick)
+
+    def snap(self, rows, title=None):
+        workers = [] if title is None else [{'dispatchId': 'ctx_m', 'taskId': 't1', 'state': 'running',
+                                             'liveness': 'live', 'workspace': 'x::/w'}]
+        return {'now': NOW, 'config': {}, 'state': {}, 'fleet_watch': None, 'workers': workers,
+                'tasks': {'t1': {'title': title, 'spec': ''}} if title else {},
+                'repos': {REPO: {'issues': rows, 'prs': []}}}
+
+    def test_names_the_hand_dispatch_and_not_a_builder_start(self):
+        snap = self.snap([issue(42, ['ready-for-agent', 'role:muggle'], '## Acceptance\n- x')])
+        self.assertEqual(self.tick.check_hand_dispatch(snap), ['[W4] ' + fw.hand_dispatch_line(REPO, 42)])
+        self.assertIn(self.tick.check_hand_dispatch, self.tick.CHECKS)
+        self.assertEqual(self.tick.ready_queue(snap), [])
+        supply = '\n'.join(self.tick.check_supply(snap))
+        self.assertIn('no ready-for-agent issue', supply)
+        self.assertNotIn('#42', supply)
+
+    def test_quiet_when_held_blocked_or_plain(self):
+        snap = self.snap([
+            issue(9, []), issue(41, ['ready-for-agent']), issue(42, ['ready-for-agent', 'role:muggle', 'owner']),
+            issue(43, ['ready-for-agent', 'role:muggle'], blocked=True),
+            issue(44, ['ready-for-agent', 'role:muggle'], 'Blocked by: #9'),
+        ])
+        self.assertEqual(self.tick.check_hand_dispatch(snap), [])
+
+    def test_a_live_muggle_is_quiet_and_no_m8_mistake(self):
+        snap = self.snap([issue(42, ['ready-for-agent', 'role:muggle'])], title='#42|muggle')
+        self.assertTrue(self.tick.live_numbers(snap))
+        self.assertEqual(self.tick.check_hand_dispatch(snap), [])
+        self.assertEqual(self.tick.check_m8(snap), [])
+
+    def test_unreadable_workers_are_not_checked(self):
+        snap = dict(self.snap([]), workers=self.tick.Unreadable('down'))
+        self.assertIn('NOT CHECKED', self.tick.check_hand_dispatch(snap)[0])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -6388,9 +6388,30 @@ def _issue_label_names(issue):
     return {entry.get('name') for entry in (issue.get('labels') or []) if isinstance(entry, dict)}
 
 
+# A muggle walks code-blind in a scratch folder with a hand-written brief, so only the coordinator starts it (#3045).
+MANUAL_DISPATCH_ROLE_LABELS = frozenset(('role:muggle',))
+MANUAL_DISPATCH_SKIP = 'muggle_hand_dispatch'
+MANUAL_DISPATCH_REPEAT_SECONDS = 6 * 60 * 60
+
+
+def issue_needs_hand_dispatch(issue):
+    """True for a ready, unheld, unclaimed issue that the scan must leave to the coordinator (#3045)."""
+    labels = _issue_label_names(issue)
+    return ('ready-for-agent' in labels and bool(labels & MANUAL_DISPATCH_ROLE_LABELS)
+            and not labels & ISSUE_HOLD_LABELS and ISSUE_CLAIM_LABEL not in labels)
+
+
+def hand_dispatch_line(repo, number):
+    """The digest line. elon-tick prints the same one."""
+    return ('hand dispatch %s#%d (role:muggle): start the muggle yourself in its scratch folder, then remove ready-for-agent '
+            '(elon-dispatch.md, Walk and Audit dispatch)' % (repo, number))
+
+
 def issue_scan_eligible(issue):
     labels = _issue_label_names(issue)
     if 'ready-for-agent' not in labels or labels & ISSUE_HOLD_LABELS or ISSUE_CLAIM_LABEL in labels:
+        return False
+    if labels & MANUAL_DISPATCH_ROLE_LABELS:
         return False
     if issue_scan_blocked(issue):
         return False
@@ -6695,6 +6716,8 @@ def issue_scan_bounded(issue):
 def issue_scan_route(issue):
     """(title_role, pick_role, tier) for an issue, or None for the default fullstack-dev route."""
     labels = _issue_label_names(issue)
+    if labels & MANUAL_DISPATCH_ROLE_LABELS:  # before role:dev and the sizes: never a builder (#3045)
+        return 'muggle', 'muggle', None
     large = 'size:L' in labels
     # role:dev is a build, whatever role:secops sits beside it: secops-finops never builds (#2359).
     for label, title_role, pick in () if 'role:dev' in labels else ISSUE_ROLE_ROUTES:
@@ -8650,7 +8673,7 @@ def ready_supply(rows, blocked):
     """How many (repo, issue) rows are unblocked ready-for-agent work nobody has claimed (#2920).
 
     blocked(repo, issue) answers for the blockers the body names; GitHub's own blocked-by link is read here."""
-    off = ISSUE_HOLD_LABELS | {'ready-for-human', ISSUE_CLAIM_LABEL}
+    off = ISSUE_HOLD_LABELS | MANUAL_DISPATCH_ROLE_LABELS | {'ready-for-human', ISSUE_CLAIM_LABEL}
     count = 0
     for repo, issue in rows:
         labels = _issue_label_names(issue)
@@ -14048,6 +14071,24 @@ def _issue_scan_pass(
             reason = 'brief_lint: missing Acceptance'
         note_issue_skip(state, now, repo, row['number'], reason)
 
+    def leave_to_coordinator(repo, row):
+        # Before the body lint, so a walk issue gets no lint comment and no relabel (#3045).
+        number = row['number']
+        log_bits.append('issue_hand_dispatch=%d' % number)
+        note_issue_skip(state, now, repo, number, MANUAL_DISPATCH_SKIP)
+        if _is_dotfiles_repo(repo):
+            # worker-startup reads this, so the walk does not hold back other repos' starts.
+            state.setdefault('dotfiles_deferred', {})[str(number)] = now
+        if (issue_live_ref(workers, row) is not None or issue_scan_blocked(row)
+                or any(issue_open_blockers(row, repo, issue_state, blocker_states))):
+            return
+        told = state.setdefault('issue_hand_dispatch_told', {}).setdefault(repo, {})
+        for key in [k for k, at in told.items() if now - float(at) >= MANUAL_DISPATCH_REPEAT_SECONDS]:
+            told.pop(key)
+        if str(number) not in told:
+            told[str(number)] = now
+            notices.append(Relisted(hand_dispatch_line(repo, number), 'hand_dispatch|%s#%d' % (repo, number)))
+
     started_at = state.setdefault('issue_scan_started_at', {})
 
     def started_is_stale(repo, number):
@@ -14088,6 +14129,10 @@ def _issue_scan_pass(
                 ready_queue_count -= 1
                 log_bits.append('issue_claimed=%d' % row['number'])
                 note_issue_skip(state, now, repo, row['number'], 'claimed_label')
+                continue
+            if issue_needs_hand_dispatch(row):
+                ready_queue_count -= 1
+                leave_to_coordinator(repo, row)
                 continue
             if 'ready-for-agent' in labels and not labels & ISSUE_HOLD_LABELS:
                 # One body lint per issue per pass, before eligibility: a bad body never starts uncommented (#2310).
