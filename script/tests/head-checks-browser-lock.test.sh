@@ -28,7 +28,10 @@ class Browser(unittest.TestCase):
         self.git('init', '-q'); self.commit('true')
         self.base = self.git('rev-parse', 'HEAD')
         self.commit(self.step)
-        self.env = dict(os.environ, HOME=str(self.home), HEAD_CHECKS_SLOTS='2', HEAD_CHECKS_WAIT_SECONDS='0', HEAD_CHECKS_BROWSER_PORT=str(self.port))
+        # An idle host for heavy-gate, as in head-checks.test.sh: real load on a busy machine would hold every step back.
+        reader = self.root/'reader'
+        reader.write_text('#!/usr/bin/env bash\ncase "$1" in hardware) echo "12 8 1000000000";; model) echo fixture;; *) echo "0 90";; esac\n'); reader.chmod(0o755)
+        self.env = dict(os.environ, HOME=str(self.home), HEAVY_GATE_READER=str(reader), HEAVY_GATE_POLL_SECONDS='0.02', HEAD_CHECKS_SLOTS='2', HEAD_CHECKS_WAIT_SECONDS='0', HEAD_CHECKS_BROWSER_PORT=str(self.port))
     def git(self, *args):
         return subprocess.check_output(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args], cwd=self.repo, text=True, stderr=subprocess.DEVNULL).strip()
     def commit(self, line):
@@ -123,6 +126,30 @@ class Browser(unittest.TestCase):
         self.commit('true # other'); self.hold(os.getpid())
         proc = self.start('0'); out, _ = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 0, out)
+    def test_an_unmatched_when_filter_takes_no_port_lock(self):
+        # Every commit() changes only .agents/head-checks.conf.
+        self.hold(os.getpid())
+        for marker in ('# when: web/*', '# self-port # when: web/*', '# when: web/* # self-port'):
+            with self.subTest(marker):
+                self.commit('echo run >> %s # playwright %s' % (self.started, marker))
+                proc = self.start('0'); out, _ = proc.communicate(timeout=60)
+                self.assertEqual(proc.returncode, 0, out); self.assertEqual(self.runs(), 0)
+                self.assertIn('Skipped: no matching files changed\nResult: exit 0\nDuration: 0s\n', out)
+                self.assertNotIn('Browser port wait', out)
+                self.assertEqual((self.lock/'pid').read_text(), '%d\n' % os.getpid())
+    def test_a_matched_when_filter_still_waits_for_the_port(self):
+        self.commit('echo run >> %s # playwright # when: .agents/*' % self.started); self.hold(os.getpid())
+        proc = self.start('0'); out, _ = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 1, out); self.assertIn('holds browser port %d' % self.port, out)
+        self.assertEqual(self.runs(), 0)
+    def test_a_matched_when_filter_keeps_self_port(self):
+        self.hold(os.getpid())
+        for marker in ('# self-port # when: .agents/*', '# when: .agents/* # self-port'):
+            with self.subTest(marker):
+                self.started.unlink(missing_ok=True)
+                self.commit('echo run >> %s # playwright %s' % (self.started, marker))
+                proc = self.start('0'); out, _ = proc.communicate(timeout=60)
+                self.assertEqual(proc.returncode, 0, out); self.assertEqual(self.runs(), 1)
 if __name__ == '__main__':
     unittest.main(argv=['x'], verbosity=1)
 PY

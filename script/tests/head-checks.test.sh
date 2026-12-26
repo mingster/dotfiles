@@ -98,6 +98,28 @@ else: sys.exit(1)
         "printf 'tsc --noEmit\\n'; test -d \"$HOME/.cache/heavy-gate/slot-1\"",0)
     run('build step claims weight 2 gate slots',
         "printf 'run build\\n'; test -d \"$HOME/.cache/heavy-gate/slot-1\" -a -d \"$HOME/.cache/heavy-gate/slot-2\"",0)
+    # #3024: a "# when:" filter that matches no changed file skips the line before the heavy-gate slot. Every run() changes code.txt and the checks file.
+    def expect(name,good,detail=''):
+        global passed,failed
+        if good: passed+=1; print('ok  ',name)
+        else: failed+=1; print('FAIL',name,detail)
+    gate_dir=root/'home/.cache/heavy-gate'
+    for label,step in (('typecheck','tsc --noEmit'),('build','run build')):
+        shutil.rmtree(gate_dir,ignore_errors=True)
+        run('unmatched '+label+' filter skips','exit 9; '+step+' # when: web/*, package.json\n'+line('after'),0)
+        text=comments.read_text()
+        expect('unmatched '+label+' logs the skip in 0s','Command: exit 9; '+step+' # when: web/*,package.json\nSkipped: no matching files changed\nResult: exit 0\nDuration: 0s\n' in text,text)
+        expect('unmatched '+label+' takes no heavy-gate slot and the next line runs',not gate_dir.exists() and order.exists() and order.read_text()=='after\n')
+    run('matched typecheck filter keeps weight 1',"printf 'tsc --noEmit\\n'; test -d \"$HOME/.cache/heavy-gate/slot-1\" # when: web/*,code.*",0)
+    run('matched build filter keeps weight 2',"printf 'run build\\n'; test -d \"$HOME/.cache/heavy-gate/slot-1\" -a -d \"$HOME/.cache/heavy-gate/slot-2\" # when: *.txt",0)
+    expect('a matched filter runs the step','Skipped:' not in comments.read_text(),comments.read_text())
+    run('a matched filter still fails on a red step','exit 9 # when: code.txt',1)
+    shutil.rmtree(gate_dir,ignore_errors=True)
+    run('a glob naming a heavy tool passes','true # when: code.txt,playwright/*',0)
+    expect('a glob naming a heavy tool takes no slot',not gate_dir.exists())
+    for bad in ('# when:','#when:   ','# when: # db','# when: web/*,','# when: ,web/*','# when: web/*,,app/*','# when: web/* app/*','# when: "web/*"','# when: /web/*','# when: ./web/*','# when: web/','# when: web/{a,b}','# when: web/[id]','# when: !web/*','# when : web/*','# when: web/* # self-prot','# when: web/* # when: code.txt'):
+        result,_=run('malformed filter is refused: '+bad,line('before')+'\ntrue '+bad,1)
+        expect('malformed filter is named and no check runs: '+bad,'malformed "# when:" filter' in result.stdout and 'malformed "# when:" filter' in comments.read_text() and not order.exists(),result.stdout)
     # #1081: tsc step waits when two other heavy jobs hold the host slots.
     tsc_hold_a=subprocess.Popen(['bash',str(pathlib.Path(runner).with_name('heavy-gate.sh')),'--weight','1','--','sleep','30'],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
     tsc_hold_b=subprocess.Popen(['bash',str(pathlib.Path(runner).with_name('heavy-gate.sh')),'--weight','1','--','sleep','30'],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)

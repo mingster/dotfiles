@@ -278,5 +278,44 @@ if [ "$rc" -ne 0 ] && grep -q '^Failing tests:' "$tmp/out" && grep -q 'clerk que
 if grep -qx -- '--sub' "$tmp/remote.log.argv" && grep -qx 'web' "$tmp/remote.log.argv"; then check "the db step passes the app dir from the checks file" ok; else check "the db step passes the app dir from the checks file" bad; fi
 if grep -q 'git rev-parse --show-toplevel' "$tmp/remote.log.argv"; then check "the remote command runs from the checkout root, not the app dir" ok; else check "the remote command runs from the checkout root, not the app dir" bad; fi
 
+# A "# when:" filter that matches no changed file skips the step before the preflight, the probe, the checkout lock and the host (#3024).
+# The base commit holds code.txt, so only the checks file and bin/ count as changed here.
+db_host=(LEAD_MERGE_REMOTE_HOST=db-host-849 LEAD_MERGE_REMOTE_REPO_DIR=/srv/repo LEAD_MERGE_REMOTE_DIR=/srv/checks)
+db_checkout_lock="$HOME/orca/workspaces/repo/_db-db_host_849__srv_checks.lock"
+commit_conf() {
+  printf '# db-preflight: touch %s\n%s\n' "$tmp/preflight-ran" "$1" > "$repo/.agents/head-checks.conf"
+  git -C "$repo" add -A >/dev/null
+  git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -qm "$1"
+  rm -f "$tmp/preflight-ran"
+}
+mkdir -p "$db_checkout_lock"
+printf '%s\n' "$$" > "$db_checkout_lock/pid"
+for step in 'bash bin/head-checks-db.sh # db # when: web/*' 'bash bin/head-checks-db.sh # when: web/* # db' 'createdb fixture_849 # when: web/*'; do
+  commit_conf "$step"
+  run_hc "${db_host[@]}"; rc=$?
+  if [ "$rc" -eq 0 ] && [ ! -f "$tmp/remote.log" ] && [ ! -f "$tmp/preflight-ran" ] && grep -q '^Skipped: no matching files changed$' "$tmp/out"; then
+    check "an unmatched filter takes no preflight, lock or database host: $step" ok
+  else
+    check "an unmatched filter takes no preflight, lock or database host: $step" bad
+  fi
+done
+commit_conf 'bash bin/head-checks-db.sh # db # when: bin/*'
+run_hc "${db_host[@]}"; rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'another run holds the database host checkout' "$tmp/out" && [ ! -f "$tmp/remote.log" ]; then
+  check "a matched filter still waits for the database checkout lock" ok
+else
+  check "a matched filter still waits for the database checkout lock" bad
+fi
+rm -rf "$db_checkout_lock"
+for step in 'bash bin/head-checks-db.sh # db # when: bin/*' 'bash bin/head-checks-db.sh # when: bin/* # db'; do
+  commit_conf "$step"
+  run_hc "${db_host[@]}"; rc=$?
+  if [ "$rc" -eq 0 ] && [ "$(cat "$tmp/remote.log" 2>/dev/null)" = db-host-849 ] && [ -f "$tmp/preflight-ran" ]; then
+    check "a matched filter runs the preflight and goes to the database host: $step" ok
+  else
+    check "a matched filter runs the preflight and goes to the database host: $step" bad
+  fi
+done
+
 echo "head-checks-db-host: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

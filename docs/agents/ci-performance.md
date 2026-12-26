@@ -112,6 +112,23 @@ The issue repo is public, so the names of the other configured repos are replace
 1. Once a PR head has both `Checks: PASS` and `Review: PASS`, do not push optional or non-blocking follow-ups. A new head voids both and queues CI again. Put the notes in the PR summary or handoff comment. Push only on `Review: FAIL`, failing checks or a merge conflict.
 2. A `size:S` task or PR that takes more than 30 minutes gets a review on three axes: performance (CI queue, selector fallback, slow build or test), guide tune-up (stale doc paths, missing brief allowlist items, post-PASS churn) and error check (repeated tool errors, hook denials, flaky retries). The rule is in `templates/agent-team/docs/agents/team.md`, Worker time limits.
 
+## Skip a head check before it waits (#3024)
+
+End a line in a project's `.agents/head-checks.conf` with `# when:` and globs, and `script/head-checks.sh` runs it only when a changed file matches. Before this, a docs only PR could wait minutes for a slot, the browser port or the database host, and the step then found nothing to do.
+
+```text
+bun run build # when: web/*,package.json
+bash bin/browser-tests.sh playwright # self-port # when: web/*
+bash bin/head-checks-db.sh # db # when: web/prisma/*,web/src/*
+```
+
+1. With no match, the receipt shows `Skipped: no matching files changed`, `Result: exit 0` and `Duration: 0s`. The line takes no heavy-gate slot, browser port lock, database preflight or database host lock.
+2. With a match, or with no filter, the line runs as before with the same locks and weight.
+3. Globs are paths from the repo root, separated by commas. `*` also matches `/`, so `web/*` covers every file below `web/`. Letters, digits and `. _ / @ + - ( ) * ?` are allowed. For a folder such as `[id]`, write `?id?`.
+4. The filter goes at the end of the line, before or after `# self-port` and `# db`.
+5. An empty or malformed filter (`# when:`, `web/`, `/web/*`, an empty item between commas) fails the run before any line in the file starts. A valid glob with a misspelled folder name cannot be detected, so check the receipt after you add one.
+6. List every path that can break the check, including the lockfile, shared packages and the check's own script.
+
 ## Self regression guard
 
 `script/tests/check-ci-perf-guards.test.sh` enforces the invariants above (conditional `setup-bun`, explicit mappings, 8 shard matrix with `SELECT_SCRIPT_TESTS_FIRST`, conditional `apt-get`, and parallel `xargs -P 4`), verifies that required check names (`script-tests` and `shellcheck`) stay intact, and runs 8 negative mutation tests to prove every guard catches regressions. It runs automatically in CI whenever `.github/workflows/checks.yml`, `script/shellcheck-dotfiles.sh`, or `script/select-changed-script-tests.sh` changes.

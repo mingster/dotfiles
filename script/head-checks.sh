@@ -12,6 +12,10 @@
 # for a script that calls createdb itself. A line `# app-dir: web` in the checks file names the app sub directory (lockfile, prisma/) the database host installs and regenerates in. A literal createdb/dropdb/psql/pg_dump/pg_restore in the command also counts.
 # Browser steps: one at a time per host, on port 3001 or HEAD_CHECKS_BROWSER_PORT (#2881). End the line with "# self-port"
 # ("# self-port # db" for a database step) when the step picks and locks its own free port, and it starts at once (#2929).
+# Path filter (#3024): end a line with "# when: web/*" (comma-separated globs, e.g. "# when: web/*,package.json") to run it only
+# when a changed file matches. Otherwise it logs "Skipped: no matching files changed" and takes no heavy-gate slot, browser port
+# lock or database host. It goes before or after "# self-port" and "# db". A "*" also matches "/", and globs start at the repo root.
+# An empty or malformed filter fails the run before any line starts. A line without a filter always runs.
 # Optional preflight (#1745): a "# db-preflight: <command>" line runs once before the first database step. A non-zero exit
 # ends the run as INFRA with "infra: shared database behind main, not this PR", which files "red gate: test-database" (#1746).
 # HEAD_CHECKS_DB_TIMEOUT_MS (default 15000): the per-test timeout `bun test` gets in a database step, instead of Bun's own 5000 (#2897).
@@ -606,6 +610,57 @@ config="${override:-$worktree/.agents/head-checks.conf}"
 [ -f "$config" ] || usage "missing .agents/head-checks.conf"
 if command -v shasum >/dev/null 2>&1; then checklist_sum=$(shasum -a 256 "$config"); else checklist_sum=$(sha256sum "$config"); fi
 printf "Checklist: %s\n" "$checklist_sum" >> "$log"
+# parse_when <checks line>: split a trailing "# when: <globs>" off the line (#3024). Sets when_command (the line without it, so
+# a glob never counts as a playwright, tsc or database step) and when_globs (empty without a filter). Returns 1 with the reason
+# in when_error when the filter is malformed.
+when_any_re='[[:space:]]#[[:space:]]*when[[:space:]]*:'
+when_re='^(.*)[[:space:]]#[[:space:]]*when:([^#]*)((#[[:space:]]*(self-port|db)[[:space:]]*)*)$'
+when_glob_re='^[A-Za-z0-9._/@+*?()-]+$'
+when_trim_re='^[[:space:]]*(.*[^[:space:]])[[:space:]]*$'
+parse_when() {
+  local glob rest
+  local -a globs
+  when_command=$1 when_globs="" when_error=""
+  [[ "$1" =~ $when_any_re ]] || return 0
+  when_error='end the line with "# when: <glob>[,<glob>]", with only "# self-port" or "# db" after it'
+  [[ "$1" =~ $when_re ]] || return 1
+  when_command=${BASH_REMATCH[1]} when_globs=${BASH_REMATCH[2]} rest=${BASH_REMATCH[3]}
+  [ -z "$rest" ] || when_command="$when_command $rest"
+  if [[ "$when_command" =~ $when_any_re ]]; then when_error="only one filter per line"; return 1; fi
+  IFS=, read -r -a globs <<<"$when_globs,"
+  when_globs=""
+  for glob in "${globs[@]}"; do
+    [[ "$glob" =~ $when_trim_re ]] || { when_error="empty pattern"; return 1; }
+    glob=${BASH_REMATCH[1]}
+    [[ "$glob" =~ $when_glob_re ]] || { when_error="pattern '$glob' may hold only letters, digits and . _ / @ + - ( ) * ?"; return 1; }
+    # A pattern that can never match a changed path would skip the check on every PR.
+    case "$glob" in
+      /*|./*|../*|*/|*//*) when_error="pattern '$glob' can never match; write a path from the repo root, such as web/*"; return 1 ;;
+    esac
+    when_globs="${when_globs:+$when_globs,}$glob"
+  done
+}
+# True when a changed file matches one of when_globs.
+when_matches() {
+  local file glob
+  local -a globs
+  IFS=, read -r -a globs <<<"$when_globs"
+  while IFS= read -r -d '' file; do
+    for glob in "${globs[@]}"; do
+      # shellcheck disable=SC2254
+      case "$file" in $glob) return 0 ;; esac
+    done
+  done < "$changed"
+  return 1
+}
+# Every filter is read before any line runs, so a typo never skips a check.
+while IFS= read -r command || [ -n "$command" ]; do
+  case "$command" in ''|\#*) continue ;; esac
+  parse_when "$command" || {
+    printf '\nCommand: %s\nResult: malformed "# when:" filter in the checks file: %s; no check ran\n' "$command" "$when_error" >> "$log"
+    usage "malformed \"# when:\" filter: $when_error: $command"
+  }
+done < "$config"
 changed=$(mktemp)
 : > "$changed.unchecked"
 git -C "$worktree" diff --no-renames --name-only -z "$base...$sha" -- > "$changed" 2>> "$log" || usage "cannot determine changed paths"
@@ -808,7 +863,14 @@ count=0
 while IFS= read -r command || [ -n "$command" ]; do
   case "$command" in ''|\#*) continue ;; esac
   count=$((count+1))
+  parse_when "$command"
+  command=$when_command
   expanded=${command//\{files\}/$files}
+  # Decided before the database preflight and every slot or lock, so a skipped line waits for nothing (#3024).
+  if [ -n "$when_globs" ] && ! when_matches; then
+    printf '\nCommand: %s # when: %s\nSkipped: no matching files changed\nResult: exit 0\nDuration: 0s\n' "$expanded" "$when_globs" >> "$log"
+    continue
+  fi
   # The project's database preflight runs once, before the first database step, under its own Command line, so a failure
   # names the preflight and a later database failure names the database step. A failure is the shared database, not this
   # PR: the `infra:` line makes the run INFRA and files the red gate through #1746's path.

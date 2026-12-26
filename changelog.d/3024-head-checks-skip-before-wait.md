@@ -1,0 +1,1 @@
+head-checks: a `.agents/head-checks.conf` line can end with `# when: <globs>`. When no changed file matches, the line is skipped in 0s, before it waits for a heavy-gate slot, the browser port or the database host. An empty or malformed filter fails the run (#3024).
