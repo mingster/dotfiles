@@ -102,7 +102,7 @@ with open(sys.argv[1],"a") as f:
 
 after_edit="$(run_hook "$WORKTREE" "s-done" "$T2" "PreToolUse" "Edit")"
 after_write="$(run_hook "$WORKTREE" "s-done" "$T2" "PreToolUse" "Write")"
-after_bash="$(run_hook "$WORKTREE" "s-done" "$T2" "PreToolUse" "Bash" "orca orchestration check")"
+after_bash="$(run_hook "$WORKTREE" "s-done" "$T2" "PreToolUse" "Bash" "git status")"
 after_read="$(run_hook "$WORKTREE" "s-done" "$T2" "PreToolUse" "Read")"
 after_grep="$(run_hook "$WORKTREE" "s-done" "$T2" "PreToolUse" "Grep")"
 
@@ -333,6 +333,112 @@ sed 's/Worker role: fullstack-dev/Worker role: qa-sdet/' "$T6" >"$T6B"
 printf '{"number":9,"headRefOid":"%s","comments":[]}' "$HEAD6" >"$FAKE_PR_JSON"
 other6="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "s-six-b" "$T6B" "PreToolUse" "Bash" "$WD6")"
 [ "$(decision "$other6")" = "allow" ] && ok "another role is not gated" || bad "qa-sdet was gated ($other6)"
+
+# 7. A reopened follow-up lifts the post-worker_done lock without --dispatch-id, and the next worker_done locks again (#3029)
+WD7="orca orchestration send --from term_1 --type worker_done --subject done --body ok --task-id task_7 --dispatch-id ctx_seven --outcome succeeded"
+NUDGE7=$'\nYou have 1 orchestration message. Run `orca orchestration check --terminal term_1`.\n'
+# start7 <name> [role]: a brief for ctx_seven in $T7, session s7-<name>
+start7() {
+  S7="s7-$1"; T7="$TMP/$S7.jsonl"
+  python3 -I -c 'import json,sys
+print(json.dumps({"type":"user","message":{"role":"user","content":"You are a dispatched worker.\nWorker role: "+sys.argv[2]+"\nSend: "+sys.argv[1]}}))' "$WD7" "${2:-qa-sdet}" >"$T7"
+}
+# say7 <text> [kind]: append a message; kind is user (default), queued, notification or summary
+say7() {
+  python3 -I -c 'import json,sys
+text, kind = sys.argv[1], sys.argv[2]
+o = {"type":"user","message":{"role":"user","content":text}}
+if kind == "queued":
+    o = {"type":"attachment","attachment":{"type":"queued_command","prompt":text,"commandMode":"prompt","origin":{"kind":"human"}}}
+elif kind == "notification":
+    o["origin"] = {"kind":"task-notification"}
+elif kind == "summary":
+    o["isCompactSummary"] = True
+print(json.dumps(o))' "$1" "${2:-user}" >>"$T7"
+}
+# done7 <command>: a successful worker_done, reported by PostToolUse and written to the transcript
+done7() {
+  run_hook "$WORKTREE" "$S7" "$T7" "PostToolUse" "Bash" "$1" '{"ok":true}' >/dev/null
+  python3 -I -c 'import json,sys
+print(json.dumps({"type":"assistant","message":{"id":"msg_d","content":[{"type":"tool_use","id":"tu_d","name":"Bash","input":{"command":sys.argv[1]}}]}}))
+print(json.dumps({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_d","content":"{\"ok\":true}"}]}}))' "$1" >>"$T7"
+}
+# expect7 <deny|allow> <label>: the decision for both Edit and Bash
+expect7() {
+  local e b
+  e="$(decision "$(run_hook "$WORKTREE" "$S7" "$T7" "PreToolUse" "Edit")")"
+  b="$(decision "$(run_hook "$WORKTREE" "$S7" "$T7" "PreToolUse" "Bash" "echo work")")"
+  if [ "$e" = "$1" ] && [ "$b" = "$1" ]; then ok "$2"; else bad "$2 (want $1, edit=$e bash=$b)"; fi
+}
+
+start7 plain; done7 "$WD7"
+expect7 deny "locked right after worker_done"
+say7 "Thanks, looks good."
+say7 "The report for dispatch:ctx_seven is fine."
+say7 $'From: the docs page\nnothing to do'
+expect7 deny "plain messages and the finished dispatch's own id keep the lock"
+say7 "<task-notification><summary>orca orchestration check --terminal term_1</summary></task-notification>" notification
+say7 $'Summary:\nDispatch: ctx_other\nYou have 1 orchestration message. Run `orca orchestration check`.' summary
+expect7 deny "a task notification or compaction summary quoting Orca text keeps the lock"
+
+n7=0
+for msg7 in "Dispatch: ctx_new" "Rework needed on dispatch:ctx_new" "$NUDGE7" \
+  $'New messages\nYou have new orchestration messages. Read them with the `check` command above, then continue.' \
+  $'From: dispatch:ctx_boss\nSubject: rework' "GO on PR 9. Run orca orchestration check --terminal term_1"; do
+  n7=$((n7 + 1)); start7 "open$n7"; done7 "$WD7"; say7 "$msg7"
+  expect7 allow "unlocked by follow-up: $(tr '\n' ' ' <<<"$msg7" | cut -c1-50)"
+done
+start7 queued; done7 "$WD7"; say7 "$NUDGE7" queued
+expect7 allow "unlocked by a follow-up queued while the worker was still ending its turn"
+
+# Orca gives a follow-up its own dispatch id, which the nudge does not name.
+for id7 in ctx_seven ctx_followup; do
+  start7 "again-$id7"; done7 "$WD7"; say7 "$NUDGE7"
+  done7 "${WD7/ctx_seven/$id7}"
+  expect7 deny "locked again after the second worker_done ($id7)"
+  say7 "ok thanks"
+  expect7 deny "still locked after a plain message ($id7)"
+  say7 "$NUDGE7"
+  expect7 allow "a third turn unlocks too ($id7)"
+done
+
+start7 mail; done7 "$WD7"
+mail7=1
+for cmd7 in "orca orchestration check" "orca orchestration check --terminal term_1 --json"; do
+  [ "$(decision "$(run_hook "$WORKTREE" "$S7" "$T7" "PreToolUse" "Bash" "$cmd7")")" = "allow" ] || mail7=0
+done
+[ "$mail7" -eq 1 ] && ok "a locked worker can read its mail" || bad "a locked worker cannot read its mail"
+chain7=1
+for cmd7 in "orca orchestration check && echo work" "orca orchestration check; echo work" "orca orchestration check | sh" \
+  $'orca orchestration check\necho work' "orca orchestration check > file" 'orca orchestration check $(echo work)' "orca orchestration send --type status"; do
+  [ "$(decision "$(run_hook "$WORKTREE" "$S7" "$T7" "PreToolUse" "Bash" "$cmd7")")" = "deny" ] || { chain7=0; echo "allowed: $cmd7"; }
+done
+[ "$chain7" -eq 1 ] && ok "the mail check carries no other command past the lock" || bad "a command chained to the mail check got past the lock"
+
+# check7 <output> [command]: the worker reads its mail
+check7() {
+  python3 -I -c 'import json,sys
+print(json.dumps({"type":"assistant","message":{"id":"msg_c","content":[{"type":"tool_use","id":"tu_c","name":"Bash","input":{"command":sys.argv[2]}}]}}))
+print(json.dumps({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_c","content":sys.argv[1]}]}}))' "$1" "${2:-orca orchestration check --terminal term_1}" >>"$T7"
+}
+MAIL7=$'msg_0123456789ab status from peer:boss\n  rework\n  Please fix the test.'
+start7 read; check7 "$MAIL7" "git status; orca orchestration check"; done7 "$WD7"
+check7 '{"ok":true,"result":{"messages":[],"count":0}}'
+check7 "$MAIL7" "orca orchestration check --all"
+expect7 deny "an empty mail check, or one that shows old mail again, keeps the lock"
+check7 "$MAIL7"$'\n'"${MAIL7/0123456789ab/ba9876543210}"
+expect7 allow "unlocked by new mail read with orca orchestration check"
+done7 "$WD7"
+expect7 deny "locked again after the worker_done that follows the mail"
+check7 '{"ok":true,"result":{"messages":[{"id":"msg_aaaaaaaaaaaa","subject":"rework"}],"count":1}}' "orca orchestration check --json"
+expect7 allow "unlocked by new mail read as JSON"
+
+start7 mention; say7 "The verifier on dispatch:ctx_verifier found a typo."; done7 "$WD7"
+expect7 deny "another dispatch named mid-task does not stop the lock"
+
+start7 gate fullstack-dev; done7 "$WD7"; say7 "$NUDGE7"
+gate7="$(PATH="$TMP/fakebin:$PATH" run_hook "$WORKTREE" "$S7" "$T7" "PreToolUse" "Bash" "${WD7/ctx_seven/ctx_followup}")"
+[ "$(decision "$gate7")" = "deny" ] && ok "a reopened builder still needs Review: PASS" || bad "reopened builder skipped the review gate ($gate7)"
 
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

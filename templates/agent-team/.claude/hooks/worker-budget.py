@@ -10,8 +10,9 @@ the transcript (state kept in ~/.claude/state, outside every repo).
 PostToolUse: past WARN turns, tells the worker to finish the slice and report.
 PreToolUse: once a worker sends `orca orchestration send ... --type worker_done` for its
 active `--dispatch-id ctx_<id>`, denies any subsequent non-read tool call until a newer
-user message introduces a new `--dispatch-id ctx_<id2>`. Past STOP turns, denies every
-tool except reading and the `orca` commands a worker needs to send worker_done or ask.
+user message names a new dispatch or is an Orca follow-up, or `orca orchestration check`,
+which stays allowed, returns new mail (#3029). Past STOP turns, denies every tool except
+reading and the `orca` commands a worker needs to send worker_done or ask.
 Exit 0 always; anything it cannot parse is let through.
 """
 import json, os, re, shlex, subprocess, sys
@@ -20,6 +21,13 @@ WARN, STOP = 120, 200
 WORKSPACES = os.path.realpath(os.path.expanduser("~/orca/workspaces"))
 STATE_DIR = os.path.expanduser("~/.claude/state/worker-budget")
 DISPATCH_RE = re.compile(r"--dispatch-id[=\s]+(ctx_[A-Za-z0-9_-]+)")
+DISPATCH_LABEL_RE = re.compile(r"\bdispatch:\s*(ctx_[A-Za-z0-9_-]+)", re.I)
+# The messages Orca delivers when mail reopens a finished worker. None of them has to name the new dispatch.
+FOLLOW_UP_RE = re.compile(r"^\s*New messages\s*$|^\s*You have (?:\d+ )?(?:new )?orchestration messages?\b"
+                          r"|^From:\s*(?:dispatch:|peer:|run:|term_|coordinator\b)|\borca(?:-dev)?\s+orchestration\s+check\b", re.M)
+# Reading mail stays open while locked. One command only: no chaining, pipe, redirect or expansion.
+MAIL_CHECK_RE = re.compile(r"\s*orca(?:-dev)?[ \t]+orchestration[ \t]+check(?:[ \t]+[A-Za-z0-9_:=.,/-]+)*\s*")
+MAIL_ID_RE = re.compile(r"msg_[0-9a-f]{12}(?![0-9a-f])")
 WORKER_DONE_RE = re.compile(r"(?:^|[\r\n]|&&|\|\||;)\s*orca(?:-dev)?\s+orchestration\s+send\b[^\n]*--type(?:=|\s+)['\"]?worker_done\b")
 
 
@@ -54,6 +62,21 @@ def user_message_text(obj):
     return None
 
 
+def incoming_text(obj):
+    """The text of a message sent to the session, also one queued mid-turn. None for a task notification
+    or a compaction summary, which only quote earlier text."""
+    if not isinstance(obj, dict) or obj.get("isCompactSummary"):
+        return None
+    att = obj.get("attachment")
+    if isinstance(att, dict) and att.get("type") == "queued_command" and att.get("commandMode") == "prompt":
+        text, origin = att.get("prompt"), att.get("origin")
+    else:
+        text, origin = user_message_text(obj), obj.get("origin")
+    if not isinstance(text, str) or (isinstance(origin, dict) and origin.get("kind") == "task-notification"):
+        return None
+    return text
+
+
 def tool_results_from_line(obj):
     if not isinstance(obj, dict):
         return []
@@ -67,11 +90,12 @@ def tool_results_from_line(obj):
     return []
 
 
-def is_worker_done_cmd(cmd, active_ctx):
+def is_worker_done_cmd(cmd, active_ctx, any_ctx=False):
+    """any_ctx: a follow-up reopened the worker, and its new dispatch id may be one no message named."""
     if not active_ctx or not isinstance(cmd, str) or not WORKER_DONE_RE.search(cmd):
         return False
     matches = DISPATCH_RE.findall(cmd)
-    return not matches or active_ctx in matches
+    return any_ctx or not matches or active_ctx in matches
 
 
 def tool_result_succeeded(res):
@@ -240,33 +264,52 @@ def inspect_session(transcript, session):
     ids = 0
     last = ""
     active_ctx = ""
+    any_ctx = False
+    known_ctx = set()
+    reopened_at = -1
+    pos = 0
     done_in_transcript = False
     pending_wd_ids = set()
+    check_ids = set()
+    seen_mail = set()
     last_tool_was_wd = False
     with open(transcript, "rb") as f:
         for raw in f:
+            start, pos = pos, pos + len(raw)
             try:
                 obj = json.loads(raw)
             except Exception:
                 continue
             if not isinstance(obj, dict):
                 continue
-            utext = user_message_text(obj)
+            utext = incoming_text(obj)
             if utext is not None:
                 matches = DISPATCH_RE.findall(utext)
-                if matches:
-                    new_ctx = matches[-1]
-                    if new_ctx != active_ctx:
-                        active_ctx = new_ctx
-                        done_in_transcript = False
-                        pending_wd_ids.clear()
-                        last_tool_was_wd = False
+                labels = set(DISPATCH_LABEL_RE.findall(utext))
+                if matches and matches[-1] != active_ctx:
+                    active_ctx = matches[-1]
+                    any_ctx = False
+                    done_in_transcript = False
+                    reopened_at = start
+                    pending_wd_ids.clear()
+                    last_tool_was_wd = False
+                elif labels - known_ctx or FOLLOW_UP_RE.search(utext):
+                    any_ctx = True
+                    done_in_transcript = False
+                    reopened_at = start
+                known_ctx.update(matches, labels)
                 continue
             trs = tool_results_from_line(obj)
             if trs:
                 if not obj.get("is_error"):
                     for tr in trs:
                         tid = tr.get("tool_use_id") or tr.get("id") or ""
+                        mail = set(MAIL_ID_RE.findall(json.dumps(tr.get("content"))))
+                        if tid in check_ids and mail - seen_mail:
+                            any_ctx = True
+                            done_in_transcript = False
+                            reopened_at = start
+                        seen_mail |= mail
                         if tid:
                             was_wd = tid in pending_wd_ids
                             pending_wd_ids.discard(tid)
@@ -294,7 +337,11 @@ def inspect_session(transcript, session):
                             if block.get("name") == "Bash":
                                 inp = block.get("input")
                                 bcmd = inp.get("command") if isinstance(inp, dict) else ""
-                                is_wd = is_worker_done_cmd(bcmd, active_ctx)
+                                is_wd = is_worker_done_cmd(bcmd, active_ctx, any_ctx)
+                                if is_wd:
+                                    known_ctx.update(DISPATCH_RE.findall(bcmd))
+                                if tid and isinstance(bcmd, str) and MAIL_CHECK_RE.fullmatch(bcmd):
+                                    check_ids.add(tid)
                             if tid:
                                 if is_wd:
                                     pending_wd_ids.add(tid)
@@ -305,13 +352,14 @@ def inspect_session(transcript, session):
     st["offset"] = size
     st["ids"] = ids
     st["last"] = last
-    if st.get("done_ctx") and (st.get("done_ctx") != active_ctx or size < st.get("done_size", 0)):
+    if st.get("done_ctx") and (st.get("done_ctx") != active_ctx or size < st.get("done_size", 0)
+                               or reopened_at >= st.get("done_size", 0)):
         st.pop("done_ctx", None)
         st.pop("done_size", None)
     os.makedirs(STATE_DIR, exist_ok=True)
     json.dump(st, open(path, "w"))
     is_done = done_in_transcript or (bool(active_ctx) and st.get("done_ctx") == active_ctx)
-    return ids, active_ctx, is_done, path, st, size
+    return ids, active_ctx, any_ctx, is_done, path, st, size
 
 
 def main():
@@ -326,13 +374,13 @@ def main():
     transcript = data["transcript_path"]
     if not is_worker(transcript):
         return
-    n, active_ctx, is_done, state_path, st, size = inspect_session(transcript, str(data.get("session_id", "unknown")))
+    n, active_ctx, any_ctx, is_done, state_path, st, size = inspect_session(transcript, str(data.get("session_id", "unknown")))
     event = data.get("hook_event_name")
     tool = data.get("tool_name", "")
     cmd = (data.get("tool_input") or {}).get("command", "")
 
     if event == "PostToolUse":
-        if tool == "Bash" and is_worker_done_cmd(cmd, active_ctx) and tool_result_succeeded(data.get("tool_response")):
+        if tool == "Bash" and is_worker_done_cmd(cmd, active_ctx, any_ctx) and tool_result_succeeded(data.get("tool_response")):
             st["done_ctx"] = active_ctx
             st["done_size"] = size
             json.dump(st, open(state_path, "w"))
@@ -343,7 +391,7 @@ def main():
         return
 
     if event == "PreToolUse":
-        if tool == "Bash" and is_worker_done_cmd(cmd, active_ctx):
+        if tool == "Bash" and is_worker_done_cmd(cmd, active_ctx, any_ctx):
             msgs = unread_messages()
             if msgs:
                 body = "\n".join(json.dumps(m)[:500] for m in msgs[:5])
@@ -359,10 +407,10 @@ def main():
                         "permissionDecisionReason": why}}))
             return
         if is_done:
-            if tool in ("Read", "Grep", "Glob"):
+            if tool in ("Read", "Grep", "Glob") or (tool == "Bash" and MAIL_CHECK_RE.fullmatch(cmd)):
                 return
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                "permissionDecisionReason": f"worker_done was already sent for {active_ctx}; return to an idle prompt until a new --dispatch-id ctx_ arrives."}}))
+                "permissionDecisionReason": f"worker_done was already sent for {active_ctx}; return to an idle prompt until a new dispatch or an Orca follow-up message arrives."}}))
             return
         if n >= STOP:
             if tool in ("Read", "Grep", "Glob") or re.match(r"^\s*(orca|orca-dev|git (status|diff|log|push))\b", cmd):
