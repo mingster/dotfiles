@@ -793,7 +793,7 @@ db_wait_receipt() {
 # moves on to the next slot when another calling host already uses the first one.
 # Waits up to HEAD_CHECKS_DB_WAIT_SECONDS (default HEAD_CHECKS_WAIT_SECONDS); returns 1 when it stays busy.
 db_lock_acquire() {
-  local key attempt=0 limit slot dir
+  local key attempt=0 limit slot dir lock
   local -a dirs=()
   db_remote_load # db_step_runner ran in a subshell, so load the host here for the lock key
   limit="${HEAD_CHECKS_DB_WAIT_SECONDS:-$wait_seconds}"
@@ -804,14 +804,14 @@ db_lock_acquire() {
   while :; do
     for slot in "${dirs[@]}"; do
       key=$(printf '%s_%s' "$db_remote_host" "$slot" | tr -c 'A-Za-z0-9._\n' '_')
-      db_lock="$HOME/orca/workspaces/$name/_db-$key.lock"
-      if lock_acquire "$db_lock"; then
+      lock="$HOME/orca/workspaces/$name/_db-$key.lock"
+      if lock_acquire "$lock"; then
+        db_lock=$lock # only now: finish removes db_lock, and a cancel can land while another run holds this one
         printf '%s\n' "$$" > "$db_lock/pid"
         db_dir_args=(--dir "$slot")
         for dir in "${dirs[@]}"; do [ "$dir" = "$slot" ] || db_dir_args+=(--dir "$dir"); done
         return 0
       fi
-      db_lock=""
     done
     [ "$attempt" -lt $((limit * 2)) ] || return 1
     attempt=$((attempt+1)); sleep 0.5

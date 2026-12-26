@@ -287,10 +287,32 @@ rm -f "$tmp/slow.log"
 "${conc_env[@]}" HEAD_CHECKS_DB_WAIT_SECONDS=1 bash "$runner" --repo "$repo" --ref HEAD --base "$base" >"$tmp/out3" 2>&1; rc3=$?
 kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
 if [ "$rc3" -ne 0 ] && grep -q '^Checks: INFRA' "$tmp/out3" && grep -q '^Result: host busy' "$tmp/out3" && ! grep -q '^Checks: FAIL' "$tmp/out3" \
-  && [ ! -f "$tmp/slow.log" ] && [ "$(cat "${held}_db-$key.lock/pid" "${held}_db-${key}_2.lock/pid" | sort -u)" = "$holder" ]; then
+  && [ ! -f "$tmp/slow.log" ] && [ "$(cat "${held}_db-$key.lock/pid" "${held}_db-${key}_2.lock/pid" | paste -sd, -)" = "$holder,$holder" ]; then
   check "all slots busy reports host busy, not FAIL, and leaves the held slots alone" ok
 else
   check "all slots busy reports host busy, not FAIL, and leaves the held slots alone" bad
+fi
+
+# A run cancelled in the middle of trying a held slot leaves that lock alone. This cat stands in for the cancel: it sends
+# TERM to the run at the moment the run reads the holder's pid.
+mkdir -p "$tmp/cancel-bin"
+cat > "$tmp/cancel-bin/cat" <<'EOF2'
+#!/bin/sh
+case "$1" in */_db-*.lock/pid)
+  while [ ! -s "$RUN_PID_FILE" ]; do sleep 0.1; done
+  touch "$RUN_PID_FILE.sent"; kill -TERM "$(/bin/cat "$RUN_PID_FILE")" ;;
+esac
+exec /bin/cat "$@"
+EOF2
+chmod +x "$tmp/cancel-bin/cat"
+for lock in "${held}_db-$key.lock" "${held}_db-${key}_2.lock"; do echo "$$" > "$lock/pid"; done
+"${conc_env[@]}" RUN_PID_FILE="$tmp/run.pid" PATH="$tmp/cancel-bin:$PATH" bash "$runner" --repo "$repo" --ref HEAD --base "$base" >"$tmp/out4" 2>&1 & run_pid=$!
+echo "$run_pid" > "$tmp/run.pid"
+wait "$run_pid"; rc4=$?
+if [ "$rc4" -ne 0 ] && [ -f "$tmp/run.pid.sent" ] && [ "$(cat "${held}_db-$key.lock/pid" "${held}_db-${key}_2.lock/pid" | paste -sd, -)" = "$$,$$" ]; then
+  check "a run cancelled while it waits leaves the held slots alone" ok
+else
+  check "a run cancelled while it waits leaves the held slots alone" bad
 fi
 rm -rf "${held}_db-$key.lock" "${held}_db-${key}_2.lock"
 
