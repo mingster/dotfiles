@@ -71,18 +71,24 @@ class Main(unittest.TestCase):
             out.splitlines(),
         )
 
+    def test_print_labels_includes_role_muggle_and_role_ux(self):
+        _code, out, _calls = run_main(['--print-labels'])
+        self.assertIn('role:muggle|1d76db|Routes to code-blind muggle (coordinator scratch-folder dispatch)', out.splitlines())
+        self.assertIn('role:ux|1d76db|Routes to ux-uat', out.splitlines())
+        self.assertEqual(len(mig.NEW_LABELS), 22)
+
     def test_dry_run_only_reads_and_prints_counts(self):
         code, out, calls = run_main(['o/r'])
         self.assertEqual(code, 0)
         self.assertTrue(all(c[1] == 'list' for c in calls))
-        self.assertIn('dry run: 6 open issues, 23 labels to create, 5 issues to relabel', out)
+        self.assertIn('dry run: 6 open issues, 25 labels to create, 5 issues to relabel', out)
         self.assertNotIn('#', out)
 
     def test_apply_creates_labels_and_edits_issues(self):
         code, out, calls = run_main(['o/r', '--apply'])
         self.assertEqual(code, 0)
         created = [c for c in calls if c[:2] == ['label', 'create']]
-        self.assertEqual(len(created), 23)
+        self.assertEqual(len(created), 25)
         self.assertIn(
             [
                 'label', 'create', 'status:ideas', '--repo', 'o/r',
@@ -93,7 +99,7 @@ class Main(unittest.TestCase):
         )
         self.assertEqual(sum(1 for c in calls if c[:2] == ['issue', 'edit']), 5)
         self.assertFalse(any(c[:2] == ['label', 'delete'] for c in calls))
-        self.assertIn('done: 23 created, 5 relabeled, 0 deleted', out)
+        self.assertIn('done: 25 created, 5 relabeled, 0 deleted', out)
 
     def test_delete_old_removes_retired_labels_that_exist(self):
         _c, out, calls = run_main(['o/r', '--apply', '--delete-old'])

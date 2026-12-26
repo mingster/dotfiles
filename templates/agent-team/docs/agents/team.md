@@ -177,7 +177,7 @@ Enforcer "none": reading only. Bare scripts: `~/dotfiles/script/`; bare docs: `~
 | **Issue budget:** search and check overlap before `ready-for-agent` (`elon-dispatch.md`, Issue budget). | none |
 | **UI issues cover all platforms:** every shipped UI surface unless narrowed. Triage checks each surface's code and opens paired issues, Web first (`elon-dispatch.md`, Dispatch). Embedded/mini-app webviews (like LIFF) MUST be tested per UI change, Walk (`ux-ui-walk`) and Audit (`muggle-audit`). | none |
 | **Form payload fields:** UI form or cross-platform client tickets submitting to an existing endpoint list every server-required payload field, inline error and focus behavior in `## Acceptance` before `ready-for-agent`. | none |
-| **Labels:** 20 labels in `docs/agents/triage-labels.md`; hold labels or `needs-triage` exclude `ready-for-agent` (`labels.md`, Team rules). | `team-audit.sh` (labels) |
+| **Labels:** 22 labels in `docs/agents/triage-labels.md`; hold labels or `needs-triage` exclude `ready-for-agent` (`labels.md`, Team rules). | `team-audit.sh` (labels) |
 | **Process findings:** `team-audit.sh --log "<finding>" "<evidence>"`. | `team-audit.sh` |
 
 ## Worker time limits

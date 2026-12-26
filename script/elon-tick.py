@@ -782,7 +782,8 @@ def check_m8(snap):
         name = repo.split('/')[-1]
         prs = open_pr_keys(snap, repo)
         ready = {i['number']: i for i in entry['issues']
-                 if label_names(i) & {'ready-for-agent', 'status:進行中'} and i['number'] not in prs}
+                 if label_names(i) & {'ready-for-agent', 'status:進行中'} and i['number'] not in prs
+                 and not label_names(i) & fw.MANUAL_DISPATCH_ROLE_LABELS}  # those are hand dispatched (#3045)
         for w in snap['workers']:
             if '_unreadable_host' in w or not worker_live(w) or w['dispatchId'] in own or w.get('follow_up_of_dispatch_id'):
                 continue
@@ -876,6 +877,8 @@ def check_supply(snap):
         recorded = book.get(repo) if isinstance(book.get(repo), dict) else {}
         for issue in entry['issues']:
             n = issue['number']
+            if fw.issue_needs_hand_dispatch(issue):
+                continue  # check_hand_dispatch prints it
             labels = label_names(issue)
             is_ready = 'ready-for-agent' in labels and not labels & fw.ISSUE_HOLD_LABELS
             ready += is_ready
@@ -891,6 +894,32 @@ def check_supply(snap):
     if not lines:
         return [head + '; every ready-for-agent issue has a live worker']
     return ['\n'.join([head] + ['     ' + line for line in lines])]
+
+
+def check_hand_dispatch(snap):
+    """W4: a ready role:muggle issue nobody is walking yet. Only the coordinator starts it (#3045)."""
+    if isinstance(snap['workers'], Unreadable):
+        return not_checked('W4', snap['workers'])
+    if isinstance(snap['tasks'], Unreadable):
+        return not_checked('W4', snap['tasks'])
+    try:
+        fw = fleet_watch()
+    except Unreadable as e:
+        return not_checked('W4', e)
+    busy = live_numbers(snap)
+    out = []
+    for repo, entry in snap['repos'].items():
+        opened = open_numbers(snap, repo)
+        if opened is None:
+            continue  # M4 already prints NOT CHECKED for this repo
+        for issue in entry['issues']:
+            n = issue['number']
+            if (not fw.issue_needs_hand_dispatch(issue) or fw.issue_scan_blocked(issue)
+                    or (repo.split('/')[-1], n) in busy or ('', n) in busy
+                    or any((not r or r == repo) and int(b) in opened for r, b in blockers(issue.get('body')))):
+                continue
+            out.append('[W4] ' + fw.hand_dispatch_line(repo, n))
+    return out
 
 
 def check_backlog_floor(snap):
@@ -1087,7 +1116,8 @@ def check_cleanup(snap):
 
 
 CHECKS = (check_fleet_watch, check_m6, check_watch, check_asks, check_m1, check_m2, check_cleanup, check_m7, check_m5,
-          check_m4, check_m8, check_m3, check_heavy, check_supply, check_backlog_floor, check_queues, check_tracking)
+          check_m4, check_m8, check_m3, check_heavy, check_supply, check_backlog_floor, check_queues, check_tracking,
+          check_hand_dispatch)
 
 
 def main(argv):

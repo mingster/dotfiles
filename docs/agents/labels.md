@@ -1,6 +1,6 @@
 # Labels
 
-Every label the team uses, in one place. One set of 20 issue labels serves every repo of the team. `script/fleet-watch.py` reads it to pick, order and route work without a coordinator turn. A normal ready issue carries only `ready-for-agent` and `P2`, and every open issue carries a state and a P label (Gate at filing). The script code is the source of truth: when a script and this page disagree, the script wins and this page is the bug.
+Every label the team uses, in one place. One set of 22 issue labels serves every repo of the team. `script/fleet-watch.py` reads it to pick, order and route work without a coordinator turn. A normal ready issue carries only `ready-for-agent` and `P2`, and every open issue carries a state and a P label (Gate at filing). The script code is the source of truth: when a script and this page disagree, the script wins and this page is the bug.
 
 Each table row names the label, what it means, who sets it (a role or a script, with the file), when, and what happens next.
 
@@ -8,7 +8,7 @@ Each table row names the label, what it means, who sets it (a role or a script, 
 
 Rule text moved verbatim from `team.md` (#2677); Work rules, Size lanes, Same-file rule and other row names in it refer to `team.md`.
 
-- **Labels:** the 20 label set in `docs/agents/triage-labels.md` (meanings, scan order: `~/dotfiles/docs/agents/labels.md`): state `needs-triage`, `ready-for-agent`, `needs-redesign`, `needs-elon`; `P0` to `P3`; routing `size:S`, `size:L`, `role:pm`, `role:qa`, `role:ops`, `role:secops`, `role:growth`, `role:support`; hold `blocked` (names what and who it waits on), `owner` (owner-reserved only), `deferred`, `tracking`. A hold label or `needs-triage` and `ready-for-agent` exclude each other: adding one removes the other. No `bug` or `enhancement` labels (a stray `bug` sorts as `P0`); `hotfix` and `incident` are `P0`; `size:L` replaces `design:architect`, `design:arena` and `review-strong`; no role label means fullstack-dev. A failed start with no PR returns to `needs-triage`. A ready issue is never hand dispatched; architect-pm triages `needs-triage` in Work rules 2 order. Enforcer: `script/team-audit.sh` (labels).
+- **Labels:** the 22 label set in `docs/agents/triage-labels.md` (meanings, scan order: `~/dotfiles/docs/agents/labels.md`): state `needs-triage`, `ready-for-agent`, `needs-redesign`, `needs-elon`; `P0` to `P3`; routing `size:S`, `size:L`, `role:pm`, `role:qa`, `role:ops`, `role:secops`, `role:growth`, `role:ux`, `role:support`, `role:muggle`; hold `blocked` (names what and who it waits on), `owner` (owner-reserved only), `deferred`, `tracking`. A hold label or `needs-triage` and `ready-for-agent` exclude each other: adding one removes the other. No `bug` or `enhancement` labels (a stray `bug` sorts as `P0`); `hotfix` and `incident` are `P0`; `size:L` replaces `design:architect`, `design:arena` and `review-strong`; no role label means fullstack-dev. A failed start with no PR returns to `needs-triage`. A ready issue is never hand dispatched, except `role:muggle`, which only the coordinator starts; architect-pm triages `needs-triage` in Work rules 2 order. Enforcer: `script/team-audit.sh` (labels).
 - **Redesign:** a second failed Verdict or Review gets `needs-redesign` (set only by the coordinator, or `script/pr-review.sh` and fleet-watch for it), except a Review FAIL with `Class: mechanical`, which gets one more patch on the same PR. A third FAIL always gets it. After `Redesign due` `script/pr-review.sh` reviews no new head. The worker stops and reports the PR and both failures. An architect-pm grill (read only, other family) returns root cause and owner questions with recommendations; the coordinator closes the PR and starts a fresh worker on a first-principles brief naming both lessons, asking the owner only if that dead ends. Enforcer: `script/pr-review.sh`.
 
 ## The five canonical triage roles
@@ -57,7 +57,7 @@ Every `ready-for-agent` issue carries one of these. fleet-watch ranks them in `i
 
 A bug gets the P label of its impact, not `P0` by default (owner 2026-11-30, #2212). There are no `bug` or `enhancement` labels. An issue with several P labels keeps the highest when `script/issue-labels-migrate.py` runs.
 
-## Routing (8)
+## Routing (10)
 
 No routing label means `fullstack-dev` on the Workhorse tier. The role picks the provider and model through `usage-gate.py pick --role`. Labels never name a provider or a model. Routing is read in `issue_scan_route` and `ISSUE_ROLE_ROUTES` in `script/fleet-watch.py`.
 
@@ -71,7 +71,9 @@ No routing label means `fullstack-dev` on the Workhorse tier. The role picks the
 | `role:ops` | Runs as release-manager. | architect-pm at triage. | The worker title role is `release-manager`. |
 | `role:secops` | Runs as secops-finops. | architect-pm at triage. | The worker title role is `secops-finops`. |
 | `role:growth` | Runs as sales-marketing. | architect-pm at triage. | The worker title role is `sales-marketing`. |
+| `role:ux` | Runs as ux-uat. | architect-pm at triage. | The worker title role is `ux-uat`. |
 | `role:support` | Runs as support-csm. | architect-pm at triage. | The worker title role is `support-csm`. |
+| `role:muggle` | A Walk or Audit by a code-blind `muggle`. Hand dispatch only, whatever other role or size label sits beside it. | architect-pm or the coordinator. | fleet-watch never starts it (`MANUAL_DISPATCH_ROLE_LABELS`) and never lints or relabels it. Each pass records the skip reason `muggle_hand_dispatch`, and a digest line names the issue at most every 6 hours. `elon-tick.sh` names it under W4. Both stay quiet while a blocker is open or a worker is on the issue. It does not count as ready supply. The coordinator starts the muggle in a scratch folder and swaps `ready-for-agent` for `status:進行中` by hand (`coordinator-operations.md`, Walk and Audit dispatch). |
 
 An issue that already needed a second PR or a second Verdict FAIL is resized or split before its next start, whatever its size label.
 
@@ -99,7 +101,7 @@ Who runs it: `script/worker-startup.sh` runs it with `--apply` before every hand
 
 ## Status (board view)
 
-Four labels show the state on the board in plain words. They are views of the state above, never routing inputs: fleet-watch ignores them. They sit outside the 20 issue labels.
+Four labels show the state on the board in plain words. They are views of the state above, never routing inputs: fleet-watch ignores them. They sit outside the 22 issue labels.
 
 | Label | Meaning | Set by and when | What happens next |
 | ----- | ------- | --------------- | ----------------- |
@@ -121,7 +123,7 @@ An unlabeled or `needs-triage` dotfiles issue is not ready, so the gate above is
 
 An Orca task is a view of work, not the work. `worker-release` settles the worker but leaves its task `blocked` or `failed`, so a task whose PR merged long ago still shows as dead work. `script/task-sweep.sh --run RUN_ID [--repo OWNER/REPO] [--apply]` marks such a task `completed` when the `Refs` line of its brief names this repo (or is a bare `#N`, which the dispatch scripts read as the host repo) and that issue or PR is closed. It prints one line per task, and a dry run is the default. A task with no `Refs` line, with another repo's `Refs`, or whose number is not in the repo is left alone. A task that failed on a still open issue stays `failed`. `script/tests/task-sweep.test.sh` is its test. The coordinator runs it with `--apply` at session start and after each merge (`elon.md`, Musts).
 
-## Labels outside the 20
+## Labels outside the 22
 
 These are not issue labels, but scripts read or create them.
 
@@ -133,6 +135,6 @@ These are not issue labels, but scripts read or create them.
 
 ## Setting up and migrating labels
 
-- `script/agent-team.sh project <dir> --labels` creates the 20 labels and the four `status:` labels on the GitHub remote of a new project. The names come from `issue-labels-migrate.py --print-labels`, so the two scripts never drift. It does not relabel issues; run `issue-labels-migrate.py OWNER/REPO --apply` for that.
-- `script/issue-labels-migrate.py OWNER/REPO` prints counts as a dry run. `--apply` creates the 20 labels and relabels open issues. `--delete-old` then deletes the retired labels (`design:architect`, `design:arena`, `review-strong`, `area:e2e`, `secops`, `needs-info`, `owner-action`, `ready-for-human`, `bug`, `hotfix`, `incident` and the rest listed in its `RETIRED` table).
+- `script/agent-team.sh project <dir> --labels` creates the 22 labels and the four `status:` labels on the GitHub remote of a new project. The names come from `issue-labels-migrate.py --print-labels`, so the two scripts never drift. It does not relabel issues; run `issue-labels-migrate.py OWNER/REPO --apply` for that.
+- `script/issue-labels-migrate.py OWNER/REPO` prints counts as a dry run. `--apply` creates the 22 labels and relabels open issues. `--delete-old` then deletes the retired labels (`design:architect`, `design:arena`, `review-strong`, `area:e2e`, `secops`, `needs-info`, `owner-action`, `ready-for-human`, `bug`, `hotfix`, `incident` and the rest listed in its `RETIRED` table).
 - `docs/agents/triage-labels.md` is a pointer to this page. `agent-team.sh` and a project's own `docs/agents/` expect that path, so it stays.

@@ -1,6 +1,6 @@
 # Triage Labels
 
-One label set of 20 labels serves every repo of the team. `script/fleet-watch.py` reads it to pick, order and route work without a coordinator turn. A normal ready issue carries only `ready-for-agent` and `P2`.
+One label set of 22 labels serves every repo of the team. `script/fleet-watch.py` reads it to pick, order and route work without a coordinator turn. A normal ready issue carries only `ready-for-agent` and `P2`.
 
 ## The five canonical triage roles
 
@@ -38,7 +38,7 @@ Every `ready-for-agent` issue carries one of these. The default is `P2`.
 
 A bug gets the P label of its impact, not `P0` by default. There are no `bug` or `enhancement` labels.
 
-## Routing (8)
+## Routing (10)
 
 No routing label means `fullstack-dev` on the Workhorse tier.
 
@@ -51,7 +51,9 @@ No routing label means `fullstack-dev` on the Workhorse tier.
 | `role:ops`     | Runs as release-manager (architect-pm tier with `size:L`).                                   |
 | `role:secops`  | Runs as secops-finops.                                                                       |
 | `role:growth`  | Runs as sales-marketing.                                                                     |
+| `role:ux`      | Runs as ux-uat.                                                                              |
 | `role:support` | Runs as support-csm.                                                                         |
+| `role:muggle`  | Code-blind walk. The coordinator starts it by hand; fleet-watch never does.                  |
 
 The role picks the provider and model through `usage-gate.py pick --role`. Labels never name a provider or a model.
 
