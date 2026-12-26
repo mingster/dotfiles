@@ -13,9 +13,16 @@ agent_state_dir=${AGENT_STATE_DIR:-$HOME/agent-state}
 
 die() { echo "setup-db-tunnel: $*" >&2; exit 2; }
 
-from_config() { # <key>: db_tunnel.<key>, or nothing
-  local cfg=${FLEET_PULL_CONFIG:-$agent_state_dir/fleet-pull.json}
-  [ -n "${FLEET_PULL_CONFIG:-}" ] || [ -f "$cfg" ] || cfg="$here/fleet-pull.config.json"
+from_config() { # <key>: db_tunnel.<key>, or nothing. The config file order is the one worker-startup.sh uses.
+  local cfg=${FLEET_PULL_CONFIG:-} shared="$agent_state_dir/fleet-config.json"
+  if [ -z "$cfg" ]; then
+    cfg="$here/fleet-pull.config.json"
+    if [ -f "$agent_state_dir/fleet-pull.json" ]; then
+      cfg="$agent_state_dir/fleet-pull.json"
+    elif [ -f "$shared" ] && jq -e 'has("repos") or has("hosts")' "$shared" >/dev/null 2>&1; then
+      cfg=$shared
+    fi
+  fi
   [ -f "$cfg" ] || return 0
   jq -r --arg k "$1" '.db_tunnel[$k] // empty' "$cfg" || die "cannot read db_tunnel in $cfg"
 }

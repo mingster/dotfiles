@@ -116,6 +116,15 @@ check "config fills the ports" has '127.0.0.1:16000:127.0.0.1:5432'
 check "config fills the host" has '<string>cfg-db</string>'
 run --dry-run --local-port 16001
 check "a flag overrides the config" has '127.0.0.1:16001:127.0.0.1:5432'
+mkdir -p "$tmp/agent-state"
+echo '{"hosts": [], "db_tunnel": {"host": "shared-db", "local_port": 16002, "remote_port": 5432}}' >"$tmp/agent-state/fleet-config.json"
+export AGENT_STATE_DIR="$tmp/agent-state"
+unset FLEET_PULL_CONFIG
+run --dry-run
+check "the shared fleet config is read when there is no fleet-pull.json" has '<string>shared-db</string>'
+cp "$tmp/config.json" "$tmp/agent-state/fleet-pull.json"
+run --dry-run
+check "fleet-pull.json comes first" has '<string>cfg-db</string>'
 
 echo "setup-db-tunnel: $pass passed, $fail failed"
 [ "$fail" = 0 ]
