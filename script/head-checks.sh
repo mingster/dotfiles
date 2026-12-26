@@ -21,6 +21,7 @@
 # Worktree (#3038): each run gets its own _checks-run-<pid>-<rand> worktree and removes it on exit, so runs never wait for each other here.
 # HEAD_CHECKS_NM_CACHE=0 turns off the node_modules cache, which is keyed by the sha256 of the app dir's bun.lock.
 # HEAD_CHECKS_DB_TIMEOUT_MS (default 15000): the per-test timeout `bun test` gets in a database step, instead of Bun's own 5000 (#2897).
+# HEAD_CHECKS_DB_SLOTS (default 2): how many checkouts on the database host take database steps at the same time (#3039).
 set -euo pipefail
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # Step output is arbitrary bytes. BSD sed aborts with "illegal byte sequence" when the locale cannot read them (#1633).
@@ -141,6 +142,8 @@ name=$(basename "${remote:-$repo}" .git)
 [[ "$name" =~ ^[a-zA-Z0-9._-]+$ ]] || usage "invalid repository name"
 db_timeout_ms=${HEAD_CHECKS_DB_TIMEOUT_MS:-15000}
 [[ "$db_timeout_ms" =~ ^[1-9][0-9]*$ ]] || usage "HEAD_CHECKS_DB_TIMEOUT_MS must be a positive whole number of milliseconds"
+db_slots=${HEAD_CHECKS_DB_SLOTS:-2}
+[[ "$db_slots" =~ ^[1-9][0-9]*$ ]] || usage "HEAD_CHECKS_DB_SLOTS must be a positive whole number"
 log=$(mktemp); receipt=$(mktemp)
 # Fixed cap on the posted receipt; GitHub rejects a comment body over 65536 characters.
 receipt_cap=${HEAD_CHECKS_RECEIPT_CAP:-20000}
@@ -765,7 +768,8 @@ db_app_dir() {
   printf '%s' "$dir"
 }
 # db_step_runner <expanded command>: prints the remote-heavy argv tokens, one per line, when the step must go to the
-# database host; prints nothing when it runs here. Returns 1 (a host fault) when it can run nowhere.
+# database host (without the --dir values, which db_lock_acquire picks); prints nothing when it runs here.
+# Returns 1 (a host fault) when it can run nowhere.
 db_step_runner() {
   [[ "$1" =~ $db_marker_re || "$1" =~ $db_step_re ]] || return 0
   # The probe is a command line (HEAD_CHECKS_DB_PROBE overrides it in tests). A missing pg_isready counts as no server.
@@ -776,7 +780,7 @@ db_step_runner() {
   if [ -z "$db_remote_host" ] || [ -z "$db_remote_repo_dir" ] || [ -z "$db_remote_dir" ]; then
     return 1
   fi
-  printf '%s\n' bash "${HEAD_CHECKS_REMOTE_HEAVY:-$script_dir/remote-heavy.sh}" --host "$db_remote_host" --repo-dir "$db_remote_repo_dir" --dir "$db_remote_dir" --sub "$(db_app_dir)" --max-wait "${HEAD_CHECKS_DB_GATE_WAIT_SECONDS:-600}" --
+  printf '%s\n' bash "${HEAD_CHECKS_REMOTE_HEAVY:-$script_dir/remote-heavy.sh}" --host "$db_remote_host" --repo-dir "$db_remote_repo_dir" --sub "$(db_app_dir)" --max-wait "${HEAD_CHECKS_DB_GATE_WAIT_SECONDS:-600}"
 }
 # db_wait_receipt <step output>: the remote heavy-gate's wait for admission, so the audit can split wait from run time.
 db_wait_receipt() {
@@ -784,18 +788,31 @@ db_wait_receipt() {
   waited=$(logsed -n 's/^heavy-gate: waited \([0-9]*\)s for admission$/\1/p; s/^heavy-gate: wait cap of \([0-9.]*\)s reached.*/\1/p; s/^remote-heavy: wait cap of \([0-9]*\)s reached.*/\1/p' "$1" | tail -1)
   [ -z "$waited" ] || printf 'Remote wait: %ss\n' "$waited"
 }
-# db_lock_acquire: one run at a time may use the remote database-step checkout.
+# db_lock_acquire: take one of the HEAD_CHECKS_DB_SLOTS checkouts on the database host: <dir>, <dir>-2, ... (#3039).
+# Sets db_dir_args to that slot's --dir, then the other slots': the lock covers this host only, so remote-heavy.sh
+# moves on to the next slot when another calling host already uses the first one.
 # Waits up to HEAD_CHECKS_DB_WAIT_SECONDS (default HEAD_CHECKS_WAIT_SECONDS); returns 1 when it stays busy.
 db_lock_acquire() {
-  local key attempt=0 limit
+  local key attempt=0 limit slot dir
+  local -a dirs=()
   db_remote_load # db_step_runner ran in a subshell, so load the host here for the lock key
   limit="${HEAD_CHECKS_DB_WAIT_SECONDS:-$wait_seconds}"
   [[ "$limit" =~ ^[0-9]+$ ]] || usage "HEAD_CHECKS_DB_WAIT_SECONDS must be a whole number"
-  key=$(printf '%s_%s' "$db_remote_host" "$db_remote_dir" | tr -c 'A-Za-z0-9._\n' '_')
+  for ((slot = 1; slot <= db_slots; slot++)); do
+    [ "$slot" -eq 1 ] && dirs+=("$db_remote_dir") || dirs+=("${db_remote_dir%/}-$slot")
+  done
   while :; do
-    db_lock="$HOME/orca/workspaces/$name/_db-$key.lock"
-    if lock_acquire "$db_lock"; then printf '%s\n' "$$" > "$db_lock/pid"; return 0; fi
-    db_lock=""
+    for slot in "${dirs[@]}"; do
+      key=$(printf '%s_%s' "$db_remote_host" "$slot" | tr -c 'A-Za-z0-9._\n' '_')
+      db_lock="$HOME/orca/workspaces/$name/_db-$key.lock"
+      if lock_acquire "$db_lock"; then
+        printf '%s\n' "$$" > "$db_lock/pid"
+        db_dir_args=(--dir "$slot")
+        for dir in "${dirs[@]}"; do [ "$dir" = "$slot" ] || db_dir_args+=(--dir "$dir"); done
+        return 0
+      fi
+      db_lock=""
+    done
     [ "$attempt" -lt $((limit * 2)) ] || return 1
     attempt=$((attempt+1)); sleep 0.5
   done
@@ -929,13 +946,13 @@ while IFS= read -r command || [ -n "$command" ]; do
     # remote-heavy.sh leaves the command in the app sub directory; checks lines are written for the checkout root.
     remote_cmd=$expanded
     [ "$(db_app_dir)" = . ] || remote_cmd=$'cd "$(git rev-parse --show-toplevel)"\n'$expanded
-    [ ${#db_prefix[@]} -eq 0 ] || runner=( "${db_prefix[@]}" env "${step_env[@]}" bash -euo pipefail -c "$remote_cmd" )
     if [ ${#db_prefix[@]} -gt 0 ] && ! db_lock_acquire; then
       check_result=INFRA
-      printf 'Result: host busy; another run holds the database host checkout (%s) and the wait ran out, so the database step did not run. Not a verdict on the code; rerun Checks.\nDuration: 0s\n' "$db_remote_host" >> "$log"
+      printf 'Result: host busy; other runs hold every database host checkout (%s) and the wait ran out, so the database step did not run. Not a verdict on the code; rerun Checks.\nDuration: 0s\n' "$db_remote_host" >> "$log"
       rm -f "$output"
       exit 1
     fi
+    [ ${#db_prefix[@]} -eq 0 ] || runner=( "${db_prefix[@]}" "${db_dir_args[@]}" -- env "${step_env[@]}" bash -euo pipefail -c "$remote_cmd" )
   else
     printf 'Result: host fault; this host has no reachable local Postgres (probe: %s) and no head_checks_remote database host is configured, so the database step did not run. Not a pass; run the head checks on the database host.\nDuration: 0s\n' "${HEAD_CHECKS_DB_PROBE:-pg_isready -q -t 2}" >> "$log"
     rm -f "$output"

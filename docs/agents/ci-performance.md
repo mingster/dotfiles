@@ -150,6 +150,10 @@ A fresh worktree has no `node_modules`, so a passing run saves its copy for the 
 5. Files a tool generates inside `node_modules`, such as a Prisma client, come from the run that saved the entry. Generate them again in a step when their source can change without `bun.lock`.
 6. Set `HEAD_CHECKS_NM_CACHE=0` to neither read nor write the cache. If you suspect a bad entry, run once with this set and compare.
 
+## Two database checkouts on the database host (#3039)
+
+`HEAD_CHECKS_DB_SLOTS` (default `2`, a positive whole number) sets how many database steps can run on the database host at the same time. Slot 1 is the configured `head_checks_remote` `dir`, and the others are `<dir>-2`, `<dir>-3` and so on, created on first use. A run takes the first free slot and waits only when every slot is busy. The other slots go along as fallbacks, so two calling hosts that both pick slot 1 still run at the same time. Each slot has its own lock: `_db-<host>_<slot dir>.lock` on the calling host and `<slot dir>.lock` on the database host. When every slot stays busy past the wait limit, the run posts `Checks: INFRA` with `host busy`. A value such as `0` or `abc` stops the run before its first step. Set it to `1` when a project's database step uses a fixed database name or port, because two such steps cannot run together.
+
 ## Self regression guard
 
 `script/tests/check-ci-perf-guards.test.sh` enforces the invariants above (conditional `setup-bun`, explicit mappings, 8 shard matrix with `SELECT_SCRIPT_TESTS_FIRST`, conditional `apt-get`, and parallel `xargs -P 4`), verifies that required check names (`script-tests` and `shellcheck`) stay intact, and runs 8 negative mutation tests to prove every guard catches regressions. It runs automatically in CI whenever `.github/workflows/checks.yml`, `script/shellcheck-dotfiles.sh`, or `script/select-changed-script-tests.sh` changes.
