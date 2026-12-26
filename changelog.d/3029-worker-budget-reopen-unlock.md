@@ -1,0 +1,1 @@
+- Worker budget hook: a finished worker that Orca reopens with a follow-up message can work again without a manual `--dispatch-id` resend, and locks again after its next `worker_done`, also when the follow-up has its own dispatch id. A locked worker can still run `orca orchestration check`, and new mail there unlocks it (#3029).
