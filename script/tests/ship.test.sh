@@ -234,7 +234,7 @@ else
   bad "tagged same-family different model ships" "rc=$SHIP_RC out=$SHIP_OUT"
 fi
 
-# #3062: the tag counts only as the last word of the Verdict line or as a whole "Tag:" line, never inside other text.
+# #3062: the tag counts only as the last word of the Verdict line or alone on a line, with or without "Tag:", never inside other text.
 tag_case() { # <pr> <ship|refuse> <name> <verdict line suffix> <rest of the comment>
   local n=$1 want=$2 name=$3 h
   mf_pr_add "$n" "feat-tag-$n" "Body"
@@ -257,7 +257,9 @@ tag_case 30621 refuse "prose that says the Verdict is not tagged refuses" "" \
   $'\nNote: it is not tagged same-family-different-model, because another family is available.'
 tag_case 30622 refuse "a Tag: line with more text after the tag refuses" "" $'Tag: same-family-different-model was not used'
 tag_case 30623 refuse "a Tag: phrase in the middle of a line refuses" "" $'Note: no Tag: same-family-different-model'
-tag_case 30624 refuse "a bare tag line without Tag: refuses" "" $'same-family-different-model'
+tag_case 30624 ship "the bare tag alone on a line ships" "" $'Command: true\n\n  same-family-different-model \r\nNote: checked.'
+tag_case 30627 refuse "a line that starts with the bare tag and goes on refuses" "" $'same-family-different-model was not used'
+tag_case 30628 refuse "a sentence that ends with the tag refuses" "" $'Note: not tagged same-family-different-model'
 tag_case 30625 ship "the tag at the end of the Verdict line ships" " same-family-different-model" ""
 tag_case 30626 ship "a Tag: line below the notes ships" "" $'Command: true\n\nNote: checked.\nTag: same-family-different-model\r'
 

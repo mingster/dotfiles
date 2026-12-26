@@ -5,8 +5,8 @@
 # Lanes: code and script PRs need a verifier Verdict: PASS whose agent and model differ from the builder's,
 # except in the Review only lanes below (docs only, tier 0, size:S, dotfiles size:M, size:M backend)
 # (PR body line "Builder: agent=<a> model=<m>"). The same model family is refused unless the Verdict
-# comment is tagged same-family-different-model (the whole line "Tag: same-family-different-model", or that word
-# at the end of the Verdict line; other text never counts, #3062). The body also needs checked Acceptance and a
+# comment is tagged same-family-different-model (alone on a line, with or without "Tag: " before it, or
+# as the last word of the Verdict line; other text never counts, #3062). The body also needs checked Acceptance and a
 # ## Self-check with a command and its output. A Review: FAIL at the merge head refuses the merge
 # unless a later Review: PASS for that head from the model that posted the FAIL, a Countersign, or a Verdict
 # quoting the FAIL line as "> <line>" with a "Does not hold: <why>" line (verdict lane only) covers it (#1770).
@@ -513,8 +513,8 @@ verdict_re='^Verdict: (PASS\+NOTES|PASS|FAIL) head=([0-9a-f]{40}) verifier=([a-z
 
 # Newest un-roled (qa) Verdict comment (exact post-verdict.sh first-line shape) into verdict_status, verdict_head, v_agent, v_model.
 # A flagged (edited or minimized) comment counts only when it is a FAIL. Empty verdict_status means none.
-# v_tag is set only by the tag at the end of the Verdict line (cut off before the line is matched) or by a whole
-# "Tag: same-family-different-model" line, so notes that only mention the tag never set it (#3062).
+# v_tag is set only by the tag at the end of the Verdict line (cut off before the line is matched) or by a line that
+# holds nothing but the tag, with or without "Tag: ", so notes that only mention the tag never set it (#3062).
 load_newest_verdict() {
   verdict_status="" verdict_head="" v_agent="" v_model="" v_tag=""
   while IFS= read -r flagged && IFS= read -r line && IFS= read -r tag; do
@@ -532,7 +532,7 @@ load_newest_verdict() {
   done < <(jq -r '"same-family-different-model" as $t
     | [ .comments[]? | (.body // "" | split("\n")) as $ls | ($ls[0] // "") as $first
         | {f: ((.includesCreatedEdit // false) or (.isMinimized // false)), l: ($first | rtrimstr(" " + $t)),
-           tag: (if ($first | endswith(" " + $t)) or any($ls[1:][]; test("^Tag: " + $t + "\\s*$")) then $t else "" end)} ]
+           tag: (if ($first | endswith(" " + $t)) or any($ls[1:][]; test("^\\s*(Tag: )?" + $t + "\\s*$")) then $t else "" end)} ]
     | reverse[] | .f, .l, .tag' <<<"$info")
 }
 

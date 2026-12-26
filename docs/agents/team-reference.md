@@ -27,7 +27,13 @@ Required PR body sections:
 
 ## Same family Verdict tag
 
-`script/ship.sh` refuses a qa Verdict from the builder's own model family unless the Verdict is tagged. The tag counts in two places only: a line that holds nothing but `Tag: same-family-different-model` (with `post-verdict.sh`, put it on its own line in `--notes`), or `same-family-different-model` as the last word of the first `Verdict:` line. A mention anywhere else, such as "not tagged same-family-different-model", or the bare word on its own line, does not count.
+`script/ship.sh` refuses a qa Verdict from the builder's own model family unless the Verdict is tagged. The tag counts in three places only:
+
+- `Tag: same-family-different-model` on its own line (with `post-verdict.sh`, put it on its own line in `--notes`). Prefer this form.
+- `same-family-different-model` alone on its own line. Spaces around it are fine.
+- `same-family-different-model` as the last word of the first `Verdict:` line.
+
+A mention inside a sentence, such as "not tagged same-family-different-model", does not count.
 
 ## Allowed files paths
 

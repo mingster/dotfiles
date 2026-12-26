@@ -1,1 +1,1 @@
-Fix: `ship.sh` accepts the `same-family-different-model` tag on a qa Verdict only as a whole `Tag: same-family-different-model` line or as the last word of the `Verdict:` line. Notes that only mention the tag no longer let a same family Verdict through (#3062).
+Fix: `ship.sh` accepts the `same-family-different-model` tag on a qa Verdict only alone on its own line (with or without `Tag:`) or as the last word of the `Verdict:` line. Notes that only mention the tag no longer let a same family Verdict through (#3062).
