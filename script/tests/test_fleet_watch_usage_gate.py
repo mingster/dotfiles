@@ -163,10 +163,10 @@ class ProviderPause(Base):
         self.assertNotIn('grok', model)
         self.assertNotEqual(agent, 'grok')
 
-    def test_a_claude_built_pr_gets_a_grok_verifier_before_antigravity_after_the_pause(self):
-        # Grok, then Antigravity (#2439): Grok once its pause ends.
+    def test_a_claude_built_pr_gets_antigravity_verifier_even_after_grok_pause_ends(self):
+        # Owner 2026-12-26 (#3055): Grok is omitted from automatic pick chains even after a pause ends.
         agent, model, _tag = self.pick_verifier('2000-01-01')
-        self.assertEqual((agent, model), ('grok', 'grok-4.7'))
+        self.assertEqual((agent, model), ('antigravity', 'gemini-4-neon-high'))
 
 
 if __name__ == '__main__':
