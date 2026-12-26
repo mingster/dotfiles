@@ -153,4 +153,18 @@ check "home cli orca wins over fallbacks" test "$(used "$base_path")" = from-hom
 rm "$HOME/.orca/cli/bin/orca"
 check "first fallback wins over the second" test "$(used "$base_path")" = from-fallback-1
 
+# 13. ORCA_FALLBACK_BINS unset: app_path finds the app in either app folder; with no app the skip line stays.
+default_run() { # <home> <app dirs> <output>
+  : > "$ORCA_LOG"
+  (unset ORCA_FALLBACK_BINS
+    export HOME="$1" APP_PATH_DIRS="$2"; mkdir -p "$HOME"
+    PATH="$base_path" DOTFILES="$D" bash "$ROOT/script/setup-agent-skills.sh" > "$3" 2>&1)
+}
+named_orca "$tmp/apps-old/Orca.app/Contents/Resources/bin/orca" from-old-folder
+default_run "$tmp/home9" "$tmp/apps-new $tmp/apps-old" "$tmp/setup9.out"
+check "default lookup finds the app in the second app folder" has 'from-old-folder skills install --all' "$ORCA_LOG"
+default_run "$tmp/home10" "$tmp/apps-new" "$tmp/setup10.out"; rc=$?
+check "default lookup with no app exits 0" test "$rc" -eq 0
+check "default lookup with no app prints the skip line" has 'orca not found, skipping bundled Orca skills' "$tmp/setup10.out"
+
 [ "$fails" -eq 0 ] && echo "PASS" || { echo "$fails failure(s)"; exit 1; }
