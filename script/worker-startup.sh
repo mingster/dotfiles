@@ -647,9 +647,9 @@ lock_mtime() { # <path> -> epoch seconds of the last change
 # Remove the lock only when this process owns it, so a start never frees another holder's lock.
 release_startup_lock() {
   [ -n "${STARTUP_LOCK_DIR:-}" ] || return 0
-  if [ "$(cat "$STARTUP_LOCK_DIR/pid" 2>/dev/null || true)" = "$$" ]; then
-    rm -rf "$STARTUP_LOCK_DIR"
-  fi
+  case "$(cat "$STARTUP_LOCK_DIR/pid" 2>/dev/null || true)" in
+    "$$"|'') rm -rf "$STARTUP_LOCK_DIR" ;; # no pid: this start ended between its mkdir and its pid write (#3051)
+  esac
   STARTUP_LOCK_DIR=
 }
 
