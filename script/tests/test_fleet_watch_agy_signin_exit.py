@@ -329,7 +329,14 @@ class FleetWatchFeedsTheScreen(unittest.TestCase):
         self.assertEqual(until, now + WEEK)
         self.assertEqual(ug.grok_blocked_until(now + 3600, self.path), now + WEEK)
         gate = os.path.join(os.path.dirname(fw.__file__), 'usage-gate.py')
-        out = subprocess.run([sys.executable, gate, 'check', '--provider', 'grok'], capture_output=True, text=True)
+        # Strip committed pauses so this test checks the weekly-limit block (#3055).
+        cfg_path = os.path.join(tempfile.mkdtemp(), 'usage-gate.config.json')
+        with open(os.path.join(os.path.dirname(fw.__file__), 'usage-gate.config.json')) as src:
+            cfg = {k: v for k, v in json.load(src).items() if k != 'pauses'}
+        with open(cfg_path, 'w') as dst:
+            json.dump(cfg, dst)
+        env = dict(os.environ, USAGE_GATE_CONFIG=cfg_path)
+        out = subprocess.run([sys.executable, gate, 'check', '--provider', 'grok'], capture_output=True, text=True, env=env)
         self.assertIn('blocked', out.stdout)
         self.assertIn('weekly limit', out.stdout)
 

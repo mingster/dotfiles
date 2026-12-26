@@ -14,39 +14,41 @@ worker_ceilings in the config caps every role but elon below its ceiling: check,
 automatic start is blocked by the daily cap; manual and coordinator starts never are, they
 get the note "pacing: prefer a lighter model".
 show [--json] includes the exact source and reading age; pick --role ROLE retains
-its existing flags. Builder roles (fullstack-dev and Light) walk Claude, then Antigravity only when Claude
-is blocked, which reserves Antigravity quota for the coordinator (owner 2026-12-11, #2439). Broad fullstack-dev
-work is Claude Opus, Antigravity gemini-helium-high, then Grok on a grok_hosts host with a free slot;
-fullstack-dev --sensitive is Claude Opus high, then Antigravity gemini-helium-high, never Grok (owner 2026-12-13,
-#2509; owner 2026-12-20, #2727). A Light role takes no Grok unless --bounded. elon walks Antigravity, then Claude; sales-marketing and ux-uat walk only
+its existing flags. Owner decision 2026-12-26 (#3055): Grok is demoted from automatic routing across
+builders, Light, verifiers and every other role, and paused in usage-gate.config.json until the owner
+re-enables it. Builder roles (fullstack-dev and Light) walk Claude, then Antigravity only when Claude
+is blocked, which reserves Antigravity quota for the coordinator (owner 2026-12-11, #2439). Broad and
+--bounded fullstack-dev work is Claude Opus, then Antigravity gemini-helium-high;
+fullstack-dev --sensitive is Claude Opus high, then Antigravity gemini-helium-high (owner 2026-12-13,
+#2509; owner 2026-12-20, #2727). Light takes Haiku, then Antigravity gemini-helium-high, with or without
+--bounded. elon walks Antigravity, then Claude; sales-marketing and ux-uat walk only
 Claude Opus high, then Antigravity gemini-4-neon-high, and a preset naming neither exits 4 (owner 2026-12-19, #2672; 2026-12-21, #2794);
-every other role walks Claude, then Antigravity, then Grok grok-4.7, nothing after.
+every other role walks Claude, then Antigravity, never Grok in automatic pick chains.
 pick --skip-model MODEL drops a Claude model that has no quota or was refused. Avoid and skip compare Claude
 models with claude_model(), so claude-fable-5-2-high is fable (#2499).
 pick --failed PROVIDER:MODEL (repeatable, #2533) skips that exact pair, which failed or timed out; the rest of its
 family stays eligible. A malformed value exits 2. pick --json gives every candidate cli_args, the model and effort
 flags its own CLI takes, so callers never rewrite them. A preset entry's max_per_host sets the Grok live limit.
-When all three are blocked, pick reports queue.
-pick --bounded (task-fit routing, owner 2026-12-05, #2372): a bounded fullstack-dev or Light unit takes Grok first
-when a Grok slot is free on a grok_hosts host, then Claude, then Antigravity. --sensitive and Strong units ignore it.
+When all eligible providers are blocked, pick reports queue (exit 3).
+pick --bounded (kept for caller compatibility): ignored for Grok selection since 2026-12-26 (#3055);
+builders walk Claude, then Antigravity. --sensitive and Strong units ignore it.
 pick --tier strong (size:L) is Claude Fable, Opus, then Antigravity gemini-helium-high, and wins over --sensitive.
 pick --tier medium (size:M) is Claude Opus, then Sonnet; --sensitive wins over it.
-pick --no-ui (same): a qa-sdet or reviewer pick for a PR with no UI file takes Grok first when its gate
-allows (owner 2026-12-13, #2539), then the rest of the verifier order. Other roles ignore it.
+pick --no-ui (kept for caller compatibility): ignored for Grok selection since 2026-12-26 (#3055);
+qa-sdet and reviewer keep the standard VERIFIERS order.
 The verifier of a PR (qa-sdet, reviewer) comes from VERIFIERS, one table of builder family to
 ordered verifier families (owner 2026-11-21, #1305; ADR 0003, qa-sdet only; owner 2026-11-28, #2051: the cold reviewer
-has the same order): a Claude builder gets Grok when a Grok slot is free, else Antigravity (#2439), else a
-different Claude model; an Antigravity builder gets Claude, then Grok only when Claude is blocked, then
-Antigravity's own claude-opus-5-5-high and claude-sonnet-5-5-high as last resort (#2700, #2790); a Grok
-builder gets Claude, then Antigravity Gemini (owner 2026-12-02, #2300; #2640; #2790). A Grok verifier needs a free slot: under GROK_MAX_LIVE live grok workers, and the
-target host (pick --host, else any host) listed in grok_hosts of the fleet pull config when it has that key. A Grok reviewer runs on this host, so it needs the grok CLI on PATH (#2539). Usage left
-is not compared. Strong roles other than qa-sdet never select Grok.
+has the same order; owner 2026-12-26, #3055: Grok omitted): a Claude builder gets Antigravity (gemini-4-neon-high),
+else a different Claude model; an Antigravity builder gets Claude, then Antigravity's own claude-opus-5-5-high and
+claude-sonnet-5-5-high as last resort (#2700, #2790); a Grok builder gets Claude, then Antigravity Gemini
+(owner 2026-12-02, #2300; #2640; #2790). Usage left is not compared. Strong roles never select Grok automatically.
 pick drops a provider with fewer weekly points left than low_headroom_pct (config, default 10; per account for
 combined Claude) when a measured healthy one is allowed; with none, it still picks and reports low_headroom
 (#2819). A provider with no reading (Grok, a blind Antigravity pool) is neither low nor proof of health.
-A Grok "402 usage balance exhausted" reply, fed to `exhausted --agent grok`, blocks Grok for 1 hour (#2224).
-Grok has no usage API: check --provider grok allows a start only while the host has fewer than
-GROK_MAX_LIVE (2) live grok workers (Orca worker state).
+A Grok "You hit your weekly limit" screen blocks Grok for 1 week (#2262) and a "402 usage balance exhausted"
+reply blocks Grok for 1 hour (#2224) when fed to `exhausted --agent grok`.
+Grok has no usage API: check --provider grok refuses with exit 3 while paused in usage-gate.config.json;
+when unpaused, it allows a start only while the host has fewer than GROK_MAX_LIVE (2) live grok workers (Orca worker state).
 A "pauses" entry in the config (provider, until YYYY-MM-DD, reason, optional match_family) makes check
 and pick treat that provider as blocked until the date. By default it matches only the provider name
 (not another provider serving the same model family) unless match_family is true.
@@ -120,12 +122,14 @@ GROK_EXHAUSTED_COOLDOWN = 3600  # owner 2026-12-01 (#2224): a Grok 402 blocks Gr
 GROK_WEEKLY_RE = re.compile(r"^[^\w]{0,6}you(?:'ve| have)? hit your weekly limit\b", re.I)
 GROK_WEEKLY_MAX_LINE = 100
 GROK_WEEKLY_COOLDOWN = 7 * 86400  # the screen names no reset time, so the block covers a full week
-# Verifier table (#1305, ADR 0003): builder family -> verifier families, first allowed one wins.
+# Verifier table (#1305, ADR 0003; owner 2026-12-26, #3055: Grok demoted from automatic routing):
+# builder family -> verifier families, first allowed one wins.
 # A family not listed is never a verifier for that builder.
-# A Claude builder takes Grok, then gemini last, which keeps Antigravity quota for the coordinator (#2439).
+# A Claude builder takes Gemini (gemini-4-neon-high), never Grok; an Antigravity builder takes
+# Claude (then Antigravity's own Claude pool as last resort); a Grok builder takes Claude, then Gemini.
 VERIFIERS = {
-    "claude": ("grok", "gemini"),
-    "gemini": ("claude", "grok"),
+    "claude": ("gemini",),
+    "gemini": ("claude",),
     "grok": ("claude", "gemini"),
 }
 # The cold reviewer (pr-review.sh) uses the same order since 2026-11-28 (#2051).
@@ -1662,11 +1666,10 @@ def grok_hosts():
 VERIFIER_ROLES = ("reviewer", "qa-sdet")
 REVIEWER_STRONG_ROLE = "reviewer_strong"
 REVIEWER_LIGHT_ROLE = "reviewer_light"
-# Built-in chain for docs-only, tier 0, and non-protected size:S PRs (#2750), avoiding preset drift.
+# Built-in chain for docs-only, tier 0, and non-protected size:S PRs (#2750; Grok omitted #3055), avoiding preset drift.
 REVIEWER_LIGHT_CHAIN = (
     {"provider": "antigravity", "model": "gemini-helium-high"},
     {"provider": "claude", "model": "haiku"},
-    {"provider": "grok", "model": "grok-4.7"},
 )
 
 
@@ -1880,14 +1883,11 @@ def grok_entry(chain):
 
 
 def order_builder_chain(chain, sensitive=False, bounded=False, grok_last=False):
-    """Claude, then Antigravity (owner 2026-12-11, #2439). A bounded unit that is not sensitive puts Grok first
-    (owner 2026-12-05, #2372). grok_last (broad fullstack-dev work, owner 2026-12-13, #2509) puts Grok after
-    Antigravity. A sensitive unit never takes Grok."""
+    """Claude, then Antigravity (owner 2026-12-11, #2439; owner 2026-12-26, #3055: Grok omitted from
+    automatic builder routing, including --bounded and broad fullstack-dev work)."""
     claude = [entry for entry in chain if entry.get("provider") == "claude"]
     antigravity = [entry for entry in chain if entry.get("provider") == "antigravity"]
-    first = bounded and not sensitive
-    last = grok_last and not sensitive and not first
-    return [*([grok_entry(chain)] if first else []), *claude, *antigravity, *([grok_entry(chain)] if last else [])]
+    return [*claude, *antigravity]
 
 
 _CLAUDE_MODELS = ("fable", "opus", "sonnet", "haiku")
@@ -2041,23 +2041,17 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     sensitive = sensitive or role in (STRONG_TIER_ROLE, SENSITIVE_ROLE)
     bounded = bounded and builder and not sensitive
     no_ui = no_ui and role in VERIFIER_ROLES and not builder
-    grok_last = role == "fullstack-dev" and not sensitive and not bounded
     if builder:
-        chain = order_builder_chain(chain, sensitive=sensitive, bounded=bounded, grok_last=grok_last)
-    elif role in ("qa-sdet", "reviewer", REVIEWER_LIGHT_ROLE, REVIEWER_STRONG_ROLE) and not any(entry["provider"] == "grok" for entry in chain):
-        chain = [*chain, grok_entry(chain)]
+        chain = order_builder_chain(chain, sensitive=sensitive, bounded=bounded, grok_last=False)
     if role == REVIEWER_STRONG_ROLE and avoid == "gemini":
-        # Append Strong Antigravity Claude after direct Claude and Grok so it is used only as last resort
-        # when both direct Claude CLI and Grok are unavailable (#2750, #2790).
+        # Append Strong Antigravity Claude after direct Claude so it is used only as last resort
+        # when direct Claude CLI is unavailable (#2750, #2790, #3055).
         chain = [*chain, *(entry for entry in AGY_CLAUDE_STRONG_VERIFIERS if entry not in chain)]
     elif verifiers is not None and avoid == "gemini":
         chain = [*chain, *(entry for entry in AGY_CLAUDE_VERIFIERS if entry not in chain)]
-    if no_ui:  # a non-UI PR tries Grok first, then the rest (owner 2026-12-13, #2539)
-        chain = [*(entry for entry in chain if entry["provider"] == "grok"),
-                 *(entry for entry in chain if entry["provider"] != "grok")]
+    # Owner 2026-12-26 (#3055): omit Grok (and retired Cursor) from automatic pick chains by default.
     chain = [entry for entry in chain
-             if entry["provider"] != "cursor"
-             and not (entry["provider"] == "grok" and role in STRONG_NO_GROK)]
+             if entry["provider"] not in ("cursor", "grok")]
     if role in SALES_ROLES:  # last, so no flag or preset tier brings a weaker model back (#2672, #2794)
         chain = [e for e in chain if (e["provider"], e["model"], e.get("effort")) in SALES_MODELS]
         if not chain:
@@ -2070,7 +2064,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
                             role=reported, **({"host": target} if target and entry["provider"] in ("grok", "claude") else {}),
                             **({"max_live": entry["max_per_host"]}
                                if entry["provider"] == "grok" and "max_per_host" in entry else {}))
-            if entry["provider"] == "grok" and (bounded or grok_last or (role == "qa-sdet" and (verifiers is not None or no_ui))):
+            if entry["provider"] == "grok" and (bounded or (role == "qa-sdet" and (verifiers is not None or no_ui))):
                 rows[key] = grok_verifier_row(rows[key], hosts)
             elif entry["provider"] == "grok" and role in ("reviewer", REVIEWER_STRONG_ROLE, REVIEWER_LIGHT_ROLE) and not grok_cli_here():
                 rows[key] = {**rows[key], "verdict": "blocked", "reason": "no grok CLI on this host"}
@@ -2120,9 +2114,6 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
                 candidate["eligible"] = False
         allowed = [pair for pair in allowed if not pair[1]["low_headroom"]]
     if verifiers is not None:
-        if no_ui:
-            first = ("grok",) if "grok" in verifiers else ()  # Grok first (#2539)
-            verifiers = (*first, *(f for f in verifiers if f not in first))
         allowed.sort(key=lambda pair: (is_agy_claude(pair[1]), verifiers.index(family(pair[1])), pair[0]))
     elif builder:
         # Non-Claude Antigravity, direct Claude, and Grok always rank ahead of Antigravity's Claude pool;
@@ -2173,9 +2164,9 @@ def main(argv=None):
     ap.add_argument("--sensitive", action="store_true",
                     help="a sensitive fullstack-dev unit (payments, wallet, ledger, auth, permissions, schema, Chinese UI, or two Antigravity failures): Claude opus high, then Antigravity gemini-helium-high, never Grok")
     ap.add_argument("--bounded", action="store_true",
-                    help="a bounded builder unit: Grok first when a slot is free on a grok_hosts host; ignored with --sensitive or --tier strong")
+                    help="kept for caller compatibility; ignored for Grok selection since 2026-12-26 (#3055)")
     ap.add_argument("--no-ui", action="store_true",
-                    help="a qa-sdet or reviewer pick for a PR with no UI file: Grok first when its gate allows")
+                    help="kept for caller compatibility; ignored for Grok selection since 2026-12-26 (#3055)")
     ap.add_argument("--avoid-family", choices=["claude", "gpt", "gemini", "composer", "grok"])
     ap.add_argument("--avoid-model", help="the builder's model: the same-family fallback never picks it")
     ap.add_argument("--skip-model", help="a Claude model with no quota or refused (fable, or a full id such as claude-fable-5-2): the pick never returns it and falls to the next entry")
@@ -2252,8 +2243,8 @@ def main(argv=None):
                     print(f"low_headroom: every allowed provider is under {low_headroom_floor():g} weekly points; "
                           f"picked {chosen['provider']} {chosen['model']} anyway", file=sys.stderr)
             else:
-                print(f"queue: Claude, Antigravity and Grok are all unavailable; earliest reset: "
-                      f"{result['blocked_until_local']}", file=sys.stderr)
+                print(f"queue: Claude and Antigravity are unavailable (Grok is demoted from automatic routing); "
+                      f"earliest reset: {result['blocked_until_local']}", file=sys.stderr)
         open_rows = [c for c in result["candidates"] if not c["excluded_family"]] or result["candidates"]
         return 0 if result["selected"] else (3 if all(c["verdict"] == "blocked" for c in open_rows) else 4)
     if a.cmd == "show" and not a.provider:

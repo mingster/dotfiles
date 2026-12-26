@@ -8,28 +8,28 @@ A start takes the first allowed entry (`usage-gate.py pick`; `~/.orca/presets.js
 
 | Role | Chain |
 | --- | --- |
-| fullstack-dev | Bounded non-sensitive (`--bounded`: `size:S`, `fullstack-dev-small`, docs, unit tests, single-domain CRUD with clear Allowed files): Grok `grok-4.7` when a `grok_hosts` slot is free, then Claude, then Antigravity `gemini-helium-high`. Broad non-sensitive (features, UI): Claude Opus medium, then Antigravity `gemini-helium-high`, then Grok with a free slot, then queue. Sensitive (`--sensitive`: payments, wallet, ledger, sign-in and permissions, schema changes, Traditional Chinese UI, or two Antigravity failures; preset `fullstack-dev-sensitive`): Claude Opus high, then Antigravity `gemini-helium-high`, never Grok. Strong or `size:L`: see Tiers, never Grok |
-| Light | With `--bounded`: Grok `grok-4.7` when a slot is free, then Claude `haiku`, then Antigravity `gemini-helium-high`. Without: Haiku, then Helium (`fullstack-dev-small`, `tiers.light.antigravity`) |
+| fullstack-dev | Bounded (`--bounded`: `size:S`, `fullstack-dev-small`, docs, unit tests, single-domain CRUD with clear Allowed files) and broad non-sensitive (features, UI): Claude Opus medium, then Antigravity `gemini-helium-high`, then queue. Sensitive (`--sensitive`: payments, wallet, ledger, sign-in and permissions, schema changes, Traditional Chinese UI, or two Antigravity failures; preset `fullstack-dev-sensitive`): Claude Opus high, then Antigravity `gemini-helium-high`, never Grok. Strong or `size:L`: see Tiers, never Grok |
+| Light | With or without `--bounded`: Claude `haiku`, then Antigravity `gemini-helium-high`, then queue (`fullstack-dev-small`, `tiers.light.antigravity`) |
 | elon | Antigravity `gemini-4-neon-high`, then Claude Fable medium, then Opus medium, never Grok (verify its effective model and effort) |
 | architect-pm | Claude, then Antigravity `gemini-4-neon-high`, never Grok |
 | secops-finops | Claude, then Antigravity `gemini-4-neon-high`, never Grok |
 | sales-marketing | Claude Opus high, then Antigravity `gemini-4-neon-high`, then queue. Never Sonnet, Haiku, a Light or medium model, or Grok; `usage-gate.py` drops others, even from a project preset |
 | ux-uat | Claude Opus high, then Antigravity `gemini-4-neon-high`, then queue. Never Sonnet, Haiku, a Light or medium model, or Grok; on-demand `role:ux` (same Strong chain as `sales-marketing`) |
 | qa-sdet | The verifier table below (also `reviewer` and `reviewer_strong`, Antigravity `gemini-4-neon-high`) |
-| Every other role | Claude, then Antigravity `gemini-helium-high` (`tech-lead`, `release-manager`, `support-csm`), then Grok `grok-4.7` (`release-manager` host SSH stays on Claude) |
+| Every other role | Claude, then Antigravity `gemini-helium-high` (`tech-lead`, `release-manager`, `support-csm`), then queue (`release-manager` host SSH stays on Claude) |
 
 Antigravity role split (owner 2026-12-20, #2727): Coordinator, Planner, Reviewer, Sales and UX roles (`elon`, `architect-pm`, `secops-finops`, `qa-sdet`, `sales-marketing`, `ux-uat`, `reviewer`, `reviewer_strong`) stay on `gemini-4-neon-high`; executors and Light (`fullstack-dev`, `fullstack-dev-sensitive`, `fullstack-dev-strong`, `fullstack-dev-small` / Light, `tech-lead`, `release-manager`, `support-csm`) use `gemini-helium-high`. Antigravity (`agy`) always prefers non Claude Gemini models ahead of any `antigravity/claude-*` model (owner 2026-12-21, #2790).
 
 `--sensitive` and Strong ignore `--bounded`. Complex debugging takes Claude (`fullstack-dev-debug`). A builder takes Antigravity only when Claude is blocked. Grill, root cause and audit workers pass `--avoid-family <coordinator family>`. Host caps set how many run. Antigravity has no Claude hooks or deny list: the `AGENTS.md` strike rule guards it.
 
-Grok (`--agent grok --model grok-4.7`) has no usage API: 2 live grok workers per host; `--on` needs a `grok_hosts` host. With every allowed provider blocked, `pick` queues (exit 3) until the earliest reset.
+Owner decision (2026-12-26, #3055): Grok exhausts its weekly token limit after roughly 10 jobs and has no usage API. Grok (`--agent grok --model grok-4.7`) is omitted from automatic `usage-gate.py pick` chains and paused in `script/usage-gate.config.json` until explicitly re-enabled by the owner. `--bounded` and `--no-ui` are accepted for caller compatibility and never select Grok. Explicit `--agent grok` runs only after the owner removes the pause (2 live grok workers per host; `--on` needs a `grok_hosts` host). With every allowed provider blocked, `pick` queues (exit 3) until the earliest reset.
 
-Verifier table. `--no-ui` (no UI file) puts Grok first for `qa-sdet` and cold review (`pr-review.sh`); a Grok builder never gets Grok:
+Verifier table. `--no-ui` keeps the same order since 2026-12-26 (#3055); a Grok builder never gets Grok:
 
 | Builder family | Verifiers, in order | When all are blocked |
 | --- | --- | --- |
-| Claude | Grok (`grok-4.7`, while the host has under 2 live grok workers and no 402 or weekly limit; `qa-sdet` needs a `grok_hosts` host), then Antigravity (`gemini-4-neon-high`) | A different Claude model, tagged `same-family-different-model` |
-| Antigravity | Claude (`fable` high, then `opus` high), then Grok (`grok-4.7`); with `--no-ui`: Grok, then Claude. Strictly last resort in all roles (including `reviewer_strong`) only when both direct Claude CLI and Grok are unavailable: Antigravity's Claude pool (`--agent antigravity --model claude-opus-5-5-high`, then `claude-sonnet-5-5-high`; `reviewer_strong` uses `claude-opus-5-5-high` only) | Queue until the earliest reset |
+| Claude | Antigravity (`gemini-4-neon-high`), never Grok | A different Claude model, tagged `same-family-different-model` |
+| Antigravity | Claude (`fable` high, then `opus` high). Strictly last resort in all roles (including `reviewer_strong`) only when direct Claude CLI is unavailable: Antigravity's Claude pool (`--agent antigravity --model claude-opus-5-5-high`, then `claude-sonnet-5-5-high`; `reviewer_strong` uses `claude-opus-5-5-high` only). Never Grok in automatic routing | Queue until the earliest reset |
 | Grok | Claude, then Antigravity Gemini (`gemini-4-neon-high`; `reviewer_light` uses `gemini-helium-high`). Never Grok, never Antigravity Claude | Queue until the earliest reset |
 
 Docs only units and one small script (about 100 changed lines, one script plus test, nothing touching money, sign in, hooks, merge or deploy gates), run on Light.
@@ -75,7 +75,7 @@ Neon takes broad, multi step Worktree jobs. Claude (Fable for hard cases, else S
 ## Saving quota
 
 - Small mechanical units (copy, one-file fixes) take the Light chain.
-- Bounded docs take `--agent grok --model grok-4.7` when a `grok_hosts` slot is free, then Claude, then Antigravity. Broad or ambiguous docs (also translation, deploys, Playground walkthroughs) start on `--agent antigravity --model gemini-4-neon-high`; before merge, audit its file list and new i18n keys (Gemini reformats files and copies English into tw and jp).
+- Bounded docs take Claude, then Antigravity (Grok `grok-4.7` is omitted from automatic routing since 2026-12-26, #3055). Broad or ambiguous docs (also translation, deploys, Playground walkthroughs) start on `--agent antigravity --model gemini-4-neon-high`; before merge, audit its file list and new i18n keys (Gemini reformats files and copies English into tw and jp).
 - Sales copy, positioning, pricing, and analysis (`bot:sales-agent`), plus blind UX/mobile walks, UI mockups (`UI-MOCKUP: PASS`), and Playground 6-vertical demo-data audits (`ux-uat`), stay Opus high (fallback Antigravity `gemini-4-neon-high`). Neon high search grounding may supplement market research, competitor prices and Taiwan merchant lookups: a source URL per fact, spot checked by sales-marketing, else unused.
 - Antigravity's Claude models have their own quota and are strictly a last resort after non Claude Antigravity Gemini models, direct Claude CLI, and Grok (`antigravity/claude-*` is never offered when any of those is available): on a startup quota message take the next provider, no retry.
 

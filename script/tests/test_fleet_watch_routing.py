@@ -39,13 +39,14 @@ gate = _load('pr-body-gate.py')
 
 
 class GrokVerifierPick(unittest.TestCase):
-    """dotfiles #1097: the verifier pick comes from the real usage gate, so a Claude-built PR gets a grok verifier."""
+    """dotfiles #1097, #3055: the verifier pick comes from the real usage gate; Grok is omitted so a Claude-built PR gets Antigravity."""
 
     def pick(self, avoid_family, avoid):
         with tempfile.TemporaryDirectory() as tmp:
             presets = Path(tmp) / 'presets.json'
             presets.write_text(json.dumps({'roles': {'qa-sdet': {'tier': 'strong', 'chain': [
                 {'provider': 'claude', 'model': 'opus', 'effort': 'high'},
+                {'provider': 'antigravity', 'model': 'gemini-4-neon-high'},
                 {'provider': 'cursor', 'model': 'grok-4.7-high'},
             ]}}}))
             orca = Path(tmp) / 'orca'
@@ -63,8 +64,8 @@ class GrokVerifierPick(unittest.TestCase):
                 data = fw.pick_role('qa-sdet', avoid_family=avoid_family)
         return fw.choose_pick(data, avoid=avoid)
 
-    def test_claude_built_pr_gets_a_grok_verifier(self):
-        self.assertEqual(self.pick('claude', ('claude', 'sonnet')), ('grok', 'grok-4.7', ''))
+    def test_claude_built_pr_gets_antigravity_verifier_never_grok(self):
+        self.assertEqual(self.pick('claude', ('claude', 'sonnet')), ('antigravity', 'gemini-4-neon-high', ''))
 
     def test_grok_built_pr_never_gets_a_grok_verifier(self):
         chosen = self.pick('grok', ('grok', 'grok-4.7'))

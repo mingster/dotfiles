@@ -1397,15 +1397,18 @@ class GrokOnHost2136(unittest.TestCase):
         with mock.patch.object(ug, "this_host", return_value="a"):
             self.assertIsNone(ug.remote_host("A"))  # matching this host stays case insensitive
 
-    def test_pick_uses_the_named_hosts_grok_count(self):
+    def test_pick_uses_the_named_hosts_claude_count_and_omits_grok(self):
         seen = []
         with mock.patch.object(ug, "run", side_effect=lambda provider, *a, **k: seen.append((provider, k.get("host")))
                                or {"provider": provider, "verdict": "blocked"}), \
                 mock.patch.object(ug, "load_presets", return_value={"roles": {"qa-sdet": {
-                    "chain": [{"provider": "grok", "model": "grok-4.7"}]}}}), \
+                    "chain": [{"provider": "claude", "model": "opus", "effort": "high"},
+                              {"provider": "grok", "model": "grok-4.7"}]}}}), \
                 mock.patch.object(ug, "grok_verifier_row", side_effect=lambda row, hosts: row):
-            ug.pick("qa-sdet", "claude", None, 95, 1, hosts=("B",))
-        self.assertIn(("grok", "B"), seen)
+            result = ug.pick("qa-sdet", None, None, 95, 1, hosts=("B",))
+        self.assertIn(("claude", "B"), seen)
+        self.assertNotIn("grok", [p for p, _ in seen])
+        self.assertEqual((result["selected"], result["queue"]), (None, True))
 
 
 class Pick(unittest.TestCase):
@@ -1581,18 +1584,27 @@ class Pick(unittest.TestCase):
         self.assertEqual((result["selected"]["provider"], result["selected"]["model"]),
                          ("antigravity", "gemini-helium-high"))
 
-    def test_claude_authored_pr_reviewer_pick_offers_grok(self):
+    def test_claude_authored_pr_reviewer_pick_omits_grok_and_uses_antigravity(self):
         path = os.path.join(os.path.dirname(__file__), "..", "..", ".orca", "presets.json")
         def fake_run(provider, *a, **k):
-            verdict = "allowed" if provider == "grok" else "blocked"
+            verdict = "allowed" if provider == "antigravity" else "blocked"
             return {"provider": provider, "verdict": verdict, "ceiling": 95, "weekly_used": 10}
         with mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": path}), \
                 mock.patch.object(ug, "run", side_effect=fake_run), \
                 mock.patch.object(ug, "antigravity_models", return_value=None):
             result = ug.pick("reviewer", "claude", None, 95, 1, avoid_provider="claude")
         self.assertEqual((result["selected"]["provider"], result["selected"]["model"]),
-                         ("grok", "grok-4.7"))
-        self.assertTrue(all(ug.family(c) != "claude" for c in [result["selected"]]))
+                         ("antigravity", "gemini-4-neon-high"))
+        self.assertNotIn("grok", [c["provider"] for c in result["candidates"]])
+
+        def only_grok_allowed(provider, *a, **k):
+            verdict = "allowed" if provider == "grok" else "blocked"
+            return {"provider": provider, "verdict": verdict, "ceiling": 95, "weekly_used": 10}
+        with mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": path}), \
+                mock.patch.object(ug, "run", side_effect=only_grok_allowed), \
+                mock.patch.object(ug, "antigravity_models", return_value=None):
+            blocked = ug.pick("reviewer", "claude", None, 95, 1, avoid_provider="claude")
+        self.assertEqual((blocked["selected"], blocked["queue"]), (None, True))
 
     def test_grok_authored_pr_reviewer_pick_is_claude(self):
         path = os.path.join(os.path.dirname(__file__), "..", "..", ".orca", "presets.json")
@@ -2596,13 +2608,13 @@ class BuilderCursorRoute(unittest.TestCase):
         status, out = self.flags("fullstack-dev", roles, {"claude": 96, "antigravity": 5, "cursor": 5})
         self.assertEqual((status, out), (0, "--agent antigravity --model gemini-4-neon-medium"))
 
-    def test_grok_comes_last_for_broad_work_and_never_for_a_sensitive_unit(self):
-        # owner 2026-12-13 (#2509): broad fullstack-dev work walks Claude, Antigravity, then Grok
+    def test_grok_is_omitted_for_broad_bounded_and_sensitive_fullstack_dev(self):
+        # owner 2026-12-26 (#3055): Grok is omitted from automatic pick chains; all blocked exits 3
         roles = {"fullstack-dev": {"tier": "workhorse", "pin": True, "chain": self.FS}}
         blocked = {"claude": 96, "antigravity": 96, "cursor": 5}
-        self.assertEqual(self.flags("fullstack-dev", roles, blocked), (0, self.GROK))
-        self.assertEqual(self.flags("fullstack-dev", roles, {**blocked, "grok": 96}), (3, ""))
-        self.assertEqual(self.flags("fullstack-dev", roles, blocked, extra=("--sensitive",)), (3, ""))
+        for extra in ((), ("--bounded",), ("--sensitive",)):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.flags("fullstack-dev", roles, blocked, extra=extra), (3, ""))
 
     def test_light_tier_picks_claude_then_its_own_antigravity_never_grok(self):
         roles = {"clerk": {"tier": "light", "chain": self.LIGHT},
@@ -2621,7 +2633,7 @@ class BuilderCursorRoute(unittest.TestCase):
             roles = json.load(handle)["roles"]
         for role, claude, antigravity, last in (
                 ("fullstack-dev", "--agent claude --model opus --effort medium",
-                 "--agent antigravity --model gemini-helium-high", (0, self.GROK)),  # Grok is its third entry (#2509)
+                 "--agent antigravity --model gemini-helium-high", (4, "")),  # Grok omitted (#3055)
                 # Exit 4, not 3: Antigravity has quota, the flag is what rules it out.
                 ("fullstack-dev-small", "--agent claude --model haiku",
                  "--agent antigravity --model gemini-helium-high", (4, ""))):
@@ -2669,7 +2681,7 @@ class BuilderCursorRoute(unittest.TestCase):
                 self.assertEqual((status, out), (0, "--agent claude --model opus --effort medium"))
                 self.assertNotIn("grok", out)
 
-    def test_qa_sdet_picks_claude_first_and_claude_reviews_grok_work(self):
+    def test_qa_sdet_picks_claude_first_and_omits_grok(self):
         chain = [{"provider": "claude", "model": "opus", "effort": "medium"},
                  {"provider": "antigravity", "model": "gemini-4-neon-high"},
                  {"provider": "cursor", "model": "grok-4.7-high"}]
@@ -2679,7 +2691,7 @@ class BuilderCursorRoute(unittest.TestCase):
         status, out = self.flags("qa-sdet", roles, {"claude": 96, "antigravity": 5})
         self.assertEqual((status, out), (0, "--agent antigravity --model gemini-4-neon-high"))
         status, out = self.flags("qa-sdet", roles, {"claude": 96, "antigravity": 96})
-        self.assertEqual((status, out), (0, self.GROK))
+        self.assertEqual((status, out), (3, ""))
         path = os.path.join(self.tmp, "presets.json")
         with mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": path}), \
                 mock.patch.object(ug, "run", side_effect=lambda p, *a, **k: {
@@ -2692,7 +2704,7 @@ class BuilderCursorRoute(unittest.TestCase):
                     "provider": p, "verdict": "allowed", "ceiling": 95, "weekly_used": 10, "reserve": 0}), \
                 mock.patch.object(ug, "antigravity_models", return_value=None):
             picked = ug.pick("qa-sdet", "claude", None, None, None)["selected"]
-        self.assertEqual((picked["provider"], picked["model"]), ("grok", "grok-4.7"))
+        self.assertEqual((picked["provider"], picked["model"]), ("antigravity", "gemini-4-neon-high"))
 
     def test_a_cursor_entry_in_a_chain_is_never_picked(self):
         chain = [{"provider": "cursor", "model": "grok-4.7-high"},
@@ -2906,7 +2918,8 @@ class GrokGate(unittest.TestCase):
     def test_skip_model_reaches_the_same_family_fallback(self):
         chain = [{"provider": "claude", "model": "fable", "effort": "high"},
                  {"provider": "claude", "model": "opus", "effort": "high"},
-                 {"provider": "claude", "model": "sonnet", "effort": "medium"}]
+                 {"provider": "claude", "model": "sonnet", "effort": "medium"},
+                 {"provider": "antigravity", "model": "gemini-4-neon-high"}]
         handle = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
         self.addCleanup(os.unlink, handle.name)
         json.dump({"roles": {"qa-sdet": {"tier": "strong", "chain": chain}}}, handle)
@@ -3030,15 +3043,21 @@ class Pauses(unittest.TestCase):
                 self.assertIsNotNone(chosen)
                 self.assertNotEqual(ug.family(chosen), "grok")
 
-    def test_grok_is_eligible_again_after_the_pause(self):
+    def test_grok_check_is_allowed_again_after_pause_while_pick_still_omits_grok(self):
         with self.configure("2000-01-01"):
+            status, row = self.check("grok")
             result = self.pick("qa-sdet", "claude")
-        grok = [c for c in result["candidates"] if c["provider"] == "grok"]
-        self.assertEqual([c["eligible"] for c in grok], [True])
+        self.assertEqual((status, row["verdict"]), (0, "allowed"))
+        self.assertNotIn("grok", [c["provider"] for c in result["candidates"]])
 
-    def test_the_committed_config_has_no_pauses(self):
-        pauses = ug.load_config()["pauses"]
-        self.assertEqual(pauses, [])
+    def test_the_committed_config_pauses_grok_until_owner_reenables(self):
+        with mock.patch.object(ug, "CONFIG", os.path.join(os.path.dirname(ug.__file__), "usage-gate.config.json")), \
+                mock.patch.object(ug, "active_pause", real_active_pause):
+            pauses = ug.load_config()["pauses"]
+            self.assertTrue(any(p.get("provider") == "grok" and "#3055" in p.get("reason", "") for p in pauses))
+            status, row = self.check("grok", now=ug.datetime(2026, 12, 26, 12, 0).timestamp())
+            self.assertEqual((status, row["verdict"]), (3, "blocked"))
+            self.assertIn("paused until", row["reason"])
 
     def test_direct_claude_pause_blocks_claude_and_routes_builder_to_antigravity(self):
         during = ug.datetime(2026, 12, 20, 12, 0).timestamp()
@@ -3148,13 +3167,14 @@ class VerifierTable1305(unittest.TestCase):
         selected = result["selected"]
         return selected["provider"] if selected else None
 
-    # Row: claude builder. Usage left is not compared.
-    def test_claude_builder_gets_a_free_grok_slot_before_antigravity(self):
-        # Owner 2026-12-11 (#2439): Grok, then Antigravity.
+    # Row: claude builder. Owner 2026-12-26 (#3055): Gemini first, never Grok.
+    def test_claude_builder_gets_antigravity_never_grok(self):
         for agy in (10, 80, None):
             with self.subTest(agy=agy):
                 status, result = self.pick(agy=agy, grok_hosts=["Host-A"], host="host-a")
-                self.assertEqual((status, self.chosen(result)), (0, "grok"))
+                self.assertEqual((status, self.chosen(result)), (0, "antigravity"))
+                self.assertEqual(result["selected"]["model"], "gemini-4-neon-high")
+                self.assertNotIn("grok", [c["provider"] for c in result["candidates"]])
 
     def test_claude_builder_with_two_live_grok_workers_gets_antigravity(self):
         status, result = self.pick(grok_live=2, grok_hosts=["host-a"], host="host-a")
@@ -3167,13 +3187,16 @@ class VerifierTable1305(unittest.TestCase):
                 status, result = self.pick(grok_hosts=listed, host=host)
                 self.assertEqual((status, self.chosen(result)), (0, "antigravity"))
 
-    def test_with_no_target_host_any_listed_host_will_do(self):
+    def test_with_no_target_host_claude_builder_still_skips_grok(self):
         status, result = self.pick(agy="blocked", grok_hosts=["host-a"])
-        self.assertEqual((status, self.chosen(result)), (0, "grok"))
+        self.assertEqual((status, self.chosen(result)), (0, "claude"))
+        self.assertTrue(result["selected"]["same_family_fallback"])
 
-    def test_claude_builder_antigravity_blocked_picks_grok(self):
+    def test_claude_builder_antigravity_blocked_uses_same_family_not_grok(self):
         status, result = self.pick(agy="blocked")
-        self.assertEqual((status, self.chosen(result)), (0, "grok"))
+        self.assertEqual((status, self.chosen(result)), (0, "claude"))
+        self.assertTrue(result["selected"]["same_family_fallback"])
+        self.assertNotIn("grok", [c["provider"] for c in result["candidates"]])
 
     def test_claude_builder_grok_blocked_picks_antigravity_even_with_little_left(self):
         status, result = self.pick(agy=90, grok_live=2)
@@ -3191,9 +3214,10 @@ class VerifierTable1305(unittest.TestCase):
         status, result = self.pick(grok_live=2)
         self.assertFalse(result["selected"].get("same_family_fallback"))
 
-    def test_the_cold_reviewer_has_the_same_order_and_ignores_grok_hosts(self):
+    def test_the_cold_reviewer_has_the_same_order_and_omits_grok(self):
         status, result = self.pick(role="reviewer", grok_hosts=[])
-        self.assertEqual((status, self.chosen(result)), (0, "grok"))
+        self.assertEqual((status, self.chosen(result)), (0, "antigravity"))
+        self.assertNotIn("grok", [c["provider"] for c in result["candidates"]])
         status, result = self.pick(role="reviewer", grok_live=2)
         self.assertEqual((status, self.chosen(result)), (0, "antigravity"))
 
@@ -3213,9 +3237,11 @@ class VerifierTable1305(unittest.TestCase):
         status, result = self.pick(avoid="gemini", claude=90, agy=10)
         self.assertEqual((status, self.chosen(result)), (0, "claude"))
 
-    def test_antigravity_builder_gets_grok_only_when_claude_is_blocked(self):
+    def test_antigravity_builder_gets_agy_claude_never_grok_when_claude_is_blocked(self):
         status, result = self.pick(avoid="gemini", claude="blocked")
-        self.assertEqual((status, self.chosen(result)), (0, "grok"))
+        self.assertEqual((status, self.chosen(result), result["selected"]["model"]),
+                         (0, "antigravity", "claude-opus-5-5-high"))
+        self.assertNotIn("grok", [c["provider"] for c in result["candidates"]])
 
     def test_antigravity_builder_with_claude_and_grok_blocked_queues(self):
         status, result = self.pick(avoid="gemini", claude="blocked", agy="blocked", grok_live=2)
@@ -3309,13 +3335,17 @@ class TaskFit2372(unittest.TestCase):
         selected = self.pick(*args, **kwargs)["selected"]
         return (selected["provider"], selected["model"]) if selected else None
 
-    def test_bounded_builder_gets_grok_first(self):
-        for role in ("fullstack-dev", "fullstack-dev-small"):
+    def test_bounded_builder_omits_grok_and_picks_claude_then_antigravity(self):
+        for role, claude in (("fullstack-dev", ("claude", "opus")),
+                             ("fullstack-dev-small", ("claude", "haiku"))):
             with self.subTest(role=role):
-                self.assertEqual(self.chosen(role, "--bounded"), self.GROK)
-                # without --bounded Grok is never first: last for fullstack-dev (#2509), absent for a Light role
+                self.assertEqual(self.chosen(role, "--bounded"), claude)
+                self.assertEqual(self.chosen(role, "--bounded", claude="blocked"), self.AGY)
+                self.assertIsNone(self.chosen(role, "--bounded", claude="blocked", agy="blocked"))
+                self.assertEqual([c["provider"] for c in self.pick(role, "--bounded")["candidates"]],
+                                 ["claude", "antigravity"])
                 self.assertEqual([c["provider"] for c in self.pick(role)["candidates"]],
-                                 ["claude", "antigravity", "grok"] if role == "fullstack-dev" else ["claude", "antigravity"])
+                                 ["claude", "antigravity"])
 
     def test_bounded_falls_back_when_grok_is_full_or_the_host_is_not_listed(self):
         for case in ({"grok_live": 2}, {"grok_hosts": ("host-b",)}, {"grok_hosts": ()}):
@@ -3355,31 +3385,34 @@ class TaskFit2372(unittest.TestCase):
             with self.subTest(role=role):
                 self.assertEqual(self.chosen(role, "--bounded"), self.chosen(role))
 
-    def test_no_ui_verifier_gets_grok_first_for_every_listed_author(self):
-        # #2539: Grok first; a Grok author never gets Grok. With Grok full the next family in VERIFIERS takes it.
-        after_grok = {(): "claude", ("claude",): "antigravity", ("gemini",): "claude", ("grok",): "claude"}
+    def test_no_ui_verifier_omits_grok_and_keeps_verifier_order(self):
+        # #3055 (owner 2026-12-26): --no-ui keeps VERIFIERS order and never selects Grok
+        expected = {(): "claude", ("claude",): "antigravity", ("gemini",): "claude", ("grok",): "claude"}
         for role in ug.VERIFIER_ROLES:
-            for author, fallback in after_grok.items():
+            for author, first in expected.items():
                 with self.subTest(role=role, author=author):
                     extra = ("--avoid-family", *author) if author else ()
-                    self.assertEqual(self.chosen(role, "--no-ui", *extra)[0], "claude" if author == ("grok",) else "grok")
-                    self.assertEqual(self.chosen(role, "--no-ui", *extra, grok_live=2)[0], fallback)
+                    result = self.pick(role, "--no-ui", *extra)
+                    self.assertEqual(result["selected"]["provider"], first)
+                    self.assertNotIn("grok", [c["provider"] for c in result["candidates"]])
 
-    def test_a_ui_pr_by_claude_gets_grok_then_antigravity(self):
+    def test_a_ui_pr_by_claude_gets_antigravity_never_grok(self):
         for role in ug.VERIFIER_ROLES:
             with self.subTest(role=role):
-                self.assertEqual(self.chosen(role, "--avoid-family", "claude"), self.GROK)
-                self.assertEqual(self.chosen(role, "--avoid-family", "claude", grok_live=2)[0], "antigravity")
+                result = self.pick(role, "--avoid-family", "claude")
+                self.assertEqual((result["selected"]["provider"], result["selected"]["model"]),
+                                 ("antigravity", "gemini-4-neon-high"))
+                self.assertNotIn("grok", [c["provider"] for c in result["candidates"]])
 
     def test_a_ui_pr_by_antigravity_still_gets_claude_first(self):
         for role in ug.VERIFIER_ROLES:
             with self.subTest(role=role):
                 self.assertEqual(self.chosen(role, "--avoid-family", "gemini")[0], "claude")
 
-    def test_no_ui_falls_back_when_grok_is_unavailable(self):
+    def test_no_ui_skips_grok_even_when_grok_is_available(self):
         args = ("reviewer", "--no-ui", "--avoid-family", "claude")
-        self.assertEqual(self.chosen(*args)[0], "grok")
-        self.assertEqual(self.chosen(*args, grok_live=2)[0], "antigravity")
+        self.assertEqual(self.chosen(*args), ("antigravity", "gemini-4-neon-high"))
+        self.assertEqual(self.chosen(*args, grok_live=2), ("antigravity", "gemini-4-neon-high"))
 
     def test_copilot_is_never_a_candidate(self):
         # #2640 (owner 2026-12-17): Copilot is retired from every chain, the verifier tables and the presets
@@ -3415,15 +3448,13 @@ class BuilderOrder2509(unittest.TestCase):
             status = ug.main(["pick", "--role", "fullstack-dev", *args])
         return status, out.getvalue().strip()
 
-    def test_broad_work_walks_claude_opus_then_antigravity_then_grok_then_queues(self):
+    def test_broad_work_walks_claude_opus_then_antigravity_then_queues(self):
         self.assertEqual(self.line(), (0, "--agent claude --model opus --effort medium"))
         self.assertEqual(self.chain("fullstack-dev"), [("claude", "opus", "medium"),
-                                                       self.HELIUM_HIGH,
-                                                       ("grok", "grok-4.7", None)])
+                                                       self.HELIUM_HIGH])
         self.assertEqual(self.chosen("fullstack-dev"), ("claude", "opus"))
         self.assertEqual(self.chosen("fullstack-dev", claude="blocked"), self.AGY)
-        self.assertEqual(self.chosen("fullstack-dev", claude="blocked", agy="blocked"), self.GROK)
-        self.assertEqual(self.pick("fullstack-dev", claude="blocked", agy="blocked", grok_live=2)["queue"], True)
+        self.assertEqual(self.pick("fullstack-dev", claude="blocked", agy="blocked")["queue"], True)
 
     def test_broad_work_takes_grok_only_on_a_grok_host_with_a_free_slot(self):
         blocked = {"claude": "blocked", "agy": "blocked"}
@@ -3448,7 +3479,7 @@ class BuilderOrder2509(unittest.TestCase):
                          [("claude", "fable", "high"), self.OPUS_HIGH, self.HELIUM_HIGH])
 
     def test_unchanged_bounded_strong_coordinator_and_other_roles(self):
-        self.assertEqual(self.chain("fullstack-dev", "--bounded"), [("grok", "grok-4.7", None), ("claude", "opus", "medium"),
+        self.assertEqual(self.chain("fullstack-dev", "--bounded"), [("claude", "opus", "medium"),
                                                                     self.HELIUM_HIGH])
         self.assertEqual(self.chain("fullstack-dev", "--tier", "strong"),
                          [("claude", "fable", "high"), self.OPUS_HIGH, self.HELIUM_HIGH])
@@ -3464,8 +3495,8 @@ class BuilderOrder2509(unittest.TestCase):
             for role in ("qa-sdet", "reviewer"):
                 with self.subTest(builder=builder, role=role):
                     avoid = ("--avoid-family", "claude", "--avoid-model", builder)
-                    # another family has room: Grok, then Antigravity (VERIFIERS, #2539, #2640), never Claude
-                    self.assertEqual(self.chosen(role, *avoid), self.GROK)
+                    # another family has room: Antigravity (VERIFIERS, #3055), never Grok, never Claude
+                    self.assertEqual(self.chosen(role, *avoid), ("antigravity", "gemini-4-neon-high"))
                     self.assertEqual(self.chosen(role, *avoid, grok_live=2)[0], "antigravity")
                     # every other family is blocked: a different Claude model, never Opus
                     picked = self.pick(role, *avoid, agy="blocked", grok_live=2)["selected"]
@@ -3801,8 +3832,9 @@ class WorkerCeiling2515(unittest.TestCase):
 
 
 class GrokFirst2539(unittest.TestCase):
-    """#2539 (owner 2026-12-13): cross-family reviewers and verifiers take Grok first, UI or not, and a
-    host runs up to GROK_MAX_LIVE = 2 live Grok workers. Copilot is retired (#2640). Through main() as TaskFit2372."""
+    """#3055 (owner 2026-12-26) supersedes #2539: Grok is demoted from automatic routing.
+    Cross-family reviewers and verifiers pick Antigravity for Claude authors and Claude for
+    Antigravity/Grok authors, with or without --no-ui. GROK_MAX_LIVE remains 2 for explicit runs."""
 
     GROK, AGY = TaskFit2372.GROK, ("antigravity", "gemini-4-neon-high")
 
@@ -3814,29 +3846,29 @@ class GrokFirst2539(unittest.TestCase):
     def chosen(self, *args, **kwargs):
         return self.fit.chosen(*args, **kwargs)
 
-    def test_tables_put_grok_first_for_a_claude_author(self):
+    def test_tables_omit_grok_for_claude_and_gemini_authors(self):
         self.assertEqual(ug.GROK_MAX_LIVE, 2)
-        self.assertEqual(ug.VERIFIERS, {"claude": ("grok", "gemini"), "gemini": ("claude", "grok"), "grok": ("claude", "gemini")})
+        self.assertEqual(ug.VERIFIERS, {"claude": ("gemini",), "gemini": ("claude",), "grok": ("claude", "gemini")})
         self.assertEqual(ug.REVIEWERS, ug.VERIFIERS)
 
-    def test_claude_author_gets_grok_first_with_and_without_no_ui(self):
+    def test_claude_author_gets_antigravity_with_and_without_no_ui(self):
         for role in ug.VERIFIER_ROLES:
             for extra in ((), ("--no-ui",)):
                 with self.subTest(role=role, extra=extra):
-                    self.assertEqual(self.chosen(role, "--avoid-family", "claude", *extra), self.GROK)
+                    self.assertEqual(self.chosen(role, "--avoid-family", "claude", *extra), self.AGY)
 
-    def test_no_ui_without_an_author_tries_grok_first(self):
+    def test_no_ui_without_an_author_picks_claude_never_grok(self):
         for role in ug.VERIFIER_ROLES:
             with self.subTest(role=role):
-                self.assertEqual(self.chosen(role, "--no-ui"), self.GROK)
+                self.assertEqual(self.chosen(role, "--no-ui")[0], "claude")
                 providers = [c["provider"] for c in self.fit.pick(role, "--no-ui")["candidates"]]
-                self.assertEqual(providers[0], "grok")
-                self.assertEqual(self.chosen(role, "--no-ui", grok_live=2)[0], "claude")
+                self.assertNotIn("grok", providers)
 
-    def test_a_second_grok_worker_is_allowed_and_a_third_is_not(self):
+    def test_a_claude_author_always_gets_antigravity_regardless_of_grok_slots(self):
         args = ("reviewer", "--avoid-family", "claude")
-        self.assertEqual(self.chosen(*args, grok_live=1), self.GROK)
-        self.assertEqual(self.chosen(*args, grok_live=2), self.AGY)
+        for grok_live in (0, 1, 2):
+            with self.subTest(grok_live=grok_live):
+                self.assertEqual(self.chosen(*args, grok_live=grok_live), self.AGY)
 
     def test_blocked_grok_falls_back_to_antigravity(self):
         for role in ug.VERIFIER_ROLES:
@@ -3844,8 +3876,7 @@ class GrokFirst2539(unittest.TestCase):
                 args = (role, "--avoid-family", "claude", *extra)
                 with self.subTest(role=role, extra=extra):
                     self.assertEqual(self.chosen(*args, grok_live=2), self.AGY)
-                    self.assertEqual(self.chosen(*args, grok_hosts=("host-b",)),
-                                     self.AGY if role == "qa-sdet" else self.GROK)
+                    self.assertEqual(self.chosen(*args, grok_hosts=("host-b",)), self.AGY)
                     grok_file = os.path.join(self.fit.tmp, "grok.json")
                     for text in ("402 Payment Required: usage balance exhausted", "You hit your weekly limit."):
                         if os.path.exists(grok_file):
@@ -3878,7 +3909,6 @@ class ReviewerStrong2533(unittest.TestCase):
 
     LADDER = [("claude", "fable", ["--model", "fable", "--effort", "high"]),
               ("claude", "opus", ["--model", "opus", "--effort", "high"]),
-              ("grok", "grok-4.7", ["-m", "grok-4.7"]),
               ("antigravity", "gemini-4-neon-high", ["--model", "gemini-4-neon-high"])]
 
     def setUp(self):
@@ -3946,7 +3976,7 @@ class ReviewerStrong2533(unittest.TestCase):
             self.assertEqual(ug.grok_result(max_live=3)["verdict"], "allowed")
             self.assertEqual(ug.grok_result(max_live=2)["verdict"], "blocked")
 
-    def test_a_preset_max_per_host_reaches_the_grok_gate(self):
+    def test_a_preset_max_per_host_is_ignored_when_grok_is_omitted_from_pick(self):
         with open(BuilderCursorRoute.PRESETS) as handle:
             presets = json.load(handle)
         chain = presets["roles"]["reviewer_strong"]["chain"]
@@ -3955,9 +3985,10 @@ class ReviewerStrong2533(unittest.TestCase):
         with open(path, "w") as handle:
             json.dump(presets, handle)
         failed = ("--failed", "claude:fable", "--failed", "claude:opus")
-        self.assertIsNone(self.fit.chosen("reviewer_strong", *failed, grok_live=2, agy="blocked"))
         with mock.patch.object(BuilderCursorRoute, "PRESETS", path):
-            self.assertEqual(self.fit.chosen("reviewer_strong", *failed, grok_live=2), ("grok", "grok-4.7"))
+            self.assertIsNone(self.fit.chosen("reviewer_strong", *failed, grok_live=0, agy="blocked"))
+            self.assertEqual(self.fit.chosen("reviewer_strong", *failed, grok_live=0),
+                             ("antigravity", "gemini-4-neon-high"))
 
 
 class DotfilesBuilds2703(unittest.TestCase):
@@ -4123,11 +4154,11 @@ class AntigravityHelium2727(unittest.TestCase):
         self.assertIsNone(result["selected"])
         self.assertEqual(result["candidates"][0]["verdict"], "model not recognized")
 
-    def test_helium_is_classified_as_strong_and_pauses_cleared(self):
+    def test_helium_is_classified_as_strong_and_grok_pause_is_active(self):
         with open(os.path.join(os.path.dirname(ug.__file__), "usage-gate.config.json")) as handle:
             cfg = json.load(handle)
         self.assertIn("helium", cfg["strong_models"])
-        self.assertEqual(cfg["pauses"], [])
+        self.assertTrue(any(p.get("provider") == "grok" and "#3055" in p.get("reason", "") for p in cfg["pauses"]))
         self.assertEqual(ug.worker_weight({"model": "gemini-helium-high"}), 2.0)
 
     def test_presets_split_neon_and_helium_by_role(self):
@@ -4247,14 +4278,13 @@ class AgyNonClaudePriority2790(unittest.TestCase):
                 rc, result = self._pick(role, "--avoid-family", "grok", claude="blocked", agy="blocked")
                 self.assertEqual((rc, result["queue"], result["selected"]), (3, True, None))
 
-    def test_gemini_builder_reviewer_strong_prefers_grok_before_agy_claude(self):
+    def test_gemini_builder_reviewer_strong_skips_grok_and_uses_agy_claude_when_claude_blocked(self):
         rc, result = self._pick("reviewer_strong", "--avoid-family", "gemini", claude="blocked", grok_live=0)
         sel = result["selected"]
-        self.assertEqual((rc, sel["provider"], sel["model"]), (0, "grok", "grok-4.7"))
-        agy_claude = [c for c in result["candidates"] if ug.is_agy_claude(c)]
-        self.assertEqual([(c["model"], c["eligible"]) for c in agy_claude], [("claude-opus-5-5-high", False)])
+        self.assertEqual((rc, sel["provider"], sel["model"]), (0, "antigravity", "claude-opus-5-5-high"))
+        self.assertNotIn("grok", [c["provider"] for c in result["candidates"]])
 
-    def test_gemini_builder_reviewer_strong_falls_back_to_agy_claude_only_when_grok_unavailable(self):
+    def test_gemini_builder_reviewer_strong_falls_back_to_agy_claude_when_claude_unavailable(self):
         # 1. Grok busy (2 live workers)
         rc, result = self._pick("reviewer_strong", "--avoid-family", "gemini", claude="blocked", grok_live=2)
         sel = result["selected"]
@@ -4266,28 +4296,25 @@ class AgyNonClaudePriority2790(unittest.TestCase):
         sel = result["selected"]
         self.assertEqual((rc, sel["provider"], sel["model"]), (0, "antigravity", "claude-opus-5-5-high"))
 
-        # 3. Direct Claude, Grok, and agy Claude all exhausted -> exit 3
+        # 3. Direct Claude and agy Claude both exhausted -> exit 3
         rc, result = self._pick("reviewer_strong", "--avoid-family", "gemini", claude="blocked", agy="blocked",
                                 grok_live=2)
         self.assertEqual((rc, result["queue"], result["selected"]), (3, True, None))
 
-    def test_reviewer_strong_custom_preset_without_grok_still_adds_grok_before_agy_claude(self):
+    def test_reviewer_strong_custom_preset_omits_grok_and_uses_agy_claude(self):
         path = os.path.join(self.tmp, "custom-presets.json")
         with open(path, "w") as handle:
             json.dump({"roles": {"reviewer_strong": {"tier": "strong", "chain": [
                 {"provider": "claude", "model": "fable", "effort": "high"},
                 {"provider": "antigravity", "model": "gemini-4-neon-high"},
             ]}}}, handle)
-        rc_grok, res_grok = self._pick("reviewer_strong", "--avoid-family", "gemini", claude="blocked",
-                                       grok_live=0, presets_path=path)
-        self.assertEqual((rc_grok, res_grok["selected"]["provider"], res_grok["selected"]["model"]),
-                         (0, "grok", "grok-4.7"))
         rc_agy, res_agy = self._pick("reviewer_strong", "--avoid-family", "gemini", claude="blocked",
-                                     grok_live=2, presets_path=path)
+                                     grok_live=0, presets_path=path)
         self.assertEqual((rc_agy, res_agy["selected"]["provider"], res_agy["selected"]["model"]),
                          (0, "antigravity", "claude-opus-5-5-high"))
+        self.assertNotIn("grok", [c["provider"] for c in res_agy["candidates"]])
 
-    def test_agy_claude_never_offered_when_non_claude_agy_claude_cli_or_grok_available(self):
+    def test_agy_claude_never_offered_when_non_claude_agy_or_claude_cli_available(self):
         cases = (
             ("non_claude_agy_first", "custom-role", [
                 {"provider": "antigravity", "model": "claude-opus-5-5-high"},
@@ -4303,10 +4330,6 @@ class AgyNonClaudePriority2790(unittest.TestCase):
                 {"provider": "antigravity", "model": "claude-opus-5-5-high"},
                 {"provider": "claude", "model": "sonnet"},
             ], {"claude": "allowed", "grok_live": 2}, ("claude", "sonnet")),
-            ("grok_beats_agy_claude", "custom-role", [
-                {"provider": "antigravity", "model": "claude-opus-5-5-high"},
-                {"provider": "grok", "model": "grok-4.7"},
-            ], {"claude": "blocked", "grok_live": 0}, ("grok", "grok-4.7")),
             ("verifier_without_avoid_gemini_prefers_gemini", "reviewer", [
                 {"provider": "antigravity", "model": "claude-opus-5-5-high"},
                 {"provider": "antigravity", "model": "gemini-4-neon-high"},
@@ -4324,6 +4347,41 @@ class AgyNonClaudePriority2790(unittest.TestCase):
                 agy_claude = [c for c in result["candidates"] if ug.is_agy_claude(c)]
                 self.assertTrue(agy_claude)
                 self.assertTrue(all(not c["eligible"] for c in agy_claude))
+
+    def test_committed_config_refuses_pick_with_exit_3_when_claude_and_agy_blocked(self):
+        cfg_path = os.path.join(os.path.dirname(ug.__file__), "usage-gate.config.json")
+        now = ug.datetime(2026, 12, 26, 12, 0).timestamp()
+        reading = {"pct": 99, "resets_at": now + 86400, "observed_at": now}
+        agy = {"gemini-pro": reading, "gemini-flash": reading, "claude": reading}
+        with mock.patch.object(ug, "CONFIG", cfg_path), \
+                mock.patch.object(ug, "active_pause", real_active_pause), \
+                mock.patch.object(ug, "STATE", self.tmp), \
+                mock.patch.dict(os.environ, {"USAGE_GATE_PRESETS": BuilderCursorRoute.PRESETS,
+                                             "USAGE_GATE_PROJECT_PRESETS": ""}), \
+                mock.patch.dict(ug.READERS, {"claude": lambda: reading, "antigravity": lambda: agy}), \
+                mock.patch.object(ug, "live_workers", return_value=[]), \
+                mock.patch.object(ug, "antigravity_models", return_value=None), \
+                mock.patch.object(ug.time, "time", return_value=now):
+            for argv in (
+                ["pick", "--role", "fullstack-dev", "--json"],
+                ["pick", "--role", "fullstack-dev", "--bounded", "--json"],
+                ["pick", "--role", "fullstack-dev-small", "--bounded", "--json"],
+                ["pick", "--role", "qa-sdet", "--avoid-family", "claude", "--no-ui", "--json"],
+                ["pick", "--role", "reviewer", "--avoid-family", "claude", "--no-ui", "--json"],
+                ["pick", "--role", "release-manager", "--json"],
+                ["check", "--provider", "grok"],
+            ):
+                with self.subTest(argv=argv), contextlib.redirect_stdout(io.StringIO()) as out, \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    rc = ug.main(argv)
+                self.assertEqual(rc, 3)
+                payload = json.loads(out.getvalue())
+                if argv[0] == "pick":
+                    self.assertTrue(payload["queue"])
+                    self.assertIsNone(payload["selected"])
+                else:
+                    self.assertEqual(payload["verdict"], "blocked")
+                    self.assertIn("paused until", payload["reason"])
 
 
 

@@ -30,16 +30,15 @@ if grep -E '^\| fullstack-dev \|' "$tm" | grep -qF -- '--bounded' \
 else
   echo "FAIL: team.md fullstack-dev row disagrees with task-fit routing"; fail=1
 fi
-# #2400: Saving quota follows lines that send bounded docs to Grok when a slot is free.
+# #3055 (owner 2026-12-26): Saving quota routes bounded docs to Claude then Antigravity (Grok omitted from automatic routing).
 saving=$(awk 'BEGIN{p=0} /^## Saving quota/{p=1; next} /^## /{if(p) exit} p' "$mr")
 if printf '%s\n' "$saving" | grep -qF 'Bounded docs' \
-  && printf '%s\n' "$saving" | grep -qF 'grok-4.7' \
-  && printf '%s\n' "$saving" | grep -qF 'slot is free' \
-  && printf '%s\n' "$saving" | grep -qF 'then Claude, then Antigravity' \
+  && printf '%s\n' "$saving" | grep -qF 'Claude, then Antigravity' \
+  && printf '%s\n' "$saving" | grep -qF 'omitted from automatic routing' \
   && printf '%s\n' "$saving" | grep -qF 'Broad or ambiguous docs' \
   && printf '%s\n' "$saving" | grep -qF 'gemini-4-neon-high' \
   && ! printf '%s\n' "$saving" | grep -qF 'Docs, translation, deploys and Playground walkthroughs start on'; then
-  echo "ok: Saving quota routes bounded docs to Grok and broad docs to Neon High"
+  echo "ok: Saving quota routes bounded docs to Claude then Antigravity and broad docs to Neon High"
 else
   echo "FAIL: Saving quota disagrees with the bounded docs route"; fail=1
 fi

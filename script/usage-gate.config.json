@@ -9,5 +9,11 @@
   "notice_after_min": 30,
   "notice_headroom_points": 20,
   "low_headroom_pct": 10.0,
-  "pauses": []
+  "pauses": [
+    {
+      "provider": "grok",
+      "until": "2099-12-31",
+      "reason": "owner decision 2026-12-26 (#3055): Grok demoted from automatic routing due to weekly token exhaustion (~10 jobs) and no usage API; remove this pause to re-enable"
+    }
+  ]
 }
