@@ -91,7 +91,7 @@ for up in $skill_dirs; do
 done
 
 for n in $skips; do
-  cut -d' ' -f1 "$tmp/skills" | grep -qxF -- "$n" || echo "sync-pstack-template-skills: skip=$n matches no upstream skill"
+  awk -v n="$n" '$1 == n { f = 1 } END { exit !f }' "$tmp/skills" || echo "sync-pstack-template-skills: skip=$n matches no upstream skill"
   awk -v n="$n" '$1 != n' "$tmp/skills" >"$tmp/kept"
   mv "$tmp/kept" "$tmp/skills"
 done
