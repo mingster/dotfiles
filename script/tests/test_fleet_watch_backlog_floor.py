@@ -76,21 +76,21 @@ class BacklogFloor(unittest.TestCase):
         return count
 
     def test_supply_at_or_over_the_floor_is_quiet(self):
-        self.assertIsNone(self.low(ready(10)))
-        self.assertIsNone(self.low(ready(11)))
+        self.assertIsNone(self.low(ready(12)))
+        self.assertIsNone(self.low(ready(13)))
 
     def test_supply_under_the_floor_alerts(self):
-        self.assertEqual(self.low(ready(9)), 9)
+        self.assertEqual(self.low(ready(11)), 11)
         self.assertEqual(self.low([]), 0)
 
     def test_the_line_names_the_count_the_floor_and_the_rule(self):
         line = lines(scan(ready(2)), 'backlog_floor_low')[0]
-        self.assertIn('ready_supply=2 floor=10', line)
+        self.assertIn('ready_supply=2 floor=12', line)
         self.assertIn('Backlog supply floor', line)
 
     def test_supply_is_the_total_across_repos(self):
-        self.assertIsNone(self.low({REPO: ready(5), OTHER: ready(5, first=11)}))
-        self.assertEqual(self.low({REPO: ready(5), OTHER: ready(4, first=11)}), 9)
+        self.assertIsNone(self.low({REPO: ready(6), OTHER: ready(6, first=11)}))
+        self.assertEqual(self.low({REPO: ready(6), OTHER: ready(5, first=11)}), 11)
 
     def test_ten_blocked_and_two_ready_still_alerts(self):
         self.assertEqual(self.low(ready(2) + [issue(n, 'blocked') for n in range(20, 30)]), 2)
@@ -105,13 +105,13 @@ class BacklogFloor(unittest.TestCase):
         self.assertEqual(self.low(ready(2) + bare), 2)
 
     def test_an_open_blocker_does_not_count_and_a_closed_one_does(self):
-        rows = [issue(n, body='Blocked by #99\n' + row(n)['body']) for n in range(1, 11)]
+        rows = [issue(n, body='Blocked by #99\n' + row(n)['body']) for n in range(1, 13)]
         self.assertEqual(self.low(rows, issue_state=lambda _r, _n: 'OPEN'), 0)
         self.assertIsNone(self.low(rows, issue_state=lambda _r, _n: 'CLOSED'))
 
     def test_a_native_blocker_link_does_not_count(self):
         link = {'nodes': [{'number': 99, 'state': 'OPEN'}]}
-        self.assertEqual(self.low(ready(9) + [issue(10, blockedBy=link)]), 9)
+        self.assertEqual(self.low(ready(11) + [issue(12, blockedBy=link)]), 11)
 
     def test_an_unreadable_list_is_no_alert(self):
         self.assertIsNone(self.low({REPO: ready(1), OTHER: None}))
@@ -129,8 +129,8 @@ class BacklogFloor(unittest.TestCase):
     def test_a_bad_floor_keeps_the_default(self):
         for bad in (-1, True, '3', None):
             with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(fw.backlog_floor({'work_order': {'backlog_floor': bad}}), 10)
-        self.assertEqual(fw.backlog_floor({}), 10)
+                self.assertEqual(fw.backlog_floor({'work_order': {'backlog_floor': bad}}), 12)
+        self.assertEqual(fw.backlog_floor({}), 12)
 
     def test_the_three_scripts_share_one_default(self):  # #2943
         scripts = Path(__file__).parent.parent
@@ -178,16 +178,16 @@ class Refill(unittest.TestCase):
     def refills(self, starts):
         return [c for c in starts if flag(c, '--name') == 'backlog-architect-pm']
 
-    def test_supply_nine_refills_last_with_issues_left_over_and_ten_does_not(self):
+    def test_supply_eleven_refills_last_with_issues_left_over_and_twelve_does_not(self):
         for refused in ((), ('local',)):
             with self.subTest(refused=refused):
                 self.state = {}
-                starts, log = self.run_pass(ready(9), refused=refused)
-                self.assertIn('backlog_floor_low=9', log)
+                starts, log = self.run_pass(ready(11), refused=refused)
+                self.assertIn('backlog_floor_low=11', log)
                 self.assertEqual(len(starts), 7, log)  # 6 issues, the per pass limit, then the refill
                 self.assertEqual(self.refills(starts), starts[-1:])
                 self.state = {}
-                starts, log = self.run_pass(ready(10), refused=refused)
+                starts, log = self.run_pass(ready(12), refused=refused)
                 self.assertEqual((self.refills(starts), [b for b in log if 'floor_low' in b]), ([], []))
 
     def test_no_ready_issue_and_a_refused_local_host_refills_on_a_remote_one(self):
@@ -221,14 +221,14 @@ class Refill(unittest.TestCase):
                 self.assertEqual((len(starts), self.refills(starts)), (1, []), log)
                 self.assertNotIn('issue_scan_backlog_sweep_at', self.state)
 
-    def test_one_refill_in_two_hours_and_one_live_worker(self):
+    def test_one_refill_in_thirty_minutes_and_one_live_worker(self):
         self.assertEqual(len(self.refills(self.run_pass(ready(1))[0])), 1)
-        self.assertEqual(self.refills(self.run_pass(ready(1, first=50), now=NOW + 7199)[0]), [])
+        self.assertEqual(self.refills(self.run_pass(ready(1, first=50), now=NOW + 1799)[0]), [])
         live = triage.TriageWorker.live(None, 1, title='#0|architect-pm')
-        starts, log = self.run_pass(ready(1, first=60), now=NOW + 7200, workers=live)
+        starts, log = self.run_pass(ready(1, first=60), now=NOW + 1800, workers=live)
         self.assertEqual(self.refills(starts), [])
         self.assertIn('backlog_sweep_skip_live', log)
-        self.assertEqual(len(self.refills(self.run_pass(ready(1, first=70), now=NOW + 7200)[0])), 1)
+        self.assertEqual(len(self.refills(self.run_pass(ready(1, first=70), now=NOW + 1800)[0])), 1)
 
     def test_floor_zero_turns_the_refill_off(self):
         starts, log = self.run_pass([], order={'backlog_floor': 0})

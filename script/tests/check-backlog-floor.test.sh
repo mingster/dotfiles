@@ -146,13 +146,13 @@ cat >"$FAKE/tree-acme_beta.json" <<'JSON'
 JSON
 
 run --config "$TMP/config.json"
-if [ "$rc" -eq 1 ] && grep -qF "backlog floor: 4 unassigned ready-for-agent across 2 repo(s) (floor 12, target 15)" <<<"$out"; then
+if [ "$rc" -eq 1 ] && grep -qF "backlog floor: 4 unassigned ready-for-agent across 2 repo(s) (floor 12, target 24)" <<<"$out"; then
   ok "counts 4 eligible issues across deduplicated repos and exits 1 under floor 12"
 else
   bad "under floor count (rc=$rc, $out)"
 fi
-if grep -qF "STATUS: UNDER FLOOR" <<<"$out" && grep -qF "/to-tickets" <<<"$out" && grep -qF ">= 15" <<<"$out"; then
-  ok "reports UNDER FLOOR status with /to-tickets and target 15"
+if grep -qF "STATUS: UNDER FLOOR" <<<"$out" && grep -qF "/to-tickets" <<<"$out" && grep -qF ">= 24" <<<"$out"; then
+  ok "reports UNDER FLOOR status with /to-tickets and target 24"
 else
   bad "UNDER FLOOR message ($out)"
 fi
@@ -191,7 +191,7 @@ cat >"$TMP/config-low.json" <<'JSON'
 }
 JSON
 run --config "$TMP/config-low.json"
-if [ "$rc" -eq 0 ] && grep -qF "(floor 3, target 15)" <<<"$out"; then
+if [ "$rc" -eq 0 ] && grep -qF "(floor 3, target 24)" <<<"$out"; then
   ok "reads work_order.backlog_floor from config"
 else
   bad "config backlog_floor (rc=$rc, $out)"
@@ -252,7 +252,7 @@ cat >"$FAKE/prs-acme_alpha.json" <<'JSON'
 ]
 JSON
 run --config "$TMP/config-toplevel-list.json"
-if [ "$rc" -eq 1 ] && grep -qF "backlog floor: 3 unassigned ready-for-agent across 1 repo(s) (floor 12, target 15)" <<<"$out" \
+if [ "$rc" -eq 1 ] && grep -qF "backlog floor: 3 unassigned ready-for-agent across 1 repo(s) (floor 12, target 24)" <<<"$out" \
   && grep -qF "acme/alpha: docs/intent/alpha-feature/tickets.md" <<<"$out" \
   && ! grep -qF "#5 Closed by PR body" <<<"$out" \
   && ! grep -qF "#10 Closed with full repo ref" <<<"$out" \
@@ -287,10 +287,10 @@ cat >"$TMP/config-scan-list.json" <<JSON
 }
 JSON
 run --config "$TMP/config-scan-list.json"
-if [ "$rc" -eq 1 ] && grep -qF "(floor 10, target 15)" <<<"$out" \
+if [ "$rc" -eq 1 ] && grep -qF "(floor 12, target 24)" <<<"$out" \
   && grep -qF "acme/alpha: docs/intent/alpha-feature/tickets.md" <<<"$out" \
   && ! grep -qF "Traceback" <<<"$out"; then
-  ok "list-form issue_scan.repo_roots works and boolean backlog_floor falls back to 10"
+  ok "list-form issue_scan.repo_roots works and boolean backlog_floor falls back to 12"
 else
   bad "list-form issue_scan.repo_roots / bool backlog_floor (rc=$rc, $out)"
 fi
@@ -329,7 +329,7 @@ else
   bad "invalid gh api tree JSON (rc=$rc, $out)"
 fi
 
-# Default floor is 10 when the config sets no work_order (#2943): 10 passes, 9 with merged tickets.md is under floor
+# Default floor is 12 when the config sets no work_order (#2943, #3037): 12 passes, 11 with merged tickets.md is under floor
 cat >"$TMP/config-default-floor.json" <<JSON
 {"repo_roots": {"acme/delta": "$TMP/repo-alpha"}}
 JSON
@@ -337,20 +337,20 @@ ready_issues() {
   python3 -c 'import json, sys
 print(json.dumps([{"number": n, "title": f"Ready {n}", "labels": [{"name": "ready-for-agent"}], "assignees": []} for n in range(1, int(sys.argv[1]) + 1)]))' "$1"
 }
-ready_issues 10 >"$FAKE/issues-acme_delta.json"
+ready_issues 12 >"$FAKE/issues-acme_delta.json"
 run --config "$TMP/config-default-floor.json"
-if [ "$rc" -eq 0 ] && grep -qF "(floor 10, target 15)" <<<"$out" && grep -qF "STATUS: OK (supply 10 >= floor 10)" <<<"$out"; then
-  ok "supply 10 meets the default floor and exits 0"
+if [ "$rc" -eq 0 ] && grep -qF "(floor 12, target 24)" <<<"$out" && grep -qF "STATUS: OK (supply 12 >= floor 12)" <<<"$out"; then
+  ok "supply 12 meets the default floor and exits 0"
 else
-  bad "supply 10 at default floor (rc=$rc, $out)"
+  bad "supply 12 at default floor (rc=$rc, $out)"
 fi
-ready_issues 9 >"$FAKE/issues-acme_delta.json"
+ready_issues 11 >"$FAKE/issues-acme_delta.json"
 run --config "$TMP/config-default-floor.json"
-if [ "$rc" -eq 1 ] && grep -qF "STATUS: UNDER FLOOR (supply 9 < floor 10;" <<<"$out" \
+if [ "$rc" -eq 1 ] && grep -qF "STATUS: UNDER FLOOR (supply 11 < floor 12;" <<<"$out" \
   && grep -qF "acme/delta: docs/intent/alpha-feature/tickets.md" <<<"$out"; then
-  ok "supply 9 with merged tickets.md is under the default floor and exits 1"
+  ok "supply 11 with merged tickets.md is under the default floor and exits 1"
 else
-  bad "supply 9 at default floor (rc=$rc, $out)"
+  bad "supply 11 at default floor (rc=$rc, $out)"
 fi
 
 # work_order.min_active is a worker count and never moves the floor (#2892)
@@ -359,8 +359,8 @@ for workers in 3 20; do
 {"work_order": {"min_active": $workers}, "repo_roots": {"acme/delta": "$TMP/repo-alpha"}}
 JSON
   run --config "$TMP/config-min-active.json"
-  if [ "$rc" -eq 1 ] && grep -qF "STATUS: UNDER FLOOR (supply 9 < floor 10;" <<<"$out"; then
-    ok "min_active $workers is ignored and the floor stays 10"
+  if [ "$rc" -eq 1 ] && grep -qF "STATUS: UNDER FLOOR (supply 11 < floor 12;" <<<"$out"; then
+    ok "min_active $workers is ignored and the floor stays 12"
   else
     bad "min_active $workers should be ignored (rc=$rc, $out)"
   fi

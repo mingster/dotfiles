@@ -96,7 +96,8 @@
     "model": "grok-4.7-high",
     "sweep_agent": "claude",
     "sweep_model": "sonnet",
-    "backlog_sweep_interval_seconds": 7200
+    "backlog_sweep_interval_seconds": 1800,
+    "backlog_refill_target": 24
   },
   "coordinator_watch": {
     "state_dir": "/path/to/private/state",

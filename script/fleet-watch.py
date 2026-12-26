@@ -8127,20 +8127,29 @@ def build_rework_start_command(config, repo, pr_row, route=None, sensitive_pick=
 
 
 _BACKLOG_SWEEP_TITLE = '#0|architect-pm'  # a sweep has no issue, so it uses #0, the title triage starts with too
-_BACKLOG_SWEEP_BRIEF = """Role: architect-pm. Refill and backlog sweep: file the missing tickets of accepted specs, and report held issues. No code.
+_BACKLOG_SWEEP_BRIEF = """Role: architect-pm. Refill and backlog sweep: promote clear `needs-triage` issues, file the missing tickets of accepted specs, and report held issues. No code.
 
 Refs #0
 Setup: none
-Grill approved: owner 2026-12-25 (#2940, #2943)
+Grill approved: owner 2026-12-25 (#2940, #2943), 2026-12-26 (#3037)
 
-Ready supply is {supply}, under the floor. The target is {target}, so file at most {room} tickets.
+Ready supply is {supply}, under the floor. The target is {target}, so make at most {room} tickets ready.
 
-## Job 1: file tickets from accepted specs
+Jobs 1a and 1b share that one limit of {room}. Do 1a first, then fill what is left from 1b. Spread the tickets of both over 5 to 6 groups whose Allowed files do not overlap, so many builders can work at once.
+
+## Job 1a: promote clear `needs-triage` issues
+Read every open issue in this repo labeled `needs-triage`. Skip one that also carries `ready-for-human`, `blocked`, `deferred`, `tracking`, `owner`, `needs-elon` or `needs-redesign`.
+
+Promote an issue only when its root cause is concrete or its fix is clear, and it needs no owner product decision. Check the cause against the code on the default branch first, and skip an issue that main already fixes or that repeats another one (report it). Leave an ambiguous issue, or one that needs a product decision, as it is and report why. For each issue you promote:
+1. Rewrite the body in a file. Keep the facts the reporter gave, and add nothing you did not find in the issue or the code. It must pass `bash ~/dotfiles/script/brief-lint.sh --issue-body --labels ready-for-agent,<its other labels> <file>`. Then save it with `gh issue edit <issue> --body-file <file>`.
+2. Run `bash ~/dotfiles/script/check-issue-overlap.sh --repo <owner/repo> <issue>`. When it exits 0, swap `needs-triage` for `ready-for-agent`. Otherwise leave `needs-triage` on and report the overlap.
+
+## Job 1b: file tickets from accepted specs
 Read `docs/intent/*/spec.md` on the default branch of this repo. Use a spec only when its `Status:` line says Accepted and neither it nor its `intent.md` says Shipped. A spec that is only Proposed or Draft is not approved, even when its intent is: skip it.
 
 For each such spec, find the tickets that have no issue yet. Take them from its `tickets.md`, or slice the spec with `~/.agents/skills/to-tickets/SKILL.md` when it has none. Search open and closed issues first (`gh issue list --state all --search "<words>"`), so no ticket is filed twice and no finished work is filed again.
 
-Pick up to {room} tickets, spread over 3 or 4 groups whose Allowed files do not overlap, so several builders can work at once. For each ticket:
+For each ticket, until the limit is reached:
 1. Write the body to a file. It must pass `bash ~/dotfiles/script/brief-lint.sh --issue-body --labels ready-for-agent,<its other labels> <file>`.
 2. Create the issue with the label `needs-triage`, so nothing starts it yet.
 3. Run `bash ~/dotfiles/script/check-issue-overlap.sh --repo <owner/repo> <issue>`. When it exits 0, swap `needs-triage` for `ready-for-agent`. Otherwise leave `needs-triage` on and report the overlap.
@@ -8149,7 +8158,7 @@ A ticket that waits for another one gets a `Blocked by: #<n>` line and the label
 When no accepted spec has a ticket without an issue, say so and file nothing. Never invent work to reach the target.
 
 ## Job 2: report held issues
-Triage covers `needs-triage` and `ready-for-human`. Read the rest of the held backlog: every open issue in this repo labeled `blocked`, `deferred`, `tracking` or `owner`. Find the ones whose hold looks finished.
+Read the rest of the held backlog: every open issue in this repo labeled `blocked`, `deferred`, `tracking` or `owner`. Find the ones whose hold looks finished.
 
 For each issue, read the body and the comments, then check the hold against the facts:
 1. `blocked`: every blocker the issue names is closed, or what it waited for has arrived.
@@ -8157,17 +8166,18 @@ For each issue, read the body and the comments, then check the hold against the 
 3. `tracking`: every child slice is closed.
 4. `owner`: the owner already answered. `~/dotfiles/script/owner-decisions.sh <owner/repo> <issue>` exits 0 and prints the decision. Exit 2 means the check failed: say so.
 
-Job 2 only reads. Do not change a label on, comment on, edit or close an issue you did not file in this run. Do not answer an owner decision.
+Job 2 only reads. Do not change a label on, comment on, edit or close an issue it reads. Do not answer an owner decision, in any job.
 
 ## Acceptance
+- [ ] Each issue promoted from `needs-triage` has a concrete cause or a clear fix, needed no owner decision, and passed both checks before it got `ready-for-agent`.
 - [ ] Each ticket filed comes from a spec whose status is Accepted, had no issue before, and passed both checks before it got `ready-for-agent`.
-- [ ] `worker_done` lists each filed issue with its spec and file group, or says that no accepted spec has an unfiled ticket.
+- [ ] `worker_done` lists each promoted issue with its file group, each `needs-triage` issue left alone with the reason, and each filed issue with its spec and file group, or says that no accepted spec has an unfiled ticket.
 - [ ] Every open issue labeled `blocked`, `deferred`, `tracking` or `owner` in this repo was read.
 - [ ] `worker_done` has one line per issue whose hold looks finished: number, label, and the evidence (a closed issue, a merged PR, a commit or a comment link). When there are none, it says so.
-- [ ] No issue that was open before this run was changed, and no file was changed.
+- [ ] No issue that was open before this run was changed, except the `needs-triage` issues of Job 1a, and no file was changed.
 
 ## Out of scope
-- Changes to issues this run did not file, code changes, builds, new or edited specs, and issues labeled `needs-triage` or `ready-for-human`.
+- Changes to other issues than those Job 1a promotes and Job 1b files, closing issues, code changes, builds, new or edited specs, and issues labeled `ready-for-human`.
 
 ## Allowed files
 None (issues only, no file edits)
@@ -8179,9 +8189,9 @@ None (issues only, no file edits)
 Run `orca worktree set --worktree active --workspace-status completed` before worker_done.
 Send worker_done with the lines above. The coordinator decides each label change on a held issue.
 """
-_BACKLOG_SWEEP_INTERVAL = 7200
+_BACKLOG_SWEEP_INTERVAL = 1800
 _BACKLOG_SWEEP_QUEUE_MAX = 3  # the trigger with work_order null or false, which has no floor
-BACKLOG_REFILL_TARGET = 15  # ready supply a refill files up to, the middle of 12 to 18 (#2943)
+BACKLOG_REFILL_TARGET = 24  # ready supply a refill works up to, above the 18 worker target so held issues leave enough (#3037)
 
 
 def issue_scan_ready_queue_count(repos, list_issues):
@@ -8204,8 +8214,17 @@ def issue_scan_backlog_sweep_due(state, now, interval):
         return True
 
 
+def backlog_refill_target(config):
+    """Ready supply a refill works up to: issue_scan.backlog_refill_target, default BACKLOG_REFILL_TARGET (#3037)."""
+    raw = (config.get('issue_scan') or {}).get('backlog_refill_target', BACKLOG_REFILL_TARGET)
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        print('fleet-watch: issue_scan: backlog_refill_target=%r is not a positive integer; ignored' % (raw,), file=sys.stderr)
+        return BACKLOG_REFILL_TARGET
+    return raw
+
+
 def backlog_sweep_brief(config, supply):
-    target = max(BACKLOG_REFILL_TARGET, backlog_floor(config) or 0)
+    target = max(backlog_refill_target(config), backlog_floor(config) or 0)
     return _BACKLOG_SWEEP_BRIEF.format(supply=supply, target=target, room=max(target - supply, 0))
 
 
@@ -8231,8 +8250,9 @@ def issue_scan_try_backlog_sweep(
     config, state, now, repos, supply, host, admission, extra_starts, workers,
     start_worker, persist_state, pick_fn=None, triage_started=False, place_remote=None,
 ):
-    """Ready supply under the floor: start one architect-pm that files the missing tickets of accepted specs and reports
-    held issues whose hold looks finished (#2613, #2943). Call it after the pass's issue starts, so ready issues go first.
+    """Ready supply under the floor: start one architect-pm that promotes clear needs-triage issues, files the missing
+    tickets of accepted specs and reports held issues whose hold looks finished (#2613, #2943, #3037).
+    Call it after the pass's issue starts, so ready issues go first.
 
     supply is None when a ready list could not be read. place_remote(agent, repos) finds (repo, (host, repo_id)) when
     this host has no seat, or None; without it only this host is used.
@@ -8609,7 +8629,7 @@ def issue_starts_per_pass(config):
     return raw
 
 
-BACKLOG_FLOOR = 10
+BACKLOG_FLOOR = 12
 
 
 def backlog_floor(config):
