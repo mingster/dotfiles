@@ -536,7 +536,7 @@ class IssueScanPass(unittest.TestCase):
         self.assertIn('backlog_sweep_skip_queue', ','.join(log))
 
     def test_recent_backlog_sweep_skips_a_second_one(self):
-        state = {'issue_scan_backlog_sweep_at': NOW - 3600}
+        state = {'issue_scan_backlog_sweep_at': NOW - 900}
         _, log, starts, _ = self.run_pass(state, {REPO: []}, suppress_backlog_sweep=False)
         self.assertEqual(starts, [])
         self.assertIn('backlog_sweep_skip_recent', ','.join(log))

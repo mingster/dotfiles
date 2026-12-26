@@ -150,7 +150,7 @@ class IssueScanTargetWorkersCeiling(Base):
         # 5 live, target_workers=9, max_workers=12, host_cap=12 (plenty of room)
         # issue_scan should start exactly 4 (to reach target=9), not more
         cfg = config(work_order={'min_active': 6, 'target_workers': 9, 'max_workers': 12})
-        issues = {APP: [ready(n) for n in range(1, 11)]}
+        issues = {APP: [ready(n) for n in range(1, 15)]}  # 14 is the backlog floor, so no refill starts
         notices, log, starts = self.scan(cfg, {}, issues, workers=live(5))
         self.assertEqual(len(starts), 4)  # 9 - 5 = 4
         deferred_target = [b for b in log if 'target_workers' in b]

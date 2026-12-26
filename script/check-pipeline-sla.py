@@ -65,7 +65,7 @@ DEFAULT_ISSUE_REPO = "mingster/dotfiles"
 DEFAULT_SIZE_S_MINUTES = 25.0
 DEFAULT_SIZE_M_MINUTES = 45.0
 DEFAULT_REVIEW_SLA_MINUTES = 10.0
-DEFAULT_FLOOR = 10
+DEFAULT_FLOOR = 14
 DEFAULT_REPEAT_THRESHOLD = 2
 GH_LIMIT = 200
 FETCH_WORKERS = 8  # gh calls in flight at once
@@ -1511,7 +1511,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-file", default="", help="Fleet-watch state JSON path for parked rework.")
     parser.add_argument("--sla-state-file", default="", help="Local streak state JSON for --file-regressions.")
     parser.add_argument("--issue-repo", default=DEFAULT_ISSUE_REPO, help="Target repo for regression issues.")
-    parser.add_argument("--floor", type=int, default=None, help="Backlog supply floor (default work_order.backlog_floor, else 6).")
+    parser.add_argument("--floor", type=int, default=None, help="Backlog supply floor (default work_order.backlog_floor, else 14).")
     parser.add_argument("--size-s-minutes", type=float, default=DEFAULT_SIZE_S_MINUTES)
     parser.add_argument("--size-m-minutes", type=float, default=DEFAULT_SIZE_M_MINUTES)
     parser.add_argument("--review-sla-minutes", type=float, default=DEFAULT_REVIEW_SLA_MINUTES)

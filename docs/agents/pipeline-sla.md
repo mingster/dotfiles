@@ -12,7 +12,7 @@ It verifies five invariants together:
 2. `checks-pass-triggers-review`: confirms `script/head-checks.sh` launches detached `script/pr-review.sh <pr> <head>` after `Checks: PASS` posts on an open PR, and skips launching a duplicate when a cold `Review: PASS` receipt already exists at that head.
 3. `cross-family-strong-review`: confirms `script/usage-gate.py` `VERIFIERS` has no self-family mappings, `script/fleet-watch.py` `strong_cross_family_review` accepts only Strong reviews from another model family than the builder, `script/receipt-state.py` `cold_review_passed` rejects `model=none`, and `script/pr-review.sh` keeps its `head already reviewed` short-circuit.
 4. `fleet-watch-wake-and-unpark`: confirms `classify_open_pr` routes `Checks: FAIL` and `Review: FAIL` to `needs_fix`, `pr_has_live_fix_worker` deduplicates active fix workers while ignoring verifiers, `overlap_hold` auto-clears when open PR heads change or `OVERLAP_HOLD_PASSES` is reached, `builder_dispatch_for_pr` locates the existing builder dispatch, and `transient_overlap_refusal` identifies transient overlap and live-worker contention refusals (`#2742`).
-5. `backlog-supply-floor`: confirms `script/check-backlog-floor.sh` exits 1 with `UNDER FLOOR` when unassigned `ready-for-agent` supply is below the floor (`work_order.backlog_floor`, default 10), and exits 0 with `STATUS: OK` at or above it. The fixture runs at the default floor with supply 3 and supply 12.
+5. `backlog-supply-floor`: confirms `script/check-backlog-floor.sh` exits 1 with `UNDER FLOOR` when unassigned `ready-for-agent` supply is below the floor (`work_order.backlog_floor`, default 14), and exits 0 with `STATUS: OK` at or above it. The fixture runs at the default floor with supply 3 and supply 14.
 
 Run locally:
 
@@ -34,7 +34,7 @@ The test suite mutates isolated copies of the scripts and verifies that breaking
 | `pr_cycle_time` | `size:S` <= 25m, `size:M` <= 45m without progress | `P0` | Open non-draft PR whose latest activity (`createdAt`, `updatedAt`, or head receipt) exceeds the size budget, unless it waits only on the owner's merge (see below) |
 | `cold_review` | <= 10m and cross-family single run | `P0` | Missing or slow cold `Review:` after the first `Checks: PASS`, two or more same-family `Review:` runs at one head, or same-family reviewer vs builder without a fallback tag |
 | `body_gate_and_parked` | 0% bounce rate, 0 parked rework | `P0` | Any open non-draft PR carrying a `PR body gate: FAIL` comment, or any active non-expired parked rework entry in fleet-watch state whose PR is still open (see below) |
-| `backlog_floor` | Supply >= 10 when merged `tickets.md` exist | `P1` | Unassigned `ready-for-agent` supply below `floor` (`work_order.backlog_floor`, default 10, `0` turns it off, the same setting `script/fleet-watch.py` uses for `backlog_floor_low`; the worker count `work_order.min_active` does not affect it) while merged `docs/intent/*/tickets.md` files exist |
+| `backlog_floor` | Supply >= 14 when merged `tickets.md` exist | `P1` | Unassigned `ready-for-agent` supply below `floor` (`work_order.backlog_floor`, default 14, `0` turns it off, the same setting `script/fleet-watch.py` uses for `backlog_floor_low`; the worker count `work_order.min_active` does not affect it) while merged `docs/intent/*/tickets.md` files exist |
 
 Two states are not breaches:
 

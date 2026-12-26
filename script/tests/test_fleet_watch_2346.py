@@ -234,7 +234,7 @@ class TransientShipRetry(unittest.TestCase):
 
     def setUp(self):
         self.row = pr(1, TEST_FILES)
-        self.state = {'issue_scan_backlog_sweep_at': NOW}
+        self.state = {'issue_scan_backlog_sweep_at': NOW + 6 * fw.SHIP_RETRY_AFTER}  # no backlog refill in these passes
 
     def ship(self, now, rc, reason=''):
         return scan(self.row, self.state, rc=fw.BabysitStartResult(rc, reason), now=now)

@@ -1,4 +1,6 @@
 """#2613: the backlog sweep starts one architect-pm with a lint clean brief and the role's picked model."""
+import contextlib
+import io
 import os
 import subprocess
 import sys
@@ -88,20 +90,37 @@ class BacklogSweep(unittest.TestCase):
     def test_the_brief_names_the_four_holds_and_leaves_held_issues_alone(self):
         self.run_pass()
         for part in ('`blocked`', '`deferred`', '`tracking`', '`owner`', 'Refs #0', 'Setup: none',
-                     '## Allowed files\nNone', 'No issue that was open before this run was changed',
+                     '## Allowed files\nNone', 'No issue that was open before this run was changed, except the `needs-triage` issues of Job 1a',
                      'Do not answer an owner decision'):
             self.assertIn(part, self.brief())
 
-    def test_the_brief_files_accepted_specs_up_to_the_target_behind_both_checks(self):  # #2943
+    def test_the_brief_refills_from_two_sources_up_to_the_target_behind_both_checks(self):  # #2943, #3037
         self.run_pass()
-        for part in ('Ready supply is 0', 'The target is 15', 'at most 15 tickets', 'says Accepted', '3 or 4 groups',
-                     'brief-lint.sh --issue-body', 'check-issue-overlap.sh', 'file nothing', 'Never invent work'):
-            self.assertIn(part, self.brief())
-        self.assertNotIn('{', self.brief())
+        text = self.brief()
+        for part in ('Ready supply is 0', 'The target is 24', 'at most 24 tickets', '5 to 6 groups', 'share that one limit of 24'):
+            self.assertIn(part, text)
+        self.assertNotIn('{', text)
+        promote, rest = text.split('## Job 1a:')[1].split('## Job 1b:')
+        file_new = rest.split('## Job 2:')[0]
+        for job in (promote, file_new):
+            for part in ('brief-lint.sh --issue-body', 'check-issue-overlap.sh', 'swap `needs-triage` for `ready-for-agent`'):
+                self.assertIn(part, job)
+        for part in ('labeled `needs-triage`', 'root cause is concrete', 'needs no owner product decision',
+                     'Leave an ambiguous issue, or one that needs a product decision, as it is'):
+            self.assertIn(part, promote)
+        for part in ('says Accepted', 'says Shipped', 'file nothing', 'Never invent work'):
+            self.assertIn(part, file_new)
 
     def test_the_brief_target_never_ends_under_a_raised_floor(self):  # #2943
-        self.assertIn('at most 3 tickets', fw.backlog_sweep_brief({}, 12))
-        self.assertIn('The target is 20, so file at most 18 tickets', fw.backlog_sweep_brief({'work_order': {'backlog_floor': 20}}, 2))
+        self.assertIn('at most 12 tickets', fw.backlog_sweep_brief({}, 12))
+        self.assertIn('The target is 30, so make at most 28 tickets', fw.backlog_sweep_brief({'work_order': {'backlog_floor': 30}}, 2))
+
+    def test_the_target_is_configurable_and_a_bad_one_keeps_the_default(self):  # #3037
+        self.assertIn('The target is 40, so make at most 38 tickets', fw.backlog_sweep_brief({'issue_scan': {'backlog_refill_target': 40}}, 2))
+        for bad in (True, False, 0, -1, '30', 30.0, None):
+            with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertIn('The target is 24,', fw.backlog_sweep_brief({'issue_scan': {'backlog_refill_target': bad}}, 2))
+                self.assertIn('issue_scan: backlog_refill_target=%r is not a positive integer' % (bad,), err.getvalue())
 
     def test_no_pick_starts_nothing_and_counts_no_failure(self):
         for pick in (None, {'selected': None, 'candidates': []}):
