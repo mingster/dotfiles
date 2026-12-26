@@ -299,18 +299,24 @@ checks_receipt_at_pr_head() {
   printf '%s' "$json" | python3 "$_script_dir/receipt-state.py" checks-receipt-at-head
 }
 
-head_checks_lock_held() {
-  local repo_root=$1 remote name lock holder
+# A live run works in _checks-run-<pid>-<rand> (#3038). A held _checks*.lock is a run of an older head-checks.sh.
+head_checks_live() {
+  local repo_root=$1 remote name dir holder
   repo_root=$(cd "$repo_root" && pwd) || return 1
   remote=$(git -C "$repo_root" config --get remote.origin.url 2>/dev/null || true)
   name=$(basename "${remote:-$repo_root}" .git)
   case "$name" in
     *[!a-zA-Z0-9._-]*) return 1 ;;
   esac
-  lock="$HOME/orca/workspaces/$name/_checks.lock"
-  [ -d "$lock" ] || return 1
-  holder=$(cat "$lock/pid" 2>/dev/null || true)
-  [[ "$holder" =~ ^[0-9]+$ ]] && kill -0 "$holder" 2>/dev/null
+  for dir in "$HOME/orca/workspaces/$name"/_checks-run-* "$HOME/orca/workspaces/$name"/_checks*.lock; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+    case "$dir" in
+      *.lock) holder=$(cat "$dir/pid" 2>/dev/null || true) ;;
+      *) holder=${dir##*/_checks-run-}; holder=${holder%%-*} ;;
+    esac
+    if [[ "$holder" =~ ^[0-9]+$ ]] && kill -0 "$holder" 2>/dev/null; then return 0; fi
+  done
+  return 1
 }
 
 start_post_publication_jobs() {
@@ -319,7 +325,7 @@ start_post_publication_jobs() {
   [ -n "$pr_number" ] || { set -e; return 0; }
   repo_root=$(cd -P "$worktree" && git rev-parse --show-toplevel 2>/dev/null) || return 0
   local head_checks=${COORDINATOR_PUBLICATION_HEAD_CHECKS:-$_script_dir/head-checks.sh}
-  if [ "${want_repo##*/}" != dotfiles ] && ! head_checks_lock_held "$repo_root" && ! checks_receipt_at_pr_head; then
+  if [ "${want_repo##*/}" != dotfiles ] && ! head_checks_live "$repo_root" && ! checks_receipt_at_pr_head; then
     (bash "$head_checks" --repo "$repo_root" --pr "$pr_number" >/dev/null 2>&1 &) || true
   fi
   set -e

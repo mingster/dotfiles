@@ -4282,7 +4282,7 @@ def heavy_job_report(config, now, workers, rpc_call, lister=None, env_names=None
     """Per host: running heavy jobs and orphans (#2068), for the fleet-watch state and elon-tick.
 
     A job is owned by a live worker whose checkout holds its working directory, or by head checks when it runs in a
-    `_checks` worktree. An orphan is a booted simulator or emulator no live worker's name matches (and no heavy
+    `_checks-run-*` worktree. An orphan is a booted simulator or emulator no live worker's name matches (and no heavy
     job on the host could be using), or a dev server whose directory no live worker holds. Hosts that cannot be read
     are listed under `unread`."""
     lister = lister or heavy_resources_on
@@ -4312,7 +4312,7 @@ def heavy_job_report(config, now, workers, rpc_call, lister=None, env_names=None
             owner = next((row.get('dispatchId') for row, path in paths if path.startswith('/') and (
                 resource_owned_by(res, path))), None)
             if res['type'] == 'job' or (owner is not None and res['type'] in ('sim', 'emu')):
-                if owner is None and re.search(r'/_checks(?:-\d+)?(?:/|$)', res['cwd'] or ''):
+                if owner is None and re.search(r'/_checks(?:-run-\d+-[A-Za-z0-9]+|-\d+)?(?:/|$)', res['cwd'] or ''):
                     owner = 'head-checks'
                 jobs.append({'worker': owner or 'no live worker', 'kind': res['kind'], 'minutes': res['age'] // 60})
             elif owner is None and res['type'] != 'job':
@@ -7466,7 +7466,7 @@ def checks_fail_is_host_fault(pr_row):
     return bool(_HOST_FAULT_RE.search(comment.get('body') or ''))
 
 
-def _repo_checks_lock_path(repo_root):
+def _repo_checks_workspace(repo_root):
     try:
         output = subprocess.run(
             ['git', '-C', repo_root, 'config', '--get', 'remote.origin.url'],
@@ -7478,13 +7478,27 @@ def _repo_checks_lock_path(repo_root):
     name = os.path.basename(remote.rstrip('/')) if remote else os.path.basename(repo_root)
     if name.endswith('.git'):
         name = name[:-4]
-    return os.path.expanduser(os.path.join('~', 'orca', 'workspaces', name, '_checks.lock'))
+    return os.path.expanduser(os.path.join('~', 'orca', 'workspaces', name))
 
 
 def head_checks_lock_live(repo_root, lock_live=None):
     if lock_live is not None:
         return lock_live(repo_root)
-    return _lock_holder_live(_repo_checks_lock_path(repo_root))
+    return _live_checks_run(_repo_checks_workspace(repo_root)) is not None
+
+
+def _live_checks_run(workspace):
+    """The path that shows a live head-checks run in one ~/orca/workspaces/<repo> directory, else None (#3038).
+
+    A run works in _checks-run-<pid>-<rand>. A held _checks*.lock is a run of an older head-checks.sh."""
+    for path in sorted(Path(workspace).glob('_checks-run-*')):
+        match = re.fullmatch(r'_checks-run-(\d+)-[A-Za-z0-9]+', path.name)
+        if match and path.is_dir() and not path.is_symlink() and _pid_live(match.group(1)):
+            return str(path)
+    for lock in sorted(Path(workspace).glob('_checks*.lock')):
+        if _lock_holder_live(str(lock)):
+            return str(lock)
+    return None
 
 
 def head_checks_gate_lock(host):
@@ -7505,13 +7519,10 @@ def head_checks_gate_lock(host):
 
 
 def head_checks_running():
-    """The lock path of a live head-checks run on this host (any repo's _checks.lock), else None (#2068).
+    """The path that shows a live head-checks run on this host (any repo), else None (#2068).
 
-    The runner counts as a heavy job: it builds and type checks in the shared checks worktree."""
-    for lock in sorted(Path.home().glob('orca/workspaces/*/_checks.lock')):
-        if _lock_holder_live(str(lock)):
-            return str(lock)
-    return None
+    The runner counts as a heavy job: it builds and type checks in its worktree."""
+    return next(filter(None, map(_live_checks_run, sorted(Path.home().glob('orca/workspaces/*')))), None)
 
 
 def heavy_gate_slots_held():
@@ -7536,11 +7547,15 @@ def _lock_holder_live(lock):
             holder = stream.read().strip()
     except OSError:
         return False
-    if not holder.isdigit():
+    return _pid_live(holder)
+
+
+def _pid_live(pid):
+    if not pid.isdigit():
         return False
     try:
-        os.kill(int(holder), 0)
-    except OSError:
+        os.kill(int(pid), 0)
+    except (OSError, OverflowError):
         return False
     return True
 

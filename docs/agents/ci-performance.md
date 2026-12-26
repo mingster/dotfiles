@@ -129,6 +129,27 @@ bash bin/head-checks-db.sh # db # when: web/prisma/*,web/src/*
 5. An empty or malformed filter (`# when:`, `web/`, `/web/*`, an empty item between commas) fails the run before any line in the file starts. A valid glob with a misspelled folder name cannot be detected, so check the receipt after you add one.
 6. List every path that can break the check, including the lockfile, shared packages and the check's own script.
 
+## One worktree per head checks run (#3038)
+
+`script/head-checks.sh` used to share a few fixed worktrees (`_checks`, `_checks-2`) behind `_checks*.lock` files, so a small PR could wait for a slow one before its first step. Each run now makes its own worktree and starts at once.
+
+1. The worktree is `~/orca/workspaces/<repo>/_checks-run-<pid>-<rand>`. The run removes it when it ends, whether it passed, failed or was cancelled.
+2. A killed run cannot clean up. The next run for the same repo removes every `_checks-run-*` folder whose process is gone. It never touches the folder of a live process, a symlink, or any other name.
+3. Heavy steps still take turns through `heavy-gate.py`, and the browser port lock and the database host lock work as before. `HEAD_CHECKS_SLOTS` no longer has any effect.
+4. Nothing in the worktree survives a run. A build cache such as `.next` starts empty each time.
+5. Old `_checks` and `_checks-N` folders are not used any more, and this script does not delete them.
+
+### Shared `node_modules` cache
+
+A fresh worktree has no `node_modules`, so a passing run saves its copy for the next one. This applies when `.agents/head-checks.conf` has an `# app-dir: <dir>` line, or when the repo has a `bun.lock` at its root.
+
+1. An entry is `~/orca/workspaces/<repo>/_checks-nm-cache/<app-dir>-<sha256 of bun.lock>`. It is written once, after a run that passed, and only when that run left `bun.lock` unchanged.
+2. The next run with the same `bun.lock` clones the entry into its worktree with `cp -Rc` on macOS or `cp -a --reflink=auto` on Linux. Changes to the clone do not reach the entry. On a Linux file system without reflink support this is a full copy.
+3. The two most recently used lockfiles are kept for each repo. Older entries are removed.
+4. The log says `node_modules cache: hit`, `miss` or `clone failed`. After a miss or a failed clone the project's own install step does the work, so keep that step in the config.
+5. Files a tool generates inside `node_modules`, such as a Prisma client, come from the run that saved the entry. Generate them again in a step when their source can change without `bun.lock`.
+6. Set `HEAD_CHECKS_NM_CACHE=0` to neither read nor write the cache. If you suspect a bad entry, run once with this set and compare.
+
 ## Self regression guard
 
 `script/tests/check-ci-perf-guards.test.sh` enforces the invariants above (conditional `setup-bun`, explicit mappings, 8 shard matrix with `SELECT_SCRIPT_TESTS_FIRST`, conditional `apt-get`, and parallel `xargs -P 4`), verifies that required check names (`script-tests` and `shellcheck`) stay intact, and runs 8 negative mutation tests to prove every guard catches regressions. It runs automatically in CI whenever `.github/workflows/checks.yml`, `script/shellcheck-dotfiles.sh`, or `script/select-changed-script-tests.sh` changes.

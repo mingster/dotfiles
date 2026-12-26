@@ -1,0 +1,1 @@
+head-checks: each run gets its own worktree and no longer waits for a shared one, and `node_modules` is cloned from a cache keyed by `bun.lock`. `HEAD_CHECKS_NM_CACHE=0` turns the cache off, and `HEAD_CHECKS_SLOTS` no longer has any effect (#3038).

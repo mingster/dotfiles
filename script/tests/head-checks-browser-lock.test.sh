@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck source=lib/asdf-pin.sh
 . "$(cd "$(dirname "$0")" && pwd)/lib/asdf-pin.sh"
-# Two check slots on one host never run a browser step together, since both serve the same fixed port (#2881).
+# Two check runs on one host never run a browser step together, since both serve the same fixed port (#2881).
 set -euo pipefail
 python3 - "$(cd "$(dirname "$0")/.." && pwd)/head-checks.sh" <<'PY'
 import json, os, pathlib, socket, subprocess, sys, tempfile, time, unittest
@@ -31,7 +31,7 @@ class Browser(unittest.TestCase):
         # An idle host for heavy-gate, as in head-checks.test.sh: real load on a busy machine would hold every step back.
         reader = self.root/'reader'
         reader.write_text('#!/usr/bin/env bash\ncase "$1" in hardware) echo "12 8 1000000000";; model) echo fixture;; *) echo "0 90";; esac\n'); reader.chmod(0o755)
-        self.env = dict(os.environ, HOME=str(self.home), HEAVY_GATE_READER=str(reader), HEAVY_GATE_POLL_SECONDS='0.02', HEAD_CHECKS_SLOTS='2', HEAD_CHECKS_WAIT_SECONDS='0', HEAD_CHECKS_BROWSER_PORT=str(self.port))
+        self.env = dict(os.environ, HOME=str(self.home), HEAVY_GATE_READER=str(reader), HEAVY_GATE_POLL_SECONDS='0.02', HEAD_CHECKS_WAIT_SECONDS='0', HEAD_CHECKS_BROWSER_PORT=str(self.port))
     def git(self, *args):
         return subprocess.check_output(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args], cwd=self.repo, text=True, stderr=subprocess.DEVNULL).strip()
     def commit(self, line):
@@ -47,9 +47,11 @@ class Browser(unittest.TestCase):
         return self.started.read_text().count('run') if self.started.exists() else 0
     def hold(self, pid):
         self.lock.mkdir(parents=True); (self.lock/'pid').write_text('%s\n' % pid)
-    def test_two_slots_take_turns_on_the_port(self):
+    def test_two_runs_take_turns_on_the_port(self):
         first = self.start(); self.wait_for(self.started)
-        second = self.start(); self.wait_for(self.home/'orca/workspaces/fixture/_checks-2/.agents')
+        second = self.start(); deadline = time.time() + 30
+        while not list((self.home/'orca/workspaces/fixture').glob('_checks-run-%d-*/.agents' % second.pid)):
+            self.assertLess(time.time(), deadline, 'the second run made no worktree'); time.sleep(0.05)
         time.sleep(2)  # room for the second run to reach its browser step
         self.assertIsNone(second.poll()); self.assertEqual(self.runs(), 1)
         self.go.touch()
