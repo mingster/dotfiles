@@ -8614,7 +8614,7 @@ def issue_starts_per_pass(config):
     return raw
 
 
-BACKLOG_FLOOR = 14
+BACKLOG_FLOOR = 12
 
 
 def backlog_floor(config):

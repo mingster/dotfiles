@@ -5,7 +5,7 @@
 #   2. checks-pass-triggers-review: Checks: PASS launches detached pr-review.sh once per head.
 #   3. cross-family-strong-review: enforces cross-family Strong review and blocks duplicate runs.
 #   4. fleet-watch-wake-and-unpark: routes FAIL to needs_fix, dedupes live fix workers, clears overlap holds.
-#   5. backlog-supply-floor: flags unassigned ready-for-agent supply < 14 and passes >= 14.
+#   5. backlog-supply-floor: flags unassigned ready-for-agent supply < 12 and passes >= 12.
 # Usage: check-pipeline-regression.sh [-h | --help] [--root DIR]
 set -euo pipefail
 
@@ -466,7 +466,7 @@ def check_fleet_watch_wake_and_unpark():
 
 
 # ---------------------------------------------------------------------------
-# Invariant 5: check-backlog-floor flags supply < 14 and passes >= 14
+# Invariant 5: check-backlog-floor flags supply < 12 and passes >= 12
 # ---------------------------------------------------------------------------
 def check_backlog_supply_floor():
     name = "backlog-supply-floor"
@@ -526,11 +526,11 @@ def check_backlog_supply_floor():
     if under.returncode != 1 or "UNDER FLOOR" not in under.stdout:
         return record(name, False, f"supply=3 expected exit 1 UNDER FLOOR, got rc={under.returncode}")
 
-    ok = run_floor(14)
+    ok = run_floor(12)
     if ok.returncode != 0 or "STATUS: OK" not in ok.stdout:
-        return record(name, False, f"supply=14 expected exit 0 STATUS: OK, got rc={ok.returncode}")
+        return record(name, False, f"supply=12 expected exit 0 STATUS: OK, got rc={ok.returncode}")
 
-    record(name, True, "flagged supply=3 (< 14) and passed supply=14")
+    record(name, True, "flagged supply=3 (< 12) and passed supply=12")
 
 
 check_pr_body_gate()

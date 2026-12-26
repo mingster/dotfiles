@@ -112,7 +112,7 @@ class BacklogSweep(unittest.TestCase):
             self.assertIn(part, file_new)
 
     def test_the_brief_target_never_ends_under_a_raised_floor(self):  # #2943
-        self.assertIn('at most 12 tickets', fw.backlog_sweep_brief({}, 12))
+        self.assertIn('at most 13 tickets', fw.backlog_sweep_brief({}, 11))
         self.assertIn('The target is 30, so make at most 28 tickets', fw.backlog_sweep_brief({'work_order': {'backlog_floor': 30}}, 2))
 
     def test_the_target_is_configurable_and_a_bad_one_keeps_the_default(self):  # #3037
