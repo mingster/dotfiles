@@ -1,0 +1,1 @@
+- fleet-watch: at the same priority in a project repo, ready issues now start in the order Web, LIFF, iOS, Android. On the same platform the older issue starts first, whatever its size label. Red main, red gate, P0 or bug, queue groups, repo order and priority still rank ahead as before (#3047).

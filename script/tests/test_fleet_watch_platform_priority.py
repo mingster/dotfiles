@@ -1,4 +1,5 @@
-"""Owner rule 2026-12-24 (#2915): configured repo order, then Web, iOS, Android at equal priority in a project repo."""
+"""Owner rules 2026-12-24 (#2915) and 2026-12-26 (#3047): configured repo order, then Web, LIFF, iOS, Android at equal
+priority in a project repo, then the older issue."""
 import importlib.util
 import unittest
 from pathlib import Path
@@ -32,12 +33,13 @@ def order(pairs, repos=REPOS, config=None):
 
 
 class PlatformOrder(unittest.TestCase):
-    def test_web_then_ios_then_android_beats_size_age_and_number(self):
+    def test_web_liff_ios_android_beats_size_age_and_number(self):
         self.assertEqual(order([
             (ONE, row(1, 'feat(android): x', ('P1', 'size:S'), '2025-01-01T00:00:00Z')),
             (ONE, row(2, 'feat(ios): x', ('P1', 'size:S'), '2025-06-01T00:00:00Z')),
-            (ONE, row(3, 'feat(orders): x', ('P1', 'size:M'))),
-        ]), [3, 2, 1])
+            (ONE, row(3, 'feat(liff): x', ('P1', 'size:S'), '2025-09-01T00:00:00Z')),
+            (ONE, row(4, 'feat(orders): x', ('P1', 'size:M'))),
+        ]), [4, 3, 2, 1])
 
     def test_higher_p_label_beats_platform(self):
         self.assertEqual(order([
@@ -45,12 +47,13 @@ class PlatformOrder(unittest.TestCase):
             (ONE, row(2, 'feat(android): x', ('P1',))),
         ]), [2, 1])
 
-    def test_same_platform_keeps_size_then_age(self):
+    def test_same_platform_takes_the_older_issue_before_the_smaller_one(self):
         self.assertEqual(order([
-            (ONE, row(1, 'feat(ios): x', ('P1',))),
-            (ONE, row(2, 'feat(ios): x', ('P1',), '2025-01-01T00:00:00Z')),
-            (ONE, row(3, 'feat(ios): x', ('P1', 'size:S'))),
-        ]), [3, 2, 1])
+            (ONE, row(1, 'feat(liff): x', ('P1', 'size:S'), '2026-01-04T00:00:00Z')),
+            (ONE, row(2, 'feat(liff): x', ('P1',), '2026-01-03T00:00:00Z')),
+            (ONE, row(3, 'feat(liff): x', ('P1', 'size:M'), '2026-01-02T00:00:00Z')),
+            (ONE, row(4, 'feat(liff): x', ('P1', 'size:L'), '2026-01-01T00:00:00Z')),
+        ]), [4, 3, 2, 1])
 
     def test_dotfiles_ignores_platform_words(self):
         self.assertEqual(order([(DOT, row(1, 'feat(android): lint')), (DOT, row(2, 'feat(web): lint'))]), [1, 2])
@@ -60,18 +63,26 @@ class PlatformOrder(unittest.TestCase):
             (0, 'feat(orders): x', ()),
             (0, '', ()),
             (0, 'feat(web): Android phase 1', ()),
-            (0, 'audit: checkout (Web, iOS, Android)', ()),
+            (0, 'audit: checkout (Web, LIFF, iOS, Android)', ()),
             (0, 'fix(biosync): webhook for androids', ()),
             (0, 'fix(ios): x', ('web',)),
             (0, 'x', ('area:web2',)),
-            (1, 'feat(ios-consumer): x', ()),
-            (1, 'fix: iPad layout', ()),
-            (1, 'feat(mobile): Align receipts (iOS and Android)', ()),
-            (1, 'fix(ios): match the web copy', ()),
-            (1, 'x', ('platform:iOS',)),
-            (2, 'fix(android): match iOS', ()),
-            (2, 'feat(mobile): Android版 calendar', ()),
-            (2, 'fix(signin): match iOS', ('area:android',)),
+            (0, 'fix(cliff): liftoff banner', ()),
+            (0, 'fix: cliffs and liftoff', ('area:cliff',)),
+            (1, 'feat(liff): x', ()),
+            (1, 'fix(liff): match iOS', ()),
+            (1, 'fix(liff-booking): match the web copy', ()),
+            (1, 'feat(mobile): Align receipts (Android, iOS and LIFF)', ()),
+            (1, 'fix(android): x', ('platform:LIFF',)),
+            (2, 'feat(ios-consumer): x', ()),
+            (2, 'fix: iPad layout', ()),
+            (2, 'feat(mobile): Align receipts (iOS and Android)', ()),
+            (2, 'fix(ios): match the web copy', ()),
+            (2, 'x', ('platform:iOS',)),
+            (3, 'fix(android): match iOS', ()),
+            (3, 'fix(android): match liff and iOS', ()),
+            (3, 'feat(mobile): Android版 calendar', ()),
+            (3, 'fix(signin): match iOS', ('area:android',)),
         ):
             with self.subTest(title=title, labels=labels):
                 self.assertEqual(fw.issue_platform_rank(ONE, row(1, title, labels)), want)
@@ -101,12 +112,13 @@ class RepoOrder(unittest.TestCase):
 
 
 class ScanPassOrder(unittest.TestCase):
-    def test_issue_scan_pass_starts_web_ios_android(self):
+    def test_issue_scan_pass_starts_web_liff_ios_android(self):
         import test_fleet_watch_2260 as scan_fixture
         issues = [scan_fixture.row(n, body=scan_fixture.FULL, title=title)
-                  for n, title in ((1, 'feat(android): x'), (2, 'feat(ios): x'), (3, 'feat(orders): x'))]
+                  for n, title in ((1, 'feat(android): x'), (2, 'feat(ios): x'), (3, 'feat(liff): x'), (4, 'feat(orders): x'))]
         _s, _n, bits, _starts = scan_fixture.scan(issues, lint=[])
-        self.assertEqual([b for b in bits if b.startswith('issue_start=')], ['issue_start=3', 'issue_start=2', 'issue_start=1'])
+        self.assertEqual([b for b in bits if b.startswith('issue_start=')],
+                         ['issue_start=4', 'issue_start=3', 'issue_start=2', 'issue_start=1'])
 
 
 if __name__ == '__main__':
