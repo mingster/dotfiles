@@ -12440,7 +12440,7 @@ def fetch_review_runs(repo, run=None):
         run = subprocess.run
     command = [
         'gh', 'run', 'list', '--repo', repo, '--workflow', 'Review', '--limit', '30',
-        '--json', 'databaseId,workflowName,status,conclusion,headBranch,headSha,createdAt,attempt',
+        '--json', 'databaseId,workflowName,event,status,conclusion,headBranch,headSha,createdAt,attempt',
     ]
     try:
         output = run(command, capture_output=True, text=True, timeout=30, check=True)
@@ -12490,17 +12490,36 @@ def _review_run_matches_pr(run, meta, number, head, branch):
     """Return 'exact', 'other', or 'unknown' for whether a Review run belongs to (number, head, branch)."""
     if not isinstance(run, dict):
         return 'other'
+    head_lc = str(head or '').lower()
+    run_sha = str(run.get('headSha') or '').lower()
+    run_branch = str(run.get('headBranch') or '')
+    is_workflow_run = run.get('event') == 'workflow_run' or run_branch in ('main', 'master', '')
+
+    def sha_matches(sha):
+        return bool(sha and head_lc and (head_lc.startswith(sha) or sha.startswith(head_lc)))
+
     explicit_pr = run.get('pr') if run.get('pr') is not None else run.get('prNumber')
+    pr_matched = False
     if explicit_pr is not None:
         try:
-            return 'exact' if int(explicit_pr) == int(number) else 'other'
+            if int(explicit_pr) != int(number):
+                return 'other'
+            pr_matched = True
         except (TypeError, ValueError):
             pass
     pull_requests = run.get('pull_requests')
-    if isinstance(pull_requests, list) and pull_requests:
-        nums = [p.get('number') for p in pull_requests if isinstance(p, dict) and p.get('number') is not None]
+    if not pr_matched and isinstance(pull_requests, list) and pull_requests:
+        nums = []
+        for p in pull_requests:
+            if isinstance(p, dict) and p.get('number') is not None:
+                try:
+                    nums.append(int(p.get('number')))
+                except (TypeError, ValueError):
+                    continue
         if nums:
-            return 'exact' if any(int(n) == int(number) for n in nums) else 'other'
+            if int(number) not in nums:
+                return 'other'
+            pr_matched = True
     if isinstance(meta, dict):
         meta_pr = meta.get('pr')
         meta_head = str(meta.get('head') or '').lower()
@@ -12510,18 +12529,22 @@ def _review_run_matches_pr(run, meta, number, head, branch):
                     return 'other'
             except (TypeError, ValueError):
                 return 'other'
-            if meta_head and head and not (head.startswith(meta_head) or meta_head.startswith(head)):
+            if meta_head and head_lc and not sha_matches(meta_head):
                 return 'other'
             return 'exact'
-        if meta_head and head:
-            return 'exact' if (head.startswith(meta_head) or meta_head.startswith(head)) else 'other'
-    run_sha = str(run.get('headSha') or '').lower()
-    run_branch = str(run.get('headBranch') or '')
-    if head and run_sha == head.lower():
+        if meta_head and head_lc:
+            return 'exact' if sha_matches(meta_head) else 'other'
+    if pr_matched:
+        if run_sha and head_lc and not is_workflow_run and run_sha != head_lc:
+            return 'other'
         return 'exact'
+    if head_lc and run_sha:
+        if run_sha == head_lc:
+            return 'exact'
+        return 'unknown' if is_workflow_run else 'other'
     if branch and run_branch == branch:
         return 'exact'
-    if run.get('event') == 'workflow_run' or run_branch in ('main', 'master', ''):
+    if is_workflow_run:
         return 'unknown'
     return 'other'
 
@@ -12631,9 +12654,11 @@ def babysit_pass(
         rid = str(run_row.get('databaseId') or '')
         if not rid:
             return None
-        meta_book = state.setdefault('review_run_meta', {}).setdefault(repo_name, {})
-        if rid in meta_book:
-            return meta_book[rid]
+        attempt = run_row.get('attempt')
+        meta_book = (state.get('review_run_meta') or {}).get(repo_name) or {}
+        cached = meta_book.get(rid)
+        if isinstance(cached, dict) and cached.get('_attempt') == attempt:
+            return cached
         if str(run_row.get('status') or '').lower() != 'completed':
             return None
         if str(run_row.get('conclusion') or '').lower() != 'failure':
@@ -12649,8 +12674,11 @@ def babysit_pass(
         except Exception:
             meta = None
         if isinstance(meta, dict):
-            meta_book[rid] = meta
-            return meta
+            stored = dict(meta)
+            stored['_attempt'] = attempt
+            if not dry_run:
+                state.setdefault('review_run_meta', {}).setdefault(repo_name, {})[rid] = stored
+            return stored
         return None
 
     def maybe_retry_review(repo_name, pr_row, head):
@@ -12675,15 +12703,16 @@ def babysit_pass(
             key=lambda r: (_iso_epoch(r.get('createdAt')) or 0, int(r.get('databaseId') or 0)),
             reverse=True,
         )
-        matched = []
         for run_row in ordered:
-            run_status = str(run_row.get('status') or '').lower()
-            if run_status in REVIEW_RUN_ACTIVE_STATUSES:
+            if str(run_row.get('status') or '').lower() in REVIEW_RUN_ACTIVE_STATUSES:
                 match = _review_run_matches_pr(run_row, None, number, head, branch)
                 if match in ('exact', 'unknown'):
                     lines.append(_babysit_line(repo_name, number, head, 'skip', 'review-run-active'))
                     log_bits.append('review_run_active=%s' % number)
                     return True
+        latest_run, latest_meta = None, None
+        for run_row in ordered:
+            if str(run_row.get('status') or '').lower() in REVIEW_RUN_ACTIVE_STATUSES:
                 continue
             match = _review_run_matches_pr(run_row, None, number, head, branch)
             meta = None
@@ -12693,15 +12722,16 @@ def babysit_pass(
             elif match == 'exact' and str(run_row.get('conclusion') or '').lower() == 'failure':
                 if not (run_row.get('result') or run_row.get('reason')):
                     meta = run_meta_for(repo_name, run_row)
+                    match = _review_run_matches_pr(run_row, meta, number, head, branch)
             if match == 'exact':
-                matched.append((run_row, meta))
-        if not matched:
+                latest_run, latest_meta = run_row, meta
+                break
+        if latest_run is None:
             if _review_stage_over_budget(state, repo_name, pr_row, head, now):
                 lines.append(_babysit_line(repo_name, number, head, 'skip', 'review-no-rerun-target'))
                 log_bits.append('review_retry_no_run=%s' % number)
                 return True
             return False
-        latest_run, latest_meta = matched[0]
         conclusion = str(latest_run.get('conclusion') or '').lower()
         if str(latest_run.get('status') or '').lower() != 'completed' or conclusion not in ('failure', 'skipped'):
             return False
@@ -12949,6 +12979,11 @@ def babysit_pass(
         if not fetch_failed and not dry_run:
             unknown_builder_prune(state, repo, open_numbers)
             grok_fallback_prune(state, repo, open_numbers)
+            retry_book = (state.get('review_retry') or {}).get(repo)
+            if isinstance(retry_book, dict):
+                open_keys = {str(n) for n in open_numbers}
+                for key in [k for k in retry_book if k not in open_keys]:
+                    del retry_book[key]
     # Tier 1 verifiers start before the rest (#1730).
     # A verifier held for the pass end last pass goes first, after tier 1 (#2108).
     rows.sort(key=lambda item: (

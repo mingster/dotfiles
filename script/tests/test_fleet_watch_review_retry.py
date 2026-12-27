@@ -309,21 +309,24 @@ class FleetWatchReviewRetryTests(unittest.TestCase):
         run_row = {
             'databaseId': 9030,
             'workflowName': 'Review',
+            'event': 'workflow_run',
             'status': 'completed',
             'conclusion': 'failure',
-            'headBranch': 'mingster/b42',
-            'headSha': HEAD,
-            'result': 'no_reviewer',
+            'headBranch': 'main',
+            'headSha': 'c' * 40,
             'createdAt': iso(NOW - 300),
             'attempt': 1,
         }
         with tempfile.TemporaryDirectory() as root:
             _n, lines, _log, reruns, _p = self.run_pass(
-                make_config(root), state, [pr], runs=[run_row], dry_run=True,
+                make_config(root), state, [pr], runs=[run_row],
+                meta_fn=lambda _r, _rid: {'pr': 42, 'head': HEAD[:8], 'result': 'no_reviewer'},
+                dry_run=True,
             )
         self.assertEqual(reruns, [])
         self.assertTrue(any('action=review-retry' in line for line in lines), lines)
         self.assertNotIn('review_retry', state)
+        self.assertNotIn('review_run_meta', state)
 
     def test_pass_deadline_skips_rerun(self):
         state = {}
@@ -339,29 +342,178 @@ class FleetWatchReviewRetryTests(unittest.TestCase):
             'createdAt': iso(NOW - 300),
             'attempt': 1,
         }
-        with tempfile.TemporaryDirectory() as root, \
-                patch.object(fw.time, 'time', return_value=NOW + fw.PASS_HARD_END + 10):
-            fw.begin_pass_clock(now=NOW)
-            _n, lines, log, reruns, _p = self.run_pass(make_config(root), state, [pr], runs=[run_row])
-        self.assertEqual(reruns, [])
-        self.assertTrue(any('action=skip' in line and 'deadline' in line for line in lines) or 'babysit_deadline=42' in log, (lines, log))
+        clock = {'t': NOW}
 
-    def test_new_head_resets_cooldown(self):
-        state = {'review_retry': {REPO: {'42': {'head': HEAD, 'at': NOW - 60, 'run_id': '8000', 'reason': 'no_reviewer'}}}}
-        pr = make_pr(head=NEW_HEAD, checks_done_ago=600)
-        run_row = {
-            'databaseId': 9050,
+        def slow_runs(_repo):
+            # Cross PASS_HARD_END after the loop top check so maybe_retry_review's own deadline guard fires.
+            clock['t'] = NOW + fw.PASS_HARD_END + 10
+            return [run_row]
+
+        reruns = []
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(fw.time, 'time', side_effect=lambda: clock['t']):
+            fw.begin_pass_clock(now=NOW)
+            _n, lines, log = fw.babysit_pass(
+                make_config(root), state, [],
+                pr_fetch=lambda _r: [pr],
+                runner_fetch=lambda _r: ONLINE_REVIEW_RUNNERS,
+                start_worker=lambda _cmd: 0,
+                pick=lambda _role, avoid_family=None: ELIGIBLE_PICK,
+                owner_check=lambda _pr: None,
+                review_runs_fetch=slow_runs,
+                run_rerun=lambda cmd: reruns.append(cmd) or 0,
+                now=NOW,
+            )
+        self.assertEqual(reruns, [])
+        self.assertTrue(any('action=skip review-retry-deadline' in line for line in lines), lines)
+        self.assertIn('review_retry_deadline=42', log)
+
+    def test_stale_head_run_on_same_branch_is_not_rerun(self):
+        # Case 1: direct branch/sha run for HEAD on the same branch while PR is at NEW_HEAD.
+        state = {}
+        pr = make_pr(head=NEW_HEAD, branch='mingster/b42', checks_done_ago=600)
+        stale_branch_run = {
+            'databaseId': 9045,
             'workflowName': 'Review',
             'status': 'completed',
             'conclusion': 'failure',
             'headBranch': 'mingster/b42',
-            'headSha': NEW_HEAD,
+            'headSha': HEAD,
             'result': 'no_reviewer',
             'createdAt': iso(NOW - 300),
             'attempt': 1,
         }
+        # Case 2: workflow_run on main whose explicit pr matches 42 but log meta head is stale HEAD.
+        stale_meta_run = {
+            'databaseId': 9046,
+            'workflowName': 'Review',
+            'event': 'workflow_run',
+            'pr': 42,
+            'status': 'completed',
+            'conclusion': 'failure',
+            'headBranch': 'main',
+            'headSha': 'c' * 40,
+            'createdAt': iso(NOW - 200),
+            'attempt': 1,
+        }
         with tempfile.TemporaryDirectory() as root:
-            _n, lines, _log, reruns, _p = self.run_pass(make_config(root), state, [pr], runs=[run_row])
+            _n, lines, log, reruns, _p = self.run_pass(
+                make_config(root), state, [pr], runs=[stale_branch_run, stale_meta_run],
+                meta_fn=lambda _r, _rid: {'pr': 42, 'head': HEAD[:8], 'result': 'no_reviewer'},
+            )
+        self.assertEqual(reruns, [])
+        self.assertTrue(any('action=skip review-no-rerun-target' in line for line in lines), lines)
+        self.assertIn('review_retry_no_run=42', log)
+        self.assertNotIn('review_retry', state)
+
+    def test_meta_cache_invalidated_on_new_attempt(self):
+        state = {}
+        meta_calls = []
+        pr = make_pr(checks_done_ago=120)
+
+        def run_row(attempt):
+            return {
+                'databaseId': 9047,
+                'workflowName': 'Review',
+                'event': 'workflow_run',
+                'status': 'completed',
+                'conclusion': 'failure',
+                'headBranch': 'main',
+                'headSha': 'c' * 40,
+                'createdAt': iso(NOW - 120),
+                'attempt': attempt,
+            }
+
+        def meta_fn(_repo, rid):
+            meta_calls.append(rid)
+            return {'pr': 42, 'head': HEAD[:8], 'result': 'no_reviewer' if len(meta_calls) == 1 else 'timeout'}
+
+        with tempfile.TemporaryDirectory() as root:
+            _n, _lines, _log, reruns1, _p = self.run_pass(
+                make_config(root), state, [pr], runs=[run_row(1)], meta_fn=meta_fn,
+            )
+        self.assertEqual(len(reruns1), 1)
+        self.assertEqual(meta_calls, ['9047'])
+
+        # Attempt 2 with same databaseId must re-fetch metadata instead of reusing attempt 1's no_reviewer.
+        pr2 = make_pr(checks_done_ago=-1140)  # 2 min before NOW + 1260, so within 6 min M budget
+        with tempfile.TemporaryDirectory() as root:
+            _n, lines2, _log2, reruns2, _p = self.run_pass(
+                make_config(root), state, [pr2], runs=[run_row(2)], meta_fn=meta_fn, now=NOW + 1260,
+            )
+        self.assertEqual(meta_calls, ['9047', '9047'])
+        self.assertEqual(reruns2, [])
+        self.assertTrue(any('action=skip pending' in line for line in lines2), lines2)
+
+    def test_stops_scanning_meta_after_newest_match(self):
+        state = {}
+        meta_calls = []
+        pr = make_pr(checks_done_ago=600)
+        runs = [
+            {
+                'databaseId': 9049,
+                'workflowName': 'Review',
+                'event': 'workflow_run',
+                'status': 'completed',
+                'conclusion': 'failure',
+                'headBranch': 'main',
+                'headSha': 'c' * 40,
+                'createdAt': iso(NOW - 100),
+                'attempt': 1,
+            },
+            {
+                'databaseId': 9048,
+                'workflowName': 'Review',
+                'event': 'workflow_run',
+                'status': 'completed',
+                'conclusion': 'failure',
+                'headBranch': 'main',
+                'headSha': 'd' * 40,
+                'createdAt': iso(NOW - 200),
+                'attempt': 1,
+            },
+        ]
+
+        def meta_fn(_repo, rid):
+            meta_calls.append(rid)
+            return {'pr': 42, 'head': HEAD[:8], 'result': 'no_reviewer'}
+
+        with tempfile.TemporaryDirectory() as root:
+            _n, _lines, _log, reruns, _p = self.run_pass(
+                make_config(root), state, [pr], runs=runs, meta_fn=meta_fn,
+            )
+        self.assertEqual(reruns, [['gh', 'run', 'rerun', '9049', '--repo', REPO]])
+        self.assertEqual(meta_calls, ['9049'])
+
+    def test_new_head_resets_cooldown(self):
+        state = {'review_retry': {REPO: {'42': {'head': HEAD, 'at': NOW - 60, 'run_id': '8000', 'reason': 'no_reviewer'}}}}
+        pr = make_pr(head=NEW_HEAD, checks_done_ago=600)
+        runs = [
+            {
+                'databaseId': 9050,
+                'workflowName': 'Review',
+                'status': 'completed',
+                'conclusion': 'failure',
+                'headBranch': 'mingster/b42',
+                'headSha': NEW_HEAD,
+                'result': 'no_reviewer',
+                'createdAt': iso(NOW - 300),
+                'attempt': 1,
+            },
+            {
+                'databaseId': 9049,
+                'workflowName': 'Review',
+                'status': 'completed',
+                'conclusion': 'failure',
+                'headBranch': 'mingster/b42',
+                'headSha': HEAD,
+                'result': 'no_reviewer',
+                'createdAt': iso(NOW - 100),
+                'attempt': 1,
+            },
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            _n, lines, _log, reruns, _p = self.run_pass(make_config(root), state, [pr], runs=runs)
         self.assertEqual(reruns, [['gh', 'run', 'rerun', '9050', '--repo', REPO]])
         self.assertTrue(any('action=review-retry' in line for line in lines), lines)
 
