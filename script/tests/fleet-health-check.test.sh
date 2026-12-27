@@ -41,23 +41,26 @@ EOF
 
 cat > "$tmp/usage-gate" <<'EOF'
 #!/usr/bin/env bash
-# usage-gate.py show --host <host> --json
+# usage-gate.py show --host <host> --provider claude --json
 if [ "${1:-}" = show ]; then
   host=""
+  provider=""
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
       --host) host=$2; shift 2 ;;
+      --provider) provider=$2; shift 2 ;;
       *) shift ;;
     esac
   done
+  [ "$provider" = claude ] || { echo "missing --provider claude" >&2; exit 2; }
   if [ -n "$host" ] && [ -f "$FAKE_HOSTS/$host/usage-gate.rc" ]; then
     exit "$(cat "$FAKE_HOSTS/$host/usage-gate.rc")"
   fi
   if [ -n "$host" ] && [ -f "$FAKE_HOSTS/$host/usage-gate.json" ]; then
     cat "$FAKE_HOSTS/$host/usage-gate.json"
   else
-    printf '[{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"org_uuid":"org-test","source":"token=%s"}]\n' "PLANTEDSECRET1234567890"
+    printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"org_uuid":"org-test","source":"ssh:%s (token=%s)","carried":false}\n' "$host" "PLANTEDSECRET1234567890"
   fi
   exit 0
 fi
@@ -86,12 +89,8 @@ stub gh "$login"'; [ ! -f "$HOME/gh.out" ]'
 stub claude 'rc=0; [ ! -f "$HOME/claude.rc" ] || rc=$(cat "$HOME/claude.rc")
 if [ -f "$HOME/claude.out" ]; then cat "$HOME/claude.out"; fi
 if [ -f "$HOME/claude.err" ]; then cat "$HOME/claude.err" >&2; fi
-if [ ! -f "$HOME/claude.out" ] && [ ! -f "$HOME/claude.err" ]; then
-  if [ "$rc" = 0 ]; then
-    printf "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"loginExpiresAt\":\"'"$future_iso"'\",\"email\":\"'"$email"'\",\"accessToken\":\"sk-ant-'"$secret"'\",\"cookie\":\"sid='"$secret"'\"}\n"
-  elif [ "$rc" = 1 ]; then
-    echo "security: SecKeychainSearchCopyNext: item not found in keychain" >&2
-  fi
+if [ ! -f "$HOME/claude.out" ] && [ ! -f "$HOME/claude.err" ] && [ "$rc" = 0 ]; then
+  printf "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"loginExpiresAt\":\"'"$future_iso"'\",\"email\":\"'"$email"'\",\"accessToken\":\"sk-ant-'"$secret"'\",\"cookie\":\"sid='"$secret"'\"}\n"
 fi
 exit "$rc"'
 for tool in node bun git orca; do stub "$tool" "echo $tool v1.2.3"; done
@@ -162,9 +161,12 @@ healthy hosta
 healthy hostb
 # hostc is such a Mac too, and its usage reading comes from the cache of an earlier run.
 healthy hostc
+printf '{"loggedIn":false,"authMethod":"claude.ai"}\n' > "$FAKE_HOSTS/hostc/claude.out"
 echo 1 > "$FAKE_HOSTS/hostc/claude.rc"
+printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"source":"/state/usage-gate/hosts/hostc/claude-rate-limits.json","carried":false}\n' > "$FAKE_HOSTS/hostc/usage-gate.json"
 agents hostc allowed "/state/usage-gate/hosts/hostc/claude-rate-limits.json" false true ""
-# hostb is a Mac whose keychain ssh cannot read, and a Linux timer host that logs no phase=end line.
+# hostb is a Mac whose keychain ssh cannot read (no keychain text on stderr), and a Linux timer host that logs no phase=end line.
+printf '{"loggedIn":false,"authMethod":"claude.ai"}\n' > "$FAKE_HOSTS/hostb/claude.out"
 echo 1 > "$FAKE_HOSTS/hostb/claude.rc"
 echo "$two_hours wrap-up-daily [7] round ok: repos=1 seconds=9" > "$FAKE_HOSTS/hostb/.orca/logs/wrap-up-daily.log"
 echo '{"hosts":["hosta","hostb"],"repos":["~/repo"]}' > "$tmp/config.json"
@@ -193,6 +195,7 @@ rm "$f/wrapnone/.orca/logs/wrap-up-daily.log"
 agents claudeacct allowed "ssh:claudeacct" true true '"account_mismatch"'
 echo 1 > "$f/claudeout/claude.rc" # signed out, and the usage reading came from another host
 printf '{"loggedIn":false,"authMethod":"claude.ai","email":"%s"}\n' "$email" > "$f/claudeout/claude.out"
+printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"source":"same-org-peer:hosta","carried":false}\n' > "$f/claudeout/usage-gate.json"
 agents claudeout allowed "same-org-peer:hosta" false true ""
 echo 142 > "$f/claudehang/claude.rc" # hit the time limit: a fresh usage reading must not hide it
 agents claudeexp unknown "ssh:claudeexp" false true '"claude_unknown"'
@@ -364,8 +367,8 @@ for want in "P0 hdisk disk" "P1 hacct claude" "P1 hbusy orca_daemon" "P1 hdaemon
 done
 
 heal_run --auto-heal
-[ "$rc" = 1 ] || { cat "$tmp/stderr" >&2; fail "--auto-heal exits $rc with two alerts left"; }
-[ "$(alerts)" = "$(printf '%s\n' "P1 hbusy orca_daemon" "P1 hout claude")" ] || { cat "$tmp/out/fleet-health-daily.md" >&2; fail "wrong alerts after --auto-heal"; }
+[ "$rc" = 1 ] || { cat "$tmp/stderr" >&2; fail "--auto-heal exits $rc with three alerts left"; }
+[ "$(alerts)" = "$(printf '%s\n' "P1 hbusy orca_daemon" "P1 hout claude" "P1 hout claude_auth")" ] || { cat "$tmp/out/fleet-health-daily.md" >&2; fail "wrong alerts after --auto-heal"; }
 python3 -c 'import json,sys
 report = json.load(open(sys.argv[1]))
 for h in report["heals"]:
@@ -653,12 +656,13 @@ said "headroom 59%, 40%/99% used"
 said "| agy_auth | ok | signed in (Google OAuth), gemini wk=92%, claude-gpt 5h=88% |"
 no_leak authok
 
-# 2. SSH locked-keychain probes on remote Mac when agy-signin does NOT mark unavailable: ok, clearly distinguished.
+# 2. SSH locked-keychain probes on remote Mac: no keychain stderr + own fresh non-carried reading -> ok.
 healthy authkc
 printf 'Not signed in.\n' > "$f/authkc/agy.login.out"
 echo 1 > "$f/authkc/agy.login.rc"
 printf 'Please sign in to view usage.\n' > "$f/authkc/agy.usage.out"
 echo 1 > "$f/authkc/agy.usage.rc"
+printf '{"loggedIn":false,"authMethod":"claude.ai"}\n' > "$f/authkc/claude.out"
 echo 1 > "$f/authkc/claude.rc"
 FLEET_HEALTH_HOSTS=authkc run --check
 [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "ssh keychain-locked host exits $rc"; }
@@ -669,8 +673,64 @@ python3 -c 'import json,sys
 facts = json.load(open(sys.argv[1]))["hosts"][0]["facts"]
 assert facts["agy_auth"]["ssh_keychain_locked"] is True, facts["agy_auth"]
 assert facts["agy_auth"]["marked_unavailable"] is False, facts["agy_auth"]
+assert facts["claude_auth"]["ssh_keychain_locked"] is True, facts["claude_auth"]
+assert "source" not in facts["claude_auth"], facts["claude_auth"]
 ' "$tmp/out/fleet-health-daily.json" || fail "ssh_keychain_locked fact missing"
 no_leak authkc
+
+# 2b. Remote Mac loggedIn: false with same-org-peer: or carried: true reading, and item not found in keychain -> P1.
+healthy cpeer
+printf '{"loggedIn":false,"authMethod":"claude.ai"}\n' > "$f/cpeer/claude.out"
+echo 1 > "$f/cpeer/claude.rc"
+printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"source":"same-org-peer:hosta","carried":false}\n' > "$f/cpeer/usage-gate.json"
+healthy ccarried
+printf '{"loggedIn":false,"authMethod":"claude.ai"}\n' > "$f/ccarried/claude.out"
+echo 1 > "$f/ccarried/claude.rc"
+printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"source":"ssh:ccarried (keychain)","carried":true}\n' > "$f/ccarried/usage-gate.json"
+healthy ckcerr
+printf '{"loggedIn":false,"authMethod":"claude.ai"}\n' > "$f/ckcerr/claude.out"
+printf 'security: SecKeychainSearchCopyNext: item not found in keychain\n' > "$f/ckcerr/claude.err"
+echo 1 > "$f/ckcerr/claude.rc"
+healthy ckcempty
+printf 'security: SecKeychainSearchCopyNext: item not found in keychain\n' > "$f/ckcempty/claude.err"
+echo 1 > "$f/ckcempty/claude.rc"
+healthy ckclocked
+printf 'security: user interaction is not allowed (keychain locked)\n' > "$f/ckclocked/claude.err"
+echo 1 > "$f/ckclocked/claude.rc"
+healthy ckclocked_peer
+printf 'security: user interaction is not allowed (keychain locked)\n' > "$f/ckclocked_peer/claude.err"
+echo 1 > "$f/ckclocked_peer/claude.rc"
+printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"source":"same-org-peer:hosta","carried":false}\n' > "$f/ckclocked_peer/usage-gate.json"
+healthy clocalout
+printf '{"loggedIn":false,"authMethod":"claude.ai"}\n' > "$f/clocalout/claude.out"
+echo 1 > "$f/clocalout/claude.rc"
+FLEET_HEALTH_HOSTS="cpeer ccarried ckcerr ckcempty ckclocked ckclocked_peer" run --check
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "remote mac keychain edge cases exit $rc"; }
+for h in cpeer ccarried ckcerr ckcempty ckclocked_peer; do
+  alerts | grep -Fxq "P1 $h claude_auth" || { alerts >&2; fail "$h not P1"; }
+done
+if alerts | grep -q "ckclocked claude_auth"; then alerts >&2; fail "explicit locked keychain with own fresh reading alerted"; fi
+said "logged out (loggedIn=false), same-org-peer reading"
+said "logged out (loggedIn=false), carried reading"
+said "| claude_auth | P1 | claude credential not found in keychain |"
+said "keychain locked, no own fresh reading (same-org-peer reading"
+python3 -c 'import json,sys
+data = json.load(open(sys.argv[1]))
+by = {h["host"]: h for h in data["hosts"]}
+for h in ("cpeer", "ccarried", "ckcerr", "ckcempty", "ckclocked_peer"):
+    assert by[h]["facts"]["claude_auth"]["ssh_keychain_locked"] is False, (h, by[h]["facts"]["claude_auth"])
+assert by["ckclocked"]["facts"]["claude_auth"]["ssh_keychain_locked"] is True, by["ckclocked"]["facts"]["claude_auth"]
+valid = {"ok", "skip", "P0", "P1", "P2"}
+for h in data["hosts"]:
+    for c in h["checks"]:
+        assert c["level"] in valid, (h["host"], c)
+' "$tmp/out/fleet-health-daily.json" || fail "keychain edge facts or levels wrong"
+# Local host with loggedIn: false and its own fresh reading still emits P1.
+FLEET_HEALTH_LOCAL_HOST=clocalout FLEET_HEALTH_HOSTS=clocalout run --check
+[ "$rc" = 1 ] || fail "local loggedIn:false host exits $rc"
+alerts | grep -Fxq "P1 clocalout claude_auth" || { alerts >&2; fail "local loggedIn:false host not P1"; }
+said "| claude_auth | P1 | logged out (loggedIn=false)"
+no_leak keychain-edges
 
 # 3. Actual agy sign-out (marked unavailable by agy-signin) and local sign-out (even unmarked) -> P1.
 healthy agymark
@@ -724,7 +784,7 @@ printf '[{"provider":"claude","verdict":"allowed","weekly_used":95.0,"ceiling":9
 healthy cexp
 printf '{"loggedIn":true,"authMethod":"claude.ai","loginExpiresAt":"%s","email":"%s"}\n' "$soon_iso" "$email" > "$f/cexp/claude.out"
 healthy cpaused
-printf '[{"provider":"claude","verdict":"blocked","reason":"paused until 2099-12-31: owner pause"}]\n' > "$f/cpaused/usage-gate.json"
+printf '{"provider":"claude","verdict":"blocked","reason":"paused until 2099-12-31 for %s: owner pause"}\n' "$email" > "$f/cpaused/usage-gate.json"
 FLEET_HEALTH_HOSTS="clow cexp cpaused" run
 [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "claude_auth warn-only fleet exits $rc"; }
 alerts | grep -Fxq "P2 clow claude_auth" || { alerts >&2; fail "low headroom not P2"; }
@@ -744,6 +804,7 @@ healthy cbadjson
 printf '{not-valid-json token=%s %s\n' "$secret" "$email" > "$f/cbadjson/claude.out"
 healthy clogout
 printf '{"loggedIn":false,"authMethod":"claude.ai","token":"%s"}\n' "$secret" > "$f/clogout/claude.out"
+printf '{"provider":"claude","verdict":"unknown","reason":"no reading for %s"}\n' "$email" > "$f/clogout/usage-gate.json"
 echo 1 > "$f/clogout/claude.rc"
 healthy cexpired
 printf '{"loggedIn":true,"authMethod":"claude.ai","loginExpiresAt":"%s"}\n' "$past_iso" > "$f/cexpired/claude.out"

@@ -85,16 +85,27 @@ if errfile and errfile != "/dev/null":
     except OSError:
         pass
 
-KEYCHAIN_RE = re.compile(r"keychain|user interaction is not allowed|seckeychain", re.I)
+KEYCHAIN_MISSING_RE = re.compile(
+    r"item not found|could not be found|errsecitemnotfound|seckeychainsearchcopynext", re.I)
+KEYCHAIN_LOCKED_RE = re.compile(
+    r"user interaction is not allowed|errsecinteractionnotallowed"
+    r"|keychain.{0,20}(?:locked|cannot be unlocked|not accessible)"
+    r"|(?:cannot|could not|unable to|failed to)\s+(?:open|unlock|access)\s+(?:the\s+)?keychain"
+    r"|ssh locked keychain", re.I)
 METHOD_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
+
+def is_keychain_locked(text):
+    return bool(text) and not KEYCHAIN_MISSING_RE.search(text) and bool(KEYCHAIN_LOCKED_RE.search(text))
 
 print(f"claude_auth_rc {rc}")
 stripped = out.strip()
 if not stripped:
     if rc == "0":
         print("claude_auth_state invalid_json")
-    elif KEYCHAIN_RE.search(err):
+    elif KEYCHAIN_MISSING_RE.search(err):
+        print("claude_auth_state keychain_missing")
+    elif is_keychain_locked(err):
         print("claude_auth_state keychain_locked")
     else:
         print("claude_auth_state error")
@@ -103,7 +114,9 @@ if not stripped:
 try:
     doc = json.loads(stripped)
 except ValueError:
-    if rc != "0" and (KEYCHAIN_RE.search(stripped) or KEYCHAIN_RE.search(err)):
+    if rc != "0" and (KEYCHAIN_MISSING_RE.search(stripped) or KEYCHAIN_MISSING_RE.search(err)):
+        print("claude_auth_state keychain_missing")
+    elif rc != "0" and (is_keychain_locked(stripped) or is_keychain_locked(err)):
         print("claude_auth_state keychain_locked")
     else:
         print("claude_auth_state invalid_json")
@@ -119,7 +132,9 @@ expires = doc.get("loginExpiresAt")
 if logged_in and rc == "0":
     print("claude_auth_state in")
 elif not logged_in:
-    if rc != "0" and KEYCHAIN_RE.search(err):
+    if KEYCHAIN_MISSING_RE.search(err):
+        print("claude_auth_state keychain_missing")
+    elif rc != "0" and is_keychain_locked(err):
         print("claude_auth_state keychain_locked")
     else:
         print("claude_auth_state out")
@@ -600,6 +615,7 @@ SECRET_RE = re.compile(
     r"|(?<=://)[^/\s@]+(?=@)"
     r"|(?i:\bbearer\s+\S+)"
     r"|(?i:\b[\w-]*(?:token|secret|password|passwd|api_?key)\b[\"']?\s*[=:]\s*\S+)")
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
 
 def die(text):
@@ -713,9 +729,9 @@ def read_agents(host):
 
 
 def read_usage_gate(host):
-    """Sanitized Claude row from `usage-gate.py show --json`, or None."""
+    """Sanitized Claude row from `usage-gate.py show --provider claude --json`, or None."""
     gate = ENV.get("FLEET_HEALTH_USAGE_GATE") or os.path.join(HERE, "usage-gate.py")
-    out, rc = run_helper(gate, ["show", "--host", host, "--json"], min(TIMEOUT, 30))
+    out, rc = run_helper(gate, ["show", "--host", host, "--provider", "claude", "--json"], min(TIMEOUT, 30))
     if rc != 0 or not out.strip():
         return None
     try:
@@ -733,16 +749,45 @@ def read_usage_gate(host):
     if verdict not in ("allowed", "blocked", "unknown"):
         return None
     num = lambda k: float(row[k]) if isinstance(row.get(k), (int, float)) and not isinstance(row.get(k), bool) else None
-    reason = str(row.get("reason") or "")
-    paused = bool(row.get("paused")) or (verdict == "blocked" and "paused" in reason.lower())
+    raw_reason = str(row.get("reason") or "")
+    reason = clean(EMAIL_RE.sub("[redacted]", raw_reason))[:80] if raw_reason else ""
+    paused = bool(row.get("paused")) or (verdict == "blocked" and "paused" in raw_reason.lower())
     return {
         "verdict": verdict,
         "headroom": num("headroom"),
         "weekly_used": num("weekly_used"),
         "ceiling": num("ceiling"),
         "paused": paused,
-        "reason": clean(reason)[:80] if reason else "",
+        "reason": reason,
+        "source": str(row.get("source") or ""),
+        "carried": bool(row.get("carried")),
     }
+
+
+def own_fresh_usage(host, row):
+    """True when a usage-gate row is this host's own fresh, non-carried, non-peer reading."""
+    if not isinstance(row, dict) or row.get("verdict") not in ("allowed", "blocked"):
+        return False
+    if row.get("carried"):
+        return False
+    source = str(row.get("source") or "")
+    if source.startswith("same-org-peer:"):
+        return False
+    return source.startswith("ssh:") or source.lower().endswith(f"/hosts/{host.lower()}/claude-rate-limits.json")
+
+
+def usage_source_kind(host, row):
+    """Classify a usage-gate row's provenance for messages without exposing raw source."""
+    if not isinstance(row, dict):
+        return "none"
+    if row.get("carried"):
+        return "carried"
+    source = str(row.get("source") or "")
+    if source.startswith("same-org-peer:"):
+        return "peer"
+    if own_fresh_usage(host, row):
+        return "own"
+    return "other"
 
 
 def read_agy_unavailable(host):
@@ -873,10 +918,8 @@ def check_claude(got, host, agents):
         return "P1", f"{detail}, usage gate has no reading (login expired or usage unreadable)"
     # usage-gate.py names a reading from the host itself "ssh:<host> ...", and its cached copy by the host's own file. One
     # borrowed from another host is "same-org-peer:<other>" and proves nothing about this login.
-    source = str(gate.get("source", ""))
-    own_reading = source.startswith("ssh:") or source.endswith(f"/hosts/{host}/claude-rate-limits.json")
     if got.get("login_claude") == ["out"] and got["os"] == ["Darwin"] and not is_local(host) \
-            and own_reading and not gate.get("carried"):
+            and own_fresh_usage(host, gate):
         # ssh cannot open a Mac's login keychain, so "logged out" proves nothing there. The host's own fresh reading does.
         return "ok", f"fresh usage reading from the host, usage gate {verdict} (ssh cannot read the Mac keychain)"
     return level, f"{detail}, usage gate {verdict}"
@@ -893,6 +936,7 @@ def check_claude_auth(got, host, usage_row, facts):
     info = {
         "state": state or "unknown",
         "logged_in": state == "in",
+        "ssh_keychain_locked": False,
         "auth_method": method,
         "login_expires_at": expires,
         "expires_in_days": None,
@@ -933,18 +977,25 @@ def check_claude_auth(got, host, usage_row, facts):
         return "P1", "claude auth status hit its time limit"
     if state == "invalid_json":
         return "P1", "malformed claude auth status JSON"
-    if state == "out":
-        _, unote = usage_note()
-        return "P1", f"logged out (loggedIn=false), {unote}"
-    if state == "keychain_locked":
+    if state == "keychain_missing":
+        return "P1", "claude credential not found in keychain"
+    if state in ("out", "keychain_locked"):
         ulevel, unote = usage_note()
-        if remote_mac:
-            if usage_row is not None and usage_row["verdict"] in ("allowed", "blocked"):
-                lvl = "P2" if ulevel == "warn" else "ok"
-                prefix = "warn: " if lvl == "P2" else ""
-                return lvl, f"{prefix}ssh locked keychain, {unote}"
-            return "P2", f"warn: ssh locked keychain, {unote}"
-        return "P1", "claude auth status failed (keychain error)"
+        if remote_mac and own_fresh_usage(host, usage_row):
+            info["ssh_keychain_locked"] = True
+            lvl = "P2" if ulevel == "warn" else "ok"
+            prefix = "warn: " if lvl == "P2" else ""
+            return lvl, f"{prefix}ssh locked keychain, {unote}"
+        kind = usage_source_kind(host, usage_row)
+        prov = {"peer": "same-org-peer reading", "carried": "carried reading"}.get(kind)
+        if state == "keychain_locked":
+            if remote_mac:
+                detail = f"keychain locked, no own fresh reading ({prov}, {unote})" if prov else f"keychain locked, {unote}"
+                return "P1", detail
+            return "P1", "claude auth status failed (keychain error)"
+        if prov:
+            return "P1", f"logged out (loggedIn=false), {prov}, {unote}"
+        return "P1", f"logged out (loggedIn=false), {unote}"
     if state != "in":
         return "P1", f"claude auth status failed (exit {rc})"
 
