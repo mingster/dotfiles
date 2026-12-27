@@ -4847,8 +4847,10 @@ _JQ_BOUNDARY = " \t\n;&|()<>"
 
 def _mask_gh_jq_braces(command):
     """Replace `{` and `}` with spaces inside complete single-quoted `gh ... --jq` filter values before
-    `_unquoted_text` runs. Fails closed (returns `command` unchanged) on any unquoted `#` or any construct
-    this scanner does not model identically to Bash (#3057)."""
+    `_unquoted_text` runs. Fails closed (returns `command` unchanged) on unquoted `#`, backslashes,
+    backticks, carriage returns, `_JQ_BAIL_PREFIXES`, unquoted `<<`, `<(`, `>(`, `[[`, glued `(`,
+    `case`, `esac`, `{`, or `}` as a word anywhere, `_JQ_BAIL_WORDS` or `$` in command position, and
+    unbalanced quotes or parentheses (#3057)."""
     if "--jq" not in command or "'" not in command or "{" not in command:
         return command
     out = list(command)
@@ -4862,6 +4864,8 @@ def _mask_gh_jq_braces(command):
 
     def _finish_word(tok, sep_before):
         nonlocal at_cmd, gh_state
+        if tok in ("case", "esac", "{", "}"):
+            return False
         if at_cmd:
             if tok in _JQ_BAIL_WORDS or "$" in tok:
                 return False
@@ -4984,7 +4988,7 @@ def _mask_gh_jq_braces(command):
             j += 1
         tok = command[i:j]
         if j < n and command[j] not in _JQ_BOUNDARY:
-            if at_cmd and (tok in _JQ_BAIL_WORDS or "$" in tok):
+            if tok in ("case", "esac", "{", "}") or (at_cmd and (tok in _JQ_BAIL_WORDS or "$" in tok)):
                 return command
             if tok == "gh" and at_cmd:
                 at_cmd, gh_state = False, "skip"

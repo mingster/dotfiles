@@ -2,6 +2,7 @@
 
 Run: python3 -m unittest script/tests/test_guard_bash_2451.py
 """
+import importlib.util
 import json
 import os
 import subprocess
@@ -175,9 +176,33 @@ class RealAccessStillDenied(GuardCase):
             "alias g=gh; g api x --jq '; cat $PWD/vault/k{e,}ys/token'",
             "case x in a) echo ' ;; esac; gh api x --jq '; cat $PWD/vault/k{e,}ys/token",
             "echo $((1)) && gh api x --jq '; cat $PWD/vault/k{e,}ys/token'",
+            'echo "$({ case x in x) "; gh api x --jq \'"; cat $PWD/vault/k{e,}ys/token; echo \' "\' ;; esac; })"',
+            'echo "$(true && { case x in x) "; gh api x --jq \'"; cat $PWD/vault/k{e,}ys/token; echo \' "\' ;; esac; })"',
+            'echo "$({\\ncase x in x) "; gh api x --jq \'"; cat $PWD/vault/k{e,}ys/token; echo \' "\' ;; esac; })"'.replace("\\n", "\n"),
+            'echo "$(if true; then case x in x) "; gh api x --jq \'"; cat $PWD/vault/k{e,}ys/token; echo \' "\' ;; esac; fi)"',
+            'echo "$(true; case x in x) "; gh api x --jq \'"; cat $PWD/vault/k{e,}ys/token; echo \' "\' ;; esac;)"',
+            'echo "$(foo { case x in x) "; gh api x --jq \'"; cat $PWD/vault/k{e,}ys/token; echo \' "\' ;; esac; })"',
+            'echo "$(echo {; gh api x --jq \'"; cat $PWD/vault/k{e,}ys/token; echo \' "; })"',
         ):
             with self.subTest(command=command):
                 self.denied(command)
+
+    def test_mask_gh_jq_braces_refuses_case_esac_and_group_braces(self):
+        spec = importlib.util.spec_from_file_location("guard_bash_mod", HOOK)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for command in (
+            'echo "$({ case x in x) "; gh api x --jq \'"; cat $PWD/vault/k{e,}ys/token; echo \' "\' ;; esac; })"',
+            "gh api x --jq '.statuses[] | {context, state}' && echo case && echo $PWD",
+            "gh api x --jq '.statuses[] | {context, state}' && echo esac && echo $PWD",
+            "gh api x --jq '.statuses[] | {context, state}' && echo { && echo $PWD",
+            "gh api x --jq '.statuses[] | {context, state}' && echo } && echo $PWD",
+            "gh api x --jq '.statuses[] | {context, state}' && { echo ok; } && echo $PWD",
+            "echo \"$(case'x' in x) gh api x --jq '{a,b}' ;; esac)\"",
+            "echo \"$(echo esac'x')\" && gh api x --jq '{a,b}' && echo $PWD",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(mod._mask_gh_jq_braces(command), command)
 
 
 if __name__ == "__main__":
