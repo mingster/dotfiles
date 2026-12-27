@@ -2,7 +2,7 @@
 # Debian installers use bash only syntax, so their first line must name bash.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
-SCRIPTS="dev_setup launch"
+SCRIPTS="system_setup"
 
 fail=0
 for s in $SCRIPTS; do

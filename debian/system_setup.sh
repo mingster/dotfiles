@@ -1,277 +1,572 @@
 #!/bin/bash
+# Headless Debian 12/13 and Ubuntu 22/24 setup for agent team fleet nodes.
+# Installs only the minimal CLI and runtime packages required by fleet hosts,
+# configures unattended security updates, configures safe UFW rules (SSH allow
+# before default deny and enable), audits SSH password authentication, and
+# optionally hardens sshd. Safe to re-run (idempotent).
+#
+# Usage: debian/system_setup.sh [--ssh-allow <ip,...>] [--harden-ssh] [--skip-ufw] [--dry-run] [-h|--help]
+set -euo pipefail
 
-set -e
-trap 'catch $? $LINENO' EXIT
+DRY_RUN=0
+SKIP_UFW=0
+HARDEN_SSH=0
+SSH_ALLOW_IPS=()
+
+DOTFILES_ROOT="${DOTFILES_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)}"
+SSHD_HARDENING_DIR="${SSHD_HARDENING_DIR:-/etc/ssh/sshd_config.d}"
+APT_CONF_DIR="${APT_CONF_DIR:-/etc/apt/apt.conf.d}"
+APT_KEYRING_DIR="${APT_KEYRING_DIR:-/etc/apt/keyrings}"
+APT_SOURCES_DIR="${APT_SOURCES_DIR:-/etc/apt/sources.list.d}"
+ETC_SHELLS="${ETC_SHELLS:-/etc/shells}"
+SYSTEMD_RUN_DIR="${SYSTEMD_RUN_DIR:-/run/systemd/system}"
 
 catch() {
-    if [ "$1" != "0" ]; then
-        echo ""
-        echo -e "\033[1;31mInstallation failed!\033[0m"
-        echo -e "\033[1;31mError $1 occurred on $2\033[0m"
-        echo ""
-    fi
+  local ec=$1 line=$2
+  if [ "$ec" != "0" ]; then
+    echo "debian/system_setup.sh: failed (exit $ec at line $line)" >&2
+  fi
+}
+trap 'catch $? $LINENO' EXIT
+
+usage() {
+  cat <<'EOF'
+Usage: debian/system_setup.sh [options]
+
+Headless Debian 12/13 and Ubuntu 22/24 setup for agent team fleet nodes.
+With no options, installs minimal packages (including gh from the official
+GitHub CLI apt repo if missing), configures unattended security upgrades,
+configures zsh, links tmux config, bootstraps asdf/node/bun, enables UFW
+(allowing SSH first), and audits SSH password authentication.
+
+Options:
+  --ssh-allow <ip,...>  Comma-separated IPv4/IPv6 addresses or CIDRs allowed on TCP 22.
+                        May be repeated to accumulate entries. Adds scoped rules first,
+                        then deletes broad 22/tcp, 22, and OpenSSH allow rules.
+                        When omitted, preserves existing scoped 22/tcp rules in ufw status
+                        or otherwise allows 22/tcp.
+  --harden-ssh          Write /etc/ssh/sshd_config.d/00-hardening.conf disabling
+                        PasswordAuthentication and KbdInteractiveAuthentication
+                        (first-match-wins, overrides 50-cloud-init.conf), validate
+                        with sshd -t, reload sshd only if valid, and re-check sshd -T.
+  --skip-ufw            Skip UFW firewall configuration (cannot be combined with --ssh-allow).
+  --dry-run             Print planned actions without changing system state.
+  -h, --help            Show this help and exit.
+EOF
 }
 
-simple() {
+is_valid_ipv4() {
+  local ip=$1 o
+  local -a octets=()
+  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  local IFS=.
+  read -r -a octets <<< "$ip"
+  [ "${#octets[@]}" -eq 4 ] || return 1
+  for o in "${octets[@]}"; do
+    [[ "$o" == "0" || "$o" != 0* ]] || return 1
+    [ "$o" -le 255 ] || return 1
+  done
+  return 0
+}
 
-    # ----------------------------------------------------------------------------------------------
-    # Applications
-    # ----------------------------------------------------------------------------------------------
-    echo ""
-    echo -e "\033[1;35mInstalling applications...\033[0m"
-    echo ""
-
-    sudo apt install -y \
-        xorg build-essential apt-transport-https software-properties-common \
-        make cmake suckless-tools pass lua5.4 \
-        network-manager xinput feh arandr scrot \
-        syncthing htop alsa-utils pulseaudio libavcodec-extra qpdfview inkscape \
-        exfat-fuse libreoffice udiskie mpv xsecurelock psmisc brightnessctl \
-        zram-tools
-
-    sudo apt install -y git ufw rsync unzip curl wget wput postgresql-client lsof
-    sudo apt install -y kdiff3 zsh tmux lf kitty fastfetch fzf
-    sudo apt install -y chromium-browser
-
-    # add zsh to system shells
-    grep -qxF "$(command -v zsh)" /etc/shells || command -v zsh | sudo tee -a /etc/shells
-
-    # starship prompt
-    if ! command -v starship >/dev/null 2>&1; then
-        curl -sS https://starship.rs/install.sh | sh -s -- -y
+is_valid_ipv6() {
+  local ip=$1 rest left="" right="" total=0 g
+  local -a lg=() rg=()
+  [ -n "$ip" ] || return 1
+  [[ "$ip" == *:* ]] || return 1
+  [[ "$ip" =~ ^[0-9a-fA-F:]+$ ]] || return 1
+  [[ "$ip" != *:::* ]] || return 1
+  rest="${ip#*::}"
+  if [ "$rest" != "$ip" ]; then
+    [[ "$rest" != *::* ]] || return 1
+  fi
+  if [[ "$ip" == :* && "$ip" != ::* ]]; then return 1; fi
+  if [[ "$ip" == *: && "$ip" != *:: ]]; then return 1; fi
+  if [ "$rest" != "$ip" ]; then
+    left="${ip%%::*}"
+    right="${ip#*::}"
+    if [ -n "$left" ]; then
+      IFS=: read -r -a lg <<< "$left"
     fi
-
-    # micro editor
-    sudo apt install -y micro
-    micro -plugin install editorconfig
-    micro -plugin install fzf
-
-
-    # lazygit
-    if ! command -v lazygit >/dev/null 2>&1; then
-        cd /tmp
-        LAZYGIT_VERSION=$(curl -fsSL "https://api.github.com/repos/jesseduffield/lazygit/releases/latest" | grep '"tag_name"' | sed 's/.*"v\([^"]*\)".*/\1/')
-        curl -Lo lazygit.tar.gz "https://github.com/jesseduffield/lazygit/releases/download/v${LAZYGIT_VERSION}/lazygit_${LAZYGIT_VERSION}_Linux_x86_64.tar.gz"
-        tar xf lazygit.tar.gz lazygit
-        sudo install lazygit -D -t /usr/local/bin/
-        rm -f lazygit.tar.gz lazygit
-    else
-        echo "lazygit already installed, skipping."
+    if [ -n "$right" ]; then
+      IFS=: read -r -a rg <<< "$right"
     fi
+    total=$(( ${#lg[@]} + ${#rg[@]} ))
+    [ "$total" -lt 8 ] || return 1
+  else
+    IFS=: read -r -a lg <<< "$ip"
+    [ "${#lg[@]}" -eq 8 ] || return 1
+  fi
+  for g in "${lg[@]+"${lg[@]}"}" "${rg[@]+"${rg[@]}"}"; do
+    [[ "$g" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+  done
+  return 0
+}
 
-    bash "$HOME/dotfiles/script/install_asdf.sh"
-    sh "$HOME/dotfiles/script/install_node.sh"
-    sh "$HOME/dotfiles/script/install_java_dev.sh"
-
-    #remove games
-    sudo apt purge iagno lightsoff four-in-a-row gnome-robots pegsolitaire gnome-2048 hitori gnome-klotski gnome-mines gnome-mahjongg gnome-sudoku quadrapassel swell-foop gnome-tetravex gnome-taquin aisleriot gnome-chess five-or-more gnome-nibbles tali ; sudo apt autoremove
-
-    ## Github Desktop for Ubuntu
-    ## Get the @shiftkey package feed
-    wget -qO - https://apt.packages.shiftkey.dev/gpg.key | gpg --dearmor | sudo tee /usr/share/keyrings/shiftkey-packages.gpg > /dev/null
-    sudo sh -c 'echo "deb [arch=amd64 signed-by=/usr/share/keyrings/shiftkey-packages.gpg] https://apt.packages.shiftkey.dev/ubuntu/ any main" > /etc/apt/sources.list.d/shiftkey-packages.list'
-    ## Install Github Desktop for Ubuntu
-    sudo apt update && sudo apt install github-desktop
-
-
-    # kvm/qemu
-    if [[ $(systemd-detect-virt) = *kvm* ]]; then
-        echo ""
-        echo -e "\033[0;35mInside a virtual machine, skipping KVM/QEMU install...\033[0m"
-        echo ""
-    else
-        echo ""
-        echo -e "\033[1;35mInstalling KVM/QEMU...\033[0m"
-        echo ""
-        sudo apt install -y \
-            qemu-kvm libvirt-clients libvirt-daemon-system bridge-utils virtinst \
-            libvirt-daemon virt-manager
-        #sudo virsh net-start default
-        #sudo virsh net-autostart default
-        #sudo modprobe vhost_net
-        #sudo usermod -a -G libvirt $(whoami)
+validate_ssh_allow_entry() {
+  local entry=$1 addr prefix=""
+  [ -n "$entry" ] || return 1
+  if [[ "$entry" == */* ]]; then
+    addr="${entry%%/*}"
+    prefix="${entry#*/}"
+    [[ "$prefix" != */* ]] || return 1
+    [[ "$prefix" =~ ^(0|[1-9][0-9]*)$ ]] || return 1
+  else
+    addr="$entry"
+  fi
+  if is_valid_ipv4 "$addr"; then
+    if [ -n "$prefix" ]; then
+      [ "$prefix" -le 32 ] || return 1
     fi
-
-    # passmenu
-    if ! command -v passmenu &> /dev/null; then
-        sudo cp /usr/share/doc/pass/examples/dmenu/passmenu /usr/bin/passmenu
-        sudo chmod +x /usr/bin/passmenu
-    else
-        echo ""
-        echo -e "\033[0;35mpassmenu is already installed, skipping...\033[0m"
-        echo ""
+    return 0
+  fi
+  if is_valid_ipv6 "$addr"; then
+    if [ -n "$prefix" ]; then
+      [ "$prefix" -le 128 ] || return 1
     fi
+    return 0
+  fi
+  return 1
+}
 
-
-
-    # ----------------------------------------------------------------------------------------------
-    # Appearance
-    # ----------------------------------------------------------------------------------------------
-
-    echo ""
-    echo -e "\033[1;35mInstalling theme, icons, fonts...\033[0m"
-    echo ""
-
-    # arc gtk
-    sudo apt install -y gtk2-engines-murrine arc-theme
-
-    # papirus icons
-    sudo sh -c "echo 'deb http://ppa.launchpad.net/papirus/papirus/ubuntu focal main' > /etc/apt/sources.list.d/papirus-ppa.list"
-    sudo apt-key adv --recv-keys --keyserver keyserver.ubuntu.com E58A9D36647CAE7F
-    sudo apt update
-    sudo apt install papirus-icon-theme libreoffice-style-papirus
-
-    # Hack Nerd font
-
-    sudo apt install -y unzip fonts-recommended fonts-ubuntu fonts-font-awesome fonts-terminus
-    mkdir -p ~/.local/share/fonts
-
-    cd /tmp
-    fonts=(
-    "CascadiaCode"
-    "FiraCode"
-    "Hack"
-    "Inconsolata"
-    "JetBrainsMono"
-    "Meslo"
-    "Mononoki"
-    "RobotoMono"
-    "SourceCodePro"
-    "UbuntuMono"
-    )
-
-    for font in "${fonts[@]}"
-    do
-        wget https://github.com/ryanoasis/nerd-fonts/releases/download/v3.1.1/$font.zip
-    	unzip $font.zip -d $HOME/.local/share/fonts/$font/
-        rm $font.zip
-    done
-
-    fc-cache -f -v
-
-    # phinger cursors
-    if [ ! -d "/usr/share/icons/phinger-cursors" ]; then
-        wget -cO- https://github.com/phisch/phinger-cursors/releases/latest/download/phinger-cursors-variants.tar.bz2 | sudo tar xfj - -C /usr/share/icons
-    else
-        echo ""
-        echo -e "\033[0;35phinger-cursors is already installed, skipping...\033[0m"
-        echo ""
+parse_ssh_allow_list() {
+  local raw=$1 entry
+  local -a entries=()
+  if [ -z "$raw" ]; then
+    echo "debian/system_setup.sh: --ssh-allow requires a non-empty comma-separated IP/CIDR list" >&2
+    exit 2
+  fi
+  case "$raw" in
+    ,* | *, | *,,*)
+      echo "debian/system_setup.sh: invalid --ssh-allow list: '$raw' (empty entry)" >&2
+      exit 2
+      ;;
+  esac
+  local IFS=,
+  read -r -a entries <<< "$raw"
+  for entry in "${entries[@]}"; do
+    if ! validate_ssh_allow_entry "$entry"; then
+      echo "debian/system_setup.sh: invalid --ssh-allow IP/CIDR: '$entry'" >&2
+      exit 2
     fi
+    SSH_ALLOW_IPS+=("$entry")
+  done
+}
 
-    # ----------------------------------------------------------------------------------------------
-    # Permissions
-    # ----------------------------------------------------------------------------------------------
-
-    echo ""
-    echo -e "\033[1;35mMaking sure configs and scripts are executable...\033[0m"
-    echo ""
-
-    sudo chmod +x ~/dotfiles/install_deb/*.sh
-    sudo chmod +x ~/dotfiles/script/*.sh
-
-    # ----------------------------------------------------------------------------------------------
-    # Directories, symlinks, and configs
-    # ----------------------------------------------------------------------------------------------
-
-    echo ""
-    echo -e "\033[1;35mKeyboard delay...\033[0m"
-    echo ""
-    gsettings set org.gnome.desktop.peripherals.keyboard repeat-interval 25
-    gsettings set org.gnome.desktop.peripherals.keyboard delay 200
-
-    echo ""
-    echo -e "\033[1;35mSetting up directories and symlinks...\033[0m"
-    echo ""
-
-    # create missing directories and files
-        ## index.theme
-    mkdir -p ~/.icons/default
-    rm -rf ~/.icons/default/index.theme && cp ~/dotfiles/install_deb/index.theme ~/.icons/default/
-
-    # symlinks
-    ln -s -f ~/dotfiles/.config/.inputrc ~/.inputrc
-    ln -s -f ~/dotfiles/.config/mimeapps.list ~/.config/mimeapps.list
-    ln -s -f ~/dotfiles/.config/kitty ~/.config/kitty
-
-    ln -s -f ~/dotfiles/config/index.theme ~/.icons/default/index.theme
-    sudo ln -s -f ~/dotfiles/config/index.theme /usr/share/icons/default/index.theme
-
-    case "$SHELL" in
-        */zsh) ;;
-        *)
-            echo 'change default shell to zsh'
-            chsh -s "$(command -v zsh)"
-            ;;
+parse_args() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --ssh-allow)
+        if [ $# -lt 2 ]; then
+          echo "debian/system_setup.sh: --ssh-allow requires an argument" >&2
+          exit 2
+        fi
+        parse_ssh_allow_list "$2"
+        shift 2
+        ;;
+      --ssh-allow=*)
+        parse_ssh_allow_list "${1#--ssh-allow=}"
+        shift
+        ;;
+      --harden-ssh)
+        HARDEN_SSH=1
+        shift
+        ;;
+      --skip-ufw)
+        SKIP_UFW=1
+        shift
+        ;;
+      --dry-run)
+        DRY_RUN=1
+        shift
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      *)
+        echo "debian/system_setup.sh: unknown option: $1" >&2
+        exit 2
+        ;;
     esac
-
-    ln -s -f ~/dotfiles/.config/tmux $HOME/.config/tmux
-    ln -s -f ~/dotfiles/.config/lazygit $HOME/.config/lazygit
-
-    bash "$HOME/dotfiles/script/setup-agent-skills.sh"
-
-    bash "$HOME/dotfiles/script/install_claude.sh"
-    bash "$HOME/dotfiles/script/install_zed.sh"
-    bash "$HOME/dotfiles/script/setup-claude-code.sh"
-
-    mkdir -p ~/dotfiles/ide/cursor/rules
-    mkdir -p ~/.cursor
-    ln -sfn ~/dotfiles/ide/cursor/rules ~/.cursor/rules
-
-    sh ~/dotfiles/script/link-cursor-user.sh
-
-    # ----------------------------------------------------------------------------------------------
-    # Configure ufw
-    # ----------------------------------------------------------------------------------------------
-
-    # inside a VM?
-    if [[ $(systemd-detect-virt) = *kvm* ]]; then
-        echo ""
-        echo -e "\033[0;35mInside a virtual machine, skipping UFW setup...\033[0m"
-        echo ""
-    else
-        echo ""
-        echo -e "\033[1;35mConfiguring UFW...\033[0m"
-        echo ""
-
-        sudo ufw default deny incoming
-        sudo ufw default allow outgoing
-        sudo ufw enable
-        sudo ufw allow 22
-        sudo ufw allow 80
-        sudo ufw allow 443
-        sudo ufw allow 1935
-        sudo ufw allow 5900
-
-        sudo ufw allow syncthing
-    fi
-
-    # ----------------------------------------------------------------------------------------------
-    # Change GRUB background
-    # ----------------------------------------------------------------------------------------------
-
-    echo ""
-    echo -e "\033[1;35mChanging GRUB background...\033[0m"
-    echo ""
-
-    sudo cp ~/dotfiles/install_deb/wallpaper/wallpaper.png /boot/grub
-    sudo update-grub
-
-
-    # ----------------------------------------------------------------------------------------------
-    # brosh - install firefox from apt first - https://support.mozilla.org/en-US/kb/install-firefox-linux
-    # ----------------------------------------------------------------------------------------------
-    wget https://github.com/browsh-org/browsh/releases/download/v1.8.0/browsh_1.8.0_linux_amd64.deb
-    sudo apt install ./browsh_1.8.0_linux_amd64.deb
-    rm ./browsh_1.8.0_linux_amd64.deb
+  done
+  if [ "$SKIP_UFW" -eq 1 ] && [ "${#SSH_ALLOW_IPS[@]}" -gt 0 ]; then
+    echo "debian/system_setup.sh: --skip-ufw cannot be combined with --ssh-allow" >&2
+    exit 2
+  fi
 }
 
-simple
+run() {
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'would run: %s\n' "$*"
+  else
+    printf '+ %s\n' "$*"
+    "$@"
+  fi
+}
 
-sudo systemctl disable ubuntu-advantage
-sudo apt-get --assume-yes --purge remove ubuntu-advantage-tools ubuntu-pro-client
-sudo apt autoremove -y
-sudo apt-get update && sudo apt-get upgrade -y
+run_sudo() {
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'would run: sudo %s\n' "$*"
+    return 0
+  fi
+  if [ "$(id -u)" -eq 0 ]; then
+    printf '+ %s\n' "$*"
+    "$@"
+  else
+    printf '+ sudo %s\n' "$*"
+    sudo "$@"
+  fi
+}
 
-echo ""
-echo -e "\033[1;32mEverything is set up, time to reboot!\033[0m"
-echo ""
+write_root_file() {
+  local dest=$1 content=$2
+  if [ "$(id -u)" -eq 0 ]; then
+    printf '%s' "$content" | tee "$dest" >/dev/null
+  else
+    printf '%s' "$content" | sudo tee "$dest" >/dev/null
+  fi
+}
+
+has_systemd() {
+  [ -d "$SYSTEMD_RUN_DIR" ] && command -v systemctl >/dev/null 2>&1
+}
+
+PACKAGES=(
+  git
+  curl
+  ca-certificates
+  gnupg
+  jq
+  ripgrep
+  fd-find
+  zsh
+  tmux
+  stow
+  rsync
+  openssh-client
+  python3
+  python3-venv
+  unzip
+  shellcheck
+  ufw
+  unattended-upgrades
+  apt-listchanges
+)
+
+install_packages() {
+  echo "== Installing minimal headless packages"
+  run_sudo apt-get update
+  run_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "${PACKAGES[@]}"
+}
+
+install_gh_cli() {
+  echo "== Ensuring GitHub CLI (gh) is installed"
+  local keyring="$APT_KEYRING_DIR/githubcli-archive-keyring.gpg"
+  local list_file="$APT_SOURCES_DIR/github-cli.list"
+  local dpkg_arch=""
+  if command -v gh >/dev/null 2>&1 && [ "$DRY_RUN" -eq 0 ]; then
+    echo "debian/system_setup.sh: gh already installed, skipping."
+    return 0
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    if command -v gh >/dev/null 2>&1; then
+      echo "gh already installed; would skip GitHub CLI apt repo setup"
+      return 0
+    fi
+    printf 'would run: sudo mkdir -p %s %s\n' "$APT_KEYRING_DIR" "$APT_SOURCES_DIR"
+    printf 'would download GitHub CLI keyring to %s\n' "$keyring"
+    printf 'would write GitHub CLI apt source to %s\n' "$list_file"
+    printf 'would run: sudo apt-get update\n'
+    printf 'would run: sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y gh\n'
+    return 0
+  fi
+  dpkg_arch="$(dpkg --print-architecture)"
+  run_sudo mkdir -p -m 0755 "$APT_KEYRING_DIR" "$APT_SOURCES_DIR"
+  local tmp_key tmp_base="${TMPDIR:-/tmp}"
+  tmp_key="$(mktemp "${tmp_base%/}/gh-keyring.XXXXXX")"
+  if ! curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o "$tmp_key"; then
+    rm -f "$tmp_key"
+    echo "debian/system_setup.sh: failed to download GitHub CLI archive keyring" >&2
+    return 1
+  fi
+  run_sudo cp -f "$tmp_key" "$keyring"
+  rm -f "$tmp_key"
+  run_sudo chmod go+r "$keyring"
+  write_root_file "$list_file" "deb [arch=${dpkg_arch} signed-by=${keyring}] https://cli.github.com/packages stable main"$'\n'
+  run_sudo apt-get update
+  run_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y gh
+}
+
+configure_unattended_upgrades() {
+  echo "== Configuring unattended security upgrades"
+  local auto_conf="$APT_CONF_DIR/20auto-upgrades"
+  local local_conf="$APT_CONF_DIR/52unattended-upgrades-local"
+  local auto_content local_content
+  auto_content=$'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n'
+  local_content=$'#clear Unattended-Upgrade::Allowed-Origins;\n#clear Unattended-Upgrade::Origins-Pattern;\nUnattended-Upgrade::Origins-Pattern {\n  "origin=Debian,codename=${distro_codename},label=Debian-Security";\n  "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";\n  "origin=Ubuntu,archive=${distro_codename}-security,label=Ubuntu";\n};\nUnattended-Upgrade::Automatic-Reboot "false";\n'
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'would run: sudo mkdir -p %s\n' "$APT_CONF_DIR"
+    printf 'would write: %s\n' "$auto_conf"
+    printf '  APT::Periodic::Update-Package-Lists "1";\n'
+    printf '  APT::Periodic::Unattended-Upgrade "1";\n'
+    printf 'would write: %s\n' "$local_conf"
+    printf '  security-only Origins-Pattern (Debian and Ubuntu)\n'
+    printf '  Unattended-Upgrade::Automatic-Reboot "false";\n'
+    printf 'would skip enabling apt-daily timers under --dry-run (would run: sudo systemctl enable --now apt-daily.timer apt-daily-upgrade.timer)\n'
+    return 0
+  fi
+
+  run_sudo mkdir -p "$APT_CONF_DIR"
+  write_root_file "$auto_conf" "$auto_content"
+  write_root_file "$local_conf" "$local_content"
+  if has_systemd; then
+    run_sudo systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
+  else
+    echo "debian/system_setup.sh: systemd not detected; skipping apt-daily timer enable."
+  fi
+}
+
+setup_zsh() {
+  echo "== Configuring zsh"
+  local zsh_path
+  zsh_path="$(command -v zsh 2>/dev/null || echo /usr/bin/zsh)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'would ensure %s is listed in %s\n' "$zsh_path" "$ETC_SHELLS"
+    case "${SHELL:-}" in
+      */zsh) printf 'zsh is already default shell\n' ;;
+      *) printf 'would run: chsh -s %s\n' "$zsh_path" ;;
+    esac
+    return 0
+  fi
+  if [ -r "$ETC_SHELLS" ] && ! grep -qxF "$zsh_path" "$ETC_SHELLS"; then
+    if [ "$(id -u)" -eq 0 ]; then
+      printf '%s\n' "$zsh_path" | tee -a "$ETC_SHELLS" >/dev/null
+    else
+      printf '%s\n' "$zsh_path" | sudo tee -a "$ETC_SHELLS" >/dev/null
+    fi
+  fi
+  case "${SHELL:-}" in
+    */zsh) ;;
+    *)
+      if command -v chsh >/dev/null 2>&1; then
+        chsh -s "$zsh_path" || echo "debian/system_setup.sh: WARN: chsh failed; set default shell to $zsh_path manually." >&2
+      fi
+      ;;
+  esac
+}
+
+setup_dotfiles_links() {
+  echo "== Linking tmux config"
+  if [ -e "$DOTFILES_ROOT/.config/tmux" ]; then
+    run mkdir -p "$HOME/.config"
+    run ln -sfn "$DOTFILES_ROOT/.config/tmux" "$HOME/.config/tmux"
+  fi
+}
+
+bootstrap_runtime() {
+  echo "== Bootstrapping asdf, Node.js, and bun"
+  # Ensure ~/.local/bin is on PATH so install_node.sh finds asdf installed there.
+  case ":$PATH:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) PATH="$HOME/.local/bin:$PATH"; export PATH ;;
+  esac
+  # Agent skills and agent CLIs are installed separately by install.sh.
+  run bash "$DOTFILES_ROOT/script/install_asdf.sh"
+  run bash "$DOTFILES_ROOT/script/install_node.sh"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    if ! command -v bun >/dev/null 2>&1; then
+      printf 'would install bun if missing (https://bun.sh/install)\n'
+    fi
+    return 0
+  fi
+  if ! command -v bun >/dev/null 2>&1; then
+    curl -fsSL https://bun.sh/install | bash
+  fi
+}
+
+has_scoped_ssh_rule() {
+  local status_out=""
+  if ! command -v ufw >/dev/null 2>&1; then
+    return 1
+  fi
+  if [ "$(id -u)" -eq 0 ]; then
+    status_out="$(ufw status 2>/dev/null || true)"
+  else
+    status_out="$(sudo ufw status 2>/dev/null || true)"
+  fi
+  [ -n "$status_out" ] || return 1
+  awk '
+    {
+      if ($0 ~ /^(22(\/tcp)?|OpenSSH)([[:space:]]+\(v6\))?[[:space:]]+ALLOW([[:space:]]+IN)?[[:space:]]+/) {
+        sub(/^(22(\/tcp)?|OpenSSH)([[:space:]]+\(v6\))?[[:space:]]+ALLOW([[:space:]]+IN)?[[:space:]]+/, "")
+        sub(/[[:space:]]*(#.*)?$/, "")
+        if ($0 != "" && $0 != "Anywhere" && $0 != "Anywhere (v6)" && $0 != "0.0.0.0/0" && $0 != "::/0") {
+          found = 1
+          exit 0
+        }
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  ' <<<"$status_out"
+}
+
+configure_ufw() {
+  if [ "$SKIP_UFW" -eq 1 ]; then
+    echo "== Skipping UFW setup (--skip-ufw)"
+    return 0
+  fi
+  echo "== Configuring UFW (SSH allow before default deny and enable)"
+  local ip
+  if [ "${#SSH_ALLOW_IPS[@]}" -gt 0 ]; then
+    for ip in "${SSH_ALLOW_IPS[@]}"; do
+      run_sudo ufw allow from "$ip" to any port 22 proto tcp
+    done
+    # Remove broad SSH allow rules only after scoped rules are in place.
+    run_sudo ufw delete allow 22/tcp || true
+    run_sudo ufw delete allow 22 || true
+    run_sudo ufw delete allow OpenSSH || true
+  elif [ "$DRY_RUN" -eq 0 ] && has_scoped_ssh_rule; then
+    echo "debian/system_setup.sh: preserving existing scoped SSH rules in ufw status."
+  else
+    run_sudo ufw allow 22/tcp
+  fi
+  run_sudo ufw default deny incoming
+  run_sudo ufw default allow outgoing
+  run_sudo ufw --force enable
+  if [ "$DRY_RUN" -eq 1 ] || has_systemd; then
+    run_sudo systemctl enable ufw
+  else
+    echo "debian/system_setup.sh: systemd not detected; skipping ufw service enable."
+  fi
+}
+
+find_sshd() {
+  PATH="$PATH:/usr/sbin:/sbin" command -v sshd 2>/dev/null || true
+}
+
+read_sshd_effective() {
+  local sshd_bin=$1
+  if [ "$(id -u)" -eq 0 ]; then
+    "$sshd_bin" -T 2>/dev/null || true
+  else
+    sudo "$sshd_bin" -T 2>/dev/null || true
+  fi
+}
+
+reload_sshd_service() {
+  if ! has_systemd; then
+    echo "debian/system_setup.sh: WARN: systemd not detected; reload sshd manually to apply hardening." >&2
+    return 0
+  fi
+  if run_sudo systemctl reload ssh; then
+    return 0
+  fi
+  run_sudo systemctl reload sshd
+}
+
+audit_ssh_password_auth() {
+  echo "== Auditing SSH password authentication"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'would run: sudo sshd -T (audit PasswordAuthentication)\n'
+    return 0
+  fi
+  local sshd_bin
+  sshd_bin="$(find_sshd)"
+  if [ -z "$sshd_bin" ]; then
+    echo "debian/system_setup.sh: WARN: sshd not found; skipping SSH password-auth audit." >&2
+    return 0
+  fi
+  local effective=""
+  effective="$(read_sshd_effective "$sshd_bin")"
+  if [ -z "$effective" ]; then
+    echo "debian/system_setup.sh: WARN: could not read effective sshd -T output." >&2
+    return 0
+  fi
+  if grep -iqE '^passwordauthentication[[:space:]]+yes$' <<<"$effective"; then
+    if [ "$HARDEN_SSH" -eq 1 ]; then
+      echo "debian/system_setup.sh: WARN: effective sshd config currently allows PasswordAuthentication yes; applying --harden-ssh." >&2
+    else
+      echo "debian/system_setup.sh: WARN: effective sshd config allows PasswordAuthentication yes. Re-run with --harden-ssh to disable password login." >&2
+    fi
+  else
+    echo "debian/system_setup.sh: sshd PasswordAuthentication is not yes."
+  fi
+}
+
+harden_ssh() {
+  if [ "$HARDEN_SSH" -ne 1 ]; then
+    return 0
+  fi
+  local conf="$SSHD_HARDENING_DIR/00-hardening.conf"
+  echo "== Hardening SSH ($conf)"
+  local content
+  content=$'PasswordAuthentication no\nKbdInteractiveAuthentication no\n'
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'would run: sudo mkdir -p %s\n' "$SSHD_HARDENING_DIR"
+    printf 'would write: %s\n' "$conf"
+    printf '  PasswordAuthentication no\n'
+    printf '  KbdInteractiveAuthentication no\n'
+    printf 'would run: sudo sshd -t\n'
+    printf 'would run: sudo systemctl reload ssh\n'
+    printf 'would run: sudo sshd -T (verify PasswordAuthentication and KbdInteractiveAuthentication are disabled)\n'
+    return 0
+  fi
+  local sshd_bin
+  sshd_bin="$(find_sshd)"
+  if [ -z "$sshd_bin" ]; then
+    echo "debian/system_setup.sh: error: sshd not found; refusing to write $conf without sshd -t validation." >&2
+    return 1
+  fi
+  local had_prev=0 backup="" tmp_base="${TMPDIR:-/tmp}"
+  if [ -e "$conf" ]; then
+    had_prev=1
+    backup="$(mktemp "${tmp_base%/}/sshd-hardening.XXXXXX")"
+    run_sudo cp -p "$conf" "$backup"
+  fi
+  run_sudo mkdir -p "$SSHD_HARDENING_DIR"
+  write_root_file "$conf" "$content"
+  if ! run_sudo "$sshd_bin" -t; then
+    echo "debian/system_setup.sh: error: sshd -t failed; refusing to reload sshd." >&2
+    if [ "$had_prev" -eq 1 ]; then
+      run_sudo cp -p "$backup" "$conf" || true
+      run_sudo rm -f "$backup" || true
+    else
+      run_sudo rm -f "$conf" || true
+    fi
+    return 1
+  fi
+  [ -n "$backup" ] && run_sudo rm -f "$backup"
+  reload_sshd_service
+  local post_effective=""
+  post_effective="$(read_sshd_effective "$sshd_bin")"
+  if [ -z "$post_effective" ]; then
+    echo "debian/system_setup.sh: WARN: could not re-read effective sshd -T output after hardening." >&2
+  elif grep -iqE '^passwordauthentication[[:space:]]+yes$' <<<"$post_effective"; then
+    echo "debian/system_setup.sh: error: effective sshd config still allows PasswordAuthentication yes after writing $conf." >&2
+    return 1
+  elif grep -iqE '^kbdinteractiveauthentication[[:space:]]+yes$' <<<"$post_effective"; then
+    echo "debian/system_setup.sh: error: effective sshd config still allows KbdInteractiveAuthentication yes after writing $conf." >&2
+    return 1
+  else
+    echo "debian/system_setup.sh: verified sshd PasswordAuthentication and KbdInteractiveAuthentication are not yes."
+  fi
+}
+
+main() {
+  parse_args "$@"
+  echo "System setup for headless Debian/Ubuntu fleet node"
+  install_packages
+  install_gh_cli
+  configure_unattended_upgrades
+  setup_zsh
+  setup_dotfiles_links
+  bootstrap_runtime
+  configure_ufw
+  audit_ssh_password_auth
+  harden_ssh
+  echo "Debian headless setup complete."
+}
+
+main "$@"
