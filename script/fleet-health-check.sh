@@ -710,8 +710,10 @@ def check_claude(got, host, agents):
             return "P1", "account_mismatch: the usage reading belongs to another account than the other hosts, sign in again"
         gate = agents.get("claude") if isinstance((agents or {}).get("claude"), dict) else {}
         verdict = gate.get("verdict")
-        if verdict in ("allowed", "blocked"):
-            return "ok", f"telemetry_corrupt, usage gate {verdict}"
+        source = str(gate.get("source", ""))
+        own_reading = source.startswith("ssh:") or source.endswith(f"/hosts/{host}/claude-rate-limits.json")
+        if verdict in ("allowed", "blocked") and own_reading and not gate.get("carried"):
+            return "ok", f"telemetry_corrupt, fresh own usage gate {verdict}"
         return "P2", "telemetry_corrupt: claude login check skipped to avoid locked SSH keychain"
     level, detail = login(got, "claude", "claude auth status")
     if got.get("login_claude") == ["missing"]:

@@ -605,9 +605,10 @@ echo 1 > "$FAKE_HOSTS/telestale/claude.rc"
 printf '#!/usr/bin/env bash\necho called >> "$HOME/claude.called"\nexit 1\n' > "$FAKE_HOSTS/telestale/bin/claude"
 chmod +x "$FAKE_HOSTS/telestale/bin/claude"
 
-# Corrupt telemetry -> P2 telemetry_corrupt, no crash, no SSH keychain call.
+# Corrupt telemetry with only a same-org-peer reading -> P2 telemetry_corrupt AND P2 claude (peer reading never proves own login).
 mkdir -p "$FAKE_HOSTS/telecorrupt/.local/state/agent-team"
 printf '{broken %s' "$secret" > "$FAKE_HOSTS/telecorrupt/.local/state/agent-team/host-telemetry.json"
+agents telecorrupt allowed "same-org-peer:hosta" false true ""
 echo 1 > "$FAKE_HOSTS/telecorrupt/claude.rc"
 printf '#!/usr/bin/env bash\necho called >> "$HOME/claude.called"\nexit 1\n' > "$FAKE_HOSTS/telecorrupt/bin/claude"
 chmod +x "$FAKE_HOSTS/telecorrupt/bin/claude"
@@ -628,6 +629,7 @@ said "signed in via host-telemetry"
 cat > "$tmp/want" <<'EOF'
 P1 teleagy agy
 P1 teleout claude
+P2 telecorrupt claude
 P2 telecorrupt telemetry
 P2 telestale agy
 P2 telestale claude

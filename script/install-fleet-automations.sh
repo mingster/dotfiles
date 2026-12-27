@@ -212,22 +212,61 @@ linux_telemetry_timer() {
   [ "$(uname -s)" = Linux ] && command -v systemctl >/dev/null 2>&1 || return 0
   case "$action" in
     status)
-      if [ -f "$dir/$unit.timer" ]; then echo "$unit.timer: installed"; else echo "$unit.timer: missing"; fi ;;
+      if [ ! -f "$dir/$unit.timer" ]; then
+        echo "$unit.timer: missing"
+      elif ! linux_unit_ours "$dir" "$unit"; then
+        echo "$unit.timer: unmanaged"
+      else
+        echo "$unit.timer: installed"
+      fi ;;
     install)
+      if ! linux_unit_ours "$dir" "$unit"; then
+        echo "install-fleet-automations: refused $unit: unmanaged unit in $dir, left as it is" >&2
+        return 1
+      fi
       if [ "$dry" = 1 ]; then echo "install-fleet-automations: would install $unit.timer in $dir (every 5min)"; return 0; fi
-      mkdir -p "$dir" "${XDG_STATE_HOME:-$HOME/.local/state}/agent-team"
-      bash "$DOTFILES_DIR/script/host-telemetry.sh" --print-systemd-service >"$dir/$unit.service.tmp"
-      mv -f "$dir/$unit.service.tmp" "$dir/$unit.service"
-      bash "$DOTFILES_DIR/script/host-telemetry.sh" --print-systemd-timer >"$dir/$unit.timer.tmp"
-      mv -f "$dir/$unit.timer.tmp" "$dir/$unit.timer"
-      systemctl --user daemon-reload
-      systemctl --user enable --now "$unit.timer"
+      mkdir -p "$dir" "${XDG_STATE_HOME:-$HOME/.local/state}/agent-team" || {
+        echo "install-fleet-automations: failed to create directories for $unit.timer" >&2
+        return 1
+      }
+      bash "$DOTFILES_DIR/script/host-telemetry.sh" --print-systemd-service >"$dir/$unit.service.tmp" || {
+        rm -f "$dir/$unit.service.tmp"
+        echo "install-fleet-automations: failed to render $unit.service" >&2
+        return 1
+      }
+      mv -f "$dir/$unit.service.tmp" "$dir/$unit.service" || {
+        rm -f "$dir/$unit.service.tmp"
+        echo "install-fleet-automations: failed to write $unit.service" >&2
+        return 1
+      }
+      bash "$DOTFILES_DIR/script/host-telemetry.sh" --print-systemd-timer >"$dir/$unit.timer.tmp" || {
+        rm -f "$dir/$unit.timer.tmp"
+        echo "install-fleet-automations: failed to render $unit.timer" >&2
+        return 1
+      }
+      mv -f "$dir/$unit.timer.tmp" "$dir/$unit.timer" || {
+        rm -f "$dir/$unit.timer.tmp"
+        echo "install-fleet-automations: failed to write $unit.timer" >&2
+        return 1
+      }
+      systemctl --user daemon-reload || {
+        echo "install-fleet-automations: failed to reload systemd for $unit.timer" >&2
+        return 1
+      }
+      systemctl --user enable --now "$unit.timer" || {
+        echo "install-fleet-automations: failed to enable $unit.timer" >&2
+        return 1
+      }
       echo "install-fleet-automations: $unit.timer installed" ;;
     uninstall)
+      if ! linux_unit_ours "$dir" "$unit"; then
+        echo "install-fleet-automations: refused $unit: unmanaged unit in $dir, left as it is" >&2
+        return 1
+      fi
       [ -f "$dir/$unit.timer" ] || return 0
       systemctl --user disable --now "$unit.timer" || true
-      rm -f "$dir/$unit.timer" "$dir/$unit.service"
-      systemctl --user daemon-reload
+      rm -f "$dir/$unit.timer" "$dir/$unit.service" || return 1
+      systemctl --user daemon-reload || return 1
       echo "install-fleet-automations: $unit.timer removed" ;;
   esac
 }
@@ -252,12 +291,26 @@ mac_telemetry_agent() {
         echo "install-fleet-automations: would install $label.plist in $dir (gui/$uid, StartInterval=300)"
         return 0
       fi
-      mkdir -p "$dir" "${XDG_STATE_HOME:-$HOME/.local/state}/agent-team"
-      DOTFILES_DIR="$DOTFILES_DIR" bash "$DOTFILES_DIR/script/host-telemetry.sh" --print-launchagent >"$plist.tmp"
-      mv -f "$plist.tmp" "$plist"
+      mkdir -p "$dir" "${XDG_STATE_HOME:-$HOME/.local/state}/agent-team" || {
+        echo "install-fleet-automations: failed to create directories for $label.plist" >&2
+        return 1
+      }
+      DOTFILES_DIR="$DOTFILES_DIR" bash "$DOTFILES_DIR/script/host-telemetry.sh" --print-launchagent >"$plist.tmp" || {
+        rm -f "$plist.tmp"
+        echo "install-fleet-automations: failed to render $label.plist" >&2
+        return 1
+      }
+      mv -f "$plist.tmp" "$plist" || {
+        rm -f "$plist.tmp"
+        echo "install-fleet-automations: failed to write $label.plist" >&2
+        return 1
+      }
       if [ "$can_launchctl" = 1 ]; then
         "$launchctl_cmd" bootout "gui/$uid/$label" >/dev/null 2>&1 || true
-        "$launchctl_cmd" bootstrap "gui/$uid" "$plist"
+        "$launchctl_cmd" bootstrap "gui/$uid" "$plist" || {
+          echo "install-fleet-automations: failed to bootstrap $label.plist" >&2
+          return 1
+        }
         echo "install-fleet-automations: $label.plist installed"
       else
         echo "install-fleet-automations: $label.plist written (launchctl skipped for non-login HOME)"
@@ -267,7 +320,7 @@ mac_telemetry_agent() {
       if [ "$can_launchctl" = 1 ]; then
         "$launchctl_cmd" bootout "gui/$uid/$label" >/dev/null 2>&1 || true
       fi
-      rm -f "$plist"
+      rm -f "$plist" || return 1
       echo "install-fleet-automations: $label.plist removed" ;;
   esac
 }

@@ -229,7 +229,34 @@ with mock.patch.object(ug, "HOST_TELEMETRY_FILE", tele_path), \
     assert claude_pool["blocking_window"] == "weekly", claude_pool
     assert claude_pool["resets_at_iso"] == iso(WEEK), claude_pool
 
-# 3. Tie in used % picks later reset timestamp
+# 3. Both 5-hour and weekly windows exceed ceiling -> report LATER blocking reset timestamp (weekly)
+both_path = os.path.join(tmp, "both.json")
+with open(both_path, "w") as f:
+    json.dump({
+        "schema": 1,
+        "generated_at_epoch": int(NOW - 30),
+        "agy": {
+            "signed_in": True,
+            "pools": {
+                "gemini": {
+                    "weekly_remaining_pct": 4,
+                    "weekly_resets_at": iso(WEEK),
+                    "five_hour_remaining_pct": 2,
+                    "five_hour_resets_at": iso(FIVE_H),
+                }
+            },
+        },
+    }, f)
+both_pools = ug.antigravity_telemetry_pools(both_path, now=NOW)
+both_res = ug.antigravity_result(both_pools, 95, NOW, pool="gemini-pro")
+assert both_res["verdict"] == "blocked", both_res
+assert both_res["weekly_used"] == 98.0, both_res
+assert both_res["blocking_window"] == "weekly", both_res
+assert both_res["resets_at_iso"] == iso(WEEK), both_res
+assert both_res["blocked_until_iso"] == iso(WEEK), both_res
+assert both_res["blocked_until"] == WEEK, both_res
+
+# 4. Tie in used % picks later reset timestamp
 tie_path = os.path.join(tmp, "tie.json")
 with open(tie_path, "w") as f:
     json.dump({

@@ -1332,31 +1332,44 @@ def antigravity_result(pools, ceiling, now, model=None, pool=None, reserve=0.0, 
         result.update(verdict="allowed", blind=True, reason="GetUserStatus returned no fresh valid pool quota",
                       note="no quota reading: starting anyway, stop at the first quota or sign-in error")
         return result
-    blocked = reading["pct"] + reserve >= ceiling
+    blocking_windows = [
+        (name, win) for name, win in (reading.get("windows") or {}).items()
+        if win["used_pct"] + reserve >= ceiling
+    ]
+    blocked = bool(blocking_windows) if reading.get("windows") else reading["pct"] + reserve >= ceiling
+    if blocking_windows:
+        # When both 5-hour and weekly windows exceed the ceiling, report the later reset timestamp.
+        active_window, win_info = max(blocking_windows, key=lambda item: (item[1]["resets_at"], item[1]["used_pct"]))
+        resets_at = win_info["resets_at"]
+        resets_at_iso = win_info.get("resets_at_iso")
+    else:
+        active_window = reading.get("window")
+        resets_at = reading["resets_at"]
+        resets_at_iso = reading.get("resets_at_iso")
     if reading.get("source") == "host-telemetry":
         result["source"] = "host-telemetry.json agy usage"
     result.update(verdict="blocked" if blocked else "allowed", weekly_used=reading["pct"],
-                  ceiling=ceiling, reserve=reserve, running=running, resets_at=reading["resets_at"],
-                  resets_local=local(reading["resets_at"]),
+                  ceiling=ceiling, reserve=reserve, running=running, resets_at=resets_at,
+                  resets_local=local(resets_at),
                   reading_age_min=round((now - epoch(reading["observed_at"])) / 60, 1))
-    if reading.get("resets_at_iso"):
-        result["resets_at_iso"] = reading["resets_at_iso"]
-    if reading.get("window"):
-        result["window"] = reading["window"]
+    if resets_at_iso:
+        result["resets_at_iso"] = resets_at_iso
+    if active_window:
+        result["window"] = active_window
     result.pop("reason")
     room = max(ceiling - reading["pct"] - reserve, 0.0)
-    days = max((float(reading["resets_at"]) - now) / 86400, MIN_DAYS)
+    days = max((float(resets_at) - now) / 86400, MIN_DAYS)
     result["headroom"] = round(room, 1)
     result["pace"] = round(room / days, 1)
     if not blocked and result["pace"] < ANTIGRAVITY_MIN_PACE:
         result["note"] = "pacing: prefer a lighter model"
     if blocked:
-        result.update(reason="pool ceiling", blocked_until=reading["resets_at"],
-                      blocked_until_local=local(reading["resets_at"]))
-        if reading.get("window"):
-            result["blocking_window"] = reading["window"]
-        if reading.get("resets_at_iso"):
-            result["blocked_until_iso"] = reading["resets_at_iso"]
+        result.update(reason="pool ceiling", blocked_until=resets_at,
+                      blocked_until_local=local(resets_at))
+        if active_window:
+            result["blocking_window"] = active_window
+        if resets_at_iso:
+            result["blocked_until_iso"] = resets_at_iso
     return result
 
 
