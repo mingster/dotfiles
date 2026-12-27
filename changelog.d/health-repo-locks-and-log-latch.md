@@ -1,0 +1,4 @@
+- Add Medium-tier read-only `repo_hygiene` check in `script/fleet-health-check.sh` reporting dirty, detached, or behind-`origin/main` checkouts and stale `.git/index.lock` or state lock files (>30m old) as `P2` (#3084).
+- Record per-log byte offset, inode, and `recovered_at` timestamp in `script/support-bot-health.sh` after recovery so fixed pre-recovery errors do not stay latched in `P1`, resetting to `0` on rotation or truncation while still firing `P1` on new fatal lines (#3084).
+- Auto-detect `StartInterval` and `StartCalendarInterval` in LaunchAgent plists inside `script/support-bot-health.sh` so periodic jobs default `require_running` to `false` unless overridden in config (#3084).
+- Flag `unread` secondary managed Claude accounts in `claude_auth` as `P2` with sanitized 8-char identifiers (#3084).

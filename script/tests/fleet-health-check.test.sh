@@ -779,11 +779,99 @@ import json, re, sys
 r = json.load(open(sys.argv[1]))
 assert r["tier"] == "medium"
 checks = {c["name"]: c["level"] for c in r["hosts"][0]["checks"]}
-assert set(checks) >= {"ssh", "runners", "toolchain", "db", "worktrees"}, checks
+assert set(checks) >= {"ssh", "runners", "toolchain", "db", "worktrees", "repo_hygiene"}, checks
 for name, level in checks.items():
     assert re.fullmatch(r"[a-z0-9_]+", name)
     assert level in ("ok", "skip", "P0", "P1", "P2")
 PY
+
+# --- Medium-tier repo/lock hygiene check (#3084): read-only P2 findings, no false positives on fresh/sidecar locks.
+real_git=$(command -v git)
+for rh in rh_ok rh_dirty rh_detach rh_behind rh_locks; do
+  healthy "$rh"
+  rm -rf "$f/$rh/repo"
+  ln -sf "$real_git" "$f/$rh/bin/git"
+  "$real_git" init -q -b main "$f/$rh/repo"
+  "$real_git" -C "$f/$rh/repo" config user.email "test@example.test"
+  "$real_git" -C "$f/$rh/repo" config user.name "Test"
+  echo "v1" > "$f/$rh/repo/file.txt"
+  "$real_git" -C "$f/$rh/repo" add file.txt
+  "$real_git" -C "$f/$rh/repo" commit -q -m "init"
+  "$real_git" -C "$f/$rh/repo" update-ref refs/remotes/origin/main HEAD
+done
+rh_now=1766800000
+rh_old=$((rh_now - 2400))
+rh_fresh=$((rh_now - 600))
+set_mtime() { python3 -c 'import os,sys; os.utime(sys.argv[1], (float(sys.argv[2]), float(sys.argv[2])))' "$1" "$2"; }
+
+# rh_ok: fresh index.lock (<30m) and unlocked 0-byte persistent .json.lock sidecar beside existing .json -> ok!
+: > "$f/rh_ok/repo/.git/index.lock"
+set_mtime "$f/rh_ok/repo/.git/index.lock" "$rh_fresh"
+mkdir -p "$f/rh_ok/.local/state/agent-team"
+echo '{}' > "$f/rh_ok/.local/state/agent-team/fleet-health-state.json"
+: > "$f/rh_ok/.local/state/agent-team/fleet-health-state.json.lock"
+set_mtime "$f/rh_ok/.local/state/agent-team/fleet-health-state.json.lock" "$rh_old"
+
+# rh_dirty: uncommitted change -> P2, never reset/cleaned.
+echo "dirty" >> "$f/rh_dirty/repo/file.txt"
+
+# rh_detach: detached HEAD -> P2.
+"$real_git" -C "$f/rh_detach/repo" checkout -q --detach HEAD
+
+# rh_behind: main behind origin/main by 1 -> P2.
+echo "v2" > "$f/rh_behind/repo/file.txt"
+"$real_git" -C "$f/rh_behind/repo" commit -q -am "upstream"
+"$real_git" -C "$f/rh_behind/repo" update-ref refs/remotes/origin/main HEAD
+"$real_git" -C "$f/rh_behind/repo" reset -q --hard HEAD~1
+
+# rh_locks: stale .git/index.lock (>30m), stale state lock dir (>30m), stale non-sidecar state lock file (>30m), stale held flock sidecar (>30m).
+: > "$f/rh_locks/repo/.git/index.lock"
+set_mtime "$f/rh_locks/repo/.git/index.lock" "$rh_old"
+mkdir -p "$f/rh_locks/.local/state/agent-team/old-run.lock" "$f/rh_locks/.claude/state/usage-gate"
+set_mtime "$f/rh_locks/.local/state/agent-team/old-run.lock" "$rh_old"
+echo "12345" > "$f/rh_locks/.claude/state/usage-gate/stuck.lock"
+set_mtime "$f/rh_locks/.claude/state/usage-gate/stuck.lock" "$rh_old"
+echo '{}' > "$f/rh_locks/.local/state/agent-team/held.json"
+: > "$f/rh_locks/.local/state/agent-team/held.json.lock"
+set_mtime "$f/rh_locks/.local/state/agent-team/held.json.lock" "$rh_old"
+
+cat > "$tmp/run_rh.sh" <<EOF
+#!/usr/bin/env bash
+FLEET_HEALTH_HOSTS="rh_ok rh_dirty rh_detach rh_behind rh_locks" FLEET_HEALTH_NOW="$rh_now" \
+  bash "$root/script/fleet-health-check.sh" --tier medium --out-dir "$tmp/out" --state "$tmp/rh-state.json" > "$tmp/stdout" 2> "$tmp/stderr"
+EOF
+chmod +x "$tmp/run_rh.sh"
+rc=0
+python3 - "$f/rh_locks/.local/state/agent-team/held.json.lock" "$tmp/run_rh.sh" <<'PY' || rc=$?
+import fcntl, os, subprocess, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+fcntl.flock(fd, fcntl.LOCK_EX)
+try:
+    raise SystemExit(subprocess.call(["bash", sys.argv[2]]))
+finally:
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    os.close(fd)
+PY
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "P2 repo_hygiene alone should exit 0 (got $rc)"; }
+python3 - "$tmp/out/fleet-health-medium.json" <<'PY' || fail "repo_hygiene assertions failed"
+import json, sys
+r = json.load(open(sys.argv[1]))
+by = {h["host"]: {c["name"]: c for c in h["checks"]}["repo_hygiene"] for h in r["hosts"]}
+assert by["rh_ok"]["level"] == "ok", by["rh_ok"]
+assert by["rh_dirty"]["level"] == "P2" and "dirty" in by["rh_dirty"]["detail"], by["rh_dirty"]
+assert by["rh_detach"]["level"] == "P2" and "detached HEAD" in by["rh_detach"]["detail"], by["rh_detach"]
+assert by["rh_behind"]["level"] == "P2" and "behind origin/main by 1" in by["rh_behind"]["detail"], by["rh_behind"]
+lk = by["rh_locks"]
+assert lk["level"] == "P2", lk
+for needle in ("stale .git/index.lock", "old-run.lock", "stuck.lock", "held.json.lock"):
+    assert needle in lk["detail"], (needle, lk["detail"])
+PY
+# Read-only guarantee: dirty change and stale lock files are untouched.
+grep -Fq "dirty" "$f/rh_dirty/repo/file.txt" || fail "repo_hygiene modified dirty file"
+[ -e "$f/rh_locks/repo/.git/index.lock" ] || fail "repo_hygiene deleted .git/index.lock"
+[ -d "$f/rh_locks/.local/state/agent-team/old-run.lock" ] || fail "repo_hygiene deleted old-run.lock"
+[ -f "$f/rh_locks/.claude/state/usage-gate/stuck.lock" ] || fail "repo_hygiene deleted stuck.lock"
+if grep -Eq ' --? |–|—' "$tmp/out/fleet-health-medium.md"; then fail "dash used as punctuation in medium report"; fi
 
 # --- agy_auth and claude_auth positive and negative paths (#3077).
 export FLEET_HEALTH_USAGE_GATE="$tmp/usage-gate"
@@ -940,6 +1028,37 @@ said "warn: low headroom 4%"
 said "warn: login expires in "
 said "warn: paused (paused until 2099"
 no_leak claude-warn
+
+# 5b. claude_auth flags unread secondary managed Claude accounts as P2 without leaking emails or downgrading P1.
+healthy cunread
+printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"accounts":1,"unread":["bbbbbbbb-2222-secret"],"source":"ssh:cunread (keychain)","carried":false}\n' > "$f/cunread/usage-gate.json"
+healthy cunread_email
+printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"accounts":2,"unread":["%s"],"source":"ssh:cunread_email (keychain)","carried":false}\n' "$email" > "$f/cunread_email/usage-gate.json"
+healthy cunread_kc
+printf '{"loggedIn":false,"authMethod":"claude.ai"}\n' > "$f/cunread_kc/claude.out"
+echo 1 > "$f/cunread_kc/claude.rc"
+printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"accounts":1,"unread":["cccc1111-9999"],"source":"ssh:cunread_kc (keychain)","carried":false}\n' > "$f/cunread_kc/usage-gate.json"
+healthy cunread_out
+printf '{"loggedIn":false,"authMethod":"claude.ai"}\n' > "$f/cunread_out/claude.out"
+echo 1 > "$f/cunread_out/claude.rc"
+printf '{"provider":"claude","verdict":"unknown","unread":["dddd2222-8888"],"source":"same-org-peer:hosta","carried":false}\n' > "$f/cunread_out/usage-gate.json"
+healthy cunread_none
+printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"accounts":2,"unread":[],"source":"ssh:cunread_none (keychain)","carried":false}\n' > "$f/cunread_none/usage-gate.json"
+FLEET_HEALTH_HOSTS="cunread cunread_email cunread_kc cunread_out cunread_none" run
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "claude_auth unread mix exits $rc"; }
+alerts | grep -Fxq "P2 cunread claude_auth" || { alerts >&2; fail "unread secondary account not P2"; }
+alerts | grep -Fxq "P2 cunread_email claude_auth" || { alerts >&2; fail "unread email account not P2"; }
+alerts | grep -Fxq "P2 cunread_kc claude_auth" || { alerts >&2; fail "ssh locked keychain + unread not P2"; }
+alerts | grep -Fxq "P1 cunread_out claude_auth" || { alerts >&2; fail "logged out + unread downgraded from P1"; }
+if alerts | grep -q "cunread_none claude_auth"; then alerts >&2; fail "empty unread list alerted"; fi
+said "1 unread secondary account (bbbbbbbb)"
+said "ssh locked keychain"
+python3 -c 'import json,sys
+by = {h["host"]: h["facts"]["claude_auth"] for h in json.load(open(sys.argv[1]))["hosts"]}
+assert by["cunread"]["unread_accounts"] == 1, by["cunread"]
+assert by["cunread_none"]["unread_accounts"] == 0, by["cunread_none"]
+' "$tmp/out/fleet-health-daily.json" || fail "unread_accounts fact wrong"
+no_leak claude-unread
 
 # 6. claude_auth failures: missing binary, malformed JSON, loggedIn: false, expired login.
 healthy cmiss

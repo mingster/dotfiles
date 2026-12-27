@@ -307,17 +307,61 @@ cat > "$tmp/config.json" <<EOF
 }
 EOF
 run_check --auto-heal --json
-[ "$rc" = 1 ] || fail "(b) old log line should stay reported until relay writes fresh line"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "(b) auto-healed no_sender_terminal should record log cursor and exit 0"; }
 [ "$(grep -c '^terminal create ' "$FAKE_STATE/orca.log")" = 1 ] || { cat "$FAKE_STATE/orca.log" >&2; fail "(b) terminal create not called exactly once"; }
 grep -Fq -- '--keep-open' "$FAKE_STATE/orca.log" || fail "(b) missing --keep-open on terminal create"
 [ "$(grep -c '^kickstart ' "$FAKE_STATE/launchctl.log")" = 1 ] || { cat "$FAKE_STATE/launchctl.log" >&2; fail "(b) kickstart not called exactly once"; }
-# Second run sees terminal already live AND fingerprint in heal_attempts; must not create a duplicate tab OR kickstart again.
+grep -Fq '"status": "healed"' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "(b) heal not confirmed after log cursor advance"; }
+python3 -c '
+import json, sys
+c = json.load(open(sys.argv[1]))["log_cursors"]["relay"]
+assert c["offset"] > 0 and c["recovered_at"], c
+' "$tmp/state/state.json" || fail "(b) log_cursors not persisted after recovery"
+# Second run sees no new bytes after saved offset: stays healthy (0), does not recreate tab or kickstart again.
 run_check --auto-heal --json
-[ "$rc" = 1 ] || fail "(b) run 2 should still exit 1"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "(b) run 2 latched on pre-recovery log line"; }
 [ "$(grep -c '^terminal create ' "$FAKE_STATE/orca.log")" = 1 ] || { cat "$FAKE_STATE/orca.log" >&2; fail "(b) duplicate terminal created on run 2"; }
 [ "$(grep -c '^kickstart ' "$FAKE_STATE/launchctl.log")" = 1 ] || { cat "$FAKE_STATE/launchctl.log" >&2; fail "(b) relay kickstarted again on run 2"; }
-grep -Fq '"heal_class": "escalate"' "$tmp/stdout" || fail "(b) run 2 should report escalate after single attempt"
 no_leak no-sender-terminal
+
+# Brand-new fatal line appended after recovery MUST trigger P1 immediately.
+printf 'upstream returned error: 401 bearer %s\n' "$secret" >> "$FAKE_STATE/logs/relay.log"
+touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "(b-new) new fatal line after recovery did not trigger P1"; }
+grep -Fq '"code": "returned error: 401"' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "(b-new) missing 401 fault after recovery"; }
+no_leak no-sender-terminal-new-line
+
+# Log truncation (file smaller than saved offset) resets offset to 0 cleanly and catches new fatal lines.
+printf 'pass failed\n' > "$FAKE_STATE/logs/relay.log"
+touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --auto-heal --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "(b-trunc) truncated log with fatal line did not trigger P1"; }
+grep -Fq '"code": "pass failed"' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "(b-trunc) missing fatal line after truncation"; }
+python3 -c '
+import json, sys
+c = json.load(open(sys.argv[1]))["log_cursors"]["relay"]
+assert c["offset"] == 0, c
+' "$tmp/state/state.json" || fail "(b-trunc) saved offset not reset to 0 after truncation"
+
+# Log rotation via rename/replace (new inode, larger than saved offset) also resets offset to 0 cleanly.
+python3 -c '
+import json, os, sys
+st = os.stat(sys.argv[2])
+d = json.load(open(sys.argv[1]))
+d["log_cursors"]["relay"] = {"path": sys.argv[2], "offset": 5, "inode": st.st_ino, "recovered_at": "2026-12-27T00:00:00+08:00"}
+json.dump(d, open(sys.argv[1], "w"))
+' "$tmp/state/state.json" "$FAKE_STATE/logs/relay.log"
+printf 'ok rotated line\n' > "$FAKE_STATE/logs/relay.log.new"
+mv "$FAKE_STATE/logs/relay.log.new" "$FAKE_STATE/logs/relay.log"
+touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --auto-heal --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "(b-rot) healthy rotated log exits $rc"; }
+python3 -c '
+import json, sys
+c = json.load(open(sys.argv[1]))["log_cursors"]["relay"]
+assert c["offset"] == 0, c
+' "$tmp/state/state.json" || fail "(b-rot) saved offset not reset to 0 after inode change"
 
 # Clearing the stale log line prunes heal_attempts so a future incident can heal again.
 printf 'healthy relay ok\n' > "$FAKE_STATE/logs/relay.log"
@@ -777,5 +821,98 @@ run_check --auto-heal --json
 grep -Fq '"code": "quota_exhausted_no_reset"' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "unparseable resets_at_iso did not escalate as no_reset"; }
 [ ! -e "$USAGE_GATE_RUNTIME_PAUSES" ] || fail "unparseable resets_at_iso wrote a runtime pause"
 no_leak ai-quota-review-fixes
+
+# --- Periodic plist auto-detection (StartInterval / StartCalendarInterval) (#3084).
+reset_fake
+rm -f "$tmp/state/state.json"
+cat > "$FAKE_STATE/plists/com.example.periodic-int.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><!-- comment with --dashes -->
+  <key>Label</key><string>com.example.periodic-int</string>
+  <key>StartInterval</key><integer>900</integer>
+</dict></plist>
+EOF
+cat > "$FAKE_STATE/plists/com.example.periodic-cal.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.example.periodic-cal</string>
+  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>0</integer></dict>
+</dict></plist>
+EOF
+cat > "$FAKE_STATE/plists/com.example.periodic-arr.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.example.periodic-arr</string>
+  <key>StartCalendarInterval</key><array><dict><key>Minute</key><integer>15</integer></dict></array>
+</dict></plist>
+EOF
+python3 -c 'import plistlib, sys; plistlib.dump({"Label": "com.example.periodic-bin", "StartInterval": 300}, open(sys.argv[1], "wb"), fmt=plistlib.FMT_BINARY)' \
+  "$FAKE_STATE/plists/com.example.periodic-bin.plist"
+cat > "$FAKE_STATE/plists/com.example.daemon.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.example.daemon</string>
+  <key>KeepAlive</key><true/>
+</dict></plist>
+EOF
+for lbl in com.example.periodic-int com.example.periodic-cal com.example.periodic-arr com.example.periodic-bin com.example.daemon; do
+  printf -- '- 0 %s\n' "$lbl" >> "$FAKE_STATE/launchctl.list"
+  printf 'state = not running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.$lbl"
+done
+# All 4 periodic jobs default require_running=false (ok when stopped with exit 0); KeepAlive daemon still defaults true (P1).
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "launchagents": [
+    {"label": "com.example.periodic-int", "plist": "$FAKE_STATE/plists/com.example.periodic-int.plist"},
+    {"label": "com.example.periodic-cal", "plist": "$FAKE_STATE/plists/com.example.periodic-cal.plist"},
+    {"label": "com.example.periodic-arr", "plist": "$FAKE_STATE/plists/com.example.periodic-arr.plist"},
+    {"label": "com.example.periodic-bin", "plist": "$FAKE_STATE/plists/com.example.periodic-bin.plist"},
+    {"label": "com.example.daemon", "plist": "$FAKE_STATE/plists/com.example.daemon.plist"}
+  ]
+}
+EOF
+run_check --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" >&2; fail "periodic+daemon check exits $rc"; }
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+faults = [(f["target"], f["code"]) for f in d["faults"]]
+assert faults == [("com.example.daemon", "not_running")], faults
+' "$tmp/stdout" || fail "periodic plists did not default require_running=false"
+
+# Periodic job stopped with nonzero exit code still triggers P1 exit_nonzero.
+printf 'state = not running\nruns = 1\nlast exit code = 2\n' > "$FAKE_STATE/launchctl.print.com.example.periodic-int"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "launchagents": [
+    {"label": "com.example.periodic-int", "plist": "$FAKE_STATE/plists/com.example.periodic-int.plist"},
+    {"label": "com.example.periodic-cal", "plist": "$FAKE_STATE/plists/com.example.periodic-cal.plist", "require_running": true}
+  ]
+}
+EOF
+run_check --json
+[ "$rc" = 1 ] || fail "periodic nonzero/override exits $rc"
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+faults = sorted((f["target"], f["code"]) for f in d["faults"])
+assert faults == [("com.example.periodic-cal", "not_running"), ("com.example.periodic-int", "exit_nonzero")], faults
+' "$tmp/stdout" || fail "periodic nonzero or explicit require_running=true override failed"
+
+# Periodic jobs with exit 0 and no override pass cleanly (exit 0).
+printf 'state = not running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.periodic-int"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "launchagents": [
+    {"label": "com.example.periodic-int", "plist": "$FAKE_STATE/plists/com.example.periodic-int.plist"},
+    {"label": "com.example.periodic-cal", "plist": "$FAKE_STATE/plists/com.example.periodic-cal.plist"}
+  ]
+}
+EOF
+run_check --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" >&2; fail "healthy periodic jobs exit $rc"; }
 
 echo "PASS: support-bot-health"

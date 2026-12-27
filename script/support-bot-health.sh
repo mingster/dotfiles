@@ -123,11 +123,11 @@ import importlib.util
 import json
 import math
 import os
+import plistlib
 import re
 import socket
 import sys
 import tempfile
-from collections import deque
 from datetime import datetime
 
 CONFIG_PATH = os.path.expanduser(sys.argv[1])
@@ -309,6 +309,29 @@ def make_result(kind, target, level, code, detail, heal_class="none", meta=None)
     return item
 
 
+def plist_is_periodic(path):
+    """Return True if a LaunchAgent plist defines StartInterval or StartCalendarInterval."""
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        if not data:
+            return False
+        if not data.startswith(b"bplist"):
+            data = re.sub(rb"<!--.*?-->", b"", data, flags=re.S)
+        job = plistlib.loads(data)
+        if not isinstance(job, dict):
+            return False
+        si = job.get("StartInterval")
+        sci = job.get("StartCalendarInterval")
+        has_si = isinstance(si, int) and not isinstance(si, bool) and si > 0
+        has_sci = (isinstance(sci, dict) and bool(sci)) or (isinstance(sci, list) and bool(sci))
+        return has_si or has_sci
+    except Exception:
+        return False
+
+
 def check_launchagents(cfg, uid, os_name):
     items = cfg.get("launchagents") or []
     if not items:
@@ -326,9 +349,12 @@ def check_launchagents(cfg, uid, os_name):
         label = entry["label"]
         domain = entry.get("domain") or f"gui/{uid}"
         plist = expand(entry.get("plist") or f"~/Library/LaunchAgents/{label}.plist")
-        require_running = entry.get("require_running", True)
-        if not isinstance(require_running, bool):
-            die(f"require_running for {label} must be a boolean")
+        if "require_running" in entry:
+            require_running = entry["require_running"]
+            if not isinstance(require_running, bool):
+                die(f"require_running for {label} must be a boolean")
+        else:
+            require_running = not plist_is_periodic(plist)
 
         print_out, print_rc = run_cmd([LAUNCHCTL, "print", f"{domain}/{label}"])
         effective_domain = domain
@@ -420,9 +446,14 @@ def check_launchagents(cfg, uid, os_name):
     return results, states
 
 
-def read_tail(path, count):
-    with open(path, encoding="utf-8", errors="replace") as f:
-        return list(deque(f, maxlen=count))
+def read_tail_from_offset(path, count, offset=0):
+    """Read last `count` lines starting at byte `offset` (binary seek for exact byte positions)."""
+    with open(path, "rb") as f:
+        if offset > 0:
+            f.seek(offset)
+        data = f.read()
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    return lines[-count:] if len(lines) > count else lines
 
 
 def find_terminal_spec(cfg, term_name):
@@ -432,8 +463,11 @@ def find_terminal_spec(cfg, term_name):
     return None
 
 
-def check_logs(cfg, uid, current_epoch):
+def check_logs(cfg, uid, current_epoch, log_cursors=None):
     items = cfg.get("logs") or []
+    cursors = log_cursors if isinstance(log_cursors, dict) else {}
+    cursors_dirty = False
+    log_stats = {}
     results = []
     for entry in items:
         if not isinstance(entry, dict) or not entry.get("path"):
@@ -459,7 +493,22 @@ def check_logs(cfg, uid, current_epoch):
         had_fault = False
         try:
             st = os.stat(path)
-            lines = read_tail(path, tail_lines)
+            cursor = cursors.get(name) if isinstance(cursors.get(name), dict) else None
+            offset = 0
+            if cursor is not None:
+                c_path = cursor.get("path")
+                c_off = cursor.get("offset")
+                c_ino = cursor.get("inode")
+                same_path = (not c_path) or c_path == path
+                same_ino = (c_ino is None) or (st.st_ino == c_ino)
+                if isinstance(c_off, int) and not isinstance(c_off, bool) and c_off >= 0 and same_path and same_ino and st.st_size >= c_off:
+                    offset = c_off
+                else:
+                    # Log rotated, truncated, or replaced: reset saved offset cleanly to 0.
+                    cursors[name] = {"path": path, "offset": 0, "inode": st.st_ino, "recovered_at": cursor.get("recovered_at") or ""}
+                    cursors_dirty = True
+            log_stats[name] = {"path": path, "size": st.st_size, "inode": st.st_ino}
+            lines = [] if (offset > 0 and st.st_size == offset) else read_tail_from_offset(path, tail_lines, offset)
         except OSError:
             results.append(make_result("log", name, "P1", "log_unreadable", f"{name}: log file unreadable", "escalate"))
             continue
@@ -501,6 +550,10 @@ def check_logs(cfg, uid, current_epoch):
                         "command": (term_spec.get("command") if term_spec else "") or "",
                         "launchagent": launchagent,
                         "domain": domain,
+                        "log_name": name,
+                        "log_path": path,
+                        "log_size": st.st_size,
+                        "log_inode": st.st_ino,
                     }
                 else:
                     heal_class = "escalate"
@@ -530,8 +583,9 @@ def check_logs(cfg, uid, current_epoch):
                 )
 
         if not had_fault:
-            results.append(make_result("log", name, "ok", "ok", f"{name}: fresh and no fatal pattern in last {tail_lines} lines"))
-    return results
+            scope = "since recovery" if offset > 0 else f"in last {tail_lines} lines"
+            results.append(make_result("log", name, "ok", "ok", f"{name}: fresh and no fatal pattern {scope}"))
+    return results, cursors_dirty, log_stats
 
 
 def check_terminals(cfg, uid):
@@ -1057,14 +1111,15 @@ def check_ai_quota(cfg, current_epoch):
     return results
 
 
-def run_checks(cfg):
+def run_checks(cfg, log_cursors=None):
     os_name = get_os()
     uid = get_uid()
     ts = now_epoch()
     checks = []
     la_results, la_states = check_launchagents(cfg, uid, os_name)
     checks.extend(la_results)
-    checks.extend(check_logs(cfg, uid, ts))
+    log_results, cursors_dirty, log_stats = check_logs(cfg, uid, ts, log_cursors=log_cursors)
+    checks.extend(log_results)
     term_results, term_rows = check_terminals(cfg, uid)
     checks.extend(term_results)
     if term_rows is None and any(isinstance(e, dict) and e.get("sender_terminal") for e in (cfg.get("logs") or [])):
@@ -1072,7 +1127,7 @@ def run_checks(cfg):
     checks.extend(check_keychain(cfg, os_name))
     checks.extend(check_soul_files(cfg))
     checks.extend(check_ai_quota(cfg, ts))
-    return checks, term_rows, la_states
+    return checks, term_rows, la_states, cursors_dirty, log_stats
 
 
 def apply_heal_policy(faults, heal_attempts, term_rows, la_states):
@@ -1101,7 +1156,7 @@ def record_heal_attempt(heal_attempts, fp, entry):
     ha.record_heal_attempt(heal_attempts, fp, entry, attempted_at=now_iso())
 
 
-def attempt_auto_heal(faults, term_rows, la_states, heal_attempts):
+def attempt_auto_heal(faults, term_rows, la_states, heal_attempts, log_cursors=None):
     """At most one attempt per fault fingerprint across runs; never touches credentials or auth faults."""
     heals = []
     bootstrapped = set()
@@ -1226,6 +1281,13 @@ def attempt_auto_heal(faults, term_rows, la_states, heal_attempts):
                 "status": "healed" if ok and parts else ("deferred" if not parts else "failed"),
                 "detail": "; ".join(parts) or "nothing to recreate",
             }
+            if entry["status"] == "healed" and log_cursors is not None and meta.get("log_name") and meta.get("log_path"):
+                log_cursors[meta["log_name"]] = {
+                    "path": meta["log_path"],
+                    "offset": int(meta.get("log_size") or 0),
+                    "inode": meta.get("log_inode"),
+                    "recovered_at": now_iso(),
+                }
             heals.append(entry)
             record_heal_attempt(heal_attempts, fp, entry)
             state_changed = True
@@ -1303,10 +1365,40 @@ def process_alerts(cfg, faults, state):
     )
 
 
+def record_recovered_log_cursors(prev_active, checks, log_stats, log_cursors):
+    """Record byte offset and recovered_at when a previously active log fault returns to ok."""
+    if not isinstance(prev_active, dict) or not prev_active:
+        return False
+    prev_log_targets = {
+        entry.get("target")
+        for entry in prev_active.values()
+        if isinstance(entry, dict) and entry.get("kind") == "log" and entry.get("target")
+    }
+    if not prev_log_targets:
+        return False
+    changed = False
+    ts = now_iso()
+    for c in checks:
+        if c["kind"] == "log" and c["level"] == "ok" and c["target"] in prev_log_targets:
+            stat = log_stats.get(c["target"])
+            if stat:
+                log_cursors[c["target"]] = {
+                    "path": stat["path"],
+                    "offset": stat["size"],
+                    "inode": stat["inode"],
+                    "recovered_at": ts,
+                }
+                changed = True
+    return changed
+
+
 def main():
     cfg = load_config()
     state = load_state()
     heal_attempts = state.setdefault("heal_attempts", {})
+    log_cursors = state.get("log_cursors")
+    if not isinstance(log_cursors, dict):
+        log_cursors = {}
 
     if AUTO_HEAL and ai_quota_enabled(cfg):
         try:
@@ -1314,26 +1406,35 @@ def main():
         except OSError as exc:
             print(f"support-bot-health: cannot prune runtime pauses: {exc.strerror}", file=sys.stderr)
 
-    checks, term_rows, la_states = run_checks(cfg)
+    checks, term_rows, la_states, cursors_dirty, log_stats = run_checks(cfg, log_cursors=log_cursors)
     faults = [c for c in checks if c["level"] in ("P0", "P1")]
     apply_heal_policy(faults, heal_attempts, term_rows, la_states)
 
     pre_heal_fps = {f["fingerprint"] for f in faults}
     state_dirty = False
+    if (AUTO_HEAL or DO_ALERT) and cursors_dirty:
+        state_dirty = True
     if (AUTO_HEAL or DO_ALERT) and ha.prune_cleared_attempts(heal_attempts, pre_heal_fps):
         state_dirty = True
 
     heals = []
     if AUTO_HEAL and faults:
-        heals, attempted = attempt_auto_heal(faults, term_rows, la_states, heal_attempts)
+        heals, attempted = attempt_auto_heal(faults, term_rows, la_states, heal_attempts, log_cursors=log_cursors)
         if attempted:
             state_dirty = True
         did_mutate = any(h["action"] != "escalate" for h in heals)
         if did_mutate:
-            checks, re_term_rows, re_la_states = run_checks(cfg)
+            checks, re_term_rows, re_la_states, re_cursors_dirty, log_stats = run_checks(cfg, log_cursors=log_cursors)
+            if re_cursors_dirty:
+                state_dirty = True
             faults = [c for c in checks if c["level"] in ("P0", "P1")]
             apply_heal_policy(faults, heal_attempts, re_term_rows, re_la_states)
             confirm_heals(heals, faults)
+
+    if (AUTO_HEAL or DO_ALERT) and record_recovered_log_cursors(state.get("active"), checks, log_stats, log_cursors):
+        state_dirty = True
+    if log_cursors and (AUTO_HEAL or DO_ALERT or "log_cursors" in state):
+        state["log_cursors"] = log_cursors
 
     alerts_sent = 0
     recoveries_sent = 0

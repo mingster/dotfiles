@@ -19,7 +19,9 @@
 # orca_daemon_mismatch), a dead GitHub runner, an unreachable database, a reading that is missing, or a LaunchAgent in
 # a crash loop. P2 high load, low free RAM, dead worktrees, orphan headless browsers, stale or corrupt host-telemetry.json
 # (>15 min), a LaunchAgent that is not running whose last exit is not zero, a plist program that is not on disk, a plist
-# with no Label, or a leftover disabled or bak file.
+# with no Label, or a leftover disabled or bak file. Medium tier also reports dirty, detached, or behind-main checkouts
+# and stale .git/index.lock or state lock files (>30m old) as P2 without running destructive git commands. claude_auth
+# flags unread secondary managed Claude accounts as P2.
 #
 # --auto-heal runs script/fleet-health-heal.sh once on each host with a recoverable finding: a Claude account of another
 # organization, at 99 percent or with no reading, a Node that is missing or not the pinned one, dead worktrees, LOW_DISK,
@@ -324,6 +326,188 @@ probe_worktrees() { # <dotfiles> <repo>...
       *) echo "worktrees unreadable" ;;
     esac
   done
+}
+
+# Read only check for dirty, detached, or behind-main checkouts and stale .git/index.lock or state lock files (>30m).
+# Never runs git fetch, reset, clean, or stash, and never unlinks any lock file.
+probe_repo_hygiene() { # <dotfiles> <repo>...
+  bounded 30 python3 - "${FLEET_HEALTH_NOW:-}" "$@" <<'PY' 2>/dev/null
+import fcntl, os, subprocess, sys, time
+
+STALE_LOCK_S = 1800
+now_raw = sys.argv[1]
+try:
+    now_ts = float(now_raw) if now_raw else time.time()
+except ValueError:
+    now_ts = time.time()
+
+home = os.environ.get("HOME") or os.path.expanduser("~")
+dotfiles = sys.argv[2] if len(sys.argv) > 2 else ""
+raw_repos = list(sys.argv[3:])
+if dotfiles:
+    raw_repos.append(dotfiles)
+
+def emit_issue(msg):
+    clean_msg = " ".join(str(msg).split())
+    print(f"repo_hygiene_issue {clean_msg}")
+
+def run_git(repo_dir, args):
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", repo_dir, *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            timeout=10,
+        )
+        return proc.stdout, proc.returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return "", 127
+
+def resolve_git_dir(repo_dir):
+    dotgit = os.path.join(repo_dir, ".git")
+    if os.path.isdir(dotgit):
+        return dotgit
+    if os.path.isfile(dotgit):
+        try:
+            with open(dotgit, encoding="utf-8", errors="replace") as f:
+                first = f.readline().strip()
+            if first.startswith("gitdir:"):
+                target = first[7:].strip()
+                return target if os.path.isabs(target) else os.path.normpath(os.path.join(repo_dir, target))
+        except OSError:
+            return None
+    return None
+
+def is_flock_held(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+def is_persistent_sidecar(lock_path):
+    name = os.path.basename(lock_path)
+    parent = os.path.dirname(lock_path)
+    if not name.endswith(".lock"):
+        return False
+    try:
+        if os.lstat(lock_path).st_size != 0:
+            return False
+    except OSError:
+        return False
+    stem = name[:-5]
+    if stem.startswith(".") and os.path.exists(os.path.join(parent, stem[1:])):
+        return True
+    if stem.endswith(".json") and os.path.exists(os.path.join(parent, stem)):
+        return True
+    return False
+
+def lock_age_min(path):
+    try:
+        return (now_ts - os.lstat(path).st_mtime) / 60.0
+    except OSError:
+        return None
+
+def check_state_lock(path, label):
+    age_m = lock_age_min(path)
+    if age_m is None or age_m * 60.0 <= STALE_LOCK_S:
+        return
+    if os.path.isdir(path) and not os.path.islink(path):
+        emit_issue(f"stale state lock {label} ({int(age_m)}m old)")
+        return
+    if os.path.islink(path) or not os.path.isfile(path):
+        return
+    if is_flock_held(path):
+        emit_issue(f"stale state lock {label} (held {int(age_m)}m)")
+    elif not is_persistent_sidecar(path):
+        emit_issue(f"stale state lock {label} ({int(age_m)}m old)")
+
+seen = set()
+repos_checked = 0
+for raw in raw_repos:
+    if not raw:
+        continue
+    repo_dir = raw.replace("~/", home + "/", 1) if raw.startswith("~/") else raw
+    real = os.path.realpath(repo_dir)
+    if real in seen:
+        continue
+    seen.add(real)
+    git_dir = resolve_git_dir(repo_dir)
+    if not git_dir:
+        continue
+    repos_checked += 1
+    name = os.path.basename(repo_dir.rstrip("/")) or repo_dir
+    idx_lock = os.path.join(git_dir, "index.lock")
+    if os.path.lexists(idx_lock):
+        age_m = lock_age_min(idx_lock)
+        if age_m is not None and age_m * 60.0 > STALE_LOCK_S:
+            emit_issue(f"{name}: stale .git/index.lock ({int(age_m)}m old)")
+    inside, rc = run_git(repo_dir, ["rev-parse", "--is-inside-work-tree"])
+    if rc != 0 or inside.strip() != "true":
+        continue
+    status_out, status_rc = run_git(repo_dir, ["status", "--porcelain"])
+    if status_rc == 0 and status_out.strip():
+        count = len([ln for ln in status_out.splitlines() if ln.strip()])
+        emit_issue(f"{name}: dirty ({count} changed)")
+    branch_out, branch_rc = run_git(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"])
+    if branch_rc == 0:
+        branch = branch_out.strip()
+        if branch == "HEAD":
+            emit_issue(f"{name}: detached HEAD")
+        elif branch == "main":
+            _, ref_rc = run_git(repo_dir, ["rev-parse", "--verify", "--quiet", "origin/main"])
+            if ref_rc == 0:
+                behind_out, behind_rc = run_git(repo_dir, ["rev-list", "--count", "HEAD..origin/main"])
+                if behind_rc == 0 and behind_out.strip().isdigit() and int(behind_out.strip()) > 0:
+                    emit_issue(f"{name}: behind origin/main by {int(behind_out.strip())}")
+
+xdg_state = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
+lock_dirs = [
+    os.path.join(xdg_state, "agent-team"),
+    os.path.join(home, ".claude", "state"),
+    os.path.join(home, ".orca"),
+]
+seen_locks = set()
+for base in lock_dirs:
+    if not os.path.isdir(base):
+        continue
+    try:
+        entries = sorted(os.listdir(base))
+    except OSError:
+        continue
+    for entry in entries:
+        full = os.path.join(base, entry)
+        if entry.endswith(".lock"):
+            if full not in seen_locks:
+                seen_locks.add(full)
+                check_state_lock(full, os.path.join(os.path.basename(base), entry))
+        elif base.endswith(os.path.join(".claude", "state")) and os.path.isdir(full) and not os.path.islink(full):
+            try:
+                subentries = sorted(os.listdir(full))
+            except OSError:
+                continue
+            for sub in subentries:
+                if sub.endswith(".lock"):
+                    subfull = os.path.join(full, sub)
+                    if subfull not in seen_locks:
+                        seen_locks.add(subfull)
+                        check_state_lock(subfull, os.path.join(entry, sub))
+
+print(f"repo_hygiene_checked {repos_checked}")
+print("repo_hygiene_read 1")
+PY
 }
 
 # A browser whose starter is gone: a headless or Playwright main process whose parent is PID 1 or the user's systemd.
@@ -717,6 +901,7 @@ probe_main() { # [--tier fast|medium|deep] <db targets> <repo>...
       { work=$($part 2>/dev/null); [ -z "$work" ] || printf '%s\n' "$work"; } &
     done
     { work=$(probe_worktrees "$dotfiles" "$@"); [ -z "$work" ] || printf '%s\n' "$work"; echo "worktrees_read 1"; } &
+    { work=$(probe_repo_hygiene "$dotfiles" "$@"); [ -z "$work" ] || printf '%s\n' "$work"; } &
     { work=$(probe_host_check "$dotfiles" "$db"); [ -z "$work" ] || printf '%s\n' "$work"; } &
   else
     for part in "probe_resources $os" probe_wrap_up probe_browsers probe_runners probe_versions probe_node_pin \
@@ -944,6 +1129,13 @@ def read_usage_gate(host):
     raw_reason = str(row.get("reason") or "")
     reason = clean(EMAIL_RE.sub("[redacted]", raw_reason))[:80] if raw_reason else ""
     paused = bool(row.get("paused")) or (verdict == "blocked" and "paused" in raw_reason.lower())
+    raw_unread = row.get("unread")
+    unread = []
+    if isinstance(raw_unread, list):
+        for acct in raw_unread:
+            if isinstance(acct, str) and acct.strip():
+                safe_id = re.sub(r"[^A-Za-z0-9._-]", "", EMAIL_RE.sub("", acct.strip()))[:8]
+                unread.append(safe_id or "account")
     return {
         "verdict": verdict,
         "headroom": num("headroom"),
@@ -953,6 +1145,7 @@ def read_usage_gate(host):
         "reason": reason,
         "source": str(row.get("source") or ""),
         "carried": bool(row.get("carried")),
+        "unread": unread,
     }
 
 
@@ -1049,6 +1242,18 @@ def check_worktrees(got, facts):
     if "unreadable" in counts:
         return "P2", f"{detail}, {counts.count('unreadable')} repos unreadable"
     return ("P2" if dead else "ok"), detail
+
+
+def check_repo_hygiene(got, facts):
+    """Medium-tier read only check for dirty/detached/behind-main repos and stale lock files (>30m)."""
+    if "repo_hygiene_read" not in got:
+        return "P2", "repo hygiene check did not finish"
+    issues = got.get("repo_hygiene_issue", [])
+    checked = int(number(got, "repo_hygiene_checked") or 0)
+    facts["repo_hygiene_issues"] = len(issues)
+    if issues:
+        return "P2", "; ".join(issues)
+    return "ok", f"{checked} repos clean, no stale locks"
 
 
 def check_launchagents(got):
@@ -1241,6 +1446,9 @@ def check_claude_auth(got, host, usage_row, facts):
     rc = got.get("claude_auth_rc", ["?"])[0]
     remote_mac = got.get("os") == ["Darwin"] and not is_local(host)
 
+    unread = list(usage_row.get("unread") or []) if usage_row else []
+    unread_note = (f"{len(unread)} unread secondary account{'s' if len(unread) != 1 else ''} ({', '.join(unread)})"
+                   if unread else "")
     info = {
         "state": state or "unknown",
         "logged_in": state == "in",
@@ -1252,6 +1460,7 @@ def check_claude_auth(got, host, usage_row, facts):
         "headroom": usage_row["headroom"] if usage_row else None,
         "weekly_used": usage_row["weekly_used"] if usage_row else None,
         "paused": usage_row["paused"] if usage_row else False,
+        "unread_accounts": len(unread),
     }
     facts["claude_auth"] = info
 
@@ -1262,25 +1471,34 @@ def check_claude_auth(got, host, usage_row, facts):
         hr, used, ceiling = usage_row["headroom"], usage_row["weekly_used"], usage_row["ceiling"]
         used_txt = (f"{used:g}%/{ceiling:g}% used" if used is not None and ceiling is not None
                     else f"{used:g}% used" if used is not None else "")
+        lvl, note = "ok", ""
         if verdict == "blocked":
             if usage_row["paused"]:
-                return "warn", f"paused ({usage_row['reason'] or 'usage gate blocked'})"
-            extra = f", {used_txt}" if used_txt else ""
-            return "warn", f"usage gate blocked{extra}"
-        if verdict == "unknown":
-            return "warn", "usage gate unknown"
-        if hr is not None and hr < LOW_HEADROOM_PCT:
+                lvl, note = "warn", f"paused ({usage_row['reason'] or 'usage gate blocked'})"
+            else:
+                extra = f", {used_txt}" if used_txt else ""
+                lvl, note = "warn", f"usage gate blocked{extra}"
+        elif verdict == "unknown":
+            lvl, note = "warn", "usage gate unknown"
+        elif hr is not None and hr < LOW_HEADROOM_PCT:
             extra = f" ({used_txt})" if used_txt else ""
-            return "warn", f"low headroom {hr:g}%{extra}"
-        bits = []
-        if hr is not None:
-            bits.append(f"headroom {hr:g}%")
-        if used_txt:
-            bits.append(used_txt)
-        return "ok", (", ".join(bits) if bits else "usage gate allowed")
+            lvl, note = "warn", f"low headroom {hr:g}%{extra}"
+        else:
+            bits = []
+            if hr is not None:
+                bits.append(f"headroom {hr:g}%")
+            if used_txt:
+                bits.append(used_txt)
+            lvl, note = "ok", (", ".join(bits) if bits else "usage gate allowed")
+        if unread_note:
+            lvl = "warn"
+            note = f"{note}, {unread_note}"
+        return lvl, note
 
     if t_status == "stale":
         if state == "in":
+            if unread_note:
+                return "P2", f"warn: last host-telemetry reports logged_in (telemetry_stale), {unread_note}"
             return "ok", "last host-telemetry reports logged_in (telemetry_stale)"
         return "P2", f"telemetry_stale: last host-telemetry reported claude {state}"
     if t_status == "corrupt":
@@ -1584,6 +1802,7 @@ def check_all(host):
         rows.append(("toolchain", *check_toolchain(got, facts)))
         rows += check_host(got)
         rows.append(("worktrees", *check_worktrees(got, facts)))
+        rows.append(("repo_hygiene", *check_repo_hygiene(got, facts)))
     else:
         rows.append(("ssh", "ok", "reachable"))
         rows += check_resources(got, facts)
