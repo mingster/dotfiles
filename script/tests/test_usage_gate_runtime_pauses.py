@@ -25,12 +25,16 @@ class RuntimePausesTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.pauses_path = os.path.join(self.tmp.name, "usage-gate-runtime-pauses.json")
+        self.fleet_pauses_path = os.path.join(self.tmp.name, "usage-gate-pauses.json")
         self.config_path = os.path.join(self.tmp.name, "usage-gate.config.json")
         with open(CONFIG_PATH, encoding="utf-8") as f:
             self.base_cfg = json.load(f)
         self._write_config(self.base_cfg)
         with open(CONFIG_PATH, "rb") as f:
             self.orig_config_bytes = f.read()
+        env_patch = mock.patch.dict(os.environ, {"USAGE_GATE_FLEET_PAUSES": self.fleet_pauses_path})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
 
     def _write_config(self, cfg):
         with open(self.config_path, "w", encoding="utf-8") as f:
@@ -210,6 +214,131 @@ class RuntimePausesTest(unittest.TestCase):
     def test_tracked_config_is_never_modified(self):
         with open(CONFIG_PATH, "rb") as f:
             self.assertEqual(f.read(), self.orig_config_bytes)
+
+    def test_fleet_pause_file_blocks_local_and_remote_claude_and_agy(self):
+        future = (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat(timespec="seconds")
+        with open(self.fleet_pauses_path, "w", encoding="utf-8") as f:
+            json.dump({"schema": 1, "pauses": [
+                {"provider": "claude", "until": future, "reason": "operator quota conservation"},
+            ]}, f)
+        now = datetime.now(timezone.utc).timestamp()
+        with mock.patch.dict(os.environ, {
+                "USAGE_GATE_RUNTIME_PAUSES": self.pauses_path,
+                "USAGE_GATE_FLEET_PAUSES": self.fleet_pauses_path,
+                "USAGE_GATE_SSH": "",
+            }), \
+                mock.patch.object(ug, "CONFIG", self.config_path), \
+                mock.patch.object(ug, "this_host", return_value="coord"), \
+                mock.patch.object(ug, "remote_claude_result", side_effect=AssertionError("must not bypass to remote")), \
+                mock.patch.object(ug, "orca_claude_accounts", side_effect=AssertionError("must not bypass via multi-account")):
+            res_local = ug.run("claude", None, None, now=now)
+            res_remote = ug.run("claude", None, None, now=now, host="remote-host")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = ug.main(["check", "--provider", "claude", "--host", "remote-host"])
+        self.assertEqual((res_local["verdict"], res_local["fleet_pause"]), ("blocked", True))
+        self.assertEqual((res_remote["verdict"], res_remote["fleet_pause"]), ("blocked", True))
+        self.assertEqual(res_remote["source"], self.fleet_pauses_path)
+        self.assertEqual(rc, 3)
+
+    def test_runtime_fleet_scope_blocks_remote_claude_and_multi_account_even_with_longer_local_pause(self):
+        short_fleet = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(timespec="seconds")
+        long_local = (datetime.now(timezone.utc) + timedelta(hours=10)).isoformat(timespec="seconds")
+        self._write_runtime({
+            "schema": 1,
+            "pauses": [
+                {"provider": "claude", "until": short_fleet, "scope": "fleet", "reason": "fleet pause"},
+                {"provider": "claude", "until": long_local, "reason": "local auto-pause"},
+            ],
+        })
+        now = datetime.now(timezone.utc).timestamp()
+        accts = {
+            "active": {"pct": 99.0, "resets_at": now + 5 * 86400, "observed_at": now},
+            "active_id": "acct-a",
+            "others": [{"id": "acct-b", "pct": 10.0, "resets_at": now + 86400, "observed_at": now}],
+            "unread": [],
+            "out": {"acct-a"},
+        }
+        with mock.patch.dict(os.environ, {
+                "USAGE_GATE_RUNTIME_PAUSES": self.pauses_path,
+                "USAGE_GATE_FLEET_PAUSES": self.fleet_pauses_path,
+                "USAGE_GATE_SSH": "",
+            }), \
+                mock.patch.object(ug, "CONFIG", self.config_path), \
+                mock.patch.object(ug, "this_host", return_value="coord"), \
+                mock.patch.object(ug, "orca_claude_accounts", return_value=accts), \
+                mock.patch.object(ug, "remote_claude_result", side_effect=AssertionError("must not bypass to remote")):
+            res_local = ug.run("claude", None, None, now=now)
+            res_remote = ug.run("claude", None, None, now=now, host="remote-host")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = ug.main(["check", "--provider", "claude", "--host", "remote-host"])
+        self.assertEqual((res_local["verdict"], res_local["fleet_pause"], res_local["scope"]), ("blocked", True, "fleet"))
+        self.assertEqual((res_remote["verdict"], res_remote["fleet_pause"], res_remote["scope"]), ("blocked", True, "fleet"))
+        self.assertEqual(rc, 3)
+
+    def test_host_local_runtime_pause_does_not_block_remote_claude(self):
+        future = (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat(timespec="seconds")
+        self._write_runtime({
+            "schema": 1,
+            "pauses": [
+                {"provider": "claude", "until": future, "reason": "local only"},
+            ],
+        })
+        now = datetime.now(timezone.utc).timestamp()
+        fake_remote = {"provider": "claude", "host": "remote-host", "verdict": "allowed", "headroom": 50.0}
+        with mock.patch.dict(os.environ, {
+                "USAGE_GATE_RUNTIME_PAUSES": self.pauses_path,
+                "USAGE_GATE_FLEET_PAUSES": self.fleet_pauses_path,
+            }), \
+                mock.patch.object(ug, "CONFIG", self.config_path), \
+                mock.patch.object(ug, "this_host", return_value="coord"), \
+                mock.patch.object(ug, "remote_claude_result", return_value=fake_remote) as rem:
+            res_remote = ug.run("claude", None, None, now=now, host="remote-host")
+        rem.assert_called_once()
+        self.assertEqual(res_remote["verdict"], "allowed")
+
+    def test_corrupt_fleet_pause_json_fails_closed_for_local_and_remote(self):
+        for body in ("{not valid json", "42", json.dumps({"pauses": "not-a-list"})):
+            with self.subTest(body=body):
+                with open(self.fleet_pauses_path, "w", encoding="utf-8") as f:
+                    f.write(body)
+                with mock.patch.dict(os.environ, {
+                        "USAGE_GATE_RUNTIME_PAUSES": self.pauses_path,
+                        "USAGE_GATE_FLEET_PAUSES": self.fleet_pauses_path,
+                    }), \
+                        mock.patch.object(ug, "CONFIG", self.config_path), \
+                        mock.patch.object(ug, "this_host", return_value="coord"), \
+                        mock.patch.object(ug, "remote_claude_result", side_effect=AssertionError("must fail closed")):
+                    res_local = ug.run("claude", None, None, now=NOW)
+                    res_remote = ug.run("claude", None, None, now=NOW, host="remote-host")
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        rc = ug.main(["check", "--provider", "claude", "--host", "remote-host"])
+                self.assertEqual(res_local["verdict"], "blocked")
+                self.assertTrue(res_local["fleet_pause_error"])
+                self.assertEqual(res_remote["verdict"], "blocked")
+                self.assertTrue(res_remote["fleet_pause_error"])
+                self.assertEqual(res_remote["source"], self.fleet_pauses_path)
+                self.assertEqual(rc, 3)
+
+    def test_agent_state_dir_default_fleet_pause_path(self):
+        future = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(timespec="seconds")
+        state_dir = os.path.join(self.tmp.name, "agent-state")
+        os.makedirs(state_dir, exist_ok=True)
+        path = os.path.join(state_dir, "usage-gate-pauses.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"pauses": [{"provider": "claude", "until": future, "reason": "agent-state pause"}]}, f)
+        env = dict(os.environ)
+        env.pop("USAGE_GATE_FLEET_PAUSES", None)
+        env["AGENT_STATE_DIR"] = state_dir
+        env["USAGE_GATE_RUNTIME_PAUSES"] = self.pauses_path
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(ug, "CONFIG", self.config_path):
+            self.assertEqual(ug.fleet_pauses_path(), path)
+            p = ug.active_pause("claude", None, NOW, include_runtime=False)
+            self.assertIsNotNone(p)
+            self.assertEqual(p["_source"], path)
 
 
 if __name__ == "__main__":

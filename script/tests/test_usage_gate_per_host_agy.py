@@ -126,6 +126,7 @@ class PerHostAgyUsageGateTest(unittest.TestCase):
             "USAGE_GATE_SSH": "",
             "FLEET_PULL_CONFIG": str(self.fleet_pull),
             "USAGE_GATE_RUNTIME_PAUSES": str(runtime_pauses or (self.tmp / "no-runtime-pauses.json")),
+            "USAGE_GATE_FLEET_PAUSES": str(self.tmp / "no-fleet-pauses.json"),
         }
         with mock.patch.dict(os.environ, env), \
                 mock.patch.object(ug, "this_host", return_value="coord"), \
@@ -302,6 +303,57 @@ class PerHostAgyUsageGateTest(unittest.TestCase):
         self.assertEqual(rc_cs, 0)
         self.assertTrue(all(r.get("runtime_pause_error") for r in rows_cs))
 
+    def test_fleet_scope_runtime_pause_blocks_remote_agy_and_remote_claude(self):
+        rt = self.tmp / "runtime-pauses.json"
+        _write_json(self.state / "hosts" / "hostb" / "antigravity-quota.json",
+                    _agy_doc(self.now, self.fut_iso, claude_wk=99, gemini_wk=80))
+        _write_json(self.state / "hosts" / "hostb" / "claude-rate-limits.json",
+                    _claude_limit_doc(self.now, self.fut_ts, 49.0))
+        _write_json(rt, {"pauses": [
+            {"provider": "antigravity/claude", "until": self.now + 7200, "scope": "fleet", "reason": "fleet agy pause"},
+            {"provider": "claude", "until": self.now + 7200, "scope": "fleet", "reason": "fleet claude pause"},
+        ]})
+
+        rc_agy, res_agy = self._cli(["check", "--provider", "antigravity", "--model", "claude-opus-5-5-high", "--host", "hostb"], runtime_pauses=rt)
+        self.assertEqual(rc_agy, 3)
+        self.assertTrue(res_agy.get("paused"))
+        self.assertTrue(res_agy.get("fleet_pause"))
+
+        rc_cl, res_cl = self._cli(["check", "--provider", "claude", "--host", "hostb"], runtime_pauses=rt)
+        self.assertEqual(rc_cl, 3)
+        self.assertTrue(res_cl.get("paused"))
+        self.assertTrue(res_cl.get("fleet_pause"))
+
+        rc_show, rows_show = self._cli(["show", "--provider", "antigravity", "--host", "hostb", "--json"], runtime_pauses=rt)
+        self.assertEqual(rc_show, 0)
+        by_pool = {r["provider"]: r for r in rows_show}
+        self.assertEqual(by_pool["antigravity/claude"]["verdict"], "blocked")
+        self.assertTrue(by_pool["antigravity/claude"].get("fleet_pause"))
+        self.assertEqual(by_pool["antigravity/gemini-pro"]["verdict"], "allowed")
+
+    def test_pick_builder_selects_gemini_over_remote_claude_with_headroom_and_reviewer_picks_claude(self):
+        # Even with remote Claude having 1%-50% headroom (and Gemini healthy even with low daily pace),
+        # fullstack-dev MUST pick Antigravity Gemini first, and reviewer --avoid-family gemini MUST pick Claude.
+        far_reset = _iso(self.now + 6 * 86400)
+        _write_json(self.state / "hosts" / "hostb" / "antigravity-quota.json",
+                    _agy_doc(self.now, far_reset, claude_wk=50, gemini_wk=30))  # 20% headroom / 6d = 3.3 pts/day (<5)
+        for claude_used in (49.0, 98.0):  # 50% headroom and 1% headroom
+            with self.subTest(claude_used=claude_used):
+                _write_json(self.state / "hosts" / "hostb" / "claude-rate-limits.json",
+                            _claude_limit_doc(self.now, self.fut_ts, claude_used))
+                rc_b, res_b = self._cli(["pick", "--role", "fullstack-dev", "--host", "hostb", "--json"])
+                self.assertEqual(rc_b, 0)
+                self.assertEqual((res_b["selected"]["provider"], res_b["selected"]["model"]),
+                                 ("antigravity", "gemini-helium-high"))
+                self.assertNotIn("grok", [c["provider"] for c in res_b["candidates"]])
+
+        _write_json(self.state / "hosts" / "hostb" / "claude-rate-limits.json",
+                    _claude_limit_doc(self.now, self.fut_ts, 49.0))
+        rc_r, res_r = self._cli(["pick", "--role", "reviewer", "--avoid-family", "gemini", "--host", "hostb", "--json"])
+        self.assertEqual(rc_r, 0)
+        self.assertEqual(res_r["selected"]["provider"], "claude")
+        self.assertNotIn("grok", [c["provider"] for c in res_r["candidates"]])
+
     def test_show_invalid_host_returns_unknown_without_local_fallback(self):
         _write_json(self.local_tele, _agy_doc(self.now, self.fut_iso, claude_wk=80, gemini_wk=70))
         rt = self.tmp / "runtime-pauses.json"
@@ -352,6 +404,7 @@ class WorkerPlacementPerHostAgyTest(unittest.TestCase):
             "HOST_TELEMETRY_FILE": str(self.local_tele),
             "USAGE_GATE_BANNER_FILE": str(self.tmp / "no-banner.json"),
             "USAGE_GATE_RUNTIME_PAUSES": str(self.tmp / "no-runtime.json"),
+            "USAGE_GATE_FLEET_PAUSES": str(self.tmp / "no-fleet-pauses.json"),
             "USAGE_GATE_CLI": str(gate_cli or (SCRIPT_DIR / "usage-gate.py")),
             "AGY_UNAVAILABLE_STATE": str(self.agy_unavail),
             "WORKER_PLACEMENT_COUNT_WORKERS": "0",
@@ -573,6 +626,7 @@ class PrReviewRemoteAgyTest(unittest.TestCase):
             "HOST_TELEMETRY_FILE": str(self.local_tele),
             "USAGE_GATE_BANNER_FILE": str(self.tmp / "no-banner.json"),
             "USAGE_GATE_RUNTIME_PAUSES": str(self.tmp / "no-runtime.json"),
+            "USAGE_GATE_FLEET_PAUSES": str(self.tmp / "no-fleet-pauses.json"),
             "USAGE_GATE_PRESETS": str(ROOT_DIR / ".orca" / "presets.json"),
             "USAGE_GATE_PROJECT_PRESETS": "",
             "USAGE_GATE_SSH": "",

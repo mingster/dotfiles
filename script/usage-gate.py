@@ -14,16 +14,22 @@ worker_ceilings in the config caps every role but elon below its ceiling: check,
 automatic start is blocked by the daily cap; manual and coordinator starts never are, they
 get the note "pacing: prefer a lighter model".
 show [--json] includes the exact source and reading age; pick --role ROLE retains
-its existing flags. Owner decision 2026-12-26 (#3055): Grok is demoted from automatic routing across
+its existing flags. Owner decision 2026-12-27 (#3106): builder and work roles (fullstack-dev, fullstack-dev-medium,
+fullstack-dev-strong, fullstack-dev-sensitive, light, fullstack-dev-small, sales-marketing, ux-uat,
+muggle, release-manager, support-csm) walk Antigravity Gemini FIRST (gemini-helium-high for
+standard/bounded/light builds; gemini-4-neon-high for strong/sensitive/sales/ux-uat/muggle), falling
+back to Claude only when Antigravity Gemini is blocked or unavailable, and never Grok. Verifier and
+reviewer roles (reviewer, reviewer_light, qa-sdet, architect-pm, secops-finops) keep Claude/GPT
+cross-family Strong FIRST (direct Claude or Antigravity claude-opus-5-5-high / claude-sonnet-5-5-high
+as last resort for --avoid-family gemini). Fleet-wide untracked pauses in ~/agent-state/usage-gate-pauses.json
+or entries with "scope": "fleet" in ~/.local/state/agent-team/usage-gate-runtime-pauses.json apply across
+all hosts including remote --host queries, while host-local runtime pauses remain scoped to the local host.
+Corrupt fleet or runtime pause JSON fails closed.
+Owner decision 2026-12-26 (#3055): Grok is demoted from automatic routing across
 builders, Light, verifiers and every other role, and paused in usage-gate.config.json until the owner
-re-enables it. Builder roles (fullstack-dev and Light) walk Claude, then Antigravity only when Claude
-is blocked, which reserves Antigravity quota for the coordinator (owner 2026-12-11, #2439). Broad and
---bounded fullstack-dev work is Claude Opus, then Antigravity gemini-helium-high;
-fullstack-dev --sensitive is Claude Opus high, then Antigravity gemini-helium-high (owner 2026-12-13,
-#2509; owner 2026-12-20, #2727). Light takes Haiku, then Antigravity gemini-helium-high, with or without
---bounded. elon walks Antigravity, then Claude; sales-marketing and ux-uat walk only
-Claude Opus high, then Antigravity gemini-4-neon-high, and a preset naming neither exits 4 (owner 2026-12-19, #2672; 2026-12-21, #2794);
-every other role walks Claude, then Antigravity, never Grok in automatic pick chains.
+re-enables it. elon walks Antigravity, then Claude; sales-marketing, ux-uat and muggle walk only
+Antigravity gemini-4-neon-high, then Claude Opus high, and a preset naming neither exits 4 (owner 2026-12-19,
+#2672; 2026-12-21, #2794; 2026-12-27, #3106).
 pick --skip-model MODEL drops a Claude model that has no quota or was refused. Avoid and skip compare Claude
 models with claude_model(), so claude-fable-5-2-high is fable (#2499).
 pick --failed PROVIDER:MODEL (repeatable, #2533) skips that exact pair, which failed or timed out; the rest of its
@@ -111,6 +117,12 @@ SALES_ROLES = (SALES_ROLE, UX_UAT_ROLE, MUGGLE_ROLE)
 SALES_MODELS = (("claude", "opus", "high"), ("antigravity", "gemini-4-neon-high", None))
 STRONG_TIER_ROLE = "fullstack-dev-strong"  # --tier strong walks this preset chain (#1396)
 SENSITIVE_ROLE = "fullstack-dev-sensitive"  # fullstack-dev --sensitive walks this preset chain, never Grok (#2509)
+# Owner 2026-12-27 (#3106): builder/work roles walk Antigravity Gemini first, then Claude.
+GEMINI_NEON_FIRST_ROLES = (STRONG_TIER_ROLE, SENSITIVE_ROLE, *SALES_ROLES)
+GEMINI_HELIUM_FIRST_ROLES = (
+    "fullstack-dev", "fullstack-dev-medium", "light", "fullstack-dev-small",
+    "release-manager", "support-csm",
+)
 GROK_MODEL = "grok-4.7"
 GROK_MAX_LIVE = 2  # Grok has no usage API: its gate is a live worker count per host (owner 2026-12-13, #2539)
 GROK_BLOCK_FILE = os.environ.get("USAGE_GATE_GROK_FILE", HOME + "/.claude/state/grok-exhausted.json")
@@ -1408,10 +1420,28 @@ def runtime_pauses_path():
     )
 
 
-def load_runtime_pauses():
-    """Return (entries, error_str) from the host-local runtime pause JSON file.
+def fleet_pauses_path():
+    """Optional untracked fleet-wide pause file path (overridable via USAGE_GATE_FLEET_PAUSES)."""
+    env = os.environ.get("USAGE_GATE_FLEET_PAUSES")
+    if env is not None:
+        return env
+    state_dir = os.environ.get("AGENT_STATE_DIR") or (HOME + "/agent-state")
+    return os.path.join(state_dir, "usage-gate-pauses.json")
+
+
+def _is_fleet_pause(pause):
+    """True for pauses that apply across all hosts (committed config, fleet pause file, or scope='fleet')."""
+    if not isinstance(pause, dict):
+        return False
+    if pause.get("_scope") == "fleet":
+        return True
+    scope = pause.get("scope")
+    return isinstance(scope, str) and scope.strip().lower() == "fleet"
+
+
+def _load_pause_file(path, label, default_scope=None):
+    """Return (entries, error_str) from a pause JSON file.
     Missing file -> ([], None). Unreadable or invalid JSON -> ([], reason) so callers fail closed."""
-    path = runtime_pauses_path()
     if not path:
         return [], None
     try:
@@ -1420,16 +1450,38 @@ def load_runtime_pauses():
     except FileNotFoundError:
         return [], None
     except (OSError, ValueError) as exc:
-        return [], f"runtime pause file unreadable or invalid JSON ({type(exc).__name__})"
+        return [], f"{label} unreadable or invalid JSON ({type(exc).__name__})"
     if isinstance(data, dict):
         pauses = data.get("pauses", [])
     elif isinstance(data, list):
         pauses = data
     else:
-        return [], "runtime pause file must be a JSON object or list"
+        return [], f"{label} must be a JSON object or list"
     if not isinstance(pauses, list):
-        return [], "runtime pause file pauses field must be a list"
-    return [{**item, "_source": path} for item in pauses if isinstance(item, dict)], None
+        return [], f"{label} pauses field must be a list"
+    entries = []
+    for item in pauses:
+        if not isinstance(item, dict):
+            continue
+        entry = {**item, "_source": path}
+        if default_scope == "fleet" or _is_fleet_pause(item):
+            entry["_scope"] = "fleet"
+        if default_scope == "fleet":
+            entry["_fleet_file"] = True
+        entries.append(entry)
+    return entries, None
+
+
+def load_runtime_pauses():
+    """Return (entries, error_str) from the host-local runtime pause JSON file.
+    Missing file -> ([], None). Unreadable or invalid JSON -> ([], reason) so callers fail closed."""
+    return _load_pause_file(runtime_pauses_path(), "runtime pause file")
+
+
+def load_fleet_pauses():
+    """Return (entries, error_str) from the untracked fleet-wide pause JSON file.
+    Missing file -> ([], None). Unreadable or invalid JSON -> ([], reason) so callers fail closed."""
+    return _load_pause_file(fleet_pauses_path(), "fleet pause file", default_scope="fleet")
 
 
 def _pause_until_epoch(pause, now=None):
@@ -1492,9 +1544,17 @@ def _pause_matches(pause, provider, model, pool=None):
 
 
 def active_pause(provider, model, now, pool=None, include_runtime=True):
-    """The active pause (merged from config and optional host-local runtime pauses) covering this
-    provider/pool (or its model family when match_family is true), or None.
-    When multiple pauses match, returns the one expiring latest. Corrupt runtime pause JSON fails closed."""
+    """The active pause (merged from config, untracked fleet pauses, and optional host-local runtime
+    pauses) covering this provider/pool (or its model family when match_family is true), or None.
+    Fleet-wide pauses (from ~/agent-state/usage-gate-pauses.json or entries with scope='fleet' in
+    the runtime pause file) apply even when include_runtime=False.
+    When multiple pauses match, returns the one expiring latest. Corrupt fleet or runtime pause JSON
+    fails closed."""
+    fleet_entries, fleet_err = load_fleet_pauses()
+    if fleet_err:
+        return {"provider": provider, "reason": fleet_err,
+                "_source": fleet_pauses_path(), "_corrupt": True,
+                "_scope": "fleet", "_fleet_file": True}
     runtime_entries, runtime_err = load_runtime_pauses()
     if runtime_err:
         return {"provider": provider, "reason": runtime_err,
@@ -1503,8 +1563,11 @@ def active_pause(provider, model, now, pool=None, include_runtime=True):
     all_pauses = []
     if isinstance(cfg_pauses, list):
         all_pauses.extend(p for p in cfg_pauses if isinstance(p, dict))
+    all_pauses.extend(fleet_entries)
     if include_runtime:
         all_pauses.extend(runtime_entries)
+    else:
+        all_pauses.extend(p for p in runtime_entries if _is_fleet_pause(p))
     today = datetime.fromtimestamp(now).date()
     best = None
     best_until = -1.0
@@ -1525,23 +1588,36 @@ def active_pause(provider, model, now, pool=None, include_runtime=True):
 
 def paused_result(provider, pause):
     source = pause.get("_source") or CONFIG
-    is_runtime = bool(pause.get("_source"))
+    is_fleet_file = bool(pause.get("_fleet_file"))
+    is_fleet = _is_fleet_pause(pause)
+    is_runtime = bool(pause.get("_source")) and not is_fleet_file
     if pause.get("_corrupt"):
-        return {"provider": provider, "verdict": "blocked",
-                "reason": pause.get("reason") or "runtime pause file unreadable or invalid JSON",
-                "source": source, "reading_age_min": None, "paused": True,
-                "runtime_pause": True, "runtime_pause_error": True}
+        res = {"provider": provider, "verdict": "blocked",
+               "reason": pause.get("reason") or ("fleet pause file unreadable or invalid JSON"
+                                                 if is_fleet_file else "runtime pause file unreadable or invalid JSON"),
+               "source": source, "reading_age_min": None, "paused": True}
+        if is_fleet_file:
+            res.update(fleet_pause=True, fleet_pause_error=True, scope="fleet")
+        else:
+            res.update(runtime_pause=True, runtime_pause_error=True)
+        return res
     until, label, _is_date_only = _pause_until_epoch(pause)
     if until is None:
-        return {"provider": provider, "verdict": "blocked",
-                "reason": pause.get("reason") or "invalid pause entry",
-                "source": source, "reading_age_min": None, "paused": True,
-                **({"runtime_pause": True} if is_runtime else {})}
+        res = {"provider": provider, "verdict": "blocked",
+               "reason": pause.get("reason") or "invalid pause entry",
+               "source": source, "reading_age_min": None, "paused": True}
+        if is_runtime:
+            res["runtime_pause"] = True
+        if is_fleet:
+            res.update(fleet_pause=True, scope="fleet")
+        return res
     reason = f"paused until {label}" + (f": {pause['reason']}" if pause.get("reason") else "")
     res = {"provider": provider, "verdict": "blocked", "reason": reason, "source": source,
            "reading_age_min": None, "paused": True, "blocked_until": until, "blocked_until_local": local(until)}
     if is_runtime:
         res["runtime_pause"] = True
+    if is_fleet:
+        res.update(fleet_pause=True, scope="fleet")
     return res
 
 
@@ -1812,16 +1888,21 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
     remote_agy_status = None
     remote_agy_host = remote_host(host) if provider == "antigravity" and host else None
     if pause:
-        # Never let a host-local runtime pause block a multi-account Claude setup when another account has headroom.
-        if provider == "claude" and pause.get("_source") and not pause.get("_corrupt"):
+        remote_claude_host = remote_host(host) if provider == "claude" and host else None
+        is_host_local = bool(pause.get("_source")) and not pause.get("_corrupt") and not _is_fleet_pause(pause)
+        # Never let a host-local runtime pause block a remote Claude query (fleet/config pauses still do).
+        if is_host_local and remote_claude_host:
+            pause = active_pause(provider, model, now, include_runtime=False)
+        # Nor let a host-local runtime pause block a multi-account Claude setup when another account has headroom.
+        elif is_host_local and provider == "claude":
             accts = orca_claude_accounts()
             if accts and accts["others"]:
                 active_key = accts["active_id"] or "system"
                 all_entries = [(active_key, accts["active"]), *((o["id"], o) for o in accts["others"])]
                 if any(k not in accts["out"] and r["pct"] < ceiling for k, r in all_entries):
-                    pause = None
+                    pause = active_pause(provider, model, now, include_runtime=False)
         # Nor let a coordinator host-local runtime pause block a remote Antigravity host with its own fresh quota file.
-        elif (provider == "antigravity" and remote_agy_host and pause.get("_source") and not pause.get("_corrupt")
+        elif (is_host_local and provider == "antigravity" and remote_agy_host
               and READERS[provider] is antigravity_reading):
             remote_agy_status = _per_host_agy_status(remote_agy_host, now)
             if remote_agy_status[0] in ("invalid_host", "signed_out", "ok"):
@@ -2057,10 +2138,10 @@ def grok_hosts():
 VERIFIER_ROLES = ("reviewer", "qa-sdet")
 REVIEWER_STRONG_ROLE = "reviewer_strong"
 REVIEWER_LIGHT_ROLE = "reviewer_light"
-# Built-in chain for docs-only, tier 0, and non-protected size:S PRs (#2750; Grok omitted #3055), avoiding preset drift.
+# Built-in chain for docs-only, tier 0, and non-protected size:S PRs (#2750; Grok omitted #3055; Claude first #3106).
 REVIEWER_LIGHT_CHAIN = (
-    {"provider": "antigravity", "model": "gemini-helium-high"},
     {"provider": "claude", "model": "haiku"},
+    {"provider": "antigravity", "model": "gemini-helium-high"},
 )
 
 
@@ -2229,6 +2310,10 @@ def role_chain(role):
     roles = presets.get("roles", {})
     if role == "reviewer" and "reviewer" not in roles:
         role = "qa-sdet"
+    if role == "light" and role not in roles and "fullstack-dev-small" in roles:
+        role = "fullstack-dev-small"
+    if role == "fullstack-dev-medium" and role not in roles and "fullstack-dev" in roles:
+        role = "fullstack-dev"
     if role == REVIEWER_LIGHT_ROLE and role not in roles:
         return list(REVIEWER_LIGHT_CHAIN), False
     entry = roles.get(role, {})
@@ -2267,18 +2352,39 @@ def is_builder_role(role):
     return isinstance(entry, dict) and entry.get("tier") == "light"
 
 
+def gemini_first_model(role, sensitive=False):
+    """Target Antigravity Gemini model for Gemini-first builder/work roles, or None for other roles."""
+    if role in GEMINI_NEON_FIRST_ROLES or (sensitive and role == "fullstack-dev"):
+        return "gemini-4-neon-high"
+    if role in GEMINI_HELIUM_FIRST_ROLES or is_builder_role(role):
+        return "gemini-helium-high"
+    return None
+
+
 def grok_entry(chain):
     """The chain's grok-4.7 entry, or the one the gate always offers."""
     found = [entry for entry in chain if entry.get("provider") == "grok" and entry.get("model") == GROK_MODEL]
     return found[0] if found else {"provider": "grok", "model": GROK_MODEL}
 
 
-def order_builder_chain(chain, sensitive=False, bounded=False, grok_last=False):
-    """Claude, then Antigravity (owner 2026-12-11, #2439; owner 2026-12-26, #3055: Grok omitted from
-    automatic builder routing, including --bounded and broad fullstack-dev work)."""
+def order_builder_chain(chain, sensitive=False, bounded=False, grok_last=False, gemini_model=None,
+                        promote_helium=False):
+    """Antigravity Gemini first, then Claude (owner 2026-12-27, #3106; owner 2026-12-26, #3055:
+    Grok omitted from automatic builder routing). Antigravity's Claude pool stays strictly last
+    when present. When promote_helium is True and gemini_model is gemini-4-neon-high (strong/sensitive
+    presets that still list gemini-helium-high), that entry is promoted to gemini-4-neon-high.
+    SALES_ROLES leave promote_helium False so downgraded presets are still rejected with exit 4."""
+    target_gemini = gemini_model or ("gemini-4-neon-high" if sensitive else None)
+    agy_gemini = []
+    for entry in chain:
+        if entry.get("provider") == "antigravity" and not is_agy_claude(entry):
+            if promote_helium and target_gemini == "gemini-4-neon-high" and entry.get("model") == "gemini-helium-high":
+                agy_gemini.append({**entry, "model": "gemini-4-neon-high"})
+            else:
+                agy_gemini.append(entry)
     claude = [entry for entry in chain if entry.get("provider") == "claude"]
-    antigravity = [entry for entry in chain if entry.get("provider") == "antigravity"]
-    return [*claude, *antigravity]
+    agy_claude = [entry for entry in chain if is_agy_claude(entry)]
+    return [*agy_gemini, *claude, *agy_claude]
 
 
 _CLAUDE_MODELS = ("fable", "opus", "sonnet", "haiku")
@@ -2432,8 +2538,11 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     sensitive = sensitive or role in (STRONG_TIER_ROLE, SENSITIVE_ROLE)
     bounded = bounded and builder and not sensitive
     no_ui = no_ui and role in VERIFIER_ROLES and not builder
-    if builder:
-        chain = order_builder_chain(chain, sensitive=sensitive, bounded=bounded, grok_last=False)
+    gemini_first = gemini_first_model(role, sensitive=sensitive)
+    if builder or gemini_first is not None:
+        promote_helium = role in (STRONG_TIER_ROLE, SENSITIVE_ROLE) or (sensitive and role == "fullstack-dev")
+        chain = order_builder_chain(chain, sensitive=sensitive, bounded=bounded, grok_last=False,
+                                    gemini_model=gemini_first, promote_helium=promote_helium)
     if role == REVIEWER_STRONG_ROLE and avoid == "gemini":
         # Append Strong Antigravity Claude after direct Claude so it is used only as last resort
         # when direct Claude CLI is unavailable (#2750, #2790, #3055).
@@ -2506,14 +2615,9 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         allowed = [pair for pair in allowed if not pair[1]["low_headroom"]]
     if verifiers is not None:
         allowed.sort(key=lambda pair: (is_agy_claude(pair[1]), verifiers.index(family(pair[1])), pair[0]))
-    elif builder:
-        # Non-Claude Antigravity, direct Claude, and Grok always rank ahead of Antigravity's Claude pool;
-        # pace ranks builder picks after that: an Antigravity pool under the minimum pace goes last among the allowed.
-        allowed.sort(key=lambda pair: (is_agy_claude(pair[1]),
-                                       pair[1]["provider"] == "antigravity"
-                                       and pair[1]["headroom_per_day"] is not None
-                                       and pair[1]["headroom_per_day"] < ANTIGRAVITY_MIN_PACE, pair[0]))
     else:
+        # Owner 2026-12-27 (#3106): healthy Antigravity Gemini stays ahead of Claude for builder/work roles
+        # regardless of pacing; Antigravity's Claude pool stays strictly last.
         allowed.sort(key=lambda pair: (is_agy_claude(pair[1]), pair[0]))
     if allowed:
         chosen = allowed[0][1]
@@ -2680,7 +2784,7 @@ def main(argv=None):
                                 "reading_age_min": round((now - signed_out_at) / 60, 1), "signed_out": True})
                     continue
                 pause = active_pause(f"{name}/{pool}", None, now)
-                if pause and has_remote_agy and pause.get("_source") and not pause.get("_corrupt"):
+                if pause and has_remote_agy and pause.get("_source") and not pause.get("_corrupt") and not _is_fleet_pause(pause):
                     pause = active_pause(f"{name}/{pool}", None, now, include_runtime=False)
                 if pause:
                     out.append(paused_result(f"{name}/{pool}", pause))
