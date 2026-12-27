@@ -3,17 +3,20 @@
 # for support-bot LaunchAgents (#3071).
 #
 # Usage: support-bot-health.sh [--config <path>] [--state <path>] [--host <host>]
-#          [--auto-heal] [--alert] [--check-ai-quota] [--json | --check] [--if-configured]
-#   --config <path>   Host-local config JSON (default ~/.config/agent-team/support-bot-health.json)
-#   --state <path>    Alert dedupe state JSON (default ${XDG_STATE_HOME:-~/.local/state}/agent-team/support-bot-health-state.json)
-#   --host <host>     Run this check on a remote host via ssh stdin
-#   --auto-heal       Attempt at most one bounded recovery per recoverable fault, then re-check
-#   --alert           Send one deduped direct alert per new P0/P1 fault and one recovery notice when cleared
-#   --check-ai-quota  Include the zero-LLM AI provider quota check (usage-gate.py show --json)
-#   --json            Print report as JSON
-#   --check           Print only P0/P1 faults (silent when healthy)
-#   --if-configured   Exit 0 silently when the config file is absent
-#   -h, --help        Show this help
+#          [--auto-heal] [--alert] [--check-ai-quota] [--ack-log <name>] [--mark-recovered <name>]
+#          [--json | --check] [--if-configured]
+#   --config <path>          Host-local config JSON (default ~/.config/agent-team/support-bot-health.json)
+#   --state <path>           Alert dedupe state JSON (default ${XDG_STATE_HOME:-~/.local/state}/agent-team/support-bot-health-state.json)
+#   --host <host>            Run this check on a remote host via ssh stdin
+#   --auto-heal              Attempt at most one bounded recovery per recoverable fault, then re-check
+#   --alert                  Send one deduped direct alert per new P0/P1 fault and one recovery notice when cleared
+#   --check-ai-quota         Include the zero-LLM AI provider quota check (usage-gate.py show --json)
+#   --ack-log <name>         Record verified current log offset and recovered_at after manual recovery (repeatable)
+#   --mark-recovered <name>  Alias for --ack-log <name>
+#   --json                   Print report as JSON
+#   --check                  Print only P0/P1 faults (silent when healthy)
+#   --if-configured          Exit 0 silently when the config file is absent
+#   -h, --help               Show this help
 # Exit 0 healthy (or skipped by --if-configured), 1 at least one P0/P1 fault remains, 2 usage or config error.
 #
 # Env / test seams:
@@ -46,6 +49,7 @@ do_alert=0
 check_ai_quota=0
 view="summary"
 if_configured=0
+ack_logs=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -58,6 +62,9 @@ while [ $# -gt 0 ]; do
     --host)
       [ -n "${2:-}" ] || die "--host needs a host name"
       remote_host=$2; shift 2 ;;
+    --ack-log | --mark-recovered)
+      [ -n "${2:-}" ] || die "$1 needs a log name"
+      ack_logs+=("$2"); shift 2 ;;
     --auto-heal) auto_heal=1; shift ;;
     --alert) do_alert=1; shift ;;
     --check-ai-quota) check_ai_quota=1; shift ;;
@@ -98,8 +105,11 @@ if [ -n "$remote_host" ]; then
     [ "$if_configured" = 0 ] || remote_args+=(--if-configured)
     [ "$config_path" = "$HOME/.config/agent-team/support-bot-health.json" ] || remote_args+=(--config "$config_path")
     [ "$state_path" = "${XDG_STATE_HOME:-$HOME/.local/state}/agent-team/support-bot-health-state.json" ] || remote_args+=(--state "$state_path")
+    for ack_name in ${ack_logs[@]+"${ack_logs[@]}"}; do
+      remote_args+=(--ack-log "$ack_name")
+    done
     quoted_cmd="bash -s --"
-    for arg in "${remote_args[@]}"; do
+    for arg in ${remote_args[@]+"${remote_args[@]}"}; do
       quoted_cmd="$quoted_cmd $(printf '%q' "$arg")"
     done
     exec "$ssh_cmd" -o BatchMode=yes -o ConnectTimeout=8 "$remote_host" "$quoted_cmd" < "${BASH_SOURCE[0]}"
@@ -116,18 +126,18 @@ elif [ -f "${SUPPORT_BOT_HEALTH_DOTFILES:-$HOME/dotfiles}/script/lib/health-aler
 fi
 [ -n "$health_alert_lib" ] || die "missing script/lib/health-alert.py"
 
-python3 - "$config_path" "$state_path" "$auto_heal" "$do_alert" "$view" "$if_configured" "$check_ai_quota" "$default_usage_gate" "$health_alert_lib" <<'PY'
+python3 - "$config_path" "$state_path" "$auto_heal" "$do_alert" "$view" "$if_configured" "$check_ai_quota" "$default_usage_gate" "$health_alert_lib" ${ack_logs[@]+"${ack_logs[@]}"} <<'PY'
 import fcntl
 import hashlib
 import importlib.util
 import json
 import math
 import os
+import plistlib
 import re
 import socket
 import sys
 import tempfile
-from collections import deque
 from datetime import datetime
 
 CONFIG_PATH = os.path.expanduser(sys.argv[1])
@@ -139,6 +149,8 @@ IF_CONFIGURED = sys.argv[6] == "1"
 CHECK_AI_QUOTA = sys.argv[7] == "1"
 DEFAULT_USAGE_GATE = sys.argv[8]
 HEALTH_ALERT_LIB = sys.argv[9]
+ACK_LOGS = list(sys.argv[10:])
+MAX_LOG_READ_BYTES = 256 * 1024
 
 _spec = importlib.util.spec_from_file_location("health_alert", HEALTH_ALERT_LIB)
 ha = importlib.util.module_from_spec(_spec)
@@ -293,6 +305,49 @@ def terminal_matches(row, name, title=None):
     return False
 
 
+def terminal_id(row):
+    for key in ("handle", "id", "terminalId", "name", "title"):
+        val = row.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return ""
+
+
+def matching_terminal_handles(term_rows, name, title=None):
+    if term_rows is None or not name:
+        return []
+    handles = []
+    for r in term_rows:
+        if terminal_matches(r, name, title):
+            tid = terminal_id(r)
+            if tid:
+                handles.append(tid)
+    return sorted(set(handles))
+
+
+def plist_is_periodic(plist_path):
+    """Return True if plist exists, parses as a dict, and sets StartInterval or StartCalendarInterval."""
+    if not plist_path or not os.path.isfile(plist_path):
+        return False
+    try:
+        with open(plist_path, "rb") as f:
+            data = f.read()
+        if not data.startswith(b"bplist"):
+            data = re.sub(rb"<!--.*?-->", b"", data, flags=re.S)
+        doc = plistlib.loads(data)
+    except Exception:
+        return False
+    if not isinstance(doc, dict):
+        return False
+    si = doc.get("StartInterval")
+    if isinstance(si, (int, float)) and not isinstance(si, bool) and si > 0:
+        return True
+    cal = doc.get("StartCalendarInterval")
+    if isinstance(cal, (dict, list)):
+        return True
+    return False
+
+
 def make_result(kind, target, level, code, detail, heal_class="none", meta=None):
     item = {
         "kind": kind,
@@ -312,23 +367,27 @@ def make_result(kind, target, level, code, detail, heal_class="none", meta=None)
 def check_launchagents(cfg, uid, os_name):
     items = cfg.get("launchagents") or []
     if not items:
-        return [], {}
+        return [], {}, {}
     if os_name != "Darwin" and "SUPPORT_BOT_HEALTH_LAUNCHCTL" not in ENV:
-        return [make_result("launchagent", entry.get("label", "unknown"), "skip", "not_darwin", "skipped on non-macOS host") for entry in items if isinstance(entry, dict)], {}
+        return [make_result("launchagent", entry.get("label", "unknown"), "skip", "not_darwin", "skipped on non-macOS host") for entry in items if isinstance(entry, dict)], {}, {}
 
     list_out, list_rc = run_cmd([LAUNCHCTL, "list"])
     jobs = parse_launchctl_list(list_out) if list_rc == 0 else None
     results = []
     states = {}
+    healthy_map = {}
     for entry in items:
         if not isinstance(entry, dict) or not entry.get("label"):
             die("each launchagents entry must have a non-empty label")
         label = entry["label"]
         domain = entry.get("domain") or f"gui/{uid}"
         plist = expand(entry.get("plist") or f"~/Library/LaunchAgents/{label}.plist")
-        require_running = entry.get("require_running", True)
-        if not isinstance(require_running, bool):
-            die(f"require_running for {label} must be a boolean")
+        if "require_running" in entry:
+            require_running = entry["require_running"]
+            if not isinstance(require_running, bool):
+                die(f"require_running for {label} must be a boolean")
+        else:
+            require_running = not plist_is_periodic(plist)
 
         print_out, print_rc = run_cmd([LAUNCHCTL, "print", f"{domain}/{label}"])
         effective_domain = domain
@@ -342,6 +401,7 @@ def check_launchagents(cfg, uid, os_name):
         loaded = (print_rc == 0 and bool(print_out.strip())) or in_list
 
         if not loaded:
+            healthy_map[label] = False
             if jobs is None and print_rc == 127:
                 results.append(make_result("launchagent", label, "P1", "launchctl_unavailable", f"{label}: launchctl command unavailable", "escalate"))
             else:
@@ -381,6 +441,7 @@ def check_launchagents(cfg, uid, os_name):
             crash_reason = f"KeepAlive exited after {runs} runs"
 
         if crash_reason:
+            healthy_map[label] = False
             results.append(
                 make_result(
                     "launchagent",
@@ -392,6 +453,7 @@ def check_launchagents(cfg, uid, os_name):
                 )
             )
         elif require_running and state != "running":
+            healthy_map[label] = False
             results.append(
                 make_result(
                     "launchagent",
@@ -404,6 +466,7 @@ def check_launchagents(cfg, uid, os_name):
                 )
             )
         elif not require_running and state != "running" and exit_code > 0:
+            healthy_map[label] = False
             results.append(
                 make_result(
                     "launchagent",
@@ -416,13 +479,101 @@ def check_launchagents(cfg, uid, os_name):
                 )
             )
         else:
+            healthy_map[label] = True
             results.append(make_result("launchagent", label, "ok", "ok", f"{label}: loaded and {state or 'ok'}"))
-    return results, states
+    return results, states, healthy_map
 
 
-def read_tail(path, count):
-    with open(path, encoding="utf-8", errors="replace") as f:
-        return list(deque(f, maxlen=count))
+def snap_file_offset(path):
+    """Return (snapped_offset, inode, size) snapped to the last complete newline boundary."""
+    st = os.stat(path)
+    size = st.st_size
+    if size <= 0:
+        return 0, st.st_ino, 0
+    read_start = max(0, size - MAX_LOG_READ_BYTES)
+    with open(path, "rb") as f:
+        f.seek(read_start)
+        raw = f.read(size - read_start)
+    last_nl = raw.rfind(b"\n")
+    if last_nl != -1:
+        return read_start + last_nl + 1, st.st_ino, size
+    return read_start, st.st_ino, size
+
+
+def read_tail_with_offsets(path, tail_lines, start_offset=0, saved_inode=None):
+    """Read up to MAX_LOG_READ_BYTES after start_offset with newline-snapped cursor and truncation reset."""
+    st = os.stat(path)
+    size = st.st_size
+    inode = st.st_ino
+    reset = False
+    effective_start = start_offset if isinstance(start_offset, int) and start_offset > 0 else 0
+    if effective_start > 0 and (size < effective_start or (saved_inode is not None and inode != saved_inode)):
+        effective_start = 0
+        reset = True
+    if size <= effective_start:
+        return {
+            "lines": [],
+            "end_offset": effective_start,
+            "effective_start": effective_start,
+            "reset": reset,
+            "mtime": st.st_mtime,
+            "inode": inode,
+            "size": size,
+        }
+    read_start = max(effective_start, size - MAX_LOG_READ_BYTES)
+    capped = read_start > effective_start
+    with open(path, "rb") as f:
+        f.seek(read_start)
+        raw = f.read(size - read_start)
+    if capped:
+        first_nl = raw.find(b"\n")
+        if first_nl != -1:
+            read_start += first_nl + 1
+            raw = raw[first_nl + 1:]
+    last_nl = raw.rfind(b"\n")
+    end_offset = (read_start + last_nl + 1) if last_nl != -1 else read_start
+    records = []
+    pos = read_start
+    for raw_line in raw.splitlines(keepends=True):
+        lstart = pos
+        lend = pos + len(raw_line)
+        pos = lend
+        records.append((lstart, lend, raw_line.decode("utf-8", errors="replace")))
+    return {
+        "lines": records[-tail_lines:],
+        "end_offset": end_offset,
+        "effective_start": effective_start,
+        "reset": reset,
+        "mtime": st.st_mtime,
+        "inode": inode,
+        "size": size,
+    }
+
+
+def record_log_recovery(log_offsets, name, path, offset, inode, recovered_at, reason, pattern_only=None):
+    """Persist either a log-wide recovery offset or a per-pattern offset (for co-occurring errors)."""
+    if pattern_only is None:
+        log_offsets[name] = {
+            "path": path,
+            "offset": int(offset),
+            "inode": inode,
+            "recovered_at": recovered_at,
+            "reason": reason,
+        }
+        return
+    prev = log_offsets.get(name)
+    if not isinstance(prev, dict) or prev.get("path") != path or (prev.get("inode") is not None and prev.get("inode") != inode):
+        entry = {"path": path, "offset": 0, "inode": inode, "patterns": {}}
+    else:
+        entry = dict(prev)
+        entry["patterns"] = dict(prev.get("patterns") or {}) if isinstance(prev.get("patterns"), dict) else {}
+    entry["patterns"][pattern_only.lower()] = {
+        "offset": int(offset),
+        "inode": inode,
+        "recovered_at": recovered_at,
+        "reason": reason,
+    }
+    log_offsets[name] = entry
 
 
 def find_terminal_spec(cfg, term_name):
@@ -432,9 +583,11 @@ def find_terminal_spec(cfg, term_name):
     return None
 
 
-def check_logs(cfg, uid, current_epoch):
+def check_logs(cfg, uid, current_epoch, log_offsets=None):
     items = cfg.get("logs") or []
+    saved_map = log_offsets if isinstance(log_offsets, dict) else {}
     results = []
+    log_meta = {}
     for entry in items:
         if not isinstance(entry, dict) or not entry.get("path"):
             die("each logs entry must have a non-empty path")
@@ -456,18 +609,50 @@ def check_logs(cfg, uid, current_epoch):
             results.append(make_result("log", name, "P1", "log_missing", f"{name}: log file not found", "escalate"))
             continue
 
+        saved = saved_map.get(name) if isinstance(saved_map.get(name), dict) else None
+        if saved and saved.get("path") and saved.get("path") != path:
+            saved = None
+        saved_offset = saved.get("offset", 0) if saved and isinstance(saved.get("offset"), int) and not isinstance(saved.get("offset"), bool) else 0
+        saved_inode = saved.get("inode") if saved and isinstance(saved.get("inode"), int) and not isinstance(saved.get("inode"), bool) else None
+
         had_fault = False
         try:
-            st = os.stat(path)
-            lines = read_tail(path, tail_lines)
+            info = read_tail_with_offsets(path, tail_lines, start_offset=saved_offset, saved_inode=saved_inode)
         except OSError:
             results.append(make_result("log", name, "P1", "log_unreadable", f"{name}: log file unreadable", "escalate"))
             continue
 
+        saved_patterns = {} if info["reset"] else (saved.get("patterns") if saved and isinstance(saved.get("patterns"), dict) else {})
+        term_name = entry.get("sender_terminal") or ""
+        term_spec = find_terminal_spec(cfg, term_name) if term_name else None
+        launchagent = entry.get("launchagent") or (term_spec.get("launchagent") if term_spec else "") or ""
+        domain = entry.get("domain") or (term_spec.get("domain") if term_spec else "") or f"gui/{uid}"
+        term_title = (term_spec.get("title") if term_spec else None) or term_name
+
+        lm = {
+            "name": name,
+            "path": path,
+            "tail_lines": tail_lines,
+            "end_offset": info["end_offset"],
+            "effective_start": info["effective_start"],
+            "inode": info["inode"],
+            "size": info["size"],
+            "truncated_reset": info["reset"],
+            "sender_terminal": term_name,
+            "terminal_title": term_title,
+            "launchagent": launchagent,
+            "has_no_sender_terminal": False,
+            "no_sender_last_hit_end": None,
+            "other_fault_patterns": set(),
+            "stale": False,
+        }
+        log_meta[name] = lm
+
         if max_age and max_age > 0:
-            age = max(0.0, current_epoch - st.st_mtime)
+            age = max(0.0, current_epoch - info["mtime"])
             if age > max_age:
                 had_fault = True
+                lm["stale"] = True
                 results.append(
                     make_result(
                         "log",
@@ -479,32 +664,50 @@ def check_logs(cfg, uid, current_epoch):
                     )
                 )
 
-        lowered = [line.lower() for line in lines]
+        lowered_lines = [(lstart, lend, text.lower()) for lstart, lend, text in info["lines"]]
         for pattern in patterns:
             pat_low = pattern.lower()
-            hits = sum(1 for line in lowered if pat_low in line)
+            pat_floor = info["effective_start"]
+            pinfo = saved_patterns.get(pat_low)
+            if isinstance(pinfo, dict):
+                po = pinfo.get("offset")
+                pi = pinfo.get("inode")
+                if isinstance(po, int) and not isinstance(po, bool) and po > 0 and info["size"] >= po and (pi is None or pi == info["inode"]):
+                    pat_floor = max(pat_floor, po)
+            matched_ends = [lend for lstart, lend, low in lowered_lines if lstart >= pat_floor and pat_low in low]
+            hits = len(matched_ends)
             if hits == 0:
                 continue
             had_fault = True
+            last_hit_end = matched_ends[-1]
             if pat_low == "no_sender_terminal":
-                term_name = entry.get("sender_terminal") or ""
-                term_spec = find_terminal_spec(cfg, term_name) if term_name else None
-                launchagent = entry.get("launchagent") or (term_spec.get("launchagent") if term_spec else "") or ""
-                domain = entry.get("domain") or (term_spec.get("domain") if term_spec else "") or f"gui/{uid}"
+                lm["has_no_sender_terminal"] = True
+                lm["no_sender_last_hit_end"] = last_hit_end
                 if term_name or launchagent:
                     heal_class = "recreate_terminal"
                     meta = {
                         "terminal_name": term_name,
-                        "terminal_title": (term_spec.get("title") if term_spec else None) or term_name,
+                        "terminal_title": term_title,
                         "worktree": (term_spec.get("worktree") if term_spec else "") or "",
                         "cwd": (term_spec.get("cwd") if term_spec else "") or "",
                         "command": (term_spec.get("command") if term_spec else "") or "",
                         "launchagent": launchagent,
                         "domain": domain,
+                        "log_name": name,
+                        "log_path": path,
+                        "end_offset": info["end_offset"],
+                        "inode": info["inode"],
+                        "last_hit_end": last_hit_end,
                     }
                 else:
                     heal_class = "escalate"
-                    meta = None
+                    meta = {
+                        "log_name": name,
+                        "log_path": path,
+                        "end_offset": info["end_offset"],
+                        "inode": info["inode"],
+                        "last_hit_end": last_hit_end,
+                    }
                 results.append(
                     make_result(
                         "log",
@@ -517,6 +720,7 @@ def check_logs(cfg, uid, current_epoch):
                     )
                 )
             else:
+                lm["other_fault_patterns"].add(pat_low)
                 heal_class = "escalate"
                 results.append(
                     make_result(
@@ -531,7 +735,7 @@ def check_logs(cfg, uid, current_epoch):
 
         if not had_fault:
             results.append(make_result("log", name, "ok", "ok", f"{name}: fresh and no fatal pattern in last {tail_lines} lines"))
-    return results
+    return results, log_meta
 
 
 def check_terminals(cfg, uid):
@@ -1057,14 +1261,15 @@ def check_ai_quota(cfg, current_epoch):
     return results
 
 
-def run_checks(cfg):
+def run_checks(cfg, log_offsets=None):
     os_name = get_os()
     uid = get_uid()
     ts = now_epoch()
     checks = []
-    la_results, la_states = check_launchagents(cfg, uid, os_name)
+    la_results, la_states, la_healthy = check_launchagents(cfg, uid, os_name)
     checks.extend(la_results)
-    checks.extend(check_logs(cfg, uid, ts))
+    log_results, log_meta = check_logs(cfg, uid, ts, log_offsets=log_offsets)
+    checks.extend(log_results)
     term_results, term_rows = check_terminals(cfg, uid)
     checks.extend(term_results)
     if term_rows is None and any(isinstance(e, dict) and e.get("sender_terminal") for e in (cfg.get("logs") or [])):
@@ -1072,7 +1277,207 @@ def run_checks(cfg):
     checks.extend(check_keychain(cfg, os_name))
     checks.extend(check_soul_files(cfg))
     checks.extend(check_ai_quota(cfg, ts))
-    return checks, term_rows, la_states
+    return checks, term_rows, la_states, la_healthy, log_meta
+
+
+def launchagent_is_healthy(label, la_healthy, la_states):
+    if not label:
+        return True
+    if label in la_healthy:
+        return bool(la_healthy[label])
+    if label in la_states:
+        return la_states.get(label) == "running"
+    return True
+
+
+def reconcile_no_sender_terminal(checks, log_meta, term_rows, la_healthy, la_states, log_offsets, log_terminal_state):
+    """Track terminal_was_absent/prev_handles across runs and clear no_sender_terminal only on verified transition."""
+    state_changed = False
+    cleared_logs = set()
+    ts_iso = now_iso()
+
+    for name, lm in log_meta.items():
+        if lm.get("truncated_reset") and name in log_offsets:
+            del log_offsets[name]
+            state_changed = True
+        term_name = lm.get("sender_terminal") or ""
+        if not term_name or term_rows is None:
+            continue
+        term_title = lm.get("terminal_title") or term_name
+        handles = matching_terminal_handles(term_rows, term_name, term_title)
+        present = bool(handles)
+        la_ok = launchagent_is_healthy(lm.get("launchagent") or "", la_healthy, la_states)
+        tstate = log_terminal_state.get(name) if isinstance(log_terminal_state.get(name), dict) else {}
+
+        if lm.get("has_no_sender_terminal"):
+            cur_err_end = lm.get("no_sender_last_hit_end")
+            cur_err_inode = lm.get("inode")
+            if not present:
+                new_tstate = {"was_absent": True, "prev_handles": [], "last_error_end": cur_err_end, "last_error_inode": cur_err_inode}
+                if new_tstate != tstate:
+                    log_terminal_state[name] = new_tstate
+                    state_changed = True
+            else:
+                was_absent = bool(tstate.get("was_absent"))
+                prev_handles = list(tstate.get("prev_handles") or []) if isinstance(tstate.get("prev_handles"), list) else []
+                prev_err_end = tstate.get("last_error_end")
+                prev_err_inode = tstate.get("last_error_inode")
+                handle_changed = bool(prev_handles) and not (set(prev_handles) & set(handles))
+                had_transition = was_absent or handle_changed
+                same_inode = (prev_err_inode is None) or (prev_err_inode == cur_err_inode)
+                no_newer_error = (prev_err_end is not None) and (cur_err_end is not None) and same_inode and (cur_err_end == prev_err_end)
+                if had_transition and la_ok and no_newer_error:
+                    other_faults = bool(lm.get("other_fault_patterns"))
+                    record_log_recovery(
+                        log_offsets,
+                        name,
+                        lm["path"],
+                        lm["end_offset"],
+                        lm["inode"],
+                        ts_iso,
+                        "terminal_recovered",
+                        pattern_only=("no_sender_terminal" if other_faults else None),
+                    )
+                    log_terminal_state[name] = {"was_absent": False, "prev_handles": handles, "last_error_end": None, "last_error_inode": None}
+                    cleared_logs.add(name)
+                    state_changed = True
+                else:
+                    # Preserve was_absent and prev_handles across non-clearing runs so recovery never latches.
+                    new_tstate = {"was_absent": was_absent, "prev_handles": prev_handles, "last_error_end": cur_err_end, "last_error_inode": cur_err_inode}
+                    if new_tstate != tstate:
+                        log_terminal_state[name] = new_tstate
+                        state_changed = True
+        else:
+            new_tstate = {"was_absent": (not present), "prev_handles": handles, "last_error_end": None, "last_error_inode": None}
+            if new_tstate != tstate:
+                log_terminal_state[name] = new_tstate
+                state_changed = True
+
+    if cleared_logs:
+        checks = remove_cleared_no_sender_checks(checks, cleared_logs, log_meta)
+    return checks, state_changed
+
+
+def remove_cleared_no_sender_checks(checks, cleared_logs, log_meta):
+    kept = []
+    remaining_log_faults = set()
+    for c in checks:
+        if c["kind"] == "log" and c["target"] in cleared_logs and c["code"].lower() == "no_sender_terminal":
+            continue
+        kept.append(c)
+        if c["kind"] == "log" and c["level"] in ("P0", "P1"):
+            remaining_log_faults.add(c["target"])
+    for name in sorted(cleared_logs):
+        if name not in remaining_log_faults:
+            tl = (log_meta.get(name) or {}).get("tail_lines", 50)
+            kept.append(make_result("log", name, "ok", "ok", f"{name}: fresh and no fatal pattern in last {tl} lines"))
+    return kept
+
+
+def verify_healed_no_sender_logs(heals, pre_heal_no_sender, re_log_meta, re_term_rows, re_la_healthy, re_la_states, log_offsets, log_terminal_state):
+    """After auto-heal re-check, record log offset only when terminal, LaunchAgent, and log state verify recovery."""
+    verified = set()
+    ts_iso = now_iso()
+    for h in heals:
+        if h.get("kind") != "log" or h.get("code", "").lower() != "no_sender_terminal" or h.get("status") != "healed":
+            continue
+        name = h.get("target") or ""
+        pre = pre_heal_no_sender.get(name)
+        lm = re_log_meta.get(name)
+        if not pre or not lm:
+            continue
+        term_name = lm.get("sender_terminal") or ""
+        term_title = lm.get("terminal_title") or term_name
+        handles = matching_terminal_handles(re_term_rows, term_name, term_title) if term_name else []
+        if term_name and (re_term_rows is None or not handles):
+            continue
+        if not launchagent_is_healthy(lm.get("launchagent") or "", re_la_healthy, re_la_states):
+            continue
+        if lm.get("has_no_sender_terminal"):
+            if lm.get("inode") != pre["inode"] or (lm.get("no_sender_last_hit_end") or 0) > pre["end_offset"]:
+                continue
+        other_faults = bool(lm.get("other_fault_patterns"))
+        record_log_recovery(
+            log_offsets,
+            name,
+            pre["path"],
+            pre["end_offset"],
+            pre["inode"],
+            ts_iso,
+            "auto_heal",
+            pattern_only=("no_sender_terminal" if other_faults else None),
+        )
+        if term_name:
+            log_terminal_state[name] = {"was_absent": False, "prev_handles": handles, "last_error_end": None}
+        verified.add(name)
+    return verified
+
+
+def handle_ack_logs(cfg):
+    """Operator command (--ack-log / --mark-recovered): record verified snapped offset and recovered_at."""
+    by_name = {}
+    for entry in cfg.get("logs") or []:
+        if not isinstance(entry, dict) or not entry.get("path"):
+            continue
+        path = expand(entry["path"])
+        name = entry.get("name") or os.path.basename(path)
+        by_name[name] = path
+
+    targets = []
+    seen = set()
+    for req in ACK_LOGS:
+        if req in seen:
+            continue
+        seen.add(req)
+        if req not in by_name:
+            die(f"unknown log name for --ack-log: {req}")
+        path = by_name[req]
+        if not os.path.isfile(path):
+            die(f"log file not found for --ack-log {req}: {path}")
+        try:
+            offset, inode, size = snap_file_offset(path)
+        except OSError as exc:
+            die(f"cannot read log file for --ack-log {req}: {exc.strerror}")
+        targets.append((req, path, offset, inode, size))
+
+    ts_iso = now_iso()
+    acked = []
+    try:
+        with ha.state_lock(STATE_PATH):
+            state = load_state()
+            log_offsets = state.setdefault("log_offsets", {})
+            if not isinstance(log_offsets, dict):
+                log_offsets = {}
+                state["log_offsets"] = log_offsets
+            log_terminal_state = state.setdefault("log_terminal_state", {})
+            if not isinstance(log_terminal_state, dict):
+                log_terminal_state = {}
+                state["log_terminal_state"] = log_terminal_state
+            heal_attempts = state.setdefault("heal_attempts", {})
+            for name, path, offset, inode, size in targets:
+                record_log_recovery(log_offsets, name, path, offset, inode, ts_iso, "ack_log")
+                log_terminal_state.pop(name, None)
+                for fp in list(heal_attempts):
+                    rec = heal_attempts.get(fp)
+                    if isinstance(rec, dict) and rec.get("kind") == "log" and rec.get("target") == name:
+                        del heal_attempts[fp]
+                acked.append({"name": name, "offset": offset, "size": size, "recovered_at": ts_iso})
+            save_state(state)
+    except OSError as exc:
+        die(f"cannot lock/write state file {STATE_PATH}: {exc.strerror}")
+
+    if VIEW == "json":
+        print(json.dumps({
+            "schema": 1,
+            "generated_at": ts_iso,
+            "host": HOST,
+            "status": "acked",
+            "acked": acked,
+        }, indent=2))
+    else:
+        for item in acked:
+            print(f"support-bot-health: acked {item['name']} at offset {item['offset']} ({item['recovered_at']})")
+    sys.exit(0)
 
 
 def apply_heal_policy(faults, heal_attempts, term_rows, la_states):
@@ -1268,12 +1673,8 @@ def confirm_heals(heals, remaining_faults):
         if h["status"] != "healed":
             continue
         if (h["kind"], h["target"], h["code"]) in remaining_keys:
-            if h["code"] == "no_sender_terminal":
-                h["status"] = "deferred"
-                h["detail"] += "; terminal recreated but old log line remains until next healthy write"
-            else:
-                h["status"] = "failed"
-                h["detail"] += "; check still fails after one attempt"
+            h["status"] = "failed"
+            h["detail"] += "; check still fails after one attempt"
 
 
 def load_state():
@@ -1305,8 +1706,19 @@ def process_alerts(cfg, faults, state):
 
 def main():
     cfg = load_config()
+    if ACK_LOGS:
+        handle_ack_logs(cfg)
+
     state = load_state()
     heal_attempts = state.setdefault("heal_attempts", {})
+    log_offsets = state.setdefault("log_offsets", {})
+    if not isinstance(log_offsets, dict):
+        log_offsets = {}
+        state["log_offsets"] = log_offsets
+    log_terminal_state = state.setdefault("log_terminal_state", {})
+    if not isinstance(log_terminal_state, dict):
+        log_terminal_state = {}
+        state["log_terminal_state"] = log_terminal_state
 
     if AUTO_HEAL and ai_quota_enabled(cfg):
         try:
@@ -1314,24 +1726,56 @@ def main():
         except OSError as exc:
             print(f"support-bot-health: cannot prune runtime pauses: {exc.strerror}", file=sys.stderr)
 
-    checks, term_rows, la_states = run_checks(cfg)
+    checks, term_rows, la_states, la_healthy, log_meta = run_checks(cfg, log_offsets=log_offsets)
+    state_dirty = False
+    if AUTO_HEAL or DO_ALERT:
+        checks, reconciled = reconcile_no_sender_terminal(
+            checks, log_meta, term_rows, la_healthy, la_states, log_offsets, log_terminal_state
+        )
+        if reconciled:
+            state_dirty = True
+
     faults = [c for c in checks if c["level"] in ("P0", "P1")]
     apply_heal_policy(faults, heal_attempts, term_rows, la_states)
 
     pre_heal_fps = {f["fingerprint"] for f in faults}
-    state_dirty = False
     if (AUTO_HEAL or DO_ALERT) and ha.prune_cleared_attempts(heal_attempts, pre_heal_fps):
         state_dirty = True
 
     heals = []
     if AUTO_HEAL and faults:
+        pre_heal_no_sender = {}
+        for f in faults:
+            if f["kind"] == "log" and f["code"].lower() == "no_sender_terminal" and f["heal_class"] == "recreate_terminal":
+                lm = log_meta.get(f["target"])
+                if lm:
+                    pre_heal_no_sender[f["target"]] = {
+                        "path": lm["path"],
+                        "end_offset": lm["end_offset"],
+                        "inode": lm["inode"],
+                    }
         heals, attempted = attempt_auto_heal(faults, term_rows, la_states, heal_attempts)
         if attempted:
             state_dirty = True
         did_mutate = any(h["action"] != "escalate" for h in heals)
         if did_mutate:
-            checks, re_term_rows, re_la_states = run_checks(cfg)
+            checks, re_term_rows, re_la_states, re_la_healthy, re_log_meta = run_checks(cfg, log_offsets=log_offsets)
+            verified_logs = verify_healed_no_sender_logs(
+                heals,
+                pre_heal_no_sender,
+                re_log_meta,
+                re_term_rows,
+                re_la_healthy,
+                re_la_states,
+                log_offsets,
+                log_terminal_state,
+            )
+            if verified_logs:
+                checks = remove_cleared_no_sender_checks(checks, verified_logs, re_log_meta)
+                state_dirty = True
             faults = [c for c in checks if c["level"] in ("P0", "P1")]
+            if ha.prune_cleared_attempts(heal_attempts, {f["fingerprint"] for f in faults}):
+                state_dirty = True
             apply_heal_policy(faults, heal_attempts, re_term_rows, re_la_states)
             confirm_heals(heals, faults)
 
