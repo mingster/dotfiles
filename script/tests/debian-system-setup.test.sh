@@ -183,13 +183,24 @@ else
   bad "UFW ordering wrong: allow=$allow_line deny=$deny_line enable=$enable_line"
 fi
 
-# 4. --dry-run with missing gh and missing bun (using PATH without gh/bun stubs).
+# 4. --dry-run with missing gh and missing bun (isolated PATH excluding host gh/bun).
 stubs_nogh="$tmp/bin-nogh"
 mkdir -p "$stubs_nogh"
 for b in sudo apt-get ufw systemctl sshd curl dpkg; do
   cp -p "$stubs/$b" "$stubs_nogh/$b"
 done
-dry_nogh=$(env HOME="$tmp/home-empty" PATH="$stubs_nogh:/usr/bin:/bin" TEST_LOG="$log" \
+for dir in /usr/bin /bin; do
+  [ -d "$dir" ] || continue
+  for tool in "$dir"/*; do
+    [ -x "$tool" ] || continue
+    base=$(basename "$tool")
+    case "$base" in
+      gh | bun) continue ;;
+    esac
+    [ -e "$stubs_nogh/$base" ] || ln -s "$tool" "$stubs_nogh/$base"
+  done
+done
+dry_nogh=$(env HOME="$tmp/home-empty" PATH="$stubs_nogh" TEST_LOG="$log" \
   DEBIAN_SETUP_ROOT="$tmp/root" bash "$script" --dry-run)
 check "dry-run installs gh from official repo when missing" \
   grep -q 'https://cli.github.com/packages stable main' <<<"$dry_nogh"
