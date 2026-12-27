@@ -9,7 +9,7 @@
 
 This repository does two things:
 
-1. **Sets up a computer for software work.** One command installs the tools, settings and editor setup on macOS, Arch Linux or Debian.
+1. **Sets up a computer for software work.** One command installs the tools, settings and editor setup on macOS or Arch Linux, and headless agent team setup only on Debian and Ubuntu. See [debian/README.md](debian/README.md).
 2. **Runs a team of AI agents.** It holds the roles, rules, scripts and skills that let a small team of AI agents build and ship software for any project, with a person stepping in only for the decisions that matter.
 
 ## Who it is for
@@ -145,7 +145,7 @@ Clone to `~/GitHub/dotfiles`, not `~/dotfiles`: `install.sh` makes `~/dotfiles` 
 
 ### Desktop Mac (your own computer)
 
-Arch Linux and Debian work the same way:
+Arch Linux works the same way (`debian/` is headless agent team setup only, see [debian/README.md](debian/README.md)):
 
 ```bash
 sh install.sh
@@ -179,6 +179,7 @@ Pass `--help` for all options, including `--check` (read-only verification), `--
 
 ## Read more
 
+* [Debian and Ubuntu headless setup](debian/README.md): headless agent team only package scope, unattended security upgrades, safe UFW ordering, SSH audit and hardening flags.
 * [Technical overview](docs/technical-overview.md): setup options, fleet and load, team files, tools, engineering workflow, shared skills and the repository layout.
 * [iOS and iPadOS UI standards](docs/standards/ios-ui-standards.md) and [Android UI standards](docs/standards/android-ui-standards.md): shared SwiftUI and Jetpack Compose (mobile and TV) fail criteria, visual review gates (`Design Parity: PASS/FAIL`), Play Store compliance, and standalone ratcheting linters (`script/check-ios-ui-standards.sh`, `script/check-android-ui-standards.sh`).
 * [Fleet host setup guide](docs/agents/fleet-host-setup.md): automated CLI setup (`mac/install_mac_server.sh`), read-only host check (`script/check-fleet-host.sh`), and the human GUI checklist for macOS and Linux fleet machines.

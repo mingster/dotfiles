@@ -2,7 +2,7 @@
 # This script must start with a real bash shebang on line 1 (SC1128, SC2148).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
-FILES="debian/pi-os-upgrade.sh"
+FILES="debian/system_setup.sh"
 
 fail=0
 for f in $FILES; do

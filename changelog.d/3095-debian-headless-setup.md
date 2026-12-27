@@ -1,0 +1,1 @@
+Replaced `debian/system_setup.sh` with a headless, agent team only setup for Debian 12/13 and Ubuntu 22/24, adding unattended security upgrades, safe SSH first UFW ordering, SSH password auth auditing and `--harden-ssh`, CLI validation, and `debian/README.md`, and removed obsolete desktop, personal, and Raspberry Pi scripts from `debian/` (#3095).

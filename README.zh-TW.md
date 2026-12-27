@@ -9,7 +9,7 @@
 
 這個儲存庫做兩件事：
 
-1. **幫電腦裝好寫軟體需要的一切。** 一個指令就能在 macOS、Arch Linux 或 Debian 上安裝工具、設定和編輯器。
+1. **幫電腦裝好寫軟體需要的一切。** 一個指令就能在 macOS 或 Arch Linux 上安裝工具、設定和編輯器；在 Debian 與 Ubuntu 上則僅進行無頭（headless）代理團隊設定。詳見 [debian/README.md](debian/README.md)。
 2. **運作一支 AI 代理團隊。** 這裡放著角色、規則、腳本和技能，讓一小群 AI 代理替任何專案開發並發布軟體，只有重要的決定才需要人來做。
 
 ## 適合誰看
@@ -145,7 +145,7 @@ git clone https://github.com/mingster/dotfiles.git && cd dotfiles
 
 ### 桌面 Mac（自己的電腦）
 
-Arch Linux 和 Debian 的做法一樣：
+Arch Linux 的做法一樣（`debian/` 僅提供無頭代理團隊設定，詳見 [debian/README.md](debian/README.md)）：
 
 ```bash
 sh install.sh
@@ -179,6 +179,7 @@ bash ~/dotfiles/script/setup-android-sdk.sh
 
 ## 延伸閱讀
 
+* [Debian 與 Ubuntu 無頭伺服器設定](debian/README.md)：無頭代理團隊專用套件範圍、自動安全更新、安全的 UFW 順序，以及 SSH 稽核與強化參數（英文）。
 * [技術概覽](docs/technical-overview.md)：安裝選項、機群與負載、團隊檔案、工具、工程流程、共用技能和儲存庫結構。
 * [iOS 與 iPadOS UI 標準](docs/standards/ios-ui-standards.md)與 [Android UI 標準](docs/standards/android-ui-standards.md)：共用的 SwiftUI 與 Jetpack Compose（手機與 TV）檢查標準、視覺審查關卡（`Design Parity: PASS/FAIL`）、Play Store 合規項目，以及獨立的基準線檢查腳本（`script/check-ios-ui-standards.sh`、`script/check-android-ui-standards.sh`）。
 * [機群主機設定指南](docs/agents/fleet-host-setup.md)：自動化 CLI 設定（`mac/install_mac_server.sh`）、唯讀主機檢查（`script/check-fleet-host.sh`），以及 macOS 與 Linux 機群電腦的人工 GUI 設定清單。
