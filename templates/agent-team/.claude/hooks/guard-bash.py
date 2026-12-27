@@ -4840,14 +4840,17 @@ def _part_named(part, tokens):
 
 
 _GH_JQ_LEAD = WRAPPERS | {"env", "if", "then", "else", "elif", "do", "!", "time", "{", "}"}
+_GH_JQ_BAIL_WORDS = {"case", "esac", "alias", "shopt", "function", "coproc", "[["}
 
 
 def _mask_gh_jq_braces(command):
     """Replace `{` and `}` inside single-quoted `gh ... --jq` filter values with spaces (#3057).
 
     Bash passes a single-quoted `--jq` argument verbatim to `gh` without brace expansion, so jq object
-    constructors such as `{context, state}` cannot build a path. Unclosed quotes, non-`gh` commands and
-    `gh` subcommands that run arbitrary commands stay untouched so the caller fails closed.
+    constructors such as `{context, state}` cannot build a path. This is a strict fail-closed reader:
+    on any construct it does not model identically to Bash (backslashes, backticks, carriage returns,
+    `<<`, `<(`, `>(`, `${`, `$'`, `$"`, `((`, `$((`, `[[`, `case`/`esac`, `alias`/`shopt`/`function`/
+    `coproc`, glued `(`, `#` after `<`/`>`, or unbalanced quotes/parens), it returns `command` unchanged.
     """
     if "--jq" not in command or "'" not in command or "{" not in command:
         return command
@@ -4861,19 +4864,15 @@ def _mask_gh_jq_braces(command):
     while i < n:
         c = command[i]
         if quote == '"':
-            if c == "\\" and i + 1 < n:
-                out.append(command[i:i + 2])
-                i += 2
-            elif command.startswith("$(", i):
-                stack.append((quote, cmd_base, gh_sub, expect_jq, ")"))
+            if c in "\\`\r" or command.startswith("${", i):
+                return command
+            if command.startswith("$(", i):
+                if command.startswith("$((", i):
+                    return command
+                stack.append((quote, cmd_base, gh_sub, expect_jq))
                 quote, cmd_base, gh_sub, expect_jq = None, None, None, False
                 out.append("$(")
                 i += 2
-            elif c == "`":
-                stack.append((quote, cmd_base, gh_sub, expect_jq, "`"))
-                quote, cmd_base, gh_sub, expect_jq = None, None, None, False
-                out.append(c)
-                i += 1
             elif c == '"':
                 quote = None
                 out.append(c)
@@ -4882,34 +4881,24 @@ def _mask_gh_jq_braces(command):
                 out.append(c)
                 i += 1
             continue
-        if c == "\\" and i + 1 < n:
-            out.append(command[i:i + 2])
-            if command[i + 1] != "\n":
-                expect_jq = False
-            i += 2
-            continue
-        if c == "#" and (not out or out[-1][-1] in " \t\r\n;&|()<>"):
-            end = command.find("\n", i)
-            end = n if end < 0 else end
-            out.append(command[i:end])
-            i = end
-            continue
-        if command.startswith("$'", i):
-            j = i + 2
-            while j < n and command[j] != "'":
-                j += 2 if command[j] == "\\" and j + 1 < n else 1
-            if j >= n:
+        if c in "\\`\r" or command.startswith(("<<", "<(", ">(", "${", "$'", '$"', "((", "$(("), i):
+            return command
+        if c == "#":
+            prev = out[-1][-1] if out and out[-1] else ""
+            if prev in "<>":
                 return command
-            out.append(command[i:j + 1])
-            expect_jq = False
-            i = j + 1
-            continue
+            if prev == "" or prev in " \t\n;&|()":
+                end = command.find("\n", i)
+                end = n if end < 0 else end
+                out.append(command[i:end])
+                i = end
+                continue
         if c == "'":
             end = command.find("'", i + 1)
             if end < 0:
                 return command
             chunk = command[i:end + 1]
-            if expect_jq and (end + 1 == n or command[end + 1] in " \t\r\n;|&()<>"):
+            if expect_jq and (end + 1 == n or command[end + 1] in " \t\n;|&()<>"):
                 chunk = "'" + command[i + 1:end].replace("{", " ").replace("}", " ") + "'"
             out.append(chunk)
             expect_jq = False
@@ -4922,31 +4911,24 @@ def _mask_gh_jq_braces(command):
             i += 1
             continue
         if command.startswith("$(", i):
-            stack.append((None, cmd_base, gh_sub, expect_jq, ")"))
+            stack.append((None, cmd_base, gh_sub, expect_jq))
             cmd_base, gh_sub, expect_jq = None, None, False
             out.append("$(")
             i += 2
             continue
         if c == "(":
-            stack.append((None, cmd_base, gh_sub, expect_jq, ")"))
+            prev = out[-1][-1] if out and out[-1] else ""
+            if prev and prev not in " \t\n;&|()":
+                return command
+            stack.append((None, cmd_base, gh_sub, expect_jq))
             cmd_base, gh_sub, expect_jq = None, None, False
             out.append(c)
             i += 1
             continue
-        if c == "`":
-            if stack and stack[-1][4] == "`":
-                quote, cmd_base, gh_sub, expect_jq, _ = stack.pop()
-            else:
-                stack.append((None, cmd_base, gh_sub, expect_jq, "`"))
-                cmd_base, gh_sub, expect_jq = None, None, False
-            out.append(c)
-            i += 1
-            continue
         if c == ")":
-            if stack and stack[-1][4] == ")":
-                quote, cmd_base, gh_sub, expect_jq, _ = stack.pop()
-            else:
-                cmd_base, gh_sub, expect_jq = None, None, False
+            if not stack:
+                return command
+            quote, cmd_base, gh_sub, expect_jq = stack.pop()
             out.append(c)
             i += 1
             continue
@@ -4955,14 +4937,22 @@ def _mask_gh_jq_braces(command):
             out.append(c)
             i += 1
             continue
-        if c in " \t\r":
+        if c in " \t":
             out.append(c)
             i += 1
             continue
         j = i
-        while j < n and command[j] not in " \t\r\n;|&()'\"`\\":
+        while j < n and command[j] not in " \t\r\n;|&()'\"`\\<>":
             j += 1
+        if j == i:
+            out.append(c)
+            expect_jq = False
+            i += 1
+            continue
         word = command[i:j]
+        if (word in _GH_JQ_BAIL_WORDS or "${" in word or "((" in word or "[[" in word
+                or (word.endswith("$") and j < n and command[j] in "'\"")):
+            return command
         out.append(word)
         i = j
         if cmd_base is None:
@@ -4977,6 +4967,8 @@ def _mask_gh_jq_braces(command):
                 expect_jq = True
             else:
                 expect_jq = False
+    if quote or stack:
+        return command
     return "".join(out)
 
 

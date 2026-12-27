@@ -166,6 +166,20 @@ class RealAccessStillDenied(GuardCase):
             "echo $PWD && gh api repos/org/repo/commits/abc/status --jq '.statuses[] | {context, state}",
             "echo $PWD && D=vault/{keys,x}; cat $D/token",
             "gh api repos/org/repo/commits/abc/status --jq '.statuses[] | {context, state}' && echo $PWD && ls vault/keys",
+            # #3070 cold review regressions: quote-desync bypasses must fail closed.
+            "echo \\ #'\ngh api x --jq '; cat $PWD/vault/k{e,}ys/token #'",
+            "cat <<EOF\ngh api x --jq '\nEOF\ncat $PWD/vault/k{e,}ys/token # '",
+            "cat <<< \"'\" && gh api x --jq '; cat $PWD/vault/k{e,}ys/token #'",
+            "echo \"${x:-'}\" && gh api x --jq '; cat $PWD/vault/k{e,}ys/token #'",
+            "echo $'a' && gh api x --jq '; cat $PWD/vault/k{e,}ys/token #'",
+            "echo `echo \"'\"` && gh api x --jq '; cat $PWD/vault/k{e,}ys/token #'",
+            "echo \"a\"# '\ngh api x --jq '; cat $PWD/vault/k{e,}ys/token #'",
+            "cat >#'; gh api x --jq '; cat $PWD/vault/k{e,}ys/token #'",
+            "cat <(echo \"'\") && gh api x --jq '; cat $PWD/vault/k{e,}ys/token #'",
+            "case x in ')') gh api x --jq '; cat $PWD/vault/k{e,}ys/token #';; esac",
+            "gh() { eval \"$@\"; }; gh api x --jq '; cat $PWD/vault/k{e,}ys/token #'",
+            "shopt -s expand_aliases; alias gh=eval; gh api x --jq '; cat $PWD/vault/k{e,}ys/token #'",
+            "echo \"a\\\"b\" && gh api x --jq '; cat $PWD/vault/k{e,}ys/token #'",
         ):
             with self.subTest(command=command):
                 self.denied(command)

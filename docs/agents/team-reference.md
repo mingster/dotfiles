@@ -41,7 +41,7 @@ List each path under `## Allowed files` on its own line. `script/brief-lint.sh` 
 
 ## `guard-bash.py` single-quoted `--jq` filters
 
-`templates/agent-team/.claude/hooks/guard-bash.py` ignores `{` and `}` inside single-quoted `gh ... --jq` filter values (such as `--jq '.statuses[] | {context, state}'`) during the secrets-dir variable check, because Bash passes single-quoted arguments verbatim without brace expansion. Unquoted shell brace expansion, unclosed quotes, non-`gh` commands, and `gh` subcommands in `GH_RUNS_PROGRAMS` (`alias`, `extension`, `ext`) stay blocked as before.
+`templates/agent-team/.claude/hooks/guard-bash.py` ignores `{` and `}` inside single-quoted `gh ... --jq` filter values (such as `--jq '.statuses[] | {context, state}'`) during the secrets-dir variable check, because Bash passes single-quoted arguments verbatim without brace expansion. The scanner returns the command unchanged on any construct it does not model (backslashes, backticks, carriage returns, `<<`, `<(`, `>(`, `${`, `$'`, `$"`, `((`, `$((`, `[[`, `case`/`esac`, `alias`/`shopt`/`function`/`coproc`, glued `(`, `#` after `<`/`>`, or unbalanced quotes/parens), so unquoted brace expansion, non-`gh` commands, and `gh` subcommands in `GH_RUNS_PROGRAMS` (`alias`, `extension`, `ext`) fail closed.
 
 ## The ten roles
 
