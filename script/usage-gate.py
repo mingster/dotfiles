@@ -1491,7 +1491,7 @@ def _pause_matches(pause, provider, model, pool=None):
     return False
 
 
-def active_pause(provider, model, now, pool=None):
+def active_pause(provider, model, now, pool=None, include_runtime=True):
     """The active pause (merged from config and optional host-local runtime pauses) covering this
     provider/pool (or its model family when match_family is true), or None.
     When multiple pauses match, returns the one expiring latest. Corrupt runtime pause JSON fails closed."""
@@ -1503,7 +1503,8 @@ def active_pause(provider, model, now, pool=None):
     all_pauses = []
     if isinstance(cfg_pauses, list):
         all_pauses.extend(p for p in cfg_pauses if isinstance(p, dict))
-    all_pauses.extend(runtime_entries)
+    if include_runtime:
+        all_pauses.extend(runtime_entries)
     today = datetime.fromtimestamp(now).date()
     best = None
     best_until = -1.0
@@ -1808,6 +1809,8 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
     pause = active_pause(provider, model, now)
     if ceiling is None:
         ceiling = ceiling_for(provider, role)
+    remote_agy_status = None
+    remote_agy_host = remote_host(host) if provider == "antigravity" and host else None
     if pause:
         # Never let a host-local runtime pause block a multi-account Claude setup when another account has headroom.
         if provider == "claude" and pause.get("_source") and not pause.get("_corrupt"):
@@ -1817,6 +1820,12 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
                 all_entries = [(active_key, accts["active"]), *((o["id"], o) for o in accts["others"])]
                 if any(k not in accts["out"] and r["pct"] < ceiling for k, r in all_entries):
                     pause = None
+        # Nor let a coordinator host-local runtime pause block a remote Antigravity host with its own fresh quota file.
+        elif (provider == "antigravity" and remote_agy_host and pause.get("_source") and not pause.get("_corrupt")
+              and READERS[provider] is antigravity_reading):
+            remote_agy_status = _per_host_agy_status(remote_agy_host, now)
+            if remote_agy_status[0] in ("invalid_host", "signed_out", "ok"):
+                pause = active_pause(provider, model, now, include_runtime=False)
         if pause:
             return paused_result(provider, pause)
     if provider == "grok":
@@ -1824,10 +1833,10 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
     if provider == "claude" and (remote := remote_host(host)):
         return remote_claude_result(remote, cap, ceiling, now, per_worker=per_worker, auto=auto, role=role)
     if provider == "antigravity":
-        remote = remote_host(host) if host else None
+        remote = remote_agy_host
         if READERS[provider] is antigravity_reading:
             if remote:
-                status, path, data = _per_host_agy_status(remote, now)
+                status, path, data = remote_agy_status or _per_host_agy_status(remote, now)
                 if status == "invalid_host":
                     return {"provider": "antigravity", "host": remote, "verdict": "unknown",
                             "reason": f"invalid host name: {remote}", "source": STATE, "reading_age_min": None}
@@ -2641,14 +2650,22 @@ def main(argv=None):
             remote = remote_host(target_host) if target_host else None
             signed_out_path = None
             signed_out_at = None
+            has_remote_agy = False
             if READERS[name] is antigravity_reading:
                 if remote:
                     status, path, data = _per_host_agy_status(remote, now)
+                    if status == "invalid_host":
+                        for pool in ("claude", "gemini-flash", "gemini-pro"):
+                            out.append({"provider": f"{name}/{pool}", "host": remote, "verdict": "unknown",
+                                        "reason": f"invalid host name: {remote}", "source": STATE,
+                                        "reading_age_min": None})
+                        continue
                     if status == "signed_out":
                         pools = {}
                         signed_out_path, signed_out_at = path, data
                     elif status == "ok":
                         pools = data or {}
+                        has_remote_agy = True
                     else:
                         pools = antigravity_reading(now=now) or {}
                 else:
@@ -2663,6 +2680,8 @@ def main(argv=None):
                                 "reading_age_min": round((now - signed_out_at) / 60, 1), "signed_out": True})
                     continue
                 pause = active_pause(f"{name}/{pool}", None, now)
+                if pause and has_remote_agy and pause.get("_source") and not pause.get("_corrupt"):
+                    pause = active_pause(f"{name}/{pool}", None, now, include_runtime=False)
                 if pause:
                     out.append(paused_result(f"{name}/{pool}", pause))
                 else:

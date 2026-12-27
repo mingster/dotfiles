@@ -1043,13 +1043,21 @@ def publish_agy_quota(host, got):
     try:
         os.makedirs(dest_dir, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=dest_dir, prefix=".antigravity-quota.")
+        fd_owned = False
         try:
             os.chmod(tmp, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f = os.fdopen(fd, "w", encoding="utf-8")
+            fd_owned = True
+            with f:
                 json.dump(payload, f, indent=2)
                 f.write("\n")
             os.replace(tmp, dest)
         except OSError:
+            if not fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
                 os.unlink(tmp)
             except OSError:

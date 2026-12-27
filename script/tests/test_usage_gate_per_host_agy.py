@@ -115,7 +115,7 @@ class PerHostAgyUsageGateTest(unittest.TestCase):
         ug.BANNER_FILE = self._orig_banner
         ug.SSH = self._orig_ssh
 
-    def _cli(self, argv):
+    def _cli(self, argv, runtime_pauses=None):
         env = {
             "USAGE_GATE_STATE": str(self.state),
             "USAGE_GATE_CONFIG": str(self.cfg),
@@ -125,7 +125,7 @@ class PerHostAgyUsageGateTest(unittest.TestCase):
             "USAGE_GATE_PROJECT_PRESETS": "",
             "USAGE_GATE_SSH": "",
             "FLEET_PULL_CONFIG": str(self.fleet_pull),
-            "USAGE_GATE_RUNTIME_PAUSES": str(self.tmp / "no-runtime-pauses.json"),
+            "USAGE_GATE_RUNTIME_PAUSES": str(runtime_pauses or (self.tmp / "no-runtime-pauses.json")),
         }
         with mock.patch.dict(os.environ, env), \
                 mock.patch.object(ug, "this_host", return_value="coord"), \
@@ -235,6 +235,84 @@ class PerHostAgyUsageGateTest(unittest.TestCase):
         rc_out, rows_out = self._cli(["show", "--provider", "antigravity", "--host", "hostout", "--json"])
         self.assertEqual(rc_out, 0)
         self.assertTrue(all(r["verdict"] == "blocked" and r.get("signed_out") for r in rows_out))
+
+    def test_runtime_pause_does_not_block_remote_agy_but_fleet_and_corrupt_pause_still_do(self):
+        rt = self.tmp / "runtime-pauses.json"
+        _write_json(self.local_tele, _agy_doc(self.now, self.fut_iso, claude_wk=0, gemini_wk=50))
+        _write_json(self.state / "hosts" / "hostb" / "antigravity-quota.json",
+                    _agy_doc(self.now, self.fut_iso, claude_wk=99, gemini_wk=80))
+        _write_json(self.state / "hosts" / "hostb" / "claude-rate-limits.json",
+                    _claude_limit_doc(self.now, self.fut_ts, 100.0))
+        _write_json(rt, {"pauses": [{"provider": "antigravity/claude", "until": self.now + 7200, "reason": "local auto-pause"}]})
+
+        # Local check stays blocked by the host-local runtime pause.
+        rc_loc, res_loc = self._cli(["check", "--provider", "antigravity", "--model", "claude-opus-5-5-high"], runtime_pauses=rt)
+        self.assertEqual(rc_loc, 3)
+        self.assertTrue(res_loc.get("paused"))
+        self.assertTrue(res_loc.get("runtime_pause"))
+
+        # Missing remote file falls back to local and stays blocked by the host-local runtime pause.
+        rc_miss, res_miss = self._cli(["check", "--provider", "antigravity", "--model", "claude-opus-5-5-high", "--host", "hostmiss"], runtime_pauses=rt)
+        self.assertEqual(rc_miss, 3)
+        self.assertTrue(res_miss.get("paused"))
+
+        # Remote host with fresh per-host quota bypasses the host-local runtime pause in check, pick, and show.
+        rc_b, res_b = self._cli(["check", "--provider", "antigravity", "--model", "claude-opus-5-5-high", "--host", "hostb"], runtime_pauses=rt)
+        self.assertEqual(rc_b, 0)
+        self.assertEqual(res_b["verdict"], "allowed")
+        self.assertEqual(res_b["headroom"], 89.0)
+
+        rc_p, res_p = self._cli(["pick", "--role", "qa-sdet", "--avoid-family", "gemini", "--host", "hostb", "--json"], runtime_pauses=rt)
+        self.assertEqual(rc_p, 0)
+        self.assertEqual((res_p["selected"]["provider"], res_p["selected"]["model"]),
+                         ("antigravity", "claude-opus-5-5-high"))
+        self.assertEqual(res_p["selected"]["headroom"], 89.0)
+
+        rc_s, rows_s = self._cli(["show", "--provider", "antigravity", "--host", "hostb", "--json"], runtime_pauses=rt)
+        self.assertEqual(rc_s, 0)
+        by_pool = {r["provider"]: r for r in rows_s}
+        self.assertEqual(by_pool["antigravity/claude"]["verdict"], "allowed")
+        self.assertEqual(by_pool["antigravity/claude"]["headroom"], 89.0)
+
+        # A fleet-wide config pause (even shorter than the runtime pause) must still block remote hosts.
+        cfg_data = json.loads(self.cfg.read_text(encoding="utf-8"))
+        cfg_data["pauses"] = [{"provider": "antigravity/claude", "until": self.now + 3600, "reason": "fleet pause"}]
+        _write_json(self.cfg, cfg_data)
+        rc_fc, res_fc = self._cli(["check", "--provider", "antigravity", "--model", "claude-opus-5-5-high", "--host", "hostb"], runtime_pauses=rt)
+        self.assertEqual(rc_fc, 3)
+        self.assertTrue(res_fc.get("paused"))
+        self.assertNotIn("runtime_pause", res_fc)
+
+        rc_fs, rows_fs = self._cli(["show", "--provider", "antigravity", "--host", "hostb", "--json"], runtime_pauses=rt)
+        self.assertEqual(rc_fs, 0)
+        by_pool_fs = {r["provider"]: r for r in rows_fs}
+        self.assertEqual(by_pool_fs["antigravity/claude"]["verdict"], "blocked")
+        self.assertTrue(by_pool_fs["antigravity/claude"].get("paused"))
+        self.assertNotIn("runtime_pause", by_pool_fs["antigravity/claude"])
+
+        # Remove config pause; corrupt runtime pause file must fail closed for remote hosts too.
+        cfg_data.pop("pauses", None)
+        _write_json(self.cfg, cfg_data)
+        rt.write_text("{corrupt", encoding="utf-8")
+        rc_cc, res_cc = self._cli(["check", "--provider", "antigravity", "--model", "claude-opus-5-5-high", "--host", "hostb"], runtime_pauses=rt)
+        self.assertEqual(rc_cc, 3)
+        self.assertTrue(res_cc.get("runtime_pause_error"))
+
+        rc_cs, rows_cs = self._cli(["show", "--provider", "antigravity", "--host", "hostb", "--json"], runtime_pauses=rt)
+        self.assertEqual(rc_cs, 0)
+        self.assertTrue(all(r.get("runtime_pause_error") for r in rows_cs))
+
+    def test_show_invalid_host_returns_unknown_without_local_fallback(self):
+        _write_json(self.local_tele, _agy_doc(self.now, self.fut_iso, claude_wk=80, gemini_wk=70))
+        rt = self.tmp / "runtime-pauses.json"
+        _write_json(rt, {"pauses": [{"provider": "antigravity/claude", "until": self.now + 7200, "reason": "local auto-pause"}]})
+
+        rc, rows = self._cli(["show", "--provider", "antigravity", "--host", "../escape", "--json"], runtime_pauses=rt)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(r["verdict"] == "unknown" for r in rows), rows)
+        self.assertTrue(all(r["host"] == "../escape" for r in rows), rows)
+        self.assertTrue(all("invalid host name" in (r.get("reason") or "") for r in rows), rows)
 
 
 class WorkerPlacementPerHostAgyTest(unittest.TestCase):
@@ -511,6 +589,130 @@ class PrReviewRemoteAgyTest(unittest.TestCase):
         self.assertEqual(host, "hostb")
         self.assertEqual((sel["provider"], sel["model"]), ("antigravity", "claude-opus-5-5-high"))
         self.assertEqual(sel["headroom"], 89.0)
+
+    def test_pick_reviewer_probes_remote_on_same_family_fallback(self):
+        pr_review = (SCRIPT_DIR / "pr-review.sh").read_text(encoding="utf-8")
+        gp_start = pr_review.index("gate_pick() {")
+        end = pr_review.index("\nphase_started=$(now_s)", gp_start)
+        funcs_src = pr_review[gp_start:end]
+
+        stub_gate = self.tmp / "stub-gate.py"
+        stub_gate.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "if '--host' in args:\n"
+            "    host = args[args.index('--host') + 1]\n"
+            "    if host == 'hostb' and os.environ.get('REMOTE_OK') == '1':\n"
+            "        print(json.dumps({'selected': {'provider': 'antigravity', 'model': 'gemini-4-neon-high', "
+            "'verdict': 'allowed', 'headroom': 75.0, 'cli_args': ['-m', 'gemini-4-neon-high']}}))\n"
+            "        raise SystemExit(0)\n"
+            "    print(json.dumps({'selected': None}))\n"
+            "    raise SystemExit(3)\n"
+            "print(json.dumps({'selected': {'provider': 'claude', 'model': 'opus', 'same_family_fallback': True, "
+            "'verdict': 'allowed', 'headroom': 50.0, 'cli_args': ['--model', 'opus']}}))\n",
+            encoding="utf-8",
+        )
+        stub_gate.chmod(0o755)
+
+        runner = self.tmp / "run_pick_reviewer.sh"
+        runner.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f"gate={str(stub_gate)!r}\n"
+            "REVIEW_ROLE=reviewer\n"
+            f"PR_REVIEW_DIR={str(SCRIPT_DIR)!r}\n"
+            "no_ui_flag=\n"
+            "size_m_backend=0\n"
+            "author_family=claude\n"
+            "builder_agent=claude\n"
+            "builder_model=sonnet\n"
+            "review_failed=()\n"
+            "review_failed_hosts=()\n"
+            "review_host=\n"
+            + funcs_src
+            + '\npick_reviewer\n'
+            + 'printf "%s\\t%s\\t%s\\n" "$review_host" "$review_agent" "$review_model"\n',
+            encoding="utf-8",
+        )
+        runner.chmod(0o755)
+        base_env = {
+            **os.environ,
+            "FLEET_WATCH_CONFIG": str(self.fw_cfg),
+            "AGY_UNAVAILABLE_STATE": str(self.tmp / "agy-unavailable.json"),
+        }
+
+        # When remote hostb has cross-family headroom, route to hostb instead of local same-family fallback.
+        proc = subprocess.run(["bash", str(runner)], env={**base_env, "REMOTE_OK": "1"},
+                              capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rhost, agent, model = proc.stdout.rstrip("\n").split("\t")
+        self.assertEqual((rhost, agent, model), ("hostb", "antigravity", "gemini-4-neon-high"))
+
+        # When no remote host has headroom, retain the local same-family fallback pick.
+        proc_fb = subprocess.run(["bash", str(runner)], env={**base_env, "REMOTE_OK": "0"},
+                                 capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(proc_fb.returncode, 0, proc_fb.stderr)
+        rhost_fb, agent_fb, model_fb = proc_fb.stdout.rstrip("\n").split("\t")
+        self.assertEqual((rhost_fb, agent_fb, model_fb), ("", "claude", "opus"))
+
+    def test_review_run_invoke_sets_path_over_remote_ssh(self):
+        pr_review = (SCRIPT_DIR / "pr-review.sh").read_text(encoding="utf-8")
+        start = pr_review.index("review_run_invoke() {")
+        end = pr_review.index("\n  case \"$REVIEW_RUN_AGENT\" in\n    claude)", start)
+        # Include the whole function up to its closing brace.
+        next_fn = pr_review.index("\n}", end)
+        func_src = pr_review[start:next_fn + 2]
+
+        fake_home = self.tmp / "remote-home"
+        local_bin = fake_home / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        fake_claude = local_bin / "claude"
+        fake_claude.write_text("#!/usr/bin/env bash\nprintf 'claude_path=%s\\n' \"$PATH\"\n", encoding="utf-8")
+        fake_claude.chmod(0o755)
+        agy_bin_dir = fake_home / "dotfiles" / "bin"
+        agy_bin_dir.mkdir(parents=True)
+        fake_agy = agy_bin_dir / "agy"
+        fake_agy.write_text("#!/usr/bin/env bash\nprintf 'agy_path=%s\\n' \"$PATH\"\n", encoding="utf-8")
+        fake_agy.chmod(0o755)
+
+        stub_ssh = self.tmp / "stub-ssh.sh"
+        stub_ssh.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            "# Drop ssh flags (-o opt -o opt host) and execute the remote command with stripped PATH.\n"
+            "shift 5\n"
+            f"HOME={str(fake_home)!r} PATH=/usr/bin:/bin eval \"$1\"\n",
+            encoding="utf-8",
+        )
+        stub_ssh.chmod(0o755)
+
+        workdir = self.tmp / "workdir"
+        workdir.mkdir()
+        (workdir / "file.txt").write_text("hello", encoding="utf-8")
+
+        runner = self.tmp / "run_invoke.sh"
+        runner.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            + func_src
+            + '\nREVIEW_RUN_ARGS=(--model opus)\n'
+            + 'review_run_invoke\n',
+            encoding="utf-8",
+        )
+        runner.chmod(0o755)
+
+        expected_prefix = f"{fake_home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:"
+        for agent, marker in (("claude", "claude_path="), ("antigravity", "agy_path=")):
+            env = {
+                **os.environ,
+                "PR_REVIEW_SSH": str(stub_ssh),
+                "REVIEW_RUN_AGENT": agent,
+                "REVIEW_RUN_MODEL": "opus" if agent == "claude" else "gemini-4-neon-high",
+                "REVIEW_RUN_PROMPT": "review prompt",
+                "REVIEW_RUN_WORKDIR": str(workdir),
+                "REVIEW_RUN_HOST": "hostb",
+            }
+            proc = subprocess.run(["bash", str(runner)], env=env, capture_output=True, text=True, timeout=30, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(marker + expected_prefix, proc.stdout)
 
 
 if __name__ == "__main__":

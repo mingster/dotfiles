@@ -484,7 +484,7 @@ review_run_invoke() {
     prompt_f="$REVIEW_RUN_WORKDIR/.pr-review-prompt.txt"
     errf=$(mktemp)
     printf '%s' "$REVIEW_RUN_PROMPT" >"$prompt_f"
-    remote_cmd="set -euo pipefail; rdir=\$(mktemp -d); trap 'rm -rf \"\$rdir\"' EXIT; tar -xzf - -C \"\$rdir\"; p=\$(cat \"\$rdir/.pr-review-prompt.txt\"); cd \"\$rdir\"; case ${q_agent} in antigravity) \"\$HOME/dotfiles/bin/agy\"${q_args} --dangerously-skip-permissions -p \"\$p\" ;; claude) claude -p \"\$p\"${q_args} --allowedTools Read,Grep,Glob --disallowedTools Bash,Edit,Write,WebFetch,WebSearch ;; *) exit 1 ;; esac"
+    remote_cmd="set -euo pipefail; export PATH=\"\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH\"; rdir=\$(mktemp -d); trap 'rm -rf \"\$rdir\"' EXIT; tar -xzf - -C \"\$rdir\"; p=\$(cat \"\$rdir/.pr-review-prompt.txt\"); cd \"\$rdir\"; case ${q_agent} in antigravity) \"\$HOME/dotfiles/bin/agy\"${q_args} --dangerously-skip-permissions -p \"\$p\" ;; claude) claude -p \"\$p\"${q_args} --allowedTools Read,Grep,Glob --disallowedTools Bash,Edit,Write,WebFetch,WebSearch ;; *) exit 1 ;; esac"
     out=$(tar -czf - -C "$REVIEW_RUN_WORKDIR" . | "${PR_REVIEW_SSH:-ssh}" -o BatchMode=yes -o ConnectTimeout=8 "$REVIEW_RUN_HOST" "bash -c $(printf '%q' "$remote_cmd")" 2>"$errf") || status=$?
     rm -f "$prompt_f"
     printf '%s\n' "$out"
@@ -1227,12 +1227,18 @@ adopt_pick() { # <selected json>
 # Picks the reviewer from the gate, skipping every pair in review_failed and the extra --failed arguments. With
 # pick_soft=1 an empty pick returns 1 instead of ending the run.
 pick_reviewer() {
-  local pick="" remote_pick="" cross=(--avoid-family "$author_family" ${builder_model:+--avoid-model "$builder_model"})
+  local pick="" fallback_pick="" remote_pick="" cross=(--avoid-family "$author_family" ${builder_model:+--avoid-model "$builder_model"})
   review_host=""
   if [ -x "$gate" ] || [ -f "$gate" ]; then
     # #2525: Grok is not a Strong reviewer, so the size:M backend lane skips it while another provider has room.
     [ "$size_m_backend" -eq 0 ] || pick=$(gate_pick "${cross[@]}" --avoid-provider grok "$@")
     [ -n "$pick" ] || pick=$(gate_pick "${cross[@]}" "$@")
+    # If the local gate degraded to a same-family-different-model pick, hold it aside so we probe
+    # remote fleet hosts for a cross-family reviewer first (#3082).
+    if [ -n "$pick" ] && [ "$(jq -r '.same_family_fallback // false' <<<"$pick")" = "true" ]; then
+      fallback_pick=$pick
+      pick=""
+    fi
     # When local cross-family reviewers are exhausted, check remote fleet hosts with headroom
     # before degrading to same-family-different-model fallback (#3082).
     if [ -z "$pick" ]; then
@@ -1241,6 +1247,8 @@ pick_reviewer() {
         review_host=${remote_pick%%$'\t'*}
         pick=${remote_pick#*$'\t'}
         echo "pr-review: routing review to remote host $review_host (local pool exhausted)" >&2
+      elif [ -n "$fallback_pick" ]; then
+        pick=$fallback_pick
       fi
     fi
     # When no other family has room, fall back once without --avoid-family for reviewer_strong,
