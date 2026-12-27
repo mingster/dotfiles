@@ -93,6 +93,11 @@ ORCA = os.environ.get("USAGE_GATE_ORCA", "orca")
 SSH = os.environ.get("USAGE_GATE_SSH", "ssh")
 NOT_GATED = ()
 CONFIG = os.environ.get("USAGE_GATE_CONFIG", os.path.join(os.path.dirname(os.path.abspath(__file__)), "usage-gate.config.json"))
+RUNTIME_PAUSES = os.environ.get(
+    "USAGE_GATE_RUNTIME_PAUSES",
+    os.path.join(os.environ.get("XDG_STATE_HOME") or HOME + "/.local/state",
+                 "agent-team", "usage-gate-runtime-pauses.json"),
+)
 LAUNCHES = os.environ.get("WORKER_STARTUP_STATE", HOME + "/.local/state/worker-startup") + "/launches"
 CURSOR_URL = "https://cursor.com/api/usage-summary"
 CURSOR_PERIOD_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage"
@@ -1212,41 +1217,123 @@ def antigravity_result(pools, ceiling, now, model=None, pool=None, reserve=0.0, 
     return result
 
 
-def active_pause(provider, model, now):
-    """The config pause covering this provider (or its model family when match_family is true), or None.
-    It lasts until local midnight starting `until`."""
-    pauses = load_config().get("pauses", [])
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$"
+)
+
+
+def _pause_until_epoch(raw):
+    """Parse a pause `until` value: YYYY-MM-DD (local midnight), ISO-8601 datetime, or finite unix epoch."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        value = float(raw)
+        return value if math.isfinite(value) else None
+    if isinstance(raw, str):
+        if _DATE_ONLY_RE.match(raw):
+            try:
+                until_dt = datetime.strptime(raw, "%Y-%m-%d")
+                if until_dt.strftime("%Y-%m-%d") != raw:
+                    return None
+                return until_dt.timestamp()
+            except (ValueError, OverflowError, OSError):
+                return None
+        if _ISO_DATETIME_RE.match(raw):
+            try:
+                return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+            except (ValueError, OverflowError, OSError):
+                return None
+    return None
+
+
+def _pause_active(until_raw, now):
+    """True while a pause `until` value is still in the future. Date-only YYYY-MM-DD lasts until local midnight."""
+    if isinstance(until_raw, str) and _DATE_ONLY_RE.match(until_raw):
+        try:
+            until_dt = datetime.strptime(until_raw, "%Y-%m-%d")
+            until_dt.timestamp()
+        except (ValueError, OverflowError, OSError):
+            return False
+        if until_dt.strftime("%Y-%m-%d") != until_raw:
+            return False
+        return datetime.fromtimestamp(now).date() < until_dt.date()
+    ts = _pause_until_epoch(until_raw)
+    return ts is not None and now < ts
+
+
+def load_runtime_pauses(path=None):
+    """Load optional host-local runtime pauses. Missing file returns []; corrupt/invalid JSON warns and returns []."""
+    target = path or RUNTIME_PAUSES
+    if not target:
+        return []
+    try:
+        with open(target, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        print(f"usage-gate: ignoring unreadable or invalid runtime pauses file: {target}", file=sys.stderr)
+        return []
+    if isinstance(data, dict):
+        pauses = data.get("pauses")
+    elif isinstance(data, list):
+        pauses = data
+    else:
+        pauses = None
+    if not isinstance(pauses, list):
+        print(f"usage-gate: ignoring invalid runtime pauses file (expected pauses list): {target}", file=sys.stderr)
+        return []
+    return pauses
+
+
+def _match_pause_list(pauses, source, provider, model, now):
+    """Return the first active matching pause dict (tagged with _source) from pauses, or None."""
     if not isinstance(pauses, list):
         return None
-    today = datetime.fromtimestamp(now).date()
+    pool_target = None
+    if provider == "antigravity" and model:
+        pool = antigravity_pool(model)
+        if pool:
+            pool_target = f"antigravity/{pool}"
+    whole_agy = provider.startswith("antigravity/")
     family_name = None
     for pause in pauses:
         if not isinstance(pause, dict):
             continue
         target, until = pause.get("provider"), pause.get("until")
-        if not isinstance(target, str) or not isinstance(until, str):
+        if not isinstance(target, str) or not target:
             continue
-        try:
-            until_dt = datetime.strptime(until, "%Y-%m-%d")
-            until_dt.timestamp()
-        except (ValueError, OverflowError, OSError):
+        if not _pause_active(until, now):
             continue
-        if until_dt.strftime("%Y-%m-%d") != until or today >= until_dt.date():
-            continue
-        if target == provider:
-            return pause
-        if pause.get("match_family") is True:
+        matched = (target == provider
+                   or (pool_target is not None and target == pool_target)
+                   or (whole_agy and target == "antigravity"))
+        if not matched and pause.get("match_family") is True:
             if family_name is None:
                 family_name = model_family(provider, model)
-            if family_name is not None and target == family_name:
-                return pause
+            matched = family_name is not None and target == family_name
+        if matched:
+            return {**pause, "_source": source}
     return None
 
 
+def active_pause(provider, model, now):
+    """The config or host-local runtime pause covering this provider (or pool / model family), or None.
+    Date-only YYYY-MM-DD pauses last until local midnight starting `until`; timestamp pauses last until `until`."""
+    hit = _match_pause_list(load_config().get("pauses", []), CONFIG, provider, model, now)
+    if hit:
+        return hit
+    runtime_path = RUNTIME_PAUSES
+    return _match_pause_list(load_runtime_pauses(runtime_path), runtime_path, provider, model, now)
+
+
 def paused_result(provider, pause):
-    until = datetime.strptime(pause["until"], "%Y-%m-%d").timestamp()
-    reason = f"paused until {pause['until']}" + (f": {pause['reason']}" if pause.get("reason") else "")
-    return {"provider": provider, "verdict": "blocked", "reason": reason, "source": CONFIG,
+    until = _pause_until_epoch(pause["until"])
+    until_label = pause["until"] if isinstance(pause["until"], str) else local(until)
+    reason = f"paused until {until_label}" + (f": {pause['reason']}" if pause.get("reason") else "")
+    return {"provider": provider, "verdict": "blocked", "reason": reason,
+            "source": pause.get("_source") or CONFIG,
             "reading_age_min": None, "blocked_until": until, "blocked_until_local": local(until)}
 
 
@@ -2256,10 +2343,16 @@ def main(argv=None):
     for name in names:
         if name == "antigravity" and a.cmd == "show":
             pools = READERS[name]() or {}
+            now = time.time()
             running, points = running_reserve(name, a.reserve) if pools else (None, 0.0)
-            out.extend(antigravity_result(pools, a.ceiling or ceiling_for(name, a.role), time.time(), pool=pool,
-                                         reserve=points, running=running)
-                       for pool in ("claude", "gemini-flash", "gemini-pro"))
+            for pool in ("claude", "gemini-flash", "gemini-pro"):
+                pool_name = f"antigravity/{pool}"
+                pause = active_pause(pool_name, None, now)
+                if pause:
+                    out.append(paused_result(pool_name, pause))
+                else:
+                    out.append(antigravity_result(pools, a.ceiling or ceiling_for(name, a.role), now, pool=pool,
+                                                  reserve=points, running=running))
         else:
             row = run(name, a.cap, a.ceiling, per_worker=a.reserve, model=a.model, auto=a.auto, role=a.role,
                       **({"host": target_host} if name in ("grok", "claude") and target_host else {}))

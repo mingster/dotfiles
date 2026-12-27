@@ -19,7 +19,7 @@
 #
 # --auto-heal runs script/fleet-health-heal.sh once on each host with a recoverable finding: a Claude account of another
 # organization, at 99 percent or with no reading, a Node that is missing or not the pinned one, dead worktrees, LOW_DISK,
-# a bad wrap-up-daily, orca_daemon_mismatch on an idle host, a dead runner. Each such host is then checked again, so the
+# a bad wrap-up-daily, orca_daemon_mismatch on an idle host, a dead runner, support_bots, or ai_quota. Each such host is then checked again, so the
 # reports show the state after it. The JSON gets heals [{host, check, action, status, detail}] with status healed, failed
 # or deferred, and the Markdown gets "## Auto-recovery".
 #
@@ -295,6 +295,8 @@ try:
         print("support_bots ok")
     else:
         for f in faults:
+            if f.get("kind") == "ai_quota":
+                continue
             lvl = f.get("level") or "P1"
             kind = f.get("kind") or "check"
             target = f.get("target") or "unknown"
@@ -305,6 +307,44 @@ except (ValueError, TypeError, AttributeError):
     print("support_bot P1 support-bot-health.sh returned invalid JSON [heal_class=escalate]")
 ' 2>/dev/null || echo "support_bot P1 support-bot-health.sh output unreadable [heal_class=escalate]"
   echo "support_bots_read 1"
+}
+
+probe_ai_quota() { # <dotfiles> <uname -s>
+  local dotfiles=$1 os=$2 cfg=${SUPPORT_BOT_HEALTH_CONFIG:-$HOME/.config/agent-team/support-bot-health.json} gate out rc=0
+  if [ ! -f "$dotfiles/script/support-bot-health.sh" ]; then
+    printf '%s\n' "ai_quota skip support-bot-health.sh missing" "ai_quota_read 1"
+    return 0
+  fi
+  gate=${FLEET_HEALTH_USAGE_GATE:-$dotfiles/script/usage-gate.py}
+  if [ ! -f "$gate" ]; then
+    printf '%s\n' "ai_quota skip usage-gate.py not installed" "ai_quota_read 1"
+    return 0
+  fi
+  out=$(bounded 30 env SUPPORT_BOT_HEALTH_OS="$os" SUPPORT_BOT_HEALTH_USAGE_GATE="$gate" \
+    bash "$dotfiles/script/support-bot-health.sh" --if-configured --config "$cfg" --check-ai-quota --json 2>/dev/null) || rc=$?
+  if [ "$rc" != 0 ] && [ "$rc" != 1 ]; then
+    printf '%s\n' "ai_quota_fault P1 usage-gate: support-bot-health.sh --check-ai-quota failed (exit $rc) [heal_class=escalate]" "ai_quota_read 1"
+    return 0
+  fi
+  printf '%s\n' "$out" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    checks = [c for c in (data.get("checks") or []) if isinstance(c, dict) and c.get("kind") == "ai_quota"]
+    for c in checks:
+        lvl = c.get("level") or "ok"
+        if lvl in ("P0", "P1", "P2"):
+            target = c.get("target") or "unknown"
+            detail = c.get("detail") or c.get("code") or "fault"
+            hc = c.get("heal_class") or "escalate"
+            print(f"ai_quota_fault {lvl} {target}: {detail} [heal_class={hc}]")
+        elif lvl == "ok":
+            ok_detail = c.get("detail") or c.get("target") or "ok"
+            print(f"ai_quota_ok {ok_detail}")
+except (ValueError, TypeError, AttributeError):
+    print("ai_quota_fault P1 usage-gate: support-bot-health.sh returned invalid JSON [heal_class=escalate]")
+' 2>/dev/null || echo "ai_quota_fault P1 usage-gate: support-bot-health.sh output unreadable [heal_class=escalate]"
+  echo "ai_quota_read 1"
 }
 
 probe_host_check() { # <dotfiles> <db targets>
@@ -339,6 +379,7 @@ probe_main() { # <db targets> <repo>...
   done
   { work=$(probe_worktrees "$dotfiles" "$@"); [ -z "$work" ] || printf '%s\n' "$work"; echo "worktrees_read 1"; } &
   { work=$(probe_support_bots "$dotfiles" "$os"); [ -z "$work" ] || printf '%s\n' "$work"; } &
+  { work=$(probe_ai_quota "$dotfiles" "$os"); [ -z "$work" ] || printf '%s\n' "$work"; } &
   { work=$(probe_host_check "$dotfiles" "$db"); [ -z "$work" ] || printf '%s\n' "$work"; } &
   wait
 }
@@ -580,6 +621,25 @@ def check_support_bots(got):
     return level, "; ".join(details)
 
 
+def check_ai_quota(got):
+    """One ai_quota row summarizing provider headroom and exhaustion blocks."""
+    if "ai_quota_read" not in got:
+        return "P2", "AI quota check did not finish"
+    skip_rows = got.get("ai_quota", [])
+    if skip_rows and skip_rows[0].startswith("skip"):
+        detail = skip_rows[0].partition(" ")[2] or "AI quota check skipped"
+        return "skip", detail
+    faults = [v for v in got.get("ai_quota_fault", []) if v.startswith(("P0 ", "P1 ", "P2 "))]
+    ok_rows = got.get("ai_quota_ok", [])
+    if not faults:
+        return "ok", "; ".join(ok_rows) or "all AI provider pools healthy"
+    level = "P0" if any(v.startswith("P0 ") for v in faults) else "P1" if any(v.startswith("P1 ") for v in faults) else "P2"
+    details = [re.sub(r"\s*\[heal_class=[^\]]+\]$", "", v.split(" ", 1)[1]) for v in faults]
+    if ok_rows:
+        details.extend(ok_rows)
+    return level, "; ".join(details)
+
+
 def check_browsers(got, facts):
     count = number(got, "orphan_browsers")
     if count is None:
@@ -697,6 +757,7 @@ def check_all(host):
         rows.append(("browsers", *check_browsers(got, facts)))
         rows.append(("launchagents", *check_launchagents(got)))
         rows.append(("support_bots", *check_support_bots(got)))
+        rows.append(("ai_quota", *check_ai_quota(got)))
         rows.append(("claude", *check_claude(got, host, agents)))
         rows.append(("agy", *check_agy(got, agents)))
         rows.append(("gh", *login(got, "gh", "gh auth status")))
@@ -747,6 +808,8 @@ def recoverable(got, agents, facts, checks):
         found["runners"] = [arg for name in dead for arg in ("--runner", name)]
     if any(re.search(r"\[heal_class=(bootstrap|kickstart|recreate_terminal)\]$", v) for v in got.get("support_bot", [])):
         found["support_bots"] = []
+    if any(re.search(r"\[heal_class=auto_pause_provider\]$", v) for v in got.get("ai_quota_fault", [])):
+        found["ai_quota"] = []
     return found
 
 

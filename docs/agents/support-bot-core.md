@@ -238,8 +238,9 @@ Alerting does not depend on Elon or local SMTP.
 * Required Orca sender terminals appear in `orca terminal list --json`.
 * Required macOS Keychain service names exist via `security find-generic-password -s <service>` without `-w` or `-g` (presence only, output discarded).
 * Configured `SOUL.md` files match their repo source SHA-256 (reports drift using 12-char hash prefixes only).
+* AI provider quota via `usage-gate.py show --json` (zero LLM calls) when `ai_quota` is present in config or `--check-ai-quota` is passed. Committed pauses in `script/usage-gate.config.json` are skipped as intentional. Exhausted pools with a known future reset timestamp report `P1` (`auto_pause_provider`), exhausted pools without a reset timestamp or low headroom below `low_headroom_pct` (default `10.0`) report `P1` (`escalate`), and zero usable pools report `P0` (`escalate`).
 
-Exit `0` when all checks pass (or `--if-configured` with no config file), `1` when any P0/P1 fault remains after optional `--auto-heal`, and `2` on usage or config error.
+Exit `0` when all checks pass (or `--if-configured` with no config file and without `--check-ai-quota`), `1` when any P0/P1 fault remains after optional `--auto-heal`, and `2` on usage or config error.
 
 ### Bounded auto-heal vs escalate
 
@@ -248,7 +249,8 @@ With `--auto-heal`, each recoverable fault fingerprint gets at most 1 attempt ac
 * Unloaded required plist: `launchctl bootstrap` once.
 * Loaded but stopped required plist: `launchctl kickstart -k` once.
 * Missing sender terminal or `no_sender_terminal`: `orca terminal create --keep-open` (if missing) and `launchctl kickstart -k` once. When the terminal is already present and the LaunchAgent is already running, kickstart is skipped.
-* Auth and non-recoverable faults (`returned error: 401`, `password authentication failed`, missing Keychain send token, `operator_not_configured`, `Send authorization required`, `SOUL.md` drift, log staleness): marked `escalate` and never retried.
+* Ceiling-exhausted AI provider pool with a known future reset timestamp: writes a host-local entry to `${XDG_STATE_HOME:-~/.local/state}/agent-team/usage-gate-runtime-pauses.json` (overridable via `USAGE_GATE_RUNTIME_PAUSES` or `SUPPORT_BOT_HEALTH_RUNTIME_PAUSES`) without touching `script/usage-gate.config.json`, removes expired runtime pauses automatically, and waits until reset before retrying. Invalid or corrupt runtime pause JSON never crashes `usage-gate.py`.
+* Auth and non-recoverable faults (`returned error: 401`, `password authentication failed`, missing Keychain send token, `operator_not_configured`, `Send authorization required`, `SOUL.md` drift, log staleness, quota exhaustion with no reset timestamp, low headroom, zero usable pools): marked `escalate` and never retried.
 * Any fault whose fingerprint already appears in `heal_attempts` is reported as `escalate` so neither cron nor `script/fleet-health-check.sh` repeats the heal.
 
 ### Direct owner alerting
@@ -259,7 +261,7 @@ With `--alert`, state is stored in `${XDG_STATE_HOME:-~/.local/state}/agent-team
 * Repeated runs with the same active fault do not re-alert.
 * When the fault clears, 1 recovery notice is sent, the GitHub issue is closed if present, and the fingerprint is removed from state.
 
-`script/fleet-health-check.sh` calls `script/support-bot-health.sh` when the config file exists on a host (gracefully skipped when absent) and folds any P1 fault into `support_bots`. `script/fleet-health-heal.sh support_bots` runs `--auto-heal` only when at least one recoverable fault is present (`escalate` faults never trigger heal).
+`script/fleet-health-check.sh` calls `script/support-bot-health.sh` when the config file exists on a host (gracefully skipped when absent) and folds any non-quota P1 fault into `support_bots`. It also calls `script/support-bot-health.sh --check-ai-quota` to report an `ai_quota` row summarizing provider headroom and exhaustion blocks. `script/fleet-health-heal.sh support_bots` runs `--auto-heal` only when at least one recoverable support-bot fault is present, and `script/fleet-health-heal.sh ai_quota` runs bounded auto-pause only when at least one ceiling-exhausted provider has a known future reset timestamp (`escalate` faults never trigger heal).
 
 ### Config schema example
 
@@ -268,6 +270,10 @@ Keep host-local config outside git at `~/.config/agent-team/support-bot-health.j
 ```json
 {
   "schema": 1,
+  "ai_quota": {
+    "enabled": true,
+    "low_headroom_pct": 10.0
+  },
   "launchagents": [
     {
       "label": "com.example.project-a.mail-watch",

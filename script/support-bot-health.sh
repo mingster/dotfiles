@@ -3,31 +3,33 @@
 # for support-bot LaunchAgents (#3071).
 #
 # Usage: support-bot-health.sh [--config <path>] [--state <path>] [--host <host>]
-#          [--auto-heal] [--alert] [--json | --check] [--if-configured]
+#          [--check-ai-quota] [--auto-heal] [--alert] [--json | --check] [--if-configured]
 #   --config <path>   Host-local config JSON (default ~/.config/agent-team/support-bot-health.json)
 #   --state <path>    Alert dedupe state JSON (default ${XDG_STATE_HOME:-~/.local/state}/agent-team/support-bot-health-state.json)
 #   --host <host>     Run this check on a remote host via ssh stdin
+#   --check-ai-quota  Enable the AI quota check even without an ai_quota block in config
 #   --auto-heal       Attempt at most one bounded recovery per recoverable fault, then re-check
 #   --alert           Send one deduped direct alert per new P0/P1 fault and one recovery notice when cleared
 #   --json            Print report as JSON
 #   --check           Print only P0/P1 faults (silent when healthy)
-#   --if-configured   Exit 0 silently when the config file is absent
+#   --if-configured   Exit 0 silently when the config file is absent (unless --check-ai-quota is given)
 #   -h, --help        Show this help
 # Exit 0 healthy (or skipped by --if-configured), 1 at least one P0/P1 fault remains, 2 usage or config error.
 #
 # Env / test seams:
-#   SUPPORT_BOT_HEALTH_CONFIG     Default config path
-#   SUPPORT_BOT_HEALTH_STATE      Default state path
-#   SUPPORT_BOT_HEALTH_LAUNCHCTL  launchctl binary (default launchctl)
-#   SUPPORT_BOT_HEALTH_ORCA       orca binary (default orca)
-#   SUPPORT_BOT_HEALTH_SECURITY   security binary (default security)
-#   SUPPORT_BOT_HEALTH_GH         gh binary (default gh)
-#   SUPPORT_BOT_HEALTH_SSH        ssh binary for --host (default ssh)
-#   SUPPORT_BOT_HEALTH_ALERT_CMD  Direct push command override
-#   SUPPORT_BOT_HEALTH_OS         OS name override (default uname -s)
-#   SUPPORT_BOT_HEALTH_UID        UID override (default id -u)
-#   SUPPORT_BOT_HEALTH_HOST       Host name override (default hostname -s)
-#   SUPPORT_BOT_HEALTH_NOW        Unix timestamp override for deterministic staleness checks
+#   SUPPORT_BOT_HEALTH_CONFIG          Default config path
+#   SUPPORT_BOT_HEALTH_STATE           Default state path
+#   SUPPORT_BOT_HEALTH_LAUNCHCTL       launchctl binary (default launchctl)
+#   SUPPORT_BOT_HEALTH_ORCA            orca binary (default orca)
+#   SUPPORT_BOT_HEALTH_SECURITY        security binary (default security)
+#   SUPPORT_BOT_HEALTH_GH              gh binary (default gh)
+#   SUPPORT_BOT_HEALTH_USAGE_GATE      usage-gate.py path override
+#   SUPPORT_BOT_HEALTH_RUNTIME_PAUSES  runtime pause JSON path override
+#   SUPPORT_BOT_HEALTH_ALERT_CMD       Direct push command override
+#   SUPPORT_BOT_HEALTH_OS              OS name override (default uname -s)
+#   SUPPORT_BOT_HEALTH_UID             UID override (default id -u)
+#   SUPPORT_BOT_HEALTH_HOST            Host name override (default hostname -s)
+#   SUPPORT_BOT_HEALTH_NOW             Unix timestamp override for deterministic staleness checks
 #
 # Security: never calls `security` with -w/-g, never prints raw log lines, and redacts secret-like text.
 set -uo pipefail
@@ -38,6 +40,7 @@ die() { echo "support-bot-health: $*" >&2; exit 2; }
 config_path="${SUPPORT_BOT_HEALTH_CONFIG:-$HOME/.config/agent-team/support-bot-health.json}"
 state_path="${SUPPORT_BOT_HEALTH_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team/support-bot-health-state.json}"
 remote_host=""
+check_ai_quota=0
 auto_heal=0
 do_alert=0
 view="summary"
@@ -54,6 +57,7 @@ while [ $# -gt 0 ]; do
     --host)
       [ -n "${2:-}" ] || die "--host needs a host name"
       remote_host=$2; shift 2 ;;
+    --check-ai-quota) check_ai_quota=1; shift ;;
     --auto-heal) auto_heal=1; shift ;;
     --alert) do_alert=1; shift ;;
     --json | --check)
@@ -73,6 +77,7 @@ if [ -n "$remote_host" ]; then
     esac
     ssh_cmd="${SUPPORT_BOT_HEALTH_SSH:-ssh}"
     remote_args=()
+    [ "$check_ai_quota" = 0 ] || remote_args+=(--check-ai-quota)
     [ "$auto_heal" = 0 ] || remote_args+=(--auto-heal)
     [ "$do_alert" = 0 ] || remote_args+=(--alert)
     [ "$view" = summary ] || remote_args+=("--$view")
@@ -89,9 +94,17 @@ fi
 
 command -v python3 >/dev/null 2>&1 || die "python3 is required"
 
-python3 - "$config_path" "$state_path" "$auto_heal" "$do_alert" "$view" "$if_configured" <<'PY'
+script_dir=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+  script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+fi
+default_usage_gate="${SUPPORT_BOT_HEALTH_USAGE_GATE:-${script_dir:+$script_dir/usage-gate.py}}"
+[ -n "$default_usage_gate" ] || default_usage_gate="$HOME/dotfiles/script/usage-gate.py"
+
+python3 - "$config_path" "$state_path" "$auto_heal" "$do_alert" "$view" "$if_configured" "$check_ai_quota" "$default_usage_gate" <<'PY'
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -109,6 +122,8 @@ AUTO_HEAL = sys.argv[3] == "1"
 DO_ALERT = sys.argv[4] == "1"
 VIEW = sys.argv[5]
 IF_CONFIGURED = sys.argv[6] == "1"
+CHECK_AI_QUOTA_FLAG = sys.argv[7] == "1"
+DEFAULT_USAGE_GATE = sys.argv[8]
 
 ENV = os.environ
 LAUNCHCTL = ENV.get("SUPPORT_BOT_HEALTH_LAUNCHCTL") or "launchctl"
@@ -217,8 +232,177 @@ def fingerprint(host, kind, target, code):
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
+DEFAULT_LOW_HEADROOM_PCT = 10.0
+DEFAULT_RUNTIME_PAUSES = os.path.join(
+    ENV.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+    "agent-team",
+    "usage-gate-runtime-pauses.json",
+)
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$"
+)
+
+
+def parse_epoch(raw):
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if math.isfinite(val) else None
+    if isinstance(raw, str):
+        if _DATE_ONLY_RE.match(raw):
+            try:
+                dt = datetime.strptime(raw, "%Y-%m-%d")
+                return dt.timestamp() if dt.strftime("%Y-%m-%d") == raw else None
+            except (ValueError, OverflowError, OSError):
+                return None
+        if _ISO_DATETIME_RE.match(raw):
+            try:
+                return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+            except (ValueError, OverflowError, OSError):
+                return None
+    return None
+
+
+def ai_quota_enabled(cfg):
+    if CHECK_AI_QUOTA_FLAG:
+        return True
+    block = cfg.get("ai_quota")
+    if isinstance(block, bool):
+        return block
+    if isinstance(block, dict):
+        return block.get("enabled", True) is not False
+    return False
+
+
+def ai_quota_cfg(cfg):
+    block = cfg.get("ai_quota")
+    return block if isinstance(block, dict) else {}
+
+
+def resolve_usage_gate(cfg):
+    raw = ENV.get("SUPPORT_BOT_HEALTH_USAGE_GATE") or ai_quota_cfg(cfg).get("usage_gate") or DEFAULT_USAGE_GATE
+    return expand(raw)
+
+
+def resolve_runtime_pauses(cfg):
+    raw = (
+        ENV.get("SUPPORT_BOT_HEALTH_RUNTIME_PAUSES")
+        or ENV.get("USAGE_GATE_RUNTIME_PAUSES")
+        or ai_quota_cfg(cfg).get("runtime_pauses")
+        or DEFAULT_RUNTIME_PAUSES
+    )
+    return expand(raw)
+
+
+def _same_path(left, right):
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    try:
+        return os.path.realpath(left) == os.path.realpath(right)
+    except OSError:
+        return False
+
+
+def load_runtime_pauses(path):
+    """Return (entries, error_str_or_None). Missing file is ([], None); corrupt JSON returns ([], reason)."""
+    if not os.path.isfile(path):
+        return [], None
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return [], "runtime pause file is unreadable or malformed"
+    if isinstance(data, dict):
+        pauses = data.get("pauses")
+    elif isinstance(data, list):
+        pauses = data
+    else:
+        pauses = None
+    if not isinstance(pauses, list):
+        return [], "runtime pause file must contain a pauses list"
+    return pauses, None
+
+
+def save_runtime_pauses(path, pauses):
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".usage-gate-runtime-pauses.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"schema": 1, "pauses": pauses}, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _pause_is_active(entry, current_epoch):
+    if not isinstance(entry, dict):
+        return False
+    until = entry.get("until")
+    if isinstance(until, str) and _DATE_ONLY_RE.match(until):
+        ts = parse_epoch(until)
+        if ts is None:
+            return False
+        return datetime.fromtimestamp(current_epoch).date() < datetime.fromtimestamp(ts).date()
+    ts = parse_epoch(until)
+    return ts is not None and current_epoch < ts
+
+
+def prune_expired_runtime_pauses(path, current_epoch):
+    if not os.path.isfile(path):
+        return 0, None
+    pauses, err = load_runtime_pauses(path)
+    if err:
+        print(f"support-bot-health: {err}: {path}", file=sys.stderr)
+        return 0, err
+    kept = [p for p in pauses if _pause_is_active(p, current_epoch)]
+    pruned = len(pauses) - len(kept)
+    if pruned > 0:
+        try:
+            save_runtime_pauses(path, kept)
+        except OSError as exc:
+            return 0, f"cannot update runtime pause file: {exc.strerror}"
+    return pruned, None
+
+
+def upsert_runtime_pause(path, provider, until_ts, reason, fp, current_epoch):
+    pauses, err = load_runtime_pauses(path)
+    if err:
+        print(f"support-bot-health: {err}: {path}", file=sys.stderr)
+        return False, err
+    kept = [
+        p for p in pauses
+        if _pause_is_active(p, current_epoch) and not (isinstance(p, dict) and p.get("provider") == provider)
+    ]
+    until_iso = datetime.fromtimestamp(float(until_ts)).astimezone().isoformat(timespec="seconds")
+    kept.append({
+        "provider": provider,
+        "until": float(until_ts),
+        "until_iso": until_iso,
+        "reason": clean(f"auto-paused by health check ({reason})"),
+        "created_at": now_iso(),
+        "fingerprint": fp,
+    })
+    try:
+        save_runtime_pauses(path, kept)
+    except OSError as exc:
+        return False, f"cannot write runtime pause file: {exc.strerror}"
+    return True, until_iso
+
+
 def load_config():
     if not os.path.isfile(CONFIG_PATH):
+        if CHECK_AI_QUOTA_FLAG:
+            return {}
         if IF_CONFIGURED:
             if VIEW == "json":
                 report = {
@@ -249,6 +433,13 @@ def load_config():
     alert = cfg.get("alert", {})
     if not isinstance(alert, dict):
         die("config field alert must be an object")
+    ai_q = cfg.get("ai_quota")
+    if ai_q is not None and not isinstance(ai_q, (dict, bool)):
+        die("config field ai_quota must be an object or boolean")
+    if isinstance(ai_q, dict) and "low_headroom_pct" in ai_q:
+        floor = ai_q["low_headroom_pct"]
+        if isinstance(floor, bool) or not isinstance(floor, (int, float)) or not math.isfinite(float(floor)) or floor < 0:
+            die("config field ai_quota.low_headroom_pct must be a non-negative number")
     return cfg
 
 
@@ -663,6 +854,140 @@ def check_soul_files(cfg):
     return results
 
 
+def check_ai_quota(cfg, current_epoch):
+    if not ai_quota_enabled(cfg):
+        return []
+    qcfg = ai_quota_cfg(cfg)
+    low_floor = float(qcfg.get("low_headroom_pct", DEFAULT_LOW_HEADROOM_PCT))
+    gate_path = resolve_usage_gate(cfg)
+    rp_path = resolve_runtime_pauses(cfg)
+    if not gate_path or not os.path.isfile(gate_path):
+        return [make_result("ai_quota", "usage-gate", "P1", "quota_check_failed", "usage-gate.py not found", "escalate")]
+    cmd = ["python3", gate_path, "show", "--json"] if gate_path.endswith(".py") else [gate_path, "show", "--json"]
+    child_env = {**ENV, "USAGE_GATE_RUNTIME_PAUSES": rp_path}
+    out, rc = run_cmd(cmd, timeout=CALL_TIMEOUT, env=child_env)
+    if rc != 0:
+        return [make_result("ai_quota", "usage-gate", "P1", "quota_check_failed", f"usage-gate show failed (exit {rc})", "escalate")]
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return [make_result("ai_quota", "usage-gate", "P1", "quota_check_failed", "usage-gate show returned invalid JSON", "escalate")]
+    rows = data if isinstance(data, list) else ([data] if isinstance(data, dict) else None)
+    if not rows:
+        return [make_result("ai_quota", "usage-gate", "P1", "quota_check_failed", "usage-gate show returned no provider rows", "escalate")]
+
+    results = []
+    usable = 0
+    non_config_paused = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        provider = str(row.get("provider") or "unknown")
+        verdict = row.get("verdict")
+        source = str(row.get("source") or "")
+        reason = str(row.get("reason") or "")
+        raw_reset = row.get("blocked_until") if row.get("blocked_until") is not None else row.get("resets_at")
+        reset_ts = parse_epoch(raw_reset)
+        reset_label = str(row.get("blocked_until_local") or row.get("resets_local") or "")
+        if not reset_label and reset_ts is not None:
+            reset_label = datetime.fromtimestamp(reset_ts).astimezone().isoformat(timespec="seconds")
+
+        is_paused = reason.startswith("paused until ")
+        is_rt_paused = is_paused and _same_path(source, rp_path)
+        if is_paused and not is_rt_paused:
+            results.append(make_result("ai_quota", provider, "skip", "config_paused", f"{provider}: paused in config"))
+            continue
+
+        non_config_paused += 1
+        if is_rt_paused:
+            results.append(
+                make_result(
+                    "ai_quota",
+                    provider,
+                    "P1",
+                    "quota_blocked",
+                    f"{provider}: auto-paused until {reset_label or raw_reset}",
+                    "escalate",
+                    {"runtime_paused": True, "runtime_pauses": rp_path},
+                )
+            )
+            continue
+
+        if verdict == "blocked":
+            if reset_ts is not None and reset_ts > current_epoch:
+                results.append(
+                    make_result(
+                        "ai_quota",
+                        provider,
+                        "P1",
+                        "quota_blocked",
+                        f"{provider}: blocked ({reason or 'ceiling'}), resets {reset_label}",
+                        "auto_pause_provider",
+                        {"provider": provider, "until": reset_ts, "reason": reason or "ceiling", "runtime_pauses": rp_path},
+                    )
+                )
+            else:
+                results.append(
+                    make_result(
+                        "ai_quota",
+                        provider,
+                        "P1",
+                        "quota_blocked_no_reset",
+                        f"{provider}: blocked ({reason or 'ceiling'}) with no known reset timestamp (escalate)",
+                        "escalate",
+                    )
+                )
+            continue
+
+        if verdict == "allowed":
+            usable += 1
+            raw_room = row.get("headroom")
+            accounts = row.get("accounts")
+            acct_n = accounts if isinstance(accounts, (int, float)) and not isinstance(accounts, bool) and accounts > 0 else 1
+            per_acct = (float(raw_room) / acct_n) if isinstance(raw_room, (int, float)) and not isinstance(raw_room, bool) else None
+            if per_acct is not None and per_acct < low_floor:
+                results.append(
+                    make_result(
+                        "ai_quota",
+                        provider,
+                        "P1",
+                        "low_headroom",
+                        f"{provider}: low headroom ({per_acct:g}% left, floor {low_floor:g}%)",
+                        "escalate",
+                    )
+                )
+            elif row.get("blind"):
+                results.append(make_result("ai_quota", provider, "ok", "ok", f"{provider}: allowed (no reading)"))
+            elif per_acct is not None:
+                results.append(make_result("ai_quota", provider, "ok", "ok", f"{provider}: allowed ({per_acct:g}% headroom)"))
+            else:
+                results.append(make_result("ai_quota", provider, "ok", "ok", f"{provider}: allowed"))
+            continue
+
+        if verdict == "unknown":
+            results.append(
+                make_result(
+                    "ai_quota",
+                    provider,
+                    "P1",
+                    "quota_unknown",
+                    f"{provider}: quota reading unknown ({reason or 'no reading'})",
+                    "escalate",
+                )
+            )
+            continue
+
+        results.append(
+            make_result("ai_quota", provider, "P1", "quota_unknown", f"{provider}: unexpected verdict {verdict}", "escalate")
+        )
+
+    if non_config_paused > 0 and usable == 0:
+        results.append(
+            make_result("ai_quota", "all_pools", "P0", "all_pools_exhausted", "zero usable AI provider pools remain", "escalate")
+        )
+    return results
+
+
 def run_checks(cfg):
     os_name = get_os()
     uid = get_uid()
@@ -677,6 +1002,7 @@ def run_checks(cfg):
         term_rows = list_orca_terminals()
     checks.extend(check_keychain(cfg, os_name))
     checks.extend(check_soul_files(cfg))
+    checks.extend(check_ai_quota(cfg, ts))
     return checks, term_rows, la_states
 
 
@@ -847,15 +1173,47 @@ def attempt_auto_heal(faults, term_rows, la_states, heal_attempts):
             heals.append(entry)
             record_heal_attempt(heal_attempts, fp, entry)
             state_changed = True
+        elif hc == "auto_pause_provider":
+            provider = meta.get("provider") or f["target"]
+            until_ts = parse_epoch(meta.get("until"))
+            rp_path = meta.get("runtime_pauses") or DEFAULT_RUNTIME_PAUSES
+            current_ts = now_epoch()
+            if until_ts is None or until_ts <= current_ts:
+                entry = {
+                    "kind": f["kind"],
+                    "target": f["target"],
+                    "code": f["code"],
+                    "action": f"auto_pause_provider {provider}",
+                    "status": "escalate",
+                    "detail": "no future reset timestamp; skipped unbounded pause",
+                }
+                heals.append(entry)
+                continue
+            ok, msg = upsert_runtime_pause(rp_path, provider, until_ts, meta.get("reason") or "ceiling", fp, current_ts)
+            entry = {
+                "kind": f["kind"],
+                "target": f["target"],
+                "code": f["code"],
+                "action": f"auto_pause_provider {provider}",
+                "status": "healed" if ok else "failed",
+                "detail": f"paused {provider} until {msg}" if ok else msg,
+            }
+            heals.append(entry)
+            record_heal_attempt(heal_attempts, fp, entry)
+            state_changed = True
     return heals, state_changed
 
 
 def confirm_heals(heals, remaining_faults):
-    remaining_keys = {(f["kind"], f["target"], f["code"]) for f in remaining_faults}
+    remaining_by_key = {(f["kind"], f["target"], f["code"]): f for f in remaining_faults}
     for h in heals:
         if h["status"] != "healed":
             continue
-        if (h["kind"], h["target"], h["code"]) in remaining_keys:
+        key = (h["kind"], h["target"], h["code"])
+        if key in remaining_by_key:
+            rem = remaining_by_key[key]
+            if h["action"].startswith("auto_pause_provider ") and (rem.get("_meta") or {}).get("runtime_paused"):
+                continue
             if h["code"] == "no_sender_terminal":
                 h["status"] = "deferred"
                 h["detail"] += "; terminal recreated but old log line remains until next healthy write"
@@ -1113,6 +1471,9 @@ def main():
     cfg = load_config()
     state = load_state()
     heal_attempts = state.setdefault("heal_attempts", {})
+
+    if AUTO_HEAL and ai_quota_enabled(cfg):
+        prune_expired_runtime_pauses(resolve_runtime_pauses(cfg), now_epoch())
 
     checks, term_rows, la_states = run_checks(cfg)
     faults = [c for c in checks if c["level"] in ("P0", "P1")]

@@ -1110,10 +1110,17 @@ pick_reviewer() {
     # #2525: Grok is not a Strong reviewer, so the size:M backend lane skips it while another provider has room.
     [ "$size_m_backend" -eq 0 ] || pick=$(gate_pick "${cross[@]}" --avoid-provider grok "$@")
     [ -n "$pick" ] || pick=$(gate_pick "${cross[@]}" "$@")
-    # reviewer_strong has no same-family fallback in the gate: when no other family has room, pick once more
-    # without --avoid-family, with the Builder line's own pair marked failed, so it never reviews its own build.
-    if [ -z "$pick" ] && [ "$REVIEW_ROLE" = reviewer_strong ]; then
-      pick=$(gate_pick ${builder_model:+--failed "$builder_agent:$builder_model"} "$@")
+    # When no other family has room, pick once more without --avoid-family, with the Builder line's own pair
+    # marked failed, so a model never reviews its own build. Applies to reviewer_strong, reviewer and reviewer_light.
+    if [ -z "$pick" ] && { [ "$REVIEW_ROLE" = reviewer_strong ] || [ "$REVIEW_ROLE" = reviewer ] || [ "$REVIEW_ROLE" = reviewer_light ]; }; then
+      local self_fail=()
+      [ -z "$builder_agent" ] || [ -z "$builder_model" ] || self_fail=(--failed "$builder_agent:$builder_model")
+      pick=$(gate_pick ${self_fail[@]+"${self_fail[@]}"} "$@")
+      # reviewer_light only lists one model per family; fall back to reviewer so a different model in the same
+      # family (for example gemini-4-neon-high reviewing gemini-helium-high) can still review.
+      if [ -z "$pick" ] && [ "$REVIEW_ROLE" = reviewer_light ]; then
+        pick=$(REVIEW_ROLE=reviewer; gate_pick ${self_fail[@]+"${self_fail[@]}"} "$@")
+      fi
       [ -z "$pick" ] || echo "no other family has room: falling back to $(jq -r '"\(.provider) \(.model)"' <<<"$pick"), same-family-different-model" >&2
     fi
   fi

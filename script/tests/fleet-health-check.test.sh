@@ -503,6 +503,7 @@ said "python3: cannot read plist files"
 if grep -Fq "no Label" "$tmp/out/fleet-health-daily.md"; then fail "a broken python3 reads as a missing Label"; fi
 
 # --- Support-bot health integration (#3071): skipped without config, folded when present, recoverable only when allowed.
+unset FLEET_HEALTH_USAGE_GATE
 sb_home="$FAKE_HOSTS/sbhost"
 healthy sbhost
 cp "$root/script/support-bot-health.sh" "$sb_home/dotfiles/script/"
@@ -562,6 +563,74 @@ FLEET_HEALTH_HOSTS=sbhost FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" run --auto-
 alerts | grep -Fxq "P1 sbhost support_bots" || fail "already-attempted support-bot fault missing from alerts"
 [ ! -s "$sb_home/sb.heal.log" ] || fail "already-attempted support-bot fault triggered heal again"
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert not [h for h in d["heals"] if h["check"]=="support_bots"], d["heals"]' "$tmp/out/fleet-health-daily.json" || fail "already-attempted support-bot fault entered heals"
+
+# --- AI quota integration (#3074): healthy row, recoverable auto-pause via fleet-health-heal ai_quota, escalate-only row.
+aq_home="$FAKE_HOSTS/aqhost"
+healthy aqhost
+cp "$root/script/support-bot-health.sh" "$aq_home/dotfiles/script/"
+cp -R "$root/script/lib" "$aq_home/dotfiles/script/"
+aq_rp="$aq_home/.local/state/agent-team/usage-gate-runtime-pauses.json"
+aq_gate="$aq_home/bin/fake-usage-gate"
+mkdir -p "$aq_home/.local/state/agent-team"
+aq_future=$(python3 -c 'import time; print(int(time.time()) + 3600)')
+cat > "$aq_gate" <<'EOF'
+#!/usr/bin/env bash
+python3 - "$HOME/usage-gate-show.json" "${USAGE_GATE_RUNTIME_PAUSES:-}" <<'PY'
+import json, os, sys, time
+rows = json.load(open(sys.argv[1]))
+rp = sys.argv[2]
+now = time.time()
+pauses = {}
+if rp and os.path.isfile(rp):
+    for p in json.load(open(rp)).get("pauses", []):
+        if float(p.get("until", 0)) > now:
+            pauses[p["provider"]] = p
+out = []
+for r in rows:
+    p = pauses.get(r["provider"])
+    if p:
+        out.append({"provider": r["provider"], "verdict": "blocked", "reason": f"paused until {p['until']}", "source": rp, "blocked_until": p["until"]})
+    else:
+        out.append(r)
+print(json.dumps(out))
+PY
+EOF
+chmod +x "$aq_gate"
+cat > "$aq_home/usage-gate-show.json" <<EOF
+[
+  {"provider": "claude", "verdict": "allowed", "headroom": 50.0, "ceiling": 99, "weekly_used": 49, "source": "local"},
+  {"provider": "antigravity/gemini-pro", "verdict": "allowed", "headroom": 70.0, "ceiling": 90, "weekly_used": 20, "source": "local"}
+]
+EOF
+FLEET_HEALTH_HOSTS=aqhost FLEET_HEALTH_USAGE_GATE="$aq_gate" FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" run --check
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "healthy ai_quota fleet check exits $rc"; }
+said "| ai_quota | ok | claude: allowed (50% headroom); antigravity/gemini-pro: allowed (70% headroom) |"
+
+# Exhausted pool with future reset triggers fleet-health-heal ai_quota and confirms healed.
+cat > "$aq_home/usage-gate-show.json" <<EOF
+[
+  {"provider": "claude", "verdict": "allowed", "headroom": 50.0, "ceiling": 99, "weekly_used": 49, "source": "local"},
+  {"provider": "antigravity/claude", "verdict": "blocked", "reason": "pool ceiling", "resets_at": $aq_future, "blocked_until": $aq_future, "source": "local"}
+]
+EOF
+rm -f "$aq_rp" "$aq_home/.local/state/agent-team/support-bot-health-state.json"
+FLEET_HEALTH_HOSTS=aqhost FLEET_HEALTH_USAGE_GATE="$aq_gate" FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" run --auto-heal
+[ "$rc" = 1 ] || { cat "$tmp/out/fleet-health-daily.md" >&2; fail "auto-paused ai_quota stays P1 until reset"; }
+alerts | grep -Fxq "P1 aqhost ai_quota" || { alerts >&2; fail "ai_quota fault not folded into fleet health"; }
+[ -f "$aq_rp" ] || fail "fleet-health-heal ai_quota did not write runtime pause file"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); hs=[h for h in d["heals"] if h["check"]=="ai_quota"]; assert hs and hs[0]["status"]=="healed", d["heals"]' "$tmp/out/fleet-health-daily.json" || fail "ai_quota heal not marked healed"
+
+# Low headroom (escalate-only) does not trigger fleet-health-heal ai_quota.
+rm -f "$aq_rp" "$aq_home/.local/state/agent-team/support-bot-health-state.json"
+cat > "$aq_home/usage-gate-show.json" <<EOF
+[
+  {"provider": "claude", "verdict": "allowed", "headroom": 4.0, "ceiling": 99, "weekly_used": 95, "source": "local"}
+]
+EOF
+FLEET_HEALTH_HOSTS=aqhost FLEET_HEALTH_USAGE_GATE="$aq_gate" FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" run --auto-heal
+[ "$rc" = 1 ] || fail "low headroom ai_quota exits $rc"
+alerts | grep -Fxq "P1 aqhost ai_quota" || fail "low headroom ai_quota missing from alerts"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert not [h for h in d["heals"] if h["check"]=="ai_quota"], d["heals"]' "$tmp/out/fleet-health-daily.json" || fail "escalate ai_quota fault entered heals"
 
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>

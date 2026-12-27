@@ -608,7 +608,79 @@ for builder_id in fable opus; do
   grep -q "model=$builder_id" "$tmp/posted" && fail "a $builder_id build is never reviewed by $builder_id"
   grep -q 'same-family-different-model' "$tmp/run-err" || fail "the same-family pick is reported"
 done
-rm -f "$tmp/pr-body"
+# #3074: reviewer and reviewer_light also fall back to same-family-different-model when no cross-family reviewer
+# has headroom, still forbidding the builder's own agent:model pair.
+cat > "$tmp/same-family-gate" <<'F'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE/gate-log"
+none() { echo '{"selected": null}'; exit 3; }
+say() {
+  local p=${1%%:*} m=${1#*:}
+  jq -nc --arg p "$p" --arg m "$m" '{selected: {provider: $p, model: $m, cli_args: ["--model", $m]}}'
+  exit 0
+}
+role=""; failed=" "; prev=""
+for arg in "$@"; do
+  [ "$prev" != --role ] || role=$arg
+  [ "$prev" != --failed ] || failed+="$arg "
+  prev=$arg
+done
+case "$*" in *"--avoid-family"*) [ -z "${FAKE_GATE_CROSS_EMPTY:-}" ] || none ;; esac
+if [ "$role" = reviewer_light ]; then
+  chain=${FAKE_LIGHT_CHAIN:-antigravity:gemini-helium-high}
+else
+  chain=${FAKE_REV_CHAIN:-antigravity:gemini-4-neon-high}
+fi
+for pair in $chain; do
+  case "$failed" in *" $pair "*) continue ;; esac
+  say "$pair"
+done
+none
+F
+chmod +x "$tmp/same-family-gate"
+mkdir -p "$tmp/agy-bin"
+cat > "$tmp/agy-bin/agy" <<'F'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE/agy-models"
+cat "$FAKE/answer"
+F
+chmod +x "$tmp/agy-bin/agy"
+printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=antigravity model=gemini-helium-high\n' > "$tmp/pr-body"
+# reviewer: falls back from empty cross-family to antigravity:gemini-4-neon-high while marking builder failed.
+issue_comments_set
+rm -f "$tmp/agy-models" "$tmp/gate-log" "$tmp/posted"
+echo web/src/a.ts > "$tmp/files"
+printf 'Review: PASS\n' > "$tmp/answer"
+FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp/agy-bin:$tmp:$PATH" GITHUB_REPOSITORY=fake/o \
+  REVIEW_USAGE_GATE="$tmp/same-family-gate" AUTHOR_FAMILY=gemini FAKE_GATE_CROSS_EMPTY=1 \
+  bash "$root/script/pr-review.sh" 7 "$sha" >/dev/null 2>"$tmp/run-err" || { cat "$tmp/run-err" >&2; fail "reviewer same-family fallback failed"; }
+grep -qE "^Review: PASS head=$sha model=gemini-4-neon-high" "$tmp/posted" || fail "reviewer fallback posts gemini-4-neon-high"
+sed -n 2p "$tmp/gate-log" | grep -q -- '--failed antigravity:gemini-helium-high' || fail "reviewer fallback marks builder pair --failed"
+sed -n 2p "$tmp/gate-log" | grep -q -- '--avoid-family' && fail "reviewer fallback drops --avoid-family"
+grep -q 'same-family-different-model' "$tmp/run-err" || fail "reviewer fallback logs same-family-different-model"
+# reviewer_light (size:S non-protected): falls back through reviewer role to gemini-4-neon-high, never gemini-helium-high.
+issue_comments_set
+rm -f "$tmp/agy-models" "$tmp/gate-log" "$tmp/posted"
+jq -nc '[{filename: "web/src/a.ts", additions: 5, deletions: 1}]' > "$tmp/files-json"
+FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp/agy-bin:$tmp:$PATH" GITHUB_REPOSITORY=fake/o \
+  REVIEW_USAGE_GATE="$tmp/same-family-gate" AUTHOR_FAMILY=gemini FAKE_GATE_CROSS_EMPTY=1 \
+  FAKE_LIGHT_CHAIN="antigravity:gemini-helium-high" FAKE_REV_CHAIN="antigravity:gemini-4-neon-high" \
+  bash "$root/script/pr-review.sh" 7 "$sha" >/dev/null 2>"$tmp/run-err" || { cat "$tmp/run-err" >&2; fail "reviewer_light same-family fallback failed"; }
+grep -qE "^Review: PASS head=$sha model=gemini-4-neon-high" "$tmp/posted" || fail "reviewer_light fallback posts gemini-4-neon-high"
+grep -q 'gemini-helium-high' "$tmp/posted" && fail "builder exact model must never review its own build"
+grep -q 'same-family-different-model' "$tmp/run-err" || fail "reviewer_light fallback logs same-family-different-model"
+# Negative path: when only the builder's own agent:model exists, refuse with exit 1 and post nothing.
+issue_comments_set
+rm -f "$tmp/agy-models" "$tmp/gate-log" "$tmp/posted"
+if FAKE="$tmp" FAKE_HEAD=$sha PATH="$tmp/agy-bin:$tmp:$PATH" GITHUB_REPOSITORY=fake/o \
+  REVIEW_USAGE_GATE="$tmp/same-family-gate" AUTHOR_FAMILY=gemini FAKE_GATE_CROSS_EMPTY=1 \
+  FAKE_LIGHT_CHAIN="antigravity:gemini-helium-high" FAKE_REV_CHAIN="antigravity:gemini-helium-high" \
+  bash "$root/script/pr-review.sh" 7 "$sha" >/dev/null 2>"$tmp/run-err"; then
+  fail "pr-review must refuse when only the builder exact agent:model is available"
+fi
+[ ! -e "$tmp/posted" ] || fail "self-review refusal must not post a review"
+grep -q 'cross-family reviewer unavailable; no cold review' "$tmp/run-err" || fail "self-review refusal reports unavailable reviewer"
+rm -f "$tmp/pr-body" "$tmp/files-json"
 
 }
 

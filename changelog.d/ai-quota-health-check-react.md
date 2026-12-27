@@ -1,0 +1,3 @@
+- Added host-local runtime pause merging (`usage-gate-runtime-pauses.json`, overridable via `USAGE_GATE_RUNTIME_PAUSES`) in `script/usage-gate.py`, supporting exact reset timestamps and automatic expiry without modifying tracked config (#3074).
+- Added the `ai_quota` health check, bounded `auto_pause_provider` healing, expired pause pruning, and deduplicated owner alerts/recovery notices in `script/support-bot-health.sh`, plus `ai_quota` reporting and healing in `script/fleet-health-check.sh` and `script/fleet-health-heal.sh` (#3074).
+- Extended `script/pr-review.sh` same-family-different-model fallback to `reviewer` and `reviewer_light` when no cross-family reviewer has headroom, while continuing to block the builder's own `agent:model` pair (#3074).

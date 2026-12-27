@@ -4,7 +4,7 @@
 #
 # Usage: fleet-health-heal.sh [option]... <check>...
 #        fleet-health-heal.sh --active-org
-#   <check>               claude, runners, orca_daemon, toolchain, disk, worktrees, wrap_up or support_bots
+#   <check>               claude, runners, orca_daemon, toolchain, disk, worktrees, wrap_up, support_bots or ai_quota
 #   --active-org          print the organization UUID of the Claude account active on this host, then exit
 #   --coordinator         this host is the coordinator: Orca is never restarted here
 #   --budget <seconds>    time for the whole pass (default 280)
@@ -352,7 +352,7 @@ heal_support_bots() {
 import json, sys
 try:
     data = json.load(sys.stdin)
-    heals = data.get("heals") or []
+    heals = [h for h in (data.get("heals") or []) if isinstance(h, dict) and h.get("kind") != "ai_quota"]
     if not heals:
         print("heal\tsupport_bots\tdeferred\tauto-heal support-bot faults\tno recoverable faults reported")
         sys.exit(0)
@@ -370,6 +370,48 @@ try:
 except (ValueError, TypeError, AttributeError):
     print("heal\tsupport_bots\tfailed\tauto-heal support-bot faults\tunreadable JSON from support-bot-health.sh")
 ' 2>/dev/null || say support_bots failed "$action" "failed to parse heal output"
+}
+
+# --- ai_quota: bounded auto-pause of exhausted providers via support-bot-health.sh.
+
+heal_ai_quota() {
+  local action="auto-pause exhausted AI provider pools" cfg=${SUPPORT_BOT_HEALTH_CONFIG:-$HOME/.config/agent-team/support-bot-health.json} gate out rc=0
+  if [ ! -f "$dotfiles/script/support-bot-health.sh" ]; then
+    say ai_quota failed "$action" "support-bot-health.sh is missing on this host"; return
+  fi
+  gate=${FLEET_HEALTH_USAGE_GATE:-$dotfiles/script/usage-gate.py}
+  if [ ! -f "$gate" ]; then
+    say ai_quota deferred "$action" "usage-gate.py is not installed on this host"; return
+  fi
+  out=$(limited "$(at_most 60)" env SUPPORT_BOT_HEALTH_OS="$os" SUPPORT_BOT_HEALTH_USAGE_GATE="$gate" \
+    bash "$dotfiles/script/support-bot-health.sh" --if-configured --config "$cfg" --check-ai-quota --auto-heal --json 2>/dev/null) || rc=$?
+  if [ "$rc" = 142 ]; then
+    say ai_quota failed "$action" "support-bot-health.sh hit its time limit"; return
+  fi
+  if [ "$rc" != 0 ] && [ "$rc" != 1 ]; then
+    say ai_quota failed "$action" "support-bot-health.sh exited $rc"; return
+  fi
+  printf '%s\n' "$out" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    heals = [h for h in (data.get("heals") or []) if isinstance(h, dict) and h.get("kind") == "ai_quota"]
+    if not heals:
+        print("heal\tai_quota\tdeferred\tauto-pause exhausted AI provider pools\tno recoverable quota faults reported")
+        sys.exit(0)
+    for h in heals:
+        status = h.get("status") or "failed"
+        if status == "escalate":
+            status = "deferred"
+        elif status not in ("healed", "failed", "deferred"):
+            status = "failed"
+        target = str(h.get("target") or "unknown").replace("\t", " ")
+        act = str(h.get("action") or "auto_pause_provider").replace("\t", " ")
+        detail = str(h.get("detail") or status).replace("\t", " ")
+        print(f"heal\tai_quota\t{status}\tai_quota/{target}: {act}\t{detail}")
+except (ValueError, TypeError, AttributeError):
+    print("heal\tai_quota\tfailed\tauto-pause exhausted AI provider pools\tunreadable JSON from support-bot-health.sh")
+' 2>/dev/null || say ai_quota failed "$action" "failed to parse heal output"
 }
 
 main() {
@@ -392,7 +434,7 @@ main() {
         esac
         shift 2 ;;
       -h | --help) usage; exit 0 ;;
-      claude | runners | orca_daemon | toolchain | disk | worktrees | wrap_up | support_bots) checks="$checks $1"; shift ;;
+      claude | runners | orca_daemon | toolchain | disk | worktrees | wrap_up | support_bots | ai_quota) checks="$checks $1"; shift ;;
       *) echo "fleet-health-heal: unknown argument" >&2; usage >&2; exit 2 ;;
     esac
   done
@@ -419,6 +461,7 @@ main() {
   if flagged orca_daemon; then heal_orca_daemon; fi
   if flagged toolchain; then heal_toolchain; fi
   if flagged support_bots; then heal_support_bots; fi
+  if flagged ai_quota; then heal_ai_quota; fi
   if flagged disk || flagged worktrees || flagged wrap_up; then heal_cleanup; fi
 }
 
