@@ -267,6 +267,261 @@ guarded_daily_log_rm() { # <path>: a regular file under one of the four log root
   esac
   rm -f -- "$1"
 }
+# #3109: validate WRAP_UP_STATE_TTL_DAYS at the CLI boundary before any directory is created or read.
+validate_state_ttl() {
+  local ttl=${WRAP_UP_STATE_TTL_DAYS-14} norm
+  case "$ttl" in
+    ''|*[!0-9]*)
+      echo "wrap-up: WRAP_UP_STATE_TTL_DAYS must be an integer between 1 and 3650 (got: $ttl)" >&2
+      return 2 ;;
+  esac
+  norm=$ttl
+  while [ "${#norm}" -gt 1 ] && [ "${norm#0}" != "$norm" ]; do norm=${norm#0}; done
+  if [ "${#norm}" -gt 4 ] || [ "$((10#$norm))" -lt 1 ] || [ "$((10#$norm))" -gt 3650 ]; then
+    echo "wrap-up: WRAP_UP_STATE_TTL_DAYS must be an integer between 1 and 3650 (got: $ttl)" >&2
+    return 2
+  fi
+  return 0
+}
+# Explicit dump/log allowlist for ~/.local/state/agent-team/ (#3109).
+# Unknown files, rescued backups, scripts, and state JSON files are never matched.
+is_agent_team_dump_file() { # <file_path>
+  local base=${1##*/}
+  case "$base" in
+    worktree-removals.log|worktree-removals.log.*) return 1 ;;
+    *.log|*.log.*|*.dump|*.dump.*|*.out|*.err|fleet-watch*.bak-*|fleet-health*.bak-*|debug-dump-*)
+      return 0 ;;
+  esac
+  return 1
+}
+# Protected config, telemetry, rescued agent-state backups, recovery logs, and wrap-up state files
+# that daily TTL pruning never touches, regardless of age (#3109).
+is_protected_state_path() { # <root_dir> <file_path>
+  local root=${1%/} path=$2 rel base
+  rel=${path#"$root"/}
+  base=${path##*/}
+  case "$rel" in
+    usage-gate|usage-gate/*|agent-state-*|startup-locks|startup-locks/*|self-regression-briefs|self-regression-briefs/*)
+      return 0 ;;
+  esac
+  case "$base" in
+    fleet-watch*.json|fleet-health*.json|fleet-load.sh|elon-wait.sh|elon-waiter.json|elon-open-work.md|elon-owner-asks.md|answered-asks.txt|worktree-removals.log|worktree-removals.log.*|host-telemetry.json|support-bot-health-state.json|usage-gate-runtime-pauses.json|self-regression-daily.md|wrap-up-*|weekly-cache-clean.*|weekly-cache-clean-*.stamp|*.lock)
+      return 0 ;;
+  esac
+  return 1
+}
+# True only for a regular, non-symlink file canonically inside a non-symlink allowlisted root, and not protected (#3109).
+# When require_dump_allowlist is 1 (used for ~/.local/state/agent-team/), the file must also match is_agent_team_dump_file.
+state_file_allowed() { # <root_dir> <file_path> [real_root] [require_dump_allowlist]
+  local root=${1%/} file=$2 real_root=${3:-} require_dump=${4:-0} parent real_parent
+  [ -n "$root" ] && [ "$root" != / ] && [ -d "$root" ] && [ ! -L "$root" ] || return 1
+  [ -f "$file" ] && [ ! -L "$file" ] || return 1
+  case "$file" in "$root"/*) ;; *) return 1 ;; esac
+  ! is_protected_state_path "$root" "$file" || return 1
+  if [ "$require_dump" = 1 ]; then
+    is_agent_team_dump_file "$file" || return 1
+  fi
+  parent=${file%/*}
+  if [ "$parent" != "$root" ]; then
+    [ -n "$real_root" ] || real_root=$(real "$root")
+    real_parent=$(real "$parent")
+    case "$real_parent/" in "$real_root"/*) ;; *) return 1 ;; esac
+  fi
+  return 0
+}
+guarded_state_file_rm() { # <root_dir> <file_path> [real_root] [require_dump_allowlist]
+  state_file_allowed "$1" "$2" "${3:-}" "${4:-0}" || return 1
+  rm -f -- "$2"
+}
+# Prune expired regular files in the 5 allowlisted agent-team state directories (#3109).
+# Sets state_ttl_n, state_ttl_kb, and state_ttl_fail.
+daily_state_ttl_prune() { # <limit_seconds>
+  local limit=$1 ttl ttl_min claude_state ws_root agent_team_state dir real_root files f kb rc step_limit deadline
+  local require_dump find_err find_msg rm_err rm_rc
+  state_ttl_n=0; state_ttl_kb=0; state_ttl_fail=''
+  if [ "$limit" -lt 10 ]; then
+    daily_say 'Skip state TTL prune: round budget spent'
+    round_defer 'state TTL prune' 'round budget spent'
+    return 0
+  fi
+  ttl=$((10#${WRAP_UP_STATE_TTL_DAYS-14}))
+  ttl_min=$((ttl * 1440))
+  claude_state=${WRAP_UP_CLAUDE_STATE_DIR:-$HOME/.claude/state}
+  ws_root=${WRAP_UP_WORKSPACES_ROOT:-$HOME/orca/workspaces}
+  agent_team_state=${WRAP_UP_STATE_DIR-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team}
+  agent_team_state=${agent_team_state%/}
+  if [ -n "${round_state:-}" ] && [ -d "$round_state" ]; then
+    find_err="$round_state/$round_name.state-ttl-find.err"
+  else
+    find_err=/dev/null
+  fi
+  deadline=$((SECONDS + limit))
+  for dir in \
+    "$claude_state/worker-budget" \
+    "$claude_state/strikes" \
+    "$claude_state/briefs" \
+    "$ws_root/_ref/elon-briefs" \
+    "$agent_team_state"; do
+    dir=${dir%/}
+    { [ -n "$dir" ] && [ "$dir" != / ] && [ -d "$dir" ] && [ ! -L "$dir" ]; } || continue
+    step_limit=$((deadline - SECONDS))
+    if [ "$step_limit" -lt 1 ]; then
+      daily_say "Skip state TTL prune ($dir): round budget spent"
+      round_defer 'state TTL prune' 'round budget spent'
+      break
+    fi
+    require_dump=0
+    [ "$dir" != "$agent_team_state" ] || require_dump=1
+    real_root=$(real "$dir")
+    rc=0
+    if [ "$require_dump" = 1 ]; then
+      files=$(run_limited "$step_limit" find "$dir" \
+        \( -path "$dir/usage-gate" -o -path "$dir/agent-state-*" -o -path "$dir/startup-locks" -o -path "$dir/self-regression-briefs" \) -prune \
+        -o -type f -mmin +"$ttl_min" -print 2>"$find_err") || rc=$?
+    else
+      files=$(run_limited "$step_limit" find "$dir" \
+        -path "$dir/usage-gate" -prune \
+        -o -type f -mmin +"$ttl_min" -print 2>"$find_err") || rc=$?
+    fi
+    if [ "$rc" -eq 124 ]; then
+      daily_say "state TTL prune ($dir): search timed out after ${step_limit}s"
+      round_defer 'state TTL prune' 'timed out'
+    elif [ "$rc" -ne 0 ]; then
+      find_msg=''
+      [ "$find_err" = /dev/null ] || [ ! -s "$find_err" ] || find_msg=$(tr '\n' ' ' < "$find_err")
+      daily_say "state TTL prune ($dir): find exit $rc${find_msg:+: $find_msg}"
+      state_ttl_fail="${state_ttl_fail:+$state_ttl_fail, }state TTL find $dir exit $rc"
+    fi
+    [ "$find_err" = /dev/null ] || guarded_round_rm f "$find_err"
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      state_file_allowed "$dir" "$f" "$real_root" "$require_dump" || continue
+      kb=$(du -k -- "$f" 2>/dev/null | cut -f1); kb=${kb:-0}
+      if [ "${scheduled_dry:-0}" = 1 ]; then
+        daily_say "[dry-run] Remove stale state file $f ($kb KB)"
+        state_ttl_n=$((state_ttl_n+1)); state_ttl_kb=$((state_ttl_kb+kb))
+      else
+        rm_err=''; rm_rc=0
+        rm_err=$(guarded_state_file_rm "$dir" "$f" "$real_root" "$require_dump" 2>&1) || rm_rc=$?
+        if [ "$rm_rc" -eq 0 ]; then
+          daily_say "Remove stale state file $f ($kb KB)"
+          state_ttl_n=$((state_ttl_n+1)); state_ttl_kb=$((state_ttl_kb+kb))
+        else
+          rm_err=${rm_err//$'\n'/ }
+          daily_say "Failed to remove stale state file $f (exit $rm_rc${rm_err:+: $rm_err})"
+          state_ttl_fail="${state_ttl_fail:+$state_ttl_fail, }state TTL remove $f exit $rm_rc"
+        fi
+      fi
+    done <<< "$files"
+  done
+}
+# Known muggle scratch folder path patterns eligible for idle sidebar hiding (#3109).
+is_muggle_scratch_path() { # <path>
+  case "${1%/}" in
+    muggle/walk-*|*/muggle/walk-*|\
+    muggle-scratch*|*/muggle-scratch*|\
+    muggle-web-*|*/muggle-web-*|\
+    muggle-delta-*|*/muggle-delta-*|\
+    muggle-ios-*|*/muggle-ios-*)
+      return 0 ;;
+  esac
+  return 1
+}
+# Hide idle Orca folder repos matching known muggle scratch paths when they have zero active terminals (#3109).
+# Sets muggle_hidden and muggle_fail.
+daily_muggle_folder_hide() { # <limit_seconds> <repo_list_json>
+  local limit=$1 repos_json=$2 deadline t rc terms_json rid rpath rpath_norm rreal active_terms selector hide_out entry
+  local candidates=()
+  muggle_hidden=0; muggle_fail=''
+  [ -n "$repos_json" ] || return 0
+  while IFS=$'\t' read -r rid rpath; do
+    [ -n "$rpath" ] || continue
+    is_muggle_scratch_path "$rpath" || continue
+    candidates+=("${rid}"$'\t'"${rpath}")
+  done < <(printf '%s' "$repos_json" | jq -r '
+    .result.repos[]?
+    | select(.kind == "folder")
+    | select((.hiddenAt // null) == null)
+    | [(.id // ""), (.path // "")] | @tsv' 2>/dev/null)
+  [ "${#candidates[@]}" -gt 0 ] || return 0
+  if [ "$limit" -lt 10 ]; then
+    daily_say 'Skip muggle folder hide: round budget spent'
+    round_defer 'muggle folder hide' 'round budget spent'
+    return 0
+  fi
+  deadline=$((SECONDS + limit))
+  t=$((deadline - SECONDS)); [ "$t" -le "$call_timeout" ] || t=$call_timeout
+  rc=0
+  terms_json=$(run_limited "$t" orca terminal list --json 2>> "$daily_detail") || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    daily_say 'Skip muggle folder hide: terminal list timed out'
+    round_defer 'muggle folder hide' 'terminal list timed out'
+    return 0
+  fi
+  if [ "$rc" -ne 0 ] || ! printf '%s' "$terms_json" | jq -e '.ok != false and (.result.terminals | type == "array") and (.result.truncated != true)' >/dev/null 2>&1; then
+    daily_say 'Skip muggle folder hide: terminal inventory incomplete'
+    return 0
+  fi
+  for entry in "${candidates[@]}"; do
+    rid=${entry%%$'\t'*}
+    rpath=${entry#*$'\t'}
+    rpath_norm=${rpath%/}
+    rreal=$(real "$rpath_norm")
+    active_terms=$(printf '%s' "$terms_json" | jq -r --arg id "$rid" --arg p "$rpath_norm" --arg rp "$rreal" '
+      [ .result.terminals[]?
+        | select((.verdict // "") != "exited" and (.state // "") != "exited")
+        | select(
+            ($id != "" and (
+              (.repoId // "") == $id
+              or (.worktreeId // "") == ("folder:" + $id)
+              or ((.worktreeId // "") | startswith($id + "::"))
+              or ((.ptyId // "") | startswith("folder:" + $id + "@@"))
+              or ((.ptyId // "") | startswith($id + "::"))
+            ))
+            or ($p != "" and (
+              (.worktreePath // "") == $p or ((.worktreePath // "") | startswith($p + "/"))
+              or (.cwd // "") == $p or ((.cwd // "") | startswith($p + "/"))
+              or (.path // "") == $p or ((.path // "") | startswith($p + "/"))
+            ))
+            or ($rp != "" and $rp != $p and (
+              (.worktreePath // "") == $rp or ((.worktreePath // "") | startswith($rp + "/"))
+              or (.cwd // "") == $rp or ((.cwd // "") | startswith($rp + "/"))
+              or (.path // "") == $rp or ((.path // "") | startswith($rp + "/"))
+            ))
+          )
+      ] | length' 2>/dev/null) || active_terms=''
+    if [ "$active_terms" != 0 ]; then
+      daily_say "Keep muggle folder $rpath (active terminals: ${active_terms:-unknown})"
+      continue
+    fi
+    if [ -n "$rid" ]; then selector="id:$rid"; else selector="path:$rpath"; fi
+    if [ "${scheduled_dry:-0}" = 1 ]; then
+      daily_say "[dry-run] Hide muggle folder $rpath (orca repo hide --repo $selector --json)"
+      muggle_hidden=$((muggle_hidden+1))
+      continue
+    fi
+    t=$((deadline - SECONDS)); [ "$t" -le "$call_timeout" ] || t=$call_timeout
+    if [ "$t" -lt 1 ]; then
+      daily_say "Skip muggle folder hide $rpath: round budget spent"
+      round_defer 'muggle folder hide' 'round budget spent'
+      break
+    fi
+    daily_say "Hide muggle folder $rpath ($selector)"
+    rc=0
+    hide_out=$(run_limited "$t" orca repo hide --repo "$selector" --json 2>&1) || rc=$?
+    [ -z "$hide_out" ] || printf '%s\n' "$hide_out" >> "$daily_detail"
+    if [ "$rc" -eq 0 ] && [ "$(printf '%s' "$hide_out" | jq -r 'if type == "object" and has("ok") then .ok else true end' 2>/dev/null || echo true)" = false ]; then
+      rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+      muggle_hidden=$((muggle_hidden+1))
+    elif [ "$rc" -eq 124 ]; then
+      round_defer "hide muggle folder $rpath" 'timed out'
+    else
+      muggle_fail="${muggle_fail:+$muggle_fail, }orca repo hide $selector exit $rc"
+    fi
+  done
+}
 # Sets limit for one daily_extras step, at most WRAP_UP_DAILY_TOOL_TIMEOUT. Each later step keeps WRAP_UP_DAILY_STEP_RESERVE
 # seconds, so one slow cleaner cannot spend the host budget; a tight budget still offers 10 s. <later steps>
 extras_limit() {
@@ -477,7 +732,8 @@ daily_scratch_prune() {
 # Sets extras_note and extras_fail; returns 1 when a package cache cleaner failed. <budget seconds left> <detail file>
 # The caches go first: they free the most, and the log search can take minutes on a full disk (#2864).
 daily_extras() {
-  local left=$1 f kb n=0 total=0 limit rc fail='' tool t0=$SECONDS late='' later=5 logs
+  local left=$1 f kb n=0 total=0 limit rc fail='' tool t0=$SECONDS late='' later=7 logs
+  local state_ttl_n=0 state_ttl_kb=0 state_ttl_fail='' muggle_hidden=0 muggle_fail=''
   daily_detail=$2; extras_note=''; extras_fail=''
   for tool in 'brew cleanup -s' 'bun pm cache rm'; do
     later=$((later-1))
@@ -495,7 +751,7 @@ daily_extras() {
   done
   # Node versions outside the keep set (#2218): one line per version kept or uninstalled; skipped when asdf is missing.
   local node_args=() node_out node_rc=0 r
-  extras_limit 2
+  extras_limit 4
   for r in ${daily_repos[@]+"${daily_repos[@]}"}; do node_args+=(--repo "$r"); done
   [ "${scheduled_dry:-0}" != 1 ] || node_args+=(--dry-run)
   if [ ! -x "$here/prune-node-versions.sh" ]; then :
@@ -509,7 +765,7 @@ daily_extras() {
   # Idle build and test output under the workspaces root (#2435), its check worktrees and the main checkouts under
   # ~/projects, and dead review locks (#2972). The script alone never touches ~/projects: the root is handed over here.
   local next_script next_out next_rc=0 next_mode=--apply next_root=${WRAP_UP_NEXT_ROOT:-${WRAP_UP_WORKSPACES_ROOT:-$HOME/orca/workspaces}}
-  extras_limit 1
+  extras_limit 3
   next_script=${WRAP_UP_NEXT_PRUNE:-$here/wrap-up-fleet.sh}
   [ "${scheduled_dry:-0}" != 1 ] || next_mode=--dry-run
   if [ ! -x "$next_script" ]; then :
@@ -521,6 +777,13 @@ daily_extras() {
     if [ "$next_rc" -eq 124 ]; then round_defer 'next cache prune' 'timed out'
     elif [ "$next_rc" -ne 0 ]; then fail="${fail:+$fail, }wrap-up-fleet exit $next_rc"; fi
   fi
+  # Expired agent-team state artifacts (#3109) and idle muggle folder workspaces.
+  extras_limit 2
+  daily_state_ttl_prune "$limit"
+  [ -z "$state_ttl_fail" ] || fail="${fail:+$fail, }$state_ttl_fail"
+  extras_limit 1
+  daily_muggle_folder_hide "$limit" "${list_json:-}"
+  [ -z "$muggle_fail" ] || fail="${fail:+$fail, }$muggle_fail"
   # The log search walks every worktree, at low I/O priority when the disk is low. It gets what is left, and the logs it
   # found before its limit still go.
   extras_limit 0
@@ -536,7 +799,7 @@ daily_extras() {
       if [ "${scheduled_dry:-0}" = 1 ] || guarded_daily_log_rm "$f"; then n=$((n+1)); total=$((total+kb)); fi
     done <<< "$logs"
   fi
-  extras_note="logs=$n ($(kb_gb "$total"))$late"
+  extras_note="logs=$n ($(kb_gb "$total")) state_ttl=$state_ttl_n ($(kb_gb "$state_ttl_kb")) muggle_hidden=$muggle_hidden$late"
   [ -z "$fail" ] || { extras_fail=$fail; return 1; }
 }
 # Why a worker-list answer (stdin) cannot be used, on one line (#2864). <text for an answer that is not JSON>
@@ -1533,6 +1796,7 @@ case "${1:-}" in
       esac
       shift
     done
+    validate_state_ttl || exit $?
     scheduled_round
     ;;
   --sync-checkouts) # the git only step on its own, for a host with no daily round (#2592)
