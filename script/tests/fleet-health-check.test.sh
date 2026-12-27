@@ -921,6 +921,90 @@ for h in report["hosts"]:
         assert c["level"] in allowed, (h["host"], c)' "$tmp/out/fleet-health-daily.json"
 no_leak telemetry
 
+# --- ai_quota row integration and fleet-health-heal ai_quota (#3074).
+aiq_home="$FAKE_HOSTS/aiqhost"
+healthy aiqhost
+cp "$root/script/support-bot-health.sh" "$aiq_home/dotfiles/script/"
+cp -R "$root/script/lib" "$aiq_home/dotfiles/script/"
+aiq_future=$(python3 -c 'import time; print(int(time.time()) + 3600)')
+aiq_iso=$(python3 -c 'import datetime,sys; print(datetime.datetime.fromtimestamp(float(sys.argv[1]), datetime.timezone.utc).isoformat(timespec="seconds"))' "$aiq_future")
+cat > "$tmp/aiq-usage-gate" <<'EOF'
+#!/usr/bin/env bash
+python3 - "$FAKE_HOSTS/aiqhost/aiq-show.json" "${USAGE_GATE_RUNTIME_PAUSES:-}" <<'PY'
+import json, os, sys
+rows = json.load(open(sys.argv[1]))
+rp = sys.argv[2]
+pauses = {}
+if rp and os.path.isfile(rp):
+    for p in json.load(open(rp)).get("pauses", []):
+        pauses[p["provider"]] = p
+for r in rows:
+    if r["provider"] in pauses:
+        r["verdict"] = "blocked"
+        r["paused"] = True
+        r["runtime_pause"] = True
+        r["source"] = rp
+        r["reason"] = f"paused until {pauses[r['provider']]['until']}"
+print(json.dumps(rows))
+PY
+EOF
+chmod +x "$tmp/aiq-usage-gate"
+export SUPPORT_BOT_HEALTH_USAGE_GATE="$tmp/aiq-usage-gate"
+export USAGE_GATE_RUNTIME_PAUSES="$tmp/aiq-runtime-pauses.json"
+# Healthy ai_quota
+cat > "$aiq_home/aiq-show.json" <<EOF
+[
+  {"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"accounts":1},
+  {"provider":"antigravity/gemini-pro","verdict":"allowed","weekly_used":20.0,"ceiling":90.0,"headroom":70.0}
+]
+EOF
+FLEET_HEALTH_HOSTS=aiqhost run --check
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "aiqhost healthy exits $rc"; }
+said "| ai_quota | ok |"
+# Exhausted with reset -> P1 and auto-healed via fleet-health-heal.sh ai_quota
+rm -f "$USAGE_GATE_RUNTIME_PAUSES"
+cat > "$aiq_home/aiq-show.json" <<EOF
+[
+  {"provider":"claude","verdict":"blocked","weekly_used":99.0,"ceiling":99.0,"resets_at":$aiq_future,"resets_at_iso":"$aiq_iso"},
+  {"provider":"antigravity/gemini-pro","verdict":"allowed","weekly_used":20.0,"ceiling":90.0,"headroom":70.0}
+]
+EOF
+FLEET_HEALTH_HOSTS=aiqhost run --auto-heal
+[ "$rc" = 1 ] || fail "aiqhost exhausted remains P1 while paused"
+alerts | grep -Fxq "P1 aiqhost ai_quota" || { alerts >&2; fail "aiqhost missing P1 ai_quota alert"; }
+[ -f "$USAGE_GATE_RUNTIME_PAUSES" ] || fail "fleet-health-heal ai_quota did not write runtime pauses"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); hs=[h for h in d["heals"] if h["check"]=="ai_quota"]; assert hs and hs[0]["status"]=="healed", d["heals"]' "$tmp/out/fleet-health-daily.json" || fail "ai_quota heal not marked healed"
+# Exhausted with NO reset -> P1, NOT sent to fleet-health-heal
+rm -f "$USAGE_GATE_RUNTIME_PAUSES"
+cat > "$aiq_home/aiq-show.json" <<EOF
+[
+  {"provider":"claude","verdict":"blocked","weekly_used":100.0,"ceiling":99.0},
+  {"provider":"antigravity/gemini-pro","verdict":"allowed","weekly_used":20.0,"ceiling":90.0,"headroom":70.0}
+]
+EOF
+FLEET_HEALTH_HOSTS=aiqhost run --auto-heal
+[ "$rc" = 1 ] || fail "aiqhost no-reset exits $rc"
+[ ! -e "$USAGE_GATE_RUNTIME_PAUSES" ] || fail "no-reset ai_quota wrote runtime pause"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert not [h for h in d["heals"] if h["check"]=="ai_quota"], d["heals"]' "$tmp/out/fleet-health-daily.json" || fail "no-reset ai_quota entered heals"
+# All pools exhausted -> P0
+cat > "$aiq_home/aiq-show.json" <<EOF
+[
+  {"provider":"claude","verdict":"blocked","weekly_used":100.0,"ceiling":99.0},
+  {"provider":"antigravity/gemini-pro","verdict":"blocked","weekly_used":100.0,"ceiling":90.0}
+]
+EOF
+FLEET_HEALTH_HOSTS=aiqhost run --check
+[ "$rc" = 1 ] || fail "aiqhost all exhausted exits $rc"
+alerts | grep -Fxq "P0 aiqhost ai_quota" || { alerts >&2; fail "aiqhost all exhausted must be P0"; }
+# support_bots row does not duplicate ai_quota faults
+mkdir -p "$aiq_home/.config/agent-team"
+cat > "$aiq_home/.config/agent-team/support-bot-health.json" <<EOF
+{"schema":1,"ai_quota":{"enabled":true}}
+EOF
+FLEET_HEALTH_HOSTS=aiqhost run --check
+said "| support_bots | ok |"
+unset SUPPORT_BOT_HEALTH_USAGE_GATE USAGE_GATE_RUNTIME_PAUSES
+
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>
   [ "$rc" = 2 ] || fail "$1 exits $rc, expected 2"

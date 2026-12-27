@@ -513,7 +513,7 @@ probe_support_bots() { # <dotfiles> <uname -s>
 import json, sys
 try:
     data = json.load(sys.stdin)
-    faults = data.get("faults") or []
+    faults = [f for f in (data.get("faults") or []) if isinstance(f, dict) and f.get("kind") != "ai_quota"]
     if data.get("status") == "skipped":
         print("support_bots skip")
     elif not faults:
@@ -530,6 +530,45 @@ except (ValueError, TypeError, AttributeError):
     print("support_bot P1 support-bot-health.sh returned invalid JSON [heal_class=escalate]")
 ' 2>/dev/null || echo "support_bot P1 support-bot-health.sh output unreadable [heal_class=escalate]"
   echo "support_bots_read 1"
+}
+
+probe_ai_quota() { # <dotfiles> <uname -s>
+  local dotfiles=$1 os=$2 cfg=${SUPPORT_BOT_HEALTH_CONFIG:-$HOME/.config/agent-team/support-bot-health.json} out rc=0 args=(--check-ai-quota --json)
+  if [ ! -f "$dotfiles/script/support-bot-health.sh" ]; then
+    printf '%s\n' "ai_quota_skip no support-bot-health.sh on host" "ai_quota_read 1"
+    return 0
+  fi
+  if [ -z "${SUPPORT_BOT_HEALTH_USAGE_GATE:-}" ] && [ ! -f "$dotfiles/script/usage-gate.py" ]; then
+    printf '%s\n' "ai_quota_skip no usage-gate.py on host" "ai_quota_read 1"
+    return 0
+  fi
+  [ ! -f "$cfg" ] || args+=(--config "$cfg")
+  out=$(bounded 30 env SUPPORT_BOT_HEALTH_OS="$os" bash "$dotfiles/script/support-bot-health.sh" "${args[@]}" 2>/dev/null) || rc=$?
+  if [ "$rc" != 0 ] && [ "$rc" != 1 ]; then
+    printf '%s\n' "ai_quota_item P1|usage-gate|ai_quota_failed|escalate|support-bot-health.sh failed (exit $rc)" "ai_quota_read 1"
+    return 0
+  fi
+  printf '%s\n' "$out" | python3 -c '
+import json, sys
+def san(v):
+    return str(v).replace("|", "/").replace("\n", " ").replace("\r", " ").strip()
+try:
+    data = json.load(sys.stdin)
+    items = [c for c in (data.get("checks") or []) if isinstance(c, dict) and c.get("kind") == "ai_quota"]
+    if not items:
+        print("ai_quota_skip no ai_quota checks returned")
+    else:
+        for c in items:
+            lvl = san(c.get("level") or "P1")
+            tgt = san(c.get("target") or "unknown")
+            code = san(c.get("code") or "ok")
+            hc = san(c.get("heal_class") or "none")
+            detail = san(c.get("detail") or code)
+            print(f"ai_quota_item {lvl}|{tgt}|{code}|{hc}|{detail}")
+except (ValueError, TypeError, AttributeError):
+    print("ai_quota_item P1|usage-gate|ai_quota_invalid_json|escalate|support-bot-health.sh returned invalid JSON")
+' 2>/dev/null || echo "ai_quota_item P1|usage-gate|ai_quota_unreadable|escalate|support-bot-health.sh output unreadable"
+  echo "ai_quota_read 1"
 }
 
 probe_telemetry() {
@@ -647,6 +686,7 @@ probe_main() { # <db targets> <repo>...
   done
   { work=$(probe_worktrees "$dotfiles" "$@"); [ -z "$work" ] || printf '%s\n' "$work"; echo "worktrees_read 1"; } &
   { work=$(probe_support_bots "$dotfiles" "$os"); [ -z "$work" ] || printf '%s\n' "$work"; } &
+  { work=$(probe_ai_quota "$dotfiles" "$os"); [ -z "$work" ] || printf '%s\n' "$work"; } &
   { work=$(probe_host_check "$dotfiles" "$db"); [ -z "$work" ] || printf '%s\n' "$work"; } &
   wait
 }
@@ -966,6 +1006,26 @@ def check_support_bots(got):
     level = "P0" if any(v.startswith("P0 ") for v in rows) else "P1" if any(v.startswith("P1 ") for v in rows) else "P2"
     details = [re.sub(r"\s*\[heal_class=[^\]]+\]$", "", v.split(" ", 1)[1]) for v in rows]
     return level, "; ".join(details)
+
+
+def check_ai_quota(got):
+    """One ai_quota row summarizing AI provider headroom and blocks."""
+    if "ai_quota_read" not in got:
+        return "P2", "ai_quota check did not finish"
+    if "ai_quota_skip" in got:
+        return "skip", got["ai_quota_skip"][0]
+    raw_items = got.get("ai_quota_item", [])
+    if not raw_items:
+        return "skip", "no ai_quota results"
+    items = [p for raw in raw_items if len(p := raw.split("|", 4)) == 5]
+    if not items:
+        return "P2", "ai_quota output unreadable"
+    level = (
+        "P0" if any(lvl == "P0" for lvl, *_ in items)
+        else "P1" if any(lvl == "P1" for lvl, *_ in items)
+        else "ok"
+    )
+    return level, "; ".join(detail for _lvl, _tgt, _code, _hc, detail in items)
 
 
 def check_browsers(got, facts):
@@ -1397,6 +1457,7 @@ def check_all(host):
         rows.append(("browsers", *check_browsers(got, facts)))
         rows.append(("launchagents", *check_launchagents(got)))
         rows.append(("support_bots", *check_support_bots(got)))
+        rows.append(("ai_quota", *check_ai_quota(got)))
         rows.append(("telemetry", *check_telemetry(got, facts)))
         rows.append(("claude", *check_claude(got, host, agents)))
         rows.append(("claude_auth", *check_claude_auth(got, host, usage_row, facts)))
@@ -1450,6 +1511,8 @@ def recoverable(got, agents, facts, checks):
         found["runners"] = [arg for name in dead for arg in ("--runner", name)]
     if any(re.search(r"\[heal_class=(bootstrap|kickstart|recreate_terminal)\]$", v) for v in got.get("support_bot", [])):
         found["support_bots"] = []
+    if any(len(p) == 5 and p[3] == "auto_pause_provider" for p in (raw.split("|", 4) for raw in got.get("ai_quota_item", []))):
+        found["ai_quota"] = []
     return found
 
 
