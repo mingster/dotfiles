@@ -341,7 +341,7 @@ heal_support_bots() {
   if [ ! -f "$dotfiles/script/support-bot-health.sh" ]; then
     say support_bots failed "$action" "support-bot-health.sh is missing on this host"; return
   fi
-  out=$(limited "$(at_most 60)" bash "$dotfiles/script/support-bot-health.sh" --if-configured --config "$cfg" --auto-heal --json 2>/dev/null) || rc=$?
+  out=$(limited "$(at_most 60)" env SUPPORT_BOT_HEALTH_OS="$os" bash "$dotfiles/script/support-bot-health.sh" --if-configured --config "$cfg" --auto-heal --json 2>/dev/null) || rc=$?
   if [ "$rc" = 142 ]; then
     say support_bots failed "$action" "support-bot-health.sh hit its time limit"; return
   fi

@@ -269,8 +269,8 @@ probe_launchagents() { # <uname -s>
   echo "launchagents_read 1"
 }
 
-probe_support_bots() { # <dotfiles>
-  local dotfiles=$1 cfg=${SUPPORT_BOT_HEALTH_CONFIG:-$HOME/.config/agent-team/support-bot-health.json} out rc=0
+probe_support_bots() { # <dotfiles> <uname -s>
+  local dotfiles=$1 os=$2 cfg=${SUPPORT_BOT_HEALTH_CONFIG:-$HOME/.config/agent-team/support-bot-health.json} out rc=0
   if [ ! -f "$cfg" ]; then
     printf '%s\n' "support_bots skip" "support_bots_read 1"
     return 0
@@ -279,7 +279,7 @@ probe_support_bots() { # <dotfiles>
     printf '%s\n' "support_bot P2 support-bot-health.sh missing" "support_bots_read 1"
     return 0
   fi
-  out=$(bounded 30 bash "$dotfiles/script/support-bot-health.sh" --if-configured --config "$cfg" --json 2>/dev/null) || rc=$?
+  out=$(bounded 30 env SUPPORT_BOT_HEALTH_OS="$os" bash "$dotfiles/script/support-bot-health.sh" --if-configured --config "$cfg" --json 2>/dev/null) || rc=$?
   if [ "$rc" != 0 ] && [ "$rc" != 1 ]; then
     printf '%s\n' "support_bot P1 support-bot-health.sh failed (exit $rc) [heal_class=escalate]" "support_bots_read 1"
     return 0
@@ -338,7 +338,7 @@ probe_main() { # <db targets> <repo>...
     { work=$($part 2>/dev/null); [ -z "$work" ] || printf '%s\n' "$work"; } &
   done
   { work=$(probe_worktrees "$dotfiles" "$@"); [ -z "$work" ] || printf '%s\n' "$work"; echo "worktrees_read 1"; } &
-  { work=$(probe_support_bots "$dotfiles"); [ -z "$work" ] || printf '%s\n' "$work"; } &
+  { work=$(probe_support_bots "$dotfiles" "$os"); [ -z "$work" ] || printf '%s\n' "$work"; } &
   { work=$(probe_host_check "$dotfiles" "$db"); [ -z "$work" ] || printf '%s\n' "$work"; } &
   wait
 }
