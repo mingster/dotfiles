@@ -1,0 +1,1 @@
+- Update the expected `case11 usage-gate pair` script test count from 7 to 8 in `script/tests/select-changed-script-tests.test.sh` after PR #3094 added `script/tests/test_usage_gate_per_host_agy.py` and PR #3102 bumped the count from 6 to 7 (#3104).
