@@ -103,17 +103,29 @@ On the host that is taking over, run:
 bash script/take-over-coordinator.sh --yes            # --dry-run to look first
 ```
 
-It prints its plan and refuses without `--yes`. In order, it:
+It prints its plan and refuses without `--yes`. The step numbers below are the ones it prints:
 
-1. fetches and fast-forwards the agent-state checkout (`~/agent-state`, or `--state-dir`). It stops if there are unpushed commits or uncommitted changes, and lists them.
-2. checks this host is a `backup` line. If an earlier backup answers ssh it stops and names that host; run the command there, or pass `--skip-order` to continue anyway.
-3. sets `coordinator <this host>` in `coordinator.conf`, commits only that file and pushes. A rejected push is retried once after a fresh fetch. The old coordinator takes this host's place in the backup list, so it can hand back later.
-4. stops the old host's sync over ssh (6 second timeout). It reports `old host sync stopped` or `old host unreachable, fenced by coordinator.conf`. Unreachable is a pass, because step 3 already holds it.
-5. restores live state with `sync.sh pull`, keeping this host's own `~/.zshenv.local`.
-6. installs and loads only the sync LaunchAgent, then touches `.sync-ok`.
-7. runs one `sync.sh push` and prints the result.
+* **Step 2, checks.** Fetches the agent-state checkout (`~/agent-state`, or `--state-dir`). It stops before any change when `coordinator.conf` on origin is missing or invalid, when `fleet-watch-elon.json`, `fleet-config.json` or `~/.config/fleet-watch/config.json` is not valid JSON, or when there are unpushed commits or uncommitted changes. Then it fast-forwards.
+* **Step 3, roles.** This host must be a `backup` line. If an earlier backup answers ssh it stops and names that host. Run the command there, or pass `--skip-order` to continue anyway.
+* **Step 4, fence.** Records the old coordinator's name as pending (see below), sets `coordinator <this host>` in `coordinator.conf`, commits only that file and pushes. A rejected push is retried once after a fresh fetch. The old coordinator takes this host's place in the backup list, so it can hand back later.
+* **Step 5, old host over ssh.** Three parts, each tried whatever the others did: stop the sync LaunchAgent, stop every `handoff-runner.sh --loop` process by PID (up to 40 seconds, because the runner only stops between two rounds), and run `install-fleet-automations.sh --dry-run --install` and then `--install`, which turns off the coordinator only Orca automations and switches the LaunchAgents.
+* **Step 6, restore.** `sync.sh pull`, keeping this host's own `~/.zshenv.local`. Skipped once a takeover has finished here, because this host's live files are then the newer ones.
+* **Step 7, config.** Writes `~/.claude/state/fleet-watch-elon.json` for this host: `local_host`, real paths in `repo_roots`, `worker_placement.repos` with the repo ids of this host and the paired hosts, and an Orca run that lives here (a new one when the recorded run belongs to another host). Set `babysit.run` and `babysit.from_terminal` follow `issue_scan`, unset ones stay unset. It links `~/.config/fleet-watch/config.json` to that file and updates `fleet-config.json`.
+* **Step 8, this host.** Runs the installer here, enables `fleet-watch`, `team-audit-daily` and `team-audit-weekly`, loads the sync LaunchAgent and touches `.sync-ok`.
+* **Step 9.** Runs one `sync.sh push` and prints the result.
 
-Any failure stops at that step and prints the state and the next command. Running it again is safe. On a host that is already the coordinator it only repeats the restore, the LaunchAgent and the push.
+A stop prints the step, the state and the next command. Whatever was skipped or failed is listed again at the very end under `NOT DONE`, each with the command that finishes it, also when a later step stops the run. Read that list even when the exit code is 0.
+
+| Step 5 result | What happens |
+|---------------|--------------|
+| Old host does not answer ssh | The fence holds it. The run goes on, exits 0 and stays pending. |
+| Sync still loaded | The runner is stopped and the automations are turned off first, then the run stops with exit 5 and stays pending. Unload the sync, then run it again. |
+| Runner still running, installer failed, or no Orca on the old host | Warning, the run goes on and stays pending. |
+| All three parts worked | No longer pending. |
+
+Pending means the old coordinator's name is in `${XDG_STATE_HOME:-~/.local/state}/agent-team/takeover-decommission-pending`. Running the same command again then repeats step 5 for that host until all three parts have worked. With nothing pending, a re-run makes no ssh call to the old host and keeps this host's config and automation choices.
+
+`--demote-old <host>` repeats step 5 although nothing is pending. It is refused when `<host>` is not the coordinator this host took over from. `--dry-run` changes nothing, here or on the old host.
 
 Left for the user afterwards: pair Orca on the new host and start the coordinator agent there.
 
@@ -125,16 +137,15 @@ After moving the coordinator to a new host, update the fleet workload config and
 2. **New coordinator headroom:** place the new coordinator last in `worker_placement.order` and reserve headroom in `host_caps` and `host_load_ceilings`.
 3. **Fleet pull peers:** update the peer host list in `~/agent-state/fleet-pull.json` so `script/fleet-pull.sh` targets the active peer hosts.
 4. **Local ship config:** create the git-ignored `script/ship.local.json` on the new coordinator with `head_checks_remote` and `verdict_from_repos`.
-5. **Stop leftover handoff runner:** stop any remaining `handoff-runner.sh` process or automation on the old coordinator host.
-6. **Verify host readiness:** run `bash script/check-fleet-host.sh` on the new coordinator (and peers) to confirm never sleep settings, Spotlight exclusions, core CLIs, and `slots.conf`.
+5. **Verify host readiness:** run `bash script/check-fleet-host.sh` on the new coordinator (and peers) to confirm never sleep settings, Spotlight exclusions, core CLIs, and `slots.conf`.
 
 ### When the old host comes back
 
-Every `sync.sh push` first fetches origin and reads the `coordinator` line. If this host is not named, it refuses with `coordinator refused: this host is not <name>`, writes `.sync-refused`, alerts the fleet terminals and exits 1, before copying, committing or pushing anything. A failed fetch refuses too. The old host's live files stay as they were and origin is unchanged. The user decides what to keep from them.
+Every `sync.sh push` first fetches origin and reads the `coordinator` line. If this host is not named, it refuses with `coordinator refused: this host is not <name>`, writes `.sync-refused`, alerts the fleet terminals and exits 1, before copying, committing or pushing anything. A failed fetch refuses too. The old host's live files stay as they were and origin is unchanged. The user decides what to keep from them. To stop its handoff runner and turn off its automations, run the takeover command again on the new coordinator.
 
 ### Handing back
 
-Run the same command on the other host: `bash script/take-over-coordinator.sh --yes`. The current coordinator is stopped and fenced the same way, and the host handing back becomes a backup again.
+Run the same command on the other host: `bash script/take-over-coordinator.sh --yes`. The current coordinator is fenced, stopped and switched to backup automations the same way, and the host handing back becomes a backup again.
 
 ## Coordinator check
 
@@ -172,7 +183,7 @@ Once a `completed` (Done) or `archived` card is 30 minutes old, `script/board-cl
 | --- | --- |
 | `script/elon-startup.sh` | Verifies coordinator identity and `.sync-ok` freshness in `agent-state`, runs `fleet-pull.sh`, and reports host health. Takes only `--no-pull`; `-h` and `--help` print the usage, any other argument exits 2 before any host contact. |
 | `script/new-coordinator.sh` | Sets up a new Mac as the coordinator from `agent-state` (`--dry-run` first). |
-| `script/take-over-coordinator.sh` | Manual coordinator failover and handback using `coordinator.conf` (`--yes`). |
+| `script/take-over-coordinator.sh` | Manual coordinator failover and handback using `coordinator.conf` (`--yes`): fence, old host, fleet config, automations. Run it again to finish a pending old host. |
 | `script/elon-tick.sh` | One read only coordinator tick: `--run <run_id>` runs the Wake loop checks and every check in `docs/agents/elon-mistakes.md` and prints a numbered ACTION list, or `OK nothing to do`. A `[cleanup]` line names each finished worker still holding a terminal and each empty muggle folder still in the sidebar, with the command that clears it (#3004); `--sweep-plan` prints only that list, for `worker-pane-close.sh --sweep-settled`. With fewer live workers than `work_order.target_workers` it prints `underfill: N live of T target` and the reasons `fleet-watch.py` recorded in its state: `issue_scan_skips` per skipped issue (brief lint with the missing sections, blocked by, blocker unreadable, guard refusal, host cap, usage gate, parked, no route, no checkout, start budget, claimed, open PR) and `issue_scan_stop` when a pass stopped before the issue scan (scan off, inventory failed, usage gate, deadline). It prints only entries under 30 minutes old, says `not examined by fleet-watch yet` for a ready issue with none, adds `idle_seats_mean_grill` when no issue is ready, and prints NOT CHECKED when fleet-watch finished no recent pass (#2260). W5 also prints one line per issue body that fails brief-lint, read from `issue_scan_lint_fix` (written only by `settle_body_lint` in `fleet-watch.py`): `[W5] <repo>#<n> issue body fails brief-lint: missing <parts>; the lint comment is on the issue; start architect-pm to fix the body`. A fresh hold prints instead that the lint comment did not post, that brief-lint did not run, or that the start brief from the newest Acceptance comment fails (#2310). For an open PR with no live owner, M1 reads `gh pr view <n> --json files,isDraft,createdAt` and asks `script/lib/protected-paths.sh` which files are gated. When any file is owner only, or the PR is a draft and any file is protected, it prints `[W4] owner sign-off: <repo>#<n> (<title>) waits for the owner's signature since opened <createdAt>; ask the owner once, citing any recorded owner decision first (owner-decisions.sh)` instead of ORPHAN, because a builder cannot sign. For a non-draft `mingster/dotfiles` PR that is not waiting for that signature, it also reads `headRefOid,comments,statusCheckRollup` and asks `fleet-watch.py` (`pr_verdict_valid_for_head` with no repo root, `pr_checks_all_success` and `review_failed_at_head`) whether it is ready to ship. When both say yes it prints `[W4] owner merge: mingster/dotfiles#<n> ready to merge` instead of ORPHAN. A PR with no checks gets no merge line, and neither does a Verdict with no `verifier=` and `author=`, a Verdict for an older head, one where the verifier is the author, or a `Review: FAIL` at the head (#2330). When that detail cannot be read (gh fails, a field is missing, a file entry has no path, 100 files that may be cut off, a headRefOid that is not 40 hex, a comment with no body, a check entry with no conclusion or state, or a `fleet-watch.py` that does not load) it prints `[M1] NOT CHECKED: PR detail <repo>#<n> (<title>): <error>; do not dispatch a PR owner until it reads`, and the next tick retries. Known limit: a non-draft PR whose only gated files are under `docs/intent/` still prints ORPHAN; ship.sh decides that case from the diff and its refusal names the owner step (#2314). |
 | `script/orca-reply.sh` | Replies to a worker's orchestration message and nudges its terminal so an idle session wakes up. |
 | `script/settle-orphan-task.sh` | `--run <run_id> --task <task_id> [--dry-run]` settles a dispatched task whose dispatch record is gone on every server. Refuses when any server shows a dispatch. |
