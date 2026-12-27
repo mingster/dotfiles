@@ -1,0 +1,1 @@
+- `script/wrap-up.sh --daily` now prunes expired agent-team state files older than `WRAP_UP_STATE_TTL_DAYS` (default 14 days) across allowlisted state directories while preserving active config, telemetry, and wrap-up state files, and hides idle Orca muggle scratch folder repos with zero active terminals via `orca repo hide` (#3109).
