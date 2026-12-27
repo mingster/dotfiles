@@ -22,26 +22,28 @@ Agent skills and agent CLIs are installed separately by `install.sh`.
 
 ## Firewall (UFW)
 
-UFW rules always allow SSH before setting `default deny incoming` and enabling the firewall. The script does not open ports `80`, `443`, `1935`, or `5900`, and it does not skip UFW inside KVM virtual machines.
+UFW rules always allow SSH before setting `default deny incoming` and enabling the firewall. The script does not open ports `80`, `443`, `1935`, or `5900`, and it does not skip UFW inside KVM virtual machines. It also runs `systemctl enable ufw` so rules persist across reboot.
 
-* Default (no `--ssh-allow`): runs `ufw allow 22/tcp`.
-* Scoped allowlist: pass `--ssh-allow <ip,...>` with comma separated IPv4 or IPv6 addresses or CIDRs. Each entry gets `ufw allow from <ip> to any port 22 proto tcp`.
+Re-running `sh install.sh` on an existing KVM Arch node now enables UFW with only SSH allowed. Previous versions skipped UFW on KVM, so open required service ports (such as PostgreSQL `5432` or web ports) explicitly, or run `arch/system_setup.sh --skip-ufw`.
+
+* Default (no `--ssh-allow`): preserves existing scoped `22/tcp` rules reported by `ufw status` instead of re-adding broad `allow 22/tcp`. If none exist, runs `ufw allow 22/tcp`.
+* Scoped allowlist: pass `--ssh-allow <ip,...>` with comma separated IPv4 or IPv6 addresses or CIDRs (repeat the flag to accumulate entries). Each entry gets `ufw allow from <ip> to any port 22 proto tcp` first, then broad `22/tcp`, `22`, and `OpenSSH` allow rules are deleted.
 * Opt out: pass `--skip-ufw` to skip all UFW commands.
 
-Invalid `--ssh-allow` entries and unknown flags exit with status 2 before modifying packages, UFW, or SSH config.
+Invalid `--ssh-allow` entries, combining `--skip-ufw` with `--ssh-allow`, and unknown flags exit with status 2 before modifying packages, UFW, or SSH config.
 
 ## SSH password authentication audit and hardening
 
-The script inspects effective `sshd -T` output and prints a warning to stderr when `passwordauthentication yes` is active.
+The script resolves `sshd` with `/usr/sbin:/sbin` on `PATH`, inspects effective `sshd -T` output, and prints a warning to stderr when `passwordauthentication yes` is active.
 
-Pass `--harden-ssh` to write `/etc/ssh/sshd_config.d/99-hardening.conf`:
+Pass `--harden-ssh` to write `/etc/ssh/sshd_config.d/00-hardening.conf`:
 
 ```text
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 ```
 
-Before reloading `sshd`, the script validates the config with `sshd -t`. If `sshd -t` fails, it restores the prior file (or removes the new file), refuses to reload `sshd`, and exits non zero.
+Because OpenSSH uses first match wins, `00-hardening.conf` overrides later drop-ins such as `50-cloud-init.conf`. Before reloading `sshd`, the script validates the config with `sshd -t`. If `sshd -t` fails, it restores the prior file (or removes the new file), refuses to reload `sshd`, and exits non zero. After reloading, it re-checks effective `sshd -T` output and fails if `PasswordAuthentication` or `KbdInteractiveAuthentication` is still `yes`.
 
 ## Usage
 

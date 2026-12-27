@@ -14,6 +14,8 @@ HARDEN_SSH=0
 SSH_ALLOW_IPS=()
 
 DOTFILES_ROOT="${DOTFILES_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)}"
+SSHD_HARDENING_DIR="${SSHD_HARDENING_DIR:-/etc/ssh/sshd_config.d}"
+ETC_SHELLS="${ETC_SHELLS:-/etc/shells}"
 
 catch() {
   local ec=$1 line=$2
@@ -34,11 +36,15 @@ cronie, and audits SSH password authentication.
 
 Options:
   --ssh-allow <ip,...>  Comma-separated IPv4/IPv6 addresses or CIDRs allowed on TCP 22.
-                        Defaults to allowing 22/tcp from any source when omitted.
-  --harden-ssh          Write /etc/ssh/sshd_config.d/99-hardening.conf disabling
-                        PasswordAuthentication and KbdInteractiveAuthentication,
-                        validate with sshd -t, and reload sshd only if valid.
-  --skip-ufw            Skip UFW firewall configuration.
+                        May be repeated to accumulate entries. Adds scoped rules first,
+                        then deletes broad 22/tcp, 22, and OpenSSH allow rules.
+                        When omitted, preserves existing scoped 22/tcp rules in ufw status
+                        or otherwise allows 22/tcp.
+  --harden-ssh          Write /etc/ssh/sshd_config.d/00-hardening.conf disabling
+                        PasswordAuthentication and KbdInteractiveAuthentication
+                        (first-match-wins, overrides 50-cloud-init.conf), validate
+                        with sshd -t, reload sshd only if valid, and re-check sshd -T.
+  --skip-ufw            Skip UFW firewall configuration (cannot be combined with --ssh-allow).
   --dry-run             Print planned actions without changing system state.
   -h, --help            Show this help and exit.
 EOF
@@ -120,6 +126,7 @@ validate_ssh_allow_entry() {
 
 parse_ssh_allow_list() {
   local raw=$1 entry
+  local -a entries=()
   if [ -z "$raw" ]; then
     echo "arch/system_setup.sh: --ssh-allow requires a non-empty comma-separated IP/CIDR list" >&2
     exit 2
@@ -131,12 +138,13 @@ parse_ssh_allow_list() {
       ;;
   esac
   local IFS=,
-  read -r -a SSH_ALLOW_IPS <<< "$raw"
-  for entry in "${SSH_ALLOW_IPS[@]}"; do
+  read -r -a entries <<< "$raw"
+  for entry in "${entries[@]}"; do
     if ! validate_ssh_allow_entry "$entry"; then
       echo "arch/system_setup.sh: invalid --ssh-allow IP/CIDR: '$entry'" >&2
       exit 2
     fi
+    SSH_ALLOW_IPS+=("$entry")
   done
 }
 
@@ -177,6 +185,10 @@ parse_args() {
         ;;
     esac
   done
+  if [ "$SKIP_UFW" -eq 1 ] && [ "${#SSH_ALLOW_IPS[@]}" -gt 0 ]; then
+    echo "arch/system_setup.sh: --skip-ufw cannot be combined with --ssh-allow" >&2
+    exit 2
+  fi
 }
 
 run() {
@@ -237,18 +249,18 @@ setup_zsh() {
   local zsh_path
   zsh_path="$(command -v zsh 2>/dev/null || echo /usr/bin/zsh)"
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf 'would ensure %s is listed in /etc/shells\n' "$zsh_path"
+    printf 'would ensure %s is listed in %s\n' "$zsh_path" "$ETC_SHELLS"
     case "${SHELL:-}" in
       */zsh) printf 'zsh is already default shell\n' ;;
       *) printf 'would run: chsh -s %s\n' "$zsh_path" ;;
     esac
     return 0
   fi
-  if [ -r /etc/shells ] && ! grep -qxF "$zsh_path" /etc/shells; then
+  if [ -r "$ETC_SHELLS" ] && ! grep -qxF "$zsh_path" "$ETC_SHELLS"; then
     if [ "$(id -u)" -eq 0 ]; then
-      printf '%s\n' "$zsh_path" | tee -a /etc/shells >/dev/null
+      printf '%s\n' "$zsh_path" | tee -a "$ETC_SHELLS" >/dev/null
     else
-      printf '%s\n' "$zsh_path" | sudo tee -a /etc/shells >/dev/null
+      printf '%s\n' "$zsh_path" | sudo tee -a "$ETC_SHELLS" >/dev/null
     fi
   fi
   case "${SHELL:-}" in
@@ -298,6 +310,32 @@ bootstrap_runtime() {
   run bash "$DOTFILES_ROOT/script/install_node.sh"
 }
 
+has_scoped_ssh_rule() {
+  local status_out=""
+  if ! command -v ufw >/dev/null 2>&1; then
+    return 1
+  fi
+  if [ "$(id -u)" -eq 0 ]; then
+    status_out="$(ufw status 2>/dev/null || true)"
+  else
+    status_out="$(sudo ufw status 2>/dev/null || true)"
+  fi
+  [ -n "$status_out" ] || return 1
+  awk '
+    {
+      if ($0 ~ /^(22(\/tcp)?|OpenSSH)([[:space:]]+\(v6\))?[[:space:]]+ALLOW([[:space:]]+IN)?[[:space:]]+/) {
+        sub(/^(22(\/tcp)?|OpenSSH)([[:space:]]+\(v6\))?[[:space:]]+ALLOW([[:space:]]+IN)?[[:space:]]+/, "")
+        sub(/[[:space:]]*(#.*)?$/, "")
+        if ($0 != "" && $0 != "Anywhere" && $0 != "Anywhere (v6)" && $0 != "0.0.0.0/0" && $0 != "::/0") {
+          found = 1
+          exit 0
+        }
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  ' <<<"$status_out"
+}
+
 configure_ufw() {
   if [ "$SKIP_UFW" -eq 1 ]; then
     echo "== Skipping UFW setup (--skip-ufw)"
@@ -309,12 +347,21 @@ configure_ufw() {
     for ip in "${SSH_ALLOW_IPS[@]}"; do
       run_sudo ufw allow from "$ip" to any port 22 proto tcp
     done
+    # Remove broad SSH allow rules only after scoped rules are in place.
+    run_sudo ufw delete allow 22/tcp || true
+    run_sudo ufw delete allow 22 || true
+    run_sudo ufw delete allow OpenSSH || true
+  elif [ "$DRY_RUN" -eq 0 ] && has_scoped_ssh_rule; then
+    echo "arch/system_setup.sh: preserving existing scoped SSH rules in ufw status."
   else
     run_sudo ufw allow 22/tcp
   fi
   run_sudo ufw default deny incoming
   run_sudo ufw default allow outgoing
   run_sudo ufw --force enable
+  if [ "$DRY_RUN" -eq 1 ] || command -v systemctl >/dev/null 2>&1; then
+    run_sudo systemctl enable ufw
+  fi
 }
 
 enable_services() {
@@ -325,22 +372,33 @@ enable_services() {
   fi
 }
 
+find_sshd() {
+  PATH="$PATH:/usr/sbin:/sbin" command -v sshd 2>/dev/null || true
+}
+
+read_sshd_effective() {
+  local sshd_bin=$1
+  if [ "$(id -u)" -eq 0 ]; then
+    "$sshd_bin" -T 2>/dev/null || true
+  else
+    sudo "$sshd_bin" -T 2>/dev/null || true
+  fi
+}
+
 audit_ssh_password_auth() {
   echo "== Auditing SSH password authentication"
   if [ "$DRY_RUN" -eq 1 ]; then
     printf 'would run: sudo sshd -T (audit PasswordAuthentication)\n'
     return 0
   fi
-  if ! command -v sshd >/dev/null 2>&1; then
+  local sshd_bin
+  sshd_bin="$(find_sshd)"
+  if [ -z "$sshd_bin" ]; then
     echo "arch/system_setup.sh: WARN: sshd not found; skipping SSH password-auth audit." >&2
     return 0
   fi
   local effective=""
-  if [ "$(id -u)" -eq 0 ]; then
-    effective="$(sshd -T 2>/dev/null || true)"
-  else
-    effective="$(sudo sshd -T 2>/dev/null || true)"
-  fi
+  effective="$(read_sshd_effective "$sshd_bin")"
   if [ -z "$effective" ]; then
     echo "arch/system_setup.sh: WARN: could not read effective sshd -T output." >&2
     return 0
@@ -360,18 +418,25 @@ harden_ssh() {
   if [ "$HARDEN_SSH" -ne 1 ]; then
     return 0
   fi
-  echo "== Hardening SSH (/etc/ssh/sshd_config.d/99-hardening.conf)"
-  local conf="/etc/ssh/sshd_config.d/99-hardening.conf"
+  local conf="$SSHD_HARDENING_DIR/00-hardening.conf"
+  echo "== Hardening SSH ($conf)"
   local content
   content=$'PasswordAuthentication no\nKbdInteractiveAuthentication no\n'
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf 'would run: sudo mkdir -p /etc/ssh/sshd_config.d\n'
+    printf 'would run: sudo mkdir -p %s\n' "$SSHD_HARDENING_DIR"
     printf 'would write: %s\n' "$conf"
     printf '  PasswordAuthentication no\n'
     printf '  KbdInteractiveAuthentication no\n'
     printf 'would run: sudo sshd -t\n'
     printf 'would run: sudo systemctl reload sshd\n'
+    printf 'would run: sudo sshd -T (verify PasswordAuthentication and KbdInteractiveAuthentication are disabled)\n'
     return 0
+  fi
+  local sshd_bin
+  sshd_bin="$(find_sshd)"
+  if [ -z "$sshd_bin" ]; then
+    echo "arch/system_setup.sh: error: sshd not found; refusing to write $conf without sshd -t validation." >&2
+    return 1
   fi
   local had_prev=0 backup=""
   if [ -e "$conf" ]; then
@@ -379,13 +444,13 @@ harden_ssh() {
     backup="$(mktemp)"
     run_sudo cp -p "$conf" "$backup"
   fi
-  run_sudo mkdir -p /etc/ssh/sshd_config.d
+  run_sudo mkdir -p "$SSHD_HARDENING_DIR"
   if [ "$(id -u)" -eq 0 ]; then
     printf '%s' "$content" | tee "$conf" >/dev/null
   else
     printf '%s' "$content" | sudo tee "$conf" >/dev/null
   fi
-  if ! run_sudo sshd -t; then
+  if ! run_sudo "$sshd_bin" -t; then
     echo "arch/system_setup.sh: error: sshd -t failed; refusing to reload sshd." >&2
     if [ "$had_prev" -eq 1 ]; then
       run_sudo cp -p "$backup" "$conf" || true
@@ -397,6 +462,19 @@ harden_ssh() {
   fi
   [ -n "$backup" ] && run_sudo rm -f "$backup"
   run_sudo systemctl reload sshd
+  local post_effective=""
+  post_effective="$(read_sshd_effective "$sshd_bin")"
+  if [ -z "$post_effective" ]; then
+    echo "arch/system_setup.sh: WARN: could not re-read effective sshd -T output after hardening." >&2
+  elif grep -iqE '^passwordauthentication[[:space:]]+yes$' <<<"$post_effective"; then
+    echo "arch/system_setup.sh: error: effective sshd config still allows PasswordAuthentication yes after writing $conf." >&2
+    return 1
+  elif grep -iqE '^kbdinteractiveauthentication[[:space:]]+yes$' <<<"$post_effective"; then
+    echo "arch/system_setup.sh: error: effective sshd config still allows KbdInteractiveAuthentication yes after writing $conf." >&2
+    return 1
+  else
+    echo "arch/system_setup.sh: verified sshd PasswordAuthentication and KbdInteractiveAuthentication are not yes."
+  fi
 }
 
 main() {
