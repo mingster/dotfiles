@@ -1820,37 +1820,46 @@ def update_ssh_strikes(hosts, state):
     return changed, debounced
 
 
-def build_alert_faults(hosts, debounced_ssh):
-    """Convert P0/P1 checks to shared health-alert fault dicts, suppressing tick-1 SSH P0 pushes."""
+def build_alert_faults(hosts, debounced_ssh, active_state, heals):
+    """Convert P0/P1 checks to shared health-alert fault dicts, preserving active SSH alerts across tiers."""
+    escalated_keys = {(h["host"], h["check"]) for h in heals if h.get("status") == "escalate"}
     faults = []
     for h in hosts:
         host = h["host"]
         for c in h["checks"]:
             if c["level"] not in ("P0", "P1"):
                 continue
-            if c["name"] == "ssh" and host in debounced_ssh:
-                continue
             code = "unreachable" if c["name"] == "ssh" else c["name"]
+            fp = ha.fingerprint(host, c["name"], host, code)
+            if c["name"] == "ssh" and host in debounced_ssh and fp not in active_state:
+                continue
+            is_auto = AUTO_HEAL and c["name"] in RECOVERABLE.get(host, {}) and (host, c["name"]) not in escalated_keys
             faults.append({
                 "host": host,
                 "kind": c["name"],
                 "target": host,
                 "level": c["level"],
                 "code": code,
-                "heal_class": "auto_heal" if c["name"] in RECOVERABLE.get(host, {}) else "escalate",
+                "heal_class": "auto_heal" if is_auto else "escalate",
                 "detail": c["detail"],
-                "fingerprint": ha.fingerprint(host, c["name"], host, code),
+                "fingerprint": fp,
             })
     return faults
 
 
 def clear_remote_attempts(cleared_by_host):
-    """Tell each host whose faults cleared to remove those fingerprints from its local heal ledger."""
+    """Tell each remote host whose faults cleared to remove those fps; return fps cleared with exit 0."""
+    succeeded = set()
     for host, fps in cleared_by_host.items():
         if not fps:
             continue
         args = [arg for fp in fps for arg in ("--clear-fp", fp)]
-        run_on(host, "fleet-health-heal.sh", args, 20)
+        _, rc = run_on(host, "fleet-health-heal.sh", args, 20)
+        if rc == 0:
+            succeeded.update(fps)
+        else:
+            print(f"fleet-health-check: failed to clear remote heal ledger on {host} (exit {rc}); will retry", file=sys.stderr)
+    return succeeded
 
 
 def confirm(heals, again):
@@ -1968,8 +1977,9 @@ with ThreadPoolExecutor(max_workers=len(HOSTS)) as pool:
 debounced_ssh = set()
 alerts_sent = 0
 recoveries_sent = 0
-cleared_by_host = {}
+remote_cleared_by_host = {}
 evaluated_checks = {h["host"]: {c["name"] for c in h["checks"]} for h in hosts}
+active_heal_fps = set()
 need_state = AUTO_HEAL or DO_ALERT or TIER == "fast"
 if need_state:
     try:
@@ -1983,8 +1993,12 @@ if need_state:
             strikes_changed, debounced_ssh = update_ssh_strikes(hosts, state)
             if strikes_changed:
                 state_dirty = True
+            # Never treat a host whose ssh failed and is debounced on this tier as recovered.
+            alert_scope_checks = {
+                h_name: (names - {"ssh"} if h_name in debounced_ssh else names)
+                for h_name, names in evaluated_checks.items()
+            }
             if AUTO_HEAL or DO_ALERT:
-                active_heal_fps = set()
                 for h in hosts:
                     host = h["host"]
                     for check, extra in RECOVERABLE.get(host, {}).items():
@@ -1994,12 +2008,13 @@ if need_state:
                     if fp in active_heal_fps or not isinstance(entry, dict):
                         continue
                     ehost, ekind = entry.get("host"), entry.get("kind")
-                    if ehost and ekind in evaluated_checks.get(ehost, set()):
-                        cleared_by_host.setdefault(ehost, []).append(fp)
+                    if ehost and ekind in evaluated_checks.get(ehost, set()) and not is_local(ehost):
+                        remote_cleared_by_host.setdefault(ehost, []).append(fp)
+                # Prune local fps immediately; remote fps wait until clear_remote_attempts succeeds.
                 pruned = ha.prune_cleared_attempts(
                     heal_attempts,
                     active_heal_fps,
-                    scope_filter=lambda e: e.get("kind") in evaluated_checks.get(e.get("host"), set()),
+                    scope_filter=lambda e: is_local(e.get("host") or "") and e.get("kind") in evaluated_checks.get(e.get("host"), set()),
                 )
                 if pruned:
                     state_dirty = True
@@ -2007,7 +2022,7 @@ if need_state:
                 # Test state writeability before sending alerts so a full disk cannot spam duplicate pushes.
                 ha.save_state(STATE_PATH, state, prefix=".fleet-health-state.")
                 state_dirty = False
-                alert_faults = build_alert_faults(hosts, debounced_ssh)
+                alert_faults = build_alert_faults(hosts, debounced_ssh, state.get("active") or {}, heals)
                 alerts_sent, recoveries_sent = ha.process_alerts(
                     LOCAL,
                     alert_faults,
@@ -2022,7 +2037,7 @@ if need_state:
                     label="fleet-health-check",
                     timestamp=now_iso(),
                     env=ENV,
-                    scope_filter=lambda prev: prev.get("kind") in evaluated_checks.get(prev.get("host"), set()),
+                    scope_filter=lambda prev: prev.get("kind") in alert_scope_checks.get(prev.get("host"), set()),
                 )
                 state_dirty = True
             if state_dirty:
@@ -2032,8 +2047,22 @@ if need_state:
         if DO_ALERT:
             print("fleet-health-check: skipped alerts because state could not be persisted", file=sys.stderr)
 
-if cleared_by_host:
-    clear_remote_attempts(cleared_by_host)
+if remote_cleared_by_host:
+    remote_ok_fps = clear_remote_attempts(remote_cleared_by_host)
+    if remote_ok_fps:
+        try:
+            with ha.state_lock(STATE_PATH):
+                state = ha.load_state(STATE_PATH, label="fleet-health-check")
+                heal_attempts = state.setdefault("heal_attempts", {})
+                removed = False
+                for fp in remote_ok_fps:
+                    if fp not in active_heal_fps and fp in heal_attempts:
+                        del heal_attempts[fp]
+                        removed = True
+                if removed:
+                    ha.save_state(STATE_PATH, state, prefix=".fleet-health-state.")
+        except OSError as e:
+            print(f"fleet-health-check: cannot update state after remote clear: {e.strerror}", file=sys.stderr)
 
 alerts = sorted(({"level": c["level"], "host": h["host"], "check": c["name"], "detail": c["detail"]}
                  for h in hosts for c in h["checks"] if c["level"].startswith("P")), key=lambda a: a["level"])

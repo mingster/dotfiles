@@ -688,6 +688,38 @@ FLEET_HEALTH_HOSTS=down_debounce FLEET_HEALTH_ALERT_CMD="$alert_bin" FLEET_HEALT
   run --tier fast --alert --state "$tier_state"
 [ "$(wc -l < "$alert_log" | tr -d ' ')" = 1 ] || fail "tick 3 should dedupe P0 push"
 
+# Regression (#3088): after fast alerts P0 ssh, medium/deep strike 1 on a down host must NOT emit false [RECOVERED] or close the active alert.
+healthy down_cross
+: > "$f/down_cross/unreachable"
+cross_state="$tmp/cross-state.json"
+cross_log="$tmp/cross-alerts.jsonl"
+cross_bin="$tmp/bin/cross-alert"
+printf '#!/usr/bin/env bash\ncat >> "%s"\n' "$cross_log" > "$cross_bin"
+chmod +x "$cross_bin"
+: > "$cross_log"
+FLEET_HEALTH_HOSTS=down_cross FLEET_HEALTH_ALERT_CMD="$cross_bin" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier fast --alert --state "$cross_state"
+[ ! -s "$cross_log" ] || fail "cross fast tick 1 fired early"
+FLEET_HEALTH_HOSTS=down_cross FLEET_HEALTH_ALERT_CMD="$cross_bin" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier fast --alert --state "$cross_state"
+[ "$(wc -l < "$cross_log" | tr -d ' ')" = 1 ] || fail "cross fast tick 2 should fire 1 P0"
+FLEET_HEALTH_HOSTS=down_cross FLEET_HEALTH_ALERT_CMD="$cross_bin" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier medium --alert --state "$cross_state"
+[ "$(wc -l < "$cross_log" | tr -d ' ')" = 1 ] || { cat "$cross_log" >&2; fail "medium strike 1 emitted false recovery or duplicate alert"; }
+grep -Fq '"event": "recovery"' "$cross_log" && fail "medium strike 1 emitted false [RECOVERED]"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert len(d["active"])==1, d["active"]' "$cross_state" || fail "medium strike 1 cleared active ssh alert"
+FLEET_HEALTH_HOSTS=down_cross FLEET_HEALTH_ALERT_CMD="$cross_bin" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier deep --alert --state "$cross_state"
+[ "$(wc -l < "$cross_log" | tr -d ' ')" = 1 ] || { cat "$cross_log" >&2; fail "deep strike 1 emitted false recovery or duplicate alert"; }
+grep -Fq '"event": "recovery"' "$cross_log" && fail "deep strike 1 emitted false [RECOVERED]"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert len(d["active"])==1, d["active"]' "$cross_state" || fail "deep strike 1 cleared active ssh alert"
+rm -f "$f/down_cross/unreachable"
+FLEET_HEALTH_HOSTS=down_cross FLEET_HEALTH_ALERT_CMD="$cross_bin" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier fast --alert --state "$cross_state"
+[ "$(wc -l < "$cross_log" | tr -d ' ')" = 2 ] || fail "cross recovery should emit 1 recovery notice"
+grep -Fq '"event": "recovery"' "$cross_log" || fail "cross recovery missing recovery event"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["active"]=={}, d["active"]' "$cross_state" || fail "cross recovery did not clear active alert"
+
 # Tick 4: recovered -> 1 recovery notice.
 rm -f "$f/down_debounce/unreachable"
 FLEET_HEALTH_HOSTS=down_debounce FLEET_HEALTH_ALERT_CMD="$alert_bin" FLEET_HEALTH_NOW="$now_ep" \

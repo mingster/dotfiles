@@ -338,7 +338,7 @@ mac_health_launchagents() {
           "com.dotfiles.coordinator-watch"
         )
       fi
-      local spec tier sched auto_heal target_host
+      local spec tier sched auto_heal target_host rc=0
       for spec in ${want_labels[@]+"${want_labels[@]}"}; do
         IFS='|' read -r label tier sched auto_heal target_host <<<"$spec"
         plist="$dir/$label.plist"
@@ -346,9 +346,17 @@ mac_health_launchagents() {
           echo "[dry-run] would install $label.plist in $dir (tier=$tier schedule=$sched${target_host:+ target=$target_host})"
           continue
         fi
-        mac_health_plist_write "$plist" "$label" "$tier" "$sched" "$auto_heal" "$target_host"
+        mac_health_plist_write "$plist" "$label" "$tier" "$sched" "$auto_heal" "$target_host" || {
+          echo "install-fleet-automations: failed to write $label.plist" >&2
+          rc=1
+          continue
+        }
         "$lctl" bootout "gui/$uid/$label" >/dev/null 2>&1 || true
-        "$lctl" bootstrap "gui/$uid" "$plist" >/dev/null 2>&1 || true
+        if ! "$lctl" bootstrap "gui/$uid" "$plist"; then
+          echo "install-fleet-automations: failed to bootstrap $label" >&2
+          rc=1
+          continue
+        fi
         echo "install-fleet-automations: $label installed"
       done
       for label in "${remove_labels[@]}"; do
@@ -362,6 +370,7 @@ mac_health_launchagents() {
         rm -f "$plist"
         echo "install-fleet-automations: $label removed"
       done
+      return "$rc"
       ;;
   esac
 }
@@ -485,10 +494,9 @@ mac_telemetry_agent() {
       echo "install-fleet-automations: $label.plist removed" ;;
   esac
 }
-state_dir=${AGENT_STATE_DIR:-$HOME/agent-state}
 if ! orca_cli=$(resolve_orca_cli); then
   echo "install-fleet-automations: skip: Orca app not installed on $(uname -n)"
-  mac_health_launchagents
+  mac_health_launchagents || exit $?
   linux_prune_timer
   linux_disk_timers || exit 1
   linux_telemetry_timer || exit 1
@@ -880,9 +888,13 @@ case "$action" in
     # The owner turns sync-team-skills-drift and weekly-update on by hand; the installer creates them disabled and keeps the owner's choice after that.
     ensure_automation sync-team-skills-drift '0 6 * * *' "$(sync_drift_precheck)" "$SYNC_DRIFT_PRECHECK_TIMEOUT" keep
     # Before team-audit-daily, which reads the report (#2906). On macOS coordinator the OS-native LaunchAgents
-    # (fast/medium/deep) replace Orca scheduling so two schedulers never run 04:00 deep heals concurrently (#3081).
-    fleet_health_daily_enabled=$enabled
+    # (fast/medium/deep) replace Orca scheduling only when bootstrap succeeds so no coordinator loses its daily report (#3081).
+    mac_health_rc=0
     if [ "$enabled" = 1 ] && [ "$(uname -s)" = Darwin ]; then
+      mac_health_launchagents || mac_health_rc=$?
+    fi
+    fleet_health_daily_enabled=$enabled
+    if [ "$enabled" = 1 ] && [ "$(uname -s)" = Darwin ] && [ "$mac_health_rc" -eq 0 ]; then
       fleet_health_daily_enabled=0
     fi
     ensure_automation fleet-health-daily '0 4,16 * * *' "$(fleet_health_daily_precheck)" "$FLEET_HEALTH_DAILY_PRECHECK_TIMEOUT" "$fleet_health_daily_enabled"
@@ -897,7 +909,11 @@ case "$action" in
     # Renamed from staging-daily-1900 (#834); drop the old entry when a host still has it.
     automation_by_name staging-daily-1900 >/dev/null 2>&1 && remove_by_name staging-daily-1900
     ensure_automation daily-program-1900 '0 19 * * *' "$(staging_daily_precheck)" "$STAGING_DAILY_PRECHECK_TIMEOUT" "$enabled" "$FLEET_STAGING_DAILY_TIMEZONE"
-    mac_health_launchagents
+    if [ "$enabled" = 1 ] && [ "$(uname -s)" = Darwin ]; then
+      [ "$mac_health_rc" -eq 0 ] || exit "$mac_health_rc"
+    else
+      mac_health_launchagents || exit $?
+    fi
     linux_telemetry_timer || exit 1
     mac_telemetry_agent || exit 1
     ;;

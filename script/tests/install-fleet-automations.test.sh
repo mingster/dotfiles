@@ -874,6 +874,27 @@ check 'mac non-backup spoke removes stale coordinator-watch and installs no heal
 mac_run backup-mac --install >/dev/null
 mac_run backup-mac --uninstall >/dev/null
 check 'mac uninstall removes coordinator-watch plist' test ! -f "$mac_home/Library/LaunchAgents/com.dotfiles.coordinator-watch.plist"
+# A failing launchctl bootstrap exits non-zero, does not claim installed, and keeps Orca fleet-health-daily enabled.
+cat > "$tmp/bin/mac-launchctl-fail" <<'EOS'
+#!/usr/bin/env bash
+[ "$1" = bootstrap ] && exit 1
+exit 0
+EOS
+chmod +x "$tmp/bin/mac-launchctl-fail"
+mac_fail_rc=0
+mac_fail_out=$(FAKE_HOSTNAME=coord-mac FAKE_ORCA_STORE="$tmp/mac-orca-fail.json" \
+  HOME="$mac_home" PATH="$tmp/mac-bin:$tmp/bin:$PATH" \
+  AGENT_STATE_DIR="$mac_home/agent-state" \
+  FLEET_AUTOMATIONS_ENV="$mac_home/.config/fleet-watch/automations.env" \
+  FLEET_AUTOMATIONS_LAUNCHCTL="$tmp/bin/mac-launchctl-fail" \
+  bash "$script" --install 2>&1) || mac_fail_rc=$?
+check 'mac coordinator failing launchctl bootstrap exits non-zero' test "$mac_fail_rc" -ne 0
+check 'mac coordinator failing launchctl bootstrap does not claim installed' bash -c '! grep -q "fleet-health-deep installed" <<<"$1" && grep -q "failed to bootstrap" <<<"$1"' _ "$mac_fail_out"
+check 'mac coordinator failing launchctl bootstrap keeps Orca fleet-health-daily enabled' python3 - "$tmp/mac-orca-fail.json" <<'PY'
+import json, sys
+row = next(a for a in json.load(open(sys.argv[1]))["automations"] if a["name"] == "fleet-health-daily")
+assert row["enabled"] is True, row
+PY
 check 'unmanaged unit is left as it was' grep -qx 'ExecStart=/usr/bin/true' "$units/$weekly.service"
 check 'status names the unmanaged unit' grep -qx "$weekly.timer: unmanaged" <<<"$(linux_install --status)"
 linux_install --uninstall >/dev/null
