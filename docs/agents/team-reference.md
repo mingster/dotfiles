@@ -88,6 +88,10 @@ Goal, principles, lifecycle, roles, user decisions and review: [Pipeline gates](
 
 A `script/head-checks.sh` receipt over 20,000 characters is cut. It keeps each failing `Result:` with its duration and the test counts first, then the failing step's error lines and its `Failing tests:` list with the 25 lines before it (or before the `Result:` when there is no list). Passing steps, durations and `Selected:` files fill what is left. The `Full log:` line names the uncut log on the runner host.
 
+### `guard-bash.py` single-quoted `gh --jq` filters
+
+`check_secrets_dir_by_variable` in `templates/agent-team/.claude/hooks/guard-bash.py` calls `_mask_gh_jq_braces` before `_unquoted_text` so braces inside standalone single-quoted `gh ... --jq '...'` and `--jq='...'` filters (including with `$(git rev-parse HEAD)` before `--jq` or inside `$(...)`) do not trigger false-positive secrets-dir brace denials. The scanner skips `GH_RUNS_PROGRAMS` subcommands (`alias`, `extension`, `ext`), non-`gh` commands, glued quotes, and unclosed quotes, and fails closed (returns the command unchanged) on any unquoted `#` or any shell construct it does not model (`\`, backtick, CR, `<<`, `<(`, `>(`, `${`, `$((`, `$'`, `$"`, `((`, `[[`, bare `(`, unbalanced quotes or parens, `case`/`esac`/`alias`/`shopt`/`function`/`coproc`/`eval`).
+
 ### Fleet readiness
 
 [Fleet readiness](fleet-operations.md#fleet-readiness).

@@ -1,0 +1,1 @@
+- `guard-bash.py` now masks `{` and `}` inside standalone single-quoted `gh ... --jq` filters (including `--jq='...'` and commands using `$(git rev-parse HEAD)`) before the variable-based secrets-dir check, avoiding false-positive brace denials while keeping unquoted brace expansions and unquoted `#` commands fail-closed (#3057).

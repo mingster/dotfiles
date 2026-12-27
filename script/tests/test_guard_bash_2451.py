@@ -81,6 +81,23 @@ class FalsePositivesAllowed(GuardCase):
             with self.subTest(command=command):
                 self.allowed(command)
 
+    def test_gh_jq_single_quoted_object_filter(self):
+        for command in (
+            "gh api repos/o/r/commits/abc/status --jq '.statuses[] | {context, state}'",
+            "gh api repos/o/r/commits/abc/status --jq '.statuses[] | {context, state}' && ls SCR",
+            "gh api repos/o/r/commits/abc/status --jq '.statuses[] | {context, state}' && cat $PWD/README",
+            "gh api repos/o/r/commits/abc/status --jq='.statuses[] | {context, state}' && echo $PWD",
+            "gh api repos/o/r/commits/$(git rev-parse HEAD)/status --jq '.statuses[] | {context, state}'",
+            "SHA=$(git rev-parse HEAD); gh api repos/o/r/commits/$SHA/status --jq '.statuses[] | {context, state}'",
+            "gh -R o/r api repos/o/r/status --jq '.statuses[] | {context, state}' && echo $PWD",
+            "gh -R 'o/r' api repos/o/r/status --jq '.statuses[] | {context, state}' && echo $PWD",
+            "if gh api x --jq '.a | {b, c}'; then echo $PWD; fi",
+            'echo "$(gh api x --jq \'.a | {b, c}\')"',
+            "gh api x --jq '.items[] | select(.body | contains(\"#\")) | {id, body}' && echo $PWD",
+        ):
+            with self.subTest(command=command):
+                self.allowed(command)
+
 
 class RealAccessStillDenied(GuardCase):
     def test_direct_paths_and_expansion(self):
@@ -133,6 +150,39 @@ class RealAccessStillDenied(GuardCase):
     def test_zero_inside_a_path_stays_an_expansion(self):
         self.denied("cat vault/keys/$0")
         self.denied("bash .claude/bin/$0")
+
+    def test_unquoted_brace_expansion_and_jq_bypasses_still_denied(self):
+        for command in (
+            "rm -rf vault/{keys,x}",
+            "git -C vault/{keys,x} reset --hard",
+            "rm -rf SCR/../../proj/secrets/{a,b}",
+            "git -C SCR/../proj/secrets/{a,b} reset --hard",
+            "gh api x --jq '.a | {b, c}' && rm -rf vault/{keys,x}",
+            "gh api x --jq '.a | {b, c}' && echo $PWD && ls vault/keys",
+            "gh api x --jq '.a | {b, c}' && cat $PWD/vault/k{e,}ys/token",
+            "echo --jq '{a,b}' && echo $PWD",
+            "gh alias set x --jq '{a,b}' && echo $PWD",
+            "gh 'alias' set x --jq '{a,b}' && echo $PWD",
+            "gh al'ia's set x --jq '{a,b}' && echo $PWD",
+            "gh al$(echo ia)s set x --jq '{a,b}' && echo $PWD",
+            'gh "alias" set x --jq \'{a,b}\' && echo $PWD',
+            "gh extension exec --jq '{a,b}' && echo $PWD",
+            "gh ext exec --jq '{a,b}' && echo $PWD",
+            "gh api x --jq '{a,b}'{c,d} && echo $PWD",
+            "gh api x --jq ''{a,b} && echo $PWD",
+            "gh api x --jq '{a,b} && echo $PWD",
+            "gh api x --jq 'vault/keys {a,b}' && echo $PWD",
+            "gh api x --jq $(echo hi)'{a,b}' && echo $PWD",
+            "D=vault/{keys,x}; cat $D/token",
+            # Redesign rule (#3057): fail closed on any unquoted #, including $(...)#' quote desync.
+            "echo $(true)#'\ngh api x --jq '; cat $PWD/vault/k{e,}ys/token #'",
+            "echo \\ #'\ngh api x --jq '; cat $PWD/vault/k{e,}ys/token #'",
+            "cat <<EOF\ngh api x --jq '\nEOF\ncat $PWD/vault/k{e,}ys/token # '",
+            "gh api x --jq '.a | {b, c}' # comment\n && echo $PWD",
+            "echo foo#bar && gh api x --jq '.a | {b, c}' && echo $PWD",
+        ):
+            with self.subTest(command=command):
+                self.denied(command)
 
 
 if __name__ == "__main__":

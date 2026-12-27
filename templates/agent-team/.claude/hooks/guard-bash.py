@@ -4839,11 +4839,214 @@ def _part_named(part, tokens):
                for token in tokens)
 
 
+_JQ_MASK_KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "time"}
+_JQ_MASK_BAIL_WORDS = {"case", "esac", "alias", "shopt", "function", "coproc", "eval"}
+_JQ_MASK_GLOBAL_FLAGS = {"-R", "--repo", "--hostname"}
+_JQ_MASK_SEP = set(" \t\n;|&<>()")
+
+
+def _mask_gh_jq_braces(command):
+    """Replace `{` and `}` with spaces inside standalone single-quoted `gh ... --jq` filters (#3057).
+
+    Fails closed (returns `command` unchanged) on any unquoted `#` or any shell construct this scanner
+    does not model identically to Bash (backslash, backtick, CR, `<<`, `<(`, `>(`, `${`, `$((`, `$'`,
+    `$"`, `((`, `[[`, bare `(`, unbalanced quotes or parens, or `case`/`esac`/`alias`/`shopt`/`function`/
+    `coproc`/`eval`). Command substitutions `$(...)` are tracked on a stack so `$(git rev-parse HEAD)`
+    before `--jq` and `$(gh api ... --jq '...')` work without desyncing quotes.
+    """
+    if "--jq" not in command or "'" not in command or "{" not in command:
+        return command
+
+    n = len(command)
+    i = 0
+    quote = None
+    stack = []
+    # seg = [prog, subcmd, expect_global_val, expect_jq, opts_done, in_subcmd_word]
+    seg = [None, None, False, False, False, False]
+    mid_word = False
+    mask_positions = []
+
+    def reset_seg():
+        nonlocal seg, mid_word
+        seg = [None, None, False, False, False, False]
+        mid_word = False
+
+    def disable_if_subcmd_ambiguous():
+        if seg[0] == "gh" and ((seg[1] is None and not seg[2]) or seg[5]):
+            seg[4] = True
+
+    def record_mask_span(start, end):
+        for pos in range(start, end):
+            if command[pos] in "{}":
+                mask_positions.append(pos)
+
+    def can_mask_here(end, expecting):
+        return (
+            seg[0] == "gh"
+            and seg[1] is not None
+            and seg[1] not in GH_RUNS_PROGRAMS
+            and not seg[4]
+            and expecting
+            and (end + 1 == n or command[end + 1] in _JQ_MASK_SEP)
+        )
+
+    def record_word(word, at_start):
+        if not at_start:
+            return False
+        if word in _JQ_MASK_BAIL_WORDS:
+            return True
+        prog, subcmd, expect_global, expect_jq, opts_done, _in_subcmd = seg
+        if expect_jq:
+            seg[3] = False
+            return False
+        if prog is None:
+            if word in _JQ_MASK_KEYWORDS or ENV_ASSIGN.match(word):
+                return False
+            seg[0] = os.path.basename(word)
+            return False
+        if prog != "gh" or opts_done:
+            return False
+        if subcmd is None:
+            if expect_global:
+                seg[2] = False
+                return False
+            if word == "--":
+                seg[4] = True
+                return False
+            if word in _JQ_MASK_GLOBAL_FLAGS:
+                seg[2] = True
+                return False
+            if word.startswith("-"):
+                return False
+            seg[1] = word
+            seg[5] = True
+            return False
+        if subcmd in GH_RUNS_PROGRAMS:
+            return False
+        if word == "--":
+            seg[4] = True
+        elif word == "--jq":
+            seg[3] = True
+        return False
+
+    while i < n:
+        ch = command[i]
+        if quote == '"':
+            if ch in "\\`\r" or command.startswith(("${", "$(("), i):
+                return command
+            if command.startswith("$(", i):
+                stack.append((quote, seg, True))
+                quote = None
+                reset_seg()
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+
+        if ch in "#\\`\r" or command.startswith(("<<", "<(", ">(", "${", "$((", "$'", '$"', "((", "[["), i):
+            return command
+        if command.startswith("$(", i):
+            disable_if_subcmd_ambiguous()
+            seg[2] = False
+            seg[3] = False
+            seg[5] = False
+            stack.append((quote, seg, True))
+            quote = None
+            reset_seg()
+            i += 2
+            continue
+        if ch == "(":
+            return command
+        if ch == ")":
+            if not stack:
+                return command
+            quote, seg, mid_word = stack.pop()
+            i += 1
+            continue
+        if ch == '"':
+            disable_if_subcmd_ambiguous()
+            seg[2] = False
+            seg[3] = False
+            seg[5] = False
+            quote = '"'
+            mid_word = True
+            i += 1
+            continue
+        if ch == "'":
+            end = command.find("'", i + 1)
+            if end < 0:
+                return command
+            if not mid_word and can_mask_here(end, seg[3]):
+                record_mask_span(i + 1, end)
+            disable_if_subcmd_ambiguous()
+            seg[2] = False
+            seg[3] = False
+            seg[5] = False
+            mid_word = True
+            i = end + 1
+            continue
+        if ch in " \t":
+            seg[5] = False
+            mid_word = False
+            i += 1
+            continue
+        if ch in "\n;|&":
+            reset_seg()
+            i += 1
+            continue
+        if ch in "<>":
+            seg[3] = False
+            seg[5] = False
+            mid_word = False
+            i += 1
+            continue
+
+        at_start = not mid_word
+        w_start = i
+        while i < n:
+            c = command[i]
+            if c in _JQ_MASK_SEP or c in "'\"#\\`\r":
+                break
+            if command.startswith(("$(", "${", "$'", '$"', "((", "[[", "<<", "<(", ">("), i):
+                break
+            i += 1
+        word = command[w_start:i]
+
+        if at_start and word == "--jq=" and i < n and command[i] == "'":
+            end = command.find("'", i + 1)
+            if end < 0:
+                return command
+            if can_mask_here(end, not seg[3]):
+                record_mask_span(i + 1, end)
+            seg[2] = False
+            seg[3] = False
+            mid_word = True
+            i = end + 1
+            continue
+
+        if at_start and word in ("{", "}") and (i == n or command[i] in _JQ_MASK_SEP):
+            reset_seg()
+            continue
+
+        if record_word(word, at_start):
+            return command
+        mid_word = True
+
+    if quote is not None or stack or not mask_positions:
+        return command
+    chars = list(command)
+    for pos in mask_positions:
+        chars[pos] = " "
+    return "".join(chars)
+
+
 def check_secrets_dir_by_variable(command):
     """Deny any `$` or backtick in a command that names every component of a configured secrets dir, written
     out or through a glob. No split into reading and non reading commands: that parse lost text to comments,
     pipes, `<(...)` and quoted parens, so this check fails closed instead (#1870)."""
-    flat = _unquoted_text(command)
+    flat = _unquoted_text(_mask_gh_jq_braces(command))
     if "$" not in flat and "`" not in flat:
         return
     # `$?`, `$*` and `${?}` are parameters, not globs; a `${...}` with more inside stays in, as a possible glob.
