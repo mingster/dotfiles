@@ -188,7 +188,10 @@ dt_tip=$(git --git-dir="$dotfiles_bare" rev-parse refs/heads/main)
 mkdir -p "$tmp/gh-prff"
 cat >"$tmp/gh-prff/gh" <<'EOS'
 #!/bin/sh
-printf '%s\n' '{"state":"OPEN","mergedAt":null,"headRefName":"feat/pr-ff","isCrossRepository":false}'
+case "$*" in
+  *"pr view 42"*) printf '%s\n' '{"state":"OPEN","mergedAt":null,"headRefName":"feat/pr-ff","isCrossRepository":false}' ;;
+esac
+exit 0
 EOS
 chmod +x "$tmp/gh-prff/gh"
 cat >"$tmp/orca-prff" <<EOS
