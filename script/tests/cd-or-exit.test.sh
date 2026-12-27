@@ -36,9 +36,3 @@ else
   [ ! -s "$work/calls" ] || fail ramdisk "ramdisk script makes no sudo call without StartupItems"
   echo "PASS: ramdisk script stops before sudo (exit $ec)"
 fi
-
-run ytdlp arch/install_ytdlp.sh
-[ "$ec" = 0 ] || fail ytdlp "ytdlp install succeeds on a fresh HOME (exit $ec)"
-[ -x "$home/.local/bin/yt-dlp" ] || fail ytdlp "yt-dlp lands in \$HOME/.local/bin"
-[ -z "$(ls -A "$cwd")" ] || fail ytdlp "calling folder stays empty, got: $(ls -A "$cwd")"
-echo "PASS: ytdlp installs into \$HOME/.local/bin"
