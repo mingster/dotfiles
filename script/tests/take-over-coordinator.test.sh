@@ -191,6 +191,11 @@ case "$1" in
   *) cat "$state" ;;
 esac
 EOF
+  cat >"$W/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+echo "systemctl ${FAKE_HOST:-local} $*" >>"$FAKE_DIR/systemctl.log"
+exit 0
+EOF
   cat >"$W/bin/ps" <<'EOF'
 #!/usr/bin/env bash
 # Isolated fake ps: reads only test PIDs registered for $FAKE_HOST (never touches real host processes).
