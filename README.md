@@ -145,7 +145,7 @@ Clone to `~/GitHub/dotfiles`, not `~/dotfiles`: `install.sh` makes `~/dotfiles` 
 
 ### Desktop Mac (your own computer)
 
-Arch Linux works the same way (`debian/` is headless agent team setup only, see [debian/README.md](debian/README.md)):
+Arch Linux and Debian both bootstrap with `sh install.sh`, using headless agent team only setups (see [arch/README.md](arch/README.md) and [debian/README.md](debian/README.md)):
 
 ```bash
 sh install.sh

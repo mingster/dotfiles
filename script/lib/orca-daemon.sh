@@ -17,7 +17,11 @@
 #   orca_unused_orcad <folder>   (only orcad-<version> folders; other orcad-* folders are Orca data and are kept, prune says so)
 #
 # Test seams: FLEET_PROBE_OS, FLEET_PROBE_PS_CMD, FLEET_PROBE_LAUNCHCTL_CMD, FLEET_PROBE_KILL_CMD,
-# FLEET_ORCA_SUPPORT_DIR, FLEET_ORCA_REMOTE_DIR, FLEET_ORCA_WAIT_SECS (daemon stop wait, default 15).
+# FLEET_ORCA_SUPPORT_DIR, FLEET_ORCA_REMOTE_DIR, FLEET_ORCA_WAIT_SECS (daemon stop wait, default 15),
+# FLEET_ORCA_CMD (orca binary for peer probe, default orca), FLEET_ORCA_APP_PATH (default /Applications/Orca.app),
+# FLEET_ORCA_SERVER_RELEASES_DIR (default $HOME/.orca/server/releases),
+# FLEET_ORCA_PEER_TIMEOUT (per-peer probe timeout seconds, default 5),
+# FLEET_ORCA_EXPECTED_PEERS (optional space/comma-separated list of expected peer names or ids).
 
 orca_support_dir() { printf '%s\n' "${FLEET_ORCA_SUPPORT_DIR:-$HOME/Library/Application Support/orca}"; }
 orca_remote_dir() { printf '%s\n' "${FLEET_ORCA_REMOTE_DIR:-$HOME/.orca-remote}"; }
@@ -397,4 +401,248 @@ orca_stop_daemons() {
   orca_snapshot || { echo "cannot read Orca daemons after stopping them: $ORCA_ERR"; return 1; }
   pids=$(orca_daemon_pids)
   [ -z "$pids" ] || { echo "Orca daemons still alive, PIDs: $pids"; return 1; }
+}
+
+orca_server_releases_dir() { printf '%s\n' "${FLEET_ORCA_SERVER_RELEASES_DIR:-$HOME/.orca/server/releases}"; }
+
+orca_has_server_releases() {
+  local dir d
+  dir=$(orca_server_releases_dir)
+  for d in "$dir"/*; do
+    [ -d "$d" ] && return 0
+  done
+  return 1
+}
+
+# Liveness report for Orca.app / daemon processes. Separate from orca_report so daemon hygiene callers keep
+# treating a quiet host with no daemon as clean.
+# Output lines:
+#   orca_app_alive
+#   orca_app_dead <reason>
+#   orca_app_skip <reason>
+#   orca_probe_error <reason>
+orca_liveness_report() {
+  local os app_path server_dir found
+  ORCA_PS='' ORCA_ERR=''
+  os=${FLEET_PROBE_OS:-}
+  [ -n "$os" ] || os=$(uname -s) || { echo "orca_probe_error uname failed"; return 1; }
+  case "$os" in
+    Darwin)
+      orca_read_ps || { echo "orca_probe_error $ORCA_ERR"; return 1; }
+      app_path=${FLEET_ORCA_APP_PATH:-/Applications/Orca.app}
+      found=$(printf '%s\n' "$ORCA_PS" | ORCA_APP_BIN="$app_path/Contents/MacOS/Orca" awk '
+        function has_bin(cmd, bin,    n) {
+          n = length(bin)
+          if (index(cmd, bin) != 1) return 0
+          return length(cmd) == n || substr(cmd, n + 1, 1) ~ /[ \t]/
+        }
+        $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
+          cmd = $0
+          sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]+/, "", cmd)
+          if (has_bin(cmd, ENVIRON["ORCA_APP_BIN"]) || cmd ~ /\/Orca\.app\/Contents\/MacOS\/Orca([ \t]|$)/) print $1
+        }' | tr '\n' ' ' | sed 's/ *$//')
+      if [ -n "$found" ]; then
+        echo "orca_app_alive"
+        return 0
+      fi
+      echo "orca_app_dead no live Orca.app process"
+      return 1
+      ;;
+    Linux)
+      server_dir=$(orca_server_releases_dir)
+      if orca_unreadable_dir "$(orca_remote_dir)"; then
+        echo "orca_probe_error cannot list $(orca_remote_dir)"
+        return 1
+      fi
+      if orca_unreadable_dir "$server_dir"; then
+        echo "orca_probe_error cannot list $server_dir"
+        return 1
+      fi
+      if ! orca_has_releases && ! orca_has_server_releases; then
+        echo "orca_app_skip linux host has no Orca releases"
+        return 0
+      fi
+      orca_read_ps || { echo "orca_probe_error $ORCA_ERR"; return 1; }
+      found=$(printf '%s\n' "$ORCA_PS" | awk '
+        $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
+          cmd = $0
+          sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]+/, "", cmd)
+          if (cmd ~ /^(awk|grep|sed|sh|bash|zsh)([ \t]|$)/) next
+          if (cmd ~ /\/orcad-[0-9]/ || cmd ~ /\/orca-terminal-host([ \t]|$)/ || cmd ~ /\/\.orca\/server\/releases\//) print $1
+        }' | tr '\n' ' ' | sed 's/ *$//')
+      if [ -n "$found" ]; then
+        echo "orca_app_alive"
+        return 0
+      fi
+      echo "orca_app_dead no live orcad process"
+      return 1
+      ;;
+    *)
+      echo "orca_app_skip unsupported os"
+      return 0
+      ;;
+  esac
+}
+
+# Paired peer connectivity report from `orca environment list --json` and per-peer
+# `orca terminal list --environment <peer> --json` reachability checks.
+# Never prints raw stderr, pairing codes, tokens, or URLs.
+# Output lines:
+#   orca_peers_ok <count>
+#   orca_peer_disconnected <safe-name> <reason>
+#   orca_peers_error <reason>
+orca_peers_report() {
+  local cmd=${FLEET_ORCA_CMD:-orca}
+  command -v "$cmd" >/dev/null 2>&1 || { echo "orca_peers_error orca_missing"; return 1; }
+  command -v python3 >/dev/null 2>&1 || { echo "orca_peers_error python3_missing"; return 1; }
+  FLEET_ORCA_CMD="$cmd" python3 - <<'PY'
+import concurrent.futures, json, os, re, subprocess, sys
+
+OK_STATES = {"connected", "online", "ready", "ok", "healthy", "active", "paired", "live"}
+BOOL_KEYS = ("connected", "online", "reachable", "alive")
+STATE_KEYS = ("status", "state", "connectionState", "connectionStatus")
+
+cmd = os.environ.get("FLEET_ORCA_CMD") or "orca"
+try:
+    peer_timeout = float(os.environ.get("FLEET_ORCA_PEER_TIMEOUT") or "5")
+    if peer_timeout <= 0:
+        peer_timeout = 5.0
+except ValueError:
+    peer_timeout = 5.0
+env_timeout = max(peer_timeout, 10.0)
+expected_raw = os.environ.get("FLEET_ORCA_EXPECTED_PEERS") or ""
+expected_peers = [p.strip() for p in re.split(r"[\s,]+", expected_raw) if p.strip()]
+
+def safe_name(raw):
+    text = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw or "")).strip("_")
+    return text[:48] or "peer"
+
+def safe_state(raw):
+    text = re.sub(r"[^a-z0-9_-]+", "_", str(raw or "").strip().lower()).strip("_")
+    return text[:32] or "unknown"
+
+try:
+    env_proc = subprocess.run(
+        [cmd, "environment", "list", "--json"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        errors="replace",
+        timeout=env_timeout,
+    )
+except subprocess.TimeoutExpired:
+    print("orca_peers_error environment_list_timeout")
+    sys.exit(1)
+except OSError:
+    print("orca_peers_error environment_list_exec_error")
+    sys.exit(1)
+
+if env_proc.returncode != 0:
+    print(f"orca_peers_error environment_list_exit_{env_proc.returncode}")
+    sys.exit(1)
+
+raw = (env_proc.stdout or "").strip()
+if not raw:
+    print("orca_peers_error empty_output")
+    sys.exit(1)
+try:
+    doc = json.loads(raw)
+except ValueError:
+    print("orca_peers_error invalid_json")
+    sys.exit(1)
+if not isinstance(doc, dict) or doc.get("ok") is False:
+    print("orca_peers_error response_not_ok")
+    sys.exit(1)
+result = doc.get("result")
+if not isinstance(result, dict):
+    print("orca_peers_error missing_result")
+    sys.exit(1)
+envs = result.get("environments")
+if not isinstance(envs, list):
+    print("orca_peers_error missing_environments")
+    sys.exit(1)
+
+def probe_peer(selector, name):
+    if not selector or selector.startswith("-"):
+        return (name, "invalid_selector")
+    try:
+        proc = subprocess.run(
+            [cmd, "terminal", "list", "--environment", selector, "--json"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            timeout=peer_timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return (name, "terminal_list_timeout")
+    except OSError:
+        return (name, "terminal_list_exec_error")
+    if proc.returncode != 0:
+        return (name, f"terminal_list_exit_{proc.returncode}")
+    out = (proc.stdout or "").strip()
+    if not out:
+        return (name, "terminal_list_empty")
+    try:
+        pdoc = json.loads(out)
+    except ValueError:
+        return (name, "terminal_list_invalid_json")
+    if not isinstance(pdoc, dict) or pdoc.get("ok") is not True:
+        return (name, "terminal_list_not_ok")
+    return None
+
+bad = []
+seen = set()
+to_probe = []
+for entry in envs:
+    if not isinstance(entry, dict):
+        bad.append(("peer", "invalid_entry"))
+        continue
+    raw_name = entry.get("name")
+    raw_id = entry.get("id")
+    if isinstance(raw_name, str) and raw_name.strip():
+        seen.add(raw_name.strip().lower())
+    if isinstance(raw_id, str) and raw_id.strip():
+        seen.add(raw_id.strip().lower())
+    selector = (raw_name if isinstance(raw_name, str) and raw_name.strip() else raw_id if isinstance(raw_id, str) and raw_id.strip() else "")
+    name = safe_name(selector or "peer")
+    reason = None
+    for key in BOOL_KEYS:
+        if key in entry and entry[key] is False:
+            reason = f"{key}_false"
+            break
+    if reason is None:
+        for key in STATE_KEYS:
+            val = entry.get(key)
+            if isinstance(val, str) and val.strip():
+                low = safe_state(val)
+                if low not in OK_STATES:
+                    reason = f"{key}_{low}"
+                    break
+    if reason is not None:
+        bad.append((name, reason))
+    else:
+        to_probe.append((selector.strip(), name))
+
+for expected in expected_peers:
+    if expected.lower() not in seen:
+        bad.append((safe_name(expected), "missing_from_environment_list"))
+
+if to_probe:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(to_probe), 8)) as pool:
+        for failure in pool.map(lambda item: probe_peer(item[0], item[1]), to_probe):
+            if failure is not None:
+                bad.append(failure)
+
+if bad:
+    for name, reason in bad:
+        print(f"orca_peer_disconnected {name} {reason}")
+    if result.get("truncated") is True:
+        print("orca_peers_error truncated")
+    sys.exit(1)
+if result.get("truncated") is True:
+    print("orca_peers_error truncated")
+    sys.exit(1)
+print(f"orca_peers_ok {len(envs)}")
+PY
 }
