@@ -821,5 +821,50 @@ fail_rc=0
 fail_out=$(linux_install --install) || fail_rc=$?
 check 'a failing systemctl fails that timer only and claims nothing for it' bash -c '[ "$1" -ne 0 ] && grep -q "failed to install $3.timer" <<<"$2" && ! grep -q "$3.timer installed" <<<"$2" && grep -q "$4.timer installed" <<<"$2"' _ "$fail_rc" "$fail_out" "$daily" "$weekly"
 
+# #3080: host-telemetry Linux systemd user timer and macOS LaunchAgent (dry-run, install, status, uninstall).
+printf '#!/bin/sh\necho "$*" >> "%s/systemctl.log"\n' "$tmp" > "$tmp/linux-bin/systemctl"
+chmod +x "$tmp/linux-bin/systemctl"
+check 'linux dry run names host-telemetry timer' bash -c 'grep -q "would install dotfiles-host-telemetry.timer" <<<"$1"' _ "$lin_dry"
+rm -rf "$units"; mkdir -p "$units"; : > "$tmp/systemctl.log"
+linux_install --install >/dev/null || true
+check 'linux install writes host-telemetry service' grep -q 'script/host-telemetry.sh' "$units/dotfiles-host-telemetry.service"
+check 'linux install writes host-telemetry 5min timer' grep -q 'OnUnitActiveSec=5min' "$units/dotfiles-host-telemetry.timer"
+check 'linux status reports host-telemetry timer installed' bash -c 'grep -qx "dotfiles-host-telemetry.timer: installed" <<<"$(cat)"' < <(linux_install --status)
+linux_install --uninstall >/dev/null || true
+check 'linux uninstall removes host-telemetry timer files' test ! -e "$units/dotfiles-host-telemetry.timer" -a ! -e "$units/dotfiles-host-telemetry.service"
+
+if [ "$(uname -s)" = Darwin ]; then
+  mac_home="$tmp/mac-tele-home"
+  mac_launchctl_log="$tmp/mac-launchctl.log"
+  mac_launchctl="$tmp/mac-bin/launchctl"
+  cat >"$mac_launchctl" <<EOS
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$mac_launchctl_log"
+exit 0
+EOS
+  chmod +x "$mac_launchctl"
+  mkdir -p "$mac_home"
+  : > "$mac_launchctl_log"
+  mac_dry=$(env -u ORCA_CLI_COMMAND FLEET_ORCA_APP_BIN="$tmp/no-orca-app" FLEET_TELEMETRY_LAUNCHCTL="$mac_launchctl" \
+    HOME="$mac_home" PATH="$tmp/mac-bin:/usr/bin:/bin" DOTFILES_DIR="$root" bash "$script" --dry-run --install 2>&1)
+  check 'macOS dry-run names com.dotfiles.host-telemetry.plist with StartInterval=300' \
+    bash -c 'grep -q "would install com.dotfiles.host-telemetry.plist" <<<"$1" && grep -q "StartInterval=300" <<<"$1"' _ "$mac_dry"
+  check 'macOS dry-run writes no plist and runs no launchctl' \
+    test ! -e "$mac_home/Library/LaunchAgents/com.dotfiles.host-telemetry.plist" -a ! -s "$mac_launchctl_log"
+  env -u ORCA_CLI_COMMAND FLEET_ORCA_APP_BIN="$tmp/no-orca-app" FLEET_TELEMETRY_LAUNCHCTL="$mac_launchctl" \
+    HOME="$mac_home" PATH="$tmp/mac-bin:/usr/bin:/bin" DOTFILES_DIR="$root" bash "$script" --install >/dev/null 2>&1
+  mac_plist="$mac_home/Library/LaunchAgents/com.dotfiles.host-telemetry.plist"
+  check 'macOS install writes valid plist with StartInterval=300' \
+    python3 -c 'import plistlib,sys; d=plistlib.load(open(sys.argv[1],"rb")); assert d["Label"]=="com.dotfiles.host-telemetry" and d["StartInterval"]==300 and d["RunAtLoad"] is True' "$mac_plist"
+  check 'macOS install calls launchctl bootstrap gui/<uid>' grep -q "^bootstrap gui/$(id -u) $mac_plist$" "$mac_launchctl_log"
+  mac_stat=$(env -u ORCA_CLI_COMMAND FLEET_ORCA_APP_BIN="$tmp/no-orca-app" FLEET_TELEMETRY_LAUNCHCTL="$mac_launchctl" \
+    HOME="$mac_home" PATH="$tmp/mac-bin:/usr/bin:/bin" DOTFILES_DIR="$root" bash "$script" --status 2>&1)
+  check 'macOS status reports host-telemetry plist installed' bash -c 'grep -qx "com.dotfiles.host-telemetry.plist: installed" <<<"$1"' _ "$mac_stat"
+  env -u ORCA_CLI_COMMAND FLEET_ORCA_APP_BIN="$tmp/no-orca-app" FLEET_TELEMETRY_LAUNCHCTL="$mac_launchctl" \
+    HOME="$mac_home" PATH="$tmp/mac-bin:/usr/bin:/bin" DOTFILES_DIR="$root" bash "$script" --uninstall >/dev/null 2>&1
+  check 'macOS uninstall removes host-telemetry plist' test ! -e "$mac_plist"
+  check 'macOS uninstall calls launchctl bootout gui/<uid>' grep -q "^bootout gui/$(id -u)/com.dotfiles.host-telemetry$" "$mac_launchctl_log"
+fi
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

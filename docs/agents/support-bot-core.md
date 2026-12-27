@@ -358,3 +358,19 @@ Save as `~/Library/LaunchAgents/com.example.support-bot-health.plist` and load w
 ```
 
 Tests: `bash script/tests/support-bot-health.test.sh` and `bash script/tests/fleet-health-check.test.sh`.
+
+## Local host auth and quota telemetry
+
+`script/host-telemetry.sh` runs locally inside each host's GUI session (unlocked keychain) every 5 minutes and atomically writes sanitized JSON (`0600`) to `~/.local/state/agent-team/host-telemetry.json` (issue #3080). It never writes tokens, passwords, raw credential strings, or email addresses.
+
+* `agy`: `signed_in`, redacted `account_id_hash` (12 character SHA-256 prefix), and parsed `agy usage` TSV windows (`weekly_remaining_pct`, `weekly_resets_at`, `five_hour_remaining_pct`, `five_hour_resets_at`) per pool.
+* `claude`: `logged_in`, `auth_method`, and `expires_at` from `claude auth status`.
+* `orca`: local CLI `alive` boolean, `version`, and `checked_at` timestamp.
+
+`script/install-fleet-automations.sh` manages the macOS LaunchAgent (`com.dotfiles.host-telemetry.plist`, `gui/$uid`, `StartInterval=300`) and Linux systemd user timer (`dotfiles-host-telemetry.timer`, every 5 minutes), supporting `--dry-run`.
+
+`script/usage-gate.py` reads fresh `host-telemetry.json` `agy` pool usage ahead of legacy `GetUserStatus`, picking the more restrictive of the 5 hour and weekly windows and reporting that binding window's ISO reset timestamp.
+
+`script/fleet-health-check.sh` reads `host-telemetry.json` instead of probing remote Mac keychains over SSH. Missing telemetry reports `skip`, corrupt or stale telemetry (older than 15 minutes) reports `P2` (`telemetry_corrupt` or `telemetry_stale`) and never emits a false `P1` signed out alert from a locked SSH keychain.
+
+Tests: `bash script/tests/host-telemetry.test.sh`, `bash script/tests/fleet-health-check.test.sh`, and `bash script/tests/install-fleet-automations.test.sh`.
