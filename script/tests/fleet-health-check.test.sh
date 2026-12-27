@@ -726,10 +726,14 @@ for h in data["hosts"]:
         assert c["level"] in valid, (h["host"], c)
 ' "$tmp/out/fleet-health-daily.json" || fail "keychain edge facts or levels wrong"
 # Local host with loggedIn: false and its own fresh reading still emits P1.
-FLEET_HEALTH_LOCAL_HOST=clocalout FLEET_HEALTH_HOSTS=clocalout run --check
+HOME="$f/clocalout" FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" FLEET_HEALTH_LOCAL_HOST=clocalout FLEET_HEALTH_HOSTS=clocalout run --check
 [ "$rc" = 1 ] || fail "local loggedIn:false host exits $rc"
 alerts | grep -Fxq "P1 clocalout claude_auth" || { alerts >&2; fail "local loggedIn:false host not P1"; }
 said "| claude_auth | P1 | logged out (loggedIn=false)"
+python3 -c 'import json,sys
+info = json.load(open(sys.argv[1]))["hosts"][0]["facts"]["claude_auth"]
+assert info["state"] == "out" and info["ssh_keychain_locked"] is False, info
+' "$tmp/out/fleet-health-daily.json" || fail "local loggedIn:false fact wrong"
 no_leak keychain-edges
 
 # 3. Actual agy sign-out (marked unavailable by agy-signin) and local sign-out (even unmarked) -> P1.
