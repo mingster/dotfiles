@@ -1,0 +1,1 @@
+- Update `script/tests/pr-review-grok-402.test.sh` and `script/tests/pr-review-opt.test.sh` to match the `#3055` Grok demotion from automatic pick chains while preserving 402 blocking, fallback re-pick, and `HOME` cooldown isolation coverage (#3078).

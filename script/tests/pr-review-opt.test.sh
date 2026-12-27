@@ -270,8 +270,9 @@ picked_pair=$(jq -r 'if .selected then "\(.selected.provider):\(.selected.model)
 [ "$picked_pair" = "antigravity:claude-opus-5-5-high" ] || fail "1a: expected antigravity:claude-opus-5-5-high for reviewer_strong avoid=gemini with claude paused and no grok CLI, got $picked_pair"
 ok "1a: usage-gate picks antigravity:claude-opus-5-5-high as last resort when direct Claude paused and Grok unavailable"
 
-# 1a-grok. With direct Claude paused and grok CLI + Orca worker list available (0 live grok workers),
-#          reviewer_strong --avoid-family gemini MUST pick grok:grok-4.7, NOT antigravity:claude-opus-5-5-high.
+# 1a-grok (#3055). With direct Claude paused and grok CLI + Orca worker list available (0 live grok workers),
+#          Grok is still omitted from automatic pick chains, so reviewer_strong --avoid-family gemini picks
+#          antigravity:claude-opus-5-5-high and never offers grok.
 cat > "$tmp/bin/grok" <<'EOF'
 #!/usr/bin/env bash
 exit 0
@@ -284,19 +285,19 @@ EOF
 chmod +x "$tmp/bin/fake-orca"
 "$tmp/bin/fake-orca" >/dev/null # macOS scans a new file on its first run, which can outlast the 5 s worker-list timeout
 picked_grok_json=$(FAKE_ORCA="$tmp/bin/fake-orca" run_real_gate "$real/config-claude-paused.json" pick --role reviewer_strong --avoid-family gemini --json || true)
-# 1a-grok-home (#2882). The same pick with a live Grok cooldown in HOME, as on a host after a real Grok 402.
+# 1a-grok-home (#2882). A live Grok cooldown in HOME must not leak into check --provider grok when USAGE_GATE_GROK_FILE overrides it.
 mkdir -p "$tmp/cooldown-home/.claude/state"
 printf '{"until": %s, "reason": "402"}\n' "$((now + 3600))" > "$tmp/cooldown-home/.claude/state/grok-exhausted.json"
-picked_home_json=$(export HOME="$tmp/cooldown-home"; FAKE_ORCA="$tmp/bin/fake-orca" run_real_gate "$real/config-claude-paused.json" pick --role reviewer_strong --avoid-family gemini --json || true)
+check_home_json=$(export HOME="$tmp/cooldown-home"; FAKE_ORCA="$tmp/bin/fake-orca" run_real_gate "$real/config-open.json" check --provider grok || true)
 rm -f "$tmp/bin/grok" "$tmp/bin/fake-orca"
 picked_grok_pair=$(jq -r 'if .selected then "\(.selected.provider):\(.selected.model)" else "NONE" end' <<<"$picked_grok_json")
-[ "$picked_grok_pair" = "grok:grok-4.7" ] || fail "1a-grok: expected grok:grok-4.7 ahead of antigravity:claude-opus-5-5-high, got $picked_grok_pair"
-agy_claude_elig=$(jq -r '[.candidates[] | select(.provider=="antigravity" and (.model|startswith("claude-"))) | .eligible] | any' <<<"$picked_grok_json")
-[ "$agy_claude_elig" = "false" ] || fail "1a-grok: antigravity/claude-* must not be eligible when Grok is available"
-ok "1a-grok: usage-gate picks grok:grok-4.7 before antigravity:claude-opus-5-5-high for Strong Gemini PR when direct Claude paused"
-picked_home_pair=$(jq -r 'if .selected then "\(.selected.provider):\(.selected.model)" else "NONE" end' <<<"$picked_home_json")
-[ "$picked_home_pair" = "grok:grok-4.7" ] || fail "1a-grok-home: a Grok cooldown in HOME leaked into the test, got $picked_home_pair"
-ok "1a-grok-home: a live Grok cooldown in HOME does not change the pick"
+[ "$picked_grok_pair" = "antigravity:claude-opus-5-5-high" ] || fail "1a-grok: expected antigravity:claude-opus-5-5-high with Grok omitted (#3055), got $picked_grok_pair"
+grok_cand_count=$(jq -r '[.candidates[] | select(.provider=="grok")] | length' <<<"$picked_grok_json")
+[ "$grok_cand_count" = "0" ] || fail "1a-grok: grok must be omitted from automatic pick candidates (#3055), got $grok_cand_count"
+ok "1a-grok: usage-gate omits Grok and picks antigravity:claude-opus-5-5-high for Strong Gemini PR when direct Claude paused (#3055)"
+check_home_verdict=$(jq -r '.verdict // "NONE"' <<<"$check_home_json")
+[ "$check_home_verdict" = "allowed" ] || fail "1a-grok-home: a Grok cooldown in HOME leaked into check --provider grok, got $check_home_verdict"
+ok "1a-grok-home: a live Grok cooldown in HOME does not leak when USAGE_GATE_GROK_FILE is set"
 
 # 1a-grok-builder. Grok builder with direct Claude paused picks antigravity:gemini-4-neon-high, never antigravity/claude-*.
 picked_gb_json=$(run_real_gate "$real/config-claude-paused.json" pick --role reviewer_strong --avoid-family grok --json || true)

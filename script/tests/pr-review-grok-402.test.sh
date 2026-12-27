@@ -140,8 +140,8 @@ mkdir -p "$real/script/lib" "$real/bin" "$tmp/nops" "$real/state"
 cp "$root/script/pr-review.sh" "$root/script/pr-body-gate.py" "$root/script/check-pr-body-issues.sh" \
   "$root/script/review-prompt.txt" "$root/script/usage-gate.py" "$real/script/"
 cp "$root/script/lib/money-paths.sh" "$real/script/lib/"
-jq 'del(.pauses)' "$root/script/usage-gate.config.json" > "$real/script/usage-gate.config.json"
-echo '{"roles":{"reviewer":{"chain":[{"provider":"claude","model":"sonnet","effort":"medium"},{"provider":"grok","model":"grok-4.7"}]},"reviewer_strong":{"chain":[{"provider":"claude","model":"fable","effort":"high"},{"provider":"claude","model":"opus","effort":"high"},{"provider":"grok","model":"grok-4.7"}]}}}' > "$real/presets.json"
+jq '.pauses = [{"provider":"antigravity","until":"2099-01-01","reason":"test pause"}]' "$root/script/usage-gate.config.json" > "$real/script/usage-gate.config.json"
+echo '{"roles":{"reviewer":{"chain":[{"provider":"claude","model":"sonnet","effort":"medium"},{"provider":"antigravity","model":"gemini-4-neon-high"},{"provider":"grok","model":"grok-4.7"}]},"reviewer_strong":{"chain":[{"provider":"claude","model":"fable","effort":"high"},{"provider":"claude","model":"opus","effort":"high"},{"provider":"antigravity","model":"gemini-4-neon-high"},{"provider":"grok","model":"grok-4.7"}]}}}' > "$real/presets.json"
 printf '#!/usr/bin/env bash\n' > "$tmp/nops/ps"; chmod +x "$tmp/nops/ps"
 cat > "$tmp/orca" <<'F'
 #!/usr/bin/env bash
@@ -175,7 +175,11 @@ grep -q '"verdict": *"blocked"' "$tmp/o" || fail "check reports grok blocked ($(
 printf '{"roles":{"fullstack-dev":{"chain":[{"provider":"grok","model":"grok-4.7"},{"provider":"claude","model":"sonnet"}]}}}' > "$real/presets-b.json"
 picked=$(USAGE_GATE_PRESETS="$real/presets-b.json" gate_env "$gate" pick --role fullstack-dev 2>/dev/null || true)
 [[ "$picked" != *grok* ]] || fail "a live Grok record keeps Grok off the builder pick (got $picked)"
+# #3055: even with no Grok block file, automatic pick omits Grok; with Antigravity paused, reviewer falls back to Claude.
+rm -f "$grok_file"
 picked=$(gate_env "$gate" pick --role reviewer --avoid-family claude --json 2>"$tmp/pick.err") || true
+jq -e '[.candidates[] | select(.provider == "grok")] | length == 0' <<<"$picked" >/dev/null \
+  || fail "pick omits Grok from automatic reviewer routing (got $picked)"
 jq -e '.selected.provider == "claude" and .selected.same_family_fallback == true' <<<"$picked" >/dev/null \
   || fail "pick falls back to a Claude model (got $picked)"
 grep -q "same-family-different-model" "$tmp/pick.err" || fail "pick names the fallback on one line"
@@ -185,10 +189,20 @@ jq -e '.selected.provider == "claude" and .selected.model == "fable" and .select
 picked=$(gate_env "$gate" pick --role reviewer --avoid-family claude --avoid-model opus --json 2>/dev/null) || true
 jq -e '.selected.model == "sonnet"' <<<"$picked" >/dev/null || fail "a sonnet fallback is allowed when opus built it (got $picked)"
 
-# pr-review: grok answers 402, the reviewer is re-picked and the claude review posts.
+# pr-review: simulate a gate that picks grok before #3055 (or if re-enabled); grok answers 402,
+# the real gate records the 402, pr-review passes --failed grok:grok-4.7, and the re-picked claude review posts.
+cat > "$tmp/gate-grok-first" <<'F'
+#!/usr/bin/env bash
+if [ "${1:-}" = pick ] && [[ " $* " == *" --avoid-family claude "* ]] && [[ " $* " != *" --failed grok:grok-4.7 "* ]]; then
+  echo '{"selected":{"provider":"grok","model":"grok-4.7","cli_args":["-m","grok-4.7"]}}'
+  exit 0
+fi
+exec "$REAL_GATE" "$@"
+F
+chmod +x "$tmp/gate-grok-first"
 rm -f "$grok_file" "$tmp/calls-agent" "$tmp/posted"
 rc=0
-gate_env FAKE_HEAD=$sha GITHUB_REPOSITORY=fake/o REVIEW_USAGE_GATE="$gate" AUTHOR_FAMILY=claude \
+gate_env FAKE_HEAD=$sha GITHUB_REPOSITORY=fake/o REAL_GATE="$gate" REVIEW_USAGE_GATE="$tmp/gate-grok-first" AUTHOR_FAMILY=claude \
   bash "$real/script/pr-review.sh" 7 "$sha" >"$tmp/review.out" 2>&1 || rc=$?
 cat "$tmp/review.out" | sed 's/^/  | /' >&2
 [ "$rc" -eq 0 ] || fail "pr-review exits 0 after the re-pick (rc=$rc)"
