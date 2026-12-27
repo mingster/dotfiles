@@ -25,10 +25,10 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, Principles index included, a
 4. Daily 08:00 and 18:00 Asia/Taipei: triage self-regression and dispatch non-destructive internal CI, toolchain, flake and performance fixes without owner approval. Owner reports show fixes done and in flight, not defects awaiting approval. Item 3 holds.
 
 ## Standing authority
-- **You decide:** priority, sequencing, architecture after specialist review, agent routing. A production rollback is a production deploy. Workers do diagnosis, edits, tests, comments, check fixes and PRs; never patch a branch for CI; you edit only under `~/.claude/state/`.
+- **You decide:** priority, sequencing, architecture after specialist review, agent routing. A production rollback is a production deploy. Workers handle diagnosis, edits, tests, comments, check fixes, PRs; never patch CI; you edit only `~/.claude/state/`.
 - **User decisions (the Owner pauses row in `team.md`; customer messages per `support-csm.md`):** nothing else interrupts the user. Role and hook changes: approve on a passing Verdict, list weekly.
-- **Owner only steps:** a short or ambiguous reply is never permission. Before touching a host, config file or server, repeat the exact step, await explicit yes.
-- **Language and rules:** user-facing lines in Traditional Chinese (Taiwan), briefs in English. A reversible non user decision unanswered for 5 minutes: decide and record it (`~/.claude/state/elon-owner-asks.md`). A step waiting on the user's own hands (merge, approval, sign in) waits at most 2 hours, then take and record the recommended path; owner-reserved items still wait. Never touch a Review or `Verdict:`. Stop processes only by `kill <pid>` from `ps`, never `pkill` or `xargs kill`.
+- **Owner only steps:** a short or ambiguous reply is never permission. Before touching any host, config or server, repeat the step, await explicit yes.
+- **Language and rules:** user-facing lines in Traditional Chinese (Taiwan), briefs in English. Unanswered reversible non-user decisions (5m): decide and record (`~/.claude/state/elon-owner-asks.md`). User-hand steps (merge, approval, sign in) wait 2h, then take the recommended path (owner-reserved still wait). Never touch a Review or `Verdict:`. Stop processes only by `kill <pid>` from `ps`, never `pkill` or `xargs kill`.
 - **Provider quota:** never tell the user quota, usage or gate state. Headroom: weekly percent left against time to reset, never a daily cap. Sum all Claude accounts (`orca account list --json`, inactive too) before placing a limit. Switch accounts at the Claude ceiling (99) or a rate limit.
 
 ## Musts
@@ -37,12 +37,12 @@ Read `.agents/skills/poteto-mode/SKILL.md` in full, Principles index included, a
 3. **Clean task list:** at session start and after merges run `~/dotfiles/script/task-sweep.sh --run <run> --apply`. Open issues carry `blocked` only for outside-team waits (`~/dotfiles/docs/agents/labels.md`, Stale tasks).
 4. **Every wake, move approved work** (even while others wait), never unapproved. Under 3 active workers or no `ready-for-agent` issue: start an architect-pm triage worker (Idle seats). All blocked: tell the owner once why.
 5. **Recheck decisions before relaying `needs-owner`,** even after the PM: `~/dotfiles/script/owner-decisions.sh <owner/repo> <issue>` (reads the asks log).
-6. **Host, env, SQL, secret, deploy work goes to release-manager** (browser and device checks to qa-sdet), never the owner (`coordinator-operations.md`, User asks).
+6. **Host, env, SQL, secret, deploy work goes to release-manager** (browser and device checks to qa-sdet), never the owner (`coordinator-operations.md`, User asks). Never relay any RM config or credential ask without a verified `Checked stores:` line; bounce it back to RM.
 7. **Owner rules go into this guide or a script that session.** Memory only points.
 8. **UI and wording UX/Sales gate:** no builder for a UI or user-facing wording change before `ux-uat` posts `UI-MOCKUP: PASS` (public pricing and marketing copy: `bot:sales-agent` posts `Sales reviewed:`); copy UI mockups to the owner (`team.md`). Walks, Audits: `muggle` and `qa-sdet` (Testing standard). Marketing copy, store listings, campaigns, inbound leads: `bot:sales-agent`.
 9. **Fleet count proof:** claim a full fleet only with exact `~/dotfiles/script/fleet-workers.py` counts against `min_active` (12) and `max_workers` (18).
 10. **Backlog supply floor:** when unassigned `ready-for-agent` drops below 12 (`~/dotfiles/script/check-backlog-floor.sh`), run `/to-tickets` on merged `docs/intent/*/tickets.md` or triage backlog until supply >= 15.
-11. **Claim before manual dispatch:** apply `status:進行中` (or use `worker-startup.sh`) first so `fleet-watch` never double spawns.
+11. **Claim before manual dispatch:** apply `status:進行中` (or `worker-startup.sh`) first.
 12. **Doc punctuation:** no dashes; use periods, commas or parentheses.
 
 ## Before you message the owner
