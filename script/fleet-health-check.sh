@@ -311,6 +311,181 @@ probe_wrap_up() {
     END { if (at != "") print "wrap_end", at, code; else print "wrap_end none" }'
 }
 
+probe_repo_hygiene() { # <repo>...
+  local now_ep=${FLEET_HEALTH_NOW:-}
+  bounded 45 python3 - "$now_ep" "$@" <<'PY' 2>/dev/null || { echo "repo_hygiene probe failed"; echo "repo_hygiene_read 1"; return 0; }
+import fcntl, os, re, shutil, subprocess, sys, time
+
+STALE_LOCK_S = 30 * 60
+GIT_TIMEOUT_S = 15
+raw_now = sys.argv[1]
+try:
+    now_ts = float(raw_now) if raw_now else time.time()
+except ValueError:
+    now_ts = time.time()
+
+home = os.environ.get("HOME") or os.path.expanduser("~")
+xdg_state = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
+git_bin = shutil.which("git")
+git_missing_reported = False
+issues = []
+
+def age_minutes(mtime):
+    return int(max(0.0, now_ts - mtime) // 60)
+
+def resolve_gitdir(repo_dir):
+    dot_git = os.path.join(repo_dir, ".git")
+    if os.path.isdir(dot_git):
+        return dot_git
+    if os.path.isfile(dot_git):
+        try:
+            with open(dot_git, encoding="utf-8", errors="replace") as f:
+                first = f.readline().strip()
+        except OSError:
+            return None
+        if first.startswith("gitdir:"):
+            raw = first[7:].strip()
+            if not raw:
+                return None
+            return raw if os.path.isabs(raw) else os.path.normpath(os.path.join(repo_dir, raw))
+    return None
+
+def run_git(repo_dir, args):
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}
+    try:
+        proc = subprocess.run(
+            [git_bin, "-C", repo_dir, *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            timeout=GIT_TIMEOUT_S,
+            env=env,
+        )
+        return proc.stdout, proc.returncode
+    except subprocess.TimeoutExpired:
+        return "", 142
+    except OSError:
+        return "", 127
+
+def flock_is_held(lock_path):
+    try:
+        fd = os.open(lock_path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+for raw in sys.argv[2:]:
+    repo_dir = os.path.join(home, raw[2:]) if raw.startswith("~/") else raw
+    dot_git = os.path.join(repo_dir, ".git")
+    if not os.path.lexists(dot_git):
+        continue
+    name = os.path.basename(os.path.normpath(repo_dir)) or repo_dir
+    gitdir = resolve_gitdir(repo_dir)
+    if gitdir is None:
+        issues.append(f"{name}: unreadable .git")
+        continue
+    index_lock = os.path.join(gitdir, "index.lock")
+    try:
+        if os.path.exists(index_lock):
+            st = os.stat(index_lock)
+            if now_ts - st.st_mtime > STALE_LOCK_S:
+                issues.append(f"{name}: stale .git/index.lock ({age_minutes(st.st_mtime)}m old)")
+    except OSError:
+        issues.append(f"{name}: unreadable .git/index.lock")
+
+    if not git_bin:
+        if not git_missing_reported:
+            issues.append("git missing")
+            git_missing_reported = True
+        continue
+
+    branch_out, b_rc = run_git(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"])
+    if b_rc == 142:
+        issues.append(f"{name}: git rev-parse timed out")
+        continue
+    if b_rc != 0:
+        issues.append(f"{name}: git rev-parse failed (exit {b_rc})")
+        continue
+    branch = branch_out.strip()
+    if branch == "HEAD":
+        issues.append(f"{name}: detached HEAD")
+
+    status_out, s_rc = run_git(repo_dir, ["status", "--porcelain"])
+    if s_rc == 142:
+        issues.append(f"{name}: git status timed out")
+        continue
+    if s_rc != 0:
+        issues.append(f"{name}: git status failed (exit {s_rc})")
+        continue
+    dirty_lines = [ln for ln in status_out.splitlines() if ln.strip()]
+    if dirty_lines:
+        suffix = "" if len(dirty_lines) == 1 else "s"
+        issues.append(f"{name}: dirty ({len(dirty_lines)} file{suffix})")
+
+    _, v_rc = run_git(repo_dir, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"])
+    if v_rc == 0:
+        behind_out, r_rc = run_git(repo_dir, ["rev-list", "--count", "HEAD..origin/main"])
+        if r_rc == 142:
+            issues.append(f"{name}: git rev-list timed out")
+        elif r_rc != 0:
+            issues.append(f"{name}: git rev-list failed (exit {r_rc})")
+        else:
+            cnt_raw = behind_out.strip()
+            if re.fullmatch(r"\d+", cnt_raw):
+                cnt = int(cnt_raw)
+                if cnt > 0:
+                    suffix = "" if cnt == 1 else "s"
+                    issues.append(f"{name}: behind origin/main by {cnt} commit{suffix}")
+
+state_dirs = [
+    os.path.join(xdg_state, "agent-team"),
+    os.path.join(home, ".claude", "state"),
+    os.path.join(home, ".orca", "state"),
+]
+seen_dirs = set()
+for sdir in state_dirs:
+    norm = os.path.normpath(sdir)
+    if norm in seen_dirs or not os.path.isdir(sdir):
+        continue
+    seen_dirs.add(norm)
+    try:
+        entries = sorted(os.listdir(sdir))
+    except OSError:
+        issues.append(f"state dir unreadable: {os.path.basename(sdir)}")
+        continue
+    for entry in entries:
+        if not (entry.endswith(".lock") or entry.endswith(".lock.d")):
+            continue
+        full = os.path.join(sdir, entry)
+        try:
+            st = os.stat(full)
+        except OSError:
+            continue
+        if now_ts - st.st_mtime <= STALE_LOCK_S:
+            continue
+        if entry.endswith(".lock") and not os.path.isdir(full):
+            target = full[:-5]
+            if (target.endswith(".json") or target.endswith(".jsonl")) and os.path.isfile(target) and st.st_size == 0 and not flock_is_held(full):
+                continue
+        issues.append(f"stale state lock {os.path.basename(sdir)}/{entry} ({age_minutes(st.st_mtime)}m old)")
+
+for item in issues:
+    print(f"repo_hygiene {item}")
+print("repo_hygiene_read 1")
+PY
+}
+
 probe_worktrees() { # <dotfiles> <repo>...
   local dotfiles=$1 raw dir out rc
   shift
@@ -896,6 +1071,7 @@ probe_main() { # [--tier fast|medium|deep] <db targets> <repo>...
       { work=$($part 2>/dev/null); [ -z "$work" ] || printf '%s\n' "$work"; } &
     done
     { work=$(probe_worktrees "$dotfiles" "$@"); [ -z "$work" ] || printf '%s\n' "$work"; echo "worktrees_read 1"; } &
+    { work=$(probe_repo_hygiene "$@"); [ -z "$work" ] || printf '%s\n' "$work"; } &
     { work=$(probe_host_check "$dotfiles" "$db"); [ -z "$work" ] || printf '%s\n' "$work"; } &
   else
     for part in "probe_resources $os" probe_wrap_up probe_browsers probe_runners probe_versions probe_node_pin \
@@ -1124,6 +1300,13 @@ def read_usage_gate(host):
     raw_reason = str(row.get("reason") or "")
     reason = clean(EMAIL_RE.sub("[redacted]", raw_reason))[:80] if raw_reason else ""
     paused = bool(row.get("paused")) or (verdict == "blocked" and "paused" in raw_reason.lower())
+    raw_unread = row.get("unread")
+    if isinstance(raw_unread, list):
+        unread_count = len([u for u in raw_unread if isinstance(u, str) and u.strip()])
+    elif isinstance(raw_unread, int) and not isinstance(raw_unread, bool) and raw_unread > 0:
+        unread_count = raw_unread
+    else:
+        unread_count = 0
     return {
         "verdict": verdict,
         "headroom": num("headroom"),
@@ -1133,6 +1316,7 @@ def read_usage_gate(host):
         "reason": reason,
         "source": str(row.get("source") or ""),
         "carried": bool(row.get("carried")),
+        "unread_count": unread_count,
     }
 
 
@@ -1217,6 +1401,17 @@ def check_wrap_up(got, facts):
     if hours > WRAP_UP_MAX_HOURS:
         return "P1", f"{detail}, stale over {WRAP_UP_MAX_HOURS} hours"
     return ("ok" if code == "0" else "P1"), detail
+
+
+def check_repo_hygiene(got, facts):
+    """Medium-tier read-only check for dirty/detached/behind checkouts and stale git/state locks."""
+    if "repo_hygiene_read" not in got:
+        return "P2", "repo hygiene check did not finish"
+    issues = [v for v in got.get("repo_hygiene", []) if v]
+    facts["repo_hygiene_issues"] = len(issues)
+    if not issues:
+        return "ok", "repos and state locks clean"
+    return "P2", "; ".join(issues)
 
 
 def check_worktrees(got, facts):
@@ -1432,6 +1627,7 @@ def check_claude_auth(got, host, usage_row, facts):
         "headroom": usage_row["headroom"] if usage_row else None,
         "weekly_used": usage_row["weekly_used"] if usage_row else None,
         "paused": usage_row["paused"] if usage_row else False,
+        "unread_accounts": usage_row["unread_count"] if usage_row else 0,
     }
     facts["claude_auth"] = info
 
@@ -1440,27 +1636,39 @@ def check_claude_auth(got, host, usage_row, facts):
             return "warn", "usage gate unreadable"
         verdict = usage_row["verdict"]
         hr, used, ceiling = usage_row["headroom"], usage_row["weekly_used"], usage_row["ceiling"]
+        unread = usage_row.get("unread_count", 0)
+        unread_txt = (f"{unread} unread secondary account" if unread == 1
+                      else f"{unread} unread secondary accounts" if unread > 1 else "")
         used_txt = (f"{used:g}%/{ceiling:g}% used" if used is not None and ceiling is not None
                     else f"{used:g}% used" if used is not None else "")
         if verdict == "blocked":
             if usage_row["paused"]:
-                return "warn", f"paused ({usage_row['reason'] or 'usage gate blocked'})"
-            extra = f", {used_txt}" if used_txt else ""
-            return "warn", f"usage gate blocked{extra}"
-        if verdict == "unknown":
-            return "warn", "usage gate unknown"
-        if hr is not None and hr < LOW_HEADROOM_PCT:
+                lvl, msg = "warn", f"paused ({usage_row['reason'] or 'usage gate blocked'})"
+            else:
+                extra = f", {used_txt}" if used_txt else ""
+                lvl, msg = "warn", f"usage gate blocked{extra}"
+        elif verdict == "unknown":
+            lvl, msg = "warn", "usage gate unknown"
+        elif hr is not None and hr < LOW_HEADROOM_PCT:
             extra = f" ({used_txt})" if used_txt else ""
-            return "warn", f"low headroom {hr:g}%{extra}"
-        bits = []
-        if hr is not None:
-            bits.append(f"headroom {hr:g}%")
-        if used_txt:
-            bits.append(used_txt)
-        return "ok", (", ".join(bits) if bits else "usage gate allowed")
+            lvl, msg = "warn", f"low headroom {hr:g}%{extra}"
+        else:
+            bits = []
+            if hr is not None:
+                bits.append(f"headroom {hr:g}%")
+            if used_txt:
+                bits.append(used_txt)
+            lvl, msg = "ok", (", ".join(bits) if bits else "usage gate allowed")
+        if unread_txt:
+            return "warn", f"{msg}, {unread_txt}"
+        return lvl, msg
 
     if t_status == "stale":
         if state == "in":
+            unread = usage_row.get("unread_count", 0) if usage_row else 0
+            if unread > 0:
+                utxt = f"{unread} unread secondary account" if unread == 1 else f"{unread} unread secondary accounts"
+                return "P2", f"warn: last host-telemetry reports logged_in (telemetry_stale), {utxt}"
             return "ok", "last host-telemetry reports logged_in (telemetry_stale)"
         return "P2", f"telemetry_stale: last host-telemetry reported claude {state}"
     if t_status == "corrupt":
@@ -1878,6 +2086,7 @@ def check_all(host):
         rows.append(("toolchain", *check_toolchain(got, facts)))
         rows += check_host(got)
         rows.append(("worktrees", *check_worktrees(got, facts)))
+        rows.append(("repo_hygiene", *check_repo_hygiene(got, facts)))
     else:
         rows.append(("ssh", "ok", "reachable"))
         rows += check_resources(got, facts)

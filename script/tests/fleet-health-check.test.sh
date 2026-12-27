@@ -1482,6 +1482,134 @@ PY
 fi
 chmod 644 "$f/fw_unreadable/.orca/logs/fleet-watch.log"
 
+# --- Medium-tier repo/lock hygiene check and unread secondary Claude accounts (#3084).
+make_git_repo() { # <path>
+  mkdir -p "$1"
+  git -C "$1" init -q -b main
+  git -C "$1" config user.email "test@example.test"
+  git -C "$1" config user.name "Test"
+  echo "base" > "$1/file.txt"
+  git -C "$1" add file.txt
+  git -C "$1" commit -qm "init"
+}
+touch_age() { # <path> <age_seconds_before_now_ep>
+  python3 -c 'import os, sys; t = float(sys.argv[2]) - float(sys.argv[3]); os.utime(sys.argv[1], (t, t))' "$1" "$now_ep" "$2"
+}
+
+for rh in rh_clean rh_dirty rh_detach rh_behind rh_locks rh_broken rh_nogit; do
+  healthy "$rh"
+  rm -rf "$f/$rh/repo"
+done
+# 1. Clean repo + fresh lock + permanent empty unheld .json.lock sidecar -> ok.
+make_git_repo "$f/rh_clean/repo"
+mkdir -p "$f/rh_clean/.local/state/agent-team"
+: > "$f/rh_clean/repo/.git/index.lock"
+touch_age "$f/rh_clean/repo/.git/index.lock" 60
+printf '{}\n' > "$f/rh_clean/.local/state/agent-team/fleet-health-state.json"
+: > "$f/rh_clean/.local/state/agent-team/fleet-health-state.json.lock"
+touch_age "$f/rh_clean/.local/state/agent-team/fleet-health-state.json.lock" 3600
+
+# 2. Dirty repo (must stay untouched — no git reset/clean/stash!).
+make_git_repo "$f/rh_dirty/repo"
+echo "uncommitted" > "$f/rh_dirty/repo/file.txt"
+
+# 3. Detached HEAD.
+make_git_repo "$f/rh_detach/repo"
+git -C "$f/rh_detach/repo" checkout -q --detach HEAD
+
+# 4. Behind origin/main.
+make_git_repo "$f/rh_behind/repo"
+echo "remote-ahead" > "$f/rh_behind/repo/file.txt"
+git -C "$f/rh_behind/repo" commit -qam "ahead"
+ahead_sha=$(git -C "$f/rh_behind/repo" rev-parse HEAD)
+git -C "$f/rh_behind/repo" update-ref refs/remotes/origin/main "$ahead_sha"
+git -C "$f/rh_behind/repo" reset -q --hard HEAD~1
+
+# 5. Stale .git/index.lock (>30m) and stale state lock (>30m).
+make_git_repo "$f/rh_locks/repo"
+: > "$f/rh_locks/repo/.git/index.lock"
+touch_age "$f/rh_locks/repo/.git/index.lock" 2400
+mkdir -p "$f/rh_locks/.local/state/agent-team"
+: > "$f/rh_locks/.local/state/agent-team/stale.lock"
+touch_age "$f/rh_locks/.local/state/agent-team/stale.lock" 2400
+
+# 6. Broken .git directory -> unreadable P2 (never counted as clean).
+mkdir -p "$f/rh_broken/repo/.git"
+
+# 7. Missing git binary with TWO repos -> ONE "git missing" alert (not one per repo).
+make_git_repo "$f/rh_nogit/repo"
+make_git_repo "$f/rh_nogit/repo2"
+rm -rf "$f/rh_nogit/bin"; mkdir -p "$f/rh_nogit/bin"
+for t in uname uptime getconf vm_stat df ps gh agy node bun orca; do ln -s "$tmp/bin/$t" "$f/rh_nogit/bin/$t"; done
+ln -s "$(python3 -c 'import sys; print(sys.executable)')" "$f/rh_nogit/bin/python3"
+ln -s "$(command -v perl)" "$f/rh_nogit/bin/perl"
+: > "$f/rh_nogit/isolated"
+
+# Use real git path for non-nogit hosts while rh_nogit runs with isolated PATH (no git).
+real_git_dir=$(dirname "$(command -v git)")
+cat > "$tmp/ssh-realgit" <<EOF
+#!/usr/bin/env bash
+remote=\${*: -1}
+set -- "\${@:1:\$#-1}"
+export HOME="\$FAKE_HOSTS/\${*: -1}"
+if [ -f "\$HOME/isolated" ]; then
+  FLEET_HEALTH_PATH="\$HOME/bin" bash -c "\$remote"
+else
+  FLEET_HEALTH_PATH="\$HOME/bin:$real_git_dir:\$FAKE_HOSTS/../bin:/usr/bin:/bin" bash -c "\$remote"
+fi
+EOF
+chmod +x "$tmp/ssh-realgit"
+printf '{"hosts":["rh_clean"],"repos":["~/repo","~/repo2"]}\n' > "$tmp/rh-config.json"
+FLEET_HEALTH_CONFIG="$tmp/rh-config.json" FLEET_HEALTH_SSH="$tmp/ssh-realgit" \
+  FLEET_HEALTH_HOSTS="rh_clean rh_dirty rh_detach rh_behind rh_locks rh_broken rh_nogit" \
+  FLEET_HEALTH_NOW="$now_ep" XDG_STATE_HOME="" run --tier medium --state "$tmp/rh-state.json"
+[ "$rc" = 1 ] || true # rh_nogit toolchain reports missing git (P1); check repo_hygiene levels directly below
+[ "$(cat "$f/rh_dirty/repo/file.txt")" = "uncommitted" ] || fail "repo_hygiene modified dirty working tree"
+python3 - "$tmp/out/fleet-health-medium.json" <<'PY' || fail "repo_hygiene medium tier checks mismatch"
+import json, sys
+r = json.load(open(sys.argv[1]))
+by = {h["host"]: {c["name"]: c for c in h["checks"]} for h in r["hosts"]}
+assert by["rh_clean"]["repo_hygiene"]["level"] == "ok", by["rh_clean"]["repo_hygiene"]
+assert by["rh_dirty"]["repo_hygiene"]["level"] == "P2", by["rh_dirty"]["repo_hygiene"]
+assert "dirty (1 file)" in by["rh_dirty"]["repo_hygiene"]["detail"], by["rh_dirty"]["repo_hygiene"]
+assert by["rh_detach"]["repo_hygiene"]["level"] == "P2", by["rh_detach"]["repo_hygiene"]
+assert "detached HEAD" in by["rh_detach"]["repo_hygiene"]["detail"], by["rh_detach"]["repo_hygiene"]
+assert by["rh_behind"]["repo_hygiene"]["level"] == "P2", by["rh_behind"]["repo_hygiene"]
+assert "behind origin/main by 1 commit" in by["rh_behind"]["repo_hygiene"]["detail"], by["rh_behind"]["repo_hygiene"]
+assert by["rh_locks"]["repo_hygiene"]["level"] == "P2", by["rh_locks"]["repo_hygiene"]
+assert "stale .git/index.lock" in by["rh_locks"]["repo_hygiene"]["detail"], by["rh_locks"]["repo_hygiene"]
+assert "stale state lock agent-team/stale.lock" in by["rh_locks"]["repo_hygiene"]["detail"], by["rh_locks"]["repo_hygiene"]
+assert by["rh_broken"]["repo_hygiene"]["level"] == "P2", by["rh_broken"]["repo_hygiene"]
+assert "failed" in by["rh_broken"]["repo_hygiene"]["detail"], by["rh_broken"]["repo_hygiene"]
+ng = by["rh_nogit"]["repo_hygiene"]
+assert ng["level"] == "P2", ng
+assert ng["detail"].count("git missing") == 1, ng
+PY
+
+# Restore config and test unread secondary managed Claude accounts flagged as P2 in claude_auth.
+export FLEET_HEALTH_CONFIG="$tmp/config.json"
+healthy cunread
+printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"accounts":2,"unread":["acct-secondary-1","acct-secondary-2"],"source":"ssh:cunread (keychain)","carried":false}\n' > "$f/cunread/usage-gate.json"
+healthy cunread_empty
+printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"accounts":2,"unread":[],"source":"ssh:cunread_empty (keychain)","carried":false}\n' > "$f/cunread_empty/usage-gate.json"
+healthy cunread_kc
+printf '{"loggedIn":false,"authMethod":"claude.ai"}\n' > "$f/cunread_kc/claude.out"
+echo 1 > "$f/cunread_kc/claude.rc"
+printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"accounts":2,"unread":["acct-secondary-1"],"source":"ssh:cunread_kc (keychain)","carried":false}\n' > "$f/cunread_kc/usage-gate.json"
+FLEET_HEALTH_HOSTS="cunread cunread_empty cunread_kc" run
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "unread secondary accounts alone should exit 0 (P2)"; }
+alerts | grep -Fxq "P2 cunread claude_auth" || { alerts >&2; fail "unread secondary accounts not P2"; }
+alerts | grep -Fxq "P2 cunread_kc claude_auth" || { alerts >&2; fail "unread secondary account on ssh-locked mac not P2"; }
+if alerts | grep -q "cunread_empty claude_auth"; then alerts >&2; fail "empty unread list alerted"; fi
+said "2 unread secondary accounts"
+said "1 unread secondary account"
+python3 -c 'import json,sys
+by = {h["host"]: h["facts"]["claude_auth"] for h in json.load(open(sys.argv[1]))["hosts"]}
+assert by["cunread"]["unread_accounts"] == 2, by["cunread"]
+assert by["cunread_empty"]["unread_accounts"] == 0, by["cunread_empty"]
+assert by["cunread_kc"]["unread_accounts"] == 1 and by["cunread_kc"]["ssh_keychain_locked"] is True, by["cunread_kc"]
+' "$tmp/out/fleet-health-daily.json" || fail "unread_accounts fact mismatch"
+
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>
   [ "$rc" = 2 ] || fail "$1 exits $rc, expected 2"
