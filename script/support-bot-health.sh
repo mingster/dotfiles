@@ -318,10 +318,17 @@ ERROR_LINE_RE = re.compile(
     r"|authorization required|timed?\s*out|timeout|panic|crash)\b"
     r"|\b(?:status|code|error|http)[:=\s]+(?:401|403|500|502|503)\b"
 )
-HEARTBEAT_ONLY_RE = re.compile(r"\b(?:heartbeat|ping|keepalive|liveness)\s+(?:ok|alive|healthy)\b")
 RECOVERY_LINE_RE = re.compile(
-    r"\b(?:pass ok|poll ok|send ok|mail ok|alert ok|auth ok|login ok"
-    r"|healthy|recovered|succeeded|success|delivered|sent|authorized|configured|completed|connected|ok)\b"
+    r"\b(?:replied to|reply sent|ticket sent|mail_sent_ok|mail sent ok"
+    r"|poll succeeded|poll ok|pass ok|relay_ok|relay ok"
+    r"|dispatch succeeded|dispatch ok|auth_ok|auth ok|login_ok|login ok)\b"
+)
+RECOVERY_DENY_RE = re.compile(
+    r"\b(?:not|false|fail\w*|error\w*|alert mail|heartbeat|unable|denied"
+    r"|unauthori[sz]ed|forbidden|refused|exception|traceback|panic|crash"
+    r"|timed?\s*out|timeout|401|403|500|502|503|db connected)\b"
+    r"|\bno\s+(?:pass|poll|reply|ticket|relay|dispatch|auth|login|mail)\b"
+    r"|operator_not_configured|authorization required"
 )
 
 
@@ -483,7 +490,9 @@ def cursor_valid_for_file(cursor, fh, st):
         if isinstance(pat_offs, dict)
         else 0
     )
-    high_water = max(saved_off, max_pat_off)
+    raw_seen = cursor.get("no_sender_seen_offset", 0)
+    seen_off = raw_seen if isinstance(raw_seen, int) and not isinstance(raw_seen, bool) and raw_seen >= 0 else 0
+    high_water = max(saved_off, max_pat_off, seen_off)
     if st.st_size < high_water:
         return False
     if cursor.get("ino") is not None and cursor.get("ino") != st.st_ino:
@@ -533,20 +542,23 @@ def read_tail_with_offsets(path, start_offset, count, max_bytes=MAX_LOG_READ_BYT
     return list(records), complete_end, st
 
 
-def is_recovery_line(line_low, fatal_lows, recovery_lows):
+def is_recovery_line(line_low, fatal_lows):
     if any(p in line_low for p in fatal_lows):
         return False
     if ERROR_LINE_RE.search(line_low):
         return False
-    stripped = HEARTBEAT_ONLY_RE.sub("", line_low)
-    if recovery_lows:
-        if any(p in stripped for p in recovery_lows):
-            return True
-    return bool(RECOVERY_LINE_RE.search(stripped))
+    if RECOVERY_DENY_RE.search(line_low):
+        return False
+    return bool(RECOVERY_LINE_RE.search(line_low))
 
 
-def save_cursor_snapshot(cursors, key, path, st, offset, pat_offs, recovered_at):
-    anchor_pos = max(offset, max(pat_offs.values(), default=0))
+def save_cursor_snapshot(cursors, key, path, st, offset, pat_offs, recovered_at, terminal_state=None):
+    seen_off = 0
+    if isinstance(terminal_state, dict):
+        raw_seen = terminal_state.get("no_sender_seen_offset", 0)
+        if isinstance(raw_seen, int) and not isinstance(raw_seen, bool) and raw_seen > 0:
+            seen_off = raw_seen
+    anchor_pos = max(offset, max(pat_offs.values(), default=0), seen_off)
     anchor_sha = ""
     if anchor_pos > 0:
         try:
@@ -566,6 +578,13 @@ def save_cursor_snapshot(cursors, key, path, st, offset, pat_offs, recovered_at)
     }
     if recovered_at:
         new_cur["recovered_at"] = recovered_at
+    if isinstance(terminal_state, dict):
+        if seen_off > 0:
+            new_cur["no_sender_seen_offset"] = seen_off
+        if terminal_state.get("last_terminal_present") is not None:
+            new_cur["last_terminal_present"] = bool(terminal_state["last_terminal_present"])
+        if isinstance(terminal_state.get("last_terminal_handle"), str):
+            new_cur["last_terminal_handle"] = terminal_state["last_terminal_handle"]
     old_cur = cursors.get(key)
     if old_cur != new_cur:
         cursors[key] = new_cur
@@ -580,25 +599,76 @@ def find_terminal_spec(cfg, term_name):
     return None
 
 
-def terminal_is_recovered(entry, cfg, term_rows, la_states):
-    """True when sender_terminal is configured and live (and configured LaunchAgent is running)."""
+def configured_launchagent_for_log(entry, cfg):
+    term_name = entry.get("sender_terminal") or ""
+    term_spec = find_terminal_spec(cfg, term_name) if term_name else None
+    return entry.get("launchagent") or (term_spec.get("launchagent") if term_spec else "") or ""
+
+
+def terminal_observation(entry, cfg, term_rows):
+    """Return (present, handle) for sender_terminal, or (None, None) when unknown."""
     term_name = entry.get("sender_terminal") or ""
     if not term_name or term_rows is None:
-        return False
+        return None, None
     term_spec = find_terminal_spec(cfg, term_name)
     term_title = (term_spec.get("title") if term_spec else None) or term_name
-    present = any(terminal_matches(r, term_name, term_title) for r in term_rows)
-    if not present:
+    for r in term_rows:
+        if terminal_matches(r, term_name, term_title):
+            for key in ("handle", "id", "terminalId"):
+                val = r.get(key)
+                if isinstance(val, str) and val:
+                    return True, val
+            return True, term_name
+    return False, ""
+
+
+def no_sender_is_cleared(
+    entry,
+    cfg,
+    cursor_key,
+    term_rows,
+    la_states,
+    last_le,
+    prev_seen_offset,
+    prev_term_present,
+    prev_term_handle,
+    healed_terminal_offsets,
+):
+    """Clear no_sender_terminal ONLY when:
+    (a) --auto-heal created a new terminal after this error offset, OR
+    (b) the matching terminal transitioned from absent (or an older handle) to a live present
+        handle with no newer no_sender_terminal line after prev_seen_offset, and a configured
+        LaunchAgent is running.
+    """
+    cur_present, cur_handle = terminal_observation(entry, cfg, term_rows)
+    if cur_present is not True:
         return False
-    launchagent = entry.get("launchagent") or (term_spec.get("launchagent") if term_spec else "") or ""
-    if launchagent and launchagent in la_states:
-        return la_states.get(launchagent) == "running"
-    return True
+    la = configured_launchagent_for_log(entry, cfg)
+    if la and la in la_states and la_states.get(la) != "running":
+        return False
+    healed_off = (healed_terminal_offsets or {}).get(cursor_key, 0)
+    if healed_off >= last_le and last_le > 0:
+        return True
+    if not la or la_states.get(la) != "running":
+        return False
+    if last_le > prev_seen_offset:
+        return False
+    if prev_term_present is False:
+        return True
+    if (
+        prev_term_present is True
+        and isinstance(prev_term_handle, str)
+        and prev_term_handle
+        and cur_handle != prev_term_handle
+    ):
+        return True
+    return False
 
 
-def check_logs(cfg, uid, current_epoch, log_cursors, term_rows=None, la_states=None):
+def check_logs(cfg, uid, current_epoch, log_cursors, term_rows=None, la_states=None, healed_terminal_offsets=None):
     items = cfg.get("logs") or []
     la_states = la_states or {}
+    healed_terminal_offsets = healed_terminal_offsets or {}
     results = []
     cursors_changed = False
     for entry in items:
@@ -618,11 +688,6 @@ def check_logs(cfg, uid, current_epoch, log_cursors, term_rows=None, la_states=N
             patterns = DEFAULT_FATAL_PATTERNS
         if not isinstance(patterns, list) or not all(isinstance(p, str) and p for p in patterns):
             die(f"fatal_patterns for {name} must be a list of strings")
-        recovery_patterns = entry.get("recovery_patterns")
-        if recovery_patterns is None:
-            recovery_patterns = []
-        if not isinstance(recovery_patterns, list) or not all(isinstance(p, str) and p for p in recovery_patterns):
-            die(f"recovery_patterns for {name} must be a list of strings")
 
         if not os.path.isfile(path):
             results.append(make_result("log", name, "P1", "log_missing", f"{name}: log file not found", "escalate"))
@@ -633,6 +698,9 @@ def check_logs(cfg, uid, current_epoch, log_cursors, term_rows=None, la_states=N
         start_offset = 0
         pat_offs = {}
         recovered_at = ""
+        prev_seen_offset = 0
+        prev_term_present = None
+        prev_term_handle = None
         try:
             with open(path, "rb") as f:
                 st = os.fstat(f.fileno())
@@ -647,11 +715,23 @@ def check_logs(cfg, uid, current_epoch, log_cursors, term_rows=None, la_states=N
                             if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= st.st_size
                         }
                     recovered_at = prev_cur.get("recovered_at") or ""
+                    raw_seen = prev_cur.get("no_sender_seen_offset", 0)
+                    if isinstance(raw_seen, int) and not isinstance(raw_seen, bool) and 0 <= raw_seen <= st.st_size:
+                        prev_seen_offset = raw_seen
+                    raw_pres = prev_cur.get("last_terminal_present")
+                    if isinstance(raw_pres, bool):
+                        prev_term_present = raw_pres
+                    raw_handle = prev_cur.get("last_terminal_handle")
+                    if isinstance(raw_handle, str):
+                        prev_term_handle = raw_handle
                 elif prev_cur is not None:
                     # Rotation, truncation, or truncate-in-place-and-regrow: reset cursor to 0.
                     start_offset = 0
                     pat_offs = {}
                     recovered_at = ""
+                    prev_seen_offset = 0
+                    prev_term_present = None
+                    prev_term_handle = None
             records, complete_end, st = read_tail_with_offsets(path, start_offset, tail_lines)
         except OSError:
             results.append(make_result("log", name, "P1", "log_unreadable", f"{name}: log file unreadable", "escalate"))
@@ -674,9 +754,10 @@ def check_logs(cfg, uid, current_epoch, log_cursors, term_rows=None, la_states=N
                 )
 
         fatal_lows = [p.lower() for p in patterns]
-        recovery_lows = [p.lower() for p in recovery_patterns]
         unresolved_min_start = None
         recovered_any = False
+        has_sender_terminal = bool(entry.get("sender_terminal"))
+        new_seen_offset = prev_seen_offset
 
         for pattern in patterns:
             pat_low = pattern.lower()
@@ -692,16 +773,30 @@ def check_logs(cfg, uid, current_epoch, log_cursors, term_rows=None, la_states=N
             last_ls, last_le, last_comp = matching[-1]
             hits = len(matching)
 
-            if pat_low == "no_sender_terminal" and entry.get("sender_terminal"):
-                # Unconditionally treat no_sender_terminal as resolved whenever the live terminal check sees it present.
-                if terminal_is_recovered(entry, cfg, term_rows, la_states):
+            if pat_low == "no_sender_terminal" and has_sender_terminal:
+                if no_sender_is_cleared(
+                    entry,
+                    cfg,
+                    cursor_key,
+                    term_rows,
+                    la_states,
+                    last_le,
+                    prev_seen_offset,
+                    prev_term_present,
+                    prev_term_handle,
+                    healed_terminal_offsets,
+                ):
                     if last_comp:
                         pat_offs[pat_low] = last_le
+                        if last_le > new_seen_offset:
+                            new_seen_offset = last_le
                         recovered_any = True
                     continue
+                if last_comp and last_le > new_seen_offset:
+                    new_seen_offset = last_le
             else:
                 has_post_recovery = any(
-                    is_comp and ls >= last_le and is_recovery_line(text_low, fatal_lows, recovery_lows)
+                    is_comp and ls >= last_le and is_recovery_line(text_low, fatal_lows)
                     for ls, le, text_low, is_comp in records
                 )
                 if has_post_recovery and last_comp:
@@ -729,6 +824,8 @@ def check_logs(cfg, uid, current_epoch, log_cursors, term_rows=None, la_states=N
                         "command": (term_spec.get("command") if term_spec else "") or "",
                         "launchagent": launchagent,
                         "domain": domain,
+                        "cursor_key": cursor_key,
+                        "err_offset": last_le if last_comp else 0,
                     }
                 else:
                     heal_class = "escalate"
@@ -767,8 +864,25 @@ def check_logs(cfg, uid, current_epoch, log_cursors, term_rows=None, la_states=N
             # Never jump past an unresolved error; keep offset at or before the earliest unresolved line.
             new_offset = min(max(start_offset, complete_end), unresolved_min_start)
 
-        if new_offset != start_offset or recovered_any or prev_cur is None or not prev_valid:
-            if save_cursor_snapshot(log_cursors, cursor_key, path, st, new_offset, pat_offs, recovered_at):
+        terminal_state = None
+        term_meta_changed = False
+        if has_sender_terminal:
+            cur_present, cur_handle = terminal_observation(entry, cfg, term_rows)
+            next_present = prev_term_present if cur_present is None else cur_present
+            next_handle = prev_term_handle if cur_present is None else cur_handle
+            terminal_state = {
+                "no_sender_seen_offset": new_seen_offset,
+                "last_terminal_present": next_present,
+                "last_terminal_handle": next_handle,
+            }
+            term_meta_changed = (
+                new_seen_offset != prev_seen_offset
+                or next_present != prev_term_present
+                or next_handle != prev_term_handle
+            )
+
+        if new_offset != start_offset or recovered_any or term_meta_changed or prev_cur is None or not prev_valid:
+            if save_cursor_snapshot(log_cursors, cursor_key, path, st, new_offset, pat_offs, recovered_at, terminal_state=terminal_state):
                 cursors_changed = True
 
     return results, cursors_changed
@@ -1297,7 +1411,7 @@ def check_ai_quota(cfg, current_epoch):
     return results
 
 
-def run_checks(cfg, log_cursors):
+def run_checks(cfg, log_cursors, healed_terminal_offsets=None):
     os_name = get_os()
     uid = get_uid()
     ts = now_epoch()
@@ -1307,7 +1421,15 @@ def run_checks(cfg, log_cursors):
     term_results, term_rows = check_terminals(cfg, uid)
     if term_rows is None and any(isinstance(e, dict) and e.get("sender_terminal") for e in (cfg.get("logs") or [])):
         term_rows = list_orca_terminals()
-    log_results, cursors_changed = check_logs(cfg, uid, ts, log_cursors, term_rows=term_rows, la_states=la_states)
+    log_results, cursors_changed = check_logs(
+        cfg,
+        uid,
+        ts,
+        log_cursors,
+        term_rows=term_rows,
+        la_states=la_states,
+        healed_terminal_offsets=healed_terminal_offsets,
+    )
     checks.extend(log_results)
     checks.extend(term_results)
     checks.extend(check_keychain(cfg, os_name))
@@ -1348,6 +1470,8 @@ def attempt_auto_heal(faults, term_rows, la_states, heal_attempts):
     bootstrapped = set()
     kickstarted = set()
     recreated_terminals = set()
+    created_terminals_ok = set()
+    healed_terminal_offsets = {}
     state_changed = False
 
     for f in faults:
@@ -1436,6 +1560,7 @@ def attempt_auto_heal(faults, term_rows, la_states, heal_attempts):
                     cmd += ["--command", startup]
                 _, rc = run_cmd(cmd, capture_stdout=False)
                 if rc == 0:
+                    created_terminals_ok.add(term_name)
                     parts.append(f"created terminal {term_name}")
                 else:
                     ok = False
@@ -1444,6 +1569,11 @@ def attempt_auto_heal(faults, term_rows, la_states, heal_attempts):
                 parts.append(f"terminal {term_name} already recreated in this pass")
             elif already_present:
                 parts.append(f"terminal {term_name} already present")
+
+            cursor_key = meta.get("cursor_key") or ""
+            err_offset = meta.get("err_offset")
+            if term_name and term_name in created_terminals_ok and cursor_key and isinstance(err_offset, int) and err_offset > 0:
+                healed_terminal_offsets[cursor_key] = max(healed_terminal_offsets.get(cursor_key, 0), err_offset)
 
             if launchagent and launchagent not in kickstarted:
                 if already_present and la_running:
@@ -1500,7 +1630,7 @@ def attempt_auto_heal(faults, term_rows, la_states, heal_attempts):
                 record_heal_attempt(heal_attempts, fp, entry)
                 state_changed = True
             heals.append(entry)
-    return heals, state_changed
+    return heals, state_changed, healed_terminal_offsets
 
 
 def confirm_heals(heals, remaining_faults):
@@ -1544,8 +1674,7 @@ def process_alerts(cfg, faults, state):
     )
 
 
-def main():
-    cfg = load_config()
+def _run_main(cfg, persist):
     state = load_state()
     heal_attempts = state.setdefault("heal_attempts", {})
     log_cursors = state.setdefault("log_cursors", {})
@@ -1565,17 +1694,21 @@ def main():
 
     pre_heal_fps = {f["fingerprint"] for f in faults}
     state_dirty = cursors_changed
-    if (AUTO_HEAL or DO_ALERT) and ha.prune_cleared_attempts(heal_attempts, pre_heal_fps):
+    if persist and ha.prune_cleared_attempts(heal_attempts, pre_heal_fps):
         state_dirty = True
 
     heals = []
     if AUTO_HEAL and faults:
-        heals, attempted = attempt_auto_heal(faults, term_rows, la_states, heal_attempts)
+        heals, attempted, healed_terminal_offsets = attempt_auto_heal(faults, term_rows, la_states, heal_attempts)
         if attempted:
             state_dirty = True
         did_mutate = any(h["action"] != "escalate" for h in heals)
         if did_mutate:
-            checks, re_term_rows, re_la_states, re_cursors_changed = run_checks(cfg, log_cursors)
+            checks, re_term_rows, re_la_states, re_cursors_changed = run_checks(
+                cfg,
+                log_cursors,
+                healed_terminal_offsets=healed_terminal_offsets,
+            )
             if re_cursors_changed:
                 state_dirty = True
             faults = [c for c in checks if c["level"] in ("P0", "P1")]
@@ -1590,13 +1723,8 @@ def main():
         alerts_sent, recoveries_sent = process_alerts(cfg, faults, state)
         state_dirty = True
 
-    if state_dirty:
-        try:
-            save_state(state)
-        except OSError as exc:
-            if AUTO_HEAL or DO_ALERT:
-                die(f"cannot write state file {STATE_PATH}: {exc.strerror}")
-            print(f"support-bot-health: cannot write state file {STATE_PATH}: {exc.strerror}", file=sys.stderr)
+    if persist and state_dirty:
+        save_state(state)
 
     status = "degraded" if faults else "healthy"
     report = {
@@ -1624,6 +1752,18 @@ def main():
         print(f"support-bot-health: {status}, {len(report['checks'])} checks, {len(report['faults'])} faults")
 
     sys.exit(1 if faults else 0)
+
+
+def main():
+    cfg = load_config()
+    if AUTO_HEAL or DO_ALERT:
+        try:
+            with ha.state_lock(STATE_PATH):
+                _run_main(cfg, persist=True)
+        except OSError as exc:
+            die(f"cannot lock/write state file {STATE_PATH}: {exc.strerror}")
+    else:
+        _run_main(cfg, persist=False)
 
 
 main()

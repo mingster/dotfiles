@@ -1563,7 +1563,7 @@ printf '{"hosts":["rh_clean"],"repos":["~/repo","~/repo2"]}\n' > "$tmp/rh-config
 FLEET_HEALTH_CONFIG="$tmp/rh-config.json" FLEET_HEALTH_SSH="$tmp/ssh-realgit" \
   FLEET_HEALTH_HOSTS="rh_clean rh_dirty rh_detach rh_behind rh_locks rh_broken rh_nogit" \
   FLEET_HEALTH_NOW="$now_ep" XDG_STATE_HOME="" run --tier medium --state "$tmp/rh-state.json"
-[ "$rc" = 1 ] || true # rh_nogit toolchain reports missing git (P1); check repo_hygiene levels directly below
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "repo_hygiene medium tier expected exit 1 (rh_nogit toolchain missing git), got $rc"; }
 [ "$(cat "$f/rh_dirty/repo/file.txt")" = "uncommitted" ] || fail "repo_hygiene modified dirty working tree"
 python3 - "$tmp/out/fleet-health-medium.json" <<'PY' || fail "repo_hygiene medium tier checks mismatch"
 import json, sys

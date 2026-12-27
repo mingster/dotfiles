@@ -317,7 +317,19 @@ run_check --auto-heal --json
 [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "(b) run 2 should stay healthy after recovery"; }
 [ "$(grep -c '^terminal create ' "$FAKE_STATE/orca.log")" = 1 ] || { cat "$FAKE_STATE/orca.log" >&2; fail "(b) duplicate terminal created on run 2"; }
 [ "$(grep -c '^kickstart ' "$FAKE_STATE/launchctl.log")" = 1 ] || { cat "$FAKE_STATE/launchctl.log" >&2; fail "(b) relay kickstarted again on run 2"; }
-# Negative path: a brand-new fatal line appended after recovery while terminal is missing fires P1 immediately.
+# Negative path 1: a brand-new fatal line appended after recovery while terminal IS already listed fires P1 (escalate) immediately.
+printf 'fatal: no_sender_terminal password=%s\n' "$secret" >> "$FAKE_STATE/logs/relay.log"
+touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --auto-heal --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "(b) brand-new no_sender_terminal while terminal is listed must fire P1"; }
+grep -Fq '"code": "no_sender_terminal"' "$tmp/stdout" || fail "(b) missing P1 for new no_sender_terminal while terminal is listed"
+grep -Fq '"heal_class": "escalate"' "$tmp/stdout" || fail "(b) new no_sender_terminal while terminal is listed must escalate"
+[ "$(grep -c '^terminal create ' "$FAKE_STATE/orca.log")" = 1 ] || fail "(b) must not create duplicate terminal while already listed"
+# Transition path (b): replacing the terminal handle with no newer error line clears the previously reported error.
+echo '{"ok":true,"result":{"terminals":[{"handle":"term_replaced","title":"project-a-sender","connected":true}],"truncated":false}}' > "$FAKE_STATE/orca.terminals.json"
+run_check --auto-heal --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "(b) genuine handle transition with no newer error should clear no_sender_terminal"; }
+# Negative path 2: a brand-new fatal line appended after recovery while terminal is missing fires P1 immediately.
 echo '{"ok":true,"result":{"terminals":[],"truncated":false}}' > "$FAKE_STATE/orca.terminals.json"
 printf 'fatal: no_sender_terminal password=%s\n' "$secret" >> "$FAKE_STATE/logs/relay.log"
 touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
@@ -334,25 +346,36 @@ run_check --auto-heal --json
 [ "$rc" = 0 ] || fail "(b2) healthy relay should exit 0"
 python3 -c 'import json, sys; assert json.load(open(sys.argv[1]))["heal_attempts"] == {}' "$tmp/state/state.json" || fail "(b2) heal_attempts not cleared on recovery"
 
-# (b3) Recovered before first health check ever saw it missing: fresh state, live terminal exists, LA running.
-# Must resolve no_sender_terminal unconditionally without escalating P1 forever, creating a terminal, or kickstarting.
+# (b3) Fresh state with terminal already present and LaunchAgent already running must fire P1 escalate
+#      (never silently suppress no_sender_terminal without an auto-heal create or genuine transition).
 printf 'fatal: no_sender_terminal password=%s\n' "$secret" > "$FAKE_STATE/logs/relay.log"
 touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
 rm -f "$tmp/state/state.json"
 : > "$FAKE_STATE/launchctl.log"
 : > "$FAKE_STATE/orca.log"
 run_check --auto-heal --json
-[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "(b3) live terminal should clear no_sender_terminal even on fresh state"; }
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "(b3) fresh state with live terminal must still flag no_sender_terminal P1"; }
 [ "$(grep -c '^terminal create ' "$FAKE_STATE/orca.log" || true)" = 0 ] || fail "(b3) created duplicate terminal when already present"
 [ "$(grep -c '^kickstart ' "$FAKE_STATE/launchctl.log" || true)" = 0 ] || fail "(b3) kickstarted running relay when terminal already present"
-python3 -c '
-import json, sys
-cursors = json.load(open(sys.argv[1]))["log_cursors"]
-assert cursors, "missing log_cursors after unconditional no_sender_terminal recovery"
-entry = next(iter(cursors.values()))
-assert "no_sender_terminal" in entry["pattern_offsets"], entry
-assert entry.get("recovered_at"), entry
-' "$tmp/state/state.json" || fail "(b3) cursor not recorded on unconditional no_sender_terminal recovery"
+grep -Fq '"heal_class": "escalate"' "$tmp/stdout" || fail "(b3) expected escalate when terminal present and relay running"
+# Without a configured LaunchAgent, even a handle transition must NOT clear no_sender_terminal.
+rm -f "$tmp/state/state.json"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "logs": [
+    {"name": "relay", "path": "$FAKE_STATE/logs/relay.log", "max_age_seconds": 900, "tail_lines": 50, "sender_terminal": "project-a-sender"}
+  ],
+  "terminals": [
+    {"name": "project-a-sender", "worktree": "path:/tmp/example"}
+  ]
+}
+EOF
+run_check --auto-heal --json
+[ "$rc" = 1 ] || fail "(b3b) no-LA run 1 should be P1"
+echo '{"ok":true,"result":{"terminals":[{"handle":"term_other","title":"project-a-sender","connected":true}],"truncated":false}}' > "$FAKE_STATE/orca.terminals.json"
+run_check --auto-heal --json
+[ "$rc" = 1 ] || fail "(b3b) handle transition without configured LaunchAgent must not clear no_sender_terminal"
 
 # Repeatedly-stopping job and failing bootstrap are attempted AT MOST ONCE across consecutive runs.
 reset_fake
@@ -796,11 +819,34 @@ grep -Fq '"code": "quota_exhausted_no_reset"' "$tmp/stdout" || { cat "$tmp/stdou
 no_leak ai-quota-review-fixes
 
 # --- Log-tail latch, rotation/truncation, partial lines, co-occurring errors, and periodic plists (#3084).
-# 1. Co-occurring errors in BOTH orders: resolving no_sender_terminal keeps returned error: 401 P1.
+# 0. Read-only --json inspection MUST NOT create or mutate state or lock files.
+reset_fake
+rm -f "$tmp/state/state.json" "$tmp/state/state.json.lock"
+printf 'poll succeeded\n' > "$FAKE_STATE/logs/ro.log"
+touch_epoch "$FAKE_STATE/logs/ro.log" "$SUPPORT_BOT_HEALTH_NOW"
+cat > "$tmp/config.json" <<EOF
+{"schema": 1, "logs": [{"name": "ro", "path": "$FAKE_STATE/logs/ro.log", "max_age_seconds": 900, "tail_lines": 50}]}
+EOF
+run_check --json
+[ "$rc" = 0 ] || fail "read-only --json run failed"
+[ ! -e "$tmp/state/state.json" ] || fail "read-only --json created state.json"
+[ ! -e "$tmp/state/state.json.lock" ] || fail "read-only --json created state.json.lock"
+# Seed state via --auto-heal, then confirm plain --json does not mutate it.
+run_check --auto-heal --json
+[ "$rc" = 0 ] || fail "seeding --auto-heal run failed"
+ro_before=$(cat "$tmp/state/state.json")
+printf 'returned error: 401\npoll succeeded\n' >> "$FAKE_STATE/logs/ro.log"
+touch_epoch "$FAKE_STATE/logs/ro.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --json
+[ "$rc" = 0 ] || fail "read-only --json after recovery failed"
+[ "$(cat "$tmp/state/state.json")" = "$ro_before" ] || fail "read-only --json mutated existing state.json"
+
+# 1. Co-occurring errors in BOTH orders: auto-heal recreating the missing terminal clears no_sender_terminal
+#    while keeping returned error: 401 P1.
 for order in first second; do
   reset_fake
   rm -f "$tmp/state/state.json"
-  echo '{"ok":true,"result":{"terminals":[{"handle":"term_1","title":"project-a-sender","connected":true}],"truncated":false}}' > "$FAKE_STATE/orca.terminals.json"
+  echo '{"ok":true,"result":{"terminals":[],"truncated":false}}' > "$FAKE_STATE/orca.terminals.json"
   printf '100 0 com.example.project-a.relay\n' > "$FAKE_STATE/launchctl.list"
   printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.project-a.relay"
   if [ "$order" = first ]; then
@@ -827,7 +873,7 @@ assert ("log", "returned error: 401") in codes, codes
 assert ("log", "no_sender_terminal") not in codes, codes
 ' "$tmp/stdout" || fail "co-occur ($order) fault set wrong"
   # Re-run keeps 401 P1 and does not re-flag no_sender_terminal.
-  run_check --json
+  run_check --auto-heal --json
   [ "$rc" = 1 ] || fail "co-occur ($order) run 2 must keep 401 P1"
   python3 -c '
 import json, sys
@@ -839,17 +885,31 @@ assert ("log", "no_sender_terminal") not in codes, codes
   no_leak "co-occur-$order"
 done
 
-# 2. Uniform recovery across ALL 6 non-terminal fatal patterns on genuine post-error healthy/send success line.
-#    Bare "heartbeat ok" must NOT clear an error.
-reset_fake
-rm -f "$tmp/state/state.json"
-printf 'returned error: 401\nheartbeat ok\n' > "$FAKE_STATE/logs/hb.log"
-touch_epoch "$FAKE_STATE/logs/hb.log" "$SUPPORT_BOT_HEALTH_NOW"
-cat > "$tmp/config.json" <<EOF
-{"schema": 1, "logs": [{"name": "hb", "path": "$FAKE_STATE/logs/hb.log", "max_age_seconds": 900, "tail_lines": 50}]}
+# 2. Strict recovery-line matching across ALL 6 non-terminal fatal patterns.
+#    Negations, alert-mail notices, heartbeats, db connected, and bare ok/sent lines MUST NOT clear P1.
+for bad_line in \
+  'alert not sent' \
+  'SMTP not configured' \
+  '{"ok": false}' \
+  'alert mail sent' \
+  'heartbeat: ok' \
+  'heartbeat ok' \
+  'db connected' \
+  'mail_sent_ok: false' \
+  'error: relay_ok failed'; do
+  reset_fake
+  rm -f "$tmp/state/state.json"
+  printf 'returned error: 401\n%s\n' "$bad_line" > "$FAKE_STATE/logs/neg.log"
+  touch_epoch "$FAKE_STATE/logs/neg.log" "$SUPPORT_BOT_HEALTH_NOW"
+  cat > "$tmp/config.json" <<EOF
+{"schema": 1, "logs": [{"name": "neg", "path": "$FAKE_STATE/logs/neg.log", "max_age_seconds": 900, "tail_lines": 50}]}
 EOF
-run_check --json
-[ "$rc" = 1 ] || fail "heartbeat ok must not clear 401"
+  run_check --auto-heal --json
+  [ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "non-recovery line '$bad_line' must NOT clear 401"; }
+  # Second run must keep 401 active (never latched as recovered).
+  run_check --auto-heal --json
+  [ "$rc" = 1 ] || fail "non-recovery line '$bad_line' latched 401 as cleared on run 2"
+done
 
 for pat in "pass failed" "password authentication failed" "returned error: 401" "alert mail failed" "operator_not_configured" "Send authorization required"; do
   reset_fake
@@ -859,41 +919,45 @@ for pat in "pass failed" "password authentication failed" "returned error: 401" 
   cat > "$tmp/config.json" <<EOF
 {"schema": 1, "logs": [{"name": "pat", "path": "$FAKE_STATE/logs/pat.log", "max_age_seconds": 900, "tail_lines": 50}]}
 EOF
-  run_check --json
+  run_check --auto-heal --json
   [ "$rc" = 1 ] || fail "pattern '$pat' without recovery line should be P1"
   if [ "$pat" = "alert mail failed" ]; then
-    printf 'alert mail sent\n' >> "$FAKE_STATE/logs/pat.log"
+    printf 'mail_sent_ok to ops\n' >> "$FAKE_STATE/logs/pat.log"
+  elif [ "$pat" = "Send authorization required" ]; then
+    printf 'replied to ticket 123\n' >> "$FAKE_STATE/logs/pat.log"
+  elif [ "$pat" = "password authentication failed" ]; then
+    printf 'auth_ok session established\n' >> "$FAKE_STATE/logs/pat.log"
   else
-    printf 'healthy poll ok\n' >> "$FAKE_STATE/logs/pat.log"
+    printf 'poll succeeded\n' >> "$FAKE_STATE/logs/pat.log"
   fi
   touch_epoch "$FAKE_STATE/logs/pat.log" "$SUPPORT_BOT_HEALTH_NOW"
-  run_check --json
-  [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "pattern '$pat' should clear after genuine post-error success line"; }
+  run_check --auto-heal --json
+  [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "pattern '$pat' should clear after strict post-error success line"; }
   # Brand-new occurrence appended after recovery must fire P1 immediately.
   printf '%s\n' "$pat" >> "$FAKE_STATE/logs/pat.log"
   touch_epoch "$FAKE_STATE/logs/pat.log" "$SUPPORT_BOT_HEALTH_NOW"
-  run_check --json
+  run_check --auto-heal --json
   [ "$rc" = 1 ] || fail "brand-new '$pat' after recovery must fire P1"
 done
 
 # 3. Partial mid-write line: cursor snaps to last complete newline so split fatal pattern is caught next run.
 reset_fake
 rm -f "$tmp/state/state.json"
-printf 'healthy poll ok\nreturned error:' > "$FAKE_STATE/logs/partial.log"
+printf 'poll succeeded\nreturned error:' > "$FAKE_STATE/logs/partial.log"
 touch_epoch "$FAKE_STATE/logs/partial.log" "$SUPPORT_BOT_HEALTH_NOW"
 cat > "$tmp/config.json" <<EOF
 {"schema": 1, "logs": [{"name": "partial", "path": "$FAKE_STATE/logs/partial.log", "max_age_seconds": 900, "tail_lines": 50}]}
 EOF
-run_check --json
+run_check --auto-heal --json
 [ "$rc" = 0 ] || fail "incomplete prefix without fatal match should exit 0"
 python3 -c '
 import json, sys
 cur = next(iter(json.load(open(sys.argv[1]))["log_cursors"].values()))
-assert cur["offset"] == len(b"healthy poll ok\n"), cur
+assert cur["offset"] == len(b"poll succeeded\n"), cur
 ' "$tmp/state/state.json" || fail "cursor did not snap to last complete newline"
 printf ' 401\n' >> "$FAKE_STATE/logs/partial.log"
 touch_epoch "$FAKE_STATE/logs/partial.log" "$SUPPORT_BOT_HEALTH_NOW"
-run_check --json
+run_check --auto-heal --json
 [ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "split fatal pattern completed on next run must fire P1"; }
 grep -Fq '"code": "returned error: 401"' "$tmp/stdout" || fail "split 401 missing"
 
@@ -901,23 +965,23 @@ grep -Fq '"code": "returned error: 401"' "$tmp/stdout" || fail "split 401 missin
 reset_fake
 rm -f "$tmp/state/state.json"
 {
-  for _ in $(seq 1 10); do echo "healthy poll ok line padding"; done
+  for _ in $(seq 1 10); do echo "poll succeeded line padding"; done
 } > "$FAKE_STATE/logs/rot.log"
 touch_epoch "$FAKE_STATE/logs/rot.log" "$SUPPORT_BOT_HEALTH_NOW"
 cat > "$tmp/config.json" <<EOF
 {"schema": 1, "logs": [{"name": "rot", "path": "$FAKE_STATE/logs/rot.log", "max_age_seconds": 900, "tail_lines": 50}]}
 EOF
-run_check --json
+run_check --auto-heal --json
 [ "$rc" = 0 ] || fail "rot setup failed"
 # 4a. Shorter truncation with fatal line at byte 0.
 printf 'returned error: 401\n' > "$FAKE_STATE/logs/rot.log"
 touch_epoch "$FAKE_STATE/logs/rot.log" "$SUPPORT_BOT_HEALTH_NOW"
-run_check --json
+run_check --auto-heal --json
 [ "$rc" = 1 ] || fail "truncated log with fatal line must fire P1"
 # Recover cleanly again.
-printf 'healthy poll ok\n' >> "$FAKE_STATE/logs/rot.log"
+printf 'poll succeeded\n' >> "$FAKE_STATE/logs/rot.log"
 touch_epoch "$FAKE_STATE/logs/rot.log" "$SUPPORT_BOT_HEALTH_NOW"
-run_check --json
+run_check --auto-heal --json
 [ "$rc" = 0 ] || fail "rot re-recover failed"
 # 4b. Rotate via rename + new file (new inode) larger than saved offset.
 rm -f "$FAKE_STATE/logs/rot.log"
@@ -926,19 +990,37 @@ rm -f "$FAKE_STATE/logs/rot.log"
   for _ in $(seq 1 5); do echo "filler line to exceed prior size"; done
 } > "$FAKE_STATE/logs/rot.log"
 touch_epoch "$FAKE_STATE/logs/rot.log" "$SUPPORT_BOT_HEALTH_NOW"
-run_check --json
+run_check --auto-heal --json
 [ "$rc" = 1 ] || fail "rotated log (new inode) with fatal line must fire P1"
+# Recover cleanly after 4b so cursor offset, anchor_pos, and anchor_sha are all non-zero before 4c.
+printf 'poll succeeded\n' >> "$FAKE_STATE/logs/rot.log"
+touch_epoch "$FAKE_STATE/logs/rot.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --auto-heal --json
+[ "$rc" = 0 ] || fail "rot 4b re-recover failed"
 # 4c. Truncate in place (same inode) and regrow past saved offset with different bytes (anchor_sha mismatch).
-python3 - "$FAKE_STATE/logs/rot.log" <<'PY'
-import sys
-p = sys.argv[1]
-with open(p, "r+") as f:
+python3 - "$FAKE_STATE/logs/rot.log" "$tmp/state/state.json" <<'PY'
+import hashlib, json, os, sys
+log_path, state_path = sys.argv[1], sys.argv[2]
+cur = next(iter(json.load(open(state_path))["log_cursors"].values()))
+old_ino = cur["ino"]
+old_off = cur["offset"]
+old_anchor_pos = cur["anchor_pos"]
+old_anchor_sha = cur["anchor_sha"]
+assert old_off > 0 and old_anchor_pos > 0 and old_anchor_sha, cur
+with open(log_path, "r+") as f:
     f.seek(0)
     f.truncate(0)
     f.write("returned error: 401\n" + "different filler line bytes!\n" * 20)
+st = os.stat(log_path)
+assert st.st_ino == old_ino, (st.st_ino, old_ino)
+assert st.st_size > old_off, (st.st_size, old_off)
+with open(log_path, "rb") as f:
+    f.seek(max(0, old_anchor_pos - 64))
+    new_sha = hashlib.sha256(f.read(old_anchor_pos - max(0, old_anchor_pos - 64))).hexdigest()[:16]
+assert new_sha != old_anchor_sha, (new_sha, old_anchor_sha)
 PY
 touch_epoch "$FAKE_STATE/logs/rot.log" "$SUPPORT_BOT_HEALTH_NOW"
-run_check --json
+run_check --auto-heal --json
 [ "$rc" = 1 ] || fail "truncate-in-place-and-regrow log with fatal line must fire P1"
 
 # 5. Bounded 256 KiB tail read on a >300 KiB log file with an old error buried early.
@@ -954,11 +1036,11 @@ touch_epoch "$FAKE_STATE/logs/big.log" "$SUPPORT_BOT_HEALTH_NOW"
 cat > "$tmp/config.json" <<EOF
 {"schema": 1, "logs": [{"name": "big", "path": "$FAKE_STATE/logs/big.log", "max_age_seconds": 900, "tail_lines": 50}]}
 EOF
-run_check --json
+run_check --auto-heal --json
 [ "$rc" = 0 ] || fail "bounded read on large clean-tail log should exit 0"
 printf 'returned error: 401\n' >> "$FAKE_STATE/logs/big.log"
 touch_epoch "$FAKE_STATE/logs/big.log" "$SUPPORT_BOT_HEALTH_NOW"
-run_check --json
+run_check --auto-heal --json
 [ "$rc" = 1 ] || fail "new fatal line appended to >300 KiB log must fire P1"
 
 # 6. Auto-detect periodic StartInterval / StartCalendarInterval plists (XML with -- comment, binary plist),
