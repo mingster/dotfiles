@@ -1542,6 +1542,204 @@ PY
 fi
 chmod 644 "$f/fw_unreadable/.orca/logs/fleet-watch.log"
 
+# --- Issue #3084: Medium-tier repo_hygiene (dirty/detached/behind/locks) and claude_auth unread accounts.
+real_git=$(command -v git)
+setup_real_repo() { # <host> <repo_subpath>
+  local h=$1 sub=$2
+  local rdir="$f/$h/$sub" origin="$f/$h/${sub}-origin.git"
+  rm -rf "$rdir" "$origin"
+  "$real_git" init --bare -b main "$origin" >/dev/null 2>&1
+  "$real_git" init -b main "$rdir" >/dev/null 2>&1
+  "$real_git" -C "$rdir" config user.email test@example.test
+  "$real_git" -C "$rdir" config user.name test
+  echo "v1" > "$rdir/file.txt"
+  "$real_git" -C "$rdir" add file.txt >/dev/null 2>&1
+  "$real_git" -C "$rdir" commit -m init >/dev/null 2>&1
+  "$real_git" -C "$rdir" remote add origin "$origin" >/dev/null 2>&1
+  "$real_git" -C "$rdir" push -u origin main >/dev/null 2>&1
+  # Wrapper around real git to prove --no-optional-locks is passed and no destructive command ever runs.
+  cat > "$f/$h/bin/git" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$f/$h/git.argv.log"
+exec "$real_git" "\$@"
+EOF
+  chmod +x "$f/$h/bin/git"
+}
+
+rh_now=1766800000
+rh_old=$((rh_now - 2700))   # 45m old (>30m)
+rh_fresh=$((rh_now - 300))  # 5m old (<=30m)
+rh_touch() { python3 -c 'import os,sys; os.utime(sys.argv[1], (float(sys.argv[2]), float(sys.argv[2])))' "$1" "$2"; }
+
+for rhh in rh_clean rh_dirty rh_detach rh_behind rh_idxlk rh_freshlk rh_corrupt rh_sidecar rh_held rh_livepid rh_deadpid rh_statelk rh_dirlk rh_nogit; do
+  healthy "$rhh"
+  mkdir -p "$f/$rhh/.local/state/agent-team" "$f/$rhh/.claude/state"
+done
+
+setup_real_repo rh_clean repo
+setup_real_repo rh_dirty repo
+echo "uncommitted" >> "$f/rh_dirty/repo/file.txt"
+
+setup_real_repo rh_detach repo
+"$real_git" -C "$f/rh_detach/repo" checkout --detach HEAD >/dev/null 2>&1
+
+setup_real_repo rh_behind repo
+# Advance origin/main by 2 commits from a scratch clone, then fetch without fast-forwarding checkout.
+rh_scratch="$tmp/rh_behind_scratch"
+"$real_git" clone "$f/rh_behind/repo-origin.git" "$rh_scratch" >/dev/null 2>&1
+"$real_git" -C "$rh_scratch" config user.email test@example.test
+"$real_git" -C "$rh_scratch" config user.name test
+echo "v2" >> "$rh_scratch/file.txt" && "$real_git" -C "$rh_scratch" commit -am c2 >/dev/null 2>&1
+echo "v3" >> "$rh_scratch/file.txt" && "$real_git" -C "$rh_scratch" commit -am c3 >/dev/null 2>&1
+"$real_git" -C "$rh_scratch" push origin main >/dev/null 2>&1
+"$real_git" -C "$f/rh_behind/repo" fetch origin >/dev/null 2>&1
+
+setup_real_repo rh_idxlk repo
+: > "$f/rh_idxlk/repo/.git/index.lock"
+rh_touch "$f/rh_idxlk/repo/.git/index.lock" "$rh_old"
+
+setup_real_repo rh_freshlk repo
+: > "$f/rh_freshlk/repo/.git/index.lock"
+rh_touch "$f/rh_freshlk/repo/.git/index.lock" "$rh_fresh"
+: > "$f/rh_freshlk/.local/state/agent-team/fresh-job.lock"
+rh_touch "$f/rh_freshlk/.local/state/agent-team/fresh-job.lock" "$rh_fresh"
+
+setup_real_repo rh_corrupt repo
+printf 'corrupt-head-not-a-ref\n' > "$f/rh_corrupt/repo/.git/HEAD"
+
+# Permanent *.json.lock sidecar (unheld, old mtime) -> must NOT flag.
+setup_real_repo rh_sidecar repo
+: > "$f/rh_sidecar/.claude/state/fleet-watch.state.json.lock"
+rh_touch "$f/rh_sidecar/.claude/state/fleet-watch.state.json.lock" "$((rh_now - 86400 * 3))"
+: > "$f/rh_sidecar/.local/state/agent-team/fleet-health-state.json.lock"
+rh_touch "$f/rh_sidecar/.local/state/agent-team/fleet-health-state.json.lock" "$((rh_now - 86400 * 3))"
+
+# Actively-held permanent *.json.lock sidecar AND actively flock-held non-sidecar lock (old mtime) -> must NOT flap P2!
+setup_real_repo rh_held repo
+: > "$f/rh_held/.claude/state/fleet-watch.state.json.lock"
+rh_touch "$f/rh_held/.claude/state/fleet-watch.state.json.lock" "$((rh_now - 86400 * 2))"
+: > "$f/rh_held/.local/state/agent-team/active-flock.lock"
+rh_touch "$f/rh_held/.local/state/agent-team/active-flock.lock" "$((rh_now - 7200))"
+python3 - "$f/rh_held/.claude/state/fleet-watch.state.json.lock" "$f/rh_held/.local/state/agent-team/active-flock.lock" "$tmp/rh_held.ready" <<'PY' &
+import fcntl, os, sys, time
+fds = []
+for p in sys.argv[1:3]:
+    fd = os.open(p, os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    fds.append(fd)
+open(sys.argv[3], "w").write("ready")
+time.sleep(30)
+PY
+rh_holder_pid=$!
+for _ in $(seq 1 50); do [ -f "$tmp/rh_held.ready" ] && break; sleep 0.05; done
+
+# Live PID lock (even >30m old, e.g. long wrap-up.sh round) -> must NOT flag.
+setup_real_repo rh_livepid repo
+printf '%s\n' "$$" > "$f/rh_livepid/.local/state/agent-team/wrap-up-daily.lock"
+rh_touch "$f/rh_livepid/.local/state/agent-team/wrap-up-daily.lock" "$((rh_now - 7200))"
+
+# Dead PID lock -> MUST flag P2.
+setup_real_repo rh_deadpid repo
+printf '999999\n' > "$f/rh_deadpid/.local/state/agent-team/wrap-up-daily.lock"
+rh_touch "$f/rh_deadpid/.local/state/agent-team/wrap-up-daily.lock" "$rh_fresh"
+
+# Stale non-sidecar lock file (>30m old) -> MUST flag P2.
+setup_real_repo rh_statelk repo
+: > "$f/rh_statelk/.local/state/agent-team/stale-job.lock"
+rh_touch "$f/rh_statelk/.local/state/agent-team/stale-job.lock" "$rh_old"
+
+# Stale lock dir (>30m old) -> MUST flag P2.
+setup_real_repo rh_dirlk repo
+mkdir -p "$f/rh_dirlk/.local/state/agent-team/old-dir.lock"
+rh_touch "$f/rh_dirlk/.local/state/agent-team/old-dir.lock" "$rh_old"
+
+# Missing git binary with 2 repos configured -> ONE git missing alert (not two).
+setup_real_repo rh_nogit repo
+setup_real_repo rh_nogit repo2
+rm -f "$f/rh_nogit/bin/git"
+
+echo '{"hosts":["rh_clean"],"repos":["~/repo","~/repo2"]}' > "$tmp/rh-config.json"
+FLEET_HEALTH_CONFIG="$tmp/rh-config.json" \
+  FLEET_HEALTH_HOSTS="rh_clean rh_dirty rh_detach rh_behind rh_idxlk rh_freshlk rh_corrupt rh_sidecar rh_held rh_livepid rh_deadpid rh_statelk rh_dirlk" \
+  FLEET_HEALTH_NOW="$rh_now" \
+  run --tier medium --state "$tmp/rh3084-state.json"
+kill "$rh_holder_pid" 2>/dev/null || true
+wait "$rh_holder_pid" 2>/dev/null || true
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3084 repo_hygiene P2-only medium tier must exit 0 (got $rc)"; }
+python3 - "$tmp/out/fleet-health-medium.json" <<'PY' || fail "3084 repo_hygiene assertions failed"
+import json, sys
+r = json.load(open(sys.argv[1]))
+by = {h["host"]: {c["name"]: c for c in h["checks"]} for h in r["hosts"]}
+for h in ("rh_clean", "rh_freshlk", "rh_sidecar", "rh_held", "rh_livepid"):
+    assert by[h]["repo_hygiene"]["level"] == "ok", (h, by[h]["repo_hygiene"])
+assert by["rh_dirty"]["repo_hygiene"]["level"] == "P2" and "dirty" in by["rh_dirty"]["repo_hygiene"]["detail"], by["rh_dirty"]["repo_hygiene"]
+assert by["rh_detach"]["repo_hygiene"]["level"] == "P2" and "detached HEAD" in by["rh_detach"]["repo_hygiene"]["detail"], by["rh_detach"]["repo_hygiene"]
+assert by["rh_behind"]["repo_hygiene"]["level"] == "P2" and "behind origin/main by 2" in by["rh_behind"]["repo_hygiene"]["detail"], by["rh_behind"]["repo_hygiene"]
+assert by["rh_idxlk"]["repo_hygiene"]["level"] == "P2" and "stale .git/index.lock" in by["rh_idxlk"]["repo_hygiene"]["detail"], by["rh_idxlk"]["repo_hygiene"]
+assert by["rh_corrupt"]["repo_hygiene"]["level"] == "P2" and "git repo unreadable" in by["rh_corrupt"]["repo_hygiene"]["detail"], by["rh_corrupt"]["repo_hygiene"]
+assert by["rh_deadpid"]["repo_hygiene"]["level"] == "P2" and "dead pid 999999" in by["rh_deadpid"]["repo_hygiene"]["detail"], by["rh_deadpid"]["repo_hygiene"]
+assert by["rh_statelk"]["repo_hygiene"]["level"] == "P2" and "stale-job.lock: stale lock" in by["rh_statelk"]["repo_hygiene"]["detail"], by["rh_statelk"]["repo_hygiene"]
+assert by["rh_dirlk"]["repo_hygiene"]["level"] == "P2" and "old-dir.lock: stale lock dir" in by["rh_dirlk"]["repo_hygiene"]["detail"], by["rh_dirlk"]["repo_hygiene"]
+PY
+# Prove git --no-optional-locks was used on every repo call, no destructive git ran, and dirty file is untouched.
+grep -q -- '--no-optional-locks' "$f/rh_dirty/git.argv.log" || fail "3084: git --no-optional-locks not passed"
+if grep -Eq '\b(reset|clean|stash)\b' "$f/rh_dirty/git.argv.log"; then fail "3084: destructive git command ran"; fi
+grep -Fq 'uncommitted' "$f/rh_dirty/repo/file.txt" || fail "3084: dirty checkout was mutated"
+
+# Missing git binary emits one finding even with 2 repos configured.
+nogit_bin="$tmp/nogit-bin"
+mkdir -p "$nogit_bin"
+real_py=$(python3 -c 'import sys; print(sys.executable)')
+printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$real_py" > "$nogit_bin/python3"
+chmod +x "$nogit_bin/python3"
+for cmd in bash perl awk sed grep uname ps getconf vm_stat df uptime hostname tr id cat sort; do
+  p=$(command -v "$cmd" 2>/dev/null || true)
+  [ -n "$p" ] && ln -sf "$p" "$nogit_bin/$cmd"
+done
+for cmd in node bun orca agy; do ln -sf "$tmp/bin/$cmd" "$nogit_bin/$cmd"; done
+cat > "$tmp/ssh-nogit" <<EOF
+#!/usr/bin/env bash
+remote=\${*: -1}
+set -- "\${@:1:\$#-1}"
+export HOME="$FAKE_HOSTS/\${*: -1}"
+FLEET_HEALTH_PATH="$nogit_bin" bash -c "\$remote"
+EOF
+chmod +x "$tmp/ssh-nogit"
+FLEET_HEALTH_SSH="$tmp/ssh-nogit" FLEET_HEALTH_CONFIG="$tmp/rh-config.json" \
+  FLEET_HEALTH_HOSTS=rh_nogit FLEET_HEALTH_NOW="$rh_now" \
+  run --tier medium --state "$tmp/rh3084-nogit-state.json"
+python3 - "$tmp/out/fleet-health-medium.json" <<'PY' || fail "3084 missing git binary check failed"
+import json, sys
+r = json.load(open(sys.argv[1]))
+chk = {c["name"]: c for c in r["hosts"][0]["checks"]}["repo_hygiene"]
+assert chk["level"] == "P2", chk
+assert chk["detail"].count("git is not installed") == 1, chk
+PY
+
+# --- Issue #3084: claude_auth flags unread secondary managed Claude accounts as P2 without leaking emails/IDs.
+for ch in cunread cunread_empty cunread_kc; do healthy "$ch"; done
+printf '{"provider":"claude","verdict":"allowed","weekly_used":35.0,"ceiling":99.0,"headroom":64.0,"accounts":2,"unread":["secacct1234567890","%s"],"source":"ssh:cunread (keychain)","carried":false}\n' "$email" > "$f/cunread/usage-gate.json"
+printf '{"provider":"claude","verdict":"allowed","weekly_used":35.0,"ceiling":99.0,"headroom":64.0,"accounts":2,"unread":[],"source":"ssh:cunread_empty (keychain)","carried":false}\n' > "$f/cunread_empty/usage-gate.json"
+printf '{"loggedIn":false,"authMethod":"claude.ai"}\n' > "$f/cunread_kc/claude.out"
+echo 1 > "$f/cunread_kc/claude.rc"
+printf '{"provider":"claude","verdict":"allowed","weekly_used":35.0,"ceiling":99.0,"headroom":64.0,"accounts":2,"unread":["acct987654321"],"source":"ssh:cunread_kc (keychain)","carried":false}\n' > "$f/cunread_kc/usage-gate.json"
+FLEET_HEALTH_HOSTS="cunread cunread_empty cunread_kc" run
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3084 unread claude accounts P2-only run exits $rc"; }
+python3 - "$tmp/out/fleet-health-daily.json" <<'PY' || fail "3084 unread claude accounts assertions failed"
+import json, sys
+r = json.load(open(sys.argv[1]))
+by = {h["host"]: h for h in r["hosts"]}
+c1 = {c["name"]: c for c in by["cunread"]["checks"]}["claude_auth"]
+assert c1["level"] == "P2", c1
+assert "2 unread secondary accounts" in c1["detail"], c1
+assert by["cunread"]["facts"]["claude_auth"]["unread_accounts"] == ["secacct1", "[redacted]"], by["cunread"]["facts"]["claude_auth"]
+c2 = {c["name"]: c for c in by["cunread_empty"]["checks"]}["claude_auth"]
+assert c2["level"] == "ok", c2
+c3 = {c["name"]: c for c in by["cunread_kc"]["checks"]}["claude_auth"]
+assert c3["level"] == "P2" and "1 unread secondary account (acct9876)" in c3["detail"], c3
+PY
+no_leak 3084-unread-claude
+
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>
   [ "$rc" = 2 ] || fail "$1 exits $rc, expected 2"
