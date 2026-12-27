@@ -1122,4 +1122,131 @@ assert lines[1].endswith("remote-box bash -s -- --json"), lines[1]
 assert "remote-box bash -s -- --ack-log bot\\ log" in lines[2], lines[2]
 PY
 
+# --- Issue #3114: expand leading tilde (~) in worktree paths before calling orca terminal create.
+expected_home="${HOME%/}"
+
+# 1. path:~/example expands ~ and preserves path: prefix (both terminal_missing and no_sender_terminal paths).
+reset_fake
+rm -f "$tmp/state/state.json"
+printf '100 0 com.example.project-a.relay\n' > "$FAKE_STATE/launchctl.list"
+printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.project-a.relay"
+printf 'fatal: no_sender_terminal\n' > "$FAKE_STATE/logs/tilde.log"
+touch_epoch "$FAKE_STATE/logs/tilde.log" "$SUPPORT_BOT_HEALTH_NOW"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "launchagents": [
+    {"label": "com.example.project-a.relay", "require_running": true}
+  ],
+  "logs": [
+    {"name": "tilde-relay", "path": "$FAKE_STATE/logs/tilde.log", "max_age_seconds": 900, "tail_lines": 50, "sender_terminal": "tilde-sender", "launchagent": "com.example.project-a.relay"}
+  ],
+  "terminals": [
+    {"name": "tilde-sender", "worktree": "path:~/example", "launchagent": "com.example.project-a.relay"}
+  ]
+}
+EOF
+run_check --auto-heal --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3114-path-tilde: auto-heal exits $rc"; }
+grep -Fq -- "--worktree path:${expected_home}/example" "$FAKE_STATE/orca.log" || { cat "$FAKE_STATE/orca.log" >&2; fail "3114-path-tilde: expected expanded path:${expected_home}/example"; }
+if grep -Fq '~' "$FAKE_STATE/orca.log"; then cat "$FAKE_STATE/orca.log" >&2; fail "3114-path-tilde: literal ~ passed to orca"; fi
+
+# 2. Bare ~/example expands leading ~ without adding a bogus prefix.
+reset_fake
+rm -f "$tmp/state/state.json"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "terminals": [
+    {"name": "bare-tilde-sender", "worktree": "~/example"}
+  ]
+}
+EOF
+run_check --auto-heal --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3114-bare-tilde: auto-heal exits $rc"; }
+grep -Fq -- "--worktree ${expected_home}/example" "$FAKE_STATE/orca.log" || { cat "$FAKE_STATE/orca.log" >&2; fail "3114-bare-tilde: expected expanded ${expected_home}/example"; }
+if grep -Fq -- "--worktree path:" "$FAKE_STATE/orca.log"; then cat "$FAKE_STATE/orca.log" >&2; fail "3114-bare-tilde: unexpected path: prefix"; fi
+if grep -Fq '~' "$FAKE_STATE/orca.log"; then cat "$FAKE_STATE/orca.log" >&2; fail "3114-bare-tilde: literal ~ passed to orca"; fi
+
+# 3. Absolute path:/Users/example/repo and repo/worktree selectors are preserved unchanged.
+reset_fake
+rm -f "$tmp/state/state.json"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "terminals": [
+    {"name": "abs-sender", "worktree": "path:/Users/example/repo"},
+    {"name": "sel-sender", "worktree": "branch:main"}
+  ]
+}
+EOF
+run_check --auto-heal --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3114-non-tilde: auto-heal exits $rc"; }
+grep -Fq -- "--title abs-sender --json --worktree path:/Users/example/repo" "$FAKE_STATE/orca.log" || { cat "$FAKE_STATE/orca.log" >&2; fail "3114-non-tilde: absolute path altered"; }
+grep -Fq -- "--title sel-sender --json --worktree branch:main" "$FAKE_STATE/orca.log" || { cat "$FAKE_STATE/orca.log" >&2; fail "3114-non-tilde: repo selector altered"; }
+
+# 4. Empty worktree string: falls back to path:{cwd} (expanding ~ in cwd), or omits --worktree when cwd is empty.
+reset_fake
+rm -f "$tmp/state/state.json"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "terminals": [
+    {"name": "empty-with-cwd", "worktree": "", "cwd": "~/fallback-dir"},
+    {"name": "empty-no-cwd", "worktree": ""}
+  ]
+}
+EOF
+run_check --auto-heal --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3114-empty: auto-heal exits $rc"; }
+grep -Fq -- "--title empty-with-cwd --json --worktree path:${expected_home}/fallback-dir" "$FAKE_STATE/orca.log" || { cat "$FAKE_STATE/orca.log" >&2; fail "3114-empty: empty worktree did not fall back to expanded path:{cwd}"; }
+grep -Fxq -- "terminal create --keep-open --title empty-no-cwd --json" "$FAKE_STATE/orca.log" || { cat "$FAKE_STATE/orca.log" >&2; fail "3114-empty: empty worktree without cwd should omit --worktree"; }
+if grep -Fq '~' "$FAKE_STATE/orca.log"; then cat "$FAKE_STATE/orca.log" >&2; fail "3114-empty: literal ~ passed to orca"; fi
+
+# 5. Malformed path: entries: fall back to path:{cwd} when cwd is set, or fail cleanly without calling orca.
+reset_fake
+rm -f "$tmp/state/state.json"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "terminals": [
+    {"name": "malformed-with-cwd", "worktree": "path:", "cwd": "~/fallback-dir"},
+    {"name": "malformed-space-tilde-with-cwd", "worktree": "path: ~/example", "cwd": "/tmp/fallback-abs"}
+  ]
+}
+EOF
+run_check --auto-heal --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3114-malformed-cwd: auto-heal exits $rc"; }
+grep -Fq -- "--title malformed-with-cwd --json --worktree path:${expected_home}/fallback-dir" "$FAKE_STATE/orca.log" || { cat "$FAKE_STATE/orca.log" >&2; fail "3114-malformed-cwd: path: did not fall back to path:{cwd}"; }
+grep -Fq -- "--title malformed-space-tilde-with-cwd --json --worktree path:/tmp/fallback-abs" "$FAKE_STATE/orca.log" || { cat "$FAKE_STATE/orca.log" >&2; fail "3114-malformed-cwd: path: ~/... did not fall back to path:{cwd}"; }
+if grep -Fq '~' "$FAKE_STATE/orca.log"; then cat "$FAKE_STATE/orca.log" >&2; fail "3114-malformed-cwd: literal ~ passed to orca"; fi
+
+reset_fake
+rm -f "$tmp/state/state.json"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "terminals": [
+    {"name": "malformed-no-cwd", "worktree": "path:"},
+    {"name": "malformed-spaces-no-cwd", "worktree": "path:   "},
+    {"name": "bad-tilde-user", "worktree": "path:~no_such_user_3114_xyz/example"},
+    {"name": "bad-bare-tilde-user", "worktree": "~no_such_user_3114_xyz/example"},
+    {"name": "bad-cwd-tilde-user", "worktree": "", "cwd": "~no_such_user_3114_xyz/example"}
+  ]
+}
+EOF
+run_check --auto-heal --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "3114-malformed-nocwd: expected exit 1 (got $rc)"; }
+[ "$(grep -c '^terminal create ' "$FAKE_STATE/orca.log" || true)" = 0 ] || { cat "$FAKE_STATE/orca.log" >&2; fail "3114-malformed-nocwd: orca terminal create must not be called for malformed/unexpanded worktree"; }
+if grep -Fq '~' "$FAKE_STATE/orca.log"; then cat "$FAKE_STATE/orca.log" >&2; fail "3114-malformed-nocwd: literal ~ passed to orca"; fi
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+by = {h["target"]: h for h in d["heals"]}
+for name in ("malformed-no-cwd", "malformed-spaces-no-cwd", "bad-tilde-user", "bad-bare-tilde-user", "bad-cwd-tilde-user"):
+    assert name in by and by[name]["status"] == "failed", (name, by.get(name))
+    assert by[name]["detail"], by[name]
+' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "3114-malformed-nocwd: expected failed heal with clear detail"; }
+no_leak 3114-tilde-worktree
+
 echo "PASS: support-bot-health"
