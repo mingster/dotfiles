@@ -33,7 +33,7 @@
 #                            the copy of the usage reading stay inside the 600 seconds Orca gives the automation
 # Test seams: FLEET_HEALTH_SSH (ssh), FLEET_HEALTH_AGENTS_CMD (check-fleet-agents.py), FLEET_HEALTH_LOCAL_HOST (this
 # host's name), FLEET_HEALTH_PATH (PATH of the probe), FLEET_HEALTH_USAGE_GATE (usage-gate.py),
-# FLEET_HEALTH_LAUNCHCTL (launchctl).
+# FLEET_HEALTH_AGY_SIGNIN (agy-signin.py), FLEET_HEALTH_LAUNCHCTL (launchctl).
 #
 # The same file is the probe: it is sent over ssh on stdin and run as `bash -s -- --probe <db targets> <repo>...`.
 # The probe prints "<key> <value>" lines and never prints what a login command said, so no token leaves a host.
@@ -52,6 +52,215 @@ probe_login() { # <name> <command>...: prints "login_<name> in|out|timeout|missi
     case "$rc" in 0) state="in" ;; 142) state="timeout" ;; esac
   fi
   echo "login_$name $state"
+}
+
+# Runs `claude auth status` once; emits login_claude (for existing check_claude) and sanitized claude_auth_* fields.
+# Raw stdout/stderr never leave this function, so no token, cookie, email, or org identifier is printed.
+probe_claude_auth() {
+  local out errfile rc=0 state=out
+  if ! command -v claude >/dev/null 2>&1; then
+    printf '%s\n' "login_claude missing" "claude_auth_state missing"
+    return 0
+  fi
+  errfile=$(mktemp 2>/dev/null || printf '/dev/null')
+  out=$(bounded 25 claude auth status 2>"$errfile") || rc=$?
+  case "$rc" in 0) state="in" ;; 142) state="timeout" ;; esac
+  echo "login_claude $state"
+  if [ "$rc" = 142 ]; then
+    [ "$errfile" = /dev/null ] || rm -f "$errfile"
+    echo "claude_auth_state timeout"
+    return 0
+  fi
+  CLAUDE_AUTH_OUT="$out" CLAUDE_AUTH_RC="$rc" CLAUDE_AUTH_ERRFILE="$errfile" python3 -c '
+import json, os, re
+
+out = os.environ.get("CLAUDE_AUTH_OUT", "")
+rc = os.environ.get("CLAUDE_AUTH_RC", "1")
+errfile = os.environ.get("CLAUDE_AUTH_ERRFILE", "/dev/null")
+err = ""
+if errfile and errfile != "/dev/null":
+    try:
+        with open(errfile, errors="replace") as f:
+            err = f.read(4096)
+    except OSError:
+        pass
+
+KEYCHAIN_RE = re.compile(r"keychain|user interaction is not allowed|seckeychain", re.I)
+METHOD_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
+
+print(f"claude_auth_rc {rc}")
+stripped = out.strip()
+if not stripped:
+    if rc == "0":
+        print("claude_auth_state invalid_json")
+    elif KEYCHAIN_RE.search(err):
+        print("claude_auth_state keychain_locked")
+    else:
+        print("claude_auth_state error")
+    raise SystemExit(0)
+
+try:
+    doc = json.loads(stripped)
+except ValueError:
+    if rc != "0" and (KEYCHAIN_RE.search(stripped) or KEYCHAIN_RE.search(err)):
+        print("claude_auth_state keychain_locked")
+    else:
+        print("claude_auth_state invalid_json")
+    raise SystemExit(0)
+
+if not isinstance(doc, dict) or not isinstance(doc.get("loggedIn"), bool):
+    print("claude_auth_state invalid_json")
+    raise SystemExit(0)
+
+logged_in = doc["loggedIn"]
+method = doc.get("authMethod")
+expires = doc.get("loginExpiresAt")
+if logged_in and rc == "0":
+    print("claude_auth_state in")
+elif not logged_in:
+    if rc != "0" and KEYCHAIN_RE.search(err):
+        print("claude_auth_state keychain_locked")
+    else:
+        print("claude_auth_state out")
+else:
+    print("claude_auth_state error")
+
+if isinstance(method, str) and METHOD_RE.fullmatch(method.strip()):
+    print(f"claude_auth_method {method.strip()}")
+if isinstance(expires, str) and ISO_RE.fullmatch(expires.strip()):
+    print(f"claude_auth_expires {expires.strip()}")
+' 2>/dev/null || printf '%s\n' "claude_auth_rc $rc" "claude_auth_state error"
+  [ "$errfile" = /dev/null ] || rm -f "$errfile"
+}
+
+# Runs `agy login --status` and `agy usage`; emits sanitized agy_login_* and agy_pool lines.
+# Raw stdout/stderr never leave this function, so no token, cookie, or email address is printed.
+probe_agy_auth() {
+  local login_out usage_out errfile login_rc=0 usage_rc=0
+  if ! command -v agy >/dev/null 2>&1; then
+    printf '%s\n' "agy_login_state missing" "agy_usage_state missing"
+    return 0
+  fi
+  errfile=$(mktemp 2>/dev/null || printf '/dev/null')
+  login_out=$(bounded 25 agy login --status 2>"$errfile") || login_rc=$?
+  if [ "$login_rc" = 142 ]; then
+    echo "agy_login_state timeout"
+  else
+    AGY_LOGIN_OUT="$login_out" AGY_LOGIN_RC="$login_rc" AGY_ERRFILE="$errfile" python3 -c '
+import os, re
+
+out = os.environ.get("AGY_LOGIN_OUT", "")
+rc = os.environ.get("AGY_LOGIN_RC", "1")
+errfile = os.environ.get("AGY_ERRFILE", "/dev/null")
+err = ""
+if errfile and errfile != "/dev/null":
+    try:
+        with open(errfile, errors="replace") as f:
+            err = f.read(4096)
+    except OSError:
+        pass
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+combined = ANSI_RE.sub("", (out + "\n" + err)).replace("\r", "\n")
+text = " ".join(combined.split())
+low = text.lower()
+SIGNED_OUT_RE = re.compile(
+    r"not signed in|signed out|please sign in|select login method"
+    r"|authentication (?:failed|required|error)|login required|no active session"
+    r"|keychain|user interaction is not allowed|seckeychain", re.I)
+METHOD_RE = re.compile(r"\(([A-Za-z0-9 ._/-]{1,40})\)\.?\s*$")
+
+print(f"agy_login_rc {rc}")
+if rc == "0" and re.match(r"^signed in\b", ANSI_RE.sub("", out).strip(), re.I):
+    print("agy_login_state in")
+    m = METHOD_RE.search(ANSI_RE.sub("", out).strip())
+    if m:
+        print(f"agy_login_method {m.group(1).strip()}")
+elif SIGNED_OUT_RE.search(low):
+    print("agy_login_state out")
+    hint = "keychain" if re.search(r"keychain|user interaction is not allowed|seckeychain", low) else "not_signed_in"
+    print(f"agy_login_hint {hint}")
+elif rc != "0":
+    print("agy_login_state error")
+else:
+    print("agy_login_state unknown")
+' 2>/dev/null || printf '%s\n' "agy_login_rc $login_rc" "agy_login_state error"
+  fi
+  usage_out=$(bounded 25 agy usage 2>"$errfile") || usage_rc=$?
+  if [ "$usage_rc" = 142 ]; then
+    echo "agy_usage_state timeout"
+  else
+    AGY_USAGE_OUT="$usage_out" AGY_USAGE_RC="$usage_rc" AGY_ERRFILE="$errfile" python3 -c '
+import os, re
+
+out = os.environ.get("AGY_USAGE_OUT", "")
+rc = os.environ.get("AGY_USAGE_RC", "1")
+errfile = os.environ.get("AGY_ERRFILE", "/dev/null")
+err = ""
+if errfile and errfile != "/dev/null":
+    try:
+        with open(errfile, errors="replace") as f:
+            err = f.read(4096)
+    except OSError:
+        pass
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+ROW_TAB_RE = re.compile(r"^([^\t]+?)\t+([^\t]+?)\t+(\d+(?:\.\d+)?)%(?:\t+(.+))?$")
+ROW_SPC_RE = re.compile(r"^(.+?)\s{2,}(.+?)\s{2,}(\d+(?:\.\d+)?)%(?:\s{2,}(.+))?$")
+SIGNED_OUT_RE = re.compile(
+    r"not signed in|signed out|please sign in|select login method"
+    r"|authentication (?:failed|required|error)|login required|no active session"
+    r"|keychain|user interaction is not allowed|seckeychain", re.I)
+RESET_RE = re.compile(r"^[A-Za-z0-9:T+\-\s]{1,32}$")
+
+def slug_pool(name):
+    s = re.sub(r"\bmodels\b", "", name.lower()).strip()
+    s = re.sub(r"\band\b", " ", s)
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+    return s[:24] or "pool"
+
+def slug_win(name):
+    low = name.lower()
+    if "five hour" in low or "5 hour" in low or "5h" in low:
+        return "5h"
+    if "week" in low:
+        return "wk"
+    s = re.sub(r"\blimit\b|\bremaining\b", "", low).strip()
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+    return s[:16] or "quota"
+
+pools = []
+for raw_line in out.splitlines():
+    seg = ANSI_RE.sub("", raw_line.split("\r")[-1]).strip()
+    if not seg or seg.lower() == "quota:":
+        continue
+    m = ROW_TAB_RE.match(seg) or ROW_SPC_RE.match(seg)
+    if not m:
+        continue
+    pool, win, pct, reset = m.group(1).strip(), m.group(2).strip(), m.group(3), (m.group(4) or "").strip()
+    if reset and not RESET_RE.fullmatch(reset):
+        reset = ""
+    pools.append((slug_pool(pool), slug_win(win), pct, reset))
+
+print(f"agy_usage_rc {rc}")
+if pools:
+    print("agy_usage_state ok")
+    for p, w, pct, reset in pools:
+        print(f"agy_pool {p}|{w}|{pct}|{reset}")
+else:
+    low = ANSI_RE.sub("", out + "\n" + err).lower()
+    if SIGNED_OUT_RE.search(low):
+        hint = "keychain" if re.search(r"keychain|user interaction is not allowed|seckeychain", low) else "not_signed_in"
+        print("agy_usage_state out")
+        print(f"agy_usage_hint {hint}")
+    elif rc != "0":
+        print("agy_usage_state error")
+    else:
+        print("agy_usage_state empty")
+' 2>/dev/null || printf '%s\n' "agy_usage_rc $usage_rc" "agy_usage_state error"
+  fi
+  [ "$errfile" = /dev/null ] || rm -f "$errfile"
 }
 
 probe_resources() {
@@ -333,7 +542,7 @@ probe_main() { # <db targets> <repo>...
   # All parts run at once. Each prints in one write when it ends, so a slow part never costs the host the others.
   for part in "probe_resources $os" probe_wrap_up probe_browsers probe_runners probe_versions probe_node_pin \
     "probe_launchagents $os" \
-    "probe_login claude claude auth status" "probe_login gh gh auth status" "probe_login codex codex login status"; do
+    probe_claude_auth probe_agy_auth "probe_login gh gh auth status" "probe_login codex codex login status"; do
     # shellcheck disable=SC2086 # the parts above are fixed words
     { work=$($part 2>/dev/null); [ -z "$work" ] || printf '%s\n' "$work"; } &
   done
@@ -381,6 +590,7 @@ AUTO_HEAL = sys.argv[4] == "1"
 ENV = os.environ
 DISK_P0_GB, DISK_P1_GB, WRAP_UP_MAX_HOURS = 50, 100, 16
 CLAUDE_CEILING, PUBLISH_TIMEOUT = 99, 35
+CLAUDE_AUTH_EXPIRY_WARN_DAYS, LOW_HEADROOM_PCT = 7, 10
 LOAD_PER_CORE, RAM_MIN_GB = 2, 1
 HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]*")
 RUNNER_RE = re.compile(r"actions-runner[A-Za-z0-9._-]*")
@@ -484,6 +694,11 @@ def probe(host):
     return got, f"ssh connected but the probe did not run (exit {rc})"
 
 
+def run_helper(cmd_path, args, timeout):
+    cmd = [sys.executable, cmd_path, *args] if cmd_path.endswith(".py") else [cmd_path, *args]
+    return run(cmd, timeout)
+
+
 def read_agents(host):
     """The claude and agy result of check-fleet-agents.py for one host, or None."""
     cmd = ENV.get("FLEET_HEALTH_AGENTS_CMD") or os.path.join(HERE, "check-fleet-agents.py")
@@ -495,6 +710,50 @@ def read_agents(host):
         return row if isinstance(row["alerts"], list) else None
     except (ValueError, KeyError, IndexError, TypeError):
         return None
+
+
+def read_usage_gate(host):
+    """Sanitized Claude row from `usage-gate.py show --json`, or None."""
+    gate = ENV.get("FLEET_HEALTH_USAGE_GATE") or os.path.join(HERE, "usage-gate.py")
+    out, rc = run_helper(gate, ["show", "--host", host, "--json"], min(TIMEOUT, 30))
+    if rc != 0 or not out.strip():
+        return None
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return None
+    row = None
+    if isinstance(data, list):
+        row = next((r for r in data if isinstance(r, dict) and r.get("provider") == "claude"), None)
+    elif isinstance(data, dict) and (data.get("provider") == "claude" or "verdict" in data):
+        row = data
+    if not isinstance(row, dict):
+        return None
+    verdict = row.get("verdict")
+    if verdict not in ("allowed", "blocked", "unknown"):
+        return None
+    num = lambda k: float(row[k]) if isinstance(row.get(k), (int, float)) and not isinstance(row.get(k), bool) else None
+    reason = str(row.get("reason") or "")
+    paused = bool(row.get("paused")) or (verdict == "blocked" and "paused" in reason.lower())
+    return {
+        "verdict": verdict,
+        "headroom": num("headroom"),
+        "weekly_used": num("weekly_used"),
+        "ceiling": num("ceiling"),
+        "paused": paused,
+        "reason": clean(reason)[:80] if reason else "",
+    }
+
+
+def read_agy_unavailable(host):
+    """True if agy-signin.py marks host unavailable, False if not, None on error."""
+    cmd = ENV.get("FLEET_HEALTH_AGY_SIGNIN") or os.path.join(HERE, "agy-signin.py")
+    _, rc = run_helper(cmd, ["unavailable", host], 15)
+    if rc == 0:
+        return True
+    if rc == 1:
+        return False
+    return None
 
 
 def number(got, key):
@@ -623,6 +882,102 @@ def check_claude(got, host, agents):
     return level, f"{detail}, usage gate {verdict}"
 
 
+def check_claude_auth(got, host, usage_row, facts):
+    """Detailed Claude CLI auth and usage-gate status without exposing tokens, cookies, emails, or org IDs."""
+    state = got.get("claude_auth_state", [""])[0]
+    method = got.get("claude_auth_method", [None])[0]
+    expires = got.get("claude_auth_expires", [None])[0]
+    rc = got.get("claude_auth_rc", ["?"])[0]
+    remote_mac = got.get("os") == ["Darwin"] and not is_local(host)
+
+    info = {
+        "state": state or "unknown",
+        "logged_in": state == "in",
+        "auth_method": method,
+        "login_expires_at": expires,
+        "expires_in_days": None,
+        "usage_verdict": usage_row["verdict"] if usage_row else None,
+        "headroom": usage_row["headroom"] if usage_row else None,
+        "weekly_used": usage_row["weekly_used"] if usage_row else None,
+        "paused": usage_row["paused"] if usage_row else False,
+    }
+    facts["claude_auth"] = info
+
+    def usage_note():
+        if usage_row is None:
+            return "warn", "usage gate unreadable"
+        verdict = usage_row["verdict"]
+        hr, used, ceiling = usage_row["headroom"], usage_row["weekly_used"], usage_row["ceiling"]
+        used_txt = (f"{used:g}%/{ceiling:g}% used" if used is not None and ceiling is not None
+                    else f"{used:g}% used" if used is not None else "")
+        if verdict == "blocked":
+            if usage_row["paused"]:
+                return "warn", f"paused ({usage_row['reason'] or 'usage gate blocked'})"
+            extra = f", {used_txt}" if used_txt else ""
+            return "warn", f"usage gate blocked{extra}"
+        if verdict == "unknown":
+            return "warn", "usage gate unknown"
+        if hr is not None and hr < LOW_HEADROOM_PCT:
+            extra = f" ({used_txt})" if used_txt else ""
+            return "warn", f"low headroom {hr:g}%{extra}"
+        bits = []
+        if hr is not None:
+            bits.append(f"headroom {hr:g}%")
+        if used_txt:
+            bits.append(used_txt)
+        return "ok", (", ".join(bits) if bits else "usage gate allowed")
+
+    if state == "missing":
+        return "P1", "claude is not installed"
+    if state == "timeout":
+        return "P1", "claude auth status hit its time limit"
+    if state == "invalid_json":
+        return "P1", "malformed claude auth status JSON"
+    if state == "out":
+        _, unote = usage_note()
+        return "P1", f"logged out (loggedIn=false), {unote}"
+    if state == "keychain_locked":
+        ulevel, unote = usage_note()
+        if remote_mac:
+            if usage_row is not None and usage_row["verdict"] in ("allowed", "blocked"):
+                lvl = "P2" if ulevel == "warn" else "ok"
+                prefix = "warn: " if lvl == "P2" else ""
+                return lvl, f"{prefix}ssh locked keychain, {unote}"
+            return "P2", f"warn: ssh locked keychain, {unote}"
+        return "P1", "claude auth status failed (keychain error)"
+    if state != "in":
+        return "P1", f"claude auth status failed (exit {rc})"
+
+    label = f"logged in ({method})" if method else "logged in"
+    parts, warns, fails = [label], [], []
+    if expires:
+        try:
+            exp_dt = datetime.fromisoformat(expires[:-1] + "+00:00" if expires.endswith("Z") else expires)
+            days_left = (exp_dt - datetime.now().astimezone()).total_seconds() / 86400
+            info["expires_in_days"] = round(days_left, 1)
+            if days_left <= 0:
+                fails.append("login expired")
+            elif days_left <= CLAUDE_AUTH_EXPIRY_WARN_DAYS:
+                span = "under 1d" if days_left < 1 else f"{int(days_left)}d"
+                warns.append(f"login expires in {span}")
+            else:
+                parts.append(f"expires in {int(days_left)}d")
+        except ValueError:
+            warns.append("login expiry unreadable")
+
+    ulevel, unote = usage_note()
+    if ulevel == "warn":
+        warns.append(unote)
+    else:
+        parts.append(unote)
+
+    if fails:
+        return "P1", ", ".join(fails + warns + parts)
+    if warns:
+        return "P2", "warn: " + ", ".join(warns + parts)
+    return "ok", ", ".join(parts)
+
+
 def check_agy(got, agents):
     if "agy missing" in got.get("version", []):
         return "P1", "agy is not installed"
@@ -631,6 +986,83 @@ def check_agy(got, agents):
     if agents["agy_usable"] is not True:
         return "P1", "agy unusable: the host is marked signed out, run script/agy-signin-host.sh for it"
     return "ok", "usable, no signed out mark"
+
+
+def check_agy_auth(got, host, marked_unavailable, facts):
+    """Detailed Antigravity login and quota status; distinguishes SSH locked keychain from actual sign-out."""
+    login_state = got.get("agy_login_state", [""])[0]
+    method = got.get("agy_login_method", [None])[0]
+    login_rc = got.get("agy_login_rc", ["?"])[0]
+    usage_state = got.get("agy_usage_state", [""])[0]
+    usage_rc = got.get("agy_usage_rc", ["?"])[0]
+    remote_mac = got.get("os") == ["Darwin"] and not is_local(host)
+
+    pools = []
+    for raw in got.get("agy_pool", []):
+        pieces = raw.split("|", 3)
+        if len(pieces) != 4:
+            continue
+        pname, win, pct_str, reset = pieces
+        try:
+            pct = float(pct_str)
+        except ValueError:
+            continue
+        pools.append({"pool": pname, "window": win, "remaining_pct": pct, "resets_at": reset or None})
+
+    summary = ", ".join(f"{p['pool']} {p['window']}={p['remaining_pct']:g}%" for p in pools)
+    depleted = [f"{p['pool']} {p['window']}" for p in pools if p["remaining_pct"] <= 0]
+    low = [f"{p['pool']} {p['window']} ({p['remaining_pct']:g}%)" for p in pools if 0 < p["remaining_pct"] < LOW_HEADROOM_PCT]
+
+    info = {
+        "login_state": login_state or "unknown",
+        "auth_method": method,
+        "marked_unavailable": marked_unavailable,
+        "ssh_keychain_locked": False,
+        "usage_state": usage_state or "unknown",
+        "pools": pools,
+    }
+    facts["agy_auth"] = info
+
+    if login_state == "missing":
+        return "P1", "agy is not installed"
+    if login_state == "timeout":
+        return "P1", "agy login --status hit its time limit"
+    if marked_unavailable is True:
+        extra = f", {summary}" if summary else ""
+        return "P1", f"signed out (agy-signin marked unavailable){extra}"
+    if login_state == "out":
+        if remote_mac and marked_unavailable is False:
+            info["ssh_keychain_locked"] = True
+            note = "ssh locked keychain (not signed in over ssh, agy-signin not unavailable)"
+            if depleted:
+                return "P1", f"pool depleted: {', '.join(depleted)}, {note}"
+            if low:
+                return "P2", f"warn: low pool: {', '.join(low)}, {note}"
+            return "ok", (f"{note}, {summary}" if summary else note)
+        suffix = " (agy-signin check failed)" if marked_unavailable is None else ""
+        extra = f", {summary}" if summary else ""
+        return "P1", f"signed out{suffix}{extra}"
+    if login_state != "in":
+        return "P1", (f"agy login --status failed (exit {login_rc})" if login_state == "error"
+                      else "agy login --status output unreadable")
+
+    signed = f"signed in ({method})" if method else "signed in"
+    if depleted:
+        return "P1", f"{signed}, pool depleted: {', '.join(depleted)}, {summary}"
+    if low:
+        return "P2", f"warn: {signed}, low pool: {', '.join(low)}, {summary}"
+    if usage_state == "ok" and summary:
+        return "ok", f"{signed}, {summary}"
+    if usage_state == "timeout":
+        return "P2", f"warn: {signed}, agy usage hit its time limit"
+    if usage_state == "out":
+        if remote_mac and marked_unavailable is False:
+            info["ssh_keychain_locked"] = True
+            return "ok", f"{signed}, agy usage blocked by ssh locked keychain"
+        return "P1", f"{signed}, agy usage reports signed out"
+    if usage_state == "error":
+        return "P2", f"warn: {signed}, agy usage failed (exit {usage_rc})"
+    return "P2", f"warn: {signed}, agy usage unreadable"
 
 
 def check_codex(got):
@@ -683,9 +1115,15 @@ def check_runners(got, facts):
 
 def check_all(host):
     """One host's report row."""
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        probing, asking = pool.submit(probe, host), pool.submit(read_agents, host)
-        (got, problem), agents = probing.result(), asking.result()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        probing = pool.submit(probe, host)
+        asking = pool.submit(read_agents, host)
+        gating = pool.submit(read_usage_gate, host)
+        agy_mark = pool.submit(read_agy_unavailable, host)
+        (got, problem) = probing.result()
+        agents = asking.result()
+        usage_row = gating.result()
+        agy_unavailable = agy_mark.result()
     facts, rows = {}, []
     if problem:
         rows.append(("ssh", "P0", f"unreachable: {problem}"))
@@ -698,7 +1136,9 @@ def check_all(host):
         rows.append(("launchagents", *check_launchagents(got)))
         rows.append(("support_bots", *check_support_bots(got)))
         rows.append(("claude", *check_claude(got, host, agents)))
+        rows.append(("claude_auth", *check_claude_auth(got, host, usage_row, facts)))
         rows.append(("agy", *check_agy(got, agents)))
+        rows.append(("agy_auth", *check_agy_auth(got, host, agy_unavailable, facts)))
         rows.append(("gh", *login(got, "gh", "gh auth status")))
         rows.append(("codex", *check_codex(got)))
         rows += check_host(got)

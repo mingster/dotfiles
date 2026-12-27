@@ -261,6 +261,19 @@ With `--alert`, state is stored in `${XDG_STATE_HOME:-~/.local/state}/agent-team
 
 `script/fleet-health-check.sh` calls `script/support-bot-health.sh` when the config file exists on a host (gracefully skipped when absent) and folds any P1 fault into `support_bots`. `script/fleet-health-heal.sh support_bots` runs `--auto-heal` only when at least one recoverable fault is present (`escalate` faults never trigger heal).
 
+### Fleet agent auth and quota checks
+
+`script/fleet-health-check.sh` also runs two deterministic, zero-LLM auth and quota checks per host (never printing tokens, cookies, emails, org IDs, or raw credential files, and never calling `agy login`, `claude login`, or modifying keychains):
+
+* `agy_auth`: runs `agy login --status` and `agy usage` inside the host probe, paired with `agy-signin.py unavailable <host>` on the coordinator.
+  * Reports `ok` when signed in with pool headroom (summarizing pool/window percentages), `P2` warn on low pool remaining (`< 10%`), timeout, or unreadable usage, and `P1` when `agy` is missing, marked unavailable by `agy-signin.py`, signed out on a local/Linux host, or a pool is depleted (`0%`).
+  * On a remote macOS host where `agy login --status` reports `not signed in` over non-interactive SSH while `agy-signin.py` does not mark the host unavailable, reports `ok` with `ssh locked keychain` (and `facts.agy_auth.ssh_keychain_locked: true` in JSON) so SSH keychain limits are distinct from real sign-outs.
+* `claude_auth`: runs `claude auth status` once inside the host probe (sharing its exit status with the existing `claude` check) and pairs the parsed `loggedIn`, `authMethod`, and `loginExpiresAt` fields with the `claude` entry from `usage-gate.py show --host <host> --json`.
+  * Reports `ok` when logged in with headroom (`>= 10%`) and login expiry beyond 7 days, `P2` warn on low headroom (`< 10%`), pause/blocked quota, or login expiring within 7 days, and `P1` when `claude` is missing, `claude auth status` returns malformed JSON, `loggedIn` is `false`, login is expired, or CLI auth fails.
+  * On a remote macOS host with an SSH locked keychain error and a fresh `usage-gate.py` reading (`allowed` or `blocked`), reports `ok` (or `P2` when quota warns) with `ssh locked keychain` instead of failing as signed out.
+
+Test seams for these checks: `FLEET_HEALTH_USAGE_GATE` (`usage-gate.py`) and `FLEET_HEALTH_AGY_SIGNIN` (`agy-signin.py`).
+
 ### Config schema example
 
 Keep host-local config outside git at `~/.config/agent-team/support-bot-health.json`:
