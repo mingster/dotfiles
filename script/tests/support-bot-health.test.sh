@@ -80,13 +80,15 @@ case "$1 $2" in
         shift
       fi
     done
-    python3 -c '
+    if [ ! -f "$FAKE_STATE/terminal.create.noop" ]; then
+      python3 -c '
 import json, sys
 p, title = sys.argv[1], sys.argv[2]
 d = json.load(open(p))
 d["result"]["terminals"].append({"handle": "term_recreated", "title": title, "connected": True})
 json.dump(d, open(p, "w"))
 ' "$FAKE_STATE/orca.terminals.json" "$title"
+    fi
     echo '{"ok":true,"result":{"terminal":{"handle":"term_recreated"}}}'
     ;;
   *)
@@ -911,5 +913,148 @@ assert by["com.example.interval"] == ("P1", "exit_nonzero"), by
 assert by["com.example.calendar"] == ("P1", "not_running"), by
 ' "$tmp/stdout" || fail "periodic plist nonzero/override mismatch"
 no_leak periodic-plists
+
+# --- Escalate-only log latch clearance for all 6 escalate-only patterns + strict recovery rejection + terminal_was_absent preservation (#3084).
+reset_fake
+rm -f "$tmp/state/state.json"
+printf 'returned error: 401\n' > "$FAKE_STATE/logs/esc.log"
+touch_epoch "$FAKE_STATE/logs/esc.log" "$SUPPORT_BOT_HEALTH_NOW"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "logs": [
+    {"name": "esc", "path": "$FAKE_STATE/logs/esc.log", "max_age_seconds": 900, "tail_lines": 50}
+  ]
+}
+EOF
+# False recovery lines must NEVER clear a real P1.
+for bad_line in 'alert not sent' '{"ok":false}' 'SMTP not configured' 'alert mail sent' 'heartbeat: ok' 'db connected'; do
+  printf '%s\n' "$bad_line" >> "$FAKE_STATE/logs/esc.log"
+done
+touch_epoch "$FAKE_STATE/logs/esc.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --alert --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "false recovery lines cleared 401 P1"; }
+grep -Fq '"code": "returned error: 401"' "$tmp/stdout" || fail "401 fault missing after false recovery lines"
+# Verified recovery line clears 401 cleanly and persists newline-snapped offset.
+printf 'reply sent\n' >> "$FAKE_STATE/logs/esc.log"
+touch_epoch "$FAKE_STATE/logs/esc.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --alert --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "verified recovery line did not clear 401 (got $rc)"; }
+python3 -c '
+import json, os, sys
+st = json.load(open(sys.argv[1]))
+off = st["log_offsets"]["esc"]
+assert off["offset"] == os.path.getsize(sys.argv[2]), off
+assert off.get("recovered_at"), off
+' "$tmp/state/state.json" "$FAKE_STATE/logs/esc.log" || fail "esc log_offsets not saved after recovery line"
+# Quiet bot stays healthy on subsequent run.
+run_check --alert --json
+[ "$rc" = 0 ] || fail "quiet bot re-latched 401 after recovery"
+# Brand-new 401 appended after recovery MUST re-fire P1 immediately.
+printf 'returned error: 401\n' >> "$FAKE_STATE/logs/esc.log"
+touch_epoch "$FAKE_STATE/logs/esc.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --alert --json
+[ "$rc" = 1 ] || fail "new 401 after recovery did not re-fire P1"
+grep -Fq '"code": "returned error: 401"' "$tmp/stdout" || fail "missing re-fired 401 fault"
+
+# Read-only --json must NOT write or mutate state.json when a recovery line clears errors.
+rm -f "$tmp/state/state.json"
+printf 'returned error: 401\nreply sent\n' > "$FAKE_STATE/logs/esc.log"
+touch_epoch "$FAKE_STATE/logs/esc.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --json
+[ "$rc" = 0 ] || fail "read-only --json did not recognize recovery line"
+[ ! -e "$tmp/state/state.json" ] || fail "read-only --json mutated state.json"
+
+# All 6 escalate-only patterns clear cleanly on a verified post-error recovery line,
+# while a trailing partial line without newline keeps offset snapped to the last '\n'.
+rm -f "$tmp/state/state.json"
+printf 'pass failed\npassword authentication failed\nreturned error: 401\nalert mail failed\noperator_not_configured\nSend authorization required\nhealthy poll ok\n' > "$FAKE_STATE/logs/esc.log"
+printf 'partial_line_no_nl' >> "$FAKE_STATE/logs/esc.log"
+touch_epoch "$FAKE_STATE/logs/esc.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --alert --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "all 6 escalate-only patterns did not clear on recovery line"; }
+python3 -c '
+import json, os, sys
+st = json.load(open(sys.argv[1]))
+off = st["log_offsets"]["esc"]
+expected = os.path.getsize(sys.argv[2]) - len(b"partial_line_no_nl")
+assert off["offset"] == expected, (off, expected)
+' "$tmp/state/state.json" "$FAKE_STATE/logs/esc.log" || fail "cursor did not snap to last newline"
+
+# (twa-a) terminal_was_absent preserved when a second no_sender_terminal arrives before restore.
+reset_fake
+rm -f "$tmp/state/state.json"
+printf '100 0 com.example.project-a.relay\n' > "$FAKE_STATE/launchctl.list"
+printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.project-a.relay"
+printf 'fatal: no_sender_terminal\n' > "$FAKE_STATE/logs/relay.log"
+touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "launchagents": [
+    {"label": "com.example.project-a.relay", "require_running": true}
+  ],
+  "logs": [
+    {"name": "relay", "path": "$FAKE_STATE/logs/relay.log", "max_age_seconds": 900, "tail_lines": 50, "sender_terminal": "project-a-sender", "launchagent": "com.example.project-a.relay"}
+  ],
+  "terminals": [
+    {"name": "project-a-sender", "worktree": "path:/tmp/example", "launchagent": "com.example.project-a.relay"}
+  ]
+}
+EOF
+# Run 1: terminal absent -> records pending was_absent=True.
+run_check --alert --json
+[ "$rc" = 1 ] || fail "(twa-a) run 1 should be P1"
+# Between Run 1 and Run 2: second error logged, then terminal restored with relay running.
+printf 'fatal: no_sender_terminal\n' >> "$FAKE_STATE/logs/relay.log"
+touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+echo '{"ok":true,"result":{"terminals":[{"handle":"term_new","title":"project-a-sender","connected":true}],"truncated":false}}' > "$FAKE_STATE/orca.terminals.json"
+# Run 2: newer error offset delays clear, MUST preserve was_absent=True!
+run_check --alert --json
+[ "$rc" = 1 ] || fail "(twa-a) run 2 should delay clear due to newer error"
+python3 -c 'import json,sys; p=json.load(open(sys.argv[1]))["pending_terminal_recovery"]["relay"]; assert p["was_absent"] is True, p' "$tmp/state/state.json" || fail "(twa-a) run 2 lost was_absent evidence"
+# Run 3: no newer error -> clears cleanly!
+run_check --alert --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "(twa-a) run 3 did not clear after preserving was_absent"; }
+# New error on the same unchanged terminal fires P1 immediately.
+printf 'fatal: no_sender_terminal\n' >> "$FAKE_STATE/logs/relay.log"
+touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --alert --json
+[ "$rc" = 1 ] || fail "(twa-a) new no_sender_terminal on unchanged terminal did not fire P1"
+
+# (twa-b) terminal_was_absent preserved when terminal restored while relay is stopped.
+reset_fake
+rm -f "$tmp/state/state.json"
+printf '%s 0 com.example.project-a.relay\n' '-' > "$FAKE_STATE/launchctl.list"
+printf 'state = not running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.project-a.relay"
+printf 'fatal: no_sender_terminal\n' > "$FAKE_STATE/logs/relay.log"
+touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+# Run 1: terminal absent, relay stopped.
+run_check --alert --json
+[ "$rc" = 1 ] || fail "(twa-b) run 1 should be P1"
+# Between Run 1 and Run 2: terminal restored, relay still stopped.
+echo '{"ok":true,"result":{"terminals":[{"handle":"term_restored","title":"project-a-sender","connected":true}],"truncated":false}}' > "$FAKE_STATE/orca.terminals.json"
+run_check --alert --json
+[ "$rc" = 1 ] || fail "(twa-b) run 2 must not clear while relay stopped"
+python3 -c 'import json,sys; p=json.load(open(sys.argv[1]))["pending_terminal_recovery"]["relay"]; assert p["was_absent"] is True, p' "$tmp/state/state.json" || fail "(twa-b) run 2 lost was_absent while relay stopped"
+# Between Run 2 and Run 3: relay starts running -> clears cleanly!
+printf '100 0 com.example.project-a.relay\n' > "$FAKE_STATE/launchctl.list"
+printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.project-a.relay"
+run_check --alert --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "(twa-b) run 3 did not clear after relay started"; }
+
+# (twa-c) auto-heal must NOT advance offset or report healed if re-check still sees terminal missing.
+reset_fake
+rm -f "$tmp/state/state.json"
+: > "$FAKE_STATE/terminal.create.noop"
+printf '100 0 com.example.project-a.relay\n' > "$FAKE_STATE/launchctl.list"
+printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.project-a.relay"
+printf 'fatal: no_sender_terminal\n' > "$FAKE_STATE/logs/relay.log"
+touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --auto-heal --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "(twa-c) unconfirmed heal should keep exit 1"; }
+if grep -Fq '"status": "healed"' "$tmp/stdout"; then cat "$tmp/stdout" >&2; fail "(twa-c) unconfirmed heal reported healed"; fi
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert "relay" not in d.get("log_offsets", {}), d' "$tmp/state/state.json" || fail "(twa-c) unconfirmed heal advanced log_offsets"
+no_leak escalate-latch-and-twa
 
 echo "PASS: support-bot-health"

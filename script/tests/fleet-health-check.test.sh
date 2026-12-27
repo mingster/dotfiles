@@ -840,7 +840,7 @@ init_git_repo() { # <dir>
   git -C "$dir" update-ref refs/remotes/origin/main "$sha"
 }
 real_git=$(command -v git)
-for rh in rh_ok rh_dirty rh_det rh_behind rh_idxlk rh_statelk; do
+for rh in rh_ok rh_dirty rh_det rh_behind rh_idxlk rh_statelk rh_sidecar rh_dirlk rh_held; do
   healthy "$rh"
   ln -sf "$real_git" "$f/$rh/bin/git"
   rm -rf "${f:?}/$rh/repo"
@@ -852,7 +852,7 @@ done
 : > "$f/rh_ok/.local/state/agent-team/fresh.lock"
 python3 -c 'import os,sys; t=float(sys.argv[1])-300; os.utime(sys.argv[2],(t,t)); os.utime(sys.argv[3],(t,t))' \
   "$now_ep" "$f/rh_ok/repo/.git/index.lock" "$f/rh_ok/.local/state/agent-team/fresh.lock"
-# rh_dirty has an uncommitted file (must remain untouched after check).
+# rh_dirty has an uncommitted file (must remain untouched after check, and no index.lock left behind).
 echo "wip" > "$f/rh_dirty/repo/dirty.txt"
 # rh_det is on a detached HEAD.
 git -C "$f/rh_det/repo" checkout -q --detach HEAD
@@ -866,14 +866,38 @@ git -C "$f/rh_behind/repo" reset -q --hard HEAD~1
 # rh_idxlk has stale .git/index.lock (45m old).
 : > "$f/rh_idxlk/repo/.git/index.lock"
 python3 -c 'import os,sys; t=float(sys.argv[1])-2700; os.utime(sys.argv[2],(t,t))' "$now_ep" "$f/rh_idxlk/repo/.git/index.lock"
-# rh_statelk has stale state *.lock (45m old).
-: > "$f/rh_statelk/.local/state/agent-team/fleet-health-state.json.lock"
-python3 -c 'import os,sys; t=float(sys.argv[1])-2700; os.utime(sys.argv[2],(t,t))' "$now_ep" "$f/rh_statelk/.local/state/agent-team/fleet-health-state.json.lock"
+# rh_statelk has a real stale non-sidecar *.lock (45m old) -> P2.
+: > "$f/rh_statelk/.local/state/agent-team/stale.lock"
+python3 -c 'import os,sys; t=float(sys.argv[1])-2700; os.utime(sys.argv[2],(t,t))' "$now_ep" "$f/rh_statelk/.local/state/agent-team/stale.lock"
+# rh_sidecar has old unheld permanent *.json.lock sidecars (45m old) -> ok (no false P2).
+for sidecar in fleet-health-state.json.lock support-bot-health-state.json.lock usage-gate-runtime-pauses.json.lock; do
+  : > "$f/rh_sidecar/.local/state/agent-team/$sidecar"
+  python3 -c 'import os,sys; t=float(sys.argv[1])-2700; os.utime(sys.argv[2],(t,t))' "$now_ep" "$f/rh_sidecar/.local/state/agent-team/$sidecar"
+done
+# rh_dirlk has a stale lock directory (*.lock.d, 45m old) -> P2.
+mkdir -p "$f/rh_dirlk/.claude/state/template-sync.lock.d"
+python3 -c 'import os,sys; t=float(sys.argv[1])-2700; os.utime(sys.argv[2],(t,t))' "$now_ep" "$f/rh_dirlk/.claude/state/template-sync.lock.d"
+# rh_held has a permanent *.json.lock actively held under flock -> P2.
+: > "$f/rh_held/.local/state/agent-team/fleet-health-state.json.lock"
+python3 -c 'import os,sys; t=float(sys.argv[1])-2700; os.utime(sys.argv[2],(t,t))' "$now_ep" "$f/rh_held/.local/state/agent-team/fleet-health-state.json.lock"
+python3 -c '
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR)
+fcntl.flock(fd, fcntl.LOCK_EX)
+open(sys.argv[2], "w").write("locked")
+time.sleep(20)
+' "$f/rh_held/.local/state/agent-team/fleet-health-state.json.lock" "$tmp/rh_held.ready" &
+rh_held_pid=$!
+for _ in $(seq 1 50); do [ -f "$tmp/rh_held.ready" ] && break; sleep 0.05; done
+[ -f "$tmp/rh_held.ready" ] || { kill "$rh_held_pid" 2>/dev/null || true; fail "rh_held lock helper did not start"; }
 
-FLEET_HEALTH_HOSTS="rh_ok rh_dirty rh_det rh_behind rh_idxlk rh_statelk" FLEET_HEALTH_NOW="$now_ep" \
+FLEET_HEALTH_HOSTS="rh_ok rh_dirty rh_det rh_behind rh_idxlk rh_statelk rh_sidecar rh_dirlk rh_held" FLEET_HEALTH_NOW="$now_ep" \
   run --tier medium --state "$tmp/rh-state.json"
+kill "$rh_held_pid" 2>/dev/null || true
+wait "$rh_held_pid" 2>/dev/null || true
 [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "repo_hygiene P2 notes should exit 0 (got $rc)"; }
 [ -f "$f/rh_dirty/repo/dirty.txt" ] || fail "repo_hygiene mutated dirty checkout"
+[ ! -e "$f/rh_dirty/repo/.git/index.lock" ] || fail "repo_hygiene left .git/index.lock behind"
 python3 - "$tmp/out/fleet-health-medium.json" <<'PY' || fail "repo_hygiene medium tier checks mismatch"
 import json, sys
 r = json.load(open(sys.argv[1]))
@@ -889,6 +913,11 @@ assert by["rh_idxlk"]["repo_hygiene"]["level"] == "P2", by["rh_idxlk"]["repo_hyg
 assert "index.lock" in by["rh_idxlk"]["repo_hygiene"]["detail"], by["rh_idxlk"]["repo_hygiene"]
 assert by["rh_statelk"]["repo_hygiene"]["level"] == "P2", by["rh_statelk"]["repo_hygiene"]
 assert "stale lock" in by["rh_statelk"]["repo_hygiene"]["detail"], by["rh_statelk"]["repo_hygiene"]
+assert by["rh_sidecar"]["repo_hygiene"]["level"] == "ok", by["rh_sidecar"]["repo_hygiene"]
+assert by["rh_dirlk"]["repo_hygiene"]["level"] == "P2", by["rh_dirlk"]["repo_hygiene"]
+assert "template-sync.lock.d" in by["rh_dirlk"]["repo_hygiene"]["detail"], by["rh_dirlk"]["repo_hygiene"]
+assert by["rh_held"]["repo_hygiene"]["level"] == "P2", by["rh_held"]["repo_hygiene"]
+assert "lock held" in by["rh_held"]["repo_hygiene"]["detail"], by["rh_held"]["repo_hygiene"]
 PY
 if grep -Eq ' --? |–|—' "$tmp/out/fleet-health-medium.md"; then fail "dash used as punctuation in medium report"; fi
 

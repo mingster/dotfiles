@@ -861,7 +861,7 @@ probe_repo_hygiene() { # <dotfiles> <repo>...
   shift
   bounded 30 env "FLEET_HEALTH_DOTFILES=$dotfiles" "FLEET_HEALTH_NOW=${FLEET_HEALTH_NOW:-}" \
     python3 - "$@" <<'PY' 2>/dev/null || printf '%s\n' "repo_hygiene_issue python3: repo hygiene probe failed"
-import os, re, subprocess, sys, time
+import fcntl, os, re, subprocess, sys, time
 
 STALE_LOCK_S = 30 * 60
 now_raw = os.environ.get("FLEET_HEALTH_NOW") or ""
@@ -910,6 +910,29 @@ def lock_age_min(path):
         return int(age_s // 60)
     return None
 
+def is_permanent_sidecar_lock(fname):
+    # state_lock (health-alert.py) and other JSON state flock wrappers create
+    # <state>.json.lock once and never delete it or update mtime on lock acquisition.
+    return fname.endswith(".json.lock")
+
+def flock_is_held(path):
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
 def sanitize(text):
     return re.sub(r"[\r\n\t]+", " ", str(text)).strip()
 
@@ -941,7 +964,7 @@ for repo in candidates:
         age_m = lock_age_min(lock_path)
         if age_m is not None:
             issues.append(f"{label}: stale .git/index.lock ({age_m}m old)")
-    rc_s, status_out = run_git(repo, "status", "--porcelain")
+    rc_s, status_out = run_git(repo, "--no-optional-locks", "status", "--porcelain")
     if rc_s == 0:
         dirty_count = sum(1 for ln in status_out.splitlines() if ln.strip())
         if dirty_count > 0:
@@ -972,6 +995,18 @@ for base in state_dirs:
     for root, dirs, files in os.walk(base, followlinks=False):
         if root.rstrip(os.sep).count(os.sep) - base_depth >= 3:
             dirs[:] = []
+        for dname in list(dirs):
+            if not dname.endswith((".lock", ".lock.d")):
+                continue
+            dpath = os.path.join(root, dname)
+            dirs.remove(dname)
+            real_l = os.path.realpath(dpath)
+            if real_l in seen_locks:
+                continue
+            seen_locks.add(real_l)
+            age_m = lock_age_min(dpath)
+            if age_m is not None:
+                issues.append(f"{short_path(dpath)}: stale lock ({age_m}m old)")
         for fname in files:
             if not fname.endswith(".lock"):
                 continue
@@ -980,6 +1015,12 @@ for base in state_dirs:
             if real_l in seen_locks:
                 continue
             seen_locks.add(real_l)
+            if is_permanent_sidecar_lock(fname):
+                if flock_is_held(fpath):
+                    age_m = lock_age_min(fpath)
+                    detail = f"lock held (mtime {age_m}m old)" if age_m is not None else "lock held"
+                    issues.append(f"{short_path(fpath)}: {detail}")
+                continue
             age_m = lock_age_min(fpath)
             if age_m is not None:
                 issues.append(f"{short_path(fpath)}: stale lock ({age_m}m old)")
