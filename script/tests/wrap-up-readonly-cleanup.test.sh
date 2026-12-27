@@ -8,13 +8,56 @@ root=$(cd "$(dirname "$0")/../.." && pwd -P)
 wrap_up=${WRAP_UP_UNDER_TEST:-$root/script/wrap-up.sh}
 tmp=$(mktemp -d); tmp=$(cd "$tmp" && pwd -P)
 # A detached weekly cleanup can still write here, so a failed remove is retried.
-trap 'for _ in 1 2 3; do chmod -R u+rwx "$tmp" 2>/dev/null; rm -rf "$tmp" 2>/dev/null && break; sleep 1; done' EXIT
+bg_pids=() bg_logs=()
+cleanup() {
+  local pid
+  for pid in ${bg_pids[@]+"${bg_pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
+  for pid in ${bg_pids[@]+"${bg_pids[@]}"}; do wait "$pid" 2>/dev/null || true; done
+  for _ in 1 2 3; do chmod -R u+rwx "$tmp" 2>/dev/null; rm -rf "$tmp" 2>/dev/null && break; sleep 1; done
+}
+trap cleanup EXIT
 passed=0; failed=0
 check() { if "${@:2}"; then printf 'ok %s\n' "$1"; passed=$((passed+1)); else printf 'FAIL %s\n' "$1"; failed=$((failed+1)); cat "$d/out" 2>/dev/null; fi; }
 not() { ! "$@"; }
 # A folder's mode, on macOS and Linux.
 mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 has_mode() { [ "$(mode_of "$1")" = "$2" ]; }
+age() { # <worktree>: everything in it and its git folder is 2 days old
+  local gd; gd=$(git -C "$1" rev-parse --absolute-git-dir)
+  find "$1" "$gd" -exec touch -h -t "$(date -v-2d +%Y%m%d%H%M 2>/dev/null || date -d '2 days ago' +%Y%m%d%H%M)" {} +
+}
+# Run a sleep-bound timeout group in its own isolated home, state dir and orca-rh root so it overlaps the fast cases.
+bg_run() {
+  local name=$1 fn=$2 log="$tmp/bg-$1.log"
+  bg_logs+=("$log")
+  (
+    mkdir -p "$tmp/bg-$name/home" "$tmp/bg-$name/state" "$tmp/bg-$name/orca-rh"
+    export HOME="$tmp/bg-$name/home" WRAP_UP_STATE_DIR="$tmp/bg-$name/state" WRAP_UP_ORCA_RH_ROOT="$tmp/bg-$name/orca-rh"
+    case_prefix="bg-$name-" passed=0 failed=0 n=0
+    "$fn" > "$log" 2>&1
+    printf 'BG_COUNTS %s %s\n' "$passed" "$failed" >> "$log"
+  ) &
+  bg_pids+=("$!")
+}
+bg_collect() {
+  local pid log counts p f
+  for pid in ${bg_pids[@]+"${bg_pids[@]}"}; do wait "$pid" || true; done
+  bg_pids=()
+  for log in ${bg_logs[@]+"${bg_logs[@]}"}; do
+    if [ -f "$log" ]; then
+      grep -v '^BG_COUNTS ' "$log" || true
+      counts=$(grep '^BG_COUNTS ' "$log" | tail -n 1 || true)
+      if [ -n "$counts" ]; then
+        read -r _ p f <<<"$counts"
+        passed=$((passed + p)); failed=$((failed + f))
+      else
+        printf 'FAIL background group exited without counts: %s\n' "$log"; failed=$((failed + 1))
+      fi
+    else
+      printf 'FAIL background group missing log: %s\n' "$log"; failed=$((failed + 1))
+    fi
+  done
+}
 
 mkdir -p "$tmp/bin" "$tmp/home"
 cat > "$tmp/bin/gh" <<'FAKE'
@@ -50,7 +93,7 @@ export WRAP_UP_ORCA_RH_ROOT="$tmp/orca-rh"
 
 n=0
 fixture() { # a repo with a shared store entry next to it
-  n=$((n+1)); d="$tmp/case$n"; mkdir -p "$d"
+  n=$((n+1)); d="$tmp/${case_prefix:-}case$n"; mkdir -p "$d"
   export RM_LOG="$d/rm.log" FAKE_PRS='[]'; : > "$RM_LOG"
   git init -q --bare "$d/origin"
   git init -q -b main "$d/repo"
@@ -69,6 +112,72 @@ readonly_tree() { # <folder>: a store clone, folders 0555 and files 0444
   chmod -R a-w "$1"
 }
 run_wrap() { rc=0; bash "$wrap_up" --repo "$d/repo" --apply > "$d/out" 2>&1 || rc=$?; }
+
+# --- Timeout cases (sleep-bound; run concurrently in isolated homes while fast cases run) ---
+# Out of time while the module folders go: tracked files are whole, so the next round can finish.
+group_timeout_modules() {
+  fixture; merged_worktree dead "$d/dead"; readonly_tree "$d/dead/node_modules"
+  mkdir -p "$d/slow"; printf '#!/bin/sh\ncase "$*" in *node_modules*) sleep 60 ;; esac\nexec /bin/rm "$@"\n' > "$d/slow/rm"; chmod +x "$d/slow/rm"
+  SECONDS=0; PATH="$d/slow:$PATH" WRAP_UP_TOTAL_TIMEOUT=12 run_wrap
+  check 'a removal past the limit stops' test "$SECONDS" -lt 45
+  check 'it is deferred, not failed' test "$rc" -eq 0
+  check 'it says why' grep -q 'removal ran out of time' "$d/out"
+  check 'the worktree is still clean' test -z "$(git -C "$d/dead" status --porcelain)"
+  run_wrap
+  check 'the next run removes it' test ! -e "$d/dead"
+}
+# Orca's remove uses up the time: git's own remove is not started after the deadline, so nothing is cut off mid delete.
+group_timeout_orca() {
+  fixture; merged_worktree dead "$d/dead"
+  FAKE_ORCA_RM=slow WRAP_UP_CALL_TIMEOUT=60 WRAP_UP_TOTAL_TIMEOUT=12 run_wrap
+  check 'past the deadline: the worktree is kept whole' test -f "$d/dead/web/app.ts"
+  check 'past the deadline: still clean' test -z "$(git -C "$d/dead" status --porcelain 2>&1)"
+  check 'past the deadline: deferred, not failed' test "$rc" -eq 0
+  check 'past the deadline: it says why' grep -q 'removal ran out of time' "$d/out"
+}
+# git's remove itself times out: deferred too.
+group_timeout_git() {
+  local real_git
+  fixture; merged_worktree dead "$d/dead"; real_git=$(command -v git)
+  mkdir -p "$d/slow"; printf '#!/bin/sh\ncase "$*" in "worktree remove"*) sleep 60 ;; esac\nexec "%s" "$@"\n' "$real_git" > "$d/slow/git"; chmod +x "$d/slow/git"
+  PATH="$d/slow:$PATH" FAKE_ORCA_RM=fail WRAP_UP_TOTAL_TIMEOUT=12 run_wrap
+  check 'a git remove that times out is deferred, not failed' test "$rc" -eq 0
+  check 'and it says so' grep -q 'removal ran out of time' "$d/out"
+}
+# Orca lists these worktrees too, so the finished worktree sweep sees them. A merged PR at the same commit makes both settled.
+group_timeout_sweep() {
+  local name head orca_rh="$WRAP_UP_ORCA_RH_ROOT"
+  fixture; rm -rf "$orca_rh"
+  for name in lead-train other wip; do git -C "$d/repo" worktree add -q --detach "$orca_rh/$name" main; done
+  git -C "$orca_rh/wip" commit -qm wip --allow-empty
+  readonly_tree "$orca_rh/other/node_modules"
+  for name in lead-train other wip; do age "$orca_rh/$name"; done
+  head=$(git -C "$d/repo" rev-parse main)
+  # wrap-up walks this other repo, which has none of those commits, so only the sweep can reach the worktrees.
+  git init -q -b main "$d/elsewhere"
+  git -C "$d/elsewhere" -c user.name=T -c user.email=t@example.invalid commit -qm c --allow-empty
+  git -C "$d/elsewhere" remote add origin "$d/origin2"; git init -q --bare "$d/origin2"; git -C "$d/elsewhere" push -q -u origin main
+  FAKE_PRS="[{\"number\":7,\"headRefName\":\"gone\",\"headRefOid\":\"$head\",\"state\":\"MERGED\"}]"
+  FAKE_WTS=$(for name in lead-train other wip; do printf '{"id":"%s","path":"%s"}\n' "$orca_rh/$name" "$orca_rh/$name"; done | jq -sc .); export FAKE_WTS
+  run_elsewhere() { rc=0; bash "$wrap_up" --repo "$d/elsewhere" --apply > "$d/out" 2>&1 || rc=$?; }
+  mkdir -p "$d/slow"; printf '#!/bin/sh\ncase "$*" in *node_modules*) sleep 60 ;; esac\nexec /bin/rm "$@"\n' > "$d/slow/rm"; chmod +x "$d/slow/rm"
+  PATH="$d/slow:$PATH" WRAP_UP_TOTAL_TIMEOUT=12 run_elsewhere
+  check 'sweep out of time: deferred, not failed' test "$rc" -eq 0
+  check 'sweep out of time: the worktree is still clean' test -z "$(git -C "$orca_rh/other" status --porcelain 2>&1)"
+  check 'sweep out of time: it says why' grep -q 'Kept finished worktree .*/other (removal ran out of time, next round)' "$d/out"
+  check 'sweep out of time: the next one is not started' grep -q 'Kept finished worktree .*/wip (time limit reached, next round)' "$d/out"
+  age "$orca_rh/other"
+  run_elsewhere
+  unset FAKE_WTS
+  check 'sweep: one not merged in its own repo stays' test -d "$orca_rh/wip"
+  check 'sweep: a merged idle one of another repo goes, 0555 node_modules included' test ! -e "$orca_rh/other"
+  check 'sweep: lead-train is never swept' test -d "$orca_rh/lead-train"
+  check 'sweep: lead-train is named' grep -q 'Kept finished worktree .*/lead-train (lead worktree)' "$d/out"
+}
+bg_run timeout-modules group_timeout_modules
+bg_run timeout-orca group_timeout_orca
+bg_run timeout-git group_timeout_git
+bg_run timeout-sweep group_timeout_sweep
 
 # --- Removal ---
 for kind in plain strict prune; do
@@ -98,71 +207,36 @@ FAKE_ORCA_RM=fail run_wrap
 check 'git removes it when Orca fails' test ! -e "$d/dead"
 check 'and the run ends ok' test "$rc" -eq 0
 
-# Out of time while the module folders go: tracked files are whole, so the next round can finish.
-fixture; merged_worktree dead "$d/dead"; readonly_tree "$d/dead/node_modules"
-mkdir -p "$d/slow"; printf '#!/bin/sh\ncase "$*" in *node_modules*) sleep 60 ;; esac\nexec /bin/rm "$@"\n' > "$d/slow/rm"; chmod +x "$d/slow/rm"
-SECONDS=0; PATH="$d/slow:$PATH" WRAP_UP_TOTAL_TIMEOUT=12 run_wrap
-check 'a removal past the limit stops' test "$SECONDS" -lt 45
-check 'it is deferred, not failed' test "$rc" -eq 0
-check 'it says why' grep -q 'removal ran out of time' "$d/out"
-check 'the worktree is still clean' test -z "$(git -C "$d/dead" status --porcelain)"
-run_wrap
-check 'the next run removes it' test ! -e "$d/dead"
-
-# Orca's remove uses up the time: git's own remove is not started after the deadline, so nothing is cut off mid delete.
-fixture; merged_worktree dead "$d/dead"
-FAKE_ORCA_RM=slow WRAP_UP_CALL_TIMEOUT=60 WRAP_UP_TOTAL_TIMEOUT=12 run_wrap
-check 'past the deadline: the worktree is kept whole' test -f "$d/dead/web/app.ts"
-check 'past the deadline: still clean' test -z "$(git -C "$d/dead" status --porcelain 2>&1)"
-check 'past the deadline: deferred, not failed' test "$rc" -eq 0
-check 'past the deadline: it says why' grep -q 'removal ran out of time' "$d/out"
-
-# git's remove itself times out: deferred too.
-fixture; merged_worktree dead "$d/dead"; real_git=$(command -v git)
-mkdir -p "$d/slow"; printf '#!/bin/sh\ncase "$*" in "worktree remove"*) sleep 60 ;; esac\nexec "%s" "$@"\n' "$real_git" > "$d/slow/git"; chmod +x "$d/slow/git"
-PATH="$d/slow:$PATH" FAKE_ORCA_RM=fail WRAP_UP_TOTAL_TIMEOUT=12 run_wrap
-check 'a git remove that times out is deferred, not failed' test "$rc" -eq 0
-check 'and it says so' grep -q 'removal ran out of time' "$d/out"
-
 # --- Kept worktrees are not touched ---
-# <label> <reason in the output>: the read only folder in $d/kept is still there with its mode.
+# <label> <path> <reason in the output>: the read only folder in <path> is still there with its mode.
 kept_untouched() {
-  check "$1: kept" test -f "$d/kept/node_modules/pkg1/lib/index.js"
-  check "$1: mode unchanged" has_mode "$d/kept/node_modules/pkg1" 555
-  check "$1: reason" grep -Eq "Kept worktree $d/kept \(.*$2" "$d/out"
+  check "$1: kept" test -f "$2/node_modules/pkg1/lib/index.js"
+  check "$1: mode unchanged" has_mode "$2/node_modules/pkg1" 555
+  check "$1: reason" grep -Eq "Kept worktree $2 \(.*$3" "$d/out"
 }
 for prune_mode in '' local; do
   tag=${prune_mode:+prune }
-  fixture; merged_worktree live "$d/kept"; readonly_tree "$d/kept/node_modules"; echo edit >> "$d/kept/web/app.ts"
-  WRAP_UP_STRICT_KEEP=1 WRAP_UP_DAILY_PRUNE=$prune_mode run_wrap
-  kept_untouched "${tag}uncommitted edit" 'uncommitted changes'
-
-  fixture; merged_worktree live "$d/kept"; readonly_tree "$d/kept/node_modules"; echo new > "$d/kept/web/new.ts"
-  readonly_tree "$d/kept/web/.node_modules.store-tmp.5"
-  WRAP_UP_STRICT_KEEP=1 WRAP_UP_DAILY_PRUNE=$prune_mode run_wrap
-  kept_untouched "${tag}untracked file beside a store-tmp folder" 'uncommitted changes'
-  check "${tag}its store-tmp folder keeps its mode" has_mode "$d/kept/web/.node_modules.store-tmp.5" 555
-
-  fixture; merged_worktree live "$d/kept"; readonly_tree "$d/kept/node_modules"
-  (cd "$d/kept" && exec sleep 120) & holder=$!
+  fixture
+  merged_worktree live-edit "$d/kept-edit"; readonly_tree "$d/kept-edit/node_modules"; echo edit >> "$d/kept-edit/web/app.ts"
+  merged_worktree live-untracked "$d/kept-untracked"; readonly_tree "$d/kept-untracked/node_modules"; echo new > "$d/kept-untracked/web/new.ts"
+  readonly_tree "$d/kept-untracked/web/.node_modules.store-tmp.5"
+  merged_worktree live-proc "$d/kept-proc"; readonly_tree "$d/kept-proc/node_modules"
+  merged_worktree live-pr "$d/kept-pr"; readonly_tree "$d/kept-pr/node_modules"
+  (cd "$d/kept-proc" && exec sleep 120) & holder=$!
+  FAKE_PRS='[{"headRefName":"live-pr","headRefOid":"x","state":"OPEN"}]'
   WRAP_UP_STRICT_KEEP=1 WRAP_UP_DAILY_PRUNE=$prune_mode run_wrap
   kill "$holder"; wait "$holder" 2>/dev/null
-  kept_untouched "${tag}a process runs in it" '' # the reason differs by host tool: lsof, fuser or /proc
-
-  fixture; merged_worktree live "$d/kept"; readonly_tree "$d/kept/node_modules"
-  FAKE_PRS='[{"headRefName":"live","headRefOid":"x","state":"OPEN"}]' 
-  WRAP_UP_STRICT_KEEP=1 WRAP_UP_DAILY_PRUNE=$prune_mode run_wrap
-  kept_untouched "${tag}open PR" 'open PR'
+  kept_untouched "${tag}uncommitted edit" "$d/kept-edit" 'uncommitted changes'
+  kept_untouched "${tag}untracked file beside a store-tmp folder" "$d/kept-untracked" 'uncommitted changes'
+  check "${tag}its store-tmp folder keeps its mode" has_mode "$d/kept-untracked/web/.node_modules.store-tmp.5" 555
+  kept_untouched "${tag}a process runs in it" "$d/kept-proc" '' # the reason differs by host tool: lsof, fuser or /proc
+  kept_untouched "${tag}open PR" "$d/kept-pr" 'open PR'
 done
 fixture; merged_worktree live "$d/kept"; readonly_tree "$d/kept/node_modules"
 rc=0; bash "$wrap_up" --repo "$d/repo" --dry-run > "$d/out" 2>&1 || rc=$?
 check 'dry run: nothing is made writable' has_mode "$d/kept/node_modules/pkg1" 555
 
 # --- ~/orca-rh ---
-age() { # <worktree>: everything in it and its git folder is 2 days old
-  local gd; gd=$(git -C "$1" rev-parse --absolute-git-dir)
-  find "$1" "$gd" -exec touch -h -t "$(date -v-2d +%Y%m%d%H%M 2>/dev/null || date -d '2 days ago' +%Y%m%d%H%M)" {} +
-}
 fixture
 for name in stale fresh locked lead-train; do git -C "$d/repo" worktree add -q --detach "$tmp/orca-rh/$name" main; done
 git -C "$d/repo" worktree add -q --detach "$tmp/orca-rh/unmerged" main
@@ -183,34 +257,6 @@ check 'orca-rh: an unmerged one stays' test -d "$tmp/orca-rh/unmerged"
 check 'orca-rh: lead-train stays' test -d "$tmp/orca-rh/lead-train"
 check 'orca-rh: lead-train is named' grep -q 'orca-rh/lead-train (lead worktree)' "$d/out"
 
-# Orca lists these worktrees too, so the finished worktree sweep sees them. A merged PR at the same commit makes both settled.
-fixture; rm -rf "$tmp/orca-rh"
-for name in lead-train other wip; do git -C "$d/repo" worktree add -q --detach "$tmp/orca-rh/$name" main; done
-git -C "$tmp/orca-rh/wip" commit -qm wip --allow-empty
-readonly_tree "$tmp/orca-rh/other/node_modules"
-for name in lead-train other wip; do age "$tmp/orca-rh/$name"; done
-head=$(git -C "$d/repo" rev-parse main)
-# wrap-up walks this other repo, which has none of those commits, so only the sweep can reach the worktrees.
-git init -q -b main "$d/elsewhere"
-git -C "$d/elsewhere" -c user.name=T -c user.email=t@example.invalid commit -qm c --allow-empty
-git -C "$d/elsewhere" remote add origin "$d/origin2"; git init -q --bare "$d/origin2"; git -C "$d/elsewhere" push -q -u origin main
-FAKE_PRS="[{\"number\":7,\"headRefName\":\"gone\",\"headRefOid\":\"$head\",\"state\":\"MERGED\"}]"
-FAKE_WTS=$(for name in lead-train other wip; do printf '{"id":"%s","path":"%s"}\n' "$tmp/orca-rh/$name" "$tmp/orca-rh/$name"; done | jq -sc .); export FAKE_WTS
-run_elsewhere() { rc=0; bash "$wrap_up" --repo "$d/elsewhere" --apply > "$d/out" 2>&1 || rc=$?; }
-mkdir -p "$d/slow"; cp "$tmp"/case*/slow/rm "$d/slow/rm"
-PATH="$d/slow:$PATH" WRAP_UP_TOTAL_TIMEOUT=12 run_elsewhere
-check 'sweep out of time: deferred, not failed' test "$rc" -eq 0
-check 'sweep out of time: the worktree is still clean' test -z "$(git -C "$tmp/orca-rh/other" status --porcelain 2>&1)"
-check 'sweep out of time: it says why' grep -q 'Kept finished worktree .*/other (removal ran out of time, next round)' "$d/out"
-check 'sweep out of time: the next one is not started' grep -q 'Kept finished worktree .*/wip (time limit reached, next round)' "$d/out"
-age "$tmp/orca-rh/other"
-run_elsewhere
-unset FAKE_WTS
-check 'sweep: one not merged in its own repo stays' test -d "$tmp/orca-rh/wip"
-check 'sweep: a merged idle one of another repo goes, 0555 node_modules included' test ! -e "$tmp/orca-rh/other"
-check 'sweep: lead-train is never swept' test -d "$tmp/orca-rh/lead-train"
-check 'sweep: lead-train is named' grep -q 'Kept finished worktree .*/lead-train (lead worktree)' "$d/out"
-
 # --- Time share per repo ---
 d="$tmp/share"; mkdir -p "$d/bin"
 printf '#!/usr/bin/env bash\necho weekly >> "%s/order"\necho "weekly-cache-clean: ran, freed 0.0G"\n' "$d" > "$d/weekly.sh"
@@ -226,6 +272,8 @@ cat > "$d/bin/orca" <<FAKE
 case "\$*" in
   'status --json') echo '{"ok":true,"result":{"runtime":{"state":"ready"}}}' ;;
   'repo list --json') printf '{"path":"$d/%s","kind":"git"}\n' \$REPO_ORDER | jq -sc '{ok: true, result: {repos: .}}' ;;
+  *run-list*) echo '{"ok":true,"result":{"runs":[{"id":"run-1"}]}}' ;;
+  *worker-list*) echo '{"ok":true,"result":{"workers":[],"page":{"hasMore":false}}}' ;;
   *) echo '{"ok":true,"result":{}}' ;;
 esac
 FAKE
@@ -276,5 +324,6 @@ cp "$service" "$d/before"
 check 'linux: a value that is not owner/name is refused' not installer --install
 check 'linux: and the unit stays as it was' cmp -s "$service" "$d/before"
 
+bg_collect
 printf '%s passed, %s failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]
