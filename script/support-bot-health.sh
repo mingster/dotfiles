@@ -105,11 +105,11 @@ if [ -n "$remote_host" ]; then
     [ "$if_configured" = 0 ] || remote_args+=(--if-configured)
     [ "$config_path" = "$HOME/.config/agent-team/support-bot-health.json" ] || remote_args+=(--config "$config_path")
     [ "$state_path" = "${XDG_STATE_HOME:-$HOME/.local/state}/agent-team/support-bot-health-state.json" ] || remote_args+=(--state "$state_path")
-    for ack_name in "${ack_logs[@]}"; do
+    for ack_name in ${ack_logs[@]+"${ack_logs[@]}"}; do
       remote_args+=(--ack-log "$ack_name")
     done
     quoted_cmd="bash -s --"
-    for arg in "${remote_args[@]}"; do
+    for arg in ${remote_args[@]+"${remote_args[@]}"}; do
       quoted_cmd="$quoted_cmd $(printf '%q' "$arg")"
     done
     exec "$ssh_cmd" -o BatchMode=yes -o ConnectTimeout=8 "$remote_host" "$quoted_cmd" < "${BASH_SOURCE[0]}"

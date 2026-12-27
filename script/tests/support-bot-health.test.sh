@@ -1100,4 +1100,26 @@ assert by.get("com.example.periodic.interval") == "not_running", by
 assert by.get("com.example.daemon.continuous") == "not_running", by
 ' "$tmp/stdout" || fail "3084-plist: override/default assertions failed"
 
+# --- Remote --host forwarding on Bash 3.2 (/bin/bash) with empty ack_logs / remote_args (#3084).
+cat > "$tmp/bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_STATE/ssh.log"
+cat >/dev/null
+exit 0
+EOF
+chmod +x "$tmp/bin/ssh"
+bash_bin="$(command -v /bin/bash || command -v bash)"
+: > "$FAKE_STATE/ssh.log"
+SUPPORT_BOT_HEALTH_SSH="$tmp/bin/ssh" "$bash_bin" "$script" --host remote-box > "$tmp/stdout" 2> "$tmp/stderr" || fail "remote --host bare failed: $(cat "$tmp/stderr")"
+SUPPORT_BOT_HEALTH_SSH="$tmp/bin/ssh" "$bash_bin" "$script" --host remote-box --json > "$tmp/stdout" 2> "$tmp/stderr" || fail "remote --host --json failed: $(cat "$tmp/stderr")"
+SUPPORT_BOT_HEALTH_SSH="$tmp/bin/ssh" "$bash_bin" "$script" --host remote-box --ack-log "bot log" > "$tmp/stdout" 2> "$tmp/stderr" || fail "remote --host --ack-log failed: $(cat "$tmp/stderr")"
+python3 - "$FAKE_STATE/ssh.log" <<'PY' || fail "remote --host ssh invocation assertions failed"
+import sys
+lines = [line.strip() for line in open(sys.argv[1]) if line.strip()]
+assert len(lines) == 3, lines
+assert lines[0].endswith("remote-box bash -s --"), lines[0]
+assert lines[1].endswith("remote-box bash -s -- --json"), lines[1]
+assert "remote-box bash -s -- --ack-log bot\\ log" in lines[2], lines[2]
+PY
+
 echo "PASS: support-bot-health"
