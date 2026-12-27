@@ -1236,7 +1236,7 @@ adopt_pick() { # <selected json>
 # Picks the reviewer from the gate, skipping every pair in review_failed and the extra --failed arguments. With
 # pick_soft=1 an empty pick returns 1 instead of ending the run.
 pick_reviewer() {
-  local pick="" fallback_pick="" remote_pick="" cross=(--avoid-family "$author_family" ${builder_model:+--avoid-model "$builder_model"})
+  local pick="" fallback_pick="" remote_pick="" orig_role=$REVIEW_ROLE cross=(--avoid-family "$author_family" ${builder_model:+--avoid-model "$builder_model"})
   review_host=""
   if [ -x "$gate" ] || [ -f "$gate" ]; then
     # #2525: Grok is not a Strong reviewer, so the size:M backend lane skips it while another provider has room.
@@ -1276,13 +1276,28 @@ pick_reviewer() {
             pick=""
           fi
           if [ -z "$pick" ] && [ "$REVIEW_ROLE" = "reviewer_light" ]; then
-            # #3121: escalate to the strictly stronger reviewer tier once before giving up.
+            # #3121 / #3125: escalate to the strictly stronger reviewer tier once before giving up,
+            # probing remote cross-family hosts before local same-family fallback.
             REVIEW_ROLE=reviewer
-            pick=$(gate_pick ${builder_failed[@]+"${builder_failed[@]}"} "$@")
-            if [ -n "$pick" ] && [ -n "$builder_pair" ] && [ "$(jq -r '"\(.provider):\(.model)"' <<<"$pick")" = "$builder_pair" ]; then
-              pick=""
+            remote_pick=$(pick_remote_reviewer "${cross[@]}" "$@" || true)
+            if [ -n "$remote_pick" ]; then
+              review_host=${remote_pick%%$'\t'*}
+              pick=${remote_pick#*$'\t'}
+              if [ -n "$builder_pair" ] && [ "$(jq -r '"\(.provider):\(.model)"' <<<"$pick")" = "$builder_pair" ]; then
+                review_host=""
+                pick=""
+              fi
             fi
-            [ -z "$pick" ] || echo "reviewer_light unavailable: escalating to reviewer $(jq -r '"\(.provider) \(.model)"' <<<"$pick")" >&2
+            if [ -n "$pick" ]; then
+              echo "reviewer_light unavailable: escalating to reviewer on remote host $review_host ($(jq -r '"\(.provider) \(.model)"' <<<"$pick"))" >&2
+            else
+              pick=$(gate_pick ${builder_failed[@]+"${builder_failed[@]}"} "$@")
+              if [ -n "$pick" ] && [ -n "$builder_pair" ] && [ "$(jq -r '"\(.provider):\(.model)"' <<<"$pick")" = "$builder_pair" ]; then
+                pick=""
+              fi
+              [ -z "$pick" ] || echo "reviewer_light unavailable: escalating to reviewer $(jq -r '"\(.provider) \(.model)"' <<<"$pick")" >&2
+            fi
+            REVIEW_ROLE=$orig_role
           else
             [ -z "$pick" ] || echo "no other family has room: falling back to $(jq -r '"\(.provider) \(.model)"' <<<"$pick"), same-family-different-model" >&2
           fi

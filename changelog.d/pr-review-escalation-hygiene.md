@@ -1,0 +1,1 @@
+- `script/pr-review.sh`: restore `REVIEW_ROLE` around `reviewer_light` to `reviewer` escalation (including `prefer_pair` walks), probe remote cross-family hosts on the escalated `reviewer` role before local same-family fallback while still refusing self-review, and isolate `FLEET_WATCH_CONFIG` in `script/tests/pr-review.test.sh` with regression tests (#3125).

@@ -6,6 +6,9 @@ root=$(cd "$here/../.." && pwd)
 # shellcheck source=lib/asdf-pin.sh
 . "$here/lib/asdf-pin.sh"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+echo '{}' > "$tmp/fleet-watch-config.json"
+export FLEET_WATCH_CONFIG="$tmp/fleet-watch-config.json"
+unset PR_REVIEW_REMOTE_HOSTS
 sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 cat > "$tmp/gh" <<'F'
 #!/usr/bin/env bash
@@ -741,7 +744,135 @@ fi
 [ "$(wc -l < "$tmp/gate-log" | tr -d ' ')" = 3 ] || fail "empty escalation invokes gate 3 times"
 grep -q 'result=no_reviewer' "$tmp/run-err" || fail "empty escalation records result=no_reviewer"
 [ ! -e "$tmp/posted" ] || fail "no review posted when no reviewer exists"
-rm -f "$tmp/pr-body" "$tmp/esc-gate" "$tmp/agy"
+
+# #3125: escalated reviewer probes remote cross-family hosts before local same-family fallback,
+# and still refuses a remote self-review pick matching builder_agent:builder_model.
+cat > "$tmp/esc-remote-gate" <<'F'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE/gate-log"
+none() { echo '{"selected": null}'; exit 3; }
+role="" host="" prev=""
+for a in "$@"; do
+  [ "$prev" = "--role" ] && role=$a
+  [ "$prev" = "--host" ] && host=$a
+  prev=$a
+done
+if [ -n "$host" ]; then
+  if [ "$role" = "reviewer" ] && [ -n "${FAKE_ESC_REMOTE:-}" ]; then
+    p=${FAKE_ESC_REMOTE%%:*} m=${FAKE_ESC_REMOTE#*:}
+    jq -nc --arg p "$p" --arg m "$m" '{selected: {provider: $p, model: $m, verdict: "allowed", headroom: 80.0, cli_args: ["--model", $m]}}'
+    exit 0
+  fi
+  none
+fi
+case "$*" in *"--avoid-family"*) none ;; esac
+ret=""
+if [ "$role" = "reviewer_light" ]; then
+  ret=${FAKE_ESC_LIGHT:-}
+elif [ "$role" = "reviewer" ]; then
+  ret=${FAKE_ESC_REVIEWER:-}
+fi
+if [ -n "$ret" ]; then
+  p=${ret%%:*} m=${ret#*:}
+  jq -nc --arg p "$p" --arg m "$m" '{selected: {provider: $p, model: $m, cli_args: ["--model", $m]}}'
+  exit 0
+fi
+none
+F
+cat > "$tmp/esc-remote-ssh" <<'F'
+#!/usr/bin/env bash
+echo "$5" >> "$FAKE/ssh-hosts"
+cat >/dev/null
+printf 'Review: PASS\nRemote escalated ok.\n'
+F
+chmod +x "$tmp/esc-remote-gate" "$tmp/esc-remote-ssh"
+run_esc_remote() {
+  local rc=0
+  rm -f "$tmp/posted" "$tmp/gate-log" "$tmp/ssh-hosts" "$tmp/run-err" "$tmp/agy-args"
+  FAKE="$tmp" FAKE_HEAD="$sha" PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o \
+    REVIEW_USAGE_GATE="$tmp/esc-remote-gate" \
+    PR_REVIEW_SSH="$tmp/esc-remote-ssh" \
+    PR_REVIEW_REMOTE_HOSTS=remotea \
+    AUTHOR_FAMILY=gemini \
+    bash "$root/script/pr-review.sh" 7 "$sha" >/dev/null 2>"$tmp/run-err" || rc=$?
+  cat "$tmp/run-err" >&2
+  return "$rc"
+}
+issue_comments_set
+FAKE_ESC_LIGHT="antigravity:gemini-helium-high" FAKE_ESC_REMOTE="claude:sonnet" FAKE_ESC_REVIEWER="antigravity:gemini-4-neon-high" run_esc_remote
+[ "$(tr '\n' ' ' < "$tmp/ssh-hosts")" = "remotea " ] || fail "escalated reviewer should route to remotea (got $(cat "$tmp/ssh-hosts" 2>/dev/null || true))"
+grep -qE -- '--role reviewer --json --host remotea (--no-ui )?--avoid-family gemini --avoid-model gemini-helium-high' "$tmp/gate-log" \
+  || fail "escalated reviewer should probe remotea with cross-family flags"
+grep -qE -- '--role reviewer --json (--no-ui )?--failed antigravity:gemini-helium-high' "$tmp/gate-log" \
+  && fail "remote cross-family hit on escalated reviewer must skip local same-family fallback"
+grep -qE "^Review: PASS head=$sha model=sonnet( patch=[^ ]+)?\$" "$tmp/posted" || fail "remote escalated reviewer posts sonnet"
+grep -q 'escalating to reviewer on remote host remotea' "$tmp/run-err" || fail "remote escalation logs host to stderr"
+
+# Negative path: remote escalated reviewer returning builder's exact agent:model is refused before SSH.
+issue_comments_set
+if FAKE_ESC_LIGHT="antigravity:gemini-helium-high" FAKE_ESC_REMOTE="antigravity:gemini-helium-high" FAKE_ESC_REVIEWER="antigravity:gemini-helium-high" run_esc_remote; then
+  fail "remote escalated reviewer must refuse builder's exact agent:model pair"
+fi
+[ ! -e "$tmp/ssh-hosts" ] || fail "refused remote self-review must not invoke ssh"
+[ ! -e "$tmp/posted" ] || fail "refused remote self-review must post nothing"
+grep -q 'cross-family reviewer unavailable; no cold review' "$tmp/run-err" || fail "refused remote self-review prints unavailable message"
+grep -q 'result=no_reviewer' "$tmp/run-err" || fail "refused remote self-review records result=no_reviewer"
+
+# #3125: REVIEW_ROLE is restored after escalation during a prefer_pair walk so a cold_review retry still probes reviewer_light.
+h_prev=1111111111111111111111111111111111111111
+cat > "$tmp/esc-agy" <<'F'
+#!/usr/bin/env bash
+model="" prev=""
+for a in "$@"; do [ "$prev" != --model ] || model=$a; prev=$a; done
+echo "$model" >> "$FAKE/agy-models"
+if [ "$model" = "gemini-3.8-flash" ]; then
+  : > "$FAKE/flash-failed"
+  echo "flash failed" >&2
+  exit 1
+fi
+printf 'Review: PASS\nRetry ok.\n'
+F
+cat > "$tmp/esc-restore-gate" <<'F'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE/gate-log"
+none() { echo '{"selected": null}'; exit 3; }
+role="" prev=""
+for a in "$@"; do [ "$prev" != --role ] || role=$a; prev=$a; done
+case "$*" in *"--avoid-family"*) none ;; esac
+if [ "$role" = "reviewer_light" ]; then
+  case "$*" in
+    *"--failed antigravity:gemini-3.8-flash"*)
+      if [ -f "$FAKE/flash-failed" ]; then
+        jq -nc '{selected: {provider: "antigravity", model: "gemini-3.8-pro", cli_args: ["--model", "gemini-3.8-pro"]}}'
+        exit 0
+      fi
+      none
+      ;;
+  esac
+  jq -nc '{selected: {provider: "antigravity", model: "gemini-3.8-flash", cli_args: ["--model", "gemini-3.8-flash"]}}'
+  exit 0
+fi
+none
+F
+cp "$tmp/agy" "$tmp/agy.bak"
+mv "$tmp/esc-agy" "$tmp/agy"
+chmod +x "$tmp/agy" "$tmp/esc-restore-gate"
+issue_comments_set "$(printf 'Review: FAIL head=%s model=sonnet\nClass: mechanical agent=claude\nfirst defect' "$h_prev")"
+rm -f "$tmp/posted" "$tmp/gate-log" "$tmp/run-err" "$tmp/agy-models" "$tmp/flash-failed"
+FAKE="$tmp" FAKE_HEAD="$sha" PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o \
+  REVIEW_USAGE_GATE="$tmp/esc-restore-gate" AUTHOR_FAMILY=gemini \
+  bash "$root/script/pr-review.sh" 7 "$sha" >/dev/null 2>"$tmp/run-err" || { cat "$tmp/run-err" >&2; fail "prefer_pair escalation must restore REVIEW_ROLE for cold_review retry"; }
+grep -qE "^Review: PASS head=$sha model=gemini-3.8-pro( patch=[^ ]+)?\$" "$tmp/posted" \
+  || fail "cold_review retry after prefer_pair escalation must still find reviewer_light candidate gemini-3.8-pro"
+[ "$(tr '\n' ' ' < "$tmp/agy-models")" = "gemini-3.8-flash gemini-3.8-pro " ] \
+  || fail "expected flash then pro retry (got $(cat "$tmp/agy-models" 2>/dev/null || true))"
+grep -qE -- '--role reviewer --json (--no-ui )?--failed antigravity:gemini-helium-high --failed antigravity:gemini-3.8-flash' "$tmp/gate-log" \
+  || fail "prefer_pair walk must have escalated to reviewer"
+# The final retry call after flash failed must start with --role reviewer_light, not leaked --role reviewer.
+tail -n 1 "$tmp/gate-log" | grep -q -- '--role reviewer_light ' \
+  || fail "final cold_review retry must query reviewer_light (got: $(tail -n 1 "$tmp/gate-log"))"
+mv "$tmp/agy.bak" "$tmp/agy"
+rm -f "$tmp/pr-body" "$tmp/esc-gate" "$tmp/esc-remote-gate" "$tmp/esc-remote-ssh" "$tmp/esc-restore-gate" "$tmp/agy" "$tmp/agy-models" "$tmp/flash-failed" "$tmp/ssh-hosts"
 
 }
 
