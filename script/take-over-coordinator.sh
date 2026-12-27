@@ -3,10 +3,11 @@
 # Hosts come from coordinator.conf in the private agent-state repo (`coordinator <name>`, ordered
 # `backup <name>` lines, names are `hostname -s`). Hand back by running the same command on the other host.
 #
-# Usage: take-over-coordinator.sh --yes [--state-dir DIR] [--dry-run] [--skip-order]
+# Usage: take-over-coordinator.sh --yes [--state-dir DIR] [--dry-run] [--skip-order] [--demote-old HOST]
 #   --yes         required; without it the plan is printed and nothing runs
 #   --dry-run     print what would happen after the read-only checks, change nothing
 #   --skip-order  continue although an earlier backup answers ssh
+#   --demote-old  explicitly run old-host shutdown (step 5) against HOST
 #   --state-dir   agent-state checkout (default $AGENT_STATE_DIR or ~/agent-state)
 #
 # Steps: 2 fetch, validate coordinator.conf and fast-forward, 3 role checks, 4 fence (coordinator.conf,
@@ -21,14 +22,15 @@ dotfiles_dir=${DOTFILES_DIR:-$(cd "$here/.." && pwd -P)}
 . "$here/lib/app-path.sh"
 
 state=${AGENT_STATE_DIR:-$HOME/agent-state}
-dry=0 yes=0 skip_order=0
+dry=0 yes=0 skip_order=0 demote_old_arg=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --yes) yes=1 ;;
     --dry-run) dry=1 ;;
     --skip-order) skip_order=1 ;;
+    --demote-old) demote_old_arg=${2:?}; shift ;;
     --state-dir) state=${2:?}; shift ;;
-    -h | --help) sed -n 2,15p "$0"; exit 0 ;;
+    -h | --help) sed -n 2,16p "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -42,9 +44,15 @@ install_auto_sh="${TAKEOVER_INSTALL_AUTOMATIONS:-$here/install-fleet-automations
 fleet_watch_config="${FLEET_WATCH_CONFIG:-$HOME/.claude/state/fleet-watch-elon.json}"
 fleet_config="$HOME/.claude/state/fleet-config.json"
 stub_config="$HOME/.config/fleet-watch/config.json"
+demoted_stamp="${TAKEOVER_DEMOTED_FILE:-$HOME/.local/state/agent-team/takeover-demoted-sha}"
+old_host_warnings=()
 
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 say() { printf '%s\n' "$*"; }
+record_old_host_warning() {
+  say "WARNING: $1"
+  old_host_warnings+=("$1")
+}
 git_s() { git -C "$state" "$@"; }
 conf() { git_s show origin/main:coordinator.conf 2>/dev/null; }
 coord_name() { conf | awk '$1 == "coordinator" { print $2; exit }'; }
@@ -61,13 +69,13 @@ with_timeout() {
   shift
   if command -v timeout >/dev/null 2>&1; then timeout "$secs" "$@"; return; fi
   if command -v gtimeout >/dev/null 2>&1; then gtimeout "$secs" "$@"; return; fi
-  "$@" &
+  "$@" <&0 &
   pid=$!
-  (sleep "$secs"; kill "$pid" 2>/dev/null) &
+  (sleep "$secs"; kill "$pid" 2>/dev/null) >/dev/null 2>&1 &
   killer=$!
   wait "$pid"
   rc=$?
-  kill "$killer" 2>/dev/null
+  kill "$killer" 2>/dev/null || true
   return $rc
 }
 ssh6() { with_timeout 8 ssh -o BatchMode=yes -o ConnectTimeout=6 "$@"; }
@@ -175,6 +183,64 @@ render_fenced_conf() { # <conf_text> <me_canon> <old>
     END { if (!done) print "coordinator " me }'
 }
 
+validate_local_json() {
+  TK_FLEET_WATCH_CONFIG="$fleet_watch_config" \
+  TK_FLEET_CONFIG="$fleet_config" \
+  TK_STUB_CONFIG="$stub_config" \
+  python3 - <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+fw_path = Path(os.environ["TK_FLEET_WATCH_CONFIG"])
+fc_path = Path(os.environ["TK_FLEET_CONFIG"])
+stub_path = Path(os.environ["TK_STUB_CONFIG"])
+
+targets = [fw_path, fc_path]
+if stub_path.exists():
+    same_file = False
+    try:
+        if fw_path.exists() and os.path.realpath(stub_path) == os.path.realpath(fw_path):
+            same_file = True
+    except OSError:
+        pass
+    if not same_file:
+        targets.append(stub_path)
+
+for path in targets:
+    if not path.exists():
+        continue
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"invalid JSON in {path}: {exc}")
+        sys.exit(1)
+    if not isinstance(data, dict):
+        print(f"expected JSON object in {path}")
+        sys.exit(1)
+PY
+}
+
+latest_fence_info() { # prints "<sha> <prev_host>" if latest fence on origin/main targets $me
+  local line sha subj new_h prev
+  line=$(git_s log -n 1 --grep='^coordinator: .* takes over from ' --format='%H %s' origin/main 2>/dev/null || true)
+  [ -n "$line" ] || return 1
+  sha=${line%% *}
+  subj=${line#* }
+  case "$subj" in
+    "coordinator: "*" takes over from "*) ;;
+    *) return 1 ;;
+  esac
+  new_h=${subj#coordinator: }
+  new_h=${new_h%% takes over from *}
+  prev=${subj##* takes over from }
+  [ "$(lower "$new_h")" = "$me" ] || return 1
+  [ -n "$prev" ] && [ "$prev" != "none" ] && [ "$(lower "$prev")" != "$me" ] || return 1
+  case "$prev" in *[!A-Za-z0-9._-]*) return 1 ;; esac
+  printf '%s %s\n' "$sha" "$prev"
+}
+
 say "Take over the coordinator role on $me (state: $state):"
 say "  2. fetch, validate coordinator.conf and fast-forward the state repo"
 say "  3. check this host is a backup and no earlier backup answers ssh"
@@ -200,6 +266,13 @@ if ! git_s cat-file -e origin/main:coordinator.conf 2>/dev/null; then
 fi
 origin_conf=$(conf)
 conf_err=$(printf '%s\n' "$origin_conf" | validate_conf_text) || stop 2 "invalid coordinator.conf in origin/main ($conf_err)" "fix coordinator.conf in $state and push, then re-run"
+if [ -n "$demote_old_arg" ]; then
+  case "$demote_old_arg" in
+    ""|*[!A-Za-z0-9._-]*) stop 2 "invalid --demote-old host '$demote_old_arg'" "pass a valid hostname" ;;
+  esac
+  [ "$(lower "$demote_old_arg")" != "$me" ] || stop 2 "--demote-old cannot be this host ($me)" "pass the old coordinator hostname"
+fi
+json_err=$(validate_local_json) || stop 2 "$json_err" "fix or remove the corrupt JSON file, then re-run"
 unpushed=$(git_s log --oneline origin/main..HEAD)
 if [ -n "$unpushed" ]; then
   say "Unpushed local commits:"; say "$unpushed"
@@ -219,12 +292,32 @@ fi
 old=$(coord_name)
 me_canon=$(canonical_host_name "$origin_conf" "$me" "$me_raw")
 already=0
+demote_host=""
+demote_fence_sha=""
 say ""
 say "== Step 3: role checks"
 if [ "$(lower "$old")" = "$me" ]; then
   already=1
-  say "This host is already the coordinator. Only restoring, reconciling config/automations, and turning on sync (steps 6 to 9)."
+  if [ -n "$demote_old_arg" ]; then
+    demote_host=$demote_old_arg
+    say "This host is already the coordinator. Running requested old-host demotion for '$demote_host' (steps 5 to 9)."
+  elif fence_info=$(latest_fence_info); then
+    fence_cand_sha=${fence_info%% *}
+    fence_cand_prev=${fence_info#* }
+    recorded_sha=""
+    [ -r "$demoted_stamp" ] && read -r recorded_sha <"$demoted_stamp" || true
+    if [ "$recorded_sha" != "$fence_cand_sha" ]; then
+      demote_host=$fence_cand_prev
+      demote_fence_sha=$fence_cand_sha
+      say "This host is already the coordinator, but old host '$demote_host' demotion is incomplete. Running steps 5 to 9."
+    else
+      say "This host is already the coordinator. Only restoring, reconciling config/automations, and turning on sync (steps 6 to 9)."
+    fi
+  else
+    say "This host is already the coordinator. Only restoring, reconciling config/automations, and turning on sync (steps 6 to 9)."
+  fi
 else
+  demote_host=${demote_old_arg:-$old}
   backups=$(conf | awk '$1 == "backup" { print $2 }')
   if ! printf '%s\n' "$backups" | tr '[:upper:]' '[:lower:]' | grep -qx "$me"; then
     stop 3 "this host is not a backup in coordinator.conf, so it cannot take over" "ask the owner to add 'backup $me' to coordinator.conf in agent-state"
@@ -261,71 +354,104 @@ fence_commit_push() {
 
 stop_remote_handoff_runner() { # <host>
   local host=$1 out rc=0
-  # Match handoff-runner[.]sh so this remote shell command never matches itself in ps output.
-  # Never uses pkill or killall: stops each matching process by PID only.
+  # Match handoff-runner[.]sh ... --[l]oop so this remote shell command never matches itself in ps output
+  # and unrelated processes mentioning handoff-runner.sh are ignored. Never uses pkill or killall:
+  # stops each matching process by PID only. Works safely under both sh and zsh (no unquoted word splitting).
   # shellcheck disable=SC2016
   out=$(ssh6 "$host" '
+    [ -n "${ZSH_VERSION:-}" ] && emulate -L sh
     q="${HANDOFF_QUEUE_FILE:-}"
     if [ -z "$q" ]; then
       sf="${FLEET_WATCH_STATE:-$HOME/.local/state/agent-team/fleet-watch.state.json}"
       q="$(dirname "$sf")/handoff-queue.jsonl"
     fi
     pidfile="$q.runner.pid"
-    pids=""
+    nl="
+"
+    pids_nl=""
+    add_pid() {
+      case "$1" in ""|*[!0-9]*) return 0 ;; esac
+      case "${nl}${pids_nl}${nl}" in
+        *"${nl}${1}${nl}"*) return 0 ;;
+      esac
+      pids_nl="${pids_nl:+$pids_nl$nl}$1"
+    }
     if [ -r "$pidfile" ]; then
       read -r pf_pid _rest <"$pidfile" || true
       case "$pf_pid" in
         ""|*[!0-9]*) ;;
         *)
-          if kill -0 "$pf_pid" 2>/dev/null && ps -p "$pf_pid" -o args= 2>/dev/null | grep -q "handoff-runner"; then
-            pids="$pf_pid"
+          if kill -0 "$pf_pid" 2>/dev/null && ps -p "$pf_pid" -o args= 2>/dev/null | grep -Eq "handoff-runner[.]sh[[:space:]]+--[l]oop([[:space:]]|$)"; then
+            add_pid "$pf_pid"
           fi
           ;;
       esac
     fi
-    ps_pids=$(ps -eo pid=,args= 2>/dev/null | awk -v self="$$" -v pp="${PPID:-0}" '\''$1 ~ /^[0-9]+$/ && $1 != self && $1 != pp && $0 ~ /handoff-runner[.]sh/ { print $1 }'\'')
-    for p in $ps_pids; do
-      case " $pids " in
-        *" $p "*) ;;
-        *) pids="${pids:+$pids }$p" ;;
-      esac
-    done
-    if [ -z "$pids" ]; then
+    ps_pids=$(ps -eo pid=,args= 2>/dev/null | awk -v self="$$" -v pp="${PPID:-0}" '\''$1 ~ /^[0-9]+$/ && $1 != self && $1 != pp && $0 ~ /handoff-runner[.]sh[[:space:]]+--[l]oop([[:space:]]|$)/ { print $1 }'\'')
+    while IFS= read -r p; do
+      add_pid "$p"
+    done <<EOF
+$ps_pids
+EOF
+    if [ -z "$pids_nl" ]; then
       echo "handoff-runner: not running"
       exit 0
     fi
-    for p in $pids; do
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
       kill -TERM "$p" 2>/dev/null || true
-    done
+    done <<EOF
+$pids_nl
+EOF
     for _ in 1 2 3 4 5 6 7 8 9 10; do
-      alive=""
-      for p in $pids; do
-        kill -0 "$p" 2>/dev/null && alive="$alive $p"
-      done
-      [ -n "$alive" ] || break
+      alive=0
+      while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        if kill -0 "$p" 2>/dev/null; then
+          alive=1
+          break
+        fi
+      done <<EOF
+$pids_nl
+EOF
+      [ "$alive" -eq 1 ] || break
       sleep 0.2
     done
     rc=0
-    for p in $pids; do
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
       if kill -0 "$p" 2>/dev/null; then
         kill -KILL "$p" 2>/dev/null || true
         sleep 0.1
         kill -0 "$p" 2>/dev/null && rc=1
       fi
-    done
+    done <<EOF
+$pids_nl
+EOF
     if [ -r "$pidfile" ]; then
       read -r pf_pid _rest <"$pidfile" || true
-      case " $pids " in
-        *" $pf_pid "*) rm -f "$pidfile" ;;
+      case "${nl}${pids_nl}${nl}" in
+        *"${nl}${pf_pid}${nl}"*)
+          if [ -n "$pf_pid" ] && ! kill -0 "$pf_pid" 2>/dev/null; then
+            rm -f "$pidfile"
+          fi
+          ;;
       esac
     fi
-    echo "handoff-runner: stopped pid(s) $pids"
+    pid_summary=$(printf "%s\n" "$pids_nl" | tr "\n" " " | sed "s/ $//")
+    if [ "$rc" -eq 0 ]; then
+      echo "handoff-runner: stopped pid(s) $pid_summary"
+    else
+      echo "handoff-runner: failed to stop all pid(s) $pid_summary"
+    fi
     exit "$rc"
   ' 2>&1) || rc=$?
   if [ "$rc" -eq 0 ]; then
     say "old host $out"
+    return 0
   else
-    say "WARNING: could not stop handoff-runner.sh on $host (exit $rc): $out"
+    record_old_host_warning "could not stop handoff-runner.sh --loop on $host (exit $rc): $out"
+    return "$rc"
   fi
 }
 
@@ -335,6 +461,7 @@ flip_remote_automations() { # <host> <dry:0|1> <projected_conf_text>
     # Read-only preview on old coordinator with projected coordinator.conf in a temporary state dir.
     # shellcheck disable=SC2016
     out=$(printf '%s\n' "$proj_conf" | ssh_long "$host" '
+      [ -n "${ZSH_VERSION:-}" ] && emulate -L sh
       ri=""
       for cand in "$HOME/dotfiles/script/install-fleet-automations.sh" "$HOME/GitHub/dotfiles/script/install-fleet-automations.sh"; do
         if [ -f "$cand" ]; then ri="$cand"; break; fi
@@ -352,7 +479,7 @@ flip_remote_automations() { # <host> <dry:0|1> <projected_conf_text>
     if [ "$rc" -eq 0 ]; then
       say "$out"
     else
-      say "WARNING: remote install-fleet-automations.sh --dry-run --install skipped on $host (exit $rc): $out"
+      record_old_host_warning "remote install-fleet-automations.sh --dry-run --install skipped on $host (exit $rc): $out"
     fi
     return 0
   fi
@@ -360,6 +487,7 @@ flip_remote_automations() { # <host> <dry:0|1> <projected_conf_text>
   # Real flip on old coordinator (best effort): fast-forward agent-state, dry-run first, then install.
   # shellcheck disable=SC2016
   out=$(ssh_long "$host" '
+    [ -n "${ZSH_VERSION:-}" ] && emulate -L sh
     rs="${REMOTE_AGENT_STATE_DIR:-$HOME/agent-state}"
     if [ ! -d "$rs/.git" ]; then
       echo "missing agent-state repo at $rs"
@@ -381,8 +509,10 @@ flip_remote_automations() { # <host> <dry:0|1> <projected_conf_text>
   if [ "$rc" -eq 0 ]; then
     say "$out"
     say "old host LaunchAgents and Orca automations flipped"
+    return 0
   else
-    say "WARNING: remote automation flip skipped or failed on $host (exit $rc): $out"
+    record_old_host_warning "remote automation flip skipped or failed on $host (exit $rc): $out"
+    return "$rc"
   fi
 }
 
@@ -405,33 +535,44 @@ if [ "$already" = 0 ]; then
     now=$(coord_name)
     [ "$(lower "$now")" = "$(lower "$old")" ] || stop 4 "coordinator changed to '$now' while this ran" "ask the owner who is coordinator now"
     fence_commit_push || stop 4 "push rejected twice" "check the origin settings, then re-run"
+    demote_fence_sha=$(git_s rev-parse HEAD 2>/dev/null || true)
+    say "ok: origin names $me_canon as coordinator. '${old:-none}' refuses on its next sync."
   else
+    demote_fence_sha=$(git_s rev-parse HEAD 2>/dev/null || true)
     say "ok: origin names $me_canon as coordinator. '${old:-none}' refuses on its next sync."
   fi
+fi
 
+if [ "$already" = 0 ] || [ -n "$demote_host" ]; then
   say ""
   say "== Step 5: decommission the old host over ssh"
-  if [ -z "$old" ]; then
+  if [ -z "$demote_host" ]; then
     say "no old coordinator recorded, nothing to stop"
   elif [ "$dry" = 1 ]; then
-    say "would run launchctl bootout for $label on $old over ssh"
-    say "would stop any running handoff-runner.sh process by PID on $old over ssh"
-    say "would run install-fleet-automations.sh --dry-run --install and --install on $old over ssh"
-    flip_remote_automations "$old" 1 "$projected_conf"
+    say "would run launchctl bootout for $label on $demote_host over ssh"
+    say "would stop any running handoff-runner.sh --loop process by PID on $demote_host over ssh"
+    say "would run install-fleet-automations.sh --dry-run --install and --install on $demote_host over ssh"
+    flip_remote_automations "$demote_host" 1 "$projected_conf"
   else
+    step5_ok=1
     # shellcheck disable=SC2016
-    ssh6 "$old" 'launchctl bootout gui/$(id -u)/'"$label"' >/dev/null 2>&1; if launchctl print gui/$(id -u)/'"$label"' >/dev/null 2>&1; then exit 3; fi' >/dev/null 2>&1
+    ssh6 "$demote_host" '[ -n "${ZSH_VERSION:-}" ] && emulate -L sh; launchctl bootout gui/$(id -u)/'"$label"' >/dev/null 2>&1; if launchctl print gui/$(id -u)/'"$label"' >/dev/null 2>&1; then exit 3; fi' >/dev/null 2>&1
     case $? in
       0)
         say "old host sync stopped"
-        stop_remote_handoff_runner "$old"
-        flip_remote_automations "$old" 0 "$projected_conf"
+        stop_remote_handoff_runner "$demote_host" || step5_ok=0
+        flip_remote_automations "$demote_host" 0 "$projected_conf" || step5_ok=0
+        if [ "$step5_ok" -eq 1 ] && [ -n "$demote_fence_sha" ]; then
+          mkdir -p "$(dirname "$demoted_stamp")"
+          printf '%s\n' "$demote_fence_sha" >"$demoted_stamp"
+        fi
         ;;
       3)
-        stop 5 "the sync is still loaded on $old" "ssh $old launchctl bootout gui/\$(id -u)/$label, then re-run here (the fence already holds $old)"
+        stop 5 "the sync is still loaded on $demote_host" "ssh $demote_host launchctl bootout gui/\$(id -u)/$label, then re-run $0 --yes (the fence already holds $demote_host; re-running finishes stopping handoff-runner.sh --loop and flipping automations)"
         ;;
       *)
-        say "WARNING: old host unreachable, fenced by coordinator.conf (skipped stopping $label, handoff-runner.sh, and install-fleet-automations.sh on $old)"
+        step5_ok=0
+        record_old_host_warning "old host unreachable, fenced by coordinator.conf (skipped stopping $label, handoff-runner.sh --loop, and install-fleet-automations.sh on $demote_host)"
         ;;
     esac
   fi
@@ -971,6 +1112,15 @@ if orca_cli:
         cfg["issue_scan"]["run"] = chosen_id
         if chosen_handle:
             cfg["issue_scan"]["from_terminal"] = chosen_handle
+        if isinstance(cfg.get("babysit"), dict):
+            old_babysit_run = str(cfg["babysit"].get("run") or "").strip()
+            if "run" in cfg["babysit"]:
+                cfg["babysit"]["run"] = chosen_id
+            if "from_terminal" in cfg["babysit"]:
+                if chosen_handle:
+                    cfg["babysit"]["from_terminal"] = chosen_handle
+                elif old_babysit_run and old_babysit_run != chosen_id:
+                    cfg["babysit"]["from_terminal"] = ""
     elif dry:
         objective = f"Coordinated from {local_host} ({time.strftime('%Y-%m-%d')})"
         print(f"would create fresh local Orca run: {orca_cli} orchestration run-create --objective {objective!r}")
@@ -994,6 +1144,11 @@ if orca_cli:
         }]
         cfg["issue_scan"]["run"] = new_id
         cfg["issue_scan"]["from_terminal"] = new_handle
+        if isinstance(cfg.get("babysit"), dict):
+            if "run" in cfg["babysit"]:
+                cfg["babysit"]["run"] = new_id
+            if "from_terminal" in cfg["babysit"]:
+                cfg["babysit"]["from_terminal"] = new_handle
         print(f"ok: created fresh local Orca run ({new_id})")
 else:
     if not isinstance(cfg.get("runs"), list):
@@ -1098,6 +1253,17 @@ else
   [ -f "$state/.sync-ok" ] || stop 9 "missing $state/.sync-ok" "touch $state/.sync-ok and re-run"
   local_coord=$(awk '$1 == "coordinator" { print tolower($2); exit }' "$state/coordinator.conf" 2>/dev/null || true)
   [ "$local_coord" = "$me" ] || stop 9 "local coordinator.conf names '$local_coord', not '$me'" "inspect $state/coordinator.conf"
+fi
+
+if [ "${#old_host_warnings[@]}" -gt 0 ]; then
+  say ""
+  say "Warnings (old-host shutdown incomplete):"
+  for w in "${old_host_warnings[@]}"; do
+    say "  * $w"
+  done
+  if [ -n "$demote_host" ]; then
+    say "  * To finish old-host demotion once reachable: $0 --yes --demote-old $demote_host"
+  fi
 fi
 
 say ""

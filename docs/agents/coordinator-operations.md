@@ -105,28 +105,28 @@ bash script/take-over-coordinator.sh --yes            # --dry-run to look first
 
 It prints its plan and refuses without `--yes`. In order, it:
 
-1. fetches and fast-forwards the agent-state checkout (`~/agent-state`, or `--state-dir`). It stops if there are unpushed commits or uncommitted changes, and lists them.
-2. checks this host is a `backup` line. If an earlier backup answers ssh it stops and names that host; run the command there, or pass `--skip-order` to continue anyway.
-3. sets `coordinator <this host>` in `coordinator.conf`, commits only that file and pushes. A rejected push is retried once after a fresh fetch. The old coordinator takes this host's place in the backup list, so it can hand back later.
-4. stops the old host's sync over ssh (6 second timeout). It reports `old host sync stopped` or `old host unreachable, fenced by coordinator.conf`. Unreachable is a pass, because step 3 already holds it.
-5. restores live state with `sync.sh pull`, keeping this host's own `~/.zshenv.local`.
-6. installs and loads only the sync LaunchAgent, then touches `.sync-ok`.
-7. runs one `sync.sh push` and prints the result.
+2. fetches and validates `origin/main:coordinator.conf` and local JSON files (`fleet-watch-elon.json`, `fleet-config.json`, and distinct `config.json`), then fast-forwards the agent-state checkout (`~/agent-state`, or `--state-dir`). It stops before any change if `coordinator.conf` is missing or invalid, local JSON is corrupt, or there are unpushed commits or uncommitted changes.
+3. checks this host is a `backup` line. If an earlier backup answers ssh it stops and names that host; run the command there, or pass `--skip-order` to continue anyway.
+4. sets `coordinator <this host>` in `coordinator.conf`, commits only that file and pushes. A rejected push is retried once after a fresh fetch. The old coordinator takes this host's place in the backup list, so it can hand back later.
+5. decommissions the old host over ssh (6 second timeout for sync and runner, 90 second timeout for automations): unloads `com.agent-state.sync`, stops any running `handoff-runner.sh --loop` process by PID only (safe under `sh` and `zsh`, ignoring unrelated processes that only mention `handoff-runner.sh`), and runs `install-fleet-automations.sh --dry-run --install` followed by `--install` so LaunchAgents (`fleet-health-*` vs `coordinator-watch`) and Orca automations flip. Unreachable old host is a pass with a repeated warning in the final summary, because step 4 already holds it.
+6. restores live state with `sync.sh pull`, keeping this host's own `~/.zshenv.local`.
+7. updates local `~/.claude/state/fleet-watch-elon.json` (including `babysit.run` and `babysit.from_terminal` when set), `fleet-config.json`, the `~/.config/fleet-watch/config.json` symlink, and verifies or creates a local Orca run.
+8. installs and loads `com.agent-state.sync.plist`, touches `.sync-ok`, and runs `install-fleet-automations.sh --dry-run --install` and `--install` locally to enable coordinator LaunchAgents and Orca automations.
+9. runs one `sync.sh push`, validates local coordinator state, and repeats any skipped or failed old-host shutdown warnings with the `--demote-old <host>` retry command.
 
-Any failure stops at that step and prints the state and the next command. Running it again is safe. On a host that is already the coordinator it only repeats the restore, the LaunchAgent and the push.
+Any failure stops at that step and prints the state and the next command. Running it again is safe. On a host that is already the coordinator, if the latest fence commit's old-host demotion has not finished (for example after a step 5 stop or unreachable host), a re-run finishes step 5 before repeating steps 6 to 9; pass `--demote-old <host>` to force step 5 against a specific host. Once demotion finishes for that fence commit, later re-runs skip step 5 and only repeat steps 6 to 9.
 
 Left for the user afterwards: pair Orca on the new host and start the coordinator agent there.
 
 ### Post-cutover workload config
 
-After moving the coordinator to a new host, update the fleet workload config and clean up the old host (for full host readiness, see [Fleet host setup guide](fleet-host-setup.md)):
+After moving the coordinator to a new host, update the fleet workload config (for full host readiness, see [Fleet host setup guide](fleet-host-setup.md)):
 
 1. **Worker placement and light-only list:** remove the old coordinator from `light_only_hosts` and move it first in `worker_placement.order` so it takes regular builds and verifications.
 2. **New coordinator headroom:** place the new coordinator last in `worker_placement.order` and reserve headroom in `host_caps` and `host_load_ceilings`.
 3. **Fleet pull peers:** update the peer host list in `~/agent-state/fleet-pull.json` so `script/fleet-pull.sh` targets the active peer hosts.
 4. **Local ship config:** create the git-ignored `script/ship.local.json` on the new coordinator with `head_checks_remote` and `verdict_from_repos`.
-5. **Stop leftover handoff runner:** stop any remaining `handoff-runner.sh` process or automation on the old coordinator host.
-6. **Verify host readiness:** run `bash script/check-fleet-host.sh` on the new coordinator (and peers) to confirm never sleep settings, Spotlight exclusions, core CLIs, and `slots.conf`.
+5. **Verify host readiness:** run `bash script/check-fleet-host.sh` on the new coordinator (and peers) to confirm never sleep settings, Spotlight exclusions, core CLIs, and `slots.conf`.
 
 ### When the old host comes back
 

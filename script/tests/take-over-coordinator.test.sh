@@ -352,7 +352,7 @@ echo "ssh $host $*" >>"$FAKE_DIR/ssh.log"
 [ -e "$FAKE_DIR/down-$host" ] && exit 255
 FAKE_HOST="$host" HOME="$FAKE_W/home-$host" LC_STATE="$FAKE_DIR/lc-$host" \
   ORCA_CLI_COMMAND="${SSH_ORCA_CLI:-$FAKE_W/bin/orca}" \
-  sh -c "$*"
+  "${SSH_SHELL:-sh}" -c "$*"
 EOF
   chmod +x "$W/bin/"*
   git init -q --bare -b main "$W/origin.git"
@@ -416,7 +416,7 @@ CONF
       "backup-a": {"dot-id-a": "id:dot-id-b", "owner/dotfiles": "id:dot-id-b", "app-id-a": "id:app-id-b", "owner/app": "id:app-id-b"}
     }
   },
-  "babysit": {"per_pass_cap": 4, "standing_verifier": {"enabled": true, "hosts": ["auto"]}},
+  "babysit": {"per_pass_cap": 4, "run": "run_coord_a_1", "from_terminal": "term_coordinator-a", "standing_verifier": {"enabled": true, "hosts": ["auto"]}},
   "work_order": {"min_active": 12, "target_workers": 18, "max_workers": 18}
 }
 JSON
@@ -476,15 +476,18 @@ PY
 world; clone_for backup-a
 # Seed partial/stale fleet-watch-elon.json on backup-a (reproducing the 2026-12-27 failover gap).
 printf '{"local_host":"backup-a","runs":[{"id":"run_coord_a_1"}],"issue_scan":{"enabled":true}}\n' >"$W/home-backup-a/.claude/state/fleet-watch-elon.json"
-# Start two isolated dummy handoff-runner processes on coordinator-a (one via pidfile, one via ps only).
+# Start two isolated dummy handoff-runner --loop processes on coordinator-a (one via pidfile, one via ps only),
+# plus one unrelated process that mentions handoff-runner.sh without --loop.
 mkdir -p "$W/home-coordinator-a/.local/state/agent-team"
 sleep 60 &
 hr_pid1=$!
 sleep 60 &
 hr_pid2=$!
+sleep 60 &
+hr_unrelated=$!
 printf '%s term_coordinator-a\n' "$hr_pid1" >"$W/home-coordinator-a/.local/state/agent-team/handoff-queue.jsonl.runner.pid"
-printf '%s bash %s/script/handoff-runner.sh --loop\n%s bash %s/script/handoff-runner.sh --loop\n' \
-  "$hr_pid1" "$root" "$hr_pid2" "$root" >"$W/fake/ps-coordinator-a"
+printf '%s bash %s/script/handoff-runner.sh --loop\n%s bash %s/script/handoff-runner.sh --loop\n%s vim %s/script/handoff-runner.sh\n' \
+  "$hr_pid1" "$root" "$hr_pid2" "$root" "$hr_unrelated" "$root" >"$W/fake/ps-coordinator-a"
 
 before=$(ohead)
 tk backup-a --yes
@@ -502,6 +505,10 @@ DESC="old host handoff-runner pidfile process was stopped by PID"
 check ok '! kill -0 "$hr_pid1" 2>/dev/null'
 DESC="old host handoff-runner ps-discovered process was stopped by PID"
 check ok '! kill -0 "$hr_pid2" 2>/dev/null'
+DESC="unrelated process mentioning handoff-runner.sh without --loop was NOT killed"
+check ok 'kill -0 "$hr_unrelated" 2>/dev/null'
+kill "$hr_unrelated" 2>/dev/null || true
+wait "$hr_unrelated" 2>/dev/null || true
 DESC="old host handoff-runner pidfile was removed"
 check test ! -e "$W/home-coordinator-a/.local/state/agent-team/handoff-queue.jsonl.runner.pid"
 DESC="pkill and killall were never invoked"; check test ! -e "$W/fake/pkill.log"
@@ -573,6 +580,8 @@ assert wp_repos["coordinator-a"]["owner/dotfiles"] == "id:dot-id-a", wp_repos["c
 # Fresh local run created because run_coord_a_1 was not homed locally
 assert fw["runs"][0]["id"] == "run_local_backup-a_1", fw["runs"]
 assert fw["issue_scan"]["run"] == "run_local_backup-a_1", fw["issue_scan"]
+assert fw["babysit"]["run"] == "run_local_backup-a_1", fw["babysit"]
+assert fw["babysit"]["from_terminal"] == "", fw["babysit"]
 PY
 
 # Rerun on backup-a is idempotent and does not create a second Orca run
@@ -599,6 +608,8 @@ tk backup-a --yes
 DESC="takeover with the old host unreachable passes"; check test "$rc" -eq 0 -a "$(ocoord)" = backup-a
 DESC="output says fenced by coordinator.conf with explicit warning naming skipped remote steps"
 check ok 'out_has "old host unreachable, fenced by coordinator.conf" && out_has "WARNING:" && out_has "handoff-runner.sh"'
+DESC="final summary repeats skipped old-host warning and prints --demote-old retry command"
+check ok 'awk "/Warnings \\(old-host shutdown incomplete\\):/,/Left for the owner:/" "$W/out" | grep -q "old host unreachable" && out_has -- "--demote-old coordinator-a"'
 rm "$W/fake/down-coordinator-a"
 echo newer >"$W/home-coordinator-a/live/mem/new.md"
 before=$(ohead); live_before=$(cd "$W/home-coordinator-a/live" && find . -type f | sort | xargs cat | shasum)
@@ -608,6 +619,16 @@ DESC="origin is unchanged by the returning host"; check test "$(ohead)" = "$befo
 DESC="the returning host's live files are intact"
 check test "$(cd "$W/home-coordinator-a/live" && find . -type f | sort | xargs cat | shasum)" = "$live_before" -a -f "$W/home-coordinator-a/live/mem/new.md"
 DESC="the returning host's repo is untouched"; check test -z "$(git -C "$W/home-coordinator-a/agent-state" status --porcelain)"
+# Re-running after the old host comes back finishes old-host demotion automatically.
+mkdir -p "$W/home-coordinator-a/.local/state/agent-team"
+sleep 60 &
+hr_ret=$!
+printf '%s term_coordinator-a\n' "$hr_ret" >"$W/home-coordinator-a/.local/state/agent-team/handoff-queue.jsonl.runner.pid"
+printf '%s bash %s/script/handoff-runner.sh --loop\n' "$hr_ret" "$root" >"$W/fake/ps-coordinator-a"
+tk backup-a --yes
+DESC="rerun after old host returns finishes demotion (stops runner, flips automations, no incomplete warning)"
+check ok 'test "$rc" -eq 0 && ! kill -0 "$hr_ret" 2>/dev/null && test "$(orca_auto_enabled coordinator-a fleet-watch)" = 0 && ! out_has "Warnings (old-host shutdown incomplete):"'
+kill "$hr_ret" 2>/dev/null || true
 
 # 4. Not a backup
 world; mkdir -p "$W/home-stranger/Library/LaunchAgents"; git clone -q -b main "$W/origin.git" "$W/home-stranger/agent-state"
@@ -646,17 +667,41 @@ printf '#!/bin/sh\necho "always rejected" >&2\nexit 1\n' >"$W/origin.git/hooks/p
 before=$(ohead); TK_ORCA_CLI="$W/bin/no-such-orca" SSH_ORCA_CLI="$W/bin/no-such-orca" tk backup-a --yes
 DESC="a second rejection stops with the state and next command"; check ok 'test "$rc" -eq 1 -a "$(ohead)" = "$before" && out_has "Next"'
 
-# 8. Rerun after a stop at step 5 is safe
+# 8. Rerun after a stop at step 5 is safe and ACTUALLY finishes old-host demotion
 world; clone_for backup-a; touch "$W/fake/stuck"
-TK_ORCA_CLI="$W/bin/no-such-orca" SSH_ORCA_CLI="$W/bin/no-such-orca" tk backup-a --yes
+mkdir -p "$W/home-coordinator-a/.local/state/agent-team"
+sleep 60 &
+s8_pid1=$!
+sleep 60 &
+s8_pid2=$!
+printf '%s term_coordinator-a\n' "$s8_pid1" >"$W/home-coordinator-a/.local/state/agent-team/handoff-queue.jsonl.runner.pid"
+printf '%s bash %s/script/handoff-runner.sh --loop\n%s bash %s/script/handoff-runner.sh --loop\n' \
+  "$s8_pid1" "$root" "$s8_pid2" "$root" >"$W/fake/ps-coordinator-a"
+tk backup-a --yes
 DESC="old host sync still loaded stops at step 5"; check ok 'test "$rc" -eq 1 -a "$(ocoord)" = backup-a && out_has "step 5" && out_has "Next"'
+DESC="step 5 stop left old host runner running until re-run"
+check ok 'kill -0 "$s8_pid1" 2>/dev/null && test "$(orca_auto_enabled coordinator-a fleet-watch)" = 1'
 after_fence=$(ohead); rm "$W/fake/stuck"
-TK_ORCA_CLI="$W/bin/no-such-orca" SSH_ORCA_CLI="$W/bin/no-such-orca" tk backup-a --yes
-DESC="rerun says this host is already the coordinator and finishes"; check ok 'test "$rc" -eq 0 && out_has "already the coordinator"'
+tk backup-a --yes
+DESC="rerun says this host is already the coordinator, finishes demotion, and exits 0"
+check ok 'test "$rc" -eq 0 && out_has "already the coordinator" && out_has "demotion is incomplete"'
+DESC="rerun actually stopped old host handoff-runner --loop PIDs and removed pidfile"
+check ok '! kill -0 "$s8_pid1" 2>/dev/null && ! kill -0 "$s8_pid2" 2>/dev/null && test ! -e "$W/home-coordinator-a/.local/state/agent-team/handoff-queue.jsonl.runner.pid"'
+DESC="rerun actually flipped old host coordinator-only automations off while keeping wrap-up-daily on"
+check ok 'test "$(orca_auto_enabled coordinator-a fleet-watch)" = 0 \
+  -a "$(orca_auto_enabled coordinator-a team-audit-daily)" = 0 \
+  -a "$(orca_auto_enabled coordinator-a team-audit-weekly)" = 0 \
+  -a "$(orca_auto_enabled coordinator-a board-sweep)" = 0 \
+  -a "$(orca_auto_enabled coordinator-a fleet-toolchain)" = 0 \
+  -a "$(orca_auto_enabled coordinator-a daily-program-1900)" = 0 \
+  -a "$(orca_auto_enabled coordinator-a wrap-up-daily)" = 1'
 DESC="rerun adds no commit before the sync push"; check test "$(git --git-dir="$W/origin.git" log --oneline "$after_fence"..main | grep -vc 'sync backup-a')" -eq 0
 DESC="rerun restored live state"; check test "$(ls "$W/home-backup-a/live/state" | wc -l | tr -d ' ')" -eq 12
-TK_ORCA_CLI="$W/bin/no-such-orca" SSH_ORCA_CLI="$W/bin/no-such-orca" tk backup-a --yes
-DESC="a third run is safe too"; check test "$rc" -eq 0
+: >"$W/fake/ssh.log"
+tk backup-a --yes
+DESC="a third run is safe too and skips redundant old-host demotion"
+check ok 'test "$rc" -eq 0 && ! grep -q "install-fleet-automations" "$W/fake/ssh.log"'
+kill "$s8_pid1" "$s8_pid2" 2>/dev/null || true
 
 # 9. Own .zshenv.local kept
 world; clone_for backup-a; echo B-own >"$W/home-backup-a/.zshenv.local"
@@ -698,12 +743,13 @@ tk backup-a --yes
 DESC="invalid coordinator.conf (missing coordinator line) exits non-zero before modifying files"
 check ok 'test "$rc" -eq 1 -a "$(ohead)" = "$before" -a ! -e "$W/home-backup-a/.claude/state/fleet-watch-elon.json" && out_has "invalid coordinator.conf"'
 
-# 14. Corrupt local fleet-watch-elon.json is refused
+# 14. Corrupt local fleet-watch-elon.json is refused BEFORE fencing or touching the old host
 world; clone_for backup-a
 printf '{not valid json\n' >"$W/home-backup-a/.claude/state/fleet-watch-elon.json"
+before=$(ohead)
 tk backup-a --yes
-DESC="corrupt local fleet-watch-elon.json exits non-zero"
-check ok 'test "$rc" -eq 1 && out_has "invalid JSON"'
+DESC="corrupt local fleet-watch-elon.json exits non-zero before fencing or stopping old host"
+check ok 'test "$rc" -eq 1 -a "$(ohead)" = "$before" -a "$(grep -c com.agent-state.sync "$W/fake/lc-coordinator-a")" -eq 1 && out_has "invalid JSON"'
 
 # 15. Unpushed commits or a dirty tree stop the takeover before the fence
 world; clone_for backup-a
@@ -713,6 +759,80 @@ DESC="unpushed local commits refuse and are printed"; check ok 'test "$rc" -eq 1
 world; clone_for backup-a; echo x >"$W/home-backup-a/agent-state/stray.txt"
 before=$(ohead); tk backup-a --yes
 DESC="a dirty tree refuses and is printed"; check ok 'test "$rc" -eq 1 -a "$(ohead)" = "$before" && out_has "stray.txt"'
+
+# 16. Multi-PID stop_remote_handoff_runner under zsh (no word-splitting bug) and narrow --loop matching
+if command -v zsh >/dev/null 2>&1; then
+  world; clone_for backup-a
+  mkdir -p "$W/home-coordinator-a/.local/state/agent-team"
+  sleep 60 &
+  z_pid1=$!
+  sleep 60 &
+  z_pid2=$!
+  sleep 60 &
+  z_unrelated=$!
+  printf '%s term_coordinator-a\n' "$z_pid1" >"$W/home-coordinator-a/.local/state/agent-team/handoff-queue.jsonl.runner.pid"
+  printf '%s bash %s/script/handoff-runner.sh --loop\n%s bash %s/script/handoff-runner.sh --loop\n%s claude -p "inspect handoff-runner.sh"\n' \
+    "$z_pid1" "$root" "$z_pid2" "$root" "$z_unrelated" >"$W/fake/ps-coordinator-a"
+  SSH_SHELL=zsh tk backup-a --yes
+  DESC="zsh remote shell stops multiple handoff-runner --loop PIDs and removes pidfile"
+  check ok 'test "$rc" -eq 0 && ! kill -0 "$z_pid1" 2>/dev/null && ! kill -0 "$z_pid2" 2>/dev/null && test ! -e "$W/home-coordinator-a/.local/state/agent-team/handoff-queue.jsonl.runner.pid"'
+  DESC="zsh remote shell leaves unrelated process mentioning handoff-runner.sh without --loop running"
+  check ok 'kill -0 "$z_unrelated" 2>/dev/null'
+  kill "$z_pid1" "$z_pid2" "$z_unrelated" 2>/dev/null || true
+  wait "$z_pid1" "$z_pid2" "$z_unrelated" 2>/dev/null || true
+else
+  echo "SKIP: zsh not installed, zsh runner-stop case not run"
+fi
+
+# 17. --demote-old rejects self hostname
+world; clone_for backup-a
+before=$(ohead); tk backup-a --yes --demote-old backup-a
+DESC="--demote-old refuses the current host hostname"
+check ok 'test "$rc" -eq 1 -a "$(ohead)" = "$before" && out_has "cannot be this host"'
+
+# 18. --dry-run preserves piped coordinator.conf even without timeout/gtimeout (bash fallback)
+world; clone_for backup-a
+mkdir -p "$W/no-timeout-bin"
+IFS=: read -r -a _path_dirs <<<"$PATH"
+for _d in "${_path_dirs[@]}"; do
+  [ -d "$_d" ] || continue
+  for _e in "$_d"/*; do
+    [ -x "$_e" ] || continue
+    _n=$(basename "$_e")
+    case "$_n" in timeout|gtimeout) continue ;; esac
+    [ -e "$W/no-timeout-bin/$_n" ] || ln -sf "$_e" "$W/no-timeout-bin/$_n"
+  done
+done
+FAKE_HOST=backup-a HOME="$W/home-backup-a" FAKE_DIR="$W/fake" FAKE_W="$W" \
+  PATH="$W/bin:$W/no-timeout-bin" \
+  AGENT_STATE_SKIP_LAUNCHCTL=1 \
+  ORCA_CLI_COMMAND="$W/bin/orca" \
+  FLEET_ORCA_APP_BIN="$W/no-app-bin" \
+  bash "$script" --dry-run >"$W/out" 2>&1
+rc=$?
+DESC="--dry-run remote automation preview succeeds without timeout/gtimeout"
+check ok 'test "$rc" -eq 0 && ! out_has "WARNING: remote install-fleet-automations.sh" && out_has "would update fleet-watch"'
+
+# 19. When babysit.run and babysit.from_terminal are unset, takeover leaves them unset
+world; clone_for backup-a
+python3 - "$W/home-coordinator-a/.claude/state/fleet-config.json" "$W/home-coordinator-a/agent-state/fleet-config.json" <<'PY'
+import json, sys
+for p in sys.argv[1:]:
+    doc = json.load(open(p))
+    doc["babysit"].pop("run", None)
+    doc["babysit"].pop("from_terminal", None)
+    json.dump(doc, open(p, "w"), indent=2)
+PY
+git -C "$W/home-coordinator-a/agent-state" commit -q --no-verify -m "drop babysit run" fleet-config.json
+git -C "$W/home-coordinator-a/agent-state" push -q origin main
+tk backup-a --yes
+DESC="unset babysit.run and babysit.from_terminal stay unset after takeover"
+check python3 - "$W/home-backup-a/.claude/state/fleet-watch-elon.json" <<'PY'
+import json, sys
+fw = json.load(open(sys.argv[1]))
+assert "run" not in fw["babysit"], fw["babysit"]
+assert "from_terminal" not in fw["babysit"], fw["babysit"]
+PY
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
