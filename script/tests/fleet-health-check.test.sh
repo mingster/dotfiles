@@ -419,6 +419,7 @@ FLEET_HEALTH_HOSTS=laok run --check
 [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "healthy LaunchAgents exit $rc"; }
 [ -z "$(alerts)" ] || fail "healthy LaunchAgents have alerts: $(alerts)"
 said "| launchagents | ok | OK |"
+said "| support_bots | skip | no support-bot-health config on host |"
 if grep -q 'com.apple.fixture' "$FAKE_HOSTS/laok/launchctl.log"; then fail "an Apple label was inspected"; fi
 no_agent_mutate laok
 if grep -Eq ' --? |–|—' "$tmp/out/fleet-health-daily.md"; then fail "dash used as punctuation in the LaunchAgents report"; fi
@@ -481,6 +482,7 @@ agent_job lalinux - 1 com.example.crash $'state = spawn scheduled\nruns = 30\nla
 FLEET_HEALTH_HOSTS=lalinux run --check
 [ "$rc" = 0 ] || fail "Linux LaunchAgents exit $rc"
 said "| launchagents | ok | OK |"
+said "| support_bots | skip | no support-bot-health config on host |"
 [ ! -s "$FAKE_HOSTS/lalinux/launchctl.log" ] || fail "Linux called launchctl"
 
 agent_home lamiss
@@ -488,6 +490,7 @@ agent_home lamiss
 FLEET_HEALTH_LAUNCHCTL="$tmp/no-such-launchctl" FLEET_HEALTH_HOSTS=lamiss run --check
 [ "$rc" = 0 ] || fail "missing launchctl exits $rc"
 said "| launchagents | ok | OK |"
+said "| support_bots | skip | no support-bot-health config on host |"
 [ ! -s "$FAKE_HOSTS/lamiss/launchctl.log" ] || fail "a missing launchctl was still called"
 
 # A host whose python3 does not run says so, not that every plist lacks a Label.
@@ -498,6 +501,48 @@ chmod +x "$FAKE_HOSTS/lanopy/bin/python3"
 FLEET_HEALTH_HOSTS=lanopy run
 said "python3: cannot read plist files"
 if grep -Fq "no Label" "$tmp/out/fleet-health-daily.md"; then fail "a broken python3 reads as a missing Label"; fi
+
+# --- Support-bot health integration (#3071): skipped without config, folded when present, recoverable only when allowed.
+sb_home="$FAKE_HOSTS/sbhost"
+healthy sbhost
+cp "$root/script/support-bot-health.sh" "$sb_home/dotfiles/script/"
+mkdir -p "$sb_home/.config/agent-team" "$sb_home/plists"
+: > "$sb_home/plists/com.example.bot.plist"
+cat > "$sb_home/bin/launchctl" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  list) [ ! -f "$HOME/sb.loaded" ] && printf 'PID Status Label\n' || printf 'PID Status Label\n200 0 com.example.bot\n' ;;
+  print) [ -f "$HOME/sb.loaded" ] || exit 113; printf 'state = running\nruns = 1\nlast exit code = 0\n' ;;
+  bootstrap) : > "$HOME/sb.loaded"; echo "bootstrapped" >> "$HOME/sb.heal.log" ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$sb_home/bin/launchctl"
+cat > "$sb_home/.config/agent-team/support-bot-health.json" <<EOF
+{"schema":1,"launchagents":[{"label":"com.example.bot","plist":"$sb_home/plists/com.example.bot.plist","require_running":true}]}
+EOF
+FLEET_HEALTH_HOSTS=sbhost FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" run --check
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "unloaded support-bot LaunchAgent exits $rc"; }
+alerts | grep -Fxq "P1 sbhost support_bots" || { alerts >&2; fail "support-bot fault not folded into fleet health"; }
+said "com.example.bot: required LaunchAgent is not loaded"
+cp -R "$root/script/lib" "$sb_home/dotfiles/script/"
+FLEET_HEALTH_HOSTS=sbhost FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" run --auto-heal
+[ "$rc" = 0 ] || { cat "$tmp/out/fleet-health-daily.md" >&2; fail "support-bot --auto-heal exits $rc"; }
+[ "$(wc -l < "$sb_home/sb.heal.log" | tr -d ' ')" = 1 ] || fail "support-bot bootstrap not run exactly once"
+said "| support_bots | ok | all configured support-bot checks pass |"
+
+# An auth (escalate) support-bot fault is folded as P1 and never triggers fleet-health-heal.
+mkdir -p "$sb_home/logs"
+printf 'returned error: 401\n' > "$sb_home/logs/prod.log"
+cat > "$sb_home/.config/agent-team/support-bot-health.json" <<EOF
+{"schema":1,"logs":[{"name":"prod","path":"$sb_home/logs/prod.log","tail_lines":50}]}
+EOF
+: > "$sb_home/sb.heal.log"
+FLEET_HEALTH_HOSTS=sbhost FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" run --auto-heal
+[ "$rc" = 1 ] || fail "escalate support-bot fault exits $rc"
+alerts | grep -Fxq "P1 sbhost support_bots" || fail "escalate support-bot fault missing from alerts"
+[ ! -s "$sb_home/sb.heal.log" ] || fail "escalate support-bot fault triggered heal"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert not [h for h in d["heals"] if h["check"]=="support_bots"], d["heals"]' "$tmp/out/fleet-health-daily.json" || fail "escalate support-bot fault entered heals"
 
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>

@@ -269,6 +269,44 @@ probe_launchagents() { # <uname -s>
   echo "launchagents_read 1"
 }
 
+probe_support_bots() { # <dotfiles>
+  local dotfiles=$1 cfg=${SUPPORT_BOT_HEALTH_CONFIG:-$HOME/.config/agent-team/support-bot-health.json} out rc=0
+  if [ ! -f "$cfg" ]; then
+    printf '%s\n' "support_bots skip" "support_bots_read 1"
+    return 0
+  fi
+  if [ ! -f "$dotfiles/script/support-bot-health.sh" ]; then
+    printf '%s\n' "support_bot P2 support-bot-health.sh missing" "support_bots_read 1"
+    return 0
+  fi
+  out=$(bounded 30 bash "$dotfiles/script/support-bot-health.sh" --if-configured --config "$cfg" --json 2>/dev/null) || rc=$?
+  if [ "$rc" != 0 ] && [ "$rc" != 1 ]; then
+    printf '%s\n' "support_bot P1 support-bot-health.sh failed (exit $rc) [heal_class=escalate]" "support_bots_read 1"
+    return 0
+  fi
+  printf '%s\n' "$out" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    faults = data.get("faults") or []
+    if data.get("status") == "skipped":
+        print("support_bots skip")
+    elif not faults:
+        print("support_bots ok")
+    else:
+        for f in faults:
+            lvl = f.get("level") or "P1"
+            kind = f.get("kind") or "check"
+            target = f.get("target") or "unknown"
+            detail = f.get("detail") or f.get("code") or "fault"
+            hc = f.get("heal_class") or "escalate"
+            print(f"support_bot {lvl} {kind}/{target}: {detail} [heal_class={hc}]")
+except (ValueError, TypeError, AttributeError):
+    print("support_bot P1 support-bot-health.sh returned invalid JSON [heal_class=escalate]")
+' 2>/dev/null || echo "support_bot P1 support-bot-health.sh output unreadable [heal_class=escalate]"
+  echo "support_bots_read 1"
+}
+
 probe_host_check() { # <dotfiles> <db targets>
   local dotfiles=$1 target args=()
   for target in $2; do args+=(--probe-tcp "$target"); done
@@ -300,6 +338,7 @@ probe_main() { # <db targets> <repo>...
     { work=$($part 2>/dev/null); [ -z "$work" ] || printf '%s\n' "$work"; } &
   done
   { work=$(probe_worktrees "$dotfiles" "$@"); [ -z "$work" ] || printf '%s\n' "$work"; echo "worktrees_read 1"; } &
+  { work=$(probe_support_bots "$dotfiles"); [ -z "$work" ] || printf '%s\n' "$work"; } &
   { work=$(probe_host_check "$dotfiles" "$db"); [ -z "$work" ] || printf '%s\n' "$work"; } &
   wait
 }
@@ -527,6 +566,20 @@ def check_launchagents(got):
     return level, "; ".join(v.split(" ", 1)[1] for v in rows)
 
 
+def check_support_bots(got):
+    """One support_bots row; gracefully skipped when host has no config file."""
+    if "support_bots_read" not in got:
+        return "P2", "support-bot health check did not finish"
+    if got.get("support_bots") == ["skip"]:
+        return "skip", "no support-bot-health config on host"
+    rows = [v for v in got.get("support_bot", []) if v.startswith(("P0 ", "P1 ", "P2 "))]
+    if not rows:
+        return "ok", "all configured support-bot checks pass"
+    level = "P0" if any(v.startswith("P0 ") for v in rows) else "P1" if any(v.startswith("P1 ") for v in rows) else "P2"
+    details = [re.sub(r"\s*\[heal_class=[^\]]+\]$", "", v.split(" ", 1)[1]) for v in rows]
+    return level, "; ".join(details)
+
+
 def check_browsers(got, facts):
     count = number(got, "orphan_browsers")
     if count is None:
@@ -643,6 +696,7 @@ def check_all(host):
         rows.append(("worktrees", *check_worktrees(got, facts)))
         rows.append(("browsers", *check_browsers(got, facts)))
         rows.append(("launchagents", *check_launchagents(got)))
+        rows.append(("support_bots", *check_support_bots(got)))
         rows.append(("claude", *check_claude(got, host, agents)))
         rows.append(("agy", *check_agy(got, agents)))
         rows.append(("gh", *login(got, "gh", "gh auth status")))
@@ -691,6 +745,8 @@ def recoverable(got, agents, facts, checks):
     dead = [name for name, state in facts.get("runners", {}).items() if state == "dead" and RUNNER_RE.fullmatch(name)]
     if dead:
         found["runners"] = [arg for name in dead for arg in ("--runner", name)]
+    if any(re.search(r"\[heal_class=(bootstrap|kickstart|recreate_terminal)\]$", v) for v in got.get("support_bot", [])):
+        found["support_bots"] = []
     return found
 
 
