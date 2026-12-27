@@ -17,8 +17,9 @@
 # Levels: P0 host unreachable, or root disk under 50 GB free. P1 root disk under 100 GB, a failed, missing or older than
 # 16 hours wrap-up-daily, a broken claude, agy, gh or codex login, a FAIL from check-fleet-host.sh (it covers
 # orca_daemon_mismatch), a dead GitHub runner, an unreachable database, a reading that is missing, or a LaunchAgent in
-# a crash loop. P2 high load, low free RAM, dead worktrees, orphan headless browsers, a LaunchAgent that is not running
-# whose last exit is not zero, a plist program that is not on disk, a plist with no Label, or a leftover disabled or bak file.
+# a crash loop. P2 high load, low free RAM, dead worktrees, orphan headless browsers, stale or corrupt host-telemetry.json
+# (>15 min), a LaunchAgent that is not running whose last exit is not zero, a plist program that is not on disk, a plist
+# with no Label, or a leftover disabled or bak file.
 #
 # --auto-heal runs script/fleet-health-heal.sh once on each host with a recoverable finding: a Claude account of another
 # organization, at 99 percent or with no reading, a Node that is missing or not the pinned one, dead worktrees, LOW_DISK,
@@ -537,6 +538,87 @@ except (ValueError, TypeError, AttributeError):
   echo "support_bots_read 1"
 }
 
+probe_telemetry() {
+  local path=${FLEET_HEALTH_TELEMETRY_PATH:-${HOST_TELEMETRY_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team/host-telemetry.json}}
+  if [ ! -e "$path" ]; then
+    printf '%s\n' "telemetry_status missing" "telemetry_read 1"
+    return 0
+  fi
+  bounded 8 python3 - "$path" "${FLEET_HEALTH_NOW:-}" <<'PY' 2>/dev/null || printf '%s\n' "telemetry_status corrupt"
+import json, math, re, sys, time
+from datetime import datetime
+
+MAX_AGE = 15 * 60
+FUTURE_SKEW = 60
+SAFE_METHOD_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
+
+def parse_epoch(raw):
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw) if math.isfinite(float(raw)) else None
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+def tri(val, yes="in", no="out"):
+    return yes if val is True else no if val is False else "unknown"
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict) or data.get("schema") != 1:
+        raise ValueError("bad schema")
+    ts = parse_epoch(data.get("generated_at_epoch"))
+    if ts is None:
+        ts = parse_epoch(data.get("generated_at"))
+    if ts is None:
+        raise ValueError("bad timestamp")
+    now_ts = float(sys.argv[2]) if sys.argv[2] else time.time()
+    age = int(now_ts - ts)
+    status = "ok" if -FUTURE_SKEW <= age <= MAX_AGE else "stale"
+    claude = data.get("claude") if isinstance(data.get("claude"), dict) else {}
+    agy = data.get("agy") if isinstance(data.get("agy"), dict) else {}
+    orca = data.get("orca") if isinstance(data.get("orca"), dict) else {}
+    print(f"telemetry_status {status}")
+    print(f"telemetry_age {age}")
+    print(f"telemetry_claude {tri(claude.get('logged_in'))}")
+    used = claude.get("weekly_used_pct")
+    if not isinstance(used, bool) and isinstance(used, (int, float)) and math.isfinite(float(used)):
+        print(f"telemetry_claude_weekly_used {float(used):g}")
+    method = claude.get("auth_method")
+    if isinstance(method, str) and SAFE_METHOD_RE.match(method.strip()):
+        print(f"telemetry_claude_method {method.strip()}")
+    expires = claude.get("expires_at")
+    if isinstance(expires, str) and ISO_RE.match(expires.strip()):
+        print(f"telemetry_claude_expires {expires.strip()}")
+    print(f"telemetry_agy {tri(agy.get('signed_in'))}")
+    pools = agy.get("pools") if isinstance(agy.get("pools"), dict) else {}
+    for pname, entry in sorted(pools.items()):
+        if not isinstance(entry, dict):
+            continue
+        safe_name = re.sub(r"[^a-z0-9-]+", "-", str(pname).lower()).strip("-")
+        if not safe_name:
+            continue
+        for win_label, pct_key, reset_key in (
+            ("wk", "weekly_remaining_pct", "weekly_resets_at"),
+            ("5h", "five_hour_remaining_pct", "five_hour_resets_at"),
+        ):
+            pct = entry.get(pct_key)
+            if isinstance(pct, bool) or not isinstance(pct, (int, float)) or not math.isfinite(float(pct)):
+                continue
+            reset = entry.get(reset_key)
+            reset_txt = reset.strip() if isinstance(reset, str) and ISO_RE.match(reset.strip()) else ""
+            print(f"agy_pool {safe_name}|{win_label}|{float(pct):g}|{reset_txt}")
+    print(f"telemetry_orca {tri(orca.get('alive'), 'alive', 'down')}")
+except (OSError, ValueError, TypeError, AttributeError):
+    print("telemetry_status corrupt")
+PY
+  echo "telemetry_read 1"
+}
+
 probe_host_check() { # <dotfiles> <db targets>
   local dotfiles=$1 target args=()
   for target in $2; do args+=(--probe-tcp "$target"); done
@@ -554,78 +636,6 @@ probe_orca_liveness() {
   else
     echo "orca_cli missing"
   fi
-}
-
-probe_telemetry() {
-  local path=${FLEET_HEALTH_TELEMETRY_PATH:-$HOME/.local/state/agent-team/host-telemetry.json}
-  if [ ! -f "$path" ]; then
-    echo "telemetry missing"
-    return 0
-  fi
-  bounded 10 python3 - "$path" "${FLEET_HEALTH_NOW:-}" <<'PY' 2>/dev/null || echo "telemetry unreadable"
-import json, sys
-from datetime import datetime
-
-path, now_raw = sys.argv[1], sys.argv[2]
-try:
-    with open(path, encoding="utf-8") as f:
-        data = json.load(f)
-except (OSError, ValueError):
-    print("telemetry unreadable")
-    sys.exit(0)
-if not isinstance(data, dict):
-    print("telemetry unreadable")
-    sys.exit(0)
-
-now_ts = float(now_raw) if now_raw else datetime.now().timestamp()
-gen = data.get("generated_at")
-if isinstance(gen, str) and gen:
-    try:
-        dt = datetime.fromisoformat(gen.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.astimezone()
-        age = max(0, int(now_ts - dt.timestamp()))
-        print(f"telemetry_age_s {age}")
-    except ValueError:
-        print("telemetry_age_s invalid")
-else:
-    print("telemetry_age_s invalid")
-
-agy = data.get("agy")
-if isinstance(agy, dict):
-    if isinstance(agy.get("signed_in"), bool):
-        print(f"telemetry_agy_signed_in {1 if agy['signed_in'] else 0}")
-    pools = agy.get("pools")
-    if isinstance(pools, dict):
-        for pname in sorted(pools):
-            p = pools[pname]
-            if not isinstance(p, dict):
-                continue
-            safe_name = "".join(c for c in str(pname) if c.isalnum() or c in "_-") or "pool"
-            w = p.get("weekly_remaining_pct")
-            h = p.get("five_hour_remaining_pct")
-            rem = []
-            if isinstance(w, (int, float)):
-                rem.append(w)
-            if isinstance(h, (int, float)):
-                rem.append(h)
-            if rem:
-                print(f"telemetry_agy_pool {safe_name} {min(rem):g}")
-
-claude = data.get("claude")
-if isinstance(claude, dict):
-    if isinstance(claude.get("logged_in"), bool):
-        print(f"telemetry_claude_logged_in {1 if claude['logged_in'] else 0}")
-    used = claude.get("weekly_used_pct")
-    if isinstance(used, (int, float)):
-        print(f"telemetry_claude_weekly_used {used:g}")
-
-orca = data.get("orca")
-if isinstance(orca, dict) and isinstance(orca.get("alive"), bool):
-    print(f"telemetry_orca_alive {1 if orca['alive'] else 0}")
-
-print("telemetry ok")
-PY
 }
 
 probe_main() { # [--tier fast|medium|deep] <db targets> <repo>...
@@ -649,6 +659,12 @@ probe_main() { # [--tier fast|medium|deep] <db targets> <repo>...
   [ -n "${FLEET_HEALTH_PATH:-}" ] || [ ! -d "$shims" ] || PATH="$shims:$PATH"
   os=$(uname -s)
   echo "os $os"
+  local telemetry_file=${FLEET_HEALTH_TELEMETRY_PATH:-${HOST_TELEMETRY_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team/host-telemetry.json}}
+  local login_parts=("probe_login gh gh auth status" "probe_login codex codex login status")
+  # Avoid probing the macOS login keychain over SSH when local host-telemetry.json is present.
+  if [ ! -e "$telemetry_file" ]; then
+    login_parts=(probe_claude_auth probe_agy_auth "${login_parts[@]}")
+  fi
   # All parts run at once. Each prints in one write when it ends, so a slow part never costs the host the others.
   if [ "$tier" = fast ]; then
     for part in "probe_resources $os" probe_orca_liveness probe_telemetry; do
@@ -665,8 +681,8 @@ probe_main() { # [--tier fast|medium|deep] <db targets> <repo>...
     { work=$(probe_host_check "$dotfiles" "$db"); [ -z "$work" ] || printf '%s\n' "$work"; } &
   else
     for part in "probe_resources $os" probe_wrap_up probe_browsers probe_runners probe_versions probe_node_pin \
-      "probe_launchagents $os" \
-      probe_claude_auth probe_agy_auth "probe_login gh gh auth status" "probe_login codex codex login status"; do
+      "probe_launchagents $os" probe_telemetry \
+      "${login_parts[@]}"; do
       # shellcheck disable=SC2086 # the parts above are fixed words
       { work=$($part 2>/dev/null); [ -z "$work" ] || printf '%s\n' "$work"; } &
     done
@@ -1037,7 +1053,92 @@ def login(got, tool, command):
     }.get(state, ("P1", f"no reading from `{command}`"))
 
 
+TELEMETRY_MAX_AGE_SEC = 15 * 60
+
+
+def check_telemetry(got, facts):
+    """One telemetry row from ~/.local/state/agent-team/host-telemetry.json. Never raises on missing or corrupt data."""
+    if "telemetry_read" not in got:
+        return "P2", "telemetry_corrupt: telemetry probe did not finish"
+    status = got.get("telemetry_status", ["missing"])[0]
+    if status == "missing":
+        return "skip", "telemetry_missing: host-telemetry.json not configured"
+    if status == "corrupt":
+        return "P2", "telemetry_corrupt: host-telemetry.json is invalid or unreadable"
+    age = number(got, "telemetry_age")
+    age_s = int(age) if age is not None else None
+    age_min = round(age_s / 60, 1) if age_s is not None else None
+    t_claude = got.get("telemetry_claude", ["unknown"])[0]
+    t_agy = got.get("telemetry_agy", ["unknown"])[0]
+    t_orca = got.get("telemetry_orca", ["unknown"])[0]
+    facts["telemetry"] = {"status": status, "age_seconds": age_s, "claude": t_claude, "agy": t_agy, "orca": t_orca}
+    if age_s is not None:
+        facts["telemetry_age_s"] = age_s
+    issues = []
+    level = "ok"
+    if status == "stale" or (age_s is not None and (age_s > TELEMETRY_MAX_AGE_SEC or age_s < -60)):
+        age_text = f"{age_min:g}m old" if age_min is not None else "age unknown"
+        if TIER != "fast":
+            return "P2", f"telemetry_stale: host-telemetry.json is {age_text} (limit 15m)"
+        level = "P2"
+        issues.append(f"telemetry_stale: host-telemetry.json is {age_text} (limit 15m)")
+    if TIER == "fast":
+        if t_agy == "out":
+            level = "P1"
+            issues.append("agy signed out")
+        for line in got.get("agy_pool", []):
+            parts = line.split("|")
+            if len(parts) >= 3:
+                try:
+                    if float(parts[2]) <= 0:
+                        level = "P1"
+                        issues.append(f"agy pool {parts[0]} ({parts[1]}) exhausted")
+                except ValueError:
+                    pass
+        if t_claude == "out":
+            level = "P1"
+            issues.append("claude logged out")
+        used_raw = (got.get("telemetry_claude_weekly_used") or [""])[0]
+        try:
+            if used_raw and float(used_raw) >= 100:
+                level = "P1"
+                issues.append("claude weekly quota exhausted")
+        except ValueError:
+            pass
+        if issues:
+            return level, "; ".join(issues)
+    age_text = f"{age_min:g}m old" if age_min is not None else "fresh"
+    return "ok", f"telemetry {age_text}, claude={t_claude}, agy={t_agy}, orca={t_orca}"
+
+
 def check_claude(got, host, agents):
+    t_status = got.get("telemetry_status", ["missing"])[0]
+    t_claude = got.get("telemetry_claude", ["unknown"])[0]
+    if t_status in ("ok", "stale"):
+        if agents and "account_mismatch" in agents["alerts"]:
+            return "P1", "account_mismatch: the usage reading belongs to another account than the other hosts, sign in again"
+        if t_status == "stale":
+            if t_claude == "in":
+                return "ok", "last host-telemetry reports logged_in (telemetry_stale)"
+            return "P2", f"telemetry_stale: last host-telemetry reported claude {t_claude}"
+        if t_claude == "out":
+            return "P1", "logged out: host-telemetry reports claude logged_in=false"
+        if t_claude == "in":
+            if agents is None:
+                return "P1", "logged in via host-telemetry, usage gate check failed"
+            gate = agents.get("claude") if isinstance(agents.get("claude"), dict) else {}
+            verdict = gate.get("verdict")
+            if verdict not in ("allowed", "blocked"):
+                return "P1", "logged in via host-telemetry, usage gate has no reading (login expired or usage unreadable)"
+            return "ok", f"logged in via host-telemetry, usage gate {verdict}"
+        return "P2", "host-telemetry reports claude status unknown"
+    if t_status == "corrupt":
+        if agents and "account_mismatch" in agents["alerts"]:
+            return "P1", "account_mismatch: the usage reading belongs to another account than the other hosts, sign in again"
+        gate = agents.get("claude") if isinstance((agents or {}).get("claude"), dict) else {}
+        if own_fresh_usage(host, gate):
+            return "ok", f"telemetry_corrupt, fresh own usage gate {gate['verdict']}"
+        return "P2", "telemetry_corrupt: claude login check skipped to avoid locked SSH keychain"
     level, detail = login(got, "claude", "claude auth status")
     if got.get("login_claude") == ["missing"]:
         return level, detail
@@ -1061,9 +1162,16 @@ def check_claude(got, host, agents):
 
 def check_claude_auth(got, host, usage_row, facts):
     """Detailed Claude CLI auth and usage-gate status without exposing tokens, cookies, emails, or org IDs."""
-    state = got.get("claude_auth_state", [""])[0]
-    method = got.get("claude_auth_method", [None])[0]
-    expires = got.get("claude_auth_expires", [None])[0]
+    t_status = got.get("telemetry_status", ["missing"])[0]
+    if t_status in ("ok", "stale", "corrupt"):
+        t_claude = got.get("telemetry_claude", ["unknown"])[0]
+        method = got.get("telemetry_claude_method", [None])[0]
+        expires = got.get("telemetry_claude_expires", [None])[0]
+        state = t_claude if t_status in ("ok", "stale") else "unknown"
+    else:
+        state = got.get("claude_auth_state", [""])[0]
+        method = got.get("claude_auth_method", [None])[0]
+        expires = got.get("claude_auth_expires", [None])[0]
     rc = got.get("claude_auth_rc", ["?"])[0]
     remote_mac = got.get("os") == ["Darwin"] and not is_local(host)
 
@@ -1104,6 +1212,23 @@ def check_claude_auth(got, host, usage_row, facts):
         if used_txt:
             bits.append(used_txt)
         return "ok", (", ".join(bits) if bits else "usage gate allowed")
+
+    if t_status == "stale":
+        if state == "in":
+            return "ok", "last host-telemetry reports logged_in (telemetry_stale)"
+        return "P2", f"telemetry_stale: last host-telemetry reported claude {state}"
+    if t_status == "corrupt":
+        if own_fresh_usage(host, usage_row):
+            ulevel, unote = usage_note()
+            lvl = "P2" if ulevel == "warn" else "ok"
+            prefix = "warn: " if lvl == "P2" else ""
+            return lvl, f"{prefix}telemetry_corrupt, fresh own usage reading, {unote}"
+        return "P2", "telemetry_corrupt: claude_auth skipped to avoid locked SSH keychain"
+    if t_status == "ok":
+        if state == "out":
+            return "P1", "logged out (host-telemetry reports logged_in=false)"
+        if state != "in":
+            return "P2", "host-telemetry reports claude status unknown"
 
     if state == "missing":
         return "P1", "claude is not installed"
@@ -1166,6 +1291,28 @@ def check_claude_auth(got, host, usage_row, facts):
 def check_agy(got, agents):
     if "agy missing" in got.get("version", []):
         return "P1", "agy is not installed"
+    t_status = got.get("telemetry_status", ["missing"])[0]
+    t_agy = got.get("telemetry_agy", ["unknown"])[0]
+    if t_status == "ok":
+        if t_agy == "out":
+            return "P1", "agy unusable: host-telemetry reports agy signed_in=false, run script/agy-signin-host.sh for it"
+        if t_agy == "in":
+            if agents is not None and agents.get("agy_usable") is False:
+                return "P1", "agy unusable: the host is marked signed out, run script/agy-signin-host.sh for it"
+            return "ok", "signed in via host-telemetry"
+        return "P2", "host-telemetry reports agy status unknown"
+    if t_status == "stale":
+        if t_agy == "in":
+            if agents is not None and agents.get("agy_usable") is False:
+                return "P1", "agy unusable: the host is marked signed out, run script/agy-signin-host.sh for it"
+            return "ok", "last host-telemetry reports signed_in (telemetry_stale)"
+        return "P2", f"telemetry_stale: last host-telemetry reported agy {t_agy}"
+    if t_status == "corrupt":
+        if agents is not None and agents.get("agy_usable") is True:
+            return "ok", "telemetry_corrupt, usable, no signed out mark"
+        if agents is not None and agents.get("agy_usable") is False:
+            return "P1", "agy unusable: the host is marked signed out, run script/agy-signin-host.sh for it"
+        return "P2", "telemetry_corrupt: agy status unreadable"
     if agents is None or agents.get("agy_usable") is None:
         return "P1", "agy sign in check failed"
     if agents["agy_usable"] is not True:
@@ -1175,10 +1322,16 @@ def check_agy(got, agents):
 
 def check_agy_auth(got, host, marked_unavailable, facts):
     """Detailed Antigravity login and quota status; distinguishes SSH locked keychain from actual sign-out."""
-    login_state = got.get("agy_login_state", [""])[0]
-    method = got.get("agy_login_method", [None])[0]
+    t_status = got.get("telemetry_status", ["missing"])[0]
+    if t_status in ("ok", "stale", "corrupt"):
+        login_state = got.get("telemetry_agy", ["unknown"])[0] if t_status in ("ok", "stale") else "unknown"
+        method = "host-telemetry" if t_status in ("ok", "stale") else None
+        usage_state = "ok" if got.get("agy_pool") else "unknown"
+    else:
+        login_state = got.get("agy_login_state", [""])[0]
+        method = got.get("agy_login_method", [None])[0]
+        usage_state = got.get("agy_usage_state", [""])[0]
     login_rc = got.get("agy_login_rc", ["?"])[0]
-    usage_state = got.get("agy_usage_state", [""])[0]
     usage_rc = got.get("agy_usage_rc", ["?"])[0]
     remote_mac = got.get("os") == ["Darwin"] and not is_local(host)
 
@@ -1207,6 +1360,28 @@ def check_agy_auth(got, host, marked_unavailable, facts):
         "pools": pools,
     }
     facts["agy_auth"] = info
+
+    if t_status in ("ok", "stale", "corrupt"):
+        if "agy missing" in got.get("version", []):
+            return "P1", "agy is not installed"
+        if marked_unavailable is True:
+            extra = f", {summary}" if summary else ""
+            return "P1", f"signed out (agy-signin marked unavailable){extra}"
+        if t_status == "stale":
+            if login_state == "in":
+                return "ok", "last host-telemetry reports signed_in (telemetry_stale)"
+            return "P2", f"telemetry_stale: last host-telemetry reported agy {login_state}"
+        if t_status == "corrupt":
+            return "P2", "telemetry_corrupt: agy_auth skipped to avoid locked SSH keychain"
+        if login_state == "out":
+            return "P1", "signed out (host-telemetry reports signed_in=false)"
+        if login_state != "in":
+            return "P2", "host-telemetry reports agy status unknown"
+        if depleted:
+            return "P1", f"signed in via host-telemetry, pool depleted: {', '.join(depleted)}, {summary}"
+        if low:
+            return "P2", f"warn: signed in via host-telemetry, low pool: {', '.join(low)}, {summary}"
+        return "ok", (f"signed in via host-telemetry, {summary}" if summary else "signed in via host-telemetry")
 
     if login_state == "missing":
         return "P1", "agy is not installed"
@@ -1298,56 +1473,11 @@ def check_runners(got, facts):
     return "ok", f"{len(runners)} GitHub runners running"
 
 
-def check_telemetry(got, facts):
-    """Summarize host-telemetry.json auth/quota without touching remote keychains."""
-    state = (got.get("telemetry") or [""])[0]
-    if state == "missing":
-        return "skip", "no host-telemetry.json on host"
-    if state != "ok":
-        return "P2", "host-telemetry.json unreadable"
-    issues = []
-    level = "ok"
-    age_raw = (got.get("telemetry_age_s") or [""])[0]
-    if age_raw.isdigit():
-        age = int(age_raw)
-        facts["telemetry_age_s"] = age
-        if age > TELEMETRY_MAX_AGE_S:
-            level = "P2"
-            issues.append(f"telemetry stale ({age}s old)")
-    else:
-        level = "P2"
-        issues.append("telemetry timestamp unreadable")
-    if (got.get("telemetry_agy_signed_in") or [""])[0] == "0":
-        level = "P1"
-        issues.append("agy signed out")
-    for line in got.get("telemetry_agy_pool", []):
-        pname, _, rem = line.partition(" ")
-        try:
-            if float(rem) <= 0:
-                level = "P1"
-                issues.append(f"agy pool {pname} exhausted")
-        except ValueError:
-            pass
-    if (got.get("telemetry_claude_logged_in") or [""])[0] == "0":
-        level = "P1"
-        issues.append("claude logged out")
-    used_raw = (got.get("telemetry_claude_weekly_used") or [""])[0]
-    try:
-        if used_raw and float(used_raw) >= 100:
-            level = "P1"
-            issues.append("claude weekly quota exhausted")
-    except ValueError:
-        pass
-    if not issues:
-        return "ok", "host-telemetry fresh and auth ok"
-    return level, "; ".join(issues)
-
-
 def check_orca_liveness(got):
     """Fast Orca liveness from telemetry or local orca CLI."""
-    tel_orca = (got.get("telemetry_orca_alive") or [""])[0]
+    tel_orca = (got.get("telemetry_orca") or [""])[0]
     cli = (got.get("orca_cli") or [""])[0]
-    if tel_orca == "0":
+    if tel_orca == "down":
         return "P1", "orca reported dead in host-telemetry.json"
     if cli == "dead":
         return "P1", "orca --version failed"
@@ -1396,6 +1526,7 @@ def check_all(host):
         rows.append(("browsers", *check_browsers(got, facts)))
         rows.append(("launchagents", *check_launchagents(got)))
         rows.append(("support_bots", *check_support_bots(got)))
+        rows.append(("telemetry", *check_telemetry(got, facts)))
         rows.append(("claude", *check_claude(got, host, agents)))
         rows.append(("claude_auth", *check_claude_auth(got, host, usage_row, facts)))
         rows.append(("agy", *check_agy(got, agents)))
