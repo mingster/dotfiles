@@ -36,8 +36,9 @@
 #                            the copy of the usage reading stay inside the 600 seconds Orca gives the automation
 # Test seams: FLEET_HEALTH_SSH (ssh), FLEET_HEALTH_AGENTS_CMD (check-fleet-agents.py), FLEET_HEALTH_LOCAL_HOST (this
 # host's name), FLEET_HEALTH_PATH (PATH of the probe), FLEET_HEALTH_USAGE_GATE (usage-gate.py),
-# FLEET_HEALTH_LAUNCHCTL (launchctl), FLEET_HEALTH_ALERT_CMD (direct push alert command),
-# FLEET_HEALTH_ALERT_CONFIG (alert config JSON), FLEET_HEALTH_GH (gh binary), FLEET_HEALTH_STATE (state JSON path),
+# FLEET_HEALTH_AGY_SIGNIN (agy-signin.py), FLEET_HEALTH_LAUNCHCTL (launchctl),
+# FLEET_HEALTH_ALERT_CMD (direct push alert command), FLEET_HEALTH_ALERT_CONFIG (alert config JSON),
+# FLEET_HEALTH_GH (gh binary), FLEET_HEALTH_STATE (state JSON path),
 # FLEET_HEALTH_TELEMETRY_PATH (host-telemetry.json path), FLEET_HEALTH_NOW (unix timestamp override).
 #
 # The same file is the probe: it is sent over ssh on stdin and run as `bash -s -- --probe <db targets> <repo>...`.
@@ -57,6 +58,230 @@ probe_login() { # <name> <command>...: prints "login_<name> in|out|timeout|missi
     case "$rc" in 0) state="in" ;; 142) state="timeout" ;; esac
   fi
   echo "login_$name $state"
+}
+
+# Runs `claude auth status` once; emits login_claude (for existing check_claude) and sanitized claude_auth_* fields.
+# Raw stdout/stderr never leave this function, so no token, cookie, email, or org identifier is printed.
+probe_claude_auth() {
+  local out errfile rc=0 state=out
+  if ! command -v claude >/dev/null 2>&1; then
+    printf '%s\n' "login_claude missing" "claude_auth_state missing"
+    return 0
+  fi
+  errfile=$(mktemp 2>/dev/null || printf '/dev/null')
+  out=$(bounded 25 claude auth status 2>"$errfile") || rc=$?
+  case "$rc" in 0) state="in" ;; 142) state="timeout" ;; esac
+  echo "login_claude $state"
+  if [ "$rc" = 142 ]; then
+    [ "$errfile" = /dev/null ] || rm -f "$errfile"
+    echo "claude_auth_state timeout"
+    return 0
+  fi
+  CLAUDE_AUTH_OUT="$out" CLAUDE_AUTH_RC="$rc" CLAUDE_AUTH_ERRFILE="$errfile" python3 -c '
+import json, os, re
+
+out = os.environ.get("CLAUDE_AUTH_OUT", "")
+rc = os.environ.get("CLAUDE_AUTH_RC", "1")
+errfile = os.environ.get("CLAUDE_AUTH_ERRFILE", "/dev/null")
+err = ""
+if errfile and errfile != "/dev/null":
+    try:
+        with open(errfile, errors="replace") as f:
+            err = f.read(4096)
+    except OSError:
+        pass
+
+KEYCHAIN_MISSING_RE = re.compile(
+    r"item not found|could not be found|errsecitemnotfound|seckeychainsearchcopynext", re.I)
+KEYCHAIN_LOCKED_RE = re.compile(
+    r"user interaction is not allowed|errsecinteractionnotallowed"
+    r"|keychain.{0,20}(?:locked|cannot be unlocked|not accessible)"
+    r"|(?:cannot|could not|unable to|failed to)\s+(?:open|unlock|access)\s+(?:the\s+)?keychain"
+    r"|ssh locked keychain", re.I)
+METHOD_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
+
+def is_keychain_locked(text):
+    return bool(text) and not KEYCHAIN_MISSING_RE.search(text) and bool(KEYCHAIN_LOCKED_RE.search(text))
+
+print(f"claude_auth_rc {rc}")
+stripped = out.strip()
+if not stripped:
+    if rc == "0":
+        print("claude_auth_state invalid_json")
+    elif KEYCHAIN_MISSING_RE.search(err):
+        print("claude_auth_state keychain_missing")
+    elif is_keychain_locked(err):
+        print("claude_auth_state keychain_locked")
+    else:
+        print("claude_auth_state error")
+    raise SystemExit(0)
+
+try:
+    doc = json.loads(stripped)
+except ValueError:
+    if rc != "0" and (KEYCHAIN_MISSING_RE.search(stripped) or KEYCHAIN_MISSING_RE.search(err)):
+        print("claude_auth_state keychain_missing")
+    elif rc != "0" and (is_keychain_locked(stripped) or is_keychain_locked(err)):
+        print("claude_auth_state keychain_locked")
+    else:
+        print("claude_auth_state invalid_json")
+    raise SystemExit(0)
+
+if not isinstance(doc, dict) or not isinstance(doc.get("loggedIn"), bool):
+    print("claude_auth_state invalid_json")
+    raise SystemExit(0)
+
+logged_in = doc["loggedIn"]
+method = doc.get("authMethod")
+expires = doc.get("loginExpiresAt")
+if logged_in and rc == "0":
+    print("claude_auth_state in")
+elif not logged_in:
+    if KEYCHAIN_MISSING_RE.search(err):
+        print("claude_auth_state keychain_missing")
+    elif rc != "0" and is_keychain_locked(err):
+        print("claude_auth_state keychain_locked")
+    else:
+        print("claude_auth_state out")
+else:
+    print("claude_auth_state error")
+
+if isinstance(method, str) and METHOD_RE.fullmatch(method.strip()):
+    print(f"claude_auth_method {method.strip()}")
+if isinstance(expires, str) and ISO_RE.fullmatch(expires.strip()):
+    print(f"claude_auth_expires {expires.strip()}")
+' 2>/dev/null || printf '%s\n' "claude_auth_rc $rc" "claude_auth_state error"
+  [ "$errfile" = /dev/null ] || rm -f "$errfile"
+}
+
+# Runs `agy login --status` and `agy usage`; emits sanitized agy_login_* and agy_pool lines.
+# Raw stdout/stderr never leave this function, so no token, cookie, or email address is printed.
+probe_agy_auth() {
+  local login_out usage_out errfile login_rc=0 usage_rc=0
+  if ! command -v agy >/dev/null 2>&1; then
+    printf '%s\n' "agy_login_state missing" "agy_usage_state missing"
+    return 0
+  fi
+  errfile=$(mktemp 2>/dev/null || printf '/dev/null')
+  login_out=$(bounded 25 agy login --status 2>"$errfile") || login_rc=$?
+  if [ "$login_rc" = 142 ]; then
+    echo "agy_login_state timeout"
+  else
+    AGY_LOGIN_OUT="$login_out" AGY_LOGIN_RC="$login_rc" AGY_ERRFILE="$errfile" python3 -c '
+import os, re
+
+out = os.environ.get("AGY_LOGIN_OUT", "")
+rc = os.environ.get("AGY_LOGIN_RC", "1")
+errfile = os.environ.get("AGY_ERRFILE", "/dev/null")
+err = ""
+if errfile and errfile != "/dev/null":
+    try:
+        with open(errfile, errors="replace") as f:
+            err = f.read(4096)
+    except OSError:
+        pass
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+combined = ANSI_RE.sub("", (out + "\n" + err)).replace("\r", "\n")
+text = " ".join(combined.split())
+low = text.lower()
+SIGNED_OUT_RE = re.compile(
+    r"not signed in|signed out|please sign in|select login method"
+    r"|authentication (?:failed|required|error)|login required|no active session"
+    r"|keychain|user interaction is not allowed|seckeychain", re.I)
+METHOD_RE = re.compile(r"\(([A-Za-z0-9 ._/-]{1,40})\)\.?\s*$")
+
+print(f"agy_login_rc {rc}")
+if rc == "0" and re.match(r"^signed in\b", ANSI_RE.sub("", out).strip(), re.I):
+    print("agy_login_state in")
+    m = METHOD_RE.search(ANSI_RE.sub("", out).strip())
+    if m:
+        print(f"agy_login_method {m.group(1).strip()}")
+elif SIGNED_OUT_RE.search(low):
+    print("agy_login_state out")
+    hint = "keychain" if re.search(r"keychain|user interaction is not allowed|seckeychain", low) else "not_signed_in"
+    print(f"agy_login_hint {hint}")
+elif rc != "0":
+    print("agy_login_state error")
+else:
+    print("agy_login_state unknown")
+' 2>/dev/null || printf '%s\n' "agy_login_rc $login_rc" "agy_login_state error"
+  fi
+  usage_out=$(bounded 25 agy usage 2>"$errfile") || usage_rc=$?
+  if [ "$usage_rc" = 142 ]; then
+    echo "agy_usage_state timeout"
+  else
+    AGY_USAGE_OUT="$usage_out" AGY_USAGE_RC="$usage_rc" AGY_ERRFILE="$errfile" python3 -c '
+import os, re
+
+out = os.environ.get("AGY_USAGE_OUT", "")
+rc = os.environ.get("AGY_USAGE_RC", "1")
+errfile = os.environ.get("AGY_ERRFILE", "/dev/null")
+err = ""
+if errfile and errfile != "/dev/null":
+    try:
+        with open(errfile, errors="replace") as f:
+            err = f.read(4096)
+    except OSError:
+        pass
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+ROW_TAB_RE = re.compile(r"^([^\t]+?)\t+([^\t]+?)\t+(\d+(?:\.\d+)?)%(?:\t+(.+))?$")
+ROW_SPC_RE = re.compile(r"^(.+?)\s{2,}(.+?)\s{2,}(\d+(?:\.\d+)?)%(?:\s{2,}(.+))?$")
+SIGNED_OUT_RE = re.compile(
+    r"not signed in|signed out|please sign in|select login method"
+    r"|authentication (?:failed|required|error)|login required|no active session"
+    r"|keychain|user interaction is not allowed|seckeychain", re.I)
+RESET_RE = re.compile(r"^[A-Za-z0-9:T+\-\s]{1,32}$")
+
+def slug_pool(name):
+    s = re.sub(r"\bmodels\b", "", name.lower()).strip()
+    s = re.sub(r"\band\b", " ", s)
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+    return s[:24] or "pool"
+
+def slug_win(name):
+    low = name.lower()
+    if "five hour" in low or "5 hour" in low or "5h" in low:
+        return "5h"
+    if "week" in low:
+        return "wk"
+    s = re.sub(r"\blimit\b|\bremaining\b", "", low).strip()
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+    return s[:16] or "quota"
+
+pools = []
+for raw_line in out.splitlines():
+    seg = ANSI_RE.sub("", raw_line.split("\r")[-1]).strip()
+    if not seg or seg.lower() == "quota:":
+        continue
+    m = ROW_TAB_RE.match(seg) or ROW_SPC_RE.match(seg)
+    if not m:
+        continue
+    pool, win, pct, reset = m.group(1).strip(), m.group(2).strip(), m.group(3), (m.group(4) or "").strip()
+    if reset and not RESET_RE.fullmatch(reset):
+        reset = ""
+    pools.append((slug_pool(pool), slug_win(win), pct, reset))
+
+print(f"agy_usage_rc {rc}")
+if pools:
+    print("agy_usage_state ok")
+    for p, w, pct, reset in pools:
+        print(f"agy_pool {p}|{w}|{pct}|{reset}")
+else:
+    low = ANSI_RE.sub("", out + "\n" + err).lower()
+    if SIGNED_OUT_RE.search(low):
+        hint = "keychain" if re.search(r"keychain|user interaction is not allowed|seckeychain", low) else "not_signed_in"
+        print("agy_usage_state out")
+        print(f"agy_usage_hint {hint}")
+    elif rc != "0":
+        print("agy_usage_state error")
+    else:
+        print("agy_usage_state empty")
+' 2>/dev/null || printf '%s\n' "agy_usage_rc $usage_rc" "agy_usage_state error"
+  fi
+  [ "$errfile" = /dev/null ] || rm -f "$errfile"
 }
 
 probe_resources() {
@@ -441,7 +666,7 @@ probe_main() { # [--tier fast|medium|deep] <db targets> <repo>...
   else
     for part in "probe_resources $os" probe_wrap_up probe_browsers probe_runners probe_versions probe_node_pin \
       "probe_launchagents $os" \
-      "probe_login claude claude auth status" "probe_login gh gh auth status" "probe_login codex codex login status"; do
+      probe_claude_auth probe_agy_auth "probe_login gh gh auth status" "probe_login codex codex login status"; do
       # shellcheck disable=SC2086 # the parts above are fixed words
       { work=$($part 2>/dev/null); [ -z "$work" ] || printf '%s\n' "$work"; } &
     done
@@ -505,12 +730,14 @@ STATE_PATH = os.path.expanduser(sys.argv[7])
 ENV = os.environ
 DISK_P0_GB, DISK_P1_GB, WRAP_UP_MAX_HOURS = 50, 100, 16
 CLAUDE_CEILING, PUBLISH_TIMEOUT = 99, 35
+CLAUDE_AUTH_EXPIRY_WARN_DAYS, LOW_HEADROOM_PCT = 7, 10
 LOAD_PER_CORE, RAM_MIN_GB = 2, 1
 TELEMETRY_MAX_AGE_S = 900
 SSH_DEBOUNCE_TICKS = 2
 HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]*")
 RUNNER_RE = re.compile(r"actions-runner[A-Za-z0-9._-]*")
 TARGET_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*:[0-9]{1,5}")
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
 _ha_path = os.path.join(HERE, "lib", "health-alert.py")
 if not os.path.isfile(_ha_path):
@@ -617,6 +844,11 @@ def probe(host):
     return got, f"ssh connected but the probe did not run (exit {rc})"
 
 
+def run_helper(cmd_path, args, timeout):
+    cmd = [sys.executable, cmd_path, *args] if cmd_path.endswith(".py") else [cmd_path, *args]
+    return run(cmd, timeout)
+
+
 def read_agents(host):
     """The claude and agy result of check-fleet-agents.py for one host, or None."""
     cmd = ENV.get("FLEET_HEALTH_AGENTS_CMD") or os.path.join(HERE, "check-fleet-agents.py")
@@ -628,6 +860,79 @@ def read_agents(host):
         return row if isinstance(row["alerts"], list) else None
     except (ValueError, KeyError, IndexError, TypeError):
         return None
+
+
+def read_usage_gate(host):
+    """Sanitized Claude row from `usage-gate.py show --provider claude --json`, or None."""
+    gate = ENV.get("FLEET_HEALTH_USAGE_GATE") or os.path.join(HERE, "usage-gate.py")
+    out, rc = run_helper(gate, ["show", "--host", host, "--provider", "claude", "--json"], min(TIMEOUT, 30))
+    if rc != 0 or not out.strip():
+        return None
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return None
+    row = None
+    if isinstance(data, list):
+        row = next((r for r in data if isinstance(r, dict) and r.get("provider") == "claude"), None)
+    elif isinstance(data, dict) and (data.get("provider") == "claude" or "verdict" in data):
+        row = data
+    if not isinstance(row, dict):
+        return None
+    verdict = row.get("verdict")
+    if verdict not in ("allowed", "blocked", "unknown"):
+        return None
+    num = lambda k: float(row[k]) if isinstance(row.get(k), (int, float)) and not isinstance(row.get(k), bool) else None
+    raw_reason = str(row.get("reason") or "")
+    reason = clean(EMAIL_RE.sub("[redacted]", raw_reason))[:80] if raw_reason else ""
+    paused = bool(row.get("paused")) or (verdict == "blocked" and "paused" in raw_reason.lower())
+    return {
+        "verdict": verdict,
+        "headroom": num("headroom"),
+        "weekly_used": num("weekly_used"),
+        "ceiling": num("ceiling"),
+        "paused": paused,
+        "reason": reason,
+        "source": str(row.get("source") or ""),
+        "carried": bool(row.get("carried")),
+    }
+
+
+def own_fresh_usage(host, row):
+    """True when a usage-gate row is this host's own fresh, non-carried, non-peer reading."""
+    if not isinstance(row, dict) or row.get("verdict") not in ("allowed", "blocked"):
+        return False
+    if row.get("carried"):
+        return False
+    source = str(row.get("source") or "")
+    if source.startswith("same-org-peer:"):
+        return False
+    return source.startswith("ssh:") or source.lower().endswith(f"/hosts/{host.lower()}/claude-rate-limits.json")
+
+
+def usage_source_kind(host, row):
+    """Classify a usage-gate row's provenance for messages without exposing raw source."""
+    if not isinstance(row, dict):
+        return "none"
+    if row.get("carried"):
+        return "carried"
+    source = str(row.get("source") or "")
+    if source.startswith("same-org-peer:"):
+        return "peer"
+    if own_fresh_usage(host, row):
+        return "own"
+    return "other"
+
+
+def read_agy_unavailable(host):
+    """True if agy-signin.py marks host unavailable, False if not, None on error."""
+    cmd = ENV.get("FLEET_HEALTH_AGY_SIGNIN") or os.path.join(HERE, "agy-signin.py")
+    _, rc = run_helper(cmd, ["unavailable", host], 15)
+    if rc == 0:
+        return True
+    if rc == 1:
+        return False
+    return None
 
 
 def number(got, key):
@@ -747,13 +1052,115 @@ def check_claude(got, host, agents):
         return "P1", f"{detail}, usage gate has no reading (login expired or usage unreadable)"
     # usage-gate.py names a reading from the host itself "ssh:<host> ...", and its cached copy by the host's own file. One
     # borrowed from another host is "same-org-peer:<other>" and proves nothing about this login.
-    source = str(gate.get("source", ""))
-    own_reading = source.startswith("ssh:") or source.endswith(f"/hosts/{host}/claude-rate-limits.json")
     if got.get("login_claude") == ["out"] and got["os"] == ["Darwin"] and not is_local(host) \
-            and own_reading and not gate.get("carried"):
+            and own_fresh_usage(host, gate):
         # ssh cannot open a Mac's login keychain, so "logged out" proves nothing there. The host's own fresh reading does.
         return "ok", f"fresh usage reading from the host, usage gate {verdict} (ssh cannot read the Mac keychain)"
     return level, f"{detail}, usage gate {verdict}"
+
+
+def check_claude_auth(got, host, usage_row, facts):
+    """Detailed Claude CLI auth and usage-gate status without exposing tokens, cookies, emails, or org IDs."""
+    state = got.get("claude_auth_state", [""])[0]
+    method = got.get("claude_auth_method", [None])[0]
+    expires = got.get("claude_auth_expires", [None])[0]
+    rc = got.get("claude_auth_rc", ["?"])[0]
+    remote_mac = got.get("os") == ["Darwin"] and not is_local(host)
+
+    info = {
+        "state": state or "unknown",
+        "logged_in": state == "in",
+        "ssh_keychain_locked": False,
+        "auth_method": method,
+        "login_expires_at": expires,
+        "expires_in_days": None,
+        "usage_verdict": usage_row["verdict"] if usage_row else None,
+        "headroom": usage_row["headroom"] if usage_row else None,
+        "weekly_used": usage_row["weekly_used"] if usage_row else None,
+        "paused": usage_row["paused"] if usage_row else False,
+    }
+    facts["claude_auth"] = info
+
+    def usage_note():
+        if usage_row is None:
+            return "warn", "usage gate unreadable"
+        verdict = usage_row["verdict"]
+        hr, used, ceiling = usage_row["headroom"], usage_row["weekly_used"], usage_row["ceiling"]
+        used_txt = (f"{used:g}%/{ceiling:g}% used" if used is not None and ceiling is not None
+                    else f"{used:g}% used" if used is not None else "")
+        if verdict == "blocked":
+            if usage_row["paused"]:
+                return "warn", f"paused ({usage_row['reason'] or 'usage gate blocked'})"
+            extra = f", {used_txt}" if used_txt else ""
+            return "warn", f"usage gate blocked{extra}"
+        if verdict == "unknown":
+            return "warn", "usage gate unknown"
+        if hr is not None and hr < LOW_HEADROOM_PCT:
+            extra = f" ({used_txt})" if used_txt else ""
+            return "warn", f"low headroom {hr:g}%{extra}"
+        bits = []
+        if hr is not None:
+            bits.append(f"headroom {hr:g}%")
+        if used_txt:
+            bits.append(used_txt)
+        return "ok", (", ".join(bits) if bits else "usage gate allowed")
+
+    if state == "missing":
+        return "P1", "claude is not installed"
+    if state == "timeout":
+        return "P1", "claude auth status hit its time limit"
+    if state == "invalid_json":
+        return "P1", "malformed claude auth status JSON"
+    if state == "keychain_missing":
+        return "P1", "claude credential not found in keychain"
+    if state in ("out", "keychain_locked"):
+        ulevel, unote = usage_note()
+        if remote_mac and own_fresh_usage(host, usage_row):
+            info["ssh_keychain_locked"] = True
+            lvl = "P2" if ulevel == "warn" else "ok"
+            prefix = "warn: " if lvl == "P2" else ""
+            return lvl, f"{prefix}ssh locked keychain, {unote}"
+        kind = usage_source_kind(host, usage_row)
+        prov = {"peer": "same-org-peer reading", "carried": "carried reading"}.get(kind)
+        if state == "keychain_locked":
+            if remote_mac:
+                detail = f"keychain locked, no own fresh reading ({prov}, {unote})" if prov else f"keychain locked, {unote}"
+                return "P1", detail
+            return "P1", "claude auth status failed (keychain error)"
+        if prov:
+            return "P1", f"logged out (loggedIn=false), {prov}, {unote}"
+        return "P1", f"logged out (loggedIn=false), {unote}"
+    if state != "in":
+        return "P1", f"claude auth status failed (exit {rc})"
+
+    label = f"logged in ({method})" if method else "logged in"
+    parts, warns, fails = [label], [], []
+    if expires:
+        try:
+            exp_dt = datetime.fromisoformat(expires[:-1] + "+00:00" if expires.endswith("Z") else expires)
+            days_left = (exp_dt - datetime.now().astimezone()).total_seconds() / 86400
+            info["expires_in_days"] = round(days_left, 1)
+            if days_left <= 0:
+                fails.append("login expired")
+            elif days_left <= CLAUDE_AUTH_EXPIRY_WARN_DAYS:
+                span = "under 1d" if days_left < 1 else f"{int(days_left)}d"
+                warns.append(f"login expires in {span}")
+            else:
+                parts.append(f"expires in {int(days_left)}d")
+        except ValueError:
+            warns.append("login expiry unreadable")
+
+    ulevel, unote = usage_note()
+    if ulevel == "warn":
+        warns.append(unote)
+    else:
+        parts.append(unote)
+
+    if fails:
+        return "P1", ", ".join(fails + warns + parts)
+    if warns:
+        return "P2", "warn: " + ", ".join(warns + parts)
+    return "ok", ", ".join(parts)
 
 
 def check_agy(got, agents):
@@ -764,6 +1171,83 @@ def check_agy(got, agents):
     if agents["agy_usable"] is not True:
         return "P1", "agy unusable: the host is marked signed out, run script/agy-signin-host.sh for it"
     return "ok", "usable, no signed out mark"
+
+
+def check_agy_auth(got, host, marked_unavailable, facts):
+    """Detailed Antigravity login and quota status; distinguishes SSH locked keychain from actual sign-out."""
+    login_state = got.get("agy_login_state", [""])[0]
+    method = got.get("agy_login_method", [None])[0]
+    login_rc = got.get("agy_login_rc", ["?"])[0]
+    usage_state = got.get("agy_usage_state", [""])[0]
+    usage_rc = got.get("agy_usage_rc", ["?"])[0]
+    remote_mac = got.get("os") == ["Darwin"] and not is_local(host)
+
+    pools = []
+    for raw in got.get("agy_pool", []):
+        pieces = raw.split("|", 3)
+        if len(pieces) != 4:
+            continue
+        pname, win, pct_str, reset = pieces
+        try:
+            pct = float(pct_str)
+        except ValueError:
+            continue
+        pools.append({"pool": pname, "window": win, "remaining_pct": pct, "resets_at": reset or None})
+
+    summary = ", ".join(f"{p['pool']} {p['window']}={p['remaining_pct']:g}%" for p in pools)
+    depleted = [f"{p['pool']} {p['window']}" for p in pools if p["remaining_pct"] <= 0]
+    low = [f"{p['pool']} {p['window']} ({p['remaining_pct']:g}%)" for p in pools if 0 < p["remaining_pct"] < LOW_HEADROOM_PCT]
+
+    info = {
+        "login_state": login_state or "unknown",
+        "auth_method": method,
+        "marked_unavailable": marked_unavailable,
+        "ssh_keychain_locked": False,
+        "usage_state": usage_state or "unknown",
+        "pools": pools,
+    }
+    facts["agy_auth"] = info
+
+    if login_state == "missing":
+        return "P1", "agy is not installed"
+    if login_state == "timeout":
+        return "P1", "agy login --status hit its time limit"
+    if marked_unavailable is True:
+        extra = f", {summary}" if summary else ""
+        return "P1", f"signed out (agy-signin marked unavailable){extra}"
+    if login_state == "out":
+        if remote_mac and marked_unavailable is False:
+            info["ssh_keychain_locked"] = True
+            note = "ssh locked keychain (not signed in over ssh, agy-signin not unavailable)"
+            if depleted:
+                return "P1", f"pool depleted: {', '.join(depleted)}, {note}"
+            if low:
+                return "P2", f"warn: low pool: {', '.join(low)}, {note}"
+            return "ok", (f"{note}, {summary}" if summary else note)
+        suffix = " (agy-signin check failed)" if marked_unavailable is None else ""
+        extra = f", {summary}" if summary else ""
+        return "P1", f"signed out{suffix}{extra}"
+    if login_state != "in":
+        return "P1", (f"agy login --status failed (exit {login_rc})" if login_state == "error"
+                      else "agy login --status output unreadable")
+
+    signed = f"signed in ({method})" if method else "signed in"
+    if depleted:
+        return "P1", f"{signed}, pool depleted: {', '.join(depleted)}, {summary}"
+    if low:
+        return "P2", f"warn: {signed}, low pool: {', '.join(low)}, {summary}"
+    if usage_state == "ok" and summary:
+        return "ok", f"{signed}, {summary}"
+    if usage_state == "timeout":
+        return "P2", f"warn: {signed}, agy usage hit its time limit"
+    if usage_state == "out":
+        if remote_mac and marked_unavailable is False:
+            info["ssh_keychain_locked"] = True
+            return "ok", f"{signed}, agy usage blocked by ssh locked keychain"
+        return "P1", f"{signed}, agy usage reports signed out"
+    if usage_state == "error":
+        return "P2", f"warn: {signed}, agy usage failed (exit {usage_rc})"
+    return "P2", f"warn: {signed}, agy usage unreadable"
 
 
 def check_codex(got):
@@ -875,12 +1359,20 @@ def check_orca_liveness(got):
 def check_all(host):
     """One host's report row."""
     if TIER == "deep":
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            probing, asking = pool.submit(probe, host), pool.submit(read_agents, host)
-            (got, problem), agents = probing.result(), asking.result()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            probing = pool.submit(probe, host)
+            asking = pool.submit(read_agents, host)
+            gating = pool.submit(read_usage_gate, host)
+            agy_mark = pool.submit(read_agy_unavailable, host)
+            (got, problem) = probing.result()
+            agents = asking.result()
+            usage_row = gating.result()
+            agy_unavailable = agy_mark.result()
     else:
         got, problem = probe(host)
         agents = None
+        usage_row = None
+        agy_unavailable = None
     facts, rows = {}, []
     if problem:
         rows.append(("ssh", "P0", f"unreachable: {problem}"))
@@ -905,7 +1397,9 @@ def check_all(host):
         rows.append(("launchagents", *check_launchagents(got)))
         rows.append(("support_bots", *check_support_bots(got)))
         rows.append(("claude", *check_claude(got, host, agents)))
+        rows.append(("claude_auth", *check_claude_auth(got, host, usage_row, facts)))
         rows.append(("agy", *check_agy(got, agents)))
+        rows.append(("agy_auth", *check_agy_auth(got, host, agy_unavailable, facts)))
         rows.append(("gh", *login(got, "gh", "gh auth status")))
         rows.append(("codex", *check_codex(got)))
         rows += check_host(got)
@@ -1000,38 +1494,79 @@ def share_reading(host, reason):
     return ", shared reading sent" if rc == 0 else ", the shared reading could not be sent"
 
 
-def heal(host, heal_attempts):
-    """One bounded recovery pass on the host, enforcing persistent heal_attempts."""
+def heal(host):
+    """One bounded recovery pass on the host, atomically claiming each fp under flock before executing."""
     found = RECOVERABLE[host]
     to_heal = {}
     escalated = []
+    claimed_fps = []
+    ts = now_iso()
     for check, extra in found.items():
         if check == "support_bots":
             to_heal[check] = extra
             continue
         fps = heal_fingerprints_for(host, check, extra)
         if check == "runners":
-            pending = [(name, code, fp) for name, code, fp in fps if ha.get_heal_attempt(heal_attempts, fp) is None]
-            for name, _, fp in fps:
-                prev = ha.get_heal_attempt(heal_attempts, fp)
-                if prev is not None:
-                    when = prev.get("attempted_at") or "earlier run"
-                    escalated.append({"host": host, "check": check, "action": f"restart GitHub runner {name}",
+            pending = []
+            for name, code, fp in fps:
+                action = f"restart GitHub runner {name}"
+                try:
+                    claimed, prev = ha.claim_heal_attempt(
+                        STATE_PATH,
+                        fp,
+                        {"kind": check, "target": name, "code": code, "action": action, "status": "in_progress", "detail": "claimed by active heal pass"},
+                        attempted_at=ts,
+                        host=host,
+                        label="fleet-health-check",
+                        prefix=".fleet-health-state.",
+                    )
+                except OSError as exc:
+                    print(f"fleet-health-check: cannot lock/write heal ledger {STATE_PATH}: {exc.strerror}", file=sys.stderr)
+                    escalated.append({"host": host, "check": check, "action": action,
+                                      "status": "escalate", "detail": "heal ledger unavailable; cannot safely verify prior attempts"})
+                    continue
+                if claimed:
+                    pending.append((name, code, fp))
+                    claimed_fps.append(fp)
+                else:
+                    when = (prev or {}).get("attempted_at") or "earlier run"
+                    escalated.append({"host": host, "check": check, "action": action,
                                       "status": "escalate", "detail": f"heal already attempted once at {when}; escalate"})
             if pending:
                 to_heal[check] = [arg for name, _, _ in pending for arg in ("--runner", name)]
-        else:
-            prev = ha.get_heal_attempt(heal_attempts, fps[0][2]) if fps else None
-            if prev is not None:
-                when = prev.get("attempted_at") or "earlier run"
+        elif fps:
+            target, code, fp = fps[0]
+            try:
+                claimed, prev = ha.claim_heal_attempt(
+                    STATE_PATH,
+                    fp,
+                    {"kind": check, "target": target, "code": code, "action": check, "status": "in_progress", "detail": "claimed by active heal pass"},
+                    attempted_at=ts,
+                    host=host,
+                    label="fleet-health-check",
+                    prefix=".fleet-health-state.",
+                )
+            except OSError as exc:
+                print(f"fleet-health-check: cannot lock/write heal ledger {STATE_PATH}: {exc.strerror}", file=sys.stderr)
+                escalated.append({"host": host, "check": check, "action": "escalate",
+                                  "status": "escalate", "detail": "heal ledger unavailable; cannot safely verify prior attempts"})
+                continue
+            if claimed:
+                claimed_fps.append(fp)
+                to_heal[check] = extra
+            else:
+                when = (prev or {}).get("attempted_at") or "earlier run"
                 escalated.append({"host": host, "check": check, "action": "escalate",
                                   "status": "escalate", "detail": f"heal already attempted once at {when}; escalate"})
-            else:
-                to_heal[check] = extra
+        else:
+            to_heal[check] = extra
     if not to_heal:
-        return escalated
+        return escalated, claimed_fps
 
-    args = ["--budget", str(HEAL_TIMEOUT), "--host", host, "--org", ORG, *(["--coordinator"] if is_local(host) else [])]
+    args = ["--budget", str(HEAL_TIMEOUT), "--host", host, "--org", ORG]
+    if is_local(host):
+        args += ["--coordinator", "--state", STATE_PATH]
+        args += [arg for fp in claimed_fps for arg in ("--claimed-fp", fp)]
     if set(to_heal) & {"disk", "worktrees", "wrap_up"}:
         args += [arg for repo in REPOS for arg in ("--repo", repo)]
     out, _ = run_on(host, "fleet-health-heal.sh", args + [arg for extra in to_heal.values() for arg in extra] + list(to_heal),
@@ -1049,16 +1584,15 @@ def heal(host, heal_attempts):
         if not any(h["check"] == check for h in heals):
             heals.append({"host": host, "check": check, "action": "recovery pass", "status": "failed",
                           "detail": "the pass gave no result for this check"})
-    return heals
+    return heals, claimed_fps
 
 
-def record_fleet_heals(heals, heal_attempts, pre_recoverable):
-    """Persist healed/failed attempts (never deferred/escalate) into coordinator heal_attempts."""
+def record_fleet_heals(heals, heal_attempts, pre_recoverable, claimed_set):
+    """Persist healed/failed attempts and release deferred claims that this run acquired."""
     changed = False
     ts = now_iso()
+    finalized = set()
     for h in heals:
-        if h["status"] not in ("healed", "failed"):
-            continue
         host, check = h["host"], h["check"]
         if check == "support_bots":
             continue
@@ -1067,15 +1601,29 @@ def record_fleet_heals(heals, heal_attempts, pre_recoverable):
         if check == "runners":
             runner_name = h["action"].split()[-1] if h["action"] else ""
             fps = [item for item in fps if item[0] == runner_name]
-        for target, code, fp in fps:
-            ha.record_heal_attempt(
-                heal_attempts,
-                fp,
-                {"kind": check, "target": target, "code": code, "action": h["action"], "status": h["status"], "detail": h["detail"]},
-                attempted_at=ts,
-                host=host,
-            )
-            changed = True
+        if h["status"] in ("healed", "failed"):
+            for target, code, fp in fps:
+                ha.record_heal_attempt(
+                    heal_attempts,
+                    fp,
+                    {"kind": check, "target": target, "code": code, "action": h["action"], "status": h["status"], "detail": h["detail"]},
+                    attempted_at=ts,
+                    host=host,
+                )
+                finalized.add(fp)
+                changed = True
+        elif h["status"] == "deferred":
+            for _, _, fp in fps:
+                if fp in claimed_set and fp not in finalized and fp in heal_attempts:
+                    del heal_attempts[fp]
+                    changed = True
+    # Any claimed fp with no matching heal line (unexpected) is left as failed/recorded or released cleanly.
+    for fp in claimed_set:
+        if fp not in finalized and fp in heal_attempts:
+            entry = heal_attempts[fp]
+            if isinstance(entry, dict) and entry.get("status") == "in_progress":
+                del heal_attempts[fp]
+                changed = True
     return changed
 
 
@@ -1100,19 +1648,32 @@ def load_alert_config():
 
 
 def update_ssh_strikes(hosts, state):
-    """Track consecutive unreachable SSH ticks per host. Returns (changed, debounced_hosts)."""
-    strikes = state.setdefault("ssh_strikes", {})
-    if not isinstance(strikes, dict):
-        strikes = {}
-        state["ssh_strikes"] = strikes
+    """Track consecutive unreachable SSH ticks per host per tier. Returns (changed, debounced_hosts)."""
+    if TIER == "fast":
+        strikes = state.setdefault("ssh_strikes", {})
+        if not isinstance(strikes, dict):
+            strikes = {}
+            state["ssh_strikes"] = strikes
+    else:
+        by_tier = state.setdefault("ssh_strikes_by_tier", {})
+        if not isinstance(by_tier, dict):
+            by_tier = {}
+            state["ssh_strikes_by_tier"] = by_tier
+        strikes = by_tier.setdefault(TIER, {})
+        if not isinstance(strikes, dict):
+            strikes = {}
+            by_tier[TIER] = strikes
+    all_strike_maps = [state.get("ssh_strikes")] + list((state.get("ssh_strikes_by_tier") or {}).values()) \
+        if isinstance(state.get("ssh_strikes_by_tier"), dict) else [state.get("ssh_strikes")]
     changed = False
     debounced = set()
     for h in hosts:
         host = h["host"]
         if h["reachable"]:
-            if host in strikes:
-                del strikes[host]
-                changed = True
+            for sm in all_strike_maps:
+                if isinstance(sm, dict) and host in sm:
+                    del sm[host]
+                    changed = True
             continue
         count = int(strikes.get(host, 0)) + 1
         strikes[host] = count
@@ -1254,85 +1815,94 @@ HEAL_TIMEOUT = max(int(seconds("FLEET_HEALTH_HEAL_TIMEOUT", 280)), 1)
 RECOVERABLE = {}  # host: what recoverable() found in its last check
 REPORT_BASE = "fleet-health-daily" if TIER == "deep" else f"fleet-health-{TIER}"
 
-state_dirty = False
-state = ha.load_state(STATE_PATH, label="fleet-health-check") if (AUTO_HEAL or DO_ALERT or TIER == "fast") else {"schema": 1, "active": {}, "heal_attempts": {}}
-heal_attempts = state.setdefault("heal_attempts", {})
-
 with ThreadPoolExecutor(max_workers=len(HOSTS)) as pool:
     hosts = list(pool.map(check_all, HOSTS))
     pre_recoverable = {k: dict(v) for k, v in RECOVERABLE.items()}
     heals = []
+    claimed_all = set()
     sick = [host for host in HOSTS if RECOVERABLE[host]] if AUTO_HEAL else []
     if sick:
         # The organization every host should use is the one of the Claude account active on this host.
         ORG = run_on(LOCAL, "fleet-health-heal.sh", ["--active-org"], 25)[0].strip() \
             if any("claude" in RECOVERABLE[host] for host in sick) else ""
-        heals = [h for rows in pool.map(lambda h: heal(h, heal_attempts), sick) for h in rows]
+        heal_results = list(pool.map(heal, sick))
+        heals = [h for rows, _ in heal_results for h in rows]
+        claimed_all = {fp for _, fps in heal_results for fp in fps}
         ran_hosts = [host for host in sick if any(h["status"] != "escalate" for h in heals if h["host"] == host)]
         if ran_hosts:
             again = dict(zip(ran_hosts, pool.map(check_all, ran_hosts)))
             hosts = [again.get(h["host"], h) for h in hosts]
             confirm(heals, again)
-        if record_fleet_heals(heals, heal_attempts, pre_recoverable):
-            state_dirty = True
 
 debounced_ssh = set()
-if AUTO_HEAL or DO_ALERT or TIER == "fast":
-    strikes_changed, debounced_ssh = update_ssh_strikes(hosts, state)
-    if strikes_changed:
-        state_dirty = True
-
-evaluated_checks = {h["host"]: {c["name"] for c in h["checks"]} for h in hosts}
-if AUTO_HEAL or DO_ALERT:
-    active_heal_fps = set()
-    for h in hosts:
-        host = h["host"]
-        for check, extra in RECOVERABLE.get(host, {}).items():
-            for _, _, fp in heal_fingerprints_for(host, check, extra):
-                active_heal_fps.add(fp)
-    cleared_by_host = {}
-    for fp, entry in heal_attempts.items():
-        if fp in active_heal_fps or not isinstance(entry, dict):
-            continue
-        ehost, ekind = entry.get("host"), entry.get("kind")
-        if ehost and ekind in evaluated_checks.get(ehost, set()):
-            cleared_by_host.setdefault(ehost, []).append(fp)
-    pruned = ha.prune_cleared_attempts(
-        heal_attempts,
-        active_heal_fps,
-        scope_filter=lambda e: e.get("kind") in evaluated_checks.get(e.get("host"), set()),
-    )
-    if pruned:
-        state_dirty = True
-        clear_remote_attempts(cleared_by_host)
-
 alerts_sent = 0
 recoveries_sent = 0
-if DO_ALERT:
-    alert_faults = build_alert_faults(hosts, debounced_ssh)
-    alerts_sent, recoveries_sent = ha.process_alerts(
-        LOCAL,
-        alert_faults,
-        state,
-        load_alert_config(),
-        alert_cmd_env=ENV.get("FLEET_HEALTH_ALERT_CMD") or "",
-        gh_bin=ENV.get("FLEET_HEALTH_GH") or "gh",
-        env_prefix="FLEET_HEALTH",
-        marker_prefix="fleet-health-fp",
-        default_labels=["P1", "fleet-health"],
-        default_prefix="[fleet-health]",
-        label="fleet-health-check",
-        timestamp=now_iso(),
-        env=ENV,
-        scope_filter=lambda prev: prev.get("kind") in evaluated_checks.get(prev.get("host"), set()),
-    )
-    state_dirty = True
-
-if state_dirty:
+cleared_by_host = {}
+evaluated_checks = {h["host"]: {c["name"] for c in h["checks"]} for h in hosts}
+need_state = AUTO_HEAL or DO_ALERT or TIER == "fast"
+if need_state:
     try:
-        ha.save_state(STATE_PATH, state, prefix=".fleet-health-state.")
+        with ha.state_lock(STATE_PATH):
+            state = ha.load_state(STATE_PATH, label="fleet-health-check")
+            heal_attempts = state.setdefault("heal_attempts", {})
+            state_dirty = False
+            if AUTO_HEAL and (heals or claimed_all):
+                if record_fleet_heals(heals, heal_attempts, pre_recoverable, claimed_all):
+                    state_dirty = True
+            strikes_changed, debounced_ssh = update_ssh_strikes(hosts, state)
+            if strikes_changed:
+                state_dirty = True
+            if AUTO_HEAL or DO_ALERT:
+                active_heal_fps = set()
+                for h in hosts:
+                    host = h["host"]
+                    for check, extra in RECOVERABLE.get(host, {}).items():
+                        for _, _, fp in heal_fingerprints_for(host, check, extra):
+                            active_heal_fps.add(fp)
+                for fp, entry in heal_attempts.items():
+                    if fp in active_heal_fps or not isinstance(entry, dict):
+                        continue
+                    ehost, ekind = entry.get("host"), entry.get("kind")
+                    if ehost and ekind in evaluated_checks.get(ehost, set()):
+                        cleared_by_host.setdefault(ehost, []).append(fp)
+                pruned = ha.prune_cleared_attempts(
+                    heal_attempts,
+                    active_heal_fps,
+                    scope_filter=lambda e: e.get("kind") in evaluated_checks.get(e.get("host"), set()),
+                )
+                if pruned:
+                    state_dirty = True
+            if DO_ALERT:
+                # Test state writeability before sending alerts so a full disk cannot spam duplicate pushes.
+                ha.save_state(STATE_PATH, state, prefix=".fleet-health-state.")
+                state_dirty = False
+                alert_faults = build_alert_faults(hosts, debounced_ssh)
+                alerts_sent, recoveries_sent = ha.process_alerts(
+                    LOCAL,
+                    alert_faults,
+                    state,
+                    load_alert_config(),
+                    alert_cmd_env=ENV.get("FLEET_HEALTH_ALERT_CMD") or "",
+                    gh_bin=ENV.get("FLEET_HEALTH_GH") or "gh",
+                    env_prefix="FLEET_HEALTH",
+                    marker_prefix="fleet-health-fp",
+                    default_labels=["P1", "fleet-health"],
+                    default_prefix="[fleet-health]",
+                    label="fleet-health-check",
+                    timestamp=now_iso(),
+                    env=ENV,
+                    scope_filter=lambda prev: prev.get("kind") in evaluated_checks.get(prev.get("host"), set()),
+                )
+                state_dirty = True
+            if state_dirty:
+                ha.save_state(STATE_PATH, state, prefix=".fleet-health-state.")
     except OSError as e:
-        die(f"cannot write state file {STATE_PATH}: {e.strerror}")
+        print(f"fleet-health-check: cannot lock/write state file {STATE_PATH}: {e.strerror}", file=sys.stderr)
+        if DO_ALERT:
+            print("fleet-health-check: skipped alerts because state could not be persisted", file=sys.stderr)
+
+if cleared_by_host:
+    clear_remote_attempts(cleared_by_host)
 
 alerts = sorted(({"level": c["level"], "host": h["host"], "check": c["name"], "detail": c["detail"]}
                  for h in hosts for c in h["checks"] if c["level"].startswith("P")), key=lambda a: a["level"])
@@ -1346,12 +1916,13 @@ if DO_ALERT:
     report["alerts_sent"] = alerts_sent
     report["recoveries_sent"] = recoveries_sent
 as_json, as_md = json.dumps(report, indent=2) + "\n", markdown(report)
+report_write_err = None
 try:
     os.makedirs(OUT_DIR, exist_ok=True)
     write_atomic(f"{REPORT_BASE}.json", as_json)
     write_atomic(f"{REPORT_BASE}.md", as_md)
 except OSError as e:
-    die(f"cannot write the reports to {OUT_DIR}: {e.strerror}")
+    report_write_err = e
 
 if VIEW == "json":
     print(as_json, end="")
@@ -1363,5 +1934,7 @@ elif VIEW == "check":
 else:
     print("\n".join(summary_lines(report)))
     print(f"fleet health: {report['status']}, {len(hosts)} hosts, {len(alerts)} alerts")
+if report_write_err is not None:
+    die(f"cannot write the reports to {OUT_DIR}: {report_write_err.strerror}")
 sys.exit(1 if report["status"] == "degraded" else 0)
 PY

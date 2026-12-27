@@ -185,6 +185,49 @@ class HealthAlertTest(unittest.TestCase):
         self.assertNotIn("fp1", attempts)
         self.assertIn("fp2", attempts)
 
+    def test_concurrent_claim_attempt_allows_exactly_one_winner(self):
+        fp = ha.fingerprint("alpha", "fleet", "toolchain", "node_pin")
+        procs = [
+            subprocess.Popen(
+                [
+                    sys.executable, LIB_PATH, "claim-attempt",
+                    "--state", self.state_path, "--fp", fp, "--host", "alpha",
+                    "--kind", "toolchain", "--target", "toolchain", "--code", "node_pin",
+                    "--action", "asdf install", "--detail", "claimed",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for _ in range(6)
+        ]
+        codes = [p.wait(timeout=10) for p in procs]
+        for p in procs:
+            p.stdout.close()
+            p.stderr.close()
+        self.assertEqual(codes.count(0), 1, codes)
+        self.assertEqual(codes.count(1), 5, codes)
+        state = ha.load_state(self.state_path)
+        self.assertEqual(state["heal_attempts"][fp]["status"], "in_progress")
+
+    def test_state_lock_serializes_updates_without_losing_keys(self):
+        ha.save_state(self.state_path, {"schema": 1, "active": {}, "heal_attempts": {}})
+        worker = (
+            "import importlib.util, sys\n"
+            f"spec = importlib.util.spec_from_file_location('ha', {LIB_PATH!r})\n"
+            "ha = importlib.util.module_from_spec(spec); spec.loader.exec_module(ha)\n"
+            "k = sys.argv[2]\n"
+            "with ha.state_lock(sys.argv[1]):\n"
+            "    s = ha.load_state(sys.argv[1])\n"
+            "    s['active'][k] = {'ok': True}\n"
+            "    ha.save_state(sys.argv[1], s)\n"
+        )
+        procs = [subprocess.Popen([sys.executable, "-c", worker, self.state_path, f"fp_{i}"]) for i in range(6)]
+        for p in procs:
+            self.assertEqual(p.wait(timeout=10), 0)
+        state = ha.load_state(self.state_path)
+        self.assertEqual(set(state["active"]), {f"fp_{i}" for i in range(6)})
+
 
 if __name__ == "__main__":
     unittest.main()

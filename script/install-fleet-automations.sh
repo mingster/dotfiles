@@ -4,7 +4,8 @@
 # the rest are enabled only on the coordinator in agent-state/coordinator.conf. The old 10 minute wrap-up-scheduled
 # round is no longer installed, and --install removes it from a host that still has it (owner decision 2026-11-23, #1533).
 # On macOS it also manages OS-native LaunchAgents for tiered fleet health (fast 5m, medium 60m, deep 04:00) on the
-# coordinator, and coordinator-watch (5m fast check targeting the coordinator) on backup hosts (#3081).
+# coordinator (disabling the overlapping Orca fleet-health-daily entry), and coordinator-watch (5m fast check targeting
+# the coordinator) only on hosts listed as 'backup <name>' in coordinator.conf (#3081).
 # On Linux with no Orca app it also manages the dotfiles-weekly-cache-clean and dotfiles-linux-daily-disk-round systemd user
 # timers, and dotfiles-wrap-up (wrap-up.sh --daily) where a headless Orca has put a CLI in ~/.orca/cli/bin (#2836).
 # Private paths: env vars or ~/.config/fleet-watch/automations.env (no secrets in this repo).
@@ -207,7 +208,8 @@ linux_disk_timers() {
   return "$rc"
 }
 # OS-native macOS LaunchAgents for tiered fleet health (#3081): removes Orca as a single point of failure.
-# Coordinator gets fast (5m), medium (60m) and deep (04:00). Backup hosts get coordinator-watch (5m fast check on coordinator).
+# Coordinator gets fast (5m), medium (60m) and deep (04:00). Hosts listed as 'backup <name>' in coordinator.conf get
+# coordinator-watch (5m fast check on coordinator). Other spoke Macs get neither.
 mac_health_plist_write() { # <plist path> <label> <tier> <interval_or_hour> <auto_heal> <target_host_or_empty>
   local out_path=$1 label=$2 tier=$3 sched=$4 auto_heal=$5 target_host=$6
   local log_dir="$HOME/.local/state/agent-team" tool_path
@@ -305,8 +307,11 @@ mac_health_launchagents() {
       local coord_want=""
       coord_want=$(awk '$1 == "coordinator" { print $2; exit }' "$state_dir/coordinator.conf" 2>/dev/null | tr '[:upper:]' '[:lower:]')
       [ -n "$coord_want" ] || return 0
-      local me=""
+      local me="" is_backup=0
       me=$(hostname -s | tr '[:upper:]' '[:lower:]')
+      if awk '$1 == "backup" { print tolower($2) }' "$state_dir/coordinator.conf" 2>/dev/null | grep -Fxq -- "$me"; then
+        is_backup=1
+      fi
       local want_labels=() remove_labels=()
       if [ "$me" = "$coord_want" ]; then
         want_labels=(
@@ -315,16 +320,24 @@ mac_health_launchagents() {
           "com.dotfiles.fleet-health-deep|deep|hour:4|1|"
         )
         remove_labels=("com.dotfiles.coordinator-watch")
-      else
+      elif [ "$is_backup" = 1 ]; then
         want_labels=("com.dotfiles.coordinator-watch|fast|300|0|$coord_want")
         remove_labels=(
           "com.dotfiles.fleet-health-fast"
           "com.dotfiles.fleet-health-medium"
           "com.dotfiles.fleet-health-deep"
         )
+      else
+        want_labels=()
+        remove_labels=(
+          "com.dotfiles.fleet-health-fast"
+          "com.dotfiles.fleet-health-medium"
+          "com.dotfiles.fleet-health-deep"
+          "com.dotfiles.coordinator-watch"
+        )
       fi
       local spec tier sched auto_heal target_host
-      for spec in "${want_labels[@]}"; do
+      for spec in ${want_labels[@]+"${want_labels[@]}"}; do
         IFS='|' read -r label tier sched auto_heal target_host <<<"$spec"
         plist="$dir/$label.plist"
         if [ "$dry" = 1 ]; then
@@ -741,9 +754,13 @@ case "$action" in
     ensure_automation board-sweep '20 * * * *' "$(board_sweep_precheck)" "$BOARD_SWEEP_PRECHECK_TIMEOUT" "$enabled"
     # The owner turns sync-team-skills-drift and weekly-update on by hand; the installer creates them disabled and keeps the owner's choice after that.
     ensure_automation sync-team-skills-drift '0 6 * * *' "$(sync_drift_precheck)" "$SYNC_DRIFT_PRECHECK_TIMEOUT" keep
-    # Before team-audit-daily, which reads the report (#2906). Twice a day, with recovery (#2991). When the 04:00 run is
-    # missed the audit reads the 16:00 report, 14.5 hours old and under its 26 hour limit, so it flags two missed runs, not one.
-    ensure_automation fleet-health-daily '0 4,16 * * *' "$(fleet_health_daily_precheck)" "$FLEET_HEALTH_DAILY_PRECHECK_TIMEOUT" "$enabled"
+    # Before team-audit-daily, which reads the report (#2906). On macOS coordinator the OS-native LaunchAgents
+    # (fast/medium/deep) replace Orca scheduling so two schedulers never run 04:00 deep heals concurrently (#3081).
+    fleet_health_daily_enabled=$enabled
+    if [ "$enabled" = 1 ] && [ "$(uname -s)" = Darwin ]; then
+      fleet_health_daily_enabled=0
+    fi
+    ensure_automation fleet-health-daily '0 4,16 * * *' "$(fleet_health_daily_precheck)" "$FLEET_HEALTH_DAILY_PRECHECK_TIMEOUT" "$fleet_health_daily_enabled"
     # Owner decision 3 (2026-12-20, #2762): coordinator creates team-audit-daily and team-audit-weekly enabled
     # and keeps the owner's choice after that; any other host creates them disabled.
     team_audit_enabled=0

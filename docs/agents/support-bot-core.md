@@ -261,13 +261,26 @@ With `--alert`, state is stored in `${XDG_STATE_HOME:-~/.local/state}/agent-team
 
 `script/fleet-health-check.sh` calls `script/support-bot-health.sh` when the config file exists on a host (gracefully skipped when absent) and folds any P1 fault into `support_bots`. `script/fleet-health-heal.sh support_bots` runs `--auto-heal` only when at least one recoverable fault is present (`escalate` faults never trigger heal).
 
-Both `script/support-bot-health.sh` and `script/fleet-health-check.sh` reuse `script/lib/health-alert.py` for deduplicated direct push alerting, GitHub issue open/close, recovery notices and the persistent `heal_attempts` ledger. `script/fleet-health-check.sh` supports `--tier fast|medium|deep` (default `deep`) and `--alert`:
+Both `script/support-bot-health.sh` and `script/fleet-health-check.sh` reuse `script/lib/health-alert.py` for deduplicated direct push alerting, GitHub issue open/close, recovery notices, file-locked state updates and the persistent `heal_attempts` ledger. `script/fleet-health-check.sh` supports `--tier fast|medium|deep` (default `deep`) and `--alert`:
 
 * `fast` (every 5 minutes): host reachability with 2-consecutive-tick debounce before P0 push, Orca liveness, `host-telemetry.json` auth/quota, `support_bots` and disk P0/P1.
 * `medium` (every 60 minutes): runners, toolchain, DB/host checks and worktrees.
 * `deep` (daily 04:00): full check writing schema-v1 `fleet-health-daily.json` (`ok|skip|P0|P1|P2`).
 
-`script/fleet-health-heal.sh` checks and records persistent `heal_attempts` via `script/lib/health-alert.py` (at most 1 attempt per fault fingerprint until cleared, then downgraded to `escalate`), while keeping all fail-closed `host_idle()` / `orca_terminals_idle()` guards before any Orca restart. On macOS, `script/install-fleet-automations.sh` installs LaunchAgents for `fast`, `medium` and `deep` on the coordinator, and `coordinator-watch` (5-minute `fast` check targeting the coordinator) on backup hosts.
+`script/fleet-health-heal.sh` atomically claims and records persistent `heal_attempts` via `script/lib/health-alert.py` before executing a recovery action (at most 1 attempt per fault fingerprint until cleared, then downgraded to `escalate`), while keeping all fail-closed `host_idle()` / `orca_terminals_idle()` guards before any Orca restart. On macOS, `script/install-fleet-automations.sh` installs LaunchAgents for `fast`, `medium` and `deep` on the coordinator (disabling the overlapping Orca `fleet-health-daily` automation so two schedulers never run 04:00 deep heals together), and `coordinator-watch` (5-minute `fast` check targeting the coordinator) only on hosts listed as `backup <name>` in `coordinator.conf`.
+
+### Fleet agent auth and quota checks
+
+`script/fleet-health-check.sh` also runs two deterministic, zero-LLM auth and quota checks per host (never printing tokens, cookies, emails, org IDs, or raw credential files, and never calling `agy login`, `claude login`, or modifying keychains):
+
+* `agy_auth`: runs `agy login --status` and `agy usage` inside the host probe, paired with `agy-signin.py unavailable <host>` on the coordinator.
+  * Reports `ok` when signed in with pool headroom (summarizing pool/window percentages), `P2` warn on low pool remaining (`< 10%`), timeout, or unreadable usage, and `P1` when `agy` is missing, marked unavailable by `agy-signin.py`, signed out on a local/Linux host, or a pool is depleted (`0%`).
+  * On a remote macOS host where `agy login --status` reports `not signed in` over non-interactive SSH while `agy-signin.py` does not mark the host unavailable, reports `ok` with `ssh locked keychain` (and `facts.agy_auth.ssh_keychain_locked: true` in JSON) so SSH keychain limits are distinct from real sign-outs.
+* `claude_auth`: runs `claude auth status` once inside the host probe (sharing its exit status with the existing `claude` check) and pairs the parsed `loggedIn`, `authMethod`, and `loginExpiresAt` fields with `usage-gate.py show --host <host> --provider claude --json` (retaining `source` and `carried` internally without writing raw `source` to reports, and redacting emails in `reason`).
+  * Reports `ok` when logged in with headroom (`>= 10%`) and login expiry beyond 7 days, `P2` warn on low headroom (`< 10%`), pause/blocked quota, or login expiring within 7 days, and `P1` when `claude` is missing, `claude auth status` returns malformed JSON, `loggedIn` is `false` (unless a remote macOS host has its own fresh reading), login is expired, credentials are missing in the keychain (`item not found`), or CLI auth fails.
+  * Mirroring `check_claude`, on a remote macOS host where `claude auth status` reports `loggedIn: false` (even without `keychain` in stderr) or a locked-keychain error (never `item not found in keychain`), reports `ok` (or `P2` when quota warns) with `ssh locked keychain` (and `facts.claude_auth.ssh_keychain_locked: true`) only when `usage-gate.py` returns this host's own fresh, non-carried, non-`same-org-peer:` reading (`allowed` or `blocked`); otherwise reports `P1`.
+
+Test seams for these checks: `FLEET_HEALTH_USAGE_GATE` (`usage-gate.py`) and `FLEET_HEALTH_AGY_SIGNIN` (`agy-signin.py`).
 
 ### Config schema example
 
@@ -365,4 +378,4 @@ Save as `~/Library/LaunchAgents/com.example.support-bot-health.plist` and load w
 </plist>
 ```
 
-Tests: `python3 -m unittest script/tests/health-alert.test.py`, `bash script/tests/support-bot-health.test.sh`, `bash script/tests/fleet-health-check.test.sh`, `bash script/tests/fleet-health-heal.test.sh` and `bash script/tests/install-fleet-automations.test.sh`.
+Tests: `python3 script/tests/health-alert.test.py`, `bash script/tests/support-bot-health.test.sh`, `bash script/tests/fleet-health-check.test.sh`, `bash script/tests/fleet-health-heal.test.sh` and `bash script/tests/install-fleet-automations.test.sh`.

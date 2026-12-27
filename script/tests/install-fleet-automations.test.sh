@@ -593,7 +593,11 @@ FAKE_HOSTNAME=spoke bash "$script" --install >/dev/null 2>&1
 check 'fleet-health-daily is disabled off the coordinator' test "$(fh_row | sed -n 3p)" = False
 FAKE_HOSTNAME=coord-host bash "$script" --install >/dev/null 2>&1
 fh_first=$(fh_row)
-check 'fleet-health-daily is enabled on the coordinator' test "$(sed -n 3p <<<"$fh_first")" = True
+if [ "$(uname -s)" = Darwin ]; then
+  check 'fleet-health-daily Orca job is disabled on macOS coordinator (replaced by LaunchAgent)' test "$(sed -n 3p <<<"$fh_first")" = False
+else
+  check 'fleet-health-daily is enabled on the coordinator' test "$(sed -n 3p <<<"$fh_first")" = True
+fi
 check 'fleet-health-daily runs at 04:00 and 16:00' test "$(sed -n 2p <<<"$fh_first")" = '0 4,16 * * *'
 check 'fleet-health-daily recovers what it can' grep -q -- '--auto-heal' <<<"$fh_first"
 check 'fleet-health-daily fits the Orca 600s cap' test "$(sed -n 4p <<<"$fh_first")" -le 600
@@ -807,10 +811,10 @@ refuse_rc=0
 refuse_out=$(linux_install --install) || refuse_rc=$?
 check 'unmanaged unit is refused with a failure' bash -c '[ "$1" -ne 0 ] && grep -q "refused $3" <<<"$2"' _ "$refuse_rc" "$refuse_out" "$weekly"
 
-# #3081: macOS OS-native LaunchAgents for tiered fleet health (coordinator vs backup host), dry-run safe.
+# #3081: macOS OS-native LaunchAgents for tiered fleet health (coordinator vs backup vs spoke), dry-run safe.
 mac_home="$tmp/mac-health-home"
 mkdir -p "$mac_home/agent-state" "$mac_home/.config/fleet-watch"
-printf 'coordinator coord-mac\n' > "$mac_home/agent-state/coordinator.conf"
+printf 'coordinator coord-mac\nbackup backup-mac\n' > "$mac_home/agent-state/coordinator.conf"
 printf 'DOTFILES_DIR=%s\n' "$root" > "$mac_home/.config/fleet-watch/automations.env"
 mac_lctl_log="$tmp/mac-launchctl.log"
 : > "$mac_lctl_log"
@@ -834,6 +838,11 @@ check 'mac coordinator dry-run lists fast/medium/deep LaunchAgents' bash -c 'gre
 check 'mac coordinator dry-run writes no plists and calls no launchctl' bash -c '[ ! -d "$1/Library/LaunchAgents" ] && [ ! -s "$2" ]' _ "$mac_home" "$mac_lctl_log"
 mac_run coord-mac --install >/dev/null
 check 'mac coordinator installs fast/medium/deep plists' bash -c '[ -f "$1/Library/LaunchAgents/com.dotfiles.fleet-health-fast.plist" ] && [ -f "$1/Library/LaunchAgents/com.dotfiles.fleet-health-medium.plist" ] && [ -f "$1/Library/LaunchAgents/com.dotfiles.fleet-health-deep.plist" ]' _ "$mac_home"
+check 'mac coordinator disables overlapping Orca fleet-health-daily' python3 - "$tmp/mac-orca.json" <<'PY'
+import json, sys
+row = next(a for a in json.load(open(sys.argv[1]))["automations"] if a["name"] == "fleet-health-daily")
+assert row["enabled"] is False, row
+PY
 check 'mac coordinator plists have expected schedules' python3 - "$mac_home/Library/LaunchAgents" <<'PY'
 import os, plistlib, sys
 d = sys.argv[1]
@@ -856,6 +865,12 @@ assert doc["EnvironmentVariables"]["FLEET_HEALTH_HOSTS"] == "coord-mac"
 PY
 mac_status=$(mac_run backup-mac --status)
 check 'mac status reports coordinator-watch installed' grep -qx 'com.dotfiles.coordinator-watch: installed' <<<"$mac_status"
+# Non-backup spoke Mac must NOT install coordinator-watch and removes any stale copy.
+spoke_dry=$(mac_run spoke-mac --dry-run --install)
+check 'mac non-backup spoke dry-run does not install coordinator-watch' bash -c '! grep -q "would install.*coordinator-watch" <<<"$1"' _ "$spoke_dry"
+mac_run spoke-mac --install >/dev/null
+check 'mac non-backup spoke removes stale coordinator-watch and installs no health plists' bash -c '[ ! -f "$1/Library/LaunchAgents/com.dotfiles.coordinator-watch.plist" ] && [ ! -f "$1/Library/LaunchAgents/com.dotfiles.fleet-health-fast.plist" ]' _ "$mac_home"
+mac_run backup-mac --install >/dev/null
 mac_run backup-mac --uninstall >/dev/null
 check 'mac uninstall removes coordinator-watch plist' test ! -f "$mac_home/Library/LaunchAgents/com.dotfiles.coordinator-watch.plist"
 check 'unmanaged unit is left as it was' grep -qx 'ExecStart=/usr/bin/true' "$units/$weekly.service"

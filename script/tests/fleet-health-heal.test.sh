@@ -200,6 +200,26 @@ run toolchain
 got toolchain failed "exit 1"
 [ "$(grep -c '^asdf install' "$LOG")" = 2 ] || fail "after --clear-fp, heal should run once again"
 
+# Concurrent claim-before-heal: two parallel runs on the same fingerprint invoke asdf exactly once.
+reset
+stub asdf 'sleep 1; echo "asdf $*" >> "$LOG"; exit 1'
+printf 'python 3.1\nnodejs 77.1.2\n' > "$HOME/.tool-versions"
+bash "$root/script/fleet-health-heal.sh" toolchain > "$tmp/race1" 2>&1 &
+p1=$!
+bash "$root/script/fleet-health-heal.sh" toolchain > "$tmp/race2" 2>&1 &
+p2=$!
+wait "$p1"; wait "$p2"
+[ "$(grep -c '^asdf install' "$LOG")" = 1 ] || { cat "$LOG" "$tmp/race1" "$tmp/race2" >&2; fail "concurrent heal ran asdf more than once"; }
+cat "$tmp/race1" "$tmp/race2" | grep -Fq 'heal already attempted once' || fail "concurrent loser did not escalate"
+
+# Missing health-alert.py reports ledger unavailable, NOT "already attempted".
+reset; printf 'python 3.1\nnodejs 77.1.2\n' > "$HOME/.tool-versions"
+mkdir -p "$tmp/isolated"
+cp "$root/script/fleet-health-heal.sh" "$tmp/isolated/fleet-health-heal.sh"
+FLEET_HEALTH_DOTFILES="$tmp/isolated" bash "$tmp/isolated/fleet-health-heal.sh" toolchain > "$tmp/out" 2>&1 || fail "exit $? for isolated missing ledger"
+got toolchain escalate "heal ledger unavailable"
+if grep -Fq "already attempted" "$tmp/out"; then fail "missing ledger misreported as already attempted"; fi
+
 # Deferred (busy host) does not burn the 1 attempt.
 reset
 stub orca '

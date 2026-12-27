@@ -5,6 +5,8 @@ Reused by script/support-bot-health.sh, script/fleet-health-check.sh and script/
 Stdlib only. Never prints raw stderr from child commands and redacts secret-like text.
 """
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -116,6 +118,45 @@ def get_heal_attempt(heal_attempts, fp):
         return None
     entry = heal_attempts[fp]
     return entry if isinstance(entry, dict) else {}
+
+
+@contextlib.contextmanager
+def state_lock(state_path):
+    """Hold an exclusive flock sidecar lock around state read-modify-write and heal claims."""
+    path = os.path.expanduser(state_path)
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    lock_path = path + ".lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield lock_path
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def claim_heal_attempt(state_path, fp, entry, *, attempted_at=None, host=None, label="health-alert", prefix=".health-state."):
+    """Atomically claim fp under state_lock before executing a heal.
+
+    Returns (True, record) when this caller acquired the claim and wrote status='in_progress'.
+    Returns (False, existing_record) when fp is already claimed or attempted.
+    """
+    if not fp:
+        return True, None
+    with state_lock(state_path):
+        state = load_state(state_path, label=label)
+        attempts = state.setdefault("heal_attempts", {})
+        prev = get_heal_attempt(attempts, fp)
+        if prev is not None:
+            return False, prev
+        claim_entry = dict(entry)
+        claim_entry.setdefault("status", "in_progress")
+        record_heal_attempt(attempts, fp, claim_entry, attempted_at=attempted_at, host=host)
+        save_state(state_path, state, prefix=prefix)
+        return True, attempts[fp]
 
 
 def record_heal_attempt(heal_attempts, fp, entry, attempted_at=None, host=None):
@@ -427,6 +468,17 @@ def _cli(argv=None):
     p_chk.add_argument("--state", required=True)
     p_chk.add_argument("--fp", required=True)
 
+    p_clm = sub.add_parser("claim-attempt")
+    p_clm.add_argument("--state", required=True)
+    p_clm.add_argument("--fp", required=True)
+    p_clm.add_argument("--kind", required=True)
+    p_clm.add_argument("--target", required=True)
+    p_clm.add_argument("--code", required=True)
+    p_clm.add_argument("--action", required=True)
+    p_clm.add_argument("--detail", required=True)
+    p_clm.add_argument("--host", default=None)
+    p_clm.add_argument("--now", default=None)
+
     p_rec = sub.add_parser("record-attempt")
     p_rec.add_argument("--state", required=True)
     p_rec.add_argument("--fp", required=True)
@@ -448,14 +500,33 @@ def _cli(argv=None):
         print(fingerprint(args.host, args.kind, args.target, args.code))
         return 0
     if args.cmd == "check-attempt":
-        state = load_state(args.state)
-        prev = get_heal_attempt(state.get("heal_attempts", {}), args.fp)
+        with state_lock(args.state):
+            state = load_state(args.state)
+            prev = get_heal_attempt(state.get("heal_attempts", {}), args.fp)
         if prev is not None:
             print(prev.get("attempted_at") or "earlier run")
             return 1
         return 0
+    if args.cmd == "claim-attempt":
+        ts = now_iso(float(args.now)) if args.now else now_iso()
+        entry = {
+            "kind": clean(args.kind),
+            "target": clean(args.target),
+            "code": clean(args.code),
+            "action": clean(args.action),
+            "status": "in_progress",
+            "detail": clean(args.detail),
+        }
+        try:
+            claimed, rec = claim_heal_attempt(args.state, args.fp, entry, attempted_at=ts, host=args.host)
+        except OSError as exc:
+            print(f"health-alert: cannot lock/write state {args.state}: {exc.strerror}", file=sys.stderr)
+            return 2
+        if not claimed:
+            print(rec.get("attempted_at") or "earlier run")
+            return 1
+        return 0
     if args.cmd == "record-attempt":
-        state = load_state(args.state)
         ts = now_iso(float(args.now)) if args.now else now_iso()
         entry = {
             "kind": clean(args.kind),
@@ -465,19 +536,30 @@ def _cli(argv=None):
             "status": clean(args.status),
             "detail": clean(args.detail),
         }
-        record_heal_attempt(state.setdefault("heal_attempts", {}), args.fp, entry, attempted_at=ts, host=args.host)
-        save_state(args.state, state)
+        try:
+            with state_lock(args.state):
+                state = load_state(args.state)
+                record_heal_attempt(state.setdefault("heal_attempts", {}), args.fp, entry, attempted_at=ts, host=args.host)
+                save_state(args.state, state)
+        except OSError as exc:
+            print(f"health-alert: cannot lock/write state {args.state}: {exc.strerror}", file=sys.stderr)
+            return 2
         return 0
     if args.cmd == "clear-attempts":
-        state = load_state(args.state)
-        attempts = state.setdefault("heal_attempts", {})
-        removed = []
-        for fp in args.fp:
-            if fp in attempts:
-                del attempts[fp]
-                removed.append(fp)
-        if removed:
-            save_state(args.state, state)
+        try:
+            with state_lock(args.state):
+                state = load_state(args.state)
+                attempts = state.setdefault("heal_attempts", {})
+                removed = []
+                for fp in args.fp:
+                    if fp in attempts:
+                        del attempts[fp]
+                        removed.append(fp)
+                if removed:
+                    save_state(args.state, state)
+        except OSError as exc:
+            print(f"health-alert: cannot lock/write state {args.state}: {exc.strerror}", file=sys.stderr)
+            return 2
         for fp in removed:
             print(fp)
         return 0

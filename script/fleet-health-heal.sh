@@ -8,6 +8,7 @@
 #   <check>               claude, runners, orca_daemon, toolchain, disk, worktrees, wrap_up or support_bots
 #   --active-org          print the organization UUID of the Claude account active on this host, then exit
 #   --clear-fp <fp>       remove a cleared fault fingerprint from the persistent heal_attempts ledger (repeatable)
+#   --claimed-fp <fp>     fingerprint already atomically claimed by fleet-health-check.sh on this same state file (repeatable)
 #   --state <path>        persistent heal ledger JSON (default ${FLEET_HEALTH_HEAL_STATE:-${XDG_STATE_HOME:-~/.local/state}/agent-team/fleet-health-state.json})
 #   --host <name>         host name used in fault fingerprints (default hostname -s)
 #   --coordinator         this host is the coordinator: Orca is never restarted here
@@ -52,27 +53,59 @@ fp_for() { # <target> <code>
   python3 "$health_alert_lib" fingerprint "$host_name" fleet "$1" "$2" 2>/dev/null || true
 }
 
-attempt_allowed() { # <check> <fp>: returns 0 when allowed, 1 when already attempted (prints escalate line)
-  local check=$1 fp=$2 when=""
-  [ -n "$health_alert_lib" ] && [ -n "$fp" ] || return 0
-  if when=$(python3 "$health_alert_lib" check-attempt --state "$state_path" --fp "$fp" 2>/dev/null); then
-    return 0
+attempt_allowed() { # <check> <fp> <target> <code> <action>: atomically claims fp under flock
+  local check=$1 fp=$2 target=${3:-$1} code=${4:-$1} action=${5:-heal} when="" rc=0
+  case " ${claimed_fps_str:-} " in
+    *" $fp "*) [ -n "$fp" ] && return 0 ;;
+  esac
+  if ! command -v python3 >/dev/null 2>&1 || [ -z "$health_alert_lib" ]; then
+    say "$check" escalate escalate "heal ledger unavailable; cannot safely verify prior attempts"
+    return 1
   fi
-  say "$check" escalate escalate "heal already attempted once at ${when:-earlier run}; escalate"
-  return 1
+  [ -n "$fp" ] || return 0
+  local now_args=()
+  [ -z "${FLEET_HEALTH_NOW:-}" ] || now_args=(--now "$FLEET_HEALTH_NOW")
+  when=$(python3 "$health_alert_lib" claim-attempt \
+    --state "$state_path" --fp "$fp" --host "$host_name" \
+    --kind "$check" --target "$target" --code "$code" \
+    --action "$action" --detail "claimed by active heal pass" \
+    ${now_args[@]+"${now_args[@]}"} 2>/dev/null) || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) say "$check" escalate escalate "heal already attempted once at ${when:-earlier run}; escalate"; return 1 ;;
+    *) say "$check" escalate escalate "heal ledger check failed (exit $rc); escalate"; return 1 ;;
+  esac
+}
+
+release_claim() { # <fp>: release an in_progress claim when a check deferred before completing
+  local fp=$1
+  [ -n "$health_alert_lib" ] && [ -n "$fp" ] || return 0
+  case " ${recorded_fps:-} " in *" $fp "*) return 0 ;; esac
+  if ! python3 "$health_alert_lib" clear-attempts --state "$state_path" --fp "$fp" >/dev/null 2>&1; then
+    echo "fleet-health-heal: failed to release heal claim for $fp" >&2
+  fi
 }
 
 record_attempt() { # <check> <fp> <target> <code> <status> <action> <detail>
   local check=$1 fp=$2 target=$3 code=$4 status=$5 action=$6 detail=$7
-  case "$status" in healed | failed) ;; *) return 0 ;; esac
-  [ -n "$health_alert_lib" ] && [ -n "$fp" ] || return 0
-  local now_args=()
-  [ -z "${FLEET_HEALTH_NOW:-}" ] || now_args=(--now "$FLEET_HEALTH_NOW")
-  python3 "$health_alert_lib" record-attempt \
-    --state "$state_path" --fp "$fp" --host "$host_name" \
-    --kind "$check" --target "$target" --code "$code" \
-    --action "$action" --status "$status" --detail "$detail" \
-    ${now_args[@]+"${now_args[@]}"} >/dev/null 2>&1 || true
+  case "$status" in
+    healed | failed)
+      [ -n "$health_alert_lib" ] && [ -n "$fp" ] || return 0
+      recorded_fps="${recorded_fps:-} $fp"
+      local now_args=()
+      [ -z "${FLEET_HEALTH_NOW:-}" ] || now_args=(--now "$FLEET_HEALTH_NOW")
+      if ! python3 "$health_alert_lib" record-attempt \
+        --state "$state_path" --fp "$fp" --host "$host_name" \
+        --kind "$check" --target "$target" --code "$code" \
+        --action "$action" --status "$status" --detail "$detail" \
+        ${now_args[@]+"${now_args[@]}"} >/dev/null 2>&1; then
+        echo "fleet-health-heal: failed to record heal attempt for $check ($fp)" >&2
+      fi
+      ;;
+    deferred)
+      release_claim "$fp"
+      ;;
+  esac
 }
 
 say_rec() { # <check> <fp> <target> <code> <status> <action> <detail>
@@ -140,7 +173,7 @@ print(free[0] if free else "full")' "$@"
 heal_claude() {
   local action="select the Claude account of the coordinator's organization" pick kind fp
   fp=$(fp_for claude "$reason")
-  attempt_allowed claude "$fp" || return 0
+  attempt_allowed claude "$fp" claude "$reason" "$action" || return 0
   [ -n "$org" ] || { say_rec claude "$fp" claude "$reason" failed "$action" "the coordinator's organization could not be read"; return; }
   pick=$(claude_accounts pick "$org" "$reason") || pick=''
   case "$pick" in
@@ -164,7 +197,7 @@ heal_claude() {
 heal_toolchain() {
   local action="install the pinned Node with asdf" asdf pin rc=0 fp
   fp=$(fp_for toolchain node_pin)
-  attempt_allowed toolchain "$fp" || return 0
+  attempt_allowed toolchain "$fp" toolchain node_pin "$action" || return 0
   asdf=$(command -v asdf) || asdf="$HOME/.asdf/bin/asdf"
   [ -x "$asdf" ] || { say_rec toolchain "$fp" toolchain node_pin failed "$action" "asdf is not installed"; return; }
   pin=$(awk '$1 == "nodejs" { print $2; exit }' "$HOME/.tool-versions" 2>/dev/null)
@@ -208,7 +241,7 @@ runner_alive() { # <runner folder>
 heal_runner() { # <folder name>
   local dir="$HOME/$1" action="restart GitHub runner $1" service n=0 fp
   fp=$(fp_for "$1" runner_dead)
-  attempt_allowed runners "$fp" || return 0
+  attempt_allowed runners "$fp" "$1" runner_dead "$action" || return 0
   [ -f "$dir/.runner" ] || { say_rec runners "$fp" "$1" runner_dead failed "$action" "no configured runner in that folder"; return; }
   service=$(runner_service "$dir") || { say_rec runners "$fp" "$1" runner_dead failed "$action" "no service is installed for it"; return; }
   if [ "$os" = Darwin ]; then
@@ -273,22 +306,22 @@ heal_orca_daemon() {
   local action="restart Orca and end the old terminal daemon" why n=0 app reopened killed="it ended with Orca" code fp
   code="pid_${daemon_pid:-unknown}"
   fp=$(fp_for orca_daemon "$code")
-  attempt_allowed orca_daemon "$fp" || return 0
-  if is_coordinator; then say orca_daemon deferred "$action" "this host is the coordinator"; return; fi
-  [ "$os" = Darwin ] || { say orca_daemon deferred "$action" "only done on macOS"; return; }
-  [[ "$daemon_pid" =~ ^[1-9][0-9]*$ ]] || { say orca_daemon deferred "$action" "the alert names no PID"; return; }
+  attempt_allowed orca_daemon "$fp" orca_daemon "$code" "$action" || return 0
+  if is_coordinator; then say_rec orca_daemon "$fp" orca_daemon "$code" deferred "$action" "this host is the coordinator"; return; fi
+  [ "$os" = Darwin ] || { say_rec orca_daemon "$fp" orca_daemon "$code" deferred "$action" "only done on macOS"; return; }
+  [[ "$daemon_pid" =~ ^[1-9][0-9]*$ ]] || { say_rec orca_daemon "$fp" orca_daemon "$code" deferred "$action" "the alert names no PID"; return; }
   if ! is_orca_daemon "$daemon_pid"; then
-    say orca_daemon deferred "$action" "PID $daemon_pid is not an Orca terminal daemon, nothing was stopped"; return
+    say_rec orca_daemon "$fp" orca_daemon "$code" deferred "$action" "PID $daemon_pid is not an Orca terminal daemon, nothing was stopped"; return
   fi
   if [ ! -f "$dotfiles/script/lib/orca-daemon.sh" ] || [ ! -f "$dotfiles/script/lib/app-path.sh" ]; then
-    say orca_daemon deferred "$action" "the dotfiles checkout on the host has no Orca helpers"; return
+    say_rec orca_daemon "$fp" orca_daemon "$code" deferred "$action" "the dotfiles checkout on the host has no Orca helpers"; return
   fi
   # shellcheck source=script/lib/orca-daemon.sh disable=SC1091
   . "$dotfiles/script/lib/orca-daemon.sh"
   # shellcheck source=script/lib/app-path.sh disable=SC1091
   . "$dotfiles/script/lib/app-path.sh"
-  [ "$(left)" -ge 60 ] || { say orca_daemon deferred "$action" "no time left in this pass"; return; }
-  why=$(host_idle) || { say orca_daemon deferred "$action" "the host is busy or unknown: $why"; return; }
+  [ "$(left)" -ge 60 ] || { say_rec orca_daemon "$fp" orca_daemon "$code" deferred "$action" "no time left in this pass"; return; }
+  why=$(host_idle) || { say_rec orca_daemon "$fp" orca_daemon "$code" deferred "$action" "the host is busy or unknown: $why"; return; }
   app=$(app_path Orca.app)
   # A failed quit is not trusted either way: the process reading decides.
   limited 10 osascript -e 'tell application "Orca" to quit' >/dev/null 2>&1 || true
@@ -336,8 +369,8 @@ heal_store() {
   limited "$(at_most 60)" bash -c '. "$1"; nm_store_prune --apply' _ "$dotfiles/script/lib/node-modules-store.sh" >/dev/null 2>&1 || rc=$?
   case "$rc" in
     0) say_rec "$check" "$fp" "$check" "$code" healed "$action" "the store holds no retired snapshot that can go" ;;
-    2) say "$check" deferred "$action" "some snapshots are in use or were refused" ;;
-    142) say "$check" deferred "$action" "the time limit came first, the next run goes on" ;;
+    2) say_rec "$check" "$fp" "$check" "$code" deferred "$action" "some snapshots are in use or were refused" ;;
+    142) say_rec "$check" "$fp" "$check" "$code" deferred "$action" "the time limit came first, the next run goes on" ;;
     *) say_rec "$check" "$fp" "$check" "$code" failed "$action" "a removal failed" ;;
   esac
 }
@@ -349,7 +382,7 @@ heal_worktrees() { # <seconds for all repos>
   code=$(cleanup_code "$check")
   fp=$(fp_for "$check" "$code")
   for raw in ${repos[@]+"${repos[@]}"}; do [ ! -e "${raw/#\~\//$HOME/}/.git" ] || todo=$((todo + 1)); done
-  [ "$todo" -gt 0 ] || { say "$check" deferred "$action" "no configured repo on this host"; return; }
+  [ "$todo" -gt 0 ] || { say_rec "$check" "$fp" "$check" "$code" deferred "$action" "no configured repo on this host"; return; }
   for raw in "${repos[@]}"; do
     dir=${raw/#\~\//$HOME/}
     [ -e "$dir/.git" ] || continue
@@ -366,7 +399,7 @@ heal_worktrees() { # <seconds for all repos>
   done
   out="removed $removed worktrees, $done of $todo repos finished"
   if [ "$bad" -gt 0 ]; then say_rec "$check" "$fp" "$check" "$code" failed "$action" "$out, $bad failed"
-  elif [ "$busy" -gt 0 ]; then say "$check" deferred "$action" "$out, the next run goes on"
+  elif [ "$busy" -gt 0 ]; then say_rec "$check" "$fp" "$check" "$code" deferred "$action" "$out, the next run goes on"
   else say_rec "$check" "$fp" "$check" "$code" healed "$action" "$out"
   fi
 }
@@ -382,14 +415,14 @@ heal_wrap_up() {
   code=$(cleanup_code "$check")
   fp=$(fp_for "$check" "$code")
   limit=$(left)
-  [ "$limit" -ge 90 ] || { say "$check" deferred "$action" "no time left in this pass"; return; }
+  [ "$limit" -ge 90 ] || { say_rec "$check" "$fp" "$check" "$code" deferred "$action" "no time left in this pass"; return; }
   before=$(last_round "$log")
   limited "$((limit - 5))" env WRAP_UP_DAILY_LOG="$log" WRAP_UP_PRECHECK_TIMEOUT="$((limit - 10))" \
     bash "$dotfiles/script/wrap-up.sh" --daily >/dev/null 2>&1 || rc=$?
   after=$(last_round "$log")
   if [ "$rc" = 142 ]; then say_rec "$check" "$fp" "$check" "$code" failed "$action" "the round hit its time limit"
   elif [ "$rc" != 0 ]; then say_rec "$check" "$fp" "$check" "$code" failed "$action" "the round failed (exit $rc)"
-  elif [ -z "$after" ] || [ "$before" = "$after" ]; then say "$check" deferred "$action" "the round was skipped, the host is busy or another round runs"
+  elif [ -z "$after" ] || [ "$before" = "$after" ]; then say_rec "$check" "$fp" "$check" "$code" deferred "$action" "the round was skipped, the host is busy or another round runs"
   else say_rec "$check" "$fp" "$check" "$code" healed "$action" "the round finished"
   fi
 }
@@ -401,7 +434,7 @@ heal_cleanup() {
     flagged "$c" || continue
     code=$(cleanup_code "$c")
     fp=$(fp_for "$c" "$code")
-    if attempt_allowed "$c" "$fp"; then
+    if attempt_allowed "$c" "$fp" "$c" "$code" "clean up $c"; then
       cleanup_checks="$cleanup_checks $c"
     fi
   done
@@ -411,6 +444,9 @@ heal_cleanup() {
     code=$(cleanup_code "$c")
     fp=$(fp_for "$c" "$code")
     say_rec "$c" "$fp" "$c" "$code" failed "clean up" "no dotfiles checkout on this host"
+    for c in $cleanup_checks; do
+      release_claim "$(fp_for "$c" "$(cleanup_code "$c")")"
+    done
     return
   }
   heal_store
@@ -418,6 +454,9 @@ heal_cleanup() {
   if cleanup_flagged disk || cleanup_flagged wrap_up; then time=$((time / 2)); fi
   heal_worktrees "$time"
   heal_wrap_up
+  for c in $cleanup_checks; do
+    release_claim "$(fp_for "$c" "$(cleanup_code "$c")")"
+  done
 }
 
 # --- support_bots: one bounded recovery pass via support-bot-health.sh (never touches credentials).
@@ -463,14 +502,14 @@ except (ValueError, TypeError, AttributeError):
 
 main() {
   local runner orca_dir shims active_org=0 fp
-  budget=280 coordinator=0 org='' reason=no-reading daemon_pid='' checks='' cleanup_checks='' runners=() repos=() clear_fps=()
+  budget=280 coordinator=0 org='' reason=no-reading daemon_pid='' checks='' cleanup_checks='' recorded_fps='' claimed_fps_str='' runners=() repos=() clear_fps=()
   state_path=${FLEET_HEALTH_HEAL_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team/fleet-health-state.json}
   host_name=''
   while [ $# -gt 0 ]; do
     case "$1" in
       --active-org) active_org=1; shift ;;
       --coordinator) coordinator=1; shift ;;
-      --budget | --org | --claude-reason | --daemon-pid | --runner | --repo | --state | --host | --clear-fp)
+      --budget | --org | --claude-reason | --daemon-pid | --runner | --repo | --state | --host | --clear-fp | --claimed-fp)
         [ $# -ge 2 ] || die "$1 needs a value"
         case "$1" in
           --budget) [[ "$2" =~ ^[1-9][0-9]{0,3}$ ]] || die "--budget needs a number of seconds"; budget=$2 ;;
@@ -483,6 +522,7 @@ main() {
           --state) state_path=$2 ;;
           --host) host_name=$2 ;;
           --clear-fp) clear_fps+=("$2") ;;
+          --claimed-fp) claimed_fps_str="$claimed_fps_str $2" ;;
         esac
         shift 2 ;;
       -h | --help) usage; exit 0 ;;
