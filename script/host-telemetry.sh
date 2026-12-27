@@ -14,9 +14,12 @@
 #   HOST_TELEMETRY_AGY                   agy binary override (for tests)
 #   HOST_TELEMETRY_CLAUDE                claude binary override (for tests)
 #   HOST_TELEMETRY_ORCA                  orca binary override (for tests)
-#   HOST_TELEMETRY_PG_ENABLED            set 1 to force Linux Postgres checks when pg_isready is absent
+#   HOST_TELEMETRY_PG_ENABLED            set 1 to force Linux Postgres checks, 0 to disable
 #   HOST_TELEMETRY_PG_ISREADY            pg_isready binary override (for tests)
 #   HOST_TELEMETRY_PSQL                  psql binary override (for tests)
+#   HOST_TELEMETRY_SUDO                  sudo binary override for peer-auth fallback (for tests)
+#   HOST_TELEMETRY_PG_USER               Postgres role for psql (default PGUSER or postgres; never printed)
+#   HOST_TELEMETRY_PG_DB                 Postgres database for psql (default PGDATABASE or postgres; never printed)
 #   HOST_TELEMETRY_PG_HOST               optional Postgres host (never printed)
 #   HOST_TELEMETRY_PG_PORT               optional Postgres port (1-65535)
 #   HOST_TELEMETRY_PG_DATA_DIR           optional Postgres data directory for disk free check
@@ -465,6 +468,48 @@ def _pg_common_args():
     return args
 
 
+def _pg_server_present(systemctl_bin):
+    if not systemctl_bin:
+        return False
+    rc_show, out_show, _ = run_cmd(
+        [systemctl_bin, "show", "--property=LoadState,ActiveState,UnitFileState", "postgresql.service"],
+        unset_ssh=False,
+    )
+    props = {}
+    if rc_show == 0:
+        for line in clean_text(out_show).splitlines():
+            if "=" in line:
+                k, _, v = line.partition("=")
+                props[k.strip()] = v.strip().lower()
+    if props:
+        if props.get("LoadState") != "loaded":
+            return False
+        active_state = props.get("ActiveState") or ""
+        unit_file_state = props.get("UnitFileState") or ""
+        if active_state in ("active", "activating", "reloading", "failed"):
+            return True
+        return unit_file_state in ("enabled", "enabled-runtime", "alias", "indirect", "generated")
+    rc_act, _, _ = run_cmd([systemctl_bin, "is-active", "postgresql"], unset_ssh=False)
+    if rc_act == 0:
+        return True
+    rc_en, out_en, _ = run_cmd([systemctl_bin, "is-enabled", "postgresql"], unset_ssh=False)
+    first_en = (clean_text(out_en).splitlines() or [""])[0].strip().lower()
+    return rc_en == 0 and first_en in ("enabled", "enabled-runtime", "alias", "indirect", "generated")
+
+
+def _parse_pg_conn_output(out_psql):
+    lines = [ln.strip() for ln in clean_text(out_psql).splitlines() if ln.strip()]
+    if not lines:
+        return None
+    parts = lines[-1].split(",")
+    if len(parts) == 2 and parts[0].strip().isdigit() and parts[1].strip().isdigit():
+        nb = int(parts[0].strip())
+        mc = int(parts[1].strip())
+        if mc > 0:
+            return nb, mc, round((nb * 100.0) / mc, 1)
+    return None
+
+
 def collect_postgres():
     explicit = any(
         (os.environ.get(k) or "").strip()
@@ -479,9 +524,11 @@ def collect_postgres():
     )
     if (os.environ.get("HOST_TELEMETRY_PG_ENABLED") or "").strip() == "0":
         return {"enabled": False}
+    if not explicit:
+        systemctl_bin = resolve_bin("HOST_TELEMETRY_SYSTEMCTL", "systemctl")
+        if not _pg_server_present(systemctl_bin):
+            return {"enabled": False}
     pg_isready_bin = resolve_bin("HOST_TELEMETRY_PG_ISREADY", "pg_isready")
-    if not explicit and not pg_isready_bin:
-        return {"enabled": False}
 
     common_args = _pg_common_args()
     if pg_isready_bin:
@@ -503,22 +550,31 @@ def collect_postgres():
                 "COALESCE((SELECT setting::int FROM pg_settings WHERE name = 'max_connections'), 0) "
                 "FROM pg_stat_database;"
             )
-            rc_psql, out_psql, _ = run_cmd(
-                [psql_bin, *common_args, "-X", "-t", "-A", "-F", ",", "-c", query],
-                unset_ssh=False,
-            )
-            if rc_psql == 0:
-                lines = [ln.strip() for ln in clean_text(out_psql).splitlines() if ln.strip()]
-                if lines:
-                    parts = lines[-1].split(",")
-                    if len(parts) == 2 and parts[0].strip().isdigit() and parts[1].strip().isdigit():
-                        nb = int(parts[0].strip())
-                        mc = int(parts[1].strip())
-                        if mc > 0:
-                            numbackends = nb
-                            max_connections = mc
-                            conn_used_pct = round((nb * 100.0) / mc, 1)
-                            conn_ok = True
+            pg_user = (os.environ.get("HOST_TELEMETRY_PG_USER") or os.environ.get("PGUSER") or "postgres").strip()
+            pg_db = (os.environ.get("HOST_TELEMETRY_PG_DB") or os.environ.get("PGDATABASE") or "postgres").strip()
+            psql_args = [*common_args]
+            if pg_user and not pg_user.startswith("-"):
+                psql_args.extend(["-U", pg_user])
+            if pg_db and not pg_db.startswith("-"):
+                psql_args.extend(["-d", pg_db])
+            tail_args = ["-X", "-t", "-A", "-F", ",", "-c", query]
+            rc_psql, out_psql, _ = run_cmd([psql_bin, *psql_args, *tail_args], unset_ssh=False)
+            parsed = _parse_pg_conn_output(out_psql) if rc_psql == 0 else None
+            if (
+                parsed is None
+                and not (os.environ.get("HOST_TELEMETRY_PG_HOST") or "").strip()
+                and pg_user == "postgres"
+            ):
+                sudo_bin = resolve_bin("HOST_TELEMETRY_SUDO", "sudo")
+                if sudo_bin:
+                    sudo_args = [sudo_bin, "-n", "-u", "postgres", psql_bin, *common_args]
+                    if pg_db and not pg_db.startswith("-"):
+                        sudo_args.extend(["-d", pg_db])
+                    rc_sudo, out_sudo, _ = run_cmd([*sudo_args, *tail_args], unset_ssh=False)
+                    parsed = _parse_pg_conn_output(out_sudo) if rc_sudo == 0 else None
+            if parsed is not None:
+                numbackends, max_connections, conn_used_pct = parsed
+                conn_ok = True
 
     data_dir = _resolve_pg_data_dir()
     disk_free_kb = None

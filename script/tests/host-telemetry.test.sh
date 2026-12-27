@@ -351,6 +351,7 @@ EOF
 
 cat >"$tmp/bin/psql" <<EOF
 #!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$tmp/psql.args"
 echo "debug: postgres://user:${pg_secret}@db.local/secretdb" >&2
 if [ -f "$tmp/psql.fail" ]; then exit 1; fi
 if [ -f "$tmp/pg.high" ]; then
@@ -358,6 +359,17 @@ if [ -f "$tmp/pg.high" ]; then
 else
   echo "18,100"
 fi
+EOF
+
+cat >"$tmp/bin/sudo" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$tmp/sudo.args"
+if [ "\${1:-}" = "-n" ] && [ "\${2:-}" = "-u" ] && [ "\${3:-}" = "postgres" ]; then
+  shift 3
+  echo "42,100"
+  exit 0
+fi
+exit 1
 EOF
 
 cat >"$tmp/bin/systemctl" <<EOF
@@ -376,10 +388,12 @@ if [ "\$cmd" = "show" ]; then
   elif [ "\$unit" = "dotfiles-wrap-up.service" ]; then
     printf 'LoadState=loaded\nType=oneshot\nActiveState=inactive\nResult=success\n'
   elif [ "\$unit" = "postgresql.service" ]; then
-    if [ -f "$tmp/pgsvc.down" ]; then
-      printf 'LoadState=loaded\nType=notify\nActiveState=failed\nResult=exit-code\n'
+    if [ -f "$tmp/pgsvc.absent" ]; then
+      printf 'LoadState=not-found\nActiveState=inactive\nUnitFileState=\n'
+    elif [ -f "$tmp/pgsvc.down" ]; then
+      printf 'LoadState=loaded\nType=notify\nActiveState=failed\nResult=exit-code\nUnitFileState=enabled\n'
     else
-      printf 'LoadState=loaded\nType=notify\nActiveState=active\nResult=success\n'
+      printf 'LoadState=loaded\nType=notify\nActiveState=active\nResult=success\nUnitFileState=enabled\n'
     fi
   else
     printf 'LoadState=not-found\nType=\nActiveState=inactive\nResult=success\n'
@@ -388,7 +402,7 @@ if [ "\$cmd" = "show" ]; then
 fi
 exit 1
 EOF
-chmod +x "$tmp/bin/pg_isready" "$tmp/bin/psql" "$tmp/bin/systemctl"
+chmod +x "$tmp/bin/pg_isready" "$tmp/bin/psql" "$tmp/bin/sudo" "$tmp/bin/systemctl"
 
 linux_ok="$tmp/state-linux-ok/host-telemetry.json"
 XDG_CONFIG_HOME="$tmp/xdg" \
@@ -404,6 +418,7 @@ XDG_CONFIG_HOME="$tmp/xdg" \
   HOST_TELEMETRY_SYSTEMD_SYSTEM_UNITS="postgresql.service" \
   bash "$script" --out "$linux_ok"
 check "linux telemetry never leaks postgres credentials or db names" bash -c '! grep -Eq "$1|secretdb|db\.local|password=" "$2"' _ "$pg_secret" "$linux_ok"
+check "psql called with -U postgres -d postgres" bash -c 'grep -q -- "-U postgres -d postgres" "$1"' _ "$tmp/psql.args"
 python3 - "$linux_ok" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
@@ -481,6 +496,71 @@ data = json.load(open(sys.argv[1]))
 assert "postgres" not in data and "systemd" not in data, sorted(data)
 PY
 check "darwin mode omits linux postgres and systemd blocks" true
+
+# Linux peer-auth fallback: when direct psql fails, retry via sudo -n -u postgres psql -d postgres.
+: >"$tmp/psql.fail"
+: >"$tmp/sudo.args"
+linux_sudo="$tmp/state-linux-sudo/host-telemetry.json"
+HOST_TELEMETRY_OS=Linux \
+  HOST_TELEMETRY_AGY="$tmp/bin/agy" \
+  HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" \
+  HOST_TELEMETRY_ORCA="$tmp/bin/orca" \
+  HOST_TELEMETRY_PG_ISREADY="$tmp/bin/pg_isready" \
+  HOST_TELEMETRY_PSQL="$tmp/bin/psql" \
+  HOST_TELEMETRY_SUDO="$tmp/bin/sudo" \
+  HOST_TELEMETRY_PG_DATA_DIR="$pg_data" \
+  HOST_TELEMETRY_SYSTEMCTL="$tmp/bin/systemctl" \
+  bash "$script" --out "$linux_sudo"
+check "psql peer-auth fallback invokes sudo -n -u postgres" bash -c 'grep -q -- "-n -u postgres .*psql -d postgres" "$1"' _ "$tmp/sudo.args"
+python3 - "$linux_sudo" <<'PY'
+import json, sys
+pg = json.load(open(sys.argv[1]))["postgres"]
+assert pg["conn_ok"] is True and pg["numbackends"] == 42 and pg["conn_used_pct"] == 42.0, pg
+PY
+check "linux sudo fallback parses connection utilization" true
+rm -f "$tmp/psql.fail"
+
+# Linux client-only host: pg_isready on PATH without active/enabled postgresql.service stays disabled.
+fake_pg_home="$tmp/fake-pg-home"
+mkdir -p "$fake_pg_home/.local/bin"
+ln -sf "$tmp/bin/pg_isready" "$fake_pg_home/.local/bin/pg_isready"
+ln -sf "$tmp/bin/psql" "$fake_pg_home/.local/bin/psql"
+: >"$tmp/pgsvc.absent"
+linux_client="$tmp/state-linux-client/host-telemetry.json"
+env -u HOST_TELEMETRY_PG_ENABLED -u HOST_TELEMETRY_PG_ISREADY -u HOST_TELEMETRY_PSQL \
+  -u HOST_TELEMETRY_PG_HOST -u HOST_TELEMETRY_PG_PORT -u HOST_TELEMETRY_PG_DATA_DIR \
+  HOME="$fake_pg_home" \
+  HOST_TELEMETRY_OS=Linux \
+  HOST_TELEMETRY_AGY="$tmp/bin/agy" \
+  HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" \
+  HOST_TELEMETRY_ORCA="$tmp/bin/orca" \
+  HOST_TELEMETRY_SYSTEMCTL="$tmp/bin/systemctl" \
+  bash "$script" --out "$linux_client"
+python3 - "$linux_client" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data["postgres"] == {"enabled": False}, data["postgres"]
+PY
+check "linux client-only host with pg_isready keeps postgres disabled" true
+
+# Linux server auto-detect: pg_isready on PATH with active postgresql.service enables postgres checks.
+rm -f "$tmp/pgsvc.absent"
+linux_autoserver="$tmp/state-linux-autoserver/host-telemetry.json"
+env -u HOST_TELEMETRY_PG_ENABLED -u HOST_TELEMETRY_PG_ISREADY -u HOST_TELEMETRY_PSQL \
+  -u HOST_TELEMETRY_PG_HOST -u HOST_TELEMETRY_PG_PORT -u HOST_TELEMETRY_PG_DATA_DIR \
+  HOME="$fake_pg_home" \
+  HOST_TELEMETRY_OS=Linux \
+  HOST_TELEMETRY_AGY="$tmp/bin/agy" \
+  HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" \
+  HOST_TELEMETRY_ORCA="$tmp/bin/orca" \
+  HOST_TELEMETRY_SYSTEMCTL="$tmp/bin/systemctl" \
+  bash "$script" --out "$linux_autoserver"
+python3 - "$linux_autoserver" <<'PY'
+import json, sys
+pg = json.load(open(sys.argv[1]))["postgres"]
+assert pg["enabled"] is True and pg["ready"] is True and pg["conn_used_pct"] == 18.0, pg
+PY
+check "linux server host with active postgresql.service auto-enables postgres checks" true
 
 # Linux mode with HOST_TELEMETRY_PG_ENABLED=0 marks postgres enabled=false and empty systemd units
 linux_nopg="$tmp/state-linux-nopg/host-telemetry.json"

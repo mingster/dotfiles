@@ -731,6 +731,7 @@ probe_orca_liveness() { # <dotfiles> <uname -s>
     "FLEET_PROBE_LAUNCHCTL_CMD=${FLEET_PROBE_LAUNCHCTL_CMD:-launchctl}" \
     "FLEET_ORCA_SUPPORT_DIR=${FLEET_ORCA_SUPPORT_DIR:-$HOME/Library/Application Support/orca}" \
     "FLEET_ORCA_REMOTE_DIR=${FLEET_ORCA_REMOTE_DIR:-$HOME/.orca-remote}" \
+    "FLEET_ORCA_SERVER_RELEASES_DIR=${FLEET_ORCA_SERVER_RELEASES_DIR:-$HOME/.orca/server/releases}" \
     "FLEET_ORCA_APP_PATH=${FLEET_ORCA_APP_PATH:-/Applications/Orca.app}" \
     bash -c '. "$1" && orca_liveness_report' _ "$lib" 2>/dev/null) || rc=$?
   if [ -n "$out" ]; then
@@ -742,9 +743,18 @@ probe_orca_liveness() { # <dotfiles> <uname -s>
   fi
 
   if [ "$cli_state" = alive ]; then
+    local peer_timeout="${FLEET_ORCA_PEER_TIMEOUT:-5}" peers_outer=15 peer_int=5
+    case "$peer_timeout" in
+      [0-9]*) peer_int=${peer_timeout%%.*} ;;
+    esac
+    if [ "$peer_int" -gt 5 ] 2>/dev/null; then
+      peers_outer=$((peer_int + 10))
+    fi
     out='' rc=0
-    out=$(bounded 15 env \
+    out=$(bounded "$peers_outer" env \
       "FLEET_ORCA_CMD=$orca_bin" \
+      "FLEET_ORCA_PEER_TIMEOUT=$peer_timeout" \
+      "FLEET_ORCA_EXPECTED_PEERS=${FLEET_ORCA_EXPECTED_PEERS:-}" \
       bash -c '. "$1" && orca_peers_report' _ "$lib" 2>/dev/null) || rc=$?
     if [ -n "$out" ]; then
       printf '%s\n' "$out"
@@ -762,7 +772,7 @@ probe_fleet_watch() {
   local explicit="${FLEET_WATCH_LOG_PATH:-}"
   local log="${explicit:-$HOME/.orca/logs/fleet-watch.log}"
   local is_coord=0 conf want me
-  if [ -n "$explicit" ] || [ -e "$log" ] || [ -e "$log.1" ]; then
+  if [ -n "$explicit" ]; then
     is_coord=1
   else
     conf="${AGENT_STATE_DIR:-$HOME/agent-state}/coordinator.conf"
@@ -770,7 +780,13 @@ probe_fleet_watch() {
       want=$(awk '$1 == "coordinator" { print tolower($2); exit }' "$conf" 2>/dev/null || true)
       me=${FLEET_HEALTH_LOCAL_HOST:-$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)}
       me=$(printf '%s' "${me%%.*}" | tr '[:upper:]' '[:lower:]')
-      [ -n "$want" ] && [ "$want" = "$me" ] && is_coord=1
+      if [ -n "$want" ]; then
+        [ "$want" = "$me" ] && is_coord=1
+      elif [ -e "$log" ] || [ -e "$log.1" ]; then
+        is_coord=1
+      fi
+    elif [ -e "$log" ] || [ -e "$log.1" ]; then
+      is_coord=1
     fi
   fi
   if [ "$is_coord" != 1 ]; then
@@ -793,9 +809,13 @@ def parse_ts(text):
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
 
 newest = None
+read_any = False
+read_err = False
+active_err = False
 for path in (log_path + ".1", log_path):
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
+            read_any = True
             for line in fh:
                 stamp, _, message = line.partition(" ")
                 if message.startswith("pass ok "):
@@ -805,11 +825,19 @@ for path in (log_path + ".1", log_path):
                         continue
                     if newest is None or ts > newest:
                         newest = ts
-    except OSError:
+    except FileNotFoundError:
         continue
+    except OSError:
+        read_err = True
+        if path == log_path:
+            active_err = True
+
+if active_err:
+    print("fleet_watch_status unreadable")
+    raise SystemExit(0)
 
 if newest is None:
-    print("fleet_watch_status no_pass_ok")
+    print("fleet_watch_status unreadable" if (read_err or not read_any) else "fleet_watch_status no_pass_ok")
     raise SystemExit(0)
 
 now_ts = float(now_raw) if now_raw else time.time()
@@ -1785,6 +1813,8 @@ def check_fleet_watch(got, facts):
     if status == "stale":
         age_text = f"{age_min:g}m old" if age_min is not None else "age unknown"
         return "P1", f"fleet-watch.log last pass ok is {age_text} (limit 15m)"
+    if status == "unreadable":
+        return "P1", "fleet-watch.log is unreadable"
     return "P1", f"fleet-watch.log unreadable ({status})"
 
 
