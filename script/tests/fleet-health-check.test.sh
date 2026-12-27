@@ -894,6 +894,102 @@ said "login expired"
 if grep -Eq ' --? |–|—' "$tmp/out/fleet-health-daily.md"; then fail "dash used as punctuation in auth report"; fi
 no_leak claude-fail
 
+# --- Local host-telemetry.json (#3080): avoids SSH keychain probes, emits P2 telemetry_stale/corrupt, never false P1.
+write_telemetry() { # <host> <age_sec> <claude_logged_in> <agy_signed_in> <orca_alive>
+  local dir="$FAKE_HOSTS/$1/.local/state/agent-team"
+  mkdir -p "$dir"
+  python3 - "$dir/host-telemetry.json" "$2" "$3" "$4" "$5" <<'PY'
+import json, sys, time
+from datetime import datetime, timezone
+path, age, c, a, o = sys.argv[1:]
+ts = int(time.time() - int(age))
+iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def b(v): return True if v == "true" else False if v == "false" else None
+json.dump({
+    "schema": 1,
+    "generated_at": iso,
+    "generated_at_epoch": ts,
+    "agy": {"installed": True, "signed_in": b(a), "pools": {}, "usage_ok": False},
+    "claude": {"installed": True, "logged_in": b(c), "auth_method": "claude.ai", "expires_at": None},
+    "orca": {"alive": b(o), "version": "1.0.0", "checked_at": iso},
+}, open(path, "w"))
+PY
+}
+
+for host in teleok teleout teleagy telestale telecorrupt telemiss; do healthy "$host"; done
+# Fresh telemetry with locked SSH keychain (claude.rc=1) must report ok and never invoke claude CLI.
+write_telemetry teleok 60 true true true
+echo 1 > "$FAKE_HOSTS/teleok/claude.rc"
+printf '#!/usr/bin/env bash\necho called >> "$HOME/claude.called"\nexit 1\n' > "$FAKE_HOSTS/teleok/bin/claude"
+chmod +x "$FAKE_HOSTS/teleok/bin/claude"
+agents teleok allowed "same-org-peer:hosta" false true ""
+
+# Fresh telemetry reporting claude logged_in=false -> P1 claude and claude_auth.
+write_telemetry teleout 60 false true true
+
+# Fresh telemetry reporting agy signed_in=false -> P1 agy and agy_auth.
+write_telemetry teleagy 60 true false true
+
+# Stale telemetry (>15m) with logged_in=false and locked SSH keychain -> P2 telemetry_stale, NO false P1!
+write_telemetry telestale 1200 false false true
+echo 1 > "$FAKE_HOSTS/telestale/claude.rc"
+printf '#!/usr/bin/env bash\necho called >> "$HOME/claude.called"\nexit 1\n' > "$FAKE_HOSTS/telestale/bin/claude"
+chmod +x "$FAKE_HOSTS/telestale/bin/claude"
+
+# Corrupt telemetry with only a same-org-peer reading -> P2 telemetry_corrupt, P2 claude, P2 claude_auth, P2 agy_auth (peer reading never proves own login).
+mkdir -p "$FAKE_HOSTS/telecorrupt/.local/state/agent-team"
+printf '{broken %s' "$secret" > "$FAKE_HOSTS/telecorrupt/.local/state/agent-team/host-telemetry.json"
+agents telecorrupt allowed "same-org-peer:hosta" false true ""
+printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"source":"same-org-peer:hosta","carried":false}\n' > "$FAKE_HOSTS/telecorrupt/usage-gate.json"
+echo 1 > "$FAKE_HOSTS/telecorrupt/claude.rc"
+printf '#!/usr/bin/env bash\necho called >> "$HOME/claude.called"\nexit 1\n' > "$FAKE_HOSTS/telecorrupt/bin/claude"
+chmod +x "$FAKE_HOSTS/telecorrupt/bin/claude"
+
+# Missing telemetry -> skip telemetry, no crash (falls back to #3077 probes).
+rm -rf "$FAKE_HOSTS/telemiss/.local/state/agent-team"
+
+FLEET_HEALTH_HOSTS="teleok teleout teleagy telestale telecorrupt telemiss" run
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "telemetry fixture fleet exits $rc"; }
+[ ! -e "$FAKE_HOSTS/teleok/claude.called" ] || fail "teleok invoked claude over SSH despite fresh host-telemetry.json"
+[ ! -e "$FAKE_HOSTS/telestale/claude.called" ] || fail "telestale invoked claude over SSH despite host-telemetry.json"
+[ ! -e "$FAKE_HOSTS/telecorrupt/claude.called" ] || fail "telecorrupt invoked claude over SSH despite host-telemetry.json"
+said "telemetry_stale"
+said "telemetry_corrupt"
+said "telemetry_missing"
+said "logged in via host-telemetry"
+said "signed in via host-telemetry"
+cat > "$tmp/want" <<'EOF'
+P1 teleagy agy
+P1 teleagy agy_auth
+P1 teleout claude
+P1 teleout claude_auth
+P2 telecorrupt agy_auth
+P2 telecorrupt claude
+P2 telecorrupt claude_auth
+P2 telecorrupt telemetry
+P2 telestale agy
+P2 telestale agy_auth
+P2 telestale claude
+P2 telestale claude_auth
+P2 telestale telemetry
+EOF
+alerts > "$tmp/got"
+diff "$tmp/want" "$tmp/got" >&2 || fail "telemetry alerts differ from expected"
+
+# Stale telemetry alone exits 0 and passes --check (no P0/P1 false signed_out).
+FLEET_HEALTH_HOSTS="telestale telecorrupt telemiss" run --check
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "stale/corrupt/missing telemetry alone exits $rc"; }
+[ ! -s "$tmp/stdout" ] || fail "--check printed alerts for stale/corrupt/missing telemetry"
+
+# Every JSON check level must stay strictly within ok|skip|P0|P1|P2.
+python3 -c 'import json,sys
+allowed = {"ok", "skip", "P0", "P1", "P2"}
+report = json.load(open(sys.argv[1]))
+for h in report["hosts"]:
+    for c in h["checks"]:
+        assert c["level"] in allowed, (h["host"], c)' "$tmp/out/fleet-health-daily.json"
+no_leak telemetry
+
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>
   [ "$rc" = 2 ] || fail "$1 exits $rc, expected 2"

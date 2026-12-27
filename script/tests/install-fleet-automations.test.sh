@@ -724,6 +724,7 @@ cp "$script" "$fake_wt/install-fleet-automations.sh"
 cp "$root/script/lib/automation-path.sh" "$fake_wt/lib/automation-path.sh"
 cp "$root/script/lib/app-path.sh" "$fake_wt/lib/app-path.sh"
 touch "$HOME/dotfiles/script/fleet-watch.py"
+cp "$root/script/host-telemetry.sh" "$HOME/dotfiles/script/host-telemetry.sh"
 canonical_home_dotfiles=$(cd "$HOME/dotfiles" && pwd -P)
 unset DOTFILES_DIR
 rm -f "$FLEET_AUTOMATIONS_ENV" "$FAKE_ORCA_STORE"
@@ -820,6 +821,102 @@ printf '#!/bin/sh\ncase "$*" in *daily-disk-round*) exit 1 ;; esac\n' >"$tmp/lin
 fail_rc=0
 fail_out=$(linux_install --install) || fail_rc=$?
 check 'a failing systemctl fails that timer only and claims nothing for it' bash -c '[ "$1" -ne 0 ] && grep -q "failed to install $3.timer" <<<"$2" && ! grep -q "$3.timer installed" <<<"$2" && grep -q "$4.timer installed" <<<"$2"' _ "$fail_rc" "$fail_out" "$daily" "$weekly"
+
+# #3080: host-telemetry Linux systemd user timer and macOS LaunchAgent (dry-run, install, status, uninstall).
+printf '#!/bin/sh\necho "$*" >> "%s/systemctl.log"\n' "$tmp" > "$tmp/linux-bin/systemctl"
+chmod +x "$tmp/linux-bin/systemctl"
+check 'linux dry run names host-telemetry timer' bash -c 'grep -q "would install dotfiles-host-telemetry.timer" <<<"$1"' _ "$lin_dry"
+rm -rf "$units"; mkdir -p "$units"; : > "$tmp/systemctl.log"
+linux_install --install >/dev/null || true
+check 'linux install writes host-telemetry service' grep -q 'script/host-telemetry.sh' "$units/dotfiles-host-telemetry.service"
+check 'linux install writes host-telemetry 5min timer' grep -q 'OnUnitActiveSec=5min' "$units/dotfiles-host-telemetry.timer"
+check 'linux status reports host-telemetry timer installed' bash -c 'grep -qx "dotfiles-host-telemetry.timer: installed" <<<"$(cat)"' < <(linux_install --status)
+linux_install --uninstall >/dev/null || true
+check 'linux uninstall removes host-telemetry timer files' test ! -e "$units/dotfiles-host-telemetry.timer" -a ! -e "$units/dotfiles-host-telemetry.service"
+
+# Negative path: failing systemctl must return non-zero and must not claim host-telemetry timer installed.
+rm -rf "$units"; mkdir -p "$units"
+printf '#!/bin/sh\ncase "$*" in *enable*dotfiles-host-telemetry*) exit 1 ;; esac\n' >"$tmp/linux-bin/systemctl"
+chmod +x "$tmp/linux-bin/systemctl"
+tele_fail_rc=0
+tele_fail_out=$(linux_install --install) || tele_fail_rc=$?
+check 'linux failing systemctl returns non-zero and does not claim installed' \
+  bash -c '[ "$1" -ne 0 ] && ! grep -q "dotfiles-host-telemetry.timer installed" <<<"$2" && grep -q "failed to enable dotfiles-host-telemetry.timer" <<<"$2"' _ "$tele_fail_rc" "$tele_fail_out"
+
+# Negative path: unmanaged host-telemetry unit must be refused, left untouched, reported unmanaged, and kept on uninstall.
+rm -rf "$units"; mkdir -p "$units"
+printf '#!/bin/sh\nexit 0\n' >"$tmp/linux-bin/systemctl"
+chmod +x "$tmp/linux-bin/systemctl"
+printf '[Service]\nExecStart=/usr/bin/true\n' >"$units/dotfiles-host-telemetry.service"
+printf '[Timer]\nOnBootSec=10min\n' >"$units/dotfiles-host-telemetry.timer"
+tele_un_rc=0
+tele_un_out=$(linux_install --install) || tele_un_rc=$?
+check 'linux unmanaged host-telemetry unit is refused with non-zero exit' \
+  bash -c '[ "$1" -ne 0 ] && grep -q "refused dotfiles-host-telemetry" <<<"$2"' _ "$tele_un_rc" "$tele_un_out"
+check 'linux unmanaged host-telemetry unit is left untouched' grep -qx 'ExecStart=/usr/bin/true' "$units/dotfiles-host-telemetry.service"
+check 'linux status reports unmanaged host-telemetry unit' grep -qx 'dotfiles-host-telemetry.timer: unmanaged' < <(linux_install --status)
+tele_unrm_rc=0
+linux_install --uninstall >/dev/null 2>&1 || tele_unrm_rc=$?
+check 'linux uninstall refuses to delete unmanaged host-telemetry unit' \
+  bash -c '[ "$1" -ne 0 ] && [ -f "$2/dotfiles-host-telemetry.service" ]' _ "$tele_unrm_rc" "$units"
+
+# Negative path: failing daemon-reload must also return non-zero and not claim installed.
+rm -rf "$units"; mkdir -p "$units"
+printf '#!/bin/sh\ncase "$*" in *daemon-reload*) exit 1 ;; esac\n' >"$tmp/linux-bin/systemctl"
+chmod +x "$tmp/linux-bin/systemctl"
+tele_rl_rc=0
+tele_rl_out=$(linux_install --install) || tele_rl_rc=$?
+check 'linux failing daemon-reload returns non-zero and does not claim installed' \
+  bash -c '[ "$1" -ne 0 ] && ! grep -q "dotfiles-host-telemetry.timer installed" <<<"$2"' _ "$tele_rl_rc" "$tele_rl_out"
+
+if [ "$(uname -s)" = Darwin ]; then
+  mac_home="$tmp/mac-tele-home"
+  mac_launchctl_log="$tmp/mac-launchctl.log"
+  mac_launchctl="$tmp/mac-bin/launchctl"
+  cat >"$mac_launchctl" <<EOS
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$mac_launchctl_log"
+exit 0
+EOS
+  chmod +x "$mac_launchctl"
+  mkdir -p "$mac_home"
+  : > "$mac_launchctl_log"
+  mac_dry=$(env -u ORCA_CLI_COMMAND FLEET_ORCA_APP_BIN="$tmp/no-orca-app" FLEET_TELEMETRY_LAUNCHCTL="$mac_launchctl" \
+    HOME="$mac_home" PATH="$tmp/mac-bin:/usr/bin:/bin" DOTFILES_DIR="$root" bash "$script" --dry-run --install 2>&1)
+  check 'macOS dry-run names com.dotfiles.host-telemetry.plist with StartInterval=300' \
+    bash -c 'grep -q "would install com.dotfiles.host-telemetry.plist" <<<"$1" && grep -q "StartInterval=300" <<<"$1"' _ "$mac_dry"
+  check 'macOS dry-run writes no plist and runs no launchctl' \
+    test ! -e "$mac_home/Library/LaunchAgents/com.dotfiles.host-telemetry.plist" -a ! -s "$mac_launchctl_log"
+  env -u ORCA_CLI_COMMAND FLEET_ORCA_APP_BIN="$tmp/no-orca-app" FLEET_TELEMETRY_LAUNCHCTL="$mac_launchctl" \
+    HOME="$mac_home" PATH="$tmp/mac-bin:/usr/bin:/bin" DOTFILES_DIR="$root" bash "$script" --install >/dev/null 2>&1
+  mac_plist="$mac_home/Library/LaunchAgents/com.dotfiles.host-telemetry.plist"
+  check 'macOS install writes valid plist with StartInterval=300' \
+    python3 -c 'import plistlib,sys; d=plistlib.load(open(sys.argv[1],"rb")); assert d["Label"]=="com.dotfiles.host-telemetry" and d["StartInterval"]==300 and d["RunAtLoad"] is True' "$mac_plist"
+  check 'macOS install calls launchctl bootstrap gui/<uid>' grep -q "^bootstrap gui/$(id -u) $mac_plist$" "$mac_launchctl_log"
+  mac_stat=$(env -u ORCA_CLI_COMMAND FLEET_ORCA_APP_BIN="$tmp/no-orca-app" FLEET_TELEMETRY_LAUNCHCTL="$mac_launchctl" \
+    HOME="$mac_home" PATH="$tmp/mac-bin:/usr/bin:/bin" DOTFILES_DIR="$root" bash "$script" --status 2>&1)
+  check 'macOS status reports host-telemetry plist installed' bash -c 'grep -qx "com.dotfiles.host-telemetry.plist: installed" <<<"$1"' _ "$mac_stat"
+  env -u ORCA_CLI_COMMAND FLEET_ORCA_APP_BIN="$tmp/no-orca-app" FLEET_TELEMETRY_LAUNCHCTL="$mac_launchctl" \
+    HOME="$mac_home" PATH="$tmp/mac-bin:/usr/bin:/bin" DOTFILES_DIR="$root" bash "$script" --uninstall >/dev/null 2>&1
+  check 'macOS uninstall removes host-telemetry plist' test ! -e "$mac_plist"
+  check 'macOS uninstall calls launchctl bootout gui/<uid>' grep -q "^bootout gui/$(id -u)/com.dotfiles.host-telemetry$" "$mac_launchctl_log"
+
+  # Negative path: failing launchctl bootstrap must return non-zero and must not claim plist installed.
+  mac_fail_launchctl="$tmp/mac-bin/launchctl-fail"
+  cat >"$mac_fail_launchctl" <<'EOS'
+#!/usr/bin/env bash
+case "$1" in
+  bootstrap) exit 1 ;;
+  *) exit 0 ;;
+esac
+EOS
+  chmod +x "$mac_fail_launchctl"
+  mac_fail_rc=0
+  mac_fail_out=$(env -u ORCA_CLI_COMMAND FLEET_ORCA_APP_BIN="$tmp/no-orca-app" FLEET_TELEMETRY_LAUNCHCTL="$mac_fail_launchctl" \
+    HOME="$mac_home" PATH="$tmp/mac-bin:/usr/bin:/bin" DOTFILES_DIR="$root" bash "$script" --install 2>&1) || mac_fail_rc=$?
+  check 'macOS failing launchctl bootstrap returns non-zero and does not claim installed' \
+    bash -c '[ "$1" -ne 0 ] && ! grep -q "com.dotfiles.host-telemetry.plist installed" <<<"$2" && grep -q "failed to bootstrap com.dotfiles.host-telemetry.plist" <<<"$2"' _ "$mac_fail_rc" "$mac_fail_out"
+fi
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

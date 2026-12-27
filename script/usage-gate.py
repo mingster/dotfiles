@@ -573,9 +573,142 @@ def antigravity_pool(model):
     return None
 
 
+def _agy_pool_key(label):
+    lower = (label or "").strip().lower()
+    if not lower:
+        return None
+    if "gemini" in lower:
+        tokens = set(re.split(r"[\s_-]+", lower))
+        if "flash" in tokens:
+            return "gemini-flash"
+        if tokens & {"pro", "neon", "helium"}:
+            return "gemini-pro"
+        return "gemini"
+    if "claude" in lower or "gpt" in lower:
+        return "claude"
+    return None
+
+
+def _parse_remaining_pct(raw):
+    if isinstance(raw, bool):
+        return None
+    text = str(raw).strip().rstrip("%").strip() if raw is not None else ""
+    try:
+        val = float(text)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or not 0.0 <= val <= 100.0:
+        return None
+    return val
+
+
+def parse_agy_usage_tsv(text):
+    """Parse non-TTY `agy usage` TSV lines into per-pool weekly and five-hour remaining windows."""
+    cleaned = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text or "")
+    pools = {}
+    for raw_line in cleaned.splitlines():
+        if "\r" in raw_line:
+            raw_line = raw_line.split("\r")[-1]
+        line = raw_line.strip()
+        if not line or line.lower().startswith("quota:"):
+            continue
+        parts = [p.strip() for p in line.split("\t")]
+        if len(parts) < 4:
+            continue
+        key = _agy_pool_key(parts[0])
+        rem = _parse_remaining_pct(parts[2])
+        resets_raw = parts[3]
+        if key is None or rem is None or epoch(resets_raw) is None:
+            continue
+        win = parts[1].lower()
+        entry = pools.setdefault(key, {})
+        if "weekly" in win:
+            entry["weekly_remaining_pct"] = rem
+            entry["weekly_resets_at"] = resets_raw
+        elif "five hour" in win or "5 hour" in win or "5-hour" in win or "five_hour" in win:
+            entry["five_hour_remaining_pct"] = rem
+            entry["five_hour_resets_at"] = resets_raw
+    return pools
+
+
+def _agy_window_reading(entry, observed_at, now):
+    """Compute effective used % from weekly and five-hour remaining windows; return the binding window."""
+    if not isinstance(entry, dict):
+        return None
+    candidates = []
+    windows = {}
+    for win_name, rem_key, reset_key in (
+        ("weekly", "weekly_remaining_pct", "weekly_resets_at"),
+        ("five_hour", "five_hour_remaining_pct", "five_hour_resets_at"),
+    ):
+        rem = _parse_remaining_pct(entry.get(rem_key))
+        raw_reset = entry.get(reset_key)
+        resets = epoch(raw_reset) if raw_reset is not None else None
+        if rem is None or resets is None or not math.isfinite(resets) or resets <= now:
+            continue
+        used = round(100.0 - rem, 10)
+        resets_iso = str(raw_reset).strip() if isinstance(raw_reset, str) else None
+        windows[win_name] = {"used_pct": used, "remaining_pct": rem, "resets_at": resets, "resets_at_iso": resets_iso}
+        candidates.append((used, resets, resets_iso, win_name))
+    if not candidates:
+        return None
+    # Highest used % is the binding constraint; on a tie, the later reset governs when both clear.
+    used, resets, resets_iso, win_name = max(candidates, key=lambda c: (c[0], c[1]))
+    reading = {
+        "pct": used,
+        "resets_at": resets,
+        "window": win_name,
+        "observed_at": observed_at,
+        "source": "host-telemetry",
+        "windows": windows,
+    }
+    if resets_iso:
+        reading["resets_at_iso"] = resets_iso
+    return reading
+
+
+def antigravity_telemetry_pools(path=None, now=None):
+    """Read fresh per-pool Antigravity quota from host-telemetry.json ahead of legacy GetUserStatus."""
+    now = time.time() if now is None else now
+    target = path or os.environ.get("HOST_TELEMETRY_FILE") or HOST_TELEMETRY_FILE
+    try:
+        with open(target, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or data.get("schema") != 1:
+        return None
+    observed_at = epoch(data.get("generated_at_epoch"))
+    if observed_at is None:
+        observed_at = epoch(data.get("generated_at"))
+    if observed_at is None or not math.isfinite(observed_at) or not (-5 <= now - observed_at <= MAX_AGE):
+        return None
+    agy = data.get("agy")
+    if not isinstance(agy, dict) or agy.get("signed_in") is False:
+        return None
+    raw_pools = agy.get("pools")
+    if not isinstance(raw_pools, dict):
+        return None
+    pools = {}
+    for raw_key, entry in raw_pools.items():
+        mapped = _agy_pool_key(raw_key)
+        if mapped is None:
+            continue
+        reading = _agy_window_reading(entry, observed_at, now)
+        if reading is None:
+            continue
+        if mapped == "gemini":
+            pools.setdefault("gemini-flash", dict(reading))
+            pools.setdefault("gemini-pro", dict(reading))
+        else:
+            pools[mapped] = reading
+    return pools or None
+
+
 def antigravity_reading(fetch=None):
-    """One reading per model pool, with banner-blocked pools forced to exhausted until their reset."""
-    pools = antigravity_pools(fetch) or {}
+    """One reading per model pool, preferring local host-telemetry.json ahead of GetUserStatus.
+    Banner-blocked pools are forced to exhausted until their reset."""
+    pools = (antigravity_telemetry_pools() if fetch is None else None) or antigravity_pools(fetch) or {}
     now = time.time()
     for pool, resets in read_banners(now).items():
         pools[pool] = {"pct": 100.0, "resets_at": resets, "observed_at": now, "source": "banner"}
@@ -609,6 +742,11 @@ def antigravity_pools(fetch=None):
 
 
 BANNER_FILE = os.environ.get("USAGE_GATE_BANNER_FILE", HOME + "/.claude/state/antigravity-banner.json")
+HOST_TELEMETRY_FILE = os.environ.get(
+    "HOST_TELEMETRY_FILE",
+    os.path.join(os.environ.get("XDG_STATE_HOME") or (HOME + "/.local/state"),
+                 "agent-team", "host-telemetry.json"),
+)
 BANNER_RE = re.compile(r"quota reached.{0,200}?resets? in\s+(?:(\d+)d\s*)?(?:(\d+)h\s*)?(?:(\d+)m)?",
                        re.I | re.S)
 
@@ -1199,21 +1337,44 @@ def antigravity_result(pools, ceiling, now, model=None, pool=None, reserve=0.0, 
         result.update(verdict="allowed", blind=True, reason="GetUserStatus returned no fresh valid pool quota",
                       note="no quota reading: starting anyway, stop at the first quota or sign-in error")
         return result
-    blocked = reading["pct"] + reserve >= ceiling
+    blocking_windows = [
+        (name, win) for name, win in (reading.get("windows") or {}).items()
+        if win["used_pct"] + reserve >= ceiling
+    ]
+    blocked = bool(blocking_windows) if reading.get("windows") else reading["pct"] + reserve >= ceiling
+    if blocking_windows:
+        # When both 5-hour and weekly windows exceed the ceiling, report the later reset timestamp.
+        active_window, win_info = max(blocking_windows, key=lambda item: (item[1]["resets_at"], item[1]["used_pct"]))
+        resets_at = win_info["resets_at"]
+        resets_at_iso = win_info.get("resets_at_iso")
+    else:
+        active_window = reading.get("window")
+        resets_at = reading["resets_at"]
+        resets_at_iso = reading.get("resets_at_iso")
+    if reading.get("source") == "host-telemetry":
+        result["source"] = "host-telemetry.json agy usage"
     result.update(verdict="blocked" if blocked else "allowed", weekly_used=reading["pct"],
-                  ceiling=ceiling, reserve=reserve, running=running, resets_at=reading["resets_at"],
-                  resets_local=local(reading["resets_at"]),
+                  ceiling=ceiling, reserve=reserve, running=running, resets_at=resets_at,
+                  resets_local=local(resets_at),
                   reading_age_min=round((now - epoch(reading["observed_at"])) / 60, 1))
+    if resets_at_iso:
+        result["resets_at_iso"] = resets_at_iso
+    if active_window:
+        result["window"] = active_window
     result.pop("reason")
     room = max(ceiling - reading["pct"] - reserve, 0.0)
-    days = max((float(reading["resets_at"]) - now) / 86400, MIN_DAYS)
+    days = max((float(resets_at) - now) / 86400, MIN_DAYS)
     result["headroom"] = round(room, 1)
     result["pace"] = round(room / days, 1)
     if not blocked and result["pace"] < ANTIGRAVITY_MIN_PACE:
         result["note"] = "pacing: prefer a lighter model"
     if blocked:
-        result.update(reason="pool ceiling", blocked_until=reading["resets_at"],
-                      blocked_until_local=local(reading["resets_at"]))
+        result.update(reason="pool ceiling", blocked_until=resets_at,
+                      blocked_until_local=local(resets_at))
+        if active_window:
+            result["blocking_window"] = active_window
+        if resets_at_iso:
+            result["blocked_until_iso"] = resets_at_iso
     return result
 
 
