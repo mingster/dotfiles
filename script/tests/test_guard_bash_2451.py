@@ -81,6 +81,21 @@ class FalsePositivesAllowed(GuardCase):
             with self.subTest(command=command):
                 self.allowed(command)
 
+    def test_single_quoted_gh_jq_braces(self):
+        for command in (
+            "gh api repos/o/r/commits/abc/status --jq '.statuses[] | {context, state}' && echo $PWD",
+            "gh api repos/o/r/commits/abc/status --jq='.statuses[] | {context, state}' && echo $PWD",
+            f"cd {self.proj} && gh api repos/o/r/commits/$(git rev-parse HEAD)/status --jq '.statuses[] | {{context, state}}'",
+            "SHA=$(git rev-parse HEAD); gh api repos/o/r/commits/$SHA/status --jq '.statuses[] | {context, state}'",
+            "echo \"$(gh api repos/o/r/commits/abc/status --jq '.statuses[] | {context, state}')\"",
+            "if true; then gh api repos/o/r/commits/abc/status --jq '.statuses[] | {context, state}' && echo $PWD; fi",
+            "GH_TOKEN=x gh api repos/o/r/commits/abc/status --jq '.statuses[] | {context, state}' && echo $PWD",
+            "gh api repos/o/r/commits/abc/status --jq 'select(.tag != \"#\") | {context, state}' && echo $PWD",
+            "echo \"PR #3057\" && gh api repos/o/r/commits/abc/status --jq '.statuses[] | {context, state}' && echo $PWD",
+        ):
+            with self.subTest(command=command):
+                self.allowed(command)
+
 
 class RealAccessStillDenied(GuardCase):
     def test_direct_paths_and_expansion(self):
@@ -133,6 +148,36 @@ class RealAccessStillDenied(GuardCase):
     def test_zero_inside_a_path_stays_an_expansion(self):
         self.denied("cat vault/keys/$0")
         self.denied("bash .claude/bin/$0")
+
+    def test_unquoted_brace_expansion_and_jq_bypasses_still_denied(self):
+        for command in (
+            "rm -rf vault/{keys,x}",
+            "git -C vault/{keys,x} reset --hard",
+            "echo $PWD && rm -rf vault/{keys,x}",
+            "echo $PWD && git -C vault/{keys,x} reset --hard",
+            "rm -rf SCR/../../proj/secrets/{a,b}",
+            "git -C SCR/../../proj/secrets/{a,b} reset --hard",
+            "gh api repos/o/r/commits/abc/status --jq '.statuses[] | {context, state}' && rm -rf vault/{keys,x}",
+            "gh api repos/o/r/commits/abc/status --jq '.statuses[] | {context, state}' && echo $PWD && ls vault/keys",
+            "echo --jq '{a,b}' && echo $PWD",
+            "gh alias set x --jq '{a,b}' && echo $PWD",
+            "gh api x -- --jq '{a,b}' && echo $PWD",
+            "gh api x --jq '{a,b}'{c,d} && echo $PWD",
+            "gh api x --jq ''{a,b} && echo $PWD",
+            "gh api x --jq='{a,b}'{c,d} && echo $PWD",
+            "gh api x --jq '{a,b} && echo $PWD",
+            "D=vault/{keys,x}; cat $D/token",
+            "echo $(true)#'\ngh api x --jq '; cat $PWD/vault/k{e,}ys/token #'",
+            "echo foo#'\ngh api x --jq '; cat $PWD/vault/k{e,}ys/token #'",
+            "echo \\ #'\ngh api x --jq '; cat $PWD/vault/k{e,}ys/token #'",
+            "cat <<EOF\ngh api x --jq '\nEOF\ncat $PWD/vault/k{e,}ys/token # '",
+            "echo $(true) #'\ngh api x --jq '; cat $PWD/vault/k{e,}ys/token #'",
+            "alias g=gh; g api x --jq '; cat $PWD/vault/k{e,}ys/token'",
+            "case x in a) echo ' ;; esac; gh api x --jq '; cat $PWD/vault/k{e,}ys/token",
+            "echo $((1)) && gh api x --jq '; cat $PWD/vault/k{e,}ys/token'",
+        ):
+            with self.subTest(command=command):
+                self.denied(command)
 
 
 if __name__ == "__main__":

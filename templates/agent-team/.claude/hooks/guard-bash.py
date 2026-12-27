@@ -4839,11 +4839,181 @@ def _part_named(part, tokens):
                for token in tokens)
 
 
+_JQ_BAIL_WORDS = {"case", "esac", "alias", "shopt", "function", "coproc", "eval", "source", "."}
+_JQ_START_KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "time"}
+_JQ_BAIL_PREFIXES = ("${", "$'", '$"', "$[", "$((", "((")
+_JQ_BOUNDARY = " \t\n;&|()<>"
+
+
+def _mask_gh_jq_braces(command):
+    """Replace `{` and `}` with spaces inside complete single-quoted `gh ... --jq` filter values before
+    `_unquoted_text` runs. Fails closed (returns `command` unchanged) on any unquoted `#` or any construct
+    this scanner does not model identically to Bash (#3057)."""
+    if "--jq" not in command or "'" not in command or "{" not in command:
+        return command
+    out = list(command)
+    spans = []
+    stack = []  # saved (quote, at_cmd, gh_state, prev_sep) for nested $(...) and (...)
+    quote = ""
+    at_cmd = True
+    gh_state = ""  # "", "sub", "ok", "expect_jq", "skip", "done_dd"
+    prev_sep = True
+    i, n = 0, len(command)
+
+    def _finish_word(tok, sep_before):
+        nonlocal at_cmd, gh_state
+        if at_cmd:
+            if tok in _JQ_BAIL_WORDS or "$" in tok:
+                return False
+            if tok in _JQ_START_KEYWORDS or ENV_ASSIGN.match(tok):
+                return True
+            at_cmd = False
+            gh_state = "sub" if os.path.basename(tok) == "gh" else ""
+            return True
+        if gh_state == "sub":
+            gh_state = "skip" if (tok.startswith("-") or tok in GH_RUNS_PROGRAMS) else "ok"
+        elif gh_state == "expect_jq":
+            gh_state = "ok"
+        elif gh_state == "ok":
+            if tok == "--":
+                gh_state = "done_dd"
+            elif tok == "--jq" and sep_before:
+                gh_state = "expect_jq"
+        return True
+
+    while i < n:
+        c = command[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+            i += 1
+            continue
+        if c in ("\\", "`", "\r") or command.startswith(_JQ_BAIL_PREFIXES, i):
+            return command
+        if quote == '"':
+            if command.startswith("$(", i):
+                stack.append((quote, at_cmd, gh_state, prev_sep))
+                quote, at_cmd, gh_state, prev_sep = "", True, "", True
+                i += 2
+                continue
+            if c == '"':
+                quote = ""
+            i += 1
+            continue
+        # Unquoted: never model Bash comment-start boundaries; bail on any unquoted `#`.
+        if c == "#" or command.startswith(("<<", "<(", ">(", "[["), i):
+            return command
+        if command.startswith("$(", i):
+            stack.append((quote, at_cmd, gh_state, prev_sep))
+            quote, at_cmd, gh_state, prev_sep = "", True, "", True
+            i += 2
+            continue
+        if c == "(":
+            if not prev_sep:
+                return command
+            stack.append((quote, at_cmd, gh_state, prev_sep))
+            quote, at_cmd, gh_state, prev_sep = "", True, "", True
+            i += 1
+            continue
+        if c == ")":
+            if not stack:
+                return command
+            quote, at_cmd, gh_state, prev_sep = stack.pop()
+            prev_sep = False
+            i += 1
+            continue
+        if c in " \t":
+            prev_sep = True
+            i += 1
+            continue
+        if c in "\n;&|":
+            at_cmd, gh_state, prev_sep = True, "", True
+            i += 1
+            continue
+        if c in "<>":
+            if gh_state == "expect_jq":
+                gh_state = "ok"
+            prev_sep = True
+            i += 1
+            continue
+        if c == '"':
+            if gh_state == "expect_jq":
+                gh_state = "ok"
+            elif gh_state == "sub":
+                gh_state = "skip"
+            at_cmd = False
+            quote = '"'
+            prev_sep = False
+            i += 1
+            continue
+        if c == "'":
+            end = command.find("'", i + 1)
+            if end == -1:
+                return command
+            standalone = prev_sep and (end + 1 == n or command[end + 1] in _JQ_BOUNDARY)
+            if gh_state == "expect_jq" and standalone:
+                spans.append((i + 1, end))
+                gh_state = "ok"
+            else:
+                if gh_state == "expect_jq":
+                    gh_state = "ok"
+                elif gh_state == "sub":
+                    gh_state = "skip"
+                at_cmd = False
+            prev_sep = False
+            i = end + 1
+            continue
+        sep_before = prev_sep
+        if gh_state == "ok" and sep_before and command.startswith("--jq='", i):
+            q_start = i + 5
+            end = command.find("'", q_start + 1)
+            if end == -1:
+                return command
+            if end + 1 == n or command[end + 1] in _JQ_BOUNDARY:
+                spans.append((q_start + 1, end))
+            prev_sep = False
+            i = end + 1
+            continue
+        j = i
+        while j < n and command[j] not in _JQ_BOUNDARY and command[j] not in "'\"":
+            cj = command[j]
+            if cj in "\\`\r#" or command.startswith(_JQ_BAIL_PREFIXES, j):
+                return command
+            if command.startswith("$(", j):
+                break
+            j += 1
+        tok = command[i:j]
+        if j < n and command[j] not in _JQ_BOUNDARY:
+            if at_cmd and (tok in _JQ_BAIL_WORDS or "$" in tok):
+                return command
+            if tok == "gh" and at_cmd:
+                at_cmd, gh_state = False, "skip"
+            else:
+                at_cmd = False
+                if gh_state == "expect_jq":
+                    gh_state = "ok"
+            prev_sep = False
+            i = j
+            continue
+        if not _finish_word(tok, sep_before):
+            return command
+        prev_sep = False
+        i = j
+
+    if quote or stack:
+        return command
+    for start, end in spans:
+        for k in range(start, end):
+            if out[k] in "{}":
+                out[k] = " "
+    return "".join(out)
+
+
 def check_secrets_dir_by_variable(command):
     """Deny any `$` or backtick in a command that names every component of a configured secrets dir, written
     out or through a glob. No split into reading and non reading commands: that parse lost text to comments,
     pipes, `<(...)` and quoted parens, so this check fails closed instead (#1870)."""
-    flat = _unquoted_text(command)
+    flat = _unquoted_text(_mask_gh_jq_braces(command))
     if "$" not in flat and "`" not in flat:
         return
     # `$?`, `$*` and `${?}` are parameters, not globs; a `${...}` with more inside stays in, as a possible glob.
