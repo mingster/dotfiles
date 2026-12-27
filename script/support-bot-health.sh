@@ -190,6 +190,61 @@ def expand(path):
     return os.path.expanduser(path) if isinstance(path, str) else ""
 
 
+def expand_worktree(worktree, cwd=""):
+    """Expand leading ~ in path:~/... and bare ~/... worktree selectors.
+
+    Returns (selector, error): selector is a non-empty string for --worktree or "" to omit it;
+    error is non-None when the selector or fallback cwd is malformed or leaves an unexpanded ~.
+    """
+    if cwd is None:
+        raw_cwd = ""
+    elif isinstance(cwd, str):
+        raw_cwd = cwd.strip()
+    else:
+        raw_cwd = None
+
+    def fallback_cwd(reason):
+        if raw_cwd is None:
+            return None, f"{reason}; fallback cwd must be a string"
+        if not raw_cwd:
+            return None, reason
+        expanded_cwd = os.path.expanduser(raw_cwd)
+        if not expanded_cwd or expanded_cwd.startswith("~"):
+            return None, f"{reason}; cannot expand tilde in fallback cwd"
+        return f"path:{expanded_cwd}", None
+
+    if worktree is None:
+        raw_wt = ""
+    elif isinstance(worktree, str):
+        raw_wt = worktree.strip()
+    else:
+        return fallback_cwd("malformed worktree selector (must be a string)")
+
+    if not raw_wt:
+        if raw_cwd == "":
+            return "", None
+        return fallback_cwd("empty worktree")
+
+    if raw_wt.startswith("path:"):
+        rest = raw_wt[5:]
+        if not rest.strip() or rest != rest.lstrip():
+            return fallback_cwd("malformed worktree selector 'path:'")
+        if rest.startswith("~"):
+            expanded = os.path.expanduser(rest)
+            if not expanded or expanded.startswith("~"):
+                return fallback_cwd("cannot expand tilde in worktree selector")
+            return f"path:{expanded}", None
+        return raw_wt, None
+
+    if raw_wt.startswith("~"):
+        expanded = os.path.expanduser(raw_wt)
+        if not expanded or expanded.startswith("~"):
+            return fallback_cwd("cannot expand tilde in worktree selector")
+        return expanded, None
+
+    return raw_wt, None
+
+
 def get_os():
     if OS_NAME:
         return OS_NAME
@@ -1588,22 +1643,23 @@ def attempt_auto_heal(faults, term_rows, la_states, heal_attempts):
             ok = True
             if term_name and not already_present and term_name not in recreated_terminals:
                 recreated_terminals.add(term_name)
-                cmd = [ORCA, "terminal", "create", "--keep-open", "--title", term_title, "--json"]
-                worktree = meta.get("worktree") or ""
-                cwd = expand(meta.get("cwd") or "")
-                if worktree:
-                    cmd += ["--worktree", worktree]
-                elif cwd:
-                    cmd += ["--worktree", f"path:{cwd}"]
-                startup = meta.get("command") or ""
-                if startup:
-                    cmd += ["--command", startup]
-                _, rc = run_cmd(cmd, capture_stdout=False)
-                if rc == 0:
-                    parts.append(f"created terminal {term_name}")
-                else:
+                wt_arg, wt_err = expand_worktree(meta.get("worktree"), meta.get("cwd"))
+                if wt_err:
                     ok = False
-                    parts.append(f"orca terminal create exited {rc}")
+                    parts.append(wt_err)
+                else:
+                    cmd = [ORCA, "terminal", "create", "--keep-open", "--title", term_title, "--json"]
+                    if wt_arg:
+                        cmd += ["--worktree", wt_arg]
+                    startup = meta.get("command") or ""
+                    if startup:
+                        cmd += ["--command", startup]
+                    _, rc = run_cmd(cmd, capture_stdout=False)
+                    if rc == 0:
+                        parts.append(f"created terminal {term_name}")
+                    else:
+                        ok = False
+                        parts.append(f"orca terminal create exited {rc}")
             elif term_name in recreated_terminals:
                 parts.append(f"terminal {term_name} already recreated in this pass")
             elif already_present:
