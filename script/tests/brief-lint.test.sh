@@ -1813,6 +1813,21 @@ set +e
 out=$(bash "$lint" "$tmp/s3133-ctx.md" 2>&1); ec=$?
 set -e
 if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "3133: context and out-of-scope paths pass (ec=$ec, out=$out)"; fi
+# Inline Out of scope / Non-goals / Leave alone lines do not fail.
+for inline_oos in '**Out of scope:** Migrating legacy ~/.r4-profile' '- **Out of scope:** Migrating ~/orca/briefs' '**Non-goals:** ~/qa-old' 'Leave alone: ~/.r4-profile'; do
+  printf 'Refs #3133\n\n## Acceptance\n- [ ] Use ~/.cache/agent-team/tmp/out.txt.\n\n%s\n\n## Allowed files\n- docs/a.md\n\nGrill approved: fixture\n\n## Verify\n`bash script/checks-local.sh`\n' "$inline_oos" >"$tmp/s3133-inline.md"
+  set +e
+  out=$(bash "$lint" "$tmp/s3133-inline.md" 2>&1); ec=$?
+  set -e
+  if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "3133: inline '$inline_oos' should pass (ec=$ec, out=$out)"; fi
+done
+# Bolded ad-hoc paths still fail with trailing ** stripped.
+s3133 'Write briefs to **~/orca/briefs**.'
+set +e
+out=$(bash "$lint" "$tmp/s3133.md" 2>&1); ec=$?
+set -e
+if [ "$ec" -eq 1 ] && [[ "$out" == "brief-lint: ad-hoc scratch path (~/orca/briefs) outside ~/.cache/agent-team/"* ]]; then ok
+else bad "3133: bolded ad-hoc path should fail cleanly (ec=$ec, out=$out)"; fi
 
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

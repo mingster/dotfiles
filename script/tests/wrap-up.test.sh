@@ -7,7 +7,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
 tmp=$(mktemp -d)
 tmp=$(cd "$tmp" && pwd -P)
-trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
+trap 'chmod 755 "$tmp/home/.cache/agent-team/profiles/unreadable-subdir/locked" 2>/dev/null || true; chmod -R u+rwx "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 
 mkdir -p "$tmp/bin" "$tmp/home/Library/Logs" "$tmp/state" "$tmp/one/.agents"
 : > "$tmp/one/.agents/head-checks.conf"
@@ -62,8 +62,10 @@ scratch="$HOME/.cache/agent-team"
 store="$HOME/.node-modules-store"
 
 fixture() {
+  chmod 755 "$scratch/profiles/unreadable-subdir/locked" 2>/dev/null || true
   chmod -R u+w "$scratch" "$store" 2>/dev/null || true
-  rm -rf "$scratch" "$store" "$HOME/keep-outside.txt" "$HOME/.claude" "$tmp/outside-target.txt"
+  chmod 755 "$scratch/profiles/unreadable-subdir/locked" 2>/dev/null || true
+rm -rf "$scratch" "$store" "$HOME/keep-outside.txt" "$HOME/.claude" "$tmp/outside-target.txt"
   mkdir -p \
     "$scratch/briefs" \
     "$scratch/profiles/old-chrome" \
@@ -73,18 +75,28 @@ fixture() {
     "$scratch/profiles/dead-singleton" \
     "$scratch/profiles/empty-lock-dir" \
     "$scratch/profiles/old-dir-recent-file" \
+    "$scratch/profiles/unreadable-subdir/locked" \
+    "$scratch/profiles/devtools-port-dir" \
     "$scratch/profiles/in-use-dir" \
     "$scratch/screenshots" \
     "$scratch/qa/old-qa" \
+    "$scratch/qa/pkg-lock-harness" \
     "$scratch/tmp" \
     "$HOME/.claude/state/screenshots/repo/1" \
     "$store/retired/old-retired/node_modules/pkg" \
+    "$store/retired/old-retired/node_modules/lockfile" \
     "$store/retired/recent-retired"
 
   echo old-brief > "$scratch/briefs/old.md"
   echo new-brief > "$scratch/briefs/new.md"
   echo old-shot > "$scratch/screenshots/old.png"
   echo old-qa > "$scratch/qa/old-qa/report.txt"
+  echo '{}' > "$scratch/qa/pkg-lock-harness/bun.lock"
+  echo '# yarn lockfile v1' > "$scratch/qa/pkg-lock-harness/yarn.lock"
+  echo '{}' > "$scratch/qa/pkg-lock-harness/composer.lock"
+  echo 'version = 3' > "$scratch/qa/pkg-lock-harness/Cargo.lock"
+  echo recent-hidden > "$scratch/profiles/unreadable-subdir/locked/recent.txt"
+  printf '%s\n/devtools/browser/abc\n' "$$" > "$scratch/profiles/devtools-port-dir/DevToolsActivePort"
   echo old-tmp > "$scratch/tmp/old.txt"
   echo old-top > "$scratch/old-top.txt"
   echo bin > "$scratch/approval-keychain"
@@ -106,6 +118,8 @@ fixture() {
   echo 999999 > "$scratch/tmp/dead.lock"
 
   echo retired-old > "$store/retired/old-retired/node_modules/pkg/f"
+  echo '{}' > "$store/retired/old-retired/node_modules/pkg/bun.lock"
+  echo 'module.exports = {}' > "$store/retired/old-retired/node_modules/lockfile/index.js"
   chmod -R a-w "$store/retired/old-retired/node_modules"
   echo retired-new > "$store/retired/recent-retired/f"
 
@@ -114,6 +128,16 @@ fixture() {
   ago_days 15 "$scratch/screenshots/old.png"
   ago_days 15 "$scratch/qa/old-qa/report.txt"
   ago_days 15 "$scratch/qa/old-qa"
+  ago_days 15 "$scratch/qa/pkg-lock-harness/bun.lock"
+  ago_days 15 "$scratch/qa/pkg-lock-harness/yarn.lock"
+  ago_days 15 "$scratch/qa/pkg-lock-harness/composer.lock"
+  ago_days 15 "$scratch/qa/pkg-lock-harness/Cargo.lock"
+  ago_days 15 "$scratch/qa/pkg-lock-harness"
+  ago_days 15 "$scratch/profiles/devtools-port-dir/DevToolsActivePort"
+  ago_days 15 "$scratch/profiles/devtools-port-dir"
+  ago_days 15 "$scratch/profiles/unreadable-subdir/locked"
+  ago_days 15 "$scratch/profiles/unreadable-subdir"
+  chmod 000 "$scratch/profiles/unreadable-subdir/locked"
   ago_days 15 "$scratch/tmp/old.txt"
   ago_days 15 "$scratch/old-top.txt"
   ago_days 15 "$scratch/approval-keychain"
@@ -144,7 +168,10 @@ fixture() {
 
   chmod -R u+w "$store/retired/old-retired/node_modules"
   ago_days 8 "$store/retired/old-retired/node_modules/pkg/f"
+  ago_days 8 "$store/retired/old-retired/node_modules/pkg/bun.lock"
   ago_days 8 "$store/retired/old-retired/node_modules/pkg"
+  ago_days 8 "$store/retired/old-retired/node_modules/lockfile/index.js"
+  ago_days 8 "$store/retired/old-retired/node_modules/lockfile"
   ago_days 8 "$store/retired/old-retired/node_modules"
   ago_days 8 "$store/retired/old-retired"
   chmod -R a-w "$store/retired/old-retired/node_modules"
@@ -166,6 +193,8 @@ NODE_MODULES_STORE_RETIRED_MINUTES=20000 FAKE_LSOF_OPEN="$scratch/profiles/in-us
 check 'old brief pruned' test ! -e "$scratch/briefs/old.md"
 check 'old screenshot pruned' test ! -e "$scratch/screenshots/old.png"
 check 'old qa dir pruned' test ! -e "$scratch/qa/old-qa"
+check 'stale harness with package lockfiles pruned' test ! -e "$scratch/qa/pkg-lock-harness"
+check 'stale profile with DevToolsActivePort pruned' test ! -e "$scratch/profiles/devtools-port-dir"
 check 'old tmp file pruned' test ! -e "$scratch/tmp/old.txt"
 check 'old top-level scratch file pruned' test ! -e "$scratch/old-top.txt"
 check 'old chrome profile pruned' test ! -e "$scratch/profiles/old-chrome"
@@ -177,6 +206,7 @@ check 'canonical container dirs kept' test -d "$scratch/briefs" -a -d "$scratch/
 check 'recent brief (<14d) kept' test -f "$scratch/briefs/new.md"
 check 'recent profile (<14d) kept' test -d "$scratch/profiles/new-chrome"
 check 'old dir with recent inner file kept' test -d "$scratch/profiles/old-dir-recent-file"
+check 'old dir with unreadable subdir kept (fails closed)' test -d "$scratch/profiles/unreadable-subdir"
 check 'active pid lock dir kept' test -d "$scratch/profiles/active-lock-dir"
 check 'live SingletonLock profile kept' test -d "$scratch/profiles/live-singleton"
 check 'empty/flock lock dir kept' test -d "$scratch/profiles/empty-lock-dir"
@@ -193,6 +223,7 @@ rm -rf "$tmp/real-scratch"
 mkdir -p "$tmp/real-scratch/tmp"
 echo old > "$tmp/real-scratch/tmp/old.txt"
 ago_days 20 "$tmp/real-scratch/tmp/old.txt"
+chmod 755 "$scratch/profiles/unreadable-subdir/locked" 2>/dev/null || true
 rm -rf "$scratch"
 ln -s "$tmp/real-scratch" "$scratch"
 daily

@@ -297,7 +297,7 @@ daily_store_prune() {
 # nm_store_prune (which keeps retired entries 15 minutes by default). Skips symlinks, recent files, active locks/PIDs,
 # and entries held open by running processes.
 scratch_path_link() { # <path under $HOME>: prints the first symlink among $HOME, each folder down, and the path
-  local cur=$HOME rel=${1#"$HOME"/}
+  local cur=${HOME%/} rel=${1#"${HOME%/}"/}
   while :; do
     [ ! -L "$cur" ] || { printf '%s\n' "$cur"; return 0; }
     [ -n "$rel" ] || return 1
@@ -309,7 +309,13 @@ scratch_pid_live() { # <pid>
   case "$1" in ''|*[!0-9]*) return 1 ;; esac
   kill -0 "$1" 2>/dev/null
 }
-scratch_lock_file_active() { # <file or symlink>: 0 when active lock, 1 when dead/stale
+scratch_is_pkg_lockfile() { # <basename>: package manager lockfiles are not active runtime locks
+  case "$1" in
+    bun.lock|yarn.lock|composer.lock|Cargo.lock|Gemfile.lock|uv.lock|poetry.lock|flake.lock|Podfile.lock|mix.lock|pubspec.lock) return 0 ;;
+  esac
+  return 1
+}
+scratch_lock_file_active() { # <file, dir, or symlink>: 0 when active lock, 1 when dead/stale
   local base=${1##*/} target pid
   if [ "$base" = SingletonLock ] && [ -L "$1" ]; then
     target=$(readlink "$1" 2>/dev/null) || return 0
@@ -317,7 +323,19 @@ scratch_lock_file_active() { # <file or symlink>: 0 when active lock, 1 when dea
     scratch_pid_live "$pid" && return 0
     return 1
   fi
+  if [ -d "$1" ] && [ ! -L "$1" ]; then
+    case "$base" in
+      .lock-*)
+        [ -f "$1/pid" ] || return 1
+        pid=$(head -n 1 "$1/pid" 2>/dev/null | tr -d '[:space:]') || pid=
+        scratch_pid_live "$pid" && return 0
+        return 1
+        ;;
+    esac
+    return 1 # unrelated directory (e.g. a package folder) is not a runtime lock
+  fi
   if [ -f "$1" ] && [ ! -L "$1" ]; then
+    scratch_is_pkg_lockfile "$base" && return 1
     pid=$(head -n 1 "$1" 2>/dev/null | tr -d '[:space:]') || pid=
     case "$pid" in
       ''|*[!0-9]*) return 0 ;; # non-numeric or empty lock file: treat as active
@@ -329,7 +347,8 @@ scratch_lock_file_active() { # <file or symlink>: 0 when active lock, 1 when dea
 scratch_lock_active() { # <entry>: 0 when entry is an active lock or contains one
   local base=${1##*/} f
   case "$base" in
-    *.lock|.lock|.lock-*|*.pid|SingletonLock|SingletonCookie|SingletonSocket|DevToolsActivePort|lockfile)
+    *.lock|.lock|.lock-*|*.pid|SingletonLock)
+      scratch_is_pkg_lockfile "$base" && return 1
       scratch_lock_file_active "$1" && return 0
       return 1
       ;;
@@ -338,28 +357,33 @@ scratch_lock_active() { # <entry>: 0 when entry is an active lock or contains on
     while IFS= read -r f; do
       [ -n "$f" ] || continue
       if scratch_lock_file_active "$f"; then return 0; fi
-    done < <(find "$1" \( -name '*.lock' -o -name '.lock' -o -name '.lock-*' -o -name '*.pid' -o -name 'SingletonLock' -o -name 'DevToolsActivePort' -o -name 'lockfile' \) 2>/dev/null)
+    done < <(find "$1" -name node_modules -prune -o \( -type f \( -name '*.lock' -o -name '.lock' -o -name '*.pid' \) -o -type d -name '.lock-*' -o -type l -name 'SingletonLock' \) -print 2>/dev/null)
   fi
   return 1
 }
 scratch_entry_older() { # <path> <days>: true when entry and everything inside are strictly older than <days> days
-  local mins=$(( $2 * 1440 )) recent
+  local mins=$(( $2 * 1440 )) recent rc=0
   [ -n "$(find "$1" -maxdepth 0 -mmin "+$mins" 2>/dev/null)" ] || return 1
   if [ -d "$1" ]; then
-    recent=$(find "$1" ! -mmin "+$mins" -print -quit 2>/dev/null) || recent=
-    [ -z "$recent" ] || return 1
+    recent=$(find "$1" ! -mmin "+$mins" -print -quit 2>/dev/null) || rc=$?
+    [ "$rc" -eq 0 ] && [ -z "$recent" ] || return 1
   fi
   return 0
 }
 scratch_in_use() { # <entry> <lsof -Fn output>
-  local real
-  real=$(cd -P "$1" 2>/dev/null && pwd -P) || real=$1
+  local real d
+  if [ -d "$1" ]; then
+    real=$(cd -P "$1" 2>/dev/null && pwd -P) || real=$1
+  else
+    d=$(cd -P "$(dirname "$1")" 2>/dev/null && pwd -P) || d=$(dirname "$1")
+    real="$d/${1##*/}"
+  fi
   awk -v d="$real" 'substr($0, 1, 1) == "n" { p = substr($0, 2); if (p == d || index(p, d "/") == 1) { f = 1; exit } } END { exit !f }' <<< "$2"
 }
 guarded_scratch_entry_rm() { # <path> <root>: strictly inside <root>, never a symlink or traversal path
   local target=$1 root=${2%/}
   [ ! -L "$target" ] || return 1
-  case "$target" in
+  case "$target/" in
     */../*|*/./*|*//*) return 1 ;;
     "$root"/?*) ;;
     *) return 1 ;;
@@ -367,13 +391,13 @@ guarded_scratch_entry_rm() { # <path> <root>: strictly inside <root>, never a sy
   [ ! -d "$target" ] || chmod -R u+w -- "$target" 2>/dev/null || true
   rm -rf -- "$target"
 }
-daily_scratch_prune_item() { # <item> <root> <days> <dry> (uses caller's lsof_bin, open, listed, refused, failed)
-  local item=$1 root=$2 days=$3 dry=$4 rc=0
+daily_scratch_prune_item() { # <item> <root> <days> <dry> <check_locks> (uses caller's lsof_bin, open, listed, refused, failed)
+  local item=$1 root=$2 days=$3 dry=$4 check_locks=$5 rc=0
   [ -e "$item" ] || [ -L "$item" ] || return 0
   if [ -L "$item" ]; then echo "skip $item (symlink)"; refused=1; return 0; fi
   scratch_entry_older "$item" "$days" || return 0
-  if scratch_lock_active "$item"; then echo "skip $item (active lock)"; return 0; fi
-  if command -v "$lsof_bin" >/dev/null 2>&1; then
+  if [ "$check_locks" = 1 ] && scratch_lock_active "$item"; then echo "skip $item (active lock)"; return 0; fi
+  if [ -n "$lsof_bin" ] && command -v "$lsof_bin" >/dev/null 2>&1; then
     if [ -z "$listed" ]; then
       if open=$("$lsof_bin" -nP -Fn 2>/dev/null) && [ -n "$open" ]; then listed=1; else listed=0; fi
     fi
@@ -386,7 +410,10 @@ daily_scratch_prune_item() { # <item> <root> <days> <dry> (uses caller's lsof_bi
 }
 daily_scratch_prune_dir() { # <dry:0|1> <root> <days> <skip_containers:0|1>
   local dry=$1 root=${2%/} days=$3 skip_containers=$4 link path item base failed=0 refused=0
-  local lsof_bin=${WRAP_UP_LSOF:-${NM_STORE_LSOF:-lsof}} open='' listed=''
+  local lsof_bin=${WRAP_UP_LSOF:-${NM_STORE_LSOF:-lsof}} open='' listed='' check_locks=$skip_containers
+  if [ -z "${WRAP_UP_LSOF:-}${NM_STORE_LSOF:-}" ] && ! command -v "$lsof_bin" >/dev/null 2>&1 && [ -x /usr/sbin/lsof ]; then
+    lsof_bin=/usr/sbin/lsof
+  fi
   [ -e "$root" ] || [ -L "$root" ] || return 0
   case "$root/" in
     */../*|*/./*|*//*) echo "Skip $root: not a plain path"; return 2 ;;
@@ -404,14 +431,14 @@ daily_scratch_prune_dir() { # <dry:0|1> <root> <days> <skip_containers:0|1>
         case "$base" in
           briefs|profiles|screenshots|qa|tmp)
             for item in "$path"/* "$path"/.[!.]*; do
-              daily_scratch_prune_item "$item" "$root" "$days" "$dry"
+              daily_scratch_prune_item "$item" "$root" "$days" "$dry" "$check_locks"
             done
             continue
             ;;
         esac
       fi
     fi
-    daily_scratch_prune_item "$path" "$root" "$days" "$dry"
+    daily_scratch_prune_item "$path" "$root" "$days" "$dry" "$check_locks"
   done
   [ "$failed" = 0 ] || return 1
   [ "$refused" = 0 ] || return 2
@@ -426,16 +453,20 @@ daily_scratch_prune() {
   retired_days=${WRAP_UP_DAILY_RETIRED_DAYS:-7}
   case "$retired_days" in ''|0*|*[!0-9]*) retired_days=7 ;; esac
   daily_detail=$detail_file
-  export -f scratch_path_link scratch_pid_live scratch_lock_file_active scratch_lock_active scratch_entry_older scratch_in_use guarded_scratch_entry_rm daily_scratch_prune_item daily_scratch_prune_dir
   # shellcheck disable=SC2016 # $1..$5 belong to the child
-  out=$(run_limited "${WRAP_UP_SCRATCH_PRUNE_LIMIT:-60}" bash -c '
-    r1=0; r2=0
-    daily_scratch_prune_dir "$1" "$2" "$3" 1 || r1=$?
-    daily_scratch_prune_dir "$1" "$4" "$5" 0 || r2=$?
-    [ "$r1" -eq 1 -o "$r2" -eq 1 ] && exit 1
-    [ "$r1" -eq 2 -o "$r2" -eq 2 ] && exit 2
-    exit 0
-  ' _ "$dry" "$scratch_root" "$scratch_days" "$retired_root" "$retired_days" 2>&1) || rc=$?
+  out=$(
+    export -f scratch_path_link scratch_pid_live scratch_is_pkg_lockfile scratch_lock_file_active scratch_lock_active scratch_entry_older scratch_in_use guarded_scratch_entry_rm daily_scratch_prune_item daily_scratch_prune_dir
+    run_limited "${WRAP_UP_SCRATCH_PRUNE_LIMIT:-60}" bash -c '
+      r1=0; r2=0
+      daily_scratch_prune_dir "$1" "$2" "$3" 1 || r1=$?
+      daily_scratch_prune_dir "$1" "$4" "$5" 0 || r2=$?
+      if [ "$r1" -eq 1 ] || [ "$r2" -eq 1 ]; then exit 1; fi
+      if [ "$r1" -eq 2 ] || [ "$r2" -eq 2 ]; then exit 2; fi
+      if [ "$r1" -ne 0 ]; then exit "$r1"; fi
+      if [ "$r2" -ne 0 ]; then exit "$r2"; fi
+      exit 0
+    ' _ "$dry" "$scratch_root" "$scratch_days" "$retired_root" "$retired_days" 2>&1
+  ) || rc=$?
   while IFS= read -r line; do [ -z "$line" ] || daily_say "scratch: $line"; done <<< "$out"
   case "$rc" in
     0|2) ;;

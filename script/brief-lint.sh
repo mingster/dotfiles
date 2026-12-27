@@ -558,13 +558,16 @@ function decision_scripts(value,    n, i, toks, t, seen, count) {
 # #3133 Flag ad-hoc scratch paths directly under $HOME outside ~/.cache/agent-team/ and ~/.claude/state/screenshots/.
 function harvest_adhoc_scratch(line,    rest, tok, rel, rstart, rlen) {
   if (sec == "Out of scope" || sec == "Context" || sec == "Allowed" || line ~ /^(\*\*)?Allowed files:/) return
+  if (line ~ /^\*\*(Out of scope|Non-goals|Allowed files \/ scope boundaries):\*\*/ ||
+      line ~ /^[[:space:]]*-[[:space:]]+\*\*(Out of scope|Non-goals|Allowed files \/ scope boundaries):\*\*/ ||
+      line ~ /^Leave alone:/) return
   rest = line
   while (match(rest, /(~|\$HOME|\$\{HOME\}|\/(Users|home)\/[^\/[:space:]`"\047),;=<>]+)\/[^[:space:]`"\047),;=<>]+/)) {
     rstart = RSTART
     rlen = RLENGTH
     tok = substr(rest, rstart, rlen)
     rest = substr(rest, rstart + rlen)
-    while (tok != "" && index(".,;:)]", substr(tok, length(tok), 1)) > 0) tok = substr(tok, 1, length(tok) - 1)
+    while (tok != "" && index(".,;:)]*", substr(tok, length(tok), 1)) > 0) tok = substr(tok, 1, length(tok) - 1)
     rel = tok
     if (rel ~ /^~\//) sub(/^~\//, "", rel)
     else if (rel ~ /^\$HOME\//) sub(/^\$HOME\//, "", rel)
