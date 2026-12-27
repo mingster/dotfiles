@@ -4839,11 +4839,152 @@ def _part_named(part, tokens):
                for token in tokens)
 
 
+_GH_JQ_LEAD = WRAPPERS | {"env", "if", "then", "else", "elif", "do", "!", "time", "{", "}"}
+
+
+def _mask_gh_jq_braces(command):
+    """Replace `{` and `}` inside single-quoted `gh ... --jq` filter values with spaces (#3057).
+
+    Bash passes a single-quoted `--jq` argument verbatim to `gh` without brace expansion, so jq object
+    constructors such as `{context, state}` cannot build a path. Unclosed quotes, non-`gh` commands and
+    `gh` subcommands that run arbitrary commands stay untouched so the caller fails closed.
+    """
+    if "--jq" not in command or "'" not in command or "{" not in command:
+        return command
+    out = []
+    stack = []
+    quote = None
+    cmd_base = None
+    gh_sub = None
+    expect_jq = False
+    i, n = 0, len(command)
+    while i < n:
+        c = command[i]
+        if quote == '"':
+            if c == "\\" and i + 1 < n:
+                out.append(command[i:i + 2])
+                i += 2
+            elif command.startswith("$(", i):
+                stack.append((quote, cmd_base, gh_sub, expect_jq, ")"))
+                quote, cmd_base, gh_sub, expect_jq = None, None, None, False
+                out.append("$(")
+                i += 2
+            elif c == "`":
+                stack.append((quote, cmd_base, gh_sub, expect_jq, "`"))
+                quote, cmd_base, gh_sub, expect_jq = None, None, None, False
+                out.append(c)
+                i += 1
+            elif c == '"':
+                quote = None
+                out.append(c)
+                i += 1
+            else:
+                out.append(c)
+                i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            out.append(command[i:i + 2])
+            if command[i + 1] != "\n":
+                expect_jq = False
+            i += 2
+            continue
+        if c == "#" and (not out or out[-1][-1] in " \t\r\n;&|()<>"):
+            end = command.find("\n", i)
+            end = n if end < 0 else end
+            out.append(command[i:end])
+            i = end
+            continue
+        if command.startswith("$'", i):
+            j = i + 2
+            while j < n and command[j] != "'":
+                j += 2 if command[j] == "\\" and j + 1 < n else 1
+            if j >= n:
+                return command
+            out.append(command[i:j + 1])
+            expect_jq = False
+            i = j + 1
+            continue
+        if c == "'":
+            end = command.find("'", i + 1)
+            if end < 0:
+                return command
+            chunk = command[i:end + 1]
+            if expect_jq and (end + 1 == n or command[end + 1] in " \t\r\n;|&()<>"):
+                chunk = "'" + command[i + 1:end].replace("{", " ").replace("}", " ") + "'"
+            out.append(chunk)
+            expect_jq = False
+            i = end + 1
+            continue
+        if c == '"':
+            quote = '"'
+            expect_jq = False
+            out.append(c)
+            i += 1
+            continue
+        if command.startswith("$(", i):
+            stack.append((None, cmd_base, gh_sub, expect_jq, ")"))
+            cmd_base, gh_sub, expect_jq = None, None, False
+            out.append("$(")
+            i += 2
+            continue
+        if c == "(":
+            stack.append((None, cmd_base, gh_sub, expect_jq, ")"))
+            cmd_base, gh_sub, expect_jq = None, None, False
+            out.append(c)
+            i += 1
+            continue
+        if c == "`":
+            if stack and stack[-1][4] == "`":
+                quote, cmd_base, gh_sub, expect_jq, _ = stack.pop()
+            else:
+                stack.append((None, cmd_base, gh_sub, expect_jq, "`"))
+                cmd_base, gh_sub, expect_jq = None, None, False
+            out.append(c)
+            i += 1
+            continue
+        if c == ")":
+            if stack and stack[-1][4] == ")":
+                quote, cmd_base, gh_sub, expect_jq, _ = stack.pop()
+            else:
+                cmd_base, gh_sub, expect_jq = None, None, False
+            out.append(c)
+            i += 1
+            continue
+        if c in ";|&\n":
+            cmd_base, gh_sub, expect_jq = None, None, False
+            out.append(c)
+            i += 1
+            continue
+        if c in " \t\r":
+            out.append(c)
+            i += 1
+            continue
+        j = i
+        while j < n and command[j] not in " \t\r\n;|&()'\"`\\":
+            j += 1
+        word = command[i:j]
+        out.append(word)
+        i = j
+        if cmd_base is None:
+            base = os.path.basename(word)
+            if not ENV_ASSIGN.match(word) and base not in _GH_JQ_LEAD:
+                cmd_base = base
+        elif cmd_base == "gh":
+            if gh_sub is None and not word.startswith("-"):
+                gh_sub = word
+            elif gh_sub is not None and gh_sub not in GH_RUNS_PROGRAMS and (
+                    word == "--jq" or (word == "--jq=" and j < n and command[j] == "'")):
+                expect_jq = True
+            else:
+                expect_jq = False
+    return "".join(out)
+
+
 def check_secrets_dir_by_variable(command):
     """Deny any `$` or backtick in a command that names every component of a configured secrets dir, written
     out or through a glob. No split into reading and non reading commands: that parse lost text to comments,
     pipes, `<(...)` and quoted parens, so this check fails closed instead (#1870)."""
-    flat = _unquoted_text(command)
+    flat = _unquoted_text(_mask_gh_jq_braces(command))
     if "$" not in flat and "`" not in flat:
         return
     # `$?`, `$*` and `${?}` are parameters, not globs; a `${...}` with more inside stays in, as a possible glob.

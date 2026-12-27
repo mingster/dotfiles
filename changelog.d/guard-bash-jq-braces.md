@@ -1,0 +1,1 @@
+- fix(hooks): allow single-quoted `gh ... --jq` object filter braces in `guard-bash.py` while keeping unquoted shell brace-expansion blocks intact (#3057)

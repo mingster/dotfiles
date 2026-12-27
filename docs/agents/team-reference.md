@@ -39,6 +39,10 @@ A mention inside a sentence, such as "not tagged same-family-different-model", d
 
 List each path under `## Allowed files` on its own line. `script/brief-lint.sh` refuses shell brace expansion there (`locales/{tw,en,jp}/translation.json`, `part{1..3}.md`), because `script/check-issue-overlap.sh` splits entries on commas and would compare broken fragments. Route segments such as `[storeId]` and `(dashboard)` pass.
 
+## `guard-bash.py` single-quoted `--jq` filters
+
+`templates/agent-team/.claude/hooks/guard-bash.py` ignores `{` and `}` inside single-quoted `gh ... --jq` filter values (such as `--jq '.statuses[] | {context, state}'`) during the secrets-dir variable check, because Bash passes single-quoted arguments verbatim without brace expansion. Unquoted shell brace expansion, unclosed quotes, non-`gh` commands, and `gh` subcommands in `GH_RUNS_PROGRAMS` (`alias`, `extension`, `ext`) stay blocked as before.
+
 ## The ten roles
 
 | Role | Job in one line |

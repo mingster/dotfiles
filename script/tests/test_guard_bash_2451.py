@@ -81,6 +81,23 @@ class FalsePositivesAllowed(GuardCase):
             with self.subTest(command=command):
                 self.allowed(command)
 
+    def test_single_quoted_gh_jq_object_filters(self):
+        for command in (
+            "gh api repos/org/repo/commits/abc/status --jq '.statuses[] | {context, state}'",
+            "gh api repos/org/repo/commits/abc/status --jq '.statuses[] | {context, state}' && git -C /tmp/repo status",
+            "echo $PWD && gh api repos/org/repo/commits/abc/status --jq '.statuses[] | {context, state}'",
+            "echo $PWD && gh api repos/org/repo/commits/abc/status --jq '.statuses[] | {context,state}'",
+            "echo $PWD && gh api repos/org/repo/commits/abc/status --jq='.statuses[] | {context, state}'",
+            "S=abc; gh api repos/org/repo/commits/$S/status --jq '.statuses[] | {context, state}'",
+            "echo \"$(gh api repos/org/repo/commits/abc/status --jq '.statuses[] | {context, state}')\"",
+            "echo $PWD && gh api repos/org/repo/commits/abc/status --jq '.statuses[] | select(.context == \"ci\") | {context, state}'",
+            "echo $PWD && gh api repos/org/repo/commits/abc/status --jq '.statuses[] | {a: .x, b: {c: .y}}'",
+            "if true; then gh api repos/org/repo/commits/abc/status --jq '.statuses[] | {context, state}' && echo $PWD; fi",
+            "echo $PWD && gh pr view 1 --json statusCheckRollup --jq '.statusCheckRollup[] | {name, state}'",
+        ):
+            with self.subTest(command=command):
+                self.allowed(command)
+
 
 class RealAccessStillDenied(GuardCase):
     def test_direct_paths_and_expansion(self):
@@ -133,6 +150,25 @@ class RealAccessStillDenied(GuardCase):
     def test_zero_inside_a_path_stays_an_expansion(self):
         self.denied("cat vault/keys/$0")
         self.denied("bash .claude/bin/$0")
+
+    def test_unquoted_brace_expansion_and_jq_bypasses_still_denied(self):
+        for command in (
+            "rm -rf vault/{keys,x}",
+            "git -C vault/{keys,x} reset --hard",
+            "rm -rf SCR/../proj/secrets/{a,b}",
+            "git -C SCR/../proj/secrets/{a,b} reset --hard",
+            "gh api repos/org/repo/commits/abc/status --jq '.statuses[] | {context, state}' && rm -rf vault/{keys,x}",
+            "gh api repos/org/repo/commits/abc/status --jq '.statuses[] | {context, state}' && git -C vault/{keys,x} reset --hard",
+            "echo $PWD && echo --jq '{a,b}'",
+            "echo $PWD && gh alias set x --jq '{a,b}'",
+            "echo $PWD && gh api repos/org/repo/commits/abc/status --jq '{a,b}'{c,d}",
+            "echo $PWD && gh api repos/org/repo/commits/abc/status --jq ''{a,b}",
+            "echo $PWD && gh api repos/org/repo/commits/abc/status --jq '.statuses[] | {context, state}",
+            "echo $PWD && D=vault/{keys,x}; cat $D/token",
+            "gh api repos/org/repo/commits/abc/status --jq '.statuses[] | {context, state}' && echo $PWD && ls vault/keys",
+        ):
+            with self.subTest(command=command):
+                self.denied(command)
 
 
 if __name__ == "__main__":
