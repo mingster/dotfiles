@@ -106,6 +106,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import plistlib
 import re
 import socket
 import sys
@@ -285,6 +286,29 @@ def make_result(kind, target, level, code, detail, heal_class="none", meta=None)
     return item
 
 
+def is_periodic_plist(plist_path):
+    """True when plist parses cleanly and defines a periodic StartInterval or StartCalendarInterval."""
+    if not plist_path or not os.path.isfile(plist_path):
+        return False
+    try:
+        with open(plist_path, "rb") as f:
+            data = f.read()
+        if not data.startswith(b"bplist"):
+            data = re.sub(rb"<!--.*?-->", b"", data, flags=re.S)
+        job = plistlib.loads(data)
+    except Exception:
+        return False
+    if not isinstance(job, dict):
+        return False
+    si = job.get("StartInterval")
+    sci = job.get("StartCalendarInterval")
+    if isinstance(si, int) and not isinstance(si, bool) and si > 0:
+        return True
+    if isinstance(sci, (dict, list)) and len(sci) > 0:
+        return True
+    return False
+
+
 def check_launchagents(cfg, uid, os_name):
     items = cfg.get("launchagents") or []
     if not items:
@@ -302,9 +326,12 @@ def check_launchagents(cfg, uid, os_name):
         label = entry["label"]
         domain = entry.get("domain") or f"gui/{uid}"
         plist = expand(entry.get("plist") or f"~/Library/LaunchAgents/{label}.plist")
-        require_running = entry.get("require_running", True)
-        if not isinstance(require_running, bool):
-            die(f"require_running for {label} must be a boolean")
+        if "require_running" in entry:
+            require_running = entry["require_running"]
+            if not isinstance(require_running, bool):
+                die(f"require_running for {label} must be a boolean")
+        else:
+            require_running = not is_periodic_plist(plist)
 
         print_out, print_rc = run_cmd([LAUNCHCTL, "print", f"{domain}/{label}"])
         effective_domain = domain
@@ -401,6 +428,26 @@ def read_tail(path, count):
         return list(deque(f, maxlen=count))
 
 
+def read_tail_from_offset(path, offset, count):
+    with open(path, "rb") as f:
+        f.seek(offset)
+        chunk = f.read()
+    text = chunk.decode("utf-8", errors="replace")
+    return list(deque(text.splitlines(), maxlen=count))
+
+
+def parse_iso_epoch(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
+
+
 def find_terminal_spec(cfg, term_name):
     for entry in cfg.get("terminals") or []:
         if isinstance(entry, dict) and entry.get("name") == term_name:
@@ -408,13 +455,17 @@ def find_terminal_spec(cfg, term_name):
     return None
 
 
-def check_logs(cfg, uid, current_epoch):
+def check_logs(cfg, uid, current_epoch, log_cursors=None):
     items = cfg.get("logs") or []
     results = []
+    cursor_updates = {}
+    cursor_resets = {}
+    cursors = log_cursors if isinstance(log_cursors, dict) else {}
     for entry in items:
         if not isinstance(entry, dict) or not entry.get("path"):
             die("each logs entry must have a non-empty path")
         path = expand(entry["path"])
+        path_key = os.path.abspath(path)
         name = entry.get("name") or os.path.basename(path)
         tail_lines = entry.get("tail_lines", 50)
         if not isinstance(tail_lines, int) or tail_lines <= 0:
@@ -432,13 +483,48 @@ def check_logs(cfg, uid, current_epoch):
             results.append(make_result("log", name, "P1", "log_missing", f"{name}: log file not found", "escalate"))
             continue
 
+        cursor = cursors.get(path_key)
+        if not isinstance(cursor, dict):
+            cursor = None
+        start_offset = 0
+        was_reset = False
+        skip_by_time = False
+
         had_fault = False
         try:
             st = os.stat(path)
-            lines = read_tail(path, tail_lines)
+            if cursor is not None:
+                saved_offset = cursor.get("offset")
+                saved_ino = cursor.get("inode")
+                if isinstance(saved_offset, int) and not isinstance(saved_offset, bool) and saved_offset >= 0:
+                    if saved_ino is not None and saved_ino != st.st_ino:
+                        start_offset = 0
+                        was_reset = True
+                    elif st.st_size < saved_offset:
+                        start_offset = 0
+                        was_reset = True
+                    else:
+                        start_offset = saved_offset
+                else:
+                    rec_epoch = parse_iso_epoch(cursor.get("recovered_at"))
+                    if rec_epoch is not None and st.st_mtime <= rec_epoch:
+                        skip_by_time = True
+            if skip_by_time:
+                lines = []
+            elif start_offset > 0:
+                lines = [] if st.st_size == start_offset else read_tail_from_offset(path, start_offset, tail_lines)
+            else:
+                lines = read_tail(path, tail_lines)
         except OSError:
             results.append(make_result("log", name, "P1", "log_unreadable", f"{name}: log file unreadable", "escalate"))
             continue
+
+        if was_reset:
+            cursor_resets[path_key] = {
+                "offset": 0,
+                "inode": st.st_ino,
+                "recovered_at": cursor.get("recovered_at") if cursor else None,
+            }
 
         if max_age and max_age > 0:
             age = max(0.0, current_epoch - st.st_mtime)
@@ -507,7 +593,14 @@ def check_logs(cfg, uid, current_epoch):
 
         if not had_fault:
             results.append(make_result("log", name, "ok", "ok", f"{name}: fresh and no fatal pattern in last {tail_lines} lines"))
-    return results
+            if not skip_by_time:
+                prev_rec = cursor.get("recovered_at") if cursor else None
+                cursor_updates[path_key] = {
+                    "offset": st.st_size,
+                    "inode": st.st_ino,
+                    "recovered_at": prev_rec or ha.now_iso(current_epoch),
+                }
+    return results, cursor_updates, cursor_resets
 
 
 def check_terminals(cfg, uid):
@@ -634,21 +727,22 @@ def check_soul_files(cfg):
     return results
 
 
-def run_checks(cfg):
+def run_checks(cfg, log_cursors=None):
     os_name = get_os()
     uid = get_uid()
     ts = now_epoch()
     checks = []
     la_results, la_states = check_launchagents(cfg, uid, os_name)
     checks.extend(la_results)
-    checks.extend(check_logs(cfg, uid, ts))
+    log_results, cursor_updates, cursor_resets = check_logs(cfg, uid, ts, log_cursors=log_cursors)
+    checks.extend(log_results)
     term_results, term_rows = check_terminals(cfg, uid)
     checks.extend(term_results)
     if term_rows is None and any(isinstance(e, dict) and e.get("sender_terminal") for e in (cfg.get("logs") or [])):
         term_rows = list_orca_terminals()
     checks.extend(check_keychain(cfg, os_name))
     checks.extend(check_soul_files(cfg))
-    return checks, term_rows, la_states
+    return checks, term_rows, la_states, cursor_updates, cursor_resets
 
 
 def apply_heal_policy(faults, heal_attempts, term_rows, la_states):
@@ -849,12 +943,51 @@ def process_alerts(cfg, faults, state):
     )
 
 
+def apply_log_cursors(log_cursors, cursor_updates, cursor_resets, allow_new=False, recovered_paths=None):
+    """Merge cursor updates and truncation resets into state['log_cursors']. Returns True if changed."""
+    changed = False
+    rec_set = recovered_paths or set()
+    for path_key, entry in cursor_resets.items():
+        if log_cursors.get(path_key) != entry:
+            log_cursors[path_key] = entry
+            changed = True
+    for path_key, entry in cursor_updates.items():
+        prev = log_cursors.get(path_key)
+        if not allow_new and prev is None:
+            continue
+        merged = dict(entry)
+        if path_key in rec_set:
+            merged["recovered_at"] = now_iso()
+        elif isinstance(prev, dict) and prev.get("recovered_at"):
+            merged["recovered_at"] = prev["recovered_at"]
+        if prev != merged:
+            log_cursors[path_key] = merged
+            changed = True
+    return changed
+
+
 def main():
     cfg = load_config()
     state = load_state()
     heal_attempts = state.setdefault("heal_attempts", {})
+    log_cursors = state.setdefault("log_cursors", {})
+    if not isinstance(log_cursors, dict):
+        log_cursors = {}
+        state["log_cursors"] = log_cursors
 
-    checks, term_rows, la_states = run_checks(cfg)
+    active_log_targets = {
+        v.get("target")
+        for v in (state.get("active") or {}).values()
+        if isinstance(v, dict) and v.get("kind") == "log"
+    }
+    log_paths_by_name = {}
+    for entry in cfg.get("logs") or []:
+        if isinstance(entry, dict) and entry.get("path"):
+            p = os.path.abspath(expand(entry["path"]))
+            n = entry.get("name") or os.path.basename(p)
+            log_paths_by_name.setdefault(n, set()).add(p)
+
+    checks, term_rows, la_states, cursor_updates, cursor_resets = run_checks(cfg, log_cursors=log_cursors)
     faults = [c for c in checks if c["level"] in ("P0", "P1")]
     apply_heal_policy(faults, heal_attempts, term_rows, la_states)
 
@@ -870,10 +1003,24 @@ def main():
             state_dirty = True
         did_mutate = any(h["action"] != "escalate" for h in heals)
         if did_mutate:
-            checks, re_term_rows, re_la_states = run_checks(cfg)
+            checks, re_term_rows, re_la_states, cursor_updates, cursor_resets = run_checks(cfg, log_cursors=log_cursors)
             faults = [c for c in checks if c["level"] in ("P0", "P1")]
             apply_heal_policy(faults, heal_attempts, re_term_rows, re_la_states)
             confirm_heals(heals, faults)
+
+    recovered_paths = set()
+    for target in active_log_targets:
+        for p in log_paths_by_name.get(target, ()):
+            if p in cursor_updates:
+                recovered_paths.add(p)
+    if apply_log_cursors(
+        log_cursors,
+        cursor_updates,
+        cursor_resets,
+        allow_new=(AUTO_HEAL or DO_ALERT),
+        recovered_paths=recovered_paths,
+    ):
+        state_dirty = True
 
     alerts_sent = 0
     recoveries_sent = 0

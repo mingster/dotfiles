@@ -532,4 +532,174 @@ assert not missing, f"missing faults: {missing}"
 ' "$tmp/stdout" || fail "tail/stale/pattern/soul check failed"
 no_leak patterns-and-soul
 
+# --- Log-tail latch (#3084): per-log offset + recovered_at prevents re-flagging old errors,
+#     new fatal lines appended afterward fire P1 immediately, and truncation/rotation resets offset to 0.
+reset_fake
+rm -f "$tmp/state/state.json"
+printf 'returned error: 401 bearer %s\n' "$secret" > "$FAKE_STATE/logs/quiet.log"
+touch_epoch "$FAKE_STATE/logs/quiet.log" "$SUPPORT_BOT_HEALTH_NOW"
+quiet_size=$(wc -c < "$FAKE_STATE/logs/quiet.log" | tr -d ' ')
+quiet_abs=$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$FAKE_STATE/logs/quiet.log")
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "logs": [
+    {"name": "quiet-bot", "path": "$FAKE_STATE/logs/quiet.log", "max_age_seconds": 900, "tail_lines": 50}
+  ]
+}
+EOF
+# Run 1 (no cursor yet): old 401 triggers P1.
+run_check --alert --json
+[ "$rc" = 1 ] || fail "latch run 1 should exit 1"
+grep -Fq '"code": "returned error: 401"' "$tmp/stdout" || fail "latch run 1 missing 401 fault"
+
+# Record recovery cursor (offset = current file size, recovered_at = now).
+python3 -c '
+import json, os, sys
+state_path, log_path, size = sys.argv[1], os.path.abspath(sys.argv[2]), int(sys.argv[3])
+d = json.load(open(state_path))
+st = os.stat(log_path)
+d["log_cursors"] = {log_path: {"offset": size, "inode": st.st_ino, "recovered_at": "2026-12-27T14:00:00+08:00"}}
+json.dump(d, open(state_path, "w"))
+' "$tmp/state/state.json" "$quiet_abs" "$quiet_size"
+
+# Run 2: quiet-when-healthy bot wrote nothing since recovery -> old 401 is NOT re-flagged; recovery notice fires.
+run_check --alert --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "latch run 2 (quiet after recovery) exits $rc"; }
+[ "$(grep -c '"event": "recovery"' "$FAKE_STATE/alerts.jsonl")" = 1 ] || fail "latch run 2 did not emit recovery notice"
+no_leak latch-quiet
+
+# Run 3: healthy line appended after recovery -> still ok and offset advances.
+printf 'healthy poll ok\n' >> "$FAKE_STATE/logs/quiet.log"
+touch_epoch "$FAKE_STATE/logs/quiet.log" "$SUPPORT_BOT_HEALTH_NOW"
+new_size=$(wc -c < "$FAKE_STATE/logs/quiet.log" | tr -d ' ')
+run_check --alert --json
+[ "$rc" = 0 ] || fail "latch run 3 (healthy line after recovery) exits $rc"
+python3 -c 'import json,sys; c=json.load(open(sys.argv[1]))["log_cursors"][sys.argv[2]]; assert c["offset"]==int(sys.argv[3]), c' \
+  "$tmp/state/state.json" "$quiet_abs" "$new_size" || fail "latch cursor did not advance on healthy write"
+
+# Negative path 1: brand-new fatal line appended after recovery fires P1 immediately.
+printf 'returned error: 401\n' >> "$FAKE_STATE/logs/quiet.log"
+touch_epoch "$FAKE_STATE/logs/quiet.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --alert --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "latch run 4 (new 401 after recovery) exits $rc"; }
+grep -Fq '"code": "returned error: 401"' "$tmp/stdout" || fail "latch run 4 did not fire P1 for new 401"
+no_leak latch-new-fatal
+
+# Negative path 2: log rotation/truncation (file smaller than saved offset) resets offset to 0 cleanly.
+printf 'pass failed\n' > "$FAKE_STATE/logs/quiet.log"
+touch_epoch "$FAKE_STATE/logs/quiet.log" "$SUPPORT_BOT_HEALTH_NOW"
+trunc_size=$(wc -c < "$FAKE_STATE/logs/quiet.log" | tr -d ' ')
+[ "$trunc_size" -lt "$new_size" ] || fail "test setup: truncated file must be smaller than saved offset"
+run_check --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "latch truncation fatal line exits $rc"; }
+grep -Fq '"code": "pass failed"' "$tmp/stdout" || fail "latch truncation did not reset offset to 0 and detect fatal line"
+python3 -c 'import json,sys; c=json.load(open(sys.argv[1]))["log_cursors"][sys.argv[2]]; assert c["offset"]==0, c' \
+  "$tmp/state/state.json" "$quiet_abs" || fail "latch truncation did not persist reset offset 0"
+
+# Truncated to a clean small log resets offset to the new small file size.
+printf 'ok\n' > "$FAKE_STATE/logs/quiet.log"
+touch_epoch "$FAKE_STATE/logs/quiet.log" "$SUPPORT_BOT_HEALTH_NOW"
+small_size=$(wc -c < "$FAKE_STATE/logs/quiet.log" | tr -d ' ')
+run_check --alert --json
+[ "$rc" = 0 ] || fail "latch truncated healthy log exits $rc"
+python3 -c 'import json,sys; c=json.load(open(sys.argv[1]))["log_cursors"][sys.argv[2]]; assert c["offset"]==int(sys.argv[3]), c' \
+  "$tmp/state/state.json" "$quiet_abs" "$small_size" || fail "latch truncated healthy log did not update offset"
+
+# recovered_at timestamp fallback (when offset is absent) skips pre-recovery mtime and catches newer fatal lines.
+printf 'returned error: 401\n' > "$FAKE_STATE/logs/tsonly.log"
+touch_epoch "$FAKE_STATE/logs/tsonly.log" "$((SUPPORT_BOT_HEALTH_NOW - 60))"
+tsonly_abs=$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$FAKE_STATE/logs/tsonly.log")
+rec_iso=$(python3 -c 'import datetime,sys; print(datetime.datetime.fromtimestamp(float(sys.argv[1])).astimezone().isoformat(timespec="seconds"))' "$SUPPORT_BOT_HEALTH_NOW")
+python3 -c '
+import json, sys
+json.dump({"schema": 1, "active": {}, "heal_attempts": {}, "log_cursors": {sys.argv[2]: {"recovered_at": sys.argv[3]}}}, open(sys.argv[1], "w"))
+' "$tmp/state/state.json" "$tsonly_abs" "$rec_iso"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "logs": [
+    {"name": "tsonly", "path": "$FAKE_STATE/logs/tsonly.log", "max_age_seconds": 900, "tail_lines": 50}
+  ]
+}
+EOF
+run_check --json
+[ "$rc" = 0 ] || fail "recovered_at fallback re-flagged pre-recovery error"
+touch_epoch "$FAKE_STATE/logs/tsonly.log" "$((SUPPORT_BOT_HEALTH_NOW + 10))"
+run_check --json
+[ "$rc" = 1 ] || fail "recovered_at fallback did not flag post-recovery error"
+
+# --- Periodic LaunchAgent plist auto-detection (#3084): StartInterval / StartCalendarInterval default require_running to false.
+reset_fake
+rm -f "$tmp/state/state.json"
+cat > "$FAKE_STATE/plists/com.example.interval.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><!-- periodic --job -->
+  <key>Label</key><string>com.example.interval</string>
+  <key>StartInterval</key><integer>300</integer>
+</dict></plist>
+EOF
+python3 -c 'import plistlib, sys; plistlib.dump({"Label": "com.example.calendar", "StartCalendarInterval": {"Hour": 4, "Minute": 0}}, open(sys.argv[1], "wb"), fmt=plistlib.FMT_BINARY)' \
+  "$FAKE_STATE/plists/com.example.calendar.plist"
+cat > "$FAKE_STATE/plists/com.example.interval-fail.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.example.interval-fail</string>
+  <key>StartInterval</key><integer>300</integer>
+</dict></plist>
+EOF
+cat > "$FAKE_STATE/plists/com.example.daemon.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.example.daemon</string>
+  <key>KeepAlive</key><true/>
+</dict></plist>
+EOF
+printf '%s\n' \
+  '- 0 com.example.interval' \
+  '- 0 com.example.calendar' \
+  '- 2 com.example.interval-fail' \
+  '- 0 com.example.daemon' >> "$FAKE_STATE/launchctl.list"
+printf 'state = not running\nruns = 5\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.interval"
+printf 'state = not running\nruns = 2\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.calendar"
+printf 'state = not running\nruns = 3\nlast exit code = 2\n' > "$FAKE_STATE/launchctl.print.com.example.interval-fail"
+printf 'state = not running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.daemon"
+
+# Without explicit require_running: interval & calendar are ok when idle/exit 0; interval-fail is P1 exit_nonzero; daemon is P1 not_running.
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "launchagents": [
+    {"label": "com.example.interval", "plist": "$FAKE_STATE/plists/com.example.interval.plist"},
+    {"label": "com.example.calendar", "plist": "$FAKE_STATE/plists/com.example.calendar.plist"},
+    {"label": "com.example.interval-fail", "plist": "$FAKE_STATE/plists/com.example.interval-fail.plist"},
+    {"label": "com.example.daemon", "plist": "$FAKE_STATE/plists/com.example.daemon.plist"}
+  ]
+}
+EOF
+run_check --json
+[ "$rc" = 1 ] || fail "periodic plist auto-detect run exits $rc"
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+by = {c["target"]: (c["level"], c["code"]) for c in d["checks"]}
+assert by["com.example.interval"] == ("ok", "ok"), by
+assert by["com.example.calendar"] == ("ok", "ok"), by
+assert by["com.example.interval-fail"] == ("P1", "exit_nonzero"), by
+assert by["com.example.daemon"] == ("P1", "not_running"), by
+' "$tmp/stdout" || fail "periodic plist auto-detection mismatch"
+
+# Explicit require_running: true overrides StartInterval auto-detection.
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "launchagents": [
+    {"label": "com.example.interval", "plist": "$FAKE_STATE/plists/com.example.interval.plist", "require_running": true}
+  ]
+}
+EOF
+run_check --json
+[ "$rc" = 1 ] || fail "explicit require_running override exits $rc"
+grep -Fq '"code": "not_running"' "$tmp/stdout" || fail "explicit require_running: true did not override StartInterval"
+
 echo "PASS: support-bot-health"

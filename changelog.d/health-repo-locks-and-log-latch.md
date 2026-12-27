@@ -1,0 +1,3 @@
+Added the Medium tier read only repo and lock hygiene check in `script/fleet-health-check.sh` (`repos_and_locks`), flagging dirty, detached or behind `origin/main` checkouts and stale `.git/index.lock` or state lock files older than 30 minutes as `P2` (#3084).
+Flagged `unread` secondary managed Claude accounts reported by `usage-gate.py` as `P2` in `claude_auth` (#3084).
+Fixed the `script/support-bot-health.sh` log tail latch with per log `log_cursors` (`offset`, `inode`, `recovered_at`) in state and clean reset on truncation or rotation, and added automatic `StartInterval` and `StartCalendarInterval` detection so periodic plists default `require_running` to `false` unless overridden (#3084).

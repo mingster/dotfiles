@@ -779,11 +779,83 @@ import json, re, sys
 r = json.load(open(sys.argv[1]))
 assert r["tier"] == "medium"
 checks = {c["name"]: c["level"] for c in r["hosts"][0]["checks"]}
-assert set(checks) >= {"ssh", "runners", "toolchain", "db", "worktrees"}, checks
+assert set(checks) >= {"ssh", "runners", "toolchain", "db", "worktrees", "repos_and_locks"}, checks
+assert checks["repos_and_locks"] == "ok", checks
 for name, level in checks.items():
     assert re.fullmatch(r"[a-z0-9_]+", name)
     assert level in ("ok", "skip", "P0", "P1", "P2")
 PY
+
+# Medium-tier repo/lock hygiene check (#3084): dirty, detached, behind origin/main, stale .git/index.lock and state *.lock (>30m old) -> P2.
+real_git=$(command -v git)
+old_ts=$((now_ep - 2400))
+fresh_ts=$((now_ep - 600))
+set_mtime() { python3 -c 'import os,sys; os.utime(sys.argv[1], (float(sys.argv[2]), float(sys.argv[2])))' "$1" "$2"; }
+mk_git_repo() { # <path>
+  local dir=$1
+  mkdir -p "$dir"
+  "$real_git" -C "$dir" init -q -b main
+  "$real_git" -C "$dir" config user.name test
+  "$real_git" -C "$dir" config user.email test@example.test
+  echo base > "$dir/file.txt"
+  "$real_git" -C "$dir" add file.txt
+  "$real_git" -C "$dir" commit -q -m init
+  "$real_git" -C "$dir" update-ref refs/remotes/origin/main HEAD
+}
+
+healthy repook
+rm -rf "$f/repook/repo"
+mk_git_repo "$f/repook/repo"
+ln -sf "$real_git" "$f/repook/bin/git"
+mkdir -p "$f/repook/.local/state/agent-team" "$f/repook/.claude/state"
+: > "$f/repook/.local/state/agent-team/fresh.lock"
+set_mtime "$f/repook/.local/state/agent-team/fresh.lock" "$fresh_ts"
+# Persistent flock sidecars (*.json.lock, *.jsonl.lock) older than 30m must NOT be flagged.
+: > "$f/repook/.local/state/agent-team/fleet-health-state.json.lock"
+set_mtime "$f/repook/.local/state/agent-team/fleet-health-state.json.lock" "$old_ts"
+: > "$f/repook/.claude/state/audit.jsonl.lock"
+set_mtime "$f/repook/.claude/state/audit.jsonl.lock" "$old_ts"
+: > "$f/repook/repo/.git/index.lock"
+set_mtime "$f/repook/repo/.git/index.lock" "$fresh_ts"
+FLEET_HEALTH_HOSTS=repook FLEET_HEALTH_NOW="$now_ep" run --tier medium --state "$tmp/med-state.json"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "clean repo medium check exits $rc"; }
+python3 -c 'import json,sys
+r = json.load(open(sys.argv[1]))
+c = {x["name"]: x for x in r["hosts"][0]["checks"]}
+assert c["repos_and_locks"]["level"] == "ok", c["repos_and_locks"]
+' "$tmp/out/fleet-health-medium.json" || fail "clean repo with fresh lock and json.lock sidecar was flagged"
+
+# Dirty checkout, detached HEAD, behind origin/main, stale .git/index.lock and stale state *.lock (>30m) -> P2 (read-only).
+healthy repobad
+rm -rf "$f/repobad/repo"
+mk_git_repo "$f/repobad/repo"
+ln -sf "$real_git" "$f/repobad/bin/git"
+echo ahead > "$f/repobad/repo/file.txt"
+"$real_git" -C "$f/repobad/repo" commit -q -am ahead
+"$real_git" -C "$f/repobad/repo" update-ref refs/remotes/origin/main HEAD
+"$real_git" -C "$f/repobad/repo" checkout -q --detach HEAD~1
+echo dirty > "$f/repobad/repo/dirty.txt"
+: > "$f/repobad/repo/.git/index.lock"
+set_mtime "$f/repobad/repo/.git/index.lock" "$old_ts"
+mkdir -p "$f/repobad/.local/state/agent-team" "$f/repobad/.claude/state"
+: > "$f/repobad/.local/state/agent-team/stale-op.lock"
+set_mtime "$f/repobad/.local/state/agent-team/stale-op.lock" "$old_ts"
+: > "$f/repobad/.claude/state/stale-claude.lock"
+set_mtime "$f/repobad/.claude/state/stale-claude.lock" "$old_ts"
+FLEET_HEALTH_HOSTS=repobad FLEET_HEALTH_NOW="$now_ep" run --tier medium --state "$tmp/med-state.json"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "P2 repos_and_locks should exit 0 (got $rc)"; }
+python3 -c 'import json,sys
+alerts = [(a["level"], a["host"], a["check"]) for a in json.load(open(sys.argv[1]))["alerts"]]
+assert ("P2", "repobad", "repos_and_locks") in alerts, alerts
+' "$tmp/out/fleet-health-medium.json" || fail "repos_and_locks P2 alert missing"
+for text in "stale .git/index.lock" "dirty checkout" "detached HEAD" "behind origin/main by 1 commits" "agent-team/stale-op.lock" "state/stale-claude.lock"; do
+  grep -Fq -- "$text" "$tmp/out/fleet-health-medium.md" || { cat "$tmp/out/fleet-health-medium.md" >&2; fail "medium report does not say: $text"; }
+done
+# Verify check was strictly read-only (never ran git reset/clean/stash or deleted locks).
+[ -f "$f/repobad/repo/dirty.txt" ] || fail "repos_and_locks deleted dirty file"
+[ -f "$f/repobad/repo/.git/index.lock" ] || fail "repos_and_locks deleted index.lock"
+[ -f "$f/repobad/.local/state/agent-team/stale-op.lock" ] || fail "repos_and_locks deleted state lock"
+if grep -Eq ' --? |–|—' "$tmp/out/fleet-health-medium.md"; then fail "dash used as punctuation in medium report"; fi
 
 # --- agy_auth and claude_auth positive and negative paths (#3077).
 export FLEET_HEALTH_USAGE_GATE="$tmp/usage-gate"
@@ -931,14 +1003,23 @@ healthy cexp
 printf '{"loggedIn":true,"authMethod":"claude.ai","loginExpiresAt":"%s","email":"%s"}\n' "$soon_iso" "$email" > "$f/cexp/claude.out"
 healthy cpaused
 printf '{"provider":"claude","verdict":"blocked","reason":"paused until 2099-12-31 for %s: owner pause"}\n' "$email" > "$f/cpaused/usage-gate.json"
-FLEET_HEALTH_HOSTS="clow cexp cpaused" run
+healthy cunread
+printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"unread":["acct-alpha-1234","%s"]}\n' "$email" > "$f/cunread/usage-gate.json"
+FLEET_HEALTH_HOSTS="clow cexp cpaused cunread" run
 [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "claude_auth warn-only fleet exits $rc"; }
 alerts | grep -Fxq "P2 clow claude_auth" || { alerts >&2; fail "low headroom not P2"; }
 alerts | grep -Fxq "P2 cexp claude_auth" || { alerts >&2; fail "expiring login not P2"; }
 alerts | grep -Fxq "P2 cpaused claude_auth" || { alerts >&2; fail "paused claude not P2"; }
+alerts | grep -Fxq "P2 cunread claude_auth" || { alerts >&2; fail "unread secondary claude account not P2"; }
 said "warn: low headroom 4%"
 said "warn: login expires in "
 said "warn: paused (paused until 2099"
+said "2 unread secondary claude account(s) (acct-alp"
+python3 -c 'import json,sys
+by = {h["host"]: h for h in json.load(open(sys.argv[1]))["hosts"]}
+unread = by["cunread"]["facts"]["claude_auth"]["unread_accounts"]
+assert len(unread) == 2 and unread[0] == "acct-alp", unread
+' "$tmp/out/fleet-health-daily.json" || fail "unread_accounts fact mismatch"
 no_leak claude-warn
 
 # 6. claude_auth failures: missing binary, malformed JSON, loggedIn: false, expired login.
