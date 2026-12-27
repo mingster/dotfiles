@@ -547,7 +547,7 @@ def check_logs(cfg, uid, current_epoch, log_cursors=None):
             cursor_resets[path_key] = {
                 "offset": 0,
                 "inode": st.st_ino,
-                "recovered_at": cursor.get("recovered_at") if cursor else None,
+                "updated_at": ha.now_iso(current_epoch),
             }
 
         if max_age and max_age > 0:
@@ -617,13 +617,14 @@ def check_logs(cfg, uid, current_epoch, log_cursors=None):
 
         if not had_fault:
             results.append(make_result("log", name, "ok", "ok", f"{name}: fresh and no fatal pattern in last {tail_lines} lines"))
-            if not skip_by_time:
-                prev_rec = cursor.get("recovered_at") if cursor else None
-                cursor_updates[path_key] = {
-                    "offset": st.st_size,
-                    "inode": st.st_ino,
-                    "recovered_at": prev_rec or ha.now_iso(current_epoch),
-                }
+        if not skip_by_time:
+            cursor_updates[path_key] = {
+                "offset": st.st_size,
+                "inode": st.st_ino,
+                "updated_at": ha.now_iso(current_epoch),
+                "_had_fault": had_fault,
+                "_was_reset": was_reset,
+            }
     return results, cursor_updates, cursor_resets
 
 
@@ -1398,24 +1399,27 @@ def process_alerts(cfg, faults, state):
 
 
 def apply_log_cursors(log_cursors, cursor_updates, cursor_resets, allow_new=False, recovered_paths=None):
-    """Merge cursor updates and truncation resets into state['log_cursors']. Returns True if changed."""
+    """Merge per-log tail cursor updates and truncation resets into state['log_cursors']. Returns True if changed."""
     changed = False
     rec_set = recovered_paths or set()
-    for path_key, entry in cursor_resets.items():
-        if log_cursors.get(path_key) != entry:
-            log_cursors[path_key] = entry
-            changed = True
-    for path_key, entry in cursor_updates.items():
+    if not allow_new:
+        for path_key, entry in cursor_resets.items():
+            if path_key in log_cursors and log_cursors.get(path_key) != entry:
+                log_cursors[path_key] = entry
+                changed = True
+        return changed
+    for path_key, raw_entry in cursor_updates.items():
         prev = log_cursors.get(path_key)
-        if not allow_new and prev is None:
-            continue
-        merged = dict(entry)
-        if path_key in rec_set:
-            merged["recovered_at"] = now_iso()
-        elif isinstance(prev, dict) and prev.get("recovered_at"):
-            merged["recovered_at"] = prev["recovered_at"]
-        if prev != merged:
-            log_cursors[path_key] = merged
+        entry = dict(raw_entry)
+        had_fault = bool(entry.pop("_had_fault", False))
+        was_reset = bool(entry.pop("_was_reset", False))
+        if not had_fault and not was_reset:
+            if path_key in rec_set:
+                entry["recovered_at"] = now_iso()
+            elif isinstance(prev, dict) and prev.get("recovered_at"):
+                entry["recovered_at"] = prev["recovered_at"]
+        if prev != entry:
+            log_cursors[path_key] = entry
             changed = True
     return changed
 
@@ -1432,6 +1436,10 @@ def main():
     active_log_targets = {
         v.get("target")
         for v in (state.get("active") or {}).values()
+        if isinstance(v, dict) and v.get("kind") == "log"
+    } | {
+        v.get("target")
+        for v in heal_attempts.values()
         if isinstance(v, dict) and v.get("kind") == "log"
     }
     log_paths_by_name = {}

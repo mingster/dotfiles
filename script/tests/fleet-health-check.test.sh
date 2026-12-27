@@ -857,6 +857,33 @@ done
 [ -f "$f/repobad/.local/state/agent-team/stale-op.lock" ] || fail "repos_and_locks deleted state lock"
 if grep -Eq ' --? |–|—' "$tmp/out/fleet-health-medium.md"; then fail "dash used as punctuation in medium report"; fi
 
+# Linked worktree (.git file with gitdir: pointer) stale index.lock is detected.
+healthy repowt
+rm -rf "$f/repowt/repo"
+mk_git_repo "$f/repowt/mainrepo"
+ln -sf "$real_git" "$f/repowt/bin/git"
+"$real_git" -C "$f/repowt/mainrepo" worktree add -q -b wt-branch "$f/repowt/repo" HEAD
+wt_gitdir=$(python3 -c 'import os,sys; d=open(sys.argv[1]).read().strip().split("gitdir:",1)[1].strip(); print(d if os.path.isabs(d) else os.path.normpath(os.path.join(os.path.dirname(sys.argv[1]), d)))' "$f/repowt/repo/.git")
+: > "$wt_gitdir/index.lock"
+set_mtime "$wt_gitdir/index.lock" "$old_ts"
+FLEET_HEALTH_HOSTS=repowt FLEET_HEALTH_NOW="$now_ep" run --tier medium --state "$tmp/med-state.json"
+[ "$rc" = 0 ] || fail "worktree repos_and_locks should exit 0 (got $rc)"
+python3 -c 'import json,sys
+c = {x["name"]: x for x in json.load(open(sys.argv[1]))["hosts"][0]["checks"]}
+assert c["repos_and_locks"]["level"] == "P2" and "stale .git/index.lock" in c["repos_and_locks"]["detail"], c["repos_and_locks"]
+' "$tmp/out/fleet-health-medium.json" || fail "worktree stale index.lock via gitdir pointer not detected"
+[ -f "$wt_gitdir/index.lock" ] || fail "repos_and_locks deleted worktree index.lock"
+
+# When python3 fails inside probe_repos_and_locks, repos_locks_read is NOT printed so check reports P2 (not ok 0 repos clean).
+healthy repotimeout
+printf '#!/usr/bin/env bash\nexit 142\n' > "$f/repotimeout/bin/python3"
+chmod +x "$f/repotimeout/bin/python3"
+FLEET_HEALTH_HOSTS=repotimeout FLEET_HEALTH_NOW="$now_ep" run --tier medium --state "$tmp/med-state.json"
+python3 -c 'import json,sys
+c = {x["name"]: x for x in json.load(open(sys.argv[1]))["hosts"][0]["checks"]}
+assert c["repos_and_locks"]["level"] == "P2" and "did not finish" in c["repos_and_locks"]["detail"], c["repos_and_locks"]
+' "$tmp/out/fleet-health-medium.json" || fail "failed python3 in probe_repos_and_locks falsely reported ok"
+
 # --- agy_auth and claude_auth positive and negative paths (#3077).
 export FLEET_HEALTH_USAGE_GATE="$tmp/usage-gate"
 # 1. Healthy signed-in hosts: TTY spinner format for agy usage, valid JSON + headroom for claude.
@@ -1004,7 +1031,7 @@ printf '{"loggedIn":true,"authMethod":"claude.ai","loginExpiresAt":"%s","email":
 healthy cpaused
 printf '{"provider":"claude","verdict":"blocked","reason":"paused until 2099-12-31 for %s: owner pause"}\n' "$email" > "$f/cpaused/usage-gate.json"
 healthy cunread
-printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"unread":["acct-alpha-1234","%s"]}\n' "$email" > "$f/cunread/usage-gate.json"
+printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"unread":["acct-alpha-1111","acct-alpha-2222","%s","other.email@example.test"]}\n' "$email" > "$f/cunread/usage-gate.json"
 FLEET_HEALTH_HOSTS="clow cexp cpaused cunread" run
 [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "claude_auth warn-only fleet exits $rc"; }
 alerts | grep -Fxq "P2 clow claude_auth" || { alerts >&2; fail "low headroom not P2"; }
@@ -1014,12 +1041,16 @@ alerts | grep -Fxq "P2 cunread claude_auth" || { alerts >&2; fail "unread second
 said "warn: low headroom 4%"
 said "warn: login expires in "
 said "warn: paused (paused until 2099"
-said "2 unread secondary claude account(s) (acct-alp"
+said "4 unread secondary claude account(s) (acct-alpha-1111, acct-alpha-2222"
 python3 -c 'import json,sys
 by = {h["host"]: h for h in json.load(open(sys.argv[1]))["hosts"]}
 unread = by["cunread"]["facts"]["claude_auth"]["unread_accounts"]
-assert len(unread) == 2 and unread[0] == "acct-alp", unread
+assert len(unread) == 4, unread
+assert len(set(unread)) == 4, f"unread account labels collided: {unread}"
+assert unread[0] == "acct-alpha-1111" and unread[1] == "acct-alpha-2222", unread
+assert all(x.startswith("email-") for x in unread[2:]), unread
 ' "$tmp/out/fleet-health-daily.json" || fail "unread_accounts fact mismatch"
+if grep -q "other.email@example.test" "$tmp/out/fleet-health-daily.md" "$tmp/out/fleet-health-daily.json"; then fail "second email leaked"; fi
 no_leak claude-warn
 
 # 6. claude_auth failures: missing binary, malformed JSON, loggedIn: false, expired login.

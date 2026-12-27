@@ -307,24 +307,24 @@ cat > "$tmp/config.json" <<EOF
 }
 EOF
 run_check --auto-heal --json
-[ "$rc" = 1 ] || fail "(b) old log line should stay reported until relay writes fresh line"
+[ "$rc" = 1 ] || fail "(b) run 1 should report deferred until next scan"
 [ "$(grep -c '^terminal create ' "$FAKE_STATE/orca.log")" = 1 ] || { cat "$FAKE_STATE/orca.log" >&2; fail "(b) terminal create not called exactly once"; }
 grep -Fq -- '--keep-open' "$FAKE_STATE/orca.log" || fail "(b) missing --keep-open on terminal create"
 [ "$(grep -c '^kickstart ' "$FAKE_STATE/launchctl.log")" = 1 ] || { cat "$FAKE_STATE/launchctl.log" >&2; fail "(b) kickstart not called exactly once"; }
-# Second run sees terminal already live AND fingerprint in heal_attempts; must not create a duplicate tab OR kickstart again.
+# Second run with a new fatal line appended sees terminal already live AND fingerprint in heal_attempts; must not duplicate tab OR kickstart again.
+printf 'fatal: no_sender_terminal password=%s\n' "$secret" >> "$FAKE_STATE/logs/relay.log"
+touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
 run_check --auto-heal --json
-[ "$rc" = 1 ] || fail "(b) run 2 should still exit 1"
+[ "$rc" = 1 ] || fail "(b) run 2 with new fatal line should still exit 1"
 [ "$(grep -c '^terminal create ' "$FAKE_STATE/orca.log")" = 1 ] || { cat "$FAKE_STATE/orca.log" >&2; fail "(b) duplicate terminal created on run 2"; }
 [ "$(grep -c '^kickstart ' "$FAKE_STATE/launchctl.log")" = 1 ] || { cat "$FAKE_STATE/launchctl.log" >&2; fail "(b) relay kickstarted again on run 2"; }
 grep -Fq '"heal_class": "escalate"' "$tmp/stdout" || fail "(b) run 2 should report escalate after single attempt"
 no_leak no-sender-terminal
 
-# Clearing the stale log line prunes heal_attempts so a future incident can heal again.
-printf 'healthy relay ok\n' > "$FAKE_STATE/logs/relay.log"
-touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+# No new fatal lines (quiet fixed relay) clears the fault and prunes heal_attempts so a future incident can heal again.
 run_check --auto-heal --json
-[ "$rc" = 0 ] || fail "(b2) healthy relay should exit 0"
-python3 -c 'import json, sys; assert json.load(open(sys.argv[1]))["heal_attempts"] == {}' "$tmp/state/state.json" || fail "(b2) heal_attempts not cleared on recovery"
+[ "$rc" = 0 ] || fail "(b2) quiet healthy relay should exit 0"
+python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); assert d["heal_attempts"] == {}, d["heal_attempts"]; assert any("recovered_at" in v for v in d["log_cursors"].values()), d["log_cursors"]' "$tmp/state/state.json" || fail "(b2) heal_attempts not cleared or recovered_at missing on recovery"
 
 # Fresh state with terminal already present and LaunchAgent already running must skip kickstart too.
 printf 'fatal: no_sender_terminal password=%s\n' "$secret" > "$FAKE_STATE/logs/relay.log"
@@ -395,7 +395,9 @@ run_check --auto-heal --alert --json
 grep -Fq '"heal_class": "escalate"' "$tmp/stdout" || fail "(c) missing escalate heal_class"
 no_leak auth-run1
 
-# Run 2 with the same faults: ZERO new alerts and ZERO new gh issues.
+# Run 2 with the bot still emitting 401 and keychain still missing: ZERO new alerts and ZERO new gh issues.
+printf 'upstream returned error: 401 bearer %s\n' "$secret" >> "$FAKE_STATE/logs/prod.log"
+touch_epoch "$FAKE_STATE/logs/prod.log" "$SUPPORT_BOT_HEALTH_NOW"
 run_check --auto-heal --alert --json
 [ "$rc" = 1 ] || fail "(c) run 2 should still exit 1"
 [ "$(wc -l < "$FAKE_STATE/alerts.jsonl" | tr -d ' ')" = 2 ] || { cat "$FAKE_STATE/alerts.jsonl" >&2; fail "(c) run 2 repeated alerts"; }
@@ -532,8 +534,10 @@ assert not missing, f"missing faults: {missing}"
 ' "$tmp/stdout" || fail "tail/stale/pattern/soul check failed"
 no_leak patterns-and-soul
 
-# --- Log-tail latch (#3084): per-log offset + recovered_at prevents re-flagging old errors,
-#     new fatal lines appended afterward fire P1 immediately, and truncation/rotation resets offset to 0.
+# --- Log-tail latch (#3084): real stateful logtail cursor (no hand-editing state.json).
+#     Run 1 detects fatal error and saves offset=EOF; run 2 with no new lines clears cleanly;
+#     run 3 healthy line advances offset; run 4 new fatal line fires P1 immediately;
+#     truncation/rotation and inode replacement reset offset to 0 and clear recovered_at.
 reset_fake
 rm -f "$tmp/state/state.json"
 printf 'returned error: 401 bearer %s\n' "$secret" > "$FAKE_STATE/logs/quiet.log"
@@ -548,63 +552,104 @@ cat > "$tmp/config.json" <<EOF
   ]
 }
 EOF
-# Run 1 (no cursor yet): old 401 triggers P1.
+# Run 1 (no cursor yet): old 401 triggers P1, fires 1 alert, and automatically saves offset=EOF (no recovered_at).
 run_check --alert --json
 [ "$rc" = 1 ] || fail "latch run 1 should exit 1"
 grep -Fq '"code": "returned error: 401"' "$tmp/stdout" || fail "latch run 1 missing 401 fault"
-
-# Record recovery cursor (offset = current file size, recovered_at = now).
+[ "$(grep -c '"event": "alert"' "$FAKE_STATE/alerts.jsonl")" = 1 ] || fail "latch run 1 should send 1 alert"
 python3 -c '
-import json, os, sys
-state_path, log_path, size = sys.argv[1], os.path.abspath(sys.argv[2]), int(sys.argv[3])
-d = json.load(open(state_path))
-st = os.stat(log_path)
-d["log_cursors"] = {log_path: {"offset": size, "inode": st.st_ino, "recovered_at": "2026-12-27T14:00:00+08:00"}}
-json.dump(d, open(state_path, "w"))
-' "$tmp/state/state.json" "$quiet_abs" "$quiet_size"
+import json, sys
+c = json.load(open(sys.argv[1]))["log_cursors"][sys.argv[2]]
+assert c["offset"] == int(sys.argv[3]), c
+assert "updated_at" in c and "inode" in c, c
+assert "recovered_at" not in c, c
+' "$tmp/state/state.json" "$quiet_abs" "$quiet_size" || fail "latch run 1 did not save cursor offset=EOF automatically"
 
-# Run 2: quiet-when-healthy bot wrote nothing since recovery -> old 401 is NOT re-flagged; recovery notice fires.
+# Run 2: quiet-when-healthy bot wrote NOTHING since run 1 -> clears cleanly with NO hand-editing of state.json!
 run_check --alert --json
-[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "latch run 2 (quiet after recovery) exits $rc"; }
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "latch run 2 (quiet after fix) exits $rc"; }
 [ "$(grep -c '"event": "recovery"' "$FAKE_STATE/alerts.jsonl")" = 1 ] || fail "latch run 2 did not emit recovery notice"
+python3 -c '
+import json, sys
+c = json.load(open(sys.argv[1]))["log_cursors"][sys.argv[2]]
+assert c["offset"] == int(sys.argv[3]), c
+assert c.get("recovered_at"), c
+' "$tmp/state/state.json" "$quiet_abs" "$quiet_size" || fail "latch run 2 did not record recovered_at on clean transition"
 no_leak latch-quiet
 
-# Run 3: healthy line appended after recovery -> still ok and offset advances.
+# Run 3: healthy line appended after recovery -> still ok, offset advances, recovered_at preserved.
 printf 'healthy poll ok\n' >> "$FAKE_STATE/logs/quiet.log"
 touch_epoch "$FAKE_STATE/logs/quiet.log" "$SUPPORT_BOT_HEALTH_NOW"
 new_size=$(wc -c < "$FAKE_STATE/logs/quiet.log" | tr -d ' ')
 run_check --alert --json
 [ "$rc" = 0 ] || fail "latch run 3 (healthy line after recovery) exits $rc"
-python3 -c 'import json,sys; c=json.load(open(sys.argv[1]))["log_cursors"][sys.argv[2]]; assert c["offset"]==int(sys.argv[3]), c' \
-  "$tmp/state/state.json" "$quiet_abs" "$new_size" || fail "latch cursor did not advance on healthy write"
+python3 -c '
+import json, sys
+c = json.load(open(sys.argv[1]))["log_cursors"][sys.argv[2]]
+assert c["offset"] == int(sys.argv[3]), c
+assert c.get("recovered_at"), c
+' "$tmp/state/state.json" "$quiet_abs" "$new_size" || fail "latch cursor did not advance on healthy write"
 
-# Negative path 1: brand-new fatal line appended after recovery fires P1 immediately.
+# Negative path 1: brand-new fatal line appended after recovery fires P1 immediately and clears recovered_at.
 printf 'returned error: 401\n' >> "$FAKE_STATE/logs/quiet.log"
 touch_epoch "$FAKE_STATE/logs/quiet.log" "$SUPPORT_BOT_HEALTH_NOW"
+after_fatal_size=$(wc -c < "$FAKE_STATE/logs/quiet.log" | tr -d ' ')
 run_check --alert --json
 [ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "latch run 4 (new 401 after recovery) exits $rc"; }
 grep -Fq '"code": "returned error: 401"' "$tmp/stdout" || fail "latch run 4 did not fire P1 for new 401"
+[ "$(grep -c '"event": "alert"' "$FAKE_STATE/alerts.jsonl")" = 2 ] || fail "latch run 4 did not emit new alert"
+python3 -c '
+import json, sys
+c = json.load(open(sys.argv[1]))["log_cursors"][sys.argv[2]]
+assert c["offset"] == int(sys.argv[3]), c
+assert "recovered_at" not in c, c
+' "$tmp/state/state.json" "$quiet_abs" "$after_fatal_size" || fail "latch run 4 did not advance offset or clear recovered_at"
 no_leak latch-new-fatal
 
-# Negative path 2: log rotation/truncation (file smaller than saved offset) resets offset to 0 cleanly.
+# Run 4b: quiet again after run 4 -> recovers cleanly again (2 recovery notices total).
+run_check --alert --json
+[ "$rc" = 0 ] || fail "latch run 4b (quiet after second fix) exits $rc"
+[ "$(grep -c '"event": "recovery"' "$FAKE_STATE/alerts.jsonl")" = 2 ] || fail "latch run 4b did not emit second recovery notice"
+python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["log_cursors"][sys.argv[2]].get("recovered_at")' \
+  "$tmp/state/state.json" "$quiet_abs" || fail "latch run 4b missing recovered_at"
+
+# Negative path 2: read-only scan after log truncation resets offset to 0 and clears recovered_at.
 printf 'pass failed\n' > "$FAKE_STATE/logs/quiet.log"
 touch_epoch "$FAKE_STATE/logs/quiet.log" "$SUPPORT_BOT_HEALTH_NOW"
 trunc_size=$(wc -c < "$FAKE_STATE/logs/quiet.log" | tr -d ' ')
-[ "$trunc_size" -lt "$new_size" ] || fail "test setup: truncated file must be smaller than saved offset"
+[ "$trunc_size" -lt "$after_fatal_size" ] || fail "test setup: truncated file must be smaller than saved offset"
 run_check --json
 [ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "latch truncation fatal line exits $rc"; }
 grep -Fq '"code": "pass failed"' "$tmp/stdout" || fail "latch truncation did not reset offset to 0 and detect fatal line"
-python3 -c 'import json,sys; c=json.load(open(sys.argv[1]))["log_cursors"][sys.argv[2]]; assert c["offset"]==0, c' \
-  "$tmp/state/state.json" "$quiet_abs" || fail "latch truncation did not persist reset offset 0"
+python3 -c '
+import json, sys
+c = json.load(open(sys.argv[1]))["log_cursors"][sys.argv[2]]
+assert c["offset"] == 0, c
+assert "recovered_at" not in c, c
+' "$tmp/state/state.json" "$quiet_abs" || fail "latch truncation did not persist reset offset 0 and clear recovered_at"
 
-# Truncated to a clean small log resets offset to the new small file size.
-printf 'ok\n' > "$FAKE_STATE/logs/quiet.log"
-touch_epoch "$FAKE_STATE/logs/quiet.log" "$SUPPORT_BOT_HEALTH_NOW"
-small_size=$(wc -c < "$FAKE_STATE/logs/quiet.log" | tr -d ' ')
+# Stateful run after truncation advances offset to new small file size and clears on next quiet scan.
 run_check --alert --json
-[ "$rc" = 0 ] || fail "latch truncated healthy log exits $rc"
-python3 -c 'import json,sys; c=json.load(open(sys.argv[1]))["log_cursors"][sys.argv[2]]; assert c["offset"]==int(sys.argv[3]), c' \
-  "$tmp/state/state.json" "$quiet_abs" "$small_size" || fail "latch truncated healthy log did not update offset"
+[ "$rc" = 1 ] || fail "latch truncation stateful run exits $rc"
+grep -Fq '"code": "pass failed"' "$tmp/stdout" || fail "latch truncation stateful run missed fatal line"
+run_check --alert --json
+[ "$rc" = 0 ] || fail "latch truncation quiet follow-up did not clear"
+python3 -c '
+import json, sys
+c = json.load(open(sys.argv[1]))["log_cursors"][sys.argv[2]]
+assert c["offset"] == int(sys.argv[3]), c
+assert c.get("recovered_at"), c
+' "$tmp/state/state.json" "$quiet_abs" "$trunc_size" || fail "latch truncation follow-up cursor mismatch"
+
+# Negative path 3: inode replacement (logrotate rename) with equal/larger size resets offset to 0 and clears recovered_at.
+printf 'pass failed\n' > "$FAKE_STATE/logs/quiet.log.new"
+mv "$FAKE_STATE/logs/quiet.log.new" "$FAKE_STATE/logs/quiet.log"
+touch_epoch "$FAKE_STATE/logs/quiet.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --alert --json
+[ "$rc" = 1 ] || fail "latch inode replacement did not reset offset to 0 and detect fatal line"
+grep -Fq '"code": "pass failed"' "$tmp/stdout" || fail "latch inode replacement missed pass failed"
+python3 -c 'import json,sys; assert "recovered_at" not in json.load(open(sys.argv[1]))["log_cursors"][sys.argv[2]]' \
+  "$tmp/state/state.json" "$quiet_abs" || fail "latch inode replacement kept stale recovered_at"
 
 # recovered_at timestamp fallback (when offset is absent) skips pre-recovery mtime and catches newer fatal lines.
 printf 'returned error: 401\n' > "$FAKE_STATE/logs/tsonly.log"

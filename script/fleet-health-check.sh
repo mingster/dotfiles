@@ -331,7 +331,7 @@ probe_worktrees() { # <dotfiles> <repo>...
 # Reports dirty, detached, or behind main checkouts and stale .git/index.lock or state *.lock files (>30m old) as P2.
 probe_repos_and_locks() { # <repo>...
   local now_ts=${FLEET_HEALTH_NOW:-}
-  bounded 45 python3 - "$now_ts" "$@" <<'PY' 2>/dev/null || true
+  if bounded 45 python3 - "$now_ts" "$@" <<'PY' 2>/dev/null
 import os, subprocess, sys, time
 
 STALE_SECONDS = 30 * 60
@@ -358,13 +358,27 @@ def run_git(repo, args):
 checked = 0
 for raw in sys.argv[2:]:
     repo = os.path.expanduser(raw)
-    if not os.path.exists(os.path.join(repo, ".git")):
+    git_entry = os.path.join(repo, ".git")
+    if not os.path.exists(git_entry):
         continue
     checked += 1
     label = os.path.basename(repo.rstrip("/")) or raw
 
-    index_lock = os.path.join(repo, ".git", "index.lock")
-    if os.path.isfile(index_lock):
+    git_dir = None
+    if os.path.isdir(git_entry):
+        git_dir = git_entry
+    elif os.path.isfile(git_entry):
+        try:
+            with open(git_entry, encoding="utf-8", errors="replace") as f:
+                first = f.readline().strip()
+            if first.startswith("gitdir:"):
+                raw_gd = first[len("gitdir:"):].strip()
+                git_dir = raw_gd if os.path.isabs(raw_gd) else os.path.normpath(os.path.join(repo, raw_gd))
+        except OSError:
+            git_dir = None
+
+    index_lock = os.path.join(git_dir, "index.lock") if git_dir else None
+    if index_lock and os.path.isfile(index_lock):
         try:
             age = max(0.0, now - os.stat(index_lock).st_mtime)
             if age > STALE_SECONDS:
@@ -372,8 +386,7 @@ for raw in sys.argv[2:]:
         except OSError:
             pass
 
-    git_entry = os.path.join(repo, ".git")
-    if not (os.path.isfile(git_entry) or os.path.isfile(os.path.join(git_entry, "HEAD"))):
+    if not git_dir or not os.path.isfile(os.path.join(git_dir, "HEAD")):
         continue
 
     _, rc = run_git(repo, ["rev-parse", "--git-dir"])
@@ -434,7 +447,9 @@ for sdir in state_dirs:
 
 print(f"repos_checked {checked}")
 PY
-  echo "repos_locks_read 1"
+  then
+    echo "repos_locks_read 1"
+  fi
 }
 
 # A browser whose starter is gone: a headless or Playwright main process whose parent is PID 1 or the user's systemd.
@@ -1055,11 +1070,20 @@ def read_usage_gate(host):
     reason = clean(EMAIL_RE.sub("[redacted]", raw_reason))[:80] if raw_reason else ""
     paused = bool(row.get("paused")) or (verdict == "blocked" and "paused" in raw_reason.lower())
     raw_unread = row.get("unread")
-    unread = (
-        [clean(EMAIL_RE.sub("[redacted]", str(a)))[:8] for a in raw_unread if isinstance(a, str) and a.strip()]
-        if isinstance(raw_unread, list)
-        else []
-    )
+    unread = []
+    if isinstance(raw_unread, list):
+        for a in raw_unread:
+            if not isinstance(a, str) or not a.strip():
+                continue
+            raw_id = a.strip()
+            digest = ha.fingerprint("unread", "claude", "account", raw_id)[:8]
+            if EMAIL_RE.search(raw_id):
+                unread.append(f"email-{digest}")
+            else:
+                safe = clean(raw_id)
+                if "[redacted]" in safe or len(safe) > 36:
+                    safe = f"{safe[:24]}-{digest}"
+                unread.append(safe)
     return {
         "verdict": verdict,
         "headroom": num("headroom"),
