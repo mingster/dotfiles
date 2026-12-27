@@ -1266,13 +1266,26 @@ pick_reviewer() {
     if [ -z "$pick" ]; then
       case "$REVIEW_ROLE" in
         reviewer_strong | reviewer | reviewer_light)
-          pick=$(gate_pick ${builder_model:+${builder_agent:+--failed "$builder_agent:$builder_model"}} "$@")
-          if [ -n "$pick" ] && [ -n "$builder_agent" ] && [ -n "$builder_model" ]; then
-            if [ "$(jq -r '"\(.provider):\(.model)"' <<<"$pick")" = "$builder_agent:$builder_model" ]; then
+          local builder_failed=() builder_pair=""
+          if [ -n "$builder_agent" ] && [ -n "$builder_model" ]; then
+            builder_pair="$builder_agent:$builder_model"
+            builder_failed=(--failed "$builder_pair")
+          fi
+          pick=$(gate_pick ${builder_failed[@]+"${builder_failed[@]}"} "$@")
+          if [ -n "$pick" ] && [ -n "$builder_pair" ] && [ "$(jq -r '"\(.provider):\(.model)"' <<<"$pick")" = "$builder_pair" ]; then
+            pick=""
+          fi
+          if [ -z "$pick" ] && [ "$REVIEW_ROLE" = "reviewer_light" ]; then
+            # #3121: escalate to the strictly stronger reviewer tier once before giving up.
+            REVIEW_ROLE=reviewer
+            pick=$(gate_pick ${builder_failed[@]+"${builder_failed[@]}"} "$@")
+            if [ -n "$pick" ] && [ -n "$builder_pair" ] && [ "$(jq -r '"\(.provider):\(.model)"' <<<"$pick")" = "$builder_pair" ]; then
               pick=""
             fi
+            [ -z "$pick" ] || echo "reviewer_light unavailable: escalating to reviewer $(jq -r '"\(.provider) \(.model)"' <<<"$pick")" >&2
+          else
+            [ -z "$pick" ] || echo "no other family has room: falling back to $(jq -r '"\(.provider) \(.model)"' <<<"$pick"), same-family-different-model" >&2
           fi
-          [ -z "$pick" ] || echo "no other family has room: falling back to $(jq -r '"\(.provider) \(.model)"' <<<"$pick"), same-family-different-model" >&2
           ;;
       esac
     fi

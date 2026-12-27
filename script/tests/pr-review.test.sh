@@ -669,7 +669,79 @@ if FAKE_SF_RETURN="antigravity:gemini-helium-high" run_sf; then
 fi
 grep -q 'cross-family reviewer unavailable; no cold review' "$tmp/run-err" || fail "expected unavailable message when fallback matches builder pair"
 [ ! -e "$tmp/posted" ] || fail "no review posted when fallback matches builder pair"
-rm -f "$tmp/pr-body" "$tmp/sf-gate" "$tmp/agy"
+rm -f "$tmp/pr-body" "$tmp/sf-gate"
+
+# #3121: when reviewer_light yields no non-builder pick even after same-family fallback,
+# escalate once to reviewer while still passing --failed builder pair and refusing self-review.
+cat > "$tmp/esc-gate" <<'F'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE/gate-log"
+none() { echo '{"selected": null}'; exit 3; }
+case "$*" in *"--avoid-family"*) none ;; esac
+role=""
+prev=""
+for a in "$@"; do
+  [ "$prev" = "--role" ] && role=$a
+  prev=$a
+done
+ret=""
+if [ "$role" = "reviewer_light" ]; then
+  ret=${FAKE_ESC_LIGHT:-}
+elif [ "$role" = "reviewer" ]; then
+  ret=${FAKE_ESC_REVIEWER:-}
+fi
+if [ -n "$ret" ]; then
+  p=${ret%%:*} m=${ret#*:}
+  jq -nc --arg p "$p" --arg m "$m" '{selected: {provider: $p, model: $m, cli_args: ["--model", $m]}}'
+  exit 0
+fi
+none
+F
+chmod +x "$tmp/esc-gate"
+run_esc() {
+  local rc=0
+  rm -f "$tmp/posted" "$tmp/gate-log" "$tmp/run-err" "$tmp/agy-args"
+  FAKE="$tmp" FAKE_HEAD="$sha" PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o \
+    REVIEW_USAGE_GATE="$tmp/esc-gate" AUTHOR_FAMILY=gemini \
+    bash "$root/script/pr-review.sh" 7 "$sha" >/dev/null 2>"$tmp/run-err" || rc=$?
+  cat "$tmp/run-err" >&2
+  return "$rc"
+}
+issue_comments_set
+echo skills/demo/SKILL.md > "$tmp/files"
+printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=antigravity model=gemini-helium-high\n' > "$tmp/pr-body"
+
+# Positive path: reviewer_light returns only builder's pair (refused), escalates to reviewer which returns neon-high.
+FAKE_ESC_LIGHT="antigravity:gemini-helium-high" FAKE_ESC_REVIEWER="antigravity:gemini-4-neon-high" run_esc
+[ "$(wc -l < "$tmp/gate-log" | tr -d ' ')" = 3 ] || fail "reviewer_light escalation should invoke gate 3 times"
+sed -n 1p "$tmp/gate-log" | grep -q -- '--role reviewer_light ' || fail "call 1 uses reviewer_light role"
+sed -n 1p "$tmp/gate-log" | grep -q -- '--avoid-family' || fail "call 1 requests cross-family"
+sed -n 2p "$tmp/gate-log" | grep -q -- '--role reviewer_light ' || fail "call 2 retries reviewer_light fallback"
+sed -n 2p "$tmp/gate-log" | grep -q -- '--failed antigravity:gemini-helium-high' || fail "call 2 marks builder pair --failed"
+sed -n 3p "$tmp/gate-log" | grep -q -- '--role reviewer ' || fail "call 3 escalates to reviewer role"
+sed -n 3p "$tmp/gate-log" | grep -q -- '--failed antigravity:gemini-helium-high' || fail "call 3 still marks builder pair --failed"
+grep -qE "^Review: PASS head=$sha model=gemini-4-neon-high( patch=[^ ]+)?\$" "$tmp/posted" || fail "escalated reviewer posts gemini-4-neon-high"
+grep -q 'escalating to reviewer' "$tmp/run-err" || fail "escalation logs message to stderr"
+
+# Negative path (self-review): reviewer also returns only builder's pair -> refused with no_reviewer.
+issue_comments_set
+if FAKE_ESC_LIGHT="antigravity:gemini-helium-high" FAKE_ESC_REVIEWER="antigravity:gemini-helium-high" run_esc; then
+  fail "escalated reviewer must still refuse builder's exact agent:model pair"
+fi
+[ "$(wc -l < "$tmp/gate-log" | tr -d ' ')" = 3 ] || fail "negative escalation invokes gate 3 times"
+grep -q 'cross-family reviewer unavailable; no cold review' "$tmp/run-err" || fail "negative escalation prints unavailable message"
+grep -q 'result=no_reviewer' "$tmp/run-err" || fail "negative escalation records result=no_reviewer"
+[ ! -e "$tmp/posted" ] || fail "no review posted when escalated reviewer matches builder pair"
+
+# Negative path (no candidate): both reviewer_light and reviewer return empty -> exits non-zero with no_reviewer.
+issue_comments_set
+if FAKE_ESC_LIGHT="" FAKE_ESC_REVIEWER="" run_esc; then
+  fail "escalation with no eligible reviewer must fail"
+fi
+[ "$(wc -l < "$tmp/gate-log" | tr -d ' ')" = 3 ] || fail "empty escalation invokes gate 3 times"
+grep -q 'result=no_reviewer' "$tmp/run-err" || fail "empty escalation records result=no_reviewer"
+[ ! -e "$tmp/posted" ] || fail "no review posted when no reviewer exists"
+rm -f "$tmp/pr-body" "$tmp/esc-gate" "$tmp/agy"
 
 }
 
