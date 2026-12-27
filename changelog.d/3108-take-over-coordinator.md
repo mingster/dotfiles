@@ -1,0 +1,1 @@
+take-over-coordinator.sh now finishes a coordinator move by itself: it stops the old host's sync and handoff runner, switches the automations on both hosts, writes the fleet config with a local Orca run, and remembers an old host it could not finish so a re-run completes it (#3108).
