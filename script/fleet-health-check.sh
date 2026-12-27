@@ -774,7 +774,7 @@ command -v python3 >/dev/null 2>&1 || die "python3 is required"
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 python3 - "$here" "$view" "$out_dir" "$auto_heal" "$tier" "$do_alert" "$state_path" <<'PY'
-import importlib.util, json, os, re, shlex, socket, sys, tempfile
+import importlib.util, json, math, os, re, shlex, socket, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
@@ -790,6 +790,8 @@ CLAUDE_AUTH_EXPIRY_WARN_DAYS, LOW_HEADROOM_PCT = 7, 10
 LOAD_PER_CORE, RAM_MIN_GB = 2, 1
 TELEMETRY_MAX_AGE_S = 900
 SSH_DEBOUNCE_TICKS = 2
+HISTORY_WINDOW_S = 7 * 86400
+HISTORY_MAX_ENTRIES = 50
 HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]*")
 RUNNER_RE = re.compile(r"actions-runner[A-Za-z0-9._-]*")
 TARGET_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*:[0-9]{1,5}")
@@ -1965,7 +1967,167 @@ def alert_lines(alerts):
     return [f"{a['level']} {a['host']} {a['check']}: {a['detail']}" for a in alerts]
 
 
-def markdown(report):
+def finite_num(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fval = float(val)
+    return fval if math.isfinite(fval) else None
+
+
+def build_history_snapshot(hosts, heals, ts, at_iso):
+    """Compact sanitized snapshot for rolling 7-day trends (no emails, tokens, or org IDs)."""
+    snap_hosts = {}
+    for h in hosts:
+        facts = h.get("facts") if isinstance(h.get("facts"), dict) else {}
+        entry = {}
+        disk = finite_num(facts.get("disk_free_gb"))
+        if disk is not None:
+            entry["disk_free_gb"] = round(disk, 1)
+        claude_auth = facts.get("claude_auth") if isinstance(facts.get("claude_auth"), dict) else {}
+        c_used = finite_num(claude_auth.get("weekly_used"))
+        if c_used is not None:
+            entry["claude_weekly_used"] = round(c_used, 1)
+        agy_auth = facts.get("agy_auth") if isinstance(facts.get("agy_auth"), dict) else {}
+        pools = {}
+        for p in agy_auth.get("pools") or []:
+            if not isinstance(p, dict):
+                continue
+            pname, win = str(p.get("pool") or ""), str(p.get("window") or "")
+            pct = finite_num(p.get("remaining_pct"))
+            if pname and win and pct is not None:
+                pools[f"{pname}:{win}"] = round(pct, 1)
+        if pools:
+            entry["agy_pools"] = pools
+        if entry:
+            snap_hosts[h["host"]] = entry
+    return {
+        "ts": round(float(ts), 1),
+        "at": at_iso,
+        "heal_count": len(heals),
+        "healed_count": sum(1 for h in heals if h.get("status") == "healed"),
+        "hosts": snap_hosts,
+    }
+
+
+def valid_history(raw, cur_ts):
+    """Filter rolling history to valid entries within the last 7 days, oldest first."""
+    if not isinstance(raw, list):
+        return []
+    cutoff = cur_ts - HISTORY_WINDOW_S
+    kept = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        ts = finite_num(item.get("ts"))
+        if ts is None or ts < cutoff or ts > cur_ts + 60:
+            continue
+        hosts = item.get("hosts")
+        if not isinstance(hosts, dict):
+            hosts = {}
+        kept.append({**item, "ts": ts, "hosts": hosts})
+    kept.sort(key=lambda e: e["ts"])
+    return kept[-HISTORY_MAX_ENTRIES:]
+
+
+def load_history_readonly(state_path, cur_ts):
+    """Read rolling 7-day history without creating or warning on a missing or empty file."""
+    path = os.path.expanduser(state_path)
+    if not os.path.isfile(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    return valid_history(data.get("history"), cur_ts)
+
+
+def trend_lines(prior_entries, hosts, heals, cur_ts):
+    """Concise 7-day trend summary lines for Tier 3 Markdown. Never raises on partial data."""
+    if not prior_entries:
+        return ["No prior history."]
+    span_days = max(0.0, (cur_ts - prior_entries[0]["ts"]) / 86400.0)
+    cur_attempted = len(heals) if AUTO_HEAL else 0
+    cur_healed = sum(1 for h in heals if h.get("status") == "healed") if AUTO_HEAL else 0
+    prior_attempted = sum(int(finite_num(e.get("heal_count")) or 0) for e in prior_entries)
+    prior_healed = sum(int(finite_num(e.get("healed_count")) or 0) for e in prior_entries)
+    total_attempted = prior_attempted + cur_attempted
+    total_healed = prior_healed + cur_healed
+    snap_count = len(prior_entries) + 1
+    lines = [
+        clean(f"{snap_count} snapshots over {span_days:.1f}d. Recovery actions: {total_attempted} attempted, {total_healed} succeeded."),
+        "",
+    ]
+    for h in hosts:
+        hname = h["host"]
+        facts = h.get("facts") if isinstance(h.get("facts"), dict) else {}
+        parts = []
+        cur_disk = finite_num(facts.get("disk_free_gb"))
+        disk_pts = []
+        for e in prior_entries:
+            he = e["hosts"].get(hname)
+            if isinstance(he, dict):
+                dv = finite_num(he.get("disk_free_gb"))
+                if dv is not None:
+                    disk_pts.append((e["ts"], dv))
+        if cur_disk is not None and disk_pts:
+            oldest_ts, oldest_disk = disk_pts[0]
+            delta = round(cur_disk - oldest_disk, 1)
+            sign = "+" if delta >= 0 else ""
+            elapsed_d = (cur_ts - oldest_ts) / 86400.0
+            if delta < 0 and elapsed_d >= 0.5:
+                burn = abs(delta) / elapsed_d
+                parts.append(f"disk free {sign}{delta:.1f} GB ({burn:.1f} GB/d burn)")
+            else:
+                parts.append(f"disk free {sign}{delta:.1f} GB")
+        claude_auth = facts.get("claude_auth") if isinstance(facts.get("claude_auth"), dict) else {}
+        cur_cused = finite_num(claude_auth.get("weekly_used"))
+        if cur_cused is not None:
+            c_vals = [
+                finite_num(e["hosts"][hname].get("claude_weekly_used"))
+                for e in prior_entries
+                if isinstance(e["hosts"].get(hname), dict)
+            ]
+            c_vals = [v for v in c_vals if v is not None]
+            if c_vals:
+                peak = max(c_vals + [cur_cused])
+                delta_c = round(cur_cused - c_vals[0], 1)
+                csign = "+" if delta_c >= 0 else ""
+                parts.append(f"claude {cur_cused:g}% used (peak {peak:g}%, {csign}{delta_c:g}%)")
+            else:
+                parts.append(f"claude {cur_cused:g}% used")
+        agy_auth = facts.get("agy_auth") if isinstance(facts.get("agy_auth"), dict) else {}
+        agy_notes = []
+        for p in agy_auth.get("pools") or []:
+            if not isinstance(p, dict):
+                continue
+            pname, win = str(p.get("pool") or ""), str(p.get("window") or "")
+            cur_pct = finite_num(p.get("remaining_pct"))
+            if not pname or not win or cur_pct is None:
+                continue
+            pkey = f"{pname}:{win}"
+            p_vals = []
+            for e in prior_entries:
+                he = e["hosts"].get(hname)
+                ap = he.get("agy_pools") if isinstance(he, dict) else None
+                if isinstance(ap, dict):
+                    pv = finite_num(ap.get(pkey))
+                    if pv is not None:
+                        p_vals.append(pv)
+            if p_vals:
+                low_pct = min(p_vals + [cur_pct])
+                agy_notes.append(f"{pname} {win} {cur_pct:g}% left (min {low_pct:g}%)")
+            else:
+                agy_notes.append(f"{pname} {win} {cur_pct:g}% left")
+        if agy_notes:
+            parts.append("agy " + ", ".join(agy_notes))
+        lines.append(f"* {hname}: " + (clean(", ".join(parts)) if parts else "no prior host metrics."))
+    return lines
+
+
+def markdown(report, trends=None):
     cell = lambda text: text.replace("|", "\\|")
     lines = ["# Fleet health", "", f"{report['generated_at']}: **{report['status']}**", "", "## Alerts", ""]
     lines += [f"* {line}" for line in alert_lines(report["alerts"])] or ["No alerts."]
@@ -1976,6 +2138,9 @@ def markdown(report):
     for h in report["hosts"]:
         lines += ["", f"## {h['host']}: {h['status']}", "", "| Check | Level | Detail |", "| :-- | :-- | :-- |"]
         lines += [f"| {c['name']} | {c['level']} | {cell(c['detail'])} |" for c in h["checks"]]
+    if trends is not None:
+        lines += ["", "## 7-day trends", ""]
+        lines += trends
     return "\n".join(lines) + "\n"
 
 
@@ -2041,6 +2206,9 @@ with ThreadPoolExecutor(max_workers=len(HOSTS)) as pool:
             hosts = [again.get(h["host"], h) for h in hosts]
             confirm(heals, again)
 
+cur_ts = now_epoch()
+cur_iso = ha.now_iso(cur_ts)
+prior_history = []
 debounced_ssh = set()
 alerts_sent = 0
 recoveries_sent = 0
@@ -2054,6 +2222,10 @@ if need_state:
             state = ha.load_state(STATE_PATH, label="fleet-health-check")
             heal_attempts = state.setdefault("heal_attempts", {})
             state_dirty = False
+            if TIER == "deep":
+                prior_history = valid_history(state.get("history"), cur_ts)
+                state["history"] = (prior_history + [build_history_snapshot(hosts, heals, cur_ts, cur_iso)])[-HISTORY_MAX_ENTRIES:]
+                state_dirty = True
             if AUTO_HEAL and (heals or claimed_all):
                 if record_fleet_heals(heals, heal_attempts, pre_recoverable, claimed_all):
                     state_dirty = True
@@ -2113,6 +2285,8 @@ if need_state:
         print(f"fleet-health-check: cannot lock/write state file {STATE_PATH}: {e.strerror}", file=sys.stderr)
         if DO_ALERT:
             print("fleet-health-check: skipped alerts because state could not be persisted", file=sys.stderr)
+elif TIER == "deep":
+    prior_history = load_history_readonly(STATE_PATH, cur_ts)
 
 if remote_cleared_by_host:
     remote_ok_fps = clear_remote_attempts(remote_cleared_by_host)
@@ -2133,7 +2307,7 @@ if remote_cleared_by_host:
 
 alerts = sorted(({"level": c["level"], "host": h["host"], "check": c["name"], "detail": c["detail"]}
                  for h in hosts for c in h["checks"] if c["level"].startswith("P")), key=lambda a: a["level"])
-report = {"schema": 1, "generated_at": now_iso(),
+report = {"schema": 1, "generated_at": cur_iso,
           "status": status_of(alerts), "hosts": hosts, "alerts": alerts}
 if TIER != "deep":
     report["tier"] = TIER
@@ -2142,7 +2316,8 @@ if AUTO_HEAL:
 if DO_ALERT:
     report["alerts_sent"] = alerts_sent
     report["recoveries_sent"] = recoveries_sent
-as_json, as_md = json.dumps(report, indent=2) + "\n", markdown(report)
+trends = trend_lines(prior_history, hosts, heals, cur_ts) if TIER == "deep" else None
+as_json, as_md = json.dumps(report, indent=2) + "\n", markdown(report, trends=trends)
 report_write_err = None
 try:
     os.makedirs(OUT_DIR, exist_ok=True)

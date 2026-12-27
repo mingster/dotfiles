@@ -1063,6 +1063,99 @@ for h in report["hosts"]:
         assert c["level"] in allowed, (h["host"], c)' "$tmp/out/fleet-health-daily.json"
 no_leak telemetry
 
+# --- 7-day trend summary in Tier 3 fleet-health-daily.md (#3085).
+healthy trendhost
+echo $((180 * 1048576)) > "$f/trendhost/disk_kb"
+printf '{"provider":"claude","verdict":"allowed","weekly_used":50.0,"ceiling":99.0,"headroom":49.0,"source":"ssh:trendhost (keychain)","carried":false}\n' > "$f/trendhost/usage-gate.json"
+printf 'Gemini Models\tWeekly Limit Remaining\t80%%\t2027-01-03T02:53:50Z\n' > "$f/trendhost/agy.usage.out"
+trend_now=1766800000
+trend_missing="$tmp/trend-missing.json"
+trend_empty="$tmp/trend-empty.json"
+trend_corrupt="$tmp/trend-corrupt.json"
+trend_stale="$tmp/trend-stale.json"
+trend_state="$tmp/trend-state.json"
+rm -f "$trend_missing"
+: > "$trend_empty"
+printf '{not json\n' > "$trend_corrupt"
+python3 - "$trend_stale" "$trend_now" <<'PY'
+import json, sys
+path, now = sys.argv[1], float(sys.argv[2])
+json.dump({
+    "schema": 1,
+    "active": {},
+    "heal_attempts": {},
+    "history": [
+        {"ts": now - 10 * 86400, "at": "2026-12-17T04:00:00+08:00", "heal_count": 9, "healed_count": 9,
+         "hosts": {"trendhost": {"disk_free_gb": 500.0, "claude_weekly_used": 1.0, "agy_pools": {"gemini:wk": 99.0}}}},
+    ],
+}, open(path, "w"))
+PY
+
+# Missing, empty, corrupt, and stale-only history all degrade cleanly to "No prior history.".
+for hcase in "missing:$trend_missing" "empty:$trend_empty" "corrupt:$trend_corrupt" "stale:$trend_stale"; do
+  label=${hcase%%:*}
+  hpath=${hcase#*:}
+  FLEET_HEALTH_HOSTS=trendhost FLEET_HEALTH_NOW="$trend_now" run --state "$hpath" --check
+  [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "trend $label history exits $rc"; }
+  said "## 7-day trends"
+  said "No prior history."
+done
+[ ! -e "$trend_missing" ] || fail "read-only trend run created missing state file"
+
+# Seed valid rolling history (-2d, -1d) plus a stale -10d entry and confirm delta, burn, recovery counts, quota, and pruning.
+python3 - "$trend_state" "$trend_now" <<'PY'
+import json, sys
+path, now = sys.argv[1], float(sys.argv[2])
+json.dump({
+    "schema": 1,
+    "active": {},
+    "heal_attempts": {},
+    "history": [
+        {"ts": now - 10 * 86400, "at": "2026-12-17T04:00:00+08:00", "heal_count": 7, "healed_count": 7,
+         "hosts": {"trendhost": {"disk_free_gb": 999.0, "claude_weekly_used": 1.0, "agy_pools": {"gemini:wk": 100.0}}}},
+        {"ts": now - 2 * 86400, "at": "2026-12-25T04:00:00+08:00", "heal_count": 2, "healed_count": 1,
+         "hosts": {"trendhost": {"disk_free_gb": 200.0, "claude_weekly_used": 30.0, "agy_pools": {"gemini:wk": 95.0}}}},
+        {"ts": now - 1 * 86400, "at": "2026-12-26T04:00:00+08:00", "heal_count": 1, "healed_count": 1,
+         "hosts": {"trendhost": {"disk_free_gb": 190.0, "claude_weekly_used": 60.0, "agy_pools": {"gemini:wk": 70.0}}}},
+    ],
+}, open(path, "w"))
+PY
+FLEET_HEALTH_HOSTS=trendhost FLEET_HEALTH_NOW="$trend_now" run --state "$trend_state" --auto-heal
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "seeded trend run exits $rc"; }
+said "## 7-day trends"
+said "3 snapshots over 2.0d. Recovery actions: 3 attempted, 2 succeeded."
+said "* trendhost: disk free -20.0 GB (10.0 GB/d burn), claude 50% used (peak 60%, +20%), agy gemini wk 80% left (min 70%)"
+if grep -Eq ' --? |–|—|^- ' "$tmp/out/fleet-health-daily.md"; then fail "dash used as punctuation in trend report"; fi
+no_leak trend-seeded
+
+# Schema-v1 fleet-health-daily.json stays unchanged (no trends/history keys) and passes team-audit.sh field rules.
+python3 - "$tmp/out/fleet-health-daily.json" "$trend_state" "$trend_now" <<'PY' || fail "trend schema or persistence mismatch"
+import json, re, sys
+report = json.load(open(sys.argv[1]))
+state = json.load(open(sys.argv[2]))
+now = float(sys.argv[3])
+assert report["schema"] == 1
+assert "trends" not in report and "history" not in report, sorted(report)
+assert report["status"] in ("healthy", "degraded") and report["hosts"]
+for row in report["hosts"]:
+    assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@-]*", row["host"])
+    assert row["status"] in ("healthy", "degraded") and row["checks"]
+    for c in row["checks"]:
+        assert re.fullmatch(r"[a-z0-9_]+", c["name"])
+        assert c["level"] in ("ok", "skip", "P0", "P1", "P2")
+hist = state.get("history")
+assert isinstance(hist, list) and len(hist) == 3, hist
+assert all(e["ts"] >= now - 7 * 86400 for e in hist), hist
+assert hist[-1]["ts"] == now and hist[-1]["hosts"]["trendhost"]["disk_free_gb"] == 180.0, hist[-1]
+assert "email" not in json.dumps(hist) and "PLANTEDSECRET" not in json.dumps(hist)
+PY
+
+# Fast tier never appends partial snapshots to rolling 7-day history or prints ## 7-day trends.
+FLEET_HEALTH_HOSTS=trendhost FLEET_HEALTH_NOW="$((trend_now + 300))" run --tier fast --state "$trend_state"
+[ "$rc" = 0 ] || fail "fast tier with trend state exits $rc"
+if grep -Fq "## 7-day trends" "$tmp/out/fleet-health-fast.md"; then fail "fast tier should not render 7-day trends"; fi
+python3 -c 'import json,sys; h=json.load(open(sys.argv[1]))["history"]; assert len(h)==3, h' "$trend_state" || fail "fast tier appended to deep history"
+
 # --- ai_quota row integration and fleet-health-heal ai_quota (#3074).
 aiq_home="$FAKE_HOSTS/aiqhost"
 healthy aiqhost

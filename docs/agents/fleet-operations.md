@@ -147,7 +147,7 @@ All team tools live under `script/`, `.agents/skills/orca-team/`, and `bin/`.
 | `script/orca-reply.sh` | Sends `orca orchestration reply` to a worker and nudges its terminal so an idle session wakes up immediately. |
 | `script/fleet-pull.sh` | Fast-forwards clean `main` checkouts across configured fleet hosts (for hosts in `agent_hosts`, resets configured repositories to `origin/main` and cleans untracked files while keeping ignored files and fast-forwarding `~/agent-state` only) and triggers `secrets-sync.sh`. |
 | `script/fleet-watch.py` | Independent 5-minute watchdog: monitors inbox waiters, host caps, lead panes, stalled workers (`worker_stall`), backup freshness (`backup`), failed PR checks (`pr_watch`), `heavy_gate` wait medians, `wrap_up` freshness, `coordinator_watch` on backup hosts, Claude account health per host (`claude_health_probe`), workers parked at their prompt with unread mail (`parked_unread`), and `issue_scan` auto-dispatch. |
-| `script/fleet-health-check.sh` | Health report of every configured fleet host in `fleet-health-daily.json` and `fleet-health-daily.md`. Read only, unless `--auto-heal` is given. Exits 0 healthy, 1 with a P0 or P1 alert, 2 on a usage or config error. The `launchagents` check is described under [LaunchAgents](#launchagents). |
+| `script/fleet-health-check.sh` | Tiered health report (`--tier fast\|medium\|deep`, `--alert`) of every configured fleet host. Deep writes `fleet-health-daily.json` (schema v1) and `fleet-health-daily.md` (with `## 7-day trends` from rolling history in `fleet-health-state.json`). Read only, unless `--auto-heal` is given. Exits 0 healthy, 1 with a P0 or P1 alert, 2 on a usage or config error. The `launchagents` check is described under [LaunchAgents](#launchagents). |
 | `script/fleet-health-heal.sh` | One bounded recovery pass on one host, started by `fleet-health-check.sh --auto-heal`. Rules under [Automatic recovery](#automatic-recovery). |
 | `script/check-fleet-agents.py` | Probes each `host_caps` host for Claude usage-gate health (account mismatch) and agy sign-in status. Throttled to once every 30 minutes per host. Publishes the coordinator's fresh same-org reading to stale peers (with `--host`, to that host only). Called by `fleet-watch.py` with `--host <host> --json`; also runs standalone with `--fleet-config`. Exits 0 all healthy, 1 alert found, 2 config error. |
 | `script/fleet-workers.py` | Counts live, in progress dispatched workers across local and remote fleet environments. |
@@ -275,7 +275,7 @@ Each automation runs a shell precheck that exits `1` when done, so Orca starts n
 | --- | --- | --- |
 | `fleet-watch` | `*/5 * * * *` | Coordinator only |
 | `fleet-toolchain` | `0 5 * * *` | Coordinator only |
-| `fleet-health-daily` | `0 4,16 * * *` | Coordinator only |
+| `fleet-health-daily` | `0 4,16 * * *` | Coordinator only (disabled on macOS when the tiered LaunchAgents below bootstrap cleanly) |
 | `wrap-up-daily` | `0 10,22 * * *` | Every Orca host (a headless Linux host uses a systemd timer, [Fleet install](fleet-install.md#disk-timers-on-linux)) |
 | `board-sweep` | `20 * * * *` | Coordinator only |
 | `daily-program-1900` | `0 19 * * *` (`Asia/Taipei`) | Coordinator only |
@@ -283,6 +283,15 @@ Each automation runs a shell precheck that exits `1` when done, so Orca starts n
 | `team-audit-weekly` | `0 7 * * 1` | Coordinator only; a later pause by the owner is kept |
 | `sync-team-skills-drift` | `0 6 * * *` | Created disabled for the user to turn on |
 | `weekly-update` | `0 8 * * 1` | Created disabled for the user to turn on |
+
+On macOS, `install-fleet-automations.sh` also manages tiered OS LaunchAgents for health checks (#3081):
+
+| LaunchAgent label | Schedule | Installed where |
+| --- | --- | --- |
+| `com.dotfiles.fleet-health-fast` | Every 300 s (`RunAtLoad`, read only, `--alert`) | Coordinator |
+| `com.dotfiles.fleet-health-medium` | Every 3600 s (`RunAtLoad`, `--auto-heal --alert`, gets `FLEET_HEALTH_DB_PROBE`) | Coordinator |
+| `com.dotfiles.fleet-health-deep` | Daily at 04:00 (`--auto-heal --alert`, gets `FLEET_HEALTH_DB_PROBE`) | Coordinator |
+| `com.dotfiles.coordinator-watch` | Every 300 s (`RunAtLoad`, fast check targeting coordinator) | `backup` hosts in `coordinator.conf` |
 
 ### LaunchAgents
 
@@ -292,7 +301,7 @@ P1 means a loaded job is in a crash loop: `state` is `spawn scheduled`, or the l
 
 ### Automatic recovery
 
-`fleet-health-daily` runs `script/fleet-health-check.sh --auto-heal` at 04:00 and 16:00. Without that flag the check changes nothing on any host.
+On a macOS coordinator, `com.dotfiles.fleet-health-medium` (every 60 minutes) and `com.dotfiles.fleet-health-deep` (daily at 04:00) run `script/fleet-health-check.sh --auto-heal --alert`, while `com.dotfiles.fleet-health-fast` runs read only every 5 minutes with `--alert`. As the Orca fallback (when LaunchAgent bootstrap fails or on Linux), `fleet-health-daily` runs `script/fleet-health-check.sh --auto-heal` at 04:00 and 16:00. Without `--auto-heal` the check changes nothing on any host.
 
 With it, each host that has a recoverable finding gets one pass of `script/fleet-health-heal.sh` (280 seconds, `FLEET_HEALTH_HEAL_TIMEOUT`), and is then checked again. The reports show the state after that second check, so an alert goes away only when the check agrees. Nothing is tried twice in one run.
 
