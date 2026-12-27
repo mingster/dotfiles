@@ -42,21 +42,27 @@ def completed_proc(stdout="", stderr="", returncode=0):
 class CheckBacklogFloorTests(unittest.TestCase):
     def test_stale_in_progress_detected_and_pr_or_worker_excluded(self):
         issues = [
+            issue(2, "Oauth branch false match test", ["status:進行中"]),
+            issue(20, "Node branch false match test", ["status:進行中"]),
             issue(101, "Abandoned claim", ["status:進行中", "P2"]),
             issue(102, "Has open PR body", ["status:進行中"]),
             issue(103, "Has open PR branch", ["status:進行中"]),
-            issue(104, "Has live worker title", ["status:進行中"]),
+            issue(104, "Has live worker joined title", ["status:進行中"]),
             issue(105, "Has live worker branch", ["status:進行中"]),
             issue(106, "Has live worker legacy shape", ["status:進行中"]),
             issue(107, "Has finished worker", ["status:進行中"]),
             issue(108, "Unrelated PR cross repo", ["status:進行中"]),
             issue(109, "Unrelated PR longer number", ["status:進行中"]),
+            issue(110, "Has b-prefix PR branch", ["status:進行中"]),
         ]
         prs = [
             pr(50, title="Work", body="Closes #102", branch="feat/something"),
             pr(51, title="Branch PR", body="", branch="mingster/issue-103"),
             pr(52, title="Cross repo", body="Fixes other/repo#108", branch="feat/x"),
             pr(53, title="Longer", body="", branch="mingster/issue-1090"),
+            pr(54, title="Oauth", body="", branch="fix/oauth2-login"),
+            pr(55, title="Deps", body="", branch="deps/node-20"),
+            pr(56, title="B prefix", body="", branch="mingster/b110"),
         ]
         workers = [
             {
@@ -64,7 +70,7 @@ class CheckBacklogFloorTests(unittest.TestCase):
                 "dispatchStatus": "running",
                 "terminalState": "active",
                 "projection": {"outcome": "in_progress", "liveness": {"verdict": "live"}},
-                "taskTitle": "#104|fullstack-dev",
+                "_task_title": "#104|fullstack-dev",
             },
             {
                 "dispatchId": "ctx_2",
@@ -85,12 +91,12 @@ class CheckBacklogFloorTests(unittest.TestCase):
                 "dispatchStatus": "completed",
                 "terminalState": "active",
                 "projection": {"outcome": "succeeded", "liveness": {"verdict": "settled"}},
-                "taskTitle": "#107|fullstack-dev",
+                "_task_title": "#107|fullstack-dev",
             },
         ]
         result = cbf.analyze_repo("acme/alpha", issues, prs, workers, lambda r, n: "OPEN")
         stale = [row["number"] for row in result["stale_in_progress"]]
-        self.assertEqual(stale, [101, 107, 108, 109])
+        self.assertEqual(stale, [2, 20, 101, 107, 108, 109])
         self.assertEqual(result["unlabeled_ready_candidates"], [])
         self.assertEqual(result["newly_unblockable"], [])
 
@@ -102,12 +108,168 @@ class CheckBacklogFloorTests(unittest.TestCase):
                 "dispatchStatus": "running",
                 "terminalState": "active",
                 "projection": {"outcome": "in_progress", "liveness": {"verdict": "live"}},
-                "taskTitle": "#42|fullstack-dev",
+                "_task_title": "#42|fullstack-dev",
                 "repo": "acme/beta",
             }
         ]
         result = cbf.analyze_repo("acme/alpha", issues, [], workers, lambda r, n: "OPEN")
         self.assertEqual([r["number"] for r in result["stale_in_progress"]], [42])
+
+    def test_fetch_live_workers_paginates_runs_and_joins_tasks_and_remote_workers(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:3] == ["orca", "orchestration", "run-list"]:
+                if "--cursor" not in cmd:
+                    return completed_proc(json.dumps({
+                        "result": {
+                            "runs": [{"id": "run_1"}],
+                            "nextCursor": "r_page_2",
+                        }
+                    }))
+                return completed_proc(json.dumps({
+                    "result": {
+                        "runs": [{"id": "run_2"}],
+                    }
+                }))
+            if cmd[:4] == ["orca", "orchestration", "task-list", "--run"]:
+                run_id = cmd[4]
+                if run_id == "run_1":
+                    return completed_proc(json.dumps({
+                        "result": {
+                            "tasks": [
+                                {"id": "task_1", "title": "#301|fullstack-dev", "spec": "Do 301"},
+                                {"id": "task_2", "title": "Follow-up", "spec": "Refs #302\nRemote work"},
+                            ]
+                        }
+                    }))
+                return completed_proc(json.dumps({
+                    "result": {
+                        "tasks": [
+                            {"id": "task_3", "display_name": "#303|ops"},
+                        ]
+                    }
+                }))
+            if cmd[:4] == ["orca", "orchestration", "worker-list", "--run"]:
+                self.assertIn("--include-remote", cmd)
+                self.assertIn("--full", cmd)
+                run_id = cmd[4]
+                if run_id == "run_1" and "--cursor" not in cmd:
+                    return completed_proc(json.dumps({
+                        "result": {
+                            "workers": [{
+                                "dispatchId": "ctx_1",
+                                "taskId": "task_1",
+                                "dispatchStatus": "running",
+                                "terminalState": "active",
+                                "projection": {"outcome": "in_progress", "liveness": {"verdict": "live"}},
+                            }],
+                            "nextCursor": "w_page_2",
+                        }
+                    }))
+                if run_id == "run_1":
+                    return completed_proc(json.dumps({
+                        "result": {
+                            "workers": [
+                                {
+                                    "dispatchId": "ctx_1",
+                                    "host": "local",
+                                    "dispatchStatus": "running",
+                                    "terminalState": "active",
+                                    "projection": {"outcome": "in_progress", "liveness": {"verdict": "live"}},
+                                },
+                                {
+                                    "dispatchId": "ctx_2",
+                                    "host": "remote-host",
+                                    "workerState": "running",
+                                    "dispatchStatus": "running",
+                                    "projection": {
+                                        "taskId": "task_2",
+                                        "outcome": "in_progress",
+                                        "liveness": {"verdict": "live"},
+                                    },
+                                },
+                            ]
+                        }
+                    }))
+                return completed_proc(json.dumps({
+                    "result": {
+                        "workers": [{
+                            "dispatchId": "ctx_3",
+                            "taskId": "task_3",
+                            "dispatchStatus": "running",
+                            "terminalState": "active",
+                            "projection": "not-a-dict",
+                        }],
+                        "page": {"hasMore": False, "nextCursor": None},
+                    }
+                }))
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        workers = cbf.fetch_live_workers(config={}, run=fake_run)
+        self.assertEqual(len(workers), 3)
+        by_id = {w["dispatchId"]: w for w in workers}
+        self.assertEqual(by_id["ctx_1"]["_task_title"], "#301|fullstack-dev")
+        self.assertEqual(by_id["ctx_2"]["_task_spec"], "Refs #302\nRemote work")
+        self.assertEqual(by_id["ctx_3"]["_task_title"], "#303|ops")
+
+        issues = [
+            issue(301, "Claimed via joined title", ["status:進行中"]),
+            issue(302, "Claimed via remote spec", ["status:進行中"]),
+            issue(303, "Claimed via run 2 display_name", ["status:進行中"]),
+            issue(304, "Truly stale", ["status:進行中"]),
+        ]
+        result = cbf.analyze_repo("acme/alpha", issues, [], workers, lambda r, n: "OPEN")
+        self.assertEqual([r["number"] for r in result["stale_in_progress"]], [304])
+
+    def test_fetch_live_workers_uses_configured_runs_and_rejects_bad_cursor(self):
+        seen_cmds = []
+
+        def fake_run(cmd, **kwargs):
+            seen_cmds.append(cmd)
+            if cmd[:4] == ["orca", "orchestration", "task-list", "--run"]:
+                return completed_proc(json.dumps({"result": {"tasks": []}}))
+            if cmd[:4] == ["orca", "orchestration", "worker-list", "--run"]:
+                return completed_proc(json.dumps({
+                    "result": {
+                        "workers": [],
+                        "nextCursor": "same",
+                    }
+                }))
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with self.assertRaises(cbf.CheckerError):
+            cbf.fetch_live_workers(config={"runs": [{"id": "cfg_run"}]}, run=fake_run)
+        self.assertFalse(any(cmd[:3] == ["orca", "orchestration", "run-list"] for cmd in seen_cmds))
+
+    def test_fetch_issue_state_ignores_closed_unmerged_pr_and_accepts_merged_pr(self):
+        def fake_run(cmd, **kwargs):
+            if cmd == ["gh", "api", "repos/acme/alpha/issues/10"]:
+                return completed_proc(json.dumps({
+                    "state": "closed",
+                    "pull_request": {"merged_at": None},
+                }))
+            if cmd == ["gh", "api", "repos/acme/alpha/issues/11"]:
+                return completed_proc(json.dumps({
+                    "state": "closed",
+                    "pull_request": {"merged_at": "2026-12-01T00:00:00Z"},
+                }))
+            if cmd == ["gh", "api", "repos/acme/alpha/issues/12"]:
+                return completed_proc(json.dumps({
+                    "state": "closed",
+                    "pull_request": {"url": "https://example.test/pr/12"},
+                }))
+            if cmd == ["gh", "api", "repos/acme/alpha/pulls/12", "--jq", '.merged_at // ""']:
+                return completed_proc("\n")
+            if cmd == ["gh", "api", "repos/acme/alpha/issues/13"]:
+                return completed_proc(json.dumps({"state": "closed"}))
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        self.assertEqual(cbf.fetch_issue_state("acme/alpha", 10, run=fake_run), "CLOSED_UNMERGED")
+        self.assertEqual(cbf.fetch_issue_state("acme/alpha", 11, run=fake_run), "CLOSED")
+        self.assertEqual(cbf.fetch_issue_state("acme/alpha", 12, run=fake_run), "CLOSED_UNMERGED")
+        self.assertEqual(cbf.fetch_issue_state("acme/alpha", 13, run=fake_run), "CLOSED")
 
     def test_unlabeled_ready_candidates_and_negative_exclusions(self):
         issues = [
@@ -137,7 +299,7 @@ class CheckBacklogFloorTests(unittest.TestCase):
                 "dispatchStatus": "running",
                 "terminalState": "active",
                 "projection": {"outcome": "in_progress", "liveness": {"verdict": "live"}},
-                "taskTitle": "#11|fullstack-dev",
+                "_task_title": "#11|fullstack-dev",
             }
         ]
         result = cbf.analyze_repo("acme/alpha", issues, prs, workers, lambda r, n: "CLOSED")
@@ -159,6 +321,7 @@ class CheckBacklogFloorTests(unittest.TestCase):
             issue(209, "Red gate ignored", ["blocked"], body="Blocked by red gate #10"),
             issue(210, "Self ref ignored", ["blocked"], body="Blocked by: #210"),
             issue(211, "Blocked with open PR", ["blocked"], body="Blocked by: #10"),
+            issue(212, "Closed unmerged PR", ["blocked"], body="Blocked by: #88"),
         ]
         prs = [pr(77, body="Closes #211")]
         states = {
@@ -166,6 +329,7 @@ class CheckBacklogFloorTests(unittest.TestCase):
             ("acme/alpha", 11): "CLOSED",
             ("acme/alpha", 12): "CLOSED",
             ("other/repo", 20): "CLOSED",
+            ("acme/alpha", 88): "CLOSED_UNMERGED",
             ("acme/alpha", 99): None,
         }
         calls = []
@@ -183,7 +347,6 @@ class CheckBacklogFloorTests(unittest.TestCase):
                 (202, ["#12", "other/repo#20"]),
             ],
         )
-        # Issue #204 is already in open_issues, so fake_state must not be called for it.
         self.assertNotIn(("acme/alpha", 204), calls)
 
     def test_decode_json_pages_handles_concatenated_arrays_over_40(self):
@@ -199,7 +362,7 @@ class CheckBacklogFloorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = os.path.join(tmp, "config.json")
             with open(cfg, "w", encoding="utf-8") as fh:
-                json.dump({"issue_scan": {"repos": ["acme/alpha"]}}, fh)
+                json.dump({"issue_scan": {"repos": ["acme/alpha"]}, "runs": [{"id": "run_1"}]}, fh)
 
             page1 = [issue(n, labels=["ready-for-agent"]) for n in range(1, 51)]
             page2_clean = [issue(n, labels=["ready-for-agent"]) for n in range(51, 61)]
@@ -213,11 +376,10 @@ class CheckBacklogFloorTests(unittest.TestCase):
                             return completed_proc(json.dumps(page1) + json.dumps(page2))
                         if "/pulls?" in endpoint:
                             return completed_proc("[]")
-                    if cmd[0] == "orca":
-                        if cmd[1:3] == ["orchestration", "worker-list"]:
-                            return completed_proc(json.dumps({"result": {"workers": []}}))
-                        if cmd[1:3] == ["environment", "list"]:
-                            return completed_proc(json.dumps({"result": {"environments": []}}))
+                    if cmd[:4] == ["orca", "orchestration", "task-list", "--run"]:
+                        return completed_proc(json.dumps({"result": {"tasks": []}}))
+                    if cmd[:4] == ["orca", "orchestration", "worker-list", "--run"]:
+                        return completed_proc(json.dumps({"result": {"workers": []}}))
                     raise AssertionError(f"unexpected command: {cmd}")
 
                 return fake_run
@@ -240,16 +402,25 @@ class CheckBacklogFloorTests(unittest.TestCase):
                 [55],
             )
 
-    def test_main_usage_and_gh_error_exit_two(self):
+    def test_main_usage_worker_failure_and_gh_error_exit_two(self):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = cbf.main(["--bogus"])
         self.assertEqual(rc, 2)
         self.assertIn("Usage: check-backlog-floor.py", err.getvalue())
 
+        def failing_orca(cmd, **kwargs):
+            return completed_proc("", stderr="orca down", returncode=1)
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cbf.main(["--repo", "acme/alpha"], run=failing_orca)
+        self.assertEqual(rc, 2)
+        self.assertIn("orca failed", err.getvalue())
+
         def failing_gh(cmd, **kwargs):
-            if cmd[0] == "orca":
-                return completed_proc(json.dumps({"result": {"workers": [], "environments": []}}))
+            if cmd[:3] == ["orca", "orchestration", "run-list"]:
+                return completed_proc(json.dumps({"result": {"runs": []}}))
             return completed_proc("", stderr="boom", returncode=1)
 
         out, err = io.StringIO(), io.StringIO()

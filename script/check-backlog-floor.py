@@ -40,7 +40,7 @@ CLOSING_CLAUSE_RE = re.compile(
     re.I,
 )
 ISSUE_REF_RE = re.compile(r"((?:[\w.-]+/[\w.-]+)?#\d+)(?!\d)")
-BRANCH_ISSUE_RE = re.compile(r"(?<!\d)(\d+)(?!\d)")
+BRANCH_ISSUE_RE = re.compile(r"(?:^|/)(?:issue[-_/]?|[bw])?(\d+)(?:$|[-_/])", re.I)
 WORKER_BRANCH_ISSUE_RE = re.compile(r"(?:^|/)[bw]([0-9]+)$")
 SPEC_REFS_LINE_RE = re.compile(r"^(?:Issues|Refs):?\s.*$", re.M)
 
@@ -277,61 +277,184 @@ def fetch_open_prs(repo, run=subprocess.run):
     return [row for row in rows if isinstance(row, dict)]
 
 
+def _dict_or_empty(value):
+    return value if isinstance(value, dict) else {}
+
+
 def fetch_issue_state(repo, number, run=subprocess.run):
-    """Return 'OPEN' or 'CLOSED', or None when gh cannot read the state."""
-    cmd = ["gh", "api", f"repos/{repo}/issues/{number}", "--jq", ".state"]
+    """Return 'OPEN', 'CLOSED', 'CLOSED_UNMERGED', or None when gh cannot read the state.
+
+    A pull request closed without merging returns 'CLOSED_UNMERGED' so it never clears a blocker.
+    """
+    cmd = ["gh", "api", f"repos/{repo}/issues/{number}"]
     try:
         proc = run(cmd, capture_output=True, text=True, timeout=30, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:
         return None
-    state = (proc.stdout or "").strip().upper()
-    return state if state in ("OPEN", "CLOSED") else None
+    try:
+        data = json.loads(proc.stdout or "")
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    state = str(data.get("state") or "").strip().upper()
+    if state not in ("OPEN", "CLOSED"):
+        return None
+    pr_info = data.get("pull_request")
+    if state == "CLOSED" and isinstance(pr_info, dict):
+        merged_at = pr_info.get("merged_at")
+        if merged_at:
+            return "CLOSED"
+        if "merged_at" not in pr_info:
+            try:
+                pr_proc = run(
+                    ["gh", "api", f"repos/{repo}/pulls/{number}", "--jq", ".merged_at // \"\""],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if pr_proc.returncode != 0:
+                return None
+            merged_at = (pr_proc.stdout or "").strip()
+        return "CLOSED" if merged_at else "CLOSED_UNMERGED"
+    return state
 
 
 def _run_orca(args, run=subprocess.run):
+    cmd = ["orca", *args, "--json"]
     try:
-        proc = run(["orca", *args, "--json"], capture_output=True, text=True, timeout=15, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return None
+        proc = run(cmd, capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CheckerError(f"orca failed for {' '.join(args)}: {exc}") from exc
     if proc.returncode != 0:
-        return None
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise CheckerError(f"orca failed for {' '.join(args)}: {err or f'exit {proc.returncode}'}")
     try:
-        data = json.loads(proc.stdout or "{}")
-    except ValueError:
-        return None
-    return data.get("result") if isinstance(data, dict) else None
+        data = json.loads(proc.stdout or "")
+    except ValueError as exc:
+        raise CheckerError(f"invalid JSON from orca for {' '.join(args)}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise CheckerError(f"expected JSON object from orca for {' '.join(args)}")
+    result = data.get("result")
+    if not isinstance(result, dict):
+        raise CheckerError(f"missing result object from orca for {' '.join(args)}")
+    return result
 
 
-def fetch_live_workers(run=subprocess.run):
-    """Return (workers, warnings) from local and paired Orca environments."""
-    workers = []
-    warnings = []
-    seen_dispatch = set()
-
-    def collect(label, env_args):
-        result = _run_orca(["orchestration", "worker-list", "--limit", "100", *env_args], run=run)
-        if not isinstance(result, dict) or not isinstance(result.get("workers"), list):
-            warnings.append(f"could not read live workers from {label}")
+def orca_list_pages(args, run=subprocess.run):
+    """Yield every page of an orca list command (matching fleet-watch.py list_pages)."""
+    sub = args[1] if len(args) > 1 else None
+    cursor = None
+    seen = set()
+    while True:
+        cmd_args = [*args, *(["--cursor", cursor] if cursor else [])]
+        result = _run_orca(cmd_args, run=run)
+        if sub == "run-list":
+            if not isinstance(result.get("runs"), list):
+                raise CheckerError("malformed run-list page from orca")
+        elif sub == "worker-list":
+            if not isinstance(result.get("workers"), list):
+                raise CheckerError("malformed worker-list page from orca")
+        yield result
+        if "page" in result:
+            page = result["page"]
+            if not isinstance(page, dict) or not isinstance(page.get("hasMore"), bool):
+                raise CheckerError(f"malformed page metadata from orca for {sub}")
+            if page["hasMore"]:
+                cursor = page.get("nextCursor")
+                if not isinstance(cursor, str) or not cursor:
+                    raise CheckerError(f"missing nextCursor from orca for {sub}")
+            else:
+                cursor = None
+        else:
+            cursor = result.get("nextCursor")
+        if cursor is None:
             return
-        for row in result["workers"]:
-            if not isinstance(row, dict):
-                continue
-            dispatch_id = row.get("dispatchId")
-            if dispatch_id:
-                if dispatch_id in seen_dispatch:
-                    continue
-                seen_dispatch.add(dispatch_id)
-            workers.append(row)
+        if not isinstance(cursor, str) or not cursor or cursor in seen:
+            raise CheckerError(f"invalid or repeated cursor from orca for {sub}")
+        seen.add(cursor)
 
-    collect("local", [])
-    envs_result = _run_orca(["environment", "list"], run=run)
-    if isinstance(envs_result, dict):
-        for env in envs_result.get("environments") or []:
-            if isinstance(env, dict) and env.get("id"):
-                collect(env.get("name") or env["id"], ["--environment", env["id"]])
-    return workers, warnings
+
+def fetch_task_rows(run_id, run=subprocess.run):
+    """Map task id to its task-list --full row for a Run."""
+    result = _run_orca(["orchestration", "task-list", "--run", run_id, "--full"], run=run)
+    tasks = result.get("tasks")
+    if not isinstance(tasks, list):
+        raise CheckerError(f"malformed task-list response for run {run_id}")
+    return {
+        t["id"]: t
+        for t in tasks
+        if isinstance(t, dict) and isinstance(t.get("id"), str) and t["id"]
+    }
+
+
+def worker_task_id(worker):
+    w = _dict_or_empty(worker)
+    tid = w.get("taskId")
+    if isinstance(tid, str) and tid:
+        return tid
+    proj = _dict_or_empty(w.get("projection"))
+    ptid = proj.get("taskId")
+    return ptid if isinstance(ptid, str) else ""
+
+
+def fetch_live_workers(config=None, run=subprocess.run):
+    """Fetch and deduplicate workers across configured (or all) Runs, joined with task-list --full.
+
+    Matches fleet-watch.py fetch_workers / run_workers: uses --run, --include-remote, --full,
+    and nextCursor pagination. Raises CheckerError when any Run, task, or worker list cannot be read.
+    """
+    cfg = _dict_or_empty(config)
+    raw_runs = cfg.get("runs")
+    run_ids = []
+    if isinstance(raw_runs, list):
+        for entry in raw_runs:
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"].strip():
+                run_ids.append(entry["id"].strip())
+    if not run_ids:
+        for page in orca_list_pages(["orchestration", "run-list"], run=run):
+            for entry in page["runs"]:
+                if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"].strip():
+                    run_ids.append(entry["id"].strip())
+
+    seen_runs = unique_keep_order(run_ids)
+    by_dispatch = {}
+    anonymous = []
+    for run_id in seen_runs:
+        tasks = fetch_task_rows(run_id, run=run)
+        for page in orca_list_pages(
+            ["orchestration", "worker-list", "--run", run_id, "--include-remote", "--full"],
+            run=run,
+        ):
+            for raw_worker in page["workers"]:
+                if not isinstance(raw_worker, dict):
+                    continue
+                worker = dict(raw_worker)
+                task = tasks.get(worker_task_id(worker))
+                if task:
+                    title = task.get("title") or task.get("task_title") or task.get("display_name")
+                    if isinstance(title, str) and title:
+                        worker["_task_title"] = title
+                    if isinstance(task.get("spec"), str):
+                        worker["_task_spec"] = task["spec"]
+                dispatch_id = worker.get("dispatchId")
+                if isinstance(dispatch_id, str) and dispatch_id:
+                    if dispatch_id in by_dispatch:
+                        merged = {**by_dispatch[dispatch_id], **worker}
+                        for key in ("_task_title", "_task_spec"):
+                            if key not in worker and key in by_dispatch[dispatch_id]:
+                                merged[key] = by_dispatch[dispatch_id][key]
+                        by_dispatch[dispatch_id] = merged
+                    else:
+                        by_dispatch[dispatch_id] = worker
+                else:
+                    anonymous.append(worker)
+    return list(by_dispatch.values()) + anonymous
 
 
 def issue_label_names(issue):
@@ -369,8 +492,8 @@ def worker_row_is_live(worker):
     if not isinstance(worker, dict):
         return False
     if "dispatchStatus" in worker or "projection" in worker:
-        proj = worker.get("projection") or {}
-        liv = proj.get("liveness") or {}
+        proj = _dict_or_empty(worker.get("projection"))
+        liv = proj.get("liveness")
         verdict = liv.get("verdict") if isinstance(liv, dict) else liv
         term_live = worker.get("terminalState") in ("active", "retained") or (
             worker.get("workerState") in ("ready", "starting", "running", "active")
@@ -389,17 +512,57 @@ def worker_row_is_live(worker):
     return outcome in (None, "in_progress") and liveness != "exited"
 
 
+def worker_worktree_selector(worker):
+    w = _dict_or_empty(worker)
+    ws = w.get("workspace")
+    if isinstance(ws, str) and ws:
+        return ws
+    resource = _dict_or_empty(w.get("resource"))
+    proj_ws = _dict_or_empty(_dict_or_empty(w.get("projection")).get("workspace"))
+    wid = resource.get("worktreeId") or w.get("worktreeId") or proj_ws.get("id")
+    return wid if isinstance(wid, str) else ""
+
+
+def worker_checkout_path(worker):
+    raw = worker_worktree_selector(worker)
+    if not raw:
+        proj_ws = _dict_or_empty(_dict_or_empty(worker.get("projection")).get("workspace"))
+        path = proj_ws.get("path")
+        raw = path if isinstance(path, str) else ""
+    if not raw:
+        for key in ("checkout", "cwd", "_host_workspace"):
+            val = worker.get(key)
+            if isinstance(val, str) and val:
+                raw = val
+                break
+    return raw.split("::", 1)[-1].rstrip("/") if raw else ""
+
+
+def worker_branch_name(worker):
+    w = _dict_or_empty(worker)
+    proj = _dict_or_empty(w.get("projection"))
+    for container in (w, proj):
+        for key in ("headRefName", "branch", "headBranch"):
+            val = container.get(key)
+            if isinstance(val, str) and val:
+                return val
+    return ""
+
+
 def worker_repo_name(worker, roots=None):
     explicit = worker.get("repo")
     if isinstance(explicit, str) and "/" in explicit:
         return explicit.strip()
     if not roots:
         return None
-    for key in ("workspace", "checkout", "cwd", "_host_workspace"):
-        raw = str(worker.get(key) or "")
-        if not raw:
+    candidates = [worker_checkout_path(worker)]
+    for key in ("checkout", "cwd", "_host_workspace"):
+        raw = worker.get(key)
+        if isinstance(raw, str) and raw:
+            candidates.append(raw.split("::", 1)[-1].rstrip("/"))
+    for path in candidates:
+        if not path:
             continue
-        path = raw.split("::", 1)[-1].rstrip("/")
         for repo, root in roots.items():
             norm_root = os.path.expanduser(str(root)).rstrip("/")
             if norm_root and (path == norm_root or path.startswith(norm_root + "/")):
@@ -408,16 +571,22 @@ def worker_repo_name(worker, roots=None):
 
 
 def worker_names_issue(worker, number):
-    for title_key in ("_task_title", "taskTitle", "title"):
-        title = str(worker.get(title_key) or "")
-        if title.startswith(f"#{number}|"):
-            return True
-    spec = str(worker.get("_task_spec") or worker.get("taskSpec") or "")
+    title = str(worker.get("_task_title") or "")
+    if title.startswith(f"#{number}|"):
+        return True
+    spec = str(worker.get("_task_spec") or "")
     refs = " ".join(SPEC_REFS_LINE_RE.findall(spec))
     if re.search(rf"#{number}(?![0-9])", refs):
         return True
-    for name_key in ("branch", "headRefName", "workspace", "checkout", "cwd", "_host_workspace"):
-        val = str(worker.get(name_key) or "").split("::", 1)[-1].rstrip("/")
+    candidates = [
+        worker_branch_name(worker),
+        worker_checkout_path(worker),
+        worker.get("_host_workspace"),
+    ]
+    for raw in candidates:
+        if not isinstance(raw, str) or not raw:
+            continue
+        val = raw.split("::", 1)[-1].rstrip("/")
         match = WORKER_BRANCH_ISSUE_RE.search(val)
         if match and int(match.group(1)) == number:
             return True
@@ -661,7 +830,7 @@ def main(argv=None, run=subprocess.run, env=None):
         cfg_path = discover_config_path(opts["cfg"], opts["cfg_set"], env=env)
         cfg = load_config(cfg_path)
         repos, roots = resolve_repos_and_roots(cfg, opts["repos"], run=run)
-        live_workers, warnings = fetch_live_workers(run=run)
+        live_workers = fetch_live_workers(config=cfg, run=run)
         state_cache = {}
         results = []
         for repo in repos:
@@ -682,16 +851,18 @@ def main(argv=None, run=subprocess.run, env=None):
         print(f"check-backlog-floor: {exc}", file=sys.stderr)
         print(USAGE, file=sys.stderr)
         return 2
+    except Exception as exc:
+        print(f"check-backlog-floor: unexpected error: {exc}", file=sys.stderr)
+        return 2
 
     gaps = total_gaps(results)
     if opts["json"]:
         print(json.dumps({
             "repos": results,
-            "warnings": warnings,
             "total_gaps": gaps,
         }, ensure_ascii=False, indent=2))
     else:
-        print(format_text_report(results, warnings=warnings))
+        print(format_text_report(results))
     return 1 if gaps > 0 else 0
 
 
