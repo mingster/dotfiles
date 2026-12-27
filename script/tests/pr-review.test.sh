@@ -1686,7 +1686,170 @@ fi
 
 }
 
-parts="gate strong backend fallback rounds carry agents"
+part_remote() {
+short_prompt
+# #3118: remote macOS SSH agy auth failure, non-verdict failover, and local fallback without poisoning model pairs.
+cat > "$tmp/remote-gate" <<'F'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE/gate-log"
+host=""
+has_avoid_family=0
+prev=""
+for arg in "$@"; do
+  [ "$prev" != --host ] || host=$arg
+  [ "$arg" != --avoid-family ] || has_avoid_family=1
+  prev=$arg
+done
+none() { echo '{"selected": null}'; exit 3; }
+if [ -n "$host" ]; then
+  case "$host" in
+    hosta)
+      jq -nc '{selected: {provider: "antigravity", model: "claude-opus-5-5-high", verdict: "allowed", headroom: 90.0, cli_args: ["--model", "claude-opus-5-5-high"]}}'
+      exit 0
+      ;;
+    hostb)
+      jq -nc '{selected: {provider: "antigravity", model: "claude-opus-5-5-high", verdict: "allowed", headroom: 80.0, cli_args: ["--model", "claude-opus-5-5-high"]}}'
+      exit 0
+      ;;
+    hostc)
+      jq -nc '{selected: {provider: "antigravity", model: "claude-opus-5-5-high", verdict: "allowed", headroom: 70.0, cli_args: ["--model", "claude-opus-5-5-high"]}}'
+      exit 0
+      ;;
+    *) none ;;
+  esac
+fi
+if [ "${FAKE_REMOTE_LOCAL_MODE:-none}" = "same_family_flag" ]; then
+  jq -nc '{selected: {provider: "claude", model: "opus", same_family_fallback: true, verdict: "allowed", headroom: 50.0, cli_args: ["--model", "opus"]}}'
+  exit 0
+elif [ "${FAKE_REMOTE_LOCAL_MODE:-none}" = "second_pick" ] && [ "$has_avoid_family" -eq 0 ]; then
+  jq -nc '{selected: {provider: "claude", model: "opus", verdict: "allowed", headroom: 50.0, cli_args: ["--model", "opus"]}}'
+  exit 0
+fi
+none
+F
+cat > "$tmp/remote-ssh" <<'F'
+#!/usr/bin/env bash
+# Drain tar stdin so tar never gets SIGPIPE.
+cat >/dev/null
+host=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) shift 2 ;;
+    *) host=$1; break ;;
+  esac
+done
+echo "$host" >> "$FAKE/ssh-hosts"
+mode_var="FAKE_SSH_${host}"
+mode=${!mode_var:-pass}
+case "$mode" in
+  auth_err)
+    echo "Error: authentication required. Run 'agy' to log in, then retry." >&2
+    exit 1
+    ;;
+  auth_zero)
+    echo "Authentication failed: SecKeychainCopySettings: User interaction is not allowed"
+    exit 0
+    ;;
+  non_verdict)
+    echo "unexpected remote cli output without any verdict line"
+    exit 0
+    ;;
+  pass_quoting_auth)
+    printf 'Review: PASS\nThe handler checks authentication required properly.\n'
+    exit 0
+    ;;
+  pass)
+    printf 'Review: PASS\nLooks good from %s.\n' "$host"
+    exit 0
+    ;;
+  *)
+    echo "ssh: connect to host $host port 22: Operation timed out" >&2
+    exit 255
+    ;;
+esac
+F
+chmod +x "$tmp/remote-gate" "$tmp/remote-ssh"
+
+run_remote() {
+  local rc=0
+  rm -f "$tmp/posted" "$tmp/calls" "$tmp/claude-args" "$tmp/claude-models" "$tmp/gate-log" "$tmp/ssh-hosts" "$tmp/run-err"
+  FAKE="$tmp" FAKE_HEAD="$sha" PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o \
+    REVIEW_USAGE_GATE="$tmp/remote-gate" \
+    PR_REVIEW_SSH="$tmp/remote-ssh" \
+    AGY_UNAVAILABLE_STATE="$tmp/agy-unavailable.json" \
+    FLEET_WATCH_CONFIG="$tmp/no-fleet-watch.json" \
+    AUTHOR_FAMILY="${AUTHOR_FAMILY:-claude}" \
+    bash "$root/script/pr-review.sh" 7 "$sha" >/dev/null 2>"$tmp/run-err" || rc=$?
+  cat "$tmp/run-err" >&2
+  return "$rc"
+}
+
+issue_comments_set
+echo web/src/a.ts > "$tmp/files"
+printf 'Review: PASS\nLocal fallback ok.\n' > "$tmp/answer"
+
+# (a1) Remote host returns Error: authentication required (exit 1) -> added to review_failed_hosts without poisoning model pair, falls back to next remote host.
+PR_REVIEW_REMOTE_HOSTS="hosta hostc" FAKE_SSH_hosta=auth_err FAKE_SSH_hostc=pass FAKE_REMOTE_LOCAL_MODE=none run_remote \
+  || fail "remote auth failure must fall back to next eligible remote host"
+grep -qE "^Review: PASS head=$sha model=claude-opus-5-5-high( patch=[^ ]+)?\$" "$tmp/posted" \
+  || fail "next remote host posts PASS with same model pair"
+[ "$(paste -sd, - < "$tmp/ssh-hosts")" = "hosta,hostc" ] \
+  || fail "hosta tried once then hostc tried once (got $(paste -sd, - < "$tmp/ssh-hosts"))"
+! grep -q -- '--failed antigravity:claude-opus-5-5-high' "$tmp/gate-log" \
+  || fail "remote host failure must not poison antigravity:claude-opus-5-5-high in gate picks"
+err_has "failed authentication over SSH" \
+  || fail "remote auth failure reports SSH authentication diagnostic"
+
+# (a2) Remote host returns Error: authentication required (exit 1) -> falls back cleanly to local same_family_fallback (fallback_pick).
+PR_REVIEW_REMOTE_HOSTS="hosta" FAKE_SSH_hosta=auth_err FAKE_REMOTE_LOCAL_MODE=same_family_flag run_remote \
+  || fail "remote auth failure must fall back to local fallback_pick without unbound variable crash"
+grep -qE "^Review: PASS head=$sha model=opus( patch=[^ ]+)?\$" "$tmp/posted" \
+  || fail "local fallback_pick posts PASS"
+[ "$(paste -sd, - < "$tmp/ssh-hosts")" = "hosta" ] \
+  || fail "hosta tried once before local fallback (got $(paste -sd, - < "$tmp/ssh-hosts"))"
+[ "$(cat "$tmp/claude-models")" = "opus" ] \
+  || fail "local claude opus ran as fallback_pick (got $(cat "$tmp/claude-models" 2>/dev/null || true))"
+
+# (a3) Remote host prints authentication failed and exits 0 -> detected as auth failure, not retried on same host, falls back to local same-family pick.
+PR_REVIEW_REMOTE_HOSTS="hosta" FAKE_SSH_hosta=auth_zero FAKE_REMOTE_LOCAL_MODE=second_pick run_remote \
+  || fail "remote auth error with exit 0 must fall back to local same-family pick"
+grep -qE "^Review: PASS head=$sha model=opus( patch=[^ ]+)?\$" "$tmp/posted" \
+  || fail "local same-family pick posts PASS after remote exit-0 auth failure"
+[ "$(paste -sd, - < "$tmp/ssh-hosts")" = "hosta" ] \
+  || fail "exit-0 auth error on hosta must not retry hosta (got $(paste -sd, - < "$tmp/ssh-hosts"))"
+err_has "failed authentication over SSH" \
+  || fail "exit-0 auth error reports SSH authentication diagnostic"
+
+# (a4) Remote host exits 0 with non-verdict -> host added to review_failed_hosts and falls back to next remote host.
+PR_REVIEW_REMOTE_HOSTS="hosta hostc" FAKE_SSH_hosta=non_verdict FAKE_SSH_hostc=pass FAKE_REMOTE_LOCAL_MODE=none run_remote \
+  || fail "remote non-verdict must fail over to next remote host"
+grep -qE "^Review: PASS head=$sha model=claude-opus-5-5-high( patch=[^ ]+)?\$" "$tmp/posted" \
+  || fail "next remote host posts PASS after remote non-verdict"
+[ "$(paste -sd, - < "$tmp/ssh-hosts")" = "hosta,hostc" ] \
+  || fail "non-verdict on hosta fails over to hostc without retrying hosta (got $(paste -sd, - < "$tmp/ssh-hosts"))"
+err_has "returned no verdict" \
+  || fail "remote non-verdict reports diagnostic"
+
+# (a5) Remote host returns valid Review: PASS whose body mentions authentication required -> not treated as auth failure.
+PR_REVIEW_REMOTE_HOSTS="hostc" FAKE_SSH_hostc=pass_quoting_auth FAKE_REMOTE_LOCAL_MODE=none run_remote \
+  || fail "valid PASS quoting authentication required must succeed"
+grep -qE "^Review: PASS head=$sha model=claude-opus-5-5-high( patch=[^ ]+)?\$" "$tmp/posted" \
+  || fail "valid PASS quoting authentication required posts PASS"
+! err_has "failed authentication over SSH" \
+  || fail "valid PASS quoting authentication required must not emit auth failure"
+
+# (b) Negative path: all remote hosts fail auth and no local fallback exists -> clean non-zero exit naming failed hosts, no infinite loop.
+rc=0
+PR_REVIEW_REMOTE_HOSTS="hosta hostb" FAKE_SSH_hosta=auth_err FAKE_SSH_hostb=auth_err FAKE_REMOTE_LOCAL_MODE=none run_remote || rc=$?
+[ "$rc" -ne 0 ] || fail "all remote hosts failing auth with no local fallback must exit non-zero"
+[ ! -e "$tmp/posted" ] || fail "all remote hosts failing auth posts nothing"
+[ "$(paste -sd, - < "$tmp/ssh-hosts")" = "hosta,hostb" ] \
+  || fail "each failed remote host tried once without looping (got $(paste -sd, - < "$tmp/ssh-hosts"))"
+err_has "no other reviewer to fall back to" || fail "exhausted remote fallback reports no other reviewer"
+err_has "hosta" && err_has "hostb" || fail "exhausted remote fallback names all failed remote hosts"
+}
+
+parts="gate strong backend fallback rounds carry agents remote"
 base=$tmp
 pids=()
 for part in $parts; do

@@ -1,0 +1,1 @@
+Detect remote SSH authentication failures and non-verdict responses in `script/pr-review.sh`, record failed remote hosts in `review_failed_hosts` without poisoning model pairs or crashing on empty `review_failed` under macOS Bash 3.2, and name failed hosts when no fallback reviewer remains (#3118).

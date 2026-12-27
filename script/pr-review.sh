@@ -478,7 +478,7 @@ review_run_invoke() {
       echo "pr-review: invalid remote host name: $REVIEW_RUN_HOST" >&2
       return 1
     fi
-    local q_agent q_args="" a prompt_f remote_cmd out errf status=0
+    local q_agent q_args="" a prompt_f remote_cmd out errf combined status=0
     q_agent=$(printf '%q' "$REVIEW_RUN_AGENT")
     for a in "${args[@]}"; do q_args+=" $(printf '%q' "$a")"; done
     prompt_f="$REVIEW_RUN_WORKDIR/.pr-review-prompt.txt"
@@ -489,9 +489,15 @@ review_run_invoke() {
     rm -f "$prompt_f"
     printf '%s\n' "$out"
     cat "$errf" >&2
+    combined="$out"$'\n'"$(<"$errf")"
     rm -f "$errf"
-    if [ "$status" -eq 75 ]; then
+    if [ "$status" -eq 75 ] || [ "$status" -eq 76 ] || [ "$status" -eq 77 ]; then
       status=1
+    fi
+    if ! tr -d '\r' <<<"$out" | grep -qE '^[[:space:]]*(>|#+)?[[:space:]]*[*_`]*Review:[*_`]*[[:space:]]*[*_`]*(PASS|FAIL)[*_`]*[[:space:]]*$' \
+      && grep -qiE 'authentication (required|failed|error)|not signed in|please sign in|user interaction is not allowed|seckeychain' <<<"$combined"; then
+      echo "pr-review: remote $REVIEW_RUN_AGENT on $REVIEW_RUN_HOST failed authentication over SSH (keychain or login unavailable)" >&2
+      return 76
     fi
     return "$status"
   fi
@@ -1411,11 +1417,16 @@ budget_allows_attempt() {
   return 1
 }
 
-# #2534: a reviewer call that fails (a refusal, an exhausted pool the gate blocked, exit 75) or hits the wall timeout
-# (124) adds its pair to --failed, and the gate picks the next candidate. No candidate left, or the gate naming a pair
-# that already failed, ends the review non-zero.
+# Reviewers wrap the verdict line in markdown ("**Review: PASS**", "## Review: FAIL"): strip it from that line only.
+plain_verdict() { # stdin: a review answer; stdout: the same answer with the verdict line bare
+  sed -E 's/^[[:space:]]*(>|#+)?[[:space:]]*[*_`]*Review:[*_`]*[[:space:]]*[*_`]*(PASS|FAIL)[*_`]*[[:space:]]*$/Review: \2/'
+}
+
+# #2534 / #3118: a local reviewer failure adds its pair to --failed; a remote host failure (auth error, SSH failure,
+# timeout, or non-verdict) adds only the host to review_failed_hosts so the model pair stays eligible on other hosts
+# and local fallback. No candidate left, or a repeated failed pair/host, ends the review non-zero.
 cold_review() {
-  local rc left
+  local rc left prev_host fh rhost_lc
   while :; do
     budget_allows_attempt || return 1
     left=$((REVIEW_BUDGET_SEC - ($(now_s) - review_started)))
@@ -1426,9 +1437,15 @@ cold_review() {
     phase_started=$(now_s)
     answer=$(run_cold_review) || rc=$?
     invoke_s=$((invoke_s + $(now_s) - phase_started))
+    if [ "$rc" -eq 0 ] && [ -n "${review_host:-}" ]; then
+      if ! tr -d '\r' <<<"$answer" | plain_verdict | grep -qE '^Review: (PASS|FAIL)$'; then
+        rc=77
+      fi
+    fi
     [ "$rc" -ne 0 ] || return 0
-    if [ -n "${review_host:-}" ]; then
-      review_failed_hosts+=("$review_host")
+    prev_host=${review_host:-}
+    if [ -n "$prev_host" ]; then
+      review_failed_hosts+=("$prev_host")
     else
       review_failed+=(--failed "$review_agent:$review_model")
     fi
@@ -1436,29 +1453,39 @@ cold_review() {
     if [ "$rc" -eq 124 ]; then
       timeouts=$((timeouts + 1))
       timing_result=timeout
-      echo "reviewer $review_agent $review_model${review_host:+ on $review_host} timed out; falling back to the next reviewer" >&2
+      echo "reviewer $review_agent $review_model${prev_host:+ on $prev_host} timed out; falling back to the next reviewer" >&2
     elif [ "$rc" -eq 75 ]; then
-      echo "reviewer pool exhausted ($review_agent $review_model${review_host:+ on $review_host}); re-picking once without it" >&2
+      echo "reviewer pool exhausted ($review_agent $review_model${prev_host:+ on $prev_host}); re-picking once without it" >&2
+    elif [ "$rc" -eq 76 ]; then
+      echo "reviewer $review_agent $review_model${prev_host:+ on $prev_host} failed authentication over SSH; falling back to the next reviewer" >&2
+    elif [ "$rc" -eq 77 ]; then
+      echo "reviewer $review_agent $review_model${prev_host:+ on $prev_host} returned no verdict; falling back to the next reviewer" >&2
     else
-      echo "reviewer $review_agent $review_model${review_host:+ on $review_host} failed (exit $rc); falling back to the next reviewer" >&2
+      echo "reviewer $review_agent $review_model${prev_host:+ on $prev_host} failed (exit $rc); falling back to the next reviewer" >&2
     fi
-    local prev_host=${review_host:-}
     budget_allows_attempt || return 1
     phase_started=$(now_s)
     rc=0
     pick_soft=1 pick_reviewer || rc=$?
     pick_s=$((pick_s + $(now_s) - phase_started))
     [ "$rc" -eq 0 ] || {
-      echo "no other reviewer to fall back to; no cold review" >&2
+      if [ "${#review_failed_hosts[@]}" -gt 0 ]; then
+        echo "no other reviewer to fall back to (failed remote hosts: ${review_failed_hosts[*]}); no cold review" >&2
+      else
+        echo "no other reviewer to fall back to; no cold review" >&2
+      fi
       return 1
     }
     if [ -n "${review_host:-}" ]; then
-      if [ "$review_host" = "$prev_host" ]; then
-        echo "the gate named remote host $review_host again; no cold review" >&2
-        return 1
-      fi
+      rhost_lc=$(tr '[:upper:]' '[:lower:]' <<<"$review_host")
+      for fh in ${review_failed_hosts[@]+"${review_failed_hosts[@]}"}; do
+        if [ "$(tr '[:upper:]' '[:lower:]' <<<"$fh")" = "$rhost_lc" ]; then
+          echo "the gate named failed remote host $review_host again; no cold review" >&2
+          return 1
+        fi
+      done
     else
-      case " ${review_failed[*]} " in
+      case " ${review_failed[*]-} " in
         *" --failed $review_agent:$review_model "*)
           echo "the gate named $review_agent $review_model again; no cold review" >&2
           return 1
@@ -1466,11 +1493,6 @@ cold_review() {
       esac
     fi
   done
-}
-
-# Reviewers wrap the verdict line in markdown ("**Review: PASS**", "## Review: FAIL"): strip it from that line only.
-plain_verdict() { # stdin: a review answer; stdout: the same answer with the verdict line bare
-  sed -E 's/^[[:space:]]*(>|#+)?[[:space:]]*[*_`]*Review:[*_`]*[[:space:]]*[*_`]*(PASS|FAIL)[*_`]*[[:space:]]*$/Review: \2/'
 }
 
 # #2559: markdown a reviewer may put before a 'Still broken:' or 'Class:' line (bullet, quote, heading, bold).
