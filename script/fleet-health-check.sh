@@ -623,6 +623,7 @@ try:
     orca = data.get("orca") if isinstance(data.get("orca"), dict) else {}
     print(f"telemetry_status {status}")
     print(f"telemetry_age {age}")
+    print(f"telemetry_epoch {int(ts)}")
     print(f"telemetry_claude {tri(claude.get('logged_in'))}")
     used = claude.get("weekly_used_pct")
     if not isinstance(used, bool) and isinstance(used, (int, float)) and math.isfinite(float(used)):
@@ -1171,6 +1172,94 @@ def read_agy_unavailable(host):
     if rc == 1:
         return False
     return None
+
+
+def publish_agy_quota(host, got):
+    """Publish fresh per-host agy pool headroom from host-telemetry into usage-gate cache."""
+    if got.get("telemetry_status") != ["ok"]:
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", host) or host in (".", ".."):
+        return False
+    ts_raw = (got.get("telemetry_epoch") or [""])[0]
+    try:
+        ts = int(float(ts_raw))
+    except (TypeError, ValueError):
+        return False
+    t_agy = (got.get("telemetry_agy") or ["unknown"])[0]
+    signed_in = True if t_agy == "in" else False if t_agy == "out" else None
+    pools = {}
+    for raw in got.get("agy_pool", []):
+        pieces = raw.split("|", 3)
+        if len(pieces) != 4:
+            continue
+        pname, win, pct_str, reset = pieces
+        try:
+            pct = float(pct_str)
+        except ValueError:
+            continue
+        if not (0.0 <= pct <= 100.0):
+            continue
+        pct_val = int(pct) if pct.is_integer() else round(pct, 2)
+        entry = pools.setdefault(pname, {})
+        if win == "wk":
+            entry["weekly_remaining_pct"] = pct_val
+            if reset:
+                entry["weekly_resets_at"] = reset
+        elif win == "5h":
+            entry["five_hour_remaining_pct"] = pct_val
+            if reset:
+                entry["five_hour_resets_at"] = reset
+    state = ENV.get("USAGE_GATE_STATE") or os.path.expanduser("~/.claude/state/usage-gate")
+    dest_dir = os.path.join(state, "hosts", host.lower())
+    dest = os.path.join(dest_dir, "antigravity-quota.json")
+    iso = datetime.fromtimestamp(ts).astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+    if len(iso) >= 5 and iso[-5] in ("+", "-") and ":" not in iso[-5:]:
+        iso = f"{iso[:-2]}:{iso[-2:]}"
+    payload = {
+        "schema": 1,
+        "host": host,
+        "generated_at": iso,
+        "generated_at_epoch": ts,
+        "agy": {"signed_in": signed_in, "pools": pools},
+    }
+    try:
+        os.makedirs(dest_dir, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=dest_dir, prefix=".antigravity-quota.")
+        fd_owned = False
+        try:
+            os.chmod(tmp, 0o600)
+            f = os.fdopen(fd, "w", encoding="utf-8")
+            fd_owned = True
+            with f:
+                json.dump(payload, f, indent=2)
+                f.write("\n")
+            os.replace(tmp, dest)
+        except OSError:
+            if not fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return True
+    except OSError as exc:
+        print(f"fleet-health-check: cannot write {dest}: {exc.strerror}", file=sys.stderr)
+        return False
+
+
+def sync_agy_unavailable(host, t_status, t_agy):
+    """Auto-sync agy-unavailable.json from fresh host-telemetry signed_in status."""
+    if t_status != "ok" or t_agy not in ("in", "out"):
+        return
+    cmd = ENV.get("FLEET_HEALTH_AGY_SIGNIN") or os.path.join(HERE, "agy-signin.py")
+    action = "mark" if t_agy == "out" else "clear"
+    _, rc = run_helper(cmd, [action, host], 15)
+    if rc not in (0, 1):
+        print(f"fleet-health-check: agy-signin {action} {host} failed (exit {rc})", file=sys.stderr)
 
 
 def number(got, key):
@@ -1864,6 +1953,8 @@ def check_all(host):
     if problem:
         rows.append(("ssh", "P0", f"unreachable: {problem}"))
     elif TIER == "fast":
+        publish_agy_quota(host, got)
+        AGY_SYNC[host] = ((got.get("telemetry_status") or ["missing"])[0], (got.get("telemetry_agy") or ["unknown"])[0])
         rows.append(("ssh", "ok", "reachable"))
         rows += [r for r in check_resources(got, facts) if r[0] == "disk"]
         rows.append(("orca_liveness", *check_orca_liveness(got)))
@@ -1879,6 +1970,7 @@ def check_all(host):
         rows += check_host(got)
         rows.append(("worktrees", *check_worktrees(got, facts)))
     else:
+        publish_agy_quota(host, got)
         rows.append(("ssh", "ok", "reachable"))
         rows += check_resources(got, facts)
         rows.append(("wrap_up", *check_wrap_up(got, facts)))
@@ -2482,10 +2574,15 @@ def seconds(name, default):
 TIMEOUT = seconds("FLEET_HEALTH_TIMEOUT", 90)
 HEAL_TIMEOUT = max(int(seconds("FLEET_HEALTH_HEAL_TIMEOUT", 280)), 1)
 RECOVERABLE = {}  # host: what recoverable() found in its last check
+AGY_SYNC = {}  # host: (telemetry_status, telemetry_agy) from Tier 1 fast checks
 REPORT_BASE = "fleet-health-daily" if TIER == "deep" else f"fleet-health-{TIER}"
 
 with ThreadPoolExecutor(max_workers=len(HOSTS)) as pool:
     hosts = list(pool.map(check_all, HOSTS))
+    if TIER == "fast":
+        for host in HOSTS:
+            if host in AGY_SYNC:
+                sync_agy_unavailable(host, *AGY_SYNC[host])
     pre_recoverable = {k: dict(v) for k, v in RECOVERABLE.items()}
     heals = []
     claimed_all = set()
