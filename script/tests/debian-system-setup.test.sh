@@ -225,6 +225,22 @@ EOF
 
 chmod +x "$STUB_BIN/"*
 
+# Build an isolated view of /usr/bin:/bin without gh or bun so tests are
+# deterministic on hosts where /usr/bin/gh is preinstalled (such as CI runners).
+SYS_BIN="$TMP/sysbin"
+mkdir -p "$SYS_BIN"
+for dir in /usr/bin /bin; do
+  [ -d "$dir" ] || continue
+  for entry in "$dir"/*; do
+    [ -e "$entry" ] || continue
+    name="$(basename "$entry")"
+    case "$name" in
+      gh|bun) continue ;;
+    esac
+    [ -e "$SYS_BIN/$name" ] || ln -sfn "$entry" "$SYS_BIN/$name"
+  done
+done
+
 run_setup() {
   : > "$LOG"
   if [ "${KEEP_CONF:-0}" -ne 1 ]; then
@@ -239,15 +255,25 @@ run_setup() {
   fi
   find "$BACKUP_TMP" -mindepth 1 -delete
   printf '/bin/bash\n' > "$FAKE_SHELLS"
-  local use_path="$STUB_BIN:/usr/bin:/bin"
+  local stub_dir="$STUB_BIN"
   if [ "${TEST_OMIT_BUN:-0}" -eq 1 ]; then
     mkdir -p "$TMP/nobun"
     for f in "$STUB_BIN"/*; do
       [ "$(basename "$f")" = "bun" ] && continue
       ln -sfn "$f" "$TMP/nobun/$(basename "$f")"
     done
-    use_path="$TMP/nobun:/usr/bin:/bin"
+    stub_dir="$TMP/nobun"
   fi
+  if [ "${TEST_HAS_GH:-0}" -eq 1 ]; then
+    mkdir -p "$TMP/withgh"
+    for f in "$stub_dir"/*; do
+      ln -sfn "$f" "$TMP/withgh/$(basename "$f")"
+    done
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/withgh/gh"
+    chmod +x "$TMP/withgh/gh"
+    stub_dir="$TMP/withgh"
+  fi
+  local use_path="$stub_dir:$SYS_BIN"
   HOME="$FAKE_HOME" \
   SHELL="/bin/bash" \
   TMPDIR="$BACKUP_TMP" \
@@ -408,7 +434,17 @@ assert_contains "warns when passwordauthentication yes" "$(cat "$TMP/stderr.txt"
 assert_not_contains "no reload without --harden-ssh" "$log_content" "systemctl reload ssh"
 [ -L "$FAKE_HOME/.config/tmux" ] && pass "links .config/tmux" || fail "links .config/tmux" "tmux symlink missing"
 
-# 8. Stubbed run without systemd skips apt timers and ufw service enable cleanly
+# 8. Stubbed run with gh already installed skips GitHub CLI apt repo setup
+set +e
+TEST_HAS_GH=1 run_setup 2>"$TMP/stderr.txt" >"$TMP/stdout.txt"
+rc=$?
+set -e
+[ "$rc" -eq 0 ] && pass "gh-present run exits 0" || fail "gh-present run exits 0" "rc=$rc stderr=$(cat "$TMP/stderr.txt")"
+log_content=$(cat "$LOG")
+assert_not_contains "skips apt-get install gh when already present" "$log_content" "apt-get install -y gh"
+assert_contains "logs gh already installed" "$(cat "$TMP/stdout.txt")" "gh already installed, skipping."
+
+# 9. Stubbed run without systemd skips apt timers and ufw service enable cleanly
 set +e
 TEST_NO_SYSTEMD=1 run_setup 2>"$TMP/stderr.txt" >"$TMP/stdout.txt"
 rc=$?
