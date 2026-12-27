@@ -1768,5 +1768,66 @@ done
 g2434 '- docs/a.md' 'Handles locales/{tw,en,jp}/translation.json.' 'Refs: see src/{a,b}.ts\n'
 b3058 'a brace list outside Allowed files' ''
 
+# 3133. Ad-hoc scratch paths directly under $HOME outside ~/.cache/agent-team/ and ~/.claude/state/screenshots/ fail.
+s3133() { # <acceptance text> [extra section]
+  printf 'Refs #3133\n\n## Acceptance\n- [ ] %b\n\n%b## Out of scope\nNothing.\n\n## Allowed files\n- docs/a.md\n\nGrill approved: fixture\n\n## Verify\n`bash script/checks-local.sh`\n' \
+    "$1" "${2:-}" >"$tmp/s3133.md"
+}
+for bad_path in '~/.r4-profile' '~/orca/briefs/task.md' '~/orca/briefs' '~/qa-run/out' '~/muggle-walk/notes' \
+  '~/.local/state/qa-123' '~/.claude/state/4093-notes' '~/.claude/state/qa-run' '~/.cursor/chrome-debug' \
+  '~/.foo-profile' '~/tmp/report.txt' '$HOME/.r4-chrome' '${HOME}/orca/briefs/b.md' '/Users/alice/qa-session'; do
+  s3133 "Write artifacts to $bad_path."
+  for mode in '' --issue-body; do
+    set +e
+    out=$(bash "$lint" $mode "$tmp/s3133.md" 2>&1); ec=$?
+    set -e
+    if [ "$ec" -eq 1 ] && [[ "$out" == "brief-lint: ad-hoc scratch path ($bad_path) outside ~/.cache/agent-team/"* ]]; then ok
+    else bad "3133: $bad_path ($mode) should fail (ec=$ec, out=$out)"; fi
+  done
+done
+# Fenced commands and =/> prefixes are still caught.
+for snippet in '```bash\nchrome --user-data-dir=~/.r4-chrome\n```' '```bash\ncat >~/orca/briefs/x.md\n```'; do
+  s3133 'Run the browser.' "$snippet\n"
+  set +e
+  out=$(bash "$lint" "$tmp/s3133.md" 2>&1); ec=$?
+  set -e
+  if [ "$ec" -eq 1 ] && [[ "$out" == "brief-lint: ad-hoc scratch path ("* ]]; then ok
+  else bad "3133: fenced snippet '$snippet' should fail (ec=$ec, out=$out)"; fi
+done
+# Canonical central scratch root, documented screenshot root, and normal home paths pass.
+for good_path in '~/.cache/agent-team/briefs/task.md' '~/.cache/agent-team/profiles/r4-chrome' \
+  '~/.cache/agent-team/screenshots/pr.png' '~/.cache/agent-team/qa/run-1' '~/.cache/agent-team/tmp/report.txt' \
+  '~/.claude/state/screenshots/repo/123/phone.png' '~/.claude/state/fleet-watch-elon.json' \
+  '~/.claude/state/elon-owner-asks.md' '~/dotfiles/script/checks-local.sh' '~/projects/app' \
+  '~/orca/workspaces/dotfiles/b3133'; do
+  s3133 "Write artifacts to $good_path."
+  set +e
+  out=$(bash "$lint" "$tmp/s3133.md" 2>&1); ec=$?
+  set -e
+  if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok
+  else bad "3133: $good_path should pass (ec=$ec, out=$out)"; fi
+done
+# Ad-hoc paths mentioned only in Problem (Context) or Out of scope do not fail.
+printf 'Refs #3133\n\n## Problem\nOld notes used ~/.r4-profile and ~/orca/briefs.\n\n## Acceptance\n- [ ] Use ~/.cache/agent-team/tmp/out.txt.\n\n## Out of scope\nMigrating ~/.cursor/chrome-old.\n\n## Allowed files\n- docs/a.md\n\nGrill approved: fixture\n\n## Verify\n`bash script/checks-local.sh`\n' >"$tmp/s3133-ctx.md"
+set +e
+out=$(bash "$lint" "$tmp/s3133-ctx.md" 2>&1); ec=$?
+set -e
+if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "3133: context and out-of-scope paths pass (ec=$ec, out=$out)"; fi
+# Inline Out of scope / Non-goals / Leave alone lines do not fail.
+for inline_oos in '**Out of scope:** Migrating legacy ~/.r4-profile' '- **Out of scope:** Migrating ~/orca/briefs' '**Non-goals:** ~/qa-old' 'Leave alone: ~/.r4-profile'; do
+  printf 'Refs #3133\n\n## Acceptance\n- [ ] Use ~/.cache/agent-team/tmp/out.txt.\n\n%s\n\n## Allowed files\n- docs/a.md\n\nGrill approved: fixture\n\n## Verify\n`bash script/checks-local.sh`\n' "$inline_oos" >"$tmp/s3133-inline.md"
+  set +e
+  out=$(bash "$lint" "$tmp/s3133-inline.md" 2>&1); ec=$?
+  set -e
+  if [ "$ec" -eq 0 ] && [ -z "$out" ]; then ok; else bad "3133: inline '$inline_oos' should pass (ec=$ec, out=$out)"; fi
+done
+# Bolded ad-hoc paths still fail with trailing ** stripped.
+s3133 'Write briefs to **~/orca/briefs**.'
+set +e
+out=$(bash "$lint" "$tmp/s3133.md" 2>&1); ec=$?
+set -e
+if [ "$ec" -eq 1 ] && [[ "$out" == "brief-lint: ad-hoc scratch path (~/orca/briefs) outside ~/.cache/agent-team/"* ]]; then ok
+else bad "3133: bolded ad-hoc path should fail cleanly (ec=$ec, out=$out)"; fi
+
 echo "brief-lint: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

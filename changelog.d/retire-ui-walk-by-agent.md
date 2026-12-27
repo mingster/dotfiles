@@ -1,0 +1,1 @@
+Skills: remove the retired `.agents/skills/ui-walk-by-agent/SKILL.md` pointer and check retired skill names before local skill files in `script/check-skill-refs.sh`, so `/ui-walk-by-agent` stays redirected to `/ux-ui-walk` even without the deleted file or when a stale local copy remains (#3113).

@@ -66,6 +66,9 @@
 # #3058: an Allowed files entry with shell brace expansion ({a,b} or {1..3}) exits 1 on every kind of brief, because
 # check-issue-overlap.sh splits entries on commas. A brace with no list in it ({slug}) passes.
 # --issue-body --labels <a,b,c> fails when the issue is ready-for-agent and size:L (label or "Size: L" line).
+# #3133: briefs outside Out of scope, Context and Allowed files cannot direct workers to ad-hoc scratch paths directly
+# under $HOME (such as ~/.r4-*, ~/orca/briefs, ~/qa-*, ~/muggle-*, ~/.local/state/qa-*, ~/.cursor/chrome-*, or
+# ~/.claude/state/<ad-hoc>) outside ~/.cache/agent-team/ (or ~/.claude/state/screenshots/).
 # Usage: brief-lint.sh [--issue-body [--labels <csv>]] <file> [<target-repo-dir>]   (-h and --help print this line; an unreadable file exits 2)
 set -euo pipefail
 
@@ -552,6 +555,44 @@ function decision_scripts(value,    n, i, toks, t, seen, count) {
   return count
 }
 
+# #3133 Flag ad-hoc scratch paths directly under $HOME outside ~/.cache/agent-team/ and ~/.claude/state/screenshots/.
+function harvest_adhoc_scratch(line,    rest, tok, rel, rstart, rlen) {
+  if (sec == "Out of scope" || sec == "Context" || sec == "Allowed" || line ~ /^(\*\*)?Allowed files:/) return
+  if (line ~ /^\*\*(Out of scope|Non-goals|Allowed files \/ scope boundaries):\*\*/ ||
+      line ~ /^[[:space:]]*-[[:space:]]+\*\*(Out of scope|Non-goals|Allowed files \/ scope boundaries):\*\*/ ||
+      line ~ /^Leave alone:/) return
+  rest = line
+  while (match(rest, /(~|\$HOME|\$\{HOME\}|\/(Users|home)\/[^\/[:space:]`"\047),;=<>]+)\/[^[:space:]`"\047),;=<>]+/)) {
+    rstart = RSTART
+    rlen = RLENGTH
+    tok = substr(rest, rstart, rlen)
+    rest = substr(rest, rstart + rlen)
+    while (tok != "" && index(".,;:)]*", substr(tok, length(tok), 1)) > 0) tok = substr(tok, 1, length(tok) - 1)
+    rel = tok
+    if (rel ~ /^~\//) sub(/^~\//, "", rel)
+    else if (rel ~ /^\$HOME\//) sub(/^\$HOME\//, "", rel)
+    else if (rel ~ /^\$\{HOME\}\//) sub(/^\$\{HOME\}\//, "", rel)
+    else sub(/^\/(Users|home)\/[^\/]+\//, "", rel)
+    if (rel == "" || rel == ".cache/agent-team" || rel ~ /^\.cache\/agent-team\//) continue
+    if (rel == ".claude/state/screenshots" || rel ~ /^\.claude\/state\/screenshots\//) continue
+    if (rel ~ /^orca\/briefs(\/|$)/ ||
+        rel ~ /^\.r[0-9]+-/ ||
+        rel ~ /^\.?qa-/ ||
+        rel ~ /^\.?muggle-/ ||
+        rel ~ /^\.local\/state\/(qa-|muggle-|tmp-|scratch-|briefs(\/|$)|[0-9]+-)/ ||
+        rel ~ /^\.claude\/state\/(qa-|muggle-|tmp-|scratch-|briefs(\/|$)|[0-9]+-)/ ||
+        rel ~ /^\.cursor\/chrome-/ ||
+        rel ~ /^\.[A-Za-z0-9_-]*-profile(\/|$)/ ||
+        rel ~ /^(tmp|scratch|briefs|qa|muggle)(\/|$)/ ||
+        rel ~ /^\.?[A-Za-z0-9_-]*-scratch(\/|$)/) {
+      if (!(tok in adhoc_scratch)) {
+        adhoc_scratch[tok] = 1
+        adhoc_scratch_order[++n_adhoc_scratch] = tok
+      }
+    }
+  }
+}
+
 # #2277 Step 3: "files", "none" or "empty".
 function allowed_verdict(value,    n, toks, i, t, first) {
   n = split(value, toks, /[[:space:],]+/)
@@ -598,6 +639,7 @@ function harvest_searches(line,    rest, chunk, bare) {
   else if (!in_fence) scope_line($0)
   harvest_searches($0)
   harvest_installers($0)
+  harvest_adhoc_scratch($0)
   if ($0 ~ /^(\*\*)?Allowed files:(\*\*)?/) {
     rest = $0
     sub(/^(\*\*)?Allowed files:(\*\*)?/, "", rest)
@@ -760,6 +802,10 @@ END {
     if (nsearch != 1 || !saw_builder || !saw_verifier) {
       print "brief-lint: rule/guide brief must name one search command for the builder and the verifier"; rc = 1
     }
+  }
+  for (i = 1; i <= n_adhoc_scratch; i++) {
+    print "brief-lint: ad-hoc scratch path (" adhoc_scratch_order[i] ") outside ~/.cache/agent-team/ (use ~/.cache/agent-team/ subdirs briefs/, profiles/, screenshots/, qa/, tmp/ or ~/.claude/state/screenshots/)"
+    rc = 1
   }
   for (i = 1; i <= ninstallers; i++) {
     b = installer_order[i]

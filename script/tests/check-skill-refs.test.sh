@@ -43,11 +43,24 @@ for n in crew wrap-up team-grill-backlog; do
   printf '%s' "$out" | grep -q "/$n" && ok "retired /$n is reported" || bad "retired /$n not reported"
 done
 
-# #2878: the walk names folded into ux-ui-walk, and the unused smoke skill is gone.
-printf 'Run /ui-walk-mobile before the store release, then /run-smoke-tests.\n' >"$P/docs/notes.md"
-check; out=$(cat "$TMP/check.log")
-grep -q '/ui-walk-mobile is a retired skill, use /ux-ui-walk' <<<"$out" && ok "retired /ui-walk-mobile points at ux-ui-walk" || bad "retired /ui-walk-mobile not reported: $out"
-grep -q '/run-smoke-tests is a retired skill, use the Smoke passed check' <<<"$out" && ok "retired /run-smoke-tests points at the smoke check" || bad "retired /run-smoke-tests not reported: $out"
+# #2878, #3113: the walk names folded into ux-ui-walk, and the unused smoke skill is gone.
+printf 'Run /ui-walk-by-agent, /ui-walk-mobile before the store release, then /run-smoke-tests.\n' >"$P/docs/notes.md"
+if check; then bad "retired walk skills pass"; else
+  out=$(cat "$TMP/check.log")
+  grep -q '/ui-walk-by-agent is a retired skill, use /ux-ui-walk' <<<"$out" && ok "retired /ui-walk-by-agent points at ux-ui-walk" || bad "retired /ui-walk-by-agent not reported: $out"
+  grep -q '/ui-walk-mobile is a retired skill, use /ux-ui-walk' <<<"$out" && ok "retired /ui-walk-mobile points at ux-ui-walk" || bad "retired /ui-walk-mobile not reported: $out"
+  grep -q '/run-smoke-tests is a retired skill, use the Smoke passed check' <<<"$out" && ok "retired /run-smoke-tests points at the smoke check" || bad "retired /run-smoke-tests not reported: $out"
+fi
+# #3113: a stale local copy of a retired skill still fails check instead of masking the retirement redirect.
+mkdir -p "$P/.claude/skills/ui-walk-by-agent"
+printf -- '---\nname: ui-walk-by-agent\n---\n' >"$P/.claude/skills/ui-walk-by-agent/SKILL.md"
+printf 'Run /ui-walk-by-agent now.\n' >"$P/docs/notes.md"
+if check; then bad "stale local ui-walk-by-agent skill masks retirement"; else
+  grep -q '/ui-walk-by-agent is a retired skill, use /ux-ui-walk' "$TMP/check.log" \
+    && ok "retired /ui-walk-by-agent fails even with a stale local skill copy" \
+    || bad "stale local ui-walk-by-agent redirect missing: $(cat "$TMP/check.log")"
+fi
+rm -rf "$P/.claude/skills/ui-walk-by-agent"
 
 printf 'Run /nonesuch now.\n' >"$P/docs/notes.md"
 if check; then bad "an unknown /nonesuch passes"; else grep -q '/nonesuch' "$TMP/check.log" && ok "an unknown skill name is reported" || bad "unknown name not reported"; fi

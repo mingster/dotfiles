@@ -1,0 +1,1 @@
+- Fix `script/support-bot-health.sh` terminal auto-heal to expand leading `~` in `path:~/...` and bare `~/...` worktree selectors via `os.path.expanduser`, preserve non-tilde paths and selectors unchanged, and fall back to `path:{cwd}` (or fail cleanly without calling `orca`) on empty, malformed `path:`, or unexpandable tilde entries (#3114).

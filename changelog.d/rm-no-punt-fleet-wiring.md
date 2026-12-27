@@ -1,0 +1,1 @@
+* Release manager and coordinator guides now forbid escalating missing host config, SMTP, token, or env wiring to the owner without a verified `Checked stores:` proof across fleet hosts, `~/.config/`, `/opt/secrets-gate/`, `pass`, macOS Keychain item names, and sibling service configs (#3136).

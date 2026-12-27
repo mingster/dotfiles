@@ -1,0 +1,2 @@
+### Fixed / Added
+- `fleet-watch` (`babysit_pass`) auto-reruns the latest failed or skipped `Review` workflow run via `gh run rerun` when an open PR has green Checks, no `Review: PASS` at head, and either hit `no_reviewer` or exceeded its Review stage budget, gated by `usage-gate.py` reviewer eligibility, a per-PR cooldown (default 20 min), a per-pass cap (default 2), and active-run/deadline checks (#3126).

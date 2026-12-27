@@ -63,19 +63,21 @@ for f in ${files[@]+"${files[@]}"}; do
     name=${name%%[^a-z0-9-]*}
     builtin_command "$name" && continue
     { [ -e "/$name" ] || [ -e "$dir/$name" ]; } && continue
-    skill_exists "$name" && continue
+    # Check retired names before skill_exists so a stale local copy cannot hide a retired skill (#3113).
     if repl=$(retired_replacement "$name"); then
       echo "agent-team: ${f#"$dir"/}:$line: /$name is a retired skill, use $repl" >&2
-    else
-      # An unknown name could be a web route (/account, /api). Report it only where the line talks about a skill or a command to run.
-      # Only when the name is written as the command: right after run/use/invoke/type, or right before "skill" (#1546).
-      # The name must stand alone: not part of a longer path (/shop/x), URL (https://h/x) or hyphenated name (/code-review).
-      # Run, invoke and type accept the name bare or in a code span. Use accepts it bare only, since docs write routes in code spans ("Use `/unv`").
-      b='(^|[^[:alnum:]_/.:-])'
-      e='([^[:alnum:]_/.:-]|$)'
-      sed -n "${line}p" "$f" | grep -qiE "${b}(run|invoke|type)[[:space:]]+[\`\"'(]*/${name}${e}|${b}use[[:space:]]+/${name}${e}|${b}/${name}[\`\"')]*[[:space:]]+skill\\b" || continue
-      echo "agent-team: ${f#"$dir"/}:$line: /$name names no skill under the project, user or dotfiles trees" >&2
+      status=1
+      continue
     fi
+    skill_exists "$name" && continue
+    # An unknown name could be a web route (/account, /api). Report it only where the line talks about a skill or a command to run.
+    # Only when the name is written as the command: right after run/use/invoke/type, or right before "skill" (#1546).
+    # The name must stand alone: not part of a longer path (/shop/x), URL (https://h/x) or hyphenated name (/code-review).
+    # Run, invoke and type accept the name bare or in a code span. Use accepts it bare only, since docs write routes in code spans ("Use `/unv`").
+    b='(^|[^[:alnum:]_/.:-])'
+    e='([^[:alnum:]_/.:-]|$)'
+    sed -n "${line}p" "$f" | grep -qiE "${b}(run|invoke|type)[[:space:]]+[\`\"'(]*/${name}${e}|${b}use[[:space:]]+/${name}${e}|${b}/${name}[\`\"')]*[[:space:]]+skill\\b" || continue
+    echo "agent-team: ${f#"$dir"/}:$line: /$name names no skill under the project, user or dotfiles trees" >&2
     status=1
   done < <(sed 's/[[:space:]]/  /g' "$f" | grep -noE "$ref_re")
 done
