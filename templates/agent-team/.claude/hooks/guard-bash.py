@@ -4842,19 +4842,21 @@ def _part_named(part, tokens):
 _JQ_MASK_KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "time"}
 _JQ_MASK_BAIL_WORDS = {"case", "esac", "alias", "shopt", "function", "coproc", "eval"}
 _JQ_MASK_GLOBAL_FLAGS = {"-R", "--repo", "--hostname"}
+_JQ_MASK_GH_PATHS = {"gh", "/usr/bin/gh", "/usr/local/bin/gh", "/opt/homebrew/bin/gh"}
 _JQ_MASK_SEP = set(" \t\n;|&<>()")
 
 
 def _mask_gh_jq_braces(command):
-    """Replace `{` and `}` with spaces inside standalone single-quoted `gh ... --jq` filters (#3057).
+    """Replace `{` and `}` with spaces inside standalone single-quoted `gh ... --jq` / `-q` filters (#3057).
 
-    Fails closed (returns `command` unchanged) on any unquoted `#` or any shell construct this scanner
-    does not model identically to Bash (backslash, backtick, CR, `<<`, `<(`, `>(`, `${`, `$((`, `$'`,
-    `$"`, `((`, `[[`, bare `(`, unbalanced quotes or parens, or `case`/`esac`/`alias`/`shopt`/`function`/
-    `coproc`/`eval`). Command substitutions `$(...)` are tracked on a stack so `$(git rev-parse HEAD)`
-    before `--jq` and `$(gh api ... --jq '...')` work without desyncing quotes.
+    Fails closed (returns `command` unchanged) on any unquoted `#`, any bare `{` or `}` after a program
+    name, or any shell construct this scanner does not model identically to Bash (backslash, backtick, CR,
+    `<<`, `<(`, `>(`, `${`, `$((`, `$'`, `$"`, `((`, `[[`, bare `(`, unbalanced quotes or parens, or
+    `case`/`esac`/`alias`/`shopt`/`function`/`coproc`/`eval`). Command substitutions `$(...)` are tracked
+    on a stack so `$(git rev-parse HEAD)` before `--jq` and `$(gh api ... --jq '...')` work without
+    desyncing quotes. Only bare `gh` or standard system `gh` paths match, never `./gh`.
     """
-    if "--jq" not in command or "'" not in command or "{" not in command:
+    if ("--jq" not in command and "-q" not in command) or "'" not in command or "{" not in command:
         return command
 
     n = len(command)
@@ -4902,7 +4904,7 @@ def _mask_gh_jq_braces(command):
         if prog is None:
             if word in _JQ_MASK_KEYWORDS or ENV_ASSIGN.match(word):
                 return False
-            seg[0] = os.path.basename(word)
+            seg[0] = "gh" if word in _JQ_MASK_GH_PATHS else word
             return False
         if prog != "gh" or opts_done:
             return False
@@ -4925,7 +4927,7 @@ def _mask_gh_jq_braces(command):
             return False
         if word == "--":
             seg[4] = True
-        elif word == "--jq":
+        elif word in ("--jq", "-q"):
             seg[3] = True
         return False
 
@@ -5014,7 +5016,7 @@ def _mask_gh_jq_braces(command):
             i += 1
         word = command[w_start:i]
 
-        if at_start and word == "--jq=" and i < n and command[i] == "'":
+        if at_start and word in ("--jq=", "-q=") and i < n and command[i] == "'":
             end = command.find("'", i + 1)
             if end < 0:
                 return command
@@ -5027,6 +5029,8 @@ def _mask_gh_jq_braces(command):
             continue
 
         if at_start and word in ("{", "}") and (i == n or command[i] in _JQ_MASK_SEP):
+            if seg[0] is not None:
+                return command
             reset_seg()
             continue
 

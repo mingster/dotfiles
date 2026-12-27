@@ -87,6 +87,9 @@ class FalsePositivesAllowed(GuardCase):
             "gh api repos/o/r/commits/abc/status --jq '.statuses[] | {context, state}' && ls SCR",
             "gh api repos/o/r/commits/abc/status --jq '.statuses[] | {context, state}' && cat $PWD/README",
             "gh api repos/o/r/commits/abc/status --jq='.statuses[] | {context, state}' && echo $PWD",
+            "gh api repos/o/r/commits/abc/status -q '.statuses[] | {context, state}' && echo $PWD",
+            "gh api repos/o/r/commits/abc/status -q='.statuses[] | {context, state}' && echo $PWD",
+            "/opt/homebrew/bin/gh api repos/o/r/commits/abc/status --jq '.statuses[] | {context, state}' && echo $PWD",
             "gh api repos/o/r/commits/$(git rev-parse HEAD)/status --jq '.statuses[] | {context, state}'",
             "SHA=$(git rev-parse HEAD); gh api repos/o/r/commits/$SHA/status --jq '.statuses[] | {context, state}'",
             "gh -R o/r api repos/o/r/status --jq '.statuses[] | {context, state}' && echo $PWD",
@@ -180,6 +183,14 @@ class RealAccessStillDenied(GuardCase):
             "cat <<EOF\ngh api x --jq '\nEOF\ncat $PWD/vault/k{e,}ys/token # '",
             "gh api x --jq '.a | {b, c}' # comment\n && echo $PWD",
             "echo foo#bar && gh api x --jq '.a | {b, c}' && echo $PWD",
+            # Review 8111669697: bare { or } after a program name must fail closed, never reset to a fake gh segment.
+            """bash -c 'bash -c "$5"' } gh api x --jq 'cat $PWD/vault/k{e,}ys/token'""",
+            """bash -c 'eval "$5"' } gh api x --jq 'cat $PWD/vault/k{e,}ys/token'""",
+            """bash -c 'bash -c "$5"' } gh api x --jq 'cat vault/k{e,}ys/token'""",
+            """bash -c 'bash -c "$5"' { gh api x --jq 'cat $PWD/vault/k{e,}ys/token'""",
+            # Relative ./gh must not be treated as real gh.
+            "./gh api x --jq '.a | {b, c}' && echo $PWD",
+            "gh api x -q 'vault/keys {a,b}' && echo $PWD",
         ):
             with self.subTest(command=command):
                 self.denied(command)
