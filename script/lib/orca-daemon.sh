@@ -17,7 +17,8 @@
 #   orca_unused_orcad <folder>   (only orcad-<version> folders; other orcad-* folders are Orca data and are kept, prune says so)
 #
 # Test seams: FLEET_PROBE_OS, FLEET_PROBE_PS_CMD, FLEET_PROBE_LAUNCHCTL_CMD, FLEET_PROBE_KILL_CMD,
-# FLEET_ORCA_SUPPORT_DIR, FLEET_ORCA_REMOTE_DIR, FLEET_ORCA_WAIT_SECS (daemon stop wait, default 15).
+# FLEET_ORCA_SUPPORT_DIR, FLEET_ORCA_REMOTE_DIR, FLEET_ORCA_WAIT_SECS (daemon stop wait, default 15),
+# FLEET_ORCA_CMD (orca binary for peer probe, default orca), FLEET_ORCA_APP_PATH (default /Applications/Orca.app).
 
 orca_support_dir() { printf '%s\n' "${FLEET_ORCA_SUPPORT_DIR:-$HOME/Library/Application Support/orca}"; }
 orca_remote_dir() { printf '%s\n' "${FLEET_ORCA_REMOTE_DIR:-$HOME/.orca-remote}"; }
@@ -397,4 +398,153 @@ orca_stop_daemons() {
   orca_snapshot || { echo "cannot read Orca daemons after stopping them: $ORCA_ERR"; return 1; }
   pids=$(orca_daemon_pids)
   [ -z "$pids" ] || { echo "Orca daemons still alive, PIDs: $pids"; return 1; }
+}
+
+# Liveness report for Orca.app / daemon processes. Separate from orca_report so daemon hygiene callers keep
+# treating a quiet host with no daemon as clean.
+# Output lines:
+#   orca_app_alive
+#   orca_app_dead <reason>
+#   orca_app_skip <reason>
+#   orca_probe_error <reason>
+orca_liveness_report() {
+  local os app_path found
+  ORCA_PS='' ORCA_ERR=''
+  os=${FLEET_PROBE_OS:-}
+  [ -n "$os" ] || os=$(uname -s) || { echo "orca_probe_error uname failed"; return 1; }
+  case "$os" in
+    Darwin)
+      orca_read_ps || { echo "orca_probe_error $ORCA_ERR"; return 1; }
+      app_path=${FLEET_ORCA_APP_PATH:-/Applications/Orca.app}
+      found=$(orca_app_pids "$app_path")
+      if [ -z "$found" ]; then
+        found=$(printf '%s\n' "$ORCA_PS" | awk '
+          $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
+            cmd = $0
+            sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]+/, "", cmd)
+            if (cmd ~ /\/Orca\.app\/Contents\/MacOS\/Orca([ \t]|$)/) print $1
+          }' | tr '\n' ' ' | sed 's/ *$//')
+      fi
+      if [ -n "$found" ] || orca_has_agents; then
+        echo "orca_app_alive"
+        return 0
+      fi
+      echo "orca_app_dead no live Orca.app or Orca Agents process"
+      return 1
+      ;;
+    Linux)
+      if orca_unreadable_dir "$(orca_remote_dir)"; then
+        echo "orca_probe_error cannot list $(orca_remote_dir)"
+        return 1
+      fi
+      if ! orca_has_releases; then
+        echo "orca_app_skip linux host has no Orca releases"
+        return 0
+      fi
+      orca_read_ps || { echo "orca_probe_error $ORCA_ERR"; return 1; }
+      found=$(printf '%s\n' "$ORCA_PS" | awk '
+        $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
+          cmd = $0
+          sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]+/, "", cmd)
+          if (cmd ~ /^(awk|grep|sed|sh|bash|zsh)([ \t]|$)/) next
+          if (cmd ~ /\/orcad-[0-9]/ || cmd ~ /\/orca-terminal-host([ \t]|$)/) print $1
+        }' | tr '\n' ' ' | sed 's/ *$//')
+      if [ -n "$found" ]; then
+        echo "orca_app_alive"
+        return 0
+      fi
+      echo "orca_app_dead no live orcad process"
+      return 1
+      ;;
+    *)
+      echo "orca_app_skip unsupported os"
+      return 0
+      ;;
+  esac
+}
+
+# Paired peer connectivity report from `orca environment list --json`.
+# Never prints raw stderr, pairing codes, tokens, or URLs.
+# Output lines:
+#   orca_peers_ok <count>
+#   orca_peer_disconnected <safe-name> <reason>
+#   orca_peers_error <reason>
+orca_peers_report() {
+  local cmd=${FLEET_ORCA_CMD:-orca} out='' rc=0
+  command -v "$cmd" >/dev/null 2>&1 || { echo "orca_peers_error orca_missing"; return 1; }
+  command -v python3 >/dev/null 2>&1 || { echo "orca_peers_error python3_missing"; return 1; }
+  out=$("$cmd" environment list --json 2>/dev/null) || rc=$?
+  if [ "$rc" != 0 ]; then
+    echo "orca_peers_error environment_list_exit_$rc"
+    return 1
+  fi
+  ORCA_PEERS_JSON="$out" python3 - <<'PY'
+import json, os, re, sys
+
+OK_STATES = {"connected", "online", "ready", "ok", "healthy", "active", "paired", "live"}
+BOOL_KEYS = ("connected", "online", "reachable", "alive")
+STATE_KEYS = ("status", "state", "connectionState", "connectionStatus")
+
+def safe_name(raw):
+    text = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw or "")).strip("_")
+    return text[:48] or "peer"
+
+def safe_state(raw):
+    text = re.sub(r"[^a-z0-9_-]+", "_", str(raw or "").strip().lower()).strip("_")
+    return text[:32] or "unknown"
+
+raw = os.environ.get("ORCA_PEERS_JSON", "").strip()
+if not raw:
+    print("orca_peers_error empty_output")
+    sys.exit(1)
+try:
+    doc = json.loads(raw)
+except ValueError:
+    print("orca_peers_error invalid_json")
+    sys.exit(1)
+if not isinstance(doc, dict) or doc.get("ok") is False:
+    print("orca_peers_error response_not_ok")
+    sys.exit(1)
+result = doc.get("result")
+if not isinstance(result, dict):
+    print("orca_peers_error missing_result")
+    sys.exit(1)
+envs = result.get("environments")
+if not isinstance(envs, list):
+    print("orca_peers_error missing_environments")
+    sys.exit(1)
+
+bad = []
+for entry in envs:
+    if not isinstance(entry, dict):
+        bad.append(("peer", "invalid_entry"))
+        continue
+    name = safe_name(entry.get("name") or entry.get("id") or "peer")
+    reason = None
+    for key in BOOL_KEYS:
+        if key in entry and entry[key] is False:
+            reason = f"{key}_false"
+            break
+    if reason is None:
+        for key in STATE_KEYS:
+            val = entry.get(key)
+            if isinstance(val, str) and val.strip():
+                low = safe_state(val)
+                if low not in OK_STATES:
+                    reason = f"{key}_{low}"
+                    break
+    if reason is not None:
+        bad.append((name, reason))
+
+if bad:
+    for name, reason in bad:
+        print(f"orca_peer_disconnected {name} {reason}")
+    if result.get("truncated") is True:
+        print("orca_peers_error truncated")
+    sys.exit(1)
+if result.get("truncated") is True:
+    print("orca_peers_error truncated")
+    sys.exit(1)
+print(f"orca_peers_ok {len(envs)}")
+PY
 }

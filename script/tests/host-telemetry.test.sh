@@ -336,5 +336,169 @@ with mock.patch.object(ug, "HOST_TELEMETRY_FILE", stale_path), \
 PY
 check "usage-gate.py TSV parsing, window math, and negative paths" true
 
+# Linux mode: Postgres (pg_isready, connection slots, data disk) and systemd user/system unit health.
+pg_data="$tmp/pgdata"
+mkdir -p "$pg_data" "$tmp/xdg/systemd/user"
+: >"$tmp/xdg/systemd/user/dotfiles-host-telemetry.timer"
+
+pg_secret="PGPASS_PLANTEDSECRET_999"
+cat >"$tmp/bin/pg_isready" <<EOF
+#!/usr/bin/env bash
+echo "debug: password=${pg_secret}" >&2
+[ ! -f "$tmp/pg.down" ] || exit 2
+exit 0
+EOF
+
+cat >"$tmp/bin/psql" <<EOF
+#!/usr/bin/env bash
+echo "debug: postgres://user:${pg_secret}@db.local/secretdb" >&2
+if [ -f "$tmp/psql.fail" ]; then exit 1; fi
+if [ -f "$tmp/pg.high" ]; then
+  echo "95,100"
+else
+  echo "18,100"
+fi
+EOF
+
+cat >"$tmp/bin/systemctl" <<EOF
+#!/usr/bin/env bash
+scope=system
+if [ "\${1:-}" = "--user" ]; then scope=user; shift; fi
+cmd=\${1:-}; shift || true
+if [ "\$cmd" = "show" ]; then
+  unit=\${*: -1}
+  if [ "\$unit" = "dotfiles-host-telemetry.timer" ]; then
+    if [ -f "$tmp/timer.down" ]; then
+      printf 'LoadState=loaded\nType=\nActiveState=inactive\nResult=exit-code\n'
+    else
+      printf 'LoadState=loaded\nType=\nActiveState=active\nResult=success\n'
+    fi
+  elif [ "\$unit" = "dotfiles-wrap-up.service" ]; then
+    printf 'LoadState=loaded\nType=oneshot\nActiveState=inactive\nResult=success\n'
+  elif [ "\$unit" = "postgresql.service" ]; then
+    if [ -f "$tmp/pgsvc.down" ]; then
+      printf 'LoadState=loaded\nType=notify\nActiveState=failed\nResult=exit-code\n'
+    else
+      printf 'LoadState=loaded\nType=notify\nActiveState=active\nResult=success\n'
+    fi
+  else
+    printf 'LoadState=not-found\nType=\nActiveState=inactive\nResult=success\n'
+  fi
+  exit 0
+fi
+exit 1
+EOF
+chmod +x "$tmp/bin/pg_isready" "$tmp/bin/psql" "$tmp/bin/systemctl"
+
+linux_ok="$tmp/state-linux-ok/host-telemetry.json"
+XDG_CONFIG_HOME="$tmp/xdg" \
+  HOST_TELEMETRY_OS=Linux \
+  HOST_TELEMETRY_AGY="$tmp/bin/agy" \
+  HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" \
+  HOST_TELEMETRY_ORCA="$tmp/bin/orca" \
+  HOST_TELEMETRY_PG_ISREADY="$tmp/bin/pg_isready" \
+  HOST_TELEMETRY_PSQL="$tmp/bin/psql" \
+  HOST_TELEMETRY_PG_DATA_DIR="$pg_data" \
+  HOST_TELEMETRY_SYSTEMCTL="$tmp/bin/systemctl" \
+  HOST_TELEMETRY_SYSTEMD_UNITS="dotfiles-host-telemetry.timer dotfiles-wrap-up.service" \
+  HOST_TELEMETRY_SYSTEMD_SYSTEM_UNITS="postgresql.service" \
+  bash "$script" --out "$linux_ok"
+check "linux telemetry never leaks postgres credentials or db names" bash -c '! grep -Eq "$1|secretdb|db\.local|password=" "$2"' _ "$pg_secret" "$linux_ok"
+python3 - "$linux_ok" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data["schema"] == 1
+pg = data["postgres"]
+assert pg["enabled"] is True and pg["ready"] is True and pg["pg_isready_rc"] == 0, pg
+assert pg["numbackends"] == 18 and pg["max_connections"] == 100 and pg["conn_used_pct"] == 18.0 and pg["conn_ok"] is True, pg
+assert pg["disk_ok"] is True and isinstance(pg["disk_free_kb"], int) and isinstance(pg["disk_free_gb"], (int, float)), pg
+sd = data["systemd"]
+assert sd["available"] is True and sd["ok"] is True and len(sd["units"]) == 3, sd
+assert all(u["ok"] is True for u in sd["units"]), sd
+PY
+check "linux healthy postgres and systemd telemetry match" true
+
+# Negative path: >90% Postgres connection slots and failed systemd units
+: >"$tmp/pg.high"
+: >"$tmp/timer.down"
+: >"$tmp/pgsvc.down"
+linux_high="$tmp/state-linux-high/host-telemetry.json"
+HOST_TELEMETRY_OS=Linux \
+  HOST_TELEMETRY_AGY="$tmp/bin/agy" \
+  HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" \
+  HOST_TELEMETRY_ORCA="$tmp/bin/orca" \
+  HOST_TELEMETRY_PG_ISREADY="$tmp/bin/pg_isready" \
+  HOST_TELEMETRY_PSQL="$tmp/bin/psql" \
+  HOST_TELEMETRY_PG_DATA_DIR="$pg_data" \
+  HOST_TELEMETRY_SYSTEMCTL="$tmp/bin/systemctl" \
+  HOST_TELEMETRY_SYSTEMD_UNITS="dotfiles-host-telemetry.timer" \
+  HOST_TELEMETRY_SYSTEMD_SYSTEM_UNITS="postgresql.service" \
+  bash "$script" --out "$linux_high"
+python3 - "$linux_high" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+pg = data["postgres"]
+assert pg["ready"] is True and pg["conn_used_pct"] == 95.0 and pg["numbackends"] == 95, pg
+sd = data["systemd"]
+assert sd["ok"] is False, sd
+assert [u["unit"] for u in sd["units"] if not u["ok"]] == ["dotfiles-host-telemetry.timer", "postgresql.service"], sd
+PY
+check "linux >90% connection slots and unhealthy systemd units recorded" true
+rm -f "$tmp/pg.high" "$tmp/timer.down" "$tmp/pgsvc.down"
+
+# Negative path: failed pg_isready skips psql and still captures disk free
+: >"$tmp/pg.down"
+linux_down="$tmp/state-linux-down/host-telemetry.json"
+HOST_TELEMETRY_OS=Linux \
+  HOST_TELEMETRY_AGY="$tmp/bin/agy" \
+  HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" \
+  HOST_TELEMETRY_ORCA="$tmp/bin/orca" \
+  HOST_TELEMETRY_PG_ISREADY="$tmp/bin/pg_isready" \
+  HOST_TELEMETRY_PSQL="$tmp/bin/psql" \
+  HOST_TELEMETRY_PG_DATA_DIR="$pg_data" \
+  HOST_TELEMETRY_SYSTEMCTL="$tmp/bin/systemctl" \
+  bash "$script" --out "$linux_down"
+python3 - "$linux_down" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+pg = data["postgres"]
+assert pg["enabled"] is True and pg["ready"] is False and pg["pg_isready_rc"] == 2, pg
+assert pg["conn_ok"] is False and pg["conn_used_pct"] is None and pg["disk_ok"] is True, pg
+PY
+check "linux failed pg_isready records ready=false without leaking creds" true
+rm -f "$tmp/pg.down"
+
+# Darwin mode does not attach postgres/systemd blocks
+darwin_out="$tmp/state-darwin/host-telemetry.json"
+HOST_TELEMETRY_OS=Darwin \
+  HOST_TELEMETRY_AGY="$tmp/bin/agy" \
+  HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" \
+  HOST_TELEMETRY_ORCA="$tmp/bin/orca" \
+  bash "$script" --out "$darwin_out"
+python3 - "$darwin_out" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert "postgres" not in data and "systemd" not in data, sorted(data)
+PY
+check "darwin mode omits linux postgres and systemd blocks" true
+
+# Linux mode with HOST_TELEMETRY_PG_ENABLED=0 marks postgres enabled=false and empty systemd units
+linux_nopg="$tmp/state-linux-nopg/host-telemetry.json"
+XDG_CONFIG_HOME="$tmp/empty-xdg" \
+  HOST_TELEMETRY_OS=Linux \
+  HOST_TELEMETRY_AGY="$tmp/bin/agy" \
+  HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" \
+  HOST_TELEMETRY_ORCA="$tmp/bin/orca" \
+  HOST_TELEMETRY_PG_ENABLED=0 \
+  HOST_TELEMETRY_SYSTEMCTL="$tmp/nonexistent-systemctl" \
+  bash "$script" --out "$linux_nopg"
+python3 - "$linux_nopg" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data["postgres"] == {"enabled": False}, data["postgres"]
+assert data["systemd"]["units"] == [] and data["systemd"]["ok"] is True, data["systemd"]
+PY
+check "linux non-DB host with no configured units marks postgres disabled and systemd empty" true
+
 echo "PASS: host-telemetry ($pass passed, $fail failed)"
 [ "$fail" -eq 0 ]

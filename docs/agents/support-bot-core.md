@@ -274,9 +274,9 @@ When the `ai_quota` config block is present (or `--check-ai-quota` is passed), `
 
 Both `script/support-bot-health.sh` and `script/fleet-health-check.sh` reuse `script/lib/health-alert.py` for deduplicated direct push alerting, GitHub issue open/close, recovery notices, file-locked state updates and the persistent `heal_attempts` ledger. `script/fleet-health-check.sh` supports `--tier fast|medium|deep` (default `deep`) and `--alert`:
 
-* `fast` (every 5 minutes): host reachability with 2-consecutive-tick debounce before P0 push, Orca liveness, `host-telemetry.json` auth/quota, `support_bots` and disk P0/P1.
+* `fast` (every 5 minutes): host reachability with 2-consecutive-tick debounce before P0 push, Orca app/daemon and paired peer liveness (`orca_liveness` via `script/lib/orca-daemon.sh`), `host-telemetry.json` auth/quota, Linux `postgres` and `systemd` checks, coordinator `fleet-watch.log` heartbeat (`pass ok` age under 15 minutes), `support_bots` and disk P0/P1.
 * `medium` (every 60 minutes): runners, toolchain, DB/host checks and worktrees.
-* `deep` (daily 04:00): full check writing schema-v1 `fleet-health-daily.json` (`ok|skip|P0|P1|P2`).
+* `deep` (daily 04:00): full check writing schema-v1 `fleet-health-daily.json` (`ok|skip|P0|P1|P2`), including `orca_liveness`, `postgres` and `systemd`.
 
 `script/fleet-health-heal.sh` atomically claims and records persistent `heal_attempts` via `script/lib/health-alert.py` before executing a recovery action (at most 1 attempt per fault fingerprint until cleared, then downgraded to `escalate`), while keeping all fail-closed `host_idle()` / `orca_terminals_idle()` guards before any Orca restart. On macOS, `script/install-fleet-automations.sh` installs LaunchAgents for `fast`, `medium` and `deep` on the coordinator (disabling the overlapping Orca `fleet-health-daily` automation so two schedulers never run 04:00 deep heals together), and `coordinator-watch` (5-minute `fast` check targeting the coordinator) only on hosts listed as `backup <name>` in `coordinator.conf`.
 
@@ -398,11 +398,13 @@ Tests: `python3 script/tests/health-alert.test.py`, `bash script/tests/support-b
 * `agy`: `signed_in`, redacted `account_id_hash` (12 character SHA-256 prefix), and parsed `agy usage` TSV windows (`weekly_remaining_pct`, `weekly_resets_at`, `five_hour_remaining_pct`, `five_hour_resets_at`) per pool.
 * `claude`: `logged_in`, `auth_method`, and `expires_at` from `claude auth status`.
 * `orca`: local CLI `alive` boolean, `version`, and `checked_at` timestamp.
+* `postgres` (Linux only): `pg_isready` readiness, cluster connection-slot utilization (`numbackends / max_connections`), and PG data partition disk free, without printing credentials, hostnames, or database names. Enabled automatically when `pg_isready` is installed or any `HOST_TELEMETRY_PG_*` env var is set (`HOST_TELEMETRY_PG_ENABLED=0` disables it).
+* `systemd` (Linux only): health of configured user units (`HOST_TELEMETRY_SYSTEMD_UNITS`, defaulting to any installed `dotfiles-*.timer` in `~/.config/systemd/user/`) and system units (`HOST_TELEMETRY_SYSTEMD_SYSTEM_UNITS`).
 
 `script/install-fleet-automations.sh` manages the macOS LaunchAgent (`com.dotfiles.host-telemetry.plist`, `gui/$uid`, `StartInterval=300`) and Linux systemd user timer (`dotfiles-host-telemetry.timer`, every 5 minutes), supporting `--dry-run`.
 
 `script/usage-gate.py` reads fresh `host-telemetry.json` `agy` pool usage ahead of legacy `GetUserStatus`, picking the more restrictive of the 5 hour and weekly windows and reporting that binding window's ISO reset timestamp.
 
-`script/fleet-health-check.sh` reads `host-telemetry.json` instead of probing remote Mac keychains over SSH. Missing telemetry reports `skip`, corrupt or stale telemetry (older than 15 minutes) reports `P2` (`telemetry_corrupt` or `telemetry_stale`) and never emits a false `P1` signed out alert from a locked SSH keychain.
+`script/fleet-health-check.sh` reads `host-telemetry.json` instead of probing remote Mac keychains over SSH. Missing telemetry reports `skip`, corrupt or stale telemetry (older than 15 minutes) reports `P2` (`telemetry_corrupt` or `telemetry_stale`) and never emits a false `P1` signed out alert from a locked SSH keychain. It also evaluates Linux `postgres` (`pg_isready` failure or connection slots over 90% report `P1`; PG data disk under 100 GB reports `P1`, under 50 GB reports `P0`), `systemd` (any unhealthy unit reports `P1`), Orca app/daemon and `orca environment list` peer pairing via `script/lib/orca-daemon.sh` (dead `Orca.app`/daemon or disconnected peer reports `P1`, never `ok`), and Tier 1 coordinator `fleet-watch.log` heartbeat (`pass ok` age >= 15 minutes, missing on coordinator, or unreadable reports `P1`).
 
 Tests: `bash script/tests/host-telemetry.test.sh`, `bash script/tests/fleet-health-check.test.sh`, and `bash script/tests/install-fleet-automations.test.sh`.
