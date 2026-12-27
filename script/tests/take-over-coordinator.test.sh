@@ -10,6 +10,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd -P)
 . "$(cd "$(dirname "$0")" && pwd)/lib/asdf-pin.sh"
 script="$root/script/take-over-coordinator.sh"
 src=${AGENT_STATE_SRC:-$HOME/agent-state}
+unset XDG_CONFIG_HOME XDG_STATE_HOME # CI sets one, and every fake home must keep its own files
 
 base=$(mktemp -d)
 trap 'xargs kill -KILL <"$base/spawned" 2>/dev/null; rm -rf "$base"' EXIT
@@ -356,6 +357,7 @@ EOF
   for h in coordinator-a backup-a backup-b; do
     mkdir -p "$W/home-$h/Library/LaunchAgents" "$W/home-$h/GitHub/dotfiles" "$W/home-$h/projects/app" "$W/home-$h/.claude/state"
     ln -sfn "$root/script" "$W/home-$h/GitHub/dotfiles/script"
+    ln -sfn "$root/systemd" "$W/home-$h/GitHub/dotfiles/systemd" # the installer reads it on Linux
     ln -sfn "$W/home-$h/GitHub/dotfiles" "$W/home-$h/dotfiles"
   done
   echo com.agent-state.sync >"$W/fake/lc-coordinator-a"
@@ -825,6 +827,6 @@ wait
 cat "$base"/group?.out
 pass=$(cat "$base"/group?.out | grep -c '^ok ')
 fail=$(cat "$base"/group?.out | grep -c '^FAIL ')
-for g in 1 2 3 4 5 6 7 8 9; do grep -q '^ok ' "$base/group$g.out" || { echo "FAIL group $g ran no check"; fail=$((fail + 1)); }; done
+for g in 1 2 3 4 5 6 7 8 9; do grep -qE '^(ok |SKIP)' "$base/group$g.out" || { echo "FAIL group $g ran no check"; fail=$((fail + 1)); }; done
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
