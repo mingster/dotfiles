@@ -145,7 +145,7 @@ git clone https://github.com/mingster/dotfiles.git && cd dotfiles
 
 ### 桌面 Mac（自己的電腦）
 
-Arch Linux 和 Debian 的做法一樣：
+Arch Linux 採用無桌面環境的代理團隊專用設定（請見 [arch/README.md](arch/README.md)，英文）。Debian 同樣使用 `sh install.sh`：
 
 ```bash
 sh install.sh
