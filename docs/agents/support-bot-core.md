@@ -233,7 +233,7 @@ Alerting does not depend on Elon or local SMTP.
 
 ### What it checks
 
-* Every configured support LaunchAgent is loaded and running (or exited `0` when `require_running` is `false`). An unloaded required plist is P1.
+* Every configured support LaunchAgent is loaded and running (or exited `0` when `require_running` is `false`). An unloaded required plist is P1. For periodic `StartInterval` jobs, set `"require_running": false`; leaving the default `true` reports them as `not_running` between runs and triggers a kickstart.
 * The last `50` lines (configurable via `tail_lines`) of each log file for fatal patterns (`pass failed`, `no_sender_terminal`, `password authentication failed`, `returned error: 401`, `alert mail failed`, `operator_not_configured`, `Send authorization required`) and staleness beyond `max_age_seconds`. Raw log lines are never printed.
 * Required Orca sender terminals appear in `orca terminal list --json`.
 * Required macOS Keychain service names exist via `security find-generic-password -s <service>` without `-w` or `-g` (presence only, output discarded).
@@ -243,12 +243,13 @@ Exit `0` when all checks pass (or `--if-configured` with no config file), `1` wh
 
 ### Bounded auto-heal vs escalate
 
-With `--auto-heal`, each recoverable fault gets at most 1 attempt and credentials are never modified:
+With `--auto-heal`, each recoverable fault fingerprint gets at most 1 attempt across runs (stored under `heal_attempts` in the state file until the fault clears) and credentials are never modified:
 
 * Unloaded required plist: `launchctl bootstrap` once.
 * Loaded but stopped required plist: `launchctl kickstart -k` once.
-* Missing sender terminal or `no_sender_terminal`: `orca terminal create --keep-open` (if missing) and `launchctl kickstart -k` once.
+* Missing sender terminal or `no_sender_terminal`: `orca terminal create --keep-open` (if missing) and `launchctl kickstart -k` once. When the terminal is already present and the LaunchAgent is already running, kickstart is skipped.
 * Auth and non-recoverable faults (`returned error: 401`, `password authentication failed`, missing Keychain send token, `operator_not_configured`, `Send authorization required`, `SOUL.md` drift, log staleness): marked `escalate` and never retried.
+* Any fault whose fingerprint already appears in `heal_attempts` is reported as `escalate` so neither cron nor `script/fleet-health-check.sh` repeats the heal.
 
 ### Direct owner alerting
 

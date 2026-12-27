@@ -544,6 +544,25 @@ alerts | grep -Fxq "P1 sbhost support_bots" || fail "escalate support-bot fault 
 [ ! -s "$sb_home/sb.heal.log" ] || fail "escalate support-bot fault triggered heal"
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert not [h for h in d["heals"] if h["check"]=="support_bots"], d["heals"]' "$tmp/out/fleet-health-daily.json" || fail "escalate support-bot fault entered heals"
 
+# A recoverable support-bot fault whose fingerprint already exhausted heal_attempts does not trigger fleet-health-heal.
+cat > "$sb_home/.config/agent-team/support-bot-health.json" <<EOF
+{"schema":1,"launchagents":[{"label":"com.example.bot","plist":"$sb_home/plists/com.example.bot.plist","require_running":true}]}
+EOF
+rm -f "$sb_home/sb.loaded"
+mkdir -p "$sb_home/.local/state/agent-team"
+python3 -c '
+import hashlib, json, socket, sys
+host = socket.gethostname().split(".")[0]
+fp = hashlib.sha256(f"{host}:launchagent:com.example.bot:unloaded".encode()).hexdigest()[:16]
+json.dump({"schema": 1, "active": {}, "heal_attempts": {fp: {"attempted_at": "2026-12-27T00:00:00+08:00", "status": "failed"}}}, open(sys.argv[1], "w"))
+' "$sb_home/.local/state/agent-team/support-bot-health-state.json"
+: > "$sb_home/sb.heal.log"
+FLEET_HEALTH_HOSTS=sbhost FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" run --auto-heal
+[ "$rc" = 1 ] || fail "already-attempted support-bot fault exits $rc"
+alerts | grep -Fxq "P1 sbhost support_bots" || fail "already-attempted support-bot fault missing from alerts"
+[ ! -s "$sb_home/sb.heal.log" ] || fail "already-attempted support-bot fault triggered heal again"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert not [h for h in d["heals"] if h["check"]=="support_bots"], d["heals"]' "$tmp/out/fleet-health-daily.json" || fail "already-attempted support-bot fault entered heals"
+
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>
   [ "$rc" = 2 ] || fail "$1 exits $rc, expected 2"

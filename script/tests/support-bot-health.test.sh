@@ -39,6 +39,7 @@ case "$1" in
     cat "$FAKE_STATE/launchctl.print.$key"
     ;;
   bootstrap)
+    [ ! -f "$FAKE_STATE/bootstrap.fail" ] || exit 1
     plist="$3"
     label=$(basename "$plist" .plist)
     printf '123 0 %s\n' "$label" >> "$FAKE_STATE/launchctl.list"
@@ -47,6 +48,7 @@ case "$1" in
     exit 0
     ;;
   kickstart)
+    [ ! -f "$FAKE_STATE/kickstart.stay_stopped" ] || exit 0
     target="${@: -1}"
     key="${target##*/}"
     if ! grep -q " $key$" "$FAKE_STATE/launchctl.list" 2>/dev/null; then
@@ -123,6 +125,11 @@ case "$1 $2" in
     cat "$FAKE_STATE/gh.issues.json"
     ;;
   "issue create")
+    [ ! -f "$FAKE_STATE/gh.create.fail" ] || exit 1
+    if [ -f "$FAKE_STATE/gh.create.bad_output" ]; then
+      echo "created ok without URL"
+      exit 0
+    fi
     body=""
     shift 2
     while [ $# -gt 0 ]; do
@@ -139,6 +146,7 @@ print(f"https://github.com/example/ops/issues/{num}")
 ' "$FAKE_STATE/gh.issues.json" "$body"
     ;;
   "issue close")
+    [ ! -f "$FAKE_STATE/gh.close.fail" ] || exit 1
     num="$3"
     python3 -c '
 import json, sys
@@ -155,6 +163,10 @@ EOF
 
 cat > "$tmp/bin/alert" <<'EOF'
 #!/usr/bin/env bash
+if [ -f "$FAKE_STATE/alert.fail" ]; then
+  echo "alert failed PLANTED_SECRET_VALUE_987654" >&2
+  exit 1
+fi
 cat >> "$FAKE_STATE/alerts.jsonl"
 echo "bearer PLANTED_SECRET_VALUE_987654" >&2
 exit 0
@@ -299,10 +311,58 @@ run_check --auto-heal --json
 [ "$(grep -c '^terminal create ' "$FAKE_STATE/orca.log")" = 1 ] || { cat "$FAKE_STATE/orca.log" >&2; fail "(b) terminal create not called exactly once"; }
 grep -Fq -- '--keep-open' "$FAKE_STATE/orca.log" || fail "(b) missing --keep-open on terminal create"
 [ "$(grep -c '^kickstart ' "$FAKE_STATE/launchctl.log")" = 1 ] || { cat "$FAKE_STATE/launchctl.log" >&2; fail "(b) kickstart not called exactly once"; }
-# Second run sees terminal already live; must not create a duplicate tab.
+# Second run sees terminal already live AND fingerprint in heal_attempts; must not create a duplicate tab OR kickstart again.
 run_check --auto-heal --json
+[ "$rc" = 1 ] || fail "(b) run 2 should still exit 1"
 [ "$(grep -c '^terminal create ' "$FAKE_STATE/orca.log")" = 1 ] || { cat "$FAKE_STATE/orca.log" >&2; fail "(b) duplicate terminal created on run 2"; }
+[ "$(grep -c '^kickstart ' "$FAKE_STATE/launchctl.log")" = 1 ] || { cat "$FAKE_STATE/launchctl.log" >&2; fail "(b) relay kickstarted again on run 2"; }
+grep -Fq '"heal_class": "escalate"' "$tmp/stdout" || fail "(b) run 2 should report escalate after single attempt"
 no_leak no-sender-terminal
+
+# Clearing the stale log line prunes heal_attempts so a future incident can heal again.
+printf 'healthy relay ok\n' > "$FAKE_STATE/logs/relay.log"
+touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --auto-heal --json
+[ "$rc" = 0 ] || fail "(b2) healthy relay should exit 0"
+python3 -c 'import json, sys; assert json.load(open(sys.argv[1]))["heal_attempts"] == {}' "$tmp/state/state.json" || fail "(b2) heal_attempts not cleared on recovery"
+
+# Fresh state with terminal already present and LaunchAgent already running must skip kickstart too.
+printf 'fatal: no_sender_terminal password=%s\n' "$secret" > "$FAKE_STATE/logs/relay.log"
+touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+rm -f "$tmp/state/state.json"
+: > "$FAKE_STATE/launchctl.log"
+: > "$FAKE_STATE/orca.log"
+run_check --auto-heal --json
+[ "$(grep -c '^terminal create ' "$FAKE_STATE/orca.log" || true)" = 0 ] || fail "(b3) created duplicate terminal when already present"
+[ "$(grep -c '^kickstart ' "$FAKE_STATE/launchctl.log" || true)" = 0 ] || fail "(b3) kickstarted running relay when terminal already present"
+grep -Fq '"heal_class": "escalate"' "$tmp/stdout" || fail "(b3) expected escalate when terminal present and relay running"
+
+# Repeatedly-stopping job and failing bootstrap are attempted AT MOST ONCE across consecutive runs.
+reset_fake
+rm -f "$tmp/state/state.json"
+: > "$FAKE_STATE/plists/com.example.project-a.loop.plist"
+: > "$FAKE_STATE/bootstrap.fail"
+: > "$FAKE_STATE/kickstart.stay_stopped"
+printf '%s 0 com.example.project-a.stopped\n' '-' > "$FAKE_STATE/launchctl.list"
+printf 'state = not running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.project-a.stopped"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "launchagents": [
+    {"label": "com.example.project-a.loop", "plist": "$FAKE_STATE/plists/com.example.project-a.loop.plist", "require_running": true},
+    {"label": "com.example.project-a.stopped", "require_running": true}
+  ]
+}
+EOF
+run_check --auto-heal --json
+[ "$rc" = 1 ] || fail "(b4) failing bootstrap/kickstart run 1 exits $rc"
+[ "$(grep -c '^bootstrap ' "$FAKE_STATE/launchctl.log")" = 1 ] || fail "(b4) run 1 bootstrap count != 1"
+[ "$(grep -c '^kickstart ' "$FAKE_STATE/launchctl.log")" = 1 ] || fail "(b4) run 1 kickstart count != 1"
+run_check --auto-heal --json
+[ "$rc" = 1 ] || fail "(b4) failing bootstrap/kickstart run 2 exits $rc"
+[ "$(grep -c '^bootstrap ' "$FAKE_STATE/launchctl.log")" = 1 ] || fail "(b4) bootstrap retried on run 2"
+[ "$(grep -c '^kickstart ' "$FAKE_STATE/launchctl.log")" = 1 ] || fail "(b4) kickstart retried on run 2"
+no_leak cross-run-heal-cap
 
 # --- (c) 401 and missing Keychain send token are NEVER auto-healed, alert ONCE (deduped on run 2).
 # --- (d) Recovery fires ONE recovery notice and clears state.
@@ -358,6 +418,71 @@ no_leak recovery
 run_check --alert --json
 [ "$rc" = 0 ] || fail "(d) post-recovery healthy run exits $rc"
 [ "$(wc -l < "$FAKE_STATE/alerts.jsonl" | tr -d ' ')" = 4 ] || fail "(d) recovery notice repeated"
+
+# --- Alert reliability: failed gh create / unparseable output retries gh without repeating push;
+#     failed recovery push + gh close keeps fingerprint in state and logs error until retried.
+reset_fake
+rm -f "$tmp/state/state.json"
+: > "$FAKE_STATE/gh.create.bad_output"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "keychain": [
+    {"service": "mailbox-send-token"}
+  ],
+  "alert": {
+    "github_repo": "example/ops",
+    "github_labels": ["P1", "support-bot-health"]
+  }
+}
+EOF
+run_check --alert --json
+[ "$rc" = 1 ] || fail "reliability run 1 exits $rc"
+# SECRET_RE must not redact a Keychain service name ending in -token before ': '.
+grep -Fq 'mailbox-send-token: Keychain item missing' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "SECRET_RE redacted service name mailbox-send-token"; }
+grep -Fq 'gh issue create returned no parseable issue number' "$tmp/stderr" || { cat "$tmp/stderr" >&2; fail "missing unparseable gh issue warning"; }
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+entry = next(iter(d["active"].values()))
+assert entry["push_alerted"] is True, entry
+assert entry["github_issue"] is None, entry
+assert entry["alerted"] is False, entry
+' "$tmp/state/state.json" || fail "unparseable gh issue must not be marked alerted or -1"
+[ "$(wc -l < "$FAKE_STATE/alerts.jsonl" | tr -d ' ')" = 1 ] || fail "expected 1 push alert on run 1"
+
+# Run 2: gh works now; push must NOT repeat, gh issue create MUST retry and record positive issue number.
+rm -f "$FAKE_STATE/gh.create.bad_output"
+run_check --alert --json
+[ "$(wc -l < "$FAKE_STATE/alerts.jsonl" | tr -d ' ')" = 1 ] || fail "push alert repeated on gh retry"
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+entry = next(iter(d["active"].values()))
+assert entry["github_issue"] == 1, entry
+assert entry["alerted"] is True, entry
+' "$tmp/state/state.json" || fail "gh issue number not recorded on retry"
+
+# Clear fault while BOTH alert push and gh issue close fail: state must keep the fingerprint for retry.
+: > "$FAKE_STATE/keychain.mailbox-send-token"
+: > "$FAKE_STATE/alert.fail"
+: > "$FAKE_STATE/gh.close.fail"
+run_check --alert --json
+[ "$rc" = 0 ] || fail "recovered run with failing alert channels exits $rc"
+grep -Fq 'gh issue close failed' "$tmp/stderr" || { cat "$tmp/stderr" >&2; fail "missing gh issue close failure log"; }
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert len(d["active"]) == 1, d["active"]
+' "$tmp/state/state.json" || fail "failed recovery was dropped from state"
+
+# Restore both channels: recovery retries once, closes issue, and clears state.
+rm -f "$FAKE_STATE/alert.fail" "$FAKE_STATE/gh.close.fail"
+run_check --alert --json
+[ "$(grep -c '"event": "recovery"' "$FAKE_STATE/alerts.jsonl")" = 1 ] || fail "expected 1 retried recovery push"
+[ "$(grep -c '^issue close ' "$FAKE_STATE/gh.log")" = 2 ] || fail "expected retried gh issue close"
+python3 -c 'import json, sys; assert json.load(open(sys.argv[1]))["active"] == {}' "$tmp/state/state.json" || fail "state not cleared after retried recovery"
+no_leak alert-reliability
 
 # --- Log tail limit (50 lines), staleness, SOUL.md SHA-256 drift, and all 7 canonical patterns.
 reset_fake

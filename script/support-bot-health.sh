@@ -134,7 +134,8 @@ SECRET_RE = re.compile(
     r"\b(?:gh[a-z]_|github_pat_|sk-|xox[a-z]-|AKIA|ya29\.|eyJ)[A-Za-z0-9._\-]+"
     r"|(?<=://)[^/\s@]+(?=@)"
     r"|(?i:\bbearer\s+\S+)"
-    r"|(?i:\b[\w-]*(?:token|secret|password|passwd|api_?key)\b[\"']?\s*[=:]\s*\S+)"
+    r"|(?i:\b[\w-]*(?:token|secret|password|passwd|api_?key)\b[\"']?\s*=\s*\S+)"
+    r"|(?i:(?<![\w-])(?:[a-z0-9_]*_)?(?:token|secret|password|passwd|api_?key)\b[\"']?\s*:\s*\S+)"
 )
 
 
@@ -316,13 +317,14 @@ def make_result(kind, target, level, code, detail, heal_class="none", meta=None)
 def check_launchagents(cfg, uid, os_name):
     items = cfg.get("launchagents") or []
     if not items:
-        return []
+        return [], {}
     if os_name != "Darwin" and "SUPPORT_BOT_HEALTH_LAUNCHCTL" not in ENV:
-        return [make_result("launchagent", entry.get("label", "unknown"), "skip", "not_darwin", "skipped on non-macOS host") for entry in items if isinstance(entry, dict)]
+        return [make_result("launchagent", entry.get("label", "unknown"), "skip", "not_darwin", "skipped on non-macOS host") for entry in items if isinstance(entry, dict)], {}
 
     list_out, list_rc = run_cmd([LAUNCHCTL, "list"])
     jobs = parse_launchctl_list(list_out) if list_rc == 0 else None
     results = []
+    states = {}
     for entry in items:
         if not isinstance(entry, dict) or not entry.get("label"):
             die("each launchagents entry must have a non-empty label")
@@ -373,6 +375,7 @@ def check_launchagents(cfg, uid, os_name):
             state = "running" if pid_str.isdigit() and int(pid_str) > 0 else "not running"
             if exit_code == -1 and status_str.isdigit():
                 exit_code = int(status_str)
+        states[label] = state
 
         crash_reason = ""
         if state == "spawn scheduled":
@@ -419,7 +422,7 @@ def check_launchagents(cfg, uid, os_name):
             )
         else:
             results.append(make_result("launchagent", label, "ok", "ok", f"{label}: loaded and {state or 'ok'}"))
-    return results
+    return results, states
 
 
 def read_tail(path, count):
@@ -665,37 +668,78 @@ def run_checks(cfg):
     uid = get_uid()
     ts = now_epoch()
     checks = []
-    checks.extend(check_launchagents(cfg, uid, os_name))
+    la_results, la_states = check_launchagents(cfg, uid, os_name)
+    checks.extend(la_results)
     checks.extend(check_logs(cfg, uid, ts))
     term_results, term_rows = check_terminals(cfg, uid)
     checks.extend(term_results)
+    if term_rows is None and any(isinstance(e, dict) and e.get("sender_terminal") for e in (cfg.get("logs") or [])):
+        term_rows = list_orca_terminals()
     checks.extend(check_keychain(cfg, os_name))
     checks.extend(check_soul_files(cfg))
-    return checks, term_rows
+    return checks, term_rows, la_states
+
+
+def apply_heal_policy(faults, heal_attempts, term_rows, la_states):
+    """Downgrade faults that already used their single heal attempt or do not need a restart."""
+    for f in faults:
+        fp = f.get("fingerprint")
+        meta = f.get("_meta") or {}
+        if fp and fp in heal_attempts:
+            prev = heal_attempts[fp] if isinstance(heal_attempts[fp], dict) else {}
+            when = prev.get("attempted_at") or "earlier run"
+            f["heal_class"] = "escalate"
+            f["_meta"] = {**meta, "skip_reason": f"heal already attempted once at {when}; escalate"}
+            continue
+        if f["heal_class"] == "recreate_terminal":
+            term_name = meta.get("terminal_name") or ""
+            term_title = meta.get("terminal_title") or term_name
+            launchagent = meta.get("launchagent") or ""
+            already_present = bool(term_name and term_rows is not None and any(terminal_matches(r, term_name, term_title) for r in term_rows))
+            la_running = bool(launchagent and la_states.get(launchagent) == "running")
+            if already_present and (not launchagent or la_running):
+                f["heal_class"] = "escalate"
+                f["_meta"] = {**meta, "skip_reason": "terminal already present and LaunchAgent already running"}
 
 
 def strip_meta(item):
     return {k: v for k, v in item.items() if k != "_meta"}
 
 
-def attempt_auto_heal(faults, term_rows):
-    """At most one attempt per recoverable action; never touches credentials or auth faults."""
+def record_heal_attempt(heal_attempts, fp, entry):
+    if fp:
+        heal_attempts[fp] = {
+            "kind": entry["kind"],
+            "target": entry["target"],
+            "code": entry["code"],
+            "action": entry["action"],
+            "status": entry["status"],
+            "attempted_at": now_iso(),
+            "detail": entry["detail"],
+        }
+
+
+def attempt_auto_heal(faults, term_rows, la_states, heal_attempts):
+    """At most one attempt per fault fingerprint across runs; never touches credentials or auth faults."""
     heals = []
     bootstrapped = set()
     kickstarted = set()
     recreated_terminals = set()
+    state_changed = False
 
     for f in faults:
         hc = f["heal_class"]
         meta = f.get("_meta") or {}
+        fp = f.get("fingerprint") or ""
         if hc == "escalate":
+            skip_reason = meta.get("skip_reason") or "auth or non-recoverable fault; never auto-healed"
             heals.append({
                 "kind": f["kind"],
                 "target": f["target"],
                 "code": f["code"],
                 "action": "escalate",
                 "status": "escalate",
-                "detail": "auth or non-recoverable fault; never auto-healed",
+                "detail": skip_reason,
             })
             continue
         if hc == "bootstrap":
@@ -706,24 +750,27 @@ def attempt_auto_heal(faults, term_rows):
                 continue
             bootstrapped.add(label)
             if not plist or not os.path.isfile(plist):
-                heals.append({
+                entry = {
                     "kind": f["kind"],
                     "target": f["target"],
                     "code": f["code"],
                     "action": f"launchctl bootstrap {domain} {label}",
                     "status": "failed",
                     "detail": "plist file not found",
-                })
-                continue
-            _, rc = run_cmd([LAUNCHCTL, "bootstrap", domain, plist], capture_stdout=False)
-            heals.append({
-                "kind": f["kind"],
-                "target": f["target"],
-                "code": f["code"],
-                "action": f"launchctl bootstrap {domain} {os.path.basename(plist)}",
-                "status": "healed" if rc == 0 else "failed",
-                "detail": "bootstrapped once" if rc == 0 else f"launchctl bootstrap exited {rc}",
-            })
+                }
+            else:
+                _, rc = run_cmd([LAUNCHCTL, "bootstrap", domain, plist], capture_stdout=False)
+                entry = {
+                    "kind": f["kind"],
+                    "target": f["target"],
+                    "code": f["code"],
+                    "action": f"launchctl bootstrap {domain} {os.path.basename(plist)}",
+                    "status": "healed" if rc == 0 else "failed",
+                    "detail": "bootstrapped once" if rc == 0 else f"launchctl bootstrap exited {rc}",
+                }
+            heals.append(entry)
+            record_heal_attempt(heal_attempts, fp, entry)
+            state_changed = True
         elif hc == "kickstart":
             label = meta.get("label") or f["target"]
             domain = meta.get("domain") or f"gui/{get_uid()}"
@@ -731,22 +778,24 @@ def attempt_auto_heal(faults, term_rows):
                 continue
             kickstarted.add(label)
             _, rc = run_cmd([LAUNCHCTL, "kickstart", "-k", f"{domain}/{label}"], capture_stdout=False)
-            heals.append({
+            entry = {
                 "kind": f["kind"],
                 "target": f["target"],
                 "code": f["code"],
                 "action": f"launchctl kickstart -k {domain}/{label}",
                 "status": "healed" if rc == 0 else "failed",
                 "detail": "kickstarted once" if rc == 0 else f"launchctl kickstart exited {rc}",
-            })
+            }
+            heals.append(entry)
+            record_heal_attempt(heal_attempts, fp, entry)
+            state_changed = True
         elif hc == "recreate_terminal":
             term_name = meta.get("terminal_name") or ""
             term_title = meta.get("terminal_title") or term_name
             launchagent = meta.get("launchagent") or ""
             domain = meta.get("domain") or f"gui/{get_uid()}"
-            already_present = False
-            if term_name and term_rows is not None:
-                already_present = any(terminal_matches(r, term_name, term_title) for r in term_rows)
+            already_present = bool(term_name and term_rows is not None and any(terminal_matches(r, term_name, term_title) for r in term_rows))
+            la_running = bool(launchagent and la_states.get(launchagent) == "running")
 
             parts = []
             ok = True
@@ -774,25 +823,31 @@ def attempt_auto_heal(faults, term_rows):
                 parts.append(f"terminal {term_name} already present")
 
             if launchagent and launchagent not in kickstarted:
-                kickstarted.add(launchagent)
-                _, rc = run_cmd([LAUNCHCTL, "kickstart", "-k", f"{domain}/{launchagent}"], capture_stdout=False)
-                if rc == 0:
-                    parts.append(f"kickstarted {launchagent}")
+                if already_present and la_running:
+                    parts.append(f"{launchagent} already running; skipped kickstart")
                 else:
-                    ok = False
-                    parts.append(f"launchctl kickstart exited {rc}")
+                    kickstarted.add(launchagent)
+                    _, rc = run_cmd([LAUNCHCTL, "kickstart", "-k", f"{domain}/{launchagent}"], capture_stdout=False)
+                    if rc == 0:
+                        parts.append(f"kickstarted {launchagent}")
+                    else:
+                        ok = False
+                        parts.append(f"launchctl kickstart exited {rc}")
             elif launchagent in kickstarted:
                 parts.append(f"{launchagent} already kickstarted in this pass")
 
-            heals.append({
+            entry = {
                 "kind": f["kind"],
                 "target": f["target"],
                 "code": f["code"],
                 "action": f"recreate_terminal {term_name or launchagent}",
                 "status": "healed" if ok and parts else ("deferred" if not parts else "failed"),
                 "detail": "; ".join(parts) or "nothing to recreate",
-            })
-    return heals
+            }
+            heals.append(entry)
+            record_heal_attempt(heal_attempts, fp, entry)
+            state_changed = True
+    return heals, state_changed
 
 
 def confirm_heals(heals, remaining_faults):
@@ -811,16 +866,18 @@ def confirm_heals(heals, remaining_faults):
 
 def load_state():
     if not os.path.isfile(STATE_PATH):
-        return {"schema": 1, "active": {}}
+        return {"schema": 1, "active": {}, "heal_attempts": {}}
     try:
         with open(STATE_PATH, encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict) and isinstance(data.get("active"), dict):
+            if not isinstance(data.get("heal_attempts"), dict):
+                data["heal_attempts"] = {}
             return data
     except (OSError, ValueError):
         pass
     print(f"support-bot-health: state file unreadable, starting fresh: {STATE_PATH}", file=sys.stderr)
-    return {"schema": 1, "active": {}}
+    return {"schema": 1, "active": {}, "heal_attempts": {}}
 
 
 def save_state(state):
@@ -903,18 +960,23 @@ def gh_open_issue(repo, labels, prefix, payload):
     if rc != 0:
         return None
     m = re.search(r"/issues/(\d+)\b", out)
-    return int(m.group(1)) if m else -1
+    if not m:
+        print(f"support-bot-health: gh issue create returned no parseable issue number for fp {fp}", file=sys.stderr)
+        return None
+    return int(m.group(1))
 
 
 def gh_close_issue(repo, issue_num, payload):
     if not isinstance(issue_num, int) or issue_num <= 0:
         return False
     _, rc = run_cmd([GH, "issue", "close", str(issue_num), "--repo", repo, "--comment", payload["text"]], capture_stdout=False)
-    return rc == 0
+    if rc != 0:
+        print(f"support-bot-health: gh issue close failed for issue #{issue_num} (exit {rc})", file=sys.stderr)
+        return False
+    return True
 
 
-def process_alerts(cfg, faults):
-    state = load_state()
+def process_alerts(cfg, faults, state):
     active = state.get("active", {})
     alert_cfg = cfg.get("alert") or {}
     alert_cmd = resolve_alert_cmd(cfg)
@@ -932,13 +994,13 @@ def process_alerts(cfg, faults):
     recoveries_sent = 0
 
     for fp, f in current.items():
-        prev = active.get(fp)
-        if isinstance(prev, dict) and prev.get("alerted"):
-            entry = dict(prev)
-            entry["last_seen"] = ts
-            entry["detail"] = f["detail"]
-            new_active[fp] = entry
-            continue
+        prev = active.get(fp) if isinstance(active.get(fp), dict) else {}
+        prev_push = bool(prev.get("push_alerted", prev.get("alerted") if alert_cmd else False))
+        prev_issue = prev.get("github_issue")
+        issue_num = prev_issue if isinstance(prev_issue, int) and prev_issue > 0 else None
+
+        push_needed = bool(alert_cmd and not prev_push)
+        issue_needed = bool(gh_repo and issue_num is None)
 
         text = clean(f"[{f['level']}] {HOST} {f['kind']}/{f['target']}: {f['detail']} (action: {f['heal_class']}, fp: {fp})")
         payload = {
@@ -955,23 +1017,25 @@ def process_alerts(cfg, faults):
             "text": text,
             "timestamp": ts,
         }
-        sent = False
-        issue_num = prev.get("github_issue") if isinstance(prev, dict) else None
-        if alert_cmd:
+        push_alerted = prev_push
+        sent_now = False
+        if push_needed:
             if send_command_alert(alert_cmd, payload):
-                sent = True
+                push_alerted = True
+                sent_now = True
             else:
                 print(f"support-bot-health: alert command failed for fp {fp}", file=sys.stderr)
-        if gh_repo:
+        if issue_needed:
             opened = gh_open_issue(gh_repo, gh_labels, prefix, payload)
-            if opened is not None:
-                sent = True
-                if opened > 0:
-                    issue_num = opened
+            if isinstance(opened, int) and opened > 0:
+                issue_num = opened
+                sent_now = True
             else:
                 print(f"support-bot-health: gh issue create failed for fp {fp}", file=sys.stderr)
-        if sent:
+
+        if sent_now:
             alerts_sent += 1
+        fully_alerted = bool(alert_cmd or gh_repo) and (not alert_cmd or push_alerted) and (not gh_repo or issue_num is not None)
         new_active[fp] = {
             "fingerprint": fp,
             "host": HOST,
@@ -981,17 +1045,29 @@ def process_alerts(cfg, faults):
             "level": f["level"],
             "heal_class": f["heal_class"],
             "detail": f["detail"],
-            "first_seen": prev.get("first_seen", ts) if isinstance(prev, dict) else ts,
+            "first_seen": prev.get("first_seen", ts),
             "last_seen": ts,
-            "alerted": sent,
+            "alerted": fully_alerted,
+            "push_alerted": push_alerted,
             "github_issue": issue_num,
         }
 
     for fp, prev in active.items():
         if fp in current:
             continue
-        if not isinstance(prev, dict) or not prev.get("alerted"):
+        if not isinstance(prev, dict):
             continue
+        prev_push_alerted = bool(prev.get("push_alerted", prev.get("alerted") if alert_cmd else False))
+        prev_issue = prev.get("github_issue")
+        issue_num = prev_issue if isinstance(prev_issue, int) and prev_issue > 0 else None
+        push_recovered = bool(prev.get("push_recovered", False))
+
+        push_recovery_needed = bool(alert_cmd and prev_push_alerted and not push_recovered)
+        issue_recovery_needed = bool(gh_repo and issue_num is not None)
+
+        if not push_recovery_needed and not issue_recovery_needed:
+            continue
+
         text = clean(f"[RECOVERED] {HOST} {prev.get('kind', 'check')}/{prev.get('target', 'unknown')}: {prev.get('code', 'fault')} cleared (fp: {fp})")
         payload = {
             "event": "recovery",
@@ -1007,43 +1083,72 @@ def process_alerts(cfg, faults):
             "text": text,
             "timestamp": ts,
         }
-        sent = False
-        if alert_cmd:
+        sent_now = False
+        if push_recovery_needed:
             if send_command_alert(alert_cmd, payload):
-                sent = True
+                push_recovered = True
+                sent_now = True
             else:
                 print(f"support-bot-health: recovery alert command failed for fp {fp}", file=sys.stderr)
-        if gh_repo and prev.get("github_issue"):
-            if gh_close_issue(gh_repo, prev["github_issue"], payload):
-                sent = True
-        if sent:
-            recoveries_sent += 1
+        if issue_recovery_needed:
+            if gh_close_issue(gh_repo, issue_num, payload):
+                issue_num = None
+                sent_now = True
 
-    try:
-        save_state({"schema": 1, "active": new_active})
-    except OSError as exc:
-        die(f"cannot write state file {STATE_PATH}: {exc.strerror}")
+        if sent_now:
+            recoveries_sent += 1
+        still_pending = (alert_cmd and prev_push_alerted and not push_recovered) or (gh_repo and issue_num is not None)
+        if still_pending:
+            entry = dict(prev)
+            entry["push_recovered"] = push_recovered
+            entry["github_issue"] = issue_num
+            entry["recovering"] = True
+            new_active[fp] = entry
+
+    state["active"] = new_active
     return alerts_sent, recoveries_sent
 
 
 def main():
     cfg = load_config()
-    checks, term_rows = run_checks(cfg)
-    faults = [c for c in checks if c["level"] in ("P0", "P1")]
-    heals = []
+    state = load_state()
+    heal_attempts = state.setdefault("heal_attempts", {})
 
+    checks, term_rows, la_states = run_checks(cfg)
+    faults = [c for c in checks if c["level"] in ("P0", "P1")]
+    apply_heal_policy(faults, heal_attempts, term_rows, la_states)
+
+    pre_heal_fps = {f["fingerprint"] for f in faults}
+    stale_attempts = [fp for fp in list(heal_attempts) if fp not in pre_heal_fps]
+    state_dirty = False
+    if (AUTO_HEAL or DO_ALERT) and stale_attempts:
+        for fp in stale_attempts:
+            del heal_attempts[fp]
+        state_dirty = True
+
+    heals = []
     if AUTO_HEAL and faults:
-        heals = attempt_auto_heal(faults, term_rows)
+        heals, attempted = attempt_auto_heal(faults, term_rows, la_states, heal_attempts)
+        if attempted:
+            state_dirty = True
         did_mutate = any(h["action"] != "escalate" for h in heals)
         if did_mutate:
-            checks, _ = run_checks(cfg)
+            checks, re_term_rows, re_la_states = run_checks(cfg)
             faults = [c for c in checks if c["level"] in ("P0", "P1")]
+            apply_heal_policy(faults, heal_attempts, re_term_rows, re_la_states)
             confirm_heals(heals, faults)
 
     alerts_sent = 0
     recoveries_sent = 0
     if DO_ALERT:
-        alerts_sent, recoveries_sent = process_alerts(cfg, faults)
+        alerts_sent, recoveries_sent = process_alerts(cfg, faults, state)
+        state_dirty = True
+
+    if state_dirty:
+        try:
+            save_state(state)
+        except OSError as exc:
+            die(f"cannot write state file {STATE_PATH}: {exc.strerror}")
 
     status = "degraded" if faults else "healthy"
     report = {
