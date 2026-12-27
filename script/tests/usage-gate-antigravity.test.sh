@@ -76,14 +76,16 @@ check("verifier pick ignores pace: Gemini under pace still verifies a Claude bui
 fast_pools = {k: {**v, "pct": 10.0} for k, v in slow_pools.items()}
 sel = pick("qa-sdet", "claude", fast_pools, claude_ok)
 check("a healthy Antigravity verifies a Claude build when Grok is blocked", bool(sel) and sel["provider"] == "antigravity")
-# 4. builder pick: Claude first, Antigravity (gemini-helium-high, #2727) only when Claude is blocked (#2439)
+# 4. builder pick: Antigravity Gemini first, Claude fallback only when Antigravity is blocked (#3106)
 claude_blocked = {**claude_ok, "verdict": "blocked", "weekly_used": 99.0}
+agy_blocked = {k: {**v, "pct": 95.0} for k, v in fast_pools.items()}
 for role in ("fullstack-dev", "fullstack-dev-small"):
     sel = pick(role, None, fast_pools, claude_ok)
-    check(role + " picks Claude while Antigravity is healthy", bool(sel) and sel["provider"] == "claude")
-    sel = pick(role, None, fast_pools, claude_blocked)
-    check(role + " falls back to Antigravity gemini-helium-high when Claude is blocked",
+    check(role + " picks Antigravity gemini-helium-high while Claude is healthy",
           bool(sel) and (sel["provider"], sel["model"]) == ("antigravity", "gemini-helium-high"))
+    sel = pick(role, None, agy_blocked, claude_ok)
+    check(role + " falls back to Claude when Antigravity is blocked",
+          bool(sel) and sel["provider"] == "claude")
 for kwargs, label in (({"sensitive": True}, "fullstack-dev --sensitive"), ({"tier": "strong"}, "fullstack-dev --tier strong")):
     real_run = ug.run
     def fake_run_blocked(provider, *a, **kw):
@@ -95,8 +97,8 @@ for kwargs, label in (({"sensitive": True}, "fullstack-dev --sensitive"), ({"tie
             mock.patch.object(ug, "grok_result", return_value={"provider": "grok", "verdict": "blocked", "reason": "x"}), \
             mock.patch.object(ug.time, "time", return_value=NOW):
         sel = ug.pick("fullstack-dev", None, None, 95, 1, auto=True, **kwargs)["selected"]
-    check(label + " falls back to Antigravity gemini-helium-high when Claude is blocked",
-          bool(sel) and (sel["provider"], sel["model"]) == ("antigravity", "gemini-helium-high"))
+    check(label + " picks Antigravity gemini-4-neon-high when Claude is blocked",
+          bool(sel) and (sel["provider"], sel["model"]) == ("antigravity", "gemini-4-neon-high"))
 for role, avoid in (("elon", None), ("architect-pm", None), ("secops-finops", None),
                     ("sales-marketing", None), ("qa-sdet", "claude"), ("reviewer", "claude")):
     sel = pick(role, avoid, fast_pools, claude_blocked)

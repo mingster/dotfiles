@@ -96,6 +96,12 @@ A `script/head-checks.sh` receipt over 20,000 characters is cut. It keeps each f
 
 [Fleet readiness](fleet-operations.md#fleet-readiness).
 
+### Model routing and fleet-wide pauses
+
+Builder and work roles (`fullstack-dev`, `fullstack-dev-medium`, `fullstack-dev-strong`, `fullstack-dev-sensitive`, `light`, `fullstack-dev-small`, `sales-marketing`, `ux-uat`, `muggle`, `release-manager`, `support-csm`) walk Antigravity Gemini first (`gemini-helium-high` for standard, bounded, medium and light builds; `gemini-4-neon-high` for strong, sensitive, sales, ux-uat and muggle), falling back to Claude only when Antigravity Gemini is blocked or unavailable, and never Grok (owner 2026-12-27, #3106). Verifier and reviewer roles (`reviewer`, `reviewer_light`, `reviewer_strong`, `qa-sdet`, `architect-pm`, `secops-finops`) keep Claude/GPT cross-family Strong first (with Antigravity Claude models as last resort for `--avoid-family gemini`).
+
+Operator pauses that must cover every host (including remote `--host <other>` queries) live in the untracked `~/agent-state/usage-gate-pauses.json` or as entries with `"scope": "fleet"` inside `~/.local/state/agent-team/usage-gate-runtime-pauses.json`, so `~/dotfiles` stays clean. Corrupt fleet or runtime pause JSON fails closed (exit 3). Host-local runtime pauses without `"scope": "fleet"` remain scoped to the local host (#3082).
+
 ### Mandatory worker startup fast-forward
 
 Every worker startup (local via `script/worker-startup.sh` and remote via `script/start-remote-worker.sh`) strictly fast-forwards both `~/dotfiles` and the target project repo (`git fetch -q origin` and `git merge --ff-only -q origin/main`, verifying `HEAD..origin/main == 0`) under the per-repo pull lock before creating a worktree or starting the agent. The 180 second `fleet-pull.stamp` TTL never bypasses `~/dotfiles` or the target project repo (secondary repos in `fleet-pull.json` still honor it), and `fleet-pull.stamp` is never written if any repo is skipped. Missing, dirty, non-`main`, fetch failed, or diverged checkouts refuse the start with exit 1 and print the exact repo path and reason to stderr.
