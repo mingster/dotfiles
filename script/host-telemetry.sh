@@ -9,10 +9,19 @@
 #
 # Env:
 #   HOST_TELEMETRY_FILE      output JSON path (default ${XDG_STATE_HOME:-~/.local/state}/agent-team/host-telemetry.json)
+#   HOST_TELEMETRY_CONFIG    optional config JSON path (default ${XDG_CONFIG_HOME:-~/.config}/agent-team/host-telemetry.json)
 #   HOST_TELEMETRY_TIMEOUT   per-command timeout in seconds (default 20)
+#   HOST_TELEMETRY_OS        OS override (default uname -s / platform.system, for tests)
 #   HOST_TELEMETRY_AGY       agy binary override (for tests)
 #   HOST_TELEMETRY_CLAUDE    claude binary override (for tests)
 #   HOST_TELEMETRY_ORCA      orca binary override (for tests)
+#   HOST_TELEMETRY_PG_ISREADY pg_isready binary override (for tests)
+#   HOST_TELEMETRY_PSQL      psql binary override (for tests)
+#   HOST_TELEMETRY_PG_HOST   optional Postgres host or socket dir (never a URL or credentials)
+#   HOST_TELEMETRY_PG_PORT   optional Postgres port (1-65535)
+#   HOST_TELEMETRY_PG_DATA_DIR optional Postgres data directory for disk free check
+#   HOST_TELEMETRY_SYSTEMCTL systemctl binary override (for tests)
+#   HOST_TELEMETRY_SYSTEMD_UNITS space or comma separated systemd units (prefix system: for system scope)
 #   DOTFILES_DIR             dotfiles root for printed scheduler templates (default ~/dotfiles)
 set -euo pipefail
 
@@ -153,6 +162,7 @@ python3 - <<'PY'
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -163,12 +173,20 @@ from datetime import datetime, timezone
 OUT_PATH = os.environ["HOST_TELEMETRY_OUT"]
 TIMEOUT = int(os.environ.get("HOST_TELEMETRY_TIMEOUT", "20"))
 DOTFILES = os.environ.get("HOST_TELEMETRY_DOTFILES", "")
+CONFIG_PATH = os.environ.get(
+    "HOST_TELEMETRY_CONFIG",
+    os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "agent-team", "host-telemetry.json"),
+)
+HOST_OS = os.environ.get("HOST_TELEMETRY_OS") or platform.system()
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 EMAIL_RE = re.compile(r"[^\s@<>()]+@[^\s@<>()]+")
 VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9]+)+")
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
 SAFE_METHOD_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+SAFE_PG_HOST_RE = re.compile(r"^(?:/[A-Za-z0-9._/-]+|[A-Za-z0-9][A-Za-z0-9._-]*)$")
+SAFE_UNIT_RE = re.compile(r"^[A-Za-z0-9@._:-]{1,128}$")
+SAFE_STATE_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 SECRET_LIKE_RE = re.compile(r"(?:gh[a-z]_|github_pat_|sk-|xox[a-z]-|AKIA|ya29\.|eyJ|bearer\s+)", re.I)
 
 
@@ -415,6 +433,192 @@ def collect_claude():
     }
 
 
+def load_config():
+    if not CONFIG_PATH or not os.path.isfile(CONFIG_PATH):
+        return {}
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def split_words(raw):
+    if isinstance(raw, list):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    if isinstance(raw, str):
+        return [w for w in re.split(r"[\s,]+", raw) if w]
+    return []
+
+
+def safe_pg_args(cfg):
+    host = os.environ.get("HOST_TELEMETRY_PG_HOST")
+    if host is None:
+        host = cfg.get("pg_host")
+    port = os.environ.get("HOST_TELEMETRY_PG_PORT")
+    if port is None:
+        port = cfg.get("pg_port")
+    args = []
+    if isinstance(host, str):
+        host = host.strip()
+        if host:
+            if "://" in host or "@" in host or not SAFE_PG_HOST_RE.match(host):
+                return None, "invalid_config"
+            args.extend(["-h", host])
+    if port is not None and str(port).strip():
+        port_s = str(port).strip()
+        if not port_s.isdigit() or not (1 <= int(port_s) <= 65535):
+            return None, "invalid_config"
+        args.extend(["-p", port_s])
+    return args, None
+
+
+def collect_postgres(cfg):
+    pg_isready_bin = resolve_bin("HOST_TELEMETRY_PG_ISREADY", "pg_isready")
+    psql_bin = resolve_bin("HOST_TELEMETRY_PSQL", "psql")
+    pg_args, cfg_err = safe_pg_args(cfg)
+
+    explicit_dir = os.environ.get("HOST_TELEMETRY_PG_DATA_DIR")
+    if explicit_dir is None:
+        raw_cfg_dir = cfg.get("pg_data_dir")
+        explicit_dir = raw_cfg_dir if isinstance(raw_cfg_dir, str) else None
+    if explicit_dir:
+        explicit_dir = explicit_dir.strip() or None
+
+    data_dir = None
+    data_disk_free_gb = None
+    if explicit_dir:
+        if os.path.isdir(explicit_dir):
+            data_dir = explicit_dir
+            data_disk_status = "ok"
+        else:
+            data_disk_status = "missing"
+    else:
+        for candidate in ("/var/lib/postgresql", "/var/lib/pgsql"):
+            if os.path.isdir(candidate):
+                data_dir = candidate
+                break
+        data_disk_status = "ok" if data_dir else "not_configured"
+
+    if data_dir:
+        try:
+            usage = shutil.disk_usage(data_dir)
+            data_disk_free_gb = round(usage.free / (1024 ** 3), 1)
+        except OSError:
+            data_disk_status = "error"
+
+    configured = bool(
+        os.environ.get("HOST_TELEMETRY_PG_ISREADY")
+        or os.environ.get("HOST_TELEMETRY_PG_HOST")
+        or os.environ.get("HOST_TELEMETRY_PG_PORT")
+        or explicit_dir
+        or cfg.get("pg_host")
+        or cfg.get("pg_port")
+    )
+
+    if cfg_err:
+        return {
+            "installed": bool(pg_isready_bin),
+            "ready": False,
+            "status": "error",
+            "connections_used": None,
+            "max_connections": None,
+            "connection_slot_pct": None,
+            "data_disk_free_gb": data_disk_free_gb,
+            "data_disk_status": data_disk_status,
+        }
+
+    if not pg_isready_bin:
+        return {
+            "installed": False,
+            "ready": False if configured else None,
+            "status": "missing",
+            "connections_used": None,
+            "max_connections": None,
+            "connection_slot_pct": None,
+            "data_disk_free_gb": data_disk_free_gb,
+            "data_disk_status": data_disk_status,
+        }
+
+    rc_ready, _, _ = run_cmd([pg_isready_bin, *pg_args], unset_ssh=False)
+    if rc_ready == 0:
+        ready = True
+        status = "ready"
+    elif rc_ready == 142:
+        ready = False
+        status = "timeout"
+    else:
+        ready = False
+        status = "not_ready"
+
+    conn_used = None
+    max_conn = None
+    conn_pct = None
+    if ready and psql_bin:
+        sql = "SELECT COALESCE((SELECT sum(numbackends) FROM pg_stat_database), 0), current_setting('max_connections')::int;"
+        rc_sql, out_sql, _ = run_cmd(
+            [psql_bin, *pg_args, "-X", "-A", "-t", "-F", ",", "-v", "ON_ERROR_STOP=1", "-c", sql],
+            unset_ssh=False,
+        )
+        if rc_sql == 0:
+            for line in clean_text(out_sql).splitlines():
+                parts = [p.strip() for p in line.strip().split(",")]
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    used_val = int(parts[0])
+                    max_val = int(parts[1])
+                    if max_val > 0:
+                        conn_used = used_val
+                        max_conn = max_val
+                        conn_pct = round(used_val * 100.0 / max_val, 1)
+                    break
+
+    return {
+        "installed": True,
+        "ready": ready,
+        "status": status,
+        "connections_used": conn_used,
+        "max_connections": max_conn,
+        "connection_slot_pct": conn_pct,
+        "data_disk_free_gb": data_disk_free_gb,
+        "data_disk_status": data_disk_status,
+    }
+
+
+def collect_systemd(cfg):
+    raw_units = os.environ.get("HOST_TELEMETRY_SYSTEMD_UNITS")
+    unit_list = split_words(raw_units) if raw_units is not None else split_words(cfg.get("systemd_units"))
+    systemctl_bin = resolve_bin("HOST_TELEMETRY_SYSTEMCTL", "systemctl")
+    units = {}
+    for entry in unit_list:
+        scope = "user"
+        name = entry
+        if entry.startswith("system:"):
+            scope = "system"
+            name = entry[len("system:"):]
+        elif entry.startswith("user:"):
+            name = entry[len("user:"):]
+        if not name or not SAFE_UNIT_RE.match(name) or name.startswith("-"):
+            continue
+        if not systemctl_bin:
+            units[entry] = {"active": False, "state": "missing"}
+            continue
+        cmd = [systemctl_bin, "is-active", name] if scope == "system" else [systemctl_bin, "--user", "is-active", name]
+        rc, out, _ = run_cmd(cmd, unset_ssh=False)
+        raw_state = (clean_text(out).splitlines() or [""])[0].strip().lower()
+        if rc == 142:
+            state = "timeout"
+        elif raw_state and SAFE_STATE_RE.match(raw_state):
+            state = raw_state
+        else:
+            state = "active" if rc == 0 else "unknown"
+        units[entry] = {"active": (rc == 0 and state == "active"), "state": state}
+    return {
+        "available": bool(systemctl_bin),
+        "units": units,
+    }
+
+
 def collect_orca():
     checked_at = iso_utc()
     orca_bin = resolve_bin("HOST_TELEMETRY_ORCA", "orca")
@@ -457,6 +661,10 @@ def main():
         "claude": collect_claude(),
         "orca": collect_orca(),
     }
+    if HOST_OS == "Linux":
+        cfg = load_config()
+        payload["postgres"] = collect_postgres(cfg)
+        payload["systemd"] = collect_systemd(cfg)
     try:
         write_atomic(OUT_PATH, payload)
     except OSError as exc:

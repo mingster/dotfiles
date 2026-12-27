@@ -1,0 +1,3 @@
+- Extend `script/host-telemetry.sh` (Linux mode) with `pg_isready`, Postgres connection-slot utilization (`numbackends / max_connections`), PG data partition disk free, and configured systemd unit health without printing credentials (#3083).
+- Add `orca_liveness_report()` to `script/lib/orca-daemon.sh` and wire it into `script/fleet-health-check.sh` so a dead `Orca.app` or disconnected peer in `orca environment list` reports `P1` (#3083).
+- Add a Tier 1 `fleet_watch_heartbeat` check in `script/fleet-health-check.sh` that alerts `P1` when coordinator `fleet-watch.log` has no `pass ok` line within 15 minutes (#3083).

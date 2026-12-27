@@ -17,6 +17,7 @@
 #   orca_unused_orcad <folder>   (only orcad-<version> folders; other orcad-* folders are Orca data and are kept, prune says so)
 #
 # Test seams: FLEET_PROBE_OS, FLEET_PROBE_PS_CMD, FLEET_PROBE_LAUNCHCTL_CMD, FLEET_PROBE_KILL_CMD,
+# FLEET_PROBE_ORCA_CMD, FLEET_ORCA_PEER_TIMEOUT (default 8),
 # FLEET_ORCA_SUPPORT_DIR, FLEET_ORCA_REMOTE_DIR, FLEET_ORCA_WAIT_SECS (daemon stop wait, default 15).
 
 orca_support_dir() { printf '%s\n' "${FLEET_ORCA_SUPPORT_DIR:-$HOME/Library/Application Support/orca}"; }
@@ -397,4 +398,184 @@ orca_stop_daemons() {
   orca_snapshot || { echo "cannot read Orca daemons after stopping them: $ORCA_ERR"; return 1; }
   pids=$(orca_daemon_pids)
   [ -z "$pids" ] || { echo "Orca daemons still alive, PIDs: $pids"; return 1; }
+}
+
+# Read-only Orca app and paired peer liveness probe.
+# Emits sanitized "<key> <value>" lines (never endpoint URLs, tokens, or pairing codes):
+#   orca_cli alive|dead|missing
+#   orca_app alive | orca_app dead <reason>
+#   orca_peers_count <N>
+#   orca_peers_error <reason>
+#   orca_peer connected <name> | orca_peer disconnected <name> <reason>
+orca_liveness_report() {
+  local cmd=${FLEET_PROBE_ORCA_CMD:-orca} timeout_s=${FLEET_ORCA_PEER_TIMEOUT:-8}
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "orca_cli missing"
+    return 0
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "orca_cli alive"
+    echo "orca_app dead python3_missing"
+    return 0
+  fi
+  ORCA_LIVENESS_CMD="$cmd" ORCA_LIVENESS_TIMEOUT="$timeout_s" python3 - <<'PY'
+import json, os, re, subprocess
+
+CMD = os.environ["ORCA_LIVENESS_CMD"]
+try:
+    TIMEOUT = max(1, int(os.environ.get("ORCA_LIVENESS_TIMEOUT", "8")))
+except ValueError:
+    TIMEOUT = 8
+SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+BAD_STATES = {"disconnected", "offline", "unreachable", "error", "failed", "down", "closed", "stopped", "dead"}
+
+
+def safe_token(raw, fallback="unknown"):
+    cleaned = SAFE_NAME_RE.sub("_", str(raw or "").strip()).strip("_")
+    return cleaned[:64] or fallback
+
+
+def run_orca(args, timeout=TIMEOUT):
+    try:
+        proc = subprocess.run(
+            [CMD, *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+        return proc.returncode, proc.stdout or ""
+    except subprocess.TimeoutExpired:
+        return 142, ""
+    except OSError:
+        return 127, ""
+
+
+def parse_json(text):
+    stripped = (text or "").strip()
+    if not stripped:
+        return None
+    try:
+        doc = json.loads(stripped)
+        return doc if isinstance(doc, dict) else None
+    except ValueError:
+        return None
+
+
+def is_headless(runtime):
+    rus = runtime.get("remoteUpdateSupport")
+    mode = str((rus or {}).get("installMode") or "").lower() if isinstance(rus, dict) else ""
+    return "headless" in mode
+
+
+def status_problem(doc):
+    if doc is None:
+        return "status_unreadable"
+    if doc.get("ok") is not True:
+        return "status_not_ok"
+    result = doc.get("result")
+    if not isinstance(result, dict):
+        return "status_invalid"
+    app = result.get("app") if isinstance(result.get("app"), dict) else {}
+    runtime = result.get("runtime") if isinstance(result.get("runtime"), dict) else {}
+    if runtime.get("reachable") is False:
+        return "runtime_unreachable"
+    conn = runtime.get("connectionState")
+    if isinstance(conn, str) and conn.strip() and conn.strip().lower() != "connected":
+        return f"runtime_{safe_token(conn.lower())}"
+    state = runtime.get("state")
+    if isinstance(state, str) and state.strip().lower() in BAD_STATES:
+        return f"runtime_{safe_token(state.lower())}"
+    # Desktop hosts require app.running is True; headless `orca serve` reports app.running=false while ready and connected.
+    if app.get("running") is not True:
+        headless_ok = (
+            is_headless(runtime)
+            and runtime.get("reachable") is True
+            and isinstance(conn, str)
+            and conn.strip().lower() == "connected"
+            and isinstance(state, str)
+            and state.strip().lower() == "ready"
+        )
+        if not headless_ok:
+            return "app_not_running"
+    return None
+
+
+def peer_entry_problem(entry):
+    for key in ("connected", "online", "reachable"):
+        if entry.get(key) is False:
+            return f"{key}_false"
+    for key in ("connectionState", "status", "state"):
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip().lower() in BAD_STATES:
+            return safe_token(val.lower())
+    return None
+
+
+def main():
+    rc_ver, _ = run_orca(["--version"], timeout=10)
+    if rc_ver != 0:
+        print("orca_cli dead")
+        print("orca_app dead cli_failed")
+        return
+    print("orca_cli alive")
+
+    rc_st, out_st = run_orca(["status", "--json"], timeout=min(TIMEOUT, 10))
+    if rc_st == 142:
+        print("orca_app dead status_timeout")
+    elif rc_st != 0:
+        print("orca_app dead status_failed")
+    else:
+        problem = status_problem(parse_json(out_st))
+        if problem:
+            print(f"orca_app dead {problem}")
+        else:
+            print("orca_app alive")
+
+    rc_env, out_env = run_orca(["environment", "list", "--json"], timeout=min(TIMEOUT, 10))
+    if rc_env == 142:
+        print("orca_peers_error environment_list_timeout")
+        return
+    if rc_env != 0:
+        print("orca_peers_error environment_list_failed")
+        return
+    env_doc = parse_json(out_env)
+    if env_doc is None or env_doc.get("ok") is not True:
+        print("orca_peers_error environment_list_invalid")
+        return
+    result = env_doc.get("result")
+    envs = result.get("environments") if isinstance(result, dict) else None
+    if not isinstance(envs, list):
+        print("orca_peers_error environment_list_invalid")
+        return
+    print(f"orca_peers_count {len(envs)}")
+    for entry in envs:
+        if not isinstance(entry, dict):
+            continue
+        name = safe_token(entry.get("name") or entry.get("id"))
+        eid = entry.get("id") or entry.get("name")
+        entry_prob = peer_entry_problem(entry)
+        if entry_prob:
+            print(f"orca_peer disconnected {name} {entry_prob}")
+            continue
+        if not isinstance(eid, str) or not eid.strip() or eid.strip().startswith("-"):
+            print(f"orca_peer disconnected {name} missing_id")
+            continue
+        rc_p, out_p = run_orca(["status", "--environment", eid.strip(), "--json"], timeout=TIMEOUT)
+        if rc_p == 142:
+            print(f"orca_peer disconnected {name} timeout")
+            continue
+        if rc_p != 0:
+            print(f"orca_peer disconnected {name} unreachable")
+            continue
+        prob = status_problem(parse_json(out_p))
+        if prob:
+            print(f"orca_peer disconnected {name} {prob}")
+        else:
+            print(f"orca_peer connected {name}")
+
+
+main()
+PY
 }

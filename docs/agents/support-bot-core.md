@@ -263,7 +263,7 @@ With `--alert`, state is stored in `${XDG_STATE_HOME:-~/.local/state}/agent-team
 
 Both `script/support-bot-health.sh` and `script/fleet-health-check.sh` reuse `script/lib/health-alert.py` for deduplicated direct push alerting, GitHub issue open/close, recovery notices, file-locked state updates and the persistent `heal_attempts` ledger. `script/fleet-health-check.sh` supports `--tier fast|medium|deep` (default `deep`) and `--alert`:
 
-* `fast` (every 5 minutes): host reachability with 2-consecutive-tick debounce before P0 push, Orca liveness, `host-telemetry.json` auth/quota, `support_bots` and disk P0/P1.
+* `fast` (every 5 minutes): host reachability with 2-consecutive-tick debounce before P0 push, Orca app and paired peer liveness, `host-telemetry.json` auth/quota, Linux Postgres and systemd unit health, coordinator `fleet-watch.log` heartbeat (`pass ok` under 15 minutes), `support_bots` and disk P0/P1.
 * `medium` (every 60 minutes): runners, toolchain, DB/host checks and worktrees.
 * `deep` (daily 04:00): full check writing schema-v1 `fleet-health-daily.json` (`ok|skip|P0|P1|P2`).
 
@@ -387,6 +387,12 @@ Tests: `python3 script/tests/health-alert.test.py`, `bash script/tests/support-b
 * `agy`: `signed_in`, redacted `account_id_hash` (12 character SHA-256 prefix), and parsed `agy usage` TSV windows (`weekly_remaining_pct`, `weekly_resets_at`, `five_hour_remaining_pct`, `five_hour_resets_at`) per pool.
 * `claude`: `logged_in`, `auth_method`, and `expires_at` from `claude auth status`.
 * `orca`: local CLI `alive` boolean, `version`, and `checked_at` timestamp.
+* `postgres` (Linux only): `pg_isready` status (`ready`, `not_ready`, `timeout`, `missing`, `error`), cluster connection slot utilization (`connections_used`, `max_connections`, `connection_slot_pct`), and PG data partition free space (`data_disk_free_gb`, `data_disk_status`). Configured via optional `HOST_TELEMETRY_PG_*` variables or `~/.config/agent-team/host-telemetry.json`; never prints credentials, URLs, or database names.
+* `systemd` (Linux only): active state of configured systemd units (`HOST_TELEMETRY_SYSTEMD_UNITS` or `systemd_units` in config; prefix `system:` for system scope).
+
+`script/lib/orca-daemon.sh` provides `orca_liveness_report()` to probe both `orca status --json` (local app running and runtime reachable/connected) and paired peers from `orca environment list --json` (without printing endpoint URLs or pairing codes). `script/fleet-health-check.sh` marks dead `Orca.app` or disconnected peers as `P1` in `fast`, `medium`, and `deep` tiers.
+
+`script/fleet-health-check.sh` also evaluates Linux Postgres telemetry (`P1` on failed `pg_isready`, connection slots above `90%`, or missing PG data directory; `P0` under `50 GB` free and `P1` under `100 GB` free), inactive systemd units (`P1`), and the coordinator `fleet-watch.log` heartbeat (`P1` when the newest `pass ok` line is older than 15 minutes, missing, or absent on a configured coordinator).
 
 `script/install-fleet-automations.sh` manages the macOS LaunchAgent (`com.dotfiles.host-telemetry.plist`, `gui/$uid`, `StartInterval=300`) and Linux systemd user timer (`dotfiles-host-telemetry.timer`, every 5 minutes), supporting `--dry-run`.
 

@@ -93,7 +93,36 @@ if [ ! -f "$HOME/claude.out" ] && [ ! -f "$HOME/claude.err" ] && [ "$rc" = 0 ]; 
   printf "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"loginExpiresAt\":\"'"$future_iso"'\",\"email\":\"'"$email"'\",\"accessToken\":\"sk-ant-'"$secret"'\",\"cookie\":\"sid='"$secret"'\"}\n"
 fi
 exit "$rc"'
-for tool in node bun git orca; do stub "$tool" "echo $tool v1.2.3"; done
+for tool in node bun git; do stub "$tool" "echo $tool v1.2.3"; done
+stub orca 'case "$1 ${2:-} ${3:-}" in
+  "--version  ") echo "orca v1.2.3" ;;
+  "status --json ")
+    if [ -f "$HOME/orca.dead" ]; then
+      echo "{\"ok\":true,\"result\":{\"app\":{\"running\":false},\"runtime\":{\"reachable\":false,\"connectionState\":\"disconnected\"}}}"
+    elif [ -f "$HOME/orca.fail" ]; then
+      exit 1
+    else
+      echo "{\"ok\":true,\"result\":{\"app\":{\"running\":true},\"runtime\":{\"state\":\"ready\",\"reachable\":true,\"connectionState\":\"connected\"}}}"
+    fi ;;
+  "environment list --json")
+    if [ -f "$HOME/orca.envs" ]; then
+      cat "$HOME/orca.envs"
+    else
+      echo "{\"ok\":true,\"result\":{\"environments\":[]}}"
+    fi ;;
+  "status --environment "*)
+    peer="$3"
+    if [ -f "$HOME/orca.peer.$peer.down" ]; then
+      echo "{\"ok\":true,\"result\":{\"app\":{\"running\":true},\"runtime\":{\"reachable\":false,\"connectionState\":\"disconnected\"}}}"
+    elif [ -f "$HOME/orca.peer.$peer.appdead" ]; then
+      echo "{\"ok\":true,\"result\":{\"app\":{\"running\":false},\"runtime\":{\"state\":\"ready\",\"reachable\":true,\"connectionState\":\"connected\"}}}"
+    elif [ -f "$HOME/orca.peer.$peer.headless" ]; then
+      echo "{\"ok\":true,\"result\":{\"app\":{\"running\":false},\"runtime\":{\"state\":\"ready\",\"reachable\":true,\"connectionState\":\"connected\",\"remoteUpdateSupport\":{\"installMode\":\"unsupported-headless-serve\"}}}}"
+    else
+      echo "{\"ok\":true,\"result\":{\"app\":{\"running\":true},\"runtime\":{\"state\":\"ready\",\"reachable\":true,\"connectionState\":\"connected\"}}}"
+    fi ;;
+  *) echo "orca v1.2.3" ;;
+esac'
 stub agy 'case "${1:-} ${2:-}" in
   "login --status")
     rc=0; [ ! -f "$HOME/agy.login.rc" ] || rc=$(cat "$HOME/agy.login.rc")
@@ -126,7 +155,8 @@ agents() { # <host> <verdict> <source> <account_mismatch> <agy usable> <alerts>
 
 healthy() { # <host>
   local home="$FAKE_HOSTS/$1"
-  mkdir -p "$home/bin" "$home/.orca/logs" "$home/dotfiles/script" "$home/repo/.git" "$home/actions-runner-app"
+  mkdir -p "$home/bin" "$home/.orca/logs" "$home/dotfiles/script/lib" "$home/repo/.git" "$home/actions-runner-app"
+  cp "$root/script/lib/orca-daemon.sh" "$home/dotfiles/script/lib/"
   : > "$home/actions-runner-app/.runner"
   echo 1.50 > "$home/load"
   echo 500000 > "$home/pages"
@@ -276,7 +306,7 @@ cp -R "$root/script/lib" "$tmp/copy/script/"
 healthy coord
 cp "$f/coord/dotfiles/script/"*.sh "$tmp/copy/script/"
 cp "$tmp/config.json" "$f/coord/config.json"
-HOME="$f/coord" FLEET_HEALTH_CONFIG='~/config.json' FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" bash "$tmp/copy/script/fleet-health-check.sh" --out-dir "$tmp/out" > "$tmp/stdout" 2>&1 ||
+HOME="$f/coord" FLEET_HEALTH_CONFIG='~/config.json' FLEET_ORCA_APP_BIN="$tmp/no-orca-app" FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" bash "$tmp/copy/script/fleet-health-check.sh" --out-dir "$tmp/out" > "$tmp/stdout" 2>&1 ||
   { cat "$tmp/stdout" >&2; fail "config hosts plus this host should be healthy"; }
 grep -Fq "fleet health: healthy, 3 hosts" "$tmp/stdout" || fail "this host was not added to the config hosts"
 
@@ -302,6 +332,8 @@ stub orca 'case "$1 $2" in
   "account select") '"$log"'cp "$HOME/agents.healed" "$HOME/agents.json"; [ ! -f "$HOME/leaves" ] || : > "$HOME/unreachable" ;;
   "orchestration worker-list") cat "$HOME/workers" ;;
   "terminal list") echo "{\"ok\":true,\"result\":{\"terminals\":[],\"truncated\":false}}" ;;
+  "status --json") echo "{\"ok\":true,\"result\":{\"app\":{\"running\":true},\"runtime\":{\"state\":\"ready\",\"reachable\":true,\"connectionState\":\"connected\"}}}" ;;
+  "environment list") echo "{\"ok\":true,\"result\":{\"environments\":[]}}" ;;
   *) echo orca v1.2.3 ;;
 esac'
 stub asdf "$log"'printf "#!/bin/sh\necho v77.1.2\n" > "$HOME/bin/node"'
@@ -1062,6 +1094,173 @@ for h in report["hosts"]:
     for c in h["checks"]:
         assert c["level"] in allowed, (h["host"], c)' "$tmp/out/fleet-health-daily.json"
 no_leak telemetry
+
+# --- Issue #3083: Orca app dead / disconnected peer (P1), Linux Postgres/systemd telemetry, fleet-watch 15m heartbeat.
+stub orca 'case "$1 ${2:-} ${3:-}" in
+  "--version  ") echo "orca v1.2.3" ;;
+  "status --json ")
+    if [ -f "$HOME/orca.dead" ]; then
+      echo "{\"ok\":true,\"result\":{\"app\":{\"running\":false},\"runtime\":{\"reachable\":false,\"connectionState\":\"disconnected\"}}}"
+    elif [ -f "$HOME/orca.fail" ]; then
+      exit 1
+    else
+      echo "{\"ok\":true,\"result\":{\"app\":{\"running\":true},\"runtime\":{\"state\":\"ready\",\"reachable\":true,\"connectionState\":\"connected\"}}}"
+    fi ;;
+  "environment list --json")
+    if [ -f "$HOME/orca.envs" ]; then
+      cat "$HOME/orca.envs"
+    else
+      echo "{\"ok\":true,\"result\":{\"environments\":[]}}"
+    fi ;;
+  "status --environment "*)
+    peer="$3"
+    if [ -f "$HOME/orca.peer.$peer.down" ]; then
+      echo "{\"ok\":true,\"result\":{\"app\":{\"running\":true},\"runtime\":{\"reachable\":false,\"connectionState\":\"disconnected\"}}}"
+    elif [ -f "$HOME/orca.peer.$peer.appdead" ]; then
+      echo "{\"ok\":true,\"result\":{\"app\":{\"running\":false},\"runtime\":{\"state\":\"ready\",\"reachable\":true,\"connectionState\":\"connected\"}}}"
+    elif [ -f "$HOME/orca.peer.$peer.headless" ]; then
+      echo "{\"ok\":true,\"result\":{\"app\":{\"running\":false},\"runtime\":{\"state\":\"ready\",\"reachable\":true,\"connectionState\":\"connected\",\"remoteUpdateSupport\":{\"installMode\":\"unsupported-headless-serve\"}}}}"
+    else
+      echo "{\"ok\":true,\"result\":{\"app\":{\"running\":true},\"runtime\":{\"state\":\"ready\",\"reachable\":true,\"connectionState\":\"connected\"}}}"
+    fi ;;
+  *) echo "orca v1.2.3" ;;
+esac'
+chmod +x "$tmp/bin/orca"
+export FLEET_ORCA_APP_BIN="$tmp/no-orca-app"
+for oh in orca_dead orca_fail orca_peer_down orca_peer_appdead orca_peer_inline orca_peer_ok orca_peer_headless; do healthy "$oh"; done
+: > "$f/orca_dead/orca.dead"
+: > "$f/orca_fail/orca.fail"
+cat > "$f/orca_peer_down/orca.envs" <<'EOF'
+{"ok":true,"result":{"environments":[{"id":"peer-1","name":"worker-a"}]}}
+EOF
+: > "$f/orca_peer_down/orca.peer.peer-1.down"
+cat > "$f/orca_peer_appdead/orca.envs" <<'EOF'
+{"ok":true,"result":{"environments":[{"id":"peer-4","name":"worker-d"}]}}
+EOF
+: > "$f/orca_peer_appdead/orca.peer.peer-4.appdead"
+cat > "$f/orca_peer_inline/orca.envs" <<'EOF'
+{"ok":true,"result":{"environments":[{"id":"peer-2","name":"worker-b","connected":false}]}}
+EOF
+cat > "$f/orca_peer_ok/orca.envs" <<'EOF'
+{"ok":true,"result":{"environments":[{"id":"peer-3","name":"worker-c"}]}}
+EOF
+cat > "$f/orca_peer_headless/orca.envs" <<'EOF'
+{"ok":true,"result":{"environments":[{"id":"peer-5","name":"worker-h"}]}}
+EOF
+: > "$f/orca_peer_headless/orca.peer.peer-5.headless"
+
+FLEET_HEALTH_HOSTS="orca_dead orca_fail orca_peer_down orca_peer_appdead orca_peer_inline orca_peer_ok orca_peer_headless" run --tier fast --state "$tmp/orca-state.json"
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "dead orca / disconnected peer fast tier exits $rc"; }
+python3 - "$tmp/out/fleet-health-fast.json" <<'PY' || fail "fast tier orca liveness/peer checks mismatch"
+import json, sys
+r = json.load(open(sys.argv[1]))
+by = {h["host"]: {c["name"]: c for c in h["checks"]} for h in r["hosts"]}
+for h in ("orca_dead", "orca_fail", "orca_peer_down", "orca_peer_appdead", "orca_peer_inline"):
+    assert by[h]["orca_liveness"]["level"] == "P1", (h, by[h]["orca_liveness"])
+assert by["orca_dead"]["orca_liveness"]["level"] == "P1" and "Orca.app dead" in by["orca_dead"]["orca_liveness"]["detail"]
+assert "worker-a" in by["orca_peer_down"]["orca_liveness"]["detail"], by["orca_peer_down"]["orca_liveness"]
+assert "worker-d" in by["orca_peer_appdead"]["orca_liveness"]["detail"], by["orca_peer_appdead"]["orca_liveness"]
+assert "worker-b" in by["orca_peer_inline"]["orca_liveness"]["detail"], by["orca_peer_inline"]["orca_liveness"]
+assert by["orca_peer_ok"]["orca_liveness"]["level"] == "ok", by["orca_peer_ok"]["orca_liveness"]
+assert "1 peer(s) connected" in by["orca_peer_ok"]["orca_liveness"]["detail"]
+assert by["orca_peer_headless"]["orca_liveness"]["level"] == "ok", by["orca_peer_headless"]["orca_liveness"]
+assert "1 peer(s) connected" in by["orca_peer_headless"]["orca_liveness"]["detail"]
+PY
+
+FLEET_HEALTH_HOSTS="orca_dead orca_peer_down orca_peer_ok" run --tier deep --state "$tmp/orca-deep-state.json"
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "dead orca / disconnected peer deep tier exits $rc"; }
+alerts | grep -Fxq "P1 orca_dead orca_daemon" || { alerts >&2; fail "dead Orca.app did not emit P1 orca_daemon in deep tier"; }
+alerts | grep -Fxq "P1 orca_peer_down orca_daemon" || { alerts >&2; fail "disconnected peer did not emit P1 orca_daemon in deep tier"; }
+if alerts | grep -q "orca_peer_ok orca_daemon"; then alerts >&2; fail "connected peer emitted false orca_daemon alert"; fi
+
+# Linux Postgres and systemd telemetry threshold checks in Tier 1 (fast).
+write_linux_tel() { # <host> <pg_status> <conn_pct> <disk_gb> <unit_active> <unit_state>
+  local dir="$FAKE_HOSTS/$1/.local/state/agent-team"
+  mkdir -p "$dir"
+  python3 - "$dir/host-telemetry.json" "$now_ep" "$2" "$3" "$4" "$5" "$6" <<'PY'
+import json, sys
+from datetime import datetime, timezone
+path, now, status, pct, disk, active, state = sys.argv[1:]
+ts = int(float(now) - 60)
+iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+json.dump({
+    "schema": 1,
+    "generated_at": iso,
+    "generated_at_epoch": ts,
+    "agy": {"installed": True, "signed_in": True, "pools": {}, "usage_ok": False},
+    "claude": {"installed": True, "logged_in": True, "auth_method": "claude.ai", "expires_at": None},
+    "orca": {"alive": True, "version": "1.0.0", "checked_at": iso},
+    "postgres": {
+        "installed": True,
+        "ready": status == "ready",
+        "status": status,
+        "connections_used": int(float(pct)),
+        "max_connections": 100,
+        "connection_slot_pct": float(pct),
+        "data_disk_free_gb": float(disk),
+        "data_disk_status": "ok",
+    },
+    "systemd": {
+        "available": True,
+        "units": {"dotfiles-host-telemetry.timer": {"active": active == "true", "state": state}},
+    },
+}, open(path, "w"))
+PY
+}
+
+for lh in pg_ok pg_down pg_high pg_disk0 pg_sd_down; do healthy "$lh"; done
+write_linux_tel pg_ok ready 25 150 true active
+write_linux_tel pg_down not_ready 0 150 true active
+write_linux_tel pg_high ready 92 150 true active
+write_linux_tel pg_disk0 ready 20 40 true active
+write_linux_tel pg_sd_down ready 20 150 false failed
+
+FLEET_HEALTH_HOSTS="pg_ok pg_down pg_high pg_disk0 pg_sd_down" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier fast --state "$tmp/pg-state.json"
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "degraded linux pg/systemd fast tier exits $rc"; }
+python3 - "$tmp/out/fleet-health-fast.json" <<'PY' || fail "linux pg/systemd threshold mismatch"
+import json, sys
+r = json.load(open(sys.argv[1]))
+by = {h["host"]: {c["name"]: c for c in h["checks"]} for h in r["hosts"]}
+assert by["pg_ok"]["postgres"]["level"] == "ok", by["pg_ok"]["postgres"]
+assert by["pg_ok"]["systemd_units"]["level"] == "ok", by["pg_ok"]["systemd_units"]
+assert by["pg_down"]["postgres"]["level"] == "P1" and "pg_isready failed" in by["pg_down"]["postgres"]["detail"]
+assert by["pg_high"]["postgres"]["level"] == "P1" and "92%" in by["pg_high"]["postgres"]["detail"]
+assert by["pg_disk0"]["postgres"]["level"] == "P0" and "LOW_DISK" in by["pg_disk0"]["postgres"]["detail"]
+assert by["pg_sd_down"]["systemd_units"]["level"] == "P1" and "failed" in by["pg_sd_down"]["systemd_units"]["detail"]
+allowed = {"ok", "skip", "P0", "P1", "P2"}
+for h in r["hosts"]:
+    for c in h["checks"]:
+        assert c["level"] in allowed, (h["host"], c)
+PY
+
+# Tier 1 fleet-watch.log heartbeat (<15m ok, >15m P1, no pass ok P1, missing on configured coordinator P1, absent skip).
+fw_fresh=$(python3 -c 'import datetime as d,sys; print((d.datetime.fromtimestamp(float(sys.argv[1])-300, d.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$now_ep")
+fw_stale=$(python3 -c 'import datetime as d,sys; print((d.datetime.fromtimestamp(float(sys.argv[1])-1200, d.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$now_ep")
+for wh in fw_ok fw_stale fw_nopass fw_missing fw_skip; do healthy "$wh"; done
+printf '%s pass ok 12.0s; live=1 started=0\n' "$fw_fresh" > "$f/fw_ok/.orca/logs/fleet-watch.log"
+printf '%s pass ok 12.0s; live=1 started=0\n' "$fw_stale" > "$f/fw_stale/.orca/logs/fleet-watch.log"
+printf '%s pass killed 280.0s; phases stall=1\n' "$fw_fresh" > "$f/fw_nopass/.orca/logs/fleet-watch.log"
+mkdir -p "$f/fw_missing/.claude/state"
+echo '{"host_caps":{"coord":2}}' > "$f/fw_missing/.claude/state/fleet-watch.config.json"
+
+FLEET_HEALTH_HOSTS="fw_ok fw_stale fw_nopass fw_missing fw_skip" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier fast --state "$tmp/fw-state.json"
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "stale fleet-watch heartbeat fast tier exits $rc"; }
+python3 - "$tmp/out/fleet-health-fast.json" <<'PY' || fail "fleet-watch heartbeat mismatch"
+import json, sys
+r = json.load(open(sys.argv[1]))
+by = {h["host"]: {c["name"]: c for c in h["checks"]} for h in r["hosts"]}
+assert by["fw_ok"]["fleet_watch_heartbeat"]["level"] == "ok", by["fw_ok"]["fleet_watch_heartbeat"]
+assert by["fw_stale"]["fleet_watch_heartbeat"]["level"] == "P1", by["fw_stale"]["fleet_watch_heartbeat"]
+assert by["fw_nopass"]["fleet_watch_heartbeat"]["level"] == "P1", by["fw_nopass"]["fleet_watch_heartbeat"]
+assert by["fw_missing"]["fleet_watch_heartbeat"]["level"] == "P1", by["fw_missing"]["fleet_watch_heartbeat"]
+assert by["fw_skip"]["fleet_watch_heartbeat"]["level"] == "skip", by["fw_skip"]["fleet_watch_heartbeat"]
+allowed = {"ok", "skip", "P0", "P1", "P2"}
+for h in r["hosts"]:
+    for c in h["checks"]:
+        assert c["level"] in allowed, (h["host"], c)
+PY
 
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>

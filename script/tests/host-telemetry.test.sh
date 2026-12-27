@@ -77,6 +77,7 @@ chmod +x "$tmp/bin/agy" "$tmp/bin/claude" "$tmp/bin/orca"
 
 out_file="$tmp/state/host-telemetry.json"
 SSH_CONNECTION="1 2 3 4" SSH_TTY="/dev/ttys0" SSH_CLIENT="1 2 3" \
+HOST_TELEMETRY_OS=Darwin \
   HOST_TELEMETRY_AGY="$tmp/bin/agy" \
   HOST_TELEMETRY_CLAUDE="$tmp/bin/claude" \
   HOST_TELEMETRY_ORCA="$tmp/bin/orca" \
@@ -335,6 +336,135 @@ with mock.patch.object(ug, "HOST_TELEMETRY_FILE", stale_path), \
     assert res["verdict"] == "allowed" and res.get("blind") is True
 PY
 check "usage-gate.py TSV parsing, window math, and negative paths" true
+
+# Linux mode: Postgres (pg_isready, connection slots, data dir disk free) and systemd units (#3083)
+mkdir -p "$tmp/pgdata" "$tmp/linux-bin"
+cat >"$tmp/linux-bin/pg_isready" <<EOF
+#!/usr/bin/env bash
+if [ -f "$tmp/pg.down" ]; then
+  echo "password=${secret} host=private.db.internal" >&2
+  exit 2
+fi
+echo "accepting connections"
+exit 0
+EOF
+cat >"$tmp/linux-bin/psql" <<EOF
+#!/usr/bin/env bash
+if [ -f "$tmp/pg.high" ]; then
+  echo "93,100"
+else
+  echo "18,100"
+fi
+echo "secret=${secret}" >&2
+exit 0
+EOF
+cat >"$tmp/linux-bin/systemctl" <<EOF
+#!/usr/bin/env bash
+case "\$*" in
+  "--user is-active dotfiles-host-telemetry.timer") echo "active"; exit 0 ;;
+  "is-active postgresql.service")
+    if [ -f "$tmp/sd.down" ]; then echo "failed"; exit 3; fi
+    echo "active"; exit 0 ;;
+  *) echo "inactive"; exit 3 ;;
+esac
+EOF
+chmod +x "$tmp/linux-bin/pg_isready" "$tmp/linux-bin/psql" "$tmp/linux-bin/systemctl"
+
+linux_ok="$tmp/state/linux-ok.json"
+HOST_TELEMETRY_OS=Linux \
+  HOST_TELEMETRY_AGY="$tmp/nope-agy" \
+  HOST_TELEMETRY_CLAUDE="$tmp/nope-claude" \
+  HOST_TELEMETRY_ORCA="$tmp/bin/orca" \
+  HOST_TELEMETRY_PG_ISREADY="$tmp/linux-bin/pg_isready" \
+  HOST_TELEMETRY_PSQL="$tmp/linux-bin/psql" \
+  HOST_TELEMETRY_PG_DATA_DIR="$tmp/pgdata" \
+  HOST_TELEMETRY_SYSTEMCTL="$tmp/linux-bin/systemctl" \
+  HOST_TELEMETRY_SYSTEMD_UNITS="dotfiles-host-telemetry.timer,system:postgresql.service" \
+  bash "$script" --out "$linux_ok"
+
+python3 - "$linux_ok" "$secret" <<'PY'
+import json, sys
+raw = open(sys.argv[1]).read()
+assert sys.argv[2] not in raw
+assert "private.db.internal" not in raw
+d = json.loads(raw)
+pg = d["postgres"]
+assert pg["installed"] is True and pg["ready"] is True and pg["status"] == "ready", pg
+assert pg["connections_used"] == 18 and pg["max_connections"] == 100 and pg["connection_slot_pct"] == 18.0, pg
+assert isinstance(pg["data_disk_free_gb"], (int, float)) and pg["data_disk_status"] == "ok", pg
+units = d["systemd"]["units"]
+assert units["dotfiles-host-telemetry.timer"] == {"active": True, "state": "active"}, units
+assert units["system:postgresql.service"] == {"active": True, "state": "active"}, units
+PY
+check "linux telemetry collects healthy postgres and systemd without leaks" true
+
+# Darwin mode omits linux-only postgres and systemd sections
+python3 - "$out_file" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert "postgres" not in d and "systemd" not in d, d.keys()
+PY
+check "darwin telemetry omits linux-only postgres and systemd sections" true
+
+# Negative paths: failed pg_isready, >90% connections, inactive systemd unit, credential URL in PG_HOST
+: >"$tmp/pg.down"
+: >"$tmp/sd.down"
+linux_bad="$tmp/state/linux-bad.json"
+HOST_TELEMETRY_OS=Linux \
+  HOST_TELEMETRY_AGY="$tmp/nope-agy" \
+  HOST_TELEMETRY_CLAUDE="$tmp/nope-claude" \
+  HOST_TELEMETRY_ORCA="$tmp/bin/orca" \
+  HOST_TELEMETRY_PG_ISREADY="$tmp/linux-bin/pg_isready" \
+  HOST_TELEMETRY_PSQL="$tmp/linux-bin/psql" \
+  HOST_TELEMETRY_PG_DATA_DIR="$tmp/no-such-pgdata" \
+  HOST_TELEMETRY_SYSTEMCTL="$tmp/linux-bin/systemctl" \
+  HOST_TELEMETRY_SYSTEMD_UNITS="dotfiles-host-telemetry.timer,system:postgresql.service" \
+  bash "$script" --out "$linux_bad"
+python3 - "$linux_bad" "$secret" <<'PY'
+import json, sys
+raw = open(sys.argv[1]).read()
+assert sys.argv[2] not in raw
+d = json.loads(raw)
+pg = d["postgres"]
+assert pg["ready"] is False and pg["status"] == "not_ready", pg
+assert pg["data_disk_free_gb"] is None and pg["data_disk_status"] == "missing", pg
+assert d["systemd"]["units"]["system:postgresql.service"] == {"active": False, "state": "failed"}, d["systemd"]
+PY
+rm -f "$tmp/pg.down" "$tmp/sd.down"
+
+: >"$tmp/pg.high"
+linux_high="$tmp/state/linux-high.json"
+HOST_TELEMETRY_OS=Linux \
+  HOST_TELEMETRY_AGY="$tmp/nope-agy" \
+  HOST_TELEMETRY_CLAUDE="$tmp/nope-claude" \
+  HOST_TELEMETRY_ORCA="$tmp/bin/orca" \
+  HOST_TELEMETRY_PG_ISREADY="$tmp/linux-bin/pg_isready" \
+  HOST_TELEMETRY_PSQL="$tmp/linux-bin/psql" \
+  HOST_TELEMETRY_PG_DATA_DIR="$tmp/pgdata" \
+  bash "$script" --out "$linux_high"
+python3 - "$linux_high" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["postgres"]["connection_slot_pct"] == 93.0, d["postgres"]
+PY
+rm -f "$tmp/pg.high"
+
+linux_url="$tmp/state/linux-url.json"
+HOST_TELEMETRY_OS=Linux \
+  HOST_TELEMETRY_AGY="$tmp/nope-agy" \
+  HOST_TELEMETRY_CLAUDE="$tmp/nope-claude" \
+  HOST_TELEMETRY_ORCA="$tmp/bin/orca" \
+  HOST_TELEMETRY_PG_HOST="postgres://user:${secret}@private.host:5432/db" \
+  HOST_TELEMETRY_PG_ISREADY="$tmp/linux-bin/pg_isready" \
+  bash "$script" --out "$linux_url"
+python3 - "$linux_url" "$secret" <<'PY'
+import json, sys
+raw = open(sys.argv[1]).read()
+assert sys.argv[2] not in raw and "private.host" not in raw
+d = json.loads(raw)
+assert d["postgres"]["ready"] is False and d["postgres"]["status"] == "error", d["postgres"]
+PY
+check "linux telemetry negative paths and URL rejection emit no secrets" true
 
 echo "PASS: host-telemetry ($pass passed, $fail failed)"
 [ "$fail" -eq 0 ]
