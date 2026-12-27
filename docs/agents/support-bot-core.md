@@ -225,3 +225,136 @@ Run `close-loop` once for each ticket linked to an issue that closed. `issue` ta
 * The draft is a fixed text in the customer's language. The Item rules above apply: `en` and `jp` need the 2 line `summary`, and `send_action` must be registered.
 
 Tests: `python3 script/tests/support-bot-digest.test.py`.
+
+## Health checks, auto-heal and direct alerting
+
+`script/support-bot-health.sh` runs deterministic, zero-LLM checks for each host that has `~/.config/agent-team/support-bot-health.json` (issue #3071).
+Alerting does not depend on Elon or local SMTP.
+
+### What it checks
+
+* Every configured support LaunchAgent is loaded and running (or exited `0` when `require_running` is `false`). An unloaded required plist is P1. For periodic `StartInterval` jobs, set `"require_running": false`; leaving the default `true` reports them as `not_running` between runs and triggers a kickstart.
+* The last `50` lines (configurable via `tail_lines`) of each log file for fatal patterns (`pass failed`, `no_sender_terminal`, `password authentication failed`, `returned error: 401`, `alert mail failed`, `operator_not_configured`, `Send authorization required`) and staleness beyond `max_age_seconds`. Raw log lines are never printed.
+* Required Orca sender terminals appear in `orca terminal list --json`.
+* Required macOS Keychain service names exist via `security find-generic-password -s <service>` without `-w` or `-g` (presence only, output discarded).
+* Configured `SOUL.md` files match their repo source SHA-256 (reports drift using 12-char hash prefixes only).
+
+Exit `0` when all checks pass (or `--if-configured` with no config file), `1` when any P0/P1 fault remains after optional `--auto-heal`, and `2` on usage or config error.
+
+### Bounded auto-heal vs escalate
+
+With `--auto-heal`, each recoverable fault fingerprint gets at most 1 attempt across runs (stored under `heal_attempts` in the state file until the fault clears) and credentials are never modified:
+
+* Unloaded required plist: `launchctl bootstrap` once.
+* Loaded but stopped required plist: `launchctl kickstart -k` once.
+* Missing sender terminal or `no_sender_terminal`: `orca terminal create --keep-open` (if missing) and `launchctl kickstart -k` once. When the terminal is already present and the LaunchAgent is already running, kickstart is skipped.
+* Auth and non-recoverable faults (`returned error: 401`, `password authentication failed`, missing Keychain send token, `operator_not_configured`, `Send authorization required`, `SOUL.md` drift, log staleness): marked `escalate` and never retried.
+* Any fault whose fingerprint already appears in `heal_attempts` is reported as `escalate` so neither cron nor `script/fleet-health-check.sh` repeats the heal.
+
+### Direct owner alerting
+
+With `--alert`, state is stored in `${XDG_STATE_HOME:-~/.local/state}/agent-team/support-bot-health-state.json` keyed by fault fingerprint:
+
+* Each distinct P0/P1 fault fires 1 direct push via `alert.command` (JSON payload on stdin plus `SUPPORT_BOT_HEALTH_*` env vars) and optionally opens 1 deduplicated GitHub issue in `alert.github_repo`.
+* Repeated runs with the same active fault do not re-alert.
+* When the fault clears, 1 recovery notice is sent, the GitHub issue is closed if present, and the fingerprint is removed from state.
+
+`script/fleet-health-check.sh` calls `script/support-bot-health.sh` when the config file exists on a host (gracefully skipped when absent) and folds any P1 fault into `support_bots`. `script/fleet-health-heal.sh support_bots` runs `--auto-heal` only when at least one recoverable fault is present (`escalate` faults never trigger heal).
+
+### Config schema example
+
+Keep host-local config outside git at `~/.config/agent-team/support-bot-health.json`:
+
+```json
+{
+  "schema": 1,
+  "launchagents": [
+    {
+      "label": "com.example.project-a.mail-watch",
+      "plist": "~/Library/LaunchAgents/com.example.project-a.mail-watch.plist",
+      "require_running": true
+    },
+    {
+      "label": "com.example.project-a.support-ticket-relay",
+      "plist": "~/Library/LaunchAgents/com.example.project-a.support-ticket-relay.plist",
+      "require_running": true
+    }
+  ],
+  "logs": [
+    {
+      "name": "project-a-mail-watch",
+      "path": "~/.local/state/support/project-a-mail-watch.log",
+      "max_age_seconds": 900,
+      "tail_lines": 50
+    },
+    {
+      "name": "project-a-ticket-relay",
+      "path": "~/.local/state/support/project-a-ticket-relay.log",
+      "max_age_seconds": 900,
+      "tail_lines": 50,
+      "sender_terminal": "project-a-support-sender",
+      "launchagent": "com.example.project-a.support-ticket-relay"
+    }
+  ],
+  "terminals": [
+    {
+      "name": "project-a-support-sender",
+      "worktree": "path:~/projects/project-a",
+      "launchagent": "com.example.project-a.support-ticket-relay"
+    }
+  ],
+  "keychain": [
+    {
+      "service": "mailbox-send-project-a"
+    },
+    {
+      "service": "mailbox-send-project-b"
+    }
+  ],
+  "soul_files": [
+    {
+      "name": "project-a-soul",
+      "installed": "~/.config/support/project-a/SOUL.md",
+      "source": "~/projects/project-a/support/SOUL.md"
+    }
+  ],
+  "alert": {
+    "command": ["~/bin/owner-push-alert"],
+    "github_repo": "example/ops-private",
+    "github_labels": ["P1", "support-bot-health"],
+    "issue_title_prefix": "[support-bot-health]"
+  }
+}
+```
+
+### LaunchAgent 15-minute plist template
+
+Save as `~/Library/LaunchAgents/com.example.support-bot-health.plist` and load with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.support-bot-health.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.support-bot-health</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/USER/dotfiles/script/support-bot-health.sh</string>
+    <string>--auto-heal</string>
+    <string>--alert</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>900</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/USER/.local/state/agent-team/support-bot-health.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/USER/.local/state/agent-team/support-bot-health.err.log</string>
+</dict>
+</plist>
+```
+
+Tests: `bash script/tests/support-bot-health.test.sh` and `bash script/tests/fleet-health-check.test.sh`.
