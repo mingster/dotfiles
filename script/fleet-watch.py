@@ -12410,12 +12410,148 @@ def refused_provider_from_start(start_agent, reason):
     return match.group(1).lower() if match else None
 
 
+REVIEW_RETRY_COOLDOWN_SECONDS = 20 * 60
+REVIEW_RETRY_PER_PASS_CAP = 2
+REVIEW_RUN_LOOKBACK_SECONDS = 6 * 3600
+REVIEW_RUN_META_FETCH_CAP = 10
+REVIEW_RUN_ACTIVE_STATUSES = frozenset(('in_progress', 'queued', 'waiting', 'pending', 'requested'))
+_REVIEW_TIMING_RE = re.compile(r'\breview_timing\b[^\n]*\bpr=(\d+)\s+head=([0-9a-f]{7,40})\b([^\n]*)')
+_REVIEW_TIMING_RESULT_RE = re.compile(r'\bresult=([A-Za-z0-9_-]+)')
+_REVIEW_ENV_PR_RE = re.compile(r'\bPR:\s*(\d+)\b')
+_REVIEW_ENV_HEAD_RE = re.compile(r'\bHEAD_SHA:\s*([0-9a-f]{40})\b')
+
+
+def _review_retry_settings(config):
+    cfg = (config.get('babysit') or {}) if isinstance(config, dict) else {}
+    try:
+        cooldown = int(cfg.get('review_retry_cooldown_seconds', REVIEW_RETRY_COOLDOWN_SECONDS))
+    except (TypeError, ValueError):
+        cooldown = REVIEW_RETRY_COOLDOWN_SECONDS
+    try:
+        cap = int(cfg.get('review_retry_per_pass_cap', REVIEW_RETRY_PER_PASS_CAP))
+    except (TypeError, ValueError):
+        cap = REVIEW_RETRY_PER_PASS_CAP
+    return max(0, cooldown), max(0, cap)
+
+
+def fetch_review_runs(repo, run=None):
+    """Recent Review workflow runs for a repo, or None when gh fails."""
+    if run is None:
+        run = subprocess.run
+    command = [
+        'gh', 'run', 'list', '--repo', repo, '--workflow', 'Review', '--limit', '30',
+        '--json', 'databaseId,workflowName,status,conclusion,headBranch,headSha,createdAt,attempt',
+    ]
+    try:
+        output = run(command, capture_output=True, text=True, timeout=30, check=True)
+        data = json.loads(output.stdout)
+        return data if isinstance(data, list) else None
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+
+
+def parse_review_run_meta(log_text):
+    """Extract PR number, head SHA and timing result from a Review workflow log."""
+    text = str(log_text or '')
+    pr_num, head_sha, result = None, '', ''
+    timing = _REVIEW_TIMING_RE.search(text)
+    if timing:
+        pr_num = int(timing.group(1))
+        head_sha = timing.group(2).lower()
+        res_match = _REVIEW_TIMING_RESULT_RE.search(timing.group(3))
+        if res_match:
+            result = res_match.group(1).lower()
+    if pr_num is None:
+        env_pr = _REVIEW_ENV_PR_RE.search(text)
+        if env_pr:
+            pr_num = int(env_pr.group(1))
+    if not head_sha:
+        env_head = _REVIEW_ENV_HEAD_RE.search(text)
+        if env_head:
+            head_sha = env_head.group(1).lower()
+    if not result and ('result=no_reviewer' in text or 'cross-family reviewer unavailable' in text):
+        result = 'no_reviewer'
+    return {'pr': pr_num, 'head': head_sha, 'result': result}
+
+
+def fetch_review_run_meta(repo, run_id, run=None):
+    """Read PR metadata from a completed Review run log, or None when gh fails."""
+    if run is None:
+        run = subprocess.run
+    command = ['gh', 'run', 'view', str(run_id), '--repo', repo, '--log']
+    try:
+        output = run(command, capture_output=True, text=True, timeout=30, check=True)
+        return parse_review_run_meta(output.stdout)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+
+
+def _review_run_matches_pr(run, meta, number, head, branch):
+    """Return 'exact', 'other', or 'unknown' for whether a Review run belongs to (number, head, branch)."""
+    if not isinstance(run, dict):
+        return 'other'
+    explicit_pr = run.get('pr') if run.get('pr') is not None else run.get('prNumber')
+    if explicit_pr is not None:
+        try:
+            return 'exact' if int(explicit_pr) == int(number) else 'other'
+        except (TypeError, ValueError):
+            pass
+    pull_requests = run.get('pull_requests')
+    if isinstance(pull_requests, list) and pull_requests:
+        nums = [p.get('number') for p in pull_requests if isinstance(p, dict) and p.get('number') is not None]
+        if nums:
+            return 'exact' if any(int(n) == int(number) for n in nums) else 'other'
+    if isinstance(meta, dict):
+        meta_pr = meta.get('pr')
+        meta_head = str(meta.get('head') or '').lower()
+        if meta_pr is not None:
+            try:
+                if int(meta_pr) != int(number):
+                    return 'other'
+            except (TypeError, ValueError):
+                return 'other'
+            if meta_head and head and not (head.startswith(meta_head) or meta_head.startswith(head)):
+                return 'other'
+            return 'exact'
+        if meta_head and head:
+            return 'exact' if (head.startswith(meta_head) or meta_head.startswith(head)) else 'other'
+    run_sha = str(run.get('headSha') or '').lower()
+    run_branch = str(run.get('headBranch') or '')
+    if head and run_sha == head.lower():
+        return 'exact'
+    if branch and run_branch == branch:
+        return 'exact'
+    if run.get('event') == 'workflow_run' or run_branch in ('main', 'master', ''):
+        return 'unknown'
+    return 'other'
+
+
+def _review_stage_over_budget(state, repo, pr_row, head, now):
+    """True when the PR has waited past its Review stage budget at head."""
+    entry = ((state.get('stage_budget') or {}).get(repo) or {}).get(str(pr_row.get('number'))) or {}
+    size = entry.get('size') if entry.get('size') in STAGE_BUDGET_MINUTES else None
+    if size is None:
+        names = {
+            str(lbl.get('name') or '') if isinstance(lbl, dict) else str(lbl)
+            for lbl in (pr_row.get('labels') or [])
+        }
+        size = next((s for s in ('L', 'S') if 'size:' + s in names), 'M')
+    budget = STAGE_BUDGET_MINUTES.get(size) or STAGE_BUDGET_MINUTES['M']
+    if entry.get('head') == head and entry.get('round') and isinstance(entry.get('head_at'), (int, float)):
+        started = float(entry['head_at'])
+    else:
+        started = _checks_green_at(pr_row, head)
+    if started is None:
+        return False
+    return (now - started) > budget['Review'] * 60
+
+
 def babysit_pass(
     config, state, workers=None, dry_run=False, persist_state=None,
     pr_fetch=None, start_worker=None, pick=None, owner_check=None,
     release_worker=None, notify_worker=None, now=None, term_times=None,
     closed_fetch=None, runner_fetch=None, standing_io=None, pr_state_fetch=None, file_issue=None,
-    sibling_fetch=None,
+    sibling_fetch=None, review_runs_fetch=None, review_run_meta_fetch=None, run_rerun=None,
 ):
     """One verifier or one fixer per open PR head. Drafts are skipped. Cap defaults to 2."""
     notices = []
@@ -12459,12 +12595,158 @@ def babysit_pass(
         closed_fetch = fetch_prs if pr_fetch is fetch_open_prs else (lambda _repo: None)
     if runner_fetch is None:
         runner_fetch = fetch_actions_runners
+    if review_runs_fetch is None:
+        review_runs_fetch = fetch_review_runs if pr_fetch is fetch_open_prs else (lambda _repo: None)
+    if review_run_meta_fetch is None:
+        review_run_meta_fetch = fetch_review_run_meta if pr_fetch is fetch_open_prs else (lambda _repo, _run_id: None)
+    if run_rerun is None:
+        run_rerun = run_gh
     _startup, run_id, from_terminal, roots = babysit_settings(config)
     cap = babysit_cap(config)
+    review_retry_cooldown, review_retry_cap = _review_retry_settings(config)
     started = 0
+    review_retried = 0
     picks = {}
     grok_taken = False
     runner_state = {}
+    review_runs_cache = {}
+    review_meta_fetches = {}
+
+    def repo_review_runs(repo_name):
+        if repo_name not in review_runs_cache:
+            try:
+                runs = review_runs_fetch(repo_name)
+            except Exception:
+                runs = None
+            review_runs_cache[repo_name] = runs if isinstance(runs, list) else None
+            if isinstance(runs, list) and not dry_run:
+                live_ids = {str(r.get('databaseId')) for r in runs if isinstance(r, dict) and r.get('databaseId')}
+                meta_book = (state.get('review_run_meta') or {}).get(repo_name)
+                if isinstance(meta_book, dict):
+                    for key in [k for k in meta_book if k not in live_ids]:
+                        del meta_book[key]
+        return review_runs_cache[repo_name]
+
+    def run_meta_for(repo_name, run_row):
+        rid = str(run_row.get('databaseId') or '')
+        if not rid:
+            return None
+        meta_book = state.setdefault('review_run_meta', {}).setdefault(repo_name, {})
+        if rid in meta_book:
+            return meta_book[rid]
+        if str(run_row.get('status') or '').lower() != 'completed':
+            return None
+        if str(run_row.get('conclusion') or '').lower() != 'failure':
+            return None
+        created = _iso_epoch(run_row.get('createdAt'))
+        if created is not None and now - created > REVIEW_RUN_LOOKBACK_SECONDS:
+            return None
+        if review_meta_fetches.get(repo_name, 0) >= REVIEW_RUN_META_FETCH_CAP or pass_deadline_reached():
+            return None
+        review_meta_fetches[repo_name] = review_meta_fetches.get(repo_name, 0) + 1
+        try:
+            meta = review_run_meta_fetch(repo_name, rid)
+        except Exception:
+            meta = None
+        if isinstance(meta, dict):
+            meta_book[rid] = meta
+            return meta
+        return None
+
+    def maybe_retry_review(repo_name, pr_row, head):
+        """Rerun a stalled PR's failed/skipped Review run when a reviewer is eligible again.
+
+        Returns True when this PR was handled (retried or explicitly skipped for retry state).
+        Returns False to fall through to the ordinary `skip pending` line."""
+        nonlocal review_retried
+        number = pr_row.get('number')
+        branch = pr_row.get('headRefName') or ''
+        retry_book = (state.get('review_retry') or {}).get(repo_name) or {}
+        last = retry_book.get(str(number)) or {}
+        if last.get('head') == head and now - float(last.get('at') or 0) < review_retry_cooldown:
+            lines.append(_babysit_line(repo_name, number, head, 'skip', 'review-retry-cooldown'))
+            log_bits.append('review_retry_cooldown=%s' % number)
+            return True
+        runs = repo_review_runs(repo_name)
+        if runs is None:
+            return False
+        ordered = sorted(
+            [r for r in runs if isinstance(r, dict) and r.get('databaseId')],
+            key=lambda r: (_iso_epoch(r.get('createdAt')) or 0, int(r.get('databaseId') or 0)),
+            reverse=True,
+        )
+        matched = []
+        for run_row in ordered:
+            run_status = str(run_row.get('status') or '').lower()
+            if run_status in REVIEW_RUN_ACTIVE_STATUSES:
+                match = _review_run_matches_pr(run_row, None, number, head, branch)
+                if match in ('exact', 'unknown'):
+                    lines.append(_babysit_line(repo_name, number, head, 'skip', 'review-run-active'))
+                    log_bits.append('review_run_active=%s' % number)
+                    return True
+                continue
+            match = _review_run_matches_pr(run_row, None, number, head, branch)
+            meta = None
+            if match == 'unknown' and str(run_row.get('conclusion') or '').lower() == 'failure':
+                meta = run_meta_for(repo_name, run_row)
+                match = _review_run_matches_pr(run_row, meta, number, head, branch)
+            elif match == 'exact' and str(run_row.get('conclusion') or '').lower() == 'failure':
+                if not (run_row.get('result') or run_row.get('reason')):
+                    meta = run_meta_for(repo_name, run_row)
+            if match == 'exact':
+                matched.append((run_row, meta))
+        if not matched:
+            if _review_stage_over_budget(state, repo_name, pr_row, head, now):
+                lines.append(_babysit_line(repo_name, number, head, 'skip', 'review-no-rerun-target'))
+                log_bits.append('review_retry_no_run=%s' % number)
+                return True
+            return False
+        latest_run, latest_meta = matched[0]
+        conclusion = str(latest_run.get('conclusion') or '').lower()
+        if str(latest_run.get('status') or '').lower() != 'completed' or conclusion not in ('failure', 'skipped'):
+            return False
+        result_tag = str((latest_meta or {}).get('result') or latest_run.get('result') or latest_run.get('reason') or '').lower()
+        is_no_reviewer = result_tag == 'no_reviewer'
+        over_budget = _review_stage_over_budget(state, repo_name, pr_row, head, now)
+        if not is_no_reviewer and not over_budget:
+            return False
+        if review_retried >= review_retry_cap:
+            lines.append(_babysit_line(repo_name, number, head, 'skip', 'review-retry-cap'))
+            log_bits.append('review_retry_cap=%s' % number)
+            return True
+        if pass_deadline_reached():
+            lines.append(_babysit_line(repo_name, number, head, 'skip', 'review-retry-deadline'))
+            log_bits.append('review_retry_deadline=%s' % number)
+            return True
+        builder = builder_pair(pr_row, workers)
+        avoid_fam = _avoid_family(builder) if builder else None
+        picked = cached_pick('reviewer', avoid_fam)
+        chosen = choose_pick(picked, avoid=builder)
+        if not chosen:
+            lines.append(_babysit_line(repo_name, number, head, 'skip', 'review-no-reviewer'))
+            log_bits.append('review_retry_no_reviewer=%s' % number)
+            return True
+        reason = 'no_reviewer' if is_no_reviewer else 'review_over_budget'
+        target_id = str(latest_run.get('databaseId'))
+        detail = 'run=%s reason=%s reviewer=%s/%s' % (target_id, reason, chosen[0], chosen[1])
+        if dry_run:
+            review_retried += 1
+            lines.append(_babysit_line(repo_name, number, head, 'review-retry', detail))
+            log_bits.append('review_retry=%s' % number)
+            return True
+        rc = run_rerun(['gh', 'run', 'rerun', target_id, '--repo', repo_name])
+        entry = {'head': head, 'at': now, 'run_id': target_id, 'reason': reason, 'ok': rc == 0}
+        state.setdefault('review_retry', {}).setdefault(repo_name, {})[str(number)] = entry
+        if rc == 0:
+            review_retried += 1
+            lines.append(_babysit_line(repo_name, number, head, 'review-retry', detail))
+            log_bits.append('review_retry=%s' % number)
+        else:
+            lines.append(_babysit_line(repo_name, number, head, 'skip', 'review-retry-failed'))
+            log_bits.append('review_retry_fail=%s:%s' % (number, target_id))
+        if persist_state:
+            persist_state()
+        return True
 
     def review_gate_open(pr_row, repo_name):
         """Review: PASS at head, or the repo has no online review runner (one API call per repo per pass)."""
@@ -12824,6 +13106,10 @@ def babysit_pass(
             lines.append(_babysit_line(repo, number, head, 'skip', detail))
             continue
         else:
+            if (status == 'SUCCESS' and not review_passed_at_head(pr_row)
+                    and not needs_fix and not verdict_posted_for_head(pr_row)
+                    and maybe_retry_review(repo, pr_row, head)):
+                continue
             lines.append(_babysit_line(repo, number, head, 'skip', 'pending'))
             continue
         if kind == 'verifier' and body_gate_blocks_verifier(
@@ -16731,6 +17017,8 @@ def _main():
         config, state, workers, persist_state=persist_scan_state,
         now=now, term_times=term_times, pr_fetch=fetch_once, closed_fetch=closed_from_pass,
         pr_state_fetch=fetch_open_prs, sibling_fetch=sibling_run_workers,
+        review_runs_fetch=fetch_review_runs, review_run_meta_fetch=fetch_review_run_meta,
+        run_rerun=run_gh,
     )
     for line in babysit_lines:
         print(line)
