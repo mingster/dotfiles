@@ -13,8 +13,10 @@
 # One start per "<repo>#<issue>|<role>" at a time: a mkdir lock under WORKER_STARTUP_LOCK_DIR (default
 # ~/.local/state/agent-team/startup-locks), taken before any other check and freed when Orca returns the dispatch id or on any
 # earlier exit. Held: exit 2 (#2452).
-# A --run start skips the repo pull after a recent clean one (#2524); --host-check always pulls. Placed on another host it skips
-# this host's pull and pin check: start-remote-worker.sh pulls that host or refuses the start (#2704). --force-pull always pulls here.
+# A --run start always strictly fast-forwards ~/dotfiles and the target project repo on the worker host under pull_lock,
+# never letting the TTL cache bypass them (#3097). Other secondary repos honor FLEET_PULL_TTL_SEC; --host-check always pulls.
+# Placed on another host it skips this host's pull and pin check: start-remote-worker.sh pulls that host or refuses the start (#2704).
+# --force-pull always pulls here too.
 # --pr N with --name and --repo checks out that open pull request's head branch (tracking origin) instead of a new branch (#2508),
 # fetched in the remote host's checkout first when placed there. --repo owner/name is the Orca repo whose origin matches.
 # A closed, merged, or fork PR is refused, and so is a branch a live worker has checked out (the refusal names that worker).
@@ -268,37 +270,130 @@ while True:
 }
 pull_unlock() { exec 9>&-; }
 
+FLEET_PULL_SKIPPED=0
 fleet_pull_local_repos() {
   local d b strict=${WORKER_STARTUP_STRICT_PULL:-0}
+  FLEET_PULL_SKIPPED=0
   for d in "$@"; do
     d=${d/#\~/$HOME}
     pull_lock "$d"
     if [ ! -e "$d/.git" ]; then
       [ "$strict" = 1 ] && die "missing repo $d"
+      FLEET_PULL_SKIPPED=1
       echo "skip $d (missing)" >&2
       continue
     fi
-    b=$(git -C "$d" branch --show-current)
+    b=$(git -C "$d" branch --show-current 2>/dev/null || true)
     if [ "$b" != main ]; then
       [ "$strict" = 1 ] && die "repo $d not on main (on ${b:-detached})"
-      echo "skip $d (on $b)" >&2
+      FLEET_PULL_SKIPPED=1
+      echo "skip $d (on ${b:-detached})" >&2
       continue
     fi
     if [ -n "$(git -C "$d" status --porcelain --untracked-files=no)" ]; then
       [ "$strict" = 1 ] && die "repo $d is dirty"
+      FLEET_PULL_SKIPPED=1
       echo "skip $d (dirty)" >&2
       continue
     fi
     git -C "$d" fetch -q origin 9>&- || die "fetch failed for $d"
     if git -C "$d" merge --ff-only -q origin/main >/dev/null 2>&1 9>&-; then
       behind=$(git -C "$d" rev-list --count HEAD..origin/main 2>/dev/null || echo 1)
-      [ "${behind:-1}" = 0 ] || die "repo $d still behind origin/main after pull"
+      [ "${behind:-1}" = 0 ] || die "repo $d still behind origin/main after pull (not fast-forward)"
       echo "ok   $d $(git -C "$d" rev-parse --short HEAD)"
     else
       die "not fast-forward $d (fix manually; no merge/reset/stash here)"
     fi
   done
   pull_unlock
+}
+
+resolve_dotfiles_dir() {
+  expand_tilde "${DOTFILES_DIR:-$HOME/dotfiles}"
+}
+
+canonical_dir_key() { # <path> -> physical path when it exists, else normalized path
+  local p
+  p=$(expand_tilde "$1")
+  p=${p%/}
+  if [ -d "$p" ]; then
+    (cd "$p" 2>/dev/null && pwd -P) || printf '%s' "$p"
+  else
+    printf '%s' "$p"
+  fi
+}
+
+dir_in_list() { # <dir> [dir...]
+  local needle item
+  needle=$(canonical_dir_key "$1")
+  shift
+  for item in "$@"; do
+    [ "$(canonical_dir_key "$item")" != "$needle" ] || return 0
+  done
+  return 1
+}
+
+resolve_target_repo_dir() { # <repo_sel> <worktree_path> [role]
+  local sel=${1:-} wt=${2:-} role=${3:-} dir='' json id path origin slug common
+  if [ -n "${PR_GIT_DIR:-}" ]; then
+    printf '%s\n' "$(expand_tilde "$PR_GIT_DIR")"
+    return 0
+  fi
+  if [ -n "$sel" ]; then
+    case "$sel" in
+      id:*)
+        id=${sel#id:}
+        json=$("$orca" repo list --json 2>/dev/null) || json=
+        dir=$(jq -r --arg id "$id" '.result.repos[]? | select(.id == $id) | .path // empty' <<<"$json" 2>/dev/null | head -1 || true)
+        [ -n "$dir" ] || die "missing repo for --repo $sel"
+        printf '%s\n' "$(expand_tilde "$dir")"
+        return 0 ;;
+      path:*)
+        printf '%s\n' "$(expand_tilde "${sel#path:}")"
+        return 0 ;;
+      /*|.*|~*)
+        printf '%s\n' "$(expand_tilde "$sel")"
+        return 0 ;;
+      */*)
+        if [ -e "$sel" ]; then
+          printf '%s\n' "$(expand_tilde "$sel")"
+          return 0
+        fi
+        json=$("$orca" repo list --json 2>/dev/null) || json=
+        while IFS=$'\t' read -r id path; do
+          [ -n "$id" ] && [ -n "$path" ] && [ -d "$path" ] || continue
+          origin=$(git -C "$path" config --get remote.origin.url 2>/dev/null) || continue
+          slug=$(printf '%s' "$origin" | sed -nE 's#^(git@[^:/]+:|[A-Za-z+]+://[^/]+/)([^/]+/[^/]+)$#\2#p' | sed -E 's#\.git$##')
+          [ "$slug" = "$sel" ] || continue
+          printf '%s\n' "$(expand_tilde "$path")"
+          return 0
+        done < <(jq -r '.result.repos[]? | select(.id != null and .path != null) | [.id, .path] | @tsv' <<<"$json" 2>/dev/null || true)
+        die "missing repo for --repo $sel" ;;
+      *)
+        if [[ "$sel" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+          json=$("$orca" repo list --json 2>/dev/null) || json=
+          dir=$(jq -r --arg id "$sel" '.result.repos[]? | select(.id == $id) | .path // empty' <<<"$json" 2>/dev/null | head -1 || true)
+          [ -n "$dir" ] || die "missing repo for --repo $sel"
+          printf '%s\n' "$(expand_tilde "$dir")"
+          return 0
+        fi
+        printf '%s\n' "$(expand_tilde "$sel")"
+        return 0 ;;
+    esac
+  fi
+  if [ "$role" != muggle ] && [ -n "$wt" ]; then
+    wt=$(expand_tilde "$wt")
+    if [ -e "$wt/.git" ]; then
+      common=$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+      if [ -n "$common" ]; then
+        printf '%s\n' "$(dirname "$common")"
+        return 0
+      fi
+    fi
+    printf '%s\n' "$wt"
+    return 0
+  fi
+  return 0
 }
 
 repo_ready_for_tooling() { # <repo_dir> — same bar as fleet-pull: clean checkout on main
@@ -598,22 +693,26 @@ fleet_pull_stamp() { # <key>: record a clean pull now
   mkdir -p "$(dirname "$f")" && printf '%s %s\n' "$(date +%s)" "$1" >"$f.$$" && mv -f "$f.$$" "$f" || rm -f "$f.$$"
 }
 
-host_check() {
+host_check() { # [required_repo...]
   need_cmd jq
-  local cfg pull=1
+  local cfg pull=1 req_in=("$@") req=() secondary=() repos=() tooling=() r any_skipped=0
+  for r in "${req_in[@]+"${req_in[@]}"}"; do
+    [ -n "$r" ] || continue
+    if [ "${#req[@]}" -eq 0 ] || ! dir_in_list "$r" "${req[@]}"; then
+      req+=("$r")
+    fi
+  done
   cfg=$(resolve_fleet_pull_config)
-  if [ -n "$fleet_pull_cache" ] && [ "${WORKER_STARTUP_STRICT_PULL:-0}" != 1 ] && [ -f "$cfg" ] \
+  [ -f "$cfg" ] || die "missing config $cfg (copy fleet-pull.config.example.json)"
+  # Mandatory repos (~/dotfiles and the target project repo on every worker start) always strictly fast-forward,
+  # bypassing the TTL cache (#3097).
+  if [ "${#req[@]}" -gt 0 ]; then
+    WORKER_STARTUP_STRICT_PULL=1 fleet_pull_local_repos "${req[@]}"
+  fi
+  if [ -n "$fleet_pull_cache" ] && [ "${WORKER_STARTUP_STRICT_PULL:-0}" != 1 ] \
     && fleet_pull_fresh "$(fleet_pull_key "$cfg")"; then
     pull=
   fi
-  if [ -n "$pull" ]; then
-    if { [ -z "${FLEET_PULL_CONFIG:-}" ] || [ -n "${AGENT_STATE_DIR:-}" ]; } && [ -e "$agent_state_dir/.git" ]; then
-      fleet_pull_local_repos "$agent_state_dir"
-    fi
-    cfg=$(resolve_fleet_pull_config)
-  fi
-  [ -f "$cfg" ] || die "missing config $cfg (copy fleet-pull.config.example.json)"
-  local repos=() r
   while IFS= read -r r; do
     [ -n "$r" ] && repos+=("$r")
   done < <(jq -r '(.repos // [])[]' "$cfg")
@@ -621,13 +720,34 @@ host_check() {
     repos+=("$REMOTE_REPO")
   fi
   [ "${#repos[@]}" -gt 0 ] || die "no repos in $cfg"
-  if [ -n "$pull" ]; then
-    fleet_pull_local_repos "${repos[@]}"
-    fleet_pull_stamp "$(fleet_pull_key "$cfg")"
-  else
-    echo "fleet-pull: skipped, last clean pull ${fleet_pull_age}s ago (FLEET_PULL_TTL_SEC=${FLEET_PULL_TTL_SEC:-180}; --force-pull to pull)" >&2
-  fi
   for r in "${repos[@]}"; do
+    if [ "${#req[@]}" -eq 0 ] || ! dir_in_list "$r" "${req[@]}"; then
+      secondary+=("$r")
+    fi
+  done
+  if [ -n "$pull" ]; then
+    if { [ -z "${FLEET_PULL_CONFIG:-}" ] || [ -n "${AGENT_STATE_DIR:-}" ]; } && [ -e "$agent_state_dir/.git" ]; then
+      if [ "${#req[@]}" -eq 0 ] || ! dir_in_list "$agent_state_dir" "${req[@]}"; then
+        fleet_pull_local_repos "$agent_state_dir"
+        [ "$FLEET_PULL_SKIPPED" = 0 ] || any_skipped=1
+      fi
+    fi
+    if [ "${#secondary[@]}" -gt 0 ]; then
+      fleet_pull_local_repos "${secondary[@]}"
+      [ "$FLEET_PULL_SKIPPED" = 0 ] || any_skipped=1
+    fi
+    # Never stamp when any repo was skipped (#3097).
+    if [ "$any_skipped" = 0 ]; then
+      fleet_pull_stamp "$(fleet_pull_key "$cfg")"
+    fi
+  elif [ "${#secondary[@]}" -gt 0 ]; then
+    echo "fleet-pull: skipped secondary repos, last clean pull ${fleet_pull_age}s ago (FLEET_PULL_TTL_SEC=${FLEET_PULL_TTL_SEC:-180}; --force-pull to pull)" >&2
+  fi
+  tooling=("${repos[@]}")
+  for r in "${req[@]+"${req[@]}"}"; do
+    dir_in_list "$r" "${tooling[@]}" || tooling+=("$r")
+  done
+  for r in "${tooling[@]}"; do
     r=${r/#\~/$HOME}
     pull_lock "$r"
     repo_ready_for_tooling "$r" || continue
@@ -2021,7 +2141,7 @@ start_repo_slug() { # <repo_sel> <worktree>
     [ -n "$dir" ] || continue
     dir=$(expand_tilde "$dir")
     # Only remote URLs (git@host:o/r, scheme://host/o/r) name a repo; a local path origin does not.
-    slug=$(git -C "$dir" remote get-url origin 2>/dev/null \
+    slug=$(git -C "$dir" config --get remote.origin.url 2>/dev/null \
       | sed -nE 's#^(git@[^:/]+:|[A-Za-z+]+://[^/]+/)([^/]+/[^/]+)$#\2#p; ' | sed -E 's#\.git$##') || slug=
     [ -z "$slug" ] || { printf '%s' "$slug"; return 0; }
   done
@@ -2272,7 +2392,7 @@ pr_repo_slug() { # <repo selector>
   [ -n "$dir" ] || die "--pr cannot resolve --repo $sel"
   [ -d "$dir" ] || die "--pr cannot resolve --repo $sel"
   PR_GIT_DIR=$dir
-  origin=$(git -C "$dir" remote get-url origin 2>/dev/null) || origin=
+  origin=$(git -C "$dir" config --get remote.origin.url 2>/dev/null) || origin=
   slug=$(printf '%s' "$origin" | sed -nE 's#^(git@[^:/]+:|[A-Za-z+]+://[^/]+/)([^/]+/[^/]+)$#\2#p' | sed -E 's#\.git$##')
   [ -n "$slug" ] || die "--pr cannot read owner/name from $dir"
   printf '%s\n' "$slug"
@@ -2583,7 +2703,13 @@ run_mode() {
     fi
     [ -n "$worktree_sel" ] || usage_run
     [ -n "$from" ] || die "need --from or ORCA_TERMINAL_HANDLE"
-    host_check >&2
+    local retry_req=("$(resolve_dotfiles_dir)") retry_wt='' retry_target=''
+    case "$worktree_sel" in
+      path:*) retry_wt=${worktree_sel#path:} ;;
+    esac
+    retry_target=$(resolve_target_repo_dir "" "$retry_wt" "$(role_from_title "$title" || true)")
+    [ -z "$retry_target" ] || retry_req+=("$retry_target")
+    host_check "${retry_req[@]}" >&2
     if [ "$agent" = antigravity ] && ! agy_usable "$(agy_host_label '')"; then
       agy_host_rule before "$(agy_host_label '')" '' "$title"
     fi
@@ -2768,10 +2894,19 @@ run_mode() {
   fi
 
   # The host is known now, so only the host the worker lands on is pulled (#2704).
+  # On this host, ~/dotfiles and the target project repo always strictly fast-forward (#3097).
   if [ -z "$force_pull" ] && is_other_host "$environment"; then
     echo "fleet-pull: skipped on this host, the worker starts on $environment (pulled there before the start)" >&2
   else
-    host_check
+    local required_repos=("$(resolve_dotfiles_dir)") target_repo_dir=''
+    if is_other_host "$environment"; then
+      target_repo_dir=$(resolve_target_repo_dir "$repo" "$wt" "$start_role" 2>/dev/null || true)
+      [ -n "$target_repo_dir" ] && [ -e "$target_repo_dir/.git" ] && required_repos+=("$target_repo_dir")
+    else
+      target_repo_dir=$(resolve_target_repo_dir "$repo" "$wt" "$start_role")
+      [ -z "$target_repo_dir" ] || required_repos+=("$target_repo_dir")
+    fi
+    host_check "${required_repos[@]}"
   fi
 
   local placed_host=${environment:-${WORKER_STARTUP_PLACED_HOST:-${on_raw:-$(this_host_name)}}}
@@ -2787,6 +2922,13 @@ run_mode() {
     case "$repo" in
       id:*) ;;
       path:*) export REMOTE_REPO="${repo#path:}" ;;
+      /*|.*|~*) export REMOTE_REPO="$repo" ;;
+      */*)
+        if [ -e "$repo" ]; then
+          export REMOTE_REPO="$repo"
+        elif ! is_other_host "$environment" && [ -n "${target_repo_dir:-}" ]; then
+          export REMOTE_REPO="$target_repo_dir"
+        fi ;;
       *) export REMOTE_REPO="$repo" ;;
     esac
   fi
@@ -2816,7 +2958,7 @@ run_mode() {
       esac
     fi
     if [ -z "$ref_repo" ] && [ -n "$dir" ]; then
-      origin=$(git -C "$dir" remote get-url origin 2>/dev/null) || origin=
+      origin=$(git -C "$dir" config --get remote.origin.url 2>/dev/null) || origin=
       # Only remote URLs (git@host:o/r, scheme://host/o/r) name a repo; a local path origin does not.
       ref_repo=$(printf '%s' "$origin" | sed -nE 's#^(git@[^:/]+:|[A-Za-z+]+://[^/]+/)([^/]+/[^/]+)$#\2#p; ' | sed -E 's#\.git$##')
     fi

@@ -53,6 +53,10 @@ printf '{"hosts":["remote-host"],"repos":["%s"],"host_caps":{"remote-host":4}}' 
 git init -q -b main "$tmp/origin"
 git -C "$tmp/origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
 git clone -q "$tmp/origin" "$tmp/wt"
+git init -q -b main "$tmp/dotfiles-origin"
+git -C "$tmp/dotfiles-origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+git clone -q "$tmp/dotfiles-origin" "$HOME/dotfiles"
+export DOTFILES_DIR="$HOME/dotfiles"
 
 run_start() { # <brief first line> [extra worker-startup args]: leaves the stub orca calls in $tmp/orca.log
   local line=$1; shift

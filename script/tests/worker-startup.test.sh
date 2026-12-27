@@ -576,9 +576,9 @@ WORKER_PLACEMENT_RECENT_FILE="$tmp/bind-recent.json" orca_stub="$tmp/orca-bind-o
 [ "$(jq -r '.starts[-1].dispatch // empty' "$tmp/bind-at-show.json" 2>/dev/null)" = ctx_9495d9c62de4 ] \
   && ok || bad "the claim is bound before the readiness wait ($(cat "$tmp/bind-at-show.json" 2>&1))"
 # Short Refs #N: owner/repo comes from the origin of --repo id:<id> or a bare directory path
-mkdir -p "$tmp/gh-repo"
-git -C "$tmp/gh-repo" init -q
-git -C "$tmp/gh-repo" remote add origin git@github.com:acme/widgets.git
+make_repo "$tmp/gh-repo" "$tmp/gh-repo.git"
+git -C "$tmp/gh-repo" remote set-url origin git@github.com:acme/widgets.git
+git -C "$tmp/gh-repo" config url."$tmp/gh-repo.git".insteadOf git@github.com:acme/widgets.git
 sed 's#^Refs \#1#Refs \#817#' "$spec_file" >"$tmp/spec-short.txt"
 dispatch_run "$tmp/spec-short.txt" id:repo_gh
 grep -qE '^817'$'\t''[0-9T:Z-]+'$'\t''acme/widgets'$'\t''fullstack-dev$' "$TEAM_AUDIT_DISPATCHES" \
@@ -705,10 +705,10 @@ env -u BASH_ENV \
   PATH="$helper_dir:$run_path" ORCA_CLI_COMMAND="$orca_stub" \
   FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
   bash --noprofile --norc "$helper_dir/worker-startup.sh" --run run_y --spec "$spec_file" --title "#1|release-manager" --agent cursor --model composer-2.5 \
-  --from term_coord --worktree-path /abs/wt 2>"$tmp/cursor.err"
+  --from term_coord --worktree-path "$clean" 2>"$tmp/cursor.err"
 ec=$?
 set -e
-[ "$ec" = 0 ] && ok || bad "cursor run exits 0 ($ec)"
+[ "$ec" = 0 ] && ok || bad "cursor run exits 0 ($ec) $(cat "$tmp/cursor.err")"
 grep -q -- '--run run_y' "$tmp/cursor.args" && grep -q composer-2.5 "$tmp/cursor.args" && ok || bad "cursor helper args"
 
 # Cursor receives the same Finish block: a PR stays in review, and no PR goes to Done.
@@ -718,7 +718,7 @@ env -u BASH_ENV \
   PATH="$helper_dir:$run_path" ORCA_CLI_COMMAND="$orca_stub" \
   FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
   bash --noprofile --norc "$helper_dir/worker-startup.sh" --run run_cursor_fin --spec "$nofin_spec" --title "#1|release-manager" --agent cursor --model composer-2.5 \
-  --from term_coord --worktree-path /abs/wt 2>"$tmp/cursor-fin.err"
+  --from term_coord --worktree-path "$clean" 2>"$tmp/cursor-fin.err"
 ec_cfin=$?
 set -e
 [ "$ec_cfin" = 0 ] && ok || bad "cursor no-Finish brief exits 0 ($ec_cfin) $(cat "$tmp/cursor-fin.err")"

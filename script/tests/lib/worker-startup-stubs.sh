@@ -111,6 +111,10 @@ origin_commit() { # <bare.git> — second commit on main (clone may not check ou
   rm -rf "$w"
 }
 
+# Seed a clean bare-backed ~/dotfiles checkout so strict worker startup fast-forward passes in tests (#3097).
+make_repo "$HOME/dotfiles" "$tmp/dotfiles.git"
+export DOTFILES_DIR="$HOME/dotfiles"
+
 # Orca stub, placement config and load sensor, and the good brief in $spec_file.
 setup_orca_fixtures() {
 # --- orca stub + --run: records worker-start; delegates start-cursor-worker path ---

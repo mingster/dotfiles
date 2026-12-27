@@ -61,6 +61,10 @@ printf '{"hosts":[],"repos":["%s"]}' "$tmp/wt" >"$tmp/cfg.json"
 git init -q -b main "$tmp/origin"
 git -C "$tmp/origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
 git clone -q "$tmp/origin" "$tmp/wt"
+git init -q -b main "$tmp/dotfiles-origin"
+git -C "$tmp/dotfiles-origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+git clone -q "$tmp/dotfiles-origin" "$HOME/dotfiles"
+export DOTFILES_DIR="$HOME/dotfiles"
 printf 'Refs #7\n\nGrill approved: owner "go" 2026-12-02\n\n## Acceptance\n- done\n\n## Allowed files\n- src/example.sh\n\n## Out of scope\n- none\n\n## Verify\n`bash script/checks-local.sh`\n' >"$tmp/brief.md"
 
 start() { # <log name> [title]: runs one start in the foreground, returns its exit code
@@ -210,8 +214,8 @@ ORCA_CLI_COMMAND="$tmp/orca" ORCA_LOG="$tmp/orca.log" WT_PATH="$tmp/wt" USAGE_GA
 check "id: for a path: repo's lock is refused with exit 2" "$?" 2
 check "id: and path: share one lock (no start)" "$(starts)" 0
 rm -rf "$locks/$key"
-mkdir -p "$tmp/work/a/b" "$tmp/work/a_b"
-for d in "$tmp/work/a/b" "$tmp/work/a_b"; do git init -q -b main "$d"; done
+mkdir -p "$tmp/work/a"
+for d in "$tmp/work/a/b" "$tmp/work/a_b"; do git clone -q "$tmp/origin" "$d"; done
 kb=$(sha "$(cd "$tmp/work/a/b" && pwd -P)#7|fullstack-dev")
 ka=$(sha "$(cd "$tmp/work/a_b" && pwd -P)#7|fullstack-dev")
 check "/work/a/b and /work/a_b hash to different keys" "$([ "$ka" != "$kb" ] && echo differ || echo same)" differ

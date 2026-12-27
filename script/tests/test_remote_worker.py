@@ -47,15 +47,22 @@ elif a[:2] == ['terminal', 'create']:
         print('Orca server unreachable', file=sys.stderr)
         sys.exit(1)
     # The remote user's shell is unknown (bash, zsh or dash as /bin/sh), so the preflight must be POSIX: run it under dash.
-    code = subprocess.run([os.environ['REMOTE_SHELL'], '-c', value('--command')],
-                          env=dict(os.environ, HOME=str(home), PATH=str(home / 'bin'))).returncode
-    (home / 'exit').write_text(str(code))
+    proc = subprocess.run([os.environ['REMOTE_SHELL'], '-c', value('--command')],
+                          env=dict(os.environ, HOME=str(home), PATH=str(home / 'bin')),
+                          capture_output=True, text=True)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    (home / 'term-tail').write_text((proc.stdout or '') + (proc.stderr or ''))
+    (home / 'exit').write_text(str(proc.returncode))
     reply({'terminal': {'handle': 'term_fixture'}})
 elif a[:2] == ['terminal', 'wait']:
     w = {'satisfied': True, 'status': 'exited', 'exitCode': int((home / 'exit').read_text())}
     if os.environ.get('WAIT_MODE') == 'unknown': w.pop('exitCode')
     if os.environ.get('WAIT_MODE') == 'timeout': w.update(satisfied=False, status='running')
     reply({'wait': w})
+elif a[:2] == ['terminal', 'read']:
+    tail = (home / 'term-tail').read_text().splitlines() if (home / 'term-tail').exists() else []
+    reply({'terminal': {'tail': tail}})
 elif a[:2] == ['terminal', 'close']: reply({})
 elif a[:2] == ['orchestration', 'worker-start']:
     assert value('--on') == 'fixture-environment'
@@ -65,10 +72,28 @@ else: sys.exit(99)
         stub.chmod(0o700)
         self.gate = self.home / 'gate.py'
         self.gate.write_text('import sys\nsys.exit(0)\n')
+        (self.home / 'dotfiles/.git').mkdir(parents=True)
+        self.write_git_stub()
         self.env = dict(os.environ, ORCA_CLI_COMMAND=str(stub), REMOTE_FIXTURE=str(self.home),
                         USAGE_GATE_CLI=str(self.gate), REMOTE_SHELL=shutil.which('dash') or '/bin/sh',
                         AGY_UNAVAILABLE_STATE=str(self.home / 'agy-unavailable.json'),
                         FLEET_WATCH_CONFIG=str(self.home / 'no-fleet.json'))
+
+    def write_git_stub(self, extra=''):
+        git = self.bin / 'git'
+        git.write_text(
+            '#!/bin/sh\n'
+            'echo "$@" >> "$HOME/git-calls"\n'
+            f'{extra}\n'
+            'case "$*" in\n'
+            '  *"branch --show-current"*) echo main ;;\n'
+            '  *"status --porcelain"*) ;;\n'
+            '  *"rev-list --count"*) echo 0 ;;\n'
+            '  *"rev-parse --path-format=absolute --git-common-dir"*) exit 1 ;;\n'
+            'esac\n'
+            'exit 0\n'
+        )
+        git.chmod(0o700)
 
     def launch(self, agent='antigravity', worktree='path:/srv/fixture'):
         return subprocess.run(['bash', str(ROOT / 'script/start-remote-worker.sh'),
@@ -155,15 +180,16 @@ else: sys.exit(99)
     def test_target_host_updates_dotfiles_and_links_the_preset_before_dispatch(self):
         (self.bin / 'agy').write_text('#!/bin/sh\nexit 0\n')
         (self.bin / 'agy').chmod(0o700)
-        (self.bin / 'git').write_text('#!/bin/sh\necho "$@" >> "$HOME/git-calls"\nexit 0\n')
-        (self.bin / 'git').chmod(0o700)
         setup = self.home / 'dotfiles/script/setup-orca.sh'
-        setup.parent.mkdir(parents=True)
+        setup.parent.mkdir(parents=True, exist_ok=True)
         setup.write_text(': > "$HOME/preset-linked"\n')
         (self.bin / 'bash').symlink_to('/bin/bash')
         result = self.launch()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('pull', (self.home / 'git-calls').read_text())
+        git_calls = (self.home / 'git-calls').read_text()
+        self.assertIn('fetch -q origin', git_calls)
+        self.assertIn('merge --ff-only -q origin/main', git_calls)
+        self.assertIn('rev-list --count HEAD..origin/main', git_calls)
         self.assertTrue((self.home / 'preset-linked').exists())
 
     def grok_fixture(self, trust_rc=0):
@@ -171,13 +197,19 @@ else: sys.exit(99)
             (self.bin / name).write_text('#!/bin/sh\nexit 0\n')
             (self.bin / name).chmod(0o700)
         (self.bin / 'bash').symlink_to('/bin/bash')
-        (self.home / 'dotfiles').mkdir(parents=True)
+        (self.home / 'dotfiles/.git').mkdir(parents=True, exist_ok=True)
         # grok-trust.sh appears only when the dotfiles pull runs, as on a host that has not pulled this change yet.
         (self.home / 'trust-body').write_text(f'echo "$@" >> "$HOME/order"\nexit {trust_rc}\n')
         (self.bin / 'git').write_text(
             '#!/bin/sh\necho "git $@" >> "$HOME/order"\n'
-            'mkdir -p "$HOME/dotfiles/script"\n'
-            'cp "$HOME/trust-body" "$HOME/dotfiles/script/grok-trust.sh"\n')
+            'case "$*" in\n'
+            '  *"branch --show-current"*) echo main ;;\n'
+            '  *"status --porcelain"*) ;;\n'
+            '  *"rev-list --count"*) echo 0 ;;\n'
+            '  *"merge --ff-only"*) mkdir -p "$HOME/dotfiles/script"; cp "$HOME/trust-body" "$HOME/dotfiles/script/grok-trust.sh" ;;\n'
+            '  *"rev-parse --path-format=absolute --git-common-dir"*) exit 1 ;;\n'
+            'esac\n'
+            'exit 0\n')
         (self.bin / 'git').chmod(0o700)
         (self.bin / 'cp').symlink_to('/bin/cp')
         (self.bin / 'mkdir').symlink_to('/bin/mkdir')
@@ -187,8 +219,9 @@ else: sys.exit(99)
         result = self.launch(agent='grok', worktree='path:/srv/fixture dir')
         self.assertEqual(result.returncode, 0, result.stderr)
         order = (self.home / 'order').read_text().splitlines()
-        self.assertEqual(order[-1], '/srv/fixture dir')
-        self.assertTrue(any(line.startswith('git ') and 'pull' in line for line in order[:-1]))
+        trust_idx = order.index('/srv/fixture dir')
+        pull_idx = next(i for i, line in enumerate(order) if line.startswith('git ') and 'merge --ff-only' in line)
+        self.assertLess(pull_idx, trust_idx)
 
     def test_failed_grok_trust_refuses_dispatch(self):
         self.grok_fixture(trust_rc=1)
@@ -204,11 +237,10 @@ else: sys.exit(99)
 
     def locked_dotfiles(self):
         (self.bin / 'agy').write_text('#!/bin/sh\nexit 0\n')
-        (self.bin / 'git').write_text('#!/bin/sh\necho "$@" >> "$HOME/git-calls"\ncase "$*" in *show-current) echo main ;; esac\n')
-        for name in ('agy', 'git'):
-            (self.bin / name).chmod(0o700)
+        (self.bin / 'agy').chmod(0o700)
+        self.write_git_stub()
         (self.bin / 'python3').symlink_to(sys.executable)
-        (self.home / 'dotfiles/.git').mkdir(parents=True)
+        (self.home / 'dotfiles/.git').mkdir(parents=True, exist_ok=True)
         return self.home / 'dotfiles/.git/fleet-pull.lock'
 
     def test_a_busy_pull_lock_exits_4_without_a_pull_or_dispatch(self):
@@ -221,7 +253,9 @@ else: sys.exit(99)
             result = self.launch()
         self.assertEqual(result.returncode, 4, result.stderr)
         self.assertIn('pull lock busy', result.stderr)
-        self.assertNotIn(' pull ', (self.home / 'git-calls').read_text())
+        git_calls = (self.home / 'git-calls').read_text()
+        self.assertNotIn('fetch -q origin', git_calls)
+        self.assertNotIn('merge --ff-only', git_calls)
         calls = [json.loads(line)[:2] for line in self.log.read_text().splitlines()]
         self.assertEqual(calls[-1], ['terminal', 'close'])
 
@@ -230,14 +264,14 @@ else: sys.exit(99)
         (self.bin / 'date').symlink_to('/bin/date')
         result = self.launch()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(' pull ', (self.home / 'git-calls').read_text())
+        git_calls = (self.home / 'git-calls').read_text()
+        self.assertIn('fetch -q origin', git_calls)
+        self.assertIn('merge --ff-only -q origin/main', git_calls)
 
     def test_tilde_remote_repo_expands_to_the_remote_home(self):
         (self.bin / 'agy').write_text('#!/bin/sh\nexit 0\n')
         (self.bin / 'agy').chmod(0o700)
-        (self.bin / 'git').write_text('#!/bin/sh\necho "$@" >> "$HOME/git-calls"\nexit 0\n')
-        (self.bin / 'git').chmod(0o700)
-        (self.home / 'app').mkdir()
+        (self.home / 'app/.git').mkdir(parents=True)
         # fleet-pull.json lists repos as typed, tilde included.
         (self.bin / 'jq').write_text('#!/bin/sh\necho "~/app"\n')
         (self.bin / 'jq').chmod(0o700)
@@ -245,16 +279,28 @@ else: sys.exit(99)
         (self.home / 'agent-state/fleet-pull.json').write_text('{}')
         result = self.launch()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f'-C {self.home}/app pull', (self.home / 'git-calls').read_text())
+        self.assertIn(f'-C {self.home}/app fetch -q origin', (self.home / 'git-calls').read_text())
 
     def test_failed_dotfiles_pull_refuses_dispatch(self):
         (self.bin / 'agy').write_text('#!/bin/sh\nexit 0\n')
         (self.bin / 'agy').chmod(0o700)
-        (self.bin / 'git').write_text('#!/bin/sh\nexit 1\n')
+        (self.bin / 'git').write_text('#!/bin/sh\ncase "$*" in *"branch --show-current"*) echo main ;; *"fetch"*) exit 1 ;; esac\nexit 0\n')
         (self.bin / 'git').chmod(0o700)
-        (self.home / 'dotfiles').mkdir(parents=True)
+        (self.home / 'dotfiles/.git').mkdir(parents=True, exist_ok=True)
         result = self.launch()
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn('dotfiles', result.stderr)
+        self.assertIn('fetch failed', result.stderr)
+        self.assertNotIn('worker-start', self.log.read_text())
+
+    def test_missing_dotfiles_refuses_dispatch_with_reason(self):
+        (self.bin / 'agy').write_text('#!/bin/sh\nexit 0\n')
+        (self.bin / 'agy').chmod(0o700)
+        shutil.rmtree(self.home / 'dotfiles')
+        result = self.launch()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(str(self.home / 'dotfiles'), result.stderr)
+        self.assertIn('missing', result.stderr)
         self.assertNotIn('worker-start', self.log.read_text())
 
     def test_new_top_level_preflights_in_the_main_remote_worktree(self):

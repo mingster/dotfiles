@@ -13,16 +13,17 @@ usage='Usage: start-remote-worker.sh --on <environment> --agent <agent> --task-t
 Refused with exit 2: --terminal, --environment, --pairing-code, a missing or malformed title, an unknown role. A --retry-of start needs no title.'
 case "${1:-}" in -h|--help) printf '%s\n' "$usage"; exit 0 ;; esac
 args=("$@")
-environment='' agent='' worktree='' model='' title='' retry_of=''
+environment='' agent='' worktree='' model='' title='' retry_of='' repo_arg=''
 while [ $# -gt 0 ]; do
   case "$1" in
-    --on|--agent|--worktree|--model)
+    --on|--agent|--worktree|--model|--repo)
       [ $# -ge 2 ] || { echo "start-remote-worker: $1 needs a value" >&2; exit 2; }
       case "$1" in
         --on) [ -z "$environment" ] || { echo 'start-remote-worker: --on given twice' >&2; exit 2; }; environment=$2 ;;
         --agent) [ -z "$agent" ] || { echo 'start-remote-worker: --agent given twice' >&2; exit 2; }; agent=$2 ;;
         --worktree) [ -z "$worktree" ] || { echo 'start-remote-worker: --worktree given twice' >&2; exit 2; }; worktree=$2 ;;
         --model) model=$2 ;;
+        --repo) repo_arg=$2 ;;
       esac; shift 2 ;;
     --terminal|--environment|--pairing-code)
       echo "start-remote-worker: refused alternate placement or existing terminal: $1" >&2; exit 2 ;;
@@ -87,23 +88,49 @@ print("path:" + rows[0]["path"] if rows else "")
   current|active|new-child) echo 'start-remote-worker: need an exact remote worktree or new-top-level' >&2; exit 2 ;;
   *) terminal_args+=(--worktree "$worktree") ;;
 esac
-# The target host must have clean, fast-forwarded checkouts of dotfiles, state dir, and the app repo,
-# and pass host_check on the target host before starting a worker.
+# The target host must have clean, fast-forwarded checkouts of ~/dotfiles, state dir, and the target project repo
+# before starting a worker (#3097).
 remote_repo=${REMOTE_REPO:-}
+if [ -z "$remote_repo" ] && [ -n "$repo_arg" ]; then
+  case "$repo_arg" in
+    id:*) ;;
+    path:*) remote_repo=${repo_arg#path:} ;;
+    /*|~*|.*) remote_repo=$repo_arg ;;
+  esac
+fi
+worktree_path=""
+case "$worktree" in
+  path:*) worktree_path=${worktree#path:} ;;
+esac
+shquote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+remote_repo_q=$(shquote "$remote_repo")
+worktree_path_q=$(shquote "$worktree_path")
 # Grok asks to trust a new worktree and nothing answers (#1312). The trust script comes from the remote
 # ~/dotfiles, so it runs in the refresh below, after that checkout is pulled.
 grok_trust=""
-if [ "$agent" = grok ]; then
-  case "$worktree" in path:*) grok_trust=$(printf '%q' "${worktree#path:}") ;; esac
+if [ "$agent" = grok ] && [ -n "$worktree_path" ]; then
+  grok_trust=$(shquote "$worktree_path")
 fi
 # One start at a time pulls a checkout (#2702): the kernel lock worker-startup.sh takes too, on fd 9 until the subshell
 # ends. All waits share 40 s, inside the 60 s terminal wait. Exit 75 = busy. A host with no python3 pulls unlocked.
 # shellcheck disable=SC2016
 refresh='
 lock_end=$(($(date +%s 2>/dev/null || echo 0) + 40))
+checked_repos=""
+fail_repo() {
+  printf "%s\n" "start-remote-worker: repo $1 $2" >&2
+  exit 1
+}
 clean_pull() {
-  [ -z "$(git -C "$1" status --porcelain --untracked-files=no 2>/dev/null)" ] || exit 1
-  git -C "$1" pull -q --ff-only origin main 9>&- || exit 1
+  _cp_d=$1
+  if [ -n "$(git -C "$_cp_d" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    fail_repo "$_cp_d" "is dirty"
+  fi
+  git -C "$_cp_d" fetch -q origin 9>&- || fail_repo "$_cp_d" "fetch failed"
+  git -C "$_cp_d" merge --ff-only -q origin/main >/dev/null 2>&1 9>&- \
+    || fail_repo "$_cp_d" "not fast-forward (fix manually; no merge/reset/stash here)"
+  _cp_behind=$(git -C "$_cp_d" rev-list --count HEAD..origin/main 2>/dev/null) || _cp_behind=1
+  [ "${_cp_behind:-1}" = 0 ] || fail_repo "$_cp_d" "not fast-forward (still behind origin/main after pull)"
 }
 locked_pull() {
   if [ ! -d "$1/.git" ] || ! command -v python3 >/dev/null 2>&1; then
@@ -126,22 +153,31 @@ while True:
   ) 9>"$1/.git/fleet-pull.lock" || exit $?
 }
 check_remote_repo() {
-  local d
   case "$1" in
-    "~") d=$HOME ;;
-    "~/"*) d=$HOME/${1#"~/"} ;;
-    *) d=$1 ;;
+    "~") _cr_d=$HOME ;;
+    "~/"*) _cr_d=$HOME/${1#"~/"} ;;
+    *) _cr_d=$1 ;;
   esac
-  if [ -e "$d/.git" ]; then
-    [ "$(git -C "$d" branch --show-current 2>/dev/null)" = main ] || exit 1
-    locked_pull "$d"
-  elif [ -d "$d" ]; then
-    git -C "$d" pull -q --ff-only origin main || exit 1
+  _cr_d=${_cr_d%/}
+  case "
+$checked_repos
+" in
+    *"
+$_cr_d
+"*) return 0 ;;
+  esac
+  if [ ! -e "$_cr_d/.git" ]; then
+    fail_repo "$_cr_d" "missing"
   fi
+  _cr_b=$(git -C "$_cr_d" branch --show-current 2>/dev/null || true)
+  if [ "$_cr_b" != main ]; then
+    fail_repo "$_cr_d" "not on main (on ${_cr_b:-detached})"
+  fi
+  locked_pull "$_cr_d"
+  checked_repos="${checked_repos}
+${_cr_d}"
 }
-if [ -d "$HOME/dotfiles" ]; then
-  check_remote_repo "$HOME/dotfiles"
-fi
+check_remote_repo "$HOME/dotfiles"
 if [ -f "$HOME/dotfiles/script/setup-orca.sh" ]; then
   bash "$HOME/dotfiles/script/setup-orca.sh" >/dev/null || exit 1
 fi
@@ -152,8 +188,12 @@ state_dir=${AGENT_STATE_DIR:-$HOME/agent-state}
 if [ -e "$state_dir/.git" ]; then
   check_remote_repo "$state_dir"
 fi
-if [ -n "'"$remote_repo"'" ] && [ -e "'"$remote_repo"'/.git" ]; then
-  check_remote_repo "'"$remote_repo"'"
+target_repo='"$remote_repo_q"'
+wt_path_arg='"$worktree_path_q"'
+if [ -n "$target_repo" ]; then
+  check_remote_repo "$target_repo"
+elif [ -n "$wt_path_arg" ] && _wt_common=$(git -C "$wt_path_arg" rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+  check_remote_repo "$(dirname "$_wt_common")"
 fi
 if [ -f "$state_dir/fleet-pull.json" ] && command -v jq >/dev/null 2>&1; then
   for r in $(jq -r "(.repos // [])[]" "$state_dir/fleet-pull.json" 2>/dev/null); do
@@ -185,6 +225,19 @@ if [ "$preflight" -eq 75 ]; then
   exit 4
 fi
 if [ "$preflight" -ne 0 ]; then
+  read_json=$("$orca" terminal read --environment "$environment" --terminal "$terminal" --json 2>/dev/null || true)
+  detail=$(printf '%s' "$read_json" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    tail = (d.get("result") or {}).get("terminal", {}).get("tail") or []
+    lines = [l for l in tail if "start-remote-worker:" in l]
+    print("\n".join(lines[-5:]))
+except Exception:
+    pass
+' 2>/dev/null || true)
+  "$orca" terminal close --environment "$environment" --terminal "$terminal" --json >/dev/null 2>&1 || true
+  [ -z "$detail" ] || printf '%s\n' "$detail" >&2
   echo "start-remote-worker: refused: required CLI $cli missing or preflight unconfirmed on $environment; run script/install-agent-clis.sh there and retry (terminal $terminal)." >&2
   exit 1
 fi
