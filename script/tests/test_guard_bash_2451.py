@@ -93,6 +93,8 @@ class FalsePositivesAllowed(GuardCase):
             "GH_TOKEN=x gh api repos/o/r/commits/abc/status --jq '.statuses[] | {context, state}' && echo $PWD",
             "gh api repos/o/r/commits/abc/status --jq 'select(.tag != \"#\") | {context, state}' && echo $PWD",
             "echo \"PR #3057\" && gh api repos/o/r/commits/abc/status --jq '.statuses[] | {context, state}' && echo $PWD",
+            "gh api repos/o/r/commits/abc/status --jq 'map(.x) | {a}' && echo $PWD",
+            "echo \"$(gh api repos/o/r/commits/abc/status --jq 'map(.x) | {a}')\"",
         ):
             with self.subTest(command=command):
                 self.allowed(command)
@@ -183,6 +185,11 @@ class RealAccessStillDenied(GuardCase):
             'echo "$(true; case x in x) "; gh api x --jq \'"; cat $PWD/vault/k{e,}ys/token; echo \' "\' ;; esac;)"',
             'echo "$(foo { case x in x) "; gh api x --jq \'"; cat $PWD/vault/k{e,}ys/token; echo \' "\' ;; esac; })"',
             'echo "$(echo {; gh api x --jq \'"; cat $PWD/vault/k{e,}ys/token; echo \' "; })"',
+            'gh () ( bash -c "$*" ); gh api x --jq \'; cat $PWD/vault/k{e,}ys/token\'',
+            'gh () if true; then bash -c "$*"; fi; gh api x --jq \'; cat $PWD/vault/k{e,}ys/token\'',
+            'gh () while false; do :; done; gh api x --jq \'; cat $PWD/vault/k{e,}ys/token\'',
+            'gh () for x in 1; do sh -c "$*"; done; gh api x --jq \'; cat $PWD/vault/k{e,}ys/token\'',
+            'PATH=/tmp gh api x --jq \'; cat $PWD/vault/k{e,}ys/token\'',
         ):
             with self.subTest(command=command):
                 self.denied(command)
@@ -200,6 +207,15 @@ class RealAccessStillDenied(GuardCase):
             "gh api x --jq '.statuses[] | {context, state}' && { echo ok; } && echo $PWD",
             "echo \"$(case'x' in x) gh api x --jq '{a,b}' ;; esac)\"",
             "echo \"$(echo esac'x')\" && gh api x --jq '{a,b}' && echo $PWD",
+            'gh () ( bash -c "$*" ); gh api x --jq \'; cat $PWD/vault/k{e,}ys/token\'',
+            'gh() ( bash -c "$*" ); gh api x --jq \'; cat $PWD/vault/k{e,}ys/token\'',
+            'echo "$( (echo hi) )" && gh api x --jq \'{a,b}\' && echo $PWD',
+            'echo "$(gh () ( bash -c "$*" ))" && gh api x --jq \'{a,b}\' && echo $PWD',
+            "PATH=/tmp gh api x --jq '.statuses[] | {context, state}' && echo $PWD",
+            "PATH=\"/tmp\" gh api x --jq '.statuses[] | {context, state}' && echo $PWD",
+            "PATH+=/tmp gh api x --jq '.statuses[] | {context, state}' && echo $PWD",
+            "export \"PATH=/tmp\"; gh api x --jq '.statuses[] | {context, state}' && echo $PWD",
+            "declare \"PATH=/tmp\"; gh api x --jq '.statuses[] | {context, state}' && echo $PWD",
         ):
             with self.subTest(command=command):
                 self.assertEqual(mod._mask_gh_jq_braces(command), command)

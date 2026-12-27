@@ -4848,9 +4848,11 @@ _JQ_BOUNDARY = " \t\n;&|()<>"
 def _mask_gh_jq_braces(command):
     """Replace `{` and `}` with spaces inside complete single-quoted `gh ... --jq` filter values before
     `_unquoted_text` runs. Fails closed (returns `command` unchanged) on unquoted `#`, backslashes,
-    backticks, carriage returns, `_JQ_BAIL_PREFIXES`, unquoted `<<`, `<(`, `>(`, `[[`, glued `(`,
-    `case`, `esac`, `{`, or `}` as a word anywhere, `_JQ_BAIL_WORDS` or `$` in command position, and
-    unbalanced quotes or parentheses (#3057)."""
+    backticks, carriage returns, `_JQ_BAIL_PREFIXES`, unquoted `<<`, `<(`, `>(`, `[[`, any bare
+    unquoted `(` not directly preceded by `$` (covering function definitions and subshells), any `)`
+    without an open `$(`, `case`, `esac`, `{`, `}`, `export`, `declare`, `typeset`, `readonly`,
+    `local`, or `builtin` as a word anywhere, unquoted `PATH=` or `PATH+=` assignments anywhere,
+    `_JQ_BAIL_WORDS` or `$` in command position, and unbalanced quotes or parentheses (#3057)."""
     if "--jq" not in command or "'" not in command or "{" not in command:
         return command
     out = list(command)
@@ -4862,9 +4864,11 @@ def _mask_gh_jq_braces(command):
     prev_sep = True
     i, n = 0, len(command)
 
+    anywhere_bail = ("case", "esac", "{", "}", "export", "declare", "typeset", "readonly", "local", "builtin")
+
     def _finish_word(tok, sep_before):
         nonlocal at_cmd, gh_state
-        if tok in ("case", "esac", "{", "}"):
+        if tok in anywhere_bail or tok.startswith(("PATH=", "PATH+=")):
             return False
         if at_cmd:
             if tok in _JQ_BAIL_WORDS or "$" in tok:
@@ -4913,12 +4917,7 @@ def _mask_gh_jq_braces(command):
             i += 2
             continue
         if c == "(":
-            if not prev_sep:
-                return command
-            stack.append((quote, at_cmd, gh_state, prev_sep))
-            quote, at_cmd, gh_state, prev_sep = "", True, "", True
-            i += 1
-            continue
+            return command
         if c == ")":
             if not stack:
                 return command
@@ -4988,7 +4987,8 @@ def _mask_gh_jq_braces(command):
             j += 1
         tok = command[i:j]
         if j < n and command[j] not in _JQ_BOUNDARY:
-            if tok in ("case", "esac", "{", "}") or (at_cmd and (tok in _JQ_BAIL_WORDS or "$" in tok)):
+            if (tok in anywhere_bail or tok.startswith(("PATH=", "PATH+="))
+                    or (at_cmd and (tok in _JQ_BAIL_WORDS or "$" in tok))):
                 return command
             if tok == "gh" and at_cmd:
                 at_cmd, gh_state = False, "skip"
