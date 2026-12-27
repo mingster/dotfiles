@@ -915,4 +915,215 @@ EOF
 run_check --json
 [ "$rc" = 0 ] || { cat "$tmp/stdout" >&2; fail "healthy periodic jobs exit $rc"; }
 
+# --- PR #3101 design fixes: co-occurring errors, genuine recovery signals, truncation with offset=0, and bounded tail.
+
+# 1. Co-occurring no_sender_terminal + 401 under --auto-heal --alert: NEVER swallow 401 (both orderings).
+for order in "ns_first" "auth_first"; do
+  reset_fake
+  rm -f "$tmp/state/state.json"
+  printf '100 0 com.example.project-a.relay\n' > "$FAKE_STATE/launchctl.list"
+  printf 'state = running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.com.example.project-a.relay"
+  if [ "$order" = "ns_first" ]; then
+    printf 'fatal: no_sender_terminal\nupstream returned error: 401 bearer %s\n' "$secret" > "$FAKE_STATE/logs/relay.log"
+  else
+    printf 'upstream returned error: 401 bearer %s\nfatal: no_sender_terminal\n' "$secret" > "$FAKE_STATE/logs/relay.log"
+  fi
+  touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+  cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "launchagents": [
+    {"label": "com.example.project-a.relay", "require_running": true}
+  ],
+  "logs": [
+    {"name": "relay", "path": "$FAKE_STATE/logs/relay.log", "max_age_seconds": 900, "tail_lines": 50, "sender_terminal": "project-a-sender", "launchagent": "com.example.project-a.relay"}
+  ],
+  "terminals": [
+    {"name": "project-a-sender", "worktree": "path:/tmp/example", "launchagent": "com.example.project-a.relay"}
+  ]
+}
+EOF
+  run_check --auto-heal --alert --json
+  [ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "co-occur ($order): expected exit 1, got $rc"; }
+  [ "$(grep -c '^terminal create ' "$FAKE_STATE/orca.log")" = 1 ] || fail "co-occur ($order): terminal not recreated once"
+  python3 - "$tmp/stdout" "$tmp/state/state.json" "$FAKE_STATE/alerts.jsonl" "$order" <<'PY' || fail "co-occur ($order) assertions failed"
+import json, sys
+report = json.load(open(sys.argv[1]))
+state = json.load(open(sys.argv[2]))
+alerts = [json.loads(line) for line in open(sys.argv[3]) if line.strip()]
+order = sys.argv[4]
+fault_codes = [(f["target"], f["code"], f["level"]) for f in report["faults"]]
+assert ("relay", "returned error: 401", "P1") in fault_codes, (order, fault_codes)
+assert not any(c == "no_sender_terminal" for _, c, _ in fault_codes), (order, fault_codes)
+c = state["log_cursors"]["relay"]
+assert c["offset"] == 0, (order, "cursor jumped past 401", c)
+assert c["resolved"]["no_sender_terminal"] > 0, (order, c)
+assert any(a["event"] == "alert" and a["code"] == "returned error: 401" for a in alerts), alerts
+assert not any(a["event"] == "recovery" and a["code"] == "returned error: 401" for a in alerts), alerts
+PY
+  no_leak "co-occur-$order"
+done
+
+# 2. Quiet still-broken bot with 401 stays P1 across consecutive runs; clears ONLY after a newer healthy line.
+reset_fake
+rm -f "$tmp/state/state.json"
+printf 'upstream returned error: 401\n' > "$FAKE_STATE/logs/auth.log"
+touch_epoch "$FAKE_STATE/logs/auth.log" "$SUPPORT_BOT_HEALTH_NOW"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "logs": [
+    {"name": "auth", "path": "$FAKE_STATE/logs/auth.log", "max_age_seconds": 900, "tail_lines": 50}
+  ]
+}
+EOF
+run_check --auto-heal --alert --json
+[ "$rc" = 1 ] || fail "quiet-401 run 1 exits $rc"
+[ "$(grep -c '"event": "alert"' "$FAKE_STATE/alerts.jsonl")" = 1 ] || fail "quiet-401 run 1 missing alert"
+# Run 2 with no new lines: MUST remain P1 (never falsely cleared).
+run_check --auto-heal --alert --json
+[ "$rc" = 1 ] || fail "quiet-401 run 2 falsely recovered"
+grep -Fq '"code": "returned error: 401"' "$tmp/stdout" || fail "quiet-401 run 2 missing 401 fault"
+[ "$(grep -c '"event": "recovery"' "$FAKE_STATE/alerts.jsonl" || true)" = 0 ] || fail "quiet-401 run 2 sent false recovery"
+# Run 3 with a non-healthy/retry line: MUST remain P1.
+printf 'starting poll loop\nretrying auth ok=false\n' >> "$FAKE_STATE/logs/auth.log"
+touch_epoch "$FAKE_STATE/logs/auth.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --auto-heal --alert --json
+[ "$rc" = 1 ] || fail "quiet-401 run 3 cleared on non-healthy line"
+# Run 4 with a genuine healthy line after 401: clears 401, advances cursor to EOF, sends 1 recovery.
+printf 'healthy poll ok\n' >> "$FAKE_STATE/logs/auth.log"
+touch_epoch "$FAKE_STATE/logs/auth.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --auto-heal --alert --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" >&2; fail "quiet-401 run 4 did not recover on healthy line"; }
+[ "$(grep -c '"event": "recovery"' "$FAKE_STATE/alerts.jsonl")" = 1 ] || fail "quiet-401 run 4 missing recovery notice"
+python3 -c '
+import json, os, sys
+c = json.load(open(sys.argv[1]))["log_cursors"]["auth"]
+sz = os.stat(sys.argv[2]).st_size
+assert c["offset"] == sz and c["recovered_at"], (c, sz)
+' "$tmp/state/state.json" "$FAKE_STATE/logs/auth.log" || fail "quiet-401 cursor not advanced to EOF on healthy line"
+# Run 5 with a brand-new 401 appended after recovery: triggers P1 immediately.
+printf 'upstream returned error: 401\n' >> "$FAKE_STATE/logs/auth.log"
+touch_epoch "$FAKE_STATE/logs/auth.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --auto-heal --alert --json
+[ "$rc" = 1 ] || fail "quiet-401 run 5 missed new 401 after recovery"
+grep -Fq '"code": "returned error: 401"' "$tmp/stdout" || fail "quiet-401 run 5 missing 401 code"
+
+# 2b. password authentication failed and pass failed stay P1 when quiet and clear after a healthy line.
+reset_fake
+rm -f "$tmp/state/state.json"
+printf 'password authentication failed\npass failed\n' > "$FAKE_STATE/logs/creds.log"
+touch_epoch "$FAKE_STATE/logs/creds.log" "$SUPPORT_BOT_HEALTH_NOW"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "logs": [
+    {"name": "creds", "path": "$FAKE_STATE/logs/creds.log", "max_age_seconds": 900, "tail_lines": 50}
+  ]
+}
+EOF
+run_check --alert --json
+[ "$rc" = 1 ] || fail "creds run 1 exits $rc"
+run_check --alert --json
+[ "$rc" = 1 ] || fail "creds run 2 falsely recovered while quiet"
+printf '2026-12-27T15:30:00Z sent reply\n' >> "$FAKE_STATE/logs/creds.log"
+touch_epoch "$FAKE_STATE/logs/creds.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --alert --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" >&2; fail "creds run 3 did not recover after healthy send line"; }
+
+# 3. no_sender_terminal restored by hand (no --auto-heal): clears on live check, advances cursor, catches new error.
+reset_fake
+rm -f "$tmp/state/state.json"
+printf 'fatal: no_sender_terminal\n' > "$FAKE_STATE/logs/manual.log"
+touch_epoch "$FAKE_STATE/logs/manual.log" "$SUPPORT_BOT_HEALTH_NOW"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "logs": [
+    {"name": "manual", "path": "$FAKE_STATE/logs/manual.log", "max_age_seconds": 900, "tail_lines": 50, "sender_terminal": "manual-sender"}
+  ],
+  "terminals": [
+    {"name": "manual-sender"}
+  ]
+}
+EOF
+run_check --alert --json
+[ "$rc" = 1 ] || fail "manual-restore run 1 exits $rc"
+# Restore sender terminal by hand without adding any log line.
+echo '{"ok":true,"result":{"terminals":[{"handle":"term_hand","title":"manual-sender","connected":true}],"truncated":false}}' > "$FAKE_STATE/orca.terminals.json"
+run_check --alert --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" >&2; fail "manual-restore run 2 did not clear after terminal restored"; }
+python3 -c '
+import json, os, sys
+c = json.load(open(sys.argv[1]))["log_cursors"]["manual"]
+sz = os.stat(sys.argv[2]).st_size
+assert c["offset"] == sz and c["recovered_at"], (c, sz)
+' "$tmp/state/state.json" "$FAKE_STATE/logs/manual.log" || fail "manual-restore cursor not advanced"
+# Appending a new no_sender_terminal fires P1 again immediately.
+printf 'fatal: no_sender_terminal\n' >> "$FAKE_STATE/logs/manual.log"
+touch_epoch "$FAKE_STATE/logs/manual.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --alert --json
+[ "$rc" = 1 ] || fail "manual-restore run 3 missed new no_sender_terminal"
+grep -Fq '"code": "no_sender_terminal"' "$tmp/stdout" || fail "manual-restore run 3 missing code"
+
+# 4. Bounded tail (256 KiB cap): fatal line beyond MAX_TAIL_BYTES is not read even with huge tail_lines.
+reset_fake
+rm -f "$tmp/state/state.json"
+python3 - "$FAKE_STATE/logs/huge.log" <<'PY'
+import sys
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write("upstream returned error: 401\n")
+    line = "info heartbeat " + ("x" * 100) + "\n"
+    for _ in range(2800):  # ~324 KiB > 256 KiB cap
+        f.write(line)
+PY
+touch_epoch "$FAKE_STATE/logs/huge.log" "$SUPPORT_BOT_HEALTH_NOW"
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "logs": [
+    {"name": "huge", "path": "$FAKE_STATE/logs/huge.log", "max_age_seconds": 900, "tail_lines": 100000}
+  ]
+}
+EOF
+run_check --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" >&2; fail "bounded-tail read past 256 KiB cap"; }
+printf 'pass failed\n' >> "$FAKE_STATE/logs/huge.log"
+touch_epoch "$FAKE_STATE/logs/huge.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --json
+[ "$rc" = 1 ] || fail "bounded-tail missed fatal line at EOF"
+grep -Fq '"code": "pass failed"' "$tmp/stdout" || fail "bounded-tail missing EOF fatal code"
+
+# 5. Truncation detection when offset=0 and resolved marker exceeds truncated file size.
+reset_fake
+printf 'fatal: no_sender_terminal\n' > "$FAKE_STATE/logs/trunc0.log"
+touch_epoch "$FAKE_STATE/logs/trunc0.log" "$SUPPORT_BOT_HEALTH_NOW"
+echo '{"ok":true,"result":{"terminals":[{"handle":"term_t","title":"trunc-sender","connected":true}],"truncated":false}}' > "$FAKE_STATE/orca.terminals.json"
+python3 - "$tmp/state/state.json" "$FAKE_STATE/logs/trunc0.log" <<'PY'
+import json, os, sys
+st = os.stat(sys.argv[2])
+json.dump({
+    "active": {},
+    "heal_attempts": {},
+    "log_cursors": {
+        "trunc0": {"path": sys.argv[2], "offset": 0, "inode": st.st_ino, "recovered_at": "", "resolved": {"no_sender_terminal": 500}}
+    },
+}, open(sys.argv[1], "w"))
+PY
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "logs": [
+    {"name": "trunc0", "path": "$FAKE_STATE/logs/trunc0.log", "max_age_seconds": 900, "tail_lines": 50, "sender_terminal": "trunc-sender"}
+  ],
+  "terminals": [
+    {"name": "trunc-sender"}
+  ]
+}
+EOF
+run_check --auto-heal --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" >&2; fail "trunc0 did not detect truncation when offset==0"; }
+grep -Fq '"code": "no_sender_terminal"' "$tmp/stdout" || fail "trunc0 missing no_sender_terminal fault"
+python3 -c 'import json,sys; c=json.load(open(sys.argv[1]))["log_cursors"]["trunc0"]; assert "resolved" not in c and c["offset"]==0, c' "$tmp/state/state.json" || fail "trunc0 did not reset resolved marker"
+
 echo "PASS: support-bot-health"

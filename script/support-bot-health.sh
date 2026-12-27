@@ -164,6 +164,36 @@ DEFAULT_FATAL_PATTERNS = [
     "Send authorization required",
 ]
 
+# Fatal patterns that clear once a newer healthy/success line appears after the last match.
+AUTH_HEALTHY_CLEAR_PATTERNS = frozenset({
+    "returned error: 401",
+    "password authentication failed",
+    "pass failed",
+})
+
+MAX_TAIL_BYTES = 256 * 1024
+
+_HEALTHY_POSITIVE_RE = re.compile(
+    r"\b(?:healthy|ok|succeeded|success|completed|complete|sent|delivered|authenticated|authorized|token\s+refreshed|exit\s+0|http\s+200|200\s+ok)\b",
+    re.IGNORECASE,
+)
+_HEALTHY_NEGATIVE_RE = re.compile(
+    r"\b(?:not\s+ok|not\s+healthy|unhealthy|ok\s*[=:]\s*false|success\s*[=:]\s*false|error|err|fail(?:ed|ure|s|ing)?|fatal|exception|traceback|panic|unauthorized|forbidden|401|403|denied|refused|timeout|timed\s+out|warn(?:ing)?|retry(?:ing)?|fallback|skip(?:ped)?|missing|invalid|corrupt|unable|cannot|can't)\b",
+    re.IGNORECASE,
+)
+
+
+def is_healthy_log_line(line, fatal_patterns_low):
+    text = (line or "").strip()
+    if not text:
+        return False
+    low = text.lower()
+    if any(p in low for p in fatal_patterns_low):
+        return False
+    if _HEALTHY_NEGATIVE_RE.search(text):
+        return False
+    return bool(_HEALTHY_POSITIVE_RE.search(text))
+
 clean = ha.clean
 run_cmd = ha.run_cmd
 fingerprint = ha.fingerprint
@@ -446,14 +476,36 @@ def check_launchagents(cfg, uid, os_name):
     return results, states
 
 
-def read_tail_from_offset(path, count, offset=0):
-    """Read last `count` lines starting at byte `offset` (binary seek for exact byte positions)."""
+def read_tail_lines_with_offsets(path, count, offset=0):
+    """Read last `count` lines starting at byte `offset`, capped to MAX_TAIL_BYTES from EOF.
+    Returns (text, content_end_byte_offset) tuples using exact file byte positions.
+    """
     with open(path, "rb") as f:
-        if offset > 0:
-            f.seek(offset)
-        data = f.read()
-    lines = data.decode("utf-8", errors="replace").splitlines()
-    return lines[-count:] if len(lines) > count else lines
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        if size <= offset:
+            return []
+        start = max(offset, size - MAX_TAIL_BYTES)
+        f.seek(start)
+        data = f.read(MAX_TAIL_BYTES)
+    pos = start
+    if start > offset:
+        # Discard partial leading line when capping reads mid-file.
+        nl = data.find(b"\n")
+        if nl != -1:
+            pos += nl + 1
+            data = data[nl + 1:]
+    items = []
+    for raw_line in data.splitlines(keepends=True):
+        content_end = pos + len(raw_line.rstrip(b"\r\n"))
+        pos += len(raw_line)
+        items.append((raw_line.decode("utf-8", errors="replace").rstrip("\r\n"), content_end))
+    return items[-count:] if len(items) > count else items
+
+
+def read_tail_from_offset(path, count, offset=0):
+    """Read last `count` lines starting at byte `offset`, capped to MAX_TAIL_BYTES."""
+    return [text for text, _ in read_tail_lines_with_offsets(path, count, offset)]
 
 
 def find_terminal_spec(cfg, term_name):
@@ -463,7 +515,16 @@ def find_terminal_spec(cfg, term_name):
     return None
 
 
-def check_logs(cfg, uid, current_epoch, log_cursors=None):
+def _terminal_is_present(cfg, term_rows, term_name):
+    """Return True if present, False if confirmed absent, None if Orca state unknown."""
+    if not term_name or term_rows is None:
+        return None
+    term_spec = find_terminal_spec(cfg, term_name)
+    term_title = (term_spec.get("title") if term_spec else None) or term_name
+    return any(terminal_matches(r, term_name, term_title) for r in term_rows)
+
+
+def check_logs(cfg, uid, current_epoch, log_cursors=None, term_rows=None):
     items = cfg.get("logs") or []
     cursors = log_cursors if isinstance(log_cursors, dict) else {}
     cursors_dirty = False
@@ -491,24 +552,49 @@ def check_logs(cfg, uid, current_epoch, log_cursors=None):
             continue
 
         had_fault = False
+        had_stale = False
         try:
             st = os.stat(path)
             cursor = cursors.get(name) if isinstance(cursors.get(name), dict) else None
             offset = 0
+            resolved = {}
+            pending_terminal_offset = None
+            prev_recovered_at = ""
             if cursor is not None:
                 c_path = cursor.get("path")
                 c_off = cursor.get("offset")
                 c_ino = cursor.get("inode")
+                prev_recovered_at = cursor.get("recovered_at") or ""
+                raw_resolved = cursor.get("resolved")
+                raw_pending = cursor.get("pending_terminal_offset")
                 same_path = (not c_path) or c_path == path
                 same_ino = (c_ino is None) or (st.st_ino == c_ino)
-                if isinstance(c_off, int) and not isinstance(c_off, bool) and c_off >= 0 and same_path and same_ino and st.st_size >= c_off:
+                valid_off = isinstance(c_off, int) and not isinstance(c_off, bool) and c_off >= 0
+                valid_resolved = {
+                    k: v
+                    for k, v in (raw_resolved.items() if isinstance(raw_resolved, dict) else ())
+                    if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                }
+                valid_pending = (
+                    raw_pending
+                    if isinstance(raw_pending, int) and not isinstance(raw_pending, bool) and raw_pending >= 0
+                    else None
+                )
+                max_marker = max(
+                    [c_off if valid_off else 0]
+                    + list(valid_resolved.values())
+                    + ([valid_pending] if valid_pending is not None else [])
+                )
+                if valid_off and same_path and same_ino and st.st_size >= max_marker:
                     offset = c_off
+                    resolved = valid_resolved
+                    pending_terminal_offset = valid_pending
                 else:
-                    # Log rotated, truncated, or replaced: reset saved offset cleanly to 0.
-                    cursors[name] = {"path": path, "offset": 0, "inode": st.st_ino, "recovered_at": cursor.get("recovered_at") or ""}
+                    # Log rotated, truncated, or replaced: reset saved offset and per-pattern markers cleanly.
+                    cursors[name] = {"path": path, "offset": 0, "inode": st.st_ino, "recovered_at": prev_recovered_at}
                     cursors_dirty = True
             log_stats[name] = {"path": path, "size": st.st_size, "inode": st.st_ino}
-            lines = [] if (offset > 0 and st.st_size == offset) else read_tail_from_offset(path, tail_lines, offset)
+            line_items = [] if (offset > 0 and st.st_size == offset) else read_tail_lines_with_offsets(path, tail_lines, offset)
         except OSError:
             results.append(make_result("log", name, "P1", "log_unreadable", f"{name}: log file unreadable", "escalate"))
             continue
@@ -517,6 +603,7 @@ def check_logs(cfg, uid, current_epoch, log_cursors=None):
             age = max(0.0, current_epoch - st.st_mtime)
             if age > max_age:
                 had_fault = True
+                had_stale = True
                 results.append(
                     make_result(
                         "log",
@@ -528,15 +615,62 @@ def check_logs(cfg, uid, current_epoch, log_cursors=None):
                     )
                 )
 
-        lowered = [line.lower() for line in lines]
-        for pattern in patterns:
-            pat_low = pattern.lower()
-            hits = sum(1 for line in lowered if pat_low in line)
+        patterns_low = [p.lower() for p in patterns]
+        lowered_items = [(line.lower(), end_pos) for line, end_pos in line_items]
+        last_healthy_end = -1
+        for line, end_pos in line_items:
+            if is_healthy_log_line(line, patterns_low):
+                last_healthy_end = end_pos
+
+        term_name = entry.get("sender_terminal") or ""
+        term_present = _terminal_is_present(cfg, term_rows, term_name) if term_name else None
+        cleared_any = False
+        new_resolved = dict(resolved)
+        new_pending_terminal = pending_terminal_offset
+        cursor_meta_changed = False
+
+        for pattern, pat_low in zip(patterns, patterns_low):
+            match_ends = [end_pos for line_low, end_pos in lowered_items if pat_low in line_low]
+            if not match_ends:
+                continue
+            last_end = match_ends[-1]
+            prev_res = resolved.get(pat_low, -1)
+
+            if pat_low == "no_sender_terminal":
+                if term_present is True:
+                    # Only clear when previously healed or observed while terminal was missing,
+                    # and no newer no_sender_terminal line appeared after that point.
+                    if last_end <= prev_res or (pending_terminal_offset is not None and last_end <= pending_terminal_offset):
+                        cleared_any = True
+                        if prev_res < last_end:
+                            new_resolved[pat_low] = last_end
+                            cursor_meta_changed = True
+                        if new_pending_terminal is not None:
+                            new_pending_terminal = None
+                            cursor_meta_changed = True
+                        continue
+                elif term_present is False:
+                    if new_pending_terminal is None or last_end > new_pending_terminal:
+                        new_pending_terminal = last_end
+                        cursor_meta_changed = True
+            elif pat_low in AUTH_HEALTHY_CLEAR_PATTERNS:
+                if last_end <= prev_res:
+                    continue
+                if last_healthy_end > last_end:
+                    cleared_any = True
+                    if prev_res < last_end:
+                        new_resolved[pat_low] = last_end
+                        cursor_meta_changed = True
+                    continue
+
+            active_ends = [end_pos for end_pos in match_ends if end_pos > prev_res] if pat_low != "no_sender_terminal" else (
+                match_ends if term_present is False else [end_pos for end_pos in match_ends if end_pos > prev_res]
+            )
+            hits = len(active_ends)
             if hits == 0:
                 continue
             had_fault = True
             if pat_low == "no_sender_terminal":
-                term_name = entry.get("sender_terminal") or ""
                 term_spec = find_terminal_spec(cfg, term_name) if term_name else None
                 launchagent = entry.get("launchagent") or (term_spec.get("launchagent") if term_spec else "") or ""
                 domain = entry.get("domain") or (term_spec.get("domain") if term_spec else "") or f"gui/{uid}"
@@ -554,6 +688,7 @@ def check_logs(cfg, uid, current_epoch, log_cursors=None):
                         "log_path": path,
                         "log_size": st.st_size,
                         "log_inode": st.st_ino,
+                        "last_match_end": last_end,
                     }
                 else:
                     heal_class = "escalate"
@@ -570,7 +705,6 @@ def check_logs(cfg, uid, current_epoch, log_cursors=None):
                     )
                 )
             else:
-                heal_class = "escalate"
                 results.append(
                     make_result(
                         "log",
@@ -578,9 +712,32 @@ def check_logs(cfg, uid, current_epoch, log_cursors=None):
                         "P1",
                         pattern,
                         f"{name}: matched fatal pattern {pattern} ({hits}x in last {tail_lines} lines)",
-                        heal_class,
+                        "escalate",
                     )
                 )
+
+        if not had_fault and (cleared_any or (not had_stale and new_resolved and offset < st.st_size)):
+            cursors[name] = {
+                "path": path,
+                "offset": st.st_size,
+                "inode": st.st_ino,
+                "recovered_at": now_iso(),
+            }
+            offset = st.st_size
+            cursors_dirty = True
+        elif cursor_meta_changed:
+            updated = {
+                "path": path,
+                "offset": offset,
+                "inode": st.st_ino,
+                "recovered_at": prev_recovered_at,
+            }
+            if new_resolved:
+                updated["resolved"] = new_resolved
+            if new_pending_terminal is not None:
+                updated["pending_terminal_offset"] = new_pending_terminal
+            cursors[name] = updated
+            cursors_dirty = True
 
         if not had_fault:
             scope = "since recovery" if offset > 0 else f"in last {tail_lines} lines"
@@ -1118,12 +1275,12 @@ def run_checks(cfg, log_cursors=None):
     checks = []
     la_results, la_states = check_launchagents(cfg, uid, os_name)
     checks.extend(la_results)
-    log_results, cursors_dirty, log_stats = check_logs(cfg, uid, ts, log_cursors=log_cursors)
-    checks.extend(log_results)
     term_results, term_rows = check_terminals(cfg, uid)
-    checks.extend(term_results)
     if term_rows is None and any(isinstance(e, dict) and e.get("sender_terminal") for e in (cfg.get("logs") or [])):
         term_rows = list_orca_terminals()
+    log_results, cursors_dirty, log_stats = check_logs(cfg, uid, ts, log_cursors=log_cursors, term_rows=term_rows)
+    checks.extend(log_results)
+    checks.extend(term_results)
     checks.extend(check_keychain(cfg, os_name))
     checks.extend(check_soul_files(cfg))
     checks.extend(check_ai_quota(cfg, ts))
@@ -1282,11 +1439,20 @@ def attempt_auto_heal(faults, term_rows, la_states, heal_attempts, log_cursors=N
                 "detail": "; ".join(parts) or "nothing to recreate",
             }
             if entry["status"] == "healed" and log_cursors is not None and meta.get("log_name") and meta.get("log_path"):
-                log_cursors[meta["log_name"]] = {
+                ln = meta["log_name"]
+                existing = log_cursors.get(ln) if isinstance(log_cursors.get(ln), dict) else {}
+                same_file = existing.get("path") in (None, "", meta["log_path"]) and existing.get("inode") in (None, meta.get("log_inode"))
+                existing_resolved = dict(existing.get("resolved") or {}) if (same_file and isinstance(existing.get("resolved"), dict)) else {}
+                last_end = int(meta.get("last_match_end") or 0)
+                if last_end > existing_resolved.get("no_sender_terminal", -1):
+                    existing_resolved["no_sender_terminal"] = last_end
+                # Never jump offset past co-occurring unhealed errors; only mark no_sender_terminal resolved.
+                log_cursors[ln] = {
                     "path": meta["log_path"],
-                    "offset": int(meta.get("log_size") or 0),
+                    "offset": int(existing.get("offset") or 0) if same_file else 0,
                     "inode": meta.get("log_inode"),
-                    "recovered_at": now_iso(),
+                    "recovered_at": existing.get("recovered_at") or "",
+                    "resolved": existing_resolved,
                 }
             heals.append(entry)
             record_heal_attempt(heal_attempts, fp, entry)

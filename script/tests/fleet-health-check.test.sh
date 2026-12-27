@@ -873,6 +873,42 @@ grep -Fq "dirty" "$f/rh_dirty/repo/file.txt" || fail "repo_hygiene modified dirt
 [ -f "$f/rh_locks/.claude/state/usage-gate/stuck.lock" ] || fail "repo_hygiene deleted stuck.lock"
 if grep -Eq ' --? |–|—' "$tmp/out/fleet-health-medium.md"; then fail "dash used as punctuation in medium report"; fi
 
+# repo_hygiene error paths: failed git status / git rev-parse report P2 unreadable (never ok).
+for rerr in rh_status_err rh_revparse_err; do
+  healthy "$rerr"
+  mkdir -p "$f/$rerr/repo" "$f/$rerr/bin"
+  "$real_git" -C "$f/$rerr/repo" init -q -b main
+  printf 'hello\n' > "$f/$rerr/repo/file.txt"
+  "$real_git" -C "$f/$rerr/repo" add file.txt
+  "$real_git" -C "$f/$rerr/repo" -c user.name=t -c user.email=t@t commit -q -m init
+  "$real_git" -C "$f/$rerr/repo" update-ref refs/remotes/origin/main HEAD
+done
+cat > "$f/rh_status_err/bin/git" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = "status" ]; then exit 128; fi
+done
+exec "$real_git" "\$@"
+EOF
+cat > "$f/rh_revparse_err/bin/git" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = "--is-inside-work-tree" ]; then exit 128; fi
+done
+exec "$real_git" "\$@"
+EOF
+chmod +x "$f/rh_status_err/bin/git" "$f/rh_revparse_err/bin/git"
+FLEET_HEALTH_HOSTS="rh_status_err rh_revparse_err" FLEET_HEALTH_NOW="$rh_now" \
+  bash "$root/script/fleet-health-check.sh" --tier medium --out-dir "$tmp/out" --state "$tmp/rh-err-state.json" > "$tmp/stdout" 2> "$tmp/stderr" || rc=$?
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "P2 repo_hygiene git error should exit 0 (got $rc)"; }
+python3 - "$tmp/out/fleet-health-medium.json" <<'PY' || fail "repo_hygiene git error assertions failed"
+import json, sys
+r = json.load(open(sys.argv[1]))
+by = {h["host"]: {c["name"]: c for c in h["checks"]}["repo_hygiene"] for h in r["hosts"]}
+assert by["rh_status_err"]["level"] == "P2" and "git status failed" in by["rh_status_err"]["detail"] and "unreadable" in by["rh_status_err"]["detail"], by["rh_status_err"]
+assert by["rh_revparse_err"]["level"] == "P2" and "git rev-parse failed" in by["rh_revparse_err"]["detail"] and "unreadable" in by["rh_revparse_err"]["detail"], by["rh_revparse_err"]
+PY
+
 # --- agy_auth and claude_auth positive and negative paths (#3077).
 export FLEET_HEALTH_USAGE_GATE="$tmp/usage-gate"
 # 1. Healthy signed-in hosts: TTY spinner format for agy usage, valid JSON + headroom for claude.

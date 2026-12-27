@@ -363,8 +363,14 @@ def run_git(repo_dir, args):
             timeout=10,
         )
         return proc.stdout, proc.returncode
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        return "", 124
+    except OSError:
         return "", 127
+
+def emit_git_err(name, what, rc):
+    reason = "timed out" if rc == 124 else f"failed (exit {rc})"
+    emit_issue(f"{name}: {what} {reason} (unreadable)")
 
 def resolve_git_dir(repo_dir):
     dotgit = os.path.join(repo_dir, ".git")
@@ -446,6 +452,10 @@ for raw in raw_repos:
     seen.add(real)
     git_dir = resolve_git_dir(repo_dir)
     if not git_dir:
+        if os.path.lexists(os.path.join(repo_dir, ".git")):
+            repos_checked += 1
+            name = os.path.basename(repo_dir.rstrip("/")) or repo_dir
+            emit_issue(f"{name}: .git unreadable")
         continue
     repos_checked += 1
     name = os.path.basename(repo_dir.rstrip("/")) or repo_dir
@@ -455,14 +465,21 @@ for raw in raw_repos:
         if age_m is not None and age_m * 60.0 > STALE_LOCK_S:
             emit_issue(f"{name}: stale .git/index.lock ({int(age_m)}m old)")
     inside, rc = run_git(repo_dir, ["rev-parse", "--is-inside-work-tree"])
-    if rc != 0 or inside.strip() != "true":
+    if rc != 0:
+        emit_git_err(name, "git rev-parse", rc)
+        continue
+    if inside.strip() != "true":
         continue
     status_out, status_rc = run_git(repo_dir, ["status", "--porcelain"])
-    if status_rc == 0 and status_out.strip():
+    if status_rc != 0:
+        emit_git_err(name, "git status", status_rc)
+    elif status_out.strip():
         count = len([ln for ln in status_out.splitlines() if ln.strip()])
         emit_issue(f"{name}: dirty ({count} changed)")
     branch_out, branch_rc = run_git(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"])
-    if branch_rc == 0:
+    if branch_rc != 0:
+        emit_git_err(name, "git rev-parse HEAD", branch_rc)
+    else:
         branch = branch_out.strip()
         if branch == "HEAD":
             emit_issue(f"{name}: detached HEAD")
@@ -470,8 +487,12 @@ for raw in raw_repos:
             _, ref_rc = run_git(repo_dir, ["rev-parse", "--verify", "--quiet", "origin/main"])
             if ref_rc == 0:
                 behind_out, behind_rc = run_git(repo_dir, ["rev-list", "--count", "HEAD..origin/main"])
-                if behind_rc == 0 and behind_out.strip().isdigit() and int(behind_out.strip()) > 0:
+                if behind_rc != 0:
+                    emit_git_err(name, "git rev-list", behind_rc)
+                elif behind_out.strip().isdigit() and int(behind_out.strip()) > 0:
                     emit_issue(f"{name}: behind origin/main by {int(behind_out.strip())}")
+            elif ref_rc in (124, 127):
+                emit_git_err(name, "git rev-parse origin/main", ref_rc)
 
 xdg_state = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
 lock_dirs = [
