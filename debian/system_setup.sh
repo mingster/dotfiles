@@ -5,7 +5,7 @@
 #
 # Usage: debian/system_setup.sh [options]
 #   --ssh-allow <ip,...>  Comma-separated IP or CIDR allowlist for SSH port 22/tcp.
-#   --harden-ssh          Write /etc/ssh/sshd_config.d/99-hardening.conf disabling
+#   --harden-ssh          Write /etc/ssh/sshd_config.d/00-hardening.conf disabling
 #                         password and keyboard-interactive auth, validate with sshd -t,
 #                         and reload sshd only when validation succeeds.
 #   --skip-ufw            Skip UFW configuration.
@@ -129,6 +129,11 @@ else:
   valid_ipv4_cidr "$value"
 }
 
+if [ "$skip_ufw" -eq 1 ] && [ "$ssh_allow_set" -eq 1 ]; then
+  echo "debian/system_setup.sh: error: --skip-ufw and --ssh-allow cannot be used together." >&2
+  exit 2
+fi
+
 ssh_allow_list=()
 if [ "$ssh_allow_set" -eq 1 ]; then
   if [ -z "$ssh_allow_raw" ]; then
@@ -184,6 +189,41 @@ write_file_sudo() {
   else
     sudo tee "$dest" >/dev/null
   fi
+}
+
+resolve_sshd() {
+  local search_path="${PATH}:/usr/sbin:/sbin"
+  if [ -n "$ROOT_PREFIX" ]; then
+    search_path="${PATH}:${ROOT_PREFIX}/usr/sbin:${ROOT_PREFIX}/sbin"
+  fi
+  PATH="$search_path" command -v sshd 2>/dev/null || true
+}
+
+ufw_list_rules() {
+  if [ "$(id -u)" -eq 0 ]; then
+    ufw status 2>/dev/null || true
+    ufw show added 2>/dev/null || true
+  else
+    sudo ufw status 2>/dev/null || true
+    sudo ufw show added 2>/dev/null || true
+  fi
+}
+
+ufw_has_scoped_ssh() {
+  local rules=$1 line src
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^ufw[[:space:]]+allow[[:space:]]+from[[:space:]]+[^[:space:]]+[[:space:]]+to[[:space:]]+any[[:space:]]+port[[:space:]]+22([[:space:]]|$) ]]; then
+      return 0
+    fi
+    if [[ "$line" =~ ^22(/tcp)?([[:space:]]+\(v6\))?[[:space:]]+ALLOW([[:space:]]+IN)?[[:space:]]+([^[:space:]].*)$ ]]; then
+      src=${BASH_REMATCH[4]}
+      case "$src" in
+        Anywhere*) ;;
+        *) return 0 ;;
+      esac
+    fi
+  done <<<"$rules"
+  return 1
 }
 
 has_systemd() {
@@ -287,6 +327,8 @@ configure_unattended_upgrades() {
   run_sudo mkdir -p "$apt_conf_dir"
   if [ "$os_id" = "ubuntu" ] || [ "$os_id" = "pop" ] || [ "$os_id" = "linuxmint" ] || [ "$os_id" = "zorin" ]; then
     write_file_sudo "$local_conf" <<'EOF'
+#clear Unattended-Upgrade::Origins-Pattern;
+#clear Unattended-Upgrade::Allowed-Origins;
 Unattended-Upgrade::Allowed-Origins {
   "${distro_id}:${distro_codename}-security";
 };
@@ -294,6 +336,7 @@ Unattended-Upgrade::Automatic-Reboot "false";
 EOF
   else
     write_file_sudo "$local_conf" <<'EOF'
+#clear Unattended-Upgrade::Origins-Pattern;
 Unattended-Upgrade::Origins-Pattern {
   "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
 };
@@ -323,12 +366,27 @@ configure_ufw() {
   fi
 
   if [ "${#ssh_allow_list[@]}" -gt 0 ]; then
-    local entry
+    local entry broad_rule
     for entry in "${ssh_allow_list[@]}"; do
       run_sudo ufw allow from "$entry" to any port 22 proto tcp
     done
+    for broad_rule in 22/tcp 22 OpenSSH; do
+      if [ "$dry_run" -eq 1 ]; then
+        run_sudo ufw --force delete allow "$broad_rule"
+      else
+        run_sudo ufw --force delete allow "$broad_rule" || true
+      fi
+    done
   else
-    run_sudo ufw allow 22/tcp
+    local existing_rules=""
+    if [ "$dry_run" -eq 0 ]; then
+      existing_rules=$(ufw_list_rules)
+    fi
+    if [ -n "$existing_rules" ] && ufw_has_scoped_ssh "$existing_rules"; then
+      echo "Keeping existing scoped SSH allow rules instead of adding broad 22/tcp."
+    else
+      run_sudo ufw allow 22/tcp
+    fi
   fi
 
   run_sudo ufw default deny incoming
@@ -345,26 +403,28 @@ reload_sshd_service() {
     echo "systemd not detected, validated SSH config but skipping sshd reload."
     return 0
   fi
-  local ssh_units sshd_units
-  ssh_units=$(systemctl list-unit-files ssh.service 2>/dev/null || true)
-  sshd_units=$(systemctl list-unit-files sshd.service 2>/dev/null || true)
-  if grep -q '^ssh\.service' <<<"$ssh_units"; then
-    run_sudo systemctl reload ssh
-  elif grep -q '^sshd\.service' <<<"$sshd_units"; then
-    run_sudo systemctl reload sshd
-  else
-    run_sudo systemctl reload ssh
+  if run_sudo systemctl reload ssh; then
+    return 0
+  fi
+  if run_sudo systemctl reload sshd; then
+    return 0
+  fi
+  if systemctl is-active --quiet ssh.socket 2>/dev/null \
+    || systemctl is-active --quiet ssh 2>/dev/null; then
+    run_sudo systemctl try-reload-or-restart ssh.socket ssh || true
   fi
 }
 
 harden_ssh_config() {
   step "Hardening SSH configuration"
   local conf_dir="${ROOT_PREFIX}/etc/ssh/sshd_config.d"
-  local conf="${conf_dir}/99-hardening.conf"
+  local conf="${conf_dir}/00-hardening.conf"
+  local sshd_bin
   local had_prev=0
   local backup=""
 
-  if [ "$dry_run" -eq 0 ] && ! command -v sshd >/dev/null 2>&1; then
+  sshd_bin=$(resolve_sshd)
+  if [ "$dry_run" -eq 0 ] && [ -z "$sshd_bin" ]; then
     echo "debian/system_setup.sh: error: sshd not found; refusing to write hardening config without sshd -t validation." >&2
     exit 1
   fi
@@ -372,7 +432,12 @@ harden_ssh_config() {
   if [ "$dry_run" -eq 0 ] && [ -f "$conf" ]; then
     had_prev=1
     backup=$(mktemp)
-    cp -p "$conf" "$backup"
+    if [ "$(id -u)" -eq 0 ] || [ -r "$conf" ]; then
+      cp -p "$conf" "$backup"
+    else
+      # shellcheck disable=SC2024 # redirect writes caller-owned backup; only reading $conf needs sudo.
+      sudo cat "$conf" >"$backup"
+    fi
   fi
 
   run_sudo mkdir -p "$conf_dir"
@@ -382,19 +447,19 @@ KbdInteractiveAuthentication no
 EOF
 
   if [ "$dry_run" -eq 1 ]; then
-    run_sudo sshd -t
+    run_sudo "${sshd_bin:-sshd}" -t
     reload_sshd_service
     return 0
   fi
 
-  if ! run_sudo sshd -t; then
+  if ! run_sudo "$sshd_bin" -t; then
     if [ "$had_prev" -eq 1 ] && [ -n "$backup" ]; then
-      run_sudo cp -p "$backup" "$conf"
+      run_sudo install -m 0644 -o root -g root "$backup" "$conf"
       rm -f "$backup"
     else
       run_sudo rm -f "$conf"
     fi
-    echo "debian/system_setup.sh: error: sshd -t failed; reverted 99-hardening.conf and refused to reload sshd." >&2
+    echo "debian/system_setup.sh: error: sshd -t failed; reverted 00-hardening.conf and refused to reload sshd." >&2
     exit 1
   fi
 
@@ -404,13 +469,15 @@ EOF
 
 audit_ssh_password_auth() {
   step "Auditing SSH password authentication"
+  local sshd_bin
+  sshd_bin=$(resolve_sshd)
   if [ "$dry_run" -eq 1 ]; then
-    run_sudo sshd -T
+    run_sudo "${sshd_bin:-sshd}" -T
     echo "would warn if effective passwordauthentication is yes (including cloud-init overrides such as 50-cloud-init.conf)."
     return 0
   fi
 
-  if ! command -v sshd >/dev/null 2>&1; then
+  if [ -z "$sshd_bin" ]; then
     echo "sshd not installed, skipping SSH auth audit."
     return 0
   fi
@@ -418,9 +485,9 @@ audit_ssh_password_auth() {
   local effective
   if ! effective=$(
     if [ "$(id -u)" -eq 0 ]; then
-      sshd -T 2>/dev/null
+      "$sshd_bin" -T 2>/dev/null
     else
-      sudo sshd -T 2>/dev/null
+      sudo "$sshd_bin" -T 2>/dev/null
     fi
   ); then
     echo "WARNING: could not read effective sshd -T output; verify PasswordAuthentication manually." >&2
@@ -430,7 +497,7 @@ audit_ssh_password_auth() {
   if grep -iqE '^passwordauthentication[[:space:]]+yes$' <<<"$effective"; then
     echo "WARNING: effective sshd config allows PasswordAuthentication yes." >&2
     if [ "$harden_ssh" -eq 1 ]; then
-      echo "WARNING: an earlier drop-in (such as /etc/ssh/sshd_config.d/50-cloud-init.conf) wins under OpenSSH first-match-wins rules." >&2
+      echo "WARNING: check earlier drop-ins or Include order in /etc/ssh/sshd_config (such as 50-cloud-init.conf)." >&2
     else
       echo "WARNING: check drop-ins such as /etc/ssh/sshd_config.d/50-cloud-init.conf, or re-run with --harden-ssh." >&2
     fi
@@ -440,6 +507,10 @@ audit_ssh_password_auth() {
 }
 
 main() {
+  if [ "$harden_ssh" -eq 1 ] && [ "$dry_run" -eq 0 ] && [ -z "$(resolve_sshd)" ]; then
+    echo "debian/system_setup.sh: error: sshd not found; install openssh-server before using --harden-ssh." >&2
+    exit 1
+  fi
   install_packages
   install_gh
   install_bun
