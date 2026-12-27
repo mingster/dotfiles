@@ -7,7 +7,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
 tmp=$(mktemp -d)
 tmp=$(cd "$tmp" && pwd -P)
-trap 'for _ in 1 2 3 4 5; do rm -rf "$tmp" 2>/dev/null && break; sleep 1; done' EXIT
+trap 'chmod -R u+rwx "$tmp" 2>/dev/null || true; for _ in 1 2 3 4 5; do rm -rf "$tmp" 2>/dev/null && break; sleep 1; done' EXIT
 
 passed=0
 failed=0
@@ -85,7 +85,7 @@ touch -t "$(hours_ago 480)" "$tmp/home/.claude/state/worker-budget/must-stay.jso
 untouched_state="$tmp/untouched-state"
 untouched_log_dir="$tmp/untouched-logs"
 
-for bad_ttl in '' '0' '00' '-5' 'abc' '1.5'; do
+for bad_ttl in '' '0' '00' '-5' 'abc' '1.5' '3651' '99999999999999999999'; do
   rc=0
   WRAP_UP_STATE_TTL_DAYS="$bad_ttl" \
     WRAP_UP_STATE_DIR="$untouched_state" \
@@ -112,6 +112,9 @@ mkdir -p \
   "$tmp/workspaces/_ref/elon-briefs" \
   "$tmp/state/usage-gate" \
   "$tmp/state/post-push" \
+  "$tmp/state/agent-state-untracked-20261201/nested" \
+  "$tmp/state/self-regression-briefs" \
+  "$tmp/state/startup-locks" \
   "$tmp/outside-dir" \
   "$tmp/muggle/walk-idle" \
   "$tmp/muggle/walk-busy-cwd" \
@@ -125,6 +128,7 @@ mkdir -p \
   "$tmp/muggle-scratch-git"
 
 ts_expired=$(hours_ago $((14 * 24 + 2)))   # 14d + 2h: strictly past 14-day TTL
+ts_twenty_days=$(hours_ago $((20 * 24)))   # 20d: well past 14-day TTL
 ts_ancient=$(hours_ago $((30 * 24)))       # 30d: ancient
 ts_fresh=$(hours_ago $((13 * 24 + 22)))    # 13d + 22h: strictly inside 14-day TTL
 
@@ -135,8 +139,13 @@ expired_files=(
   "$tmp/home/.claude/state/briefs/old-brief.md"
   "$tmp/workspaces/_ref/elon-briefs/old-elon-brief.md"
   "$tmp/state/fleet-watch.state.json.bak-20261119"
+  "$tmp/state/fleet-health-state.json.bak-20261119"
   "$tmp/state/debug-dump-old.txt"
   "$tmp/state/post-push/old-dump.log"
+  "$tmp/state/old-run.log.1"
+  "$tmp/state/old-trace.dump"
+  "$tmp/state/old-job.out"
+  "$tmp/state/old-job.err"
 )
 for f in "${expired_files[@]}"; do
   echo expired > "$f"
@@ -156,24 +165,43 @@ for f in "${fresh_files[@]}"; do
   touch -t "$ts_fresh" "$f"
 done
 
-# Protected active config and telemetry files aged to 30 days (must NEVER be deleted).
+# Protected active config, rescued agent-state backups, recovery logs, and unknown files (must NEVER be deleted).
 protected_files=(
   "$tmp/home/.claude/state/fleet-watch-elon.json"
   "$tmp/home/.claude/state/fleet-load.sh"
   "$tmp/home/.claude/state/elon-owner-asks.md"
   "$tmp/home/.claude/state/usage-gate/state.json"
   "$tmp/state/fleet-watch-elon.json"
+  "$tmp/state/fleet-watch-other.json"
+  "$tmp/state/fleet-health-daily.json"
+  "$tmp/state/fleet-health-state.json"
+  "$tmp/state/support-bot-health-state.json"
   "$tmp/state/fleet-load.sh"
   "$tmp/state/elon-owner-asks.md"
+  "$tmp/state/elon-wait.sh"
+  "$tmp/state/elon-waiter.json"
+  "$tmp/state/elon-open-work.md"
+  "$tmp/state/answered-asks.txt"
+  "$tmp/state/worktree-removals.log"
   "$tmp/state/usage-gate/pauses.json"
   "$tmp/state/host-telemetry.json"
   "$tmp/state/fleet-watch.state.json"
+  "$tmp/state/self-regression-daily.md"
+  "$tmp/state/self-regression-briefs/2026-12-01.md"
+  "$tmp/state/startup-locks/lock.pid"
   "$tmp/state/wrap-up-gone-dispatches"
   "$tmp/state/weekly-cache-clean.last"
+  "$tmp/state/agent-state-untracked-20261201/rescued.txt"
+  "$tmp/state/agent-state-untracked-20261201/nested/old.log"
+  "$tmp/state/agent-state-20261201.bundle"
+  "$tmp/state/agent-state-20261201.patch"
+  "$tmp/state/agent-state-sync.rounds"
+  "$tmp/state/unknown-rescued-note.txt"
+  "$tmp/state/custom-script.sh"
 )
 for f in "${protected_files[@]}"; do
   echo protected > "$f"
-  touch -t "$ts_ancient" "$f"
+  touch -t "$ts_twenty_days" "$f"
 done
 
 # Files outside allowlisted directories and symlinks pointing to them (must NEVER be deleted).
@@ -283,9 +311,9 @@ done
 for id in f-walk-busy f-scratch-busy f-web-hidden f-normal g-main g-muggle; do
   check "apply does not hide $id" bash -c '! grep -Fq -- "id:$1" "$2"' _ "$id" "$tmp/hide.log"
 done
-check 'round log records state_ttl and muggle_hidden counts' grep -Eq 'round ok: .*state_ttl=7 .*muggle_hidden=5' "$tmp/logs/daily.log"
+check 'round log records state_ttl and muggle_hidden counts' grep -Eq 'round ok: .*state_ttl=12 .*muggle_hidden=5' "$tmp/logs/daily.log"
 
-# --- Part 6: custom WRAP_UP_STATE_TTL_DAYS=3 boundary and symlinked allowlist root ---
+# --- Part 6: custom WRAP_UP_STATE_TTL_DAYS=3 boundary, upper bound 3650, symlinked allowlist root, and rm failure ---
 echo old3 > "$tmp/home/.claude/state/worker-budget/five-days.json"
 echo new3 > "$tmp/home/.claude/state/worker-budget/two-days.json"
 touch -t "$(hours_ago $((5 * 24)))" "$tmp/home/.claude/state/worker-budget/five-days.json"
@@ -301,6 +329,23 @@ WRAP_UP_STATE_TTL_DAYS=3 bash "$root/script/wrap-up.sh" --daily > "$tmp/ttl3.out
 check 'TTL=3 removes 5-day-old file' test ! -e "$tmp/home/.claude/state/worker-budget/five-days.json"
 check 'TTL=3 keeps 2-day-old file' test -f "$tmp/home/.claude/state/worker-budget/two-days.json"
 check 'symlinked allowlist root is never traversed or deleted' bash -c '[ -L "$1/home/.claude/state/strikes" ] && [ -f "$1/outside-strikes/ancient.json" ]' _ "$tmp"
+
+WRAP_UP_STATE_TTL_DAYS=3650 bash "$root/script/wrap-up.sh" --daily --dry-run > "$tmp/ttl3650.out" 2>&1
+check 'TTL=3650 upper bound is accepted' grep -Eq 'round ok:' "$tmp/logs/daily.log"
+
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir -p "$tmp/state/ro-dir"
+  echo stale > "$tmp/state/ro-dir/unremovable.log"
+  touch -t "$ts_twenty_days" "$tmp/state/ro-dir/unremovable.log"
+  chmod 555 "$tmp/state/ro-dir"
+  ro_rc=0
+  bash "$root/script/wrap-up.sh" --daily > "$tmp/ro.out" 2>&1 || ro_rc=$?
+  chmod 755 "$tmp/state/ro-dir"
+  check 'failed rm leaves file in place' test -f "$tmp/state/ro-dir/unremovable.log"
+  check 'failed rm exits non-zero' test "$ro_rc" -ne 0
+  check 'failed rm is not logged as removed' bash -c '! grep -Fq "Remove stale state file $1/state/ro-dir/unremovable.log" "$2"' _ "$tmp" "$tmp/logs/daily-detail.log"
+  check 'failed rm logs explicit failure' grep -Fq "Failed to remove stale state file $tmp/state/ro-dir/unremovable.log" "$tmp/logs/daily-detail.log"
+fi
 
 echo "wrap-up-state-ttl: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

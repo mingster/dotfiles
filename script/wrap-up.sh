@@ -269,39 +269,58 @@ guarded_daily_log_rm() { # <path>: a regular file under one of the four log root
 }
 # #3109: validate WRAP_UP_STATE_TTL_DAYS at the CLI boundary before any directory is created or read.
 validate_state_ttl() {
-  local ttl=${WRAP_UP_STATE_TTL_DAYS-14}
+  local ttl=${WRAP_UP_STATE_TTL_DAYS-14} norm
   case "$ttl" in
     ''|*[!0-9]*)
-      echo "wrap-up: WRAP_UP_STATE_TTL_DAYS must be an integer >= 1 (got: $ttl)" >&2
+      echo "wrap-up: WRAP_UP_STATE_TTL_DAYS must be an integer between 1 and 3650 (got: $ttl)" >&2
       return 2 ;;
   esac
-  if [ "$((10#$ttl))" -lt 1 ]; then
-    echo "wrap-up: WRAP_UP_STATE_TTL_DAYS must be an integer >= 1 (got: $ttl)" >&2
+  norm=$ttl
+  while [ "${#norm}" -gt 1 ] && [ "${norm#0}" != "$norm" ]; do norm=${norm#0}; done
+  if [ "${#norm}" -gt 4 ] || [ "$((10#$norm))" -lt 1 ] || [ "$((10#$norm))" -gt 3650 ]; then
+    echo "wrap-up: WRAP_UP_STATE_TTL_DAYS must be an integer between 1 and 3650 (got: $ttl)" >&2
     return 2
   fi
   return 0
 }
-# Protected config, telemetry, and wrap-up state files that daily TTL pruning never touches, regardless of age (#3109).
+# Explicit dump/log allowlist for ~/.local/state/agent-team/ (#3109).
+# Unknown files, rescued backups, scripts, and state JSON files are never matched.
+is_agent_team_dump_file() { # <file_path>
+  local base=${1##*/}
+  case "$base" in
+    worktree-removals.log|worktree-removals.log.*) return 1 ;;
+    *.log|*.log.*|*.dump|*.dump.*|*.out|*.err|fleet-watch*.bak-*|fleet-health*.bak-*|debug-dump-*)
+      return 0 ;;
+  esac
+  return 1
+}
+# Protected config, telemetry, rescued agent-state backups, recovery logs, and wrap-up state files
+# that daily TTL pruning never touches, regardless of age (#3109).
 is_protected_state_path() { # <root_dir> <file_path>
   local root=${1%/} path=$2 rel base
   rel=${path#"$root"/}
   base=${path##*/}
   case "$rel" in
-    usage-gate|usage-gate/*) return 0 ;;
+    usage-gate|usage-gate/*|agent-state-*|startup-locks|startup-locks/*|self-regression-briefs|self-regression-briefs/*)
+      return 0 ;;
   esac
   case "$base" in
-    fleet-watch-elon.json|fleet-load.sh|elon-owner-asks.md|host-telemetry.json|fleet-watch.state.json|usage-gate-runtime-pauses.json|wrap-up-*|weekly-cache-clean.*|weekly-cache-clean-*.stamp|*.lock)
+    fleet-watch*.json|fleet-health*.json|fleet-load.sh|elon-wait.sh|elon-waiter.json|elon-open-work.md|elon-owner-asks.md|answered-asks.txt|worktree-removals.log|worktree-removals.log.*|host-telemetry.json|support-bot-health-state.json|usage-gate-runtime-pauses.json|self-regression-daily.md|wrap-up-*|weekly-cache-clean.*|weekly-cache-clean-*.stamp|*.lock)
       return 0 ;;
   esac
   return 1
 }
 # True only for a regular, non-symlink file canonically inside a non-symlink allowlisted root, and not protected (#3109).
-state_file_allowed() { # <root_dir> <file_path> [real_root]
-  local root=${1%/} file=$2 real_root=${3:-} parent real_parent
+# When require_dump_allowlist is 1 (used for ~/.local/state/agent-team/), the file must also match is_agent_team_dump_file.
+state_file_allowed() { # <root_dir> <file_path> [real_root] [require_dump_allowlist]
+  local root=${1%/} file=$2 real_root=${3:-} require_dump=${4:-0} parent real_parent
   [ -n "$root" ] && [ "$root" != / ] && [ -d "$root" ] && [ ! -L "$root" ] || return 1
   [ -f "$file" ] && [ ! -L "$file" ] || return 1
   case "$file" in "$root"/*) ;; *) return 1 ;; esac
   ! is_protected_state_path "$root" "$file" || return 1
+  if [ "$require_dump" = 1 ]; then
+    is_agent_team_dump_file "$file" || return 1
+  fi
   parent=${file%/*}
   if [ "$parent" != "$root" ]; then
     [ -n "$real_root" ] || real_root=$(real "$root")
@@ -310,15 +329,16 @@ state_file_allowed() { # <root_dir> <file_path> [real_root]
   fi
   return 0
 }
-guarded_state_file_rm() { # <root_dir> <file_path> [real_root]
-  state_file_allowed "$1" "$2" "${3:-}" || return 1
+guarded_state_file_rm() { # <root_dir> <file_path> [real_root] [require_dump_allowlist]
+  state_file_allowed "$1" "$2" "${3:-}" "${4:-0}" || return 1
   rm -f -- "$2"
 }
 # Prune expired regular files in the 5 allowlisted agent-team state directories (#3109).
-# Sets state_ttl_n and state_ttl_kb.
+# Sets state_ttl_n, state_ttl_kb, and state_ttl_fail.
 daily_state_ttl_prune() { # <limit_seconds>
   local limit=$1 ttl ttl_min claude_state ws_root agent_team_state dir real_root files f kb rc step_limit deadline
-  state_ttl_n=0; state_ttl_kb=0
+  local require_dump find_err find_msg rm_err rm_rc
+  state_ttl_n=0; state_ttl_kb=0; state_ttl_fail=''
   if [ "$limit" -lt 10 ]; then
     daily_say 'Skip state TTL prune: round budget spent'
     round_defer 'state TTL prune' 'round budget spent'
@@ -329,6 +349,12 @@ daily_state_ttl_prune() { # <limit_seconds>
   claude_state=${WRAP_UP_CLAUDE_STATE_DIR:-$HOME/.claude/state}
   ws_root=${WRAP_UP_WORKSPACES_ROOT:-$HOME/orca/workspaces}
   agent_team_state=${WRAP_UP_STATE_DIR-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team}
+  agent_team_state=${agent_team_state%/}
+  if [ -n "${round_state:-}" ] && [ -d "$round_state" ]; then
+    find_err="$round_state/$round_name.state-ttl-find.err"
+  else
+    find_err=/dev/null
+  fi
   deadline=$((SECONDS + limit))
   for dir in \
     "$claude_state/worker-budget" \
@@ -344,24 +370,46 @@ daily_state_ttl_prune() { # <limit_seconds>
       round_defer 'state TTL prune' 'round budget spent'
       break
     fi
+    require_dump=0
+    [ "$dir" != "$agent_team_state" ] || require_dump=1
     real_root=$(real "$dir")
     rc=0
-    files=$(run_limited "$step_limit" find "$dir" -path "$dir/usage-gate" -prune -o -type f -mmin +"$ttl_min" -print 2>/dev/null) || rc=$?
+    if [ "$require_dump" = 1 ]; then
+      files=$(run_limited "$step_limit" find "$dir" \
+        \( -path "$dir/usage-gate" -o -path "$dir/agent-state-*" -o -path "$dir/startup-locks" -o -path "$dir/self-regression-briefs" \) -prune \
+        -o -type f -mmin +"$ttl_min" -print 2>"$find_err") || rc=$?
+    else
+      files=$(run_limited "$step_limit" find "$dir" \
+        -path "$dir/usage-gate" -prune \
+        -o -type f -mmin +"$ttl_min" -print 2>"$find_err") || rc=$?
+    fi
     if [ "$rc" -eq 124 ]; then
       daily_say "state TTL prune ($dir): search timed out after ${step_limit}s"
       round_defer 'state TTL prune' 'timed out'
+    elif [ "$rc" -ne 0 ]; then
+      find_msg=''
+      [ "$find_err" = /dev/null ] || [ ! -s "$find_err" ] || find_msg=$(tr '\n' ' ' < "$find_err")
+      daily_say "state TTL prune ($dir): find exit $rc${find_msg:+: $find_msg}"
+      state_ttl_fail="${state_ttl_fail:+$state_ttl_fail, }state TTL find $dir exit $rc"
     fi
+    [ "$find_err" = /dev/null ] || guarded_round_rm f "$find_err"
     while IFS= read -r f; do
       [ -n "$f" ] || continue
-      state_file_allowed "$dir" "$f" "$real_root" || continue
+      state_file_allowed "$dir" "$f" "$real_root" "$require_dump" || continue
       kb=$(du -k -- "$f" 2>/dev/null | cut -f1); kb=${kb:-0}
       if [ "${scheduled_dry:-0}" = 1 ]; then
         daily_say "[dry-run] Remove stale state file $f ($kb KB)"
         state_ttl_n=$((state_ttl_n+1)); state_ttl_kb=$((state_ttl_kb+kb))
       else
-        daily_say "Remove stale state file $f ($kb KB)"
-        if guarded_state_file_rm "$dir" "$f" "$real_root"; then
+        rm_err=''; rm_rc=0
+        rm_err=$(guarded_state_file_rm "$dir" "$f" "$real_root" "$require_dump" 2>&1) || rm_rc=$?
+        if [ "$rm_rc" -eq 0 ]; then
+          daily_say "Remove stale state file $f ($kb KB)"
           state_ttl_n=$((state_ttl_n+1)); state_ttl_kb=$((state_ttl_kb+kb))
+        else
+          rm_err=${rm_err//$'\n'/ }
+          daily_say "Failed to remove stale state file $f (exit $rm_rc${rm_err:+: $rm_err})"
+          state_ttl_fail="${state_ttl_fail:+$state_ttl_fail, }state TTL remove $f exit $rm_rc"
         fi
       fi
     done <<< "$files"
@@ -685,7 +733,7 @@ daily_scratch_prune() {
 # The caches go first: they free the most, and the log search can take minutes on a full disk (#2864).
 daily_extras() {
   local left=$1 f kb n=0 total=0 limit rc fail='' tool t0=$SECONDS late='' later=7 logs
-  local state_ttl_n=0 state_ttl_kb=0 muggle_hidden=0 muggle_fail=''
+  local state_ttl_n=0 state_ttl_kb=0 state_ttl_fail='' muggle_hidden=0 muggle_fail=''
   daily_detail=$2; extras_note=''; extras_fail=''
   for tool in 'brew cleanup -s' 'bun pm cache rm'; do
     later=$((later-1))
@@ -732,6 +780,7 @@ daily_extras() {
   # Expired agent-team state artifacts (#3109) and idle muggle folder workspaces.
   extras_limit 2
   daily_state_ttl_prune "$limit"
+  [ -z "$state_ttl_fail" ] || fail="${fail:+$fail, }$state_ttl_fail"
   extras_limit 1
   daily_muggle_folder_hide "$limit" "${list_json:-}"
   [ -z "$muggle_fail" ] || fail="${fail:+$fail, }$muggle_fail"

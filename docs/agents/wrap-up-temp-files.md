@@ -25,7 +25,9 @@ Preview (the default) lists each item with its size. `--apply` removes it. An it
 
 - Anything a running process holds open, or any item when `lsof` is missing or fails.
 - The current session's own scratch dir (the session id env var, or a dir that contains the working directory).
-- The coordinator inbox waiter files `elon-wait.sh` and `elon-waiter.json`, and everything under the state dir.
+- The coordinator inbox waiter files `elon-wait.sh` and `elon-waiter.json`.
+- Under the state dir (`~/.local/state/agent-team/`), `wrap-up.sh --daily` prunes only explicit expired dump/log patterns (`*.log`, `*.log.*`, `*.dump`, `*.dump.*`, `*.out`, `*.err`, `fleet-watch*.bak-*`, `fleet-health*.bak-*`, `debug-dump-*`) older than `WRAP_UP_STATE_TTL_DAYS` (1 to 3650, default 14 days). Unknown files, rescued backups (`agent-state-*`, including everything under `agent-state-untracked-<date>/`, bundles, and patches), `worktree-removals.log`, `elon-wait.sh`, `elon-waiter.json`, `elon-open-work.md`, `elon-owner-asks.md`, `answered-asks.txt`, `fleet-watch*.json`, `fleet-health*.json`, `fleet-load.sh`, `host-telemetry.json`, `support-bot-health-state.json`, `usage-gate-runtime-pauses.json`, `self-regression-daily.md`, `self-regression-briefs/`, `startup-locks/`, `usage-gate/`, `wrap-up-*`, `weekly-cache-clean.*`, `weekly-cache-clean-*.stamp`, and `*.lock` are never removed.
+- Standard `wrap-up.sh` (non `--daily`) still never removes anything under the state dir.
 
 ## Coordinator waiter location
 
