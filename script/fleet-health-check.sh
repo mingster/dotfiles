@@ -3,12 +3,15 @@
 # unless --auto-heal is given.
 # Writes fleet-health-daily.json and fleet-health-daily.md, then prints one summary.
 #
-# Usage: fleet-health-check.sh [--json | --md | --check] [--auto-heal] [--out-dir <dir>]
+# Usage: fleet-health-check.sh [--tier fast|medium|deep] [--json | --md | --check] [--auto-heal] [--alert] [--out-dir <dir>] [--state <path>]
 #   (no flag)        print one line per host and one per alert
+#   --tier <t>       check tier: fast (5m), medium (60m), or deep (daily full, default)
 #   --check          print only the P0 and P1 alerts, nothing when all is healthy
 #   --json, --md     print that report
 #   --auto-heal      one recovery pass per host with a recoverable finding, then a new check of that host
+#   --alert          send deduplicated direct alerts / GitHub issues and recovery notices via script/lib/health-alert.py
 #   --out-dir <dir>  where the two reports go (default ${XDG_STATE_HOME:-~/.local/state}/agent-team)
+#   --state <path>   persistent alert, ssh-strike and heal-attempt state JSON (default <out-dir>/fleet-health-state.json)
 # Exit 0 healthy (P2 notes allowed), 1 at least one P0 or P1 alert, 2 usage, config or write error.
 #
 # Levels: P0 host unreachable, or root disk under 50 GB free. P1 root disk under 100 GB, a failed, missing or older than
@@ -34,7 +37,10 @@
 #                            the copy of the usage reading stay inside the 600 seconds Orca gives the automation
 # Test seams: FLEET_HEALTH_SSH (ssh), FLEET_HEALTH_AGENTS_CMD (check-fleet-agents.py), FLEET_HEALTH_LOCAL_HOST (this
 # host's name), FLEET_HEALTH_PATH (PATH of the probe), FLEET_HEALTH_USAGE_GATE (usage-gate.py),
-# FLEET_HEALTH_AGY_SIGNIN (agy-signin.py), FLEET_HEALTH_LAUNCHCTL (launchctl).
+# FLEET_HEALTH_AGY_SIGNIN (agy-signin.py), FLEET_HEALTH_LAUNCHCTL (launchctl),
+# FLEET_HEALTH_ALERT_CMD (direct push alert command), FLEET_HEALTH_ALERT_CONFIG (alert config JSON),
+# FLEET_HEALTH_GH (gh binary), FLEET_HEALTH_STATE (state JSON path),
+# FLEET_HEALTH_TELEMETRY_PATH (host-telemetry.json path), FLEET_HEALTH_NOW (unix timestamp override).
 #
 # The same file is the probe: it is sent over ssh on stdin and run as `bash -s -- --probe <db targets> <repo>...`.
 # The probe prints "<key> <value>" lines and never prints what a login command said, so no token leaves a host.
@@ -572,12 +578,12 @@ except (ValueError, TypeError, AttributeError):
 }
 
 probe_telemetry() {
-  local path=${HOST_TELEMETRY_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team/host-telemetry.json}
+  local path=${FLEET_HEALTH_TELEMETRY_PATH:-${HOST_TELEMETRY_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team/host-telemetry.json}}
   if [ ! -e "$path" ]; then
     printf '%s\n' "telemetry_status missing" "telemetry_read 1"
     return 0
   fi
-  bounded 8 python3 - "$path" <<'PY' 2>/dev/null || printf '%s\n' "telemetry_status corrupt"
+  bounded 8 python3 - "$path" "${FLEET_HEALTH_NOW:-}" <<'PY' 2>/dev/null || printf '%s\n' "telemetry_status corrupt"
 import json, math, re, sys, time
 from datetime import datetime
 
@@ -609,7 +615,8 @@ try:
         ts = parse_epoch(data.get("generated_at"))
     if ts is None:
         raise ValueError("bad timestamp")
-    age = int(time.time() - ts)
+    now_ts = float(sys.argv[2]) if sys.argv[2] else time.time()
+    age = int(now_ts - ts)
     status = "ok" if -FUTURE_SKEW <= age <= MAX_AGE else "stale"
     claude = data.get("claude") if isinstance(data.get("claude"), dict) else {}
     agy = data.get("agy") if isinstance(data.get("agy"), dict) else {}
@@ -617,6 +624,9 @@ try:
     print(f"telemetry_status {status}")
     print(f"telemetry_age {age}")
     print(f"telemetry_claude {tri(claude.get('logged_in'))}")
+    used = claude.get("weekly_used_pct")
+    if not isinstance(used, bool) and isinstance(used, (int, float)) and math.isfinite(float(used)):
+        print(f"telemetry_claude_weekly_used {float(used):g}")
     method = claude.get("auth_method")
     if isinstance(method, str) and SAFE_METHOD_RE.match(method.strip()):
         print(f"telemetry_claude_method {method.strip()}")
@@ -655,7 +665,24 @@ probe_host_check() { # <dotfiles> <db targets>
     grep -E '^(FAIL |PASS tcp |fleet-host-check: )' | sed 's/^/hostcheck /'
 }
 
-probe_main() { # <db targets> <repo>...
+probe_orca_liveness() {
+  if command -v orca >/dev/null 2>&1; then
+    if bounded 10 orca --version >/dev/null 2>&1; then
+      echo "orca_cli alive"
+    else
+      echo "orca_cli dead"
+    fi
+  else
+    echo "orca_cli missing"
+  fi
+}
+
+probe_main() { # [--tier fast|medium|deep] <db targets> <repo>...
+  local tier=deep
+  if [ "${1:-}" = --tier ]; then
+    tier=${2:-deep}
+    shift 2
+  fi
   local db=$1 dotfiles=${FLEET_HEALTH_DOTFILES:-$HOME/dotfiles} os orca_dir part work shims
   shift
   export LC_ALL=C
@@ -671,23 +698,38 @@ probe_main() { # <db targets> <repo>...
   [ -n "${FLEET_HEALTH_PATH:-}" ] || [ ! -d "$shims" ] || PATH="$shims:$PATH"
   os=$(uname -s)
   echo "os $os"
-  local telemetry_file=${HOST_TELEMETRY_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team/host-telemetry.json}
+  local telemetry_file=${FLEET_HEALTH_TELEMETRY_PATH:-${HOST_TELEMETRY_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team/host-telemetry.json}}
   local login_parts=("probe_login gh gh auth status" "probe_login codex codex login status")
   # Avoid probing the macOS login keychain over SSH when local host-telemetry.json is present.
   if [ ! -e "$telemetry_file" ]; then
     login_parts=(probe_claude_auth probe_agy_auth "${login_parts[@]}")
   fi
   # All parts run at once. Each prints in one write when it ends, so a slow part never costs the host the others.
-  for part in "probe_resources $os" probe_wrap_up probe_browsers probe_runners probe_versions probe_node_pin \
-    "probe_launchagents $os" probe_telemetry \
-    "${login_parts[@]}"; do
-    # shellcheck disable=SC2086 # the parts above are fixed words
-    { work=$($part 2>/dev/null); [ -z "$work" ] || printf '%s\n' "$work"; } &
-  done
-  { work=$(probe_worktrees "$dotfiles" "$@"); [ -z "$work" ] || printf '%s\n' "$work"; echo "worktrees_read 1"; } &
-  { work=$(probe_support_bots "$dotfiles" "$os"); [ -z "$work" ] || printf '%s\n' "$work"; } &
-  { work=$(probe_ai_quota "$dotfiles" "$os"); [ -z "$work" ] || printf '%s\n' "$work"; } &
-  { work=$(probe_host_check "$dotfiles" "$db"); [ -z "$work" ] || printf '%s\n' "$work"; } &
+  if [ "$tier" = fast ]; then
+    for part in "probe_resources $os" probe_orca_liveness probe_telemetry; do
+      # shellcheck disable=SC2086 # the parts above are fixed words
+      { work=$($part 2>/dev/null); [ -z "$work" ] || printf '%s\n' "$work"; } &
+    done
+    { work=$(probe_support_bots "$dotfiles" "$os"); [ -z "$work" ] || printf '%s\n' "$work"; } &
+  elif [ "$tier" = medium ]; then
+    for part in probe_runners probe_versions probe_node_pin; do
+      # shellcheck disable=SC2086 # the parts above are fixed words
+      { work=$($part 2>/dev/null); [ -z "$work" ] || printf '%s\n' "$work"; } &
+    done
+    { work=$(probe_worktrees "$dotfiles" "$@"); [ -z "$work" ] || printf '%s\n' "$work"; echo "worktrees_read 1"; } &
+    { work=$(probe_host_check "$dotfiles" "$db"); [ -z "$work" ] || printf '%s\n' "$work"; } &
+  else
+    for part in "probe_resources $os" probe_wrap_up probe_browsers probe_runners probe_versions probe_node_pin \
+      "probe_launchagents $os" probe_telemetry \
+      "${login_parts[@]}"; do
+      # shellcheck disable=SC2086 # the parts above are fixed words
+      { work=$($part 2>/dev/null); [ -z "$work" ] || printf '%s\n' "$work"; } &
+    done
+    { work=$(probe_worktrees "$dotfiles" "$@"); [ -z "$work" ] || printf '%s\n' "$work"; echo "worktrees_read 1"; } &
+    { work=$(probe_support_bots "$dotfiles" "$os"); [ -z "$work" ] || printf '%s\n' "$work"; } &
+    { work=$(probe_ai_quota "$dotfiles" "$os"); [ -z "$work" ] || printf '%s\n' "$work"; } &
+    { work=$(probe_host_check "$dotfiles" "$db"); [ -z "$work" ] || printf '%s\n' "$work"; } &
+  fi
   wait
 }
 
@@ -702,44 +744,66 @@ die() { echo "fleet-health-check: $*" >&2; exit 2; }
 
 view=summary
 auto_heal=0
+do_alert=0
+tier=deep
 out_dir=${XDG_STATE_HOME:-$HOME/.local/state}/agent-team
+state_path=${FLEET_HEALTH_STATE:-}
 while [ $# -gt 0 ]; do
   case "$1" in
     --json | --md | --check)
       [ "$view" = summary ] || die "use only one of --json, --md and --check"
       view=${1#--}; shift ;;
+    --tier)
+      [ -n "${2:-}" ] || die "--tier needs fast, medium or deep"
+      case "$2" in fast | medium | deep) tier=$2 ;; *) die "--tier must be fast, medium or deep" ;; esac
+      shift 2 ;;
     --auto-heal) auto_heal=1; shift ;;
+    --alert) do_alert=1; shift ;;
     --out-dir)
       [ -n "${2:-}" ] || die "--out-dir needs a folder"
       out_dir=$2; shift 2 ;;
+    --state)
+      [ -n "${2:-}" ] || die "--state needs a path"
+      state_path=$2; shift 2 ;;
     -h | --help) usage; exit 0 ;;
     *) echo "fleet-health-check: unknown argument" >&2; usage >&2; exit 2 ;;
   esac
 done
+[ -n "$state_path" ] || state_path="$out_dir/fleet-health-state.json"
 command -v python3 >/dev/null 2>&1 || die "python3 is required"
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-python3 - "$here" "$view" "$out_dir" "$auto_heal" <<'PY'
-import json, os, re, shlex, signal, socket, subprocess, sys, tempfile
+python3 - "$here" "$view" "$out_dir" "$auto_heal" "$tier" "$do_alert" "$state_path" <<'PY'
+import importlib.util, json, os, re, shlex, socket, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 HERE, VIEW, OUT_DIR = sys.argv[1:4]
 AUTO_HEAL = sys.argv[4] == "1"
+TIER = sys.argv[5]
+DO_ALERT = sys.argv[6] == "1"
+STATE_PATH = os.path.expanduser(sys.argv[7])
 ENV = os.environ
 DISK_P0_GB, DISK_P1_GB, WRAP_UP_MAX_HOURS = 50, 100, 16
 CLAUDE_CEILING, PUBLISH_TIMEOUT = 99, 35
 CLAUDE_AUTH_EXPIRY_WARN_DAYS, LOW_HEADROOM_PCT = 7, 10
 LOAD_PER_CORE, RAM_MIN_GB = 2, 1
+TELEMETRY_MAX_AGE_S = 900
+SSH_DEBOUNCE_TICKS = 2
 HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]*")
 RUNNER_RE = re.compile(r"actions-runner[A-Za-z0-9._-]*")
 TARGET_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*:[0-9]{1,5}")
-SECRET_RE = re.compile(
-    r"\b(?:gh[a-z]_|github_pat_|sk-|xox[a-z]-|AKIA|ya29\.|eyJ)[A-Za-z0-9._\-]+"
-    r"|(?<=://)[^/\s@]+(?=@)"
-    r"|(?i:\bbearer\s+\S+)"
-    r"|(?i:\b[\w-]*(?:token|secret|password|passwd|api_?key)\b[\"']?\s*[=:]\s*\S+)")
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+
+_ha_path = os.path.join(HERE, "lib", "health-alert.py")
+if not os.path.isfile(_ha_path):
+    _ha_path = os.path.join(ENV.get("FLEET_HEALTH_DOTFILES") or os.path.expanduser("~/dotfiles"), "script", "lib", "health-alert.py")
+if not os.path.isfile(_ha_path):
+    print("fleet-health-check: missing script/lib/health-alert.py", file=sys.stderr)
+    sys.exit(2)
+_ha_spec = importlib.util.spec_from_file_location("health_alert", _ha_path)
+ha = importlib.util.module_from_spec(_ha_spec)
+_ha_spec.loader.exec_module(ha)
 
 
 def die(text):
@@ -749,9 +813,21 @@ def die(text):
 
 def clean(text):
     """Report text: no secret, no control character, no dash as punctuation."""
-    text = SECRET_RE.sub("[redacted]", text)
-    text = "".join(c if c.isprintable() else " " for c in text)
-    return re.sub(r"\s*[\u2013\u2014]\s*|\s+--?\s+", ", ", text).strip()
+    return ha.clean(text)
+
+
+def now_epoch():
+    raw = ENV.get("FLEET_HEALTH_NOW")
+    if raw:
+        try:
+            return float(raw)
+        except ValueError:
+            die("FLEET_HEALTH_NOW must be a unix timestamp")
+    return datetime.now().timestamp()
+
+
+def now_iso():
+    return ha.now_iso(now_epoch())
 
 
 def load_config():
@@ -787,19 +863,8 @@ def words(value):
 
 def run(cmd, timeout, stdin=None, env=None):
     """(stdout, exit code). The code is None at the time limit; stdout then holds what arrived."""
-    try:
-        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             text=True, errors="replace", env=env, start_new_session=True)
-    except OSError:
-        return "", 127
-    try:
-        return p.communicate(stdin, timeout=timeout)[0], p.returncode
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass  # it ended right at the time limit
-        return p.communicate()[0], None
+    out, rc = ha.run_cmd(cmd, timeout=timeout, stdin_text=stdin, env=env)
+    return out, (None if rc == 124 else rc)
 
 
 def is_local(host):
@@ -820,7 +885,8 @@ def run_on(host, name, args, timeout):
 
 def probe(host):
     """Run this script's --probe on the host. Returns (lines by key, problem or None)."""
-    out, rc = run_on(host, "fleet-health-check.sh", ["--probe", " ".join(DB_TARGETS), *REPOS], TIMEOUT)
+    probe_args = ["--probe", *(["--tier", TIER] if TIER != "deep" else []), " ".join(DB_TARGETS), *REPOS]
+    out, rc = run_on(host, "fleet-health-check.sh", probe_args, TIMEOUT)
     got = {}
     for line in out.splitlines():
         key, _, value = line.partition(" ")
@@ -1070,9 +1136,41 @@ def check_telemetry(got, facts):
     t_agy = got.get("telemetry_agy", ["unknown"])[0]
     t_orca = got.get("telemetry_orca", ["unknown"])[0]
     facts["telemetry"] = {"status": status, "age_seconds": age_s, "claude": t_claude, "agy": t_agy, "orca": t_orca}
+    if age_s is not None:
+        facts["telemetry_age_s"] = age_s
+    issues = []
+    level = "ok"
     if status == "stale" or (age_s is not None and (age_s > TELEMETRY_MAX_AGE_SEC or age_s < -60)):
         age_text = f"{age_min:g}m old" if age_min is not None else "age unknown"
-        return "P2", f"telemetry_stale: host-telemetry.json is {age_text} (limit 15m)"
+        if TIER != "fast":
+            return "P2", f"telemetry_stale: host-telemetry.json is {age_text} (limit 15m)"
+        level = "P2"
+        issues.append(f"telemetry_stale: host-telemetry.json is {age_text} (limit 15m)")
+    if TIER == "fast":
+        if t_agy == "out":
+            level = "P1"
+            issues.append("agy signed out")
+        for line in got.get("agy_pool", []):
+            parts = line.split("|")
+            if len(parts) >= 3:
+                try:
+                    if float(parts[2]) <= 0:
+                        level = "P1"
+                        issues.append(f"agy pool {parts[0]} ({parts[1]}) exhausted")
+                except ValueError:
+                    pass
+        if t_claude == "out":
+            level = "P1"
+            issues.append("claude logged out")
+        used_raw = (got.get("telemetry_claude_weekly_used") or [""])[0]
+        try:
+            if used_raw and float(used_raw) >= 100:
+                level = "P1"
+                issues.append("claude weekly quota exhausted")
+        except ValueError:
+            pass
+        if issues:
+            return level, "; ".join(issues)
     age_text = f"{age_min:g}m old" if age_min is not None else "fresh"
     return "ok", f"telemetry {age_text}, claude={t_claude}, agy={t_agy}, orca={t_orca}"
 
@@ -1439,20 +1537,51 @@ def check_runners(got, facts):
     return "ok", f"{len(runners)} GitHub runners running"
 
 
+def check_orca_liveness(got):
+    """Fast Orca liveness from telemetry or local orca CLI."""
+    tel_orca = (got.get("telemetry_orca") or [""])[0]
+    cli = (got.get("orca_cli") or [""])[0]
+    if tel_orca == "down":
+        return "P1", "orca reported dead in host-telemetry.json"
+    if cli == "dead":
+        return "P1", "orca --version failed"
+    if cli == "missing":
+        return "P1", "orca is not installed"
+    return "ok", "orca alive"
+
+
 def check_all(host):
     """One host's report row."""
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        probing = pool.submit(probe, host)
-        asking = pool.submit(read_agents, host)
-        gating = pool.submit(read_usage_gate, host)
-        agy_mark = pool.submit(read_agy_unavailable, host)
-        (got, problem) = probing.result()
-        agents = asking.result()
-        usage_row = gating.result()
-        agy_unavailable = agy_mark.result()
+    if TIER == "deep":
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            probing = pool.submit(probe, host)
+            asking = pool.submit(read_agents, host)
+            gating = pool.submit(read_usage_gate, host)
+            agy_mark = pool.submit(read_agy_unavailable, host)
+            (got, problem) = probing.result()
+            agents = asking.result()
+            usage_row = gating.result()
+            agy_unavailable = agy_mark.result()
+    else:
+        got, problem = probe(host)
+        agents = None
+        usage_row = None
+        agy_unavailable = None
     facts, rows = {}, []
     if problem:
         rows.append(("ssh", "P0", f"unreachable: {problem}"))
+    elif TIER == "fast":
+        rows.append(("ssh", "ok", "reachable"))
+        rows += [r for r in check_resources(got, facts) if r[0] == "disk"]
+        rows.append(("orca_liveness", *check_orca_liveness(got)))
+        rows.append(("telemetry", *check_telemetry(got, facts)))
+        rows.append(("support_bots", *check_support_bots(got)))
+    elif TIER == "medium":
+        rows.append(("ssh", "ok", "reachable"))
+        rows.append(("runners", *check_runners(got, facts)))
+        rows.append(("toolchain", *check_toolchain(got, facts)))
+        rows += check_host(got)
+        rows.append(("worktrees", *check_worktrees(got, facts)))
     else:
         rows.append(("ssh", "ok", "reachable"))
         rows += check_resources(got, facts)
@@ -1494,12 +1623,13 @@ def claude_reason(got, agents, level):
 def recoverable(got, agents, facts, checks):
     """{check: arguments for fleet-health-heal.sh} for the findings it can work on."""
     row = {c["name"]: c for c in checks}
-    alert = lambda name: row[name]["level"] in ("P0", "P1")
+    alert = lambda name: name in row and row[name]["level"] in ("P0", "P1")
     found = {}
-    reason = claude_reason(got, agents, row["claude"]["level"])
-    if reason:
-        found["claude"] = ["--claude-reason", reason]
-    if facts["versions"].get("node") in ("missing", "unreadable") or got.get("node_pin") == ["differ"]:
+    if "claude" in row:
+        reason = claude_reason(got, agents, row["claude"]["level"])
+        if reason:
+            found["claude"] = ["--claude-reason", reason]
+    if "toolchain" in row and (facts.get("versions", {}).get("node") in ("missing", "unreadable") or got.get("node_pin") == ["differ"]):
         found["toolchain"] = []
     if alert("disk") and "disk_free_gb" in facts:
         found["disk"] = []
@@ -1507,17 +1637,42 @@ def recoverable(got, agents, facts, checks):
         found["worktrees"] = []
     if alert("wrap_up"):
         found["wrap_up"] = []
-    pid = re.search(r"orca_daemon_mismatch \S+ \S+ (\d+)\.", row["orca_daemon"]["detail"])
-    if pid:
-        found["orca_daemon"] = ["--daemon-pid", pid[1]]
+    if "orca_daemon" in row:
+        pid = re.search(r"orca_daemon_mismatch \S+ \S+ (\d+)\.", row["orca_daemon"]["detail"])
+        if pid:
+            found["orca_daemon"] = ["--daemon-pid", pid[1]]
     dead = [name for name, state in facts.get("runners", {}).items() if state == "dead" and RUNNER_RE.fullmatch(name)]
     if dead:
         found["runners"] = [arg for name in dead for arg in ("--runner", name)]
-    if any(re.search(r"\[heal_class=(bootstrap|kickstart|recreate_terminal)\]$", v) for v in got.get("support_bot", [])):
+    if "support_bots" in row and any(re.search(r"\[heal_class=(bootstrap|kickstart|recreate_terminal)\]$", v) for v in got.get("support_bot", [])):
         found["support_bots"] = []
     if any(len(p) == 5 and p[3] == "auto_pause_provider" for p in (raw.split("|", 4) for raw in got.get("ai_quota_item", []))):
         found["ai_quota"] = []
     return found
+
+
+def heal_fingerprints_for(host, check, extra):
+    """Return [(target, code, fp)] matching fleet-health-heal.sh for one recoverable check."""
+    if check in ("support_bots", "ai_quota"):
+        return []
+    if check == "claude":
+        reason = extra[1] if len(extra) >= 2 and extra[0] == "--claude-reason" else "no-reading"
+        return [(check, reason, ha.fingerprint(host, "fleet", check, reason))]
+    if check == "toolchain":
+        return [(check, "node_pin", ha.fingerprint(host, "fleet", check, "node_pin"))]
+    if check == "disk":
+        return [(check, "low_disk", ha.fingerprint(host, "fleet", check, "low_disk"))]
+    if check == "worktrees":
+        return [(check, "dead_worktrees", ha.fingerprint(host, "fleet", check, "dead_worktrees"))]
+    if check == "wrap_up":
+        return [(check, "wrap_up", ha.fingerprint(host, "fleet", check, "wrap_up"))]
+    if check == "orca_daemon":
+        pid = extra[1] if len(extra) >= 2 and extra[0] == "--daemon-pid" else "unknown"
+        return [(check, f"pid_{pid}", ha.fingerprint(host, "fleet", check, f"pid_{pid}"))]
+    if check == "runners":
+        runners = [extra[i + 1] for i in range(len(extra) - 1) if extra[i] == "--runner"]
+        return [(name, "runner_dead", ha.fingerprint(host, "fleet", name, "runner_dead")) for name in runners]
+    return [(check, check, ha.fingerprint(host, "fleet", check, check))]
 
 
 def share_reading(host, reason):
@@ -1538,27 +1693,240 @@ def share_reading(host, reason):
 
 
 def heal(host):
-    """One recovery pass on the host. Returns its heals."""
+    """One bounded recovery pass on the host, atomically claiming each fp under flock before executing."""
     found = RECOVERABLE[host]
-    args = ["--budget", str(HEAL_TIMEOUT), "--org", ORG, *(["--coordinator"] if is_local(host) else [])]
-    if set(found) & {"disk", "worktrees", "wrap_up"}:
+    to_heal = {}
+    escalated = []
+    claimed_fps = []
+    ts = now_iso()
+    for check, extra in found.items():
+        if check in ("support_bots", "ai_quota"):
+            to_heal[check] = extra
+            continue
+        fps = heal_fingerprints_for(host, check, extra)
+        if check == "runners":
+            pending = []
+            for name, code, fp in fps:
+                action = f"restart GitHub runner {name}"
+                try:
+                    claimed, prev = ha.claim_heal_attempt(
+                        STATE_PATH,
+                        fp,
+                        {"kind": check, "target": name, "code": code, "action": action, "status": "in_progress", "detail": "claimed by active heal pass"},
+                        attempted_at=ts,
+                        host=host,
+                        label="fleet-health-check",
+                        prefix=".fleet-health-state.",
+                    )
+                except OSError as exc:
+                    print(f"fleet-health-check: cannot lock/write heal ledger {STATE_PATH}: {exc.strerror}", file=sys.stderr)
+                    escalated.append({"host": host, "check": check, "action": action,
+                                      "status": "escalate", "detail": "heal ledger unavailable; cannot safely verify prior attempts"})
+                    continue
+                if claimed:
+                    pending.append((name, code, fp))
+                    claimed_fps.append(fp)
+                else:
+                    when = (prev or {}).get("attempted_at") or "earlier run"
+                    escalated.append({"host": host, "check": check, "action": action,
+                                      "status": "escalate", "detail": f"heal already attempted once at {when}; escalate"})
+            if pending:
+                to_heal[check] = [arg for name, _, _ in pending for arg in ("--runner", name)]
+        elif fps:
+            target, code, fp = fps[0]
+            try:
+                claimed, prev = ha.claim_heal_attempt(
+                    STATE_PATH,
+                    fp,
+                    {"kind": check, "target": target, "code": code, "action": check, "status": "in_progress", "detail": "claimed by active heal pass"},
+                    attempted_at=ts,
+                    host=host,
+                    label="fleet-health-check",
+                    prefix=".fleet-health-state.",
+                )
+            except OSError as exc:
+                print(f"fleet-health-check: cannot lock/write heal ledger {STATE_PATH}: {exc.strerror}", file=sys.stderr)
+                escalated.append({"host": host, "check": check, "action": "escalate",
+                                  "status": "escalate", "detail": "heal ledger unavailable; cannot safely verify prior attempts"})
+                continue
+            if claimed:
+                claimed_fps.append(fp)
+                to_heal[check] = extra
+            else:
+                when = (prev or {}).get("attempted_at") or "earlier run"
+                escalated.append({"host": host, "check": check, "action": "escalate",
+                                  "status": "escalate", "detail": f"heal already attempted once at {when}; escalate"})
+        else:
+            to_heal[check] = extra
+    if not to_heal:
+        return escalated, claimed_fps
+
+    args = ["--budget", str(HEAL_TIMEOUT), "--host", host, "--org", ORG]
+    if is_local(host):
+        args += ["--coordinator", "--state", STATE_PATH]
+        args += [arg for fp in claimed_fps for arg in ("--claimed-fp", fp)]
+    if set(to_heal) & {"disk", "worktrees", "wrap_up"}:
         args += [arg for repo in REPOS for arg in ("--repo", repo)]
-    out, _ = run_on(host, "fleet-health-heal.sh", args + [arg for extra in found.values() for arg in extra] + list(found),
+    out, _ = run_on(host, "fleet-health-heal.sh", args + [arg for extra in to_heal.values() for arg in extra] + list(to_heal),
                     HEAL_TIMEOUT + 15)
-    heals = []
+    heals = list(escalated)
     for line in out.splitlines():
         part = line.split("\t")
-        if len(part) != 5 or part[0] != "heal" or part[1] not in found or part[2] not in ("healed", "failed", "deferred"):
+        if len(part) != 5 or part[0] != "heal" or part[1] not in to_heal or part[2] not in ("healed", "failed", "deferred", "escalate"):
             continue
         _, check, status, action, detail = part
         if check == "claude" and status == "healed":
-            detail += share_reading(host, found["claude"][1])
+            detail += share_reading(host, to_heal["claude"][1])
         heals.append({"host": host, "check": check, "action": clean(action), "status": status, "detail": clean(detail)})
-    for check in found:
+    for check in to_heal:
         if not any(h["check"] == check for h in heals):
             heals.append({"host": host, "check": check, "action": "recovery pass", "status": "failed",
                           "detail": "the pass gave no result for this check"})
-    return heals
+    return heals, claimed_fps
+
+
+def record_fleet_heals(heals, heal_attempts, pre_recoverable, claimed_set):
+    """Persist healed/failed attempts and release deferred claims that this run acquired."""
+    changed = False
+    ts = now_iso()
+    finalized = set()
+    for h in heals:
+        host, check = h["host"], h["check"]
+        if check in ("support_bots", "ai_quota"):
+            continue
+        extra = pre_recoverable.get(host, {}).get(check, [])
+        fps = heal_fingerprints_for(host, check, extra)
+        if check == "runners":
+            runner_name = h["action"].split()[-1] if h["action"] else ""
+            fps = [item for item in fps if item[0] == runner_name]
+        if h["status"] in ("healed", "failed"):
+            for target, code, fp in fps:
+                ha.record_heal_attempt(
+                    heal_attempts,
+                    fp,
+                    {"kind": check, "target": target, "code": code, "action": h["action"], "status": h["status"], "detail": h["detail"]},
+                    attempted_at=ts,
+                    host=host,
+                )
+                finalized.add(fp)
+                changed = True
+        elif h["status"] == "deferred":
+            for _, _, fp in fps:
+                if fp in claimed_set and fp not in finalized and fp in heal_attempts:
+                    del heal_attempts[fp]
+                    changed = True
+    # Any claimed fp with no matching heal line (unexpected) is left as failed/recorded or released cleanly.
+    for fp in claimed_set:
+        if fp not in finalized and fp in heal_attempts:
+            entry = heal_attempts[fp]
+            if isinstance(entry, dict) and entry.get("status") == "in_progress":
+                del heal_attempts[fp]
+                changed = True
+    return changed
+
+
+def load_alert_config():
+    named = ENV.get("FLEET_HEALTH_ALERT_CONFIG") or ""
+    paths = [os.path.expanduser(named)] if named else [
+        os.path.expanduser("~/.config/agent-team/fleet-health.json"),
+        os.path.expanduser("~/.config/agent-team/support-bot-health.json"),
+    ]
+    for path in paths:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                cfg = json.load(f)
+            if isinstance(cfg, dict):
+                alert = cfg.get("alert")
+                return alert if isinstance(alert, dict) else {}
+        except (OSError, ValueError):
+            continue
+    return {}
+
+
+def update_ssh_strikes(hosts, state):
+    """Track consecutive unreachable SSH ticks per host per tier. Returns (changed, debounced_hosts)."""
+    if TIER == "fast":
+        strikes = state.setdefault("ssh_strikes", {})
+        if not isinstance(strikes, dict):
+            strikes = {}
+            state["ssh_strikes"] = strikes
+    else:
+        by_tier = state.setdefault("ssh_strikes_by_tier", {})
+        if not isinstance(by_tier, dict):
+            by_tier = {}
+            state["ssh_strikes_by_tier"] = by_tier
+        strikes = by_tier.setdefault(TIER, {})
+        if not isinstance(strikes, dict):
+            strikes = {}
+            by_tier[TIER] = strikes
+    all_strike_maps = [state.get("ssh_strikes")] + list((state.get("ssh_strikes_by_tier") or {}).values()) \
+        if isinstance(state.get("ssh_strikes_by_tier"), dict) else [state.get("ssh_strikes")]
+    changed = False
+    debounced = set()
+    for h in hosts:
+        host = h["host"]
+        if h["reachable"]:
+            for sm in all_strike_maps:
+                if isinstance(sm, dict) and host in sm:
+                    del sm[host]
+                    changed = True
+            continue
+        count = int(strikes.get(host, 0)) + 1
+        strikes[host] = count
+        changed = True
+        if count < SSH_DEBOUNCE_TICKS:
+            debounced.add(host)
+            for c in h["checks"]:
+                if c["name"] == "ssh":
+                    c["detail"] = clean(f"strike {count}/{SSH_DEBOUNCE_TICKS} awaiting confirmation, {c['detail']}")
+                    if TIER == "fast":
+                        c["level"] = "P2"
+            h["status"] = status_of(h["checks"])
+    return changed, debounced
+
+
+def build_alert_faults(hosts, debounced_ssh, active_state, heals):
+    """Convert P0/P1 checks to shared health-alert fault dicts, preserving active SSH alerts across tiers."""
+    escalated_keys = {(h["host"], h["check"]) for h in heals if h.get("status") == "escalate"}
+    faults = []
+    for h in hosts:
+        host = h["host"]
+        for c in h["checks"]:
+            if c["level"] not in ("P0", "P1"):
+                continue
+            code = "unreachable" if c["name"] == "ssh" else c["name"]
+            fp = ha.fingerprint(host, c["name"], host, code)
+            if c["name"] == "ssh" and host in debounced_ssh and fp not in active_state:
+                continue
+            is_auto = AUTO_HEAL and c["name"] in RECOVERABLE.get(host, {}) and (host, c["name"]) not in escalated_keys
+            faults.append({
+                "host": host,
+                "kind": c["name"],
+                "target": host,
+                "level": c["level"],
+                "code": code,
+                "heal_class": "auto_heal" if is_auto else "escalate",
+                "detail": c["detail"],
+                "fingerprint": fp,
+            })
+    return faults
+
+
+def clear_remote_attempts(cleared_by_host):
+    """Tell each remote host whose faults cleared to remove those fps; return fps cleared with exit 0."""
+    succeeded = set()
+    for host, fps in cleared_by_host.items():
+        if not fps:
+            continue
+        args = [arg for fp in fps for arg in ("--clear-fp", fp)]
+        _, rc = run_on(host, "fleet-health-heal.sh", args, 20)
+        if rc == 0:
+            succeeded.update(fps)
+        else:
+            print(f"fleet-health-check: failed to clear remote heal ledger on {host} (exit {rc}); will retry", file=sys.stderr)
+    return succeeded
 
 
 def confirm(heals, again):
@@ -1652,32 +2020,136 @@ def seconds(name, default):
 TIMEOUT = seconds("FLEET_HEALTH_TIMEOUT", 90)
 HEAL_TIMEOUT = max(int(seconds("FLEET_HEALTH_HEAL_TIMEOUT", 280)), 1)
 RECOVERABLE = {}  # host: what recoverable() found in its last check
+REPORT_BASE = "fleet-health-daily" if TIER == "deep" else f"fleet-health-{TIER}"
 
 with ThreadPoolExecutor(max_workers=len(HOSTS)) as pool:
     hosts = list(pool.map(check_all, HOSTS))
+    pre_recoverable = {k: dict(v) for k, v in RECOVERABLE.items()}
     heals = []
+    claimed_all = set()
     sick = [host for host in HOSTS if RECOVERABLE[host]] if AUTO_HEAL else []
     if sick:
         # The organization every host should use is the one of the Claude account active on this host.
         ORG = run_on(LOCAL, "fleet-health-heal.sh", ["--active-org"], 25)[0].strip() \
             if any("claude" in RECOVERABLE[host] for host in sick) else ""
-        heals = [h for rows in pool.map(heal, sick) for h in rows]
-        again = dict(zip(sick, pool.map(check_all, sick)))
-        hosts = [again.get(h["host"], h) for h in hosts]
-        confirm(heals, again)
+        heal_results = list(pool.map(heal, sick))
+        heals = [h for rows, _ in heal_results for h in rows]
+        claimed_all = {fp for _, fps in heal_results for fp in fps}
+        ran_hosts = [host for host in sick if any(h["status"] != "escalate" for h in heals if h["host"] == host)]
+        if ran_hosts:
+            again = dict(zip(ran_hosts, pool.map(check_all, ran_hosts)))
+            hosts = [again.get(h["host"], h) for h in hosts]
+            confirm(heals, again)
+
+debounced_ssh = set()
+alerts_sent = 0
+recoveries_sent = 0
+remote_cleared_by_host = {}
+evaluated_checks = {h["host"]: {c["name"] for c in h["checks"]} for h in hosts}
+active_heal_fps = set()
+need_state = AUTO_HEAL or DO_ALERT or TIER == "fast"
+if need_state:
+    try:
+        with ha.state_lock(STATE_PATH):
+            state = ha.load_state(STATE_PATH, label="fleet-health-check")
+            heal_attempts = state.setdefault("heal_attempts", {})
+            state_dirty = False
+            if AUTO_HEAL and (heals or claimed_all):
+                if record_fleet_heals(heals, heal_attempts, pre_recoverable, claimed_all):
+                    state_dirty = True
+            strikes_changed, debounced_ssh = update_ssh_strikes(hosts, state)
+            if strikes_changed:
+                state_dirty = True
+            # Never treat a host whose ssh failed and is debounced on this tier as recovered.
+            alert_scope_checks = {
+                h_name: (names - {"ssh"} if h_name in debounced_ssh else names)
+                for h_name, names in evaluated_checks.items()
+            }
+            if AUTO_HEAL or DO_ALERT:
+                for h in hosts:
+                    host = h["host"]
+                    for check, extra in RECOVERABLE.get(host, {}).items():
+                        for _, _, fp in heal_fingerprints_for(host, check, extra):
+                            active_heal_fps.add(fp)
+                for fp, entry in heal_attempts.items():
+                    if fp in active_heal_fps or not isinstance(entry, dict):
+                        continue
+                    ehost, ekind = entry.get("host"), entry.get("kind")
+                    if ehost and ekind in evaluated_checks.get(ehost, set()) and not is_local(ehost):
+                        remote_cleared_by_host.setdefault(ehost, []).append(fp)
+                # Prune local fps immediately; remote fps wait until clear_remote_attempts succeeds.
+                pruned = ha.prune_cleared_attempts(
+                    heal_attempts,
+                    active_heal_fps,
+                    scope_filter=lambda e: is_local(e.get("host") or "") and e.get("kind") in evaluated_checks.get(e.get("host"), set()),
+                )
+                if pruned:
+                    state_dirty = True
+            if DO_ALERT:
+                # Test state writeability before sending alerts so a full disk cannot spam duplicate pushes.
+                ha.save_state(STATE_PATH, state, prefix=".fleet-health-state.")
+                state_dirty = False
+                alert_faults = build_alert_faults(hosts, debounced_ssh, state.get("active") or {}, heals)
+                alerts_sent, recoveries_sent = ha.process_alerts(
+                    LOCAL,
+                    alert_faults,
+                    state,
+                    load_alert_config(),
+                    alert_cmd_env=ENV.get("FLEET_HEALTH_ALERT_CMD") or "",
+                    gh_bin=ENV.get("FLEET_HEALTH_GH") or "gh",
+                    env_prefix="FLEET_HEALTH",
+                    marker_prefix="fleet-health-fp",
+                    default_labels=["P1", "fleet-health"],
+                    default_prefix="[fleet-health]",
+                    label="fleet-health-check",
+                    timestamp=now_iso(),
+                    env=ENV,
+                    scope_filter=lambda prev: prev.get("kind") in alert_scope_checks.get(prev.get("host"), set()),
+                )
+                state_dirty = True
+            if state_dirty:
+                ha.save_state(STATE_PATH, state, prefix=".fleet-health-state.")
+    except OSError as e:
+        print(f"fleet-health-check: cannot lock/write state file {STATE_PATH}: {e.strerror}", file=sys.stderr)
+        if DO_ALERT:
+            print("fleet-health-check: skipped alerts because state could not be persisted", file=sys.stderr)
+
+if remote_cleared_by_host:
+    remote_ok_fps = clear_remote_attempts(remote_cleared_by_host)
+    if remote_ok_fps:
+        try:
+            with ha.state_lock(STATE_PATH):
+                state = ha.load_state(STATE_PATH, label="fleet-health-check")
+                heal_attempts = state.setdefault("heal_attempts", {})
+                removed = False
+                for fp in remote_ok_fps:
+                    if fp not in active_heal_fps and fp in heal_attempts:
+                        del heal_attempts[fp]
+                        removed = True
+                if removed:
+                    ha.save_state(STATE_PATH, state, prefix=".fleet-health-state.")
+        except OSError as e:
+            print(f"fleet-health-check: cannot update state after remote clear: {e.strerror}", file=sys.stderr)
+
 alerts = sorted(({"level": c["level"], "host": h["host"], "check": c["name"], "detail": c["detail"]}
                  for h in hosts for c in h["checks"] if c["level"].startswith("P")), key=lambda a: a["level"])
-report = {"schema": 1, "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+report = {"schema": 1, "generated_at": now_iso(),
           "status": status_of(alerts), "hosts": hosts, "alerts": alerts}
+if TIER != "deep":
+    report["tier"] = TIER
 if AUTO_HEAL:
     report["heals"] = heals
+if DO_ALERT:
+    report["alerts_sent"] = alerts_sent
+    report["recoveries_sent"] = recoveries_sent
 as_json, as_md = json.dumps(report, indent=2) + "\n", markdown(report)
+report_write_err = None
 try:
     os.makedirs(OUT_DIR, exist_ok=True)
-    write_atomic("fleet-health-daily.json", as_json)
-    write_atomic("fleet-health-daily.md", as_md)
+    write_atomic(f"{REPORT_BASE}.json", as_json)
+    write_atomic(f"{REPORT_BASE}.md", as_md)
 except OSError as e:
-    die(f"cannot write the reports to {OUT_DIR}: {e.strerror}")
+    report_write_err = e
 
 if VIEW == "json":
     print(as_json, end="")
@@ -1689,5 +2161,7 @@ elif VIEW == "check":
 else:
     print("\n".join(summary_lines(report)))
     print(f"fleet health: {report['status']}, {len(hosts)} hosts, {len(alerts)} alerts")
+if report_write_err is not None:
+    die(f"cannot write the reports to {OUT_DIR}: {report_write_err.strerror}")
 sys.exit(1 if report["status"] == "degraded" else 0)
 PY

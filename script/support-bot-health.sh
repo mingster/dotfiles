@@ -108,17 +108,23 @@ fi
 
 command -v python3 >/dev/null 2>&1 || die "python3 is required"
 
-python3 - "$config_path" "$state_path" "$auto_heal" "$do_alert" "$view" "$if_configured" "$check_ai_quota" "$default_usage_gate" <<'PY'
+health_alert_lib=""
+if [ -n "$script_dir" ] && [ -f "$script_dir/lib/health-alert.py" ]; then
+  health_alert_lib="$script_dir/lib/health-alert.py"
+elif [ -f "${SUPPORT_BOT_HEALTH_DOTFILES:-$HOME/dotfiles}/script/lib/health-alert.py" ]; then
+  health_alert_lib="${SUPPORT_BOT_HEALTH_DOTFILES:-$HOME/dotfiles}/script/lib/health-alert.py"
+fi
+[ -n "$health_alert_lib" ] || die "missing script/lib/health-alert.py"
+
+python3 - "$config_path" "$state_path" "$auto_heal" "$do_alert" "$view" "$if_configured" "$check_ai_quota" "$default_usage_gate" "$health_alert_lib" <<'PY'
 import fcntl
 import hashlib
+import importlib.util
 import json
 import math
 import os
 import re
-import shlex
-import signal
 import socket
-import subprocess
 import sys
 import tempfile
 from collections import deque
@@ -132,6 +138,11 @@ VIEW = sys.argv[5]
 IF_CONFIGURED = sys.argv[6] == "1"
 CHECK_AI_QUOTA = sys.argv[7] == "1"
 DEFAULT_USAGE_GATE = sys.argv[8]
+HEALTH_ALERT_LIB = sys.argv[9]
+
+_spec = importlib.util.spec_from_file_location("health_alert", HEALTH_ALERT_LIB)
+ha = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ha)
 
 ENV = os.environ
 LAUNCHCTL = ENV.get("SUPPORT_BOT_HEALTH_LAUNCHCTL") or "launchctl"
@@ -153,24 +164,14 @@ DEFAULT_FATAL_PATTERNS = [
     "Send authorization required",
 ]
 
-SECRET_RE = re.compile(
-    r"\b(?:gh[a-z]_|github_pat_|sk-|xox[a-z]-|AKIA|ya29\.|eyJ)[A-Za-z0-9._\-]+"
-    r"|(?<=://)[^/\s@]+(?=@)"
-    r"|(?i:\bbearer\s+\S+)"
-    r"|(?i:\b[\w-]*(?:token|secret|password|passwd|api_?key)\b[\"']?\s*=\s*\S+)"
-    r"|(?i:(?<![\w-])(?:[a-z0-9_]*_)?(?:token|secret|password|passwd|api_?key)\b[\"']?\s*:\s*\S+)"
-)
+clean = ha.clean
+run_cmd = ha.run_cmd
+fingerprint = ha.fingerprint
 
 
 def die(msg):
     print(f"support-bot-health: {clean(msg)}", file=sys.stderr)
     sys.exit(2)
-
-
-def clean(text):
-    text = SECRET_RE.sub("[redacted]", str(text))
-    text = "".join(c if c.isprintable() else " " for c in text)
-    return re.sub(r"\s*[\u2013\u2014]\s*|\s+--?\s+", ", ", text).strip()
 
 
 def expand(path):
@@ -204,40 +205,7 @@ def now_epoch():
 
 
 def now_iso():
-    return datetime.fromtimestamp(now_epoch()).astimezone().isoformat(timespec="seconds")
-
-
-def run_cmd(cmd, timeout=CALL_TIMEOUT, stdin_text=None, env=None, capture_stdout=True):
-    """Run a command with timeout. Never returns stderr to callers to avoid secret leakage."""
-    stdout_dest = subprocess.PIPE if capture_stdout else subprocess.DEVNULL
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-            stdout=stdout_dest,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            errors="replace",
-            env=env,
-            start_new_session=True,
-        )
-    except OSError:
-        return "", 127
-    try:
-        out, _ = proc.communicate(stdin_text, timeout=timeout)
-        return (out or ""), proc.returncode
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        proc.communicate()
-        return "", 124
-
-
-def fingerprint(host, kind, target, code):
-    raw = f"{host}:{kind}:{target}:{code}".encode("utf-8", errors="replace")
-    return hashlib.sha256(raw).hexdigest()[:16]
+    return ha.now_iso(now_epoch())
 
 
 def load_config():
@@ -1109,14 +1077,10 @@ def run_checks(cfg):
 
 def apply_heal_policy(faults, heal_attempts, term_rows, la_states):
     """Downgrade faults that already used their single heal attempt or do not need a restart."""
+    ha.apply_heal_attempt_cap(faults, heal_attempts)
     for f in faults:
-        fp = f.get("fingerprint")
         meta = f.get("_meta") or {}
-        if fp and fp in heal_attempts:
-            prev = heal_attempts[fp] if isinstance(heal_attempts[fp], dict) else {}
-            when = prev.get("attempted_at") or "earlier run"
-            f["heal_class"] = "escalate"
-            f["_meta"] = {**meta, "skip_reason": f"heal already attempted once at {when}; escalate"}
+        if meta.get("skip_reason"):
             continue
         if f["heal_class"] == "recreate_terminal":
             term_name = meta.get("terminal_name") or ""
@@ -1134,16 +1098,7 @@ def strip_meta(item):
 
 
 def record_heal_attempt(heal_attempts, fp, entry):
-    if fp:
-        heal_attempts[fp] = {
-            "kind": entry["kind"],
-            "target": entry["target"],
-            "code": entry["code"],
-            "action": entry["action"],
-            "status": entry["status"],
-            "attempted_at": now_iso(),
-            "detail": entry["detail"],
-        }
+    ha.record_heal_attempt(heal_attempts, fp, entry, attempted_at=now_iso())
 
 
 def attempt_auto_heal(faults, term_rows, la_states, heal_attempts):
@@ -1322,248 +1277,30 @@ def confirm_heals(heals, remaining_faults):
 
 
 def load_state():
-    if not os.path.isfile(STATE_PATH):
-        return {"schema": 1, "active": {}, "heal_attempts": {}}
-    try:
-        with open(STATE_PATH, encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict) and isinstance(data.get("active"), dict):
-            if not isinstance(data.get("heal_attempts"), dict):
-                data["heal_attempts"] = {}
-            return data
-    except (OSError, ValueError):
-        pass
-    print(f"support-bot-health: state file unreadable, starting fresh: {STATE_PATH}", file=sys.stderr)
-    return {"schema": 1, "active": {}, "heal_attempts": {}}
+    return ha.load_state(STATE_PATH, label="support-bot-health")
 
 
 def save_state(state):
-    parent = os.path.dirname(STATE_PATH) or "."
-    os.makedirs(parent, mode=0o700, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".support-bot-health-state.")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2)
-            f.write("\n")
-        os.replace(tmp, STATE_PATH)
-    except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
-def resolve_alert_cmd(cfg):
-    if ALERT_CMD_ENV:
-        return shlex.split(ALERT_CMD_ENV)
-    cmd = (cfg.get("alert") or {}).get("command")
-    if isinstance(cmd, str) and cmd.strip():
-        return [expand(p) for p in shlex.split(cmd)]
-    if isinstance(cmd, list) and cmd and all(isinstance(x, str) and x for x in cmd):
-        return [expand(cmd[0])] + cmd[1:]
-    return None
-
-
-def send_command_alert(cmd, payload):
-    child_env = {
-        **ENV,
-        "SUPPORT_BOT_HEALTH_EVENT": payload["event"],
-        "SUPPORT_BOT_HEALTH_FINGERPRINT": payload["fingerprint"],
-        "SUPPORT_BOT_HEALTH_LEVEL": payload["level"],
-        "SUPPORT_BOT_HEALTH_SUMMARY": payload["text"],
-    }
-    _, rc = run_cmd(cmd, stdin_text=json.dumps(payload) + "\n", env=child_env, capture_stdout=False)
-    return rc == 0
-
-
-def gh_find_issue(repo, fp):
-    out, rc = run_cmd([GH, "issue", "list", "--repo", repo, "--state", "open", "--search", f"{fp} in:body", "--json", "number,body", "--limit", "10"])
-    if rc != 0:
-        return None
-    try:
-        rows = json.loads(out)
-    except ValueError:
-        return None
-    if not isinstance(rows, list):
-        return None
-    marker = f"support-bot-health-fp:{fp}"
-    for r in rows:
-        if isinstance(r, dict) and marker in str(r.get("body") or "") and isinstance(r.get("number"), int):
-            return r["number"]
-    return None
-
-
-def gh_open_issue(repo, labels, prefix, payload):
-    fp = payload["fingerprint"]
-    existing = gh_find_issue(repo, fp)
-    if existing is not None:
-        return existing
-    title = f"{prefix} {payload['level']} {payload['host']} {payload['kind']}/{payload['target']}: {payload['code']}"
-    body = (
-        f"Host: {payload['host']}\n"
-        f"Level: {payload['level']}\n"
-        f"Check: {payload['kind']}/{payload['target']}\n"
-        f"Fault: {payload['code']}\n"
-        f"Action: {payload['heal_class']}\n"
-        f"Detail: {payload['detail']}\n"
-        f"First seen: {payload['timestamp']}\n\n"
-        f"support-bot-health-fp:{fp}\n"
-    )
-    cmd = [GH, "issue", "create", "--repo", repo, "--title", title, "--body", body]
-    for label in labels:
-        cmd += ["--label", label]
-    out, rc = run_cmd(cmd)
-    if rc != 0:
-        return None
-    m = re.search(r"/issues/(\d+)\b", out)
-    if not m:
-        print(f"support-bot-health: gh issue create returned no parseable issue number for fp {fp}", file=sys.stderr)
-        return None
-    return int(m.group(1))
-
-
-def gh_close_issue(repo, issue_num, payload):
-    if not isinstance(issue_num, int) or issue_num <= 0:
-        return False
-    _, rc = run_cmd([GH, "issue", "close", str(issue_num), "--repo", repo, "--comment", payload["text"]], capture_stdout=False)
-    if rc != 0:
-        print(f"support-bot-health: gh issue close failed for issue #{issue_num} (exit {rc})", file=sys.stderr)
-        return False
-    return True
+    ha.save_state(STATE_PATH, state, prefix=".support-bot-health-state.")
 
 
 def process_alerts(cfg, faults, state):
-    active = state.get("active", {})
-    alert_cfg = cfg.get("alert") or {}
-    alert_cmd = resolve_alert_cmd(cfg)
-    gh_repo = alert_cfg.get("github_repo") or ""
-    gh_labels = alert_cfg.get("github_labels") or ["P1", "support-bot-health"]
-    prefix = alert_cfg.get("issue_title_prefix") or "[support-bot-health]"
-    ts = now_iso()
-
-    if not alert_cmd and not gh_repo:
-        print("support-bot-health: no alert channel configured", file=sys.stderr)
-
-    current = {f["fingerprint"]: f for f in faults}
-    new_active = {}
-    alerts_sent = 0
-    recoveries_sent = 0
-
-    for fp, f in current.items():
-        prev = active.get(fp) if isinstance(active.get(fp), dict) else {}
-        prev_push = bool(prev.get("push_alerted", prev.get("alerted") if alert_cmd else False))
-        prev_issue = prev.get("github_issue")
-        issue_num = prev_issue if isinstance(prev_issue, int) and prev_issue > 0 else None
-
-        push_needed = bool(alert_cmd and not prev_push)
-        issue_needed = bool(gh_repo and issue_num is None)
-
-        text = clean(f"[{f['level']}] {HOST} {f['kind']}/{f['target']}: {f['detail']} (action: {f['heal_class']}, fp: {fp})")
-        payload = {
-            "event": "alert",
-            "schema": 1,
-            "host": HOST,
-            "level": f["level"],
-            "fingerprint": fp,
-            "kind": f["kind"],
-            "target": f["target"],
-            "code": f["code"],
-            "heal_class": f["heal_class"],
-            "detail": f["detail"],
-            "text": text,
-            "timestamp": ts,
-        }
-        push_alerted = prev_push
-        sent_now = False
-        if push_needed:
-            if send_command_alert(alert_cmd, payload):
-                push_alerted = True
-                sent_now = True
-            else:
-                print(f"support-bot-health: alert command failed for fp {fp}", file=sys.stderr)
-        if issue_needed:
-            opened = gh_open_issue(gh_repo, gh_labels, prefix, payload)
-            if isinstance(opened, int) and opened > 0:
-                issue_num = opened
-                sent_now = True
-            else:
-                print(f"support-bot-health: gh issue create failed for fp {fp}", file=sys.stderr)
-
-        if sent_now:
-            alerts_sent += 1
-        fully_alerted = bool(alert_cmd or gh_repo) and (not alert_cmd or push_alerted) and (not gh_repo or issue_num is not None)
-        new_active[fp] = {
-            "fingerprint": fp,
-            "host": HOST,
-            "kind": f["kind"],
-            "target": f["target"],
-            "code": f["code"],
-            "level": f["level"],
-            "heal_class": f["heal_class"],
-            "detail": f["detail"],
-            "first_seen": prev.get("first_seen", ts),
-            "last_seen": ts,
-            "alerted": fully_alerted,
-            "push_alerted": push_alerted,
-            "github_issue": issue_num,
-        }
-
-    for fp, prev in active.items():
-        if fp in current:
-            continue
-        if not isinstance(prev, dict):
-            continue
-        prev_push_alerted = bool(prev.get("push_alerted", prev.get("alerted") if alert_cmd else False))
-        prev_issue = prev.get("github_issue")
-        issue_num = prev_issue if isinstance(prev_issue, int) and prev_issue > 0 else None
-        push_recovered = bool(prev.get("push_recovered", False))
-
-        push_recovery_needed = bool(alert_cmd and prev_push_alerted and not push_recovered)
-        issue_recovery_needed = bool(gh_repo and issue_num is not None)
-
-        if not push_recovery_needed and not issue_recovery_needed:
-            continue
-
-        text = clean(f"[RECOVERED] {HOST} {prev.get('kind', 'check')}/{prev.get('target', 'unknown')}: {prev.get('code', 'fault')} cleared (fp: {fp})")
-        payload = {
-            "event": "recovery",
-            "schema": 1,
-            "host": HOST,
-            "level": "ok",
-            "fingerprint": fp,
-            "kind": prev.get("kind", ""),
-            "target": prev.get("target", ""),
-            "code": prev.get("code", ""),
-            "heal_class": "none",
-            "detail": text,
-            "text": text,
-            "timestamp": ts,
-        }
-        sent_now = False
-        if push_recovery_needed:
-            if send_command_alert(alert_cmd, payload):
-                push_recovered = True
-                sent_now = True
-            else:
-                print(f"support-bot-health: recovery alert command failed for fp {fp}", file=sys.stderr)
-        if issue_recovery_needed:
-            if gh_close_issue(gh_repo, issue_num, payload):
-                issue_num = None
-                sent_now = True
-
-        if sent_now:
-            recoveries_sent += 1
-        still_pending = (alert_cmd and prev_push_alerted and not push_recovered) or (gh_repo and issue_num is not None)
-        if still_pending:
-            entry = dict(prev)
-            entry["push_recovered"] = push_recovered
-            entry["github_issue"] = issue_num
-            entry["recovering"] = True
-            new_active[fp] = entry
-
-    state["active"] = new_active
-    return alerts_sent, recoveries_sent
+    return ha.process_alerts(
+        HOST,
+        faults,
+        state,
+        cfg.get("alert") or {},
+        alert_cmd_env=ALERT_CMD_ENV,
+        gh_bin=GH,
+        env_prefix="SUPPORT_BOT_HEALTH",
+        marker_prefix="support-bot-health-fp",
+        default_labels=["P1", "support-bot-health"],
+        default_prefix="[support-bot-health]",
+        label="support-bot-health",
+        timestamp=now_iso(),
+        env=ENV,
+        timeout=CALL_TIMEOUT,
+    )
 
 
 def main():
@@ -1582,11 +1319,8 @@ def main():
     apply_heal_policy(faults, heal_attempts, term_rows, la_states)
 
     pre_heal_fps = {f["fingerprint"] for f in faults}
-    stale_attempts = [fp for fp in list(heal_attempts) if fp not in pre_heal_fps]
     state_dirty = False
-    if (AUTO_HEAL or DO_ALERT) and stale_attempts:
-        for fp in stale_attempts:
-            del heal_attempts[fp]
+    if (AUTO_HEAL or DO_ALERT) and ha.prune_cleared_attempts(heal_attempts, pre_heal_fps):
         state_dirty = True
 
     heals = []

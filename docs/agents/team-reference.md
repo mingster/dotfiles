@@ -39,6 +39,10 @@ A mention inside a sentence, such as "not tagged same-family-different-model", d
 
 List each path under `## Allowed files` on its own line. `script/brief-lint.sh` refuses shell brace expansion there (`locales/{tw,en,jp}/translation.json`, `part{1..3}.md`), because `script/check-issue-overlap.sh` splits entries on commas and would compare broken fragments. Route segments such as `[storeId]` and `(dashboard)` pass.
 
+## `guard-bash.py` single-quoted `--jq` filters
+
+`templates/agent-team/.claude/hooks/guard-bash.py` masks `{` and `}` to spaces inside complete single-quoted `gh ... --jq` filter values (such as `--jq '.statuses[] | {context, state}'`) during the secrets-dir variable check, because Bash passes single-quoted arguments verbatim without brace expansion. Normal `$(...)` substitutions such as `gh api repos/o/r/commits/$(git rev-parse HEAD)/status --jq '...'` and `SHA=$(git rev-parse HEAD); gh api .../$SHA/... --jq '...'` remain allowed. Rather than modeling Bash comment boundaries, the scanner fails closed and returns the command unchanged on any unquoted `#` anywhere in the command, as well as backslashes, backticks, carriage returns, `<`, `>(`, `${`, `$'`, `$"`, `((`, `$((`, `[[`, glued `(`, bail keywords (`case`, `esac`, `alias`, `shopt`, `function`, `coproc`, `eval`, `select`, `source`), `.` as a command word, `GH_RUNS_PROGRAMS` (`alias`, `extension`, `ext`), dynamic `gh` subcommands, or unbalanced quotes and parens.
+
 ## The ten roles
 
 | Role | Job in one line |
