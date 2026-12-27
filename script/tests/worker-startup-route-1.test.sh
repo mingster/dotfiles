@@ -131,8 +131,9 @@ case " $* " in
 esac | jq -r "${@: -1}"
 EOS
 dots_repo="$tmp/dots-repo"
-git init -q "$dots_repo"
-git -C "$dots_repo" remote add origin git@github.com:acme/dots.git
+make_repo "$dots_repo" "$tmp/dots-repo.git"
+git -C "$dots_repo" remote set-url origin git@github.com:acme/dots.git
+git -C "$dots_repo" config url."$tmp/dots-repo.git".insteadOf git@github.com:acme/dots.git
 printf 'Refs #7880\n\n# fullstack-dev - issue 7880\n\n%s\n' "$spec_saved" >"$spec_file"
 : >"$GH_STUB_LOG"
 PICK_STUB_MODE=sonnet route_run "#7880|fullstack-dev" claude claude-sonnet-5-5-medium --repo "path:$dots_repo"

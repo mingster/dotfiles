@@ -7,6 +7,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 setup_shard_fixtures
 setup_fail_start
 setup_hand_start_fixtures
+make_repo "$wt_proof" "$tmp/wt-proof.git"
 set -e
 
 fail_start "$tmp/orca-fail.log" --name n1 --repo "path:$clean"
@@ -96,8 +97,9 @@ rm -f "$bin/gh"
 run_path="$ghbin:$run_path_saved"
 # #1778: a hand start with `Refs: #n` (no repo) claims the issue in the repo of the start, not the repo of the shell.
 claim_repo="$tmp/claim-repo"
-git init -q "$claim_repo"
-git -C "$claim_repo" remote add origin git@github.com:acme/widgets.git
+make_repo "$claim_repo" "$tmp/claim-repo.git"
+git -C "$claim_repo" remote set-url origin git@github.com:acme/widgets.git
+git -C "$claim_repo" config url."$tmp/claim-repo.git".insteadOf git@github.com:acme/widgets.git
 printf 'Refs: #7950\n\n# fullstack-dev - issue 7950\n\n%s\n' "$spec_saved" >"$spec_file"
 : >"$GH_STUB_LOG"
 GH_STUB_ISSUES='[]' DOTFILES_REPO=acme/dots PICK_STUB_MODE=sonnet route_run "#7950|fullstack-dev" claude claude-sonnet-5-5-medium --repo "path:$claim_repo"

@@ -13,8 +13,7 @@ cp "$here/../check-issue-overlap.sh" "$helper_dir/check-issue-overlap.sh"
 
 # Orca registers the physical checkout. A symlink selector must be rewritten before worktree create.
 link_real="$tmp/link-real"
-mkdir -p "$link_real"
-git -C "$link_real" init -q
+make_repo "$link_real" "$tmp/link-real.git"
 ln -s "$link_real" "$tmp/link-repo"
 link_physical=$(cd "$tmp/link-repo" && pwd -P)
 cat >"$tmp/orca-link" <<'EOS'
@@ -45,50 +44,58 @@ set -e
 grep -F "path:$link_physical" "$tmp/orca-link.log" >/dev/null && ok || bad "worktree create uses the physical repo ($link_physical) $(cat "$tmp/orca-link.log")"
 grep -F "path:$tmp/link-repo" "$tmp/orca-link.log" >/dev/null && bad "worktree create kept the symlink repo" || ok
 
-# #2524: a --run start within FLEET_PULL_TTL_SEC (default 180) of the last clean pull on this host skips the pull.
-# A missing, malformed, future, expired or other-config stamp, FLEET_PULL_TTL_SEC=0 or --force-pull pulls again.
+# #3097: on a --run start, ~/dotfiles and the target --repo ($clean) always strictly fast-forward even when
+# fleet-pull.stamp is inside FLEET_PULL_TTL_SEC (default 180). Secondary repos in fleet-pull.json still honor the TTL.
 route_state_saved=$route_state
 route_state="$tmp/route-state-ttl"
 mkdir -p "$route_state"
 ttl_stamp="$route_state/fleet-pull.stamp"
+secondary="$tmp/secondary-ttl"
+make_repo "$secondary" "$tmp/secondary-ttl.git"
+printf '{"hosts":[],"repos":["%s","%s"]}\n' "$clean" "$secondary" >"$tmp/fleet-ttl.json"
+fleet_saved_json=$(cat "$tmp/fleet.json")
+cp "$tmp/fleet-ttl.json" "$tmp/fleet.json"
 pulled() { grep -q "^ok   $clean " "$tmp/route.out"; }
-skipped() { grep -q '^fleet-pull: skipped' "$tmp/route.err"; }
+dotfiles_pulled() { grep -q "^ok   $DOTFILES_DIR " "$tmp/route.out"; }
+sec_pulled() { grep -q "^ok   $secondary " "$tmp/route.out"; }
+skipped() { grep -q '^fleet-pull: skipped secondary repos' "$tmp/route.err"; }
 ttl_pulls() { # <label>
-  [ "$route_ec" = 0 ] && pulled && ! skipped && ok || bad "$1: should pull (ec=$route_ec) $(cat "$tmp/route.out" "$tmp/route.err")"
+  [ "$route_ec" = 0 ] && pulled && dotfiles_pulled && sec_pulled && ! skipped && ok || bad "$1: should pull all repos (ec=$route_ec) $(cat "$tmp/route.out" "$tmp/route.err")"
 }
-ttl_skips() { # <label>
-  [ "$route_ec" = 0 ] && ! pulled && skipped && ok || bad "$1: should skip the pull (ec=$route_ec) $(cat "$tmp/route.out" "$tmp/route.err")"
+ttl_skips_secondary_only() { # <label>
+  [ "$route_ec" = 0 ] && pulled && dotfiles_pulled && ! sec_pulled && skipped && ok || bad "$1: should still pull dotfiles and target repo while skipping secondary (ec=$route_ec) $(cat "$tmp/route.out" "$tmp/route.err")"
 }
 stamp_key() { cut -d' ' -f2 "$ttl_stamp" 2>/dev/null || true; }
 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
-ttl_pulls "2524: no stamp"
-grep -Eq '^[0-9]+ [0-9]+$' "$ttl_stamp" && ok || bad "2524: a clean pull writes '<epoch> <key>' ($(cat "$ttl_stamp" 2>&1))"
+ttl_pulls "3097: no stamp pulls all"
+grep -Eq '^[0-9]+ [0-9]+$' "$ttl_stamp" && ok || bad "3097: a clean pull writes '<epoch> <key>' ($(cat "$ttl_stamp" 2>&1))"
 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
-ttl_skips "2524: second start inside the TTL"
-grep -q 'orchestration worker-start' "$tmp/orca-route.log" && ok || bad "2524: a start that skips the pull still starts the worker"
+ttl_skips_secondary_only "3097: second start inside TTL still fast-forwards dotfiles and target repo"
+grep -q 'orchestration worker-start' "$tmp/orca-route.log" && ok || bad "3097: a start with fresh stamp still starts the worker"
 FLEET_PULL_TTL_SEC=0 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
-ttl_pulls "2524: FLEET_PULL_TTL_SEC=0"
+ttl_pulls "3097: FLEET_PULL_TTL_SEC=0"
 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium --force-pull
-ttl_pulls "2524: --force-pull"
+ttl_pulls "3097: --force-pull"
 key=$(stamp_key)
 printf '%s %s\n' "$(( $(date +%s) - 181 ))" "$key" >"$ttl_stamp"
 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
-ttl_pulls "2524: a stamp older than 180 s"
+ttl_pulls "3097: a stamp older than 180 s"
 printf '%s %s\n' "$(( $(date +%s) - 100 ))" "$key" >"$ttl_stamp"
 FLEET_PULL_TTL_SEC=60 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
-ttl_pulls "2524: a stamp older than a custom FLEET_PULL_TTL_SEC"
+ttl_pulls "3097: a stamp older than a custom FLEET_PULL_TTL_SEC"
 printf '%s %s\n' "$(( $(date +%s) - 100 ))" "$key" >"$ttl_stamp"
 PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
-ttl_skips "2524: a 100 s old stamp inside the default TTL"
+ttl_skips_secondary_only "3097: a 100 s old stamp skips secondary only"
 for bad_stamp in 'garbage' "12x $key" '' "$(( $(date +%s) + 600 )) $key" "$(date +%s) 999"; do
   printf '%s\n' "$bad_stamp" >"$ttl_stamp"
   PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
-  ttl_pulls "2524: stamp '$bad_stamp' is rejected"
+  ttl_pulls "3097: stamp '$bad_stamp' is rejected"
 done
 rm -f "$ttl_stamp"
 FLEET_PULL_TTL_SEC=abc PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
 FLEET_PULL_TTL_SEC=abc PICK_STUB_MODE=sonnet route_run "#5|fullstack-dev" claude claude-sonnet-5-5-medium
-ttl_pulls "2524: a malformed FLEET_PULL_TTL_SEC always pulls"
+ttl_pulls "3097: a malformed FLEET_PULL_TTL_SEC always pulls"
+printf '%s\n' "$fleet_saved_json" >"$tmp/fleet.json"
 route_state=$route_state_saved
 
 # #2819: a qa-sdet or ux-uat brief that signs in as the admin stays on this host, where the Playground password

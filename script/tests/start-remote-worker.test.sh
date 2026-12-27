@@ -87,5 +87,168 @@ form() { grep -oE '=~ \^#\[0-9\][^ ]+' "$here/../$1" | head -n 1; }
 [ -n "$(form worker-startup.sh)" ] && [ "$(form worker-startup.sh)" = "$(form start-remote-worker.sh)" ] && ok \
   || bad "title regex differs: '$(form worker-startup.sh)' and '$(form start-remote-worker.sh)'"
 
+# Strict remote fast-forward (#3097): execute the preflight command against real bare-backed repos.
+# shellcheck source=lib/asdf-pin.sh
+. "$here/lib/asdf-pin.sh"
+# shellcheck source=lib/git-identity.sh
+. "$here/lib/git-identity.sh"
+use_test_git_identity "$tmp"
+rem_home="$tmp/rem-home"
+rem_bin="$tmp/rem-bin"
+mkdir -p "$rem_home" "$rem_bin"
+printf '#!/bin/sh\nexit 0\n' >"$rem_bin/claude"
+chmod +x "$rem_bin/claude"
+
+mk_bare_repo() { # <workdir> <bare.git>
+  git init -q --bare "$2"
+  git init -q "$1"
+  git -C "$1" checkout -q -b main
+  git -C "$1" remote add origin "$2"
+  echo init >"$1/README"
+  git -C "$1" add README
+  git -C "$1" commit -qm init
+  git -C "$1" push -q -u origin main
+  git --git-dir="$2" symbolic-ref HEAD refs/heads/main
+}
+advance_bare() { # <bare.git>
+  local w
+  w=$(mktemp -d)
+  git clone -q "$1" "$w"
+  git -C "$w" checkout -q -B main origin/main
+  echo more >>"$w/README"
+  git -C "$w" add README
+  git -C "$w" commit -qm advance
+  git -C "$w" push -q origin main
+  rm -rf "$w"
+}
+mk_bare_repo "$rem_home/dotfiles" "$tmp/rem-dotfiles.git"
+mk_bare_repo "$tmp/rem-target" "$tmp/rem-target.git"
+cat >"$tmp/orca-exec" <<EOS
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$tmp/orca-exec.log"
+case "\$1 \$2" in
+  "worktree list") printf '%s\n' '{"result":{"worktrees":[{"path":"/srv/main","isMainWorktree":true}]}}' ;;
+  "terminal create")
+    cmd=""
+    while [ \$# -gt 0 ]; do
+      if [ "\$1" = "--command" ]; then cmd=\$2; break; fi
+      shift
+    done
+    set +e
+    HOME="$rem_home" AGENT_STATE_DIR="$rem_home/no-state" PATH="$rem_bin:$PATH" bash -c "\$cmd" >"$tmp/exec-term.out" 2>&1
+    rc=\$?
+    set -e
+    printf '%s' "\$rc" >"$tmp/exec-term.rc"
+    printf '%s\n' '{"result":{"terminal":{"handle":"term_exec"}}}' ;;
+  "terminal wait")
+    rc=\$(cat "$tmp/exec-term.rc")
+    printf '%s\n' "{\"result\":{\"wait\":{\"satisfied\":true,\"status\":\"exited\",\"exitCode\":\$rc}}}" ;;
+  "terminal read")
+    python3 -c 'import json,sys; print(json.dumps({"result":{"terminal":{"tail":open(sys.argv[1]).read().splitlines()}}}))' "$tmp/exec-term.out" ;;
+  "terminal close"|"orchestration worker-start") printf '%s\n' '{"result":{}}' ;;
+  *) exit 99 ;;
+esac
+EOS
+chmod +x "$tmp/orca-exec"
+
+exec_start() { # <repo_env_or_empty> [extra flags...]
+  local r=$1; shift
+  : >"$tmp/orca-exec.log"
+  ec=0
+  env REMOTE_REPO="$r" ORCA_CLI_COMMAND="$tmp/orca-exec" USAGE_GATE_CLI="$tmp/gate.py" \
+    bash "$here/../start-remote-worker.sh" --on fixture-environment --agent claude --model opus \
+    --task-title '#123|fullstack-dev' --worktree path:/srv/fixture --spec 'Fixture task' "$@" \
+    >"$tmp/exec.out" 2>"$tmp/exec.err" || ec=$?
+}
+exec_refused() { # <label> <expected_path> <expected_reason>
+  if [ "$ec" = 1 ] && grep -Fq -- "$2" "$tmp/exec.err" && grep -Fq -- "$3" "$tmp/exec.err" \
+    && ! grep -Fq 'install-agent-clis.sh' "$tmp/exec.err" \
+    && ! grep -q 'orchestration worker-start' "$tmp/orca-exec.log"; then
+    ok
+  else
+    bad "$1: want exit 1 with '$2' and '$3', no install-agent-clis hint, and no dispatch (ec=$ec) err=$(cat "$tmp/exec.err")"
+  fi
+}
+
+# Clean start fast-forwards both remote ~/dotfiles and target repo.
+advance_bare "$tmp/rem-dotfiles.git"
+advance_bare "$tmp/rem-target.git"
+exec_start "$tmp/rem-target"
+if [ "$ec" = 0 ] \
+  && [ "$(git -C "$rem_home/dotfiles" rev-parse HEAD)" = "$(git --git-dir="$tmp/rem-dotfiles.git" rev-parse refs/heads/main)" ] \
+  && [ "$(git -C "$tmp/rem-target" rev-parse HEAD)" = "$(git --git-dir="$tmp/rem-target.git" rev-parse refs/heads/main)" ]; then
+  ok
+else
+  bad "remote clean start fast-forwards dotfiles and target (ec=$ec) err=$(cat "$tmp/exec.err")"
+fi
+
+# Missing ~/dotfiles fails loudly with path and reason.
+mv "$rem_home/dotfiles" "$rem_home/dotfiles.bak"
+exec_start "$tmp/rem-target"
+exec_refused "remote missing dotfiles" "$rem_home/dotfiles" "missing"
+mv "$rem_home/dotfiles.bak" "$rem_home/dotfiles"
+
+# Dirty ~/dotfiles fails loudly with path and reason.
+echo dirty >>"$rem_home/dotfiles/README"
+exec_start "$tmp/rem-target"
+exec_refused "remote dirty dotfiles" "$rem_home/dotfiles" "dirty"
+git -C "$rem_home/dotfiles" checkout -q -- README
+
+# Missing target repo (--repo) fails loudly with path and reason.
+exec_start "" --repo "path:$tmp/no-such-target"
+exec_refused "remote missing target via --repo" "$tmp/no-such-target" "missing"
+
+# Dirty target repo fails loudly with path and reason.
+echo dirty >>"$tmp/rem-target/README"
+exec_start "$tmp/rem-target"
+exec_refused "remote dirty target" "$tmp/rem-target" "dirty"
+git -C "$tmp/rem-target" checkout -q -- README
+
+# Diverged target repo fails loudly with path and reason.
+git -C "$tmp/rem-target" commit -q --allow-empty -m diverge
+advance_bare "$tmp/rem-target.git"
+exec_start "$tmp/rem-target"
+exec_refused "remote diverged target" "$tmp/rem-target" "not fast-forward"
+git -C "$tmp/rem-target" reset -q --hard origin/main
+
+# Off-main target repo fails loudly with path and reason.
+git -C "$tmp/rem-target" checkout -q -b side
+exec_start "$tmp/rem-target"
+exec_refused "remote off-main target" "$tmp/rem-target" "not on main"
+git -C "$tmp/rem-target" checkout -q main
+git -C "$tmp/rem-target" branch -q -D side
+
+# Local REMOTE_REPO differing from the remote checkout path succeeds when the remote worktree resolves via git-common-dir.
+rem_wt="$tmp/rem-wt-linked"
+git -C "$tmp/rem-target" worktree add -q -b wt-branch "$rem_wt"
+advance_bare "$tmp/rem-dotfiles.git"
+advance_bare "$tmp/rem-target.git"
+: >"$tmp/orca-exec.log"
+ec=0
+env REMOTE_REPO="/local/nonexistent/project" ORCA_CLI_COMMAND="$tmp/orca-exec" USAGE_GATE_CLI="$tmp/gate.py" \
+  bash "$here/../start-remote-worker.sh" --on fixture-environment --agent claude --model opus \
+  --task-title '#123|fullstack-dev' --worktree "path:$rem_wt" --spec 'Fixture task' \
+  >"$tmp/exec.out" 2>"$tmp/exec.err" || ec=$?
+if [ "$ec" = 0 ] \
+  && [ "$(git -C "$rem_home/dotfiles" rev-parse HEAD)" = "$(git --git-dir="$tmp/rem-dotfiles.git" rev-parse refs/heads/main)" ] \
+  && [ "$(git -C "$tmp/rem-target" rev-parse HEAD)" = "$(git --git-dir="$tmp/rem-target.git" rev-parse refs/heads/main)" ]; then
+  ok
+else
+  bad "remote worktree git-common-dir overrides stale local REMOTE_REPO (ec=$ec) err=$(cat "$tmp/exec.err")"
+fi
+git -C "$tmp/rem-target" worktree remove --force "$rem_wt"
+git -C "$tmp/rem-target" branch -q -D wt-branch
+
+# Missing secondary repo in fleet-pull.json does NOT block a remote start.
+mkdir -p "$rem_home/no-state"
+printf '{"repos":["%s/missing-secondary"]}\n' "$tmp" >"$rem_home/no-state/fleet-pull.json"
+exec_start "$tmp/rem-target"
+if [ "$ec" = 0 ] && grep -q 'orchestration worker-start' "$tmp/orca-exec.log"; then
+  ok
+else
+  bad "missing secondary repo in fleet-pull.json must not block remote start (ec=$ec) err=$(cat "$tmp/exec.err")"
+fi
+rm -f "$rem_home/no-state/fleet-pull.json"
+
 echo "start-remote-worker: $pass passed, $fail failed"
 [ "$fail" = 0 ]

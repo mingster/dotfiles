@@ -278,7 +278,7 @@ for lint_case in nochecks:0 haschecks:1; do
 done
 
 # --repo path:<dir> resolves to its Orca repo id before placement, so it places like id:.
-mkdir -p "$tmp/pathapp"
+make_repo "$tmp/pathapp" "$tmp/pathapp.git"
 sed 's/"local-app-id"/"repo_fx_pathapp"/' "$tmp/fleet-placement.json" >"$tmp/fleet-placement-path.json"
 for case_dir in pathapp:0 pathunknown:1; do
   cd_name=${case_dir%%:*}
@@ -303,7 +303,7 @@ for case_dir in pathapp:0 pathunknown:1; do
 done
 
 # #2348: bare local path --repo <dir> (without path:) maps to remote hosts via Orca repo id or repo_roots.
-mkdir -p "$tmp/bareapp"
+make_repo "$tmp/bareapp" "$tmp/bareapp.git"
 cat >"$tmp/fleet-placement-bare.json" <<EOF
 {
   "local_host": "host-primary",
@@ -377,11 +377,19 @@ grep -q 'worker-placement: skipped (no fleet config)' "$tmp/run-nocfg.err" && ok
 grep -q 'orchestration worker-start' "$tmp/orca-nocfg.log" && ok || bad "local worker-start without fleet config"
 
 # Follow-up 1: --worktree-path stays local, placement is not applied
+cat >"$tmp/orca-wtpath" <<EOS
+#!/usr/bin/env bash
+case " \$* " in
+  *" repo list "*) printf '{"ok":true,"result":{"repos":[{"id":"local-app-id","path":"%s"}]}}\n' "$clean"; exit 0 ;;
+esac
+exec "$orca_stub" "\$@"
+EOS
+chmod +x "$tmp/orca-wtpath"
 : >"$tmp/orca-wtpath.log"
 set +e
 unset -f python3 2>/dev/null || true
 env -u BASH_ENV \
-  PATH="$run_path" ORCA_CLI_COMMAND="$orca_stub" ORCA_STUB_LOG="$tmp/orca-wtpath.log" \
+  PATH="$run_path" ORCA_CLI_COMMAND="$tmp/orca-wtpath" ORCA_STUB_LOG="$tmp/orca-wtpath.log" \
   FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
   FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" FLEET_LOAD_SCRIPT="$tmp/load-remote-map.sh" \
   bash --noprofile --norc "$script" --run run_wtpath --spec "$spec_file" --title "#1|fullstack-dev" --agent claude --model claude-sonnet-5-5-medium \
@@ -408,10 +416,12 @@ grep -q 'worker-placement:' "$tmp/wtpath-norepo.err" && bad "--worktree-path wit
 
 # T6 (#2217) on the start path: a worker's worktree links at start, and relinks when its lockfile moved to a new key.
 # A Setup: none brief links nothing.
+t6main="$tmp/main-t6"
 t6wt="$tmp/wt-t6"
-git init -q -b main "$t6wt"
-mkdir -p "$t6wt/web"; echo '{}' >"$t6wt/web/package.json"; echo lock-a >"$t6wt/web/bun.lock"
-git -C "$t6wt" add -A; git -C "$t6wt" commit -qm t6
+make_repo "$t6main" "$tmp/t6.git"
+mkdir -p "$t6main/web"; echo '{}' >"$t6main/web/package.json"; echo lock-a >"$t6main/web/bun.lock"
+git -C "$t6main" add -A; git -C "$t6main" commit -qm t6; git -C "$t6main" push -q origin main
+git -C "$t6main" worktree add -q -b feat-t6 "$t6wt" main
 t6_run() { # <run id> <spec>
   env -u BASH_ENV \
     PATH="$run_path" ORCA_CLI_COMMAND="$orca_stub" ORCA_STUB_LOG="$tmp/orca-t6.log" BUN_LOG="$tmp/bun-t6.log" \
@@ -464,7 +474,7 @@ env -u BASH_ENV \
   PATH="$helper_dir:$run_path" ORCA_CLI_COMMAND="$orca_stub" \
   FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
   bash --noprofile --norc "$helper_dir/worker-startup.sh" --run run_gate --spec "$spec_file" --title "#1|release-manager" --agent cursor --model composer-2.5 \
-  --from term_coord --worktree-path /abs/wt 2>"$tmp/cursor-gate.err"
+  --from term_coord --worktree-path "$clean" 2>"$tmp/cursor-gate.err"
 set -e
 grep -q 'stub-gate-ran' "$PYTHON3_RUN_ORDER_LOG" && ok || bad "cursor run must pass the usage gate before exec"
 cat >"$tmp/deny-python3" <<EOS
@@ -479,7 +489,7 @@ env -u BASH_ENV \
   PATH="$helper_dir:$run_path" ORCA_CLI_COMMAND="$orca_stub" \
   FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$tmp/deny-python3" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
   bash --noprofile --norc "$helper_dir/worker-startup.sh" --run run_gate2 --spec "$spec_file" --title "#1|release-manager" --agent cursor --model composer-2.5 \
-  --from term_coord --worktree-path /abs/wt 2>"$tmp/cursor-deny.err"
+  --from term_coord --worktree-path "$clean" 2>"$tmp/cursor-deny.err"
 ec_cdeny=$?
 set -e
 [ "$ec_cdeny" = 3 ] && ok || bad "cursor run refused by the usage gate exits 3 ($ec_cdeny)"
@@ -557,11 +567,19 @@ grep -q -- '--environment' "$tmp/orca-own-host.log" && bad "own-host start must 
 grep -q 'worker-placement: host=' "$tmp/own-host.err" && bad "own-host --on must not run placement" || ok
 # 2474: a bare Orca repo id (no id: prefix) on the local host is an id, not a folder path.
 bare_uuid=c4009797-3242-469c-8e8f-b59a8c39c777
+cat >"$tmp/orca-bare-id" <<EOS
+#!/usr/bin/env bash
+case " \$* " in
+  *" repo list "*) printf '{"ok":true,"result":{"repos":[{"id":"%s","path":"%s"}]}}\n' "$bare_uuid" "$clean"; exit 0 ;;
+esac
+exec "$orca_stub" "\$@"
+EOS
+chmod +x "$tmp/orca-bare-id"
 : >"$tmp/orca-bare-id.log"
 set +e
 unset -f python3 2>/dev/null || true
 env -u BASH_ENV \
-  PATH="$run_path" ORCA_CLI_COMMAND="$orca_stub" ORCA_STUB_LOG="$tmp/orca-bare-id.log" \
+  PATH="$run_path" ORCA_CLI_COMMAND="$tmp/orca-bare-id" ORCA_STUB_LOG="$tmp/orca-bare-id.log" \
   FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
   FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" FLEET_LOAD_SCRIPT="$tmp/load-all-over.sh" \
   bash --noprofile --norc "$script" --run run_bare_id --spec "$spec_file" --title "#1|fullstack-dev" --agent claude --model claude-sonnet-5-5-medium \
@@ -590,7 +608,8 @@ grep -qx "worker-startup: --repo $short_hex looks like a short repo id; pass the
 [ ! -s "$tmp/orca-short-id.log" ] && ok || bad "short repo id must not start ($(cat "$tmp/orca-short-id.log"))"
 grep -q 'worker-placement:' "$tmp/short-id.err" && bad "short repo id must not place ($(cat "$tmp/short-id.err"))" || ok
 # 2474: a folder whose name is a short hex id still starts as path: (the folder check wins).
-mkdir -p "$tmp/hexcwd/$short_hex"
+mkdir -p "$tmp/hexcwd"
+make_repo "$tmp/hexcwd/$short_hex" "$tmp/hexcwd/$short_hex.git"
 : >"$tmp/orca-short-dir.log"
 set +e
 unset -f python3 2>/dev/null || true

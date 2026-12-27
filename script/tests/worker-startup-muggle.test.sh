@@ -24,6 +24,10 @@ STUBS_ONLY=1 . "$here/tests/lib/worker-startup-stubs.sh"
 write_gh_stub "$tmp/bin"
 export PATH="$tmp/bin:$PATH"
 mkdir -p "$tmp/home/.claude/agents" "$tmp/home/.claude/hooks" "$tmp/state" "$tmp/scratch"
+git init -q -b main "$tmp/dotfiles-origin"
+git -C "$tmp/dotfiles-origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+git clone -q "$tmp/dotfiles-origin" "$tmp/home/dotfiles"
+export DOTFILES_DIR="$tmp/home/dotfiles"
 export HOME="$tmp/home" XDG_STATE_HOME="$tmp/state" WORKER_STARTUP_STATE="$tmp/state/worker-startup" \
   FLEET_WATCH_CONFIG="$tmp/no-watch.json" FLEET_PLACEMENT_CONFIG="$tmp/no-placement.json" FLEET_PULL_CONFIG="$tmp/cfg.json" \
   TEAM_AUDIT_DISPATCHES="$tmp/dispatches.tsv" WORKER_PLACEMENT_RECENT_FILE="$tmp/recent.tsv" \

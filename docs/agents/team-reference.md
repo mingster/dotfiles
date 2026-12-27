@@ -95,3 +95,7 @@ A `script/head-checks.sh` receipt over 20,000 characters is cut. It keeps each f
 ### Fleet readiness
 
 [Fleet readiness](fleet-operations.md#fleet-readiness).
+
+### Mandatory worker startup fast-forward
+
+Every worker startup (local via `script/worker-startup.sh` and remote via `script/start-remote-worker.sh`) strictly fast-forwards both `~/dotfiles` and the target project repo (`git fetch -q origin` and `git merge --ff-only -q origin/main`, verifying `HEAD..origin/main == 0`) under the per-repo pull lock before creating a worktree or starting the agent. The 180 second `fleet-pull.stamp` TTL never bypasses `~/dotfiles` or the target project repo (secondary repos in `fleet-pull.json` still honor it), and `fleet-pull.stamp` is never written if any repo is skipped. Missing, dirty, non-`main`, fetch failed, or diverged checkouts refuse the start with exit 1 and print the exact repo path and reason to stderr.
