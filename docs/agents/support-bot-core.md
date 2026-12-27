@@ -261,6 +261,14 @@ With `--alert`, state is stored in `${XDG_STATE_HOME:-~/.local/state}/agent-team
 
 `script/fleet-health-check.sh` calls `script/support-bot-health.sh` when the config file exists on a host (gracefully skipped when absent) and folds any P1 fault into `support_bots`. `script/fleet-health-heal.sh support_bots` runs `--auto-heal` only when at least one recoverable fault is present (`escalate` faults never trigger heal).
 
+Both `script/support-bot-health.sh` and `script/fleet-health-check.sh` reuse `script/lib/health-alert.py` for deduplicated direct push alerting, GitHub issue open/close, recovery notices and the persistent `heal_attempts` ledger. `script/fleet-health-check.sh` supports `--tier fast|medium|deep` (default `deep`) and `--alert`:
+
+* `fast` (every 5 minutes): host reachability with 2-consecutive-tick debounce before P0 push, Orca liveness, `host-telemetry.json` auth/quota, `support_bots` and disk P0/P1.
+* `medium` (every 60 minutes): runners, toolchain, DB/host checks and worktrees.
+* `deep` (daily 04:00): full check writing schema-v1 `fleet-health-daily.json` (`ok|skip|P0|P1|P2`).
+
+`script/fleet-health-heal.sh` checks and records persistent `heal_attempts` via `script/lib/health-alert.py` (at most 1 attempt per fault fingerprint until cleared, then downgraded to `escalate`), while keeping all fail-closed `host_idle()` / `orca_terminals_idle()` guards before any Orca restart. On macOS, `script/install-fleet-automations.sh` installs LaunchAgents for `fast`, `medium` and `deep` on the coordinator, and `coordinator-watch` (5-minute `fast` check targeting the coordinator) on backup hosts.
+
 ### Config schema example
 
 Keep host-local config outside git at `~/.config/agent-team/support-bot-health.json`:
@@ -357,4 +365,4 @@ Save as `~/Library/LaunchAgents/com.example.support-bot-health.plist` and load w
 </plist>
 ```
 
-Tests: `bash script/tests/support-bot-health.test.sh` and `bash script/tests/fleet-health-check.test.sh`.
+Tests: `python3 -m unittest script/tests/health-alert.test.py`, `bash script/tests/support-bot-health.test.sh`, `bash script/tests/fleet-health-check.test.sh`, `bash script/tests/fleet-health-heal.test.sh` and `bash script/tests/install-fleet-automations.test.sh`.

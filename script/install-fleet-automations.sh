@@ -3,6 +3,8 @@
 # board-sweep (hourly), sync drift (daily), fleet-health-daily (04:00 and 16:00), team-audit-daily (06:30), team-audit-weekly (Monday 07:00) and weekly-update (Monday). wrap-up-daily is enabled on every Orca host;
 # the rest are enabled only on the coordinator in agent-state/coordinator.conf. The old 10 minute wrap-up-scheduled
 # round is no longer installed, and --install removes it from a host that still has it (owner decision 2026-11-23, #1533).
+# On macOS it also manages OS-native LaunchAgents for tiered fleet health (fast 5m, medium 60m, deep 04:00) on the
+# coordinator, and coordinator-watch (5m fast check targeting the coordinator) on backup hosts (#3081).
 # On Linux with no Orca app it also manages the dotfiles-weekly-cache-clean and dotfiles-linux-daily-disk-round systemd user
 # timers, and dotfiles-wrap-up (wrap-up.sh --daily) where a headless Orca has put a CLI in ~/.orca/cli/bin (#2836).
 # Private paths: env vars or ~/.config/fleet-watch/automations.env (no secrets in this repo).
@@ -28,7 +30,7 @@ usage() {
   printf '  --status     Print enabled/disabled for each fleet automation\n'
   printf '  --install    Create or update automations (idempotent by name)\n'
   printf '  --uninstall  Remove fleet automations by name\n'
-  printf '  --dry-run    With --install, print planned orca commands only\n'
+  printf '  --dry-run    With --install, print planned orca and launchctl commands only\n'
 }
 
 while [ $# -gt 0 ]; do
@@ -204,13 +206,159 @@ linux_disk_timers() {
   done
   return "$rc"
 }
+# OS-native macOS LaunchAgents for tiered fleet health (#3081): removes Orca as a single point of failure.
+# Coordinator gets fast (5m), medium (60m) and deep (04:00). Backup hosts get coordinator-watch (5m fast check on coordinator).
+mac_health_plist_write() { # <plist path> <label> <tier> <interval_or_hour> <auto_heal> <target_host_or_empty>
+  local out_path=$1 label=$2 tier=$3 sched=$4 auto_heal=$5 target_host=$6
+  local log_dir="$HOME/.local/state/agent-team" tool_path
+  tool_path=$(automation_tool_path)
+  mkdir -p "$(dirname "$out_path")" "$log_dir"
+  FLEET_PLIST_PATH="$out_path" \
+  FLEET_PLIST_LABEL="$label" \
+  FLEET_PLIST_DOTFILES="$DOTFILES_DIR" \
+  FLEET_PLIST_TIER="$tier" \
+  FLEET_PLIST_SCHED="$sched" \
+  FLEET_PLIST_AUTO_HEAL="$auto_heal" \
+  FLEET_PLIST_OUT_DIR="$log_dir" \
+  FLEET_PLIST_STATE_DIR="$state_dir" \
+  FLEET_PLIST_TOOL_PATH="$tool_path" \
+  FLEET_PLIST_TARGET_HOST="$target_host" \
+  FLEET_PLIST_DB_PROBE="${FLEET_HEALTH_DB_PROBE:-}" \
+  python3 - <<'PY'
+import os, plistlib
+
+out_path = os.environ["FLEET_PLIST_PATH"]
+label = os.environ["FLEET_PLIST_LABEL"]
+dotfiles = os.environ["FLEET_PLIST_DOTFILES"]
+tier = os.environ["FLEET_PLIST_TIER"]
+sched = os.environ["FLEET_PLIST_SCHED"]
+auto_heal = os.environ["FLEET_PLIST_AUTO_HEAL"] == "1"
+out_dir = os.environ["FLEET_PLIST_OUT_DIR"]
+agent_state = os.environ["FLEET_PLIST_STATE_DIR"]
+tool_path = os.environ["FLEET_PLIST_TOOL_PATH"]
+target_host = os.environ["FLEET_PLIST_TARGET_HOST"]
+db_probe = os.environ["FLEET_PLIST_DB_PROBE"]
+
+args = ["/bin/bash", os.path.join(dotfiles, "script", "fleet-health-check.sh"), "--tier", tier]
+if auto_heal:
+    args.append("--auto-heal")
+args.extend(["--alert", "--out-dir", out_dir])
+
+env = {"PATH": tool_path, "AGENT_STATE_DIR": agent_state}
+if target_host:
+    env["FLEET_HEALTH_HOSTS"] = target_host
+if db_probe and tier in ("medium", "deep"):
+    env["FLEET_HEALTH_DB_PROBE"] = db_probe
+
+doc = {
+    "Label": label,
+    "ProgramArguments": args,
+    "EnvironmentVariables": env,
+    "StandardOutPath": os.path.join(out_dir, f"{label}.out.log"),
+    "StandardErrorPath": os.path.join(out_dir, f"{label}.err.log"),
+}
+if sched.startswith("hour:"):
+    doc["StartCalendarInterval"] = {"Hour": int(sched.split(":", 1)[1]), "Minute": 0}
+else:
+    doc["StartInterval"] = int(sched)
+    doc["RunAtLoad"] = True
+
+tmp = out_path + ".tmp"
+with open(tmp, "wb") as f:
+    plistlib.dump(doc, f, fmt=plistlib.FMT_XML)
+os.replace(tmp, out_path)
+PY
+}
+
+mac_health_launchagents() {
+  local dir="$HOME/Library/LaunchAgents"
+  local lctl=${FLEET_AUTOMATIONS_LAUNCHCTL:-launchctl}
+  local uid
+  uid=$(id -u)
+  [ "$(uname -s)" = Darwin ] || return 0
+  local all_labels="com.dotfiles.fleet-health-fast com.dotfiles.fleet-health-medium com.dotfiles.fleet-health-deep com.dotfiles.coordinator-watch"
+  local label plist
+  case "$action" in
+    status)
+      for label in $all_labels; do
+        plist="$dir/$label.plist"
+        if [ -f "$plist" ]; then
+          echo "$label: installed"
+        else
+          echo "$label: missing"
+        fi
+      done
+      return 0
+      ;;
+    uninstall)
+      for label in $all_labels; do
+        plist="$dir/$label.plist"
+        [ -f "$plist" ] || continue
+        "$lctl" bootout "gui/$uid/$label" >/dev/null 2>&1 || true
+        rm -f "$plist"
+        echo "install-fleet-automations: $label removed"
+      done
+      return 0
+      ;;
+    install)
+      [ -f "$state_dir/coordinator.conf" ] || return 0
+      local coord_want=""
+      coord_want=$(awk '$1 == "coordinator" { print $2; exit }' "$state_dir/coordinator.conf" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+      [ -n "$coord_want" ] || return 0
+      local me=""
+      me=$(hostname -s | tr '[:upper:]' '[:lower:]')
+      local want_labels=() remove_labels=()
+      if [ "$me" = "$coord_want" ]; then
+        want_labels=(
+          "com.dotfiles.fleet-health-fast|fast|300|0|"
+          "com.dotfiles.fleet-health-medium|medium|3600|1|"
+          "com.dotfiles.fleet-health-deep|deep|hour:4|1|"
+        )
+        remove_labels=("com.dotfiles.coordinator-watch")
+      else
+        want_labels=("com.dotfiles.coordinator-watch|fast|300|0|$coord_want")
+        remove_labels=(
+          "com.dotfiles.fleet-health-fast"
+          "com.dotfiles.fleet-health-medium"
+          "com.dotfiles.fleet-health-deep"
+        )
+      fi
+      local spec tier sched auto_heal target_host
+      for spec in "${want_labels[@]}"; do
+        IFS='|' read -r label tier sched auto_heal target_host <<<"$spec"
+        plist="$dir/$label.plist"
+        if [ "$dry" = 1 ]; then
+          echo "[dry-run] would install $label.plist in $dir (tier=$tier schedule=$sched${target_host:+ target=$target_host})"
+          continue
+        fi
+        mac_health_plist_write "$plist" "$label" "$tier" "$sched" "$auto_heal" "$target_host"
+        "$lctl" bootout "gui/$uid/$label" >/dev/null 2>&1 || true
+        "$lctl" bootstrap "gui/$uid" "$plist" >/dev/null 2>&1 || true
+        echo "install-fleet-automations: $label installed"
+      done
+      for label in "${remove_labels[@]}"; do
+        plist="$dir/$label.plist"
+        [ -f "$plist" ] || continue
+        if [ "$dry" = 1 ]; then
+          echo "[dry-run] would remove $label.plist from $dir"
+          continue
+        fi
+        "$lctl" bootout "gui/$uid/$label" >/dev/null 2>&1 || true
+        rm -f "$plist"
+        echo "install-fleet-automations: $label removed"
+      done
+      ;;
+  esac
+}
+
+state_dir=${AGENT_STATE_DIR:-$HOME/agent-state}
 if ! orca_cli=$(resolve_orca_cli); then
   echo "install-fleet-automations: skip: Orca app not installed on $(uname -n)"
+  mac_health_launchagents
   linux_prune_timer
   linux_disk_timers || exit 1
   exit 0
 fi
-state_dir=${AGENT_STATE_DIR:-$HOME/agent-state}
 # Scheduled config: repo_roots, host_caps, and per-host monitor paths.
 # ~/.config/fleet-watch/config.json is not the scheduled config.
 FLEET_WATCH_CONFIG=${FLEET_WATCH_CONFIG:-$HOME/.claude/state/fleet-watch-elon.json}
@@ -575,6 +723,7 @@ PY
 case "$action" in
   status)
     print_status
+    mac_health_launchagents
     ;;
   install)
     coord_want=$(coordinator_name) || exit 1
@@ -606,11 +755,13 @@ case "$action" in
     # Renamed from staging-daily-1900 (#834); drop the old entry when a host still has it.
     automation_by_name staging-daily-1900 >/dev/null 2>&1 && remove_by_name staging-daily-1900
     ensure_automation daily-program-1900 '0 19 * * *' "$(staging_daily_precheck)" "$STAGING_DAILY_PRECHECK_TIMEOUT" "$enabled" "$FLEET_STAGING_DAILY_TIMEZONE"
+    mac_health_launchagents
     ;;
   uninstall)
     for name in $FLEET_AUTOMATION_NAMES; do
       remove_by_name "$name"
     done
     if automation_by_name wrap-up-scheduled >/dev/null 2>&1; then remove_by_name wrap-up-scheduled; fi
+    mac_health_launchagents
     ;;
 esac

@@ -54,6 +54,14 @@ exec "$python3_bin" "$FAKE_ORCA_PY" "\$@"
 EOS
 chmod +x "$tmp/bin/orca"
 
+cat >"$tmp/bin/launchctl" <<EOS
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$tmp/launchctl.log"
+exit 0
+EOS
+chmod +x "$tmp/bin/launchctl"
+export FLEET_AUTOMATIONS_LAUNCHCTL="$tmp/bin/launchctl"
+
 pass=0
 fail=0
 check() {
@@ -798,6 +806,58 @@ printf '[Timer]\nOnCalendar=weekly\n' >"$units/$weekly.timer"
 refuse_rc=0
 refuse_out=$(linux_install --install) || refuse_rc=$?
 check 'unmanaged unit is refused with a failure' bash -c '[ "$1" -ne 0 ] && grep -q "refused $3" <<<"$2"' _ "$refuse_rc" "$refuse_out" "$weekly"
+
+# #3081: macOS OS-native LaunchAgents for tiered fleet health (coordinator vs backup host), dry-run safe.
+mac_home="$tmp/mac-health-home"
+mkdir -p "$mac_home/agent-state" "$mac_home/.config/fleet-watch"
+printf 'coordinator coord-mac\n' > "$mac_home/agent-state/coordinator.conf"
+printf 'DOTFILES_DIR=%s\n' "$root" > "$mac_home/.config/fleet-watch/automations.env"
+mac_lctl_log="$tmp/mac-launchctl.log"
+: > "$mac_lctl_log"
+cat > "$tmp/bin/mac-launchctl" <<EOS
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$mac_lctl_log"
+exit 0
+EOS
+chmod +x "$tmp/bin/mac-launchctl"
+mac_run() {
+  local host=$1; shift
+  FAKE_HOSTNAME="$host" FAKE_ORCA_STORE="$tmp/mac-orca.json" \
+    HOME="$mac_home" PATH="$tmp/mac-bin:$tmp/bin:$PATH" \
+    AGENT_STATE_DIR="$mac_home/agent-state" \
+    FLEET_AUTOMATIONS_ENV="$mac_home/.config/fleet-watch/automations.env" \
+    FLEET_AUTOMATIONS_LAUNCHCTL="$tmp/bin/mac-launchctl" \
+    bash "$script" "$@" 2>&1
+}
+mac_dry=$(mac_run coord-mac --dry-run --install)
+check 'mac coordinator dry-run lists fast/medium/deep LaunchAgents' bash -c 'grep -q "fleet-health-fast.plist" <<<"$1" && grep -q "fleet-health-medium.plist" <<<"$1" && grep -q "fleet-health-deep.plist" <<<"$1"' _ "$mac_dry"
+check 'mac coordinator dry-run writes no plists and calls no launchctl' bash -c '[ ! -d "$1/Library/LaunchAgents" ] && [ ! -s "$2" ]' _ "$mac_home" "$mac_lctl_log"
+mac_run coord-mac --install >/dev/null
+check 'mac coordinator installs fast/medium/deep plists' bash -c '[ -f "$1/Library/LaunchAgents/com.dotfiles.fleet-health-fast.plist" ] && [ -f "$1/Library/LaunchAgents/com.dotfiles.fleet-health-medium.plist" ] && [ -f "$1/Library/LaunchAgents/com.dotfiles.fleet-health-deep.plist" ]' _ "$mac_home"
+check 'mac coordinator plists have expected schedules' python3 - "$mac_home/Library/LaunchAgents" <<'PY'
+import os, plistlib, sys
+d = sys.argv[1]
+fast = plistlib.load(open(os.path.join(d, "com.dotfiles.fleet-health-fast.plist"), "rb"))
+med = plistlib.load(open(os.path.join(d, "com.dotfiles.fleet-health-medium.plist"), "rb"))
+deep = plistlib.load(open(os.path.join(d, "com.dotfiles.fleet-health-deep.plist"), "rb"))
+assert fast["StartInterval"] == 300 and "--tier" in fast["ProgramArguments"] and "fast" in fast["ProgramArguments"]
+assert med["StartInterval"] == 3600 and "--auto-heal" in med["ProgramArguments"]
+assert deep["StartCalendarInterval"] == {"Hour": 4, "Minute": 0} and "--auto-heal" in deep["ProgramArguments"]
+PY
+backup_dry=$(mac_run backup-mac --dry-run --install)
+check 'mac backup dry-run lists coordinator-watch LaunchAgent' grep -q 'coordinator-watch.plist' <<<"$backup_dry"
+mac_run backup-mac --install >/dev/null
+check 'mac backup installs coordinator-watch and removes coordinator plists' bash -c '[ -f "$1/Library/LaunchAgents/com.dotfiles.coordinator-watch.plist" ] && [ ! -f "$1/Library/LaunchAgents/com.dotfiles.fleet-health-fast.plist" ]' _ "$mac_home"
+check 'mac backup coordinator-watch targets coordinator' python3 - "$mac_home/Library/LaunchAgents/com.dotfiles.coordinator-watch.plist" <<'PY'
+import plistlib, sys
+doc = plistlib.load(open(sys.argv[1], "rb"))
+assert doc["StartInterval"] == 300
+assert doc["EnvironmentVariables"]["FLEET_HEALTH_HOSTS"] == "coord-mac"
+PY
+mac_status=$(mac_run backup-mac --status)
+check 'mac status reports coordinator-watch installed' grep -qx 'com.dotfiles.coordinator-watch: installed' <<<"$mac_status"
+mac_run backup-mac --uninstall >/dev/null
+check 'mac uninstall removes coordinator-watch plist' test ! -f "$mac_home/Library/LaunchAgents/com.dotfiles.coordinator-watch.plist"
 check 'unmanaged unit is left as it was' grep -qx 'ExecStart=/usr/bin/true' "$units/$weekly.service"
 check 'status names the unmanaged unit' grep -qx "$weekly.timer: unmanaged" <<<"$(linux_install --status)"
 linux_install --uninstall >/dev/null
