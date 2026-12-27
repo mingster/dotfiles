@@ -652,6 +652,48 @@ try:
             reset_txt = reset.strip() if isinstance(reset, str) and ISO_RE.match(reset.strip()) else ""
             print(f"agy_pool {safe_name}|{win_label}|{float(pct):g}|{reset_txt}")
     print(f"telemetry_orca {tri(orca.get('alive'), 'alive', 'down')}")
+    pg = data.get("postgres")
+    if isinstance(pg, dict) and pg.get("enabled") is True:
+        print("telemetry_pg_enabled 1")
+        print(f"telemetry_pg_ready {tri(pg.get('ready'), '1', '0')}")
+        pct = pg.get("conn_used_pct")
+        if not isinstance(pct, bool) and isinstance(pct, (int, float)) and math.isfinite(float(pct)):
+            print(f"telemetry_pg_conn_pct {float(pct):g}")
+        nb = pg.get("numbackends")
+        if not isinstance(nb, bool) and isinstance(nb, int) and nb >= 0:
+            print(f"telemetry_pg_numbackends {nb}")
+        mc = pg.get("max_connections")
+        if not isinstance(mc, bool) and isinstance(mc, int) and mc > 0:
+            print(f"telemetry_pg_max_connections {mc}")
+        print(f"telemetry_pg_conn_ok {'1' if pg.get('conn_ok') is True else '0'}")
+        dkb = pg.get("disk_free_kb")
+        if not isinstance(dkb, bool) and isinstance(dkb, (int, float)) and math.isfinite(float(dkb)) and dkb >= 0:
+            print(f"telemetry_pg_disk_free_kb {int(dkb)}")
+        dgb = pg.get("disk_free_gb")
+        if not isinstance(dgb, bool) and isinstance(dgb, (int, float)) and math.isfinite(float(dgb)) and dgb >= 0:
+            print(f"telemetry_pg_disk_free_gb {float(dgb):g}")
+    sd = data.get("systemd")
+    if isinstance(sd, dict) and isinstance(sd.get("units"), list) and sd["units"]:
+        safe_unit_re = re.compile(r"^[A-Za-z0-9@._:-]{1,128}$")
+        safe_state_re = re.compile(r"^[a-z0-9_-]{1,32}$")
+        count = 0
+        bad = []
+        for entry in sd["units"]:
+            if not isinstance(entry, dict):
+                continue
+            unit = str(entry.get("unit") or "").strip()
+            if not safe_unit_re.match(unit):
+                continue
+            count += 1
+            if entry.get("ok") is not True:
+                raw_st = str(entry.get("active") or "unknown").strip().lower()
+                st = raw_st if safe_state_re.match(raw_st) else "unknown"
+                bad.append(f"{unit}:{st}")
+        if count:
+            print(f"telemetry_systemd_count {count}")
+            print(f"telemetry_systemd_ok {'0' if bad else '1'}")
+            for item in bad:
+                print(f"telemetry_systemd_bad {item}")
 except (OSError, ValueError, TypeError, AttributeError):
     print("telemetry_status corrupt")
 PY
@@ -665,16 +707,152 @@ probe_host_check() { # <dotfiles> <db targets>
     grep -E '^(FAIL |PASS tcp |fleet-host-check: )' | sed 's/^/hostcheck /'
 }
 
-probe_orca_liveness() {
-  if command -v orca >/dev/null 2>&1; then
-    if bounded 10 orca --version >/dev/null 2>&1; then
-      echo "orca_cli alive"
+probe_orca_liveness() { # <dotfiles> <uname -s>
+  local dotfiles=${1:-$HOME/dotfiles} os=${2:-$(uname -s)} lib out rc=0 orca_bin=${FLEET_ORCA_CMD:-orca}
+  local cli_state=missing
+  if command -v "$orca_bin" >/dev/null 2>&1; then
+    if bounded 10 "$orca_bin" --version >/dev/null 2>&1; then
+      cli_state=alive
     else
-      echo "orca_cli dead"
+      cli_state=dead
     fi
-  else
-    echo "orca_cli missing"
   fi
+  echo "orca_cli $cli_state"
+
+  lib="$dotfiles/script/lib/orca-daemon.sh"
+  if [ ! -f "$lib" ]; then
+    echo "orca_probe_error missing orca-daemon.sh"
+    return 0
+  fi
+
+  out=$(bounded 15 env \
+    "FLEET_PROBE_OS=$os" \
+    "FLEET_PROBE_PS_CMD=${FLEET_PROBE_PS_CMD:-ps}" \
+    "FLEET_PROBE_LAUNCHCTL_CMD=${FLEET_PROBE_LAUNCHCTL_CMD:-launchctl}" \
+    "FLEET_ORCA_SUPPORT_DIR=${FLEET_ORCA_SUPPORT_DIR:-$HOME/Library/Application Support/orca}" \
+    "FLEET_ORCA_REMOTE_DIR=${FLEET_ORCA_REMOTE_DIR:-$HOME/.orca-remote}" \
+    "FLEET_ORCA_SERVER_RELEASES_DIR=${FLEET_ORCA_SERVER_RELEASES_DIR:-$HOME/.orca/server/releases}" \
+    "FLEET_ORCA_APP_PATH=${FLEET_ORCA_APP_PATH:-/Applications/Orca.app}" \
+    bash -c '. "$1" && orca_liveness_report' _ "$lib" 2>/dev/null) || rc=$?
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out"
+  elif [ "$rc" = 142 ]; then
+    echo "orca_probe_error orca_liveness_timeout"
+  elif [ "$rc" != 0 ]; then
+    echo "orca_probe_error orca_liveness_exit_$rc"
+  fi
+
+  if [ "$cli_state" = alive ]; then
+    local peer_timeout="${FLEET_ORCA_PEER_TIMEOUT:-5}" peers_outer=15 peer_int=5
+    case "$peer_timeout" in
+      [0-9]*) peer_int=${peer_timeout%%.*} ;;
+    esac
+    if [ "$peer_int" -gt 5 ] 2>/dev/null; then
+      peers_outer=$((peer_int + 10))
+    fi
+    out='' rc=0
+    out=$(bounded "$peers_outer" env \
+      "FLEET_ORCA_CMD=$orca_bin" \
+      "FLEET_ORCA_PEER_TIMEOUT=$peer_timeout" \
+      "FLEET_ORCA_EXPECTED_PEERS=${FLEET_ORCA_EXPECTED_PEERS:-}" \
+      bash -c '. "$1" && orca_peers_report' _ "$lib" 2>/dev/null) || rc=$?
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out"
+    elif [ "$rc" = 142 ]; then
+      echo "orca_peers_error timeout"
+    elif [ "$rc" != 0 ]; then
+      echo "orca_peers_error exit_$rc"
+    fi
+  elif [ "$cli_state" = dead ]; then
+    echo "orca_peers_error orca_cli_dead"
+  fi
+}
+
+probe_fleet_watch() {
+  local explicit="${FLEET_WATCH_LOG_PATH:-}"
+  local log="${explicit:-$HOME/.orca/logs/fleet-watch.log}"
+  local is_coord=0 conf want me
+  if [ -n "$explicit" ]; then
+    is_coord=1
+  else
+    conf="${AGENT_STATE_DIR:-$HOME/agent-state}/coordinator.conf"
+    if [ -f "$conf" ]; then
+      want=$(awk '$1 == "coordinator" { print tolower($2); exit }' "$conf" 2>/dev/null || true)
+      me=${FLEET_HEALTH_LOCAL_HOST:-$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)}
+      me=$(printf '%s' "${me%%.*}" | tr '[:upper:]' '[:lower:]')
+      if [ -n "$want" ]; then
+        [ "$want" = "$me" ] && is_coord=1
+      elif [ -e "$log" ] || [ -e "$log.1" ]; then
+        is_coord=1
+      fi
+    elif [ -e "$log" ] || [ -e "$log.1" ]; then
+      is_coord=1
+    fi
+  fi
+  if [ "$is_coord" != 1 ]; then
+    printf '%s\n' "fleet_watch_status skip" "fleet_watch_read 1"
+    return 0
+  fi
+  if [ ! -e "$log" ] && [ ! -e "$log.1" ]; then
+    printf '%s\n' "fleet_watch_status missing" "fleet_watch_read 1"
+    return 0
+  fi
+  bounded 8 python3 - "$log" "${FLEET_HEALTH_NOW:-}" <<'PY' 2>/dev/null || printf '%s\n' "fleet_watch_status unreadable"
+import datetime as dt, sys, time
+
+log_path, now_raw = sys.argv[1:3]
+MAX_AGE_S = 15 * 60
+FUTURE_SKEW_S = 60
+
+def parse_ts(text):
+    parsed = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
+
+newest = None
+read_any = False
+read_err = False
+active_err = False
+for path in (log_path + ".1", log_path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            read_any = True
+            for line in fh:
+                stamp, _, message = line.partition(" ")
+                if message.startswith("pass ok "):
+                    try:
+                        ts = parse_ts(stamp)
+                    except ValueError:
+                        continue
+                    if newest is None or ts > newest:
+                        newest = ts
+    except FileNotFoundError:
+        continue
+    except OSError:
+        read_err = True
+        if path == log_path:
+            active_err = True
+
+if active_err:
+    print("fleet_watch_status unreadable")
+    raise SystemExit(0)
+
+if newest is None:
+    print("fleet_watch_status unreadable" if (read_err or not read_any) else "fleet_watch_status no_pass_ok")
+    raise SystemExit(0)
+
+now_ts = float(now_raw) if now_raw else time.time()
+age_s = int(now_ts - newest.timestamp())
+if age_s < -FUTURE_SKEW_S:
+    print("fleet_watch_status future_ts")
+    print(f"fleet_watch_age {age_s}")
+elif age_s >= MAX_AGE_S:
+    print("fleet_watch_status stale")
+    print(f"fleet_watch_age {age_s}")
+else:
+    print("fleet_watch_status ok")
+    print(f"fleet_watch_age {age_s}")
+PY
+  echo "fleet_watch_read 1"
 }
 
 probe_main() { # [--tier fast|medium|deep] <db targets> <repo>...
@@ -706,10 +884,11 @@ probe_main() { # [--tier fast|medium|deep] <db targets> <repo>...
   fi
   # All parts run at once. Each prints in one write when it ends, so a slow part never costs the host the others.
   if [ "$tier" = fast ]; then
-    for part in "probe_resources $os" probe_orca_liveness probe_telemetry; do
+    for part in "probe_resources $os" probe_telemetry probe_fleet_watch; do
       # shellcheck disable=SC2086 # the parts above are fixed words
       { work=$($part 2>/dev/null); [ -z "$work" ] || printf '%s\n' "$work"; } &
     done
+    { work=$(probe_orca_liveness "$dotfiles" "$os"); [ -z "$work" ] || printf '%s\n' "$work"; } &
     { work=$(probe_support_bots "$dotfiles" "$os"); [ -z "$work" ] || printf '%s\n' "$work"; } &
   elif [ "$tier" = medium ]; then
     for part in probe_runners probe_versions probe_node_pin; do
@@ -725,6 +904,7 @@ probe_main() { # [--tier fast|medium|deep] <db targets> <repo>...
       # shellcheck disable=SC2086 # the parts above are fixed words
       { work=$($part 2>/dev/null); [ -z "$work" ] || printf '%s\n' "$work"; } &
     done
+    { work=$(probe_orca_liveness "$dotfiles" "$os"); [ -z "$work" ] || printf '%s\n' "$work"; } &
     { work=$(probe_worktrees "$dotfiles" "$@"); [ -z "$work" ] || printf '%s\n' "$work"; echo "worktrees_read 1"; } &
     { work=$(probe_support_bots "$dotfiles" "$os"); [ -z "$work" ] || printf '%s\n' "$work"; } &
     { work=$(probe_ai_quota "$dotfiles" "$os"); [ -z "$work" ] || printf '%s\n' "$work"; } &
@@ -1539,16 +1719,127 @@ def check_runners(got, facts):
     return "ok", f"{len(runners)} GitHub runners running"
 
 
+PG_CONN_P1_PCT = 90.0
+FLEET_WATCH_MAX_AGE_S = 15 * 60
+
+
+def check_postgres(got, facts):
+    """Evaluate Linux Postgres telemetry from host-telemetry.json without printing credentials."""
+    if got.get("telemetry_pg_enabled") != ["1"]:
+        return "skip", "postgres telemetry not configured"
+    t_status = got.get("telemetry_status", ["missing"])[0]
+    ready_raw = got.get("telemetry_pg_ready", ["unknown"])[0]
+    conn_pct = number(got, "telemetry_pg_conn_pct")
+    conn_ok = got.get("telemetry_pg_conn_ok", ["0"])[0] == "1"
+    disk_gb = number(got, "telemetry_pg_disk_free_gb")
+    if disk_gb is None:
+        disk_kb = number(got, "telemetry_pg_disk_free_kb")
+        if disk_kb is not None:
+            disk_gb = round(disk_kb / 1048576, 1)
+    nb = number(got, "telemetry_pg_numbackends")
+    mc = number(got, "telemetry_pg_max_connections")
+    facts["postgres"] = {
+        "ready": True if ready_raw == "1" else False if ready_raw == "0" else None,
+        "conn_used_pct": conn_pct,
+        "numbackends": int(nb) if nb is not None else None,
+        "max_connections": int(mc) if mc is not None else None,
+        "disk_free_gb": disk_gb,
+    }
+    level = "ok"
+    issues = []
+    if ready_raw != "1":
+        level = "P1"
+        issues.append("pg_isready failed")
+    elif not conn_ok or conn_pct is None:
+        level = "P1"
+        issues.append("connection slot utilization unreadable")
+    elif conn_pct > PG_CONN_P1_PCT:
+        level = "P1"
+        issues.append(f"connection slots {conn_pct:g}% used (over {PG_CONN_P1_PCT:g}%)")
+    if disk_gb is not None:
+        if disk_gb < DISK_P0_GB:
+            level = "P0"
+            issues.append(f"PG data disk {disk_gb:.1f} GB free, LOW_DISK under {DISK_P0_GB} GB")
+        elif disk_gb < DISK_P1_GB:
+            if level != "P0":
+                level = "P1"
+            issues.append(f"PG data disk {disk_gb:.1f} GB free, LOW_DISK under {DISK_P1_GB} GB")
+    if issues:
+        return level, "; ".join(issues)
+    if t_status == "stale":
+        return "P2", "last postgres reading ok (telemetry_stale)"
+    parts = ["pg_isready ok"]
+    if conn_pct is not None:
+        parts.append(f"slots {conn_pct:g}%")
+    if disk_gb is not None:
+        parts.append(f"data disk {disk_gb:.1f} GB free")
+    return "ok", ", ".join(parts)
+
+
+def check_systemd(got, facts):
+    """Evaluate configured systemd timer/service health from host-telemetry.json."""
+    count = number(got, "telemetry_systemd_count")
+    if not count:
+        return "skip", "no systemd units configured"
+    t_status = got.get("telemetry_status", ["missing"])[0]
+    bad = got.get("telemetry_systemd_bad", [])
+    facts["systemd"] = {"units": int(count), "unhealthy": bad}
+    if bad:
+        return "P1", "systemd units unhealthy: " + ", ".join(bad)
+    if t_status == "stale":
+        return "P2", f"last reading ok for {int(count)} systemd unit(s) (telemetry_stale)"
+    return "ok", f"{int(count)} systemd unit(s) healthy"
+
+
+def check_fleet_watch(got, facts):
+    """Tier 1 heartbeat check for coordinator fleet-watch.log (last pass ok under 15 minutes)."""
+    if "fleet_watch_read" not in got:
+        return "P1", "fleet-watch heartbeat probe did not finish"
+    status = got.get("fleet_watch_status", ["missing"])[0]
+    if status == "skip":
+        return "skip", "not coordinator or no fleet-watch.log"
+    age = number(got, "fleet_watch_age")
+    age_s = int(age) if age is not None else None
+    age_min = round(age_s / 60, 1) if age_s is not None else None
+    facts["fleet_watch"] = {"status": status, "age_seconds": age_s}
+    if status == "ok" and age_s is not None and age_s < FLEET_WATCH_MAX_AGE_S:
+        return "ok", f"last pass ok {age_min:g}m ago"
+    if status == "missing":
+        return "P1", "fleet-watch.log is missing on coordinator"
+    if status == "no_pass_ok":
+        return "P1", "no pass ok line in fleet-watch.log"
+    if status == "future_ts":
+        return "P1", "fleet-watch.log newest pass ok timestamp is in the future"
+    if status == "stale":
+        age_text = f"{age_min:g}m old" if age_min is not None else "age unknown"
+        return "P1", f"fleet-watch.log last pass ok is {age_text} (limit 15m)"
+    if status == "unreadable":
+        return "P1", "fleet-watch.log is unreadable"
+    return "P1", f"fleet-watch.log unreadable ({status})"
+
+
 def check_orca_liveness(got):
-    """Fast Orca liveness from telemetry or local orca CLI."""
+    """Orca CLI, app/daemon process, and paired peer liveness. Never reports ok on dead app or disconnected peer."""
     tel_orca = (got.get("telemetry_orca") or [""])[0]
     cli = (got.get("orca_cli") or [""])[0]
+    issues = []
     if tel_orca == "down":
-        return "P1", "orca reported dead in host-telemetry.json"
+        issues.append("orca reported dead in host-telemetry.json")
     if cli == "dead":
-        return "P1", "orca --version failed"
-    if cli == "missing":
-        return "P1", "orca is not installed"
+        issues.append("orca --version failed")
+    elif cli == "missing":
+        issues.append("orca is not installed")
+    for line in got.get("orca_app_dead", []):
+        issues.append(f"Orca dead: {line}")
+    for line in got.get("orca_probe_error", []):
+        issues.append(f"Orca liveness probe error: {line}")
+    for line in got.get("orca_peer_disconnected", []):
+        peer, _, reason = line.partition(" ")
+        issues.append(f"paired peer disconnected: {peer} ({reason or 'unknown'})")
+    for line in got.get("orca_peers_error", []):
+        issues.append(f"Orca peer check error: {line}")
+    if issues:
+        return "P1", "; ".join(issues)
     return "ok", "orca alive"
 
 
@@ -1577,6 +1868,9 @@ def check_all(host):
         rows += [r for r in check_resources(got, facts) if r[0] == "disk"]
         rows.append(("orca_liveness", *check_orca_liveness(got)))
         rows.append(("telemetry", *check_telemetry(got, facts)))
+        rows.append(("postgres", *check_postgres(got, facts)))
+        rows.append(("systemd", *check_systemd(got, facts)))
+        rows.append(("fleet_watch", *check_fleet_watch(got, facts)))
         rows.append(("support_bots", *check_support_bots(got)))
     elif TIER == "medium":
         rows.append(("ssh", "ok", "reachable"))
@@ -1594,6 +1888,9 @@ def check_all(host):
         rows.append(("support_bots", *check_support_bots(got)))
         rows.append(("ai_quota", *check_ai_quota(got)))
         rows.append(("telemetry", *check_telemetry(got, facts)))
+        rows.append(("postgres", *check_postgres(got, facts)))
+        rows.append(("systemd", *check_systemd(got, facts)))
+        rows.append(("orca_liveness", *check_orca_liveness(got)))
         rows.append(("claude", *check_claude(got, host, agents)))
         rows.append(("claude_auth", *check_claude_auth(got, host, usage_row, facts)))
         rows.append(("agy", *check_agy(got, agents)))
