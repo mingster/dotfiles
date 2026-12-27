@@ -272,6 +272,7 @@ cmp -s "$tmp/stdout" "$tmp/out/fleet-health-daily.md" || fail "--md differs from
 # --- Hosts from the config, plus this host, which runs the probe without ssh.
 mkdir -p "$tmp/copy/script"
 cp "$root/script/fleet-health-check.sh" "$tmp/copy/script/"
+cp -R "$root/script/lib" "$tmp/copy/script/"
 healthy coord
 cp "$f/coord/dotfiles/script/"*.sh "$tmp/copy/script/"
 cp "$tmp/config.json" "$f/coord/config.json"
@@ -326,6 +327,7 @@ accounts() { # <file> <own org>
 accounts "$HOME/accounts" ORG
 sick() { # every host broken in the way its name says
   : > "$HEAL_LOG"
+  rm -f "$tmp/out/fleet-health-state.json"
   local host daemon
   for host in hacct hout hnode hrunner hdaemon hbusy hdisk hwell; do
     rm -rf "${f:?}/$host"; healthy "$host"
@@ -404,6 +406,10 @@ FLEET_HEALTH_HOSTS=hacct FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" run --auto-h
 [ "$(alerts)" = "P1 hacct claude" ] || fail "an alert that is still true was cleared"
 said "but the check still fails"
 [ "$(grep -c 'account select' "$HEAL_LOG")" = 1 ] || fail "a failed heal was tried again"
+# Second run on the already-attempted fingerprint performs 0 heals and downgrades to escalate.
+FLEET_HEALTH_HOSTS=hacct FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" run --auto-heal
+[ "$(grep -c 'account select' "$HEAL_LOG")" = 1 ] || fail "second run retried an already-attempted fingerprint"
+said "* escalate: hacct claude"
 
 # Two dead runners, one comes back: only the other one counts as failed.
 sick
@@ -586,6 +592,7 @@ if grep -Fq "no Label" "$tmp/out/fleet-health-daily.md"; then fail "a broken pyt
 sb_home="$FAKE_HOSTS/sbhost"
 healthy sbhost
 cp "$root/script/support-bot-health.sh" "$sb_home/dotfiles/script/"
+cp -R "$root/script/lib" "$sb_home/dotfiles/script/"
 mkdir -p "$sb_home/.config/agent-team" "$sb_home/plists"
 : > "$sb_home/plists/com.example.bot.plist"
 cat > "$sb_home/bin/launchctl" <<'EOF'
@@ -642,6 +649,141 @@ FLEET_HEALTH_HOSTS=sbhost FLEET_HEALTH_PATH="$tmp/bin:/usr/bin:/bin" run --auto-
 alerts | grep -Fxq "P1 sbhost support_bots" || fail "already-attempted support-bot fault missing from alerts"
 [ ! -s "$sb_home/sb.heal.log" ] || fail "already-attempted support-bot fault triggered heal again"
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert not [h for h in d["heals"] if h["check"]=="support_bots"], d["heals"]' "$tmp/out/fleet-health-daily.json" || fail "already-attempted support-bot fault entered heals"
+
+# --- Tiered checks (fast, medium, deep), 2-strike SSH debounce and team-audit schema invariants (#3081).
+alert_bin="$tmp/bin/fleet-alert"
+alert_log="$tmp/fleet-alerts.jsonl"
+printf '#!/usr/bin/env bash\ncat >> "%s"\n' "$alert_log" > "$alert_bin"
+chmod +x "$alert_bin"
+: > "$alert_log"
+tier_state="$tmp/tier-state.json"
+rm -f "$tier_state" "$tmp/out/fleet-health-fast.json" "$tmp/out/fleet-health-medium.json"
+now_ep=1766800000
+fresh_iso=$(python3 -c 'import datetime,sys; print(datetime.datetime.fromtimestamp(float(sys.argv[1])).astimezone().isoformat(timespec="seconds"))' "$now_ep")
+stale_iso=$(python3 -c 'import datetime,sys; print(datetime.datetime.fromtimestamp(float(sys.argv[1])-1200).astimezone().isoformat(timespec="seconds"))' "$now_ep")
+
+# Tick 1: single transient SSH failure does NOT fire P0 push (debounced as P2 in fast tier).
+healthy down_debounce
+: > "$f/down_debounce/unreachable"
+FLEET_HEALTH_HOSTS=down_debounce FLEET_HEALTH_ALERT_CMD="$alert_bin" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier fast --alert --state "$tier_state"
+[ "$rc" = 0 ] || fail "fast tick 1 transient SSH failure should not exit 1 (got $rc)"
+[ ! -s "$alert_log" ] || { cat "$alert_log" >&2; fail "tick 1 transient SSH failure fired P0 push"; }
+grep -Fq '"level": "P2"' "$tmp/out/fleet-health-fast.json" || fail "fast tick 1 should mark SSH as P2 debounced"
+
+# An intervening medium-tier SSH failure does NOT count as a second fast-tier strike.
+FLEET_HEALTH_HOSTS=down_debounce FLEET_HEALTH_ALERT_CMD="$alert_bin" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier medium --alert --state "$tier_state"
+[ ! -s "$alert_log" ] || { cat "$alert_log" >&2; fail "fast + medium SSH failures summed into a P0 push"; }
+
+# Tick 2: 2nd consecutive fast SSH failure fires 1 P0 push.
+FLEET_HEALTH_HOSTS=down_debounce FLEET_HEALTH_ALERT_CMD="$alert_bin" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier fast --alert --state "$tier_state"
+[ "$rc" = 1 ] || fail "fast tick 2 SSH failure should exit 1 (got $rc)"
+[ "$(wc -l < "$alert_log" | tr -d ' ')" = 1 ] || { cat "$alert_log" >&2; fail "tick 2 should fire 1 P0 push"; }
+grep -Fq '"level": "P0"' "$alert_log" || fail "tick 2 alert should be P0"
+
+# Tick 3: deduped (still 1 alert).
+FLEET_HEALTH_HOSTS=down_debounce FLEET_HEALTH_ALERT_CMD="$alert_bin" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier fast --alert --state "$tier_state"
+[ "$(wc -l < "$alert_log" | tr -d ' ')" = 1 ] || fail "tick 3 should dedupe P0 push"
+
+# Regression (#3088): after fast alerts P0 ssh, medium/deep strike 1 on a down host must NOT emit false [RECOVERED] or close the active alert.
+healthy down_cross
+: > "$f/down_cross/unreachable"
+cross_state="$tmp/cross-state.json"
+cross_log="$tmp/cross-alerts.jsonl"
+cross_bin="$tmp/bin/cross-alert"
+printf '#!/usr/bin/env bash\ncat >> "%s"\n' "$cross_log" > "$cross_bin"
+chmod +x "$cross_bin"
+: > "$cross_log"
+FLEET_HEALTH_HOSTS=down_cross FLEET_HEALTH_ALERT_CMD="$cross_bin" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier fast --alert --state "$cross_state"
+[ ! -s "$cross_log" ] || fail "cross fast tick 1 fired early"
+FLEET_HEALTH_HOSTS=down_cross FLEET_HEALTH_ALERT_CMD="$cross_bin" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier fast --alert --state "$cross_state"
+[ "$(wc -l < "$cross_log" | tr -d ' ')" = 1 ] || fail "cross fast tick 2 should fire 1 P0"
+FLEET_HEALTH_HOSTS=down_cross FLEET_HEALTH_ALERT_CMD="$cross_bin" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier medium --alert --state "$cross_state"
+[ "$(wc -l < "$cross_log" | tr -d ' ')" = 1 ] || { cat "$cross_log" >&2; fail "medium strike 1 emitted false recovery or duplicate alert"; }
+grep -Fq '"event": "recovery"' "$cross_log" && fail "medium strike 1 emitted false [RECOVERED]"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert len(d["active"])==1, d["active"]' "$cross_state" || fail "medium strike 1 cleared active ssh alert"
+FLEET_HEALTH_HOSTS=down_cross FLEET_HEALTH_ALERT_CMD="$cross_bin" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier deep --alert --state "$cross_state"
+[ "$(wc -l < "$cross_log" | tr -d ' ')" = 1 ] || { cat "$cross_log" >&2; fail "deep strike 1 emitted false recovery or duplicate alert"; }
+grep -Fq '"event": "recovery"' "$cross_log" && fail "deep strike 1 emitted false [RECOVERED]"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert len(d["active"])==1, d["active"]' "$cross_state" || fail "deep strike 1 cleared active ssh alert"
+rm -f "$f/down_cross/unreachable"
+FLEET_HEALTH_HOSTS=down_cross FLEET_HEALTH_ALERT_CMD="$cross_bin" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier fast --alert --state "$cross_state"
+[ "$(wc -l < "$cross_log" | tr -d ' ')" = 2 ] || fail "cross recovery should emit 1 recovery notice"
+grep -Fq '"event": "recovery"' "$cross_log" || fail "cross recovery missing recovery event"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["active"]=={}, d["active"]' "$cross_state" || fail "cross recovery did not clear active alert"
+
+# Tick 4: recovered -> 1 recovery notice.
+rm -f "$f/down_debounce/unreachable"
+FLEET_HEALTH_HOSTS=down_debounce FLEET_HEALTH_ALERT_CMD="$alert_bin" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier fast --alert --state "$tier_state"
+[ "$rc" = 0 ] || fail "fast recovery tick should exit 0 (got $rc)"
+[ "$(wc -l < "$alert_log" | tr -d ' ')" = 2 ] || fail "recovery should emit 1 recovery notice"
+grep -Fq '"event": "recovery"' "$alert_log" || fail "missing recovery event"
+
+# Unwritable state path with --alert skips duplicate push alerts and still writes/prints the report.
+bad_state="$tmp/state-is-dir"
+mkdir -p "$bad_state"
+: > "$alert_log"
+: > "$f/down_debounce/unreachable"
+FLEET_HEALTH_HOSTS=down_debounce FLEET_HEALTH_ALERT_CMD="$alert_bin" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier fast --alert --state "$bad_state"
+grep -Fq "skipped alerts because state could not be persisted" "$tmp/stderr" || { cat "$tmp/stderr" >&2; fail "unwritable state did not warn about skipped alerts"; }
+[ ! -s "$alert_log" ] || fail "unwritable state still sent alerts"
+[ -f "$tmp/out/fleet-health-fast.json" ] || fail "unwritable state aborted before writing report"
+rm -f "$f/down_debounce/unreachable"
+
+# Telemetry handling in fast tier (fresh ok, stale P2, signed out + exhausted pool P1, corrupt P2).
+for th in tel_ok tel_stale tel_bad tel_corrupt; do
+  healthy "$th"
+  mkdir -p "$f/$th/.local/state/agent-team"
+done
+printf '{"schema":1,"generated_at":"%s","agy":{"signed_in":true,"pools":{"claude":{"weekly_remaining_pct":50,"five_hour_remaining_pct":40}}},"claude":{"logged_in":true},"orca":{"alive":true}}\n' "$fresh_iso" > "$f/tel_ok/.local/state/agent-team/host-telemetry.json"
+printf '{"schema":1,"generated_at":"%s","agy":{"signed_in":true},"claude":{"logged_in":true},"orca":{"alive":true}}\n' "$stale_iso" > "$f/tel_stale/.local/state/agent-team/host-telemetry.json"
+printf '{"schema":1,"generated_at":"%s","agy":{"signed_in":false,"pools":{"claude":{"weekly_remaining_pct":0}}},"claude":{"logged_in":false},"orca":{"alive":false}}\n' "$fresh_iso" > "$f/tel_bad/.local/state/agent-team/host-telemetry.json"
+printf '{broken' > "$f/tel_corrupt/.local/state/agent-team/host-telemetry.json"
+FLEET_HEALTH_HOSTS="tel_ok tel_stale tel_bad tel_corrupt" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier fast --state "$tmp/tel-state.json"
+[ "$rc" = 1 ] || fail "tel_bad should make fast tier exit 1"
+python3 - "$tmp/out/fleet-health-fast.json" <<'PY' || fail "fast tier telemetry checks mismatch"
+import json, re, sys
+r = json.load(open(sys.argv[1]))
+assert r["tier"] == "fast"
+by_host = {h["host"]: {c["name"]: c["level"] for c in h["checks"]} for h in r["hosts"]}
+assert by_host["tel_ok"]["telemetry"] == "ok", by_host["tel_ok"]
+assert by_host["tel_stale"]["telemetry"] == "P2", by_host["tel_stale"]
+assert by_host["tel_bad"]["telemetry"] == "P1", by_host["tel_bad"]
+assert by_host["tel_bad"]["orca_liveness"] == "P1", by_host["tel_bad"]
+assert by_host["tel_corrupt"]["telemetry"] == "P2", by_host["tel_corrupt"]
+for h in r["hosts"]:
+    assert h["status"] in ("healthy", "degraded")
+    for c in h["checks"]:
+        assert re.fullmatch(r"[a-z0-9_]+", c["name"]), c
+        assert c["level"] in ("ok", "skip", "P0", "P1", "P2"), c
+PY
+
+# Medium tier writes fleet-health-medium.json without overwriting fleet-health-daily.json.
+daily_before=$(cat "$tmp/out/fleet-health-daily.json")
+FLEET_HEALTH_HOSTS=hosta FLEET_HEALTH_DB_PROBE="db.test:5432" run --tier medium --state "$tmp/med-state.json"
+[ "$rc" = 0 ] || fail "healthy medium tier exits $rc"
+[ "$(cat "$tmp/out/fleet-health-daily.json")" = "$daily_before" ] || fail "medium tier overwrote fleet-health-daily.json"
+python3 - "$tmp/out/fleet-health-medium.json" <<'PY' || fail "medium tier schema mismatch"
+import json, re, sys
+r = json.load(open(sys.argv[1]))
+assert r["tier"] == "medium"
+checks = {c["name"]: c["level"] for c in r["hosts"][0]["checks"]}
+assert set(checks) >= {"ssh", "runners", "toolchain", "db", "worktrees"}, checks
+for name, level in checks.items():
+    assert re.fullmatch(r"[a-z0-9_]+", name)
+    assert level in ("ok", "skip", "P0", "P1", "P2")
+PY
 
 # --- agy_auth and claude_auth positive and negative paths (#3077).
 export FLEET_HEALTH_USAGE_GATE="$tmp/usage-gate"
@@ -927,6 +1069,7 @@ usage_error() { # <name>
   no_leak "$1"
 }
 run --nope; usage_error "unknown flag"
+run --tier bogus; usage_error "bad tier"
 run --json --md; usage_error "two views"
 FLEET_HEALTH_HOSTS="-oProxyCommand=x" run; usage_error "host name that is an ssh option"
 FLEET_HEALTH_HOSTS=hosta FLEET_HEALTH_DB_PROBE="postgres://u:$secret@db.test:5432/x" run; usage_error "database URL"
