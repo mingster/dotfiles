@@ -259,7 +259,18 @@ With `--alert`, state is stored in `${XDG_STATE_HOME:-~/.local/state}/agent-team
 * Repeated runs with the same active fault do not re-alert.
 * When the fault clears, 1 recovery notice is sent, the GitHub issue is closed if present, and the fingerprint is removed from state.
 
-`script/fleet-health-check.sh` calls `script/support-bot-health.sh` when the config file exists on a host (gracefully skipped when absent) and folds any P1 fault into `support_bots`. `script/fleet-health-heal.sh support_bots` runs `--auto-heal` only when at least one recoverable fault is present (`escalate` faults never trigger heal).
+`script/fleet-health-check.sh` calls `script/support-bot-health.sh` when the config file exists on a host (gracefully skipped when absent) and folds any non-`ai_quota` P1 fault into `support_bots`. `script/fleet-health-heal.sh support_bots` runs `--auto-heal` only when at least one recoverable fault is present (`escalate` faults never trigger heal).
+
+### AI quota health check and runtime auto-pause
+
+When the `ai_quota` config block is present (or `--check-ai-quota` is passed), `script/support-bot-health.sh` queries `script/usage-gate.py show --role elon --reserve 0 --json` (zero LLM calls) and ignores static `grok`/`cursor` pauses unless `ai_quota.providers` lists them explicitly (#3074):
+
+* Healthy pools (including `blind: true` allowed pools) report `ok`; low headroom (below `ai_quota.low_headroom_pct`, default `10`) reports `P1` (`escalate`); only raw usage reaching the coordinator (`elon`) ceiling with `reserve=0` (never `worker_ceilings` and never `pct + reserve`) triggers `quota_exhausted` (`heal_class: auto_pause_provider`) when a valid parseable future reset timestamp is known, or `P1` (`escalate`, never writing an unbounded pause) otherwise. For multi-account Claude, a runtime pause is only written when all accounts are raw-exhausted, using `earliest_resets_at`. Zero usable measured or blind pools reports `P0` (`escalate`).
+* Under `--auto-heal`, expired entries are pruned and ceiling-exhausted providers with a validated future reset timestamp are written atomically under `fcntl.flock` to `${XDG_STATE_HOME:-~/.local/state}/agent-team/usage-gate-runtime-pauses.json` (overridable via `USAGE_GATE_RUNTIME_PAUSES`). Tracked `script/usage-gate.config.json` and credentials are never modified.
+* `script/usage-gate.py` merges active non-expired runtime pauses with `script/usage-gate.config.json` pauses, skips a Claude runtime pause when another managed account has headroom, and fails closed (returning `blocked`, exit `3`, with `runtime_pause_error: true`) when the runtime pause JSON is corrupt or unreadable.
+* Under `--alert`, 1 deduplicated push fires via `alert.command` when a provider is auto-paused or all pools are exhausted, and 1 recovery notice fires when quota resets.
+* `script/fleet-health-check.sh` emits an `ai_quota` row summarizing provider headroom/blocks, reports pools already handled by an active runtime pause as `ok` (`paused_handled`) rather than keeping `fleet-health-check` at `P1` exit `1` until reset, and marks `auto_pause_provider` faults for `script/fleet-health-heal.sh ai_quota`.
+* `script/pr-review.sh` extends the same-family-different-model fallback (already on `reviewer_strong`) to `reviewer` and `reviewer_light` when no cross-family reviewer has headroom, while still forbidding the builder's exact `agent:model` pair.
 
 Both `script/support-bot-health.sh` and `script/fleet-health-check.sh` reuse `script/lib/health-alert.py` for deduplicated direct push alerting, GitHub issue open/close, recovery notices, file-locked state updates and the persistent `heal_attempts` ledger. `script/fleet-health-check.sh` supports `--tier fast|medium|deep` (default `deep`) and `--alert`:
 

@@ -532,4 +532,250 @@ assert not missing, f"missing faults: {missing}"
 ' "$tmp/stdout" || fail "tail/stale/pattern/soul check failed"
 no_leak patterns-and-soul
 
+# --- AI quota checks, bounded auto-pause, expired pause cleanup, corrupt file fail-closed, and alert dedupe (#3074).
+export SUPPORT_BOT_HEALTH_USAGE_GATE="$tmp/bin/usage-gate"
+export USAGE_GATE_RUNTIME_PAUSES="$tmp/state/usage-gate-runtime-pauses.json"
+cat > "$tmp/bin/usage-gate" <<'EOF'
+#!/usr/bin/env bash
+cat "$FAKE_STATE/usage-gate-show.json"
+EOF
+chmod +x "$tmp/bin/usage-gate"
+future_reset=$((SUPPORT_BOT_HEALTH_NOW + 3600))
+future_iso=$(python3 -c 'import datetime,sys; print(datetime.datetime.fromtimestamp(float(sys.argv[1]), datetime.timezone.utc).isoformat(timespec="seconds"))' "$future_reset")
+past_iso=$(python3 -c 'import datetime,sys; print(datetime.datetime.fromtimestamp(float(sys.argv[1]), datetime.timezone.utc).isoformat(timespec="seconds"))' "$((SUPPORT_BOT_HEALTH_NOW - 60))")
+
+# 1. Standalone --check-ai-quota with no config file: healthy pools ok, static grok pause ignored.
+reset_fake
+rm -f "$tmp/state/state.json" "$USAGE_GATE_RUNTIME_PAUSES"
+cat > "$FAKE_STATE/usage-gate-show.json" <<EOF
+[
+  {"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"accounts":1},
+  {"provider":"grok","verdict":"blocked","paused":true,"reason":"paused until 2099-12-31: owner decision #3055"},
+  {"provider":"antigravity/claude","verdict":"allowed","weekly_used":20.0,"ceiling":90.0,"headroom":70.0},
+  {"provider":"antigravity/gemini-pro","verdict":"allowed","weekly_used":30.0,"ceiling":90.0,"headroom":60.0}
+]
+EOF
+rc=0
+bash "$script" --config "$tmp/no-config.json" --state "$tmp/state/state.json" --check-ai-quota --json > "$tmp/stdout" 2> "$tmp/stderr" || rc=$?
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "standalone --check-ai-quota healthy exits $rc"; }
+grep -Fq '"kind": "ai_quota"' "$tmp/stdout" || fail "missing ai_quota check entry"
+if grep -Fq '"target": "grok"' "$tmp/stdout"; then fail "static grok pause should be ignored by default"; fi
+no_leak ai-quota-healthy
+
+# 2. Low headroom triggers P1 escalate; never writes a runtime pause.
+reset_fake
+rm -f "$tmp/state/state.json" "$USAGE_GATE_RUNTIME_PAUSES"
+cat > "$tmp/config.json" <<EOF
+{"schema":1,"ai_quota":{"enabled":true,"low_headroom_pct":15}}
+EOF
+cat > "$FAKE_STATE/usage-gate-show.json" <<EOF
+[
+  {"provider":"claude","verdict":"allowed","weekly_used":90.0,"ceiling":99.0,"headroom":9.0,"accounts":1},
+  {"provider":"antigravity/gemini-pro","verdict":"allowed","weekly_used":20.0,"ceiling":90.0,"headroom":70.0}
+]
+EOF
+run_check --auto-heal --json
+[ "$rc" = 1 ] || fail "low_headroom should exit 1"
+grep -Fq '"code": "low_headroom"' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "missing low_headroom fault"; }
+[ ! -e "$USAGE_GATE_RUNTIME_PAUSES" ] || fail "low_headroom wrote runtime pause file"
+no_leak ai-quota-low
+
+# 3. Exhausted provider WITH reset timestamp -> auto_pause_provider writes runtime pause once, alerts once, recovers once.
+reset_fake
+rm -f "$tmp/state/state.json" "$USAGE_GATE_RUNTIME_PAUSES"
+cat > "$tmp/bin/usage-gate" <<'EOF'
+#!/usr/bin/env bash
+python3 - "$FAKE_STATE/usage-gate-show.json" "$USAGE_GATE_RUNTIME_PAUSES" <<'PY'
+import json, os, sys
+rows = json.load(open(sys.argv[1]))
+rp_path = sys.argv[2]
+pauses = {}
+if os.path.isfile(rp_path):
+    try:
+        doc = json.load(open(rp_path))
+        for p in doc.get("pauses", []):
+            pauses[p["provider"]] = p
+    except Exception:
+        for r in rows:
+            r["verdict"] = "blocked"
+            r["runtime_pause_error"] = True
+        print(json.dumps(rows))
+        raise SystemExit(0)
+for r in rows:
+    if r["provider"] in pauses:
+        r["verdict"] = "blocked"
+        r["paused"] = True
+        r["runtime_pause"] = True
+        r["source"] = rp_path
+        r["reason"] = f"paused until {pauses[r['provider']]['until']}: {pauses[r['provider']].get('reason','')}"
+print(json.dumps(rows))
+PY
+EOF
+chmod +x "$tmp/bin/usage-gate"
+cat > "$FAKE_STATE/usage-gate-show.json" <<EOF
+[
+  {"provider":"claude","verdict":"blocked","weekly_used":99.0,"ceiling":99.0,"resets_at":$future_reset,"resets_at_iso":"$future_iso"},
+  {"provider":"antigravity/gemini-pro","verdict":"allowed","weekly_used":25.0,"ceiling":90.0,"headroom":65.0}
+]
+EOF
+run_check --auto-heal --alert --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "exhausted provider remains P1 while paused"; }
+[ -f "$USAGE_GATE_RUNTIME_PAUSES" ] || fail "auto-heal did not write runtime pause file"
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert len(d["pauses"]) == 1, d
+assert d["pauses"][0]["provider"] == "claude", d
+assert d["pauses"][0]["until"] == sys.argv[2], d
+' "$USAGE_GATE_RUNTIME_PAUSES" "$future_iso" || fail "runtime pause file content mismatch"
+grep -Fq '"status": "healed"' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "auto_pause_provider not confirmed healed"; }
+grep -Fq '"code": "provider_paused"' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "re-check did not see provider_paused"; }
+[ "$(grep -c '"event": "alert"' "$FAKE_STATE/alerts.jsonl")" = 1 ] || { cat "$FAKE_STATE/alerts.jsonl" >&2; fail "expected 1 push alert on auto-pause"; }
+
+# Run 2: deduped (0 new alerts, no second auto_pause_provider heal).
+run_check --auto-heal --alert --json
+[ "$rc" = 1 ] || fail "paused run 2 exits $rc"
+[ "$(grep -c '"event": "alert"' "$FAKE_STATE/alerts.jsonl")" = 1 ] || fail "paused run 2 repeated alert"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert not [h for h in d["heals"] if h["action"].startswith("auto_pause_provider")], d["heals"]' "$tmp/stdout" || fail "run 2 re-paused already paused provider"
+
+# Expired pause cleanup + recovery push after reset.
+python3 -c 'import json,sys; json.dump({"schema":1,"pauses":[{"provider":"old-pool","until":sys.argv[2],"reason":"old"}]}, open(sys.argv[1],"w"))' "$USAGE_GATE_RUNTIME_PAUSES" "$past_iso"
+cat > "$FAKE_STATE/usage-gate-show.json" <<EOF
+[
+  {"provider":"claude","verdict":"allowed","weekly_used":5.0,"ceiling":99.0,"headroom":94.0,"accounts":1},
+  {"provider":"antigravity/gemini-pro","verdict":"allowed","weekly_used":25.0,"ceiling":90.0,"headroom":65.0}
+]
+EOF
+run_check --auto-heal --alert --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "recovered ai_quota exits $rc"; }
+python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["pauses"] == []' "$USAGE_GATE_RUNTIME_PAUSES" || fail "expired runtime pause not pruned"
+[ "$(grep -c '"event": "recovery"' "$FAKE_STATE/alerts.jsonl")" = 1 ] || { cat "$FAKE_STATE/alerts.jsonl" >&2; fail "expected 1 recovery push"; }
+no_leak ai-quota-auto-pause
+
+# 4. Negative path: exhausted provider with NO known reset timestamp escalates without writing an unbounded pause.
+reset_fake
+rm -f "$tmp/state/state.json" "$USAGE_GATE_RUNTIME_PAUSES"
+cat > "$FAKE_STATE/usage-gate-show.json" <<EOF
+[
+  {"provider":"claude","verdict":"blocked","weekly_used":100.0,"ceiling":99.0},
+  {"provider":"antigravity/gemini-pro","verdict":"allowed","weekly_used":25.0,"ceiling":90.0,"headroom":65.0}
+]
+EOF
+run_check --auto-heal --json
+[ "$rc" = 1 ] || fail "no-reset exhausted exits $rc"
+grep -Fq '"code": "quota_exhausted_no_reset"' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "missing quota_exhausted_no_reset"; }
+grep -Fq '"heal_class": "escalate"' "$tmp/stdout" || fail "no-reset exhausted must escalate"
+[ ! -e "$USAGE_GATE_RUNTIME_PAUSES" ] || fail "no-reset exhausted wrote unbounded pause"
+
+# 5. Zero usable pools reports P0 all_pools_exhausted.
+reset_fake
+rm -f "$tmp/state/state.json" "$USAGE_GATE_RUNTIME_PAUSES"
+cat > "$FAKE_STATE/usage-gate-show.json" <<EOF
+[
+  {"provider":"claude","verdict":"blocked","weekly_used":100.0,"ceiling":99.0},
+  {"provider":"antigravity/claude","verdict":"blocked","weekly_used":100.0,"ceiling":90.0},
+  {"provider":"antigravity/gemini-pro","verdict":"blocked","weekly_used":100.0,"ceiling":90.0}
+]
+EOF
+run_check --alert --json
+[ "$rc" = 1 ] || fail "all pools exhausted exits $rc"
+grep -Fq '"level": "P0"' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "all pools exhausted must be P0"; }
+grep -Fq '"code": "all_pools_exhausted"' "$tmp/stdout" || fail "missing all_pools_exhausted code"
+
+# 6. Corrupt runtime pause JSON reports P1 escalate and is never overwritten by --auto-heal.
+reset_fake
+rm -f "$tmp/state/state.json"
+printf '[{"provider":"claude","verdict":"allowed","weekly_used":10.0,"ceiling":99.0,"headroom":89.0}]\n' > "$FAKE_STATE/usage-gate-show.json"
+printf '{corrupt' > "$USAGE_GATE_RUNTIME_PAUSES"
+run_check --auto-heal --json
+[ "$rc" = 1 ] || fail "corrupt runtime pauses exits $rc"
+grep -Fq '"code": "runtime_pauses_corrupt"' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "missing runtime_pauses_corrupt"; }
+[ "$(cat "$USAGE_GATE_RUNTIME_PAUSES")" = '{corrupt' ] || fail "auto-heal overwrote corrupt runtime pause file"
+no_leak ai-quota-corrupt
+
+# 7. PR #3090 review fixes:
+#    - Verifies support-bot-health.sh passes --role elon --reserve 0 --json to usage-gate.
+#    - Antigravity at 91% (above worker ceiling 90, below elon ceiling 95) does NOT trigger auto_pause_provider.
+#    - Claude at 93% with running workers reserving 6 points (93+6=99) does NOT trigger auto_pause_provider.
+#    - Multi-account Claude with another account having headroom does NOT trigger auto_pause_provider.
+#    - Multi-account Claude with all accounts raw-exhausted pauses only until earliest_resets_at.
+#    - Blind Antigravity pool prevents false P0 when Claude is exhausted.
+#    - Unparseable resets_at_iso is rejected without writing a pause.
+reset_fake
+rm -f "$tmp/state/state.json" "$USAGE_GATE_RUNTIME_PAUSES" "$FAKE_STATE/ug.args"
+cat > "$tmp/bin/usage-gate" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" > "$FAKE_STATE/ug.args"
+cat "$FAKE_STATE/usage-gate-show.json"
+EOF
+chmod +x "$tmp/bin/usage-gate"
+cat > "$FAKE_STATE/usage-gate-show.json" <<EOF
+[
+  {"provider":"antigravity/claude","verdict":"blocked","weekly_used":91.0,"ceiling":90.0,"reserve":0.0,"resets_at":$future_reset,"resets_at_iso":"$future_iso"},
+  {"provider":"claude","verdict":"blocked","weekly_used":93.0,"ceiling":99.0,"reserve":6.0,"resets_at":$future_reset,"resets_at_iso":"$future_iso"},
+  {"provider":"antigravity/gemini-pro","verdict":"allowed","weekly_used":25.0,"ceiling":95.0,"headroom":70.0}
+]
+EOF
+run_check --auto-heal --json
+grep -Fq -- 'show --role elon --reserve 0 --json' "$FAKE_STATE/ug.args" || { cat "$FAKE_STATE/ug.args" >&2; fail "usage-gate not called with --role elon --reserve 0 --json"; }
+if grep -Fq '"action": "auto_pause_provider' "$tmp/stdout"; then cat "$tmp/stdout" >&2; fail "91% antigravity or 93%+6 claude triggered auto_pause_provider"; fi
+[ ! -e "$USAGE_GATE_RUNTIME_PAUSES" ] || fail "91% antigravity or 93%+6 claude wrote runtime pause file"
+
+# Multi-account Claude: one account exhausted (99%), another account has headroom -> must NOT pause.
+rm -f "$tmp/state/state.json" "$USAGE_GATE_RUNTIME_PAUSES"
+later_reset=$((SUPPORT_BOT_HEALTH_NOW + 86400))
+earlier_reset=$((SUPPORT_BOT_HEALTH_NOW + 1800))
+earlier_iso=$(python3 -c 'import datetime,sys; print(datetime.datetime.fromtimestamp(float(sys.argv[1]), datetime.timezone.utc).isoformat(timespec="seconds"))' "$earlier_reset")
+cat > "$FAKE_STATE/usage-gate-show.json" <<EOF
+[
+  {"provider":"claude","verdict":"blocked","weekly_used":99.0,"ceiling":99.0,"accounts":2,"headroom":40.0,"all_accounts_exhausted":false,"resets_at":$later_reset,"earliest_resets_at":$earlier_reset},
+  {"provider":"antigravity/gemini-pro","verdict":"allowed","weekly_used":20.0,"ceiling":95.0,"headroom":75.0}
+]
+EOF
+run_check --auto-heal --json
+if grep -Fq '"action": "auto_pause_provider' "$tmp/stdout"; then cat "$tmp/stdout" >&2; fail "multi-account claude with headroom triggered auto_pause_provider"; fi
+[ ! -e "$USAGE_GATE_RUNTIME_PAUSES" ] || fail "multi-account claude with headroom wrote runtime pause"
+
+# Multi-account Claude: all accounts raw-exhausted -> pauses until earliest_resets_at.
+rm -f "$tmp/state/state.json" "$USAGE_GATE_RUNTIME_PAUSES"
+cat > "$FAKE_STATE/usage-gate-show.json" <<EOF
+[
+  {"provider":"claude","verdict":"blocked","weekly_used":99.0,"ceiling":99.0,"accounts":2,"headroom":0.0,"all_accounts_exhausted":true,"resets_at":$later_reset,"earliest_resets_at":$earlier_reset},
+  {"provider":"antigravity/gemini-pro","verdict":"allowed","weekly_used":20.0,"ceiling":95.0,"headroom":75.0}
+]
+EOF
+run_check --auto-heal --json
+[ -f "$USAGE_GATE_RUNTIME_PAUSES" ] || fail "all-exhausted multi-account claude did not write runtime pause"
+python3 -c '
+import datetime, json, sys
+p = json.load(open(sys.argv[1]))["pauses"][0]
+got = datetime.datetime.fromisoformat(p["until"].replace("Z", "+00:00")).timestamp()
+assert abs(got - float(sys.argv[2])) < 2, (p["until"], sys.argv[2])
+' "$USAGE_GATE_RUNTIME_PAUSES" "$earlier_reset" || fail "multi-account pause did not use earliest_resets_at"
+
+# Blind Antigravity pool prevents false P0 when Claude is exhausted.
+rm -f "$tmp/state/state.json" "$USAGE_GATE_RUNTIME_PAUSES"
+cat > "$FAKE_STATE/usage-gate-show.json" <<EOF
+[
+  {"provider":"claude","verdict":"blocked","weekly_used":99.0,"ceiling":99.0,"resets_at":$future_reset,"resets_at_iso":"$future_iso"},
+  {"provider":"antigravity/gemini-pro","verdict":"allowed","blind":true,"reason":"no fresh reading"}
+]
+EOF
+run_check --json
+if grep -Fq '"level": "P0"' "$tmp/stdout"; then cat "$tmp/stdout" >&2; fail "blind Antigravity pool caused false P0"; fi
+if grep -Fq '"code": "all_pools_exhausted"' "$tmp/stdout"; then cat "$tmp/stdout" >&2; fail "blind Antigravity pool triggered all_pools_exhausted"; fi
+
+# Unparseable resets_at_iso with no valid numeric resets_at escalates without writing a pause.
+rm -f "$tmp/state/state.json" "$USAGE_GATE_RUNTIME_PAUSES"
+cat > "$FAKE_STATE/usage-gate-show.json" <<EOF
+[
+  {"provider":"claude","verdict":"blocked","weekly_used":99.0,"ceiling":99.0,"resets_at_iso":"not-a-timestamp"},
+  {"provider":"antigravity/gemini-pro","verdict":"allowed","weekly_used":20.0,"ceiling":95.0,"headroom":75.0}
+]
+EOF
+run_check --auto-heal --json
+grep -Fq '"code": "quota_exhausted_no_reset"' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "unparseable resets_at_iso did not escalate as no_reset"; }
+[ ! -e "$USAGE_GATE_RUNTIME_PAUSES" ] || fail "unparseable resets_at_iso wrote a runtime pause"
+no_leak ai-quota-review-fixes
+
 echo "PASS: support-bot-health"
