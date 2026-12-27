@@ -145,7 +145,7 @@ git clone https://github.com/mingster/dotfiles.git && cd dotfiles
 
 ### 桌面 Mac（自己的電腦）
 
-Arch Linux 同樣透過 `sh install.sh` 初始化，採用無桌面環境的代理團隊專用設定（請見 [arch/README.md](arch/README.md)，英文）。Debian 也使用 `sh install.sh`：
+Arch Linux 同樣透過 `sh install.sh` 初始化，採用無桌面環境的代理團隊專用設定（請見 [arch/README.md](arch/README.md)，英文）。Debian 與 Ubuntu 也透過 `sh install.sh` 初始化，同樣採用無桌面環境的代理團隊專用設定（請見 [debian/README.md](debian/README.md)，英文）：
 
 ```bash
 sh install.sh
