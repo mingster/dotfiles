@@ -25,10 +25,12 @@ UNAVAILABLE_SECONDS = 6 * 3600
 MAX_LINE = 100
 SIGN_IN_RE = re.compile(
     r'not signed in|select login method|\b(?:please |you must )?sign in (?:to|with|required|again)\b'
-    r'|\bauthentication (?:failed|required|error)\b', re.I)
+    r'|(?<!password )\bauthentication (?:failed|required|error)\b', re.I)
 ANSI_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 # Lines the agent itself prints while it works (prompt marker, tool and thinking lines).
-WORKING_RE = re.compile(r'^(>|[⠁-⣿]|•|esc to interrupt)|\b(running|thinking|working on)\b', re.I)
+# Menu cursors (`> 1. ...`) and standalone braille chars on wrapped sign-in screens do not count.
+WORKING_RE = re.compile(
+    r'^(?:>(?!\s*\d+\.)|[⠁-⣿]\s+\S|•)|\b(?:esc to interrupt|running|thinking|working on)\b', re.I)
 
 
 def screen_lines(raw):
@@ -53,10 +55,10 @@ def screen_lines(raw):
 
 
 def is_sign_in_screen(raw):
-    for line in screen_lines(raw):
-        if len(line) <= MAX_LINE and SIGN_IN_RE.search(line) and not WORKING_RE.search(line):
-            return True
-    return False
+    lines = screen_lines(raw)
+    if any(WORKING_RE.search(line) for line in lines):
+        return False
+    return any(len(line) <= MAX_LINE and SIGN_IN_RE.search(line) for line in lines)
 
 
 def state_path():

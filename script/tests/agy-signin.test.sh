@@ -39,8 +39,39 @@ class Matcher(unittest.TestCase):
         self.assertFalse(agy.is_sign_in_screen(''))
 
     def test_each_phrase_matches_on_its_own(self):
-        for line in ('not signed in', 'Please sign in to continue', 'Authentication failed', 'authentication required'):
+        for line in ('not signed in', 'Please sign in to continue', 'Select login method',
+                     'Authentication failed', 'authentication required', 'authentication error'):
             self.assertTrue(agy.is_sign_in_screen(line), line)
+
+    def test_working_screen_with_auth_phrase_on_another_line_does_not_match(self):
+        screens = (
+            '• Read logs\nAuthentication failed\n  esc to interrupt   ctx: 31%',
+            '⠋ Thinking\nnot signed in',
+            'Running tests\nSelect login method',
+            '  Press esc to interrupt\nAuthentication failed',
+            '> fix the brief mentioning\nAuthentication failed',
+        )
+        for screen in screens:
+            self.assertFalse(agy.is_sign_in_screen(screen), screen)
+
+    def test_password_authentication_failed_does_not_match(self):
+        lines = (
+            'password authentication failed',
+            'Password authentication failed',
+            'FATAL:  password authentication failed for user "postgres"',
+            'psql: error: FATAL: password authentication failed for user "app"',
+            'ssh: password authentication failed',
+        )
+        for line in lines:
+            self.assertIsNone(agy.SIGN_IN_RE.search(line), line)
+            self.assertFalse(agy.is_sign_in_screen(line), line)
+
+    def test_password_auth_error_on_same_line_as_real_signin_still_matches(self):
+        self.assertTrue(agy.is_sign_in_screen('password authentication failed. Not signed in.'))
+
+    def test_password_auth_error_inside_working_screen_does_not_match(self):
+        screen = '• Run command: psql\nFATAL: password authentication failed for user "app"\nesc to interrupt'
+        self.assertFalse(agy.is_sign_in_screen(screen))
 
 class Record(unittest.TestCase):
     def setUp(self):
@@ -284,7 +315,10 @@ class Cli(unittest.TestCase):
 
     def test_match_exit_codes(self):
         self.assertEqual(self.cli('match', stdin=SIGN_IN).returncode, 0)
+        self.assertEqual(self.cli('match', stdin='Authentication failed\n').returncode, 0)
         self.assertEqual(self.cli('match', stdin=WORKING).returncode, 1)
+        self.assertEqual(self.cli('match', stdin='FATAL:  password authentication failed for user "postgres"\n').returncode, 1)
+        self.assertEqual(self.cli('match', stdin='• Read logs\nAuthentication failed\nesc to interrupt\n').returncode, 1)
 
     def test_mark_then_unavailable_round_trip(self):
         self.assertEqual(self.cli('unavailable', 'hostb').returncode, 1)
