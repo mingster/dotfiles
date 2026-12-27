@@ -3,8 +3,10 @@
 # board-sweep (hourly), sync drift (daily), fleet-health-daily (04:00 and 16:00), team-audit-daily (06:30), team-audit-weekly (Monday 07:00) and weekly-update (Monday). wrap-up-daily is enabled on every Orca host;
 # the rest are enabled only on the coordinator in agent-state/coordinator.conf. The old 10 minute wrap-up-scheduled
 # round is no longer installed, and --install removes it from a host that still has it (owner decision 2026-11-23, #1533).
-# On Linux with no Orca app it also manages the dotfiles-weekly-cache-clean and dotfiles-linux-daily-disk-round systemd user
-# timers, and dotfiles-wrap-up (wrap-up.sh --daily) where a headless Orca has put a CLI in ~/.orca/cli/bin (#2836).
+# On macOS it also manages the com.dotfiles.host-telemetry LaunchAgent (gui/$uid, StartInterval=300).
+# On Linux with no Orca app it also manages the dotfiles-weekly-cache-clean, dotfiles-linux-daily-disk-round and
+# dotfiles-host-telemetry systemd user timers, and dotfiles-wrap-up (wrap-up.sh --daily) where a headless Orca has put a
+# CLI in ~/.orca/cli/bin (#2836).
 # Private paths: env vars or ~/.config/fleet-watch/automations.env (no secrets in this repo).
 #
 # Usage: install-fleet-automations.sh --status
@@ -204,10 +206,130 @@ linux_disk_timers() {
   done
   return "$rc"
 }
+# Local host auth and quota telemetry timer (5 min) on Linux systemd hosts (#3080).
+linux_telemetry_timer() {
+  local dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user unit=dotfiles-host-telemetry
+  [ "$(uname -s)" = Linux ] && command -v systemctl >/dev/null 2>&1 || return 0
+  case "$action" in
+    status)
+      if [ ! -f "$dir/$unit.timer" ]; then
+        echo "$unit.timer: missing"
+      elif ! linux_unit_ours "$dir" "$unit"; then
+        echo "$unit.timer: unmanaged"
+      else
+        echo "$unit.timer: installed"
+      fi ;;
+    install)
+      if ! linux_unit_ours "$dir" "$unit"; then
+        echo "install-fleet-automations: refused $unit: unmanaged unit in $dir, left as it is" >&2
+        return 1
+      fi
+      if [ "$dry" = 1 ]; then echo "install-fleet-automations: would install $unit.timer in $dir (every 5min)"; return 0; fi
+      mkdir -p "$dir" "${XDG_STATE_HOME:-$HOME/.local/state}/agent-team" || {
+        echo "install-fleet-automations: failed to create directories for $unit.timer" >&2
+        return 1
+      }
+      bash "$DOTFILES_DIR/script/host-telemetry.sh" --print-systemd-service >"$dir/$unit.service.tmp" || {
+        rm -f "$dir/$unit.service.tmp"
+        echo "install-fleet-automations: failed to render $unit.service" >&2
+        return 1
+      }
+      mv -f "$dir/$unit.service.tmp" "$dir/$unit.service" || {
+        rm -f "$dir/$unit.service.tmp"
+        echo "install-fleet-automations: failed to write $unit.service" >&2
+        return 1
+      }
+      bash "$DOTFILES_DIR/script/host-telemetry.sh" --print-systemd-timer >"$dir/$unit.timer.tmp" || {
+        rm -f "$dir/$unit.timer.tmp"
+        echo "install-fleet-automations: failed to render $unit.timer" >&2
+        return 1
+      }
+      mv -f "$dir/$unit.timer.tmp" "$dir/$unit.timer" || {
+        rm -f "$dir/$unit.timer.tmp"
+        echo "install-fleet-automations: failed to write $unit.timer" >&2
+        return 1
+      }
+      systemctl --user daemon-reload || {
+        echo "install-fleet-automations: failed to reload systemd for $unit.timer" >&2
+        return 1
+      }
+      systemctl --user enable --now "$unit.timer" || {
+        echo "install-fleet-automations: failed to enable $unit.timer" >&2
+        return 1
+      }
+      echo "install-fleet-automations: $unit.timer installed" ;;
+    uninstall)
+      if ! linux_unit_ours "$dir" "$unit"; then
+        echo "install-fleet-automations: refused $unit: unmanaged unit in $dir, left as it is" >&2
+        return 1
+      fi
+      [ -f "$dir/$unit.timer" ] || return 0
+      systemctl --user disable --now "$unit.timer" || true
+      rm -f "$dir/$unit.timer" "$dir/$unit.service" || return 1
+      systemctl --user daemon-reload || return 1
+      echo "install-fleet-automations: $unit.timer removed" ;;
+  esac
+}
+# Local host auth and quota telemetry LaunchAgent (gui/$uid, StartInterval=300) on macOS (#3080).
+mac_telemetry_agent() {
+  local label=com.dotfiles.host-telemetry dir="$HOME/Library/LaunchAgents" plist launchctl_cmd uid real_home can_launchctl=0
+  [ "$(uname -s)" = Darwin ] || return 0
+  plist="$dir/$label.plist"
+  launchctl_cmd=${FLEET_TELEMETRY_LAUNCHCTL:-launchctl}
+  uid=$(id -u)
+  real_home=$(python3 -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)' 2>/dev/null || true)
+  if command -v "$launchctl_cmd" >/dev/null 2>&1; then
+    if [ -n "${FLEET_TELEMETRY_LAUNCHCTL:-}" ] || { [ -n "$real_home" ] && [ "$HOME" = "$real_home" ]; }; then
+      can_launchctl=1
+    fi
+  fi
+  case "$action" in
+    status)
+      if [ -f "$plist" ]; then echo "$label.plist: installed"; else echo "$label.plist: missing"; fi ;;
+    install)
+      if [ "$dry" = 1 ]; then
+        echo "install-fleet-automations: would install $label.plist in $dir (gui/$uid, StartInterval=300)"
+        return 0
+      fi
+      mkdir -p "$dir" "${XDG_STATE_HOME:-$HOME/.local/state}/agent-team" || {
+        echo "install-fleet-automations: failed to create directories for $label.plist" >&2
+        return 1
+      }
+      DOTFILES_DIR="$DOTFILES_DIR" bash "$DOTFILES_DIR/script/host-telemetry.sh" --print-launchagent >"$plist.tmp" || {
+        rm -f "$plist.tmp"
+        echo "install-fleet-automations: failed to render $label.plist" >&2
+        return 1
+      }
+      mv -f "$plist.tmp" "$plist" || {
+        rm -f "$plist.tmp"
+        echo "install-fleet-automations: failed to write $label.plist" >&2
+        return 1
+      }
+      if [ "$can_launchctl" = 1 ]; then
+        "$launchctl_cmd" bootout "gui/$uid/$label" >/dev/null 2>&1 || true
+        "$launchctl_cmd" bootstrap "gui/$uid" "$plist" || {
+          echo "install-fleet-automations: failed to bootstrap $label.plist" >&2
+          return 1
+        }
+        echo "install-fleet-automations: $label.plist installed"
+      else
+        echo "install-fleet-automations: $label.plist written (launchctl skipped for non-login HOME)"
+      fi ;;
+    uninstall)
+      [ -f "$plist" ] || return 0
+      if [ "$can_launchctl" = 1 ]; then
+        "$launchctl_cmd" bootout "gui/$uid/$label" >/dev/null 2>&1 || true
+      fi
+      rm -f "$plist" || return 1
+      echo "install-fleet-automations: $label.plist removed" ;;
+  esac
+}
 if ! orca_cli=$(resolve_orca_cli); then
   echo "install-fleet-automations: skip: Orca app not installed on $(uname -n)"
   linux_prune_timer
   linux_disk_timers || exit 1
+  linux_telemetry_timer || exit 1
+  mac_telemetry_agent || exit 1
   exit 0
 fi
 state_dir=${AGENT_STATE_DIR:-$HOME/agent-state}
@@ -575,6 +697,8 @@ PY
 case "$action" in
   status)
     print_status
+    linux_telemetry_timer || true
+    mac_telemetry_agent || true
     ;;
   install)
     coord_want=$(coordinator_name) || exit 1
@@ -606,11 +730,15 @@ case "$action" in
     # Renamed from staging-daily-1900 (#834); drop the old entry when a host still has it.
     automation_by_name staging-daily-1900 >/dev/null 2>&1 && remove_by_name staging-daily-1900
     ensure_automation daily-program-1900 '0 19 * * *' "$(staging_daily_precheck)" "$STAGING_DAILY_PRECHECK_TIMEOUT" "$enabled" "$FLEET_STAGING_DAILY_TIMEZONE"
+    linux_telemetry_timer || exit 1
+    mac_telemetry_agent || exit 1
     ;;
   uninstall)
     for name in $FLEET_AUTOMATION_NAMES; do
       remove_by_name "$name"
     done
     if automation_by_name wrap-up-scheduled >/dev/null 2>&1; then remove_by_name wrap-up-scheduled; fi
+    linux_telemetry_timer || true
+    mac_telemetry_agent || true
     ;;
 esac
