@@ -1,0 +1,1 @@
+Speed up `script/tests/wrap-up-readonly-cleanup.test.sh` by stubbing `run-list` and `worker-list` in its daily time-share fake `orca`, combining the four kept-worktree cases per prune mode into one fixture, and running the four sleep-bound timeout cases concurrently in isolated homes (#3142).
