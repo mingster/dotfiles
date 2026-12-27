@@ -123,6 +123,7 @@ import importlib.util
 import json
 import math
 import os
+import plistlib
 import re
 import socket
 import sys
@@ -309,6 +310,27 @@ def make_result(kind, target, level, code, detail, heal_class="none", meta=None)
     return item
 
 
+def plist_is_periodic(plist_path):
+    """Return True when plist exists and defines StartInterval (>0) or non-empty StartCalendarInterval."""
+    if not plist_path or not os.path.isfile(plist_path):
+        return False
+    try:
+        with open(plist_path, "rb") as f:
+            data = f.read()
+        if not data.startswith(b"bplist"):
+            data = re.sub(rb"<!--.*?-->", b"", data, flags=re.S)
+        doc = plistlib.loads(data)
+    except Exception:
+        return False
+    if not isinstance(doc, dict):
+        return False
+    si = doc.get("StartInterval")
+    sci = doc.get("StartCalendarInterval")
+    has_interval = isinstance(si, (int, float)) and not isinstance(si, bool) and si > 0
+    has_calendar = (isinstance(sci, dict) and bool(sci)) or (isinstance(sci, list) and bool(sci))
+    return has_interval or has_calendar
+
+
 def check_launchagents(cfg, uid, os_name):
     items = cfg.get("launchagents") or []
     if not items:
@@ -326,9 +348,12 @@ def check_launchagents(cfg, uid, os_name):
         label = entry["label"]
         domain = entry.get("domain") or f"gui/{uid}"
         plist = expand(entry.get("plist") or f"~/Library/LaunchAgents/{label}.plist")
-        require_running = entry.get("require_running", True)
-        if not isinstance(require_running, bool):
-            die(f"require_running for {label} must be a boolean")
+        if "require_running" in entry:
+            require_running = entry["require_running"]
+            if not isinstance(require_running, bool):
+                die(f"require_running for {label} must be a boolean")
+        else:
+            require_running = not plist_is_periodic(plist)
 
         print_out, print_rc = run_cmd([LAUNCHCTL, "print", f"{domain}/{label}"])
         effective_domain = domain
@@ -420,9 +445,40 @@ def check_launchagents(cfg, uid, os_name):
     return results, states
 
 
-def read_tail(path, count):
-    with open(path, encoding="utf-8", errors="replace") as f:
-        return list(deque(f, maxlen=count))
+def read_tail(path, count, start_offset=0):
+    if start_offset <= 0:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return list(deque(f, maxlen=count))
+    with open(path, "rb") as f:
+        f.seek(start_offset)
+        return list(deque((line.decode("utf-8", errors="replace") for line in f), maxlen=count))
+
+
+def effective_log_offset(name, path, st, log_offsets):
+    """Return (start_offset, skip_scan, rotated_or_reset) from saved per-log state."""
+    if not isinstance(log_offsets, dict):
+        return 0, False, False
+    saved = log_offsets.get(name)
+    if not isinstance(saved, dict):
+        return 0, False, False
+    saved_path = saved.get("path")
+    if isinstance(saved_path, str) and saved_path and os.path.realpath(saved_path) != os.path.realpath(path):
+        return 0, False, True
+    raw_off = saved.get("offset")
+    if isinstance(raw_off, int) and not isinstance(raw_off, bool) and raw_off >= 0:
+        saved_inode = saved.get("inode")
+        inode_changed = (
+            isinstance(saved_inode, int) and not isinstance(saved_inode, bool) and st.st_ino != saved_inode
+        )
+        if st.st_size < raw_off or inode_changed:
+            return 0, False, True
+        return raw_off, False, False
+    rec_epoch = parse_epoch(saved.get("recovered_at_epoch"))
+    if rec_epoch is None:
+        rec_epoch = parse_epoch(saved.get("recovered_at"))
+    if rec_epoch is not None and st.st_mtime <= rec_epoch:
+        return 0, True, False
+    return 0, False, False
 
 
 def find_terminal_spec(cfg, term_name):
@@ -432,9 +488,10 @@ def find_terminal_spec(cfg, term_name):
     return None
 
 
-def check_logs(cfg, uid, current_epoch):
+def check_logs(cfg, uid, current_epoch, log_offsets=None):
     items = cfg.get("logs") or []
     results = []
+    log_meta = {}
     for entry in items:
         if not isinstance(entry, dict) or not entry.get("path"):
             die("each logs entry must have a non-empty path")
@@ -457,9 +514,11 @@ def check_logs(cfg, uid, current_epoch):
             continue
 
         had_fault = False
+        had_fatal_fault = False
         try:
             st = os.stat(path)
-            lines = read_tail(path, tail_lines)
+            start_offset, skip_scan, rotated_or_reset = effective_log_offset(name, path, st, log_offsets)
+            lines = [] if skip_scan else read_tail(path, tail_lines, start_offset=start_offset)
         except OSError:
             results.append(make_result("log", name, "P1", "log_unreadable", f"{name}: log file unreadable", "escalate"))
             continue
@@ -486,6 +545,7 @@ def check_logs(cfg, uid, current_epoch):
             if hits == 0:
                 continue
             had_fault = True
+            had_fatal_fault = True
             if pat_low == "no_sender_terminal":
                 term_name = entry.get("sender_terminal") or ""
                 term_spec = find_terminal_spec(cfg, term_name) if term_name else None
@@ -529,9 +589,16 @@ def check_logs(cfg, uid, current_epoch):
                     )
                 )
 
+        log_meta[name] = {
+            "path": path,
+            "size": st.st_size,
+            "inode": st.st_ino,
+            "has_fatal_fault": had_fatal_fault,
+            "rotated_or_reset": rotated_or_reset,
+        }
         if not had_fault:
             results.append(make_result("log", name, "ok", "ok", f"{name}: fresh and no fatal pattern in last {tail_lines} lines"))
-    return results
+    return results, log_meta
 
 
 def check_terminals(cfg, uid):
@@ -1057,14 +1124,15 @@ def check_ai_quota(cfg, current_epoch):
     return results
 
 
-def run_checks(cfg):
+def run_checks(cfg, log_offsets=None):
     os_name = get_os()
     uid = get_uid()
     ts = now_epoch()
     checks = []
     la_results, la_states = check_launchagents(cfg, uid, os_name)
     checks.extend(la_results)
-    checks.extend(check_logs(cfg, uid, ts))
+    log_results, log_meta = check_logs(cfg, uid, ts, log_offsets=log_offsets)
+    checks.extend(log_results)
     term_results, term_rows = check_terminals(cfg, uid)
     checks.extend(term_results)
     if term_rows is None and any(isinstance(e, dict) and e.get("sender_terminal") for e in (cfg.get("logs") or [])):
@@ -1072,7 +1140,7 @@ def run_checks(cfg):
     checks.extend(check_keychain(cfg, os_name))
     checks.extend(check_soul_files(cfg))
     checks.extend(check_ai_quota(cfg, ts))
-    return checks, term_rows, la_states
+    return checks, term_rows, la_states, log_meta
 
 
 def apply_heal_policy(faults, heal_attempts, term_rows, la_states):
@@ -1303,10 +1371,91 @@ def process_alerts(cfg, faults, state):
     )
 
 
+def record_post_heal_log_offsets(heals, pre_faults, log_meta, log_offsets):
+    """Advance per-log byte offset and recovered_at when every fatal fault on a log healed."""
+    healed_log_codes = {
+        (h["target"], h["code"])
+        for h in heals
+        if h.get("kind") == "log" and h.get("status") == "healed"
+    }
+    if not healed_log_codes:
+        return False
+    healed_targets = {target for target, _ in healed_log_codes}
+    blocked_targets = {
+        f["target"]
+        for f in pre_faults
+        if f.get("kind") == "log"
+        and f.get("code") != "log_stale"
+        and f.get("target") in healed_targets
+        and (f["target"], f["code"]) not in healed_log_codes
+    }
+    changed = False
+    ts = now_epoch()
+    iso = now_iso()
+    for name in healed_targets - blocked_targets:
+        meta = log_meta.get(name)
+        if not meta:
+            continue
+        log_offsets[name] = {
+            "path": meta["path"],
+            "offset": meta["size"],
+            "size": meta["size"],
+            "inode": meta["inode"],
+            "recovered_at": iso,
+            "recovered_at_epoch": ts,
+        }
+        changed = True
+    return changed
+
+
+def sync_log_offsets(log_meta, log_offsets):
+    """Persist rotation/truncation resets and advance tracked clean log offsets."""
+    changed = False
+    for name, meta in log_meta.items():
+        if name not in log_offsets:
+            continue
+        prev = log_offsets.get(name)
+        if not isinstance(prev, dict):
+            prev = {}
+        if meta["has_fatal_fault"]:
+            if meta["rotated_or_reset"]:
+                log_offsets[name] = {
+                    "path": meta["path"],
+                    "offset": 0,
+                    "size": 0,
+                    "inode": meta["inode"],
+                }
+                changed = True
+            continue
+        if (
+            meta["rotated_or_reset"]
+            or prev.get("offset") != meta["size"]
+            or prev.get("inode") != meta["inode"]
+            or prev.get("path") != meta["path"]
+        ):
+            entry = {
+                "path": meta["path"],
+                "offset": meta["size"],
+                "size": meta["size"],
+                "inode": meta["inode"],
+            }
+            if prev.get("recovered_at"):
+                entry["recovered_at"] = prev["recovered_at"]
+            if prev.get("recovered_at_epoch") is not None:
+                entry["recovered_at_epoch"] = prev["recovered_at_epoch"]
+            log_offsets[name] = entry
+            changed = True
+    return changed
+
+
 def main():
     cfg = load_config()
     state = load_state()
     heal_attempts = state.setdefault("heal_attempts", {})
+    log_offsets = state.setdefault("log_offsets", {})
+    if not isinstance(log_offsets, dict):
+        log_offsets = {}
+        state["log_offsets"] = log_offsets
 
     if AUTO_HEAL and ai_quota_enabled(cfg):
         try:
@@ -1314,7 +1463,7 @@ def main():
         except OSError as exc:
             print(f"support-bot-health: cannot prune runtime pauses: {exc.strerror}", file=sys.stderr)
 
-    checks, term_rows, la_states = run_checks(cfg)
+    checks, term_rows, la_states, log_meta = run_checks(cfg, log_offsets=log_offsets)
     faults = [c for c in checks if c["level"] in ("P0", "P1")]
     apply_heal_policy(faults, heal_attempts, term_rows, la_states)
 
@@ -1325,15 +1474,21 @@ def main():
 
     heals = []
     if AUTO_HEAL and faults:
+        pre_faults = list(faults)
         heals, attempted = attempt_auto_heal(faults, term_rows, la_states, heal_attempts)
         if attempted:
             state_dirty = True
+        if record_post_heal_log_offsets(heals, pre_faults, log_meta, log_offsets):
+            state_dirty = True
         did_mutate = any(h["action"] != "escalate" for h in heals)
         if did_mutate:
-            checks, re_term_rows, re_la_states = run_checks(cfg)
+            checks, re_term_rows, re_la_states, log_meta = run_checks(cfg, log_offsets=log_offsets)
             faults = [c for c in checks if c["level"] in ("P0", "P1")]
             apply_heal_policy(faults, heal_attempts, re_term_rows, re_la_states)
             confirm_heals(heals, faults)
+
+    if (AUTO_HEAL or DO_ALERT) and sync_log_offsets(log_meta, log_offsets):
+        state_dirty = True
 
     alerts_sent = 0
     recoveries_sent = 0

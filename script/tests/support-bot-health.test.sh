@@ -307,19 +307,70 @@ cat > "$tmp/config.json" <<EOF
 }
 EOF
 run_check --auto-heal --json
-[ "$rc" = 1 ] || fail "(b) old log line should stay reported until relay writes fresh line"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "(b) post-recovery log should not stay latched in P1 (exits $rc)"; }
 [ "$(grep -c '^terminal create ' "$FAKE_STATE/orca.log")" = 1 ] || { cat "$FAKE_STATE/orca.log" >&2; fail "(b) terminal create not called exactly once"; }
 grep -Fq -- '--keep-open' "$FAKE_STATE/orca.log" || fail "(b) missing --keep-open on terminal create"
 [ "$(grep -c '^kickstart ' "$FAKE_STATE/launchctl.log")" = 1 ] || { cat "$FAKE_STATE/launchctl.log" >&2; fail "(b) kickstart not called exactly once"; }
-# Second run sees terminal already live AND fingerprint in heal_attempts; must not create a duplicate tab OR kickstart again.
+grep -Fq '"status": "healed"' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "(b) expected healed status after offset latch"; }
+python3 -c '
+import json, os, sys
+st = json.load(open(sys.argv[1]))
+off = st["log_offsets"]["relay"]
+assert off["offset"] == os.path.getsize(sys.argv[2]), off
+assert off.get("recovered_at"), off
+assert isinstance(off.get("recovered_at_epoch"), (int, float)), off
+' "$tmp/state/state.json" "$FAKE_STATE/logs/relay.log" || fail "(b) log_offsets not recorded after recovery"
+# Second run with no new writes stays healthy without duplicate tab or kickstart.
 run_check --auto-heal --json
-[ "$rc" = 1 ] || fail "(b) run 2 should still exit 1"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "(b) run 2 should stay healthy (got $rc)"; }
 [ "$(grep -c '^terminal create ' "$FAKE_STATE/orca.log")" = 1 ] || { cat "$FAKE_STATE/orca.log" >&2; fail "(b) duplicate terminal created on run 2"; }
 [ "$(grep -c '^kickstart ' "$FAKE_STATE/launchctl.log")" = 1 ] || { cat "$FAKE_STATE/launchctl.log" >&2; fail "(b) relay kickstarted again on run 2"; }
-grep -Fq '"heal_class": "escalate"' "$tmp/stdout" || fail "(b) run 2 should report escalate after single attempt"
+# Brand-new fatal line appended after recovery MUST fire P1 immediately.
+printf 'returned error: 401\n' >> "$FAKE_STATE/logs/relay.log"
+touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --json
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "(b-new) new fatal line after recovery did not trigger P1"; }
+grep -Fq '"code": "returned error: 401"' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "(b-new) missing new 401 fault"; }
+# Log truncation/rotation (smaller than saved offset) resets offset to 0 cleanly.
+printf 'fatal: pass failed\n' > "$FAKE_STATE/logs/relay.log"
+touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --alert --json
+[ "$rc" = 1 ] || fail "(b-rot-bad) rotated file with fatal line did not trigger P1"
+grep -Fq '"code": "pass failed"' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "(b-rot-bad) missing pass failed after truncation"; }
+python3 -c 'import json,sys; off=json.load(open(sys.argv[1]))["log_offsets"]["relay"]; assert off["offset"]==0, off' "$tmp/state/state.json" || fail "(b-rot-bad) offset not reset to 0"
+# Truncate to a smaller clean file: resets offset cleanly and recovers to ok.
+printf 'ok\n' > "$FAKE_STATE/logs/relay.log"
+touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --alert --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "(b-rot-ok) clean truncated file exits $rc"; }
+python3 -c 'import json,os,sys; off=json.load(open(sys.argv[1]))["log_offsets"]["relay"]; assert off["offset"]==os.path.getsize(sys.argv[2]), off' "$tmp/state/state.json" "$FAKE_STATE/logs/relay.log" || fail "(b-rot-ok) offset not synced after clean truncation"
+# Inode replacement (larger new file with new inode) resets offset to 0 and flags fatal line.
+printf 'line 1 ok\nline 2 ok\nline 3 ok\nline 4 ok\nline 5 ok\nreturned error: 401\n' > "$FAKE_STATE/logs/relay.log.new"
+mv "$FAKE_STATE/logs/relay.log.new" "$FAKE_STATE/logs/relay.log"
+touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --json
+[ "$rc" = 1 ] || fail "(b-inode) replaced log inode did not detect fatal line"
+grep -Fq '"code": "returned error: 401"' "$tmp/stdout" || fail "(b-inode) missing 401 after inode change"
+# Concurrent unhealed 401 alongside healed no_sender_terminal must NOT advance offset past 401.
+rm -f "$tmp/state/state.json"
+echo '{"ok":true,"result":{"terminals":[],"truncated":false}}' > "$FAKE_STATE/orca.terminals.json"
+printf 'fatal: no_sender_terminal\nreturned error: 401\n' > "$FAKE_STATE/logs/relay.log"
+touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --auto-heal --json
+[ "$rc" = 1 ] || fail "(b-mixed) concurrent 401 should keep exit 1"
+grep -Fq '"code": "returned error: 401"' "$tmp/stdout" || fail "(b-mixed) concurrent 401 disappeared"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert "relay" not in d.get("log_offsets", {}), d' "$tmp/state/state.json" || fail "(b-mixed) offset advanced past unhealed 401"
+# recovered_at without byte offset skips scan when mtime <= recovered_at_epoch.
+printf 'returned error: 401\n' > "$FAKE_STATE/logs/relay.log"
+touch_epoch "$FAKE_STATE/logs/relay.log" "$((SUPPORT_BOT_HEALTH_NOW - 120))"
+python3 -c 'import json,sys; json.dump({"schema":1,"active":{},"heal_attempts":{},"log_offsets":{"relay":{"path":sys.argv[2],"recovered_at_epoch":float(sys.argv[3])}}}, open(sys.argv[1],"w"))' "$tmp/state/state.json" "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
+run_check --json
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "(b-rec-ts) old line before recovered_at_epoch stayed flagged"; }
+# Verify run_check does not leak secrets across new latch tests.
 no_leak no-sender-terminal
 
 # Clearing the stale log line prunes heal_attempts so a future incident can heal again.
+python3 -c 'import json,sys; json.dump({"schema":1,"active":{},"heal_attempts":{"deadbeefdeadbeef":{"kind":"log","target":"relay","code":"no_sender_terminal","status":"failed","attempted_at":"2026-12-27T00:00:00+08:00"}},"log_offsets":{}}, open(sys.argv[1],"w"))' "$tmp/state/state.json"
 printf 'healthy relay ok\n' > "$FAKE_STATE/logs/relay.log"
 touch_epoch "$FAKE_STATE/logs/relay.log" "$SUPPORT_BOT_HEALTH_NOW"
 run_check --auto-heal --json
@@ -777,5 +828,88 @@ run_check --auto-heal --json
 grep -Fq '"code": "quota_exhausted_no_reset"' "$tmp/stdout" || { cat "$tmp/stdout" >&2; fail "unparseable resets_at_iso did not escalate as no_reset"; }
 [ ! -e "$USAGE_GATE_RUNTIME_PAUSES" ] || fail "unparseable resets_at_iso wrote a runtime pause"
 no_leak ai-quota-review-fixes
+
+# --- Periodic plist auto-detection (StartInterval / StartCalendarInterval) (#3084).
+reset_fake
+rm -f "$tmp/state/state.json"
+cat > "$FAKE_STATE/plists/com.example.interval.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <!-- comment with --dashes -->
+  <key>Label</key><string>com.example.interval</string>
+  <key>StartInterval</key><integer>300</integer>
+</dict></plist>
+EOF
+cat > "$FAKE_STATE/plists/com.example.calendar.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.example.calendar</string>
+  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>0</integer></dict>
+</dict></plist>
+EOF
+cat > "$FAKE_STATE/plists/com.example.calendar_list.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.example.calendar_list</string>
+  <key>StartCalendarInterval</key><array><dict><key>Hour</key><integer>8</integer></dict></array>
+</dict></plist>
+EOF
+cat > "$FAKE_STATE/plists/com.example.daemon.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.example.daemon</string>
+  <key>KeepAlive</key><true/>
+</dict></plist>
+EOF
+for lbl in com.example.interval com.example.calendar com.example.calendar_list com.example.daemon; do
+  printf '%s 0 %s\n' '-' "$lbl" >> "$FAKE_STATE/launchctl.list"
+  printf 'state = not running\nruns = 1\nlast exit code = 0\n' > "$FAKE_STATE/launchctl.print.$lbl"
+done
+# All three periodic jobs pass when stopped with exit 0; daemon (no interval) still defaults to require_running=true.
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "launchagents": [
+    {"label": "com.example.interval", "plist": "$FAKE_STATE/plists/com.example.interval.plist"},
+    {"label": "com.example.calendar", "plist": "$FAKE_STATE/plists/com.example.calendar.plist"},
+    {"label": "com.example.calendar_list", "plist": "$FAKE_STATE/plists/com.example.calendar_list.plist"},
+    {"label": "com.example.daemon", "plist": "$FAKE_STATE/plists/com.example.daemon.plist"}
+  ]
+}
+EOF
+run_check --json
+[ "$rc" = 1 ] || fail "periodic plist default check exits $rc"
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+by = {c["target"]: (c["level"], c["code"]) for c in d["checks"]}
+assert by["com.example.interval"] == ("ok", "ok"), by
+assert by["com.example.calendar"] == ("ok", "ok"), by
+assert by["com.example.calendar_list"] == ("ok", "ok"), by
+assert by["com.example.daemon"] == ("P1", "not_running"), by
+' "$tmp/stdout" || fail "periodic plist auto-detection mismatch"
+# Non-zero exit on periodic job still triggers P1 exit_nonzero.
+printf 'state = not running\nruns = 1\nlast exit code = 2\n' > "$FAKE_STATE/launchctl.print.com.example.interval"
+# Explicit require_running=true overrides auto-detection for a periodic plist.
+cat > "$tmp/config.json" <<EOF
+{
+  "schema": 1,
+  "launchagents": [
+    {"label": "com.example.interval", "plist": "$FAKE_STATE/plists/com.example.interval.plist"},
+    {"label": "com.example.calendar", "plist": "$FAKE_STATE/plists/com.example.calendar.plist", "require_running": true}
+  ]
+}
+EOF
+run_check --json
+[ "$rc" = 1 ] || fail "periodic plist nonzero/override exits $rc"
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+by = {c["target"]: (c["level"], c["code"]) for c in d["checks"]}
+assert by["com.example.interval"] == ("P1", "exit_nonzero"), by
+assert by["com.example.calendar"] == ("P1", "not_running"), by
+' "$tmp/stdout" || fail "periodic plist nonzero/override mismatch"
+no_leak periodic-plists
 
 echo "PASS: support-bot-health"

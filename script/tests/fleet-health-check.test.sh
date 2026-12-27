@@ -819,11 +819,78 @@ import json, re, sys
 r = json.load(open(sys.argv[1]))
 assert r["tier"] == "medium"
 checks = {c["name"]: c["level"] for c in r["hosts"][0]["checks"]}
-assert set(checks) >= {"ssh", "runners", "toolchain", "db", "worktrees"}, checks
+assert set(checks) >= {"ssh", "runners", "toolchain", "db", "worktrees", "repo_hygiene"}, checks
 for name, level in checks.items():
     assert re.fullmatch(r"[a-z0-9_]+", name)
     assert level in ("ok", "skip", "P0", "P1", "P2")
 PY
+
+# Medium-tier repo/lock hygiene check (#3084): dirty/detached/behind main and stale locks (>30m) report P2, read-only.
+init_git_repo() { # <dir>
+  local dir=$1
+  mkdir -p "$dir"
+  git -C "$dir" init -q -b main
+  git -C "$dir" config user.email "test@example.test"
+  git -C "$dir" config user.name "Test"
+  echo "base" > "$dir/file.txt"
+  git -C "$dir" add file.txt
+  git -C "$dir" commit -qm "base"
+  local sha
+  sha=$(git -C "$dir" rev-parse HEAD)
+  git -C "$dir" update-ref refs/remotes/origin/main "$sha"
+}
+real_git=$(command -v git)
+for rh in rh_ok rh_dirty rh_det rh_behind rh_idxlk rh_statelk; do
+  healthy "$rh"
+  ln -sf "$real_git" "$f/$rh/bin/git"
+  rm -rf "${f:?}/$rh/repo"
+  init_git_repo "$f/$rh/repo"
+  mkdir -p "$f/$rh/.local/state/agent-team"
+done
+# rh_ok has fresh index.lock (5m old) and fresh state lock (5m old) -> ok.
+: > "$f/rh_ok/repo/.git/index.lock"
+: > "$f/rh_ok/.local/state/agent-team/fresh.lock"
+python3 -c 'import os,sys; t=float(sys.argv[1])-300; os.utime(sys.argv[2],(t,t)); os.utime(sys.argv[3],(t,t))' \
+  "$now_ep" "$f/rh_ok/repo/.git/index.lock" "$f/rh_ok/.local/state/agent-team/fresh.lock"
+# rh_dirty has an uncommitted file (must remain untouched after check).
+echo "wip" > "$f/rh_dirty/repo/dirty.txt"
+# rh_det is on a detached HEAD.
+git -C "$f/rh_det/repo" checkout -q --detach HEAD
+# rh_behind has origin/main 1 commit ahead of HEAD.
+echo "ahead" > "$f/rh_behind/repo/ahead.txt"
+git -C "$f/rh_behind/repo" add ahead.txt
+git -C "$f/rh_behind/repo" commit -qm "ahead"
+ahead_sha=$(git -C "$f/rh_behind/repo" rev-parse HEAD)
+git -C "$f/rh_behind/repo" update-ref refs/remotes/origin/main "$ahead_sha"
+git -C "$f/rh_behind/repo" reset -q --hard HEAD~1
+# rh_idxlk has stale .git/index.lock (45m old).
+: > "$f/rh_idxlk/repo/.git/index.lock"
+python3 -c 'import os,sys; t=float(sys.argv[1])-2700; os.utime(sys.argv[2],(t,t))' "$now_ep" "$f/rh_idxlk/repo/.git/index.lock"
+# rh_statelk has stale state *.lock (45m old).
+: > "$f/rh_statelk/.local/state/agent-team/fleet-health-state.json.lock"
+python3 -c 'import os,sys; t=float(sys.argv[1])-2700; os.utime(sys.argv[2],(t,t))' "$now_ep" "$f/rh_statelk/.local/state/agent-team/fleet-health-state.json.lock"
+
+FLEET_HEALTH_HOSTS="rh_ok rh_dirty rh_det rh_behind rh_idxlk rh_statelk" FLEET_HEALTH_NOW="$now_ep" \
+  run --tier medium --state "$tmp/rh-state.json"
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "repo_hygiene P2 notes should exit 0 (got $rc)"; }
+[ -f "$f/rh_dirty/repo/dirty.txt" ] || fail "repo_hygiene mutated dirty checkout"
+python3 - "$tmp/out/fleet-health-medium.json" <<'PY' || fail "repo_hygiene medium tier checks mismatch"
+import json, sys
+r = json.load(open(sys.argv[1]))
+by = {h["host"]: {c["name"]: c for c in h["checks"]} for h in r["hosts"]}
+assert by["rh_ok"]["repo_hygiene"]["level"] == "ok", by["rh_ok"]["repo_hygiene"]
+assert by["rh_dirty"]["repo_hygiene"]["level"] == "P2", by["rh_dirty"]["repo_hygiene"]
+assert "dirty" in by["rh_dirty"]["repo_hygiene"]["detail"], by["rh_dirty"]["repo_hygiene"]
+assert by["rh_det"]["repo_hygiene"]["level"] == "P2", by["rh_det"]["repo_hygiene"]
+assert "detached HEAD" in by["rh_det"]["repo_hygiene"]["detail"], by["rh_det"]["repo_hygiene"]
+assert by["rh_behind"]["repo_hygiene"]["level"] == "P2", by["rh_behind"]["repo_hygiene"]
+assert "behind origin/main by 1" in by["rh_behind"]["repo_hygiene"]["detail"], by["rh_behind"]["repo_hygiene"]
+assert by["rh_idxlk"]["repo_hygiene"]["level"] == "P2", by["rh_idxlk"]["repo_hygiene"]
+assert "index.lock" in by["rh_idxlk"]["repo_hygiene"]["detail"], by["rh_idxlk"]["repo_hygiene"]
+assert by["rh_statelk"]["repo_hygiene"]["level"] == "P2", by["rh_statelk"]["repo_hygiene"]
+assert "stale lock" in by["rh_statelk"]["repo_hygiene"]["detail"], by["rh_statelk"]["repo_hygiene"]
+PY
+if grep -Eq ' --? |–|—' "$tmp/out/fleet-health-medium.md"; then fail "dash used as punctuation in medium report"; fi
 
 # --- agy_auth and claude_auth positive and negative paths (#3077).
 export FLEET_HEALTH_USAGE_GATE="$tmp/usage-gate"
@@ -971,14 +1038,29 @@ healthy cexp
 printf '{"loggedIn":true,"authMethod":"claude.ai","loginExpiresAt":"%s","email":"%s"}\n' "$soon_iso" "$email" > "$f/cexp/claude.out"
 healthy cpaused
 printf '{"provider":"claude","verdict":"blocked","reason":"paused until 2099-12-31 for %s: owner pause"}\n' "$email" > "$f/cpaused/usage-gate.json"
-FLEET_HEALTH_HOSTS="clow cexp cpaused" run
+healthy cunread
+printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"accounts":2,"unread":["acct-987654321","%s"]}\n' "$email" > "$f/cunread/usage-gate.json"
+healthy cstale_unread
+mkdir -p "$f/cstale_unread/.local/state/agent-team"
+printf '{"schema":1,"generated_at":"%s","agy":{"signed_in":true},"claude":{"logged_in":true},"orca":{"alive":true}}\n' "$stale_iso" > "$f/cstale_unread/.local/state/agent-team/host-telemetry.json"
+printf '{"provider":"claude","verdict":"allowed","weekly_used":40.0,"ceiling":99.0,"headroom":59.0,"accounts":2,"unread":["sec2abcd999"]}\n' > "$f/cstale_unread/usage-gate.json"
+FLEET_HEALTH_HOSTS="clow cexp cpaused cunread cstale_unread" run
 [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "claude_auth warn-only fleet exits $rc"; }
 alerts | grep -Fxq "P2 clow claude_auth" || { alerts >&2; fail "low headroom not P2"; }
 alerts | grep -Fxq "P2 cexp claude_auth" || { alerts >&2; fail "expiring login not P2"; }
 alerts | grep -Fxq "P2 cpaused claude_auth" || { alerts >&2; fail "paused claude not P2"; }
+alerts | grep -Fxq "P2 cunread claude_auth" || { alerts >&2; fail "unread secondary claude account not P2"; }
+alerts | grep -Fxq "P2 cstale_unread claude_auth" || { alerts >&2; fail "stale telemetry with unread secondary claude account not P2"; }
 said "warn: low headroom 4%"
 said "warn: login expires in "
 said "warn: paused (paused until 2099"
+said "2 unread secondary Claude account(s): acct-987, account"
+said "1 unread secondary Claude account(s): sec2abcd"
+python3 -c 'import json,sys
+by = {h["host"]: h for h in json.load(open(sys.argv[1]))["hosts"]}
+assert by["cunread"]["facts"]["claude_auth"]["unread_accounts"] == ["acct-987", "account"], by["cunread"]["facts"]["claude_auth"]
+assert by["cstale_unread"]["facts"]["claude_auth"]["unread_accounts"] == ["sec2abcd"], by["cstale_unread"]["facts"]["claude_auth"]
+' "$tmp/out/fleet-health-daily.json" || fail "unread_accounts fact mismatch"
 no_leak claude-warn
 
 # 6. claude_auth failures: missing binary, malformed JSON, loggedIn: false, expired login.
