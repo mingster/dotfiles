@@ -88,22 +88,24 @@ print("path:" + rows[0]["path"] if rows else "")
   current|active|new-child) echo 'start-remote-worker: need an exact remote worktree or new-top-level' >&2; exit 2 ;;
   *) terminal_args+=(--worktree "$worktree") ;;
 esac
-# The target host must have clean, fast-forwarded checkouts of ~/dotfiles, state dir, and the target project repo
+# The target host must have clean, fast-forwarded checkouts of ~/dotfiles and the target project repo
 # before starting a worker (#3097).
-remote_repo=${REMOTE_REPO:-}
-if [ -z "$remote_repo" ] && [ -n "$repo_arg" ]; then
+explicit_repo_arg=''
+if [ -n "$repo_arg" ]; then
   case "$repo_arg" in
     id:*) ;;
-    path:*) remote_repo=${repo_arg#path:} ;;
-    /*|~*|.*) remote_repo=$repo_arg ;;
+    path:*) explicit_repo_arg=${repo_arg#path:} ;;
+    /*|~*|.*) explicit_repo_arg=$repo_arg ;;
   esac
 fi
+env_remote_repo=${REMOTE_REPO:-}
 worktree_path=""
 case "$worktree" in
   path:*) worktree_path=${worktree#path:} ;;
 esac
 shquote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
-remote_repo_q=$(shquote "$remote_repo")
+explicit_repo_q=$(shquote "$explicit_repo_arg")
+env_remote_repo_q=$(shquote "$env_remote_repo")
 worktree_path_q=$(shquote "$worktree_path")
 # Grok asks to trust a new worktree and nothing answers (#1312). The trust script comes from the remote
 # ~/dotfiles, so it runs in the refresh below, after that checkout is pulled.
@@ -119,7 +121,7 @@ lock_end=$(($(date +%s 2>/dev/null || echo 0) + 40))
 checked_repos=""
 fail_repo() {
   printf "%s\n" "start-remote-worker: repo $1 $2" >&2
-  exit 1
+  exit 76
 }
 clean_pull() {
   _cp_d=$1
@@ -152,7 +154,8 @@ while True:
     clean_pull "$1"
   ) 9>"$1/.git/fleet-pull.lock" || exit $?
 }
-check_remote_repo() {
+check_remote_repo() { # <path> [required: 1|0]
+  _cr_req=${2:-0}
   case "$1" in
     "~") _cr_d=$HOME ;;
     "~/"*) _cr_d=$HOME/${1#"~/"} ;;
@@ -167,7 +170,10 @@ $_cr_d
 "*) return 0 ;;
   esac
   if [ ! -e "$_cr_d/.git" ]; then
-    fail_repo "$_cr_d" "missing"
+    if [ "$_cr_req" = 1 ]; then
+      fail_repo "$_cr_d" "missing"
+    fi
+    return 0
   fi
   _cr_b=$(git -C "$_cr_d" branch --show-current 2>/dev/null || true)
   if [ "$_cr_b" != main ]; then
@@ -177,7 +183,10 @@ $_cr_d
   checked_repos="${checked_repos}
 ${_cr_d}"
 }
-check_remote_repo "$HOME/dotfiles"
+check_remote_repo_required() {
+  check_remote_repo "$1" 1
+}
+check_remote_repo_required "$HOME/dotfiles"
 if [ -f "$HOME/dotfiles/script/setup-orca.sh" ]; then
   bash "$HOME/dotfiles/script/setup-orca.sh" >/dev/null || exit 1
 fi
@@ -186,18 +195,28 @@ if [ -n "'"$grok_trust"'" ]; then
 fi
 state_dir=${AGENT_STATE_DIR:-$HOME/agent-state}
 if [ -e "$state_dir/.git" ]; then
-  check_remote_repo "$state_dir"
+  check_remote_repo "$state_dir" 0
 fi
-target_repo='"$remote_repo_q"'
+explicit_repo='"$explicit_repo_q"'
+env_repo='"$env_remote_repo_q"'
 wt_path_arg='"$worktree_path_q"'
-if [ -n "$target_repo" ]; then
-  check_remote_repo "$target_repo"
-elif [ -n "$wt_path_arg" ] && _wt_common=$(git -C "$wt_path_arg" rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
-  check_remote_repo "$(dirname "$_wt_common")"
+if [ -n "$explicit_repo" ]; then
+  check_remote_repo_required "$explicit_repo"
+elif [ -n "$wt_path_arg" ] && _wt_common=$(git -C "$wt_path_arg" rev-parse --git-common-dir 2>/dev/null) && [ -n "$_wt_common" ]; then
+  case "$_wt_common" in
+    /*) ;;
+    *) _wt_common="$wt_path_arg/$_wt_common" ;;
+  esac
+  if [ -d "$_wt_common" ]; then
+    _wt_common=$(cd "$_wt_common" && pwd -P)
+  fi
+  check_remote_repo_required "$(dirname "$_wt_common")"
+elif [ -n "$env_repo" ]; then
+  check_remote_repo_required "$env_repo"
 fi
 if [ -f "$state_dir/fleet-pull.json" ] && command -v jq >/dev/null 2>&1; then
   for r in $(jq -r "(.repos // [])[]" "$state_dir/fleet-pull.json" 2>/dev/null); do
-    check_remote_repo "$r"
+    check_remote_repo "$r" 0
   done
 fi
 '
@@ -217,7 +236,7 @@ printf '%s' "$result" | python3 -c '
 import json, sys
 w = json.load(sys.stdin)["result"]["wait"]
 done = w.get("satisfied") is True and w.get("status") == "exited"
-sys.exit({0: 0, 75: 75}.get(w.get("exitCode"), 1) if done else 1)
+sys.exit({0: 0, 75: 75, 76: 76}.get(w.get("exitCode"), 1) if done else 1)
 ' || preflight=$?
 if [ "$preflight" -eq 75 ]; then
   "$orca" terminal close --environment "$environment" --terminal "$terminal" --json >/dev/null 2>&1 || true
@@ -237,6 +256,14 @@ except Exception:
     pass
 ' 2>/dev/null || true)
   "$orca" terminal close --environment "$environment" --terminal "$terminal" --json >/dev/null 2>&1 || true
+  if [ "$preflight" -eq 76 ]; then
+    if [ -n "$detail" ]; then
+      printf '%s\n' "$detail" >&2
+    else
+      echo "start-remote-worker: refused: required repo check failed on $environment (terminal $terminal)." >&2
+    fi
+    exit 1
+  fi
   [ -z "$detail" ] || printf '%s\n' "$detail" >&2
   echo "start-remote-worker: refused: required CLI $cli missing or preflight unconfirmed on $environment; run script/install-agent-clis.sh there and retry (terminal $terminal)." >&2
   exit 1

@@ -2707,7 +2707,7 @@ run_mode() {
     case "$worktree_sel" in
       path:*) retry_wt=${worktree_sel#path:} ;;
     esac
-    retry_target=$(resolve_target_repo_dir "" "$retry_wt" "$(role_from_title "$title" || true)")
+    retry_target=$(resolve_target_repo_dir "" "$retry_wt" "$(role_from_title "$title" || true)") || return $?
     [ -z "$retry_target" ] || retry_req+=("$retry_target")
     host_check "${retry_req[@]}" >&2
     if [ "$agent" = antigravity ] && ! agy_usable "$(agy_host_label '')"; then
@@ -2903,7 +2903,7 @@ run_mode() {
       target_repo_dir=$(resolve_target_repo_dir "$repo" "$wt" "$start_role" 2>/dev/null || true)
       [ -n "$target_repo_dir" ] && [ -e "$target_repo_dir/.git" ] && required_repos+=("$target_repo_dir")
     else
-      target_repo_dir=$(resolve_target_repo_dir "$repo" "$wt" "$start_role")
+      target_repo_dir=$(resolve_target_repo_dir "$repo" "$wt" "$start_role") || return $?
       [ -z "$target_repo_dir" ] || required_repos+=("$target_repo_dir")
     fi
     host_check "${required_repos[@]}"
@@ -2918,7 +2918,13 @@ run_mode() {
     spec=$(build_brief_spec "$orig_spec" "$run" "$title" "$agent" "$model")
   fi
 
-  if [ -n "$repo" ]; then
+  if is_other_host "$environment"; then
+    unset REMOTE_REPO
+    case "${WORKER_STARTUP_PLACED_REPO:-}" in
+      path:*) export REMOTE_REPO="${WORKER_STARTUP_PLACED_REPO#path:}" ;;
+      /*|.*|~*) export REMOTE_REPO="$WORKER_STARTUP_PLACED_REPO" ;;
+    esac
+  elif [ -n "$repo" ]; then
     case "$repo" in
       id:*) ;;
       path:*) export REMOTE_REPO="${repo#path:}" ;;
@@ -2926,7 +2932,7 @@ run_mode() {
       */*)
         if [ -e "$repo" ]; then
           export REMOTE_REPO="$repo"
-        elif ! is_other_host "$environment" && [ -n "${target_repo_dir:-}" ]; then
+        elif [ -n "${target_repo_dir:-}" ]; then
           export REMOTE_REPO="$target_repo_dir"
         fi ;;
       *) export REMOTE_REPO="$repo" ;;

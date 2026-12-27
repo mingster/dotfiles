@@ -377,11 +377,19 @@ grep -q 'worker-placement: skipped (no fleet config)' "$tmp/run-nocfg.err" && ok
 grep -q 'orchestration worker-start' "$tmp/orca-nocfg.log" && ok || bad "local worker-start without fleet config"
 
 # Follow-up 1: --worktree-path stays local, placement is not applied
+cat >"$tmp/orca-wtpath" <<EOS
+#!/usr/bin/env bash
+case " \$* " in
+  *" repo list "*) printf '{"ok":true,"result":{"repos":[{"id":"local-app-id","path":"%s"}]}}\n' "$clean"; exit 0 ;;
+esac
+exec "$orca_stub" "\$@"
+EOS
+chmod +x "$tmp/orca-wtpath"
 : >"$tmp/orca-wtpath.log"
 set +e
 unset -f python3 2>/dev/null || true
 env -u BASH_ENV \
-  PATH="$run_path" ORCA_CLI_COMMAND="$orca_stub" ORCA_STUB_LOG="$tmp/orca-wtpath.log" \
+  PATH="$run_path" ORCA_CLI_COMMAND="$tmp/orca-wtpath" ORCA_STUB_LOG="$tmp/orca-wtpath.log" \
   FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
   FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" FLEET_LOAD_SCRIPT="$tmp/load-remote-map.sh" \
   bash --noprofile --norc "$script" --run run_wtpath --spec "$spec_file" --title "#1|fullstack-dev" --agent claude --model claude-sonnet-5-5-medium \
@@ -559,11 +567,19 @@ grep -q -- '--environment' "$tmp/orca-own-host.log" && bad "own-host start must 
 grep -q 'worker-placement: host=' "$tmp/own-host.err" && bad "own-host --on must not run placement" || ok
 # 2474: a bare Orca repo id (no id: prefix) on the local host is an id, not a folder path.
 bare_uuid=c4009797-3242-469c-8e8f-b59a8c39c777
+cat >"$tmp/orca-bare-id" <<EOS
+#!/usr/bin/env bash
+case " \$* " in
+  *" repo list "*) printf '{"ok":true,"result":{"repos":[{"id":"%s","path":"%s"}]}}\n' "$bare_uuid" "$clean"; exit 0 ;;
+esac
+exec "$orca_stub" "\$@"
+EOS
+chmod +x "$tmp/orca-bare-id"
 : >"$tmp/orca-bare-id.log"
 set +e
 unset -f python3 2>/dev/null || true
 env -u BASH_ENV \
-  PATH="$run_path" ORCA_CLI_COMMAND="$orca_stub" ORCA_STUB_LOG="$tmp/orca-bare-id.log" \
+  PATH="$run_path" ORCA_CLI_COMMAND="$tmp/orca-bare-id" ORCA_STUB_LOG="$tmp/orca-bare-id.log" \
   FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
   FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" FLEET_LOAD_SCRIPT="$tmp/load-all-over.sh" \
   bash --noprofile --norc "$script" --run run_bare_id --spec "$spec_file" --title "#1|fullstack-dev" --agent claude --model claude-sonnet-5-5-medium \

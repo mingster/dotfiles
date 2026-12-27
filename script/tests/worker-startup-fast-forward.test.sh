@@ -235,5 +235,19 @@ else
 fi
 git -C "$dotfiles_dir" checkout -q -- README
 
+# 14. Unresolvable --repo owner/name refuses start inside run_mode (not swallowed by command substitution).
+: >"$tmp/orca-ff.log"
+set +e
+env -u BASH_ENV \
+  PATH="$run_path" ORCA_CLI_COMMAND="$orca_stub" ORCA_STUB_LOG="$tmp/orca-ff.log" \
+  FLEET_PULL_CONFIG="$tmp/fleet-ff.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
+  WORKER_STARTUP_STATE="$ff_state" DOTFILES_DIR="$dotfiles_dir" \
+  bash --noprofile --norc "$script" --run run_ff --spec "$spec_file" --title "#1|fullstack-dev" \
+  --agent claude --model claude-sonnet-5-5-medium --from term_coord --name nff \
+  --repo "acme/no-such-repo" >"$tmp/ff.out" 2>"$tmp/ff.err"
+ff_ec=$?
+set -e
+expect_refused "unresolvable owner/name target" "acme/no-such-repo" "missing repo for --repo acme/no-such-repo"
+
 echo "worker-startup-fast-forward: $pass passed, $fail failed"
 [ "$fail" = 0 ]

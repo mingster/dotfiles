@@ -162,10 +162,11 @@ exec_start() { # <repo_env_or_empty> [extra flags...]
 }
 exec_refused() { # <label> <expected_path> <expected_reason>
   if [ "$ec" = 1 ] && grep -Fq -- "$2" "$tmp/exec.err" && grep -Fq -- "$3" "$tmp/exec.err" \
+    && ! grep -Fq 'install-agent-clis.sh' "$tmp/exec.err" \
     && ! grep -q 'orchestration worker-start' "$tmp/orca-exec.log"; then
     ok
   else
-    bad "$1: want exit 1 with '$2' and '$3' and no dispatch (ec=$ec) err=$(cat "$tmp/exec.err")"
+    bad "$1: want exit 1 with '$2' and '$3', no install-agent-clis hint, and no dispatch (ec=$ec) err=$(cat "$tmp/exec.err")"
   fi
 }
 
@@ -216,6 +217,38 @@ exec_start "$tmp/rem-target"
 exec_refused "remote off-main target" "$tmp/rem-target" "not on main"
 git -C "$tmp/rem-target" checkout -q main
 git -C "$tmp/rem-target" branch -q -D side
+
+# Local REMOTE_REPO differing from the remote checkout path succeeds when the remote worktree resolves via git-common-dir.
+rem_wt="$tmp/rem-wt-linked"
+git -C "$tmp/rem-target" worktree add -q -b wt-branch "$rem_wt"
+advance_bare "$tmp/rem-dotfiles.git"
+advance_bare "$tmp/rem-target.git"
+: >"$tmp/orca-exec.log"
+ec=0
+env REMOTE_REPO="/local/nonexistent/project" ORCA_CLI_COMMAND="$tmp/orca-exec" USAGE_GATE_CLI="$tmp/gate.py" \
+  bash "$here/../start-remote-worker.sh" --on fixture-environment --agent claude --model opus \
+  --task-title '#123|fullstack-dev' --worktree "path:$rem_wt" --spec 'Fixture task' \
+  >"$tmp/exec.out" 2>"$tmp/exec.err" || ec=$?
+if [ "$ec" = 0 ] \
+  && [ "$(git -C "$rem_home/dotfiles" rev-parse HEAD)" = "$(git --git-dir="$tmp/rem-dotfiles.git" rev-parse refs/heads/main)" ] \
+  && [ "$(git -C "$tmp/rem-target" rev-parse HEAD)" = "$(git --git-dir="$tmp/rem-target.git" rev-parse refs/heads/main)" ]; then
+  ok
+else
+  bad "remote worktree git-common-dir overrides stale local REMOTE_REPO (ec=$ec) err=$(cat "$tmp/exec.err")"
+fi
+git -C "$tmp/rem-target" worktree remove --force "$rem_wt"
+git -C "$tmp/rem-target" branch -q -D wt-branch
+
+# Missing secondary repo in fleet-pull.json does NOT block a remote start.
+mkdir -p "$rem_home/no-state"
+printf '{"repos":["%s/missing-secondary"]}\n' "$tmp" >"$rem_home/no-state/fleet-pull.json"
+exec_start "$tmp/rem-target"
+if [ "$ec" = 0 ] && grep -q 'orchestration worker-start' "$tmp/orca-exec.log"; then
+  ok
+else
+  bad "missing secondary repo in fleet-pull.json must not block remote start (ec=$ec) err=$(cat "$tmp/exec.err")"
+fi
+rm -f "$rem_home/no-state/fleet-pull.json"
 
 echo "start-remote-worker: $pass passed, $fail failed"
 [ "$fail" = 0 ]

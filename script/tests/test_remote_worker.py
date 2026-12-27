@@ -89,7 +89,7 @@ else: sys.exit(99)
             '  *"branch --show-current"*) echo main ;;\n'
             '  *"status --porcelain"*) ;;\n'
             '  *"rev-list --count"*) echo 0 ;;\n'
-            '  *"rev-parse --path-format=absolute --git-common-dir"*) exit 1 ;;\n'
+            '  *"--git-common-dir"*) exit 1 ;;\n'
             'esac\n'
             'exit 0\n'
         )
@@ -207,7 +207,7 @@ else: sys.exit(99)
             '  *"status --porcelain"*) ;;\n'
             '  *"rev-list --count"*) echo 0 ;;\n'
             '  *"merge --ff-only"*) mkdir -p "$HOME/dotfiles/script"; cp "$HOME/trust-body" "$HOME/dotfiles/script/grok-trust.sh" ;;\n'
-            '  *"rev-parse --path-format=absolute --git-common-dir"*) exit 1 ;;\n'
+            '  *"--git-common-dir"*) exit 1 ;;\n'
             'esac\n'
             'exit 0\n')
         (self.bin / 'git').chmod(0o700)
@@ -281,6 +281,18 @@ else: sys.exit(99)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f'-C {self.home}/app fetch -q origin', (self.home / 'git-calls').read_text())
 
+    def test_missing_secondary_repo_in_fleet_pull_json_does_not_block_dispatch(self):
+        (self.bin / 'agy').write_text('#!/bin/sh\nexit 0\n')
+        (self.bin / 'agy').chmod(0o700)
+        (self.bin / 'jq').write_text('#!/bin/sh\necho "~/absent-secondary"\n')
+        (self.bin / 'jq').chmod(0o700)
+        (self.home / 'agent-state').mkdir()
+        (self.home / 'agent-state/fleet-pull.json').write_text('{}')
+        result = self.launch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('worker-start', self.log.read_text())
+        self.assertNotIn('absent-secondary', (self.home / 'git-calls').read_text())
+
     def test_failed_dotfiles_pull_refuses_dispatch(self):
         (self.bin / 'agy').write_text('#!/bin/sh\nexit 0\n')
         (self.bin / 'agy').chmod(0o700)
@@ -291,6 +303,7 @@ else: sys.exit(99)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('dotfiles', result.stderr)
         self.assertIn('fetch failed', result.stderr)
+        self.assertNotIn('install-agent-clis.sh', result.stderr)
         self.assertNotIn('worker-start', self.log.read_text())
 
     def test_missing_dotfiles_refuses_dispatch_with_reason(self):
@@ -301,6 +314,7 @@ else: sys.exit(99)
         self.assertEqual(result.returncode, 1)
         self.assertIn(str(self.home / 'dotfiles'), result.stderr)
         self.assertIn('missing', result.stderr)
+        self.assertNotIn('install-agent-clis.sh', result.stderr)
         self.assertNotIn('worker-start', self.log.read_text())
 
     def test_new_top_level_preflights_in_the_main_remote_worktree(self):
