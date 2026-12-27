@@ -478,7 +478,7 @@ review_run_invoke() {
       echo "pr-review: invalid remote host name: $REVIEW_RUN_HOST" >&2
       return 1
     fi
-    local q_agent q_args="" a prompt_f remote_cmd out errf status=0
+    local q_agent q_args="" a prompt_f remote_cmd out errf err_text="" status=0
     q_agent=$(printf '%q' "$REVIEW_RUN_AGENT")
     for a in "${args[@]}"; do q_args+=" $(printf '%q' "$a")"; done
     prompt_f="$REVIEW_RUN_WORKDIR/.pr-review-prompt.txt"
@@ -486,10 +486,19 @@ review_run_invoke() {
     printf '%s' "$REVIEW_RUN_PROMPT" >"$prompt_f"
     remote_cmd="set -euo pipefail; export PATH=\"\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH\"; rdir=\$(mktemp -d); trap 'rm -rf \"\$rdir\"' EXIT; tar -xzf - -C \"\$rdir\"; p=\$(cat \"\$rdir/.pr-review-prompt.txt\"); cd \"\$rdir\"; case ${q_agent} in antigravity) \"\$HOME/dotfiles/bin/agy\"${q_args} --dangerously-skip-permissions -p \"\$p\" ;; claude) claude -p \"\$p\"${q_args} --allowedTools Read,Grep,Glob --disallowedTools Bash,Edit,Write,WebFetch,WebSearch ;; *) exit 1 ;; esac"
     out=$(tar -czf - -C "$REVIEW_RUN_WORKDIR" . | "${PR_REVIEW_SSH:-ssh}" -o BatchMode=yes -o ConnectTimeout=8 "$REVIEW_RUN_HOST" "bash -c $(printf '%q' "$remote_cmd")" 2>"$errf") || status=$?
-    rm -f "$prompt_f"
+    err_text=$(<"$errf")
+    rm -f "$prompt_f" "$errf"
     printf '%s\n' "$out"
-    cat "$errf" >&2
-    rm -f "$errf"
+    [ -z "$err_text" ] || printf '%s\n' "$err_text" >&2
+    # Remote macOS raw SSH sessions cannot access login.keychain-db after bin/agy unsets SSH_*.
+    # Treat auth failure without a verdict as a host failure (never 75, never marking agy-unavailable).
+    if [ "$REVIEW_RUN_AGENT" = "antigravity" ] \
+      && ! grep -qE '^[[:space:]]*(>|#+)?[[:space:]]*[*_`]*Review:[*_`]*[[:space:]]*[*_`]*(PASS|FAIL)[*_`]*[[:space:]]*$' <<<"$out" \
+      && grep -qiE 'authentication (required|failed)' <<<"$out"$'\n'"$err_text"; then
+      echo "pr-review: remote host $REVIEW_RUN_HOST failed antigravity auth over SSH (macOS login keychain is unavailable in raw SSH sessions); skipping host" >&2
+      [ "$status" -ne 0 ] && [ "$status" -ne 75 ] || status=1
+      return "$status"
+    fi
     if [ "$status" -eq 75 ]; then
       status=1
     fi
@@ -1415,7 +1424,7 @@ budget_allows_attempt() {
 # (124) adds its pair to --failed, and the gate picks the next candidate. No candidate left, or the gate naming a pair
 # that already failed, ends the review non-zero.
 cold_review() {
-  local rc left
+  local rc left failed_h rhost_lc
   while :; do
     budget_allows_attempt || return 1
     left=$((REVIEW_BUDGET_SEC - ($(now_s) - review_started)))
@@ -1442,23 +1451,29 @@ cold_review() {
     else
       echo "reviewer $review_agent $review_model${review_host:+ on $review_host} failed (exit $rc); falling back to the next reviewer" >&2
     fi
-    local prev_host=${review_host:-}
     budget_allows_attempt || return 1
     phase_started=$(now_s)
     rc=0
     pick_soft=1 pick_reviewer || rc=$?
     pick_s=$((pick_s + $(now_s) - phase_started))
     [ "$rc" -eq 0 ] || {
-      echo "no other reviewer to fall back to; no cold review" >&2
+      if [ "${#review_failed_hosts[@]}" -gt 0 ]; then
+        echo "no other reviewer to fall back to (failed remote hosts: ${review_failed_hosts[*]}); no cold review" >&2
+      else
+        echo "no other reviewer to fall back to; no cold review" >&2
+      fi
       return 1
     }
     if [ -n "${review_host:-}" ]; then
-      if [ "$review_host" = "$prev_host" ]; then
-        echo "the gate named remote host $review_host again; no cold review" >&2
-        return 1
-      fi
+      rhost_lc=$(printf '%s' "$review_host" | tr '[:upper:]' '[:lower:]')
+      for failed_h in ${review_failed_hosts[@]+"${review_failed_hosts[@]}"}; do
+        if [ "$(printf '%s' "$failed_h" | tr '[:upper:]' '[:lower:]')" = "$rhost_lc" ]; then
+          echo "the gate named remote host $review_host again; no cold review" >&2
+          return 1
+        fi
+      done
     else
-      case " ${review_failed[*]} " in
+      case " ${review_failed[*]-} " in
         *" --failed $review_agent:$review_model "*)
           echo "the gate named $review_agent $review_model again; no cold review" >&2
           return 1
