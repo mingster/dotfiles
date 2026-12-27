@@ -1022,10 +1022,14 @@ def check_ai_quota(got):
         return "P2", "ai_quota output unreadable"
     level = (
         "P0" if any(lvl == "P0" for lvl, *_ in items)
-        else "P1" if any(lvl == "P1" for lvl, *_ in items)
+        else "P1" if any(lvl == "P1" and code != "provider_paused" for lvl, _tgt, code, _hc, _d in items)
         else "ok"
     )
-    return level, "; ".join(detail for _lvl, _tgt, _code, _hc, detail in items)
+    details = [
+        (f"{detail} (paused_handled)" if lvl == "P1" and code == "provider_paused" else detail)
+        for lvl, _tgt, code, _hc, detail in items
+    ]
+    return level, "; ".join(details)
 
 
 def check_browsers(got, facts):

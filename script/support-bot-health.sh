@@ -109,6 +109,7 @@ fi
 command -v python3 >/dev/null 2>&1 || die "python3 is required"
 
 python3 - "$config_path" "$state_path" "$auto_heal" "$do_alert" "$view" "$if_configured" "$check_ai_quota" "$default_usage_gate" <<'PY'
+import fcntl
 import hashlib
 import json
 import math
@@ -796,38 +797,89 @@ def save_runtime_pauses(path, pauses):
         raise
 
 
+def coordinator_ceiling(cfg, provider):
+    """Highest/coordinator ceiling (never worker_ceilings) for raw exhaustion checks."""
+    base = provider.split("/", 1)[0]
+    block = cfg.get("ai_quota") if isinstance(cfg.get("ai_quota"), dict) else {}
+    overrides = block.get("ceilings") if isinstance(block.get("ceilings"), dict) else {}
+    if base in overrides and not isinstance(overrides[base], bool) and isinstance(overrides[base], (int, float)):
+        return float(overrides[base])
+    gate = usage_gate_path(cfg)
+    cfg_candidates = []
+    if ENV.get("USAGE_GATE_CONFIG"):
+        cfg_candidates.append(os.path.expanduser(ENV["USAGE_GATE_CONFIG"]))
+    cfg_candidates.append(os.path.join(os.path.dirname(os.path.abspath(gate)), "usage-gate.config.json"))
+    for path in cfg_candidates:
+        try:
+            with open(path, encoding="utf-8") as f:
+                ug_cfg = json.load(f)
+            if isinstance(ug_cfg, dict):
+                ceilings = ug_cfg.get("ceilings") if isinstance(ug_cfg.get("ceilings"), dict) else {}
+                raw = ceilings.get(base, ug_cfg.get("default_ceiling"))
+                if not isinstance(raw, bool) and isinstance(raw, (int, float)) and math.isfinite(float(raw)):
+                    return float(raw)
+        except (OSError, ValueError):
+            continue
+    return {"claude": 99.0, "antigravity": 95.0}.get(base, 95.0)
+
+
+def _runtime_pause_lock(path):
+    """Context manager holding an exclusive flock beside the runtime pause file."""
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    lock_path = path + ".lock"
+    class _Lock:
+        def __enter__(self):
+            self.fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+            return self
+        def __exit__(self, *_exc):
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self.fd)
+    return _Lock()
+
+
 def prune_expired_runtime_pauses(path, current_epoch):
-    """Remove expired entries from a valid runtime pause file. Never overwrites a corrupt file."""
+    """Remove expired entries from a valid runtime pause file under flock. Never overwrites a corrupt file."""
     if not os.path.isfile(path):
         return 0
-    pauses, ok = load_runtime_pause_doc(path)
-    if not ok:
-        return 0
-    kept = [p for p in pauses if isinstance(p, dict) and not pause_is_expired(p, current_epoch)]
-    removed = len(pauses) - len(kept)
-    if removed > 0 or len(kept) != len(pauses):
-        save_runtime_pauses(path, kept)
-    return removed
+    with _runtime_pause_lock(path):
+        if not os.path.isfile(path):
+            return 0
+        pauses, ok = load_runtime_pause_doc(path)
+        if not ok:
+            return 0
+        kept = [p for p in pauses if isinstance(p, dict) and not pause_is_expired(p, current_epoch)]
+        removed = len(pauses) - len(kept)
+        if removed > 0 or len(kept) != len(pauses):
+            save_runtime_pauses(path, kept)
+        return removed
 
 
 def upsert_runtime_pause(path, provider, until_iso, reason, current_epoch):
-    """Atomically write or update a runtime pause entry for provider, dropping expired entries."""
-    pauses, ok = load_runtime_pause_doc(path)
-    if not ok:
-        return False, "runtime pause file is corrupt or unreadable; refusing to overwrite"
-    kept = [
-        p for p in pauses
-        if isinstance(p, dict)
-        and not pause_is_expired(p, current_epoch)
-        and p.get("provider") != provider
-    ]
-    kept.append({
-        "provider": provider,
-        "until": until_iso,
-        "reason": reason,
-        "created_at": now_iso(),
-    })
-    save_runtime_pauses(path, kept)
+    """Atomically write or update a runtime pause entry under flock after validating until_iso."""
+    parsed_until = parse_epoch(until_iso)
+    if parsed_until is None or not math.isfinite(parsed_until) or parsed_until <= current_epoch:
+        return False, "invalid or expired reset timestamp; refusing to write pause"
+    with _runtime_pause_lock(path):
+        pauses, ok = load_runtime_pause_doc(path)
+        if not ok:
+            return False, "runtime pause file is corrupt or unreadable; refusing to overwrite"
+        kept = [
+            p for p in pauses
+            if isinstance(p, dict)
+            and not pause_is_expired(p, current_epoch)
+            and p.get("provider") != provider
+        ]
+        kept.append({
+            "provider": provider,
+            "until": until_iso,
+            "reason": reason,
+            "created_at": now_iso(),
+        })
+        save_runtime_pauses(path, kept)
     return True, f"paused {provider} until {until_iso}"
 
 
@@ -856,7 +908,13 @@ def check_ai_quota(cfg, current_epoch):
     if not os.path.isfile(gate):
         return [make_result("ai_quota", "usage-gate", "P1", "usage_gate_unavailable", "usage-gate script not found", "escalate")]
 
-    cmd = [sys.executable, gate, "show", "--json"] if gate.endswith(".py") else [gate, "show", "--json"]
+    # Query at coordinator (elon) ceiling with reserve=0 so worker ceilings and running-worker reserves
+    # never trigger false multi-day runtime pauses (#3074).
+    cmd = (
+        [sys.executable, gate, "show", "--role", "elon", "--reserve", "0", "--json"]
+        if gate.endswith(".py")
+        else [gate, "show", "--role", "elon", "--reserve", "0", "--json"]
+    )
     child_env = {**ENV, "USAGE_GATE_RUNTIME_PAUSES": pauses_path}
     out, rc = run_cmd(cmd, env=child_env)
     if rc != 0 or not out.strip():
@@ -919,54 +977,83 @@ def check_ai_quota(cfg, current_epoch):
         is_paused = bool(r.get("paused")) or is_runtime_pause or (
             verdict == "blocked" and "paused" in raw_reason.lower()
         )
-        reset_raw = r.get("blocked_until") if r.get("blocked_until") is not None else r.get("resets_at")
+        coord_ceil = coordinator_ceiling(cfg, provider)
+        # For multi-account Claude, prefer earliest_resets_at across all accounts so we never pause past the first reset.
+        multi_acct = accounts is not None and accounts > 1
+        earliest_ts = parse_epoch(r.get("earliest_resets_at")) if multi_acct else None
+        has_other_account = multi_acct and (
+            r.get("all_accounts_exhausted") is False or (hr is not None and hr > 0)
+        )
+        reset_raw = (
+            earliest_ts
+            if (multi_acct and earliest_ts is not None and earliest_ts > current_epoch)
+            else (r.get("blocked_until") if r.get("blocked_until") is not None else r.get("resets_at"))
+        )
         reset_ts = parse_epoch(reset_raw)
         reset_iso_raw = r.get("blocked_until_iso") or r.get("resets_at_iso")
-        if reset_ts is not None and reset_ts > current_epoch:
-            reset_iso = (
-                str(reset_iso_raw).strip()
-                if isinstance(reset_iso_raw, str) and reset_iso_raw.strip()
-                else datetime.fromtimestamp(reset_ts).astimezone().isoformat(timespec="seconds")
-            )
+        reset_iso = ""
+        if not multi_acct and isinstance(reset_iso_raw, str) and reset_iso_raw.strip():
+            iso_ts = parse_epoch(reset_iso_raw.strip())
+            if iso_ts is not None and math.isfinite(iso_ts) and iso_ts > current_epoch:
+                reset_iso = reset_iso_raw.strip()
+                if reset_ts is None or reset_ts <= current_epoch:
+                    reset_ts = iso_ts
+        if not reset_iso and reset_ts is not None and math.isfinite(reset_ts) and reset_ts > current_epoch:
+            reset_iso = datetime.fromtimestamp(reset_ts).astimezone().isoformat(timespec="seconds")
         else:
-            reset_ts = None
-            reset_iso = ""
+            if not reset_iso:
+                reset_ts = None
 
+        raw_exhausted = used is not None and used >= coord_ceil
         if verdict in ("allowed", "blocked") and not is_blind:
             has_measured = True
-        if verdict == "allowed" and not is_blind and not (used is not None and used >= 100.0):
+        # Blind allowed pools start anyway per owner policy, so count them usable to avoid false P0 pages.
+        if verdict == "allowed" and not raw_exhausted:
+            usable_count += 1
+        elif multi_acct and has_other_account and not is_paused:
             usable_count += 1
 
         used_txt = (
-            f"{used:g}%/{ceiling:g}% used"
-            if used is not None and ceiling is not None
-            else (f"{used:g}% used" if used is not None else "")
+            f"{used:g}%/{coord_ceil:g}% used"
+            if used is not None
+            else ""
         )
-        if verdict == "blocked" or (verdict == "allowed" and not is_blind and used is not None and used >= 100.0):
-            if is_paused:
-                detail = f"{provider}: paused"
-                if reset_iso:
-                    detail += f" until {reset_iso}"
-                elif raw_reason:
-                    detail += f" ({raw_reason})"
-                results.append(make_result("ai_quota", provider, "P1", "provider_paused", detail, "escalate"))
-            elif reset_ts is not None:
-                detail = f"{provider}: quota exhausted"
-                if used_txt:
-                    detail += f" ({used_txt})"
-                detail += f", resets {reset_iso}"
+        if is_paused:
+            detail = f"{provider}: paused"
+            if reset_iso:
+                detail += f" until {reset_iso}"
+            elif raw_reason:
+                detail += f" ({raw_reason})"
+            results.append(make_result("ai_quota", provider, "P1", "provider_paused", detail, "escalate"))
+        elif raw_exhausted:
+            if multi_acct and has_other_account:
+                detail = f"{provider}: active account exhausted ({used_txt}), another account has headroom"
+                results.append(make_result("ai_quota", provider, "P1", "account_exhausted_other_available", detail, "escalate"))
+            elif reset_ts is not None and reset_iso:
+                detail = f"{provider}: quota exhausted ({used_txt}), resets {reset_iso}"
                 meta = {
                     "provider": provider,
                     "until_epoch": reset_ts,
                     "until_iso": reset_iso,
                     "runtime_pauses_path": pauses_path,
-                    "reason": f"auto-paused by support-bot-health: quota exhausted ({used_txt})" if used_txt else "auto-paused by support-bot-health: quota exhausted",
+                    "reason": f"auto-paused by support-bot-health: quota exhausted ({used_txt})",
                 }
                 results.append(make_result("ai_quota", provider, "P1", "quota_exhausted", detail, "auto_pause_provider", meta))
             else:
-                detail = f"{provider}: quota exhausted with no known reset time"
-                if used_txt:
-                    detail += f" ({used_txt})"
+                detail = f"{provider}: quota exhausted with no known reset time ({used_txt})"
+                results.append(make_result("ai_quota", provider, "P1", "quota_exhausted_no_reset", detail, "escalate"))
+        elif verdict == "blocked":
+            # Blocked by worker ceiling or live running-worker reserve (or without raw pct proof): never auto-pause.
+            if used is not None:
+                rem = max(coord_ceil - used, 0.0)
+                if rem < low_pct:
+                    detail = f"{provider}: low headroom ({rem:g}% left below {coord_ceil:g}% ceiling, threshold {low_pct:g}%), {used_txt}"
+                    results.append(make_result("ai_quota", provider, "P1", "low_headroom", detail, "escalate"))
+                else:
+                    detail = f"{provider}: reserve or worker ceiling active ({used_txt}, not raw-exhausted)"
+                    results.append(make_result("ai_quota", provider, "ok", "ok", detail))
+            else:
+                detail = f"{provider}: blocked without raw usage percentage (never auto-paused)"
                 results.append(make_result("ai_quota", provider, "P1", "quota_exhausted_no_reset", detail, "escalate"))
         elif verdict == "allowed" and is_blind:
             results.append(make_result("ai_quota", provider, "ok", "no_reading", f"{provider}: no quota reading (blind)"))

@@ -322,13 +322,24 @@ def claude_combined(ceiling, reserve, now):
     if not accounts:
         return None
     active_key = accounts["active_id"] or "system"
-    readings = [r for k, r in [(active_key, accounts["active"]), *((o["id"], o) for o in accounts["others"])]
-                if k not in accounts["out"]]
+    all_entries = [(active_key, accounts["active"]), *((o["id"], o) for o in accounts["others"])]
+    readings = [r for k, r in all_entries if k not in accounts["out"]]
     rooms = [max(ceiling - r["pct"], 0.0) for r in readings]
     per_day = sum(room / (max((float(r["resets_at"]) - now) / 86400, MIN_DAYS) if r.get("resets_at") else 7.0)
                   for room, r in zip(rooms, readings))
-    return {"accounts": 1 + len(accounts["others"]), "headroom": round(max(sum(rooms) - reserve, 0.0), 1),
-            "pace": round(per_day, 1), "unread": accounts["unread"]}
+    out = {"accounts": len(all_entries), "headroom": round(max(sum(rooms) - reserve, 0.0), 1),
+           "pace": round(per_day, 1), "unread": accounts["unread"]}
+    if len(all_entries) > 1:
+        # Raw exhaustion uses pct alone (no reserve) so running workers never look like exhausted quota.
+        out["all_accounts_exhausted"] = all(k in accounts["out"] or r["pct"] >= ceiling for k, r in all_entries)
+        future_resets = []
+        for _k, r in all_entries:
+            rt = epoch(r.get("resets_at"))
+            if rt is not None and math.isfinite(rt) and rt > now:
+                future_resets.append(rt)
+        if future_resets:
+            out["earliest_resets_at"] = min(future_resets)
+    return out
 
 
 def claude_reading(path=None):
@@ -1373,12 +1384,6 @@ def antigravity_result(pools, ceiling, now, model=None, pool=None, reserve=0.0, 
     return result
 
 
-RUNTIME_PAUSES_DEFAULT = os.path.join(
-    os.environ.get("XDG_STATE_HOME") or (HOME + "/.local/state"),
-    "agent-team", "usage-gate-runtime-pauses.json",
-)
-
-
 def runtime_pauses_path():
     """Optional host-local runtime pause file path (overridable via USAGE_GATE_RUNTIME_PAUSES)."""
     env = os.environ.get("USAGE_GATE_RUNTIME_PAUSES")
@@ -1727,10 +1732,19 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
     live_clock = now is None
     now = time.time() if live_clock else now
     pause = active_pause(provider, model, now)
-    if pause:
-        return paused_result(provider, pause)
     if ceiling is None:
         ceiling = ceiling_for(provider, role)
+    if pause:
+        # Never let a host-local runtime pause block a multi-account Claude setup when another account has headroom.
+        if provider == "claude" and pause.get("_source") and not pause.get("_corrupt"):
+            accts = orca_claude_accounts()
+            if accts and accts["others"]:
+                active_key = accts["active_id"] or "system"
+                all_entries = [(active_key, accts["active"]), *((o["id"], o) for o in accts["others"])]
+                if any(k not in accts["out"] and r["pct"] < ceiling for k, r in all_entries):
+                    pause = None
+        if pause:
+            return paused_result(provider, pause)
     if provider == "grok":
         return grok_result(host, max_live)
     if provider == "claude" and (remote := remote_host(host)):

@@ -961,19 +961,24 @@ EOF
 FLEET_HEALTH_HOSTS=aiqhost run --check
 [ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "aiqhost healthy exits $rc"; }
 said "| ai_quota | ok |"
-# Exhausted with reset -> P1 and auto-healed via fleet-health-heal.sh ai_quota
+# Exhausted with reset -> auto-healed via fleet-health-heal.sh ai_quota; once handled by active runtime pause,
+# fleet-health-check reports ai_quota as ok (paused_handled) and exits 0 instead of staying P1 until reset.
 rm -f "$USAGE_GATE_RUNTIME_PAUSES"
 cat > "$aiq_home/aiq-show.json" <<EOF
 [
   {"provider":"claude","verdict":"blocked","weekly_used":99.0,"ceiling":99.0,"resets_at":$aiq_future,"resets_at_iso":"$aiq_iso"},
-  {"provider":"antigravity/gemini-pro","verdict":"allowed","weekly_used":20.0,"ceiling":90.0,"headroom":70.0}
+  {"provider":"antigravity/gemini-pro","verdict":"allowed","weekly_used":20.0,"ceiling":95.0,"headroom":75.0}
 ]
 EOF
 FLEET_HEALTH_HOSTS=aiqhost run --auto-heal
-[ "$rc" = 1 ] || fail "aiqhost exhausted remains P1 while paused"
-alerts | grep -Fxq "P1 aiqhost ai_quota" || { alerts >&2; fail "aiqhost missing P1 ai_quota alert"; }
+[ "$rc" = 0 ] || { cat "$tmp/out/fleet-health-daily.md" >&2; fail "aiqhost handled runtime pause should exit 0, got $rc"; }
+said "| ai_quota | ok |"
+said "paused_handled"
 [ -f "$USAGE_GATE_RUNTIME_PAUSES" ] || fail "fleet-health-heal ai_quota did not write runtime pauses"
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); hs=[h for h in d["heals"] if h["check"]=="ai_quota"]; assert hs and hs[0]["status"]=="healed", d["heals"]' "$tmp/out/fleet-health-daily.json" || fail "ai_quota heal not marked healed"
+# Second check with active runtime pause already on disk stays ok exit 0.
+FLEET_HEALTH_HOSTS=aiqhost run --check
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "already-paused pool kept fleet-health-check at P1 exit $rc"; }
 # Exhausted with NO reset -> P1, NOT sent to fleet-health-heal
 rm -f "$USAGE_GATE_RUNTIME_PAUSES"
 cat > "$aiq_home/aiq-show.json" <<EOF

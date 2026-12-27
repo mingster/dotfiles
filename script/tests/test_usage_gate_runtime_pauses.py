@@ -165,6 +165,48 @@ class RuntimePausesTest(unittest.TestCase):
         self.assertTrue(by_provider["antigravity/claude"]["runtime_pause"])
         self.assertEqual(by_provider["antigravity/gemini-pro"]["verdict"], "allowed")
 
+    def test_runtime_pause_does_not_block_healthy_multi_account_claude(self):
+        future = (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat(timespec="seconds")
+        self._write_runtime({
+            "schema": 1,
+            "pauses": [
+                {"provider": "claude", "until": future, "reason": "stale auto-pause"},
+            ],
+        })
+        now = datetime.now(timezone.utc).timestamp()
+        accts = {
+            "active": {"pct": 99.0, "resets_at": now + 5 * 86400, "observed_at": now},
+            "active_id": "acct-a",
+            "others": [{"id": "acct-b", "pct": 30.0, "resets_at": now + 86400, "observed_at": now}],
+            "unread": [],
+            "out": {"acct-a"},
+        }
+        with mock.patch.dict(os.environ, {"USAGE_GATE_RUNTIME_PAUSES": self.pauses_path}), \
+                mock.patch.object(ug, "CONFIG", self.config_path), \
+                mock.patch.object(ug, "orca_claude_accounts", return_value=accts), \
+                mock.patch.object(ug, "claude_switch", return_value=accts["others"][0]), \
+                mock.patch.object(ug, "running_reserve", return_value=(0, 0.0)), \
+                mock.patch.object(ug, "save_last_good"), \
+                mock.patch.object(ug, "read_claude_json", return_value={}):
+            res = ug.run("claude", None, None, now=now, role="elon")
+        self.assertEqual(res["verdict"], "allowed")
+        self.assertFalse(res["all_accounts_exhausted"])
+        self.assertAlmostEqual(res["earliest_resets_at"], now + 86400, delta=2)
+
+    def test_claude_combined_reports_all_exhausted_and_earliest_reset(self):
+        now = datetime.now(timezone.utc).timestamp()
+        accts = {
+            "active": {"pct": 99.0, "resets_at": now + 5 * 86400, "observed_at": now},
+            "active_id": "acct-a",
+            "others": [{"id": "acct-b", "pct": 99.0, "resets_at": now + 3600, "observed_at": now}],
+            "unread": [],
+            "out": set(),
+        }
+        with mock.patch.object(ug, "orca_claude_accounts", return_value=accts):
+            combined = ug.claude_combined(99.0, 0.0, now)
+        self.assertTrue(combined["all_accounts_exhausted"])
+        self.assertAlmostEqual(combined["earliest_resets_at"], now + 3600, delta=2)
+
     def test_tracked_config_is_never_modified(self):
         with open(CONFIG_PATH, "rb") as f:
             self.assertEqual(f.read(), self.orig_config_bytes)
