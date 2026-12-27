@@ -14,7 +14,9 @@
 #   --state <path>   persistent alert, ssh-strike and heal-attempt state JSON (default <out-dir>/fleet-health-state.json)
 # Exit 0 healthy (P2 notes allowed), 1 at least one P0 or P1 alert, 2 usage, config or write error.
 #
-# Levels: P0 host unreachable, or root disk under 50 GB free. P1 root disk under 100 GB, a failed, missing or older than
+# Levels: P0 host unreachable, or root disk under 50 GB free (per-host disk_p0_gb override supported). P1 root disk under
+# 100 GB (per-host disk_p1_gb override supported, e.g. {"host_disk_thresholds": {"miniu": {"disk_p1_gb": 60}}} in
+# fleet-config.json or FLEET_HEALTH_CONFIG), a failed, missing or older than
 # 16 hours wrap-up-daily, a broken claude, agy, gh or codex login, a FAIL from check-fleet-host.sh (it covers
 # orca_daemon_mismatch), a dead GitHub runner, an unreachable database, a reading that is missing, or a LaunchAgent in
 # a crash loop. P2 high load, low free RAM, dead worktrees, orphan headless browsers, stale or corrupt host-telemetry.json
@@ -1040,6 +1042,57 @@ def load_config():
     return config
 
 
+def positive_gb(value, default):
+    """Positive finite GB threshold, else default."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    fval = float(value)
+    if not math.isfinite(fval) or fval <= 0:
+        return default
+    return int(fval) if fval.is_integer() else fval
+
+
+def load_disk_thresholds(config):
+    """Per-host (disk_p0_gb, disk_p1_gb) overrides keyed by lowercase host name."""
+    sources = []
+    named = ENV.get("FLEET_HEALTH_CONFIG") or ENV.get("FLEET_PULL_CONFIG")
+    if not named:
+        state = ENV.get("AGENT_STATE_DIR") or os.path.expanduser("~/agent-state")
+        fc_path = os.path.join(state, "fleet-config.json")
+        if os.path.isfile(fc_path):
+            try:
+                with open(fc_path, encoding="utf-8") as f:
+                    fc = json.load(f)
+                if isinstance(fc, dict):
+                    sources.append(fc)
+            except (OSError, ValueError) as exc:
+                print(f"fleet-health-check: ignoring unreadable {fc_path}: {exc}", file=sys.stderr)
+    sources.append(config)
+    overrides = {}
+    for src in sources:
+        raw = src.get("host_disk_thresholds")
+        if not isinstance(raw, dict):
+            continue
+        for host_name, entry in raw.items():
+            if not isinstance(host_name, str) or not host_name or not isinstance(entry, dict):
+                continue
+            key = host_name.lower()
+            cur_p0, cur_p1 = overrides.get(key, (DISK_P0_GB, DISK_P1_GB))
+            if "disk_p0_gb" in entry:
+                cur_p0 = positive_gb(entry.get("disk_p0_gb"), DISK_P0_GB)
+            if "disk_p1_gb" in entry:
+                cur_p1 = positive_gb(entry.get("disk_p1_gb"), DISK_P1_GB)
+            overrides[key] = (cur_p0, cur_p1)
+    return overrides
+
+
+def disk_thresholds_for(host):
+    """Return (disk_p0_gb, disk_p1_gb) for host, falling back to module defaults."""
+    if not host:
+        return DISK_P0_GB, DISK_P1_GB
+    return HOST_DISK_THRESHOLDS.get(host.lower(), (DISK_P0_GB, DISK_P1_GB))
+
+
 def words(value):
     return [w for w in re.split(r"[\s,]+", value or "") if w]
 
@@ -1269,7 +1322,7 @@ def number(got, key):
         return None
 
 
-def check_resources(got, facts):
+def check_resources(got, facts, host=None):
     load, cores, ram, disk = (number(got, k) for k in ("load1", "cores", "ram_free_mb", "disk_free_kb"))
     if load is None or not cores:
         yield "load", "P2", "load unreadable"
@@ -1286,8 +1339,9 @@ def check_resources(got, facts):
         return
     free = disk / 1048576
     facts["disk_free_gb"] = round(free, 1)
-    level = "P0" if free < DISK_P0_GB else "P1" if free < DISK_P1_GB else "ok"
-    limit = DISK_P0_GB if level == "P0" else DISK_P1_GB
+    p0_gb, p1_gb = disk_thresholds_for(host)
+    level = "P0" if free < p0_gb else "P1" if free < p1_gb else "ok"
+    limit = p0_gb if level == "P0" else p1_gb
     yield "disk", level, f"{free:.1f} GB free" + ("" if level == "ok" else f", LOW_DISK under {limit} GB")
 
 
@@ -1812,7 +1866,7 @@ PG_CONN_P1_PCT = 90.0
 FLEET_WATCH_MAX_AGE_S = 15 * 60
 
 
-def check_postgres(got, facts):
+def check_postgres(got, facts, host=None):
     """Evaluate Linux Postgres telemetry from host-telemetry.json without printing credentials."""
     if got.get("telemetry_pg_enabled") != ["1"]:
         return "skip", "postgres telemetry not configured"
@@ -1846,13 +1900,14 @@ def check_postgres(got, facts):
         level = "P1"
         issues.append(f"connection slots {conn_pct:g}% used (over {PG_CONN_P1_PCT:g}%)")
     if disk_gb is not None:
-        if disk_gb < DISK_P0_GB:
+        p0_gb, p1_gb = disk_thresholds_for(host)
+        if disk_gb < p0_gb:
             level = "P0"
-            issues.append(f"PG data disk {disk_gb:.1f} GB free, LOW_DISK under {DISK_P0_GB} GB")
-        elif disk_gb < DISK_P1_GB:
+            issues.append(f"PG data disk {disk_gb:.1f} GB free, LOW_DISK under {p0_gb} GB")
+        elif disk_gb < p1_gb:
             if level != "P0":
                 level = "P1"
-            issues.append(f"PG data disk {disk_gb:.1f} GB free, LOW_DISK under {DISK_P1_GB} GB")
+            issues.append(f"PG data disk {disk_gb:.1f} GB free, LOW_DISK under {p1_gb} GB")
     if issues:
         return level, "; ".join(issues)
     if t_status == "stale":
@@ -1956,10 +2011,10 @@ def check_all(host):
         publish_agy_quota(host, got)
         AGY_SYNC[host] = ((got.get("telemetry_status") or ["missing"])[0], (got.get("telemetry_agy") or ["unknown"])[0])
         rows.append(("ssh", "ok", "reachable"))
-        rows += [r for r in check_resources(got, facts) if r[0] == "disk"]
+        rows += [r for r in check_resources(got, facts, host) if r[0] == "disk"]
         rows.append(("orca_liveness", *check_orca_liveness(got)))
         rows.append(("telemetry", *check_telemetry(got, facts)))
-        rows.append(("postgres", *check_postgres(got, facts)))
+        rows.append(("postgres", *check_postgres(got, facts, host)))
         rows.append(("systemd", *check_systemd(got, facts)))
         rows.append(("fleet_watch", *check_fleet_watch(got, facts)))
         rows.append(("support_bots", *check_support_bots(got)))
@@ -1972,7 +2027,7 @@ def check_all(host):
     else:
         publish_agy_quota(host, got)
         rows.append(("ssh", "ok", "reachable"))
-        rows += check_resources(got, facts)
+        rows += check_resources(got, facts, host)
         rows.append(("wrap_up", *check_wrap_up(got, facts)))
         rows.append(("worktrees", *check_worktrees(got, facts)))
         rows.append(("browsers", *check_browsers(got, facts)))
@@ -1980,7 +2035,7 @@ def check_all(host):
         rows.append(("support_bots", *check_support_bots(got)))
         rows.append(("ai_quota", *check_ai_quota(got)))
         rows.append(("telemetry", *check_telemetry(got, facts)))
-        rows.append(("postgres", *check_postgres(got, facts)))
+        rows.append(("postgres", *check_postgres(got, facts, host)))
         rows.append(("systemd", *check_systemd(got, facts)))
         rows.append(("orca_liveness", *check_orca_liveness(got)))
         rows.append(("claude", *check_claude(got, host, agents)))
@@ -2545,6 +2600,7 @@ def write_atomic(name, text):
 
 
 CONFIG = load_config()
+HOST_DISK_THRESHOLDS = load_disk_thresholds(CONFIG)
 LOCAL = ENV.get("FLEET_HEALTH_LOCAL_HOST") or socket.gethostname().split(".")[0]
 REPOS = CONFIG.get("repos", [])
 HOSTS = words(ENV.get("FLEET_HEALTH_HOSTS"))
