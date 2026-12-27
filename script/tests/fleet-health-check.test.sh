@@ -1740,6 +1740,140 @@ assert c3["level"] == "P2" and "1 unread secondary account (acct9876)" in c3["de
 PY
 no_leak 3084-unread-claude
 
+# --- Per-host disk thresholds (#3128): optional host_disk_thresholds overrides in root and PG disk checks.
+for dh in disk_ok disk_p1 disk_p0 disk_def disk_bad_zero disk_bad_neg disk_bad_str disk_cp0_p1 disk_cp0_p0 disk_p1_below_p0; do
+  healthy "$dh"
+done
+echo $((86 * 1048576)) > "$f/disk_ok/disk_kb"
+echo $((55 * 1048576)) > "$f/disk_p1/disk_kb"
+echo $((45 * 1048576)) > "$f/disk_p0/disk_kb"
+echo $((86 * 1048576)) > "$f/disk_def/disk_kb"
+echo $((86 * 1048576)) > "$f/disk_bad_zero/disk_kb"
+echo $((86 * 1048576)) > "$f/disk_bad_neg/disk_kb"
+echo $((86 * 1048576)) > "$f/disk_bad_str/disk_kb"
+echo $((45 * 1048576)) > "$f/disk_cp0_p1/disk_kb"
+echo $((35 * 1048576)) > "$f/disk_cp0_p0/disk_kb"
+echo $((45 * 1048576)) > "$f/disk_p1_below_p0/disk_kb"
+write_pg_telemetry disk_ok true 20 86 true
+write_pg_telemetry disk_p1 true 20 55 true
+write_pg_telemetry disk_p0 true 20 45 true
+write_pg_telemetry disk_def true 20 86 true
+write_pg_telemetry disk_bad_zero true 20 86 true
+write_pg_telemetry disk_bad_neg true 20 86 true
+write_pg_telemetry disk_bad_str true 20 86 true
+write_pg_telemetry disk_cp0_p1 true 20 45 true
+write_pg_telemetry disk_cp0_p0 true 20 35 true
+write_pg_telemetry disk_p1_below_p0 true 20 45 true
+cat > "$tmp/disk-config.json" <<'JSON'
+{
+  "hosts": [],
+  "repos": [],
+  "host_disk_thresholds": {
+    "DISK_OK": {"disk_p1_gb": 60},
+    "disk_p1": {"disk_p1_gb": 60},
+    "disk_p0": {"disk_p1_gb": 60},
+    "disk_bad_zero": {"disk_p1_gb": 0, "disk_p0_gb": 0},
+    "disk_bad_neg": {"disk_p1_gb": -10, "disk_p0_gb": -5},
+    "disk_bad_str": {"disk_p1_gb": "sixty", "disk_p0_gb": true},
+    "disk_cp0_p1": {"disk_p1_gb": 60, "disk_p0_gb": 40},
+    "disk_cp0_p0": {"disk_p1_gb": 60, "disk_p0_gb": 40},
+    "disk_p1_below_p0": {"disk_p1_gb": 40}
+  }
+}
+JSON
+FLEET_HEALTH_CONFIG="$tmp/disk-config.json" \
+  FLEET_HEALTH_HOSTS="disk_ok disk_p1 disk_p0 disk_def disk_bad_zero disk_bad_neg disk_bad_str disk_cp0_p1 disk_cp0_p0 disk_p1_below_p0" \
+  FLEET_HEALTH_NOW="$now_ep" run --tier fast --state "$tmp/disk3128-state.json"
+[ "$rc" = 1 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "disk threshold fast tier exits $rc"; }
+python3 - "$tmp/out/fleet-health-fast.json" <<'PY' || fail "per-host disk threshold fast tier mismatch"
+import json, sys
+r = json.load(open(sys.argv[1]))
+by = {h["host"]: {c["name"]: c for c in h["checks"]} for h in r["hosts"]}
+assert by["disk_ok"]["disk"]["level"] == "ok", by["disk_ok"]["disk"]
+assert by["disk_ok"]["postgres"]["level"] == "ok", by["disk_ok"]["postgres"]
+assert by["disk_p1"]["disk"]["level"] == "P1" and "under 60 GB" in by["disk_p1"]["disk"]["detail"], by["disk_p1"]["disk"]
+assert by["disk_p1"]["postgres"]["level"] == "P1" and "under 60 GB" in by["disk_p1"]["postgres"]["detail"], by["disk_p1"]["postgres"]
+assert by["disk_p0"]["disk"]["level"] == "P0" and "under 50 GB" in by["disk_p0"]["disk"]["detail"], by["disk_p0"]["disk"]
+assert by["disk_p0"]["postgres"]["level"] == "P0" and "under 50 GB" in by["disk_p0"]["postgres"]["detail"], by["disk_p0"]["postgres"]
+for h in ("disk_def", "disk_bad_zero", "disk_bad_neg", "disk_bad_str"):
+    assert by[h]["disk"]["level"] == "P1" and "under 100 GB" in by[h]["disk"]["detail"], (h, by[h]["disk"])
+    assert by[h]["postgres"]["level"] == "P1" and "under 100 GB" in by[h]["postgres"]["detail"], (h, by[h]["postgres"])
+assert by["disk_cp0_p1"]["disk"]["level"] == "P1" and "under 60 GB" in by["disk_cp0_p1"]["disk"]["detail"], by["disk_cp0_p1"]["disk"]
+assert by["disk_cp0_p1"]["postgres"]["level"] == "P1" and "under 60 GB" in by["disk_cp0_p1"]["postgres"]["detail"], by["disk_cp0_p1"]["postgres"]
+assert by["disk_cp0_p0"]["disk"]["level"] == "P0" and "under 40 GB" in by["disk_cp0_p0"]["disk"]["detail"], by["disk_cp0_p0"]["disk"]
+assert by["disk_cp0_p0"]["postgres"]["level"] == "P0" and "under 40 GB" in by["disk_cp0_p0"]["postgres"]["detail"], by["disk_cp0_p0"]["postgres"]
+assert by["disk_p1_below_p0"]["disk"]["level"] == "P0" and "under 50 GB" in by["disk_p1_below_p0"]["disk"]["detail"], by["disk_p1_below_p0"]["disk"]
+assert by["disk_p1_below_p0"]["postgres"]["level"] == "P0" and "under 50 GB" in by["disk_p1_below_p0"]["postgres"]["detail"], by["disk_p1_below_p0"]["postgres"]
+PY
+
+# Deep tier applies the same per-host disk overrides for both root disk and PG data disk.
+FLEET_HEALTH_CONFIG="$tmp/disk-config.json" \
+  FLEET_HEALTH_HOSTS="disk_ok disk_p1 disk_p0 disk_def" \
+  FLEET_HEALTH_NOW="$now_ep" run --state "$tmp/disk3128-deep-state.json"
+[ "$rc" = 1 ] || fail "disk threshold deep tier exits $rc"
+python3 - "$tmp/out/fleet-health-daily.json" <<'PY' || fail "per-host disk threshold deep tier mismatch"
+import json, sys
+r = json.load(open(sys.argv[1]))
+by = {h["host"]: {c["name"]: c for c in h["checks"]} for h in r["hosts"]}
+assert by["disk_ok"]["disk"]["level"] == "ok", by["disk_ok"]["disk"]
+assert by["disk_ok"]["postgres"]["level"] == "ok", by["disk_ok"]["postgres"]
+assert by["disk_p1"]["disk"]["level"] == "P1" and "under 60 GB" in by["disk_p1"]["disk"]["detail"], by["disk_p1"]["disk"]
+assert by["disk_p1"]["postgres"]["level"] == "P1" and "under 60 GB" in by["disk_p1"]["postgres"]["detail"], by["disk_p1"]["postgres"]
+assert by["disk_p0"]["disk"]["level"] == "P0" and "under 50 GB" in by["disk_p0"]["disk"]["detail"], by["disk_p0"]["disk"]
+assert by["disk_p0"]["postgres"]["level"] == "P0" and "under 50 GB" in by["disk_p0"]["postgres"]["detail"], by["disk_p0"]["postgres"]
+assert by["disk_def"]["disk"]["level"] == "P1" and "under 100 GB" in by["disk_def"]["disk"]["detail"], by["disk_def"]["disk"]
+assert by["disk_def"]["postgres"]["level"] == "P1" and "under 100 GB" in by["disk_def"]["postgres"]["detail"], by["disk_def"]["postgres"]
+PY
+
+# Invalid disk_p0_gb falls back to 50 GB P0 when free space is under 50 GB.
+echo $((45 * 1048576)) > "$f/disk_bad_zero/disk_kb"
+write_pg_telemetry disk_bad_zero true 20 45 true
+FLEET_HEALTH_CONFIG="$tmp/disk-config.json" \
+  FLEET_HEALTH_HOSTS="disk_bad_zero" \
+  FLEET_HEALTH_NOW="$now_ep" run --tier fast --state "$tmp/disk3128-p0fb-state.json"
+[ "$rc" = 1 ] || fail "invalid disk_p0_gb fallback exits $rc"
+python3 - "$tmp/out/fleet-health-fast.json" <<'PY' || fail "invalid disk_p0_gb did not fall back to 50 GB"
+import json, sys
+r = json.load(open(sys.argv[1]))
+by = {c["name"]: c for c in r["hosts"][0]["checks"]}
+assert by["disk"]["level"] == "P0" and "under 50 GB" in by["disk"]["detail"], by["disk"]
+assert by["postgres"]["level"] == "P0" and "under 50 GB" in by["postgres"]["detail"], by["postgres"]
+PY
+
+# Unset FLEET_HEALTH_CONFIG reads host_disk_thresholds from AGENT_STATE_DIR/fleet-config.json alongside fleet-pull.json.
+disk_state_dir="$tmp/disk-agent-state"
+mkdir -p "$disk_state_dir"
+echo '{"hosts":["miniu"],"repos":[]}' > "$disk_state_dir/fleet-pull.json"
+echo '{"host_disk_thresholds":{"miniu":{"disk_p1_gb":60}}}' > "$disk_state_dir/fleet-config.json"
+healthy miniu
+echo $((86 * 1048576)) > "$f/miniu/disk_kb"
+rc=0
+env -u FLEET_HEALTH_CONFIG -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$disk_state_dir" \
+  FLEET_HEALTH_HOSTS="miniu" FLEET_HEALTH_NOW="$now_ep" \
+  bash "$root/script/fleet-health-check.sh" --out-dir "$tmp/out" --tier fast --state "$tmp/disk3128-fc-state.json" > "$tmp/stdout" 2> "$tmp/stderr" || rc=$?
+[ "$rc" = 0 ] || { cat "$tmp/stdout" "$tmp/stderr" >&2; fail "miniu 86 GB with fleet-config.json override exits $rc"; }
+python3 - "$tmp/out/fleet-health-fast.json" <<'PY' || fail "miniu fleet-config.json override did not apply"
+import json, sys
+r = json.load(open(sys.argv[1]))
+by = {c["name"]: c for c in r["hosts"][0]["checks"]}
+assert by["disk"]["level"] == "ok", by["disk"]
+PY
+
+# Unreadable/malformed supplemental fleet-config.json warns and falls back safely to 100 GB P1.
+echo '{not-json' > "$disk_state_dir/fleet-config.json"
+rc=0
+env -u FLEET_HEALTH_CONFIG -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$disk_state_dir" \
+  FLEET_HEALTH_HOSTS="miniu" FLEET_HEALTH_NOW="$now_ep" \
+  bash "$root/script/fleet-health-check.sh" --out-dir "$tmp/out" --tier fast --state "$tmp/disk3128-fcb-state.json" > "$tmp/stdout" 2> "$tmp/stderr" || rc=$?
+[ "$rc" = 1 ] || fail "malformed fleet-config.json fallback exits $rc"
+grep -Fq "ignoring unreadable" "$tmp/stderr" || { cat "$tmp/stderr" >&2; fail "missing warning for malformed fleet-config.json"; }
+python3 - "$tmp/out/fleet-health-fast.json" <<'PY' || fail "malformed fleet-config.json did not fall back to 100 GB"
+import json, sys
+r = json.load(open(sys.argv[1]))
+by = {c["name"]: c for c in r["hosts"][0]["checks"]}
+assert by["disk"]["level"] == "P1" and "under 100 GB" in by["disk"]["detail"], by["disk"]
+PY
+
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>
   [ "$rc" = 2 ] || fail "$1 exits $rc, expected 2"

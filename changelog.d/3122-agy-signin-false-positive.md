@@ -1,0 +1,1 @@
+Fix false positive Antigravity sign-in detection in `script/agy-signin.py` (#3122): return false when any line in the inspected screen window matches `WORKING_RE` (excluding numbered menu cursors like `> 1.` and standalone braille chars on wrapped sign-in screens), and exclude `password authentication failed` from `SIGN_IN_RE`.

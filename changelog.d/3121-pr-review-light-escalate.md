@@ -1,0 +1,1 @@
+- `script/pr-review.sh`: when `REVIEW_ROLE=reviewer_light` yields no non-builder pick even after same-family fallback, escalate `REVIEW_ROLE` to `reviewer` and try `gate_pick` once while still excluding the builder pair via `--failed` and refusing self-review (#3121).
