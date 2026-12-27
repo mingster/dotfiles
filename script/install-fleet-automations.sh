@@ -25,15 +25,17 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 orca_cli=${ORCA_CLI_COMMAND:-orca}
 dry=0
+enable_coordinator=${FLEET_AUTOMATIONS_ENABLE_COORDINATOR:-0}
 action=""
 
 usage() {
   sed -n '2,12p' "$0"
   printf '\n'
-  printf '  --status     Print enabled/disabled for each fleet automation\n'
-  printf '  --install    Create or update automations (idempotent by name)\n'
-  printf '  --uninstall  Remove fleet automations by name\n'
-  printf '  --dry-run    With --install, print planned orca and launchctl commands only\n'
+  printf '  --status              Print enabled/disabled for each fleet automation\n'
+  printf '  --install             Create or update automations (idempotent by name)\n'
+  printf '  --uninstall           Remove fleet automations by name\n'
+  printf '  --dry-run             With --install, print planned orca and launchctl commands only\n'
+  printf '  --enable-coordinator  With --install on the coordinator, enable fleet-watch and team-audit jobs even if disabled\n'
 }
 
 while [ $# -gt 0 ]; do
@@ -42,6 +44,7 @@ while [ $# -gt 0 ]; do
     --install) action=install ;;
     --uninstall) action=uninstall ;;
     --dry-run) dry=1 ;;
+    --enable-coordinator) enable_coordinator=1 ;;
     -h | --help) usage; exit 0 ;;
     *) echo "install-fleet-automations: unknown option $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -877,9 +880,16 @@ case "$action" in
     host_is_coordinator "$coord_want" && enabled=1
     repo_selector=$(dotfiles_repo_selector)
     # fleet-watch is the only fleet-watch scheduler (#1838). The coordinator creates it enabled and then keeps the
-    # owner's choice; any other host keeps it disabled.
+    # owner's choice; any other host keeps it disabled. During a coordinator takeover (FLEET_AUTOMATIONS_ENABLE_COORDINATOR=1
+    # or --enable-coordinator), force it enabled on the new coordinator so a previously disabled backup entry flips on (#3108).
     fleet_watch_enabled=0
-    [ "$enabled" = 1 ] && fleet_watch_enabled=keep:1
+    if [ "$enabled" = 1 ]; then
+      if [ "$enable_coordinator" = 1 ]; then
+        fleet_watch_enabled=1
+      else
+        fleet_watch_enabled=keep:1
+      fi
+    fi
     ensure_automation fleet-watch '*/5 * * * *' "$(fleet_watch_precheck)" "$FLEET_WATCH_PRECHECK_TIMEOUT" "$fleet_watch_enabled"
     # Dropped 2026-11-23 (#1533): wrap-up runs twice a day (10:00 and 22:00, owner 2026-11-26). Drop the old 10 minute entry when a host still has it.
     automation_by_name wrap-up-scheduled >/dev/null 2>&1 && remove_by_name wrap-up-scheduled
@@ -899,9 +909,16 @@ case "$action" in
     fi
     ensure_automation fleet-health-daily '0 4,16 * * *' "$(fleet_health_daily_precheck)" "$FLEET_HEALTH_DAILY_PRECHECK_TIMEOUT" "$fleet_health_daily_enabled"
     # Owner decision 3 (2026-12-20, #2762): coordinator creates team-audit-daily and team-audit-weekly enabled
-    # and keeps the owner's choice after that; any other host creates them disabled.
+    # and keeps the owner's choice after that; any other host creates them disabled. During a coordinator takeover
+    # (FLEET_AUTOMATIONS_ENABLE_COORDINATOR=1 or --enable-coordinator), force both enabled on the new coordinator (#3108).
     team_audit_enabled=0
-    [ "$enabled" = 1 ] && team_audit_enabled=keep:1
+    if [ "$enabled" = 1 ]; then
+      if [ "$enable_coordinator" = 1 ]; then
+        team_audit_enabled=1
+      else
+        team_audit_enabled=keep:1
+      fi
+    fi
     ensure_automation team-audit-daily '30 6 * * *' "$(team_audit_daily_precheck)" "$TEAM_AUDIT_DAILY_PRECHECK_TIMEOUT" "$team_audit_enabled"
     ensure_automation team-audit-weekly '0 7 * * 1' "$(team_audit_weekly_precheck)" "$TEAM_AUDIT_WEEKLY_PRECHECK_TIMEOUT" "$team_audit_enabled"
     ensure_automation weekly-update '0 8 * * 1' "$(weekly_update_precheck)" "$WEEKLY_UPDATE_PRECHECK_TIMEOUT" keep
