@@ -24,3 +24,7 @@ Each row is a mistake the coordinator made in a real Run, and the check in `~/do
 | H1 | Heavy jobs (builds, full tsc, Playwright or regression runs, iOS test runs, emulators) and orphan simulators, emulators or dev servers ran with no one watching them or owning them. | `[H1] heavy job`: watch it until it ends, and stop it (worker-stop or kill its pid) only if it is stuck. `[H1] orphan`: clean it up on that host with the command the line names. |
 
 GitHub budget: one `gh pr list` and one `gh issue list` per repo per run. Repos come from `pr_watch.repos` in the fleet-watch config; the mailbox from each repo's `repo_roots` checkout.
+
+## Relay gate for RM config and credential asks (no automated tick check yet)
+
+Never relay any `release-manager` config, SMTP, token, or credential ask to the owner without a verified `Checked stores:` proof line covering all fleet hosts, `~/.config/`, `/opt/secrets-gate/`, `pass`, macOS Keychain item names, and sibling service configs (`templates/agent-team/docs/agents/release-manager-work.md`). If the line is missing or incomplete, bounce the ask back to `release-manager` immediately.

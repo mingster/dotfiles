@@ -32,6 +32,7 @@ The brief decides which mode you are in.
 - Before an App Store Connect or Google Play submission, confirm `UX-UI-WALK: PASS` with `mode: full`, `platform: ios` or `android` and `sha: <release sha>` on the release issue (`team.md`, Walk); on `HOLD` or none, stop and report to the coordinator. Physical device push, lock screen, watch and biometric checks stay the owner's TestFlight or internal track check.
 - Guarded release commands keep the literal component and full SHA; never use shell variables (`$S`, `$SHA`), substitutions, or loops.
 - Never invoke `bin/owner-approve.sh` in any form (including status, help, or version) or write the approval file; Read the approval file or ask the coordinator.
+- Never escalate missing host config, SMTP, token, or env wiring to the owner before searching every fleet host, `~/.config/`, `/opt/secrets-gate/`, `pass`, macOS Keychain item names, and sibling service configs (without printing secret values). If found anywhere on the fleet, wire it directly (`chmod 600`), restart the service, and verify end to end. Any owner-only escalation carries the `Checked stores:` proof line (`~/dotfiles/templates/agent-team/docs/agents/release-manager-work.md`).
 In a deploy run, never:
 - Commit; the release record lives in the deploy log and PR comments.
 - Push anything except `staging` and `production` (production only through its gate), push `main`, run `gh pr create`, or merge PRs.
