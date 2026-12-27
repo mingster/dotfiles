@@ -1110,11 +1110,21 @@ pick_reviewer() {
     # #2525: Grok is not a Strong reviewer, so the size:M backend lane skips it while another provider has room.
     [ "$size_m_backend" -eq 0 ] || pick=$(gate_pick "${cross[@]}" --avoid-provider grok "$@")
     [ -n "$pick" ] || pick=$(gate_pick "${cross[@]}" "$@")
-    # reviewer_strong has no same-family fallback in the gate: when no other family has room, pick once more
-    # without --avoid-family, with the Builder line's own pair marked failed, so it never reviews its own build.
-    if [ -z "$pick" ] && [ "$REVIEW_ROLE" = reviewer_strong ]; then
-      pick=$(gate_pick ${builder_model:+--failed "$builder_agent:$builder_model"} "$@")
-      [ -z "$pick" ] || echo "no other family has room: falling back to $(jq -r '"\(.provider) \(.model)"' <<<"$pick"), same-family-different-model" >&2
+    # When no other family has room, fall back once without --avoid-family for reviewer_strong,
+    # reviewer, and reviewer_light, marking the Builder line's own pair --failed so a model never
+    # reviews its own build (#3074).
+    if [ -z "$pick" ]; then
+      case "$REVIEW_ROLE" in
+        reviewer_strong | reviewer | reviewer_light)
+          pick=$(gate_pick ${builder_model:+${builder_agent:+--failed "$builder_agent:$builder_model"}} "$@")
+          if [ -n "$pick" ] && [ -n "$builder_agent" ] && [ -n "$builder_model" ]; then
+            if [ "$(jq -r '"\(.provider):\(.model)"' <<<"$pick")" = "$builder_agent:$builder_model" ]; then
+              pick=""
+            fi
+          fi
+          [ -z "$pick" ] || echo "no other family has room: falling back to $(jq -r '"\(.provider) \(.model)"' <<<"$pick"), same-family-different-model" >&2
+          ;;
+      esac
     fi
   fi
   if [ -z "$pick" ]; then

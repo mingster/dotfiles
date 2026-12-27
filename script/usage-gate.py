@@ -322,13 +322,24 @@ def claude_combined(ceiling, reserve, now):
     if not accounts:
         return None
     active_key = accounts["active_id"] or "system"
-    readings = [r for k, r in [(active_key, accounts["active"]), *((o["id"], o) for o in accounts["others"])]
-                if k not in accounts["out"]]
+    all_entries = [(active_key, accounts["active"]), *((o["id"], o) for o in accounts["others"])]
+    readings = [r for k, r in all_entries if k not in accounts["out"]]
     rooms = [max(ceiling - r["pct"], 0.0) for r in readings]
     per_day = sum(room / (max((float(r["resets_at"]) - now) / 86400, MIN_DAYS) if r.get("resets_at") else 7.0)
                   for room, r in zip(rooms, readings))
-    return {"accounts": 1 + len(accounts["others"]), "headroom": round(max(sum(rooms) - reserve, 0.0), 1),
-            "pace": round(per_day, 1), "unread": accounts["unread"]}
+    out = {"accounts": len(all_entries), "headroom": round(max(sum(rooms) - reserve, 0.0), 1),
+           "pace": round(per_day, 1), "unread": accounts["unread"]}
+    if len(all_entries) > 1:
+        # Raw exhaustion uses pct alone (no reserve) so running workers never look like exhausted quota.
+        out["all_accounts_exhausted"] = all(k in accounts["out"] or r["pct"] >= ceiling for k, r in all_entries)
+        future_resets = []
+        for _k, r in all_entries:
+            rt = epoch(r.get("resets_at"))
+            if rt is not None and math.isfinite(rt) and rt > now:
+                future_resets.append(rt)
+        if future_resets:
+            out["earliest_resets_at"] = min(future_resets)
+    return out
 
 
 def claude_reading(path=None):
@@ -1373,42 +1384,151 @@ def antigravity_result(pools, ceiling, now, model=None, pool=None, reserve=0.0, 
     return result
 
 
-def active_pause(provider, model, now):
-    """The config pause covering this provider (or its model family when match_family is true), or None.
-    It lasts until local midnight starting `until`."""
-    pauses = load_config().get("pauses", [])
+def runtime_pauses_path():
+    """Optional host-local runtime pause file path (overridable via USAGE_GATE_RUNTIME_PAUSES)."""
+    env = os.environ.get("USAGE_GATE_RUNTIME_PAUSES")
+    if env is not None:
+        return env
+    return os.path.join(
+        os.environ.get("XDG_STATE_HOME") or (HOME + "/.local/state"),
+        "agent-team", "usage-gate-runtime-pauses.json",
+    )
+
+
+def load_runtime_pauses():
+    """Return (entries, error_str) from the host-local runtime pause JSON file.
+    Missing file -> ([], None). Unreadable or invalid JSON -> ([], reason) so callers fail closed."""
+    path = runtime_pauses_path()
+    if not path:
+        return [], None
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return [], None
+    except (OSError, ValueError) as exc:
+        return [], f"runtime pause file unreadable or invalid JSON ({type(exc).__name__})"
+    if isinstance(data, dict):
+        pauses = data.get("pauses", [])
+    elif isinstance(data, list):
+        pauses = data
+    else:
+        return [], "runtime pause file must be a JSON object or list"
     if not isinstance(pauses, list):
-        return None
-    today = datetime.fromtimestamp(now).date()
-    family_name = None
-    for pause in pauses:
-        if not isinstance(pause, dict):
-            continue
-        target, until = pause.get("provider"), pause.get("until")
-        if not isinstance(target, str) or not isinstance(until, str):
-            continue
+        return [], "runtime pause file pauses field must be a list"
+    return [{**item, "_source": path} for item in pauses if isinstance(item, dict)], None
+
+
+def _pause_until_epoch(pause, now=None):
+    """Return (until_epoch, label, is_date_only) for a pause entry, or (None, None, False) if invalid.
+    Accepts YYYY-MM-DD (local midnight starting that date), ISO-8601 timestamp, or numeric epoch."""
+    raw = pause.get("until")
+    if raw is None or isinstance(raw, bool):
+        return None, None, False
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if not math.isfinite(val) or val <= 0:
+            return None, None, False
+        return val, local(val), False
+    if not isinstance(raw, str):
+        return None, None, False
+    text = raw.strip()
+    if not text:
+        return None, None, False
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
         try:
-            until_dt = datetime.strptime(until, "%Y-%m-%d")
-            until_dt.timestamp()
+            until_dt = datetime.strptime(text, "%Y-%m-%d")
+            ts = until_dt.timestamp()
         except (ValueError, OverflowError, OSError):
+            return None, None, False
+        if until_dt.strftime("%Y-%m-%d") != text:
+            return None, None, False
+        return ts, text, True
+    ts = epoch(text)
+    if ts is None or not math.isfinite(ts) or ts <= 0:
+        return None, None, False
+    return ts, text, False
+
+
+def _pause_matches(pause, provider, model, pool=None):
+    target = pause.get("provider")
+    if not isinstance(target, str) or not target:
+        return False
+    if target == provider:
+        pause_pool = pause.get("pool")
+        if pause_pool is None:
+            return True
+        if provider == "antigravity":
+            eff_pool = pool or (antigravity_pool(model) if model else None)
+            return eff_pool is not None and pause_pool == eff_pool
+        return False
+    if provider.startswith("antigravity/"):
+        eff_pool = provider.split("/", 1)[1]
+        if target == "antigravity":
+            pause_pool = pause.get("pool")
+            return pause_pool is None or pause_pool == eff_pool
+    if provider == "antigravity":
+        eff_pool = pool or (antigravity_pool(model) if model else None)
+        if eff_pool and target == f"antigravity/{eff_pool}":
+            return True
+    if pause.get("match_family") is True:
+        family_name = model_family(provider, model)
+        if family_name is not None and target == family_name:
+            return True
+    return False
+
+
+def active_pause(provider, model, now, pool=None):
+    """The active pause (merged from config and optional host-local runtime pauses) covering this
+    provider/pool (or its model family when match_family is true), or None.
+    When multiple pauses match, returns the one expiring latest. Corrupt runtime pause JSON fails closed."""
+    runtime_entries, runtime_err = load_runtime_pauses()
+    if runtime_err:
+        return {"provider": provider, "reason": runtime_err,
+                "_source": runtime_pauses_path(), "_corrupt": True}
+    cfg_pauses = load_config().get("pauses", [])
+    all_pauses = []
+    if isinstance(cfg_pauses, list):
+        all_pauses.extend(p for p in cfg_pauses if isinstance(p, dict))
+    all_pauses.extend(runtime_entries)
+    today = datetime.fromtimestamp(now).date()
+    best = None
+    best_until = -1.0
+    for pause in all_pauses:
+        until_ts, _label, is_date_only = _pause_until_epoch(pause, now)
+        if until_ts is None:
             continue
-        if until_dt.strftime("%Y-%m-%d") != until or today >= until_dt.date():
+        if is_date_only:
+            if today >= datetime.fromtimestamp(until_ts).date():
+                continue
+        elif now >= until_ts:
             continue
-        if target == provider:
-            return pause
-        if pause.get("match_family") is True:
-            if family_name is None:
-                family_name = model_family(provider, model)
-            if family_name is not None and target == family_name:
-                return pause
-    return None
+        if _pause_matches(pause, provider, model, pool=pool) and until_ts > best_until:
+            best = pause
+            best_until = until_ts
+    return best
 
 
 def paused_result(provider, pause):
-    until = datetime.strptime(pause["until"], "%Y-%m-%d").timestamp()
-    reason = f"paused until {pause['until']}" + (f": {pause['reason']}" if pause.get("reason") else "")
-    return {"provider": provider, "verdict": "blocked", "reason": reason, "source": CONFIG,
-            "reading_age_min": None, "blocked_until": until, "blocked_until_local": local(until)}
+    source = pause.get("_source") or CONFIG
+    is_runtime = bool(pause.get("_source"))
+    if pause.get("_corrupt"):
+        return {"provider": provider, "verdict": "blocked",
+                "reason": pause.get("reason") or "runtime pause file unreadable or invalid JSON",
+                "source": source, "reading_age_min": None, "paused": True,
+                "runtime_pause": True, "runtime_pause_error": True}
+    until, label, _is_date_only = _pause_until_epoch(pause)
+    if until is None:
+        return {"provider": provider, "verdict": "blocked",
+                "reason": pause.get("reason") or "invalid pause entry",
+                "source": source, "reading_age_min": None, "paused": True,
+                **({"runtime_pause": True} if is_runtime else {})}
+    reason = f"paused until {label}" + (f": {pause['reason']}" if pause.get("reason") else "")
+    res = {"provider": provider, "verdict": "blocked", "reason": reason, "source": source,
+           "reading_age_min": None, "paused": True, "blocked_until": until, "blocked_until_local": local(until)}
+    if is_runtime:
+        res["runtime_pause"] = True
+    return res
 
 
 def _host_state_dir(host):
@@ -1612,10 +1732,19 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
     live_clock = now is None
     now = time.time() if live_clock else now
     pause = active_pause(provider, model, now)
-    if pause:
-        return paused_result(provider, pause)
     if ceiling is None:
         ceiling = ceiling_for(provider, role)
+    if pause:
+        # Never let a host-local runtime pause block a multi-account Claude setup when another account has headroom.
+        if provider == "claude" and pause.get("_source") and not pause.get("_corrupt"):
+            accts = orca_claude_accounts()
+            if accts and accts["others"]:
+                active_key = accts["active_id"] or "system"
+                all_entries = [(active_key, accts["active"]), *((o["id"], o) for o in accts["others"])]
+                if any(k not in accts["out"] and r["pct"] < ceiling for k, r in all_entries):
+                    pause = None
+        if pause:
+            return paused_result(provider, pause)
     if provider == "grok":
         return grok_result(host, max_live)
     if provider == "claude" and (remote := remote_host(host)):
@@ -2416,11 +2545,16 @@ def main(argv=None):
     target_host = a.host[0] if len(a.host) == 1 else None
     for name in names:
         if name == "antigravity" and a.cmd == "show":
+            now = time.time()
             pools = READERS[name]() or {}
             running, points = running_reserve(name, a.reserve) if pools else (None, 0.0)
-            out.extend(antigravity_result(pools, a.ceiling or ceiling_for(name, a.role), time.time(), pool=pool,
-                                         reserve=points, running=running)
-                       for pool in ("claude", "gemini-flash", "gemini-pro"))
+            for pool in ("claude", "gemini-flash", "gemini-pro"):
+                pause = active_pause(f"{name}/{pool}", None, now)
+                if pause:
+                    out.append(paused_result(f"{name}/{pool}", pause))
+                else:
+                    out.append(antigravity_result(pools, a.ceiling or ceiling_for(name, a.role), now, pool=pool,
+                                                  reserve=points, running=running))
         else:
             row = run(name, a.cap, a.ceiling, per_worker=a.reserve, model=a.model, auto=a.auto, role=a.role,
                       **({"host": target_host} if name in ("grok", "claude") and target_host else {}))
