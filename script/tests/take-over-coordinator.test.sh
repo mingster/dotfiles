@@ -95,7 +95,7 @@ fi
 
 pass=0 fail=0
 DESC=
-check() { if "$@"; then pass=$((pass + 1)); echo "ok   $DESC"; else fail=$((fail + 1)); echo "FAIL $DESC"; fi; }
+check() { if "$@"; then pass=$((pass + 1)); echo "ok   $DESC"; else fail=$((fail + 1)); echo "FAIL $DESC"; tail -n 12 "$W/out" 2>/dev/null | sed "s/^/     | /"; fi; }
 
 seed_orca_host() { # <host> <enabled:0|1> <run_id> <repo_id_dot> <repo_id_app> <other_envs...>
   local host=$1 en=$2 rid=$3 rd=$4 ra=$5
@@ -320,6 +320,9 @@ if clean[:2] == ["orchestration", "run-show"]:
     run = doc.get("runs", {}).get(rid)
     if not run:
         print(json.dumps({"ok": False, "error": {"code": "run_not_found", "message": f"Run {rid} not found"}, "_meta": {"runtimeId": doc["runtime_id"]}}))
+        sys.exit(1)
+    if run.get("error"):
+        print(json.dumps({"ok": False, "error": {"code": run["error"], "message": "test"}, "_meta": {"runtimeId": doc["runtime_id"]}}))
         sys.exit(1)
     print(json.dumps({"ok": True, "result": {"run": run}, "_meta": {"runtimeId": doc["runtime_id"]}}))
     sys.exit(0)
@@ -609,6 +612,11 @@ DESC="--demote-old with the real old host demotes it again"; check ok 'test "$rc
 : >"$W/fake/ssh.log"; tk backup-a --yes
 DESC="after --demote-old a plain re-run makes no ssh call"; check test "$rc" -eq 0 -a ! -s "$W/fake/ssh.log"
 
+touch "$W/fake/down-coordinator-a"; tk backup-a --yes --demote-old coordinator-a
+DESC="a --demote-old that could not finish prints a re-run with --demote-old"
+check ok 'test "$rc" -eq 0 && last_part | grep -q "To finish: bash .*--yes .*--demote-old coordinator-a"'
+rm "$W/fake/down-coordinator-a"
+
 # 12. hand back to the old host
 tk coordinator-a --yes
 DESC="hand back from B to A with the same command works"; check test "$rc" -eq 0 -a "$(ocoord)" = coordinator-a
@@ -686,6 +694,14 @@ chmod +x "$W/origin.git/hooks/pre-receive"
 tk backup-a --yes
 DESC="a rejected fence push is retried once and succeeds"; check ok 'test "$rc" -eq 0 -a "$(ocoord)" = backup-a && out_has "retry"'
 DESC="the retry leaves one fence commit"; check test "$(git --git-dir="$W/origin.git" log --oneline | grep -c 'takes over')" -eq 1
+world; clone_for backup-a
+printf '#!/bin/sh\nmv "%s/origin.git/HEAD" "%s/HEAD.off"\nexit 1\n' "$W" "$W" >"$W/origin.git/hooks/pre-receive"; chmod +x "$W/origin.git/hooks/pre-receive"
+tk backup-a --yes; frc=$rc
+DESC="origin lost during the fence push stops at step 4 and leaves no local commit"
+check ok 'test "$frc" -eq 1 && out_has "git fetch failed during the retry" && test "$(git -C "$W/home-backup-a/agent-state" rev-parse HEAD)" = "$(git -C "$W/home-backup-a/agent-state" rev-parse origin/main)"'
+mv "$W/HEAD.off" "$W/origin.git/HEAD"; rm "$W/origin.git/hooks/pre-receive"
+tk backup-a --yes
+DESC="the printed re-run passes once origin is back"; check test "$rc" -eq 0 -a "$(ocoord)" = backup-a
 world; clone_for backup-a
 printf '#!/bin/sh\necho "always rejected" >&2\nexit 1\n' >"$W/origin.git/hooks/pre-receive"; chmod +x "$W/origin.git/hooks/pre-receive"
 before=$(ohead); tk backup-a --yes
@@ -810,6 +826,13 @@ edit_js "$W/fake/orca-backup-a.json" 'd["runs"]["run_coord_a_1"] = {"id": "run_c
 tk backup-a --yes
 DESC="unset babysit fields stay unset"; check test "$(js "$(elon backup-a)" 'd["babysit"]')" = "{'per_pass_cap': 4}"
 DESC="a run mirrored from another host is replaced by a local one"; check test "$(js "$(elon backup-a)" 'd["runs"][0]["id"]')" = run_local_backup-a_1
+
+# a run whose home host is off is not local either
+world; clone_for backup-a; touch "$W/fake/down-coordinator-a"
+edit_js "$W/fake/orca-backup-a.json" 'd["runs"]["run_coord_a_1"] = {"error": "run_home_unreachable"}'
+tk backup-a --yes
+DESC="a run whose home host is unreachable is replaced by a local one"
+check ok 'test "$rc" -eq 0 && test "$(js "$(elon backup-a)" "[d[\"runs\"][0][\"id\"], d[\"issue_scan\"][\"run\"], d[\"babysit\"][\"run\"]]")" = "$(python3 -c "print([\"run_local_backup-a_1\"] * 3)")"'
 
 # unpushed commits or a dirty tree stop the takeover before the fence
 world; clone_for backup-a

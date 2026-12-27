@@ -298,6 +298,7 @@ if [ -n "$demote" ]; then
   [ "$(lower "$demote")" = "$(lower "$real_old")" ] ||
     stop 3 "--demote-old $demote refused: the old coordinator is '$real_old'" "$rerun --demote-old $real_old"
   target=$real_old
+  rerun="$rerun --demote-old $real_old" # nothing may be pending, so a plain re-run would skip step 5
 fi
 if [ "$already" = 0 ]; then
   blockers=
@@ -345,6 +346,8 @@ if [ "$already" = 0 ]; then
     rm -f "$state/.sync-ok"
     if ! fence_commit_push; then
       say "push rejected, fetching and retrying once"
+      # Step 2 made sure nothing local was unpushed, so this drops only the fence commit. Without it a failed fetch blocks the re-run.
+      git_s reset -q --hard origin/main || fence_failed "cannot undo the local fence commit" "inspect $state, then re-run"
       git_s fetch -q origin || fence_failed "git fetch failed during the retry" "re-run when origin is reachable"
       git_s reset -q --hard origin/main || fence_failed "cannot return to origin/main after the rejection" "inspect $state, then re-run"
       now=$(coord_name)
@@ -622,7 +625,8 @@ else:
     for run in recorded:
         result, err = orca("orchestration", "run-show", "--id", run["id"], "--full")
         if result is None:
-            unsure = unsure or ("" if err == "run_not_found" else err)
+            # Either error means the run does not live here; the second is a run whose home host is off.
+            unsure = unsure or ("" if err in ("run_not_found", "run_home_unreachable") else err)
             continue
         handle = (result.get("run") or result).get("coordinator_handle") or ""
         if handle.startswith("peer:"):  # a mirror of a run that lives on another host
