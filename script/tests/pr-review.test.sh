@@ -608,7 +608,68 @@ for builder_id in fable opus; do
   grep -q "model=$builder_id" "$tmp/posted" && fail "a $builder_id build is never reviewed by $builder_id"
   grep -q 'same-family-different-model' "$tmp/run-err" || fail "the same-family pick is reported"
 done
-rm -f "$tmp/pr-body"
+# #3074: reviewer and reviewer_light also fall back to same-family-different-model when cross-family has no room,
+# still forbidding the builder's exact agent:model pair.
+cat > "$tmp/agy" <<'F'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE/agy-args"
+cat "$FAKE/answer"
+F
+chmod +x "$tmp/agy"
+cat > "$tmp/sf-gate" <<'F'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE/gate-log"
+none() { echo '{"selected": null}'; exit 3; }
+case "$*" in *"--avoid-family"*) none ;; esac
+if [ -n "${FAKE_SF_RETURN:-}" ]; then
+  p=${FAKE_SF_RETURN%%:*} m=${FAKE_SF_RETURN#*:}
+  jq -nc --arg p "$p" --arg m "$m" '{selected: {provider: $p, model: $m, cli_args: ["--model", $m]}}'
+  exit 0
+fi
+none
+F
+chmod +x "$tmp/sf-gate"
+run_sf() {
+  local rc=0
+  rm -f "$tmp/posted" "$tmp/gate-log" "$tmp/run-err" "$tmp/agy-args"
+  FAKE="$tmp" FAKE_HEAD="$sha" PATH="$tmp:$PATH" GITHUB_REPOSITORY=fake/o \
+    REVIEW_USAGE_GATE="$tmp/sf-gate" AUTHOR_FAMILY=gemini \
+    bash "$root/script/pr-review.sh" 7 "$sha" >/dev/null 2>"$tmp/run-err" || rc=$?
+  cat "$tmp/run-err" >&2
+  return "$rc"
+}
+issue_comments_set
+printf 'Review: PASS\n' > "$tmp/answer"
+echo web/src/a.ts > "$tmp/files"
+printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=antigravity model=gemini-helium-high\n' > "$tmp/pr-body"
+FAKE_SF_RETURN="antigravity:gemini-4-neon-high" run_sf
+[ "$(wc -l < "$tmp/gate-log" | tr -d ' ')" = 2 ] || fail "reviewer with no cross-family room picks twice"
+sed -n 1p "$tmp/gate-log" | grep -q -- '--role reviewer ' || fail "standard PR picks reviewer role"
+sed -n 2p "$tmp/gate-log" | grep -q -- '--failed antigravity:gemini-helium-high' || fail "reviewer fallback marks builder pair --failed"
+grep -qE "^Review: PASS head=$sha model=gemini-4-neon-high( patch=[^ ]+)?\$" "$tmp/posted" || fail "reviewer fallback posts gemini-4-neon-high"
+grep -q 'same-family-different-model' "$tmp/run-err" || fail "reviewer fallback reports same-family-different-model"
+
+# reviewer_light (skills/demo/SKILL.md PR) with cross-family empty falls back to same-family-different-model.
+issue_comments_set
+echo skills/demo/SKILL.md > "$tmp/files"
+printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=antigravity model=gemini-4-neon-high\n' > "$tmp/pr-body"
+FAKE_SF_RETURN="antigravity:gemini-helium-high" run_sf
+[ "$(wc -l < "$tmp/gate-log" | tr -d ' ')" = 2 ] || fail "reviewer_light with no cross-family room picks twice"
+sed -n 1p "$tmp/gate-log" | grep -q -- '--role reviewer_light ' || fail "skill doc PR picks reviewer_light role"
+sed -n 2p "$tmp/gate-log" | grep -q -- '--failed antigravity:gemini-4-neon-high' || fail "reviewer_light fallback marks builder pair --failed"
+grep -qE "^Review: PASS head=$sha model=gemini-helium-high( patch=[^ ]+)?\$" "$tmp/posted" || fail "reviewer_light fallback posts gemini-helium-high"
+grep -q 'same-family-different-model' "$tmp/run-err" || fail "reviewer_light fallback reports same-family-different-model"
+
+# Negative path: even if the gate returns the builder's exact agent:model on fallback, pr-review.sh refuses it.
+issue_comments_set
+echo web/src/a.ts > "$tmp/files"
+printf '## Self-check\n```\nbash script/checks-local.sh\n```\n3 passed\n\nCloses #41\nBuilder: agent=antigravity model=gemini-helium-high\n' > "$tmp/pr-body"
+if FAKE_SF_RETURN="antigravity:gemini-helium-high" run_sf; then
+  fail "pr-review.sh must refuse to let builder's exact agent:model review its own PR"
+fi
+grep -q 'cross-family reviewer unavailable; no cold review' "$tmp/run-err" || fail "expected unavailable message when fallback matches builder pair"
+[ ! -e "$tmp/posted" ] || fail "no review posted when fallback matches builder pair"
+rm -f "$tmp/pr-body" "$tmp/sf-gate" "$tmp/agy"
 
 }
 
