@@ -711,13 +711,22 @@ def antigravity_telemetry_pools(path=None, now=None):
     return pools or None
 
 
-def antigravity_reading(fetch=None):
-    """One reading per model pool, preferring local host-telemetry.json ahead of GetUserStatus.
-    Banner-blocked pools are forced to exhausted until their reset."""
-    pools = (antigravity_telemetry_pools() if fetch is None else None) or antigravity_pools(fetch) or {}
-    now = time.time()
-    for pool, resets in read_banners(now).items():
-        pools[pool] = {"pct": 100.0, "resets_at": resets, "observed_at": now, "source": "banner"}
+def antigravity_reading(fetch=None, host=None, now=None):
+    """One reading per model pool, preferring per-host quota JSON for remote hosts, then local
+    host-telemetry.json ahead of GetUserStatus. Banner-blocked pools are forced to exhausted until reset."""
+    now = time.time() if now is None else now
+    remote = remote_host(host) if host else None
+    if fetch is None and remote:
+        status, _path, data = _per_host_agy_status(remote, now)
+        if status == "ok":
+            return data or None
+        if status == "signed_out":
+            return None
+    pools = (antigravity_telemetry_pools(now=now) if fetch is None else None) or antigravity_pools(fetch) or {}
+    if not remote:
+        pools = dict(pools)
+        for pool, resets in read_banners(now).items():
+            pools[pool] = {"pct": 100.0, "resets_at": resets, "observed_at": now, "source": "banner"}
     return pools or None
 
 
@@ -1330,12 +1339,14 @@ def last_good(provider, now, ceiling):
     return {**old, "pct": pct, "resets_at": resets}, age, usable
 
 
-def antigravity_result(pools, ceiling, now, model=None, pool=None, reserve=0.0, running=None):
+def antigravity_result(pools, ceiling, now, model=None, pool=None, reserve=0.0, running=None, host=None):
     selected = pool or antigravity_pool(model or "gemini-3.8-flash")
     reading = pools.get(selected) if selected else None
     result = {"provider": "antigravity" + ("/" + pool if pool else ""),
               "verdict": "unknown", "reason": "no reading", "policy": "paced to the pool reset",
               "source": reading_source("antigravity"), "reading_age_min": None}
+    if host:
+        result["host"] = host
     result["reading_age_min"] = ((now - epoch(reading["observed_at"])) / 60
                                   if reading and epoch(reading.get("observed_at")) is not None else None)
     if not fresh(reading, now):
@@ -1359,6 +1370,8 @@ def antigravity_result(pools, ceiling, now, model=None, pool=None, reserve=0.0, 
         resets_at_iso = reading.get("resets_at_iso")
     if reading.get("source") == "host-telemetry":
         result["source"] = "host-telemetry.json agy usage"
+    elif reading.get("source"):
+        result["source"] = reading["source"]
     result.update(verdict="blocked" if blocked else "allowed", weekly_used=reading["pct"],
                   ceiling=ceiling, reserve=reserve, running=running, resets_at=resets_at,
                   resets_local=local(resets_at),
@@ -1542,6 +1555,67 @@ def remote_claude_path(host):
     """Per-host Claude reading path under STATE/hosts/<host>/claude-rate-limits.json."""
     host_dir = _host_state_dir(host)
     return os.path.join(host_dir, "claude-rate-limits.json") if host_dir else None
+
+
+def remote_agy_path(host):
+    """Per-host Antigravity quota path under STATE/hosts/<host>/antigravity-quota.json."""
+    host_dir = _host_state_dir(host)
+    return os.path.join(host_dir, "antigravity-quota.json") if host_dir else None
+
+
+def _per_host_agy_status(host, now):
+    """Inspect STATE/hosts/<host>/antigravity-quota.json.
+
+    Returns (status, path, payload):
+      - ("invalid_host", None, None)
+      - ("missing", path, None)
+      - ("corrupt", path, None)
+      - ("stale_or_invalid", path, None)
+      - ("signed_out", path, observed_at)
+      - ("ok", path, pools_dict)
+    """
+    path = remote_agy_path(host)
+    if path is None:
+        return "invalid_host", None, None
+    if not os.path.isfile(path):
+        return "missing", path, None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError, TypeError):
+        return "corrupt", path, None
+    if not isinstance(data, dict) or data.get("schema") != 1:
+        return "stale_or_invalid", path, None
+    observed_at = epoch(data.get("generated_at_epoch"))
+    if observed_at is None:
+        observed_at = epoch(data.get("generated_at"))
+    if observed_at is None or not math.isfinite(observed_at) or not (-5 <= now - observed_at <= MAX_AGE):
+        return "stale_or_invalid", path, None
+    agy = data.get("agy")
+    if not isinstance(agy, dict):
+        return "stale_or_invalid", path, None
+    if agy.get("signed_in") is False:
+        return "signed_out", path, observed_at
+    raw_pools = agy.get("pools")
+    if raw_pools is None:
+        raw_pools = {}
+    if not isinstance(raw_pools, dict):
+        return "stale_or_invalid", path, None
+    pools = {}
+    for raw_key, entry in raw_pools.items():
+        mapped = _agy_pool_key(raw_key)
+        if mapped is None:
+            continue
+        reading = _agy_window_reading(entry, observed_at, now)
+        if reading is None:
+            continue
+        reading["source"] = path
+        if mapped == "gemini":
+            pools.setdefault("gemini-flash", dict(reading))
+            pools.setdefault("gemini-pro", dict(reading))
+        else:
+            pools[mapped] = reading
+    return "ok", path, pools
 
 
 def save_remote_claude_reading(host, pct, resets_at, observed_at, org_uuid=None):
@@ -1750,10 +1824,28 @@ def run(provider, cap, ceiling, now=None, per_worker=None, model=None, auto=Fals
     if provider == "claude" and (remote := remote_host(host)):
         return remote_claude_result(remote, cap, ceiling, now, per_worker=per_worker, auto=auto, role=role)
     if provider == "antigravity":
-        pools = READERS[provider]() or {}
+        remote = remote_host(host) if host else None
+        if READERS[provider] is antigravity_reading:
+            if remote:
+                status, path, data = _per_host_agy_status(remote, now)
+                if status == "invalid_host":
+                    return {"provider": "antigravity", "host": remote, "verdict": "unknown",
+                            "reason": f"invalid host name: {remote}", "source": STATE, "reading_age_min": None}
+                if status == "signed_out":
+                    return {"provider": "antigravity", "host": remote, "verdict": "blocked",
+                            "reason": f"agy signed out on {remote}", "source": path,
+                            "reading_age_min": round((now - data) / 60, 1), "signed_out": True}
+                if status == "ok":
+                    pools = data or {}
+                else:
+                    pools = antigravity_reading(now=now) or {}
+            else:
+                pools = antigravity_reading(now=now) or {}
+        else:
+            pools = READERS[provider]() or {}
         now = time.time() if live_clock else now
-        running, points = running_reserve(provider, per_worker) if pools else (None, 0.0)
-        return antigravity_result(pools, ceiling, now, model=model, reserve=points, running=running)
+        running, points = running_reserve(provider, per_worker, host=remote) if pools else (None, 0.0)
+        return antigravity_result(pools, ceiling, now, model=model, reserve=points, running=running, host=remote)
     today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
     midnight = local_midnight(now)
     path = f"{STATE}/{provider}.json"
@@ -2351,7 +2443,7 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
         key = (entry["provider"], _gated_model(entry))
         if key not in rows:
             rows[key] = run(entry["provider"], cap, ceiling, per_worker=per_worker, model=key[1], auto=auto,
-                            role=reported, **({"host": target} if target and entry["provider"] in ("grok", "claude") else {}),
+                            role=reported, **({"host": target} if target and entry["provider"] in ("grok", "claude", "antigravity") else {}),
                             **({"max_live": entry["max_per_host"]}
                                if entry["provider"] == "grok" and "max_per_host" in entry else {}))
             if entry["provider"] == "grok" and (bounded or (role == "qa-sdet" and (verifiers is not None or no_ui))):
@@ -2546,18 +2638,39 @@ def main(argv=None):
     for name in names:
         if name == "antigravity" and a.cmd == "show":
             now = time.time()
-            pools = READERS[name]() or {}
-            running, points = running_reserve(name, a.reserve) if pools else (None, 0.0)
+            remote = remote_host(target_host) if target_host else None
+            signed_out_path = None
+            signed_out_at = None
+            if READERS[name] is antigravity_reading:
+                if remote:
+                    status, path, data = _per_host_agy_status(remote, now)
+                    if status == "signed_out":
+                        pools = {}
+                        signed_out_path, signed_out_at = path, data
+                    elif status == "ok":
+                        pools = data or {}
+                    else:
+                        pools = antigravity_reading(now=now) or {}
+                else:
+                    pools = antigravity_reading(now=now) or {}
+            else:
+                pools = READERS[name]() or {}
+            running, points = running_reserve(name, a.reserve, host=remote) if pools else (None, 0.0)
             for pool in ("claude", "gemini-flash", "gemini-pro"):
+                if signed_out_path:
+                    out.append({"provider": f"{name}/{pool}", "host": remote, "verdict": "blocked",
+                                "reason": f"agy signed out on {remote}", "source": signed_out_path,
+                                "reading_age_min": round((now - signed_out_at) / 60, 1), "signed_out": True})
+                    continue
                 pause = active_pause(f"{name}/{pool}", None, now)
                 if pause:
                     out.append(paused_result(f"{name}/{pool}", pause))
                 else:
                     out.append(antigravity_result(pools, a.ceiling or ceiling_for(name, a.role), now, pool=pool,
-                                                  reserve=points, running=running))
+                                                  reserve=points, running=running, host=remote))
         else:
             row = run(name, a.cap, a.ceiling, per_worker=a.reserve, model=a.model, auto=a.auto, role=a.role,
-                      **({"host": target_host} if name in ("grok", "claude") and target_host else {}))
+                      **({"host": target_host} if name in ("grok", "claude", "antigravity") and target_host else {}))
             if a.cmd == "show" and name == "grok":
                 row = _annotate_grok_show(row, target_host)
             out.append(row)

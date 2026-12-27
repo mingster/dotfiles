@@ -405,4 +405,12 @@ Tests: `python3 script/tests/health-alert.test.py`, `bash script/tests/support-b
 
 `script/fleet-health-check.sh` reads `host-telemetry.json` instead of probing remote Mac keychains over SSH. Missing telemetry reports `skip`, corrupt or stale telemetry (older than 15 minutes) reports `P2` (`telemetry_corrupt` or `telemetry_stale`) and never emits a false `P1` signed out alert from a locked SSH keychain.
 
-Tests: `bash script/tests/host-telemetry.test.sh`, `bash script/tests/fleet-health-check.test.sh`, and `bash script/tests/install-fleet-automations.test.sh`.
+### Per-host Antigravity quota publishing and routing
+
+`script/fleet-health-check.sh` publishes fresh `host-telemetry.json` `agy` pool headroom into `~/.claude/state/usage-gate/hosts/<host>/antigravity-quota.json` (mode `0600`) and in Tier 1 (`--tier fast`) auto-syncs `agy-unavailable.json` (`mark` when `signed_in: false`, `clear` when `signed_in: true`). Stale, corrupt, or missing telemetry never overwrites the cache or flips `agy-unavailable.json`.
+
+* `script/usage-gate.py` `check`, `pick`, and `show` evaluate `hosts/<host>/antigravity-quota.json` when `--host <host>` names a remote host, returning `blocked` when `signed_in: false`, ignoring local `antigravity-banner.json` entries for remote hosts, and falling back cleanly to local telemetry or legacy `GetUserStatus` when the per-host file is absent, stale, or corrupt.
+* `script/worker-placement.py` accepts `--model` (or `antigravity/<model>`) and filters/ranks Antigravity candidate hosts by per-host pool headroom, skipping `0%` hosts whenever another host has headroom.
+* `script/fleet-watch.py` and `script/pr-review.sh` probe remote fleet hosts for cross-family Antigravity Claude headroom when the coordinator pool is exhausted, before degrading to same-family-different-model fallback.
+
+Tests: `bash script/tests/host-telemetry.test.sh`, `bash script/tests/fleet-health-check.test.sh`, `bash script/tests/install-fleet-automations.test.sh`, and `python3 -m unittest script/tests/test_usage_gate_per_host_agy.py`.

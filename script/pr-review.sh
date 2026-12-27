@@ -473,6 +473,28 @@ review_run_invoke() {
   : "${REVIEW_RUN_WORKDIR:?}"
   # #2534: REVIEW_RUN_ARGS is the pick's cli_args, the model and effort flags this provider's CLI takes, passed as is.
   local args=("${REVIEW_RUN_ARGS[@]}")
+  if [ -n "${REVIEW_RUN_HOST:-}" ]; then
+    if [[ ! "$REVIEW_RUN_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+      echo "pr-review: invalid remote host name: $REVIEW_RUN_HOST" >&2
+      return 1
+    fi
+    local q_agent q_args="" a prompt_f remote_cmd out errf status=0
+    q_agent=$(printf '%q' "$REVIEW_RUN_AGENT")
+    for a in "${args[@]}"; do q_args+=" $(printf '%q' "$a")"; done
+    prompt_f="$REVIEW_RUN_WORKDIR/.pr-review-prompt.txt"
+    errf=$(mktemp)
+    printf '%s' "$REVIEW_RUN_PROMPT" >"$prompt_f"
+    remote_cmd="set -euo pipefail; rdir=\$(mktemp -d); trap 'rm -rf \"\$rdir\"' EXIT; tar -xzf - -C \"\$rdir\"; p=\$(cat \"\$rdir/.pr-review-prompt.txt\"); cd \"\$rdir\"; case ${q_agent} in antigravity) \"\$HOME/dotfiles/bin/agy\"${q_args} --dangerously-skip-permissions -p \"\$p\" ;; claude) claude -p \"\$p\"${q_args} --allowedTools Read,Grep,Glob --disallowedTools Bash,Edit,Write,WebFetch,WebSearch ;; *) exit 1 ;; esac"
+    out=$(tar -czf - -C "$REVIEW_RUN_WORKDIR" . | "${PR_REVIEW_SSH:-ssh}" -o BatchMode=yes -o ConnectTimeout=8 "$REVIEW_RUN_HOST" "bash -c $(printf '%q' "$remote_cmd")" 2>"$errf") || status=$?
+    rm -f "$prompt_f"
+    printf '%s\n' "$out"
+    cat "$errf" >&2
+    rm -f "$errf"
+    if [ "$status" -eq 75 ]; then
+      status=1
+    fi
+    return "$status"
+  fi
   case "$REVIEW_RUN_AGENT" in
     claude)
       (cd "$REVIEW_RUN_WORKDIR" && claude -p "$REVIEW_RUN_PROMPT" "${args[@]}" \
@@ -1087,11 +1109,111 @@ if review_is_non_ui "$names"; then no_ui_flag=--no-ui; fi
 builder_agent=$(jq -r '.body // ""' "$work/pr.json" | tr -d '\r' | sed -n 's/^Builder: agent=\([^ ]*\) model=.*$/\1/p' | head -1)
 builder_model=$(jq -r '.body // ""' "$work/pr.json" | tr -d '\r' | sed -n 's/^Builder: agent=[^ ]* model=\([^ ]*\).*$/\1/p' | head -1)
 review_failed=() # #2534: --failed <provider:model> for each reviewer that failed or timed out with no verdict
+review_failed_hosts=() # remote hosts that already failed during this review
+review_host=""
 # One gate pick; prints the selected candidate as JSON, or nothing. Extra arguments go to the gate.
 gate_pick() {
   "$gate" pick --role "$REVIEW_ROLE" --json ${no_ui_flag:+"$no_ui_flag"} \
     ${review_failed[@]+"${review_failed[@]}"} "$@" 2> >(grep 'same-family-different-model' >&2) |
     jq -ce '.selected // empty | select(.provider and .model and (.cli_args | type == "array"))' 2>/dev/null || true
+}
+# Probe remote fleet hosts for a cross-family reviewer with headroom before degrading to same-family fallback.
+pick_remote_reviewer() {
+  python3 - "$gate" "$REVIEW_ROLE" "$PR_REVIEW_DIR" "${no_ui_flag:-}" "${review_failed_hosts[*]-}" "$@" <<'PY'
+import importlib.util, json, math, os, re, socket, subprocess, sys
+
+gate, role, review_dir, no_ui_flag, failed_hosts_raw, *extra = sys.argv[1:]
+failed_hosts = {h.lower() for h in failed_hosts_raw.split() if h}
+host_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+this_host = socket.gethostname().split(".")[0].lower()
+
+cfg = {}
+cfg_path = os.path.expanduser(os.environ.get("FLEET_WATCH_CONFIG") or "~/.config/fleet-watch/config.json")
+if os.path.isfile(cfg_path):
+    try:
+        with open(cfg_path, encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            cfg = loaded
+    except (OSError, ValueError):
+        cfg = {}
+
+raw_env = os.environ.get("PR_REVIEW_REMOTE_HOSTS", "")
+if raw_env.strip():
+    candidates = [h for h in re.split(r"[\s,]+", raw_env.strip()) if h]
+else:
+    host_caps = cfg.get("host_caps") if isinstance(cfg.get("host_caps"), dict) else {}
+    placement = cfg.get("worker_placement") if isinstance(cfg.get("worker_placement"), dict) else {}
+    order = placement.get("order") if isinstance(placement.get("order"), list) else []
+    candidates = [h for h in order if isinstance(h, str) and h in host_caps]
+    candidates += [h for h in host_caps if isinstance(h, str) and h not in candidates]
+
+local_host = str(cfg.get("local_host") or "").strip().lower()
+remotes = []
+seen = set()
+for raw in candidates:
+    name = raw.strip()
+    low = name.lower()
+    if not name or not host_re.fullmatch(name):
+        continue
+    if low in ("local", local_host, this_host) or low in failed_hosts or low in seen:
+        continue
+    seen.add(low)
+    remotes.append(name)
+
+if not remotes:
+    raise SystemExit(1)
+
+agy_usable = lambda _a, _h, _c=None: True
+agy_path = os.path.join(review_dir, "agy-signin.py")
+if os.path.isfile(agy_path):
+    try:
+        spec = importlib.util.spec_from_file_location("agy_signin_pr_review", agy_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        agy_usable = mod.usable
+    except Exception:
+        pass
+
+best = None
+for idx, rhost in enumerate(remotes):
+    cmd = [gate, "pick", "--role", role, "--json", "--host", rhost]
+    if no_ui_flag:
+        cmd.append(no_ui_flag)
+    cmd.extend(extra)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+        data = json.loads(proc.stdout or "")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        continue
+    if not isinstance(data, dict):
+        continue
+    sel = data.get("selected")
+    if not isinstance(sel, dict):
+        continue
+    prov = sel.get("provider")
+    model = sel.get("model")
+    cli_args = sel.get("cli_args")
+    if not prov or not model or not isinstance(cli_args, list):
+        continue
+    if prov in ("grok", "cursor") or sel.get("same_family_fallback"):
+        continue
+    if sel.get("verdict") not in ("allowed", None):
+        continue
+    if prov == "antigravity" and not agy_usable("antigravity", rhost, cfg):
+        continue
+    hr = sel.get("headroom")
+    hr_val = float(hr) if not isinstance(hr, bool) and isinstance(hr, (int, float)) and math.isfinite(float(hr)) else None
+    if hr_val is not None and hr_val <= 0:
+        continue
+    rank = (0 if prov == "claude" else 1, 0 if hr_val is not None else 1, -(hr_val if hr_val is not None else 0.0), idx)
+    if best is None or rank < best[0]:
+        best = (rank, rhost, sel)
+
+if best is None:
+    raise SystemExit(1)
+print(f"{best[1]}\t{json.dumps(best[2])}")
+PY
 }
 # Sets review_agent, review_model and review_args from a selected candidate.
 adopt_pick() { # <selected json>
@@ -1105,11 +1227,22 @@ adopt_pick() { # <selected json>
 # Picks the reviewer from the gate, skipping every pair in review_failed and the extra --failed arguments. With
 # pick_soft=1 an empty pick returns 1 instead of ending the run.
 pick_reviewer() {
-  local pick="" cross=(--avoid-family "$author_family" ${builder_model:+--avoid-model "$builder_model"})
+  local pick="" remote_pick="" cross=(--avoid-family "$author_family" ${builder_model:+--avoid-model "$builder_model"})
+  review_host=""
   if [ -x "$gate" ] || [ -f "$gate" ]; then
     # #2525: Grok is not a Strong reviewer, so the size:M backend lane skips it while another provider has room.
     [ "$size_m_backend" -eq 0 ] || pick=$(gate_pick "${cross[@]}" --avoid-provider grok "$@")
     [ -n "$pick" ] || pick=$(gate_pick "${cross[@]}" "$@")
+    # When local cross-family reviewers are exhausted, check remote fleet hosts with headroom
+    # before degrading to same-family-different-model fallback (#3082).
+    if [ -z "$pick" ]; then
+      remote_pick=$(pick_remote_reviewer "${cross[@]}" "$@" || true)
+      if [ -n "$remote_pick" ]; then
+        review_host=${remote_pick%%$'\t'*}
+        pick=${remote_pick#*$'\t'}
+        echo "pr-review: routing review to remote host $review_host (local pool exhausted)" >&2
+      fi
+    fi
     # When no other family has room, fall back once without --avoid-family for reviewer_strong,
     # reviewer, and reviewer_light, marking the Builder line's own pair --failed so a model never
     # reviews its own build (#3074).
@@ -1146,6 +1279,7 @@ pick_reviewer
 # marks other pairs --failed, at most 4 pick calls, and keeps the first pick when the gate never returns it.
 if [ -n "$prefer_pair" ] && [ "$review_agent:$review_model" != "$prefer_pair" ]; then
   first_pick=$review_pick
+  first_host=$review_host
   walk_failed=()
   pick_calls=1
   while [ "$review_agent:$review_model" != "$prefer_pair" ] && [ "$pick_calls" -lt 4 ]; do
@@ -1154,6 +1288,7 @@ if [ -n "$prefer_pair" ] && [ "$review_agent:$review_model" != "$prefer_pair" ];
     pick_soft=1 pick_reviewer "${walk_failed[@]}" || break
   done
   if [ "$review_agent:$review_model" != "$prefer_pair" ]; then
+    review_host=$first_host
     adopt_pick "$first_pick"
   else
     echo "fix round: same reviewer $prefer_pair as the earlier FAIL" >&2
@@ -1255,6 +1390,7 @@ run_cold_review() {
   REVIEW_RUN_ARGS=("${review_args[@]}")
   REVIEW_RUN_PROMPT=$prompt
   REVIEW_RUN_WORKDIR=$work
+  REVIEW_RUN_HOST=${review_host:-}
   run_reviewer_walled
 }
 
@@ -1283,17 +1419,22 @@ cold_review() {
     answer=$(run_cold_review) || rc=$?
     invoke_s=$((invoke_s + $(now_s) - phase_started))
     [ "$rc" -ne 0 ] || return 0
-    review_failed+=(--failed "$review_agent:$review_model")
+    if [ -n "${review_host:-}" ]; then
+      review_failed_hosts+=("$review_host")
+    else
+      review_failed+=(--failed "$review_agent:$review_model")
+    fi
     timing_result=no_reviewer
     if [ "$rc" -eq 124 ]; then
       timeouts=$((timeouts + 1))
       timing_result=timeout
-      echo "reviewer $review_agent $review_model timed out; falling back to the next reviewer" >&2
+      echo "reviewer $review_agent $review_model${review_host:+ on $review_host} timed out; falling back to the next reviewer" >&2
     elif [ "$rc" -eq 75 ]; then
-      echo "reviewer pool exhausted ($review_agent $review_model); re-picking once without it" >&2
+      echo "reviewer pool exhausted ($review_agent $review_model${review_host:+ on $review_host}); re-picking once without it" >&2
     else
-      echo "reviewer $review_agent $review_model failed (exit $rc); falling back to the next reviewer" >&2
+      echo "reviewer $review_agent $review_model${review_host:+ on $review_host} failed (exit $rc); falling back to the next reviewer" >&2
     fi
+    local prev_host=${review_host:-}
     budget_allows_attempt || return 1
     phase_started=$(now_s)
     rc=0
@@ -1303,12 +1444,19 @@ cold_review() {
       echo "no other reviewer to fall back to; no cold review" >&2
       return 1
     }
-    case " ${review_failed[*]} " in
-      *" --failed $review_agent:$review_model "*)
-        echo "the gate named $review_agent $review_model again; no cold review" >&2
+    if [ -n "${review_host:-}" ]; then
+      if [ "$review_host" = "$prev_host" ]; then
+        echo "the gate named remote host $review_host again; no cold review" >&2
         return 1
-        ;;
-    esac
+      fi
+    else
+      case " ${review_failed[*]} " in
+        *" --failed $review_agent:$review_model "*)
+          echo "the gate named $review_agent $review_model again; no cold review" >&2
+          return 1
+          ;;
+      esac
+    fi
   done
 }
 

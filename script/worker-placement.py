@@ -728,6 +728,43 @@ def claude_gate_verdict(environment: str | None) -> str | None:
     return verdict
 
 
+def antigravity_gate_status(environment: str | None, model: str | None = None) -> tuple[str | None, float | None, bool]:
+    """(verdict, headroom, blind) from usage-gate check for an Antigravity host and model pool.
+
+    Returns (None, None, False) with a warning when the gate binary fails unexpectedly.
+    """
+    cli = os.environ.get('USAGE_GATE_CLI') or str(Path(__file__).resolve().parent / 'usage-gate.py')
+    cmd = [sys.executable, cli, 'check', '--provider', 'antigravity']
+    if model:
+        cmd += ['--model', model]
+    if environment:
+        cmd += ['--host', environment]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=GATE_CHECK_TIMEOUT, check=False)
+    except (subprocess.TimeoutExpired, OSError):
+        return 'unknown', None, False
+    verdict = {0: 'allowed', 3: 'blocked', 4: 'unknown'}.get(proc.returncode)
+    if verdict is None:
+        print('worker-placement: warning: antigravity usage gate check failed (exit %s); placing by load only' % proc.returncode, file=sys.stderr)
+        return None, None, False
+    headroom: float | None = None
+    blind = False
+    raw = (proc.stdout or '').strip()
+    if raw:
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict):
+            if payload.get('verdict') in ('allowed', 'blocked', 'unknown'):
+                verdict = payload['verdict']
+            hr = payload.get('headroom')
+            if not isinstance(hr, bool) and isinstance(hr, (int, float)) and math.isfinite(float(hr)):
+                headroom = float(hr)
+            blind = bool(payload.get('blind'))
+    return verdict, headroom, blind
+
+
 def load_agy_signin():
     path = Path(__file__).resolve().parent / 'agy-signin.py'
     spec = importlib.util.spec_from_file_location('agy_signin_for_placement', path)
@@ -1030,12 +1067,13 @@ def pick_host(
     agent: str | None = None,
     repo_path: str | None = None,
     tier: str | None = None,
+    model: str | None = None,
 ) -> dict:
     """Pick a host. With record, hold a lock and remember the start for the recent window.
-    With agent, a host that agent cannot start on (antigravity signed out, outside grok_hosts, or failing the
-    claude usage gate when another candidate passes) is skipped (#1966, #2374, #2981)."""
+    With agent, a host that agent cannot start on (antigravity signed out or pool exhausted, outside grok_hosts,
+    or failing the claude usage gate when another candidate passes) is skipped (#1966, #2374, #2981, #3082)."""
     if not record:
-        return _pick_host(config, spec_path, repo_selector, [], agent, repo_path=repo_path, tier=tier)
+        return _pick_host(config, spec_path, repo_selector, [], agent, repo_path=repo_path, tier=tier, model=model)
     path = recent_file_path(config)
     window = recent_start_seconds(config)
     try:
@@ -1043,11 +1081,11 @@ def pick_host(
         lock = open(str(path) + '.lock', 'a', encoding='utf-8')
     except OSError as exc:
         print('worker-placement: recent starts unavailable (%s)' % exc, file=sys.stderr)
-        return _pick_host(config, spec_path, repo_selector, [], agent, repo_path=repo_path, tier=tier)
+        return _pick_host(config, spec_path, repo_selector, [], agent, repo_path=repo_path, tier=tier, model=model)
     with lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         rows = read_recent(path, window, time.time())
-        result = _pick_host(config, spec_path, repo_selector, rows, agent, repo_path=repo_path, tier=tier)
+        result = _pick_host(config, spec_path, repo_selector, rows, agent, repo_path=repo_path, tier=tier, model=model)
         if result.get('ok'):
             row = claim_row(result['host'], spec_path, tier)
             result['claim'] = row['id']
@@ -1069,6 +1107,7 @@ def _pick_host(
     agent: str | None = None,
     repo_path: str | None = None,
     tier: str | None = None,
+    model: str | None = None,
 ) -> dict:
     kind = task_kind(spec_path)
     roles = host_roles(config)
@@ -1112,7 +1151,7 @@ def _pick_host(
             return {'ok': False, 'reason': 'no eligible fleet host is listed under android_hosts (light-only hosts never take an Android device)'}
     if not hosts:
         return {'ok': False, 'reason': 'no eligible fleet hosts for this task'}
-    if (agent or '').lower() in ('antigravity', 'agy'):  # only antigravity has a per host sign-in (agy-signin.py usable)
+    if (agent or '').lower().split('/', 1)[0] in ('antigravity', 'agy'):  # only antigravity has a per host sign-in (agy-signin.py usable)
         usable = load_agy_signin().usable
         signed_in = []
         for host in hosts:
@@ -1253,6 +1292,38 @@ def _pick_host(
             print('worker-placement: skip %s (claude usage gate: %s)' % (name, verdict), file=sys.stderr)
         else:
             print('worker-placement: no eligible host passes the claude usage gate; placing by load', file=sys.stderr)
+    agent_family, _, agent_model_part = (agent or '').strip().partition('/')
+    effective_model = model or (agent_model_part.strip() or None)
+    if agent_family.lower() in ('antigravity', 'agy') and effective_model and len(candidates) > 1:
+        allowed_agy: list[tuple[tuple, float | None, bool]] = []
+        gate_broken = False
+        for candidate in sorted(candidates):
+            name = candidate[4]
+            verdict, headroom_val, is_blind = antigravity_gate_status(
+                None if name == local_host else name, model=effective_model
+            )
+            if verdict is None:
+                gate_broken = True
+                break
+            if verdict == 'allowed':
+                allowed_agy.append((candidate, headroom_val, is_blind))
+            else:
+                print('worker-placement: skip %s (antigravity usage gate: %s)' % (name, verdict), file=sys.stderr)
+        if not gate_broken:
+            if allowed_agy:
+                if weight_heavy and any(item[0][9] >= BIG_HOST_CORES for item in allowed_agy):
+                    allowed_agy = [item for item in allowed_agy if not item[0][0]]
+                best = min(
+                    allowed_agy,
+                    key=lambda item: (
+                        0 if item[1] is not None else 1,
+                        -(item[1] if item[1] is not None else 0.0),
+                        item[0],
+                    ),
+                )[0]
+                candidates = [best]
+            else:
+                print('worker-placement: no eligible host passes the antigravity usage gate; placing by load', file=sys.stderr)
     if weight_heavy and any(c[9] >= BIG_HOST_CORES for c in candidates):
         # #2671: a heavy job leaves small hosts to light work while a big host has room.
         candidates = [c for c in candidates if not c[0]]
@@ -1490,7 +1561,7 @@ def cmd_pick(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     result = pick_host(cfg, spec, args.repo, record=args.record, agent=args.agent, repo_path=args.repo_path,
-                       tier=args.tier)
+                       tier=args.tier, model=args.model)
     if args.json:
         print(json.dumps(result, separators=(',', ':')))
     else:
@@ -1602,8 +1673,9 @@ def main() -> int:
     pick.add_argument('--record', action='store_true', help='Remember this start so the next pick counts it')
     pick.add_argument(
         '--agent', default=None,
-        help='Skip hosts this agent cannot start on (antigravity signed out, grok_hosts, or claude usage gate)',
+        help='Skip hosts this agent cannot start on (antigravity signed out or pool exhausted, grok_hosts, or claude usage gate)',
     )
+    pick.add_argument('--model', default=None, help='Model id used to rank Antigravity candidate hosts by pool headroom')
     pick.add_argument('--tier', default=None, help='Builder tier; strong makes a builder job heavy weight (#2671)')
     pick.set_defaults(func=cmd_pick)
     unrecord = sub.add_parser('unrecord', help='Forget the newest recorded start on a host (a start that failed early)')

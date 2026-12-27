@@ -1152,6 +1152,66 @@ FLEET_HEALTH_HOSTS=aiqhost run --check
 said "| support_bots | ok |"
 unset SUPPORT_BOT_HEALTH_USAGE_GATE USAGE_GATE_RUNTIME_PAUSES
 
+# --- Tier 1 fast publishes per-host antigravity-quota.json and auto-syncs agy-unavailable (#3082).
+ug_state="$tmp/ug-state-t1"
+agy_sync_log="$tmp/agy-sync.log"
+cat > "$tmp/agy-signin-t1" <<EOF
+#!/usr/bin/env bash
+printf '%s %s\n' "\${1:-}" "\${2:-}" >> "$agy_sync_log"
+exit 0
+EOF
+chmod +x "$tmp/agy-signin-t1"
+write_agy_telemetry() { # <host> <age_sec> <signed_in> <claude_wk> <gemini_wk>
+  local dir="$FAKE_HOSTS/$1/.local/state/agent-team"
+  mkdir -p "$dir"
+  python3 - "$dir/host-telemetry.json" "$2" "$3" "$4" "$5" <<'PY'
+import json, sys, time
+from datetime import datetime, timezone
+path, age, signed, c_wk, g_wk = sys.argv[1:]
+ts = int(time.time() - int(age))
+iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+fut = datetime.fromtimestamp(ts + 3 * 86400, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+json.dump({
+    "schema": 1,
+    "generated_at": iso,
+    "generated_at_epoch": ts,
+    "agy": {
+        "installed": True,
+        "signed_in": signed == "true",
+        "pools": {
+            "claude": {"weekly_remaining_pct": float(c_wk), "weekly_resets_at": fut},
+            "gemini-pro": {"weekly_remaining_pct": float(g_wk), "weekly_resets_at": fut},
+        },
+        "usage_ok": True,
+    },
+    "claude": {"installed": True, "logged_in": True, "auth_method": "claude.ai", "expires_at": None},
+    "orca": {"alive": True, "version": "1.0.0", "checked_at": iso},
+}, open(path, "w"))
+PY
+}
+for host in t1in t1out t1stale; do healthy "$host"; done
+write_agy_telemetry t1in 60 true 99 75
+write_agy_telemetry t1out 60 false 0 0
+write_agy_telemetry t1stale 1200 false 0 0
+rm -f "$agy_sync_log"
+rm -rf "$ug_state"
+USAGE_GATE_STATE="$ug_state" FLEET_HEALTH_AGY_SIGNIN="$tmp/agy-signin-t1" FLEET_HEALTH_HOSTS="t1in t1out t1stale" run --tier fast
+[ -f "$ug_state/hosts/t1in/antigravity-quota.json" ] || fail "Tier 1 did not publish t1in antigravity-quota.json"
+[ -f "$ug_state/hosts/t1out/antigravity-quota.json" ] || fail "Tier 1 did not publish t1out antigravity-quota.json"
+[ ! -e "$ug_state/hosts/t1stale/antigravity-quota.json" ] || fail "Tier 1 must not publish stale antigravity-quota.json"
+python3 -c 'import json,sys
+d = json.load(open(sys.argv[1]))
+assert d["schema"] == 1 and d["agy"]["signed_in"] is True
+assert d["agy"]["pools"]["claude"]["weekly_remaining_pct"] == 99
+assert d["agy"]["pools"]["gemini-pro"]["weekly_remaining_pct"] == 75
+d_out = json.load(open(sys.argv[2]))
+assert d_out["agy"]["signed_in"] is False
+assert d_out["agy"]["pools"]["claude"]["weekly_remaining_pct"] == 0' \
+  "$ug_state/hosts/t1in/antigravity-quota.json" "$ug_state/hosts/t1out/antigravity-quota.json" || fail "published antigravity-quota.json payload mismatch"
+grep -Fxq "clear t1in" "$agy_sync_log" || { cat "$agy_sync_log" >&2; fail "Tier 1 did not clear t1in"; }
+grep -Fxq "mark t1out" "$agy_sync_log" || { cat "$agy_sync_log" >&2; fail "Tier 1 did not mark t1out"; }
+! grep -q "t1stale" "$agy_sync_log" || { cat "$agy_sync_log" >&2; fail "Tier 1 must not mark/clear stale host"; }
+
 # --- Usage and config errors exit 2 and never repeat a value that may hold a password.
 usage_error() { # <name>
   [ "$rc" = 2 ] || fail "$1 exits $rc, expected 2"

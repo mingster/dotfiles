@@ -33,6 +33,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import statistics
 import subprocess
 import sys
@@ -10575,7 +10576,7 @@ def _usage_gate_argv():
     return [cli]
 
 
-def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_provider=None, sensitive=False, no_ui=False):
+def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_provider=None, sensitive=False, no_ui=False, host=None):
     command = _usage_gate_argv() + ['pick', '--role', role, '--json', '--auto']
     if avoid_family:
         command += ['--avoid-family', avoid_family]
@@ -10587,6 +10588,8 @@ def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_prov
         command += ['--sensitive']
     if no_ui:
         command += ['--no-ui']
+    if host:
+        command += ['--host', host]
     USAGE_GATE_CALLS[0] += 1
     try:
         proc = run(command, capture_output=True, text=True, timeout=60, check=False)
@@ -10606,6 +10609,96 @@ def pick_role(role, run=subprocess.run, avoid_family=None, tier=None, avoid_prov
                                     candidate.get('reading_age_min'),
                                     candidate.get('last_headroom') if headroom is None else headroom)
     return data
+
+
+def _remote_fleet_hosts(config):
+    """Configured remote fleet hosts in placement order, excluding local_host and this machine."""
+    if not isinstance(config, dict):
+        return []
+    local = str(config.get('local_host') or '').strip().lower()
+    this_host = socket.gethostname().split('.')[0].lower()
+    try:
+        placement = _sibling('worker_placement', 'worker-placement.py')
+        ordered = placement.placement_order(config)
+    except Exception:
+        host_caps = config.get('host_caps') or {}
+        ordered = list(host_caps.keys()) if isinstance(host_caps, dict) else []
+    seen = set()
+    out = []
+    for raw in ordered:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        name = raw.strip()
+        key = name.lower()
+        if key in ('', 'local', local, this_host) or key in seen:
+            continue
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', name):
+            continue
+        seen.add(key)
+        out.append(name)
+    return out
+
+
+def _candidate_headroom(picked, agent, model):
+    if not isinstance(picked, dict):
+        return None
+    for item in [picked.get('selected'), *(picked.get('candidates') or ())]:
+        if not isinstance(item, dict):
+            continue
+        prov = item.get('provider') or item.get('agent')
+        if prov == agent and item.get('model') == model:
+            hr = item.get('headroom')
+            if not isinstance(hr, bool) and isinstance(hr, (int, float)) and math.isfinite(float(hr)):
+                return float(hr)
+    return None
+
+
+def find_remote_agy_verifier(config, role, avoid_family, avoid_provider, no_ui, avoid, avoid_providers, pick_fn):
+    """Find a remote fleet host with verifier headroom (before same-family fallback).
+
+    Returns (agent, model, tag, picked, remote_host) or None.
+    """
+    remotes = _remote_fleet_hosts(config)
+    if not remotes:
+        return None
+    try:
+        agy_usable = _sibling('agy_signin_for_watch', 'agy-signin.py').usable
+    except Exception:
+        agy_usable = lambda _agent, _host, _cfg=None: True  # noqa: E731
+    options = []
+    for idx, rhost in enumerate(remotes):
+        try:
+            remote_picked = pick_fn(
+                role,
+                avoid_family=avoid_family,
+                avoid_provider=avoid_provider,
+                no_ui=no_ui,
+                host=rhost,
+            )
+        except TypeError:
+            return None
+        chosen = choose_pick(remote_picked, avoid=avoid, avoid_providers=avoid_providers)
+        if not chosen:
+            continue
+        agent, model, tag = chosen
+        if tag == 'same-family-different-model' or agent in ('grok', 'cursor'):
+            continue
+        if agent == 'antigravity' and not agy_usable('antigravity', rhost, config):
+            continue
+        hr = _candidate_headroom(remote_picked, agent, model)
+        if hr is not None and hr <= 0:
+            continue
+        rank = (
+            0 if agent == 'claude' else 1,
+            0 if hr is not None else 1,
+            -(hr if hr is not None else 0.0),
+            idx,
+        )
+        options.append((rank, agent, model, tag, remote_picked, rhost))
+    if not options:
+        return None
+    _rank, agent, model, tag, remote_picked, rhost = min(options, key=lambda item: item[0])
+    return agent, model, tag, remote_picked, rhost
 
 
 def _exact_pair(agent, model, avoid):
@@ -11536,7 +11629,7 @@ def default_babysit_start(command, run=subprocess.run):
     )
 
 
-def build_babysit_command(config, repo, pr_row, kind, agent, model, builder, verdict_tag='', standing_host=None):
+def build_babysit_command(config, repo, pr_row, kind, agent, model, builder, verdict_tag='', standing_host=None, on_host=None):
     startup, run_id, from_terminal, roots = babysit_settings(config)
     root = roots.get(repo)
     if not startup or not run_id or not from_terminal or not isinstance(root, str) or not root:
@@ -11567,8 +11660,9 @@ def build_babysit_command(config, repo, pr_row, kind, agent, model, builder, ver
         '--name', name,
         '--repo', local_repo_selector(root),
     ]
-    if standing_host:
-        command += ['--on', standing_host]
+    target_host = standing_host or on_host
+    if target_host:
+        command += ['--on', target_host]
     branch = pr_row.get('headRefName') or ''
     if branch:
         command += ['--base-branch', pr_base_ref(root, branch)]
@@ -12405,8 +12499,8 @@ def babysit_pass(
             return 'verifier-runs-unread'
         return 'verifier-live-other-run' if live_verifier_for_pr(pr_row, sibling_rows[0], repo=repo_name) else ''
 
-    def cached_pick(role, avoid_family=None, avoid_provider=None, no_ui=False):
-        key = (role, avoid_family or '', avoid_provider or '', bool(no_ui))
+    def cached_pick(role, avoid_family=None, avoid_provider=None, no_ui=False, host=None):
+        key = (role, avoid_family or '', avoid_provider or '', bool(no_ui), host or '')
         if key not in picks:
             kwargs = {}
             if avoid_family:
@@ -12415,9 +12509,13 @@ def babysit_pass(
                 kwargs['avoid_provider'] = avoid_provider
             if no_ui:
                 kwargs['no_ui'] = True
+            if host:
+                kwargs['host'] = host
             try:
                 picks[key] = pick(role, **kwargs) if kwargs else pick(role)
             except TypeError:
+                if 'host' in kwargs:
+                    raise
                 if 'no_ui' in kwargs:
                     kwargs.pop('no_ui')
                     try:
@@ -12789,8 +12887,17 @@ def babysit_pass(
             avoid_providers.add('grok')
         avoid_prov = 'grok' if 'grok' in avoid_providers else None
         no_ui = kind == 'verifier' and not pr_needs_browser(repo, pr_row)
+        remote_host = None
         picked = cached_pick(role, avoid_fam, avoid_prov, no_ui=no_ui)
         chosen = choose_pick(picked, avoid=avoid, avoid_providers=avoid_providers)
+        if kind == 'verifier' and (not chosen or chosen[2] == 'same-family-different-model'):
+            remote_hit = find_remote_agy_verifier(
+                config, role, avoid_fam, avoid_prov, no_ui, avoid, avoid_providers, cached_pick
+            )
+            if remote_hit is not None:
+                _ra, _rm, _rt, picked, remote_host = remote_hit
+                chosen = (_ra, _rm, _rt)
+                log_bits.append('remote_agy_host=%s:%s' % (number, remote_host))
         if not chosen:
             why = pick_failure_reason(picked, avoid)
             lines.append(_babysit_line(repo, number, head, 'skip', 'no-pick'))
@@ -12826,7 +12933,7 @@ def babysit_pass(
                 continue
         headroom = _pick_headroom(picked)
         if kind == 'verifier' and standing_cfg['enabled'] and agent == 'antigravity' \
-                and (repo, number) not in standing_failed:
+                and not remote_host and (repo, number) not in standing_failed:
             routed = standing_route(
                 config, state, workers, repo, pr_row, builder, tag, open_prs, standing_io, start_worker,
                 release_worker, now, term_times, log_bits, headroom,
@@ -12849,7 +12956,7 @@ def babysit_pass(
             log_bits.append('max_workers=%s' % number)
             count_refused(MAX_WORKERS_REASON)
             continue
-        command = build_babysit_command(config, repo, pr_row, kind, agent, model, builder, tag)
+        command = build_babysit_command(config, repo, pr_row, kind, agent, model, builder, tag, on_host=remote_host)
         if command is None:
             lines.append(_babysit_line(repo, number, head, 'skip', 'no-root'))
             continue
