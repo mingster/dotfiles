@@ -1,0 +1,1 @@
+* `.zshenv`: prepend `/usr/local/bin` and `/opt/homebrew/bin` (when present) ahead of `/usr/bin` and behind user bins and `~/.asdf/shims`, so non-interactive SSH `zsh` sessions resolve Homebrew `asdf` without `~/.zshenv.local` (#3139).

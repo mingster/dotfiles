@@ -3,8 +3,9 @@ export BUN_FEATURE_FLAG_DISABLE_IPV6=1
 export HOMEBREW_NO_ANALYTICS=1
 export HOMEBREW_NO_ENV_HINTS=1
 export npm_config_prefix="$HOME/.node_modules"
-for d in "$HOME/.node_modules/bin" "$HOME/.yarn/bin" "$HOME/.grok/bin" "$HOME/.antigravity-ide/antigravity-ide/bin"; do
-  [ -d "$d" ] && case ":$PATH:" in *":$d:"*) ;; *) PATH="$d:$PATH" ;; esac
+# Homebrew and /usr/local/bin go on PATH before user bins and ~/.asdf/shims so non-interactive SSH resolves asdf (#3139).
+for d in /usr/local/bin /opt/homebrew/bin "$HOME/.node_modules/bin" "$HOME/.yarn/bin" "$HOME/.grok/bin" "$HOME/.antigravity-ide/antigravity-ide/bin"; do
+  [ -d "$d" ] && case ":$PATH:" in *":$d:"*) ;; *) PATH="$d${PATH:+:$PATH}" ;; esac
 done
 export PATH
 
