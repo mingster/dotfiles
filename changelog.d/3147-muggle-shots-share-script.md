@@ -1,0 +1,1 @@
+agent-team: add `script/muggle-shots-share.sh <walk-1-dir> <walk-2-dir> [--from <host>]` to copy only validated full-resolution `screenshots/*.png` into `shared-screenshots/` with a neutral `manifest.tsv` (`seq`, `file`, `unit`, `screen`, `width`, `height`, `sha256`), refusing non-PNG files, malformed or verdict-word filenames, and dirty target slots (#3155, refs #3147).
