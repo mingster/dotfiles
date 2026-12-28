@@ -39,23 +39,25 @@ set -e
 [ "$(git -C "$app_from_state" rev-parse HEAD)" = "$app_state_tip" ] && ok || bad "host-check fast-forwards repo from AGENT_STATE_DIR config"
 
 # --- Remote start (--on): pulls dotfiles, app checkout and state dir on target host, and refuses on failure ---
-# Dirty remote app checkout -> remote start must refuse before worker-start
-echo dirty_change >>"$rem_app/README"
+# Diverged remote app checkout (unpushed commit) -> remote start must refuse before worker-start (#3153, #3164)
+rem_app_orig=$(git -C "$rem_app" rev-parse HEAD)
+git -C "$rem_app" commit -q --allow-empty -m local_diverge
 : >"$tmp/orca-rem-fail.log"
 set +e
 unset -f python3 2>/dev/null || true
 env -u BASH_ENV \
   PATH="$run_path" ORCA_CLI_COMMAND="$orca_remote_stub" ORCA_STUB_LOG="$tmp/orca-rem-fail.log" \
   FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
-  bash --noprofile --norc "$script" --run run_rem_dirty --spec "$spec_file" --title "#1|fullstack-dev" --agent claude --model claude-sonnet-5-5-medium \
-  --from term_coord --on rem-env --name n_rem --repo "path:$rem_app" 2>"$tmp/rem-dirty.err"
-ec_rem_dirty=$?
+  bash --noprofile --norc "$script" --run run_rem_diverged --spec "$spec_file" --title "#1|fullstack-dev" --agent claude --model claude-sonnet-5-5-medium \
+  --from term_coord --on rem-env --name n_rem --repo "path:$rem_app" 2>"$tmp/rem-diverged.err"
+ec_rem_diverged=$?
 set -e
-[ "$ec_rem_dirty" -ne 0 ] && ok || bad "remote start with dirty target app checkout should exit non-zero"
+[ "$ec_rem_diverged" -ne 0 ] && ok || bad "remote start with diverged target app checkout should exit non-zero"
+grep -Fq 'not fast-forward (diverged from origin/main)' "$tmp/rem-term.out" && ok || bad "remote start with diverged target app checkout should report non-fast-forward refusal ($(cat "$tmp/rem-term.out" 2>/dev/null))"
 grep -q 'orchestration worker-start' "$tmp/orca-rem-fail.log" && bad "remote start should not worker-start when target host check fails" || ok
 
 # Clean remote checkouts -> remote start pulls dotfiles, state dir, and app checkout on target host and starts worker
-git -C "$rem_app" checkout -q -- README
+git -C "$rem_app" reset -q --hard "$rem_app_orig"
 : >"$tmp/orca-rem-ok.log"
 set +e
 unset -f python3 2>/dev/null || true
