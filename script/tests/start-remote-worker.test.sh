@@ -190,21 +190,184 @@ exec_start "$tmp/rem-target"
 exec_refused "remote missing dotfiles" "$rem_home/dotfiles" "missing"
 mv "$rem_home/dotfiles.bak" "$rem_home/dotfiles"
 
-# Dirty ~/dotfiles fails loudly with path and reason.
-echo dirty >>"$rem_home/dotfiles/README"
+# Dirty ~/dotfiles is rescued and reset cleanly to origin/main, keeping gitignored files untouched (#3153).
+today_str=$(date +%Y-%m-%d)
+printf 'local.ignored\n' >"$rem_home/dotfiles/.gitignore"
+git -C "$rem_home/dotfiles" add .gitignore
+git -C "$rem_home/dotfiles" commit -qm add_df_gitignore
+git -C "$rem_home/dotfiles" push -q origin main
+advance_bare "$tmp/rem-dotfiles.git"
+echo keep-df-ignored >"$rem_home/dotfiles/local.ignored"
+echo dirty-df >>"$rem_home/dotfiles/README"
+echo scratch-df >"$rem_home/dotfiles/scratch-df.tmp"
 exec_start "$tmp/rem-target"
-exec_refused "remote dirty dotfiles" "$rem_home/dotfiles" "dirty"
-git -C "$rem_home/dotfiles" checkout -q -- README
+df_rescue="$rem_home/.local/state/agent-team/agent-state-untracked-$today_str/dotfiles"
+if [ "$ec" = 0 ] \
+  && grep -q 'orchestration worker-start' "$tmp/orca-exec.log" \
+  && [ "$(git -C "$rem_home/dotfiles" rev-parse HEAD)" = "$(git --git-dir="$tmp/rem-dotfiles.git" rev-parse refs/heads/main)" ] \
+  && [ -z "$(git -C "$rem_home/dotfiles" status --porcelain)" ] \
+  && [ -f "$df_rescue/tracked.patch" ] && grep -q "dirty-df" "$df_rescue/tracked.patch" \
+  && [ -f "$df_rescue/untracked/scratch-df.tmp" ] \
+  && [ ! -e "$rem_home/dotfiles/scratch-df.tmp" ] \
+  && [ -f "$rem_home/dotfiles/local.ignored" ] && [ "$(cat "$rem_home/dotfiles/local.ignored")" = "keep-df-ignored" ]; then
+  ok
+else
+  bad "remote dirty dotfiles rescue+reset failed (ec=$ec) err=$(cat "$tmp/exec.err")"
+fi
 
 # Missing target repo (--repo) fails loudly with path and reason.
 exec_start "" --repo "path:$tmp/no-such-target"
 exec_refused "remote missing target via --repo" "$tmp/no-such-target" "missing"
 
-# Dirty target repo fails loudly with path and reason.
-echo dirty >>"$tmp/rem-target/README"
+# Dirty target repo (tracked, staged-then-deleted, untracked) is rescued and reset cleanly while keeping gitignored fileServer/ intact.
+printf 'fileServer/\nignored.env\n' >"$tmp/rem-target/.gitignore"
+git -C "$tmp/rem-target" add .gitignore
+git -C "$tmp/rem-target" commit -qm add_target_gitignore
+git -C "$tmp/rem-target" push -q origin main
+advance_bare "$tmp/rem-target.git"
+mkdir -p "$tmp/rem-target/fileServer" "$tmp/rem-target/tmp/sub"
+echo asset-bytes >"$tmp/rem-target/fileServer/asset.png"
+echo secret-val >"$tmp/rem-target/ignored.env"
+echo dirty-target >>"$tmp/rem-target/README"
+echo staged-gone >"$tmp/rem-target/staged_gone.txt"
+git -C "$tmp/rem-target" add staged_gone.txt
+rm -f "$tmp/rem-target/staged_gone.txt"
+echo scratch-target >"$tmp/rem-target/tmp/sub/scratch.txt"
 exec_start "$tmp/rem-target"
-exec_refused "remote dirty target" "$tmp/rem-target" "dirty"
+tgt_rescue="$rem_home/.local/state/agent-team/agent-state-untracked-$today_str/rem-target"
+if [ "$ec" = 0 ] \
+  && grep -q 'orchestration worker-start' "$tmp/orca-exec.log" \
+  && [ "$(git -C "$tmp/rem-target" rev-parse HEAD)" = "$(git --git-dir="$tmp/rem-target.git" rev-parse refs/heads/main)" ] \
+  && [ -z "$(git -C "$tmp/rem-target" status --porcelain)" ] \
+  && [ -f "$tgt_rescue/tracked.patch" ] && grep -q "dirty-target" "$tgt_rescue/tracked.patch" \
+  && [ -f "$tgt_rescue/staged.patch" ] && grep -q "staged-gone" "$tgt_rescue/staged.patch" \
+  && [ -f "$tgt_rescue/untracked/tmp/sub/scratch.txt" ] \
+  && [ ! -e "$tmp/rem-target/tmp" ] \
+  && [ -f "$tmp/rem-target/fileServer/asset.png" ] && [ "$(cat "$tmp/rem-target/fileServer/asset.png")" = "asset-bytes" ] \
+  && [ -f "$tmp/rem-target/ignored.env" ]; then
+  ok
+else
+  bad "remote dirty target rescue+reset failed (ec=$ec) err=$(cat "$tmp/exec.err")"
+fi
+
+# Intersection (a): uncommitted .gitignore rule removal keeps gitignored files untouched while cleaning ordinary untracked files.
+: >"$tmp/rem-target/.gitignore"
+echo scratch-uncommitted-ig >"$tmp/rem-target/scratch-ig.txt"
+exec_start "$tmp/rem-target"
+if [ "$ec" = 0 ] \
+  && [ -z "$(git -C "$tmp/rem-target" status --porcelain)" ] \
+  && [ -f "$tmp/rem-target/fileServer/asset.png" ] && [ "$(cat "$tmp/rem-target/fileServer/asset.png")" = "asset-bytes" ] \
+  && [ -f "$tmp/rem-target/ignored.env" ] \
+  && [ ! -e "$tmp/rem-target/scratch-ig.txt" ]; then
+  ok
+else
+  bad "remote uncommitted .gitignore removal broke gitignored files (ec=$ec) err=$(cat "$tmp/exec.err")"
+fi
+
+# Intersection (b): upstream .gitignore rule removal keeps previously-gitignored files untouched while cleaning ordinary untracked files.
+w_ig_srw=$(mktemp -d)
+git clone -q "$tmp/rem-target.git" "$w_ig_srw"
+printf 'ignored.env\n' >"$w_ig_srw/.gitignore"
+git -C "$w_ig_srw" commit -qam remove_fileserver_ig
+git -C "$w_ig_srw" push -q origin main
+rm -rf "$w_ig_srw"
+echo dirty-up-ig >>"$tmp/rem-target/README"
+echo scratch-up-ig >"$tmp/rem-target/scratch-up.txt"
+exec_start "$tmp/rem-target"
+if [ "$ec" = 0 ] \
+  && [ "$(git -C "$tmp/rem-target" rev-parse HEAD)" = "$(git --git-dir="$tmp/rem-target.git" rev-parse refs/heads/main)" ] \
+  && [ -f "$tmp/rem-target/fileServer/asset.png" ] && [ "$(cat "$tmp/rem-target/fileServer/asset.png")" = "asset-bytes" ] \
+  && [ ! -e "$tmp/rem-target/scratch-up.txt" ]; then
+  ok
+else
+  bad "remote upstream .gitignore removal broke gitignored files (ec=$ec) err=$(cat "$tmp/exec.err")"
+fi
+printf 'fileServer/\nignored.env\n' >"$tmp/rem-target/.gitignore"
+git -C "$tmp/rem-target" commit -qam restore_target_ig
+git -C "$tmp/rem-target" push -q origin main
+
+# Dirty remote agent-state preserves untracked usage-gate-pauses.json while rescuing tracked edit and cleaning scratch files.
+mk_bare_repo "$rem_home/agent-state" "$tmp/rem-state.git"
+advance_bare "$tmp/rem-state.git"
+printf '{"pauses":[{"provider":"grok","until":"2099-01-01","reason":"owner"}]}\n' >"$rem_home/agent-state/usage-gate-pauses.json"
+echo dirty-rem-state >>"$rem_home/agent-state/README"
+echo state-scratch >"$rem_home/agent-state/state-scratch.tmp"
+orca_st="$tmp/orca-exec-state"
+sed "s|$rem_home/no-state|$rem_home/agent-state|g" "$tmp/orca-exec" >"$orca_st"
+chmod +x "$orca_st"
+: >"$tmp/orca-exec.log"
+ec=0
+env REMOTE_REPO="$tmp/rem-target" ORCA_CLI_COMMAND="$orca_st" USAGE_GATE_CLI="$tmp/gate.py" \
+  bash "$here/../start-remote-worker.sh" --on fixture-environment --agent claude --model opus \
+  --task-title '#123|fullstack-dev' --worktree path:/srv/fixture --spec 'Fixture task' \
+  >"$tmp/exec.out" 2>"$tmp/exec.err" || ec=$?
+if [ "$ec" = 0 ] \
+  && [ "$(git -C "$rem_home/agent-state" rev-parse HEAD)" = "$(git --git-dir="$tmp/rem-state.git" rev-parse refs/heads/main)" ] \
+  && [ -f "$rem_home/agent-state/usage-gate-pauses.json" ] && grep -q '"provider":"grok"' "$rem_home/agent-state/usage-gate-pauses.json" \
+  && [ ! -e "$rem_home/agent-state/state-scratch.tmp" ]; then
+  ok
+else
+  bad "remote dirty agent-state should preserve usage-gate-pauses.json (ec=$ec) err=$(cat "$tmp/exec.err")"
+fi
+
+# Negative: held-open dirty target repo fails closed without losing data or dispatching.
+echo held-srw >>"$tmp/rem-target/README"
+echo held-srw-untracked >"$tmp/rem-target/held.tmp"
+(cd "$tmp/rem-target" && exec sleep 30) &
+srw_holder=$!
+sleep 0.2
+exec_start "$tmp/rem-target"
+kill "$srw_holder" 2>/dev/null || true
+wait "$srw_holder" 2>/dev/null || true
+exec_refused "remote held-open dirty target" "$tmp/rem-target" "held open"
+if grep -q "held-srw" "$tmp/rem-target/README" && [ -f "$tmp/rem-target/held.tmp" ]; then
+  ok
+else
+  bad "held-open dirty target lost data"
+fi
+
+# Negative: missing lsof and blocked rescue path fail closed without losing data.
+FLEET_PULL_LSOF="$tmp/no-such-lsof" exec_start "$tmp/rem-target"
+exec_refused "remote missing lsof on dirty target" "$tmp/rem-target" "lsof"
+blocked_srw_rescue="$tmp/blocked-srw-rescue"
+: >"$blocked_srw_rescue"
+FLEET_PULL_RESCUE_DIR="$blocked_srw_rescue" exec_start "$tmp/rem-target"
+exec_refused "remote blocked rescue dir on dirty target" "$tmp/rem-target" "rescue failed"
+if grep -q "held-srw" "$tmp/rem-target/README" && [ -f "$tmp/rem-target/held.tmp" ]; then
+  ok
+else
+  bad "failed lsof or blocked rescue lost data"
+fi
 git -C "$tmp/rem-target" checkout -q -- README
+rm -f "$tmp/rem-target/held.tmp"
+
+# Negative: rename in origin/main onto local gitignored file fails closed without overwriting it.
+w_col_srw=$(mktemp -d)
+git clone -q "$tmp/rem-target.git" "$w_col_srw"
+echo from-upstream >"$w_col_srw/rename-src.txt"
+git -C "$w_col_srw" add rename-src.txt
+git -C "$w_col_srw" commit -qm add_rename_src
+git -C "$w_col_srw" push -q origin main
+git -C "$tmp/rem-target" pull -q --ff-only origin main
+git -C "$w_col_srw" mv rename-src.txt ignored.env
+git -C "$w_col_srw" commit -qm rename_onto_ignored
+git -C "$w_col_srw" push -q origin main
+rm -rf "$w_col_srw"
+echo dirty-col >>"$tmp/rem-target/README"
+exec_start "$tmp/rem-target"
+exec_refused "remote ignored collision" "$tmp/rem-target" "collides"
+if [ "$(cat "$tmp/rem-target/ignored.env")" = "secret-val" ]; then
+  ok
+else
+  bad "ignored collision overwrote ignored.env"
+fi
+# Clean up the collision commit by resetting bare + clone cleanly for remaining tests
+git -C "$tmp/rem-target" checkout -q -- README
+rm -f "$tmp/rem-target/ignored.env"
+git -C "$tmp/rem-target" reset -q --hard origin/main
+git -C "$tmp/rem-target" rm -q ignored.env
+git -C "$tmp/rem-target" commit -qm revert_ignored_collision
+git -C "$tmp/rem-target" push -q origin main
 
 # Diverged target repo fails loudly with path and reason.
 git -C "$tmp/rem-target" commit -q --allow-empty -m diverge
@@ -257,10 +420,11 @@ dispatched() { grep -q 'orchestration worker-start' "$tmp/orca-exec.log"; }
 export WAIT_UNKNOWN=1
 exec_start "$tmp/rem-target"
 if [ "$ec" = 0 ] && dispatched; then ok; else bad "null exitCode with preflight-ok should dispatch (ec=$ec) err=$(cat "$tmp/exec.err")"; fi
-echo dirty >>"$tmp/rem-target/README"
+git -C "$tmp/rem-target" commit -q --allow-empty -m diverge-unknown
+advance_bare "$tmp/rem-target.git"
 exec_start "$tmp/rem-target"
-exec_refused "null exitCode dirty target" "$tmp/rem-target" "dirty"
-git -C "$tmp/rem-target" checkout -q -- README
+exec_refused "null exitCode diverged target" "$tmp/rem-target" "not fast-forward"
+git -C "$tmp/rem-target" reset -q --hard origin/main
 unset WAIT_UNKNOWN
 
 # Canned terminal tails: only a whole sentinel line counts, and an error sentinel beats ok.

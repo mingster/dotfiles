@@ -345,6 +345,149 @@ else: sys.exit(99)
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn('worker-start', self.log.read_text())
 
+    def test_dirty_dotfiles_rescues_resets_and_preserves_ignored_under_posix_shell(self):
+        # 3153: clean_pull runs in the remote user's POSIX shell (dash / /bin/sh), rescuing tracked diffs + untracked
+        # files into ~/.local/state/agent-team/agent-state-untracked-<date>/<repo>/ and keeping gitignored files intact.
+        for tool in ('git', 'awk', 'basename', 'sed', 'date', 'lsof'):
+            found = shutil.which(tool) or (f'/usr/sbin/{tool}' if os.path.exists(f'/usr/sbin/{tool}') else None)
+            if not found:
+                self.skipTest(f'missing {tool}')
+            dst = self.bin / tool
+            dst.unlink(missing_ok=True)
+            dst.symlink_to(found)
+        (self.bin / 'python3').symlink_to(sys.executable)
+        (self.bin / 'agy').write_text('#!/bin/sh\nexit 0\n')
+        (self.bin / 'agy').chmod(0o700)
+        shutil.rmtree(self.home / 'dotfiles')
+        bare = self.home / 'dotfiles.git'
+        repo = self.home / 'dotfiles'
+        git_env = dict(os.environ, GIT_AUTHOR_NAME='Test', GIT_AUTHOR_EMAIL='t@example.com',
+                       GIT_COMMITTER_NAME='Test', GIT_COMMITTER_EMAIL='t@example.com')
+        subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', str(bare)], check=True, env=git_env)
+        subprocess.run(['git', 'init', '-q', '-b', 'main', str(repo)], check=True, env=git_env)
+        subprocess.run(['git', '-C', str(repo), 'remote', 'add', 'origin', str(bare)], check=True, env=git_env)
+        (repo / '.gitignore').write_text('fileServer/\n')
+        (repo / 'README').write_text('init\n')
+        subprocess.run(['git', '-C', str(repo), 'add', '.gitignore', 'README'], check=True, env=git_env)
+        subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'init'], check=True, env=git_env)
+        subprocess.run(['git', '-C', str(repo), 'push', '-q', '-u', 'origin', 'main'], check=True, env=git_env)
+
+        (repo / 'fileServer').mkdir()
+        (repo / 'fileServer/asset.png').write_text('keep-me\n')
+        (repo / 'README').write_text('dirty-change\n')
+        (repo / 'scratch.tmp').write_text('untracked-content\n')
+
+        result = self.launch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('worker-start', self.log.read_text())
+        self.assertEqual((repo / 'README').read_text(), 'init\n')
+        self.assertFalse((repo / 'scratch.tmp').exists())
+        self.assertEqual((repo / 'fileServer/asset.png').read_text(), 'keep-me\n')
+        rescue_base = self.home / '.local/state/agent-team'
+        rescued = list(rescue_base.glob('agent-state-untracked-*/dotfiles/tracked.patch'))
+        self.assertEqual(len(rescued), 1)
+        self.assertIn('dirty-change', rescued[0].read_text())
+        self.assertTrue((rescued[0].parent / 'untracked/scratch.tmp').exists())
+
+    def _setup_real_tools_for_shell(self, shell_name):
+        shell_path = shutil.which(shell_name)
+        if not shell_path:
+            self.skipTest(f'missing {shell_name}')
+        self.env['REMOTE_SHELL'] = shell_path
+        for tool in ('git', 'awk', 'basename', 'sed', 'date', 'lsof'):
+            found = shutil.which(tool) or (f'/usr/sbin/{tool}' if os.path.exists(f'/usr/sbin/{tool}') else None)
+            if not found:
+                self.skipTest(f'missing {tool}')
+            dst = self.bin / tool
+            dst.unlink(missing_ok=True)
+            dst.symlink_to(found)
+        p3 = self.bin / 'python3'
+        p3.unlink(missing_ok=True)
+        p3.symlink_to(sys.executable)
+        (self.bin / 'agy').write_text('#!/bin/sh\nexit 0\n')
+        (self.bin / 'agy').chmod(0o700)
+        return dict(os.environ, GIT_AUTHOR_NAME='Test', GIT_AUTHOR_EMAIL='t@example.com',
+                    GIT_COMMITTER_NAME='Test', GIT_COMMITTER_EMAIL='t@example.com')
+
+    def _make_git_repo_with_origin(self, repo, bare, git_env, advance_text=None):
+        if repo.exists():
+            shutil.rmtree(repo)
+        subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', str(bare)], check=True, env=git_env)
+        subprocess.run(['git', 'init', '-q', '-b', 'main', str(repo)], check=True, env=git_env)
+        subprocess.run(['git', '-C', str(repo), 'remote', 'add', 'origin', str(bare)], check=True, env=git_env)
+        (repo / '.gitignore').write_text('fileServer/\n')
+        (repo / 'README').write_text('init\n')
+        subprocess.run(['git', '-C', str(repo), 'add', '.gitignore', 'README'], check=True, env=git_env)
+        subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'init'], check=True, env=git_env)
+        subprocess.run(['git', '-C', str(repo), 'push', '-q', '-u', 'origin', 'main'], check=True, env=git_env)
+        if advance_text is not None:
+            w = self.home / f'adv-{repo.name}'
+            subprocess.run(['git', 'clone', '-q', str(bare), str(w)], check=True, env=git_env)
+            (w / 'README').write_text(advance_text)
+            subprocess.run(['git', '-C', str(w), 'commit', '-qam', 'advance'], check=True, env=git_env)
+            subprocess.run(['git', '-C', str(w), 'push', '-q', 'origin', 'main'], check=True, env=git_env)
+            tip = subprocess.run(['git', '-C', str(w), 'rev-parse', 'HEAD'], check=True,
+                                 capture_output=True, text=True, env=git_env).stdout.strip()
+            shutil.rmtree(w)
+            return tip
+        return subprocess.run(['git', '-C', str(repo), 'rev-parse', 'HEAD'], check=True,
+                              capture_output=True, text=True, env=git_env).stdout.strip()
+
+    def test_zsh_untracked_file_rescues_resets_and_continues_to_target_repo(self):
+        # Regression: in zsh, the last command of a pipeline runs in the current shell, so `exit 0` inside
+        # a piped brace group would silently skip rescue/reset and leave the checkout stale and dirty.
+        git_env = self._setup_real_tools_for_shell('zsh')
+        df_tip = self._make_git_repo_with_origin(self.home / 'dotfiles', self.home / 'dotfiles.git',
+                                                 git_env, advance_text='upstream-df\n')
+        tgt_tip = self._make_git_repo_with_origin(self.home / 'target', self.home / 'target.git',
+                                                  git_env, advance_text='upstream-tgt\n')
+        (self.home / 'dotfiles/fileServer').mkdir()
+        (self.home / 'dotfiles/fileServer/asset.png').write_text('keep-zsh\n')
+        (self.home / 'dotfiles/only-untracked.tmp').write_text('untracked-in-zsh\n')
+        self.env['REMOTE_REPO'] = str(self.home / 'target')
+
+        result = self.launch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('worker-start', self.log.read_text())
+        df_head = subprocess.run(['git', '-C', str(self.home / 'dotfiles'), 'rev-parse', 'HEAD'],
+                                 check=True, capture_output=True, text=True).stdout.strip()
+        tgt_head = subprocess.run(['git', '-C', str(self.home / 'target'), 'rev-parse', 'HEAD'],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(df_head, df_tip)
+        self.assertEqual(tgt_head, tgt_tip)
+        self.assertFalse((self.home / 'dotfiles/only-untracked.tmp').exists())
+        self.assertEqual((self.home / 'dotfiles/fileServer/asset.png').read_text(), 'keep-zsh\n')
+        rescued = list((self.home / '.local/state/agent-team').glob('agent-state-untracked-*/dotfiles/untracked/only-untracked.tmp'))
+        self.assertEqual(len(rescued), 1)
+        self.assertEqual(rescued[0].read_text(), 'untracked-in-zsh\n')
+
+    def test_zsh_agent_state_with_only_pause_file_fast_forwards_and_dispatches(self):
+        # Regression: in zsh, `exit 1` from a piped brace group when agent-state holds only protected runtime
+        # files (usage-gate-pauses.json) would abort preflight and block remote worker starts while paused.
+        git_env = self._setup_real_tools_for_shell('zsh')
+        df_tip = self._make_git_repo_with_origin(self.home / 'dotfiles', self.home / 'dotfiles.git',
+                                                 git_env, advance_text='upstream-df\n')
+        st_tip = self._make_git_repo_with_origin(self.home / 'agent-state', self.home / 'agent-state.git',
+                                                 git_env, advance_text='upstream-state\n')
+        tgt_tip = self._make_git_repo_with_origin(self.home / 'target', self.home / 'target.git',
+                                                  git_env, advance_text='upstream-tgt\n')
+        pause_file = self.home / 'agent-state/usage-gate-pauses.json'
+        pause_file.write_text('{"pauses":[{"provider":"grok","until":"2099-01-01","reason":"owner"}]}\n')
+        self.env['REMOTE_REPO'] = str(self.home / 'target')
+
+        result = self.launch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('worker-start', self.log.read_text())
+        for repo_path, want in ((self.home / 'dotfiles', df_tip),
+                                (self.home / 'agent-state', st_tip),
+                                (self.home / 'target', tgt_tip)):
+            got = subprocess.run(['git', '-C', str(repo_path), 'rev-parse', 'HEAD'],
+                                 check=True, capture_output=True, text=True).stdout.strip()
+            self.assertEqual(got, want, f'{repo_path} did not fast-forward')
+        self.assertTrue(pause_file.exists())
+        self.assertIn('"provider":"grok"', pause_file.read_text())
+        self.assertFalse(list((self.home / '.local/state/agent-team').glob('agent-state-untracked-*/agent-state*')))
+
 
 if __name__ == '__main__':
     unittest.main()
