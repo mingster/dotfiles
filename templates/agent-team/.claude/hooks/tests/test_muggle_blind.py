@@ -182,6 +182,10 @@ class CodeFetchingProgramsAreDenied(MuggleCase):
         for command in ("orca emulator list --json", "orca emulator tap 0.5 0.8", "orca emulator type 'QA-王小明'",
                         """orca emulator gesture '[{"type":"begin","x":0.5,"y":0.5}]'""",
                         "orca emulator ax --json", "orca skills get orca-emulator",
+                        "orca emulator wait", "orca emulator wait --label 'Next'",
+                        "orca emulator key return", "orca emulator key --device booted Tab",
+                        f"orca emulator tap 0.5 0.8 && orca emulator wait --label 'Next' && orca emulator screenshot {shot}",
+                        "orca emulator tap 0.5 0.8 && orca emulator key return && orca emulator screenshot shots/after.png",
                         f"xcrun simctl io booted screenshot {shot}", "adb shell screencap -p /sdcard/before.png",
                         "adb -s emulator-5554 pull /sdcard/before.png shots/before.png",
                         "orca orchestration check --terminal term_1",
@@ -191,6 +195,11 @@ class CodeFetchingProgramsAreDenied(MuggleCase):
             with self.subTest(command=command):
                 self.assertEqual(self.bash(command), "")
 
+    def test_shell_syntax_deny_hint_allows_and_chaining(self):
+        reason = self.bash("ls > out.txt")
+        self.assertDenied(reason, "&&")
+        self.assertNotIn("Run one plain command", reason)
+
     def test_driver_commands_that_read_code_or_run_a_shell_are_denied(self):
         for command in ("orca exec --command 'cat install.sh'", "orca eval 'document.title'",
                         "orca terminal send --terminal t --text 'git log'", "orca terminal create --command ls",
@@ -199,6 +208,12 @@ class CodeFetchingProgramsAreDenied(MuggleCase):
                         "agent-browser open view-source:https://staging.example.com", "agent-browser eval 'fetch(1)'",
                         "agent-browser --session d1 eval 1", "agent-browser read https://github.com/a/b",
                         f"agent-browser upload @e1 {SOURCE}", "orca emulator exec --command 'cat /etc/hosts'",
+                        "orca emulator install /tmp/app.ipa", "orca emulator launch com.example.app",
+                        "orca emulator openurl https://example.com", "orca emulator logs",
+                        "orca emulator tap 0.5 0.8 && orca emulator exec --command id",
+                        "orca emulator wait > out.txt", "orca emulator key return < notes.md",
+                        "orca emulator wait && cat notes.md", "orca emulator wait && git status",
+                        "orca emulator tap 0.5 0.8 && orca emulator wait && orca emulator screenshot /tmp/outside.png",
                         "orca snapshot --json", f"xcrun simctl io booted screenshot {REPO}/x.png",
                         "xcrun simctl launch booted com.example.app", "adb shell cat /sdcard/x",
                         "adb push notes.md /sdcard/x", f"adb pull /sdcard/x.png {REPO}/x.png",

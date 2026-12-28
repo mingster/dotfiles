@@ -5564,8 +5564,8 @@ MUGGLE_SKILLS = {"orca-emulator", "orca-emulator-android", "agent-browser"}
 MUGGLE_CODE_FETCHERS = ("gh", "git", "curl", "ssh")
 MUGGLE_FILE_COMMANDS = {"ls", "mkdir", "pwd", "sleep", "date"}
 MUGGLE_ORCA = {
-    "emulator": {"list", "devices", "attach", "tap", "gesture", "type", "button", "rotate", "ax", "kill", "shutdown",
-                 "screenshot"},
+    "emulator": {"list", "devices", "attach", "tap", "gesture", "type", "key", "wait", "button", "rotate", "ax",
+                 "kill", "shutdown", "screenshot"},
     "skills": {"get"},
     "orchestration": {"check", "ask", "send", "task-update"},
 }
@@ -5659,9 +5659,9 @@ def check_muggle_command(command, scratch, cwd):
         muggle_deny(scratch, "This command runs outside the scratch folder.")
     segments = muggle_segments(command)
     if segments is None:
-        muggle_deny(scratch, "Run one plain command per call: no `$`, backticks, backslashes, redirects, `&`, "
-                    "brackets or line breaks. Put a long message in a file with the Write tool and send it "
-                    "with `--body-file`.")
+        muggle_deny(scratch, "Run plain commands only (chaining allowed commands with `&&` is fine): no `$`, "
+                    "backticks, backslashes, redirects, background `&`, brackets or line breaks. Put a long "
+                    "message in a file with the Write tool and send it with `--body-file`.")
     for words in segments:
         name = words[0]
         if os.path.basename(name) in MUGGLE_CODE_FETCHERS:
