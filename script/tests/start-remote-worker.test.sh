@@ -142,7 +142,9 @@ case "\$1 \$2" in
     printf '%s\n' '{"result":{"terminal":{"handle":"term_exec"}}}' ;;
   "terminal wait")
     rc=\$(cat "$tmp/exec-term.rc")
-    printf '%s\n' "{\"result\":{\"wait\":{\"satisfied\":true,\"status\":\"exited\",\"exitCode\":\$rc}}}" ;;
+    cause=
+    if [ -n "\${WAIT_UNKNOWN:-}" ]; then rc=null; cause=',"exitCause":{"kind":"unknown","reason":"host_status_unavailable"}'; fi
+    printf '%s\n' "{\"result\":{\"wait\":{\"satisfied\":true,\"status\":\"exited\",\"exitCode\":\$rc\$cause}}}" ;;
   "terminal read")
     python3 -c 'import json,sys; print(json.dumps({"result":{"terminal":{"tail":open(sys.argv[1]).read().splitlines()}}}))' "$tmp/exec-term.out" ;;
   "terminal close"|"orchestration worker-start") printf '%s\n' '{"result":{}}' ;;
@@ -249,6 +251,92 @@ else
   bad "missing secondary repo in fleet-pull.json must not block remote start (ec=$ec) err=$(cat "$tmp/exec.err")"
 fi
 rm -f "$rem_home/no-state/fleet-pull.json"
+
+# Paired hosts can report exitCode null with host_status_unavailable (#3145): the sentinel line decides.
+dispatched() { grep -q 'orchestration worker-start' "$tmp/orca-exec.log"; }
+export WAIT_UNKNOWN=1
+exec_start "$tmp/rem-target"
+if [ "$ec" = 0 ] && dispatched; then ok; else bad "null exitCode with preflight-ok should dispatch (ec=$ec) err=$(cat "$tmp/exec.err")"; fi
+echo dirty >>"$tmp/rem-target/README"
+exec_start "$tmp/rem-target"
+exec_refused "null exitCode dirty target" "$tmp/rem-target" "dirty"
+git -C "$tmp/rem-target" checkout -q -- README
+unset WAIT_UNKNOWN
+
+# Canned terminal tails: only a whole sentinel line counts, and an error sentinel beats ok.
+cat >"$tmp/orca-tail" <<EOS
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$tmp/orca-exec.log"
+case "\$1 \$2" in
+  "terminal create")
+    while [ \$# -gt 1 ]; do
+      [ "\$1" != --command ] || printf '%s\n' "\$2" >"$tmp/command"
+      shift
+    done
+    printf '%s\n' '{"result":{"terminal":{"handle":"term_tail"}}}' ;;
+  "terminal wait") printf '%s\n' '{"result":{"wait":{"satisfied":true,"status":"exited","exitCode":null,"exitCause":{"kind":"unknown","reason":"host_status_unavailable"}}}}' ;;
+  "terminal read")
+    python3 -c 'import json,os,sys
+lines = open(sys.argv[1]).read().splitlines() + os.environ.get("TAIL", "").splitlines()
+print(json.dumps({"result":{"terminal":{"tail":lines}}}))' "$tmp/command" ;;
+  "terminal close"|"orchestration worker-start") printf '%s\n' '{"result":{}}' ;;
+  *) exit 99 ;;
+esac
+EOS
+chmod +x "$tmp/orca-tail"
+tail_case() { # <label> <want_ec> <text in stderr> <tail lines after the echoed command>
+  : >"$tmp/orca-exec.log"
+  ec=0
+  env TAIL="$4" ORCA_CLI_COMMAND="$tmp/orca-tail" USAGE_GATE_CLI="$tmp/gate.py" \
+    bash "$here/../start-remote-worker.sh" --on fixture-environment --agent claude --model opus \
+    --task-title '#123|fullstack-dev' --worktree path:/srv/fixture --spec 'Fixture task' \
+    >"$tmp/exec.out" 2>"$tmp/exec.err" || ec=$?
+  if [ "$ec" = "$2" ] && grep -Fq -- "$3" "$tmp/exec.err" && ! dispatched; then
+    ok
+  else
+    bad "$1: want exit $2 naming '$3' and no dispatch (ec=$ec) err=$(cat "$tmp/exec.err")"
+  fi
+}
+sr='start-remote-worker: preflight-'
+tail_case 'no sentinel, only the echoed command' 1 'preflight unconfirmed' ''
+tail_case 'sentinel inside a longer line' 1 'preflight unconfirmed' "echo ${sr}ok"
+tail_case 'busy sentinel' 4 'pull lock busy' "${sr}busy"
+tail_case 'cli-missing sentinel' 1 'required CLI claude missing' "${sr}cli-missing"
+tail_case 'error sentinel beats ok' 1 'repo check failed' "${sr}ok
+${sr}repo-fail"
+
+# A path that several workspaces share is ambiguous as a selector (#3145): take one that occurs once.
+cat >"$tmp/orca-dup" <<EOS
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$tmp/orca.log"
+case "\$1 \$2" in
+  "worktree list") cat "$tmp/worktrees.json" ;;
+  "terminal create") printf '%s\n' '{"result":{"terminal":{"handle":"term_dup"}}}' ;;
+  "terminal wait") printf '%s\n' '{"result":{"wait":{"satisfied":true,"status":"exited","exitCode":0}}}' ;;
+  *) printf '%s\n' '{"result":{}}' ;;
+esac
+EOS
+chmod +x "$tmp/orca-dup"
+selects() { # <label> <want selector> <worktrees array>
+  printf '{"result":{"worktrees":%s}}\n' "$3" >"$tmp/worktrees.json"
+  : >"$tmp/orca.log"
+  ec=0
+  ORCA_CLI_COMMAND="$tmp/orca-dup" USAGE_GATE_CLI="$tmp/gate.py" \
+    bash "$here/../start-remote-worker.sh" --on fixture-environment --agent claude \
+    --task-title '#123|fullstack-dev' --worktree new-top-level --spec 'Fixture task' >"$tmp/out" 2>"$tmp/err" || ec=$?
+  if [ "$ec" = 0 ] && grep -Fq -- "--worktree $2 --command" "$tmp/orca.log"; then
+    ok
+  else
+    bad "$1: want preflight worktree $2 (ec=$ec) $(grep -m1 '^terminal create ' "$tmp/orca.log") $(cat "$tmp/err")"
+  fi
+}
+selects 'duplicate paths skipped' path:/home/u/projects/app '[
+  {"id":"r1::/home/u","worktreeId":null,"path":"/home/u","isMainWorktree":true},
+  {"id":"r1::/home/u::workspace:w","worktreeId":null,"path":"/home/u","isMainWorktree":false},
+  {"id":"r2::/home/u/projects/app","worktreeId":null,"path":"/home/u/projects/app","isMainWorktree":true}]'
+selects 'only duplicate paths: use the id' 'id:r1::/home/u' '[
+  {"id":"r1::/home/u","path":"/home/u","isMainWorktree":true},
+  {"id":"r1::/home/u::workspace:w","path":"/home/u","isMainWorktree":false}]'
 
 echo "start-remote-worker: $pass passed, $fail failed"
 [ "$fail" = 0 ]
