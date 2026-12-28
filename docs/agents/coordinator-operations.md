@@ -89,6 +89,7 @@ The coordinator starts each `muggle` by hand in a scratch folder on its own host
 * `release-manager` sends `Ready for Walk: staging <sha>` after `Smoke passed` on a UI release. Start the Walk then; do not wait for regression.
 * Pass each `muggle` report to `qa-sdet`, who confirms the findings, files the fixes and posts `UX-UI-WALK: PASS` or `UX-UI-WALK: HOLD`.
 * Reuse the fixed walk slots (`~/.cache/agent-team/walks/slot-1` and `slot-2`, made by `agent-team.sh machine`): `worker-startup.sh` archives earlier walks itself before start. Never run `orca repo add` per walk: each new folder stays in the Orca sidebar as a project.
+* For dual-blind audits, stage Muggle #1's raw PNGs for Muggle #2 with `script/muggle-shots-share.sh <walk-1-dir> <walk-2-dir> [--from <host>]`. It copies only full-resolution `screenshots/*.png` (never reports or briefs, never downscaled) into `shared-screenshots/` with a neutral `shared-screenshots/manifest.tsv` (`seq`, `file`, `unit`, `screen`, `width`, `height`, `sha256`), and refuses non-PNG files, malformed or verdict-word filenames, and any target slot holding entries outside `.claude/` and the new walk folder.
 * After you validate a muggle report, always run `bash ~/.claude/skills/orca-team/worker-pane-close.sh --release <dispatch_id>` (`--environment <host>` for a paired host), and hide any one-off inactive muggle folder with `orca repo hide --repo <id>`. Hiding deletes no files.
 * Warnings come to you and the owner. They never hold a release.
 * Start `architect-pm` with `--avoid-family <your family>` whenever you grill or plan with it.
@@ -208,6 +209,7 @@ Once a `completed` (Done) or `archived` card is 30 minutes old, `script/board-cl
 | `script/heavy-gate.sh`, `script/heavy-gate.py`, `script/hw-probe.sh`, `script/remote-heavy.sh` | Per-host heavy job admission, hardware calibration, and remote heavy job execution. |
 | `script/usage-gate.py`, `script/usage-gate-hook.py` | Real provider quota check, `--publish` sync to runner hosts, `pick` ranking, and fail-closed `PreToolUse` hook. |
 | `script/wrap-up.sh`, `script/worktree-idle.py` | Fleet-wide cleanup of finished worktrees, merged branches, ended terminals/panes and temp files. |
+| `script/muggle-shots-share.sh` | Copies only validated full-resolution `screenshots/*.png` from a Muggle #1 walk folder (local or over ssh via `--from <host>`) into a clean Muggle #2 target walk's `shared-screenshots/` with a neutral `manifest.tsv` (`seq`, `file`, `unit`, `screen`, `width`, `height`, `sha256`). Refuses non-PNG files, malformed or verdict-word filenames, and dirty target slots. |
 
 Fleet watch restarts only workers it started (verifiers, rework and scanned issues) and reports every other stalled worker once; the coordinator recovers those with `worker-watch.sh`.
 
