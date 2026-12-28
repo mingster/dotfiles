@@ -1,0 +1,1 @@
+agent-team: `worker-startup.sh` reads `roles.muggle.chain` from `.orca/presets.json` so a Claude `muggle` passes `--effort medium` locally and over `start-remote-worker.sh`, refuses any `muggle` start with a disallowed model, and `docs/agents/pipeline-gates.md` reflects the #3147 muggle model order, sequential Audit screenshot reuse, and Claude-only hook note (#3149).

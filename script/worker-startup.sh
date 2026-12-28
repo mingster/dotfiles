@@ -1420,7 +1420,11 @@ agy_host_rule() { # before|after <host> <spec_file> <title>
       exit 4
     fi
     echo "agy-signin: host=$host is agy-unavailable, using claude"
-    agent=claude model=sonnet
+    if [ "$(role_from_title "$title" || true)" = muggle ]; then
+      muggle_claude_fallback
+    else
+      agent=claude model=sonnet
+    fi
     return 0
   fi
   AGY_RULE_MARK=$("$python3" "$here/agy-signin.py" mark "$host" 2>/dev/null) || AGY_RULE_MARK=
@@ -1433,7 +1437,11 @@ agy_host_rule() { # before|after <host> <spec_file> <title>
   fi
   [ -n "$AGY_RULE_MARK" ] || echo "worker-startup: could not mark $host agy-unavailable, falling back to claude in process" >&2
   echo "agy-signin: host=$host fell back to claude"
-  agent=claude model=sonnet
+  if [ "$(role_from_title "$title" || true)" = muggle ]; then
+    muggle_claude_fallback
+  else
+    agent=claude model=sonnet
+  fi
   return 0
 }
 
@@ -1538,6 +1546,55 @@ muggle_remote_write() { # <scratch> <settings json> <hook command>
     *'"permissionDecision": "deny"'*) ;;
     *) echo "the hook entry does not hold a muggle there: check python3 and pull ~/dotfiles on that host" >&2; return 1 ;;
   esac
+}
+
+# Presets file for role chains (mirrors usage-gate.py load_presets, falling back to this repo's copy).
+resolve_presets_file() {
+  if [ -n "${USAGE_GATE_PRESETS:-}" ]; then
+    printf '%s\n' "$USAGE_GATE_PRESETS"
+  elif [ -f "$HOME/.orca/presets.json" ]; then
+    printf '%s\n' "$HOME/.orca/presets.json"
+  else
+    printf '%s\n' "$here/../.orca/presets.json"
+  fi
+}
+
+# Validate a muggle's (agent, model) against roles.muggle.chain in .orca/presets.json (#3149),
+# and populate effort_args / effort_for when that entry names an effort (e.g. Claude Opus medium).
+resolve_muggle_preset() {
+  local presets chain matched effort allowed
+  presets=$(resolve_presets_file)
+  [ -f "$presets" ] || die "muggle presets file not found: $presets"
+  chain=$(jq -ce '.roles.muggle.chain | select(type == "array" and length > 0)' "$presets" 2>/dev/null) \
+    || die "cannot read roles.muggle.chain from $presets"
+  matched=$(jq -ce --arg a "$agent" --arg m "$model" \
+    '[.[] | select(.provider == $a and .model == $m)] | .[0] // empty' <<<"$chain" 2>/dev/null) || matched=''
+  if [ -z "$matched" ]; then
+    allowed=$(jq -r 'map("\(.provider)/\(.model)" + (if .effort then " (effort \(.effort))" else "" end)) | join(", ")' <<<"$chain")
+    echo "worker-startup: refused: muggle does not allow --agent $agent --model $model (allowed in roles.muggle.chain: $allowed)" >&2
+    exit 2
+  fi
+  effort=$(jq -r '.effort // empty' <<<"$matched")
+  if [ -n "$effort" ]; then
+    effort_args=(--effort "$effort")
+    effort_for="$agent/$model"
+  else
+    effort_args=()
+    effort_for=''
+  fi
+}
+
+# When an Antigravity muggle falls back to Claude via agy_host_rule, take the Claude entry from roles.muggle.chain.
+muggle_claude_fallback() {
+  local presets entry
+  presets=$(resolve_presets_file)
+  [ -f "$presets" ] || die "muggle presets file not found: $presets"
+  entry=$(jq -ce '[.roles.muggle.chain[]? | select(.provider == "claude")] | .[0] // empty' "$presets" 2>/dev/null) \
+    || die "cannot find a claude fallback in roles.muggle.chain ($presets)"
+  agent=claude
+  model=$(jq -r '.model // empty' <<<"$entry")
+  [ -n "$model" ] || die "missing claude model in roles.muggle.chain ($presets)"
+  resolve_muggle_preset
 }
 
 # The scratch folder a muggle starts in: existing and outside every git repo, on this host or on the --on host (#2953).
@@ -2641,6 +2698,7 @@ run_mode() {
   local wt='' worktree_sel='' name='' repo='' base='' pr_number='' task='' retry_of='' route_override='' sensitive='' start_out=''
   local bounded='' no_ui='' avoid_family='' avoid_provider='' tier='' force_pull='' local_only=''
   local explicit_on=0 force_host='' owner_named_host='' on_raw='' allow_delivered='' allow_overlap='' skip_dotfiles='' force_over_cap='' allow_large=''
+  local agy_swapped='' effort_args=() effort_for='' # the pick's cli_args after its model pair, and the agent/model it was picked for (#2509, #2534)
   while [ $# -gt 0 ]; do
     case "$1" in
       --run|--spec|--title|--agent|--model|--from|--on|--worktree-path|--worktree|--name|--repo|--base-branch|--pr|--task|--retry-of|--route-override|--force-host|--owner-named-host|--allow-delivered|--allow-overlap|--skip-dotfiles-first|--force-over-cap|--allow-large|--avoid-family|--avoid-provider|--tier)
@@ -2780,6 +2838,7 @@ run_mode() {
     [ -n "$agent" ] && [ -n "$model" ] \
       || die "$start_role is not a builder: pass --agent and --model (see .orca/presets.json)"
     if [ "$start_role" = muggle ]; then
+      resolve_muggle_preset
       muggle_scratch_check "$wt" "$environment"
       wt=${muggle_scratch:-$(cd "$wt" && pwd -P)} # the real path, so Orca and the hook entry name one folder (/tmp is a link on macOS)
     fi
@@ -2880,7 +2939,6 @@ run_mode() {
     fi
   fi
 
-  local agy_swapped='' effort_args=() effort_for='' # the pick's cli_args after its model pair, and the agent/model it was picked for (#2509, #2534)
   if [ "$explicit_on" != 1 ] && [ -z "$environment" ] && [ -z "$wt" ] && [ -z "$merge_worker" ]; then
     apply_worker_placement "$spec" "$repo" --record "$agent"
     if [ -n "${WORKER_STARTUP_PLACED_NO_AGY:-}" ]; then
