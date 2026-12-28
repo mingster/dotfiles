@@ -698,8 +698,190 @@ daily_scratch_prune_dir() { # <dry:0|1> <root> <days> <skip_containers:0|1>
   [ "$failed" = 0 ] || return 1
   [ "$refused" = 0 ] || return 2
 }
+# #3152: shared lsof loader and legacy ~/.claude/state/screenshots/ + muggle walk-slot transcript pruning.
+scratch_require_lsof() { # (uses caller's lsof_bin, open, listed): 0 when open list loaded, 1 when unavailable
+  if [ -z "$listed" ]; then
+    if [ -n "$lsof_bin" ] && command -v "$lsof_bin" >/dev/null 2>&1 \
+      && open=$("$lsof_bin" -nP -Fn 2>/dev/null) && [ -n "$open" ]; then
+      listed=1
+    else
+      listed=0
+    fi
+  fi
+  [ "$listed" = 1 ]
+}
+scratch_dir_has_direct_lock() { # <dir>: 0 when <dir> directly holds an active runtime lock
+  local dir=$1 f base
+  for f in "$dir"/*.lock "$dir"/.lock "$dir"/.lock-* "$dir"/*.pid "$dir"/SingletonLock; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    base=${f##*/}
+    scratch_is_pkg_lockfile "$base" && continue
+    scratch_lock_file_active "$f" && return 0
+  done
+  return 1
+}
+guarded_scratch_rmdir() { # <dir> <root>: remove empty dir strictly inside <root>, never a symlink or traversal path
+  local target=$1 root=${2%/}
+  [ -d "$target" ] && [ ! -L "$target" ] || return 1
+  case "$target/" in
+    */../*|*/./*|*//*) return 1 ;;
+    "$root"/?*) ;;
+    *) return 1 ;;
+  esac
+  rmdir -- "$target"
+}
+daily_scratch_prune_legacy_node() { # <item> <root> <days> <dry> (uses caller's lsof_bin, open, listed, refused, failed, removed)
+  local item=$1 root=$2 days=$3 dry=$4 child before_removed rc=0
+  [ -e "$item" ] || [ -L "$item" ] || return 0
+  if [ -L "$item" ]; then echo "skip $item (symlink)"; refused=1; return 0; fi
+  if [ ! -d "$item" ]; then
+    scratch_entry_older "$item" "$days" || return 0
+    if scratch_lock_active "$item"; then echo "skip $item (active lock)"; return 0; fi
+    if ! scratch_require_lsof; then echo "skip $item (cannot list open files)"; refused=1; return 0; fi
+    if scratch_in_use "$item" "$open"; then echo "skip $item (in use)"; return 0; fi
+    if [ "$dry" = 1 ]; then echo "would remove $item"; return 0; fi
+    guarded_scratch_entry_rm "$item" "$root" || rc=$?
+    if [ "$rc" = 0 ]; then echo "remove $item"; removed=$((removed + 1)); else echo "could not remove $item"; failed=1; fi
+    return 0
+  fi
+  if [ ! -r "$item" ] || [ ! -x "$item" ]; then echo "skip $item (unreadable)"; refused=1; return 0; fi
+  if scratch_dir_has_direct_lock "$item"; then echo "skip $item (active lock)"; return 0; fi
+  if scratch_entry_older "$item" "$days" && ! scratch_lock_active "$item" && [ -z "$(find "$item" -type l -print -quit 2>/dev/null)" ]; then
+    if ! scratch_require_lsof; then echo "skip $item (cannot list open files)"; refused=1; return 0; fi
+    if ! scratch_in_use "$item" "$open"; then
+      if [ "$dry" = 1 ]; then echo "would remove $item"; return 0; fi
+      guarded_scratch_entry_rm "$item" "$root" || rc=$?
+      if [ "$rc" = 0 ]; then echo "remove $item"; removed=$((removed + 1)); else echo "could not remove $item"; failed=1; fi
+      return 0
+    fi
+  fi
+  before_removed=$removed
+  for child in "$item"/* "$item"/.[!.]*; do
+    daily_scratch_prune_legacy_node "$child" "$root" "$days" "$dry"
+  done
+  if [ "$dry" = 0 ] && [ "$removed" -gt "$before_removed" ] && scratch_require_lsof && ! scratch_in_use "$item" "$open"; then
+    guarded_scratch_rmdir "$item" "$root" 2>/dev/null || true
+  fi
+}
+daily_scratch_prune_legacy_dir() { # <dry:0|1> <root> <days>
+  local dry=$1 root=${2%/} days=$3 link path failed=0 refused=0 removed=0
+  local lsof_bin=${WRAP_UP_LSOF:-${NM_STORE_LSOF:-lsof}} open='' listed=''
+  if [ -z "${WRAP_UP_LSOF:-}${NM_STORE_LSOF:-}" ] && ! command -v "$lsof_bin" >/dev/null 2>&1 && [ -x /usr/sbin/lsof ]; then
+    lsof_bin=/usr/sbin/lsof
+  fi
+  [ -e "$root" ] || [ -L "$root" ] || return 0
+  case "$root/" in
+    */../*|*/./*|*//*) echo "Skip $root: not a plain path"; return 2 ;;
+    "${HOME%/}"/?*) ;;
+    *) echo "Skip $root: not under $HOME"; return 2 ;;
+  esac
+  if link=$(scratch_path_link "$root"); then echo "Skip $root: $link is a link"; return 2; fi
+  [ -d "$root" ] || return 0
+  for path in "$root"/* "$root"/.[!.]*; do
+    daily_scratch_prune_legacy_node "$path" "$root" "$days" "$dry"
+  done
+  [ "$failed" = 0 ] || return 1
+  [ "$refused" = 0 ] || return 2
+}
+claude_project_slug() { # <path>: Claude Code project dir slug (every non-alphanumeric becomes '-')
+  printf '%s' "${1%/}" | sed -E 's/[^A-Za-z0-9-]/-/g'
+}
+is_muggle_project_slug() { # <dir_basename> <home_slug> [real_home_slug]
+  local slug=$1 hs=$2 rhs=${3:-} p
+  for p in "$hs" ${rhs:+"$rhs"}; do
+    [ -n "$p" ] || continue
+    case "$slug" in
+      "$p-muggle-walk-"*|\
+      "$p--cache-agent-team-walks-slot-"*|\
+      "$p--cache-agent-team-walks-walk-"*|\
+      "$p--claude-state-muggle-scratch"|"$p--claude-state-muggle-scratch-"*|\
+      "$p-muggle-scratch"|"$p-muggle-scratch-"*|\
+      "$p-muggle-web-"*|\
+      "$p-muggle-delta-"*|\
+      "$p-muggle-ios-"*)
+        return 0 ;;
+    esac
+  done
+  case "$slug" in
+    -tmp-muggle-walk-*|-tmp-muggle-scratch|-tmp-muggle-scratch-*|-tmp-muggle-web-*|-tmp-muggle-delta-*|-tmp-muggle-ios-*|\
+    -private-tmp-muggle-walk-*|-private-tmp-muggle-scratch|-private-tmp-muggle-scratch-*|-private-tmp-muggle-web-*|-private-tmp-muggle-delta-*|-private-tmp-muggle-ios-*)
+      return 0 ;;
+  esac
+  return 1
+}
+daily_muggle_transcript_prune_dir() { # <dry:0|1> <projects_root> <days>
+  local dry=$1 root=${2%/} days=$3 link home_slug real_home real_home_slug slot_dir slug item comp comp_base comp_has_link rc
+  local failed=0 refused=0 lsof_bin=${WRAP_UP_LSOF:-${NM_STORE_LSOF:-lsof}} open='' listed=''
+  if [ -z "${WRAP_UP_LSOF:-}${NM_STORE_LSOF:-}" ] && ! command -v "$lsof_bin" >/dev/null 2>&1 && [ -x /usr/sbin/lsof ]; then
+    lsof_bin=/usr/sbin/lsof
+  fi
+  [ -e "$root" ] || [ -L "$root" ] || return 0
+  case "$root/" in
+    */../*|*/./*|*//*) echo "Skip $root: not a plain path"; return 2 ;;
+    "${HOME%/}"/?*) ;;
+    *) echo "Skip $root: not under $HOME"; return 2 ;;
+  esac
+  if link=$(scratch_path_link "$root"); then echo "Skip $root: $link is a link"; return 2; fi
+  [ -d "$root" ] || return 0
+  home_slug=$(claude_project_slug "$HOME")
+  real_home=$(real "$HOME")
+  real_home_slug=''
+  [ "$real_home" = "${HOME%/}" ] || real_home_slug=$(claude_project_slug "$real_home")
+  for slot_dir in "$root"/*; do
+    [ -e "$slot_dir" ] || [ -L "$slot_dir" ] || continue
+    slug=${slot_dir##*/}
+    is_muggle_project_slug "$slug" "$home_slug" "$real_home_slug" || continue
+    if [ -L "$slot_dir" ]; then echo "skip $slot_dir (symlink)"; refused=1; continue; fi
+    [ -d "$slot_dir" ] || continue
+    if [ ! -r "$slot_dir" ] || [ ! -x "$slot_dir" ]; then echo "skip $slot_dir (unreadable)"; refused=1; continue; fi
+    for item in "$slot_dir"/*.jsonl; do
+      [ -e "$item" ] || [ -L "$item" ] || continue
+      if [ -L "$item" ]; then echo "skip $item (symlink)"; refused=1; continue; fi
+      [ -f "$item" ] || continue
+      scratch_entry_older "$item" "$days" || continue
+      comp=${item%.jsonl}
+      comp_base=${comp##*/}
+      if [ "$comp_base" != memory ] && [ -d "$comp" ] && [ ! -L "$comp" ]; then
+        scratch_entry_older "$comp" "$days" || continue
+      fi
+      if ! scratch_require_lsof; then echo "skip $item (cannot list open files)"; refused=1; continue; fi
+      if scratch_in_use "$item" "$open"; then echo "skip $item (in use)"; continue; fi
+      if [ "$comp_base" != memory ] && [ -d "$comp" ] && [ ! -L "$comp" ] && scratch_in_use "$comp" "$open"; then
+        echo "skip $item (in use)"
+        continue
+      fi
+      comp_has_link=0
+      if [ "$comp_base" != memory ] && [ -d "$comp" ] && [ ! -L "$comp" ] && [ -n "$(find "$comp" -type l -print -quit 2>/dev/null)" ]; then
+        comp_has_link=1
+      fi
+      if [ "$dry" = 1 ]; then
+        echo "would remove $item"
+        if [ "$comp_base" != memory ] && [ -d "$comp" ] && [ ! -L "$comp" ]; then
+          if [ "$comp_has_link" = 1 ]; then echo "skip $comp (contains symlink)"; refused=1
+          else echo "would remove $comp"; fi
+        fi
+        continue
+      fi
+      rc=0
+      guarded_scratch_entry_rm "$item" "$slot_dir" || rc=$?
+      if [ "$rc" = 0 ]; then echo "remove $item"; else echo "could not remove $item"; failed=1; continue; fi
+      if [ "$comp_base" != memory ] && [ -d "$comp" ] && [ ! -L "$comp" ]; then
+        if [ "$comp_has_link" = 1 ]; then
+          echo "skip $comp (contains symlink)"
+          refused=1
+        else
+          rc=0
+          guarded_scratch_entry_rm "$comp" "$slot_dir" || rc=$?
+          if [ "$rc" = 0 ]; then echo "remove $comp"; else echo "could not remove $comp"; failed=1; fi
+        fi
+      fi
+    done
+  done
+  [ "$failed" = 0 ] || return 1
+  [ "$refused" = 0 ] || return 2
+}
 daily_scratch_prune() {
-  local dry=0 scratch_root scratch_days retired_root retired_days out rc=0 line
+  local dry=0 scratch_root scratch_days retired_root retired_days legacy_screenshots_root claude_projects_root muggle_transcript_days out rc=0 line
   [ "${scheduled_dry:-0}" != 1 ] || dry=1
   scratch_root=${AGENT_SCRATCH_ROOT:-$HOME/.cache/agent-team}
   scratch_days=${WRAP_UP_DAILY_SCRATCH_DAYS:-14}
@@ -707,20 +889,25 @@ daily_scratch_prune() {
   retired_root="${NODE_MODULES_STORE:-$HOME/.node-modules-store}/retired"
   retired_days=${WRAP_UP_DAILY_RETIRED_DAYS:-7}
   case "$retired_days" in ''|0*|*[!0-9]*) retired_days=7 ;; esac
+  legacy_screenshots_root="${WRAP_UP_CLAUDE_STATE_DIR:-$HOME/.claude/state}/screenshots"
+  claude_projects_root=${WRAP_UP_CLAUDE_PROJECTS_DIR:-$HOME/.claude/projects}
+  muggle_transcript_days=${WRAP_UP_MUGGLE_TRANSCRIPT_TTL_DAYS:-3}
+  case "$muggle_transcript_days" in ''|0*|*[!0-9]*) muggle_transcript_days=3 ;; esac
   daily_detail=$detail_file
-  # shellcheck disable=SC2016 # $1..$5 belong to the child
+  # shellcheck disable=SC2016 # $1..$8 belong to the child
   out=$(
-    export -f scratch_path_link scratch_pid_live scratch_is_pkg_lockfile scratch_lock_file_active scratch_lock_active scratch_entry_older scratch_in_use guarded_scratch_entry_rm daily_scratch_prune_item daily_scratch_prune_dir
+    export -f real scratch_path_link scratch_pid_live scratch_is_pkg_lockfile scratch_lock_file_active scratch_lock_active scratch_dir_has_direct_lock scratch_entry_older scratch_in_use scratch_require_lsof guarded_scratch_entry_rm guarded_scratch_rmdir daily_scratch_prune_item daily_scratch_prune_dir daily_scratch_prune_legacy_node daily_scratch_prune_legacy_dir claude_project_slug is_muggle_project_slug daily_muggle_transcript_prune_dir
     run_limited "${WRAP_UP_SCRATCH_PRUNE_LIMIT:-60}" bash -c '
-      r1=0; r2=0
+      r1=0; r2=0; r3=0; r4=0
       daily_scratch_prune_dir "$1" "$2" "$3" 1 || r1=$?
       daily_scratch_prune_dir "$1" "$4" "$5" 0 || r2=$?
-      if [ "$r1" -eq 1 ] || [ "$r2" -eq 1 ]; then exit 1; fi
-      if [ "$r1" -eq 2 ] || [ "$r2" -eq 2 ]; then exit 2; fi
-      if [ "$r1" -ne 0 ]; then exit "$r1"; fi
-      if [ "$r2" -ne 0 ]; then exit "$r2"; fi
+      daily_scratch_prune_legacy_dir "$1" "$6" "$3" || r3=$?
+      daily_muggle_transcript_prune_dir "$1" "$7" "$8" || r4=$?
+      for r in "$r1" "$r2" "$r3" "$r4"; do [ "$r" -ne 1 ] || exit 1; done
+      for r in "$r1" "$r2" "$r3" "$r4"; do [ "$r" -ne 2 ] || exit 2; done
+      for r in "$r1" "$r2" "$r3" "$r4"; do [ "$r" -eq 0 ] || exit "$r"; done
       exit 0
-    ' _ "$dry" "$scratch_root" "$scratch_days" "$retired_root" "$retired_days" 2>&1
+    ' _ "$dry" "$scratch_root" "$scratch_days" "$retired_root" "$retired_days" "$legacy_screenshots_root" "$claude_projects_root" "$muggle_transcript_days" 2>&1
   ) || rc=$?
   while IFS= read -r line; do [ -z "$line" ] || daily_say "scratch: $line"; done <<< "$out"
   case "$rc" in

@@ -66,9 +66,9 @@
 # #3058: an Allowed files entry with shell brace expansion ({a,b} or {1..3}) exits 1 on every kind of brief, because
 # check-issue-overlap.sh splits entries on commas. A brace with no list in it ({slug}) passes.
 # --issue-body --labels <a,b,c> fails when the issue is ready-for-agent and size:L (label or "Size: L" line).
-# #3133: briefs outside Out of scope, Context and Allowed files cannot direct workers to ad-hoc scratch paths directly
+# #3133, #3152: briefs outside Out of scope, Context and Allowed files cannot direct workers to ad-hoc scratch paths directly
 # under $HOME (such as ~/.r4-*, ~/orca/briefs, ~/qa-*, ~/muggle-*, ~/.local/state/qa-*, ~/.cursor/chrome-*, or
-# ~/.claude/state/<ad-hoc>) outside ~/.cache/agent-team/ (or ~/.claude/state/screenshots/).
+# ~/.claude/state/<ad-hoc>, including legacy ~/.claude/state/screenshots/) outside ~/.cache/agent-team/.
 # Usage: brief-lint.sh [--issue-body [--labels <csv>]] <file> [<target-repo-dir>]   (-h and --help print this line; an unreadable file exits 2)
 set -euo pipefail
 
@@ -555,7 +555,7 @@ function decision_scripts(value,    n, i, toks, t, seen, count) {
   return count
 }
 
-# #3133 Flag ad-hoc scratch paths directly under $HOME outside ~/.cache/agent-team/ and ~/.claude/state/screenshots/.
+# #3133, #3152 Flag ad-hoc scratch paths directly under $HOME outside ~/.cache/agent-team/ (including legacy ~/.claude/state/screenshots/).
 function harvest_adhoc_scratch(line,    rest, tok, rel, rstart, rlen) {
   if (sec == "Out of scope" || sec == "Context" || sec == "Allowed" || line ~ /^(\*\*)?Allowed files:/) return
   if (line ~ /^\*\*(Out of scope|Non-goals|Allowed files \/ scope boundaries):\*\*/ ||
@@ -574,13 +574,12 @@ function harvest_adhoc_scratch(line,    rest, tok, rel, rstart, rlen) {
     else if (rel ~ /^\$\{HOME\}\//) sub(/^\$\{HOME\}\//, "", rel)
     else sub(/^\/(Users|home)\/[^\/]+\//, "", rel)
     if (rel == "" || rel == ".cache/agent-team" || rel ~ /^\.cache\/agent-team\//) continue
-    if (rel == ".claude/state/screenshots" || rel ~ /^\.claude\/state\/screenshots\//) continue
     if (rel ~ /^orca\/briefs(\/|$)/ ||
         rel ~ /^\.r[0-9]+-/ ||
         rel ~ /^\.?qa-/ ||
         rel ~ /^\.?muggle-/ ||
         rel ~ /^\.local\/state\/(qa-|muggle-|tmp-|scratch-|briefs(\/|$)|[0-9]+-)/ ||
-        rel ~ /^\.claude\/state\/(qa-|muggle-|tmp-|scratch-|briefs(\/|$)|[0-9]+-)/ ||
+        rel ~ /^\.claude\/state\/(qa-|muggle-|tmp-|scratch-|briefs(\/|$)|screenshots(\/|$)|[0-9]+-)/ ||
         rel ~ /^\.cursor\/chrome-/ ||
         rel ~ /^\.[A-Za-z0-9_-]*-profile(\/|$)/ ||
         rel ~ /^(tmp|scratch|briefs|qa|muggle)(\/|$)/ ||
@@ -804,7 +803,7 @@ END {
     }
   }
   for (i = 1; i <= n_adhoc_scratch; i++) {
-    print "brief-lint: ad-hoc scratch path (" adhoc_scratch_order[i] ") outside ~/.cache/agent-team/ (use ~/.cache/agent-team/ subdirs briefs/, profiles/, screenshots/, qa/, tmp/ or ~/.claude/state/screenshots/)"
+    print "brief-lint: ad-hoc scratch path (" adhoc_scratch_order[i] ") outside ~/.cache/agent-team/ (use ~/.cache/agent-team/ subdirs briefs/, profiles/, screenshots/, qa/, tmp/)"
     rc = 1
   }
   for (i = 1; i <= ninstallers; i++) {
