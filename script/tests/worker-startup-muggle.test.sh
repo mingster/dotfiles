@@ -99,11 +99,15 @@ Jobs:
 EOF
 
 start() { # [worker-startup args...]: a muggle start; leaves $tmp/orca.log, $tmp/out.log and $tmp/sent.md
+  local has_model=0 a
+  local -a default_model=()
+  for a in "$@"; do [ "$a" != --model ] || has_model=1; done
+  [ "$has_model" = 1 ] || default_model=(--model opus)
   : >"$tmp/orca.log"
   rm -f "$tmp/sent.md"
   ORCA_CLI_COMMAND="$tmp/orca" ORCA_LOG="$tmp/orca.log" SENT_BRIEF="$tmp/sent.md" USAGE_GATE_CLI="$tmp/gate.py" \
     bash "$here/worker-startup.sh" --run run_x --spec "$tmp/brief.md" --title '#1|muggle' \
-    --model opus --from term_x "$@" >"$tmp/out.log" 2>&1
+    ${default_model[@]+"${default_model[@]}"} --from term_x "$@" >"$tmp/out.log" 2>&1
 }
 started() { grep -c '^orchestration worker-start' "$tmp/orca.log" || true; }
 refused() { # <label> <words the refusal must carry>
@@ -114,6 +118,8 @@ refused() { # <label> <words the refusal must carry>
 start --agent claude --worktree-path "$tmp/scratch"
 check "a muggle start in a scratch folder exits 0 ($(tail -3 "$tmp/out.log" | tr '\n' ' '))" "$?" 0
 check "the worker starts in the scratch folder" "$(grep -c "^orchestration worker-start .*--worktree path:$tmp/scratch" "$tmp/orca.log")" 1
+check "a Claude muggle passes --effort medium from presets" \
+  "$(grep -c '^orchestration worker-start .*--agent claude --model opus --effort medium ' "$tmp/orca.log")" 1
 check "Orca gets the folder as a folder workspace first" \
   "$(grep -n -E '^(repo add --path .*/scratch --kind folder|orchestration worker-start)' "$tmp/orca.log" | cut -d: -f2 | cut -d' ' -f1 | tr '\n' ' ')" "repo orchestration "
 check "no git worktree is made" "$(grep -c '^worktree create' "$tmp/orca.log")" 0
@@ -151,9 +157,41 @@ ln -s "$tmp/scratch2" "$tmp/link"
 start --agent claude --worktree-path "$tmp/link"
 check "a linked scratch path is started by its real path" "$(grep -c "^orchestration worker-start .*--worktree path:$tmp/scratch2" "$tmp/orca.log")" 1
 
-WORKER_STARTUP_AGY_WAIT=0 start --agent antigravity --worktree-path "$tmp/scratch"
-check "another agent still starts" "$(started)" 1
+WORKER_STARTUP_AGY_WAIT=0 start --agent antigravity --model gemini-4-neon-high --worktree-path "$tmp/scratch"
+check "an allowed antigravity muggle starts" "$(started)" 1
+check "an antigravity muggle passes no --effort flag" "$(grep -c -- '--effort' "$tmp/orca.log")" 0
 check "another agent is warned as not held by the hook" "$(grep -c 'not held by the read hook' "$tmp/out.log")" 1
+
+# Effort is read from roles.muggle.chain in .orca/presets.json, not hardcoded (#3149).
+jq '.roles.muggle.chain |= map(if .provider == "claude" then .effort = "low" else . end)' \
+  "$here/../.orca/presets.json" >"$tmp/presets-low.json"
+USAGE_GATE_PRESETS="$tmp/presets-low.json" start --agent claude --model opus --worktree-path "$tmp/scratch"
+check "Claude muggle reads effort dynamically from roles.muggle.chain" \
+  "$(grep -c '^orchestration worker-start .*--agent claude --model opus --effort low ' "$tmp/orca.log")" 1
+
+# Negative path: any (agent, model) outside roles.muggle.chain is refused with a clear non-zero exit (#3149).
+for bad_pair in "claude:sonnet" "claude:haiku" "grok:grok-4.7" "antigravity:gemini-3.8-flash" "antigravity:opus"; do
+  bad_a=${bad_pair%%:*}
+  bad_m=${bad_pair#*:}
+  bad_ec=0
+  start --agent "$bad_a" --model "$bad_m" --worktree-path "$tmp/scratch" || bad_ec=$?
+  check "disallowed muggle $bad_pair exits non-zero" "$([ "$bad_ec" -ne 0 ] && echo nonzero || echo 0)" nonzero
+  refused "disallowed muggle $bad_pair" 'does not allow'
+  check "disallowed muggle $bad_pair names roles.muggle.chain" "$(grep -c 'roles.muggle.chain' "$tmp/out.log")" 1
+done
+
+# Disallowed remote muggle fails before any ssh call.
+bad_remote_ec=0
+start --agent claude --model sonnet --worktree-path "$tmp/far" --on remote-host || bad_remote_ec=$?
+check "disallowed remote muggle exits non-zero" "$([ "$bad_remote_ec" -ne 0 ] && echo nonzero || echo 0)" nonzero
+refused "disallowed remote muggle" 'does not allow'
+check "disallowed remote muggle never reaches ssh" "$(grep -c '^ssh' "$tmp/orca.log")" 0
+
+# Antigravity muggle falling back on an agy-unavailable host uses Claude Opus medium from presets, never Sonnet.
+AGY_UNAVAILABLE_STATE="$tmp/agy-unavail.json" python3 "$here/agy-signin.py" mark "$(hostname -s)" >/dev/null
+AGY_UNAVAILABLE_STATE="$tmp/agy-unavail.json" start --agent antigravity --model gemini-4-neon-high --worktree-path "$tmp/scratch"
+check "agy-unavailable muggle falls back to Claude Opus medium" \
+  "$(grep -c '^orchestration worker-start .*--agent claude --model opus --effort medium ' "$tmp/orca.log")" 1
 
 start --agent claude --worktree-path "$tmp/repo/inside"
 refused "a scratch folder inside a git repo" 'inside a git repo'
@@ -169,6 +207,8 @@ start --agent claude --worktree-path "$tmp/far-link" --on remote-host
 check "a muggle start on another host exits 0 ($(tail -3 "$tmp/out.log" | tr '\n' ' '))" "$?" 0
 check "it starts there in the folder's real path" \
   "$(grep -c "^orchestration worker-start .*--on remote-host --worktree path:$tmp/far " "$tmp/orca.log")" 1
+check "start-remote-worker.sh forwards --effort medium for a remote Claude muggle" \
+  "$(grep -c "^orchestration worker-start .*--agent claude --model opus --effort medium --on remote-host --worktree path:$tmp/far " "$tmp/orca.log")" 1
 check "that host's Orca gets the folder" "$(grep -c "^repo add --path $tmp/far --kind folder --environment remote-host" "$tmp/orca.log")" 1
 check "ssh, then the folder, then the start" \
   "$(grep -o -E '^(ssh|repo add|orchestration worker-start)' "$tmp/orca.log" | tr '\n' ',')" "ssh,ssh,repo add,orchestration worker-start,"

@@ -98,8 +98,8 @@ Three tests, each with its own question. The rule is `team.md`, Testing standard
 | Test | Question | Who | When | Result |
 | --- | --- | --- | --- | --- |
 | Gate | Is it broken? | Scripts, owned by `qa-sdet` | Every PR (`head-checks`), the full regression run beside each staging deploy, and the Area Gate before an Audit | Pass or fail. A red PR does not merge, a red regression blocks production of that sha, a red Area Gate stops the Audit |
-| Walk | Can a real person finish the job after this change? | One code-blind `muggle` per platform. `qa-sdet` stages the device, confirms each finding and posts the verdict | DELTA on every UI release, FULL weekly and before a major or store release | `UX-UI-WALK: PASS` or `UX-UI-WALK: HOLD` per platform, with `mode:`, `platform:` and `sha:` |
-| Audit | Is this area too hard for a first-day user? | Two `muggle` workers on different model families, on a real Simulator and Emulator | On demand, after a green Area Gate | One owner decision brief, then a spec and tickets |
+| Walk | Can a real person finish the job after this change? | One code-blind `muggle` per platform (Antigravity `gemini-4-neon-high`, then Claude Opus medium, then queue). `qa-sdet` stages the device, confirms each finding and posts the verdict | DELTA on every UI release, FULL weekly and before a major or store release | `UX-UI-WALK: PASS` or `UX-UI-WALK: HOLD` per platform, with `mode:`, `platform:` and `sha:` |
+| Audit | Is this area too hard for a first-day user? | Two `muggle` workers sequentially: Muggle #1 on Antigravity `gemini-4-neon-high`, then Muggle #2 on Claude Opus medium reusing a copy of #1's raw screenshots (never its report), on a real Simulator and Emulator | On demand, after a green Area Gate | One owner decision brief, then a spec and tickets |
 
 ```mermaid
 flowchart TD
@@ -149,7 +149,7 @@ flowchart TD
         AreaOk{"Broken function?"}
         Stop["Stop: nobody audits a broken screen"]
         Stage["Green: warnings go to Elon and the owner, qa-sdet stages a Day-0 and a rush-hour store"]
-        Two["Phase 3: two blind muggles on different model families, real Simulator and Emulator"]
+        Two["Phase 3: Muggle #1 (Antigravity gemini-4-neon-high), then Muggle #2 (Claude Opus medium, reusing #1's raw screenshots, never its report), real Simulator and Emulator"]
         Syn["Phase 4: qa-sdet confirms in code, then one owner decision"]
         Spec["Phase 5: spec and tickets (architect-pm)"]
         Scope --> Area --> AreaOk
@@ -170,7 +170,7 @@ flowchart TD
 * **Confusion holds the release.** One confirmed moment of confusion on a changed screen is a HOLD, not a note. So is a stuck or lost finding on any screen, an open P0 or P1, or a required check that was not run. Every other confirmed finding is a warning: it goes to Elon and the owner and blocks nothing.
 * **The Walk does not wait for regression.** Both start from the same staging deploy (the Walk after `Smoke passed`) and both must pass before `deploy/staging` turns `success`. A failure blocks production of that sha only; staging stays up.
 * **Stop if red.** A red Area Gate stops the Audit until the function works again. The only override is an issue number that names who accepted the red result and why. A project with no Area Gate command in its `docs/agents/team-facts.md` gets no Audit.
-* **The walker is blind.** A `muggle` starts in an empty scratch folder with a persona, the jobs, a device and the sha. A hook denies a Claude `muggle` every read outside that folder and every `gh`, `git`, `curl` and `ssh` call (#1940), so the Walk always runs on Claude. The second Audit `muggle` runs on another family and is held by its brief and its empty folder.
+* **The walker is blind.** A `muggle` starts in an empty scratch folder with a persona, the jobs, a device and the sha. The Walk runs on Antigravity `gemini-4-neon-high`, then Claude Opus medium, then queues; an Audit runs Muggle #1 on `gemini-4-neon-high`, then Muggle #2 on Claude Opus medium reusing a copy of #1's raw screenshots (never its report). Never Sonnet, a light model or Grok (owner 2026-12-28, #3147). Only a Claude `muggle` runs the blind hook that denies every read outside that folder and every `gh`, `git`, `curl` and `ssh` call (#1940); an Antigravity `muggle` is held by its brief and its empty folder.
 * **Store submission.** An App Store or Google Play submission needs `UX-UI-WALK: PASS` with `mode: full` for its platform at the release sha.
 * **Not every PR needs a Verdict.** Docs, tier 0 and `size:S` PRs, and the `size:M` cases that `team.md` lists under Size lanes, merge on `Review: PASS` and green Checks.
 

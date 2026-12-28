@@ -203,13 +203,13 @@ raise SystemExit(ug.main(sys.argv[1:]))
 EOS
 chmod +x "$tmp/real-ug-wrapper.py"
 
-# 5a. host-overflow not in grok_hosts, Claude allowed -> Claude (#2439), never Grok.
+# 5a. host-overflow not in grok_hosts, Antigravity allowed -> Antigravity Gemini-first (#3106), never Grok.
 REAL_AGY_MODE=allowed PICK_2374="$tmp/real-ug-wrapper.py" run_2374 "#46|fullstack-dev-small" --bounded
 [ "$ec_2374" = 0 ] && ok || bad "2374 e2e: size:S spill to non-grok host exits 0 (ec=$ec_2374) $(cat "$tmp/run-2374.err")"
 [ "$(wc -l <"$pick_args_log" | tr -d ' ')" = 1 ] && ok || bad "2374 e2e: real usage-gate pick called once ($(cat "$pick_args_log"))"
 [ "$(tr '\n' ',' <"$order_log")" = "placement,pick," ] && ok || bad "2374 e2e: placement ran before real pick ($(cat "$order_log"))"
-grep -Fq -- '--agent claude' "$remote_args_log" && ! grep -Fq -- '--agent grok' "$remote_args_log" \
-  && ok || bad "2374 e2e: spill to non-grok host gets claude, never grok ($(cat "$remote_args_log"))"
+grep -Fq -- '--agent antigravity --model gemini-helium-high' "$remote_args_log" && ! grep -Fq -- '--agent grok' "$remote_args_log" \
+  && ok || bad "2374 e2e: spill to non-grok host gets antigravity gemini-helium-high, never grok ($(cat "$remote_args_log"))"
 
 # 5b. host-overflow not in grok_hosts, Antigravity blocked -> Claude, never Grok.
 REAL_AGY_MODE=blocked PICK_2374="$tmp/real-ug-wrapper.py" run_2374 "#47|fullstack-dev-small" --bounded
@@ -217,11 +217,11 @@ REAL_AGY_MODE=blocked PICK_2374="$tmp/real-ug-wrapper.py" run_2374 "#47|fullstac
 grep -Fq -- '--agent claude' "$remote_args_log" && ! grep -Fq -- '--agent grok' "$remote_args_log" \
   && ok || bad "2374 e2e: spill to non-grok host with agy blocked gets claude, never grok ($(cat "$remote_args_log"))"
 
-# 5c. fleet-pull.json omits grok_hosts on remote spill -> still falls back to claude, never hits require_grok_host exit 1!
+# 5c. fleet-pull.json omits grok_hosts on remote spill -> picks Antigravity Gemini-first (#3106), never hits require_grok_host exit 1!
 printf '{"hosts":["host-primary","host-overflow"],"repos":["%s"]}\n' "$clean" >"$tmp/fleet-pull-no-key.json"
 PULL_2374="$tmp/fleet-pull-no-key.json" REAL_AGY_MODE=allowed PICK_2374="$tmp/real-ug-wrapper.py" run_2374 "#48|fullstack-dev-small" --bounded
 [ "$ec_2374" = 0 ] && ok || bad "2374 e2e: missing grok_hosts key on remote spill exits 0 (ec=$ec_2374) $(cat "$tmp/run-2374.err")"
-grep -Fq -- '--agent claude' "$remote_args_log" && ! grep -Fq -- '--agent grok' "$remote_args_log" \
+grep -Fq -- '--agent antigravity --model gemini-helium-high' "$remote_args_log" && ! grep -Fq -- '--agent grok' "$remote_args_log" \
   && ok || bad "2374 e2e: missing grok_hosts key falls back off grok ($(cat "$remote_args_log"))"
 
 # 5e. #2509: broad fullstack-dev work now ends on Grok. On a remote host with no grok_hosts key, with Claude and Antigravity
