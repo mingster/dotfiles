@@ -1556,26 +1556,33 @@ muggle_prepare_slot() { # <slot> <walk_id> <brief_b64>
   fi
   [ ! -L "$archive_dir" ] || { echo "refused: walks archive is a symlink: $archive_dir" >&2; return 1; }
 
-  # Preserve a pre-staged Muggle #2 walk folder when it holds only shared-screenshots/ (and optionally empty screenshots/).
+  # Preserve a pre-staged Muggle #2 walk folder when it holds shared-screenshots/ (plus optionally empty screenshots/
+  # and/or a brief.md left by an earlier failed start, with no report.md or live screenshots yet).
   if [ -d "$slot/$walk_id" ] && [ ! -L "$slot/$walk_id" ]; then
     staged=1
     for child in "$slot/$walk_id"/* "$slot/$walk_id"/.[!.]* "$slot/$walk_id"/..?*; do
       [ -e "$child" ] || [ -L "$child" ] || continue
       cbase=${child##*/}
-      if [ -L "$child" ] || [ ! -d "$child" ]; then
+      if [ -L "$child" ]; then
         staged=0; break
       fi
       case "$cbase" in
-        shared-screenshots) ;;
+        shared-screenshots)
+          [ -d "$child" ] || { staged=0; break; }
+          ;;
         screenshots)
+          [ -d "$child" ] || { staged=0; break; }
           for _s in "$child"/* "$child"/.[!.]* "$child"/..?*; do
             if [ -e "$_s" ] || [ -L "$_s" ]; then staged=0; break 2; fi
           done
           ;;
+        brief.md)
+          [ -f "$child" ] || { staged=0; break; }
+          ;;
         *) staged=0; break ;;
       esac
     done
-    [ -d "$slot/$walk_id/shared-screenshots" ] || staged=0
+    [ -d "$slot/$walk_id/shared-screenshots" ] && [ ! -L "$slot/$walk_id/shared-screenshots" ] || staged=0
   fi
 
   # Pass 1: fail closed before mutating if any symlink or unrecognized stray file sits in the slot.

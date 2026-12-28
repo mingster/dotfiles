@@ -302,15 +302,26 @@ check "screenshots dir created inside new walk folder" "$([ -d "$slot1/2026-12-2
 check "only .claude and new walk folder remain in slot-1" \
   "$(ls -A "$slot1" | sort | tr '\n' ',')" ".claude,2026-12-28-3154,"
 
-# Pre-staged Muggle #2 shared-screenshots folder is preserved when walk-id matches.
+# Pre-staged Muggle #2 shared-screenshots folder is preserved when walk-id matches,
+# including across a retry after a failed first start (e.g. orca repo add failure after brief.md was written).
 mkdir -p "$slot2/2026-12-28-3154/shared-screenshots" "$slot2/2026-12-19-88"
 echo 'png-data' >"$slot2/2026-12-28-3154/shared-screenshots/01-home.png"
 echo 'old-m2' >"$slot2/2026-12-19-88/report.md"
+REPO_ADD_RC=1 start --agent claude --worktree-path "$slot2" --walk-id 2026-12-28-3154
+refused "failed first start in pre-staged slot-2" 'Orca did not take'
+check "brief.md was written before repo add failed" "$([ -f "$slot2/2026-12-28-3154/brief.md" ] && echo written || echo missing)" written
 start --agent claude --worktree-path "$slot2" --walk-id 2026-12-28-3154
-check "start in pre-staged slot-2 exits 0" "$?" 0
-check "pre-staged shared-screenshots preserved" "$([ -f "$slot2/2026-12-28-3154/shared-screenshots/01-home.png" ] && echo kept || echo gone)" kept
+check "retried start in pre-staged slot-2 exits 0" "$?" 0
+check "pre-staged shared-screenshots preserved across retry" "$([ -f "$slot2/2026-12-28-3154/shared-screenshots/01-home.png" ] && echo kept || echo gone)" kept
 check "brief.md written alongside shared-screenshots" "$([ -f "$slot2/2026-12-28-3154/brief.md" ] && echo written || echo missing)" written
 check "earlier slot-2 walk archived" "$([ -f "$walks_root/archive/2026-12-19-88/report.md" ] && echo archived || echo missing)" archived
+check "retried shared-screenshots were not archived" "$([ -e "$walks_root/archive/2026-12-28-3154" ] && echo archived || echo clean)" clean
+
+# Once a walk writes report.md, a subsequent start with the same walk-id archives the completed walk cleanly.
+echo 'done' >"$slot2/2026-12-28-3154/report.md"
+start --agent claude --worktree-path "$slot2" --walk-id 2026-12-28-3154
+check "completed walk with same walk-id is archived on next start" "$([ -f "$walks_root/archive/2026-12-28-3154/report.md" ] && echo archived || echo missing)" archived
+check "fresh walk folder after completed walk has no stale report.md" "$([ -e "$slot2/2026-12-28-3154/report.md" ] && echo present || echo gone)" gone
 
 # Negative path: unrecognized stray file in slot refuses start.
 echo 'stray' >"$slot1/stray.txt"
