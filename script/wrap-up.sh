@@ -415,9 +415,12 @@ daily_state_ttl_prune() { # <limit_seconds>
     done <<< "$files"
   done
 }
-# Known muggle scratch folder path patterns eligible for idle sidebar hiding (#3109).
+# Known muggle scratch folder path patterns eligible for idle sidebar hiding (#3109, #3154).
 is_muggle_scratch_path() { # <path>
   case "${1%/}" in
+    .cache/agent-team/walks/slot-*|*/.cache/agent-team/walks/slot-*|\
+    .cache/agent-team/walks/walk-*|*/.cache/agent-team/walks/walk-*|\
+    agent-team/walks/slot-*|*/agent-team/walks/slot-*|\
     muggle/walk-*|*/muggle/walk-*|\
     muggle-scratch*|*/muggle-scratch*|\
     muggle-web-*|*/muggle-web-*|\
@@ -663,6 +666,36 @@ daily_scratch_prune_item() { # <item> <root> <days> <dry> <check_locks> (uses ca
   guarded_scratch_entry_rm "$item" "$root" || rc=$?
   if [ "$rc" = 0 ]; then echo "remove $item"; else echo "could not remove $item"; failed=1; fi
 }
+# #3154: treat ~/.cache/agent-team/walks/ as a container: keep walks/, archive/, slot-*/, and slot-*/.claude/,
+# while pruning expired items (>14d) inside walks/archive/, expired non-.claude entries inside walks/slot-*/, and loose files.
+daily_scratch_prune_walks() { # <walks_dir> <root> <days> <dry> <check_locks> (uses caller's lsof_bin, open, listed, refused, failed)
+  local walks=$1 root=$2 days=$3 dry=$4 check_locks=$5 entry base child cbase
+  for entry in "$walks"/* "$walks"/.[!.]*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    if [ -L "$entry" ]; then echo "skip $entry (symlink)"; refused=1; continue; fi
+    base=${entry##*/}
+    if [ -d "$entry" ]; then
+      case "$base" in
+        archive)
+          for child in "$entry"/* "$entry"/.[!.]*; do
+            daily_scratch_prune_item "$child" "$root" "$days" "$dry" "$check_locks"
+          done
+          continue
+          ;;
+        slot-*)
+          for child in "$entry"/* "$entry"/.[!.]*; do
+            [ -e "$child" ] || [ -L "$child" ] || continue
+            cbase=${child##*/}
+            [ "$cbase" != .claude ] || continue
+            daily_scratch_prune_item "$child" "$root" "$days" "$dry" "$check_locks"
+          done
+          continue
+          ;;
+      esac
+    fi
+    daily_scratch_prune_item "$entry" "$root" "$days" "$dry" "$check_locks"
+  done
+}
 daily_scratch_prune_dir() { # <dry:0|1> <root> <days> <skip_containers:0|1>
   local dry=$1 root=${2%/} days=$3 skip_containers=$4 link path item base failed=0 refused=0
   local lsof_bin=${WRAP_UP_LSOF:-${NM_STORE_LSOF:-lsof}} open='' listed='' check_locks=$skip_containers
@@ -688,6 +721,10 @@ daily_scratch_prune_dir() { # <dry:0|1> <root> <days> <skip_containers:0|1>
             for item in "$path"/* "$path"/.[!.]*; do
               daily_scratch_prune_item "$item" "$root" "$days" "$dry" "$check_locks"
             done
+            continue
+            ;;
+          walks)
+            daily_scratch_prune_walks "$path" "$root" "$days" "$dry" "$check_locks"
             continue
             ;;
         esac
@@ -896,7 +933,7 @@ daily_scratch_prune() {
   daily_detail=$detail_file
   # shellcheck disable=SC2016 # $1..$8 belong to the child
   out=$(
-    export -f real scratch_path_link scratch_pid_live scratch_is_pkg_lockfile scratch_lock_file_active scratch_lock_active scratch_dir_has_direct_lock scratch_entry_older scratch_in_use scratch_require_lsof guarded_scratch_entry_rm guarded_scratch_rmdir daily_scratch_prune_item daily_scratch_prune_dir daily_scratch_prune_legacy_node daily_scratch_prune_legacy_dir claude_project_slug is_muggle_project_slug daily_muggle_transcript_prune_dir
+    export -f real scratch_path_link scratch_pid_live scratch_is_pkg_lockfile scratch_lock_file_active scratch_lock_active scratch_dir_has_direct_lock scratch_entry_older scratch_in_use scratch_require_lsof guarded_scratch_entry_rm guarded_scratch_rmdir daily_scratch_prune_item daily_scratch_prune_walks daily_scratch_prune_dir daily_scratch_prune_legacy_node daily_scratch_prune_legacy_dir claude_project_slug is_muggle_project_slug daily_muggle_transcript_prune_dir
     run_limited "${WRAP_UP_SCRATCH_PRUNE_LIMIT:-60}" bash -c '
       r1=0; r2=0; r3=0; r4=0
       daily_scratch_prune_dir "$1" "$2" "$3" 1 || r1=$?

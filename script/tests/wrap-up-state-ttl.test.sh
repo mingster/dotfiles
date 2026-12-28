@@ -128,6 +128,9 @@ mkdir -p \
   "$tmp/outside-dir" \
   "$tmp/muggle/walk-idle" \
   "$tmp/muggle/walk-busy-cwd" \
+  "$tmp/home/.cache/agent-team/walks/slot-1" \
+  "$tmp/home/.cache/agent-team/walks/slot-2" \
+  "$tmp/home/.cache/agent-team/walks/archive" \
   "$tmp/muggle-scratch/ios-idle" \
   "$tmp/muggle-scratch/active-by-id" \
   "$tmp/muggle-web-idle" \
@@ -229,11 +232,14 @@ ln -s "$tmp/outside-target.txt" "$tmp/home/.claude/state/briefs/link-file.md"
 ln -s "$tmp/outside-dir" "$tmp/home/.claude/state/worker-budget/link-dir"
 touch -h -t "$ts_ancient" "$tmp/home/.claude/state/briefs/link-file.md" "$tmp/home/.claude/state/worker-budget/link-dir" 2>/dev/null || true
 
-# Orca repos fixture: 5 idle unhidden muggle folders, 2 busy muggle folders, 1 already hidden, 1 normal folder, 2 git repos.
+# Orca repos fixture: 6 idle unhidden muggle folders (incl. walks/slot-1), 3 busy muggle folders (incl. walks/slot-2), 1 already hidden, 2 normal/archive folders, 2 git repos.
 jq -n \
   --arg repo "$tmp/repo" \
   --arg walk_idle "$tmp/muggle/walk-idle" \
   --arg walk_busy "$tmp/muggle/walk-busy-cwd" \
+  --arg slot_idle "$tmp/home/.cache/agent-team/walks/slot-1" \
+  --arg slot_busy "$tmp/home/.cache/agent-team/walks/slot-2" \
+  --arg walks_archive "$tmp/home/.cache/agent-team/walks/archive" \
   --arg scratch_idle "$tmp/muggle-scratch/ios-idle" \
   --arg scratch_busy "$tmp/muggle-scratch/active-by-id" \
   --arg web_idle "$tmp/muggle-web-idle" \
@@ -250,6 +256,9 @@ jq -n \
         {id: "g-muggle", kind: "git", path: $muggle_git},
         {id: "f-walk-idle", kind: "folder", path: $walk_idle},
         {id: "f-walk-busy", kind: "folder", path: $walk_busy},
+        {id: "f-slot-idle", kind: "folder", path: $slot_idle},
+        {id: "f-slot-busy", kind: "folder", path: $slot_busy},
+        {id: "f-walks-archive", kind: "folder", path: $walks_archive},
         {id: "f-scratch-idle", kind: "folder", path: $scratch_idle},
         {id: "f-scratch-busy", kind: "folder", path: $scratch_busy},
         {id: "f-web-idle", kind: "folder", path: $web_idle},
@@ -261,12 +270,13 @@ jq -n \
     }
   }' > "$tmp/repos.json"
 
-jq -n --arg walk_busy "$tmp/muggle/walk-busy-cwd" '{
+jq -n --arg walk_busy "$tmp/muggle/walk-busy-cwd" --arg slot_busy "$tmp/home/.cache/agent-team/walks/slot-2" '{
   ok: true,
   result: {
     terminals: [
       {handle: "term-folder-id", worktreeId: "folder:f-scratch-busy", ptyId: "folder:f-scratch-busy@@abc", worktreePath: "", verdict: "live"},
-      {handle: "term-walk-cwd", worktreeId: "other", cwd: $walk_busy, verdict: "live"}
+      {handle: "term-walk-cwd", worktreeId: "other", cwd: $walk_busy, verdict: "live"},
+      {handle: "term-slot-cwd", worktreeId: "other", cwd: $slot_busy, verdict: "live"}
     ]
   }
 }' > "$tmp/terminals.json"
@@ -315,13 +325,13 @@ check 'apply preserves target of file symlink' test -f "$tmp/outside-target.txt"
 check 'apply preserves dir symlink in allowlist' test -L "$tmp/home/.claude/state/worker-budget/link-dir"
 check 'apply preserves file inside symlinked dir target' test -f "$tmp/outside-dir/inside-outside.json"
 
-for id in f-walk-idle f-scratch-idle f-web-idle f-delta-idle f-ios-idle; do
+for id in f-walk-idle f-slot-idle f-scratch-idle f-web-idle f-delta-idle f-ios-idle; do
   check "apply hides idle muggle folder $id" grep -Fxq "repo hide --repo id:$id --json" "$tmp/hide.log"
 done
-for id in f-walk-busy f-scratch-busy f-web-hidden f-normal g-main g-muggle; do
+for id in f-walk-busy f-slot-busy f-walks-archive f-scratch-busy f-web-hidden f-normal g-main g-muggle; do
   check "apply does not hide $id" bash -c '! grep -Fq -- "id:$1" "$2"' _ "$id" "$tmp/hide.log"
 done
-check 'round log records state_ttl and muggle_hidden counts' grep -Eq 'round ok: .*state_ttl=12 .*muggle_hidden=5' "$tmp/logs/daily.log"
+check 'round log records state_ttl and muggle_hidden counts' grep -Eq 'round ok: .*state_ttl=12 .*muggle_hidden=6' "$tmp/logs/daily.log"
 
 # --- Part 6: custom WRAP_UP_STATE_TTL_DAYS=3 boundary, upper bound 3650, symlinked allowlist root, and rm failure ---
 echo old3 > "$tmp/home/.claude/state/worker-budget/five-days.json"

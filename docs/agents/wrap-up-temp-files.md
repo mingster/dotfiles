@@ -11,6 +11,7 @@
 | `/tmp/NNNN-*.log`, `/tmp/NNNN-*.sh` | Loose logs and scripts workers wrote straight to `/tmp` | Age rule only, files you own. |
 | `/tmp/playwright-artifacts-*`, `/tmp/playwright_chromiumdev_profile-*` | Playwright output and profiles | Age rule only. |
 | Per-user temp dir `com.google.Chrome*.code_sign_clone` (macOS) | Chrome launch clones | Held open check only. |
+| `~/.cache/agent-team/walks/` | Fixed muggle walk slots (`slot-1/`, `slot-2/`) and `archive/` | Treated as a container by `wrap-up.sh --daily` (14 day TTL via `WRAP_UP_DAILY_SCRATCH_DAYS`). Keeps `walks/`, `walks/archive/`, `walks/slot-*/`, and skips `walks/slot-*/.claude/` regardless of age. Prunes expired entries inside `walks/archive/` and expired non `.claude` entries inside `walks/slot-*/`. |
 
 Not in the inventory, so never touched: Bun and package caches (not created by agents), anything else in `/tmp`, and anything under a worktree.
 
@@ -28,6 +29,16 @@ Preview (the default) lists each item with its size. `--apply` removes it. An it
 - The coordinator inbox waiter files `elon-wait.sh` and `elon-waiter.json`.
 - Under the state dir (`~/.local/state/agent-team/`), `wrap-up.sh --daily` prunes only explicit expired dump/log patterns (`*.log`, `*.log.*`, `*.dump`, `*.dump.*`, `*.out`, `*.err`, `fleet-watch*.bak-*`, `fleet-health*.bak-*`, `debug-dump-*`) older than `WRAP_UP_STATE_TTL_DAYS` (1 to 3650, default 14 days). Unknown files, rescued backups (`agent-state-*`, including everything under `agent-state-untracked-<date>/`, bundles, and patches), `worktree-removals.log`, `elon-wait.sh`, `elon-waiter.json`, `elon-open-work.md`, `elon-owner-asks.md`, `answered-asks.txt`, `fleet-watch*.json`, `fleet-health*.json`, `fleet-load.sh`, `host-telemetry.json`, `support-bot-health-state.json`, `usage-gate-runtime-pauses.json`, `self-regression-daily.md`, `self-regression-briefs/`, `startup-locks/`, `usage-gate/`, `wrap-up-*`, `weekly-cache-clean.*`, `weekly-cache-clean-*.stamp`, and `*.lock` are never removed.
 - Standard `wrap-up.sh` (non `--daily`) still never removes anything under the state dir.
+- Muggle walk slot hook folders (`~/.cache/agent-team/walks/slot-*/.claude/`) are skipped by `wrap-up.sh --daily`, regardless of age.
+
+## Muggle walk slots
+
+Fixed muggle walk slots live under `~/.cache/agent-team/walks/slot-1` and `~/.cache/agent-team/walks/slot-2`, with archived walks in `~/.cache/agent-team/walks/archive/`.
+
+- `script/worker-startup.sh` accepts only a real `slot-*` folder under `~/.cache/agent-team/walks/` (refusing any other path before moving or writing), removes plain `.DS_Store` files, automatically moves earlier walk folders, briefs, and reports out of the target slot into `walks/archive/` before starting a muggle, writes the new brief inside `<slot>/<walk-id>/brief.md`, and fails closed if any stray file remains outside `.claude/` and the new walk folder.
+- `script/muggle-walk-close.sh <slot> <walk-id>` refuses any folder that is not a real `slot-*` under `~/.cache/agent-team/walks/`, deletes any `shared-screenshots/` copies inside `<slot>/<walk-id>`, and archives the finished walk folder into `walks/archive/`.
+- `script/agent-team.sh machine` creates `walks/slot-1`, `walks/slot-2`, and `walks/archive` and performs a one-time move of legacy `~/muggle/` and `~/.claude/state/muggle-scratch/` directories into `walks/archive/`.
+- `wrap-up.sh --daily` hides idle Orca folder workspaces matching `~/.cache/agent-team/walks/slot-*` (alongside legacy `~/muggle/walk-*`, `muggle-scratch*`, `muggle-web-*`, `muggle-delta-*`, and `muggle-ios-*`) when they have zero active terminals.
 
 ## Coordinator waiter location
 

@@ -88,7 +88,7 @@ The coordinator starts each `muggle` by hand in a scratch folder on its own host
 * A walk needs no label. An issue that asks for one may carry `role:muggle` with `ready-for-agent`: fleet-watch never starts it, and its digest and `elon-tick.sh` (W4) name it for you (#3045). A muggle start changes no label, so swap `ready-for-agent` for `status:進行中` yourself once the muggle runs. With no state label at all, `issue-label-gate.sh` would put the issue back to `needs-triage`.
 * `release-manager` sends `Ready for Walk: staging <sha>` after `Smoke passed` on a UI release. Start the Walk then; do not wait for regression.
 * Pass each `muggle` report to `qa-sdet`, who confirms the findings, files the fixes and posts `UX-UI-WALK: PASS` or `UX-UI-WALK: HOLD`.
-* Reuse one fixed scratch folder per host (`~/muggle/walk-1`, plus `walk-2` for a muggle running beside it), with one subdirectory per walk inside it. Move earlier walks out first, so the next muggle stays blind. Never run `orca repo add` per walk: each new folder stays in the Orca sidebar as a project.
+* Reuse the fixed walk slots (`~/.cache/agent-team/walks/slot-1` and `slot-2`, made by `agent-team.sh machine`): `worker-startup.sh` archives earlier walks itself before start. Never run `orca repo add` per walk: each new folder stays in the Orca sidebar as a project.
 * After you validate a muggle report, always run `bash ~/.claude/skills/orca-team/worker-pane-close.sh --release <dispatch_id>` (`--environment <host>` for a paired host), and hide any one-off inactive muggle folder with `orca repo hide --repo <id>`. Hiding deletes no files.
 * Warnings come to you and the owner. They never hold a release.
 * Start `architect-pm` with `--avoid-family <your family>` whenever you grill or plan with it.
