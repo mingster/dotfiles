@@ -35,8 +35,8 @@ Preview (the default) lists each item with its size. `--apply` removes it. An it
 
 Fixed muggle walk slots live under `~/.cache/agent-team/walks/slot-1` and `~/.cache/agent-team/walks/slot-2`, with archived walks in `~/.cache/agent-team/walks/archive/`.
 
-- `script/worker-startup.sh` automatically moves earlier walk folders, briefs, and reports out of the target slot into `walks/archive/` before starting a muggle, writes the new brief inside `<slot>/<walk-id>/brief.md`, and fails closed if any stray file remains outside `.claude/` and the new walk folder.
-- `script/muggle-walk-close.sh <slot> <walk-id>` deletes any `shared-screenshots/` copies inside `<slot>/<walk-id>` and archives the finished walk folder into `walks/archive/`.
+- `script/worker-startup.sh` accepts only a real `slot-*` folder under `~/.cache/agent-team/walks/` (refusing any other path before moving or writing), removes plain `.DS_Store` files, automatically moves earlier walk folders, briefs, and reports out of the target slot into `walks/archive/` before starting a muggle, writes the new brief inside `<slot>/<walk-id>/brief.md`, and fails closed if any stray file remains outside `.claude/` and the new walk folder.
+- `script/muggle-walk-close.sh <slot> <walk-id>` refuses any folder that is not a real `slot-*` under `~/.cache/agent-team/walks/`, deletes any `shared-screenshots/` copies inside `<slot>/<walk-id>`, and archives the finished walk folder into `walks/archive/`.
 - `script/agent-team.sh machine` creates `walks/slot-1`, `walks/slot-2`, and `walks/archive` and performs a one-time move of legacy `~/muggle/` and `~/.claude/state/muggle-scratch/` directories into `walks/archive/`.
 - `wrap-up.sh --daily` hides idle Orca folder workspaces matching `~/.cache/agent-team/walks/slot-*` (alongside legacy `~/muggle/walk-*`, `muggle-scratch*`, `muggle-web-*`, `muggle-delta-*`, and `muggle-ios-*`) when they have zero active terminals.
 

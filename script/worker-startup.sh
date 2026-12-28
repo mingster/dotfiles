@@ -1539,22 +1539,47 @@ muggle_ssh() { # <host> <function> <arg>...
 # outside .claude/ and <walk-id>/ (#3154). Runs locally or over ssh (muggle_ssh exports it).
 muggle_prepare_slot() { # <slot> <walk_id> <brief_b64>
   local slot=$1 walk_id=$2 brief_b64=$3
-  local parent_dir archive_dir slot_base stamp loose_dir='' entry base child cbase _s staged=0
+  local scratch_root walks_root walks_real slot_real parent_dir archive_dir slot_base stamp loose_dir='' entry base child cbase _s staged=0
   local dest suffix tmp_brief
   case "$walk_id" in
     ''|.|..|.claude|archive|*/*) echo "refused: invalid muggle walk-id: $walk_id" >&2; return 1 ;;
   esac
   [[ "$walk_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "refused: invalid muggle walk-id: $walk_id" >&2; return 1; }
   [ -d "$slot" ] && [ ! -L "$slot" ] || { echo "refused: muggle slot is missing or a symlink: $slot" >&2; return 1; }
-  [ ! -L "$slot/.claude" ] || { echo "refused: $slot/.claude is a symlink" >&2; return 1; }
-  parent_dir=$(dirname "$slot")
-  slot_base=$(basename "$slot")
-  if [ "$(basename "$parent_dir")" = walks ]; then
-    archive_dir="$parent_dir/archive"
-  else
-    archive_dir="${AGENT_SCRATCH_ROOT:-$HOME/.cache/agent-team}/walks/archive"
+  slot_real=$(cd -P "$slot" 2>/dev/null && pwd -P) || { echo "refused: cannot resolve muggle slot: $slot" >&2; return 1; }
+  scratch_root=${AGENT_SCRATCH_ROOT:-$HOME/.cache/agent-team}
+  scratch_root=${scratch_root%/}
+  walks_root="$scratch_root/walks"
+  walks_real=$(cd -P "$walks_root" 2>/dev/null && pwd -P) || walks_real=''
+  parent_dir=$(dirname "$slot_real")
+  slot_base=$(basename "$slot_real")
+  case "$slot_base" in
+    slot-?*) ;;
+    *) slot_base='' ;;
+  esac
+  if [ -z "$walks_real" ] || [ -L "$walks_root" ] || [ "$parent_dir" != "$walks_real" ] || [ -z "$slot_base" ]; then
+    echo "refused: $slot_real is not a walk slot (expected a slot-* folder under $walks_root)" >&2
+    return 1
   fi
+  slot=$slot_real
+  [ ! -L "$slot/.claude" ] || { echo "refused: $slot/.claude is a symlink" >&2; return 1; }
+  archive_dir="$walks_real/archive"
   [ ! -L "$archive_dir" ] || { echo "refused: walks archive is a symlink: $archive_dir" >&2; return 1; }
+
+  # Remove plain Finder .DS_Store files at the slot top, walk folder, and screenshots/ so they neither block
+  # start nor spoil a pre-staged walk folder. A symlink named .DS_Store is left intact and refused below.
+  if [ -f "$slot/.DS_Store" ] && [ ! -L "$slot/.DS_Store" ]; then
+    rm -f -- "$slot/.DS_Store" || { echo "refused: cannot remove $slot/.DS_Store" >&2; return 1; }
+  fi
+  if [ -d "$slot/$walk_id" ] && [ ! -L "$slot/$walk_id" ]; then
+    if [ -f "$slot/$walk_id/.DS_Store" ] && [ ! -L "$slot/$walk_id/.DS_Store" ]; then
+      rm -f -- "$slot/$walk_id/.DS_Store" || { echo "refused: cannot remove $slot/$walk_id/.DS_Store" >&2; return 1; }
+    fi
+    if [ -d "$slot/$walk_id/screenshots" ] && [ ! -L "$slot/$walk_id/screenshots" ] \
+      && [ -f "$slot/$walk_id/screenshots/.DS_Store" ] && [ ! -L "$slot/$walk_id/screenshots/.DS_Store" ]; then
+      rm -f -- "$slot/$walk_id/screenshots/.DS_Store" || { echo "refused: cannot remove $slot/$walk_id/screenshots/.DS_Store" >&2; return 1; }
+    fi
+  fi
 
   # Preserve a pre-staged Muggle #2 walk folder when it holds shared-screenshots/ (plus optionally empty screenshots/
   # and/or a brief.md left by an earlier failed start, with no report.md or live screenshots yet).

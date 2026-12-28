@@ -63,12 +63,18 @@ slot_path=${slot_path%/}
 [ -d "$slot_path" ] || die "slot folder does not exist: $slot_path" 1
 
 slot_real=$(cd -P "$slot_path" && pwd -P)
+walks_root="$scratch_root/walks"
+walks_real=$(cd -P "$walks_root" 2>/dev/null && pwd -P) || walks_real=''
 parent_dir=$(dirname "$slot_real")
-if [ "$(basename "$parent_dir")" = walks ]; then
-  archive_dir="$parent_dir/archive"
-else
-  archive_dir="$scratch_root/walks/archive"
+slot_base=$(basename "$slot_real")
+case "$slot_base" in
+  slot-?*) ;;
+  *) slot_base='' ;;
+esac
+if [ -z "$walks_real" ] || [ -L "$walks_root" ] || [ "$parent_dir" != "$walks_real" ] || [ -z "$slot_base" ]; then
+  die "refused: $slot_real is not a walk slot (expected a slot-* folder under $walks_root)" 1
 fi
+archive_dir="$walks_real/archive"
 [ ! -L "$archive_dir" ] || die "refused: walks archive is a symlink: $archive_dir" 1
 
 walk_dir="$slot_real/$walk_id"

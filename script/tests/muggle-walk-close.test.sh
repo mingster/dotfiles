@@ -94,5 +94,29 @@ rc=0; bash "$script" slot-1 2026-12-28-walklink >/dev/null 2>&1 || rc=$?
 check 'symlinked walk folder refused' test "$rc" -ne 0
 rm -f "$walks/slot-1/2026-12-28-walklink"
 
+# 5. #3154 Fix round item 2: non-slot folders are refused with zero files deleted or moved.
+mkdir -p "$tmp/work/repoA/shared-screenshots"
+echo 'keep-x' >"$tmp/work/repoA/shared-screenshots/x.png"
+rc=0; out=$(bash "$script" "$tmp/work" repoA 2>&1) || rc=$?
+check 'arbitrary folder outside walks/ refused' test "$rc" -ne 0
+check 'arbitrary folder refusal explains not a walk slot' grep -Fq 'not a walk slot' <<<"$out"
+check 'arbitrary folder shared-screenshots/x.png stays in place' test -f "$tmp/work/repoA/shared-screenshots/x.png"
+check 'arbitrary folder repoA not moved into archive' test ! -e "$walks/archive/repoA"
+
+mkdir -p "$walks/notes/walk-notes/shared-screenshots"
+echo 'keep-n' >"$walks/notes/walk-notes/shared-screenshots/n.png"
+rc=0; out=$(bash "$script" "$walks/notes" walk-notes 2>&1) || rc=$?
+check 'walks/notes non-slot folder refused' test "$rc" -ne 0
+check 'walks/notes shared-screenshots/n.png stays in place' test -f "$walks/notes/walk-notes/shared-screenshots/n.png"
+check 'walks/notes walk-notes not moved into archive' test ! -e "$walks/archive/walk-notes"
+
+mkdir -p "$tmp/elsewhere/walks/slot-1/walk-else/shared-screenshots"
+echo 'keep-e' >"$tmp/elsewhere/walks/slot-1/walk-else/shared-screenshots/e.png"
+rc=0; out=$(bash "$script" "$tmp/elsewhere/walks/slot-1" walk-else 2>&1) || rc=$?
+check 'slot-1 under wrong walks root refused' test "$rc" -ne 0
+check 'elsewhere slot-1 shared-screenshots/e.png stays in place' test -f "$tmp/elsewhere/walks/slot-1/walk-else/shared-screenshots/e.png"
+check 'elsewhere walks/archive not created' test ! -e "$tmp/elsewhere/walks/archive"
+check 'real walks/archive does not receive walk-else' test ! -e "$walks/archive/walk-else"
+
 echo "muggle-walk-close: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]
