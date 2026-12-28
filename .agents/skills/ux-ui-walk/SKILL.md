@@ -17,16 +17,16 @@ The Walk answers one question: can a real person finish the job after this chang
 | --- | --- | --- |
 | 1. Stage | `qa-sdet` | Install the build at the release sha, seed the stores, hand over a signed out device per platform. |
 | 2. Brief | Elon | Write the blind brief and start one `muggle` per platform by hand. |
-| 3. Walk | `muggle` | Walk the jobs, save screenshots, report findings to the coordinator. Reads no code and files nothing. |
-| 4. Confirm | `qa-sdet` | Repeat each finding, find the cause in code, run the script checks, file the issues. |
-| 5. Review | `ux-uat` and `bot:sales-agent` (`sales-marketing` charter) | On every walk Elon sends both the muggle's screenshots. `ux-uat` reviews Gate E and trust checks T1 to T4, sales reviews T3 and T4. Each sends `qa-sdet` a result per check. Neither walks. |
+| 3. Walk | `muggle` | Walk the jobs by walk unit, save full-resolution screenshots (`<seq>-<unit>-<screen>.png`, zero verdict words), report findings to the coordinator. Reads no code and files nothing. |
+| 4. Confirm | `qa-sdet` | Confirm each finding (mandatory live device repeat for anything that causes `HOLD`; full-resolution PNG plus code allowed for non-blocking warnings), find the cause in code, run the script checks, file the issues. |
+| 5. Review | `ux-uat` and `bot:sales-agent` (`sales-marketing` charter) | On every walk Elon sends both the muggle's screenshots and a neutral `manifest.tsv` (listing `seq`, `file`, `unit`, `screen`, built from the walk's PNGs). Each reviewer reads `manifest.tsv` first and opens only the full-resolution PNGs (never downscaled) for the manifest rows matching its checks (`ux-uat`: Gate E and trust checks T1 to T4; sales: T3 and T4). Each sends `qa-sdet` a result per check. Neither walks. |
 | 6. Verdict | `qa-sdet` | Post `UX-UI-WALK: PASS` or `HOLD` per platform. |
 
 A `muggle` cannot open this file: everything it needs reaches it through the brief.
 
 ## Mode
 
-- **DELTA** (every UI release): the changed screens, the missions that pass through them, all three steps of rule 6, the five Skeptic Operator moves, and the four trust checks.
+- **DELTA** (every UI release): the changed screens, the missions that pass through them, all three steps of rule 6 once per walk (not repeated per changed screen), the five Skeptic Operator moves, and the four trust checks.
 - **FULL** (weekly, and before a major or store release): all six missions on each platform the project ships (Web, iOS, Android, LINE), the edge stress store, every gate, the five Skeptic Operator moves, and the four trust checks.
 - **Embedded or mini-app webviews (such as LIFF), both modes:** walk each one the project ships as its own surface. Its interface differs from Web, iOS and Android, so a PASS there never covers it.
 
@@ -45,13 +45,14 @@ Start the muggle with `~/dotfiles/script/worker-startup.sh --run <run> --spec <b
 - **Model.** Walks and re-walks run on Antigravity `gemini-4-neon-high`. When it is blocked, use Claude Opus medium (`--agent claude --model opus`); when both are blocked, queue. `usage-gate.py pick --role muggle` gives this order. Never Sonnet, a light model or Grok (owner 2026-12-28, #3147).
 - **Blindness.** The read hook holds only a Claude muggle (#1940). An Antigravity muggle is held by its brief and its empty folder alone, so hand it nothing else.
 - **One fixed scratch folder per host**, such as `~/muggle/walk-1`, for every walk. Never make a new one or run `orca repo add` per walk: Orca keeps each folder in its sidebar as a project. Before a walk, move earlier walks' subdirectories out of it, make one for this walk (`<YYYY-MM-DD>-<issue>`), and name it in the brief as the place for screenshots and the report. Muggles running side by side each get their own fixed folder (`walk-2`).
+- **No shared-screenshot reuse.** A Walk runs one muggle per platform with no shared-screenshot reuse: every muggle drives its live surface itself (shared-screenshot reuse applies only to dual-blind `muggle-audit`).
 - **Close it.** Once the report is validated, always run `bash ~/.claude/skills/orca-team/worker-pane-close.sh --release <dispatch_id>` (`--environment <host>` for a paired host). Hide any one-off muggle folder left inactive with `orca repo hide --repo <id>`; its files stay on disk.
 
 The brief holds only:
 
 - One persona card, picked by the changed surface, and which card it is.
 - The device or address, the build sha, and the test values to type.
-- The screens and the jobs in a shop owner's words ("book Ms. Lin for Friday, then move her to Saturday"), taken from the missions, rules, moves and trust checks below. Name the store for each job. When admin surfaces change, list the admin jobs for the Desktop 1280x800 pass, without saying that they changed.
+- The screens, the jobs in a shop owner's words ("book Ms. Lin for Friday, then move her to Saturday"), and the **walk units** that act as checkpoint boundaries (so the muggle checkpoints findings and tap counts to its report at the end of each unit and saves full-resolution PNGs named `<seq>-<unit>-<screen>.png` with zero verdict words). Jobs come from the missions, rules, moves and trust checks below. Name the store for each job. When admin surfaces change, list the admin jobs for the Desktop 1280x800 pass, without saying that they changed.
 - No PR, issue, diff, file name, expected answer or hint about what changed in the code. `worker-startup.sh` refuses a brief that links one.
 
 ## Persona and cardinal rules
@@ -125,7 +126,7 @@ Check what every error banner, toast or rejection claims against the live data o
 
 ### 6. Real-Merchant Edit Torture
 
-Every walk does all three, a DELTA walk included:
+Every walk does all three, a DELTA walk included (on a DELTA walk, run these three steps once per walk, not once per changed screen):
 
 1. **Real front door:** start signed out, submit the empty sign-in form, then sign in for real (Playground Demo sign-in).
 2. **Messy edit:** change an existing confirmed booking, such as swapping staff across courts or schedules. Use a `QA-` booking, and judge each rejection by rule 5.
@@ -188,7 +189,7 @@ Every gate runs on a FULL walk; a DELTA walk runs each gate on the changed scree
 
 ## Four trust checks (`ux-uat` and `sales-marketing`)
 
-Every walk, DELTA included, runs all four. The muggle opens the screens and saves a screenshot of each step, the reviewers judge them, and `qa-sdet` confirms against the store's settings and data. A project without the feature records N/A with the reason. A missing screenshot is NOT RUN.
+Every walk, DELTA included, runs all four. The muggle opens the screens and saves a full-resolution screenshot of each step. Reviewers read the walk's `manifest.tsv` first and open only the full-resolution PNGs (never downscaled) for the manifest rows matching their checks, then `qa-sdet` confirms against the store's settings and data. A project without the feature records N/A with the reason. A missing screenshot is NOT RUN.
 
 | Check | Reviewer | The muggle does | PASS when |
 | --- | --- | --- | --- |
@@ -199,10 +200,13 @@ Every walk, DELTA included, runs all four. The muggle opens the screens and save
 
 ## Confirm and file (`qa-sdet`)
 
-1. Repeat each finding from its taps on the same device. A finding you cannot repeat goes back to the coordinator with what you saw.
+1. Confirm each finding (owner Decision 3A, 2026-12-28):
+   - **Mandatory live device repeat for Walk `HOLD` defects:** anything that causes `HOLD` (confirmed confusion on a changed screen, stuck or lost on any screen, P0 or P1 defect, failed trust check, failed Skeptic Operator move, or failed rule 5 or 6 check) MUST be repeated live from its taps on the same device. Never replace live device repeat for a `HOLD` defect with PNG plus code. Run all required live repeats in one ordered pass per platform and store.
+   - **Non-blocking warnings:** static visual, copy, density or wording findings that do not cause `HOLD` may be confirmed from the full-resolution PNG (never downscaled) plus code, without a live device repeat.
+   - A finding you cannot repeat (or confirm, for warnings) goes back to the coordinator with what you saw.
 2. Find the cause in code and grade it with the project's severity rubric.
 3. Search open issues first, then file one issue per fix batch: exact screen and device, steps, screenshot paths, evidence, `Allowed files`, acceptance and a `ux-invariants` regression case. Label `ready-for-agent` when the correct result is clear and `ready-for-human` when the owner must choose.
-4. After the fix lands, a `muggle` walks the same flow on the same device again.
+4. **Targeted re-walk rounds:** after the fix lands, a `muggle` walks only the fixed flows plus the screen immediately before and after each fixed flow on the same device, unless a reason for a full re-walk is recorded on the issue.
 
 ## Verdict (`qa-sdet`)
 
