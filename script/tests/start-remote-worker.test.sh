@@ -190,21 +190,96 @@ exec_start "$tmp/rem-target"
 exec_refused "remote missing dotfiles" "$rem_home/dotfiles" "missing"
 mv "$rem_home/dotfiles.bak" "$rem_home/dotfiles"
 
-# Dirty ~/dotfiles fails loudly with path and reason.
-echo dirty >>"$rem_home/dotfiles/README"
+# Dirty ~/dotfiles rescues tracked diff + untracked file, preserves gitignored file, resets to origin/main, and dispatches (#3153).
+printf 'ignored.env\n' >"$rem_home/dotfiles/.gitignore"
+git -C "$rem_home/dotfiles" add .gitignore
+git -C "$rem_home/dotfiles" commit -qm "add gitignore"
+git -C "$rem_home/dotfiles" push -q origin main
+advance_bare "$tmp/rem-dotfiles.git"
+echo "secret=df" >"$rem_home/dotfiles/ignored.env"
+echo "dirty-df-edit" >>"$rem_home/dotfiles/README"
+echo "df-scratch" >"$rem_home/dotfiles/untracked.tmp"
+srw_today=$(date +%Y-%m-%d)
+df_rescue="$rem_home/.local/state/agent-team/agent-state-untracked-$srw_today/dotfiles"
 exec_start "$tmp/rem-target"
-exec_refused "remote dirty dotfiles" "$rem_home/dotfiles" "dirty"
-git -C "$rem_home/dotfiles" checkout -q -- README
+if [ "$ec" = 0 ] \
+  && [ "$(git -C "$rem_home/dotfiles" rev-parse HEAD)" = "$(git --git-dir="$tmp/rem-dotfiles.git" rev-parse refs/heads/main)" ] \
+  && [ -z "$(git -C "$rem_home/dotfiles" status --porcelain)" ] \
+  && grep -qF "+dirty-df-edit" "$df_rescue/tracked.patch" \
+  && [ "$(cat "$df_rescue/untracked/untracked.tmp" 2>/dev/null)" = "df-scratch" ] \
+  && [ ! -e "$rem_home/dotfiles/untracked.tmp" ] \
+  && [ "$(cat "$rem_home/dotfiles/ignored.env" 2>/dev/null)" = "secret=df" ] \
+  && grep -q 'orchestration worker-start' "$tmp/orca-exec.log"; then
+  ok
+else
+  bad "remote dirty dotfiles should rescue, reset to origin/main, preserve gitignored file, and dispatch (ec=$ec) err=$(cat "$tmp/exec.err")"
+fi
 
 # Missing target repo (--repo) fails loudly with path and reason.
 exec_start "" --repo "path:$tmp/no-such-target"
 exec_refused "remote missing target via --repo" "$tmp/no-such-target" "missing"
 
-# Dirty target repo fails loudly with path and reason.
-echo dirty >>"$tmp/rem-target/README"
+# Dirty target repo rescues tracked diff + untracked file, preserves gitignored fileServer/ assets, resets to origin/main, and dispatches (#3153).
+printf 'fileServer/\n' >"$tmp/rem-target/.gitignore"
+git -C "$tmp/rem-target" add .gitignore
+git -C "$tmp/rem-target" commit -qm "ignore fileServer"
+git -C "$tmp/rem-target" push -q origin main
+advance_bare "$tmp/rem-target.git"
+mkdir -p "$tmp/rem-target/fileServer/sales"
+echo "keep-asset" >"$tmp/rem-target/fileServer/sales/asset.png"
+echo "dirty-target-edit" >>"$tmp/rem-target/README"
+echo "target-untracked" >"$tmp/rem-target/note.txt"
+tgt_rescue="$rem_home/.local/state/agent-team/agent-state-untracked-$srw_today/rem-target"
 exec_start "$tmp/rem-target"
-exec_refused "remote dirty target" "$tmp/rem-target" "dirty"
+if [ "$ec" = 0 ] \
+  && [ "$(git -C "$tmp/rem-target" rev-parse HEAD)" = "$(git --git-dir="$tmp/rem-target.git" rev-parse refs/heads/main)" ] \
+  && [ -z "$(git -C "$tmp/rem-target" status --porcelain)" ] \
+  && grep -qF "+dirty-target-edit" "$tgt_rescue/tracked.patch" \
+  && [ "$(cat "$tgt_rescue/untracked/note.txt" 2>/dev/null)" = "target-untracked" ] \
+  && [ ! -e "$tmp/rem-target/note.txt" ] \
+  && [ ! -e "$tgt_rescue/untracked/fileServer" ] \
+  && [ "$(cat "$tmp/rem-target/fileServer/sales/asset.png" 2>/dev/null)" = "keep-asset" ] \
+  && grep -q 'orchestration worker-start' "$tmp/orca-exec.log"; then
+  ok
+else
+  bad "remote dirty target should rescue, reset to origin/main, preserve gitignored asset, and dispatch (ec=$ec) err=$(cat "$tmp/exec.err")"
+fi
+
+# Negative path: dirty target repo held open by a live process fails closed without losing data.
+echo "held-target-edit" >>"$tmp/rem-target/README"
+echo "held-note" >"$tmp/rem-target/held.txt"
+(cd "$tmp/rem-target" && exec sleep 30) &
+srw_holder=$!
+srw_lsof=$(command -v lsof || echo /usr/sbin/lsof)
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  "$srw_lsof" -w -a -p "$srw_holder" -d cwd -Fn 2>/dev/null | grep -qF "rem-target" && break
+  sleep 0.2
+done
+exec_start "$tmp/rem-target"
+kill "$srw_holder" 2>/dev/null || true
+wait "$srw_holder" 2>/dev/null || true
+exec_refused "remote held-open dirty target" "$tmp/rem-target" "held open"
+if grep -qF "held-target-edit" "$tmp/rem-target/README" \
+  && [ "$(cat "$tmp/rem-target/held.txt" 2>/dev/null)" = "held-note" ] \
+  && [ "$(cat "$tmp/rem-target/fileServer/sales/asset.png" 2>/dev/null)" = "keep-asset" ]; then
+  ok
+else
+  bad "remote held-open dirty target lost data"
+fi
+
+# Negative path: dirty target repo fails closed when rescue fails (invalid state path) without losing data.
+echo "blocker" >"$tmp/bad-rescue-root"
+FLEET_PULL_STATE_DIR="$tmp/bad-rescue-root" exec_start "$tmp/rem-target"
+exec_refused "remote dirty target rescue failed" "$tmp/rem-target" "rescue failed"
+if grep -qF "held-target-edit" "$tmp/rem-target/README" \
+  && [ "$(cat "$tmp/rem-target/held.txt" 2>/dev/null)" = "held-note" ] \
+  && [ "$(cat "$tmp/rem-target/fileServer/sales/asset.png" 2>/dev/null)" = "keep-asset" ]; then
+  ok
+else
+  bad "remote dirty target rescue failure lost data"
+fi
 git -C "$tmp/rem-target" checkout -q -- README
+rm -f "$tmp/rem-target/held.txt"
 
 # Diverged target repo fails loudly with path and reason.
 git -C "$tmp/rem-target" commit -q --allow-empty -m diverge
@@ -257,10 +332,11 @@ dispatched() { grep -q 'orchestration worker-start' "$tmp/orca-exec.log"; }
 export WAIT_UNKNOWN=1
 exec_start "$tmp/rem-target"
 if [ "$ec" = 0 ] && dispatched; then ok; else bad "null exitCode with preflight-ok should dispatch (ec=$ec) err=$(cat "$tmp/exec.err")"; fi
-echo dirty >>"$tmp/rem-target/README"
+git -C "$tmp/rem-target" checkout -q -b side-unknown
 exec_start "$tmp/rem-target"
-exec_refused "null exitCode dirty target" "$tmp/rem-target" "dirty"
-git -C "$tmp/rem-target" checkout -q -- README
+exec_refused "null exitCode off-main target" "$tmp/rem-target" "not on main"
+git -C "$tmp/rem-target" checkout -q main
+git -C "$tmp/rem-target" branch -q -D side-unknown
 unset WAIT_UNKNOWN
 
 # Canned terminal tails: only a whole sentinel line counts, and an error sentinel beats ok.

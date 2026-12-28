@@ -2,7 +2,9 @@
 # Fast-forward the main checkout of the state dir and each configured repo on this host and every fleet host.
 # Reads config from $AGENT_STATE_DIR/{fleet-pull.json,fleet-config.json} (default ~/agent-state),
 # falling back to script/fleet-pull.config.json only if that is missing.
-# Exits non-zero and names the host and repo for a dirty, behind-after-pull, diverged or unreachable checkout.
+# Dirty main checkouts with no open-file holder are rescued to ~/.local/state/agent-team/agent-state-untracked-<date>/<repo>/
+# and reset cleanly to origin/main (keeping gitignored files intact).
+# Exits non-zero and names the host and repo for a held-open, rescue-failed, behind-after-pull, diverged or unreachable checkout.
 set -u
 usage() {
   cat <<'USAGE'
@@ -36,12 +38,152 @@ command -v jq >/dev/null || { echo 'fleet-pull requires jq' >&2; exit 1; }
 # shellcheck disable=SC2016
 remote='
 # A non-login ssh has a bare PATH, so add both Homebrew prefixes (Apple silicon, Intel) to find jq (#1648)
-PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/usr/sbin"
 host_label=$1
 agent_host=$2
 fix_display=$3
-shift 3
+parent_pid=$4
+shift 4
 rc=0
+lsof_snapshot=""
+lsof_snapshot_state=unread
+held_reason=""
+rescue_dir=""
+rescue_err=""
+resolve_lsof_bin() {
+  if [ -n "${FLEET_PULL_LSOF:-}" ]; then
+    [ -x "$FLEET_PULL_LSOF" ] && { printf "%s\n" "$FLEET_PULL_LSOF"; return 0; }
+    command -v "$FLEET_PULL_LSOF" 2>/dev/null && return 0
+    return 1
+  fi
+  command -v lsof 2>/dev/null && return 0
+  [ -x /usr/sbin/lsof ] && { printf "%s\n" /usr/sbin/lsof; return 0; }
+  [ -x /usr/bin/lsof ] && { printf "%s\n" /usr/bin/lsof; return 0; }
+  return 1
+}
+read_lsof_snapshot() {
+  local bin errf lrc=0
+  [ "$lsof_snapshot_state" = unread ] || return 0
+  if ! bin=$(resolve_lsof_bin); then
+    lsof_snapshot_state=unavailable
+    return 0
+  fi
+  errf=$(mktemp 2>/dev/null) || { lsof_snapshot_state=failed; return 0; }
+  lsof_snapshot=$(cd / && "$bin" -w -nP -Fn 2>"$errf") || lrc=$?
+  if [ "$lrc" -gt 1 ] || [ -s "$errf" ] || [ -z "$lsof_snapshot" ]; then
+    lsof_snapshot_state=failed
+  else
+    lsof_snapshot_state=ok
+  fi
+  rm -f "$errf"
+}
+# Returns 0 when the checkout is held open or cannot be verified (fail closed), 1 when verified free.
+checkout_held_open() {
+  local d=$1 a b skip2=""
+  held_reason=""
+  read_lsof_snapshot
+  if [ "$lsof_snapshot_state" = unavailable ]; then
+    held_reason="lsof unavailable"
+    return 0
+  fi
+  if [ "$lsof_snapshot_state" != ok ]; then
+    held_reason="lsof failed"
+    return 0
+  fi
+  a=${d%/}; [ -n "$a" ] || a=/
+  b=$(cd -P "$d" 2>/dev/null && pwd || true)
+  b=${b%/}
+  [ "$parent_pid" = 0 ] || skip2=$parent_pid
+  if WANT_A="$a" WANT_B="$b" SKIP_PID1="$$" SKIP_PID2="$skip2" awk "
+    BEGIN { a = ENVIRON[\"WANT_A\"]; b = ENVIRON[\"WANT_B\"]; s1 = ENVIRON[\"SKIP_PID1\"]; s2 = ENVIRON[\"SKIP_PID2\"]; pid = \"\"; found = 0 }
+    substr(\$0, 1, 1) == \"p\" { pid = substr(\$0, 2); next }
+    substr(\$0, 1, 1) == \"n\" {
+      if ((s1 != \"\" && pid == s1) || (s2 != \"\" && pid == s2)) next
+      n = substr(\$0, 2)
+      if (n == a || index(n, a \"/\") == 1 || (b != \"\" && (n == b || index(n, b \"/\") == 1))) { found = 1; exit }
+    }
+    END { exit !found }
+  " <<<"$lsof_snapshot"; then
+    held_reason="held open by a running process"
+    return 0
+  fi
+  return 1
+}
+# Saves tracked diffs (git diff HEAD) and untracked non-ignored files into
+# ~/.local/state/agent-team/agent-state-untracked-<date>/<repo>/ before any reset (#3153).
+rescue_dirty_checkout() {
+  local d=$1 clean_d repo_name state_root day_dir base_dir ts idx tracked untracked rel src dst parent
+  rescue_dir=""
+  rescue_err=""
+  clean_d=${d%/}
+  repo_name=$(basename "$clean_d" 2>/dev/null || true)
+  case "$repo_name" in
+    ""|"."|".."|*/*) rescue_err="invalid repo name"; return 1 ;;
+  esac
+  state_root=${FLEET_PULL_STATE_DIR:-$HOME/.local/state/agent-team}
+  day_dir="$state_root/agent-state-untracked-$(date +%Y-%m-%d)"
+  base_dir="$day_dir/$repo_name"
+  if [ -L "$state_root" ] || { [ -e "$state_root" ] && [ ! -d "$state_root" ]; }; then
+    rescue_err="invalid state dir $state_root"; return 1
+  fi
+  if [ -L "$day_dir" ] || { [ -e "$day_dir" ] && [ ! -d "$day_dir" ]; }; then
+    rescue_err="invalid rescue day dir $day_dir"; return 1
+  fi
+  if [ -L "$base_dir" ] || { [ -e "$base_dir" ] && [ ! -d "$base_dir" ]; }; then
+    rescue_err="invalid rescue dir $base_dir"; return 1
+  fi
+  if [ ! -e "$base_dir" ]; then
+    rescue_dir="$base_dir"
+  else
+    ts=$(date +%H%M%S)
+    rescue_dir="$base_dir/run-$ts-$$"
+    idx=1
+    while [ -e "$rescue_dir" ] || [ -L "$rescue_dir" ]; do
+      rescue_dir="$base_dir/run-$ts-$$-$idx"
+      idx=$((idx + 1))
+    done
+  fi
+  mkdir -p -- "$rescue_dir" 2>/dev/null || { rescue_err="cannot create $rescue_dir"; return 1; }
+  if ! tracked=$(git -C "$d" status --porcelain --untracked-files=no 2>/dev/null); then
+    rescue_err="git status failed"; return 1
+  fi
+  if [ -n "$tracked" ]; then
+    if ! git -C "$d" diff --binary HEAD >"$rescue_dir/tracked.patch.tmp" 2>/dev/null \
+      || ! mv -f -- "$rescue_dir/tracked.patch.tmp" "$rescue_dir/tracked.patch" 2>/dev/null; then
+      rm -f -- "$rescue_dir/tracked.patch.tmp" 2>/dev/null || true
+      rescue_err="saving tracked diff failed"
+      return 1
+    fi
+  fi
+  if ! untracked=$(git -C "$d" -c core.quotePath=false ls-files --others --exclude-standard 2>/dev/null); then
+    rescue_err="listing untracked files failed"; return 1
+  fi
+  if [ -n "$untracked" ]; then
+    while IFS= read -r rel; do
+      rel=${rel%/}
+      [ -n "$rel" ] || continue
+      case "/$rel/" in
+        /\"*|//*|*/../*) rescue_err="unsafe untracked path $rel"; return 1 ;;
+      esac
+      src="$d/$rel"
+      dst="$rescue_dir/untracked/$rel"
+      parent=$(dirname "$dst")
+      if ! mkdir -p -- "$parent" 2>/dev/null; then
+        rescue_err="cannot create $parent"; return 1
+      fi
+      if [ -d "$src" ] && [ ! -L "$src" ]; then
+        if ! cp -RpP -- "$src" "$dst" 2>/dev/null; then
+          rescue_err="copying untracked dir $rel failed"; return 1
+        fi
+      else
+        if ! cp -pP -- "$src" "$dst" 2>/dev/null; then
+          rescue_err="copying untracked file $rel failed"; return 1
+        fi
+      fi
+    done <<<"$untracked"
+  fi
+  return 0
+}
 # Role files and session-start.md are rendered copies, so only agent-team.sh machine refreshes them
 render_team() {
   local out
@@ -94,10 +236,27 @@ for raw in "$@"; do
       continue
     fi
     b=$(git -C "$d" branch --show-current 2>/dev/null || true)
-    dirty=$(git -C "$d" status --porcelain 2>/dev/null || true)
+    if ! dirty=$(git -C "$d" status --porcelain 2>/dev/null); then
+      echo "fail $host_label $raw (git status failed)"
+      rc=1
+      continue
+    fi
     ahead=$(git -C "$d" rev-list --count origin/main..HEAD 2>/dev/null || echo 0)
     reset_note=""
     if [ "$b" != main ] || [ -n "$dirty" ] || [ "${ahead:-0}" != 0 ]; then
+      if checkout_held_open "$d"; then
+        echo "fail $host_label $raw (held open: $held_reason)"
+        rc=1
+        continue
+      fi
+      if [ -n "$dirty" ]; then
+        if ! rescue_dirty_checkout "$d"; then
+          echo "fail $host_label $raw (dirty: rescue failed: $rescue_err)"
+          rc=1
+          continue
+        fi
+        echo "fleet-pull: rescued $raw to $rescue_dir"
+      fi
       reset_note=" (reset)"
     fi
     if ! (git -C "$d" checkout -f -q main 2>/dev/null || git -C "$d" checkout -f -q -b main origin/main 2>/dev/null) \
@@ -151,9 +310,13 @@ for raw in "$@"; do
     rc=1
     continue
   fi
-  if [ -n "$(git -C "$d" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
-    dirty_skip "$raw" "$d"
-    echo "fail $host_label $raw (dirty)"
+  if ! dirty_all=$(git -C "$d" status --porcelain 2>/dev/null); then
+    echo "fail $host_label $raw (git status failed)"
+    rc=1
+    continue
+  fi
+  if ! dirty_tracked=$(git -C "$d" status --porcelain --untracked-files=no 2>/dev/null); then
+    echo "fail $host_label $raw (git status failed)"
     rc=1
     continue
   fi
@@ -162,10 +325,56 @@ for raw in "$@"; do
     rc=1
     continue
   fi
-  if ! git -C "$d" merge --ff-only -q origin/main >/dev/null 2>&1; then
-    echo "fail $host_label $raw (diverged: not fast-forward)"
-    rc=1
-    continue
+  is_state_repo=0
+  state_cmp=${AGENT_STATE_DIR:-$HOME/agent-state}
+  state_cmp=${state_cmp%/}
+  if [ "${d%/}" = "$state_cmp" ] || [ "${d%/}" = "$HOME/agent-state" ]; then
+    is_state_repo=1
+  fi
+  needs_rescue_reset=0
+  if [ -n "$dirty_tracked" ]; then
+    needs_rescue_reset=1
+  elif [ -n "$dirty_all" ] && [ "$is_state_repo" = 0 ]; then
+    needs_rescue_reset=1
+  fi
+  reset_note=""
+  if [ "$needs_rescue_reset" = 0 ]; then
+    if ! git -C "$d" merge --ff-only -q origin/main >/dev/null 2>&1; then
+      if [ -n "$dirty_all" ] && [ "$is_state_repo" = 1 ]; then
+        needs_rescue_reset=1
+      else
+        echo "fail $host_label $raw (diverged: not fast-forward)"
+        rc=1
+        continue
+      fi
+    fi
+  fi
+  if [ "$needs_rescue_reset" = 1 ]; then
+    ahead=$(git -C "$d" rev-list --count origin/main..HEAD 2>/dev/null || echo 1)
+    if [ "${ahead:-1}" != 0 ]; then
+      echo "fail $host_label $raw (diverged: not fast-forward)"
+      rc=1
+      continue
+    fi
+    if checkout_held_open "$d"; then
+      echo "fail $host_label $raw (dirty: $held_reason)"
+      rc=1
+      continue
+    fi
+    if ! rescue_dirty_checkout "$d"; then
+      echo "fail $host_label $raw (dirty: rescue failed: $rescue_err)"
+      rc=1
+      continue
+    fi
+    echo "fleet-pull: rescued $raw to $rescue_dir"
+    if ! git -C "$d" checkout -f -q main 2>/dev/null \
+      || ! git -C "$d" reset -q --hard origin/main >/dev/null 2>&1 \
+      || ! git -C "$d" clean -fd -q >/dev/null 2>&1; then
+      echo "fail $host_label $raw (reset to origin/main failed; rescued to $rescue_dir)"
+      rc=1
+      continue
+    fi
+    reset_note=" (rescued+reset)"
   fi
   behind=$(git -C "$d" rev-list --count HEAD..origin/main 2>/dev/null || echo 1)
   if [ "${behind:-1}" != 0 ]; then
@@ -173,7 +382,7 @@ for raw in "$@"; do
     rc=1
     continue
   fi
-  echo "ok   $host_label $d $(git -C "$d" rev-parse --short HEAD)"
+  echo "ok   $host_label $d $(git -C "$d" rev-parse --short HEAD)$reset_note"
   if [ -f "$d/script/setup-claude-code.sh" ] && [ -f "$d/script/setup-agent-skills.sh" ]; then
     DOTFILES="$d"
     export DOTFILES
@@ -194,7 +403,7 @@ exit "$rc"
 status=0
 ! pulls_local || echo "local"
 if pulls_local && [ -e "$state_dir/.git" ]; then
-  bash -c "$remote" _ local 0 "$fix_display" "$state_dir" || status=1
+  bash -c "$remote" _ local 0 "$fix_display" "$$" "$state_dir" || status=1
 fi
 
 resolve_fleet_pull_config() {
@@ -249,7 +458,7 @@ is_agent_host() {
 local_agent=0
 is_agent_host local && local_agent=1
 if pulls_local && [ "${#repos[@]}" -gt 0 ]; then
-  bash -c "$remote" _ local "$local_agent" "$fix_display" "${repos[@]}" || status=1
+  bash -c "$remote" _ local "$local_agent" "$fix_display" "$$" "${repos[@]}" || status=1
 fi
 
 # The remote shell expands ~, so each host pulls its own state dir.
@@ -262,7 +471,7 @@ for h in $(jq -r '(.hosts // [])[]' "$cfg"); do
   agent_flag=0
   is_agent_host "$h" && agent_flag=1
   rc=0
-  out=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$h" bash -s -- "$h" "$agent_flag" "$fix_display" "$remote_state" ${repos[@]+"${repos[@]}"} <<<"$remote" 2>&1) || rc=$?
+  out=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$h" bash -s -- "$h" "$agent_flag" "$fix_display" 0 "$remote_state" ${repos[@]+"${repos[@]}"} <<<"$remote" 2>&1) || rc=$?
   [ -n "$out" ] && printf '%s\n' "$out"
   [ "$rc" -eq 0 ] || status=1
   # ssh exits 255 when it cannot reach the host; any other failure already named its repo.

@@ -15,6 +15,7 @@ bad() { fail=$((fail + 1)); echo "FAIL: $1"; }
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+export FLEET_PULL_STATE_DIR="$tmp/rescue-state"
 # shellcheck source=lib/git-identity.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/git-identity.sh"
 use_test_git_identity "$tmp"
@@ -90,46 +91,69 @@ set -e
   && ok "fleet-config.json in AGENT_STATE_DIR used when fleet-pull.json absent" \
   || bad "fleet-config.json fallback failed (ec=$ec): $out"
 
-# 3.Dirty checkout exits non-zero and names host and repo
-echo uncommitted >>"$repo1/file.txt"
-set +e
-out=$(env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
-ec=$?
-set -e
-git -C "$repo1" checkout -q -- file.txt
-[ "$ec" -ne 0 ] && grep -q "local" <<<"$out" && grep -qF "$repo1" <<<"$out" && grep -qi "dirty" <<<"$out" \
-  && ok "dirty checkout exits non-zero and names host and repo" \
-  || bad "dirty checkout should fail and name local + $repo1 (ec=$ec): $out"
-
-# 3a. A dirty skip prints one dirty-skip marker with the uncommitted file count and leaves every edit untouched (#2821)
-echo staged >"$repo1/staged.txt"
+# 3. Dirty main checkout is rescued (tracked diff + untracked files) and reset cleanly to origin/main,
+#    leaving gitignored paths untouched (#3153).
+printf 'fileServer/\nignored.env\n' >"$repo1/.gitignore"
+git -C "$repo1" add .gitignore
+git -C "$repo1" commit -qm "add gitignore"
+git -C "$repo1" push -q origin main
+advance_origin "$repo1_bare" "dirty-rescue-advance"
+repo1_tip=$(git --git-dir="$repo1_bare" rev-parse refs/heads/main)
+mkdir -p "$repo1/fileServer/sales" "$repo1/sub dir"
+echo "keep-asset" >"$repo1/fileServer/sales/keep.png"
+echo "secret=1" >"$repo1/ignored.env"
+echo "edited-line" >>"$repo1/file.txt"
+echo "staged-line" >"$repo1/staged.txt"
 git -C "$repo1" add staged.txt
-echo uncommitted >>"$repo1/file.txt"
-echo scratch >"$repo1/untracked.tmp"
-advance_origin "$repo1_bare" "dirty-advance"
-sum_before=$(cat "$repo1/file.txt" "$repo1/staged.txt" "$repo1/untracked.tmp" | git hash-object --stdin)
-head_before=$(git -C "$repo1" rev-parse HEAD)
-status_before=$(git -C "$repo1" status --porcelain)
+echo "untracked-note" >"$repo1/untracked.tmp"
+echo "nested-note" >"$repo1/sub dir/nested note.txt"
+rescue_home="$tmp/rescue-home"
+mkdir -p "$rescue_home"
+rescue_today=$(date +%Y-%m-%d)
+rescue_dir="$rescue_home/.local/state/agent-team/agent-state-untracked-$rescue_today/repo1"
 set +e
-out=$(env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+out=$(HOME="$rescue_home" env -u FLEET_PULL_CONFIG -u FLEET_PULL_STATE_DIR AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
 ec=$?
 set -e
-sum_after=$(cat "$repo1/file.txt" "$repo1/staged.txt" "$repo1/untracked.tmp" | git hash-object --stdin)
-if [ "$ec" -ne 0 ] && [ "$(grep -cxF "fleet-pull: dirty-skip $repo1 (2 uncommitted files)" <<<"$out")" -eq 1 ] \
-  && grep -qxF "fail local $repo1 (dirty)" <<<"$out" \
-  && [ "$sum_after" = "$sum_before" ] && [ "$(git -C "$repo1" rev-parse HEAD)" = "$head_before" ] \
-  && [ "$(git -C "$repo1" status --porcelain)" = "$status_before" ] \
-  && [ -z "$(git -C "$repo1" stash list)" ]; then
-  ok "dirty skip prints the dirty-skip marker and keeps staged, unstaged and untracked edits untouched"
+if [ "$ec" -eq 0 ] \
+  && [ "$(git -C "$repo1" branch --show-current)" = main ] \
+  && [ "$(git -C "$repo1" rev-parse HEAD)" = "$repo1_tip" ] \
+  && [ -z "$(git -C "$repo1" status --porcelain)" ] \
+  && grep -qF "+edited-line" "$rescue_dir/tracked.patch" \
+  && grep -qF "+staged-line" "$rescue_dir/tracked.patch" \
+  && [ "$(cat "$rescue_dir/untracked/untracked.tmp" 2>/dev/null)" = "untracked-note" ] \
+  && [ "$(cat "$rescue_dir/untracked/sub dir/nested note.txt" 2>/dev/null)" = "nested-note" ] \
+  && [ ! -e "$rescue_dir/untracked/fileServer" ] \
+  && [ ! -e "$rescue_dir/untracked/ignored.env" ] \
+  && [ ! -e "$repo1/untracked.tmp" ] \
+  && [ ! -e "$repo1/staged.txt" ] \
+  && [ "$(cat "$repo1/fileServer/sales/keep.png" 2>/dev/null)" = "keep-asset" ] \
+  && [ "$(cat "$repo1/ignored.env" 2>/dev/null)" = "secret=1" ]; then
+  ok "dirty main checkout rescues tracked diff and untracked files, resets to origin/main, and preserves gitignored paths"
 else
-  bad "dirty skip marker or preserved edits wrong (ec=$ec): $out"
+  bad "dirty main rescue-then-reset failed (ec=$ec): $out"
 fi
-git -C "$repo1" rm -q --cached staged.txt
-rm -f "$repo1/staged.txt" "$repo1/untracked.tmp"
-git -C "$repo1" checkout -q -- file.txt
-git -C "$repo1" merge -q --ff-only origin/main
 
-# 3b. Untracked files alone do not block a fast-forward
+# 3a. A second dirty rescue on the same day creates a subfolder and never overwrites the earlier rescue
+echo "second-edit" >>"$repo1/file.txt"
+echo "second-untracked" >"$repo1/second.tmp"
+set +e
+out=$(HOME="$rescue_home" env -u FLEET_PULL_CONFIG -u FLEET_PULL_STATE_DIR AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+second_run=$(find "$rescue_dir" -mindepth 1 -maxdepth 1 -type d -name 'run-*' | head -n 1)
+if [ "$ec" -eq 0 ] \
+  && [ -z "$(git -C "$repo1" status --porcelain)" ] \
+  && grep -qF "+edited-line" "$rescue_dir/tracked.patch" \
+  && [ -n "$second_run" ] \
+  && grep -qF "+second-edit" "$second_run/tracked.patch" \
+  && [ "$(cat "$second_run/untracked/second.tmp" 2>/dev/null)" = "second-untracked" ]; then
+  ok "second rescue on the same day preserves earlier rescue files"
+else
+  bad "second rescue on same day failed (ec=$ec, second_run=$second_run): $out"
+fi
+
+# 3b. Untracked files alone are rescued and cleaned without failing the pull
 echo scratch >"$repo1/untracked.tmp"
 set +e
 out=$(env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
@@ -137,8 +161,103 @@ ec=$?
 set -e
 rm -f "$repo1/untracked.tmp"
 [ "$ec" -eq 0 ] && ! grep -qi "dirty" <<<"$out" \
-  && ok "untracked files alone do not count as dirty" \
+  && ok "untracked files alone do not fail the pull" \
   || bad "untracked files should not fail the pull (ec=$ec): $out"
+
+# 3c. Negative path: dirty checkout held open by a live process fails closed without losing data
+echo "held-edit" >>"$repo1/file.txt"
+echo "held-staged" >"$repo1/staged.txt"
+git -C "$repo1" add staged.txt
+echo "held-untracked" >"$repo1/untracked.tmp"
+sum_before=$(cat "$repo1/file.txt" "$repo1/staged.txt" "$repo1/untracked.tmp" "$repo1/fileServer/sales/keep.png" | git hash-object --stdin)
+head_before=$(git -C "$repo1" rev-parse HEAD)
+status_before=$(git -C "$repo1" status --porcelain)
+(cd "$repo1" && exec sleep 30) &
+holder_pid=$!
+lsof_real=$(command -v lsof || echo /usr/sbin/lsof)
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  "$lsof_real" -w -a -p "$holder_pid" -d cwd -Fn 2>/dev/null | grep -qF "repo1" && break
+  sleep 0.2
+done
+set +e
+out=$(env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+kill "$holder_pid" 2>/dev/null || true
+wait "$holder_pid" 2>/dev/null || true
+sum_after=$(cat "$repo1/file.txt" "$repo1/staged.txt" "$repo1/untracked.tmp" "$repo1/fileServer/sales/keep.png" | git hash-object --stdin)
+if [ "$ec" -ne 0 ] && grep -qF "$repo1" <<<"$out" && grep -qi "held open" <<<"$out" \
+  && [ "$sum_after" = "$sum_before" ] && [ "$(git -C "$repo1" rev-parse HEAD)" = "$head_before" ] \
+  && [ "$(git -C "$repo1" status --porcelain)" = "$status_before" ]; then
+  ok "held-open dirty checkout fails closed and preserves all edits and gitignored files"
+else
+  bad "held-open dirty checkout should fail closed without losing data (ec=$ec): $out"
+fi
+
+# 3d. Negative path: missing or failing lsof fails closed without losing data
+set +e
+out=$(FLEET_PULL_LSOF="$tmp/no-such-lsof" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+sum_after=$(cat "$repo1/file.txt" "$repo1/staged.txt" "$repo1/untracked.tmp" "$repo1/fileServer/sales/keep.png" | git hash-object --stdin)
+if [ "$ec" -ne 0 ] && grep -qi "lsof unavailable" <<<"$out" && [ "$sum_after" = "$sum_before" ]; then
+  ok "missing lsof fails closed without losing data"
+else
+  bad "missing lsof should fail closed (ec=$ec): $out"
+fi
+
+bad_lsof="$tmp/bad-lsof"
+printf '#!/usr/bin/env bash\nexit 2\n' >"$bad_lsof"
+chmod +x "$bad_lsof"
+set +e
+out=$(FLEET_PULL_LSOF="$bad_lsof" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+sum_after=$(cat "$repo1/file.txt" "$repo1/staged.txt" "$repo1/untracked.tmp" "$repo1/fileServer/sales/keep.png" | git hash-object --stdin)
+if [ "$ec" -ne 0 ] && grep -qi "lsof failed" <<<"$out" && [ "$sum_after" = "$sum_before" ]; then
+  ok "failing lsof fails closed without losing data"
+else
+  bad "failing lsof should fail closed (ec=$ec): $out"
+fi
+
+# 3e. Negative path: rescue failure (blocked rescue path) fails closed without losing data
+blocked_state="$tmp/blocked-state"
+mkdir -p "$blocked_state/agent-state-untracked-$rescue_today"
+echo "blocker" >"$blocked_state/agent-state-untracked-$rescue_today/repo1"
+set +e
+out=$(FLEET_PULL_STATE_DIR="$blocked_state" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+sum_after=$(cat "$repo1/file.txt" "$repo1/staged.txt" "$repo1/untracked.tmp" "$repo1/fileServer/sales/keep.png" | git hash-object --stdin)
+if [ "$ec" -ne 0 ] && grep -qi "rescue failed" <<<"$out" && [ "$sum_after" = "$sum_before" ] \
+  && [ "$(git -C "$repo1" rev-parse HEAD)" = "$head_before" ]; then
+  ok "rescue failure fails closed without resetting or losing data"
+else
+  bad "rescue failure should fail closed without losing data (ec=$ec): $out"
+fi
+
+# Clean up repo1 before subsequent tests
+git -C "$repo1" rm -q --cached staged.txt
+rm -f "$repo1/staged.txt" "$repo1/untracked.tmp"
+git -C "$repo1" checkout -q -- file.txt
+
+# 3f. Negative path: dirty AND diverged (unpushed local commit) fails closed without losing local commits
+echo "local-unpushed" >>"$repo1/file.txt"
+git -C "$repo1" commit -qam local_unpushed_dirty
+echo "dirty-on-top" >>"$repo1/file.txt"
+ahead_head=$(git -C "$repo1" rev-parse HEAD)
+set +e
+out=$(env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+if [ "$ec" -ne 0 ] && grep -Eqi "diverged|not fast-forward" <<<"$out" \
+  && [ "$(git -C "$repo1" rev-parse HEAD)" = "$ahead_head" ] \
+  && grep -qF "dirty-on-top" "$repo1/file.txt"; then
+  ok "dirty and diverged main checkout fails closed without losing local commits"
+else
+  bad "dirty and diverged checkout should fail closed (ec=$ec): $out"
+fi
+git -C "$repo1" reset -q --hard origin/main
 
 # 4. Diverged checkout exits non-zero and names host and repo
 echo local_diverge >>"$repo1/file.txt"
@@ -217,15 +336,16 @@ cat >"$state1/fleet-pull.json" <<'EOF'
 EOF
 git -C "$state1" commit -qam tilde_repo
 git -C "$state1" push -q origin main
-echo uncommitted >>"$repo1/file.txt"
+git -C "$repo1" checkout -q -b side-fail
 set +e
 out=$(HOME="$tmp" PATH="$ssh_ok_bin:$PATH" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
 ec=$?
 set -e
-git -C "$repo1" checkout -q -- file.txt
-[ "$ec" -ne 0 ] && grep -q "host-unreachable .*repo1 (dirty)" <<<"$out" && ! grep -q "unreachable host" <<<"$out" \
+git -C "$repo1" checkout -q main
+git -C "$repo1" branch -q -D side-fail
+[ "$ec" -ne 0 ] && grep -q "host-unreachable .*repo1 (not on main: side-fail)" <<<"$out" && ! grep -q "unreachable host" <<<"$out" \
   && ok "failing repo on a reachable host is not reported as unreachable" \
-  || bad "reachable host with a dirty repo reported wrong (ec=$ec): $out"
+  || bad "reachable host with an off-main repo reported wrong (ec=$ec): $out"
 
 # 6c. Remote hosts also fast-forward their ~/agent-state
 git -C "$state1" checkout -q -- . 2>/dev/null || true
@@ -277,24 +397,30 @@ EOF
 git -C "$state1" commit -qam normal_host_cfg
 git -C "$state1" push -q origin main
 set +e
-out=$(HOME="$remote_home" PATH="$ssh_ok_bin:$PATH" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+out=$(HOME="$remote_home" PATH="$ssh_ok_bin:$PATH" env -u FLEET_PULL_CONFIG -u FLEET_PULL_STATE_DIR AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" --host host-normal 2>&1)
 ec=$?
 set -e
+normal_rescue="$remote_home/.local/state/agent-team/agent-state-untracked-$rescue_today/repo-dirty"
 [ "$ec" -ne 0 ] \
-  && grep -q "fail host-normal .*repo-dirty (dirty)" <<<"$out" \
-  && grep -qxF "fleet-pull: dirty-skip ~/repo-dirty (1 uncommitted files)" <<<"$out" \
-  && grep -q "uncommitted" "$dirty_repo/file.txt" \
-  && [ "$(git -C "$dirty_repo" rev-parse HEAD)" != "$dirty_tip" ] \
-  && ok "normal host repo is untouched and still reported dirty" \
-  || bad "normal host repo should stay dirty and untouched (ec=$ec): $out"
+  && [ "$(git -C "$dirty_repo" rev-parse HEAD)" = "$dirty_tip" ] \
+  && [ -z "$(git -C "$dirty_repo" status --porcelain)" ] \
+  && [ -f "$dirty_repo/ignored.env" ] && [ ! -e "$dirty_repo/untracked.txt" ] \
+  && grep -qF "+uncommitted" "$normal_rescue/tracked.patch" \
+  && [ "$(cat "$normal_rescue/untracked/untracked.txt" 2>/dev/null)" = "scratch" ] \
+  && grep -q "fail host-normal .*repo-detached (not on main: detached" <<<"$out" \
+  && ok "normal host rescues and resets dirty main repo (keeping ignored files) while failing detached repo" \
+  || bad "normal host dirty rescue or detached fail wrong (ec=$ec): $out"
 
+# Re-dirty repo-dirty so host-agent exercises its rescue-then-reset path too
+echo uncommitted_agent >>"$dirty_repo/file.txt"
+echo scratch_agent >"$dirty_repo/untracked.txt"
 cat >"$state1/fleet-pull.json" <<'EOF'
 {"hosts":["host-agent"],"agent_hosts":["host-agent"],"repos":["~/repo-dirty","~/repo-detached"]}
 EOF
 git -C "$state1" commit -qam agent_host_cfg
 git -C "$state1" push -q origin main
 set +e
-out=$(HOME="$remote_home" PATH="$ssh_ok_bin:$PATH" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+out=$(HOME="$remote_home" PATH="$ssh_ok_bin:$PATH" env -u FLEET_PULL_CONFIG -u FLEET_PULL_STATE_DIR AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" --host host-agent 2>&1)
 ec=$?
 set -e
 [ "$(git -C "$dirty_repo" branch --show-current)" = main ] \

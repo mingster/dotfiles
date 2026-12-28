@@ -1,0 +1,1 @@
+fleet: rescue dirty tracked diffs and untracked non-ignored files into `~/.local/state/agent-team/agent-state-untracked-<date>/<repo>/` before resetting `main` to `origin/main` (`git clean -fd`, keeping gitignored files untouched) in `fleet-pull.sh` and `start-remote-worker.sh`, failing closed if the checkout is held open or rescue fails (#3153).

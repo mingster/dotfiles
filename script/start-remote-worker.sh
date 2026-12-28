@@ -122,30 +122,182 @@ fi
 # shellcheck disable=SC2016
 refresh='
 lock_end=$(($(date +%s 2>/dev/null || echo 0) + 40))
+state_dir=${AGENT_STATE_DIR:-$HOME/agent-state}
 checked_repos=""
 fail_repo() {
   printf "%s\n" "start-remote-worker: repo $1 $2" >&2
   exit 76
 }
+resolve_lsof_bin() {
+  if [ -n "${FLEET_PULL_LSOF:-}" ]; then
+    [ -x "$FLEET_PULL_LSOF" ] && { printf "%s\n" "$FLEET_PULL_LSOF"; return 0; }
+    command -v "$FLEET_PULL_LSOF" 2>/dev/null && return 0
+    return 1
+  fi
+  command -v lsof 2>/dev/null && return 0
+  [ -x /usr/sbin/lsof ] && { printf "%s\n" /usr/sbin/lsof; return 0; }
+  [ -x /usr/bin/lsof ] && { printf "%s\n" /usr/bin/lsof; return 0; }
+  return 1
+}
+# Returns 0 when the checkout is held open or cannot be verified (fail closed), 1 when verified free.
+checkout_held_open() {
+  _co_d=$1
+  _co_lpid=${2:-}
+  _co_reason=""
+  _co_bin=$(resolve_lsof_bin) || { _co_reason="lsof unavailable"; return 0; }
+  _co_err=$(mktemp 2>/dev/null 9>&-) || { _co_reason="lsof failed"; return 0; }
+  _co_rc=0
+  _co_snap=$(exec 9>&-; cd / && "$_co_bin" -w -nP -Fn 2>"$_co_err") || _co_rc=$?
+  if [ "$_co_rc" -gt 1 ] || [ -s "$_co_err" ] || [ -z "$_co_snap" ]; then
+    rm -f "$_co_err"
+    _co_reason="lsof failed"
+    return 0
+  fi
+  rm -f "$_co_err"
+  _co_a=${_co_d%/}; [ -n "$_co_a" ] || _co_a=/
+  _co_b=$(cd -P "$_co_d" 2>/dev/null && pwd || true)
+  _co_b=${_co_b%/}
+  _co_la="$_co_a/.git/fleet-pull.lock"
+  _co_lb=""
+  [ -z "$_co_b" ] || _co_lb="$_co_b/.git/fleet-pull.lock"
+  if printf "%s\n" "$_co_snap" | WANT_A="$_co_a" WANT_B="$_co_b" LOCK_PID="$_co_lpid" LOCK_A="$_co_la" LOCK_B="$_co_lb" awk "
+    BEGIN { a = ENVIRON[\"WANT_A\"]; b = ENVIRON[\"WANT_B\"]; lp = ENVIRON[\"LOCK_PID\"]; la = ENVIRON[\"LOCK_A\"]; lb = ENVIRON[\"LOCK_B\"]; pid = \"\"; found = 0 }
+    substr(\$0, 1, 1) == \"p\" { pid = substr(\$0, 2); next }
+    substr(\$0, 1, 1) == \"n\" {
+      n = substr(\$0, 2)
+      if (lp != \"\" && pid == lp && (n == la || (lb != \"\" && n == lb))) next
+      if (n == a || index(n, a \"/\") == 1 || (b != \"\" && (n == b || index(n, b \"/\") == 1))) { found = 1; exit }
+    }
+    END { exit !found }
+  " 9>&-; then
+    _co_reason="held open by a running process"
+    return 0
+  fi
+  return 1
+}
+# Saves tracked diffs (git diff HEAD) and untracked non-ignored files into
+# ~/.local/state/agent-team/agent-state-untracked-<date>/<repo>/ before any reset (#3153).
+rescue_dirty_checkout() {
+  _rr_d=$1
+  _rr_dir=""
+  _rr_err=""
+  _rr_clean=${_rr_d%/}
+  _rr_name=$(basename "$_rr_clean" 2>/dev/null 9>&- || true)
+  case "$_rr_name" in
+    ""|"."|".."|*/*) _rr_err="invalid repo name"; return 1 ;;
+  esac
+  _rr_state=${FLEET_PULL_STATE_DIR:-$HOME/.local/state/agent-team}
+  _rr_day="$_rr_state/agent-state-untracked-$(date +%Y-%m-%d 9>&-)"
+  _rr_base="$_rr_day/$_rr_name"
+  if [ -L "$_rr_state" ] || { [ -e "$_rr_state" ] && [ ! -d "$_rr_state" ]; }; then
+    _rr_err="invalid state dir $_rr_state"; return 1
+  fi
+  if [ -L "$_rr_day" ] || { [ -e "$_rr_day" ] && [ ! -d "$_rr_day" ]; }; then
+    _rr_err="invalid rescue day dir $_rr_day"; return 1
+  fi
+  if [ -L "$_rr_base" ] || { [ -e "$_rr_base" ] && [ ! -d "$_rr_base" ]; }; then
+    _rr_err="invalid rescue dir $_rr_base"; return 1
+  fi
+  if [ ! -e "$_rr_base" ]; then
+    _rr_dir="$_rr_base"
+  else
+    _rr_ts=$(date +%H%M%S 9>&-)
+    _rr_dir="$_rr_base/run-$_rr_ts-$$"
+    _rr_i=1
+    while [ -e "$_rr_dir" ] || [ -L "$_rr_dir" ]; do
+      _rr_dir="$_rr_base/run-$_rr_ts-$$-$_rr_i"
+      _rr_i=$((_rr_i + 1))
+    done
+  fi
+  mkdir -p -- "$_rr_dir" 2>/dev/null 9>&- || { _rr_err="cannot create $_rr_dir"; return 1; }
+  _rr_tracked=$(git -C "$_rr_d" status --porcelain --untracked-files=no 2>/dev/null 9>&-) \
+    || { _rr_err="git status failed"; return 1; }
+  if [ -n "$_rr_tracked" ]; then
+    if ! git -C "$_rr_d" diff --binary HEAD >"$_rr_dir/tracked.patch.tmp" 2>/dev/null 9>&- \
+      || ! mv -f -- "$_rr_dir/tracked.patch.tmp" "$_rr_dir/tracked.patch" 2>/dev/null 9>&-; then
+      rm -f -- "$_rr_dir/tracked.patch.tmp" 2>/dev/null 9>&- || true
+      _rr_err="saving tracked diff failed"
+      return 1
+    fi
+  fi
+  _rr_untracked=$(git -C "$_rr_d" -c core.quotePath=false ls-files --others --exclude-standard 2>/dev/null 9>&-) \
+    || { _rr_err="listing untracked files failed"; return 1; }
+  if [ -n "$_rr_untracked" ]; then
+    printf "%s\n" "$_rr_untracked" | while IFS= read -r _rr_rel; do
+      _rr_rel=${_rr_rel%/}
+      [ -n "$_rr_rel" ] || continue
+      case "/$_rr_rel/" in
+        /\"*|//*|*/../*) exit 1 ;;
+      esac
+      _rr_src="$_rr_d/$_rr_rel"
+      _rr_dst="$_rr_dir/untracked/$_rr_rel"
+      _rr_parent=$(dirname "$_rr_dst")
+      mkdir -p -- "$_rr_parent" 2>/dev/null || exit 1
+      if [ -d "$_rr_src" ] && [ ! -L "$_rr_src" ]; then
+        cp -RpP -- "$_rr_src" "$_rr_dst" 2>/dev/null || exit 1
+      else
+        cp -pP -- "$_rr_src" "$_rr_dst" 2>/dev/null || exit 1
+      fi
+    done 9>&- || { _rr_err="copying untracked files failed"; return 1; }
+  fi
+  return 0
+}
 clean_pull() {
   _cp_d=$1
-  if [ -n "$(git -C "$_cp_d" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
-    fail_repo "$_cp_d" "is dirty"
+  _cp_lpid=${2:-}
+  _cp_dirty=$(git -C "$_cp_d" status --porcelain 2>/dev/null 9>&-) || fail_repo "$_cp_d" "git status failed"
+  _cp_is_state=0
+  if [ "${_cp_d%/}" = "${state_dir%/}" ] || [ "${_cp_d%/}" = "$HOME/agent-state" ]; then
+    _cp_is_state=1
+  fi
+  _cp_need_reset=0
+  if [ -n "$_cp_dirty" ]; then
+    if [ "$_cp_is_state" = 0 ]; then
+      _cp_need_reset=1
+    else
+      _cp_tracked=$(git -C "$_cp_d" status --porcelain --untracked-files=no 2>/dev/null 9>&-) || fail_repo "$_cp_d" "git status failed"
+      [ -z "$_cp_tracked" ] || _cp_need_reset=1
+    fi
   fi
   git -C "$_cp_d" fetch -q origin 9>&- || fail_repo "$_cp_d" "fetch failed"
-  git -C "$_cp_d" merge --ff-only -q origin/main >/dev/null 2>&1 9>&- \
-    || fail_repo "$_cp_d" "not fast-forward (fix manually; no merge/reset/stash here)"
-  _cp_behind=$(git -C "$_cp_d" rev-list --count HEAD..origin/main 2>/dev/null) || _cp_behind=1
+  if [ "$_cp_need_reset" = 0 ]; then
+    if ! git -C "$_cp_d" merge --ff-only -q origin/main >/dev/null 2>&1 9>&-; then
+      if [ -n "$_cp_dirty" ] && [ "$_cp_is_state" = 1 ]; then
+        _cp_need_reset=1
+      else
+        fail_repo "$_cp_d" "not fast-forward (fix manually; no merge/reset/stash here)"
+      fi
+    fi
+  fi
+  if [ "$_cp_need_reset" = 1 ]; then
+    _cp_ahead=$(git -C "$_cp_d" rev-list --count origin/main..HEAD 2>/dev/null 9>&-) || _cp_ahead=1
+    [ "${_cp_ahead:-1}" = 0 ] || fail_repo "$_cp_d" "not fast-forward (diverged while dirty)"
+    if checkout_held_open "$_cp_d" "$_cp_lpid"; then
+      fail_repo "$_cp_d" "is dirty and held open ($_co_reason)"
+    fi
+    if ! rescue_dirty_checkout "$_cp_d"; then
+      fail_repo "$_cp_d" "dirty rescue failed ($_rr_err)"
+    fi
+    if ! git -C "$_cp_d" checkout -f -q main >/dev/null 2>&1 9>&- \
+      || ! git -C "$_cp_d" reset -q --hard origin/main >/dev/null 2>&1 9>&- \
+      || ! git -C "$_cp_d" clean -fd -q >/dev/null 2>&1 9>&-; then
+      fail_repo "$_cp_d" "reset to origin/main failed (rescued to $_rr_dir)"
+    fi
+    _cp_behind=$(git -C "$_cp_d" rev-list --count HEAD..origin/main 2>/dev/null 9>&-) || _cp_behind=1
+    [ "${_cp_behind:-1}" = 0 ] || fail_repo "$_cp_d" "not fast-forward (still behind origin/main after reset)"
+    return 0
+  fi
+  _cp_behind=$(git -C "$_cp_d" rev-list --count HEAD..origin/main 2>/dev/null 9>&-) || _cp_behind=1
   [ "${_cp_behind:-1}" = 0 ] || fail_repo "$_cp_d" "not fast-forward (still behind origin/main after pull)"
 }
 locked_pull() {
   if [ ! -d "$1/.git" ] || ! command -v python3 >/dev/null 2>&1; then
-    clean_pull "$1"
+    clean_pull "$1" ""
     return 0
   fi
   (
     python3 -c "
-import fcntl, sys, time
+import fcntl, os, sys, time
 while True:
     try:
         fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -154,8 +306,12 @@ while True:
         if time.time() >= float(sys.argv[1]):
             sys.exit(1)
         time.sleep(0.2)
+os.ftruncate(9, 0)
+os.lseek(9, 0, os.SEEK_SET)
+os.write(9, (str(os.getppid()) + chr(10)).encode())
 " "$lock_end" || exit 75
-    clean_pull "$1"
+    IFS= read -r _lp_self <"$1/.git/fleet-pull.lock" || _lp_self=""
+    clean_pull "$1" "$_lp_self"
   ) 9>"$1/.git/fleet-pull.lock" || exit $?
 }
 check_remote_repo() { # <path> [required: 1|0]
@@ -197,7 +353,6 @@ fi
 if [ -n "'"$grok_trust"'" ]; then
   bash "$HOME/dotfiles/script/grok-trust.sh" '"$grok_trust"' >/dev/null || exit 1
 fi
-state_dir=${AGENT_STATE_DIR:-$HOME/agent-state}
 if [ -e "$state_dir/.git" ]; then
   check_remote_repo "$state_dir" 0
 fi
@@ -237,7 +392,7 @@ report='_sr_rc=$?
 case $_sr_rc in 0) _sr_word=ok ;; 75) _sr_word=busy ;; 76) _sr_word=repo-fail ;; 127) _sr_word=cli-missing ;; *) _sr_word=failed ;; esac
 printf "%s: preflight-%s\n" start-remote-worker "$_sr_word"
 exit $_sr_rc'
-result=$("$orca" terminal create "${terminal_args[@]}" --command "(if $probe; then $refresh exit 0; else exit 127; fi)
+result=$("$orca" terminal create "${terminal_args[@]}" --command "cd / >/dev/null 2>&1 || true; (if $probe; then $refresh exit 0; else exit 127; fi)
 $report" 2>"$errors") \
   || preflight_failed "$(cat "$errors"; printf '%s' "$result")"
 terminal=$(printf '%s' "$result" | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["terminal"]["handle"])') \
