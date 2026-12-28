@@ -35,6 +35,7 @@ fi
 
 # ── 2. machine mode ───────────────────────────────────────────────────────────
 export HOME="$tmp/home"
+unset FLEET_PULL_CONFIG AGENT_STATE_DIR
 mkdir -p "$HOME"
 
 out=$(bash "$SCRIPT" machine --dry-run 2>&1)
@@ -240,6 +241,23 @@ if [ "$plain_main_ok" -eq 0 ] && grep -Fq 'main checkout' "$tmp/pc-plain.err" \
 else
   check "installed pre-commit blocks main commits, allows linked worktree commits, and chains hooks on ALLOW_MAIN_COMMIT=1" bad
 fi
+
+# weekly-update/* branches in a main clone are exempt when not a worker, while stamped workers stay blocked.
+git -C "$pc_plain" checkout -q -B weekly-update/2026-12-28-skills
+echo 'wu-1' >"$pc_plain/a.txt"
+git -C "$pc_plain" add a.txt
+wu_worker_ok=0
+ORCA_DISPATCH_ID=ctx_worker git -C "$pc_plain" commit -qm blocked-worker 2>"$tmp/pc-wu-worker.err" && wu_worker_ok=1 || true
+wu_role_ok=0
+WORKER_ROLE=fullstack-dev git -C "$pc_plain" commit -qm blocked-role 2>"$tmp/pc-wu-role.err" && wu_role_ok=1 || true
+if [ "$wu_worker_ok" -eq 0 ] && grep -Fq 'main checkout' "$tmp/pc-wu-worker.err" \
+  && [ "$wu_role_ok" -eq 0 ] && grep -Fq 'main checkout' "$tmp/pc-wu-role.err" \
+  && env -u ORCA_DISPATCH_ID -u WORKER_ROLE git -C "$pc_plain" commit -qm weekly-ok >/dev/null 2>&1; then
+  check "installed pre-commit exempts weekly-update/* automation while keeping workers and main blocked" ok
+else
+  check "installed pre-commit exempts weekly-update/* automation while keeping workers and main blocked" bad
+fi
+git -C "$pc_plain" checkout -q main
 
 # Re-running machine is idempotent.
 pc_rerun=$(HOME="$pc_home" AGENT_STATE_DIR="$pc_state" bash "$SCRIPT" machine 2>&1)

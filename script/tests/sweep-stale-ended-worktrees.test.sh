@@ -60,13 +60,17 @@ mk() {
   echo "$1" > "$tmp/wt/$1/$1.txt"; git -C "$tmp/wt/$1" add "$1.txt"; git -C "$tmp/wt/$1" commit -qm "$1"
   git -C "$repo" worktree lock "$tmp/wt/$1"
 }
-for n in stale-dirty-8d stale-unpushed-8d young-dirty-5d stale-open-8d; do mk "$n"; done
+for n in stale-dirty-8d stale-unpushed-8d stale-nested-git-8d young-dirty-5d stale-open-8d; do mk "$n"; done
 
 # stale-dirty-8d: tracked edit, staged edit, untracked file, and unpushed commit.
 echo 'tracked-edit' >> "$tmp/wt/stale-dirty-8d/base.txt"
 echo 'staged-content' > "$tmp/wt/stale-dirty-8d/staged.txt"
 git -C "$tmp/wt/stale-dirty-8d" add staged.txt
 echo 'untracked-notes' > "$tmp/wt/stale-dirty-8d/notes.txt"
+
+# stale-nested-git-8d: 8 days old, but holds an untracked nested git clone -> rescue MUST fail closed and keep it.
+git init -q -b main "$tmp/wt/stale-nested-git-8d/subclone"
+echo 'nested-work' > "$tmp/wt/stale-nested-git-8d/subclone/work.txt"
 
 # young-dirty-5d: dirty but only 5 days old (< 7d) -> MUST stay untouched.
 echo 'young-edit' >> "$tmp/wt/young-dirty-5d/base.txt"
@@ -84,6 +88,7 @@ ended_row() { printf '{"dispatchId":"d-%s","state":"completed","workspace":"repo
   printf '{"ok":true,"result":{"workers":['
   ended_row stale-dirty-8d; printf ','
   ended_row stale-unpushed-8d; printf ','
+  ended_row stale-nested-git-8d; printf ','
   ended_row young-dirty-5d; printf ','
   ended_row stale-open-8d
   printf '],"page":{"hasMore":false}}}\n'
@@ -92,13 +97,14 @@ ended_row() { printf '{"dispatchId":"d-%s","state":"completed","workspace":"repo
 show() { printf '{"ok":true,"result":{"dispatch":{"completedAt":"%s"}}}\n' "$2" > "$FAKE_DIR/show-d-$1.json"; }
 show stale-dirty-8d "$(ago 8)"
 show stale-unpushed-8d "$(ago 8)"
+show stale-nested-git-8d "$(ago 8)"
 show young-dirty-5d "$(ago 5)"
 show stale-open-8d "$(ago 8)"
 printf '[{"number":200,"headRefName":"stale-open-8d","headRefOid":"x","state":"OPEN"}]\n' > "$FAKE_DIR/pr-stale-open-8d.json"
 
 {
   printf '{"ok":true,"result":{"worktrees":[{"id":"w-main","path":"%s","isMainWorktree":true}' "$repo"
-  for n in stale-dirty-8d stale-unpushed-8d young-dirty-5d stale-open-8d; do
+  for n in stale-dirty-8d stale-unpushed-8d stale-nested-git-8d young-dirty-5d stale-open-8d; do
     printf ',{"id":"w-%s","path":"%s"}' "$n" "$tmp/wt/$n"
   done
   printf ']}}\n'
@@ -131,13 +137,16 @@ git -C "$repo" worktree add -qb ghost-wt-2 "$tmp/wt/ghost-wt-2"
 rm -rf "$tmp/wt/ghost-wt-2"
 [ -d "$repo/.git/worktrees/ghost-wt-2" ] || fail "setup: ghost-wt-2 metadata missing"
 
-# 3. Apply: lists in summary, rescues edits + patches, removes 8d ended worktrees, prunes ghost metadata, keeps <7d & open PR.
+# 3. Apply: lists in summary, rescues edits + patches, removes 8d ended worktrees, keeps nested-git/<7d/open PR, prunes ghost metadata.
 run --apply
 has "Stale kept ended worktree (>7d): $tmp/wt/stale-dirty-8d"
 has "Rescued stale worktree $tmp/wt/stale-dirty-8d to "
-has "stale ended worktrees (>7d): 2 listed"
+has "Kept finished worktree $tmp/wt/stale-nested-git-8d (rescue failed)"
+has "stale ended worktrees (>7d): 3 listed"
 exists stale-dirty-8d && fail "stale-dirty-8d was not removed"
 exists stale-unpushed-8d && fail "stale-unpushed-8d was not removed"
+exists stale-nested-git-8d || fail "stale-nested-git-8d (untracked nested git repo) was wrongly removed"
+[ -f "$tmp/wt/stale-nested-git-8d/subclone/work.txt" ] || fail "nested git clone contents were lost"
 exists young-dirty-5d || fail "young-dirty-5d (<7d) was wrongly removed"
 exists stale-open-8d || fail "stale-open-8d (open PR) was wrongly removed"
 [ ! -d "$repo/.git/worktrees/ghost-wt-2" ] || fail "git worktree prune did not clean ghost-wt-2"

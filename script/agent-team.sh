@@ -416,11 +416,22 @@ write_main_pre_commit_hook() { # <dest> <chain_hook_or_empty>
 set -euo pipefail
 git_dir=$(git rev-parse --path-format=absolute --git-dir 2>/dev/null || true)
 common_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+branch=$(git symbolic-ref --short -q HEAD 2>/dev/null || true)
 if [ -n "$git_dir" ] && [ -n "$common_dir" ] && [ "$git_dir" = "$common_dir" ] && [ "${ALLOW_MAIN_COMMIT:-0}" != 1 ]; then
-  top=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-  echo "pre-commit: refused: committing directly in main checkout ($top) is blocked." >&2
-  echo "Use a linked worktree instead, or set ALLOW_MAIN_COMMIT=1 for an intentional human commit." >&2
-  exit 1
+  # weekly-update.sh opens PRs from weekly-update/* branches in the main checkout; stamped workers stay blocked (#3156).
+  branch_exempt=0
+  case "$branch" in
+    weekly-update/*)
+      if [ -z "${ORCA_DISPATCH_ID:-}" ] && [ -z "${WORKER_ROLE:-}" ]; then
+        branch_exempt=1
+      fi ;;
+  esac
+  if [ "$branch_exempt" != 1 ]; then
+    top=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    echo "pre-commit: refused: committing directly in main checkout ($top) is blocked." >&2
+    echo "Use a linked worktree instead, or set ALLOW_MAIN_COMMIT=1 for an intentional human commit." >&2
+    exit 1
+  fi
 fi
 HOOK
   if [ -n "$chain" ]; then

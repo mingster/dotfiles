@@ -2722,16 +2722,19 @@ def confirm(heals, again):
 
 def escalate_dirty_main_after_repair(hosts, heals, pre_recoverable):
     """Escalate repo_hygiene from P2 to P1 when a main checkout remains dirty after a repair attempt (#3156)."""
-    repaired_hosts = {h["host"] for h in heals if h.get("check") == "repo_hygiene"}
-    repaired_hosts |= {host for host, checks in pre_recoverable.items() if "repo_hygiene" in checks}
+    heal_status = {h["host"]: h.get("status") for h in heals if h.get("check") == "repo_hygiene"}
+    repaired_hosts = set(heal_status) | {host for host, checks in pre_recoverable.items() if "repo_hygiene" in checks}
     for h in hosts:
         if h["host"] not in repaired_hosts or not has_dirty_main(h.get("facts")):
             continue
+        suffix = ("main checkout still dirty (repair previously attempted or unavailable)"
+                  if heal_status.get(h["host"]) == "escalate"
+                  else "main checkout still dirty after repair")
         for c in h["checks"]:
             if c["name"] == "repo_hygiene":
                 c["level"] = "P1"
-                if "still dirty after repair" not in c["detail"]:
-                    c["detail"] = clean(f"{c['detail']}; main checkout still dirty after repair")
+                if "still dirty" not in c["detail"]:
+                    c["detail"] = clean(f"{c['detail']}; {suffix}")
         h["status"] = status_of(h["checks"])
 
 

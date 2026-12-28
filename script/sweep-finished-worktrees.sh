@@ -312,13 +312,14 @@ for raw in res.stdout.split(b"\0"):
     if not raw:
         continue
     rel = os.fsdecode(raw)
+    # git ls-files emits a trailing slash for untracked nested git repositories; fail closed rather than dropping them.
     if rel.endswith("/"):
-        continue
+        sys.exit(1)
     src = os.path.join(wt, rel)
     if os.path.basename(rel) == "node_modules" and os.path.islink(src):
         continue
     if not os.path.islink(src) and os.path.isdir(src) and os.path.exists(os.path.join(src, ".git")):
-        continue
+        sys.exit(1)
     dst = os.path.join(out_dir, rel)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     if os.path.islink(src):

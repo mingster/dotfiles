@@ -10,12 +10,9 @@ script="$root/script/fleet-health-check.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-mkdir -p "$HOME/orca/workspaces" "$HOME/.node-modules-store" "$HOME/.config/heavy-gate" "$tmp/bin" "$tmp/out"
-: >"$HOME/orca/workspaces/.metadata_never_index"
-: >"$HOME/.node-modules-store/.metadata_never_index"
-printf 'slots=2\n' >"$HOME/.config/heavy-gate/slots.conf"
+mkdir -p "$HOME" "$tmp/host-home" "$tmp/bin" "$tmp/out"
 
-# Real main checkout + bare origin on this host (no SSH needed).
+# Real main checkout + bare origin (probed via fake SSH so host_readiness is OS-independent on macOS and Linux).
 origin="$tmp/origin.git"
 repo="$tmp/main-app"
 git init -q --bare "$origin"
@@ -29,10 +26,10 @@ git -C "$repo" remote add origin "$origin"
 git -C "$repo" push -q -u origin main
 
 cat >"$tmp/fleet.json" <<JSON
-{"hosts":["localbox"],"repos":["$repo"]}
+{"hosts":["testbox"],"repos":["$repo"]}
 JSON
 
-# Minimal stub binaries for medium-tier probe (node, bun, orca, check-fleet-host).
+# Minimal stub binaries for medium-tier probe (node, bun, orca).
 cat >"$tmp/bin/node" <<'SH'
 #!/usr/bin/env bash
 echo "v22.0.0"
@@ -47,7 +44,7 @@ echo "0.9.0"
 SH
 chmod +x "$tmp/bin/node" "$tmp/bin/bun" "$tmp/bin/orca"
 
-# Minimal fake dotfiles tree so check-fleet-host.sh and check-stale-worktrees.sh succeed quickly.
+# Minimal fake dotfiles tree so check-fleet-host.sh and check-stale-worktrees.sh are isolated from host OS state.
 fake_dots="$tmp/dots"
 mkdir -p "$fake_dots/script/lib"
 cat >"$fake_dots/script/check-fleet-host.sh" <<'SH'
@@ -60,11 +57,22 @@ exit 0
 SH
 chmod +x "$fake_dots/script/check-fleet-host.sh" "$fake_dots/script/check-stale-worktrees.sh"
 
+# Fake SSH wrapper that runs the real probe locally with isolated HOME and fake dotfiles.
+cat >"$tmp/ssh" <<SH
+#!/usr/bin/env bash
+remote=\${*: -1}
+HOME="$tmp/host-home" \
+FLEET_HEALTH_DOTFILES="$fake_dots" \
+FLEET_HEALTH_PATH="$tmp/bin:$(dirname "$(command -v git)"):$(dirname "$(command -v python3)"):/usr/bin:/bin" \
+  bash -c "\$remote"
+SH
+chmod +x "$tmp/ssh"
+
 # Two fake fleet-pull repair scripts: one leaves repo dirty (e.g. held open / collision), one cleans it.
 cat >"$tmp/repair-fail.sh" <<'SH'
 #!/usr/bin/env bash
 echo "$*" >> "$REPAIR_LOG"
-echo "fail local main-app (held open by another process)"
+echo "fail testbox main-app (held open by another process)"
 exit 1
 SH
 cat >"$tmp/repair-ok.sh" <<'SH'
@@ -85,11 +93,10 @@ run_hc() {
   local repair_script=$1 state_file=$2
   shift 2
   set +e
-  FLEET_HEALTH_LOCAL_HOST=localbox \
-  FLEET_HEALTH_HOSTS=localbox \
+  FLEET_HEALTH_LOCAL_HOST=coord \
+  FLEET_HEALTH_HOSTS=testbox \
+  FLEET_HEALTH_SSH="$tmp/ssh" \
   FLEET_HEALTH_CONFIG="$tmp/fleet.json" \
-  FLEET_HEALTH_DOTFILES="$fake_dots" \
-  FLEET_HEALTH_PATH="$tmp/bin:$(dirname "$(command -v git)"):$(dirname "$(command -v python3)"):/usr/bin:/bin" \
   FLEET_HEALTH_FLEET_PULL="$repair_script" \
   REPAIR_LOG="$tmp/repair.log" \
   TARGET_REPO="$repo" \
@@ -115,8 +122,8 @@ PY
 # 2. --auto-heal when repair fails and main checkout remains dirty -> escalates to P1, exit 1.
 : >"$tmp/repair.log"
 run_hc "$tmp/repair-fail.sh" "$tmp/state2.json" --auto-heal --check
-[ "$hc_rc" = 1 ] && grep -Fq -- '--host local' "$tmp/repair.log" \
-  && grep -Fq 'P1 localbox repo_hygiene:' "$tmp/stdout" \
+[ "$hc_rc" = 1 ] && grep -Fq -- '--host testbox' "$tmp/repair.log" \
+  && grep -Fq 'P1 testbox repo_hygiene:' "$tmp/stdout" \
   && grep -Fq 'still dirty after repair' "$tmp/stdout" \
   && python3 - "$tmp/out/fleet-health-medium.json" <<'PY' \
   && ok || bad "still dirty after repair must escalate to P1 (rc=$hc_rc, out=$(cat "$tmp/stdout"), err=$(cat "$tmp/stderr"))"
@@ -132,7 +139,8 @@ PY
 : >"$tmp/repair.log"
 run_hc "$tmp/repair-fail.sh" "$tmp/state2.json" --auto-heal --check
 [ "$hc_rc" = 1 ] && [ ! -s "$tmp/repair.log" ] \
-  && grep -Fq 'P1 localbox repo_hygiene:' "$tmp/stdout" \
+  && grep -Fq 'P1 testbox repo_hygiene:' "$tmp/stdout" \
+  && grep -Fq 'repair previously attempted' "$tmp/stdout" \
   && python3 - "$tmp/out/fleet-health-medium.json" <<'PY' \
   && ok || bad "second run after prior failed repair must not loop and must stay P1 (rc=$hc_rc, out=$(cat "$tmp/stdout"))"
 import json, sys
@@ -145,7 +153,7 @@ PY
 # 4. --auto-heal when repair succeeds and cleans main checkout -> ok, exit 0, heal status=healed.
 : >"$tmp/repair.log"
 run_hc "$tmp/repair-ok.sh" "$tmp/state4.json" --auto-heal --json
-[ "$hc_rc" = 0 ] && grep -Fq -- '--host local' "$tmp/repair.log" \
+[ "$hc_rc" = 0 ] && grep -Fq -- '--host testbox' "$tmp/repair.log" \
   && python3 - "$tmp/out/fleet-health-medium.json" <<'PY' \
   && ok || bad "repaired dirty main must be ok/exit 0 (rc=$hc_rc, out=$(cat "$tmp/stdout"), err=$(cat "$tmp/stderr"))"
 import json, sys
