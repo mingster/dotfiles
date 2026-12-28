@@ -140,19 +140,19 @@ has_cleanable_untracked() {
   _hcu_st=$2
   _hcu_raw=$(git -C "$_hcu_d" -c core.quotepath=false ls-files --others --exclude-standard 2>/dev/null 9>&- || true)
   [ -n "$_hcu_raw" ] || return 1
-  printf '%s\n' "$_hcu_raw" | {
-    while IFS= read -r _hcu_line; do
-      [ -n "$_hcu_line" ] || continue
-      case "$_hcu_line" in */) continue ;; esac
-      if [ "$_hcu_st" = 1 ]; then
-        case "$_hcu_line" in
-          usage-gate-pauses.json|fleet-pull.json|fleet-config.json|.sync-ok|.last-push-stamp) continue ;;
-        esac
-      fi
-      exit 0
-    done
-    exit 1
-  }
+  while IFS= read -r _hcu_line; do
+    [ -n "$_hcu_line" ] || continue
+    case "$_hcu_line" in */) continue ;; esac
+    if [ "$_hcu_st" = 1 ]; then
+      case "$_hcu_line" in
+        usage-gate-pauses.json|fleet-pull.json|fleet-config.json|.sync-ok|.last-push-stamp) continue ;;
+      esac
+    fi
+    return 0
+  done <<__HCU_EOF__
+$_hcu_raw
+__HCU_EOF__
+  return 1
 }
 checkout_held_open() {
   _cho_d=$1
@@ -261,6 +261,8 @@ def check_ignored_collision():
             if is_ignored(rel) or (is_state and rel in PROTECTED_STATE_FILES):
                 return rel
             if not p.is_symlink() and p.is_dir():
+                if (p / ".git").exists():
+                    return rel
                 ig = git(
                     "ls-files",
                     "--others",
@@ -277,8 +279,10 @@ def check_ignored_collision():
         for i in range(1, len(parts)):
             anc = "/".join(parts[:i])
             ap = repo / anc
-            if os.path.lexists(ap) and (ap.is_symlink() or not ap.is_dir()):
-                if is_ignored(anc) or (is_state and anc in PROTECTED_STATE_FILES):
+            if os.path.lexists(ap):
+                if not ap.is_symlink() and ap.is_dir() and (ap / ".git").exists():
+                    return anc
+                if (ap.is_symlink() or not ap.is_dir()) and (is_ignored(anc) or (is_state and anc in PROTECTED_STATE_FILES)):
                     return anc
     return None
 
@@ -322,6 +326,7 @@ try:
     tracked_diff = git("diff", "--binary", "HEAD", check=True).stdout
     staged_diff = git("diff", "--binary", "--cached", "HEAD", check=True).stdout
 
+    rescue_dir = None
     if tracked_status or tracked_diff or staged_diff or set_a:
         rescue_dir = make_rescue_dir()
         meta = (
@@ -392,6 +397,8 @@ try:
     if behind != "0":
         print(f"ERR:not fast-forward (still {behind} commits behind {target_ref} after reset)")
         sys.exit(1)
+    if rescue_dir is not None:
+        print(f"RESCUED={rescue_dir}")
 except subprocess.CalledProcessError as exc:
     detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip().splitlines()
     msg = detail[-1] if detail else f"git exited {exc.returncode}"
@@ -406,6 +413,10 @@ __SRW_PY_RESCUE__
     _rr_err=$(printf '%s\n' "$_rr_out" | sed -n 's/^ERR://p' | tail -n 1)
     [ -n "$_rr_err" ] || _rr_err=$(printf '%s\n' "$_rr_out" | tail -n 1)
     fail_repo "$_rr_d" "${_rr_err:-rescue/reset failed}"
+  fi
+  _rr_rescued=$(printf '%s\n' "$_rr_out" | sed -n 's/^RESCUED=//p' | tail -n 1)
+  if [ -n "$_rr_rescued" ]; then
+    printf '%s\n' "start-remote-worker: repo $_rr_d rescued to $_rr_rescued" >&2
   fi
 }
 clean_pull() {

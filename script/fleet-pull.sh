@@ -192,6 +192,8 @@ def check_ignored_collision():
             if is_ignored(rel) or (is_state and rel in PROTECTED_STATE_FILES):
                 return rel
             if not p.is_symlink() and p.is_dir():
+                if (p / ".git").exists():
+                    return rel
                 ig = git(
                     "ls-files",
                     "--others",
@@ -208,8 +210,10 @@ def check_ignored_collision():
         for i in range(1, len(parts)):
             anc = "/".join(parts[:i])
             ap = repo / anc
-            if os.path.lexists(ap) and (ap.is_symlink() or not ap.is_dir()):
-                if is_ignored(anc) or (is_state and anc in PROTECTED_STATE_FILES):
+            if os.path.lexists(ap):
+                if not ap.is_symlink() and ap.is_dir() and (ap / ".git").exists():
+                    return anc
+                if (ap.is_symlink() or not ap.is_dir()) and (is_ignored(anc) or (is_state and anc in PROTECTED_STATE_FILES)):
                     return anc
     return None
 
