@@ -16,6 +16,8 @@
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo 'sweep-finished-worktrees.sh: sourced by wrap-up.sh; run wrap-up.sh instead' >&2; exit 2; fi
 sweep_idle_minutes=$((72 * 60))
 sweep_trash_minutes=60
+sweep_stale_days=${WRAP_UP_STALE_ENDED_DAYS:-7}
+case "$sweep_stale_days" in ''|*[!0-9]*|0) sweep_stale_days=7 ;; esac
 sweep_log=${WRAP_UP_STATE_DIR-${XDG_STATE_HOME:-$HOME/.local/state}/agent-team}/worktree-removals.log
 # real() fails on a folder that cannot be entered (chmod 000 or 400); keep the given spelling instead of ending the run.
 sweep_real() { real "$1" 2>/dev/null || printf '%s\n' "$1"; }
@@ -95,8 +97,8 @@ sweep_log_removal() { # <path> <branch> <head> <pr_num> <pr_state>
 # Sets sweep_reason to why the worktree stays and returns 0, or sets sweep_pr ("<number> <state>") and returns 1 when it
 # may go. Idle terminals in it are listed in $tmp/sweep-close. <path> is canonical, <alt> the spelling Orca reported.
 finished_keep_reason() { # <path> <alt> <orca id>
-  local wt=$1 alt=$2 oid=${3:-} why='' gd branch head status_out prs n pr_found ended=0 settled='' ref
-  sweep_pr=''; sweep_reason=''; sweep_note=''; sweep_leftover=0; sweep_archive=0; sweep_merged=''; sweep_head=''; : > "$tmp/sweep-close"
+  local wt=$1 alt=$2 oid=${3:-} why='' gd branch head status_out prs n pr_found ended=0 settled='' ref dirty=0
+  sweep_pr=''; sweep_reason=''; sweep_note=''; sweep_leftover=0; sweep_archive=0; sweep_rescue=0; sweep_stale_reason=''; sweep_merged=''; sweep_head=''; : > "$tmp/sweep-close"
   if ! GIT_CEILING_DIRECTORIES=$(dirname "$wt") git -C "$wt" rev-parse --git-dir >/dev/null 2>&1; then
     if ! sweep_safe_workspace_dir "$alt" || sweep_is_registered_worktree "$wt"; then
       sweep_reason='unreadable'; return 0
@@ -157,8 +159,16 @@ finished_keep_reason() { # <path> <alt> <orca id>
   [ -z "$sweep_reason" ] || return 0
   # Clean, untracked files included. No optional locks, so this read never rewrites the index and resets the clock.
   # It comes before the idle clock: a plain git status elsewhere rewrites a dirty tree's index, so this names the real reason.
+  # Dirty worktrees with an ended dispatch older than WRAP_UP_STALE_ENDED_DAYS (default 7d) and no open PR are rescued first (#3156).
   status_out=$(git -C "$wt" --no-optional-locks status --porcelain 2>/dev/null) || { sweep_reason='status unreadable'; return 0; }
-  if [ -n "$status_out" ]; then sweep_reason='uncommitted or untracked files'; return 0; fi
+  if awk -v w="$wt" '$0 == w || index($0, w "/") == 1 { f = 1 } END { exit !f }' "$tmp/sweep-ended-paths"; then ended=1; fi
+  if [ -n "$oid" ] && grep -Fxq -- "$oid" "$tmp/sweep-ended-ids"; then ended=1; fi
+  if [ -n "$status_out" ]; then
+    dirty=1
+    if [ "$ended" -ne 1 ] || ! sweep_ended_older_than_hours "$wt" "$((sweep_stale_days * 24))"; then
+      sweep_reason='uncommitted or untracked files'; return 0
+    fi
+  fi
   # The PR for its branch, or for its head when detached. An open PR wins over an older merged or closed one. Read here so a
   # settled worktree skips the idle wait; its keep reasons (open, none, unavailable) apply after the unpushed check, as before.
   if [ -n "$branch" ]; then
@@ -174,8 +184,13 @@ finished_keep_reason() { # <path> <alt> <orca id>
         else (map(select(.state == "MERGED")) + map(select(.state == "CLOSED")))[0] // error("no merged or closed PR") | "\(.number) \(.state)" end' 2>/dev/null); then
     pr_found='unavailable'
   fi
-  if awk -v w="$wt" '$0 == w || index($0, w "/") == 1 { f = 1 } END { exit !f }' "$tmp/sweep-ended-paths"; then ended=1; fi
-  if [ -n "$oid" ] && grep -Fxq -- "$oid" "$tmp/sweep-ended-ids"; then ended=1; fi
+  if [ "$dirty" -eq 1 ]; then
+    case "$pr_found" in
+      open|unavailable) sweep_reason='uncommitted or untracked files'; return 0 ;;
+    esac
+    sweep_rescue=1
+    sweep_stale_reason='uncommitted or untracked files'
+  fi
   case "$pr_found" in
     open|unavailable) ;;
     none) [ "$ended" -ne 1 ] || settled='dispatch settled' ;;
@@ -190,9 +205,16 @@ finished_keep_reason() { # <path> <alt> <orca id>
   fi
   # Unpushed work is named before any idle wait, so it keeps the worktree with its own reason. Merged work is not unpushed.
   n=$(git -C "$wt" rev-list -n 1 HEAD --not --remotes 2>/dev/null) || { sweep_reason='unpushed check failed'; return 0; }
-  if [ -n "$n" ] && [ -z "$sweep_merged" ]; then
-    sweep_verifier_archivable "$wt" "$branch" "$pr_found" || { sweep_reason='commits not on the remote'; return 0; }
-    sweep_archive=1
+  if [ -n "$n" ] && [ -z "$sweep_merged" ] && [ "$sweep_rescue" -eq 0 ]; then
+    if sweep_verifier_archivable "$wt" "$branch" "$pr_found"; then
+      sweep_archive=1
+    elif [ "$ended" -eq 1 ] && [ "$pr_found" != open ] && [ "$pr_found" != unavailable ] \
+      && sweep_ended_older_than_hours "$wt" "$((sweep_stale_days * 24))"; then
+      sweep_rescue=1
+      sweep_stale_reason='commits not on the remote'
+    else
+      sweep_reason='commits not on the remote'; return 0
+    fi
   fi
   if [ -z "$settled" ]; then
     sweep_reason=$(awk -F '\t' '$1 == "recent" { print "terminal output within 72 hours"; exit }' "$tmp/sweep-terms")
@@ -220,28 +242,165 @@ finished_keep_reason() { # <path> <alt> <orca id>
   if [ "$pr_found" = none ]; then sweep_pr='none ENDED'; [ -n "$settled" ] || sweep_pr='none IN_MAIN'; fi
   sweep_note=${settled:-$sweep_merged}
   [ "$sweep_archive" -eq 0 ] || sweep_note="$settled; archives local commits first"
+  [ "$sweep_rescue" -eq 0 ] || sweep_note="$settled; stale >${sweep_stale_days}d ($sweep_stale_reason), rescues work first"
   # A process with its cwd, an open file or its command line here. With idle terminals still to close, their shells would
   # count, so the check waits for apply, after the close.
   if [ ! -s "$tmp/sweep-close" ] && in_use "$wt"; then sweep_reason=$busy; return 0; fi
   return 1
 }
-# Archive before removal (#2590): a verify, rebuild or publish worktree whose local-only commits are its last copy, once its
-# dispatch ended over 72 hours ago. True only when every ended dispatch of <path> ended that long ago, its branch or folder
-# names the verifier role, and no PR is open or unknown. Fails closed on any unreadable time.
-sweep_verifier_archivable() { # <path> <branch> <pr result>
-  local wt=$1 branch=$2 pr=$3 ids id ts epoch newest=0 now
-  case "$pr" in open|unavailable) return 1 ;; esac
-  printf '%s\n%s\n' "$branch" "${wt##*/}" | grep -Eq '(^|[-_./])(verify|rebuild|publish)([-_./]|$)' || return 1
+# True only when every ended dispatch for <path> completed at least <hours> ago. Fails closed on missing/unreadable time.
+sweep_ended_older_than_hours() { # <path> <hours>
+  local wt=$1 hours=$2 ids id ts epoch newest=0 now
   ids=$(awk -F '\t' -v w="$wt" '$2 == w { print $1 }' "$tmp/sweep-ended-dispatch-paths" | sort -u)
   [ -n "$ids" ] || return 1
   for id in $ids; do
     ts=$(orca_call orchestration worker-show --dispatch "$id" --json --full 2>/dev/null | jq -r '.result.dispatch.completedAt // empty') || return 1
-    epoch=$(printf '%s' "$ts" | perl -MTime::Piece -ne 'chomp; s/\.[0-9]+Z$//; print Time::Piece->strptime($_, "%Y-%m-%dT%H:%M:%S")->epoch' 2>/dev/null) || return 1
+    epoch=$(printf '%s' "$ts" | perl -MTime::Piece -ne 'chomp; s/\.[0-9]+Z$//; s/Z$//; print Time::Piece->strptime($_, "%Y-%m-%dT%H:%M:%S")->epoch' 2>/dev/null) || return 1
     [ -n "$epoch" ] || return 1
     [ "$epoch" -le "$newest" ] || newest=$epoch
   done
   now=$(date +%s)
-  [ $((now - newest)) -ge $((72 * 3600)) ]
+  [ $((now - newest)) -ge $((hours * 3600)) ]
+}
+# Archive before removal (#2590): a verify, rebuild or publish worktree whose local-only commits are its last copy, once its
+# dispatch ended over 72 hours ago. True only when every ended dispatch of <path> ended that long ago, its branch or folder
+# names the verifier role, and no PR is open or unknown. Fails closed on any unreadable time.
+sweep_verifier_archivable() { # <path> <branch> <pr result>
+  local wt=$1 branch=$2 pr=$3
+  case "$pr" in open|unavailable) return 1 ;; esac
+  printf '%s\n%s\n' "$branch" "${wt##*/}" | grep -Eq '(^|[-_./])(verify|rebuild|publish)([-_./]|$)' || return 1
+  sweep_ended_older_than_hours "$wt" 72
+}
+# Rescue diffs, untracked files, and unpushed commit patches of a stale >7d ended worktree into <archive root> (#3156).
+# Fails closed (returns 1, cleans up staging, keeps the worktree) on any error or untracked nested git repo (.git).
+sweep_rescue_worktree() { # <path> <archive root>
+  local wt=$1 root_dir=$2 out
+  sweep_rescue_dest=''
+  command -v python3 >/dev/null 2>&1 || return 1
+  out=$(python3 - "$wt" "$root_dir" <<'PY' 2>/dev/null
+import datetime
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+wt = Path(sys.argv[1]).resolve()
+root_dir = Path(sys.argv[2])
+
+
+def git(*args, text=False, check=True):
+    return subprocess.run(
+        ["git", "-C", str(wt), "--no-optional-locks", *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=text,
+        check=check,
+    )
+
+
+def has_nested_git(path: Path) -> bool:
+    cur = path
+    while cur != wt and cur != cur.parent:
+        if not cur.is_symlink() and cur.is_dir() and os.path.lexists(cur / ".git"):
+            return True
+        cur = cur.parent
+    return False
+
+
+try:
+    common_raw = git("rev-parse", "--git-common-dir", text=True).stdout.strip()
+    common = (wt / common_raw).resolve()
+    repo_name = common.parent.name
+    head_sha = git("rev-parse", "HEAD", text=True).stdout.strip()
+    br_res = git("symbolic-ref", "--short", "-q", "HEAD", text=True, check=False)
+    branch = br_res.stdout.strip() if br_res.returncode == 0 else "(detached)"
+    status_txt = git("status", "--porcelain", text=True).stdout
+
+    # Fail closed before writing any archive if an untracked nested git repository exists.
+    # git ls-files --others --exclude-standard expands normal directories to files and emits a trailing "/"
+    # only for untracked nested git repositories (embedded clones/worktrees containing .git).
+    ls_raw = git("-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z").stdout
+    untracked = []
+    for raw in ls_raw.split(b"\0"):
+        if not raw:
+            continue
+        rel = os.fsdecode(raw)
+        if rel.endswith("/"):
+            sys.exit(1)
+        p = wt / rel
+        if has_nested_git(p):
+            sys.exit(1)
+        untracked.append(rel)
+
+    if os.path.lexists(root_dir) and not root_dir.is_dir():
+        sys.exit(1)
+    root_dir.mkdir(parents=True, exist_ok=True)
+
+    staging = Path(tempfile.mkdtemp(prefix=".rescue-tmp-", dir=str(root_dir)))
+    try:
+        meta = (
+            f"worktree: {wt}\n"
+            f"branch: {branch}\n"
+            f"head: {head_sha}\n"
+            f"rescued_at: {datetime.datetime.now().isoformat()}\n"
+        )
+        (staging / "metadata.txt").write_text(meta, encoding="utf-8")
+        (staging / "status.txt").write_text(status_txt, encoding="utf-8")
+        (staging / "head.txt").write_text(head_sha + "\n", encoding="utf-8")
+
+        tracked_diff = git("diff", "--binary", "HEAD").stdout
+        if tracked_diff:
+            (staging / "tracked.patch").write_bytes(tracked_diff)
+        staged_diff = git("diff", "--binary", "--cached", "HEAD").stdout
+        if staged_diff:
+            (staging / "staged.patch").write_bytes(staged_diff)
+
+        unpushed_count_raw = git("rev-list", "--count", "HEAD", "--not", "--remotes", text=True).stdout.strip()
+        unpushed_count = int(unpushed_count_raw) if unpushed_count_raw.isdigit() else 0
+        if unpushed_count > 0:
+            patches_dir = staging / "patches"
+            patches_dir.mkdir(parents=True, exist_ok=True)
+            git("format-patch", "-q", "-o", str(patches_dir), "HEAD", "--not", "--remotes")
+            got = sum(1 for _ in patches_dir.glob("*.patch"))
+            if got != unpushed_count:
+                raise RuntimeError("format-patch count mismatch")
+
+        for rel in untracked:
+            src = wt / rel
+            dst = staging / "untracked" / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if os.path.islink(src):
+                os.symlink(os.readlink(src), dst)
+            else:
+                shutil.copy2(src, dst)
+            if not os.path.lexists(dst):
+                raise RuntimeError(f"missing rescued file {rel}")
+
+        base = root_dir / f"{repo_name}_{wt.name}"
+        dest = base
+        if os.path.lexists(dest):
+            stamp = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+            pid = os.getpid()
+            for seq in range(1, 1000):
+                cand = root_dir / f"{repo_name}_{wt.name}-{stamp}-{pid}-{seq}"
+                if not os.path.lexists(cand):
+                    dest = cand
+                    break
+            else:
+                raise RuntimeError("could not allocate rescue dest")
+        os.rename(staging, dest)
+        print(dest)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        sys.exit(1)
+except Exception:
+    sys.exit(1)
+PY
+  ) || return 1
+  [ -n "$out" ] && [ -d "$out" ] || return 1
+  sweep_rescue_dest=$out
 }
 # Writes the local-only commits of <path> as patches, plus its status and HEAD, into <archive root>/<repo>_<folder>, then
 # checks that every commit made it. Sets sweep_archive_dest. Returns 1 on any failure, so the caller keeps the worktree.
@@ -287,18 +446,23 @@ guarded_merged_branch_rm() { # <git common dir> <branch>
 # points to), then remove the worktree, and its branch when it is merged. A failed check or log write keeps it.
 guarded_finished_worktree_rm() { # <orca id> <path>
   local id=$1 wt=$2 branch head link common
-  if [ -n "$(git -C "$wt" --no-optional-locks status --porcelain 2>/dev/null || echo unreadable)" ]; then
+  if [ "${sweep_rescue:-0}" -ne 1 ] && [ -n "$(git -C "$wt" --no-optional-locks status --porcelain 2>/dev/null || echo unreadable)" ]; then
     printf 'Kept finished worktree %s (changed before removal)\n' "$wt"; return 1
   fi
   if in_use "$wt"; then printf 'Kept finished worktree %s (%s)\n' "$wt" "$busy"; return 1; fi
-  if [ "${sweep_archive:-0}" -eq 1 ]; then
+  head=$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null) || head=''
+  if [ "$head" != "$sweep_head" ]; then printf 'Kept finished worktree %s (changed before removal)\n' "$wt"; return 1; fi
+  if [ "${sweep_rescue:-0}" -eq 1 ]; then
+    if ! sweep_rescue_worktree "$wt" "${WRAP_UP_WT_ARCHIVE_ROOT:-$HOME/.claude/state/wt-archive}"; then
+      printf 'Kept finished worktree %s (rescue failed)\n' "$wt"; return 1
+    fi
+    printf 'Rescued stale worktree %s to %s\n' "$wt" "$sweep_rescue_dest"
+  elif [ "${sweep_archive:-0}" -eq 1 ]; then
     if ! sweep_archive_commits "$wt" "${WRAP_UP_WT_ARCHIVE_ROOT:-$HOME/.claude/state/wt-archive}"; then
       printf 'Kept finished worktree %s (archive failed)\n' "$wt"; return 1
     fi
     printf 'Archived local commits of %s to %s\n' "$wt" "$sweep_archive_dest"
   fi
-  head=$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null) || head=''
-  if [ "$head" != "$sweep_head" ]; then printf 'Kept finished worktree %s (changed before removal)\n' "$wt"; return 1; fi
   common=$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=''
   branch=$(git -C "$wt" symbolic-ref --short -q HEAD 2>/dev/null) || branch=''
   if sweep_protected_branch "$branch"; then printf 'Kept finished worktree %s (protected branch)\n' "$wt"; return 1; fi
@@ -412,6 +576,9 @@ sweep_handle_worktree() { # <orca id or empty> <path>
   fi
   if [ -n "$reason" ]; then
     printf 'Kept finished worktree %s (%s)\n' "$path" "$reason"; printf '%s\n' "$reason" >> "$counts"; return 0
+  fi
+  if [ "${sweep_rescue:-0}" -eq 1 ]; then
+    printf 'Stale ended worktree (>%sd): %s (%s)\n' "$sweep_stale_days" "$path" "$sweep_stale_reason"
   fi
   if [ "$apply" -eq 0 ]; then
     if [ -s "$tmp/sweep-close" ]; then printf 'Remove finished worktree %s (%s; closes %s idle terminals first)\n' "$path" "${sweep_note:-PR $sweep_pr}" "$(wc -l < "$tmp/sweep-close" | tr -d ' ')"
@@ -549,5 +716,12 @@ sweep_finished_worktrees() {
     sweep_handle_worktree "$id" "$path"
   done < <(jq -r '.result.worktrees[]? | select((.isMainWorktree == true or .git.isMainWorktree == true) | not) | [.id // "", (.path // .workspacePath // "")] | @tsv' "$wt_json")
   sweep_workspace_leftovers_and_trash
+  if [ "$apply" -eq 1 ] && [ -s "$tmp/sweep-mains" ]; then
+    local mp
+    while IFS= read -r mp; do
+      [ -n "$mp" ] && [ -d "$mp" ] && [ -e "$mp/.git" ] || continue
+      git -C "$mp" worktree prune 2>/dev/null || true
+    done < "$tmp/sweep-mains"
+  fi
   printf 'finished worktrees: %s\n' "$(sort "$counts" | uniq -c | awk '{ c = $1; $1 = ""; printf "%s%s=%s", (NR > 1 ? ", " : ""), substr($0, 2), c }')"
 }

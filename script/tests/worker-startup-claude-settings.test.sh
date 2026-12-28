@@ -232,9 +232,11 @@ CC_SCREEN=" ❯ 1. Yes, proceed
   || bad "2818: a dialog answered by the second read is left alone ($cc_ec) $(cat "$tmp/cc.err")"
 
 # A stall restart (--task --retry-of) on claude pins the settings and fails fast on a prompt too.
+cc_retry_wt="$tmp/clean-retry-wt"
+git -C "$clean" worktree add -q -b retry-2818 "$cc_retry_wt" main
 printf '%s\n' "$cc_settings" >"$cc_dir/settings.json"
 CC_SCREEN=$cc_modal cc_run "$run_path" --run run_cc_retry --task task_123 --retry-of disp_old \
-  --worktree "path:$clean" --agent claude --from term_coord
+  --worktree "path:$cc_retry_wt" --agent claude --from term_coord
 [ "$cc_ec" = 11 ] && tail -1 "$tmp/cc.err" | grep -q '^claude-prompt: ' && ok \
   || bad "2818: a stall restart on a prompt exits 11 ($cc_ec) $(cat "$tmp/cc.err")"
 jq -e "$cc_pinned and $cc_others" "$cc_dir/settings.json" >/dev/null && ok || bad "2818: a stall restart pins the settings"

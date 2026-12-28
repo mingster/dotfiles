@@ -928,7 +928,7 @@ def extract_redirect_targets(segment):
             i += 1
         elif c == ">":
             i += 1
-            if i < len(segment) and segment[i] == ">":
+            if i < len(segment) and segment[i] in ">|":
                 i += 1
             while i < len(segment) and segment[i] in " \t":
                 i += 1
@@ -1572,6 +1572,207 @@ def check_builder_owner_path(tool, full):
     if rel in ship_protected({rel}):
         deny(f"{tool} on `{rel}` is refused: that path needs the owner, and this brief's `Allowed files:` does not name it. "
              "Take it out of the change, or ask the coordinator to widen the brief.")
+
+
+MAIN_CHECKOUT_MUTATING_GIT = {"commit", "checkout", "switch", "merge", "rebase", "reset", "apply", "am"}
+
+
+def stamped_worker_session():
+    """Return the worker role when this session has a worker stamp (transcript brief or env), else ''."""
+    brief = first_brief(HOOK_INPUT.get("transcript_path") if isinstance(HOOK_INPUT, dict) else "")
+    role = stamped_worker_role(brief)
+    if not role and brief:
+        match = WORKER_STAMP_LINE.search(brief)
+        if match:
+            role = match.group(1)
+    if not role:
+        role = agreed_session_role(brief)
+    if role and role != "coordinator":
+        return role
+    env_role = (os.environ.get("WORKER_ROLE") or "").strip().lower()
+    if env_role and env_role != "coordinator":
+        return env_role
+    if (os.environ.get("ORCA_DISPATCH_ID") or "").strip():
+        return "worker"
+    return ""
+
+
+def configured_fleet_repos():
+    """Realpaths of configured fleet repo main checkouts from fleet config plus ~/dotfiles."""
+    repos = set()
+    explicit = os.environ.get("FLEET_PULL_CONFIG")
+    if explicit:
+        candidates = [os.path.expanduser(explicit)]
+    else:
+        state = os.path.expanduser(os.environ.get("AGENT_STATE_DIR") or "~/agent-state")
+        candidates = [
+            os.path.join(state, "fleet-pull.json"),
+            os.path.join(state, "fleet-config.json"),
+            os.path.expanduser("~/.claude/state/fleet-pull.config.json"),
+            os.path.expanduser("~/agent-state/fleet-pull.json"),
+            os.path.expanduser("~/agent-state/fleet-config.json"),
+            os.path.expanduser("~/dotfiles/script/fleet-pull.config.json"),
+        ]
+    for cfg in candidates:
+        if not cfg or not os.path.isfile(cfg):
+            continue
+        try:
+            with open(cfg, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("repos"), list):
+            for entry in data["repos"]:
+                if isinstance(entry, str) and entry.strip():
+                    expanded = os.path.expanduser(entry.strip())
+                    repos.add(os.path.realpath(expanded))
+    dotfiles_dir = os.path.expanduser("~/dotfiles")
+    if os.path.isdir(os.path.join(dotfiles_dir, ".git")):
+        repos.add(os.path.realpath(dotfiles_dir))
+    return repos
+
+
+def git_root_for_dir(path):
+    """Return (repo_root, is_worktree) for a file or directory path."""
+    cur = os.path.abspath(path)
+    if not os.path.isdir(cur):
+        cur = os.path.dirname(cur)
+    while True:
+        git_marker = os.path.join(cur, ".git")
+        if os.path.isfile(git_marker):
+            return None, True
+        if os.path.isdir(git_marker):
+            return cur, False
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None, False
+        cur = parent
+
+
+def _under_temp_dir(real_path):
+    temp_roots = {
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+        "/var/folders",
+        "/private/var/folders",
+        os.path.realpath(tempfile.gettempdir()),
+    }
+    for root in temp_roots:
+        if real_path == root or real_path.startswith(root + os.sep):
+            return True
+    return False
+
+
+def is_fleet_main_checkout(path):
+    """Return the main checkout realpath when `path` lies inside a fleet repo main clone, else None."""
+    if not path:
+        return None
+    root, is_wt = git_root_for_dir(path)
+    if is_wt or not root:
+        return None
+    real_root = os.path.realpath(root)
+    if is_linked_worktree(real_root):
+        return None
+    if real_root in configured_fleet_repos():
+        return real_root
+    if not os.environ.get("FLEET_PULL_CONFIG") and not _under_temp_dir(real_root):
+        if git_out("config", "--get", "remote.origin.url", cwd=real_root):
+            return real_root
+    return None
+
+
+def is_gitignored_in_repo(repo_root, path):
+    """True when `path` is inside `repo_root` (outside .git) and matched by gitignore rules."""
+    try:
+        real_root = os.path.realpath(repo_root)
+        real_path = os.path.realpath(path)
+        rel = os.path.relpath(real_path, real_root).replace("\\", "/")
+    except (OSError, ValueError):
+        return False
+    if rel in ("", ".") or rel.startswith("../") or rel == ".git" or rel.startswith(".git/"):
+        return False
+    try:
+        res = subprocess.run(
+            ["git", "-C", real_root, "check-ignore", "-q", "--", rel],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def check_worker_main_checkout_edit(tool, full):
+    """Block Write/Edit tools by stamped workers in a fleet main checkout, allowing gitignored paths (#3156)."""
+    role = stamped_worker_session()
+    if not role:
+        return
+    root = is_fleet_main_checkout(full)
+    if not root or is_gitignored_in_repo(root, full):
+        return
+    deny(
+        f"{tool} on `{full}` is blocked for worker `{role}`: `{root}` is a fleet main checkout. "
+        "Work in a linked worktree instead; only gitignored paths (such as `fileServer/sales/`) may be written in a main checkout."
+    )
+
+
+def _git_dir_to_repo_target(git_dir_val, eff_cwd):
+    resolved = os.path.normpath(os.path.join(eff_cwd, os.path.expanduser(git_dir_val)))
+    if os.path.basename(resolved) == ".git" and os.path.isdir(resolved):
+        return os.path.dirname(resolved)
+    return resolved
+
+
+def check_worker_main_checkout_bash(segment, tokens, base, args, cwd=None):
+    """Block shell write redirects and mutating git commands by stamped workers in fleet main checkouts (#3156)."""
+    role = stamped_worker_session()
+    if not role:
+        return
+    eff_cwd = cwd or GATE_CWD or os.getcwd()
+    for redir in extract_redirect_targets(segment):
+        full = os.path.normpath(os.path.join(eff_cwd, os.path.expanduser(redir)))
+        root = is_fleet_main_checkout(full)
+        if root and not is_gitignored_in_repo(root, full):
+            deny(
+                f"Writing to `{redir}` is blocked for worker `{role}`: `{root}` is a fleet main checkout. "
+                "Work in a linked worktree instead; only gitignored paths may be written in a main checkout."
+            )
+    if base != "git":
+        return
+    sub, _rest, cdir = git_subcommand(args)
+    if sub not in MAIN_CHECKOUT_MUTATING_GIT:
+        return
+    targets = []
+    if cdir:
+        targets.append(os.path.normpath(os.path.join(eff_cwd, os.path.expanduser(cdir))))
+    for wt_val in git_option_values(args, "--work-tree"):
+        targets.append(os.path.normpath(os.path.join(eff_cwd, os.path.expanduser(wt_val))))
+    for gd_val in git_option_values(args, "--git-dir"):
+        targets.append(_git_dir_to_repo_target(gd_val, eff_cwd))
+    for tok in tokens:
+        if tok.startswith("GIT_WORK_TREE="):
+            targets.append(os.path.normpath(os.path.join(eff_cwd, os.path.expanduser(tok.split("=", 1)[1]))))
+        elif tok.startswith("GIT_DIR="):
+            targets.append(_git_dir_to_repo_target(tok.split("=", 1)[1], eff_cwd))
+    if not targets:
+        env_wt = os.environ.get("GIT_WORK_TREE")
+        env_gd = os.environ.get("GIT_DIR")
+        if env_wt:
+            targets.append(os.path.normpath(os.path.join(eff_cwd, os.path.expanduser(env_wt))))
+        if env_gd:
+            targets.append(_git_dir_to_repo_target(env_gd, eff_cwd))
+    if not targets:
+        targets.append(eff_cwd)
+    for target in targets:
+        root = is_fleet_main_checkout(target)
+        if root:
+            deny(
+                f"`git {sub}` is blocked for worker `{role}` inside fleet main checkout `{root}`. "
+                "Run mutating git commands in a linked worktree instead."
+            )
 
 
 GIT_ENV_ASSIGN = re.compile(r"^GIT_[A-Za-z0-9_]*=")
@@ -3285,6 +3486,7 @@ def check_segment(segment, depth=0, cwd=None):
 
     check_worktree_env(segment, base, args, transfer_cwd)
     check_template_managed_bash(segment, base, args, transfer_cwd)
+    check_worker_main_checkout_bash(segment, tokens, base, args, transfer_cwd)
     check_pattern_kill(segment, base, args)
     try:
         check_team_gates(base, args)
@@ -3460,6 +3662,7 @@ def check_edit(tool, path):
             deny_template_managed(rel)
 
     check_builder_owner_path(tool, full)
+    check_worker_main_checkout_edit(tool, full)
 
 
 BACKGROUND_WAIT = re.compile(r"orchestration\s+check\b[^;|]*--wait[^;|]*?(?<!&)&\s*(?:$|;|\n)")

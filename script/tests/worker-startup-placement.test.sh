@@ -379,6 +379,8 @@ grep -q 'worker-placement: skipped (no fleet config)' "$tmp/run-nocfg.err" && ok
 grep -q 'orchestration worker-start' "$tmp/orca-nocfg.log" && ok || bad "local worker-start without fleet config"
 
 # Follow-up 1: --worktree-path stays local, placement is not applied
+clean_wt="$tmp/clean-wtpath"
+git -C "$clean" worktree add -q -b wtpath-test "$clean_wt" main
 cat >"$tmp/orca-wtpath" <<EOS
 #!/usr/bin/env bash
 case " \$* " in
@@ -395,7 +397,7 @@ env -u BASH_ENV \
   FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
   FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" FLEET_LOAD_SCRIPT="$tmp/load-remote-map.sh" \
   bash --noprofile --norc "$script" --run run_wtpath --spec "$spec_file" --title "#1|fullstack-dev" --agent claude --model claude-sonnet-5-5-medium \
-  --from term_coord --worktree-path "$clean" --repo "id:local-app-id" 2>"$tmp/wtpath.err"
+  --from term_coord --worktree-path "$clean_wt" --repo "id:local-app-id" 2>"$tmp/wtpath.err"
 ec_wtpath=$?
 set -e
 [ "$ec_wtpath" = 0 ] && ok || bad "--worktree-path run exits 0 ($ec_wtpath) $(cat "$tmp/wtpath.err")"
@@ -410,7 +412,7 @@ env -u BASH_ENV \
   FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
   FLEET_WATCH_CONFIG="$tmp/fleet-placement.json" FLEET_LOAD_SCRIPT="$tmp/load-all-over.sh" \
   bash --noprofile --norc "$script" --run run_wtpath2 --spec "$spec_file" --title "#1|fullstack-dev" --agent claude --model claude-sonnet-5-5-medium \
-  --from term_coord --worktree-path "$clean" 2>"$tmp/wtpath-norepo.err"
+  --from term_coord --worktree-path "$clean_wt" 2>"$tmp/wtpath-norepo.err"
 ec_wtpath2=$?
 set -e
 [ "$ec_wtpath2" = 0 ] && ok || bad "--worktree-path without --repo exits 0 ($ec_wtpath2) $(cat "$tmp/wtpath-norepo.err")"
@@ -476,7 +478,7 @@ env -u BASH_ENV \
   PATH="$helper_dir:$run_path" ORCA_CLI_COMMAND="$orca_stub" \
   FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$PYTHON" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
   bash --noprofile --norc "$helper_dir/worker-startup.sh" --run run_gate --spec "$spec_file" --title "#1|release-manager" --agent cursor --model composer-2.5 \
-  --from term_coord --worktree-path "$clean" 2>"$tmp/cursor-gate.err"
+  --from term_coord --worktree-path "$clean_wt" 2>"$tmp/cursor-gate.err"
 set -e
 grep -q 'stub-gate-ran' "$PYTHON3_RUN_ORDER_LOG" && ok || bad "cursor run must pass the usage gate before exec"
 cat >"$tmp/deny-python3" <<EOS
@@ -491,7 +493,7 @@ env -u BASH_ENV \
   PATH="$helper_dir:$run_path" ORCA_CLI_COMMAND="$orca_stub" \
   FLEET_PULL_CONFIG="$tmp/fleet.json" PYTHON="$tmp/deny-python3" USAGE_GATE_CLI="$USAGE_GATE_CLI" \
   bash --noprofile --norc "$helper_dir/worker-startup.sh" --run run_gate2 --spec "$spec_file" --title "#1|release-manager" --agent cursor --model composer-2.5 \
-  --from term_coord --worktree-path "$clean" 2>"$tmp/cursor-deny.err"
+  --from term_coord --worktree-path "$clean_wt" 2>"$tmp/cursor-deny.err"
 ec_cdeny=$?
 set -e
 [ "$ec_cdeny" = 3 ] && ok || bad "cursor run refused by the usage gate exits 3 ($ec_cdeny)"

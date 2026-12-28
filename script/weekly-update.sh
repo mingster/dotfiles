@@ -418,14 +418,14 @@ run_slice() {
     has_tree=1
   fi
   if [ "$has_tree" = 0 ]; then
-    if ! git -C "$DOTFILES" commit --allow-empty -qm "weekly-update: $title"; then
+    if ! ALLOW_MAIN_COMMIT=1 git -C "$DOTFILES" commit --allow-empty -qm "weekly-update: $title"; then
       SUMMARY+=("PR $id: failed (commit)")
       rm -f "$body"
       return 0
     fi
   else
     stage_slice_changes "$id"
-    if ! git -C "$DOTFILES" commit -qm "weekly-update: $title"; then
+    if ! ALLOW_MAIN_COMMIT=1 git -C "$DOTFILES" commit -qm "weekly-update: $title"; then
       SUMMARY+=("PR $id: failed (commit)")
       rm -f "$body"
       return 0

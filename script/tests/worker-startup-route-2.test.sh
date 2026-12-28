@@ -7,7 +7,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 setup_shard_fixtures
 setup_fail_start
 setup_hand_start_fixtures
-make_repo "$wt_proof" "$tmp/wt-proof.git"
+make_repo "$tmp/wt-proof-main" "$tmp/wt-proof.git"
+rm -rf "$wt_proof"
+git -C "$tmp/wt-proof-main" worktree add -q -b feat/wt-proof "$wt_proof" main
 set -e
 
 fail_start "$tmp/orca-fail.log" --name n1 --repo "path:$clean"

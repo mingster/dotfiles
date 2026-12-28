@@ -17,6 +17,8 @@ bad() { fail=$((fail + 1)); echo "FAIL $1"; [ $# -gt 1 ] && echo "$2"; }
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+# shellcheck source=lib/asdf-pin.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/asdf-pin.sh"
 # shellcheck source=lib/git-identity.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/git-identity.sh"
 use_test_git_identity "$tmp"
@@ -467,6 +469,39 @@ echo "$proj_out" | grep -q 'DRIFT' \
 grep -Eq 'agent-team\.sh" +(sync|project|all)' "$script" \
   && bad 'weekly-update.sh must call only agent-team.sh check' \
   || ok 'weekly-update.sh calls only agent-team.sh check'
+
+# --- #3156: weekly-update.sh commits succeed under the installed main-checkout pre-commit guard while ordinary commits fail ---
+setup_fixture
+guard_home="$tmp/guard-home"
+mkdir -p "$guard_home"
+cat >"$tmp/guard-fleet.json" <<EOF
+{"hosts":[],"repos":["$work"]}
+EOF
+HOME="$guard_home" DOTFILES="$root" FLEET_PULL_CONFIG="$tmp/guard-fleet.json" \
+  bash "$root/script/agent-team.sh" machine >/dev/null 2>&1
+[ -x "$work/.git/hooks/pre-commit" ] \
+  && grep -q '# agent-team-main-checkout-pre-commit-guard' "$work/.git/hooks/pre-commit" \
+  && ok '3156: pre-commit guard installed in weekly-update test repo' \
+  || bad '3156: pre-commit guard missing in weekly-update test repo'
+printf 'blocked\n' >>"$work/README.md"
+git -C "$work" add README.md
+if env -u ALLOW_MAIN_COMMIT -u ORCA_DISPATCH_ID -u WORKER_ROLE git -C "$work" commit -qm blocked >/dev/null 2>&1; then
+  bad '3156: ordinary main-checkout commit must fail without ALLOW_MAIN_COMMIT=1'
+else
+  ok '3156: ordinary main-checkout commit fails without ALLOW_MAIN_COMMIT=1'
+fi
+git -C "$work" reset -q --hard HEAD
+: >"$GH_LOG"
+guard_ec=0
+guard_out=$(run_weekly WEEKLY_UPDATE_TESTS_mattpocock='true' WEEKLY_UPDATE_TESTS_pstack='true' \
+  WEEKLY_UPDATE_TESTS_toolchain='true' WEEKLY_UPDATE_NO_PUSH=1 2>&1) || guard_ec=$?
+creates=$(grep -c 'pr create' "$GH_LOG" 2>/dev/null || echo 0)
+[ "$guard_ec" = 0 ] && [ "$creates" = 3 ] \
+  && ! grep -q 'failed (commit)' <<<"$guard_out" \
+  && ok '3156: weekly-update.sh opens all 3 mingster/weekly-* PRs with main pre-commit guard installed' \
+  || bad "3156: weekly-update.sh failed under main pre-commit guard (ec=$guard_ec, creates=$creates)" "$guard_out"
+on_main_clean && ok '3156: weekly-update.sh leaves main checkout clean after guarded run' \
+  || bad '3156: main checkout not clean after guarded weekly-update run'
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

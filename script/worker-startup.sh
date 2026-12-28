@@ -1777,6 +1777,62 @@ muggle_claude_fallback() {
   resolve_muggle_preset
 }
 
+# Refuse a non-muggle start whose worktree path is a main checkout (or subdirectory of one, or a configured remote main checkout, #3156).
+refuse_main_checkout_worktree() { # <worktree_path> [environment]
+  local raw=${1:-} env_name=${2:-} p git_dir common_dir cfg p_cfg candidate cand_key p_key is_wt=0
+  [ -n "$raw" ] || return 0
+  p=$(expand_tilde "$raw")
+  p=${p%/}
+  if [ -z "$env_name" ] && [ -d "$p" ]; then
+    if [ -f "$p/.git" ]; then
+      is_wt=1
+    elif [ -d "$p/.git" ]; then
+      echo "worker-startup: refused: worktree path $raw is a main checkout; pass a linked worktree or use --name/--repo" >&2
+      exit 2
+    else
+      git_dir=$(git -C "$p" rev-parse --path-format=absolute --git-dir 2>/dev/null || true)
+      common_dir=$(git -C "$p" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+      if [ -n "$git_dir" ] && [ -n "$common_dir" ]; then
+        git_dir=$(canonical_dir_key "$git_dir")
+        common_dir=$(canonical_dir_key "$common_dir")
+        if [ "$git_dir" = "$common_dir" ]; then
+          echo "worker-startup: refused: worktree path $raw is inside a main checkout; pass a linked worktree or use --name/--repo" >&2
+          exit 2
+        fi
+        is_wt=1
+      fi
+    fi
+  fi
+  [ "$is_wt" -eq 0 ] || return 0
+  p_key=$(canonical_dir_key "$p")
+  local -a main_candidates=()
+  main_candidates+=("$(resolve_dotfiles_dir)")
+  cfg=$(resolve_fleet_pull_config)
+  if [ -f "$cfg" ]; then
+    while IFS= read -r candidate; do
+      [ -n "$candidate" ] && main_candidates+=("$candidate")
+    done < <(jq -r '(.repos // [])[]' "$cfg" 2>/dev/null || true)
+  fi
+  p_cfg=$(resolve_placement_config)
+  if [ -f "$p_cfg" ]; then
+    while IFS= read -r candidate; do
+      [ -n "$candidate" ] && main_candidates+=("$candidate")
+    done < <(jq -r '
+      (.worker_placement.repo_roots // {} | .. | strings),
+      (.worker_placement.repos // {} | .. | strings | sub("^path:"; ""))
+    ' "$p_cfg" 2>/dev/null | grep -E '^(~|/)' || true)
+  fi
+  for candidate in "${main_candidates[@]+"${main_candidates[@]}"}"; do
+    [ -n "$candidate" ] || continue
+    cand_key=$(canonical_dir_key "$candidate")
+    [ -n "$cand_key" ] && [ "$cand_key" != "/" ] || continue
+    if [ "$p_key" = "$cand_key" ] || [[ "$p_key" == "$cand_key/"* ]]; then
+      echo "worker-startup: refused: worktree path $raw matches configured main checkout $candidate; pass a linked worktree or use --name/--repo" >&2
+      exit 2
+    fi
+  done
+}
+
 # The scratch folder a muggle starts in: existing and outside every git repo, on this host or on the --on host (#2953).
 # A remote check sets muggle_home and muggle_scratch to that host's own paths.
 muggle_home='' muggle_scratch=''
@@ -2951,6 +3007,9 @@ run_mode() {
     case "$worktree_sel" in
       path:*) retry_wt=${worktree_sel#path:} ;;
     esac
+    if [ -n "$retry_wt" ] && [ "$(role_from_title "$title" || true)" != muggle ]; then
+      refuse_main_checkout_worktree "$retry_wt" "$environment"
+    fi
     retry_target=$(resolve_target_repo_dir "" "$retry_wt" "$(role_from_title "$title" || true)") || return $?
     [ -z "$retry_target" ] || retry_req+=("$retry_target")
     host_check "${retry_req[@]}" >&2
@@ -3033,6 +3092,9 @@ run_mode() {
     [ -n "$agent" ] && [ -n "$model" ] || usage_run
   elif { [ -n "$agent" ] && [ -z "$model" ]; } || { [ -z "$agent" ] && [ -n "$model" ]; }; then
     usage_run
+  fi
+  if [ "$start_role" != muggle ] && [ -n "$wt" ]; then
+    refuse_main_checkout_worktree "$wt" "$environment"
   fi
   local lint_out lint_dir dispatch_log orig_spec=$spec
   acquire_startup_lock "$title" "$repo" "${wt:-$name}"
