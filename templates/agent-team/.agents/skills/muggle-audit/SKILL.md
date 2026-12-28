@@ -33,7 +33,7 @@ Then `qa-sdet` stages the Audit: the build installed on a real iOS Simulator and
 
 Start two `muggle` workers at once with `~/dotfiles/script/worker-startup.sh --run <run> --spec <brief file> --title '#<issue>|muggle' --agent <agent> --model <id> --worktree-path <scratch folder>`, each in its own fixed scratch folder outside any repo (`~/muggle/walk-1` and `walk-2` on that host). Reuse those two for every audit, with one subdirectory per audit named in the brief and earlier ones moved out first. Never run `orca repo add` for a new folder per audit.
 
-- **Two model families.** One runs on Claude Opus high and the other on another family (Antigravity `gemini-4-neon-high`), never a light model: queue when one is not free. The read hook holds only the Claude muggle (#1940), so the other one's blindness rests on its brief and its empty folder: give it nothing else.
+- **Two model families.** Muggle #1 runs on Antigravity `gemini-4-neon-high` and Muggle #2 on Claude Sonnet medium (`--agent claude --model sonnet`), never a light model or Grok: queue when one is not free. Claude Opus is an optional escalation only, named by the owner or the coordinator or for a final typography and copy sign-off (owner 2026-12-28, #3147). The read hook holds only the Claude muggle (#1940), so Muggle #1's blindness rests on its brief and its empty folder: give it nothing else.
 - **Blind brief.** Each gets the persona card, the jobs, the device, the sha and the test values. No code, PR, issue, diff, spec or expected answer, and neither sees the other's report. `sales-marketing` and `ux-uat` do not audit.
 - **Real screens only.** Each walks the Simulator or Emulator itself. No code reading, no screenshots taken by someone else.
 

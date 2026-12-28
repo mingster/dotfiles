@@ -1,0 +1,1 @@
+agent-team: the blind `muggle` runs on Antigravity `gemini-4-neon-high` first, then Claude Sonnet medium, then queues, instead of falling back to Claude Opus high. An Audit runs one muggle on each. Claude Opus is an explicit escalation only. `usage-gate.py`, the presets, the role file, the Walk and Audit skills and the routing docs agree (#3147).
