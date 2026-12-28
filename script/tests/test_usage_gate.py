@@ -3634,28 +3634,28 @@ class UxUatOpusHigh2794(unittest.TestCase):
                 for provider, model, effort in self.chain("ux-uat", *extra):
                     self.assertIn((provider, model, effort), (self.OPUS_HIGH, self.NEON_HIGH))
 
-    SONNET_MEDIUM = ("claude", "sonnet", "medium")
+    OPUS_MEDIUM = ("claude", "opus", "medium")
 
-    def test_muggle_walks_neon_high_then_sonnet_medium_then_queues(self):
-        """#3147 (owner 2026-12-28): the blind walker takes Antigravity gemini-4-neon-high, then Claude Sonnet medium.
-        It never takes Opus, Light, Cursor or Grok."""
+    def test_muggle_walks_neon_high_then_opus_medium_then_queues(self):
+        """#3147 (owner 2026-12-28): the blind walker takes Antigravity gemini-4-neon-high, then Claude Opus medium.
+        It never takes Opus high, Sonnet, Light, Cursor or Grok."""
         self.assertIn("muggle", ug.STRONG_NO_GROK)
         self.assertIn("muggle", ug.SALES_ROLES)
-        self.assertEqual(self.chain("muggle"), [self.NEON_HIGH, self.SONNET_MEDIUM])
+        self.assertEqual(self.chain("muggle"), [self.NEON_HIGH, self.OPUS_MEDIUM])
         self.assertEqual(self.chosen("muggle"), self.NEON_HIGH[:2])
-        self.assertEqual(self.chosen("muggle", agy="blocked"), ("claude", "sonnet"))
+        self.assertEqual(self.chosen("muggle", agy="blocked"), ("claude", "opus"))
         result = self.pick("muggle", claude="blocked", agy="blocked")
         self.assertEqual((result["selected"], result["queue"]), (None, True))
         for extra in (("--bounded",), ("--tier", "medium"), ("--sensitive",), ("--no-ui",), ("--skip-model", "opus")):
             with self.subTest(extra=extra):
-                self.assertEqual(self.chain("muggle", *extra), [self.NEON_HIGH, self.SONNET_MEDIUM])
+                self.assertEqual(self.chain("muggle", *extra), [self.NEON_HIGH, self.OPUS_MEDIUM])
 
-    def test_a_project_preset_cannot_put_muggle_on_opus(self):
-        opus = {"provider": "claude", "model": "opus", "effort": "high"}
-        sonnet = {"provider": "claude", "model": "sonnet", "effort": "medium"}
-        self.assertEqual(self.main(role="muggle", project={"chain": [opus]}), (4, ""))
-        self.assertEqual(self.main(role="muggle", project={"chain": [opus, sonnet]}),
-                         (0, "--agent claude --model sonnet --effort medium"))
+    def test_a_project_preset_cannot_put_muggle_on_opus_high(self):
+        high = {"provider": "claude", "model": "opus", "effort": "high"}
+        medium = {"provider": "claude", "model": "opus", "effort": "medium"}
+        self.assertEqual(self.main(role="muggle", project={"chain": [high]}), (4, ""))
+        self.assertEqual(self.main(role="muggle", project={"chain": [high, medium]}),
+                         (0, "--agent claude --model opus --effort medium"))
 
     def test_the_shipped_presets_name_both_roles_with_their_models(self):
         """#3049: read from the file itself, because load_presets() fills in a default when a role is missing."""
@@ -3680,19 +3680,18 @@ class UxUatOpusHigh2794(unittest.TestCase):
             for role in ("ux-uat", "muggle"):
                 with self.subTest(role=role):
                     self.assertEqual(self.main(role=role), (0, "--agent antigravity --model gemini-4-neon-high"))
-            self.assertEqual(self.chain("muggle"), [self.NEON_HIGH, self.SONNET_MEDIUM])
+            self.assertEqual(self.chain("muggle"), [self.NEON_HIGH, self.OPUS_MEDIUM])
 
     def test_a_preset_with_no_allowed_model_is_refused_for_both_roles(self):
         sonnet = {"provider": "claude", "model": "sonnet", "effort": "medium"}
         grok = {"provider": "grok", "model": "grok-4.7"}
         neon = {"provider": "antigravity", "model": "gemini-4-neon-high"}
-        opus = {"provider": "claude", "model": "opus", "effort": "high"}
-        for role, refused in (("ux-uat", sonnet), ("muggle", opus)):
-            for chain in ([refused], [grok], [refused, grok], []):
+        for role in ("ux-uat", "muggle"):
+            for chain in ([sonnet], [grok], [sonnet, grok], []):
                 with self.subTest(role=role, chain=chain):
                     self.assertEqual(self.main(role=role, project={"chain": chain}), (4, ""))
-            with self.subTest(role=role, chain="refused model and grok before Neon high"):
-                self.assertEqual(self.main(role=role, project={"chain": [refused, grok, neon]}),
+            with self.subTest(role=role, chain="sonnet and grok before Neon high"):
+                self.assertEqual(self.main(role=role, project={"chain": [sonnet, grok, neon]}),
                                  (0, "--agent antigravity --model gemini-4-neon-high"))
 
     def test_rejects_and_drops_downgraded_presets(self):

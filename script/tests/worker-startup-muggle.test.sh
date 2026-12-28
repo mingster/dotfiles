@@ -103,7 +103,7 @@ start() { # [worker-startup args...]: a muggle start; leaves $tmp/orca.log, $tmp
   rm -f "$tmp/sent.md"
   ORCA_CLI_COMMAND="$tmp/orca" ORCA_LOG="$tmp/orca.log" SENT_BRIEF="$tmp/sent.md" USAGE_GATE_CLI="$tmp/gate.py" \
     bash "$here/worker-startup.sh" --run run_x --spec "$tmp/brief.md" --title '#1|muggle' \
-    --model sonnet --from term_x "$@" >"$tmp/out.log" 2>&1
+    --model opus --from term_x "$@" >"$tmp/out.log" 2>&1
 }
 started() { grep -c '^orchestration worker-start' "$tmp/orca.log" || true; }
 refused() { # <label> <words the refusal must carry>

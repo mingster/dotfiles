@@ -192,7 +192,7 @@
     },
     "muggle": {
       "tier": "strong",
-      "description": "Blind walker of the live product. Antigravity Neon high, then Claude Sonnet medium, never Opus or Grok by default. An Audit's two muggles take one model each (dotfiles#2878, dotfiles#3147)",
+      "description": "Blind walker of the live product. Antigravity Neon high, then Claude Opus medium, never Sonnet, Light or Grok. An Audit's two muggles take one model each (dotfiles#2878, dotfiles#3147)",
       "chain": [
         {
           "provider": "antigravity",
@@ -200,7 +200,7 @@
         },
         {
           "provider": "claude",
-          "model": "sonnet",
+          "model": "opus",
           "effort": "medium"
         }
       ]
