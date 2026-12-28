@@ -29,17 +29,18 @@ Have `qa-sdet` run the project's Area Gate command for this area, named in `docs
 
 Then `qa-sdet` stages the Audit: the build installed on a real iOS Simulator and Android Emulator, a **Day-0** store (empty, minimal settings) and a **rush-hour** store (busy, slow connection), and signed out devices.
 
-## Phase 3: Two blind muggles in parallel
+## Phase 3: Two blind muggles, one after the other
 
-Start two `muggle` workers at once with `~/dotfiles/script/worker-startup.sh --run <run> --spec <brief file> --title '#<issue>|muggle' --agent <agent> --model <id> --worktree-path <scratch folder>`, each in its own fixed scratch folder outside any repo (`~/muggle/walk-1` and `walk-2` on that host). Reuse those two for every audit, with one subdirectory per audit named in the brief and earlier ones moved out first. Never run `orca repo add` for a new folder per audit.
+Start Muggle #1, and start Muggle #2 once #1 has reported, because #2 reuses its screenshots. Start each `muggle` worker with `~/dotfiles/script/worker-startup.sh --run <run> --spec <brief file> --title '#<issue>|muggle' --agent <agent> --model <id> --worktree-path <scratch folder>`, each in its own fixed scratch folder outside any repo (`~/muggle/walk-1` and `walk-2` on that host). Reuse those two for every audit, with one subdirectory per audit named in the brief and earlier ones moved out first. Never run `orca repo add` for a new folder per audit.
 
-- **Two model families.** One runs on Claude Opus high and the other on another family (Antigravity `gemini-4-neon-high`), never a light model: queue when one is not free. The read hook holds only the Claude muggle (#1940), so the other one's blindness rests on its brief and its empty folder: give it nothing else.
+- **Two model families.** Muggle #1 runs on Antigravity `gemini-4-neon-high` and Muggle #2 on Claude Opus medium (`--agent claude --model opus`), never Sonnet, a light model or Grok: queue when one is not free (owner 2026-12-28, #3147). The read hook holds only the Claude muggle (#1940), so Muggle #1's blindness rests on its brief and its empty folder: give it nothing else.
 - **Blind brief.** Each gets the persona card, the jobs, the device, the sha and the test values. No code, PR, issue, diff, spec or expected answer, and neither sees the other's report. `sales-marketing` and `ux-uat` do not audit.
-- **Real screens only.** Each walks the Simulator or Emulator itself. No code reading, no screenshots taken by someone else.
+- **Screenshot reuse (owner 2026-12-28, #3147).** Muggle #1 saves clean, unmarked PNGs of every screen and state it visits in `screenshots/` in its audit subdirectory, apart from its report. Before you start Muggle #2, copy only those PNGs into `shared-screenshots/` in Muggle #2's audit subdirectory and name that folder in its brief. Copy the files, never link them: the read hook refuses anything outside its own folder. Check that no file name or image gives away a finding, and never copy the report. When the folders are on different hosts, copy across hosts first.
+- **Real screens only.** Muggle #1 walks the Simulator or Emulator itself. Muggle #2 uses the shared PNGs as much as possible for layout, words, spacing, density, truncation and states, and drives the live app only for interactive flows, forms, error states and views they do not show. No code reading, and no screenshots from anyone but Muggle #1.
 
 Each muggle reports, for every platform in scope:
 
-1. **Both slices:** every job once on the Day-0 store and once on the rush-hour store.
+1. **Both slices:** every job once on the Day-0 store and once on the rush-hour store. Muggle #2 may cover a screen from the shared PNGs.
 2. **Scoreboard (before):** taps and screens each job took, per slice.
 3. **Friction and dead ends:** every step that stalls, loops or hides the next action, with before and after screenshots.
 4. **Words:** each jargon or anxiety trigger quoted letter for letter, beside the words the persona would use.

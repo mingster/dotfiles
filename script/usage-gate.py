@@ -27,9 +27,10 @@ all hosts including remote --host queries, while host-local runtime pauses remai
 Corrupt fleet or runtime pause JSON fails closed.
 Owner decision 2026-12-26 (#3055): Grok is demoted from automatic routing across
 builders, Light, verifiers and every other role, and paused in usage-gate.config.json until the owner
-re-enables it. elon walks Antigravity, then Claude; sales-marketing, ux-uat and muggle walk only
+re-enables it. elon walks Antigravity, then Claude; sales-marketing and ux-uat walk only
 Antigravity gemini-4-neon-high, then Claude Opus high, and a preset naming neither exits 4 (owner 2026-12-19,
-#2672; 2026-12-21, #2794; 2026-12-27, #3106).
+#2672; 2026-12-21, #2794; 2026-12-27, #3106). muggle walks only Antigravity gemini-4-neon-high, then Claude
+Opus medium, under the same exit 4 rule (owner 2026-12-28, #3147).
 pick --skip-model MODEL drops a Claude model that has no quota or was refused. Avoid and skip compare Claude
 models with claude_model(), so claude-fable-5-2-high is fable (#2499).
 pick --failed PROVIDER:MODEL (repeatable, #2533) skips that exact pair, which failed or timed out; the rest of its
@@ -111,10 +112,14 @@ STRONG_NO_GROK = ("elon", "architect-pm", "secops-finops", "fullstack-dev-strong
                   "sales-marketing", "ux-uat", "muggle")  # these roles never take Cursor or Grok
 SALES_ROLE = "sales-marketing"
 UX_UAT_ROLE = "ux-uat"
-MUGGLE_ROLE = "muggle"  # the blind walker routes like ux-uat; an Audit's two muggles take one model each (#2878)
+MUGGLE_ROLE = "muggle"  # the blind walker; an Audit's two muggles take one model each (#2878)
 SALES_ROLES = (SALES_ROLE, UX_UAT_ROLE, MUGGLE_ROLE)
-# Sales, ux-uat and muggle take only these, so no preset or project override starts them on Sonnet or Light (owner 2026-12-19, #2672; 2026-12-21, #2794)
+# Sales and ux-uat take only these, so no preset or project override starts them on Sonnet or Light (owner 2026-12-19, #2672; 2026-12-21, #2794)
 SALES_MODELS = (("claude", "opus", "high"), ("antigravity", "gemini-4-neon-high", None))
+# A muggle takes only these: long screenshot walks burn too much Claude quota at Opus high (owner 2026-12-28, #3147)
+MUGGLE_CHAIN = ({"provider": "antigravity", "model": "gemini-4-neon-high"},
+                {"provider": "claude", "model": "opus", "effort": "medium"})
+MUGGLE_MODELS = tuple((e["provider"], e["model"], e.get("effort")) for e in MUGGLE_CHAIN)
 STRONG_TIER_ROLE = "fullstack-dev-strong"  # --tier strong walks this preset chain (#1396)
 SENSITIVE_ROLE = "fullstack-dev-sensitive"  # fullstack-dev --sensitive walks this preset chain, never Grok (#2509)
 # Owner 2026-12-27 (#3106): builder/work roles walk Antigravity Gemini first, then Claude.
@@ -2288,8 +2293,9 @@ def load_presets(cwd=None):
         presets = json.load(f)
     base_roles = presets.get("roles")
     if isinstance(base_roles, dict) and SALES_ROLE in base_roles:
-        copies = {role: dict(base_roles[SALES_ROLE]) for role in (UX_UAT_ROLE, MUGGLE_ROLE) if role not in base_roles}
-        presets = {**presets, "roles": {**base_roles, **copies}}
+        defaults = {UX_UAT_ROLE: dict(base_roles[SALES_ROLE]),
+                    MUGGLE_ROLE: {"tier": "strong", "chain": [dict(entry) for entry in MUGGLE_CHAIN]}}
+        presets = {**presets, "roles": {**defaults, **base_roles}}
     proj_path = project_presets_path(cwd=cwd)
     if proj_path:
         with open(proj_path) as f:
@@ -2553,9 +2559,10 @@ def pick(role, avoid, cap, ceiling, per_worker, avoid_provider=None, auto=False,
     chain = [entry for entry in chain
              if entry["provider"] not in ("cursor", "grok")]
     if role in SALES_ROLES:  # last, so no flag or preset tier brings a weaker model back (#2672, #2794)
-        chain = [e for e in chain if (e["provider"], e["model"], e.get("effort")) in SALES_MODELS]
+        models, claude = (MUGGLE_MODELS, "Opus medium") if role == MUGGLE_ROLE else (SALES_MODELS, "Opus high")
+        chain = [e for e in chain if (e["provider"], e["model"], e.get("effort")) in models]
         if not chain:
-            raise ValueError(f"{role} presets name neither Claude Opus high nor Antigravity Neon high")
+            raise ValueError(f"{role} presets name neither Claude {claude} nor Antigravity Neon high")
     rows = {}
     for entry in chain:
         key = (entry["provider"], _gated_model(entry))

@@ -14,7 +14,8 @@ A start takes the first allowed entry (`usage-gate.py pick`; `~/.orca/presets.js
 | architect-pm | Claude (`fable` high, then `opus` high), then Antigravity `gemini-4-neon-high`, never Grok |
 | secops-finops | Claude (`fable` high, then `opus` high), then Antigravity `gemini-4-neon-high`, never Grok |
 | sales-marketing | Antigravity `gemini-4-neon-high`, then Claude Opus high, then queue. Never Sonnet, Haiku, a Light or medium model, or Grok; `usage-gate.py` drops others, even from a project preset |
-| ux-uat | Antigravity `gemini-4-neon-high`, then Claude Opus high, then queue. Never Sonnet, Haiku, a Light or medium model, or Grok; on-demand `role:ux` (same Strong chain as `sales-marketing`; `muggle` shares the same chain) |
+| ux-uat | Antigravity `gemini-4-neon-high`, then Claude Opus high, then queue. Never Sonnet, Haiku, a Light or medium model, or Grok; on-demand `role:ux` (same Strong chain as `sales-marketing`) |
+| muggle | Antigravity `gemini-4-neon-high`, then Claude Opus medium, then queue (owner 2026-12-28, #3147). Never Opus high, Sonnet, Haiku, a Light model or Grok. An Audit runs Muggle #1 on Neon high and Muggle #2 on Opus medium |
 | qa-sdet | The verifier table below (also `reviewer`, `reviewer_light` and `reviewer_strong`; Claude/GPT cross-family Strong first, Antigravity Gemini for Claude authors) |
 | release-manager, support-csm | Antigravity `gemini-helium-high`, then Claude `sonnet` medium, then queue (`release-manager` host SSH stays on Claude when Claude is selected) |
 | Every other role | Claude, then Antigravity `gemini-helium-high` (`tech-lead`), then queue |

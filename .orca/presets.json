@@ -192,16 +192,16 @@
     },
     "muggle": {
       "tier": "strong",
-      "description": "Blind walker of the live product. Same models as ux-uat, and an Audit's two muggles take one model each (dotfiles#2878)",
+      "description": "Blind walker of the live product. Antigravity Neon high, then Claude Opus medium, never Sonnet, Light or Grok. An Audit's two muggles take one model each (dotfiles#2878, dotfiles#3147)",
       "chain": [
-        {
-          "provider": "claude",
-          "model": "opus",
-          "effort": "high"
-        },
         {
           "provider": "antigravity",
           "model": "gemini-4-neon-high"
+        },
+        {
+          "provider": "claude",
+          "model": "opus",
+          "effort": "medium"
         }
       ]
     },

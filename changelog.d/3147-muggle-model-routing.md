@@ -1,0 +1,1 @@
+agent-team: the blind `muggle` runs on Antigravity `gemini-4-neon-high` first, then Claude Opus medium (was Opus high), then queues. An Audit runs Muggle #1 on Neon high, then Muggle #2 on Opus medium, which reuses a copy of Muggle #1's raw screenshots, never its report, and drives the live app only for what they do not show (#3147).
