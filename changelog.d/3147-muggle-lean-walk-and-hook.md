@@ -1,0 +1,1 @@
+agent-team: allow `orca emulator wait` and `orca emulator key` for blind `muggle` sessions in `guard-bash.py` (updating the deny hint so it permits `&&` chaining between allowed commands), and add the 6 lean walk rules plus the 200k context cap / per-unit dispatch note to `muggle.md` (#3150).

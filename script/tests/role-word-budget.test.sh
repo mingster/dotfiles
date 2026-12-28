@@ -88,6 +88,12 @@ done
 has "$T/.claude/agents/muggle.md" 'Never ask for a token, a test login or a shortcut' "muggle takes no shortcut past sign-in"
 has "$T/.claude/agents/muggle.md" 'zero findings means look again' "muggle distrusts a clean walk"
 has "$T/.claude/agents/muggle.md" 'never straight to GitHub' "muggle files nothing itself"
+has "$T/.claude/agents/muggle.md" '200k' "muggle documents the 200k context cap"
+has "$T/.claude/agents/muggle.md" 'orca emulator wait --label' "muggle prefers emulator wait over sleep"
+has "$T/.claude/agents/muggle.md" 'agent-browser wait <selector>' "muggle prefers browser wait over sleep"
+has "$T/.claude/agents/muggle.md" 'snapshot -i -c' "muggle copies words from ax or snapshot"
+has "$T/.claude/agents/muggle.md" '<seq>-<unit>-<screen>.png' "muggle uses neutral screenshot filenames"
+has "$T/.claude/agents/muggle.md" 'No mid-typing screenshots' "muggle skips mid-typing screenshots"
 lacks "$T/.claude/agents/ux-uat.md" 'UI-WALK-MOBILE' "ux-uat posts no retired walk token"
 has "$T/.claude/agents/ux-uat.md" 'Walk a live build or post `UX-UI-WALK`' "ux-uat is told it walks no live build"
 # Every role carries its own anti-laziness line.
