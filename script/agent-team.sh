@@ -354,6 +354,220 @@ cmd_machine() {
   merge_machine_settings "$TEMPLATE_DIR/.claude/settings.json" "$HOME/.claude/settings.json" "$dry"
   seed_grok_hosts "$dry"
   migrate_legacy_muggle_walks "$dry"
+  install_main_checkout_pre_commit_guards "$dry"
+}
+
+write_main_pre_commit_hook() { # <chain_mode: local|main-hooks> <dst>
+  local mode=$1 dst=$2
+  cat >"$dst" <<'HOOK'
+#!/usr/bin/env bash
+# agent-team-main-checkout-pre-commit-guard (#3156)
+# Installed by agent-team.sh machine to keep fleet main checkouts clean.
+# Linked worktrees pass through; owner maintenance or weekly-update.sh may set ALLOW_MAIN_COMMIT=1.
+set -euo pipefail
+git_dir=$(git rev-parse --git-dir 2>/dev/null || true)
+common_dir=$(git rev-parse --git-common-dir 2>/dev/null || true)
+if [ -n "$git_dir" ] && [ -n "$common_dir" ]; then
+  git_dir=$(cd "$git_dir" 2>/dev/null && pwd -P || printf '%s' "$git_dir")
+  common_dir=$(cd "$common_dir" 2>/dev/null && pwd -P || printf '%s' "$common_dir")
+  if [ "$git_dir" = "$common_dir" ]; then
+    worker_role=$(printf '%s' "${WORKER_ROLE:-}" | tr '[:upper:]' '[:lower:]')
+    if [ -n "${ORCA_DISPATCH_ID:-}" ] || { [ -n "$worker_role" ] && [ "$worker_role" != coordinator ]; }; then
+      echo "pre-commit: refused: direct commit in main checkout is blocked for workers (use a linked worktree)" >&2
+      exit 1
+    fi
+    if [ "${ALLOW_MAIN_COMMIT:-0}" != 1 ]; then
+      echo "pre-commit: refused: direct commit in main checkout is blocked (use a linked worktree, or set ALLOW_MAIN_COMMIT=1 for owner maintenance)" >&2
+      exit 1
+    fi
+  fi
+fi
+HOOK
+  if [ "$mode" = main-hooks ]; then
+    cat >>"$dst" <<'CHAIN'
+prior_file="$(cd "$(dirname "$0")" && pwd)/prior"
+if [ -f "$prior_file" ]; then
+  prior=$(cat "$prior_file")
+  if [ -n "$prior" ] && [ -x "$prior/pre-commit" ]; then
+    exec "$prior/pre-commit" "$@"
+  fi
+fi
+CHAIN
+  else
+    cat >>"$dst" <<'CHAIN'
+local_hook="$(cd "$(dirname "$0")" && pwd)/pre-commit.local"
+if [ -x "$local_hook" ]; then
+  exec "$local_hook" "$@"
+fi
+CHAIN
+  fi
+}
+
+install_one_main_pre_commit() { # <repo_dir> <dry>
+  local raw=$1 dry=$2 repo_real git_dir hooks_dir hook_path tmp_hook configured_hooks main_hooks_dir prior_dir
+  local state_dir state_real home_state_real changed=0 shim_name shim_path tmp_shim h
+  [ -d "$raw/.git" ] && [ ! -L "$raw/.git" ] || return 0
+  repo_real=$(cd -P "$raw" 2>/dev/null && pwd -P) || return 0
+  state_dir=${AGENT_STATE_DIR:-$HOME/agent-state}
+  state_real=$(cd -P "$state_dir" 2>/dev/null && pwd -P || printf '%s' "${state_dir%/}")
+  home_state_real=$(cd -P "$HOME/agent-state" 2>/dev/null && pwd -P || printf '%s' "$HOME/agent-state")
+  if [ "$repo_real" = "$state_real" ] || [ "$repo_real" = "$home_state_real" ] || [ "$(basename "$repo_real")" = agent-state ]; then
+    return 0
+  fi
+
+  git_dir="$repo_real/.git"
+  hooks_dir="$git_dir/hooks"
+  hook_path="$hooks_dir/pre-commit"
+  tmp_hook=$(mktemp) || return 1
+  write_main_pre_commit_hook local "$tmp_hook"
+
+  if [ ! -f "$hook_path" ] || [ -L "$hook_path" ] || ! [ -x "$hook_path" ] || ! cmp -s "$tmp_hook" "$hook_path"; then
+    changed=1
+    if [ "$dry" -eq 0 ]; then
+      mkdir -p "$hooks_dir"
+      if { [ -e "$hook_path" ] || [ -L "$hook_path" ]; } && ! grep -q '# agent-team-main-checkout-pre-commit-guard' "$hook_path" 2>/dev/null; then
+        if [ ! -e "$hooks_dir/pre-commit.local" ] && [ ! -L "$hooks_dir/pre-commit.local" ]; then
+          mv "$hook_path" "$hooks_dir/pre-commit.local"
+        else
+          backup_path "$hook_path"
+        fi
+      elif [ -L "$hook_path" ]; then
+        rm -f "$hook_path"
+      fi
+      cat "$tmp_hook" >"$hook_path"
+      chmod +x "$hook_path"
+    fi
+  fi
+  rm -f "$tmp_hook"
+
+  configured_hooks=$(git -C "$repo_real" config --get core.hooksPath 2>/dev/null || true)
+  if [ -n "$configured_hooks" ]; then
+    main_hooks_dir="$git_dir/main-hooks"
+    if [ "$configured_hooks" = "$main_hooks_dir" ] && [ -f "$main_hooks_dir/prior" ]; then
+      prior_dir=$(cat "$main_hooks_dir/prior")
+    else
+      prior_dir=${configured_hooks/#\~/$HOME}
+      case "$prior_dir" in
+        /*) ;;
+        *) prior_dir="$repo_real/$prior_dir" ;;
+      esac
+      if [ -d "$prior_dir" ]; then
+        prior_dir=$(cd -P "$prior_dir" 2>/dev/null && pwd -P || printf '%s' "$prior_dir")
+      fi
+    fi
+
+    tmp_hook=$(mktemp) || return 1
+    write_main_pre_commit_hook main-hooks "$tmp_hook"
+    local wt_hooks
+    wt_hooks=$(git -C "$repo_real" config --worktree --get core.hooksPath 2>/dev/null || true)
+    if [ "$wt_hooks" != "$main_hooks_dir" ] || [ ! -f "$main_hooks_dir/pre-commit" ] \
+      || ! [ -x "$main_hooks_dir/pre-commit" ] || ! cmp -s "$tmp_hook" "$main_hooks_dir/pre-commit" \
+      || [ ! -f "$main_hooks_dir/prior" ] || [ "$(cat "$main_hooks_dir/prior" 2>/dev/null || true)" != "$prior_dir" ]; then
+      changed=1
+      if [ "$dry" -eq 0 ]; then
+        mkdir -p "$main_hooks_dir"
+        printf '%s\n' "$prior_dir" >"$main_hooks_dir/prior"
+        cat "$tmp_hook" >"$main_hooks_dir/pre-commit"
+        chmod +x "$main_hooks_dir/pre-commit"
+        for shim_name in commit-msg pre-push prepare-commit-msg post-commit post-checkout post-merge; do
+          shim_path="$main_hooks_dir/$shim_name"
+          tmp_shim=$(mktemp) || continue
+          cat >"$tmp_shim" <<SHIM
+#!/usr/bin/env bash
+prior_file="\$(cd "\$(dirname "\$0")" && pwd)/prior"
+if [ -f "\$prior_file" ]; then
+  prior=\$(cat "\$prior_file")
+  if [ -n "\$prior" ] && [ -x "\$prior/$shim_name" ]; then
+    exec "\$prior/$shim_name" "\$@"
+  fi
+fi
+SHIM
+          if [ ! -f "$shim_path" ] || ! [ -x "$shim_path" ] || ! cmp -s "$tmp_shim" "$shim_path"; then
+            cat "$tmp_shim" >"$shim_path"
+            chmod +x "$shim_path"
+          fi
+          rm -f "$tmp_shim"
+        done
+        if [ -d "$prior_dir" ]; then
+          for h in "$prior_dir"/*; do
+            [ -f "$h" ] && [ -x "$h" ] || continue
+            shim_name=$(basename "$h")
+            [ "$shim_name" != pre-commit ] || continue
+            shim_path="$main_hooks_dir/$shim_name"
+            [ -x "$shim_path" ] && continue
+            cat >"$shim_path" <<SHIM
+#!/usr/bin/env bash
+prior_file="\$(cd "\$(dirname "\$0")" && pwd)/prior"
+if [ -f "\$prior_file" ]; then
+  prior=\$(cat "\$prior_file")
+  if [ -n "\$prior" ] && [ -x "\$prior/$shim_name" ]; then
+    exec "\$prior/$shim_name" "\$@"
+  fi
+fi
+SHIM
+            chmod +x "$shim_path"
+          done
+        fi
+        git -C "$repo_real" config extensions.worktreeConfig true
+        git -C "$repo_real" config --worktree core.hooksPath "$main_hooks_dir"
+      fi
+    fi
+    rm -f "$tmp_hook"
+  fi
+
+  if [ "$changed" -eq 1 ]; then
+    if [ "$dry" -eq 1 ]; then
+      echo "would install main-checkout pre-commit guard in $repo_real"
+    else
+      echo "agent-team: installed main-checkout pre-commit guard in $repo_real"
+    fi
+  fi
+}
+
+install_main_checkout_pre_commit_guards() { # <dry>
+  local dry=$1 state=${AGENT_STATE_DIR:-$HOME/agent-state} cfg r exp real
+  local -a candidates=() seen=()
+  local cfgs=()
+  if [ -n "${FLEET_PULL_CONFIG:-}" ]; then
+    cfgs=("$FLEET_PULL_CONFIG")
+  else
+    cfgs=(
+      "$state/fleet-pull.json"
+      "$state/fleet-config.json"
+      "$HOME/.claude/state/fleet-pull.config.json"
+      "$HOME/agent-state/fleet-pull.json"
+      "$HOME/agent-state/fleet-config.json"
+    )
+    if ! test_home && [ -f "$DOTFILES/script/fleet-pull.config.json" ]; then
+      cfgs+=("$DOTFILES/script/fleet-pull.config.json")
+    fi
+  fi
+  if command -v jq >/dev/null 2>&1; then
+    for cfg in "${cfgs[@]}"; do
+      [ -n "$cfg" ] && [ -f "$cfg" ] || continue
+      while IFS= read -r r; do
+        [ -n "$r" ] && candidates+=("$r")
+      done < <(jq -r '(.repos // [])[]' "$cfg" 2>/dev/null || true)
+    done
+  fi
+  if [ -d "$HOME/dotfiles/.git" ]; then
+    candidates+=("$HOME/dotfiles")
+  fi
+  if ! test_home && [ -d "$DOTFILES/.git" ]; then
+    candidates+=("$DOTFILES")
+  fi
+  for r in "${candidates[@]+"${candidates[@]}"}"; do
+    exp=${r/#\~/$HOME}
+    [ -d "$exp/.git" ] && [ ! -L "$exp/.git" ] || continue
+    real=$(cd -P "$exp" 2>/dev/null && pwd -P) || continue
+    local already=0 s
+    for s in "${seen[@]+"${seen[@]}"}"; do
+      if [ "$s" = "$real" ]; then already=1; break; fi
+    done
+    [ "$already" -eq 0 ] || continue
+    seen+=("$real")
+    install_one_main_pre_commit "$real" "$dry"
+  done
 }
 
 # Create fixed muggle walk slots under ~/.cache/agent-team/walks/ and perform a one-time

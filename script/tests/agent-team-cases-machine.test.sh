@@ -163,4 +163,112 @@ else
   check "machine is idempotent and skips symlinked legacy muggle path" bad
 fi
 
+# 3156: machine installs a pre-commit guard in each configured fleet repo main clone (skipping agent-state),
+# preserves existing hooks and core.hooksPath via worktree config, allows linked worktrees and ALLOW_MAIN_COMMIT=1
+# for non-workers, and blocks ordinary main-checkout commits and stamped workers.
+mc_home="$tmp/mc-home"
+mc_repo="$tmp/mc-repo"
+mc_hooks_repo="$tmp/mc-hooks-repo"
+mc_state_repo="$tmp/agent-state"
+mc_wt="$tmp/mc-repo-wt"
+mc_hooks_wt="$tmp/mc-hooks-repo-wt"
+mkdir -p "$mc_home" "$mc_repo" "$mc_hooks_repo/.githooks" "$mc_state_repo"
+for r in "$mc_repo" "$mc_hooks_repo" "$mc_state_repo"; do
+  git -C "$r" init -q -b main
+  git -C "$r" config user.email test@example.invalid
+  git -C "$r" config user.name Test
+  echo init >"$r/README.md"
+  git -C "$r" add README.md
+  git -C "$r" commit -qm init
+done
+printf '#!/usr/bin/env bash\necho prior-local-hook >> "%s/hook-runs.log"\n' "$tmp" >"$mc_repo/.git/hooks/pre-commit"
+chmod +x "$mc_repo/.git/hooks/pre-commit"
+printf '#!/usr/bin/env bash\necho githooks-pre-commit >> "%s/githooks.log"\n' "$tmp" >"$mc_hooks_repo/.githooks/pre-commit"
+printf '#!/usr/bin/env bash\necho githooks-commit-msg >> "%s/githooks.log"\n' "$tmp" >"$mc_hooks_repo/.githooks/commit-msg"
+chmod +x "$mc_hooks_repo/.githooks/pre-commit" "$mc_hooks_repo/.githooks/commit-msg"
+git -C "$mc_hooks_repo" config core.hooksPath .githooks
+git -C "$mc_repo" worktree add -q -b feat/wt "$mc_wt" main
+git -C "$mc_hooks_repo" worktree add -q -b feat/hooks-wt "$mc_hooks_wt" main
+cat >"$tmp/mc-fleet.json" <<EOF
+{"hosts":[],"repos":["$mc_repo","$mc_hooks_repo","$mc_state_repo"]}
+EOF
+
+mc_dry=$(HOME="$mc_home" DOTFILES="$DOTFILES" FLEET_PULL_CONFIG="$tmp/mc-fleet.json" AGENT_STATE_DIR="$mc_state_repo" bash "$SCRIPT" machine --dry-run 2>&1)
+if grep -Fq "would install main-checkout pre-commit guard in" <<<"$mc_dry" \
+  && ! grep -q '# agent-team-main-checkout-pre-commit-guard' "$mc_repo/.git/hooks/pre-commit" \
+  && [ ! -d "$mc_hooks_repo/.git/main-hooks" ]; then
+  check "3156: machine --dry-run plans main pre-commit guard without mutating repos" ok
+else
+  check "3156: machine --dry-run plans main pre-commit guard without mutating repos" bad
+fi
+
+HOME="$mc_home" DOTFILES="$DOTFILES" FLEET_PULL_CONFIG="$tmp/mc-fleet.json" AGENT_STATE_DIR="$mc_state_repo" bash "$SCRIPT" machine >/dev/null 2>&1
+if grep -q '# agent-team-main-checkout-pre-commit-guard' "$mc_repo/.git/hooks/pre-commit" \
+  && [ -x "$mc_repo/.git/hooks/pre-commit.local" ] \
+  && [ -x "$mc_hooks_repo/.git/main-hooks/pre-commit" ] \
+  && [ ! -e "$mc_state_repo/.git/hooks/pre-commit" ]; then
+  check "3156: machine installs pre-commit guard in fleet main clones, preserves prior hook, and skips agent-state" ok
+else
+  check "3156: machine installs pre-commit guard in fleet main clones, preserves prior hook, and skips agent-state" bad
+fi
+
+# Re-running machine is idempotent for pre-commit guards.
+mc_second=$(HOME="$mc_home" DOTFILES="$DOTFILES" FLEET_PULL_CONFIG="$tmp/mc-fleet.json" AGENT_STATE_DIR="$mc_state_repo" bash "$SCRIPT" machine 2>&1)
+if ! grep -Fq "installed main-checkout pre-commit guard" <<<"$mc_second"; then
+  check "3156: re-running machine is idempotent for main pre-commit guards" ok
+else
+  check "3156: re-running machine is idempotent for main pre-commit guards" bad
+fi
+
+# Ordinary main-checkout commit fails without ALLOW_MAIN_COMMIT=1; ALLOW_MAIN_COMMIT=1 succeeds and chains prior hook;
+# stamped workers are blocked even with ALLOW_MAIN_COMMIT=1; linked worktree commits succeed without ALLOW_MAIN_COMMIT=1.
+echo a >>"$mc_repo/README.md"; git -C "$mc_repo" add README.md
+if ! env -u ALLOW_MAIN_COMMIT -u ORCA_DISPATCH_ID -u WORKER_ROLE git -C "$mc_repo" commit -qm blocked >/dev/null 2>&1; then
+  check "3156: ordinary main-checkout commit is refused without ALLOW_MAIN_COMMIT=1" ok
+else
+  check "3156: ordinary main-checkout commit is refused without ALLOW_MAIN_COMMIT=1" bad
+fi
+
+if ! env ALLOW_MAIN_COMMIT=1 ORCA_DISPATCH_ID=disp_1 git -C "$mc_repo" commit -qm worker-blocked >/dev/null 2>&1 \
+  && ! env ALLOW_MAIN_COMMIT=1 WORKER_ROLE=fullstack-dev git -C "$mc_repo" commit -qm worker-role-blocked >/dev/null 2>&1; then
+  check "3156: stamped worker commit in main checkout is refused even with ALLOW_MAIN_COMMIT=1" ok
+else
+  check "3156: stamped worker commit in main checkout is refused even with ALLOW_MAIN_COMMIT=1" bad
+fi
+
+: >"$tmp/hook-runs.log"
+if env -u ORCA_DISPATCH_ID -u WORKER_ROLE ALLOW_MAIN_COMMIT=1 git -C "$mc_repo" commit -qm allowed >/dev/null 2>&1 \
+  && grep -qx 'prior-local-hook' "$tmp/hook-runs.log"; then
+  check "3156: ALLOW_MAIN_COMMIT=1 allows owner/automation commit and chains prior hook" ok
+else
+  check "3156: ALLOW_MAIN_COMMIT=1 allows owner/automation commit and chains prior hook" bad
+fi
+
+echo b >>"$mc_wt/README.md"; git -C "$mc_wt" add README.md
+if env -u ALLOW_MAIN_COMMIT ORCA_DISPATCH_ID=disp_1 WORKER_ROLE=fullstack-dev git -C "$mc_wt" commit -qm wt-ok >/dev/null 2>&1; then
+  check "3156: linked worktree commit succeeds without ALLOW_MAIN_COMMIT=1" ok
+else
+  check "3156: linked worktree commit succeeds without ALLOW_MAIN_COMMIT=1" bad
+fi
+
+# Repo with core.hooksPath=.githooks: main checkout blocks ordinary commit, ALLOW_MAIN_COMMIT=1 runs both .githooks hooks,
+# and linked worktree is unaffected.
+echo c >>"$mc_hooks_repo/README.md"; git -C "$mc_hooks_repo" add README.md
+: >"$tmp/githooks.log"
+if ! env -u ALLOW_MAIN_COMMIT -u ORCA_DISPATCH_ID -u WORKER_ROLE git -C "$mc_hooks_repo" commit -qm blocked >/dev/null 2>&1 \
+  && env -u ORCA_DISPATCH_ID -u WORKER_ROLE ALLOW_MAIN_COMMIT=1 git -C "$mc_hooks_repo" commit -qm allowed >/dev/null 2>&1 \
+  && grep -qx 'githooks-pre-commit' "$tmp/githooks.log" \
+  && grep -qx 'githooks-commit-msg' "$tmp/githooks.log"; then
+  check "3156: core.hooksPath repo enforces main guard and chains .githooks on ALLOW_MAIN_COMMIT=1" ok
+else
+  check "3156: core.hooksPath repo enforces main guard and chains .githooks on ALLOW_MAIN_COMMIT=1" bad
+fi
+
+echo d >>"$mc_hooks_wt/README.md"; git -C "$mc_hooks_wt" add README.md
+if env -u ALLOW_MAIN_COMMIT ORCA_DISPATCH_ID=disp_2 git -C "$mc_hooks_wt" commit -qm hooks-wt-ok >/dev/null 2>&1; then
+  check "3156: core.hooksPath repo linked worktree commit succeeds" ok
+else
+  check "3156: core.hooksPath repo linked worktree commit succeeds" bad
+fi
+
 agent_team_cases_done

@@ -146,8 +146,10 @@ PICK_STUB_MODE=sonnet route_run "#7880|fullstack-dev" claude claude-sonnet-5-5-m
 grep -q 'pr list --state merged' "$GH_STUB_LOG" && bad "no merged PR list without a repo ($(cat "$GH_STUB_LOG"))" || ok
 grep -q 'delivered-issue check skipped' "$tmp/route.err" && ok || bad "the skip should be said ($(cat "$tmp/route.err"))"
 # A --worktree-path start names its repo through the worktree, so the check runs there too.
+dots_wt="$tmp/dots-wt"
+git -C "$dots_repo" worktree add -q -b wt-7880 "$dots_wt" main
 : >"$GH_STUB_LOG"
-PICK_STUB_MODE=sonnet route_run "#7880|fullstack-dev" claude claude-sonnet-5-5-medium --repo "" --worktree-path "$dots_repo"
+PICK_STUB_MODE=sonnet route_run "#7880|fullstack-dev" claude claude-sonnet-5-5-medium --repo "" --worktree-path "$dots_wt"
 [ "$route_ec" = 0 ] && ok || bad "a worktree path start must resolve its repo (ec=$route_ec) $(cat "$tmp/route.err")"
 grep -q -- 'pr list -R acme/dots' "$GH_STUB_LOG" && ok || bad "the delivered check should use the worktree's repo ($(cat "$GH_STUB_LOG"))"
 # A builder start whose Allowed files overlap other work is refused unless --allow-overlap REASON (#1678).
