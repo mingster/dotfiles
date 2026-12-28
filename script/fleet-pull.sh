@@ -45,8 +45,6 @@ fix_display=$3
 parent_pid=$4
 shift 4
 rc=0
-lsof_snapshot=""
-lsof_snapshot_state=unread
 held_reason=""
 rescue_dir=""
 rescue_err=""
@@ -61,35 +59,22 @@ resolve_lsof_bin() {
   [ -x /usr/bin/lsof ] && { printf "%s\n" /usr/bin/lsof; return 0; }
   return 1
 }
-read_lsof_snapshot() {
-  local bin errf lrc=0
-  [ "$lsof_snapshot_state" = unread ] || return 0
-  if ! bin=$(resolve_lsof_bin); then
-    lsof_snapshot_state=unavailable
-    return 0
-  fi
-  errf=$(mktemp 2>/dev/null) || { lsof_snapshot_state=failed; return 0; }
-  lsof_snapshot=$(cd / && "$bin" -w -nP -Fn 2>"$errf") || lrc=$?
-  if [ "$lrc" -gt 1 ] || [ -s "$errf" ] || [ -z "$lsof_snapshot" ]; then
-    lsof_snapshot_state=failed
-  else
-    lsof_snapshot_state=ok
-  fi
-  rm -f "$errf"
-}
 # Returns 0 when the checkout is held open or cannot be verified (fail closed), 1 when verified free.
 checkout_held_open() {
-  local d=$1 a b skip2=""
+  local d=$1 a b skip2="" bin errf snap lrc=0
   held_reason=""
-  read_lsof_snapshot
-  if [ "$lsof_snapshot_state" = unavailable ]; then
+  if ! bin=$(resolve_lsof_bin); then
     held_reason="lsof unavailable"
     return 0
   fi
-  if [ "$lsof_snapshot_state" != ok ]; then
+  errf=$(mktemp 2>/dev/null) || { held_reason="lsof failed"; return 0; }
+  snap=$(cd / && "$bin" -w -nP -Fn 2>"$errf") || lrc=$?
+  if [ "$lrc" -gt 1 ] || [ -s "$errf" ] || [ -z "$snap" ]; then
+    rm -f "$errf"
     held_reason="lsof failed"
     return 0
   fi
+  rm -f "$errf"
   a=${d%/}; [ -n "$a" ] || a=/
   b=$(cd -P "$d" 2>/dev/null && pwd || true)
   b=${b%/}
@@ -103,10 +88,25 @@ checkout_held_open() {
       if (n == a || index(n, a \"/\") == 1 || (b != \"\" && (n == b || index(n, b \"/\") == 1))) { found = 1; exit }
     }
     END { exit !found }
-  " <<<"$lsof_snapshot"; then
+  " <<<"$snap"; then
     held_reason="held open by a running process"
     return 0
   fi
+  return 1
+}
+# Returns 0 when origin/main adds a path that currently exists on disk as a gitignored file (fail closed).
+ignored_collides_with_origin() {
+  local d=$1 added p
+  added=$(git -C "$d" -c core.quotePath=false diff --name-only --diff-filter=A HEAD..origin/main 2>/dev/null || true)
+  [ -n "$added" ] || return 1
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    if [ -e "$d/$p" ] || [ -L "$d/$p" ]; then
+      if git -C "$d" check-ignore -q -- "$p" 2>/dev/null; then
+        return 0
+      fi
+    fi
+  done <<<"$added"
   return 1
 }
 # Saves tracked diffs (git diff HEAD) and untracked non-ignored files into
@@ -153,6 +153,14 @@ rescue_dirty_checkout() {
       rm -f -- "$rescue_dir/tracked.patch.tmp" 2>/dev/null || true
       rescue_err="saving tracked diff failed"
       return 1
+    fi
+    if ! git -C "$d" diff --cached --quiet HEAD 2>/dev/null; then
+      if ! git -C "$d" diff --binary --cached HEAD >"$rescue_dir/staged.patch.tmp" 2>/dev/null \
+        || ! mv -f -- "$rescue_dir/staged.patch.tmp" "$rescue_dir/staged.patch" 2>/dev/null; then
+        rm -f -- "$rescue_dir/staged.patch.tmp" 2>/dev/null || true
+        rescue_err="saving staged diff failed"
+        return 1
+      fi
     fi
   fi
   if ! untracked=$(git -C "$d" -c core.quotePath=false ls-files --others --exclude-standard 2>/dev/null); then
@@ -216,7 +224,7 @@ check_display() {
     rc=1
   done
 }
-# A dirty tree is never stashed, reset or discarded: name it and the uncommitted file count, then skip the repo (#2821)
+# A detached dirty tree is left untouched: name it and the uncommitted file count (#1683).
 dirty_skip() {
   local n
   n=$(git -C "$2" status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d " ")
@@ -249,6 +257,11 @@ for raw in "$@"; do
         rc=1
         continue
       fi
+      if ignored_collides_with_origin "$d"; then
+        echo "fail $host_label $raw (ignored file collides with origin/main)"
+        rc=1
+        continue
+      fi
       if [ -n "$dirty" ]; then
         if ! rescue_dirty_checkout "$d"; then
           echo "fail $host_label $raw (dirty: rescue failed: $rescue_err)"
@@ -259,9 +272,10 @@ for raw in "$@"; do
       fi
       reset_note=" (reset)"
     fi
-    if ! (git -C "$d" checkout -f -q main 2>/dev/null || git -C "$d" checkout -f -q -b main origin/main 2>/dev/null) \
-      || ! git -C "$d" reset -q --hard origin/main >/dev/null 2>&1 \
-      || ! git -C "$d" clean -fd -q >/dev/null 2>&1; then
+    # Clean before resetting so any pre-reset gitignored files stay untouched if .gitignore changes.
+    if ! git -C "$d" clean -fd -q >/dev/null 2>&1 \
+      || ! (git -C "$d" checkout -f -q main 2>/dev/null || git -C "$d" checkout -f -q -b main origin/main 2>/dev/null) \
+      || ! git -C "$d" reset -q --hard origin/main >/dev/null 2>&1; then
       echo "fail $host_label $raw (reset to origin/main failed)"
       rc=1
       continue
@@ -361,18 +375,35 @@ for raw in "$@"; do
       rc=1
       continue
     fi
+    if ignored_collides_with_origin "$d"; then
+      echo "fail $host_label $raw (dirty: ignored file collides with origin/main)"
+      rc=1
+      continue
+    fi
     if ! rescue_dirty_checkout "$d"; then
       echo "fail $host_label $raw (dirty: rescue failed: $rescue_err)"
       rc=1
       continue
     fi
     echo "fleet-pull: rescued $raw to $rescue_dir"
-    if ! git -C "$d" checkout -f -q main 2>/dev/null \
-      || ! git -C "$d" reset -q --hard origin/main >/dev/null 2>&1 \
-      || ! git -C "$d" clean -fd -q >/dev/null 2>&1; then
-      echo "fail $host_label $raw (reset to origin/main failed; rescued to $rescue_dir)"
-      rc=1
-      continue
+    if [ "$is_state_repo" = 1 ]; then
+      # Keep untracked runtime state files in ~/agent-state (such as usage-gate-pauses.json) while cleaning before reset.
+      if ! git -C "$d" clean -fd -q -e usage-gate-pauses.json -e fleet-pull.json -e fleet-config.json -e .sync-ok >/dev/null 2>&1 \
+        || ! git -C "$d" checkout -f -q main 2>/dev/null \
+        || ! git -C "$d" reset -q --hard origin/main >/dev/null 2>&1; then
+        echo "fail $host_label $raw (reset to origin/main failed; rescued to $rescue_dir)"
+        rc=1
+        continue
+      fi
+    else
+      # Run git clean -fd before reset so pre-reset gitignored files stay untouched if .gitignore changes.
+      if ! git -C "$d" clean -fd -q >/dev/null 2>&1 \
+        || ! git -C "$d" checkout -f -q main 2>/dev/null \
+        || ! git -C "$d" reset -q --hard origin/main >/dev/null 2>&1; then
+        echo "fail $host_label $raw (reset to origin/main failed; rescued to $rescue_dir)"
+        rc=1
+        continue
+      fi
     fi
     reset_note=" (rescued+reset)"
   fi

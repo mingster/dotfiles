@@ -175,6 +175,22 @@ checkout_held_open() {
   fi
   return 1
 }
+# Returns 0 when origin/main adds a path that currently exists on disk as a gitignored file (fail closed).
+ignored_collides_with_origin() {
+  _ic_d=$1
+  _ic_added=$(git -C "$_ic_d" -c core.quotePath=false diff --name-only --diff-filter=A HEAD..origin/main 2>/dev/null 9>&- || true)
+  [ -n "$_ic_added" ] || return 1
+  _ic_hit=$(printf "%s\n" "$_ic_added" | while IFS= read -r _ic_p; do
+    [ -n "$_ic_p" ] || continue
+    if [ -e "$_ic_d/$_ic_p" ] || [ -L "$_ic_d/$_ic_p" ]; then
+      if git -C "$_ic_d" check-ignore -q -- "$_ic_p" 2>/dev/null; then
+        printf "1\n"
+        exit 0
+      fi
+    fi
+  done 9>&-)
+  [ -n "$_ic_hit" ]
+}
 # Saves tracked diffs (git diff HEAD) and untracked non-ignored files into
 # ~/.local/state/agent-team/agent-state-untracked-<date>/<repo>/ before any reset (#3153).
 rescue_dirty_checkout() {
@@ -218,6 +234,14 @@ rescue_dirty_checkout() {
       rm -f -- "$_rr_dir/tracked.patch.tmp" 2>/dev/null 9>&- || true
       _rr_err="saving tracked diff failed"
       return 1
+    fi
+    if ! git -C "$_rr_d" diff --cached --quiet HEAD 2>/dev/null 9>&-; then
+      if ! git -C "$_rr_d" diff --binary --cached HEAD >"$_rr_dir/staged.patch.tmp" 2>/dev/null 9>&- \
+        || ! mv -f -- "$_rr_dir/staged.patch.tmp" "$_rr_dir/staged.patch" 2>/dev/null 9>&-; then
+        rm -f -- "$_rr_dir/staged.patch.tmp" 2>/dev/null 9>&- || true
+        _rr_err="saving staged diff failed"
+        return 1
+      fi
     fi
   fi
   _rr_untracked=$(git -C "$_rr_d" -c core.quotePath=false ls-files --others --exclude-standard 2>/dev/null 9>&-) \
@@ -265,7 +289,7 @@ clean_pull() {
       if [ -n "$_cp_dirty" ] && [ "$_cp_is_state" = 1 ]; then
         _cp_need_reset=1
       else
-        fail_repo "$_cp_d" "not fast-forward (fix manually; no merge/reset/stash here)"
+        fail_repo "$_cp_d" "not fast-forward (diverged from origin/main)"
       fi
     fi
   fi
@@ -275,13 +299,24 @@ clean_pull() {
     if checkout_held_open "$_cp_d" "$_cp_lpid"; then
       fail_repo "$_cp_d" "is dirty and held open ($_co_reason)"
     fi
+    if ignored_collides_with_origin "$_cp_d"; then
+      fail_repo "$_cp_d" "is dirty and ignored file collides with origin/main"
+    fi
     if ! rescue_dirty_checkout "$_cp_d"; then
       fail_repo "$_cp_d" "dirty rescue failed ($_rr_err)"
     fi
-    if ! git -C "$_cp_d" checkout -f -q main >/dev/null 2>&1 9>&- \
-      || ! git -C "$_cp_d" reset -q --hard origin/main >/dev/null 2>&1 9>&- \
-      || ! git -C "$_cp_d" clean -fd -q >/dev/null 2>&1 9>&-; then
-      fail_repo "$_cp_d" "reset to origin/main failed (rescued to $_rr_dir)"
+    if [ "$_cp_is_state" = 1 ]; then
+      if ! git -C "$_cp_d" clean -fd -q -e usage-gate-pauses.json -e fleet-pull.json -e fleet-config.json -e .sync-ok >/dev/null 2>&1 9>&- \
+        || ! git -C "$_cp_d" checkout -f -q main >/dev/null 2>&1 9>&- \
+        || ! git -C "$_cp_d" reset -q --hard origin/main >/dev/null 2>&1 9>&-; then
+        fail_repo "$_cp_d" "reset to origin/main failed (rescued to $_rr_dir)"
+      fi
+    else
+      if ! git -C "$_cp_d" clean -fd -q >/dev/null 2>&1 9>&- \
+        || ! git -C "$_cp_d" checkout -f -q main >/dev/null 2>&1 9>&- \
+        || ! git -C "$_cp_d" reset -q --hard origin/main >/dev/null 2>&1 9>&-; then
+        fail_repo "$_cp_d" "reset to origin/main failed (rescued to $_rr_dir)"
+      fi
     fi
     _cp_behind=$(git -C "$_cp_d" rev-list --count HEAD..origin/main 2>/dev/null 9>&-) || _cp_behind=1
     [ "${_cp_behind:-1}" = 0 ] || fail_repo "$_cp_d" "not fast-forward (still behind origin/main after reset)"

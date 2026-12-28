@@ -135,7 +135,7 @@ case "\$1 \$2" in
       shift
     done
     set +e
-    HOME="$rem_home" AGENT_STATE_DIR="$rem_home/no-state" PATH="$rem_bin:$PATH" bash -c "\$cmd" >"$tmp/exec-term.out" 2>&1
+    HOME="$rem_home" AGENT_STATE_DIR="\${EXEC_STATE_DIR:-$rem_home/no-state}" PATH="$rem_bin:$PATH" bash -c "\$cmd" >"$tmp/exec-term.out" 2>&1
     rc=\$?
     set -e
     printf '%s' "\$rc" >"$tmp/exec-term.rc"
@@ -280,6 +280,33 @@ else
 fi
 git -C "$tmp/rem-target" checkout -q -- README
 rm -f "$tmp/rem-target/held.txt"
+
+# Negative path: dirty .gitignore addition in target repo keeps pre-reset gitignored local-data/ untouched.
+echo "local-data/" >>"$tmp/rem-target/.gitignore"
+mkdir -p "$tmp/rem-target/local-data"
+echo "keep-local" >"$tmp/rem-target/local-data/item.txt"
+exec_start "$tmp/rem-target"
+if [ "$ec" = 0 ] && [ "$(cat "$tmp/rem-target/local-data/item.txt" 2>/dev/null)" = "keep-local" ]; then
+  ok
+else
+  bad "remote dirty .gitignore reset deleted local-data/ or failed (ec=$ec) err=$(cat "$tmp/exec.err")"
+fi
+rm -rf "$tmp/rem-target/local-data"
+
+# Negative path: dirty remote agent-state resets tracked edits while keeping untracked usage-gate-pauses.json intact.
+mk_bare_repo "$rem_home/agent-state" "$tmp/rem-state.git"
+advance_bare "$tmp/rem-state.git"
+echo '{"pauses":[{"provider":"claude"}]}' >"$rem_home/agent-state/usage-gate-pauses.json"
+echo "state-edit" >>"$rem_home/agent-state/README"
+EXEC_STATE_DIR="$rem_home/agent-state" exec_start "$tmp/rem-target"
+if [ "$ec" = 0 ] \
+  && [ "$(git -C "$rem_home/agent-state" rev-parse HEAD)" = "$(git --git-dir="$tmp/rem-state.git" rev-parse refs/heads/main)" ] \
+  && [ "$(cat "$rem_home/agent-state/usage-gate-pauses.json" 2>/dev/null)" = '{"pauses":[{"provider":"claude"}]}' ]; then
+  ok
+else
+  bad "remote dirty agent-state lost usage-gate-pauses.json or failed (ec=$ec) err=$(cat "$tmp/exec.err")"
+fi
+rm -rf "$rem_home/agent-state"
 
 # Diverged target repo fails loudly with path and reason.
 git -C "$tmp/rem-target" commit -q --allow-empty -m diverge

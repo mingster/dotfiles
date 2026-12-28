@@ -259,6 +259,109 @@ else
 fi
 git -C "$repo1" reset -q --hard origin/main
 
+# 3g. Negative path: uncommitted .gitignore addition keeps newly ignored local-data/ untouched (never deleted unrescued)
+echo "local-data/" >>"$repo1/.gitignore"
+mkdir -p "$repo1/local-data"
+echo "keep-local" >"$repo1/local-data/item.txt"
+set +e
+out=$(env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+if [ "$ec" -eq 0 ] \
+  && [ "$(cat "$repo1/local-data/item.txt" 2>/dev/null)" = "keep-local" ]; then
+  ok "dirty .gitignore reset preserves pre-reset gitignored local-data/ without unrescued deletion"
+else
+  bad "dirty .gitignore reset deleted local-data/ or failed (ec=$ec): $out"
+fi
+rm -rf "$repo1/local-data"
+
+# 3h. Negative path: upstream removal of an ignore rule keeps previously ignored files untouched during dirty reset
+gi_repo="$tmp/gi-repo"
+gi_bare="$tmp/gi-repo.git"
+make_repo "$gi_repo" "$gi_bare"
+printf 'old-ignored/\n' >"$gi_repo/.gitignore"
+git -C "$gi_repo" add .gitignore
+git -C "$gi_repo" commit -qm "add old-ignored"
+git -C "$gi_repo" push -q origin main
+gi_w=$(mktemp -d)
+git clone -q "$gi_bare" "$gi_w"
+: >"$gi_w/.gitignore"
+git -C "$gi_w" commit -qam "drop old-ignored"
+git -C "$gi_w" push -q origin main
+rm -rf "$gi_w"
+gi_tip=$(git --git-dir="$gi_bare" rev-parse refs/heads/main)
+mkdir -p "$gi_repo/old-ignored"
+echo "keep-old-ignored" >"$gi_repo/old-ignored/asset.txt"
+echo "dirty-gi" >>"$gi_repo/file.txt"
+gi_state="$tmp/gi-state"
+mkdir -p "$gi_state"
+printf '{"hosts":[],"repos":["%s"]}\n' "$gi_repo" >"$gi_state/fleet-pull.json"
+set +e
+out=$(env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$gi_state" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+if [ "$ec" -eq 0 ] \
+  && [ "$(git -C "$gi_repo" rev-parse HEAD)" = "$gi_tip" ] \
+  && [ "$(cat "$gi_repo/old-ignored/asset.txt" 2>/dev/null)" = "keep-old-ignored" ]; then
+  ok "upstream ignore rule removal during dirty reset preserves previously ignored files"
+else
+  bad "upstream ignore rule removal lost ignored files (ec=$ec): $out"
+fi
+
+# 3i. Negative path: dirty ~/agent-state reset preserves untracked usage-gate-pauses.json while resetting tracked edits and colliding files
+st_repo="$tmp/agent-state-pause"
+st_bare="$tmp/agent-state-pause.git"
+make_repo "$st_repo" "$st_bare"
+printf '{"hosts":[],"repos":[]}\n' >"$st_repo/fleet-pull.json"
+git -C "$st_repo" add fleet-pull.json
+git -C "$st_repo" commit -qm "add cfg"
+git -C "$st_repo" push -q origin main
+st_w=$(mktemp -d)
+git clone -q "$st_bare" "$st_w"
+echo "upstream-collide" >"$st_w/collide.txt"
+git -C "$st_w" add collide.txt
+git -C "$st_w" commit -qm "add collide"
+git -C "$st_w" push -q origin main
+rm -rf "$st_w"
+st_tip=$(git --git-dir="$st_bare" rev-parse refs/heads/main)
+echo '{"pauses":[{"provider":"claude"}]}' >"$st_repo/usage-gate-pauses.json"
+echo "local-collide" >"$st_repo/collide.txt"
+echo "state-tracked-edit" >>"$st_repo/file.txt"
+st_rescue_root="$tmp/st-rescue"
+set +e
+out=$(FLEET_PULL_STATE_DIR="$st_rescue_root" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$st_repo" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+st_rescue_dir="$st_rescue_root/agent-state-untracked-$rescue_today/agent-state-pause"
+if [ "$ec" -eq 0 ] \
+  && [ "$(git -C "$st_repo" rev-parse HEAD)" = "$st_tip" ] \
+  && [ "$(cat "$st_repo/usage-gate-pauses.json" 2>/dev/null)" = '{"pauses":[{"provider":"claude"}]}' ] \
+  && [ "$(cat "$st_repo/collide.txt" 2>/dev/null)" = "upstream-collide" ] \
+  && grep -qF "+state-tracked-edit" "$st_rescue_dir/tracked.patch" \
+  && [ "$(cat "$st_rescue_dir/untracked/collide.txt" 2>/dev/null)" = "local-collide" ]; then
+  ok "dirty agent-state reset rescues tracked edits and colliding files while keeping usage-gate-pauses.json intact"
+else
+  bad "dirty agent-state reset lost usage-gate-pauses.json or failed (ec=$ec): $out"
+fi
+
+# 3j. Staged-then-deleted new file is still captured in staged.patch
+echo "staged-only-content" >"$repo1/vanished.txt"
+git -C "$repo1" add vanished.txt
+rm -f "$repo1/vanished.txt"
+van_rescue_root="$tmp/van-rescue"
+set +e
+out=$(FLEET_PULL_STATE_DIR="$van_rescue_root" env -u FLEET_PULL_CONFIG AGENT_STATE_DIR="$state1" SECRETS_GATE="$tmp/no-gate" bash "$pull_script" 2>&1)
+ec=$?
+set -e
+van_rescue_dir="$van_rescue_root/agent-state-untracked-$rescue_today/repo1"
+if [ "$ec" -eq 0 ] \
+  && [ -z "$(git -C "$repo1" status --porcelain)" ] \
+  && grep -qF "+staged-only-content" "$van_rescue_dir/staged.patch"; then
+  ok "staged-then-deleted file is captured in staged.patch before reset"
+else
+  bad "staged-then-deleted file not captured in staged.patch (ec=$ec): $out"
+fi
+
 # 4. Diverged checkout exits non-zero and names host and repo
 echo local_diverge >>"$repo1/file.txt"
 git -C "$repo1" commit -qam local_diverge
