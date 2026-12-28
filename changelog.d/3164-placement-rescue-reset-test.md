@@ -1,0 +1,1 @@
+* `script/tests/worker-startup-placement.test.sh`: update the remote target refusal test to use a diverged unpushed commit and assert the non-fast-forward refusal, matching the dirty checkout rescue-then-reset behavior from #3153 (#3164).
