@@ -8,7 +8,7 @@
 #   worker-startup.sh --run ID --spec FILE --title TEXT [--agent NAME --model ID] [--from HANDLE] [--on ENV]
 #         [--route-override REASON] [--sensitive] [--bounded] [--no-ui] [--avoid-family FAMILY] [--avoid-provider PROVIDER] [--tier TIER]
 #         [--allow-delivered REASON] [--allow-overlap REASON] [--skip-dotfiles-first REASON] [--force-over-cap REASON] [--allow-large REASON]
-#         [--force-pull] [--local-only]
+#         [--force-pull] [--local-only] [--walk-id ID]
 #         (--worktree-path PATH | --name NAME --repo SELECTOR [--base-branch REF] | --name NAME --repo SELECTOR --pr N)
 # One start per "<repo>#<issue>|<role>" at a time: a mkdir lock under WORKER_STARTUP_LOCK_DIR (default
 # ~/.local/state/agent-team/startup-locks), taken before any other check and freed when Orca returns the dispatch id or on any
@@ -49,7 +49,9 @@
 # when marking the host fails, it falls back to claude in process. A verifier never swaps: it exits 4 (#1966, agy_host_rule).
 # Every claude start first pins its permission settings on the worker's host; an unreadable or malformed settings.json exits 2
 # (claude_settings_pin, #2818). An interactive Claude prompt after the start stops the dispatch and exits 11, last stderr line "claude-prompt: ...".
-# A muggle start needs --worktree-path <scratch folder>, outside any git repo; with --on ENV (also its ssh name) it is on ENV (#2953).
+# A muggle start needs --worktree-path <slot folder>, outside any git repo (default slots under ~/.cache/agent-team/walks/slot-{1,2});
+# before start it archives earlier walk folders, briefs, and reports into walks/archive/, writes <walk-id>/brief.md, and fails closed
+# if any stray file remains outside .claude/ and <walk-id>/ (#2953, #3154). With --on ENV (also its ssh name) it runs on ENV.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -1481,12 +1483,32 @@ with_pr_branch_line() { # <spec_file> <pr number> <branch>
 
 # A muggle walks the product with no code in reach (#2878), so its brief is the dispatcher's text under two lines.
 # It gets no Finish block, issue reference, owner decisions or pstack preamble: each of those names code or a PR.
+muggle_walk_id=''
+muggle_resolve_walk_id() { # <title> [explicit_walk_id]
+  local title=$1 explicit=${2:-} issue_num
+  if [ -n "$explicit" ]; then
+    case "$explicit" in
+      .|..|.claude|archive|*/*) die "invalid --walk-id: $explicit" ;;
+    esac
+    [[ "$explicit" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "invalid --walk-id: $explicit"
+    muggle_walk_id=$explicit
+    return 0
+  fi
+  issue_num=$(printf '%s' "$title" | sed -nE 's/^#([0-9]+)\|.*$/\1/p')
+  muggle_walk_id="$(date +%Y-%m-%d)-${issue_num:-walk}"
+}
+
 muggle_brief_spec() { # <spec_file> <title> -> prints the brief copy's path
   local out
   out=$(mktemp "${WORKER_BRIEF_DIR:-${TMPDIR:-/tmp}}/worker-startup-muggle.XXXXXX") || { echo "cannot write the spec copy" >&2; return 1; }
   {
     printf 'Read %s before anything else. It is the only file outside this folder you may open.\n' "${muggle_home:-$HOME}/.claude/agents/muggle.md"
-    printf 'This folder is your scratch folder: save your screenshots and report.md here.\n\n'
+    if [ -n "${muggle_walk_id:-}" ]; then
+      printf 'This folder is your scratch folder: your walk folder is %s/ (brief at %s/brief.md). Save your screenshots in %s/screenshots/ and your report at %s/report.md.\n\n' \
+        "$muggle_walk_id" "$muggle_walk_id" "$muggle_walk_id" "$muggle_walk_id"
+    else
+      printf 'This folder is your scratch folder: save your screenshots and report.md here.\n\n'
+    fi
     cat "$1"
   } >"$out"
   stamp_worker_role "$out" "$2"
@@ -1504,12 +1526,136 @@ muggle_brief_lint() { # <spec_file>: prints the offending lines and returns 1
   return 1
 }
 
-# Runs one of the two functions below on another host. The function and its arguments go over stdin, so that host needs no
-# new script and its login shell never reads the arguments.
+# Runs one of the muggle helper functions below on another host. The function and its arguments go over stdin, so that
+# host needs no new script and its login shell never reads the arguments.
 muggle_ssh() { # <host> <function> <arg>...
   local host=$1 fn=$2
   shift 2
-  ssh -o BatchMode=yes -o ConnectTimeout=10 -- "$host" bash -s <<<"$(declare -f "$fn"); $fn$(printf ' %q' "$@")"
+  ssh -o BatchMode=yes -o ConnectTimeout=10 -- "$host" bash -s <<<"$(declare -f muggle_prepare_slot "$fn"); $fn$(printf ' %q' "$@")"
+}
+
+# Clean earlier walk folders, briefs, and reports out of a muggle slot into walks/archive/,
+# write the new brief at <slot>/<walk-id>/brief.md, and fail closed if any stray file remains
+# outside .claude/ and <walk-id>/ (#3154). Runs locally or over ssh (muggle_ssh exports it).
+muggle_prepare_slot() { # <slot> <walk_id> <brief_b64>
+  local slot=$1 walk_id=$2 brief_b64=$3
+  local parent_dir archive_dir slot_base stamp loose_dir='' entry base child cbase _s staged=0
+  local dest suffix tmp_brief
+  case "$walk_id" in
+    ''|.|..|.claude|archive|*/*) echo "refused: invalid muggle walk-id: $walk_id" >&2; return 1 ;;
+  esac
+  [[ "$walk_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "refused: invalid muggle walk-id: $walk_id" >&2; return 1; }
+  [ -d "$slot" ] && [ ! -L "$slot" ] || { echo "refused: muggle slot is missing or a symlink: $slot" >&2; return 1; }
+  [ ! -L "$slot/.claude" ] || { echo "refused: $slot/.claude is a symlink" >&2; return 1; }
+  parent_dir=$(dirname "$slot")
+  slot_base=$(basename "$slot")
+  if [ "$(basename "$parent_dir")" = walks ]; then
+    archive_dir="$parent_dir/archive"
+  else
+    archive_dir="${AGENT_SCRATCH_ROOT:-$HOME/.cache/agent-team}/walks/archive"
+  fi
+  [ ! -L "$archive_dir" ] || { echo "refused: walks archive is a symlink: $archive_dir" >&2; return 1; }
+
+  # Preserve a pre-staged Muggle #2 walk folder when it holds only shared-screenshots/ (and optionally empty screenshots/).
+  if [ -d "$slot/$walk_id" ] && [ ! -L "$slot/$walk_id" ]; then
+    staged=1
+    for child in "$slot/$walk_id"/* "$slot/$walk_id"/.[!.]* "$slot/$walk_id"/..?*; do
+      [ -e "$child" ] || [ -L "$child" ] || continue
+      cbase=${child##*/}
+      if [ -L "$child" ] || [ ! -d "$child" ]; then
+        staged=0; break
+      fi
+      case "$cbase" in
+        shared-screenshots) ;;
+        screenshots)
+          for _s in "$child"/* "$child"/.[!.]* "$child"/..?*; do
+            if [ -e "$_s" ] || [ -L "$_s" ]; then staged=0; break 2; fi
+          done
+          ;;
+        *) staged=0; break ;;
+      esac
+    done
+    [ -d "$slot/$walk_id/shared-screenshots" ] || staged=0
+  fi
+
+  # Pass 1: fail closed before mutating if any symlink or unrecognized stray file sits in the slot.
+  for entry in "$slot"/* "$slot"/.[!.]* "$slot"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    base=${entry##*/}
+    [ "$base" != .claude ] || continue
+    if [ -L "$entry" ]; then
+      echo "refused: stray symlink in muggle slot $slot outside .claude/ and $walk_id/: $base" >&2
+      return 1
+    fi
+    if [ "$base" = "$walk_id" ] && [ "$staged" -eq 1 ]; then
+      continue
+    fi
+    if [ -d "$entry" ]; then
+      continue
+    fi
+    if [ -f "$entry" ]; then
+      case "$base" in
+        brief.md|brief-*.md|*-brief.md|report.md|report-*.md|*-report.md|manifest.tsv|*.png)
+          continue ;;
+      esac
+    fi
+    echo "refused: stray file in muggle slot $slot outside .claude/ and $walk_id/: $base" >&2
+    return 1
+  done
+
+  # Pass 2: move earlier walk folders, briefs, and reports into walks/archive/.
+  stamp=$(date +%Y%m%dT%H%M%S)
+  for entry in "$slot"/* "$slot"/.[!.]* "$slot"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    base=${entry##*/}
+    [ "$base" != .claude ] || continue
+    if [ "$base" = "$walk_id" ] && [ "$staged" -eq 1 ]; then
+      continue
+    fi
+    mkdir -p "$archive_dir" || { echo "refused: cannot create walks archive $archive_dir" >&2; return 1; }
+    if [ -d "$entry" ]; then
+      dest="$archive_dir/$base"
+      if [ -e "$dest" ] || [ -L "$dest" ]; then
+        dest="$archive_dir/${base}-${stamp}"
+        suffix=0
+        while [ -e "$dest" ] || [ -L "$dest" ]; do
+          suffix=$((suffix + 1))
+          dest="$archive_dir/${base}-${stamp}-${suffix}"
+        done
+      fi
+      mv -- "$entry" "$dest" || { echo "refused: cannot archive earlier walk folder $entry to $dest" >&2; return 1; }
+    else
+      if [ -z "$loose_dir" ]; then
+        loose_dir="$archive_dir/${slot_base}-prewalk-${stamp}"
+        suffix=0
+        while [ -e "$loose_dir" ] || [ -L "$loose_dir" ]; do
+          suffix=$((suffix + 1))
+          loose_dir="$archive_dir/${slot_base}-prewalk-${stamp}-${suffix}"
+        done
+        mkdir -p "$loose_dir" || { echo "refused: cannot create archive folder $loose_dir" >&2; return 1; }
+      fi
+      mv -- "$entry" "$loose_dir/$base" || { echo "refused: cannot archive earlier file $entry to $loose_dir/$base" >&2; return 1; }
+    fi
+  done
+
+  # Pass 3: create the new walk folder and write brief.md inside it.
+  mkdir -p "$slot/$walk_id/screenshots" || { echo "refused: cannot create muggle walk folder $slot/$walk_id" >&2; return 1; }
+  tmp_brief="$slot/$walk_id/.brief.md.tmp.$$"
+  python3 -c 'import base64, sys; sys.stdout.buffer.write(base64.b64decode(sys.argv[1]))' "$brief_b64" >"$tmp_brief" \
+    && mv -f -- "$tmp_brief" "$slot/$walk_id/brief.md" \
+    || { rm -f -- "$tmp_brief"; echo "refused: cannot write $slot/$walk_id/brief.md" >&2; return 1; }
+
+  # Pass 4: fail closed if any stray entry remains outside .claude/ and <walk-id>/.
+  for entry in "$slot"/* "$slot"/.[!.]* "$slot"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    base=${entry##*/}
+    case "$base" in
+      .claude|"$walk_id") ;;
+      *)
+        echo "refused: stray entry remains in muggle slot $slot outside .claude/ and $walk_id/: $base" >&2
+        return 1 ;;
+    esac
+  done
 }
 
 # The checks of muggle_scratch_check on the host itself. Prints its home and the folder's real path.
@@ -1532,10 +1678,12 @@ muggle_remote_check() { # <scratch>
   printf 'muggle-home=%s\nmuggle-scratch=%s\n' "$HOME" "$real"
 }
 
-# Writes the hook entry, then runs it on two searches: / must be denied and the folder itself must not. A host with no
-# python3 or an older guard-bash.py would let everything through, and a wrong folder in the entry would block all work.
-muggle_remote_write() { # <scratch> <settings json> <hook command>
+# Cleans the slot, writes brief.md, writes the hook entry, then runs it on two searches: / must be denied and the folder
+# itself must not. A host with no python3 or an older guard-bash.py would let everything through, and a wrong folder in
+# the entry would block all work.
+muggle_remote_write() { # <scratch> <settings json> <hook command> <walk_id> <brief_b64>
   local outside inside
+  muggle_prepare_slot "$1" "$4" "$5" || return 1
   mkdir -p "$1/.claude" && printf '%s\n' "$2" >"$1/.claude/settings.json" || return 1
   outside=$(cd "$1" && echo '{"tool_name":"Grep","tool_input":{"pattern":"x","path":"/"}}' | sh -c "$3")
   inside=$(cd "$1" && echo '{"tool_name":"Grep","tool_input":{"pattern":"x","path":"."}}' | sh -c "$3")
@@ -1621,24 +1769,29 @@ muggle_scratch_check() { # <scratch> <environment>
 
 # The folder gets its own hook entry: the host's entry covers Bash and the file tools only, and the muggle policy must
 # also see Glob, Grep and every other tool. MUGGLE_SCRATCH makes guard-bash.py apply that policy whatever the brief
-# says. Orca takes the folder as a folder workspace (adding it twice is fine). Only Claude runs these hooks (#1940).
-muggle_scratch_setup() { # <scratch> <agent> <environment>
-  local scratch=$1 cmd json
+# says. Before writing the hook entry, muggle_prepare_slot archives earlier walk folders/briefs/reports into
+# walks/archive/, writes <walk-id>/brief.md, and fails closed if any stray file remains outside .claude/ and <walk-id>/.
+# Orca takes the folder as a folder workspace (adding it twice is fine). Only Claude runs these hooks (#1940, #3154).
+muggle_scratch_setup() { # <scratch> <agent> <environment> <spec_file> <walk_id>
+  local scratch=$1 agent_name=$2 env_name=$3 spec_file=$4 walk_id=$5 cmd json brief_b64
+  brief_b64=$(base64 <"$spec_file" | tr -d '\r\n') || die "cannot encode muggle brief $spec_file"
   # jq quotes the paths: printf %q in macOS bash 3.2 breaks a Chinese character (#2953).
   cmd=$(jq -rn --arg dir "$scratch" --arg guard "${muggle_home:-$HOME}/.claude/hooks/guard-bash.py" \
     '"MUGGLE_SCRATCH=\($dir | @sh) python3 \($guard | @sh)"') || die "cannot build the muggle hook entry"
   json=$(jq -n --arg cmd "$cmd" '{hooks: {PreToolUse: [{matcher: "*", hooks: [{type: "command", command: $cmd}]}]}}') \
     || die "cannot build the muggle hook entry"
-  if [ -n "$3" ]; then
-    muggle_ssh "$3" muggle_remote_write "$scratch" "$json" "$cmd" >&2 \
-      || die "cannot set up the muggle hook entry in $scratch on $3"
+  if [ -n "$env_name" ]; then
+    muggle_ssh "$env_name" muggle_remote_write "$scratch" "$json" "$cmd" "$walk_id" "$brief_b64" >&2 \
+      || die "cannot set up the muggle slot and hook entry in $scratch on $env_name"
   else
+    muggle_prepare_slot "$scratch" "$walk_id" "$brief_b64" \
+      || die "cannot prepare muggle slot $scratch"
     mkdir -p "$scratch/.claude" || die "cannot write $scratch/.claude"
     printf '%s\n' "$json" >"$scratch/.claude/settings.json" || die "cannot write $scratch/.claude/settings.json"
   fi
-  "$orca" repo add --path "$scratch" --kind folder ${3:+--environment "$3"} --json >/dev/null 2>&1 \
+  "$orca" repo add --path "$scratch" --kind folder ${env_name:+--environment "$env_name"} --json >/dev/null 2>&1 \
     || die "Orca did not take $scratch as a folder workspace (orca repo add --kind folder)"
-  [ "$2" = claude ] || echo "worker-startup: WARNING: a $2 muggle is not held by the read hook (only Claude runs it, #1940)" >&2
+  [ "$agent_name" = claude ] || echo "worker-startup: WARNING: a $agent_name muggle is not held by the read hook (only Claude runs it, #1940)" >&2
 }
 
 build_brief_spec() { # <orig_spec> <run> <title> <agent> <model>
@@ -2696,12 +2849,12 @@ set_pr_upstream() { # <worktree> <branch> [environment]
 run_mode() {
   local run='' spec='' title='' agent='' model='' environment='' from=${ORCA_TERMINAL_HANDLE:-}
   local wt='' worktree_sel='' name='' repo='' base='' pr_number='' task='' retry_of='' route_override='' sensitive='' start_out=''
-  local bounded='' no_ui='' avoid_family='' avoid_provider='' tier='' force_pull='' local_only=''
+  local bounded='' no_ui='' avoid_family='' avoid_provider='' tier='' force_pull='' local_only='' walk_id=''
   local explicit_on=0 force_host='' owner_named_host='' on_raw='' allow_delivered='' allow_overlap='' skip_dotfiles='' force_over_cap='' allow_large=''
   local agy_swapped='' effort_args=() effort_for='' # the pick's cli_args after its model pair, and the agent/model it was picked for (#2509, #2534)
   while [ $# -gt 0 ]; do
     case "$1" in
-      --run|--spec|--title|--agent|--model|--from|--on|--worktree-path|--worktree|--name|--repo|--base-branch|--pr|--task|--retry-of|--route-override|--force-host|--owner-named-host|--allow-delivered|--allow-overlap|--skip-dotfiles-first|--force-over-cap|--allow-large|--avoid-family|--avoid-provider|--tier)
+      --run|--spec|--title|--agent|--model|--from|--on|--worktree-path|--worktree|--name|--repo|--base-branch|--pr|--task|--retry-of|--route-override|--force-host|--owner-named-host|--allow-delivered|--allow-overlap|--skip-dotfiles-first|--force-over-cap|--allow-large|--avoid-family|--avoid-provider|--tier|--walk-id)
         [ $# -ge 2 ] || usage_run
         case "$1" in
           --run) run=$2 ;;
@@ -2730,6 +2883,7 @@ run_mode() {
           --avoid-family) avoid_family=$2 ;;
           --avoid-provider) avoid_provider=$2 ;;
           --tier) tier=$2 ;;
+          --walk-id) walk_id=$2 ;;
         esac
         shift 2 ;;
       --sensitive) sensitive=1; shift ;;
@@ -2839,6 +2993,7 @@ run_mode() {
       || die "$start_role is not a builder: pass --agent and --model (see .orca/presets.json)"
     if [ "$start_role" = muggle ]; then
       resolve_muggle_preset
+      muggle_resolve_walk_id "$title" "$walk_id"
       muggle_scratch_check "$wt" "$environment"
       wt=${muggle_scratch:-$(cd "$wt" && pwd -P)} # the real path, so Orca and the hook entry name one folder (/tmp is a link on macOS)
     fi
@@ -3186,7 +3341,7 @@ run_mode() {
   local brief
   brief=$(cat "$spec")
   pr_review_gates_launch_record_worktree "$wt" "$agent" "$model"
-  [ "$start_role" != muggle ] || muggle_scratch_setup "$wt" "$agent" "$environment"
+  [ "$start_role" != muggle ] || muggle_scratch_setup "$wt" "$agent" "$environment" "$spec" "$muggle_walk_id"
   case "$agent:$start_role" in
     *:muggle) ;; # a scratch folder has no git hooks to install
     antigravity:*|grok:*)

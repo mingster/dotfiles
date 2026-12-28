@@ -353,6 +353,55 @@ cmd_machine() {
 
   merge_machine_settings "$TEMPLATE_DIR/.claude/settings.json" "$HOME/.claude/settings.json" "$dry"
   seed_grok_hosts "$dry"
+  migrate_legacy_muggle_walks "$dry"
+}
+
+# Create fixed muggle walk slots under ~/.cache/agent-team/walks/ and perform a one-time
+# move of legacy ~/muggle/ and ~/.claude/state/muggle-scratch/ into walks/archive/ (#3154).
+migrate_legacy_muggle_walks() { # <dry>
+  local dry=$1 scratch_root walks_root archive_dir pair legacy label dest stamp suffix
+  scratch_root=${AGENT_SCRATCH_ROOT:-$HOME/.cache/agent-team}
+  scratch_root=${scratch_root%/}
+  walks_root="$scratch_root/walks"
+  archive_dir="$walks_root/archive"
+
+  if [ -L "$walks_root" ] || [ -L "$archive_dir" ]; then
+    echo "agent-team: skipping muggle walk layout setup (symlink at $walks_root or $archive_dir)" >&2
+    return 0
+  fi
+
+  ensure_dir "$walks_root/slot-1" "$dry"
+  ensure_dir "$walks_root/slot-2" "$dry"
+  ensure_dir "$archive_dir" "$dry"
+
+  stamp=$(date +%Y%m%dT%H%M%S)
+  for pair in "$HOME/muggle:legacy-muggle" "$HOME/.claude/state/muggle-scratch:legacy-muggle-scratch"; do
+    legacy=${pair%%:*}
+    label=${pair#*:}
+    if [ ! -e "$legacy" ] && [ ! -L "$legacy" ]; then
+      continue
+    fi
+    if [ -L "$legacy" ]; then
+      echo "agent-team: skipping symlinked legacy muggle path $legacy" >&2
+      continue
+    fi
+    dest="$archive_dir/$label"
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+      dest="$archive_dir/${label}-${stamp}"
+      suffix=0
+      while [ -e "$dest" ] || [ -L "$dest" ]; do
+        suffix=$((suffix + 1))
+        dest="$archive_dir/${label}-${stamp}-${suffix}"
+      done
+    fi
+    if [ "$dry" -eq 1 ]; then
+      echo "would move legacy muggle scratch $legacy -> $dest"
+    else
+      mkdir -p "$archive_dir"
+      mv -- "$legacy" "$dest"
+      echo "agent-team: moved legacy muggle scratch $legacy -> $dest"
+    fi
+  done
 }
 
 # Seed an empty grok_hosts key in the fleet config so worker-startup's grok host check has a list to read (#1324).

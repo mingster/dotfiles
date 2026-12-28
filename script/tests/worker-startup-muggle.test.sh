@@ -279,4 +279,82 @@ cp "$tmp/blind.md" "$tmp/brief.md"
 REPO_ADD_RC=1 start --agent claude --worktree-path "$tmp/scratch"
 refused "a folder Orca will not take" 'Orca did not take'
 
+# #3154: pre-walk slot clean, brief.md inside walk folder, pre-staged shared-screenshots, and fail-closed stray refusal.
+walks_root="$HOME/.cache/agent-team/walks"
+slot1="$walks_root/slot-1"
+slot2="$walks_root/slot-2"
+mkdir -p "$slot1/2026-12-20-99/screenshots" "$slot2"
+echo 'old loose report' >"$slot1/report.md"
+echo 'old loose brief' >"$slot1/brief.md"
+echo 'old walk report' >"$slot1/2026-12-20-99/report.md"
+
+start --agent claude --worktree-path "$slot1" --walk-id 2026-12-28-3154
+check "start in dirty slot-1 exits 0 ($(tail -3 "$tmp/out.log" | tr '\n' ' '))" "$?" 0
+check "old loose report.md removed from slot-1" "$([ -e "$slot1/report.md" ] && echo present || echo gone)" gone
+check "old loose brief.md removed from slot-1" "$([ -e "$slot1/brief.md" ] && echo present || echo gone)" gone
+check "earlier walk folder moved out of slot-1" "$([ -e "$slot1/2026-12-20-99" ] && echo present || echo gone)" gone
+check "earlier walk folder archived under walks/archive" "$([ -f "$walks_root/archive/2026-12-20-99/report.md" ] && echo archived || echo missing)" archived
+check "old loose report.md archived under walks/archive" \
+  "$(find "$walks_root/archive" -path '*/slot-1-prewalk-*/report.md' 2>/dev/null | wc -l | tr -d ' ')" 1
+check "brief.md written inside new walk folder" "$([ -f "$slot1/2026-12-28-3154/brief.md" ] && echo written || echo missing)" written
+check "new walk brief.md holds the jobs" "$(grep -c 'Book a table for two on Friday evening' "$slot1/2026-12-28-3154/brief.md")" 1
+check "screenshots dir created inside new walk folder" "$([ -d "$slot1/2026-12-28-3154/screenshots" ] && echo ok || echo missing)" ok
+check "only .claude and new walk folder remain in slot-1" \
+  "$(ls -A "$slot1" | sort | tr '\n' ',')" ".claude,2026-12-28-3154,"
+
+# Pre-staged Muggle #2 shared-screenshots folder is preserved when walk-id matches.
+mkdir -p "$slot2/2026-12-28-3154/shared-screenshots" "$slot2/2026-12-19-88"
+echo 'png-data' >"$slot2/2026-12-28-3154/shared-screenshots/01-home.png"
+echo 'old-m2' >"$slot2/2026-12-19-88/report.md"
+start --agent claude --worktree-path "$slot2" --walk-id 2026-12-28-3154
+check "start in pre-staged slot-2 exits 0" "$?" 0
+check "pre-staged shared-screenshots preserved" "$([ -f "$slot2/2026-12-28-3154/shared-screenshots/01-home.png" ] && echo kept || echo gone)" kept
+check "brief.md written alongside shared-screenshots" "$([ -f "$slot2/2026-12-28-3154/brief.md" ] && echo written || echo missing)" written
+check "earlier slot-2 walk archived" "$([ -f "$walks_root/archive/2026-12-19-88/report.md" ] && echo archived || echo missing)" archived
+
+# Negative path: unrecognized stray file in slot refuses start.
+echo 'stray' >"$slot1/stray.txt"
+start --agent claude --worktree-path "$slot1" --walk-id 2026-12-28-stray
+refused "slot with stray file" 'stray file in muggle slot'
+check "stray.txt left untouched on refusal" "$([ -f "$slot1/stray.txt" ] && echo kept || echo gone)" kept
+rm -f "$slot1/stray.txt"
+
+# Negative path: stray symlink in slot refuses start.
+ln -s "$tmp/brief.md" "$slot1/leak-link"
+start --agent claude --worktree-path "$slot1" --walk-id 2026-12-28-sym
+refused "slot with stray symlink" 'stray symlink in muggle slot'
+rm -f "$slot1/leak-link"
+
+# Negative path: unmovable file (read-only slot holding old report.md) refuses start.
+if [ "$(id -u)" -ne 0 ]; then
+  ro_slot="$walks_root/slot-ro"
+  mkdir -p "$ro_slot"
+  echo 'stuck report' >"$ro_slot/report.md"
+  chmod 555 "$ro_slot"
+  start --agent claude --worktree-path "$ro_slot" --walk-id 2026-12-28-ro
+  chmod 755 "$ro_slot"
+  refused "slot with unmovable report.md" 'cannot archive earlier file'
+  check "unmovable report.md still present after refusal" "$([ -f "$ro_slot/report.md" ] && echo kept || echo gone)" kept
+fi
+
+# Negative path: invalid --walk-id is refused.
+start --agent claude --worktree-path "$slot1" --walk-id '../bad'
+refused "traversal --walk-id" 'invalid --walk-id'
+
+# Remote slot: old report.md is archived on remote host and stray file is refused.
+cp "$here/../templates/agent-team/.claude/agents/muggle.md" "$remote_home/.claude/agents/muggle.md"
+remote_slot="$remote_home/.cache/agent-team/walks/slot-1"
+mkdir -p "$remote_slot"
+echo 'remote old report' >"$remote_slot/report.md"
+start --agent claude --worktree-path "$remote_slot" --walk-id 2026-12-28-rem --on remote-host
+check "remote slot with old report.md cleans and starts" "$(started)" 1
+check "remote old report.md removed from slot" "$([ -e "$remote_slot/report.md" ] && echo present || echo gone)" gone
+check "remote brief.md written inside walk folder" "$([ -f "$remote_slot/2026-12-28-rem/brief.md" ] && echo written || echo missing)" written
+check "remote old report.md archived on remote host" \
+  "$(find "$remote_home/.cache/agent-team/walks/archive" -path '*/slot-1-prewalk-*/report.md' 2>/dev/null | wc -l | tr -d ' ')" 1
+echo 'stray' >"$remote_slot/stray.txt"
+start --agent claude --worktree-path "$remote_slot" --walk-id 2026-12-28-rem2 --on remote-host
+refused "remote slot with stray file" 'stray file in muggle slot'
+rm -f "$remote_slot/stray.txt"
+
 exit "$fail"

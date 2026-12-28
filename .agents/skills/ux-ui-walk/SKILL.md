@@ -40,13 +40,13 @@ A `muggle` cannot open this file: everything it needs reaches it through the bri
 
 ## Blind brief (Elon)
 
-Start the muggle with `~/dotfiles/script/worker-startup.sh --run <run> --spec <brief file> --title '#<issue>|muggle' --agent antigravity --model gemini-4-neon-high --worktree-path <scratch folder>`.
+Start the muggle with `~/dotfiles/script/worker-startup.sh --run <run> --spec <brief file> --title '#<issue>|muggle' --agent antigravity --model gemini-4-neon-high --worktree-path ~/.cache/agent-team/walks/slot-1 [--walk-id <walk-id>]`.
 
 - **Model.** Walks and re-walks run on Antigravity `gemini-4-neon-high`. When it is blocked, use Claude Opus medium (`--agent claude --model opus`); when both are blocked, queue. `usage-gate.py pick --role muggle` gives this order. Never Sonnet, a light model or Grok (owner 2026-12-28, #3147).
 - **Blindness.** The read hook holds only a Claude muggle (#1940). An Antigravity muggle is held by its brief and its empty folder alone, so hand it nothing else.
-- **One fixed scratch folder per host**, such as `~/muggle/walk-1`, for every walk. Never make a new one or run `orca repo add` per walk: Orca keeps each folder in its sidebar as a project. Before a walk, move earlier walks' subdirectories out of it, make one for this walk (`<YYYY-MM-DD>-<issue>`), and name it in the brief as the place for screenshots and the report. Muggles running side by side each get their own fixed folder (`walk-2`).
+- **Fixed walk slots per host** under `~/.cache/agent-team/walks/slot-1` and `slot-2`, with archived walks in `~/.cache/agent-team/walks/archive/` (14 day TTL in `wrap-up.sh --daily`). Never make a new slot or run `orca repo add` per walk: Orca keeps each folder in its sidebar as a project. Before a walk starts, `worker-startup.sh` automatically moves earlier walk folders, briefs, and reports out of the target slot into `walks/archive/`, creates `<walk-id>/` (default `<YYYY-MM-DD>-<issue>`, or `--walk-id <walk-id>`), writes `brief.md` inside it, and fails closed if any stray file remains outside `.claude/` and the new walk folder. Muggles running side by side each get their own fixed slot (`slot-1` and `slot-2`).
 - **No shared-screenshot reuse.** A Walk runs one muggle per platform with no shared-screenshot reuse: every muggle drives its live surface itself (shared-screenshot reuse applies only to dual-blind `muggle-audit`).
-- **Close it.** Once the report is validated, always run `bash ~/.claude/skills/orca-team/worker-pane-close.sh --release <dispatch_id>` (`--environment <host>` for a paired host). Hide any one-off muggle folder left inactive with `orca repo hide --repo <id>`; its files stay on disk.
+- **Close it.** Once the report is validated, always run `bash ~/.claude/skills/orca-team/worker-pane-close.sh --release <dispatch_id>` (`--environment <host>` for a paired host) and archive the finished walk folder (removing any `shared-screenshots/` copies) with `~/dotfiles/script/muggle-walk-close.sh <slot> <walk-id>`. Hide any one-off muggle folder left inactive with `orca repo hide --repo <id>`; archived walks stay under `walks/archive/` for 14 days.
 
 The brief holds only:
 

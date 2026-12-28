@@ -32,7 +32,7 @@ Then `qa-sdet` stages the Audit: the build installed on a real iOS Simulator and
 
 ## Phase 3: Two blind muggles, one after the other
 
-Start Muggle #1, and start Muggle #2 once #1 has reported, because #2 reuses its screenshots. Start each `muggle` worker with `~/dotfiles/script/worker-startup.sh --run <run> --spec <brief file> --title '#<issue>|muggle' --agent <agent> --model <id> --worktree-path <scratch folder>`, each in its own fixed scratch folder outside any repo (`~/muggle/walk-1` and `walk-2` on that host). Reuse those two for every audit, with one subdirectory per audit named in the brief and earlier ones moved out first. Never run `orca repo add` for a new folder per audit.
+Start Muggle #1, and start Muggle #2 once #1 has reported, because #2 reuses its screenshots. Start each `muggle` worker with `~/dotfiles/script/worker-startup.sh --run <run> --spec <brief file> --title '#<issue>|muggle' --agent <agent> --model <id> --worktree-path <slot folder> [--walk-id <walk-id>]`, each in its own fixed slot folder outside any repo (`~/.cache/agent-team/walks/slot-1` and `slot-2` on that host). Reuse those two slots for every audit, with one walk folder (`<walk-id>/`) per audit. Before starting, `worker-startup.sh` automatically moves earlier walk folders, briefs, and reports out of the target slot into `~/.cache/agent-team/walks/archive/` (14 day TTL in `wrap-up.sh --daily`), writes the brief inside the walk folder as `brief.md`, and fails closed if any stray file remains outside `.claude/` and the new walk folder. Never run `orca repo add` for a new folder per audit.
 
 - **Two model families.** Muggle #1 runs on Antigravity `gemini-4-neon-high` and Muggle #2 on Claude Opus medium (`--agent claude --model opus`), never Sonnet, a light model or Grok: queue when one is not free (owner 2026-12-28, #3147). The read hook holds only the Claude muggle (#1940), so Muggle #1's blindness rests on its brief and its empty folder: give it nothing else.
 - **Blind brief.** Each gets the persona card, the jobs, the walk units (as checkpoint boundaries), the device, the sha and the test values. No code, PR, issue, diff, spec or expected answer, and neither sees the other's report. `sales-marketing` and `ux-uat` do not audit.
@@ -52,7 +52,7 @@ Each muggle reports, for every platform in scope:
 
 Done when both reports cover every item for every platform in scope. Send an incomplete report back to its muggle.
 
-Once a report is validated, always close its muggle with `bash ~/.claude/skills/orca-team/worker-pane-close.sh --release <dispatch_id>` (`--environment <host>` for a paired host), and hide any one-off inactive muggle folder with `orca repo hide --repo <id>`. Its files stay on disk.
+Once a report is validated, always close its muggle with `bash ~/.claude/skills/orca-team/worker-pane-close.sh --release <dispatch_id>` (`--environment <host>` for a paired host), archive the finished walk folder and delete `shared-screenshots/` copies with `~/dotfiles/script/muggle-walk-close.sh <slot> <walk-id>`, and hide any one-off inactive muggle folder with `orca repo hide --repo <id>`. Its archived files stay under `~/.cache/agent-team/walks/archive/` for 14 days.
 
 ## Phase 4: Synthesis and owner decision
 

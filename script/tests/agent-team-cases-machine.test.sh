@@ -122,4 +122,45 @@ else
   check "machine seeds grok_hosts into the fleet config and never overwrites it" bad
 fi
 
+# 3154: machine creates ~/.cache/agent-team/walks/{slot-1,slot-2,archive} and performs a one-time move
+# of legacy ~/muggle/ and ~/.claude/state/muggle-scratch/ into walks/archive/.
+mig_home="$tmp/mig-home"
+mkdir -p "$mig_home/muggle/walk-1" "$mig_home/.claude/state/muggle-scratch/old"
+echo 'legacy-walk' >"$mig_home/muggle/walk-1/report.md"
+echo 'legacy-scratch' >"$mig_home/.claude/state/muggle-scratch/old/report.md"
+
+mig_dry=$(HOME="$mig_home" bash "$SCRIPT" machine --dry-run 2>&1)
+if grep -Fq "would move legacy muggle scratch $mig_home/muggle" <<<"$mig_dry" \
+  && grep -Fq "would move legacy muggle scratch $mig_home/.claude/state/muggle-scratch" <<<"$mig_dry" \
+  && [ -d "$mig_home/muggle" ] && [ -d "$mig_home/.claude/state/muggle-scratch" ] \
+  && [ ! -e "$mig_home/.cache/agent-team/walks" ]; then
+  check "machine --dry-run plans legacy muggle move without mutating" ok
+else
+  check "machine --dry-run plans legacy muggle move without mutating" bad
+fi
+
+HOME="$mig_home" bash "$SCRIPT" machine >/dev/null 2>&1
+if [ -d "$mig_home/.cache/agent-team/walks/slot-1" ] \
+  && [ -d "$mig_home/.cache/agent-team/walks/slot-2" ] \
+  && [ -d "$mig_home/.cache/agent-team/walks/archive" ] \
+  && [ ! -e "$mig_home/muggle" ] \
+  && [ ! -e "$mig_home/.claude/state/muggle-scratch" ] \
+  && [ -f "$mig_home/.cache/agent-team/walks/archive/legacy-muggle/walk-1/report.md" ] \
+  && [ -f "$mig_home/.cache/agent-team/walks/archive/legacy-muggle-scratch/old/report.md" ]; then
+  check "machine creates walk slots and moves legacy muggle dirs into walks/archive" ok
+else
+  check "machine creates walk slots and moves legacy muggle dirs into walks/archive" bad
+fi
+
+# Re-running machine is idempotent and skips symlinked legacy paths.
+mkdir -p "$tmp/sym-muggle-target"
+echo 'keep' >"$tmp/sym-muggle-target/note.txt"
+ln -s "$tmp/sym-muggle-target" "$mig_home/muggle"
+HOME="$mig_home" bash "$SCRIPT" machine >/dev/null 2>&1
+if [ -L "$mig_home/muggle" ] && [ -f "$tmp/sym-muggle-target/note.txt" ]; then
+  check "machine is idempotent and skips symlinked legacy muggle path" ok
+else
+  check "machine is idempotent and skips symlinked legacy muggle path" bad
+fi
+
 agent_team_cases_done

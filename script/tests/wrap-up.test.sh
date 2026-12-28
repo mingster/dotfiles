@@ -86,6 +86,13 @@ rm -rf "$scratch" "$store" "$HOME/keep-outside.txt" "$HOME/.claude" "$tmp/outsid
     "$scratch/qa/old-qa" \
     "$scratch/qa/pkg-lock-harness" \
     "$scratch/tmp" \
+    "$scratch/walks/slot-1/.claude" \
+    "$scratch/walks/slot-1/2026-12-01-old-walk" \
+    "$scratch/walks/slot-1/2026-12-27-recent-walk" \
+    "$scratch/walks/slot-2/.claude" \
+    "$scratch/walks/archive/2026-12-01-archived-old" \
+    "$scratch/walks/archive/2026-12-27-archived-recent" \
+    "$scratch/walks/archive/2026-12-01-open-walk" \
     "$HOME/.claude/state/screenshots/repo/1" \
     "$HOME/.claude/state/screenshots/repo/recent" \
     "$HOME/.claude/state/screenshots/repo/locked" \
@@ -106,6 +113,13 @@ rm -rf "$scratch" "$store" "$HOME/keep-outside.txt" "$HOME/.claude" "$tmp/outsid
   printf '%s\n/devtools/browser/abc\n' "$$" > "$scratch/profiles/devtools-port-dir/DevToolsActivePort"
   echo old-tmp > "$scratch/tmp/old.txt"
   echo old-top > "$scratch/old-top.txt"
+  echo '{"hooks":{}}' > "$scratch/walks/slot-1/.claude/settings.json"
+  echo '{"hooks":{}}' > "$scratch/walks/slot-2/.claude/settings.json"
+  echo old-slot-walk > "$scratch/walks/slot-1/2026-12-01-old-walk/report.md"
+  echo recent-slot-walk > "$scratch/walks/slot-1/2026-12-27-recent-walk/report.md"
+  echo old-archived > "$scratch/walks/archive/2026-12-01-archived-old/report.md"
+  echo recent-archived > "$scratch/walks/archive/2026-12-27-archived-recent/report.md"
+  echo open-archived > "$scratch/walks/archive/2026-12-01-open-walk/report.md"
   echo bin > "$scratch/approval-keychain"
   echo sha > "$scratch/approval-keychain.sha256"
   echo outside > "$HOME/keep-outside.txt"
@@ -152,6 +166,24 @@ rm -rf "$scratch" "$store" "$HOME/keep-outside.txt" "$HOME/.claude" "$tmp/outsid
   chmod 000 "$scratch/profiles/unreadable-subdir/locked"
   ago_days 15 "$scratch/tmp/old.txt"
   ago_days 15 "$scratch/old-top.txt"
+  ago_days 20 "$scratch/walks/slot-1/.claude/settings.json"
+  ago_days 20 "$scratch/walks/slot-1/.claude"
+  ago_days 20 "$scratch/walks/slot-2/.claude/settings.json"
+  ago_days 20 "$scratch/walks/slot-2/.claude"
+  ago_days 15 "$scratch/walks/slot-1/2026-12-01-old-walk/report.md"
+  ago_days 15 "$scratch/walks/slot-1/2026-12-01-old-walk"
+  ago_days 2 "$scratch/walks/slot-1/2026-12-27-recent-walk/report.md"
+  ago_days 2 "$scratch/walks/slot-1/2026-12-27-recent-walk"
+  ago_days 15 "$scratch/walks/archive/2026-12-01-archived-old/report.md"
+  ago_days 15 "$scratch/walks/archive/2026-12-01-archived-old"
+  ago_days 2 "$scratch/walks/archive/2026-12-27-archived-recent/report.md"
+  ago_days 2 "$scratch/walks/archive/2026-12-27-archived-recent"
+  ago_days 15 "$scratch/walks/archive/2026-12-01-open-walk/report.md"
+  ago_days 15 "$scratch/walks/archive/2026-12-01-open-walk"
+  ago_days 20 "$scratch/walks/slot-2"
+  ago_days 20 "$scratch/walks/slot-1"
+  ago_days 20 "$scratch/walks/archive"
+  ago_days 20 "$scratch/walks"
   ago_days 15 "$scratch/approval-keychain"
   ago_days 15 "$scratch/approval-keychain.sha256"
   ago_days 15 "$HOME/keep-outside.txt"
@@ -212,7 +244,7 @@ check 'dry-run lists old legacy screenshot as would remove' grep -Fq "scratch: w
 
 # 2. Apply prunes stale scratch (>14d), stale legacy screenshots (>14d), and stale retired (>7d), while skipping protected/recent/locked/open items.
 fixture
-NODE_MODULES_STORE_RETIRED_MINUTES=20000 FAKE_LSOF_OPEN="$scratch/profiles/in-use-dir/data"$'\n'"$HOME/.claude/state/screenshots/repo/in-use/phone.png" daily
+NODE_MODULES_STORE_RETIRED_MINUTES=20000 FAKE_LSOF_OPEN="$scratch/profiles/in-use-dir/data"$'\n'"$HOME/.claude/state/screenshots/repo/in-use/phone.png"$'\n'"$scratch/walks/archive/2026-12-01-open-walk/report.md" daily
 check 'old brief pruned' test ! -e "$scratch/briefs/old.md"
 check 'old screenshot pruned' test ! -e "$scratch/screenshots/old.png"
 check 'old qa dir pruned' test ! -e "$scratch/qa/old-qa"
@@ -224,7 +256,14 @@ check 'old chrome profile pruned' test ! -e "$scratch/profiles/old-chrome"
 check 'dead SingletonLock profile pruned' test ! -e "$scratch/profiles/dead-singleton"
 check 'dead pid lock file pruned' test ! -e "$scratch/tmp/dead.lock"
 check 'retired entry older than 7 days pruned' test ! -e "$store/retired/old-retired"
-check 'canonical container dirs kept' test -d "$scratch/briefs" -a -d "$scratch/profiles" -a -d "$scratch/screenshots" -a -d "$scratch/qa" -a -d "$scratch/tmp"
+check 'canonical container dirs kept' test -d "$scratch/briefs" -a -d "$scratch/profiles" -a -d "$scratch/screenshots" -a -d "$scratch/qa" -a -d "$scratch/tmp" -a -d "$scratch/walks" -a -d "$scratch/walks/archive" -a -d "$scratch/walks/slot-1" -a -d "$scratch/walks/slot-2"
+check 'walks slot-1 .claude/ survives daily prune' test -f "$scratch/walks/slot-1/.claude/settings.json"
+check 'walks slot-2 .claude/ survives daily prune' test -f "$scratch/walks/slot-2/.claude/settings.json"
+check 'walks slot-1 expired walk pruned' test ! -e "$scratch/walks/slot-1/2026-12-01-old-walk"
+check 'walks slot-1 recent walk kept' test -f "$scratch/walks/slot-1/2026-12-27-recent-walk/report.md"
+check 'walks archive expired walk pruned' test ! -e "$scratch/walks/archive/2026-12-01-archived-old"
+check 'walks archive recent walk kept' test -f "$scratch/walks/archive/2026-12-27-archived-recent/report.md"
+check 'walks archive open walk kept' test -f "$scratch/walks/archive/2026-12-01-open-walk/report.md"
 
 check 'recent brief (<14d) kept' test -f "$scratch/briefs/new.md"
 check 'recent profile (<14d) kept' test -d "$scratch/profiles/new-chrome"
