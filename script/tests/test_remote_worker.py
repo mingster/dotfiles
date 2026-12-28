@@ -345,6 +345,50 @@ else: sys.exit(99)
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn('worker-start', self.log.read_text())
 
+    def test_dirty_dotfiles_rescues_resets_and_preserves_ignored_under_posix_shell(self):
+        # 3153: clean_pull runs in the remote user's POSIX shell (dash / /bin/sh), rescuing tracked diffs + untracked
+        # files into ~/.local/state/agent-team/agent-state-untracked-<date>/<repo>/ and keeping gitignored files intact.
+        for tool in ('git', 'awk', 'basename', 'sed', 'date', 'lsof'):
+            found = shutil.which(tool) or (f'/usr/sbin/{tool}' if os.path.exists(f'/usr/sbin/{tool}') else None)
+            if not found:
+                self.skipTest(f'missing {tool}')
+            dst = self.bin / tool
+            dst.unlink(missing_ok=True)
+            dst.symlink_to(found)
+        (self.bin / 'python3').symlink_to(sys.executable)
+        (self.bin / 'agy').write_text('#!/bin/sh\nexit 0\n')
+        (self.bin / 'agy').chmod(0o700)
+        shutil.rmtree(self.home / 'dotfiles')
+        bare = self.home / 'dotfiles.git'
+        repo = self.home / 'dotfiles'
+        git_env = dict(os.environ, GIT_AUTHOR_NAME='Test', GIT_AUTHOR_EMAIL='t@example.com',
+                       GIT_COMMITTER_NAME='Test', GIT_COMMITTER_EMAIL='t@example.com')
+        subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', str(bare)], check=True, env=git_env)
+        subprocess.run(['git', 'init', '-q', '-b', 'main', str(repo)], check=True, env=git_env)
+        subprocess.run(['git', '-C', str(repo), 'remote', 'add', 'origin', str(bare)], check=True, env=git_env)
+        (repo / '.gitignore').write_text('fileServer/\n')
+        (repo / 'README').write_text('init\n')
+        subprocess.run(['git', '-C', str(repo), 'add', '.gitignore', 'README'], check=True, env=git_env)
+        subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'init'], check=True, env=git_env)
+        subprocess.run(['git', '-C', str(repo), 'push', '-q', '-u', 'origin', 'main'], check=True, env=git_env)
+
+        (repo / 'fileServer').mkdir()
+        (repo / 'fileServer/asset.png').write_text('keep-me\n')
+        (repo / 'README').write_text('dirty-change\n')
+        (repo / 'scratch.tmp').write_text('untracked-content\n')
+
+        result = self.launch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('worker-start', self.log.read_text())
+        self.assertEqual((repo / 'README').read_text(), 'init\n')
+        self.assertFalse((repo / 'scratch.tmp').exists())
+        self.assertEqual((repo / 'fileServer/asset.png').read_text(), 'keep-me\n')
+        rescue_base = self.home / '.local/state/agent-team'
+        rescued = list(rescue_base.glob('agent-state-untracked-*/dotfiles/tracked.patch'))
+        self.assertEqual(len(rescued), 1)
+        self.assertIn('dirty-change', rescued[0].read_text())
+        self.assertTrue((rescued[0].parent / 'untracked/scratch.tmp').exists())
+
 
 if __name__ == '__main__':
     unittest.main()
