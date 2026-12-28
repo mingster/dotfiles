@@ -77,11 +77,15 @@ terminal_args=(--environment "$environment" --json)
 case "$worktree" in
   ''|new-top-level) # The remote refuses a terminal without a worktree, so probe in an existing one.
     existing=$("$orca" worktree list --environment "$environment" --json 2>&1 | python3 -c '
-import json, sys
+import collections, json, sys
 rows = json.load(sys.stdin)["result"]["worktrees"]
+# Several workspaces can share one path, and Orca refuses that selector as ambiguous (#3145).
+count = collections.Counter(r.get("path") for r in rows)
 rows = [r for r in rows if not r.get("isArchived") and r.get("path")]
 rows.sort(key=lambda r: not r.get("isMainWorktree"))
-print("path:" + rows[0]["path"] if rows else "")
+picks = ["path:" + r["path"] for r in rows if count[r["path"]] == 1] \
+    + ["id:" + r["id"] for r in rows if r.get("id")]
+print(picks[0] if picks else "")
 ' 2>/dev/null) || existing=
     [ -n "$existing" ] || { echo "start-remote-worker: no existing worktree on $environment for the preflight terminal" >&2; exit 1; }
     terminal_args+=(--worktree "$existing") ;;
@@ -226,7 +230,15 @@ preflight_failed() {
 }
 errors=$(mktemp)
 trap 'rm -f "$errors"' EXIT
-result=$("$orca" terminal create "${terminal_args[@]}" --command "if $probe; then $refresh exit 0; else exit 127; fi" 2>"$errors") \
+# A paired host can lose the exit code (#3145), so the command also prints it as a line. The line is built by
+# printf so the echoed command never contains it. Runs in the host's login shell: keep it POSIX.
+# shellcheck disable=SC2016
+report='_sr_rc=$?
+case $_sr_rc in 0) _sr_word=ok ;; 75) _sr_word=busy ;; 76) _sr_word=repo-fail ;; 127) _sr_word=cli-missing ;; *) _sr_word=failed ;; esac
+printf "%s: preflight-%s\n" start-remote-worker "$_sr_word"
+exit $_sr_rc'
+result=$("$orca" terminal create "${terminal_args[@]}" --command "(if $probe; then $refresh exit 0; else exit 127; fi)
+$report" 2>"$errors") \
   || preflight_failed "$(cat "$errors"; printf '%s' "$result")"
 terminal=$(printf '%s' "$result" | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["terminal"]["handle"])') \
   || preflight_failed "$result"
@@ -236,21 +248,45 @@ printf '%s' "$result" | python3 -c '
 import json, sys
 w = json.load(sys.stdin)["result"]["wait"]
 done = w.get("satisfied") is True and w.get("status") == "exited"
+lost = "exitCode" in w and w["exitCode"] is None and (w.get("exitCause") or {}).get("reason") == "host_status_unavailable"
+if done and lost:
+    sys.exit(3)
 sys.exit({0: 0, 75: 75, 76: 76}.get(w.get("exitCode"), 1) if done else 1)
 ' || preflight=$?
+read_terminal() {
+  "$orca" terminal read --environment "$environment" --terminal "$terminal" --json 2>/dev/null || true
+}
+read_json=''
+if [ "$preflight" -eq 3 ]; then
+  read_json=$(read_terminal)
+  preflight=0
+  printf '%s' "$read_json" | python3 -c '
+import json, sys
+tail = json.load(sys.stdin)["result"]["terminal"]["tail"]
+prefix = "start-remote-worker: preflight-"
+words = {l.strip()[len(prefix):] for l in tail if l.strip().startswith(prefix)}
+if "busy" in words:
+    sys.exit(75)
+if "repo-fail" in words:
+    sys.exit(76)
+sys.exit(0 if words == {"ok"} else 1)
+' 2>/dev/null || preflight=$?
+fi
 if [ "$preflight" -eq 75 ]; then
   "$orca" terminal close --environment "$environment" --terminal "$terminal" --json >/dev/null 2>&1 || true
   echo "start-remote-worker: refused: pull lock busy, another start is refreshing a checkout on $environment" >&2
   exit 4
 fi
 if [ "$preflight" -ne 0 ]; then
-  read_json=$("$orca" terminal read --environment "$environment" --terminal "$terminal" --json 2>/dev/null || true)
+  [ -n "$read_json" ] || read_json=$(read_terminal)
   detail=$(printf '%s' "$read_json" | python3 -c '
 import json, sys
 try:
     d = json.load(sys.stdin)
     tail = (d.get("result") or {}).get("terminal", {}).get("tail") or []
-    lines = [l for l in tail if "start-remote-worker:" in l]
+    # Whole messages only: not the echoed command, not the preflight result line.
+    lines = [l.strip() for l in tail if l.strip().startswith("start-remote-worker: ")]
+    lines = [l for l in lines if not l.startswith("start-remote-worker: preflight-")]
     print("\n".join(lines[-5:]))
 except Exception:
     pass
